@@ -353,7 +353,7 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 
 	platNow, platPermit := a.acquirePlatformOutbound()
 	pw, winPermit := w.acquireWindowOutbound()
-	if platPermit != outboundNative || winPermit != outboundNative || platNow != plat {
+	if platPermit != outboundNative || winPermit == outboundAborted || platNow != plat {
 		return
 	}
 	startErr := dragSrc.StartExternalDrag(

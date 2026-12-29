@@ -82,28 +82,58 @@ func (b *gpuContextBackend) close() {
 	}
 }
 
+type hostStopPhase uint8
+
+const (
+	hostRunning hostStopPhase = iota
+	hostTerminateDeferred
+	hostStopping
+	hostStopped
+)
+
+type zeroWinSettleState uint8
+
+const (
+	zeroWinSettleNone zeroWinSettleState = iota
+	zeroWinSettleReleaseOnly
+	zeroWinSettleReleaseAndQuit
+)
+
+type zeroWinSettleReq struct {
+	state zeroWinSettleState
+	gen   uint64
+}
+
 type inlineRenderExecutor struct{}
 
 func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Scene, raster scene.GlyphRasterizer) {
-	h := wh.appHost
-	var pc platform.PresentationController
-	var pf platform.PresentationFrame
-	if ctrl, ok := wh.win.plat.(platform.PresentationController); ok {
-		pc = ctrl
-		pf = pc.PreparePresent()
-		if pf == nil {
-			// Wayland frame callback not ready yet: keep presentDirty
-			// (including presentDirtySurfaceConfig) and make zero GPU or
-			// frame-ID calls until the next Frame callback.
-			return
-		}
-	}
-
 	var cfgErr error
 	var renderErr error
 	presented := false
 	aborted := false
-	func() {
+	skippedNoPres := false
+
+	wh.withSurfaceOp(func(surf renderSurface) {
+		var pc platform.PresentationController
+		var pf platform.PresentationFrame
+		pw, permit := wh.win.acquireWindowOutbound()
+		if permit == outboundAborted {
+			aborted = true
+			return
+		}
+		if permit == outboundNative {
+			if ctrl, ok := pw.(platform.PresentationController); ok {
+				pc = ctrl
+				pf = pc.PreparePresent()
+				if pf == nil {
+					// Wayland frame callback not ready yet: keep presentDirty
+					// (including presentDirtySurfaceConfig) and make zero GPU or
+					// frame-ID calls until the next Frame callback.
+					skippedNoPres = true
+					return
+				}
+			}
+		}
 		if pc != nil {
 			defer func() {
 				if ffiOutboundAllowed() {
@@ -111,38 +141,40 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 				}
 			}()
 		}
+
+		// Abort check #1 (after PreparePresent): protects synchronous Closed/Terminate before Configure.
 		if wh.shouldAbortFrame() {
 			aborted = true
 			return
 		}
 		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
-			cfgErr = h.withGPUOp(func() error {
-				return wh.surface.Configure(wh.physWidth, wh.physHeight)
-			})
-			if cfgErr != nil {
+			cfgErr = surf.Configure(wh.physWidth, wh.physHeight)
+			if cfgErr != nil || !ffiOutboundAllowed() {
 				return
 			}
 			wh.presentDirty &^= presentDirtySurfaceConfig
-		}
-		if wh.shouldAbortFrame() {
-			aborted = true
-			return
+			// Abort check #2 (after Configure): protects synchronous Closed/Terminate before Render.
+			if wh.shouldAbortFrame() {
+				aborted = true
+				return
+			}
 		}
 
 		wh.nextSubID++
 		subID := wh.nextSubID
-		wh.surface.SetNextPresentation(pf)
-		wh.surface.SetNextFrame(subID)
-		renderErr = h.withGPUOp(func() error {
-			return wh.surface.Render(sc, raster)
-		})
+		surf.SetNextPresentation(pf)
+		surf.SetNextFrame(subID)
+		renderErr = surf.Render(sc, raster)
 		if renderErr == nil && ffiOutboundAllowed() {
 			presented = true
 		}
-	}()
+	})
 
 	if !ffiOutboundAllowed() {
 		wh.needsDeferredWake = false
+		return
+	}
+	if skippedNoPres {
 		return
 	}
 	if cfgErr != nil {
@@ -169,10 +201,10 @@ type realAppHost struct {
 	raster  *text.GlyphRasterizer
 	exec    inlineRenderExecutor
 
-	shuttingDown      bool
-	shutdownDone      bool
-	terminatePending  bool
+	stopPhase         hostStopPhase
 	fatalShown        bool
+	zeroWinSettling   bool
+	zeroWinSettle     zeroWinSettleReq
 	gpuOpDepth        int
 	hostCallbackDepth int
 	openingWinDepth   int
@@ -273,8 +305,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		if setup != nil {
 			if err := setup(a); err != nil {
 				setupErr = err
-				h.acceptingPosts.Store(false)
-				h.terminatePending = true
+				h.requestDeferredTerminate()
 				a.Quit()
 				return
 			}
@@ -284,7 +315,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		}
 	})
 
-	if ffiOutboundAllowed() && !h.shutdownDone {
+	if ffiOutboundAllowed() && h.stopPhase < hostStopping {
 		h.shutdownSync()
 	}
 	normalExit = true
@@ -295,7 +326,79 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 }
 
 func (h *realAppHost) isStopping() bool {
-	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || h.fatalShown || !ffiOutboundAllowed()
+	return h == nil || h.stopPhase != hostRunning || h.fatalShown || !ffiOutboundAllowed()
+}
+
+// requestDeferredTerminate rejects new external posts, cancels any pending
+// zero-window settle, and monotonically advances stopPhase from hostRunning to
+// hostTerminateDeferred under postMu before unlocking so callers may invoke
+// a.Quit() lock-free.
+func (h *realAppHost) requestDeferredTerminate() {
+	if h == nil || h.app == nil {
+		return
+	}
+	a := h.app
+	a.postMu.Lock()
+	h.acceptingPosts.Store(false)
+	h.clearZeroWindowSettleLocked()
+	if h.stopPhase == hostRunning {
+		h.stopPhase = hostTerminateDeferred
+	}
+	a.postMu.Unlock()
+}
+
+func (h *realAppHost) clearZeroWindowSettleLocked() {
+	if h != nil {
+		h.zeroWinSettle = zeroWinSettleReq{}
+	}
+}
+
+func (h *realAppHost) hasResourceLease() bool {
+	return h == nil || h.openingWinDepth > 0 || h.gpuOpDepth > 0 || h.zeroWinSettling
+}
+
+func (h *realAppHost) requestZeroWindowSettle(quit bool, gen uint64) {
+	if h == nil || h.isStopping() {
+		return
+	}
+	want := zeroWinSettleReleaseOnly
+	if quit {
+		want = zeroWinSettleReleaseAndQuit
+	}
+	if h.zeroWinSettle.state == zeroWinSettleNone || h.zeroWinSettle.gen != gen {
+		h.zeroWinSettle = zeroWinSettleReq{state: want, gen: gen}
+	} else if want > h.zeroWinSettle.state {
+		h.zeroWinSettle.state = want
+	}
+	if !h.hasResourceLease() {
+		h.flushDeferredZeroWindowSettle()
+	}
+}
+
+func (h *realAppHost) flushDeferredZeroWindowSettle() {
+	if h == nil || h.zeroWinSettle.state == zeroWinSettleNone || h.hasResourceLease() {
+		return
+	}
+	req := h.zeroWinSettle
+	h.zeroWinSettle = zeroWinSettleReq{}
+	if h.isStopping() {
+		return
+	}
+	a := h.app
+	if a == nil || len(a.windows) != 0 || h.winOpenGen != req.gen {
+		return
+	}
+	h.zeroWinSettling = true
+	defer func() {
+		h.zeroWinSettling = false
+	}()
+	h.releaseGPUAndRaster()
+	if req.state == zeroWinSettleReleaseAndQuit &&
+		!h.isStopping() &&
+		len(a.windows) == 0 &&
+		h.winOpenGen == req.gen {
+		a.Quit()
+	}
 }
 
 func (h *realAppHost) enqueueUIPump() {
@@ -348,7 +451,15 @@ func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
 		return nil
 	}
 	if h.gpu == nil {
-		backend, err := h.openGPU()
+		var backend gpuBackend
+		err := h.withGPUOp(func() error {
+			var oerr error
+			backend, oerr = h.openGPU()
+			return oerr
+		})
+		if !ffiOutboundAllowed() {
+			return errWindowClosedDuringOpen
+		}
 		if err != nil {
 			return err
 		}
@@ -379,19 +490,17 @@ func (h *realAppHost) releaseGPUAndRaster() {
 	}
 }
 
-func (h *realAppHost) releaseGPUIfNoWindows() {
-	if h != nil && len(h.app.windows) == 0 && !h.isStopping() {
-		h.releaseGPUAndRaster()
-	}
-}
-
 func (h *realAppHost) handleFatalGPUError(err error) {
 	if h == nil || h.fatalShown || h.isStopping() {
 		return
 	}
+	a := h.app
+	a.postMu.Lock()
 	h.fatalShown = true
 	h.acceptingPosts.Store(false)
-	if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+	h.clearZeroWindowSettleLocked()
+	a.postMu.Unlock()
+	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
 		if fmb, ok := plat.(platform.FatalMessageBox); ok {
 			h.hostCallbackDepth++
 			func() {
@@ -403,7 +512,7 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 		}
 	}
 	if ffiOutboundAllowed() {
-		h.app.Quit()
+		a.Quit()
 	}
 }
 
@@ -433,8 +542,8 @@ func (a *App) hasAnyWindowInTx() bool {
 // without reentering active render/frame/lifecycle/callback/GPU stacks (D4671, D4674).
 func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
-		!h.shuttingDown &&
-		!h.shutdownDone &&
+		h.stopPhase < hostStopping &&
+		!h.zeroWinSettling &&
 		h.gpuOpDepth == 0 &&
 		h.hostCallbackDepth == 0 &&
 		a.effectivePhase() == phaseIdle &&
@@ -445,29 +554,25 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 }
 
 func (h *realAppHost) onPlatformShutdownHook() {
-	if h == nil || !ffiOutboundAllowed() || h.shutdownDone {
+	if h == nil || !ffiOutboundAllowed() || h.stopPhase >= hostStopping {
 		return
 	}
 	h.shutdownSync()
 }
 
 func (h *realAppHost) shutdownSync() {
-	if h == nil || h.shuttingDown || h.shutdownDone || !ffiOutboundAllowed() {
+	if h == nil || h.stopPhase >= hostStopping || !ffiOutboundAllowed() {
 		return
 	}
-	h.shuttingDown = true
-	defer func() {
-		h.shuttingDown = false
-	}()
+	h.stopPhase = hostStopping
 	a := h.app
 
-	// Linearize closing state and cross-thread Post rejection under postMu before
-	// closing any window so callbacks cannot reentrantly OpenWindow or lose Posts.
+	// Linearize closing state, stoppingCh close, cross-thread Post rejection,
+	// and zero-window settle cancellation under postMu before closing any window.
 	a.postMu.Lock()
-	if a.lifeState == appAlive {
-		a.lifeState = appClosing
-	}
+	a.enterAppClosingLocked()
 	h.acceptingPosts.Store(false)
+	h.clearZeroWindowSettleLocked()
 	a.postMu.Unlock()
 	a.postHook = nil
 
@@ -512,8 +617,7 @@ func (h *realAppHost) shutdownSync() {
 		return
 	}
 
-	h.terminatePending = false
-	h.shutdownDone = true
+	h.stopPhase = hostStopped
 }
 
 type realAppHandler struct {
@@ -534,16 +638,15 @@ func (ah *realAppHandler) Terminate() {
 	}
 	h := ah.host
 	a := ah.app
-	if h.shutdownDone || h.shuttingDown {
+	if h.stopPhase >= hostStopping {
 		a.Quit()
 		return
 	}
 	if !a.canRunSyncShutdownNow(h) {
 		// D4671 Fail-Safe Defer to Safepoint: tear down nothing on a busy stack,
-		// keep shutdownDone false and lifeState untouched, skip subsequent
-		// Surface.Render calls, and let top-level onPlatformShutdownHook complete
-		// the single canonical shutdownSync().
-		h.terminatePending = true
+		// keep lifeState untouched, reject new posts, skip subsequent Surface.Render
+		// calls, and let top-level onPlatformShutdownHook complete canonical shutdownSync().
+		h.requestDeferredTerminate()
 		a.Quit()
 		return
 	}
@@ -638,7 +741,7 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 		}
 	}
 	h := a.host.Load()
-	if h == nil || a.plat == nil || h.isStopping() {
+	if h == nil || a.plat == nil || h.isStopping() || h.zeroWinSettling {
 		return nil, errRealHostNotRunning
 	}
 	return h.openWindow(opts, root)

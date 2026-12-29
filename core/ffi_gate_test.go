@@ -317,4 +317,31 @@ func TestOutboundPermitZeroValueFailClosedAndGateCoverage(t *testing.T) {
 				spy.shareSupportCalls, spy.shareCalls, shareDoneCalls)
 		}
 	})
+
+	t.Run("WithGPUOpPreAndPostFFIGates", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		h := &realAppHost{}
+		// Post-op gate: fn trips FFI fatal and returns an error -> withGPUOp returns nil.
+		postErr := h.withGPUOp(func() error {
+			g.Catch("ffi-during-gpu-op")
+			return errors.New("post-trip-gpu-err")
+		})
+		if postErr != nil {
+			t.Fatalf("withGPUOp post-trip err = %v, want nil", postErr)
+		}
+		// Pre-op gates: once tripped, neither withGPUOp nor withGPUOpVoid runs fn.
+		ranOp, ranVoid := false, false
+		if err := h.withGPUOp(func() error { ranOp = true; return errors.New("should-not-run") }); err != nil || ranOp {
+			t.Fatalf("withGPUOp ran after fatal: ran=%v err=%v", ranOp, err)
+		}
+		h.withGPUOpVoid(func() { ranVoid = true })
+		if ranVoid {
+			t.Fatal("withGPUOpVoid ran after fatal")
+		}
+	})
 }

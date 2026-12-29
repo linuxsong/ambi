@@ -108,7 +108,7 @@ func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState == appClosed {
+	if a.lifeState != appAlive {
 		a.postMu.Unlock()
 		return false
 	}
@@ -153,7 +153,7 @@ func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState == appClosed || w.async.closedAtomic.Load() {
+	if a.lifeState != appAlive || w.async.closedAtomic.Load() {
 		a.postMu.Unlock()
 		return false
 	}
@@ -175,7 +175,7 @@ func (a *App) postExternalCxForWindow(w *Window, slot *componentSlot, ownerNodeI
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState == appClosed || w.async.closedAtomic.Load() || (slot != nil && slot.dead.Load()) {
+	if a.lifeState != appAlive || w.async.closedAtomic.Load() || (slot != nil && slot.dead.Load()) {
 		a.postMu.Unlock()
 		return false
 	}
@@ -198,7 +198,7 @@ func (a *App) postBackgroundDiagnostic(fn func(), onDrop func()) bool {
 		return false
 	}
 	a.postMu.Lock()
-	if a.lifeState == appClosed || a.drainableWinCount <= 0 {
+	if a.lifeState != appAlive || a.drainableWinCount <= 0 {
 		a.postMu.Unlock()
 		return false
 	}
@@ -267,7 +267,7 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 
 	select {
 	case <-done:
-	case <-a.closedCh:
+	case <-a.stoppingCh:
 		if state.CompareAndSwap(runSyncPending, runSyncCancelled) {
 			return errAppClosed
 		}
@@ -343,7 +343,7 @@ func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach fun
 	a := h.app
 	id := nextAgentHookID.Add(1)
 	a.postMu.Lock()
-	if a.lifeState == appClosed {
+	if a.lifeState != appAlive {
 		a.postMu.Unlock()
 		return nil, errAppClosed
 	}
@@ -386,7 +386,7 @@ func (a *App) isAlive() bool {
 		return false
 	}
 	a.postMu.Lock()
-	alive := a.lifeState != appClosed
+	alive := a.lifeState == appAlive
 	a.postMu.Unlock()
 	return alive
 }
@@ -520,7 +520,7 @@ func (a *App) finishDrainExternalPostsLocked() []extPostItem {
 	a.extPosts.draining = false
 	if head < len(batch) {
 		rem := batch[head:]
-		if a.lifeState == appClosed {
+		if a.lifeState != appAlive {
 			toDrop = collectDropCallbacks(rem)
 		} else {
 			toDrop = a.requeueLiveExternalItemsLocked(rem)
@@ -587,7 +587,7 @@ func (a *App) drainExternalPosts() {
 
 func (a *App) drainExternalPostsOnce() (completed bool) {
 	a.postMu.Lock()
-	if a.lifeState == appClosed || a.extPosts.draining || len(a.extPosts.queue) == 0 {
+	if a.lifeState != appAlive || a.extPosts.draining || len(a.extPosts.queue) == 0 {
 		a.postMu.Unlock()
 		return false
 	}
@@ -608,22 +608,29 @@ func (a *App) drainExternalPostsOnce() (completed bool) {
 			activePanic = recover()
 		}
 		toDrop := a.finishDrainExternalPostsLocked()
-		dropPanic := a.runDropCallbacksCollectPanic(toDrop)
+		var dropPanic any
+		if a.admitUserCallback() {
+			dropPanic = a.runDropCallbacksCollectPanic(toDrop)
+		}
 		if finalPanic := mergePanic(activePanic, dropPanic); finalPanic != nil {
 			a.wakeWindowsWithPendingSideEffectsSafe()
 			panic(finalPanic)
 		}
-		if completed && !abortedByClose {
+		if completed && !abortedByClose && a.admitUserCallback() {
 			a.flushDirtyCursors()
 		}
 	}()
 
 	for {
 		select {
-		case <-a.closedCh:
+		case <-a.stoppingCh:
 			abortedByClose = true
 			return false
 		default:
+		}
+		if !a.admitUserCallback() {
+			abortedByClose = true
+			return false
 		}
 		item, ok := a.popNextDrainExternalItem()
 		if !ok {
@@ -750,16 +757,18 @@ func (a *App) extractAllExternalPostsOnCloseLocked() []extPostItem {
 }
 
 func (a *App) finishCloseApp(firstPanic any) {
+	// Step 1 (under postMu): enter appClosing (closing stoppingCh once),
+	// acquire the one-shot closingFinalized latch, and detach queues/hooks/ledgers.
 	a.postMu.Lock()
-	if a.lifeState == appClosed {
+	a.enterAppClosingLocked()
+	if a.closingFinalized {
 		a.postMu.Unlock()
 		if firstPanic != nil {
 			panic(firstPanic)
 		}
 		return
 	}
-	a.lifeState = appClosed
-	close(a.closedCh)
+	a.closingFinalized = true
 	hooks := a.agentHooks
 	a.agentHooks = nil
 	dropped := a.extractAllExternalPostsOnCloseLocked()
@@ -774,6 +783,8 @@ func (a *App) finishCloseApp(firstPanic any) {
 	a.pendingOverflowWake = false
 	a.postMu.Unlock()
 
+	// Step 2 (unlocked): run all resource/service cleanup; abort before Step 3
+	// if an FFI fatal trip occurs at any boundary.
 	a.clearPendingEffectsAndSelectors()
 	if len(a.postQueue) > 0 {
 		clear(a.postQueue)
@@ -791,24 +802,63 @@ func (a *App) finishCloseApp(firstPanic any) {
 	defer popActiveUIApp(tok)
 
 	a.offscreenRasterFactory = nil
+	if !ffiOutboundAllowed() {
+		return
+	}
 	firstPanic = mergePanic(firstPanic, a.abortSystemServicesOnClose())
+	if !ffiOutboundAllowed() {
+		return
+	}
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))
+			if !ffiOutboundAllowed() {
+				return
+			}
 		}
 	}
 	firstPanic = mergePanic(firstPanic, callRecover(func() {
 		a.clipboard.closeAll(a)
 	}))
+	if !ffiOutboundAllowed() {
+		return
+	}
 	firstPanic = mergePanic(firstPanic, a.abortAllFilePanelsOnAppClose())
+	if !ffiOutboundAllowed() {
+		return
+	}
 	firstPanic = mergePanic(firstPanic, a.abortAllExternalDragOutsOnAppClose())
+	if !ffiOutboundAllowed() {
+		return
+	}
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
+	if !ffiOutboundAllowed() {
+		return
+	}
 	var hookPanic any
 	for _, entry := range hooks {
+		if !a.admitUserCallback() {
+			return
+		}
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
+	if !ffiOutboundAllowed() {
+		return
+	}
 	fontPanic := a.closeFontsCollectPanic()
+	if !ffiOutboundAllowed() {
+		return
+	}
+
+	// Step 3 (under postMu): commit terminal appClosed state and close closedCh.
+	a.postMu.Lock()
+	if a.lifeState != appClosed {
+		a.lifeState = appClosed
+		close(a.closedCh)
+	}
+	a.postMu.Unlock()
+
 	if finalPanic := mergePanic(mergePanic(mergePanic(firstPanic, dropPanic), hookPanic), fontPanic); finalPanic != nil {
 		panic(finalPanic)
 	}
@@ -872,17 +922,17 @@ func (a *App) closeAppInternal(alreadyClosing bool) {
 	}
 	a.postMu.Lock()
 	if alreadyClosing {
-		if a.lifeState == appClosed {
+		if a.lifeState == appClosed || a.closingFinalized {
 			a.postMu.Unlock()
 			return
 		}
-		a.lifeState = appClosing
+		a.enterAppClosingLocked()
 	} else {
 		if a.lifeState != appAlive {
 			a.postMu.Unlock()
 			return
 		}
-		a.lifeState = appClosing
+		a.enterAppClosingLocked()
 	}
 	a.postMu.Unlock()
 

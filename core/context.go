@@ -337,6 +337,7 @@ type App struct {
 	postMu                 sync.Mutex
 	lifeState              appLifeState
 	closedCh               chan struct{}
+	stoppingCh             chan struct{}
 	extWakeCh              chan struct{}
 	drainableWinCount      int
 	extPosts               extPostState
@@ -354,6 +355,7 @@ type App struct {
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
 	quitOnLast             bool
+	closingFinalized       bool
 }
 
 type appFontState struct {
@@ -536,6 +538,7 @@ func newApp() *App {
 	a := &App{
 		lifeState:   appAlive,
 		closedCh:    make(chan struct{}),
+		stoppingCh:  make(chan struct{}),
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
 		quitOnLast:  true,
@@ -545,6 +548,15 @@ func newApp() *App {
 	a.uiGID.Store(currentGoroutineID())
 	a.bindUIThread()
 	return a
+}
+
+// enterAppClosingLocked is the sole transition point from appAlive to appClosing.
+// Callers must hold a.postMu.
+func (a *App) enterAppClosingLocked() {
+	if a.lifeState == appAlive {
+		a.lifeState = appClosing
+		close(a.stoppingCh)
+	}
 }
 
 // NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.

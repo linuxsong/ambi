@@ -1004,10 +1004,10 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		var termPendingAfterSetupErr bool
 		plat.runLoopDriver = func(p *fakeRealPlatform, ready func()) error {
 			ready()
-			// P2-1: setup error immediately flips acceptingPosts=false and terminatePending=true.
+			// P2-1: setup error immediately flips acceptingPosts=false and stopPhase=hostTerminateDeferred.
 			postAfterSetupErr = app.Post(func() {})
 			if h := app.host.Load(); h != nil {
-				termPendingAfterSetupErr = h.terminatePending
+				termPendingAfterSetupErr = h.stopPhase == hostTerminateDeferred
 			}
 			p.drainPosts()
 			return nil
@@ -1067,11 +1067,10 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 				t.Fatalf("OpenWindow: %v", err)
 			}
 			plat.getAppHandler().Terminate()
-			// After safepoint Terminate: everything is torn down once and shutdownDone == true.
+			// After safepoint Terminate: everything is torn down once and stopPhase == hostStopped.
 			h := a.host.Load()
-			if !h.shutdownDone || h.terminatePending {
-				t.Fatalf("post-Terminate flags shutdownDone=%v terminatePending=%v, want true/false",
-					h.shutdownDone, h.terminatePending)
+			if h.stopPhase != hostStopped {
+				t.Fatalf("post-Terminate stopPhase=%v, want hostStopped", h.stopPhase)
 			}
 			if plat.quitCalls.Load() < 1 || gpuBE.closeCnt != 1 || a.fonts.sys != nil || a.isAlive() {
 				t.Fatalf("post-Terminate teardown mismatch: quit=%d gpuClose=%d fonts=%v alive=%v",
@@ -1150,8 +1149,8 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 					deferredAssertErr = errors.New("busy-phase Terminate mutated lifeState/closedCh")
 					return
 				}
-				if h.shutdownDone || !h.terminatePending {
-					deferredAssertErr = errors.New("busy-phase Terminate did not set terminatePending=true & shutdownDone=false")
+				if h.stopPhase != hostTerminateDeferred {
+					deferredAssertErr = errors.New("busy-phase Terminate did not advance stopPhase to hostTerminateDeferred")
 					return
 				}
 				if plat.quitCalls.Load() < 1 {
@@ -1350,12 +1349,12 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 						return err
 					}
 					w.Close()
-					// D4674: handleClosed MUST NOT release GPU eagerly once terminatePending is set;
+					// D4674: handleClosed MUST NOT release GPU eagerly once terminate is deferred;
 					// GPU/raster/App teardown is owned solely by top-level onPlatformShutdownHook.
 					h := a.host.Load()
-					if gpuBE.closeCnt != 0 || h.raster == nil || !a.isAlive() || h.shutdownDone || !h.terminatePending {
-						t.Fatalf("onClosed Terminate triggered premature GPU/App teardown: gpuClose=%d raster=%v alive=%v shutdownDone=%v termPending=%v",
-							gpuBE.closeCnt, h.raster != nil, a.isAlive(), h.shutdownDone, h.terminatePending)
+					if gpuBE.closeCnt != 0 || h.raster == nil || !a.isAlive() || h.stopPhase != hostTerminateDeferred {
+						t.Fatalf("onClosed Terminate triggered premature GPU/App teardown: gpuClose=%d raster=%v alive=%v stopPhase=%v",
+							gpuBE.closeCnt, h.raster != nil, a.isAlive(), h.stopPhase)
 					}
 
 				case "realWinClosingOnActiveChange":
@@ -1611,7 +1610,7 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 							return
 						}
 						plat.getAppHandler().Terminate()
-						if h.raster == nil || a.fonts.sys == nil || !a.isAlive() || h.shutdownDone || !h.terminatePending || plat.quitCalls.Load() < 1 {
+						if h.raster == nil || a.fonts.sys == nil || !a.isAlive() || h.stopPhase != hostTerminateDeferred || plat.quitCalls.Load() < 1 {
 							deferredAssertErr = errors.New("zeroWindowGPUClose Terminate did not defer cleanly")
 						}
 					}

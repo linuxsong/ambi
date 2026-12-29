@@ -513,7 +513,7 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 			// 3. Reentrant abort during PreparePresent() skips Configure/Render and pairs CompletePresent(false).
 			nextPres = &fakePresFrame{id: 41}
 			onPreparePresent = func() {
-				a.host.Load().terminatePending = true
+				a.host.Load().stopPhase = hostTerminateDeferred
 			}
 			order = nil
 			fw.h.Frame(platform.FrameInfo{})
@@ -524,7 +524,7 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 				t.Fatalf("PreparePresent abort advanced ids: nextSubID=%d presented=%d", w.host.nextSubID, w.host.presentedFrames)
 			}
 			onPreparePresent = nil
-			a.host.Load().terminatePending = false
+			a.host.Load().stopPhase = hostRunning
 
 			// 4. PreparePresent() != nil -> strict PreparePresent -> Configure -> SetNextPresentation -> SetNextFrame -> Render -> CompletePresent(true).
 			nextPres = &fakePresFrame{id: 42}

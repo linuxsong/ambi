@@ -36,6 +36,11 @@ type realWindowHost struct {
 	targetKind platform.SurfaceKind
 	surface    renderSurface
 
+	surfaceOpDepth            int
+	pendingSurfaceDestroy     renderSurface
+	pendingSurfaceAbandon     bool
+	pendingSurfaceHoldRelease func()
+
 	state              realWinState
 	platVisible        bool
 	rollbackInProgress bool
@@ -75,13 +80,16 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	h.openingWinDepth++
 	defer func() {
 		h.openingWinDepth--
+		if h.openingWinDepth == 0 && ffiOutboundAllowed() {
+			h.flushDeferredZeroWindowSettle()
+		}
 	}()
 	fonts, err := a.ensureFonts(true, "")
 	if err != nil {
 		return nil, err
 	}
 	if err := h.ensureGPU(fonts); err != nil {
-		h.releaseGPUIfNoWindows()
+		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, err
 	}
 
@@ -152,17 +160,17 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	}
 	plat, permit := a.acquirePlatformOutbound()
 	if permit != outboundNative {
-		h.releaseGPUIfNoWindows()
+		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, errRealHostNotRunning
 	}
 	handler := &realWindowHandler{win: w, host: wh}
 	pw, err := plat.NewWindow(platOpts, handler)
 	if err != nil {
-		h.releaseGPUIfNoWindows()
+		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, err
 	}
 	if pw == nil {
-		h.releaseGPUIfNoWindows()
+		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, errors.New("core: platform.NewWindow returned nil window")
 	}
 
@@ -226,6 +234,7 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 
 	wh.state = realWinOpen
 	h.winOpenGen++
+	h.zeroWinSettle = zeroWinSettleReq{}
 	a.postMu.Lock()
 	w.async.countedDrainable = true
 	a.drainableWinCount++
@@ -272,7 +281,7 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
 			return
 		}
 	}
-	wh.appHost.releaseGPUIfNoWindows()
+	wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 }
 
 func (wh *realWindowHost) rollbackFailedOpen() {
@@ -289,7 +298,7 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 	defer func() {
 		wh.state = realWinClosed
-		wh.appHost.releaseGPUIfNoWindows()
+		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	// Surface-first release before closing native window and destroying core tree.
 	wh.releaseSurfaceWithDeferredDestroy()
@@ -309,27 +318,93 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 }
 
+func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) {
+	if wh == nil || wh.appHost == nil || !ffiOutboundAllowed() || wh.surface == nil {
+		return
+	}
+	h := wh.appHost
+	surf := wh.surface
+	wh.surfaceOpDepth++
+	h.gpuOpDepth++
+	completed := false
+	defer func() {
+		wh.surfaceOpDepth--
+		h.gpuOpDepth--
+		if wh.surfaceOpDepth == 0 && wh.pendingSurfaceDestroy != nil {
+			if !ffiOutboundAllowed() {
+				wh.needsDeferredWake = false
+				return
+			}
+			pendingSurf := wh.pendingSurfaceDestroy
+			abandon := wh.pendingSurfaceAbandon
+			releaseHold := wh.pendingSurfaceHoldRelease
+			wh.pendingSurfaceDestroy = nil
+			wh.pendingSurfaceAbandon = false
+			wh.pendingSurfaceHoldRelease = nil
+			wh.destroySurfaceNow(pendingSurf, abandon, releaseHold)
+		}
+		if !completed {
+			// Ordinary Go panic unwind: surface resources were released above
+			// to prevent leaks; skip zero-window settle, callbacks, and Quit.
+			return
+		}
+		if ffiOutboundAllowed() && h.gpuOpDepth == 0 {
+			h.flushDeferredZeroWindowSettle()
+		}
+	}()
+	fn(surf)
+	completed = true
+}
+
+func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, releaseHold func()) {
+	if !ffiOutboundAllowed() {
+		return
+	}
+	if surf == nil {
+		if releaseHold != nil {
+			releaseHold()
+		}
+		return
+	}
+	closeReturned := false
+	defer func() {
+		if closeReturned && releaseHold != nil {
+			releaseHold()
+		}
+	}()
+	wh.appHost.withGPUOpVoid(func() {
+		if abandon {
+			surf.Abandon()
+		} else {
+			surf.Close()
+		}
+	})
+	closeReturned = true
+}
+
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
+	if wh == nil || !ffiOutboundAllowed() || wh.surface == nil {
+		return
+	}
 	var releaseHold func()
 	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
 		if dd, ok := pw.(platform.DeferredDestroy); ok {
 			releaseHold = dd.HoldDestroy()
 		}
 	}
-	if wh.surface != nil {
-		surf := wh.surface
-		wh.surface = nil
-		wh.appHost.withGPUOpVoid(func() {
-			if releaseHold == nil && wh.targetKind == platform.SurfaceXlib {
-				surf.Abandon()
-			} else {
-				surf.Close()
-			}
-		})
+	if !ffiOutboundAllowed() {
+		return
 	}
-	if releaseHold != nil {
-		releaseHold()
+	surf := wh.surface
+	wh.surface = nil
+	abandon := releaseHold == nil && wh.targetKind == platform.SurfaceXlib
+	if wh.surfaceOpDepth > 0 {
+		wh.pendingSurfaceDestroy = surf
+		wh.pendingSurfaceAbandon = abandon
+		wh.pendingSurfaceHoldRelease = releaseHold
+		return
 	}
+	wh.destroySurfaceNow(surf, abandon, releaseHold)
 }
 
 func (wh *realWindowHost) requestForceClose() {
@@ -438,14 +513,11 @@ func (wh *realWindowHost) handleClosed() {
 			}()
 		}
 
-		// Zero-window GPU release & quit-on-last only after all reentrant callbacks,
-		// re-verifying len(a.windows) == 0, !h.isStopping() (incl. !h.terminatePending),
+		// Zero-window GPU release & quit-on-last only after all reentrant callbacks
+		// and active resource leases, re-verifying len(a.windows) == 0, !h.isStopping(),
 		// and winOpenGen == snapGen (D4674).
 		if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
-			h.releaseGPUAndRaster()
-			if a.quitOnLast && !h.isStopping() {
-				a.Quit()
-			}
+			h.requestZeroWindowSettle(a.quitOnLast, snapGen)
 		}
 	}
 

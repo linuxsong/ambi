@@ -1162,6 +1162,73 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 					reply = "ERR:recovery after flushUIAEvents suppression did not re-emit FocusChanged\n"
 					return
 				}
+				// R2 P1-3: enter+leave WebView within one UI turn (no intervening Update)
+				// must synchronously reset lastNotifiedFocusRID and re-emit FocusChanged.
+				b.dropQueuedFocusEvents()
+				b.SetFocused(true)
+				b.Update()
+				if b.lastNotifiedFocusRID != btnRec.runtimeID {
+					reply = fmt.Sprintf("ERR:baseline lastNotifiedFocusRID=%d, want %d\n", b.lastNotifiedFocusRID, btnRec.runtimeID)
+					return
+				}
+				b.dropQueuedFocusEvents()
+				mainWin.webFocused = h1
+				mainWin.syncUIAFocusState()
+				if b.lastNotifiedFocusRID != -1 || b.focusDirty {
+					reply = fmt.Sprintf("ERR:syncUIAFocusState(!effectiveFocused) rid=%d dirty=%v\n", b.lastNotifiedFocusRID, b.focusDirty)
+					return
+				}
+				h1.clearWebFocus(0)
+				if !b.focusDirty {
+					reply = "ERR:clearWebFocus did not set focusDirty\n"
+					return
+				}
+				b.Update()
+				focusEvents := 0
+				for _, ev := range b.eventQueue {
+					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged && ev.sender == btnRec {
+						focusEvents++
+					}
+				}
+				if focusEvents != 1 || b.lastNotifiedFocusRID != btnRec.runtimeID {
+					reply = fmt.Sprintf("ERR:same-turn focus round-trip events=%d rid=%d\n", focusEvents, b.lastNotifiedFocusRID)
+					return
+				}
+				// Stable focused state must not emit duplicate FocusChanged.
+				b.dropQueuedFocusEvents()
+				mainWin.syncUIAFocusState()
+				b.Update()
+				for _, ev := range b.eventQueue {
+					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+						reply = "ERR:stable syncUIAFocusState emitted duplicate FocusChanged\n"
+						return
+					}
+				}
+
+				// R2 P2-1: webActivation(false) clearing webMenuFocus calls syncUIAFocusState.
+				mainWin.webMenuFocus = menuWebFocusBorrowed
+				mainWin.syncUIAFocusState()
+				if b.lastNotifiedFocusRID != -1 {
+					reply = fmt.Sprintf("ERR:borrowed menu focus did not reset rid=%d\n", b.lastNotifiedFocusRID)
+					return
+				}
+				mainWin.webActivation(false)
+				if mainWin.webMenuFocus != menuWebFocusIdle || !b.focusDirty {
+					reply = fmt.Sprintf("ERR:webActivation(false) menu=%v dirty=%v\n", mainWin.webMenuFocus, b.focusDirty)
+					return
+				}
+				b.Update()
+				sawFocus = false
+				for _, ev := range b.eventQueue {
+					if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged && ev.sender == btnRec {
+						sawFocus = true
+					}
+				}
+				if !sawFocus {
+					reply = "ERR:webActivation(false) did not re-emit FocusChanged(btn)\n"
+					return
+				}
+
 				// Exercise HasKeyboardFocus via propertyValue when webFocused is active vs idle.
 				var v uiaVariant
 				if hr := btnBN.propertyValue(uiaPropHasKeyboardFocus, &v); hr != 0 || int16(uint16(v.data[0])) == 0 {
@@ -1174,6 +1241,124 @@ func TestWin32UIANativeStage2B2ChildHWNDSiblingDedup(t *testing.T) {
 					return
 				}
 				mainWin.webFocused = nil
+			})
+		case "EXT_SHOWWINDOW_HIDE":
+			postSync(func() {
+				mainWin.notifyUIAWindowPosChanged(0)
+				call(procShowWindow, mainWin.hwnd, swHide)
+				extTree := *wvTree
+				extTree.Label = "Stage2B2 ChildHWND ExtHide"
+				mainWin.SetAccessibility(&extTree)
+			})
+			if errMsg := waitFlushed(); errMsg != "" {
+				reply = errMsg
+				break
+			}
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] == nil || b.tree.nodes[uiaNodeKey{id: "wv2"}] == nil {
+					reply = "ERR:external SW_HIDE did not materialize fallback wv1/wv2 Panes\n"
+				}
+			})
+		case "EXT_SHOWWINDOW_SHOW":
+			postSync(func() {
+				call(procShowWindow, mainWin.hwnd, swShow)
+			})
+			if errMsg := waitFlushed(); errMsg != "" {
+				reply = errMsg
+				break
+			}
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] != nil || b.tree.nodes[uiaNodeKey{id: "wv2"}] != nil {
+					reply = "ERR:external SW_SHOW did not omit live wv1/wv2\n"
+				}
+			})
+		case "TERM_RECOVERY_P12":
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				scale := mainWin.scale()
+				spec1 := platform.HostSpec{
+					ID: "wv1", Kind: platform.HostWebView, Mode: platform.HostLive, Order: 0,
+					Rect: platform.Rect{X: 20, Y: 20, W: 200, H: 160},
+					Clip: platform.Rect{X: 20, Y: 20, W: 200, H: 160},
+				}
+				spec2 := platform.HostSpec{
+					ID: "wv2", Kind: platform.HostWebView, Mode: platform.HostLive, Order: 1,
+					Rect: platform.Rect{X: 240, Y: 20, W: 160, H: 160},
+					Clip: platform.Rect{X: 240, Y: 20, W: 160, H: 160},
+				}
+				c1, b1 := webViewPlacement(spec1.Rect, spec1.Clip, scale)
+				c2, b2 := webViewPlacement(spec2.Rect, spec2.Clip, scale)
+				placeChild(child1, c1, rect{}, 0, true)
+				placeChild(child2, c2, rect{}, 0, true)
+				h1.spec, h1.applied = spec1, spec1
+				h1.placement = webPlacement{container: c1, bounds: b1, visible: true}
+				h2.spec, h2.applied = spec2, spec2
+				h2.placement = webPlacement{container: c2, bounds: b2, visible: true}
+				mainWin.webSpecs = []platform.HostSpec{spec1, spec2}
+				mainWin.webOrder = []uintptr{child1, child2}
+				h1.session = webSession{phase: webPhaseReady}
+
+				// Before postTerminationWork hides the container, markTerminated(false)
+				// must not prematurely materialize fallback Pane or duplicate after recovery.
+				h1.markTerminated(false)
+				if h1.session.isReady() {
+					reply = "ERR:markTerminated(false) left session ready\n"
+					return
+				}
+				if !webHostLiveVisibleForUIA(h1) {
+					reply = "ERR:webHostLiveVisibleForUIA returned false while container still visible\n"
+					return
+				}
+				termTree := *wvTree
+				termTree.Label = "Stage2B2 ChildHWND PreHideTerm"
+				b.setRootWithSeq(&termTree, b.stagedSeq+1)
+				b.Update()
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] != nil {
+					reply = "ERR:SetAccessibility before postTerminationWork hide materialized wv1 Pane\n"
+					return
+				}
+				recEpoch, ok := h1.session.beginRecovery()
+				if !ok || !h1.session.commitRecovery(recEpoch) {
+					reply = "ERR:beginRecovery/commitRecovery failed\n"
+					return
+				}
+				mainWin.layoutWebHosts(mainWin.webSpecs)
+				b.Update()
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] != nil {
+					reply = "ERR:commitRecovery left duplicate wv1 Pane\n"
+					return
+				}
+				// Now let postTerminationWork run and hide child1.
+				h1.markTerminated(false)
+			})
+			deadline := time.Now().Add(5 * time.Second)
+			hiddenDone := false
+			for time.Now().Before(deadline) {
+				postSync(func() {
+					b := mainWin.ax.adapter.(*uiaBridge)
+					if call(procIsWindowVisible, child1) == 0 && !h1.placement.visible &&
+						!b.Pending() && !mainWin.ax.rootChanged && !mainWin.ax.updateNeeded && !p.axFlushPosted {
+						hiddenDone = true
+					}
+				})
+				if hiddenDone {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			postSync(func() {
+				b := mainWin.ax.adapter.(*uiaBridge)
+				if !hiddenDone {
+					reply = "ERR:timed out waiting for postTerminationWork to hide child1\n"
+					return
+				}
+				if b.tree.nodes[uiaNodeKey{id: "wv1"}] == nil {
+					reply = "ERR:wv1 did not fall back to Pane after postTerminationWork hid container\n"
+					return
+				}
+				mainWin.webSpecs = nil
 			})
 		case "HIDE_WIN_P13":
 			postSync(func() {
@@ -1420,6 +1605,20 @@ func runStage2B2ChildHWNDClient(t *testing.T, raw string) {
 			stage2B2CountHWND(rawNodes, fix.Child1), stage2B2CountHWND(rawNodes, fix.Child2), rawNodes)
 	}
 
+	// R2 P1-1: external ShowWindow(SW_HIDE/SW_SHOW) driven by WM_WINDOWPOSCHANGED.
+	syncHost("EXT_SHOWWINDOW_HIDE")
+	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
+	if !stage2B2HasAutoID(rawNodes, "wv1") || !stage2B2HasAutoID(rawNodes, "wv2") {
+		t.Fatalf("external SW_HIDE did not restore fallback Panes: %+v", rawNodes)
+	}
+	syncHost("EXT_SHOWWINDOW_SHOW")
+	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
+	if stage2B2HasAutoID(rawNodes, "wv1") || stage2B2HasAutoID(rawNodes, "wv2") ||
+		stage2B2CountHWND(rawNodes, fix.Child1) != 1 || stage2B2CountHWND(rawNodes, fix.Child2) != 1 {
+		t.Fatalf("external SW_SHOW left duplicate fallback Panes: c1=%d c2=%d nodes=%+v",
+			stage2B2CountHWND(rawNodes, fix.Child1), stage2B2CountHWND(rawNodes, fix.Child2), rawNodes)
+	}
+
 	syncHost("HIDE_CHILD1")
 	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
 	if !stage2B2HasAutoID(rawNodes, "wv1") || stage2B2CountHWND(rawNodes, fix.Child1) != 0 {
@@ -1437,6 +1636,14 @@ func runStage2B2ChildHWNDClient(t *testing.T, raw string) {
 	}
 	if newC1 != fix.Child1 && stage2B2CountHWND(rawNodes, fix.Child1) != 0 {
 		t.Fatalf("destroyed old child1 %#x lingered in UIA tree", fix.Child1)
+	}
+
+	// R2 P1-2: markTerminated(false) keeps wv1 omitted until postTerminationWork hides child1.
+	syncHost("TERM_RECOVERY_P12")
+	rawNodes = stage2B2WalkWithWalker(rawWalker, root)
+	if !stage2B2HasAutoID(rawNodes, "wv1") || stage2B2CountHWND(rawNodes, newC1) != 0 {
+		t.Fatalf("postTerminationWork did not revert wv1 to Pane: c1=%d nodes=%+v",
+			stage2B2CountHWND(rawNodes, newC1), rawNodes)
 	}
 
 	syncHost("NOTIFY_BRANCHES")

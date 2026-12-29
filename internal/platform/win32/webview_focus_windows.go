@@ -123,6 +123,7 @@ func (w *window) webActivation(active bool) {
 		w.clearWebMenuRequest(nil)
 		if w.webMenuFocus != menuWebFocusIdle {
 			w.webMenuFocus = menuWebFocusIdle
+			w.syncUIAFocusState()
 		}
 		if h := w.webFocused; h != nil {
 			w.focusChanged(false)

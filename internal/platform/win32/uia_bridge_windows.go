@@ -521,8 +521,18 @@ func (b *uiaBridge) effectiveFocused() bool {
 	return b.focused
 }
 
+type uiaWindowPos struct {
+	hwnd            uintptr
+	hwndInsertAfter uintptr
+	x, y, cx, cy    int32
+	flags           uint32
+}
+
 func webHostLiveVisibleForUIA(h *webHost) bool {
-	if h == nil || h.container == 0 || !h.session.isReady() || !h.placement.visible || h.placement.container.empty() {
+	// Mirror UIAutomationCore's child-HWND enumeration directly: placement.visible
+	// already gates on session readiness during layoutWebHosts, while IsWindowVisible
+	// tracks the actual WS_VISIBLE parent chain across hide/show and termination.
+	if h == nil || h.container == 0 || !h.placement.visible || h.placement.container.empty() {
 		return false
 	}
 	return call(procIsWindow, h.container) != 0 && call(procIsWindowVisible, h.container) != 0
@@ -603,12 +613,30 @@ func (w *window) notifyUIAWebHostsChanged() {
 	w.scheduleAccessibilityFlush()
 }
 
+func (w *window) notifyUIAWindowPosChanged(lParam uintptr) {
+	if lParam == 0 {
+		return
+	}
+	wp := (*uiaWindowPos)(addrPointer(lParam))
+	if wp.flags&(swpShowWindow|swpHideWindow) != 0 {
+		w.notifyUIAWebHostsChanged()
+	}
+}
+
 func (w *window) syncUIAFocusState() {
 	if w.axInactive() {
 		return
 	}
 	b, ok := w.ax.adapter.(*uiaBridge)
 	if !ok || !b.Publishes() {
+		return
+	}
+	if !b.effectiveFocused() {
+		// Mirror SetFocused(false) synchronously so leave+return within one UI
+		// turn (without an intervening Update) still re-emits FocusChanged.
+		b.lastNotifiedFocusRID = -1
+		b.focusDirty = false
+		b.dropQueuedFocusEvents()
 		return
 	}
 	b.focusDirty = true

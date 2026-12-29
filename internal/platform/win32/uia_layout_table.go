@@ -2,6 +2,7 @@ package win32
 
 import (
 	"math"
+	"slices"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/axplan"
@@ -319,8 +320,8 @@ func uiaPointCoveredByWebHost(host uiaWebHostSnapshot, px, py int32) bool {
 // uiaAnyWebHostCoversPoint walks hosts in reverse Z-order (topmost first) and
 // reports whether any live host solidly covers client physical pixel (px, py).
 func uiaAnyWebHostCoversPoint(hosts []uiaWebHostSnapshot, px, py int32) bool {
-	for i := len(hosts) - 1; i >= 0; i-- {
-		if uiaPointCoveredByWebHost(hosts[i], px, py) {
+	for _, host := range slices.Backward(hosts) {
+		if uiaPointCoveredByWebHost(host, px, py) {
 			return true
 		}
 	}

@@ -362,6 +362,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"kindCanvas", kindCanvas, 8, "canvas"},
 			{"kindOverflowRow", kindOverflowRow, 9, "overflow-row"},
 			{"kindTextLink", kindTextLink, 10, "link"},
+			{"kindPinnedRow", kindPinnedRow, 11, "pinned-row"},
 		}
 		for _, k := range kinds {
 			if k.got != k.want {

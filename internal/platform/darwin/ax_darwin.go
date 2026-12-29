@@ -38,6 +38,7 @@ type axState struct {
 	posted       bool
 
 	installed    bool
+	disabled     bool              // creation-time snapshot of AMBI_A11Y=0
 	nodes        map[axKey]*axInfo // key -> published element
 	titleUIHosts map[axKey]struct{}
 	// top and topNodes are the content view's children: the nodes and
@@ -197,7 +198,7 @@ var axRegistry = struct {
 // an accessibility client first queries the window view.
 func (w *window) PublishesAccessibility() bool {
 	assertMain("Window.PublishesAccessibility")
-	if w.closed {
+	if w.closed || w.ax.disabled {
 		return false
 	}
 	if w.accessKit != nil {
@@ -210,7 +211,7 @@ func (w *window) PublishesAccessibility() bool {
 // Both backends publish lazily from a safe point after the frame handler.
 func (w *window) SetAccessibility(root *platform.AXNode) {
 	assertMain("Window.SetAccessibility")
-	if w.closed {
+	if w.closed || w.ax.disabled {
 		return
 	}
 	if kit := w.accessKit; kit != nil {
@@ -227,6 +228,9 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 
 func (w *window) scheduleAXFlush() {
 	ax := &w.ax
+	if ax.disabled {
+		return
+	}
 	ax.updateNeeded = true
 	if !ax.active || ax.posted || ax.activating || ax.inQuery || w.inFrame || !w.live() || w.app == nil {
 		return
@@ -238,7 +242,7 @@ func (w *window) scheduleAXFlush() {
 func (w *window) flushAX() {
 	ax := &w.ax
 	ax.posted = false
-	if !w.live() || w.accessKit != nil || !ax.active || ax.publishing || w.inFrame || !ax.updateNeeded {
+	if !w.live() || ax.disabled || w.accessKit != nil || !ax.active || ax.publishing || w.inFrame || !ax.updateNeeded {
 		return
 	}
 	ax.updateNeeded = false
@@ -252,7 +256,7 @@ func (w *window) flushAX() {
 }
 
 func (w *window) ensureAXActive() {
-	if !w.live() || w.accessKit != nil {
+	if !w.live() || w.ax.disabled || w.accessKit != nil {
 		return
 	}
 	ax := &w.ax
@@ -305,14 +309,14 @@ func (w *window) endAXQuery(owned bool) {
 
 func nativeAXViewWindow(self objc.ID) *window {
 	w := viewWindow(self)
-	if w == nil || !w.live() || w.accessKit != nil {
+	if w == nil || !w.live() || w.ax.disabled || w.accessKit != nil {
 		return nil
 	}
 	return w
 }
 
 func (w *window) nativeAXLive() bool {
-	return w.live() && w.accessKit == nil
+	return w.live() && !w.ax.disabled && w.accessKit == nil
 }
 
 func axViewChildren(self objc.ID, cmd objc.SEL) objc.ID {
@@ -466,7 +470,7 @@ func (pub *axPublish) drainRetired() {
 }
 
 func (w *window) publishAX(root *platform.AXNode) {
-	if !w.live() {
+	if !w.live() || w.ax.disabled {
 		return
 	}
 	ax := &w.ax
@@ -931,7 +935,7 @@ func (w *window) screenRect(x, y, width, height float32, contentH float64) nsRec
 // refreshAXFrames recomputes screen frames after the window moved or
 // resized.
 func (w *window) refreshAXFrames() {
-	if w.closed || !w.ax.active || len(w.ax.nodes) == 0 {
+	if w.closed || w.ax.disabled || !w.ax.active || len(w.ax.nodes) == 0 {
 		return
 	}
 	withPool(func() {
@@ -1075,7 +1079,7 @@ func isAXRangeValueNode(n *platform.AXNode) bool {
 }
 
 func (w *window) axLiveNode(fp axActionTarget, action string) (*platform.AXNode, bool) {
-	if !w.live() || !w.ax.active {
+	if !w.live() || w.ax.disabled || !w.ax.active {
 		return nil, false
 	}
 	info := w.ax.nodes[fp.key]

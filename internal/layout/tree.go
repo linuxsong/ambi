@@ -1268,6 +1268,15 @@ func (t *Tree) PhysicalBorder(id NodeID) (Rect[int32], bool) {
 	return t.physBorders[id], true
 }
 
+// RoundingScale returns the rounding scale recorded by id's latest rounded
+// Compute. It returns (0, false) when id is invalid or was not rounded.
+func (t *Tree) RoundingScale(id NodeID) (float32, bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 {
+		return 0, false
+	}
+	return t.nodes[id].roundScale, true
+}
+
 func (t *Tree) setPhysBorder(id NodeID, border Rect[int32]) {
 	t.checkGeometryWrite()
 	if t.activeRoundingScale <= 0 {

@@ -429,6 +429,13 @@ func (s physEffectState) stepScroll(n *RenderNode) (physEffectState, bool) {
 	return s, true
 }
 
+func (s physEffectState) stepPinnedRow(m pinnedRowMetrics, zone pinnedRowZone) physEffectState {
+	if m.active && zone != pinnedZoneCenter {
+		s.xf.X = m.zoneNextXF(zone)
+	}
+	return s
+}
+
 // applyNodeSummaryEffect applies 2.5D visual effect bounds expansion to (ink, hit)
 // per ADR-023:141 (conservative union of pre-transform range and transformed AABB),
 // clearing (ink, hit) while retaining below on out-of-domain transforms (D4667).
@@ -513,10 +520,34 @@ func nodeEffectiveChildClip(n *RenderNode, parentClip Rect) Rect {
 	return clip
 }
 
-// windowToNodeHitPoint maps a window-space point into target's hit-testing space
-// (unmapped by same-layer ancestor/self 2.5D effects and strict-ancestor scroll
-// shifts, stopping strictly at any Overlay host boundary).
-func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point, bool) {
+func unmapWindowPointThroughPinnedRow(
+	t *treeStore,
+	row, child *RenderNode,
+	pt Point,
+	phys physEffectState,
+	checkClips bool,
+) (Point, physEffectState, bool) {
+	m := computePinnedRowMetricsWithBaseX(t, row, phys.basePhys, phys.xf.X)
+	if !m.active {
+		return pt, phys, true
+	}
+	zone := pinnedChildZone(row, child)
+	if zone == pinnedZoneCenter {
+		if checkClips && !(pt.X >= m.centerClipLeft && pt.X < m.centerClipRight) {
+			return Point{}, physEffectState{}, false
+		}
+		return pt, phys, true
+	}
+	pt.X = m.unprojectZonePtX(zone, pt.X)
+	return pt, phys.stepPinnedRow(m, zone), true
+}
+
+// mapWindowPointToNode maps winPt into target's hit-testing space by unmapping
+// same-layer ancestor/self 2.5D effects, strict-ancestor scroll shifts, and
+// active PinnedRow projections (stopping strictly at any Overlay host boundary).
+// When checkClips is true, it also verifies every clipping node and active
+// PinnedRow center channel along the same-layer chain.
+func mapWindowPointToNode(t *treeStore, target *RenderNode, winPt Point, checkClips bool) (Point, bool) {
 	if t == nil || target == nil || target.flags&flagDead != 0 || !isFinite(winPt.X) || !isFinite(winPt.Y) {
 		return Point{}, false
 	}
@@ -533,8 +564,7 @@ func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point,
 		phys = newPhysEffectState(layerRootViewport(chain[len(chain)-1]), t.presentedScale)
 	}
 	pt := winPt
-	for i := range slices.Backward(chain) {
-		cur := chain[i]
+	for i, cur := range slices.Backward(chain) {
 		var ok bool
 		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
 		if !ok {
@@ -549,15 +579,30 @@ func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point,
 				return Point{}, false
 			}
 		}
-		if i > 0 {
-			phys, ok = phys.stepScroll(cur)
+		if checkClips && cur.flags&flagClips != 0 {
+			rs, _ := cur.effectiveResolvedStyle()
+			dir := cur.effectiveLayoutDir()
+			if !pointInInsetRoundedClip(cur.bounds, resolvedBorderWidths(rs, dir), resolvedRadii(rs, dir), pt) {
+				return Point{}, false
+			}
+		}
+		if i == 0 {
+			continue
+		}
+		if isPinnedRowActive(cur) {
+			pt, phys, ok = unmapWindowPointThroughPinnedRow(t, cur, chain[i-1], pt, phys, checkClips)
 			if !ok {
 				return Point{}, false
 			}
-			if cur.flags&flagScrollable != 0 {
-				if sc := cur.scrollCold(); sc != nil {
-					pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
-				}
+			continue
+		}
+		phys, ok = phys.stepScroll(cur)
+		if !ok {
+			return Point{}, false
+		}
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
 			}
 		}
 	}
@@ -565,6 +610,13 @@ func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point,
 		return Point{}, false
 	}
 	return pt, true
+}
+
+// windowToNodeHitPoint maps a window-space point into target's hit-testing space
+// (unmapped by same-layer ancestor/self 2.5D effects, strict-ancestor scroll
+// shifts, and active PinnedRow projections, stopping at any Overlay host boundary).
+func windowToNodeHitPoint(t *treeStore, target *RenderNode, winPt Point) (Point, bool) {
+	return mapWindowPointToNode(t, target, winPt, false)
 }
 
 // windowToNodeLocal converts a window-space point into target's local coordinate

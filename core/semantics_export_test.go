@@ -2901,3 +2901,305 @@ func TestSemanticsTextLinkValuePresenceThreeFrames(t *testing.T) {
 		t.Fatalf("frame 3 (restored unset Value) got sem=%q ax=%q, want %q", s2.Value(), ax2.Value, href)
 	}
 }
+
+func TestSemanticsPresentationalDescendantsInvariants(t *testing.T) {
+	t.Parallel()
+
+	// Exercise nil guards on new helpers (D3612).
+	if nodeSemPresentationalDescendants(nil) || nodeSemPrunesDescendants(nil) || nodeUsesPresentationalCollectText(nil) {
+		t.Fatal("nil node helpers must return false")
+	}
+	if nodeUsesPresentationalCollectText(&RenderNode{}) || nodeSemPrunesDescendants(&RenderNode{}) {
+		t.Fatal("cold-nil node helpers must return false")
+	}
+
+	t.Run("invariant1_exclude_descendants_takes_precedence", func(t *testing.T) {
+		t.Parallel()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 160,
+			Root: Column(
+				WithSemantics(
+					NewSemantics().Role(RoleGroup).PresentationalDescendants(true).ExcludeDescendants(true).Build(),
+					Div().ID("both-group").Child(
+						Div().ID("both-child").Child(Text("ShouldNotCollect")),
+					),
+				),
+				WithSemantics(
+					NewSemantics().Role(RoleRadio).PresentationalDescendants(true).ExcludeDescendants(true).Build(),
+					Div().ID("both-radio").Child(
+						Text("RadioHiddenText"),
+					),
+				),
+			),
+		})
+		defer hc.Close()
+
+		st := hc.win.pipeline.tree.sem.tree
+		grp, ok := st.Find("both-group")
+		if !ok || grp.Label() != "" || grp.ChildCount() != 0 {
+			t.Fatalf("both-group got ok=%v label=%q children=%d, want ok, empty label, 0 children",
+				ok, grp.Label(), grp.ChildCount())
+		}
+		if _, found := st.Find("both-child"); found {
+			t.Fatal("both-child must be pruned when ExcludeDescendants and PresentationalDescendants are both set")
+		}
+		rad, ok := st.Find("both-radio")
+		if !ok || rad.Label() != "" || rad.ChildCount() != 0 {
+			t.Fatalf("both-radio got ok=%v label=%q children=%d, want ok, empty label, 0 children",
+				ok, rad.Label(), rad.ChildCount())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("invariant2_non_control_collect_text_cache_invalidation_and_toggle_lifecycle", func(t *testing.T) {
+		t.Parallel()
+		dynText := NewState("Initial")
+		presentational := NewState(true)
+		attachSem := NewState(true)
+		explicitLabel := NewState("")
+		hasExplicit := NewState(false)
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				inner := Div().ID("host").Style(NewStyle().Width(180).Height(40).Build()).Child(
+					Div().ID("inner-child").Child(Text(dynText.Get(cx))),
+				)
+				if !attachSem.Get(cx) {
+					return inner
+				}
+				sb := NewSemantics().Role(RoleGroup).PresentationalDescendants(presentational.Get(cx))
+				if hasExplicit.Get(cx) {
+					sb.Label(explicitLabel.Get(cx))
+				}
+				return WithSemantics(sb.Build(), inner)
+			}),
+		})
+		defer hc.Close()
+
+		// Frame 1: PresentationalDescendants(true) prunes inner-child and derives "Initial" on RoleGroup.
+		st := hc.win.pipeline.tree.sem.tree
+		host, ok := st.Find("host")
+		if !ok || host.Label() != "Initial" || host.ChildCount() != 0 {
+			t.Fatalf("frame 1 host: ok=%v label=%q children=%d", ok, host.Label(), host.ChildCount())
+		}
+		if _, found := st.Find("inner-child"); found {
+			t.Fatal("frame 1 inner-child must be pruned")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 1 VerifyIncremental: %v", err)
+		}
+
+		// Frame 2: Mutating descendant text inside fixed-size host must invalidate host's semantic cache via subDirtySemantics.
+		dynText.Set("Updated")
+		hc.Frame()
+		host, _ = hc.win.pipeline.tree.sem.tree.Find("host")
+		if got := host.Label(); got != "Updated" {
+			t.Fatalf("frame 2 host label = %q, want %q", got, "Updated")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 2 VerifyIncremental: %v", err)
+		}
+
+		// Frame 3: Explicit Label("") suppresses collectText even under PresentationalDescendants(true).
+		hasExplicit.Set(true)
+		explicitLabel.Set("")
+		hc.Frame()
+		host, _ = hc.win.pipeline.tree.sem.tree.Find("host")
+		if got := host.Label(); got != "" {
+			t.Fatalf("frame 3 explicit empty label got %q, want empty", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 3 VerifyIncremental: %v", err)
+		}
+
+		// Frame 4: Clear explicit label, turn PresentationalDescendants(false) -> inner-child reappears in Track B.
+		hasExplicit.Set(false)
+		presentational.Set(false)
+		hc.Frame()
+		st = hc.win.pipeline.tree.sem.tree
+		if _, found := st.Find("inner-child"); !found {
+			t.Fatal("frame 4 inner-child must reappear after PresentationalDescendants(false)")
+		}
+		host, _ = st.Find("host")
+		if got := host.Label(); got != "" {
+			t.Fatalf("frame 4 non-presentational RoleGroup label = %q, want empty", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 4 VerifyIncremental: %v", err)
+		}
+
+		// Frame 5: Re-enable PresentationalDescendants(true), then detach WithSemantics entirely (exercises nextRaw==nil visChanged).
+		presentational.Set(true)
+		hc.Frame()
+		if _, found := hc.win.pipeline.tree.sem.tree.Find("inner-child"); found {
+			t.Fatal("frame 5a inner-child must be pruned again")
+		}
+		attachSem.Set(false)
+		hc.Frame()
+		if _, found := hc.win.pipeline.tree.sem.tree.Find("inner-child"); !found {
+			t.Fatal("frame 5b inner-child must reappear after detaching WithSemantics")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 5b VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("invariant3_skips_label_boundaries_while_respecting_visibility_redaction_overlay_and_exclude", func(t *testing.T) {
+		t.Parallel()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: WithSemantics(
+				NewSemantics().Role(RoleRadio).PresentationalDescendants(true).Build(),
+				Div().ID("rich-radio").Style(NewStyle().Width(260).Height(120).Build()).Children(
+					WithSemantics(NewSemantics().Role(RoleParagraph).Build(), Div(Text("ParaText"))),
+					WithSemantics(NewSemantics().Role(RoleListItem).Build(), Div(Text("ItemText"))),
+					WithSemantics(NewSemantics().Role(RoleStatus).Build(), Div(Text("StatusText"))),
+					WithSemantics(NewSemantics().Live(LivePolite).Build(), Div(Text("LiveText"))),
+					Text("PrivText").Private(),
+					// Must still be skipped:
+					WithSemantics(NewSemantics().Hidden(true).Build(), Text("SemHiddenText")),
+					Div().Style(NewStyle().Hidden(true).Build()).Child(Text("DisplayNoneText")),
+					Div().Style(NewStyle().Opacity(0).Build()).Child(Text("ZeroOpacityText")),
+					Div().Private().Child(
+						ErrorBoundary(
+							func(*Cx) Element { panic("boom") },
+							func(error, func()) Element { return Text("RedactedText") },
+						),
+					),
+					WithSemantics(NewSemantics().ExcludeDescendants(true).Build(), Div(Text("SubExcludedText"))),
+					Rich(Span("LinkText").Href("https://example.com")),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 10, Y: 10},
+						Content:  func(*Cx) Element { return Div().ID("ov-indep").Child(Text("OverlayText")) },
+					}),
+				),
+			),
+		})
+		defer hc.Close()
+
+		st := hc.win.pipeline.tree.sem.tree
+		rad, ok := st.Find("rich-radio")
+		if !ok {
+			t.Fatal("rich-radio must be exported")
+		}
+		want := "ParaText ItemText StatusText LiveText PrivText LinkText"
+		if rad.Label() != want {
+			t.Fatalf("rich-radio Label = %q, want %q", rad.Label(), want)
+		}
+		if !rad.Private() {
+			t.Fatal("rich-radio must lift Private() from collected private descendant text")
+		}
+		if rad.ChildCount() != 0 {
+			t.Fatalf("rich-radio must prune all same-layer descendants, got %d children", rad.ChildCount())
+		}
+		// Independent overlay layer remains exported.
+		if _, found := st.Find("ov-indep"); !found {
+			t.Fatal("independent Overlay child must remain exported")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("invariant4_relation_target_boundaries_and_host_as_relation_target", func(t *testing.T) {
+		t.Parallel()
+		hostRef := NewRef()
+		prunedChildRef := NewRef()
+		activePrunedRef := NewRef()
+		hostText := NewState("Plan Pro")
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  300,
+			Height: 200,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					WithSemantics(
+						NewSemantics().Role(RoleGroup).PresentationalDescendants(true).Build(),
+						Div().ID("pres-host").Ref(hostRef).Children(
+							WithSemantics(NewSemantics().Role(RoleParagraph).Build(),
+								Div().ID("pruned-lbl").Ref(prunedChildRef).Child(Text(hostText.Get(cx)))),
+							WithSemantics(NewSemantics().Role(RoleOption).Build(),
+								Div().ID("pruned-opt").Ref(activePrunedRef).Child(Text("Monthly"))),
+						),
+					),
+					// Host referencing pruned descendant targets: must be dropped from LabelledBy/DescribedBy/ActiveDescendant.
+					WithSemantics(
+						NewSemantics().Role(RoleButton).
+							LabelledBy(prunedChildRef).
+							DescribedBy(prunedChildRef).
+							ActiveDescendant(activePrunedRef).Build(),
+						Div().ID("ref-pruned").Style(NewStyle().Width(80).Height(30).Build()),
+					),
+					// Host referencing pres-host itself: must resolve pres-host and extract presentational text via collectText.
+					WithSemantics(
+						NewSemantics().Role(RoleButton).LabelledBy(hostRef).Build(),
+						Div().ID("ref-host-lbl").Style(NewStyle().Width(80).Height(30).Build()),
+					),
+					WithSemantics(
+						NewSemantics().Role(RoleButton).Label("Subscribe").DescribedBy(hostRef).Build(),
+						Div().ID("ref-host-desc").Style(NewStyle().Width(80).Height(30).Build()),
+					),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		st := hc.win.pipeline.tree.sem.tree
+		if _, found := st.Find("pruned-lbl"); found {
+			t.Fatal("strict descendant pruned-lbl must not exist in Track B")
+		}
+		if _, found := st.Find("pruned-opt"); found {
+			t.Fatal("strict descendant pruned-opt must not exist in Track B")
+		}
+		refPruned, ok := st.Find("ref-pruned")
+		if !ok {
+			t.Fatal("ref-pruned must be exported")
+		}
+		if refPruned.LabelledByIDCount() != 0 || refPruned.DescribedByIDCount() != 0 || refPruned.ActiveDescendantID() != "" {
+			t.Fatalf("pruned descendants leaked into relations: lb=%d db=%d ad=%q",
+				refPruned.LabelledByIDCount(), refPruned.DescribedByIDCount(), refPruned.ActiveDescendantID())
+		}
+
+		refHostLbl, _ := st.Find("ref-host-lbl")
+		if got := refHostLbl.Label(); got != "Plan Pro Monthly" {
+			t.Fatalf("ref-host-lbl derived label = %q, want %q", got, "Plan Pro Monthly")
+		}
+		if refHostLbl.LabelledByIDCount() != 1 || refHostLbl.LabelledByID(0) != "pres-host" {
+			t.Fatalf("ref-host-lbl LabelledByIDs count=%d id0=%q, want [pres-host]",
+				refHostLbl.LabelledByIDCount(), refHostLbl.LabelledByID(0))
+		}
+		refHostDesc, _ := st.Find("ref-host-desc")
+		if got := refHostDesc.Description(); got != "Plan Pro Monthly" {
+			t.Fatalf("ref-host-desc derived description = %q, want %q", got, "Plan Pro Monthly")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 1 VerifyIncremental: %v", err)
+		}
+
+		// Updating descendant text under pres-host propagates to both pres-host and relation hosts.
+		hostText.Set("Plan Max")
+		hc.Frame()
+		st = hc.win.pipeline.tree.sem.tree
+		presHost, _ := st.Find("pres-host")
+		if got := presHost.Label(); got != "Plan Max Monthly" {
+			t.Fatalf("frame 2 pres-host label = %q, want %q", got, "Plan Max Monthly")
+		}
+		refHostLbl, _ = st.Find("ref-host-lbl")
+		if got := refHostLbl.Label(); got != "Plan Max Monthly" {
+			t.Fatalf("frame 2 ref-host-lbl label = %q, want %q", got, "Plan Max Monthly")
+		}
+		refHostDesc, _ = st.Find("ref-host-desc")
+		if got := refHostDesc.Description(); got != "Plan Max Monthly" {
+			t.Fatalf("frame 2 ref-host-desc description = %q, want %q", got, "Plan Max Monthly")
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("frame 2 VerifyIncremental: %v", err)
+		}
+	})
+}

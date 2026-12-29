@@ -122,7 +122,7 @@ func textParticipantVisibleContentBox(t *treeStore, chain []*RenderNode, has25D 
 		partBox = paddingBoxRect(part.bounds, resolvedBorderWidths(rs, part.effectiveLayoutDir()))
 	}
 	if has25D {
-		clip, okClip := computeNodeLocalClip25D(chain, scale, nodeHasLiveMovingScale)
+		clip, okClip := computeNodeLocalClip25D(t, chain, scale, nodeHasLiveMovingScale)
 		if !okClip {
 			return Rect{}, Rect{}, false
 		}

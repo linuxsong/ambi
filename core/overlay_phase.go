@@ -777,6 +777,9 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if root == nil {
 			continue
 		}
+		if shouldSyncMainPinnedRows(len(p.tree.pinnedRowIDs), st.forceStyleAndLayout, st.phase1Ran, st.mainRecovered, mainLayoutsRan, st.vpChanged, p.pendingBindingsSync, p.styleTx.effectActiveChanged) {
+			p.syncPinnedRowBindingsForDomain(st, nil, 0, st.scale)
+		}
 		p.processScrollCommandsForDomain(st, nil, 0)
 		needOverlay := st.forceOverlays ||
 			st.phase1Ran ||
@@ -1007,6 +1010,9 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				st.recordRelocatedOverlay(p.tree, ovNode.id)
 				didLayout = true
 			}
+		}
+		if len(p.tree.pinnedRowIDs) > 0 && (needStyle || didLayout || ctx.vpChanged || p.pendingBindingsSync) {
+			p.syncPinnedRowBindingsForDomain(st, nil, ovNode.id, ctx.scale)
 		}
 		p.processScrollCommandsForDomain(st, nil, ovNode.id)
 		if didLayout || ctx.vpChanged || ov.ovDirty&ovDirtySummary != 0 {
@@ -1460,8 +1466,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		}
 	}
 
+	hadStyleWork := ov.ovDirty&ovDirtyStyle != 0 || ov.pendingInhMask != 0
 	styleCtx := overlayInheritedCtxWithFallback(ov, ctx.baseTheme, ctx.baseDir)
-	_, needRestart, styleErr := p.runOverlayStylePhase(ovNode, styleCtx, s, tx, needBuild && ctx.forceAll)
+	styleRecovered, needRestart, styleErr := p.runOverlayStylePhase(ovNode, styleCtx, s, tx, needBuild && ctx.forceAll)
 	if styleErr != nil {
 		panic(styleErr)
 	}
@@ -1495,6 +1502,9 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		return ovStepRejectedOrInactive
 	}
 
+	if len(p.tree.pinnedRowIDs) > 0 && (needBuild || !prevActive || hadStyleWork || styleRecovered || didLayout || ctx.vpChanged || ctx.forceAll || p.pendingBindingsSync) {
+		p.syncPinnedRowBindingsForDomain(tx, s, ovNode.id, ctx.scale)
+	}
 	p.processScrollCommandsForDomain(tx, s, ovNode.id)
 	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, didLayout || ctx.vpChanged || needBuild || ctx.forceAll)
 	if ov.ovDirty&ovDirtyPaint != 0 || needBuild || !prevActive || didLayout {

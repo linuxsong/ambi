@@ -30,6 +30,7 @@ type EnvironmentContext interface {
 // *computedContext intentionally does not implement FrameClock.
 type FrameClock interface {
 	ReadContext
+	hasAnimationClock() bool
 	frameTime() time.Time
 	stillMoving()
 	wakeAt(time.Time)
@@ -39,12 +40,16 @@ type FrameClock interface {
 
 // AnimationTime returns the current frame timestamp from fc and marks the
 // active consumer as animating so the pipeline continues scheduling frames.
-// Returns the zero time when fc is nil.
+// Returns the zero time without marking animation active when fc is nil or
+// belongs to a headless window without a manual clock.
 func AnimationTime(fc FrameClock) time.Time {
 	if fc == nil {
 		return time.Time{}
 	}
 	checkReadAllowed(fc, "AnimationTime")
+	if !fc.hasAnimationClock() {
+		return time.Time{}
+	}
 	fc.stillMoving()
 	return fc.frameTime()
 }
@@ -1376,6 +1381,16 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	return nil, false
 }
 
+func (cx *Cx) hasAnimationClock() bool {
+	if cx == nil {
+		return false
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return !cx.tree.verifyNoAnimClock
+	}
+	return windowHasAnimationClock(cx.win)
+}
+
 func (cx *Cx) frameTime() time.Time {
 	if cx == nil {
 		return time.Time{}
@@ -1551,6 +1566,7 @@ type paintReadCtx struct {
 	motionModeVal  platform.MotionMode
 	motionEpochVal motionEpochState
 	verifyArena    bool
+	noAnimClock    bool
 }
 
 func (c *paintReadCtx) canRecordAnimClock() bool {
@@ -1577,6 +1593,10 @@ func (c *paintReadCtx) recordRead(dep depNode) {
 		return
 	}
 	c.readTarget.record(dep)
+}
+
+func (c *paintReadCtx) hasAnimationClock() bool {
+	return c != nil && !c.noAnimClock
 }
 
 func (c *paintReadCtx) frameTime() time.Time {
@@ -1629,6 +1649,7 @@ type verifyReadContext struct {
 	motionModeVal     platform.MotionMode
 	motionEpochVal    motionEpochState
 	hasMotionSnapshot bool
+	noAnimClock       bool
 	checks            map[depNode]any
 	propsOverrides    map[any]any
 }
@@ -1645,6 +1666,10 @@ func (v *verifyReadContext) readEnvironment(keyID uint32) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+func (v *verifyReadContext) hasAnimationClock() bool {
+	return v != nil && !v.noAnimClock
 }
 
 func (v *verifyReadContext) frameTime() time.Time {

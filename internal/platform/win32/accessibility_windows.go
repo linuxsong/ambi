@@ -55,8 +55,12 @@ type accessKitWindow struct {
 
 var accessKitUnavailableOnce sync.Once
 
+func accessibilityDisabled() bool {
+	return os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0"
+}
+
 func loadWindowAccessKit() *accesskit.Library {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+	if accessibilityDisabled() || accesskit.DisabledByBundle() {
 		return nil
 	}
 	lib, err := accesskit.Load()
@@ -73,7 +77,7 @@ func (w *window) initAccessibility() {
 	if w.closed || w.hwnd == 0 {
 		return
 	}
-	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+	if accessibilityDisabled() {
 		return
 	}
 	if os.Getenv("AMBI_WIN32_UIA") == "1" {

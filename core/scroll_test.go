@@ -3332,7 +3332,7 @@ func TestScrollOverlayHostRejectedAndUnshiftedCoords(t *testing.T) {
 	if !gotOK || gotBounds != want {
 		t.Fatalf("Cx.NodeBounds(ov-host) = (%+v, %v), want (%+v, true)", gotBounds, gotOK, want)
 	}
-	prevBounds, prevOK := nodePrevWindowBounds(ovNode)
+	prevBounds, prevOK := nodePrevWindowBounds(hc.win.pipeline.tree, ovNode)
 	if !prevOK || prevBounds != ovNode.prevBounds {
 		t.Fatalf("nodePrevWindowBounds(ov-host) = (%+v, %v), want (%+v, true)", prevBounds, prevOK, ovNode.prevBounds)
 	}

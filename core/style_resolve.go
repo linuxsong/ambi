@@ -415,6 +415,10 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 		p.syncEditableStyle(n, rs, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh
@@ -630,6 +634,9 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 
 	p.tree.bumpSelTopoGenIfEligibilityChanged(prevFlags, n.flags, prevOpacity, n.opacity)
 	nextEffScale, nextEffRot, nextEffActive := nodeVisualEffect(n)
+	if prevEffActive != nextEffActive {
+		p.styleTx.effectActiveChanged = true
+	}
 	effChanged := prevEffActive != nextEffActive || (nextEffActive && (prevEffScale != nextEffScale || prevEffRot != nextEffRot))
 	nextMovingScale := p.paintWantScaleLayer(n)
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevMovingScale != nextMovingScale)
@@ -640,6 +647,10 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 		p.syncEditableStyle(n, dst, nextCtx, effMask, prevDir != nextCtx.layoutDir)
 	case kindCanvas:
 		p.syncCanvasColdFromStyle(n, nextCtx, effMask)
+	case kindPinnedRow:
+		if effMask&inhTheme != 0 {
+			p.tree.markDirty(n, dirtyPaint)
+		}
 	default:
 	}
 	return nextCtx, childInh
@@ -663,6 +674,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			motionModeVal:  p.effectiveMotionMode(),
 			motionEpochVal: p.effectiveMotionEpoch(),
 			verifyArena:    p.verifyOnly,
+			noAnimClock:    !p.hasAnimationClock(),
 		}
 		defer func() {
 			p.paintRC.theme = nil
@@ -726,6 +738,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		motionModeVal:  p.effectiveMotionMode(),
 		motionEpochVal: p.effectiveMotionEpoch(),
 		verifyArena:    p.verifyOnly,
+		noAnimClock:    !p.hasAnimationClock(),
 	}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()

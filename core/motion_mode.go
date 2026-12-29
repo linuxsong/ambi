@@ -52,8 +52,12 @@ func motionModeAllowsAxis(mode platform.MotionMode, axis motionEpochAxis) bool {
 	}
 }
 
+func windowHasAnimationClock(win *Window) bool {
+	return !(win != nil && win.headless && (win.pipeline == nil || !win.pipeline.manualClock))
+}
+
 func effectiveMotionMode(app *App, win *Window) platform.MotionMode {
-	if win != nil && win.headless && (win.pipeline == nil || !win.pipeline.manualClock) {
+	if !windowHasAnimationClock(win) {
 		return platform.MotionInstant
 	}
 	if app != nil {
@@ -70,6 +74,16 @@ func effectiveMotionEpoch(app *App) motionEpochState {
 		movementVersion:  app.motion.movementVersion,
 		allMotionVersion: app.motion.allMotionVersion,
 	}
+}
+
+func (p *framePipeline) hasAnimationClock() bool {
+	if p == nil {
+		return true
+	}
+	if p.verifyOnly && p.tree != nil {
+		return !p.tree.verifyNoAnimClock
+	}
+	return windowHasAnimationClock(p.win)
 }
 
 func (p *framePipeline) effectiveMotionMode() platform.MotionMode {

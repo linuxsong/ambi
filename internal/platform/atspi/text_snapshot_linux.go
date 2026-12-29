@@ -856,13 +856,14 @@ func buildWindowSnapshotWithText(
 		return nil, nil, "", nil, true
 	}
 	return &winSnapshot{
-		winID:     winID,
-		winEpoch:  winEpoch,
-		pubEpoch:  pubEpoch,
-		order:     order,
-		rootID:    rootNode.id,
-		nodes:     bc.nodes,
-		sortedIDs: sortedIDs,
+		winID:        winID,
+		winEpoch:     winEpoch,
+		pubEpoch:     pubEpoch,
+		order:        order,
+		rootID:       rootNode.id,
+		windowActive: winFocused,
+		nodes:        bc.nodes,
+		sortedIDs:    sortedIDs,
 	}, bc.nextKeys, bc.focusedFieldID, nextCache, false
 }
 

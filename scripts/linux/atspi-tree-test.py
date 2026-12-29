@@ -885,6 +885,8 @@ def main():
         return
     if not (args.scenario and args.gallery and args.library):
         parser.error("scenario, gallery, and library are required")
+    if args.native_atspi and args.scenario == "missing-library":
+        parser.error("--native-atspi cannot be combined with missing-library before Stage 2B")
     enabled = args.scenario != "disabled-bus"
     registry = Registry(enabled)
     assert not registry.events(), "private registry already has listeners"

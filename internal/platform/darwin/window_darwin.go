@@ -1418,7 +1418,7 @@ func (w *window) deliverFrame(info platform.FrameInfo) bool {
 		if kit.adapter.Invalidate() || kit.updateNeeded {
 			w.scheduleAccessKitUpdate()
 		}
-	} else if !w.ax.disabled && w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
+	} else if w.ax.active && w.ax.updateNeeded && !w.ax.activating && !w.ax.inQuery {
 		w.scheduleAXFlush()
 	}
 	w.scheduleFrame()

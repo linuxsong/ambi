@@ -920,4 +920,19 @@ func TestAccessibilityEnvPrecedence(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a11y_1_allows_uia_1", func(t *testing.T) {
+		t.Setenv("AMBI_A11Y", "1")
+		t.Setenv("AMBI_ACCESSKIT", "")
+		t.Setenv("AMBI_WIN32_UIA", "1")
+		t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+		w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+		w.initAccessibility()
+		if w.ax == nil || w.ax.adapter == nil {
+			t.Fatal("AMBI_A11Y=1 + AMBI_WIN32_UIA=1 did not initialize UIA bridge")
+		}
+		if _, ok := w.ax.adapter.(*uiaBridge); !ok {
+			t.Fatalf("adapter type = %T, want *uiaBridge", w.ax.adapter)
+		}
+	})
 }

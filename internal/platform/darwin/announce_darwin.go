@@ -17,14 +17,11 @@ var _ platform.Announcer = (*window)(nil)
 // notification gated by the cached NSWorkspace.isVoiceOverEnabled state.
 func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
 	assertMain("Announce")
-	if message == "" || w.app == nil || !w.live() || w.hidden {
+	if message == "" || w.app == nil || !w.app.voiceOverEnabled || !w.live() || w.hidden {
 		return platform.AnnounceNoListener
 	}
 	if w.ax.disabled {
 		return platform.AnnounceUnsupported
-	}
-	if !w.app.voiceOverEnabled {
-		return platform.AnnounceNoListener
 	}
 	if w.app.nsApp == 0 || nsAccessibilityPostNotificationWithUserInfo == nil ||
 		nsAccessibilityAnnouncementRequestedNotification == 0 ||

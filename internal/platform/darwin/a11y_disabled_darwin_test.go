@@ -124,7 +124,19 @@ func TestAccessibilityEnvDisabledUnit(t *testing.T) {
 		}
 		w.axTextSelected("field")
 
-		// Announce returns AnnounceUnsupported with zero allocations even when VoiceOver is enabled.
+		// No listener takes precedence over AMBI_A11Y=0 with zero allocations (ADR-104 / Win32 parity).
+		w.app.voiceOverEnabled = false
+		offAllocs := testing.AllocsPerRun(100, func() {
+			if got := w.Announce("Muted", false); got != platform.AnnounceNoListener {
+				mainFatalf("VoiceOver-off disabled Announce = %v, want AnnounceNoListener", got)
+			}
+		})
+		if offAllocs != 0 {
+			mainFatalf("VoiceOver-off disabled Announce allocs = %v, want 0", offAllocs)
+		}
+
+		// With a listener active, AMBI_A11Y=0 returns AnnounceUnsupported with zero allocations.
+		w.app.voiceOverEnabled = true
 		allocs := testing.AllocsPerRun(100, func() {
 			if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
 				mainFatalf("Announce = %v, want AnnounceUnsupported", got)
@@ -201,14 +213,22 @@ func TestGUIAccessibilityDisabledAndCompat(t *testing.T) {
 						mainFatalf("AMBI_A11Y=0 activated native AX: publishes=%v active=%v pubChanges=%d",
 							w.PublishesAccessibility(), w.ax.active, h.pubChanges)
 					}
+					origVO := gui.voiceOverEnabled
+					defer func() {
+						gui.voiceOverEnabled = origVO
+						w.hidden = true
+					}()
 					if got := w.Announce("Hidden", false); got != platform.AnnounceNoListener {
 						mainFatalf("AMBI_A11Y=0 hidden Announce = %v, want AnnounceNoListener", got)
 					}
 					w.hidden = false
-					got := w.Announce("Muted", false)
-					w.hidden = true
-					if got != platform.AnnounceUnsupported {
-						mainFatalf("AMBI_A11Y=0 Announce = %v, want AnnounceUnsupported", got)
+					gui.voiceOverEnabled = false
+					if got := w.Announce("Muted", false); got != platform.AnnounceNoListener {
+						mainFatalf("AMBI_A11Y=0 VoiceOver-off Announce = %v, want AnnounceNoListener", got)
+					}
+					gui.voiceOverEnabled = true
+					if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
+						mainFatalf("AMBI_A11Y=0 VoiceOver-on Announce = %v, want AnnounceUnsupported", got)
 					}
 					return
 				}

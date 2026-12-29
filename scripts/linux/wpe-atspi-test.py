@@ -135,7 +135,7 @@ def detect_atspi_version():
             parsed = parse_atspi_version(res.stdout.strip())
             if parsed is not None:
                 return parsed, res.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
     return None, "unknown"
 
@@ -212,7 +212,7 @@ def read_process_tree_pids(root_pid, proc_root="/proc"):
     return allowed
 
 
-def evaluate_wpe_atspi_nodes(nodes, target_pid, allowed_wpe_pids, disable_a11y=False):
+def evaluate_wpe_atspi_nodes(nodes, target_pid, allowed_wpe_pids, disable_a11y=False, target_app_present=False):
     ambi_flags = tuple(
         any(owner_pid == target_pid and marker in name for _, _, owner_pid, _, name in nodes)
         for marker in AMBI_NODE_MARKERS
@@ -221,13 +221,16 @@ def evaluate_wpe_atspi_nodes(nodes, target_pid, allowed_wpe_pids, disable_a11y=F
         any(owner_pid in allowed_wpe_pids and marker in name for _, _, owner_pid, _, name in nodes)
         for marker in WPE_NODE_MARKERS
     )
+    has_target_app = bool(target_app_present) or any(owner_pid == target_pid for _, _, owner_pid, _, _ in nodes)
     flags = ambi_flags + wpe_flags
     if disable_a11y:
-        return (all(wpe_flags) and not any(ambi_flags)), flags
+        return (all(wpe_flags) and not any(ambi_flags) and not has_target_app), flags
     return all(flags), flags
 
 
-def walk(bus, dest, owner_pid, path, depth, max_depth, seen, out):
+def walk(bus, dest, owner_pid, path, depth, max_depth, seen, out, pid_cache=None, allowed_pids=None):
+    if pid_cache is None:
+        pid_cache = {dest: owner_pid}
     key = (dest, path)
     if depth > max_depth or key in seen:
         return
@@ -248,8 +251,17 @@ def walk(bus, dest, owner_pid, path, depth, max_depth, seen, out):
     except GLib.Error:
         return
     for child_dest, child_path in children[:64]:
-        if child_dest and child_path:
-            walk(bus, child_dest, owner_pid, child_path, depth + 1, max_depth, seen, out)
+        if not child_dest or not child_path:
+            continue
+        if child_dest != dest:
+            if child_dest not in pid_cache:
+                pid_cache[child_dest] = connection_pid(bus, child_dest)
+            child_pid = pid_cache[child_dest]
+            if child_pid is None or (allowed_pids is not None and child_pid not in allowed_pids):
+                continue
+        else:
+            child_pid = owner_pid
+        walk(bus, child_dest, child_pid, child_path, depth + 1, max_depth, seen, out, pid_cache, allowed_pids)
 
 
 def read_log_tail(logf, limit=65536):
@@ -335,37 +347,46 @@ def main():
     )
     active_pid = [None]
     wpe_ready_since = [None]
+    target_app_seen = [False]
 
     def poll_atspi():
         target_pid = active_pid[0]
         allowed_wpe_pids = read_process_tree_pids(target_pid)
         nodes = []
         seen = set()
+        pid_cache = {}
+        target_app_present = False
         try:
             apps, = call(a11y_bus, REGISTRY, ROOT, ACCESSIBLE, "GetChildren")
         except GLib.Error:
             apps = []
         for dest, path in apps:
-            owner_pid = connection_pid(a11y_bus, dest)
+            if dest not in pid_cache:
+                pid_cache[dest] = connection_pid(a11y_bus, dest)
+            owner_pid = pid_cache[dest]
             if owner_pid is None or owner_pid not in allowed_wpe_pids:
                 continue
-            walk(a11y_bus, dest, owner_pid, path, 0, 12, seen, nodes)
+            if owner_pid == target_pid:
+                target_app_present = True
+            walk(a11y_bus, dest, owner_pid, path, 0, 12, seen, nodes, pid_cache=pid_cache, allowed_pids=allowed_wpe_pids)
+        target_app_seen[0] = target_app_present
         done, flags = evaluate_wpe_atspi_nodes(
             nodes,
             target_pid,
             allowed_wpe_pids,
             disable_a11y=args.disable_a11y,
+            target_app_present=target_app_present,
         )
         if args.disable_a11y:
-            if any(flags[:3]):
-                return True, (nodes, flags)
+            if target_app_present or any(flags[:3]):
+                return True, (nodes, flags, target_app_present)
             if done:
                 now = time.monotonic()
                 if wpe_ready_since[0] is None:
                     wpe_ready_since[0] = now
-                return (now - wpe_ready_since[0]) >= 0.3, (nodes, flags)
+                return (now - wpe_ready_since[0]) >= 0.3, (nodes, flags, target_app_present)
             wpe_ready_since[0] = None
-        return done, (nodes, flags)
+        return done, (nodes, flags, target_app_present)
 
     with tempfile.TemporaryDirectory(prefix="ambi-wpe-atspi-") as tmpdir:
         ok, result, tail = run_fixture_with_log(
@@ -376,7 +397,7 @@ def main():
             poll_interval=0.15,
             on_spawn=lambda pid: active_pid.__setitem__(0, pid),
         )
-        last_nodes, flags = result if result is not None else ([], (False,) * 5)
+        last_nodes, flags, target_app_present = result if result is not None else ([], (False,) * 5, target_app_seen[0])
         (
             found_accesskit_window,
             found_accesskit_btn,
@@ -385,7 +406,10 @@ def main():
             found_web_button,
         ) = flags
 
-        print(f"backend={args.backend} target_pid={active_pid[0]} disable_a11y={args.disable_a11y} total_atspi_nodes={len(last_nodes)}")
+        print(
+            f"backend={args.backend} target_pid={active_pid[0]} disable_a11y={args.disable_a11y} "
+            f"target_app_present={target_app_present} total_atspi_nodes={len(last_nodes)}"
+        )
         print(
             f"found_accesskit_window={found_accesskit_window} found_accesskit_btn={found_accesskit_btn} "
             f"found_accesskit_status={found_accesskit_status} found_web_heading={found_web_heading} "
@@ -394,7 +418,11 @@ def main():
         for depth, dest, owner_pid, role, name in last_nodes:
             if name:
                 print(f"{'  ' * depth}[{role}] {name!r} ({dest}, pid={owner_pid})")
-        passed = ok and ((not any(flags[:3]) and all(flags[3:])) if args.disable_a11y else all(flags))
+        passed = ok and (
+            (not target_app_present and not any(flags[:3]) and all(flags[3:]))
+            if args.disable_a11y
+            else all(flags)
+        )
         if not passed:
             if tail:
                 print(f"fixture log tail:\n{tail}", file=sys.stderr)

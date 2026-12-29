@@ -17,6 +17,7 @@ import (
 
 func TestX11AccessibilityBounds(t *testing.T) {
 	requireX11(t)
+	t.Setenv("AMBI_A11Y", "")
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	runHarness(t, func(h *harness) {
 		xlib, err := purego.Dlopen("libX11.so.6", purego.RTLD_NOW|purego.RTLD_LOCAL)
@@ -129,6 +130,7 @@ func TestX11AccessibilityBoundsAdapter(t *testing.T) {
 	(&window{closed: true, publishAccessibility: true, accessibility: &windowAccessibility{adapter: stubNoBoundsAdapter{}, boundsDirty: true}}).syncAccessibilityBounds()
 
 	// AMBI_ACCESSKIT=0 overrides AMBI_ATSPI_NATIVE=1; AMBI_ATSPI_NATIVE=1 needs no .so.
+	t.Setenv("AMBI_A11Y", "")
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	t.Setenv("AMBI_ATSPI_NATIVE", "1")
 	wOptOut := &window{p: &plat{scale: 1}, h: &recorder{}}

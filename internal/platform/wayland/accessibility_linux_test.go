@@ -89,6 +89,7 @@ func testWaylandPlatform() *Platform {
 }
 
 func TestWaylandAccessibilityOptOutAndMissingLibrary(t *testing.T) {
+	t.Setenv("AMBI_A11Y", "")
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	w := &window{p: testWaylandPlatform(), handler: &accessibilityHandler{}}
 	w.initAccessibility()

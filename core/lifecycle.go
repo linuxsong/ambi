@@ -144,10 +144,12 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
-	if tx != nil && enclosingOverlay(bn) != nil {
+	oldChildren := bn.children
+	deferDetach := seedSnap != nil && seedSnap.deferDetachBoundaryID == bn.id
+	if !deferDetach && tx != nil && enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
-		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+		collectPurgedFaultMeta(oldChildren, bn.id, nil, &meta)
 		if extraPurged != nil {
 			for _, id := range extraPurged.deadOverlayIDs {
 				meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
@@ -159,14 +161,16 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 			recordPurgedHostEntries(extraPurged.refs, extraPurged.nodeIDs, survivingHostOvID, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 		}
 	}
-	tx.purgeBuiltOverlaysInSubtree(bn.children)
+	tx.purgeBuiltOverlaysInSubtree(oldChildren)
 	if s != nil {
-		p.purgeSubtreeFromOverlayMaps(bn.children, s)
+		p.purgeSubtreeFromOverlayMaps(oldChildren, s)
 	}
 	if seedSnap != nil {
-		purgeSubtreeFromDomainMaps(bn.children, seedSnap.asDomainMaps(), nil)
+		purgeSubtreeFromDomainMaps(oldChildren, seedSnap.asDomainMaps(), nil)
 	}
-	p.stageSubtreeUnmount(bn.children)
+	if !deferDetach {
+		p.stageSubtreeUnmount(oldChildren)
+	}
 	bn.children = nil
 	b.failed = true
 	b.err = err
@@ -198,6 +202,11 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 		p.seedBoundaryMapsFromPhase3bSnap(st, tx, seedSnap)
 	} else {
 		p.seedBoundaryMaps(st, seedMode, s, tx)
+	}
+	if deferDetach {
+		for _, old := range oldChildren {
+			p.tree.releaseFailedSubtree(st, old, bn)
+		}
 	}
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
@@ -350,6 +359,11 @@ func syncSeedSnapMap[K comparable](t *treeStore, dst *map[K]NodeID, seen map[K]N
 		}
 		(*dst)[k] = id
 	}
+	for k, id := range *dst {
+		if t.arena.resolve(id) == nil {
+			delete(*dst, k)
+		}
+	}
 }
 
 func syncPhase3bSeedSnapAfterRecovery(t *treeStore, st *phase1State, snap *phase3bSeedSnap) {
@@ -372,6 +386,11 @@ func syncPhase3bSeedSnapAfterRecovery(t *treeStore, st *phase1State, snap *phase
 				snap.frameGKs = make(map[GlobalKey]NodeID, 4)
 			}
 			snap.frameGKs[gk] = id
+		}
+	}
+	for gk, id := range snap.frameGKs {
+		if id != 0 && t.arena.resolve(id) == nil {
+			delete(snap.frameGKs, gk)
 		}
 	}
 	syncSeedSnapMap(t, &snap.frameRefs, st.seenRefs, st.activeNodes)
@@ -781,7 +800,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		presentSt.recordPhase1Handles(st, hadDeferred)
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++

@@ -55,6 +55,20 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 		t.Fatalf("overflow clamp physW = %d, want MaxInt32", physW)
 	}
 
+	// Non-positive or non-finite scales guard against NaN/Inf propagation.
+	pInf32 := float32(math.Inf(1))
+	nInf32 := float32(math.Inf(-1))
+	for _, badScale := range []float32{0, -1.5, nan32, pInf32, nInf32} {
+		if logW, physW := QuantizeBorderWidth(1.5, badScale); logW != 1.5 || physW != 0 {
+			t.Fatalf("QuantizeBorderWidth(1.5, %v) = (%v, %d), want (1.5, 0)", badScale, logW, physW)
+		}
+		rawBorder := Rect[Dimension]{Left: Length(2), Right: Length(2), Top: Length(2), Bottom: Length(2)}
+		logR, physR := resolveBorder(rawBorder, none, badScale)
+		if logR != (Rect[float32]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
+			t.Fatalf("resolveBorder(badScale=%v) = (%+v, %+v), want unquantized raw + zero phys", badScale, logR, physR)
+		}
+	}
+
 	// roundPhysCoord clamps both bounds, guards NaN, and rounds halves toward +inf.
 	if got := roundPhysCoord(math.NaN(), 2); got != 0 {
 		t.Fatalf("roundPhysCoord(NaN) = %d, want 0", got)

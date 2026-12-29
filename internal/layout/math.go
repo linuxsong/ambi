@@ -483,6 +483,9 @@ func QuantizeBorderWidth(w, scale float32) (logical float32, phys int32) {
 		}
 		return w, 0
 	}
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
+		return w, 0
+	}
 	s := float64(scale)
 	scaled := math.Floor(float64(w) * s)
 	switch {
@@ -502,7 +505,7 @@ func QuantizeBorderWidth(w, scale float32) (logical float32, phys int32) {
 // widths (zero when scale <= 0).
 func resolveBorder(r Rect[Dimension], ctx optF32, scale float32) (Rect[float32], Rect[int32]) {
 	raw := resolveRectOrZero(r, ctx)
-	if scale <= 0 {
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
 		return raw, Rect[int32]{}
 	}
 	var logical Rect[float32]

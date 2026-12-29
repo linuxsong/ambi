@@ -1766,7 +1766,7 @@ func hasSkippedVirtualAncestor(start, stop *RenderNode, skipped map[NodeID]struc
 }
 
 func (p *framePipeline) isScrollCmdSkipped(cmd scrollCommand, domNode *RenderNode, skipped map[NodeID]struct{}) bool {
-	if len(skipped) == 0 || domNode == nil {
+	if len(skipped) == 0 || domNode == nil || cmd.kind == scrollCmdFlash {
 		return false
 	}
 	if isIntoViewCmdKind(cmd.kind) {
@@ -1775,16 +1775,7 @@ func (p *framePipeline) isScrollCmdSkipped(cmd scrollCommand, domNode *RenderNod
 	if _, ok := skipped[domNode.id]; ok {
 		return true
 	}
-	if cmd.kind == scrollCmdFlash {
-		return false
-	}
-	start := domNode.parentPtr
-	if cmd.kind == scrollCmdToNode {
-		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
-		if targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget); same {
-			start = targetGeom.parentPtr
-		}
-	}
+	start := p.scrollCmdAncestorWalkStart(cmd, domNode)
 	return hasSkippedVirtualAncestor(start, nil, skipped)
 }
 
@@ -1792,8 +1783,8 @@ func (p *framePipeline) scrollCmdAncestorWalkStart(cmd scrollCommand, domNode *R
 	start := domNode.parentPtr
 	if cmd.kind == scrollCmdToNode {
 		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
-		if targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget); same {
-			return targetGeom.parentPtr
+		if isSameLayerScrollDescendant(domNode, rawTarget) {
+			return rawTarget.parentPtr
 		}
 	}
 	return start
@@ -2250,6 +2241,21 @@ func (p *framePipeline) scrollSettlementSlot(cmd scrollCommand) int {
 	return p.win.findPendingSettlementIdx(cmd.seq)
 }
 
+func isSameLayerScrollDescendant(container, target *RenderNode) bool {
+	if container == nil || target == nil || target == container || target.isOverlayHost() || target.flags&flagDead != 0 {
+		return false
+	}
+	for cur := target.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur == container {
+			return true
+		}
+		if cur.isOverlayHost() {
+			return false
+		}
+	}
+	return false
+}
+
 func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) {
 	geom := eventGeometryNode(target)
 	if geom == nil || geom == container || geom.isOverlayHost() || geom.flags&(flagDead|flagHidden) != 0 {
@@ -2562,7 +2568,7 @@ func computeScrollIntoNodeOffset(
 				curBase, _, _, _ := scrollEffectiveMetrics(cur, csc, projMap, applied)
 				sh := snappedScrollShift(curBase, scale)
 				if rule, ok := rules.findBySource(cur.id); ok && rule.zone != pinnedZoneCenter {
-					targetRect = projectRevealTargetAcrossScroll(tree, cur, &rules, targetRect, scale)
+					targetRect = projectRevealTargetAcrossScrollWithOffset(tree, cur, &rules, targetRect, scale, curBase.X)
 				} else {
 					targetRect.X -= sh.X
 				}

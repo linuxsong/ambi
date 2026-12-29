@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"sort"
+	"time"
 )
 
 type virtualProjectedMetrics struct {
@@ -55,6 +56,7 @@ type virtualRowPlanItem struct {
 	rowX                   float32
 	rowY                   float32
 	stillMoving            bool
+	delayWakeAt            time.Time
 	readScrollOffset       bool
 }
 
@@ -946,6 +948,7 @@ func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualC
 			}
 			item.builtEl = resolved
 			item.stillMoving = newSub.nextReads.stillMoving
+			item.delayWakeAt = newSub.nextReads.delayWakeAt
 		}
 	}
 	if t.app != nil && !t.app.isVerifyReadOnly() {

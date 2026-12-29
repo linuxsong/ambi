@@ -348,7 +348,7 @@ func (p *framePipeline) preprojectScrollCommandContainers(
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
-		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret || cmd.kind == scrollCmdFlash {
 			continue
 		}
 		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
@@ -660,7 +660,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 		tx := &sc.activeTx
 		isRetry, phaseBCaught := p.runSingleContainerPhaseB(st, pass, dm, plan, tx)
 		if phaseBCaught != nil {
-			p.rollbackSingleContainerPhaseB(st, s, dm, plan, tx, phaseBCaught)
+			p.rollbackSingleContainerPhaseB(st, s, pass, dm, plan, tx, phaseBCaught)
 			sc.clearActivePlanAndTx()
 			pass.needMainRestart = true
 			return
@@ -690,10 +690,14 @@ func (p *framePipeline) handleSingleContainerPhaseAPanic(
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	var seedSnap *phase3bSeedSnap
-	if p.postLayoutScratch.domainHandlesReady {
-		seedSnap = clonePhase3bSeedSnap(p.postLayoutScratch.domainHandles)
-	}
+	seedSnap := p.buildPhase3bEscapeSeedSnap(
+		st,
+		s,
+		pass,
+		p.postLayoutScratch.domainHandles,
+		p.postLayoutScratch.domainHandlesReady,
+		vsNode,
+	)
 	p.recoverPostLayoutPanic(vsNode.parentPtr, nil, seedSnap, caught, s, st)
 	pass.needMainRestart = true
 }

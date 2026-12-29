@@ -1382,7 +1382,6 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 			scrollBatch:         oracleScroll,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		presentSt.recordPhase1Handles(st, hadDeferred)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
@@ -1674,6 +1673,14 @@ func clonePreFrameAnimState(src, dst *animClockState, idMap map[NodeID]NodeID, r
 			}
 		}
 	}
+	if len(src.virtualRowDelayWakes) > 0 && len(rowSubMap) > 0 {
+		dst.virtualRowDelayWakes = make(map[*nodeSubscriber]time.Time, len(src.virtualRowDelayWakes))
+		for mSub, at := range src.virtualRowDelayWakes {
+			if rSub, ok := rowSubMap[mSub]; ok && rSub != nil && !at.IsZero() {
+				dst.virtualRowDelayWakes[rSub] = at
+			}
+		}
+	}
 	if len(src.delayWakes) == 0 {
 		return
 	}
@@ -1723,6 +1730,26 @@ func compareVirtualRowSubSet(mainSet, refSet map[*nodeSubscriber]struct{}, rowSu
 	return nil
 }
 
+func compareVirtualRowDelayWakes(mainMap, refMap map[*nodeSubscriber]time.Time, rowSubMap map[*nodeSubscriber]*nodeSubscriber) error {
+	if len(mainMap) != len(refMap) {
+		return mismatchf("anim.virtualRowDelayWakes len mismatch: main=%d ref=%d", len(mainMap), len(refMap))
+	}
+	for mSub, mAt := range mainMap {
+		rSub, ok := rowSubMap[mSub]
+		if !ok || rSub == nil {
+			return mismatchf("anim.virtualRowDelayWakes sub %p missing in rowSubMap", mSub)
+		}
+		rAt, found := refMap[rSub]
+		if !found {
+			return mismatchf("anim.virtualRowDelayWakes sub main=%p mapped=%p missing in ref", mSub, rSub)
+		}
+		if !mAt.Equal(rAt) {
+			return mismatchf("anim.virtualRowDelayWakes sub main=%p mismatch: main=%v ref=%v", mSub, mAt, rAt)
+		}
+	}
+	return nil
+}
+
 func compareAnimClockState(mainAnim, refAnim *animClockState, mainToRef map[NodeID]NodeID, rowSubMap map[*nodeSubscriber]*nodeSubscriber) error {
 	if mainAnim.rootReconcile != refAnim.rootReconcile {
 		return mismatchf("anim.rootReconcile mismatch: main=%v ref=%v", mainAnim.rootReconcile, refAnim.rootReconcile)
@@ -1740,6 +1767,9 @@ func compareAnimClockState(mainAnim, refAnim *animClockState, mainToRef map[Node
 		return err
 	}
 	if err := compareVirtualRowSubSet(mainAnim.virtualRowSubs, refAnim.virtualRowSubs, rowSubMap); err != nil {
+		return err
+	}
+	if err := compareVirtualRowDelayWakes(mainAnim.virtualRowDelayWakes, refAnim.virtualRowDelayWakes, rowSubMap); err != nil {
 		return err
 	}
 	mainNonCanvas := 0
@@ -3018,10 +3048,11 @@ const (
 )
 
 type normalizedRowDepKey struct {
-	kind   normalizedRowDepKind
-	dep    depNode
-	nodeID NodeID
-	keyID  uint32
+	kind     normalizedRowDepKind
+	dep      depNode
+	nodeID   NodeID
+	keyID    uint32
+	scopeIdx int
 }
 
 type normalizedRowDepVal struct {
@@ -3120,10 +3151,10 @@ func collectPerTreeRowDeps(t *treeStore, host *RenderNode, idMap map[NodeID]Node
 				curVer: cur.cold.theme.dep.version,
 			}
 		}
-		for _, entry := range cur.cold.envScopes {
+		for scopeIdx, entry := range cur.cold.envScopes {
 			if entry.scope != nil && entry.scope.dep != nil {
 				out[entry.scope.dep] = perTreeDepEntry{
-					key:    normalizedRowDepKey{kind: normDepEnvScope, nodeID: nid, keyID: entry.scope.keyID},
+					key:    normalizedRowDepKey{kind: normDepEnvScope, nodeID: nid, keyID: entry.scope.keyID, scopeIdx: scopeIdx},
 					curVer: entry.scope.dep.version,
 				}
 			}

@@ -214,16 +214,53 @@ func findLiveScrollControllerNode(root *RenderNode, c *ScrollController) *Render
 	if root == nil || c == nil || root.flags&flagDead != 0 {
 		return nil
 	}
-	if nodeScrollController(root) == c {
-		return root
+	if found := findLiveScrollControllerNodeInMain(root, c); found != nil {
+		return found
 	}
-	if root.isOverlayHost() {
-		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
-			return nil
+	return findLiveScrollControllerNodeInActiveOverlays(root, c)
+}
+
+func findLiveScrollControllerNodeInMain(n *RenderNode, c *ScrollController) *RenderNode {
+	if n == nil || n.flags&flagDead != 0 {
+		return nil
+	}
+	if nodeScrollController(n) == c {
+		return n
+	}
+	if n.isOverlayHost() {
+		return nil
+	}
+	for _, ch := range n.children {
+		if found := findLiveScrollControllerNodeInMain(ch, c); found != nil {
+			return found
 		}
 	}
-	for _, ch := range root.children {
-		if found := findLiveScrollControllerNode(ch, c); found != nil {
+	return nil
+}
+
+func findLiveScrollControllerNodeInActiveOverlays(n *RenderNode, c *ScrollController) *RenderNode {
+	if n == nil || n.flags&flagDead != 0 {
+		return nil
+	}
+	if n.isOverlayHost() {
+		ov := n.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			return nil
+		}
+		for _, ch := range n.children {
+			if found := findLiveScrollControllerNodeInMain(ch, c); found != nil {
+				return found
+			}
+		}
+		for _, ch := range n.children {
+			if found := findLiveScrollControllerNodeInActiveOverlays(ch, c); found != nil {
+				return found
+			}
+		}
+		return nil
+	}
+	for _, ch := range n.children {
+		if found := findLiveScrollControllerNodeInActiveOverlays(ch, c); found != nil {
 			return found
 		}
 	}
@@ -234,16 +271,53 @@ func findLiveRefNode(root *RenderNode, r *Ref) *RenderNode {
 	if root == nil || r == nil || root.flags&flagDead != 0 {
 		return nil
 	}
-	if nodeRef(root) == r {
-		return root
+	if found := findLiveRefNodeInMain(root, r); found != nil {
+		return found
 	}
-	if root.isOverlayHost() {
-		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
-			return nil
+	return findLiveRefNodeInActiveOverlays(root, r)
+}
+
+func findLiveRefNodeInMain(n *RenderNode, r *Ref) *RenderNode {
+	if n == nil || n.flags&flagDead != 0 {
+		return nil
+	}
+	if nodeRef(n) == r {
+		return n
+	}
+	if n.isOverlayHost() {
+		return nil
+	}
+	for _, ch := range n.children {
+		if found := findLiveRefNodeInMain(ch, r); found != nil {
+			return found
 		}
 	}
-	for _, ch := range root.children {
-		if found := findLiveRefNode(ch, r); found != nil {
+	return nil
+}
+
+func findLiveRefNodeInActiveOverlays(n *RenderNode, r *Ref) *RenderNode {
+	if n == nil || n.flags&flagDead != 0 {
+		return nil
+	}
+	if n.isOverlayHost() {
+		ov := n.overlayCold()
+		if ov == nil || ov.state != overlayActive {
+			return nil
+		}
+		for _, ch := range n.children {
+			if found := findLiveRefNodeInMain(ch, r); found != nil {
+				return found
+			}
+		}
+		for _, ch := range n.children {
+			if found := findLiveRefNodeInActiveOverlays(ch, r); found != nil {
+				return found
+			}
+		}
+		return nil
+	}
+	for _, ch := range n.children {
+		if found := findLiveRefNodeInActiveOverlays(ch, r); found != nil {
 			return found
 		}
 	}

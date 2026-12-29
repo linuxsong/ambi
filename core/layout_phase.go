@@ -1130,7 +1130,7 @@ func resolvedBorderWidths(rs *resolvedStyle, dir LayoutDirection) [4]float32 {
 // snapped to integer physical pixels under ADR-137 Q5=A via layout.QuantizeBorderWidth.
 func resolvedQuantizedBorderWidths(rs *resolvedStyle, dir LayoutDirection, scale float32) [4]float32 {
 	b := resolvedBorderWidths(rs, dir)
-	if scale <= 0 {
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
 		return b
 	}
 	for i := range b {

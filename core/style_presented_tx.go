@@ -304,6 +304,11 @@ func (p *framePipeline) promoteSkipPaintDynEntryToPrevMap(e *dynStyleTxEntry) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	// Entries created solely by recordScrollRuntimeBaseline on static nodes have no
+	// dynamic style state to promote or re-dirty across skipPaint.
+	if e.hasScrollSnap && !e.hadDyn && !e.hasTarget && !e.retiredToStatic && (n.cold == nil || n.cold.dynStyle == nil) {
+		return
+	}
 	t := p.tree
 	_, hasPrev := t.presented.prevMap[n.id]
 	if !hasPrev && e.hadDyn && e.prevSnap.hasResolved && !e.retiredToStatic && n.cold != nil && n.cold.dynStyle != nil {
@@ -375,12 +380,12 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 			t.markDirty(n, dirtyStyle)
 		}
 	}
-	markDeferredVirtualRowSubHostsDirty(t, p.styleTx.virtualRowSubEntries)
-	clear(p.styleTx.virtualRowSubEntries)
 	if !t.canRecordAnimState() {
+		clear(p.styleTx.virtualRowSubEntries)
 		return
 	}
 	commitPaintAnimPool(t, p.styleTx.paintAnimPool)
+	commitVirtualRowAnimPool(t, p.styleTx.virtualRowSubEntries)
 }
 
 func isLiveMountedVirtualRowSub(t *treeStore, host *RenderNode, sub *nodeSubscriber) bool {
@@ -402,36 +407,18 @@ func isLiveMountedVirtualRowSub(t *treeStore, host *RenderNode, sub *nodeSubscri
 	return false
 }
 
-func markDeferredVirtualRowSubHostsDirty(t *treeStore, entries map[*nodeSubscriber]bool) {
+func commitVirtualRowAnimPool(t *treeStore, entries map[*nodeSubscriber]virtualRowAnimTxEntry) {
 	if t == nil || len(entries) == 0 {
 		return
 	}
-	for sub := range entries {
-		if sub == nil {
-			continue
-		}
-		n := t.arena.resolve(sub.nodeID)
-		if n == nil || n.flags&flagDead != 0 || n.kind != kindVirtualScroll {
-			continue
-		}
-		if isLiveMountedVirtualRowSub(t, n, sub) {
-			sub.state = computedDirty
-		}
-		t.markDirty(n, dirtyPostLayout)
-	}
-}
-
-func commitVirtualRowAnimPool(t *treeStore, entries map[*nodeSubscriber]bool) {
-	if t == nil || len(entries) == 0 {
-		return
-	}
-	for sub, moving := range entries {
+	for sub, e := range entries {
 		if sub == nil {
 			continue
 		}
 		host := t.arena.resolve(sub.nodeID)
 		if isLiveMountedVirtualRowSub(t, host, sub) {
-			t.anim.setVirtualRowMoving(sub, moving)
+			t.anim.setVirtualRowMoving(sub, e.moving)
+			t.anim.setVirtualRowDelayWake(sub, e.delayAt)
 		} else {
 			t.anim.clearVirtualRowSub(sub)
 		}
@@ -741,6 +728,11 @@ func (p *framePipeline) restoreCollapsedSubtreeTextTargets(root *RenderNode, bas
 			if ov := n.overlayCold(); ov != nil && ov.hasInheritedCtx {
 				ov.inheritedCtx.textColor = curText
 				ov.inheritedCtx.theme = curTheme
+			}
+		case kindVirtualScroll:
+			if vc := n.virtualCold(); vc != nil && vc.hasInheritedCtx {
+				vc.inheritedCtx.textColor = curText
+				vc.inheritedCtx.theme = curTheme
 			}
 		default:
 		}

@@ -235,11 +235,12 @@ type domainHandleUndoMark struct {
 }
 
 type phase3bSeedSnap struct {
-	frameGKs      map[GlobalKey]NodeID
-	frameRefs     map[*Ref]NodeID
-	frameOverflow map[*OverflowState]NodeID
-	frameText     map[*TextFieldState]NodeID
-	frameScroll   map[*ScrollController]NodeID
+	frameGKs              map[GlobalKey]NodeID
+	frameRefs             map[*Ref]NodeID
+	frameOverflow         map[*OverflowState]NodeID
+	frameText             map[*TextFieldState]NodeID
+	frameScroll           map[*ScrollController]NodeID
+	deferDetachBoundaryID NodeID
 }
 
 func clonePhase3bSeedSnap(dm domainHandleMaps) *phase3bSeedSnap {
@@ -249,6 +250,177 @@ func clonePhase3bSeedSnap(dm domainHandleMaps) *phase3bSeedSnap {
 		frameOverflow: maps.Clone(dm.frameOverflow),
 		frameText:     maps.Clone(dm.frameText),
 		frameScroll:   maps.Clone(dm.frameScroll),
+	}
+}
+
+func setSnapMapIfMissing[K comparable](dst *map[K]NodeID, k K, id NodeID) {
+	if *dst == nil {
+		*dst = make(map[K]NodeID, 4)
+	}
+	if _, exists := (*dst)[k]; !exists {
+		(*dst)[k] = id
+	}
+}
+
+func addNodeHandlesToSnapIfMissing(snap *phase3bSeedSnap, n *RenderNode) {
+	if gk := n.globalKey(); gk.Valid() {
+		setSnapMapIfMissing(&snap.frameGKs, gk, n.id)
+	}
+	if r := nodeRef(n); r != nil {
+		setSnapMapIfMissing(&snap.frameRefs, r, n.id)
+	}
+	if os := nodeOverflowState(n); os != nil {
+		setSnapMapIfMissing(&snap.frameOverflow, os, n.id)
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		setSnapMapIfMissing(&snap.frameText, ts, n.id)
+	}
+	if c := nodeScrollController(n); c != nil {
+		setSnapMapIfMissing(&snap.frameScroll, c, n.id)
+	}
+}
+
+func (p *framePipeline) fillPhase3bSnapBeforeCutoff(
+	snap *phase3bSeedSnap,
+	scopeRoot *RenderNode,
+	domainOverlayID NodeID,
+	cutoffNode *RenderNode,
+) {
+	stopped := false
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if stopped || n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if n == cutoffNode {
+			stopped = true
+			return
+		}
+		addNodeHandlesToSnapIfMissing(snap, n)
+		if n.isOverlayHost() {
+			return
+		}
+		for _, ch := range n.children {
+			walk(ch)
+			if stopped {
+				return
+			}
+		}
+	}
+	if domainOverlayID != 0 {
+		for _, ch := range overlayContentChildren(scopeRoot) {
+			walk(ch)
+			if stopped {
+				break
+			}
+		}
+		return
+	}
+	walk(scopeRoot)
+}
+
+func (p *framePipeline) buildPhase3bEscapeSeedSnap(
+	st *presentRestartState,
+	s *overlayScratch,
+	pass *vsDFSPassState,
+	dm domainHandleMaps,
+	dmReady bool,
+	cutoffNode *RenderNode,
+) *phase3bSeedSnap {
+	var snap *phase3bSeedSnap
+	if dmReady {
+		snap = clonePhase3bSeedSnap(dm)
+	} else {
+		snap = &phase3bSeedSnap{
+			frameGKs:      make(map[GlobalKey]NodeID, 8),
+			frameRefs:     make(map[*Ref]NodeID, 8),
+			frameOverflow: make(map[*OverflowState]NodeID, 4),
+			frameText:     make(map[*TextFieldState]NodeID, 4),
+			frameScroll:   make(map[*ScrollController]NodeID, 4),
+		}
+		if s != nil {
+			maps.Copy(snap.frameGKs, s.frameGKs)
+			maps.Copy(snap.frameRefs, s.frameRefs)
+			maps.Copy(snap.frameOverflow, s.frameOverflowStates)
+			maps.Copy(snap.frameText, s.seenTextStates)
+			maps.Copy(snap.frameScroll, s.frameScrollControllers)
+		} else {
+			if st != nil {
+				for gk := range st.tombstoneGKs {
+					snap.frameGKs[gk] = 0
+				}
+			}
+			scanMainNonDeferredShell(p.tree.rootNode(), snap.asDomainMaps())
+		}
+	}
+	if pass != nil && pass.scopeRoot != nil && (!pass.requireFullHandleAudit || !dmReady) {
+		p.fillPhase3bSnapBeforeCutoff(snap, pass.scopeRoot, pass.domainOverlayID, cutoffNode)
+	}
+	return snap
+}
+
+func (p *framePipeline) recordPhase3bSnapTombstone(gk GlobalKey, snap *phase3bSeedSnap, s *overlayScratch, st *presentRestartState) {
+	if snap.frameGKs == nil {
+		snap.frameGKs = make(map[GlobalKey]NodeID, 4)
+	}
+	snap.frameGKs[gk] = 0
+	p.recordOverlayTombstone(gk, s, st)
+}
+
+func isOwnedLiveChild(n, expectedParent *RenderNode) bool {
+	return n != nil && n.flags&flagDead == 0 && n.parentPtr == expectedParent
+}
+
+func (p *framePipeline) recordAuditFailureTombstones(
+	bn *RenderNode,
+	host *RenderNode,
+	vc *virtualScrollCold,
+	seedSnap *phase3bSeedSnap,
+	s *overlayScratch,
+	st *presentRestartState,
+) {
+	if bn != nil && bn != host && isDescendantOrSelf(bn, host) {
+		seedSnap.deferDetachBoundaryID = bn.id
+		var walkClaimed func(n, expectedParent *RenderNode)
+		walkClaimed = func(n, expectedParent *RenderNode) {
+			if !isOwnedLiveChild(n, expectedParent) {
+				return
+			}
+			if gk := n.globalKey(); gk.Valid() && seedSnap.frameGKs != nil && seedSnap.frameGKs[gk] == n.id {
+				p.recordPhase3bSnapTombstone(gk, seedSnap, s, st)
+			}
+			if n.isOverlayHost() {
+				return
+			}
+			for _, ch := range n.children {
+				walkClaimed(ch, n)
+			}
+		}
+		for _, ch := range bn.children {
+			walkClaimed(ch, bn)
+		}
+		return
+	}
+	var walkAll func(n, expectedParent *RenderNode)
+	walkAll = func(n, expectedParent *RenderNode) {
+		if !isOwnedLiveChild(n, expectedParent) {
+			return
+		}
+		if gk := n.globalKey(); gk.Valid() {
+			curOwner, exists := seedSnap.frameGKs[gk]
+			if !exists || curOwner == 0 || curOwner == n.id {
+				p.recordPhase3bSnapTombstone(gk, seedSnap, s, st)
+			}
+		}
+		if n.isOverlayHost() {
+			return
+		}
+		for _, ch := range n.children {
+			walkAll(ch, n)
+		}
+	}
+	for i := range vc.mountedRows {
+		walkAll(p.tree.arena.resolve(vc.mountedRows[i].nodeID), host)
 	}
 }
 
@@ -1033,15 +1205,17 @@ func (p *framePipeline) auditContainerReadOnlyAndCommit(
 			panic(caught)
 		}
 		sc.handleUndo.replayTo(p.tree, lastGoodMark)
-		seedSnap := clonePhase3bSeedSnap(dm)
-		sc.handleUndo.replay(p.tree)
-		sc.handleUndo.clear()
+		seedSnap := p.buildPhase3bEscapeSeedSnap(st, s, pass, dm, true, failingNode)
 		// Type B: handle conflict on failingNode uses exclusive failingNode.parentPtr
 		// and NEVER rolls back the clean container host.
 		var start *RenderNode
 		if failingNode != nil {
 			start = failingNode.parentPtr
 		}
+		bn, _ := p.findEnclosingBoundary(start, nil, recoveredToError(caught))
+		p.recordAuditFailureTombstones(bn, host, vc, seedSnap, s, st)
+		sc.handleUndo.replay(p.tree)
+		sc.handleUndo.clear()
 		p.recoverPostLayoutPanic(start, nil, seedSnap, caught, s, st)
 		pass.needMainRestart = true
 		return true

@@ -251,6 +251,11 @@ type pinnedRowTxEntry struct {
 	wasInDirtyPrev bool
 }
 
+type virtualRowAnimTxEntry struct {
+	moving  bool
+	delayAt time.Time
+}
+
 type styleFrameTx struct {
 	active               bool
 	effectActiveChanged  bool
@@ -259,7 +264,7 @@ type styleFrameTx struct {
 	animEntries          []animTxEntry
 	animIndex            map[NodeID]int
 	paintAnimPool        map[NodeID]paintAnimTxEntry
-	virtualRowSubEntries map[*nodeSubscriber]bool
+	virtualRowSubEntries map[*nodeSubscriber]virtualRowAnimTxEntry
 	pinnedEntries        []pinnedRowTxEntry
 	pinnedIndex          map[NodeID]int
 	presentedNodes       []NodeID
@@ -458,7 +463,9 @@ func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 				p.tree.markDirty(n, dirtyStyle)
 			}
 		}
-		markDeferredVirtualRowSubHostsDirty(p.tree, tx.virtualRowSubEntries)
+		if p.tree.canRecordAnimState() {
+			commitVirtualRowAnimPool(p.tree, tx.virtualRowSubEntries)
+		}
 		// Always arm durable pendingSync on rollback so the next successful non-skipPaint
 		// frame runs B.4 syncTreePresentedState to sweep stale theme shells and flags.
 		p.tree.presented.pendingSync = true
@@ -563,7 +570,7 @@ func (tx *styleFrameTx) clearVirtualRowAnim(sub *nodeSubscriber) {
 	delete(tx.virtualRowSubEntries, sub)
 }
 
-func (p *framePipeline) stageVirtualRowAnim(sub *nodeSubscriber, moving bool) {
+func (p *framePipeline) stageVirtualRowAnim(sub *nodeSubscriber, moving bool, delayAt time.Time) {
 	if p == nil || p.tree == nil || sub == nil {
 		return
 	}
@@ -571,27 +578,22 @@ func (p *framePipeline) stageVirtualRowAnim(sub *nodeSubscriber, moving bool) {
 	if !tx.active {
 		if p.tree.canRecordAnimState() {
 			p.tree.anim.setVirtualRowMoving(sub, moving)
+			p.tree.anim.setVirtualRowDelayWake(sub, delayAt)
 		}
 		return
 	}
-	if !moving {
+	if !moving && delayAt.IsZero() {
 		_, staged := tx.virtualRowSubEntries[sub]
-		_, tracked := p.tree.anim.virtualRowSubs[sub]
-		if !staged && !tracked {
+		_, trackedMoving := p.tree.anim.virtualRowSubs[sub]
+		_, trackedDelay := p.tree.anim.virtualRowDelayWakes[sub]
+		if !staged && !trackedMoving && !trackedDelay {
 			return
 		}
 	}
 	if tx.virtualRowSubEntries == nil {
-		tx.virtualRowSubEntries = make(map[*nodeSubscriber]bool, 4)
+		tx.virtualRowSubEntries = make(map[*nodeSubscriber]virtualRowAnimTxEntry, 4)
 	}
-	tx.virtualRowSubEntries[sub] = moving
-}
-
-func (p *framePipeline) clearStagedVirtualRowAnim(sub *nodeSubscriber) {
-	if p == nil {
-		return
-	}
-	p.styleTx.clearVirtualRowAnim(sub)
+	tx.virtualRowSubEntries[sub] = virtualRowAnimTxEntry{moving: moving, delayAt: delayAt}
 }
 
 func (tx *styleFrameTx) recordPresentedCandidate(n *RenderNode) {

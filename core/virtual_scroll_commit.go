@@ -2,6 +2,7 @@ package core
 
 import (
 	"slices"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 )
@@ -713,7 +714,7 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 		item := &plan.items[i]
 		if item.newSub != nil {
 			item.newSub.commitRecord()
-			p.stageVirtualRowAnim(item.newSub, item.stillMoving)
+			p.stageVirtualRowAnim(item.newSub, item.stillMoving, item.delayWakeAt)
 		}
 		if item.action == vBuildRebuild && item.oldSub != nil && item.oldSub != item.newSub {
 			p.recycleVirtualRowSub(vc, item.oldSub)
@@ -816,10 +817,7 @@ func (p *framePipeline) recycleVirtualRowSub(vc *virtualScrollCold, sub *nodeSub
 		return
 	}
 	sub.clearDeps()
-	p.clearStagedVirtualRowAnim(sub)
-	if p != nil && p.tree != nil && p.tree.canRecordAnimState() {
-		p.tree.anim.clearVirtualRowSub(sub)
-	}
+	p.stageVirtualRowAnim(sub, false, time.Time{})
 	if vc != nil && len(vc.freeRowSubs) < maxVirtualRowSubPool {
 		vc.freeRowSubs = append(vc.freeRowSubs, sub)
 	}
@@ -1198,6 +1196,7 @@ func mountedRowIDsEqual(a, b []virtualRowEntry) bool {
 func (p *framePipeline) rollbackSingleContainerPhaseB(
 	st *presentRestartState,
 	s *overlayScratch,
+	pass *vsDFSPassState,
 	dm domainHandleMaps,
 	plan *virtualContainerPlan,
 	tx *virtualContainerTx,
@@ -1231,7 +1230,7 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 	if plan.node != nil {
 		start = plan.node.parentPtr
 	}
-	seedSnap := clonePhase3bSeedSnap(dm)
+	seedSnap := p.buildPhase3bEscapeSeedSnap(st, s, pass, dm, true, plan.node)
 	p.recoverPostLayoutPanic(start, extraPurged, seedSnap, caught, s, st)
 }
 
@@ -1264,7 +1263,6 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	t := p.tree
 	vsNode := plan.node
 	vc := plan.vc
-	trackAnim := t.canRecordAnimState()
 
 	if len(tx.pendingOnError) > 0 {
 		clear(tx.pendingOnError)
@@ -1275,10 +1273,7 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 			sub.abortRecord()
 			sub.clearDeps()
 			sub.state = computedDirty
-			p.clearStagedVirtualRowAnim(sub)
-			if trackAnim {
-				t.anim.clearVirtualRowSub(sub)
-			}
+			p.stageVirtualRowAnim(sub, false, time.Time{})
 		}
 	}
 	for i := range plan.items {
@@ -1296,10 +1291,7 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 				// Stage 2 rollback forces re-planning without reusing stale plans;
 				// marking sub computedDirty guarantees vBuildRebuild re-stages FrameClock via S2.
 				sub.state = computedDirty
-				p.clearStagedVirtualRowAnim(sub)
-				if trackAnim {
-					t.anim.clearVirtualRowSub(sub)
-				}
+				p.stageVirtualRowAnim(sub, false, time.Time{})
 			}
 			if n := t.arena.resolve(vc.mountedRows[i].nodeID); n != nil && n.flags&flagDead == 0 {
 				oldRoots = append(oldRoots, n)

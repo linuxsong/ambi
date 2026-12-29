@@ -139,6 +139,22 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSubOther}) == nil {
 			t.Fatal("expected virtualRowSubs mapped missing in ref mismatch")
 		}
+		am.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{mSub: t0}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
+			t.Fatal("expected virtualRowDelayWakes len mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0}
+		if compareVirtualRowDelayWakes(am.virtualRowDelayWakes, ar.virtualRowDelayWakes, nil) == nil {
+			t.Fatal("expected virtualRowDelayWakes missing in rowSubMap mismatch")
+		}
+		if compareVirtualRowDelayWakes(am.virtualRowDelayWakes, ar.virtualRowDelayWakes, map[*nodeSubscriber]*nodeSubscriber{mSub: rSubOther}) == nil {
+			t.Fatal("expected virtualRowDelayWakes mapped missing in ref mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0.Add(time.Second)}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
+			t.Fatal("expected virtualRowDelayWakes timestamp mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0}
 		am.delayWakes = map[NodeID]delayWakeRec{1: {transitionAt: t0}}
 		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
 			t.Fatal("expected delayWakes mismatch")

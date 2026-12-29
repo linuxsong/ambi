@@ -321,7 +321,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		presentSt.recordPhase1Handles(st, hadDeferred)
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)

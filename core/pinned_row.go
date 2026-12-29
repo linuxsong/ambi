@@ -2667,17 +2667,41 @@ func evalPinnedRevealSpan(
 	return proj.X, proj.X + proj.Width
 }
 
-func projectRevealTargetAcrossScroll(tree *treeStore, scrollNode *RenderNode, rules *pinnedRevealRuleSet, targetRect Rect, scale float32) Rect {
+func projectRevealTargetAcrossScrollWithOffset(
+	tree *treeStore,
+	scrollNode *RenderNode,
+	rules *pinnedRevealRuleSet,
+	targetRect Rect,
+	scale float32,
+	offsetX float32,
+) Rect {
+	s := normalizeScale(scale)
+	snapX := float32(math.Round(float64(offsetX) * float64(s)))
 	if rule, ok := rules.findBySource(scrollNode.id); ok && rule.zone != pinnedZoneCenter {
-		mNext := computePinnedRowMetrics(tree, rule.row, scale)
-		if mNext.active && mNext.zoneNextXF(rule.zone) != mNext.baseXFX {
-			outerBaseXFX := pinnedRowBaseTransformX(tree, scrollNode, scale)
-			return projectRectToScrollLocalX(targetRect, mNext.zoneNextXF(rule.zone), outerBaseXFX, scale)
+		if isPinnedRowActive(rule.row) {
+			pr := rule.row.pinnedRowCold()
+			baseXFX := pinnedRowBaseTransformXWithOverride(tree, rule.row, s, scrollNode.id, offsetX)
+			mNext := computePinnedRowMetricsFromState(
+				pr.geom,
+				rowContentBox(tree, rule.row, s),
+				nodePaddingBox(tree, rule.row, s),
+				nodePaddingBox(tree, scrollNode, s),
+				snapX,
+				s,
+				baseXFX,
+			)
+			if mNext.active && mNext.zoneNextXF(rule.zone) != mNext.baseXFX {
+				outerBaseXFX := pinnedRowBaseTransformX(tree, scrollNode, s)
+				return projectRectToScrollLocalX(targetRect, mNext.zoneNextXF(rule.zone), outerBaseXFX, s)
+			}
 		}
 	}
-	nextShift := scrollNode.scrollCold().presentedScrollShift(scale)
-	targetRect.X -= nextShift.X
+	targetRect.X -= snapX / s
 	return targetRect
+}
+
+func projectRevealTargetAcrossScroll(tree *treeStore, scrollNode *RenderNode, rules *pinnedRevealRuleSet, targetRect Rect, scale float32) Rect {
+	return projectRevealTargetAcrossScrollWithOffset(tree, scrollNode, rules, targetRect, scale, scrollNode.scrollCold().offset.X)
 }
 
 func continuousStickyRevealX(

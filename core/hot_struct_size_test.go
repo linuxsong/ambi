@@ -75,8 +75,8 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 		t.Skip("64-bit struct size assertions only")
 	}
 	size := unsafe.Sizeof(RenderNode{})
-	if size > 176 {
-		t.Fatalf("sizeof(RenderNode) = %d, want <= 176 (ADR-127 cap 256)", size)
+	if size != 168 {
+		t.Fatalf("sizeof(RenderNode) = %d, want 168 (ADR-127 cap 256)", size)
 	}
 	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
 	if ptrData != 32 {
@@ -303,6 +303,18 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if d := Div().OnSizeChange(nil).OnVisibilityChange(VisibilityOptions{Threshold: -1}, nil); d.interact != nil {
 		t.Fatalf("nil observer registrations must keep DivElement.interact == nil")
 	}
+	if d := Div().OnExternalDrop(DataFormatFiles, nil).OnExternalDragOver(nil).ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("nil external DnD registrations must keep DivElement.interact == nil")
+	}
+	if d := Div().
+		OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }).
+		OnExternalDragOver(func(*Cx, ExternalDropEvent) DropOperation { return DropCopy }).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) { return DataPackage{}, DropCopy }, nil).
+		OnExternalDrop(0, nil).
+		OnExternalDragOver(nil).
+		ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("clearing external DnD registrations must prune DivElement.interact to nil")
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}
@@ -360,17 +372,17 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 		t.Fatalf("ptrdata(Cx) = %d, want 128 (+0 B)", got)
 	}
 	appType := reflect.TypeFor[App]()
-	sysOpsField, ok := appType.FieldByName("sysOps")
+	sysEnvField, ok := appType.FieldByName("sysEnv")
 	if !ok {
-		t.Fatal("App.sysOps field not found")
+		t.Fatal("App.sysEnv field not found")
 	}
 	phaseField, ok := appType.FieldByName("exclusivePhase")
 	if !ok {
 		t.Fatal("App.exclusivePhase field not found")
 	}
-	wantAppPtrData := sysOpsField.Offset + sysOpsField.Type.Size()
+	wantAppPtrData := sysEnvField.Offset + sysEnvField.Type.Size()
 	if got := typePtrData(appType); got != wantAppPtrData {
-		t.Fatalf("ptrdata(App) = %d, want %d (sysOps end; scalar fields must remain in tail)", got, wantAppPtrData)
+		t.Fatalf("ptrdata(App) = %d, want %d (sysEnv end; scalar fields must remain in tail)", got, wantAppPtrData)
 	}
 	if phaseField.Offset < wantAppPtrData {
 		t.Fatalf("App.exclusivePhase offset %d < ptrdata %d; must remain in pointer-free tail", phaseField.Offset, wantAppPtrData)

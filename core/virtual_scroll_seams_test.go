@@ -59,12 +59,14 @@ type cxMethodTestCase struct {
 	verify func(cx *Cx)
 }
 
-func buildAll42CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestCase {
+func buildAll56CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestCase {
 	t.Helper()
 	rootID := win.pipeline.tree.rootNode().id
 	noopDoneErr := func(*Cx, error) {}
 	noopDoneClip := func(*Cx, DataPackage, error) {}
 	noopDonePerm := func(*Cx, PermissionStatus, error) {}
+	noopDoneOpenFiles := func(*Cx, []FileHandle, error) {}
+	noopDoneSaveFile := func(*Cx, FileHandle, error) {}
 	testAct := NewAction("cx.guard.ping", Interact)
 	var pkg DataPackage
 	var fileHandle FileHandle
@@ -357,6 +359,110 @@ func buildAll42CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestC
 				}
 			},
 		},
+		"OpenFiles": {
+			invoke: func(cx *Cx) { cx.OpenFiles(context.Background(), OpenFileOptions{}, noopDoneOpenFiles) },
+			verify: func(cx *Cx) { cx.OpenFiles(context.Background(), OpenFileOptions{}, noopDoneOpenFiles) },
+		},
+		"SaveFile": {
+			invoke: func(cx *Cx) { cx.SaveFile(context.Background(), SaveFileOptions{}, noopDoneSaveFile) },
+			verify: func(cx *Cx) { cx.SaveFile(context.Background(), SaveFileOptions{}, noopDoneSaveFile) },
+		},
+		"WindowScale": {
+			invoke: func(cx *Cx) { _ = cx.WindowScale() },
+			verify: func(cx *Cx) {
+				if got := cx.WindowScale(); got != 1 {
+					t.Fatalf("expired Cx.WindowScale() = %v, want 1", got)
+				}
+			},
+		},
+		"Locale": {
+			invoke: func(cx *Cx) { _ = cx.Locale() },
+			verify: func(cx *Cx) {
+				if got := cx.Locale(); !reflect.DeepEqual(got, Locale{}) {
+					t.Fatalf("expired Cx.Locale() = %+v, want zero", got)
+				}
+			},
+		},
+		"Appearance": {
+			invoke: func(cx *Cx) { _ = cx.Appearance() },
+			verify: func(cx *Cx) {
+				if got := cx.Appearance(); got != AppearanceLight {
+					t.Fatalf("expired Cx.Appearance() = %v, want AppearanceLight", got)
+				}
+			},
+		},
+		"AccentColor": {
+			invoke: func(cx *Cx) { _, _ = cx.AccentColor() },
+			verify: func(cx *Cx) {
+				if col, ok := cx.AccentColor(); col != (Color{}) || ok {
+					t.Fatalf("expired Cx.AccentColor() = (%+v, %v), want zero/false", col, ok)
+				}
+			},
+		},
+		"ReducedMotion": {
+			invoke: func(cx *Cx) { _ = cx.ReducedMotion() },
+			verify: func(cx *Cx) {
+				if cx.ReducedMotion() {
+					t.Fatal("expired Cx.ReducedMotion() must return false")
+				}
+			},
+		},
+		"ReducedTransparency": {
+			invoke: func(cx *Cx) { _ = cx.ReducedTransparency() },
+			verify: func(cx *Cx) {
+				if cx.ReducedTransparency() {
+					t.Fatal("expired Cx.ReducedTransparency() must return false")
+				}
+			},
+		},
+		"HighContrast": {
+			invoke: func(cx *Cx) { _ = cx.HighContrast() },
+			verify: func(cx *Cx) {
+				if cx.HighContrast() {
+					t.Fatal("expired Cx.HighContrast() must return false")
+				}
+			},
+		},
+		"ForcedColors": {
+			invoke: func(cx *Cx) { _ = cx.ForcedColors() },
+			verify: func(cx *Cx) {
+				if cx.ForcedColors() {
+					t.Fatal("expired Cx.ForcedColors() must return false")
+				}
+			},
+		},
+		"BoldText": {
+			invoke: func(cx *Cx) { _ = cx.BoldText() },
+			verify: func(cx *Cx) {
+				if cx.BoldText() {
+					t.Fatal("expired Cx.BoldText() must return false")
+				}
+			},
+		},
+		"TextScale": {
+			invoke: func(cx *Cx) { _ = cx.TextScale() },
+			verify: func(cx *Cx) {
+				if got := cx.TextScale(); got != defaultTextScale {
+					t.Fatalf("expired Cx.TextScale() = %v, want %v", got, defaultTextScale)
+				}
+			},
+		},
+		"FullKeyboardAccess": {
+			invoke: func(cx *Cx) { _ = cx.FullKeyboardAccess() },
+			verify: func(cx *Cx) {
+				if !cx.FullKeyboardAccess() {
+					t.Fatal("expired Cx.FullKeyboardAccess() must return true")
+				}
+			},
+		},
+		"ScreenReaderActive": {
+			invoke: func(cx *Cx) { _ = cx.ScreenReaderActive() },
+			verify: func(cx *Cx) {
+				if cx.ScreenReaderActive() {
+					t.Fatal("expired Cx.ScreenReaderActive() must return false")
+				}
+			},
+		},
 	}
 }
 
@@ -372,10 +478,10 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 	hcA.Frame()
 	appB := NewApp()
 
-	cases := buildAll42CxMethodCases(t, hcA.win)
+	cases := buildAll56CxMethodCases(t, hcA.win)
 	cxType := reflect.TypeFor[*Cx]()
-	if cxType.NumMethod() != 42 {
-		t.Fatalf("exported *Cx method count = %d, want 42 (update 7-gate guards and this lock test)", cxType.NumMethod())
+	if cxType.NumMethod() != 56 {
+		t.Fatalf("exported *Cx method count = %d, want 56 (update 7-gate guards and this lock test)", cxType.NumMethod())
 	}
 	for m := range cxType.Methods() {
 		name := m.Name

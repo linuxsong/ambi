@@ -108,6 +108,7 @@ func (w *Window) hide() {
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
+	w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
@@ -292,9 +293,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		}
 	}
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
-		info.Text = buildInspectText(geomNode.cold.text)
+		info.Text = buildInspectText(geomNode.cold.text, w.pipeline.textLayoutEnv(geomNode.cold.text.textScaleFixed))
 	} else if geomNode.kind == kindEditableText && geomNode.cold != nil && geomNode.cold.editable != nil {
-		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable)
+		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable, w.pipeline.textLayoutEnv(geomNode.cold.editable.textScaleFixed))
 	}
 	return info, nil
 }
@@ -379,15 +380,23 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 	return out
 }
 
-func buildInspectText(tc *textCold) *corebridge.InspectText {
+func buildInspectText(tc *textCold, fallbackEnv textLayoutEnvSig) *corebridge.InspectText {
 	content := tc.content
 	if tc.redacted {
 		content = ""
 	}
+	env := fallbackEnv
+	if tc.para != nil {
+		env = tc.lastEnv
+	}
+	fontSize := tc.fontSize
+	if fontSize > 0 && isFinite(fontSize) {
+		fontSize = effectiveNodeFontSize(fontSize, env)
+	}
 	out := &corebridge.InspectText{
 		Content:  content,
 		Redacted: tc.redacted,
-		FontSize: tc.fontSize,
+		FontSize: fontSize,
 	}
 	if tc.para != nil {
 		out.Lines = len(tc.para.Lines)
@@ -396,7 +405,7 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 	if tc.para != nil && tc.lastScale > 0 {
 		out.LineHeight = tc.para.LineHeight / tc.lastScale
 	} else if tc.lineHeight > 0 && tc.fontSize > 0 {
-		out.LineHeight = tc.fontSize * tc.lineHeight
+		out.LineHeight = fontSize * tc.lineHeight
 	}
 	return out
 }
@@ -600,6 +609,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		app = typed
 	}
 
+	app.ensureHeadlessSystemLocaleSeeded()
+	if !app.canAcceptWindow() {
+		panic(errAppClosed)
+	}
+
 	var rootEl Element
 	if cfg.Root != nil {
 		typed, ok := cfg.Root.(Element)
@@ -617,6 +631,8 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var fontOpts text.Options
 	if cfg.Locale != "" {
 		fontOpts.Languages = []string{cfg.Locale}
+	} else if langs := app.effectiveLocale().Languages; len(langs) > 0 {
+		fontOpts.Languages = slices.Clone(langs)
 	}
 	fonts, err := text.NewFontSystem(fontOpts)
 	if err != nil {
@@ -651,7 +667,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			maxSize:       Size{Width: maxW, Height: maxH},
 			headlessState: initState,
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets)),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -714,9 +730,10 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	}
 	win.pendingInsets = nil
 	win.cursor.resetOnClose()
-	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
+	envSafeChanged, envKBChanged, envScaleChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
+	envScaleNotify := envScaleChanged || win.envScaleHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
@@ -727,6 +744,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}))
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
+	closePanic = mergePanic(closePanic, callRecover(win.onCloseSystemIntegration))
 	win.scroll = scrollWindowState{}
 	if win.pipeline != nil {
 		if win.pipeline.tree != nil {
@@ -818,10 +836,10 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify) && !closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify) && !closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
-					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {
@@ -982,7 +1000,8 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	p := hc.win.pipeline
 	changed := updatePositiveDim(&p.viewWidth, width)
 	changed = updatePositiveDim(&p.viewHeight, height) || changed
-	changed = updatePositiveDim(&p.viewScale, scale) || changed
+	scaleChanged := updatePositiveDim(&p.viewScale, scale)
+	changed = scaleChanged || changed
 	if !changed {
 		return
 	}
@@ -992,6 +1011,12 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	hc.win.markCursorDirty()
+	if scaleChanged {
+		hc.win.commitWindowScale(p.viewScale)
+		if hc.isClosed() {
+			return
+		}
+	}
 	hc.Frame()
 }
 
@@ -1331,7 +1356,7 @@ func (hc *headlessCore) FocusOrder() []uint64 {
 		return nil
 	}
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
+	stops := collectEligibleTabStops(t, buf[:0])
 	if len(stops) == 0 {
 		return nil
 	}
@@ -2321,4 +2346,69 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
-var _ corebridge.HeadlessHandle = (*headlessCore)(nil)
+func decodeAppearanceFromBridge(v uint8) Appearance {
+	switch v {
+	case corebridge.AppearanceDark:
+		return AppearanceDark
+	default:
+		return AppearanceLight
+	}
+}
+
+func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) SystemPreferences {
+	var accent Color
+	if dto.HasAccentColor {
+		accent = ResolvedColor{
+			R: dto.AccentRGBA[0],
+			G: dto.AccentRGBA[1],
+			B: dto.AccentRGBA[2],
+			A: dto.AccentRGBA[3],
+		}.Color()
+	}
+	return normalizeSystemPreferences(SystemPreferences{
+		Appearance:          decodeAppearanceFromBridge(dto.Appearance),
+		AccentColor:         accent,
+		HasAccentColor:      dto.HasAccentColor,
+		ReducedMotion:       dto.ReducedMotion,
+		ReducedTransparency: dto.ReducedTransparency,
+		HighContrast:        dto.HighContrast,
+		ForcedColors:        dto.ForcedColors,
+		BoldText:            dto.BoldText,
+		TextScale:           dto.TextScale,
+		DoubleClickInterval: dto.DoubleClickInterval,
+		DragThreshold:       dto.DragThreshold,
+		CaretBlinkInterval:  dto.CaretBlinkInterval,
+		FullKeyboardAccess:  dto.FullKeyboardAccess,
+		ScreenReaderActive:  dto.ScreenReaderActive,
+	})
+}
+
+func (hc *headlessCore) SetSystemPreferences(dto corebridge.SystemPreferencesDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemPreferences")
+	if hc.isClosed() {
+		return
+	}
+	hc.app.applySystemPreferences(decodeSystemPreferencesFromBridgeDTO(dto), true)
+}
+
+func (hc *headlessCore) SetSystemLocale(dto corebridge.LocaleDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemLocale")
+	if hc.isClosed() {
+		return
+	}
+	loc := normalizeLocale(decodeLocaleFromBridgeDTO(dto))
+	hc.app.applySystemLocale(loc)
+}
+
+var (
+	_ corebridge.HeadlessHandle    = (*headlessCore)(nil)
+	_ corebridge.FileDialogBridge  = (*headlessCore)(nil)
+	_ corebridge.WindowCloseBridge = (*headlessCore)(nil)
+	_ corebridge.ExternalDnDBridge = (*headlessCore)(nil)
+)

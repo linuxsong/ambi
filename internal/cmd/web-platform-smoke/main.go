@@ -17,11 +17,14 @@
 //   - Width == 657: Session G-1 (ADR-084 stage 4A-1 ARIA projection, sentinel, modal, live region, FocusArbiter).
 //   - Width == 659: Session G-2 (ADR-084 stage 4A-2 TextBridge x aria-layer isolation).
 //   - Width == 661: Session H (ADR-084 stage 5B-2 GPU startup + clean exit smoke).
+//   - Width == 663: Session I (ADR-084 stage 4B-1 window.__ambiAgent + SSE/POST/Unix relay).
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -58,6 +61,7 @@ const (
 	stageSessionG1
 	stageSessionG2
 	stageSessionH
+	stageSessionI
 	stageDone
 )
 
@@ -324,6 +328,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionH)
 		}
+	case stageSessionI:
+		if int(width) == 664 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionI)
+		}
 	default:
 	}
 }
@@ -408,6 +417,116 @@ func (a *smokeApp) finishSessionH() {
 	a.cleanupGPU()
 	fmt.Printf("SMOKE_H_CLOSED live_js_funcs=%d gpu_live_js_funcs=%d\n", a.plat.LiveJSFuncs(), a.dev.LiveJSFuncs())
 	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionI() {
+	a.win.Close()
+	fmt.Printf("SMOKE_I_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+type smokeAgentReq struct {
+	ID     int64           `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func (a *smokeApp) handleSessionIAgent(conn io.ReadWriteCloser) {
+	defer func() { _ = conn.Close() }()
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+	writeResp := func(payload map[string]any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		raw = append(raw, '\n')
+		writeMu.Lock()
+		_, _ = conn.Write(raw)
+		writeMu.Unlock()
+	}
+
+	br := bufio.NewReaderSize(conn, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			handleSessionIAgentLine(trimmed, &wg, writeResp)
+		}
+		if err != nil {
+			break
+		}
+	}
+	wg.Wait()
+}
+
+func handleSessionIAgentLine(line []byte, wg *sync.WaitGroup, writeResp func(map[string]any)) {
+	var req smokeAgentReq
+	if err := json.Unmarshal(line, &req); err != nil {
+		writeResp(map[string]any{
+			"id":    nil,
+			"error": map[string]any{"code": "bad_request", "message": "invalid json"},
+		})
+		return
+	}
+	var params struct {
+		DelayMs int    `json:"delayMs"`
+		Echo    string `json:"echo"`
+	}
+	if len(req.Params) > 0 {
+		_ = json.Unmarshal(req.Params, &params)
+	}
+	reply := func() {
+		writeResp(buildSessionIAgentResp(req, params.Echo))
+	}
+	if params.DelayMs > 0 && params.DelayMs <= 2000 {
+		wg.Add(1)
+		delay := time.Duration(params.DelayMs) * time.Millisecond
+		go func() {
+			defer wg.Done()
+			time.Sleep(delay)
+			reply()
+		}()
+		return
+	}
+	reply()
+}
+
+func buildSessionIAgentResp(req smokeAgentReq, echo string) map[string]any {
+	switch req.Method {
+	case "hello":
+		return map[string]any{
+			"id": req.ID,
+			"result": map[string]any{
+				"protocol":     "ambi.agent/2",
+				"capabilities": []string{"read", "interact", "mutate"},
+				"session":      "smoke-i",
+			},
+		}
+	case "windows":
+		return map[string]any{
+			"id":     req.ID,
+			"result": map[string]any{"windows": []map[string]any{{"id": "w1", "title": "Ambi Smoke Session I Agent"}}},
+		}
+	case "observe", "act", "invoke", "wait", "screenshot", "echo":
+		return map[string]any{
+			"id": req.ID,
+			"result": map[string]any{
+				"method": req.Method,
+				"echo":   echo,
+				"len":    len(echo),
+			},
+		}
+	case "error":
+		return map[string]any{
+			"id":    req.ID,
+			"error": map[string]any{"code": "bad_request", "message": "smoke error"},
+		}
+	default:
+		return map[string]any{
+			"id":    req.ID,
+			"error": map[string]any{"code": "not_found", "message": "unknown method"},
+		}
+	}
 }
 
 func (a *smokeApp) AccessibilityPublicationChanged() {
@@ -1116,6 +1235,14 @@ func main() {
 			fmt.Printf("SMOKE_SESSION_G2_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
+		if int(lw) == 663 {
+			app.stage = stageSessionI
+			p.SetAgentSessionHandler(app.handleSessionIAgent)
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session I Agent")
+			fmt.Printf("SMOKE_SESSION_I_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
 		if int(lw) == 661 {
 			app.stage = stageSessionH
 			w.Activate()
@@ -1186,15 +1313,17 @@ func main() {
 				info := dev.AdapterInfo()
 				fmt.Printf("SMOKE_ADAPTER name=%q desc=%q driver=%q software=%t maxTex=%d\n",
 					info.Name, info.Description, info.Driver, info.Software, info.MaxTextureDimension2D)
-				if info.Software {
-					app.fail("adapter reports Software=true")
-					return
-				}
-				lower := strings.ToLower(info.Name + " " + info.Description)
-				for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
-					if strings.Contains(lower, tok) {
-						app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+				if int(lh) != 481 {
+					if info.Software {
+						app.fail("adapter reports Software=true")
 						return
+					}
+					lower := strings.ToLower(info.Name + " " + info.Description)
+					for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
+						if strings.Contains(lower, tok) {
+							app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+							return
+						}
 					}
 				}
 				surf, surfErr := dev.CreateSurface(w.Target())

@@ -2846,7 +2846,8 @@ func diffInheritedStyleCtx(oldCtx, nextCtx inheritedStyleCtx, hadOld bool) inher
 		oldCtx.overflowW != nextCtx.overflowW ||
 		oldCtx.lang != nextCtx.lang ||
 		oldCtx.family != nextCtx.family ||
-		oldCtx.hasExplicitFamily != nextCtx.hasExplicitFamily {
+		oldCtx.hasExplicitFamily != nextCtx.hasExplicitFamily ||
+		oldCtx.textScaleFixed != nextCtx.textScaleFixed {
 		m |= inhTextStyle
 	}
 	if oldCtx.hidden != nextCtx.hidden {
@@ -3275,8 +3276,20 @@ func clearOverlaySubtreeTextCache(t *treeStore, n *RenderNode) {
 		tc.lastWrap = false
 		tc.lastBreakWords = false
 		tc.lastRTL = false
+		tc.lastEnv = textLayoutEnvSig{}
 		if n.layoutID != invalidLayoutID && t != nil && t.layout != nil {
 			t.layout.MarkDirty(n.layoutID)
+		}
+	} else if n.kind == kindEditableText && n.cold != nil && n.cold.editable != nil {
+		ec := n.cold.editable
+		ec.clearLayoutCache()
+		ec.resolvedSig = editableResolvedSig{}
+		ec.resolved = false
+		if t != nil {
+			t.editableNeedsResolve = true
+			if n.layoutID != invalidLayoutID && t.layout != nil {
+				t.layout.MarkDirty(n.layoutID)
+			}
 		}
 	}
 	for _, ch := range n.children {

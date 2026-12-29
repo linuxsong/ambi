@@ -85,6 +85,30 @@ const (
 	AlphaModeOpaque
 )
 
+// SurfaceColorSpace identifies the presentation color space requested for a
+// window surface. The zero value is managed sRGB.
+type SurfaceColorSpace uint8
+
+const (
+	SurfaceColorSpaceSRGB SurfaceColorSpace = iota
+	SurfaceColorSpaceDisplayP3
+	SurfaceColorSpaceExtendedLinearSRGB
+)
+
+// String returns the canonical lowercase surface color space name.
+func (c SurfaceColorSpace) String() string {
+	switch c {
+	case SurfaceColorSpaceSRGB:
+		return "srgb"
+	case SurfaceColorSpaceDisplayP3:
+		return "display-p3"
+	case SurfaceColorSpaceExtendedLinearSRGB:
+		return "extended-linear-srgb"
+	default:
+		return "unknown"
+	}
+}
+
 type LoadOperation uint8
 
 const LoadOperationClear LoadOperation = iota
@@ -245,6 +269,9 @@ type SurfaceCapabilities struct {
 	// A nil Formats slice indicates a failed capabilities query.
 	Formats    []TextureFormat
 	AlphaModes []AlphaMode
+	// ColorSpaces lists supported presentation color spaces. An empty slice
+	// means the backend only accepts the zero value (SurfaceColorSpaceSRGB).
+	ColorSpaces []SurfaceColorSpace
 }
 
 // SurfaceConfiguration uses FIFO presentation.
@@ -253,4 +280,5 @@ type SurfaceConfiguration struct {
 	Usage         TextureUsage
 	Width, Height uint32
 	AlphaMode     AlphaMode
+	ColorSpace    SurfaceColorSpace
 }

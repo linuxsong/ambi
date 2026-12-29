@@ -399,3 +399,78 @@ func TestXDNDStateMachine(t *testing.T) {
 	}
 	st.leave(nil, h)
 }
+
+func TestX11ConstrainOperationZeroAllowedReturnsNone(t *testing.T) {
+	if got := xdndConstrainOperation(platform.DragCopy|platform.DragMove|platform.DragLink, 0); got != platform.DragNone {
+		t.Fatalf("xdndConstrainOperation(..., 0) = %v, want DragNone", got)
+	}
+	if got := xdndConstrainFileOperation(platform.DragCopy, 0); got != platform.DragNone {
+		t.Fatalf("xdndConstrainFileOperation(Copy, 0) = %v, want DragNone", got)
+	}
+}
+
+func TestX11UnknownActionKeepsAllowedSetExplicitNone(t *testing.T) {
+	atoms := testXDNDAtoms()
+	var state xdndDragState
+	transport := &fakeXDNDTransport{
+		scale:    1,
+		dropData: platform.ClipboardData{Text: "payload", HasText: true},
+	}
+	handler := &stubExtDragHandler{
+		reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
+			if ev.Kind == platform.ExternalDragLeave {
+				return platform.DragNone
+			}
+			return platform.DragCopy
+		},
+	}
+	packed := int64(uint32(uint16(10))<<16 | uint32(uint16(20)))
+	state.handleMessage(nil, handler, &atoms, atoms.xdndEnter, [5]int64{4001, 5 << 24, int64(atoms.utf8String)}, transport)
+	state.handleMessage(nil, handler, &atoms, atoms.xdndPosition, [5]int64{4001, 0, packed, 11, 99999}, transport)
+	state.handleMessage(nil, handler, &atoms, atoms.xdndDrop, [5]int64{4001, 0, 12}, transport)
+	if len(handler.events) != 2 {
+		t.Fatalf("expected 2 events (Move, Drop), got %d: %+v", len(handler.events), handler.events)
+	}
+	for idx, ev := range handler.events {
+		if !ev.AllowedSet || ev.Allowed != platform.DragNone {
+			t.Fatalf("event[%d] = %+v, want AllowedSet=true Allowed=DragNone", idx, ev)
+		}
+	}
+	if len(transport.statuses) != 1 || transport.statuses[0].accept || transport.statuses[0].op != platform.DragNone {
+		t.Fatalf("statuses = %+v, want rejected DragNone", transport.statuses)
+	}
+	if len(transport.finished) != 1 || transport.finished[0].accepted || transport.finished[0].op != platform.DragNone {
+		t.Fatalf("finished = %+v, want rejected DragNone", transport.finished)
+	}
+}
+
+func TestX11DropHasTextEmptyStringDominance(t *testing.T) {
+	atoms := testXDNDAtoms()
+	var state xdndDragState
+	transport := &fakeXDNDTransport{
+		scale: 1,
+		dropData: platform.ClipboardData{
+			Text:    "",
+			HasText: true,
+			Files:   []string{"/a"},
+		},
+	}
+	handler := &stubExtDragHandler{
+		reply: func(ev platform.ExternalDragEvent) platform.DragOperation {
+			if ev.Kind == platform.ExternalDragLeave {
+				return platform.DragNone
+			}
+			return platform.DragMove
+		},
+	}
+	packed := int64(uint32(uint16(15))<<16 | uint32(uint16(25)))
+	state.handleMessage(nil, handler, &atoms, atoms.xdndEnter, [5]int64{4002, 5 << 24, int64(atoms.textURIList), int64(atoms.utf8String)}, transport)
+	state.handleMessage(nil, handler, &atoms, atoms.xdndPosition, [5]int64{4002, 0, packed, 21, int64(atoms.xdndActionMove)}, transport)
+	state.handleMessage(nil, handler, &atoms, atoms.xdndDrop, [5]int64{4002, 0, 22}, transport)
+	if len(transport.finished) != 1 || !transport.finished[0].accepted || transport.finished[0].op != platform.DragMove {
+		t.Fatalf("HasText=true empty string + Files drop finished = %+v, want accepted DragMove", transport.finished)
+	}
+	if len(handler.events) != 2 || !handler.events[1].AllowedSet || !handler.events[1].Data.HasText {
+		t.Fatalf("drop events = %+v, want AllowedSet=true and Data.HasText=true", handler.events)
+	}
+}

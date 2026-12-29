@@ -30,6 +30,7 @@ const (
 	maxFileNameBytes  = 255
 	minFSASuffixLen   = 2
 	maxFSASuffixLen   = 16
+	maxSettledDialogs = 4096
 )
 
 var errFileIO = errors.New("platform/web: file I/O failed")
@@ -49,6 +50,11 @@ const (
 )
 
 type fileHandleState uint8
+
+type fileDialogKey struct {
+	reqID uint64
+	kind  fileDialogKind
+}
 
 const (
 	hOpen fileHandleState = iota + 1
@@ -352,15 +358,18 @@ type webFileState struct {
 	pendingDrainScheduled bool
 
 	// Protected by mu (SSOT rows 2, 4, 5).
-	mu            sync.Mutex
-	dialogResults []webFileDialogResult
-	handles       map[uint64]*webFileHandle
-	nextHandleID  uint64
-	ioOps         map[uint64]chan fileIOResult
-	nextOpID      uint64
-	quitCh        chan struct{}
-	aborted       bool
-	abortErr      error
+	mu             sync.Mutex
+	dialogResults  []webFileDialogResult
+	settledDialogs map[fileDialogKey]struct{}
+	settledRing    []fileDialogKey
+	settledHead    int
+	handles        map[uint64]*webFileHandle
+	nextHandleID   uint64
+	ioOps          map[uint64]chan fileIOResult
+	nextOpID       uint64
+	quitCh         chan struct{}
+	aborted        bool
+	abortErr       error
 
 	// Injected bridge hooks (never called while holding mu or stream.mu).
 	sendHost func(method string, args ...any) bool
@@ -403,8 +412,75 @@ func (s *webFileState) popPendingDelivery() (filePendingDelivery, bool) {
 	return d, true
 }
 
+func (s *webFileState) hasLiveSaveHandleLocked(reqID uint64) bool {
+	for _, handle := range s.handles {
+		if handle.mode == fileModeWrite && handle.backendID == reqID && handle.state != hClosed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *webFileState) hasLiveReadHandleLocked(workerFileID uint64) bool {
+	for _, handle := range s.handles {
+		if handle.mode == fileModeRead && handle.backendID == workerFileID && handle.state != hClosed {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *webFileState) isDialogDuplicateLocked(reqID uint64, kind fileDialogKind) bool {
+	if kind == fileDialogSave && s.hasLiveSaveHandleLocked(reqID) {
+		return true
+	}
+	_, settled := s.settledDialogs[fileDialogKey{reqID: reqID, kind: kind}]
+	return settled
+}
+
+func (s *webFileState) markDialogSettledLocked(reqID uint64, kind fileDialogKind) {
+	key := fileDialogKey{reqID: reqID, kind: kind}
+	if _, exists := s.settledDialogs[key]; exists {
+		return
+	}
+	if s.settledDialogs == nil {
+		s.settledDialogs = make(map[fileDialogKey]struct{})
+	}
+	if len(s.settledRing) < maxSettledDialogs {
+		s.settledRing = append(s.settledRing, key)
+	} else {
+		evicted := s.settledRing[s.settledHead]
+		delete(s.settledDialogs, evicted)
+		s.settledRing[s.settledHead] = key
+		s.settledHead = (s.settledHead + 1) % maxSettledDialogs
+	}
+	s.settledDialogs[key] = struct{}{}
+}
+
+func (s *webFileState) clearSettledDialogsLocked() {
+	s.settledDialogs = nil
+	s.settledRing = nil
+	s.settledHead = 0
+}
+
+func (s *webFileState) markDialogSettled(reqID uint64, kind fileDialogKind) {
+	s.mu.Lock()
+	s.markDialogSettledLocked(reqID, kind)
+	s.mu.Unlock()
+}
+
 func (s *webFileState) pushDialogResult(res webFileDialogResult) {
 	s.mu.Lock()
+	if s.isDialogDuplicateLocked(res.reqID, res.kind) {
+		s.mu.Unlock()
+		return
+	}
+	for _, queued := range s.dialogResults {
+		if queued.reqID == res.reqID && queued.kind == res.kind {
+			s.mu.Unlock()
+			return
+		}
+	}
 	if s.aborted {
 		s.mu.Unlock()
 		s.releaseRemoteDialogFiles(res)
@@ -478,14 +554,34 @@ func (s *webFileState) sendHostFire(method string, args ...any) {
 
 func (s *webFileState) releaseRemoteDialogFiles(res webFileDialogResult) {
 	if res.kind == fileDialogOpen {
-		for _, f := range res.files {
-			if f.workerFileID > 0 {
-				s.sendHostFire("fileRelease", float64(f.workerFileID))
+		s.mu.Lock()
+		if s.isDialogDuplicateLocked(res.reqID, res.kind) {
+			s.mu.Unlock()
+			return
+		}
+		var toRelease []uint64
+		for _, meta := range res.files {
+			if meta.workerFileID > 0 && !s.hasLiveReadHandleLocked(meta.workerFileID) {
+				toRelease = append(toRelease, meta.workerFileID)
 			}
+		}
+		if len(toRelease) > 0 && res.reqID > 0 {
+			s.markDialogSettledLocked(res.reqID, res.kind)
+		}
+		s.mu.Unlock()
+		for _, fid := range toRelease {
+			s.sendHostFire("fileRelease", float64(fid))
 		}
 		return
 	}
 	if res.kind == fileDialogSave && res.hasRemoteSave && res.reqID > 0 {
+		s.mu.Lock()
+		if s.isDialogDuplicateLocked(res.reqID, res.kind) {
+			s.mu.Unlock()
+			return
+		}
+		s.markDialogSettledLocked(res.reqID, res.kind)
+		s.mu.Unlock()
 		s.sendHostFire("fileWriteAbort", float64(res.reqID))
 	}
 }
@@ -570,6 +666,12 @@ func (s *webFileState) cancelRelayForWindow(w platform.Window) {
 }
 
 func (s *webFileState) settleDialogResult(res webFileDialogResult) (filePendingDelivery, bool) {
+	s.mu.Lock()
+	dup := s.isDialogDuplicateLocked(res.reqID, res.kind)
+	s.mu.Unlock()
+	if dup {
+		return filePendingDelivery{}, false
+	}
 	dlg := s.activeDialog
 	if dlg == nil || dlg.reqID != res.reqID || dlg.kind != res.kind {
 		s.releaseRemoteDialogFiles(res)
@@ -580,16 +682,22 @@ func (s *webFileState) settleDialogResult(res webFileDialogResult) (filePendingD
 
 	if res.errCode == FileErrUserCancel {
 		s.releaseRemoteDialogFiles(res)
+		s.markDialogSettled(res.reqID, res.kind)
 		return dlg.toErrDelivery(nil), true
 	}
 	if res.errCode != FileErrNone {
 		s.releaseRemoteDialogFiles(res)
+		s.markDialogSettled(res.reqID, res.kind)
 		return dlg.toErrDelivery(fileErrFromCode(res.errCode)), true
 	}
+	var out filePendingDelivery
 	if res.kind == fileDialogOpen {
-		return s.acceptOpenFiles(dlg, res), true
+		out = s.acceptOpenFiles(dlg, res)
+	} else {
+		out = s.acceptSaveFile(dlg, res)
 	}
-	return s.acceptSaveFile(dlg, res), true
+	s.markDialogSettled(res.reqID, res.kind)
+	return out, true
 }
 
 func (s *webFileState) acceptOpenFiles(dlg *pendingFileDialog, res webFileDialogResult) filePendingDelivery {
@@ -742,11 +850,21 @@ func (s *webFileState) drainForTeardown() (deliveries []filePendingDelivery, rem
 	s.mu.Lock()
 	remoteResults = s.dialogResults
 	s.dialogResults = nil
+	s.clearSettledDialogsLocked()
 	for _, h := range s.handles {
 		openHandles = append(openHandles, h)
 	}
 	s.mu.Unlock()
 	return deliveries, remoteResults, openHandles
+}
+
+func (s *webFileState) releaseTeardownRemoteDialogs(remoteResults []webFileDialogResult) {
+	for _, res := range remoteResults {
+		s.releaseRemoteDialogFiles(res)
+	}
+	s.mu.Lock()
+	s.clearSettledDialogsLocked()
+	s.mu.Unlock()
 }
 
 func (s *webFileState) activeHandleCount() int {

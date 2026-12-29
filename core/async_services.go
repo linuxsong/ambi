@@ -616,10 +616,13 @@ func (a *App) cancelSystemOpsByWindow(w *Window, appClosing bool) {
 func (a *App) abortSystemServicesOnClose() any {
 	a.actBindGen.Add(1)
 	var merged any
-	if ap, ok := a.plat.(platform.ActivationPlatform); ok {
-		merged = mergePanic(merged, callRecover(func() {
-			ap.SetActivationHandler(nil)
-		}))
+	if env := a.sysEnv.Load(); env != nil && env.installedServices&attachSvcActivation != 0 {
+		env.installedServices &^= attachSvcActivation
+		if ap, ok := a.plat.(platform.ActivationPlatform); ok {
+			merged = mergePanic(merged, callRecover(func() {
+				ap.SetActivationHandler(nil)
+			}))
+		}
 	}
 	s := a.sysOps.Load()
 	if s == nil {

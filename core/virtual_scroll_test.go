@@ -2338,6 +2338,7 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"inheritedStyleCtx.lang":                clsCompared,
 		"inheritedStyleCtx.family":              clsCompared,
 		"inheritedStyleCtx.hasExplicitFamily":   clsCompared,
+		"inheritedStyleCtx.textScaleFixed":      clsCompared,
 		"inheritedStyleCtx.hidden":              clsCompared,
 		"inheritedStyleCtx.disabled":            clsCompared,
 		"inheritedStyleCtx.private":             clsCompared,
@@ -2485,6 +2486,15 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 					orig := refVS.virtualCold().inheritedCtx.interactionFlags
 					refVS.virtualCold().inheritedCtx.interactionFlags = orig ^ 1
 					return func() { refVS.virtualCold().inheritedCtx.interactionFlags = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "inheritedCtx.textScaleFixed",
+				mutate: func() func() {
+					orig := refVS.virtualCold().inheritedCtx.textScaleFixed
+					refVS.virtualCold().inheritedCtx.textScaleFixed = !orig
+					return func() { refVS.virtualCold().inheritedCtx.textScaleFixed = orig }
 				},
 				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
 			},

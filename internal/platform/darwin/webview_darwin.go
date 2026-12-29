@@ -38,7 +38,7 @@ func loadWebKit() error {
 			webKitErr = err
 			return
 		}
-		cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		cg, err := purego.Dlopen(pathCG, purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
 			webKitErr = err
 			return
@@ -49,8 +49,12 @@ func loadWebKit() error {
 		purego.RegisterLibFunc(&webPathRelease, cg, "CGPathRelease")
 		purego.RegisterLibFunc(&webImageWidth, cg, "CGImageGetWidth")
 		purego.RegisterLibFunc(&webImageHeight, cg, "CGImageGetHeight")
-		purego.RegisterLibFunc(&webColorSpaceCreate, cg, "CGColorSpaceCreateDeviceRGB")
+		purego.RegisterLibFunc(&webColorSpaceCreateWithName, cg, "CGColorSpaceCreateWithName")
 		purego.RegisterLibFunc(&webColorSpaceRelease, cg, "CGColorSpaceRelease")
+		if webColorSpaceSRGB, err = loadPointer(cg, "kCGColorSpaceSRGB"); err != nil {
+			webKitErr = err
+			return
+		}
 		purego.RegisterLibFunc(&webBitmapCreate, cg, "CGBitmapContextCreate")
 		purego.RegisterLibFunc(&webDrawImage, cg, "CGContextDrawImage")
 		purego.RegisterLibFunc(&webContextRelease, cg, "CGContextRelease")
@@ -815,6 +819,17 @@ func (h *webHost) releaseBlock(b objc.Block) {
 	}
 }
 
+func createColorSpaceWithName(name uintptr, create func(uintptr) uintptr) uintptr {
+	if name == 0 || create == nil {
+		return 0
+	}
+	return create(name)
+}
+
+func createWebSRGBColorSpace() uintptr {
+	return createColorSpaceWithName(webColorSpaceSRGB, webColorSpaceCreateWithName)
+}
+
 func webSnapshotPixels(img objc.ID, buffer **image.RGBA) *image.RGBA {
 	cg := uintptr(send(img, "CGImageForProposedRect:context:hints:", uintptr(0), uintptr(0), uintptr(0)))
 	if cg == 0 {
@@ -836,7 +851,10 @@ func webSnapshotPixels(img objc.ID, buffer **image.RGBA) *image.RGBA {
 		clear(rgba.Pix)
 	}
 	rgba.Rect, rgba.Stride = image.Rect(0, 0, width, height), width*4
-	space := webColorSpaceCreate()
+	space := createWebSRGBColorSpace()
+	if space == 0 {
+		return nil
+	}
 	defer webColorSpaceRelease(space)
 	ctx := webBitmapCreate(unsafe.Pointer(&rgba.Pix[0]), width, height, 8, rgba.Stride, space, 1) // premultiplied RGBA
 	if ctx == 0 {
@@ -854,7 +872,8 @@ var (
 	webPathAddRoundedRect         func(path, transform uintptr, rect nsRect, width, height float64)
 	webPathRelease                func(uintptr)
 	webImageWidth, webImageHeight func(uintptr) uintptr
-	webColorSpaceCreate           func() uintptr
+	webColorSpaceSRGB             uintptr // CFStringRef (kCGColorSpaceSRGB)
+	webColorSpaceCreateWithName   func(uintptr) uintptr
 	webColorSpaceRelease          func(uintptr)
 	webBitmapCreate               func(unsafe.Pointer, int, int, int, int, uintptr, uint32) uintptr
 	webDrawImage                  func(uintptr, nsRect, uintptr)

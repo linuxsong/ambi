@@ -83,9 +83,10 @@ func WithSafeAreaInsets(insets EdgeInsets, child Element) Element {
 type windowEnvValues struct {
 	safeArea State[EdgeInsets]
 	keyboard State[EdgeInsets]
+	scale    State[float32]
 }
 
-func newWindowEnvValues(app *App, initial WindowInsets) *windowEnvValues {
+func newWindowEnvValues(app *App, initial WindowInsets, initialScale float32) *windowEnvValues {
 	norm := sanitizeWindowInsets(initial)
 	cmp := classifyCmpKind[EdgeInsets]()
 	return &windowEnvValues{
@@ -99,12 +100,21 @@ func newWindowEnvValues(app *App, initial WindowInsets) *windowEnvValues {
 			value: norm.Keyboard,
 			cmp:   cmp,
 		},
+		scale: State[float32]{
+			src:   sourceCore{ownerApp: app},
+			value: normalizeScale(initialScale),
+			cmp:   classifyCmpKind[float32](),
+		},
 	}
 }
 
 func (w *Window) ensureWindowEnv() *windowEnvValues {
 	if w.env == nil {
-		w.env = newWindowEnvValues(w.app, WindowInsets{})
+		initialScale := float32(1)
+		if w.pipeline != nil {
+			initialScale = w.pipeline.viewScale
+		}
+		w.env = newWindowEnvValues(w.app, WindowInsets{}, initialScale)
 	}
 	return w.env
 }
@@ -119,19 +129,36 @@ func (w *Window) currentWindowInsets() WindowInsets {
 	}
 }
 
-func (w *Window) clearEnvValuesSilent() (safeChanged, kbChanged bool) {
+func (w *Window) currentWindowScale() float32 {
+	if w == nil || w.closed {
+		return 1
+	}
+	if w.env != nil {
+		return normalizeScale(w.env.scale.value)
+	}
+	return w.Scale()
+}
+
+func (w *Window) clearEnvValuesSilent() (safeChanged, kbChanged, scaleChanged bool) {
 	if w == nil || w.env == nil {
-		return false, false
+		return false, false, false
 	}
 	if w.env.safeArea.value != (EdgeInsets{}) {
 		w.env.safeArea.value = EdgeInsets{}
+		w.env.safeArea.src.version++
 		safeChanged = true
 	}
 	if w.env.keyboard.value != (EdgeInsets{}) {
 		w.env.keyboard.value = EdgeInsets{}
+		w.env.keyboard.src.version++
 		kbChanged = true
 	}
-	return safeChanged, kbChanged
+	if w.env.scale.value != 1 {
+		w.env.scale.value = 1
+		w.env.scale.src.version++
+		scaleChanged = true
+	}
+	return safeChanged, kbChanged, scaleChanged
 }
 
 func (w *Window) envSafeHasSubscribers() bool {
@@ -142,13 +169,18 @@ func (w *Window) envKBHasSubscribers() bool {
 	return w != nil && w.env != nil && w.env.keyboard.src.subs.len() > 0
 }
 
-func notifyClosedWindowEnv(app *App, env *windowEnvValues, notifySafe, notifyKB, unwinding bool) {
+func (w *Window) envScaleHasSubscribers() bool {
+	return w != nil && w.env != nil && w.env.scale.src.subs.len() > 0
+}
+
+func notifyClosedWindowEnv(app *App, env *windowEnvValues, notifySafe, notifyKB, notifyScale, unwinding bool) {
 	if env == nil || app == nil || !app.canAcceptWindow() {
 		return
 	}
 	hasSafe := notifySafe && env.safeArea.src.subs.len() > 0
 	hasKB := notifyKB && env.keyboard.src.subs.len() > 0
-	if !hasSafe && !hasKB {
+	hasScale := notifyScale && env.scale.src.subs.len() > 0
+	if !hasSafe && !hasKB && !hasScale {
 		return
 	}
 	emit := func() {
@@ -157,6 +189,9 @@ func notifyClosedWindowEnv(app *App, env *windowEnvValues, notifySafe, notifyKB,
 		}
 		if hasKB {
 			env.keyboard.src.notifyChanged()
+		}
+		if hasScale {
+			env.scale.src.notifyChanged()
 		}
 		app.pendingOverflowWake = true
 	}
@@ -261,6 +296,105 @@ func (s combinedWindowInsetsSource) Peek() WindowInsets {
 		SafeArea: s.env.safeArea.Peek(),
 		Keyboard: s.env.keyboard.Peek(),
 	}
+}
+
+type windowScaleSource struct {
+	win   *Window
+	owner *App
+	state *State[float32]
+}
+
+func (windowScaleSource) isNilSource() bool { return false }
+func (windowScaleSource) isStableSource()   {}
+
+func (s windowScaleSource) readSource(fc FrameClock) float32 { return s.Get(fc) }
+
+func (s windowScaleSource) isInactive() bool {
+	return s.win == nil || s.win.closed || s.state == nil
+}
+
+func (s windowScaleSource) Get(rc ReadContext) float32 {
+	checkClosedSourceRead(s.owner, rc, "WindowScaleSource.Get")
+	if s.isInactive() {
+		return 1
+	}
+	return s.state.Get(rc)
+}
+
+func (s windowScaleSource) Peek() float32 {
+	checkPeekAllowed(s.owner, "WindowScaleSource.Peek")
+	if s.isInactive() {
+		return 1
+	}
+	return s.state.Peek()
+}
+
+// ScaleSource returns a reactive ReadSource tracking this window's display
+// scale factor. After the window closes it returns 1 without subscribing.
+func (w *Window) ScaleSource() ReadSource[float32] {
+	if w == nil {
+		return windowScaleSource{}
+	}
+	if w.closed {
+		return windowScaleSource{win: w, owner: w.app}
+	}
+	env := w.ensureWindowEnv()
+	return windowScaleSource{win: w, owner: w.app, state: &env.scale}
+}
+
+// WindowScale returns the current window's display scale factor and subscribes
+// cx when live. Returns 1 when cx is nil, windowless, or the window is closed.
+func (cx *Cx) WindowScale() float32 {
+	if cx == nil {
+		return 1
+	}
+	if cx.guardExpired("Cx.WindowScale") {
+		return 1
+	}
+	app := cx.envApp()
+	app.checkUIThread("Cx.WindowScale")
+	checkReadAllowed(cx, "Cx.WindowScale")
+	checkNotDisposing(app, "Cx.WindowScale")
+	if cx.win != nil && cx.win.closed {
+		return 1
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return normalizeScale(cx.tree.verifyScale)
+	}
+	if cx.win == nil {
+		return 1
+	}
+	if cx.offline != nil || (app != nil && app.isVerifyReadOnly() && cx.win.env == nil) {
+		return cx.win.currentWindowScale()
+	}
+	return cx.win.ensureWindowEnv().scale.Get(cx)
+}
+
+func (w *Window) commitWindowScale(scale float32) {
+	if w == nil || w.closed {
+		return
+	}
+	next := normalizeScale(scale)
+	env := w.ensureWindowEnv()
+	if env.scale.value == next {
+		return
+	}
+	emit := func() {
+		if env.scale.value == next {
+			return
+		}
+		env.scale.value = next
+		env.scale.src.notifyChanged()
+		if w.app != nil {
+			w.app.pendingOverflowWake = true
+		}
+	}
+	if w.app == nil {
+		emit()
+		return
+	}
+	w.app.Batch(emit)
+	w.app.flushOverflowStateWakes()
 }
 
 // Insets returns the current window insets snapshot, or zero for a nil or

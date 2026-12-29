@@ -59,6 +59,14 @@ const FORMAT_BGRA8UNORM = 3;
 const FORMAT_RGBA32FLOAT = 4;
 
 const ALPHA_MODE_OPAQUE = 1;
+const COLOR_SPACE_SRGB = 0;
+const COLOR_SPACE_DISPLAY_P3 = 1;
+const SYNC_CONFIG_REJECTED = 1;
+const SYNC_CONFIG_RECOVERY_FAILED = 2;
+const COLOR_SPACE = {
+  [COLOR_SPACE_SRGB]: "srgb",
+  [COLOR_SPACE_DISPLAY_P3]: "display-p3",
+};
 const SURFACE_STATUS_OPTIMAL = 1;
 const SURFACE_STATUS_LOST = 5;
 
@@ -332,7 +340,7 @@ class CmdReader {
   }
 }
 
-export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingBuffer = false, shaders } = {}) {
+export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingBuffer = false, supportsDisplayP3, shaders } = {}) {
   let cachedBuf = null;
   let viewU8 = null;
   let viewDV = null;
@@ -1355,6 +1363,53 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     return -(bytes.length + 1);
   }
 
+  function writeSyncConfigRejection(outPtr, outCap, status, msg) {
+    if (outCap < 4 || outPtr === 0 || !viewDV || !viewU8) {
+      return writeSyncError(outPtr, outCap, msg);
+    }
+    viewDV.setUint32(outPtr, status, true);
+    const bytes = utf8Encoder.encode(String(msg || ""));
+    const n = Math.min(bytes.length, outCap - 4);
+    if (n > 0) {
+      viewU8.set(bytes.subarray(0, n), outPtr + 4);
+    }
+    return 4 + n;
+  }
+
+  function probeWebGL2ColorSpaces(glCtx) {
+    if (typeof supportsDisplayP3 === "boolean") {
+      return supportsDisplayP3 ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+    }
+    if (typeof supportsDisplayP3 === "function") {
+      try {
+        return supportsDisplayP3(glCtx) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+      } catch {
+        return [COLOR_SPACE_SRGB];
+      }
+    }
+    if (!glCtx || !("drawingBufferColorSpace" in glCtx)) {
+      return [COLOR_SPACE_SRGB];
+    }
+    const prev = glCtx.drawingBufferColorSpace || "srgb";
+    try {
+      glCtx.drawingBufferColorSpace = "display-p3";
+      if (glCtx.drawingBufferColorSpace === "display-p3") {
+        return [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3];
+      }
+    } catch {
+      // Unsupported drawingBufferColorSpace degrades cleanly to sRGB.
+    } finally {
+      try {
+        if (glCtx.drawingBufferColorSpace !== prev) {
+          glCtx.drawingBufferColorSpace = prev;
+        }
+      } catch {
+        // Ignore restore errors during read-only capability probing.
+      }
+    }
+    return [COLOR_SPACE_SRGB];
+  }
+
   function writeSyncStatus(outPtr, outCap, status) {
     if (outCap < 4) throw new RangeError("sync status output buffer too small");
     viewDV.setUint32(outPtr, status, true);
@@ -1376,7 +1431,14 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (!canvas || canvas !== glCanvas) {
       throw new Error(`webgl2 canvasID ${canvasID} does not match bound GL canvas`);
     }
-    surfaces.set(surfH, { canvasID, canvas, configured: false, configureEpoch: 1 });
+    surfaces.set(surfH, {
+      canvasID,
+      canvas,
+      configured: false,
+      configureEpoch: 1,
+      colorSpace: "srgb",
+      probedColorSpaces: probeWebGL2ColorSpaces(gl),
+    });
     activeCanvasIDs.add(canvasID);
     return 0;
   }
@@ -1384,24 +1446,31 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   function handleSyncSurfaceCaps(argDV, outPtr, outCap) {
     if (argDV.byteLength < 8) throw new RangeError("SurfaceCapabilities arg too short");
     const surfH = readSafeU64FromDV(argDV, 0);
-    if (!surfaces.has(surfH)) throw new Error(`unknown surface handle: ${surfH}`);
-    const totalBytes = 16;
+    const surf = surfaces.get(surfH);
+    if (!surf) throw new Error(`unknown surface handle: ${surfH}`);
+    const colorSpaces = surf.probedColorSpaces || [COLOR_SPACE_SRGB];
+    const totalBytes = 16 + 4 + colorSpaces.length * 4;
     if (totalBytes > outCap) throw new RangeError("SurfaceCapabilities output buffer too small");
     viewDV.setUint32(outPtr, 1, true);
     viewDV.setUint32(outPtr + 4, FORMAT_RGBA8UNORM, true);
     viewDV.setUint32(outPtr + 8, 1, true);
     viewDV.setUint32(outPtr + 12, ALPHA_MODE_OPAQUE, true);
+    viewDV.setUint32(outPtr + 16, colorSpaces.length, true);
+    for (let i = 0; i < colorSpaces.length; i += 1) {
+      viewDV.setUint32(outPtr + 20 + i * 4, colorSpaces[i], true);
+    }
     return totalBytes;
   }
 
-  function handleSyncConfigureSurface(argDV) {
-    if (argDV.byteLength < 32) throw new RangeError("ConfigureSurface arg too short");
+  function handleSyncConfigureSurface(argDV, outPtr, outCap) {
+    if (argDV.byteLength < 36) throw new RangeError("ConfigureSurface arg too short");
     requireGL();
     const surfH = readSafeU64FromDV(argDV, 0);
     const format = argDV.getUint32(8, true);
     const alphaMode = argDV.getUint32(12, true);
     const width = argDV.getUint32(24, true);
     const height = argDV.getUint32(28, true);
+    const colorSpace = argDV.getUint32(32, true);
     const surf = surfaces.get(surfH);
     if (!surf) throw new Error(`unknown surface handle: ${surfH}`);
     if (format !== FORMAT_RGBA8UNORM) {
@@ -1413,12 +1482,52 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (width === 0 || height === 0 || width > maxTexDim || height > maxTexDim) {
       throw new RangeError(`invalid surface dimensions: ${width}x${height}`);
     }
+    const wantCS = COLOR_SPACE[colorSpace];
+    if (!wantCS) {
+      const msg = `unsupported webgl2 surface color space code: ${colorSpace}`;
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
+    }
+    const hasCSProp = "drawingBufferColorSpace" in gl;
+    if (!hasCSProp && wantCS !== "srgb") {
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, "drawingBufferColorSpace is unavailable");
+    }
+    if (hasCSProp && (wantCS !== surf.colorSpace || !surf.configured)) {
+      const prevCS = gl.drawingBufferColorSpace || "srgb";
+      let csErr = "";
+      try {
+        gl.drawingBufferColorSpace = wantCS;
+        if (gl.drawingBufferColorSpace !== wantCS) {
+          csErr = `drawingBufferColorSpace stayed ${String(gl.drawingBufferColorSpace)} (want ${wantCS})`;
+        }
+      } catch (err) {
+        csErr = errMessage(err);
+      }
+      if (csErr !== "") {
+        let restoreErr = "";
+        try {
+          if (gl.drawingBufferColorSpace !== prevCS) {
+            gl.drawingBufferColorSpace = prevCS;
+          }
+          if (gl.drawingBufferColorSpace !== prevCS) {
+            restoreErr = `drawingBufferColorSpace restore stayed ${String(gl.drawingBufferColorSpace)} (want ${prevCS})`;
+          }
+        } catch (err) {
+          restoreErr = errMessage(err);
+        }
+        if (restoreErr !== "") {
+          surf.configured = false;
+          return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED, `${csErr}; restore failed: ${restoreErr}`);
+        }
+        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, csErr);
+      }
+    }
     if (surf.canvas.width !== width || surf.canvas.height !== height) {
       surf.canvas.width = width;
       surf.canvas.height = height;
       glState.vpW = -1;
       glState.vpH = -1;
     }
+    surf.colorSpace = wantCS;
     surf.configured = true;
     surf.configureEpoch += 1;
     return 0;
@@ -2712,7 +2821,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
             code = handleSyncSurfaceCaps(argDV, outPtr, outCap);
             break;
           case SYNC_CONFIGURE_SURFACE:
-            code = handleSyncConfigureSurface(argDV);
+            code = handleSyncConfigureSurface(argDV, outPtr, outCap);
             break;
           case SYNC_UNCONFIGURE_SURFACE:
             code = handleSyncUnconfigureSurface(argDV);

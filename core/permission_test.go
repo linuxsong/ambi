@@ -12,7 +12,7 @@ import (
 )
 
 type permTestPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	onStatus   func(ctx context.Context, kind platform.PermissionKind, done func(platform.PermissionStatus, error))
 	onRequest  func(ctx context.Context, kind platform.PermissionKind, done func(platform.PermissionStatus, error))
 	onSettings func(kind platform.PermissionKind) error

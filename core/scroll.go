@@ -1971,11 +1971,11 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 	var caretTop, caretBottom float32
 	if ec.state.text == "" {
 		caretTop = 0
-		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft)
+		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft, p.textLayoutEnv(ec.textScaleFixed))
 	} else {
 		placedPx := editableWrapWidthPx(contentRect.Width, scale)
 		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+		blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
 		if blocks == nil {
 			return false
 		}

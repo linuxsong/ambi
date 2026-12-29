@@ -252,7 +252,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 	const cursorMainDirtyMask = dirtyReconcile | subDirtyReconcile |
 		dirtyLayout | subDirtyLayout |
 		dirtySummary | subDirtySummary
-	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask() != 0 {
+	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask()&^inhInteraction != 0 {
 		return true
 	}
 	// Only inspect active non-dead overlays when subDirtyOverlay is bubbled to root
@@ -288,8 +288,11 @@ func canReuseDynCursorStyle(n *RenderNode, desired nodeFlags) bool {
 		n.cold.dynStyle.lastStateFlags == desired
 }
 
-func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden, assumeHover bool) nodeFlags {
-	desired := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) nodeFlags {
+	desired := n.flags & interactionStateMask
+	if n.flags&flagInheritInteraction != 0 {
+		desired |= ctxInteractFlags
+	}
 	if assumeHover {
 		desired |= flagHasHover
 	}
@@ -402,8 +405,8 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 	return cursor, hasCursor, hasDisp, hidden
 }
 
-func foldNodeCursorOnly(n *RenderNode, effDisabled, ctxHidden, assumeHover bool) (cursor Cursor, hasCursor bool, ownHidden bool) {
-	desired := computeCursorDesiredFlags(n, effDisabled, ctxHidden, assumeHover)
+func foldNodeCursorOnly(n *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) (cursor Cursor, hasCursor bool, ownHidden bool) {
+	desired := computeCursorDesiredFlags(n, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	c, hasC, hasDisp, hid := foldCursorAndDisplay(n, desired)
 	if desired&transientPointerStateFlags != 0 && hasDisp && hid {
 		base := desired &^ transientPointerStateFlags
@@ -433,19 +436,19 @@ func findOverlayStopIdx(path []*RenderNode) int {
 	return 0
 }
 
-func resolveNodeOwnHiddenForCursor(cur *RenderNode, effDisabled, ctxHidden, assumeHover bool) bool {
+func resolveNodeOwnHiddenForCursor(cur *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) bool {
 	if cur.isOverlayHost() || cur.isTransparentHost() || cur.hasStaticStyleOnly() {
 		return cur.flags&flagOwnHidden != 0
 	}
-	desired := computeCursorDesiredFlags(cur, effDisabled, ctxHidden, assumeHover)
+	desired := computeCursorDesiredFlags(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	if canReuseDynCursorStyle(cur, desired) {
 		return cur.flags&flagOwnHidden != 0
 	}
-	_, _, ownHidden := foldNodeCursorOnly(cur, effDisabled, ctxHidden, assumeHover)
+	_, _, ownHidden := foldNodeCursorOnly(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	return ownHidden
 }
 
-func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assumeHover bool) (Cursor, bool) {
+func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid bool, ctxInteractFlags nodeFlags, assumeHover bool) (Cursor, bool) {
 	if cur.isTransparentHost() {
 		return CursorDefault, false
 	}
@@ -455,7 +458,7 @@ func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assum
 		}
 		return CursorDefault, false
 	}
-	desired := computeCursorDesiredFlags(cur, effDisabled, parentCtxHid, assumeHover)
+	desired := computeCursorDesiredFlags(cur, effDisabled, parentCtxHid, ctxInteractFlags, assumeHover)
 	if canReuseDynCursorStyle(cur, desired) {
 		rs := &cur.cold.dynStyle.resolved
 		if rs.set[0]&sCursor != 0 {
@@ -463,8 +466,22 @@ func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assum
 		}
 		return CursorDefault, false
 	}
-	c, hasC, _ := foldNodeCursorOnly(cur, effDisabled, parentCtxHid, assumeHover)
+	c, hasC, _ := foldNodeCursorOnly(cur, effDisabled, parentCtxHid, ctxInteractFlags, assumeHover)
 	return c, hasC
+}
+
+func nextCursorInteractionContext(cur *RenderNode, ctxInteractFlags nodeFlags, effDisabled, effStyleHidden, assumeHover bool) nodeFlags {
+	if cur.isOverlayHost() {
+		return 0
+	}
+	if cur.isTransparentHost() || cur.flags&flagInteractionScope == 0 {
+		return ctxInteractFlags
+	}
+	next := nodeScopeInteractionFlags(cur, ctxInteractFlags, effDisabled, effStyleHidden)
+	if assumeHover && !effStyleHidden && !effDisabled {
+		next |= flagHasHover
+	}
+	return next
 }
 
 func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool) (Cursor, bool) {
@@ -477,34 +494,42 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 
 	var effDisBuf [cursorPathStackCap]bool
 	var styleHidBuf [cursorPathStackCap]bool
+	var inhInteractBuf [cursorPathStackCap]nodeFlags
 	var effDis, styleHid []bool
+	var inhInteract []nodeFlags
 	if len(path) <= cursorPathStackCap {
 		effDis = effDisBuf[:len(path)]
 		styleHid = styleHidBuf[:len(path)]
+		inhInteract = inhInteractBuf[:len(path)]
 	} else {
 		effDis = make([]bool, len(path))
 		styleHid = make([]bool, len(path))
+		inhInteract = make([]nodeFlags, len(path))
 	}
 
-	// Pass A: top-down inherited disabled / style-hidden context (exact match
-	// with style_resolve.go and overlay_phase.go:2531).
+	// Pass A: top-down inherited disabled / style-hidden / InteractionScope context
+	// (exact match with style_resolve.go and overlay_phase.go).
 	ctxDisabled := false
 	ctxHidden := false
+	var ctxInteractFlags nodeFlags
 	for i, cur := range path {
 		var effDisabled bool
 		if cur.isOverlayHost() {
 			ov := cur.overlayCold()
 			effDisabled = cur.flags&flagOwnDisabled != 0 || (!(ov != nil && ov.spec.modal) && ctxDisabled)
+			ctxInteractFlags = 0
 		} else {
 			effDisabled = cur.flags&flagOwnDisabled != 0 || ctxDisabled
 		}
+		inhInteract[i] = ctxInteractFlags
 		assumeHover := liveHoverChain && i >= overlayStopIdx
-		ownHidden := resolveNodeOwnHiddenForCursor(cur, effDisabled, ctxHidden, assumeHover)
+		ownHidden := resolveNodeOwnHiddenForCursor(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 		effStyleHidden := ownHidden || ctxHidden
 		effDis[i] = effDisabled
 		styleHid[i] = effStyleHidden
 		ctxDisabled = effDisabled
 		ctxHidden = effStyleHidden
+		ctxInteractFlags = nextCursorInteractionContext(cur, ctxInteractFlags, effDisabled, effStyleHidden, assumeHover)
 	}
 
 	// Pass B: bottom-up cursor resolution.
@@ -517,7 +542,7 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 			break
 		}
 		assumeHover := liveHoverChain && i >= overlayStopIdx
-		c, hasCursor := resolveNodeDeclaredCursor(cur, effDis[i], parentCtxHid, assumeHover)
+		c, hasCursor := resolveNodeDeclaredCursor(cur, effDis[i], parentCtxHid, inhInteract[i], assumeHover)
 		if effDis[i] {
 			if hasCursor {
 				return c, true
@@ -526,6 +551,9 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 		}
 		if hasCursor {
 			return c, true
+		}
+		if cur.kind == kindEditableText && cur.flags&flagFocusExcluded != 0 {
+			continue
 		}
 		if c, ok := implicitCursorForNode(cur.kind); ok {
 			return c, true
@@ -567,10 +595,11 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	if hasOwner {
 		return resolveCursorFromNode(t, t.arena.resolve(ownerID), false)
 	}
-	if _, ok := hitTestPresentedScrollbar(w.pipeline.render.presentedScrollbars(), w.input.cursorVisual.pos); ok {
+	pos := w.input.cursorVisual.pos
+	hit := hitTestTree(t, pos)
+	if _, _, _, ok := livePresentedScrollbarAxisAtPoint(t, pos, hit); ok {
 		return CursorDefault, true
 	}
-	hit := hitTestTree(t, w.input.cursorVisual.pos)
 	if hit == nil {
 		return CursorDefault, true
 	}

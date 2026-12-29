@@ -827,6 +827,7 @@ func TestResolveTargetToolTagsOverrides(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			env := slices.Clone(baseEnv)
 			if tc.goamd64 != "" {
 				env = append(env, "GOAMD64="+tc.goamd64)

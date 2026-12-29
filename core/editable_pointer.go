@@ -71,7 +71,7 @@ type editableInputState struct {
 }
 
 func isLiveEditablePointerNode(t *treeStore, n *RenderNode) bool {
-	if !nodeEligibleForPointer(t, n) || n.kind != kindEditableText || n.flags&flagRedacted != 0 {
+	if !nodeEligibleForPointer(t, n) || n.kind != kindEditableText || n.flags&(flagRedacted|flagFocusExcluded) != 0 {
 		return false
 	}
 	ec := n.editableCold()

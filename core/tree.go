@@ -1697,6 +1697,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		c.eachMap = nil
 		c.boundary = nil
 		if c.overlay != nil {
+			c.overlay.invalidateDismissTickets()
 			c.overlay.layoutErr = nil
 			c.overlay = nil
 		}
@@ -1747,7 +1748,12 @@ func (t *treeStore) buildNodeCx(n *RenderNode, baseCx *Cx) *Cx {
 	for _, ancNode := range slices.Backward(anc) {
 		cx = childCxForNode(cx, ancNode)
 	}
-	return cx
+	if cx != nil {
+		cp := *cx
+		cp.nodeID = n.id
+		return &cp
+	}
+	return nil
 }
 
 func classifyUnmountSlot(n *RenderNode, unmountSlots, discardSlots *[]*componentSlot) {

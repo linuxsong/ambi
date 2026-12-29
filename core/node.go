@@ -40,9 +40,11 @@ const (
 	_ // tombstone: retired inhControlSize bit (preserves inhLayoutDir/inhFallback bit positions)
 	inhLayoutDir
 	inhFallback
+	inhInteraction   // bit 9: InteractionScope effective interaction state changed
+	inhFocusExcluded // bit 10: effective flagFocusExcluded changed
 )
 
-const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhLayoutDir | inhFallback
+const inhAll = inhTheme | inhTextStyle | inhTextColor | inhDisabled | inhHidden | inhPrivate | inhLayoutDir | inhFallback | inhInteraction | inhFocusExcluded
 
 const (
 	arenaFlagDirShift = 0
@@ -57,6 +59,7 @@ const (
 	subHasPrivate subtreeFlags = 1 << iota
 	subHasOpaque
 	subHasFocus
+	subRovingActive // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
 )
 
 type nodeKind uint8
@@ -107,26 +110,35 @@ func kindTagName(k nodeKind) string {
 type nodeFlags uint32
 
 const (
-	flagMounted         nodeFlags = 1 << iota // committed at least once
-	flagOwnPrivate                            // node explicitly sets Private()
-	flagDead                                  // unmounted; awaiting end-of-frame arena recycle
-	flagPrivate                               // effective private (own or inherited)
-	flagHidden                                // effective hidden (flagStyleHidden | flagCollapsed)
-	flagOwnHidden                             // node explicitly sets Hidden(true)
-	flagDisabled                              // effective disabled (own or inherited)
-	flagOwnDisabled                           // node explicitly sets disabled
-	flagOpaque                                // opaque background fast-cull hint
-	flagClips                                 // clips descendants to bounds
-	flagHasHover                              // pointer currently hovers this node
-	flagHasFocus                              // node currently holds focus
-	flagHasActive                             // node currently pressed/active
-	flagRedacted                              // effective PII redaction inside an error fallback
-	flagInErrorFallback                       // node is inside a failed ErrorBoundary fallback
-	flagFocusable                             // node explicitly opts into keyboard focus
-	flagScrollable                            // node is an active scroll container
-	flagStyleHidden                           // effective style-driven hidden (own or inherited, Phase 2 SSOT)
-	flagCollapsed                             // effective overflow-collapsed hidden (Phase 3a SSOT)
-	flagHasDragging                           // node is the active in-app drag target (D4470 #4)
+	flagMounted            nodeFlags = 1 << iota // committed at least once
+	flagOwnPrivate                               // node explicitly sets Private()
+	flagDead                                     // unmounted; awaiting end-of-frame arena recycle
+	flagPrivate                                  // effective private (own or inherited)
+	flagHidden                                   // effective hidden (flagStyleHidden | flagCollapsed)
+	flagOwnHidden                                // node explicitly sets Hidden(true)
+	flagDisabled                                 // effective disabled (own or inherited)
+	flagOwnDisabled                              // node explicitly sets disabled
+	flagOpaque                                   // opaque background fast-cull hint
+	flagClips                                    // clips descendants to bounds
+	flagHasHover                                 // pointer currently hovers this node
+	flagHasFocus                                 // node currently holds focus
+	flagHasActive                                // node currently pressed/active
+	flagRedacted                                 // effective PII redaction inside an error fallback
+	flagInErrorFallback                          // node is inside a failed ErrorBoundary fallback
+	flagFocusable                                // node explicitly opts into keyboard focus
+	flagScrollable                               // node is an active scroll container
+	flagStyleHidden                              // effective style-driven hidden (own or inherited, Phase 2 SSOT)
+	flagCollapsed                                // effective overflow-collapsed hidden (Phase 3a SSOT)
+	flagHasDragging                              // bit 19: node is the active in-app drag target (D4470 #4)
+	_                                            // bit 20: reserved for M1.4f flagStylePresented (keeps iota pure for iotamixing)
+	flagIgnorePointer                            // bit 21: skips pointer hit-testing for this node and its subtree (core.IgnorePointer)
+	flagRovingActive                             // bit 22: marks preferred roving tab-stop slot when ActiveRef is unset (core.RovingActive)
+	flagInteractionScope                         // bit 23: publishes this node's effective interaction flags to descendants
+	flagInheritInteraction                       // bit 24: merges enclosing InteractionScope flags into dynamic state style
+	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
+	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
+	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
+	// bit 28 reserved for M1.4h-1 / M1.6c-2 flagHasDragOver (D4473); bits 29..31 free.
 )
 
 const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable

@@ -172,7 +172,7 @@ func TestWindowMaxSizeDarwinHidden(t *testing.T) {
 		}, &recorder{})
 		onMain(t, func() {
 			if wForeign.pendingPlacement != "" || wForeign.Placement() != "" {
-				t.Fatalf("foreign placement kept on hidden window: pending=%q placement=%q", wForeign.pendingPlacement, wForeign.Placement())
+				mainFatalf("foreign placement kept on hidden window: pending=%q placement=%q", wForeign.pendingPlacement, wForeign.Placement())
 			}
 		})
 	})
@@ -402,7 +402,7 @@ func TestWindowStateDarwinVisible(t *testing.T) {
 		waitGeometryState(t, w, "entered full screen after false->true override", 2*fullScreenTimeout, platform.WindowStateFullScreen)
 		onMain(t, func() {
 			if w.pendingAction != pendingNone {
-				t.Fatalf("pendingAction after didEnter with EnterFullScreen queued = %v, want pendingNone", w.pendingAction)
+				mainFatalf("pendingAction after didEnter with EnterFullScreen queued = %v, want pendingNone", w.pendingAction)
 			}
 			send(w.nsWindow, "toggleFullScreen:", objc.ID(0))
 		})
@@ -410,7 +410,7 @@ func TestWindowStateDarwinVisible(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 		onMain(t, func() {
 			if w.phase != phaseIdle || w.pendingAction != pendingNone || w.State() != platform.WindowStateNormal {
-				t.Fatalf("after native exit: phase=%v pending=%v state=%v, want idle/none/Normal",
+				mainFatalf("after native exit: phase=%v pending=%v state=%v, want idle/none/Normal",
 					w.phase, w.pendingAction, w.State())
 			}
 		})
@@ -432,7 +432,7 @@ func TestWindowStateDarwinVisible(t *testing.T) {
 			maxSz := msgSize(w.nsWindow, sel("contentMaxSize"))
 			if w.beforeFullScreenFrame.valid || w.State() != platform.WindowStateNormal ||
 				!approx(float32(maxSz.W), 500) || !approx(float32(maxSz.H), 360) {
-				t.Fatalf("after exit tail finish: beforeFS=%v state=%v maxSz=%+v, want false/Normal/{500,360}",
+				mainFatalf("after exit tail finish: beforeFS=%v state=%v maxSz=%+v, want false/Normal/{500,360}",
 					w.beforeFullScreenFrame.valid, w.State(), maxSz)
 			}
 		})
@@ -461,7 +461,7 @@ func TestWindowStateDarwinVisible(t *testing.T) {
 				w.State() != platform.WindowStateFullScreen ||
 				!w.beforeFullScreenFrame.valid || !w.restoreFrame.valid ||
 				maxSz.W <= 500 || maxSz.H <= 360 {
-				t.Fatalf("after failed exit tail: phase=%v pending=%v state=%v beforeFS=%v restore=%v maxSz=%+v",
+				mainFatalf("after failed exit tail: phase=%v pending=%v state=%v beforeFS=%v restore=%v maxSz=%+v",
 					w.phase, w.pendingAction, w.State(), w.beforeFullScreenFrame.valid, w.restoreFrame.valid, maxSz)
 			}
 		})
@@ -552,7 +552,7 @@ func TestWindowStateDarwinVisible(t *testing.T) {
 		}, &recorder{})
 		onMain(t, func() {
 			if wHiddenMax.State() != platform.WindowStateNormal {
-				t.Fatalf("hidden initial state = %v, want Normal", wHiddenMax.State())
+				mainFatalf("hidden initial state = %v, want Normal", wHiddenMax.State())
 			}
 			wHiddenMax.Activate()
 		})
@@ -1006,7 +1006,7 @@ func TestWindowPlacementDarwinVisible(t *testing.T) {
 		}, &recorder{})
 		onMain(t, func() {
 			if wHid.Placement() != "" {
-				t.Fatalf("hidden window before first show Placement() = %q, want empty", wHid.Placement())
+				mainFatalf("hidden window before first show Placement() = %q, want empty", wHid.Placement())
 			}
 			wHid.SetSize(380, 260)
 			wHid.Activate()

@@ -88,6 +88,8 @@ type HeadlessHandle interface {
 	SetClipboardWriteError(err error)
 	EnableAsyncClipboardMode(enabled bool)
 	SettleAsyncClipboardWrite(err error) bool
+	Actions() []AgentActionInfo
+	PerformAction(id, action, value string) bool
 	HeadlessAsyncBridge
 	HeadlessSystemEnvBridge
 }

@@ -239,6 +239,7 @@ type divInteract struct {
 	onWheel        WheelHandler
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
+	declaredAction *actionMeta
 	scroll         *divScrollConfig
 	observer       *divObserverConfig
 }
@@ -253,7 +254,8 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onKeyDown != nil ||
 			di.onWheel != nil ||
 			len(di.actionHandlers) > 0 ||
-			!isEmptyActionCall(di.actionCall))
+			!isEmptyActionCall(di.actionCall) ||
+			di.declaredAction != nil)
 }
 
 func (di *divInteract) hasScrollConfig() bool {
@@ -280,6 +282,7 @@ type interactCold struct {
 	onWheel            WheelHandler
 	actionHandlers     []ActionHandler
 	actionCall         ActionCall
+	declaredAction     *actionMeta
 	wrapPointers       []PointerHandler
 	wrapContextMenus   []ContextMenuHandler
 	wrapKeyDowns       []KeyHandler
@@ -422,7 +425,36 @@ func OnAction(handler ActionHandler, child Element) Element {
 	}
 }
 
+type ignorePointerElement struct {
+	child Element
+}
+
+func (*ignorePointerElement) isElement() {}
+
+func (e *ignorePointerElement) isNilElem() bool { return e == nil }
+
+func (e *ignorePointerElement) wrappedChild() Element {
+	if e == nil {
+		return nil
+	}
+	return e.child
+}
+
+// IgnorePointer wraps child so pointer hit-testing skips child and its entire
+// subtree without creating an extra layout box or affecting layout, paint,
+// focus, or semantics. Empty single-slot subtrees return emptySlotSingleton.
+func IgnorePointer(child Element) Element {
+	if isEmptySingleSlot(child) {
+		return emptySlotSingleton
+	}
+	return &ignorePointerElement{child: child}
+}
+
 var (
+	_ Element            = (*ignorePointerElement)(nil)
+	_ nilCheckable       = (*ignorePointerElement)(nil)
+	_ transparentWrapper = (*ignorePointerElement)(nil)
+
 	_ Element            = (*pointerWrapperElement)(nil)
 	_ nilCheckable       = (*pointerWrapperElement)(nil)
 	_ transparentWrapper = (*pointerWrapperElement)(nil)

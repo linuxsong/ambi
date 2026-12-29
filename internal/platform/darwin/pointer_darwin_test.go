@@ -60,16 +60,16 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		// cancelPointerStream resets state before invoking handler with a single whole-stream PointerCancel.
 		w.cancelPointerStream()
 		if w.buttons != 0 || w.ime.mouse || bar.mouseDown != 0 {
-			t.Fatalf("cancelPointerStream left buttons=%#x ime=%v mouseDown=%d", w.buttons, w.ime.mouse, bar.mouseDown)
+			mainFatalf("cancelPointerStream left buttons=%#x ime=%v mouseDown=%d", w.buttons, w.ime.mouse, bar.mouseDown)
 		}
 		if len(spy.pointers) != 1 || spy.pointers[0].Phase != platform.PointerCancel ||
 			spy.pointers[0].Button != platform.PointerButtonNone || spy.pointers[0].Buttons != 0 || !spy.pointers[0].Primary {
-			t.Fatalf("cancelPointerStream events = %+v", spy.pointers)
+			mainFatalf("cancelPointerStream events = %+v", spy.pointers)
 		}
 		// Calling again with no held buttons emits no duplicate cancel.
 		w.cancelPointerStream()
 		if len(spy.pointers) != 1 {
-			t.Fatalf("duplicate cancelPointerStream emitted %+v", spy.pointers)
+			mainFatalf("duplicate cancelPointerStream emitted %+v", spy.pointers)
 		}
 
 		// SetModalBlocked(true) resets pointer state.
@@ -77,7 +77,7 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		w.ime.mouse = true
 		w.SetModalBlocked(true)
 		if w.buttons != 0 || w.ime.mouse {
-			t.Fatalf("SetModalBlocked(true) left buttons=%#x ime=%v", w.buttons, w.ime.mouse)
+			mainFatalf("SetModalBlocked(true) left buttons=%#x ime=%v", w.buttons, w.ime.mouse)
 		}
 		w.SetModalBlocked(false)
 
@@ -86,7 +86,7 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		w.ime.mouse = true
 		w.finishHide()
 		if w.buttons != 0 || w.ime.mouse {
-			t.Fatalf("finishHide left buttons=%#x ime=%v", w.buttons, w.ime.mouse)
+			mainFatalf("finishHide left buttons=%#x ime=%v", w.buttons, w.ime.mouse)
 		}
 		w.hidden = false
 
@@ -96,7 +96,7 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		w.ime.mouse = true
 		w.cancelPointerStream()
 		if w.buttons != 0 || w.ime.mouse || len(spy.pointers) != 1 {
-			t.Fatalf("hidden cancelPointerStream left buttons=%#x ime=%v ptrs=%+v", w.buttons, w.ime.mouse, spy.pointers)
+			mainFatalf("hidden cancelPointerStream left buttons=%#x ime=%v ptrs=%+v", w.buttons, w.ime.mouse, spy.pointers)
 		}
 		w.hidden = false
 
@@ -109,7 +109,7 @@ func TestDarwinPointerLifecycleResetAndCancel(t *testing.T) {
 		w.buttons = platform.PointerButtonsPrimary | platform.PointerButtonsSecondary
 		w.BeginMove()
 		if w.buttons != platform.PointerButtonsSecondary || bar.mouseDown != 0 {
-			t.Fatalf("BeginMove left buttons=%#x mouseDown=%d, want Secondary / 0", w.buttons, bar.mouseDown)
+			mainFatalf("BeginMove left buttons=%#x mouseDown=%d, want Secondary / 0", w.buttons, bar.mouseDown)
 		}
 	})
 }

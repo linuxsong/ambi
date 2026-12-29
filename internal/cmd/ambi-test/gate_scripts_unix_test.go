@@ -355,11 +355,17 @@ for a in "$@"; do
   if [[ -d $a && -f $a/run.cmd ]]; then
     rm -rf "$MOCK_JOB_OUT"
     cp -R "$a" "$MOCK_JOB_OUT"
+    exit 0
   fi
   if [[ $a == ::/ambi-job/result.log ]]; then
     printf '### pkg\nPASS\n' >"$last"
+    exit 0
+  fi
+  if [[ $a == ::/ambi-job/* ]]; then
+    exit 1
   fi
 done
+exit 1
 `)
 	writeScript(t, filepath.Join(mockBin, "bin"), "mtype", "echo 0\n")
 	vmDir := t.TempDir()

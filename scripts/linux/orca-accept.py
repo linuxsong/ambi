@@ -41,6 +41,28 @@ EDITABLE_TEXT = "org.a11y.atspi.EditableText"
 ACTION_IFACE = "org.a11y.atspi.Action"
 VALUE_IFACE = "org.a11y.atspi.Value"
 DBUS = "org.freedesktop.DBus"
+A11Y_ENV_KEYS = ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE")
+
+
+def build_gallery_env(base_env, bin_dir, backend, sock_path, atspi_addr=None, extra_env=None):
+    env = dict(base_env)
+    for key in (*A11Y_ENV_KEYS, "AT_SPI_BUS_ADDRESS"):
+        env.pop(key, None)
+    env["AMBI_WINDOW_BACKEND"] = backend
+    env["AMBI_AGENT"] = f"unix:{sock_path}"
+    env["AMBI_WGPU_LIB"] = os.path.join(bin_dir, "libwgpu_native.so")
+    extra_env = extra_env or {}
+    if "AMBI_ACCESSKIT_LIB" not in extra_env:
+        ak = os.path.join(bin_dir, "libaccesskit.so")
+        if os.path.exists(ak):
+            env["AMBI_ACCESSKIT_LIB"] = ak
+    if atspi_addr:
+        env["AT_SPI_BUS_ADDRESS"] = atspi_addr
+    env.update(extra_env)
+    if backend == "wayland":
+        # Keep DISPLAY unset for strict native Wayland verification so X11 cannot be picked.
+        env.pop("DISPLAY", None)
+    return env
 
 COORD_SCREEN = 0
 COORD_WINDOW = 1
@@ -716,6 +738,8 @@ class DesktopDriver:
         write_dummy_speechd_config(sd_cfg, home)
 
         self.env = dict(os.environ)
+        for key in A11Y_ENV_KEYS:
+            self.env.pop(key, None)
         self.env.update({
             "XDG_RUNTIME_DIR": runtime,
             "HOME": home,
@@ -1278,20 +1302,14 @@ class GalleryProc:
         self.agent = AgentClient(self.sock_path)
 
     def __enter__(self):
-        env = dict(self.driver.env)
-        env["AMBI_WINDOW_BACKEND"] = self.backend
-        env["AMBI_AGENT"] = f"unix:{self.sock_path}"
-        env["AMBI_WGPU_LIB"] = os.path.join(self.bin_dir, "libwgpu_native.so")
-        if "AMBI_ACCESSKIT_LIB" not in self.extra_env:
-            ak = os.path.join(self.bin_dir, "libaccesskit.so")
-            if os.path.exists(ak):
-                env["AMBI_ACCESSKIT_LIB"] = ak
-        if self.atspi_addr:
-            env["AT_SPI_BUS_ADDRESS"] = self.atspi_addr
-        env.update(self.extra_env)
-        if self.backend == "wayland":
-            # Keep DISPLAY unset for strict native Wayland verification so X11 cannot be picked.
-            env.pop("DISPLAY", None)
+        env = build_gallery_env(
+            self.driver.env,
+            self.bin_dir,
+            self.backend,
+            self.sock_path,
+            atspi_addr=self.atspi_addr,
+            extra_env=self.extra_env,
+        )
         log_f = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
             [os.path.join(self.bin_dir, "gallery"), *self.extra_args],
@@ -2265,7 +2283,7 @@ class AcceptanceSuite:
             wait_for("baseline button click", lambda: find_agent_node(base_gal.agent.observe()["tree"], text="Clicked 1 times") is not None)
             details["baseline_ok"] = True
 
-        # 12c: Candidate with AMBI_ACCESSKIT=0 -> no app root, interactive & clean exit.
+        # 12c: Candidate with AMBI_ACCESSKIT=0 -> compat opt-out, no app root, interactive & clean exit.
         with GalleryProc(
             self.cand_dir, self.driver, self.backend, self.bus.address,
             ["-accessibility-title", "ambi optout"], extra_env={"AMBI_ACCESSKIT": "0"}, name="c12optout",
@@ -2275,6 +2293,17 @@ class AcceptanceSuite:
             opt_gal.agent.act("accessibility/activate", "click")
             wait_for("opt-out click", lambda: find_agent_node(opt_gal.agent.observe()["tree"], text="Activations: 1") is not None)
             details["opt_out_ok"] = True
+
+        # 12c2: Candidate with AMBI_A11Y=0 -> top-priority disable, no app root, interactive & clean exit.
+        with GalleryProc(
+            self.cand_dir, self.driver, self.backend, self.bus.address,
+            ["-accessibility-title", "ambi a11y off"], extra_env={"AMBI_A11Y": "0"}, name="c12a11yoff",
+        ) as a11y_gal:
+            time.sleep(0.5)
+            assert self.bus.app_ref(a11y_gal.pid) is None, "AMBI_A11Y=0 published app root"
+            a11y_gal.agent.act("accessibility/activate", "click")
+            wait_for("AMBI_A11Y=0 click", lambda: find_agent_node(a11y_gal.agent.observe()["tree"], text="Activations: 1") is not None)
+            details["a11y_opt_out_ok"] = True
 
         # 12d: Candidate with missing libaccesskit.so -> logs unavailable, no app root, interactive.
         missing_lib = os.path.join(self.driver.work_dir, "missing", "libaccesskit.so")

@@ -412,6 +412,9 @@ func (w *window) resetWebTransaction() {
 }
 
 func (w *window) notifyWebHostsAXChanged() {
+	if w.ax.disabled {
+		return
+	}
 	if kit := w.accessKit; kit != nil {
 		kit.hostsChanged = true
 		w.scheduleAccessKitUpdate()

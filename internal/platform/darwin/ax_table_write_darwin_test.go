@@ -400,7 +400,7 @@ func openAXValueWindow(t *testing.T, title string, width, height float32, h plat
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: title, Width: width, Height: height, Hidden: true}, h)
 		if err != nil {
-			t.Fatalf("NewWindow: %v", err)
+			mainFatalf("NewWindow: %v", err)
 		}
 		w = pw.(*window)
 	})
@@ -532,7 +532,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 					return
 				}
 			}
-			t.Fatalf("missing node %s", id)
+			mainFatalf("missing node %s", id)
 		}
 		replaceNode("ti", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
 		replaceNode("sel-exp", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
@@ -853,11 +853,11 @@ func TestGUIAXTableWriteWebViewCrossProcess(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: title, Width: 520, Height: 420}, rec)
 		if err != nil {
-			t.Fatalf("NewWindow: %v", err)
+			mainFatalf("NewWindow: %v", err)
 		}
 		w = pw.(*window)
 		if w.accessKit != nil {
-			t.Fatalf("expected native NSAccessibility backend")
+			mainFatalf("expected native NSAccessibility backend")
 		}
 		spec := platform.HostSpec{
 			ID: "web", Kind: platform.HostWebView, Mode: platform.HostLive,
@@ -871,7 +871,7 @@ func TestGUIAXTableWriteWebViewCrossProcess(t *testing.T) {
 		}
 		publishAXNow(w, makeTree(closed, false))
 		if webView == 0 {
-			t.Fatalf("WKWebView was not created")
+			mainFatalf("WKWebView was not created")
 		}
 		// Check in-process sibling slot order immediately.
 		kids := axArray(send(w.view, "accessibilityChildren"))

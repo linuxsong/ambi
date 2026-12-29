@@ -59,7 +59,7 @@ func TestGUIMenuBarOrder(t *testing.T) {
 				var helpSub, winSub objc.ID
 				n := int(send(main, "numberOfItems"))
 				if n != len(tt.menus) {
-					t.Fatalf("main menu item count = %d, want %d", n, len(tt.menus))
+					mainFatalf("main menu item count = %d, want %d", n, len(tt.menus))
 				}
 				var subs []objc.ID
 				for i := range n {

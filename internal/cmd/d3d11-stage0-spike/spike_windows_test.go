@@ -507,6 +507,16 @@ func winImplStructTable() map[string]structSnapshot {
 				"pScrollOffset":   int(unsafe.Offsetof(dxgiPresentParameters{}.PScrollOffset)),
 			},
 		},
+		"DXGI_FRAME_STATISTICS": {
+			Size: int(unsafe.Sizeof(dxgiFrameStatistics{})),
+			Offsets: map[string]int{
+				"PresentCount":        int(unsafe.Offsetof(dxgiFrameStatistics{}.PresentCount)),
+				"PresentRefreshCount": int(unsafe.Offsetof(dxgiFrameStatistics{}.PresentRefreshCount)),
+				"SyncRefreshCount":    int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncRefreshCount)),
+				"SyncQPCTime":         int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncQPCTime)),
+				"SyncGPUTime":         int(unsafe.Offsetof(dxgiFrameStatistics{}.SyncGPUTime)),
+			},
+		},
 	}
 }
 

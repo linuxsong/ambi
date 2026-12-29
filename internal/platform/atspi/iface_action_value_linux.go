@@ -20,6 +20,8 @@ const (
 	ifaceSelection
 	ifaceTable
 	ifaceTableCell
+	ifaceText
+	ifaceEditableText
 )
 
 func (m ifaceMask) has(bit ifaceMask) bool {
@@ -27,7 +29,7 @@ func (m ifaceMask) has(bit ifaceMask) bool {
 }
 
 func (m ifaceMask) names() []string {
-	out := make([]string, 0, 7)
+	out := make([]string, 0, 9)
 	out = append(out, accessibleIface, componentIface)
 	if m.has(ifaceAction) {
 		out = append(out, actionIface)
@@ -43,6 +45,12 @@ func (m ifaceMask) names() []string {
 	}
 	if m.has(ifaceTableCell) {
 		out = append(out, tableCellIface)
+	}
+	if m.has(ifaceText) {
+		out = append(out, textIface)
+	}
+	if m.has(ifaceEditableText) {
+		out = append(out, editableTextIface)
 	}
 	return out
 }

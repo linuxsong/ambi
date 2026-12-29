@@ -82,7 +82,8 @@ type Device struct {
 	// DiscardCalls skips retaining Calls history and copied write payloads while
 	// keeping Strict validation and leak checks active.
 	DiscardCalls                 bool
-	FailCreation, FailSubmission int // one-based absolute call numbers; zero disables injection
+	MaxTextureDimension2D        uint32 // zero keeps default unspecified behavior
+	FailCreation, FailSubmission int    // one-based absolute call numbers; zero disables injection
 	Creations, Submissions       int
 	Acquisitions                 []Acquisition
 	PresentStatus                webgpu.SurfaceStatus // zero defaults to optimal
@@ -150,7 +151,7 @@ func (d *Device) abandon(surface webgpu.Surface, r *resource) {
 
 func (d *Device) AdapterInfo() webgpu.AdapterInfo {
 	d.record("AdapterInfo", 0)
-	return webgpu.AdapterInfo{Name: "webgputest"}
+	return webgpu.AdapterInfo{Name: "webgputest", MaxTextureDimension2D: d.MaxTextureDimension2D}
 }
 
 func (d *Device) Fault() error { d.record("Fault", 0); return d.fault }

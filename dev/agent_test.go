@@ -1160,3 +1160,55 @@ func TestDevAgentActCapabilityMatrix(t *testing.T) {
 		t.Fatalf("runs = %v, want %v", runs, wantRuns)
 	}
 }
+
+func TestDevAgentIdleSetValueOrdering(t *testing.T) {
+	editState := core.NewTextFieldState("hello")
+	h := dev.NewHeadless(core.Column(
+		core.EditableText(core.EditableTextSpec{State: editState}).ID("ed"),
+		core.WithSemantics(core.NewSemantics().Role(core.RoleTextField).OnSetValue(func(*core.Cx, string) {}).Build(),
+			core.Div().ID("dis-ed").Disabled(true),
+		),
+	))
+	defer h.Close()
+
+	cRead := h.Agent()
+	defer cRead.Close()
+	mustHello(t, cRead, agent.CapRead)
+
+	cInteract := h.Agent()
+	defer cInteract.Close()
+	mustHello(t, cInteract, agent.CapRead, agent.CapInteract)
+
+	obs, err := cInteract.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Observe failed: %v", err)
+	}
+	rev := obs.Rev
+
+	// CapRead still fails base Interact preAuth before Stale/NotFound/Disabled.
+	_, err = cRead.Act(agent.ActParams{
+		Rev: rev + 99, Target: "missing", Op: agent.OpSetValue, Value: []byte(`"x"`),
+	})
+	assertAgentErrCode(t, err, agent.ErrDenied)
+
+	// CapInteract on idle window follows ADR-004 & D3424 #1: Stale -> NotFound -> Disabled -> Denied.
+	_, err = cInteract.Act(agent.ActParams{
+		Rev: rev + 99, Target: "dis-ed", Op: agent.OpSetValue, Value: []byte(`"x"`),
+	})
+	assertAgentErrCode(t, err, agent.ErrStale)
+
+	_, err = cInteract.Act(agent.ActParams{
+		Rev: rev, Target: "missing", Op: agent.OpSetValue, Value: []byte(`"x"`),
+	})
+	assertAgentErrCode(t, err, agent.ErrNotFound)
+
+	_, err = cInteract.Act(agent.ActParams{
+		Rev: rev, Target: "dis-ed", Op: agent.OpSetValue, Value: []byte(`"x"`),
+	})
+	assertAgentErrCode(t, err, agent.ErrDisabled)
+
+	_, err = cInteract.Act(agent.ActParams{
+		Rev: rev, Target: "ed", Op: agent.OpSetValue, Value: []byte(`"x"`),
+	})
+	assertAgentErrCode(t, err, agent.ErrDenied)
+}

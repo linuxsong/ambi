@@ -367,10 +367,10 @@ func (sess *session) handleAct(req agent.Request) {
 	}
 	valStr, valIsStr := parseRawJSONString(p.Value)
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Op, rev: p.Rev, arg: p.Value}
-	preAuth := func(w corebridge.AgentWindow) *agent.Error {
+	preAuth := func(w corebridge.AgentWindow, busy bool) *agent.Error {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
 		minCap := corebridge.AgentCapInteract
-		if p.Op == agent.OpSetValue {
+		if busy && p.Op == agent.OpSetValue {
 			minCap = corebridge.AgentCapMutate
 		}
 		return sess.requireOn(w, minCap, hiddenMax)
@@ -396,7 +396,7 @@ func (sess *session) handleInvoke(req agent.Request) {
 		return
 	}
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Action, arg: p.Arg}
-	preAuth := func(w corebridge.AgentWindow) *agent.Error {
+	preAuth := func(w corebridge.AgentWindow, _ bool) *agent.Error {
 		meta, ok := sess.server.runtime.AgentLookupAction(p.Action)
 		if !ok {
 			return nil
@@ -457,7 +457,7 @@ func (sess *session) once(
 	req agent.Request,
 	requestID string,
 	operation agentOperation,
-	preAuth func(w corebridge.AgentWindow) *agent.Error,
+	preAuth func(w corebridge.AgentWindow, busy bool) *agent.Error,
 	execFn func(w corebridge.AgentWindow) corebridge.AgentExecResult,
 	noWindow func() corebridge.AgentExecResult,
 ) {
@@ -491,14 +491,17 @@ func (sess *session) once(
 		record(agent.Response{ID: req.ID, Error: &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}}, false)
 		return
 	}
+	busy := w.WaitState().BusyForAgent
 	// Check authorization before BusyForAgent so denied callers never receive a transient busy failure.
+	// On idle windows, act defers OpSetValue -> Mutate to core so ErrStale/ErrNotFound/ErrDisabled
+	// take precedence over ErrDenied per ADR-004 and D3424 #1.
 	if preAuth != nil {
-		if e := preAuth(w); e != nil {
+		if e := preAuth(w, busy); e != nil {
 			record(agent.Response{ID: req.ID, Error: e}, false)
 			return
 		}
 	}
-	if w.WaitState().BusyForAgent {
+	if busy {
 		// Transient busy rejections never enter the replay cache (WO12-R10-P0-07).
 		record(agent.Response{ID: req.ID, Error: &agent.Error{Code: agent.ErrFailed, Message: "window is busy"}}, false)
 		return

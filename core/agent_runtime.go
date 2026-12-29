@@ -222,10 +222,11 @@ func (h *appBridgeHandle) AgentInvokeApp(
 			Message: "no action " + action,
 		}}
 	}
-	if meta.cap > app.agentCfg.maxCap {
+	needCap := mapCoreCapabilityToBridge(meta.cap)
+	if needCap > mapCoreCapabilityToBridge(app.agentCfg.maxCap) {
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrDenied,
-			Message: "requires capability " + agentCapName(mapCoreCapabilityToBridge(meta.cap)),
+			Message: "requires capability " + agentCapName(needCap),
 		}}
 	}
 	handler, ok := app.actionHandlers[meta.name]

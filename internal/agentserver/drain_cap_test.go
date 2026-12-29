@@ -319,6 +319,106 @@ func TestHandleActSetValuePreAuthBeforeBusy(t *testing.T) {
 	}
 }
 
+func TestHandleActIdleSetValueDefersMutatePreAuth(t *testing.T) {
+	t.Parallel()
+
+	app := newMockApp(false)
+	defer app.stop()
+	app.maxCap = corebridge.AgentCapMutate
+	app.hiddenMaxCap = corebridge.AgentCapInteract
+
+	visWin := newMockWindow(1, "visible")
+	hidWin := newMockWindow(2, "hidden")
+	hidWin.info.Hidden = true
+
+	var actCalls atomic.Int32
+	var nextErr atomic.Pointer[corebridge.AgentError]
+	actFn := func(req corebridge.AgentActRequest) corebridge.AgentExecResult {
+		actCalls.Add(1)
+		if req.Op != agent.OpSetValue {
+			t.Errorf("unexpected op = %q, want %q", req.Op, agent.OpSetValue)
+		}
+		return corebridge.AgentExecResult{Err: nextErr.Load()}
+	}
+	visWin.actFn = actFn
+	hidWin.actFn = actFn
+	app.windows = []*mockWindow{visWin, hidWin}
+
+	srv, err := Attach(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. CapRead on idle window still fails base Interact preAuth before entering w.Act (ADR-004).
+	cRead := newPipeClient(t, srv)
+	if _, err := cRead.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cRead.Act(agent.ActParams{
+		Window: "visible", Rev: 99, Target: "missing", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("idle visible set_value under CapRead = %v, want ErrDenied", err)
+	}
+	if got := actCalls.Load(); got != 0 {
+		t.Fatalf("CapRead must not enter w.Act: actCalls=%d", got)
+	}
+
+	// 2. Idle visible window + CapInteract defers Mutate check to w.Act so stale/not_found/disabled/denied
+	//    follow ADR-004 and D3424 #1 ordering instead of premature ErrDenied.
+	cInteract := newPipeClient(t, srv)
+	if _, err := cInteract.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead, agent.CapInteract}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		code string
+	}{
+		{"stale", corebridge.AgentErrStale},
+		{"not_found", corebridge.AgentErrNotFound},
+		{"disabled", corebridge.AgentErrDisabled},
+		{"denied", corebridge.AgentErrDenied},
+	} {
+		nextErr.Store(&corebridge.AgentError{Code: tc.code, Message: tc.name})
+		if _, err := cInteract.Act(agent.ActParams{
+			Window: "visible", Rev: 1, Target: "ed", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+		}); agent.ErrorCode(err) != tc.code {
+			t.Fatalf("idle visible set_value (%s) = %v, want %s", tc.name, err, tc.code)
+		}
+	}
+	if got := actCalls.Load(); got != 4 {
+		t.Fatalf("idle visible CapInteract set_value actCalls = %d, want 4", got)
+	}
+
+	// 3. Idle hidden window (hiddenMax=Interact) + CapMutate also defers Mutate to w.Act.
+	cMutate := newPipeClient(t, srv)
+	if _, err := cMutate.Hello(agent.HelloParams{Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate}}); err != nil {
+		t.Fatal(err)
+	}
+	nextErr.Store(&corebridge.AgentError{Code: corebridge.AgentErrStale, Message: "stale"})
+	if _, err := cMutate.Act(agent.ActParams{
+		Window: "hidden", Rev: 99, Target: "ed", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrStale {
+		t.Fatalf("idle hidden set_value under CapMutate (hiddenMax=Interact) = %v, want ErrStale", err)
+	}
+	if got := actCalls.Load(); got != 5 {
+		t.Fatalf("idle hidden set_value actCalls = %d, want 5", got)
+	}
+
+	// 4. Transitioning to BusyForAgent re-enables pre-auth OpSetValue -> Mutate before busy ErrFailed.
+	visWin.mu.Lock()
+	visWin.waitState.BusyForAgent = true
+	visWin.mu.Unlock()
+	if _, err := cInteract.Act(agent.ActParams{
+		Window: "visible", Rev: 99, Target: "missing", Op: agent.OpSetValue, Value: json.RawMessage(`"hi"`),
+	}); agent.ErrorCode(err) != agent.ErrDenied {
+		t.Fatalf("busy visible set_value under CapInteract = %v, want ErrDenied", err)
+	}
+	if got := actCalls.Load(); got != 5 {
+		t.Fatalf("busy preAuth must not call w.Act: actCalls=%d", got)
+	}
+}
+
 func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 	t.Parallel()
 

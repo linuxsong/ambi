@@ -196,7 +196,78 @@ func nodeDisabledOrBlockedForAgent(tree *treeStore, target *RenderNode) bool {
 		nodeBlockedByOverlay(tree, target)
 }
 
-func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp) (*RenderNode, *corebridge.AgentError) {
+func (w *Window) semTreeDesyncedFromArena(tree *treeStore) bool {
+	if tree.ids.rev != tree.sem.lastIDRev || tree.sem.dirty {
+		return true
+	}
+	if !w.pipeline.render.visualStale {
+		return false
+	}
+	root := tree.rootNode()
+	return tree.ids.dirty ||
+		tree.hasDirtyOverlaySemantics() ||
+		(root != nil && root.dirty&(dirtySemantics|subDirtySemantics) != 0)
+}
+
+func (w *Window) preflightAgentActSemOnly(
+	tree *treeStore,
+	req corebridge.AgentActRequest,
+	op agentActOp,
+	effCap uint8,
+) *corebridge.AgentError {
+	sn, ok := tree.sem.tree.Find(req.Target)
+	if !ok || !sn.NodeID().Valid() {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrNotFound,
+			Message: w.noElementMessage(req.Target),
+		}
+	}
+	if sn.Disabled() {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is disabled or blocked",
+		}
+	}
+	// When actionMask == 0 on an un-disabled snapshot node, the node may have been
+	// blocked by a modal overlay at export time (ErrDisabled precedes ErrDenied/ErrBadRequest).
+	// Defer capability/static checks to post-flush live validation once sem.tree is re-exported.
+	if sn.n.actionMask == 0 {
+		return nil
+	}
+	if op == agentOpSetValue {
+		needCap := corebridge.AgentCapMutate
+		if sn.Secure() {
+			needCap = corebridge.AgentCapSensitive
+		}
+		if needCap > effCap {
+			return &corebridge.AgentError{
+				Code:    corebridge.AgentErrDenied,
+				Message: "requires capability " + agentCapName(needCap),
+			}
+		}
+	}
+	if op.blockedByBusy() && sn.Busy() {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is busy",
+		}
+	}
+	if op == agentOpSetValue && !req.ValueIsString {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "set_value requires a JSON string value",
+		}
+	}
+	if op != agentOpScrollTo && sn.n.actionMask&op.toSemMask() == 0 {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrBadRequest,
+			Message: "element " + req.Target + " does not support " + req.Op,
+		}
+	}
+	return nil
+}
+
+func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp, allowSemOnly bool) (*RenderNode, *corebridge.AgentError) {
 	tree, aerr := w.windowAgentPresentedTree()
 	if aerr != nil {
 		return nil, aerr
@@ -223,6 +294,12 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 			Code:    corebridge.AgentErrStale,
 			Message: fmt.Sprintf("stale revision %d (current %d)", req.Rev, curRev),
 		}
+	}
+	// When skipPaint advanced the arena without re-exporting sem.tree, validate
+	// pre-flush strictly against immutable sem.tree metadata so stale NodeIDs
+	// never dereference the mutated arena and raise spurious not_found/disabled.
+	if allowSemOnly && w.semTreeDesyncedFromArena(tree) {
+		return nil, w.preflightAgentActSemOnly(tree, req, op, effCap)
 	}
 	target, aerr := w.resolveAgentTarget(tree, req.Target)
 	if aerr != nil {
@@ -374,25 +451,25 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 			Message: "unknown op " + req.Op,
 		}}
 	}
-	if op == agentOpSetValue && effCap < corebridge.AgentCapMutate {
-		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
-			Code:    corebridge.AgentErrDenied,
-			Message: "requires capability mutate",
-		}}
-	}
 	if w.isBusyForAgent() {
+		if op == agentOpSetValue && effCap < corebridge.AgentCapMutate {
+			return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+				Code:    corebridge.AgentErrDenied,
+				Message: "requires capability mutate",
+			}}
+		}
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrFailed,
 			Message: "window is busy",
 		}}
 	}
-	if _, aerr := w.preflightAgentAct(req, op); aerr != nil {
+	if _, aerr := w.preflightAgentAct(req, op, true); aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}
 
 	w.flushDiscreteInputForAgent()
 
-	target, aerr := w.preflightAgentAct(req, op)
+	target, aerr := w.preflightAgentAct(req, op, false)
 	if aerr != nil {
 		return corebridge.AgentExecResult{Err: aerr}
 	}

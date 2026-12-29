@@ -9,6 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 const maxDebugCStringBytes = 4096
@@ -136,7 +138,18 @@ func activeDebugCollectorCount() int {
 	return len(debugRegistry.active)
 }
 
-func vkDebugUtilsCallback(severity, msgTypes uint32, cbData, userData uintptr) uint32 {
+var testDebugCallbackHook func()
+
+func vkDebugUtilsCallback(severity, msgTypes uint32, cbData, userData uintptr) (ret uint32) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	if testDebugCallbackHook != nil {
+		testDebugCallbackHook()
+	}
 	debugRegistry.mu.Lock()
 	collector := debugRegistry.active[userData]
 	debugRegistry.mu.Unlock()

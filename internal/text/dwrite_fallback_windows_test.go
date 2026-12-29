@@ -453,3 +453,70 @@ func TestDWriteFallbackMapCharacters(t *testing.T) {
 		}
 	}
 }
+
+func TestDWriteTextSource8CallbacksFFIPanicABI(t *testing.T) {
+	origHook := dwTestCallbackHook
+	var caught []any
+	SetFFIPanicGuard(func(v any) {
+		caught = append(caught, v)
+	})
+	t.Cleanup(func() {
+		dwTestCallbackHook = origHook
+		SetFFIPanicGuard(nil)
+	})
+
+	dwTestCallbackHook = func(slot int) {
+		panic(slot + 100)
+	}
+
+	// Verify all 8 COM callbacks recover before crossing the FFI boundary,
+	// return exact COM ABI failure values, zero out-pointers prior to panic,
+	// and never dereference out-pointers inside defer.
+	outPtr := uintptr(0xdeadbeef)
+	if got := dwTextSourceQueryInterface(0, 0, uintptr(unsafe.Pointer(&outPtr))); got != dwHRFail || outPtr != 0 {
+		t.Fatalf("QueryInterface panic: got=0x%x out=0x%x, want 0x%x/0", got, outPtr, dwHRFail)
+	}
+	if got := dwTextSourceAddRef(0); got != 1 {
+		t.Fatalf("AddRef panic: got=%d, want 1", got)
+	}
+	if got := dwTextSourceRelease(0); got != 1 {
+		t.Fatalf("Release panic: got=%d, want 1", got)
+	}
+
+	textPtr := uintptr(0xdeadbeef)
+	textLen := uint32(0x12345678)
+	if got := dwTextSourceGetTextAtPosition(0, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
+		t.Fatalf("GetTextAtPosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, textPtr, textLen, dwHRFail)
+	}
+
+	textPtr = 0xdeadbeef
+	textLen = 0x12345678
+	if got := dwTextSourceGetTextBeforePosition(0, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
+		t.Fatalf("GetTextBeforePosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, textPtr, textLen, dwHRFail)
+	}
+
+	if got := dwTextSourceGetParagraphReadingDirection(0); got != uintptr(dwReadingDirectionLeftToRight) {
+		t.Fatalf("GetParagraphReadingDirection panic: got=%d, want %d", got, dwReadingDirectionLeftToRight)
+	}
+
+	localeLen := uint32(0x12345678)
+	localePtr := uintptr(0xdeadbeef)
+	if got := dwTextSourceGetLocaleName(0, 0, uintptr(unsafe.Pointer(&localeLen)), uintptr(unsafe.Pointer(&localePtr))); got != dwHRFail || localeLen != 0 || localePtr != 0 {
+		t.Fatalf("GetLocaleName panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, localeLen, localePtr, dwHRFail)
+	}
+
+	subLen := uint32(0x12345678)
+	subPtr := uintptr(0xdeadbeef)
+	if got := dwTextSourceGetNumberSubstitution(0, 0, uintptr(unsafe.Pointer(&subLen)), uintptr(unsafe.Pointer(&subPtr))); got != dwHRFail || subLen != 0 || subPtr != 0 {
+		t.Fatalf("GetNumberSubstitution panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, subLen, subPtr, dwHRFail)
+	}
+
+	if len(caught) != 8 {
+		t.Fatalf("guard caught %d panics, want 8 (%v)", len(caught), caught)
+	}
+	for i := range 8 {
+		if caught[i] != i+100 {
+			t.Fatalf("caught[%d] = %v, want %d", i, caught[i], i+100)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 var (
@@ -785,6 +786,11 @@ func unregisterDevice(devID uint64) {
 }
 
 func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
 	if block == nil {
 		return
 	}

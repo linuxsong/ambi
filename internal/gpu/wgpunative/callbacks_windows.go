@@ -1,34 +1,93 @@
 package wgpunative
 
-import "github.com/ebitengine/purego"
+import (
+	"github.com/ebitengine/purego"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func derefStringView(msg *nativeStringView) nativeStringView {
+	if msg == nil {
+		return nativeStringView{}
+	}
+	return *msg
+}
+
+func wgpuRequestAdapterCB(status uint32, adapter uintptr, msg *nativeStringView, token, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	complete(token, status, adapter, derefStringView(msg))
+	return 0
+}
+
+func wgpuRequestDeviceCB(status uint32, device uintptr, msg *nativeStringView, token, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	completeDevice(token, status, device, derefStringView(msg))
+	return 0
+}
+
+func wgpuBufferMapCB(status uint32, msg *nativeStringView, token, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	complete(token, status, 0, derefStringView(msg))
+	return 0
+}
+
+func wgpuDeviceLostCB(_ uintptr, reason uint32, msg *nativeStringView, token, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	onDeviceLost(reason, derefStringView(msg), token)
+	return 0
+}
+
+func wgpuUncapturedErrorCB(_ uintptr, kind uint32, msg *nativeStringView, token, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	onUncapturedError(kind, derefStringView(msg), token)
+	return 0
+}
+
+func wgpuLogCB(level uint32, msg *nativeStringView, _ uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 0
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
+	onWGPULog(level, derefStringView(msg))
+	return 0
+}
 
 // On Windows purego.NewCallback is syscall.NewCallback: no argument may be
 // larger than a pointer and the function must return one uintptr. The Win64
 // ABI passes the 16-byte WGPUStringView by reference, so the message arrives
 // as a pointer; the native callbacks return void and ignore the result.
 func newCallbacks() {
-	callbacks.requestAdapter = purego.NewCallback(func(status uint32, adapter uintptr, msg *nativeStringView, token, _ uintptr) uintptr {
-		complete(token, status, adapter, *msg)
-		return 0
-	})
-	callbacks.requestDevice = purego.NewCallback(func(status uint32, device uintptr, msg *nativeStringView, token, _ uintptr) uintptr {
-		completeDevice(token, status, device, *msg)
-		return 0
-	})
-	callbacks.bufferMap = purego.NewCallback(func(status uint32, msg *nativeStringView, token, _ uintptr) uintptr {
-		complete(token, status, 0, *msg)
-		return 0
-	})
-	callbacks.deviceLost = purego.NewCallback(func(_ uintptr, reason uint32, msg *nativeStringView, token, _ uintptr) uintptr {
-		onDeviceLost(reason, *msg, token)
-		return 0
-	})
-	callbacks.uncapturedErrorEvent = purego.NewCallback(func(_ uintptr, kind uint32, msg *nativeStringView, token, _ uintptr) uintptr {
-		onUncapturedError(kind, *msg, token)
-		return 0
-	})
-	callbacks.log = purego.NewCallback(func(level uint32, msg *nativeStringView, _ uintptr) uintptr {
-		onWGPULog(level, *msg)
-		return 0
-	})
+	callbacks.requestAdapter = purego.NewCallback(wgpuRequestAdapterCB)
+	callbacks.requestDevice = purego.NewCallback(wgpuRequestDeviceCB)
+	callbacks.bufferMap = purego.NewCallback(wgpuBufferMapCB)
+	callbacks.deviceLost = purego.NewCallback(wgpuDeviceLostCB)
+	callbacks.uncapturedErrorEvent = purego.NewCallback(wgpuUncapturedErrorCB)
+	callbacks.log = purego.NewCallback(wgpuLogCB)
 }

@@ -670,6 +670,11 @@ func (d *Device) ReleaseSurface(surface webgpu.Surface) {
 }
 
 func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.CatchActiveFFIPanic(r)
+		}
+	}()
 	if block == nil {
 		return
 	}

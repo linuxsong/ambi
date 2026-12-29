@@ -10,6 +10,8 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // The native callbacks are called through the C calling convention with the
@@ -120,4 +122,63 @@ func growStack(depth int) byte {
 	}
 	pad[depth%len(pad)] = byte(depth)
 	return growStack(depth-1) + pad[depth%len(pad)]
+}
+
+type panickingLogWriter struct {
+	msg string
+}
+
+func (w panickingLogWriter) Write([]byte) (int, error) {
+	panic(w.msg)
+}
+
+func TestCallbacksFFIPanicGuarded(t *testing.T) {
+	initCallbacks()
+
+	t.Run("LogCallback", func(t *testing.T) {
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		wgpuLog.writeMu.Lock()
+		origWriter := wgpuLog.writer
+		wgpuLog.writer = panickingLogWriter{msg: "wgpu-log-ffi-boom"}
+		wgpuLog.writeMu.Unlock()
+		defer func() {
+			wgpuLog.writeMu.Lock()
+			wgpuLog.writer = origWriter
+			wgpuLog.writeMu.Unlock()
+		}()
+
+		var logCB func(level uint32, msg stringView, userdata uintptr)
+		purego.RegisterFunc(&logCB, callbacks.log)
+		msgBytes := []byte("boom")
+		sv := stringView{data: unsafe.SliceData(msgBytes), length: uintptr(len(msgBytes))}
+		defer runtime.KeepAlive(msgBytes)
+
+		logCB(logLevelError, sv, 0)
+		if !g.Tripped() || g.Fatal().Value != "wgpu-log-ffi-boom" {
+			t.Fatalf("log callback guard fatal = %#v, want wgpu-log-ffi-boom", g.Fatal())
+		}
+	})
+
+	t.Run("RequestDeviceLateReleaseCallback", func(t *testing.T) {
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		origRel := lateDeviceRelease.Load()
+		panicRel := func(uintptr) { panic("wgpu-request-device-ffi-boom") }
+		lateDeviceRelease.Store(&panicRel)
+		defer lateDeviceRelease.Store(origRel)
+
+		var reqDev func(status uint32, device uintptr, msg stringView, userdata1, userdata2 uintptr)
+		purego.RegisterFunc(&reqDev, callbacks.requestDevice)
+		reqDev(requestStatusSuccess, 0x1234, stringView{}, newToken(), 0)
+		if !g.Tripped() || g.Fatal().Value != "wgpu-request-device-ffi-boom" {
+			t.Fatalf("requestDevice callback guard fatal = %#v, want wgpu-request-device-ffi-boom", g.Fatal())
+		}
+	})
 }

@@ -366,15 +366,31 @@ type virtualDiagSig struct {
 }
 
 type virtualRowEntry struct {
-	index   int
-	rowKind uint8
-	rowKey  string
-	nodeID  NodeID
-	rowSub  *nodeSubscriber
+	index        int
+	rowKind      uint8
+	hasLayoutBox bool
+	rowKey       string
+	nodeID       NodeID
+	rowSub       *nodeSubscriber
+	lastLayoutW  float32
+	lastLayoutH  float32
+	lastPlacedX  float32
+	lastPlacedY  float32
 }
 
 type pendingPostLayoutDiag struct {
-	err error
+	nodeID NodeID
+	err    error
+}
+
+type pendingDiagSigUndoEntry struct {
+	nodeID NodeID
+	prev   virtualDiagSig
+}
+
+type pendingPostLayoutOnError struct {
+	nodeID NodeID
+	cb     pendingBoundaryError
 }
 
 type virtualScrollPlacedSnapshot struct {

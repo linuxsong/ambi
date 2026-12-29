@@ -95,6 +95,75 @@ func (p *framePipeline) releasePhaseAROVRC() {
 	}
 }
 
+type virtualAxisGeom struct {
+	isHoriz    bool
+	rtlHoriz   bool
+	vpMain     float32
+	originMain float32
+	totalMain  float64
+	maxLogical float64
+	maxMain32  float32
+}
+
+func computeVirtualAxisGeom(
+	vc *virtualScrollCold,
+	sc *scrollCold,
+	placed virtualScrollPlacedSnapshot,
+	extents *blockedExtentIndex,
+) virtualAxisGeom {
+	isHoriz := sc.canScrollX && !sc.canScrollY
+	rtlHoriz := isHoriz && placed.layoutDir == LayoutDirectionRightToLeft
+	vpMain := placed.viewport.Height
+	originMain := placed.origin.Y
+	if isHoriz {
+		vpMain = placed.viewport.Width
+		originMain = placed.origin.X
+	}
+	totalMain := totalExtent64(vc, extents) + float64(placed.padMainStart) + float64(placed.padMainEnd)
+	maxLogical64 := max(0.0, totalMain-float64(vpMain))
+	maxMain32 := clampFiniteFloat32(maxLogical64)
+	return virtualAxisGeom{
+		isHoriz:    isHoriz,
+		rtlHoriz:   rtlHoriz,
+		vpMain:     vpMain,
+		originMain: originMain,
+		totalMain:  totalMain,
+		maxLogical: float64(maxMain32),
+		maxMain32:  maxMain32,
+	}
+}
+
+func computeVirtualWindowForAxis(
+	vc *virtualScrollCold,
+	extents *blockedExtentIndex,
+	sc *scrollCold,
+	placed virtualScrollPlacedSnapshot,
+	geom virtualAxisGeom,
+	offset Point,
+	scratchIndices *[]int,
+) virtualWindowResult {
+	logicalOff := logicalScrollOffset(offset, sc.canScrollX, sc.canScrollY, geom.rtlHoriz)
+	*scratchIndices = (*scratchIndices)[:0]
+	winRes := computeVirtualWindow(
+		vc,
+		extents,
+		logicalOff,
+		geom.maxLogical,
+		geom.vpMain,
+		placed.padMainStart,
+		placed.padMainEnd,
+		geom.originMain,
+		geom.rtlHoriz,
+		vc.overscan,
+		vc.pinnedTargetIdx,
+		*scratchIndices,
+	)
+	if winRes.indices != nil {
+		*scratchIndices = winRes.indices
+	}
+	return winRes
+}
+
 func (p *framePipeline) projectVirtualScrollMetrics(
 	n *RenderNode,
 	scale float32,
@@ -115,15 +184,6 @@ func (p *framePipeline) projectVirtualScrollMetrics(
 	if out.placed.hostHidden || val.blockingErr != nil || sc == nil || vc == nil {
 		return
 	}
-	out.isHoriz = sc.canScrollX && !sc.canScrollY
-	out.rtlHoriz = out.isHoriz && out.placed.layoutDir == LayoutDirectionRightToLeft
-	if out.isHoriz {
-		out.vpMain = out.placed.viewport.Width
-		out.originMain = out.placed.origin.X
-	} else {
-		out.vpMain = out.placed.viewport.Height
-		out.originMain = out.placed.origin.Y
-	}
 
 	needRebuild := val.mode == virtualExtentVariable &&
 		(!vc.extentsValid ||
@@ -142,25 +202,28 @@ func (p *framePipeline) projectVirtualScrollMetrics(
 		}
 	}
 
-	totalMain64 := totalExtent64(vc, out.extentsPtr) + float64(out.placed.padMainStart) + float64(out.placed.padMainEnd)
-	contentMain := clampFiniteFloat32(max(float64(out.vpMain), totalMain64))
-	maxLogical64 := max(0.0, totalMain64-float64(out.vpMain))
-	maxMain32 := clampFiniteFloat32(maxLogical64)
-	if out.isHoriz {
+	geom := computeVirtualAxisGeom(vc, sc, out.placed, out.extentsPtr)
+	out.isHoriz = geom.isHoriz
+	out.rtlHoriz = geom.rtlHoriz
+	out.vpMain = geom.vpMain
+	out.originMain = geom.originMain
+	out.maxLogical = geom.maxLogical
+
+	contentMain := clampFiniteFloat32(max(float64(geom.vpMain), geom.totalMain))
+	if geom.isHoriz {
 		out.contentSize = Size{Width: contentMain, Height: out.placed.viewport.Height}
-		if out.rtlHoriz {
-			out.min = Point{X: -maxMain32}
+		if geom.rtlHoriz {
+			out.min = Point{X: -geom.maxMain32}
 			out.max = Point{}
 		} else {
 			out.min = Point{}
-			out.max = Point{X: maxMain32}
+			out.max = Point{X: geom.maxMain32}
 		}
 	} else {
 		out.contentSize = Size{Width: out.placed.viewport.Width, Height: contentMain}
 		out.min = Point{}
-		out.max = Point{Y: maxMain32}
+		out.max = Point{Y: geom.maxMain32}
 	}
-	out.maxLogical = float64(maxMain32)
 
 	projOffset := sc.offset
 	if !skipStickToBottom && sc.stickToBottom && sc.canScrollY {
@@ -222,25 +285,14 @@ func (p *framePipeline) planVirtualScrollContainer(
 
 	vc := plan.vc
 	proj := &plan.proj
-	logicalOff := logicalScrollOffset(proj.projOffset, plan.sc.canScrollX, plan.sc.canScrollY, proj.rtlHoriz)
-	sc.targetIndices = sc.targetIndices[:0]
-	winRes := computeVirtualWindow(
-		vc,
-		proj.extentsPtr,
-		logicalOff,
-		proj.maxLogical,
-		proj.vpMain,
-		proj.placed.padMainStart,
-		proj.placed.padMainEnd,
-		proj.originMain,
-		proj.rtlHoriz,
-		vc.overscan,
-		vc.pinnedTargetIdx,
-		sc.targetIndices,
-	)
-	if winRes.indices != nil {
-		sc.targetIndices = winRes.indices
+	geom := virtualAxisGeom{
+		isHoriz:    proj.isHoriz,
+		rtlHoriz:   proj.rtlHoriz,
+		vpMain:     proj.vpMain,
+		originMain: proj.originMain,
+		maxLogical: proj.maxLogical,
 	}
+	winRes := computeVirtualWindowForAxis(vc, proj.extentsPtr, plan.sc, proj.placed, geom, proj.projOffset, &sc.targetIndices)
 	plan.win = winRes
 	if winRes.truncated {
 		proj.nextDiagSig.rowBudgetExceeded = true
@@ -460,6 +512,9 @@ func (p *framePipeline) tryShortCircuitMountedWindow(
 	}
 	for i := range vc.mountedRows {
 		entry := vc.mountedRows[i]
+		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
+			return false
+		}
 		if entry.rowSub == nil || entry.rowSub.state != computedClean {
 			return false
 		}
@@ -521,7 +576,11 @@ func (p *framePipeline) populateVirtualContainerPlanItems(
 		idxBuf = sc.targetIndices[:0]
 	}
 	indices := assembleSortedTargetIndices(winRes, pinFocusIdx, idxBuf)
-	sameIndices := !vc.specDirty && !proj.needIndexRebuild && !vc.diagSig.duplicateItemKey && mountedRowsMatchExactIndices(vc.mountedRows, indices)
+	sameIndices := !vc.specDirty &&
+		!proj.needIndexRebuild &&
+		!vc.diagSig.duplicateItemKey &&
+		!(vc.itemKey != nil && !vc.diagSig.duplicateItemKey && mountedRowsHaveTempIdx(vc.mountedRows)) &&
+		mountedRowsMatchExactIndices(vc.mountedRows, indices)
 
 	items := make([]virtualRowPlanItem, len(indices))
 	matchedOld := make([]bool, len(vc.mountedRows))
@@ -542,6 +601,15 @@ func (p *framePipeline) populateVirtualContainerPlanItems(
 			plan.leavingRows = append(plan.leavingRows, entry)
 		}
 	}
+}
+
+func mountedRowsHaveTempIdx(mounted []virtualRowEntry) bool {
+	for i := range mounted {
+		if mounted[i].rowKind == vRowTempIdx {
+			return true
+		}
+	}
+	return false
 }
 
 func mountedRowsMatchExactIndices(mounted []virtualRowEntry, indices []int) bool {
@@ -896,14 +964,15 @@ func invokeVirtualBuildItem(
 	return vc.buildItem(vcCtx, index)
 }
 
-func rollbackVirtualScrollStage1(plans []virtualContainerPlan) {
-	for i := range plans {
-		plans[i].proj.releaseOwnedExtents()
-		for j := range plans[i].items {
-			if sub := plans[i].items[j].newSub; sub != nil {
-				sub.abortRecord()
-				plans[i].items[j].newSub = nil
-			}
+func rollbackSingleVirtualScrollStage1(plan *virtualContainerPlan) {
+	if plan == nil {
+		return
+	}
+	plan.proj.releaseOwnedExtents()
+	for j := range plan.items {
+		if sub := plan.items[j].newSub; sub != nil {
+			sub.abortRecord()
+			plan.items[j].newSub = nil
 		}
 	}
 }

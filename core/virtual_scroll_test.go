@@ -2080,9 +2080,17 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 		hc.Run(func(any) { tick.Set(1) })
 		hc.Frame()
 		// After frame, postLayoutScratch slices/maps exceeding 64 were shrunk to nil.
-		if cap(hc.win.pipeline.postLayoutScratch.workContainers) > postLayoutScratchRetainCap {
-			t.Fatalf("workContainers cap = %d, want <= %d after shrink",
-				cap(hc.win.pipeline.postLayoutScratch.workContainers), postLayoutScratchRetainCap)
+		sc := &hc.win.pipeline.postLayoutScratch
+		if cap(sc.targetIndices) > postLayoutScratchRetainCap {
+			t.Fatalf("targetIndices cap = %d, want <= %d after shrink",
+				cap(sc.targetIndices), postLayoutScratchRetainCap)
+		}
+		if cap(sc.handleUndo.frameGKs) > postLayoutScratchRetainCap {
+			t.Fatalf("handleUndo.frameGKs cap = %d, want <= %d after shrink",
+				cap(sc.handleUndo.frameGKs), postLayoutScratchRetainCap)
+		}
+		if len(sc.forcedAuditHosts) != 0 || len(sc.forcedAuditAncestors) != 0 || len(sc.domainGlobalKeyOwners) != 0 {
+			t.Fatalf("expected round audit maps cleared after frame")
 		}
 	})
 }
@@ -2283,11 +2291,16 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"blockedExtentIndex.blockHasPos": clsCompared,
 
 		// virtualRowEntry fields
-		"virtualRowEntry.index":   clsCompared,
-		"virtualRowEntry.rowKind": clsCompared,
-		"virtualRowEntry.rowKey":  clsCompared,
-		"virtualRowEntry.nodeID":  clsCompared,
-		"virtualRowEntry.rowSub":  clsCompared,
+		"virtualRowEntry.index":        clsCompared,
+		"virtualRowEntry.rowKind":      clsCompared,
+		"virtualRowEntry.hasLayoutBox": clsCompared,
+		"virtualRowEntry.rowKey":       clsCompared,
+		"virtualRowEntry.nodeID":       clsCompared,
+		"virtualRowEntry.rowSub":       clsCompared,
+		"virtualRowEntry.lastLayoutW":  clsCompared,
+		"virtualRowEntry.lastLayoutH":  clsCompared,
+		"virtualRowEntry.lastPlacedX":  clsCompared,
+		"virtualRowEntry.lastPlacedY":  clsCompared,
 
 		// virtualScrollPlacedSnapshot fields
 		"virtualScrollPlacedSnapshot.hostBounds":   clsCompared,

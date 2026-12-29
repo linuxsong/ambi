@@ -1,9 +1,11 @@
 package core
 
 import (
-	"maps"
+	"cmp"
 	"slices"
 )
+
+const dfsOrderStackCap = 32
 
 type domainHandleMaps struct {
 	frameGKs        map[GlobalKey]NodeID
@@ -66,18 +68,8 @@ func undoSetMapEntry[K comparable](log *[]mapUndoEntry[K], m map[K]NodeID, k K, 
 	m[k] = id
 }
 
-func undoDeleteMapEntry[K comparable](log *[]mapUndoEntry[K], m map[K]NodeID, k K) {
-	if m == nil {
-		return
-	}
-	if prev, ok := m[k]; ok {
-		*log = append(*log, mapUndoEntry[K]{key: k, prev: prev, existed: true})
-		delete(m, k)
-	}
-}
-
 func undoDeleteMapEntryIfMatch[K comparable](log *[]mapUndoEntry[K], m map[K]NodeID, k K, id NodeID) {
-	if m == nil {
+	if m == nil || !id.Valid() {
 		return
 	}
 	if prev, ok := m[k]; ok && prev == id {
@@ -93,6 +85,13 @@ func (u *domainHandleUndoLog) recordGlobalKeyBeforeWrite(t *treeStore, sgk scope
 	recordMapUndo(&u.gks, t.globalKeys, sgk)
 }
 
+func (u *domainHandleUndoLog) recordFrameGKBeforeWrite(m map[GlobalKey]NodeID, gk GlobalKey) {
+	if u == nil || !gk.Valid() {
+		return
+	}
+	recordMapUndo(&u.frameGKs, m, gk)
+}
+
 func (u *domainHandleUndoLog) undoSetFrameGK(gk GlobalKey, id NodeID) {
 	if u == nil || !gk.Valid() {
 		return
@@ -100,11 +99,11 @@ func (u *domainHandleUndoLog) undoSetFrameGK(gk GlobalKey, id NodeID) {
 	undoSetMapEntry(&u.frameGKs, u.dm.frameGKs, gk, id)
 }
 
-func (u *domainHandleUndoLog) undoDeleteFrameGK(gk GlobalKey) {
+func (u *domainHandleUndoLog) undoDeleteFrameGKIfMatch(gk GlobalKey, id NodeID) {
 	if u == nil || !gk.Valid() {
 		return
 	}
-	undoDeleteMapEntry(&u.frameGKs, u.dm.frameGKs, gk)
+	undoDeleteMapEntryIfMatch(&u.frameGKs, u.dm.frameGKs, gk, id)
 }
 
 func (u *domainHandleUndoLog) recordRefBeforeWrite(m map[*Ref]NodeID, k *Ref) {
@@ -122,12 +121,12 @@ func (u *domainHandleUndoLog) undoSetRef(k *Ref, id NodeID) {
 	u.undoSetOvPendingRef(k, id)
 }
 
-func (u *domainHandleUndoLog) undoDeleteRef(k *Ref) {
+func (u *domainHandleUndoLog) undoDeleteRefIfMatch(k *Ref, id NodeID) {
 	if u == nil || k == nil {
 		return
 	}
-	undoDeleteMapEntry(&u.refs, u.dm.frameRefs, k)
-	undoDeleteMapEntry(&u.ovPendingRefs, u.dm.ovPendingRefs, k)
+	undoDeleteMapEntryIfMatch(&u.refs, u.dm.frameRefs, k, id)
+	u.undoDeleteOvPendingRefIfMatch(k, id)
 }
 
 func (u *domainHandleUndoLog) undoSetOvPendingRef(k *Ref, id NodeID) {
@@ -158,11 +157,11 @@ func (u *domainHandleUndoLog) undoSetOverflow(k *OverflowState, id NodeID) {
 	undoSetMapEntry(&u.overflows, u.dm.frameOverflow, k, id)
 }
 
-func (u *domainHandleUndoLog) undoDeleteOverflow(k *OverflowState) {
+func (u *domainHandleUndoLog) undoDeleteOverflowIfMatch(k *OverflowState, id NodeID) {
 	if u == nil || k == nil {
 		return
 	}
-	undoDeleteMapEntry(&u.overflows, u.dm.frameOverflow, k)
+	undoDeleteMapEntryIfMatch(&u.overflows, u.dm.frameOverflow, k, id)
 }
 
 func (u *domainHandleUndoLog) recordTextBeforeWrite(m map[*TextFieldState]NodeID, k *TextFieldState) {
@@ -179,11 +178,11 @@ func (u *domainHandleUndoLog) undoSetText(k *TextFieldState, id NodeID) {
 	undoSetMapEntry(&u.texts, u.dm.frameText, k, id)
 }
 
-func (u *domainHandleUndoLog) undoDeleteText(k *TextFieldState) {
+func (u *domainHandleUndoLog) undoDeleteTextIfMatch(k *TextFieldState, id NodeID) {
 	if u == nil || k == nil {
 		return
 	}
-	undoDeleteMapEntry(&u.texts, u.dm.frameText, k)
+	undoDeleteMapEntryIfMatch(&u.texts, u.dm.frameText, k, id)
 }
 
 func (u *domainHandleUndoLog) recordScrollCtrlBeforeWrite(m map[*ScrollController]NodeID, k *ScrollController) {
@@ -201,12 +200,12 @@ func (u *domainHandleUndoLog) undoSetScrollCtrl(k *ScrollController, id NodeID) 
 	u.undoSetOvPendingScrollCtrl(k, id)
 }
 
-func (u *domainHandleUndoLog) undoDeleteScrollCtrl(k *ScrollController) {
+func (u *domainHandleUndoLog) undoDeleteScrollCtrlIfMatch(k *ScrollController, id NodeID) {
 	if u == nil || k == nil {
 		return
 	}
-	undoDeleteMapEntry(&u.scrollCtrls, u.dm.frameScroll, k)
-	undoDeleteMapEntry(&u.ovPendingScroll, u.dm.ovPendingScroll, k)
+	undoDeleteMapEntryIfMatch(&u.scrollCtrls, u.dm.frameScroll, k, id)
+	u.undoDeleteOvPendingScrollCtrlIfMatch(k, id)
 }
 
 func (u *domainHandleUndoLog) undoSetOvPendingScrollCtrl(k *ScrollController, id NodeID) {
@@ -310,74 +309,7 @@ func sweepDeadUndoOwners(t *treeStore, u *domainHandleUndoLog) {
 	}
 }
 
-func (p *framePipeline) auditAndCommitTruncatedContainers(
-	st *presentRestartState,
-	s *overlayScratch,
-	domainOverlayID NodeID,
-	hostGroups ...[]*RenderNode,
-) (needMainRestart bool) {
-	sc := &p.postLayoutScratch
-	p.ensureDomainHandles(st, s, domainOverlayID, true)
-	if sc.barrierExcludeIDs != nil {
-		clear(sc.barrierExcludeIDs)
-	}
-	p.ensureBarrierSeenMaps()
-	dm := sc.domainHandles
-	maps.Copy(sc.levelSeenGlobalKeys, dm.frameGKs)
-
-	var failingHost *RenderNode
-	var caught any
-	func() {
-		defer func() {
-			if r := recover(); r != nil {
-				caught = r
-			}
-		}()
-		for _, hosts := range hostGroups {
-			for _, host := range hosts {
-				if host == nil || host.flags&flagDead != 0 {
-					continue
-				}
-				failingHost = host
-				p.auditContainerMountedRowsReadOnly(host, true, &failingHost)
-			}
-		}
-	}()
-	if caught != nil {
-		if isUncatchablePanic(caught) {
-			panic(caught)
-		}
-		p.recoverPostLayoutPanic(failingHost, caught, s, st)
-		return true
-	}
-	commitBarrierSeenDeterministic(dm, sc)
-	return false
-}
-
-func commitBarrierSeenDeterministic(dm domainHandleMaps, sc *postLayoutScratch) {
-	maps.Copy(dm.frameGKs, sc.barrierSeenGKs)
-	for r, id := range sc.barrierSeenRefs {
-		dm.frameRefs[r] = id
-		if dm.ovPendingRefs != nil {
-			dm.ovPendingRefs[r] = id
-		}
-	}
-	maps.Copy(dm.frameOverflow, sc.barrierSeenOverflow)
-	maps.Copy(dm.frameText, sc.barrierSeenText)
-	for c, id := range sc.barrierSeenScroll {
-		dm.frameScroll[c] = id
-		if dm.ovPendingScroll != nil {
-			dm.ovPendingScroll[c] = id
-		}
-	}
-}
-
-func (p *framePipeline) ensureDomainHandles(
-	st *presentRestartState,
-	s *overlayScratch,
-	domainOverlayID NodeID,
-	requireFullHandleAudit bool,
-) {
+func (p *framePipeline) ensureDomainHandles(st *presentRestartState, s *overlayScratch, _ NodeID) {
 	sc := &p.postLayoutScratch
 	if sc.domainHandlesReady {
 		return
@@ -423,11 +355,20 @@ func (p *framePipeline) ensureDomainHandles(
 		frameScroll:   sc.mainScrollCtrls,
 	}
 	scanMainNonDeferredShell(p.tree.rootNode(), dm)
-	if !requireFullHandleAudit {
-		p.importLiveSameDomainHandles(domainOverlayID, dm)
-	}
 	sc.domainHandles = dm
 	sc.domainHandlesReady = true
+}
+
+func (p *framePipeline) resetMainDomainHandlesForReprobe(st *presentRestartState) {
+	sc := &p.postLayoutScratch
+	sc.mainGKs = shrinkOrClearMap(sc.mainGKs)
+	sc.mainRefs = shrinkOrClearMap(sc.mainRefs)
+	sc.mainOverflowStates = shrinkOrClearMap(sc.mainOverflowStates)
+	sc.mainTextStates = shrinkOrClearMap(sc.mainTextStates)
+	sc.mainScrollCtrls = shrinkOrClearMap(sc.mainScrollCtrls)
+	sc.domainHandlesReady = false
+	sc.domainHandles = domainHandleMaps{}
+	p.ensureDomainHandles(st, nil, 0)
 }
 
 func scanMainNonDeferredShell(n *RenderNode, dm domainHandleMaps) {
@@ -457,30 +398,6 @@ func scanMainNonDeferredShell(n *RenderNode, dm domainHandleMaps) {
 	}
 }
 
-func (p *framePipeline) importLiveSameDomainHandles(domainOverlayID NodeID, dm domainHandleMaps) {
-	t := p.tree
-	for r, id := range t.refs {
-		if n := t.arena.resolve(id); isLiveInDomain(n, domainOverlayID) {
-			dm.frameRefs[r] = id
-		}
-	}
-	for os, id := range t.overflowStates {
-		if n := t.arena.resolve(id); isLiveInDomain(n, domainOverlayID) {
-			dm.frameOverflow[os] = id
-		}
-	}
-	for ts, entry := range t.textFieldHosts {
-		if n := t.arena.resolve(entry.nodeID); isLiveInDomain(n, domainOverlayID) {
-			dm.frameText[ts] = entry.nodeID
-		}
-	}
-	for c, id := range t.scrollControllers {
-		if n := t.arena.resolve(id); isLiveInDomain(n, domainOverlayID) {
-			dm.frameScroll[c] = id
-		}
-	}
-}
-
 func isLiveInDomain(n *RenderNode, domainOverlayID NodeID) bool {
 	return n != nil &&
 		n.flags&flagDead == 0 &&
@@ -488,161 +405,568 @@ func isLiveInDomain(n *RenderNode, domainOverlayID NodeID) bool {
 		nodeDomainOverlayID(n) == domainOverlayID
 }
 
-func (p *framePipeline) buildBarrierExcludeIDs(plans []virtualContainerPlan) {
-	sc := &p.postLayoutScratch
-	if sc.barrierExcludeIDs == nil {
-		sc.barrierExcludeIDs = make(map[NodeID]struct{}, 16)
-	} else {
-		clear(sc.barrierExcludeIDs)
+// --- Unified 5-handle purge / undo-strip helpers ---
+
+func deleteNodeHandlesFromDomainMaps(n *RenderNode, dm domainHandleMaps) {
+	if n == nil || !n.id.Valid() {
+		return
 	}
-	for i := range plans {
-		plan := &plans[i]
-		if plan.shortCircuit {
-			continue
+	if gk := n.globalKey(); gk.Valid() && dm.frameGKs != nil && dm.frameGKs[gk] == n.id {
+		delete(dm.frameGKs, gk)
+	}
+	if r := nodeRef(n); r != nil {
+		if dm.frameRefs != nil && dm.frameRefs[r] == n.id {
+			delete(dm.frameRefs, r)
 		}
-		for _, entry := range plan.leavingRows {
-			collectSubtreeIDsPenetratingVirtual(p.tree.arena.resolve(entry.nodeID), sc.barrierExcludeIDs)
+		if dm.ovPendingRefs != nil && dm.ovPendingRefs[r] == n.id {
+			delete(dm.ovPendingRefs, r)
 		}
-		for j := range plan.items {
-			item := &plan.items[j]
-			if item.action == vBuildRebuild || item.action == vBuildReconcileExisting {
-				collectSubtreeIDsPenetratingVirtual(item.oldNode, sc.barrierExcludeIDs)
-			}
+	}
+	if os := nodeOverflowState(n); os != nil && dm.frameOverflow != nil && dm.frameOverflow[os] == n.id {
+		delete(dm.frameOverflow, os)
+	}
+	if ts := nodeTextFieldState(n); ts != nil && dm.frameText != nil && dm.frameText[ts] == n.id {
+		delete(dm.frameText, ts)
+	}
+	if c := nodeScrollController(n); c != nil {
+		if dm.frameScroll != nil && dm.frameScroll[c] == n.id {
+			delete(dm.frameScroll, c)
+		}
+		if dm.ovPendingScroll != nil && dm.ovPendingScroll[c] == n.id {
+			delete(dm.ovPendingScroll, c)
 		}
 	}
 }
 
-func collectSubtreeIDsPenetratingVirtual(n *RenderNode, dst map[NodeID]struct{}) {
+func undoDeleteNodeHandlesFromDomainMaps(n *RenderNode, u *domainHandleUndoLog) {
+	if n == nil || !n.id.Valid() || u == nil {
+		return
+	}
+	if gk := n.globalKey(); gk.Valid() {
+		u.undoDeleteFrameGKIfMatch(gk, n.id)
+	}
+	if r := nodeRef(n); r != nil {
+		u.undoDeleteRefIfMatch(r, n.id)
+	}
+	if os := nodeOverflowState(n); os != nil {
+		u.undoDeleteOverflowIfMatch(os, n.id)
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		u.undoDeleteTextIfMatch(ts, n.id)
+	}
+	if c := nodeScrollController(n); c != nil {
+		u.undoDeleteScrollCtrlIfMatch(c, n.id)
+	}
+}
+
+func purgeNodesFromDomainMaps(nodes []*RenderNode, dm domainHandleMaps, s *overlayScratch) {
+	for _, n := range nodes {
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		deleteNodeHandlesFromDomainMaps(n, dm)
+		if s != nil && n.isOverlayHost() {
+			delete(s.placedReady, n.id)
+			delete(s.ovProcessed, n.id)
+			delete(s.cleanVerified, n.id)
+		}
+	}
+}
+
+func purgeSubtreeFromDomainMaps(roots []*RenderNode, dm domainHandleMaps, s *overlayScratch) {
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		deleteNodeHandlesFromDomainMaps(n, dm)
+		if s != nil && n.isOverlayHost() {
+			delete(s.placedReady, n.id)
+			delete(s.ovProcessed, n.id)
+			delete(s.cleanVerified, n.id)
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	for _, r := range roots {
+		walk(r)
+	}
+}
+
+// purgeDomainVirtualRowsFromOverlayMaps strips handles belonging to surviving
+// mounted rows of top-level VirtualScroll containers inside scopeRoot (an
+// active Overlay) between Step A and Step B on round >= 1.
+// It preserves Tombstone 0, main tree, prior overlays, the overlay shell, top-level
+// VirtualScroll host nodes themselves, child overlay subtrees, and child overlay
+// readiness flags (placedReady/ovProcessed/cleanVerified).
+func (p *framePipeline) purgeDomainVirtualRowsFromOverlayMaps(scopeRoot *RenderNode, s *overlayScratch) {
+	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 || s == nil {
+		return
+	}
+	dm := domainHandleMaps{
+		frameGKs:        s.frameGKs,
+		frameRefs:       s.frameRefs,
+		frameOverflow:   s.frameOverflowStates,
+		frameText:       s.seenTextStates,
+		frameScroll:     s.frameScrollControllers,
+		ovPendingRefs:   s.ovPendingRefs,
+		ovPendingScroll: s.ovPendingScrollControllers,
+	}
+	for _, ch := range overlayContentChildren(scopeRoot) {
+		p.purgeTopLevelVirtualRowsInDomain(ch, dm)
+	}
+}
+
+func (p *framePipeline) purgeTopLevelVirtualRowsInDomain(n *RenderNode, dm domainHandleMaps) {
+	if isStoppedLayerNode(n) {
+		return
+	}
+	if n.kind == kindVirtualScroll {
+		vc := n.virtualCold()
+		if vc == nil {
+			return
+		}
+		for i := range vc.mountedRows {
+			rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
+			purgeVirtualRowSubtreeFromDomainMaps(rowNode, dm)
+		}
+		return
+	}
+	for _, ch := range n.children {
+		p.purgeTopLevelVirtualRowsInDomain(ch, dm)
+	}
+}
+
+func purgeVirtualRowSubtreeFromDomainMaps(n *RenderNode, dm domainHandleMaps) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
-	dst[n.id] = struct{}{}
+	deleteNodeHandlesFromDomainMaps(n, dm)
 	if n.isOverlayHost() {
 		return
 	}
 	for _, ch := range n.children {
-		collectSubtreeIDsPenetratingVirtual(ch, dst)
+		purgeVirtualRowSubtreeFromDomainMaps(ch, dm)
 	}
 }
 
-func (p *framePipeline) ensureBarrierSeenMaps() {
-	sc := &p.postLayoutScratch
-	if sc.levelSeenGlobalKeys == nil {
-		sc.levelSeenGlobalKeys = make(map[GlobalKey]NodeID, 8)
-	} else {
-		clear(sc.levelSeenGlobalKeys)
-	}
-	if sc.barrierSeenGKs == nil {
-		sc.barrierSeenGKs = make(map[GlobalKey]NodeID, 8)
-	} else {
-		clear(sc.barrierSeenGKs)
-	}
-	if sc.barrierSeenRefs == nil {
-		sc.barrierSeenRefs = make(map[*Ref]NodeID, 8)
-	} else {
-		clear(sc.barrierSeenRefs)
-	}
-	if sc.barrierSeenOverflow == nil {
-		sc.barrierSeenOverflow = make(map[*OverflowState]NodeID, 4)
-	} else {
-		clear(sc.barrierSeenOverflow)
-	}
-	if sc.barrierSeenText == nil {
-		sc.barrierSeenText = make(map[*TextFieldState]NodeID, 4)
-	} else {
-		clear(sc.barrierSeenText)
-	}
-	if sc.barrierSeenScroll == nil {
-		sc.barrierSeenScroll = make(map[*ScrollController]NodeID, 4)
-	} else {
-		clear(sc.barrierSeenScroll)
-	}
-}
-
-func (p *framePipeline) auditPhaseAHandles(
-	domainOverlayID NodeID,
-	requireFullHandleAudit bool,
-	auditOnly []*RenderNode,
-	overflow []*RenderNode,
-	plans []virtualContainerPlan,
-	failingHost **RenderNode,
-) {
-	sc := &p.postLayoutScratch
-	dm := sc.domainHandles
-	p.ensureBarrierSeenMaps()
-
-	for gk, id := range dm.frameGKs {
-		if id.Valid() {
-			if _, excl := sc.barrierExcludeIDs[id]; excl {
-				continue
-			}
-		}
-		sc.levelSeenGlobalKeys[gk] = id
-	}
-
-	for _, host := range auditOnly {
-		*failingHost = host
-		p.auditContainerMountedRowsReadOnly(host, true, failingHost)
-	}
-	if requireFullHandleAudit {
-		for _, host := range overflow {
-			*failingHost = host
-			p.auditContainerMountedRowsReadOnly(host, true, failingHost)
-		}
-	}
-	for i := range plans {
-		plan := &plans[i]
-		*failingHost = plan.node
-		if plan.shortCircuit {
-			if requireFullHandleAudit {
-				p.auditContainerMountedRowsReadOnly(plan.node, false, failingHost)
-			}
-			continue
-		}
-		for j := range plan.items {
-			item := &plan.items[j]
-			if item.action == vBuildReuse {
-				p.auditSubtreeHandlesReadOnly(item.oldNode, false, failingHost)
-			}
-		}
-	}
-
-	// Import any remaining live same-domain global keys (e.g. unvisited clean containers)
-	// so cross-sibling GlobalKey collisions are caught identically to the Oracle.
-	for sgk, ownerID := range p.tree.globalKeys {
-		if _, excl := sc.barrierExcludeIDs[ownerID]; excl {
-			continue
-		}
-		owner := p.tree.arena.resolve(ownerID)
-		if !isLiveInDomain(owner, domainOverlayID) {
-			continue
-		}
-		if prev, dup := sc.levelSeenGlobalKeys[sgk.key]; dup && prev != ownerID {
-			if host := enclosingVirtualScrollInDomain(owner); host != nil {
-				*failingHost = host
-			}
-			panic(errDuplicateGlobalKey)
-		}
-		sc.levelSeenGlobalKeys[sgk.key] = ownerID
-	}
-}
-
-func (p *framePipeline) auditContainerMountedRowsReadOnly(host *RenderNode, penetrateNestedVirtual bool, failingHost **RenderNode) {
-	vc := host.virtualCold()
-	if vc == nil {
+// stripContainerMountedRowsFromDomainMapsUndo strips C's surviving non-nested
+// mounted row handles from dm.frame*/dm.ovPending* through handleUndo before
+// a post-Gate-B retry attempt (preserving Tombstone 0 and t.globalKeys).
+func (p *framePipeline) stripContainerMountedRowsFromDomainMapsUndo(vsNode *RenderNode, u *domainHandleUndoLog) {
+	vc := vsNode.virtualCold()
+	if vc == nil || u == nil {
 		return
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		undoDeleteNodeHandlesFromDomainMaps(n, u)
+		if n.isDeferredReconcileHost() {
+			return
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
 	}
 	for i := range vc.mountedRows {
 		rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-		p.auditSubtreeHandlesReadOnly(rowNode, penetrateNestedVirtual, failingHost)
+		walk(rowNode)
 	}
 }
 
-func (p *framePipeline) auditSubtreeHandlesReadOnly(n *RenderNode, penetrateNestedVirtual bool, failingHost **RenderNode) {
+// --- Physical DFS Tree Order & Incremental Pre-Frame Owner Conflict Check ---
+
+func collectAncestorChain(n *RenderNode, stack *[dfsOrderStackCap]*RenderNode) []*RenderNode {
+	var out []*RenderNode
+	count := 0
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if out == nil {
+			if count < dfsOrderStackCap {
+				stack[count] = cur
+				count++
+				continue
+			}
+			out = make([]*RenderNode, dfsOrderStackCap, dfsOrderStackCap*2)
+			copy(out, stack[:])
+		}
+		out = append(out, cur)
+	}
+	if out != nil {
+		return out
+	}
+	return stack[:count]
+}
+
+// compareTreeDFSOrder compares two live nodes by physical pre-order DFS
+// (strict ancestor < descendant; siblings ordered by lca.children index).
+func compareTreeDFSOrder(a, b *RenderNode) int {
+	if a == b {
+		return 0
+	}
+	var stackA, stackB [dfsOrderStackCap]*RenderNode
+	chainA := collectAncestorChain(a, &stackA)
+	chainB := collectAncestorChain(b, &stackB)
+	ia := len(chainA) - 1
+	ib := len(chainB) - 1
+	for ia >= 0 && ib >= 0 && chainA[ia] == chainB[ib] {
+		ia--
+		ib--
+	}
+	if ia < 0 {
+		return -1
+	}
+	if ib < 0 {
+		return 1
+	}
+	if ia+1 >= len(chainA) {
+		return cmp.Compare(a.id, b.id)
+	}
+	lca := chainA[ia+1]
+	childA := chainA[ia]
+	childB := chainB[ib]
+	for _, ch := range lca.children {
+		if ch == childA {
+			return -1
+		}
+		if ch == childB {
+			return 1
+		}
+	}
+	return cmp.Compare(a.id, b.id)
+}
+
+func (p *framePipeline) markForcedAuditAncestors(start, scopeRoot *RenderNode) {
+	sc := &p.postLayoutScratch
+	for cur := start; cur != nil; cur = cur.parentPtr {
+		if sc.forcedAuditAncestors == nil {
+			sc.forcedAuditAncestors = make(map[NodeID]struct{}, 8)
+		}
+		sc.forcedAuditAncestors[cur.id] = struct{}{}
+		if cur == scopeRoot || cur.isOverlayHost() {
+			break
+		}
+	}
+}
+
+func (p *framePipeline) markForcedAuditHost(host, scopeRoot *RenderNode) {
+	if host == nil || host.flags&flagDead != 0 {
+		return
+	}
+	sc := &p.postLayoutScratch
+	if sc.forcedAuditHosts == nil {
+		sc.forcedAuditHosts = make(map[NodeID]struct{}, 4)
+	}
+	sc.forcedAuditHosts[host.id] = struct{}{}
+	p.markForcedAuditAncestors(host.parentPtr, scopeRoot)
+}
+
+func (p *framePipeline) ensureDomainGlobalKeyOwners(domainOverlayID NodeID) map[GlobalKey][]NodeID {
+	sc := &p.postLayoutScratch
+	if sc.domainGlobalKeyOwnersReady {
+		return sc.domainGlobalKeyOwners
+	}
+	if sc.domainGlobalKeyOwners == nil && len(p.tree.globalKeys) > 0 {
+		sc.domainGlobalKeyOwners = make(map[GlobalKey][]NodeID, len(p.tree.globalKeys))
+	}
+	for sgk, id := range p.tree.globalKeys {
+		n := p.tree.arena.resolve(id)
+		if !isLiveInDomain(n, domainOverlayID) || n.globalKey() != sgk.key {
+			continue
+		}
+		sc.domainGlobalKeyOwners[sgk.key] = append(sc.domainGlobalKeyOwners[sgk.key], id)
+	}
+	sc.domainGlobalKeyOwnersReady = true
+	return sc.domainGlobalKeyOwners
+}
+
+type vsIncrementalAuditCtx struct {
+	pipeline        *framePipeline
+	host            *RenderNode
+	scopeRoot       *RenderNode
+	domainOverlayID NodeID
+}
+
+func (a *vsIncrementalAuditCtx) resolveForeignLiveHost(
+	oldID NodeID,
+	curNodeID NodeID,
+	holdsHandle func(*RenderNode) bool,
+) *RenderNode {
+	if a == nil || !oldID.Valid() || oldID == curNodeID {
+		return nil
+	}
+	oldNode := a.pipeline.tree.arena.resolve(oldID)
+	if !isLiveInDomain(oldNode, a.domainOverlayID) || !holdsHandle(oldNode) {
+		return nil
+	}
+	otherHost := enclosingVirtualScrollInDomain(oldNode)
+	if otherHost == nil || otherHost == a.host {
+		return nil
+	}
+	return otherHost
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameOwner(
+	oldID NodeID,
+	curNodeID NodeID,
+	holdsHandle func(*RenderNode) bool,
+	dupErr error,
+) {
+	otherHost := a.resolveForeignLiveHost(oldID, curNodeID, holdsHandle)
+	if otherHost == nil {
+		return
+	}
+	if compareTreeDFSOrder(otherHost, a.host) < 0 {
+		panic(dupErr)
+	}
+	a.pipeline.markForcedAuditHost(otherHost, a.scopeRoot)
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameGlobalKey(gk GlobalKey, curNodeID NodeID) {
+	if a == nil || !gk.Valid() {
+		return
+	}
+	owners := a.pipeline.ensureDomainGlobalKeyOwners(a.domainOverlayID)[gk]
+	if len(owners) == 0 {
+		return
+	}
+	holds := func(n *RenderNode) bool { return n.globalKey() == gk }
+	for _, oldID := range owners {
+		otherHost := a.resolveForeignLiveHost(oldID, curNodeID, holds)
+		if otherHost != nil && compareTreeDFSOrder(otherHost, a.host) < 0 {
+			panic(errDuplicateGlobalKey)
+		}
+	}
+	for _, oldID := range owners {
+		if otherHost := a.resolveForeignLiveHost(oldID, curNodeID, holds); otherHost != nil {
+			a.pipeline.markForcedAuditHost(otherHost, a.scopeRoot)
+		}
+	}
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameRef(r *Ref, curNodeID NodeID) {
+	if a == nil || r == nil {
+		return
+	}
+	a.checkPreFrameOwner(
+		a.pipeline.tree.refs[r],
+		curNodeID,
+		func(n *RenderNode) bool { return nodeRef(n) == r },
+		errDuplicateRef,
+	)
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameOverflowState(os *OverflowState, curNodeID NodeID) {
+	if a == nil || os == nil {
+		return
+	}
+	a.checkPreFrameOwner(
+		a.pipeline.tree.overflowStates[os],
+		curNodeID,
+		func(n *RenderNode) bool { return nodeOverflowState(n) == os },
+		errDuplicateOverflowState,
+	)
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameTextState(ts *TextFieldState, curNodeID NodeID) {
+	if a == nil || ts == nil {
+		return
+	}
+	entry, ok := a.pipeline.tree.textFieldHosts[ts]
+	if !ok {
+		return
+	}
+	a.checkPreFrameOwner(
+		entry.nodeID,
+		curNodeID,
+		func(n *RenderNode) bool { return nodeTextFieldState(n) == ts },
+		errDupTextFieldState,
+	)
+}
+
+func (a *vsIncrementalAuditCtx) checkPreFrameScrollController(c *ScrollController, curNodeID NodeID) {
+	if a == nil || c == nil {
+		return
+	}
+	a.checkPreFrameOwner(
+		a.pipeline.tree.scrollControllers[c],
+		curNodeID,
+		func(n *RenderNode) bool { return nodeScrollController(n) == c },
+		errDuplicateScrollController,
+	)
+}
+
+// --- Unified Single-Node 5-Handle Check + Record & Read-Only Container Audit ---
+
+func (p *framePipeline) checkAndRecordNodeHandlesInDomain(
+	dm domainHandleMaps,
+	n *RenderNode,
+	u *domainHandleUndoLog,
+	incAudit *vsIncrementalAuditCtx,
+) {
+	t := p.tree
+	gk := n.globalKey()
+	if gk.Valid() {
+		if prevID, dup := dm.frameGKs[gk]; dup {
+			if prevID != n.id {
+				panic(errDuplicateGlobalKey)
+			}
+		} else if incAudit != nil {
+			incAudit.checkPreFrameGlobalKey(gk, n.id)
+		}
+	}
+	ref := nodeRef(n)
+	if ref != nil {
+		if prevID, dup := dm.frameRefs[ref]; dup {
+			if prevID != n.id {
+				panic(errDuplicateRef)
+			}
+		} else if incAudit != nil {
+			incAudit.checkPreFrameRef(ref, n.id)
+		}
+		if t.refOwnerConflict(ref) {
+			panic(errDuplicateRef)
+		}
+	}
+	os := nodeOverflowState(n)
+	if os != nil {
+		checkOwnerMatch(os.ownerApp, t.app, "OverflowRow")
+		if prevID, dup := dm.frameOverflow[os]; dup {
+			if prevID != n.id {
+				panic(errDuplicateOverflowState)
+			}
+		} else if incAudit != nil {
+			incAudit.checkPreFrameOverflowState(os, n.id)
+		}
+		if t.overflowStateOwnerConflict(os) {
+			panic(errDuplicateOverflowState)
+		}
+	}
+	ts := nodeTextFieldState(n)
+	if ts != nil {
+		if prevID, dup := dm.frameText[ts]; dup {
+			if prevID != n.id {
+				panic(errDupTextFieldState)
+			}
+		} else if incAudit != nil {
+			incAudit.checkPreFrameTextState(ts, n.id)
+		}
+		if t.textFieldStateOwnerConflict(ts) {
+			panic(errDupTextFieldState)
+		}
+	}
+	ctrl := nodeScrollController(n)
+	if ctrl != nil {
+		if prevID, dup := dm.frameScroll[ctrl]; dup {
+			if prevID != n.id {
+				panic(errDuplicateScrollController)
+			}
+		} else if incAudit != nil {
+			incAudit.checkPreFrameScrollController(ctrl, n.id)
+		}
+		if t.scrollControllerOwnerConflict(ctrl) {
+			panic(errDuplicateScrollController)
+		}
+	}
+
+	if gk.Valid() {
+		u.undoSetFrameGK(gk, n.id)
+	}
+	if ref != nil {
+		u.undoSetRef(ref, n.id)
+	}
+	if os != nil {
+		u.undoSetOverflow(os, n.id)
+	}
+	if ts != nil {
+		u.undoSetText(ts, n.id)
+	}
+	if ctrl != nil {
+		u.undoSetScrollCtrl(ctrl, n.id)
+	}
+}
+
+func (p *framePipeline) auditContainerReadOnlyAndCommit(
+	st *presentRestartState,
+	s *overlayScratch,
+	pass *vsDFSPassState,
+	host *RenderNode,
+	penetrateNestedVirtual bool,
+) (needRestart bool) {
+	if host == nil || host.flags&flagDead != 0 {
+		return false
+	}
+	vc := host.virtualCold()
+	if vc == nil || len(vc.mountedRows) == 0 {
+		return false
+	}
+	sc := &p.postLayoutScratch
+	p.ensureDomainHandles(st, s, pass.domainOverlayID)
+	dm := sc.domainHandles
+	sc.handleUndo.begin(dm)
+
+	var incAudit *vsIncrementalAuditCtx
+	var incAuditVal vsIncrementalAuditCtx
+	if !pass.requireFullHandleAudit {
+		incAuditVal = vsIncrementalAuditCtx{
+			pipeline:        p,
+			host:            host,
+			scopeRoot:       pass.scopeRoot,
+			domainOverlayID: pass.domainOverlayID,
+		}
+		incAudit = &incAuditVal
+	}
+
+	failingNode := host
+	var caught any
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				caught = r
+			}
+		}()
+		for i := range vc.mountedRows {
+			rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
+			p.auditSubtreeHandlesReadOnly(dm, rowNode, penetrateNestedVirtual, &sc.handleUndo, incAudit, &failingNode)
+		}
+	}()
+	if caught != nil {
+		sc.handleUndo.replay(p.tree)
+		sc.handleUndo.clear()
+		if isUncatchablePanic(caught) {
+			panic(caught)
+		}
+		// Type B: handle conflict on failingNode uses exclusive failingNode.parentPtr
+		// and NEVER rolls back the clean container host.
+		var start *RenderNode
+		if failingNode != nil {
+			start = failingNode.parentPtr
+		}
+		wasPrivate := s != nil && failingNode != nil && overlaySubtreeHasPrivate(failingNode)
+		p.recoverPostLayoutPanic(start, wasPrivate, caught, s, st)
+		pass.needMainRestart = true
+		return true
+	}
+	sc.handleUndo.clear()
+	return false
+}
+
+func (p *framePipeline) auditSubtreeHandlesReadOnly(
+	dm domainHandleMaps,
+	n *RenderNode,
+	penetrateNestedVirtual bool,
+	u *domainHandleUndoLog,
+	incAudit *vsIncrementalAuditCtx,
+	failingNode **RenderNode,
+) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
-	p.checkSingleNodeHandlesReadOnly(n)
+	*failingNode = n
+	p.checkAndRecordNodeHandlesInDomain(dm, n, u, incAudit)
 	if n.isOverlayHost() {
 		return
 	}
@@ -651,295 +975,19 @@ func (p *framePipeline) auditSubtreeHandlesReadOnly(n *RenderNode, penetrateNest
 			return
 		}
 		var prevHost *RenderNode
-		if failingHost != nil {
-			prevHost = *failingHost
-			*failingHost = n
+		if incAudit != nil {
+			prevHost = incAudit.host
+			incAudit.host = n
 		}
 		for _, ch := range n.children {
-			p.auditSubtreeHandlesReadOnly(ch, penetrateNestedVirtual, failingHost)
+			p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode)
 		}
-		if failingHost != nil {
-			*failingHost = prevHost
+		if incAudit != nil {
+			incAudit.host = prevHost
 		}
 		return
 	}
 	for _, ch := range n.children {
-		p.auditSubtreeHandlesReadOnly(ch, penetrateNestedVirtual, failingHost)
-	}
-}
-
-func (p *framePipeline) checkSingleNodeHandlesReadOnly(n *RenderNode) {
-	sc := &p.postLayoutScratch
-	dm := sc.domainHandles
-	if gk := n.globalKey(); gk.Valid() {
-		if prev, dup := sc.levelSeenGlobalKeys[gk]; dup && prev != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-		sc.levelSeenGlobalKeys[gk] = n.id
-		sc.barrierSeenGKs[gk] = n.id
-	}
-	if r := nodeRef(n); r != nil {
-		checkHandleNotConflicting(r, n.id, dm.frameRefs, sc.barrierSeenRefs, sc.barrierExcludeIDs, errDuplicateRef)
-		if p.tree.refOwnerConflict(r) {
-			panic(errDuplicateRef)
-		}
-		sc.barrierSeenRefs[r] = n.id
-	}
-	if os := nodeOverflowState(n); os != nil {
-		checkOwnerMatch(os.ownerApp, p.tree.app, "OverflowRow")
-		checkHandleNotConflicting(os, n.id, dm.frameOverflow, sc.barrierSeenOverflow, sc.barrierExcludeIDs, errDuplicateOverflowState)
-		if p.tree.overflowStateOwnerConflict(os) {
-			panic(errDuplicateOverflowState)
-		}
-		sc.barrierSeenOverflow[os] = n.id
-	}
-	if ts := nodeTextFieldState(n); ts != nil {
-		checkHandleNotConflicting(ts, n.id, dm.frameText, sc.barrierSeenText, sc.barrierExcludeIDs, errDupTextFieldState)
-		if p.tree.textFieldStateOwnerConflict(ts) {
-			panic(errDupTextFieldState)
-		}
-		sc.barrierSeenText[ts] = n.id
-	}
-	if c := nodeScrollController(n); c != nil {
-		checkHandleNotConflicting(c, n.id, dm.frameScroll, sc.barrierSeenScroll, sc.barrierExcludeIDs, errDuplicateScrollController)
-		if p.tree.scrollControllerOwnerConflict(c) {
-			panic(errDuplicateScrollController)
-		}
-		sc.barrierSeenScroll[c] = n.id
-	}
-}
-
-func checkHandleNotConflicting[K comparable](
-	k K,
-	id NodeID,
-	domainMap map[K]NodeID,
-	barrierMap map[K]NodeID,
-	exclude map[NodeID]struct{},
-	dupErr error,
-) {
-	if prev, dup := barrierMap[k]; dup && prev != id {
-		panic(dupErr)
-	}
-	if prev, dup := domainMap[k]; dup && prev != id {
-		if _, excl := exclude[prev]; !excl {
-			panic(dupErr)
-		}
-	}
-}
-
-// --- Barrier Phase B (whole-level transaction: Stage 2 + Gate A + Gate B + zero-panic Finalize) ---
-
-func (p *framePipeline) applyPhaseBHandleBarrier(dm domainHandleMaps) {
-	sc := &p.postLayoutScratch
-	u := &sc.handleUndo
-	for id := range sc.barrierExcludeIDs {
-		n := p.tree.arena.resolve(id)
-		if n == nil || n.flags&flagDead != 0 {
-			continue
-		}
-		if gk := n.globalKey(); gk.Valid() && dm.frameGKs[gk] == id {
-			u.undoDeleteFrameGK(gk)
-		}
-		if r := nodeRef(n); r != nil && dm.frameRefs[r] == id {
-			u.undoDeleteRef(r)
-		}
-		if os := nodeOverflowState(n); os != nil && dm.frameOverflow[os] == id {
-			u.undoDeleteOverflow(os)
-		}
-		if ts := nodeTextFieldState(n); ts != nil && dm.frameText[ts] == id {
-			u.undoDeleteText(ts)
-		}
-		if c := nodeScrollController(n); c != nil && dm.frameScroll[c] == id {
-			u.undoDeleteScrollCtrl(c)
-		}
-	}
-	for gk, id := range sc.barrierSeenGKs {
-		u.undoSetFrameGK(gk, id)
-	}
-	for r, id := range sc.barrierSeenRefs {
-		u.undoSetRef(r, id)
-	}
-	for os, id := range sc.barrierSeenOverflow {
-		u.undoSetOverflow(os, id)
-	}
-	for ts, id := range sc.barrierSeenText {
-		u.undoSetText(ts, id)
-	}
-	for c, id := range sc.barrierSeenScroll {
-		u.undoSetScrollCtrl(c, id)
-	}
-}
-
-// Gate A: immediately after container C_i finishes Stage 2, re-register handles
-// of all surviving nested VirtualScroll mounted rows inside C_i within handleUndo
-// so any subsequent sibling C_{i+1} colliding with C_i's nested live rows fails
-// deterministically on C_{i+1} (accurate DFS ErrorBoundary attribution).
-func (p *framePipeline) reconcileSurvivingNestedHandlesInTx(
-	dm domainHandleMaps,
-	plan *virtualContainerPlan,
-	tx *virtualContainerTx,
-	failingHost **RenderNode,
-) {
-	for i := range plan.items {
-		item := &plan.items[i]
-		if item.action == vBuildNew {
-			continue
-		}
-		if i >= len(tx.nextRows) {
-			continue
-		}
-		rowNode := p.tree.arena.resolve(tx.nextRows[i].nodeID)
-		if rowNode == nil || rowNode.flags&flagDead != 0 {
-			continue
-		}
-		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, rowNode, item.action == vBuildReuse, failingHost)
-	}
-}
-
-func (p *framePipeline) registerSurvivingNestedVirtualScrollsInSubtree(
-	dm domainHandleMaps,
-	n *RenderNode,
-	onlyCleanNested bool,
-	failingHost **RenderNode,
-) {
-	if isStoppedLayerNode(n) {
-		return
-	}
-	if n.kind == kindVirtualScroll {
-		if onlyCleanNested && virtualScrollNeedsWork(n, p.postLayoutScratch.cmdAppliedNodes) {
-			return
-		}
-		vc := n.virtualCold()
-		if vc == nil {
-			return
-		}
-		var prevHost *RenderNode
-		if failingHost != nil {
-			prevHost = *failingHost
-			*failingHost = n
-		}
-		for i := range vc.mountedRows {
-			rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-			p.registerNestedLiveRowHandlesInTx(dm, rowNode, failingHost)
-		}
-		if failingHost != nil {
-			*failingHost = prevHost
-		}
-		return
-	}
-	for _, ch := range n.children {
-		p.registerSurvivingNestedVirtualScrollsInSubtree(dm, ch, onlyCleanNested, failingHost)
-	}
-}
-
-func (p *framePipeline) registerNestedLiveRowHandlesInTx(dm domainHandleMaps, n *RenderNode, failingHost **RenderNode) {
-	if n == nil || n.flags&flagDead != 0 {
-		return
-	}
-	sc := &p.postLayoutScratch
-	u := &sc.handleUndo
-	if gk := n.globalKey(); gk.Valid() {
-		if prev, dup := sc.levelSeenGlobalKeys[gk]; dup && prev != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-		sc.levelSeenGlobalKeys[gk] = n.id
-		u.undoSetFrameGK(gk, n.id)
-	}
-	if r := nodeRef(n); r != nil {
-		if prev, dup := dm.frameRefs[r]; dup && prev != n.id {
-			panic(errDuplicateRef)
-		}
-		if p.tree.refOwnerConflict(r) {
-			panic(errDuplicateRef)
-		}
-		u.undoSetRef(r, n.id)
-	}
-	if os := nodeOverflowState(n); os != nil {
-		checkOwnerMatch(os.ownerApp, p.tree.app, "OverflowRow")
-		if prev, dup := dm.frameOverflow[os]; dup && prev != n.id {
-			panic(errDuplicateOverflowState)
-		}
-		if p.tree.overflowStateOwnerConflict(os) {
-			panic(errDuplicateOverflowState)
-		}
-		u.undoSetOverflow(os, n.id)
-	}
-	if ts := nodeTextFieldState(n); ts != nil {
-		if prev, dup := dm.frameText[ts]; dup && prev != n.id {
-			panic(errDupTextFieldState)
-		}
-		if p.tree.textFieldStateOwnerConflict(ts) {
-			panic(errDupTextFieldState)
-		}
-		u.undoSetText(ts, n.id)
-	}
-	if c := nodeScrollController(n); c != nil {
-		if prev, dup := dm.frameScroll[c]; dup && prev != n.id {
-			panic(errDuplicateScrollController)
-		}
-		if p.tree.scrollControllerOwnerConflict(c) {
-			panic(errDuplicateScrollController)
-		}
-		u.undoSetScrollCtrl(c, n.id)
-	}
-	if n.isOverlayHost() {
-		return
-	}
-	if n.kind == kindVirtualScroll {
-		var prevHost *RenderNode
-		if failingHost != nil {
-			prevHost = *failingHost
-			*failingHost = n
-		}
-		for _, ch := range n.children {
-			p.registerNestedLiveRowHandlesInTx(dm, ch, failingHost)
-		}
-		if failingHost != nil {
-			*failingHost = prevHost
-		}
-		return
-	}
-	for _, ch := range n.children {
-		p.registerNestedLiveRowHandlesInTx(dm, ch, failingHost)
-	}
-}
-
-func purgeSubtreeFromDomainMaps(roots []*RenderNode, dm domainHandleMaps) {
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		if gk := n.globalKey(); gk.Valid() && dm.frameGKs != nil && dm.frameGKs[gk] == n.id {
-			delete(dm.frameGKs, gk)
-		}
-		if r := nodeRef(n); r != nil {
-			if dm.frameRefs != nil && dm.frameRefs[r] == n.id {
-				delete(dm.frameRefs, r)
-			}
-			if dm.ovPendingRefs != nil && dm.ovPendingRefs[r] == n.id {
-				delete(dm.ovPendingRefs, r)
-			}
-		}
-		if os := nodeOverflowState(n); os != nil && dm.frameOverflow != nil && dm.frameOverflow[os] == n.id {
-			delete(dm.frameOverflow, os)
-		}
-		if ts := nodeTextFieldState(n); ts != nil && dm.frameText != nil && dm.frameText[ts] == n.id {
-			delete(dm.frameText, ts)
-		}
-		if c := nodeScrollController(n); c != nil {
-			if dm.frameScroll != nil && dm.frameScroll[c] == n.id {
-				delete(dm.frameScroll, c)
-			}
-			if dm.ovPendingScroll != nil && dm.ovPendingScroll[c] == n.id {
-				delete(dm.ovPendingScroll, c)
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
-	}
-	for _, r := range roots {
-		walk(r)
+		p.auditSubtreeHandlesReadOnly(dm, ch, penetrateNestedVirtual, u, incAudit, failingNode)
 	}
 }

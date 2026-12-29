@@ -118,37 +118,9 @@ func (p *framePipeline) canShortCircuitSingleOverlayVirtualScroll(n *RenderNode,
 	if val.mode == virtualExtentVariable {
 		extentsPtr = &vc.extents
 	}
-	isHoriz := sc.canScrollX && !sc.canScrollY
-	rtlHoriz := isHoriz && curPlaced.layoutDir == LayoutDirectionRightToLeft
-	vpMain := curPlaced.viewport.Height
-	originMain := curPlaced.origin.Y
-	if isHoriz {
-		vpMain = curPlaced.viewport.Width
-		originMain = curPlaced.origin.X
-	}
-	totalMain64 := totalExtent64(vc, extentsPtr) + float64(curPlaced.padMainStart) + float64(curPlaced.padMainEnd)
-	maxLogical64 := max(0.0, totalMain64-float64(vpMain))
-	maxMain32 := clampFiniteFloat32(maxLogical64)
-	logicalOff := logicalScrollOffset(sc.offset, sc.canScrollX, sc.canScrollY, rtlHoriz)
+	geom := computeVirtualAxisGeom(vc, sc, curPlaced, extentsPtr)
 	scratch := &p.postLayoutScratch
-	scratch.targetIndices = scratch.targetIndices[:0]
-	winRes := computeVirtualWindow(
-		vc,
-		extentsPtr,
-		logicalOff,
-		float64(maxMain32),
-		vpMain,
-		curPlaced.padMainStart,
-		curPlaced.padMainEnd,
-		originMain,
-		rtlHoriz,
-		vc.overscan,
-		vc.pinnedTargetIdx,
-		scratch.targetIndices,
-	)
-	if winRes.indices != nil {
-		scratch.targetIndices = winRes.indices
-	}
+	winRes := computeVirtualWindowForAxis(vc, extentsPtr, sc, curPlaced, geom, sc.offset, &scratch.targetIndices)
 	nextSig := configValidationDiagSig(val)
 	if winRes.truncated {
 		nextSig.rowBudgetExceeded = true
@@ -171,6 +143,9 @@ func (p *framePipeline) canShortCircuitSingleOverlayVirtualScroll(n *RenderNode,
 	}
 	for i := range vc.mountedRows {
 		entry := vc.mountedRows[i]
+		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
+			return false
+		}
 		if !nodeSubscriberIsMaterializedClean(entry.rowSub) {
 			return false
 		}

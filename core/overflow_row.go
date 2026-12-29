@@ -605,6 +605,9 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 		c.overflow = &overflowCold{}
 	}
 	oc := c.overflow
+	if oc.state != nil && oc.state != elem.state {
+		st.removeSeenOverflowStateIfMatch(oc.state, node.id)
+	}
 	oc.state = elem.state
 	st.recordSeenOverflowState(elem.state, node.id)
 

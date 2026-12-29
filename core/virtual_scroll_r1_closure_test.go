@@ -91,8 +91,8 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 	if gateROSeen == 0 || !gateBPanicked {
 		t.Fatalf("expected C0 to pass Phase A read-only check and panic in writable Gate B (roSeen=%d, panicked=%v)", gateROSeen, gateBPanicked)
 	}
-	if c1Stage2Runs < 2 {
-		t.Fatalf("expected C1 Stage 2 to run before Gate B rollback AND again on restart, got c1Stage2Runs=%d", c1Stage2Runs)
+	if c1Stage2Runs != 1 {
+		t.Fatalf("expected C1 Stage 2 to run exactly once without collateral rollback from C0 Gate B panic, got c1Stage2Runs=%d", c1Stage2Runs)
 	}
 	if caught == nil || !strings.Contains(caught.Error(), "gate-b-c0-boom") {
 		t.Fatalf("expected C0 ErrorBoundary to catch gate-b-c0-boom, got %v", caught)
@@ -1625,20 +1625,22 @@ func TestVirtualScrollR1P1Blueprint617OverflowPhaseAPanicZeroMutation(t *testing
 	}
 	sc.domainHandles = dm
 	sc.domainHandlesReady = true
-	var work, audit []*RenderNode
+	batch0 := findFirstVirtualScrollNode(tree.rootNode())
+	if batch0 == nil {
+		t.Fatal("expected first VirtualScroll node")
+	}
 	tripBatch0.Set(true)
 	tickAll.Set(1)
-	collectTopLevelVirtualScrolls(tree.rootNode(), false, true, nil, &work, &audit)
-	if len(work) != 257 {
-		t.Fatalf("collected %d work containers, want 257", len(work))
+	pass := vsDFSPassState{
+		scopeRoot:              tree.rootNode(),
+		scale:                  1,
+		requireFullHandleAudit: true,
 	}
-	batch := work[:256]
-	overflow := work[256:]
-	sc.clearLevelPlans()
-	sc.levelPlans = growSliceZero(sc.levelPlans, len(batch))
-	failHost, phaseACaught := p.runVirtualScrollLevelPhaseA(nil, nil, 0, 1, true, batch, overflow, audit)
-	if phaseACaught == nil || failHost != batch[0] {
-		t.Fatalf("expected Phase A panic on batch[0], got host=%v err=%v", failHost, phaseACaught)
+	var plan virtualContainerPlan
+	phaseACaught := p.runSingleContainerPhaseA(&pass, batch0, &plan)
+	rollbackSingleVirtualScrollStage1(&plan)
+	if phaseACaught == nil {
+		t.Fatal("expected Phase A panic on batch0, got nil")
 	}
 	if len(dm.frameGKs) != 0 || len(dm.frameRefs) != 0 || len(dm.ovPendingRefs) != 0 ||
 		len(dm.frameOverflow) != 0 || len(dm.frameText) != 0 || len(dm.frameScroll) != 0 || len(dm.ovPendingScroll) != 0 {
@@ -1650,7 +1652,6 @@ func TestVirtualScrollR1P1Blueprint617OverflowPhaseAPanicZeroMutation(t *testing
 		tree.scrollControllers[ctrlOv] != origCtrlID {
 		t.Fatal("Phase A panic mutated authoritative handle tables")
 	}
-	sc.clearLevelPlans()
 	sc.resetDomain()
 
 	hc.Frame()
@@ -2431,9 +2432,10 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			return Column(kids...)
 		}
 
-		// Two 255-container overlays consume 510 Stage 2 units; third overlay has 2 containers:
-		// C0 (adds nested N0 to sc.pendingNextLevel) + C1 (Gate B retry) -> consumes 512, then retry
-		// of C1 sees 512+1 > 512 with N0 still in sc.pendingNextLevel!
+		// Two 255-container batches consume 510 Stage 2 units; third overlay has 2 containers:
+		// C1 (Gate B retry -> attempt 0 consumes 511, retry attempt 1 consumes 512) followed by
+		// C0 (contains nested N0) -> C0 hits 512+1 > 512 truncation and descends budgetTruncated
+		// into nested N0, preserving both C0 and N0 dirty for next frame!
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: Column(
 				makeSimpleBatch(255, tickA),
@@ -2445,6 +2447,15 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 					Position: &Point{X: 2, Y: 2},
 					Content: func(*Cx) Element {
 						return Column(
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 10,
+								BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+									_ = retryComp.Get(vc)
+									return Div().ID("retry-512-c1")
+								},
+							}).Style(vsBoxStyle(20, 10)),
 							VirtualScroll(VirtualScrollSpec{
 								Axis:       ScrollAxisVertical,
 								ItemCount:  1,
@@ -2465,15 +2476,6 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 									}).Style(vsBoxStyle(20, 10))
 								},
 							}).Style(vsBoxStyle(20, 20)),
-							VirtualScroll(VirtualScrollSpec{
-								Axis:       ScrollAxisVertical,
-								ItemCount:  1,
-								ItemExtent: 10,
-								BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-									_ = retryComp.Get(vc)
-									return Div().ID("retry-512-c1")
-								},
-							}).Style(vsBoxStyle(20, 10)),
 						)
 					},
 				}),
@@ -2534,14 +2536,16 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		tree := hc.liveTree()
 		vsNode := findFirstVirtualScrollNode(tree.rootNode())
 
-		// 1. auditAndCommitTruncatedContainers skips nil/dead hosts.
+		// 1. auditContainerReadOnlyAndCommit skips nil/dead hosts.
 		deadHost := &RenderNode{flags: flagDead}
-		if p.auditAndCommitTruncatedContainers(&presentRestartState{}, nil, 0, []*RenderNode{nil, deadHost}) {
+		auditSt := &presentRestartState{}
+		auditPass := vsDFSPassState{scopeRoot: tree.rootNode(), requireFullHandleAudit: true}
+		if p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, nil, true) || p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, deadHost, true) {
 			t.Fatal("nil/dead hosts must not trigger restart")
 		}
 		p.postLayoutScratch.resetDomain()
 
-		// 2. auditAndCommitTruncatedContainers re-panics uncatchable cross-app OverflowState panic.
+		// 2. auditContainerReadOnlyAndCommit re-panics uncatchable cross-app OverflowState panic.
 		otherApp := NewApp()
 		foreignOvf := NewOverflowState()
 		foreignOvf.ownerApp = otherApp
@@ -2551,7 +2555,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		var uncatchable any
 		func() {
 			defer func() { uncatchable = recover() }()
-			_ = p.auditAndCommitTruncatedContainers(&presentRestartState{}, nil, 0, []*RenderNode{vsNode})
+			_ = p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, vsNode, true)
 		}()
 		p.postLayoutScratch.resetDomain()
 		rowNode.kind = kindDiv

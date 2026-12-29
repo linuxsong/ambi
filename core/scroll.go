@@ -1594,6 +1594,38 @@ func (p *framePipeline) resolveScrollCmdDomainNode(st *presentRestartState, s *o
 	return n, enclosingOverlayID(n), true
 }
 
+func computeVirtualScrollToIndexPhysicalOffset(
+	vc *virtualScrollCold,
+	sc *scrollCold,
+	proj *virtualProjectedMetrics,
+	baseOffset Point,
+	index int,
+) (Point, bool, bool) {
+	if vc == nil || sc == nil || proj == nil {
+		return Point{}, false, false
+	}
+	logicalOff := logicalScrollOffset(baseOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	targetLogical, isZeroExtent, ok := computeVirtualScrollToIndexOffset64(
+		vc,
+		proj.extentsPtr,
+		logicalOff,
+		proj.maxLogical,
+		proj.vpMain,
+		proj.placed.padMainStart,
+		proj.originMain,
+		proj.rtlHoriz,
+		index,
+	)
+	if !ok {
+		return Point{}, false, false
+	}
+	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	if !ok {
+		return Point{}, false, false
+	}
+	return clampScrollPoint(phys, proj.min, proj.max), isZeroExtent, true
+}
+
 func (p *framePipeline) validateScrollToIndexCmd(
 	cmd scrollCommand,
 	domNode *RenderNode,
@@ -1615,26 +1647,7 @@ func (p *framePipeline) validateScrollToIndexCmd(
 	if proj == nil || proj.val.blockingErr != nil || proj.placed.hostHidden {
 		return Point{}, false, false
 	}
-	logicalOff := logicalScrollOffset(proj.projOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
-	targetLogical, isZeroExtent, ok := computeVirtualScrollToIndexOffset64(
-		vc,
-		proj.extentsPtr,
-		logicalOff,
-		proj.maxLogical,
-		proj.vpMain,
-		proj.placed.padMainStart,
-		proj.originMain,
-		proj.rtlHoriz,
-		cmd.index,
-	)
-	if !ok {
-		return Point{}, false, false
-	}
-	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
-	if !ok {
-		return Point{}, false, false
-	}
-	return clampScrollPoint(phys, proj.min, proj.max), isZeroExtent, true
+	return computeVirtualScrollToIndexPhysicalOffset(vc, sc, proj, proj.projOffset, cmd.index)
 }
 
 func (p *framePipeline) validateScrollCmd(
@@ -2118,30 +2131,8 @@ func recomputeVirtualScrollToIndexPos(
 	baseOffset Point,
 	index int,
 ) (Point, bool) {
-	vc := n.virtualCold()
-	if vc == nil || proj == nil {
-		return Point{}, false
-	}
-	logicalOff := logicalScrollOffset(baseOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
-	targetLogical, _, ok := computeVirtualScrollToIndexOffset64(
-		vc,
-		proj.extentsPtr,
-		logicalOff,
-		proj.maxLogical,
-		proj.vpMain,
-		proj.placed.padMainStart,
-		proj.originMain,
-		proj.rtlHoriz,
-		index,
-	)
-	if !ok {
-		return Point{}, false
-	}
-	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
-	if !ok {
-		return Point{}, false
-	}
-	return clampScrollPoint(phys, proj.min, proj.max), true
+	phys, _, ok := computeVirtualScrollToIndexPhysicalOffset(n.virtualCold(), sc, proj, baseOffset, index)
+	return phys, ok
 }
 
 func (p *framePipeline) commitScrollCommandMutation(

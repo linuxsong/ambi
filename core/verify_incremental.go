@@ -871,11 +871,16 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 			}
 		}
 		dv.mountedRows = append(dv.mountedRows, virtualRowEntry{
-			index:   entry.index,
-			rowKind: entry.rowKind,
-			rowKey:  entry.rowKey,
-			nodeID:  rid,
-			rowSub:  clonedSub,
+			index:        entry.index,
+			rowKind:      entry.rowKind,
+			hasLayoutBox: entry.hasLayoutBox,
+			rowKey:       entry.rowKey,
+			nodeID:       rid,
+			rowSub:       clonedSub,
+			lastLayoutW:  entry.lastLayoutW,
+			lastLayoutH:  entry.lastLayoutH,
+			lastPlacedX:  entry.lastPlacedX,
+			lastPlacedY:  entry.lastPlacedY,
 		})
 	}
 }
@@ -2169,6 +2174,16 @@ func compareVirtualMountedRows(
 		if mr.index != rr.index || mr.rowKind != rr.rowKind || mr.rowKey != rr.rowKey {
 			return mismatchf("%s mountedRows[%d] identity main=(%d,%d,%q) ref=(%d,%d,%q)",
 				path, i, mr.index, mr.rowKind, mr.rowKey, rr.index, rr.rowKind, rr.rowKey)
+		}
+		if mr.hasLayoutBox != rr.hasLayoutBox ||
+			mr.lastLayoutW != rr.lastLayoutW ||
+			mr.lastLayoutH != rr.lastLayoutH ||
+			mr.lastPlacedX != rr.lastPlacedX ||
+			mr.lastPlacedY != rr.lastPlacedY {
+			return mismatchf("%s mountedRows[%d] layoutBox main=(%v,%g,%g,%g,%g) ref=(%v,%g,%g,%g,%g)",
+				path, i,
+				mr.hasLayoutBox, mr.lastLayoutW, mr.lastLayoutH, mr.lastPlacedX, mr.lastPlacedY,
+				rr.hasLayoutBox, rr.lastLayoutW, rr.lastLayoutH, rr.lastPlacedX, rr.lastPlacedY)
 		}
 		mappedID, ok := mainToRef[mr.nodeID]
 		if !ok || mappedID != rr.nodeID {

@@ -28,8 +28,9 @@ type phase1State struct {
 	seenTextStates           map[*TextFieldState]NodeID
 	seenScrollControllers    map[*ScrollController]NodeID
 	gkUndo                   *domainHandleUndoLog
-	gkExcludeIDs             map[NodeID]struct{}
+	vsIncAudit               *vsIncrementalAuditCtx
 	emittedGlobalKeys        map[GlobalKey]struct{}
+	emittedTombstones        []GlobalKey
 	purgedRefHosts           map[*Ref]purgedRefHost
 	purgedNodeHosts          map[NodeID]purgedRefHost
 	recoveredFaultBoundaries []NodeID
@@ -80,13 +81,75 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	return n
 }
 
+func (st *phase1State) checkGlobalKeyAvailable(gk GlobalKey, id NodeID) {
+	if !gk.Valid() {
+		return
+	}
+	if prevID, dup := st.seenGlobalKeys[gk]; dup {
+		if prevID != id {
+			panic(errDuplicateGlobalKey)
+		}
+		return
+	}
+	if st.vsIncAudit != nil {
+		st.vsIncAudit.checkPreFrameGlobalKey(gk, id)
+	}
+}
+
+func (st *phase1State) recordSeenGlobalKey(gk GlobalKey, id NodeID) {
+	if !gk.Valid() {
+		return
+	}
+	if st.seenGlobalKeys == nil {
+		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
+	}
+	st.seenGlobalKeys[gk] = id
+	if st.emittedGlobalKeys != nil {
+		st.emittedGlobalKeys[gk] = struct{}{}
+	}
+}
+
+func (st *phase1State) recordGlobalKeyTombstone(gk GlobalKey) {
+	if !gk.Valid() {
+		return
+	}
+	if st.seenGlobalKeys == nil {
+		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
+	}
+	st.seenGlobalKeys[gk] = NodeID(0)
+	st.emittedTombstones = append(st.emittedTombstones, gk)
+}
+
+func (st *phase1State) removeSeenGlobalKeyIfMatch(gk GlobalKey, id NodeID) {
+	if !gk.Valid() || !id.Valid() || st.seenGlobalKeys == nil {
+		return
+	}
+	if st.seenGlobalKeys[gk] != id {
+		return
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
+	}
+	delete(st.seenGlobalKeys, gk)
+}
+
 func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) {
 	if s == nil {
 		return
 	}
 	checkOwnerMatch(s.ownerApp, st.tree.app, "OverflowRow")
-	if prevID, dup := st.seenOverflowStates[s]; dup && prevID != id {
-		panic(errDuplicateOverflowState)
+	if prevID, dup := st.seenOverflowStates[s]; dup {
+		if prevID != id {
+			panic(errDuplicateOverflowState)
+		}
+	} else if st.vsIncAudit != nil {
+		st.vsIncAudit.checkPreFrameOverflowState(s, id)
 	}
 	if st.tree.overflowStateOwnerConflict(s) {
 		panic(errDuplicateOverflowState)
@@ -106,12 +169,29 @@ func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
 	st.seenOverflowStates[s] = id
 }
 
+func (st *phase1State) removeSeenOverflowStateIfMatch(s *OverflowState, id NodeID) {
+	if s == nil || !id.Valid() || st.seenOverflowStates == nil {
+		return
+	}
+	if st.seenOverflowStates[s] != id {
+		return
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, s)
+	}
+	delete(st.seenOverflowStates, s)
+}
+
 func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
 	if r == nil {
 		return
 	}
-	if prevID, dup := st.seenRefs[r]; dup && prevID != id {
-		panic(errDuplicateRef)
+	if prevID, dup := st.seenRefs[r]; dup {
+		if prevID != id {
+			panic(errDuplicateRef)
+		}
+	} else if st.vsIncAudit != nil {
+		st.vsIncAudit.checkPreFrameRef(r, id)
 	}
 	if st.tree.refOwnerConflict(r) {
 		panic(errDuplicateRef)
@@ -132,12 +212,30 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 	st.seenRefs[r] = id
 }
 
+func (st *phase1State) removeSeenRefIfMatch(r *Ref, id NodeID) {
+	if r == nil || !id.Valid() || st.seenRefs == nil {
+		return
+	}
+	if st.seenRefs[r] != id {
+		return
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordRefBeforeWrite(st.seenRefs, r)
+		st.gkUndo.undoDeleteOvPendingRefIfMatch(r, id)
+	}
+	delete(st.seenRefs, r)
+}
+
 func (st *phase1State) checkTextStateAvailable(s *TextFieldState, id NodeID) {
 	if s == nil {
 		return
 	}
-	if prevID, dup := st.seenTextStates[s]; dup && prevID != id {
-		panic(errDupTextFieldState)
+	if prevID, dup := st.seenTextStates[s]; dup {
+		if prevID != id {
+			panic(errDupTextFieldState)
+		}
+	} else if st.vsIncAudit != nil {
+		st.vsIncAudit.checkPreFrameTextState(s, id)
 	}
 	if st.tree.textFieldStateOwnerConflict(s) {
 		panic(errDupTextFieldState)
@@ -157,13 +255,22 @@ func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
 	st.seenTextStates[s] = id
 }
 
+func (st *phase1State) removeSeenTextStateIfMatch(s *TextFieldState, id NodeID) {
+	if s == nil || !id.Valid() || st.seenTextStates == nil {
+		return
+	}
+	if st.seenTextStates[s] != id {
+		return
+	}
+	if st.gkUndo != nil {
+		st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
+	}
+	delete(st.seenTextStates, s)
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
 	gk := n.globalKey()
-	if gk.Valid() {
-		if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-	}
+	st.checkGlobalKeyAvailable(gk, n.id)
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
 	os := nodeOverflowState(n)
@@ -172,12 +279,7 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	st.checkTextStateAvailable(ts, n.id)
 	ctrl := nodeScrollController(n)
 	st.checkScrollControllerAvailable(ctrl, n.id)
-	if gk.Valid() {
-		st.seenGlobalKeys[gk] = n.id
-		if st.emittedGlobalKeys != nil {
-			st.emittedGlobalKeys[gk] = struct{}{}
-		}
-	}
+	st.recordSeenGlobalKey(gk, n.id)
 	st.recordSeenRef(ref, n.id)
 	st.recordSeenOverflowState(os, n.id)
 	st.recordSeenTextState(ts, n.id)
@@ -1061,11 +1163,6 @@ func (t *treeStore) matchCandidate(
 		}
 		sgk := scopedGlobalKey{hostID: enclosingDeferredReconcileHostID(rc.parent), key: rc.meta.globalKey}
 		if id, ok := t.globalKeys[sgk]; ok {
-			if st.gkExcludeIDs != nil {
-				if _, excluded := st.gkExcludeIDs[id]; !excluded {
-					panic(errDuplicateGlobalKey)
-				}
-			}
 			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
@@ -1266,11 +1363,7 @@ func (t *treeStore) applyNodeCommon(
 	migrated bool,
 ) {
 	// Pre-check GlobalKey and Ref conflicts before mutating any node or table state.
-	if rc.meta.globalKey.Valid() {
-		if prevID, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup && prevID != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-	}
+	st.checkGlobalKeyAvailable(rc.meta.globalKey, n.id)
 	st.checkRefAvailable(ref, n.id)
 
 	oldGK := n.globalKey()
@@ -1283,12 +1376,10 @@ func (t *treeStore) applyNodeCommon(
 			}
 			delete(t.globalKeys, oldSGK)
 		}
+		st.removeSeenGlobalKeyIfMatch(oldGK, n.id)
 	}
 	if rc.meta.globalKey.Valid() {
-		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		if st.emittedGlobalKeys != nil {
-			st.emittedGlobalKeys[rc.meta.globalKey] = struct{}{}
-		}
+		st.recordSeenGlobalKey(rc.meta.globalKey, n.id)
 		newSGK := scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}
 		if st.gkUndo != nil {
 			st.gkUndo.recordGlobalKeyBeforeWrite(t, newSGK)
@@ -1372,6 +1463,9 @@ func (t *treeStore) applyNodeCommon(
 		t.ids.dirty = true
 	}
 	if c.ref != ref {
+		if c.ref != nil {
+			st.removeSeenRefIfMatch(c.ref, n.id)
+		}
 		c.ref = ref
 		t.sem.dirty = true
 	}
@@ -1724,7 +1818,7 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	}
 	if cfg.isEmpty() {
 		if sc := node.scrollCold(); sc != nil {
-			sc.controller = nil
+			st.setNodeScrollController(sc, node.id, nil)
 			sc.onScroll = nil
 			sc.stickToBottom = false
 			sc.chain = ScrollChainPropagate
@@ -1733,7 +1827,7 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	}
 	st.checkScrollControllerAvailable(cfg.controller, node.id)
 	sc := node.ensureScrollCold()
-	sc.controller = cfg.controller
+	st.setNodeScrollController(sc, node.id, cfg.controller)
 	sc.onScroll = cfg.onScroll
 	sc.stickToBottom = cfg.stickToBottom
 	if cfg.hasScrollChain {
@@ -1741,7 +1835,6 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	} else {
 		sc.chain = ScrollChainPropagate
 	}
-	st.recordSeenScrollController(cfg.controller, node.id)
 }
 
 func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement, rc reconcileContext) *RenderNode {
@@ -1764,13 +1857,12 @@ func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement
 	visChanged := normalizeScrollbarVisibility(sc.scrollbarX) != normNewX ||
 		normalizeScrollbarVisibility(sc.scrollbarY) != normNewY
 	sc.axis = elem.spec.Axis
-	sc.controller = elem.spec.Controller
+	st.setNodeScrollController(sc, node.id, elem.spec.Controller)
 	sc.chain = elem.spec.Chain
 	sc.scrollbarX = normNewX
 	sc.scrollbarY = normNewY
 	sc.stickToBottom = elem.spec.StickToBottom
 	sc.onScroll = elem.spec.OnScroll
-	st.recordSeenScrollController(elem.spec.Controller, node.id)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if axisChanged {
@@ -1807,13 +1899,12 @@ func (t *treeStore) reconcileVirtualScroll(st *phase1State, elem *VirtualScrollE
 	visChanged := normalizeScrollbarVisibility(sc.scrollbarX) != normNewX ||
 		normalizeScrollbarVisibility(sc.scrollbarY) != normNewY
 	sc.axis = normAxis
-	sc.controller = elem.spec.Controller
+	st.setNodeScrollController(sc, node.id, elem.spec.Controller)
 	sc.chain = elem.spec.Chain
 	sc.scrollbarX = normNewX
 	sc.scrollbarY = normNewY
 	sc.stickToBottom = elem.spec.StickToBottom
 	sc.onScroll = elem.spec.OnScroll
-	st.recordSeenScrollController(elem.spec.Controller, node.id)
 
 	vc.itemCount = elem.spec.ItemCount
 	vc.itemExtent = elem.spec.ItemExtent
@@ -1860,17 +1951,16 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 func (t *treeStore) syncEditableScrollConfig(st *phase1State, node *RenderNode, spec EditableTextSpec) {
 	if spec.ScrollController == nil && spec.OnScroll == nil && spec.ScrollChain == ScrollChainPropagate {
 		if sc := node.scrollCold(); sc != nil {
-			sc.controller = nil
+			st.setNodeScrollController(sc, node.id, nil)
 			sc.onScroll = nil
 			sc.chain = ScrollChainPropagate
 		}
 		return
 	}
 	sc := node.ensureScrollCold()
-	sc.controller = spec.ScrollController
+	st.setNodeScrollController(sc, node.id, spec.ScrollController)
 	sc.onScroll = spec.OnScroll
 	sc.chain = spec.ScrollChain
-	st.recordSeenScrollController(spec.ScrollController, node.id)
 }
 
 func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextElement, rc reconcileContext) *RenderNode {
@@ -1883,9 +1973,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	}
 	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
 	if node == nil {
-		if _, dup := st.seenTextStates[elem.spec.State]; dup {
-			panic(errDupTextFieldState)
-		}
+		st.checkTextStateAvailable(elem.spec.State, 0)
 		node = st.allocNode(kindEditableText)
 	}
 	st.checkTextStateAvailable(elem.spec.State, node.id)
@@ -1905,6 +1993,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
 		ec.spec = elem.spec
 		if stateSwapped {
+			st.removeSeenTextStateIfMatch(ec.state, node.id)
 			ec.state = elem.spec.State
 			// Symmetrically reset committedScrollX, preferredX, and vertical scroll offset on both main and Oracle trees.
 			ec.committedScrollX = 0
@@ -2505,33 +2594,19 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 func rollbackBoundaryClaimedNode(st *phase1State, u *RenderNode) {
 	delete(st.activeNodes, u.id)
 	if gk := u.globalKey(); gk.Valid() {
-		st.seenGlobalKeys[gk] = NodeID(0)
+		st.recordGlobalKeyTombstone(gk)
 	}
-	if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
-		if st.gkUndo != nil {
-			st.gkUndo.recordRefBeforeWrite(st.seenRefs, u.cold.ref)
-			st.gkUndo.undoDeleteOvPendingRefIfMatch(u.cold.ref, u.id)
-		}
-		delete(st.seenRefs, u.cold.ref)
+	if u.cold != nil && u.cold.ref != nil {
+		st.removeSeenRefIfMatch(u.cold.ref, u.id)
 	}
-	if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
-		if st.gkUndo != nil {
-			st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, os)
-		}
-		delete(st.seenOverflowStates, os)
+	if os := nodeOverflowState(u); os != nil {
+		st.removeSeenOverflowStateIfMatch(os, u.id)
 	}
-	if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
-		if st.gkUndo != nil {
-			st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
-		}
-		delete(st.seenTextStates, s)
+	if s := nodeTextFieldState(u); s != nil {
+		st.removeSeenTextStateIfMatch(s, u.id)
 	}
-	if ctrl := nodeScrollController(u); ctrl != nil && st.seenScrollControllers[ctrl] == u.id {
-		if st.gkUndo != nil {
-			st.gkUndo.recordScrollCtrlBeforeWrite(st.seenScrollControllers, ctrl)
-			st.gkUndo.undoDeleteOvPendingScrollCtrlIfMatch(ctrl, u.id)
-		}
-		delete(st.seenScrollControllers, ctrl)
+	if ctrl := nodeScrollController(u); ctrl != nil {
+		st.removeSeenScrollControllerIfMatch(ctrl, u.id)
 	}
 	st.queueSubtreeDetach(u)
 }

@@ -62,6 +62,7 @@ func alignTracks(
 
 type gridItemLayout struct {
 	box                  nodeLayout
+	physBorder           Rect[int32]
 	margin               Rect[optF32]
 	horizontal, vertical AlignItems
 	baseline             float32
@@ -69,10 +70,10 @@ type gridItemLayout struct {
 
 // gridConstraints resolves the same area for track contributions, baseline
 // queries and final placement. Only the latter two need the box details.
-func (it *gridItem) gridConstraints(area Size[optF32], details *gridItemLayout) (known, minSize, maxSize, available Size[optF32]) {
+func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *gridItemLayout) (known, minSize, maxSize, available Size[optF32]) {
 	aspectRatio := it.aspectRatio
 	padding := resolveRectOrZero(it.padding, area.Width)
-	border := resolveRectOrZero(it.border, area.Width)
+	border, physBorder := resolveBorder(it.border, area.Width, scale)
 	paddingBorderSize := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if it.boxSizing == ContentBox {
@@ -134,6 +135,7 @@ func (it *gridItem) gridConstraints(area Size[optF32], details *gridItemLayout) 
 	known = sizeMaybeClamp(maybeApplyAspectRatio(Size[optF32]{Width: w, Height: h}, aspectRatio), minSize, maxSize)
 	if details != nil {
 		details.box.padding, details.box.border = padding, border
+		details.physBorder = physBorder
 		details.margin = margin
 		details.horizontal, details.vertical = horizAlign, vertAlign
 	}
@@ -141,7 +143,7 @@ func (it *gridItem) gridConstraints(area Size[optF32], details *gridItemLayout) 
 }
 
 func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF32], result *gridItemLayout) {
-	clamped, minSize, maxSize, available := it.gridConstraints(area, result)
+	clamped, minSize, maxSize, available := it.gridConstraints(area, t.activeRoundingScale, result)
 	avail := Size[AvailableSpace]{
 		Width:  optIntoAvailableMinContent(available.Width),
 		Height: optIntoAvailableMinContent(available.Height),
@@ -177,6 +179,9 @@ func (t *Tree) alignAndPositionItem(
 	}
 	var result gridItemLayout
 	t.layoutGridItem(mode, it, optSize(containingBlockSize), &result)
+	if mode == runModePerformLayout {
+		it.physBorder = result.physBorder
+	}
 	box, margin := result.box, result.margin
 	horizAlign := result.horizontal.resolveSelfRelative(itemDirection, direction, true)
 	vertAlign := result.vertical.resolveSelfRelative(itemDirection, direction, false)
@@ -230,6 +235,7 @@ func (t *Tree) placeGridItem(it *gridItem, box nodeLayout, c *gridContainerConst
 		end:   style.Inset.Bottom.resolveToOption(height),
 	}, DirectionLTR)
 	t.setUnroundedLayout(it.node, box)
+	t.setPhysBorder(it.node, it.physBorder)
 	loc := Point[float32]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
 	if c.direction.isRTL() {
 		loc.X = containerWidth - (box.location.X + box.size.Width) - c.border.Right

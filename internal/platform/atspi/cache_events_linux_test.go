@@ -436,23 +436,121 @@ func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
 		t.Fatalf("reparent missing signals: remX=%v remDeadP=%v addY=%v parentM=%v parentG=%v", sawRemX, sawRemDeadP, sawAddY, sawParentM, sawParentG)
 	}
 
-	// Case 3: Password TextChanged never leaks plaintext or delete count (always single bullet, detail2=1).
+	// Case 3: Password TextChanged never leaks plaintext or delete count (always single bullet, detail2=1),
+	// detects same-length docHash replacement, and derives detail1 edit offset from selection metadata.
 	pwPath := formatNodePath(3, 9)
+	h1 := keyedDocHash("ab")
+	h2 := keyedDocHash("cd")
 	var pwSigs []busSignal
+	// Append without selection metadata -> falls back to old tail offset (2).
 	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 2}, &pubText{secure: true, runeCount: 5})
+	// Delete without selection metadata -> falls back to new tail offset (1).
 	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 5}, &pubText{secure: true, runeCount: 1})
+	// Plaintext to secure -> masked delete (detail2=1, bullet).
 	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: false, text: "hunter2", runeCount: 7}, &pubText{secure: true, runeCount: 3})
-	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 3}, &pubText{secure: true, runeCount: 3})
-	if len(pwSigs) != 3 {
-		t.Fatalf("password signals = %d, want 3 (same-length suppressed)", len(pwSigs))
+	// Identical length and identical docHash -> suppressed.
+	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h1}, &pubText{secure: true, runeCount: 3, hasDocHash: true, docHash: h1})
+	// Same-length replacement (different docHash) with selection [0, 2] -> masked delete+insert at 0.
+	emitTextChangedForNode(&pwSigs, pwPath,
+		&pubText{secure: true, runeCount: 2, hasDocHash: true, docHash: h1, hasSelection: true, anchorRune: 0, caretRune: 2},
+		&pubText{secure: true, runeCount: 2, hasDocHash: true, docHash: h2, hasSelection: true, anchorRune: 2, caretRune: 2})
+	// Middle insert at offset 1 ("ab" -> "aXb").
+	emitTextChangedForNode(&pwSigs, pwPath,
+		&pubText{secure: true, runeCount: 2, hasSelection: true, anchorRune: 1, caretRune: 1},
+		&pubText{secure: true, runeCount: 3, hasSelection: true, anchorRune: 2, caretRune: 2})
+	// Middle insert inferred only from newT caret when oldT lacks selection metadata.
+	emitTextChangedForNode(&pwSigs, pwPath,
+		&pubText{secure: true, runeCount: 2},
+		&pubText{secure: true, runeCount: 3, hasSelection: true, anchorRune: 2, caretRune: 2})
+	// Middle delete at offset 1 ("aXb" -> "ab").
+	emitTextChangedForNode(&pwSigs, pwPath,
+		&pubText{secure: true, runeCount: 3, hasSelection: true, anchorRune: 2, caretRune: 2},
+		&pubText{secure: true, runeCount: 2, hasSelection: true, anchorRune: 1, caretRune: 1})
+	// Middle delete inferred from oldT when newT lacks selection metadata.
+	emitTextChangedForNode(&pwSigs, pwPath,
+		&pubText{secure: true, runeCount: 3, hasSelection: true, anchorRune: 1, caretRune: 1},
+		&pubText{secure: true, runeCount: 2})
+	if len(pwSigs) != 9 {
+		t.Fatalf("password signals = %d, want 9: %+v", len(pwSigs), pwSigs)
 	}
 	for _, s := range pwSigs {
 		if s.detail2 != 1 || s.anyData.Value() != passwordBullet {
 			t.Fatalf("password leak detected: %+v", s)
 		}
 	}
-	if pwSigs[0].detail != "insert" || pwSigs[1].detail != "delete" || pwSigs[2].detail != "delete" {
-		t.Fatalf("password event details = %q, %q, %q", pwSigs[0].detail, pwSigs[1].detail, pwSigs[2].detail)
+	wantPW := []struct {
+		detail  string
+		detail1 int32
+	}{
+		{"insert", 2},
+		{"delete", 1},
+		{"delete", 3},
+		{"delete", 0},
+		{"insert", 0},
+		{"insert", 1},
+		{"insert", 1},
+		{"delete", 1},
+		{"delete", 1},
+	}
+	for i, w := range wantPW {
+		if pwSigs[i].detail != w.detail || pwSigs[i].detail1 != w.detail1 {
+			t.Fatalf("pwSigs[%d] = (%q, %d), want (%q, %d)", i, pwSigs[i].detail, pwSigs[i].detail1, w.detail, w.detail1)
+		}
+	}
+
+	// Case 3b: Multi-window removal emits ChildrenChanged:remove in descending index order [2, 1, 0] / [1, 0].
+	mwPrev := &busSnapshot{
+		connGen:    1,
+		rootEpochs: []uint64{10, 20, 30},
+		windows: map[uint64]*winSnapshot{
+			10: {winEpoch: 10, rootID: 1, nodes: map[uint64]*pubNode{1: {id: 1, role: RoleFrame}}},
+			20: {winEpoch: 20, rootID: 2, nodes: map[uint64]*pubNode{2: {id: 2, role: RoleFrame}}},
+			30: {winEpoch: 30, rootID: 3, nodes: map[uint64]*pubNode{3: {id: 3, role: RoleFrame}}},
+		},
+	}
+	mwCur3 := diffBusSnapshots(busName, mwPrev, &busSnapshot{connGen: 1})
+	var remIdx3 []int32
+	for _, s := range mwCur3 {
+		if s.path == appRootPath && s.member == "ChildrenChanged" && s.detail == "remove" {
+			remIdx3 = append(remIdx3, s.detail1)
+		}
+	}
+	if !reflect.DeepEqual(remIdx3, []int32{2, 1, 0}) {
+		t.Fatalf("3-window removal indices = %v, want [2 1 0]", remIdx3)
+	}
+	mwTwoPrev := &busSnapshot{
+		connGen:    1,
+		rootEpochs: []uint64{10, 20},
+		windows: map[uint64]*winSnapshot{
+			10: {winEpoch: 10, rootID: 1, nodes: map[uint64]*pubNode{1: {id: 1, role: RoleFrame}}},
+			20: {winEpoch: 20, rootID: 2, nodes: map[uint64]*pubNode{2: {id: 2, role: RoleFrame}}},
+		},
+	}
+	var remIdx2 []int32
+	for _, s := range diffBusSnapshots(busName, mwTwoPrev, &busSnapshot{connGen: 1}) {
+		if s.path == appRootPath && s.member == "ChildrenChanged" && s.detail == "remove" {
+			remIdx2 = append(remIdx2, s.detail1)
+		}
+	}
+	if !reflect.DeepEqual(remIdx2, []int32{1, 0}) {
+		t.Fatalf("2-window removal indices = %v, want [1 0]", remIdx2)
+	}
+
+	// Case 3c: Wrapped table pubTable.selectedRows changes (including same row index with different nodeID).
+	tbPrev := &pubNode{
+		id: 1, role: RoleTable,
+		table: &pubTable{selectedRows: []int32{0}, rowsByIdx: map[int32]pubTableRow{0: {nodeID: 100}}},
+	}
+	tbSameIdxNewRow := &pubNode{
+		id: 1, role: RoleTable,
+		table: &pubTable{selectedRows: []int32{0}, rowsByIdx: map[int32]pubTableRow{0: {nodeID: 200}}},
+	}
+	tbDiffLen := &pubNode{
+		id: 1, role: RoleTable,
+		table: &pubTable{selectedRows: []int32{0, 1}, rowsByIdx: map[int32]pubTableRow{0: {nodeID: 100}, 1: {nodeID: 101}}},
+	}
+	if !selectionChanged(tbPrev, tbSameIdxNewRow) || !selectionChanged(tbPrev, tbDiffLen) || selectionChanged(tbPrev, tbPrev) {
+		t.Fatalf("tableSelectionChanged mismatch")
 	}
 
 	// Case 4: Refresh-only leaf clone (ancestor pointer unchanged) still emits TextChanged.
@@ -576,23 +674,17 @@ func TestRealRegistrydCacheEventsAndAnnouncementE2E(t *testing.T) {
 	})
 	w.Update()
 
+	// Verify real libatspi EventListener decodes live PropertyChange and Announcement
+	// signals emitted across at-spi2-registryd (not only raw godbus signals).
 	var mu sync.Mutex
 	var events []string
-	probe := dialPrivateBus(t, addr)
-	if err := probe.AddMatchSignal(dbus.WithMatchInterface(eventObjectIface), dbus.WithMatchMember("Announcement")); err != nil {
-		t.Fatal(err)
-	}
-	annCh := make(chan *dbus.Signal, 16)
-	probe.Signal(annCh)
-	defer probe.RemoveSignal(annCh)
-
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	const script = `
 import json, os, sys
 import gi
 gi.require_version("Atspi", "2.0")
-from gi.repository import Atspi
+from gi.repository import Atspi, GLib
 
 os.environ["AT_SPI_BUS_ADDRESS"] = sys.argv[1]
 Atspi.init()
@@ -609,7 +701,22 @@ win = app.get_child_at_index(0)
 assert win.get_name() == "CacheE2E"
 lbl = win.get_child_at_index(0)
 assert lbl.get_name() == "Init"
-print(json.dumps({"ok": True, "app": app.get_name(), "win": win.get_name(), "lbl": lbl.get_name()}))
+
+loop = GLib.MainLoop()
+received = []
+def on_ev(ev):
+    received.append((ev.type, ev.detail1, str(ev.any_data)))
+    if len(received) >= 2:
+        loop.quit()
+
+listener = Atspi.EventListener.new(on_ev)
+listener.register("object:property-change:accessible-name")
+listener.register("object:announcement")
+GLib.timeout_add(5000, lambda: (loop.quit(), False)[1])
+# Signal Go test that libatspi EventListener is registered.
+print("READY", flush=True)
+loop.run()
+print(json.dumps({"ok": True, "events": received}), flush=True)
 `
 	cmd := exec.CommandContext(ctx, py, "-c", script, addr)
 	cmd.Env = []string{
@@ -618,43 +725,88 @@ print(json.dumps({"ok": True, "app": app.get_name(), "win": win.get_name(), "lbl
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"HOME=" + t.TempDir(),
 	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, runErr := cmd.Output()
-	if runErr != nil {
-		t.Fatalf("python Cache E2E failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
 	}
-	var res struct {
-		OK bool `json:"ok"`
-	}
-	if err := json.Unmarshal(out, &res); err != nil || !res.OK {
-		t.Fatalf("unexpected python output: %q err=%v", string(out), err)
-	}
-
-	// Emit a live Announcement on the real registryd bus and confirm wire payload.
-	w.Announce("Saved!", true)
-	waitUntil(t, "Announcement received", func() bool {
+	readyCh := make(chan bool, 1)
+	var rest bytes.Buffer
+	go func() {
+		buf := make([]byte, 4096)
+		seenReady := false
 		for {
-			select {
-			case s := <-annCh:
-				if s.Name == eventObjectIface+".Announcement" && len(s.Body) == 5 {
-					pol, ok1 := s.Body[1].(int32)
-					v, ok2 := s.Body[3].(dbus.Variant)
-					if ok1 && ok2 && pol == int32(LiveAssertive) && v.Value() == "Saved!" {
-						mu.Lock()
-						events = append(events, "assertive:Saved!")
-						mu.Unlock()
-						return true
-					}
+			n, rerr := stdout.Read(buf)
+			if n > 0 {
+				rest.Write(buf[:n])
+				if !seenReady && strings.Contains(rest.String(), "READY\n") {
+					seenReady = true
+					readyCh <- true
 				}
-			default:
-				return false
+			}
+			if rerr != nil {
+				if !seenReady {
+					readyCh <- false
+				}
+				return
 			}
 		}
+	}()
+	if !<-readyCh {
+		_ = cmd.Wait()
+		t.Fatalf("python listener failed before READY:\nstdout:\n%s\nstderr:\n%s", rest.String(), stderr.String())
+	}
+	// Trigger PropertyChange:accessible-name and direct Announcement.
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "CacheE2E", W: 200, H: 120, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "Updated", X: 5, Y: 5, W: 80, H: 20, Checked: -1},
+		},
 	})
+	w.Update()
+	w.Announce("Saved!", true)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("python Cache E2E failed: %v\nstdout:\n%s\nstderr:\n%s", err, rest.String(), stderr.String())
+	}
+	lines := strings.Split(strings.TrimSpace(rest.String()), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("unexpected python output: %q", rest.String())
+	}
+	var res struct {
+		OK     bool    `json:"ok"`
+		Events [][]any `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &res); err != nil || !res.OK {
+		t.Fatalf("unexpected python JSON: %q err=%v", lines[len(lines)-1], err)
+	}
+	sawName, sawAnn := false, false
+	for _, ev := range res.Events {
+		if len(ev) != 3 {
+			continue
+		}
+		typ, _ := ev[0].(string)
+		d1, _ := ev[1].(float64)
+		val, _ := ev[2].(string)
+		if typ == "object:property-change:accessible-name" && val == "Updated" {
+			sawName = true
+		}
+		if typ == "object:announcement" && int32(d1) == int32(LiveAssertive) && val == "Saved!" {
+			sawAnn = true
+		}
+		mu.Lock()
+		events = append(events, typ+":"+val)
+		mu.Unlock()
+	}
+	if !sawName || !sawAnn {
+		t.Fatalf("libatspi EventListener missing events (name=%v ann=%v): %v", sawName, sawAnn, res.Events)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(events) != 1 {
+	if len(events) < 2 {
 		t.Fatalf("events = %v", events)
 	}
 }

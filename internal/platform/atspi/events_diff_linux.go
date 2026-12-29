@@ -16,11 +16,13 @@ const (
 	sigCacheAdd
 	sigCacheRemove
 	sigEvent
+	sigAnnouncement
 	sigSnapshotBarrier
 )
 
 type busSignal struct {
 	kind      signalKind
+	winID     uint64
 	path      dbus.ObjectPath
 	iface     string
 	member    string
@@ -112,12 +114,15 @@ func makeWindowEvent(path dbus.ObjectPath, member string) busSignal {
 	}
 }
 
-func makeAnnouncementSignal(path dbus.ObjectPath, message string, assertive bool) busSignal {
+func makeAnnouncementSignal(winID uint64, path dbus.ObjectPath, message string, assertive bool) busSignal {
 	politeness := int32(LivePolite)
 	if assertive {
 		politeness = int32(LiveAssertive)
 	}
-	return makeObjectEvent(path, "Announcement", "", politeness, 0, dbus.MakeVariant(message))
+	sig := makeObjectEvent(path, "Announcement", "", politeness, 0, dbus.MakeVariant(message))
+	sig.kind = sigAnnouncement
+	sig.winID = winID
+	return sig
 }
 
 func makeCacheAddSignal(item cacheItem) busSignal {
@@ -275,7 +280,7 @@ func emitWindowRemovals(out *[]busSignal, busName string, prev, cur *busSnapshot
 	if prev == nil {
 		return
 	}
-	for idx, ep := range prev.rootEpochs {
+	for idx, ep := range slices.Backward(prev.rootEpochs) {
 		pws := publishedWin(prev, ep)
 		if pws == nil {
 			continue
@@ -318,7 +323,7 @@ func emitExistingNodeRemovals(out *[]busSignal, busName string, prev, cur *busSn
 		// child list detached, removed, or reordered a child.
 		for _, pNode := range postOrder {
 			cNode := cws.nodes[pNode.id]
-			if cNode == nil || pNode == cNode {
+			if cNode == nil || pNode == cNode || slices.Equal(pNode.children, cNode.children) {
 				continue
 			}
 			reordered := hasReorderedCommonChildren(pNode, cNode, pNode.id, cws)
@@ -461,7 +466,7 @@ func emitAddedAndReattachedChildren(out *[]busSignal, busName string, pws, cws *
 		return
 	}
 	pNode := pws.nodes[nodeID]
-	if pNode != nil && pNode != cNode {
+	if pNode != nil && pNode != cNode && !slices.Equal(pNode.children, cNode.children) {
 		reordered := hasReorderedCommonChildren(pNode, cNode, nodeID, cws)
 		for i, cid := range cNode.children {
 			cChild := cws.nodes[cid]
@@ -577,6 +582,13 @@ func emitActiveDescendantAndSelectionChanges(out *[]busSignal, busName string, p
 }
 
 func selectionChanged(prev, cur *pubNode) bool {
+	if directSelectionChanged(prev, cur) {
+		return true
+	}
+	return tableSelectionChanged(prev.table, cur.table)
+}
+
+func directSelectionChanged(prev, cur *pubNode) bool {
 	if prev.selection == cur.selection {
 		if prev.selection == nil || slices.Equal(prev.children, cur.children) {
 			return false
@@ -611,6 +623,117 @@ func selectionChanged(prev, cur *pubNode) bool {
 	return false
 }
 
+func tableSelectionChanged(pt, ct *pubTable) bool {
+	if pt == ct {
+		return false
+	}
+	var pRows, cRows []int32
+	if pt != nil {
+		pRows = pt.selectedRows
+	}
+	if ct != nil {
+		cRows = ct.selectedRows
+	}
+	if len(pRows) != len(cRows) {
+		return true
+	}
+	for i := range pRows {
+		if pRows[i] != cRows[i] {
+			return true
+		}
+		var pID, cID uint64
+		if pt != nil {
+			pID = pt.rowsByIdx[pRows[i]].nodeID
+		}
+		if ct != nil {
+			cID = ct.rowsByIdx[cRows[i]].nodeID
+		}
+		if pID != cID {
+			return true
+		}
+	}
+	return false
+}
+
+func passwordTextChanged(oldT, newT *pubText) bool {
+	if oldT.runeCount != newT.runeCount {
+		return true
+	}
+	if oldT.hasDocHash && newT.hasDocHash && oldT.docHash != newT.docHash {
+		return true
+	}
+	return false
+}
+
+func textContentDiffers(oldT, newT *pubText) bool {
+	if oldT == newT || (oldT == nil && newT == nil) {
+		return false
+	}
+	if oldT == nil {
+		oldT = &pubText{}
+	}
+	if newT == nil {
+		newT = &pubText{}
+	}
+	if oldT.secure || newT.secure {
+		return passwordTextChanged(oldT, newT)
+	}
+	return oldT.text != newT.text
+}
+
+func windowHasTextChange(prevWS, curWS *winSnapshot) bool {
+	if prevWS == nil || curWS == nil || prevWS == curWS || prevWS.rootID == 0 || curWS.rootID == 0 || prevWS.rootID != curWS.rootID {
+		return false
+	}
+	for _, id := range curWS.sortedIDs {
+		cNode := curWS.nodes[id]
+		if cNode == nil || !cNode.ifaces.has(ifaceText) {
+			continue
+		}
+		pNode := prevWS.nodes[id]
+		if pNode != nil && pNode != cNode && textContentDiffers(pNode.text, cNode.text) {
+			return true
+		}
+	}
+	return false
+}
+
+func clampRuneOffset(off, limit int) int32 {
+	if off < 0 {
+		return 0
+	}
+	if off > limit {
+		return int32(limit)
+	}
+	return int32(off)
+}
+
+func passwordEditOffset(oldT, newT *pubText, kind string) int32 {
+	if kind == "delete" {
+		if newT.hasSelection {
+			return clampRuneOffset(min(newT.anchorRune, newT.caretRune), newT.runeCount)
+		}
+		if oldT.hasSelection {
+			return clampRuneOffset(min(oldT.anchorRune, oldT.caretRune), newT.runeCount)
+		}
+		return int32(newT.runeCount)
+	}
+	if oldT.hasSelection {
+		return clampRuneOffset(min(oldT.anchorRune, oldT.caretRune), oldT.runeCount)
+	}
+	if newT.hasSelection {
+		delta := newT.runeCount - oldT.runeCount
+		if delta > 0 && newT.caretRune >= delta {
+			return clampRuneOffset(newT.caretRune-delta, oldT.runeCount)
+		}
+		return clampRuneOffset(min(newT.anchorRune, newT.caretRune), oldT.runeCount)
+	}
+	if kind == "replace" {
+		return int32(newT.runeCount)
+	}
+	return int32(oldT.runeCount)
+}
+
 func emitTextChanges(out *[]busSignal, pairs []nodeDiffPair) {
 	for _, p := range pairs {
 		oldT, newT := p.prev.text, p.cur.text
@@ -632,14 +755,25 @@ func emitTextChangedForNode(out *[]busSignal, path dbus.ObjectPath, oldT, newT *
 	// Never disclose plaintext length deltas or characters for password fields:
 	// always emit a single bullet payload with detail2=1.
 	if oldT.secure || newT.secure {
-		if oldT.runeCount == newT.runeCount {
+		if !passwordTextChanged(oldT, newT) {
 			return
 		}
 		if newT.runeCount < oldT.runeCount {
-			*out = append(*out, makeObjectEvent(path, "TextChanged", "delete", int32(newT.runeCount), 1, bulletEventVar))
+			pos := passwordEditOffset(oldT, newT, "delete")
+			*out = append(*out, makeObjectEvent(path, "TextChanged", "delete", pos, 1, bulletEventVar))
 			return
 		}
-		*out = append(*out, makeObjectEvent(path, "TextChanged", "insert", int32(oldT.runeCount), 1, bulletEventVar))
+		if newT.runeCount > oldT.runeCount {
+			pos := passwordEditOffset(oldT, newT, "insert")
+			*out = append(*out, makeObjectEvent(path, "TextChanged", "insert", pos, 1, bulletEventVar))
+			return
+		}
+		// Same-length replacement detected via docHash: emit masked delete+insert.
+		pos := passwordEditOffset(oldT, newT, "replace")
+		*out = append(*out,
+			makeObjectEvent(path, "TextChanged", "delete", pos, 1, bulletEventVar),
+			makeObjectEvent(path, "TextChanged", "insert", pos, 1, bulletEventVar),
+		)
 		return
 	}
 	if oldT.text == newT.text {

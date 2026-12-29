@@ -39,7 +39,7 @@ func buildFallbackStatusNode(slotID, rootID uint64, indexInParent int32, message
 		role:          RoleStatusBar,
 		rawRole:       "status",
 		name:          message,
-		states:        StateBitmask(StateVisible, StateEnabled, StateSensitive),
+		states:        StateBitmask(StateVisible, StateShowing, StateEnabled, StateSensitive),
 		attrs: []attrKV{
 			{key: "xml-roles", value: "status"},
 			{key: "live", value: liveMode},
@@ -53,6 +53,22 @@ func buildFallbackStatusNode(slotID, rootID uint64, indexInParent int32, message
 func (a *WindowAdapter) resetAnnouncements() {
 	a.announceQueue = nil
 	a.fallbackAnnounce.reset()
+	if a.mgr != nil {
+		a.mgr.cancelWindowAnnouncements(a.winID)
+	}
+}
+
+func (a *WindowAdapter) enqueueAnnounceItem(item announceItem) {
+	limit := defaultOrderedEventCap
+	if a.mgr != nil && a.mgr.orderedCap > 0 {
+		limit = a.mgr.orderedCap
+	}
+	if len(a.announceQueue) >= limit {
+		copy(a.announceQueue, a.announceQueue[1:])
+		a.announceQueue[len(a.announceQueue)-1] = item
+		return
+	}
+	a.announceQueue = append(a.announceQueue, item)
 }
 
 // Announce enqueues a live announcement. When Registry reports an
@@ -60,46 +76,42 @@ func (a *WindowAdapter) resetAnnouncements() {
 // otherwise it falls back to a high-bit hidden Status slot with two-frame
 // clear-then-announce semantics for identical consecutive messages.
 func (a *WindowAdapter) Announce(message string, assertive bool) {
-	if a == nil || a.closed || !a.active || message == "" {
+	if a == nil || a.closed || !a.active || a.root == nil || message == "" {
 		return
 	}
 	clean := sanitizeText(message)
 	if clean == "" {
 		return
 	}
-	a.announceQueue = append(a.announceQueue, announceItem{message: clean, assertive: assertive})
+	a.enqueueAnnounceItem(announceItem{message: clean, assertive: assertive})
+	if a.dirty {
+		return
+	}
 	if a.mgr.hasAnnounceListener.Load() {
 		if a.fallbackAnnounce.attached {
-			a.fallbackAnnounce.reset()
-			if a.root != nil {
-				a.dirty = true
-				a.publishCurrentTree()
-				return
-			}
-		}
-		if a.dirty && a.root != nil {
+			a.publishCurrentTree()
 			return
 		}
 		a.flushDirectAnnouncements()
 		return
 	}
-	if a.root != nil && !a.dirty {
-		a.publishCurrentTree()
-	}
+	a.publishCurrentTree()
 }
 
-// ClearAnnouncements empties the pending announcement queue and detaches any
-// mounted legacy fallback Status slot.
+// ClearAnnouncements empties the pending announcement queue, cancels unsent
+// direct Announcement signals, and detaches any mounted legacy fallback slot.
 func (a *WindowAdapter) ClearAnnouncements() {
 	if a == nil || a.closed {
 		return
 	}
+	wasDirty := a.dirty
 	hadSlot := a.fallbackAnnounce.attached
 	a.resetAnnouncements()
-	if hadSlot && a.active && a.root != nil {
-		if a.dirty {
-			return
-		}
+	if !hadSlot {
+		return
+	}
+	a.dirty = true
+	if !wasDirty && a.active && a.root != nil {
 		a.publishCurrentTree()
 	}
 }
@@ -168,13 +180,9 @@ func attachFallbackNode(ws *winSnapshot, slotID uint64, message, liveMode string
 }
 
 func (a *WindowAdapter) detachFallbackIfListenerOnline() bool {
-	if !a.fallbackAnnounce.attached || !a.mgr.hasAnnounceListener.Load() {
+	if !a.fallbackAnnounce.attached || !a.mgr.hasAnnounceListener.Load() || a.root == nil {
 		return false
 	}
-	a.fallbackAnnounce.reset()
-	if a.root != nil {
-		a.dirty = true
-		return true
-	}
-	return false
+	a.dirty = true
+	return true
 }

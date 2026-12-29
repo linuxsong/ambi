@@ -63,6 +63,7 @@ type connSession struct {
 	router      *connRouter
 	sender      *signalSender
 	writeFailCh chan struct{}
+	overflowCh  chan overflowEvent
 	embedDoneCh chan embedResult
 	embedCancel context.CancelFunc
 	embedTimer  *time.Timer
@@ -114,32 +115,33 @@ type busManager struct {
 	// Coordinator-exclusive state.
 	reg         registrationState
 	session     *connSession
-	overflowCh  chan overflowEvent
 	backoff     *time.Timer
 	backoffCh   <-chan time.Time
 	backoffStep int
 
-	observeStatus func(context.Context, func(linuxdesktop.ATSPIStatus))
-	dialFn        func(context.Context, string, DialOptions) (*ManagedConn, error)
-	writeTimeout  time.Duration
-	embedTimeout  time.Duration
-	callTimeout   time.Duration
-	orderedCap    int
-	backoffFn     func(step int) time.Duration
-	onExternal    func()
+	observeStatus  func(context.Context, func(linuxdesktop.ATSPIStatus))
+	dialFn         func(context.Context, string, DialOptions) (*ManagedConn, error)
+	writeTimeout   time.Duration
+	embedTimeout   time.Duration
+	callTimeout    time.Duration
+	orderedCap     int
+	backoffFn      func(step int) time.Duration
+	onExternal     func()
+	wrapSenderEmit func(connGen uint64, orig func(dbus.ObjectPath, string, ...any) error) func(dbus.ObjectPath, string, ...any) error
 }
 
 var sharedBusManager = newBusManager(busManagerConfig{})
 
 type busManagerConfig struct {
-	observeStatus func(context.Context, func(linuxdesktop.ATSPIStatus))
-	dialFn        func(context.Context, string, DialOptions) (*ManagedConn, error)
-	writeTimeout  time.Duration
-	embedTimeout  time.Duration
-	callTimeout   time.Duration
-	orderedCap    int
-	backoffFn     func(step int) time.Duration
-	onExternal    func()
+	observeStatus  func(context.Context, func(linuxdesktop.ATSPIStatus))
+	dialFn         func(context.Context, string, DialOptions) (*ManagedConn, error)
+	writeTimeout   time.Duration
+	embedTimeout   time.Duration
+	callTimeout    time.Duration
+	orderedCap     int
+	backoffFn      func(step int) time.Duration
+	onExternal     func()
+	wrapSenderEmit func(connGen uint64, orig func(dbus.ObjectPath, string, ...any) error) func(dbus.ObjectPath, string, ...any) error
 }
 
 func newBusManager(cfg busManagerConfig) *busManager {
@@ -172,7 +174,6 @@ func newBusManager(cfg busManagerConfig) *busManager {
 	m := &busManager{
 		windows:         make(map[uint64]*WindowAdapter),
 		wakeCh:          make(chan struct{}, 1),
-		overflowCh:      make(chan overflowEvent, 4),
 		allowedEpochs:   make(map[uint64]*epochBinding),
 		winEpochByWinID: make(map[uint64]uint64),
 		observeStatus:   cfg.observeStatus,
@@ -183,6 +184,7 @@ func newBusManager(cfg busManagerConfig) *busManager {
 		orderedCap:      cfg.orderedCap,
 		backoffFn:       cfg.backoffFn,
 		onExternal:      cfg.onExternal,
+		wrapSenderEmit:  cfg.wrapSenderEmit,
 	}
 	m.snapshot.Store(&busSnapshot{})
 	return m
@@ -208,8 +210,15 @@ func (m *busManager) enqueueAnnouncement(winID, policyGen, winEpoch uint64, mess
 		}
 	}
 	m.pubMu.Unlock()
-	accepted, _ := sender.enqueueOrdered(makeAnnouncementSignal(path, message, assertive))
+	accepted, _ := sender.enqueueOrdered(makeAnnouncementSignal(winID, path, message, assertive))
 	return accepted
+}
+
+func (m *busManager) cancelWindowAnnouncements(winID uint64) {
+	m.pubMu.Lock()
+	sender := m.pubSender
+	m.pubMu.Unlock()
+	sender.cancelWindowAnnouncements(winID)
 }
 
 func defaultManagerBackoff(step int) time.Duration {
@@ -406,8 +415,13 @@ func (m *busManager) commitWindowSnapshotMode(winID, policyGen, winEpoch uint64,
 	ws.order = b.order
 	cur := m.snapshot.Load()
 	nextWindows := make(map[uint64]*winSnapshot, len(m.allowedEpochs))
+	var prevWS *winSnapshot
 	if cur != nil && cur.connGen == m.pubConnGen {
 		maps.Copy(nextWindows, cur.windows)
+		prevWS = cur.windows[winEpoch]
+	}
+	if !preserveStep && windowHasTextChange(prevWS, ws) {
+		preserveStep = true
 	}
 	nextWindows[winEpoch] = ws
 	m.storeSnapshotModeLocked(m.pubConnGen, nextWindows, preserveStep)
@@ -512,7 +526,7 @@ func (m *busManager) runGen(ctx context.Context) {
 			m.handleSessionFailure()
 		case <-m.sessionWriteFailCh():
 			m.handleSessionFailure()
-		case ev := <-m.overflowCh:
+		case ev := <-m.sessionOverflowCh():
 			if m.session != nil && ev.connGen == m.session.connGen {
 				m.overflowRecoveries.Add(1)
 				m.handleSessionFailure()
@@ -535,6 +549,13 @@ func (m *busManager) sessionWriteFailCh() <-chan struct{} {
 		return nil
 	}
 	return m.session.writeFailCh
+}
+
+func (m *busManager) sessionOverflowCh() <-chan overflowEvent {
+	if m.session == nil {
+		return nil
+	}
+	return m.session.overflowCh
 }
 
 func (m *busManager) sessionEmbedDoneCh() <-chan embedResult {
@@ -700,6 +721,7 @@ func (m *busManager) reconcile(ctx context.Context, status linuxdesktop.ATSPISta
 func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 	connGen := m.nextConnGen.Add(1)
 	writeFailCh := make(chan struct{}, 1)
+	overflowCh := make(chan overflowEvent, 1)
 	router := newConnRouter(connGen, &m.snapshot, m.postDrainForEpoch, m.callTimeout, m.onExternal)
 	m.pubMu.Lock()
 	m.storeSnapshotLocked(connGen, nil)
@@ -721,14 +743,19 @@ func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 		busName = names[0]
 		router.setBusName(busName)
 	}
+	var emitFn func(dbus.ObjectPath, string, ...any) error
+	if m.wrapSenderEmit != nil {
+		emitFn = m.wrapSenderEmit(connGen, mc.Conn().Emit)
+	}
 	sender := newSignalSender(
 		connGen,
 		mc.Conn(),
+		emitFn,
 		busName,
 		m.orderedCap,
 		func(gen uint64, reason string) {
 			select {
-			case m.overflowCh <- overflowEvent{connGen: gen, reason: reason}:
+			case overflowCh <- overflowEvent{connGen: gen, reason: reason}:
 			default:
 			}
 			notifyWake(m.wakeCh)
@@ -747,6 +774,7 @@ func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 		router:      router,
 		sender:      sender,
 		writeFailCh: writeFailCh,
+		overflowCh:  overflowCh,
 		embedDoneCh: make(chan embedResult, 1),
 	}
 	m.reg = registrationState{

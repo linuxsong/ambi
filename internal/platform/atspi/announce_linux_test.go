@@ -103,6 +103,11 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	if !w.fallbackAnnounce.attached || slotID < fallbackSlotBase {
 		t.Fatalf("fallback slot invalid: attached=%v slotID=%d base=%d", w.fallbackAnnounce.attached, slotID, fallbackSlotBase)
 	}
+	// Verify GNOME Orca requirement: fallback Status node carries StateShowing while keeping zero extents.
+	slotSnap := mgr.snapshot.Load().windows[w.winEpoch].nodes[slotID]
+	if slotSnap == nil || !nodeHasState(slotSnap.states, StateShowing) || slotSnap.windowRect != (rectI32{}) {
+		t.Fatalf("fallback slot states/rect invalid: %+v", slotSnap)
+	}
 	var sawSlotAdd bool
 	waitUntil(t, "fallback slot AddAccessible", func() bool {
 		for _, s := range drainSignals() {
@@ -185,6 +190,12 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	waitUntil(t, "hasAnnounceListener=false", func() bool {
 		return !mgr.hasAnnounceListener.Load()
 	})
+	// Verify ClearAnnouncements while dirty marks dirty without premature publish;
+	// and listener coming online while dirty waits for Update() instead of jumping ahead.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "hasAnnounceListener=false for dirty test", func() bool { return !mgr.hasAnnounceListener.Load() })
 	w.Announce("Temp", false)
 	if !w.fallbackAnnounce.attached {
 		t.Fatal("expected fallback slot attached")
@@ -193,6 +204,16 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	if w.fallbackAnnounce.attached || len(w.announceQueue) != 0 {
 		t.Fatalf("ClearAnnouncements did not reset state: fallback=%+v queue=%v", w.fallbackAnnounce, w.announceQueue)
 	}
+	w.Announce("Temp2", false)
+	if !w.fallbackAnnounce.attached {
+		t.Fatal("expected second fallback slot attached")
+	}
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnDirty", W: 200, H: 100, Checked: -1})
+	w.ClearAnnouncements()
+	if !w.dirty || w.fallbackAnnounce.attached {
+		t.Fatalf("ClearAnnouncements while dirty = (dirty:%v attached:%v)", w.dirty, w.fallbackAnnounce.attached)
+	}
+	w.Update()
 
 	// 5) Dirty tree defers direct Announcement until Update() completes (phase 9 ordering).
 	statusBus.push(linuxdesktop.ATSPIStatus{
@@ -232,7 +253,7 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 		return sawRename && sawAnnAfter
 	})
 
-	// 6) Active -> Pending clears queue immediately; SetRoot(nil) clears queue too.
+	// 6) Active -> Pending clears queue immediately; SetRoot(nil) rejects new Announce.
 	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnWin3", W: 200, H: 100, Checked: -1})
 	w.Announce("PendingDrop", false)
 	if len(w.announceQueue) != 1 {
@@ -242,6 +263,20 @@ func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
 	if len(w.announceQueue) != 0 || w.fallbackAnnounce.attached {
 		t.Fatalf("SetRoot(nil) did not clear announcements")
 	}
+	w.Announce("IgnoredWhenRootNil", false)
+	if len(w.announceQueue) != 0 || w.fallbackAnnounce.attached {
+		t.Fatalf("Announce while root==nil mutated state: queue=%v fallback=%+v", w.announceQueue, w.fallbackAnnounce)
+	}
+	// 7) announceQueue stays strictly bounded by mgr.orderedCap (drops oldest).
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnBound", W: 200, H: 100, Checked: -1})
+	for i := range mgr.orderedCap + 10 {
+		w.Announce(string(rune('A'+(i%26))), false)
+	}
+	if len(w.announceQueue) != mgr.orderedCap {
+		t.Fatalf("announceQueue len = %d, want bounded cap %d", len(w.announceQueue), mgr.orderedCap)
+	}
+	w.ClearAnnouncements()
+	// 8) Active -> Pending clears queued announcements.
 	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnWin4", W: 200, H: 100, Checked: -1})
 	w.Announce("DropOnDeactivate", false)
 	statusBus.push(linuxdesktop.ATSPIStatus{

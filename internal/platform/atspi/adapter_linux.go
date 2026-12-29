@@ -136,8 +136,11 @@ func (a *WindowAdapter) syncFromManager() {
 		a.policyGen = targetPolicyGen
 		a.stateSeq++
 	}
+	wasDirty := a.dirty
 	if a.detachFallbackIfListenerOnline() {
-		a.publishCurrentTree()
+		if !wasDirty {
+			a.publishCurrentTree()
+		}
 		return
 	}
 	if a.fallbackAnnounce.slotID == 0 && a.mgr.hasAnnounceListener.Load() && len(a.announceQueue) > 0 && !a.dirty {
@@ -204,10 +207,7 @@ func (a *WindowAdapter) Update() {
 	if a == nil || a.closed || !a.active {
 		return
 	}
-	if a.detachFallbackIfListenerOnline() {
-		a.publishCurrentTree()
-		return
-	}
+	a.detachFallbackIfListenerOnline()
 	if !a.dirty {
 		if len(a.announceQueue) > 0 && a.root != nil {
 			if a.mgr.hasAnnounceListener.Load() {

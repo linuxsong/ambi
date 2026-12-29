@@ -5,15 +5,17 @@ package win32
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"golang.org/x/sys/windows"
 )
 
-var errDialogShown = errors.New("win32: a file dialog is already shown")
+var errDialogShown = fmt.Errorf("win32: a file dialog is already shown: %w", platform.ErrUnavailable)
 
 // File dialog classes and interfaces (shobjidl_core.h).
 var (
@@ -120,6 +122,13 @@ func (o comObject) closeDialog() {
 // non-nil Parent fails with an error reported through done.
 func (p *plat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func(paths []string, err error)) {
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
+	if done != nil {
+		var doneOnce sync.Once
+		orig := done
+		done = func(paths []string, err error) {
+			doneOnce.Do(func() { orig(paths, err) })
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		if done != nil {
 			p.Post(func() { done(nil, platform.ErrCanceled) })
@@ -159,6 +168,13 @@ func (p *plat) OpenFiles(ctx context.Context, opts platform.OpenOptions, done fu
 // through done.
 func (p *plat) SaveFile(ctx context.Context, opts platform.SaveOptions, done func(path string, err error)) {
 	opts.AllowedSuffixes = slices.Clone(opts.AllowedSuffixes)
+	if done != nil {
+		var doneOnce sync.Once
+		orig := done
+		done = func(path string, err error) {
+			doneOnce.Do(func() { orig(path, err) })
+		}
+	}
 	if ctx != nil && ctx.Err() != nil {
 		if done != nil {
 			p.Post(func() { done("", platform.ErrCanceled) })

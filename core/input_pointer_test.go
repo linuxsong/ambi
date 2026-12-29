@@ -1757,19 +1757,19 @@ func TestR1RegressionsAndInvariants(t *testing.T) {
 	t.Run("p1_4_pre_frame_snapshots_idempotent_zero_live_and_panic_clear", func(t *testing.T) {
 		hc := newPointerTestHeadless(t, Div().Style(NewStyle().Width(80).Height(60).Build()), 200, 100)
 		r := &hc.win.input
-		// All-dead active target records non-nil emptyPreFrameSnapshots sentinel and is idempotent.
+		// All-dead active target marks preFrameSnapshotsCaptured with zero length and is idempotent.
 		r.hoverChain = []NodeID{999999}
 		r.ensurePreFrameSnapshots(hc.win.pipeline.tree, time.Unix(0, 0), false)
-		if r.preFrameSnapshots == nil || len(r.preFrameSnapshots) != 0 {
-			t.Fatalf("expected non-nil zero-length sentinel, got nil=%v len=%d", r.preFrameSnapshots == nil, len(r.preFrameSnapshots))
+		if !r.preFrameSnapshotsCaptured || len(r.preFrameSnapshots) != 0 {
+			t.Fatalf("expected captured zero-length snapshot buffer, got captured=%v len=%d", r.preFrameSnapshotsCaptured, len(r.preFrameSnapshots))
 		}
 		r.ensurePreFrameSnapshots(hc.win.pipeline.tree, time.Unix(0, 0), false)
 		r.clearPreFrameSnapshots()
-		if r.preFrameSnapshots != nil {
-			t.Fatal("clearPreFrameSnapshots must reset to nil")
+		if r.preFrameSnapshotsCaptured || len(r.preFrameSnapshots) != 0 {
+			t.Fatalf("clearPreFrameSnapshots must reset captured=false and len=0, got captured=%v len=%d", r.preFrameSnapshotsCaptured, len(r.preFrameSnapshots))
 		}
 		r.hoverChain = nil
-		// Phase 1 panic unwind clears preFrameSnapshots back to nil.
+		// Phase 1 panic unwind clears preFrameSnapshotsCaptured back to false.
 		boom := NewState(false)
 		hcPanic := newPointerTestHeadless(t, Func(func(cx *Cx) Element {
 			if boom.Get(cx) {
@@ -1783,8 +1783,8 @@ func TestR1RegressionsAndInvariants(t *testing.T) {
 			defer func() { _ = recover() }()
 			hcPanic.Frame()
 		}()
-		if hcPanic.win.input.preFrameSnapshots != nil {
-			t.Fatal("Phase 1 panic defer must clear preFrameSnapshots to nil")
+		if hcPanic.win.input.preFrameSnapshotsCaptured || len(hcPanic.win.input.preFrameSnapshots) != 0 {
+			t.Fatalf("Phase 1 panic defer must clear preFrameSnapshots, got captured=%v len=%d", hcPanic.win.input.preFrameSnapshotsCaptured, len(hcPanic.win.input.preFrameSnapshots))
 		}
 	})
 

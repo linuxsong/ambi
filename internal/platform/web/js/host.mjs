@@ -330,6 +330,7 @@ function createAgentBridge(deps) {
     postQueue.length = 0;
     normalPostCount = 0;
     postQueueBytes = 0;
+    inFlightPostBytes = 0;
     queuedCloseSessions.clear();
     if (postAbortCtrl) {
       const ctrl = postAbortCtrl;
@@ -378,7 +379,11 @@ function createAgentBridge(deps) {
   function enqueuePost(session, body, isClose) {
     if (!relay || isRelayStopped() || typeof fetchImpl !== "function") return;
     if (isClose) {
-      if (queuedCloseSessions.has(session) || queuedCloseSessions.size >= MAX_AGENT_CLOSE_POSTS) {
+      if (queuedCloseSessions.has(session)) {
+        return;
+      }
+      if (queuedCloseSessions.size >= MAX_AGENT_CLOSE_POSTS) {
+        reconnectRelay();
         return;
       }
       queuedCloseSessions.add(session);
@@ -449,7 +454,7 @@ function createAgentBridge(deps) {
           }
           handlePostFailure(item);
         } finally {
-          if (postAbortCtrl === ctrl) {
+          if (postAbortCtrl === ctrl && (ctrl !== null || epoch === relayEpoch)) {
             postAbortCtrl = null;
             inFlightPostBytes = 0;
           }

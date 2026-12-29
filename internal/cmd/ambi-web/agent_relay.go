@@ -33,7 +33,9 @@ const (
 	maxAgentRelayLineBytes     = 16 << 20
 	maxAgentRelayOutboundBytes = 64 << 20
 	maxAgentPostBodyBytes      = maxAgentRelayOutboundBytes + (1 << 20)
-	maxAgentSSEQueueLen        = 256
+	maxAgentSSESessionQueueLen = 64
+	maxAgentSSEQueueLen        = maxAgentRelayClients * maxAgentSSESessionQueueLen
+	maxAgentSSEControlReserve  = 64
 	maxAgentSSEQueueBytes      = 64 << 20
 	maxAgentClientQueueLen     = 128
 	maxAgentClientQueueBytes   = maxAgentRelayOutboundBytes
@@ -66,10 +68,17 @@ type sseEvent struct {
 	data    string
 }
 
+type sseSessionUsage struct {
+	bytes int
+	count int
+}
+
 type ssePeer struct {
 	mu          sync.Mutex
 	closed      bool
 	queuedBytes int
+	queuedData  int
+	sessions    map[uint64]sseSessionUsage
 	ch          chan sseEvent
 	done        chan struct{}
 	replaced    chan struct{}
@@ -77,7 +86,8 @@ type ssePeer struct {
 
 func newSSEPeer() *ssePeer {
 	return &ssePeer{
-		ch:       make(chan sseEvent, maxAgentSSEQueueLen),
+		sessions: make(map[uint64]sseSessionUsage),
+		ch:       make(chan sseEvent, maxAgentSSEQueueLen+maxAgentSSEControlReserve),
 		done:     make(chan struct{}),
 		replaced: make(chan struct{}),
 	}
@@ -87,35 +97,75 @@ func (p *ssePeer) enqueue(name, data string) bool {
 	return p.enqueueSession(name, 0, data)
 }
 
+func (p *ssePeer) dataQuotaAllowsLocked(session uint64, size int) bool {
+	if size > maxAgentRelayLineBytes || size > maxAgentSSEQueueBytes-p.queuedBytes || p.queuedData >= maxAgentSSEQueueLen {
+		return false
+	}
+	usage := p.sessions[session]
+	return usage.count < maxAgentSSESessionQueueLen && size <= maxAgentRelayLineBytes-usage.bytes
+}
+
 func (p *ssePeer) enqueueSession(name string, session uint64, data string) bool {
-	size := len(data)
+	ev := sseEvent{name: name, session: session, data: data}
 	p.mu.Lock()
-	if p.closed || size > maxAgentSSEQueueBytes-p.queuedBytes {
-		if !p.closed {
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	// Control events (session == 0) bypass data quotas and use reserved channel capacity.
+	if session == 0 {
+		select {
+		case p.ch <- ev:
+			return true
+		default:
 			p.closed = true
 			close(p.done)
+			return false
 		}
-		p.mu.Unlock()
+	}
+	size := len(data)
+	// Data-plane overflow rejects only the offending session; never close p.done here.
+	if !p.dataQuotaAllowsLocked(session, size) {
 		return false
 	}
 	select {
-	case p.ch <- sseEvent{name: name, session: session, data: data}:
+	case p.ch <- ev:
 		p.queuedBytes += size
-		p.mu.Unlock()
+		p.queuedData++
+		usage := p.sessions[session]
+		usage.bytes += size
+		usage.count++
+		p.sessions[session] = usage
 		return true
 	default:
-		p.closed = true
-		close(p.done)
-		p.mu.Unlock()
 		return false
 	}
 }
 
-func (p *ssePeer) markDequeued(size int) {
+func (p *ssePeer) markDequeued(ev sseEvent) {
+	if ev.session == 0 {
+		return
+	}
+	size := len(ev.data)
 	p.mu.Lock()
 	p.queuedBytes -= size
 	if p.queuedBytes < 0 {
 		p.queuedBytes = 0
+	}
+	if p.queuedData > 0 {
+		p.queuedData--
+	}
+	if usage, ok := p.sessions[ev.session]; ok {
+		usage.bytes -= size
+		if usage.bytes < 0 {
+			usage.bytes = 0
+		}
+		usage.count--
+		if usage.count <= 0 {
+			delete(p.sessions, ev.session)
+		} else {
+			p.sessions[ev.session] = usage
+		}
 	}
 	p.mu.Unlock()
 }
@@ -238,6 +288,26 @@ func (c *relayClient) isClosing() bool {
 	v := c.closing || c.closed
 	c.mu.Unlock()
 	return v
+}
+
+// closeIfNotClosing aborts conn unless a browser-initiated graceful close
+// sentinel has already transferred shutdown ownership to the writer pump.
+func (c *relayClient) closeIfNotClosing() bool {
+	c.mu.Lock()
+	if c.closing {
+		c.mu.Unlock()
+		return false
+	}
+	alreadyClosed := c.closed
+	if !alreadyClosed {
+		c.closed = true
+		close(c.done)
+	}
+	c.mu.Unlock()
+	if !alreadyClosed {
+		c.closeConn()
+	}
+	return true
 }
 
 func (c *relayClient) wasClosedByBrowser() bool {
@@ -512,12 +582,15 @@ func (r *agentRelay) startClientPumps(c *relayClient, peer *ssePeer) {
 	}()
 	go func() {
 		defer r.wg.Done()
-		defer c.close()
-		defer r.detachClient(c.id, c, true)
+		defer func() {
+			if c.closeIfNotClosing() {
+				r.detachClient(c.id, c, true)
+			}
+		}()
 		br := bufio.NewReaderSize(c.conn, 64*1024)
 		for {
 			line, err := readBoundedLine(br, maxAgentRelayLineBytes)
-			if err != nil || c.isClosing() {
+			if c.isClosing() || err != nil {
 				return
 			}
 			if len(line) == 0 {
@@ -527,7 +600,7 @@ func (r *agentRelay) startClientPumps(c *relayClient, peer *ssePeer) {
 				return
 			}
 			// Forward raw JSON via a two-data-line SSE event (1.0x size, zero re-escaping).
-			// Never detachBrowser here so one misbehaving or overflowing session does not kill siblings.
+			// Data-plane overflow rejects only this session via enqueueSession returning false.
 			if !peer.enqueueSession("agent_line", c.id, string(line)) {
 				return
 			}
@@ -703,7 +776,7 @@ func (r *agentRelay) handleEvents(w http.ResponseWriter, req *http.Request) {
 			writeSSEReplacedIfSet(w, flusher, peer)
 			return
 		case ev := <-peer.ch:
-			peer.markDequeued(len(ev.data))
+			peer.markDequeued(ev)
 			if err := writeSSEEvent(w, ev); err != nil {
 				return
 			}

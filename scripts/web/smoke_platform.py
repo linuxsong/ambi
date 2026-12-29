@@ -2483,14 +2483,7 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 if "chromium" in selected:
                     check_browser("chromium", lambda: _launch_chromium(p, []))
                 if "firefox" in selected:
-                    ff_app = ff_tmp / "firefox-app-data"
-                    ff_local = ff_tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    check_browser("firefox", lambda: p.firefox.launch(headless=True, env=ff_env))
+                    check_browser("firefox", lambda: _launch_firefox(p, ff_tmp))
                 if "webkit" in selected:
                     check_browser("webkit", lambda: p.webkit.launch(headless=True))
     finally:
@@ -2563,14 +2556,6 @@ def _unix_json_roundtrip(sock_path: Path, reqs: list[dict], timeout_s: float = 1
                 if line.strip():
                     out.append(json.loads(line.decode("utf-8")))
         return out
-
-
-def _unix_expect_disconnect(sock_path: Path, timeout_s: float = 5.0) -> None:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-        s.settimeout(timeout_s)
-        s.connect(str(sock_path))
-        chunk = s.recv(128)
-        assert chunk == b"", f"expected unix socket EOF while browser suspended, got {chunk!r}"
 
 
 def _wait_agent_phase(page, expected: str, timeout_ms: int = 10000) -> None:
@@ -2762,17 +2747,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
                 if "chromium" in selected:
                     check_browser("chromium", lambda: _launch_chromium(p, []))
                 if "firefox" in selected:
-                    ff_app = ff_tmp / "firefox-app-data"
-                    ff_local = ff_tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    ff_kwargs = {"headless": True, "env": ff_env}
-                    if ALLOW_SOFTWARE_GPU and sys.platform != "darwin":
-                        ff_kwargs["firefox_user_prefs"] = {"webgl.force-enabled": True}
-                    check_browser("firefox", lambda: p.firefox.launch(**ff_kwargs))
+                    check_browser("firefox", lambda: _launch_firefox(p, ff_tmp))
                 if "webkit" in selected:
                     check_browser("webkit", lambda: p.webkit.launch(headless=True))
     finally:
@@ -2784,6 +2759,20 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
 
 def _default_workers(cap: int) -> int:
     return min(cap, max(1, (os.cpu_count() or 2) // 2))
+
+
+def _launch_firefox(p, base_tmp: Path):
+    ff_app = base_tmp / "firefox-app-data"
+    ff_local = base_tmp / "firefox-local-data"
+    ff_app.mkdir(parents=True, exist_ok=True)
+    ff_local.mkdir(parents=True, exist_ok=True)
+    ff_env = dict(os.environ)
+    ff_env["MOZ_APP_DATA"] = str(ff_app)
+    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+    ff_kwargs: dict = {"headless": True, "env": ff_env}
+    if ALLOW_SOFTWARE_GPU and sys.platform != "darwin":
+        ff_kwargs["firefox_user_prefs"] = {"webgl.force-enabled": True}
+    return p.firefox.launch(**ff_kwargs)
 
 
 def _launch_chromium(p, extra_args: list[str]):
@@ -2843,14 +2832,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                     finally:
                         chromium_ta.close()
                 elif name == "firefox":
-                    ff_app = worker_tmp / "firefox-app-data"
-                    ff_local = worker_tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    firefox = p.firefox.launch(headless=True, env=ff_env)
+                    firefox = _launch_firefox(p, worker_tmp)
                     try:
                         run_session_c(firefox, "firefox", url)
                         run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)

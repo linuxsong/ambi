@@ -66,6 +66,14 @@ func TestAgentRelayEndToEndSSEPostAndUnixSocket(t *testing.T) {
 	if err != nil || !strings.HasPrefix(sockLine, "AMBI_WEB_AGENT_SOCKET=") {
 		t.Fatalf("unexpected socket line: %q err=%v", sockLine, err)
 	}
+	rawSock := strings.TrimPrefix(strings.TrimSpace(sockLine), "AMBI_WEB_AGENT_SOCKET=")
+	var reportedSock string
+	if err := json.Unmarshal([]byte(rawSock), &reportedSock); err != nil {
+		t.Fatalf("unmarshal AMBI_WEB_AGENT_SOCKET=%q: %v", rawSock, err)
+	}
+	if !filepath.IsAbs(reportedSock) || reportedSock != filepath.Clean(sockPath) {
+		t.Fatalf("reported socket = %q, want clean absolute %q", reportedSock, filepath.Clean(sockPath))
+	}
 
 	info, err := os.Stat(sockPath)
 	if err != nil {

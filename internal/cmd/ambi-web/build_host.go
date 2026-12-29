@@ -265,6 +265,7 @@ func serveBundleWithOptions(ctx context.Context, addr string, files BundleFiles,
 
 	var relay *agentRelay
 	var sockCleanup func()
+	var agentSocketPath string
 	if opts.AgentEnabled {
 		var err error
 		relay, err = newAgentRelay()
@@ -279,6 +280,7 @@ func serveBundleWithOptions(ctx context.Context, addr string, files BundleFiles,
 				return err
 			}
 			defer sockCleanup()
+			agentSocketPath = agentLn.Addr().String()
 			relay.ServeSocket(ctx, agentLn)
 		}
 	}
@@ -303,8 +305,8 @@ func serveBundleWithOptions(ctx context.Context, addr string, files BundleFiles,
 		_ = srv.Close()
 		return err
 	}
-	if opts.AgentSocket != "" {
-		if _, err := io.WriteString(stdout, formatAgentSocketReadyLine(opts.AgentSocket)); err != nil {
+	if agentSocketPath != "" {
+		if _, err := io.WriteString(stdout, formatAgentSocketReadyLine(agentSocketPath)); err != nil {
 			_ = srv.Close()
 			return err
 		}

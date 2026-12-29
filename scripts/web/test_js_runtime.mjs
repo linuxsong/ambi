@@ -5520,6 +5520,118 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   assert.equal(capPosts.some((p) => p.op === "close" && p.session === 13), true);
   capH.ctrl.finalize(0, "");
 
+  // P1-3: abortPendingPosts() must reset inFlightPostBytes so suspend/resume does not permanently leak budget.
+  let infStep = 0;
+  let infReject1 = null;
+  const infPosts = [];
+  const infH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => {
+      infStep += 1;
+      const parsed = JSON.parse(opts.body);
+      infPosts.push(parsed);
+      if (infStep === 1) {
+        return new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          infReject1 = () => reject(new Error("late"));
+        });
+      }
+      return Promise.resolve({ ok: true, status: 204 });
+    },
+  });
+  const infEs1 = infH.sources[0];
+  infEs1.readyState = 1;
+  infEs1.onopen();
+  infEs1.emitEvent("agent_open", JSON.stringify({ session: 20 }));
+  const infOpen1 = infH.postedToWorker.find((m) => m.type === "agentOpen");
+  const big60 = `{"id":1,"r":"${"a".repeat(60 * 1024 * 1024)}"}`;
+  infH.getWorker().onmessage({ data: { type: "agentSend", connID: infOpen1.connID, line: big60 } });
+  infH.winTarget.emit("pagehide", { persisted: true });
+  infH.winTarget.emit("pageshow", { persisted: true });
+  if (infReject1) infReject1();
+  const infEs2 = infH.sources[1];
+  infEs2.readyState = 1;
+  infEs2.onopen();
+  infEs2.emitEvent("agent_open", JSON.stringify({ session: 21 }));
+  const infOpen2 = infH.postedToWorker.find((m) => m.type === "agentOpen" && m.connID !== infOpen1.connID);
+  const big10 = `{"id":2,"r":"${"b".repeat(10 * 1024 * 1024)}"}`;
+  infH.getWorker().onmessage({ data: { type: "agentSend", connID: infOpen2.connID, line: big10 } });
+  await flushMicrotasks(16);
+  assert.equal(infPosts.length, 2);
+  assert.equal(infPosts[1].op, "line");
+  assert.equal(infPosts[1].session, 21);
+  infH.ctrl.finalize(0, "");
+
+  // P1-3 (no AbortController): stale epoch finally must not clear active generation's inFlightPostBytes.
+  const origAC = globalThis.AbortController;
+  let noAcStep = 0;
+  let noAcResolve1 = null;
+  const noAcPosts = [];
+  const noAcH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: (_url, opts) => {
+      noAcStep += 1;
+      noAcPosts.push(JSON.parse(opts.body));
+      if (noAcStep === 1) {
+        return new Promise((resolve) => { noAcResolve1 = () => resolve({ ok: true, status: 204 }); });
+      }
+      if (noAcStep === 2) {
+        return new Promise(() => {});
+      }
+      return Promise.resolve({ ok: true, status: 204 });
+    },
+  });
+  globalThis.AbortController = undefined;
+  try {
+    const naEs1 = noAcH.sources[0];
+    naEs1.readyState = 1;
+    naEs1.onopen();
+    naEs1.emitEvent("agent_open", JSON.stringify({ session: 22 }));
+    const naOpen1 = noAcH.postedToWorker.find((m) => m.type === "agentOpen");
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen1.connID, line: '{"id":1,"r":"old"}' } });
+    noAcH.winTarget.emit("pagehide", { persisted: true });
+    noAcH.winTarget.emit("pageshow", { persisted: true });
+    const naEs2 = noAcH.sources[1];
+    naEs2.readyState = 1;
+    naEs2.onopen();
+    naEs2.emitEvent("agent_open", JSON.stringify({ session: 23 }));
+    const naOpen2 = noAcH.postedToWorker.find((m) => m.type === "agentOpen" && m.connID !== naOpen1.connID);
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen2.connID, line: big10 } });
+    // Now settle stale epoch-1 fetch; epoch-2 inFlightPostBytes (10 MiB) must stay intact.
+    if (noAcResolve1) noAcResolve1();
+    await flushMicrotasks(12);
+    const big56 = `{"id":3,"r":"${"c".repeat(56 * 1024 * 1024)}"}`;
+    noAcH.getWorker().onmessage({ data: { type: "agentSend", connID: naOpen2.connID, line: big56 } });
+    await flushMicrotasks(12);
+    // 10 MiB in-flight + 56 MiB > 65 MiB -> close queued instead of accepting 56 MiB.
+    assert.equal(noAcH.postedToWorker.some((m) => m.type === "agentClose" && m.connID === naOpen2.connID), true);
+    noAcH.ctrl.finalize(0, "");
+  } finally {
+    globalThis.AbortController = origAC;
+  }
+
+  // P2-5: exceeding MAX_AGENT_CLOSE_POSTS (64) queued closes triggers reconnectRelay() instead of dropping silently.
+  const ccH = makeAgentHarness({
+    getElementById: validRelayDoc.getElementById,
+    fetch: () => new Promise(() => {}),
+  });
+  const ccEs1 = ccH.sources[0];
+  ccEs1.readyState = 1;
+  ccEs1.onopen();
+  // Hold fetch in-flight with session 100 close, queue 64 more unique closes (sessions 101..164), then 165 triggers reconnect.
+  for (let s = 100; s <= 164; s += 1) {
+    ccEs1.emitEvent("agent_open", JSON.stringify({ session: s }));
+    const op = ccH.postedToWorker.findLast((m) => m.type === "agentOpen");
+    ccH.getWorker().onmessage({ data: { type: "agentClose", connID: op.connID } });
+  }
+  assert.equal(ccH.sources.length, 1);
+  ccEs1.emitEvent("agent_open", JSON.stringify({ session: 165 }));
+  const op165 = ccH.postedToWorker.findLast((m) => m.type === "agentOpen");
+  ccH.getWorker().onmessage({ data: { type: "agentClose", connID: op165.connID } });
+  assert.equal(ccH.sources.length, 2);
+  assert.equal(ccEs1.closed, true);
+  ccH.ctrl.finalize(0, "");
+
   // POST failure sends close to relay; close POST failure triggers reconnectRelay().
   let failStep = 0;
   const failH = makeAgentHarness({
@@ -5928,6 +6040,9 @@ async function main() {
     ["host:agent_post_byte_cap", hostCov, hostSource, "bytes > MAX_AGENT_POST_QUEUE_BYTES - totalBytes", "function enqueuePost(session, body, isClose) {"],
     ["host:agent_epoch_abort_guard_try", hostCov, hostSource, "const resp = await fetchImpl(url, opts);\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
     ["host:agent_epoch_abort_guard_catch", hostCov, hostSource, "} catch {\n          if (epoch !== relayEpoch || isRelayStopped() || (ctrl && ctrl.signal.aborted)) {\n            break;", "async function pumpPostQueue() {", "break;"],
+    ["host:agent_abort_resets_inflight_bytes", hostCov, hostSource, "postQueueBytes = 0;\n    inFlightPostBytes = 0;", "function abortPendingPosts() {"],
+    ["host:agent_close_cap_reconnects", hostCov, hostSource, "if (queuedCloseSessions.size >= MAX_AGENT_CLOSE_POSTS) {\n        reconnectRelay();\n        return;\n      }", "function enqueuePost(session, body, isClose) {", "reconnectRelay();"],
+    ["host:agent_finally_epoch_guard", hostCov, hostSource, "if (postAbortCtrl === ctrl && (ctrl !== null || epoch === relayEpoch)) {\n            postAbortCtrl = null;\n            inFlightPostBytes = 0;\n          }", "async function pumpPostQueue() {", "inFlightPostBytes = 0;"],
     ["host:agent_invalid_conn_id_ignore", hostCov, hostSource, "if (!Number.isSafeInteger(connID) || connID <= 0) return;", "function handleWorkerMessage(msg) {"],
     ["worker:agent_session_relay", workerCov, workerSource, "agentHandler(item.msg);", "function drainInbox() {"],
     ["worker:agent_drop_queued_close", workerCov, workerSource, "if (agentHandler === null && dropQueuedAgentSession(connID)) {", "function enqueueAgentMessage(data) {"],

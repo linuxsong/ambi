@@ -241,7 +241,7 @@ func TestAgentRelayAuthAndProdRejection(t *testing.T) {
 
 	// 2. 413 MaxBytesError with X-Ambi-Agent-Session closes client.
 	rcBig := newActive()
-	overBody := fmt.Sprintf(`{"op":"line","session":%d,"payload":"%s"}`, rcBig.id, strings.Repeat("x", maxAgentPostBodyBytes))
+	overBody := fmt.Sprintf(`{"op":"line","session":%d,"payload":%q}`, rcBig.id, strings.Repeat("x", maxAgentPostBodyBytes))
 	if code := postWithHeader(fmt.Sprintf("%d", rcBig.id), overBody); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("413 status = %d, want 413", code)
 	}
@@ -455,6 +455,207 @@ func TestAgentRelayDoubleDataLineSixtyFourMiBAndReplacedPriority(t *testing.T) {
 	r3.detachBrowser(peerNew)
 }
 
+func TestAgentRelayReaderClosingPreservesTailFlush(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra string
+	}{
+		{name: "blank-line", extra: "\n"},
+		{name: "pipelined-json", extra: `{"id":99,"method":"ping"}` + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relay, err := newAgentRelay()
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := relay.attachBrowser()
+			c1, c2 := net.Pipe()
+			defer func() { _ = c2.Close() }()
+			rc, _, ok := relay.acceptClient(c1)
+			if !ok {
+				t.Fatal("acceptClient failed")
+			}
+			relay.startClientPumps(rc, peer)
+
+			// Queue a tail response and graceful close while c2 is not reading,
+			// so the writer pump blocks in c.conn.Write(tail).
+			tail := `{"id":1,"result":"tail-ok"}` + "\n"
+			relay.deliverToClient(rc.id, []byte(tail))
+			relay.closeClient(rc.id)
+
+			// Write extra peer data while closing so the reader wakes up and hits c.isClosing().
+			_ = c2.SetWriteDeadline(time.Now().Add(2 * time.Second))
+			if _, err := io.WriteString(c2, tc.extra); err != nil {
+				t.Fatalf("write extra failed: %v", err)
+			}
+			// Give the reader goroutine time to exit via closeIfNotClosing() == false.
+			time.Sleep(25 * time.Millisecond)
+
+			// Now drain c2: the full tail must arrive before EOF.
+			_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+			got, err := io.ReadAll(c2)
+			if err != nil || string(got) != tail {
+				t.Fatalf("got (%q, %v), want (%q, nil)", string(got), err, tail)
+			}
+
+			done := make(chan struct{})
+			go func() {
+				relay.Close()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("relay.Close() hung after graceful tail flush")
+			}
+		})
+	}
+}
+
+func TestAgentRelaySSESessionIsolationAndControlReserve(t *testing.T) {
+	t.Run("session-count-overflow-keeps-sibling-alive", func(t *testing.T) {
+		relay, err := newAgentRelay()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer relay.Close()
+		peer := relay.attachBrowser()
+
+		s1a, s1b := net.Pipe()
+		defer func() { _ = s1b.Close() }()
+		s2a, s2b := net.Pipe()
+		defer func() { _ = s2b.Close() }()
+		c1, _, ok := relay.acceptClient(s1a)
+		if !ok {
+			t.Fatal("acceptClient s1 failed")
+		}
+		c2, _, ok := relay.acceptClient(s2a)
+		if !ok {
+			t.Fatal("acceptClient s2 failed")
+		}
+		relay.startClientPumps(c1, peer)
+		relay.startClientPumps(c2, peer)
+
+		// Burst maxAgentSSESessionQueueLen + 1 lines from S2 without draining peer.ch.
+		for i := range maxAgentSSESessionQueueLen + 1 {
+			line := fmt.Sprintf(`{"n":%d}`+"\n", i)
+			if _, wErr := io.WriteString(s2b, line); wErr != nil {
+				// S2 may close right on the overflowing line.
+				break
+			}
+		}
+
+		// S2 must be disconnected with EOF while p.done remains open for sibling S1.
+		_ = s2b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, rErr := s2b.Read(make([]byte, 8)); !errors.Is(rErr, io.EOF) {
+			t.Fatalf("expected overflowing S2 EOF, got %v", rErr)
+		}
+		select {
+		case <-peer.done:
+			t.Fatal("S2 overflow closed peer.done and killed sibling session")
+		default:
+		}
+
+		// Drain queued events; confirm agent_close for S2 arrives via reserved control slot
+		// and per-session tracking drops back to zero.
+		var sawS2Close bool
+		wantClose := fmt.Sprintf(`{"session":%d}`, c2.id)
+		drainDeadline := time.After(2 * time.Second)
+		for !sawS2Close {
+			select {
+			case ev := <-peer.ch:
+				peer.markDequeued(ev)
+				if ev.name == "agent_close" && ev.data == wantClose {
+					sawS2Close = true
+				}
+			case <-drainDeadline:
+				t.Fatalf("timed out waiting for agent_close for S2 (%s)", wantClose)
+			}
+		}
+		peer.mu.Lock()
+		_, leaked := peer.sessions[c2.id]
+		peer.mu.Unlock()
+		if leaked {
+			t.Fatalf("expected session usage entry deleted after dequeue for S2=%d", c2.id)
+		}
+
+		// Sibling S1 must still exchange data in both directions.
+		if _, err := io.WriteString(s1b, `{"from":"s1"}`+"\n"); err != nil {
+			t.Fatalf("write S1 failed: %v", err)
+		}
+		select {
+		case ev := <-peer.ch:
+			peer.markDequeued(ev)
+			if ev.name != "agent_line" || ev.session != c1.id || ev.data != `{"from":"s1"}` {
+				t.Fatalf("unexpected S1 event: %+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for S1 agent_line")
+		}
+		relay.deliverToClient(c1.id, []byte(`{"to":"s1"}`+"\n"))
+		_ = s1b.SetReadDeadline(time.Now().Add(2 * time.Second))
+		gotS1, err := bufio.NewReader(s1b).ReadString('\n')
+		if err != nil || gotS1 != `{"to":"s1"}`+"\n" {
+			t.Fatalf("S1 reply = (%q, %v)", gotS1, err)
+		}
+	})
+
+	t.Run("session-byte-overflow-keeps-sibling-alive", func(t *testing.T) {
+		peer := newSSEPeer()
+		chunk9 := strings.Repeat("b", 9<<20)
+		if !peer.enqueueSession("agent_line", 2, chunk9) {
+			t.Fatal("expected first 9 MiB line on S2 accepted")
+		}
+		if peer.enqueueSession("agent_line", 2, chunk9) {
+			t.Fatal("expected second 9 MiB line on S2 rejected (> 16 MiB)")
+		}
+		select {
+		case <-peer.done:
+			t.Fatal("S2 byte overflow closed peer.done")
+		default:
+		}
+		if !peer.enqueueSession("agent_line", 1, `{"ok":true}`) {
+			t.Fatal("sibling S1 rejected after S2 byte overflow")
+		}
+		peer.close()
+	})
+
+	t.Run("control-reserve-full-closes-browser", func(t *testing.T) {
+		peer := newSSEPeer()
+		for s := uint64(1); s <= maxAgentRelayClients; s++ {
+			for range maxAgentSSESessionQueueLen {
+				if !peer.enqueueSession("agent_line", s, "{}") {
+					t.Fatalf("data enqueue failed within quota for session %d", s)
+				}
+			}
+		}
+		// Global data quota full does not close peer.done.
+		if peer.enqueueSession("agent_line", 1, "{}") {
+			t.Fatal("data enqueue accepted past global cap")
+		}
+		select {
+		case <-peer.done:
+			t.Fatal("data cap closed peer.done")
+		default:
+		}
+		// Reserved control slots remain usable even when all data slots are full.
+		for range maxAgentSSEControlReserve {
+			if !peer.enqueue("agent_close", `{"session":1}`) {
+				t.Fatal("control enqueue failed within reserve")
+			}
+		}
+		// Overflowing the control reserve closes peer.done to detach wedged browser.
+		if peer.enqueue("agent_close", `{"session":1}`) {
+			t.Fatal("control enqueue accepted past reserve")
+		}
+		select {
+		case <-peer.done:
+		default:
+			t.Fatal("expected peer.done closed when control reserve overflowed")
+		}
+	})
+}
+
 func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	exact := strings.Repeat("a", 64) + "\r\n"
 	got, err := readBoundedLine(bufio.NewReaderSize(strings.NewReader(exact), 16), 64)
@@ -479,23 +680,32 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 	}
 
 	peer := newSSEPeer()
-	for range maxAgentSSEQueueLen {
-		if !peer.enqueue("agent_line", "{}") {
-			t.Fatal("ssePeer rejected within capacity")
+	for s := uint64(1); s <= maxAgentRelayClients; s++ {
+		for range maxAgentSSESessionQueueLen {
+			if !peer.enqueueSession("agent_line", s, "{}") {
+				t.Fatalf("ssePeer rejected within data capacity for session %d", s)
+			}
 		}
 	}
-	if peer.enqueue("agent_line", "{}") {
-		t.Fatal("ssePeer accepted beyond capacity")
+	if peer.enqueueSession("agent_line", 1, "{}") {
+		t.Fatal("ssePeer accepted beyond global data capacity")
+	}
+	select {
+	case <-peer.done:
+		t.Fatal("data-plane cap must not close peer.done")
+	default:
 	}
 	peer.close()
 
 	peerBytes := newSSEPeer()
-	chunk33 := strings.Repeat("s", 33<<20)
-	if !peerBytes.enqueue("agent_line", chunk33) {
-		t.Fatal("ssePeer rejected first 33 MiB")
+	chunk16 := strings.Repeat("s", 16<<20)
+	for s := uint64(1); s <= maxAgentRelayClients; s++ {
+		if !peerBytes.enqueueSession("agent_line", s, chunk16) {
+			t.Fatalf("ssePeer rejected 16 MiB on session %d", s)
+		}
 	}
-	if peerBytes.enqueue("agent_line", chunk33) {
-		t.Fatal("ssePeer accepted 66 MiB beyond byte budget")
+	if peerBytes.enqueueSession("agent_line", 5, "x") {
+		t.Fatal("ssePeer accepted beyond 64 MiB global byte budget")
 	}
 	peerBytes.replace()
 	peerBytes.close()

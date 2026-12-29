@@ -3,12 +3,20 @@
 package netimage
 
 import (
+	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("stub round tripper")
+}
 
 func TestDefaultTransportDialControlAndRealtimeProxy(t *testing.T) {
 	// 1. Public-only default transport wires OS Dialer.Control to block loopback
@@ -110,5 +118,50 @@ func TestDefaultTransportDialControlAndRealtimeProxy(t *testing.T) {
 
 	if _, err := pubTr.Proxy(req); !errors.Is(err, ErrHostBlocked) {
 		t.Fatalf("pubTr.Proxy with HTTP_PROXY err = %v, want ErrHostBlocked", err)
+	}
+}
+
+func TestNewDefaultTransportClonesDefaultTransport(t *testing.T) {
+	orig := http.DefaultTransport
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	customBase := &http.Transport{
+		TLSClientConfig:       &tls.Config{ServerName: "custom.example"},
+		ResponseHeaderTimeout: 99 * time.Second,
+	}
+	http.DefaultTransport = customBase
+
+	cloned := newDefaultTransport(normalizeOptions(Options{
+		HostPolicy: HostPolicyPublicOnly,
+		Timeout:    5 * time.Second,
+	}))
+	defer cloned.CloseIdleConnections()
+
+	if cloned == customBase {
+		t.Fatal("newDefaultTransport returned http.DefaultTransport directly without cloning")
+	}
+	if cloned.TLSClientConfig == nil || cloned.TLSClientConfig.ServerName != "custom.example" {
+		t.Fatalf("cloned.TLSClientConfig = %+v, want ServerName custom.example", cloned.TLSClientConfig)
+	}
+	if cloned.TLSClientConfig == customBase.TLSClientConfig {
+		t.Fatal("cloned.TLSClientConfig aliased customBase.TLSClientConfig")
+	}
+	if cloned.ResponseHeaderTimeout != 5*time.Second {
+		t.Fatalf("cloned.ResponseHeaderTimeout = %v, want 5s", cloned.ResponseHeaderTimeout)
+	}
+	if customBase.ResponseHeaderTimeout != 99*time.Second {
+		t.Fatalf("customBase.ResponseHeaderTimeout mutated to %v, want 99s", customBase.ResponseHeaderTimeout)
+	}
+
+	// Non-*http.Transport and typed-nil *http.Transport fall back cleanly to a fresh &http.Transport{}.
+	for _, nonTransport := range []http.RoundTripper{stubRoundTripper{}, (*http.Transport)(nil)} {
+		http.DefaultTransport = nonTransport
+		fb := newDefaultTransport(normalizeOptions(Options{}))
+		if fb == nil || fb.TLSClientConfig != nil || fb.ResponseHeaderTimeout != 15*time.Second {
+			t.Fatalf("fallback transport for %T = %+v", nonTransport, fb)
+		}
+		fb.CloseIdleConnections()
 	}
 }

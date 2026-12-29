@@ -373,6 +373,26 @@ func TestResolveEnvProxySnapshot(t *testing.T) {
 			policy: HostPolicyAny,
 		},
 		{
+			name:      "no_proxy_4in6_prefix_lt_96_does_not_bypass_ipv4",
+			snap:      envProxySnapshot{httpProxy: "http://proxy.local:8080", noProxy: "::ffff:10.0.0.0/80"},
+			reqURL:    mustURL("http://1.1.1.1/a.png"),
+			policy:    HostPolicyAny,
+			wantProxy: "http://proxy.local:8080",
+		},
+		{
+			name:   "no_proxy_4in6_prefix_ge_96_matches_ipv4",
+			snap:   envProxySnapshot{httpProxy: "http://proxy.local:8080", noProxy: "::ffff:198.51.100.0/120"},
+			reqURL: mustURL("http://198.51.100.42/a.png"),
+			policy: HostPolicyAny,
+		},
+		{
+			name:      "no_proxy_4in6_prefix_ge_96_does_not_match_other_ipv4",
+			snap:      envProxySnapshot{httpProxy: "http://proxy.local:8080", noProxy: "::ffff:198.51.100.0/120"},
+			reqURL:    mustURL("http://1.1.1.1/a.png"),
+			policy:    HostPolicyAny,
+			wantProxy: "http://proxy.local:8080",
+		},
+		{
 			name:   "no_proxy_ip_with_port_matches_only_matching_port",
 			snap:   envProxySnapshot{httpProxy: "http://proxy.local:8080", noProxy: "1.1.1.1:8080,[2606:2800:220:1:248:1893:25c8:1946]:443"},
 			reqURL: mustURL("http://1.1.1.1:8080/a.png"),

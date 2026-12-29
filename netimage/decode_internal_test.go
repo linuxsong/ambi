@@ -533,11 +533,11 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	// without tRNS -> ~146.45 MiB (allowed); with 2B tRNS -> ~260.89 MiB (rejected).
 	grayNoTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, nil))
 	grayCfg := image.Config{Width: 5000, Height: 4000, ColorModel: color.Gray16Model}
-	if err := checkDecodeWorksetBudget("png", grayCfg, grayNoTRNS); err != nil {
+	if err := checkDecodeWorksetBudget("png", grayCfg, grayNoTRNS, false); err != nil {
 		t.Fatalf("Gray16 5000x4000 without tRNS err = %v, want nil", err)
 	}
 	grayWithTRNS := with32MiBCap(makeSyntheticPNGHeader(5000, 4000, 16, 0, 0, []byte{0x00, 0x00}))
-	if err := checkDecodeWorksetBudget("png", grayCfg, grayWithTRNS); !errors.Is(err, ErrImageTooLarge) {
+	if err := checkDecodeWorksetBudget("png", grayCfg, grayWithTRNS, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("Gray16 5000x4000 with 2B tRNS err = %v, want ErrImageTooLarge", err)
 	}
 
@@ -575,7 +575,7 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	for _, tc := range adam7Cases {
 		raw := with32MiBCap(makeSyntheticPNGHeader(tc.w, tc.h, 16, 6, 1, nil))
 		cfg := image.Config{Width: int(tc.w), Height: int(tc.h), ColorModel: color.NRGBA64Model}
-		err := checkDecodeWorksetBudget("png", cfg, raw)
+		err := checkDecodeWorksetBudget("png", cfg, raw, false)
 		if tc.wantErr && !errors.Is(err, ErrImageTooLarge) {
 			t.Errorf("Adam7 %dx%d err = %v, want ErrImageTooLarge", tc.w, tc.h, err)
 		}
@@ -587,11 +587,11 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	// 16-bit non-interlaced RGBA64 PNG boundaries with 32 MiB encoded capacity:
 	// 3673x5328 -> 268,402,688 B (allowed); 3673x5329 -> 268,443,648 B (rejected).
 	nonInterlacedOK := with32MiBCap(makeSyntheticPNGHeader(3673, 5328, 16, 2, 0, nil))
-	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5328, ColorModel: color.RGBA64Model}, nonInterlacedOK); err != nil {
+	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5328, ColorModel: color.RGBA64Model}, nonInterlacedOK, false); err != nil {
 		t.Fatalf("RGBA64 3673x5328 err = %v, want nil", err)
 	}
 	nonInterlacedOver := with32MiBCap(makeSyntheticPNGHeader(3673, 5329, 16, 2, 0, nil))
-	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5329, ColorModel: color.RGBA64Model}, nonInterlacedOver); !errors.Is(err, ErrImageTooLarge) {
+	if err := checkDecodeWorksetBudget("png", image.Config{Width: 3673, Height: 5329, ColorModel: color.RGBA64Model}, nonInterlacedOver, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("RGBA64 3673x5329 err = %v, want ErrImageTooLarge", err)
 	}
 
@@ -605,7 +605,7 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	nrgba8SmallRaw := makeSyntheticPNGHeader(8000, 4000, 8, 6, 0, nil)
 	nrgba8Small := make([]byte, len(nrgba8SmallRaw), 1<<20)
 	copy(nrgba8Small, nrgba8SmallRaw)
-	if err := checkDecodeWorksetBudget("png", image.Config{Width: 8000, Height: 4000, ColorModel: color.NRGBAModel}, nrgba8Small); err != nil {
+	if err := checkDecodeWorksetBudget("png", image.Config{Width: 8000, Height: 4000, ColorModel: color.NRGBAModel}, nrgba8Small, false); err != nil {
 		t.Fatalf("8-bit NRGBAModel 8000x4000 (1 MiB cap) err = %v, want nil", err)
 	}
 
@@ -615,10 +615,10 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 		t.Fatalf("8000x4000 progressive 4:4:4 JPEG err = %v, want ErrImageTooLarge", err)
 	}
 	prog420 := makeSyntheticJPEGHeader(0xc2, 8000, 4000, []byte{0x22, 0x11, 0x11}, false)
-	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.YCbCrModel}, prog420); err != nil {
+	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.YCbCrModel}, prog420, false); err != nil {
 		t.Fatalf("8000x4000 progressive 4:2:0 JPEG small cap err = %v, want nil", err)
 	}
-	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.YCbCrModel}, with32MiBCap(prog420)); !errors.Is(err, ErrImageTooLarge) {
+	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.YCbCrModel}, with32MiBCap(prog420), false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("8000x4000 progressive 4:2:0 JPEG 32 MiB cap err = %v, want ErrImageTooLarge", err)
 	}
 
@@ -630,7 +630,7 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	if _, err := decodeImageBytes(t.Context(), cmykBase16M, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("8000x4000 4-comp baseline JPEG (16 MiB cap) err = %v, want ErrImageTooLarge", err)
 	}
-	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.CMYKModel}, cmykBaseRaw); err != nil {
+	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.CMYKModel}, cmykBaseRaw, false); err != nil {
 		t.Fatalf("8000x4000 4-comp baseline JPEG small cap err = %v, want nil", err)
 	}
 	cmykProg := makeSyntheticJPEGHeader(0xc2, 8000, 4000, []byte{0x11, 0x11, 0x11, 0x11}, true)
@@ -641,21 +641,66 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	cmyk420Raw := makeSyntheticJPEGHeader(0xc0, 8000, 4000, []byte{0x22, 0x11, 0x11, 0x22}, true)
 	cmyk42016M := make([]byte, len(cmyk420Raw), 16<<20)
 	copy(cmyk42016M, cmyk420Raw)
-	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.CMYKModel}, cmyk42016M); !errors.Is(err, ErrImageTooLarge) {
+	if err := checkDecodeWorksetBudget("jpeg", image.Config{Width: 8000, Height: 4000, ColorModel: color.CMYKModel}, cmyk42016M, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("8000x4000 4-comp 4:2:0 JPEG (16 MiB cap) err = %v, want ErrImageTooLarge", err)
+	}
+
+	// Simultaneous progressive + applyBlack 4-comp CMYK/YCCK 5000x4000 4:2:0 (~315.12 MiB > 256 MiB).
+	cmykProg420 := makeSyntheticJPEGHeader(0xc2, 5000, 4000, []byte{0x22, 0x11, 0x11, 0x22}, true)
+	if _, err := decodeImageBytes(t.Context(), cmykProg420, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("5000x4000 progressive 4-comp 4:2:0 JPEG err = %v, want ErrImageTooLarge", err)
+	}
+
+	// Simultaneous progressive + convertToRGB 3-comp RGB 6000x4000 4:2:0 (~263.22 MiB > 256 MiB):
+	// both 'R','G','B' component IDs and APP14 Adobe transform=0 (before or after SOF) must be
+	// rejected pre-decode, while a paired 6000x4000 progressive 4:2:0 JFIF YCbCr (~171.67 MiB) passes.
+	rgbProgIDs := makeSyntheticRGBJPEGHeader(0xc2, 6000, 4000, []byte{0x22, 0x11, 0x11}, 0)
+	if _, err := decodeImageBytes(t.Context(), rgbProgIDs, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 progressive RGB ('R','G','B') JPEG err = %v, want ErrImageTooLarge", err)
+	}
+	rgbProgAdobe := makeSyntheticRGBJPEGHeader(0xc2, 6000, 4000, []byte{0x22, 0x11, 0x11}, 1)
+	if _, err := decodeImageBytes(t.Context(), rgbProgAdobe, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 progressive RGB (APP14 transform=0) JPEG err = %v, want ErrImageTooLarge", err)
+	}
+	rgbProgPostSOFApp14 := makeSyntheticRGBJPEGHeader(0xc2, 6000, 4000, []byte{0x22, 0x11, 0x11}, 2)
+	if err := checkJPEGWorksetBudget(rgbProgPostSOFApp14, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 progressive RGB (post-SOF APP14) err = %v, want ErrImageTooLarge", err)
+	}
+	ycbcrProg6000 := makeSyntheticJPEGHeader(0xc2, 6000, 4000, []byte{0x22, 0x11, 0x11}, false)
+	if err := checkJPEGWorksetBudget(ycbcrProg6000, false); err != nil {
+		t.Fatalf("6000x4000 progressive JFIF YCbCr 4:2:0 err = %v, want nil", err)
+	}
+
+	// Baseline 3-comp RGB 8000x4000 4:2:0 (16 MiB cap) + EXIF Orientation 6:
+	// ignoreOrientation=false hits dual-RGBA peak (~260.14 MiB > 256 MiB); ignoreOrientation=true passes (~183.85 MiB).
+	rgbBaseOrientRaw := injectJPEGEXIFOrientation(
+		makeSyntheticRGBJPEGHeader(0xc0, 8000, 4000, []byte{0x22, 0x11, 0x11}, 0),
+		true, 6,
+	)
+	rgbBaseOrient16M := make([]byte, len(rgbBaseOrientRaw), 16<<20)
+	copy(rgbBaseOrient16M, rgbBaseOrientRaw)
+	if _, err := decodeImageBytes(t.Context(), rgbBaseOrient16M, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("8000x4000 baseline RGB + EXIF orient=6 (16 MiB cap) err = %v, want ErrImageTooLarge", err)
+	}
+	if err := checkJPEGWorksetBudget(rgbBaseOrient16M, true); err != nil {
+		t.Fatalf("8000x4000 baseline RGB + ignoreOrientation=true err = %v, want nil", err)
+	}
+	rgbSmallBase := makeSyntheticRGBJPEGHeader(0xc0, 64, 64, []byte{0x11, 0x11, 0x11}, 1)
+	if err := checkJPEGWorksetBudget(rgbSmallBase, false); err != nil {
+		t.Fatalf("64x64 baseline RGB JPEG err = %v, want nil", err)
 	}
 
 	// 1-comp grayscale JPEG, flex subsampling JPEG, non-standard ratio, and malformed/truncated JPEG SOF handling.
 	grayJPEG := makeSyntheticJPEGHeader(0xc0, 64, 64, []byte{0x22}, false)
-	if err := checkJPEGWorksetBudget(grayJPEG); err != nil {
+	if err := checkJPEGWorksetBudget(grayJPEG, false); err != nil {
 		t.Fatalf("1-comp JPEG budget err = %v", err)
 	}
 	flexJPEG := makeSyntheticJPEGHeader(0xc0, 64, 64, []byte{0x22, 0x21, 0x11}, false)
-	if err := checkJPEGWorksetBudget(flexJPEG); err != nil {
+	if err := checkJPEGWorksetBudget(flexJPEG, false); err != nil {
 		t.Fatalf("flex subsampling JPEG budget err = %v", err)
 	}
 	nonDivJPEG := makeSyntheticJPEGHeader(0xc0, 64, 64, []byte{0x44, 0x11, 0x11}, false)
-	if err := checkJPEGWorksetBudget(nonDivJPEG); err != nil {
+	if err := checkJPEGWorksetBudget(nonDivJPEG, false); err != nil {
 		t.Fatalf("non-standard ratio 0x44 JPEG budget err = %v", err)
 	}
 	if _, ok := parseJPEGSOFInfo([]byte{0x00, 0x01}); ok {
@@ -676,6 +721,24 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	if _, ok := parseJPEGSOFInfo([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02}); ok {
 		t.Fatal("APP0-only EOF JPEG parsed SOF")
 	}
+	// Duplicate SOF and invalid SOF payload inside marker stream must reject cleanly.
+	dupSOF := []byte{
+		0xff, 0xd8,
+		0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0,
+		0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0,
+		0xff, 0xd9,
+	}
+	if _, ok := parseJPEGSOFInfo(dupSOF); ok {
+		t.Fatal("duplicate SOF JPEG parsed SOF")
+	}
+	badSOFInStream := []byte{
+		0xff, 0xd8,
+		0xff, 0xc0, 0x00, 0x0e, 8, 0, 1, 0, 1, 2, 1, 0x11, 0, 2, 0x11, 0,
+		0xff, 0xd9,
+	}
+	if _, ok := parseJPEGSOFInfo(badSOFInStream); ok {
+		t.Fatal("2-comp SOF inside stream parsed SOF")
+	}
 	if _, ok := decodeJPEGSOFSegment([]byte{8, 0}, false); ok {
 		t.Fatal("short SOF payload succeeded")
 	}
@@ -691,23 +754,38 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	}) {
 		t.Fatal("non-divisible sampling reported as standard")
 	}
-	if err := checkJPEGWorksetBudget([]byte{0xff, 0xd8, 0xff, 0xd9}); err != nil {
+	if err := checkJPEGWorksetBudget([]byte{0xff, 0xd8, 0xff, 0xd9}, false); err != nil {
 		t.Fatalf("no-SOF JPEG should defer to jpeg.Decode, got %v", err)
+	}
+	if err := verifyPeakBudget(math.MaxInt64, 1); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("verifyPeakBudget overflow err = %v, want ErrImageTooLarge", err)
 	}
 
 	// Post-decode workset budget: legal 8000x4000 4:2:0 YCbCr with 32 MiB encoded cap MUST pass (~199.85 MiB <= 256 MiB),
-	// and NYCbCrA accounts for all 4 actual plane caps.
+	// NYCbCrA accounts for all 4 actual plane caps, and forceAlloc prevents canonical RGBA short-circuiting.
 	ycbcr32MP := image.NewYCbCr(image.Rect(0, 0, 8000, 4000), image.YCbCrSubsampleRatio420)
 	enc32M := make([]byte, 16, maxEncodedBytes)
-	if err := checkPostDecodeWorksetBudget(enc32M, ycbcr32MP, 8000, 4000); err != nil {
+	if err := checkPostDecodeWorksetBudget(enc32M, ycbcr32MP, 8000, 4000, false); err != nil {
 		t.Fatalf("8000x4000 4:2:0 YCbCr with 32 MiB encoded cap err = %v, want nil", err)
 	}
 	nycbcra := image.NewNYCbCrA(image.Rect(0, 0, 64, 64), image.YCbCrSubsampleRatio420)
-	if err := checkPostDecodeWorksetBudget(enc32M, nycbcra, 64, 64); err != nil {
+	if err := checkPostDecodeWorksetBudget(enc32M, nycbcra, 64, 64, false); err != nil {
 		t.Fatalf("64x64 4:2:0 NYCbCrA err = %v, want nil", err)
 	}
-	if err := checkPostDecodeWorksetBudget(enc32M, nycbcra, 9000, 1); !errors.Is(err, ErrImageTooLarge) {
+	if err := checkPostDecodeWorksetBudget(enc32M, nycbcra, 9000, 1, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("oversized targetW post-decode err = %v, want ErrImageTooLarge", err)
+	}
+	canonSmallRGBA := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	if err := checkPostDecodeWorksetBudget(enc32M, canonSmallRGBA, 8, 8, false); err != nil {
+		t.Fatalf("canonical RGBA forceAlloc=false err = %v, want nil", err)
+	}
+	if err := checkPostDecodeWorksetBudget(enc32M, canonSmallRGBA, 8, 8, true); err != nil {
+		t.Fatalf("canonical small RGBA forceAlloc=true err = %v, want nil", err)
+	}
+	virtual32MPRGBA := &image.RGBA{Rect: image.Rect(0, 0, 8000, 4000), Stride: 8000 * 4}
+	enc16M := make([]byte, 16, 16<<20)
+	if err := checkPostDecodeWorksetBudget(enc16M, virtual32MPRGBA, 8000, 4000, true); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("8000x4000 RGBA forceAlloc=true (16 MiB cap) err = %v, want ErrImageTooLarge", err)
 	}
 	if alignPage64(0) != 0 {
 		t.Fatalf("alignPage64(0) = %d, want 0", alignPage64(0))
@@ -909,6 +987,38 @@ func makeSyntheticJPEGHeader(sofMarker byte, w, h uint16, hv []byte, adobeCMYK b
 	return out.Bytes()
 }
 
+// makeSyntheticRGBJPEGHeader builds a 3-component non-JFIF RGB JPEG header.
+// adobeMode: 0 = 'R','G','B' component IDs, 1 = APP14 Adobe transform=0 before SOF,
+// 2 = APP14 Adobe transform=0 after SOF and before SOS.
+func makeSyntheticRGBJPEGHeader(sofMarker byte, w, h uint16, hv []byte, adobeMode int) []byte {
+	var out bytes.Buffer
+	out.Write([]byte{0xff, 0xd8}) // SOI (no JFIF)
+	compIDs := []byte{'R', 'G', 'B'}
+	app14 := []byte{0xff, 0xee, 0x00, 0x0e, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0}
+	if adobeMode > 0 {
+		compIDs = []byte{1, 2, 3}
+	}
+	if adobeMode == 1 {
+		out.Write(app14)
+	}
+	segLen := uint16(2 + 6 + 3*len(hv))
+	out.Write([]byte{0xff, sofMarker, byte(segLen >> 8), byte(segLen)})
+	out.Write([]byte{8, byte(h >> 8), byte(h), byte(w >> 8), byte(w), byte(len(hv))})
+	for i, factor := range hv {
+		out.Write([]byte{compIDs[i], factor, 0})
+	}
+	if adobeMode == 2 {
+		out.Write(app14)
+	}
+	sosLen := uint16(2 + 4 + 2*len(hv))
+	out.Write([]byte{0xff, 0xda, byte(sosLen >> 8), byte(sosLen), byte(len(hv))})
+	for i := range hv {
+		out.Write([]byte{compIDs[i], 0})
+	}
+	out.Write([]byte{0, 63, 0, 0xff, 0xd9})
+	return out.Bytes()
+}
+
 func injectJPEGEXIFOrientation(jpegData []byte, le bool, orient uint16) []byte {
 	var bo binary.ByteOrder = binary.LittleEndian
 	hdr := "II\x2a\x00"
@@ -1021,6 +1131,15 @@ func TestJPEGEXIFOrientations1To8(t *testing.T) {
 	count3EXIF := injectJPEGEXIFOrientationWithCount(baseJPEG.Bytes(), 3, 6)
 	if got := jpegOrientation(count3EXIF); got != 1 {
 		t.Fatalf("EXIF orientation with count=3 returned %d, want 1 (must reject count!=1)", got)
+	}
+
+	// Stuffed 0xff 0x00 marker bytes before APP1 must be skipped without aborting scan.
+	withEXIF6 := injectJPEGEXIFOrientation(baseJPEG.Bytes(), true, 6)
+	withStuffedZero := make([]byte, 0, len(withEXIF6)+2)
+	withStuffedZero = append(withStuffedZero, 0xff, 0xd8, 0xff, 0x00)
+	withStuffedZero = append(withStuffedZero, withEXIF6[2:]...)
+	if got := jpegOrientation(withStuffedZero); got != 6 {
+		t.Fatalf("jpegOrientation with 0xff 0x00 stuffing = %d, want 6", got)
 	}
 }
 

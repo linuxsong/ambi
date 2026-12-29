@@ -20,19 +20,26 @@ func newDefaultTransport(cfg normalizedOptions) *http.Transport {
 		dialer.Control = controlPublicIPOnly
 	}
 	policy := cfg.hostPolicy
-	return &http.Transport{
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			return resolveEnvProxy(readEnvProxySnapshot(), req.URL, policy)
-		},
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          max(32, cfg.maxConcurrent*4),
-		MaxIdleConnsPerHost:   max(6, cfg.maxConcurrentPerHost),
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: cfg.responseHeaderTimeout,
-		IdleConnTimeout:       60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	tr := baseDefaultTransport()
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		return resolveEnvProxy(readEnvProxySnapshot(), req.URL, policy)
 	}
+	tr.DialContext = dialer.DialContext
+	tr.ForceAttemptHTTP2 = true
+	tr.MaxIdleConns = max(32, cfg.maxConcurrent*4)
+	tr.MaxIdleConnsPerHost = max(6, cfg.maxConcurrentPerHost)
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	tr.ResponseHeaderTimeout = cfg.responseHeaderTimeout
+	tr.IdleConnTimeout = 60 * time.Second
+	tr.ExpectContinueTimeout = 1 * time.Second
+	return tr
+}
+
+func baseDefaultTransport() *http.Transport {
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		return base.Clone()
+	}
+	return &http.Transport{}
 }
 
 func applyPlatformRequestHeaders(req *http.Request, userAgent string) {

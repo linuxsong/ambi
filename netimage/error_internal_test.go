@@ -23,6 +23,14 @@ func (e fakeTimeoutNetErr) Error() string   { return e.msg }
 func (e fakeTimeoutNetErr) Timeout() bool   { return e.timeout }
 func (e fakeTimeoutNetErr) Temporary() bool { return false }
 
+type uncomparableWrapErr struct {
+	tags  []string
+	inner error
+}
+
+func (e uncomparableWrapErr) Error() string { return e.inner.Error() }
+func (e uncomparableWrapErr) Unwrap() error { return e.inner }
+
 func TestHTTPErrorNoUntrustedReasonPhrase(t *testing.T) {
 	if got := formatHTTPStatus(http.StatusForbidden); got != "403 Forbidden" {
 		t.Fatalf("formatHTTPStatus(403) = %q, want 403 Forbidden", got)
@@ -96,6 +104,29 @@ func TestSanitizeURLStringAndErrorRecursive(t *testing.T) {
 	alreadyClean := &url.Error{Op: "Get", URL: "https://cdn.example.com", Err: errors.New("eof")}
 	if got := sanitizeError(alreadyClean); any(got) != any(alreadyClean) {
 		t.Fatalf("already clean error was unnecessarily cloned")
+	}
+
+	// Typed nil *url.Error (direct and wrapped) must not panic and returns errNilURLError.
+	var typedNil *url.Error
+	if got := sanitizeError(typedNil); !errors.Is(got, errNilURLError) {
+		t.Fatalf("sanitizeError(typedNil) = %v, want errNilURLError", got)
+	}
+	if got := sanitizeError(fmt.Errorf("wrap: %w", typedNil)); !errors.Is(got, errNilURLError) {
+		t.Fatalf("sanitizeError(wrapped typedNil) = %v, want errNilURLError", got)
+	}
+
+	// Uncomparable error wrapper around *url.Error must not panic and must redact secret URL.
+	uncomp := uncomparableWrapErr{
+		tags: []string{"x"},
+		inner: &url.Error{
+			Op:  "Get",
+			URL: "https://cdn.example.com/a?tok=SECRET",
+			Err: errors.New("boom"),
+		},
+	}
+	gotUncomp := sanitizeError(uncomp)
+	if strings.Contains(gotUncomp.Error(), "SECRET") || !strings.Contains(gotUncomp.Error(), "boom") {
+		t.Fatalf("sanitizeError(uncomparableWrapErr) = %q, want redacted URL preserving boom", gotUncomp.Error())
 	}
 }
 

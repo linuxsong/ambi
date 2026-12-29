@@ -808,7 +808,7 @@ func tiffGrowthScratch(blockMaxDataSize, overhead, fixedMargin int64) (int64, bo
 	return safeAdd64(fourAligned, fixedMargin)
 }
 
-func checkDecodeWorksetBudget(format string, cfg image.Config, data []byte) error {
+func checkDecodeWorksetBudget(format string, cfg image.Config, data []byte, ignoreOrientation bool) error {
 	if format == "tiff" {
 		return checkTIFFWorksetBudget(data)
 	}
@@ -821,7 +821,7 @@ func checkDecodeWorksetBudget(format string, cfg image.Config, data []byte) erro
 			return checkPNGWorksetBudget(cfg, data)
 		}
 	case "jpeg":
-		return checkJPEGWorksetBudget(data)
+		return checkJPEGWorksetBudget(data, ignoreOrientation)
 	}
 	return nil
 }
@@ -872,18 +872,26 @@ type jpegSOFInfo struct {
 	maxH        int
 	maxV        int
 	progressive bool
+	isRGB       bool
 	comps       [4]jpegCompInfo
+	compIDs     [4]byte
 }
 
 func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
 		return jpegSOFInfo{}, false
 	}
+	var info jpegSOFInfo
+	hasSOF := false
+	jfif := false
+	adobeValid := false
+	var adobeTransform byte
+
 	i := 2
 	for i < len(data) {
 		marker, next, ok := nextJPEGMarker(data, i)
 		if !ok || marker == 0xd9 || marker == 0xda {
-			return jpegSOFInfo{}, false
+			break
 		}
 		if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 || marker == 0x00 {
 			i = next
@@ -896,12 +904,38 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 		if segLen < 2 || next+segLen > len(data) {
 			return jpegSOFInfo{}, false
 		}
-		if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
-			return decodeJPEGSOFSegment(data[next+2:next+segLen], marker == 0xc2)
+		payload := data[next+2 : next+segLen]
+		switch marker {
+		case 0xc0, 0xc1, 0xc2:
+			if hasSOF {
+				return jpegSOFInfo{}, false
+			}
+			parsed, valid := decodeJPEGSOFSegment(payload, marker == 0xc2)
+			if !valid {
+				return jpegSOFInfo{}, false
+			}
+			info = parsed
+			hasSOF = true
+		case 0xe0:
+			if len(payload) >= 5 && string(payload[:5]) == "JFIF\x00" {
+				jfif = true
+			}
+		case 0xee:
+			if len(payload) >= 12 && string(payload[:5]) == "Adobe" {
+				adobeValid = true
+				adobeTransform = payload[11]
+			}
 		}
 		i = next + segLen
 	}
-	return jpegSOFInfo{}, false
+	if !hasSOF {
+		return jpegSOFInfo{}, false
+	}
+	if info.nComp == 3 && !jfif {
+		info.isRGB = (adobeValid && adobeTransform == 0) ||
+			(info.compIDs[0] == 'R' && info.compIDs[1] == 'G' && info.compIDs[2] == 'B')
+	}
+	return info, true
 }
 
 func nextJPEGMarker(data []byte, i int) (marker byte, next int, ok bool) {
@@ -932,6 +966,7 @@ func decodeJPEGSOFSegment(payload []byte, progressive bool) (jpegSOFInfo, bool) 
 		progressive: progressive,
 	}
 	for idx := range nComp {
+		info.compIDs[idx] = payload[6+3*idx]
 		hv := payload[6+3*idx+1]
 		h, v := int(hv>>4), int(hv&0x0f)
 		if nComp == 1 {
@@ -946,7 +981,7 @@ func decodeJPEGSOFSegment(payload []byte, progressive bool) (jpegSOFInfo, bool) 
 	return info, info.width > 0 && info.height > 0 && info.maxH > 0 && info.maxV > 0
 }
 
-func checkJPEGWorksetBudget(data []byte) error {
+func checkJPEGWorksetBudget(data []byte, ignoreOrientation bool) error {
 	info, ok := parseJPEGSOFInfo(data)
 	if !ok {
 		return nil
@@ -958,8 +993,9 @@ func checkJPEGWorksetBudget(data []byte) error {
 	planeSpan, blackSpan := jpegPlaneSpans(info, mxx, myy)
 	progSpan := jpegProgressiveCoeffSpan(info, mxx, myy)
 	targetRGBASpan := alignPage64(4 * int64(info.width) * int64(info.height))
+	needsOrient := !ignoreOrientation && jpegOrientation(data) >= 2
 
-	return verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan, info.nComp)
+	return verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan, info.nComp, info.isRGB, needsOrient)
 }
 
 func jpegPlaneSpans(info jpegSOFInfo, mxx, myy int64) (planeSpan, blackSpan int64) {
@@ -1014,22 +1050,42 @@ func jpegProgressiveCoeffSpan(info jpegSOFInfo, mxx, myy int64) int64 {
 	return total
 }
 
-func verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan int64, nComp int) error {
-	// Phase 1: decoding into YCbCr/Gray (+ blackPix for 4-comp) + progressive coefficient buffers.
-	decodeImgSpan := planeSpan + blackSpan
-	if err := verifyTwoPhaseBudget(encodedResident, decodeImgSpan, progSpan, 0); err != nil {
-		return err
+func verifyPeakBudget(terms ...int64) error {
+	var total int64
+	for _, t := range terms {
+		var ok bool
+		total, ok = safeAdd64(total, t)
+		if !ok || total > maxDecodeWorksetBytes {
+			return ErrImageTooLarge
+		}
 	}
-	// Phase 2: 4-comp applyBlack holds YCbCr + blackPix + CMYK (4 B/px) simultaneously,
-	// then toCanonicalRGBA holds CMYK + target RGBA simultaneously.
+	return nil
+}
+
+func verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan int64, nComp int, isRGB, needsOrient bool) error {
+	decodeImgSpan := planeSpan + blackSpan
 	if nComp == 4 {
-		if err := verifyTwoPhaseBudget(encodedResident, decodeImgSpan, targetRGBASpan, 0); err != nil {
+		// In Go image/jpeg, progCoeffs remains live across applyBlack until Decode returns,
+		// so encoded + YCbCr + blackPix + progCoeffs + CMYK all coexist simultaneously.
+		if err := verifyPeakBudget(encodedResident, decodeImgSpan, progSpan, targetRGBASpan); err != nil {
 			return err
 		}
-		return verifyTwoPhaseBudget(encodedResident, targetRGBASpan, 0, targetRGBASpan)
+		return verifyPeakBudget(encodedResident, targetRGBASpan, targetRGBASpan)
 	}
-	// Phase 2 for 1-comp / 3-comp: decoded planes + target RGBA coexist during conversion.
-	return verifyTwoPhaseBudget(encodedResident, planeSpan, 0, targetRGBASpan)
+	if nComp == 3 && isRGB {
+		// In Go image/jpeg, progCoeffs remains live across convertToRGB until Decode returns,
+		// so encoded + YCbCr + progCoeffs + RGBA all coexist simultaneously.
+		if err := verifyPeakBudget(encodedResident, planeSpan, progSpan, targetRGBASpan); err != nil {
+			return err
+		}
+		if needsOrient {
+			// applyJPEGOrientation allocates a second full RGBA alongside the decoded RGBA.
+			return verifyPeakBudget(encodedResident, targetRGBASpan, targetRGBASpan)
+		}
+		return nil
+	}
+	// Standard 1-comp Gray / 3-comp YCbCr: phase 1 (decode + progCoeffs), phase 2 (planes + target RGBA).
+	return verifyTwoPhaseBudget(encodedResident, planeSpan, progSpan, targetRGBASpan)
 }
 
 func isPNGAdam7(data []byte) bool {
@@ -1083,7 +1139,7 @@ func verifyTwoPhaseBudget(encodedResident, decodedSpan, scratch, targetRGBASpan 
 	return nil
 }
 
-func checkPostDecodeWorksetBudget(data []byte, img image.Image, targetW, targetH int) error {
+func checkPostDecodeWorksetBudget(data []byte, img image.Image, targetW, targetH int, forceAlloc bool) error {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if err := checkImageDimensions(w, h); err != nil {
@@ -1092,7 +1148,7 @@ func checkPostDecodeWorksetBudget(data []byte, img image.Image, targetW, targetH
 	if err := checkImageDimensions(targetW, targetH); err != nil {
 		return err
 	}
-	if isCanonicalRGBAImage(img) && targetW == w && targetH == h {
+	if !forceAlloc && isCanonicalRGBAImage(img) && targetW == w && targetH == h {
 		return nil
 	}
 	encodedResident := alignPage64(int64(cap(data)))
@@ -1234,7 +1290,7 @@ func decodeImageBytes(ctx context.Context, data []byte, ignoreOrientation bool) 
 				return nil, err
 			}
 		}
-		if err := checkDecodeWorksetBudget(format, cfg, data); err != nil {
+		if err := checkDecodeWorksetBudget(format, cfg, data, ignoreOrientation); err != nil {
 			return nil, err
 		}
 		img, err := decodePixelsByFormat(ctx, format, data)
@@ -1247,20 +1303,27 @@ func decodeImageBytes(ctx context.Context, data []byte, ignoreOrientation bool) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		targetW, targetH := img.Bounds().Dx(), img.Bounds().Dy()
+		b := img.Bounds()
+		w, h := b.Dx(), b.Dy()
+		targetW, targetH := w, h
+		orient := 1
+		if format == "jpeg" && !ignoreOrientation {
+			orient = jpegOrientation(data)
+		}
 		if format == "gif" {
 			targetW, targetH = cfg.Width, cfg.Height
+		} else if orient >= 5 && orient <= 8 {
+			targetW, targetH = h, w
 		}
-		if err := checkPostDecodeWorksetBudget(data, img, targetW, targetH); err != nil {
+		forceAlloc := format == "gif" || (orient >= 2 && orient <= 8)
+		if err := checkPostDecodeWorksetBudget(data, img, targetW, targetH, forceAlloc); err != nil {
 			return nil, err
 		}
 		if format == "gif" {
 			return composeGIFFirstFrame(img, cfg.Width, cfg.Height), nil
 		}
-		if format == "jpeg" && !ignoreOrientation {
-			if orient := jpegOrientation(data); orient >= 2 && orient <= 8 {
-				return applyJPEGOrientation(img, orient), nil
-			}
+		if orient >= 2 && orient <= 8 {
+			return applyJPEGOrientation(img, orient), nil
 		}
 		return toCanonicalRGBA(img), nil
 	})

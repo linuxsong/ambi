@@ -161,8 +161,8 @@ func prefixContainsUnmapped(prefix netip.Prefix, addr netip.Addr) bool {
 	if prefix.Contains(addr) {
 		return true
 	}
-	if prefix.Addr().Is4In6() {
-		unmappedPrefix := netip.PrefixFrom(prefix.Addr().Unmap(), max(0, prefix.Bits()-96))
+	if prefix.Bits() >= 96 && prefix.Addr().Is4In6() {
+		unmappedPrefix := netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
 		return unmappedPrefix.Contains(addr)
 	}
 	return false

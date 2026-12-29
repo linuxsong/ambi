@@ -28,6 +28,7 @@ var (
 	errNilResponse      = errors.New("netimage: transport returned nil response")
 	errNilResponseBody  = errors.New("netimage: transport returned nil response body")
 	errCGIHTTPProxy     = errors.New("netimage: refusing to use HTTP_PROXY in CGI environment")
+	errNilURLError      = errors.New("netimage: nil url error")
 )
 
 // HTTPError represents a non-200 HTTP response status. Status and Error() are
@@ -91,6 +92,9 @@ func sanitizeErrorChanged(err error) (error, bool) {
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) && any(err) == any(ue) {
+		if ue == nil {
+			return errNilURLError, true
+		}
 		sanitizedURL := sanitizeURLString(ue.URL)
 		inner, innerChanged := sanitizeErrorChanged(ue.Err)
 		if sanitizedURL == ue.URL && !innerChanged {

@@ -2600,6 +2600,98 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			t.Fatalf("pinnedTrackViewport(overPhys nextXFL) = %+v, want zero Rect{}", got)
 		}
 
+		// Extreme finite wide rect whose endpoints are both finite in float32, yet x1-x0 rounds to +Inf
+		// (2^128 - 0.5*2^104 -> +Inf by IEEE-754 round-to-nearest-even): all 4 projection/unprojection
+		// helpers must fail closed to Rect{} without leaking +Inf.
+		extremeRect := Rect{X: float32(-1.5 * math.Ldexp(1, 104)), Y: 0, Width: math.MaxFloat32, Height: 40}
+		if !isFiniteBox(extremeRect) {
+			t.Fatalf("precondition failed: extremeRect must be finite, got %+v", extremeRect)
+		}
+		if got := pinnedTrackViewport(shiftedM, pinnedZoneStart, extremeRect); got != (Rect{}) {
+			t.Fatalf("pinnedTrackViewport(extremeRect) leaked non-zero/non-finite rect: %+v", got)
+		}
+		if got := shiftedM.projectZoneRect(pinnedZoneStart, extremeRect); got != (Rect{}) {
+			t.Fatalf("projectZoneRect(extremeRect) leaked non-zero/non-finite rect: %+v", got)
+		}
+		if got := projectWindowRectX(extremeRect, 100, 1); got != (Rect{}) {
+			t.Fatalf("projectWindowRectX(extremeRect) leaked non-zero/non-finite rect: %+v", got)
+		}
+		if got := projectRectToScrollLocalX(extremeRect, 0, -100, 1); got != (Rect{}) {
+			t.Fatalf("projectRectToScrollLocalX(extremeRect) leaked non-zero/non-finite rect: %+v", got)
+		}
+
+		// 7. Static safety-domain alignment in pinnedGeomFitsStrictBounds and evalPinnedRowCandidate
+		// ensures ScrollIntoView / Summary degrade identically to Paint / HitTest outside D4670 bounds.
+		if !pinnedGeomFitsStrictBounds(maxLogGeom, maxLogRow, srcPad) {
+			t.Fatal("exact 1<<21 logical boundary must pass pinnedGeomFitsStrictBounds")
+		}
+		if pinnedGeomFitsStrictBounds(geom, Rect{X: 0, Y: 0, Width: overLog, Height: 40}, srcPad) {
+			t.Fatal("rowCB exceeding 1<<21 must fail pinnedGeomFitsStrictBounds")
+		}
+		if pinnedGeomFitsStrictBounds(geom, rowCB, Rect{X: 0, Y: 0, Width: overLog, Height: 40}) {
+			t.Fatal("srcPadBox exceeding 1<<21 must fail pinnedGeomFitsStrictBounds")
+		}
+		if pinnedGeomFitsStrictBounds(pinnedRowGeom{hasStart: true, startMinX: 0, startMaxX: 80, startW: overLog}, rowCB, srcPad) {
+			t.Fatal("left zone width exceeding 1<<21 must fail pinnedGeomFitsStrictBounds")
+		}
+		if pinnedGeomFitsStrictBounds(pinnedRowGeom{hasEnd: true, endMinX: 520, endMaxX: 600, endW: overLog}, rowCB, srcPad) {
+			t.Fatal("right zone width exceeding 1<<21 must fail pinnedGeomFitsStrictBounds")
+		}
+
+		// End-to-end headless check: row exceeding 1<<21 logical width degenerates at binding time
+		// (sourceID == 0), so ScrollIntoView on a center child uses raw viewport without sticky deduction.
+		overRef := NewRef()
+		overRoot := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisHorizontal,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: overRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("over-l").Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build()),
+				Div().ID("over-c").Style(NewStyle().Width(100).Height(40).Build()),
+				Div().Style(NewStyle().Width(2_200_000).Height(40).Build()),
+				Div().ID("over-r").Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build()),
+			).ID("over-row").Style(NewStyle().Width(2_200_260).Height(40).Build()),
+		}).ID("over-sv").Ref(overRef).Style(NewStyle().Width(320).Height(80).Build())
+		hcOver := newPinnedHeadless(t, overRoot, 320, 80, 1)
+		assertPinnedVerifyOK(t, hcOver, "over-domain-degenerated-binding")
+		overTree := hcOver.win.pipeline.tree
+		overRow := mustFindPinnedNode(t, overTree, "over-row")
+		if isPinnedRowActive(overRow) {
+			t.Fatalf("over-domain row must degenerate at binding time, got sourceID=%d", overRow.pinnedRowCold().sourceID)
+		}
+		overSV := mustFindPinnedNode(t, overTree, "over-sv")
+		overCenter := mustFindPinnedNode(t, overTree, "over-c")
+		overSV.scrollCold().offset.X = 200
+		if rules := collectPinnedRevealRules(overCenter, nil); rules.count != 0 {
+			t.Fatalf("degenerated over-domain row must emit 0 reveal rules, got %d", rules.count)
+		}
+		// Without sticky left deduction (leftW=80), revealing over-c at X=80 needs offset=80 (not 0).
+		if gotOff := computeScrollIntoNodeOffset(overTree, overSV, overSV.scrollCold(), overCenter); gotOff.X != 80 {
+			t.Fatalf("ScrollIntoView on degenerated over-domain center = %v, want 80 (no sticky deduction)", gotOff.X)
+		}
+
+		// Out-of-domain scale and rowPadBox exceeding 1<<21 (with safe rowCB via padding) must also fail candidate eval.
+		safeRef := NewRef()
+		padRoot := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisHorizontal,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: safeRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build()),
+				Div().Style(NewStyle().Width(400).Height(40).Build()),
+				Div().Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build()),
+			).ID("cand-row").Style(NewStyle().Width(560).Height(40).Build()),
+		}).ID("cand-sv").Ref(safeRef).Style(NewStyle().Width(320).Height(80).Build())
+		hcCand := newPinnedHeadless(t, padRoot, 320, 80, 1)
+		candPipe := hcCand.win.pipeline
+		candRow := mustFindPinnedNode(t, candPipe.tree, "cand-row")
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1e-4, false); sid != 0 {
+			t.Fatalf("evalPinnedRowCandidate(scale=1e-4) = %d, want 0", sid)
+		}
+		// Simulate rowPadBox > 1<<21 while rowCB <= 1<<21 via padding on a synthetic layout box.
+		candRow.bounds = Rect{X: 0, Y: 0, Width: pinnedSafeMaxLogicalCoord + 20, Height: 40}
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1, false); sid != 0 {
+			t.Fatalf("evalPinnedRowCandidate(over-domain rowPadBox) = %d, want 0", sid)
+		}
+
 		// Consumer-level Paint & Canvas check: non-finite childViewport degrades to
 		// uncropped Rect{} so valid pinned track children still paint and pass canvas check with 0 non-finite quads.
 		scrollRef := NewRef()

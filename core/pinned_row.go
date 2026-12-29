@@ -710,7 +710,7 @@ func (p *framePipeline) syncPinnedRowBatch(batch *pinnedSyncBatch, st *presentRe
 	// Step A: evaluate every row's independent candidate binding and record unconditionally (including 0).
 	for idx := range batch.entries {
 		row := batch.entries[idx].row
-		candSourceID, candGeom := p.evalPinnedRowCandidate(row, st, s, forceEmpty)
+		candSourceID, candGeom := p.evalPinnedRowCandidate(row, st, s, scale, forceEmpty)
 		batch.entries[idx].candSourceID = candSourceID
 		batch.entries[idx].candGeom = candGeom
 		batch.candByID[row.id] = candSourceID
@@ -750,8 +750,8 @@ func (p *framePipeline) hasSameSourcePinnedAncestor(row *RenderNode, sourceID No
 	return false
 }
 
-func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentRestartState, s *overlayScratch, forceEmpty bool) (NodeID, pinnedRowGeom) {
-	if forceEmpty || row == nil || row.flags&(flagDead|flagHidden|flagScrollable) != 0 {
+func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentRestartState, s *overlayScratch, scale float32, forceEmpty bool) (NodeID, pinnedRowGeom) {
+	if forceEmpty || !isSafePinnedScale(scale) || row == nil || row.flags&(flagDead|flagHidden|flagScrollable) != 0 {
 		return 0, pinnedRowGeom{}
 	}
 	pr := row.pinnedRowCold()
@@ -785,7 +785,7 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 	if geom.overflowedCounts || (!geom.hasStart && !geom.hasEnd) {
 		return 0, pinnedRowGeom{}
 	}
-	if !pinnedGeomFitsStrictBounds(geom, rowContentBox(row), nodePaddingBox(src)) {
+	if !isSafePinnedLogicalBox(nodePaddingBox(row)) || !pinnedGeomFitsStrictBounds(geom, rowContentBox(row), nodePaddingBox(src)) {
 		return 0, pinnedRowGeom{}
 	}
 	return src.id, geom
@@ -880,20 +880,20 @@ func accumulatePinnedZoneSpan(n *RenderNode, has *bool, minX, maxX *float32) {
 }
 
 func pinnedGeomFitsStrictBounds(geom pinnedRowGeom, rowCB, srcPadBox Rect) bool {
-	rowMinX := rowCB.X
-	rowMaxX := rowCB.X + rowCB.Width
-	if !isFinite(rowMinX) || !isFinite(rowMaxX) || !isFinite(srcPadBox.Width) {
+	if !isSafePinnedLogicalBox(rowCB) || !isSafePinnedLogicalBox(srcPadBox) {
 		return false
 	}
+	rowMinX := rowCB.X
+	rowMaxX := rowCB.X + rowCB.Width
 	hasLeft, lMin, lMax, leftW := geom.physicalLeft()
 	hasRight, rMin, rMax, rightW := geom.physicalRight()
 	if !hasLeft && !hasRight {
 		return false
 	}
-	if hasLeft && (!isFinite(lMin) || !isFinite(lMax) || !isFinite(leftW) || !(lMin >= rowMinX && lMax <= rowMaxX)) {
+	if hasLeft && (!isSafePinnedLogical(lMin) || !isSafePinnedLogical(lMax) || !isSafePinnedLogical(leftW) || !(lMin >= rowMinX && lMax <= rowMaxX)) {
 		return false
 	}
-	if hasRight && (!isFinite(rMin) || !isFinite(rMax) || !isFinite(rightW) || !(rMin >= rowMinX && rMax <= rowMaxX)) {
+	if hasRight && (!isSafePinnedLogical(rMin) || !isSafePinnedLogical(rMax) || !isSafePinnedLogical(rightW) || !(rMin >= rowMinX && rMax <= rowMaxX)) {
 		return false
 	}
 	if hasLeft && hasRight {
@@ -1377,12 +1377,16 @@ func (m pinnedRowMetrics) projectZoneRect(zone pinnedRowZone, r Rect) Rect {
 	}
 	x0 := m.projectZoneX(zone, r.X)
 	x1 := m.projectZoneX(zone, r.X+r.Width)
-	return Rect{
+	out := Rect{
 		X:      x0,
 		Y:      r.Y,
 		Width:  max(0, x1-x0),
 		Height: r.Height,
 	}
+	if !isFiniteBox(out) {
+		return Rect{}
+	}
+	return out
 }
 
 func projectWindowRectX(r Rect, nextXF, scale float32) Rect {
@@ -1392,12 +1396,16 @@ func projectWindowRectX(r Rect, nextXF, scale float32) Rect {
 	s := float64(scale)
 	x0 := float32((float64(r.X)*s + float64(nextXF)) / s)
 	x1 := float32((float64(r.X+r.Width)*s + float64(nextXF)) / s)
-	return Rect{
+	out := Rect{
 		X:      x0,
 		Y:      r.Y,
 		Width:  max(0, x1-x0),
 		Height: r.Height,
 	}
+	if !isFiniteBox(out) {
+		return Rect{}
+	}
+	return out
 }
 
 func projectRectToScrollLocalX(r Rect, nextXF, outerBaseXFX, scale float32) Rect {
@@ -1407,12 +1415,16 @@ func projectRectToScrollLocalX(r Rect, nextXF, outerBaseXFX, scale float32) Rect
 	s := float64(scale)
 	x0 := float32(((float64(r.X)*s + float64(nextXF)) - float64(outerBaseXFX)) / s)
 	x1 := float32(((float64(r.X+r.Width)*s + float64(nextXF)) - float64(outerBaseXFX)) / s)
-	return Rect{
+	out := Rect{
 		X:      x0,
 		Y:      r.Y,
 		Width:  max(0, x1-x0),
 		Height: r.Height,
 	}
+	if !isFiniteBox(out) {
+		return Rect{}
+	}
+	return out
 }
 
 func computePinnedRowMetricsFromState(
@@ -1977,11 +1989,9 @@ func pinnedCenterViewport(m pinnedRowMetrics, childViewport Rect) (Rect, bool) {
 }
 
 // pinnedTrackViewport unprojects childViewport into a pinned zone's layout space.
-// Any non-finite input or out-of-domain scale/transform degrades conservatively
-// to Rect{} (uncropped culling sentinel in Paint/Canvas) so valid track children
-// are never spuriously culled and non-finite coordinates never propagate.
-// Within the D4670 safety domain and finite childViewport, the unprojected box
-// is guaranteed finite in IEEE-754 float32.
+// Any non-finite input, out-of-domain scale/transform, or non-finite output degrades
+// conservatively to Rect{} (uncropped culling sentinel in Paint/Canvas) so valid
+// track children are never spuriously culled and non-finite coordinates never propagate.
 func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport Rect) Rect {
 	if !isFiniteBox(childViewport) {
 		return Rect{}
@@ -1996,12 +2006,16 @@ func pinnedTrackViewport(m pinnedRowMetrics, zone pinnedRowZone, childViewport R
 	inv := 1 / float64(m.scale)
 	x0 := float32(float64(m.unprojectZonePtX(zone, childViewport.X)) - inv)
 	x1 := float32(float64(m.unprojectZonePtX(zone, childViewport.X+childViewport.Width)) + inv)
-	return Rect{
+	out := Rect{
 		X:      x0,
 		Y:      childViewport.Y,
 		Width:  max(0, x1-x0),
 		Height: childViewport.Height,
 	}
+	if !isFiniteBox(out) {
+		return Rect{}
+	}
+	return out
 }
 
 func resolvePinnedLayerTheme(tree *treeStore, row *RenderNode, fallback *Theme) *Theme {

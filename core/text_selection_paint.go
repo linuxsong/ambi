@@ -156,7 +156,10 @@ func textParticipantVisibleContentBox(t *treeStore, chain []*RenderNode, has25D 
 	return vis, clip, true
 }
 
-func chainHasRoundedClip(chain []*RenderNode) bool {
+func chainNeedsSegmentClip(chain []*RenderNode, has25D bool) bool {
+	if has25D {
+		return true
+	}
 	for _, cur := range chain {
 		if cur.flags&flagClips == 0 {
 			continue
@@ -169,17 +172,13 @@ func chainHasRoundedClip(chain []*RenderNode) bool {
 	return false
 }
 
-func clipSegmentByNodeRoundedClip(n *RenderNode, ptA, ptB Point, t0, t1 float64) (float64, float64, bool) {
+func clipSegmentByNodeClip(n *RenderNode, ptA, ptB Point, t0, t1 float64) (float64, float64, bool) {
 	if n.flags&flagClips == 0 {
 		return t0, t1, true
 	}
 	rs, _ := n.effectiveResolvedStyle()
 	dir := n.effectiveLayoutDir()
-	radii := resolvedRadii(rs, dir)
-	if !hasPositiveRadius(radii) {
-		return t0, t1, true
-	}
-	return clipSegmentToInsetRoundedRect(n.bounds, resolvedBorderWidths(rs, dir), radii, ptA, ptB, t0, t1)
+	return clipSegmentToInsetRoundedRect(n.bounds, resolvedBorderWidths(rs, dir), resolvedRadii(rs, dir), ptA, ptB, t0, t1)
 }
 
 func mapSegmentByNodeEffect(n *RenderNode, ptA, ptB Point) (Point, Point, bool) {
@@ -193,10 +192,13 @@ func mapSegmentByNodeEffect(n *RenderNode, ptA, ptB Point) (Point, Point, bool) 
 	return ptA, ptB, okA && okB
 }
 
-func clipLineSegmentByRoundedClips(chain []*RenderNode, scale float32, left, right, yMid float32) (float32, float32, bool) {
+func clipLineSegmentByClips(chain []*RenderNode, scale float32, left, right, y float32) (float32, float32, bool) {
+	if len(chain) == 0 {
+		return 0, 0, false
+	}
 	t0, t1 := 0.0, 1.0
-	ptA := Point{X: left, Y: yMid}
-	ptB := Point{X: right, Y: yMid}
+	ptA := Point{X: left, Y: y}
+	ptB := Point{X: right, Y: y}
 	var ok bool
 	for i, cur := range chain {
 		if i > 0 && cur.flags&flagScrollable != 0 {
@@ -206,14 +208,19 @@ func clipLineSegmentByRoundedClips(chain []*RenderNode, scale float32, left, rig
 				ptB = ptB.Sub(sh)
 			}
 		}
-		if t0, t1, ok = clipSegmentByNodeRoundedClip(cur, ptA, ptB, t0, t1); !ok {
+		if t0, t1, ok = clipSegmentByNodeClip(cur, ptA, ptB, t0, t1); !ok {
 			return 0, 0, false
 		}
-		if i+1 < len(chain) {
-			if ptA, ptB, ok = mapSegmentByNodeEffect(cur, ptA, ptB); !ok {
-				return 0, 0, false
-			}
+		if ptA, ptB, ok = mapSegmentByNodeEffect(cur, ptA, ptB); !ok {
+			return 0, 0, false
 		}
+	}
+	vp := layerRootViewport(chain[len(chain)-1])
+	if vp.Empty() {
+		return 0, 0, false
+	}
+	if t0, t1, ok = clipSegmentToInsetRoundedRect(vp, [4]float32{}, [4]float32{}, ptA, ptB, t0, t1); !ok {
+		return 0, 0, false
 	}
 	span := float64(right - left)
 	return float32(float64(left) + t0*span), float32(float64(left) + t1*span), true
@@ -338,33 +345,50 @@ func clipSegmentToCornerQuadrant(ax, ay, dx, dy, cx, cy, rx, ry, signX, signY, t
 	if rx <= 0 || ry <= 0 {
 		return t0, t1, true
 	}
-	u0, du := signX*(ax-cx)/rx, signX*dx/rx
-	v0, dv := signY*(ay-cy)/ry, signY*dy/ry
-	q0, q1, ok := clipLinearPositive(u0, du, t0, t1)
+	if t0 == t1 {
+		u := signX * (ax + t0*dx - cx) / rx
+		v := signY * (ay + t0*dy - cy) / ry
+		if u > 0 && v > 0 && u*u+v*v > 1 {
+			return 0, 0, false
+		}
+		return t0, t1, true
+	}
+	q0, q1, ok := clipLinearPositive(signX*(ax-cx), signX*dx, t0, t1)
 	if !ok {
 		return t0, t1, true
 	}
-	q0, q1, ok = clipLinearPositive(v0, dv, q0, q1)
+	q0, q1, ok = clipLinearPositive(signY*(ay-cy), signY*dy, q0, q1)
 	if !ok {
 		return t0, t1, true
 	}
-	qa := du*du + dv*dv
-	qb := u0*du + v0*dv
-	qc := u0*u0 + v0*v0 - 1
+	span := q1 - q0
+	uq := signX * (ax + q0*dx - cx) / rx
+	vq := signY * (ay + q0*dy - cy) / ry
+	duw := signX * (dx * span) / rx
+	dvw := signY * (dy * span) / ry
+	qa := duw*duw + dvw*dvw
+	if qa == 0 {
+		if uq*uq+vq*vq > 1 {
+			return excludeCornerSubinterval(t0, t1, q0, q1)
+		}
+		return t0, t1, true
+	}
+	qb := uq*duw + vq*dvw
+	qc := uq*uq + vq*vq - 1
 	disc := qb*qb - qa*qc
 	if disc < 0 {
 		return excludeCornerSubinterval(t0, t1, q0, q1)
 	}
 	sq := math.Sqrt(disc)
-	r0, r1 := (-qb-sq)/qa, (-qb+sq)/qa
-	if r1 < q0 || r0 > q1 {
+	w0, w1 := (-qb-sq)/qa, (-qb+sq)/qa
+	if w1 < 0 || w0 > 1 {
 		return excludeCornerSubinterval(t0, t1, q0, q1)
 	}
-	if q0 <= t0 && r0 > t0 {
-		t0 = r0
+	if q0 <= t0 && w0 > 0 {
+		t0 = max(t0, q0+w0*span)
 	}
-	if q1 >= t1 && r1 < t1 {
-		t1 = r1
+	if q1 >= t1 && w1 < 1 {
+		t1 = min(t1, q0+w1*span)
 	}
 	return t0, t1, t0 <= t1
 }
@@ -458,7 +482,9 @@ func clipLineBoxToVisible(
 	originX, lineTop, lineW, lineH float32,
 	clipContentBox Rect,
 	chain []*RenderNode,
-	hasRoundedClip bool,
+	needSegmentClip bool,
+	directHit bool,
+	contentPtY float32,
 	scale float32,
 ) (visLeft, visRight, clipLeft, clipRight, visTop, visBottom float32, ok bool) {
 	if lineH <= 0 {
@@ -470,8 +496,12 @@ func clipLineBoxToVisible(
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	clipLeft, clipRight = clipContentBox.X, clipContentBox.X+clipContentBox.Width
-	if hasRoundedClip {
-		clipLeft, clipRight, ok = clipLineSegmentByRoundedClips(chain, scale, clipLeft, clipRight, (visTop+visBottom)*0.5)
+	if needSegmentClip {
+		sampleY := (visTop + visBottom) * 0.5
+		if directHit {
+			sampleY = clampFloat32(contentPtY, visTop, visBottom)
+		}
+		clipLeft, clipRight, ok = clipLineSegmentByClips(chain, scale, clipLeft, clipRight, sampleY)
 		if !ok {
 			return 0, 0, 0, 0, 0, 0, false
 		}
@@ -495,7 +525,8 @@ func hitTestTextNodeLines(
 	p *framePipeline,
 	n *RenderNode,
 	chain []*RenderNode,
-	hasRoundedClip bool,
+	needSegmentClip bool,
+	directHit bool,
 	contentPt Point,
 	visContentBox, clipContentBox Rect,
 	scale float32,
@@ -517,10 +548,14 @@ func hitTestTextNodeLines(
 	if len(para.Lines) == 0 {
 		visLeft, visRight := visContentBox.X, visContentBox.X+visContentBox.Width
 		visTop, visBottom := visContentBox.Y, visContentBox.Y+visContentBox.Height
-		if hasRoundedClip {
-			var okRound bool
-			visLeft, visRight, okRound = clipLineSegmentByRoundedClips(chain, scale, visLeft, visRight, (visTop+visBottom)*0.5)
-			if !okRound {
+		if needSegmentClip {
+			sampleY := (visTop + visBottom) * 0.5
+			if directHit {
+				sampleY = clampFloat32(contentPt.Y, visTop, visBottom)
+			}
+			var okSeg bool
+			visLeft, visRight, okSeg = clipLineSegmentByClips(chain, scale, visLeft, visRight, sampleY)
+			if !okSeg {
 				return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 			}
 		}
@@ -540,7 +575,7 @@ func hitTestTextNodeLines(
 		line := &para.Lines[li]
 		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 		lineW := line.Width * invScale
-		visLeft, visRight, clipLeft, clipRight, visTop, visBottom, okLine := clipLineBoxToVisible(originX, lineTop, lineW, lineH, clipContentBox, chain, hasRoundedClip, scale)
+		visLeft, visRight, clipLeft, clipRight, visTop, visBottom, okLine := clipLineBoxToVisible(originX, lineTop, lineW, lineH, clipContentBox, chain, needSegmentClip, directHit, contentPt.Y, scale)
 		if !okLine {
 			continue
 		}
@@ -626,8 +661,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		if !okVis {
 			continue
 		}
-		hasRoundedClip := chainHasRoundedClip(chain)
-		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, chain, hasRoundedClip, contentPt, visContent, clipContent, scale); ok {
+		needSegClip := chainNeedsSegmentClip(chain, has25D)
+		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, chain, needSegClip, true, contentPt, visContent, clipContent, scale); ok {
 			return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
 		}
 	}
@@ -652,8 +687,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		} else {
 			contentPt = winPos.Add(nodeScrollShiftFromAncestors(t, part, scale))
 		}
-		hasRoundedClip := chainHasRoundedClip(chain)
-		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, chain, hasRoundedClip, contentPt, visContent, clipContent, scale)
+		needSegClip := chainNeedsSegmentClip(chain, has25D)
+		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, chain, needSegClip, false, contentPt, visContent, clipContent, scale)
 		if !ok {
 			continue
 		}

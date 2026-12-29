@@ -4524,9 +4524,20 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if _, inside := pointInNodeRoundedAndClips(hcHalf.win.pipeline.tree, halfTxt, Point{X: float32(math.Inf(1)), Y: 6}, 1); inside {
 			t.Fatal("Inf pointer must fail pointInNodeRoundedAndClips")
 		}
-		// Visual X=120 corresponds to local X=240+40=280 -> must hit right side of text directly in Pass 1!
-		if hit := hcHalf.win.pipeline.hitTestScopeParticipants(halfScope, Point{X: 120, Y: 6}); !hit.found || hit.node != halfTxt || hit.offset < 15 {
-			t.Fatalf("ScaleEffect(0.5) hit at visual X=120 = %+v, want halfTxt offset>=15", hit)
+		// Visual X=120 corresponds to local X=240+40=280 -> compute exact expected offset at 280 and verify it differs from 240.
+		hcHalf.win.pipeline.ensureTextParagraphForBounds(halfTxt, 1)
+		if halfTxt.cold.text.para == nil || len(halfTxt.cold.text.para.Lines) == 0 {
+			t.Fatal("halfTxt paragraph not shaped")
+		}
+		hContentX, _, hAvailW := textContentBox(halfTxt)
+		hOriginX, _, _, _ := richLineMetrics(halfTxt.cold.text, &halfTxt.cold.text.para.Lines[0], hContentX, 0, hAvailW, 1)
+		wantOff280, _ := halfTxt.cold.text.para.Lines[0].IndexAtX(280 - hOriginX)
+		off240, _ := halfTxt.cold.text.para.Lines[0].IndexAtX(240 - hOriginX)
+		if wantOff280 <= off240 {
+			t.Fatalf("ScaleEffect(0.5) scroll discrimination precondition failed: wantOff280=%d <= off240=%d", wantOff280, off240)
+		}
+		if hit := hcHalf.win.pipeline.hitTestScopeParticipants(halfScope, Point{X: 120, Y: 6}); !hit.found || hit.node != halfTxt || hit.offset != wantOff280 {
+			t.Fatalf("ScaleEffect(0.5) hit at visual X=120 = %+v, want halfTxt offset=%d (unscrolled X=240 would be %d)", hit, wantOff280, off240)
 		}
 		// Out-of-clip 2.5D node (positioned completely beyond viewport even after ScaleEffect(0.5)) fails visBox cleanly.
 		hcOff := newROSelHC(
@@ -4576,6 +4587,9 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 	t.Run("P1_1_PrePONRRollbackInvalidatesTextParaAndMarksLayoutDirtyBothDirections", func(t *testing.T) {
 		privState := NewState(false)
 		opaState := NewState[float32](1.0)
+		// Auto-sized text (no fixed Width/Height) with incremental oracle verification enabled:
+		// proves restoreRolledBackDynEntry's p.tree.layout.MarkDirty(n.layoutID) actually recomputes
+		// plaintext intrinsic bounds on the subsequent clean frame (deleting MarkDirty fails width/oracle).
 		hc := newROSelHC(
 			ErrorBoundary(
 				func(*Cx) Element {
@@ -4584,16 +4598,15 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 				func(error, func()) Element {
 					return Func(func(cx *Cx) Element {
 						txt := Text("TopSecretPayload").ID("f25d_red_txt").
-							Style(NewStyle().Width(160).Height(24).Build()).
 							Paint(PaintBindings{Opacity: opaState})
 						if privState.Get(cx) {
 							txt = txt.Private()
 						}
-						return WithID("f25d_red_scope", SelectionScope(Div(txt)))
+						return WithID("f25d_red_scope", SelectionScope(Row(txt)))
 					})
 				},
 			),
-			240, 100, 1, false,
+			240, 100, 1, true,
 		)
 		defer hc.Close()
 
@@ -4602,10 +4615,15 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if redTxt.flags&flagInErrorFallback == 0 || redTxt.flags&flagRedacted != 0 || redTxt.cold.text.redacted {
 			t.Fatalf("initial fallback state mismatch: flags=%#x tc.redacted=%v", redTxt.flags, redTxt.cold.text.redacted)
 		}
+		origWidth := redTxt.bounds.Width
+		if origWidth < 60 {
+			t.Fatalf("auto-sized plaintext width precondition failed: got %v, want >= 60", origWidth)
+		}
 
 		// Direction 1: Private false -> true rolls back at beforePublishStepHook(2) ->
 		// tc.redacted reverts to false, stale redacted empty para is cleared (nil), and layout is marked dirty
-		// so subsequent hit-testing on the right half rebuilds real shaped glyphs (offset > 3, NOT empty para offset 0).
+		// so subsequent frame with privState reverted to false restores full intrinsic plaintext width
+		// with zero incremental oracle mismatch, and hit-testing right half yields offset > 3.
 		privState.Set(true)
 		opaState.Set(0.8)
 		hc.win.pipeline.beforePublishStepHook = func(step int) {
@@ -4625,13 +4643,23 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if redTxt.cold.text.para != nil {
 			t.Fatalf("rollback false->true retained stale redacted empty para: %+v", redTxt.cold.text.para)
 		}
+		// Revert privState back to false so reconcile sees no prop change on redTxt; only layout.MarkDirty
+		// from restoreRolledBackDynEntry triggers re-measurement back to origWidth.
+		privState.Set(false)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
+		if math.Abs(float64(redTxt.bounds.Width-origWidth)) > 0.5 {
+			t.Fatalf("layout after false->true rollback did not restore plaintext width: got %v, want %v", redTxt.bounds.Width, origWidth)
+		}
 		// Hit-test right half of text -> must rebuild full plaintext paragraph and yield offset > 3 (not 0).
-		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 70, Y: redTxt.bounds.Y + 10}); !hit.found || hit.node != redTxt || hit.offset <= 3 {
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + origWidth*0.6, Y: redTxt.bounds.Y + 8}); !hit.found || hit.node != redTxt || hit.offset <= 3 {
 			t.Fatalf("hitTest right half after false->true rollback = %+v, want redTxt offset > 3", hit)
 		}
 
 		// Commit Private=true cleanly.
+		privState.Set(true)
 		hc.Settle()
+		assertNoVerifyErr(t, hc)
 		if redTxt.flags&flagRedacted == 0 || !redTxt.cold.text.redacted {
 			t.Fatalf("expected committed redacted=true: flag=%v tc=%v", redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
@@ -4664,9 +4692,13 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if info.Text == nil || !info.Text.Redacted || strings.Contains(info.Text.Content, "TopSecretPayload") {
 			t.Fatalf("Inspect leaked plaintext after true->false rollback: %+v text=%+v", info, info.Text)
 		}
-		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 70, Y: redTxt.bounds.Y + 10}); hit.found {
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + origWidth*0.6, Y: redTxt.bounds.Y + 8}); hit.found {
 			t.Fatalf("hitTest after true->false rollback leaked redacted text: %+v", hit)
 		}
+		// Keep Private=true and run a clean frame to confirm incremental oracle stays 0 mismatch after direction-2 rollback.
+		privState.Set(true)
+		hc.Frame()
+		assertNoVerifyErr(t, hc)
 	})
 
 	t.Run("P1_2_OverflowHiddenVisibleClipClampsHitAndIndexAtX", func(t *testing.T) {
@@ -4716,19 +4748,19 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Empty-line (lineW == 0) branch in clipLineBoxToVisible: inside vs outside horizontal visible box,
 		// plus vertical clip-out and self OverflowHidden+BorderWidth padding-box clipping.
 		visRect := Rect{X: 10, Y: 10, Width: 60, Height: 20}
-		if l, r, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 0, 14, visRect, nil, false, 1); !ok || l != 25 || r != 25 {
+		if l, r, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 0, 14, visRect, nil, false, false, 0, 1); !ok || l != 25 || r != 25 {
 			t.Fatalf("empty line inside visible box = (%v,%v,ok=%v), want (25,25,true)", l, r, ok)
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(80, 12, 0, 14, visRect, nil, false, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(80, 12, 0, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("empty line outside visible X box must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 40, 20, 14, visRect, nil, false, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 40, 20, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("line outside visible Y box must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(85, 12, 20, 14, visRect, nil, false, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(85, 12, 20, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("non-empty line completely beyond visible right edge must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 20, 0, visRect, nil, false, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 20, 0, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("zero-height line must be rejected")
 		}
 
@@ -4848,7 +4880,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if !okCVis {
 			t.Fatal("cornerOnly precondition failed: axis-aligned vis box should be non-empty before rounded shrink")
 		}
-		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcRound.win.pipeline, cornerOnly, cChain, chainHasRoundedClip(cChain), Point{X: 4, Y: 6}, cVis, cClip, 1); okHit {
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcRound.win.pipeline, cornerOnly, cChain, chainNeedsSegmentClip(cChain, cHas25D), false, Point{X: 4, Y: 6}, cVis, cClip, 1); okHit {
 			t.Fatal("cornerOnly line completely outside rounded arc must be skipped by 1D rounded shrink")
 		}
 		// Wide line at top-left corner outside arc (X=2, Y=wideTxt.bounds.Y+4): hits wideTxt (NOT killed!)
@@ -4889,7 +4921,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if !okEVis {
 			t.Fatal("emptyCorner precondition failed")
 		}
-		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCorner, eChain, chainHasRoundedClip(eChain), Point{X: 2, Y: 2}, eVis, eClip, 1); okHit {
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCorner, eChain, chainNeedsSegmentClip(eChain, eHas25D), false, Point{X: 2, Y: 2}, eVis, eClip, 1); okHit {
 			t.Fatal("0-line empty text completely in cut-off rounded corner must fail closed")
 		}
 		ecChain, ecHas25D := appendSameLayerChain(eBuf[:0], emptyCenter)
@@ -4897,17 +4929,18 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		if !okECVis {
 			t.Fatal("emptyCenter precondition failed")
 		}
-		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCenter, ecChain, chainHasRoundedClip(ecChain), Point{X: 50, Y: 50}, ecVis, ecClip, 1); !okHit {
+		if _, _, _, _, _, _, okHit := hitTestTextNodeLines(hcEmpty.win.pipeline, emptyCenter, ecChain, chainNeedsSegmentClip(ecChain, ecHas25D), true, Point{X: 50, Y: 50}, ecVis, ecClip, 1); !okHit {
 			t.Fatal("0-line empty text at center of rounded container must succeed")
 		}
 		// Non-empty line whose entire horizontal clip band is cut off (y in rounded corner tip via clipped box)
-		// exercises clipLineBoxToVisible -> clipLineSegmentByRoundedClips returning false.
-		if _, _, _, _, _, _, okClipOut := clipLineBoxToVisible(2, 2, 10, 4, Rect{X: 0, Y: 0, Width: 10, Height: 10}, eChain, true, 1); okClipOut {
+		// exercises clipLineBoxToVisible -> clipLineSegmentByClips returning false.
+		if _, _, _, _, _, _, okClipOut := clipLineBoxToVisible(2, 2, 10, 4, Rect{X: 0, Y: 0, Width: 10, Height: 10}, eChain, true, false, 0, 1); okClipOut {
 			t.Fatal("line inside corner-only clip band must fail clipLineBoxToVisible")
 		}
 
-		// (c) Scrollable rounded ancestor + child 2.5D RotationEffect(pi/4): exercises general rotated segment
-		// clipping through clipLineSegmentByRoundedClips -> clipGeneralSegmentToInsetRounded -> clipSegmentToCornerQuadrant!
+		// (c) Scrollable rounded ancestor + child 2.5D RotationEffect(pi/4): ScrollView child has height 260 > 160
+		// so ScrollTo(Y: 20) yields real non-zero scroll offset (exercising ptA.Sub(sh) in clipLineSegmentByClips),
+		// and probing outside the cut-off top-left corner clamps inward strictly between 0 and center offset.
 		rScroll := NewScrollController()
 		hcRotRnd := newROSelHC(
 			WithID("f25d_rotrnd_scope", SelectionScope(
@@ -4916,35 +4949,173 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 						Axis:       ScrollAxisVertical,
 						Controller: rScroll,
 						Child: Div(
-							Text("RotatedInsideRoundedContainer123456").ID("f25d_rotrnd_txt").Style(NewStyle().Width(180).Height(20).Build()),
-						).Style(NewStyle().MarginTop(50).Width(180).Height(20).RotationEffect(float32(math.Pi / 4)).Build()),
+							Div(
+								Text("RotatedInsideRoundedContainer123456").ID("f25d_rotrnd_txt").Style(NewStyle().Width(220).Height(20).Build()),
+							).Style(NewStyle().MarginTop(56).Width(220).Height(20).RotationEffect(float32(math.Pi/4)).EffectOrigin(0.5, 0.5).Build()),
+						).Style(NewStyle().Width(220).Height(260).Build()),
 					}).Style(NewStyle().Width(160).Height(160).Build()),
 				).Style(NewStyle().Width(160).Height(160).Radius(50).OverflowHidden().Build()),
 			)),
 			220, 220, 1, true,
 		)
 		defer hcRotRnd.Close()
-		rScroll.ScrollTo(&Cx{app: hcRotRnd.win.app, win: hcRotRnd.win}, Point{Y: 8}, ScrollOptions{})
+		rScroll.ScrollTo(&Cx{app: hcRotRnd.win.app, win: hcRotRnd.win}, Point{Y: 20}, ScrollOptions{})
 		hcRotRnd.Settle()
+		if rScroll.Offset().Y <= 0 {
+			t.Fatalf("P1_4(c) vertical scroll precondition failed: offset=%+v (want Y > 0)", rScroll.Offset())
+		}
 		rotRndScope := roLookupNode(t, hcRotRnd, "f25d_rotrnd_scope")
 		rotRndTxt := roLookupNode(t, hcRotRnd, "f25d_rotrnd_txt")
-		// Point inside the visible center of the rotated line hits rotRndTxt cleanly.
-		hitRotCenter := hcRotRnd.win.pipeline.hitTestScopeParticipants(rotRndScope, Point{X: 80, Y: 60})
-		if !hitRotCenter.found || hitRotCenter.node != rotRndTxt {
+		// Center of rotated text (visual ~(110, 46)) hits rotRndTxt directly.
+		hitRotCenter := hcRotRnd.win.pipeline.hitTestScopeParticipants(rotRndScope, Point{X: 110, Y: 46})
+		if !hitRotCenter.found || hitRotCenter.node != rotRndTxt || hitRotCenter.offset < 6 {
 			t.Fatalf("rotated text inside scrolled rounded container failed center hit: %+v", hitRotCenter)
 		}
-		// Point far outside the top-left rounded corner (X=2, Y=2) clamps onto the arc-shrunk visible span.
+		// Far outside top-left rounded corner (X=2, Y=2) clamps onto the arc-shrunk visible start (strictly > 0 and < center).
 		hitRotCorner := hcRotRnd.win.pipeline.hitTestScopeParticipants(rotRndScope, Point{X: 2, Y: 2})
-		if !hitRotCorner.found || hitRotCorner.node != rotRndTxt {
-			t.Fatalf("rotated text inside scrolled rounded container corner probe failed: %+v", hitRotCorner)
+		if !hitRotCorner.found || hitRotCorner.node != rotRndTxt || hitRotCorner.offset <= 0 || hitRotCorner.offset >= hitRotCenter.offset {
+			t.Fatalf("rotated text inside scrolled rounded container corner probe = %+v, want 0 < offset < %d", hitRotCorner, hitRotCenter.offset)
+		}
+
+		// (c2) P1-1: Non-rounded OverflowHidden + RotationEffect(pi/4):
+		// 1) Long rotated line extending beyond unrounded OverflowHidden(120x120) must clamp invisible tail;
+		// 2) Short rotated text inside conservative AABB but completely outside unrounded OverflowHidden must return found=false.
+		rotLongStr := "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz"
+		hcRotRect := newROSelHC(
+			WithID("f25d_rotrect_scope", SelectionScope(
+				Div(
+					Div(
+						Text(rotLongStr).ID("f25d_rotrect_txt").Style(NewStyle().Width(280).Height(18).Build()),
+					).Style(NewStyle().MarginTop(20).Width(280).Height(18).RotationEffect(float32(math.Pi/4)).EffectOrigin(0, 0).Build()),
+				).Style(NewStyle().Width(120).Height(120).OverflowHidden().Build()),
+			)),
+			300, 300, 1, true,
+		)
+		defer hcRotRect.Close()
+		rotRectScope := roLookupNode(t, hcRotRect, "f25d_rotrect_scope")
+		rotRectTxt := roLookupNode(t, hcRotRect, "f25d_rotrect_txt")
+		// Far outside bottom-right of unrounded 120x120 clip box: clipped tail (around local x > 141px) must never be selected.
+		hcRotRect.win.pipeline.ensureTextParagraphForBounds(rotRectTxt, 1)
+		rrContentX, _, rrAvailW := textContentBox(rotRectTxt)
+		rrOriginX, _, _, _ := richLineMetrics(rotRectTxt.cold.text, &rotRectTxt.cold.text.para.Lines[0], rrContentX, 0, rrAvailW, 1)
+		// At y=29, rotating around (0,20) by +pi/4 exits bottom y=120 at local x ≈ (100 - 9*cos45)/sin45 ≈ 132.4px.
+		maxRotRectOff, _ := rotRectTxt.cold.text.para.Lines[0].IndexAtX(136 - rrOriginX)
+		hitRotTail := hcRotRect.win.pipeline.hitTestScopeParticipants(rotRectScope, Point{X: 260, Y: 260})
+		if !hitRotTail.found || hitRotTail.node != rotRectTxt || hitRotTail.offset > maxRotRectOff || hitRotTail.offset >= len(rotLongStr)-10 {
+			t.Fatalf("unrounded OverflowHidden + RotationEffect(pi/4) tail hit = %+v, want offset <= %d (len=%d)", hitRotTail, maxRotRectOff, len(rotLongStr))
+		}
+
+		// Short rotated text whose unmapped conservative AABB intersects its bounds (okVis == true),
+		// yet the actual rotated line segment lies completely outside unrounded OverflowHidden(120x120) -> found=false.
+		hcRotOut := newROSelHC(
+			WithID("f25d_rotout_scope", SelectionScope(
+				Div(
+					Div(
+						Text("Ghost").ID("f25d_rotout_txt").Style(NewStyle().MarginLeft(10).MarginTop(55).Width(25).Height(15).Build()),
+					).Style(NewStyle().Width(120).Height(120).RotationEffect(float32(math.Pi/4)).EffectOrigin(0, 0).Build()),
+				).Style(NewStyle().Width(120).Height(120).OverflowHidden().Build()),
+			)),
+			200, 200, 1, true,
+		)
+		defer hcRotOut.Close()
+		rotOutScope := roLookupNode(t, hcRotOut, "f25d_rotout_scope")
+		rotOutTxt := roLookupNode(t, hcRotOut, "f25d_rotout_txt")
+		var roBuf [nodeChainStackCap]*RenderNode
+		roChain, roHas25D := appendSameLayerChain(roBuf[:0], rotOutTxt)
+		if _, _, okROVis := textParticipantVisibleContentBox(hcRotOut.win.pipeline.tree, roChain, roHas25D, 1); !okROVis {
+			t.Fatal("unrounded rotated-out precondition failed: conservative AABB should pass before exact 1D clip")
+		}
+		if hit := hcRotOut.win.pipeline.hitTestScopeParticipants(rotOutScope, Point{X: 40, Y: 40}); hit.found {
+			t.Fatalf("rotated text completely outside unrounded OverflowHidden must fail closed, got %+v", hit)
+		}
+
+		// (c3) P1-1 Counterexample B: Top-level node (chain[len-1]) has rounded OverflowHidden + RotationEffect(pi/4);
+		// child text sits strictly inside the container's inner rounded box and conservative AABB,
+		// yet top-level rotation places the entire [0,55] horizontal clip band at window x' < 0 outside
+		// layerRootViewport(120x120) -> exercises vp clip rejection and fails closed (found=false).
+		hcTopRot := newROSelHC(
+			WithID("f25d_toprot_scope", SelectionScope(
+				Div(
+					Text("OutVP").ID("f25d_toprot_txt").Style(NewStyle().MarginLeft(10).MarginTop(62).Width(25).Height(15).Build()),
+				).Style(NewStyle().Width(55).Height(120).Radius(16).OverflowHidden().RotationEffect(float32(math.Pi/4)).EffectOrigin(0, 0).Build()),
+			)),
+			120, 120, 1, true,
+		)
+		defer hcTopRot.Close()
+		topRotScope := roLookupNode(t, hcTopRot, "f25d_toprot_scope")
+		topRotTxt := roLookupNode(t, hcTopRot, "f25d_toprot_txt")
+		var trBuf [nodeChainStackCap]*RenderNode
+		trChain, trHas25D := appendSameLayerChain(trBuf[:0], topRotTxt)
+		if _, _, okTRVis := textParticipantVisibleContentBox(hcTopRot.win.pipeline.tree, trChain, trHas25D, 1); !okTRVis {
+			t.Fatal("top-level rotated viewport counterexample precondition failed: conservative AABB should pass")
+		}
+		if hit := hcTopRot.win.pipeline.hitTestScopeParticipants(topRotScope, Point{X: 20, Y: 60}); hit.found {
+			t.Fatalf("top-level rotated text outside layerRootViewport must fail closed, got %+v", hit)
+		}
+
+		// (c4) P2-2: Direct click (Pass 1) inside a tall corner-adjacent line (FontSize 28, lineH≈32, lineW≈18)
+		// whose yMid (~16) is carved out by the radius=64 arc (xArc≈21.7 > lineW), while its lower line area
+		// at y=30 lies inside the arc (xArc≈9.8 < x=14 < lineW) -> Pass 1 must hit directly!
+		hcTall := newROSelHC(
+			WithID("f25d_tall_scope", SelectionScope(
+				Div(
+					Text("A").ID("f25d_tall_txt").Style(NewStyle().Width(20).Height(36).FontSize(28).Build()),
+				).Style(NewStyle().Width(140).Height(140).Radius(64).OverflowHidden().Build()),
+			)),
+			160, 160, 1, true,
+		)
+		defer hcTall.Close()
+		tallScope := roLookupNode(t, hcTall, "f25d_tall_scope")
+		tallTxt := roLookupNode(t, hcTall, "f25d_tall_txt")
+		var tlBuf [nodeChainStackCap]*RenderNode
+		tlChain, tlHas25D := appendSameLayerChain(tlBuf[:0], tallTxt)
+		tlVis, tlClip, okTLVis := textParticipantVisibleContentBox(hcTall.win.pipeline.tree, tlChain, tlHas25D, 1)
+		if !okTLVis {
+			t.Fatal("P2-2 tall corner text precondition failed")
+		}
+		if _, _, _, _, _, _, okMid := hitTestTextNodeLines(hcTall.win.pipeline, tallTxt, tlChain, chainNeedsSegmentClip(tlChain, tlHas25D), false, Point{X: 14, Y: 30}, tlVis, tlClip, 1); okMid {
+			t.Fatal("P2-2 precondition failed: midline sampling (directHit=false) should clip out yMid")
+		}
+		if hit := hcTall.win.pipeline.hitTestScopeParticipants(tallScope, Point{X: 14, Y: 30}); !hit.found || hit.node != tallTxt {
+			t.Fatalf("P2-2 Pass 1 direct click at visible lower line point (14,30) = %+v, want tallTxt", hit)
 		}
 
 		// (d) Direct unit verification of clipSegmentToInsetRoundedRect analytical primitives:
-		// covers inner.Empty(), horizontal dx>0 / dx<0 / dx==0 / y-out, and general sloped segments
-		// covering disc<0 corner rejection, r1<q0/r0>q1 rejection, partial corner truncation, and all 4 quadrants.
+		// covers inner.Empty(), empty chain, horizontal dx>0 / dx<0 / dx==0 / y-out,
+		// P1-2 degenerate t0==t1 grazing corner rejection & inside acceptance,
+		// P2-1 tiny radius 1e-7 reparameterization (no catastrophic cancellation) & qa==0 guard,
+		// and general sloped segments across all 4 quadrants.
+		if _, _, ok := clipLineSegmentByClips(nil, 1, 0, 10, 5); ok {
+			t.Fatal("empty chain must fail clipLineSegmentByClips")
+		}
 		boxOuter := Rect{X: 0, Y: 0, Width: 100, Height: 100}
 		boxRadii := [4]float32{30, 30, 30, 30}
 		boxBorder := [4]float32{2, 2, 2, 2}
+		// P1-2: Sloped segment shrunk by linear edges to single grazing corner point (0,0) (t0 == t1 == 0.5) must fail!
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, [4]float32{}, boxRadii, Point{X: -10, Y: 10}, Point{X: 10, Y: -10}, 0, 1); ok {
+			t.Fatal("P1-2: degenerate t0==t1 grazing TL corner outside arc must return ok=false")
+		}
+		// P1-2 positive: degenerate t0==t1 point inside TL corner quadrant ellipse must pass!
+		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, [4]float32{}, boxRadii, Point{X: 15, Y: 10}, Point{X: 25, Y: 20}, 0.5, 0.5); !ok {
+			t.Fatal("P1-2: degenerate t0==t1 point strictly inside TL corner arc must return ok=true")
+		}
+		// P2-1: Tiny radius 1e-7 with >200px rotated segment through inner arc point (0.5r, 0.5r) succeeds
+		// without catastrophic cancellation, while outer chord through (0.25r, 0.25r) fails cleanly.
+		tinyBox := Rect{X: 0, Y: 0, Width: 200, Height: 200}
+		tinyRadii := [4]float32{1e-7, 1e-7, 1e-7, 1e-7}
+		if _, _, ok := clipSegmentToInsetRoundedRect(tinyBox, [4]float32{}, tinyRadii, Point{X: -0.5e-7, Y: 1.5e-7}, Point{X: 200, Y: -200}, 0, 1); !ok {
+			t.Fatal("P2-1: 282px segment crossing tiny-radius (1e-7) arc interior (0.5r,0.5r) must return ok=true")
+		}
+		if _, _, ok := clipSegmentToInsetRoundedRect(tinyBox, [4]float32{}, tinyRadii, Point{X: -0.25e-7, Y: 0.75e-7}, Point{X: 200, Y: -200}, 0, 1); ok {
+			t.Fatal("P2-1: 282px outer chord past tiny-radius (1e-7) arc must return ok=false")
+		}
+		// P2-1 qa==0 underflow guard (outside vs inside corner ellipse).
+		if _, _, ok := clipSegmentToCornerQuadrant(0.1, 0.1, 1e-200, 1e-200, 10, 10, 10, 10, -1, -1, 0, 1); ok {
+			t.Fatal("P2-1: qa==0 underflow outside corner ellipse must return ok=false")
+		}
+		if _, _, ok := clipSegmentToCornerQuadrant(8, 8, 1e-200, 1e-200, 10, 10, 10, 10, -1, -1, 0, 1); !ok {
+			t.Fatal("P2-1: qa==0 underflow inside corner ellipse must return ok=true")
+		}
 		// Empty inner box (border >= size/2) fails closed.
 		if _, _, ok := clipSegmentToInsetRoundedRect(boxOuter, [4]float32{60, 60, 60, 60}, boxRadii, Point{X: 10, Y: 50}, Point{X: 90, Y: 50}, 0, 1); ok {
 			t.Fatal("empty inner box must return ok=false")

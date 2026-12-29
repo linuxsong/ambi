@@ -252,6 +252,19 @@ func TestReadBoundedImageStreamLimitsAndSniff(t *testing.T) {
 		t.Fatalf("static VP8X sniff = (%q, %v), want (webp, true)", fmtName, ok)
 	}
 
+	// 2-byte JPEG SOI (FF D8) passes sniffer per ADR-045 and fails in jpeg decoder (not sniffer).
+	truncJPEG := []byte{0xff, 0xd8}
+	if fmtName, ok := sniffSupportedImageFormat(truncJPEG); !ok || fmtName != "jpeg" {
+		t.Fatalf("2-byte JPEG SOI sniff = (%q, %v), want (jpeg, true)", fmtName, ok)
+	}
+	gotTruncJPEG, err := readBoundedImageStream(ctx, bytes.NewReader(truncJPEG), int64(len(truncJPEG)))
+	if err != nil || !bytes.Equal(gotTruncJPEG, truncJPEG) {
+		t.Fatalf("readBoundedImageStream(FF D8) = (%x, %v), want (ffd8, nil)", gotTruncJPEG, err)
+	}
+	if _, err := decodeImageBytes(ctx, gotTruncJPEG, false); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("decodeImageBytes(FF D8) err = %v, want io.ErrUnexpectedEOF (decoder error, not image.ErrFormat)", err)
+	}
+
 	// Initial allocation cap at 512 KiB even if ContentLength claims 30 MiB.
 	smallPNG := makeValidPNG(t, 2, 2, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	gotSmall, err := readBoundedImageStream(ctx, bytes.NewReader(smallPNG), 30<<20)
@@ -671,6 +684,48 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 		t.Fatalf("6000x4000 progressive JFIF YCbCr 4:2:0 err = %v, want nil", err)
 	}
 
+	// Go 1.27 processApp0Marker parity: a subsequent non-JFIF APP0 ("JFXX\x00") clears jfif=false,
+	// so both APP14(transform=0) and 'R','G','B' component IDs trigger the RGB progressive peak guard.
+	app0JFIF := []byte{0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1, 0, 1, 0, 0}
+	app0JFXX := []byte{0xff, 0xe0, 0x00, 0x08, 'J', 'F', 'X', 'X', 0, 0x10}
+	app14RGB := []byte{0xff, 0xee, 0x00, 0x0e, 'A', 'd', 'o', 'b', 'e', 0, 100, 0, 0, 0, 0, 0}
+	jfifThenJFXXAdobe := insertAfterJPEGSOI(rgbProgAdobe, append(append([]byte(nil), app0JFIF...), app0JFXX...))
+	if err := checkJPEGWorksetBudget(jfifThenJFXXAdobe, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 JFIF+JFXX+APP14(0) progressive JPEG err = %v, want ErrImageTooLarge", err)
+	}
+	jfifThenJFXXRGBIDs := insertAfterJPEGSOI(rgbProgIDs, append(append([]byte(nil), app0JFIF...), app0JFXX...))
+	if err := checkJPEGWorksetBudget(jfifThenJFXXRGBIDs, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 JFIF+JFXX+'R','G','B' progressive JPEG err = %v, want ErrImageTooLarge", err)
+	}
+
+	// Post-SOS APP14(transform=0) and post-SOS APP0("JFXX\x00") (separated by entropy data,
+	// 0xff 0x00 byte stuffing, and RST0) must still be scanned until EOI.
+	entropyPadding := []byte{0x12, 0x34, 0xff, 0x00, 0x56, 0xff, 0xd0, 0x78}
+	baseProgNoJFIF := makeSyntheticProg6000x4000JPEG([]byte{1, 2, 3}, nil, append(append([]byte(nil), entropyPadding...), app14RGB...), true)
+	if err := checkJPEGWorksetBudget(baseProgNoJFIF, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 post-SOS APP14(0) progressive JPEG err = %v, want ErrImageTooLarge", err)
+	}
+	postSOSJFXX := makeSyntheticProg6000x4000JPEG([]byte{'R', 'G', 'B'}, app0JFIF, append(append([]byte(nil), entropyPadding...), app0JFXX...), true)
+	if err := checkJPEGWorksetBudget(postSOSJFXX, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 post-SOS APP0(JFXX) clearing JFIF err = %v, want ErrImageTooLarge", err)
+	}
+
+	// Fail-closed after SOS: truncated trailing marker (next+2 > len), bad trailing segment length,
+	// or bogus duplicate SOF after SOS must preserve the parsed SOF and still reject with ErrImageTooLarge.
+	postSOSTruncLen := makeSyntheticProg6000x4000JPEG([]byte{'R', 'G', 'B'}, nil, []byte{0xaa, 0xff, 0xee, 0x00}, false)
+	if err := checkJPEGWorksetBudget(postSOSTruncLen, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 post-SOS truncated segment len err = %v, want ErrImageTooLarge", err)
+	}
+	postSOSBadLen := makeSyntheticProg6000x4000JPEG([]byte{'R', 'G', 'B'}, nil, []byte{0xaa, 0xff, 0xee, 0x01, 0x00}, true)
+	if err := checkJPEGWorksetBudget(postSOSBadLen, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 post-SOS OOB segment len err = %v, want ErrImageTooLarge", err)
+	}
+	bogusSOF := []byte{0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0}
+	postSOSBogusSOF := makeSyntheticProg6000x4000JPEG([]byte{'R', 'G', 'B'}, nil, bogusSOF, true)
+	if err := checkJPEGWorksetBudget(postSOSBogusSOF, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 post-SOS bogus SOF err = %v, want ErrImageTooLarge", err)
+	}
+
 	// Baseline 3-comp RGB 8000x4000 4:2:0 (16 MiB cap) + EXIF Orientation 6:
 	// ignoreOrientation=false hits dual-RGBA peak (~260.14 MiB > 256 MiB); ignoreOrientation=true passes (~183.85 MiB).
 	rgbBaseOrientRaw := injectJPEGEXIFOrientation(
@@ -973,7 +1028,7 @@ func makeSyntheticJPEGHeader(sofMarker byte, w, h uint16, hv []byte, adobeCMYK b
 	// SOF segment.
 	segLen := uint16(2 + 6 + 3*len(hv))
 	out.Write([]byte{0xff, sofMarker, byte(segLen >> 8), byte(segLen)})
-	out.Write([]byte{8, byte(h >> 8), byte(h), byte(w >> 8), byte(w), byte(len(hv))})
+	out.Write([]byte{8, byte(h >> 8), byte(h & 0xff), byte(w >> 8), byte(w & 0xff), byte(len(hv))})
 	for i, factor := range hv {
 		out.Write([]byte{byte(i + 1), factor, 0})
 	}
@@ -1003,7 +1058,7 @@ func makeSyntheticRGBJPEGHeader(sofMarker byte, w, h uint16, hv []byte, adobeMod
 	}
 	segLen := uint16(2 + 6 + 3*len(hv))
 	out.Write([]byte{0xff, sofMarker, byte(segLen >> 8), byte(segLen)})
-	out.Write([]byte{8, byte(h >> 8), byte(h), byte(w >> 8), byte(w), byte(len(hv))})
+	out.Write([]byte{8, byte(h >> 8), byte(h & 0xff), byte(w >> 8), byte(w & 0xff), byte(len(hv))})
 	for i, factor := range hv {
 		out.Write([]byte{compIDs[i], factor, 0})
 	}
@@ -1016,6 +1071,42 @@ func makeSyntheticRGBJPEGHeader(sofMarker byte, w, h uint16, hv []byte, adobeMod
 		out.Write([]byte{compIDs[i], 0})
 	}
 	out.Write([]byte{0, 63, 0, 0xff, 0xd9})
+	return out.Bytes()
+}
+
+func insertAfterJPEGSOI(jpegData, seg []byte) []byte {
+	out := make([]byte, 0, len(jpegData)+len(seg))
+	out = append(out, jpegData[:2]...)
+	out = append(out, seg...)
+	out = append(out, jpegData[2:]...)
+	return out
+}
+
+func makeSyntheticProg6000x4000JPEG(compIDs, preSOF, postSOS []byte, withEOI bool) []byte {
+	const (
+		w uint16 = 6000
+		h uint16 = 4000
+	)
+	hv := []byte{0x22, 0x11, 0x11}
+	var out bytes.Buffer
+	out.Write([]byte{0xff, 0xd8}) // SOI
+	out.Write(preSOF)
+	segLen := uint16(2 + 6 + 3*len(hv))
+	out.Write([]byte{0xff, 0xc2, byte(segLen >> 8), byte(segLen)})
+	out.Write([]byte{8, byte(h >> 8), byte(h & 0xff), byte(w >> 8), byte(w & 0xff), byte(len(hv))})
+	for i, factor := range hv {
+		out.Write([]byte{compIDs[i], factor, 0})
+	}
+	sosLen := uint16(2 + 4 + 2*len(hv))
+	out.Write([]byte{0xff, 0xda, byte(sosLen >> 8), byte(sosLen), byte(len(hv))})
+	for i := range hv {
+		out.Write([]byte{compIDs[i], 0})
+	}
+	out.Write([]byte{0, 63, 0})
+	out.Write(postSOS)
+	if withEOI {
+		out.Write([]byte{0xff, 0xd9})
+	}
 	return out.Bytes()
 }
 

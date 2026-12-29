@@ -18,8 +18,8 @@ import (
 )
 
 const (
-	maxRedirects     = 10
-	redirectDrainCap = 4 << 10
+	maxRedirects = 10
+	respDrainCap = 2 << 10
 )
 
 var (
@@ -435,7 +435,7 @@ func (l *Loader) fetchEncodedPayload(parentCtx context.Context, initialURL *url.
 		return nil, cachePolicy{}, classified
 	}
 	if resp.StatusCode != http.StatusOK {
-		closeRespBody(resp, false)
+		closeRespBody(resp, true)
 		reqCancel()
 		return nil, cachePolicy{}, newHTTPError(resp.StatusCode)
 	}
@@ -546,7 +546,7 @@ func closeRespBody(resp *http.Response, drain bool) {
 		return
 	}
 	if drain {
-		_, _ = io.CopyN(io.Discard, resp.Body, redirectDrainCap)
+		_, _ = io.CopyN(io.Discard, resp.Body, respDrainCap)
 	}
 	_ = resp.Body.Close()
 }

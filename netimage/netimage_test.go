@@ -31,13 +31,18 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 type trackingBody struct {
-	r       io.Reader
-	closes  atomic.Int32
-	onClose func()
+	r         io.Reader
+	bytesRead atomic.Int64
+	closes    atomic.Int32
+	onClose   func()
 }
 
 func (b *trackingBody) Read(p []byte) (int, error) {
-	return b.r.Read(p)
+	n, err := b.r.Read(p)
+	if n > 0 {
+		b.bytesRead.Add(int64(n))
+	}
+	return n, err
 }
 
 func (b *trackingBody) Close() error {
@@ -846,14 +851,14 @@ func TestLoaderRedirectsMalformedLocationAndHeaders(t *testing.T) {
 		t.Fatalf("post-RoundTrip cancel body closes = %v, want 1", bodyAfterCancel)
 	}
 
-	// 2. Relative redirect resolves against landed URL, closes intermediate body exactly once, and omits Cookie/Authorization.
+	// 2. Relative redirect resolves against landed URL, drains at most 2 KiB and closes intermediate body once, and omits Cookie/Authorization.
 	var hop1Body *trackingBody
 	var seenHeaders []http.Header
 	lRel := netimage.New(netimage.Options{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			seenHeaders = append(seenHeaders, r.Header.Clone())
 			if r.URL.Path == "/dir/start.png" {
-				hop1Body = &trackingBody{r: strings.NewReader("redirecting")}
+				hop1Body = &trackingBody{r: bytes.NewReader(bytes.Repeat([]byte("r"), 8<<10))}
 				return &http.Response{
 					StatusCode: http.StatusMovedPermanently,
 					Header:     http.Header{"Location": {"sub/final.png"}},
@@ -873,6 +878,9 @@ func TestLoaderRedirectsMalformedLocationAndHeaders(t *testing.T) {
 	}
 	if hop1Body.closes.Load() != 1 {
 		t.Fatalf("redirect hop1 body closes = %d, want 1", hop1Body.closes.Load())
+	}
+	if got := hop1Body.bytesRead.Load(); got != 2<<10 {
+		t.Fatalf("redirect hop1 body drained = %d bytes, want %d (2 KiB cap)", got, 2<<10)
 	}
 	for i, h := range seenHeaders {
 		if h.Get("Cookie") != "" || h.Get("Authorization") != "" {
@@ -1007,12 +1015,14 @@ func TestLoaderRedirectsMalformedLocationAndHeaders(t *testing.T) {
 }
 
 func TestLoaderHTTPErrorDropsUntrustedReasonPhrase(t *testing.T) {
+	var errBody *trackingBody
 	l := netimage.New(netimage.Options{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			errBody = &trackingBody{r: bytes.NewReader(bytes.Repeat([]byte("e"), 8<<10))}
 			return &http.Response{
 				StatusCode: http.StatusForbidden,
 				Status:     "403 EVIL_SERVER_REASON?token=LEAK",
-				Body:       io.NopCloser(strings.NewReader("denied")),
+				Body:       errBody,
 				Request:    r,
 			}, nil
 		}),
@@ -1029,6 +1039,12 @@ func TestLoaderHTTPErrorDropsUntrustedReasonPhrase(t *testing.T) {
 	}
 	if strings.Contains(he.Error(), "EVIL_SERVER_REASON") || strings.Contains(he.Error(), "SECRET") {
 		t.Fatalf("HTTPError leaked untrusted data: %q", he.Error())
+	}
+	if errBody == nil || errBody.closes.Load() != 1 {
+		t.Fatalf("non-200 error body closes = %v, want 1", errBody)
+	}
+	if got := errBody.bytesRead.Load(); got != 2<<10 {
+		t.Fatalf("non-200 error body drained = %d bytes, want %d (2 KiB cap)", got, 2<<10)
 	}
 }
 

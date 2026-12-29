@@ -547,7 +547,11 @@ func TestNormalizeOptionsClampingAndFailClosed(t *testing.T) {
 		t.Fatalf("unknown HostPolicy = %v, want HostPolicyPublicOnly", custom.hostPolicy)
 	}
 	if custom.timeout != 7*time.Second || custom.responseHeaderTimeout != 7*time.Second {
-		t.Fatalf("explicit timeout = (%v, %v), want (7s, 7s)", custom.timeout, custom.responseHeaderTimeout)
+		t.Fatalf("explicit short timeout = (%v, %v), want (7s, 7s)", custom.timeout, custom.responseHeaderTimeout)
+	}
+	longTimeout := normalizeOptions(Options{Timeout: 60 * time.Second})
+	if longTimeout.timeout != 60*time.Second || longTimeout.responseHeaderTimeout != defaultResponseHeaderTimeout {
+		t.Fatalf("explicit long timeout = (%v, %v), want (60s, %v)", longTimeout.timeout, longTimeout.responseHeaderTimeout, defaultResponseHeaderTimeout)
 	}
 	if custom.maxConcurrent != 2 || custom.maxConcurrentPerHost != 2 {
 		t.Fatalf("clamped per-host = (%d, %d), want (2, 2)", custom.maxConcurrent, custom.maxConcurrentPerHost)

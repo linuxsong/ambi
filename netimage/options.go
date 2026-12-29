@@ -21,7 +21,7 @@ const (
 	defaultDecodedCacheBytes     = 64 << 20
 	defaultEncodedCacheBytes     = 16 << 20
 	defaultUserAgent             = "ambi/0"
-	defaultAcceptHeader          = "image/webp,image/png,image/jpeg,image/gif,image/bmp,image/tiff"
+	defaultAcceptHeader          = "image/webp,image/png,image/jpeg,image/gif,image/bmp,image/tiff,*/*;q=0.8"
 )
 
 // HostPolicy controls which destination hosts a Loader permits for HTTP(S)
@@ -109,11 +109,10 @@ func normalizeOptions(opts Options) normalizedOptions {
 	}
 
 	timeout := defaultTimeout
-	respHeaderTimeout := defaultResponseHeaderTimeout
 	if opts.Timeout > 0 {
 		timeout = opts.Timeout
-		respHeaderTimeout = opts.Timeout
 	}
+	respHeaderTimeout := min(defaultResponseHeaderTimeout, timeout)
 
 	maxConc := opts.MaxConcurrent
 	if maxConc <= 0 {

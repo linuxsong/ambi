@@ -25,6 +25,7 @@ func newDefaultTransport(cfg normalizedOptions) *http.Transport {
 		return resolveEnvProxy(readEnvProxySnapshot(), req.URL, policy)
 	}
 	tr.DialContext = dialer.DialContext
+	tr.DialTLSContext = nil
 	tr.ForceAttemptHTTP2 = true
 	tr.MaxIdleConns = max(32, cfg.maxConcurrent*4)
 	tr.MaxIdleConnsPerHost = max(6, cfg.maxConcurrentPerHost)
@@ -36,10 +37,30 @@ func newDefaultTransport(cfg normalizedOptions) *http.Transport {
 }
 
 func baseDefaultTransport() *http.Transport {
-	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-		return base.Clone()
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok || base == nil {
+		return &http.Transport{}
 	}
-	return &http.Transport{}
+	// Clone first so stdlib deep copies (TLSClientConfig, HTTP2, Protocols,
+	// TLSNextProto, ProxyConnectHeader) and onceSetNextProtoDefaults run
+	// race-free, then allowlist-project only non-dialer fields onto a fresh
+	// Transport so custom Dial/DialTLS/DialTLSContext hooks are never inherited.
+	cloned := base.Clone()
+	return &http.Transport{
+		OnProxyConnectResponse: cloned.OnProxyConnectResponse,
+		TLSClientConfig:        cloned.TLSClientConfig,
+		DisableKeepAlives:      cloned.DisableKeepAlives,
+		DisableCompression:     cloned.DisableCompression,
+		MaxConnsPerHost:        cloned.MaxConnsPerHost,
+		TLSNextProto:           cloned.TLSNextProto,
+		ProxyConnectHeader:     cloned.ProxyConnectHeader,
+		GetProxyConnectHeader:  cloned.GetProxyConnectHeader,
+		MaxResponseHeaderBytes: cloned.MaxResponseHeaderBytes,
+		WriteBufferSize:        cloned.WriteBufferSize,
+		ReadBufferSize:         cloned.ReadBufferSize,
+		HTTP2:                  cloned.HTTP2,
+		Protocols:              cloned.Protocols,
+	}
 }
 
 func applyPlatformRequestHeaders(req *http.Request, userAgent string) {

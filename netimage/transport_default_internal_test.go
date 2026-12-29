@@ -3,10 +3,12 @@
 package netimage
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,8 +91,9 @@ func TestDefaultTransportDialControlAndRealtimeProxy(t *testing.T) {
 	if got := req.Header.Get("User-Agent"); got != "test-agent/1" {
 		t.Fatalf("User-Agent = %q, want test-agent/1", got)
 	}
-	if got := req.Header.Get("Accept"); got != defaultAcceptHeader {
-		t.Fatalf("Accept = %q, want %q", got, defaultAcceptHeader)
+	const wantAccept = "image/webp,image/png,image/jpeg,image/gif,image/bmp,image/tiff,*/*;q=0.8"
+	if got := req.Header.Get("Accept"); got != wantAccept {
+		t.Fatalf("Accept = %q, want %q", got, wantAccept)
 	}
 
 	t.Setenv("HTTP_PROXY", "")
@@ -127,10 +130,25 @@ func TestNewDefaultTransportClonesDefaultTransport(t *testing.T) {
 		http.DefaultTransport = orig
 	})
 
+	var dialHookCalled atomic.Int32
+	dummyDial := func(string, string) (net.Conn, error) {
+		dialHookCalled.Add(1)
+		return nil, errors.New("unexpected legacy dial")
+	}
+	dummyDialCtx := func(context.Context, string, string) (net.Conn, error) {
+		dialHookCalled.Add(1)
+		return nil, errors.New("unexpected tls dial")
+	}
 	customBase := &http.Transport{
+		DialTLSContext:        dummyDialCtx,
 		TLSClientConfig:       &tls.Config{ServerName: "custom.example"},
 		ResponseHeaderTimeout: 99 * time.Second,
 	}
+	// Inject legacy Dial and DialTLS via reflection to verify allowlist projection
+	// strips them without referencing deprecated fields directly.
+	baseVal := reflect.ValueOf(customBase).Elem()
+	baseVal.FieldByName("Dial").Set(reflect.ValueOf(dummyDial))
+	baseVal.FieldByName("DialTLS").Set(reflect.ValueOf(dummyDial))
 	http.DefaultTransport = customBase
 
 	cloned := newDefaultTransport(normalizeOptions(Options{
@@ -142,8 +160,40 @@ func TestNewDefaultTransportClonesDefaultTransport(t *testing.T) {
 	if cloned == customBase {
 		t.Fatal("newDefaultTransport returned http.DefaultTransport directly without cloning")
 	}
+	clonedVal := reflect.ValueOf(cloned).Elem()
+	if !clonedVal.FieldByName("Dial").IsNil() || !clonedVal.FieldByName("DialTLS").IsNil() || cloned.DialTLSContext != nil {
+		t.Fatalf("cloned transport retained custom dial hooks: Dial=%v DialTLS=%v DialTLSContext=%v",
+			!clonedVal.FieldByName("Dial").IsNil(), !clonedVal.FieldByName("DialTLS").IsNil(), cloned.DialTLSContext != nil)
+	}
+	if cloned.DialContext == nil {
+		t.Fatal("cloned.DialContext is nil")
+	}
+	if baseVal.FieldByName("Dial").IsNil() || baseVal.FieldByName("DialTLS").IsNil() || customBase.DialTLSContext == nil {
+		t.Fatal("newDefaultTransport cleared dial hooks on original http.DefaultTransport")
+	}
 	if cloned.TLSClientConfig == nil || cloned.TLSClientConfig.ServerName != "custom.example" {
 		t.Fatalf("cloned.TLSClientConfig = %+v, want ServerName custom.example", cloned.TLSClientConfig)
+	}
+
+	// End-to-end HTTPS RoundTrip against loopback must invoke controlPublicIPOnly
+	// via cloned.DialContext (returning ErrHostBlocked) rather than any custom TLS dialer.
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	httpsReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://127.0.0.1:1/x.png", nil)
+	if err != nil {
+		t.Fatalf("NewRequest(https) err = %v", err)
+	}
+	resp, rtErr := cloned.RoundTrip(httpsReq)
+	if resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	if !errors.Is(rtErr, ErrHostBlocked) {
+		t.Fatalf("cloned.RoundTrip(https loopback) err = %v, want ErrHostBlocked", rtErr)
+	}
+	if dialHookCalled.Load() != 0 {
+		t.Fatalf("custom dial hook called %d times, want 0", dialHookCalled.Load())
 	}
 	if cloned.TLSClientConfig == customBase.TLSClientConfig {
 		t.Fatal("cloned.TLSClientConfig aliased customBase.TLSClientConfig")

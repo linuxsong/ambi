@@ -67,7 +67,7 @@ func sniffSupportedImageFormat(hdr []byte) (string, bool) {
 	if len(hdr) >= 8 && string(hdr[:8]) == "\x89PNG\r\n\x1a\n" {
 		return "png", true
 	}
-	if len(hdr) >= 3 && hdr[0] == 0xff && hdr[1] == 0xd8 && hdr[2] == 0xff {
+	if len(hdr) >= 2 && hdr[0] == 0xff && hdr[1] == 0xd8 {
 		return "jpeg", true
 	}
 	if len(hdr) >= 6 && (string(hdr[:6]) == "GIF87a" || string(hdr[:6]) == "GIF89a") {
@@ -883,6 +883,7 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 	}
 	var info jpegSOFInfo
 	hasSOF := false
+	seenSOS := false
 	jfif := false
 	adobeValid := false
 	var adobeTransform byte
@@ -890,23 +891,25 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 	i := 2
 	for i < len(data) {
 		marker, next, ok := nextJPEGMarker(data, i)
-		if !ok || marker == 0xd9 || marker == 0xda {
+		if !ok || marker == 0xd9 {
 			break
 		}
 		if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 || marker == 0x00 {
 			i = next
 			continue
 		}
-		if next+2 > len(data) {
+		payload, segEnd, segOK := readJPEGSegment(data, next)
+		if !segOK {
+			if seenSOS {
+				break
+			}
 			return jpegSOFInfo{}, false
 		}
-		segLen := int(binary.BigEndian.Uint16(data[next : next+2]))
-		if segLen < 2 || next+segLen > len(data) {
-			return jpegSOFInfo{}, false
-		}
-		payload := data[next+2 : next+segLen]
 		switch marker {
 		case 0xc0, 0xc1, 0xc2:
+			if hasSOF && seenSOS {
+				break
+			}
 			if hasSOF {
 				return jpegSOFInfo{}, false
 			}
@@ -916,9 +919,11 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 			}
 			info = parsed
 			hasSOF = true
+		case 0xda:
+			seenSOS = true
 		case 0xe0:
-			if len(payload) >= 5 && string(payload[:5]) == "JFIF\x00" {
-				jfif = true
+			if len(payload) >= 5 {
+				jfif = string(payload[:5]) == "JFIF\x00"
 			}
 		case 0xee:
 			if len(payload) >= 12 && string(payload[:5]) == "Adobe" {
@@ -926,7 +931,7 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 				adobeTransform = payload[11]
 			}
 		}
-		i = next + segLen
+		i = segEnd
 	}
 	if !hasSOF {
 		return jpegSOFInfo{}, false
@@ -936,6 +941,17 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 			(info.compIDs[0] == 'R' && info.compIDs[1] == 'G' && info.compIDs[2] == 'B')
 	}
 	return info, true
+}
+
+func readJPEGSegment(data []byte, next int) (payload []byte, segEnd int, ok bool) {
+	if next+2 > len(data) {
+		return nil, 0, false
+	}
+	segLen := int(binary.BigEndian.Uint16(data[next : next+2]))
+	if segLen < 2 || next+segLen > len(data) {
+		return nil, 0, false
+	}
+	return data[next+2 : next+segLen], next + segLen, true
 }
 
 func nextJPEGMarker(data []byte, i int) (marker byte, next int, ok bool) {
@@ -1063,11 +1079,10 @@ func verifyPeakBudget(terms ...int64) error {
 }
 
 func verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan int64, nComp int, isRGB, needsOrient bool) error {
-	decodeImgSpan := planeSpan + blackSpan
 	if nComp == 4 {
 		// In Go image/jpeg, progCoeffs remains live across applyBlack until Decode returns,
 		// so encoded + YCbCr + blackPix + progCoeffs + CMYK all coexist simultaneously.
-		if err := verifyPeakBudget(encodedResident, decodeImgSpan, progSpan, targetRGBASpan); err != nil {
+		if err := verifyPeakBudget(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan); err != nil {
 			return err
 		}
 		return verifyPeakBudget(encodedResident, targetRGBASpan, targetRGBASpan)

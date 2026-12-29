@@ -132,6 +132,7 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			{"cnt-zero", core.ColorSuccessFill},
 			{"cnt-default-max", core.ColorWarningFill},
 			{"cnt-custom-overflow", core.ColorSurfaceActive},
+			{"txt-id", core.ColorSurfaceActive},
 		} {
 			info, err := dev.Inspect(h, tc.id)
 			if err != nil {
@@ -171,6 +172,7 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 		bdRef := core.NewRef()
 		bdGK := core.NewGlobalKey()
 		shellBadgeGK := core.NewGlobalKey()
+		moveShellBadge := core.NewState(false)
 
 		h := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
@@ -184,6 +186,14 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 					}),
 				).ID("click-target").OnClick(func(*core.Cx) { clicks++ })
 
+				var shellBadgeA, shellBadgeB *widgets.BadgeElement
+				shellBadge := widgets.BadgeCount(5).ID("shell-b").ScopeID("bsh").Key("bk").GlobalKey(shellBadgeGK).Label("5")
+				if moveShellBadge.Get(cx) {
+					shellBadgeB = shellBadge
+				} else {
+					shellBadgeA = shellBadge
+				}
+
 				return core.Column(
 					widgets.Badged(target, badge).
 						ID("badged-wrap").
@@ -194,13 +204,17 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 						Element(),
 					widgets.Badged(
 						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
-						widgets.BadgeCount(5).ID("shell-b").ScopeID("bsh").Key("bk").GlobalKey(shellBadgeGK).Label("5"),
+						shellBadgeA,
 					).ID("badged-shell").ScopeID("bwrap").Element(),
+					widgets.Badged(
+						core.Div().Style(core.NewStyle().Width(24).Height(24).Build()),
+						shellBadgeB,
+					).ID("badged-shell-b").ScopeID("bwrap2").Element(),
 					widgets.Badged(core.Div().Style(core.NewStyle().Width(20).Height(20).Build()), nil).
 						Placement(widgets.BadgePlacement(99)).Offset(float32(math.NaN()), float32(math.Inf(1))).Element(),
-				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(240).Build())
+				).Style(core.NewStyle().LayoutDirection(dir.Get(cx)).Width(240).Height(260).Build())
 			}),
-			dev.WithSize(240, 240),
+			dev.WithSize(240, 260),
 			dev.WithVerifyIncremental(true),
 		)
 		defer h.Close()
@@ -284,12 +298,32 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			t.Fatalf("Offset(NaN,+Inf) bounds = %+v, want normalized (0,0) bounds %+v", nonFinite.Bounds, topEndLTR)
 		}
 
-		// Attached Badge preserves ScopeID / Key / GlobalKey via applyShellIdentity.
-		if _, err := dev.InspectPath(h, "bwrap/bsh/shell-b"); err != nil {
+		// Attached Badge preserves ScopeID / Key / GlobalKey via applyShellIdentity,
+		// keeping the same NodeID when migrated between two Badged parents via shellBadgeGK.
+		shellInfoA, err := dev.InspectPath(h, "bwrap/bsh/shell-b")
+		if err != nil {
 			t.Fatalf("InspectPath(bwrap/bsh/shell-b): %v", err)
+		}
+		if shellInfoA.Key != "bk" {
+			t.Fatalf("attached badge Key = %q, want %q", shellInfoA.Key, "bk")
 		}
 		if shSem, ok := h.SemanticTree().Find("bwrap/bsh/shell-b"); !ok || shSem.Role() != core.RoleText || shSem.Label() != "5" {
 			t.Fatalf("attached badge shell identity sem mismatch: ok=%v role=%q label=%q", ok, shSem.Role(), shSem.Label())
+		}
+		moveShellBadge.Set(true)
+		h.Frame()
+		shellInfoB, err := dev.InspectPath(h, "bwrap2/bsh/shell-b")
+		if err != nil {
+			t.Fatalf("InspectPath(bwrap2/bsh/shell-b) after GlobalKey migration: %v", err)
+		}
+		if shellInfoB.Key != "bk" {
+			t.Fatalf("migrated attached badge Key = %q, want %q", shellInfoB.Key, "bk")
+		}
+		if shellInfoB.NodeID != shellInfoA.NodeID {
+			t.Fatalf("GlobalKey migration changed attached badge NodeID: before=%d after=%d", shellInfoA.NodeID, shellInfoB.NodeID)
+		}
+		if shSem, ok := h.SemanticTree().Find("bwrap2/bsh/shell-b"); !ok || shSem.Role() != core.RoleText || shSem.Label() != "5" {
+			t.Fatalf("migrated attached badge sem mismatch: ok=%v role=%q label=%q", ok, shSem.Role(), shSem.Label())
 		}
 
 		// RTL mirrors TopEnd to the left (physical start) side of the target.

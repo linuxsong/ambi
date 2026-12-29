@@ -1353,10 +1353,7 @@ func collectText(root *RenderNode) (label string, private bool) {
 }
 
 func nodeHasSignificantSemantics(n *RenderNode) bool {
-	if n == nil || n.cold == nil || n.cold.semantics == nil {
-		return false
-	}
-	return specHasSignificantSemantics(&n.cold.semantics.spec)
+	return specHasSignificantSemantics(nodeSemSpec(n))
 }
 
 func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc semAncCtx) bool {

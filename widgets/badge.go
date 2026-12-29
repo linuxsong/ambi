@@ -86,9 +86,9 @@ func BadgeCount(count int) *BadgeElement {
 	return &BadgeElement{kind: badgeKindCount, count: count}
 }
 
-// BadgeText returns a short text pill badge builder.
+// BadgeText returns a short text pill badge builder (defaults to BadgeNeutral).
 func BadgeText(text string) *BadgeElement {
-	return &BadgeElement{kind: badgeKindText, text: text}
+	return &BadgeElement{kind: badgeKindText, text: text, tone: BadgeNeutral}
 }
 
 // Tone sets the badge semantic color tone; unknown tones fall back to BadgeDanger.

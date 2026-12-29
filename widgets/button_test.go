@@ -316,6 +316,9 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 		t.Parallel()
 		hoverColor := core.RGB(0x11aa44)
 		activeColor := core.RGB(0xaa2244)
+		paintBgColor1 := core.RGB(0x2244aa)
+		paintBgColor2 := core.RGB(0x3366cc)
+		paintBg := core.NewState(paintBgColor1)
 		customStyle := core.NewStyle().
 			MinWidth(132).
 			HoverFunc(func(s *core.StyleBuilder) { s.Background(hoverColor) }).
@@ -327,7 +330,7 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 				widgets.Button("LoadingStyled").ID("btn-load-style").Loading(true).
 					Style(customStyle).Element(),
 				widgets.Button("LoadingPainted").ID("btn-load-paint").Loading(true).
-					Paint(core.PaintBindings{}).Style(customStyle).Element(),
+					Paint(core.PaintBindings{Background: paintBg}).Style(customStyle).Element(),
 				// Control button (Loading=false) verifies custom Hover/Active triggers under identical pointer sequence.
 				widgets.Button("NormalStyled").ID("btn-norm-style").
 					Style(customStyle).Element(),
@@ -338,8 +341,11 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 		)
 		defer h.Close()
 
-		wantHover := hoverColor.Resolve(core.LightTheme())
-		wantActive := activeColor.Resolve(core.LightTheme())
+		th := core.LightTheme()
+		wantHover := hoverColor.Resolve(th)
+		wantActive := activeColor.Resolve(th)
+		wantPaintBg1 := paintBgColor1.Resolve(th)
+		wantPaintBg2 := paintBgColor2.Resolve(th)
 
 		// Control check: non-loading button applies caller Hover and Active styles.
 		normInfo, err := dev.Inspect(h, "btn-norm-style")
@@ -370,7 +376,7 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 		})
 		h.Frame()
 
-		// Loading buttons retain non-interactive MinWidth(132) while stripping caller Hover & Active styles.
+		// Loading buttons retain non-interactive MinWidth(132) and dynamic Paint bindings while stripping caller Hover & Active styles.
 		for _, id := range []string{"btn-load-style", "btn-load-paint"} {
 			baseInfo, err := dev.Inspect(h, id)
 			if err != nil {
@@ -380,6 +386,9 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 				t.Fatalf("%s lost non-interactive MinWidth(132): width=%v", id, baseInfo.Bounds.Width)
 			}
 			baseBg := baseInfo.Style.Background
+			if id == "btn-load-paint" && baseBg != wantPaintBg1 {
+				t.Fatalf("btn-load-paint lost dynamic PaintBindings.Background: got=%+v want=%+v", baseBg, wantPaintBg1)
+			}
 
 			h.SendPointer(core.PointerEvent{
 				Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
@@ -408,6 +417,15 @@ func TestButtonVariantsOrderLoadingAndForegroundSpinner(t *testing.T) {
 				Position: baseInfo.Bounds.Center(),
 			})
 			h.Frame()
+		}
+
+		// Updating PaintBindings.Background dynamically updates the loading button root.
+		paintBg.Set(paintBgColor2)
+		h.Frame()
+		if got, err := dev.Inspect(h, "btn-load-paint"); err != nil {
+			t.Fatalf("Inspect(btn-load-paint) after paint update: %v", err)
+		} else if got.Style.Background != wantPaintBg2 {
+			t.Fatalf("btn-load-paint dynamic Paint update = %+v, want %+v", got.Style.Background, wantPaintBg2)
 		}
 
 		if err := h.VerifyIncremental(); err != nil {

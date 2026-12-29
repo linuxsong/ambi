@@ -195,6 +195,7 @@ func TestSingleSlotContractAndMultiChildPreservation(t *testing.T) {
 		{"Button.Content", widgets.Button("B").Content(multi).Element()},
 		{"IconButton.icon", widgets.IconButton(multi, "I").Element()},
 		{"Radio.Content", widgets.RadioGroup("a", widgets.Radio("a").Content(multi).Element()).Element()},
+		{"WithStrings.child", widgets.WithStrings(widgets.StringSet{}, multi)},
 	}
 	for _, tc := range multiCases {
 		t.Run("multi_root_"+tc.name, func(t *testing.T) {

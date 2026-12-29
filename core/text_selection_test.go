@@ -4748,19 +4748,19 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Empty-line (lineW == 0) branch in clipLineBoxToVisible: inside vs outside horizontal visible box,
 		// plus vertical clip-out and self OverflowHidden+BorderWidth padding-box clipping.
 		visRect := Rect{X: 10, Y: 10, Width: 60, Height: 20}
-		if l, r, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 0, 14, visRect, nil, false, false, 0, 1); !ok || l != 25 || r != 25 {
+		if l, r, _, _, _, _, ok := clipLineBoxToVisible(nil, 25, 12, 0, 14, visRect, nil, false, false, 0, 1); !ok || l != 25 || r != 25 {
 			t.Fatalf("empty line inside visible box = (%v,%v,ok=%v), want (25,25,true)", l, r, ok)
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(80, 12, 0, 14, visRect, nil, false, false, 0, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(nil, 80, 12, 0, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("empty line outside visible X box must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 40, 20, 14, visRect, nil, false, false, 0, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(nil, 25, 40, 20, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("line outside visible Y box must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(85, 12, 20, 14, visRect, nil, false, false, 0, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(nil, 85, 12, 20, 14, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("non-empty line completely beyond visible right edge must be clipped out")
 		}
-		if _, _, _, _, _, _, ok := clipLineBoxToVisible(25, 12, 20, 0, visRect, nil, false, false, 0, 1); ok {
+		if _, _, _, _, _, _, ok := clipLineBoxToVisible(nil, 25, 12, 20, 0, visRect, nil, false, false, 0, 1); ok {
 			t.Fatal("zero-height line must be rejected")
 		}
 
@@ -4934,7 +4934,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		}
 		// Non-empty line whose entire horizontal clip band is cut off (y in rounded corner tip via clipped box)
 		// exercises clipLineBoxToVisible -> clipLineSegmentByClips returning false.
-		if _, _, _, _, _, _, okClipOut := clipLineBoxToVisible(2, 2, 10, 4, Rect{X: 0, Y: 0, Width: 10, Height: 10}, eChain, true, false, 0, 1); okClipOut {
+		if _, _, _, _, _, _, okClipOut := clipLineBoxToVisible(hcEmpty.win.pipeline.tree, 2, 2, 10, 4, Rect{X: 0, Y: 0, Width: 10, Height: 10}, eChain, true, false, 0, 1); okClipOut {
 			t.Fatal("line inside corner-only clip band must fail clipLineBoxToVisible")
 		}
 
@@ -5085,7 +5085,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// P1-2 degenerate t0==t1 grazing corner rejection & inside acceptance,
 		// P2-1 tiny radius 1e-7 reparameterization (no catastrophic cancellation) & qa==0 guard,
 		// and general sloped segments across all 4 quadrants.
-		if _, _, ok := clipLineSegmentByClips(nil, 1, 0, 10, 5); ok {
+		if _, _, ok := clipLineSegmentByClips(nil, nil, 1, 0, 10, 5); ok {
 			t.Fatal("empty chain must fail clipLineSegmentByClips")
 		}
 		boxOuter := Rect{X: 0, Y: 0, Width: 100, Height: 100}
@@ -5271,6 +5271,298 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		rotOff, _, _ := hc.win.pipeline.readOnlyLineOffsetAtFlowX(rot90Node, 0, rotFlowX)
 		if rotOff != 5 {
 			t.Fatalf("RotationEffect(pi/2) readOnlyLineOffsetAtFlowX = %d, want 5", rotOff)
+		}
+	})
+
+	t.Run("PinnedRow_SelectionScope_HorizontalScrollHitClipRoundedAndVerticalFlowX", func(t *testing.T) {
+		centerStr := "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+		scrollRef := NewRef()
+		scrollCtrl := NewScrollController()
+		hc := newROSelHC(
+			SelectionScope(Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: scrollCtrl,
+					Child: PinnedRow(
+						PinnedRowSpec{
+							ScrollSource: scrollRef,
+							StartCount:   1,
+							EndCount:     1,
+							PinSurface:   ColorSurface,
+						},
+						Div(Text("LEFT01234").ID("pin_left_txt").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build()),
+						Div(Text(centerStr).ID("pin_center_txt").Style(NewStyle().Width(500).Height(30).Build())).Style(NewStyle().Width(500).Height(36).Build()),
+						Div(Text("RGT987654").ID("pin_right_txt").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build()),
+					).ID("pin_row").Style(NewStyle().Width(660).Height(36).Build()),
+				}).ID("pin_sv").Ref(scrollRef).Style(NewStyle().Width(400).Height(44).Build()),
+				Text("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz").ID("pin_below_txt").Style(NewStyle().MarginTop(20).Width(400).Height(24).Build()),
+			).ID("pin_scope")),
+			400, 160, 1, true,
+		)
+		defer hc.Close()
+
+		scrollCtrl.ScrollTo(&Cx{app: hc.win.app, win: hc.win}, Point{X: 120}, ScrollOptions{})
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if scrollCtrl.Offset().X != 120 {
+			t.Fatalf("PinnedRow scroll precondition failed: offset=%+v, want X=120", scrollCtrl.Offset())
+		}
+
+		tree := hc.win.pipeline.tree
+		scope := roLookupNode(t, hc, "pin_scope")
+		leftTxt := roLookupNode(t, hc, "pin_left_txt")
+		centerTxt := roLookupNode(t, hc, "pin_center_txt")
+		rightTxt := roLookupNode(t, hc, "pin_right_txt")
+		belowTxt := roLookupNode(t, hc, "pin_below_txt")
+
+		// (a) Pass 1 clicks on sticky Left (visual X=0..80) and Right (visual X=320..400) hit exact text + offset.
+		hitLeft := hc.win.pipeline.hitTestScopeParticipants(scope, Point{X: 35, Y: 12})
+		if !hitLeft.found || hitLeft.node != leftTxt || hitLeft.offset < 2 {
+			t.Fatalf("PinnedRow Left Pass 1 hit = %+v, want leftTxt offset>=2", hitLeft)
+		}
+		hitRight := hc.win.pipeline.hitTestScopeParticipants(scope, Point{X: 355, Y: 12})
+		if !hitRight.found || hitRight.node != rightTxt || hitRight.offset < 2 {
+			t.Fatalf("PinnedRow Right Pass 1 hit = %+v, want rightTxt offset>=2", hitRight)
+		}
+
+		// (b) Points under Left (X=35) and Right (X=355) MUST NOT punch through to occluded Center text.
+		if _, inside := pointInNodeRoundedAndClips(tree, centerTxt, Point{X: 35, Y: 12}, 1); inside {
+			t.Fatal("PinnedRow Left-occluded coordinate must reject Center in pointInNodeRoundedAndClips")
+		}
+		if _, inside := pointInNodeRoundedAndClips(tree, centerTxt, Point{X: 355, Y: 12}, 1); inside {
+			t.Fatal("PinnedRow Right-occluded coordinate must reject Center in pointInNodeRoundedAndClips")
+		}
+
+		// (c) Pass 2 cross-gap projection & Center channel clipping never select Left/Right-occluded chars.
+		hc.win.pipeline.ensureTextParagraphForBounds(centerTxt, 1)
+		cContentX, _, cAvailW := textContentBox(centerTxt)
+		cOriginX, _, _, _ := richLineMetrics(centerTxt.cold.text, &centerTxt.cold.text.para.Lines[0], cContentX, 0, cAvailW, 1)
+		// Scroll X=120 => visible center channel is window X in [80, 320] => row/center local X in [200, 440].
+		minVisOff, _ := centerTxt.cold.text.para.Lines[0].IndexAtX(200 - cOriginX)
+		maxVisOff, _ := centerTxt.cold.text.para.Lines[0].IndexAtX(440 - cOriginX)
+		if minVisOff <= 5 || maxVisOff >= len(centerStr)-5 || minVisOff >= maxVisOff {
+			t.Fatalf("PinnedRow Center channel offset precondition failed: min=%d max=%d len=%d", minVisOff, maxVisOff, len(centerStr))
+		}
+		// Pass 2 probes in gap just below Center text box (Y=32, outside centerTxt.bounds Y=[0,30] and much closer
+		// to centerTxt's line than belowTxt at Y=64) near Left edge (X=82) and Right edge (X=318).
+		hitGapL := hc.win.pipeline.hitTestScopeParticipants(scope, Point{X: 82, Y: 32})
+		if !hitGapL.found || hitGapL.node != centerTxt || hitGapL.offset < minVisOff {
+			t.Fatalf("PinnedRow Pass 2 gap near Left edge = %+v (center=%d below=%d), want centerTxt offset>=%d", hitGapL, centerTxt.id, belowTxt.id, minVisOff)
+		}
+		hitGapR := hc.win.pipeline.hitTestScopeParticipants(scope, Point{X: 318, Y: 32})
+		if !hitGapR.found || hitGapR.node != centerTxt || hitGapR.offset > maxVisOff {
+			t.Fatalf("PinnedRow Pass 2 gap near Right edge = %+v (center=%d below=%d), want centerTxt offset<=%d", hitGapR, centerTxt.id, belowTxt.id, maxVisOff)
+		}
+
+		// Isolate Center as sole participant (Left & Right SelectionExcluded) so probes at X=20 & X=380
+		// exercise Pass 2 windowToNodeHitPoint + Center channel clamping strictly inside [minVisOff, maxVisOff].
+		isoRef := NewRef()
+		isoCtrl := NewScrollController()
+		hcIso := newROSelHC(
+			WithID("pin_iso_scope", SelectionScope(
+				Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: isoCtrl,
+						Child: PinnedRow(
+							PinnedRowSpec{
+								ScrollSource: isoRef,
+								StartCount:   1,
+								EndCount:     1,
+								PinSurface:   ColorSurface,
+							},
+							SelectionExcluded(Div(Text("LEFT01234").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build())),
+							Div(Text(centerStr).ID("pin_iso_center").Style(NewStyle().Width(500).Height(30).Build())).Style(NewStyle().Width(500).Height(36).Build()),
+							SelectionExcluded(Div(Text("RGT987654").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build())),
+						).Style(NewStyle().Width(660).Height(36).Build()),
+					}).ID("pin_iso_sv").Ref(isoRef).Style(NewStyle().Width(400).Height(44).Build()),
+				),
+			)),
+			400, 100, 1, true,
+		)
+		defer hcIso.Close()
+		isoCtrl.ScrollTo(&Cx{app: hcIso.win.app, win: hcIso.win}, Point{X: 120}, ScrollOptions{})
+		hcIso.Settle()
+		isoScope := roLookupNode(t, hcIso, "pin_iso_scope")
+		isoCenter := roLookupNode(t, hcIso, "pin_iso_center")
+		if hL := hcIso.win.pipeline.hitTestScopeParticipants(isoScope, Point{X: 20, Y: 12}); !hL.found || hL.node != isoCenter || hL.offset < minVisOff {
+			t.Fatalf("PinnedRow Pass 2 probe under Left col = %+v, want isoCenter offset>=%d", hL, minVisOff)
+		}
+		if hR := hcIso.win.pipeline.hitTestScopeParticipants(isoScope, Point{X: 380, Y: 12}); !hR.found || hR.node != isoCenter || hR.offset > maxVisOff {
+			t.Fatalf("PinnedRow Pass 2 probe under Right col = %+v, want isoCenter offset<=%d", hR, maxVisOff)
+		}
+
+		// (d) PinnedRow inside rounded OverflowHidden + RotationEffect(0.05) exercises clipLineSegmentByClips
+		// forward stepping through PinnedRow (both Left/Right dx translation and Center channel clipping),
+		// plus D3612 slow-path test for collectPinnedBaseXFX (> nodeChainStackCap) and collapsed center channel.
+		rndRef := NewRef()
+		rndCtrl := NewScrollController()
+		hcRndPin := newROSelHC(
+			WithID("pin_rnd_scope", SelectionScope(
+				Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: rndCtrl,
+						Child: PinnedRow(
+							PinnedRowSpec{
+								ScrollSource: rndRef,
+								StartCount:   1,
+								EndCount:     1,
+								PinSurface:   ColorSurface,
+							},
+							Div(Text("LEFT01234").ID("pin_rnd_left").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build()),
+							Div(Text(centerStr).ID("pin_rnd_center").Style(NewStyle().Width(500).Height(30).Build())).Style(NewStyle().Width(500).Height(36).Build()),
+							Div(Text("RGT987654").ID("pin_rnd_right").Style(NewStyle().Width(80).Height(30).Build())).Style(NewStyle().Width(80).Height(36).Build()),
+						).ID("pin_rnd_row").Style(NewStyle().Width(660).Height(36).Build()),
+					}).ID("pin_rnd_sv").Ref(rndRef).Style(NewStyle().Width(400).Height(44).Build()),
+				).Style(NewStyle().Width(400).Height(44).Radius(16).OverflowHidden().Build()),
+			)),
+			400, 100, 1, true,
+		)
+		defer hcRndPin.Close()
+		rndCtrl.ScrollTo(&Cx{app: hcRndPin.win.app, win: hcRndPin.win}, Point{X: 120}, ScrollOptions{})
+		hcRndPin.Settle()
+		rndTree := hcRndPin.win.pipeline.tree
+		rndScope := roLookupNode(t, hcRndPin, "pin_rnd_scope")
+		rndLeft := roLookupNode(t, hcRndPin, "pin_rnd_left")
+		rndCenter := roLookupNode(t, hcRndPin, "pin_rnd_center")
+		rndRight := roLookupNode(t, hcRndPin, "pin_rnd_right")
+		rndRow := roLookupNode(t, hcRndPin, "pin_rnd_row")
+		if h := hcRndPin.win.pipeline.hitTestScopeParticipants(rndScope, Point{X: 40, Y: 18}); !h.found || h.node != rndLeft || h.offset < 2 {
+			t.Fatalf("Rounded PinnedRow Left hit = %+v, want rndLeft offset>=2", h)
+		}
+		if h := hcRndPin.win.pipeline.hitTestScopeParticipants(rndScope, Point{X: 200, Y: 18}); !h.found || h.node != rndCenter || h.offset < minVisOff || h.offset > maxVisOff {
+			t.Fatalf("Rounded PinnedRow Center hit = %+v, want rndCenter in [%d,%d]", h, minVisOff, maxVisOff)
+		}
+		if h := hcRndPin.win.pipeline.hitTestScopeParticipants(rndScope, Point{X: 360, Y: 18}); !h.found || h.node != rndRight || h.offset < 2 {
+			t.Fatalf("Rounded PinnedRow Right hit = %+v, want rndRight offset>=2", h)
+		}
+		// Center segment completely outside Center channel (left of m.centerClipLeft / right of m.centerClipRight) fails clipLineSegmentByClips.
+		var rcBuf [nodeChainStackCap]*RenderNode
+		rcChain, _ := appendSameLayerChain(rcBuf[:0], rndCenter)
+		if _, _, ok := clipLineSegmentByClips(rndTree, rcChain, 1, 90, 150, 18); ok {
+			t.Fatal("Center segment entirely left of PinnedRow centerClipLeft must fail clipLineSegmentByClips")
+		}
+		if _, _, ok := clipLineSegmentByClips(rndTree, rcChain, 1, 460, 520, 18); ok {
+			t.Fatal("Center segment entirely right of PinnedRow centerClipRight must fail clipLineSegmentByClips")
+		}
+		// D3612 slow-path check: collectPinnedBaseXFX with len(chain) > nodeChainStackCap allocates fallback slice cleanly.
+		longChain := make([]*RenderNode, 0, nodeChainStackCap+2)
+		longChain = append(longChain, rcChain...)
+		for len(longChain) < nodeChainStackCap+2 {
+			longChain = append(longChain, rcChain[len(rcChain)-1])
+		}
+		var smallBuf [nodeChainStackCap]float32
+		gotLong := collectPinnedBaseXFX(rndTree, longChain, 1, smallBuf[:])
+		if len(gotLong) != nodeChainStackCap+2 {
+			t.Fatalf("collectPinnedBaseXFX slow path len = %d, want %d", len(gotLong), nodeChainStackCap+2)
+		}
+		// Active PinnedRow partially scrolled off the right edge of its ScrollView: Left(70)+Right(70) < viewport(200)
+		// so the row stays active, while MarginLeft(160) places leftInner(230) > visRight(200) ->
+		// m.centerClipRight <= m.centerClipLeft fail-closed branch in stepClipSegmentThroughPinnedRow!
+		colRef := NewRef()
+		colCtrl := NewScrollController()
+		hcColPin := newROSelHC(
+			WithID("pin_col_scope", SelectionScope(
+				Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: colCtrl,
+						Child: Div(
+							PinnedRow(
+								PinnedRowSpec{
+									ScrollSource: colRef,
+									StartCount:   1,
+									EndCount:     1,
+									PinSurface:   ColorSurface,
+								},
+								Div(Text("L").Style(NewStyle().Width(50).Height(30).Build())).Style(NewStyle().Width(50).Height(36).Build()),
+								Div(Text("CENTER").ID("pin_col_center").Style(NewStyle().Width(100).Height(30).Build())).Style(NewStyle().Width(100).Height(36).Build()),
+								Div(Text("R").Style(NewStyle().Width(50).Height(30).Build())).Style(NewStyle().Width(50).Height(36).Build()),
+							).ID("pin_col_row").Style(NewStyle().MarginLeft(170).Width(200).Height(36).Build()),
+						).Style(NewStyle().Width(500).Height(44).Build()),
+					}).ID("pin_col_sv").Ref(colRef).Style(NewStyle().Width(200).Height(44).Build()),
+				).Style(NewStyle().Width(200).Height(44).Radius(12).OverflowHidden().Build()),
+			)),
+			200, 100, 1, true,
+		)
+		defer hcColPin.Close()
+		colCenter := roLookupNode(t, hcColPin, "pin_col_center")
+		colRow := roLookupNode(t, hcColPin, "pin_col_row")
+		if !isPinnedRowActive(colRow) {
+			t.Fatal("pin_col_row precondition failed: expected active PinnedRow")
+		}
+		if _, _, _, _, ok := stepClipSegmentThroughPinnedRow(hcColPin.win.pipeline.tree, colRow, colCenter.parentPtr, 1, 0, Point{X: 235, Y: 18}, Point{X: 280, Y: 18}, 0, 1); ok {
+			t.Fatal("collapsed PinnedRow center channel must fail stepClipSegmentThroughPinnedRow")
+		}
+		if _, _, _, _, ok := stepClipSegmentThroughPinnedRow(nil, rndRow, rndCenter.parentPtr, 1, 0, Point{X: 110, Y: 18}, Point{X: 150, Y: 18}, 0, 1); !ok {
+			t.Fatal("inactive/nil-tree stepClipSegmentThroughPinnedRow should pass through")
+		}
+
+		// (e) Cross-row Shift+Down / Shift+Up between PinnedRow sticky Right col / scrolled Center col and normal below row:
+		// goalFlowX aligns with true visual window X (not unshifted local X).
+		hc.Focus(uint64(scope.id))
+		hc.Settle()
+		// Start on Right fixed column at offset 3 (visual X ≈ 344, whereas local X ≈ 604).
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scope.id,
+				TextSelectionBoundary{NodeID: rightTxt.id, Offset: 0},
+				TextSelectionBoundary{NodeID: rightTxt.id, Offset: 3},
+			)
+		})
+		hc.Settle()
+		rightFlowX := hc.win.pipeline.readOnlyCaretFlowX(rightTxt, 3, text.AffinityStrong, false)
+		if rightFlowX < 320 || rightFlowX > 380 {
+			t.Fatalf("PinnedRow Right flowX = %v, want in visual [320, 380] (not unshifted ~604)", rightFlowX)
+		}
+		wantBelowRightOff, _, _ := hc.win.pipeline.readOnlyLineOffsetAtFlowX(belowTxt, 0, rightFlowX)
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != belowTxt.id || hc.win.textSel.focus.offset != wantBelowRightOff || wantBelowRightOff >= len(belowTxt.cold.text.content)-2 {
+			t.Fatalf("Shift+Down from PinnedRow Right col landed at %+v, want belowTxt offset=%d (< line end)", hc.win.textSel.focus, wantBelowRightOff)
+		}
+		roSendKey(hc, KeyUp, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != rightTxt.id || hc.win.textSel.focus.offset != 3 {
+			t.Fatalf("Shift+Up back to PinnedRow Right col landed at %+v, want rightTxt offset=3", hc.win.textSel.focus)
+		}
+
+		// Also verify readOnlyFlowXShift nil guard and Center col vertical alignment round-trip.
+		if dx := readOnlyFlowXShift(nil, nil); dx != 0 {
+			t.Fatalf("readOnlyFlowXShift(nil,nil) = %v, want 0", dx)
+		}
+		centerStartOff := minVisOff + 5
+		centerFlowX := hc.win.pipeline.readOnlyCaretFlowX(centerTxt, centerStartOff, text.AffinityStrong, false)
+		if centerFlowX < 80 || centerFlowX > 320 {
+			t.Fatalf("PinnedRow Center flowX = %v, want in visual channel [80, 320]", centerFlowX)
+		}
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scope.id,
+				TextSelectionBoundary{NodeID: centerTxt.id, Offset: minVisOff},
+				TextSelectionBoundary{NodeID: centerTxt.id, Offset: centerStartOff},
+			)
+		})
+		hc.Settle()
+		// Participants in document order are [leftTxt, centerTxt, rightTxt, belowTxt]:
+		// two Shift+Down steps from centerTxt cross rightTxt into belowTxt while preserving centerFlowX,
+		// and two Shift+Up steps return symmetrically to centerTxt at centerStartOff.
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != belowTxt.id {
+			t.Fatalf("Shift+Down x2 from PinnedRow Center col landed at %+v, want belowTxt", hc.win.textSel.focus)
+		}
+		belowX := hc.win.pipeline.readOnlyCaretFlowX(belowTxt, hc.win.textSel.focus.offset, hc.win.textSel.focusAffinity, hc.win.textSel.focusSoftLineEnd)
+		if math.Abs(float64(belowX-centerFlowX)) > 10 {
+			t.Fatalf("Shift+Down x2 from PinnedRow Center col misaligned: belowX=%v want≈%v", belowX, centerFlowX)
+		}
+		roSendKey(hc, KeyUp, ModifierShift, false)
+		hc.Settle()
+		roSendKey(hc, KeyUp, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != centerTxt.id || hc.win.textSel.focus.offset != centerStartOff {
+			t.Fatalf("Shift+Up x2 back to PinnedRow Center col landed at %+v, want centerTxt offset=%d", hc.win.textSel.focus, centerStartOff)
 		}
 	})
 }

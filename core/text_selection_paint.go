@@ -26,6 +26,15 @@ func nodeScrollShiftFromAncestors(t *treeStore, n *RenderNode, scale float32) Po
 	return shift
 }
 
+func chainHasActivePinnedRow(chain []*RenderNode) bool {
+	for i := 1; i < len(chain); i++ {
+		if isPinnedRowActive(chain[i]) {
+			return true
+		}
+	}
+	return false
+}
+
 func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, scale float32) (contentPt Point, inside bool) {
 	if t == nil || target == nil || !isFinite(winPos.X) || !isFinite(winPos.Y) {
 		return Point{}, false
@@ -35,8 +44,8 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 	if len(path) == 0 {
 		return Point{}, false
 	}
-	if has25D {
-		return pointInNodeRoundedAndClips25D(path, winPos, scale)
+	if has25D || chainHasActivePinnedRow(path) {
+		return pointInNodeRoundedAndClips25D(t, path, winPos, scale)
 	}
 	s := normalizeScale(scale)
 	curPt := winPos
@@ -65,7 +74,7 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 	return curPt, false
 }
 
-func pointInNodeRoundedAndClips25D(path []*RenderNode, winPos Point, scale float32) (Point, bool) {
+func pointInNodeRoundedAndClips25D(t *treeStore, path []*RenderNode, winPos Point, scale float32) (Point, bool) {
 	top := path[len(path)-1]
 	phys := newPhysEffectState(layerRootViewport(top), scale)
 	curPt := winPos
@@ -90,6 +99,13 @@ func pointInNodeRoundedAndClips25D(path []*RenderNode, winPos Point, scale float
 		}
 		if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
 			return Point{}, false
+		}
+		if isPinnedRowActive(cur) {
+			curPt, phys, ok = unmapWindowPointThroughPinnedRow(t, cur, path[i-1], curPt, phys, true)
+			if !ok {
+				return Point{}, false
+			}
+			continue
 		}
 		phys, ok = phys.stepScroll(cur)
 		if !ok {
@@ -121,7 +137,7 @@ func textParticipantVisibleContentBox(t *treeStore, chain []*RenderNode, has25D 
 		rs, _ := part.effectiveResolvedStyle()
 		partBox = paddingBoxRect(part.bounds, resolvedBorderWidths(rs, part.effectiveLayoutDir()))
 	}
-	if has25D {
+	if has25D || chainHasActivePinnedRow(chain) {
 		clip, okClip := computeNodeLocalClip25D(t, chain, scale, nodeHasLiveMovingScale)
 		if !okClip {
 			return Rect{}, Rect{}, false
@@ -192,18 +208,91 @@ func mapSegmentByNodeEffect(n *RenderNode, ptA, ptB Point) (Point, Point, bool) 
 	return ptA, ptB, okA && okB
 }
 
-func clipLineSegmentByClips(chain []*RenderNode, scale float32, left, right, y float32) (float32, float32, bool) {
+func collectPinnedBaseXFX(t *treeStore, chain []*RenderNode, scale float32, buf []float32) []float32 {
+	var out []float32
+	if len(chain) <= len(buf) {
+		out = buf[:len(chain)]
+	} else {
+		out = make([]float32, len(chain))
+	}
+	s := normalizeScale(scale)
+	var baseXFX float32
+	for i, cur := range slices.Backward(chain) {
+		out[i] = baseXFX
+		if i == 0 {
+			continue
+		}
+		if isPinnedRowActive(cur) {
+			if m := computePinnedRowMetricsWithBaseX(t, cur, s, baseXFX); m.active {
+				baseXFX = m.zoneNextXF(pinnedChildZone(cur, chain[i-1]))
+			}
+			continue
+		}
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				snapX, _ := sc.snappedPhysicalShift(s)
+				baseXFX -= snapX
+			}
+		}
+	}
+	return out
+}
+
+func stepClipSegmentThroughPinnedRow(
+	t *treeStore,
+	row, child *RenderNode,
+	scale, baseXFX float32,
+	ptA, ptB Point,
+	t0, t1 float64,
+) (Point, Point, float64, float64, bool) {
+	m := computePinnedRowMetricsWithBaseX(t, row, scale, baseXFX)
+	if !m.active {
+		return ptA, ptB, t0, t1, true
+	}
+	zone := pinnedChildZone(row, child)
+	if zone == pinnedZoneCenter {
+		if m.centerClipRight <= m.centerClipLeft {
+			return Point{}, Point{}, 0, 0, false
+		}
+		dx := float64(ptB.X) - float64(ptA.X)
+		var ok bool
+		if t0, t1, ok = clipLinearLE(float64(m.centerClipLeft)-float64(ptA.X), -dx, t0, t1); !ok {
+			return Point{}, Point{}, 0, 0, false
+		}
+		if t0, t1, ok = clipLinearLE(float64(ptA.X)-float64(m.centerClipRight), dx, t0, t1); !ok {
+			return Point{}, Point{}, 0, 0, false
+		}
+		return ptA, ptB, t0, t1, true
+	}
+	dx := m.zoneLogicalDx(zone)
+	ptA.X += dx
+	ptB.X += dx
+	return ptA, ptB, t0, t1, true
+}
+
+func clipLineSegmentByClips(t *treeStore, chain []*RenderNode, scale float32, left, right, y float32) (float32, float32, bool) {
 	if len(chain) == 0 {
 		return 0, 0, false
 	}
+	var baseXFXBuf [nodeChainStackCap]float32
+	var baseXFX []float32
+	if chainHasActivePinnedRow(chain) {
+		baseXFX = collectPinnedBaseXFX(t, chain, scale, baseXFXBuf[:])
+	}
+	s := normalizeScale(scale)
 	t0, t1 := 0.0, 1.0
 	ptA := Point{X: left, Y: y}
 	ptB := Point{X: right, Y: y}
 	var ok bool
 	for i, cur := range chain {
-		if i > 0 && cur.flags&flagScrollable != 0 {
+		if i > 0 && baseXFX != nil && isPinnedRowActive(cur) {
+			ptA, ptB, t0, t1, ok = stepClipSegmentThroughPinnedRow(t, cur, chain[i-1], s, baseXFX[i], ptA, ptB, t0, t1)
+			if !ok {
+				return 0, 0, false
+			}
+		} else if i > 0 && cur.flags&flagScrollable != 0 {
 			if sc := cur.scrollCold(); sc != nil {
-				sh := sc.presentedScrollShift(scale)
+				sh := sc.presentedScrollShift(s)
 				ptA = ptA.Sub(sh)
 				ptB = ptB.Sub(sh)
 			}
@@ -479,6 +568,7 @@ type textLineHitResult struct {
 }
 
 func clipLineBoxToVisible(
+	t *treeStore,
 	originX, lineTop, lineW, lineH float32,
 	clipContentBox Rect,
 	chain []*RenderNode,
@@ -501,7 +591,7 @@ func clipLineBoxToVisible(
 		if directHit {
 			sampleY = clampFloat32(contentPtY, visTop, visBottom)
 		}
-		clipLeft, clipRight, ok = clipLineSegmentByClips(chain, scale, clipLeft, clipRight, sampleY)
+		clipLeft, clipRight, ok = clipLineSegmentByClips(t, chain, scale, clipLeft, clipRight, sampleY)
 		if !ok {
 			return 0, 0, 0, 0, 0, 0, false
 		}
@@ -542,6 +632,10 @@ func hitTestTextNodeLines(
 	if para == nil {
 		return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 	}
+	var t *treeStore
+	if p != nil {
+		t = p.tree
+	}
 	scale = normalizeScale(scale)
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
@@ -554,7 +648,7 @@ func hitTestTextNodeLines(
 				sampleY = clampFloat32(contentPt.Y, visTop, visBottom)
 			}
 			var okSeg bool
-			visLeft, visRight, okSeg = clipLineSegmentByClips(chain, scale, visLeft, visRight, sampleY)
+			visLeft, visRight, okSeg = clipLineSegmentByClips(t, chain, scale, visLeft, visRight, sampleY)
 			if !okSeg {
 				return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 			}
@@ -575,7 +669,7 @@ func hitTestTextNodeLines(
 		line := &para.Lines[li]
 		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 		lineW := line.Width * invScale
-		visLeft, visRight, clipLeft, clipRight, visTop, visBottom, okLine := clipLineBoxToVisible(originX, lineTop, lineW, lineH, clipContentBox, chain, needSegmentClip, directHit, contentPt.Y, scale)
+		visLeft, visRight, clipLeft, clipRight, visTop, visBottom, okLine := clipLineBoxToVisible(t, originX, lineTop, lineW, lineH, clipContentBox, chain, needSegmentClip, directHit, contentPt.Y, scale)
 		if !okLine {
 			continue
 		}
@@ -657,7 +751,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 			continue
 		}
 		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
-		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, has25D, scale)
+		hasXf := has25D || chainHasActivePinnedRow(chain)
+		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
 		if !okVis {
 			continue
 		}
@@ -673,12 +768,13 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 	var best textLineHitResult
 	for _, part := range parts {
 		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
-		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, has25D, scale)
+		hasXf := has25D || chainHasActivePinnedRow(chain)
+		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
 		if !okVis {
 			continue
 		}
 		var contentPt Point
-		if has25D {
+		if hasXf {
 			var okPt bool
 			contentPt, okPt = windowToNodeHitPoint(t, part, winPos)
 			if !okPt {
@@ -692,8 +788,8 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		if !ok {
 			continue
 		}
-		if has25D {
-			winClamped, okProj := nodeSameLayerAffine2D(t, part).apply(clampedPt)
+		if hasXf {
+			winClamped, okProj := computeNodeSameLayerAffine2D(t, chain, scale).apply(clampedPt)
 			if !okProj {
 				continue
 			}
@@ -806,6 +902,13 @@ func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affini
 	return line.Start, text.AffinityStrong, false
 }
 
+func readOnlyFlowXShift(t *treeStore, n *RenderNode) float32 {
+	if t == nil || n == nil {
+		return 0
+	}
+	return shiftRectToWindowCoords(t, n, n.bounds).X - n.bounds.X
+}
+
 func (p *framePipeline) readOnlyCaretFlowX(n *RenderNode, off int, aff text.Affinity, softLineEnd bool) float32 {
 	scale := normalizeScale(p.tree.presentedScale)
 	p.ensureTextParagraphForBounds(n, scale)
@@ -819,7 +922,7 @@ func (p *framePipeline) readOnlyCaretFlowX(n *RenderNode, off int, aff text.Affi
 		originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 		caretContentX = originX + line.CaretXAffinity(off, aff)*invScale
 	}
-	return caretContentX - nodeScrollShiftFromAncestors(p.tree, n, scale).X
+	return caretContentX + readOnlyFlowXShift(p.tree, n)
 }
 
 func (p *framePipeline) readOnlyLineOffsetAtFlowX(n *RenderNode, lineIdx int, goalFlowX float32) (int, text.Affinity, bool) {
@@ -831,7 +934,7 @@ func (p *framePipeline) readOnlyLineOffsetAtFlowX(n *RenderNode, lineIdx int, go
 	}
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
-	goalContentX := goalFlowX + nodeScrollShiftFromAncestors(p.tree, n, scale).X
+	goalContentX := goalFlowX - readOnlyFlowXShift(p.tree, n)
 	line := &tc.para.Lines[lineIdx]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	off, aff := line.IndexAtX((goalContentX - originX) * scale)

@@ -147,6 +147,7 @@ type stage3BTextHandler struct {
 	unfocCalls    []string
 	onTextLines   func(id string)
 	onUnfocLines  func(id string)
+	onTextState   func()
 	onSelectText  func(start, end int)
 	omitFocused   bool
 	wrongID       bool
@@ -210,6 +211,9 @@ func (h *stage3BTextHandler) TextInputFocused(id string) bool {
 }
 
 func (h *stage3BTextHandler) TextState() (platform.TextState, bool) {
+	if h.onTextState != nil {
+		h.onTextState()
+	}
 	ms, me := h.markStart, h.markEnd
 	if h.composing {
 		ms, me = 0, 1
@@ -377,12 +381,20 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 
 	// First flush enriches snapshots while suppressing baseline->rich edit events.
+	// Inspect b.eventQueue right after Update() and BEFORE flushUIAEvents() drains it.
 	b.eventQueue = nil
-	p.flushAccessibility()
+	w.ax.updateNeeded = false
+	w.syncAccessKitStagedState()
+	b.Update()
 	for _, ev := range b.eventQueue {
 		if ev.eventID == uiaEventIDTextChanged || ev.eventID == uiaEventIDTextSelectionChanged {
 			t.Fatalf("first enrichment emitted unexpected text event: %+v", ev)
 		}
+	}
+	w.flushUIAEvents(b)
+	p.axFlushPosted = false
+	if b.Pending() {
+		t.Fatal("expected Pending() false after first enrichment")
 	}
 
 	ensure := func(id string) uintptr {
@@ -512,20 +524,83 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		}
 	}
 
-	// 3. RangeFromPoint: 4 out-of-bounds directions, empty doc, hidden/minimized never return NULL; NaN/Inf -> E_INVALIDARG.
+	// 3. RangeFromPoint: 4 out-of-bounds directions, line-less fallback split, empty doc,
+	// hidden/minimized never return NULL; NaN/Inf -> E_INVALIDARG.
 	var origin point
 	call(procClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&origin)))
-	for _, pt := range [][2]float64{
-		{float64(origin.x) - 50, float64(origin.y) - 50},
-		{float64(origin.x) + 500, float64(origin.y) + 500},
-		{float64(origin.x) + 20, float64(origin.y) - 50},
-		{float64(origin.x) + 20, float64(origin.y) + 300},
+	assertPointEndpoint := func(name string, textObj comObject, sx, sy float64, refDoc uintptr, wantEnd bool) {
+		t.Helper()
+		var pr uintptr
+		if hr := stage3BCallProviderRangeFromPoint(textObj, sx, sy, &pr); hr != 0 || pr == 0 {
+			t.Fatalf("RangeFromPoint(%s) returned hr=%#x r=%#x, must never be NULL", name, hr, pr)
+		}
+		defer uiaRangeReleaseBase(pr)
+		ep := uiaTextEndpointStart
+		if wantEnd {
+			ep = uiaTextEndpointEnd
+		}
+		var cmp int32 = 9
+		if hr := comObject(pr).call(uiaProvRangeCompareEndpoints, uintptr(uiaTextEndpointStart), refDoc, uintptr(ep), uintptr(unsafe.Pointer(&cmp))); hr != 0 || cmp != 0 {
+			t.Fatalf("RangeFromPoint(%s) cmp=%d (hr=%#x), want 0 (end=%v)", name, cmp, hr, wantEnd)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		dx, dy  float64
+		wantEnd bool
+	}{
+		{"ed-top-left", -50, -50, false},
+		{"ed-bottom-right", 500, 500, true},
+		{"ed-left", -50, 30, false},
+		{"ed-right", 500, 30, true},
+	} {
+		assertPointEndpoint(tc.name, edTextObj, float64(origin.x)+tc.dx, float64(origin.y)+tc.dy, docR, tc.wantEnd)
+	}
+	// With line geometry present, points strictly above/below project onto the
+	// nearest visible line at the same horizontal column (cx=20 -> 'e').
+	for _, tc := range []struct {
+		name   string
+		dx, dy float64
+		wantCh string
+	}{
+		{"ed-above", 20, -50, "e"},
+		{"ed-below", 20, 300, "e"},
 	} {
 		var pr uintptr
-		if hr := stage3BCallProviderRangeFromPoint(edTextObj, pt[0], pt[1], &pr); hr != 0 || pr == 0 {
-			t.Fatalf("RangeFromPoint(%v) returned hr=%#x r=%#x, must never be NULL", pt, hr, pr)
+		if hr := stage3BCallProviderRangeFromPoint(edTextObj, float64(origin.x)+tc.dx, float64(origin.y)+tc.dy, &pr); hr != 0 || pr == 0 {
+			t.Fatalf("RangeFromPoint(%s) returned hr=%#x r=%#x, must never be NULL", tc.name, hr, pr)
+		}
+		if hr := comObject(pr).call(uiaProvRangeExpandUnit, uintptr(uiaTextUnitCharacter)); hr != 0 {
+			uiaRangeReleaseBase(pr)
+			t.Fatalf("RangeFromPoint(%s) Expand(Char) hr=%#x", tc.name, hr)
+		}
+		if got := stage3BGetRangeText(t, pr, -1); got != tc.wantCh {
+			uiaRangeReleaseBase(pr)
+			t.Fatalf("RangeFromPoint(%s)->Char = %q, want %q", tc.name, got, tc.wantCh)
 		}
 		uiaRangeReleaseBase(pr)
+	}
+	// Non-empty field without line geometry (srch: x=10,y=70,w=200,h=30): inside splits
+	// by horizontal midpoint; outside clamps four ways.
+	srchTextObj := uiaSlotCOM(srchBase, uiaSlotTextProvider2)
+	var srchDocRef uintptr
+	if hr := srchTextObj.call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&srchDocRef))); hr != 0 || srchDocRef == 0 {
+		t.Fatalf("srch DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(srchDocRef)
+	for _, tc := range []struct {
+		name    string
+		dx, dy  float64
+		wantEnd bool
+	}{
+		{"srch-in-left", 50, 85, false},
+		{"srch-in-right", 150, 85, true},
+		{"srch-above", 50, 50, false},
+		{"srch-left", -20, 85, false},
+		{"srch-below", 50, 120, true},
+		{"srch-right", 250, 85, true},
+	} {
+		assertPointEndpoint(tc.name, srchTextObj, float64(origin.x)+tc.dx, float64(origin.y)+tc.dy, srchDocRef, tc.wantEnd)
 	}
 	var nanR uintptr
 	if hr := stage3BCallProviderRangeFromPoint(edTextObj, math.NaN(), 0, &nanR); hr != uiaEInvalidArg || nanR != 0 {
@@ -537,6 +612,16 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 	uiaRangeReleaseBase(empR)
 	w.hidden = true
+	var hidVis uintptr
+	if hr := edTextObj.call(uiaProvTextGetVisibleRanges, uintptr(unsafe.Pointer(&hidVis))); hr != 0 || hidVis == 0 {
+		w.hidden = false
+		t.Fatalf("hidden GetVisibleRanges hr=%#x sa=%#x", hr, hidVis)
+	}
+	if items, ok := readUnknownSafeArray(hidVis, true); !ok || len(items) != 0 {
+		w.hidden = false
+		t.Fatalf("hidden GetVisibleRanges = %d (ok=%v), want empty SAFEARRAY", len(items), ok)
+	}
+	assertPointEndpoint("hidden", edTextObj, float64(origin.x)+500, float64(origin.y)+500, docR, false)
 	var hidRects uintptr
 	if hr := comObject(docR).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&hidRects))); hr != 0 || hidRects == 0 {
 		w.hidden = false
@@ -548,12 +633,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 	w.hidden = false
 	w.minimized = true
-	var minR uintptr
-	if hr := stage3BCallProviderRangeFromPoint(edTextObj, 50, 50, &minR); hr != 0 || minR == 0 {
-		w.minimized = false
-		t.Fatalf("minimized RangeFromPoint hr=%#x r=%#x", hr, minR)
-	}
-	uiaRangeReleaseBase(minR)
+	assertPointEndpoint("minimized", edTextObj, float64(origin.x)+50, float64(origin.y)+50, docR, false)
 	var minRects uintptr
 	if hr := comObject(docR).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&minRects))); hr != 0 || minRects == 0 {
 		w.minimized = false
@@ -625,11 +705,16 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 	call(procUiaSysFreeString, bEmpty)
 
-	// GetAttributeValue: IsReadOnly, IsHidden, CaretPosition (degenerate), NotSupported (non-degenerate / unknown).
+	// GetAttributeValue: IsReadOnly, IsHidden, CaretPosition (degenerate VT_I4 + non-degenerate NotSupported).
 	var av uiaVariant
 	if hr := comObject(docR).call(uiaProvRangeGetAttrVal, uintptr(uint32(uiaTextAttrIsReadOnly)), uintptr(unsafe.Pointer(&av))); hr != 0 || av.vt != uiaVariantTypeBool || av.data[0] != 0 {
 		clearTestVariant(&av)
 		t.Fatalf("GetAttributeValue(IsReadOnly) hr=%#x vt=%d data=%d", hr, av.vt, av.data[0])
+	}
+	clearTestVariant(&av)
+	if hr := comObject(docR).call(uiaProvRangeGetAttrVal, uintptr(uint32(uiaTextAttrIsHidden)), uintptr(unsafe.Pointer(&av))); hr != 0 || av.vt != uiaVariantTypeBool || av.data[0] != 0 {
+		clearTestVariant(&av)
+		t.Fatalf("GetAttributeValue(IsHidden) hr=%#x vt=%d data=%d", hr, av.vt, av.data[0])
 	}
 	clearTestVariant(&av)
 	if hr := comObject(docR).call(uiaProvRangeGetAttrVal, uintptr(uint32(uiaTextAttrCaretPosition)), uintptr(unsafe.Pointer(&av))); hr != 0 || av.vt != uiaVariantTypeUnknown || av.data[0] == 0 {
@@ -637,6 +722,21 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("GetAttributeValue(CaretPosition on non-degenerate) hr=%#x vt=%d unk=%#x", hr, av.vt, av.data[0])
 	}
 	clearTestVariant(&av)
+	var lineStartR uintptr
+	if hr := comObject(docR).call(uiaProvRangeClone, uintptr(unsafe.Pointer(&lineStartR))); hr != 0 || lineStartR == 0 {
+		t.Fatalf("Clone for CaretPosition hr=%#x", hr)
+	}
+	if hr := comObject(lineStartR).call(uiaProvRangeMoveEndRange, uintptr(uiaTextEndpointEnd), docR, uintptr(uiaTextEndpointStart)); hr != 0 {
+		uiaRangeReleaseBase(lineStartR)
+		t.Fatalf("collapse CaretPosition range hr=%#x", hr)
+	}
+	if hr := comObject(lineStartR).call(uiaProvRangeGetAttrVal, uintptr(uint32(uiaTextAttrCaretPosition)), uintptr(unsafe.Pointer(&av))); hr != 0 || av.vt != uiaVariantTypeI4 || int32(av.data[0]) != uiaCaretPositionBeginningOfLine {
+		uiaRangeReleaseBase(lineStartR)
+		clearTestVariant(&av)
+		t.Fatalf("GetAttributeValue(CaretPosition at BOL) hr=%#x vt=%d val=%d", hr, av.vt, int32(av.data[0]))
+	}
+	clearTestVariant(&av)
+	uiaRangeReleaseBase(lineStartR)
 
 	// GetBoundingRectangles returns screen coords matching clientBounds + origin.
 	var rectsSA uintptr
@@ -698,15 +798,27 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("Select(unfocused) hr=%#x, want UIA_E_INVALIDOPERATION", hr)
 	}
 
-	// IME composition blocks SelectText.
+	// IME composition synchronously rejects Select() with UIA_E_INVALIDOPERATION.
 	h.selectCalls = nil
 	h.composing = true
-	if hr := comObject(docR).call(uiaProvRangeSelect); hr != 0 {
-		t.Fatalf("Select(pre-IME) hr=%#x", hr)
+	if hr := comObject(docR).call(uiaProvRangeSelect); hr != uiaEInvalidOperation {
+		t.Fatalf("Select(composing) hr=%#x, want UIA_E_INVALIDOPERATION", hr)
 	}
 	p.runPosted()
 	if len(h.selectCalls) != 0 {
 		t.Fatalf("IME composing did not block SelectText: %v", h.selectCalls)
+	}
+	h.composing = false
+
+	// True TOCTOU: composition starts after synchronous Select() returns S_OK -> silently dropped.
+	h.selectCalls = nil
+	if hr := comObject(docR).call(uiaProvRangeSelect); hr != 0 {
+		t.Fatalf("Select(pre-IME TOCTOU) hr=%#x", hr)
+	}
+	h.composing = true
+	p.runPosted()
+	if len(h.selectCalls) != 0 {
+		t.Fatalf("TOCTOU IME composing did not drop SelectText: %v", h.selectCalls)
 	}
 	h.composing = false
 
@@ -777,17 +889,51 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	}
 
 	// 7. Focused TextLines returning false / wrong ID falls back to UnfocusedTextLines.
+	h.unfocusedByID["ed"] = platform.UnfocusedText{Text: "FallbackEdit"}
+	checkFallback := func(label string) {
+		t.Helper()
+		b.Invalidate()
+		p.flushAccessibility()
+		var fbActive int32
+		var fbR uintptr
+		if hr := edTextObj.call(uiaProvTextGetCaretRange, uintptr(unsafe.Pointer(&fbActive)), uintptr(unsafe.Pointer(&fbR))); hr != 0 || fbActive != 0 || fbR == 0 {
+			t.Fatalf("%s GetCaretRange hr=%#x active=%d r=%#x, want S_OK/0", label, hr, fbActive, fbR)
+		}
+		uiaRangeReleaseBase(fbR)
+		var fbDoc uintptr
+		if hr := edTextObj.call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&fbDoc))); hr != 0 || fbDoc == 0 {
+			t.Fatalf("%s DocumentRange hr=%#x", label, hr)
+		}
+		defer uiaRangeReleaseBase(fbDoc)
+		if got := stage3BGetRangeText(t, fbDoc, -1); got != "FallbackEdit" {
+			t.Fatalf("%s fallback GetText = %q, want FallbackEdit", label, got)
+		}
+	}
 	h.omitFocused = true
-	b.Invalidate()
-	p.flushAccessibility()
+	checkFallback("omitFocused")
 	h.omitFocused = false
 	h.wrongID = true
-	b.Invalidate()
-	p.flushAccessibility()
+	checkFallback("wrongID")
 	h.wrongID = false
 
-	// 8. Reentrancy CAS: Invalidate, SetFocused, and rootChanged inside TextLines abort commit
-	// and preserve textDirty and focusDirty.
+	// 8. Reentrancy CAS: Invalidate, SetFocused, focusChanged, and rootChanged inside TextLines
+	// abort commit, preserve dirty flags, emit no events, and commit cleanly on retry.
+	getEdDocText := func() string {
+		t.Helper()
+		var r uintptr
+		if hr := edTextObj.call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&r))); hr != 0 || r == 0 {
+			t.Fatalf("getEdDocText DocumentRange hr=%#x r=%#x", hr, r)
+		}
+		defer uiaRangeReleaseBase(r)
+		return stage3BGetRangeText(t, r, -1)
+	}
+	oldText := getEdDocText()
+	newText := "CAS-Committed"
+	h.docText = newText
+	h.textByID["ed"] = platform.AccessibleText{
+		ID: "ed", Text: newText, Anchor: 0, Caret: 3,
+		Lines: []platform.TextLine{makeStage3BPlainLine(newText, 10, 20, float32(len(newText)*10), 20, false)},
+	}
 	b.eventQueue = nil
 	reentered := false
 	h.onTextLines = func(string) {
@@ -798,19 +944,111 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		}
 	}
 	b.Invalidate()
-	p.flushAccessibility()
+	w.syncAccessKitStagedState()
+	b.Update()
 	h.onTextLines = nil
 	if !reentered {
 		t.Fatal("expected reentrancy hook to fire")
 	}
-	// Run the retry flush; it must succeed cleanly without losing focusDirty.
+	if b.text.dirty == 0 || !b.focusDirty {
+		t.Fatalf("CAS abort lost dirty flags: textDirty=%d focusDirty=%v", b.text.dirty, b.focusDirty)
+	}
+	for _, ev := range b.eventQueue {
+		if ev.eventID == uiaEventIDTextChanged || ev.eventID == uiaEventIDTextSelectionChanged {
+			t.Fatalf("CAS abort emitted unexpected text event: %+v", ev)
+		}
+	}
+	if got := getEdDocText(); got != oldText {
+		t.Fatalf("CAS abort partially committed GetText = %q, want %q", got, oldText)
+	}
+	p.flushAccessibility()
+	if b.text.dirty != 0 || b.focusDirty {
+		t.Fatalf("CAS retry did not clear dirty flags: textDirty=%d focusDirty=%v", b.text.dirty, b.focusDirty)
+	}
+	if got := getEdDocText(); got != newText {
+		t.Fatalf("CAS retry GetText = %q, want %q", got, newText)
+	}
+
+	// rootChanged inside TextLines also aborts commit.
+	rcText := "CAS-RootChanged"
+	h.docText = rcText
+	h.textByID["ed"] = platform.AccessibleText{
+		ID: "ed", Text: rcText, Anchor: 0, Caret: 3,
+		Lines: []platform.TextLine{makeStage3BPlainLine(rcText, 10, 20, float32(len(rcText)*10), 20, false)},
+	}
+	rcTriggered := false
+	h.onTextLines = func(string) {
+		if !rcTriggered {
+			rcTriggered = true
+			w.SetAccessibility(makeStage3BRoot("ed", true))
+		}
+	}
+	b.eventQueue = nil
+	b.Invalidate()
+	w.syncAccessKitStagedState()
+	b.Update()
+	h.onTextLines = nil
+	if !rcTriggered || b.text.dirty == 0 {
+		t.Fatalf("rootChanged CAS abort failed: triggered=%v textDirty=%d", rcTriggered, b.text.dirty)
+	}
+	if got := getEdDocText(); got != newText {
+		t.Fatalf("rootChanged CAS partially committed GetText = %q, want %q", got, newText)
+	}
+	p.flushAccessibility()
+	if got := getEdDocText(); got != rcText {
+		t.Fatalf("rootChanged CAS retry GetText = %q, want %q", got, rcText)
+	}
+
+	// kit.focusChanged inside TextLines also aborts commit.
+	fcText := "CAS-FocusChanged"
+	h.docText = fcText
+	h.textByID["ed"] = platform.AccessibleText{
+		ID: "ed", Text: fcText, Anchor: 0, Caret: 3,
+		Lines: []platform.TextLine{makeStage3BPlainLine(fcText, 10, 20, float32(len(fcText)*10), 20, false)},
+	}
+	fcTriggered := false
+	h.onTextLines = func(string) {
+		if !fcTriggered {
+			fcTriggered = true
+			w.ax.focusChanged = true
+		}
+	}
+	b.Invalidate()
+	w.syncAccessKitStagedState()
+	b.Update()
+	h.onTextLines = nil
+	if !fcTriggered || b.text.dirty == 0 {
+		t.Fatalf("focusChanged CAS abort failed: triggered=%v textDirty=%d", fcTriggered, b.text.dirty)
+	}
+	if got := getEdDocText(); got != rcText {
+		t.Fatalf("focusChanged CAS partially committed GetText = %q, want %q", got, rcText)
+	}
+	p.flushAccessibility()
+
+	// Pure focus switch ed -> srch must NOT re-query unrelated field cb-ed.
+	h.unfocCalls = nil
+	h.textCalls = nil
+	h.focusID = "srch"
+	h.textByID["srch"] = platform.AccessibleText{
+		ID: "srch", Text: "FindMe", Anchor: 0, Caret: 2,
+		Lines: []platform.TextLine{makeStage3BPlainLine("FindMe", 10, 70, 60, 20, false)},
+	}
+	w.SetAccessibility(makeStage3BRoot("srch", true))
+	p.flushAccessibility()
+	for _, id := range h.unfocCalls {
+		if id == "cb-ed" {
+			t.Fatalf("pure focus switch ed->srch unexpectedly queried unrelated cb-ed: %v", h.unfocCalls)
+		}
+	}
+	h.focusID = "ed"
+	w.SetAccessibility(makeStage3BRoot("ed", true))
 	p.flushAccessibility()
 
 	// 9. syncUIAFocusState on blur marks text dirty and switches active text field to unfocused.
 	w.ime.focused = false
 	w.ax.focusChanged = true
 	w.syncUIAFocusState()
-	if b.textDirty == 0 {
+	if b.text.dirty == 0 {
 		t.Fatal("blur syncUIAFocusState did not mark text dirty")
 	}
 	p.flushAccessibility()
@@ -831,7 +1069,7 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	w.SetAccessibility(makeStage3BRoot("ed", true))
 	b.setRootWithSeq(makeStage3BRoot("ed", true), b.stagedSeq+1)
 	b.applyStagedRoot(false, false)
-	if st, ok := b.textStore.Field(b.tree.nodes[uiaNodeKey{id: "pw"}].runtimeID); !ok || !st.snap.secure || st.snap.text != "" {
+	if st, ok := b.text.store.Field(b.tree.nodes[uiaNodeKey{id: "pw"}].runtimeID); !ok || !st.snap.secure || st.snap.text != "" {
 		t.Fatalf("Secure transition leaked plaintext: ok=%v snap=%+v", ok, st.snap)
 	}
 	p.flushAccessibility()
@@ -866,6 +1104,12 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 		t.Fatalf("win2 DocumentRange hr=%#x", hr)
 	}
 	defer uiaRangeReleaseBase(ed2Doc)
+	// RangeFromChild rejects cross-window slot-0 node.
+	var crossChildOut uintptr = 0xdead
+	if hr := edTextObj.call(uiaProvTextRangeFromChild, ed2Base, uintptr(unsafe.Pointer(&crossChildOut))); hr != uiaEInvalidArg || crossChildOut != 0 {
+		t.Fatalf("RangeFromChild(cross-window slot-0) hr=%#x out=%#x, want E_INVALIDARG/0", hr, crossChildOut)
+	}
+	// Cross-window same-RID / foreign / forged / spike targetRange checks.
 	var crossSame int32 = 9
 	if hr := comObject(docR).call(uiaProvRangeCompare, ed2Doc, uintptr(unsafe.Pointer(&crossSame))); hr != 0 || crossSame != 0 {
 		t.Fatalf("cross-window Compare hr=%#x same=%d, want S_OK/0", hr, crossSame)
@@ -953,9 +1197,10 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	uiaRangeReleaseBase(spikeR)
 
 	// 12. L0 -> L1 -> L2 ordering and retired tombstone checks.
-	// Retain a COM reference on edBase across retirement so UiaDisconnectProvider
-	// does not free the shell before the stale-provider checks run.
+	// Retain a COM reference on edBase and childBase across retirement so UiaDisconnectProvider
+	// does not free the shells before the stale-provider checks run.
 	uiaNodeAddRefBase(edBase)
+	uiaNodeAddRefBase(childBase)
 	var staleR uintptr
 	if hr := uiaSlotCOM(edBase, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&staleR))); hr != 0 {
 		t.Fatalf("stale DocumentRange hr=%#x", hr)
@@ -972,21 +1217,37 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 			t.Fatalf("retired RangeFromPoint(pt=0) hr=%#x, want L1 ELEMENTNOTAVAILABLE before L2", hr)
 		}
 	}
+	if hr := edTextObj.call(uiaProvTextRangeFromAnnot, 0, uintptr(unsafe.Pointer(&deadOut))); hr != hrUIAElementNotAvailable {
+		t.Fatalf("retired RangeFromAnnotation hr=%#x, want L1 ELEMENTNOTAVAILABLE", hr)
+	}
 	if hr := comObject(staleR).call(uiaProvRangeFindAttr, uintptr(uint32(uiaTextAttrIsReadOnly)), 0, 0, uintptr(unsafe.Pointer(&deadOut))); hr != hrUIAElementNotAvailable {
 		uiaRangeReleaseBase(staleR)
 		t.Fatalf("retired range FindAttribute(var=0) hr=%#x, want L1 ELEMENTNOTAVAILABLE before L2", hr)
+	}
+	if hr := comObject(staleR).call(uiaProvRangeFindText, 0, 0, 0, uintptr(unsafe.Pointer(&deadOut))); hr != hrUIAElementNotAvailable {
+		uiaRangeReleaseBase(staleR)
+		t.Fatalf("retired range FindText(bstr=0) hr=%#x, want L1 ELEMENTNOTAVAILABLE", hr)
 	}
 	if hr := comObject(staleR).call(uiaProvRangeSelect); hr != hrUIAElementNotAvailable {
 		uiaRangeReleaseBase(staleR)
 		t.Fatalf("retired range Select hr=%#x, want L1 ELEMENTNOTAVAILABLE", hr)
 	}
+	// Retired native childBase passed to live win2 RangeFromChild is rejected with E_INVALIDARG.
+	if hr := uiaSlotCOM(ed2Base, uiaSlotTextProvider2).call(uiaProvTextRangeFromChild, childBase, uintptr(unsafe.Pointer(&deadOut))); hr != uiaEInvalidArg || deadOut != 0 {
+		uiaRangeReleaseBase(staleR)
+		uiaNodeReleaseBase(childBase)
+		uiaNodeReleaseBase(edBase)
+		t.Fatalf("win2 RangeFromChild(retired child) hr=%#x out=%#x, want E_INVALIDARG/0", hr, deadOut)
+	}
 	// Retired native targetRange passed to live win2 range returns L1 (not E_INVALIDARG).
 	if hr := comObject(ed2Doc).call(uiaProvRangeCompare, staleR, uintptr(unsafe.Pointer(&crossSame))); hr != hrUIAElementNotAvailable {
 		uiaRangeReleaseBase(staleR)
+		uiaNodeReleaseBase(childBase)
 		uiaNodeReleaseBase(edBase)
 		t.Fatalf("Compare against retired native range hr=%#x, want ELEMENTNOTAVAILABLE", hr)
 	}
 	uiaRangeReleaseBase(staleR)
+	uiaNodeReleaseBase(childBase)
 	uiaNodeReleaseBase(edBase)
 
 	// 13. SAFEARRAY and UiaGetReservedNotSupportedValue rollback branches (D3612).
@@ -1052,5 +1313,304 @@ func TestWin32UIAStage3BDirectCOMFullMatrix(t *testing.T) {
 	uiaNewTextRangeCOMFn = prevNewR
 	if afterRanges := uiaTextRangePool.activeCount(); afterRanges != beforeRanges {
 		t.Fatalf("partial SAFEARRAY rollback leaked ranges: before=%d after=%d", beforeRanges, afterRanges)
+	}
+}
+
+type stage3BNoTargetHandler struct {
+	recorder
+	text platform.AccessibleText
+}
+
+func (h *stage3BNoTargetHandler) TextLines(id string) (platform.AccessibleText, bool) {
+	if id == h.text.ID {
+		return h.text, true
+	}
+	return platform.AccessibleText{}, false
+}
+
+func TestWin32UIAStage3BEdgeRegressions(t *testing.T) {
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	prevListen := uiaClientsListening
+	uiaClientsListening = func() bool { return true }
+	t.Cleanup(func() { uiaClientsListening = prevListen })
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	h := newStage3BTextHandler()
+	h.focusID = "pw"
+	pwText := "aé中!"
+	h.docText = pwText
+	h.textByID["pw"] = platform.AccessibleText{
+		ID: "pw", Text: pwText, Anchor: 0, Caret: 1,
+		Lines: []platform.TextLine{makeStage3BPlainLine(pwText, 10, 20, 40, 20, false)},
+	}
+	h.textByID["sc-ed"] = platform.AccessibleText{
+		ID: "sc-ed", Text: "ScrollMe0123", Anchor: 0, Caret: 0,
+		Lines: []platform.TextLine{makeStage3BPlainLine("ScrollMe0123", 40, 55, 120, 20, false)},
+	}
+
+	p, w, stop := newUIATestWindow(t, platform.WindowOptions{
+		Title: "Stage3B Edge", Width: 640, Height: 480,
+	}, h)
+	installSkipDisconnectAllGuard(t, p)
+	defer func() {
+		stop()
+		uiaDrainPools(t)
+		uiaAssertPoolsEmpty(t)
+	}()
+
+	// 1. P1-4: Activated window with NO text fields must never mark dirty or post wmAmbiAX.
+	b := w.ax.adapter.(*uiaBridge)
+	w.hidden = false
+	w.SetAccessibility(&platform.AXNode{
+		ID: "win", Role: "window", W: 640, H: 480, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "btn", Role: "button", Label: "OnlyBtn", Actions: []string{"press"}, X: 10, Y: 10, W: 80, H: 30, Checked: -1},
+		},
+	})
+	if err := triggerRealWMGetObject(w.hwnd); err != nil {
+		t.Fatalf("plain WM_GETOBJECT: %v", err)
+	}
+	p.flushAccessibility()
+	axPosts := 0
+	p.postAX = func() bool {
+		axPosts++
+		return true
+	}
+	for i := range 5 {
+		if b.Invalidate() || w.ax.updateNeeded {
+			w.scheduleAccessibilityFlush()
+			t.Fatalf("iter %d: plain-window unexpectedly requested flush (updateNeeded=%v)", i, w.ax.updateNeeded)
+		}
+		p.maybeScheduleAccessibilityFlush()
+		if b.Pending() {
+			t.Fatalf("iter %d: plain-window Pending() returned true", i)
+		}
+	}
+	p.postAX = nil
+	if axPosts != 0 {
+		t.Fatalf("plain-window posted wmAmbiAX %d times, want 0", axPosts)
+	}
+
+	// 2. Focused password multibyte UTF-8 Select() + docHash TOCTOU + Scroller geometry round-trip.
+	w.ime.focused = true
+	w.syncAccessibilityFocus()
+	buildEdgeRoot := func(focusID string, shiftX, shiftY float32) *platform.AXNode {
+		return &platform.AXNode{
+			ID: "win", Role: "window", W: 640, H: 480, Checked: -1,
+			Children: []*platform.AXNode{
+				{
+					ID: "pw", Role: "textfield", Label: "Pass", Secure: true, Value: pwText,
+					Actions: []string{"set_value", "focus"}, Focused: focusID == "pw",
+					X: 10, Y: 20, W: 200, H: 30, Checked: -1,
+				},
+				{
+					ID: "sc", Role: "scrollarea", Scroller: true,
+					X: 20, Y: 40, W: 100, H: 30, ShiftX: shiftX, ShiftY: shiftY, Checked: -1,
+					Children: []*platform.AXNode{
+						{
+							ID: "sc-ed", Role: "textfield", Label: "ScrollEdit", Value: "ScrollMe0123",
+							Actions: []string{"set_value", "focus"}, Focused: focusID == "sc-ed",
+							X: 40, Y: 55, W: 160, H: 30, Checked: -1,
+						},
+					},
+				},
+			},
+		}
+	}
+	w.SetAccessibility(buildEdgeRoot("pw", -20, -15))
+	p.flushAccessibility()
+	pwBase, err := b.ensureCOM(b.tree.nodes[uiaNodeKey{id: "pw"}])
+	if err != nil {
+		t.Fatalf("ensureCOM(pw): %v", err)
+	}
+	var pwDoc uintptr
+	if hr := uiaSlotCOM(pwBase, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&pwDoc))); hr != 0 || pwDoc == 0 {
+		t.Fatalf("pw DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(pwDoc)
+	// Select UTF-16 [1, 3] ("é中") in "aé中!" -> UTF-8 bytes [1, 6].
+	var moved int32
+	if hr := comObject(pwDoc).call(uiaProvRangeMoveEndUnit, uintptr(uiaTextEndpointStart), uintptr(uiaTextUnitCharacter), 1, uintptr(unsafe.Pointer(&moved))); hr != 0 || moved != 1 {
+		t.Fatalf("pw move start hr=%#x moved=%d", hr, moved)
+	}
+	if hr := comObject(pwDoc).call(uiaProvRangeMoveEndUnit, uintptr(uiaTextEndpointEnd), uintptr(uiaTextUnitCharacter), ^uintptr(0), uintptr(unsafe.Pointer(&moved))); hr != 0 || moved != -1 {
+		t.Fatalf("pw move end hr=%#x moved=%d", hr, moved)
+	}
+	h.selectCalls = nil
+	if hr := comObject(pwDoc).call(uiaProvRangeSelect); hr != 0 {
+		t.Fatalf("pw Select([1,3]) hr=%#x", hr)
+	}
+	p.runPosted()
+	if len(h.selectCalls) != 1 || h.selectCalls[0] != [2]int{1, 6} {
+		t.Fatalf("pw multibyte SelectText = %v, want [[1 6]]", h.selectCalls)
+	}
+	// Same UTF-8 byte length (7 bytes), different content -> docHash TOCTOU rejects.
+	h.selectCalls = nil
+	if hr := comObject(pwDoc).call(uiaProvRangeSelect); hr != 0 {
+		t.Fatalf("pw Select(hash TOCTOU) hr=%#x", hr)
+	}
+	h.docText = "bè华?"
+	p.runPosted()
+	if len(h.selectCalls) != 0 {
+		t.Fatalf("pw docHash TOCTOU did not drop SelectText: %v", h.selectCalls)
+	}
+	h.docText = pwText
+
+	// 3. P1-1: Select() TextState() reentrancy (epoch bump -> re-plan, blur -> reject, retire -> L1).
+	h.selectCalls = nil
+	replanFired := false
+	h.onTextState = func() {
+		if !replanFired {
+			replanFired = true
+			b.Invalidate()
+		}
+	}
+	if hr := comObject(pwDoc).call(uiaProvRangeSelect); hr != 0 {
+		t.Fatalf("Select(TextState replan ok) hr=%#x", hr)
+	}
+	h.onTextState = nil
+	p.runPosted()
+	if !replanFired || len(h.selectCalls) != 1 || h.selectCalls[0] != [2]int{1, 6} {
+		t.Fatalf("Select replan ok fired=%v calls=%v", replanFired, h.selectCalls)
+	}
+
+	h.selectCalls = nil
+	blurFired := false
+	h.onTextState = func() {
+		if !blurFired {
+			blurFired = true
+			b.SetFocused(false)
+		}
+	}
+	if hr := comObject(pwDoc).call(uiaProvRangeSelect); hr != uiaEInvalidOperation {
+		t.Fatalf("Select(TextState reentrant blur) hr=%#x, want UIA_E_INVALIDOPERATION", hr)
+	}
+	h.onTextState = nil
+	b.SetFocused(true)
+	p.runPosted()
+	if !blurFired || len(h.selectCalls) != 0 {
+		t.Fatalf("Select reentrant blur fired=%v calls=%v", blurFired, h.selectCalls)
+	}
+
+	// 4. Ancestor Scroller non-zero (ShiftX, ShiftY) clipping & RangeFromPoint round-trip.
+	h.focusID = "sc-ed"
+	w.SetAccessibility(buildEdgeRoot("sc-ed", -20, -15))
+	p.flushAccessibility()
+	scEdBase, err := b.ensureCOM(b.tree.nodes[uiaNodeKey{id: "sc-ed"}])
+	if err != nil {
+		t.Fatalf("ensureCOM(sc-ed): %v", err)
+	}
+	scEdText := uiaSlotCOM(scEdBase, uiaSlotTextProvider2)
+	var scDoc uintptr
+	if hr := scEdText.call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&scDoc))); hr != 0 || scDoc == 0 {
+		t.Fatalf("sc-ed DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(scDoc)
+	var origin point
+	call(procClientToScreen, w.hwnd, uintptr(unsafe.Pointer(&origin)))
+	var scRectsSA uintptr
+	if hr := comObject(scDoc).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&scRectsSA))); hr != 0 || scRectsSA == 0 {
+		t.Fatalf("sc-ed GetBoundingRectangles hr=%#x", hr)
+	}
+	scVals, ok := readR8SafeArray(scRectsSA, true)
+	// Line starts at content (40,55) width 120, height 20; shift (-20,-15) -> client (20,40,120,20),
+	// clipped to scrollarea client rect (20,40,100,30) -> (20,40,100,20).
+	if !ok || len(scVals) != 4 || scVals[0] != float64(origin.x)+20 || scVals[1] != float64(origin.y)+40 || scVals[2] != 100 || scVals[3] != 20 {
+		t.Fatalf("sc-ed clipped rects = %v (ok=%v), origin=(%d,%d)", scVals, ok, origin.x, origin.y)
+	}
+	var scPtR uintptr
+	// Screen x = origin.x + 45 -> client x = 45 -> content x = 65 -> cluster 2 ('r').
+	if hr := stage3BCallProviderRangeFromPoint(scEdText, float64(origin.x)+45, float64(origin.y)+50, &scPtR); hr != 0 || scPtR == 0 {
+		t.Fatalf("sc-ed RangeFromPoint hr=%#x r=%#x", hr, scPtR)
+	}
+	if hr := comObject(scPtR).call(uiaProvRangeExpandUnit, uintptr(uiaTextUnitCharacter)); hr != 0 {
+		uiaRangeReleaseBase(scPtR)
+		t.Fatalf("sc-ed Expand(Char) hr=%#x", hr)
+	}
+	if got := stage3BGetRangeText(t, scPtR, -1); got != "r" {
+		uiaRangeReleaseBase(scPtR)
+		t.Fatalf("sc-ed RangeFromPoint->Char = %q, want r", got)
+	}
+	uiaRangeReleaseBase(scPtR)
+
+	// Shift change triggers SyncGeom update inside applyStagedRoot.
+	w.SetAccessibility(buildEdgeRoot("sc-ed", -10, -15))
+	p.flushAccessibility()
+	if hr := comObject(scDoc).call(uiaProvRangeGetRects, uintptr(unsafe.Pointer(&scRectsSA))); hr != 0 || scRectsSA == 0 {
+		t.Fatalf("sc-ed shifted GetBoundingRectangles hr=%#x", hr)
+	}
+	scVals, ok = readR8SafeArray(scRectsSA, true)
+	// Scrollarea client rect stays (20,40,100,30); shift (-10,-15) -> line client x=30..150, clipped to 30..120 (w=90).
+	if !ok || len(scVals) != 4 || scVals[0] != float64(origin.x)+30 || scVals[1] != float64(origin.y)+40 || scVals[2] != 90 || scVals[3] != 20 {
+		t.Fatalf("sc-ed shifted clipped rects = %v (ok=%v), origin=(%d,%d)", scVals, ok, origin.x, origin.y)
+	}
+
+	// Reentrant retirement inside TextState() returns UIA_E_ELEMENTNOTAVAILABLE.
+	pwRID := b.tree.nodes[uiaNodeKey{id: "pw"}].runtimeID
+	retireFired := false
+	h.focusID = "pw"
+	h.onTextState = func() {
+		if !retireFired {
+			retireFired = true
+			b.retireTextField(pwRID)
+		}
+	}
+	w.SetAccessibility(buildEdgeRoot("pw", -10, -15))
+	p.flushAccessibility()
+	if hr := comObject(pwDoc).call(uiaProvRangeSelect); hr != hrUIAElementNotAvailable {
+		h.onTextState = nil
+		t.Fatalf("Select(TextState reentrant retire) hr=%#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	h.onTextState = nil
+	if !retireFired {
+		t.Fatal("expected reentrant retire hook to fire")
+	}
+
+	// 5. P1-1: Missing AXTextTargetHandler synchronously rejects Select() with UIA_E_INVALIDOPERATION.
+	noTH := &stage3BNoTargetHandler{
+		text: platform.AccessibleText{
+			ID: "nt-ed", Text: "NoTarget", Anchor: 0, Caret: 2,
+			Lines: []platform.TextLine{makeStage3BPlainLine("NoTarget", 10, 10, 80, 20, false)},
+		},
+	}
+	wNTraw, err := p.NewWindow(platform.WindowOptions{Title: "Stage3B NoTarget", Width: 300, Height: 200, Hidden: true}, noTH)
+	if err != nil {
+		t.Fatalf("NewWindow(noTarget): %v", err)
+	}
+	wNT := wNTraw.(*window)
+	defer func() {
+		if !wNT.closed {
+			wNT.Close()
+		}
+		p.flushPendingDestroys()
+	}()
+	wNT.ime.focused = true
+	wNT.syncAccessibilityFocus()
+	wNT.SetAccessibility(&platform.AXNode{
+		ID: "nt-win", Role: "window", W: 300, H: 200, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "nt-ed", Role: "textfield", Value: "NoTarget", Actions: []string{"set_value", "focus"}, Focused: true, X: 10, Y: 10, W: 100, H: 24, Checked: -1},
+		},
+	})
+	if err := triggerRealWMGetObject(wNT.hwnd); err != nil {
+		t.Fatalf("wNT WM_GETOBJECT: %v", err)
+	}
+	p.flushAccessibility()
+	bNT := wNT.ax.adapter.(*uiaBridge)
+	ntBase, err := bNT.ensureCOM(bNT.tree.nodes[uiaNodeKey{id: "nt-ed"}])
+	if err != nil {
+		t.Fatalf("wNT ensureCOM: %v", err)
+	}
+	var ntDoc uintptr
+	if hr := uiaSlotCOM(ntBase, uiaSlotTextProvider2).call(uiaProvTextDocumentRange, uintptr(unsafe.Pointer(&ntDoc))); hr != 0 || ntDoc == 0 {
+		t.Fatalf("nt-ed DocumentRange hr=%#x", hr)
+	}
+	defer uiaRangeReleaseBase(ntDoc)
+	if hr := comObject(ntDoc).call(uiaProvRangeSelect); hr != uiaEInvalidOperation {
+		t.Fatalf("Select(no AXTextTargetHandler) hr=%#x, want UIA_E_INVALIDOPERATION", hr)
 	}
 }

@@ -1910,6 +1910,9 @@ func uiaHandleRangeFindText(this, bstr, backwardRaw, ignoreCaseRaw, out uintptr)
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
+		if ext, hasExt := h.(uiaTextRangeExtHandler); hasExt && !ext.isLive() {
+			return uintptr(hrUIAElementNotAvailable)
+		}
 		text := readBSTR(bstr)
 		return uintptr(h.findText(text, int32(uint32(backwardRaw)) != 0, int32(uint32(ignoreCaseRaw)) != 0, (*uintptr)(addrPointer(out))))
 	})
@@ -1977,51 +1980,6 @@ func uiaHandleRangeGetChildren(this, out uintptr) uintptr {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return uintptr(h.getChildren((*uintptr)(addrPointer(out))))
-	})
-}
-
-func uiaHandleRangeStubOutPtr(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubOutI32(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubVariant(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearVariant(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubNoOut(this uintptr) uintptr {
-	return uiaGuardedHRESULT(nil, func() uintptr {
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
 	})
 }
 

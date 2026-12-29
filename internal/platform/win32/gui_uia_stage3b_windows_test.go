@@ -174,10 +174,7 @@ func stage3BClientRangeText(t *testing.T, r comObject) string {
 	return readBSTR(bstr)
 }
 
-func makeStage3BHostTree(focusID, text string, anchor, caret int, scale float32) *platform.AXNode {
-	_ = anchor
-	_ = caret
-	_ = scale
+func makeStage3BHostTree(focusID, text string) *platform.AXNode {
 	return &platform.AXNode{
 		ID: "win", Role: "window", Label: "Stage3BE2E", W: 640, H: 480, Checked: -1,
 		Children: []*platform.AXNode{
@@ -269,7 +266,7 @@ func TestWin32UIANativeStage3BMTAE2E(t *testing.T) {
 		p.flushPendingDestroys()
 	}()
 
-	w.SetAccessibility(makeStage3BHostTree("ed", "Hello World", 0, 5, 1))
+	w.SetAccessibility(makeStage3BHostTree("ed", "Hello World"))
 	w2.SetAccessibility(&platform.AXNode{
 		ID: "win2", Role: "window", W: 320, H: 200, Checked: -1,
 		Children: []*platform.AXNode{
@@ -348,7 +345,7 @@ func TestWin32UIANativeStage3BMTAE2E(t *testing.T) {
 			switch {
 			case line == "CMD:SWITCH_FOCUS_SRCH":
 				h.focusID = "srch"
-				w.SetAccessibility(makeStage3BHostTree("srch", "Hello World", 0, 5, 1))
+				w.SetAccessibility(makeStage3BHostTree("srch", "Hello World"))
 				p.flushAccessibility()
 				_, _ = io.WriteString(stdin, "OK\n")
 			case line == "CMD:EDIT_TEXT":
@@ -358,7 +355,7 @@ func TestWin32UIANativeStage3BMTAE2E(t *testing.T) {
 					Lines: []platform.TextLine{makeStage3BPlainLine("Hello Brave World", 20, 20, 170, 24, false)},
 				}
 				h.focusID = "ed"
-				w.SetAccessibility(makeStage3BHostTree("ed", "Hello Brave World", 0, 11, 1))
+				w.SetAccessibility(makeStage3BHostTree("ed", "Hello Brave World"))
 				p.flushAccessibility()
 				_, _ = io.WriteString(stdin, "OK\n")
 			case line == "CMD:SEL_ONLY":
@@ -584,18 +581,14 @@ func runWin32UIANativeStage3BClient(t *testing.T, raw string) {
 	}
 	comObject(empR).release()
 
-	// Edit text -> verify TextChanged(20015) and TextSelectionChanged(20014), then paint-only sel -> 20014.
-	syncHost("EDIT_TEXT")
-	if got := stage3BClientRangeText(t, comObject(docR)); got != "Hello Brave World" {
-		t.Fatalf("remapped client docR GetText = %q, want Hello Brave World", got)
-	}
-	syncHost("SEL_ONLY")
-	waitEv := func(want int32) {
+	// Edit text -> verify TextChanged(20015) arrives, snapshot baseline, then
+	// paint-only selection change -> assert ONLY TextSelectionChanged(20014) is added.
+	waitEvSince := func(startIdx int, want int32) {
 		t.Helper()
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			evLog.mu.Lock()
-			for _, ev := range evLog.autoEvents {
+			for _, ev := range evLog.autoEvents[startIdx:] {
 				if ev.eventID == want && ev.autoID == "ed" {
 					evLog.mu.Unlock()
 					return
@@ -605,12 +598,34 @@ func runWin32UIANativeStage3BClient(t *testing.T, raw string) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		evLog.mu.Lock()
-		got := append([]stage2AAutoEv(nil), evLog.autoEvents...)
+		got := append([]stage2AAutoEv(nil), evLog.autoEvents[startIdx:]...)
 		evLog.mu.Unlock()
 		t.Fatalf("timed out waiting for event %d on ed; saw=%+v", want, got)
 	}
-	waitEv(uiaEventIDTextChanged)
-	waitEv(uiaEventIDTextSelectionChanged)
+	evLog.mu.Lock()
+	beforeEdit := len(evLog.autoEvents)
+	evLog.mu.Unlock()
+	syncHost("EDIT_TEXT")
+	if got := stage3BClientRangeText(t, comObject(docR)); got != "Hello Brave World" {
+		t.Fatalf("remapped client docR GetText = %q, want Hello Brave World", got)
+	}
+	waitEvSince(beforeEdit, uiaEventIDTextChanged)
+	waitEvSince(beforeEdit, uiaEventIDTextSelectionChanged)
+
+	evLog.mu.Lock()
+	selBaseline := len(evLog.autoEvents)
+	evLog.mu.Unlock()
+	syncHost("SEL_ONLY")
+	waitEvSince(selBaseline, uiaEventIDTextSelectionChanged)
+	time.Sleep(50 * time.Millisecond)
+	evLog.mu.Lock()
+	afterSel := append([]stage2AAutoEv(nil), evLog.autoEvents[selBaseline:]...)
+	evLog.mu.Unlock()
+	for _, ev := range afterSel {
+		if ev.eventID == uiaEventIDTextChanged && ev.autoID == "ed" {
+			t.Fatalf("paint-only SEL_ONLY emitted unexpected TextChanged(20015): %+v", afterSel)
+		}
+	}
 
 	// DPI 150% bounding rect alignment (<= 1 px).
 	syncHost("SET_DPI_150")
@@ -699,7 +714,7 @@ func TestWin32UIANativeStage3BLeakStress(t *testing.T) {
 			t.Fatalf("NewWindow(%d): %v", i, err)
 		}
 		w := wRaw.(*window)
-		w.SetAccessibility(makeStage3BHostTree("ed", "Hello", 0, 5, 1))
+		w.SetAccessibility(makeStage3BHostTree("ed", "Hello"))
 		if err := triggerRealWMGetObject(w.hwnd); err != nil {
 			t.Fatalf("WM_GETOBJECT(%d): %v", i, err)
 		}

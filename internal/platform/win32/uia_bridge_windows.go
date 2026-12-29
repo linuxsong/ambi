@@ -303,19 +303,14 @@ type uiaBridge struct {
 	lastNotifiedFocusRID int32
 	scale                float64
 
-	tree             uiaTree
-	textStore        uiaTextStore
-	textHandles      map[int32]*uiaTextFieldHandle
-	textDirty        uiaTextDirtyFlags
-	lastTextFocusRID int32
-	textEpoch        uint64
-	focusEpoch       uint64
-	winState         uiaWindowSyncState
-	stagedRoot       *platform.AXNode
-	stagedSeq        uint64
-	appliedSeq       uint64
-	rootDirty        bool
-	eventQueue       []uiaQueuedEvent
+	tree       uiaTree
+	text       uiaTextBridgeState
+	winState   uiaWindowSyncState
+	stagedRoot *platform.AXNode
+	stagedSeq  uint64
+	appliedSeq uint64
+	rootDirty  bool
+	eventQueue []uiaQueuedEvent
 }
 
 var _ accessKitBridge = (*uiaBridge)(nil)
@@ -332,10 +327,12 @@ func newUIABridge(w *window) *uiaBridge {
 		refuseNonClient:      w.overlay(),
 		focused:              w.axFocused(),
 		lastNotifiedFocusRID: -1,
-		lastTextFocusRID:     -1,
 		scale:                normalizeUIAScale(float64(w.scale())),
 		tree:                 tree,
-		textStore:            newUIATextStore(),
+		text: uiaTextBridgeState{
+			store:        newUIATextStore(),
+			lastFocusRID: -1,
+		},
 	}
 }
 
@@ -385,7 +382,7 @@ func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgePlaceholder {
 		return b.rootDirty && b.stagedRoot != nil
 	}
-	return b.rootDirty || b.focusDirty || b.winState.dirty || b.textDirty != 0
+	return b.rootDirty || b.focusDirty || b.winState.dirty || b.text.dirty != 0
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
@@ -402,7 +399,7 @@ func (b *uiaBridge) setRootWithSeq(root *platform.AXNode, seq uint64) {
 }
 
 func (b *uiaBridge) Invalidate() bool {
-	if !b.Publishes() {
+	if !b.Publishes() || (b.currentTextFocusRID() <= 0 && b.text.lastFocusRID <= 0) {
 		return false
 	}
 	b.markFocusedTextDirty()
@@ -421,12 +418,12 @@ func (b *uiaBridge) SetFocused(focused bool) {
 		return
 	}
 	b.focused = focused
-	b.focusEpoch++
+	b.text.focusEpoch++
 	if !focused {
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
-		if b.Publishes() {
+		if b.Publishes() && b.text.lastFocusRID > 0 {
 			b.markFocusedTextDirty()
 		}
 		return
@@ -646,14 +643,16 @@ func (w *window) syncUIAFocusState() {
 	if !ok || !b.Publishes() {
 		return
 	}
-	b.focusEpoch++
+	b.text.focusEpoch++
 	if !b.effectiveFocused() {
 		// Mirror SetFocused(false) synchronously so leave+return within one UI
 		// turn (without an intervening Update) still re-emits FocusChanged.
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
-		b.markFocusedTextDirty()
+		if b.text.lastFocusRID > 0 {
+			b.markFocusedTextDirty()
+		}
 		w.scheduleAccessibilityFlush()
 		return
 	}
@@ -683,16 +682,16 @@ func (b *uiaBridge) Update() {
 	if b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive {
 		return
 	}
-	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && (b.winState.dirty || b.textDirty != 0)) {
+	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && (b.winState.dirty || b.text.dirty != 0)) {
 		return
 	}
-	startFocusEpoch := b.focusEpoch
+	startFocusEpoch := b.text.focusEpoch
 	promoted := false
 	if b.rootDirty {
 		if b.state == uiaBridgePlaceholder {
 			if b.stagedRoot == nil {
 				b.rootDirty = false
-				if b.focusEpoch == startFocusEpoch {
+				if b.text.focusEpoch == startFocusEpoch {
 					b.focusDirty = false
 				}
 				return
@@ -727,11 +726,11 @@ func (b *uiaBridge) Update() {
 			b.lastNotifiedFocusRID = -1
 			b.dropQueuedFocusEvents()
 		}
-		if b.textDirty != 0 || b.currentTextFocusRID() != b.lastTextFocusRID {
+		if b.text.dirty != 0 || b.currentTextFocusRID() != b.text.lastFocusRID {
 			b.syncTextFields()
 		}
 	}
-	if b.focusEpoch == startFocusEpoch {
+	if b.text.focusEpoch == startFocusEpoch {
 		b.focusDirty = false
 	}
 }
@@ -948,8 +947,8 @@ func (b *uiaBridge) Close() {
 	b.state = uiaBridgeClosed
 	b.exposedPlaceholder = false
 	b.focusDirty = false
-	b.focusEpoch++
-	b.textEpoch++
+	b.text.focusEpoch++
+	b.text.epoch++
 	b.clearTextFields()
 	b.winState = uiaWindowSyncState{}
 	b.lastNotifiedFocusRID = -1

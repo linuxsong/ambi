@@ -67,9 +67,7 @@ func uiaARM64FillStubs(dst *[uiaTotalDispatchCount]uintptr)
 type uiaARM64DispatchKind uint8
 
 const (
-	uiaA64StubNoOut uiaARM64DispatchKind = iota
-	uiaA64StubOutPtr
-	uiaA64StubOutI32
+	uiaA64StubOutPtr uiaARM64DispatchKind = iota
 	uiaA64Custom
 )
 
@@ -316,15 +314,6 @@ func uiaARM64DispatchRange(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr 
 		return uiaRangeAddRef(f.r[0])
 	case unknownRelease:
 		return uiaRangeRelease(f.r[0])
-	}
-	switch entry.kind {
-	case uiaA64StubNoOut:
-		return uiaHandleRangeStubNoOut(f.r[0])
-	case uiaA64StubOutPtr:
-		return uiaHandleRangeStubOutPtr(f.r[0], f.r[entry.outArg])
-	case uiaA64StubOutI32:
-		return uiaHandleRangeStubOutI32(f.r[0], f.r[entry.outArg])
-	default:
 	}
 	switch f.dispatchID {
 	case 117:

@@ -1008,10 +1008,11 @@ type uiaGridMeta struct {
 }
 
 type uiaBuildState struct {
-	tree       *uiaTree
-	idCounts   map[string]int
-	seenBuild  map[*platform.AXNode]bool
-	clientRect uiaRectF
+	tree           *uiaTree
+	idCounts       map[string]int
+	seenBuild      map[*platform.AXNode]bool
+	liveWebHostIDs map[string]bool
+	clientRect     uiaRectF
 
 	prevChildren  map[*uiaNodeRecord][]*uiaNodeRecord
 	prevParents   map[*uiaNodeRecord]*uiaNodeRecord
@@ -1048,6 +1049,9 @@ func uiaScanUniqueIDs(root *platform.AXNode) map[string]int {
 		if n.ID != "" {
 			counts[n.ID]++
 		}
+		if n.Role == "webview" {
+			return
+		}
 		for _, c := range n.Children {
 			walk(c, depth+1)
 		}
@@ -1067,10 +1071,14 @@ func (s *uiaBuildState) childKey(src *platform.AXNode, parent *uiaNodeRecord, sl
 	return uiaNodeKey{parentRuntimeID: parent.runtimeID, childIndex: slot}, true
 }
 
+func (s *uiaBuildState) isOmittedWebView(src *platform.AXNode) bool {
+	return src.Role == "webview" && src.ID != "" && s.liveWebHostIDs[src.ID]
+}
+
 func (s *uiaBuildState) anonShape(srcChildren []*platform.AXNode, parentCtx uiaCollectionContext) []uiaAnonEntry {
 	var sig []uiaAnonEntry
 	for slot, c := range srcChildren {
-		if c == nil || s.isUniqueID(c.ID) {
+		if c == nil || s.isUniqueID(c.ID) || s.isOmittedWebView(c) {
 			continue
 		}
 		ct, _ := uiaResolveControlType(c, false, parentCtx)
@@ -1217,6 +1225,9 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 			continue
 		}
 		s.seenBuild[childSrc] = true
+		if s.isOmittedWebView(childSrc) {
+			continue
+		}
 		key, isAnon := s.childKey(childSrc, parent, slot)
 		newCT, _ := uiaResolveControlType(childSrc, false, parentCtx)
 		newMask := uiaComputePatternMask(childSrc, false, parentCtx)
@@ -1259,6 +1270,9 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 		if nextCtx.inRow && nextCtx.container != nil && nextCtx.container.table != nil &&
 			nextCtx.rowPos.HasRow && nextCtx.rowPos.Row >= 0 && nextCtx.rowPos.Row < math.MaxInt32 {
 			nextCtx.container.table.rowCount = max(nextCtx.container.table.rowCount, int32(nextCtx.rowPos.Row)+1)
+		}
+		if childSrc.Role == "webview" {
+			continue
 		}
 		s.visitChildren(childSrc.Children, rec, nextCtx, nextClip, nextDX, nextDY, depth+1)
 	}
@@ -1663,32 +1677,93 @@ func (t *uiaTree) clearSubtree() (retired []*uiaNodeRecord, events []uiaQueuedEv
 	return retired, events
 }
 
-// apply builds or diffs the semantic tree against root, returns newly retired
-// non-root records, and plans StructureChanged, PropertyChanged, and SelectionItem
-// events without COM side effects.
+func uiaHasLiveRecordForSource(nodes map[uiaNodeKey]*uiaNodeRecord, src *platform.AXNode) bool {
+	for _, rec := range nodes {
+		if rec != nil && !rec.retired && rec.source == src {
+			return true
+		}
+	}
+	return false
+}
+
+func uiaWebViewNodeMismatch(n *platform.AXNode, nodes map[uiaNodeKey]*uiaNodeRecord, idCounts map[string]int, liveIDs map[string]bool) bool {
+	if n.ID == "" {
+		return false
+	}
+	if liveIDs[n.ID] {
+		return uiaHasLiveRecordForSource(nodes, n)
+	}
+	if idCounts[n.ID] == 1 {
+		rec := nodes[uiaNodeKey{id: n.ID}]
+		return rec == nil || rec.retired
+	}
+	return !uiaHasLiveRecordForSource(nodes, n)
+}
+
+// uiaWebViewNeedsResync reports whether the currently applied nodes disagree
+// with liveIDs on which webview nodes should be omitted vs materialized as leaf Panes.
+func uiaWebViewNeedsResync(root *platform.AXNode, nodes map[uiaNodeKey]*uiaNodeRecord, liveIDs map[string]bool) bool {
+	if root == nil {
+		return false
+	}
+	for _, rec := range nodes {
+		if rec != nil && !rec.retired && rec.props.role == "webview" && rec.key.id != "" && liveIDs[rec.key.id] {
+			return true
+		}
+	}
+	idCounts := uiaScanUniqueIDs(root)
+	seen := make(map[*platform.AXNode]bool)
+	var walk func(n *platform.AXNode, depth int) bool
+	walk = func(n *platform.AXNode, depth int) bool {
+		if uiaSkipNodeWalk(n, depth, seen) {
+			return false
+		}
+		seen[n] = true
+		if n.Role == "webview" {
+			return depth > 0 && uiaWebViewNodeMismatch(n, nodes, idCounts, liveIDs)
+		}
+		for _, c := range n.Children {
+			if walk(c, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root, 0)
+}
+
+// apply builds or diffs the semantic tree without live WebView2 host suppression.
+func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
+	return t.applyWithWebHosts(root, clientW, clientH, nil, promoteInvalidate, suppressEvents)
+}
+
+// applyWithWebHosts builds or diffs the semantic tree against root, omitting
+// webview nodes whose IDs match liveWebHostIDs so UIAutomationCore exposes the
+// native child HWND once as a sibling without duplicates.
 // When suppressEvents is true (initial synchronous build before the root shell
 // has been exposed to UIA), no events are emitted.
-func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
+func (t *uiaTree) applyWithWebHosts(root *platform.AXNode, clientW, clientH float64, liveWebHostIDs map[string]bool, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
 	if root == nil {
 		return t.clearSubtree()
 	}
 	hadContent := t.hasContent
 	t.treeGen++
 	s := uiaBuildState{
-		tree:          t,
-		idCounts:      uiaScanUniqueIDs(root),
-		seenBuild:     map[*platform.AXNode]bool{root: true},
-		clientRect:    uiaRectF{w: max(0, clientW), h: max(0, clientH)},
-		prevChildren:  make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
-		prevParents:   make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
-		prevIsControl: make(map[*uiaNodeRecord]bool, len(t.nodes)),
-		prevProps:     make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
-		prevPat:       make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
-		prevGridMeta:  make(map[*uiaNodeRecord]uiaGridMeta, len(t.nodes)),
-		prevAnon:      make(map[*uiaNodeRecord][]uiaAnonEntry),
-		replacedSet:   make(map[*uiaNodeRecord]bool),
-		newNodeSet:    make(map[*uiaNodeRecord]bool),
-		invalidated:   make(map[*uiaNodeRecord]bool),
+		tree:           t,
+		idCounts:       uiaScanUniqueIDs(root),
+		seenBuild:      map[*platform.AXNode]bool{root: true},
+		liveWebHostIDs: liveWebHostIDs,
+		clientRect:     uiaRectF{w: max(0, clientW), h: max(0, clientH)},
+		prevChildren:   make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
+		prevParents:    make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
+		prevIsControl:  make(map[*uiaNodeRecord]bool, len(t.nodes)),
+		prevProps:      make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
+		prevPat:        make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
+		prevGridMeta:   make(map[*uiaNodeRecord]uiaGridMeta, len(t.nodes)),
+		prevAnon:       make(map[*uiaNodeRecord][]uiaAnonEntry),
+		replacedSet:    make(map[*uiaNodeRecord]bool),
+		newNodeSet:     make(map[*uiaNodeRecord]bool),
+		invalidated:    make(map[*uiaNodeRecord]bool),
 	}
 	s.capturePrevious()
 

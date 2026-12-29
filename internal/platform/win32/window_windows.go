@@ -433,6 +433,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.setAccessibilityMenuLoop(false)
 	case wmWindowPosChanged:
 		w.queueDisplayOwnershipSync()
+		w.notifyUIAWindowPosChanged(lParam)
 	case wmMove:
 		if w.geomPhase.isFullScreen() {
 			w.syncFullScreenBounds()

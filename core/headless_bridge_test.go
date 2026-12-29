@@ -115,6 +115,20 @@ func TestCorebridgeRegistrationAndHandleGuards(t *testing.T) {
 	if _, err := nilHandle.AttachAgentHook(&testAgentHook{}); !errors.Is(err, errAppClosed) {
 		t.Fatalf("nil handle AttachAgentHook err = %v, want errAppClosed", err)
 	}
+	if nilHandle.AgentActionsUpTo(corebridge.AgentCapSensitive) != nil {
+		t.Fatal("nil handle AgentActionsUpTo must return nil")
+	}
+	if (&appBridgeHandle{}).AgentActionsUpTo(corebridge.AgentCapSensitive) != nil {
+		t.Fatal("zero appBridgeHandle AgentActionsUpTo must return nil")
+	}
+	var nilHC *headlessCore
+	if nilHC.Actions() != nil || nilHC.PerformAction("a", "activate", "") {
+		t.Fatal("nil headlessCore Actions/PerformAction must return nil/false")
+	}
+	zeroHC := &headlessCore{}
+	if zeroHC.Actions() != nil || zeroHC.PerformAction("a", "activate", "") {
+		t.Fatal("zero headlessCore Actions/PerformAction must return nil/false")
+	}
 
 	var nilHook *testAgentHook
 	if _, err := h.AttachAgentHook(nil); !errors.Is(err, errNilHook) {
@@ -1553,7 +1567,7 @@ func TestHeadlessConfigValidation(t *testing.T) {
 func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 	t.Parallel()
 
-	img := NewImage(makeTestRGBA(8, 8, 33))
+	img := NewImageBuffer(makeTestRGBA(8, 8, 33))
 	app := NewApp()
 	inPaint := make(chan struct{})
 	resumePaint := make(chan struct{})
@@ -1566,7 +1580,7 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 		Height: 120,
 		Root: Canvas(func(p *Painter) {
 			_ = sig.Get(p)
-			p.DrawImage(img, Rect{Width: 40, Height: 40})
+			p.DrawImageBuffer(img, Rect{Width: 40, Height: 40})
 			p.FillPath(NewPath().MoveTo(2, 2).LineTo(30, 10).LineTo(10, 30).Close(), RGB(0x2266aa))
 			if !firstPaint {
 				close(inPaint)
@@ -1586,7 +1600,7 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 		// M1.6a contract: direct cross-thread / mid-paint app.closeApp() panics Fail-Fast
 		// without touching the live tree being painted on the UI thread.
 		directClosePanic = callRecover(app.closeApp)
-		// Legitimate cross-thread shutdown routes via external post queue alongside concurrent ImageData.Update.
+		// Legitimate cross-thread shutdown routes via external post queue alongside concurrent ImageBuffer.Update.
 		postedClose = app.postExternal(app.closeApp)
 		img.Update(makeTestRGBA(8, 8, 99))
 		close(resumePaint)
@@ -1612,7 +1626,7 @@ func TestAppCloseConcurrentDuringCanvasPaintNoRace(t *testing.T) {
 	if got := img.subCount(); got != 0 {
 		t.Fatalf("img.subCount() after drained closeApp = %d, want 0", got)
 	}
-	// Further ImageData.Update after shutdown remains race-free and never re-subscribes.
+	// Further ImageBuffer.Update after shutdown remains race-free and never re-subscribes.
 	img.Update(makeTestRGBA(8, 8, 100))
 	if got := img.subCount(); got != 0 {
 		t.Fatalf("img.subCount() after post-close Update = %d, want 0", got)
@@ -1625,12 +1639,12 @@ func TestAppCloseFallbackClosesCanvasResources(t *testing.T) {
 	t.Parallel()
 
 	app := NewApp()
-	imgNoCloseSelf := NewImage(makeTestRGBA(8, 8, 41))
-	imgResidual := NewImage(makeTestRGBA(8, 8, 42))
+	imgNoCloseSelf := NewImageBuffer(makeTestRGBA(8, 8, 41))
+	imgResidual := NewImageBuffer(makeTestRGBA(8, 8, 42))
 
-	makeCanvasRoot := func(img *ImageData) Element {
+	makeCanvasRoot := func(img *ImageBuffer) Element {
 		return Canvas(func(p *Painter) {
-			p.DrawImage(img, Rect{Width: 40, Height: 40})
+			p.DrawImageBuffer(img, Rect{Width: 40, Height: 40})
 			p.FillPath(NewPath().MoveTo(2, 2).LineTo(24, 8).LineTo(8, 24).Close(), RGB(0x336699))
 		}).Style(NewStyle().Width(80).Height(80).Build())
 	}

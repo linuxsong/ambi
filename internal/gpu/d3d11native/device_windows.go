@@ -95,6 +95,9 @@ type testRuntimeHooks struct {
 	resizeBuffers         func(sc uintptr, bufferCount, width, height, format, flags uint32) uint32
 	present1              func(sc1 uintptr, syncInterval, presentFlags uint32, params *dxgiPresentParameters) uint32
 	getBuffer             func(sc uintptr, index uint32, iid *windows.GUID, out *uintptr) uint32
+	getLastPresentCount   func(sc uintptr, out *uint32) uint32
+	getFrameStatistics    func(sc uintptr, out *dxgiFrameStatistics) uint32
+	queryQPC              func(out *int64) bool
 	releaseCOM            func(ptr uintptr)
 	closeHandle           func(h windows.Handle) error
 }

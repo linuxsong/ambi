@@ -12,6 +12,8 @@ const (
 	imageDataLockStripes  = 64
 	activeUIAppsInlineCap = 16
 	inlineCanvasImageCap  = 4
+	maxImageDataDim       = 8192
+	maxImageDataBytes     = 256 << 20
 )
 
 var (
@@ -24,43 +26,163 @@ var (
 	}
 )
 
-// imageSubSet stores subscribing windows for a specific *ImageData identity so
+// imageSubSet stores subscribing windows for a specific *ImageBuffer identity so
 // shallow copies never alias mutable subscription maps.
 type imageSubSet struct {
-	owner   *ImageData
+	owner   *ImageBuffer
 	windows map[*Window]struct{}
 }
 
 // ImageData holds immutable RGBA pixels for Painter.DrawImage.
-// Safe for concurrent creation, Size queries, and Update calls from any goroutine.
+// Safe for concurrent creation, Size queries, and drawing from any goroutine
+// with zero locking and zero window subscriptions.
 type ImageData struct {
 	rgba    *image.RGBA
 	key     uint64
 	version uint64
-	subs    *imageSubSet
 }
 
-// NewImage creates an ImageData containing a private RGBA copy of img.
-// A nil or empty img creates a valid empty ImageData.
-func NewImage(img image.Image) *ImageData {
-	return &ImageData{
-		rgba:    copyToPrivateRGBA(img),
-		key:     imageKeys.Add(1),
-		version: imageVersions.Add(1),
+// ImageBuffer holds mutable RGBA pixels for Painter.DrawImageBuffer.
+// Safe for concurrent creation, Size queries, and Update calls from any goroutine.
+type ImageBuffer struct {
+	rgba    *image.RGBA
+	subs    *imageSubSet
+	key     uint64
+	version uint64
+}
+
+// validImageBounds enforces the ADR-045/D4472 GPU pixel primitive ceiling
+// (8192 px per side, 256 MiB total RGBA bytes), independent of the 32 MP
+// clipboard/drag-drop codec limit in core/data_package.go.
+func validImageBounds(b image.Rectangle) (w, h int, ok bool) {
+	if b.Empty() {
+		return 0, 0, false
 	}
+	w64 := uint64(int64(b.Max.X)) - uint64(int64(b.Min.X))
+	h64 := uint64(int64(b.Max.Y)) - uint64(int64(b.Min.Y))
+	if w64 == 0 || h64 == 0 || w64 > maxImageDataDim || h64 > maxImageDataDim {
+		return 0, 0, false
+	}
+	if w64*h64*4 > maxImageDataBytes {
+		return 0, 0, false
+	}
+	return int(w64), int(h64), true
+}
+
+func validStridedPix(pixLen, stride, w, h, bpp int) bool {
+	if w <= 0 || h <= 0 || bpp <= 0 {
+		return false
+	}
+	rowBytes := w * bpp
+	if stride < rowBytes || pixLen < rowBytes {
+		return false
+	}
+	if h > 1 && stride > (pixLen-rowBytes)/(h-1) {
+		return false
+	}
+	return true
+}
+
+func ycbcrSubsampleDivisors(r image.YCbCrSubsampleRatio) (dx, dy int) {
+	switch r {
+	case image.YCbCrSubsampleRatio444:
+		return 1, 1
+	case image.YCbCrSubsampleRatio422:
+		return 2, 1
+	case image.YCbCrSubsampleRatio420:
+		return 2, 2
+	case image.YCbCrSubsampleRatio440:
+		return 1, 2
+	case image.YCbCrSubsampleRatio410:
+		return 4, 2
+	case image.YCbCrSubsampleRatio411:
+		return 4, 1
+	default:
+		return 1, 1
+	}
+}
+
+func validYCbCrBacking(y *image.YCbCr, b image.Rectangle, w, h int) bool {
+	if !validStridedPix(len(y.Y), y.YStride, w, h, 1) {
+		return false
+	}
+	dx, dy := ycbcrSubsampleDivisors(y.SubsampleRatio)
+	cw := (b.Max.X-1)/dx - b.Min.X/dx + 1
+	ch := (b.Max.Y-1)/dy - b.Min.Y/dy + 1
+	return validStridedPix(len(y.Cb), y.CStride, cw, ch, 1) &&
+		validStridedPix(len(y.Cr), y.CStride, cw, ch, 1)
+}
+
+func validateStdlibImageBacking(img image.Image, b image.Rectangle, w, h int) (stdlib, ok bool) {
+	switch s := img.(type) {
+	case *image.RGBA:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 4)
+	case *image.NRGBA:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 4)
+	case *image.CMYK:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 4)
+	case *image.RGBA64:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 8)
+	case *image.NRGBA64:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 8)
+	case *image.Gray16:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 2)
+	case *image.Alpha16:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 2)
+	case *image.Gray:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 1)
+	case *image.Alpha:
+		return true, validStridedPix(len(s.Pix), s.Stride, w, h, 1)
+	case *image.Paletted:
+		return true, len(s.Palette) > 0 && validStridedPix(len(s.Pix), s.Stride, w, h, 1)
+	case *image.YCbCr:
+		return true, validYCbCrBacking(s, b, w, h)
+	case *image.NYCbCrA:
+		return true, validYCbCrBacking(&s.YCbCr, b, w, h) && validStridedPix(len(s.A), s.AStride, w, h, 1)
+	default:
+		return false, true
+	}
+}
+
+func safeImageBounds(img image.Image) (b image.Rectangle, ok bool) {
+	defer func() {
+		if recover() != nil {
+			b = image.Rectangle{}
+			ok = false
+		}
+	}()
+	return img.Bounds(), true
+}
+
+func drawToPrivateRGBA(img image.Image, b image.Rectangle, w, h int) (dst *image.RGBA) {
+	defer func() {
+		if recover() != nil {
+			dst = nil
+		}
+	}()
+	dst = image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
+	return dst
 }
 
 func copyToPrivateRGBA(img image.Image) *image.RGBA {
-	if img == nil {
+	if isTypedNilImage(img) {
 		return nil
 	}
-	b := img.Bounds()
-	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
+	b, ok := safeImageBounds(img)
+	if !ok {
 		return nil
 	}
-	dst := image.NewRGBA(image.Rect(0, 0, w, h))
+	w, h, ok := validImageBounds(b)
+	if !ok {
+		return nil
+	}
+	isStdlib, backingOK := validateStdlibImageBacking(img, b, w, h)
+	if !backingOK {
+		return nil
+	}
 	if src, ok := img.(*image.RGBA); ok {
+		dst := image.NewRGBA(image.Rect(0, 0, w, h))
 		rowBytes := w * 4
 		for y := range h {
 			srcOff := src.PixOffset(b.Min.X, b.Min.Y+y)
@@ -69,25 +191,103 @@ func copyToPrivateRGBA(img image.Image) *image.RGBA {
 		}
 		return dst
 	}
-	draw.Draw(dst, dst.Bounds(), img, b.Min, draw.Src)
-	return dst
+	if isStdlib {
+		return drawToPrivateRGBA(img, b, w, h)
+	}
+	return drawToPrivateRGBA(fixedBoundsImage{Image: img, b: b}, b, w, h)
 }
 
-func (d *ImageData) lock() *sync.Mutex {
-	p := uintptr(unsafe.Pointer(d))
+func canAdoptRGBAZeroCopy(rgba *image.RGBA) (int, bool) {
+	if rgba == nil {
+		return 0, false
+	}
+	b := rgba.Rect
+	if b.Min != (image.Point{}) {
+		return 0, false
+	}
+	w, h, ok := validImageBounds(b)
+	if !ok {
+		return 0, false
+	}
+	if rgba.Stride != w*4 {
+		return 0, false
+	}
+	need := h * rgba.Stride // <= maxImageDataBytes (256 MiB), overflow-free on 32/64-bit
+	if len(rgba.Pix) < need {
+		return 0, false
+	}
+	return need, true
+}
+
+// NewImage creates an immutable ImageData containing a private RGBA copy of img.
+// A nil, empty, oversized, or malformed img creates a valid empty ImageData.
+func NewImage(img image.Image) *ImageData {
+	return &ImageData{
+		rgba:    copyToPrivateRGBA(img),
+		key:     imageKeys.Add(1),
+		version: imageVersions.Add(1),
+	}
+}
+
+// NewImageFromRGBA creates an immutable ImageData that adopts rgba's backing
+// pixel buffer without copying when rgba has zero origin, valid bounded
+// dimensions, contiguous stride (4*width), and len(rgba.Pix) >= height*stride
+// (retaining rgba.Pix[:need:need]). Callers transfer ownership and must not
+// mutate rgba or rgba.Pix afterward. Non-canonical inputs fall back to a
+// private copy via NewImage semantics.
+func NewImageFromRGBA(rgba *image.RGBA) *ImageData {
+	if need, ok := canAdoptRGBAZeroCopy(rgba); ok {
+		adopted := &image.RGBA{
+			Pix:    rgba.Pix[:need:need],
+			Stride: rgba.Stride,
+			Rect:   rgba.Rect,
+		}
+		return &ImageData{
+			rgba:    adopted,
+			key:     imageKeys.Add(1),
+			version: imageVersions.Add(1),
+		}
+	}
+	return &ImageData{
+		rgba:    copyToPrivateRGBA(rgba),
+		key:     imageKeys.Add(1),
+		version: imageVersions.Add(1),
+	}
+}
+
+// Size returns the pixel dimensions of d, or (0, 0) when d is nil or empty.
+func (d *ImageData) Size() (width, height int) {
+	if d == nil || d.rgba == nil {
+		return 0, 0
+	}
+	return d.rgba.Rect.Dx(), d.rgba.Rect.Dy()
+}
+
+// NewImageBuffer creates a mutable ImageBuffer containing a private RGBA copy of img.
+// A nil, empty, oversized, or malformed img creates a valid empty ImageBuffer.
+func NewImageBuffer(img image.Image) *ImageBuffer {
+	return &ImageBuffer{
+		rgba:    copyToPrivateRGBA(img),
+		key:     imageKeys.Add(1),
+		version: imageVersions.Add(1),
+	}
+}
+
+func (b *ImageBuffer) lock() *sync.Mutex {
+	p := uintptr(unsafe.Pointer(b))
 	idx := ((p >> 4) ^ (p >> 12)) & (imageDataLockStripes - 1)
 	mu := &imageDataLocks[idx].mu
 	mu.Lock()
 	return mu
 }
 
-// Size returns the pixel dimensions of d, or (0, 0) when d is nil or empty.
-func (d *ImageData) Size() (width, height int) {
-	if d == nil {
+// Size returns the pixel dimensions of b, or (0, 0) when b is nil or empty.
+func (b *ImageBuffer) Size() (width, height int) {
+	if b == nil {
 		return 0, 0
 	}
-	mu := d.lock()
-	rgba := d.rgba
+	mu := b.lock()
+	rgba := b.rgba
 	mu.Unlock()
 	if rgba == nil {
 		return 0, 0
@@ -95,11 +295,11 @@ func (d *ImageData) Size() (width, height int) {
 	return rgba.Rect.Dx(), rgba.Rect.Dy()
 }
 
-// Update replaces d's pixels with a private RGBA copy of img, preserving d's
+// Update replaces b's pixels with a private RGBA copy of img, preserving b's
 // stable GPU texture key while advancing its version and notifying subscribed
 // windows. Safe to call from any goroutine.
-func (d *ImageData) Update(img image.Image) {
-	if d == nil {
+func (b *ImageBuffer) Update(img image.Image) {
+	if b == nil {
 		return
 	}
 	next := copyToPrivateRGBA(img)
@@ -108,22 +308,22 @@ func (d *ImageData) Update(img image.Image) {
 	var heapSubs []*Window
 	nSubs := 0
 
-	mu := d.lock()
-	d.rgba = next
-	if d.key == 0 {
-		d.key = imageKeys.Add(1)
+	mu := b.lock()
+	b.rgba = next
+	if b.key == 0 {
+		b.key = imageKeys.Add(1)
 	}
 	ver := imageVersions.Add(1)
-	d.version = ver
-	if d.subs != nil && d.subs.owner == d && len(d.subs.windows) > 0 {
-		if len(d.subs.windows) <= len(stackSubs) {
-			for w := range d.subs.windows {
+	b.version = ver
+	if b.subs != nil && b.subs.owner == b && len(b.subs.windows) > 0 {
+		if len(b.subs.windows) <= len(stackSubs) {
+			for w := range b.subs.windows {
 				stackSubs[nSubs] = w
 				nSubs++
 			}
 		} else {
-			heapSubs = make([]*Window, 0, len(d.subs.windows))
-			for w := range d.subs.windows {
+			heapSubs = make([]*Window, 0, len(b.subs.windows))
+			for w := range b.subs.windows {
 				heapSubs = append(heapSubs, w)
 			}
 			nSubs = len(heapSubs)
@@ -137,64 +337,64 @@ func (d *ImageData) Update(img image.Image) {
 	callerGID := currentGoroutineID()
 	if heapSubs != nil {
 		for _, w := range heapSubs {
-			w.notifyCanvasImageUpdate(d, ver, callerGID)
+			w.notifyCanvasImageUpdate(b, ver, callerGID)
 		}
 		return
 	}
 	for i := range nSubs {
-		stackSubs[i].notifyCanvasImageUpdate(d, ver, callerGID)
+		stackSubs[i].notifyCanvasImageUpdate(b, ver, callerGID)
 	}
 }
 
-func (d *ImageData) snapshot() (rgba *image.RGBA, key, ver uint64) {
-	if d == nil {
+func (b *ImageBuffer) snapshot() (rgba *image.RGBA, key, ver uint64) {
+	if b == nil {
 		return nil, 0, 0
 	}
-	mu := d.lock()
-	rgba, key, ver = d.rgba, d.key, d.version
+	mu := b.lock()
+	rgba, key, ver = b.rgba, b.key, b.version
 	mu.Unlock()
 	return rgba, key, ver
 }
 
-func (d *ImageData) ensureSubscriberAndCheckVersion(w *Window) uint64 {
-	if d == nil || w == nil {
+func (b *ImageBuffer) ensureSubscriberAndCheckVersion(w *Window) uint64 {
+	if b == nil || w == nil {
 		return 0
 	}
-	mu := d.lock()
-	if d.subs == nil || d.subs.owner != d {
-		d.subs = &imageSubSet{
-			owner:   d,
+	mu := b.lock()
+	if b.subs == nil || b.subs.owner != b {
+		b.subs = &imageSubSet{
+			owner:   b,
 			windows: make(map[*Window]struct{}, 2),
 		}
 	}
-	d.subs.windows[w] = struct{}{}
-	curVer := d.version
+	b.subs.windows[w] = struct{}{}
+	curVer := b.version
 	mu.Unlock()
 	return curVer
 }
 
-func (d *ImageData) removeSubscriber(w *Window) {
-	if d == nil || w == nil {
+func (b *ImageBuffer) removeSubscriber(w *Window) {
+	if b == nil || w == nil {
 		return
 	}
-	mu := d.lock()
-	if d.subs != nil && d.subs.owner == d {
-		delete(d.subs.windows, w)
-		if len(d.subs.windows) == 0 {
-			d.subs = nil
+	mu := b.lock()
+	if b.subs != nil && b.subs.owner == b {
+		delete(b.subs.windows, w)
+		if len(b.subs.windows) == 0 {
+			b.subs = nil
 		}
 	}
 	mu.Unlock()
 }
 
-func (d *ImageData) subCount() int {
-	if d == nil {
+func (b *ImageBuffer) subCount() int {
+	if b == nil {
 		return 0
 	}
-	mu := d.lock()
+	mu := b.lock()
 	n := 0
-	if d.subs != nil && d.subs.owner == d {
-		n = len(d.subs.windows)
+	if b.subs != nil && b.subs.owner == b {
+		n = len(b.subs.windows)
 	}
 	mu.Unlock()
 	return n
@@ -213,7 +413,7 @@ type canvasImageEntry struct {
 }
 
 type staleImageVer struct {
-	img *ImageData
+	buf *ImageBuffer
 	ver uint64
 }
 
@@ -253,13 +453,13 @@ func (e *canvasImageEntry) forEach(fn func(canvasImageNode)) {
 
 type canvasImageRecord struct {
 	nodeID NodeID
-	img    *ImageData
+	buf    *ImageBuffer
 	ver    uint64
 }
 
 type canvasImageTracker struct {
-	committed      map[*ImageData]canvasImageEntry
-	staging        map[*ImageData]canvasImageEntry
+	committed      map[*ImageBuffer]canvasImageEntry
+	staging        map[*ImageBuffer]canvasImageEntry
 	pendingLog     []canvasImageRecord
 	staleNodes     []NodeID
 	staleDelivered []staleImageVer
@@ -287,13 +487,13 @@ func (t *canvasImageTracker) rewind(m int) {
 	}
 }
 
-func (t *canvasImageTracker) record(nodeID NodeID, img *ImageData, ver uint64) {
-	if nodeID == 0 || img == nil {
+func (t *canvasImageTracker) record(nodeID NodeID, buf *ImageBuffer, ver uint64) {
+	if nodeID == 0 || buf == nil {
 		return
 	}
 	t.pendingLog = append(t.pendingLog, canvasImageRecord{
 		nodeID: nodeID,
-		img:    img,
+		buf:    buf,
 		ver:    ver,
 	})
 }
@@ -308,32 +508,32 @@ func (t *canvasImageTracker) commit(win *Window) {
 		return
 	}
 	if t.staging == nil && len(t.pendingLog) > 0 {
-		t.staging = make(map[*ImageData]canvasImageEntry, max(len(t.committed), 4))
+		t.staging = make(map[*ImageBuffer]canvasImageEntry, max(len(t.committed), 4))
 	} else {
 		clear(t.staging)
 	}
 	for _, rec := range t.pendingLog {
-		entry := t.staging[rec.img]
+		entry := t.staging[rec.buf]
 		entry.addOrMin(rec.nodeID, rec.ver)
 		if rec.ver > entry.deliveredVer {
 			entry.deliveredVer = rec.ver
 		}
-		t.staging[rec.img] = entry
+		t.staging[rec.buf] = entry
 	}
-	for img, entry := range t.staging {
-		if old, ok := t.committed[img]; ok && old.deliveredVer > entry.deliveredVer {
+	for buf, entry := range t.staging {
+		if old, ok := t.committed[buf]; ok && old.deliveredVer > entry.deliveredVer {
 			entry.deliveredVer = old.deliveredVer
-			t.staging[img] = entry
+			t.staging[buf] = entry
 		}
 	}
 	if win != nil {
-		for img := range t.committed {
-			if _, keep := t.staging[img]; !keep {
-				img.removeSubscriber(win)
+		for buf := range t.committed {
+			if _, keep := t.staging[buf]; !keep {
+				buf.removeSubscriber(win)
 			}
 		}
-		for img, entry := range t.staging {
-			curVer := img.ensureSubscriberAndCheckVersion(win)
+		for buf, entry := range t.staging {
+			curVer := buf.ensureSubscriberAndCheckVersion(win)
 			hasStale := false
 			entry.forEach(func(node canvasImageNode) {
 				if node.minDrawnVer != curVer {
@@ -342,7 +542,7 @@ func (t *canvasImageTracker) commit(win *Window) {
 				}
 			})
 			if hasStale {
-				t.staleDelivered = append(t.staleDelivered, staleImageVer{img: img, ver: curVer})
+				t.staleDelivered = append(t.staleDelivered, staleImageVer{buf: buf, ver: curVer})
 			}
 		}
 	}
@@ -379,9 +579,9 @@ func (t *canvasImageTracker) flushStale(tree *treeStore, win *Window) {
 	}
 	if len(t.staleDelivered) > 0 {
 		for _, sv := range t.staleDelivered {
-			if entry, ok := t.committed[sv.img]; ok && sv.ver > entry.deliveredVer {
+			if entry, ok := t.committed[sv.buf]; ok && sv.ver > entry.deliveredVer {
 				entry.deliveredVer = sv.ver
-				t.committed[sv.img] = entry
+				t.committed[sv.buf] = entry
 			}
 		}
 		clear(t.staleDelivered)
@@ -399,8 +599,8 @@ func (t *canvasImageTracker) clearAll(win *Window) {
 	clear(t.staleDelivered)
 	t.staleDelivered = t.staleDelivered[:0]
 	if win != nil {
-		for img := range t.committed {
-			img.removeSubscriber(win)
+		for buf := range t.committed {
+			buf.removeSubscriber(win)
 		}
 	}
 	clear(t.committed)
@@ -411,7 +611,7 @@ func (t *canvasImageTracker) clearAll(win *Window) {
 
 type pendingImageUpdate struct {
 	win *Window
-	img *ImageData
+	buf *ImageBuffer
 	ver uint64
 }
 
@@ -571,7 +771,7 @@ func currentActiveUIApp(gid uint64) (*App, bool) {
 	return nil, false
 }
 
-func (w *Window) notifyCanvasImageUpdate(d *ImageData, ver, callerGID uint64) {
+func (w *Window) notifyCanvasImageUpdate(b *ImageBuffer, ver, callerGID uint64) {
 	if w == nil || w.app == nil || w.async.closedAtomic.Load() || !w.app.isAlive() {
 		return
 	}
@@ -582,42 +782,42 @@ func (w *Window) notifyCanvasImageUpdate(d *ImageData, ver, callerGID uint64) {
 		}
 	}
 	if !sameThread {
-		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }, nil)
+		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(b, ver) }, nil)
 		return
 	}
-	w.deliverCanvasImageUpdateOnUI(d, ver)
+	w.deliverCanvasImageUpdateOnUI(b, ver)
 }
 
-func (w *Window) deliverCanvasImageUpdateOnUI(d *ImageData, ver uint64) {
+func (w *Window) deliverCanvasImageUpdateOnUI(b *ImageBuffer, ver uint64) {
 	if w == nil || w.closed || w.app == nil || !w.app.isAlive() || w.pipeline == nil {
 		return
 	}
 	if w.app.isVerifyReadOnly() {
 		w.app.pendingImageUpdates = append(w.app.pendingImageUpdates, pendingImageUpdate{
 			win: w,
-			img: d,
+			buf: b,
 			ver: ver,
 		})
 		return
 	}
 	if !phaseAllowsImmediateFlush(w.app.effectivePhase()) || w.app.hasAnyWindowProducingFrame() {
-		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(d, ver) }, nil)
+		w.app.postExternalForWindow(w, func() { w.deliverCanvasImageUpdateOnUI(b, ver) }, nil)
 		return
 	}
-	w.markSubscribedCanvasNodesDirty(d, ver)
+	w.markSubscribedCanvasNodesDirty(b, ver)
 }
 
-func (w *Window) markSubscribedCanvasNodesDirty(d *ImageData, ver uint64) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || d == nil {
+func (w *Window) markSubscribedCanvasNodesDirty(b *ImageBuffer, ver uint64) {
+	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || b == nil {
 		return
 	}
-	entry, ok := w.pipeline.canvasImages.committed[d]
+	entry, ok := w.pipeline.canvasImages.committed[b]
 	if !ok {
 		return
 	}
 	if ver > entry.deliveredVer {
 		entry.deliveredVer = ver
-		w.pipeline.canvasImages.committed[d] = entry
+		w.pipeline.canvasImages.committed[b] = entry
 	}
 	marked := false
 	tree := w.pipeline.tree
@@ -650,7 +850,7 @@ func (a *App) flushPendingImageUpdatesIfWritable() {
 		u := pending[i]
 		pending[i] = pendingImageUpdate{}
 		if u.win != nil {
-			u.win.deliverCanvasImageUpdateOnUI(u.img, u.ver)
+			u.win.deliverCanvasImageUpdateOnUI(u.buf, u.ver)
 		}
 	}
 }

@@ -253,11 +253,44 @@ func nodeInMultiselectableContainer(n *RenderNode) bool {
 	return false
 }
 
+// nodeActivationBlocked is the single source of truth for activation blocking
+// across pointer click/press retirement, keyboard L2 activation, Ref.Activate,
+// async RovingOptions.ActivateOnMove, and semantic activate/toggle actions.
+func nodeActivationBlocked(n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	if n.flags&flagBlockActivation != 0 {
+		return true
+	}
+	if n.cold == nil || n.cold.semantics == nil {
+		return false
+	}
+	spec := &n.cold.semantics.spec
+	if spec.busy {
+		return true
+	}
+	role := exportSemanticRole(n)
+	if spec.readOnly && isToggleSemanticRole(role) {
+		return true
+	}
+	return role == RoleRadio && spec.checked == TriStateTrue
+}
+
 // semanticActionAllowed is the sole action-level eligibility source of truth
 // shared by computeNodeSemanticActions, SemNode.Actions, AXNode.Actions, and
 // performSemanticAction/dispatchSemanticAction (D4469, ADR-004:47,54).
 func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
+		return false
+	}
+	if op == semActFocus && n.flags&flagFocusExcluded != 0 {
+		return false
+	}
+	if op&(semActActivate|semActToggle) != 0 && nodeActivationBlocked(n) {
+		return false
+	}
+	if n.flags&flagBlockActivation != 0 && op&(semActExpand|semActCollapse) != 0 && !hasExplicitOnExpand(n) {
 		return false
 	}
 	readOnly := nodeReadOnly(n)

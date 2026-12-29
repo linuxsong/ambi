@@ -409,7 +409,7 @@ func TestGUIDeferredDestroy(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: "ambi deferred destroy", Width: 200, Height: 140, Hidden: true}, h)
 		if err != nil {
-			t.Fatal(err)
+			mainFail(err)
 		}
 		w = pw.(*window)
 	})

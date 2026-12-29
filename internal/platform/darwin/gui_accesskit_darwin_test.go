@@ -672,7 +672,7 @@ func TestGUIAccessKitSectionHeaders(t *testing.T) {
 		beta := byName["Beta"]
 		listEl := byName["Sections"]
 		if alpha == 0 || beta == 0 || listEl == 0 {
-			t.Fatalf("missing list/rows in AccessKit tree: %v", byName)
+			mainFatalf("missing list/rows in AccessKit tree: %v", byName)
 		}
 		if send(alpha, "isAccessibilitySelected")&1 == 0 {
 			t.Error("Alpha row not selected")
@@ -869,7 +869,7 @@ func TestGUIAccessKitDisclosure(t *testing.T) {
 		titleEl := byName["More details"]
 		disabledEl := byName["Disabled details"]
 		if titleEl == 0 || disabledEl == 0 {
-			t.Fatalf("missing AccessKit disclosure elements: %v", byName)
+			mainFatalf("missing AccessKit disclosure elements: %v", byName)
 		}
 		if got := goString(send(titleEl, "accessibilityRole")); got != "AXButton" {
 			t.Errorf("More details role = %q, want AXButton", got)
@@ -903,7 +903,7 @@ func TestGUIAccessKitDisclosure(t *testing.T) {
 		byName := collectByName()
 		titleEl := byName["More details"]
 		if titleEl == 0 {
-			t.Fatalf("More details missing after expand: %v", byName)
+			mainFatalf("More details missing after expand: %v", byName)
 		}
 		if byName["Collapsible section content appears when expanded."] == 0 {
 			t.Errorf("expanded content missing from AccessKit tree: %v", byName)
@@ -916,7 +916,7 @@ func TestGUIAccessKitDisclosure(t *testing.T) {
 		byName := collectByName()
 		titleEl := byName["More details"]
 		if titleEl == 0 {
-			t.Fatalf("More details missing after recollapse: %v", byName)
+			mainFatalf("More details missing after recollapse: %v", byName)
 		}
 		if byName["Collapsible section content appears when expanded."] != 0 {
 			t.Error("recollapsed content remained in AccessKit tree")
@@ -992,7 +992,7 @@ func TestGUIAccessKitPopover(t *testing.T) {
 	onMain(t, func() {
 		byName := collectByName()
 		if byName["Quick filter"] == 0 || byName["Filter options"] != 0 || byName["Only active"] != 0 {
-			t.Fatalf("unexpected closed AccessKit popover elements: %v", byName)
+			mainFatalf("unexpected closed AccessKit popover elements: %v", byName)
 		}
 		w.SetAccessibility(makeTree(true, true, false))
 	})
@@ -1003,7 +1003,7 @@ func TestGUIAccessKitPopover(t *testing.T) {
 		enabledEl := byName["Only active"]
 		keywordEl := byName["Keyword"]
 		if dialogEl == 0 || enabledEl == 0 || keywordEl == 0 {
-			t.Fatalf("missing open AccessKit popover elements: %v", byName)
+			mainFatalf("missing open AccessKit popover elements: %v", byName)
 		}
 		role := goString(send(dialogEl, "accessibilityRole"))
 		subrole := goString(send(dialogEl, "accessibilitySubrole"))
@@ -1282,7 +1282,7 @@ func TestGUIAccessKitExplicitListBoxAndOption(t *testing.T) {
 		beta := byName["Beta"]
 		trigEl := byName["Choose"]
 		if emptyEl == 0 || boxEl == 0 || groupEl == 0 || alpha == 0 || beta == 0 || trigEl == 0 {
-			t.Fatalf("missing AccessKit listbox nodes: %v", byName)
+			mainFatalf("missing AccessKit listbox nodes: %v", byName)
 		}
 		if got := goString(send(emptyEl, "accessibilityRole")); got != "AXList" {
 			t.Errorf("empty listbox role = %q, want AXList", got)

@@ -24,6 +24,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			// bit 6 (1 << 6) is permanently reserved as a tombstone for retired inhControlSize.
 			{"inhLayoutDir", inhLayoutDir, 1 << 7},
 			{"inhFallback", inhFallback, 1 << 8},
+			{"inhInteraction", inhInteraction, 1 << 9},
+			{"inhFocusExcluded", inhFocusExcluded, 1 << 10},
 		}
 		var union inheritedDirtyMask
 		for _, e := range entries {
@@ -208,6 +210,77 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			t.Fatalf("SpanRole enum drift: %d %d %d %d %d %d %d",
 				SpanRoleNone, SpanRoleCode, SpanRoleEmphasis, SpanRoleStrong,
 				SpanRoleMark, SpanRoleInsertion, SpanRoleDeletion)
+		}
+	})
+
+	t.Run("nodeFlags, subtreeFlags, and divFlag cross-line bit registry", func(t *testing.T) {
+		t.Parallel()
+		nodeEntries := []struct {
+			name string
+			bit  nodeFlags
+			want nodeFlags
+		}{
+			{"flagMounted", flagMounted, 1 << 0},
+			{"flagOwnPrivate", flagOwnPrivate, 1 << 1},
+			{"flagDead", flagDead, 1 << 2},
+			{"flagPrivate", flagPrivate, 1 << 3},
+			{"flagHidden", flagHidden, 1 << 4},
+			{"flagOwnHidden", flagOwnHidden, 1 << 5},
+			{"flagDisabled", flagDisabled, 1 << 6},
+			{"flagOwnDisabled", flagOwnDisabled, 1 << 7},
+			{"flagOpaque", flagOpaque, 1 << 8},
+			{"flagClips", flagClips, 1 << 9},
+			{"flagHasHover", flagHasHover, 1 << 10},
+			{"flagHasFocus", flagHasFocus, 1 << 11},
+			{"flagHasActive", flagHasActive, 1 << 12},
+			{"flagRedacted", flagRedacted, 1 << 13},
+			{"flagInErrorFallback", flagInErrorFallback, 1 << 14},
+			{"flagFocusable", flagFocusable, 1 << 15},
+			{"flagScrollable", flagScrollable, 1 << 16},
+			{"flagStyleHidden", flagStyleHidden, 1 << 17},
+			{"flagCollapsed", flagCollapsed, 1 << 18},
+			{"flagHasDragging", flagHasDragging, 1 << 19},
+			// bit 20 reserved for M1.4f flagStylePresented.
+			{"flagIgnorePointer", flagIgnorePointer, 1 << 21},
+			{"flagRovingActive", flagRovingActive, 1 << 22},
+			{"flagInteractionScope", flagInteractionScope, 1 << 23},
+			{"flagInheritInteraction", flagInheritInteraction, 1 << 24},
+			{"flagBlockActivation", flagBlockActivation, 1 << 25},
+			{"flagOwnFocusExcluded", flagOwnFocusExcluded, 1 << 26},
+			{"flagFocusExcluded", flagFocusExcluded, 1 << 27},
+		}
+		var nodeUnion nodeFlags
+		for _, e := range nodeEntries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if nodeUnion&e.bit != 0 {
+				t.Fatalf("%s collides with earlier nodeFlags bit", e.name)
+			}
+			nodeUnion |= e.bit
+		}
+		if nodeUnion&(1<<20) != 0 || nodeUnion&(1<<28) != 0 {
+			t.Fatalf("reserved bits 20 or 28 must remain unassigned in nodeUnion %#x", nodeUnion)
+		}
+		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 {
+			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive)
+		}
+		if divFlagInteractionScope != 1<<0 || divFlagInheritInteraction != 1<<1 || divFlagBlockActivation != 1<<2 || divFlagExcludeFocus != 1<<3 {
+			t.Fatalf("divFlag drift: %#x %#x %#x %#x", divFlagInteractionScope, divFlagInheritInteraction, divFlagBlockActivation, divFlagExcludeFocus)
+		}
+	})
+
+	t.Run("style set[1] paintRare bits including sFocusRing", func(t *testing.T) {
+		t.Parallel()
+		if sFocusRing != 1<<41 {
+			t.Fatalf("sFocusRing = %#x, want %#x", sFocusRing, uint64(1<<41))
+		}
+		if sElevation != 1<<47 {
+			t.Fatalf("sElevation = %#x, want %#x", sElevation, uint64(1<<47))
+		}
+		wantPaintRare := sShadow | sRadiusLogical | sFocusRing | sElevation
+		if paintRareBits != wantPaintRare {
+			t.Fatalf("paintRareBits = %#x, want %#x", paintRareBits, wantPaintRare)
 		}
 	})
 

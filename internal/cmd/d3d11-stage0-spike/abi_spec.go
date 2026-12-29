@@ -160,6 +160,8 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IDXGIDevice", method: "GetAdapter", slot: 7, allowed: true, requirement: slotAlways, oracleVerified: true, signature: "HRESULT(this, IDXGIAdapter**)"},
 	{iface: "IDXGISwapChain", method: "GetBuffer", slot: 9, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, UINT, REFIID, void**)"},
 	{iface: "IDXGISwapChain", method: "ResizeBuffers", slot: 13, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, UINT, UINT, UINT, DXGI_FORMAT, UINT)"},
+	{iface: "IDXGISwapChain", method: "GetFrameStatistics", slot: 16, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, DXGI_FRAME_STATISTICS*)"},
+	{iface: "IDXGISwapChain", method: "GetLastPresentCount", slot: 17, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, UINT*)"},
 	{iface: "IDXGISwapChain1", method: "Present1", slot: 22, allowed: true, requirement: slotDeferred, oracleVerified: true, mayInvokeWndProc: true, signature: "HRESULT(this, UINT, UINT, const DXGI_PRESENT_PARAMETERS*)"},
 	{iface: "IDXGISwapChain2", method: "SetMaximumFrameLatency", slot: 31, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HRESULT(this, UINT)"},
 	{iface: "IDXGISwapChain2", method: "GetFrameLatencyWaitableObject", slot: 33, allowed: true, requirement: slotDeferred, oracleVerified: true, signature: "HANDLE(this)"},
@@ -233,7 +235,7 @@ var comABIWhitelist = []comMethodSpec{
 	{iface: "IDCompositionVisual", method: "SetOffsetY", slot: 5, allowed: false, requirement: slotDeferred, oracleVerified: false, hasScalarFloat: true, signature: "HRESULT(this, float) [FORBIDDEN: scalar float]"},
 }
 
-// expectedStructs covers all 22 64-bit Windows SDK structs checked across Go,
+// expectedStructs covers all 23 64-bit Windows SDK structs checked across Go,
 // C11 Oracle, and the embedded oracle snapshot.
 var expectedStructs = []structLayoutExpect{
 	{Name: "LUID", Size: 8, Fields: []structFieldExpect{{"LowPart", 0}, {"HighPart", 4}}},
@@ -290,6 +292,10 @@ var expectedStructs = []structLayoutExpect{
 	{Name: "DXGI_PRESENT_PARAMETERS", Size: 32, Fields: []structFieldExpect{
 		{"DirtyRectsCount", 0}, {"pDirtyRects", 8}, {"pScrollRect", 16}, {"pScrollOffset", 24},
 	}},
+	{Name: "DXGI_FRAME_STATISTICS", Size: 32, Fields: []structFieldExpect{
+		{"PresentCount", 0}, {"PresentRefreshCount", 4}, {"SyncRefreshCount", 8},
+		{"SyncQPCTime", 16}, {"SyncGPUTime", 24},
+	}},
 }
 
 var expectedConstants = map[string]uint64{
@@ -302,6 +308,7 @@ var expectedConstants = map[string]uint64{
 	"DXGI_MWA_NO_ALT_ENTER":                              0x2,
 	"DXGI_PRESENT_TEST":                                  0x1,
 	"DXGI_STATUS_OCCLUDED":                               0x087A0001,
+	"DXGI_ERROR_FRAME_STATISTICS_DISJOINT":               0x887A000B,
 }
 
 func loadEmbeddedABIOracleSnapshot() (*abiOracleSnapshot, error) {

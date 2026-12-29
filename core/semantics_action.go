@@ -212,7 +212,21 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	return semGateProceed
 }
 
+func semanticNodeSupportsAction(t *treeStore, n *RenderNode, op semActionMask) bool {
+	if !semanticActionAllowed(t, n, op) {
+		return false
+	}
+	role := exportSemanticRole(n)
+	if role == RoleNone {
+		role = RoleGroup
+	}
+	return computeNodeSemanticActions(t, n, role)&op != 0
+}
+
 func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) error {
+	if nodeActivationBlocked(target) {
+		return nil
+	}
 	if target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.onActivate != nil {
 		fn := target.cold.semantics.spec.onActivate
 		w.input.withNodeEventCx(t, target, fn)
@@ -252,7 +266,7 @@ func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActi
 func (w *Window) dispatchSemanticAction(targetID NodeID, op semActionMask, value string, epoch uint64) bool {
 	status, err := w.dispatchSemanticActionResult(targetID, op, value, epoch)
 	if err != nil {
-		w.reportWindowError(err)
+		w.reportActionError(err)
 	}
 	return status == semActionOK && err == nil
 }

@@ -619,7 +619,7 @@ func TestGUIClipboardRichFormatsAndLimits(t *testing.T) {
 			Files: wantFiles,
 			Image: badImg,
 		}); err != nil {
-			t.Fatalf("WriteClipboardData multi+pending: %v", err)
+			mainFatalf("WriteClipboardData multi+pending: %v", err)
 		}
 	})
 	badImg.finish(nil)
@@ -647,7 +647,7 @@ func TestGUIClipboardRichFormatsAndLimits(t *testing.T) {
 		if err := gui.WriteClipboardData(platform.ClipboardData{
 			Custom: map[string][]byte{"MY_APP_NODE": []byte("node-1")},
 		}); err != nil {
-			t.Fatalf("WriteClipboardData(MY_APP_NODE): %v", err)
+			mainFatalf("WriteClipboardData(MY_APP_NODE): %v", err)
 		}
 	})
 	if dUpper := readClipboardData(t, platform.ClipboardCustom); !bytes.Equal(dUpper.Custom["MY_APP_NODE"], []byte("node-1")) {

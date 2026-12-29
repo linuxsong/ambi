@@ -265,6 +265,9 @@ func compileDXBCOnce(hlslDir, outDir string) error {
 		if err != nil {
 			return err
 		}
+		if err := validateManifestBindings(key, contract, mod.Bindings); err != nil {
+			return err
+		}
 		if err := validateUnstrippedRDEF(contract, mod.Bindings, unstripped); err != nil {
 			return err
 		}

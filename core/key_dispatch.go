@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -115,26 +116,57 @@ func keyActivatable(t *treeStore, n *RenderNode) bool {
 	return ic.onClick != nil || !isEmptyActionCall(ic.actionCall)
 }
 
+func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible bool) bool {
+	if !nodeEligibleForKeyInput(t, n) || nodeActivationBlocked(n) {
+		return false
+	}
+	return !requireFocusEligible || n.flags&flagFocusExcluded == 0
+}
+
+func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
+	if r.inActiveDispatchRevoked() ||
+		!r.win.actionDispatchReady() ||
+		r.win.hideGen != startHideGen ||
+		r.commitGen != startCommitGen {
+		return false
+	}
+	if r.activeAllowHiddenInactive {
+		return true
+	}
+	return r.win.isVisibleActive() && r.win.deactivateGen == startDeactivateGen
+}
+
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
-	if err := r.activateNodeWithError(t, target); err != nil {
-		r.win.reportWindowError(err)
+	r.activateNodeCore(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, requireFocusEligible bool) {
+	if err := r.activateNodeCoreWithError(t, target, requireFocusEligible); err != nil {
+		r.win.reportActionError(err)
 	}
 }
 
 func (r *inputRouter) activateNodeWithError(t *treeStore, target *RenderNode) error {
-	if t == nil || !nodeEligibleForKeyInput(t, target) || target.cold == nil || target.cold.interact == nil {
+	return r.activateNodeCoreWithError(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode, requireFocusEligible bool) error {
+	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
 		return nil
 	}
 	targetID := target.id
 	onClick := target.cold.interact.onClick
 	call := target.cold.interact.actionCall
+	startHideGen := r.win.hideGen
+	startDeactivateGen := r.win.deactivateGen
+	startCommitGen := r.commitGen
 	if onClick != nil {
 		r.withNodeEventCx(t, target, onClick)
 	}
-	if isEmptyActionCall(call) || r.inActiveDispatchRevoked() {
+	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startDeactivateGen, startCommitGen) {
 		return nil
 	}
-	if !nodeEligibleForKeyInput(t, t.arena.resolve(targetID)) {
+	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
 		return nil
 	}
 	return r.win.dispatchDirect(targetID, call)
@@ -212,19 +244,32 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
 }
 
+func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {
+	if key != KeyEnter && key != KeySpace {
+		return false
+	}
+	if key == KeySpace && isLinkSemanticNode(n) {
+		return false
+	}
+	if key == KeyEnter && isFormToggleSemanticRole(exportSemanticRole(n)) {
+		return false
+	}
+	return true
+}
+
 func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, epoch uint64) bool {
 	if w.focus.pendingSeq != focusSeqBefore || ev.Modifiers != ModifierNone {
 		return false
 	}
-	if ev.Key != KeyEnter && ev.Key != KeySpace {
-		return false
-	}
 	fn := w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !activationKeyMatchesNode(fn, ev.Key) {
 		return false
 	}
-	if ev.Key == KeySpace && isLinkSemanticNode(fn) {
+	if !keyActivatable(t, fn) && fn.flags&flagBlockActivation == 0 {
 		return false
+	}
+	if nodeActivationBlocked(fn) {
+		return true
 	}
 	if ev.Repeat {
 		return true
@@ -234,10 +279,10 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 		return true
 	}
 	fn = w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !keyActivatable(t, fn) || nodeActivationBlocked(fn) {
 		return true
 	}
-	w.input.activateNode(t, fn)
+	w.input.activateNodeCore(t, fn, true)
 	return true
 }
 
@@ -310,10 +355,10 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 		}
 		fromID := w.keyActionOriginID()
 		handled, err := w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
+		if handled && err != nil {
+			w.reportActionError(err)
+		}
 		if handled {
-			if err != nil {
-				w.reportWindowError(err)
-			}
 			return true
 		}
 		if r.dispatchRevoked() {
@@ -698,4 +743,80 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 		return true, err
 	}
 	return false, ErrNoHandler{Action: meta.name}
+}
+
+func (w *Window) reportActionError(err error) {
+	if w == nil || err == nil {
+		return
+	}
+	if !w.closed {
+		w.reportWindowError(err)
+		return
+	}
+	if w.app != nil {
+		w.app.recordAppError(err)
+	}
+}
+
+// Dispatch invokes call directly starting from cx's live bound node (falling
+// back to the window's active key-action origin when cx has no live eligible
+// node) up through ancestors and then the App handler, without modal truncation
+// (D033). Dispatch returns any error synchronously to the caller and does not
+// report it to App.OnError or Headless.Errors() (D4666).
+func (cx *Cx) Dispatch(call ActionCall) error {
+	if cx == nil {
+		return errInvalidActionCall
+	}
+	app := cx.app
+	var pipe *framePipeline
+	if cx.win != nil {
+		if app == nil {
+			app = cx.win.app
+		}
+		pipe = cx.win.pipeline
+	}
+	checkWindowStateWriteAllowed(app, pipe, "Cx.Dispatch")
+	if _, ok := validActionCallMeta(call); !ok {
+		return errInvalidActionCall
+	}
+	w := cx.win
+	if w == nil || w.closed || !w.actionDispatchReady() || w.input.inActiveDispatchRevoked() {
+		return context.Canceled
+	}
+	originID := cx.nodeID
+	if !originID.Valid() || !nodeEligibleForActionHandler(w.pipeline.tree.arena.resolve(originID)) {
+		originID = w.keyActionOriginID()
+	}
+	return w.dispatchDirect(originID, call)
+}
+
+// Activate programmatically activates the live node bound to r in cx's window
+// (aligned with (*Ref).Focus and D4475 #2). It enforces UI-thread and writable
+// lifecycle phase guards via checkWindowStateWriteAllowed and is a safe no-op
+// when r or cx is nil, the window is nil/closed/hidden/inactive/dead/revoked,
+// r is unbound or bound only to another window, or the resolved node is dead,
+// focus-excluded, or activation-blocked.
+func (r *Ref) Activate(cx *Cx) {
+	if r == nil || cx == nil {
+		return
+	}
+	w := cx.win
+	app := cx.app
+	var pipe *framePipeline
+	if w != nil {
+		if app == nil {
+			app = w.app
+		}
+		pipe = w.pipeline
+	}
+	checkWindowStateWriteAllowed(app, pipe, "Ref.Activate")
+	if w == nil || !w.isVisibleActive() || !w.actionDispatchReady() || w.input.inActiveDispatchRevoked() {
+		return
+	}
+	t := w.pipeline.tree
+	targetID := t.refs[r]
+	if !targetID.Valid() {
+		return
+	}
+	w.input.activateNodeCore(t, t.arena.resolve(targetID), true)
 }

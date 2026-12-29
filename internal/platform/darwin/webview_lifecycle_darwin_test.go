@@ -94,7 +94,7 @@ func TestWebViewDestroyDetachesDelegateBeforeCancelRequests(t *testing.T) {
 		// Queue an in-flight snapshot completion (dialogOpen forces async Post without WebKit).
 		h.refreshSnapshot()
 		if len(a.queue) != 1 {
-			t.Fatalf("queued snapshot callbacks = %d, want 1", len(a.queue))
+			mainFatalf("queued snapshot callbacks = %d, want 1", len(a.queue))
 		}
 		snapDone = a.queue[0]
 		a.queue = nil
@@ -103,24 +103,24 @@ func TestWebViewDestroyDetachesDelegateBeforeCancelRequests(t *testing.T) {
 		h.view = 0
 
 		if err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
-			t.Fatalf("HostCommand(Close) = %v", err)
+			mainFatalf("HostCommand(Close) = %v", err)
 		}
 
 		if callbackCalls != 1 {
-			t.Fatalf("cancelRequests invoked completion %d times, want 1", callbackCalls)
+			mainFatalf("cancelRequests invoked completion %d times, want 1", callbackCalls)
 		}
 		if !delegateWasZero || !routeWasRemoved || !hostWasRemoved || !serialAdvanced {
-			t.Fatalf("destroy ordering invariant failed: delegateZero=%v routeRemoved=%v hostRemoved=%v serialAdvanced=%v",
+			mainFatalf("destroy ordering invariant failed: delegateZero=%v routeRemoved=%v hostRemoved=%v serialAdvanced=%v",
 				delegateWasZero, routeWasRemoved, hostWasRemoved, serialAdvanced)
 		}
 		if !errors.Is(reentrantCloseErr, platform.ErrUnsupported) {
-			t.Fatalf("reentrant Close err = %v, want ErrUnsupported", reentrantCloseErr)
+			mainFatalf("reentrant Close err = %v, want ErrUnsupported", reentrantCloseErr)
 		}
 		if len(rec.events) != 0 || h.ready {
-			t.Fatalf("in-flight snapshot escaped during destroy: events=%+v ready=%v", rec.events, h.ready)
+			mainFatalf("in-flight snapshot escaped during destroy: events=%+v ready=%v", rec.events, h.ready)
 		}
 		if len(h.requests) != 0 {
-			t.Fatalf("pending requests left after destroy: %d", len(h.requests))
+			mainFatalf("pending requests left after destroy: %d", len(h.requests))
 		}
 	})
 }
@@ -147,17 +147,17 @@ func TestWebViewEmptyRegionSnapshotPostsAsynchronously(t *testing.T) {
 		h.refreshSnapshot()
 
 		if len(rec.events) != 0 {
-			t.Fatalf("empty-region snapshot delivered HostEvent synchronously: %+v", rec.events)
+			mainFatalf("empty-region snapshot delivered HostEvent synchronously: %+v", rec.events)
 		}
 		if h.ready {
-			t.Fatal("empty-region snapshot marked host ready synchronously")
+			mainFail("empty-region snapshot marked host ready synchronously")
 		}
 		if len(a.queue) != 1 {
-			t.Fatalf("queued async completions = %d, want 1", len(a.queue))
+			mainFatalf("queued async completions = %d, want 1", len(a.queue))
 		}
 		a.queue[0]()
 		if !h.ready || len(rec.events) != 1 || rec.events[0].Kind != platform.WebViewEventSnapshot {
-			t.Fatalf("after async completion: ready=%v events=%+v", h.ready, rec.events)
+			mainFatalf("after async completion: ready=%v events=%+v", h.ready, rec.events)
 		}
 	})
 }
@@ -188,7 +188,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 
 				err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdBack})
 				if !errors.Is(err, errWebHostClosed) {
-					t.Fatalf("HostCommand(%s) = %v, want errWebHostClosed", tc.name, err)
+					mainFatalf("HostCommand(%s) = %v, want errWebHostClosed", tc.name, err)
 				}
 			})
 		})
@@ -201,12 +201,12 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		w.webHosts["web"] = &webHost{w: w, view: 1}
 		w.closed = true
 		if finish := w.BeginHostFrame(nil); finish != nil {
-			t.Fatal("BeginHostFrame returned non-nil finish closure on closed window")
+			mainFail("BeginHostFrame returned non-nil finish closure on closed window")
 		}
 		w.closed = false
 		a.shuttingDown = true
 		if finish := w.BeginHostFrame(nil); finish != nil {
-			t.Fatal("BeginHostFrame returned non-nil finish closure while app shutting down")
+			mainFail("BeginHostFrame returned non-nil finish closure while app shutting down")
 		}
 
 		// Capture finish closure while live (with a zero-view host so BeginHostFrame touches no ObjC),
@@ -241,7 +241,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		w2.webHosts["snap"] = hSnap
 		finish := w2.BeginHostFrame([]platform.HostSpec{liveSpec, snapSpec})
 		if finish == nil {
-			t.Fatal("BeginHostFrame returned nil on live window with hosts")
+			mainFail("BeginHostFrame returned nil on live window with hosts")
 		}
 		hLive.view = 1
 		hSnap.view = 1
@@ -249,7 +249,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		finish(true)
 		finish(false)
 		if len(a2.queue) != 0 || hLive.snapshot.Pixels == nil || hSnap.composited {
-			t.Fatalf("BeginHostFrame finish ran after window close: queued=%d livePixels=%v snapComposited=%v",
+			mainFatalf("BeginHostFrame finish ran after window close: queued=%d livePixels=%v snapComposited=%v",
 				len(a2.queue), hLive.snapshot.Pixels != nil, hSnap.composited)
 		}
 
@@ -258,7 +258,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		wSync := &window{app: aSync, ready: true, webHosts: map[string]*webHost{"keep": {}}}
 		wSync.SyncHosts(nil)
 		if _, ok := wSync.webHosts["keep"]; !ok {
-			t.Fatal("SyncHosts mutated webHosts while app was shutting down")
+			mainFail("SyncHosts mutated webHosts while app was shutting down")
 		}
 
 		aCap := &app{shuttingDown: true}
@@ -277,7 +277,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 			}
 		})
 		if capCalls != 1 || len(aCap.queue) != 0 {
-			t.Fatalf("CaptureHost did not short-circuit on inactive app: calls=%d queued=%d", capCalls, len(aCap.queue))
+			mainFatalf("CaptureHost did not short-circuit on inactive app: calls=%d queued=%d", capCalls, len(aCap.queue))
 		}
 
 		// 3. ClearWebsiteData settles asynchronously while the loop is running and
@@ -286,12 +286,12 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		var asyncErrs []error
 		aRunShut.ClearWebsiteData(func(err error) { asyncErrs = append(asyncErrs, err) })
 		if len(asyncErrs) != 0 || len(aRunShut.queue) != 1 {
-			t.Fatalf("ClearWebsiteData while running+shuttingDown ran synchronously: errs=%v queued=%d", asyncErrs, len(aRunShut.queue))
+			mainFatalf("ClearWebsiteData while running+shuttingDown ran synchronously: errs=%v queued=%d", asyncErrs, len(aRunShut.queue))
 		}
 		aRunShut.queue[0]()
 		aRunShut.shutdown()
 		if len(asyncErrs) != 1 || !errors.Is(asyncErrs[0], errWebHostClosed) || len(aRunShut.webDataClears) != 0 {
-			t.Fatalf("ClearWebsiteData async shutdown settlement: errs=%v remaining=%d", asyncErrs, len(aRunShut.webDataClears))
+			mainFatalf("ClearWebsiteData async shutdown settlement: errs=%v remaining=%d", asyncErrs, len(aRunShut.webDataClears))
 		}
 
 		// If shutdown clears the queue before the posted closure drains,
@@ -300,11 +300,11 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		var dropErrs []error
 		aRunDrop.ClearWebsiteData(func(err error) { dropErrs = append(dropErrs, err) })
 		if len(dropErrs) != 0 || len(aRunDrop.queue) != 1 {
-			t.Fatalf("ClearWebsiteData while running+shuttingDown did not enqueue: errs=%v queued=%d", dropErrs, len(aRunDrop.queue))
+			mainFatalf("ClearWebsiteData while running+shuttingDown did not enqueue: errs=%v queued=%d", dropErrs, len(aRunDrop.queue))
 		}
 		aRunDrop.shutdown()
 		if len(dropErrs) != 1 || !errors.Is(dropErrs[0], errWebHostClosed) || len(aRunDrop.webDataClears) != 0 {
-			t.Fatalf("ClearWebsiteData fallback after queue drop: errs=%v remaining=%d", dropErrs, len(aRunDrop.webDataClears))
+			mainFatalf("ClearWebsiteData fallback after queue drop: errs=%v remaining=%d", dropErrs, len(aRunDrop.webDataClears))
 		}
 
 		// Once the loop is no longer running or is marked dead, settle synchronously so done is never lost.
@@ -312,13 +312,13 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		var errCalls []error
 		a3.ClearWebsiteData(func(err error) { errCalls = append(errCalls, err) })
 		if len(errCalls) != 1 || !errors.Is(errCalls[0], errWebHostClosed) || len(a3.queue) != 0 {
-			t.Fatalf("ClearWebsiteData while stopped+shuttingDown: calls=%v queued=%d", errCalls, len(a3.queue))
+			mainFatalf("ClearWebsiteData while stopped+shuttingDown: calls=%v queued=%d", errCalls, len(a3.queue))
 		}
 		a3.shuttingDown = false
 		a3.dead.Store(true)
 		a3.ClearWebsiteData(func(err error) { errCalls = append(errCalls, err) })
 		if len(errCalls) != 2 || !errors.Is(errCalls[1], errWebHostClosed) || len(a3.queue) != 0 {
-			t.Fatalf("ClearWebsiteData while dead: calls=%v queued=%d", errCalls, len(a3.queue))
+			mainFatalf("ClearWebsiteData while dead: calls=%v queued=%d", errCalls, len(a3.queue))
 		}
 
 		// In-flight ClearWebsiteData settled by shutdown must not fire a second time when WebKit finishes late.
@@ -328,7 +328,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		aInFlight.shutdown()
 		aInFlight.finishClearWebsiteData(reqInFlight)
 		if len(inFlightErrs) != 1 || !errors.Is(inFlightErrs[0], errWebHostClosed) || len(aInFlight.webDataClears) != 0 {
-			t.Fatalf("in-flight ClearWebsiteData across shutdown: errs=%v remaining=%d", inFlightErrs, len(aInFlight.webDataClears))
+			mainFatalf("in-flight ClearWebsiteData across shutdown: errs=%v remaining=%d", inFlightErrs, len(aInFlight.webDataClears))
 		}
 
 		a4 := &app{}
@@ -343,7 +343,7 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 		a4.finishClearWebsiteData(reqLive)
 		a4.cancelAllWebDataClears()
 		if called != 1 || depthInside != 1 || a4.callbackDepth != 0 || len(a4.webDataClears) != 0 {
-			t.Fatalf("ClearWebsiteData callback tracking: called=%d depthInside=%d depthAfter=%d remaining=%d",
+			mainFatalf("ClearWebsiteData callback tracking: called=%d depthInside=%d depthAfter=%d remaining=%d",
 				called, depthInside, a4.callbackDepth, len(a4.webDataClears))
 		}
 
@@ -354,10 +354,10 @@ func TestWebViewLivenessAndShutdownBarriers(t *testing.T) {
 			blockDepth = a4.callbackDepth
 		})
 		if !invokeForeignBlock(uintptr(b), 0, 0) {
-			t.Fatal("invokeForeignBlock returned false for live newBlock")
+			mainFail("invokeForeignBlock returned false for live newBlock")
 		}
 		if blockDepth != 1 || a4.callbackDepth != 0 || len(h4.blocks) != 0 {
-			t.Fatalf("newBlock callback tracking: depthInside=%d depthAfter=%d remainingBlocks=%d",
+			mainFatalf("newBlock callback tracking: depthInside=%d depthAfter=%d remainingBlocks=%d",
 				blockDepth, a4.callbackDepth, len(h4.blocks))
 		}
 	})
@@ -370,10 +370,10 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 	onAnyMain(t, func() {
 		// Nil block must be rejected cleanly.
 		if foreignBlockInvoke(0) != 0 {
-			t.Fatal("foreignBlockInvoke(0) != 0")
+			mainFail("foreignBlockInvoke(0) != 0")
 		}
 		if invokeForeignBlock(0) || invokeForeignBlock(0, 1) {
-			t.Fatal("invokeForeignBlock(0) returned true")
+			mainFail("invokeForeignBlock(0) returned true")
 		}
 		webDecision(0, true)
 		webCallHandler(webRequestAlert, 0, true, "", nil)
@@ -392,10 +392,10 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 		defer pin.Unpin()
 		ptr := uintptr(unsafe.Pointer(&zeroInvoke))
 		if foreignBlockInvoke(ptr) != 0 {
-			t.Fatal("foreignBlockInvoke returned non-zero for nil invoke pointer")
+			mainFail("foreignBlockInvoke returned non-zero for nil invoke pointer")
 		}
 		if invokeForeignBlock(ptr) || invokeForeignBlock(ptr, 7) {
-			t.Fatal("invokeForeignBlock called nil invoke pointer")
+			mainFail("invokeForeignBlock called nil invoke pointer")
 		}
 		webDecision(objc.Block(ptr), true)
 		webCallHandler(webRequestAlert, objc.Block(ptr), true, "", nil)
@@ -406,19 +406,19 @@ func TestInvokeForeignBlockNilAndZeroInvokeSafety(t *testing.T) {
 		b0 := objc.NewBlock(func(objc.Block) { voidCalls++ })
 		defer b0.Release()
 		if !invokeForeignBlock(uintptr(b0)) || voidCalls != 1 {
-			t.Fatalf("0-arg invokeForeignBlock failed: calls=%d", voidCalls)
+			mainFatalf("0-arg invokeForeignBlock failed: calls=%d", voidCalls)
 		}
 
 		var gotArgs []uintptr
 		b1 := objc.NewBlock(func(_ objc.Block, arg uintptr) { gotArgs = append(gotArgs, arg) })
 		defer b1.Release()
 		if !invokeForeignBlock(uintptr(b1), 0x1234) {
-			t.Fatal("1-arg invokeForeignBlock returned false")
+			mainFail("1-arg invokeForeignBlock returned false")
 		}
 		webDecision(b1, true)
 		webDecision(b1, false)
 		if len(gotArgs) != 3 || gotArgs[0] != 0x1234 || gotArgs[1] != 1 || gotArgs[2] != 0 {
-			t.Fatalf("1-arg invocations = %v, want [0x1234 1 0]", gotArgs)
+			mainFatalf("1-arg invocations = %v, want [0x1234 1 0]", gotArgs)
 		}
 	})
 }
@@ -454,7 +454,7 @@ func TestWebViewDestroyRestoresFirstResponderAfterHostDetached(t *testing.T) {
 	onAnyMain(t, func() {
 		cls, err := loadTestResponderViewClass()
 		if err != nil {
-			t.Fatalf("register test responder view: %v", err)
+			mainFatalf("register test responder view: %v", err)
 		}
 		var nsWin, contentView, container, hostView, childView objc.ID
 		withPool(func() {
@@ -483,7 +483,7 @@ func TestWebViewDestroyRestoresFirstResponderAfterHostDetached(t *testing.T) {
 		})
 
 		if got := send(nsWin, "firstResponder"); got != childView {
-			t.Fatalf("initial firstResponder = %#x, want childView %#x", got, childView)
+			mainFatalf("initial firstResponder = %#x, want childView %#x", got, childView)
 		}
 
 		a := &app{}
@@ -504,13 +504,13 @@ func TestWebViewDestroyRestoresFirstResponderAfterHostDetached(t *testing.T) {
 		w.observedWebFocus = h
 
 		if err := w.HostCommand("web", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
-			t.Fatalf("HostCommand(Close) = %v", err)
+			mainFatalf("HostCommand(Close) = %v", err)
 		}
 		if got := send(nsWin, "firstResponder"); got != contentView {
-			t.Fatalf("firstResponder after Close = %#x, want window contentView %#x", got, contentView)
+			mainFatalf("firstResponder after Close = %#x, want window contentView %#x", got, contentView)
 		}
 		if w.observedWebFocus != nil {
-			t.Fatalf("observedWebFocus still points to destroyed host: %p", w.observedWebFocus)
+			mainFatalf("observedWebFocus still points to destroyed host: %p", w.observedWebFocus)
 		}
 	})
 }

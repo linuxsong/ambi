@@ -1,0 +1,660 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package atspi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+func TestCacheRouterContractAndPreEmbedReadiness(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regConn := dialPrivateBus(t, addr)
+	clientConn := dialPrivateBus(t, addr)
+
+	var preEmbedItems []cacheItem
+	var preEmbedVer uint32
+	var preEmbedErr error
+	regSrv := &fakeSocketRegistry{}
+	regSrv.onEmbed = func(plug objectRef) (objectRef, *dbus.Error) {
+		// Query /org/a11y/atspi/cache synchronously INSIDE Socket.Embed to prove
+		// Cache v2 is already mounted before Embed finishes.
+		var verVar dbus.Variant
+		if err := regConn.Object(plug.Name, cachePath).Call(propsIface+".Get", 0, cacheIface, "version").Store(&verVar); err != nil {
+			preEmbedErr = err
+		} else {
+			preEmbedVer, _ = verVar.Value().(uint32)
+		}
+		if err := regConn.Object(plug.Name, cachePath).Call(cacheIface+".GetItems", 0).Store(&preEmbedItems); err != nil && preEmbedErr == nil {
+			preEmbedErr = err
+		}
+		return objectRef{Name: "org.a11y.atspi.Registry", Path: appRootPath}, nil
+	}
+	if err := regConn.Export(regSrv, appRootPath, socketIface); err != nil {
+		t.Fatal(err)
+	}
+	regOwner := regConn.Names()[0]
+
+	sigCh := make(chan *dbus.Signal, 64)
+	clientConn.Signal(sigCh)
+	defer clientConn.RemoveSignal(sigCh)
+	if err := clientConn.AddMatchSignal(dbus.WithMatchInterface(cacheIface)); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientConn.AddMatchSignal(dbus.WithMatchInterface(eventObjectIface)); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientConn.AddMatchSignal(dbus.WithMatchInterface(eventWindowIface)); err != nil {
+		t.Fatal(err)
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+	})
+	posted := make(chan func(), 64)
+	post := func(fn func()) { posted <- fn }
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+
+	w := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w.Close()
+	w.SetFocused(true)
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "CacheWin", W: 200, H: 100, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "btn", Role: "button", Label: "Go", X: 5, Y: 5, W: 40, H: 20, Checked: -1, Actions: []string{"press", "focus"}},
+		},
+	})
+
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1,
+	})
+	waitUntil(t, "Cache Ready emitted", func() bool {
+		drainPosted()
+		for {
+			select {
+			case s := <-sigCh:
+				if s.Path == cachePath && s.Name == cacheIface+".Ready" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	})
+	if preEmbedErr != nil {
+		t.Fatalf("Cache query inside Embed failed: %v", preEmbedErr)
+	}
+	if preEmbedVer != 2 {
+		t.Fatalf("pre-Embed Cache.version = %d, want 2", preEmbedVer)
+	}
+	if len(preEmbedItems) != 1 || preEmbedItems[0].Node.Path != appRootPath || preEmbedItems[0].Parent != nullRef || preEmbedItems[0].Index != -1 || preEmbedItems[0].Role != uint32(RoleApplication) {
+		t.Fatalf("pre-Embed GetItems = %+v, want single Application item", preEmbedItems)
+	}
+
+	regSrv.mu.Lock()
+	appBus := regSrv.embeds[0].Name
+	regSrv.mu.Unlock()
+	cacheObj := clientConn.Object(appBus, cachePath)
+
+	// Properties.GetAll, Introspect, empty-interface dispatch, read-only Set, invalid args/method/interface.
+	var allProps map[string]dbus.Variant
+	if err := cacheObj.Call(propsIface+".GetAll", 0, cacheIface).Store(&allProps); err != nil {
+		t.Fatalf("Cache GetAll err = %v", err)
+	}
+	if v, ok := allProps["version"].Value().(uint32); !ok || v != 2 {
+		t.Fatalf("Cache GetAll version = %#v, want uint32(2)", allProps["version"].Value())
+	}
+	var xmlDoc string
+	if err := cacheObj.Call(introspectIface+".Introspect", 0).Store(&xmlDoc); err != nil || !strings.Contains(xmlDoc, `name="org.a11y.atspi.Cache"`) {
+		t.Fatalf("Cache Introspect err=%v xml=%q", err, xmlDoc)
+	}
+	var emptyIfaceItems []cacheItem
+	if err := cacheObj.Call("GetItems", 0).Store(&emptyIfaceItems); err != nil || len(emptyIfaceItems) != 1 {
+		t.Fatalf("empty-interface GetItems = (%+v, %v)", emptyIfaceItems, err)
+	}
+	if got := dbusErrName(cacheObj.Call(propsIface+".Set", 0, cacheIface, "version", dbus.MakeVariant(uint32(3))).Err); got != errPropertyReadOnly {
+		t.Fatalf("Cache.version Set err = %s, want PropertyReadOnly", got)
+	}
+	if got := dbusErrName(cacheObj.Call(propsIface+".Get", 0, cacheIface, "NoSuchProp").Err); got != errUnknownProperty {
+		t.Fatalf("Cache unknown prop err = %s, want UnknownProperty", got)
+	}
+	if got := dbusErrName(cacheObj.Call(cacheIface+".GetItems", 0, "bad").Err); got != errInvalidArgs {
+		t.Fatalf("Cache.GetItems bad args err = %s, want InvalidArgs", got)
+	}
+	if got := dbusErrName(cacheObj.Call(cacheIface+".NoSuchMethod", 0).Err); got != errUnknownMethod {
+		t.Fatalf("Cache unknown method err = %s, want UnknownMethod", got)
+	}
+	if got := dbusErrName(cacheObj.Call(accessibleIface+".GetRole", 0).Err); got != errUnknownInterface {
+		t.Fatalf("Cache Accessible interface err = %s, want UnknownInterface", got)
+	}
+	if got := dbusErrName(clientConn.Object(appBus, dbus.ObjectPath("/org/a11y/atspi/accessible/e999/1")).Call(accessibleIface+".GetRole", 0).Err); got != errUnknownObject {
+		t.Fatalf("missing node err = %s, want UnknownObject", got)
+	}
+
+	// Publish the window and verify Cache.GetItems returns parent-before-child order.
+	waitUntil(t, "w active", func() bool {
+		drainPosted()
+		active, _, _ := mgr.windowTarget(w.winID)
+		return active && w.Publishes()
+	})
+	w.Update()
+
+	var items []cacheItem
+	waitUntil(t, "GetItems has 3 entries", func() bool {
+		if err := cacheObj.Call(cacheIface+".GetItems", 0).Store(&items); err != nil {
+			return false
+		}
+		return len(items) == 3
+	})
+	if items[0].Role != uint32(RoleApplication) || items[0].ChildCount != 1 {
+		t.Fatalf("items[0] = %+v", items[0])
+	}
+	if items[1].Role != uint32(RoleFrame) || items[1].Name != "CacheWin" || items[1].Parent.Path != appRootPath || items[1].Index != 0 || items[1].ChildCount != 1 {
+		t.Fatalf("items[1] = %+v", items[1])
+	}
+	if items[2].Role != uint32(RoleButton) || items[2].Name != "Go" || items[2].Parent.Path != items[1].Node.Path || items[2].Index != 0 || !slices.Contains(items[2].Interfaces, actionIface) {
+		t.Fatalf("items[2] = %+v", items[2])
+	}
+
+	// Update existing node name: must emit PropertyChange, NEVER Cache.AddAccessible.
+	waitUntil(t, "initial AddAccessible drained", func() bool {
+		for {
+			select {
+			case s := <-sigCh:
+				if s.Name == eventWindowIface+".Activate" {
+					return true
+				}
+			default:
+				return false
+			}
+		}
+	})
+	drainAll := func() []*dbus.Signal {
+		var got []*dbus.Signal
+		for {
+			select {
+			case s := <-sigCh:
+				got = append(got, s)
+			default:
+				return got
+			}
+		}
+	}
+	drainAll()
+
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "CacheWin", W: 200, H: 100, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "btn", Role: "button", Label: "Renamed", X: 5, Y: 5, W: 40, H: 20, Checked: -1, Actions: []string{"press", "focus"}},
+		},
+	})
+	w.Update()
+
+	var sawRename bool
+	waitUntil(t, "PropertyChange accessible-name", func() bool {
+		for _, s := range drainAll() {
+			if s.Name == cacheIface+".AddAccessible" {
+				t.Fatalf("existing node rename erroneously emitted Cache.AddAccessible: %+v", s)
+			}
+			if s.Name == eventObjectIface+".PropertyChange" && len(s.Body) >= 4 && s.Body[0] == "accessible-name" {
+				if v, ok := s.Body[3].(dbus.Variant); ok && v.Value() == "Renamed" {
+					sawRename = true
+				}
+			}
+		}
+		return sawRename
+	})
+}
+
+func TestEventDiffOrderingAndNoMisusedAdd(t *testing.T) {
+	const busName = ":1.42"
+	newWS := func(epoch uint64, active bool, root *pubNode, nodes ...*pubNode) *winSnapshot {
+		m := map[uint64]*pubNode{root.id: root}
+		ids := []uint64{root.id}
+		for _, n := range nodes {
+			m[n.id] = n
+			ids = append(ids, n.id)
+		}
+		slices.Sort(ids)
+		return &winSnapshot{winID: 1, winEpoch: epoch, rootID: root.id, windowActive: active, nodes: m, sortedIDs: ids}
+	}
+	newSnap := func(ws *winSnapshot) *busSnapshot {
+		return &busSnapshot{connGen: 1, windows: map[uint64]*winSnapshot{ws.winEpoch: ws}, rootEpochs: []uint64{ws.winEpoch}, sortedEpochs: []uint64{ws.winEpoch}}
+	}
+
+	// Build initial state: window inactive, list with item1 selected, tf1 unfocused, oldLeaf present.
+	win1 := &pubNode{id: 1, children: []uint64{2, 3, 4, 5}, role: RoleFrame, name: "W", states: StateBitmask(StateVisible, StateEnabled)}
+	list1 := &pubNode{id: 2, parentID: 1, indexInParent: 0, children: []uint64{10, 11}, role: RoleListBox, ifaces: ifaceAccessible | ifaceComponent | ifaceSelection, activeDescendantID: 10, selection: &pubSelection{selectedChildIndices: []int32{0}}}
+	i10a := &pubNode{id: 10, parentID: 2, indexInParent: 0, role: RoleListItem, name: "A"}
+	i11a := &pubNode{id: 11, parentID: 2, indexInParent: 1, role: RoleListItem, name: "B"}
+	tf1a := &pubNode{
+		id: 3, parentID: 1, indexInParent: 1, role: RoleEntry, name: "T1", description: "d1",
+		ifaces: ifaceAccessible | ifaceComponent | ifaceText,
+		states: StateBitmask(StateVisible, StateEnabled, StateFocused),
+		text:   &pubText{text: "hello", runeCount: 5, hasSelection: true, anchorRune: 0, caretRune: 5},
+	}
+	tf2a := &pubNode{
+		id: 4, parentID: 1, indexInParent: 2, role: RoleEntry, name: "T2",
+		ifaces: ifaceAccessible | ifaceComponent | ifaceText,
+		states: StateBitmask(StateVisible, StateEnabled),
+		text:   &pubText{text: "hi 你🌱z", runeCount: 6, hasSelection: false},
+	}
+	oldLeaf := &pubNode{id: 5, parentID: 1, indexInParent: 3, role: RoleLabel, name: "Bye"}
+	prev := newSnap(newWS(7, false, win1, list1, i10a, i11a, tf1a, tf2a, oldLeaf))
+
+	// Transition: window activates, oldLeaf removed, newLeaf added, list changes activeDescendant & selection
+	// (same index 0, different child ID 11!), focus moves tf1 -> tf2 with text edit + caret + selection.
+	win2 := &pubNode{id: 1, children: []uint64{2, 3, 4, 6}, role: RoleFrame, name: "W", states: StateBitmask(StateVisible, StateEnabled, StateActive)}
+	list2 := &pubNode{id: 2, parentID: 1, indexInParent: 0, children: []uint64{11, 10}, role: RoleListBox, ifaces: ifaceAccessible | ifaceComponent | ifaceSelection, activeDescendantID: 11, selection: &pubSelection{selectedChildIndices: []int32{0}}}
+	i10b := &pubNode{id: 10, parentID: 2, indexInParent: 1, role: RoleListItem, name: "A"}
+	i11b := &pubNode{id: 11, parentID: 2, indexInParent: 0, role: RoleListItem, name: "B"}
+	tf1b := &pubNode{
+		id: 3, parentID: 1, indexInParent: 1, role: RoleEntry, name: "T1-new", description: "d2",
+		ifaces: ifaceAccessible | ifaceComponent | ifaceText,
+		states: StateBitmask(StateVisible, StateEnabled),
+		text:   &pubText{text: "hello", runeCount: 5, hasSelection: false},
+	}
+	tf2b := &pubNode{
+		id: 4, parentID: 1, indexInParent: 2, role: RoleEntry, name: "T2",
+		ifaces: ifaceAccessible | ifaceComponent | ifaceText,
+		states: StateBitmask(StateVisible, StateEnabled, StateFocused),
+		text:   &pubText{text: "hi 你z!", runeCount: 6, hasSelection: true, anchorRune: 3, caretRune: 6},
+	}
+	newLeaf := &pubNode{id: 6, parentID: 1, indexInParent: 3, role: RoleLabel, name: "New", states: StateBitmask(StateVisible, StateFocused)}
+	cur := newSnap(newWS(7, true, win2, list2, i11b, i10b, tf1b, tf2b, newLeaf))
+
+	sigs := diffBusSnapshots(busName, prev, cur)
+	var addIDs, removeIDs []dbus.ObjectPath
+	indexOf := func(pred func(busSignal) bool) int {
+		for i, s := range sigs {
+			if pred(s) {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, s := range sigs {
+		switch s.kind {
+		case sigCacheAdd:
+			addIDs = append(addIDs, s.cacheItem.Node.Path)
+		case sigCacheRemove:
+			removeIDs = append(removeIDs, s.cacheRef.Path)
+		}
+	}
+	wantAdd := []dbus.ObjectPath{formatNodePath(7, 6)}
+	wantRem := []dbus.ObjectPath{formatNodePath(7, 5)}
+	if !reflect.DeepEqual(addIDs, wantAdd) || !reflect.DeepEqual(removeIDs, wantRem) {
+		t.Fatalf("add=%v rem=%v, want add=%v rem=%v", addIDs, removeIDs, wantAdd, wantRem)
+	}
+
+	idxRem := indexOf(func(s busSignal) bool { return s.kind == sigCacheRemove })
+	idxAdd := indexOf(func(s busSignal) bool { return s.kind == sigCacheAdd })
+	idxAct := indexOf(func(s busSignal) bool { return s.iface == eventWindowIface && s.member == "Activate" })
+	idxProp := indexOf(func(s busSignal) bool { return s.member == "PropertyChange" && s.detail == "accessible-name" })
+	idxBlur := indexOf(func(s busSignal) bool {
+		return s.member == "StateChanged" && s.detail == "focused" && s.detail1 == 0 && s.path == formatNodePath(7, 3)
+	})
+	idxFocus := indexOf(func(s busSignal) bool {
+		return s.member == "StateChanged" && s.detail == "focused" && s.detail1 == 1 && s.path == formatNodePath(7, 4)
+	})
+	idxAD := indexOf(func(s busSignal) bool { return s.member == "ActiveDescendantChanged" })
+	idxSel := indexOf(func(s busSignal) bool { return s.member == "SelectionChanged" })
+	idxTextDel := indexOf(func(s busSignal) bool { return s.member == "TextChanged" && s.detail == "delete" })
+	idxTextIns := indexOf(func(s busSignal) bool { return s.member == "TextChanged" && s.detail == "insert" })
+	idxCaret := indexOf(func(s busSignal) bool { return s.member == "TextCaretMoved" && s.path == formatNodePath(7, 4) })
+	idxTextSel := indexOf(func(s busSignal) bool { return s.member == "TextSelectionChanged" && s.path == formatNodePath(7, 4) })
+
+	order := []struct {
+		name string
+		idx  int
+	}{
+		{"remove", idxRem}, {"add", idxAdd}, {"activate", idxAct},
+		{"prop", idxProp}, {"blur", idxBlur}, {"focus", idxFocus},
+		{"activeDescendant", idxAD}, {"selection", idxSel},
+		{"textDel", idxTextDel}, {"textIns", idxTextIns},
+		{"caret", idxCaret}, {"textSel", idxTextSel},
+	}
+	for i, item := range order {
+		if item.idx < 0 {
+			t.Fatalf("missing signal %s in diff: %+v", item.name, sigs)
+		}
+		if i > 0 && item.idx <= order[i-1].idx {
+			t.Fatalf("event order violated: %s (%d) did not follow %s (%d)", item.name, item.idx, order[i-1].name, order[i-1].idx)
+		}
+	}
+	if sigs[idxTextDel].detail1 != 4 || sigs[idxTextDel].detail2 != 2 || sigs[idxTextDel].anyData.Value() != "🌱z" {
+		t.Fatalf("TextChanged delete = %+v, want (4, 2, '🌱z')", sigs[idxTextDel])
+	}
+	if sigs[idxTextIns].detail1 != 4 || sigs[idxTextIns].detail2 != 2 || sigs[idxTextIns].anyData.Value() != "z!" {
+		t.Fatalf("TextChanged insert = %+v, want (4, 2, 'z!')", sigs[idxTextIns])
+	}
+	// Verify shared UTF-8 suffix pruning removes only the single emoji rune.
+	pRunes, delRunes, delStr, insRunes, insStr := diffUTF8ByRune("hi 你🌱z", "hi 你z")
+	if pRunes != 4 || delRunes != 1 || delStr != "🌱" || insRunes != 0 || insStr != "" {
+		t.Fatalf("diffUTF8ByRune suffix prune = (%d, %d, %q, %d, %q)", pRunes, delRunes, delStr, insRunes, insStr)
+	}
+}
+
+func TestEventDiffReparentSiblingShiftAndPasswordMask(t *testing.T) {
+	const busName = ":1.99"
+	// Case 1: Delete middle sibling B from [A, B, C] -> [A, C]; C must NOT emit ChildrenChanged noises.
+	p1 := &pubNode{id: 1, children: []uint64{2, 3, 4}, role: RoleFrame}
+	a1 := &pubNode{id: 2, parentID: 1, indexInParent: 0, role: RoleLabel}
+	b1 := &pubNode{id: 3, parentID: 1, indexInParent: 1, role: RoleLabel}
+	c1 := &pubNode{id: 4, parentID: 1, indexInParent: 2, role: RoleLabel}
+	p2 := &pubNode{id: 1, children: []uint64{2, 4}, role: RoleFrame}
+	c2 := &pubNode{id: 4, parentID: 1, indexInParent: 1, role: RoleLabel}
+	s1 := &busSnapshot{connGen: 1, rootEpochs: []uint64{1}, windows: map[uint64]*winSnapshot{1: {winEpoch: 1, rootID: 1, nodes: map[uint64]*pubNode{1: p1, 2: a1, 3: b1, 4: c1}}}}
+	s2 := &busSnapshot{connGen: 1, rootEpochs: []uint64{1}, windows: map[uint64]*winSnapshot{1: {winEpoch: 1, rootID: 1, nodes: map[uint64]*pubNode{1: p2, 2: a1, 4: c2}}}}
+	sigs := diffBusSnapshots(busName, s1, s2)
+	for _, s := range sigs {
+		if s.member == "ChildrenChanged" {
+			ref, _ := s.anyData.Value().(objectRef)
+			if ref.Path == formatNodePath(1, 4) {
+				t.Fatalf("left-shifted sibling C emitted spurious ChildrenChanged: %+v", s)
+			}
+		}
+	}
+
+	// Case 2: Reparent node M from P1 to P2 while deleting M's child X and adding Y.
+	// Also test parent deletion while promoting grandchild G.
+	r1 := &pubNode{id: 1, children: []uint64{2, 3, 4}, role: RoleFrame}
+	oldP1 := &pubNode{id: 2, parentID: 1, children: []uint64{10}, role: RolePanel}
+	oldP2 := &pubNode{id: 3, parentID: 1, children: nil, role: RolePanel}
+	deadParent := &pubNode{id: 4, parentID: 1, children: []uint64{20}, role: RolePanel}
+	m1 := &pubNode{id: 10, parentID: 2, children: []uint64{11}, role: RolePanel}
+	x1 := &pubNode{id: 11, parentID: 10, role: RoleLabel}
+	g1 := &pubNode{id: 20, parentID: 4, role: RoleLabel}
+
+	r2 := &pubNode{id: 1, children: []uint64{2, 3, 20}, role: RoleFrame}
+	newP1 := &pubNode{id: 2, parentID: 1, children: nil, role: RolePanel}
+	newP2 := &pubNode{id: 3, parentID: 1, children: []uint64{10}, role: RolePanel}
+	m2 := &pubNode{id: 10, parentID: 3, children: []uint64{12}, role: RolePanel}
+	y2 := &pubNode{id: 12, parentID: 10, role: RoleLabel}
+	g2 := &pubNode{id: 20, parentID: 1, role: RoleLabel}
+
+	rs1 := &busSnapshot{connGen: 1, rootEpochs: []uint64{2}, windows: map[uint64]*winSnapshot{2: {winEpoch: 2, rootID: 1, nodes: map[uint64]*pubNode{1: r1, 2: oldP1, 3: oldP2, 4: deadParent, 10: m1, 11: x1, 20: g1}}}}
+	rs2 := &busSnapshot{connGen: 1, rootEpochs: []uint64{2}, windows: map[uint64]*winSnapshot{2: {winEpoch: 2, rootID: 1, nodes: map[uint64]*pubNode{1: r2, 2: newP1, 3: newP2, 10: m2, 12: y2, 20: g2}}}}
+	rsigs := diffBusSnapshots(busName, rs1, rs2)
+	var sawRemX, sawRemDeadP, sawAddY, sawParentM, sawParentG bool
+	for _, s := range rsigs {
+		switch s.kind {
+		case sigCacheRemove:
+			if s.cacheRef.Path == formatNodePath(2, 11) {
+				sawRemX = true
+			}
+			if s.cacheRef.Path == formatNodePath(2, 4) {
+				sawRemDeadP = true
+			}
+			if s.cacheRef.Path == formatNodePath(2, 20) || s.cacheRef.Path == formatNodePath(2, 10) {
+				t.Fatalf("surviving reparented node erroneously removed: %+v", s)
+			}
+		case sigCacheAdd:
+			if s.cacheItem.Node.Path == formatNodePath(2, 12) {
+				sawAddY = true
+			} else {
+				t.Fatalf("unexpected AddAccessible on reparent: %+v", s)
+			}
+		case sigEvent:
+			if s.member == "PropertyChange" && s.detail == "accessible-parent" {
+				if s.path == formatNodePath(2, 10) {
+					sawParentM = true
+				}
+				if s.path == formatNodePath(2, 20) {
+					sawParentG = true
+				}
+			}
+		}
+	}
+	if !sawRemX || !sawRemDeadP || !sawAddY || !sawParentM || !sawParentG {
+		t.Fatalf("reparent missing signals: remX=%v remDeadP=%v addY=%v parentM=%v parentG=%v", sawRemX, sawRemDeadP, sawAddY, sawParentM, sawParentG)
+	}
+
+	// Case 3: Password TextChanged never leaks plaintext or delete count (always single bullet, detail2=1).
+	pwPath := formatNodePath(3, 9)
+	var pwSigs []busSignal
+	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 2}, &pubText{secure: true, runeCount: 5})
+	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 5}, &pubText{secure: true, runeCount: 1})
+	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: false, text: "hunter2", runeCount: 7}, &pubText{secure: true, runeCount: 3})
+	emitTextChangedForNode(&pwSigs, pwPath, &pubText{secure: true, runeCount: 3}, &pubText{secure: true, runeCount: 3})
+	if len(pwSigs) != 3 {
+		t.Fatalf("password signals = %d, want 3 (same-length suppressed)", len(pwSigs))
+	}
+	for _, s := range pwSigs {
+		if s.detail2 != 1 || s.anyData.Value() != passwordBullet {
+			t.Fatalf("password leak detected: %+v", s)
+		}
+	}
+	if pwSigs[0].detail != "insert" || pwSigs[1].detail != "delete" || pwSigs[2].detail != "delete" {
+		t.Fatalf("password event details = %q, %q, %q", pwSigs[0].detail, pwSigs[1].detail, pwSigs[2].detail)
+	}
+
+	// Case 4: Refresh-only leaf clone (ancestor pointer unchanged) still emits TextChanged.
+	origRoot := &pubNode{id: 1, children: []uint64{2}, role: RoleFrame}
+	origLeaf := &pubNode{id: 2, parentID: 1, role: RoleEntry, text: &pubText{text: "old", runeCount: 3}}
+	clonedLeaf := &pubNode{id: 2, parentID: 1, role: RoleEntry, text: &pubText{text: "new", runeCount: 3}}
+	ls1 := &busSnapshot{connGen: 1, rootEpochs: []uint64{4}, windows: map[uint64]*winSnapshot{4: {winEpoch: 4, rootID: 1, nodes: map[uint64]*pubNode{1: origRoot, 2: origLeaf}}}}
+	ls2 := &busSnapshot{connGen: 1, rootEpochs: []uint64{4}, windows: map[uint64]*winSnapshot{4: {winEpoch: 4, rootID: 1, nodes: map[uint64]*pubNode{1: origRoot, 2: clonedLeaf}}}}
+	lsigs := diffBusSnapshots(busName, ls1, ls2)
+	sawLeafDel, sawLeafIns := false, false
+	for _, s := range lsigs {
+		if s.member == "TextChanged" && s.detail == "delete" && s.anyData.Value() == "old" {
+			sawLeafDel = true
+		}
+		if s.member == "TextChanged" && s.detail == "insert" && s.anyData.Value() == "new" {
+			sawLeafIns = true
+		}
+	}
+	if !sawLeafDel || !sawLeafIns {
+		t.Fatalf("leaf-only clone missed TextChanged: %+v", lsigs)
+	}
+
+	// Case 5: Window deactivate + removal, role/desc/value PropertyChange, ActiveDescendant cleared, and added selection.
+	vr1 := &pubNode{id: 1, children: []uint64{2, 3}, role: RoleFrame, name: "V"}
+	vn1 := &pubNode{id: 2, parentID: 1, role: RoleSlider, description: "d1", ifaces: ifaceAccessible | ifaceComponent | ifaceValue, value: pubValue{current: 1}, activeDescendantID: 3}
+	vc1 := &pubNode{id: 3, parentID: 1, role: RoleEntry, text: &pubText{text: "a", runeCount: 1, hasSelection: true, anchorRune: 0, caretRune: 0}}
+	vr2 := &pubNode{id: 1, children: []uint64{2, 3, 4}, role: RoleFrame, name: "V"}
+	vn2 := &pubNode{id: 2, parentID: 1, role: RoleSpinButton, description: "d2", ifaces: ifaceAccessible | ifaceComponent | ifaceValue, value: pubValue{current: 2}, activeDescendantID: 0}
+	vc2 := &pubNode{id: 3, parentID: 1, role: RoleEntry, text: &pubText{text: "a", runeCount: 1, hasSelection: true, anchorRune: 0, caretRune: 1}}
+	vnNew := &pubNode{id: 4, parentID: 1, role: RoleEntry, activeDescendantID: 3, text: &pubText{text: "xy", runeCount: 2, hasSelection: true, anchorRune: 0, caretRune: 2}}
+	vs1 := &busSnapshot{connGen: 1, rootEpochs: []uint64{5}, windows: map[uint64]*winSnapshot{5: {winEpoch: 5, rootID: 1, windowActive: true, nodes: map[uint64]*pubNode{1: vr1, 2: vn1, 3: vc1}}}}
+	vs2 := &busSnapshot{connGen: 1, rootEpochs: []uint64{5}, windows: map[uint64]*winSnapshot{5: {winEpoch: 5, rootID: 1, windowActive: false, nodes: map[uint64]*pubNode{1: vr2, 2: vn2, 3: vc2, 4: vnNew}}}}
+	vsigs := diffBusSnapshots(busName, vs1, vs2)
+	var sawDeact, sawRole, sawDesc, sawVal, sawADClear, sawCaretMove, sawSelNew bool
+	for _, s := range vsigs {
+		switch {
+		case s.iface == eventWindowIface && s.member == "Deactivate":
+			sawDeact = true
+		case s.member == "PropertyChange" && s.detail == "accessible-role":
+			sawRole = true
+		case s.member == "PropertyChange" && s.detail == "accessible-description":
+			sawDesc = true
+		case s.member == "PropertyChange" && s.detail == "accessible-value":
+			sawVal = true
+		case s.member == "ActiveDescendantChanged" && s.path == formatNodePath(5, 2) && s.anyData.Value() == nullRef:
+			sawADClear = true
+		case s.member == "TextCaretMoved" && s.path == formatNodePath(5, 3) && s.detail1 == 1:
+			sawCaretMove = true
+		case s.member == "TextSelectionChanged" && s.path == formatNodePath(5, 4):
+			sawSelNew = true
+		}
+	}
+	if !sawDeact || !sawRole || !sawDesc || !sawVal || !sawADClear || !sawCaretMove || !sawSelNew {
+		t.Fatalf("missing diff signals: deact=%v role=%v desc=%v val=%v ad=%v caret=%v sel=%v", sawDeact, sawRole, sawDesc, sawVal, sawADClear, sawCaretMove, sawSelNew)
+	}
+	// Closing window removes it with Deactivate + ChildrenChanged:remove + Cache.RemoveAccessible.
+	closeSigs := diffBusSnapshots(busName, vs1, &busSnapshot{connGen: 1})
+	if len(closeSigs) < 5 || closeSigs[0].member != "Deactivate" || closeSigs[1].member != "ChildrenChanged" || closeSigs[1].detail != "remove" {
+		t.Fatalf("window removal sequence unexpected: %+v", closeSigs)
+	}
+}
+
+func TestRealRegistrydCacheEventsAndAnnouncementE2E(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regOwner := startRealRegistryd(t, addr)
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		if os.Getenv("AMBI_REQUIRE_ATSPI_CONSTANTS") == "1" {
+			t.Fatalf("python3 required: %v", err)
+		}
+		t.Skip("python3 unavailable")
+	}
+
+	var appBusPtr atomic.Pointer[string]
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+		dialFn: func(ctx context.Context, rawAddr string, opts DialOptions) (*ManagedConn, error) {
+			mc, err := DialManagedUnix(ctx, rawAddr, opts)
+			if err == nil {
+				if names := mc.Conn().Names(); len(names) > 0 {
+					n := names[0]
+					appBusPtr.Store(&n)
+				}
+			}
+			return mc, err
+		},
+	})
+	posted := make(chan func(), 128)
+	post := func(fn func()) { posted <- fn }
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+
+	w := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w.Close()
+	w.SetFocused(true)
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "CacheE2E", W: 200, H: 120, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "Init", X: 5, Y: 5, W: 80, H: 20, Checked: -1},
+		},
+	})
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	waitUntil(t, "app ready on registryd", func() bool {
+		drainPosted()
+		active, _, _ := mgr.windowTarget(w.winID)
+		p := appBusPtr.Load()
+		return active && p != nil && *p != ""
+	})
+	w.Update()
+
+	var mu sync.Mutex
+	var events []string
+	probe := dialPrivateBus(t, addr)
+	if err := probe.AddMatchSignal(dbus.WithMatchInterface(eventObjectIface), dbus.WithMatchMember("Announcement")); err != nil {
+		t.Fatal(err)
+	}
+	annCh := make(chan *dbus.Signal, 16)
+	probe.Signal(annCh)
+	defer probe.RemoveSignal(annCh)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	const script = `
+import json, os, sys
+import gi
+gi.require_version("Atspi", "2.0")
+from gi.repository import Atspi
+
+os.environ["AT_SPI_BUS_ADDRESS"] = sys.argv[1]
+Atspi.init()
+desk = Atspi.get_desktop(0)
+app = None
+for i in range(desk.get_child_count()):
+    c = desk.get_child_at_index(i)
+    if c is not None and c.get_application() is not None and c.get_toolkit_name() == "ambi":
+        app = c
+        break
+assert app is not None, "ambi app missing"
+assert app.get_child_count() == 1
+win = app.get_child_at_index(0)
+assert win.get_name() == "CacheE2E"
+lbl = win.get_child_at_index(0)
+assert lbl.get_name() == "Init"
+print(json.dumps({"ok": True, "app": app.get_name(), "win": win.get_name(), "lbl": lbl.get_name()}))
+`
+	cmd := exec.CommandContext(ctx, py, "-c", script, addr)
+	cmd.Env = []string{
+		"AT_SPI_BUS_ADDRESS=" + addr,
+		"DBUS_SESSION_BUS_ADDRESS=" + addr,
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=" + t.TempDir(),
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, runErr := cmd.Output()
+	if runErr != nil {
+		t.Fatalf("python Cache E2E failed: %v\nstdout:\n%s\nstderr:\n%s", runErr, string(out), stderr.String())
+	}
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	if err := json.Unmarshal(out, &res); err != nil || !res.OK {
+		t.Fatalf("unexpected python output: %q err=%v", string(out), err)
+	}
+
+	// Emit a live Announcement on the real registryd bus and confirm wire payload.
+	w.Announce("Saved!", true)
+	waitUntil(t, "Announcement received", func() bool {
+		for {
+			select {
+			case s := <-annCh:
+				if s.Name == eventObjectIface+".Announcement" && len(s.Body) == 5 {
+					pol, ok1 := s.Body[1].(int32)
+					v, ok2 := s.Body[3].(dbus.Variant)
+					if ok1 && ok2 && pol == int32(LiveAssertive) && v.Value() == "Saved!" {
+						mu.Lock()
+						events = append(events, "assertive:Saved!")
+						mu.Unlock()
+						return true
+					}
+				}
+			default:
+				return false
+			}
+		}
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(events) != 1 {
+		t.Fatalf("events = %v", events)
+	}
+}

@@ -1,0 +1,254 @@
+//go:build linux && !android && (amd64 || arm64)
+
+package atspi
+
+import (
+	"testing"
+	"time"
+
+	"github.com/godbus/dbus/v5"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/linuxdesktop"
+)
+
+func TestAnnouncementDirectAndFallbackLifecycle(t *testing.T) {
+	addr := startIsolatedBus(t)
+	regConn := dialPrivateBus(t, addr)
+	clientConn := dialPrivateBus(t, addr)
+	regSrv := &fakeSocketRegistry{}
+	if err := regConn.Export(regSrv, appRootPath, socketIface); err != nil {
+		t.Fatal(err)
+	}
+	regOwner := regConn.Names()[0]
+
+	sigCh := make(chan *dbus.Signal, 128)
+	clientConn.Signal(sigCh)
+	defer clientConn.RemoveSignal(sigCh)
+	if err := clientConn.AddMatchSignal(dbus.WithMatchInterface(cacheIface)); err != nil {
+		t.Fatal(err)
+	}
+	if err := clientConn.AddMatchSignal(dbus.WithMatchInterface(eventObjectIface)); err != nil {
+		t.Fatal(err)
+	}
+
+	statusBus := &fakeStatusBus{}
+	mgr := newBusManager(busManagerConfig{
+		observeStatus: statusBus.observe,
+		backoffFn:     func(int) time.Duration { return 20 * time.Millisecond },
+		onExternal:    func() {},
+	})
+	posted := make(chan func(), 128)
+	post := func(fn func()) { posted <- fn }
+	drainPosted := func() {
+		for {
+			select {
+			case fn := <-posted:
+				fn()
+			default:
+				return
+			}
+		}
+	}
+	drainSignals := func() []*dbus.Signal {
+		var out []*dbus.Signal
+		for {
+			select {
+			case s := <-sigCh:
+				out = append(out, s)
+			default:
+				return out
+			}
+		}
+	}
+
+	w := newWindowAdapter(mgr, nil, 1, post, func() {})
+	defer w.Close()
+	w.SetFocused(true)
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "AnnWin", W: 200, H: 100, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "Body", X: 5, Y: 5, W: 50, H: 20, Checked: -1},
+		},
+	})
+
+	// 1) Start Active with HasAnnounceListener=false -> fallback high-bit Status slot.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "w active without announce listener", func() bool {
+		drainPosted()
+		active, _, _ := mgr.windowTarget(w.winID)
+		return active && w.Publishes()
+	})
+	w.Update()
+	waitUntil(t, "initial cache ready", func() bool {
+		for _, s := range drainSignals() {
+			if s.Name == cacheIface+".AddAccessible" {
+				return true
+			}
+		}
+		return false
+	})
+	drainSignals()
+
+	// Empty / invalid-only announcements are ignored.
+	w.Announce("", false)
+	w.Announce("\x00", false)
+	if w.fallbackAnnounce.attached || len(w.announceQueue) != 0 {
+		t.Fatalf("empty announcements mutated state: fallback=%+v queue=%v", w.fallbackAnnounce, w.announceQueue)
+	}
+
+	w.Announce("Saved", false)
+	slotID := w.fallbackAnnounce.slotID
+	if !w.fallbackAnnounce.attached || slotID < fallbackSlotBase {
+		t.Fatalf("fallback slot invalid: attached=%v slotID=%d base=%d", w.fallbackAnnounce.attached, slotID, fallbackSlotBase)
+	}
+	var sawSlotAdd bool
+	waitUntil(t, "fallback slot AddAccessible", func() bool {
+		for _, s := range drainSignals() {
+			if s.Name == cacheIface+".AddAccessible" {
+				sawSlotAdd = true
+			}
+			if s.Name == eventObjectIface+".Announcement" {
+				t.Fatalf("unexpected direct Announcement while HasAnnounceListener=false: %+v", s)
+			}
+		}
+		return sawSlotAdd
+	})
+
+	// Repeat identical message back-to-back: two-frame clear ("") then re-announce ("Saved")
+	// MUST both be delivered without coalescing away the clear frame.
+	w.Announce("Saved", true)
+	drainPosted()
+	var propNames []string
+	waitUntil(t, "fallback two-frame clear then re-announce", func() bool {
+		for _, s := range drainSignals() {
+			if s.Name == eventObjectIface+".PropertyChange" && len(s.Body) >= 4 && s.Body[0] == "accessible-name" {
+				v, _ := s.Body[3].(dbus.Variant)
+				str, _ := v.Value().(string)
+				propNames = append(propNames, str)
+			}
+		}
+		return len(propNames) >= 2
+	})
+	if propNames[0] != "" || propNames[1] != "Saved" {
+		t.Fatalf("fallback repeat sequence = %v, want ['', 'Saved']", propNames)
+	}
+	if w.fallbackAnnounce.slotID != slotID || w.fallbackAnnounce.liveMode != "assertive" {
+		t.Fatalf("fallback state after assertive repeat = %+v", w.fallbackAnnounce)
+	}
+
+	// 2) Listener comes online: fallback slot must be detached automatically via syncFromManager.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	var sawSlotRemove bool
+	waitUntil(t, "fallback slot removed when listener online", func() bool {
+		drainPosted()
+		for _, s := range drainSignals() {
+			if s.Name == cacheIface+".RemoveAccessible" {
+				sawSlotRemove = true
+			}
+		}
+		return sawSlotRemove && !w.fallbackAnnounce.attached
+	})
+
+	// 3) Main path direct Event.Object.Announcement (polite=1, assertive=2).
+	w.Announce("Polite note", false)
+	w.Announce("Urgent note", true)
+	var gotPolite, gotAssertive bool
+	waitUntil(t, "direct Announcements received", func() bool {
+		for _, s := range drainSignals() {
+			if s.Name != eventObjectIface+".Announcement" || len(s.Body) != 5 {
+				continue
+			}
+			pol, _ := s.Body[1].(int32)
+			v, _ := s.Body[3].(dbus.Variant)
+			msg, _ := v.Value().(string)
+			if pol == int32(LivePolite) && msg == "Polite note" {
+				gotPolite = true
+			}
+			if pol == int32(LiveAssertive) && msg == "Urgent note" {
+				gotAssertive = true
+			}
+		}
+		return gotPolite && gotAssertive
+	})
+	if w.fallbackAnnounce.attached {
+		t.Fatal("fallback slot mounted on direct announcement path")
+	}
+
+	// 4) ClearAnnouncements detaches fallback slot immediately when listener goes offline.
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: false,
+	})
+	waitUntil(t, "hasAnnounceListener=false", func() bool {
+		return !mgr.hasAnnounceListener.Load()
+	})
+	w.Announce("Temp", false)
+	if !w.fallbackAnnounce.attached {
+		t.Fatal("expected fallback slot attached")
+	}
+	w.ClearAnnouncements()
+	if w.fallbackAnnounce.attached || len(w.announceQueue) != 0 {
+		t.Fatalf("ClearAnnouncements did not reset state: fallback=%+v queue=%v", w.fallbackAnnounce, w.announceQueue)
+	}
+
+	// 5) Dirty tree defers direct Announcement until Update() completes (phase 9 ordering).
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 1, HasAnnounceListener: true,
+	})
+	waitUntil(t, "hasAnnounceListener=true again", mgr.hasAnnounceListener.Load)
+	drainPosted()
+	drainSignals()
+	w.SetRoot(&platform.AXNode{
+		ID: "win", Role: "window", Label: "AnnWin2", W: 200, H: 100, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "lbl", Role: "statictext", Label: "Body2", X: 5, Y: 5, W: 50, H: 20, Checked: -1},
+		},
+	})
+	w.Announce("AfterRename", false)
+	if len(w.announceQueue) != 1 {
+		t.Fatalf("expected announcement deferred while dirty, queue=%v", w.announceQueue)
+	}
+	w.Update()
+	var sawRename, sawAnnAfter bool
+	waitUntil(t, "rename precedes Announcement", func() bool {
+		for _, s := range drainSignals() {
+			if s.Name == eventObjectIface+".PropertyChange" && len(s.Body) >= 4 && s.Body[0] == "accessible-name" {
+				if v, ok := s.Body[3].(dbus.Variant); ok && v.Value() == "AnnWin2" {
+					sawRename = true
+				}
+			}
+			if s.Name == eventObjectIface+".Announcement" && len(s.Body) == 5 {
+				if v, ok := s.Body[3].(dbus.Variant); ok && v.Value() == "AfterRename" {
+					if !sawRename {
+						t.Fatalf("Announcement fired before window PropertyChange")
+					}
+					sawAnnAfter = true
+				}
+			}
+		}
+		return sawRename && sawAnnAfter
+	})
+
+	// 6) Active -> Pending clears queue immediately; SetRoot(nil) clears queue too.
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnWin3", W: 200, H: 100, Checked: -1})
+	w.Announce("PendingDrop", false)
+	if len(w.announceQueue) != 1 {
+		t.Fatalf("expected queued item before SetRoot(nil)")
+	}
+	w.SetRoot(nil)
+	if len(w.announceQueue) != 0 || w.fallbackAnnounce.attached {
+		t.Fatalf("SetRoot(nil) did not clear announcements")
+	}
+	w.SetRoot(&platform.AXNode{ID: "win", Role: "window", Label: "AnnWin4", W: 200, H: 100, Checked: -1})
+	w.Announce("DropOnDeactivate", false)
+	statusBus.push(linuxdesktop.ATSPIStatus{
+		SessionReady: true, IsEnabled: true, BusAddress: addr, RegistryReady: true, RegistryOwner: regOwner, ListenerCount: 0,
+	})
+	waitUntil(t, "Active->Pending clears announce queue", func() bool {
+		drainPosted()
+		return !w.Publishes() && len(w.announceQueue) == 0 && !w.fallbackAnnounce.attached
+	})
+}

@@ -61,10 +61,16 @@ type connSession struct {
 	busAddr     string
 	mc          *ManagedConn
 	router      *connRouter
+	sender      *signalSender
 	writeFailCh chan struct{}
 	embedDoneCh chan embedResult
 	embedCancel context.CancelFunc
 	embedTimer  *time.Timer
+}
+
+type overflowEvent struct {
+	connGen uint64
+	reason  string
 }
 
 type windowSample struct {
@@ -74,15 +80,19 @@ type windowSample struct {
 }
 
 // busManager coordinates one exported AT-SPI2 connection across all windows.
-// Lock order: mu -> pubMu. pendingMu -> queue.mu. embedMu and deadlineMu are
-// independent leaf locks. No D-Bus I/O or UI Post runs while holding any lock.
+// Lock order: mu -> pubMu -> sender.mu. pendingMu -> queue.mu. embedMu and
+// deadlineMu are independent leaf locks. No D-Bus I/O or UI Post runs while
+// holding any lock.
 type busManager struct {
-	nextID          atomic.Uint64
-	nextWinEpoch    atomic.Uint64
-	nextIncarnation atomic.Uint64
-	nextConnGen     atomic.Uint64
-	nextWinID       atomic.Uint64
-	nextOrder       atomic.Uint64
+	nextID              atomic.Uint64
+	nextFallbackID      atomic.Uint64
+	nextWinEpoch        atomic.Uint64
+	nextIncarnation     atomic.Uint64
+	nextConnGen         atomic.Uint64
+	nextWinID           atomic.Uint64
+	nextOrder           atomic.Uint64
+	hasAnnounceListener atomic.Bool
+	overflowRecoveries  atomic.Uint64
 
 	mu      sync.Mutex
 	state   mgrState
@@ -94,6 +104,7 @@ type busManager struct {
 	policyGen           uint64
 	pubState            PubState
 	pubConnGen          uint64
+	pubSender           *signalSender
 	registrationVersion uint64
 	allowedEpochs       map[uint64]*epochBinding
 	winEpochByWinID     map[uint64]uint64
@@ -103,6 +114,7 @@ type busManager struct {
 	// Coordinator-exclusive state.
 	reg         registrationState
 	session     *connSession
+	overflowCh  chan overflowEvent
 	backoff     *time.Timer
 	backoffCh   <-chan time.Time
 	backoffStep int
@@ -112,6 +124,7 @@ type busManager struct {
 	writeTimeout  time.Duration
 	embedTimeout  time.Duration
 	callTimeout   time.Duration
+	orderedCap    int
 	backoffFn     func(step int) time.Duration
 	onExternal    func()
 }
@@ -124,6 +137,7 @@ type busManagerConfig struct {
 	writeTimeout  time.Duration
 	embedTimeout  time.Duration
 	callTimeout   time.Duration
+	orderedCap    int
 	backoffFn     func(step int) time.Duration
 	onExternal    func()
 }
@@ -144,6 +158,9 @@ func newBusManager(cfg busManagerConfig) *busManager {
 	if cfg.callTimeout <= 0 {
 		cfg.callTimeout = defaultCallTimeout
 	}
+	if cfg.orderedCap <= 0 {
+		cfg.orderedCap = defaultOrderedEventCap
+	}
 	if cfg.backoffFn == nil {
 		cfg.backoffFn = defaultManagerBackoff
 	}
@@ -155,6 +172,7 @@ func newBusManager(cfg busManagerConfig) *busManager {
 	m := &busManager{
 		windows:         make(map[uint64]*WindowAdapter),
 		wakeCh:          make(chan struct{}, 1),
+		overflowCh:      make(chan overflowEvent, 4),
 		allowedEpochs:   make(map[uint64]*epochBinding),
 		winEpochByWinID: make(map[uint64]uint64),
 		observeStatus:   cfg.observeStatus,
@@ -162,11 +180,36 @@ func newBusManager(cfg busManagerConfig) *busManager {
 		writeTimeout:    cfg.writeTimeout,
 		embedTimeout:    cfg.embedTimeout,
 		callTimeout:     cfg.callTimeout,
+		orderedCap:      cfg.orderedCap,
 		backoffFn:       cfg.backoffFn,
 		onExternal:      cfg.onExternal,
 	}
 	m.snapshot.Store(&busSnapshot{})
 	return m
+}
+
+func (m *busManager) allocFallbackID() uint64 {
+	return fallbackSlotBase + m.nextFallbackID.Add(1)
+}
+
+func (m *busManager) enqueueAnnouncement(winID, policyGen, winEpoch uint64, message string, assertive bool) bool {
+	m.pubMu.Lock()
+	b, ok := m.allowedEpochs[winEpoch]
+	if m.pubState != PubActive || m.policyGen != policyGen || !ok || b.winID != winID || m.pubSender == nil {
+		m.pubMu.Unlock()
+		return false
+	}
+	sender := m.pubSender
+	snap := m.snapshot.Load()
+	path := appRootPath
+	if snap != nil && snap.connGen == m.pubConnGen {
+		if ws := snap.windows[winEpoch]; ws != nil && ws.rootID != 0 {
+			path = formatNodePath(winEpoch, ws.rootID)
+		}
+	}
+	m.pubMu.Unlock()
+	accepted, _ := sender.enqueueOrdered(makeAnnouncementSignal(path, message, assertive))
+	return accepted
 }
 
 func defaultManagerBackoff(step int) time.Duration {
@@ -275,13 +318,25 @@ func (m *busManager) storeSnapshotWithoutEpochsLocked(removed []uint64) {
 }
 
 func (m *busManager) storeSnapshotLocked(connGen uint64, windows map[uint64]*winSnapshot) {
+	m.storeSnapshotModeLocked(connGen, windows, false)
+}
+
+func (m *busManager) storeSnapshotModeLocked(connGen uint64, windows map[uint64]*winSnapshot, preserveStep bool) {
 	rootEpochs, sortedEpochs := computeSnapshotOrders(windows)
-	m.snapshot.Store(&busSnapshot{
+	nextSnap := &busSnapshot{
 		connGen:      connGen,
 		windows:      windows,
 		rootEpochs:   rootEpochs,
 		sortedEpochs: sortedEpochs,
-	})
+	}
+	m.snapshot.Store(nextSnap)
+	if m.pubSender != nil && m.pubSender.connGen == connGen {
+		if preserveStep {
+			m.pubSender.publishOrderedSnapshot(nextSnap)
+		} else {
+			m.pubSender.publishSnapshot(nextSnap)
+		}
+	}
 }
 
 func computeSnapshotOrders(windows map[uint64]*winSnapshot) (rootEpochs, sortedEpochs []uint64) {
@@ -337,6 +392,10 @@ func (m *busManager) windowTarget(winID uint64) (active bool, winEpoch, policyGe
 }
 
 func (m *busManager) commitWindowSnapshot(winID, policyGen, winEpoch uint64, ws *winSnapshot) bool {
+	return m.commitWindowSnapshotMode(winID, policyGen, winEpoch, ws, false)
+}
+
+func (m *busManager) commitWindowSnapshotMode(winID, policyGen, winEpoch uint64, ws *winSnapshot, preserveStep bool) bool {
 	m.pubMu.Lock()
 	defer m.pubMu.Unlock()
 	b, ok := m.allowedEpochs[winEpoch]
@@ -351,7 +410,7 @@ func (m *busManager) commitWindowSnapshot(winID, policyGen, winEpoch uint64, ws 
 		maps.Copy(nextWindows, cur.windows)
 	}
 	nextWindows[winEpoch] = ws
-	m.storeSnapshotLocked(m.pubConnGen, nextWindows)
+	m.storeSnapshotModeLocked(m.pubConnGen, nextWindows, preserveStep)
 	return true
 }
 
@@ -453,6 +512,11 @@ func (m *busManager) runGen(ctx context.Context) {
 			m.handleSessionFailure()
 		case <-m.sessionWriteFailCh():
 			m.handleSessionFailure()
+		case ev := <-m.overflowCh:
+			if m.session != nil && ev.connGen == m.session.connGen {
+				m.overflowRecoveries.Add(1)
+				m.handleSessionFailure()
+			}
 		case res := <-m.sessionEmbedDoneCh():
 			m.handleEmbedResult(res)
 		}
@@ -524,12 +588,20 @@ func (m *busManager) handleEmbedResult(res embedResult) {
 	m.reg.embedState = embedDone
 	m.reg.embeddedOwner = res.owner
 	m.backoffStep = 0
+	if m.session.sender != nil {
+		m.session.sender.markReady()
+	}
 }
 
 func (m *busManager) destroySession() {
 	sess := m.session
 	m.session = nil
 	m.reg = registrationState{}
+	m.pubMu.Lock()
+	if sess != nil && m.pubSender == sess.sender {
+		m.pubSender = nil
+	}
+	m.pubMu.Unlock()
 	if sess == nil {
 		return
 	}
@@ -539,11 +611,17 @@ func (m *busManager) destroySession() {
 	if sess.embedCancel != nil {
 		sess.embedCancel()
 	}
+	if sess.sender != nil {
+		sess.sender.beginClose()
+	}
 	if sess.router != nil {
 		sess.router.Terminate()
 	}
 	if sess.mc != nil {
 		_ = sess.mc.Close()
+	}
+	if sess.sender != nil {
+		sess.sender.waitDone()
 	}
 }
 
@@ -572,12 +650,21 @@ func (m *busManager) sampleWindows() ([]windowSample, uint64) {
 func (m *busManager) reconcile(ctx context.Context, status linuxdesktop.ATSPIStatus) {
 	samples, regVer := m.sampleWindows()
 	target := TargetPubState(len(samples) > 0, status)
+	nextHasAnnounce := target == PubActive && status.HasAnnounceListener
+	prevHasAnnounce := m.hasAnnounceListener.Swap(nextHasAnnounce)
 	if target == PubDisconnected {
 		m.stopBackoff()
 		m.backoffStep = 0
 		m.withdrawPublication(PubDisconnected)
 		m.destroySession()
 		return
+	}
+	if prevHasAnnounce != nextHasAnnounce && nextHasAnnounce {
+		adapters := make([]*WindowAdapter, len(samples))
+		for i, s := range samples {
+			adapters[i] = s.adapter
+		}
+		postSyncAll(adapters)
 	}
 	if m.session != nil && m.session.busAddr != status.BusAddress {
 		m.withdrawPublication(PubDisconnected)
@@ -629,14 +716,36 @@ func (m *busManager) openSession(ctx context.Context, busAddr string) bool {
 		router.Terminate()
 		return false
 	}
+	var busName string
 	if names := mc.Conn().Names(); len(names) > 0 {
-		router.setBusName(names[0])
+		busName = names[0]
+		router.setBusName(busName)
 	}
+	sender := newSignalSender(
+		connGen,
+		mc.Conn(),
+		busName,
+		m.orderedCap,
+		func(gen uint64, reason string) {
+			select {
+			case m.overflowCh <- overflowEvent{connGen: gen, reason: reason}:
+			default:
+			}
+			notifyWake(m.wakeCh)
+		},
+		func(uint64) {
+			notifyWake(writeFailCh)
+		},
+	)
+	m.pubMu.Lock()
+	m.pubSender = sender
+	m.pubMu.Unlock()
 	m.session = &connSession{
 		connGen:     connGen,
 		busAddr:     busAddr,
 		mc:          mc,
 		router:      router,
+		sender:      sender,
 		writeFailCh: writeFailCh,
 		embedDoneCh: make(chan embedResult, 1),
 	}
@@ -678,6 +787,9 @@ func (m *busManager) startEmbed(ctx context.Context, targetOwner string) {
 }
 
 func (m *busManager) withdrawPublication(nextState PubState) {
+	if nextState == PubDisconnected {
+		m.hasAnnounceListener.Store(false)
+	}
 	var connGen uint64
 	if nextState == PubPending && m.session != nil {
 		connGen = m.session.connGen

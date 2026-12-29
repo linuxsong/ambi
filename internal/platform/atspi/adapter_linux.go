@@ -32,18 +32,20 @@ type WindowAdapter struct {
 	outer     image.Rectangle
 	inner     image.Rectangle
 
-	winEpoch       uint64
-	pubEpoch       uint64
-	policyGen      uint64
-	active         bool
-	closed         bool
-	focused        bool
-	root           *platform.AXNode
-	dirty          bool
-	byKey          map[nodeKey]nodeEntry
-	focusedFieldID string
-	textCache      map[uint64]*fieldTextState
-	stateSeq       uint64
+	winEpoch         uint64
+	pubEpoch         uint64
+	policyGen        uint64
+	active           bool
+	closed           bool
+	focused          bool
+	root             *platform.AXNode
+	dirty            bool
+	byKey            map[nodeKey]nodeEntry
+	focusedFieldID   string
+	textCache        map[uint64]*fieldTextState
+	announceQueue    []announceItem
+	fallbackAnnounce fallbackAnnounceState
+	stateSeq         uint64
 }
 
 // NewWindowAdapter registers a window with the shared native AT-SPI2 manager.
@@ -94,6 +96,7 @@ func (a *WindowAdapter) syncFromManager() {
 			a.byKey = nil
 			a.focusedFieldID = ""
 			a.textCache = nil
+			a.resetAnnouncements()
 			a.dirty = false
 			a.stateSeq++
 			a.notifyChanged()
@@ -108,6 +111,7 @@ func (a *WindowAdapter) syncFromManager() {
 		a.byKey = nil
 		a.focusedFieldID = ""
 		a.textCache = nil
+		a.resetAnnouncements()
 		a.dirty = a.root != nil
 		a.stateSeq++
 		a.notifyChanged()
@@ -119,6 +123,7 @@ func (a *WindowAdapter) syncFromManager() {
 		a.byKey = nil
 		a.focusedFieldID = ""
 		a.textCache = nil
+		a.resetAnnouncements()
 		a.winEpoch = targetEpoch
 		a.policyGen = targetPolicyGen
 		a.pubEpoch++
@@ -130,6 +135,14 @@ func (a *WindowAdapter) syncFromManager() {
 	if targetPolicyGen != a.policyGen {
 		a.policyGen = targetPolicyGen
 		a.stateSeq++
+	}
+	if a.detachFallbackIfListenerOnline() {
+		a.publishCurrentTree()
+		return
+	}
+	if a.fallbackAnnounce.slotID == 0 && a.mgr.hasAnnounceListener.Load() && len(a.announceQueue) > 0 && !a.dirty {
+		a.flushDirectAnnouncements()
+		return
 	}
 }
 
@@ -144,6 +157,9 @@ func (a *WindowAdapter) SetRoot(root *platform.AXNode) {
 		return
 	}
 	a.root = root
+	if root == nil {
+		a.resetAnnouncements()
+	}
 	a.stateSeq++
 	if a.active {
 		a.dirty = true
@@ -182,19 +198,25 @@ func (a *WindowAdapter) SetWindowBounds(outer, inner image.Rectangle) {
 	}
 }
 
-// Announce is a no-op until ADR-135 stage 1C.
-func (a *WindowAdapter) Announce(string, bool) {}
-
-// ClearAnnouncements is a no-op until ADR-135 stage 1C.
-func (a *WindowAdapter) ClearAnnouncements() {}
-
 // Update builds and publishes the latest staged tree if active and dirty,
 // or refreshes live text snapshots when only text state changed.
 func (a *WindowAdapter) Update() {
 	if a == nil || a.closed || !a.active {
 		return
 	}
+	if a.detachFallbackIfListenerOnline() {
+		a.publishCurrentTree()
+		return
+	}
 	if !a.dirty {
+		if len(a.announceQueue) > 0 && a.root != nil {
+			if a.mgr.hasAnnounceListener.Load() {
+				a.flushDirectAnnouncements()
+			} else {
+				a.publishCurrentTree()
+			}
+			return
+		}
 		if len(a.textCache) > 0 && a.root != nil {
 			a.refreshTextSnapshots()
 		}
@@ -205,6 +227,7 @@ func (a *WindowAdapter) Update() {
 			a.byKey = nil
 			a.focusedFieldID = ""
 			a.textCache = nil
+			a.resetAnnouncements()
 			a.dirty = false
 			a.stateSeq++
 		}
@@ -238,12 +261,30 @@ func (a *WindowAdapter) publishCurrentTree() {
 	if aborted || abort() {
 		return
 	}
-	if a.mgr.commitWindowSnapshot(a.winID, snapPolicyGen, snapWinEpoch, ws) {
+	nextFallback, consumed, morePending := a.applyFallbackAnnouncementForBuild(ws)
+	preserveStep := nextFallback.attached && (nextFallback.publishedMsg != a.fallbackAnnounce.publishedMsg || nextFallback.liveMode != a.fallbackAnnounce.liveMode)
+	if a.mgr.commitWindowSnapshotMode(a.winID, snapPolicyGen, snapWinEpoch, ws, preserveStep) {
 		a.byKey = nextKeys
 		a.focusedFieldID = focusedFieldID
 		a.textCache = nextTextCache
+		a.fallbackAnnounce = nextFallback
+		if consumed > 0 {
+			a.announceQueue = a.announceQueue[consumed:]
+			if len(a.announceQueue) == 0 {
+				a.announceQueue = nil
+			}
+		}
 		a.dirty = false
 		a.stateSeq++
+		if a.mgr.hasAnnounceListener.Load() {
+			a.flushDirectAnnouncements()
+		} else if morePending && a.post != nil {
+			a.post(func() {
+				if !a.closed && a.active && a.winEpoch == snapWinEpoch && len(a.announceQueue) > 0 && !a.dirty {
+					a.Update()
+				}
+			})
+		}
 	}
 }
 
@@ -677,6 +718,7 @@ func (a *WindowAdapter) Close() {
 	a.byKey = nil
 	a.focusedFieldID = ""
 	a.textCache = nil
+	a.resetAnnouncements()
 	a.stateSeq++
 	a.mgr.unregisterWindow(a)
 }

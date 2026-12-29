@@ -29,10 +29,13 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 	if t == nil || target == nil {
 		return Point{}, false
 	}
-	var pathBuf [16]*RenderNode
-	path := pathBuf[:0]
-	for cur := target; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-		path = append(path, cur)
+	var chainBuf [nodeChainStackCap]*RenderNode
+	path, has25D := appendSameLayerChain(chainBuf[:0], target)
+	if len(path) == 0 {
+		return Point{}, false
+	}
+	if has25D {
+		return pointInNodeRoundedAndClips25D(path, winPos, scale)
 	}
 	s := normalizeScale(scale)
 	curPt := winPos
@@ -56,6 +59,83 @@ func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, 
 		return curPt, true
 	}
 	return curPt, false
+}
+
+func pointInNodeRoundedAndClips25D(path []*RenderNode, winPos Point, scale float32) (Point, bool) {
+	top := path[len(path)-1]
+	phys := newPhysEffectState(layerRootViewport(top), scale)
+	curPt := winPos
+	for i, cur := range slices.Backward(path) {
+		es, er, effActive := nodeVisualEffect(cur)
+		var ok bool
+		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
+		if !ok || (effActive && cur.hitExtent.Empty()) {
+			return Point{}, false
+		}
+		if effActive {
+			curPt, ok = unmapPointByEffect(cur, es, er, curPt)
+			if !ok {
+				return Point{}, false
+			}
+		}
+		if i == 0 {
+			break
+		}
+		if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
+			return Point{}, false
+		}
+		phys, ok = phys.stepScroll(cur)
+		if !ok {
+			return Point{}, false
+		}
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				curPt = curPt.Add(sc.presentedScrollShift(phys.basePhys))
+			}
+		}
+	}
+	target := path[0]
+	rs, _ := target.effectiveResolvedStyle()
+	radii := resolvedRadii(rs, target.effectiveLayoutDir())
+	if !pointInRoundedRect(target.bounds, radii, curPt) {
+		return curPt, false
+	}
+	return curPt, true
+}
+
+func textParticipantVisibleContentBox(t *treeStore, part *RenderNode, scale float32) (Rect, bool, bool) {
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, has25D := appendSameLayerChain(chainBuf[:0], part)
+	if len(chain) == 0 {
+		return Rect{}, false, false
+	}
+	if has25D {
+		clip, okClip := computeNodeLocalClip25D(chain, scale, nodeHasLiveMovingScale)
+		if !okClip {
+			return Rect{}, true, false
+		}
+		vis := part.bounds.Intersect(clip)
+		if vis.Empty() {
+			return Rect{}, true, false
+		}
+		return vis, true, true
+	}
+	visWin := nodeWindowVisibleRect(t, part)
+	if visWin.Empty() {
+		return Rect{}, false, false
+	}
+	shift := nodeScrollShiftFromAncestors(t, part, scale)
+	return shiftRect(visWin, shift.X, shift.Y), false, true
+}
+
+func clampFloat32(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
 }
 
 func textSelectionLineRectsInContentCoords(n *RenderNode, sa, sb int, scale float32, dst []Rect) []Rect {
@@ -112,9 +192,9 @@ func hitTestTextNodeLines(
 	contentPt Point,
 	visContentBox Rect,
 	scale float32,
-) (offset int, affinity text.Affinity, softLineEnd bool, dy, dx float32, ok bool) {
+) (offset int, affinity text.Affinity, softLineEnd bool, dy, dx float32, clampedPt Point, ok bool) {
 	if n == nil || n.cold == nil || n.cold.text == nil || n.cold.text.redacted {
-		return 0, text.AffinityStrong, false, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 	}
 	tc := n.cold.text
 	if tc.para == nil {
@@ -122,7 +202,7 @@ func hitTestTextNodeLines(
 	}
 	para := tc.para
 	if para == nil {
-		return 0, text.AffinityStrong, false, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 	}
 	scale = normalizeScale(scale)
 	invScale := 1 / scale
@@ -130,12 +210,16 @@ func hitTestTextNodeLines(
 	if len(para.Lines) == 0 {
 		dy = axisDist(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height)
 		dx = axisDist(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width)
-		return 0, text.AffinityStrong, false, dy, dx, true
+		clamped := Point{
+			X: clampFloat32(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width),
+			Y: clampFloat32(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height),
+		}
+		return 0, text.AffinityStrong, false, dy, dx, clamped, true
 	}
 	bestDY := float32(math.Inf(1))
 	bestDX := float32(math.Inf(1))
 	bestLineIdx := -1
-	var bestOriginX float32
+	var bestOriginX, bestLineTop, bestLineW, bestLineH float32
 	for li := range para.Lines {
 		line := &para.Lines[li]
 		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
@@ -151,16 +235,23 @@ func hitTestTextNodeLines(
 			bestDX = curDX
 			bestLineIdx = li
 			bestOriginX = originX
+			bestLineTop = lineTop
+			bestLineW = lineW
+			bestLineH = lineH
 		}
 	}
 	if bestLineIdx < 0 {
-		return 0, text.AffinityStrong, false, 0, 0, false
+		return 0, text.AffinityStrong, false, 0, 0, Point{}, false
 	}
 	line := &para.Lines[bestLineIdx]
 	lineLocalPhysX := (contentPt.X - bestOriginX) * scale
 	off, aff := line.IndexAtX(lineLocalPhysX)
 	aff, softLineEnd = normalizeSoftWrapLineEnd(para, bestLineIdx, off, aff)
-	return off, aff, softLineEnd, bestDY, bestDX, true
+	clamped := Point{
+		X: clampFloat32(contentPt.X, bestOriginX, bestOriginX+bestLineW),
+		Y: clampFloat32(contentPt.Y, bestLineTop, bestLineTop+bestLineH),
+	}
+	return off, aff, softLineEnd, bestDY, bestDX, clamped, true
 }
 
 // normalizeSoftWrapLineEnd classifies whether (lineIdx, off, aff) lands at a
@@ -211,13 +302,11 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 		if !inside {
 			continue
 		}
-		shift := nodeScrollShiftFromAncestors(t, part, scale)
-		visWin := nodeWindowVisibleRect(t, part)
-		if visWin.Empty() {
+		visContent, _, okVis := textParticipantVisibleContentBox(t, part, scale)
+		if !okVis {
 			continue
 		}
-		visContent := shiftRect(visWin, shift.X, shift.Y)
-		if off, aff, softEnd, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
+		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
 			return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
 		}
 	}
@@ -227,16 +316,31 @@ func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos P
 	bestDX := float32(math.Inf(1))
 	var best textLineHitResult
 	for _, part := range parts {
-		visWin := nodeWindowVisibleRect(t, part)
-		if visWin.Empty() {
+		visContent, has25D, okVis := textParticipantVisibleContentBox(t, part, scale)
+		if !okVis {
 			continue
 		}
-		shift := nodeScrollShiftFromAncestors(t, part, scale)
-		contentPt := winPos.Add(shift)
-		visContent := shiftRect(visWin, shift.X, shift.Y)
-		off, aff, softEnd, dy, dx, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
+		var contentPt Point
+		if has25D {
+			var okPt bool
+			contentPt, okPt = windowToNodeHitPoint(t, part, winPos)
+			if !okPt {
+				continue
+			}
+		} else {
+			contentPt = winPos.Add(nodeScrollShiftFromAncestors(t, part, scale))
+		}
+		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
 		if !ok {
 			continue
+		}
+		if has25D {
+			winClamped, okProj := nodeSameLayerAffine2D(t, part).apply(clampedPt)
+			if !okProj {
+				continue
+			}
+			dy = float32(math.Abs(float64(winPos.Y - winClamped.Y)))
+			dx = float32(math.Abs(float64(winPos.X - winClamped.X)))
 		}
 		if !best.found || dy < bestDY || (dy == bestDY && dx < bestDX) {
 			bestDY = dy
@@ -349,15 +453,21 @@ func (p *framePipeline) readOnlyCaretWindowX(n *RenderNode, off int, aff text.Af
 	p.ensureTextParagraphForBounds(n, scale)
 	tc := n.cold.text
 	contentX, contentY, availW := textContentBox(n)
-	shiftX := nodeScrollShiftFromAncestors(p.tree, n, scale).X
-	if tc.para == nil || len(tc.para.Lines) == 0 {
-		return contentX - shiftX
+	caretContentX := contentX
+	if tc.para != nil && len(tc.para.Lines) > 0 {
+		invScale := 1 / scale
+		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
+		line := &tc.para.Lines[li]
+		originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		caretContentX = originX + line.CaretXAffinity(off, aff)*invScale
 	}
-	invScale := 1 / scale
-	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), aff, softLineEnd)
-	line := &tc.para.Lines[li]
-	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
-	return originX + line.CaretXAffinity(off, aff)*invScale - shiftX
+	if nodeChainHas25D(n) {
+		xf := nodeSameLayerAffine2D(p.tree, n)
+		if xf.b == 0 && xf.c == 0 && xf.a > 0 && isFinite64(xf.a) && isFinite64(xf.tx) {
+			return float32(xf.a*float64(caretContentX) + xf.tx)
+		}
+	}
+	return caretContentX - nodeScrollShiftFromAncestors(p.tree, n, scale).X
 }
 
 func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, goalWinX float32) (int, text.Affinity, bool) {
@@ -370,6 +480,12 @@ func (p *framePipeline) readOnlyLineOffsetAtWindowX(n *RenderNode, lineIdx int, 
 	invScale := 1 / scale
 	contentX, contentY, availW := textContentBox(n)
 	goalContentX := goalWinX + nodeScrollShiftFromAncestors(p.tree, n, scale).X
+	if nodeChainHas25D(n) {
+		xf := nodeSameLayerAffine2D(p.tree, n)
+		if xf.b == 0 && xf.c == 0 && xf.a > 0 && isFinite64(xf.a) && isFinite64(xf.tx) {
+			goalContentX = float32((float64(goalWinX) - xf.tx) / xf.a)
+		}
+	}
 	line := &tc.para.Lines[lineIdx]
 	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	off, aff := line.IndexAtX((goalContentX - originX) * scale)

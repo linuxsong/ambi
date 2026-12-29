@@ -4368,3 +4368,331 @@ func TestReadOnlySelectionR4Regressions(t *testing.T) {
 		roSendMouseUp(hc, Point{X: ptLink.X + 24, Y: ptLink.Y})
 	})
 }
+
+func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
+	t.Run("P1_1_Scale2RightHalfAndRotation90VisualDragAndFailClosedZeroScaleAndClip05AndPass2Arbitration", func(t *testing.T) {
+		// (a) ScaleEffect(2.0).EffectOrigin(0, 0): clicking/dragging in the visually scaled right half
+		// (window X well beyond layout bounds.Width) selects the right half of the text accurately.
+		hcScale := newROSelHC(
+			WithID("f25d_s2_scope", SelectionScope(
+				Div(
+					Text("0123456789").ID("f25d_s2_txt").Style(NewStyle().Width(100).Height(24).Build()),
+				).Style(NewStyle().Width(100).Height(24).ScaleEffect(2.0).EffectOrigin(0, 0).Build()),
+			)),
+			260, 100, 1, true,
+		)
+		defer hcScale.Close()
+		s2Txt := roLookupNode(t, hcScale, "f25d_s2_txt")
+		hcScale.win.pipeline.ensureTextParagraphForBounds(s2Txt, 1)
+		s2Line := &s2Txt.cold.text.para.Lines[0]
+		// Visual width is 2x layout line width; pick start at ~50% visual and end near ~95% visual.
+		cX, cY, cW := textContentBox(s2Txt)
+		oX, lTop, lH, _ := richLineMetrics(s2Txt.cold.text, s2Line, cX, cY, cW, 1)
+		xf2 := nodeSameLayerAffine2D(hcScale.win.pipeline.tree, s2Txt)
+		midWin, ok1 := xf2.apply(Point{X: oX + s2Line.Width*0.5, Y: lTop + lH*0.5})
+		endWin, ok2 := xf2.apply(Point{X: oX + s2Line.Width*0.95, Y: lTop + lH*0.5})
+		if !ok1 || !ok2 {
+			t.Fatal("failed to project ScaleEffect(2) endpoints")
+		}
+		if endWin.X <= s2Txt.bounds.X+s2Line.Width {
+			t.Fatalf("expected scaled right-half win X (%v) beyond unscaled text end (%v)", endWin.X, s2Txt.bounds.X+s2Line.Width)
+		}
+		roSendMouseDown(hcScale, midWin, ModifierNone, 1)
+		roSendMouseMove(hcScale, endWin, PointerButtonsPrimary)
+		roSendMouseUp(hcScale, endWin)
+		hcScale.Settle()
+		snap2, okSnap2 := roSemTree(hcScale).TextSelection()
+		if !okSnap2 || !strings.Contains(snap2.PlainText, "678") {
+			t.Fatalf("ScaleEffect(2) right-half drag = %q (ok=%v), want substring '678'", snap2.PlainText, okSnap2)
+		}
+		// Non-finite window point under 2.5D must Fail-Closed in both Pass 1 and Pass 2.
+		if hit := hcScale.win.pipeline.hitTestScopeParticipants(roLookupNode(t, hcScale, "f25d_s2_scope"), Point{X: float32(math.NaN()), Y: 0}); hit.found {
+			t.Fatalf("non-finite point under 2.5D must fail closed, got %+v", hit)
+		}
+
+		// (b) RotationEffect(math.Pi/2): text laid out horizontally runs vertically in window space;
+		// dragging vertically along the visual baseline selects the text cleanly.
+		hcRot := newROSelHC(
+			WithID("f25d_rot_scope", SelectionScope(
+				Div(
+					Text("ABCDEFGH").ID("f25d_rot_txt").Style(NewStyle().Width(100).Height(24).Build()),
+				).Style(NewStyle().MarginLeft(80).MarginTop(60).Width(100).Height(24).RotationEffect(float32(math.Pi/2)).Build()),
+			)),
+			260, 220, 1, true,
+		)
+		defer hcRot.Close()
+		rotTxt := roLookupNode(t, hcRot, "f25d_rot_txt")
+		hcRot.win.pipeline.ensureTextParagraphForBounds(rotTxt, 1)
+		rotLine := &rotTxt.cold.text.para.Lines[0]
+		rcX, rcY, rcW := textContentBox(rotTxt)
+		roX, rlTop, rlH, _ := richLineMetrics(rotTxt.cold.text, rotLine, rcX, rcY, rcW, 1)
+		xfRot := nodeSameLayerAffine2D(hcRot.win.pipeline.tree, rotTxt)
+		rotStartWin, okR1 := xfRot.apply(Point{X: roX + 2, Y: rlTop + rlH*0.5})
+		rotEndWin, okR2 := xfRot.apply(Point{X: roX + rotLine.Width - 2, Y: rlTop + rlH*0.5})
+		if !okR1 || !okR2 {
+			t.Fatal("failed to project RotationEffect(pi/2) endpoints")
+		}
+		if math.Abs(float64(rotEndWin.Y-rotStartWin.Y)) <= math.Abs(float64(rotEndWin.X-rotStartWin.X)) {
+			t.Fatalf("expected vertical visual axis after pi/2 rotation: start=%+v end=%+v", rotStartWin, rotEndWin)
+		}
+		roSendMouseDown(hcRot, rotStartWin, ModifierNone, 1)
+		roSendMouseMove(hcRot, rotEndWin, PointerButtonsPrimary)
+		roSendMouseUp(hcRot, rotEndWin)
+		hcRot.Settle()
+		snapRot, okRot := roSemTree(hcRot).TextSelection()
+		if !okRot || len(snapRot.PlainText) < 4 {
+			t.Fatalf("RotationEffect(pi/2) vertical drag = %q (ok=%v), want >=4 chars", snapRot.PlainText, okRot)
+		}
+
+		// (c) ScaleEffect(0) sibling Fail-Closed in BOTH Pass 1 and Pass 2 (plus clipped & scrollable 2.5D ancestor coverage).
+		hcZero := newROSelHC(
+			SelectionScope(Column(
+				Div(
+					Text("ZeroCollapsed").ID("f25d_z_txt").Style(NewStyle().Width(100).Height(24).Build()),
+				).Style(NewStyle().Width(100).Height(24).ScaleEffect(0).Build()),
+				Div(
+					Text("LiveSibling").ID("f25d_live_txt").Style(NewStyle().Width(100).Height(24).Build()),
+				).Style(NewStyle().MarginTop(30).Width(100).Height(24).Build()),
+			).ID("f25d_z_scope")),
+			220, 140, 1, true,
+		)
+		defer hcZero.Close()
+		zScope := roLookupNode(t, hcZero, "f25d_z_scope")
+		zTxt := roLookupNode(t, hcZero, "f25d_z_txt")
+		liveTxt := roLookupNode(t, hcZero, "f25d_live_txt")
+		// Direct Pass 1 pointInNodeRoundedAndClips on ScaleEffect(0) must Fail-Closed.
+		if _, inside := pointInNodeRoundedAndClips(hcZero.win.pipeline.tree, zTxt, Point{X: 20, Y: 10}, 1); inside {
+			t.Fatal("ScaleEffect(0) node must Fail-Closed in pointInNodeRoundedAndClips")
+		}
+		// Pass 2 nearest projection right at zTxt's layout origin must skip zTxt and resolve to liveTxt.
+		if hit := hcZero.win.pipeline.hitTestScopeParticipants(zScope, Point{X: 20, Y: 10}); !hit.found || hit.node != liveTxt {
+			t.Fatalf("Pass 2 must skip ScaleEffect(0) sibling: got hit=%+v want liveTxt(%d)", hit, liveTxt.id)
+		}
+		// Solo ScaleEffect(0) scope returns found=false (never selects collapsed node).
+		hcSoloZero := newROSelHC(
+			WithID("f25d_sz_scope", SelectionScope(
+				Div(
+					Text("SoloZero").ID("f25d_sz_txt").Style(NewStyle().Width(100).Height(24).Build()),
+				).Style(NewStyle().Width(100).Height(24).ScaleEffect(0).Build()),
+			)),
+			200, 100, 1, true,
+		)
+		defer hcSoloZero.Close()
+		szScope := roLookupNode(t, hcSoloZero, "f25d_sz_scope")
+		if hit := hcSoloZero.win.pipeline.hitTestScopeParticipants(szScope, Point{X: 20, Y: 10}); hit.found {
+			t.Fatalf("solo ScaleEffect(0) scope must fail closed, got %+v", hit)
+		}
+
+		// (d) ScaleEffect(0.5) viewport clipping + scrollable 2.5D ancestor clip check:
+		// Layout width 300 fits inside viewport 200 when scaled 0.5x from origin (0,0) -> visual width 150,
+		// so text beyond unscaled x=200 (e.g. local x=240 -> visual x=120) remains visible and hit-testable,
+		// while a ScrollView + clip box under 2.5D clips points outside the clip rect.
+		sCtrl := NewScrollController()
+		hcHalf := newROSelHC(
+			WithID("f25d_half_scope", SelectionScope(
+				Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: sCtrl,
+						Child:      Text("0123456789abcdefghijklmnopqrstuvwxyz").ID("f25d_half_txt").Style(NewStyle().Width(300).Height(24).Build()),
+					}).Style(NewStyle().Width(300).Height(30).Build()),
+				).Style(NewStyle().Width(300).Height(30).ScaleEffect(0.5).EffectOrigin(0, 0).Build()),
+			)),
+			200, 100, 1, true,
+		)
+		defer hcHalf.Close()
+		sCtrl.ScrollTo(&Cx{app: hcHalf.win.app, win: hcHalf.win}, Point{X: 10}, ScrollOptions{})
+		hcHalf.Settle()
+		halfScope := roLookupNode(t, hcHalf, "f25d_half_scope")
+		halfTxt := roLookupNode(t, hcHalf, "f25d_half_txt")
+		visBox, has25D, okVis := textParticipantVisibleContentBox(hcHalf.win.pipeline.tree, halfTxt, 1)
+		if !okVis || !has25D || visBox.Width < 250 {
+			t.Fatalf("ScaleEffect(0.5) visible content box should span scaled viewport (~300), got %+v has25D=%v ok=%v", visBox, has25D, okVis)
+		}
+		// Point outside ancestor clip (Y=40 > scaled height 15) must fail pointInNodeRoundedAndClips25D clip check.
+		if _, inside := pointInNodeRoundedAndClips(hcHalf.win.pipeline.tree, halfTxt, Point{X: 50, Y: 40}, 1); inside {
+			t.Fatal("point outside clipped 2.5D ScrollView must return inside=false")
+		}
+		// Visual X=120 corresponds to local X=240+10=250 -> must hit right side of text directly in Pass 1!
+		if hit := hcHalf.win.pipeline.hitTestScopeParticipants(halfScope, Point{X: 120, Y: 6}); !hit.found || hit.node != halfTxt || hit.offset < 15 {
+			t.Fatalf("ScaleEffect(0.5) hit at visual X=120 = %+v, want halfTxt offset>=15", hit)
+		}
+		// Out-of-clip 2.5D node (positioned completely beyond viewport even after ScaleEffect(0.5)) fails visBox cleanly.
+		hcOff := newROSelHC(
+			WithID("f25d_off_scope", SelectionScope(
+				Div(
+					Text("Offscreen25D").ID("f25d_off_txt").Style(NewStyle().Width(80).Height(24).Build()),
+				).Style(NewStyle().MarginLeft(500).Width(80).Height(24).ScaleEffect(0.5).EffectOrigin(0, 0).Build()),
+			)),
+			160, 100, 1, true,
+		)
+		defer hcOff.Close()
+		offTxt := roLookupNode(t, hcOff, "f25d_off_txt")
+		if _, _, okOff := textParticipantVisibleContentBox(hcOff.win.pipeline.tree, offTxt, 1); okOff {
+			t.Fatal("offscreen 2.5D node must have empty clipped visible box")
+		}
+
+		// (e) Pass 2 cross-sibling window-space arbitration: ScaleEffect(1.0) vs ScaleEffect(10.0).
+		// Gap point is 8px in window Y from the 1.0x sibling, and 22px in window Y from the 10.0x sibling
+		// (whose local distance would falsely look like 2.2px < 8px without window-space projection!).
+		hcArb := newROSelHC(
+			SelectionScope(Column(
+				Div(
+					Text("NormalOneX").ID("f25d_arb_1x").Style(NewStyle().Width(120).Height(20).Build()),
+				).Style(NewStyle().Width(120).Height(20).Build()),
+				Div(
+					Text("BigTenX").ID("f25d_arb_10x").Style(NewStyle().Width(30).Height(10).Build()),
+				).Style(NewStyle().MarginTop(30).Width(30).Height(10).ScaleEffect(10.0).EffectOrigin(0, 0).Build()),
+			).ID("f25d_arb_scope")),
+			400, 260, 1, true,
+		)
+		defer hcArb.Close()
+		arbScope := roLookupNode(t, hcArb, "f25d_arb_scope")
+		arb1x := roLookupNode(t, hcArb, "f25d_arb_1x")
+		arb10x := roLookupNode(t, hcArb, "f25d_arb_10x")
+		// 1x bottom is Y=20; 10x top is Y=50. Gap point Y=28 is 8px from 1x and 22px from 10x (2.2px local!).
+		if hit := hcArb.win.pipeline.hitTestScopeParticipants(arbScope, Point{X: 15, Y: 28}); !hit.found || hit.node != arb1x {
+			t.Fatalf("Pass 2 window-space arbitration at Y=28 picked %v (want 1x=%d, not 10x=%d)", hit.node, arb1x.id, arb10x.id)
+		}
+		// Gap point Y=46 is 26px from 1x and 4px from 10x -> must pick 10x in unified window space.
+		if hit := hcArb.win.pipeline.hitTestScopeParticipants(arbScope, Point{X: 15, Y: 46}); !hit.found || hit.node != arb10x {
+			t.Fatalf("Pass 2 window-space arbitration at Y=46 picked %v (want 10x=%d)", hit.node, arb10x.id)
+		}
+	})
+
+	t.Run("P2_1_PrePONRRollbackSyncsTextColdRedactedBothDirections", func(t *testing.T) {
+		privState := NewState(false)
+		opaState := NewState[float32](1.0)
+		hc := newROSelHC(
+			ErrorBoundary(
+				func(*Cx) Element {
+					panic("enter-fallback-for-redaction-tx")
+				},
+				func(error, func()) Element {
+					return Func(func(cx *Cx) Element {
+						txt := Text("TopSecretPayload").ID("f25d_red_txt").
+							Style(NewStyle().Width(160).Height(24).Build()).
+							Paint(PaintBindings{Opacity: opaState})
+						if privState.Get(cx) {
+							txt = txt.Private()
+						}
+						return WithID("f25d_red_scope", SelectionScope(Div(txt)))
+					})
+				},
+			),
+			240, 100, 1, false,
+		)
+		defer hc.Close()
+
+		redTxt := roLookupNode(t, hc, "f25d_red_txt")
+		redScope := roLookupNode(t, hc, "f25d_red_scope")
+		if redTxt.flags&flagInErrorFallback == 0 || redTxt.flags&flagRedacted != 0 || redTxt.cold.text.redacted {
+			t.Fatalf("initial fallback state mismatch: flags=%#x tc.redacted=%v", redTxt.flags, redTxt.cold.text.redacted)
+		}
+
+		// Direction 1: Private false -> true rolls back at beforePublishStepHook(2) -> tc.redacted must revert to false!
+		privState.Set(true)
+		opaState.Set(0.8)
+		hc.win.pipeline.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("f25d-pre-ponr-abort-1")
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			hc.Frame()
+		}()
+		hc.win.pipeline.beforePublishStepHook = nil
+		if (redTxt.flags&flagRedacted != 0) != redTxt.cold.text.redacted || redTxt.cold.text.redacted {
+			t.Fatalf("rollback false->true desynced redacted: flagRedacted=%v tc.redacted=%v",
+				redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
+		}
+		// Hit-test must still succeed immediately after rollback (not falsely blocked by stale tc.redacted=true).
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 12, Y: redTxt.bounds.Y + 10}); !hit.found || hit.node != redTxt {
+			t.Fatalf("hitTest after false->true rollback failed: %+v", hit)
+		}
+
+		// Commit Private=true cleanly.
+		hc.Settle()
+		if redTxt.flags&flagRedacted == 0 || !redTxt.cold.text.redacted {
+			t.Fatalf("expected committed redacted=true: flag=%v tc=%v", redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
+		}
+
+		// Direction 2: Private true -> false rolls back at beforePublishStepHook(2) -> tc.redacted must revert to true!
+		privState.Set(false)
+		opaState.Set(0.9)
+		hc.win.pipeline.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("f25d-pre-ponr-abort-2")
+			}
+		}
+		func() {
+			defer func() { _ = recover() }()
+			hc.Frame()
+		}()
+		hc.win.pipeline.beforePublishStepHook = nil
+		if (redTxt.flags&flagRedacted != 0) != redTxt.cold.text.redacted || !redTxt.cold.text.redacted {
+			t.Fatalf("rollback true->false desynced redacted: flagRedacted=%v tc.redacted=%v",
+				redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
+		}
+		// Hit-test must remain blocked immediately after rollback (never leaking redacted text before next frame).
+		if hit := hc.win.pipeline.hitTestScopeParticipants(redScope, Point{X: redTxt.bounds.X + 12, Y: redTxt.bounds.Y + 10}); hit.found {
+			t.Fatalf("hitTest after true->false rollback leaked redacted text: %+v", hit)
+		}
+	})
+
+	t.Run("P2_2_VerticalGoalXAxisAlignedScale2AndRotationFallbackNoNaN", func(t *testing.T) {
+		// Axis-aligned ScaleEffect(2.0).EffectOrigin(0,0) top sibling -> unscaled bottom sibling:
+		// offset 5 on 2x scaled top projects to ~2x window X, so Shift+Down lands well past offset 5 on bottom,
+		// and Shift+Up back onto 2x scaled top divides by 2 back near offset 5.
+		hc := newROSelHC(
+			SelectionScope(Column(
+				Div(
+					Text("0123456789abcdefghij").ID("f25d_g_top").Style(NewStyle().Width(180).Height(22).Build()),
+				).Style(NewStyle().Width(180).Height(22).ScaleEffect(2.0).EffectOrigin(0, 0).Build()),
+				Text("0123456789abcdefghij").ID("f25d_g_bot").Style(NewStyle().MarginTop(30).Width(360).Height(22).Build()),
+				Div(
+					Text("0123456789abcdefghij").ID("f25d_g_rot").Style(NewStyle().Width(120).Height(22).Build()),
+				).Style(NewStyle().MarginTop(30).Width(120).Height(22).RotationEffect(float32(math.Pi/2)).Build()),
+			).ID("f25d_g_scope")),
+			400, 260, 1, true,
+		)
+		defer hc.Close()
+
+		scope := roLookupNode(t, hc, "f25d_g_scope")
+		topNode := roLookupNode(t, hc, "f25d_g_top")
+		botNode := roLookupNode(t, hc, "f25d_g_bot")
+		rotNode := roLookupNode(t, hc, "f25d_g_rot")
+
+		hc.Focus(uint64(scope.id))
+		hc.Settle()
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scope.id,
+				TextSelectionBoundary{NodeID: topNode.id, Offset: 0},
+				TextSelectionBoundary{NodeID: topNode.id, Offset: 5},
+			)
+		})
+		hc.Settle()
+
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != botNode.id || hc.win.textSel.focus.offset < 8 {
+			t.Fatalf("Shift+Down from 2x scaled top@5 landed at %+v, want botNode offset>=8 (2x visual X)", hc.win.textSel.focus)
+		}
+		roSendKey(hc, KeyUp, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.focus.nodeID != topNode.id || hc.win.textSel.focus.offset < 4 || hc.win.textSel.focus.offset > 6 {
+			t.Fatalf("Shift+Up back onto 2x scaled top landed at %+v, want topNode offset near 5", hc.win.textSel.focus)
+		}
+
+		// RotationEffect(pi/2): readOnlyCaretWindowX and readOnlyLineOffsetAtWindowX fall back cleanly without NaN/degeneration.
+		rotWinX := hc.win.pipeline.readOnlyCaretWindowX(rotNode, 5, text.AffinityStrong, false)
+		if !isFinite(rotWinX) {
+			t.Fatalf("RotationEffect(pi/2) readOnlyCaretWindowX returned non-finite %v", rotWinX)
+		}
+		rotOff, _, _ := hc.win.pipeline.readOnlyLineOffsetAtWindowX(rotNode, 0, rotWinX)
+		if rotOff < 4 || rotOff > 6 {
+			t.Fatalf("RotationEffect(pi/2) layout-flow fallback offset = %d, want near 5", rotOff)
+		}
+	})
+}

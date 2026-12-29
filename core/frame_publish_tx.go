@@ -323,6 +323,9 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
 	recomputeStyleDerivedHotFlags(&n.flags)
+	if n.kind == kindText && n.cold != nil && n.cold.text != nil {
+		n.cold.text.redacted = n.flags&flagRedacted != 0
+	}
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)

@@ -7,9 +7,6 @@ func checkmarkCanvas(size float32) core.Element {
 	c := core.Canvas(func(p *core.Painter) {
 		sz := p.Size()
 		w, h := sz.Width, sz.Height
-		if w <= 0 || h <= 0 {
-			return
-		}
 		path := core.NewPath().
 			MoveTo(w*0.22, h*0.52).
 			LineTo(w*0.42, h*0.74).
@@ -29,14 +26,21 @@ func minusDashCanvas(size float32) core.Element {
 	c := core.Canvas(func(p *core.Painter) {
 		sz := p.Size()
 		w, h := sz.Width, sz.Height
-		if w <= 0 || h <= 0 {
-			return
-		}
 		stroke := core.Stroke{
 			Width: max(float32(1.8), h*0.14),
 			Cap:   core.CapRound,
 		}
 		p.StrokeLine(w*0.24, h*0.5, w*0.76, h*0.5, stroke, p.TextColor().Color())
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func radioDotCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		d := min(sz.Width, sz.Height)
+		p.FillCircle(sz.Width/2, sz.Height/2, d*0.22, p.TextColor().Color())
 	}).Style(st)
 	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
 }

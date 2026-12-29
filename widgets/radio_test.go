@@ -1,0 +1,422 @@
+package widgets_test
+
+import (
+	"errors"
+	"math"
+	"math/cmplx"
+	"slices"
+	"testing"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
+)
+
+type radioChildCounter struct {
+	builds *int
+}
+
+func (c *radioChildCounter) Build(cx *core.Cx) core.Element {
+	if !core.IsVerifyReadOnly(cx) {
+		*c.builds++
+	}
+	return widgets.Radio("b").ID("rad-b").Text("Option B").Element()
+}
+
+type nanStruct struct {
+	Tag int
+	N   float64
+}
+
+func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fresh_closure_builds_plus_0_equalBinding_7_fields_roving_and_actions", func(t *testing.T) {
+		t.Parallel()
+		act1 := core.NewActionOf[string]("radio.choose1", core.Mutate)
+		act2 := core.NewActionOf[string]("radio.choose2", core.Mutate)
+		var events []string
+
+		app := core.NewApp()
+		app.On(act1.Handle(func(_ *core.Cx, v string) error {
+			events = append(events, "act1:"+v)
+			return nil
+		}))
+		app.On(act2.Handle(func(_ *core.Cx, v string) error {
+			events = append(events, "act2:"+v)
+			return nil
+		}))
+
+		selected := core.NewState("a")
+		gen := core.NewState(1)
+		hasOnSelect := core.NewState(true)
+		useAct2 := core.NewState(false)
+		grpDisabled := core.NewState(false)
+		grpReadOnly := core.NewState(false)
+		grpInvalid := core.NewState(false)
+		childBuilds := 0
+
+		grpRef := core.NewRef()
+		radARef := core.NewRef()
+		radBRef := core.NewRef()
+		grpGK := core.NewGlobalKey()
+		radGK := core.NewGlobalKey()
+
+		circlePart := core.PartStyle{
+			Checked: core.NewStyle().BorderColor(core.ColorAccent).Build(),
+		}
+
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(320, 320),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				curGen := gen.Get(cx)
+				act := act1
+				if useAct2.Get(cx) {
+					act = act2
+				}
+				rg := widgets.RadioGroup(selected.Get(cx),
+					widgets.Radio("a").ID("rad-a").Text("Option A").Ref(radARef).Private().
+						ScopeID("ra").Key("rak").GlobalKey(radGK).CircleStyle(circlePart).
+						Paint(core.PaintBindings{}).Style(core.NewStyle().Margin(1).Build()).Element(),
+					core.Mount(func(*core.InitContext) *radioChildCounter {
+						return &radioChildCounter{builds: &childBuilds}
+					}),
+				).Child(
+					widgets.Radio("c").ID("rad-c").Text("Option C").Wrap(2).Element(),
+					widgets.Radio("d").ID("rad-d").Text("Disabled Opt").Disabled(true).Element(),
+					widgets.Radio("e").ID("rad-e").Text("Suppressed").Label("").Element(),
+				).
+					ID("rg-main").
+					Label("Choices").
+					Action(act).
+					Disabled(grpDisabled.Get(cx)).
+					ReadOnly(grpReadOnly.Get(cx)).
+					Invalid(grpInvalid.Get(cx)).
+					Ref(grpRef).Private().ScopeID("rgs").Key("rgk").GlobalKey(grpGK).
+					Paint(core.PaintBindings{}).Style(core.NewStyle().Padding(4).Build())
+				if hasOnSelect.Get(cx) {
+					rg.OnSelect(func(_ *core.Cx, v string) {
+						events = append(events, "gen"+string(rune('0'+curGen))+":"+v)
+						selected.Set(v)
+					})
+				}
+				return core.Column(
+					widgets.Button("Before").ID("btn-before").Element(),
+					rg.Element(),
+					widgets.Button("After").ID("btn-after").Element(),
+				)
+			})),
+		)
+		defer h.Close()
+		_ = radBRef
+
+		if childBuilds != 1 {
+			t.Fatalf("initial childBuilds = %d, want 1", childBuilds)
+		}
+		if !grpRef.NodeID().Valid() || !radARef.NodeID().Valid() {
+			t.Fatal("grpRef and radARef must bind")
+		}
+		// Explicit Label("") suppresses visible text on Radio.
+		if eSem, _ := h.SemanticTree().Find("rgs/rad-e"); eSem.Label() != "" {
+			t.Fatalf(`Radio.Label("") got %q, want ""`, eSem.Label())
+		}
+
+		// Swapping OnSelect closure (gen 1 -> 2) must keep descendant Builds+0 AND invoke latest gen2 closure!
+		gen.Set(2)
+		h.Frame()
+		if childBuilds != 1 {
+			t.Fatalf("swapping OnSelect closure rebuilt descendant: childBuilds=%d, want 1 (Builds+0)", childBuilds)
+		}
+		events = nil
+		if err := h.ClickPath("rgs/rad-b"); err != nil {
+			t.Fatalf("ClickPath(rgs/rad-b): %v", err)
+		}
+		if !slices.Equal(events, []string{"gen2:b", "act1:b"}) {
+			t.Fatalf("fresh closure + action order = %v, want [gen2:b act1:b]", events)
+		}
+		if bSem, _ := h.SemanticTree().Find("rgs/rad-b"); bSem.Checked() != core.TriStateTrue {
+			t.Fatalf("rad-b checked = %v, want TriStateTrue", bSem.Checked())
+		}
+
+		// RovingActive + Tab lands directly on the selected radio ("b"), then ArrowDown moves AND activates "c"!
+		beforeInfo, _ := dev.Inspect(h, "btn-before")
+		h.Focus(beforeInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeyTab)
+		radBInfo, _ := dev.InspectPath(h, "rgs/rad-b")
+		if h.FocusedNode() != radBInfo.NodeID {
+			t.Fatalf("Tab into RadioGroup focused %d, want selected rad-b %d (RovingActive)", h.FocusedNode(), radBInfo.NodeID)
+		}
+		events = nil
+		h.Press(core.KeyDown)
+		radCInfo, _ := dev.InspectPath(h, "rgs/rad-c")
+		if h.FocusedNode() != radCInfo.NodeID {
+			t.Fatalf("ArrowDown focused %d, want rad-c %d", h.FocusedNode(), radCInfo.NodeID)
+		}
+		if !slices.Equal(events, []string{"gen2:c", "act1:c"}) {
+			t.Fatalf("ActivateOnMove ArrowDown events = %v, want [gen2:c act1:c]", events)
+		}
+
+		// Flip each remaining equalBinding field one by one (hasOnSelect, action, disabled, readOnly, invalid) + Oracle.
+		hasOnSelect.Set(false)
+		h.Frame()
+		useAct2.Set(true)
+		h.Frame()
+		events = nil
+		if err := h.ClickPath("rgs/ra/rad-a"); err != nil {
+			t.Fatalf("ClickPath(rgs/ra/rad-a): %v", err)
+		}
+		if !slices.Equal(events, []string{"act2:a"}) {
+			t.Fatalf("action2 without OnSelect events = %v, want [act2:a]", events)
+		}
+
+		grpInvalid.Set(true)
+		h.Frame()
+		if s, _ := h.SemanticTree().Find("rgs/ra/rad-a"); !s.Invalid() {
+			t.Fatal("group Invalid(true) must propagate to Radio semantics")
+		}
+
+		grpReadOnly.Set(true)
+		h.Frame()
+		events = nil
+		_ = h.ClickPath("rgs/rad-b")
+		if h.PerformAction("rgs/rad-b", "toggle", "") || len(events) != 0 {
+			t.Fatalf("ReadOnly RadioGroup leaked activation: events=%v", events)
+		}
+
+		grpReadOnly.Set(false)
+		grpDisabled.Set(true)
+		h.Settle()
+		if s, _ := h.SemanticTree().Find("rgs/rad-b"); !s.Disabled() {
+			t.Fatal("group Disabled(true) must propagate to Radio semantics")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("radio_content_named_and_unnamed_full_isolation_and_presentational_collect_text", func(t *testing.T) {
+		t.Parallel()
+		selected := core.NewState("basic")
+		delHits := 0
+		delNamedHits := 0
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.RadioGroup(selected.Get(cx),
+					// Unnamed Content Radio: presentational descendants pruned, collectText still derives plain label!
+					widgets.Radio("basic").ID("rad-unnamed").Content(
+						core.Row(
+							core.WithSemantics(core.NewSemantics().Role(core.RoleParagraph).Build(), core.Text("Basic Plan")),
+							widgets.Button("Delete").ID("del").OnClick(func(*core.Cx) { delHits++ }).Element(),
+						),
+					).Element(),
+					// Named Content Radio: explicit Label wins, descendants still 100% pruned and isolated!
+					widgets.Radio("pro").ID("rad-named").Label("Pro Tier").Content(
+						core.Row(
+							core.Text("Pro Description"),
+							widgets.Button("Remove").ID("del-named").OnClick(func(*core.Cx) { delNamedHits++ }).Element(),
+						),
+					).Element(),
+				).OnSelect(func(_ *core.Cx, v string) { selected.Set(v) }).Element()
+			}),
+			dev.WithSize(320, 200),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		st := h.SemanticTree()
+		// Both unnamed and named Content radios prune interactive descendants completely from SemanticTree.
+		if _, ok := st.Find("del"); ok {
+			t.Fatal(`Radio.Content interactive descendant "del" must be pruned from SemanticTree`)
+		}
+		if _, ok := st.Find("del-named"); ok {
+			t.Fatal(`named Radio.Content interactive descendant "del-named" must be pruned from SemanticTree`)
+		}
+		if h.PerformAction("del", "activate", "") || h.PerformAction("del-named", "activate", "") {
+			t.Fatal("PerformAction on pruned Radio.Content buttons must return false")
+		}
+		// Unnamed Content Radio still derives plain text label from presentational descendants (including RoleParagraph!).
+		unnamedSem, ok := st.Find("rad-unnamed")
+		if !ok || unnamedSem.ChildCount() != 0 || unnamedSem.Label() != "Basic Plan Delete" {
+			t.Fatalf("unnamed Radio.Content sem mismatch: ok=%v children=%d label=%q, want %q",
+				ok, unnamedSem.ChildCount(), unnamedSem.Label(), "Basic Plan Delete")
+		}
+		// Named Content Radio uses explicit Label and prunes descendants.
+		namedSem, ok := st.Find("rad-named")
+		if !ok || namedSem.ChildCount() != 0 || namedSem.Label() != "Pro Tier" {
+			t.Fatalf("named Radio.Content sem mismatch: ok=%v children=%d label=%q, want %q",
+				ok, namedSem.ChildCount(), namedSem.Label(), "Pro Tier")
+		}
+
+		// Focus/Tab isolation: neither "del" nor "del-named" appears in FocusOrder or accepts Focus.
+		delInfo, err := dev.Inspect(h, "del")
+		if err != nil {
+			t.Fatalf("Inspect(del): %v", err)
+		}
+		delNamedInfo, err := dev.Inspect(h, "del-named")
+		if err != nil {
+			t.Fatalf("Inspect(del-named): %v", err)
+		}
+		for _, fid := range h.FocusOrder() {
+			if fid == delInfo.NodeID || fid == delNamedInfo.NodeID {
+				t.Fatalf("Radio.Content button %d leaked into FocusOrder", fid)
+			}
+		}
+		h.Focus(delNamedInfo.NodeID)
+		h.Frame()
+		if h.FocusedNode() == delNamedInfo.NodeID {
+			t.Fatal("Radio.Content button must refuse programmatic focus")
+		}
+
+		// Clicking directly on "del-named" passes through IgnorePointer to select "rad-named" and NEVER fires delNamedHits!
+		h.ClickAt(delNamedInfo.Bounds.Center())
+		if delNamedHits != 0 || selected.Peek() != "pro" {
+			t.Fatalf("click on del-named: delNamedHits=%d selected=%q, want 0 / pro", delNamedHits, selected.Peek())
+		}
+		// Clicking directly on "del" selects "rad-unnamed" and NEVER fires delHits!
+		h.ClickAt(delInfo.Bounds.Center())
+		if delHits != 0 || selected.Peek() != "basic" {
+			t.Fatalf("click on del: delHits=%d selected=%q, want 0 / basic", delHits, selected.Peek())
+		}
+		// ArrowDown ActivateOnMove moves between the two Radios, never focusing inner buttons.
+		radUnnamedInfo, _ := dev.Inspect(h, "rad-unnamed")
+		radNamedInfo, _ := dev.Inspect(h, "rad-named")
+		h.Focus(radUnnamedInfo.NodeID)
+		h.Frame()
+		h.Press(core.KeyDown)
+		if h.FocusedNode() != radNamedInfo.NodeID || selected.Peek() != "pro" || delHits != 0 || delNamedHits != 0 {
+			t.Fatalf("ActivateOnMove leaked into content button: focus=%d sel=%q del=%d/%d",
+				h.FocusedNode(), selected.Peek(), delHits, delNamedHits)
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("nan_values_zero_selected_action_with_nan_and_error_sentinels", func(t *testing.T) {
+		t.Parallel()
+
+		// 1. float64(NaN), float32(NaN), complex64(NaN), complex128(NaN), struct{Tag int; N float64}{NaN} + Action.With(NaN):
+		// IEEE-754 == yields 0 selected radios AND radioSelectedEqual yields 0 Oracle mismatch!
+		actF64 := core.NewActionOf[float64]("radio.f64", core.Interact)
+		actStruct := core.NewActionOf[nanStruct]("radio.struct", core.Interact)
+		app := core.NewApp()
+		app.On(actF64.Handle(func(*core.Cx, float64) error { return nil }))
+		app.On(actStruct.Handle(func(*core.Cx, nanStruct) error { return nil }))
+
+		selStruct := core.NewState(nanStruct{Tag: 1, N: math.NaN()})
+		selF32 := core.NewState(float32(math.NaN()))
+		selC64 := core.NewState(complex64(complex(float32(1), float32(math.NaN()))))
+		selC128 := core.NewState(cmplx.NaN())
+		tick := core.NewState(0)
+
+		hNaN := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(280, 260),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				_ = tick.Get(cx)
+				return core.Column(
+					widgets.RadioGroup(math.NaN(),
+						widgets.Radio(math.NaN()).ID("f64-nan").Text("NaN").Element(),
+						widgets.Radio(1.0).ID("f64-one").Text("One").Element(),
+					).Action(actF64).Element(),
+					widgets.RadioGroup(selStruct.Get(cx),
+						widgets.Radio(nanStruct{Tag: 1, N: math.NaN()}).ID("st-nan").Text("StructNaN").Element(),
+					).Action(actStruct).Element(),
+					widgets.RadioGroup(selF32.Get(cx),
+						widgets.Radio(float32(math.NaN())).ID("f32-nan").Text("F32NaN").Element(),
+					).Element(),
+					widgets.RadioGroup(selC64.Get(cx),
+						widgets.Radio(complex64(complex(float32(1), float32(math.NaN())))).ID("c64-nan").Text("C64NaN").Element(),
+					).Element(),
+					widgets.RadioGroup(selC128.Get(cx),
+						widgets.Radio(cmplx.NaN()).ID("c128-nan").Text("C128NaN").Element(),
+					).Element(),
+				)
+			})),
+		)
+		defer hNaN.Close()
+
+		for _, id := range []string{"f64-nan", "f64-one", "st-nan", "f32-nan", "c64-nan", "c128-nan"} {
+			if sn, _ := hNaN.SemanticTree().Find(id); sn.Checked() != core.TriStateFalse {
+				t.Fatalf("NaN radio %s unexpectedly checked: %v", id, sn.Checked())
+			}
+		}
+		// Trigger another frame + change struct NaN Tag (exercises radioSelectedEqual NaN branches).
+		tick.Set(1)
+		hNaN.Frame()
+		if err := hNaN.VerifyIncremental(); err != nil {
+			t.Fatalf("NaN VerifyIncremental frame 1: %v", err)
+		}
+		selStruct.Set(nanStruct{Tag: 2, N: math.NaN()})
+		selF32.Set(2.0)
+		selC64.Set(complex(float32(2), float32(math.NaN())))
+		selC128.Set(complex(2, math.NaN()))
+		hNaN.Frame()
+		if err := hNaN.VerifyIncremental(); err != nil {
+			t.Fatalf("NaN VerifyIncremental frame 2: %v", err)
+		}
+
+		// 2. Runtime sentinel errors via core.ErrorBoundary:
+		// ErrRadioOutsideGroup, ErrRadioTypeMismatch, ErrRadioUncomparableValue (both Group and Radio).
+		checkErr := func(name string, el core.Element, want error) {
+			t.Helper()
+			var caught error
+			hErr := dev.NewHeadless(
+				core.ErrorBoundary(
+					func(*core.Cx) core.Element { return el },
+					func(err error, _ func()) core.Element {
+						caught = err
+						return core.Text("fallback")
+					},
+				),
+				dev.WithSize(160, 80),
+			)
+			defer hErr.Close()
+			if !errors.Is(caught, want) {
+				t.Fatalf("%s caught error = %v, want %v", name, caught, want)
+			}
+		}
+
+		checkErr("outside_group",
+			widgets.Radio("x").Text("Orphan").Element(),
+			widgets.ErrRadioOutsideGroup,
+		)
+		checkErr("type_mismatch",
+			widgets.RadioGroup("a", widgets.Radio(1).Text("IntInStringGroup").Element()).Element(),
+			widgets.ErrRadioTypeMismatch,
+		)
+		checkErr("group_uncomparable_selected",
+			widgets.RadioGroup[any]([]int{1}, widgets.Radio[any](1).Text("One").Element()).Element(),
+			widgets.ErrRadioUncomparableValue,
+		)
+		checkErr("radio_uncomparable_value",
+			widgets.RadioGroup[any](1, widgets.Radio[any]([]int{1}).Text("Slice").Element()).Element(),
+			widgets.ErrRadioUncomparableValue,
+		)
+
+		// Exercise radioGroupEnvKey equal when switching between RadioGroup[string] and RadioGroup[int] in same slot.
+		useInt := core.NewState(false)
+		hSwap := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				if useInt.Get(cx) {
+					return widgets.RadioGroup(1, widgets.Radio(1).Text("1").Element()).Element()
+				}
+				return widgets.RadioGroup("a", widgets.Radio("a").Text("A").Element()).Element()
+			}),
+			dev.WithSize(160, 80),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hSwap.Close()
+		useInt.Set(true)
+		hSwap.Frame()
+		if err := hSwap.VerifyIncremental(); err != nil {
+			t.Fatalf("group type swap VerifyIncremental: %v", err)
+		}
+	})
+}

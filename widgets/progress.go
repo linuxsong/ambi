@@ -176,9 +176,6 @@ func (e *ProgressBarElement) GlobalKey(key core.GlobalKey) *ProgressBarElement {
 
 func paintProgressBar(p *core.Painter, indeterminate bool, frac float32, fill core.Color) {
 	sz := p.Size()
-	if sz.Width <= 0 || sz.Height <= 0 {
-		return
-	}
 	r := sz.Height / 2
 	p.FillRoundedRect(0, 0, sz.Width, sz.Height, r, core.ColorBorder)
 	rtl := p.LayoutDirection() == core.LayoutDirectionRightToLeft
@@ -380,9 +377,6 @@ func (e *SpinnerElement) GlobalKey(key core.GlobalKey) *SpinnerElement {
 func paintSpinner(p *core.Painter, color core.Color) {
 	sz := p.Size()
 	d := min(sz.Width, sz.Height)
-	if d <= 0 {
-		return
-	}
 	ph := cyclePhase(core.AnimationTime(p), spinnerPeriod)
 	head := int(ph*spinnerDots) % spinnerDots
 	dotR := max(float32(1), d/10)

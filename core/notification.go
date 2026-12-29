@@ -302,7 +302,11 @@ func (a *App) NotificationCapabilities() NotificationCapabilities {
 	if a.isVerifyReadOnly() || !a.canAcceptWindow() {
 		return NotificationCapabilities{}
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return NotificationCapabilities{}
+	case outboundHeadless:
 		return NotificationCapabilities{
 			Supported:  true,
 			Actions:    true,
@@ -311,12 +315,17 @@ func (a *App) NotificationCapabilities() NotificationCapabilities {
 			Urgency:    true,
 			MaxActions: 4,
 		}
+	case outboundNative:
 	}
-	np, ok := a.plat.(platform.NotificationPlatform)
+	np, ok := plat.(platform.NotificationPlatform)
 	if !ok {
 		return NotificationCapabilities{}
 	}
-	return fromPlatformNotificationCapabilities(np.NotificationCapabilities())
+	caps := fromPlatformNotificationCapabilities(np.NotificationCapabilities())
+	if !ffiOutboundAllowed() {
+		return NotificationCapabilities{}
+	}
+	return caps
 }
 
 // SendNotification dispatches a system notification and reports completion
@@ -367,16 +376,26 @@ func (a *App) sendNotification(
 		fail(err)
 		return
 	}
+	plat, permit := a.acquirePlatformOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	var nativeNP platform.NotificationPlatform
-	if a.plat != nil {
+	if permit == outboundNative {
 		var ok bool
-		nativeNP, ok = a.plat.(platform.NotificationPlatform)
+		nativeNP, ok = plat.(platform.NotificationPlatform)
 		if !ok {
 			fail(ErrUnsupported)
 			return
 		}
 		if capErr := checkNativeNotificationCapabilities(a, nativeNP); capErr != nil {
+			if !ffiOutboundAllowed() {
+				return
+			}
 			fail(capErr)
+			return
+		}
+		if !ffiOutboundAllowed() {
 			return
 		}
 	}
@@ -420,7 +439,11 @@ func (a *App) sendNotification(
 	req.op = op
 
 	// Native without icon hands off directly without pending registration.
-	if a.plat != nil && frozenIcon == nil {
+	if permit == outboundNative && frozenIcon == nil {
+		if !ffiOutboundAllowed() {
+			op.abortLifecycle()
+			return
+		}
 		nativeNP.SendNotification(op.ctx, req.toPlatformSpec(nil), op.wrapPlatformDone(s))
 		return
 	}
@@ -468,15 +491,22 @@ func (a *App) commitPendingNotificationOnUI(s *appSystemOps, req *notifRequest, 
 		op.finishOnUI(encodeErr)
 		return
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		delete(s.notif.pending, req.id)
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		delete(s.notif.pending, req.id)
 		op.commitOnSuccessUI = func() {
 			s.ensureHeadlessAsync().upsertNotification(req.headlessRecord())
 		}
 		op.finishOnUI(nil)
 		return
+	case outboundNative:
 	}
-	np, ok := a.plat.(platform.NotificationPlatform)
+	np, ok := plat.(platform.NotificationPlatform)
 	if !ok {
 		delete(s.notif.pending, req.id)
 		op.finishOnUI(ErrUnsupported)
@@ -484,10 +514,18 @@ func (a *App) commitPendingNotificationOnUI(s *appSystemOps, req *notifRequest, 
 	}
 	if capErr := checkNativeNotificationCapabilities(a, np); capErr != nil {
 		delete(s.notif.pending, req.id)
+		if !ffiOutboundAllowed() {
+			op.abortLifecycle()
+			return
+		}
 		op.finishOnUI(capErr)
 		return
 	}
 	delete(s.notif.pending, req.id)
+	if !ffiOutboundAllowed() {
+		op.abortLifecycle()
+		return
+	}
 	np.SendNotification(op.ctx, req.toPlatformSpec(pngBytes), op.wrapPlatformDone(s))
 }
 
@@ -503,13 +541,24 @@ func (a *App) DismissNotification(id string) error {
 	if strings.TrimSpace(id) == "" || strings.IndexByte(id, 0) >= 0 {
 		return fmt.Errorf("%w: DismissNotification requires a valid non-empty id", ErrInvalidInput)
 	}
-	if a.plat != nil {
-		np, ok := a.plat.(platform.NotificationPlatform)
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return ErrUnavailable
+	case outboundHeadless:
+	case outboundNative:
+		np, ok := plat.(platform.NotificationPlatform)
 		if !ok {
 			return ErrUnsupported
 		}
 		if capErr := checkNativeNotificationCapabilities(a, np); capErr != nil {
+			if !ffiOutboundAllowed() {
+				return ErrUnavailable
+			}
 			return capErr
+		}
+		if !ffiOutboundAllowed() {
+			return ErrUnavailable
 		}
 		if s := a.sysOps.Load(); s != nil {
 			a.cancelPendingNotification(s, id)
@@ -535,13 +584,24 @@ func (a *App) DismissAllNotifications() error {
 	if !a.canAcceptWindow() {
 		return ErrUnavailable
 	}
-	if a.plat != nil {
-		np, ok := a.plat.(platform.NotificationPlatform)
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return ErrUnavailable
+	case outboundHeadless:
+	case outboundNative:
+		np, ok := plat.(platform.NotificationPlatform)
 		if !ok {
 			return ErrUnsupported
 		}
 		if capErr := checkNativeNotificationCapabilities(a, np); capErr != nil {
+			if !ffiOutboundAllowed() {
+				return ErrUnavailable
+			}
 			return capErr
+		}
+		if !ffiOutboundAllowed() {
+			return ErrUnavailable
 		}
 		if s := a.sysOps.Load(); s != nil {
 			a.cancelAllPendingNotifications(s)

@@ -475,6 +475,7 @@ func TestFFIFailFastDarwinWrapperZeroAlloc(t *testing.T) {
 }
 
 func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)
@@ -541,6 +542,8 @@ func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
 			return fn(0, 0, 0) == (nsRange{Location: nsNotFound})
 		}},
 	}
+	platform.EndActiveFFIGuard(g)
+	platform.ResetProcessFFIFatalForTest()
 	for _, tc := range panicCases {
 		gp := platform.NewFFIGuard(nil)
 		platform.BeginActiveFFIGuard(gp)
@@ -548,6 +551,7 @@ func TestFFIFailFastDarwinSafeFallbackValues(t *testing.T) {
 		tripped := gp.Tripped()
 		gp.DisarmWatchdog()
 		platform.EndActiveFFIGuard(gp)
+		platform.ResetProcessFFIFatalForTest()
 		if !ok || !tripped {
 			t.Fatalf("%s panic fallback ok=%v tripped=%v, want true/true", tc.name, ok, tripped)
 		}
@@ -561,6 +565,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 
 	// Decision handler: cancel invoked once on panic, once on trip, never twice if already called.
 	t.Run("WebDecision", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g)
@@ -590,6 +595,8 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 			t.Fatalf("tripped path calls=%d policy=%d, want 2/0", calls, lastPolicy)
 		}
 
+		platform.EndActiveFFIGuard(g)
+		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g2)
@@ -608,6 +615,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 
 	// Dialog & prompt handlers: cancel invoked once on panic/trip; reqID handoff completes via h.reply.
 	t.Run("WebDialogAndPrompt", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g)
@@ -649,6 +657,8 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 		h := &webHost{}
 		webDelegates[fakeDelegate] = h
 
+		platform.EndActiveFFIGuard(g)
+		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g2)
@@ -671,6 +681,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 
 	// UNUserNotificationCenter delegate handlers.
 	t.Run("UNCenterHandlers", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g)
@@ -697,6 +708,8 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 			t.Fatalf("willPresent tripped calls=%d opts=%d, want 2/0", presentCalls, presentOpts)
 		}
 
+		platform.EndActiveFFIGuard(g)
+		platform.ResetProcessFFIFatalForTest()
 		g2 := platform.NewFFIGuard(nil)
 		defer g2.DisarmWatchdog()
 		platform.BeginActiveFFIGuard(g2)
@@ -722,6 +735,7 @@ func TestFFIFailFastDarwinForeignHandlers(t *testing.T) {
 
 func TestFFIFailFastDarwinBatchAndTeardownShortCircuit(t *testing.T) {
 	a := &app{}
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	a.ffi = g
@@ -788,6 +802,7 @@ func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
 	obj2 := send(objc.ID(releaseTripSpyClass), "new")
 
 	a := &app{pendingReleases: []objc.ID{obj1, obj2}}
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	a.ffi = g
@@ -819,6 +834,7 @@ func TestFFIFailFastDarwinWithPoolPanicAndTrip(t *testing.T) {
 		t.Fatalf("withPool panic = %v, want withpool-go-panic", gotPanic)
 	}
 
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)

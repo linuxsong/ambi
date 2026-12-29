@@ -412,25 +412,25 @@ func TestWindowShareStreamZeroDeadlockRetainerOffUIAndValidateBudget(t *testing.
 
 		// Native platform missing ShareTarget.
 		app.attachPlatform(&bareNoCapPlatform{})
-		if _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnsupported) {
+		if _, _, _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("no ShareTarget err = %v", err)
 		}
 		// ShareSupport returns Unsupported / RequiresPackage.
 		app.attachPlatform(&shareOnlyNoStreamPlatform{support: platform.CapabilityUnsupported})
-		if _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnsupported) {
+		if _, _, _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("CapabilityUnsupported err = %v", err)
 		}
 		app.attachPlatform(&shareOnlyNoStreamPlatform{support: platform.CapabilityRequiresPackage})
-		if _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnavailable) {
+		if _, _, _, err := resolveNativeShareTarget(app, hc.win, false); !errors.Is(err, ErrUnavailable) {
 			t.Fatalf("CapabilityRequiresPackage err = %v", err)
 		}
 		// Streams unsupported when StreamShareTarget missing or false.
 		app.attachPlatform(&shareOnlyNoStreamPlatform{support: platform.CapabilitySupported})
-		if _, err := resolveNativeShareTarget(app, hc.win, true); !errors.Is(err, ErrUnsupported) {
+		if _, _, _, err := resolveNativeShareTarget(app, hc.win, true); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("missing StreamShareTarget err = %v", err)
 		}
 		app.attachPlatform(&asyncTestPlatform{shareSupport: platform.CapabilitySupported, shareStreams: false})
-		if _, err := resolveNativeShareTarget(app, hc.win, true); !errors.Is(err, ErrUnsupported) {
+		if _, _, _, err := resolveNativeShareTarget(app, hc.win, true); !errors.Is(err, ErrUnsupported) {
 			t.Fatalf("SupportsShareStreams=false err = %v", err)
 		}
 
@@ -1482,43 +1482,43 @@ func TestOutboundOpenURLOffUIShellFileAndF03CancelRecheck(t *testing.T) {
 		}
 
 		// Level 1: explicit live from.
-		if got := app.launchSourceWindow(hc3.win); got != p3 {
+		if got, _ := app.launchSourceWindow(hc3.win); got != p3 {
 			t.Fatalf("Level 1 launchSourceWindow = %v, want p3", got)
 		}
 		// Level 2: first visible active window (hc1 is active).
 		hc1.win.active, hc2.win.active, hc3.win.active = true, false, false
-		if got := app.launchSourceWindow(nil); got != p1 {
+		if got, _ := app.launchSourceWindow(nil); got != p1 {
 			t.Fatalf("Level 2 launchSourceWindow = %v, want p1", got)
 		}
 		// Level 3: visible lastInputWin (hc2) when no visible active window.
 		hc1.win.active = false
-		if got := app.launchSourceWindow(nil); got != p2 {
+		if got, _ := app.launchSourceWindow(nil); got != p2 {
 			t.Fatalf("Level 3 launchSourceWindow = %v, want p2", got)
 		}
 		// Level 4: first visible live window (hc1) when lastInputWin is hidden.
 		hc2.win.hidden = true
-		if got := app.launchSourceWindow(nil); got != p1 {
+		if got, _ := app.launchSourceWindow(nil); got != p1 {
 			t.Fatalf("Level 4 launchSourceWindow = %v, want p1", got)
 		}
 		// Level 5a: all hidden -> active window (hc3).
 		hc1.win.hidden, hc3.win.hidden = true, true
 		hc3.win.active = true
-		if got := app.launchSourceWindow(nil); got != p3 {
+		if got, _ := app.launchSourceWindow(nil); got != p3 {
 			t.Fatalf("Level 5a launchSourceWindow = %v, want p3", got)
 		}
 		// Level 5b: all hidden, none active -> lastInputWin (hc2).
 		hc3.win.active = false
-		if got := app.launchSourceWindow(nil); got != p2 {
+		if got, _ := app.launchSourceWindow(nil); got != p2 {
 			t.Fatalf("Level 5b launchSourceWindow = %v, want p2", got)
 		}
 		// Level 5c: all hidden, none active, no lastInputWin -> first live window (hc1).
 		app.sysOps.Load().lastInputWin = nil
-		if got := app.launchSourceWindow(nil); got != p1 {
+		if got, _ := app.launchSourceWindow(nil); got != p1 {
 			t.Fatalf("Level 5c launchSourceWindow = %v, want p1", got)
 		}
 		// Level 6: no live windows -> nil.
 		hc1.win.closed, hc2.win.closed, hc3.win.closed = true, true, true
-		if got := app.launchSourceWindow(nil); got != nil {
+		if got, _ := app.launchSourceWindow(nil); got != nil {
 			t.Fatalf("Level 6 launchSourceWindow = %v, want nil", got)
 		}
 		// Restore closed flag so t.Cleanup(Close) runs cleanly.

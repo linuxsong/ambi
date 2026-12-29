@@ -65,30 +65,33 @@ func (a *App) findLiveWindow(pred func(*Window) bool) *Window {
 	return nil
 }
 
-func (a *App) launchSourceWindow(from *Window) platform.Window {
-	if from != nil && !from.closed {
-		return from.plat
+func (a *App) launchSourceWindow(from *Window) (platform.Window, outboundPermit) {
+	if !ffiOutboundAllowed() {
+		return nil, outboundAborted
 	}
-	if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden && w.active }); w != nil {
-		return w.plat
+	var cand *Window
+	switch {
+	case from != nil && !from.closed:
+		cand = from
+	default:
+		if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden && w.active }); w != nil {
+			cand = w
+		} else if last := a.liveLastInputWindow(); last != nil && !last.hidden {
+			cand = last
+		} else if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden }); w != nil {
+			cand = w
+		} else if w := a.findLiveWindow(func(w *Window) bool { return w.active }); w != nil {
+			cand = w
+		} else if last != nil {
+			cand = last
+		} else if w := a.findLiveWindow(func(*Window) bool { return true }); w != nil {
+			cand = w
+		}
 	}
-	last := a.liveLastInputWindow()
-	if last != nil && !last.hidden {
-		return last.plat
+	if cand == nil {
+		return nil, outboundHeadless
 	}
-	if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden }); w != nil {
-		return w.plat
-	}
-	if w := a.findLiveWindow(func(w *Window) bool { return w.active }); w != nil {
-		return w.plat
-	}
-	if last != nil {
-		return last.plat
-	}
-	if w := a.findLiveWindow(func(*Window) bool { return true }); w != nil {
-		return w.plat
-	}
-	return nil
+	return cand.acquireWindowOutbound()
 }
 
 // OpenURL opens an absolute non-file URL with the host operating system's
@@ -137,10 +140,14 @@ func (a *App) openURLInternal(
 		fail(fmt.Errorf("%w: %w", ErrInvalidInput, err))
 		return
 	}
+	plat, permit := a.acquirePlatformOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	var launcher platform.Launcher
-	if a.plat != nil {
+	if permit == outboundNative {
 		var ok bool
-		launcher, ok = a.plat.(platform.Launcher)
+		launcher, ok = plat.(platform.Launcher)
 		if !ok {
 			fail(ErrUnsupported)
 			return
@@ -156,8 +163,13 @@ func (a *App) openURLInternal(
 		callerCtx:        ctx,
 		deliverUI:        deliverUI,
 	})
-	if a.plat != nil {
-		launcher.OpenURL(op.ctx, rawURL, a.launchSourceWindow(win), op.wrapPlatformDone(s))
+	if permit == outboundNative {
+		srcWin, srcPermit := a.launchSourceWindow(win)
+		if srcPermit == outboundAborted {
+			op.abortLifecycle()
+			return
+		}
+		launcher.OpenURL(op.ctx, rawURL, srcWin, op.wrapPlatformDone(s))
 		return
 	}
 	a.postOpCompletionWithLease(s, op, func() {
@@ -168,7 +180,12 @@ func (a *App) openURLInternal(
 			op.finishOnUI(ErrCanceled)
 			return
 		}
-		if a.plat == nil {
+		platNow, permitNow := a.acquirePlatformOutbound()
+		switch permitNow {
+		case outboundAborted:
+			op.abortLifecycle()
+			return
+		case outboundHeadless:
 			op.commitOnSuccessUI = func() {
 				s.ensureHeadlessAsync().recordOpenedTarget(openedTargetRecord{
 					kind: "url",
@@ -177,13 +194,19 @@ func (a *App) openURLInternal(
 			}
 			op.finishOnUI(nil)
 			return
+		case outboundNative:
 		}
-		l, ok := a.plat.(platform.Launcher)
+		l, ok := platNow.(platform.Launcher)
 		if !ok {
 			op.finishOnUI(ErrUnsupported)
 			return
 		}
-		l.OpenURL(op.ctx, rawURL, a.launchSourceWindow(win), op.wrapPlatformDone(s))
+		srcWin, srcPermit := a.launchSourceWindow(win)
+		if srcPermit == outboundAborted {
+			op.abortLifecycle()
+			return
+		}
+		l.OpenURL(op.ctx, rawURL, srcWin, op.wrapPlatformDone(s))
 	})
 }
 
@@ -346,7 +369,11 @@ func (a *App) dispatchShellFile(
 		return
 	}
 	cleanPath := filepath.Clean(rawPath)
-	if a.plat != nil && !supportsNativeShellFile(a.plat, kind) {
+	plat, permit := a.acquirePlatformOutbound()
+	if permit == outboundAborted {
+		return
+	}
+	if permit == outboundNative && !supportsNativeShellFile(plat, kind) {
 		fail(ErrUnsupported)
 		return
 	}
@@ -399,7 +426,12 @@ func (a *App) commitShellFileOnUI(
 		op.finishOnUI(fmt.Errorf("core: %s %q: %w", opName, cleanPath, statErr))
 		return
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		op.commitOnSuccessUI = func() {
 			s.ensureHeadlessAsync().recordOpenedTarget(openedTargetRecord{
 				kind: headlessKind,
@@ -408,8 +440,14 @@ func (a *App) commitShellFileOnUI(
 		}
 		op.finishOnUI(nil)
 		return
+	case outboundNative:
 	}
-	if !invokeNativeShellFile(a.plat, kind, op.ctx, cleanPath, a.launchSourceWindow(win), op.wrapPlatformDone(s)) {
+	srcWin, srcPermit := a.launchSourceWindow(win)
+	if srcPermit == outboundAborted {
+		op.abortLifecycle()
+		return
+	}
+	if !invokeNativeShellFile(plat, kind, op.ctx, cleanPath, srcWin, op.wrapPlatformDone(s)) {
 		op.finishOnUI(ErrUnsupported)
 	}
 }
@@ -424,17 +462,30 @@ func (a *App) ShareSupport() CapabilitySupport {
 	if a.isVerifyReadOnly() || !a.canAcceptWindow() {
 		return CapabilityUnsupported
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return CapabilityUnsupported
+	case outboundHeadless:
 		if s := a.sysOps.Load(); s != nil && s.headlessAsync != nil {
 			return s.headlessAsync.shareSupport
 		}
 		return CapabilitySupported
+	case outboundNative:
 	}
-	target, ok := a.plat.(platform.ShareTarget)
+	target, ok := plat.(platform.ShareTarget)
 	if !ok {
 		return CapabilityUnsupported
 	}
-	return fromPlatformCapabilitySupport(target.ShareSupport(a.launchSourceWindow(nil)))
+	srcWin, srcPermit := a.launchSourceWindow(nil)
+	if srcPermit == outboundAborted {
+		return CapabilityUnsupported
+	}
+	sup := fromPlatformCapabilitySupport(target.ShareSupport(srcWin))
+	if !ffiOutboundAllowed() {
+		return CapabilityUnsupported
+	}
+	return sup
 }
 
 type windowShareState struct {
@@ -679,25 +730,44 @@ func checkHeadlessShareSupport(s *appSystemOps) error {
 	}
 }
 
-func resolveNativeShareTarget(a *App, w *Window, hasStreams bool) (platform.ShareTarget, error) {
-	target, ok := a.plat.(platform.ShareTarget)
-	if !ok {
-		return nil, ErrUnsupported
+func resolveNativeShareTarget(a *App, w *Window, hasStreams bool) (platform.ShareTarget, platform.Window, outboundPermit, error) {
+	plat, platPermit := a.acquirePlatformOutbound()
+	pw, winPermit := w.acquireWindowOutbound()
+	if platPermit == outboundAborted || winPermit == outboundAborted {
+		return nil, nil, outboundAborted, nil
 	}
-	switch target.ShareSupport(w.plat) {
+	if platPermit != outboundNative {
+		return nil, nil, platPermit, ErrUnsupported
+	}
+	target, ok := plat.(platform.ShareTarget)
+	if !ok {
+		return nil, nil, outboundNative, ErrUnsupported
+	}
+	support := target.ShareSupport(pw)
+	if !ffiOutboundAllowed() {
+		return nil, nil, outboundAborted, nil
+	}
+	switch support {
 	case platform.CapabilitySupported:
 	case platform.CapabilityRequiresPackage:
-		return nil, ErrUnavailable
+		return nil, nil, outboundNative, ErrUnavailable
 	default:
-		return nil, ErrUnsupported
+		return nil, nil, outboundNative, ErrUnsupported
 	}
 	if hasStreams {
 		st, ok := target.(platform.StreamShareTarget)
-		if !ok || !st.SupportsShareStreams() {
-			return nil, ErrUnsupported
+		if !ok {
+			return nil, nil, outboundNative, ErrUnsupported
+		}
+		supported := st.SupportsShareStreams()
+		if !ffiOutboundAllowed() {
+			return nil, nil, outboundAborted, nil
+		}
+		if !supported {
+			return nil, nil, outboundNative, ErrUnsupported
 		}
 	}
-	return target, nil
+	return target, pw, outboundNative, nil
 }
 
 func retainShareStreams(files []shareFileItem) error {
@@ -946,16 +1016,24 @@ func (a *App) dispatchNativeShareOnUI(
 	streamFiles []platform.ShareStreamFile,
 	normAnchor platform.Rect,
 ) {
-	target, err := resolveNativeShareTarget(a, w, len(streamFiles) > 0)
+	target, pw, permit, err := resolveNativeShareTarget(a, w, len(streamFiles) > 0)
+	if permit == outboundAborted {
+		op.abortLifecycle()
+		return
+	}
 	if err != nil {
 		op.finishOnUI(err)
+		return
+	}
+	if !ffiOutboundAllowed() {
+		op.abortLifecycle()
 		return
 	}
 	data := platform.ShareData{
 		Clipboard:   spec.clipboardData(pendingImg, localPaths),
 		StreamFiles: streamFiles,
 	}
-	target.Share(op.ctx, w.plat, data, normAnchor, op.wrapPlatformDone(s))
+	target.Share(op.ctx, pw, data, normAnchor, op.wrapPlatformDone(s))
 }
 
 func (a *App) commitShareFastHeadlessOnUI(
@@ -973,7 +1051,12 @@ func (a *App) commitShareFastHeadlessOnUI(
 		op.finishOnUI(ErrCanceled)
 		return
 	}
-	if a.plat == nil {
+	_, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		if err := checkHeadlessShareSupport(s); err != nil {
 			op.finishOnUI(err)
 			return
@@ -983,6 +1066,7 @@ func (a *App) commitShareFastHeadlessOnUI(
 		}
 		op.finishOnUI(nil)
 		return
+	case outboundNative:
 	}
 	a.dispatchNativeShareOnUI(s, w, op, spec, nil, nil, nil, normAnchor)
 }
@@ -1008,7 +1092,12 @@ func (a *App) commitSharePreparedOnUI(
 		op.finishOnUI(prepErr)
 		return
 	}
-	if a.plat == nil {
+	_, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		if err := checkHeadlessShareSupport(s); err != nil {
 			op.finishOnUI(err)
 			return
@@ -1018,6 +1107,7 @@ func (a *App) commitSharePreparedOnUI(
 		}
 		op.finishOnUI(nil)
 		return
+	case outboundNative:
 	}
 	var pendingImg platform.PendingImage
 	if spec.frozenImg != nil {
@@ -1035,10 +1125,21 @@ func (a *App) dispatchShareFastPath(
 	normAnchor platform.Rect,
 ) {
 	op := req.op
-	if a.plat == nil {
+	_, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		a.postOpCompletionWithLease(s, op, func() {
 			a.commitShareFastHeadlessOnUI(s, w, req, spec, normAnchor)
 		})
+		return
+	case outboundNative:
+	}
+	pw, winPermit := w.acquireWindowOutbound()
+	if winPermit == outboundAborted || !ffiOutboundAllowed() {
+		op.abortLifecycle()
 		return
 	}
 	var streamFiles []platform.ShareStreamFile
@@ -1048,7 +1149,7 @@ func (a *App) dispatchShareFastPath(
 			streamFiles[i] = *spec.files[i].retained
 		}
 	}
-	nativeTarget.Share(op.ctx, w.plat, platform.ShareData{
+	nativeTarget.Share(op.ctx, pw, platform.ShareData{
 		Clipboard:   spec.clipboardData(nil, nil),
 		StreamFiles: streamFiles,
 	}, normAnchor, op.wrapPlatformDone(s))
@@ -1079,14 +1180,22 @@ func (a *App) shareFromWindow(
 		fail(err)
 		return
 	}
+	_, permit := a.acquirePlatformOutbound()
 	var nativeTarget platform.ShareTarget
-	if a.plat == nil {
+	switch permit {
+	case outboundAborted:
+		return
+	case outboundHeadless:
 		if err := checkHeadlessShareSupport(s); err != nil {
 			fail(err)
 			return
 		}
-	} else {
-		nativeTarget, err = resolveNativeShareTarget(a, w, spec.hasStreams)
+	case outboundNative:
+		var targetPermit outboundPermit
+		nativeTarget, _, targetPermit, err = resolveNativeShareTarget(a, w, spec.hasStreams)
+		if targetPermit == outboundAborted {
+			return
+		}
 		if err != nil {
 			fail(err)
 			return
@@ -1121,7 +1230,7 @@ func (a *App) shareFromWindow(
 	a.cancelActiveShare(w, w.share.active)
 	w.share.active = req
 
-	needBG := hasLocalOrDeferredFile(spec.files) || (a.plat == nil && spec.hasStreams) || spec.frozenImg != nil
+	needBG := hasLocalOrDeferredFile(spec.files) || (permit == outboundHeadless && spec.hasStreams) || spec.frozenImg != nil
 	if !needBG {
 		a.dispatchShareFastPath(s, w, req, spec, nativeTarget, normAnchor)
 		return

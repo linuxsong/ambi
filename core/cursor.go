@@ -779,9 +779,15 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 		if w.cursor.hasCommitted && w.cursor.committed == next {
 			continue
 		}
-		if w.plat != nil {
-			w.plat.SetCursor(toPlatformCursor(next))
-			if w.cursorEpochStale(startEpoch) {
+		switch pw, permit := w.acquireWindowOutbound(); permit {
+		case outboundAborted:
+			w.cursor.phase = cursorFlushIdle
+			normalExit = true
+			return progressed
+		case outboundHeadless:
+		case outboundNative:
+			pw.SetCursor(toPlatformCursor(next))
+			if !ffiOutboundAllowed() || w.cursorEpochStale(startEpoch) {
 				normalExit = true
 				return true
 			}

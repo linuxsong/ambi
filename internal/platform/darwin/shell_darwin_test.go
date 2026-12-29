@@ -1859,6 +1859,7 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 
 			// drainOutboundOnShutdown stops before invoking subsequent callbacks when ffiTripped() turns true.
 			aFFI := &app{}
+			defer platform.ResetProcessFFIFatalForTest()
 			g := platform.NewFFIGuard(nil)
 			defer g.DisarmWatchdog()
 			aFFI.ffi = g
@@ -1872,6 +1873,7 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 				ffiOrder = append(ffiOrder, 2)
 			})
 			aFFI.drainOutboundOnShutdown()
+			platform.ResetProcessFFIFatalForTest()
 			if !slices.Equal(ffiOrder, []int{1}) {
 				t.Errorf("drainOutboundOnShutdown ignored ffiTripped: order=%v", ffiOrder)
 			}

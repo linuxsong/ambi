@@ -38,6 +38,7 @@ func TestFFIFailFastAbortBypassesWakePendingAndRetries(t *testing.T) {
 }
 
 func TestFFIFailFastWndProcBlocksCloseAndQueryEndSession(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)
@@ -80,6 +81,7 @@ func TestFFIFailFastShutdownShortCircuitsWhenTripped(t *testing.T) {
 		order:        []*window{w},
 		windows:      map[uintptr]*window{1: w},
 	}
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(p.abortFromFFI)
 	defer g.DisarmWatchdog()
 	p.ffi.guard = g
@@ -108,6 +110,7 @@ func TestFFIFailFastWindowCloseAndDeliverFramesShortCircuit(t *testing.T) {
 	p := &plat{
 		windows: map[uintptr]*window{},
 	}
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	p.ffi.guard = g

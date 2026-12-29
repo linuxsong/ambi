@@ -856,49 +856,52 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		}
 
 		// 2) ActiveFFITripped() during OnWindowAdded short-circuits rollbackFailedOpen with 0 native teardown.
-		var order2 []string
-		plat2 := newFakeRealPlatform()
-		gpuBE2 := &fakeGPUBackend{order: &order2}
-		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-			return &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order2}, nil
-		}
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app2 := NewApp()
-		var onClosedCnt int
-		hook2 := &realTestAgentHook{
-			onAdded: func(any) {
-				g.Catch("ffi-during-open")
-				panic("ffi-open-unwind")
-			},
-		}
-		if _, err := corebridge.AppBridge(app2).AttachAgentHook(hook2); err != nil {
-			t.Fatalf("AttachAgentHook: %v", err)
-		}
-		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
-			var gotPanic any
-			func() {
-				defer func() { gotPanic = recover() }()
-				_, _ = a.OpenWindow(WindowOptions{
-					Width:    200,
-					Height:   120,
-					OnClosed: func() { onClosedCnt++ },
-				}, Div())
-			}()
-			if gotPanic != "ffi-open-unwind" {
-				t.Fatalf("got panic %#v, want ffi-open-unwind", gotPanic)
+		func() {
+			var order2 []string
+			plat2 := newFakeRealPlatform()
+			gpuBE2 := &fakeGPUBackend{order: &order2}
+			plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				return &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order2}, nil
 			}
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("runWithPlatform (ffi tripped): %v", err)
-		}
-		if len(order2) != 0 || gpuBE2.closeCnt != 0 || onClosedCnt != 0 {
-			t.Fatalf("FFI-tripped rollback ran teardown: order=%v gpuClose=%d onClosed=%d", order2, gpuBE2.closeCnt, onClosedCnt)
-		}
+			defer platform.ResetProcessFFIFatalForTest()
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g)
+			defer platform.EndActiveFFIGuard(g)
+
+			app2 := NewApp()
+			var onClosedCnt int
+			hook2 := &realTestAgentHook{
+				onAdded: func(any) {
+					g.Catch("ffi-during-open")
+					panic("ffi-open-unwind")
+				},
+			}
+			if _, err := corebridge.AppBridge(app2).AttachAgentHook(hook2); err != nil {
+				t.Fatalf("AttachAgentHook: %v", err)
+			}
+			err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					_, _ = a.OpenWindow(WindowOptions{
+						Width:    200,
+						Height:   120,
+						OnClosed: func() { onClosedCnt++ },
+					}, Div())
+				}()
+				if gotPanic != "ffi-open-unwind" {
+					t.Fatalf("got panic %#v, want ffi-open-unwind", gotPanic)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform (ffi tripped): %v", err)
+			}
+			if len(order2) != 0 || gpuBE2.closeCnt != 0 || onClosedCnt != 0 {
+				t.Fatalf("FFI-tripped rollback ran teardown: order=%v gpuClose=%d onClosed=%d", order2, gpuBE2.closeCnt, onClosedCnt)
+			}
+		}()
 
 		// 3) P1-2: ActiveFFITripped() during rollbackFailedOpen Surface.Close aborts before PlatWindow.Close/destroyCore/GPU.Close.
 		t.Run("FFITripMidRollbackSurfaceClose", func(t *testing.T) {
@@ -910,6 +913,7 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 				fw3 = &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order3}
 				return fw3, nil
 			}
+			defer platform.ResetProcessFFIFatalForTest()
 			g3 := platform.NewFFIGuard(nil)
 			defer g3.DisarmWatchdog()
 			platform.BeginActiveFFIGuard(g3)
@@ -959,6 +963,7 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 				fw4 = &fakeRealWindow{plat: plat4, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order4}
 				return fw4, nil
 			}
+			defer platform.ResetProcessFFIFatalForTest()
 			g4 := platform.NewFFIGuard(nil)
 			defer g4.DisarmWatchdog()
 			platform.BeginActiveFFIGuard(g4)

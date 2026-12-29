@@ -10,6 +10,7 @@ import (
 
 func TestGuardedQueryInterfaceClearsOutAndReturnsNoInterface(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)
@@ -51,6 +52,7 @@ func TestGuardedQueryInterfaceClearsOutAndReturnsNoInterface(t *testing.T) {
 
 func TestGuardedHRESULTReturnsEFailNeverSOK(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)
@@ -78,6 +80,7 @@ func TestGuardedHRESULTReturnsEFailNeverSOK(t *testing.T) {
 
 func TestGuardedUintptrReturnsFallbackAndShortCircuits(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)

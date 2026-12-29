@@ -570,24 +570,34 @@ func (a *App) attachPlatform(p platform.Platform) {
 	a.postMu.Lock()
 	a.plat = p
 	a.postMu.Unlock()
-	if old != nil {
+	if old != nil && ffiOutboundAllowed() {
 		if w, ok := old.(platform.ClipboardWatcher); ok {
 			w.WatchClipboard(nil)
 		}
-		if ac, ok := old.(platform.AsyncClipboard); ok {
-			ac.SetClipboardWriteHandler(nil)
+		if ffiOutboundAllowed() {
+			if ac, ok := old.(platform.AsyncClipboard); ok {
+				ac.SetClipboardWriteHandler(nil)
+			}
 		}
-		if ap, ok := old.(platform.ActivationPlatform); ok {
-			ap.SetActivationHandler(nil)
+		if ffiOutboundAllowed() {
+			if ap, ok := old.(platform.ActivationPlatform); ok {
+				ap.SetActivationHandler(nil)
+			}
 		}
 	}
-	if a.plat != p || p == nil {
+	if a.plat != p || p == nil || !ffiOutboundAllowed() {
 		return
 	}
 	if ac, ok := p.(platform.AsyncClipboard); ok {
 		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
 	}
+	if !ffiOutboundAllowed() {
+		return
+	}
 	a.ensureClipboardWatcherAttached()
+	if !ffiOutboundAllowed() {
+		return
+	}
 	if ip, ok := p.(platform.IdentityPlatform); ok {
 		if id := a.Identity(); id != (AppIdentity{}) {
 			ip.SetIdentity(platform.AppIdentity{
@@ -596,6 +606,9 @@ func (a *App) attachPlatform(p platform.Platform) {
 				Version: id.Version,
 			})
 		}
+	}
+	if !ffiOutboundAllowed() {
+		return
 	}
 	if ap, ok := p.(platform.ActivationPlatform); ok {
 		gen := a.actBindGen.Add(1)

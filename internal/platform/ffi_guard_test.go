@@ -49,7 +49,8 @@ func TestFFIGuardZeroAllocFastPath(t *testing.T) {
 }
 
 func TestFFIGuardFirstPanicWinsAndAbortsOnce(t *testing.T) {
-	t.Parallel()
+	// Not parallel: Catch sets the process-wide FFI fatal latch.
+	defer ResetProcessFFIFatalForTest()
 	var aborts atomic.Int32
 	g := NewFFIGuard(func() { aborts.Add(1) })
 	defer g.DisarmWatchdog()
@@ -99,7 +100,8 @@ func TestFFIGuardFirstPanicWinsAndAbortsOnce(t *testing.T) {
 }
 
 func TestFFIGuardWatchdogDisarmPreventsTimeout(t *testing.T) {
-	t.Parallel()
+	// Not parallel: Catch sets the process-wide FFI fatal latch.
+	defer ResetProcessFFIFatalForTest()
 	var fired atomic.Bool
 	g := NewFFIGuard(nil)
 	g.timeout = 25 * time.Millisecond
@@ -115,7 +117,8 @@ func TestFFIGuardWatchdogDisarmPreventsTimeout(t *testing.T) {
 }
 
 func TestFFIGuardWatchdogFiresOnTimeout(t *testing.T) {
-	t.Parallel()
+	// Not parallel: Catch sets the process-wide FFI fatal latch.
+	defer ResetProcessFFIFatalForTest()
 	fired := make(chan *FFIFatalPanic, 1)
 	g := NewFFIGuard(nil)
 	g.timeout = 20 * time.Millisecond
@@ -133,7 +136,8 @@ func TestFFIGuardWatchdogFiresOnTimeout(t *testing.T) {
 }
 
 func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
-	// Not parallel: overrides package-level stderr/exit hooks.
+	// Not parallel: overrides package-level stderr/exit hooks and process FFI latch.
+	defer ResetProcessFFIFatalForTest()
 	origWrite, origExit := ffiWriteStderr, ffiExit
 	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
 
@@ -216,7 +220,8 @@ func TestFFIGuardReportedPreventsConcurrentDoubleWrite(t *testing.T) {
 }
 
 func TestFFIGuardCatchAfterDisarmFailsFastAndSecondCatchKeepsFirst(t *testing.T) {
-	// Not parallel: overrides package-level stderr/exit hooks.
+	// Not parallel: overrides package-level stderr/exit hooks and process FFI latch.
+	defer ResetProcessFFIFatalForTest()
 	origWrite, origExit := ffiWriteStderr, ffiExit
 	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
 
@@ -259,7 +264,8 @@ func TestFFIGuardCatchAfterDisarmFailsFastAndSecondCatchKeepsFirst(t *testing.T)
 }
 
 func TestFFIGuardLateCatchWaitedByRethrowWithoutPanic(t *testing.T) {
-	// Not parallel: overrides package-level stderr/exit hooks.
+	// Not parallel: overrides package-level stderr/exit hooks and process FFI latch.
+	defer ResetProcessFFIFatalForTest()
 	origWrite, origExit := ffiWriteStderr, ffiExit
 	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
 
@@ -335,7 +341,8 @@ func TestFFIGuardLateCatchWaitedByRethrowWithoutPanic(t *testing.T) {
 }
 
 func TestFFIGuardDisarmWaitsForInFlightAbortAndTimeout(t *testing.T) {
-	t.Parallel()
+	// Not parallel: Catch sets the process-wide FFI fatal latch.
+	defer ResetProcessFFIFatalForTest()
 
 	// In-flight abort must complete before DisarmWatchdog returns.
 	abortStarted := make(chan struct{})
@@ -410,7 +417,8 @@ func TestFFIGuardDisarmWaitsForInFlightAbortAndTimeout(t *testing.T) {
 }
 
 func TestFFIGuardDefaultTimeoutPath(t *testing.T) {
-	// Not parallel: overrides package-level stderr/exit hooks.
+	// Not parallel: overrides package-level stderr/exit hooks and process FFI latch.
+	defer ResetProcessFFIFatalForTest()
 	origWrite, origExit := ffiWriteStderr, ffiExit
 	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
 
@@ -445,7 +453,8 @@ func TestFFIGuardDefaultTimeoutPath(t *testing.T) {
 }
 
 func TestFFIGuardRethrowAndNilSafety(t *testing.T) {
-	// Not parallel: overrides package-level stderr/exit hooks.
+	// Not parallel: overrides package-level stderr/exit hooks and process FFI latch.
+	defer ResetProcessFFIFatalForTest()
 	origWrite := ffiWriteStderr
 	defer func() { ffiWriteStderr = origWrite }()
 	ffiWriteStderr = func(string) {}
@@ -475,11 +484,12 @@ func TestFFIGuardRethrowAndNilSafety(t *testing.T) {
 }
 
 func TestActiveFFIGuardLifecycleAndUnscopedFallback(t *testing.T) {
-	// Not parallel: manipulates package-level activeFFIGuard and stderr/exit hooks.
+	// Not parallel: manipulates package-level activeFFIGuard, process latch, and stderr/exit hooks.
 	origWrite, origExit := ffiWriteStderr, ffiExit
 	defer func() {
 		ffiWriteStderr, ffiExit = origWrite, origExit
 		activeFFIGuard.Store(nil)
+		ResetProcessFFIFatalForTest()
 	}()
 
 	var mu sync.Mutex
@@ -495,13 +505,14 @@ func TestActiveFFIGuardLifecycleAndUnscopedFallback(t *testing.T) {
 	}
 
 	activeFFIGuard.Store(nil)
+	ResetProcessFFIFatalForTest()
 	if ActiveFFIGuard() != nil || ActiveFFITripped() {
 		t.Fatal("expected no active guard")
 	}
-	// Unscoped fallback via CatchActiveFFIPanic and nil guard Catch.
+	// Unscoped fallback via CatchActiveFFIPanic and nil guard Catch sets the irreversible process latch.
 	CatchActiveFFIPanic("unscoped-init")
-	if exitCode != 2 {
-		t.Fatalf("exit code = %d, want 2", exitCode)
+	if exitCode != 2 || !ActiveFFITripped() {
+		t.Fatalf("exit code = %d tripped = %v, want 2/true", exitCode, ActiveFFITripped())
 	}
 	mu.Lock()
 	if !strings.Contains(buf.String(), "unscoped-init") {
@@ -511,12 +522,14 @@ func TestActiveFFIGuardLifecycleAndUnscopedFallback(t *testing.T) {
 	buf.Reset()
 	exitCode = 0
 	mu.Unlock()
+	ResetProcessFFIFatalForTest()
 
 	var nilGuard *FFIGuard
 	nilGuard.Catch("nil-guard-catch")
-	if exitCode != 2 || !strings.Contains(buf.String(), "nil-guard-catch") {
-		t.Fatalf("nil guard Catch exit=%d buf=%q", exitCode, buf.String())
+	if exitCode != 2 || !ActiveFFITripped() || !strings.Contains(buf.String(), "nil-guard-catch") {
+		t.Fatalf("nil guard Catch exit=%d tripped=%v buf=%q", exitCode, ActiveFFITripped(), buf.String())
 	}
+	ResetProcessFFIFatalForTest()
 
 	// EndActiveFFIGuard must not clear a newer guard.
 	g1 := NewFFIGuard(nil)
@@ -540,6 +553,29 @@ func TestActiveFFIGuardLifecycleAndUnscopedFallback(t *testing.T) {
 	EndActiveFFIGuard(g2)
 	if ActiveFFIGuard() != nil {
 		t.Fatal("EndActiveFFIGuard(g2) did not clear active guard")
+	}
+	// Process-wide fatal latch must remain tripped after EndActiveFFIGuard and across a fresh guard.
+	if !ActiveFFITripped() {
+		t.Fatal("ActiveFFITripped cleared after EndActiveFFIGuard")
+	}
+	g3 := NewFFIGuard(nil)
+	defer g3.DisarmWatchdog()
+	BeginActiveFFIGuard(g3)
+	if !ActiveFFITripped() {
+		t.Fatal("ActiveFFITripped cleared after BeginActiveFFIGuard(fresh)")
+	}
+	EndActiveFFIGuard(g3)
+}
+
+func TestResetProcessFFIFatalForTestPanicsOutsideTestBinary(t *testing.T) {
+	defer ResetProcessFFIFatalForTest()
+	gotCh := make(chan any, 1)
+	go func() {
+		defer func() { gotCh <- recover() }()
+		ResetProcessFFIFatalForTest()
+	}()
+	if got := <-gotCh; got == nil {
+		t.Fatal("ResetProcessFFIFatalForTest did not panic outside testing call stack")
 	}
 }
 

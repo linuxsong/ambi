@@ -208,7 +208,7 @@ func (w *Window) setActive(active bool) {
 }
 
 func (w *Window) notifyOnActiveChange(active bool) {
-	if w == nil || w.closed || w.meta.onActiveChange == nil || platform.ActiveFFITripped() {
+	if w == nil || w.closed || w.meta.onActiveChange == nil || !w.app.admitUserCallback() {
 		return
 	}
 	if w.meta.lastReportedActive == active {

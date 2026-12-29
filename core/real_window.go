@@ -150,8 +150,13 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	if opts.Parent != nil {
 		platOpts.Parent = opts.Parent.plat
 	}
+	plat, permit := a.acquirePlatformOutbound()
+	if permit != outboundNative {
+		h.releaseGPUIfNoWindows()
+		return nil, errRealHostNotRunning
+	}
 	handler := &realWindowHandler{win: w, host: wh}
-	pw, err := a.plat.NewWindow(platOpts, handler)
+	pw, err := plat.NewWindow(platOpts, handler)
 	if err != nil {
 		h.releaseGPUIfNoWindows()
 		return nil, err
@@ -168,6 +173,10 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	}
 
 	lw, lh, sc := pw.Size()
+	if !ffiOutboundAllowed() {
+		wh.abortOpening(pw, false)
+		return nil, errWindowClosedDuringOpen
+	}
 	if lw > 0 && isFinite(lw) {
 		pipe.viewWidth = lw
 	}
@@ -176,10 +185,18 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	}
 	pipe.viewScale = normalizeScale(sc)
 	physW, physH := snapshotWindowPhysSize(pw, pipe.viewWidth, pipe.viewHeight, pipe.viewScale)
+	if !ffiOutboundAllowed() {
+		wh.abortOpening(pw, false)
+		return nil, errWindowClosedDuringOpen
+	}
 	wh.physWidth, wh.physHeight = physW, physH
 	pipe.physWidth, pipe.physHeight = physW, physH
 
 	target := pw.Target()
+	if !ffiOutboundAllowed() {
+		wh.abortOpening(pw, false)
+		return nil, errWindowClosedDuringOpen
+	}
 	wh.targetKind = target.Kind
 	var surf renderSurface
 	err = h.withGPUOp(func() error {
@@ -187,6 +204,10 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 		surf, serr = h.gpu.newSurface(target)
 		return serr
 	})
+	if !ffiOutboundAllowed() {
+		wh.abortOpening(pw, false)
+		return nil, errWindowClosedDuringOpen
+	}
 	if err != nil {
 		wh.abortOpening(pw, false)
 		return nil, err
@@ -234,20 +255,20 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
 	defer func() {
 		wh.state = realWinClosed
 	}()
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		return
 	}
 	wh.state = realWinClosing
 	wh.rollbackInProgress = true
 	if hasSurface {
 		wh.releaseSurfaceWithDeferredDestroy()
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			return
 		}
 	}
 	if pw != nil {
 		pw.Close()
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			return
 		}
 	}
@@ -258,7 +279,7 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	if wh == nil || wh.state == realWinClosed {
 		return
 	}
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
 		return
 	}
@@ -272,12 +293,12 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}()
 	// Surface-first release before closing native window and destroying core tree.
 	wh.releaseSurfaceWithDeferredDestroy()
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		return
 	}
-	if wh.win.plat != nil {
-		wh.win.plat.Close()
-		if platform.ActiveFFITripped() {
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		pw.Close()
+		if !ffiOutboundAllowed() {
 			return
 		}
 	}
@@ -290,8 +311,8 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 	var releaseHold func()
-	if wh.win != nil && wh.win.plat != nil {
-		if dd, ok := wh.win.plat.(platform.DeferredDestroy); ok {
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		if dd, ok := pw.(platform.DeferredDestroy); ok {
 			releaseHold = dd.HoldDestroy()
 		}
 	}
@@ -315,12 +336,12 @@ func (wh *realWindowHost) requestForceClose() {
 	if wh == nil || wh.state >= realWinClosing || wh.win.closed {
 		return
 	}
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
 		return
 	}
-	if wh.win.plat != nil {
-		wh.win.plat.Close()
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		pw.Close()
 	}
 	if wh.state != realWinClosed {
 		wh.handleClosed()
@@ -331,8 +352,8 @@ func (wh *realWindowHost) shutdownCloseWindow() {
 	if wh == nil || wh.state == realWinClosed {
 		return
 	}
-	if wh.win.plat != nil {
-		wh.win.plat.Close()
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		pw.Close()
 	}
 	if wh.state != realWinClosed {
 		wh.handleClosed()
@@ -340,7 +361,7 @@ func (wh *realWindowHost) shutdownCloseWindow() {
 }
 
 func (wh *realWindowHost) handleCloseRequested() bool {
-	if wh == nil || wh.state != realWinOpen || wh.win == nil || wh.win.closed || platform.ActiveFFITripped() {
+	if wh == nil || wh.state != realWinOpen || wh.win == nil || wh.win.closed || !wh.win.app.admitUserCallback() {
 		return true
 	}
 	fn := wh.win.meta.onCloseRequest
@@ -370,7 +391,7 @@ func (wh *realWindowHost) handleClosed() {
 	w := wh.win
 	a := w.app
 
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
 		return
 	}
@@ -385,7 +406,7 @@ func (wh *realWindowHost) handleClosed() {
 		} else if w.meta.lastReportedActive {
 			w.notifyOnActiveChange(false)
 		}
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			wh.state = realWinClosed
 			return
 		}
@@ -393,14 +414,14 @@ func (wh *realWindowHost) handleClosed() {
 
 	// Surface-first release (respecting DeferredDestroy and X11 Abandon).
 	wh.releaseSurfaceWithDeferredDestroy()
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
 		return
 	}
 
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
-		if unwinding || platform.ActiveFFITripped() {
+		if unwinding || !a.admitUserCallback() {
 			return
 		}
 		if !wh.rollbackInProgress && w.meta.onClosed != nil {
@@ -442,10 +463,14 @@ func (wh *realWindowHost) handleClosed() {
 }
 
 func (wh *realWindowHost) isOccluded() bool {
-	if wh == nil || wh.win == nil || wh.win.plat == nil {
+	if wh == nil || wh.win == nil {
 		return false
 	}
-	if occ, ok := wh.win.plat.(platform.Occlusion); ok {
+	pw, permit := wh.win.acquireWindowOutbound()
+	if permit != outboundNative {
+		return false
+	}
+	if occ, ok := pw.(platform.Occlusion); ok {
 		return occ.Occluded()
 	}
 	return false
@@ -456,7 +481,7 @@ func (wh *realWindowHost) isOpen() bool {
 }
 
 func (wh *realWindowHost) canDispatchEvent() bool {
-	return wh.isOpen() && !platform.ActiveFFITripped()
+	return wh.isOpen() && ffiOutboundAllowed()
 }
 
 func (wh *realWindowHost) onNeedsFrame() {
@@ -471,11 +496,15 @@ func (wh *realWindowHost) onNeedsFrame() {
 }
 
 func (wh *realWindowHost) requestNativeFrame() {
-	if !wh.isOpen() || wh.frameRequested || wh.win.plat == nil || wh.appHost.isStopping() {
+	if !wh.isOpen() || wh.frameRequested || wh.appHost.isStopping() {
+		return
+	}
+	pw, permit := wh.win.acquireWindowOutbound()
+	if permit != outboundNative {
 		return
 	}
 	wh.frameRequested = true
-	wh.win.plat.RequestFrame()
+	pw.RequestFrame()
 }
 
 func (wh *realWindowHost) beginTx() {

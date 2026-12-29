@@ -943,6 +943,7 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 		p.ffi.guard = nil
 		platform.EndActiveFFIGuard(g)
 		g.DisarmWatchdog()
+		platform.ResetProcessFFIFatalForTest()
 		// Clean up the synthetic cleared entry before stop() asserts empty queues.
 		p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase)
 	}

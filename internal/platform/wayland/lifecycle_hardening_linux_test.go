@@ -742,14 +742,17 @@ func TestWaylandAbandoningIsStickyAndBlocksLateDestroy(t *testing.T) {
 	}
 
 	// HoldDestroy must reject when FFI guard is tripped.
-	g := platform.NewFFIGuard(func() {})
-	defer g.DisarmWatchdog()
-	p2 := &Platform{ffi: g, windows: make(map[uintptr]*window), wake: [2]int{-1, -1}}
-	w2 := &window{p: p2}
-	g.Catch("wayland-hold-ffi")
-	if rel := w2.HoldDestroy(); rel != nil {
-		t.Fatal("HoldDestroy succeeded while ffiTripped")
-	}
+	func() {
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(func() {})
+		defer g.DisarmWatchdog()
+		p2 := &Platform{ffi: g, windows: make(map[uintptr]*window), wake: [2]int{-1, -1}}
+		w2 := &window{p: p2}
+		g.Catch("wayland-hold-ffi")
+		if rel := w2.HoldDestroy(); rel != nil {
+			t.Fatal("HoldDestroy succeeded while ffiTripped")
+		}
+	}()
 
 	// Check recoverable window: hold cleared during ShuttingDown before terminal decision point.
 	var recDestroy, recDisconnect int

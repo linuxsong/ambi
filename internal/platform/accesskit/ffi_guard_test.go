@@ -24,6 +24,7 @@ func TestGuardedFactoryReturnsMinimalUpdateOnTripAndPanic(t *testing.T) {
 
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -61,6 +62,7 @@ func TestGuardedFactoryReturnsMinimalUpdateOnTripAndPanic(t *testing.T) {
 func TestGuardedFactoryHandlesNilLibraryGracefully(t *testing.T) {
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -73,6 +75,7 @@ func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -96,8 +99,11 @@ func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
 	}
 
 	// Windows uintptr action path.
+	platform.EndActiveFFIGuard(g)
+	platform.ResetProcessFFIFatalForTest()
 	g2 := platform.NewFFIGuard(nil)
 	defer g2.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g2)
 	defer platform.EndActiveFFIGuard(g2)
 
@@ -123,6 +129,7 @@ func TestGuardedLifecycleCallbacks(t *testing.T) {
 	// Not parallel: mutates package-level ActiveFFIGuard.
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 
@@ -141,8 +148,11 @@ func TestGuardedLifecycleCallbacks(t *testing.T) {
 		t.Fatalf("activation ran after trip: ret=%#x ran=%v", ret, ran)
 	}
 
+	platform.EndActiveFFIGuard(g)
+	platform.ResetProcessFFIFatalForTest()
 	g2 := platform.NewFFIGuard(nil)
 	defer g2.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	platform.BeginActiveFFIGuard(g2)
 	defer platform.EndActiveFFIGuard(g2)
 	guardedVoidCallback(4, func(uintptr) { panic("deactivate-boom") })

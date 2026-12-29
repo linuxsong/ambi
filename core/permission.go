@@ -190,10 +190,14 @@ func (a *App) dispatchPermission(spec permDispatchSpec) {
 		failWithStatus(PermissionUnsupported, ErrUnsupported)
 		return
 	}
+	plat, permit := a.acquirePlatformOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	var nativePP platform.PermissionPlatform
-	if a.plat != nil {
+	if permit == outboundNative {
 		var ok bool
-		nativePP, ok = a.plat.(platform.PermissionPlatform)
+		nativePP, ok = plat.(platform.PermissionPlatform)
 		if !ok {
 			failWithStatus(PermissionUnsupported, ErrUnsupported)
 			return
@@ -218,7 +222,11 @@ func (a *App) dispatchPermission(spec permDispatchSpec) {
 		},
 	})
 
-	if a.plat != nil {
+	if permit == outboundNative {
+		if !ffiOutboundAllowed() {
+			op.abortLifecycle()
+			return
+		}
 		invokeNativePermission(nativePP, spec.request, op.ctx, wrapPlatformPermDone(a, s, op, res))
 		return
 	}
@@ -253,7 +261,12 @@ func (a *App) commitHeadlessPermissionOnUI(
 		op.finishOnUI(ErrCanceled)
 		return
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		op.abortLifecycle()
+		return
+	case outboundHeadless:
 		ha := s.ensureHeadlessAsync()
 		if spec.request {
 			st := ha.permissionRequestResult(spec.kind)
@@ -266,8 +279,9 @@ func (a *App) commitHeadlessPermissionOnUI(
 		}
 		op.finishOnUI(nil)
 		return
+	case outboundNative:
 	}
-	pp, ok := a.plat.(platform.PermissionPlatform)
+	pp, ok := plat.(platform.PermissionPlatform)
 	if !ok {
 		res.status = PermissionUnsupported
 		op.finishOnUI(ErrUnsupported)
@@ -289,11 +303,16 @@ func (a *App) OpenPermissionSettings(kind PermissionKind) error {
 	if !isValidPermissionKind(kind) {
 		return ErrUnsupported
 	}
-	if a.plat == nil {
+	plat, permit := a.acquirePlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return ErrUnavailable
+	case outboundHeadless:
 		a.ensureSysOps().ensureHeadlessAsync().recordPermissionSettingsOpened(kind)
 		return nil
+	case outboundNative:
 	}
-	pp, ok := a.plat.(platform.PermissionPlatform)
+	pp, ok := plat.(platform.PermissionPlatform)
 	if !ok {
 		return ErrUnsupported
 	}

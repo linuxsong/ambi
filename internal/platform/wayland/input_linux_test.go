@@ -1261,6 +1261,7 @@ func TestPointerMotionAbortAndErrorPaths(t *testing.T) {
 	t.Run("ffi_tripped_discards_pending", func(t *testing.T) {
 		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
 		p.ffi = platform.NewFFIGuard(nil)
+		t.Cleanup(platform.ResetProcessFFIFatalForTest)
 		t.Cleanup(p.ffi.DisarmWatchdog)
 		ptrFn := registeredListener(t, p, s.pointer)
 		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})

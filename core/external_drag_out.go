@@ -268,7 +268,11 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 	if a.hasActiveExternalDragOut() {
 		return
 	}
-	dragSrc, ok := a.plat.(platform.ExternalDragSource)
+	plat, permit := a.acquirePlatformOutbound()
+	if permit != outboundNative {
+		return
+	}
+	dragSrc, ok := plat.(platform.ExternalDragSource)
 	if !ok {
 		return
 	}
@@ -347,15 +351,23 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 		sess.onEnd = nil
 	}()
 
+	platNow, platPermit := a.acquirePlatformOutbound()
+	pw, winPermit := w.acquireWindowOutbound()
+	if platPermit != outboundNative || winPermit != outboundNative || platNow != plat {
+		return
+	}
 	startErr := dragSrc.StartExternalDrag(
 		sess.opCtx,
-		w.plat,
+		pw,
 		platData,
 		platform.DragOperation(allowed),
 		func(chosen platform.DragOperation) {
 			a.onExternalDragOutDone(sess, DropOperation(chosen)&allDropOperations)
 		},
 	)
+	if !ffiOutboundAllowed() {
+		return
+	}
 	if startErr != nil {
 		w.reportWindowError(startErr)
 		return
@@ -417,7 +429,7 @@ func (a *App) onExternalDragOutDoneOnUI(sess *externalDragOutSession, chosen Dro
 		closeFilesIgnoredErr(ownedFiles)
 	})
 	var endPanic any
-	if a.canAcceptWindow() && prevState == extOutRunning && !sourceDead && onEnd != nil && win != nil && !win.closed {
+	if a.canAcceptWindow() && a.admitUserCallback() && prevState == extOutRunning && !sourceDead && onEnd != nil && win != nil && !win.closed {
 		if t := win.input.tree(); t != nil {
 			if n := t.arena.resolve(srcID); n != nil && n.flags&flagDead == 0 {
 				endPanic = callRecover(func() {

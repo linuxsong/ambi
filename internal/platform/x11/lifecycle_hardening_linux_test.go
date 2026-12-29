@@ -153,6 +153,7 @@ func TestX11AbandoningIsStickyAndHoldDestroyFFIGuard(t *testing.T) {
 		t.Fatalf("native cleanup ran after Abandoning: destroy=%d flush=%d close=%d", destroyCalls, flushCalls, closeCalls)
 	}
 
+	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(func() {})
 	defer g.DisarmWatchdog()
 	p2 := &plat{ffi: g, pipeR: -1, pipeW: -1, windows: make(map[uint64]*window)}

@@ -41,6 +41,7 @@ func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
 	}
 	g := platform.NewFFIGuard(p.abortFromFFI)
 	defer g.DisarmWatchdog()
+	defer platform.ResetProcessFFIFatalForTest()
 	p.ffi = g
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)

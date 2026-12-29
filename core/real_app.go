@@ -106,7 +106,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	func() {
 		if pc != nil {
 			defer func() {
-				if !platform.ActiveFFITripped() {
+				if ffiOutboundAllowed() {
 					pc.CompletePresent(pf, presented)
 				}
 			}()
@@ -136,12 +136,12 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		renderErr = h.withGPUOp(func() error {
 			return wh.surface.Render(sc, raster)
 		})
-		if renderErr == nil && !platform.ActiveFFITripped() {
+		if renderErr == nil && ffiOutboundAllowed() {
 			presented = true
 		}
 	}()
 
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		wh.needsDeferredWake = false
 		return
 	}
@@ -224,13 +224,6 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	a.host.Store(h)
 	text.SetFFIPanicGuard(platform.CatchActiveFFIPanic)
 
-	a.attachPlatform(plat)
-	plat.SetAppHandler(&realAppHandler{app: a, host: h})
-	if sc, ok := plat.(platform.ShutdownCoordinator); ok {
-		sc.SetShutdownHook(h.onPlatformShutdownHook)
-	}
-	a.postHook = h.enqueueUIPump
-
 	normalExit := false
 	defer func() {
 		h.acceptingPosts.Store(false)
@@ -238,23 +231,45 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		a.host.CompareAndSwap(h, nil)
 		if !normalExit {
 			// Pure Go panic or FFI fatal unwind: skip business callbacks and GPU/font teardown.
-			if !platform.ActiveFFITripped() {
+			if ffiOutboundAllowed() {
 				text.SetFFIPanicGuard(nil)
 			}
 			return
 		}
-		if !platform.ActiveFFITripped() {
+		if ffiOutboundAllowed() {
 			text.SetFFIPanicGuard(nil)
 		}
 	}()
 
+	if !ffiOutboundAllowed() {
+		return nil
+	}
+	a.attachPlatform(plat)
+	if !ffiOutboundAllowed() {
+		return nil
+	}
+	plat.SetAppHandler(&realAppHandler{app: a, host: h})
+	if !ffiOutboundAllowed() {
+		return nil
+	}
+	if sc, ok := plat.(platform.ShutdownCoordinator); ok {
+		sc.SetShutdownHook(h.onPlatformShutdownHook)
+		if !ffiOutboundAllowed() {
+			return nil
+		}
+	}
+	a.postHook = h.enqueueUIPump
+
 	var setupErr error
 	runErr := plat.Run(func() {
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			return
 		}
 		// Drain posts enqueued before plat.Run attached.
 		h.drainUIPump()
+		if !ffiOutboundAllowed() {
+			return
+		}
 		if setup != nil {
 			if err := setup(a); err != nil {
 				setupErr = err
@@ -264,12 +279,12 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 				return
 			}
 		}
-		if h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
+		if ffiOutboundAllowed() && h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
 			h.enqueueUIPump()
 		}
 	})
 
-	if !platform.ActiveFFITripped() && !h.shutdownDone {
+	if ffiOutboundAllowed() && !h.shutdownDone {
 		h.shutdownSync()
 	}
 	normalExit = true
@@ -280,31 +295,15 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 }
 
 func (h *realAppHost) isStopping() bool {
-	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || h.fatalShown || platform.ActiveFFITripped()
-}
-
-func (h *realAppHost) withGPUOp(fn func() error) error {
-	h.gpuOpDepth++
-	defer func() {
-		h.gpuOpDepth--
-	}()
-	return fn()
-}
-
-func (h *realAppHost) withGPUOpVoid(fn func()) {
-	h.gpuOpDepth++
-	defer func() {
-		h.gpuOpDepth--
-	}()
-	fn()
+	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || h.fatalShown || !ffiOutboundAllowed()
 }
 
 func (h *realAppHost) enqueueUIPump() {
-	if h == nil || !h.acceptingPosts.Load() {
+	if h == nil || !h.acceptingPosts.Load() || !ffiOutboundAllowed() {
 		return
 	}
 	if h.postWakeQueued.CompareAndSwap(false, true) {
-		if plat := h.app.currentPlatform(); plat != nil {
+		if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
 			plat.Post(h.drainUIPump)
 		} else {
 			h.postWakeQueued.Store(false)
@@ -327,7 +326,7 @@ func (h *realAppHost) hasPendingUIPumpWork() bool {
 }
 
 func (h *realAppHost) drainUIPump() {
-	if h == nil || platform.ActiveFFITripped() {
+	if h == nil || !ffiOutboundAllowed() {
 		return
 	}
 	h.postWakeQueued.Store(false)
@@ -362,14 +361,14 @@ func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
 }
 
 func (h *realAppHost) releaseGPUAndRaster() {
-	if h == nil || platform.ActiveFFITripped() {
+	if h == nil || !ffiOutboundAllowed() {
 		return
 	}
 	if h.gpu != nil {
 		g := h.gpu
 		h.gpu = nil
 		h.withGPUOpVoid(g.close)
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			return
 		}
 	}
@@ -392,16 +391,18 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 	}
 	h.fatalShown = true
 	h.acceptingPosts.Store(false)
-	if fmb, ok := h.app.plat.(platform.FatalMessageBox); ok {
-		h.hostCallbackDepth++
-		func() {
-			defer func() {
-				h.hostCallbackDepth--
+	if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+		if fmb, ok := plat.(platform.FatalMessageBox); ok {
+			h.hostCallbackDepth++
+			func() {
+				defer func() {
+					h.hostCallbackDepth--
+				}()
+				fmb.ShowFatalMessage("Graphics Error", err.Error())
 			}()
-			fmb.ShowFatalMessage("Graphics Error", err.Error())
-		}()
+		}
 	}
-	if !platform.ActiveFFITripped() {
+	if ffiOutboundAllowed() {
 		h.app.Quit()
 	}
 }
@@ -444,14 +445,14 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 }
 
 func (h *realAppHost) onPlatformShutdownHook() {
-	if h == nil || platform.ActiveFFITripped() || h.shutdownDone {
+	if h == nil || !ffiOutboundAllowed() || h.shutdownDone {
 		return
 	}
 	h.shutdownSync()
 }
 
 func (h *realAppHost) shutdownSync() {
-	if h == nil || h.shuttingDown || h.shutdownDone || platform.ActiveFFITripped() {
+	if h == nil || h.shuttingDown || h.shutdownDone || !ffiOutboundAllowed() {
 		return
 	}
 	h.shuttingDown = true
@@ -471,7 +472,7 @@ func (h *realAppHost) shutdownSync() {
 	a.postHook = nil
 
 	for len(a.windows) > 0 {
-		if platform.ActiveFFITripped() {
+		if !ffiOutboundAllowed() {
 			return
 		}
 		prevLen := len(a.windows)
@@ -489,7 +490,7 @@ func (h *realAppHost) shutdownSync() {
 				_ = a.closeBareWindowCollectPanic(w)
 				a.removeWindow(w)
 			}
-			if platform.ActiveFFITripped() {
+			if !ffiOutboundAllowed() {
 				return
 			}
 		}
@@ -497,17 +498,17 @@ func (h *realAppHost) shutdownSync() {
 			break
 		}
 	}
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		return
 	}
 
 	h.releaseGPUAndRaster()
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		return
 	}
 
 	a.closeAppInternal(true)
-	if platform.ActiveFFITripped() {
+	if !ffiOutboundAllowed() {
 		return
 	}
 
@@ -521,14 +522,14 @@ type realAppHandler struct {
 }
 
 func (ah *realAppHandler) QuitRequested() {
-	if ah == nil || ah.app == nil || platform.ActiveFFITripped() {
+	if ah == nil || ah.app == nil || !ffiOutboundAllowed() {
 		return
 	}
 	ah.app.Quit()
 }
 
 func (ah *realAppHandler) Terminate() {
-	if ah == nil || ah.app == nil || ah.host == nil || platform.ActiveFFITripped() {
+	if ah == nil || ah.app == nil || ah.host == nil || !ffiOutboundAllowed() {
 		return
 	}
 	h := ah.host
@@ -582,7 +583,7 @@ func (a *App) Quit() {
 		return
 	}
 	if h := a.host.Load(); h != nil {
-		if plat := a.currentPlatform(); plat != nil {
+		if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
 			plat.Quit()
 		}
 	}
@@ -678,21 +679,25 @@ func (w *Window) Activate() {
 		return
 	}
 	w.app.checkUIThread("Window.Activate")
-	if w.closed || platform.ActiveFFITripped() {
+	if w.closed || !ffiOutboundAllowed() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
 	if w.hidden {
 		w.show()
 	}
-	if w.closed || platform.ActiveFFITripped() {
+	if w.closed {
 		return
 	}
-	if w.plat != nil {
-		w.plat.Activate()
+	pw, permit := w.acquireWindowOutbound()
+	switch permit {
+	case outboundAborted:
 		return
+	case outboundNative:
+		pw.Activate()
+	case outboundHeadless:
+		w.setActive(true)
 	}
-	w.setActive(true)
 }
 
 // Hide logically hides w and asks the window system to hide it.
@@ -701,16 +706,16 @@ func (w *Window) Hide() {
 		return
 	}
 	w.app.checkUIThread("Window.Hide")
-	if w.closed || platform.ActiveFFITripped() {
+	if w.closed || !ffiOutboundAllowed() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
 	w.hide()
-	if w.closed || platform.ActiveFFITripped() {
+	if w.closed {
 		return
 	}
-	if w.plat != nil {
-		w.plat.Hide()
+	if pw, permit := w.acquireWindowOutbound(); permit == outboundNative {
+		pw.Hide()
 	}
 }
 

@@ -1531,6 +1531,7 @@ func TestDarwinShutdownFFITripSkipsPendingReleasesAndClearsPanels(t *testing.T) 
 		t.Fatal(err)
 	}
 	onAnyMain(t, func() {
+		defer platform.ResetProcessFFIFatalForTest()
 		guard := platform.NewFFIGuard(func() {})
 		defer guard.DisarmWatchdog()
 		a := &app{
@@ -1590,6 +1591,7 @@ func TestDarwinShutdownCancelAllFilePanelsFFITripStopsRemainingSlots(t *testing.
 		}
 		makePanel := func() objc.ID { return makeObj(panelCls) }
 
+		defer platform.ResetProcessFFIFatalForTest()
 		guard := platform.NewFFIGuard(func() {})
 		defer guard.DisarmWatchdog()
 		a := &app{

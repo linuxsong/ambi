@@ -544,6 +544,7 @@ func TestUIAStage0PanicClearsOutParams(t *testing.T) {
 			t.Cleanup(func() {
 				platform.EndActiveFFIGuard(g)
 				g.DisarmWatchdog()
+				platform.ResetProcessFFIFatalForTest()
 			})
 			platform.BeginActiveFFIGuard(g)
 			root := comObject(base)

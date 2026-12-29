@@ -73,12 +73,16 @@ func (w *Window) SetTitle(title string) {
 	if !w.checkMetaWriteEntry("Window.SetTitle") {
 		return
 	}
+	pw, permit := w.acquireWindowOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	if w.meta.title == title {
 		return
 	}
 	w.meta.title = title
-	if w.plat != nil {
-		w.plat.SetTitle(title)
+	if permit == outboundNative {
+		pw.SetTitle(title)
 	}
 }
 
@@ -128,13 +132,18 @@ func (w *Window) MaxSize() Size {
 }
 
 func (w *Window) currentWindowState() WindowState {
-	if w.plat != nil {
-		if gw, ok := w.plat.(platform.GeometryWindow); ok {
+	pw, permit := w.acquireWindowOutbound()
+	switch permit {
+	case outboundAborted:
+		return WindowStateNormal
+	case outboundNative:
+		if gw, ok := pw.(platform.GeometryWindow); ok {
 			return normalizeWindowState(uint8(gw.State()))
 		}
 		return WindowStateNormal
+	default:
+		return w.meta.headlessState
 	}
-	return w.meta.headlessState
 }
 
 func (w *Window) applyHeadlessViewportSize(width, height float32) bool {
@@ -186,6 +195,10 @@ func (w *Window) SetSizeLimits(minSize, maxSize Size) {
 }
 
 func (w *Window) applySizeLimits(minSize, maxSize Size) {
+	pw, permit := w.acquireWindowOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(minSize.Width, minSize.Height, maxSize.Width, maxSize.Height)
 	nextMin := Size{Width: minW, Height: minH}
 	nextMax := Size{Width: maxW, Height: maxH}
@@ -194,8 +207,8 @@ func (w *Window) applySizeLimits(minSize, maxSize Size) {
 	}
 	w.meta.minSize = nextMin
 	w.meta.maxSize = nextMax
-	if w.plat != nil {
-		if slw, ok := w.plat.(platform.SizeLimitsWindow); ok {
+	if permit == outboundNative {
+		if slw, ok := pw.(platform.SizeLimitsWindow); ok {
 			slw.SetSizeLimits(minW, minH, maxW, maxH)
 		}
 		return
@@ -212,10 +225,17 @@ func (w *Window) SetSize(size Size) {
 	if !w.checkMetaWriteEntry("Window.SetSize") {
 		return
 	}
+	pw, permit := w.acquireWindowOutbound()
+	if permit == outboundAborted {
+		return
+	}
 	if !(size.Width > 0) || !isFinite(size.Width) || !(size.Height > 0) || !isFinite(size.Height) {
 		return
 	}
 	if w.currentWindowState() != WindowStateNormal {
+		return
+	}
+	if !ffiOutboundAllowed() {
 		return
 	}
 	cw, ch := platform.ClampContentSize(
@@ -223,8 +243,8 @@ func (w *Window) SetSize(size Size) {
 		w.meta.minSize.Width, w.meta.minSize.Height,
 		w.meta.maxSize.Width, w.meta.maxSize.Height,
 	)
-	if w.plat != nil {
-		if gw, ok := w.plat.(platform.GeometryWindow); ok {
+	if permit == outboundNative {
+		if gw, ok := pw.(platform.GeometryWindow); ok {
 			gw.SetSize(cw, ch)
 		}
 		return

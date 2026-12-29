@@ -138,6 +138,7 @@ func TestCallbacksFFIPanicGuarded(t *testing.T) {
 	t.Run("LogCallback", func(t *testing.T) {
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
+		defer platform.ResetProcessFFIFatalForTest()
 		platform.BeginActiveFFIGuard(g)
 		defer platform.EndActiveFFIGuard(g)
 
@@ -166,6 +167,7 @@ func TestCallbacksFFIPanicGuarded(t *testing.T) {
 	t.Run("RequestDeviceLateReleaseCallback", func(t *testing.T) {
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
+		defer platform.ResetProcessFFIFatalForTest()
 		platform.BeginActiveFFIGuard(g)
 		defer platform.EndActiveFFIGuard(g)
 

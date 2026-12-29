@@ -3,7 +3,9 @@ package platform
 import (
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -15,9 +17,10 @@ import (
 const DefaultFFIWatchdogTimeout = 100 * time.Millisecond
 
 var (
-	activeFFIGuard atomic.Pointer[FFIGuard]
-	ffiWriteStderr = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
-	ffiExit        = os.Exit
+	activeFFIGuard  atomic.Pointer[FFIGuard]
+	processFFIFatal atomic.Pointer[FFIFatalPanic]
+	ffiWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	ffiExit         = os.Exit
 )
 
 // FFIFatalPanic preserves the first panic value and stack trace captured at an
@@ -106,6 +109,7 @@ func (g *FFIGuard) Catch(val any) {
 		done := make(chan struct{})
 		g.lateExitDone = done
 		g.fatal.Store(fp)
+		processFFIFatal.CompareAndSwap(nil, fp)
 		g.reported = true
 		g.mu.Unlock()
 		defer close(done)
@@ -114,6 +118,7 @@ func (g *FFIGuard) Catch(val any) {
 		return
 	}
 	g.fatal.Store(fp)
+	processFFIFatal.CompareAndSwap(nil, fp)
 	g.watchdog = time.AfterFunc(g.effectiveTimeout(), func() {
 		g.fireTimeout(fp)
 	})
@@ -224,10 +229,40 @@ func ActiveFFIGuard() *FFIGuard {
 	return activeFFIGuard.Load()
 }
 
-// ActiveFFITripped reports whether an active FFI guard has captured a fatal panic.
+// ActiveFFITripped reports whether either the irreversible process-wide FFI
+// fatal latch or the active FFI guard has captured a fatal panic.
 func ActiveFFITripped() bool {
+	if processFFIFatal.Load() != nil {
+		return true
+	}
 	g := activeFFIGuard.Load()
 	return g != nil && g.Tripped()
+}
+
+// ResetProcessFFIFatalForTest clears the irreversible process-wide FFI fatal
+// latch between serial tests. It panics if called outside a go test call stack.
+func ResetProcessFFIFatalForTest() {
+	if !inTestingCallStack() {
+		panic("platform: ResetProcessFFIFatalForTest called outside tests")
+	}
+	processFFIFatal.Store(nil)
+}
+
+func inTestingCallStack() bool {
+	var pcs [64]uintptr
+	n := runtime.Callers(2, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	for {
+		frame, more := frames.Next()
+		if strings.HasPrefix(frame.Function, "testing.") ||
+			strings.HasSuffix(frame.Function, ".TestMain") {
+			return true
+		}
+		if !more {
+			break
+		}
+	}
+	return false
 }
 
 // CatchActiveFFIPanic routes a recovered FFI panic to the active guard, falling
@@ -248,6 +283,7 @@ func HandleUnscopedFFIPanic(val any) {
 		Value: val,
 		Stack: debug.Stack(),
 	}
+	processFFIFatal.CompareAndSwap(nil, fp)
 	ffiWriteStderr(fp.String())
 	ffiExit(2)
 }

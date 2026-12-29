@@ -1322,9 +1322,15 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 		return
 	}
 
-	// Step 3: sample focus sequence before dismiss callbacks so programmatic
-	// Focus/Blur inside OnDismiss suppresses default pointer focus below.
+	// Step 3: sample focus sequence before IME finish and dismiss callbacks so
+	// programmatic Focus/Blur inside OnChange/OnDismiss suppresses default pointer focus below.
 	seqBefore := r.win.focus.pendingSeq
+	if r.win.ime.comp.active {
+		r.win.finishComposition(compEndByPolicy)
+		if r.dispatchRevoked() {
+			return
+		}
+	}
 	consumedOutside, suppressTriggerClick := r.dismissOverlaysOnPointerDown(ev, capTargetID, epoch)
 	if consumedOutside {
 		if r.dismissDispatchAborted() {

@@ -30,6 +30,7 @@ const (
 	inputKindWheel
 	inputKindPaste
 	inputKindAsyncPaste
+	inputKindIME
 )
 
 type pendingAsyncPaste struct {
@@ -46,6 +47,7 @@ type pendingInput struct {
 	wheel      WheelEvent
 	paste      platform.PasteData
 	asyncPaste *pendingAsyncPaste
+	ime        *pendingIMEInput
 }
 
 type discreteFlushState struct {
@@ -133,11 +135,11 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 }
 
 func (w *Window) isLiveActive() bool {
-	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+	return w != nil && !w.closed && w.effectiveActive() && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
 }
 
 func (w *Window) isVisibleActive() bool {
-	return w.isLiveActive() && !w.hidden
+	return w.isLiveActive() && !w.effectiveHidden()
 }
 
 func (r *inputRouter) isEngineIdleForInput() bool {
@@ -249,6 +251,21 @@ func (w *Window) sendText(text string) {
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
 	r := &w.input
+	if w.ime.sync.inPlatformSync {
+		w.enqueuePendingIMEInput(imeOpText, text, 0, 0, 0, 0, nil)
+		return
+	}
+	if w.ime.comp.active && !w.hidden && w.active {
+		if w.canAcceptControlledIMEInput() {
+			w.dispatchTextIMEControlled(text)
+			if w.ime.lifeDepth == 0 {
+				w.drainPendingInputsAtSafeExit()
+			}
+			return
+		}
+		w.enqueuePendingIMEInput(imeOpText, text, 0, 0, 0, 0, nil)
+		return
+	}
 	if !w.isVisibleActive() {
 		return
 	}
@@ -461,6 +478,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPasteSync(ev.paste)
 		case inputKindAsyncPaste:
 			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
+		case inputKindIME:
+			deferred = w.dispatchPendingIMEInput(ev.ime)
 		default:
 			continue
 		}

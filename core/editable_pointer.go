@@ -217,6 +217,9 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	if ev.Type != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
 	}
+	if mode == editableSelectChar && r.win != nil && !r.win.ime.sync.lastSynced.selecting {
+		r.win.markIMESyncDirty()
+	}
 	completed := false
 	defer func() {
 		if !completed {
@@ -290,10 +293,15 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 func (r *inputRouter) stopEditableDrag() {
 	wasActive := r.editable.drag.active
 	prevType := r.editable.drag.pointerType
+	wasCharDrag := wasActive && r.editable.drag.mode == editableSelectChar
 	r.disarmEditableEdgeScrollTimer()
 	r.editable.drag = editableDragSession{}
 	if wasActive && prevType != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
+	}
+	if wasCharDrag && r.win != nil && r.win.ime.sync.lastSynced.selecting {
+		r.win.markIMESyncDirty()
+		r.win.wakeIfPendingDeferredWork()
 	}
 }
 

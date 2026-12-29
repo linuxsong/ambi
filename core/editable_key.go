@@ -120,6 +120,12 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	return false
 }
 
+func (w *Window) dispatchTextIMEControlled(s string) {
+	w.runControlledIMEInput(func() {
+		w.dispatchTextEvent(s)
+	})
+}
+
 func (w *Window) dispatchTextEvent(s string) {
 	r := &w.input
 	t := r.tree()
@@ -135,7 +141,12 @@ func (w *Window) dispatchTextEvent(s string) {
 	if fn == nil || fn.cold.editable.spec.ReadOnly {
 		return
 	}
-	w.applyEditableInsert(t, fn.id, s, insertMergeKind(s))
+	merge := insertMergeKind(s)
+	if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == fn.cold.editable.state {
+		w.discardCompositionInFrame(t)
+		merge = editMergeNone
+	}
+	w.applyEditableInsert(t, fn.id, s, merge)
 }
 
 func insertMergeKind(s string) editMergeKind {
@@ -710,9 +721,9 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	oldText, oldSel := state.text, state.sel
 	var ok bool
 	if redo {
-		ok = state.Redo()
+		ok = state.redoInternal()
 	} else {
-		ok = state.Undo()
+		ok = state.undoInternal()
 	}
 	if !ok {
 		return

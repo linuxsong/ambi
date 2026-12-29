@@ -204,6 +204,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		w.drainPendingInsets()
 	}
 	p.flushLiveOverflowStateWakes()
+	if w := p.liveOpenWindow(); w != nil {
+		w.syncIMEAfterCommit()
+	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
@@ -336,6 +339,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
 		p.commitEditableFrames()
+		p.commitIMEFrameState(false)
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.retireOnCommit(root)
@@ -857,7 +861,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	p.layoutResetInPaint = false
 	p.pendingCheckPanic = nil
-	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
+	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve || p.tree.imeNeedsResolve
 	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
 	if !hasDefinitePaint && !hasCheckOnly {
 		return false

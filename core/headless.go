@@ -59,6 +59,7 @@ type Window struct {
 	mountedActions  map[string]windowAction
 	announcements   []Announcement
 	scroll          scrollWindowState
+	ime             windowIMEState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -100,7 +101,11 @@ func (w *Window) hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.hide")
-	if w.hidden {
+	w.setDesiredVisibility(true)
+}
+
+func (w *Window) applyHideTransition() {
+	if !w.settleIMEForExit(func() bool { return w.ime.desiredHidden }) {
 		return
 	}
 	wasVisibleActive := w.active
@@ -114,6 +119,9 @@ func (w *Window) hide() {
 		if wasVisibleActive {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
+		if w.ime.desiredHidden {
+			w.syncIMEOnInactiveExit()
+		}
 		w.wakeIfPendingDeferredWork()
 		return
 	}
@@ -122,6 +130,9 @@ func (w *Window) hide() {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
 	w.flushPostAndPendingAtSafeExit()
+	if w.ime.desiredHidden {
+		w.syncIMEOnInactiveExit()
+	}
 }
 
 func (w *Window) show() {
@@ -129,12 +140,16 @@ func (w *Window) show() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.show")
-	if !w.hidden {
-		return
-	}
+	w.setDesiredVisibility(false)
+}
+
+func (w *Window) applyShowTransition() {
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
 	w.resumeScrollbars()
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+		w.markIMESyncDirty()
+	}
 	w.wakeIfNeedsNextFrame()
 }
 
@@ -169,40 +184,51 @@ func (w *Window) setActive(active bool) {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.setActive")
-	if w.active == active {
+	w.setDesiredActive(active)
+}
+
+func (w *Window) applyDeactivateTransition() {
+	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
 		return
 	}
-	wasVisibleActive := !active && !w.hidden
-	w.active = active
-	if !active {
-		w.deactivateGen++
-		w.focus.pendingRovingActivate.invalidate()
-		w.bumpActiveEditPasteEpoch()
-		if w.focus.activeEdit.state != nil {
-			w.focus.activeEdit.state.breakUndoCoalescing()
-		}
+	wasVisibleActive := !w.hidden
+	w.active = false
+	w.deactivateGen++
+	w.focus.pendingRovingActivate.invalidate()
+	w.bumpActiveEditPasteEpoch()
+	if w.focus.activeEdit.state != nil {
+		w.focus.activeEdit.state.breakUndoCoalescing()
 	}
 	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
-		if !active {
-			w.wakeIfNeedsNextFrame()
-		}
-	}
-	if !active {
-		w.input.retireAll(deliveryNotify)
-		if wasVisibleActive {
-			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
-		}
-		w.flushPostAndPendingAtSafeExit()
-	} else {
-		if !w.hidden {
-			w.resumeScrollbars()
-		}
 		w.wakeIfNeedsNextFrame()
 	}
+	w.input.retireAll(deliveryNotify)
+	if wasVisibleActive {
+		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
+	w.flushPostAndPendingAtSafeExit()
+	if !w.ime.desiredActive {
+		w.syncIMEOnInactiveExit()
+	}
+}
+
+func (w *Window) applyActivateTransition() {
+	w.active = true
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
+			w.pipeline.tree.editableNeedsResolve = true
+			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
+		}
+		w.markIMESyncDirty()
+	}
+	if !w.hidden {
+		w.resumeScrollbars()
+	}
+	w.wakeIfNeedsNextFrame()
 }
 
 func (w *Window) drainAppWork() bool {
@@ -789,6 +815,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			if win.focus.activeEdit.state != nil {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
+			win.closeIMEState()
 			win.focus = focusState{}
 			if win.fonts != nil {
 				merged = mergePanic(merged, callRecover(func() {
@@ -1279,7 +1306,7 @@ func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor 
 		return "", 0, 0, false
 	}
 	ec := n.cold.editable
-	if ec.redacted || n.flags&flagRedacted != 0 || ec.state == nil {
+	if ec.redacted || n.flags&flagRedacted != 0 || editableIsSecure(n) || ec.state == nil {
 		return "", 0, 0, false
 	}
 	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true

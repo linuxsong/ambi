@@ -203,7 +203,9 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 
 	focusSeqBefore := w.focus.pendingSeq
 	focusedID := w.focus.nodeID
-	// Reserved for L0 IME composition dispatch in a future stage.
+	if w.isIMEComposingNode(focusedID) {
+		return
+	}
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
 	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {

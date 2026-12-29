@@ -447,6 +447,7 @@ func (s *TextFieldState) SetText(value string) {
 	}
 	nextSel := clampAndSnapSelection(value, s.sel)
 	s.commitChange(value, nextSel, editMergeNone)
+	s.onProgrammaticMutation()
 }
 
 // SetSelection updates the selection without altering text or recording undo history.
@@ -465,6 +466,7 @@ func (s *TextFieldState) SetSelection(sel TextSelection) {
 	}
 	nextSel := snapSelectionToGraphemes(s.text, sel)
 	s.setSelectionInternal(nextSel, text.AffinityStrong)
+	s.onProgrammaticMutation()
 }
 
 func (s *TextFieldState) bumpPasteEditRev() {
@@ -516,6 +518,7 @@ func (s *TextFieldState) Replace(r TextRange, replacement string) {
 	next := s.text[:r.Start] + replacement + s.text[r.End:]
 	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
 	s.commitChange(next, CollapsedSelection(caret), editMergeNone)
+	s.onProgrammaticMutation()
 }
 
 // Edit executes fn against an atomic staging buffer. Invalid offsets or ranges
@@ -549,10 +552,21 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 		return
 	}
 	s.commitChange(buf.text, buf.sel, editMergeNone)
+	s.onProgrammaticMutation()
 }
 
 // Undo reverts the latest undo entry if present.
 func (s *TextFieldState) Undo() bool {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Undo")
+	ok := s.undoInternal()
+	s.onProgrammaticMutation()
+	return ok
+}
+
+func (s *TextFieldState) undoInternal() bool {
 	if s == nil {
 		panic(errNilTextFieldState)
 	}
@@ -577,6 +591,16 @@ func (s *TextFieldState) Undo() bool {
 
 // Redo reapplies the latest undone entry if present.
 func (s *TextFieldState) Redo() bool {
+	if s == nil {
+		panic(errNilTextFieldState)
+	}
+	s.checkMutationAllowed("TextFieldState.Redo")
+	ok := s.redoInternal()
+	s.onProgrammaticMutation()
+	return ok
+}
+
+func (s *TextFieldState) redoInternal() bool {
 	if s == nil {
 		panic(errNilTextFieldState)
 	}

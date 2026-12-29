@@ -713,8 +713,10 @@ type treeStore struct {
 	editableNodeCount        int
 	textLinkCount            int
 	editableNeedsResolve     bool
+	imeNeedsResolve          bool
 	presentedScale           float32
 	verifyWindowActive       bool
+	verifyIME                verifyIMESnapshot
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool

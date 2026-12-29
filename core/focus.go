@@ -1140,6 +1140,12 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		if newEditNode.Valid() && old.readOnly != newReadOnly {
 			f.activeEdit.readOnly = newReadOnly
 			w.bumpActiveEditPasteEpoch()
+			w.markIMESyncDirty()
+		}
+		if w.ime.comp.active && w.ime.comp.nodeID == newEditNode {
+			if !canAcceptIME(tree, tree.arena.resolve(newEditNode)) {
+				w.discardCompositionInFrame(tree)
+			}
 		}
 		return
 	}
@@ -1164,6 +1170,14 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		nextEpoch = f.nextPasteEpoch
 	}
 	w.async.abortPasteQueue()
+	w.ime.queryCache.clear()
+	w.markIMESyncDirty()
+
+	hasActiveComp := w.ime.comp.active && w.ime.comp.nodeID == old.nodeID && w.ime.comp.statePtr == old.state
+	sameNodeSwap := old.nodeID.Valid() && old.nodeID == newEditNode && old.state != newState
+	if sameNodeSwap {
+		w.ime.sync.platformResetPending = true
+	}
 	f.activeEdit = activeEditSession{
 		nodeID:     newEditNode,
 		state:      newState,
@@ -1171,11 +1185,27 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		readOnly:   newReadOnly,
 		pasteEpoch: nextEpoch,
 	}
+
+	oldID := old.nodeID
+	oldTarget := tree.arena.resolve(oldID)
+	if hasActiveComp {
+		compText := w.ime.comp.text
+		w.discardCompositionInFrame(tree)
+		if !sameNodeSwap && w.commitsCompositionOnBlur() && canAcceptIMEForCommit(tree, oldTarget, old.state) && w.pipeline != nil {
+			cb := old.onEditEnd
+			oldEdited := old.editedSinceFocus
+			oldState := old.state
+			now := w.pipeline.now
+			w.pipeline.enqueuePostEvent(func() {
+				w.commitIMECompositionDirect(tree, oldID, oldState, compText, cb, oldEdited, now)
+			})
+			return
+		}
+	}
 	if old.onEditEnd == nil || w.pipeline == nil {
 		return
 	}
-	oldID := old.nodeID
-	if oldTarget := tree.arena.resolve(oldID); oldTarget == nil || oldTarget.flags&flagDead != 0 {
+	if oldTarget == nil || oldTarget.flags&flagDead != 0 {
 		return
 	}
 	cb := old.onEditEnd

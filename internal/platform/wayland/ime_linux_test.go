@@ -63,9 +63,15 @@ type changingIMEFocus struct {
 }
 
 func (h *changingIMEFocus) TextInputFocused(id string) bool { return h.id == id }
-func (h *changingIMEFocus) Preedit(text string, caret int) {
-	h.imeRecorder.Preedit(text, caret)
-	if text == "" {
+func (h *changingIMEFocus) Preedit(e platform.PreeditEvent) {
+	h.imeRecorder.Preedit(e)
+	if e.Text == "" && h.onClear != nil {
+		h.onClear()
+	}
+}
+func (h *changingIMEFocus) IMECommit(e platform.IMECommitEvent) {
+	h.imeRecorder.IMECommit(e)
+	if h.onClear != nil {
 		h.onClear()
 	}
 }
@@ -73,8 +79,18 @@ func (h *changingIMEFocus) Preedit(text string, caret int) {
 func TestIMEFocusChangeWithinBatch(t *testing.T) {
 	for _, reenable := range []bool{false, true} {
 		h := &changingIMEFocus{imeRecorder: imeRecorder{id: "web"}}
-		w := &window{handler: h, textInput: &platform.TextInput{ID: "web"}}
-		s := &inputSeat{seatTextInput: seatTextInput{textWindow: w, field: "web", enabledAt: 1, commits: 1}}
+		p := &Platform{client: &client{
+			version: func(uintptr) uint32 { return 1 },
+			marshal: func(uintptr, uint32, *wlInterface, uint32, uint32, *uintptr) uintptr {
+				t.Fatal("synchronized an obsolete input batch")
+				return 0
+			},
+		}}
+		w := &window{p: p, handler: h, textInput: &platform.TextInput{ID: "web"}}
+		s := &inputSeat{
+			input:         &input{p: p},
+			seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w, field: "web", enabledAt: 1, commits: 1},
+		}
 		h.onClear = func() {
 			if reenable {
 				s.enabledAt, s.commits = 3, 3
@@ -82,10 +98,10 @@ func TestIMEFocusChangeWithinBatch(t *testing.T) {
 				h.id = "editor"
 			}
 		}
-		s.batch = textInputBatch{commit: "old", preedit: "next"}
+		s.batch = textInputBatch{commit: "old", preedit: "next", cursorBegin: 4, cursorEnd: 4}
 		s.applyTextInput(1)
-		if !slices.Equal(h.events, []string{`preedit "" 0`}) || s.batch != (textInputBatch{}) {
-			t.Fatalf("reenable=%v: stale batch reached new field: %v", reenable, h.events)
+		if !slices.Equal(h.events, []string{`imecommit del=0,0 text="old" next="next"@4`}) || s.batch != (textInputBatch{}) {
+			t.Fatalf("reenable=%v: unexpected batch outcome: %v", reenable, h.events)
 		}
 	}
 }
@@ -100,8 +116,87 @@ func (h *imeRecorder) record(event string) {
 		h.after()
 	}
 }
-func (h *imeRecorder) Preedit(text string, caret int) {
-	h.record(fmt.Sprintf("preedit %q %d", text, caret))
+
+func formatPreeditTag(e platform.PreeditEvent) string {
+	switch {
+	case e.Text == "":
+		return `""@0`
+	case !e.HasSelection:
+		return fmt.Sprintf("%q@none", e.Text)
+	case e.SelStart != e.SelEnd:
+		return fmt.Sprintf("%q@%d-%d", e.Text, e.SelStart, e.SelEnd)
+	default:
+		return fmt.Sprintf("%q@%d", e.Text, e.SelEnd)
+	}
+}
+
+func (h *imeRecorder) committedText() string {
+	if h.doc.MarkStart >= 0 && h.doc.MarkStart <= h.doc.MarkEnd && h.doc.MarkEnd <= len(h.doc.Text) {
+		return h.doc.Text[:h.doc.MarkStart] + h.doc.Text[h.doc.MarkEnd:]
+	}
+	return h.doc.Text
+}
+
+func (h *imeRecorder) Preedit(e platform.PreeditEvent) {
+	if h.doc.MarkStart >= 0 && h.doc.MarkStart <= h.doc.MarkEnd && h.doc.MarkEnd <= len(h.doc.Text) {
+		h.doc.Text = h.doc.Text[:h.doc.MarkStart] + h.doc.Text[h.doc.MarkEnd:]
+		h.doc.SelStart, h.doc.SelEnd = h.doc.MarkStart, h.doc.MarkStart
+	}
+	if e.Text == "" {
+		h.doc.MarkStart, h.doc.MarkEnd = -1, -1
+		h.record(`preedit "" 0`)
+		return
+	}
+	pos := h.doc.SelStart
+	h.doc.Text = h.doc.Text[:pos] + e.Text + h.doc.Text[h.doc.SelEnd:]
+	h.doc.MarkStart, h.doc.MarkEnd = pos, pos+len(e.Text)
+	if e.HasSelection {
+		h.doc.SelStart, h.doc.SelEnd = pos+e.SelStart, pos+e.SelEnd
+	} else {
+		h.doc.SelStart, h.doc.SelEnd = h.doc.MarkEnd, h.doc.MarkEnd
+	}
+	switch {
+	case !e.HasSelection:
+		h.record(fmt.Sprintf("preedit %q none", e.Text))
+	case e.SelStart != e.SelEnd:
+		h.record(fmt.Sprintf("preedit %q %d-%d", e.Text, e.SelStart, e.SelEnd))
+	default:
+		h.record(fmt.Sprintf("preedit %q %d", e.Text, e.SelEnd))
+	}
+}
+
+func (h *imeRecorder) IMECommit(e platform.IMECommitEvent) {
+	if h.doc.MarkStart >= 0 && h.doc.MarkStart <= h.doc.MarkEnd && h.doc.MarkEnd <= len(h.doc.Text) {
+		h.doc.Text = h.doc.Text[:h.doc.MarkStart] + h.doc.Text[h.doc.MarkEnd:]
+		h.doc.SelStart, h.doc.SelEnd = h.doc.MarkStart, h.doc.MarkStart
+		h.doc.MarkStart, h.doc.MarkEnd = -1, -1
+	}
+	if e.DeleteBefore > 0 || e.DeleteAfter > 0 {
+		start, end := min(h.doc.SelStart, h.doc.SelEnd), max(h.doc.SelStart, h.doc.SelEnd)
+		left := textRuneFloor(h.doc.Text, start-e.DeleteBefore)
+		right := textRuneCeil(h.doc.Text, end+e.DeleteAfter)
+		h.doc.Text = h.doc.Text[:left] + h.doc.Text[start:end] + h.doc.Text[right:]
+		h.doc.SelStart, h.doc.SelEnd = left, left+(end-start)
+	}
+	if e.Text != "" {
+		start := min(h.doc.SelStart, h.doc.SelEnd)
+		end := max(h.doc.SelStart, h.doc.SelEnd)
+		h.doc.Text = h.doc.Text[:start] + e.Text + h.doc.Text[end:]
+		h.doc.SelStart, h.doc.SelEnd = start+len(e.Text), start+len(e.Text)
+	}
+	if e.HasNextPreedit && e.NextPreedit.Text != "" {
+		pos := h.doc.SelStart
+		h.doc.Text = h.doc.Text[:pos] + e.NextPreedit.Text + h.doc.Text[h.doc.SelEnd:]
+		h.doc.MarkStart, h.doc.MarkEnd = pos, pos+len(e.NextPreedit.Text)
+		if e.NextPreedit.HasSelection {
+			h.doc.SelStart, h.doc.SelEnd = pos+e.NextPreedit.SelStart, pos+e.NextPreedit.SelEnd
+		} else {
+			h.doc.SelStart, h.doc.SelEnd = h.doc.MarkEnd, h.doc.MarkEnd
+		}
+		h.record(fmt.Sprintf("imecommit del=%d,%d text=%q next=%s", e.DeleteBefore, e.DeleteAfter, e.Text, formatPreeditTag(e.NextPreedit)))
+		return
+	}
+	h.record(fmt.Sprintf("imecommit del=%d,%d text=%q", e.DeleteBefore, e.DeleteAfter, e.Text))
 }
 func (h *imeRecorder) ReplaceText(start, end int, text string) {
 	h.doc.Text = h.doc.Text[:start] + text + h.doc.Text[end:]
@@ -120,9 +215,9 @@ func (h *imeRecorder) Text(text string) {
 }
 
 func TestTextInputBatchStopsOnFocusChange(t *testing.T) {
-	want := []string{`preedit "" 0`, `replace 0 3 "b"`, `select 0 1`, `text "X"`, `preedit "y" 1`}
-	for i, step := range want {
-		t.Run(step, func(t *testing.T) {
+	cases := []string{"unfocus", "live_focus_change", "window_closed", "secure", "reenabled"}
+	for i, name := range cases {
+		t.Run(name, func(t *testing.T) {
 			h := &imeRecorder{id: "a", doc: platform.TextState{Text: "abc", SelStart: 1, SelEnd: 2, MarkStart: -1, MarkEnd: -1}}
 			p := &Platform{client: &client{
 				version: func(uintptr) uint32 { return 1 },
@@ -133,13 +228,10 @@ func TestTextInputBatchStopsOnFocusChange(t *testing.T) {
 			}}
 			w := &window{p: p, handler: h, textInput: &platform.TextInput{ID: "a", CaretH: 16}}
 			s := &inputSeat{input: &input{p: p}, focused: w, keyboard: 1}
-			s.textWindow, s.field, s.enabledAt, s.commits = w, "a", 1, 1
+			s.textInputProxy, s.textWindow, s.field, s.enabledAt, s.commits = 9, w, "a", 1, 1
 			s.sent.surround = trimSurrounding("abc", 2, 1)
-			s.batch = textInputBatch{before: 1, after: 1, commit: "X", preedit: "y", caret: 1}
+			s.batch = textInputBatch{before: 1, after: 1, commit: "X", preedit: "y", cursorBegin: 1, cursorEnd: 1}
 			h.after = func() {
-				if len(h.events) != i+1 {
-					return
-				}
 				switch i {
 				case 0:
 					s.focused = nil
@@ -154,7 +246,8 @@ func TestTextInputBatchStopsOnFocusChange(t *testing.T) {
 				}
 			}
 			s.applyTextInput(1)
-			if !slices.Equal(h.events, want[:i+1]) || s.batch != (textInputBatch{}) || s.commits != 1 {
+			want := []string{`imecommit del=1,1 text="X" next="y"@1`}
+			if !slices.Equal(h.events, want) || s.batch != (textInputBatch{}) || s.commits != 1 {
 				t.Fatalf("events = %v, batch = %+v, commits = %d", h.events, s.batch, s.commits)
 			}
 		})
@@ -198,16 +291,16 @@ func TestTextInputTransaction(t *testing.T) {
 	if s.commits != 1 {
 		t.Fatal("an unchanged field committed during idle frames")
 	}
-	s.batch = textInputBatch{commit: "X", preedit: "拼", caret: -1, before: 2, after: 1}
+	s.batch = textInputBatch{commit: "X", preedit: "拼", cursorBegin: -1, cursorEnd: -1, before: 2, after: 1}
 	s.applyTextInput(1)
-	want := []string{`preedit "" 0`, `replace 3 7 ""`, `text "X"`, `preedit "拼" 3`}
-	if !slices.Equal(h.events, want) || h.doc.Text != "aéX" || s.commits != 2 ||
+	want := []string{`imecommit del=2,1 text="X" next="拼"@none`}
+	if !slices.Equal(h.events, want) || h.committedText() != "aéX" || s.commits != 2 ||
 		!slices.Equal(changes, []uint32{imeChangeOther, imeChangeInputMethod}) {
-		t.Fatalf("handler events %v, document %q commits %d causes %v", h.events, h.doc.Text, s.commits, changes)
+		t.Fatalf("handler events %v, document %q commits %d causes %v", h.events, h.committedText(), s.commits, changes)
 	}
 	s.batch = textInputBatch{commit: "Y"}
 	s.applyTextInput(1)
-	if h.doc.Text != "aéXY" || s.commits != 2 {
+	if h.committedText() != "aéXY" || s.commits != 2 {
 		t.Fatal("same-field stale serial should apply edits and defer synchronization")
 	}
 	s.applyTextInput(2)
@@ -244,11 +337,15 @@ type reentrantIMEHandler struct {
 	visChanges  []bool
 }
 
-func (h *reentrantIMEHandler) Preedit(text string, caret int) {
-	h.imeRecorder.Preedit(text, caret)
+func (h *reentrantIMEHandler) Preedit(e platform.PreeditEvent) {
+	h.imeRecorder.Preedit(e)
 	if h.onPreedit != nil {
 		h.onPreedit()
 	}
+}
+
+func (h *reentrantIMEHandler) IMECommit(e platform.IMECommitEvent) {
+	h.imeRecorder.IMECommit(e)
 }
 
 func (h *reentrantIMEHandler) TextState() (platform.TextState, bool) {
@@ -528,7 +625,7 @@ func TestIMEEnterIgnoresClosedTargets(t *testing.T) {
 }
 
 func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
-	t.Run("focusLostInTextStateSkipsReplaceText", func(t *testing.T) {
+	t.Run("focusLostInTextStateSkipsSync", func(t *testing.T) {
 		h := newReentrantIMEHandler("abc", 1)
 		h.doc.SelStart, h.doc.SelEnd = 1, 2
 		_, w, s, ops := newTestIMESeat(h)
@@ -540,12 +637,12 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 		s.batch = textInputBatch{before: 1, after: 1, commit: "X"}
 		s.applyTextInput(s.commits)
 
-		if !slices.Equal(h.events, []string{`preedit "" 0`}) || len(*ops) != 0 {
-			t.Fatalf("stale TextState still edited text or synced: events=%v ops=%v", h.events, *ops)
+		if !slices.Equal(h.events, []string{`imecommit del=1,1 text="X"`}) || len(*ops) != 0 {
+			t.Fatalf("stale TextState still synced: events=%v ops=%v", h.events, *ops)
 		}
 	})
 
-	t.Run("focusLostInTextLinesSkipsReplaceText", func(t *testing.T) {
+	t.Run("focusLostInTextLinesSkipsSync", func(t *testing.T) {
 		h := newReentrantIMEHandler("abc", 1)
 		h.doc.SelStart, h.doc.SelEnd = 1, 2
 		_, w, s, ops := newTestIMESeat(h)
@@ -553,20 +650,14 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 		*ops = nil
 		h.events = nil
 
-		textLinesCalls := 0
-		h.onTextLines = func() {
-			textLinesCalls++
-			// Call 1/2 are from initial current() and post-Preedit current();
-			// call 3 is inside selectionOffsets before ReplaceText.
-			if textLinesCalls == 3 {
-				w.closed = true
-			}
+		h.onTextState = func() {
+			w.closed = true
 		}
 		s.batch = textInputBatch{before: 1, after: 1, commit: "X"}
 		s.applyTextInput(s.commits)
 
-		if !slices.Equal(h.events, []string{`preedit "" 0`}) || len(*ops) != 0 {
-			t.Fatalf("stale selectionOffsets still edited text or synced: events=%v ops=%v", h.events, *ops)
+		if !slices.Equal(h.events, []string{`imecommit del=1,1 text="X"`}) || len(*ops) != 0 {
+			t.Fatalf("closed window during TextState still synced: events=%v ops=%v", h.events, *ops)
 		}
 	})
 
@@ -579,15 +670,14 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 
 		reentered := false
 		h.onPreedit = func() {
-			// Fire only on the replacement preedit ("拼"), not the initial clear ("").
-			if reentered || len(h.events) < 2 {
+			if reentered {
 				return
 			}
 			reentered = true
 			w.SetTextInput(&platform.TextInput{ID: "a", CaretX: 80, CaretY: 90, CaretH: 16})
 		}
 
-		s.batch = textInputBatch{preedit: "拼", caret: 3}
+		s.batch = textInputBatch{preedit: "拼", cursorBegin: 3, cursorEnd: 3}
 		s.applyTextInput(commitsBeforeBatch)
 
 		if !reentered {
@@ -631,6 +721,91 @@ func TestIMEApplyTextInputReentrancyGuards(t *testing.T) {
 			t.Fatalf("sent.rect = %v, want %v", s.sent.rect, wantRect)
 		}
 	})
+}
+
+type sessionIMEHandler struct {
+	imeRecorder
+	activeKey uint64
+}
+
+func (h *sessionIMEHandler) TextInputSessionActive(key uint64) bool { return h.activeKey == key }
+
+func TestWaylandAnonymousFieldKeyAndD4672Semantics(t *testing.T) {
+	var ops []uint32
+	var causes []uint32
+	p := &Platform{
+		windows: make(map[uintptr]*window),
+		client: &client{
+			version: func(uintptr) uint32 { return 1 },
+			marshal: func(_ uintptr, op uint32, _ *wlInterface, _, _ uint32, args *uintptr) uintptr {
+				ops = append(ops, op)
+				if op == 4 && args != nil {
+					causes = append(causes, uint32(*args))
+				}
+				return 0
+			},
+		},
+	}
+	p.input = &input{p: p, seats: make(map[uint32]*inputSeat)}
+	h := &sessionIMEHandler{
+		imeRecorder: imeRecorder{doc: platform.TextState{Text: "hello", SelStart: 5, SelEnd: 5, MarkStart: -1, MarkEnd: -1}},
+		activeKey:   77,
+	}
+	w := &window{p: p, surface: 42, handler: h, scale: 1}
+	p.windows[w.surface] = w
+	s := &inputSeat{input: p.input, seatTextInput: seatTextInput{textInputProxy: 9, textWindow: w}}
+	p.input.seats[1] = s
+
+	// 1. Anonymous field (FieldKey > 0, ID == "") enables once and stays idempotent across frames.
+	anon := &platform.TextInput{FieldKey: 77, ID: "", CaretX: 10, CaretY: 20, CaretH: 16}
+	w.SetTextInput(anon)
+	if !s.session().Active() || s.fieldKey != 77 || s.commits != 1 {
+		t.Fatalf("anonymous FieldKey did not enable: key=%d commits=%d ops=%v", s.fieldKey, s.commits, ops)
+	}
+	for range 5 {
+		w.SetTextInput(anon)
+	}
+	if s.commits != 1 {
+		t.Fatalf("anonymous FieldKey spammed commits: %d", s.commits)
+	}
+
+	// 2. Preedit with cursor_begin != cursor_end and hidden caret (-1, -1).
+	s.batch = textInputBatch{preedit: "你好", cursorBegin: 0, cursorEnd: 3}
+	s.applyTextInput(s.commits)
+	s.batch = textInputBatch{preedit: "你好", cursorBegin: -1, cursorEnd: -1}
+	s.applyTextInput(s.commits)
+	if !slices.Equal(h.events, []string{`preedit "你好" 0-3`, `preedit "你好" none`}) {
+		t.Fatalf("preedit events = %v", h.events)
+	}
+
+	// 3. Explicit ChangeCause maps to set_text_change_cause on surrounding updates.
+	causes = nil
+	h.doc.Text = "hello!"
+	h.doc.SelStart, h.doc.SelEnd = 6, 6
+	h.doc.MarkStart, h.doc.MarkEnd = -1, -1
+	w.SetTextInput(&platform.TextInput{FieldKey: 77, ID: "", CaretX: 10, CaretY: 20, CaretH: 16, ChangeCause: platform.TextChangeIME})
+	h.doc.Text = "hello!!"
+	h.doc.SelStart, h.doc.SelEnd = 7, 7
+	w.SetTextInput(&platform.TextInput{FieldKey: 77, ID: "", CaretX: 10, CaretY: 20, CaretH: 16, ChangeCause: platform.TextChangeExternal})
+	if !slices.Equal(causes, []uint32{imeChangeInputMethod, imeChangeOther}) {
+		t.Fatalf("causes = %v, want [%d %d]", causes, imeChangeInputMethod, imeChangeOther)
+	}
+
+	// 4. CompositionResetSeq bump within same FieldKey issues disable + enable.
+	ops = nil
+	w.SetTextInput(&platform.TextInput{FieldKey: 77, ID: "", CaretX: 10, CaretY: 20, CaretH: 16, CompositionResetSeq: 1})
+	if !slices.Contains(ops, 2) || !slices.Contains(ops, 1) || s.resetSeq != 1 {
+		t.Fatalf("CompositionResetSeq did not disable+enable: ops=%v resetSeq=%d", ops, s.resetSeq)
+	}
+
+	// 5. TextInputSessionHandler rejects late commit after session changes between frames.
+	h.events = nil
+	h.activeKey = 88
+	s.batch = textInputBatch{commit: "stale"}
+	s.applyTextInput(s.commits)
+	if len(h.events) != 0 {
+		t.Fatalf("late commit bypassed TextInputSessionHandler: %v", h.events)
+	}
 }
 
 type hideFocusIMEHandler struct {

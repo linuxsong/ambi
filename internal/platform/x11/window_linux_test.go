@@ -11,11 +11,27 @@ import (
 
 type commitRecorder struct {
 	platform.Handler
-	focus, text string
+	focus     string
+	activeKey uint64
+	useKey    bool
+	text      string
+	preedits  int
+	commits   []platform.IMECommitEvent
 }
 
 func (h *commitRecorder) TextInputFocused(id string) bool { return id == h.focus }
-func (h *commitRecorder) Text(s string)                   { h.text += s }
+func (h *commitRecorder) TextInputSessionActive(key uint64) bool {
+	if !h.useKey {
+		return true
+	}
+	return key == h.activeKey
+}
+func (h *commitRecorder) Preedit(platform.PreeditEvent) { h.preedits++ }
+func (h *commitRecorder) IMECommit(e platform.IMECommitEvent) {
+	h.commits = append(h.commits, e)
+	h.text += e.Text
+}
+func (h *commitRecorder) Text(s string) { h.text += s }
 
 func TestIMCommitDrainsOldField(t *testing.T) {
 	lookups := 0
@@ -39,9 +55,55 @@ func TestIMCommitDrainsOldField(t *testing.T) {
 		t.Fatalf("old commits delivered %q after %d lookups", h.text, lookups)
 	}
 	w.syncIM()
+	w.preedit = []rune("old")
+	w.preeditDirty = true
 	w.keyPress(&xEvent{})
-	if h.text != "x" {
-		t.Fatalf("new field got %q", h.text)
+	if h.text != "x" || h.preedits != 0 || len(h.commits) != 1 || len(w.preedit) != 0 {
+		t.Fatalf("atomic commit mismatch: text=%q preedits=%d commits=%+v remPreedit=%q", h.text, h.preedits, h.commits, string(w.preedit))
+	}
+}
+
+func TestX11AnonymousFieldKeyAndResetSeq(t *testing.T) {
+	resets := 0
+	p := &plat{scale: 1, x: &xlibAPI{
+		utf8LookupString: func(_ uintptr, _ *xEvent, buf *byte, _ int32, _ *uint64, status *int32) int32 {
+			*buf, *status = 'y', lookupChars
+			return 1
+		},
+		mbResetIC: func(uintptr) unsafe.Pointer {
+			resets++
+			return nil
+		},
+		eventsQueued: func(uintptr, int32) int32 { return 0 },
+	}}
+	h := &commitRecorder{useKey: true, activeKey: 7}
+	w := &window{p: p, h: h, ic: 1, icFocused: true, focused: true}
+	w.SetTextInput(&platform.TextInput{FieldKey: 7, ID: ""})
+	w.syncIM()
+	if resets != 1 {
+		t.Fatalf("initial field resets = %d, want 1", resets)
+	}
+	// Selection-only update must not trigger blocking XmbResetIC.
+	w.SetTextInput(&platform.TextInput{FieldKey: 7, ID: "", SelStart: 1, SelEnd: 3})
+	w.syncIM()
+	if resets != 1 {
+		t.Fatalf("selection-only update triggered XmbResetIC: resets=%d", resets)
+	}
+	// Explicit CompositionResetSeq increment triggers XmbResetIC.
+	w.SetTextInput(&platform.TextInput{FieldKey: 7, ID: "", CompositionResetSeq: 1})
+	w.syncIM()
+	if resets != 2 {
+		t.Fatalf("CompositionResetSeq bump did not trigger XmbResetIC: resets=%d", resets)
+	}
+	// TextInputSessionHandler gates XIM commit by FieldKey.
+	w.keyPress(&xEvent{})
+	if h.text != "y" || len(h.commits) != 1 {
+		t.Fatalf("active FieldKey commit failed: text=%q commits=%+v", h.text, h.commits)
+	}
+	h.activeKey = 8
+	w.keyPress(&xEvent{})
+	if len(h.commits) != 1 {
+		t.Fatalf("inactive FieldKey leaked commit: %+v", h.commits)
 	}
 }
 

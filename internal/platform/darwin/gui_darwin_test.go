@@ -465,11 +465,40 @@ func (r *recorder) Text(s string) {
 		}
 	})
 }
-func (r *recorder) Preedit(s string, caret int) {
+func (r *recorder) Preedit(e platform.PreeditEvent) {
 	r.note(func() {
-		r.log = append(r.log, fmt.Sprintf("preedit:%s@%d", s, caret))
+		switch {
+		case e.Text == "":
+			r.log = append(r.log, "preedit:@0")
+		case !e.HasSelection:
+			r.log = append(r.log, fmt.Sprintf("preedit:%s@none", e.Text))
+		case e.SelStart != e.SelEnd:
+			r.log = append(r.log, fmt.Sprintf("preedit:%s@%d-%d", e.Text, e.SelStart, e.SelEnd))
+		default:
+			r.log = append(r.log, fmt.Sprintf("preedit:%s@%d", e.Text, e.SelEnd))
+		}
 		if r.doc != nil {
-			r.doc.preedit, r.doc.preeditCaret = s, caret
+			r.doc.preedit, r.doc.preeditCaret = e.Text, e.SelEnd
+		}
+	})
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	r.note(func() {
+		if e.HasReplaceRange {
+			r.log = append(r.log, fmt.Sprintf("imecommit:%d-%d:%s", e.ReplaceStart, e.ReplaceEnd, e.Text))
+		} else {
+			r.log = append(r.log, "imecommit:"+e.Text)
+		}
+		if r.doc != nil {
+			r.doc.preedit, r.doc.preeditCaret = "", 0
+			if e.HasReplaceRange {
+				r.doc.replace(e.ReplaceStart, e.ReplaceEnd, e.Text)
+			} else if e.Text != "" {
+				r.doc.insert(e.Text)
+			}
+			if e.HasNextPreedit {
+				r.doc.preedit, r.doc.preeditCaret = e.NextPreedit.Text, e.NextPreedit.SelEnd
+			}
 		}
 	})
 }

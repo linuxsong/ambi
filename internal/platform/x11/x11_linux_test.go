@@ -241,9 +241,15 @@ func (r *recorder) Text(s string) {
 	r.texts = append(r.texts, s)
 	r.log = append(r.log, "text:"+s)
 }
-func (r *recorder) Preedit(s string, caret int) {
-	r.preedits = append(r.preedits, preeditCall{s, caret})
-	r.log = append(r.log, "preedit:"+s)
+func (r *recorder) Preedit(e platform.PreeditEvent) {
+	r.preedits = append(r.preedits, preeditCall{e.Text, e.SelEnd})
+	r.log = append(r.log, "preedit:"+e.Text)
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		r.texts = append(r.texts, e.Text)
+	}
+	r.log = append(r.log, "imecommit:"+e.Text)
 }
 func (r *recorder) FocusChanged(f bool)          { r.focus = append(r.focus, f) }
 func (r *recorder) VisibilityChanged(v bool)     { r.visibility = append(r.visibility, v) }

@@ -4,6 +4,7 @@ package darwin
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -241,5 +242,191 @@ func TestClusterWindowLargeDocAllocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+type darwinSessionOnlyHandler struct {
+	recorder
+	activeKey uint64
+}
+
+func (h *darwinSessionOnlyHandler) TextInputSessionActive(fieldKey uint64) bool {
+	return h.activeKey == fieldKey
+}
+
+type darwinFocusOnlyHandler struct {
+	recorder
+	focusedID string
+}
+
+func (h *darwinFocusOnlyHandler) TextInputFocused(id string) bool {
+	return h.focusedID == id
+}
+
+func TestDarwinPreeditEventSelectionRange(t *testing.T) {
+	cases := []struct {
+		name     string
+		text     string
+		selected nsRange
+		want     platform.PreeditEvent
+	}{
+		{
+			name:     "empty_clears",
+			text:     "",
+			selected: nsRange{Location: 0, Length: 0},
+			want:     platform.PreeditEvent{},
+		},
+		{
+			name:     "nsnotfound_hides_caret",
+			text:     "你好",
+			selected: nsRange{Location: nsNotFound, Length: 0},
+			want:     platform.PreeditEvent{Text: "你好", HasSelection: false},
+		},
+		{
+			name:     "caret_only_surrogate_does_not_expand",
+			text:     "😀x",
+			selected: nsRange{Location: 1, Length: 0},
+			want:     platform.PreeditEvent{Text: "😀x", SelStart: 0, SelEnd: 0, HasSelection: true},
+		},
+		{
+			name:     "selection_range_preserves_length_utf8",
+			text:     "a你好b",
+			selected: nsRange{Location: 1, Length: 2},
+			want:     platform.PreeditEvent{Text: "a你好b", SelStart: 1, SelEnd: 7, HasSelection: true},
+		},
+		{
+			name:     "selection_range_surrogate_widens_end",
+			text:     "a😀b",
+			selected: nsRange{Location: 1, Length: 1},
+			want:     platform.PreeditEvent{Text: "a😀b", SelStart: 1, SelEnd: 5, HasSelection: true},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := darwinPreeditEvent(tc.text, tc.selected); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("darwinPreeditEvent(%q, %+v) = %+v, want %+v", tc.text, tc.selected, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDarwinAtomicIMECommitAndCompositionController(t *testing.T) {
+	// Compile-time assertion for platform.CompositionController (D4672).
+	var ctrl platform.CompositionController = (*window)(nil)
+	if ctrl != (*window)(nil) {
+		t.Fatal("unexpected nil interface assertion")
+	}
+
+	doc := &fakeDoc{text: "a😀b", caret: len("a😀b")}
+	rec := &recorder{doc: doc}
+	w := &window{ready: true, h: rec, ime: imeState{drawn: true, fieldKey: 1}}
+
+	// 1. Marked text with non-empty selected.Length reports UTF-8 byte range.
+	w.imeSetMarkedText("你好x", nsRange{Location: 1, Length: 1}, noRange)
+	wantLog(t, rec, "marked with range", "preedit:你好x@3-6")
+
+	// 2. insertText while composing emits single atomic IMECommit (no leading Preedit("")).
+	w.imeInsertText("世界", noRange)
+	wantLog(t, rec, "atomic commit over composition", "imecommit:世界")
+	if doc.text != "a😀b世界" || composing(doc.state()) {
+		t.Fatalf("after atomic commit: doc=%q state=%+v", doc.text, doc.state())
+	}
+
+	// 3. insertText with explicit replacementRange (no composition) emits atomic IMECommit with ReplaceRange.
+	w.imeInsertText("Z", nsRange{Location: 2, Length: 1})
+	wantLog(t, rec, "atomic commit with replacementRange", "imecommit:1-5:Z")
+	if doc.text != "aZb世界" {
+		t.Fatalf("after replacementRange commit: doc=%q", doc.text)
+	}
+
+	// 4. Plain typing without composition or replacementRange keeps Handler.Text.
+	w.imeInsertText("!", noRange)
+	wantLog(t, rec, "plain typing", "text:!")
+	if doc.text != "aZ!b世界" {
+		t.Fatalf("after plain text: doc=%q", doc.text)
+	}
+
+	// 5. Exported CommitComposition commits active composition atomically via IMECommit.
+	w.imeSetMarkedText("拼", nsRange{Location: 1}, noRange)
+	wantLog(t, rec, "preedit before CommitComposition", "preedit:拼@3")
+	if err := loadRuntime(); err != nil {
+		t.Fatal(err)
+	}
+	onAnyMain(t, func() {
+		w.CommitComposition()
+		// Closed window is a safe no-op.
+		w.closed = true
+		w.CommitComposition()
+	})
+	wantLog(t, rec, "CommitComposition atomic", "imecommit:拼")
+	if doc.text != "aZ!拼b世界" || composing(doc.state()) {
+		t.Fatalf("after CommitComposition: doc=%q state=%+v", doc.text, doc.state())
+	}
+}
+
+func TestDarwinSessionFieldKeyResetSeqAndFrameChecks(t *testing.T) {
+	// Discard predicate covers anonymous FieldKey switching, CompositionResetSeq, and no-op selection moves.
+	anon1 := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 0, SelEnd: 0, CompositionResetSeq: 0}
+	anon1Sel := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 2, SelEnd: 4, CompositionResetSeq: 0}
+	anon1AX := &platform.TextInput{FieldKey: 10, ID: "ax-10", SelStart: 2, SelEnd: 4, CompositionResetSeq: 0}
+	anon1Reset := &platform.TextInput{FieldKey: 10, ID: "", SelStart: 2, SelEnd: 4, CompositionResetSeq: 1}
+	anon2 := &platform.TextInput{FieldKey: 11, ID: "", SelStart: 0, SelEnd: 0, CompositionResetSeq: 0}
+
+	s1 := platform.TextInputSessionOf(anon1)
+	if darwinSessionShouldDiscard(false, platform.TextInputSession{}, 0, anon1) {
+		t.Fatal("undrawn initial focus should not discard")
+	}
+	if darwinSessionShouldDiscard(true, s1, 0, anon1Sel) {
+		t.Fatal("selection-only update within same FieldKey must not discard")
+	}
+	if darwinSessionShouldDiscard(true, s1, 0, anon1AX) {
+		t.Fatal("adding AX ID to same FieldKey must not discard")
+	}
+	if !darwinSessionShouldDiscard(true, s1, 0, anon1Reset) {
+		t.Fatal("CompositionResetSeq bump within same FieldKey must discard")
+	}
+	if !darwinSessionShouldDiscard(true, s1, 0, anon2) {
+		t.Fatal("switching anonymous FieldKey must discard")
+	}
+	if !darwinSessionShouldDiscard(true, s1, 0, nil) {
+		t.Fatal("clearing TextInput to nil must discard")
+	}
+
+	// setDrawn updates session, resetSeq, and keeps anonymous fields working cleanly without view.
+	w := &window{ready: true, h: &recorder{}}
+	if !w.setDrawn(anon1) || w.ime.session() != s1 || w.ime.resetSeq != 0 {
+		t.Fatalf("initial setDrawn mismatch: ime=%+v", w.ime)
+	}
+	if w.setDrawn(anon1Reset) || w.ime.session() != s1 || w.ime.resetSeq != 1 {
+		t.Fatalf("resetSeq setDrawn mismatch: ime=%+v", w.ime)
+	}
+	if !w.setDrawn(nil) || w.ime.drawn || w.ime.session().Active() {
+		t.Fatalf("nil setDrawn mismatch: ime=%+v", w.ime)
+	}
+
+	// Frame-intervening check prefers TextInputSessionHandler when FieldKey != 0.
+	sh := &darwinSessionOnlyHandler{activeKey: 10}
+	sh.doc = &fakeDoc{text: "ok", caret: 2}
+	wSess := &window{ready: true, h: sh}
+	wSess.setDrawn(anon1)
+	if _, ok := wSess.textState(); !ok {
+		t.Fatal("active FieldKey session should return TextState")
+	}
+	sh.activeKey = 99
+	if _, ok := wSess.textState(); ok {
+		t.Fatal("inactive FieldKey session must reject TextState")
+	}
+
+	// Fallback to TextInputFocusHandler for legacy ID-only callers.
+	fh := &darwinFocusOnlyHandler{focusedID: "legacy"}
+	fh.doc = &fakeDoc{text: "ok", caret: 2}
+	wLegacy := &window{ready: true, h: fh}
+	wLegacy.setDrawn(&platform.TextInput{ID: "legacy"})
+	if _, ok := wLegacy.textState(); !ok {
+		t.Fatal("focused legacy ID should return TextState")
+	}
+	fh.focusedID = "other"
+	if _, ok := wLegacy.textState(); ok {
+		t.Fatal("unfocused legacy ID must reject TextState")
 	}
 }

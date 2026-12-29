@@ -172,12 +172,14 @@ type window struct {
 	downClicks           [platform.PointerButtonCount]int // click count of the press, repeated on release
 	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
-	textActive bool
-	textID     string // ID of the active text field
-	secure     bool   // the active field is a password field: keys bypass the input method
-	icFocused  bool
-	spotValid  bool   // spot has been sent to the current ic
-	spot       xPoint // IME spot of the active text field (physical pixels)
+	textActive   bool
+	textID       string // accessibility / legacy ID of the active text field
+	textFieldKey uint64 // non-zero monotonic IME session key (D4672)
+	textResetSeq uint32 // last CompositionResetSeq within session
+	secure       bool   // the active field is a password field: keys bypass the input method
+	icFocused    bool
+	spotValid    bool   // spot has been sent to the current ic
+	spot         xPoint // IME spot of the active text field (physical pixels)
 	// Requests that wait for the input method's reply, issued by syncIM
 	// (see there) rather than where they arise.
 	focusPending, resetPending, spotPending bool
@@ -1050,23 +1052,28 @@ func (w *window) SetCursor(c platform.Cursor) {
 // key events are neither filtered by it nor decoded through it, so the
 // input method never sees the keystrokes and shows no preedit or
 // candidates. The reset and the spot are sent by syncIM.
+func (w *window) textSession() platform.TextInputSession {
+	return platform.NewTextInputSession(w.textFieldKey, w.textID)
+}
+
 func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
 	w.textActive = ti != nil
-	id, secure := "", false
+	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
 	if ti != nil {
-		id, secure = ti.ID, ti.Secure
+		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	if id != w.textID || secure != w.secure {
+	if x11ShouldResetIM(w.textSession(), w.secure, w.textResetSeq, ti) {
 		// Drop a composition in progress so it cannot commit into the
-		// next field.
-		imTrace("reset window=%d field=%q->%q secure=%v", w.id, w.textID, id, secure)
+		// next field or survive an explicit programmatic reset.
+		imTrace("reset window=%d field=%q->%q key=%d->%d secure=%v resetSeq=%d->%d",
+			w.id, w.textID, id, w.textFieldKey, fieldKey, secure, w.textResetSeq, resetSeq)
 		w.resetPending = w.ic != 0
 		w.clearPreedit()
 	}
-	w.textID, w.secure = id, secure
+	w.textID, w.textFieldKey, w.secure, w.textResetSeq = id, fieldKey, secure, resetSeq
 	switch {
 	case ti != nil && ti.CaretH > 0:
 		w.setSpot(ti.CaretX, ti.CaretY+ti.CaretH)
@@ -1897,8 +1904,8 @@ func (w *window) acceptsIMCommit() bool {
 	if w.closed || !w.focused || !w.textActive || w.secure || w.resetPending || w.resetDraining {
 		return false
 	}
-	h, ok := w.h.(platform.TextInputFocusHandler)
-	return !ok || h.TextInputFocused(w.textID)
+	live, _ := platform.CheckTextInputSession(w.h, w.textSession(), w.textID)
+	return live
 }
 
 func (w *window) keyPress(ev *xEvent) {
@@ -1917,21 +1924,18 @@ func (w *window) keyPress(ev *xEvent) {
 		}
 		if text != "" {
 			imTrace("commit window=%d text=%q", w.id, text)
-			// A commit ends the composition. ibus-x11 does not clear the
-			// preedit after committing it, which would leave the
-			// committed text drawn twice and the field stuck composing;
-			// input methods that keep composing draw the rest afterwards.
-			if len(w.preedit) > 0 {
-				w.clearPreedit()
-				p.deliverPreedit()
-				if !w.acceptsIMCommit() {
-					return
-				}
+			// A commit ends the composition atomically without sending a
+			// separate Preedit("") first (D4672). ibus-x11 does not clear
+			// preedit after committing, so clear local state before IMECommit.
+			if len(w.preedit) > 0 || w.preeditDirty {
+				w.preedit = nil
+				w.preeditCaret = 0
+				w.preeditDirty = false
 			}
 			if platform.MeasureInputTime {
 				platform.NoteInputTime(w.h, inputTime(e.Time))
 			}
-			w.h.Text(text)
+			w.h.IMECommit(x11IMECommitEvent(text))
 			if platform.MeasureInputTime {
 				platform.NoteInputTime(w.h, time.Time{})
 			}

@@ -294,6 +294,6 @@ func (p *plat) deliverPreedit() {
 		w.preeditDirty = false
 		s, caret := string(w.preedit), len(string(w.preedit[:w.preeditCaret]))
 		imTrace("preedit window=%d text=%q caret=%d", w.id, s, caret)
-		w.h.Preedit(s, caret)
+		w.h.Preedit(x11PreeditEvent(s, caret))
 	}
 }

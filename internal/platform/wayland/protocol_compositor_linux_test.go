@@ -204,8 +204,9 @@ func (h *protocolIMEWindow) TextState() (platform.TextState, bool) { return h.re
 func (h *protocolIMEWindow) TextLines(id string) (platform.AccessibleText, bool) {
 	return h.record.TextLines(id)
 }
-func (h *protocolIMEWindow) Preedit(text string, caret int) { h.record.Preedit(text, caret) }
-func (h *protocolIMEWindow) Text(text string)               { h.record.Text(text) }
+func (h *protocolIMEWindow) Preedit(e platform.PreeditEvent)     { h.record.Preedit(e) }
+func (h *protocolIMEWindow) IMECommit(e platform.IMECommitEvent) { h.record.IMECommit(e) }
+func (h *protocolIMEWindow) Text(text string)                    { h.record.Text(text) }
 func (h *protocolIMEWindow) ReplaceText(start, end int, text string) {
 	h.record.ReplaceText(start, end, text)
 }
@@ -322,11 +323,11 @@ func TestWaylandCompositorTextInput(t *testing.T) {
 		method.send(im.proxy, 3, uintptr(im.done))
 		return true
 	})
-	const ending = `preedit "词" 0`
+	const ending = `imecommit del=2,1 text="拼" next="词"@0-3`
 	awaitClient(t, app, "text-input did not apply the input method transaction", func() bool {
 		return slices.Contains(h.record.events, ending)
 	})
-	if doc := protocolCall(t, app, func() string { return h.record.doc.Text }); doc != strings.Repeat("中", 1599)+"拼" {
+	if doc := protocolCall(t, app, func() string { return h.record.committedText() }); doc != strings.Repeat("中", 1599)+"拼" {
 		t.Fatalf("wrong document length after delete+commit: %d", len(doc))
 	}
 	awaitClient(t, method, "commit did not send input_method change cause", func() bool {

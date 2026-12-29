@@ -18,7 +18,9 @@ type imeState struct {
 	focused    bool     // The framework HWND, rather than a native child, has keyboard focus.
 	enabled    bool     // the window has its input context
 	field      bool     // a text field is focused
-	id         string   // its ID
+	id         string   // its accessibility ID
+	fieldKey   uint64   // non-zero monotonic IME session key (D4672)
+	resetSeq   uint32   // last CompositionResetSeq within session
 	secure     bool     // it is a password field
 	generation uint64   // changes with the field or input context, including a switch back
 	spot       textSpot // where it is, as last told to the input method
@@ -76,54 +78,74 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 }
 
 // imeComposition reports a WM_IME_COMPOSITION: a result is committed
-// text, then the composition that may follow it (a Japanese input method
-// starts the next one with the same message) is the preedit. Without
-// either the composition was canceled.
+// text, optionally paired with the follow-up composition that starts in the
+// same message (e.g. Japanese IMEs), delivered atomically via Handler.IMECommit.
+// Without either flag the composition was canceled.
 func (w *window) imeComposition(lParam uintptr) {
 	himc := call(procImmGetContext, w.hwnd)
 	if himc == 0 {
 		return
 	}
-	defer call(procImmReleaseContext, w.hwnd, himc)
-	if lParam&gcsResultStr != 0 {
+	hasResult := lParam&gcsResultStr != 0
+	var resultText string
+	if hasResult {
 		s, _ := compositionText(compositionString(himc, gcsResultStr), -1)
-		if !w.imeResult(sanitizeText(s)) {
-			return
-		}
+		resultText = sanitizeText(s)
 	}
-	switch {
-	case lParam&(gcsCompStr|gcsCompAttr|gcsCompClause|gcsCursorPos) != 0:
+	hasComp := lParam&(gcsCompStr|gcsCompAttr|gcsCompClause|gcsCursorPos) != 0
+	var compText string
+	var compCaret int
+	if hasComp {
 		cursor := int(int32(call(procImmGetCompositionStringW, himc, gcsCursorPos, 0, 0)))
-		w.setPreedit(compositionText(compositionString(himc, gcsCompStr), cursor))
-	case lParam&gcsResultStr == 0:
-		w.setPreedit("", 0)
+		compText, compCaret = compositionText(compositionString(himc, gcsCompStr), cursor)
 	}
-}
+	call(procImmReleaseContext, w.hwnd, himc)
 
-// imeResult returns whether the rest of this message still belongs to the
-// focused field. Both callbacks can move focus before the next frame.
-func (w *window) imeResult(text string) bool {
-	generation := w.ime.generation
-	current := func() bool {
-		if w.closed || !w.ime.enabled || w.ime.stale || w.ime.generation != generation {
-			return false // SetTextInput already dropped the old composition.
-		}
-		if h, ok := w.h.(platform.TextInputFocusHandler); ok && !h.TextInputFocused(w.ime.id) {
-			w.dropComposition()
-			return false
-		}
-		return true
+	if hasResult {
+		w.imeResult(resultText, hasComp, compText, compCaret)
+		return
+	}
+	if hasComp {
+		w.setPreedit(compText, compCaret)
+		return
 	}
 	w.setPreedit("", 0)
-	if !current() {
+}
+
+func (m imeState) session() platform.TextInputSession {
+	return platform.NewTextInputSession(m.fieldKey, m.id)
+}
+
+func (w *window) imeTargetCurrent(generation uint64) bool {
+	if w.closed || !w.ime.enabled || w.ime.stale || w.ime.generation != generation {
+		return false // SetTextInput already dropped the old composition.
+	}
+	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
+		w.dropComposition()
 		return false
 	}
-	if text != "" {
-		w.p.enterUI()
-		w.h.Text(text)
-		w.p.leaveUI()
+	return !w.closed && w.ime.enabled && !w.ime.stale && w.ime.generation == generation
+}
+
+// imeResult atomically delivers a WM_IME_COMPOSITION result (plus any
+// simultaneous follow-up composition) and reports whether the focused field
+// still matches after the callback.
+func (w *window) imeResult(text string, hasComp bool, compText string, compCaret int) bool {
+	generation := w.ime.generation
+	if !w.imeTargetCurrent(generation) {
+		return false
 	}
-	return current()
+	plan := win32PlanComposition(true, text, hasComp, compText, compCaret, w.ime.preedit != "")
+	switch plan.action {
+	case win32IMECommit:
+		w.ime.preedit, w.ime.preeditCaret = plan.nextPreedit, plan.nextCaret
+		w.p.enterUI()
+		w.h.IMECommit(plan.commit)
+		w.p.leaveUI()
+	case win32IMEPreedit:
+		w.setPreedit(plan.nextPreedit, plan.nextCaret)
+	}
+	return w.imeTargetCurrent(generation)
 }
 
 // compositionString returns one of the strings of himc (GCS_COMPSTR,
@@ -148,11 +170,13 @@ func (w *window) setPreedit(s string, caret int) {
 	}
 	w.ime.preedit, w.ime.preeditCaret = s, caret
 	w.p.enterUI()
-	w.h.Preedit(s, caret)
+	w.h.Preedit(win32PreeditEvent(s, caret))
 	w.p.leaveUI()
 }
 
 func (w *window) composing() bool { return w.ime.started || w.ime.preedit != "" }
+
+var _ platform.CompositionController = (*window)(nil)
 
 // CommitComposition completes any active native composition before hiding.
 func (w *window) CommitComposition() {
@@ -176,10 +200,14 @@ func (w *window) commitComposition() {
 		return
 	}
 	if pre := w.ime.preedit; pre != "" {
-		w.setPreedit("", 0)
+		w.ime.preedit, w.ime.preeditCaret = "", 0
 		if pre = sanitizeText(pre); pre != "" {
 			w.p.enterUI()
-			w.h.Text(pre)
+			w.h.IMECommit(platform.IMECommitEvent{Text: pre})
+			w.p.leaveUI()
+		} else {
+			w.p.enterUI()
+			w.h.Preedit(platform.PreeditEvent{})
 			w.p.leaveUI()
 		}
 		if !w.closed {
@@ -331,18 +359,19 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
 	}
-	field, id, secure := ti != nil, "", false
+	field := ti != nil
+	id, fieldKey, secure, resetSeq := "", uint64(0), false, uint32(0)
 	if field {
-		id, secure = ti.ID, ti.Secure
+		id, fieldKey, secure, resetSeq = ti.ID, ti.FieldKey, ti.Secure, ti.CompositionResetSeq
 	}
-	if field != w.ime.field || id != w.ime.id || secure != w.ime.secure {
+	if win32SessionShouldReset(w.ime.field, w.ime.session(), w.ime.secure, w.ime.resetSeq, ti) {
 		w.ime.generation++
 		w.dropComposition()
 		if w.closed {
 			return
 		}
 	}
-	w.ime.field, w.ime.id, w.ime.secure = field, id, secure
+	w.ime.field, w.ime.id, w.ime.fieldKey, w.ime.secure, w.ime.resetSeq = field, id, fieldKey, secure, resetSeq
 	changed := w.syncIMEContext()
 	if !w.closed && field && !secure {
 		if spot := spotOf(ti); changed || spot != w.ime.spot {

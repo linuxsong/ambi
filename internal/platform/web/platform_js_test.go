@@ -255,30 +255,32 @@ func (m *mockHost) sendBytes(data []byte) {
 }
 
 type recordingHandler struct {
-	frames        []platform.FrameInfo
-	resizes       [][3]float32
-	pointers      []platform.PointerEvent
-	scrolls       []platform.ScrollEvent
-	keys          []platform.KeyEvent
-	texts         []string
-	textTimes     []time.Time
-	preedits      []string
-	preeditCarets []int
-	preeditTimes  []time.Time
-	pastes        []platform.PasteData
-	notedTime     time.Time
-	order         []string
-	focuses       []bool
-	visibles      []bool
-	closedCnt     int
-	closeReqCnt   int
-	closePanicMsg string
-	keyConsume    bool
-	onPointer     func(platform.PointerEvent)
-	onScroll      func(platform.ScrollEvent)
-	onKey         func(platform.KeyEvent) bool
-	onPreedit     func(string, int)
-	onTextFocused func(string) bool
+	frames         []platform.FrameInfo
+	resizes        [][3]float32
+	pointers       []platform.PointerEvent
+	scrolls        []platform.ScrollEvent
+	keys           []platform.KeyEvent
+	texts          []string
+	textTimes      []time.Time
+	imeCommits     []platform.IMECommitEvent
+	imeCommitTimes []time.Time
+	preedits       []string
+	preeditCarets  []int
+	preeditTimes   []time.Time
+	pastes         []platform.PasteData
+	notedTime      time.Time
+	order          []string
+	focuses        []bool
+	visibles       []bool
+	closedCnt      int
+	closeReqCnt    int
+	closePanicMsg  string
+	keyConsume     bool
+	onPointer      func(platform.PointerEvent)
+	onScroll       func(platform.ScrollEvent)
+	onKey          func(platform.KeyEvent) bool
+	onPreedit      func(string, int)
+	onTextFocused  func(string) bool
 }
 
 func (h *recordingHandler) Paste(d platform.PasteData) {
@@ -333,13 +335,17 @@ func (h *recordingHandler) Text(s string) {
 	h.texts = append(h.texts, s)
 	h.textTimes = append(h.textTimes, h.notedTime)
 }
-func (h *recordingHandler) Preedit(s string, caret int) {
-	h.preedits = append(h.preedits, s)
-	h.preeditCarets = append(h.preeditCarets, caret)
+func (h *recordingHandler) Preedit(e platform.PreeditEvent) {
+	h.preedits = append(h.preedits, e.Text)
+	h.preeditCarets = append(h.preeditCarets, e.SelEnd)
 	h.preeditTimes = append(h.preeditTimes, h.notedTime)
 	if h.onPreedit != nil {
-		h.onPreedit(s, caret)
+		h.onPreedit(e.Text, e.SelEnd)
 	}
+}
+func (h *recordingHandler) IMECommit(e platform.IMECommitEvent) {
+	h.imeCommits = append(h.imeCommits, e)
+	h.imeCommitTimes = append(h.imeCommitTimes, h.notedTime)
 }
 func (h *recordingHandler) ReplaceText(int, int, string) {}
 func (h *recordingHandler) SelectText(int, int)          {}
@@ -1056,27 +1062,29 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 			t.Fatalf("stale/unfocused text leaked: preedits=%v texts=%v", h.preedits, h.texts)
 		}
 
-		// 5. Commit while composing clears preedit first, strips controls, and delivers text.
+		// 5. Commit while composing delivers single atomic IMECommit (no leading Preedit("")), strips controls, and clears composing.
+		preBeforeCommit := len(h.preedits)
 		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextCaretU16: 1, TextData: "你"})
 		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "你\x7f好\r\n"})
-		if len(h.preedits) != 4 || h.preedits[3] != "" || len(h.texts) != 1 || h.texts[0] != "你好" {
-			t.Fatalf("commit while composing unexpected: preedits=%v texts=%v", h.preedits, h.texts)
+		if len(h.preedits) != preBeforeCommit+1 || w.text.composing ||
+			len(h.imeCommits) != 1 || h.imeCommits[0].Text != "你好" || len(h.texts) != 0 {
+			t.Fatalf("atomic commit while composing unexpected: preedits=%v imeCommits=%+v texts=%v composing=%t",
+				h.preedits, h.imeCommits, h.texts, w.text.composing)
 		}
 
-		// 6. Commit re-entry: Preedit("") hiding window aborts subsequent Text delivery.
+		// 6. Control-only commit while composing clears preedit via Preedit("") without emitting IMECommit/Text.
 		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: "x"})
-		h.onPreedit = func(s string, _ int) {
-			if s == "" {
-				w.Hide()
-			}
+		preBeforeCtrlComp := len(h.preedits)
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "\x00\x7f"})
+		if len(h.preedits) != preBeforeCtrlComp+1 || h.preedits[preBeforeCtrlComp] != "" || w.text.composing || len(h.imeCommits) != 1 {
+			t.Fatalf("control-only composing commit mismatch: preedits=%v imeCommits=%+v composing=%t",
+				h.preedits, h.imeCommits, w.text.composing)
 		}
-		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, TextData: "should-abort"})
-		h.onPreedit = nil
-		if len(h.texts) != 1 {
-			t.Fatalf("commit text delivered after reentrant Hide: %v", h.texts)
+		// Plain key-paired commit (OriginKeySeq != 0, not composing) routes to Handler.Text.
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: genA, OriginKeySeq: 77, TextData: "k"})
+		if len(h.texts) != 1 || h.texts[0] != "k" || len(h.imeCommits) != 1 {
+			t.Fatalf("plain key-paired commit mismatch: texts=%v imeCommits=%+v", h.texts, h.imeCommits)
 		}
-		w.Activate()
-		genA = w.text.sessionGen
 
 		// 7. Re-entrant SetTextInput inside reconcileTextInput's Preedit("") clear keeps new fieldC intact.
 		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: genA, TextData: "z"})
@@ -1145,12 +1153,13 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 		if len(h.texts) != 1 || h.texts[0] != "e" {
 			t.Fatalf("in-flight cross-field Tab key lost first char: %v", h.texts)
 		}
-		// KeyCapture + IME delivers commit cleanly when unconsumed.
+		// KeyCapture + IME delivers commit cleanly via IMECommit when OriginKeySeq == 0.
+		imeBeforeKC := len(h.imeCommits)
 		w.SetKeyCapture(true)
 		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, OriginKeySeq: 0, TextData: "中"})
 		w.SetKeyCapture(false)
-		if len(h.texts) != 2 || h.texts[1] != "中" {
-			t.Fatalf("KeyCapture + IME commit failed: %v", h.texts)
+		if len(h.imeCommits) != imeBeforeKC+1 || h.imeCommits[imeBeforeKC].Text != "中" {
+			t.Fatalf("KeyCapture + IME commit failed: %+v", h.imeCommits)
 		}
 
 		// 10. Focus(false)->Focus(true), Hide()->Activate(), Visibility(false)->Visibility(true) auto-revive.
@@ -1227,16 +1236,21 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 			t.Fatalf("reentrant Activate inside Hide broke IME: shown=%t mode=%d", w.shown, w.text.mode)
 		}
 
-		// 8d. Under -tags ambi_metrics, deliverPreedit propagates NoteInputTime and clears it afterward.
+		// 8d. Under -tags ambi_metrics, deliverPreedit and deliverIMECommit propagate NoteInputTime and clear it afterward.
 		nowMs := p.workerNowEpochMs()
 		preTimesBefore := len(h.preeditTimes)
 		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: w.text.sessionGen, TextCaretU16: 1, TextData: "m", TimestampMs: nowMs})
+		imeTimesBefore := len(h.imeCommitTimes)
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: w.text.sessionGen, OriginKeySeq: 0, TextData: "好", TimestampMs: nowMs})
 		if platform.MeasureInputTime {
 			if len(h.preeditTimes) != preTimesBefore+1 || h.preeditTimes[preTimesBefore].IsZero() {
 				t.Fatalf("deliverPreedit lost NoteInputTime under ambi_metrics: %v", h.preeditTimes[preTimesBefore:])
 			}
+			if len(h.imeCommitTimes) != imeTimesBefore+1 || h.imeCommitTimes[imeTimesBefore].IsZero() {
+				t.Fatalf("deliverIMECommit lost NoteInputTime under ambi_metrics: %v", h.imeCommitTimes[imeTimesBefore:])
+			}
 			if !h.notedTime.IsZero() {
-				t.Fatalf("NoteInputTime was not cleared after deliverPreedit: %v", h.notedTime)
+				t.Fatalf("NoteInputTime was not cleared after deliverIMECommit: %v", h.notedTime)
 			}
 		}
 
@@ -1260,6 +1274,75 @@ func TestWindowTextBridgeLifecycleAndReentry(t *testing.T) {
 	}
 	if p.LiveJSFuncs() != 0 {
 		t.Fatalf("LiveJSFuncs = %d, want 0", p.LiveJSFuncs())
+	}
+}
+
+type sessionRecordingHandler struct {
+	recordingHandler
+	activeKey uint64
+}
+
+func (h *sessionRecordingHandler) TextInputSessionActive(fieldKey uint64) bool {
+	return h.activeKey == fieldKey
+}
+
+func TestPlatformTextInputSessionHandlerAndResetSeq(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 400, "height": 300, "scale": 1, "physWidth": 400, "physHeight": 300, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+	p := newWithHost(mh.obj)
+	h := &sessionRecordingHandler{activeKey: 55}
+
+	err := p.Run(func() {
+		win, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := win.(*Window)
+
+		// Anonymous FieldKey=55 activates cleanly even with ID=="".
+		w.SetTextInput(&platform.TextInput{FieldKey: 55, ID: "", X: 10, Y: 20, W: 120, H: 30})
+		gen1 := w.text.sessionGen
+		if w.text.mode != textModeIME || gen1 == 0 {
+			t.Fatalf("anonymous FieldKey failed to activate: mode=%d gen=%d", w.text.mode, gen1)
+		}
+
+		// Selection-only update preserves sessionGen and composition.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen1, TextCaretU16: 1, TextData: "你"})
+		w.SetTextInput(&platform.TextInput{FieldKey: 55, ID: "", X: 10, Y: 20, W: 120, H: 30, SelStart: 1, SelEnd: 2, TextRev: 3})
+		if w.text.sessionGen != gen1 || !w.text.composing {
+			t.Fatalf("selection update rotated session: gen=%d want=%d composing=%t", w.text.sessionGen, gen1, w.text.composing)
+		}
+
+		// CompositionResetSeq increment rotates sessionGen and emits Preedit("").
+		preBefore := len(h.preedits)
+		w.SetTextInput(&platform.TextInput{FieldKey: 55, ID: "", X: 10, Y: 20, W: 120, H: 30, CompositionResetSeq: 1})
+		gen2 := w.text.sessionGen
+		if gen2 <= gen1 || w.text.composing || len(h.preedits) != preBefore+1 || h.preedits[preBefore] != "" {
+			t.Fatalf("CompositionResetSeq did not reset: gen=%d->%d composing=%t pre=%v", gen1, gen2, w.text.composing, h.preedits[preBefore:])
+		}
+
+		// TextInputSessionHandler rejects stale events when activeKey moves between frames.
+		p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen2, TextCaretU16: 1, TextData: "好"})
+		h.activeKey = 99
+		p.applyControlMessage(ControlMessage{Type: MsgTextCommit, TextSessionGen: gen2, OriginKeySeq: 0, TextData: "stale"})
+		if len(h.imeCommits) != 0 {
+			t.Fatalf("inactive FieldKey accepted commit: %+v", h.imeCommits)
+		}
+
+		// Anonymous FieldKey switch (55 -> 99) skips redundant Preedit("") when old key is already inactive.
+		preBeforeSwitch := len(h.preedits)
+		w.SetTextInput(&platform.TextInput{FieldKey: 99, ID: "", X: 10, Y: 20, W: 120, H: 30})
+		if len(h.preedits) != preBeforeSwitch || len(mh.textInputs) == 0 {
+			t.Fatalf("inactive anonymous FieldKey switch leaked Preedit: %v", h.preedits[preBeforeSwitch:])
+		}
+
+		w.Close()
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 

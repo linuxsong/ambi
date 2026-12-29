@@ -200,20 +200,21 @@ type retireMouseLeave struct {
 }
 
 type seatRetireSnapshot struct {
-	seat          *inputSeat
-	x, y          float32
-	mods          platform.Modifiers
-	hadDrag       bool
-	drag          seatDragState
-	hadPinch      bool
-	mouseScroll   bool
-	mousePressed  platform.PointerButtons
-	mouseHooked   bool
-	prevMouse     *retireMouseLeave
-	mouseLeave    retireMouseLeave
-	retiredTouch  []wlTouchContact
-	tabletPlans   []tabletRetirePlan
-	prevTextField string
+	seat            *inputSeat
+	x, y            float32
+	mods            platform.Modifiers
+	hadDrag         bool
+	drag            seatDragState
+	hadPinch        bool
+	mouseScroll     bool
+	mousePressed    platform.PointerButtons
+	mouseHooked     bool
+	prevMouse       *retireMouseLeave
+	mouseLeave      retireMouseLeave
+	retiredTouch    []wlTouchContact
+	tabletPlans     []tabletRetirePlan
+	prevTextSession platform.TextInputSession
+	prevTextField   string
 }
 
 func (i *input) windowClosed(w *window) {
@@ -249,7 +250,7 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	for idx := range snaps {
 		sn := &snaps[idx]
 		s := sn.seat
-		if sn.prevTextField != "" && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
+		if sn.prevTextSession.Active() && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
 			s.p.send(s.textInputProxy, 2)
 			s.commitTextInput("disable")
 		}
@@ -317,8 +318,10 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 		s.directWindowClosed(w)
 	}
 	if s.textWindow == w {
+		snap.prevTextSession = s.session()
 		snap.prevTextField = s.field
-		s.field, s.batch, s.sent = "", textInputBatch{}, textInputSnapshot{}
+		s.field, s.fieldKey, s.resetSeq = "", 0, 0
+		s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
 		s.waitForDone = false
 		s.cause = imeChangeOther
 		if mode == retireClose {
@@ -391,8 +394,8 @@ func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	for _, plan := range sn.tabletPlans {
 		s.deliverTabletRetire(plan)
 	}
-	if sn.prevTextField != "" && s.field == "" && !s.inputStopped() && s.matchesTextField(w, sn.prevTextField, true) {
-		w.handler.Preedit("", 0)
+	if sn.prevTextSession.Active() && !s.session().Active() && !s.inputStopped() && s.matchesTextField(w, sn.prevTextSession, sn.prevTextField, true) {
+		w.handler.Preedit(platform.PreeditEvent{})
 	}
 }
 

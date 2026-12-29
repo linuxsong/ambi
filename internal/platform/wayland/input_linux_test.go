@@ -1501,10 +1501,15 @@ func (h *retireSpyHandler) Key(e platform.KeyEvent) bool {
 	}
 	return false
 }
-func (h *retireSpyHandler) Preedit(text string, caret int) {
-	h.preedits = append(h.preedits, text)
+func (h *retireSpyHandler) Preedit(e platform.PreeditEvent) {
+	h.preedits = append(h.preedits, e.Text)
 	if h.onPreedit != nil {
-		h.onPreedit(text, caret)
+		h.onPreedit(e.Text, e.SelEnd)
+	}
+}
+func (h *retireSpyHandler) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		h.texts = append(h.texts, e.Text)
 	}
 }
 func (h *retireSpyHandler) TextInputFocused(id string) bool { return h.focusedID == id }

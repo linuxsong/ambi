@@ -773,15 +773,15 @@ func TestX11OnTheSpotPreedit(t *testing.T) {
 		h.waitFor("reset on field change", func() bool { return srv.received(ximResetIC) })
 
 		// ibus-x11 commits without clearing the preedit (no PREEDIT_DRAW
-		// or PREEDIT_DONE follows): the commit ends the composition, which
-		// is reported before the text.
+		// or PREEDIT_DONE follows): the commit atomically ends the composition
+		// via IMECommit without emitting a separate Preedit("").
 		srv.preeditStart(ic)
 		srv.preeditDraw(ic, 2, 0, 0, str("你好"))
 		want("ibus-style composition", "你好", len("你好"))
 		consume(xkReturn)
 		h.do(func() { r.log = nil })
 		srv.commit(ic, "你好")
-		h.waitFor("commit ends the composition", func() bool { return slices.Equal(r.log, []string{"preedit:", "text:你好"}) },
+		h.waitFor("commit ends the composition", func() bool { return slices.Equal(r.log, []string{"imecommit:你好"}) },
 			func() string { return fmt.Sprintf("calls %q", r.log) })
 		// The input method's next draw still replaces its old length.
 		srv.preeditDraw(ic, 1, 0, 2, str("n"))

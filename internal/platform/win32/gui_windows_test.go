@@ -146,9 +146,19 @@ func (r *recorder) Text(s string) {
 	r.texts = append(r.texts, s)
 	r.log = append(r.log, fmt.Sprintf("text %q", s))
 }
-func (r *recorder) Preedit(s string, caret int) {
-	note("Preedit %q %d", s, caret)
-	r.log = append(r.log, fmt.Sprintf("preedit %q %d", s, caret))
+func (r *recorder) Preedit(e platform.PreeditEvent) {
+	note("Preedit %q %d", e.Text, e.SelEnd)
+	r.log = append(r.log, fmt.Sprintf("preedit %q %d", e.Text, e.SelEnd))
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	note("IMECommit %q next=%t", e.Text, e.HasNextPreedit)
+	if e.Text != "" {
+		r.texts = append(r.texts, e.Text)
+	}
+	r.log = append(r.log, fmt.Sprintf("imecommit %q", e.Text))
+	if e.HasNextPreedit {
+		r.log = append(r.log, fmt.Sprintf("preedit %q %d", e.NextPreedit.Text, e.NextPreedit.SelEnd))
+	}
 }
 func (r *recorder) FocusChanged(f bool) {
 	note("FocusChanged %v", f)

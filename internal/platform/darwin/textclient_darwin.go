@@ -16,11 +16,13 @@ import (
 // composition; every NSTextInputClient answer is derived from
 // Handler.TextState when asked. Main-thread only.
 type imeState struct {
-	drawn  bool       // a ui text field is focused
-	id     string     // its ID
-	secure bool       // it is a password field (secureinput_darwin.go)
-	geom   [7]float32 // its rect and caret, to tell the input method when characters move
-	sel    [2]int     // its selection assistive technologies were told of, or got with focus
+	drawn    bool       // a ui text field is focused
+	id       string     // its accessibility ID
+	fieldKey uint64     // non-zero monotonic IME session key (D4672)
+	resetSeq uint32     // last CompositionResetSeq within session
+	secure   bool       // it is a password field (secureinput_darwin.go)
+	geom     [7]float32 // its rect and caret, to tell the input method when characters move
+	sel      [2]int     // its selection assistive technologies were told of, or got with focus
 	// selecting is set while the pointer pressed in it still makes a
 	// selection; assistive technologies get sel meanwhile (axTextOf).
 	selecting bool
@@ -252,7 +254,17 @@ func viewTextState(self objc.ID) (platform.TextState, bool) {
 	return platform.TextState{}, false
 }
 
+func (m imeState) session() platform.TextInputSession {
+	return platform.NewTextInputSession(m.fieldKey, m.id)
+}
+
 func (w *window) textState() (platform.TextState, bool) {
+	if !w.live() || !w.ime.drawn {
+		return platform.TextState{}, false
+	}
+	if live, _ := platform.CheckTextInputSession(w.h, w.ime.session(), w.ime.id); !live {
+		return platform.TextState{}, false
+	}
 	if !w.live() || !w.ime.drawn {
 		return platform.TextState{}, false
 	}
@@ -309,9 +321,44 @@ func composedRange(str objc.ID, n uint64, r nsRange) nsRange {
 	return r
 }
 
-// imeInsertText handles insertText:replacementRange:. It commits text over
-// the composition, rewrites committed text (the Korean input method reads
-// back the syllable it typed and replaces it), or types it at the caret.
+// darwinPreeditEvent converts setMarkedText:selectedRange: arguments to a
+// structured PreeditEvent with UTF-8 byte selection offsets (D4672).
+func darwinPreeditEvent(s string, selected nsRange) platform.PreeditEvent {
+	if s == "" {
+		return platform.PreeditEvent{}
+	}
+	if selected.Location >= nsNotFound {
+		return platform.PreeditEvent{Text: s}
+	}
+	start := byteIndex(s, selected.Location, false)
+	end := start
+	if selected.Length > 0 {
+		end16 := selected.Location + min(selected.Length, nsNotFound-selected.Location)
+		end = byteIndex(s, end16, true)
+	}
+	return platform.PreeditEvent{
+		Text:         s,
+		SelStart:     start,
+		SelEnd:       end,
+		HasSelection: true,
+	}
+}
+
+// darwinSessionShouldDiscard reports whether transitioning from the current
+// IME session to ti must discard AppKit's active marked text.
+func darwinSessionShouldDiscard(curDrawn bool, curSession platform.TextInputSession, curResetSeq uint32, ti *platform.TextInput) bool {
+	if !curDrawn {
+		return false
+	}
+	if ti == nil {
+		return true
+	}
+	return platform.TextInputSessionOf(ti) != curSession || ti.CompositionResetSeq != curResetSeq
+}
+
+// imeInsertText handles insertText:replacementRange:. It atomically commits
+// over an active composition or explicit replacementRange via Handler.IMECommit,
+// and delivers plain non-composition typing via Handler.Text (D4672).
 func (w *window) imeInsertText(s string, replacement nsRange) {
 	st, ok := w.textState()
 	if !ok {
@@ -319,14 +366,16 @@ func (w *window) imeInsertText(s string, replacement nsRange) {
 	}
 	w.ime.reported = true
 	if composing(st) {
-		w.h.Preedit("", 0)
-		if s != "" && w.live() {
-			w.h.Text(s)
-		}
+		w.h.IMECommit(platform.IMECommitEvent{Text: s})
 		return
 	}
 	if start, end, ok := byteRange(st.Text, replacement); ok {
-		w.h.ReplaceText(start, end, s)
+		w.h.IMECommit(platform.IMECommitEvent{
+			HasReplaceRange: true,
+			ReplaceStart:    start,
+			ReplaceEnd:      end,
+			Text:            s,
+		})
 		return
 	}
 	if s != "" {
@@ -351,11 +400,7 @@ func (w *window) imeSetMarkedText(s string, selected, replacement nsRange) {
 			}
 		}
 	}
-	caret := 0
-	if s != "" && selected.Location != nsNotFound {
-		caret = byteIndex(s, selected.Location, false)
-	}
-	w.h.Preedit(s, caret)
+	w.h.Preedit(darwinPreeditEvent(s, selected))
 }
 
 // imeCommand handles doCommandBySelector:. A key-down reaches the ui at
@@ -378,6 +423,21 @@ func (w *window) imeCommand(command objc.SEL) {
 	w.deliverKeyDown(e)
 }
 
+var _ platform.CompositionController = (*window)(nil)
+
+// CommitComposition implements platform.CompositionController.
+func (w *window) CommitComposition() {
+	assertMain("Window.CommitComposition")
+	if !w.live() {
+		return
+	}
+	if w.view != 0 {
+		withPool(func() { w.endComposition() })
+		return
+	}
+	w.endComposition()
+}
+
 // commitComposition makes the Drawn field's composition committed text as
 // shown and reports whether there was one.
 func (w *window) commitComposition() bool {
@@ -387,10 +447,7 @@ func (w *window) commitComposition() bool {
 	}
 	marked := st.Text[st.MarkStart:st.MarkEnd]
 	w.ime.reported = true
-	w.h.Preedit("", 0)
-	if marked != "" && w.live() {
-		w.h.Text(marked)
-	}
+	w.h.IMECommit(platform.IMECommitEvent{Text: marked})
 	return true
 }
 
@@ -408,6 +465,9 @@ func (w *window) endComposition() {
 // discardInput makes the input method drop its composition without
 // reporting it (callbacks it makes meanwhile are dropped too).
 func (w *window) discardInput() {
+	if w.view == 0 {
+		return
+	}
 	ic := send(w.view, "inputContext")
 	if ic == 0 {
 		return
@@ -491,14 +551,21 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 // (CommitsCompositionOnBlur), so nothing may land in the next field.
 func (w *window) setDrawn(ti *platform.TextInput) (toggled bool) {
 	drawn := ti != nil
-	if w.ime.drawn && (!drawn || ti.ID != w.ime.id) {
+	curSession := w.ime.session()
+	nextSession := platform.TextInputSessionOf(ti)
+	if darwinSessionShouldDiscard(w.ime.drawn, curSession, w.ime.resetSeq, ti) {
 		w.discardInput()
 	}
 	var id string
+	var fieldKey uint64
+	var resetSeq uint32
 	var geom [7]float32
 	var selection [2]int
 	if drawn {
-		id, geom = ti.ID, [7]float32{ti.X, ti.Y, ti.W, ti.H, ti.CaretX, ti.CaretY, ti.CaretH}
+		id = ti.ID
+		fieldKey = ti.FieldKey
+		resetSeq = ti.CompositionResetSeq
+		geom = [7]float32{ti.X, ti.Y, ti.W, ti.H, ti.CaretX, ti.CaretY, ti.CaretH}
 		selection = [2]int{ti.SelStart, ti.SelEnd}
 	}
 	toggled = drawn != w.ime.drawn
@@ -506,14 +573,14 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled bool) {
 	// A new field's selection comes with its focus. In the same field, a
 	// selection the pointer is still making is told once it is released,
 	// as NSTextView does.
-	same := drawn && !toggled && id == w.ime.id
+	same := drawn && !toggled && nextSession == curSession
 	selected := same && !ti.Selecting && selection != w.ime.sel
 	if !same || selected {
 		w.ime.sel = selection
 	}
 	w.ime.selecting = drawn && ti.Selecting
 	secure := drawn && ti.Secure
-	w.ime.drawn, w.ime.id, w.ime.geom = drawn, id, geom
+	w.ime.drawn, w.ime.id, w.ime.fieldKey, w.ime.resetSeq, w.ime.geom = drawn, id, fieldKey, resetSeq, geom
 	if !drawn {
 		w.ime.mouse = false
 	}
@@ -521,12 +588,12 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled bool) {
 		w.ime.secure = secure
 		w.restrictInputSources(secure)
 	}
-	if moved {
+	if moved && w.view != 0 {
 		// Input methods cache character rects (Rime asks once per
 		// composition); the field moved, scrolled or its caret did.
 		send(send(w.view, "inputContext"), "invalidateCharacterCoordinates")
 	}
-	if selected && w.accessKit == nil {
+	if selected && w.accessKit == nil && id != "" {
 		w.axTextSelected(id)
 	}
 	return toggled

@@ -1086,13 +1086,21 @@ func (a *smokeApp) Text(s string) {
 	fmt.Printf("SMOKE_TEXT text=%q bytes=%d\n", s, len(s))
 }
 
-func (a *smokeApp) Preedit(s string, caret int) {
-	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", s, caret)
-	if a.stage == stageSessionG2 && a.g2Mode == "single" && s == "nihao" && !a.g2DeferBump {
+func (a *smokeApp) Preedit(e platform.PreeditEvent) {
+	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", e.Text, e.SelEnd)
+	if a.stage == stageSessionG2 && a.g2Mode == "single" && e.Text == "nihao" && !a.g2DeferBump {
 		a.g2DeferBump = true
 		a.g2FieldVal = "Updated"
 		a.publishSessionG2Tree()
 		fmt.Println("SMOKE_G2_DEFERRED_PATCH value=\"Updated\"")
+	}
+}
+func (a *smokeApp) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		a.Text(e.Text)
+	}
+	if e.HasNextPreedit {
+		a.Preedit(e.NextPreedit)
 	}
 }
 func (a *smokeApp) ReplaceText(int, int, string) {}

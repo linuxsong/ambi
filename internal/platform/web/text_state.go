@@ -48,6 +48,8 @@ type webTextState struct {
 	// Declared field state persists across focus/visibility/hide loss.
 	declared  bool
 	fieldID   string
+	fieldKey  uint64
+	resetSeq  uint32
 	secure    bool
 	multiline bool
 	rect      [4]float32 // x, y, w, h
@@ -153,34 +155,47 @@ func (s *webTextState) resetComposition() {
 	s.preeditCaret = 0
 }
 
+func (s webTextState) session() platform.TextInputSession {
+	return platform.NewTextInputSession(s.fieldKey, s.fieldID)
+}
+
 // setDeclared updates only the declared metadata from in without copying
 // document text or selection offsets (guaranteeing zero plaintext retention
-// for Secure fields).
-func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fieldSwitch bool, prevFieldID string) {
+// for Secure fields). Selection-only or text-only updates within the same
+// session leave sessionGen intact; FieldKey switches or CompositionResetSeq
+// increments mark metaChanged to rotate the session cleanly (D4672).
+func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fieldSwitch bool, prevSession platform.TextInputSession, prevFieldID string) {
+	prevSession = s.session()
 	prevFieldID = s.fieldID
 	if in == nil {
 		if !s.declared {
-			return false, false, prevFieldID
+			return false, false, prevSession, prevFieldID
 		}
 		metaChanged = s.mode == textModeIME
 		s.declared = false
 		s.fieldID = ""
+		s.fieldKey = 0
+		s.resetSeq = 0
 		s.secure = false
 		s.multiline = false
 		s.rect = [4]float32{}
 		s.caret = [3]float32{}
-		return metaChanged, false, prevFieldID
+		return metaChanged, false, prevSession, prevFieldID
 	}
 	rect, caret := sanitizeTextRect(in.X, in.Y, in.W, in.H, in.CaretX, in.CaretY, in.CaretH)
-	fieldSwitch = s.declared && s.fieldID != in.ID
-	metaChanged = s.mode == textModeIME && (s.fieldID != in.ID || s.multiline != in.Multiline || s.secure != in.Secure)
+	nextSession := platform.TextInputSessionOf(in)
+	fieldSwitch = s.declared && prevSession != nextSession
+	resetChanged := s.declared && prevSession == nextSession && s.resetSeq != in.CompositionResetSeq
+	metaChanged = s.mode == textModeIME && (prevSession != nextSession || resetChanged || s.multiline != in.Multiline || s.secure != in.Secure)
 	s.declared = true
 	s.fieldID = in.ID
+	s.fieldKey = in.FieldKey
+	s.resetSeq = in.CompositionResetSeq
 	s.secure = in.Secure
 	s.multiline = in.Multiline
 	s.rect = rect
 	s.caret = caret
-	return metaChanged, fieldSwitch, prevFieldID
+	return metaChanged, fieldSwitch, prevSession, prevFieldID
 }
 
 // applyTransition mutates the effective text-input state and produces the

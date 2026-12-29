@@ -355,12 +355,12 @@ func TestGUITextInputClientEditing(t *testing.T) {
 	}
 
 	onMain(t, func() { insertText(w, nsString("你好"), noRange); q = query() })
-	wantLog(t, rec, "insertText over the composition", "preedit:@0", "text:你好")
+	wantLog(t, rec, "insertText over the composition", "imecommit:你好")
 	check("committed", q, ranges{nsRange{Location: 6}, noRange, false})
 
 	onMain(t, func() { setMarked(w, nsString("x"), nsRange{Location: 1}, noRange) })
 	onMain(t, func() { send(w.view, "unmarkText"); q = query() })
-	wantLog(t, rec, "unmarkText", "preedit:x@1", "preedit:@0", "text:x")
+	wantLog(t, rec, "unmarkText", "preedit:x@1", "imecommit:x")
 	check("unmarked", q, ranges{nsRange{Location: 7}, noRange, false})
 
 	onMain(t, func() { setMarked(w, nsString(""), nsRange{}, noRange) })
@@ -378,14 +378,14 @@ func TestGUITextInputClientEditing(t *testing.T) {
 	// (the Korean input method retypes the syllable before the caret),
 	// widened to whole code points.
 	onMain(t, func() { insertText(w, nsString("하"), nsRange{Location: 3, Length: 1}) })
-	wantLog(t, rec, "insertText with replacementRange", "replace:5-6:하")
+	wantLog(t, rec, "insertText with replacementRange", "imecommit:5-6:하")
 	onMain(t, func() { insertText(w, nsString("Z"), nsRange{Location: 2, Length: 1}) })
-	wantLog(t, rec, "replacementRange inside a surrogate pair", "replace:1-5:Z")
+	wantLog(t, rec, "replacementRange inside a surrogate pair", "imecommit:1-5:Z")
 	onMain(t, func() { setMarked(w, nsString("ka"), nsRange{Location: 2}, nsRange{Length: 1}) })
 	wantLog(t, rec, "setMarkedText over committed text", "select:0-1", "preedit:ka@2")
 	// With a composition, insertText replaces it whatever the range says.
 	onMain(t, func() { insertText(w, nsString("か"), nsRange{Location: 9, Length: 9}) })
-	wantLog(t, rec, "insertText with a composition", "preedit:@0", "text:か")
+	wantLog(t, rec, "insertText with a composition", "imecommit:か")
 	onMain(t, func() { insertText(w, attributed("!"), noRange) })
 	wantLog(t, rec, "insertText NSAttributedString", "text:!")
 	rec.get(func() {
@@ -630,7 +630,7 @@ func TestGUIDrawnCompositionKeys(t *testing.T) {
 			send(w.view, "keyDown:", event)
 		}
 	})
-	wantLog(t, rec, "confirm then cancel", "preedit:ni@2", "preedit:@0", "text:你", "preedit:ni@2", "preedit:@0")
+	wantLog(t, rec, "confirm then cancel", "preedit:ni@2", "imecommit:你", "preedit:ni@2", "preedit:@0")
 	rec.get(func() {
 		if len(rec.keys) != 0 {
 			t.Errorf("input method keys reached the window: %+v", rec.keys)
@@ -678,12 +678,12 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 	rec.takeLog()
 	compose("ka")
 	onMain(t, func() { notify("NSWindowDidResignKeyNotification") })
-	wantLog(t, rec, "window resigned key", "preedit:@0", "text:ka", "focus:false")
+	wantLog(t, rec, "window resigned key", "imecommit:ka", "focus:false")
 
 	reset(drawnInput("query"))
 	compose("zh")
 	onMain(t, func() { send(w.nsWindow, "makeFirstResponder:", objc.ID(0)) })
-	wantLog(t, rec, "view resigned first responder", "preedit:@0", "text:zh")
+	wantLog(t, rec, "view resigned first responder", "imecommit:zh")
 
 	reset(drawnInput("query"))
 	compose("wo")
@@ -691,5 +691,5 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 		postToWindow(w, mouseEvent(w, evLeftDown, 100, 50, 0, 1))
 		postToWindow(w, mouseEvent(w, evLeftUp, 100, 50, 0, 1))
 	})
-	wantLog(t, rec, "click", "preedit:@0", "text:wo", "pointer-down")
+	wantLog(t, rec, "click", "imecommit:wo", "pointer-down")
 }

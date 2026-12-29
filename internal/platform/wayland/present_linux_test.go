@@ -841,9 +841,10 @@ func (h *testShutdownDragTextHandler) ExternalDrag(_ platform.Window, e platform
 	return platform.DragNone
 }
 
-func (h *testShutdownDragTextHandler) Preedit(string, int) {
+func (h *testShutdownDragTextHandler) Preedit(platform.PreeditEvent) {
 	h.preedits++
 }
+func (h *testShutdownDragTextHandler) IMECommit(platform.IMECommitEvent) {}
 
 func TestWaylandShutdownSkipsWindowTeardownProtocolCalls(t *testing.T) {
 	for _, mode := range []string{"renderAbandoned", "activeDestroyHold"} {

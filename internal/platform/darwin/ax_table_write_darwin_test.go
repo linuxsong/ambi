@@ -1155,9 +1155,23 @@ func (h *d4640BaseHandler) AXSetValue(id, value string) {
 	h.values = append(h.values, id+"="+value)
 }
 
-func (h *d4640BaseHandler) Preedit(text string, caret int) {
+func (h *d4640BaseHandler) Preedit(e platform.PreeditEvent) {
 	if h.doc != nil {
-		h.doc.preedit, h.doc.preeditCaret = text, caret
+		h.doc.preedit, h.doc.preeditCaret = e.Text, e.SelEnd
+	}
+}
+
+func (h *d4640BaseHandler) IMECommit(e platform.IMECommitEvent) {
+	if h.doc != nil {
+		h.doc.preedit, h.doc.preeditCaret = "", 0
+		if e.HasReplaceRange {
+			h.doc.replace(e.ReplaceStart, e.ReplaceEnd, e.Text)
+		} else if e.Text != "" {
+			h.doc.insert(e.Text)
+		}
+		if e.HasNextPreedit {
+			h.doc.preedit, h.doc.preeditCaret = e.NextPreedit.Text, e.NextPreedit.SelEnd
+		}
 	}
 }
 

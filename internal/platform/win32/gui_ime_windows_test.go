@@ -127,7 +127,9 @@ func (h *harness) checkLog(r *recorder, mark int, what string, want ...string) {
 	})
 }
 
-func isText(entry string) bool { return strings.HasPrefix(entry, "text ") }
+func isText(entry string) bool {
+	return strings.HasPrefix(entry, "text ") || strings.HasPrefix(entry, "imecommit ")
+}
 
 func lastIs(prefix string) func([]string) bool {
 	return func(log []string) bool { return len(log) > 0 && strings.HasPrefix(log[len(log)-1], prefix) }
@@ -216,7 +218,7 @@ func TestWin32InputMethod(t *testing.T) {
 		}
 		h.click(platform.PointerButtonPrimary)
 		h.waitLog(r, mark, "the press", logged("down"))
-		h.checkLog(r, mark, "click while composing", `preedit "" 0`, `text "nihao"`, "down")
+		h.checkLog(r, mark, "click while composing", `imecommit "nihao"`, "down")
 		if s := h.pendingComposition(w); s != "" {
 			t.Errorf("composition %q left after the click", s)
 		}
@@ -238,7 +240,7 @@ func TestWin32InputMethod(t *testing.T) {
 		h.place(other, 450, 100)
 		h.activate(other)
 		h.waitLog(r, mark, "the focus loss", logged("focus false"))
-		h.checkLog(r, mark, "focus loss while composing", `preedit "" 0`, `text "zai"`, "focus false")
+		h.checkLog(r, mark, "focus loss while composing", `imecommit "zai"`, "focus false")
 		h.do(func() { other.Close() })
 		h.activate(w)
 
@@ -439,7 +441,7 @@ func TestWin32Pinyin(t *testing.T) {
 		// list without committing. The number key selects the candidate.
 		commandKey('1')
 		h.waitLog(r, mark, "the committed text", committed)
-		h.waitLog(r, mark, "the end of the composition", lastIs("text "))
+		h.waitLog(r, mark, "the end of the composition", lastIs("imecommit "))
 
 		// Escape cancels.
 		mark = h.mark(r)

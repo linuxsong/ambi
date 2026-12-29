@@ -938,6 +938,13 @@ type OffThreadSurfaceOwner interface {
 	SetOffThreadSurface(active bool)
 }
 
+// CompositionController is optionally implemented by Windows whose native IME
+// can synchronously flush and commit active composition before Hide/deactivate.
+// Implementations must deliver committed text atomically via Handler.IMECommit.
+type CompositionController interface {
+	CommitComposition()
+}
+
 // NativeSignal is a cross-thread wakeup signal whose WaitOnUIThread method
 // pumps only platform-required synchronous inter-thread messages (such as
 // Win32 QS_SENDMESSAGE) without dispatching queued input, user events, or
@@ -1003,6 +1010,48 @@ type FrameInfo struct {
 	SyncResize bool
 }
 
+// PreeditClauseStyle classifies a styled segment inside an active IME composition.
+type PreeditClauseStyle uint8
+
+const (
+	PreeditClauseRaw PreeditClauseStyle = iota
+	PreeditClauseConverted
+	PreeditClauseSelected
+)
+
+// PreeditClause describes one styled UTF-8 byte range [Start, End) relative to
+// PreeditEvent.Text.
+type PreeditClause struct {
+	Start int // UTF-8 byte offset relative to PreeditEvent.Text
+	End   int
+	Style PreeditClauseStyle
+}
+
+// PreeditEvent updates or clears (when Text == "") the active IME composition.
+// HasSelection == false hides the caret (e.g. Wayland cursor_begin=cursor_end=-1).
+type PreeditEvent struct {
+	Text         string
+	SelStart     int
+	SelEnd       int
+	HasSelection bool
+	Clauses      []PreeditClause // nil when platform provides no clause styling
+}
+
+// IMECommitEvent atomically finalizes any active composition, optionally deletes
+// surrounding bytes or replaces an explicit committed range, inserts committed
+// Text (with IMECommit origin), and optionally starts an immediate follow-up
+// composition (Wayland done, Windows WM_IME_COMPOSITION GCS_RESULTSTR|GCS_COMPSTR).
+type IMECommitEvent struct {
+	DeleteBefore    int
+	DeleteAfter     int
+	HasReplaceRange bool
+	ReplaceStart    int
+	ReplaceEnd      int
+	Text            string
+	HasNextPreedit  bool
+	NextPreedit     PreeditEvent
+}
+
 // Handler receives window events on the UI thread.
 type Handler interface {
 	// Frame is called after RequestFrame at display refresh time. Platforms
@@ -1031,13 +1080,16 @@ type Handler interface {
 	Scroll(e ScrollEvent)
 	// Key reports a key press or release; it returns true when consumed.
 	Key(e KeyEvent) bool
-	// Text reports committed text input (IME commit or plain typing).
+	// Text reports plain non-composition text input.
 	Text(text string)
-	// Preedit reports the input method's composition (on-the-spot preedit)
-	// in self-drawn fields: text is shown at the focused field's caret, with
-	// the caret at byte offset caret into text. Empty text ends the
-	// composition. Committed text still arrives through Text.
-	Preedit(text string, caret int)
+	// Preedit updates or clears (when e.Text == "") the input method's
+	// composition (on-the-spot preedit) in self-drawn fields.
+	Preedit(e PreeditEvent)
+	// IMECommit atomically finalizes any active composition, optionally deletes
+	// surrounding bytes or replaces an explicit committed range, inserts
+	// committed text with IMECommit origin, and optionally starts a follow-up
+	// composition.
+	IMECommit(e IMECommitEvent)
 	// ReplaceText replaces the committed text [start, end) (byte offsets) of
 	// the focused self-drawn field with text, as typed. Input methods use it
 	// to rewrite text they committed before. It is only called without a
@@ -1274,6 +1326,23 @@ type TextInputFocusHandler interface {
 	TextInputFocused(id string) bool
 }
 
+// TextInputSessionHandler checks live IME session identity between frames by
+// non-zero FieldKey (immune to anonymous empty semantic IDs).
+// TextInputFocusHandler remains intact for D4640 accessibility bridges.
+type TextInputSessionHandler interface {
+	TextInputSessionActive(fieldKey uint64) bool
+}
+
+// TextChangeCause classifies why the focused field's committed document or
+// selection changed before the latest SetTextInput synchronization.
+type TextChangeCause uint8
+
+const (
+	TextChangeNone TextChangeCause = iota
+	TextChangeIME
+	TextChangeExternal
+)
+
 // TextRectRangeHandler also reports the UTF-8 byte range covered by TextRect's
 // first visual interval, which may end before a line break or a bidi gap.
 type TextRectRangeHandler interface {
@@ -1308,13 +1377,25 @@ type TextInput struct {
 	// leaves it unset: each one is told as it is selected, as NSTextView
 	// does.
 	Selecting bool
+	// FieldKey is a non-zero monotonic IME session identifier decoupled from
+	// the optional accessibility semantic ID.
+	FieldKey uint64
+	// TextRev increments only when committed text changes (selection-only
+	// updates leave TextRev unchanged).
+	TextRev uint64
+	// CompositionResetSeq increments when the runtime explicitly cancels an
+	// active composition within the same FieldKey session without blurring.
+	CompositionResetSeq uint32
+	// ChangeCause classifies the origin of the latest committed document or
+	// selection update (IME vs external change).
+	ChangeCause TextChangeCause
 }
 
 // TextState is a self-drawn field's document as an input method sees it:
 // the committed text with the composition in place of the selection.
 // Offsets are byte offsets into Text on character boundaries. Without a
-// composition MarkStart and MarkEnd are -1; with one, the selection lies
-// inside it (the composition's own caret).
+// composition MarkStart and MarkEnd are -1; with one, the selection may lie
+// inside or outside the marked range (e.g. Android setComposingRegion).
 type TextState struct {
 	Text               string
 	SelStart, SelEnd   int

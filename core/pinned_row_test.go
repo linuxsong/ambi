@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -216,7 +217,7 @@ func TestPinnedRowFourDirectionsWithBorderPadding(t *testing.T) {
 			hc.Frame()
 			assertPinnedVerifyOK(t, hc, tc.name+"-scrolled")
 
-			padBox := nodePaddingBox(tree, sv)
+			padBox := nodePaddingBox(tree, sv, 1)
 			startCol := mustFindPinnedNode(t, tree, "start-col")
 			endCol := mustFindPinnedNode(t, tree, "end-col")
 			sb, _ := nodeWindowBounds(tree, startCol)
@@ -2818,10 +2819,10 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 
 				if !isPinnedRowActive(row) {
 					t.Fatalf("mode=%s pad=%v: PinnedRow silently degraded at Scale=1.5 with 1px border (rowCB=%+v srcPad=%+v geom=%+v)",
-						mc.name, pad, rowContentBox(tree, row), nodePaddingBox(tree, sv), computePinnedRowGeom(row, mc.startCount, mc.endCount, dirRow))
+						mc.name, pad, rowContentBox(tree, row, scale), nodePaddingBox(tree, sv, scale), computePinnedRowGeom(row, mc.startCount, mc.endCount, dirRow))
 				}
-				srcPad := nodePaddingBox(tree, sv)
-				rowCB := rowContentBox(tree, row)
+				srcPad := nodePaddingBox(tree, sv, scale)
+				rowCB := rowContentBox(tree, row, scale)
 				// Quantized ScrollView left border is 1/1.5 (0.6667), matching row.bounds.X flush (never raw 1.0).
 				if absFloat32(srcPad.X-wantQuantBorder) > 1e-4 || srcPad.X != row.bounds.X {
 					t.Fatalf("mode=%s pad=%v: srcPad.X=%v row.bounds.X=%v, want quantized border %v",
@@ -2897,17 +2898,210 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		// and nil-tree / invalidLayoutID style fallback in nodeLayoutInsetBox.
 		savedBounds := dynRow.bounds
 		dynRow.bounds = Rect{X: 0, Y: 0, Width: pinnedSafeMaxLogicalCoord + 20, Height: 60}
-		fbPad := nodePaddingBox(dynTree, dynRow)
-		fbCB := rowContentBox(dynTree, dynRow)
+		fbPad := nodePaddingBox(dynTree, dynRow, scale)
+		fbCB := rowContentBox(dynTree, dynRow, scale)
 		if !(fbPad.X > 0 && fbCB.X > fbPad.X) {
 			t.Fatalf("out-of-domain layout fallback inset invalid: pad=%+v cb=%+v", fbPad, fbCB)
 		}
 		dynRow.bounds = savedBounds
-		if stylePad := nodePaddingBox(nil, dynRow); stylePad.X != dynRow.bounds.X+1 {
+		if stylePad := nodePaddingBox(nil, dynRow, scale); stylePad.X != dynRow.bounds.X+1 {
 			t.Fatalf("nil-tree fallback nodePaddingBox.X = %v, want %v", stylePad.X, dynRow.bounds.X+1)
 		}
-		if styleCB := rowContentBox(nil, dynRow); styleCB.X != dynRow.bounds.X+6 {
+		if styleCB := rowContentBox(nil, dynRow, scale); styleCB.X != dynRow.bounds.X+6 {
 			t.Fatalf("nil-tree fallback rowContentBox.X = %v, want %v", styleCB.X, dynRow.bounds.X+6)
+		}
+
+		// P1-3: explicit scale parameter must govern quantization even when tree.presentedScale == 0.
+		savedScale := dynTree.presentedScale
+		dynTree.presentedScale = 0
+		dynSV := mustFindPinnedNode(t, dynTree, "dyn-sv")
+		if got := nodePaddingBox(dynTree, dynSV, scale); absFloat32(got.X-wantQuantBorder) > 1e-4 {
+			t.Fatalf("explicit scale=1.5 with tree.presentedScale=0 gave srcPad.X=%v, want %v", got.X, wantQuantBorder)
+		}
+		if got := rowContentBox(dynTree, dynRow, scale); got.X != mustFindPinnedNode(t, dynTree, "dyn-l").bounds.X {
+			t.Fatalf("explicit scale=1.5 with tree.presentedScale=0 gave rowCB.X=%v, want %v", got.X, mustFindPinnedNode(t, dynTree, "dyn-l").bounds.X)
+		}
+		dynTree.presentedScale = savedScale
+
+		// P1-1 + P1-2 + P2 expanded fractional-DPI matrix: non-distributive cumulative rounding,
+		// borderless padded rows, MarginLeft, and x0+w<x1 1-ULP spanCovering across {1.1, 1.25, 1.3, 1.5}.
+		type seamCase struct {
+			name      string
+			scale     float32
+			svWidth   float32
+			svBorder  float32
+			svPad     float32
+			rowWidth  float32
+			rowBorder float32
+			rowPad    float32
+			rowMargin float32
+		}
+		seamCases := []seamCase{
+			{name: "1.5x_SVPad5_RowB1Pad4", scale: 1.5, svWidth: 360, svPad: 5, rowWidth: 540, rowBorder: 1, rowPad: 4},
+			{name: "1.3x_SVB1_RowB1Pad5", scale: 1.3, svWidth: 360, svBorder: 1, rowWidth: 540, rowBorder: 1, rowPad: 5},
+			{name: "1.5x_Margin4_RowB1Pad5", scale: 1.5, svWidth: 360, rowWidth: 540, rowBorder: 1, rowPad: 5, rowMargin: 4},
+			{name: "1.5x_Borderless_SVPad3_RowPad4", scale: 1.5, svWidth: 360, svPad: 3, rowWidth: 540, rowPad: 4},
+			{name: "1.1x_Borderless_SVPad100_RowPad1", scale: 1.1, svWidth: 460, svPad: 100, rowWidth: 540, rowPad: 1},
+			{name: "1.25x_SVB1_RowB1Pad5", scale: 1.25, svWidth: 360, svBorder: 1, rowWidth: 540, rowBorder: 1, rowPad: 5},
+			{name: "1.1x_SVB1_RowB1Pad5", scale: 1.1, svWidth: 360, svBorder: 1, rowWidth: 540, rowBorder: 1, rowPad: 5},
+		}
+		for _, scase := range seamCases {
+			ref := NewRef()
+			ctrl := NewScrollController()
+			svSB := NewStyle().Width(scase.svWidth).Height(100)
+			if scase.svBorder > 0 {
+				svSB = svSB.Border(scase.svBorder, ColorBorder)
+			}
+			if scase.svPad > 0 {
+				svSB = svSB.Padding(scase.svPad)
+			}
+			rowSB := NewStyle().Width(scase.rowWidth).Height(60)
+			if scase.rowBorder > 0 {
+				rowSB = rowSB.Border(scase.rowBorder, ColorBorder)
+			}
+			if scase.rowPad > 0 {
+				rowSB = rowSB.Padding(scase.rowPad)
+			}
+			if scase.rowMargin > 0 {
+				rowSB = rowSB.MarginLeft(scase.rowMargin)
+			}
+			el := ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisHorizontal,
+				Controller: ctrl,
+				Child: PinnedRow(
+					PinnedRowSpec{ScrollSource: ref, StartCount: 1, EndCount: 1, PinSurface: ColorSurface, PinShadow: true},
+					Div().ID("m-l").Style(pinStyle),
+					Div().ID("m-c").Style(NewStyle().Height(40).Grow(1).Background(ColorBackground).Build()),
+					Div().ID("m-r").Style(pinStyle),
+				).ID("m-row").Style(rowSB.Build()),
+			}).ID("m-sv").Ref(ref).Style(svSB.Build())
+
+			hcCase := newPinnedHeadless(t, el, scase.svWidth, 100, scase.scale)
+			assertPinnedVerifyOK(t, hcCase, scase.name+"-init")
+			tr := hcCase.win.pipeline.tree
+			svN := mustFindPinnedNode(t, tr, "m-sv")
+			rowN := mustFindPinnedNode(t, tr, "m-row")
+			lN := mustFindPinnedNode(t, tr, "m-l")
+			rN := mustFindPinnedNode(t, tr, "m-r")
+			if !isPinnedRowActive(rowN) {
+				t.Fatalf("%s: PinnedRow inactive (rowCB=%+v srcPad=%+v l=%+v r=%+v)",
+					scase.name, rowContentBox(tr, rowN, scase.scale), nodePaddingBox(tr, svN, scase.scale), lN.bounds, rN.bounds)
+			}
+			cb := rowContentBox(tr, rowN, scase.scale)
+			if lN.bounds.X != cb.X {
+				t.Fatalf("%s: start.X=%v != rowCB.X=%v", scase.name, lN.bounds.X, cb.X)
+			}
+			if rEnd, cbEnd := rN.bounds.X+rN.bounds.Width, cb.X+cb.Width; rEnd > cbEnd || cbEnd-rEnd > ulp32(cbEnd) {
+				t.Fatalf("%s: end right=%v misaligned with rowCB right=%v (ulp=%v)", scase.name, rEnd, cbEnd, ulp32(cbEnd))
+			}
+			scrollX := scase.svPad + scase.rowMargin + 40
+			hcCase.Run(func(any) { ctrl.ScrollToX(tr.baseCx(), scrollX, ScrollOptions{}) })
+			hcCase.Frame()
+			assertPinnedVerifyOK(t, hcCase, scase.name+"-scrolled")
+			srcP := nodePaddingBox(tr, svN, scase.scale)
+			if lb, ok := nodeWindowBounds(tr, lN); !ok || absFloat32(lb.X-srcP.X) > 1e-3 {
+				t.Fatalf("%s: scrolled left=%v drifted from srcPad.X=%v (ok=%v)", scase.name, lb.X, srcP.X, ok)
+			}
+			if rb, ok := nodeWindowBounds(tr, rN); !ok || absFloat32((rb.X+rb.Width)-(srcP.X+srcP.Width)) > 1e-3 {
+				t.Fatalf("%s: scrolled right=%v drifted from srcPad right=%v (ok=%v)", scase.name, rb.X+rb.Width, srcP.X+srcP.Width, ok)
+			}
+		}
+
+		// P2 negative RoundingOrigin=-10.5 (half-toward-+inf) and P1-3 large-coord high-scale
+		// (bounds.X=100000, scale=200, pb.Left=1) without float32 numerator border truncation.
+		for _, tc := range []struct {
+			name   string
+			origin float32
+			scale  float32
+			border float32
+			pad    float32
+		}{
+			{name: "NegOrigin_-10.5_Scale1.5", origin: -10.5, scale: 1.5, border: 1, pad: 4},
+			{name: "NegOrigin_-10.5_Scale1.0", origin: -10.5, scale: 1.0, border: 1, pad: 4},
+			{name: "LargeCoord_100000_Scale200_PB1", origin: 100000, scale: 200, border: 0.005, pad: 0},
+		} {
+			tr := newTreeStore(NewApp())
+			tr.presentedScale = 0 // intentionally 0 to also prove explicit scale is authoritative
+			lt := layout.NewTree()
+			tr.layout = lt
+			rowSt := layout.DefaultStyle()
+			rowSt.Display = layout.DisplayFlex
+			rowSt.FlexDirection = layout.FlexDirectionRow
+			rowSt.Size = layout.Size[layout.Dimension]{Width: layout.Length(540), Height: layout.Length(60)}
+			rowSt.Border = layout.Rect[layout.Dimension]{
+				Top: layout.Length(tc.border), Right: layout.Length(tc.border),
+				Bottom: layout.Length(tc.border), Left: layout.Length(tc.border),
+			}
+			rowSt.Padding = layout.Rect[layout.Dimension]{
+				Top: layout.Length(tc.pad), Right: layout.Length(tc.pad),
+				Bottom: layout.Length(tc.pad), Left: layout.Length(tc.pad),
+			}
+			childSt := layout.DefaultStyle()
+			childSt.Size = layout.Size[layout.Dimension]{Width: layout.Length(80), Height: layout.Length(40)}
+			childLID := lt.NewNode(childSt)
+			rowLID := lt.NewNode(rowSt)
+			lt.SetChildren(rowLID, childLID)
+			avail := layout.Size[layout.AvailableSpace]{Width: layout.Definite(540), Height: layout.Definite(60)}
+			opts := layout.Options{
+				RoundingScale:  tc.scale,
+				RoundingOrigin: layout.Point[float32]{X: tc.origin, Y: tc.origin},
+			}
+			if err := lt.Compute(rowLID, avail, opts); err != nil {
+				t.Fatalf("%s: layout Compute failed: %v", tc.name, err)
+			}
+			pb, okPB := lt.PhysicalBorder(rowLID)
+			if !okPB || pb.Left != 1 {
+				t.Fatalf("%s: expected PhysicalBorder.Left==1, got (%+v, %v)", tc.name, pb, okPB)
+			}
+			rl := lt.Layout(rowLID)
+			cl := lt.Layout(childLID)
+			roundOrigin := float32(math.Floor(float64(tc.origin*tc.scale+0.5))) / tc.scale
+			rowNode := tr.arena.alloc()
+			rowNode.kind = kindPinnedRow
+			rowNode.layoutID = rowLID
+			rowNode.bounds = Rect{X: roundOrigin + rl.Location.X, Y: roundOrigin + rl.Location.Y, Width: rl.Size.Width, Height: rl.Size.Height}
+			rowNode.declaredStyle = NewStyle().Border(tc.border, ColorBorder).Padding(tc.pad).Build()
+			wantChildX := rowNode.bounds.X + cl.Location.X
+
+			gotPadBox := nodePaddingBox(tr, rowNode, tc.scale)
+			gotCB := rowContentBox(tr, rowNode, tc.scale)
+			if gotPadBox.X <= rowNode.bounds.X {
+				t.Fatalf("%s: border swallowed by nodePaddingBox: got=%v bounds.X=%v", tc.name, gotPadBox.X, rowNode.bounds.X)
+			}
+			if gotCB.X != wantChildX {
+				t.Fatalf("%s: rowContentBox.X=%v != laid-out child.X=%v", tc.name, gotCB.X, wantChildX)
+			}
+		}
+
+		// Observer visibility with 1px-bordered ScrollView at 1.5x verifies observerPaddingBoxInWindow
+		// uses quantized border (0.6667 logical px) without premature clipping or Oracle drift.
+		obsRef := NewRef()
+		obsCtrl := NewScrollController()
+		var obsLeft, obsMid VisibilityInfo
+		obsRoot := ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: obsCtrl,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: obsRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("obs-l").Style(pinStyle).OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) { obsLeft = info }),
+				Div().ID("obs-m").Style(NewStyle().Width(260).Height(40).Shrink(0).Build()).OnVisibilityChange(VisibilityOptions{}, func(_ *Cx, info VisibilityInfo) { obsMid = info }),
+				Div().Style(NewStyle().Width(200).Height(40).Shrink(0).Build()),
+				Div().ID("obs-r").Style(pinStyle),
+			).ID("obs-row").Style(NewStyle().Width(610).Height(44).Border(1, ColorBorder).Build()),
+		}).ID("obs-sv").Ref(obsRef).Style(svStyle)
+		hcObs := newPinnedHeadless(t, obsRoot, 360, 100, scale)
+		assertPinnedVerifyOK(t, hcObs, "scale150-observer-border-init")
+		if !isPinnedRowActive(mustFindPinnedNode(t, hcObs.win.pipeline.tree, "obs-row")) {
+			t.Fatal("scale=1.5 1px-bordered observer row must be active")
+		}
+		if !obsLeft.Visible || obsLeft.Ratio < 0.99 || !obsMid.Visible {
+			t.Fatalf("scale=1.5 1px-bordered observer init unexpected: left=%+v mid=%+v", obsLeft, obsMid)
+		}
+		hcObs.Run(func(any) { obsCtrl.ScrollToX(hcObs.win.pipeline.tree.baseCx(), 120, ScrollOptions{}) })
+		hcObs.Frame()
+		assertPinnedVerifyOK(t, hcObs, "scale150-observer-border-scrolled")
+		if !obsLeft.Visible || obsLeft.Ratio < 0.99 {
+			t.Fatalf("scale=1.5 1px-bordered stuck left observer degraded: %+v", obsLeft)
 		}
 	})
 }

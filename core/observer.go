@@ -875,7 +875,7 @@ func computeNodeVisibility(t *treeStore, n *RenderNode, viewport Rect, opts Visi
 }
 
 func observerPaddingBoxInWindow(t *treeStore, a *RenderNode, shift Point, hasPinnedX bool, pinnedXF, innerShiftX, scale float32) Rect {
-	pb := nodePaddingBox(t, a)
+	pb := nodePaddingBox(t, a, scale)
 	if pb.Empty() {
 		return Rect{}
 	}

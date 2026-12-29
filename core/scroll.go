@@ -2084,7 +2084,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		}
 		next := computeMinimalRevealOffset(sc, targetRect, viewRect)
 		if rule, ok := rules.findBySource(cur.id); ok {
-			next.X = solveStickyAxisReveal(p.tree, cur, sc, rule, targetRect, nodePaddingBox(p.tree, cur), scale)
+			next.X = solveStickyAxisReveal(p.tree, cur, sc, rule, targetRect, nodePaddingBox(p.tree, cur, scale), scale)
 		}
 		if next != prev {
 			if !p.verifyOnly && p.win != nil {
@@ -2147,7 +2147,7 @@ func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scr
 	}
 	next := computeMinimalRevealOffset(sc, targetRect, viewRect)
 	if rule, ok := rules.findBySource(container.id); ok {
-		next.X = solveStickyAxisReveal(tree, container, sc, rule, targetRect, nodePaddingBox(tree, container), scale)
+		next.X = solveStickyAxisReveal(tree, container, sc, rule, targetRect, nodePaddingBox(tree, container, scale), scale)
 	}
 	return next
 }

@@ -55,7 +55,7 @@ func (p *framePipeline) resolveDynamicPrevBaseline(
 		prevEffScale, prevEffRot, prevEffActive = prevVisualEffectFromEntry(n, entry)
 		prevMovingScale = nodeHasLiveMovingScale(n)
 		prevFlags = (n.flags &^ styleRollbackHotFlags) | entry.prevHotFlags
-		updateFlag(&prevFlags, flagHidden, prevFlags&(flagStyleHidden|flagCollapsed) != 0)
+		recomputeStyleDerivedHotFlags(&prevFlags)
 		prevOpacity = entry.prevOpacity
 		prevDir = entry.prevLayoutDir
 		return
@@ -378,10 +378,16 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 	if !t.canRecordAnimState() {
 		return
 	}
-	for id, pe := range p.styleTx.paintAnimPool {
-		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+	commitPaintAnimPool(t, p.styleTx.paintAnimPool)
+}
+
+func commitPaintAnimPool(t *treeStore, pool map[NodeID]paintAnimTxEntry) {
+	for id, pe := range pool {
+		if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 && n.hasPaintBindings() {
 			t.anim.setPaintMoving(id, pe.moving)
 			t.anim.setDelayWake(id, delaySlotPaint, pe.delayAt)
+		} else {
+			t.anim.clearPaintNode(id)
 		}
 	}
 }
@@ -493,12 +499,7 @@ func (p *framePipeline) finalizePresentedStyleTx(root *RenderNode, skipPaint boo
 		}
 	}
 	if t.canRecordAnimState() {
-		for id, pe := range tx.paintAnimPool {
-			if n := t.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-				t.anim.setPaintMoving(id, pe.moving)
-				t.anim.setDelayWake(id, delaySlotPaint, pe.delayAt)
-			}
-		}
+		commitPaintAnimPool(t, tx.paintAnimPool)
 	}
 	for _, n := range tx.themeShells {
 		if n == nil || n.flags&flagDead != 0 || n.cold == nil || n.cold.theme == nil {

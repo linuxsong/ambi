@@ -1593,6 +1593,9 @@ func clearNodePaintSub(t *treeStore, n *RenderNode) {
 	if sub := n.paintSubscriber(); sub != nil {
 		sub.clearDeps()
 	}
+	if t != nil && t.styleTx != nil && t.styleTx.active && n != nil {
+		delete(t.styleTx.paintAnimPool, n.id)
+	}
 	if t.canRecordAnimState() && n != nil {
 		t.anim.clearPaintNode(n.id)
 	}

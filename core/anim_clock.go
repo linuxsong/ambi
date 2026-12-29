@@ -297,7 +297,7 @@ func (t *treeStore) markAnimationConsumersDirty() {
 			continue
 		}
 		sub := n.paintSubscriber()
-		if sub == nil {
+		if sub == nil || !n.hasPaintBindings() {
 			delete(a.paintIDs, id)
 			continue
 		}

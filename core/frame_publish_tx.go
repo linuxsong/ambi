@@ -105,6 +105,11 @@ func (p *framePipeline) resetOverlayPublishTx() {
 	ov.deferredAnimOps = ov.deferredAnimOps[:0]
 }
 
+func isOverlayNodeLiveActive(t *treeStore, id NodeID) bool {
+	ovNode := t.arena.resolve(id)
+	return ovNode != nil && ovNode.flags&flagDead == 0 && ovNode.overlayCold() != nil && ovNode.overlayCold().state == overlayActive
+}
+
 // commitOverlayTx executes PONR Step B.5 (strictly AFTER B.4 finalizePresentedStyleTx).
 func (p *framePipeline) commitOverlayTx() {
 	if p == nil || !p.overlayTx.active {
@@ -113,7 +118,7 @@ func (p *framePipeline) commitOverlayTx() {
 	ov := &p.overlayTx
 	if p.tree != nil && p.tree.canRecordAnimState() {
 		for _, op := range ov.deferredAnimOps {
-			if op.clearNode {
+			if op.clearNode || !isOverlayNodeLiveActive(p.tree, op.id) {
 				p.tree.anim.clearNode(op.id)
 				continue
 			}
@@ -132,14 +137,13 @@ func (p *framePipeline) rollbackOverlayPublishTx() {
 	ov := &p.overlayTx
 	if p.tree != nil {
 		for _, op := range ov.deferredAnimOps {
-			ovNode := p.tree.arena.resolve(op.id)
-			active := ovNode != nil && ovNode.flags&flagDead == 0 && ovNode.overlayCold() != nil && ovNode.overlayCold().state == overlayActive
-			if op.clearNode || !active {
+			if op.clearNode || !isOverlayNodeLiveActive(p.tree, op.id) {
 				if p.tree.canRecordAnimState() {
 					p.tree.anim.clearNode(op.id)
 				}
 				continue
 			}
+			ovNode := p.tree.arena.resolve(op.id)
 			ovNode.overlayCold().ovDirty |= ovDirtyContent
 			p.tree.markOverlaySubDirty(ovNode)
 		}
@@ -185,6 +189,11 @@ func applyDynStyleValues(d *dynamicStyleCold, s dynStyleValueSnapshot) {
 }
 
 const styleRollbackHotFlags = flagOwnHidden | flagStyleHidden | flagDisabled | flagPrivate | flagClips | flagScrollable | flagOpaque | flagFocusExcluded
+
+func recomputeStyleDerivedHotFlags(flags *nodeFlags) {
+	updateFlag(flags, flagHidden, *flags&(flagStyleHidden|flagCollapsed) != 0)
+	updateFlag(flags, flagRedacted, *flags&flagPrivate != 0 && *flags&flagInErrorFallback != 0)
+}
 
 type scrollRuntimeSnapshot struct {
 	hadScrollCold  bool
@@ -313,7 +322,7 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 	}
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
-	updateFlag(&n.flags, flagHidden, n.flags&(flagStyleHidden|flagCollapsed) != 0)
+	recomputeStyleDerivedHotFlags(&n.flags)
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)

@@ -5107,3 +5107,521 @@ func TestStyleRollbackHotFlagsFocusExcludedUnwindAndRestart(t *testing.T) {
 		dynNode.flags |= flagFocusExcluded
 	})
 }
+
+func TestStyleRollbackDerivedFlagRedactedUnwindAndRestart(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	cases := []struct {
+		name           string
+		initialPrivate bool
+	}{
+		{name: "private_true_to_false", initialPrivate: true},
+		{name: "private_false_to_true", initialPrivate: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			isPrivate := NewState(tc.initialPrivate)
+			boomInner := NewState(false)
+			dynRef := NewRef()
+			panicSrc := NewComputed(func(rc ReadContext) Color {
+				if boomInner.Get(rc) {
+					panic(errors.New("inner phase2 boom"))
+				}
+				return blue
+			})
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				return ErrorBoundary(
+					func(*Cx) Element {
+						panic(errors.New("outer failed boundary"))
+					},
+					func(error, func()) Element {
+						box := Div(
+							ErrorBoundary(
+								func(*Cx) Element {
+									return Div().Style(NewStyle().Width(16).Height(16).Build()).Paint(PaintBindings{
+										Background: panicSrc,
+									})
+								},
+								func(error, func()) Element {
+									return Div().Style(NewStyle().Width(16).Height(16).Background(red).Build())
+								},
+							),
+						).Ref(dynRef).Style(
+							NewStyle().Width(80).Height(40).Background(blue).Hover(NewStyle().Background(red).Build()).Build(),
+						)
+						if isPrivate.Get(cx) {
+							box.Private()
+						}
+						return Div(box).Style(NewStyle().Width(120).Height(80).Build())
+					},
+				)
+			}), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			assertRedactedInvariant := func(label string, n *RenderNode, wantPrivate bool) {
+				t.Helper()
+				if n.flags&flagInErrorFallback == 0 {
+					t.Fatalf("%s: expected flagInErrorFallback set, flags=%#x", label, n.flags)
+				}
+				gotPrivate := n.flags&flagPrivate != 0
+				gotRedacted := n.flags&flagRedacted != 0
+				if gotPrivate != wantPrivate || gotRedacted != wantPrivate {
+					t.Fatalf("%s: got private=%v redacted=%v, want both %v (flags=%#x)",
+						label, gotPrivate, gotRedacted, wantPrivate, n.flags)
+				}
+			}
+
+			dynNode := resolveNodeByRef(hc, dynRef)
+			assertRedactedInvariant("initial", dynNode, tc.initialPrivate)
+
+			// 1. Pre-PONR step 2 panic triggers unwindPresentFailure: restoreRolledBackDynEntry
+			// must restore flagPrivate and recompute derived flagRedacted == (flagPrivate && flagInErrorFallback).
+			pipe := hc.pipeline()
+			pipe.beforePublishStepHook = func(step int) {
+				if step == 2 {
+					panic("pre-PONR panic after Phase 2 toggled Private inside failed ErrorBoundary")
+				}
+			}
+			panicked := false
+			func() {
+				defer func() {
+					if recover() != nil {
+						panicked = true
+					}
+				}()
+				isPrivate.Set(!tc.initialPrivate)
+				hc.Frame()
+			}()
+			pipe.beforePublishStepHook = nil
+			if !panicked {
+				t.Fatal("expected pre-PONR panic")
+			}
+			assertRedactedInvariant("post_unwind", dynNode, tc.initialPrivate)
+
+			// 2. Direct active-styleTx resolveDynamicPrevBaseline check: mutating flagPrivate/flagRedacted
+			// after ensureDynEntry must still report pre-frame derived flagRedacted == (flagPrivate && flagInErrorFallback).
+			pipe.beginStyleAnimTx()
+			entry := pipe.styleTx.ensureDynEntry(dynNode)
+			updateFlag(&dynNode.flags, flagPrivate, !tc.initialPrivate)
+			updateFlag(&dynNode.flags, flagRedacted, !tc.initialPrivate)
+			_, _, _, _, _, _, _, prevFlags, _, _ := pipe.resolveDynamicPrevBaseline(dynNode, dynNode.cold.dynStyle, entry)
+			pipe.clearStyleAnimTx()
+			// Restore live node flags back to rolled-back baseline before resuming frames.
+			updateFlag(&dynNode.flags, flagPrivate, tc.initialPrivate)
+			updateFlag(&dynNode.flags, flagRedacted, tc.initialPrivate)
+			if (prevFlags&flagPrivate != 0) != tc.initialPrivate || (prevFlags&flagRedacted != 0) != tc.initialPrivate {
+				t.Fatalf("resolveDynamicPrevBaseline leaked derived flagRedacted: prevFlags=%#x wantPrivate=%v", prevFlags, tc.initialPrivate)
+			}
+
+			// 3. Same-frame restart under active styleTx when inner ErrorBoundary panics in Phase 2.
+			boomInner.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			assertRedactedInvariant("post_same_frame_restart", dynNode, !tc.initialPrivate)
+
+			// 4. Reverting back must also keep incremental Oracle clean and invariant intact.
+			isPrivate.Set(tc.initialPrivate)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			assertRedactedInvariant("post_revert", dynNode, tc.initialPrivate)
+		})
+	}
+}
+
+func TestCommitOverlayTxDoesNotResurrectDeadOverlayAnimAfterPaintRecovery(t *testing.T) {
+	t.Parallel()
+	red := testRGB(0.9, 0.1, 0.1)
+
+	cases := []struct {
+		name      string
+		delayed   bool
+		emptyRoot bool
+	}{
+		{name: "stillMoving_removed_by_fallback", delayed: false, emptyRoot: false},
+		{name: "delayWakeAt_removed_by_fallback", delayed: true, emptyRoot: false},
+		{name: "empty_root_fallback_does_not_resurrect", delayed: false, emptyRoot: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			boom := NewState(false)
+			tick := NewState(0)
+			var ovAnim Animated[float32]
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				return ErrorBoundary(
+					func(ecx *Cx) Element {
+						shouldPanic := boom.Get(ecx)
+						return Column(
+							Overlay(OverlaySpec{
+								Content: func(ocx *Cx) Element {
+									_ = tick.Get(ocx)
+									if tc.delayed {
+										ovAnim.AnimateTo(ocx, 100, Timing{}.Delay(200*time.Millisecond).Duration(300*time.Millisecond).Ease(Linear))
+									} else {
+										ovAnim.AnimateTo(ocx, 100, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+									}
+									_ = ovAnim.Value(ocx)
+									return Div().ID("ov-body").Style(NewStyle().Width(50).Height(30).Build())
+								},
+							}),
+							Canvas(func(p *Painter) {
+								if shouldPanic {
+									panic(errors.New("paint phase boom after overlay reconcile"))
+								}
+							}).Style(NewStyle().Width(40).Height(20).Build()),
+						)
+					},
+					func(error, func()) Element {
+						if tc.emptyRoot {
+							return nil
+						}
+						return Div().ID("fb-body").Style(NewStyle().Width(60).Height(30).Background(red).Build())
+					},
+				)
+			}), true)
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			pipe := hc.pipeline()
+			if tc.delayed {
+				if len(pipe.tree.anim.delayWakes) != 1 {
+					t.Fatalf("precondition failed: want 1 overlay delayWake, got %d", len(pipe.tree.anim.delayWakes))
+				}
+			} else {
+				if len(pipe.tree.anim.reconcileIDs) != 1 || !hc.Animating() {
+					t.Fatalf("precondition failed: want 1 overlay reconcileID & animating=true, got len=%d animating=%v",
+						len(pipe.tree.anim.reconcileIDs), hc.Animating())
+				}
+			}
+
+			// Same frame: Pass 1 re-runs overlay reconcile (staging deferredAnimOps), then Phase 4
+			// Canvas paint panics and outer ErrorBoundary switches to fallback without the Overlay.
+			tick.Set(1)
+			boom.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			if len(pipe.tree.anim.reconcileIDs) != 0 || len(pipe.tree.anim.delayWakes) != 0 {
+				t.Fatalf("commitOverlayTx resurrected dead overlay anim state: reconcileIDs=%d delayWakes=%d",
+					len(pipe.tree.anim.reconcileIDs), len(pipe.tree.anim.delayWakes))
+			}
+			if hc.Animating() || hc.hasPendingSettleWork() {
+				t.Fatalf("window must stay idle after dead overlay removal: animating=%v pending=%v",
+					hc.Animating(), hc.hasPendingSettleWork())
+			}
+		})
+	}
+
+	t.Run("rollbackOverlayPublishTx_clears_inactive_and_marks_live_dirty", func(t *testing.T) {
+		t.Parallel()
+		ov1Open := NewState(true)
+		ov2Tick := NewState(0)
+		var ov1Anim Animated[float32]
+		var ov2Anim Animated[float32]
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			var c1 func(*Cx) Element
+			if ov1Open.Get(cx) {
+				c1 = func(ocx *Cx) Element {
+					ov1Anim.AnimateTo(ocx, 100, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+					_ = ov1Anim.Value(ocx)
+					return Div().ID("ov1").Style(NewStyle().Width(40).Height(20).Build())
+				}
+			}
+			c2 := func(ocx *Cx) Element {
+				_ = ov2Tick.Get(ocx)
+				ov2Anim.AnimateTo(ocx, 100, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+				_ = ov2Anim.Value(ocx)
+				return Div().ID("ov2").Style(NewStyle().Width(40).Height(20).Build())
+			}
+			return Column(
+				Overlay(OverlaySpec{Content: c1}),
+				Overlay(OverlaySpec{Content: c2}),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		pipe := hc.pipeline()
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 2 {
+				panic("pre-PONR panic with one dismissed and one live overlay")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			ov1Open.Set(false)
+			ov2Tick.Set(1)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if !panicked {
+			t.Fatal("expected pre-PONR panic")
+		}
+		if len(pipe.tree.anim.reconcileIDs) != 1 {
+			t.Fatalf("expected only live overlay reconcileID retained after rollback, got %d", len(pipe.tree.anim.reconcileIDs))
+		}
+		hc.Frame()
+		assertVerifyClean(t, hc)
+	})
+}
+
+func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testing.T) {
+	t.Parallel()
+	blue := testRGB(0.1, 0.2, 0.9)
+	green := testRGB(0.1, 0.8, 0.2)
+	red := testRGB(0.9, 0.1, 0.1)
+
+	cases := []struct {
+		name            string
+		delayed         bool
+		dynamicFallback bool
+	}{
+		{name: "moving_to_static_fallback", delayed: false, dynamicFallback: false},
+		{name: "moving_to_dynamic_no_paint_fallback", delayed: false, dynamicFallback: true},
+		{name: "delay_to_static_fallback", delayed: true, dynamicFallback: false},
+		{name: "delay_to_dynamic_no_paint_fallback", delayed: true, dynamicFallback: true},
+	}
+
+	// Phase 1 recovery: ErrorBoundary build panic preserves oldChildren during rollbackBoundarySubtree,
+	// so fallback reuses the exact same GlobalKey NodeID while removing PaintBindings (hitting clearNodePaintSub).
+	for _, tc := range cases {
+		t.Run("phase1_globalkey_reuse_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			gk := NewGlobalKey()
+			gkRef := NewRef()
+			boom := NewState(false)
+			var colAnim Animated[Color]
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				return ErrorBoundary(
+					func(ecx *Cx) Element {
+						if boom.Get(ecx) {
+							panic(errors.New("phase1 boom before fallback reuses GlobalKey"))
+						}
+						return Div().GlobalKey(gk).Ref(gkRef).Style(NewStyle().Width(50).Height(30).Build()).Paint(PaintBindings{
+							Background: &colAnim,
+						})
+					},
+					func(error, func()) Element {
+						st := NewStyle().Width(50).Height(30).Background(green)
+						if tc.dynamicFallback {
+							st = st.Hover(NewStyle().Background(red).Build())
+						}
+						return Div().GlobalKey(gk).Ref(gkRef).Style(st.Build())
+					},
+				)
+			}), true)
+			hc.win.Run(func(*Cx) {
+				colAnim.Set(blue)
+			})
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			origNode := resolveNodeByRef(hc, gkRef)
+			if origNode == nil || !origNode.hasPaintBindings() {
+				t.Fatalf("precondition failed: expected GlobalKey node with PaintBindings, got %+v", origNode)
+			}
+			origID := origNode.id
+
+			hc.win.Run(func(cx *Cx) {
+				if tc.delayed {
+					colAnim.AnimateTo(cx, red, Timing{}.Delay(200*time.Millisecond).Duration(300*time.Millisecond).Ease(Linear))
+				} else {
+					colAnim.AnimateTo(cx, red, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+				}
+			})
+			hc.Frame()
+			assertVerifyClean(t, hc)
+			pipe := hc.pipeline()
+			if tc.delayed {
+				if len(pipe.tree.anim.delayWakes) != 1 {
+					t.Fatalf("precondition failed: want 1 paint delayWake, got %d", len(pipe.tree.anim.delayWakes))
+				}
+			} else if len(pipe.tree.anim.paintIDs) != 1 {
+				t.Fatalf("precondition failed: want 1 paintID, got %d", len(pipe.tree.anim.paintIDs))
+			}
+
+			boom.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			afterNode := resolveNodeByRef(hc, gkRef)
+			if afterNode == nil || afterNode.id != origID {
+				t.Fatalf("expected GlobalKey node reused across Phase 1 recovery: origID=%d after=%+v", origID, afterNode)
+			}
+			if afterNode.hasPaintBindings() {
+				t.Fatal("reused GlobalKey fallback node must not have PaintBindings")
+			}
+			if len(pipe.tree.anim.paintIDs) != 0 || len(pipe.tree.anim.delayWakes) != 0 {
+				t.Fatalf("stale paint anim leaked after Phase 1 GlobalKey removed PaintBindings: paintIDs=%d delayWakes=%d",
+					len(pipe.tree.anim.paintIDs), len(pipe.tree.anim.delayWakes))
+			}
+			if hc.Animating() || hc.hasPendingSettleWork() {
+				t.Fatalf("window must report idle after PaintBindings removal: animating=%v pending=%v",
+					hc.Animating(), hc.hasPendingSettleWork())
+			}
+			if nextAt, hasNext := hc.win.timers.peekNextAt(); hasNext && !nextAt.IsZero() {
+				t.Fatalf("unexpected residual delay wake timer at %v", nextAt)
+			}
+
+			hc.Advance(250 * time.Millisecond)
+			assertVerifyClean(t, hc)
+			if len(pipe.tree.anim.paintIDs) != 0 || len(pipe.tree.anim.delayWakes) != 0 || hc.Animating() {
+				t.Fatalf("stale paint anim reappeared after advance: paintIDs=%d delayWakes=%d animating=%v",
+					len(pipe.tree.anim.paintIDs), len(pipe.tree.anim.delayWakes), hc.Animating())
+			}
+		})
+	}
+
+	// Phase 4 Paint recovery: Pass 1 Phase 2 stages moving/delay entries into styleTx.paintAnimPool,
+	// then Phase 4 panic recovers to fallback without PaintBindings; commitPaintAnimPool must clear them.
+	for _, tc := range cases {
+		t.Run("phase4_paint_recovery_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			gk := NewGlobalKey()
+			gkRef := NewRef()
+			boom := NewState(false)
+			var colAnim Animated[Color]
+
+			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+				return ErrorBoundary(
+					func(ecx *Cx) Element {
+						shouldPanic := boom.Get(ecx)
+						return Column(
+							Div().GlobalKey(gk).Ref(gkRef).Style(NewStyle().Width(50).Height(30).Build()).Paint(PaintBindings{
+								Background: &colAnim,
+							}),
+							Canvas(func(p *Painter) {
+								if shouldPanic {
+									panic(errors.New("paint phase boom after paintBindings eval"))
+								}
+							}).Style(NewStyle().Width(40).Height(20).Build()),
+						)
+					},
+					func(error, func()) Element {
+						st := NewStyle().Width(50).Height(30).Background(green)
+						if tc.dynamicFallback {
+							st = st.Hover(NewStyle().Background(red).Build())
+						}
+						return Div().GlobalKey(gk).Ref(gkRef).Style(st.Build())
+					},
+				)
+			}), true)
+			hc.win.Run(func(*Cx) {
+				colAnim.Set(blue)
+			})
+			hc.Settle()
+			assertVerifyClean(t, hc)
+
+			hc.win.Run(func(cx *Cx) {
+				if tc.delayed {
+					colAnim.AnimateTo(cx, red, Timing{}.Delay(200*time.Millisecond).Duration(300*time.Millisecond).Ease(Linear))
+				} else {
+					colAnim.AnimateTo(cx, red, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+				}
+			})
+			boom.Set(true)
+			hc.Frame()
+			assertVerifyClean(t, hc)
+
+			afterNode := resolveNodeByRef(hc, gkRef)
+			if afterNode == nil || afterNode.hasPaintBindings() {
+				t.Fatalf("fallback node must exist without PaintBindings, got %+v", afterNode)
+			}
+			pipe := hc.pipeline()
+			if len(pipe.tree.anim.paintIDs) != 0 || len(pipe.tree.anim.delayWakes) != 0 {
+				t.Fatalf("stale paint anim leaked after Phase 4 recovery: paintIDs=%d delayWakes=%d",
+					len(pipe.tree.anim.paintIDs), len(pipe.tree.anim.delayWakes))
+			}
+			if hc.Animating() || hc.hasPendingSettleWork() {
+				t.Fatalf("window must report idle after Phase 4 recovery: animating=%v pending=%v",
+					hc.Animating(), hc.hasPendingSettleWork())
+			}
+			if nextAt, hasNext := hc.win.timers.peekNextAt(); hasNext && !nextAt.IsZero() {
+				t.Fatalf("unexpected residual delay wake timer at %v", nextAt)
+			}
+
+			hc.Advance(250 * time.Millisecond)
+			assertVerifyClean(t, hc)
+			if len(pipe.tree.anim.paintIDs) != 0 || len(pipe.tree.anim.delayWakes) != 0 || hc.Animating() {
+				t.Fatalf("stale paint anim reappeared after advance: paintIDs=%d delayWakes=%d animating=%v",
+					len(pipe.tree.anim.paintIDs), len(pipe.tree.anim.delayWakes), hc.Animating())
+			}
+		})
+	}
+
+	t.Run("skipPaint_and_live_without_paintBindings_commitPaintAnimPool", func(t *testing.T) {
+		t.Parallel()
+		hasPaint := NewState(true)
+		boxRef := NewRef()
+		var colAnim Animated[Color]
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			d := Div().Ref(boxRef).Style(
+				NewStyle().Width(50).Height(30).Background(green).Hover(NewStyle().Background(red).Build()).Build(),
+			)
+			if hasPaint.Get(cx) {
+				d = d.Paint(PaintBindings{Background: &colAnim})
+			}
+			return d
+		}), true)
+		hc.win.Run(func(*Cx) {
+			colAnim.Set(blue)
+		})
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Exercise skipPaint deferStyleAnimTxForSkipPaint -> commitPaintAnimPool live path.
+		hc.win.Run(func(cx *Cx) {
+			colAnim.AnimateTo(cx, red, Timing{}.Duration(300*time.Millisecond).Ease(Linear))
+		})
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		pipe := hc.pipeline()
+		if len(pipe.tree.anim.paintIDs) != 1 {
+			t.Fatalf("expected 1 paintID after skipPaint frame, got %d", len(pipe.tree.anim.paintIDs))
+		}
+
+		// Remove PaintBindings on live dynamic node, then verify commitPaintAnimPool clears
+		// any stale staged moving/delay entry for a live node with !hasPaintBindings().
+		hasPaint.Set(false)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		n := resolveNodeByRef(hc, boxRef)
+		if n == nil || n.hasPaintBindings() || n.paintSubscriber() == nil {
+			t.Fatalf("precondition failed: want live dynamic node without PaintBindings, got n=%v", n)
+		}
+		tree := hc.liveTree()
+		tree.anim.setPaintMoving(n.id, true)
+		tree.anim.setDelayWake(n.id, delaySlotPaint, pipe.now.Add(100*time.Millisecond))
+		commitPaintAnimPool(tree, map[NodeID]paintAnimTxEntry{
+			n.id: {moving: true, delayAt: pipe.now.Add(100 * time.Millisecond)},
+		})
+		if len(tree.anim.paintIDs) != 0 || len(tree.anim.delayWakes) != 0 {
+			t.Fatalf("commitPaintAnimPool must clear paint anim for live node without PaintBindings: paintIDs=%d delayWakes=%d",
+				len(tree.anim.paintIDs), len(tree.anim.delayWakes))
+		}
+
+		// Also verify markAnimationConsumersDirty prunes stale paintID when !n.hasPaintBindings()
+		// even while dynStyle.paintSub remains non-nil.
+		tree.anim.setPaintMoving(n.id, true)
+		tree.markAnimationConsumersDirty()
+		if _, exists := tree.anim.paintIDs[n.id]; exists {
+			t.Fatalf("markAnimationConsumersDirty failed to prune stale paintID for node without PaintBindings")
+		}
+	})
+}

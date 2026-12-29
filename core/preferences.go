@@ -675,8 +675,10 @@ func normalizeTextScaleRange(minScale, maxScale float32) (lo, hi float32, ok boo
 		true
 }
 
-// SetTextScaleRange clamps the effective text scale applied to layout and
-// exposed by Cx.TextScale / PreferenceSources().TextScale.
+// SetTextScaleRange clamps the effective system text scale E applied to layout
+// and exposed by Cx.TextScale / PreferenceSources().TextScale. Clamping is
+// applied to E before dividing by platform StartupTextScaleFactor B, with no
+// second clamp on the resulting E/B ratio (D4675).
 // Passing minScale <= 0 && maxScale <= 0 restores [0.5, 4.0]; passing 0 on one
 // side keeps the default bound on that side. Negative one-sided bounds,
 // inverted bounds (minScale > maxScale), or non-finite values are no-ops.

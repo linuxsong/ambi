@@ -325,6 +325,66 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 		if err := h.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
+
+		// D103: Radio.Content(card) replaces the default circle and text completely (ChildCount==1,
+		// no default MinHeight/Gap, ignores Wrap), and clearing Content(nil) restores default circle + wrapped text.
+		withContent := core.NewState(true)
+		longLabel := "A long custom radio label that wraps to two lines when default text rendering is active"
+		hD103 := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				r := widgets.Radio("a").ID("rad-d103").ScopeID("rd103").Text(longLabel).Wrap(2)
+				if withContent.Get(cx) {
+					r.Content(core.Div(core.Text("Card")).ID("custom-card").Style(core.NewStyle().Width(60).Height(12).Build()))
+				}
+				return core.Div(
+					widgets.RadioGroup("a", r.Element()).Element(),
+				).Style(core.NewStyle().Column().Width(110).Build())
+			}),
+			dev.WithSize(160, 160),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hD103.Close()
+
+		cardRoot, err := dev.InspectPath(hD103, "rd103/rad-d103")
+		if err != nil {
+			t.Fatalf("InspectPath(rd103/rad-d103) with Content: %v", err)
+		}
+		if cardRoot.ChildCount != 1 || cardRoot.Bounds.Height != 12 || cardRoot.Style.GapX != 0 || cardRoot.Style.GapY != 0 {
+			t.Fatalf("Radio.Content did not replace default circle/layout (D103): children=%d height=%v gap=(%v,%v)",
+				cardRoot.ChildCount, cardRoot.Bounds.Height, cardRoot.Style.GapX, cardRoot.Style.GapY)
+		}
+		if cardSem, ok := hD103.SemanticTree().Find("rd103/rad-d103"); !ok || cardSem.Label() != "Card" {
+			t.Fatalf("Radio.Content semantic label = %q (ok=%v), want %q", cardSem.Label(), ok, "Card")
+		}
+
+		// Clearing Content(nil) restores default radio circle + Wrap(2) label text.
+		withContent.Set(false)
+		hD103.Frame()
+		restoredRoot, err := dev.InspectPath(hD103, "rd103/rad-d103")
+		if err != nil {
+			t.Fatalf("InspectPath(rd103/rad-d103) after Content(nil): %v", err)
+		}
+		if restoredRoot.ChildCount != 2 || restoredRoot.Bounds.Height < 20 {
+			t.Fatalf("clearing Radio.Content did not restore circle + text: children=%d height=%v",
+				restoredRoot.ChildCount, restoredRoot.Bounds.Height)
+		}
+		restoredCircle, err := dev.InspectPath(hD103, "rd103/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rd103/~div[0]) restored circle: %v", err)
+		}
+		if restoredCircle.Bounds.Width != 16 || restoredCircle.Bounds.Height != 16 {
+			t.Fatalf("restored radio circle bounds = %+v, want 16x16", restoredCircle.Bounds)
+		}
+		restoredText, err := dev.InspectPath(hD103, "rd103/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rd103/~text[0]) restored text: %v", err)
+		}
+		if restoredText.Text == nil || restoredText.Text.Lines != 2 || !restoredText.Text.Truncated {
+			t.Fatalf("clearing Radio.Content did not restore Wrap(2): got %+v, want Lines==2 && Truncated", restoredText.Text)
+		}
+		if err := hD103.VerifyIncremental(); err != nil {
+			t.Fatalf("D103 Content toggle VerifyIncremental: %v", err)
+		}
 	})
 
 	t.Run("nan_values_zero_selected_action_with_nan_and_error_sentinels", func(t *testing.T) {

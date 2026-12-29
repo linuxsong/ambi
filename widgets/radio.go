@@ -6,13 +6,10 @@ import (
 	"github.com/linuxsong/ambi/core"
 )
 
-var (
-	// radioGroupEnvKey uses core.NewEnvironmentKey's 5-tier safe equality:
-	// reflexive on (nil, nil), handles NaN-bearing floats/complex/composite structs
-	// without invoking user GoString() hooks or panicking, and stays Oracle-clean.
-	radioGroupEnvKey      = core.NewEnvironmentKey[any](nil)
-	radioContentWrapStyle = core.NewStyle().Shrink(1).MinWidth(0).Build()
-)
+// radioGroupEnvKey uses core.NewEnvironmentKey's 5-tier safe equality:
+// reflexive on (nil, nil), handles NaN-bearing floats/complex/composite structs
+// without invoking user GoString() hooks or panicking, and stays Oracle-clean.
+var radioGroupEnvKey = core.NewEnvironmentKey[any](nil)
 
 type typedRadioBinding[T comparable] struct {
 	comp        *radioGroupComp[T]
@@ -326,9 +323,10 @@ func (e *RadioElement[T]) Text(text string) *RadioElement[T] {
 	return e
 }
 
-// Content sets a presentational single-slot body element replacing Text.
-// Descendants inside Content are pointer-ignored, focus-excluded, and
-// semantically pruned via PresentationalDescendants(true).
+// Content sets a presentational single-slot body element that replaces the
+// default radio circle and text (D103). Descendants inside Content are
+// pointer-ignored, focus-excluded, and semantically pruned via
+// PresentationalDescendants(true).
 func (e *RadioElement[T]) Content(el core.Element) *RadioElement[T] {
 	if e == nil {
 		return nil
@@ -500,24 +498,25 @@ func buildRadioItem[T comparable](cx *core.Cx, p *radioProps[T], binding typedRa
 		cursor = core.CursorDefault
 	}
 	rootSB := core.NewStyle().
-		Row().AlignItems(core.Center).Gap(m.gap + 2).
-		MinHeight(m.checkboxMinH).
 		Cursor(cursor).TextColor(core.ColorText).FontSize(m.fontSize).
 		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5).Cursor(core.CursorDefault) })
-	if p.wrap && !p.hasContent && p.text != "" {
-		rootSB.AlignItems(core.Start)
-	}
 
-	circle := buildRadioCircle(cx, m, checked, readOnly, binding.invalid, p.circleStyle)
-	var body core.Element
+	var d *core.DivElement
 	if p.hasContent {
-		body = core.IgnorePointer(core.Div(p.content).ExcludeFocus(true).Style(radioContentWrapStyle))
-	} else if p.text != "" {
-		body = buildToggleLabelText(p.text, p.wrap, p.wrapLines)
+		d = core.Div(core.IgnorePointer(core.Div(p.content).ExcludeFocus(true)))
+	} else {
+		rootSB.Row().AlignItems(core.Center).Gap(m.gap + 2).MinHeight(m.checkboxMinH)
+		if p.wrap && p.text != "" {
+			rootSB.AlignItems(core.Start)
+		}
+		circle := buildRadioCircle(cx, m, checked, readOnly, binding.invalid, p.circleStyle)
+		var body core.Element
+		if p.text != "" {
+			body = buildToggleLabelText(p.text, p.wrap, p.wrapLines)
+		}
+		d = core.Div(circle, body)
 	}
-
-	d := core.Div(circle, body).
-		Disabled(effDisabled).
+	d.Disabled(effDisabled).
 		Focusable(!effDisabled).
 		InteractionScope(true).
 		BlockActivation(readOnly)

@@ -2816,4 +2816,321 @@ func TestD4675NonUnitStartupBaselineTextScaleContract(t *testing.T) {
 		hc.Frame()
 		assertState("unbind_nil", 1.50, 1.375, 41, 19.25)
 	})
+
+	// 3. P1-1: Probe-panic unwind parks Selector/Effect via beginBatch/endBatch(false)
+	//    (never runs user callbacks during unwind, still invalidates text layout,
+	//    and records catchable panicking postHook errors without swallowing original panic).
+	t.Run("unwind_isolates_selector_effect_and_panicking_post_hook", func(t *testing.T) {
+		// (a) Selector + sync postHook=drainPost Effect under probe-panic unwind.
+		app := NewApp()
+		defer app.closeApp()
+		app.postHook = app.drainPost
+
+		selRuns := 0
+		var selLast float32
+		sel := NewSelector(func(rc ReadContext) float32 {
+			v := app.PreferenceSources().TextScale.Get(rc)
+			if !app.isVerifyReadOnly() {
+				selRuns++
+				selLast = v
+			}
+			return v
+		})
+		effRuns := 0
+		var effLast float32
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Mount(func(ic *InitContext) *d4675ScaleObserverComp {
+				Effect(ic, func(cx *Cx) func() {
+					effRuns++
+					effLast = cx.TextScale()
+					return nil
+				})
+				return &d4675ScaleObserverComp{sel: sel}
+			}),
+		})
+		defer hc.Close()
+
+		p1 := &sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+		}
+		app.attachPlatform(p1)
+		hc.Frame()
+		hBefore := findNodeByID(hc.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		selRunsBefore := selRuns
+		effRunsBefore := effRuns
+
+		badProbe := &sysEnvRichPlatform{
+			snap: platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			onProbePrefs: func() {
+				panic("unwind-selector-boom")
+			},
+		}
+		pv := expectPanic(t, "probe panic unwind with selector and sync postHook", func() {
+			app.attachPlatform(badProbe)
+		})
+		if pv != "unwind-selector-boom" {
+			t.Fatalf("panic = %v, want unwind-selector-boom", pv)
+		}
+		// User Selector and Effect callbacks MUST NOT have run during unwind.
+		if selRuns != selRunsBefore || effRuns != effRunsBefore {
+			t.Fatalf("user callbacks ran during unwind: sel=%d->%d eff=%d->%d",
+				selRunsBefore, selRuns, effRunsBefore, effRuns)
+		}
+		if app.startupTextScaleFactor() != 1.0 || app.layoutTextScale() != 2.0 ||
+			app.PreferenceSources().TextScale.Peek() != 2.0 {
+			t.Fatalf("unwind state mismatch: baseline=%v layout=%v source=%v",
+				app.startupTextScaleFactor(), app.layoutTextScale(), app.PreferenceSources().TextScale.Peek())
+		}
+		// Text layout invalidation happened before endBatch(false) and takes effect on next Frame.
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-unwind Frame VerifyIncremental: %v", err)
+		}
+		hAfter := findNodeByID(hc.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		if !(hAfter > hBefore*1.5) {
+			t.Fatalf("unwind skipped text layout invalidation: before=%v after=%v", hBefore, hAfter)
+		}
+		// Subsequent drainPost delivers parked Selector & Effect callbacks cleanly.
+		app.drainPost()
+		if selLast != 2.0 || effLast != 2.0 || effRuns <= effRunsBefore {
+			t.Fatalf("post-unwind drain did not deliver updated scale: selLast=%v effLast=%v effRuns=%d->%d",
+				selLast, effLast, effRunsBefore, effRuns)
+		}
+
+		// (b) Panicking postHook during unwind: caught into errLedger, original panic preserved, text invalidated.
+		app2 := NewApp()
+		defer app2.closeApp()
+		sel2 := NewSelector(func(rc ReadContext) float32 {
+			return app2.PreferenceSources().TextScale.Get(rc)
+		})
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app2,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Mount(func(ic *InitContext) *d4675ScaleObserverComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = cx.TextScale()
+					return nil
+				})
+				return &d4675ScaleObserverComp{sel: sel2}
+			}),
+		})
+		defer hc2.Close()
+		app2.attachPlatform(&sysEnvRichPlatform{
+			snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+			startupScale: 2.0,
+		})
+		hc2.Frame()
+		h2Before := findNodeByID(hc2.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		app2.postHook = func() { panic("d4675-posthook-unwind-boom") }
+		pv2 := expectPanic(t, "probe panic with panicking postHook", func() {
+			app2.attachPlatform(&sysEnvRichPlatform{
+				snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+				onProbePrefs: func() { panic("d4675-probe-orig-boom") },
+			})
+		})
+		app2.postHook = nil
+		if pv2 != "d4675-probe-orig-boom" {
+			t.Fatalf("original panic swallowed by postHook: got %v, want d4675-probe-orig-boom", pv2)
+		}
+		foundHookErr := false
+		for _, err := range app2.errLedger.entries {
+			if strings.Contains(err.Error(), "postHook panic during unwind: d4675-posthook-unwind-boom") {
+				foundHookErr = true
+				break
+			}
+		}
+		if !foundHookErr {
+			t.Fatalf("expected recorded postHook unwind error in errLedger, got %v", app2.errLedger.entries)
+		}
+		hc2.Frame()
+		if err := hc2.VerifyIncremental(); err != nil {
+			t.Fatalf("panicking postHook recovery VerifyIncremental: %v", err)
+		}
+		h2After := findNodeByID(hc2.win.pipeline.tree.rootNode(), "d4675-obs-txt").bounds.Height
+		if !(h2After > h2Before*1.5) {
+			t.Fatalf("panicking postHook unwind skipped text invalidation: before=%v after=%v", h2Before, h2After)
+		}
+	})
+
+	// 4. P1-1 normal tail batch convergence: capExceeded OnError and attachPlatform(nil)
+	//    observe already-converged TextScale source, motion mode, and text invalidation.
+	t.Run("cap_exceeded_onerror_and_unbind_see_converged_state", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Text("Converge").ID("cap-conv-txt").Style(NewStyle().FontSize(16).Build()),
+		})
+		defer hc.Close()
+		pStart := &sysEnvFullDetachPlatform{}
+		pStart.snap = platform.SystemPreferencesSnapshot{
+			TextScale:  2.0,
+			MotionMode: platform.MotionWithoutMovement,
+		}
+		pStart.startupScale = 2.0
+		app.attachPlatform(pStart)
+		hc.Frame()
+		if !app.ReducedMotion() || app.PreferenceSources().TextScale.Peek() != 1.0 {
+			t.Fatalf("initial cap convergence setup mismatch: reduced=%v scale=%v",
+				app.ReducedMotion(), app.PreferenceSources().TextScale.Peek())
+		}
+
+		onErrCalls := 0
+		var errScale, errLayout float32
+		var errDirty bool
+		app.OnError(func(error) {
+			onErrCalls++
+			errScale = app.PreferenceSources().TextScale.Peek()
+			errLayout = app.layoutTextScale()
+			txtNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt")
+			errDirty = txtNode != nil && txtNode.dirty&dirtyLayout != 0
+		})
+		loopPlat := &sysEnvFullDetachPlatform{}
+		loopPlat.snap = platform.SystemPreferencesSnapshot{TextScale: 2.0}
+		loopPlat.onWatchPrefs = func(func()) {
+			app.attachPlatform(loopPlat)
+		}
+		app.attachPlatform(loopPlat)
+		if onErrCalls != 1 || errScale != 2.0 || errLayout != 2.0 || !errDirty {
+			t.Fatalf("capExceeded OnError observed unconverged state: calls=%d scale=%v layout=%v dirty=%v",
+				onErrCalls, errScale, errLayout, errDirty)
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("capExceeded VerifyIncremental: %v", err)
+		}
+
+		// Re-attach pStart then unbind via attachPlatform(nil): source, motion mode, and text invalidation all converge.
+		app.attachPlatform(pStart)
+		hc.Frame()
+		hBound := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt").bounds.Height
+		app.attachPlatform(nil)
+		if app.PreferenceSources().TextScale.Peek() != app.layoutTextScale() || app.layoutTextScale() != 2.0 {
+			t.Fatalf("attachPlatform(nil) unconverged TextScale: source=%v layout=%v",
+				app.PreferenceSources().TextScale.Peek(), app.layoutTextScale())
+		}
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("attachPlatform(nil) VerifyIncremental: %v", err)
+		}
+		hUnbound := findNodeByID(hc.win.pipeline.tree.rootNode(), "cap-conv-txt").bounds.Height
+		if !(hUnbound > hBound*1.5) {
+			t.Fatalf("attachPlatform(nil) did not invalidate text: before=%v after=%v", hBound, hUnbound)
+		}
+	})
+
+	// 5. P1-2: closeApp() during attachPlatform transition from p1(B=2.0, E=2.0) to p2
+	//    must preserve frozen startupTextScale=2.0 so PreferenceSources().TextScale and
+	//    offline Cx.TextScale() both stay 1.0 (never torn to 2.0).
+	t.Run("close_during_attach_preserves_frozen_baseline_parity", func(t *testing.T) {
+		runCase := func(name string, setup func(app *App, p1, p2 *sysEnvRichPlatform), expectPanicVal any) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				app := NewApp()
+				p1 := &sysEnvRichPlatform{
+					snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+					startupScale: 2.0,
+				}
+				app.attachPlatform(p1)
+				if app.PreferenceSources().TextScale.Peek() != 1.0 {
+					t.Fatalf("p1 setup source = %v, want 1.0", app.PreferenceSources().TextScale.Peek())
+				}
+				p2 := &sysEnvRichPlatform{
+					snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+					startupScale: 1.0,
+				}
+				setup(app, p1, p2)
+				if expectPanicVal != nil {
+					got := expectPanic(t, name, func() { app.attachPlatform(p2) })
+					if got != expectPanicVal {
+						t.Fatalf("panic = %v, want %v", got, expectPanicVal)
+					}
+				} else {
+					app.attachPlatform(p2)
+				}
+				if app.isAlive() {
+					t.Fatalf("%s did not close app", name)
+				}
+				offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+				gotSource := app.PreferenceSources().TextScale.Peek()
+				gotOffline := offCx.TextScale()
+				if gotSource != 1.0 || gotOffline != 1.0 {
+					t.Fatalf("%s tore frozen TextScale after closeApp: source=%v offline=%v (baseline=%v), want 1.0/1.0",
+						name, gotSource, gotOffline, app.startupTextScaleFactor())
+				}
+			})
+		}
+
+		runCase("close_in_watch_install", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onWatchPrefs = func(func()) { app.closeApp() }
+		}, nil)
+		runCase("close_in_probe_return", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onProbePrefs = func() { app.closeApp() }
+		}, nil)
+		runCase("close_in_probe_panic", func(app *App, _, p2 *sysEnvRichPlatform) {
+			p2.onProbePrefs = func() {
+				app.closeApp()
+				panic("close-then-panic")
+			}
+		}, "close-then-panic")
+		t.Run("close_in_detach_old", func(t *testing.T) {
+			app := NewApp()
+			p1 := &detachClosePlatform{
+				onDetachPrefs: func() { app.closeApp() },
+			}
+			p1.snap = platform.SystemPreferencesSnapshot{TextScale: 2.0}
+			p1.startupScale = 2.0
+			app.attachPlatform(p1)
+			if app.PreferenceSources().TextScale.Peek() != 1.0 {
+				t.Fatalf("p1 setup source = %v, want 1.0", app.PreferenceSources().TextScale.Peek())
+			}
+			p2 := &sysEnvRichPlatform{
+				snap:         platform.SystemPreferencesSnapshot{TextScale: 2.0},
+				startupScale: 1.0,
+			}
+			app.attachPlatform(p2)
+			if app.isAlive() {
+				t.Fatal("close_in_detach_old did not close app")
+			}
+			offCx := &Cx{app: app, offline: &offlineNodeCtx{}}
+			if gotSource, gotOffline := app.PreferenceSources().TextScale.Peek(), offCx.TextScale(); gotSource != 1.0 || gotOffline != 1.0 {
+				t.Fatalf("close_in_detach_old tore frozen TextScale: source=%v offline=%v (baseline=%v), want 1.0/1.0",
+					gotSource, gotOffline, app.startupTextScaleFactor())
+			}
+		})
+	})
+}
+
+type detachClosePlatform struct {
+	sysEnvRichPlatform
+	onDetachPrefs func()
+}
+
+func (p *detachClosePlatform) WatchSystemPreferences(fn func()) {
+	if fn == nil && p.onDetachPrefs != nil {
+		p.onDetachPrefs()
+	}
+	p.sysEnvRichPlatform.WatchSystemPreferences(fn)
+}
+
+type d4675ScaleObserverComp struct {
+	sel *Selector[float32]
+}
+
+func (c *d4675ScaleObserverComp) Build(cx *Cx) Element {
+	_ = c.sel.Is(cx, 2.0)
+	return Text("Observed").ID("d4675-obs-txt").Style(NewStyle().FontSize(16).Build())
 }

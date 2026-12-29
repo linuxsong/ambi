@@ -617,6 +617,13 @@ func (p *Painter) recordRead(dep depNode) {
 	p.readTarget.record(dep)
 }
 
+func (p *Painter) hasAnimationClock() bool {
+	if !p.live() {
+		return false
+	}
+	return p.pipe.hasAnimationClock()
+}
+
 func (p *Painter) frameTime() time.Time {
 	if !p.live() {
 		return time.Time{}

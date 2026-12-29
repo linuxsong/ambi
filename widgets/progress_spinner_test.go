@@ -309,4 +309,87 @@ func TestProgressBarSameShellSpinnerColorAndAnimationTime(t *testing.T) {
 			t.Fatal("Spinner.Color(core.Transparent) must differ from default ColorAccent")
 		}
 	})
+
+	t.Run("headless_without_manual_clock_stationary_and_manual_clock_animates", func(t *testing.T) {
+		t.Parallel()
+
+		// Default headless window (ManualClock: false): Indeterminate ProgressBar and Spinner
+		// stay stationary (Animating() == false) and render deterministically across frames.
+		tick := core.NewState(0)
+		hStatic := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				_ = tick.Get(cx)
+				return core.Column(
+					widgets.ProgressBar(0.5).Indeterminate().ID("static-pb").Style(core.NewStyle().Width(140).Build()).Element(),
+					widgets.Spinner().ID("static-sp").Size(24).Element(),
+				).Style(core.NewStyle().Gap(8).Build())
+			}),
+			dev.WithSize(180, 60),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hStatic.Close()
+
+		if hStatic.Animating() {
+			t.Fatal("Indeterminate ProgressBar and Spinner in default headless (no ManualClock) must report Animating() == false")
+		}
+		img0, err := hStatic.Screenshot()
+		if err != nil {
+			t.Fatalf("static headless Screenshot frame 0: %v", err)
+		}
+		if err := hStatic.VerifyIncremental(); err != nil {
+			t.Fatalf("static headless VerifyIncremental frame 0: %v", err)
+		}
+
+		hStatic.Frame()
+		tick.Set(1)
+		hStatic.Frame()
+		if hStatic.Animating() {
+			t.Fatal("default headless (no ManualClock) must remain Animating() == false after subsequent frames")
+		}
+		img1, err := hStatic.Screenshot()
+		if err != nil {
+			t.Fatalf("static headless Screenshot frame 2: %v", err)
+		}
+		if !imagesEqual(img0, img1) {
+			t.Fatal("default headless (no ManualClock) ProgressBar/Spinner pixels drifted across frames")
+		}
+		if err := hStatic.VerifyIncremental(); err != nil {
+			t.Fatalf("static headless VerifyIncremental frame 2: %v", err)
+		}
+
+		// Headless window with ManualClock: both controls report Animating() == true and advance with manual clock.
+		hManual := dev.NewHeadless(
+			core.Column(
+				widgets.ProgressBar(0.5).Indeterminate().ID("manual-pb").Style(core.NewStyle().Width(140).Build()).Element(),
+				widgets.Spinner().ID("manual-sp").Size(24).Element(),
+			).Style(core.NewStyle().Gap(8).Build()),
+			dev.WithSize(180, 60),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hManual.Close()
+
+		if !hManual.Animating() {
+			t.Fatal("ManualClock headless ProgressBar/Spinner must report Animating() == true")
+		}
+		imgM0, err := hManual.Screenshot()
+		if err != nil {
+			t.Fatalf("ManualClock Screenshot t=0: %v", err)
+		}
+		hManual.Advance(350 * time.Millisecond)
+		hManual.Frame()
+		if !hManual.Animating() {
+			t.Fatal("ManualClock headless ProgressBar/Spinner must remain Animating() == true after Advance")
+		}
+		imgM1, err := hManual.Screenshot()
+		if err != nil {
+			t.Fatalf("ManualClock Screenshot t=350ms: %v", err)
+		}
+		if imagesEqual(imgM0, imgM1) {
+			t.Fatal("ManualClock headless ProgressBar/Spinner pixels did not advance after 350ms")
+		}
+		if err := hManual.VerifyIncremental(); err != nil {
+			t.Fatalf("ManualClock VerifyIncremental: %v", err)
+		}
+	})
 }

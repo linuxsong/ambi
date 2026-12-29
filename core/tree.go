@@ -967,6 +967,7 @@ type treeStore struct {
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool
+	verifyNoAnimClock        bool
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode
 	verifyMotionEpoch        motionEpochState

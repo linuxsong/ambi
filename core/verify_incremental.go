@@ -650,6 +650,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyWindowActive = mainTree.win == nil || mainTree.win.active
 	refTree.verifyInsets = mainTree.win.currentWindowInsets()
 	refTree.verifyMotionMode = effectiveMotionMode(mainTree.app, mainTree.win)
+	refTree.verifyNoAnimClock = !windowHasAnimationClock(mainTree.win)
 	refTree.verifyMotionEpoch = effectiveMotionEpoch(mainTree.app)
 	refTree.verifyScale = mainTree.win.Scale()
 	refTree.windowDir = mainTree.windowDir
@@ -1133,6 +1134,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 		motionModeVal:     refTree.verifyMotionMode,
 		motionEpochVal:    refTree.verifyMotionEpoch,
 		hasMotionSnapshot: true,
+		noAnimClock:       refTree.verifyNoAnimClock,
 	}
 	refPipe.oracle = &frameOracleRun{
 		tape:                   replayTape,

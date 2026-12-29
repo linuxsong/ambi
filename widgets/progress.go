@@ -34,6 +34,9 @@ func isPositiveFinite(v float32) bool {
 }
 
 func cyclePhase(now time.Time, period time.Duration) float32 {
+	if now.IsZero() {
+		return 0
+	}
 	p := period.Nanoseconds()
 	ns := ((now.UnixNano() % p) + p) % p
 	return float32(float64(ns) / float64(p))

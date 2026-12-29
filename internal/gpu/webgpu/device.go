@@ -3,6 +3,7 @@ package webgpu
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -26,6 +27,18 @@ type (
 
 // ErrNoAdapter indicates that no compatible adapter is available on the platform backend.
 var ErrNoAdapter = errors.New("gpu: no usable GPU adapter")
+
+// ErrSurfaceConfigRejected reports that a surface configuration change (such as
+// switching color space) was rejected without poisoning the shared device.
+// Backends returning this error without ErrSurfaceConfigRecoveryFailed guarantee
+// the prior valid configuration remains active.
+var ErrSurfaceConfigRejected = errors.New("gpu: surface configuration rejected")
+
+// ErrSurfaceConfigRecoveryFailed reports that a surface configuration change
+// failed and restoring the prior configuration also failed on a healthy device.
+// The surface must be treated as needing deferred reconfiguration before the
+// next render.
+var ErrSurfaceConfigRecoveryFailed = fmt.Errorf("%w: restore failed", ErrSurfaceConfigRejected)
 
 // AdapterType classifies an adapter's hardware or emulation kind.
 type AdapterType uint8
@@ -152,6 +165,13 @@ type SurfaceDevice interface {
 	CurrentTexture(Surface) (Texture, SurfaceStatus)
 	Present(Surface) SurfaceStatus
 	ReleaseSurface(Surface)
+}
+
+// SurfaceColorConfigurator is an optional extension implemented by
+// SurfaceDevice backends that distinguish recoverable per-surface color or
+// format rejection from fatal device faults.
+type SurfaceColorConfigurator interface {
+	ConfigureSurfaceColor(Surface, SurfaceConfiguration) error
 }
 
 // Device combines RenderDevice and SurfaceDevice for backends that provide both

@@ -389,6 +389,13 @@ func (h *hookDevice) ConfigureSurface(s webgpu.Surface, cfg webgpu.SurfaceConfig
 	h.Device.ConfigureSurface(s, cfg)
 }
 
+func (h *hookDevice) ConfigureSurfaceColor(s webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+	if h.onConfigure != nil {
+		h.onConfigure(s, cfg)
+	}
+	return h.Device.ConfigureSurfaceColor(s, cfg)
+}
+
 func (h *hookDevice) ReleaseSurface(s webgpu.Surface) {
 	if h.onRelease != nil {
 		h.onRelease(s)

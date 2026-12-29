@@ -87,7 +87,9 @@ type Device struct {
 	Creations, Submissions       int
 	Acquisitions                 []Acquisition
 	PresentStatus                webgpu.SurfaceStatus // zero defaults to optimal
-	DeferredReads                bool                 // complete mapped reads on Flush, loss or close
+	SurfaceColorSpaces           []webgpu.SurfaceColorSpace
+	ConfigureSurfaceColorHook    func(webgpu.Surface, webgpu.SurfaceConfiguration) error
+	DeferredReads                bool // complete mapped reads on Flush, loss or close
 	Calls                        []Call
 	Violations                   []error
 	// Abandoned records the only resources exempt from the leak check: a surface

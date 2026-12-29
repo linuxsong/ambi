@@ -1109,7 +1109,9 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 		"onWindowAdded",
 		"inFrameOrWorkTx",
 		"nestedTxFocusInOnActiveChange",
+		"directNotifyOnActiveChangeNoTx",
 		"nestedFocusInFrameAndFatalModal",
+		"closedWinTxAndFatalModalWithSibling",
 		"zeroWindowGPUClose",
 	}
 	for _, phase := range busyPhases {
@@ -1475,6 +1477,9 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 						return err
 					}
 					w.host.beginTx()
+					if !a.hasAnyWindowInTx() {
+						deferredAssertErr = errors.New("beginTx did not mark hasAnyWindowInTx")
+					}
 					triggered = true
 					plat.getAppHandler().Terminate()
 					assertDeferredInPlace(a, gpuBE.surfaces[0])
@@ -1489,10 +1494,11 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 							if active && !triggered {
 								triggered = true
 								// Nested FocusChanged(false) enters/exits inner beginTx/endTx.
-								// Outer txDepth MUST remain 1 and hostCallbackDepth MUST remain 1.
+								// Outer txDepth MUST remain 1 and hostCallbackDepth MUST be 2
+								// (1 from outer handleFocusChanged beginTx + 1 from notifyOnActiveChange).
 								fw.h.FocusChanged(false)
-								if w.host.txDepth != 1 {
-									deferredAssertErr = errors.New("nested endTx cleared outer txDepth")
+								if w.host.txDepth != 1 || a.host.Load().hostCallbackDepth != 2 {
+									deferredAssertErr = errors.New("nested endTx/notifyOnActiveChange depth mismatch")
 									return
 								}
 								plat.getAppHandler().Terminate()
@@ -1504,6 +1510,30 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 						return err
 					}
 					fw.h.FocusChanged(true)
+
+				case "directNotifyOnActiveChangeNoTx":
+					// P2-1: Invoke notifyOnActiveChange directly with txDepth == 0 to prove
+					// headless.go hostCallbackDepth guard independently protects OnActiveChange.
+					var w *Window
+					w, err := a.OpenWindow(WindowOptions{
+						Width:  200,
+						Height: 120,
+						OnActiveChange: func(_ *Cx, active bool) {
+							if active && !triggered {
+								triggered = true
+								if w.host.txDepth != 0 || a.host.Load().hostCallbackDepth != 1 {
+									deferredAssertErr = errors.New("direct notifyOnActiveChange missing independent hostCallbackDepth")
+									return
+								}
+								plat.getAppHandler().Terminate()
+								assertDeferredInPlace(a, gpuBE.surfaces[0])
+							}
+						},
+					}, Div())
+					if err != nil {
+						return err
+					}
+					w.notifyOnActiveChange(true)
 
 				case "nestedFocusInFrameAndFatalModal":
 					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
@@ -1519,14 +1549,48 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 						triggered = true
 						// Simulate OS modal dialog stealing focus synchronously while outer handleFrame holds txDepth == 1.
 						fw.h.FocusChanged(false)
-						if w.host.txDepth != 1 {
-							deferredAssertErr = errors.New("nested FocusChanged inside ShowFatalMessage cleared outer frame txDepth")
+						if w.host.txDepth != 1 || a.host.Load().hostCallbackDepth != 2 {
+							deferredAssertErr = errors.New("nested FocusChanged inside ShowFatalMessage cleared outer frame depth")
 							return
 						}
 						plat.getAppHandler().Terminate()
 						assertDeferredInPlace(a, surf)
 					}
 					fw.h.Frame(platform.FrameInfo{})
+
+				case "closedWinTxAndFatalModalWithSibling":
+					// P1-1: Failing window w1 closes inside ShowFatalMessage (removing w1 from a.windows)
+					// while sibling w2 remains open; App-level hostCallbackDepth (mirrored by beginTx and
+					// ShowFatalMessage) must keep Terminate() deferred until onPlatformShutdownHook.
+					var fws []*fakeRealWindow
+					plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+						wfw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+						fws = append(fws, wfw)
+						return wfw, nil
+					}
+					w1, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					w2, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					surf1, surf2 := gpuBE.surfaces[0], gpuBE.surfaces[1]
+					surf1.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("closed-win-modal-lost"))
+					}
+					plat.onShowFatal = func(_, _ string) {
+						triggered = true
+						w1.Close()
+						if !w1.Closed() || w2.Closed() || a.host.Load().hostCallbackDepth != 2 {
+							deferredAssertErr = errors.New("closedWinTxAndFatalModalWithSibling state/depth mismatch")
+							return
+						}
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, surf2)
+					}
+					fws[0].h.Frame(platform.FrameInfo{})
 
 				case "zeroWindowGPUClose":
 					a.SetQuitOnLastWindowClosed(false)
@@ -1740,6 +1804,75 @@ func TestRealAppZeroWindowGPUReleaseWinOpenGen(t *testing.T) {
 				gpuCloseAfterUnmount, gpuBE2.closeCnt, rasterNilAfterUnmount, quitAfterUnmount)
 		}
 	})
+
+	// P1-2: OnUnmount(A) closes w1 while sibling OnUnmount(B) opens and closes a temp window w2;
+	// beforeRemoveWindow refreshes snapGen so zero-window GPU release & quitOnLast still fire.
+	t.Run("CloseInsideOnUnmountWithSiblingTempWindowOpenClose", func(t *testing.T) {
+		plat3 := newFakeRealPlatform()
+		gpuBE3 := &fakeGPUBackend{}
+		var fws []*fakeRealWindow
+		plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			fws = append(fws, fw)
+			return fw, nil
+		}
+
+		var remainingWins int
+		var gpuCloseAfter int
+		var rasterNilAfter bool
+		var quitAfter int32
+		app3 := NewApp()
+		err := app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE3, nil }, func(a *App) error {
+			show := NewState(true)
+			var w1 *Window
+			var werr error
+			w1, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				if !show.Get(cx) {
+					return Div()
+				}
+				return Column(
+					Mount(func(*InitContext) *probeComp {
+						return &probeComp{
+							unmountFn: func() {
+								// Sibling OnUnmount(B) opens and closes temporary window w2.
+								w2, err := a.OpenWindow(WindowOptions{Width: 160, Height: 100}, Div())
+								if err != nil {
+									t.Fatalf("temp OpenWindow in OnUnmount(B): %v", err)
+								}
+								w2.Close()
+							},
+						}
+					}),
+					Mount(func(*InitContext) *probeComp {
+						return &probeComp{
+							unmountFn: func() {
+								// First sibling OnUnmount(A) closes w1.
+								w1.Close()
+							},
+						}
+					}),
+				)
+			}))
+			if werr != nil {
+				return werr
+			}
+			fws[0].h.Frame(platform.FrameInfo{})
+			show.Set(false)
+			fws[0].h.Frame(platform.FrameInfo{})
+			remainingWins = len(a.Windows())
+			gpuCloseAfter = gpuBE3.closeCnt
+			rasterNilAfter = a.host.Load().raster == nil
+			quitAfter = plat3.quitCalls.Load()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if remainingWins != 0 || gpuCloseAfter != 1 || gpuBE3.closeCnt != 1 || !rasterNilAfter || quitAfter < 1 {
+			t.Fatalf("OnUnmount temp-window close leaked GPU/quit: wins=%d gpuCloseAfter=%d finalGpu=%d rasterNil=%v quit=%d",
+				remainingWins, gpuCloseAfter, gpuBE3.closeCnt, rasterNilAfter, quitAfter)
+		}
+	})
 }
 
 // Anchor #5: Pre-Run App.Post drain + coalesced plat.Post wakeup pump + postMu shutdown linearization under -race.
@@ -1944,6 +2077,39 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		w.host.endTx()
 		if fw.requestFrameCnt != req+1 {
 			t.Fatalf("outer endTx did not coalesce to 1 RequestFrame: got %d, want %d", fw.requestFrameCnt, req+1)
+		}
+		fw.h.Frame(platform.FrameInfo{})
+		req = fw.requestFrameCnt
+
+		// P2-2(a): Starting from needsDeferredWake == false, a nested Frame whose
+		// finishFrameTx observes needMore == true (via a timer becoming due during Render)
+		// propagates the wake into wh.needsDeferredWake so only the outermost endTx calls RequestFrame once.
+		w.pipeline.manualClock = true
+		w.pipeline.now = time.Unix(1000, 0)
+		w.Run(func(cx *Cx) {
+			cx.After(10*time.Millisecond, func(*Cx) {})
+		})
+		if w.host.needsDeferredWake || fw.requestFrameCnt != req {
+			t.Fatalf("future timer unexpectedly woke before deadline: deferred=%v req=%d->%d",
+				w.host.needsDeferredWake, req, fw.requestFrameCnt)
+		}
+		gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+			w.pipeline.now = w.pipeline.now.Add(10 * time.Millisecond)
+			return nil
+		}
+		w.host.beginTx()
+		if w.host.needsDeferredWake {
+			t.Fatal("expected needsDeferredWake == false before nested Frame")
+		}
+		fw.h.Frame(platform.FrameInfo{ContentLost: true})
+		gpuBE.surfaces[0].onRender = nil
+		if fw.requestFrameCnt != req || !w.host.needsDeferredWake {
+			t.Fatalf("nested Frame due-timer wake propagation mismatch: req=%d->%d deferred=%v",
+				req, fw.requestFrameCnt, w.host.needsDeferredWake)
+		}
+		w.host.endTx()
+		if fw.requestFrameCnt != req+1 {
+			t.Fatalf("outer endTx did not flush propagated due-timer wake: got %d, want %d", fw.requestFrameCnt, req+1)
 		}
 
 		// QuitRequested delegates to Quit (D4668 Q3=A).

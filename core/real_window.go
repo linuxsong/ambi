@@ -315,6 +315,10 @@ func (wh *realWindowHost) requestForceClose() {
 	if wh == nil || wh.state >= realWinClosing || wh.win.closed {
 		return
 	}
+	if platform.ActiveFFITripped() {
+		wh.state = realWinClosed
+		return
+	}
 	if wh.win.plat != nil {
 		wh.win.plat.Close()
 	}
@@ -418,17 +422,20 @@ func (wh *realWindowHost) handleClosed() {
 		// and winOpenGen == snapGen (D4674).
 		if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
 			h.releaseGPUAndRaster()
-			if a.quitOnLast {
+			if a.quitOnLast && !h.isStopping() {
 				a.Quit()
 			}
 		}
 	}
 
 	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
-	// Passing finishClosed via afterFinalize guarantees identical ordering on both
-	// synchronous close and deferred close inside OnUnmount (drainingUnmounts).
+	// Refresh snapGen immediately before removeWindow so temporary windows opened and
+	// closed during deferred OnUnmount teardown do not block zero-window GPU release.
 	if !w.closed {
-		w.destroyCore(windowDestroyHooks{afterFinalize: finishClosed})
+		w.destroyCore(windowDestroyHooks{
+			beforeRemoveWindow: func() { snapGen = h.winOpenGen },
+			afterFinalize:      finishClosed,
+		})
 		return
 	}
 	finishClosed(false)
@@ -473,10 +480,16 @@ func (wh *realWindowHost) requestNativeFrame() {
 
 func (wh *realWindowHost) beginTx() {
 	wh.txDepth++
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth++
+	}
 }
 
 func (wh *realWindowHost) endTx() {
 	wh.txDepth--
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth--
+	}
 	if wh.txDepth > 0 {
 		return
 	}
@@ -606,6 +619,9 @@ func (wh *realWindowHost) shouldAbortFrame() bool {
 
 func (wh *realWindowHost) finishFrameTx() {
 	wh.txDepth--
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth--
+	}
 	if wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
 		return

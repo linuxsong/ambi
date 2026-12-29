@@ -171,6 +171,34 @@ func TestRealWindowBusyKeyFallbackAndSystemKeyPassthrough(t *testing.T) {
 		if got := state.Text(nil); got != "z@a@k!" {
 			t.Fatalf("unfocused producingFrame Handler.Text leaked: got %q", got)
 		}
+
+		// P2-2(b): Focused window non-overflow Handler.Text during producingFrame and phaseBuild
+		// queues cleanly and delivers on drainPendingInputsAtSafeExit.
+		fw.h.FocusChanged(true)
+		w.requestFocusNode(fieldRef.NodeID())
+		fw.h.Frame(platform.FrameInfo{})
+
+		w.pipeline.producingFrame = true
+		fw.h.Text("x")
+		w.pipeline.producingFrame = false
+		if got := state.Text(nil); got != "z@a@k!" {
+			t.Fatalf("producingFrame Handler.Text ran synchronously instead of queuing: got %q", got)
+		}
+		w.drainPendingInputsAtSafeExit()
+		if got := state.Text(nil); got != "z@a@k!x" {
+			t.Fatalf("producingFrame queued Handler.Text not delivered on drain: got %q, want %q", got, "z@a@k!x")
+		}
+
+		a.withPhase(phaseBuild, func() {
+			fw.h.Text("y")
+		})
+		if got := state.Text(nil); got != "z@a@k!x" {
+			t.Fatalf("phaseBuild Handler.Text ran synchronously instead of queuing: got %q", got)
+		}
+		w.drainPendingInputsAtSafeExit()
+		if got := state.Text(nil); got != "z@a@k!xy" {
+			t.Fatalf("phaseBuild queued Handler.Text not delivered on drain: got %q, want %q", got, "z@a@k!xy")
+		}
 		return nil
 	})
 	if err != nil {
@@ -668,19 +696,26 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 			}
 
 			// 6. StageDeviceLost reports OnError + ShowFatalMessage once + Quit, and blocks
-			//    reentrant Frame/Post during the modal ShowFatalMessage dialog (P1-6).
+			//    reentrant Frame/Post and pre-queued drainUIPump during ShowFatalMessage (P1-6, P2-2).
 			var modalPostAccepted bool
+			var preQueuedPostRan int
 			var rendersBeforeModal, rendersAfterModal int
 			var errsBeforeModal, errsAfterModal int
 			plat.onShowFatal = func(_, _ string) {
 				rendersBeforeModal = surf.renderCnt
 				errsBeforeModal = len(reported)
 				modalPostAccepted = a.Post(func() {})
+				a.host.Load().drainUIPump()
 				fw.h.Frame(platform.FrameInfo{ContentLost: true})
 				rendersAfterModal = surf.renderCnt
 				errsAfterModal = len(reported)
 			}
 			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+				// Enqueue a cross-thread Post right before StageDeviceLost enters ShowFatalMessage
+				// (after handleFrame's drainAppWork), so it stays queued when the modal runs.
+				if preQueuedPostRan == 0 && !a.Post(func() { preQueuedPostRan++ }) {
+					t.Fatal("pre-modal Post during Render unexpectedly rejected")
+				}
 				return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu-lost"))
 			}
 			fw.h.Frame(platform.FrameInfo{})
@@ -688,14 +723,51 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 			if plat.fatalCnt != 1 || plat.quitCalls.Load() < 1 {
 				t.Fatalf("StageDeviceLost mismatch: fatal=%d quit=%d", plat.fatalCnt, plat.quitCalls.Load())
 			}
-			if modalPostAccepted || rendersAfterModal != rendersBeforeModal || errsAfterModal != errsBeforeModal {
-				t.Fatalf("ShowFatalMessage modal reentry leaked: post=%v renders=%d->%d errs=%d->%d",
-					modalPostAccepted, rendersBeforeModal, rendersAfterModal, errsBeforeModal, errsAfterModal)
+			if modalPostAccepted || preQueuedPostRan != 0 || rendersAfterModal != rendersBeforeModal || errsAfterModal != errsBeforeModal {
+				t.Fatalf("ShowFatalMessage modal reentry leaked: post=%v preQueued=%d renders=%d->%d errs=%d->%d",
+					modalPostAccepted, preQueuedPostRan, rendersBeforeModal, rendersAfterModal, errsBeforeModal, errsAfterModal)
 			}
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	// P1-4: If App.OnError trips FFI guard during StageDeviceLost, handleFatalGPUError skips ShowFatalMessage and Quit.
+	t.Run("OnErrorFFITripSkipsShowFatalMessage", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		app := NewApp()
+		app.OnError(func(error) {
+			g.Catch("ffi-during-onerror")
+		})
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			_, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
+			if err != nil {
+				return err
+			}
+			gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+				return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-with-onerror-trip"))
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if plat.fatalCnt != 0 || plat.quitCalls.Load() != 0 {
+			t.Fatalf("OnError FFI trip still showed fatal box or quit: fatal=%d quit=%d", plat.fatalCnt, plat.quitCalls.Load())
 		}
 	})
 
@@ -968,6 +1040,74 @@ func TestRealWindowCloseNegotiationDE3(t *testing.T) {
 			if gpuBE4.surfaces[0].closeCnt != 0 || win4.closed || closedCnt4 != 0 || gpuBE4.closeCnt != 0 || win4.host.state != realWinClosed {
 				t.Fatalf("setActive FFI trip mismatch: surfClose=%d winClosed=%v onClosed=%d gpuClose=%d state=%v",
 					gpuBE4.surfaces[0].closeCnt, win4.closed, closedCnt4, gpuBE4.closeCnt, win4.host.state)
+			}
+		})
+
+		// P1-3: FFI trip during zero-window GPU.Close skips raster.Close() and plat.Quit().
+		t.Run("LastWindowGPUCloseFFITripSkipsRasterAndQuit", func(t *testing.T) {
+			plat5 := newFakeRealPlatform()
+			gpuBE5 := &fakeGPUBackend{}
+			g5 := platform.NewFFIGuard(nil)
+			defer g5.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g5)
+			defer platform.EndActiveFFIGuard(g5)
+
+			var rasterKept bool
+			app5 := NewApp()
+			err := app5.runWithPlatform(plat5, func() (gpuBackend, error) { return gpuBE5, nil }, func(a *App) error {
+				w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
+				if err != nil {
+					return err
+				}
+				gpuBE5.onClose = func() {
+					g5.Catch("ffi-during-gpu-close")
+				}
+				w.Close()
+				rasterKept = a.host.Load().raster != nil
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+			if !rasterKept || plat5.quitCalls.Load() != 0 {
+				t.Fatalf("GPU.Close FFI trip did not skip raster.Close/Quit: rasterKept=%v quit=%d", rasterKept, plat5.quitCalls.Load())
+			}
+		})
+
+		// P1-4: Once FFI guard is tripped, Window.Activate/Hide/Close make zero native window calls.
+		t.Run("ActiveFFITrippedSkipsWindowNativeCalls", func(t *testing.T) {
+			plat6 := newFakeRealPlatform()
+			gpuBE6 := &fakeGPUBackend{}
+			var fw6 *fakeRealWindow
+			plat6.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw6 = &fakeRealWindow{plat: plat6, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+				return fw6, nil
+			}
+			g6 := platform.NewFFIGuard(nil)
+			defer g6.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g6)
+			defer platform.EndActiveFFIGuard(g6)
+
+			var w6 *Window
+			app6 := NewApp()
+			err := app6.runWithPlatform(plat6, func() (gpuBackend, error) { return gpuBE6, nil }, func(a *App) error {
+				var werr error
+				w6, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
+				if werr != nil {
+					return werr
+				}
+				g6.Catch("ffi-before-window-calls")
+				w6.Activate()
+				w6.Hide()
+				w6.Close()
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+			if fw6.activateCnt != 0 || fw6.hideCnt != 0 || fw6.closeCnt != 0 || w6.host.state != realWinClosed {
+				t.Fatalf("FFI tripped window calls leaked to native plat: act=%d hide=%d close=%d state=%v",
+					fw6.activateCnt, fw6.hideCnt, fw6.closeCnt, w6.host.state)
 			}
 		})
 	})

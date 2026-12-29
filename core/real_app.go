@@ -362,13 +362,16 @@ func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
 }
 
 func (h *realAppHost) releaseGPUAndRaster() {
-	if h == nil {
+	if h == nil || platform.ActiveFFITripped() {
 		return
 	}
 	if h.gpu != nil {
 		g := h.gpu
 		h.gpu = nil
 		h.withGPUOpVoid(g.close)
+		if platform.ActiveFFITripped() {
+			return
+		}
 	}
 	if h.raster != nil {
 		r := h.raster
@@ -384,13 +387,19 @@ func (h *realAppHost) releaseGPUIfNoWindows() {
 }
 
 func (h *realAppHost) handleFatalGPUError(err error) {
-	if h == nil || h.fatalShown {
+	if h == nil || h.fatalShown || h.isStopping() {
 		return
 	}
 	h.fatalShown = true
 	h.acceptingPosts.Store(false)
 	if fmb, ok := h.app.plat.(platform.FatalMessageBox); ok {
-		fmb.ShowFatalMessage("Graphics Error", err.Error())
+		h.hostCallbackDepth++
+		func() {
+			defer func() {
+				h.hostCallbackDepth--
+			}()
+			fmb.ShowFatalMessage("Graphics Error", err.Error())
+		}()
 	}
 	if !platform.ActiveFFITripped() {
 		h.app.Quit()
@@ -669,14 +678,14 @@ func (w *Window) Activate() {
 		return
 	}
 	w.app.checkUIThread("Window.Activate")
-	if w.closed {
+	if w.closed || platform.ActiveFFITripped() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
 	if w.hidden {
 		w.show()
 	}
-	if w.closed {
+	if w.closed || platform.ActiveFFITripped() {
 		return
 	}
 	if w.plat != nil {
@@ -692,12 +701,12 @@ func (w *Window) Hide() {
 		return
 	}
 	w.app.checkUIThread("Window.Hide")
-	if w.closed {
+	if w.closed || platform.ActiveFFITripped() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
 	w.hide()
-	if w.closed {
+	if w.closed || platform.ActiveFFITripped() {
 		return
 	}
 	if w.plat != nil {

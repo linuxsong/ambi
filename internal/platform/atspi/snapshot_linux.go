@@ -99,6 +99,23 @@ type nodeEntry struct {
 	incarnation uint64
 }
 
+// nodeRelations stores immutable, frame-local target node IDs derived once per
+// snapshot for AT-SPI2 Accessible.GetRelationSet.
+type nodeRelations struct {
+	labelFor       []uint64
+	labelledBy     []uint64
+	descriptionFor []uint64
+	describedBy    []uint64
+}
+
+type relationReq struct {
+	sourceID       uint64
+	labelledByIDs  []string
+	describedByIDs []string
+	labelDerived   bool
+	descDerived    bool
+}
+
 type pubNode struct {
 	id                 uint64
 	incarnation        uint64
@@ -133,6 +150,14 @@ type pubNode struct {
 	selected           bool
 	isHeaderRow        bool
 	activeDescendantID uint64
+	relations          *nodeRelations
+}
+
+func (n *pubNode) ensureRelations() *nodeRelations {
+	if n.relations == nil {
+		n.relations = &nodeRelations{}
+	}
+	return n.relations
 }
 
 func (n *pubNode) rectForCoord(coord uint32) rectI32 {
@@ -196,6 +221,8 @@ type buildContext struct {
 	nodes            map[uint64]*pubNode
 	visiting         map[*platform.AXNode]struct{}
 	activeRequests   []activeDescReq
+	relationRequests []relationReq
+	relDerivedName   map[uint64]struct{}
 	focusedFieldID   string
 	textTargets      []textTarget
 	nextID           *atomic.Uint64
@@ -564,6 +591,23 @@ func (bc *buildContext) buildNode(
 			pn.text = buildSimpleTextPub(n, tIn)
 		}
 	}
+	if n.LabelFromRelation {
+		if bc.relDerivedName == nil {
+			bc.relDerivedName = make(map[uint64]struct{})
+		}
+		bc.relDerivedName[entry.id] = struct{}{}
+	}
+	wantLabelRel := n.LabelFromRelation && len(n.LabelledByIDs) > 0
+	wantDescRel := n.DescFromRelation && len(n.DescribedByIDs) > 0
+	if wantLabelRel || wantDescRel {
+		bc.relationRequests = append(bc.relationRequests, relationReq{
+			sourceID:       entry.id,
+			labelledByIDs:  n.LabelledByIDs,
+			describedByIDs: n.DescribedByIDs,
+			labelDerived:   wantLabelRel,
+			descDerived:    wantDescRel,
+		})
+	}
 	bc.nodes[entry.id] = pn
 	childTP := tp
 	childCtx := nextParentCtx(n, isRoot, role, entry.id, tp, headerRows, tableBuilder, effectivePctx, nodeLive)
@@ -705,6 +749,73 @@ func (bc *buildContext) projectActiveDescendants() {
 		container.activeDescendantID = targetID
 		target.states[0] |= focusedBit[0]
 		target.states[1] |= focusedBit[1]
+	}
+	// Resolve relations after the full node graph and active-descendant states
+	// are built so forward and backward references resolve in a single pass.
+	bc.resolveRelations()
+}
+
+func (bc *buildContext) resolveRelations() {
+	if len(bc.relationRequests) == 0 {
+		return
+	}
+	lookup := func(rawID string) (axplan.RelationTarget, bool) {
+		pubID, ok := bc.uniquePubByRawID[rawID]
+		if !ok {
+			return axplan.RelationTarget{}, false
+		}
+		tn := bc.nodes[pubID]
+		_, derived := bc.relDerivedName[pubID]
+		return axplan.RelationTarget{
+			ID:                pubID,
+			Name:              tn.name,
+			LabelFromRelation: derived,
+		}, true
+	}
+	parentOf := func(nodeID uint64) (uint64, bool) {
+		return bc.nodes[nodeID].parentID, true
+	}
+	for _, req := range bc.relationRequests {
+		src := bc.nodes[req.sourceID]
+		bc.applyRelationKind(src, req.labelledByIDs, src.name, req.labelDerived, false, lookup, parentOf)
+		bc.applyRelationKind(src, req.describedByIDs, src.description, req.descDerived, true, lookup, parentOf)
+	}
+}
+
+func (bc *buildContext) applyRelationKind(
+	src *pubNode,
+	rawIDs []string,
+	expected string,
+	derived bool,
+	isDescription bool,
+	lookup func(string) (axplan.RelationTarget, bool),
+	parentOf func(uint64) (uint64, bool),
+) {
+	targets, ok := axplan.ResolveRelationTargets(axplan.RelationRequest{
+		SourceID: src.id,
+		RawIDs:   rawIDs,
+		Expected: expected,
+		Derived:  derived,
+		IDCounts: bc.idCounts,
+		Lookup:   lookup,
+		ParentOf: parentOf,
+	})
+	if !ok {
+		return
+	}
+	srcRel := src.ensureRelations()
+	if isDescription {
+		srcRel.describedBy = targets
+	} else {
+		srcRel.labelledBy = targets
+	}
+	for _, targetID := range targets {
+		tgtRel := bc.nodes[targetID].ensureRelations()
+		if isDescription {
+			tgtRel.descriptionFor = append(tgtRel.descriptionFor, src.id)
+		} else {
+			tgtRel.labelFor = append(tgtRel.labelFor, src.id)
+		}
 	}
 }
 

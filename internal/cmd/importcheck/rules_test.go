@@ -2297,3 +2297,118 @@ func TestLocaledataAndCLDRImportRules(t *testing.T) {
 		})
 	}
 }
+
+func TestWidgetsWhitelistNoReflectAndExternalTestLock(t *testing.T) {
+	linux := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "allow_stdlib_core_and_widgets",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"errors", "fmt", "math", modPrefix + "/core", modPrefix + "/widgets/sub"},
+			},
+		},
+		{
+			name: "reject_theme_import",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{modPrefix + "/theme"},
+			},
+			wantFail: true,
+			wantSub:  "widgets must not import theme",
+		},
+		{
+			name: "reject_other_layer_import",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{modPrefix + "/collections"},
+			},
+			wantFail: true,
+			wantSub:  "widgets may only import stdlib, core and widgets packages",
+		},
+		{
+			name: "reject_reflect_in_production",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"reflect", modPrefix + "/core"},
+			},
+			wantFail: true,
+			wantSub:  "widgets production packages must not import reflect",
+		},
+		{
+			name: "reject_reflect_in_private_subpackage",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets/internal/helper",
+				Imports:    []string{"reflect"},
+			},
+			wantFail: true,
+			wantSub:  "widgets production packages must not import reflect",
+		},
+		{
+			name: "reject_public_in_package_test_even_with_internal_suffix",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets",
+				TestGoFiles: []string{"button_internal_test.go"},
+			},
+			wantFail: true,
+			wantSub:  "widgets public packages must use external package widgets_test tests",
+		},
+		{
+			name: "allow_private_subpackage_internal_non_dev_test",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets/internal/helper",
+				TestGoFiles: []string{"helper_test.go"},
+				TestImports: []string{"testing"},
+			},
+		},
+		{
+			name: "reject_private_subpackage_internal_dev_test",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets/internal/helper",
+				TestGoFiles: []string{"helper_test.go"},
+				TestImports: []string{modPrefix + "/dev"},
+			},
+			wantFail: true,
+			wantSub:  "must not import ambi/dev",
+		},
+		{
+			name: "allow_xtest_dev_theme_reflect_and_testexcl",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"errors", modPrefix + "/core"},
+				XTestImports: []string{
+					"reflect",
+					"testing",
+					modPrefix + "/core",
+					modPrefix + "/dev",
+					modPrefix + "/theme",
+					modPrefix + "/widgets",
+					modPrefix + "/internal/testexcl",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: linux, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}

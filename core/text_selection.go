@@ -315,6 +315,9 @@ func nodeHasSelectionBlockingInteraction(n *RenderNode) bool {
 			return true
 		}
 	}
+	if nodeHasExternalDragProvider(n) {
+		return true
+	}
 	if n.cold != nil && n.cold.semantics != nil {
 		if isSelectionExcludedInteractiveRole(exportSemanticRole(n)) {
 			return true

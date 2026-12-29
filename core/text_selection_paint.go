@@ -328,7 +328,7 @@ func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affini
 	tc := n.cold.text
 	if tc.para == nil || len(tc.para.Lines) == 0 {
 		if end {
-			return len(tc.content), text.AffinityBefore, false
+			return len(tc.content), text.AffinityStrong, false
 		}
 		return 0, text.AffinityStrong, false
 	}
@@ -339,7 +339,7 @@ func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, aff text.Affini
 			endAff, softEnd := normalizeSoftWrapLineEnd(tc.para, li, line.End, text.AffinityStrong)
 			return line.End, endAff, softEnd
 		}
-		return line.End, text.AffinityBefore, false
+		return line.End, text.AffinityStrong, false
 	}
 	return line.Start, text.AffinityStrong, false
 }
@@ -402,7 +402,7 @@ func (p *framePipeline) stepReadOnlyVerticalLine(
 		if dir < 0 {
 			return idx, 0, text.AffinityStrong, false
 		}
-		return idx, len(tc.content), text.AffinityBefore, false
+		return idx, len(tc.content), text.AffinityStrong, false
 	}
 	target := parts[nextIdx]
 	p.ensureTextParagraphForBounds(target, scale)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -4097,5 +4098,273 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		if gotWin := nodeVisualUnionWindowRect(hcOp.win.pipeline.tree, synth); gotWin != nodeWindowVisibleRect(hcOp.win.pipeline.tree, visN) {
 			t.Fatalf("P2-4: nodeVisualUnionWindowRect included Opacity(0) child: got=%+v", gotWin)
 		}
+	})
+}
+
+func TestReadOnlySelectionR4Regressions(t *testing.T) {
+	t.Run("P1_1_InboundExternalDragAbortsROCaptureAndPendingLink", func(t *testing.T) {
+		var outerUps int
+		hc := newROSelHC(
+			Div(
+				SelectionScope(Column(
+					Text("DragAbortBody").ID("r4_p11_body").Style(NewStyle().Width(180).Height(24).Build()),
+					Rich(Span("DragAbortLink").Link(func(*Cx) {})).ID("r4_p11_link").Style(NewStyle().Width(180).Height(24).Build()),
+				).ID("r4_p11_scope")),
+			).ID("r4_p11_outer").OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerUp {
+					outerUps++
+				}
+				return false
+			}).OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return false }),
+			240, 120, 1, true,
+		)
+		defer hc.Close()
+
+		body := roLookupNode(t, hc, "r4_p11_body")
+		link := roLookupNode(t, hc, "r4_p11_link")
+		ptBody := Point{X: body.bounds.X + 10, Y: body.bounds.Y + 10}
+		ptLink := Point{X: link.bounds.X + 10, Y: link.bounds.Y + 10}
+
+		// Case A: Inbound OS external drag aborts live read-only selection capture & drag without leaking PointerUp.
+		outerUps = 0
+		roSendMouseDown(hc, ptBody, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess == nil || !sess.capture.isReadOnlySelection() || !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatal("expected active RO capture and live drag before inbound external drag")
+		}
+		_ = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:       platform.ExternalDragMove,
+			X:          ptBody.X,
+			Y:          ptBody.Y,
+			Formats:    platform.ClipboardText,
+			Allowed:    platform.DragCopy,
+			AllowedSet: true,
+		})
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isActive() {
+			t.Fatal("inbound external drag failed to clear active RO capture")
+		}
+		if hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatal("inbound external drag failed to clear live RO selection drag")
+		}
+		_ = hc.win.deliverExternalDrag(platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+		roSendMouseUp(hc, ptBody)
+		if outerUps != 0 {
+			t.Fatalf("aborted RO capture after inbound external drag leaked %d PointerUp(s)", outerUps)
+		}
+
+		// Case B: Inbound OS external drag clears pendingReadOnlyLink on the pointer session.
+		roSendMouseDown(hc, ptLink, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess == nil || !sess.pendingReadOnlyLink.active {
+			t.Fatal("expected pendingReadOnlyLink armed before inbound external drag")
+		}
+		_ = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
+			Kind:       platform.ExternalDragMove,
+			X:          ptLink.X,
+			Y:          ptLink.Y,
+			Formats:    platform.ClipboardText,
+			Allowed:    platform.DragCopy,
+			AllowedSet: true,
+		})
+		if sess := roFindMouseSession(hc); sess != nil && sess.pendingReadOnlyLink.active {
+			t.Fatal("inbound external drag failed to clear pendingReadOnlyLink")
+		}
+		_ = hc.win.deliverExternalDrag(platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
+		roSendMouseUp(hc, ptLink)
+	})
+
+	t.Run("P1_2_ExternalDraggableNotHijackedWhileExternalDropOnlyAllowsSelection", func(t *testing.T) {
+		plat := &extDragMockPlatform{}
+		root := SelectionScope(Column(
+			Div(
+				Text("DraggableCard").ID("r4_p12_drag_txt").Style(NewStyle().Width(160).Height(24).Build()),
+			).ID("r4_p12_drag_box").Style(NewStyle().Width(180).Height(28).Build()).ExternalDraggable(
+				func(*Cx) (DataPackage, DropOperation) {
+					return DataPackage{Text: "card", hasText: true}, DropCopy
+				}, nil,
+			),
+			Div(
+				Text("DropTargetSelectable").ID("r4_p12_drop_txt").Style(NewStyle().Width(180).Height(24).Build()),
+			).ID("r4_p12_drop_box").Style(NewStyle().Width(200).Height(28).Build()).OnExternalDrop(
+				DataFormatText, func(*Cx, ExternalDropEvent) bool { return false },
+			),
+		).ID("r4_p12_scope"))
+		hc, _, _ := newExtDragOutTestHC(t, plat, root)
+
+		dragTxt := roLookupNode(t, hc, "r4_p12_drag_txt")
+		dropTxt := roLookupNode(t, hc, "r4_p12_drop_txt")
+
+		// Dragging inside ExternalDraggable child starts external drag-out and is NOT hijacked by RO selection.
+		startDrag := Point{X: dragTxt.bounds.X + 8, Y: dragTxt.bounds.Y + 10}
+		endDrag := Point{X: dragTxt.bounds.X + 40, Y: dragTxt.bounds.Y + 10}
+		roSendMouseDown(hc, startDrag, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isReadOnlySelection() {
+			t.Fatal("ExternalDraggable child was hijacked by RO selection capture")
+		}
+		roSendMouseMove(hc, endDrag, PointerButtonsPrimary)
+		if plat.calls != 1 {
+			t.Fatalf("ExternalDraggable StartExternalDrag calls = %d, want 1", plat.calls)
+		}
+		if hc.win.textSel.active {
+			t.Fatal("ExternalDraggable drag unexpectedly activated RO text selection")
+		}
+		plat.lastDone(platform.DragCopy)
+		roSendMouseUp(hc, endDrag)
+		hc.Settle()
+
+		// Control: OnExternalDrop-only container inside SelectionScope MUST still allow normal RO text selection.
+		startDrop := Point{X: dropTxt.bounds.X + 2, Y: dropTxt.bounds.Y + 10}
+		endDrop := Point{X: dropTxt.bounds.X + 120, Y: dropTxt.bounds.Y + 10}
+		roSendMouseDown(hc, startDrop, ModifierNone, 1)
+		roSendMouseMove(hc, endDrop, PointerButtonsPrimary)
+		roSendMouseUp(hc, endDrop)
+		hc.Settle()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText == "" {
+			t.Fatalf("OnExternalDrop-only container blocked RO text selection: snap=%+v ok=%v", snap, ok)
+		}
+	})
+
+	t.Run("P2_1_MixedBiDiNonSoftLineEndAndDocEndSelectAllPreserveStrongAffinity", func(t *testing.T) {
+		bidiHard := "abשלום\ncd"
+		bidiTail := "efשלום"
+		hCtrl := NewScrollController()
+		hc := newROSelHC(
+			SelectionScope(Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisHorizontal,
+					Controller: hCtrl,
+					Child: Column(
+						Text(bidiHard).ID("r4_bidi_hard").Style(NewStyle().Width(240).Build()),
+						Text(bidiTail).ID("r4_bidi_tail").Style(NewStyle().Width(240).Build()),
+					),
+				}).Style(NewStyle().Width(160).Height(90).Build()),
+				Text("").ID("r4_bidi_empty").Style(NewStyle().Width(80).Height(20).Build()),
+			).ID("r4_bidi_scope")),
+			260, 140, 1, true,
+		)
+		defer hc.Close()
+
+		scope := roLookupNode(t, hc, "r4_bidi_scope")
+		hardNode := roLookupNode(t, hc, "r4_bidi_hard")
+		tailNode := roLookupNode(t, hc, "r4_bidi_tail")
+		emptyNode := roLookupNode(t, hc, "r4_bidi_empty")
+		hc.win.pipeline.ensureTextParagraphForBounds(hardNode, 1)
+		hc.win.pipeline.ensureTextParagraphForBounds(tailNode, 1)
+
+		// Preconditions: both hard-break line 0 and single-line tail have Strong X != Before X at line.End.
+		hLine0 := &hardNode.cold.text.para.Lines[0]
+		tLine0 := &tailNode.cold.text.para.Lines[0]
+		hStrongX := hLine0.CaretXAffinity(hLine0.End, text.AffinityStrong)
+		hBeforeX := hLine0.CaretXAffinity(hLine0.End, text.AffinityBefore)
+		tStrongX := tLine0.CaretXAffinity(tLine0.End, text.AffinityStrong)
+		tBeforeX := tLine0.CaretXAffinity(tLine0.End, text.AffinityBefore)
+		if hStrongX == hBeforeX || tStrongX == tBeforeX {
+			t.Fatalf("mixed-BiDi non-soft precondition failed: hard(%v vs %v) tail(%v vs %v)",
+				hStrongX, hBeforeX, tStrongX, tBeforeX)
+		}
+
+		// 1. readOnlyLineEdge(end=true) on hard-break line 0 returns AffinityStrong (outer edge, no bounce inward).
+		endOff, endAff, endSoft := hc.win.pipeline.readOnlyLineEdge(hardNode, 0, text.AffinityStrong, false, true)
+		if endOff != hLine0.End || endAff != text.AffinityStrong || endSoft {
+			t.Fatalf("hard-break readOnlyLineEdge(end) = (%d, %v, %v), want (%d, Strong, false)",
+				endOff, endAff, endSoft, hLine0.End)
+		}
+		hContentX, hContentY, hAvailW := textContentBox(hardNode)
+		hOriginX, _, _, _ := richLineMetrics(hardNode.cold.text, hLine0, hContentX, hContentY, hAvailW, 1)
+		if gotX := hc.win.pipeline.readOnlyCaretWindowX(hardNode, endOff, endAff, endSoft); math.Abs(float64(gotX-(hOriginX+hStrongX))) > 0.5 {
+			t.Fatalf("hard-break end CaretWindowX = %v, want outer %v (before=%v)", gotX, hOriginX+hStrongX, hOriginX+hBeforeX)
+		}
+
+		// 2. Empty 0-line paragraph readOnlyLineEdge(end=true) also returns AffinityStrong.
+		origEmptyPara := emptyNode.cold.text.para
+		emptyNode.cold.text.para = &text.Paragraph{}
+		if eOff, eAff, eSoft := hc.win.pipeline.readOnlyLineEdge(emptyNode, 0, text.AffinityStrong, false, true); eOff != 0 || eAff != text.AffinityStrong || eSoft {
+			t.Fatalf("empty paragraph readOnlyLineEdge(end) = (%d, %v, %v), want (0, Strong, false)", eOff, eAff, eSoft)
+		}
+		emptyNode.cold.text.para = origEmptyPara
+
+		hc.Focus(uint64(scope.id))
+		hc.Settle()
+		dispatchLinux := func(ev KeyEvent) {
+			hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+			defer hc.win.input.leaveInputDispatch()
+			if !hc.win.dispatchKeyL16ReadOnlySelectionForOS(hc.win.pipeline.tree, scope.id, hc.win.focus.pendingSeq, ev, "linux") {
+				t.Fatalf("expected L16 to handle %+v", ev)
+			}
+		}
+
+		tContentX, tContentY, tAvailW := textContentBox(tailNode)
+		tOriginX, _, _, _ := richLineMetrics(tailNode.cold.text, tLine0, tContentX, tContentY, tAvailW, 1)
+		wantTailOuterX := tOriginX + tStrongX
+
+		// 3. selectAllInScope (Mod+A) sets focusAffinity=AffinityStrong -> outer edge X.
+		dispatchLinux(KeyEvent{Key: "a", Modifiers: ModifierControl})
+		if hc.win.textSel.focus.nodeID != tailNode.id || hc.win.textSel.focusAffinity != text.AffinityStrong {
+			t.Fatalf("selectAllInScope mixed-BiDi focus=(%d, %v), want (%d, Strong)",
+				hc.win.textSel.focus.nodeID, hc.win.textSel.focusAffinity, tailNode.id)
+		}
+		if revealR, ok := hc.win.pipeline.textOffsetLineRectInContentCoords(tailNode, hc.win.textSel.focus.offset, hc.win.textSel.focusAffinity, hc.win.textSel.focusSoftLineEnd, 1); !ok || math.Abs(float64(revealR.X-wantTailOuterX)) > 0.5 {
+			t.Fatalf("selectAllInScope reveal X = %v (ok=%v), want outer %v (before=%v)", revealR.X, ok, wantTailOuterX, tOriginX+tBeforeX)
+		}
+
+		// 4. roKeyMoveDocEnd (Ctrl+Shift+End) preserves AffinityStrong and outer edge reveal/goalX.
+		hc.win.clearTextSelection()
+		dispatchLinux(KeyEvent{Key: KeyEnd, Modifiers: ModifierControl | ModifierShift})
+		if hc.win.textSel.focus.nodeID != tailNode.id || hc.win.textSel.focusAffinity != text.AffinityStrong {
+			t.Fatalf("DocEnd mixed-BiDi focus=(%d, %v), want (%d, Strong)",
+				hc.win.textSel.focus.nodeID, hc.win.textSel.focusAffinity, tailNode.id)
+		}
+		// 5. stepReadOnlyVerticalLine clamping downward at last non-empty participant keeps AffinityStrong & outer goalX.
+		dispatchLinux(KeyEvent{Key: KeyDown, Modifiers: ModifierShift})
+		if hc.win.textSel.focus.nodeID != tailNode.id || hc.win.textSel.focusAffinity != text.AffinityStrong {
+			t.Fatalf("Shift+Down clamp at mixed-BiDi DocEnd focus=(%d, %v), want (%d, Strong)",
+				hc.win.textSel.focus.nodeID, hc.win.textSel.focusAffinity, tailNode.id)
+		}
+		if math.Abs(float64(hc.win.textSel.goalXPx-wantTailOuterX)) > 0.5 {
+			t.Fatalf("Shift+Down clamp mixed-BiDi goalXPx = %v, want outer %v (before=%v)",
+				hc.win.textSel.goalXPx, wantTailOuterX, tOriginX+tBeforeX)
+		}
+	})
+
+	t.Run("P2_2_MovePanicClearsPendingReadOnlyLink", func(t *testing.T) {
+		panicOnMove := false
+		hc := newROSelHC(
+			Div(
+				SelectionScope(Column(
+					Rich(Span("PanicLink").Link(func(*Cx) {})).ID("r4_p22_link").Style(NewStyle().Width(160).Height(24).Build()),
+				).ID("r4_p22_scope")),
+			).ID("r4_p22_outer").OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if panicOnMove && ev.Phase == PointerMove {
+					panic("r4-move-panic-boom")
+				}
+				return false
+			}),
+			240, 100, 1, true,
+		)
+		defer hc.Close()
+
+		link := roLookupNode(t, hc, "r4_p22_link")
+		ptLink := Point{X: link.bounds.X + 8, Y: link.bounds.Y + 10}
+		roSendMouseDown(hc, ptLink, ModifierNone, 1)
+		if sess := roFindMouseSession(hc); sess == nil || !sess.pendingReadOnlyLink.active {
+			t.Fatal("expected pendingReadOnlyLink active before PointerMove panic")
+		}
+		panicOnMove = true
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			roSendMouseMove(hc, Point{X: ptLink.X + 2, Y: ptLink.Y}, PointerButtonsPrimary)
+		}()
+		panicOnMove = false
+		if caught == nil {
+			t.Fatal("expected PointerMove callback panic to propagate")
+		}
+		if sess := roFindMouseSession(hc); sess != nil && sess.pendingReadOnlyLink.active {
+			t.Fatal("abortDragOnMovePanic failed to clear pendingReadOnlyLink")
+		}
+		// Further movement past 4px threshold must NOT promote the cleared link into RO selection capture.
+		roSendMouseMove(hc, Point{X: ptLink.X + 24, Y: ptLink.Y}, PointerButtonsPrimary)
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isReadOnlySelection() {
+			t.Fatal("stale pendingReadOnlyLink promoted into RO capture after move panic")
+		}
+		roSendMouseUp(hc, Point{X: ptLink.X + 24, Y: ptLink.Y})
 	})
 }

@@ -254,6 +254,7 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 		return
 	}
 	sess := &r.pointers[sessIdx]
+	clearSessionPendingReadOnlyLinkForButton(sess, PointerButtonNone)
 	if _, cleared := r.clearSessionCapture(sess, captureClearMovePanic); cleared {
 		r.win.markCursorDirty()
 	}

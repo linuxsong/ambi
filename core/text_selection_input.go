@@ -509,7 +509,7 @@ func (w *Window) selectAllInScope(scopeRoot *RenderNode) {
 	last := parts[lastIdx]
 	anchor := makeReadOnlySelectionPoint(first, 0)
 	focus := makeReadOnlySelectionPoint(last, len(last.cold.text.content))
-	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, focus, text.AffinityBefore, false)
+	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, focus, text.AffinityStrong, false)
 }
 
 func (w *Window) executeReadOnlyCopy() {
@@ -673,7 +673,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 		if lastIdx := nextNonEmptySelectionParticipant(parts, len(parts), -1); lastIdx >= 0 {
 			nextIdx = lastIdx
 			nextOff = len(parts[lastIdx].cold.text.content)
-			aff = text.AffinityBefore
+			aff = text.AffinityStrong
 		}
 	case roKeyMoveLineUp, roKeyMoveLineDown:
 		keepGoal = true

@@ -540,26 +540,44 @@ func nodeChainHas25D(n *RenderNode) bool {
 	return false
 }
 
+func computeNodeSameLayerAffine2D(t *treeStore, chain []*RenderNode, scale float32) scrollbarAffine2D {
+	s := normalizeScale(scale)
+	var baseXFX float32
+	xf := identityScrollbarAffine2D()
+	for i, cur := range slices.Backward(chain) {
+		if es, er, effActive := nodeVisualEffect(cur); effActive {
+			xf = xf.concatEffect(effectOriginPoint(cur), es, er)
+		}
+		if i == 0 {
+			continue
+		}
+		if isPinnedRowActive(cur) {
+			if m := computePinnedRowMetricsWithBaseX(t, cur, s, baseXFX); m.active {
+				zone := pinnedChildZone(cur, chain[i-1])
+				xf = xf.translate(m.zoneLogicalDx(zone), 0)
+				baseXFX = m.zoneNextXF(zone)
+			}
+			continue
+		}
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				sh := sc.presentedScrollShift(s)
+				xf = xf.translate(-sh.X, -sh.Y)
+				snapX, _ := sc.snappedPhysicalShift(s)
+				baseXFX -= snapX
+			}
+		}
+	}
+	return xf
+}
+
 func nodeSameLayerAffine2D(t *treeStore, target *RenderNode) scrollbarAffine2D {
 	var chainBuf [nodeChainStackCap]*RenderNode
 	chain, has25D := appendSameLayerChain(chainBuf[:0], target)
 	if !has25D {
 		return scrollbarAffine2D{}
 	}
-	scale := normalizeScale(t.presentedScale)
-	xf := identityScrollbarAffine2D()
-	for i, cur := range slices.Backward(chain) {
-		if es, er, effActive := nodeVisualEffect(cur); effActive {
-			xf = xf.concatEffect(effectOriginPoint(cur), es, er)
-		}
-		if i > 0 && cur.flags&flagScrollable != 0 {
-			if sc := cur.scrollCold(); sc != nil {
-				sh := sc.presentedScrollShift(scale)
-				xf = xf.translate(-sh.X, -sh.Y)
-			}
-		}
-	}
-	return xf
+	return computeNodeSameLayerAffine2D(t, chain, t.presentedScale)
 }
 
 func editablePointerPos(t *treeStore, n *RenderNode, winPos Point) (Point, bool, bool) {
@@ -587,7 +605,7 @@ func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClip
 	}
 	var chainBuf [nodeChainStackCap]*RenderNode
 	if chain, has25D := appendSameLayerChain(chainBuf[:0], n); has25D {
-		clip, okClip := computeNodeLocalClip25D(chain, normalizeScale(t.presentedScale), nodeHasLiveMovingScale)
+		clip, okClip := computeNodeLocalClip25D(t, chain, normalizeScale(t.presentedScale), nodeHasLiveMovingScale)
 		if !okClip {
 			return Rect{}, false, false, false
 		}

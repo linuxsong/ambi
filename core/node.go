@@ -76,6 +76,7 @@ const (
 	kindCanvas
 	kindOverflowRow
 	kindTextLink
+	kindPinnedRow
 )
 
 func kindTagName(k nodeKind) string {
@@ -102,6 +103,8 @@ func kindTagName(k nodeKind) string {
 		return "overflow-row"
 	case kindTextLink:
 		return "link"
+	case kindPinnedRow:
+		return "pinned-row"
 	default:
 		return "node"
 	}
@@ -332,6 +335,9 @@ type nodeCold struct {
 
 	// Geometry and viewport visibility observer declarations and delivery state (nil when unobserved).
 	observer *observerCold
+
+	// PinnedRow sticky-column spec, synced binding, and committed previous-frame projection.
+	pinnedRow *pinnedRowCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -456,6 +462,13 @@ func (n *RenderNode) overflowCold() *overflowCold {
 		return nil
 	}
 	return n.cold.overflow
+}
+
+func (n *RenderNode) pinnedRowCold() *pinnedRowCold {
+	if n == nil || n.kind != kindPinnedRow || n.cold == nil {
+		return nil
+	}
+	return n.cold.pinnedRow
 }
 
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {

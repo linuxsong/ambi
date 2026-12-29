@@ -53,6 +53,9 @@ type framePipeline struct {
 	rootEl                  Element
 	lifecycle               lifecycleHub
 	dirtyScrollPrev         []NodeID
+	dirtyPinnedPrev         []NodeID
+	pinnedRowSyncCalls      uint64
+	lastPinnedSemScale      float32
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
 	overflowCommit          overflowCommitScratch
@@ -238,6 +241,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly && p.win != nil {
 		p.win.drainPendingInsets()
 		if p.win.closed {
+			p.clearPinnedFrameStateOnClose()
 			return
 		}
 	}
@@ -291,9 +295,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	defer func() {
 		if !normalReturn {
 			p.unwindPresentFailure(&presentSt)
-		} else if !hiddenDismissEnqueued {
+			return
+		}
+		if !hiddenDismissEnqueued {
 			p.enqueueOverlayHiddenDismissEvents(&presentSt, false)
 		}
+		p.tree.clearMigratedPrevOps()
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
@@ -379,6 +386,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly {
 		scrollChanged = len(p.dirtyScrollPrev) > 0
 		p.commitDirtyScrollPrev()
+		p.commitDirtyPinnedPrev()
 		if p.win != nil {
 			p.flushReadyScrollSettlements(presentSt.frameCutoffSeq)
 		}
@@ -394,6 +402,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
+	p.tree.clearMigratedPrevOps()
 	if len(p.tree.arena.pendingFree) > 0 {
 		p.tree.arena.drainPendingFree(nil)
 	}
@@ -889,6 +898,9 @@ func (p *framePipeline) walkCanvasCheckSubtree(n *RenderNode, parentOpacity floa
 	if !ok {
 		return false
 	}
+	if isPinnedRowActive(n) {
+		return p.walkPinnedRowCanvasCheck(n, effOpacity, childViewport, scale, childPhys)
+	}
 	for _, ch := range n.children {
 		if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, childPhys) {
 			return true
@@ -1298,6 +1310,10 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 }
 
 func (p *framePipeline) paintNodeChildrenTx(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, effOpacity float32, childViewport Rect, scale float32, tx *presentRestartState, exemptPrivacy bool) {
+	if isPinnedRowActive(n) {
+		p.paintPinnedRowTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
+		return
+	}
 	var scCold *scrollCold
 	if n.flags&flagScrollable != 0 {
 		scCold = n.scrollCold()
@@ -1512,10 +1528,19 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}
 	vp := visualParent(n)
 	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
+		if vp != nil && vp.kind == kindPinnedRow {
+			p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
+		}
 		if ovCold := ov.overlayCold(); ovCold != nil {
 			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 		}
 		p.tree.markOverlaySubDirty(ov)
+		p.render.visualStale = true
+		committed = true
+		return errOverlayTopologyRestart
+	}
+	if vp != nil && vp.kind == kindPinnedRow {
+		p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		p.render.visualStale = true
 		committed = true
 		return errOverlayTopologyRestart
@@ -1536,7 +1561,8 @@ func (p *framePipeline) runFallbackInPaintTx(
 		return errOverlayTopologyRestart
 	}
 	if isWindowVisualRoot {
-		if fbLID == invalidLayoutID || viewport.Empty() {
+		windowRootEmpty := fbLID == invalidLayoutID || viewport.Empty()
+		if windowRootEmpty {
 			p.syncNodeCollapsed(n, false)
 			for _, ch := range n.children {
 				p.setSubtreeCollapsed(ch, false)
@@ -1549,6 +1575,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 			cur.bounds = n.bounds
 		}
+		p.syncPinnedRowBindingsForSubtree(n, tx, scale, windowRootEmpty)
 		p.summarizeNode(p.tree.rootNode(), appTheme, viewport, false)
 		clearWindowRootFallbackDirty(n)
 		p.counters.Layouts++
@@ -1569,6 +1596,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if targetRect.Width > 0 && targetRect.Height > 0 && fbLID != invalidLayoutID {
 		p.placeNode(n, targetRect.X, targetRect.Y, scale, wasCollapsed)
 		p.syncVisualParentChildren(vp)
+		p.syncPinnedRowBindingsForSubtree(n, tx, scale, false)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
 		p.resolveEditableInSubtree(n, scale)
@@ -1593,6 +1621,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		n.clipRect = Rect{}
 		n.hitExtent = Rect{}
 		p.syncVisualParentChildren(vp)
+		p.syncPinnedRowBindingsForSubtree(n, tx, scale, true)
 		p.resolveEditableInSubtree(n, scale)
 	}
 	if ov != nil {

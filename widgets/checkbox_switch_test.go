@@ -403,4 +403,154 @@ func TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter(t *testing.T) {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
+
+	t.Run("indicator_click_textless_labeled_and_active_inheritance", func(t *testing.T) {
+		t.Parallel()
+		actCB := core.NewAction("cb.ind", core.Mutate)
+		actSW := core.NewAction("sw.ind", core.Mutate)
+		cbNoText := core.NewState(false)
+		cbLabeled := core.NewState(false)
+		swNoText := core.NewState(false)
+		swLabeled := core.NewState(false)
+		var events []string
+
+		app := core.NewApp()
+		app.On(actCB.Handle(func(*core.Cx) error {
+			events = append(events, "act:cb")
+			return nil
+		}))
+		app.On(actSW.Handle(func(*core.Cx) error {
+			events = append(events, "act:sw")
+			return nil
+		}))
+
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(280, 260),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.Checkbox(cbNoText.Get(cx)).ID("cb-notext").ScopeID("cbnt").Label("Textless CB").
+						OnToggle(func(_ *core.Cx, next bool) {
+							events = append(events, "cbnt")
+							cbNoText.Set(next)
+						}).Action(actCB).Element(),
+					widgets.Checkbox(cbLabeled.Get(cx)).ID("cb-lbl").ScopeID("cbl").Text("Labeled CB").
+						OnToggle(func(_ *core.Cx, next bool) {
+							events = append(events, "cbl")
+							cbLabeled.Set(next)
+						}).Action(actCB).Element(),
+					widgets.Switch(swNoText.Get(cx)).ID("sw-notext").ScopeID("swnt").Label("Textless SW").
+						OnToggle(func(_ *core.Cx, next bool) {
+							events = append(events, "swnt")
+							swNoText.Set(next)
+						}).Action(actSW).Element(),
+					widgets.Switch(swLabeled.Get(cx)).ID("sw-lbl").ScopeID("swl").Text("Labeled SW").
+						OnToggle(func(_ *core.Cx, next bool) {
+							events = append(events, "swl")
+							swLabeled.Set(next)
+						}).Action(actSW).Element(),
+				)
+			})),
+		)
+		defer h.Close()
+
+		th := core.LightTheme()
+		pressCheckActiveAndRelease := func(name, indicatorPath string, wantActiveBg core.Color) {
+			t.Helper()
+			indInfo, err := dev.InspectPath(h, indicatorPath)
+			if err != nil {
+				t.Fatalf("%s InspectPath(%s): %v", name, indicatorPath, err)
+			}
+			pt := indInfo.Bounds.Center()
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+				Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+				Position: pt,
+			})
+			h.Frame()
+			activeInfo, err := dev.InspectPath(h, indicatorPath)
+			if err != nil {
+				t.Fatalf("%s InspectPath(%s) during PointerDown: %v", name, indicatorPath, err)
+			}
+			want := wantActiveBg.Resolve(th)
+			if activeInfo.Style.Background != want {
+				t.Fatalf("%s indicator :active bg = %+v, want %+v", name, activeInfo.Style.Background, want)
+			}
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+				Button:   core.PointerButtonPrimary,
+				Position: pt,
+			})
+			h.Frame()
+		}
+
+		// 1. Textless Checkbox: clicking box center directly inherits :active and toggles off->on->off.
+		events = nil
+		pressCheckActiveAndRelease("cb-notext-off", "cbnt/~div[0]", core.ColorSurfaceActive)
+		if !cbNoText.Peek() || !slices.Equal(events, []string{"cbnt", "act:cb"}) {
+			t.Fatalf("textless Checkbox off->on click failed: checked=%v events=%v", cbNoText.Peek(), events)
+		}
+		events = nil
+		pressCheckActiveAndRelease("cb-notext-on", "cbnt/~div[0]", core.ColorAccentActive)
+		if cbNoText.Peek() || !slices.Equal(events, []string{"cbnt", "act:cb"}) {
+			t.Fatalf("textless Checkbox on->off click failed: checked=%v events=%v", cbNoText.Peek(), events)
+		}
+
+		// 2. Labeled Checkbox: clicking indicator box center AND clicking label text center both toggle.
+		events = nil
+		cblBox, err := dev.InspectPath(h, "cbl/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(cbl/~div[0]): %v", err)
+		}
+		h.ClickAt(cblBox.Bounds.Center())
+		if !cbLabeled.Peek() || !slices.Equal(events, []string{"cbl", "act:cb"}) {
+			t.Fatalf("labeled Checkbox box click failed: checked=%v events=%v", cbLabeled.Peek(), events)
+		}
+		events = nil
+		cblText, err := dev.InspectPath(h, "cbl/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(cbl/~text[0]): %v", err)
+		}
+		h.ClickAt(cblText.Bounds.Center())
+		if cbLabeled.Peek() || !slices.Equal(events, []string{"cbl", "act:cb"}) {
+			t.Fatalf("labeled Checkbox label click failed: checked=%v events=%v", cbLabeled.Peek(), events)
+		}
+
+		// 3. Textless Switch: clicking track center directly inherits :active and toggles off->on->off.
+		events = nil
+		pressCheckActiveAndRelease("sw-notext-off", "swnt/~div[0]", core.ColorTextMuted)
+		if !swNoText.Peek() || !slices.Equal(events, []string{"swnt", "act:sw"}) {
+			t.Fatalf("textless Switch off->on click failed: checked=%v events=%v", swNoText.Peek(), events)
+		}
+		events = nil
+		pressCheckActiveAndRelease("sw-notext-on", "swnt/~div[0]", core.ColorAccentActive)
+		if swNoText.Peek() || !slices.Equal(events, []string{"swnt", "act:sw"}) {
+			t.Fatalf("textless Switch on->off click failed: checked=%v events=%v", swNoText.Peek(), events)
+		}
+
+		// 4. Labeled Switch: clicking track center AND clicking label text center both toggle.
+		events = nil
+		swlTrack, err := dev.InspectPath(h, "swl/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(swl/~div[0]): %v", err)
+		}
+		h.ClickAt(swlTrack.Bounds.Center())
+		if !swLabeled.Peek() || !slices.Equal(events, []string{"swl", "act:sw"}) {
+			t.Fatalf("labeled Switch track click failed: checked=%v events=%v", swLabeled.Peek(), events)
+		}
+		events = nil
+		swlText, err := dev.InspectPath(h, "swl/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(swl/~text[0]): %v", err)
+		}
+		h.ClickAt(swlText.Bounds.Center())
+		if swLabeled.Peek() || !slices.Equal(events, []string{"swl", "act:sw"}) {
+			t.Fatalf("labeled Switch label click failed: checked=%v events=%v", swLabeled.Peek(), events)
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

@@ -213,7 +213,7 @@ func buildSwitchTrack(m controlMetrics, p *switchProps) core.Element {
 				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorTextMuted) })
 		}
 	}
-	return core.Div(knob).InheritInteractionState(true).Style(sb.Build())
+	return core.IgnorePointer(core.Div(knob).InheritInteractionState(true).Style(sb.Build()))
 }
 
 // Element freezes the Switch builder into an immutable core.Element.

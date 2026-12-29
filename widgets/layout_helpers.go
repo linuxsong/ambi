@@ -18,7 +18,7 @@ func Spacer() core.Element {
 // without a HeadingLevel (ADR-060).
 func SectionHeader(title string) core.Element {
 	return core.Func(func(cx *core.Cx) core.Element {
-		m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
+		m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), 1)
 		st := core.NewStyle().TextColor(core.ColorTextMuted).Bold().FontSize(m.fontSize).Build()
 		sem := core.NewSemantics().Role(core.RoleHeading).Label(title).Build()
 		return core.WithSemantics(sem, core.Text(title).Style(st))

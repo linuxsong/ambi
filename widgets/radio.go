@@ -57,7 +57,7 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 	if !core.IsComparable(p.selected) {
 		return core.Fail(ErrRadioUncomparableValue)
 	}
-	m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
+	m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), 1)
 
 	d := core.Div(p.children...).Disabled(p.disabled)
 	if p.action != nil && p.action.Name() != "" {
@@ -459,8 +459,7 @@ func buildRadioCircle(cx *core.Cx, m controlMetrics, checked, readOnly, invalid 
 	}
 	if !readOnly {
 		if checked {
-			sb.HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorAccentHover) }).
-				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentActive).BorderColor(core.ColorAccentActive) })
+			sb.HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorAccentHover).BorderColor(core.ColorAccentHover) })
 		} else {
 			sb.HoverFunc(func(s *core.StyleBuilder) { s.BorderColor(core.ColorAccent) }).
 				ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceActive) })
@@ -485,7 +484,7 @@ func buildRadioCircle(cx *core.Cx, m controlMetrics, checked, readOnly, invalid 
 	if invalid {
 		circle.Style(core.NewStyle().BorderColor(core.ColorDanger).Build())
 	}
-	return circle
+	return core.IgnorePointer(circle)
 }
 
 func radioCheckedNoop(*core.Cx) {}

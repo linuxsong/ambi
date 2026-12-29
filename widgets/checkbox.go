@@ -272,7 +272,7 @@ func buildCheckboxBox(cx *core.Cx, th *core.Theme, m controlMetrics, p *checkbox
 	if p.invalid {
 		box.Style(core.NewStyle().BorderColor(core.ColorDanger).Build())
 	}
-	return box
+	return core.IgnorePointer(box)
 }
 
 // Element freezes the Checkbox builder into an immutable core.Element.

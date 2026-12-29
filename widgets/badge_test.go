@@ -66,8 +66,9 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 				widgets.BadgeText("").ID("txt-empty").Element(),
 				widgets.BadgeText("Hidden").ID("txt-suppressed").Label("").Element(),
 				core.Row(
-					widgets.BadgeCount(99).ID("pad-cnt").Element(),
-					widgets.BadgeText("99").ID("pad-txt").Element(),
+					widgets.BadgeCount(9999).Max(9999).ID("pad-cnt").ScopeID("pc").Element(),
+					widgets.BadgeText("9999").ID("pad-txt").ScopeID("pt").Element(),
+					widgets.BadgeText("").ID("pad-empty").Element(),
 				),
 			),
 			dev.WithSize(240, 360),
@@ -148,18 +149,43 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			}
 		}
 
-		// Verify BadgeText uses PaddingX(6) vs BadgeCount PaddingX(5) (ADR-074 §4.5: +2 px total width for identical text).
-		padCnt, err := dev.Inspect(h, "pad-cnt")
+		// Verify exact PaddingX: BadgeCount=5px, BadgeText=6px, empty BadgeText=0px (ADR-074 §4.5).
+		padCnt, err := dev.InspectPath(h, "pc/pad-cnt")
 		if err != nil {
-			t.Fatalf("Inspect(pad-cnt): %v", err)
+			t.Fatalf("InspectPath(pc/pad-cnt): %v", err)
 		}
-		padTxt, err := dev.Inspect(h, "pad-txt")
+		padCntText, err := dev.InspectPath(h, "pc/~text[0]")
 		if err != nil {
-			t.Fatalf("Inspect(pad-txt): %v", err)
+			t.Fatalf("InspectPath(pc/~text[0]): %v", err)
+		}
+		padTxt, err := dev.InspectPath(h, "pt/pad-txt")
+		if err != nil {
+			t.Fatalf("InspectPath(pt/pad-txt): %v", err)
+		}
+		padTxtText, err := dev.InspectPath(h, "pt/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(pt/~text[0]): %v", err)
+		}
+		padEmpty, err := dev.Inspect(h, "pad-empty")
+		if err != nil {
+			t.Fatalf("Inspect(pad-empty): %v", err)
+		}
+		if padCntLeft := padCntText.Bounds.X - padCnt.Bounds.X; math.Abs(float64(padCntLeft-5)) > 0.5 ||
+			math.Abs(float64((padCnt.Bounds.Width-padCntText.Bounds.Width)-10)) > 0.5 {
+			t.Fatalf("BadgeCount PaddingX mismatch: box=%+v text=%+v (want 5px per side / 10px total)",
+				padCnt.Bounds, padCntText.Bounds)
+		}
+		if padTxtLeft := padTxtText.Bounds.X - padTxt.Bounds.X; math.Abs(float64(padTxtLeft-6)) > 0.5 ||
+			math.Abs(float64((padTxt.Bounds.Width-padTxtText.Bounds.Width)-12)) > 0.5 {
+			t.Fatalf("BadgeText PaddingX mismatch: box=%+v text=%+v (want 6px per side / 12px total)",
+				padTxt.Bounds, padTxtText.Bounds)
 		}
 		if padTxt.Bounds.Width != padCnt.Bounds.Width+2 {
 			t.Fatalf("BadgeText PaddingX(6) vs BadgeCount PaddingX(5) width mismatch: text=%v count=%v (want diff +2)",
 				padTxt.Bounds.Width, padCnt.Bounds.Width)
+		}
+		if padEmpty.Bounds.Width != 18 || padEmpty.Bounds.Height != 18 {
+			t.Fatalf("empty BadgeText bounds = %+v, want 18x18 (PaddingX=0, MinWidth/MinHeight=18)", padEmpty.Bounds)
 		}
 
 		// Anonymous BadgeText("New") splices to a single RoleText("New").
@@ -255,6 +281,9 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 		if wrapInfo.Bounds.Width != 40 || wrapInfo.Bounds.Height != 40 {
 			t.Fatalf("Badged wrapper bounds = %+v, want 40x40 (AlignSelf Start)", wrapInfo.Bounds)
 		}
+		if wrapInfo.Style.OverflowX != dev.OverflowVisible || wrapInfo.Style.OverflowY != dev.OverflowVisible {
+			t.Fatalf("Badged wrapper overflow = (%v,%v), want OverflowVisible", wrapInfo.Style.OverflowX, wrapInfo.Style.OverflowY)
+		}
 		if !bdRef.NodeID().Valid() {
 			t.Fatal("bdRef must bind to Badged wrapper root")
 		}
@@ -264,10 +293,17 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			t.Fatal("unnamed attached badge must be hidden from SemanticTree (D4475 #3)")
 		}
 
-		// Clicking directly on the attached badge passes through IgnorePointer to target OnClick.
+		// Verify exact -4px outset geometry and unclipped VisibleRect == Bounds on Badged TopEnd.
 		badgeInfo, err := dev.InspectPath(h, "bd/attached-badge")
 		if err != nil {
 			t.Fatalf("InspectPath(bd/attached-badge): %v", err)
+		}
+		if badgeInfo.Bounds.Y != wrapInfo.Bounds.Y-4 ||
+			badgeInfo.Bounds.X+badgeInfo.Bounds.Width != wrapInfo.Bounds.X+wrapInfo.Bounds.Width+4 {
+			t.Fatalf("BadgeTopEnd -4px outset mismatch: badge=%+v wrap=%+v", badgeInfo.Bounds, wrapInfo.Bounds)
+		}
+		if badgeInfo.VisibleRect != badgeInfo.Bounds {
+			t.Fatalf("attached badge clipped: visible=%+v bounds=%+v", badgeInfo.VisibleRect, badgeInfo.Bounds)
 		}
 		// Pick a point inside both badge and target overlap region (top-end corner of target).
 		overlapPt := core.Point{
@@ -283,27 +319,27 @@ func TestBadgeVariantsSemanticsAndBadgedPassThrough(t *testing.T) {
 			t.Fatalf("click on attached badge did not pass through to target: clicks=%d, want 1", clicks)
 		}
 
-		// Check all 4 logical corners in LTR + Offset + RTL mirroring.
+		// Check all 4 logical corners in LTR (-4px outset) + Offset + RTL mirroring.
 		topEndLTR := badgeInfo.Bounds
 		placement.Set(widgets.BadgeTopStart)
 		h.Frame()
 		topStartLTR, _ := dev.InspectPath(h, "bd/attached-badge")
-		if topStartLTR.Bounds.X >= topEndLTR.X || topStartLTR.Bounds.Y != topEndLTR.Y {
-			t.Fatalf("BadgeTopStart LTR mismatch: start=%+v end=%+v", topStartLTR.Bounds, topEndLTR)
+		if topStartLTR.Bounds.X != wrapInfo.Bounds.X-4 || topStartLTR.Bounds.Y != wrapInfo.Bounds.Y-4 {
+			t.Fatalf("BadgeTopStart LTR -4px outset mismatch: start=%+v wrap=%+v", topStartLTR.Bounds, wrapInfo.Bounds)
 		}
 
 		placement.Set(widgets.BadgeBottomEnd)
 		h.Frame()
 		botEndLTR, _ := dev.InspectPath(h, "bd/attached-badge")
-		if botEndLTR.Bounds.Y <= topEndLTR.Y || botEndLTR.Bounds.X != topEndLTR.X {
-			t.Fatalf("BadgeBottomEnd LTR mismatch: bot=%+v top=%+v", botEndLTR.Bounds, topEndLTR)
+		if botEndLTR.Bounds.Y+botEndLTR.Bounds.Height != wrapInfo.Bounds.Y+wrapInfo.Bounds.Height+4 || botEndLTR.Bounds.X != topEndLTR.X {
+			t.Fatalf("BadgeBottomEnd LTR -4px outset mismatch: bot=%+v wrap=%+v", botEndLTR.Bounds, wrapInfo.Bounds)
 		}
 
 		placement.Set(widgets.BadgeBottomStart)
 		h.Frame()
 		botStartLTR, _ := dev.InspectPath(h, "bd/attached-badge")
-		if botStartLTR.Bounds.Y <= topStartLTR.Bounds.Y || botStartLTR.Bounds.X != topStartLTR.Bounds.X {
-			t.Fatalf("BadgeBottomStart LTR mismatch: botStart=%+v topStart=%+v", botStartLTR.Bounds, topStartLTR.Bounds)
+		if botStartLTR.Bounds.X != wrapInfo.Bounds.X-4 || botStartLTR.Bounds.Y+botStartLTR.Bounds.Height != wrapInfo.Bounds.Y+wrapInfo.Bounds.Height+4 {
+			t.Fatalf("BadgeBottomStart LTR -4px outset mismatch: botStart=%+v wrap=%+v", botStartLTR.Bounds, wrapInfo.Bounds)
 		}
 
 		// Offset shifts badge deterministically, and non-finite Offset(NaN, +Inf) normalizes to (0, 0).

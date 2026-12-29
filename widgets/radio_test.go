@@ -615,4 +615,137 @@ func TestRadioGroupFreshClosureValueSafetyRovingAndActions(t *testing.T) {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
+
+	t.Run("indicator_click_textless_active_inheritance_and_checked_bubble_isolation", func(t *testing.T) {
+		t.Parallel()
+		actSel := core.NewActionOf[string]("radio.ind", core.Mutate)
+		selected := core.NewState("b")
+		var events []string
+		parentClicks := 0
+		spaceBubbled := 0
+		enterBubbled := 0
+
+		app := core.NewApp()
+		app.On(actSel.Handle(func(_ *core.Cx, v string) error {
+			events = append(events, "act:"+v)
+			return nil
+		}))
+
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(280, 240),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					widgets.RadioGroup(selected.Get(cx),
+						widgets.Radio("a").ID("rad-nt-a").ScopeID("rnta").Label("Textless A").Element(),
+						widgets.Radio("b").ID("rad-nt-b").ScopeID("rntb").Label("Textless B").Element(),
+						widgets.Radio("c").ID("rad-lbl-c").ScopeID("rlc").Text("Labeled C").Element(),
+					).OnSelect(func(_ *core.Cx, v string) {
+						events = append(events, "sel:"+v)
+						selected.Set(v)
+					}).Action(actSel).Element(),
+				).OnClick(func(*core.Cx) {
+					parentClicks++
+				}).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					switch ev.Key {
+					case core.KeySpace:
+						spaceBubbled++
+					case core.KeyEnter:
+						enterBubbled++
+						return true
+					}
+					return false
+				})
+			})),
+		)
+		defer h.Close()
+
+		th := core.LightTheme()
+
+		// 1. Clicking already-selected textless Radio circle inside clickable parent Div:
+		//    must NOT bubble click to parent, must NOT fire OnSelect/Action, and semantic toggle/activate are rejected.
+		selCircle, err := dev.InspectPath(h, "rntb/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rntb/~div[0]): %v", err)
+		}
+		h.ClickAt(selCircle.Bounds.Center())
+		if parentClicks != 0 || len(events) != 0 {
+			t.Fatalf("clicking checked Radio inside clickable parent leaked: parentClicks=%d events=%v", parentClicks, events)
+		}
+		for _, op := range []string{"toggle", "activate"} {
+			if h.PerformAction("rntb/rad-nt-b", op, "") {
+				t.Fatalf("checked Radio accepted semantic %q", op)
+			}
+		}
+
+		// Focused already-selected Radio: Space is consumed without bubbling, while Enter bubbles to enclosing Form/Div.
+		selRoot, err := dev.InspectPath(h, "rntb/rad-nt-b")
+		if err != nil {
+			t.Fatalf("InspectPath(rntb/rad-nt-b): %v", err)
+		}
+		h.Focus(selRoot.NodeID)
+		h.Frame()
+		h.Press(core.KeySpace)
+		h.Press(core.KeyEnter)
+		if spaceBubbled != 0 || enterBubbled != 1 || len(events) != 0 {
+			t.Fatalf("checked Radio keys: spaceBubbled=%d enterBubbled=%d events=%v, want 0/1/[]",
+				spaceBubbled, enterBubbled, events)
+		}
+
+		// 2. Unselected textless Radio circle: PointerDown inherits :active background and PointerUp selects "a".
+		unselCircle, err := dev.InspectPath(h, "rnta/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rnta/~div[0]): %v", err)
+		}
+		ptA := unselCircle.Bounds.Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: ptA,
+		})
+		h.Frame()
+		activeCircle, err := dev.InspectPath(h, "rnta/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rnta/~div[0]) active: %v", err)
+		}
+		wantActive := core.ColorSurfaceActive.Resolve(th)
+		if activeCircle.Style.Background != wantActive {
+			t.Fatalf("unselected Radio circle :active bg = %+v, want %+v", activeCircle.Style.Background, wantActive)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Button:   core.PointerButtonPrimary,
+			Position: ptA,
+		})
+		h.Frame()
+		if selected.Peek() != "a" || !slices.Equal(events, []string{"sel:a", "act:a"}) || parentClicks != 0 {
+			t.Fatalf("textless Radio circle click failed: sel=%q events=%v parentClicks=%d", selected.Peek(), events, parentClicks)
+		}
+
+		// 3. Labeled Radio: clicking circle center selects "c", then clicking "b" and label text of "c" selects "c" again.
+		events = nil
+		cCircle, err := dev.InspectPath(h, "rlc/~div[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rlc/~div[0]): %v", err)
+		}
+		h.ClickAt(cCircle.Bounds.Center())
+		if selected.Peek() != "c" || !slices.Equal(events, []string{"sel:c", "act:c"}) {
+			t.Fatalf("labeled Radio circle click failed: sel=%q events=%v", selected.Peek(), events)
+		}
+		h.ClickAt(selCircle.Bounds.Center())
+		events = nil
+		cText, err := dev.InspectPath(h, "rlc/~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(rlc/~text[0]): %v", err)
+		}
+		h.ClickAt(cText.Bounds.Center())
+		if selected.Peek() != "c" || !slices.Equal(events, []string{"sel:c", "act:c"}) {
+			t.Fatalf("labeled Radio label click failed: sel=%q events=%v", selected.Peek(), events)
+		}
+
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

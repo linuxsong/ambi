@@ -1673,6 +1673,187 @@ func TestAnimationTimePublicPrimitive(t *testing.T) {
 	hcPhase.Close()
 }
 
+func TestAnimationTimeHeadlessManualClockContract(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_manual_clock_headless_stationary", func(t *testing.T) {
+		t.Parallel()
+		tick := NewState(0)
+		var cxCalls, paintRCCalls, painterCalls, eventCalls int
+		var badNonZero string
+		recordZero := func(tag string, got time.Time) {
+			if !got.IsZero() && badNonZero == "" {
+				badNonZero = tag + "=" + got.String()
+			}
+		}
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                120,
+			Height:               120,
+			ManualClock:          false,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				_ = tick.Get(cx)
+				got := AnimationTime(cx)
+				recordZero("cx", got)
+				if !IsVerifyReadOnly(cx) {
+					cxCalls++
+				}
+				return Column(
+					Div().Style(NewStyle().Width(60).Height(30).Build()).Paint(PaintBindings{
+						Style: func(fc FrameClock, _ *PaintStyleBuilder) {
+							got := AnimationTime(fc)
+							recordZero("paintReadCtx", got)
+							if !IsVerifyReadOnly(fc) {
+								paintRCCalls++
+							}
+						},
+					}),
+					Canvas(func(p *Painter) {
+						got := AnimationTime(p)
+						recordZero("painter", got)
+						painterCalls++
+						p.FillRect(0, 0, 20, 20, RGB(0x224466))
+					}).Style(NewStyle().Width(60).Height(30).Build()),
+					Div().Style(NewStyle().Width(60).Height(30).Build()).OnClick(func(ecx *Cx) {
+						got := AnimationTime(ecx)
+						recordZero("eventCx", got)
+						eventCalls++
+					}),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		if hc.Animating() {
+			t.Fatal("headless window without ManualClock must report Animating() == false")
+		}
+		if badNonZero != "" {
+			t.Fatalf("AnimationTime returned non-zero in headless without ManualClock: %s", badNonZero)
+		}
+		if cxCalls == 0 || paintRCCalls == 0 || painterCalls == 0 {
+			t.Fatalf("expected all FrameClock sites to run: cx=%d paintRC=%d painter=%d", cxCalls, paintRCCalls, painterCalls)
+		}
+
+		// Trigger event Cx + second frame + incremental Oracle verification.
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 10, Y: 75}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 10, Y: 75}})
+		if eventCalls != 1 || badNonZero != "" || hc.Animating() {
+			t.Fatalf("eventCx in non-ManualClock headless: calls=%d bad=%q animating=%v", eventCalls, badNonZero, hc.Animating())
+		}
+		tick.Set(1)
+		hc.Frame()
+		if hc.Animating() || badNonZero != "" {
+			t.Fatalf("second frame in non-ManualClock headless: animating=%v bad=%q", hc.Animating(), badNonZero)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental in non-ManualClock headless: %v", err)
+		}
+
+		// Direct coverage for verifyReadContext, inactive Painter, and nil framePipeline helper.
+		sampleNow := time.Unix(1700000000, 123456789)
+		if got := AnimationTime(&verifyReadContext{app: hc.app, now: sampleNow, noAnimClock: true}); !got.IsZero() {
+			t.Fatalf("AnimationTime(verifyReadContext{noAnimClock: true}) = %v, want zero", got)
+		}
+		if got := AnimationTime(&verifyReadContext{app: hc.app, now: sampleNow, noAnimClock: false}); !got.Equal(sampleNow) {
+			t.Fatalf("AnimationTime(verifyReadContext{noAnimClock: false}) = %v, want %v", got, sampleNow)
+		}
+		if got := AnimationTime(&Painter{}); !got.IsZero() {
+			t.Fatalf("AnimationTime(inactive Painter) = %v, want zero", got)
+		}
+		var nilPipe *framePipeline
+		if !nilPipe.hasAnimationClock() {
+			t.Fatal("nil framePipeline must default hasAnimationClock() == true")
+		}
+
+		// Phase guard still executes before hasAnimationClock() check on non-ManualClock headless windows.
+		var capturedCx *Cx
+		var dispRes *Resource[int]
+		var disposeChecked bool
+		disposeApp := NewApp()
+		hcDisp := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:         disposeApp,
+			Width:       64,
+			Height:      64,
+			ManualClock: false,
+			Root: Mount(func(ic *InitContext) *mountHookComp {
+				dispRes = NewResource(
+					ic,
+					func(ReadContext) (int, bool) { return 0, false },
+					func(ResourceContext, int) (int, error) { return 0, nil },
+					WithDispose(func(int) {
+						disposeChecked = true
+						assertLifecycleOpPhase(t, "AnimationTime", phaseDisposing.String(), func() {
+							_ = AnimationTime(capturedCx)
+						})
+					}),
+				)
+				return &mountHookComp{}
+			}),
+		})
+		hcDisp.win.Run(func(cx *Cx) { capturedCx = cx })
+		dispRes.Mutate(1)
+		disposeApp.closeApp()
+		hcDisp.Close()
+		if !disposeChecked {
+			t.Fatal("non-ManualClock disposing phase guard did not execute")
+		}
+	})
+
+	t.Run("manual_clock_headless_animates_all_clocks", func(t *testing.T) {
+		t.Parallel()
+		var cxTime, paintRCTime, painterTime time.Time
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                120,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				tCx := AnimationTime(cx)
+				if !IsVerifyReadOnly(cx) {
+					cxTime = tCx
+				}
+				return Column(
+					Div().Style(NewStyle().Width(60).Height(30).Build()).Paint(PaintBindings{
+						Style: func(fc FrameClock, _ *PaintStyleBuilder) {
+							tRC := AnimationTime(fc)
+							if !IsVerifyReadOnly(fc) {
+								paintRCTime = tRC
+							}
+						},
+					}),
+					Canvas(func(p *Painter) {
+						painterTime = AnimationTime(p)
+						p.FillRect(0, 0, 20, 20, RGB(0x226644))
+					}).Style(NewStyle().Width(60).Height(30).Build()),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		if !hc.Animating() {
+			t.Fatal("ManualClock headless window calling AnimationTime must report Animating() == true")
+		}
+		if cxTime.IsZero() || !cxTime.Equal(paintRCTime) || !cxTime.Equal(painterTime) {
+			t.Fatalf("initial ManualClock AnimationTime mismatch: cx=%v paintRC=%v painter=%v", cxTime, paintRCTime, painterTime)
+		}
+		t0 := cxTime
+		hc.Advance(25 * time.Millisecond)
+		hc.Frame()
+		if !hc.Animating() {
+			t.Fatal("ManualClock headless window must stay Animating() == true after Advance")
+		}
+		if !cxTime.After(t0) || !cxTime.Equal(paintRCTime) || !cxTime.Equal(painterTime) {
+			t.Fatalf("advanced ManualClock AnimationTime mismatch: t0=%v cx=%v paintRC=%v painter=%v", t0, cxTime, paintRCTime, painterTime)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental with ManualClock AnimationTime: %v", err)
+		}
+	})
+}
+
 func TestAnimationTimeCxZeroAllocs(t *testing.T) {
 	hc := newTestHeadless(t, corebridge.HeadlessConfig{
 		Width:       64,

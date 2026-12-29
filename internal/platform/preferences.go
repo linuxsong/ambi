@@ -70,8 +70,10 @@ type SystemHighContrastPaletteSource interface {
 
 // TextScaleBaselineSource may be implemented by Platform backends whose startup
 // display scale already baked in the desktop font magnification (such as X11 GNOME
-// Xft.dpi). The UI runtime divides layout scaling by StartupTextScaleFactor so
-// text scales once while Cx.TextScale preserves the raw OS factor.
+// Xft.dpi). The UI runtime divides effective text scale by StartupTextScaleFactor
+// so text layout, controls, Cx.TextScale, and PreferenceSources().TextScale all
+// share the same relative logical-coordinate factor E/B, while
+// App.SystemPreferences().TextScale preserves the raw OS reading (D4675).
 type TextScaleBaselineSource interface {
 	StartupTextScaleFactor() float32
 }

@@ -649,6 +649,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 			motionModeVal:  p.effectiveMotionMode(),
 			motionEpochVal: p.effectiveMotionEpoch(),
 			verifyArena:    p.verifyOnly,
+			noAnimClock:    !p.hasAnimationClock(),
 		}
 		defer func() {
 			p.paintRC.theme = nil
@@ -712,6 +713,7 @@ func (p *framePipeline) evalNodePaintBindings(n *RenderNode, dyn *dynamicStyleCo
 		motionModeVal:  p.effectiveMotionMode(),
 		motionEpochVal: p.effectiveMotionEpoch(),
 		verifyArena:    p.verifyOnly,
+		noAnimClock:    !p.hasAnimationClock(),
 	}
 	evalPaintBindings(&p.paintRC, th, *b, dst)
 	dyn.paintSub.commitRecord()

@@ -816,7 +816,7 @@ func collectSemIDEntries(
 			isExplicit: true,
 		})
 	}
-	if nodeSemExcludeDescendants(n) {
+	if nodeSemPrunesDescendants(n) {
 		return
 	}
 	for _, ch := range n.children {
@@ -967,6 +967,7 @@ type treeStore struct {
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool
+	verifyNoAnimClock        bool
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode
 	verifyMotionEpoch        motionEpochState

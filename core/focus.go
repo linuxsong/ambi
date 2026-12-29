@@ -1191,7 +1191,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	if hasActiveComp {
 		compText := w.ime.comp.text
 		w.discardCompositionInFrame(tree)
-		if !sameNodeSwap && w.commitsCompositionOnBlur() && canAcceptIMEForCommit(tree, oldTarget, old.state) && w.pipeline != nil {
+		if !sameNodeSwap && w.commitsCompositionOnBlur() && canAcceptIMEForCommit(oldTarget, old.state) && w.pipeline != nil {
 			cb := old.onEditEnd
 			oldEdited := old.editedSinceFocus
 			oldState := old.state

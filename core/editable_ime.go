@@ -291,7 +291,7 @@ func canAcceptIME(t *treeStore, n *RenderNode) bool {
 	return canPublishTextInput(t, n) && !editableIsSecure(n)
 }
 
-func canAcceptIMEForCommit(t *treeStore, n *RenderNode, expectedState *TextFieldState) bool {
+func canAcceptIMEForCommit(n *RenderNode, expectedState *TextFieldState) bool {
 	if n == nil || n.flags&flagDead != 0 || n.kind != kindEditableText || editablePrivacyBlocked(n) || editableIsSecure(n) {
 		return false
 	}
@@ -546,15 +546,27 @@ func (w *Window) canWriteIMEQueryCache() bool {
 		w.input.flush.phase == flushIdle
 }
 
+func (w *Window) liveTreeForIME() *treeStore {
+	if w == nil || w.closed || w.pipeline == nil {
+		return nil
+	}
+	return w.pipeline.tree
+}
+
+func (w *Window) canDispatchNonComposingIME(t *treeStore) bool {
+	return t != nil && !w.input.dispatchRevoked() && !w.ime.comp.active
+}
+
 func (w *Window) isStateFocusedEditable(s *TextFieldState) bool {
-	if w == nil || w.closed || s == nil || w.pipeline == nil || w.pipeline.tree == nil {
+	t := w.liveTreeForIME()
+	if t == nil || s == nil {
 		return false
 	}
 	if w.focus.activeEdit.state == s {
 		return true
 	}
 	if w.focus.nodeID.Valid() {
-		fn := w.pipeline.tree.arena.resolve(w.focus.nodeID)
+		fn := t.arena.resolve(w.focus.nodeID)
 		if fn != nil && fn.flags&flagDead == 0 && fn.kind == kindEditableText && fn.cold != nil && fn.cold.editable != nil && fn.cold.editable.state == s {
 			return true
 		}
@@ -862,7 +874,7 @@ func (w *Window) dispatchPreeditEvent(preeditText string, selStart, selEnd int, 
 func (w *Window) dispatchReplaceTextEvent(start, end int, replacement string) {
 	r := &w.input
 	t := r.tree()
-	if t == nil || r.dispatchRevoked() || w.ime.comp.active {
+	if !w.canDispatchNonComposingIME(t) {
 		return
 	}
 	r.clearEditableClickRecord()
@@ -888,7 +900,7 @@ func (w *Window) dispatchReplaceTextEvent(start, end int, replacement string) {
 func (w *Window) dispatchSelectTextEvent(start, end int) {
 	r := &w.input
 	t := r.tree()
-	if t == nil || r.dispatchRevoked() || w.ime.comp.active {
+	if !w.canDispatchNonComposingIME(t) {
 		return
 	}
 	r.clearEditableClickRecord()
@@ -955,7 +967,7 @@ func (w *Window) commitIMECompositionDirect(
 
 	textChanged := false
 	n := tree.arena.resolve(targetID)
-	if canAcceptIMEForCommit(tree, n, expectedState) && compText != "" {
+	if canAcceptIMEForCommit(n, expectedState) && compText != "" {
 		ec := n.cold.editable
 		oldSel := expectedState.sel
 		multi := ec.spec.LineLimits.isMulti()
@@ -1060,26 +1072,49 @@ func (w *Window) setDesiredActive(active bool) {
 }
 
 func (w *Window) convergeLifecycleState() {
-	w.ime.lifeDepth++
-	defer func() {
-		w.ime.lifeDepth--
+	needFlushPost := false
+	needSyncInactive := false
+	func() {
+		w.ime.lifeDepth++
+		defer func() {
+			w.ime.lifeDepth--
+		}()
+		for range maxIMELifecycleConvergeItr {
+			if w.closed {
+				return
+			}
+			switch {
+			case !w.hidden && w.ime.desiredHidden:
+				if flushed, synced := w.applyHideTransition(); flushed {
+					needFlushPost = true
+					needSyncInactive = synced
+				} else if synced {
+					needSyncInactive = true
+				}
+			case w.hidden && !w.ime.desiredHidden:
+				w.applyShowTransition()
+				needSyncInactive = false
+			case w.active && !w.ime.desiredActive:
+				if w.applyDeactivateTransition() {
+					needFlushPost = true
+					needSyncInactive = true
+				}
+			case !w.active && w.ime.desiredActive:
+				w.applyActivateTransition()
+				needSyncInactive = false
+			default:
+				return
+			}
+		}
 	}()
-	for range maxIMELifecycleConvergeItr {
-		if w.closed {
-			return
-		}
-		switch {
-		case !w.hidden && w.ime.desiredHidden:
-			w.applyHideTransition()
-		case w.hidden && !w.ime.desiredHidden:
-			w.applyShowTransition()
-		case w.active && !w.ime.desiredActive:
-			w.applyDeactivateTransition()
-		case !w.active && w.ime.desiredActive:
-			w.applyActivateTransition()
-		default:
-			return
-		}
+	if w.closed {
+		return
+	}
+	if needFlushPost {
+		w.flushPostAndPendingAtSafeExit()
+	}
+	if needSyncInactive && !w.isVisibleActive() {
+		w.syncIMEOnInactiveExit()
 	}
 }
 
@@ -1170,7 +1205,7 @@ func (w *Window) syncIMEAfterCommit() {
 		return
 	}
 	t := w.pipeline.tree
-	next, nextTI, fn := w.computeDesiredTextInput(t)
+	next, nextTI := w.computeDesiredTextInput(t)
 
 	// Same node whose AX/FieldID changed: atomically clear core composition and
 	// recompute TextInput so platform and core cannot diverge (exec_final #10).
@@ -1178,10 +1213,9 @@ func (w *Window) syncIMEAfterCommit() {
 		if w.ime.comp.active && w.ime.comp.nodeID == next.nodeID {
 			w.discardCompositionInFrame(t)
 			w.wakeIfNeedsNextFrame()
-			next, nextTI, fn = w.computeDesiredTextInput(t)
+			next, nextTI = w.computeDesiredTextInput(t)
 		}
 	}
-	_ = fn
 
 	if next == s.lastSynced && !s.platformResetPending {
 		s.syncDirty = false
@@ -1241,17 +1275,17 @@ func (w *Window) clearPlatformTextInput() {
 	sink.SetTextInput(nil)
 }
 
-func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platform.TextInput, *RenderNode) {
+func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platform.TextInput) {
 	if !w.focus.nodeID.Valid() || w.hasPendingFocusLeaving(w.focus.nodeID) {
-		return imeTextInputSync{}, platform.TextInput{}, nil
+		return imeTextInputSync{}, platform.TextInput{}
 	}
 	fn := t.arena.resolve(w.focus.nodeID)
 	if !canPublishTextInput(t, fn) {
-		return imeTextInputSync{}, platform.TextInput{}, nil
+		return imeTextInputSync{}, platform.TextInput{}
 	}
 	winBounds, ok := nodeWindowBounds(t, fn)
 	if !ok {
-		return imeTextInputSync{}, platform.TextInput{}, nil
+		return imeTextInputSync{}, platform.TextInput{}
 	}
 	_, localContentRect, _ := editablePaddingAndContentRect(fn)
 	dx := winBounds.X - fn.bounds.X
@@ -1294,7 +1328,7 @@ func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platfo
 			Selecting:  selecting,
 			AppChanges: w.ime.appChangeSeq,
 		}
-		return sync, ti, fn
+		return sync, ti
 	}
 
 	rng := state.sel.Range()
@@ -1337,7 +1371,7 @@ func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platfo
 		Selecting:  selecting,
 		AppChanges: w.ime.appChangeSeq,
 	}
-	return sync, ti, fn
+	return sync, ti
 }
 
 func (w *Window) computeTextInputCaret(t *treeStore, fn *RenderNode, fieldRect Rect) (x, y, h float32) {
@@ -1363,13 +1397,13 @@ func (w *Window) imeTextInputFocused(id string) bool {
 }
 
 func (w *Window) liveIMEQueryNode() (*treeStore, *RenderNode) {
-	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
+	t := w.liveTreeForIME()
+	if t == nil {
 		return nil, nil
 	}
 	if !w.focus.nodeID.Valid() || w.hasPendingFocusLeaving(w.focus.nodeID) {
 		return nil, nil
 	}
-	t := w.pipeline.tree
 	fn := t.arena.resolve(w.focus.nodeID)
 	if !canPublishTextInput(t, fn) {
 		return nil, nil

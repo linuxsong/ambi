@@ -845,3 +845,94 @@ func TestEvalHostRelationsMultiTextAndOverflowSlowPaths(t *testing.T) {
 		t.Fatalf("dup axID skip wrong: %+v", dupIDOut)
 	}
 }
+
+func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
+	st := NewTextFieldState("hello world")
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: EditableText(EditableTextSpec{
+			State:      st,
+			LineLimits: SingleLine(),
+		}).ID("alloc_ed").Style(NewStyle().Width(240).Height(32).Build()),
+		Width:                320,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	nid, err := hc.win.pipeline.tree.lookupByID("alloc_ed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hc.Focus(uint64(nid))
+	hc.SettleSync()
+
+	hc.win.sendPreeditWithClauses("nihao", 0, 2, []imeClause{
+		{start: 0, end: 2, style: imeClauseSelected},
+		{start: 2, end: 5, style: imeClauseRaw},
+	})
+	// Warm both scene buffers and caches.
+	hc.Frame()
+	hc.Frame()
+
+	node := hc.win.pipeline.tree.arena.resolve(nid)
+	hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+	hc.Frame()
+	hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+	hc.Frame()
+
+	// 1. Steady-state syncIMEAfterCommit allocates 0 times.
+	if allocs := testing.AllocsPerRun(100, func() {
+		hc.win.syncIMEAfterCommit()
+	}); allocs != 0 {
+		t.Fatalf("steady syncIMEAfterCommit allocated %v allocs/op, want 0", allocs)
+	}
+
+	// 2. Steady-state single-line composing paint-only frame allocates 0 times.
+	if allocs := testing.AllocsPerRun(50, func() {
+		hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+		hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 320, 120, 1)
+	}); allocs != 0 {
+		t.Fatalf("steady composing repaint allocated %v allocs/op, want 0", allocs)
+	}
+
+	// 3. Steady-state multi-line composing repaint allocates 0 times.
+	stML := NewTextFieldState("line one\nline two\nline three")
+	hcML := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: EditableText(EditableTextSpec{
+			State:      stML,
+			LineLimits: MultiLine(3, 5),
+		}).ID("alloc_ml").Style(NewStyle().Width(240).Height(120).Build()),
+		Width:                320,
+		Height:               180,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hcML.Close()
+	nidML, err := hcML.win.pipeline.tree.lookupByID("alloc_ml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hcML.Focus(uint64(nidML))
+	hcML.SettleSync()
+	hcML.win.sendPreeditWithClauses("composing", 0, 4, []imeClause{
+		{start: 0, end: 4, style: imeClauseSelected},
+		{start: 4, end: 9, style: imeClauseConverted},
+	})
+	hcML.Frame()
+	nodeML := hcML.win.pipeline.tree.arena.resolve(nidML)
+	hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+	hcML.Frame()
+	hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+	hcML.Frame()
+	if allocs := testing.AllocsPerRun(50, func() {
+		hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+		hcML.win.pipeline.runSyncFrame(hcML.win.pipeline.rootEl, 320, 180, 1)
+	}); allocs != 0 {
+		t.Fatalf("steady multi-line composing repaint allocated %v allocs/op, want 0", allocs)
+	}
+}

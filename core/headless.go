@@ -104,9 +104,9 @@ func (w *Window) hide() {
 	w.setDesiredVisibility(true)
 }
 
-func (w *Window) applyHideTransition() {
+func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
 	if !w.settleIMEForExit(func() bool { return w.ime.desiredHidden }) {
-		return
+		return false, false
 	}
 	wasVisibleActive := w.active
 	w.hidden = true
@@ -119,20 +119,14 @@ func (w *Window) applyHideTransition() {
 		if wasVisibleActive {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
-		if w.ime.desiredHidden {
-			w.syncIMEOnInactiveExit()
-		}
 		w.wakeIfPendingDeferredWork()
-		return
+		return false, true
 	}
 	w.input.retireAll(deliveryNotify)
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
-	w.flushPostAndPendingAtSafeExit()
-	if w.ime.desiredHidden {
-		w.syncIMEOnInactiveExit()
-	}
+	return true, true
 }
 
 func (w *Window) show() {
@@ -143,11 +137,15 @@ func (w *Window) show() {
 	w.setDesiredVisibility(false)
 }
 
+func (w *Window) hasEditableNodes() bool {
+	return w != nil && w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0
+}
+
 func (w *Window) applyShowTransition() {
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
 	w.resumeScrollbars()
-	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+	if w.hasEditableNodes() {
 		w.markIMESyncDirty()
 	}
 	w.wakeIfNeedsNextFrame()
@@ -187,9 +185,9 @@ func (w *Window) setActive(active bool) {
 	w.setDesiredActive(active)
 }
 
-func (w *Window) applyDeactivateTransition() {
+func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
-		return
+		return false
 	}
 	wasVisibleActive := !w.hidden
 	w.active = false
@@ -199,7 +197,7 @@ func (w *Window) applyDeactivateTransition() {
 	if w.focus.activeEdit.state != nil {
 		w.focus.activeEdit.state.breakUndoCoalescing()
 	}
-	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+	if w.hasEditableNodes() {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
@@ -210,15 +208,12 @@ func (w *Window) applyDeactivateTransition() {
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
-	w.flushPostAndPendingAtSafeExit()
-	if !w.ime.desiredActive {
-		w.syncIMEOnInactiveExit()
-	}
+	return true
 }
 
 func (w *Window) applyActivateTransition() {
 	w.active = true
-	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+	if w.hasEditableNodes() {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
@@ -2403,10 +2398,9 @@ func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInput
 		return
 	}
 	if onCommit != nil {
-		hc.win.setIMECaptureHook(&bridgeIMECommitSink{
-			bridgeIMESink: bridgeIMESink{onSet: onSet},
-			onCommit:      onCommit,
-		})
+		sink := &bridgeIMECommitSink{onCommit: onCommit}
+		sink.onSet = onSet
+		hc.win.setIMECaptureHook(sink)
 		return
 	}
 	hc.win.setIMECaptureHook(&bridgeIMESink{onSet: onSet})

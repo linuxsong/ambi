@@ -42,16 +42,16 @@ func resolveEnvProxy(snap envProxySnapshot, reqURL *url.URL, policy HostPolicy) 
 	if rawProxy == "" {
 		return nil, nil
 	}
+	proxyURL, ok := parseProxyURL(rawProxy)
+	if scheme == "http" && ok && snap.cgi {
+		return nil, errCGIHTTPProxy
+	}
 	if shouldBypassProxy(snap.noProxy, reqURL, scheme) {
 		return nil, nil
 	}
 	if policy != HostPolicyAny {
 		return nil, ErrHostBlocked
 	}
-	if scheme == "http" && snap.cgi {
-		return nil, errCGIHTTPProxy
-	}
-	proxyURL, ok := parseProxyURL(rawProxy)
 	if !ok {
 		return nil, nil
 	}

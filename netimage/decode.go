@@ -889,6 +889,7 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 	var adobeTransform byte
 
 	i := 2
+scan:
 	for i < len(data) {
 		marker, next, ok := nextJPEGMarker(data, i)
 		if !ok || marker == 0xd9 {
@@ -908,7 +909,7 @@ func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
 		switch marker {
 		case 0xc0, 0xc1, 0xc2:
 			if hasSOF && seenSOS {
-				break
+				break scan
 			}
 			if hasSOF {
 				return jpegSOFInfo{}, false

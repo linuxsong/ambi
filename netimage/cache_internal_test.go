@@ -1,14 +1,43 @@
 package netimage
 
 import (
+	"bytes"
 	"image"
+	"image/color"
+	"image/jpeg"
+	"io"
 	"math"
 	"net/http"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/core"
 )
+
+type testFakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *testFakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *testFakeClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.t = c.t.Add(d)
+	c.mu.Unlock()
+}
+
+type internalRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f internalRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func TestParseCachePolicyRFC9111(t *testing.T) {
 	reqTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
@@ -234,5 +263,122 @@ func TestCompactBytesAndCacheBudgetExpiry(t *testing.T) {
 	// Mismatched repEpoch removes lazily.
 	if _, _, hit, removed := ec.get(ek2, 3, now); hit || !removed || ec.totalBytes != 0 {
 		t.Fatalf("L1b epoch mismatch get: hit=%v removed=%v total=%d", hit, removed, ec.totalBytes)
+	}
+}
+
+func TestLoaderDeterministicClockExpiryAndAgeBoundary(t *testing.T) {
+	var jpegBuf bytes.Buffer
+	src := image.NewRGBA(image.Rect(0, 0, 4, 2))
+	for y := range 2 {
+		for x := range 4 {
+			src.SetRGBA(x, y, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+		}
+	}
+	if err := jpeg.Encode(&jpegBuf, src, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode err = %v", err)
+	}
+	exifJPEG := injectJPEGEXIFOrientation(jpegBuf.Bytes(), true, 6) // raw 4x2, oriented 2x4
+
+	// 1. L1a + L1b with max-age=60, Age=10, and 2s response delay (hopRespTime - hopReqTime = 2s):
+	// correctedInitialAge = max(0, 10s) + 2s = 12s -> remaining = 48s -> expiresAt = T0 + 50s.
+	clk := &testFakeClock{t: time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)}
+	var hits atomic.Int32
+	l := New(Options{
+		Transport: internalRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			hits.Add(1)
+			clk.Advance(2 * time.Second)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header: http.Header{
+					"Content-Type":  {"image/jpeg"},
+					"Cache-Control": {"max-age=60"},
+					"Age":           {"10"},
+				},
+				Body:          io.NopCloser(bytes.NewReader(exifJPEG)),
+				ContentLength: int64(len(exifJPEG)),
+				Request:       r,
+			}, nil
+		}),
+	})
+	l.now = clk.Now
+	defer l.Close()
+
+	img1, err := l.Load(t.Context(), "https://cdn.example.com/age.jpg")
+	if err != nil {
+		t.Fatalf("seed load err = %v", err)
+	}
+	if w, h := img1.Size(); w != 2 || h != 4 {
+		t.Fatalf("seed oriented size = %dx%d, want 2x4", w, h)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("seed hits = %d, want 1", hits.Load())
+	}
+
+	// Advance to expiresAt - 1ns (T0 + 2s + 48s - 1ns): both L1a hit and L1b opposite-orientation hit succeed with 0 new fetches.
+	clk.Advance(48*time.Second - time.Nanosecond)
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/age.jpg"); err != nil {
+		t.Fatalf("L1a at expiresAt-1ns err = %v", err)
+	}
+	rawImg, err := l.Load(t.Context(), "https://cdn.example.com/age.jpg", WithEmbeddedOrientation(false))
+	if err != nil {
+		t.Fatalf("L1b at expiresAt-1ns err = %v", err)
+	}
+	if w, h := rawImg.Size(); w != 4 || h != 2 {
+		t.Fatalf("L1b raw size = %dx%d, want 4x2", w, h)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits at expiresAt-1ns = %d, want 1", hits.Load())
+	}
+
+	// Advance by exactly 1ns to expiresAt: entry is now expired and triggers a fresh network fetch.
+	clk.Advance(time.Nanosecond)
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/age.jpg"); err != nil {
+		t.Fatalf("load at exact expiresAt err = %v", err)
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("hits at exact expiresAt = %d, want 2", hits.Load())
+	}
+
+	// 2. L1b-only expiry (DecodedCacheBytes: -1) with deterministic clock (no wall-clock sleep).
+	clkL1b := &testFakeClock{t: time.Date(2026, 12, 29, 13, 0, 0, 0, time.UTC)}
+	var l1bHits atomic.Int32
+	lExp := New(Options{
+		DecodedCacheBytes: -1,
+		EncodedCacheBytes: 1 << 20,
+		Transport: internalRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			l1bHits.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header: http.Header{
+					"Content-Type":  {"image/jpeg"},
+					"Cache-Control": {"max-age=10"},
+				},
+				Body:          io.NopCloser(bytes.NewReader(exifJPEG)),
+				ContentLength: int64(len(exifJPEG)),
+				Request:       r,
+			}, nil
+		}),
+	})
+	lExp.now = clkL1b.Now
+	defer lExp.Close()
+
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg"); err != nil {
+		t.Fatalf("L1b seed err = %v", err)
+	}
+	clkL1b.Advance(10*time.Second - time.Nanosecond)
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("L1b hit at expiresAt-1ns err = %v", err)
+	}
+	if l1bHits.Load() != 1 {
+		t.Fatalf("L1b hits at expiresAt-1ns = %d, want 1", l1bHits.Load())
+	}
+	clkL1b.Advance(time.Nanosecond)
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("L1b refetch at exact expiresAt err = %v", err)
+	}
+	if l1bHits.Load() != 2 {
+		t.Fatalf("L1b hits at exact expiresAt = %d, want 2", l1bHits.Load())
 	}
 }

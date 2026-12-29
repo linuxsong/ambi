@@ -458,6 +458,13 @@ func TestResolveEnvProxySnapshot(t *testing.T) {
 			wantErr: errCGIHTTPProxy,
 		},
 		{
+			name:    "cgi_blocks_http_proxy_before_no_proxy_bypass",
+			snap:    envProxySnapshot{httpProxy: "http://proxy", noProxy: "example.com", cgi: true},
+			reqURL:  mustURL("http://example.com/a.png"),
+			policy:  HostPolicyAny,
+			wantErr: errCGIHTTPProxy,
+		},
+		{
 			name:   "malformed_proxy_ignored_under_any",
 			snap:   envProxySnapshot{httpProxy: "http://"},
 			reqURL: mustURL("http://example.com/a.png"),
@@ -475,7 +482,7 @@ func TestResolveEnvProxySnapshot(t *testing.T) {
 			snap:    envProxySnapshot{httpProxy: "http://proxy.local:8080", cgi: true},
 			reqURL:  mustURL("http://example.com/a.png"),
 			policy:  HostPolicyPublicOnly,
-			wantErr: ErrHostBlocked,
+			wantErr: errCGIHTTPProxy,
 		},
 		{
 			name:   "public_only_allows_direct_when_no_proxy_matches",

@@ -5,9 +5,11 @@ package netimage
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -213,5 +215,99 @@ func TestNewDefaultTransportClonesDefaultTransport(t *testing.T) {
 			t.Fatalf("fallback transport for %T = %+v", nonTransport, fb)
 		}
 		fb.CloseIdleConnections()
+	}
+}
+
+func TestNewDefaultTransportHTTP2AndTLSNextProto(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("https_proxy", "")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	orig := http.DefaultTransport
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	doHTTPSGet := func(tr *http.Transport) int {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/h2", nil)
+		if err != nil {
+			t.Fatalf("NewRequest err = %v", err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip err = %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		return resp.ProtoMajor
+	}
+
+	// 1a. Standard cloned http.DefaultTransport (with test server RootCAs) upgrades cleanly to HTTP/2.
+	stdBase, ok := orig.(*http.Transport)
+	if !ok || stdBase == nil {
+		t.Fatalf("orig http.DefaultTransport = %T, want *http.Transport", orig)
+	}
+	stdWithRoots := stdBase.Clone()
+	stdWithRoots.TLSClientConfig = &tls.Config{RootCAs: roots}
+	http.DefaultTransport = stdWithRoots
+	trStd := newDefaultTransport(normalizeOptions(Options{HostPolicy: HostPolicyAny}))
+	defer trStd.CloseIdleConnections()
+	if trStd.TLSNextProto != nil {
+		t.Fatalf("trStd.TLSNextProto = %v, want nil", trStd.TLSNextProto)
+	}
+	if proto := doHTTPSGet(trStd); proto != 2 {
+		t.Fatalf("std base ProtoMajor = %d, want 2", proto)
+	}
+
+	// 1b. Non-empty TLSNextProto["h2"] stub on http.DefaultTransport is dropped so ForceAttemptHTTP2
+	// wires its own h2Transport bound to the new DialContext and never invokes the legacy stub.
+	var stubCalls atomic.Int32
+	http.DefaultTransport = &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{
+			"h2": func(string, *tls.Conn) http.RoundTripper {
+				stubCalls.Add(1)
+				return stubRoundTripper{}
+			},
+		},
+	}
+	trDropStub := newDefaultTransport(normalizeOptions(Options{HostPolicy: HostPolicyAny}))
+	defer trDropStub.CloseIdleConnections()
+	if trDropStub.TLSNextProto != nil {
+		t.Fatalf("trDropStub.TLSNextProto = %v, want nil", trDropStub.TLSNextProto)
+	}
+	if proto := doHTTPSGet(trDropStub); proto != 2 {
+		t.Fatalf("stub base ProtoMajor = %d, want 2", proto)
+	}
+	if got := stubCalls.Load(); got != 0 {
+		t.Fatalf("legacy TLSNextProto h2 stub called %d times, want 0", got)
+	}
+
+	// 2. Non-nil empty TLSNextProto (Go's documented HTTP/2 opt-out) is preserved and stays on HTTP/1.1.
+	http.DefaultTransport = &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots},
+		TLSNextProto:    map[string]func(string, *tls.Conn) http.RoundTripper{},
+	}
+	trNoH2 := newDefaultTransport(normalizeOptions(Options{HostPolicy: HostPolicyAny}))
+	defer trNoH2.CloseIdleConnections()
+	if trNoH2.TLSNextProto == nil || len(trNoH2.TLSNextProto) != 0 {
+		t.Fatalf("trNoH2.TLSNextProto = %#v, want non-nil empty map", trNoH2.TLSNextProto)
+	}
+	if proto := doHTTPSGet(trNoH2); proto != 1 {
+		t.Fatalf("empty TLSNextProto ProtoMajor = %d, want 1", proto)
 	}
 }

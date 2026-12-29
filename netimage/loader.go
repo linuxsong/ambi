@@ -42,6 +42,7 @@ func Default() *Loader {
 // All exported methods are safe for concurrent use.
 type Loader struct {
 	cfg            normalizedOptions
+	now            func() time.Time
 	transport      http.RoundTripper
 	ownedTransport *http.Transport
 
@@ -104,6 +105,7 @@ func New(options Options) *Loader {
 	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Loader{
 		cfg:            cfg,
+		now:            time.Now,
 		transport:      tr,
 		ownedTransport: owned,
 		lifeCtx:        lifeCtx,
@@ -238,6 +240,10 @@ func (l *Loader) Close() {
 	}
 }
 
+func (l *Loader) clockNow() time.Time {
+	return l.now()
+}
+
 func (l *Loader) joinOrStartFlight(dKey decodedCacheKey, parsedURL *url.URL) (*core.ImageData, *inflightCall, error) {
 	l.flightMu.Lock()
 	if l.closed.Load() {
@@ -251,7 +257,7 @@ func (l *Loader) joinOrStartFlight(dKey decodedCacheKey, parsedURL *url.URL) (*c
 	}
 
 	l.cacheMu.Lock()
-	now := time.Now()
+	now := l.clockNow()
 	if canonical, hit, expired := l.decoded.get(dKey, now); hit {
 		l.cacheMu.Unlock()
 		l.flightMu.Unlock()
@@ -490,7 +496,7 @@ func (l *Loader) applyCacheOutcomeLocked(f *inflightCall, res flightResult) {
 	if f.detached.Load() || res.policy.admission == cacheAdmitNone {
 		return
 	}
-	now := time.Now()
+	now := l.clockNow()
 	if f.fromL1b {
 		if res.err == nil && res.canonical != nil && res.policy.admission == cacheAdmitFresh {
 			l.decoded.put(f.dKey, res.canonical, res.policy.expiresAt, now, l.gcRepStateLocked)
@@ -673,12 +679,12 @@ func (l *Loader) doGetWithRedirects(reqCtx context.Context, initialURL *url.URL)
 		if err != nil {
 			return nil, time.Time{}, time.Time{}, false, err
 		}
-		hopReqTime := time.Now()
+		hopReqTime := l.clockNow()
 		resp, landedURL, implicitRedirect, err := l.roundTripSingleHop(req, curURL)
 		if err != nil {
 			return nil, time.Time{}, time.Time{}, false, err
 		}
-		hopRespTime := time.Now()
+		hopRespTime := l.clockNow()
 		followedRedirect = followedRedirect || implicitRedirect
 		if err := reqCtx.Err(); err != nil {
 			closeRespBody(resp, false)

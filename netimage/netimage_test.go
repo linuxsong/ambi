@@ -672,36 +672,6 @@ func TestLoaderCachePolicyRedirectNoCacheAndL1bExpiry(t *testing.T) {
 	if delta := targetHits.Load() - hitsBefore; delta != 2 {
 		t.Fatalf("post-no-store opposite orientation hits delta = %d, want 2 (prior L1a was not evicted)", delta)
 	}
-
-	// 3. Real L1b expiry: seed max-age=1 with L1a disabled so repeated loads hit L1b;
-	// wait past 1s expiry and verify expired L1b entry is lazily evicted and re-fetched.
-	var expHits atomic.Int32
-	lExp := netimage.New(netimage.Options{
-		DecodedCacheBytes: -1,
-		EncodedCacheBytes: 1 << 20,
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			expHits.Add(1)
-			return okImageResponse(r, exifJPEG, "max-age=1"), nil
-		}),
-	})
-	defer lExp.Close()
-
-	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg"); err != nil {
-		t.Fatalf("L1b seed err = %v", err)
-	}
-	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", netimage.WithEmbeddedOrientation(false)); err != nil {
-		t.Fatalf("L1b fresh hit err = %v", err)
-	}
-	if expHits.Load() != 1 {
-		t.Fatalf("L1b fresh hits = %d, want 1", expHits.Load())
-	}
-	time.Sleep(1100 * time.Millisecond)
-	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", netimage.WithEmbeddedOrientation(false)); err != nil {
-		t.Fatalf("L1b expired refetch err = %v", err)
-	}
-	if expHits.Load() != 2 {
-		t.Fatalf("L1b expired hits = %d, want 2", expHits.Load())
-	}
 }
 
 func TestLoaderRoundTripSingleHopAndLandedURLPropagation(t *testing.T) {

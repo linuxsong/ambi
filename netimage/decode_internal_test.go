@@ -725,6 +725,23 @@ func TestCheckDecodeWorksetBudgetBoundaries(t *testing.T) {
 	if err := checkJPEGWorksetBudget(postSOSBogusSOF, false); !errors.Is(err, ErrImageTooLarge) {
 		t.Fatalf("6000x4000 post-SOS bogus SOF err = %v, want ErrImageTooLarge", err)
 	}
+	// Duplicate SOF after SOS must break out of the outer scan loop (break scan):
+	// (1) trailing APP0(JFIF) after bogus SOF must NOT clear isRGB on an RGB JPEG;
+	postSOSBogusThenJFIF := makeSyntheticProg6000x4000JPEG([]byte{'R', 'G', 'B'}, nil, append(append([]byte(nil), bogusSOF...), app0JFIF...), true)
+	if err := checkJPEGWorksetBudget(postSOSBogusThenJFIF, false); !errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 RGB post-SOS bogusSOF+JFIF err = %v, want ErrImageTooLarge", err)
+	}
+	// (2) trailing APP0(JFXX)+APP14(RGB) after bogus SOF must NOT flip a JFIF YCbCr JPEG to RGB;
+	// budget check passes and decodeImageBytes reports native jpeg.FormatError.
+	postSOSBogusThenRGB := append(append(append([]byte(nil), bogusSOF...), app0JFXX...), app14RGB...)
+	ycbcrPostSOSBogus := makeSyntheticProg6000x4000JPEG([]byte{1, 2, 3}, app0JFIF, postSOSBogusThenRGB, true)
+	if err := checkJPEGWorksetBudget(ycbcrPostSOSBogus, false); err != nil {
+		t.Fatalf("6000x4000 JFIF YCbCr post-SOS bogusSOF+JFXX+APP14 err = %v, want nil", err)
+	}
+	var jpgFmtErr jpeg.FormatError
+	if _, err := decodeImageBytes(t.Context(), ycbcrPostSOSBogus, false); !errors.As(err, &jpgFmtErr) || errors.Is(err, ErrImageTooLarge) {
+		t.Fatalf("6000x4000 JFIF YCbCr post-SOS bogusSOF decode err = %v, want jpeg.FormatError", err)
+	}
 
 	// Baseline 3-comp RGB 8000x4000 4:2:0 (16 MiB cap) + EXIF Orientation 6:
 	// ignoreOrientation=false hits dual-RGBA peak (~260.14 MiB > 256 MiB); ignoreOrientation=true passes (~183.85 MiB).

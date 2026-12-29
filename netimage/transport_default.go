@@ -3,6 +3,7 @@
 package netimage
 
 import (
+	"crypto/tls"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,13 +47,20 @@ func baseDefaultTransport() *http.Transport {
 	// race-free, then allowlist-project only non-dialer fields onto a fresh
 	// Transport so custom Dial/DialTLS/DialTLSContext hooks are never inherited.
 	cloned := base.Clone()
+	var tlsNextProto map[string]func(string, *tls.Conn) http.RoundTripper
+	if cloned.TLSNextProto != nil && len(cloned.TLSNextProto) == 0 {
+		// Preserve Go's documented non-nil empty map HTTP/2 opt-out; drop any
+		// non-empty map (such as pre-wired "h2" stubs) so ForceAttemptHTTP2
+		// initializes a clean h2Transport bound to this transport's DialContext.
+		tlsNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	}
 	return &http.Transport{
 		OnProxyConnectResponse: cloned.OnProxyConnectResponse,
 		TLSClientConfig:        cloned.TLSClientConfig,
 		DisableKeepAlives:      cloned.DisableKeepAlives,
 		DisableCompression:     cloned.DisableCompression,
 		MaxConnsPerHost:        cloned.MaxConnsPerHost,
-		TLSNextProto:           cloned.TLSNextProto,
+		TLSNextProto:           tlsNextProto,
 		ProxyConnectHeader:     cloned.ProxyConnectHeader,
 		GetProxyConnectHeader:  cloned.GetProxyConnectHeader,
 		MaxResponseHeaderBytes: cloned.MaxResponseHeaderBytes,

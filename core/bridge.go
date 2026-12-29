@@ -768,6 +768,10 @@ func (a *App) finishCloseApp(firstPanic any) {
 		clear(a.postQueue)
 		a.postQueue = a.postQueue[:0]
 	}
+	if len(a.pendingImageUpdates) > 0 {
+		clear(a.pendingImageUpdates)
+		a.pendingImageUpdates = nil
+	}
 	if a.postScheduled {
 		a.postScheduled = false
 	}
@@ -805,10 +809,14 @@ func closeWindowResourcesCollectPanic(w *Window) any {
 	merged = mergePanic(merged, callRecover(w.closeScreenshot))
 	merged = mergePanic(merged, callRecover(w.timers.closeAll))
 	merged = mergePanic(merged, callRecover(w.async.cancelAllTasks))
-	if w.pipeline != nil && w.pipeline.tree != nil {
-		merged = mergePanic(merged, callRecover(func() {
-			_ = w.pipeline.tree.unbindOverflowStatesForClose()
-		}))
+	if w.pipeline != nil {
+		clear(w.pipeline.lifecycle.pendingHiddenDismissals)
+		w.pipeline.lifecycle.pendingHiddenDismissals = nil
+		if w.pipeline.tree != nil {
+			merged = mergePanic(merged, callRecover(func() {
+				_ = w.pipeline.tree.unbindOverflowStatesForClose()
+			}))
+		}
 	}
 	return merged
 }
@@ -882,24 +890,29 @@ func (a *App) isSameGoroutineAsCreator() bool {
 	return a.uiGID.Load() == gid
 }
 
+var goroutineIDBufPool = sync.Pool{
+	New: func() any { return new([64]byte) },
+}
+
 func currentGoroutineID() uint64 {
-	var buf [64]byte
+	buf, _ := goroutineIDBufPool.Get().(*[64]byte)
 	n := runtime.Stack(buf[:], false)
 	const prefix = "goroutine "
-	if n <= len(prefix) {
-		return 0
-	}
 	var id uint64
-	for i := len(prefix); i < n; i++ {
-		c := buf[i]
-		if c == ' ' {
-			return id
+	if n > len(prefix) {
+		for i := len(prefix); i < n; i++ {
+			c := buf[i]
+			if c == ' ' {
+				break
+			}
+			if c < '0' || c > '9' {
+				id = 0
+				break
+			}
+			id = id*10 + uint64(c-'0')
 		}
-		if c < '0' || c > '9' {
-			return 0
-		}
-		id = id*10 + uint64(c-'0')
 	}
+	goroutineIDBufPool.Put(buf)
 	return id
 }
 
@@ -916,23 +929,20 @@ func mapCoreCapabilityToBridge(c Capability) uint8 {
 	}
 }
 
-func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActionInfo {
-	if h == nil || h.app == nil {
+func collectActiveBridgeActions(a *App, op string, maxCap uint8) []corebridge.AgentActionInfo {
+	if a == nil {
 		return nil
 	}
-	h.app.checkUIThread("AgentActionCatalog.AgentActionsUpTo")
-	if !h.app.isAlive() {
+	a.checkUIThread(op)
+	if !a.isAlive() {
 		return nil
 	}
-	r := h.app.actions
+	r := a.actions
 	if r == nil || len(r.active) == 0 {
 		return nil
 	}
 	var out []corebridge.AgentActionInfo
 	for _, m := range r.active {
-		if m == nil {
-			continue
-		}
 		mappedCap := mapCoreCapabilityToBridge(m.cap)
 		if mappedCap <= maxCap {
 			out = append(out, corebridge.AgentActionInfo{
@@ -946,6 +956,13 @@ func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActio
 		return strings.Compare(a.Name, b.Name)
 	})
 	return out
+}
+
+func (h *appBridgeHandle) AgentActionsUpTo(maxCap uint8) []corebridge.AgentActionInfo {
+	if h == nil {
+		return nil
+	}
+	return collectActiveBridgeActions(h.app, "AgentActionCatalog.AgentActionsUpTo", maxCap)
 }
 
 func (h *appBridgeHandle) AgentLookupAction(name string) (corebridge.AgentActionInfo, bool) {

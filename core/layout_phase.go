@@ -861,6 +861,9 @@ func (p *framePipeline) storeNodeSummary(n *RenderNode, ink, hit Rect, below sub
 	if n.flags&flagHasFocus != 0 {
 		sub |= subHasFocus
 	}
+	if n.flags&flagRovingActive != 0 {
+		sub |= subRovingActive
+	}
 	n.inkBounds = ink
 	n.hitExtent = hit
 	n.below = below

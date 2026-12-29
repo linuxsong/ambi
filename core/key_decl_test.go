@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"math"
 	"strings"
 	"testing"
 )
@@ -291,7 +292,53 @@ func TestKeyAndActionIncrementalVerificationAndCompareBranches(t *testing.T) {
 	if !actionArgEqual(nil, nil) || actionArgEqual(nil, 1) || actionArgEqual(1, nil) {
 		t.Fatal("actionArgEqual nil handling mismatch")
 	}
+	if !actionArgEqual(42, 42) || actionArgEqual(42, 43) {
+		t.Fatal("actionArgEqual scalar handling mismatch")
+	}
+	if !actionArgEqual(math.NaN(), math.NaN()) || actionArgEqual(math.NaN(), 0.0) {
+		t.Fatal("actionArgEqual NaN handling mismatch")
+	}
+	fnA := func() {}
+	fnB := func() {}
+	var nilFn func()
+	if !actionArgEqual(fnA, fnB) || actionArgEqual(nilFn, fnA) || actionArgEqual(fnA, nilFn) || !actionArgEqual(nilFn, nilFn) {
+		t.Fatal("actionArgEqual func() handling mismatch")
+	}
+	if !actionArgEqual([]int{1, 2}, []int{1, 2}) || actionArgEqual([]int{1, 2}, []int{1, 3}) {
+		t.Fatal("actionArgEqual []int handling mismatch")
+	}
 	if !actionArgEqual(typedActionArg[any]{value: []string{"a"}}, typedActionArg[any]{value: []string{"a"}}) {
 		t.Fatal("actionArgEqual non-comparable value equality failed")
+	}
+
+	// End-to-end incremental Oracle verification with func() and NaN ActionCall payloads (unlocks M2.2a RadioGroup[func()]).
+	fnAct := NewActionOf[func()]("radio.select", Interact)
+	nanAct := NewActionOf[float64]("slider.nan", Interact)
+	stepFn := NewState(0)
+	fnRoot := Func(func(cx *Cx) Element {
+		switch stepFn.Get(cx) {
+		case 0:
+			return Column(
+				Div().Action(fnAct.With(func() {})),
+				Div().Action(nanAct.With(math.NaN())),
+			)
+		default:
+			return Column(
+				Div().Action(fnAct.With(func() {})),
+				Div().Action(nanAct.With(math.NaN())),
+			)
+		}
+	})
+	fnTree := newTreeStore(NewApp())
+	fnPipe := newFramePipeline(fnTree, nil)
+	fnPipe.verifyIncremental = true
+	fnPipe.runSyncFrame(fnRoot, 200, 120, 1)
+	if fnPipe.lastVerifyErr != nil {
+		t.Fatalf("func/NaN ActionCall initial oracle mismatch: %v", fnPipe.lastVerifyErr)
+	}
+	stepFn.Set(1)
+	fnPipe.runSyncFrame(fnRoot, 200, 120, 1)
+	if fnPipe.lastVerifyErr != nil {
+		t.Fatalf("func/NaN ActionCall update oracle mismatch: %v", fnPipe.lastVerifyErr)
 	}
 }

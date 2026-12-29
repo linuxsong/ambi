@@ -2146,6 +2146,7 @@ func (p *framePipeline) finalizeScrollBatchBeforeOracle(st *presentRestartState)
 			s.outcome = settlementFalse
 		}
 	}
+	st.scrollUndo = scrollFrameUndo{}
 }
 
 func (p *framePipeline) markScrollPrevDirty(n *RenderNode) {

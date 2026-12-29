@@ -44,13 +44,159 @@ type overlayCold struct {
 	faultDismiss          faultDismissPhase
 	lastAnchorDir         LayoutDirection
 	lastInheritBesideFlip bool
-	// Main-tree-only interaction and observation fields (excluded from Oracle comparison).
+	hiddenDismiss         hiddenDismissPhase
+	hiddenDismissKey      overlayPriorityKey
+	// Main-tree-only interaction and observation fields (excluded from Oracle comparison,
+	// except dismissTicket which is value-cloned into the Oracle reference tree for deterministic transitions).
+	dismissTicket       *overlayDismissTicket
+	nestedHiddenTickets []*overlayDismissTicket
 	dismissedEpoch      uint64
 	dismissState        overlayDismissState
 	lastDeliveredPlaced PlacedOverlay
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
 	hasDiagSig          bool
+}
+
+// overlayPriorityKey snapshots the single strict weak ordering shared across
+// LIFO dismiss dispatch, Escape target selection, overlay focus stack order,
+// and DismissOnHidden draining: modalRank desc, attachedChild first, openSeq
+// desc, then declaration index desc.
+type overlayPriorityKey struct {
+	modalRank uint8
+	attached  bool
+	openSeq   uint64
+	declIdx   int
+}
+
+func overlayPriorityKeyHigher(a, b overlayPriorityKey) bool {
+	if a.modalRank != b.modalRank {
+		return a.modalRank > b.modalRank
+	}
+	if a.attached != b.attached {
+		return a.attached
+	}
+	if a.openSeq != b.openSeq {
+		return a.openSeq > b.openSeq
+	}
+	return a.declIdx > b.declIdx
+}
+
+func snapshotOverlayPriorityKey(tx *presentRestartState, t *treeStore, ovNode *RenderNode, ov *overlayCold) overlayPriorityKey {
+	if ov == nil {
+		return overlayPriorityKey{}
+	}
+	var order []NodeID
+	if tx != nil && tx.prevOverlaysInit {
+		order = tx.prevOverlays[:tx.prevOverlaysLen]
+	} else if t != nil {
+		order = t.overlays
+	}
+	declIdx := -1
+	if ovNode != nil {
+		declIdx = slices.Index(order, ovNode.id)
+	}
+	return overlayPriorityKey{
+		modalRank: ov.modalRank,
+		attached:  ov.isAttachedChild(),
+		openSeq:   ov.openSeq,
+		declIdx:   declIdx,
+	}
+}
+
+type hiddenDismissPhase uint8
+
+const (
+	hiddenDismissIdle hiddenDismissPhase = iota
+	hiddenDismissPending
+	hiddenDismissQueued
+)
+
+type overlayDismissTicketState uint8
+
+const (
+	dismissTicketOpen overlayDismissTicketState = iota
+	dismissTicketInteractiveClaimed
+	dismissTicketHiddenClaimed
+	dismissTicketInvalidated
+)
+
+// overlayDismissTicket is the single-threaded per-open dismissal authority
+// shared by interactive dismissal paths (invokeMarkedOverlayDismissFn), live
+// hidden-dismissal entries, and detached nested hidden-dismissal snapshots.
+type overlayDismissTicket struct {
+	state overlayDismissTicketState
+}
+
+func cloneOverlayDismissTicket(src *overlayDismissTicket) *overlayDismissTicket {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	return &cp
+}
+
+func (t *overlayDismissTicket) invalidate() {
+	if t != nil && t.state == dismissTicketOpen {
+		t.state = dismissTicketInvalidated
+	}
+}
+
+func (t *overlayDismissTicket) claimInteractive() {
+	if t != nil && t.state == dismissTicketOpen {
+		t.state = dismissTicketInteractiveClaimed
+	}
+}
+
+func (t *overlayDismissTicket) tryClaimHidden() bool {
+	if t == nil || t.state != dismissTicketOpen {
+		return false
+	}
+	t.state = dismissTicketHiddenClaimed
+	return true
+}
+
+func (ov *overlayCold) canTriggerHiddenDismiss() bool {
+	return ov.dismissTicket != nil && ov.dismissTicket.state == dismissTicketOpen
+}
+
+func (ov *overlayCold) beginHiddenDismiss(key overlayPriorityKey) {
+	ov.hiddenDismiss = hiddenDismissPending
+	ov.hiddenDismissKey = key
+}
+
+func (ov *overlayCold) queueHiddenDismiss() {
+	ov.hiddenDismiss = hiddenDismissQueued
+}
+
+func (ov *overlayCold) invalidateNestedHiddenTickets() {
+	for _, tk := range ov.nestedHiddenTickets {
+		tk.invalidate()
+	}
+	clear(ov.nestedHiddenTickets)
+	ov.nestedHiddenTickets = ov.nestedHiddenTickets[:0]
+}
+
+func (ov *overlayCold) invalidateDismissTickets() {
+	ov.dismissTicket.invalidate()
+	ov.invalidateNestedHiddenTickets()
+}
+
+func (ov *overlayCold) resetHiddenDismiss() {
+	ov.hiddenDismiss = hiddenDismissIdle
+	ov.hiddenDismissKey = overlayPriorityKey{}
+	ov.invalidateDismissTickets()
+}
+
+type pendingHiddenDismiss struct {
+	frameGen  uint64
+	priority  overlayPriorityKey
+	ticket    *overlayDismissTicket
+	isLive    bool
+	ovID      NodeID
+	onDismiss func(*Cx)
+	theme     *Theme
+	layoutDir LayoutDirection
 }
 
 func (ov *overlayCold) isIndependentModal() bool {
@@ -104,7 +250,6 @@ type overlayScratch struct {
 	nextQueue                  []*RenderNode
 	dfs                        []NodeID
 	placedOrder                []NodeID
-	deactivated                []NodeID
 	frameGKs                   map[GlobalKey]NodeID
 	frameRefs                  map[*Ref]NodeID
 	frameOverflowStates        map[*OverflowState]NodeID
@@ -123,7 +268,6 @@ func (s *overlayScratch) resetFast() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.deactivated = s.deactivated[:0]
 }
 
 func (s *overlayScratch) ensureMaps() {
@@ -169,7 +313,6 @@ func (s *overlayScratch) clearAll() {
 	s.nextQueue = s.nextQueue[:0]
 	s.dfs = s.dfs[:0]
 	s.placedOrder = s.placedOrder[:0]
-	s.deactivated = s.deactivated[:0]
 	clear(s.frameGKs)
 	clear(s.frameRefs)
 	if len(s.frameOverflowStates) > overflowScratchRetainCap {
@@ -191,7 +334,6 @@ type overlayPhaseResult struct {
 	layoutsChanged  bool
 	mainRecovered   bool
 	needMainRestart bool
-	deactivated     []NodeID
 }
 
 type fastPathPanic struct {
@@ -245,8 +387,12 @@ type presentRestartState struct {
 	mainLayoutsChanged       bool
 	overlayLayoutsChanged    bool
 	deactivatedOverlays      []NodeID
+	nestedHiddenDismissals   []pendingHiddenDismiss
 	relocatedOverlays        [maxActiveOverlays]NodeID
 	relocatedLen             int
+	prevOverlays             [maxActiveOverlays]NodeID
+	prevOverlaysLen          int
+	prevOverlaysInit         bool
 	frameCutoffSeq           uint64
 	scrollBatch              scrollCmdBatch
 	revealTx                 editableRevealRoundTx
@@ -259,6 +405,26 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+}
+
+func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
+	if st == nil || st.prevOverlaysInit {
+		return
+	}
+	st.prevOverlaysInit = true
+	st.prevOverlaysLen = copy(st.prevOverlays[:], overlays)
+}
+
+func (st *presentRestartState) recordNestedHiddenDismiss(item pendingHiddenDismiss) {
+	if st == nil || item.ticket == nil || item.onDismiss == nil {
+		return
+	}
+	for i := range st.nestedHiddenDismissals {
+		if st.nestedHiddenDismissals[i].ticket == item.ticket {
+			return
+		}
+	}
+	st.nestedHiddenDismissals = append(st.nestedHiddenDismissals, item)
 }
 
 func (st *presentRestartState) recordRelocatedOverlay(t *treeStore, id NodeID) {
@@ -488,6 +654,7 @@ func (p *framePipeline) commitFinalFrameState(root *RenderNode, st *presentResta
 
 func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
 	p.tree.presentedScale = normalizeScale(st.scale)
+	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
 	for {
 		root := p.tree.rootNode()
@@ -568,9 +735,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				}
 				if res.mainRecovered {
 					st.mainRecovered = true
-				}
-				if len(res.deactivated) > 0 {
-					st.deactivatedOverlays = append(st.deactivatedOverlays, res.deactivated...)
 				}
 				if res.needMainRestart {
 					st.phase1Ran = false
@@ -813,6 +977,7 @@ func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *Render
 func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx, tx *presentRestartState) overlayPhaseResult {
 	tx.markNeedLiveRefCommit()
 	tx.markNeedLiveScrollCtrlCommit()
+	tx.capturePrevOverlaysOnce(p.tree.overlays)
 	s := &p.ovScratch
 	s.ensureMaps()
 	defer s.clearAll()
@@ -872,9 +1037,6 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 	} else {
 		runBody()
 	}
-	if len(s.deactivated) > 0 {
-		ctx.res.deactivated = append(ctx.res.deactivated, s.deactivated...)
-	}
 	return ctx.res
 }
 
@@ -895,10 +1057,8 @@ func (p *framePipeline) pruneUnresolvableOverlays(s *overlayScratch, tx *present
 				pruned = true
 				continue
 			}
-			if ovNode.flags&flagHidden != 0 || ov.spec.content == nil {
-				p.deactivateOverlay(ovNode, overlayInactive, s, tx)
+			if p.handleOverlayHiddenOrEmpty(ovNode, ov, s, tx) {
 				delete(s.pendingSet, ovNode.id)
-				s.ovProcessed[ovNode.id] = struct{}{}
 				pruned = true
 				continue
 			}
@@ -1151,9 +1311,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if !ov.spec.modal {
 		ov.faultDismiss = faultDismissIdle
 	}
-	if ovNode.flags&flagHidden != 0 || ov.spec.content == nil {
-		p.deactivateOverlay(ovNode, overlayInactive, s, tx)
-		s.ovProcessed[ovNode.id] = struct{}{}
+	if p.handleOverlayHiddenOrEmpty(ovNode, ov, s, tx) {
 		return ovStepRejectedOrInactive
 	}
 	if sig, err := validateOverlaySpec(ov.spec); err != nil {
@@ -1934,8 +2092,8 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 			wasReady = true
 		}
 	}
-	if (wasActive || wasReady) && s != nil {
-		s.deactivated = append(s.deactivated, ovNode.id)
+	if (wasActive || wasReady) && tx != nil {
+		tx.deactivatedOverlays = append(tx.deactivatedOverlays, ovNode.id)
 	}
 	ov.state = state
 	ov.ovDirty = 0
@@ -2070,6 +2228,10 @@ func (p *framePipeline) assignOverlayOpenSeqs(s *overlayScratch) {
 		}
 		p.tree.nextOverlayOpenSeq++
 		ov.openSeq = p.tree.nextOverlayOpenSeq
+		ov.dismissTicket.invalidate()
+		ov.dismissTicket = &overlayDismissTicket{
+			state: dismissTicketOpen,
+		}
 	}
 	for _, id := range s.placedOrder {
 		if _, ready := s.placedReady[id]; ready {
@@ -2511,7 +2673,11 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	}
 	prevFlags := n.flags
 	childCtx := parentCtx
-	childInh := effMask
+	childCtx.interactionFlags = 0
+	childInh := effMask &^ inhInteraction
+	if ov.spec.modal {
+		childInh &^= inhFocusExcluded
+	}
 	if thOv := n.themeOverride(); thOv != nil {
 		childCtx.theme = thOv
 		themeChanged := effMask&inhTheme != 0 || forceAll
@@ -2535,13 +2701,16 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	effDisabled := n.flags&flagOwnDisabled != 0 || (!ov.spec.modal && childCtx.disabled)
 	effStyleHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || (!ov.spec.modal && childCtx.focusExcluded)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)
 	updateFlag(&n.flags, flagHidden, effHidden)
+	updateFlag(&n.flags, flagFocusExcluded, effFocusExcluded)
 	childCtx.private = effPrivate
 	childCtx.disabled = effDisabled
 	childCtx.hidden = effStyleHidden
+	childCtx.focusExcluded = effFocusExcluded
 	childCtx, fbInh := p.applyFallbackAndRedaction(n, childCtx)
 	childInh |= fbInh
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
@@ -2549,6 +2718,9 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	}
 	if n.flags&flagDisabled != prevFlags&flagDisabled {
 		childInh |= inhDisabled
+	}
+	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
+		childInh |= inhFocusExcluded
 	}
 	styleHiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	hiddenChanged := n.flags&flagHidden != prevFlags&flagHidden
@@ -2619,6 +2791,12 @@ func diffInheritedStyleCtx(oldCtx, nextCtx inheritedStyleCtx, hadOld bool) inher
 	}
 	if oldCtx.inErrorFallback != nextCtx.inErrorFallback {
 		m |= inhFallback
+	}
+	if oldCtx.interactionFlags != nextCtx.interactionFlags {
+		m |= inhInteraction
+	}
+	if oldCtx.focusExcluded != nextCtx.focusExcluded {
+		m |= inhFocusExcluded
 	}
 	return m
 }
@@ -3252,4 +3430,315 @@ func subtreeContainsOverlay(n *RenderNode) bool {
 		}
 	}
 	return false
+}
+
+func (p *framePipeline) detachQueuedHiddenDismiss(tk *overlayDismissTicket, th *Theme, dir LayoutDirection) bool {
+	for i := range p.lifecycle.pendingHiddenDismissals {
+		item := &p.lifecycle.pendingHiddenDismissals[i]
+		if item.isLive && item.ticket == tk {
+			item.isLive = false
+			item.ovID = 0
+			item.theme = th
+			item.layoutDir = dir
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) transferInactiveChildHiddenDismissals(ownerOv, childOv *overlayCold, tx *presentRestartState) {
+	if p.verifyOnly || tx == nil || ownerOv == nil || childOv == nil {
+		return
+	}
+	for _, tk := range childOv.nestedHiddenTickets {
+		if tk != nil && tk.state == dismissTicketOpen {
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+		}
+	}
+	clear(childOv.nestedHiddenTickets)
+	childOv.nestedHiddenTickets = childOv.nestedHiddenTickets[:0]
+
+	tk := childOv.dismissTicket
+	if tk == nil || tk.state != dismissTicketOpen {
+		return
+	}
+	ih := overlayInheritedCtx(childOv, p.tree)
+	switch childOv.hiddenDismiss {
+	case hiddenDismissIdle:
+	case hiddenDismissQueued:
+		if p.detachQueuedHiddenDismiss(tk, ih.theme, ih.layoutDir) {
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+			childOv.dismissTicket = nil
+		}
+		childOv.hiddenDismiss = hiddenDismissIdle
+		childOv.hiddenDismissKey = overlayPriorityKey{}
+	case hiddenDismissPending:
+		key := childOv.hiddenDismissKey
+		childOv.hiddenDismiss = hiddenDismissIdle
+		childOv.hiddenDismissKey = overlayPriorityKey{}
+		if childOv.spec.onDismiss != nil {
+			childOv.dismissTicket = nil
+			ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+			tx.recordNestedHiddenDismiss(pendingHiddenDismiss{
+				priority:  key,
+				ticket:    tk,
+				isLive:    false,
+				onDismiss: childOv.spec.onDismiss,
+				theme:     ih.theme,
+				layoutDir: ih.layoutDir,
+			})
+		}
+	}
+}
+
+func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, tx *presentRestartState) {
+	for _, n := range nodes {
+		if n == nil || n.flags&flagDead != 0 {
+			continue
+		}
+		if !n.isOverlayHost() {
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+			continue
+		}
+		childOv := n.overlayCold()
+		if childOv == nil {
+			continue
+		}
+		if childOv.spec.content == nil {
+			continue
+		}
+		if childOv.state != overlayActive {
+			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+			continue
+		}
+		p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+		if childOv.hiddenDismiss == hiddenDismissIdle &&
+			childOv.spec.dismissOnHidden &&
+			childOv.spec.onDismiss != nil &&
+			childOv.canTriggerHiddenDismiss() {
+			key := snapshotOverlayPriorityKey(tx, p.tree, n, childOv)
+			childOv.beginHiddenDismiss(key)
+			if !p.verifyOnly && tx != nil {
+				// Advance to Queued and move ticket ownership to the live owner host
+				// so stageSubtreeUnmount(parent.children) preserves valid deferred
+				// dismissal while owner Content=nil / re-show / unmount invalidates it.
+				childOv.queueHiddenDismiss()
+				tk := childOv.dismissTicket
+				childOv.dismissTicket = nil
+				ownerOv.nestedHiddenTickets = append(ownerOv.nestedHiddenTickets, tk)
+				ih := overlayInheritedCtx(childOv, p.tree)
+				tx.recordNestedHiddenDismiss(pendingHiddenDismiss{
+					priority:  key,
+					ticket:    tk,
+					isLive:    false,
+					onDismiss: childOv.spec.onDismiss,
+					theme:     ih.theme,
+					layoutDir: ih.layoutDir,
+				})
+			}
+		}
+	}
+}
+
+func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overlayCold, s *overlayScratch, tx *presentRestartState) bool {
+	if ov.spec.content == nil {
+		ov.resetHiddenDismiss()
+		p.deactivateOverlay(ovNode, overlayInactive, s, tx)
+		s.ovProcessed[ovNode.id] = struct{}{}
+		return true
+	}
+	if ovNode.flags&flagHidden != 0 {
+		p.collectNestedHiddenDismissals(ov, ovNode.children, tx)
+		trigger := ov.hiddenDismiss == hiddenDismissIdle &&
+			ov.state == overlayActive &&
+			ov.spec.dismissOnHidden &&
+			ov.spec.onDismiss != nil &&
+			ov.canTriggerHiddenDismiss()
+		prevKey := snapshotOverlayPriorityKey(tx, p.tree, ovNode, ov)
+		p.deactivateOverlay(ovNode, overlayInactive, s, tx)
+		if trigger {
+			ov.beginHiddenDismiss(prevKey)
+		}
+		s.ovProcessed[ovNode.id] = struct{}{}
+		return true
+	}
+	// Host is leaving hidden state (re-show/rebuild): unconditionally invalidate
+	// any deferred nested hidden-dismiss snapshots captured under this host's prior
+	// hide BEFORE early-returning for a parent still frozen in Pending/Queued
+	// (preserves the parent's own ticket while cancelling stale unmounted children).
+	ov.invalidateNestedHiddenTickets()
+	if ov.hiddenDismiss != hiddenDismissIdle {
+		ov.ovDirty = 0
+		ov.pendingInhMask = 0
+		s.ovProcessed[ovNode.id] = struct{}{}
+		return true
+	}
+	return false
+}
+
+func (p *framePipeline) reviveHiddenDismissedOverlayIfVisible(ovNode *RenderNode, ov *overlayCold, allowWake bool) {
+	if ovNode.flags&flagHidden == 0 && ov.spec.content != nil {
+		ov.ovDirty |= ovDirtySpec
+		p.tree.markDirty(ovNode, dirtyReconcile)
+		if allowWake && p.win != nil {
+			p.win.wakeIfNeedsNextFrame()
+		}
+	}
+}
+
+func (p *framePipeline) enqueueOverlayHiddenDismissEvents(st *presentRestartState, allowWake bool) {
+	if p == nil || p.verifyOnly || p.tree == nil || st == nil {
+		return
+	}
+	l := &p.lifecycle
+	nextGen := l.hiddenDismissFrameGen + 1
+	added := false
+	for _, item := range st.nestedHiddenDismissals {
+		item.frameGen = nextGen
+		l.pendingHiddenDismissals = append(l.pendingHiddenDismissals, item)
+		added = true
+	}
+	clear(st.nestedHiddenDismissals)
+	st.nestedHiddenDismissals = st.nestedHiddenDismissals[:0]
+
+	for _, id := range st.deactivatedOverlays {
+		ovNode := p.tree.arena.resolve(id)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.hiddenDismiss != hiddenDismissPending {
+			continue
+		}
+		onDismiss := ov.spec.onDismiss
+		if onDismiss == nil {
+			ov.hiddenDismiss = hiddenDismissIdle
+			ov.hiddenDismissKey = overlayPriorityKey{}
+			_ = ov.dismissTicket.tryClaimHidden()
+			p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov, allowWake)
+			continue
+		}
+		ov.queueHiddenDismiss()
+		l.pendingHiddenDismissals = append(l.pendingHiddenDismissals, pendingHiddenDismiss{
+			frameGen:  nextGen,
+			priority:  ov.hiddenDismissKey,
+			ticket:    ov.dismissTicket,
+			isLive:    true,
+			ovID:      id,
+			onDismiss: onDismiss,
+		})
+		added = true
+	}
+	if added {
+		l.hiddenDismissFrameGen = nextGen
+		targetGen := nextGen
+		p.enqueuePostEvent(func() {
+			p.drainPendingHiddenDismissals(targetGen)
+		})
+	}
+}
+
+func (p *framePipeline) drainPendingHiddenDismissals(targetGen uint64) {
+	l := &p.lifecycle
+	if targetGen != l.hiddenDismissFrameGen {
+		return
+	}
+	defer func() {
+		if p.win != nil && p.win.closed {
+			clear(l.pendingHiddenDismissals)
+			l.pendingHiddenDismissals = nil
+			return
+		}
+		if len(l.pendingHiddenDismissals) > 0 && targetGen == l.hiddenDismissFrameGen {
+			l.hiddenDismissFrameGen++
+			nextGen := l.hiddenDismissFrameGen
+			p.enqueuePostEvent(func() {
+				p.drainPendingHiddenDismissals(nextGen)
+			})
+		}
+	}()
+	for {
+		if p.win != nil && p.win.closed {
+			return
+		}
+		bestIdx := -1
+		for i := range l.pendingHiddenDismissals {
+			if l.pendingHiddenDismissals[i].frameGen > targetGen {
+				continue
+			}
+			if bestIdx < 0 || overlayPriorityKeyHigher(l.pendingHiddenDismissals[i].priority, l.pendingHiddenDismissals[bestIdx].priority) {
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			return
+		}
+		last := len(l.pendingHiddenDismissals) - 1
+		entry := l.pendingHiddenDismissals[bestIdx]
+		l.pendingHiddenDismissals[bestIdx] = l.pendingHiddenDismissals[last]
+		l.pendingHiddenDismissals[last] = pendingHiddenDismiss{}
+		l.pendingHiddenDismissals = l.pendingHiddenDismissals[:last]
+		p.runPendingHiddenDismiss(entry)
+	}
+}
+
+func (p *framePipeline) runPendingHiddenDismiss(entry pendingHiddenDismiss) {
+	if p.tree == nil || (p.win != nil && (p.win.closed || (p.win.app != nil && !p.win.app.isAlive()))) {
+		return
+	}
+	if entry.isLive {
+		ovNode := p.tree.arena.resolve(entry.ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			return
+		}
+		ov := ovNode.overlayCold()
+		if ov == nil || ov.hiddenDismiss != hiddenDismissQueued || ov.dismissTicket != entry.ticket || !entry.ticket.tryClaimHidden() {
+			return
+		}
+		ov.hiddenDismiss = hiddenDismissIdle
+		ov.hiddenDismissKey = overlayPriorityKey{}
+		p.reviveHiddenDismissedOverlayIfVisible(ovNode, ov, true)
+		if p.win != nil {
+			epoch := p.win.input.deactivateActionEpoch()
+			prevEpoch := p.win.input.pushActionEpoch(epoch)
+			defer p.win.input.popActionEpoch(prevEpoch)
+			p.win.input.invokeMarkedOverlayDismissFn(p.tree, ovNode, epoch, entry.onDismiss)
+			return
+		}
+		ih := overlayInheritedCtx(ov, p.tree)
+		p.invokeWindowlessOverlayDismiss(ovNode, entry.onDismiss, ih.theme, ih.layoutDir)
+		return
+	}
+	if !entry.ticket.tryClaimHidden() {
+		return
+	}
+	if p.win != nil {
+		epoch := p.win.input.deactivateActionEpoch()
+		prevEpoch := p.win.input.pushActionEpoch(epoch)
+		defer p.win.input.popActionEpoch(prevEpoch)
+		p.win.input.invokeDetachedOverlayDismiss(p.tree, entry.onDismiss, entry.theme, entry.layoutDir)
+		return
+	}
+	p.invokeWindowlessOverlayDismiss(nil, entry.onDismiss, entry.theme, entry.layoutDir)
+}
+
+func (p *framePipeline) invokeWindowlessOverlayDismiss(ovNode *RenderNode, fn func(*Cx), th *Theme, dir LayoutDirection) {
+	if p == nil || p.tree == nil || fn == nil {
+		return
+	}
+	app := treeApp(p.tree)
+	if app != nil && !app.isAlive() {
+		return
+	}
+	tok := pushActiveUIApp(app)
+	defer popActiveUIApp(tok)
+	var cx Cx
+	populateNodeCx(&cx, nil, p.tree, ovNode, p.now)
+	cx.scope = nil
+	if th != nil {
+		cx.theme = th
+	}
+	cx.layoutDir = dir
+	fn(&cx)
 }

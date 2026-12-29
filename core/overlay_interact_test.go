@@ -3510,3 +3510,1734 @@ func TestOverlayInteractOptionZeroGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestOverlayDismissOnHiddenContract(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missingOnDismiss_passThrough_ancestor_hidden_and_overflow_collapse", func(t *testing.T) {
+		t.Parallel()
+		// missingOnDismissMask bit 3 rejects DismissOnHidden without OnDismiss.
+		if mask := (overlaySnapshot{dismissOnHidden: true}).missingOnDismissMask(); mask != 1<<3 {
+			t.Fatalf("missingOnDismissMask = %#x, want %#x", mask, uint64(1<<3))
+		}
+		if _, err := validateOverlaySpec(overlaySnapshot{dismissOnHidden: true}); !errors.Is(err, errOverlayMissingOnDismiss) {
+			t.Fatalf("DismissOnHidden without OnDismiss err = %v, want errOverlayMissingOnDismiss", err)
+		}
+		// PassThrough + DismissOnHidden + OnDismiss != nil is allowed.
+		if _, err := validateOverlaySpec(overlaySnapshot{
+			passThrough:     true,
+			dismissOnHidden: true,
+			onDismiss:       func(*Cx) {},
+		}); err != nil {
+			t.Fatalf("PassThrough + DismissOnHidden + OnDismiss must validate, got %v", err)
+		}
+
+		// Ancestor hide -> DismissOnHidden fires once (with ADR-108 phaseDraining state write driving next frame).
+		hostHidden := NewState(false)
+		open := NewState(true)
+		dismissCount := 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var content func(*Cx) Element
+				if open.Get(cx) {
+					content = func(*Cx) Element { return Div().ID("pop").Style(NewStyle().Width(50).Height(30).Build()) }
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 40, Y: 20},
+						PassThrough:     true,
+						DismissOnHidden: true,
+						OnDismiss: func(*Cx) {
+							dismissCount++
+							open.Set(false) // ADR-108 phaseDraining state write allowed
+						},
+						Content: content,
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hostHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		if len(hc.win.pipeline.tree.overlays) != 1 {
+			t.Fatalf("initial active overlays = %d, want 1", len(hc.win.pipeline.tree.overlays))
+		}
+		hostHidden.Set(true)
+		hc.Settle()
+		if dismissCount != 1 || open.Peek() {
+			t.Fatalf("ancestor hide DismissOnHidden: count=%d open=%v, want 1/false", dismissCount, open.Peek())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after ancestor hide failed: %v", err)
+		}
+
+		// Re-show + re-open + interactive outside click + hide -> fires strictly once (ticket prevents double dismiss).
+		open2 := NewState(true)
+		hidden2 := NewState(false)
+		dismiss2 := 0
+		hc2 := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var content func(*Cx) Element
+				if open2.Get(cx) {
+					content = func(*Cx) Element { return Div().ID("pop2").Style(NewStyle().Width(40).Height(30).Build()) }
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:              &Point{X: 100, Y: 60},
+						DismissOnOutsideClick: true,
+						DismissOnHidden:       true,
+						OnDismiss:             func(*Cx) { dismiss2++ },
+						Content:               content,
+					}),
+				).Style(NewStyle().Width(80).Height(40).Hidden(hidden2.Get(cx)).Build())
+			}),
+		})
+		defer hc2.Close()
+
+		// Interactive outside click claims ticket -> next frame hide must NOT fire OnDismiss a second time!
+		sendMouseDown(hc2.win, PointerButtonPrimary, Point{X: 5, Y: 5})
+		if dismiss2 != 1 {
+			t.Fatalf("outside click dismiss2 = %d, want 1", dismiss2)
+		}
+		hidden2.Set(true)
+		hc2.Settle()
+		if dismiss2 != 1 {
+			t.Fatalf("hide after interactive dismiss double-fired: dismiss2=%d, want 1", dismiss2)
+		}
+		// Re-open (Content=nil -> non-nil) allocates a fresh ticket -> subsequent hide fires once again.
+		open2.Set(false)
+		hidden2.Set(false)
+		hc2.Settle()
+		open2.Set(true)
+		hc2.Settle()
+		hidden2.Set(true)
+		hc2.Settle()
+		if dismiss2 != 2 {
+			t.Fatalf("re-open fresh ticket hide dismiss2 = %d, want 2", dismiss2)
+		}
+		if err := hc2.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after re-open ticket failed: %v", err)
+		}
+
+		// OverflowRow collapse triggers DismissOnHidden via flagCollapsed -> flagHidden.
+		ovRowWidth := NewState(float32(200))
+		ovRowDismiss := 0
+		hcRow := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 120,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{Child: Div().Style(NewStyle().Width(90).Height(30).Build())},
+						{Child: Div(
+							Overlay(OverlaySpec{
+								Position:        &Point{X: 20, Y: 50},
+								DismissOnHidden: true,
+								OnDismiss:       func(*Cx) { ovRowDismiss++ },
+								Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+							}),
+						).Style(NewStyle().Width(90).Height(30).Build())},
+					},
+				}).Style(NewStyle().Width(ovRowWidth.Get(cx)).Height(40).Build())
+			}),
+		})
+		defer hcRow.Close()
+		ovRowWidth.Set(100)
+		hcRow.Settle()
+		if ovRowDismiss != 1 {
+			t.Fatalf("OverflowRow collapse DismissOnHidden = %d, want 1", ovRowDismiss)
+		}
+	})
+
+	t.Run("nested_tickets_parent_true_false_reshow_content_nil_and_unmount", func(t *testing.T) {
+		t.Parallel()
+		for _, parentDismiss := range []bool{true, false} {
+			t.Run(map[bool]string{true: "parent_true", false: "parent_false"}[parentDismiss], func(t *testing.T) {
+				t.Parallel()
+				parentHidden := NewState(false)
+				parentHits := 0
+				childHits := 0
+
+				hc := newTestHeadless(t, corebridge.HeadlessConfig{
+					Width:                240,
+					Height:               180,
+					VerifyIncremental:    true,
+					VerifyIncrementalSet: true,
+					Root: Func(func(cx *Cx) Element {
+						return Div(
+							Overlay(OverlaySpec{
+								Position:        &Point{X: 20, Y: 20},
+								DismissOnHidden: parentDismiss,
+								OnDismiss:       func(*Cx) { parentHits++ },
+								Content: func(*Cx) Element {
+									return Div(
+										Overlay(OverlaySpec{
+											Position:        &Point{X: 80, Y: 40},
+											DismissOnHidden: true,
+											OnDismiss:       func(*Cx) { childHits++ },
+											Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+										}),
+									).Style(NewStyle().Width(50).Height(40).Build())
+								},
+							}),
+						).Style(NewStyle().Width(100).Height(40).Hidden(parentHidden.Get(cx)).Build())
+					}),
+				})
+				defer hc.Close()
+
+				// Suppress post-event draining (simulating re-show before pending hidden dismiss drains).
+				hc.win.input.dispatchDepth++
+				parentHidden.Set(true)
+				hc.Frame()
+				// Re-show before draining: handleOverlayHiddenOrEmpty unconditionally invalidates nestedHiddenTickets
+				// BEFORE early-returning on parent frozen state!
+				parentHidden.Set(false)
+				hc.Frame()
+				hc.win.input.dispatchDepth--
+				hc.Settle()
+
+				wantParent := 0
+				if parentDismiss {
+					wantParent = 1
+				}
+				if childHits != 0 || parentHits != wantParent {
+					t.Fatalf("parentDismiss=%v re-show before drain: parentHits=%d(want %d) childHits=%d(want 0)",
+						parentDismiss, parentHits, wantParent, childHits)
+				}
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("parentDismiss=%v VerifyIncremental failed: %v", parentDismiss, err)
+				}
+			})
+		}
+
+		// Same-batch hide with both parent and child DismissOnHidden=true (no re-show):
+		// drains child (higher openSeq) before parent.
+		pHide := NewState(false)
+		var order []string
+		hcOrder := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { order = append(order, "parent") },
+						Content: func(*Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 70, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { order = append(order, "child") },
+									Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+								}),
+							).Style(NewStyle().Width(50).Height(40).Build())
+						},
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(pHide.Get(cx)).Build())
+			}),
+		})
+		defer hcOrder.Close()
+		pHide.Set(true)
+		hcOrder.Settle()
+		if !slices.Equal(order, []string{"child", "parent"}) {
+			t.Fatalf("nested DismissOnHidden order = %v, want [child parent]", order)
+		}
+
+		// hide -> Content=nil and hide -> unmount before drain invalidate tickets (0 OnDismiss).
+		hide2 := NewState(false)
+		open2 := NewState(true)
+		mount2 := NewState(true)
+		hits2 := 0
+		hcInv := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				if !mount2.Get(cx) {
+					return Div()
+				}
+				var content func(*Cx) Element
+				if open2.Get(cx) {
+					content = func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) }
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { hits2++ },
+						Content:         content,
+					}),
+				).Style(NewStyle().Width(80).Height(40).Hidden(hide2.Get(cx)).Build())
+			}),
+		})
+		defer hcInv.Close()
+		hcInv.win.input.dispatchDepth++
+		hide2.Set(true)
+		hcInv.Frame()
+		open2.Set(false)
+		hcInv.Frame()
+		hcInv.win.input.dispatchDepth--
+		hcInv.Settle()
+		if hits2 != 0 {
+			t.Fatalf("hide->Content=nil before drain fired OnDismiss: %d", hits2)
+		}
+		// Re-open, hide then unmount before drain -> markNodeDead invalidates ticket.
+		hide2.Set(false)
+		open2.Set(true)
+		hcInv.Settle()
+		hcInv.win.input.dispatchDepth++
+		hide2.Set(true)
+		hcInv.Frame()
+		mount2.Set(false)
+		hcInv.Frame()
+		hcInv.win.input.dispatchDepth--
+		hcInv.Settle()
+		if hits2 != 0 {
+			t.Fatalf("hide->unmount before drain fired OnDismiss: %d", hits2)
+		}
+
+		// P2-4: hide parent overlay with captured nested child overlay, then unmount owner before drain ->
+		// markNodeDead must call invalidateDismissTickets() marking the nested ticket Invalidated and 0 child OnDismiss.
+		hideOwner := NewState(false)
+		mountOwner := NewState(true)
+		nestedChildHits := 0
+		hcOwnerDead := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				if !mountOwner.Get(cx) {
+					return Div()
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						Content: func(*Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { nestedChildHits++ },
+									Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+								}),
+							).Style(NewStyle().Width(60).Height(50).Build())
+						},
+					}),
+				).Style(NewStyle().Width(100).Height(60).Hidden(hideOwner.Get(cx)).Build())
+			}),
+		})
+		defer hcOwnerDead.Close()
+		ownerTree := hcOwnerDead.win.pipeline.tree
+		ownerOvID := ownerTree.overlays[0]
+		ownerOv := ownerTree.arena.resolve(ownerOvID).overlayCold()
+		hcOwnerDead.win.input.dispatchDepth++
+		hideOwner.Set(true)
+		hcOwnerDead.Frame()
+		if len(ownerOv.nestedHiddenTickets) != 1 || ownerOv.nestedHiddenTickets[0].state != dismissTicketOpen {
+			t.Fatalf("expected 1 open nestedHiddenTicket on owner, got %+v", ownerOv.nestedHiddenTickets)
+		}
+		capturedNestedTk := ownerOv.nestedHiddenTickets[0]
+		mountOwner.Set(false)
+		hcOwnerDead.Frame()
+		if capturedNestedTk.state != dismissTicketInvalidated {
+			t.Fatalf("markNodeDead did not invalidate captured nested ticket: state=%v", capturedNestedTk.state)
+		}
+		hcOwnerDead.win.input.dispatchDepth--
+		hcOwnerDead.Settle()
+		if nestedChildHits != 0 {
+			t.Fatalf("unmounted owner fired nested child OnDismiss: %d", nestedChildHits)
+		}
+	})
+
+	t.Run("live_snapshot_onDismiss_and_nil_callback_revive_visible_overlay", func(t *testing.T) {
+		t.Parallel()
+		// 1. Live deferred drain snapshots v1 at enqueue: mutating v1->v2 before drain still invokes v1.
+		hidden := NewState(false)
+		useV2 := NewState(false)
+		v1Hits, v2Hits := 0, 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				cb := func(*Cx) { v1Hits++ }
+				if useV2.Get(cx) {
+					cb = func(*Cx) { v2Hits++ }
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       cb,
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(80).Height(40).Hidden(hidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.win.input.dispatchDepth++
+		hidden.Set(true)
+		hc.Frame() // enqueues live snapshot v1
+		useV2.Set(true)
+		hc.Frame() // swaps spec.onDismiss to v2 while still queued
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+		if v1Hits != 1 || v2Hits != 0 {
+			t.Fatalf("live snapshot v1->v2 mismatch: v1=%d v2=%d, want 1/0", v1Hits, v2Hits)
+		}
+
+		// 1b. P2-5: Live Queued v1 -> nil (with DismissOnHidden=false) deferred drain still invokes snapshotted v1.
+		hidNil := NewState(false)
+		clearCB := NewState(false)
+		v1NilHits := 0
+		hcV1Nil := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				spec := OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { v1NilHits++ },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+				}
+				if clearCB.Get(cx) {
+					spec.DismissOnHidden = false
+					spec.OnDismiss = nil
+				}
+				return Div(Overlay(spec)).Style(NewStyle().Width(80).Height(40).Hidden(hidNil.Get(cx)).Build())
+			}),
+		})
+		defer hcV1Nil.Close()
+		hcV1Nil.win.input.dispatchDepth++
+		hidNil.Set(true)
+		hcV1Nil.Frame() // live entry queued with snapshotted v1
+		clearCB.Set(true)
+		hcV1Nil.Frame() // clears spec.onDismiss -> nil & dismissOnHidden -> false while queued
+		hcV1Nil.win.input.dispatchDepth--
+		hcV1Nil.Settle()
+		if v1NilHits != 1 {
+			t.Fatalf("live Queued v1->nil deferred drain mismatch: v1NilHits=%d, want 1", v1NilHits)
+		}
+
+		// 2. Codex P1-1 regression: same-frame hide -> visible restore (frozen in Pending) while changing
+		// spec to DismissOnHidden=false, OnDismiss=nil must consume ticket, fire 0 callbacks, and call
+		// reviveHiddenDismissedOverlayIfVisible so overlay re-enters tree.overlays on the next frame!
+		hcRev := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Div(
+				Overlay(OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { t.Error("nil-cleared onDismiss must not be called") },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+				}),
+			).Style(NewStyle().Width(80).Height(40).Build()),
+		})
+		defer hcRev.Close()
+		tree := hcRev.win.pipeline.tree
+		ovID := tree.overlays[0]
+		ovNode := tree.arena.resolve(ovID)
+		ov := ovNode.overlayCold()
+		// White-box simulate same-frame transition: hid -> frozen in hiddenDismissPending, then restored visible
+		// with spec mutated to DismissOnHidden=false, OnDismiss=nil before enqueueOverlayHiddenDismissEvents.
+		ov.beginHiddenDismiss(snapshotOverlayPriorityKey(nil, tree, ovNode, ov))
+		hcRev.win.pipeline.deactivateOverlay(ovNode, overlayInactive, nil, nil)
+		ovNode.flags &^= flagHidden
+		ov.spec.dismissOnHidden = false
+		ov.spec.onDismiss = nil
+		st := presentRestartState{deactivatedOverlays: []NodeID{ovID}}
+		hcRev.win.pipeline.enqueueOverlayHiddenDismissEvents(&st, true)
+		if ov.hiddenDismiss != hiddenDismissIdle || ov.dismissTicket.state != dismissTicketHiddenClaimed {
+			t.Fatalf("nil onDismiss path did not consume ticket/reset phase: phase=%v ticket=%v", ov.hiddenDismiss, ov.dismissTicket.state)
+		}
+		if ov.ovDirty&ovDirtySpec == 0 {
+			t.Fatal("nil onDismiss visible overlay did not mark ovDirtySpec via reviveHiddenDismissedOverlayIfVisible")
+		}
+		hcRev.Settle()
+		if len(tree.overlays) != 1 || tree.overlays[0] != ovID {
+			t.Fatalf("revived visible overlay failed to re-enter tree.overlays: %v", tree.overlays)
+		}
+
+		// 2b. Unwind path (allowWake=false) with onDismiss==nil marks ovDirtySpec without calling host wake.
+		ov.beginHiddenDismiss(snapshotOverlayPriorityKey(nil, tree, ovNode, ov))
+		hcRev.win.pipeline.deactivateOverlay(ovNode, overlayInactive, nil, nil)
+		ovNode.flags &^= flagHidden
+		ov.spec.dismissOnHidden = false
+		ov.spec.onDismiss = nil
+		ov.ovDirty = 0
+		ov.dismissTicket = &overlayDismissTicket{state: dismissTicketOpen}
+		stUnwind := presentRestartState{deactivatedOverlays: []NodeID{ovID}}
+		hcRev.win.pipeline.enqueueOverlayHiddenDismissEvents(&stUnwind, false)
+		if ov.hiddenDismiss != hiddenDismissIdle || ov.dismissTicket.state != dismissTicketHiddenClaimed || ov.ovDirty&ovDirtySpec == 0 {
+			t.Fatalf("unwind nil-onDismiss revive failed: phase=%v ticket=%v dirty=%#x", ov.hiddenDismiss, ov.dismissTicket.state, ov.ovDirty)
+		}
+		hcRev.Settle()
+		if len(tree.overlays) != 1 || tree.overlays[0] != ovID {
+			t.Fatalf("unwind-revived visible overlay failed to re-enter tree.overlays: %v", tree.overlays)
+		}
+	})
+
+	t.Run("four_key_priority_phaseDraining_panic_cross_frame_order_and_dead_app_guards", func(t *testing.T) {
+		t.Parallel()
+		// White-box declIdx tie-breaker when modalRank, attached, and openSeq match.
+		if !overlayPriorityKeyHigher(
+			overlayPriorityKey{modalRank: 0, attached: false, openSeq: 5, declIdx: 2},
+			overlayPriorityKey{modalRank: 0, attached: false, openSeq: 5, declIdx: 1},
+		) || overlayPriorityKeyHigher(
+			overlayPriorityKey{modalRank: 0, attached: false, openSeq: 5, declIdx: 1},
+			overlayPriorityKey{modalRank: 0, attached: false, openSeq: 5, declIdx: 2},
+		) {
+			t.Fatal("overlayPriorityKeyHigher declIdx tie-breaker failed")
+		}
+
+		// 1. 4-key strict weak ordering: modal(rank=1, seq=10) + attached child + non-modal(rank=0, seq=11).
+		hideAll := NewState(false)
+		openNonModalLate := NewState(false)
+		var order []string
+		hcPri := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				var lateContent func(*Cx) Element
+				if openNonModalLate.Get(cx) {
+					lateContent = func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) }
+				}
+				return Div(
+					Overlay(OverlaySpec{
+						Modal:           true,
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { order = append(order, "modal") },
+						Content: func(*Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 80, Y: 40},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { order = append(order, "attached") },
+									Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+								}),
+							).Style(NewStyle().Width(60).Height(50).Build())
+						},
+					}),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 140, Y: 20},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { order = append(order, "late-nonmodal") },
+						Content:         lateContent,
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hideAll.Get(cx)).Build())
+			}),
+		})
+		defer hcPri.Close()
+		// Open late-nonmodal on a later frame so its openSeq > modal.openSeq, yet modalRank(1) + attached wins!
+		openNonModalLate.Set(true)
+		hcPri.Frame()
+		hideAll.Set(true)
+		hcPri.Settle()
+		if !slices.Equal(order, []string{"attached", "modal", "late-nonmodal"}) {
+			t.Fatalf("4-key priority order = %v, want [attached modal late-nonmodal]", order)
+		}
+
+		// 1b. P2-5: Same-frame hide of two sibling overlays preserves non-drifting declIdx via
+		// overlayScratch.prevOverlays (0 and 1, not both 0) and drains in declIdx desc when
+		// (modalRank, attached, openSeq) match.
+		hideSib := NewState(false)
+		var sibOrder []string
+		hcSib := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { sibOrder = append(sibOrder, "A") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 60, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { sibOrder = append(sibOrder, "B") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hideSib.Get(cx)).Build())
+			}),
+		})
+		defer hcSib.Close()
+		sibTree := hcSib.win.pipeline.tree
+		ovAID, ovBID := sibTree.overlays[0], sibTree.overlays[1]
+		hcSib.win.input.dispatchDepth++
+		hideSib.Set(true)
+		hcSib.Frame()
+		ovA := sibTree.arena.resolve(ovAID).overlayCold()
+		ovB := sibTree.arena.resolve(ovBID).overlayCold()
+		if ovA.hiddenDismissKey.declIdx != 0 || ovB.hiddenDismissKey.declIdx != 1 {
+			t.Fatalf("prevOverlays drifted same-frame declIdx: A=%d B=%d, want 0/1",
+				ovA.hiddenDismissKey.declIdx, ovB.hiddenDismissKey.declIdx)
+		}
+		// Align openSeq on queued entries to isolate the 4th key (declIdx desc) under real drain.
+		for i := range hcSib.win.pipeline.lifecycle.pendingHiddenDismissals {
+			hcSib.win.pipeline.lifecycle.pendingHiddenDismissals[i].priority.openSeq = 42
+		}
+		hcSib.win.input.dispatchDepth--
+		hcSib.Settle()
+		if !slices.Equal(sibOrder, []string{"B", "A"}) {
+			t.Fatalf("equal-(modalRank,attached,openSeq) declIdx drain order = %v, want [B A]", sibOrder)
+		}
+
+		// 1c. R8 P2-1: Same-frame needMainRestart after an earlier sibling overlay deactivates in pass 1
+		// must preserve frame-start prevOverlays in presentRestartState so later sibling keeps declIdx=2.
+		hideRest := NewState(false)
+		crashMid := NewState(false)
+		var restOrder []string
+		hcRest := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 10, Y: 10},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { restOrder = append(restOrder, "A") },
+							Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+					).Style(NewStyle().Width(60).Height(20).Hidden(hideRest.Get(cx)).Build()),
+					ErrorBoundary(
+						func(*Cx) Element {
+							return Overlay(OverlaySpec{
+								Position: &Point{X: 60, Y: 10},
+								Content: func(ocx *Cx) Element {
+									if crashMid.Get(ocx) {
+										panic("r8-p2-1-restart-boom")
+									}
+									return Div().Style(NewStyle().Width(30).Height(20).Build())
+								},
+							})
+						},
+						func(error, func()) Element {
+							return Div().ID("r8-p2-1-fb").Style(NewStyle().Width(30).Height(20).Build())
+						},
+					),
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 110, Y: 10},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { restOrder = append(restOrder, "B") },
+							Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+					).Style(NewStyle().Width(60).Height(20).Hidden(hideRest.Get(cx)).Build()),
+				)
+			}),
+		})
+		defer hcRest.Close()
+		restTree := hcRest.win.pipeline.tree
+		if len(restTree.overlays) != 3 {
+			t.Fatalf("expected 3 initial overlays, got %d", len(restTree.overlays))
+		}
+		rOvAID, rOvBID := restTree.overlays[0], restTree.overlays[2]
+		hcRest.win.input.dispatchDepth++
+		hideRest.Set(true)
+		crashMid.Set(true)
+		hcRest.Frame()
+		if _, err := hcRest.Inspect("r8-p2-1-fb"); err != nil {
+			t.Fatalf("expected middle ErrorBoundary fallback mounted after needMainRestart: %v", err)
+		}
+		rOvA := restTree.arena.resolve(rOvAID).overlayCold()
+		rOvB := restTree.arena.resolve(rOvBID).overlayCold()
+		if rOvA.hiddenDismissKey.declIdx != 0 || rOvB.hiddenDismissKey.declIdx != 2 {
+			t.Fatalf("same-frame needMainRestart drifted declIdx: A=%d B=%d, want 0/2",
+				rOvA.hiddenDismissKey.declIdx, rOvB.hiddenDismissKey.declIdx)
+		}
+		for i := range hcRest.win.pipeline.lifecycle.pendingHiddenDismissals {
+			hcRest.win.pipeline.lifecycle.pendingHiddenDismissals[i].priority.openSeq = 99
+		}
+		hcRest.win.input.dispatchDepth--
+		hcRest.Settle()
+		if !slices.Equal(restOrder, []string{"B", "A"}) {
+			t.Fatalf("same-frame needMainRestart declIdx drain order = %v, want [B A]", restOrder)
+		}
+
+		// 2. ADR-108 phaseDraining contract: calling hc.Frame() synchronously inside DismissOnHidden OnDismiss
+		// panics with lifecyclePhaseError, and defer re-enqueues remaining entries so second overlay still dismisses.
+		hidePanic := NewState(false)
+		secondRan := false
+		var caughtPanic any
+		var hcPanic *headlessCore
+		hcPanic = newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  220,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { secondRan = true },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 60, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss: func(*Cx) {
+							// Synchronous re-entrant Frame() during phaseDraining must Fail-Fast panic.
+							hcPanic.Frame()
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hidePanic.Get(cx)).Build())
+			}),
+		})
+		defer hcPanic.Close()
+		hidePanic.Set(true)
+		caughtPanic = callRecover(func() { hcPanic.Frame() })
+		lpe, ok := caughtPanic.(lifecyclePhaseError)
+		if !ok || lpe.phase != phaseDraining.String() {
+			t.Fatalf("re-entrant Frame() inside DismissOnHidden panic = %#v, want lifecyclePhaseError{phase:Draining}", caughtPanic)
+		}
+		// Remaining entry was re-enqueued by defer and runs cleanly on next settle.
+		hcPanic.Settle()
+		if !secondRan {
+			t.Fatal("remaining hidden-dismiss entry was not re-enqueued after panic")
+		}
+
+		// 3. Cross-frame order & frameGen isolation:
+		// While draining is suppressed, Frame 1 hides A, Frame 2 places C (onPlaced) and hides B ->
+		// on release, C.onPlaced runs BEFORE B.OnDismiss and A.OnDismiss (B before A by priority).
+		hideA := NewState(false)
+		hideB := NewState(false)
+		showC := NewState(false)
+		var crossLog []string
+		hcCross := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				var cContent func(*Cx) Element
+				if showC.Get(cx) {
+					cContent = func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) }
+				}
+				return Column(
+					Div(Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { crossLog = append(crossLog, "A.dismiss") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					})).Style(NewStyle().Width(40).Height(20).Hidden(hideA.Get(cx)).Build()),
+					Div(Overlay(OverlaySpec{
+						Position:        &Point{X: 60, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { crossLog = append(crossLog, "B.dismiss") },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					})).Style(NewStyle().Width(40).Height(20).Hidden(hideB.Get(cx)).Build()),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 110, Y: 10},
+						OnPlaced: func(*Cx, PlacedOverlay) { crossLog = append(crossLog, "C.placed") },
+						Content:  cContent,
+					}),
+				)
+			}),
+		})
+		defer hcCross.Close()
+
+		hcCross.win.input.dispatchDepth++
+		hideA.Set(true)
+		hcCross.Frame() // Frame 1 hides A (gen=1)
+		showC.Set(true)
+		hideB.Set(true)
+		hcCross.Frame() // Frame 2 places C + hides B (gen=2)
+		hcCross.win.input.dispatchDepth--
+		hcCross.Settle()
+		if !slices.Equal(crossLog, []string{"C.placed", "B.dismiss", "A.dismiss"}) {
+			t.Fatalf("cross-frame event order = %v, want [C.placed B.dismiss A.dismiss]", crossLog)
+		}
+
+		// White-box frameGen > targetGen isolation (syncing l.hiddenDismissFrameGen = 3 to preserve invariant).
+		pipe := hcCross.win.pipeline
+		l := &pipe.lifecycle
+		futureRan := false
+		futureTicket := &overlayDismissTicket{state: dismissTicketOpen}
+		l.hiddenDismissFrameGen = 2
+		l.pendingHiddenDismissals = []pendingHiddenDismiss{
+			{
+				frameGen: 2,
+				priority: overlayPriorityKey{openSeq: 1},
+				ticket:   &overlayDismissTicket{state: dismissTicketOpen},
+				isLive:   false,
+				onDismiss: func(*Cx) {
+					// Inject future frameGen=3 entry while preserving entry.frameGen <= l.hiddenDismissFrameGen.
+					l.hiddenDismissFrameGen = 3
+					l.pendingHiddenDismissals = append(l.pendingHiddenDismissals, pendingHiddenDismiss{
+						frameGen:  3,
+						priority:  overlayPriorityKey{modalRank: 9, openSeq: 999},
+						ticket:    futureTicket,
+						isLive:    false,
+						onDismiss: func(*Cx) { futureRan = true },
+					})
+				},
+			},
+		}
+		pipe.drainPendingHiddenDismissals(2)
+		if futureRan || len(l.pendingHiddenDismissals) != 1 {
+			t.Fatalf("drain(2) ran future frameGen=3 entry: futureRan=%v rem=%d", futureRan, len(l.pendingHiddenDismissals))
+		}
+		pipe.drainPendingHiddenDismissals(3)
+		if !futureRan || len(l.pendingHiddenDismissals) != 0 {
+			t.Fatalf("drain(3) did not consume future entry: futureRan=%v rem=%d", futureRan, len(l.pendingHiddenDismissals))
+		}
+
+		// 4. High-priority callback closing window clears remaining pendingHiddenDismissals.
+		hideClose := NewState(false)
+		secondAfterClose := false
+		var hcClose *headlessCore
+		hcClose = newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { secondAfterClose = true },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 60, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { hcClose.Close() },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(100).Height(40).Hidden(hideClose.Get(cx)).Build())
+			}),
+		})
+		hideClose.Set(true)
+		hcClose.Frame()
+		if secondAfterClose || hcClose.win.pipeline.lifecycle.pendingHiddenDismissals != nil {
+			t.Fatalf("closing window inside OnDismiss leaked queue: second=%v len=%d", secondAfterClose, len(hcClose.win.pipeline.lifecycle.pendingHiddenDismissals))
+		}
+
+		// 5. Windowed dead App + windowless live/dead App + nil guards + white-box compareNodeOverlay tamper.
+		deadWinApp := NewApp()
+		hcDeadWin := newTestHeadless(t, corebridge.HeadlessConfig{App: deadWinApp, Width: 80, Height: 80, Root: Div()})
+		deadWinApp.postMu.Lock()
+		deadWinApp.lifeState = appClosed
+		deadWinApp.postMu.Unlock()
+		deadWinCalled := false
+		hcDeadWin.win.pipeline.runPendingHiddenDismiss(pendingHiddenDismiss{
+			ticket:    &overlayDismissTicket{state: dismissTicketOpen},
+			onDismiss: func(*Cx) { deadWinCalled = true },
+		})
+		if deadWinCalled {
+			t.Fatal("windowed dead App must early-return in runPendingHiddenDismiss")
+		}
+		deadWinApp.postMu.Lock()
+		deadWinApp.lifeState = appAlive
+		deadWinApp.postMu.Unlock()
+		hcDeadWin.Close()
+		deadWinApp.closeApp()
+
+		// Windowless live and dead App paths.
+		wlApp := NewApp()
+		wlTree := newTreeStore(wlApp)
+		wlPipe := newFramePipeline(wlTree, nil)
+		wlHide := NewState(false)
+		wlCalled := 0
+		wlRoot := Func(func(cx *Cx) Element {
+			return Div(
+				Overlay(OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { wlCalled++ },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+				}),
+			).Style(NewStyle().Width(80).Height(40).Hidden(wlHide.Get(cx)).Build())
+		})
+		wlPipe.runSyncFrame(wlRoot, 160, 120, 1)
+		wlHide.Set(true)
+		wlPipe.runSyncFrame(wlRoot, 160, 120, 1)
+		if wlCalled != 1 {
+			t.Fatalf("windowless live DismissOnHidden called = %d, want 1", wlCalled)
+		}
+		// Windowless detached nested dismiss + dead App early return + nil guards.
+		wlDetachedCalled := 0
+		wlPipe.runPendingHiddenDismiss(pendingHiddenDismiss{
+			ticket:    &overlayDismissTicket{state: dismissTicketOpen},
+			isLive:    false,
+			onDismiss: func(*Cx) { wlDetachedCalled++ },
+			theme:     LightTheme(),
+			layoutDir: LayoutDirectionRightToLeft,
+		})
+		if wlDetachedCalled != 1 {
+			t.Fatalf("windowless detached dismiss called = %d, want 1", wlDetachedCalled)
+		}
+		wlPipe.invokeWindowlessOverlayDismiss(nil, nil, nil, 0)
+		var nilPipe *framePipeline
+		nilPipe.invokeWindowlessOverlayDismiss(nil, func(*Cx) {}, nil, 0)
+		(&inputRouter{}).invokeDetachedOverlayDismiss(nil, nil, nil, 0)
+		wlApp.closeApp()
+		wlDeadCalled := false
+		wlPipe.invokeWindowlessOverlayDismiss(nil, func(*Cx) { wlDeadCalled = true }, nil, 0)
+		if wlDeadCalled {
+			t.Fatal("windowless dead App must early-return in invokeWindowlessOverlayDismiss")
+		}
+
+		// White-box compareNodeOverlay tamper on hiddenDismiss & hiddenDismissKey.
+		mn := &RenderNode{kind: kindOverlay, cold: &nodeCold{overlay: &overlayCold{hiddenDismiss: hiddenDismissPending, hiddenDismissKey: overlayPriorityKey{openSeq: 5}}}}
+		rn := &RenderNode{kind: kindOverlay, cold: &nodeCold{overlay: &overlayCold{hiddenDismiss: hiddenDismissIdle}}}
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect hiddenDismiss mismatch")
+		}
+		rn.cold.overlay.hiddenDismiss = hiddenDismissPending
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect hiddenDismissKey mismatch")
+		}
+		// R8 P2-2: White-box compareNodeOverlay tamper on dismissTicket nil-ness and state.
+		rn.cold.overlay.hiddenDismissKey = mn.cold.overlay.hiddenDismissKey
+		mn.cold.overlay.dismissTicket = &overlayDismissTicket{state: dismissTicketOpen}
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect dismissTicket nil vs non-nil mismatch")
+		}
+		rn.cold.overlay.dismissTicket = &overlayDismissTicket{state: dismissTicketHiddenClaimed}
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err == nil {
+			t.Fatal("compareNodeOverlay must detect dismissTicket.state mismatch")
+		}
+		rn.cold.overlay.dismissTicket.state = dismissTicketOpen
+		if err := compareNodeOverlay("/ov", wlTree, wlTree, mn, rn, nil, nil, nil, false); err != nil {
+			t.Fatalf("compareNodeOverlay rejected matching dismissTicket: %v", err)
+		}
+
+		// R8 P2-4: Window close paths (headless hc.Close and bridge closeWindowResourcesCollectPanic)
+		// must clear pendingHiddenDismissals so queued closures/tickets are not retained.
+		hideDrop := NewState(false)
+		hcDrop := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  120,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) {},
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(20).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(40).Height(20).Hidden(hideDrop.Get(cx)).Build())
+			}),
+		})
+		hcDrop.win.input.dispatchDepth++
+		hideDrop.Set(true)
+		hcDrop.Frame()
+		hcDrop.win.input.dispatchDepth--
+		if len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals) != 1 {
+			t.Fatalf("expected 1 queued pendingHiddenDismiss before hc.Close, got %d", len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals))
+		}
+		hcDrop.Close()
+		if hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals != nil {
+			t.Fatalf("hc.Close leaked pendingHiddenDismissals: len=%d", len(hcDrop.win.pipeline.lifecycle.pendingHiddenDismissals))
+		}
+
+		bareApp := NewApp()
+		barePipe := newFramePipeline(newTreeStore(bareApp), nil)
+		barePipe.lifecycle.pendingHiddenDismissals = []pendingHiddenDismiss{
+			{ticket: &overlayDismissTicket{state: dismissTicketOpen}, onDismiss: func(*Cx) {}},
+		}
+		bareWin := &Window{app: bareApp, pipeline: barePipe}
+		if pv := closeWindowResourcesCollectPanic(bareWin); pv != nil {
+			t.Fatalf("closeWindowResourcesCollectPanic panicked: %v", pv)
+		}
+		if barePipe.lifecycle.pendingHiddenDismissals != nil {
+			t.Fatalf("closeWindowResourcesCollectPanic leaked pendingHiddenDismissals: len=%d", len(barePipe.lifecycle.pendingHiddenDismissals))
+		}
+	})
+
+	t.Run("uncaught_sibling_overlay_panic_unwind_preserves_hidden_dismiss_and_recovery", func(t *testing.T) {
+		t.Parallel()
+
+		// (a) executeFramePipeline path: Overlay A enters hiddenDismissPending when hidden, then sibling
+		// Overlay B throws an uncaught panic (lifecyclePhaseError via State.Set during Content build).
+		// Unwind must move A to hiddenDismissQueued without synchronously running OnDismiss; after
+		// recovery, Settle delivers OnDismiss exactly once and re-showing A restores active interaction.
+		hideA := NewState(false)
+		panicB := NewState(false)
+		aDismissed := 0
+		aBtnClicks := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 10, Y: 10},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { aDismissed++ },
+							Content: func(*Cx) Element {
+								return Div().ID("ov-a-btn").
+									Style(NewStyle().Width(60).Height(30).Build()).
+									OnClick(func(*Cx) { aBtnClicks++ })
+							},
+						}),
+					).Style(NewStyle().Width(80).Height(40).Hidden(hideA.Get(cx)).Build()),
+					Div(
+						Overlay(OverlaySpec{
+							Position: &Point{X: 120, Y: 10},
+							Content: func(ocx *Cx) Element {
+								if panicB.Get(ocx) {
+									// Triggers uncatchable lifecyclePhaseError escaping Overlay B build (panicB is app-bound).
+									panicB.Set(false)
+								}
+								return Div().Style(NewStyle().Width(40).Height(20).Build())
+							},
+						}),
+					).Style(NewStyle().Width(80).Height(40).Build()),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		if len(tree.overlays) != 2 {
+			t.Fatalf("expected 2 initial overlays, got %d", len(tree.overlays))
+		}
+		ovAID := tree.overlays[0]
+		ovA := tree.arena.resolve(ovAID).overlayCold()
+
+		hideA.Set(true)
+		panicB.Set(true)
+		pv := callRecover(hc.Frame)
+		if pv == nil {
+			t.Fatal("expected uncaught panic from sibling Overlay B Content")
+		}
+		if aDismissed != 0 {
+			t.Fatalf("OnDismiss must NOT execute synchronously during panic unwind: got %d", aDismissed)
+		}
+		if ovA.hiddenDismiss != hiddenDismissQueued {
+			t.Fatalf("Overlay A stuck after unwind: hiddenDismiss = %v, want hiddenDismissQueued", ovA.hiddenDismiss)
+		}
+
+		// Recover from panicB and settle: A receives exactly 1 OnDismiss and never duplicates.
+		panicB.Set(false)
+		hc.Settle()
+		if aDismissed != 1 {
+			t.Fatalf("Overlay A OnDismiss after recovery = %d, want 1", aDismissed)
+		}
+		if ovA.hiddenDismiss != hiddenDismissIdle {
+			t.Fatalf("Overlay A hiddenDismiss after drain = %v, want hiddenDismissIdle", ovA.hiddenDismiss)
+		}
+		hc.Frame()
+		hc.Settle()
+		if aDismissed != 1 {
+			t.Fatalf("Overlay A OnDismiss duplicated on subsequent frames: %d", aDismissed)
+		}
+
+		// Re-show Overlay A: must re-enter tree.overlays and respond to pointer click cleanly.
+		hideA.Set(false)
+		hc.Settle()
+		if !slices.Contains(tree.overlays, ovAID) {
+			t.Fatalf("Overlay A failed to re-activate after unwind recovery: overlays=%v", tree.overlays)
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 25, Y: 20}})
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 25, Y: 20}})
+		hc.Settle()
+		if aBtnClicks != 1 {
+			t.Fatalf("revived Overlay A button clicks = %d, want 1", aBtnClicks)
+		}
+
+		// (b) Nested hidden child dismissal captured in presentSt.nestedHiddenDismissals also survives sibling panic unwind.
+		hideParent := NewState(false)
+		panicSib2 := NewState(false)
+		nestedDismissed := 0
+		hcNested := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  240,
+			Height: 160,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Div(
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 10, Y: 10},
+							DismissOnHidden: false,
+							Content: func(*Cx) Element {
+								return Div(
+									Overlay(OverlaySpec{
+										Position:        &Point{X: 20, Y: 20},
+										DismissOnHidden: true,
+										OnDismiss:       func(*Cx) { nestedDismissed++ },
+										Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+									}),
+								).Style(NewStyle().Width(60).Height(40).Build())
+							},
+						}),
+					).Style(NewStyle().Width(80).Height(40).Hidden(hideParent.Get(cx)).Build()),
+					Div(
+						Overlay(OverlaySpec{
+							Position: &Point{X: 120, Y: 10},
+							Content: func(ocx *Cx) Element {
+								if panicSib2.Get(ocx) {
+									panicSib2.Set(false)
+								}
+								return Div().Style(NewStyle().Width(30).Height(20).Build())
+							},
+						}),
+					).Style(NewStyle().Width(80).Height(40).Build()),
+				)
+			}),
+		})
+		defer hcNested.Close()
+		hideParent.Set(true)
+		panicSib2.Set(true)
+		if pv := callRecover(hcNested.Frame); pv == nil {
+			t.Fatal("expected uncaught panic from sibling overlay in nested test")
+		}
+		if nestedDismissed != 0 {
+			t.Fatalf("nested OnDismiss ran synchronously during panic unwind: %d", nestedDismissed)
+		}
+		panicSib2.Set(false)
+		hcNested.Settle()
+		if nestedDismissed != 1 {
+			t.Fatalf("nested OnDismiss after unwind recovery = %d, want 1", nestedDismissed)
+		}
+
+		// (c) runSyncFrameBody path also runs cleanupFrameUnwind and drains OnDismiss on recovery.
+		syncApp := NewApp()
+		syncTree := newTreeStore(syncApp)
+		syncPipe := newFramePipeline(syncTree, nil)
+		syncHideA := NewState(false)
+		syncPanicB := NewState(false)
+		syncDismissed := 0
+		syncRoot := Func(func(cx *Cx) Element {
+			return Column(
+				Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { syncDismissed++ },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(80).Height(40).Hidden(syncHideA.Get(cx)).Build()),
+				Div(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 100, Y: 10},
+						Content: func(ocx *Cx) Element {
+							if syncPanicB.Get(ocx) {
+								syncPanicB.Set(false)
+							}
+							return Div().Style(NewStyle().Width(30).Height(20).Build())
+						},
+					}),
+				).Style(NewStyle().Width(80).Height(40).Build()),
+			)
+		})
+		syncPipe.runSyncFrame(syncRoot, 220, 140, 1)
+		syncHideA.Set(true)
+		syncPanicB.Set(true)
+		if pv := callRecover(func() { syncPipe.runSyncFrame(syncRoot, 220, 140, 1) }); pv == nil {
+			t.Fatal("expected uncaught panic in runSyncFrame sibling overlay")
+		}
+		if syncDismissed != 0 {
+			t.Fatalf("runSyncFrame OnDismiss ran synchronously during unwind: %d", syncDismissed)
+		}
+		syncPanicB.Set(false)
+		syncPipe.runSyncFrame(syncRoot, 220, 140, 1)
+		if syncDismissed != 1 {
+			t.Fatalf("runSyncFrame OnDismiss after unwind recovery = %d, want 1", syncDismissed)
+		}
+	})
+}
+
+func TestNestedHiddenDismissTransferFromInactiveChildOverlay(t *testing.T) {
+	t.Parallel()
+
+	t.Run("frame1_hide_child_frame2_hide_parent_preserves_child_dismiss_and_ctx", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		parentHits, childHits := 0, 0
+		var childDir LayoutDirection
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { parentHits++ },
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss: func(dcx *Cx) {
+										childHits++
+										childDir = dcx.LayoutDirection()
+									},
+									Content: func(*Cx) Element {
+										return Div().Style(NewStyle().Width(40).Height(20).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).LayoutDirection(LayoutDirectionRightToLeft).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		// Hold drain window open across Frame 1 (hide ChildOv) and Frame 2 (hide ParentOv).
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if childHits != 1 || parentHits != 1 || childDir != LayoutDirectionRightToLeft {
+			t.Fatalf("transferred inactive child dismiss mismatch: childHits=%d parentHits=%d childDir=%v, want 1/1/RTL",
+				childHits, parentHits, childDir)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("frame1_hide_nondismiss_child_with_grandchild_frame2_hide_parent_preserves_grandchild", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		parentHits, childHits, grandHits := 0, 0, 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						OnDismiss:       func(*Cx) { parentHits++ },
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: false,
+									OnDismiss:       func(*Cx) { childHits++ },
+									Content: func(*Cx) Element {
+										return Overlay(OverlaySpec{
+											Position:        &Point{X: 50, Y: 50},
+											DismissOnHidden: true,
+											OnDismiss:       func(*Cx) { grandHits++ },
+											Content: func(*Cx) Element {
+												return Div().Style(NewStyle().Width(30).Height(20).Build())
+											},
+										})
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if grandHits != 1 || childHits != 0 || parentHits != 0 {
+			t.Fatalf("transferred grandchild nestedHiddenTickets mismatch: grand=%d child=%d parent=%d, want 1/0/0",
+				grandHits, childHits, parentHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("parent_reshow_before_drain_cancels_all_transferred_child_and_grandchild_tickets", func(t *testing.T) {
+		t.Parallel()
+		parentHidden := NewState(false)
+		childHidden := NewState(false)
+		childHits, grandHits := 0, 0
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: false,
+						Content: func(cx *Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 30, Y: 30},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { childHits++ },
+									Content: func(*Cx) Element {
+										return Overlay(OverlaySpec{
+											Position:        &Point{X: 50, Y: 50},
+											DismissOnHidden: true,
+											OnDismiss:       func(*Cx) { grandHits++ },
+											Content: func(*Cx) Element {
+												return Div().Style(NewStyle().Width(30).Height(20).Build())
+											},
+										})
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(60).Hidden(childHidden.Get(cx)).Build())
+						},
+					}),
+				).Style(NewStyle().Width(120).Height(80).Hidden(parentHidden.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(true)
+		hc.Frame()
+		parentHidden.Set(false)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if childHits != 0 || grandHits != 0 {
+			t.Fatalf("parent re-show before drain failed to cancel transferred tickets: child=%d grand=%d, want 0/0",
+				childHits, grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("same_frame_pending_inactive_child_transfers_to_owner_and_drains", func(t *testing.T) {
+		t.Parallel()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 120,
+			Root:   Div(),
+		})
+		defer hc.Close()
+
+		p := hc.win.pipeline
+		ownerOv := &overlayCold{}
+		pendingHits := 0
+		pendingTk := &overlayDismissTicket{state: dismissTicketOpen}
+		childOv := &overlayCold{
+			state:            overlayInactive,
+			hiddenDismiss:    hiddenDismissPending,
+			hiddenDismissKey: overlayPriorityKey{openSeq: 7},
+			dismissTicket:    pendingTk,
+			spec: overlaySnapshot{
+				dismissOnHidden: true,
+				onDismiss:       func(*Cx) { pendingHits++ },
+			},
+		}
+		var tx presentRestartState
+		// Also cover detachQueuedHiddenDismiss returning false when queue has no matching entry.
+		if p.detachQueuedHiddenDismiss(&overlayDismissTicket{state: dismissTicketOpen}, nil, LayoutDirectionLeftToRight) {
+			t.Fatal("detachQueuedHiddenDismiss should return false for absent ticket")
+		}
+		// Verify verifyOnly/nil-tx guard does not mutate ownerOv or childOv, and nil-ticket returns cleanly.
+		p.transferInactiveChildHiddenDismissals(ownerOv, childOv, nil)
+		p.transferInactiveChildHiddenDismissals(ownerOv, &overlayCold{}, &tx)
+		if len(ownerOv.nestedHiddenTickets) != 0 || childOv.dismissTicket != pendingTk {
+			t.Fatal("nil-tx or nil-ticket guard mutated state unexpectedly")
+		}
+		p.transferInactiveChildHiddenDismissals(ownerOv, childOv, &tx)
+		if len(ownerOv.nestedHiddenTickets) != 1 || ownerOv.nestedHiddenTickets[0] != pendingTk || childOv.dismissTicket != nil {
+			t.Fatalf("pending transfer ownership mismatch: owner=%+v childTk=%v", ownerOv.nestedHiddenTickets, childOv.dismissTicket)
+		}
+		if len(tx.nestedHiddenDismissals) != 1 {
+			t.Fatalf("expected 1 detached nested hidden dismiss in tx, got %d", len(tx.nestedHiddenDismissals))
+		}
+		p.enqueueOverlayHiddenDismissEvents(&tx, false)
+		hc.Settle()
+		if pendingHits != 1 {
+			t.Fatalf("pending transferred hidden dismiss hits=%d, want 1", pendingHits)
+		}
+	})
+
+	t.Run("explicit_close_child_with_active_grandchild_and_restart_hiding_parent_skips_grandchild", func(t *testing.T) {
+		t.Parallel()
+		childOpen := NewState(true)
+		tripTrigger := NewState(false)
+		anchorRef := NewRef()
+		grandHits := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Child: ErrorBoundary(
+								func(*Cx) Element {
+									return Div(
+										Overlay(OverlaySpec{
+											AnchorRef: anchorRef,
+											Content: func(ocx *Cx) Element {
+												if tripTrigger.Get(ocx) {
+													panic("trigger-restart-hide-parent")
+												}
+												return Div().Style(NewStyle().Width(20).Height(20).Build())
+											},
+										}),
+									).Style(NewStyle().Width(40).Height(30).Build())
+								},
+								func(error, func()) Element {
+									return Div().Style(NewStyle().Width(180).Height(30).Build())
+								},
+							),
+						},
+						{
+							Child: Div(
+								Overlay(OverlaySpec{
+									Position: &Point{X: 10, Y: 50},
+									Content: func(pcx *Cx) Element {
+										var childContent func(*Cx) Element
+										if childOpen.Get(pcx) {
+											childContent = func(*Cx) Element {
+												return Overlay(OverlaySpec{
+													Position:        &Point{X: 50, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { grandHits++ },
+													Content: func(*Cx) Element {
+														return Div().Style(NewStyle().Width(30).Height(20).Build())
+													},
+												})
+											}
+										}
+										return Div(
+											Div().Ref(anchorRef).Style(NewStyle().Width(20).Height(20).Build()),
+											Overlay(OverlaySpec{
+												Position: &Point{X: 30, Y: 50},
+												Content:  childContent,
+											}),
+										).Style(NewStyle().Width(80).Height(40).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(30).Build()),
+						},
+					},
+				}).Style(NewStyle().Width(200).Height(60).Build())
+			}),
+		})
+		defer hc.Close()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 4 {
+			t.Fatalf("initial active overlays = %d, want 4", got)
+		}
+		childOpen.Set(false)
+		tripTrigger.Set(true)
+		hc.Settle()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 0 {
+			t.Fatalf("expected ParentOv to collapse and hide after restart, got %d active overlays", got)
+		}
+		if grandHits != 0 {
+			t.Fatalf("explicitly closed child leaked grandchild DismissOnHidden on parent hide: grandHits=%d, want 0", grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("explicit_close_already_inactive_child_with_queued_tickets_and_restart_hiding_parent", func(t *testing.T) {
+		t.Parallel()
+		childOpen := NewState(true)
+		childHidden := NewState(false)
+		tripTrigger := NewState(false)
+		anchorRef := NewRef()
+		childHits, grandHits := 0, 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  260,
+			Height: 180,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					Items: []OverflowItemSpec{
+						{
+							Child: ErrorBoundary(
+								func(*Cx) Element {
+									return Div(
+										Overlay(OverlaySpec{
+											AnchorRef: anchorRef,
+											Content: func(ocx *Cx) Element {
+												if tripTrigger.Get(ocx) {
+													panic("trigger-restart-hide-parent-inactive")
+												}
+												return Div().Style(NewStyle().Width(20).Height(20).Build())
+											},
+										}),
+									).Style(NewStyle().Width(40).Height(30).Build())
+								},
+								func(error, func()) Element {
+									return Div().Style(NewStyle().Width(180).Height(30).Build())
+								},
+							),
+						},
+						{
+							Child: Div(
+								Overlay(OverlaySpec{
+									Position: &Point{X: 10, Y: 50},
+									Content: func(pcx *Cx) Element {
+										var childContent func(*Cx) Element
+										if childOpen.Get(pcx) {
+											childContent = func(*Cx) Element {
+												return Overlay(OverlaySpec{
+													Position:        &Point{X: 50, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { grandHits++ },
+													Content: func(*Cx) Element {
+														return Div().Style(NewStyle().Width(30).Height(20).Build())
+													},
+												})
+											}
+										}
+										return Div(
+											Div().Ref(anchorRef).Style(NewStyle().Width(20).Height(20).Build()),
+											Div(
+												Overlay(OverlaySpec{
+													Position:        &Point{X: 30, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { childHits++ },
+													Content:         childContent,
+												}),
+											).Style(NewStyle().Width(60).Height(30).Hidden(childHidden.Get(pcx)).Build()),
+										).Style(NewStyle().Width(80).Height(40).Build())
+									},
+								}),
+							).Style(NewStyle().Width(100).Height(30).Build()),
+						},
+					},
+				}).Style(NewStyle().Width(200).Height(60).Build())
+			}),
+		})
+		defer hc.Close()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 4 {
+			t.Fatalf("initial active overlays = %d, want 4", got)
+		}
+		hc.win.input.dispatchDepth++
+		childHidden.Set(true)
+		hc.Frame()
+		if got := len(hc.win.pipeline.lifecycle.pendingHiddenDismissals); got != 2 {
+			t.Fatalf("expected 2 queued hidden dismissals before explicit close, got %d", got)
+		}
+		childOpen.Set(false)
+		tripTrigger.Set(true)
+		hc.Frame()
+		hc.win.input.dispatchDepth--
+		hc.Settle()
+
+		if got := len(hc.win.pipeline.tree.overlays); got != 0 {
+			t.Fatalf("expected ParentOv to collapse and hide after restart, got %d active overlays", got)
+		}
+		if childHits != 0 || grandHits != 0 {
+			t.Fatalf("explicitly closed inactive child transferred queued tickets: childHits=%d grandHits=%d, want 0/0", childHits, grandHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestTopologyBFaultModalDismissOnHidden(t *testing.T) {
+	t.Parallel()
+	// Verify normalizeFaultModalState clears dismissOnHidden when onDismiss is nil.
+	fm := faultModalState{
+		dismissOnOutsideClick: true,
+		dismissOnEscape:       true,
+		dismissOnHidden:       true,
+		onDismiss:             nil,
+	}
+	normalizeFaultModalState(&fm)
+	if fm.dismissOnOutsideClick || fm.dismissOnEscape || fm.dismissOnHidden {
+		t.Fatalf("normalizeFaultModalState did not clear dismiss flags when onDismiss==nil: %+v", fm)
+	}
+
+	trip := NewState(false)
+	hide := NewState(false)
+	dismissHits := 0
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  220,
+		Height: 160,
+		Root: Func(func(cx *Cx) Element {
+			return Div(
+				ErrorBoundary(
+					func(bcx *Cx) Element {
+						if trip.Get(bcx) {
+							panic("topology-b-hidden-dismiss")
+						}
+						return Overlay(OverlaySpec{
+							Modal:           true,
+							Scrim:           true,
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { dismissHits++ },
+							Content: func(*Cx) Element {
+								return Div().Style(NewStyle().Width(80).Height(40).Build())
+							},
+						})
+					},
+					func(error, func()) Element {
+						return Div().Style(NewStyle().Width(90).Height(50).Build())
+					},
+				),
+			).Style(NewStyle().Width(180).Height(120).Hidden(hide.Get(cx)).Build())
+		}),
+	})
+	defer hc.Close()
+
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("initial VerifyIncremental failed: %v", err)
+	}
+	// Trip ErrorBoundary to promote the modal into a Topology B fault modal.
+	trip.Set(true)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-trip VerifyIncremental failed: %v", err)
+	}
+	if dismissHits != 0 {
+		t.Fatalf("tripping boundary unexpectedly fired OnDismiss: %d", dismissHits)
+	}
+	if got := len(hc.win.pipeline.tree.overlays); got != 1 {
+		t.Fatalf("expected 1 active Topology B fault modal overlay, got %d", got)
+	}
+	// Hide ancestor -> Topology B fault modal must honor forwarded DismissOnHidden once.
+	hide.Set(true)
+	hc.Frame()
+	hc.Settle()
+	if dismissHits != 1 {
+		t.Fatalf("Topology B fault modal DismissOnHidden fired %d times, want 1", dismissHits)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("post-hide VerifyIncremental failed: %v", err)
+	}
+	// Repeated frame while still hidden must not fire OnDismiss again.
+	hc.Frame()
+	if dismissHits != 1 {
+		t.Fatalf("Topology B fault modal DismissOnHidden re-fired while hidden: %d", dismissHits)
+	}
+}
+
+func TestHiddenDismissUnwindAfterPresentBeforeEnqueue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("executeFramePipeline_unwind_during_oracle_enqueues_hidden_dismiss", func(t *testing.T) {
+		t.Parallel()
+		hide := NewState(false)
+		panicOracle := false
+		dismissed := 0
+		ctrl := NewScrollController()
+		var settled []bool
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Func(func(cx *Cx) Element {
+				if panicOracle && cx.app.isVerifyReadOnly() {
+					panic("oracle-unwind-after-present")
+				}
+				return Div(
+					ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						Child:      Div().Style(NewStyle().Width(80).Height(400).Build()),
+					}).Style(NewStyle().Width(80).Height(80).Build()),
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { dismissed++ },
+						Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(80).Height(80).Hidden(hide.Get(cx)).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.win.pipeline.verifyIncremental = true
+
+		liveCx := &Cx{app: hc.app, win: hc.win}
+		ctrl.ScrollTo(liveCx, Point{Y: 120}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+		})
+		hide.Set(true)
+		panicOracle = true
+		if pv := callRecover(func() { hc.Frame() }); pv == nil {
+			t.Fatal("expected uncaught oracle panic after runPresentStagesWithRestart")
+		}
+		if dismissed != 0 {
+			t.Fatalf("OnDismiss ran synchronously during unwind: %d", dismissed)
+		}
+		if got := ctrl.Offset().Y; got != 120 {
+			t.Fatalf("post-present unwind rolled back committed scroll offset: got %v, want 120", got)
+		}
+		panicOracle = false
+		hc.Settle()
+		if dismissed != 1 {
+			t.Fatalf("OnDismiss after executeFramePipeline post-present unwind = %d, want 1", dismissed)
+		}
+		if len(settled) != 1 || !settled[0] {
+			t.Fatalf("committed ScrollTo settlement after post-present unwind = %v, want [true]", settled)
+		}
+		// Unhide and issue a follow-up ScrollTo to prove pendingSettlements FIFO did not stall.
+		hide.Set(false)
+		hc.Frame()
+		ctrl.ScrollTo(liveCx, Point{Y: 200}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) },
+		})
+		hc.Settle()
+		if got := ctrl.Offset().Y; got != 200 || len(settled) != 2 || !settled[1] {
+			t.Fatalf("follow-up ScrollTo after post-present unwind: off=%v settled=%v, want 200 [true true]", got, settled)
+		}
+	})
+
+	t.Run("runSyncFrameBody_unwind_during_oracle_enqueues_hidden_dismiss", func(t *testing.T) {
+		t.Parallel()
+		syncApp := NewApp()
+		syncTree := newTreeStore(syncApp)
+		syncPipe := newFramePipeline(syncTree, nil)
+		syncPipe.verifyIncremental = true
+		hide := NewState(false)
+		panicOracle := false
+		dismissed := 0
+		root := Func(func(cx *Cx) Element {
+			if panicOracle && cx.app.isVerifyReadOnly() {
+				panic("sync-oracle-unwind-after-present")
+			}
+			return Div(
+				Overlay(OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { dismissed++ },
+					Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+				}),
+			).Style(NewStyle().Width(80).Height(40).Hidden(hide.Get(cx)).Build())
+		})
+
+		syncPipe.runSyncFrame(root, 200, 140, 1)
+		hide.Set(true)
+		panicOracle = true
+		if pv := callRecover(func() { syncPipe.runSyncFrame(root, 200, 140, 1) }); pv == nil {
+			t.Fatal("expected uncaught sync oracle panic after runPresentStagesWithRestart")
+		}
+		if dismissed != 0 {
+			t.Fatalf("runSyncFrame OnDismiss ran synchronously during unwind: %d", dismissed)
+		}
+		panicOracle = false
+		syncPipe.runSyncFrame(root, 200, 140, 1)
+		if dismissed != 1 {
+			t.Fatalf("OnDismiss after runSyncFrameBody post-present unwind = %d, want 1", dismissed)
+		}
+	})
+}

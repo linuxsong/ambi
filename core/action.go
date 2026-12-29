@@ -106,8 +106,19 @@ func actionCallMeta(c ActionCall) *actionMeta {
 	return c.actionMeta()
 }
 
+func actionDescriptorMeta(desc ActionDescriptor) *actionMeta {
+	if desc == nil {
+		return nil
+	}
+	meta := desc.actionMeta()
+	if meta == nil || meta.name == "" {
+		return nil
+	}
+	return meta
+}
+
 func interactHasActions(ic *interactCold) bool {
-	return ic != nil && (!isEmptyActionCall(ic.actionCall) || len(ic.actionHandlers) > 0 || len(ic.wrapActionHandlers) > 0)
+	return ic != nil && (ic.declaredAction != nil || !isEmptyActionCall(ic.actionCall) || len(ic.actionHandlers) > 0 || len(ic.wrapActionHandlers) > 0)
 }
 
 func actionHandlersMetaEqual(a, b []ActionHandler) bool {
@@ -288,6 +299,9 @@ func walkMountedActions(n *RenderNode, mounted *map[string]*actionMeta, errs *[]
 	}
 	if n.cold != nil && n.cold.interact != nil {
 		ic := n.cold.interact
+		if ic.declaredAction != nil {
+			recordMountedActionMeta(ic.declaredAction, mounted, errs)
+		}
 		if !isEmptyActionCall(ic.actionCall) {
 			recordMountedActionMeta(ic.actionCall.actionMeta(), mounted, errs)
 		}

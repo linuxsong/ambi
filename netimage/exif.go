@@ -102,7 +102,7 @@ func parseEXIFOrientationEntry(bo binary.ByteOrder, entry []byte) int {
 	}
 	dt := bo.Uint16(entry[2:4])
 	count := bo.Uint32(entry[4:8])
-	if dt != 3 || count < 1 {
+	if dt != 3 || count != 1 {
 		return 0
 	}
 	val := int(bo.Uint16(entry[8:10]))

@@ -430,8 +430,9 @@ func (l *Loader) fetchEncodedPayload(parentCtx context.Context, initialURL *url.
 	reqCtx, reqCancel := context.WithTimeout(parentCtx, l.cfg.timeout)
 	resp, hopReqTime, hopRespTime, followedRedirect, err := l.doGetWithRedirects(reqCtx, initialURL)
 	if err != nil {
+		classified := classifyHTTPError(parentCtx, reqCtx, err)
 		reqCancel()
-		return nil, cachePolicy{}, classifyHTTPError(parentCtx, reqCtx, err)
+		return nil, cachePolicy{}, classified
 	}
 	if resp.StatusCode != http.StatusOK {
 		closeRespBody(resp, false)
@@ -440,10 +441,12 @@ func (l *Loader) fetchEncodedPayload(parentCtx context.Context, initialURL *url.
 	}
 	rawEncoded, readErr := readBoundedImageStream(reqCtx, resp.Body, resp.ContentLength)
 	closeRespBody(resp, false)
-	reqCancel()
 	if readErr != nil {
-		return nil, cachePolicy{}, classifyHTTPError(parentCtx, reqCtx, readErr)
+		classified := classifyHTTPError(parentCtx, reqCtx, readErr)
+		reqCancel()
+		return nil, cachePolicy{}, classified
 	}
+	reqCancel()
 	if followedRedirect {
 		return rawEncoded, cachePolicy{admission: cacheAdmitStaleImmediately}, nil
 	}
@@ -561,6 +564,29 @@ func isRedirectStatus(code int) bool {
 	}
 }
 
+// hasSchemeAuthorityPrefix reports whether raw starts with a valid RFC 3986
+// §3.1 scheme followed by "://" before any path, query, or fragment delimiter.
+func hasSchemeAuthorityPrefix(raw string) bool {
+	idx := strings.Index(raw, "://")
+	if idx <= 0 {
+		return false
+	}
+	if !isASCIIAlpha(raw[0]) {
+		return false
+	}
+	for i := 1; i < idx; i++ {
+		b := raw[i]
+		if !isASCIIAlpha(b) && (b < '0' || b > '9') && b != '+' && b != '-' && b != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
 func parseRedirectLocation(base *url.URL, rawLoc string) (*url.URL, error) {
 	if base == nil || rawLoc == "" || strings.TrimSpace(rawLoc) != rawLoc {
 		return nil, errInvalidURL()
@@ -570,7 +596,7 @@ func parseRedirectLocation(base *url.URL, rawLoc string) (*url.URL, error) {
 			return nil, errInvalidURL()
 		}
 	}
-	if strings.Contains(rawLoc, "://") {
+	if hasSchemeAuthorityPrefix(rawLoc) {
 		if err := validateRawAuthority(rawLoc); err != nil {
 			return nil, err
 		}

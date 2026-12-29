@@ -3,7 +3,6 @@
 package netimage_test
 
 import (
-	"context"
 	"errors"
 	"image/color"
 	"net"
@@ -159,66 +158,79 @@ func TestHTTPErrorRawTCPMaliciousStatusLine(t *testing.T) {
 
 func TestTimeoutExcludesQueueWait(t *testing.T) {
 	pngBytes := encodeTestPNG(t, 2, 2, color.RGBA{R: 9, G: 8, B: 7, A: 255})
-	firstStarted := make(chan struct{}, 1)
-	releaseFirst := make(chan struct{})
+	slow1Started := make(chan struct{}, 1)
+	fast3Arrived := make(chan time.Time, 1)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/slow.png" {
-			firstStarted <- struct{}{}
-			<-releaseFirst
+		switch r.URL.Path {
+		case "/slow1.png":
+			slow1Started <- struct{}{}
+			time.Sleep(90 * time.Millisecond)
+		case "/slow2.png":
+			time.Sleep(90 * time.Millisecond)
+		case "/fast3.png":
+			fast3Arrived <- time.Now()
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(pngBytes)
 	}))
 	defer srv.Close()
 
-	// MaxConcurrent=1, Timeout=120ms: second request waits 200ms (> Timeout) in
-	// scheduler queue while first holds the only slot, then succeeds because
-	// Timeout starts ONLY after acquiring the network lease.
+	// MaxConcurrent=1, Timeout=150ms:
+	// slow1 (90ms) + slow2 (90ms) each finish within the 150ms per-request Timeout
+	// while fast3 waits >= 180ms (> 150ms Timeout) in the scheduler queue, then
+	// succeeds because Timeout starts ONLY after acquiring the network lease.
+	const reqTimeout = 150 * time.Millisecond
 	l := netimage.New(netimage.Options{
 		HostPolicy:           netimage.HostPolicyAny,
 		MaxConcurrent:        1,
 		MaxConcurrentPerHost: 1,
-		Timeout:              120 * time.Millisecond,
+		Timeout:              reqTimeout,
 	})
 	defer l.Close()
 
 	var wg sync.WaitGroup
-	wg.Add(1)
-
 	err1Ch := make(chan error, 1)
-	go func() {
-		defer wg.Done()
-		_, err := l.Load(t.Context(), srv.URL+"/slow.png")
+	wg.Go(func() {
+		_, err := l.Load(t.Context(), srv.URL+"/slow1.png")
 		err1Ch <- err
-	}()
+	})
+
 	select {
-	case <-firstStarted:
+	case <-slow1Started:
 	case err := <-err1Ch:
-		close(releaseFirst)
-		t.Fatalf("first slow request failed before reaching server: %v", err)
+		t.Fatalf("slow1 failed before reaching server: %v", err)
 	case <-time.After(3 * time.Second):
-		close(releaseFirst)
-		t.Fatal("timed out waiting for first request to reach server")
+		t.Fatal("timed out waiting for slow1 to reach server")
 	}
 
-	wg.Add(1)
-	var err2 error
-	go func() {
-		defer wg.Done()
-		_, err2 = l.Load(t.Context(), srv.URL+"/fast.png")
-	}()
+	err2Ch := make(chan error, 1)
+	wg.Go(func() {
+		_, err := l.Load(t.Context(), srv.URL+"/slow2.png")
+		err2Ch <- err
+	})
+	// Give slow2 a moment to queue ahead of fast3.
+	time.Sleep(10 * time.Millisecond)
 
-	time.Sleep(200 * time.Millisecond)
-	close(releaseFirst)
+	fast3QueuedAt := time.Now()
+	err3Ch := make(chan error, 1)
+	wg.Go(func() {
+		_, err := l.Load(t.Context(), srv.URL+"/fast3.png")
+		err3Ch <- err
+	})
+
 	wg.Wait()
-	err1 := <-err1Ch
-
-	// First request timed out (200ms > 120ms), while second waited in queue > 120ms and STILL succeeded!
-	if !errors.Is(err1, context.DeadlineExceeded) {
-		t.Logf("slow request err = %v (expected DeadlineExceeded or completed around boundary)", err1)
+	if err1 := <-err1Ch; err1 != nil {
+		t.Fatalf("slow1 err = %v, want nil", err1)
 	}
-	if err2 != nil {
-		t.Fatalf("queued request failed despite fast response after acquiring slot: err = %v", err2)
+	if err2 := <-err2Ch; err2 != nil {
+		t.Fatalf("slow2 err = %v, want nil", err2)
+	}
+	if err3 := <-err3Ch; err3 != nil {
+		t.Fatalf("fast3 err = %v, want nil", err3)
+	}
+	arrived := <-fast3Arrived
+	if waited := arrived.Sub(fast3QueuedAt); waited <= reqTimeout {
+		t.Fatalf("fast3 real queue wait = %v, want > %v to prove Timeout excludes queue wait", waited, reqTimeout)
 	}
 }

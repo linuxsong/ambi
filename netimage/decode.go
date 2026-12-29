@@ -326,6 +326,13 @@ func safeMul64(a, b int64) (int64, bool) {
 	return a * b, true
 }
 
+func alignPage64(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return (n + (goPageSize - 1)) &^ (goPageSize - 1)
+}
+
 func safeAlignPage64(n int64) (int64, bool) {
 	if n <= 0 {
 		return 0, true
@@ -560,9 +567,12 @@ func buildTIFFBudgetInfo(tags tiffTagMap) (tiffBudgetInfo, error) {
 		return tiffBudgetInfo{}, tiff.UnsupportedError(fmt.Sprintf("compression value %d", comp))
 	}
 
-	bpsSlice := tags[tiffTagBitsPerSample]
-	if len(bpsSlice) == 0 {
+	bpsSlice, hasBPS := tags[tiffTagBitsPerSample]
+	if !hasBPS {
 		bpsSlice = []uint{1}
+	}
+	if len(bpsSlice) == 0 {
+		return tiffBudgetInfo{}, tiff.FormatError("BitsPerSample must not be 0")
 	}
 	bpp := bpsSlice[0]
 	if bpp == 0 {
@@ -805,8 +815,13 @@ func checkDecodeWorksetBudget(format string, cfg image.Config, data []byte) erro
 	if err := checkImageDimensions(cfg.Width, cfg.Height); err != nil {
 		return err
 	}
-	if format == "png" && isPNG16BitColorModel(cfg.ColorModel) {
-		return checkPNG16WorksetBudget(cfg, data)
+	switch format {
+	case "png":
+		if isPNG16BitColorModel(cfg.ColorModel) || cfg.ColorModel == color.NRGBAModel {
+			return checkPNGWorksetBudget(cfg, data)
+		}
+	case "jpeg":
+		return checkJPEGWorksetBudget(data)
 	}
 	return nil
 }
@@ -815,57 +830,206 @@ func isPNG16BitColorModel(cm color.Model) bool {
 	return cm == color.Gray16Model || cm == color.RGBA64Model || cm == color.NRGBA64Model
 }
 
-func checkPNG16WorksetBudget(cfg image.Config, data []byte) error {
-	encodedResident, ok := safeAlignPage64(int64(cap(data)))
-	if !ok {
-		return ErrImageTooLarge
-	}
+func checkPNGWorksetBudget(cfg image.Config, data []byte) error {
+	encodedResident := alignPage64(int64(cap(data)))
 	w := int64(cfg.Width)
 	h := int64(cfg.Height)
 	pixels := w * h
 
-	srcBPP := int64(8)
-	rowBytes := 1 + 8*w
-	if cfg.ColorModel == color.Gray16Model {
-		rowBytes = 1 + 2*w
-		if !pngGray16HasValidTRNS(data) {
-			srcBPP = 2
-		}
-	}
-
-	decodedSpan, ok := safeAlignPage64(pixels * srcBPP)
-	if !ok {
-		return ErrImageTooLarge
-	}
-	rowAligned, ok := safeAlignPage64(rowBytes)
-	if !ok {
-		return ErrImageTooLarge
-	}
-	scratch, ok := safeAdd64(rowAligned*2, pngDecodeFixedMargin)
-	if !ok {
-		return ErrImageTooLarge
-	}
+	srcBPP, rowBytes := pngBudgetLineParams(cfg.ColorModel, w, data)
+	decodedSpan := alignPage64(pixels * srcBPP)
+	scratch := alignPage64(rowBytes)*2 + pngDecodeFixedMargin
 	if isPNGAdam7(data) {
-		adam7H := (h + 1) / 2
-		adam7Raw, ok1 := safeMul64(srcBPP*w, adam7H)
-		if !ok1 {
-			return ErrImageTooLarge
+		scratch += alignPage64(srcBPP * w * ((h + 1) / 2))
+	}
+	targetRGBASpan := alignPage64(4 * pixels)
+	return verifyTwoPhaseBudget(encodedResident, decodedSpan, scratch, targetRGBASpan)
+}
+
+func pngBudgetLineParams(cm color.Model, w int64, data []byte) (srcBPP, rowBytes int64) {
+	switch cm {
+	case color.NRGBAModel:
+		return 4, 1 + 4*w
+	case color.Gray16Model:
+		if !pngGray16HasValidTRNS(data) {
+			return 2, 1 + 2*w
 		}
-		adam7Span, ok2 := safeAlignPage64(adam7Raw)
-		if !ok2 {
-			return ErrImageTooLarge
+		return 8, 1 + 2*w
+	default:
+		return 8, 1 + 8*w
+	}
+}
+
+type jpegCompInfo struct {
+	h int
+	v int
+}
+
+type jpegSOFInfo struct {
+	width       int
+	height      int
+	nComp       int
+	maxH        int
+	maxV        int
+	progressive bool
+	comps       [4]jpegCompInfo
+}
+
+func parseJPEGSOFInfo(data []byte) (jpegSOFInfo, bool) {
+	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
+		return jpegSOFInfo{}, false
+	}
+	i := 2
+	for i < len(data) {
+		marker, next, ok := nextJPEGMarker(data, i)
+		if !ok || marker == 0xd9 || marker == 0xda {
+			return jpegSOFInfo{}, false
 		}
-		scratch, ok = safeAdd64(scratch, adam7Span)
-		if !ok {
-			return ErrImageTooLarge
+		if (marker >= 0xd0 && marker <= 0xd8) || marker == 0x01 || marker == 0x00 {
+			i = next
+			continue
 		}
+		if next+2 > len(data) {
+			return jpegSOFInfo{}, false
+		}
+		segLen := int(binary.BigEndian.Uint16(data[next : next+2]))
+		if segLen < 2 || next+segLen > len(data) {
+			return jpegSOFInfo{}, false
+		}
+		if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+			return decodeJPEGSOFSegment(data[next+2:next+segLen], marker == 0xc2)
+		}
+		i = next + segLen
+	}
+	return jpegSOFInfo{}, false
+}
+
+func nextJPEGMarker(data []byte, i int) (marker byte, next int, ok bool) {
+	for i < len(data) && data[i] != 0xff {
+		i++
+	}
+	for i < len(data) && data[i] == 0xff {
+		i++
+	}
+	if i >= len(data) {
+		return 0, i, false
+	}
+	return data[i], i + 1, true
+}
+
+func decodeJPEGSOFSegment(payload []byte, progressive bool) (jpegSOFInfo, bool) {
+	if len(payload) < 6 {
+		return jpegSOFInfo{}, false
+	}
+	nComp := int(payload[5])
+	if (nComp != 1 && nComp != 3 && nComp != 4) || len(payload) != 6+3*nComp {
+		return jpegSOFInfo{}, false
+	}
+	info := jpegSOFInfo{
+		height:      int(binary.BigEndian.Uint16(payload[1:3])),
+		width:       int(binary.BigEndian.Uint16(payload[3:5])),
+		nComp:       nComp,
+		progressive: progressive,
+	}
+	for idx := range nComp {
+		hv := payload[6+3*idx+1]
+		h, v := int(hv>>4), int(hv&0x0f)
+		if nComp == 1 {
+			h, v = 1, 1
+		} else if h < 1 || h > 4 || v < 1 || v > 4 {
+			return jpegSOFInfo{}, false
+		}
+		info.comps[idx] = jpegCompInfo{h: h, v: v}
+		info.maxH = max(info.maxH, h)
+		info.maxV = max(info.maxV, v)
+	}
+	return info, info.width > 0 && info.height > 0 && info.maxH > 0 && info.maxV > 0
+}
+
+func checkJPEGWorksetBudget(data []byte) error {
+	info, ok := parseJPEGSOFInfo(data)
+	if !ok {
+		return nil
+	}
+	encodedResident := alignPage64(int64(cap(data)))
+	mxx := int64((info.width + 8*info.maxH - 1) / (8 * info.maxH))
+	myy := int64((info.height + 8*info.maxV - 1) / (8 * info.maxV))
+
+	planeSpan, blackSpan := jpegPlaneSpans(info, mxx, myy)
+	progSpan := jpegProgressiveCoeffSpan(info, mxx, myy)
+	targetRGBASpan := alignPage64(4 * int64(info.width) * int64(info.height))
+
+	return verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan, info.nComp)
+}
+
+func jpegPlaneSpans(info jpegSOFInfo, mxx, myy int64) (planeSpan, blackSpan int64) {
+	mcuW := int64(8*info.maxH) * mxx
+	mcuH := int64(8*info.maxV) * myy
+	yBytes := mcuW * mcuH
+	if info.nComp == 1 {
+		return alignPage64(yBytes), 0
 	}
 
-	targetRGBASpan, ok := safeAlignPage64(4 * pixels)
-	if !ok {
-		return ErrImageTooLarge
+	cBytes := yBytes
+	if isStandardJPEGSubsampling(info) {
+		cw := int64(8*info.comps[1].h) * mxx
+		ch := int64(8*info.comps[1].v) * myy
+		cBytes = cw * ch
 	}
-	return verifyTwoPhaseBudget(encodedResident, decodedSpan, scratch, targetRGBASpan)
+	planeSpan = alignPage64(yBytes + 2*cBytes)
+	if info.nComp == 4 {
+		kw := int64(8*info.comps[3].h) * mxx
+		kh := int64(8*info.comps[3].v) * myy
+		blackSpan = alignPage64(kw * kh)
+	}
+	return planeSpan, blackSpan
+}
+
+func isStandardJPEGSubsampling(info jpegSOFInfo) bool {
+	if info.comps[1] != info.comps[2] || info.maxH != info.comps[0].h || info.maxV != info.comps[0].v {
+		return false
+	}
+	if info.maxH%info.comps[1].h != 0 || info.maxV%info.comps[1].v != 0 {
+		return false
+	}
+	ratio := (info.maxH/info.comps[1].h)<<4 | (info.maxV / info.comps[1].v)
+	switch ratio {
+	case 0x11, 0x12, 0x21, 0x22, 0x41, 0x42:
+		return true
+	default:
+		return false
+	}
+}
+
+func jpegProgressiveCoeffSpan(info jpegSOFInfo, mxx, myy int64) int64 {
+	if !info.progressive {
+		return 0
+	}
+	const blockBytes = 256 // [64]int32 in Go image/jpeg
+	var total int64
+	for idx := range info.nComp {
+		hv := int64(info.comps[idx].h * info.comps[idx].v)
+		total += alignPage64(mxx * myy * hv * blockBytes)
+	}
+	return total
+}
+
+func verifyJPEGPhases(encodedResident, planeSpan, blackSpan, progSpan, targetRGBASpan int64, nComp int) error {
+	// Phase 1: decoding into YCbCr/Gray (+ blackPix for 4-comp) + progressive coefficient buffers.
+	decodeImgSpan := planeSpan + blackSpan
+	if err := verifyTwoPhaseBudget(encodedResident, decodeImgSpan, progSpan, 0); err != nil {
+		return err
+	}
+	// Phase 2: 4-comp applyBlack holds YCbCr + blackPix + CMYK (4 B/px) simultaneously,
+	// then toCanonicalRGBA holds CMYK + target RGBA simultaneously.
+	if nComp == 4 {
+		if err := verifyTwoPhaseBudget(encodedResident, decodeImgSpan, targetRGBASpan, 0); err != nil {
+			return err
+		}
+		return verifyTwoPhaseBudget(encodedResident, targetRGBASpan, 0, targetRGBASpan)
+	}
+	// Phase 2 for 1-comp / 3-comp: decoded planes + target RGBA coexist during conversion.
+	return verifyTwoPhaseBudget(encodedResident, planeSpan, 0, targetRGBASpan)
 }
 
 func isPNGAdam7(data []byte) bool {
@@ -919,30 +1083,48 @@ func verifyTwoPhaseBudget(encodedResident, decodedSpan, scratch, targetRGBASpan 
 	return nil
 }
 
-func checkPostDecodeWorksetBudget(data []byte, img image.Image) error {
+func checkPostDecodeWorksetBudget(data []byte, img image.Image, targetW, targetH int) error {
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if err := checkImageDimensions(w, h); err != nil {
 		return err
 	}
-	srcBPP := decodedImageBPP(img)
-	if srcBPP <= 4 && isCanonicalRGBAImage(img) {
+	if err := checkImageDimensions(targetW, targetH); err != nil {
+		return err
+	}
+	if isCanonicalRGBAImage(img) && targetW == w && targetH == h {
 		return nil
 	}
-	encodedResident, ok := safeAlignPage64(int64(cap(data)))
-	if !ok {
-		return ErrImageTooLarge
-	}
-	pixels := int64(w) * int64(h)
-	decodedSpan, ok := safeAlignPage64(pixels * srcBPP)
-	if !ok {
-		return ErrImageTooLarge
-	}
-	targetRGBASpan, ok := safeAlignPage64(4 * pixels)
-	if !ok {
-		return ErrImageTooLarge
-	}
+	encodedResident := alignPage64(int64(cap(data)))
+	decodedSpan := decodedImageSpan(img, w, h)
+	targetRGBASpan := alignPage64(4 * int64(targetW) * int64(targetH))
 	return verifyTwoPhaseBudget(encodedResident, decodedSpan, 0, targetRGBASpan)
+}
+
+func decodedImageSpan(img image.Image, w, h int) int64 {
+	switch s := img.(type) {
+	case *image.YCbCr:
+		return sumAlignedCaps(cap(s.Y), cap(s.Cb), cap(s.Cr))
+	case *image.NYCbCrA:
+		return sumAlignedCaps(cap(s.Y), cap(s.Cb), cap(s.Cr), cap(s.A))
+	default:
+		return alignPage64(int64(w) * int64(h) * decodedImageBPP(img))
+	}
+}
+
+func sumAlignedCaps(caps ...int) int64 {
+	var total int64
+	for _, c := range caps {
+		total += int64(c)
+	}
+	return alignPage64(total)
+}
+
+func composeGIFFirstFrame(firstFrame image.Image, canvasW, canvasH int) *image.RGBA {
+	canvas := image.NewRGBA(image.Rect(0, 0, canvasW, canvasH))
+	b := firstFrame.Bounds()
+	draw.Draw(canvas, b, firstFrame, b.Min, draw.Over)
+	return canvas
 }
 
 func decodedImageBPP(img image.Image) int64 {
@@ -1065,8 +1247,15 @@ func decodeImageBytes(ctx context.Context, data []byte, ignoreOrientation bool) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if err := checkPostDecodeWorksetBudget(data, img); err != nil {
+		targetW, targetH := img.Bounds().Dx(), img.Bounds().Dy()
+		if format == "gif" {
+			targetW, targetH = cfg.Width, cfg.Height
+		}
+		if err := checkPostDecodeWorksetBudget(data, img, targetW, targetH); err != nil {
 			return nil, err
+		}
+		if format == "gif" {
+			return composeGIFFirstFrame(img, cfg.Width, cfg.Height), nil
 		}
 		if format == "jpeg" && !ignoreOrientation {
 			if orient := jpegOrientation(data); orient >= 2 && orient <= 8 {

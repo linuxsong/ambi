@@ -76,11 +76,18 @@ func TestParseCachePolicyRFC9111(t *testing.T) {
 		t.Fatalf("no-store admission = %v, want cacheAdmitNoStore", p.admission)
 	}
 
-	// Quoted extension containing ", no-store" must NOT trigger no-store.
+	// Quoted extension containing ", no-store" must NOT trigger no-store, and
+	// valid quoted max-age with leading/trailing OWS + escaped quotes succeeds.
 	hQuoted := http.Header{}
-	hQuoted.Set("Cache-Control", `ext="a, no-store", max-age="120"`)
+	hQuoted.Set("Cache-Control", `ext="a, \"no-store\"", max-age= "120" 	 , public`)
 	if p := parseCachePolicy(hQuoted, reqTime, respTime); p.admission != cacheAdmitFresh {
 		t.Fatalf("quoted ext + quoted max-age admission = %v, want cacheAdmitFresh", p.admission)
+	}
+
+	// Malformed quoted max-age values must reject caching; subsequent directives like no-store still parse.
+	hJunkNoStore := http.Header{"Cache-Control": {`max-age="60"junk, no-store`}}
+	if p := parseCachePolicy(hJunkNoStore, reqTime, respTime); p.admission != cacheAdmitNoStore {
+		t.Fatalf("malformed quoted max-age + no-store admission = %v, want cacheAdmitNoStore", p.admission)
 	}
 
 	staleHeaders := []struct {
@@ -91,6 +98,9 @@ func TestParseCachePolicyRFC9111(t *testing.T) {
 		{"max_age_zero", http.Header{"Cache-Control": {"max-age=0"}}},
 		{"duplicate_max_age", http.Header{"Cache-Control": {"max-age=60", "max-age=120"}}},
 		{"bad_max_age", http.Header{"Cache-Control": {"max-age=abc"}}},
+		{"unclosed_quoted_max_age", http.Header{"Cache-Control": {`max-age="60`}}},
+		{"dangling_escape_quoted_max_age", http.Header{"Cache-Control": {`max-age="60\`}}},
+		{"trailing_junk_quoted_max_age", http.Header{"Cache-Control": {`max-age="60"junk`}}},
 		{"vary_star", http.Header{"Cache-Control": {"max-age=3600"}, "Vary": {"Accept-Encoding, *"}}},
 		{"invalid_date", http.Header{"Cache-Control": {"max-age=3600"}, "Date": {"not-a-date"}}},
 		{"duplicate_date", http.Header{"Cache-Control": {"max-age=3600"}, "Date": {reqTime.Format(http.TimeFormat), respTime.Format(http.TimeFormat)}}},

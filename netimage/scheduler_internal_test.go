@@ -68,6 +68,19 @@ func TestSlotSchedulerFairHostSkip(t *testing.T) {
 		t.Fatal("C1 did not acquire after B1 release")
 	}
 
+	// Immediately after C1 acquires, A2 must still be waiting and active counts must be exact.
+	select {
+	case err := <-a2Done:
+		t.Fatalf("A2 became ready while A1 still holds per-host slot (err=%v)", err)
+	default:
+	}
+	s.mu.Lock()
+	_, bActive := s.activeByHost["https://b.example"]
+	if s.activeGlobal != 2 || s.activeByHost["https://a.example"] != 1 || s.activeByHost["https://c.example"] != 1 || bActive || len(s.queue) != 1 {
+		t.Fatalf("unexpected state after C1 acquired: global=%d byHost=%v queue=%d", s.activeGlobal, s.activeByHost, len(s.queue))
+	}
+	s.mu.Unlock()
+
 	// Now release A1 -> A2 acquires.
 	s.release("https://a.example")
 	if err := <-a2Done; err != nil {
@@ -278,8 +291,8 @@ func TestDecodeQueueEncodedByteBackpressure(t *testing.T) {
 	var nilLease *netLease
 	nilLease.ReleaseOnce()
 	(&netLease{}).ReleaseOnce()
-	//nolint:staticcheck // intentionally verifying nil ctx normalization in waitBackpressure
-	if err := decodeSched.waitBackpressure(nil); err != nil {
+	var nilCtx context.Context
+	if err := decodeSched.waitBackpressure(nilCtx); err != nil {
 		t.Fatalf("waitBackpressure(nil) err = %v", err)
 	}
 

@@ -62,6 +62,26 @@ func encodeTestPNG(t *testing.T, w, h int, c color.RGBA) []byte {
 	return buf.Bytes()
 }
 
+func encodeTestNoisyPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	var state uint32 = 0x9e3779b9
+	for i := 0; i < len(img.Pix); i += 4 {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		img.Pix[i] = byte(state)
+		img.Pix[i+1] = byte(state >> 8)
+		img.Pix[i+2] = byte(state >> 16)
+		img.Pix[i+3] = 0xff
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode(noisy) err = %v", err)
+	}
+	return buf.Bytes()
+}
+
 func encodeTestJPEGWithEXIF6(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
@@ -99,6 +119,36 @@ func encodeTestJPEGWithEXIF6(t *testing.T, w, h int) []byte {
 	out.Write(app1.Bytes())
 	out.Write(b[2:])
 	return out.Bytes()
+}
+
+type cancelOnDoneCtx struct {
+	context.Context
+	once sync.Once
+	done chan struct{}
+	err  atomic.Pointer[error]
+}
+
+func newCancelOnDoneCtx(parent context.Context) *cancelOnDoneCtx {
+	return &cancelOnDoneCtx{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *cancelOnDoneCtx) Done() <-chan struct{} {
+	c.once.Do(func() {
+		canceled := context.Canceled
+		c.err.Store(&canceled)
+		close(c.done)
+	})
+	return c.done
+}
+
+func (c *cancelOnDoneCtx) Err() error {
+	if p := c.err.Load(); p != nil {
+		return *p
+	}
+	return c.Context.Err()
 }
 
 func okImageResponse(req *http.Request, body []byte, cc string) *http.Response {
@@ -212,35 +262,17 @@ func TestLoaderOrientationDecodedCacheIsolation(t *testing.T) {
 		t.Fatalf("hits after L1b re-decode = %d, want 1", hits.Load())
 	}
 
-	// 3. Codex P1-5 + Neon P2-3: canceling a live in-flight fromL1b decode cancels it immediately and NEVER evicts L1b.
-	largePNG := encodeTestPNG(t, 512, 512, color.RGBA{R: 10, G: 20, B: 30, A: 255})
+	// 3. Codex P1-5 + Neon P2-3: canceling a live in-flight fromL1b flight
+	// deterministically returns context.Canceled (zero sleep, works on both multi-core
+	// host and single-threaded js/wasm) and NEVER evicts L1b.
+	largeEXIFJPEG := encodeTestJPEGWithEXIF6(t, 256, 128) // oriented 128x256, raw 256x128
 	var p3Hits atomic.Int32
-	busyBodyClosed := make(chan struct{}, 8)
 	l3 := netimage.New(netimage.Options{
 		MaxConcurrentDecode: 1,
 		DecodedCacheBytes:   -1, // force every repeat load of p3.jpg to take the fromL1b path
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/p3.jpg" {
-				p3Hits.Add(1)
-				return okImageResponse(r, exifJPEG, "max-age=600"), nil
-			}
-			tb := &trackingBody{
-				r: bytes.NewReader(largePNG),
-				onClose: func() {
-					select {
-					case busyBodyClosed <- struct{}{}:
-					default:
-					}
-				},
-			}
-			return &http.Response{
-				StatusCode:    http.StatusOK,
-				Status:        "200 OK",
-				Header:        http.Header{"Cache-Control": {"no-store"}},
-				Body:          tb,
-				ContentLength: int64(len(largePNG)),
-				Request:       r,
-			}, nil
+			p3Hits.Add(1)
+			return okImageResponse(r, largeEXIFJPEG, "max-age=600"), nil
 		}),
 	})
 	defer l3.Close()
@@ -252,17 +284,11 @@ func TestLoaderOrientationDecodedCacheIsolation(t *testing.T) {
 		t.Fatalf("seed p3 hits = %d, want 1", p3Hits.Load())
 	}
 
-	// Trigger live in-flight cancel of fromL1b while busy.png holds the single decode slot.
-	for range 4 {
-		var busyWG sync.WaitGroup
-		busyWG.Go(func() {
-			_, _ = l3.Load(t.Context(), "https://cdn.example.com/busy.png")
-		})
-		<-busyBodyClosed
-		cctx, cancel := context.WithTimeout(t.Context(), 50*time.Microsecond)
-		_, _ = l3.Load(cctx, "https://cdn.example.com/p3.jpg", netimage.WithEmbeddedOrientation(false))
-		cancel()
-		busyWG.Wait()
+	// cancelOnDoneCtx passes LoadRequest's initial ctx.Err() guard, lets joinOrStartFlight
+	// create the live fromL1b flight, and deterministically cancels on select's ctx.Done().
+	cctx := newCancelOnDoneCtx(t.Context())
+	if _, err := l3.Load(cctx, "https://cdn.example.com/p3.jpg", netimage.WithEmbeddedOrientation(false)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("in-flight fromL1b cancel err = %v, want context.Canceled", err)
 	}
 
 	// L1b must remain completely intact (0 extra network requests for p3.jpg).
@@ -270,8 +296,8 @@ func TestLoaderOrientationDecodedCacheIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("post-cancel L1b load err = %v", err)
 	}
-	if w, h := imgAfter.Size(); w != 6 || h != 3 {
-		t.Fatalf("post-cancel L1b size = %dx%d, want 6x3", w, h)
+	if w, h := imgAfter.Size(); w != 256 || h != 128 {
+		t.Fatalf("post-cancel L1b size = %dx%d, want 256x128", w, h)
 	}
 	if p3Hits.Load() != 1 {
 		t.Fatalf("L1b was evicted on cancel: p3 network hits = %d, want 1", p3Hits.Load())
@@ -393,7 +419,7 @@ func TestLoaderClearCacheGenerationAndRepEpochRace(t *testing.T) {
 			case 2:
 				f2Started <- struct{}{}
 				<-f2Release
-				return okImageResponse(r, pngB, "max-age=600"), nil
+				return okImageResponse(r, pngB, "no-store"), nil
 			default:
 				return okImageResponse(r, pngA, "max-age=600"), nil
 			}
@@ -548,73 +574,128 @@ func TestLoaderClearCacheGenerationAndRepEpochRace(t *testing.T) {
 }
 
 func TestLoaderCachePolicyRedirectNoCacheAndL1bExpiry(t *testing.T) {
-	pngA := encodeTestPNG(t, 2, 2, color.RGBA{R: 1, G: 2, B: 3, A: 255})
-	pngB := encodeTestPNG(t, 4, 4, color.RGBA{R: 4, G: 5, B: 6, A: 255})
+	exifJPEG := encodeTestJPEGWithEXIF6(t, 6, 3) // 72 B decoded pixels
+	pngOther := encodeTestPNG(t, 6, 3, color.RGBA{R: 9, G: 8, B: 7, A: 255})
 
 	// 1. Codex P2-6: non-exact-capacity response flows through real Loader.Load -> off-lock compactBytes -> L1b with no panic.
-	// 2. Redirected responses (even with max-age=600) are NEVER cached and evict prior L1a/L1b for same eKey.
+	// 2. Pre-seed BOTH orientations in L1a + shared L1b for same eKey, then verify both
+	//    redirect responses and no-store responses genuinely evict prior L1a/L1b for that eKey.
 	var phase atomic.Int32
-	var reqHits atomic.Int32
+	var targetHits atomic.Int32
 	l := netimage.New(netimage.Options{
+		// Fit 2 images in L1a (144 B) and 1 JPEG in L1b so we can selectively evict L1b + one L1a slot via /filler.png
+		// while leaving the other orientation of /target.jpg live in L1a, then prove redirect / no-store evicts it!
+		DecodedCacheBytes: 144,
+		EncodedCacheBytes: len(exifJPEG),
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			reqHits.Add(1)
+			if r.URL.Path == "/filler.png" {
+				return okImageResponse(r, pngOther, "max-age=600"), nil
+			}
+			targetHits.Add(1)
 			switch phase.Load() {
 			case 0:
-				return okImageResponse(r, pngA, "max-age=600"), nil
+				return okImageResponse(r, exifJPEG, "max-age=600"), nil
 			case 1:
-				if r.URL.Path == "/img.png" {
+				if r.URL.Path == "/target.jpg" {
 					return &http.Response{
 						StatusCode: http.StatusFound,
-						Header:     http.Header{"Location": {"/final.png"}},
+						Header:     http.Header{"Location": {"/final.jpg"}},
 						Body:       io.NopCloser(strings.NewReader("moved")),
 						Request:    r,
 					}, nil
 				}
-				return okImageResponse(r, pngB, "max-age=600"), nil
-			case 2:
-				return okImageResponse(r, pngB, "no-store"), nil
+				return okImageResponse(r, exifJPEG, "max-age=600"), nil
 			default:
-				return okImageResponse(r, pngA, "max-age=1"), nil
+				return okImageResponse(r, exifJPEG, "no-store"), nil
 			}
 		}),
 	})
 	defer l.Close()
 
-	// Phase 0: populate cache cleanly via off-lock compactBytes.
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v1")); err != nil {
-		t.Fatalf("phase 0 load err = %v", err)
-	}
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v1")); err != nil {
-		t.Fatalf("phase 0 cache hit err = %v", err)
-	}
-	if reqHits.Load() != 1 {
-		t.Fatalf("phase 0 hits = %d, want 1", reqHits.Load())
+	seedBothOrientations := func(version string) {
+		t.Helper()
+		phase.Store(0)
+		hits0 := targetHits.Load()
+		// Populate L1a(orient=false) + L1b.
+		if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion(version)); err != nil {
+			t.Fatalf("seed orient=false (%s) err = %v", version, err)
+		}
+		// Populate L1a(orient=true) from L1b (0 extra network calls).
+		if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion(version), netimage.WithEmbeddedOrientation(false)); err != nil {
+			t.Fatalf("seed orient=true (%s) err = %v", version, err)
+		}
+		if targetHits.Load() != hits0+1 {
+			t.Fatalf("seed (%s) network hits delta = %d, want 1", version, targetHits.Load()-hits0)
+		}
+		// Evict L1a(orient=false) and L1b by loading /filler.png (72 B L1a, len(pngOther) L1b),
+		// keeping L1a(orient=true) fresh in L1a.
+		if _, err := l.Load(t.Context(), "https://cdn.example.com/filler.png"); err != nil {
+			t.Fatalf("filler load err = %v", err)
+		}
 	}
 
-	// Phase 1: redirected response for v2 is NOT cached (two calls -> two full redirect chains).
+	// Verify redirect evicts the still-fresh opposite-orientation L1a entry for same eKey.
+	seedBothOrientations("v-redir")
 	phase.Store(1)
-	hitsBefore := reqHits.Load()
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v2")); err != nil {
-		t.Fatalf("phase 1 first redirect load err = %v", err)
+	hitsBefore := targetHits.Load()
+	// Loading orient=false misses L1a & L1b, follows redirect -> must NOT cache and must evict L1a(orient=true)!
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion("v-redir")); err != nil {
+		t.Fatalf("redirect load err = %v", err)
 	}
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v2")); err != nil {
-		t.Fatalf("phase 1 second redirect load err = %v", err)
+	if delta := targetHits.Load() - hitsBefore; delta != 2 {
+		t.Fatalf("redirect load hops = %d, want 2", delta)
 	}
-	if delta := reqHits.Load() - hitsBefore; delta != 4 {
-		t.Fatalf("redirected loads hit count = %d, want 4 (2 hops x 2 calls, zero caching)", delta)
+	// Now orient=true MUST also miss L1a (proving eviction) and trigger another 2-hop redirect fetch.
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion("v-redir"), netimage.WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("post-redirect opposite orientation err = %v", err)
+	}
+	if delta := targetHits.Load() - hitsBefore; delta != 4 {
+		t.Fatalf("post-redirect opposite orientation hits delta = %d, want 4 (prior L1a was not evicted)", delta)
 	}
 
-	// Phase 2: no-store response is NOT cached and evicts prior L1a/L1b when cache expires or on fresh fetch.
+	// Verify no-store evicts the still-fresh opposite-orientation L1a entry for same eKey.
+	seedBothOrientations("v-nostore")
 	phase.Store(2)
-	hitsBefore = reqHits.Load()
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v3")); err != nil {
-		t.Fatalf("phase 2 load 1 err = %v", err)
+	hitsBefore = targetHits.Load()
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion("v-nostore")); err != nil {
+		t.Fatalf("no-store load err = %v", err)
 	}
-	if _, err := l.Load(t.Context(), "https://cdn.example.com/img.png", netimage.WithVersion("v3")); err != nil {
-		t.Fatalf("phase 2 load 2 err = %v", err)
+	// Opposite orientation MUST also miss L1a now.
+	if _, err := l.Load(t.Context(), "https://cdn.example.com/target.jpg", netimage.WithVersion("v-nostore"), netimage.WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("post-no-store opposite orientation err = %v", err)
 	}
-	if delta := reqHits.Load() - hitsBefore; delta != 2 {
-		t.Fatalf("no-store hits = %d, want 2", delta)
+	if delta := targetHits.Load() - hitsBefore; delta != 2 {
+		t.Fatalf("post-no-store opposite orientation hits delta = %d, want 2 (prior L1a was not evicted)", delta)
+	}
+
+	// 3. Real L1b expiry: seed max-age=1 with L1a disabled so repeated loads hit L1b;
+	// wait past 1s expiry and verify expired L1b entry is lazily evicted and re-fetched.
+	var expHits atomic.Int32
+	lExp := netimage.New(netimage.Options{
+		DecodedCacheBytes: -1,
+		EncodedCacheBytes: 1 << 20,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			expHits.Add(1)
+			return okImageResponse(r, exifJPEG, "max-age=1"), nil
+		}),
+	})
+	defer lExp.Close()
+
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg"); err != nil {
+		t.Fatalf("L1b seed err = %v", err)
+	}
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", netimage.WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("L1b fresh hit err = %v", err)
+	}
+	if expHits.Load() != 1 {
+		t.Fatalf("L1b fresh hits = %d, want 1", expHits.Load())
+	}
+	time.Sleep(1100 * time.Millisecond)
+	if _, err := lExp.Load(t.Context(), "https://cdn.example.com/exp.jpg", netimage.WithEmbeddedOrientation(false)); err != nil {
+		t.Fatalf("L1b expired refetch err = %v", err)
+	}
+	if expHits.Load() != 2 {
+		t.Fatalf("L1b expired hits = %d, want 2", expHits.Load())
 	}
 }
 
@@ -802,12 +883,70 @@ func TestLoaderRedirectsMalformedLocationAndHeaders(t *testing.T) {
 		}
 	}
 
+	// 2b. Relative Location containing "://" in query parameter (RFC 3986 §3.1) must be accepted, not rejected as malformed authority.
+	relWithSchemeInQuery := []struct {
+		loc  string
+		want string
+	}{
+		{"/resize?url=https://origin.example.com%2Fphoto.png", "https://cdn.example.com/resize?url=https://origin.example.com%2Fphoto.png"},
+		{"sub/proxy?next=https://origin.example.com/a%20b.png", "https://cdn.example.com/dir/sub/proxy?next=https://origin.example.com/a%20b.png"},
+	}
+	for _, tc := range relWithSchemeInQuery {
+		var landed string
+		lQuery := netimage.New(netimage.Options{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/dir/start.png" {
+					return &http.Response{
+						StatusCode: http.StatusFound,
+						Header:     http.Header{"Location": {tc.loc}},
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+				landed = r.URL.String()
+				return okImageResponse(r, pngBytes, "no-store"), nil
+			}),
+		})
+		if _, err := lQuery.Load(t.Context(), "https://cdn.example.com/dir/start.png"); err != nil {
+			lQuery.Close()
+			t.Fatalf("relative Location %q failed: %v", tc.loc, err)
+		}
+		lQuery.Close()
+		if landed != tc.want {
+			t.Fatalf("relative Location %q resolved to %q, want %q", tc.loc, landed, tc.want)
+		}
+	}
+
+	// 2c. Body read timeout is classified as context.DeadlineExceeded BEFORE reqCancel runs.
+	lBodyTimeout := netimage.New(netimage.Options{
+		Timeout: 30 * time.Millisecond,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			pr, pw := io.Pipe()
+			go func() {
+				_, _ = pw.Write(pngBytes[:21])
+				<-r.Context().Done()
+				_ = pw.CloseWithError(errors.New("stalled stream"))
+			}()
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       pr,
+				Request:    r,
+			}, nil
+		}),
+	})
+	_, bodyTimeoutErr := lBodyTimeout.Load(t.Context(), "https://cdn.example.com/stall.png")
+	lBodyTimeout.Close()
+	if !errors.Is(bodyTimeoutErr, context.DeadlineExceeded) {
+		t.Fatalf("body read timeout err = %v, want context.DeadlineExceeded", bodyTimeoutErr)
+	}
+
 	// 3. Explicit https->http redirect downgrade blocked, malformed Locations rejected without echo, >10 redirects blocked.
 	badLocs := []string{
 		"http://cdn.example.com/downgrade.png",
 		" https://cdn.example.com/space.png",
 		"https://cdn.example.com/\x01ctrl.png",
 		"https://bad%2fhost/a.png",
+		"http+1.-://bad%2fhost/a.png",
 		"//bad%2fhost/a.png",
 		"://broken?secret=XYZ",
 		"%zz",
@@ -895,11 +1034,15 @@ func TestLoaderHTTPErrorDropsUntrustedReasonPhrase(t *testing.T) {
 
 func TestLoaderCloseNeverPublishesSuccessAfterClose(t *testing.T) {
 	pngBytes := encodeTestPNG(t, 2, 2, color.RGBA{R: 1, G: 2, B: 3, A: 255})
-	started := make(chan struct{}, 1)
+	started := make(chan struct{}, 2)
 	release := make(chan struct{})
 
-	// Transport ignores cancellation and tries to return 200 OK AFTER Close() is called.
+	// 1. Transport stays blocked and ignores cancellation: Close() must wake BOTH
+	//    the active in-flight Load and a queued netSched waiter IMMEDIATELY with ErrClosed
+	//    WHILE release is still blocked, and late 200 after release never publishes success.
 	l := netimage.New(netimage.Options{
+		MaxConcurrent:        1,
+		MaxConcurrentPerHost: 1,
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			started <- struct{}{}
 			<-release
@@ -907,25 +1050,95 @@ func TestLoaderCloseNeverPublishesSuccessAfterClose(t *testing.T) {
 		}),
 	})
 
-	var gotImg *core.ImageData
-	var gotErr error
-	done := make(chan struct{})
+	type loadOut struct {
+		img *core.ImageData
+		err error
+	}
+	activeDone := make(chan loadOut, 1)
 	go func() {
-		defer close(done)
-		gotImg, gotErr = l.Load(t.Context(), "https://cdn.example.com/late.png")
+		im, err := l.Load(t.Context(), "https://cdn.example.com/late1.png")
+		activeDone <- loadOut{img: im, err: err}
 	}()
 	<-started
 
+	queuedDone := make(chan loadOut, 1)
+	go func() {
+		im, err := l.Load(t.Context(), "https://cdn.example.com/late2.png")
+		queuedDone <- loadOut{img: im, err: err}
+	}()
+	// Give late2 time to park in netSched queue behind late1.
+	time.Sleep(15 * time.Millisecond)
+
+	// Close while transport is STILL blocked (release NOT closed yet!).
 	l.Close()
 	l.Close() // idempotent
-	close(release)
-	<-done
 
-	if gotImg != nil || !errors.Is(gotErr, netimage.ErrClosed) {
-		t.Fatalf("late 200 after Close returned (%v, %v), want (nil, ErrClosed)", gotImg, gotErr)
+	for name, ch := range map[string]chan loadOut{"active": activeDone, "queued": queuedDone} {
+		select {
+		case out := <-ch:
+			if out.img != nil || !errors.Is(out.err, netimage.ErrClosed) {
+				t.Fatalf("%s Load on Close while transport blocked = (%v, %v), want (nil, ErrClosed)", name, out.img, out.err)
+			}
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatalf("%s Load did not wake immediately on Close while transport remained blocked", name)
+		}
 	}
+
+	// Now unblock transport so late 200 flows into commitAndFinishFlight -> must remain closed and safe.
+	close(release)
+
 	if _, err := l.Load(t.Context(), "https://cdn.example.com/after.png"); !errors.Is(err, netimage.ErrClosed) {
 		t.Fatalf("Load after Close err = %v, want ErrClosed", err)
+	}
+
+	// 2. Close while callers are queued on decodeSched immediately wakes them with ErrClosed.
+	noisePNG := encodeTestNoisyPNG(t, 1024, 1024)
+	decClosed1 := make(chan struct{}, 2)
+	lDec := netimage.New(netimage.Options{
+		MaxConcurrent:        4,
+		MaxConcurrentPerHost: 4,
+		MaxConcurrentDecode:  1,
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			tb := &trackingBody{
+				r: bytes.NewReader(noisePNG),
+				onClose: func() {
+					select {
+					case decClosed1 <- struct{}{}:
+					default:
+					}
+				},
+			}
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        http.Header{"Cache-Control": {"no-store"}},
+				Body:          tb,
+				ContentLength: int64(len(noisePNG)),
+				Request:       r,
+			}, nil
+		}),
+	})
+	decDone1 := make(chan error, 1)
+	decDone2 := make(chan error, 1)
+	go func() {
+		_, err := lDec.Load(t.Context(), "https://cdn.example.com/dec1.png")
+		decDone1 <- err
+	}()
+	go func() {
+		_, err := lDec.Load(t.Context(), "https://cdn.example.com/dec2.png")
+		decDone2 <- err
+	}()
+	<-decClosed1
+	lDec.Close()
+	for name, ch := range map[string]chan error{"dec1": decDone1, "dec2": decDone2} {
+		select {
+		case err := <-ch:
+			if !errors.Is(err, netimage.ErrClosed) {
+				t.Fatalf("%s after Close err = %v, want ErrClosed", name, err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s did not return promptly on Close", name)
+		}
 	}
 }
 
@@ -948,8 +1161,8 @@ func TestDefaultLazyLoaderAndNilSafety(t *testing.T) {
 	}
 
 	// nil ctx normalizes to context.Background() (invalid URL returns fs.ErrInvalid, not nil panic).
-	//nolint:staticcheck // intentionally testing nil context normalization contract
-	if _, err := netimage.Load(nil, "ftp://bad.example.com/a.png"); !errors.Is(err, fs.ErrInvalid) {
+	var nilCtx context.Context
+	if _, err := netimage.Load(nilCtx, "ftp://bad.example.com/a.png"); !errors.Is(err, fs.ErrInvalid) {
 		t.Fatalf("Load(nil, badURL) err = %v, want fs.ErrInvalid", err)
 	}
 

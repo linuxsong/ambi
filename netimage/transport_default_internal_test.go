@@ -45,6 +45,19 @@ func TestDefaultTransportDialControlAndRealtimeProxy(t *testing.T) {
 	if !errors.Is(dialErr, ErrHostBlocked) {
 		t.Fatalf("pubTr.DialContext(loopback) err = %v, want ErrHostBlocked", dialErr)
 	}
+
+	// Post-DNS Control must also block hostname "localhost:<port>" with zero accepted connections.
+	_, port, splitErr := net.SplitHostPort(ln.Addr().String())
+	if splitErr != nil {
+		t.Fatalf("SplitHostPort err = %v", splitErr)
+	}
+	connHost, dialHostErr := pubTr.DialContext(t.Context(), "tcp4", net.JoinHostPort("localhost", port))
+	if connHost != nil {
+		_ = connHost.Close()
+	}
+	if !errors.Is(dialHostErr, ErrHostBlocked) {
+		t.Fatalf("pubTr.DialContext(localhost) err = %v, want ErrHostBlocked", dialHostErr)
+	}
 	if got := accepted.Load(); got != 0 {
 		t.Fatalf("listener accepted %d connections, want 0", got)
 	}

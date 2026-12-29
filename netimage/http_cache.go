@@ -125,16 +125,17 @@ func scanCacheControlLine(line string, cc *parsedCacheControl) {
 		name := strings.ToLower(strings.Trim(line[nameStart:i], " \t"))
 		hasVal := false
 		val := ""
+		valOK := true
 		if i < len(line) && line[i] == '=' {
 			i++
 			hasVal = true
-			val, i = readCacheControlValue(line, i)
+			val, i, valOK = readCacheControlValue(line, i)
 		}
-		applyCacheControlDirective(cc, name, val, hasVal)
+		applyCacheControlDirective(cc, name, val, hasVal, valOK)
 	}
 }
 
-func readCacheControlValue(line string, i int) (string, int) {
+func readCacheControlValue(line string, i int) (val string, next int, ok bool) {
 	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
 		i++
 	}
@@ -145,32 +146,47 @@ func readCacheControlValue(line string, i int) (string, int) {
 	for i < len(line) && line[i] != ',' {
 		i++
 	}
-	return strings.Trim(line[start:i], " \t"), i
+	return strings.Trim(line[start:i], " \t"), i, true
 }
 
-func readQuotedCacheControlValue(line string, i int) (string, int) {
+func readQuotedCacheControlValue(line string, i int) (val string, next int, ok bool) {
 	var b strings.Builder
+	closed := false
 	for i < len(line) {
 		c := line[i]
-		if c == '\\' && i+1 < len(line) {
+		if c == '\\' {
+			if i+1 >= len(line) {
+				return "", len(line), false
+			}
 			b.WriteByte(line[i+1])
 			i += 2
 			continue
 		}
 		if c == '"' {
 			i++
+			closed = true
 			break
 		}
 		b.WriteByte(c)
 		i++
 	}
+	if !closed {
+		return "", i, false
+	}
+	validTrailing := true
 	for i < len(line) && line[i] != ',' {
+		if line[i] != ' ' && line[i] != '\t' {
+			validTrailing = false
+		}
 		i++
 	}
-	return b.String(), i
+	if !validTrailing {
+		return "", i, false
+	}
+	return b.String(), i, true
 }
 
-func applyCacheControlDirective(cc *parsedCacheControl, name, val string, hasVal bool) {
+func applyCacheControlDirective(cc *parsedCacheControl, name, val string, hasVal, valOK bool) {
 	switch name {
 	case "no-store":
 		cc.hasNoStore = true
@@ -178,7 +194,7 @@ func applyCacheControlDirective(cc *parsedCacheControl, name, val string, hasVal
 		cc.hasNoCache = true
 	case "max-age":
 		cc.maxAgeCount++
-		if cc.maxAgeCount > 1 || !hasVal {
+		if cc.maxAgeCount > 1 || !hasVal || !valOK {
 			cc.invalidMaxAge = true
 			return
 		}

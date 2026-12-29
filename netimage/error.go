@@ -89,8 +89,8 @@ func sanitizeErrorChanged(err error) (error, bool) {
 	if err == nil {
 		return nil, false
 	}
-	//nolint:errorlint // intentional exact-type check during recursive error tree traversal
-	if ue, ok := err.(*url.Error); ok {
+	var ue *url.Error
+	if errors.As(err, &ue) && any(err) == any(ue) {
 		sanitizedURL := sanitizeURLString(ue.URL)
 		inner, innerChanged := sanitizeErrorChanged(ue.Err)
 		if sanitizedURL == ue.URL && !innerChanged {

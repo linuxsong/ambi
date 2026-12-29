@@ -1,0 +1,379 @@
+package core
+
+import (
+	"math"
+	"slices"
+
+	"github.com/linuxsong/ambi/internal/text"
+)
+
+// --- Content coordinate geometry, clip checks, and continuous hit-testing ---
+
+func nodeScrollShiftFromAncestors(t *treeStore, n *RenderNode, scale float32) Point {
+	if t == nil || n == nil {
+		return Point{}
+	}
+	s := normalizeScale(scale)
+	var shift Point
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				shift = shift.Add(sc.presentedScrollShift(s))
+			}
+		}
+	}
+	return shift
+}
+
+func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, scale float32) (contentPt Point, inside bool) {
+	if t == nil || target == nil {
+		return Point{}, false
+	}
+	var pathBuf [16]*RenderNode
+	path := pathBuf[:0]
+	for cur := target; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		path = append(path, cur)
+	}
+	s := normalizeScale(scale)
+	curPt := winPos
+	for _, cur := range slices.Backward(path) {
+		if cur != target {
+			if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
+				return Point{}, false
+			}
+			if cur.flags&flagScrollable != 0 {
+				if sc := cur.scrollCold(); sc != nil {
+					curPt = curPt.Add(sc.presentedScrollShift(s))
+				}
+			}
+			continue
+		}
+		rs, _ := cur.effectiveResolvedStyle()
+		radii := resolvedRadii(rs, cur.effectiveLayoutDir())
+		if !pointInRoundedRect(cur.bounds, radii, curPt) {
+			return curPt, false
+		}
+		return curPt, true
+	}
+	return curPt, false
+}
+
+func textSelectionLineRectsInContentCoords(n *RenderNode, sa, sb int, scale float32, dst []Rect) []Rect {
+	if n == nil || n.cold == nil || n.cold.text == nil || sa >= sb {
+		return dst
+	}
+	tc := n.cold.text
+	if tc.para == nil || tc.redacted {
+		return dst
+	}
+	scale = normalizeScale(scale)
+	invScale := 1 / scale
+	contentX, contentY, availW := textContentBox(n)
+	var extBuf [8]text.Extent
+	for li := range tc.para.Lines {
+		line := &tc.para.Lines[li]
+		if line.End <= sa || line.Start >= sb {
+			continue
+		}
+		ls := max(sa, line.Start)
+		le := min(sb, line.End)
+		if ls >= le {
+			continue
+		}
+		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		exts := line.AppendRangeExtents(extBuf[:0], ls, le)
+		for _, ex := range exts {
+			w := (ex.Right - ex.Left) * invScale
+			if w <= 0 || lineH <= 0 {
+				continue
+			}
+			dst = append(dst, Rect{
+				X:      originX + ex.Left*invScale,
+				Y:      lineTop,
+				Width:  w,
+				Height: lineH,
+			})
+		}
+	}
+	return dst
+}
+
+type textLineHitResult struct {
+	node   *RenderNode
+	offset int
+	found  bool
+}
+
+func hitTestTextNodeLines(
+	p *framePipeline,
+	n *RenderNode,
+	contentPt Point,
+	visContentBox Rect,
+	scale float32,
+) (offset int, dy, dx float32, ok bool) {
+	if n == nil || n.cold == nil || n.cold.text == nil || n.cold.text.redacted {
+		return 0, 0, 0, false
+	}
+	tc := n.cold.text
+	if tc.para == nil {
+		p.ensureTextParagraphForBounds(n, scale)
+	}
+	para := tc.para
+	if para == nil {
+		return 0, 0, 0, false
+	}
+	scale = normalizeScale(scale)
+	invScale := 1 / scale
+	contentX, contentY, availW := textContentBox(n)
+	if len(para.Lines) == 0 {
+		dy = axisDist(contentPt.Y, visContentBox.Y, visContentBox.Y+visContentBox.Height)
+		dx = axisDist(contentPt.X, visContentBox.X, visContentBox.X+visContentBox.Width)
+		return 0, dy, dx, true
+	}
+	bestDY := float32(math.Inf(1))
+	bestDX := float32(math.Inf(1))
+	bestLineIdx := -1
+	var bestOriginX float32
+	for li := range para.Lines {
+		line := &para.Lines[li]
+		originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+		lineW := line.Width * invScale
+		lineRect := Rect{X: originX, Y: lineTop, Width: max(lineW, 1), Height: max(lineH, 1)}
+		if !visContentBox.Empty() && lineRect.Intersect(visContentBox).Empty() {
+			continue
+		}
+		curDY := axisDist(contentPt.Y, lineTop, lineTop+lineH)
+		curDX := axisDist(contentPt.X, originX, originX+lineW)
+		if curDY < bestDY || (curDY == bestDY && curDX < bestDX) {
+			bestDY = curDY
+			bestDX = curDX
+			bestLineIdx = li
+			bestOriginX = originX
+		}
+	}
+	if bestLineIdx < 0 {
+		return 0, 0, 0, false
+	}
+	line := &para.Lines[bestLineIdx]
+	lineLocalPhysX := (contentPt.X - bestOriginX) * scale
+	off, _ := line.IndexAtX(lineLocalPhysX)
+	return off, bestDY, bestDX, true
+}
+
+func axisDist(v, lo, hi float32) float32 {
+	if v < lo {
+		return lo - v
+	}
+	if v > hi {
+		return v - hi
+	}
+	return 0
+}
+
+func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos Point) textLineHitResult {
+	if p == nil || p.tree == nil || scopeRoot == nil {
+		return textLineHitResult{}
+	}
+	t := p.tree
+	parts := p.cachedScopeParticipants(scopeRoot, nil)
+	if len(parts) == 0 {
+		return textLineHitResult{}
+	}
+	scale := normalizeScale(t.presentedScale)
+
+	// Pass 1: direct hit inside a participant's rounded bounds and all ancestor clips.
+	for _, part := range parts {
+		contentPt, inside := pointInNodeRoundedAndClips(t, part, winPos, scale)
+		if !inside {
+			continue
+		}
+		shift := nodeScrollShiftFromAncestors(t, part, scale)
+		visWin := nodeWindowVisibleRect(t, part)
+		if visWin.Empty() {
+			continue
+		}
+		visContent := shiftRect(visWin, shift.X, shift.Y)
+		if off, _, _, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale); ok {
+			return textLineHitResult{node: part, offset: off, found: true}
+		}
+	}
+
+	// Pass 2: continuous nearest visible line projection across gaps and margins.
+	bestDY := float32(math.Inf(1))
+	bestDX := float32(math.Inf(1))
+	var best textLineHitResult
+	for _, part := range parts {
+		visWin := nodeWindowVisibleRect(t, part)
+		if visWin.Empty() {
+			continue
+		}
+		shift := nodeScrollShiftFromAncestors(t, part, scale)
+		contentPt := winPos.Add(shift)
+		visContent := shiftRect(visWin, shift.X, shift.Y)
+		off, dy, dx, ok := hitTestTextNodeLines(p, part, contentPt, visContent, scale)
+		if !ok {
+			continue
+		}
+		if !best.found || dy < bestDY || (dy == bestDY && dx < bestDX) {
+			bestDY = dy
+			bestDX = dx
+			best = textLineHitResult{node: part, offset: off, found: true}
+		}
+	}
+	return best
+}
+
+// --- Soft-line geometry for semantic scroll reveal and keyboard navigation ---
+
+func textSoftLineIndexForOffset(para *text.Paragraph, offset int, affinity text.Affinity) int {
+	if para == nil || len(para.Lines) == 0 {
+		return -1
+	}
+	for i := range para.Lines {
+		line := &para.Lines[i]
+		if offset < line.Start {
+			return i
+		}
+		if offset < line.End {
+			return i
+		}
+		if offset == line.End && (affinity == text.AffinityBefore || i == len(para.Lines)-1) {
+			return i
+		}
+	}
+	return len(para.Lines) - 1
+}
+
+func (p *framePipeline) textOffsetLineRectInContentCoords(
+	n *RenderNode,
+	offset int,
+	affinity text.Affinity,
+	scale float32,
+) (Rect, bool) {
+	if p == nil || n == nil || n.kind != kindText || n.cold == nil || n.cold.text == nil {
+		return Rect{}, false
+	}
+	tc := n.cold.text
+	if tc.redacted {
+		return Rect{}, false
+	}
+	scale = normalizeScale(scale)
+	invScale := 1 / scale
+	p.ensureTextParagraphForBounds(n, scale)
+	contentX, contentY, availW := textContentBox(n)
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		lineH := fallbackEmptyTextLineHeight(p, n, tc, scale)
+		return Rect{X: contentX, Y: contentY, Width: 0, Height: lineH}, true
+	}
+	offset = max(0, min(offset, len(tc.content)))
+	li := textSoftLineIndexForOffset(tc.para, offset, affinity)
+	line := &tc.para.Lines[li]
+	originX, lineTop, lineH, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	cx := line.CaretXAffinity(offset, affinity) * invScale
+	if lineH <= 0 {
+		lineH = fallbackEmptyTextLineHeight(p, n, tc, scale)
+	}
+	return Rect{X: originX + cx, Y: lineTop, Width: 0, Height: lineH}, true
+}
+
+func fallbackEmptyTextLineHeight(p *framePipeline, n *RenderNode, tc *textCold, scale float32) float32 {
+	if tc.lineHeight > 0 && isFinite(tc.lineHeight) && tc.fontSize > 0 && isFinite(tc.fontSize) {
+		return tc.fontSize * tc.lineHeight
+	}
+	if p != nil && p.fonts != nil {
+		rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+		m := p.fonts.Metrics(tc.buildTextStyle(scale, rtl))
+		if m.LineHeight > 0 {
+			return m.LineHeight / normalizeScale(scale)
+		}
+	}
+	if n.bounds.Height > 0 {
+		return n.bounds.Height
+	}
+	if tc.fontSize > 0 && isFinite(tc.fontSize) {
+		return tc.fontSize
+	}
+	return defaultFontSize
+}
+
+func (p *framePipeline) readOnlyLineEdge(n *RenderNode, off int, end bool) (int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		if end {
+			return len(tc.content), text.AffinityBefore
+		}
+		return 0, text.AffinityStrong
+	}
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+	line := &tc.para.Lines[li]
+	if end {
+		return line.End, text.AffinityBefore
+	}
+	return line.Start, text.AffinityStrong
+}
+
+func (p *framePipeline) readOnlyCaretContentX(n *RenderNode, off int) float32 {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	contentX, contentY, availW := textContentBox(n)
+	if tc.para == nil || len(tc.para.Lines) == 0 {
+		return contentX
+	}
+	invScale := 1 / scale
+	li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+	line := &tc.para.Lines[li]
+	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	return originX + line.CaretXAffinity(off, text.AffinityStrong)*invScale
+}
+
+func (p *framePipeline) readOnlyLineOffsetAtContentX(n *RenderNode, lineIdx int, goalContentX float32) (int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	p.ensureTextParagraphForBounds(n, scale)
+	tc := n.cold.text
+	if tc.para == nil || lineIdx < 0 || lineIdx >= len(tc.para.Lines) {
+		return 0, text.AffinityStrong
+	}
+	invScale := 1 / scale
+	contentX, contentY, availW := textContentBox(n)
+	line := &tc.para.Lines[lineIdx]
+	originX, _, _, _ := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
+	return line.IndexAtX((goalContentX - originX) * scale)
+}
+
+func (p *framePipeline) stepReadOnlyVerticalLine(parts []*RenderNode, idx, off int, goalX float32, dir int) (int, int, text.Affinity) {
+	scale := normalizeScale(p.tree.presentedScale)
+	cur := parts[idx]
+	p.ensureTextParagraphForBounds(cur, scale)
+	tc := cur.cold.text
+	if tc.para != nil && len(tc.para.Lines) > 0 {
+		li := textSoftLineIndexForOffset(tc.para, max(0, min(off, len(tc.content))), text.AffinityStrong)
+		nextLine := li + dir
+		if nextLine >= 0 && nextLine < len(tc.para.Lines) {
+			nextOff, aff := p.readOnlyLineOffsetAtContentX(cur, nextLine, goalX)
+			return idx, nextOff, aff
+		}
+	}
+	nextIdx := idx + dir
+	if nextIdx < 0 {
+		return 0, 0, text.AffinityStrong
+	}
+	if nextIdx >= len(parts) {
+		last := parts[len(parts)-1]
+		return len(parts) - 1, len(last.cold.text.content), text.AffinityBefore
+	}
+	target := parts[nextIdx]
+	p.ensureTextParagraphForBounds(target, scale)
+	targetTC := target.cold.text
+	if targetTC.para == nil || len(targetTC.para.Lines) == 0 {
+		return nextIdx, 0, text.AffinityStrong
+	}
+	lineIdx := 0
+	if dir < 0 {
+		lineIdx = len(targetTC.para.Lines) - 1
+	}
+	nextOff, aff := p.readOnlyLineOffsetAtContentX(target, lineIdx, goalX)
+	return nextIdx, nextOff, aff
+}

@@ -354,4 +354,57 @@ func TestLinuxDesktopFileDialogDoneOnce(t *testing.T) {
 	if openCalls != 1 || saveCalls != 1 {
 		t.Fatalf("doneOnce calls = (open=%d, save=%d), want (1, 1)", openCalls, saveCalls)
 	}
+
+	// Duplicate successful parent resolutions must launch chooser once and run Release once.
+	postedCh := make(chan func(), 4)
+	svcOK := New("wayland", func(fn func()) { postedCh <- fn })
+	var releases, fallbackBuilds, portalRuns, doneCalls atomic.Int32
+	svcOK.ResolveParentWindow = func(_ context.Context, _ platform.Window, done func(ParentWindowResult, error)) {
+		res := ParentWindowResult{
+			PortalID: FormatWaylandParentWindow("dup-ok"),
+			Release:  func() { releases.Add(1) },
+		}
+		done(res, nil)
+		done(res, nil)
+	}
+	var gotPaths []string
+	var gotErr error
+	doneCh := make(chan struct{})
+	svcOK.runFileChooser(
+		context.Background(),
+		stubParentWindow{},
+		func(uint64) (string, []string) {
+			fallbackBuilds.Add(1)
+			return "", nil
+		},
+		func(string) ([]string, bool, error) {
+			portalRuns.Add(1)
+			return []string{"/tmp/ok.txt"}, true, nil
+		},
+		func(paths []string, err error) {
+			if doneCalls.Add(1) == 1 {
+				gotPaths = paths
+				gotErr = err
+				close(doneCh)
+			}
+		},
+	)
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case fn := <-postedCh:
+			fn()
+		case <-doneCh:
+			if gotErr != nil || len(gotPaths) != 1 || gotPaths[0] != "/tmp/ok.txt" {
+				t.Fatalf("dup success resolve result = (%v, %v), want ([/tmp/ok.txt], nil)", gotPaths, gotErr)
+			}
+			if fallbackBuilds.Load() != 1 || portalRuns.Load() != 1 || releases.Load() != 1 || doneCalls.Load() != 1 {
+				t.Fatalf("dup success counts: fallback=%d portal=%d release=%d done=%d, want 1, 1, 1, 1",
+					fallbackBuilds.Load(), portalRuns.Load(), releases.Load(), doneCalls.Load())
+			}
+			return
+		case <-deadline:
+			t.Fatal("timed out waiting for duplicate resolveParent test")
+		}
+	}
 }

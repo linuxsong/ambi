@@ -30,42 +30,61 @@ func TestDarwinDragOperationMapping(t *testing.T) {
 	if got != want {
 		t.Fatalf("darwinDragOperationsToPlatform(%#x) = %v, want %v", mask, got, want)
 	}
+	if gotGeneric := darwinDragOperationsToPlatform(nsDragOperationGeneric); gotGeneric != want {
+		t.Fatalf("darwinDragOperationsToPlatform(Generic) = %v, want %v", gotGeneric, want)
+	}
+	if gotMixed := darwinDragOperationsToPlatform(nsDragOperationCopy | nsDragOperationGeneric); gotMixed != want {
+		t.Fatalf("darwinDragOperationsToPlatform(Copy|Generic) = %v, want %v", gotMixed, want)
+	}
 	if darwinDragOperationsToPlatform(0) != platform.DragNone {
 		t.Fatal("darwinDragOperationsToPlatform(0) should be DragNone")
 	}
 
 	cases := []struct {
 		op, allowed platform.DragOperation
+		rawMask     uint64
 		want        uint64
 	}{
-		{platform.DragCopy, platform.DragCopy | platform.DragMove, nsDragOperationCopy},
-		{platform.DragCopy | platform.DragMove, platform.DragCopy | platform.DragMove, nsDragOperationCopy},
-		{platform.DragLink | platform.DragMove, platform.DragLink | platform.DragMove, nsDragOperationLink},
-		{platform.DragMove, platform.DragCopy | platform.DragMove, nsDragOperationMove},
-		{platform.DragLink, platform.DragCopy | platform.DragLink, nsDragOperationLink},
-		{platform.DragMove, platform.DragCopy, nsDragOperationNone},
-		{platform.DragCopy, 0, nsDragOperationNone},
-		{platform.DragNone, platform.DragCopy, nsDragOperationNone},
+		{platform.DragCopy, platform.DragCopy | platform.DragMove, nsDragOperationCopy | nsDragOperationMove, nsDragOperationCopy},
+		{platform.DragCopy | platform.DragMove, platform.DragCopy | platform.DragMove, nsDragOperationCopy | nsDragOperationMove, nsDragOperationCopy},
+		{platform.DragLink | platform.DragMove, platform.DragLink | platform.DragMove, nsDragOperationLink | nsDragOperationMove, nsDragOperationLink},
+		{platform.DragMove, platform.DragCopy | platform.DragMove, nsDragOperationCopy | nsDragOperationMove, nsDragOperationMove},
+		{platform.DragLink, platform.DragCopy | platform.DragLink, nsDragOperationCopy | nsDragOperationLink, nsDragOperationLink},
+		{platform.DragMove, platform.DragCopy, nsDragOperationCopy, nsDragOperationNone},
+		{platform.DragCopy, 0, nsDragOperationNone, nsDragOperationNone},
+		{platform.DragNone, platform.DragCopy, nsDragOperationCopy, nsDragOperationNone},
+		// AppKit intersection contract for NSDragOperationGeneric (1<<2):
+		{platform.DragCopy, want, nsDragOperationGeneric, nsDragOperationGeneric},
+		{platform.DragMove, want, nsDragOperationGeneric, nsDragOperationGeneric},
+		{platform.DragLink, want, nsDragOperationGeneric, nsDragOperationGeneric},
+		{platform.DragCopy, want, nsDragOperationCopy | nsDragOperationGeneric, nsDragOperationCopy},
+		{platform.DragMove, want, nsDragOperationCopy | nsDragOperationGeneric, nsDragOperationGeneric},
+		// Exact bit absent and Generic absent => None.
+		{platform.DragCopy, platform.DragCopy, nsDragOperationMove, nsDragOperationNone},
 	}
 	for _, tc := range cases {
-		if got := platformDragOperationToDarwin(tc.op, tc.allowed); got != tc.want {
-			t.Errorf("platformDragOperationToDarwin(%v, %v) = %d, want %d", tc.op, tc.allowed, got, tc.want)
+		if got := platformDragOperationToDarwin(tc.op, tc.allowed, tc.rawMask); got != tc.want {
+			t.Errorf("platformDragOperationToDarwin(%v, %v, %#x) = %d, want %d", tc.op, tc.allowed, tc.rawMask, got, tc.want)
 		}
 	}
 
 	fileCases := []struct {
 		op, allowed platform.DragOperation
+		rawMask     uint64
 		want        uint64
 	}{
-		{platform.DragCopy, platform.DragCopy | platform.DragMove, nsDragOperationCopy},
-		{platform.DragCopy | platform.DragMove, platform.DragMove, nsDragOperationNone},
-		{platform.DragMove, platform.DragMove, nsDragOperationNone},
-		{platform.DragCopy, 0, nsDragOperationNone},
-		{platform.DragNone, platform.DragCopy, nsDragOperationNone},
+		{platform.DragCopy, platform.DragCopy | platform.DragMove, nsDragOperationCopy | nsDragOperationMove, nsDragOperationCopy},
+		{platform.DragCopy, want, nsDragOperationGeneric, nsDragOperationGeneric},
+		{platform.DragCopy, want, nsDragOperationCopy | nsDragOperationGeneric, nsDragOperationCopy},
+		{platform.DragMove, want, nsDragOperationGeneric, nsDragOperationNone},
+		{platform.DragCopy | platform.DragMove, platform.DragMove, nsDragOperationMove, nsDragOperationNone},
+		{platform.DragMove, platform.DragMove, nsDragOperationMove, nsDragOperationNone},
+		{platform.DragCopy, 0, nsDragOperationNone, nsDragOperationNone},
+		{platform.DragNone, platform.DragCopy, nsDragOperationCopy, nsDragOperationNone},
 	}
 	for _, tc := range fileCases {
-		if got := platformFileDragOperationToDarwin(tc.op, tc.allowed); got != tc.want {
-			t.Errorf("platformFileDragOperationToDarwin(%v, %v) = %d, want %d", tc.op, tc.allowed, got, tc.want)
+		if got := platformFileDragOperationToDarwin(tc.op, tc.allowed, tc.rawMask); got != tc.want {
+			t.Errorf("platformFileDragOperationToDarwin(%v, %v, %#x) = %d, want %d", tc.op, tc.allowed, tc.rawMask, got, tc.want)
 		}
 	}
 }
@@ -216,6 +235,72 @@ func TestDarwinDraggingMoveAndPerformDropAllowedSet(t *testing.T) {
 			dropEv := rec.events[1]
 			if !dropEv.AllowedSet || dropEv.Allowed != platform.DragMove || !dropEv.Data.HasText || dropEv.Data.Text != "" || len(dropEv.Data.Files) != 1 {
 				t.Errorf("drop event = %+v, want AllowedSet=true Allowed=Move HasText=true Text=\"\" Files=[%q]", dropEv, fileA)
+			}
+		})
+
+		// 3. NSDragOperationGeneric alone offers Copy|Move|Link; handler picking Copy returns nsDragOperationGeneric and accepts drop.
+		wantAll := platform.DragCopy | platform.DragMove | platform.DragLink
+		rec.reply = func(ev platform.ExternalDragEvent) platform.DragOperation {
+			if ev.Kind == platform.ExternalDragLeave {
+				return platform.DragNone
+			}
+			return platform.DragCopy
+		}
+		rec.events = nil
+		withPool(func() {
+			testSpyPBTypes = send(class("NSArray"), "arrayWithObject:", nsPasteboardTypeString)
+			testSpyPBString = nsString("generic-text")
+			testSpyPBHasString = true
+			testSpyPBObjects = 0
+			testDragMask = nsDragOperationGeneric
+			if gotOp := win.draggingMove(dragInfo); gotOp != nsDragOperationGeneric {
+				t.Errorf("draggingMove(Generic) = %d, want nsDragOperationGeneric(%d)", gotOp, nsDragOperationGeneric)
+				return
+			}
+			if !win.performDragOperation(dragInfo) {
+				t.Error("performDragOperation(Generic) = false, want true")
+				return
+			}
+			if len(rec.events) != 2 || rec.events[0].Allowed != wantAll || rec.events[1].Allowed != wantAll {
+				t.Errorf("Generic events = %+v, want Allowed=Copy|Move|Link", rec.events)
+			}
+		})
+
+		// 4. NSDragOperationCopy | NSDragOperationGeneric prefers exact nsDragOperationCopy when handler selects Copy.
+		rec.events = nil
+		withPool(func() {
+			testSpyPBTypes = send(class("NSArray"), "arrayWithObject:", nsPasteboardTypeString)
+			testSpyPBString = nsString("copy-or-generic")
+			testSpyPBHasString = true
+			testSpyPBObjects = 0
+			testDragMask = nsDragOperationCopy | nsDragOperationGeneric
+			if gotOp := win.draggingMove(dragInfo); gotOp != nsDragOperationCopy {
+				t.Errorf("draggingMove(Copy|Generic) = %d, want nsDragOperationCopy(%d)", gotOp, nsDragOperationCopy)
+				return
+			}
+			if !win.performDragOperation(dragInfo) {
+				t.Error("performDragOperation(Copy|Generic) = false, want true")
+			}
+		})
+
+		// 5. Pure file drop with NSDragOperationGeneric alone maps to nsDragOperationGeneric and accepts drop.
+		rec.events = nil
+		withPool(func() {
+			testSpyPBTypes = send(class("NSArray"), "arrayWithObject:", nsPasteboardTypeFileURL)
+			testSpyPBString = 0
+			testSpyPBHasString = false
+			testSpyPBObjects = send(class("NSArray"), "arrayWithObject:", send(class("NSURL"), "fileURLWithPath:", nsString(fileA)))
+			testDragMask = nsDragOperationGeneric
+			if gotOp := win.draggingMove(dragInfo); gotOp != nsDragOperationGeneric {
+				t.Errorf("draggingMove(file-only, Generic) = %d, want nsDragOperationGeneric(%d)", gotOp, nsDragOperationGeneric)
+				return
+			}
+			if !win.performDragOperation(dragInfo) {
+				t.Error("performDragOperation(file-only, Generic) = false, want true")
+				return
+			}
+			if len(rec.events) != 2 || rec.events[0].Allowed != wantAll || len(rec.events[1].Data.Files) != 1 {
+				t.Errorf("file-only Generic events = %+v, want Allowed=Copy|Move|Link and 1 file", rec.events)
 			}
 		})
 	})

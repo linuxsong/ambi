@@ -247,7 +247,13 @@ func (p *Services) runFileChooser(
 	runPortal func(parentWindow string) ([]string, bool, error),
 	done func([]string, error),
 ) {
+	var resolvedOnce sync.Once
 	p.resolveParent(ctx, parent, func(res ParentWindowResult, err error) {
+		var first bool
+		resolvedOnce.Do(func() { first = true })
+		if !first {
+			return
+		}
 		var releaseOnce sync.Once
 		release := func() {
 			releaseOnce.Do(func() {

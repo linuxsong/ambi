@@ -1,0 +1,909 @@
+package core
+
+import (
+	"errors"
+	"sort"
+)
+
+type virtualProjectedMetrics struct {
+	node                 *RenderNode
+	vc                   *virtualScrollCold
+	sc                   *scrollCold
+	val                  virtualConfigValidation
+	placed               virtualScrollPlacedSnapshot
+	contentSize          Size
+	min                  Point
+	max                  Point
+	projOffset           Point
+	maxLogical           float64
+	isHoriz              bool
+	rtlHoriz             bool
+	vpMain               float32
+	originMain           float32
+	extentsPtr           *blockedExtentIndex
+	projectedExtents     blockedExtentIndex
+	ownsProjectedExtents bool
+	needIndexRebuild     bool
+	hasPrevMax           bool
+	prevMaxY             float32
+	nextDiagSig          virtualDiagSig
+}
+
+func (m *virtualProjectedMetrics) releaseOwnedExtents() {
+	if m != nil && m.ownsProjectedExtents {
+		m.projectedExtents.reset()
+		m.ownsProjectedExtents = false
+		m.extentsPtr = nil
+	}
+}
+
+type virtualRowPlanItem struct {
+	index                  int
+	rowKind                uint8
+	rowKey                 string
+	action                 virtualRowBuildAction
+	oldPos                 int
+	oldNode                *RenderNode
+	oldSub                 *nodeSubscriber
+	newSub                 *nodeSubscriber
+	builtEl                Element
+	clearCheckOnlyInPhaseB bool
+	extent                 float32
+	pos                    float64
+	rowW                   float32
+	rowH                   float32
+	rowX                   float32
+	rowY                   float32
+	stillMoving            bool
+}
+
+type virtualContainerPlan struct {
+	node           *RenderNode
+	vc             *virtualScrollCold
+	sc             *scrollCold
+	proj           virtualProjectedMetrics
+	win            virtualWindowResult
+	pinnedFocusIdx int
+	shortCircuit   bool
+	emptyOrInvalid bool
+	poolPopped     int
+	items          []virtualRowPlanItem
+	leavingRows    []virtualRowEntry
+}
+
+// --- Barrier Phase A (100% pure read-only, zero writes to live tree or authoritative tables) ---
+
+func (p *framePipeline) acquirePhaseAROVRC() *verifyReadContext {
+	if p.oracle != nil && p.oracle.vrc != nil {
+		return p.oracle.vrc
+	}
+	sc := &p.postLayoutScratch
+	if !sc.roAttached {
+		sc.roVRC = verifyReadContext{app: p.tree.app, now: p.now}
+		sc.roVRC.attachUnboundGuard(p.tree.app)
+		sc.roAttached = true
+	}
+	return &sc.roVRC
+}
+
+func (p *framePipeline) releasePhaseAROVRC() {
+	sc := &p.postLayoutScratch
+	if sc.roAttached {
+		sc.roVRC.releaseUnboundGuard()
+		sc.roVRC = verifyReadContext{}
+		sc.roAttached = false
+	}
+}
+
+func (p *framePipeline) projectVirtualScrollMetrics(
+	n *RenderNode,
+	scale float32,
+	skipStickToBottom bool,
+	out *virtualProjectedMetrics,
+) {
+	vc := n.virtualCold()
+	sc := n.scrollCold()
+	*out = virtualProjectedMetrics{
+		node: n,
+		vc:   vc,
+		sc:   sc,
+	}
+	val := validateVirtualScrollConfig(vc)
+	out.val = val
+	out.placed = computeVirtualScrollPlacedSnapshot(n, sc, scale)
+	out.nextDiagSig = configValidationDiagSig(val)
+	if out.placed.hostHidden || val.blockingErr != nil || sc == nil || vc == nil {
+		return
+	}
+	out.isHoriz = sc.canScrollX && !sc.canScrollY
+	out.rtlHoriz = out.isHoriz && out.placed.layoutDir == LayoutDirectionRightToLeft
+	if out.isHoriz {
+		out.vpMain = out.placed.viewport.Width
+		out.originMain = out.placed.origin.X
+	} else {
+		out.vpMain = out.placed.viewport.Height
+		out.originMain = out.placed.origin.Y
+	}
+
+	needRebuild := val.mode == virtualExtentVariable &&
+		(!vc.extentsValid ||
+			vc.syncedMode != virtualExtentVariable ||
+			vc.syncedItemCount != vc.itemCount ||
+			(vc.dataVersion == 0 && vc.specDirty) ||
+			(vc.dataVersion != 0 && vc.syncedDataVersion != vc.dataVersion))
+	out.needIndexRebuild = needRebuild
+	if val.mode == virtualExtentVariable {
+		if needRebuild {
+			out.projectedExtents.rebuild(vc.itemCount, vc.itemExtentAt)
+			out.ownsProjectedExtents = true
+			out.extentsPtr = &out.projectedExtents
+		} else {
+			out.extentsPtr = &vc.extents
+		}
+	}
+
+	totalMain64 := totalExtent64(vc, out.extentsPtr) + float64(out.placed.padMainStart) + float64(out.placed.padMainEnd)
+	contentMain := clampFiniteFloat32(max(float64(out.vpMain), totalMain64))
+	maxLogical64 := max(0.0, totalMain64-float64(out.vpMain))
+	maxMain32 := clampFiniteFloat32(maxLogical64)
+	if out.isHoriz {
+		out.contentSize = Size{Width: contentMain, Height: out.placed.viewport.Height}
+		if out.rtlHoriz {
+			out.min = Point{X: -maxMain32}
+			out.max = Point{}
+		} else {
+			out.min = Point{}
+			out.max = Point{X: maxMain32}
+		}
+	} else {
+		out.contentSize = Size{Width: out.placed.viewport.Width, Height: contentMain}
+		out.min = Point{}
+		out.max = Point{Y: maxMain32}
+	}
+	out.maxLogical = float64(maxMain32)
+
+	projOffset := sc.offset
+	if !skipStickToBottom && sc.stickToBottom && sc.canScrollY {
+		wasAtBottom := !sc.hasPrevMax || projOffset.Y >= sc.prevMaxY-1
+		if wasAtBottom && (!sc.hasPrevMax || out.max.Y > sc.prevMaxY) {
+			projOffset.Y = out.max.Y
+		}
+	}
+	projOffset = clampScrollPoint(projOffset, out.min, out.max)
+	if !sc.canScrollX {
+		projOffset.X = 0
+	}
+	if !sc.canScrollY {
+		projOffset.Y = 0
+	}
+	out.projOffset = projOffset
+	out.hasPrevMax = true
+	out.prevMaxY = out.max.Y
+}
+
+func configValidationDiagSig(val virtualConfigValidation) virtualDiagSig {
+	var sig virtualDiagSig
+	if val.axisErr != nil {
+		sig.invalidAxis = true
+	}
+	switch {
+	case errors.Is(val.blockingErr, errVirtualScrollInvalidItemCount):
+		sig.invalidCount = true
+	case errors.Is(val.blockingErr, errVirtualScrollVariableItemCountExceeded):
+		sig.variableItemCountExceeded = true
+	case errors.Is(val.blockingErr, errVirtualScrollInvalidExtentMode):
+		sig.invalidExtent = true
+	case errors.Is(val.blockingErr, errVirtualScrollNilBuildItem):
+		sig.nilBuildItem = true
+	}
+	return sig
+}
+
+func (p *framePipeline) planVirtualScrollContainer(
+	n *RenderNode,
+	scale float32,
+	plan *virtualContainerPlan,
+) {
+	sc := &p.postLayoutScratch
+	_, cmdApplied := sc.cmdAppliedNodes[n.id]
+	plan.node = n
+	plan.vc = n.virtualCold()
+	plan.sc = n.scrollCold()
+	plan.pinnedFocusIdx = -1
+	p.projectVirtualScrollMetrics(n, scale, cmdApplied, &plan.proj)
+	if plan.vc == nil || plan.sc == nil || plan.proj.placed.hostHidden || plan.proj.val.blockingErr != nil {
+		plan.emptyOrInvalid = true
+		plan.shortCircuit = canShortCircuitEmptyVirtualScroll(n, plan.vc, plan.sc, &plan.proj)
+		if !plan.shortCircuit && plan.vc != nil && len(plan.vc.mountedRows) > 0 {
+			plan.leavingRows = append([]virtualRowEntry(nil), plan.vc.mountedRows...)
+		}
+		return
+	}
+
+	vc := plan.vc
+	proj := &plan.proj
+	logicalOff := logicalScrollOffset(proj.projOffset, plan.sc.canScrollX, plan.sc.canScrollY, proj.rtlHoriz)
+	sc.targetIndices = sc.targetIndices[:0]
+	winRes := computeVirtualWindow(
+		vc,
+		proj.extentsPtr,
+		logicalOff,
+		proj.maxLogical,
+		proj.vpMain,
+		proj.placed.padMainStart,
+		proj.placed.padMainEnd,
+		proj.originMain,
+		proj.rtlHoriz,
+		vc.overscan,
+		vc.pinnedTargetIdx,
+		sc.targetIndices,
+	)
+	if winRes.indices != nil {
+		sc.targetIndices = winRes.indices
+	}
+	plan.win = winRes
+	if winRes.truncated {
+		proj.nextDiagSig.rowBudgetExceeded = true
+	}
+
+	pinFocusIdx := p.resolvePinnedFocusIndex(n, vc, proj, &winRes)
+	plan.pinnedFocusIdx = pinFocusIdx
+
+	if !winRes.hasWindow && !winRes.hasPinnedTarget && pinFocusIdx < 0 {
+		plan.emptyOrInvalid = true
+		plan.shortCircuit = canShortCircuitEmptyValidVirtualScroll(n, vc, plan.sc, proj, winRes.nextPinnedTarget)
+		if !plan.shortCircuit && len(vc.mountedRows) > 0 {
+			plan.leavingRows = append([]virtualRowEntry(nil), vc.mountedRows...)
+		}
+		return
+	}
+
+	if p.tryShortCircuitMountedWindow(n, vc, plan.sc, proj, &winRes, pinFocusIdx) {
+		plan.shortCircuit = true
+		return
+	}
+
+	p.populateVirtualContainerPlanItems(vc, proj, &winRes, pinFocusIdx, plan)
+}
+
+func canShortCircuitEmptyVirtualScroll(n *RenderNode, vc *virtualScrollCold, sc *scrollCold, proj *virtualProjectedMetrics) bool {
+	if vc == nil || sc == nil {
+		return false
+	}
+	return len(vc.mountedRows) == 0 &&
+		len(n.children) == 0 &&
+		!vc.extentsValid &&
+		!vc.specDirty &&
+		vc.pendingInhMask == 0 &&
+		vc.hasPlacedWindow &&
+		vc.placed == proj.placed &&
+		vc.diagSig == proj.nextDiagSig &&
+		vc.pinnedTargetIdx == -1 &&
+		vc.pinnedFocusIdx == -1 &&
+		sc.contentSize == (Size{}) &&
+		sc.min == (Point{}) &&
+		sc.max == (Point{}) &&
+		sc.offset == (Point{}) &&
+		n.contentSize == (Size{})
+}
+
+func canShortCircuitEmptyValidVirtualScroll(n *RenderNode, vc *virtualScrollCold, sc *scrollCold, proj *virtualProjectedMetrics, nextPin int) bool {
+	return len(vc.mountedRows) == 0 &&
+		len(n.children) == 0 &&
+		!proj.needIndexRebuild &&
+		!vc.specDirty &&
+		vc.pendingInhMask == 0 &&
+		vc.hasPlacedWindow &&
+		vc.placed == proj.placed &&
+		vc.diagSig == proj.nextDiagSig &&
+		vc.pinnedTargetIdx == nextPin &&
+		vc.pinnedFocusIdx == -1 &&
+		scrollMetricsEqual(n, sc, proj)
+}
+
+func scrollMetricsEqual(n *RenderNode, sc *scrollCold, proj *virtualProjectedMetrics) bool {
+	return sc.viewport == proj.placed.viewport &&
+		sc.contentSize == proj.contentSize &&
+		sc.min == proj.min &&
+		sc.max == proj.max &&
+		sc.offset == proj.projOffset &&
+		sc.hasPrevMax == proj.hasPrevMax &&
+		sc.prevMaxY == proj.prevMaxY &&
+		n.contentSize == proj.contentSize
+}
+
+func (p *framePipeline) resolvePinnedFocusIndex(
+	vsNode *RenderNode,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	winRes *virtualWindowResult,
+) int {
+	if !vc.pinFocused || len(vc.mountedRows) == 0 {
+		return -1
+	}
+	focID := p.currentFocusedNodeID()
+	if !focID.Valid() {
+		return -1
+	}
+	focNode := p.tree.arena.resolve(focID)
+	if focNode == nil || focNode.flags&flagDead != 0 {
+		return -1
+	}
+	var rowNode *RenderNode
+	for cur := focNode; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.parentPtr == vsNode {
+			rowNode = cur
+			break
+		}
+	}
+	if rowNode == nil {
+		return -1
+	}
+	pos := -1
+	for i := range vc.mountedRows {
+		if vc.mountedRows[i].nodeID == rowNode.id {
+			pos = i
+			break
+		}
+	}
+	if pos < 0 {
+		return -1
+	}
+	entry := vc.mountedRows[pos]
+	if entry.index < 0 || entry.index >= vc.itemCount {
+		return -1
+	}
+	ext := canonicalExtent(vc, proj.extentsPtr, entry.index)
+	itemPos := itemOffset64(vc, proj.extentsPtr, entry.index)
+	if !isFiniteRowPlacement(proj.originMain, itemPos, ext, proj.rtlHoriz) {
+		return -1
+	}
+	if windowContainsIndex(winRes, entry.index) {
+		return -1
+	}
+	if !isPinnedFocusIdentityValid(vc, entry) {
+		return -1
+	}
+	return entry.index
+}
+
+func isPinnedFocusIdentityValid(vc *virtualScrollCold, entry virtualRowEntry) bool {
+	if vc.itemKey == nil {
+		return entry.rowKind == vRowInt
+	}
+	if entry.rowKind != vRowKey {
+		return false
+	}
+	return vc.itemKey(entry.index) == entry.rowKey
+}
+
+func windowContainsIndex(win *virtualWindowResult, idx int) bool {
+	if win.hasPinnedTarget && win.pinnedTargetIdx == idx {
+		return true
+	}
+	if !win.hasWindow {
+		return false
+	}
+	if win.indices == nil {
+		return idx >= win.winStart && idx <= win.winEnd
+	}
+	pos := sort.SearchInts(win.indices, idx)
+	return pos < len(win.indices) && win.indices[pos] == idx
+}
+
+func mountedRowsMatchWindow(mounted []virtualRowEntry, win *virtualWindowResult, pinFocusIdx int) bool {
+	expected := 0
+	if win.hasWindow {
+		if win.indices != nil {
+			expected += len(win.indices)
+		} else {
+			expected += win.winEnd - win.winStart + 1
+		}
+	}
+	if win.hasPinnedTarget && !windowBaseContains(win, win.pinnedTargetIdx) {
+		expected++
+	}
+	if pinFocusIdx >= 0 {
+		expected++
+	}
+	if len(mounted) != expected {
+		return false
+	}
+	for i := range mounted {
+		idx := mounted[i].index
+		if i > 0 && idx <= mounted[i-1].index {
+			return false
+		}
+		if idx == pinFocusIdx {
+			continue
+		}
+		if !windowContainsIndex(win, idx) {
+			return false
+		}
+	}
+	return true
+}
+
+func windowBaseContains(win *virtualWindowResult, idx int) bool {
+	if !win.hasWindow {
+		return false
+	}
+	if win.indices == nil {
+		return idx >= win.winStart && idx <= win.winEnd
+	}
+	pos := sort.SearchInts(win.indices, idx)
+	return pos < len(win.indices) && win.indices[pos] == idx
+}
+
+func (p *framePipeline) tryShortCircuitMountedWindow(
+	n *RenderNode,
+	vc *virtualScrollCold,
+	sc *scrollCold,
+	proj *virtualProjectedMetrics,
+	winRes *virtualWindowResult,
+	pinFocusIdx int,
+) bool {
+	if proj.needIndexRebuild || vc.specDirty || vc.pendingInhMask != 0 || !vc.hasPlacedWindow {
+		return false
+	}
+	if vc.placed != proj.placed || vc.diagSig != proj.nextDiagSig {
+		return false
+	}
+	if vc.pinnedTargetIdx != winRes.nextPinnedTarget || vc.pinnedFocusIdx != pinFocusIdx {
+		return false
+	}
+	if !scrollMetricsEqual(n, sc, proj) {
+		return false
+	}
+	if !mountedRowsMatchWindow(vc.mountedRows, winRes, pinFocusIdx) {
+		return false
+	}
+	for i := range vc.mountedRows {
+		entry := vc.mountedRows[i]
+		if entry.rowSub == nil || entry.rowSub.state != computedClean {
+			return false
+		}
+		rowNode := p.tree.arena.resolve(entry.nodeID)
+		if rowNode == nil || rowNode.flags&flagDead != 0 {
+			return false
+		}
+		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func assembleSortedTargetIndices(win *virtualWindowResult, pinFocusIdx int, dst []int) []int {
+	out := dst[:0]
+	if win.hasWindow {
+		if win.indices != nil {
+			out = append(out, win.indices...)
+		} else {
+			for idx := win.winStart; idx <= win.winEnd; idx++ {
+				out = append(out, idx)
+			}
+		}
+	}
+	if win.hasPinnedTarget {
+		out = insertSortedUniqueInt(out, win.pinnedTargetIdx)
+	}
+	if pinFocusIdx >= 0 {
+		out = insertSortedUniqueInt(out, pinFocusIdx)
+	}
+	return out
+}
+
+func insertSortedUniqueInt(s []int, v int) []int {
+	pos := sort.SearchInts(s, v)
+	if pos < len(s) && s[pos] == v {
+		return s
+	}
+	s = append(s, 0)
+	copy(s[pos+1:], s[pos:])
+	s[pos] = v
+	return s
+}
+
+func (p *framePipeline) populateVirtualContainerPlanItems(
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	winRes *virtualWindowResult,
+	pinFocusIdx int,
+	plan *virtualContainerPlan,
+) {
+	sc := &p.postLayoutScratch
+	var idxBuf []int
+	if winRes.indices != nil {
+		// Copy out before assembling because sc.targetIndices aliases winRes.indices.
+		idxBuf = make([]int, 0, len(winRes.indices)+2)
+	} else {
+		idxBuf = sc.targetIndices[:0]
+	}
+	indices := assembleSortedTargetIndices(winRes, pinFocusIdx, idxBuf)
+	sameIndices := !vc.specDirty && !proj.needIndexRebuild && !vc.diagSig.duplicateItemKey && mountedRowsMatchExactIndices(vc.mountedRows, indices)
+
+	items := make([]virtualRowPlanItem, len(indices))
+	matchedOld := make([]bool, len(vc.mountedRows))
+	forceRebuildAll := vc.specDirty || !vc.hasPlacedWindow || vc.placed.viewport != proj.placed.viewport || vc.placed.scale != proj.placed.scale
+
+	p.assignRowKeysAndMatchOld(vc, proj, indices, sameIndices, items, matchedOld)
+
+	for i := range items {
+		item := &items[i]
+		item.extent = canonicalExtent(vc, proj.extentsPtr, item.index)
+		item.pos = itemOffset64(vc, proj.extentsPtr, item.index)
+		computeVirtualRowBox(proj, item)
+		p.classifyVirtualRowAction(item, forceRebuildAll)
+	}
+	plan.items = items
+	for oldPos, entry := range vc.mountedRows {
+		if !matchedOld[oldPos] {
+			plan.leavingRows = append(plan.leavingRows, entry)
+		}
+	}
+}
+
+func mountedRowsMatchExactIndices(mounted []virtualRowEntry, indices []int) bool {
+	if len(mounted) != len(indices) {
+		return false
+	}
+	for i := range indices {
+		if mounted[i].index != indices[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *framePipeline) assignRowKeysAndMatchOld(
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	indices []int,
+	sameIndices bool,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) {
+	if sameIndices {
+		for i, idx := range indices {
+			old := vc.mountedRows[i]
+			items[i] = virtualRowPlanItem{
+				index:   idx,
+				rowKind: old.rowKind,
+				rowKey:  old.rowKey,
+				oldPos:  i,
+				oldNode: p.tree.arena.resolve(old.nodeID),
+				oldSub:  old.rowSub,
+			}
+			matchedOld[i] = true
+		}
+		return
+	}
+	if vc.itemKey == nil {
+		p.assignRowIntKeys(vc, indices, items, matchedOld)
+		return
+	}
+	sc := &p.postLayoutScratch
+	prepareRowKeyScratch(sc, vc, len(indices))
+	if !vc.specDirty && !proj.needIndexRebuild && !vc.diagSig.duplicateItemKey && len(vc.mountedRows) > 0 {
+		if p.assignRowKeysSteadyWindow(sc, vc, proj, indices, items, matchedOld) {
+			return
+		}
+		clear(matchedOld)
+		clear(sc.scratchKeyIdx)
+	}
+	p.assignRowKeysFull(sc, vc, proj, indices, items, matchedOld)
+}
+
+func (p *framePipeline) assignRowIntKeys(
+	vc *virtualScrollCold,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) {
+	for i, idx := range indices {
+		item := virtualRowPlanItem{index: idx, rowKind: vRowInt, oldPos: -1}
+		if oldPos := vc.findMountedRowByIndex(idx); oldPos >= 0 && vc.mountedRows[oldPos].rowKind == vRowInt {
+			item.oldPos = oldPos
+			item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+			item.oldSub = vc.mountedRows[oldPos].rowSub
+			matchedOld[oldPos] = true
+		}
+		items[i] = item
+	}
+}
+
+func prepareRowKeyScratch(sc *postLayoutScratch, vc *virtualScrollCold, n int) {
+	if sc.scratchKeyIdx == nil {
+		sc.scratchKeyIdx = make(map[string]int, n)
+	} else {
+		clear(sc.scratchKeyIdx)
+	}
+	if len(vc.mountedRows) > 0 {
+		if sc.oldKeyPos == nil {
+			sc.oldKeyPos = make(map[string]int, len(vc.mountedRows))
+		} else {
+			clear(sc.oldKeyPos)
+		}
+		for oldPos, entry := range vc.mountedRows {
+			if entry.rowKind == vRowKey {
+				sc.oldKeyPos[entry.rowKey] = oldPos
+			}
+		}
+	}
+}
+
+func (p *framePipeline) assignRowKeysSteadyWindow(
+	sc *postLayoutScratch,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) bool {
+	for i, idx := range indices {
+		oldPos := vc.findMountedRowByIndex(idx)
+		if oldPos < 0 {
+			items[i] = virtualRowPlanItem{index: idx, oldPos: -1}
+			continue
+		}
+		old := vc.mountedRows[oldPos]
+		if old.rowKind != vRowKey {
+			return false
+		}
+		sc.scratchKeyIdx[old.rowKey] = i
+		items[i] = virtualRowPlanItem{
+			index:   idx,
+			rowKind: old.rowKind,
+			rowKey:  old.rowKey,
+			oldPos:  oldPos,
+			oldNode: p.tree.arena.resolve(old.nodeID),
+			oldSub:  old.rowSub,
+		}
+		matchedOld[oldPos] = true
+	}
+	for i, idx := range indices {
+		if items[i].oldPos >= 0 {
+			continue
+		}
+		key := vc.itemKey(idx)
+		if prevIdx, dup := sc.scratchKeyIdx[key]; dup {
+			if prevIdx > i {
+				return false
+			}
+			proj.nextDiagSig.duplicateItemKey = true
+			items[i] = virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}
+			continue
+		}
+		sc.scratchKeyIdx[key] = i
+		item := virtualRowPlanItem{index: idx, rowKind: vRowKey, rowKey: key, oldPos: -1}
+		if oldPos, ok := sc.oldKeyPos[key]; ok && !matchedOld[oldPos] {
+			item.oldPos = oldPos
+			item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+			item.oldSub = vc.mountedRows[oldPos].rowSub
+			matchedOld[oldPos] = true
+		}
+		items[i] = item
+	}
+	return true
+}
+
+func (p *framePipeline) assignRowKeysFull(
+	sc *postLayoutScratch,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	indices []int,
+	items []virtualRowPlanItem,
+	matchedOld []bool,
+) {
+	for i, idx := range indices {
+		key := vc.itemKey(idx)
+		if _, dup := sc.scratchKeyIdx[key]; dup {
+			proj.nextDiagSig.duplicateItemKey = true
+			item := virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}
+			if oldPos := vc.findMountedRowByIndex(idx); oldPos >= 0 && !matchedOld[oldPos] && vc.mountedRows[oldPos].rowKind == vRowTempIdx {
+				item.oldPos = oldPos
+				item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+				item.oldSub = vc.mountedRows[oldPos].rowSub
+				matchedOld[oldPos] = true
+			}
+			items[i] = item
+			continue
+		}
+		sc.scratchKeyIdx[key] = i
+		item := virtualRowPlanItem{index: idx, rowKind: vRowKey, rowKey: key, oldPos: -1}
+		if len(vc.mountedRows) > 0 {
+			if oldPos, ok := sc.oldKeyPos[key]; ok && !matchedOld[oldPos] {
+				item.oldPos = oldPos
+				item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+				item.oldSub = vc.mountedRows[oldPos].rowSub
+				matchedOld[oldPos] = true
+			}
+		}
+		items[i] = item
+	}
+}
+
+func computeVirtualRowBox(proj *virtualProjectedMetrics, item *virtualRowPlanItem) {
+	if proj.isHoriz {
+		item.rowW = item.extent
+		item.rowH = proj.placed.rowCross
+		item.rowY = proj.placed.origin.Y
+		if proj.rtlHoriz {
+			item.rowX = proj.placed.origin.X - float32(item.pos) - item.extent
+		} else {
+			item.rowX = proj.placed.origin.X + float32(item.pos)
+		}
+		return
+	}
+	item.rowW = proj.placed.rowCross
+	item.rowH = item.extent
+	item.rowX = proj.placed.origin.X
+	item.rowY = proj.placed.origin.Y + float32(item.pos)
+}
+
+func (p *framePipeline) classifyVirtualRowAction(
+	item *virtualRowPlanItem,
+	forceRebuildAll bool,
+) {
+	if item.oldPos < 0 || item.oldNode == nil || item.oldNode.flags&flagDead != 0 {
+		item.action = vBuildNew
+		return
+	}
+	// Keyed row migrated to a different index must re-run BuildItem with the new index.
+	if item.oldNode.cold != nil && item.oldNode.cold.virtualRowIdx != item.index {
+		item.action = vBuildRebuild
+		return
+	}
+	if forceRebuildAll || item.oldSub == nil {
+		item.action = vBuildRebuild
+		return
+	}
+	if p.nodeSubscriberNeedsRunReadOnly(item.oldSub) {
+		item.action = vBuildRebuild
+		return
+	}
+	if item.oldSub.state == computedCheck {
+		item.clearCheckOnlyInPhaseB = true
+	}
+	if item.oldNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+		if p.subtreeNeedsVirtualRowReconcileReadOnly(item.oldNode) {
+			item.action = vBuildReconcileExisting
+			item.clearCheckOnlyInPhaseB = false
+			return
+		}
+		item.clearCheckOnlyInPhaseB = true
+	}
+	item.action = vBuildReuse
+}
+
+func (p *framePipeline) nodeSubscriberNeedsRunReadOnly(s *nodeSubscriber) bool {
+	if s == nil || s.state == computedDirty {
+		return true
+	}
+	if s.state == computedClean {
+		return false
+	}
+	vrc := p.acquirePhaseAROVRC()
+	for _, rec := range s.deps {
+		if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode) bool {
+	if n == nil || n.flags&flagDead != 0 || n.isDeferredReconcileHost() {
+		return false
+	}
+	if n.kind == kindErrorBoundary || n.dirty&dirtyReconcile != 0 {
+		return true
+	}
+	if n.cold != nil && n.cold.buildSub != nil && p.nodeSubscriberNeedsRunReadOnly(n.cold.buildSub) {
+		return true
+	}
+	for _, ch := range n.children {
+		if ch == nil || ch.flags&flagDead != 0 || ch.isDeferredReconcileHost() {
+			continue
+		}
+		if ch.dirty&(dirtyReconcile|subDirtyReconcile) == 0 {
+			continue
+		}
+		if p.subtreeNeedsVirtualRowReconcileReadOnly(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualContainerPlan) {
+	t := p.tree
+	vsNode := plan.node
+	vc := plan.vc
+	baseCx := t.buildNodeCx(vsNode, domainBaseCx)
+	runBuild := func() {
+		for i := range plan.items {
+			item := &plan.items[i]
+			if item.action != vBuildRebuild && item.action != vBuildNew {
+				continue
+			}
+			newSub := peekVirtualRowSub(t, vsNode.id, vc, &plan.poolPopped)
+			el := invokeVirtualBuildItem(t.app, baseCx, vc, &plan.proj, newSub, item.index)
+			resolved, hasContent, err := unwrapSingleSlot(el)
+			if err != nil {
+				newSub.abortRecord()
+				panic(err)
+			}
+			if !hasContent {
+				resolved = Div()
+			}
+			item.newSub = newSub
+			item.builtEl = resolved
+			item.stillMoving = newSub.nextReads.stillMoving
+		}
+	}
+	if t.app != nil && !t.app.isVerifyReadOnly() {
+		t.app.withPhase(phaseBuild, runBuild)
+	} else {
+		runBuild()
+	}
+}
+
+func peekVirtualRowSub(t *treeStore, hostID NodeID, vc *virtualScrollCold, popped *int) *nodeSubscriber {
+	if idx := len(vc.freeRowSubs) - 1 - *popped; idx >= 0 {
+		*popped++
+		sub := vc.freeRowSubs[idx]
+		sub.tree = t
+		sub.nodeID = hostID
+		sub.kind = subVirtualRow
+		sub.state = computedDirty
+		return sub
+	}
+	return &nodeSubscriber{
+		tree:   t,
+		nodeID: hostID,
+		kind:   subVirtualRow,
+		state:  computedDirty,
+	}
+}
+
+func invokeVirtualBuildItem(
+	app *App,
+	baseCx *Cx,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	sub *nodeSubscriber,
+	index int,
+) Element {
+	tok := &ctxLiveness{}
+	tok.live.Store(true)
+	defer tok.live.Store(false)
+	rowCx := *baseCx
+	rowCx.scope = nil
+	rowCx.readTarget = sub.beginRecord()
+	rowCx.liveness = tok
+	vcCtx := &VirtualScrollContext{
+		app:          app,
+		cx:           &rowCx,
+		vc:           vc,
+		extents:      proj.extentsPtr,
+		viewport:     proj.placed.viewport,
+		scale:        proj.placed.scale,
+		scrollOffset: proj.projOffset,
+		liveness:     tok,
+	}
+	return vc.buildItem(vcCtx, index)
+}
+
+func rollbackVirtualScrollStage1(plans []virtualContainerPlan) {
+	for i := range plans {
+		plans[i].proj.releaseOwnedExtents()
+		for j := range plans[i].items {
+			if sub := plans[i].items[j].newSub; sub != nil {
+				sub.abortRecord()
+				plans[i].items[j].newSub = nil
+			}
+		}
+	}
+}

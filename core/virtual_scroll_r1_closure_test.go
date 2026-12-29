@@ -2129,7 +2129,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			VerifyIncrementalSet: true,
 		})
 		defer hc.Close()
-		markDeadFocusVirtualScrollAncestorsDirty(hc.liveTree(), 0)
+		markFocusVirtualScrollAncestorsDirty(hc.liveTree(), 0)
 	})
 
 	t.Run("overlay_logical_work_check_branches_and_nested_overlay", func(t *testing.T) {
@@ -2598,7 +2598,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			frameText:     make(map[*TextFieldState]NodeID),
 			frameScroll:   make(map[*ScrollController]NodeID),
 		}
-		p.finalizeVirtualStage2LocalState(st, nil, dm, localSt, nil)
+		p.finalizeVirtualStage2LocalState(st, nil, dm, localSt)
 		if st.hasBuiltOverlay(ovHost.id) {
 			t.Fatalf("expected finalizeVirtualStage2LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}

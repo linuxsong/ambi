@@ -1553,6 +1553,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	savedClose := detachOverlayFaultClose(ovNode)
 	oldChildren := slices.Clone(ovNode.children)
 	localSt := newPhase1State(t)
+	if tx != nil {
+		localSt.priorRecoveredFaultBoundaries = tx.recoveredFaultBoundaries
+	}
 	baseCx := t.baseCx()
 	baseCx.now = p.now
 	baseCx.theme = ctx.baseTheme
@@ -1623,6 +1626,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		collectPurgedFaultMeta(localSt.claimedOrder, ovNode.id, nil, &meta)
 		collectPurgedFaultMeta(localSt.detachedRoots, ovNode.id, localSt.activeNodes, &meta)
 		mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
+		mergePurgedHostRemapsIntoMeta(localSt.purgedHostRemaps, &meta)
 		p.rollbackOverlayBuild(localSt, ovNode, oldChildren, s, tx)
 		p.recoverBoundaryCascadeTx(ovNode.parentPtr, err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{
 			scratch:         s,

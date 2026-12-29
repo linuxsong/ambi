@@ -897,16 +897,15 @@ func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualC
 				continue
 			}
 			newSub := peekVirtualRowSub(t, vsNode.id, vc, &plan.poolPopped)
+			item.newSub = newSub
 			el := invokeVirtualBuildItem(t.app, baseCx, vc, &plan.proj, newSub, item.index)
 			resolved, hasContent, err := unwrapSingleSlot(el)
 			if err != nil {
-				newSub.abortRecord()
 				panic(err)
 			}
 			if !hasContent {
 				resolved = Div()
 			}
-			item.newSub = newSub
 			item.builtEl = resolved
 			item.stillMoving = newSub.nextReads.stillMoving
 		}

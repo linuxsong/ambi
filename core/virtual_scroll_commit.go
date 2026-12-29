@@ -6,13 +6,6 @@ import (
 	"github.com/linuxsong/ambi/internal/layout"
 )
 
-type pendingPurgedHostRemap struct {
-	deadBoundaryIDs   []NodeID
-	deadOverlayIDs    []NodeID
-	survivingHostOvID NodeID
-	newBoundaryID     NodeID
-}
-
 type virtualContainerTx struct {
 	started           bool
 	localSt           *phase1State
@@ -20,7 +13,6 @@ type virtualContainerTx struct {
 	acquiredRowSubs   []*nodeSubscriber
 	nextRows          []virtualRowEntry
 	pendingOnError    []pendingBoundaryError
-	purgedHostRemaps  []pendingPurgedHostRemap
 	contentChanged    bool
 	placedAnyRow      bool
 }
@@ -70,6 +62,9 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 	localSt.baseCx = domainBaseCx
 	localSt.oracle = p.oracle
 	localSt.cascadeDepth = p.frameRecoveryRounds
+	if st != nil {
+		localSt.priorRecoveredFaultBoundaries = st.recoveredFaultBoundaries
+	}
 	if p.shouldTrackPhase() {
 		localSt.onBoundaryError = func(fn func(error), err error) {
 			if fn != nil {
@@ -310,23 +305,6 @@ func (p *framePipeline) recoverInRowBoundaryCascadeInTx(
 // closing all 6 invariants (frameRecoveryRounds, Fault Modal + purged hosts,
 // handleUndo-backed stripping + GK Tombstone 0 + emittedTombstones, sticky
 // failed/err/tx.pendingOnError, and phaseBuild-guarded reconcileBoundaryFallback).
-func unionRecoveredFaultBoundaries(a, b []NodeID) []NodeID {
-	if len(b) == 0 {
-		return a
-	}
-	if len(a) == 0 {
-		return b
-	}
-	out := make([]NodeID, len(a), len(a)+len(b))
-	copy(out, a)
-	for _, id := range b {
-		if !slices.Contains(out, id) {
-			out = append(out, id)
-		}
-	}
-	return out
-}
-
 func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	st *presentRestartState,
 	bn *RenderNode,
@@ -341,26 +319,15 @@ func (p *framePipeline) recoverSingleRowBoundaryInTx(
 	localSt := tx.localSt
 	ownedChildren := collectDirectOwnedChildren(bn)
 
-	hasTrack := st != nil || len(localSt.recoveredFaultBoundaries) > 0
-	var stRecovered []NodeID
-	if st != nil {
-		stRecovered = st.recoveredFaultBoundaries
-	}
-	mergedRecovered := unionRecoveredFaultBoundaries(stRecovered, localSt.recoveredFaultBoundaries)
+	mergedRecovered := localSt.effectiveRecoveredFaultBoundaries()
+	hasTrack := st != nil || len(mergedRecovered) > 0
 	captured := p.tree.captureFaultModalFromRootsWithRecovered(bn, ownedChildren, nil, capCtx, hasTrack, mergedRecovered)
 	if captured != nil || enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
 		collectDirectOwnedPurgedFaultMeta(ownedChildren, bn, &meta)
 		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, localSt.purgedRefHosts, localSt.purgedNodeHosts)
-		if len(meta.deadBoundaryIDs) > 0 || len(meta.deadOverlayIDs) > 0 {
-			tx.purgedHostRemaps = append(tx.purgedHostRemaps, pendingPurgedHostRemap{
-				deadBoundaryIDs:   meta.deadBoundaryIDs,
-				deadOverlayIDs:    meta.deadOverlayIDs,
-				survivingHostOvID: survivingHostOvID,
-				newBoundaryID:     bn.id,
-			})
-		}
+		localSt.recordPurgedHostRemap(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id)
 		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
 		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &localSt.purgedRefHosts, &localSt.purgedNodeHosts)
 	}
@@ -773,7 +740,7 @@ func (p *framePipeline) finalizeSingleVirtualScrollContainer(
 				tx.localSt.detachedRoots = append(tx.localSt.detachedRoots, n)
 			}
 		}
-		if p.finalizeVirtualStage2LocalState(st, s, dm, tx.localSt, tx.purgedHostRemaps) {
+		if p.finalizeVirtualStage2LocalState(st, s, dm, tx.localSt) {
 			unmountedAny = true
 		}
 	} else {
@@ -900,7 +867,6 @@ func (p *framePipeline) finalizeVirtualStage2LocalState(
 	s *overlayScratch,
 	dm domainHandleMaps,
 	localSt *phase1State,
-	purgedHostRemaps []pendingPurgedHostRemap,
 ) bool {
 	t := p.tree
 	unmounted := false
@@ -910,12 +876,6 @@ func (p *framePipeline) finalizeVirtualStage2LocalState(
 			if u != nil && u.isOverlayHost() {
 				delete(st.builtOverlays, u.id)
 			}
-		}
-	}
-	if st != nil {
-		for i := range purgedHostRemaps {
-			r := purgedHostRemaps[i]
-			remapPurgedHosts(r.deadBoundaryIDs, r.deadOverlayIDs, r.survivingHostOvID, r.newBoundaryID, st.purgedRefHosts, st.purgedNodeHosts)
 		}
 	}
 	st.importPhase1FaultTracking(localSt)
@@ -1255,13 +1215,12 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 ) {
 	sc := &p.postLayoutScratch
 	uncatchable := isUncatchablePanic(caught)
-	wasPrivate := s != nil && plan.node != nil && overlaySubtreeHasPrivate(plan.node)
 
 	// 1. Replay C's handle undo log in reverse order.
 	sc.handleUndo.replay(p.tree)
 
-	// 2. Roll back ONLY C itself (zero collateral rollback of siblings or ancestors).
-	p.rollbackVirtualScrollStage2Container(st, s, dm, plan, tx, !uncatchable)
+	// 2. Roll back ONLY C itself (pre-sampling FaultModal & purged-host metadata BEFORE unmounting rows).
+	capCtx := p.rollbackVirtualScrollStage2Container(st, s, dm, plan, tx, !uncatchable)
 
 	// 3. Sweep any dead owners left in authoritative/domain tables by handleUndo replay.
 	sweepDeadUndoOwners(p.tree, &sc.handleUndo)
@@ -1282,7 +1241,86 @@ func (p *framePipeline) rollbackSingleContainerPhaseB(
 	if plan.node != nil {
 		start = plan.node.parentPtr
 	}
-	p.recoverPostLayoutPanic(start, wasPrivate, caught, s, st)
+	p.recoverPostLayoutPanic(start, capCtx, caught, s, st)
+}
+
+func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
+	st *presentRestartState,
+	s *overlayScratch,
+	vsNode *RenderNode,
+	oldRoots []*RenderNode,
+	localSt *phase1State,
+) faultModalCaptureCtx {
+	recovered := localSt.effectiveRecoveredFaultBoundaries()
+	if len(recovered) == 0 && st != nil {
+		recovered = st.recoveredFaultBoundaries
+	}
+	col := faultModalCollector{
+		tree:                p.tree,
+		hasRecoveryTrack:    st != nil || len(recovered) > 0,
+		recoveredBoundaries: recovered,
+	}
+	for _, r := range oldRoots {
+		col.scanSubtree(r, vsNode, s)
+	}
+	failingPrivate := overlaySubtreeHasPrivate(vsNode) || subtreeListHasPrivate(oldRoots)
+	var meta purgedFaultMeta
+	collectPurgedFaultMeta(oldRoots, vsNode.id, nil, &meta)
+	if localSt != nil {
+		for _, u := range localSt.claimedOrder {
+			if u != nil && u != vsNode {
+				col.scanSubtree(u, vsNode, s)
+			}
+		}
+		for _, r := range localSt.detachedRoots {
+			col.scanSubtree(r, vsNode, s)
+		}
+		failingPrivate = failingPrivate ||
+			claimedNodesHavePrivate(localSt.claimedOrder, vsNode) ||
+			subtreeListHasPrivate(localSt.detachedRoots)
+		collectPurgedFaultMeta(localSt.claimedOrder, vsNode.id, nil, &meta)
+		collectPurgedFaultMeta(localSt.detachedRoots, vsNode.id, localSt.activeNodes, &meta)
+		mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
+		mergePurgedHostRemapsIntoMeta(localSt.purgedHostRemaps, &meta)
+	}
+	for _, ovID := range p.tree.overlays {
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 || !isDescendantOrSelf(ovNode, vsNode) {
+			continue
+		}
+		if ov := ovNode.overlayCold(); ov != nil && ov.isIndependentModal() {
+			extraPriv := localStHasPrivateUnderOverlay(ovNode, localSt)
+			col.addOverlay(ovNode, 4, extraPriv)
+		}
+	}
+	return faultModalCaptureCtx{
+		scratch:         s,
+		failingOverlay:  enclosingOverlay(vsNode),
+		failingPrivate:  failingPrivate,
+		preCaptured:     col.items,
+		purgedRefs:      meta.refs,
+		purgedNodeIDs:   meta.nodeIDs,
+		deadBoundaryIDs: meta.deadBoundaryIDs,
+		deadOverlayIDs:  meta.deadOverlayIDs,
+	}
+}
+
+func localStHasPrivateUnderOverlay(ovNode *RenderNode, localSt *phase1State) bool {
+	if ovNode == nil || localSt == nil {
+		return false
+	}
+	for _, u := range localSt.claimedOrder {
+		if u != nil && u != ovNode && u.flags&flagDead == 0 && !u.isOverlayHost() &&
+			u.flags&(flagOwnPrivate|flagPrivate) != 0 && isDescendantOrSelf(u, ovNode) {
+			return true
+		}
+	}
+	for _, r := range localSt.detachedRoots {
+		if r != nil && r != ovNode && isDescendantOrSelf(r, ovNode) && subtreeListHasPrivate([]*RenderNode{r}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *framePipeline) rollbackVirtualScrollStage2Container(
@@ -1292,11 +1330,10 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	plan *virtualContainerPlan,
 	tx *virtualContainerTx,
 	writeTombstones bool,
-) {
+) faultModalCaptureCtx {
 	t := p.tree
 	vsNode := plan.node
 	vc := plan.vc
-	sc := &p.postLayoutScratch
 
 	if len(tx.pendingOnError) > 0 {
 		clear(tx.pendingOnError)
@@ -1334,6 +1371,10 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 	}
 
 	localSt := tx.localSt
+	var capCtx faultModalCaptureCtx
+	if writeTombstones {
+		capCtx = p.captureVirtualScrollEscapeFaultCtx(st, s, vsNode, oldRoots, localSt)
+	}
 	st.purgeBuiltOverlaysInSubtree(oldRoots)
 	if localSt != nil {
 		st.purgeBuiltOverlaysInSubtree(localSt.detachedRoots)
@@ -1410,9 +1451,9 @@ func (p *framePipeline) rollbackVirtualScrollStage2Container(
 		vsNode.children = vsNode.children[:0]
 	}
 	t.markDirty(vsNode, dirtyPostLayout)
-	sc.unwindDirtyIDs = append(sc.unwindDirtyIDs, vsNode.id)
 	st.markNeedLiveRefCommit()
 	st.markNeedLiveScrollCtrlCommit()
+	return capCtx
 }
 
 func (p *framePipeline) recordPostLayoutTombstone(gk GlobalKey, s *overlayScratch, dm domainHandleMaps, tx *presentRestartState) {
@@ -1458,7 +1499,7 @@ func (p *framePipeline) recordSubtreePostLayoutTombstones(
 
 func (p *framePipeline) recoverPostLayoutPanic(
 	start *RenderNode,
-	failingPrivate bool,
+	capCtx faultModalCaptureCtx,
 	caught any,
 	s *overlayScratch,
 	tx *presentRestartState,
@@ -1469,15 +1510,12 @@ func (p *framePipeline) recoverPostLayoutPanic(
 		if pepNode := p.tree.arena.resolve(pep.nodeID); pepNode != nil && pepNode.flags&flagDead == 0 {
 			start = pepNode
 			if s != nil {
-				failingPrivate = overlaySubtreeHasPrivate(pepNode)
+				capCtx.failingPrivate = capCtx.failingPrivate || overlaySubtreeHasPrivate(pepNode)
 			}
 		}
 	} else {
 		err = recoveredToError(caught)
 	}
-	capCtx := faultModalCaptureCtx{
-		scratch:        s,
-		failingPrivate: failingPrivate,
-	}
+	capCtx.scratch = s
 	p.recoverBoundaryCascadeTx(start, err, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), s, tx, capCtx)
 }

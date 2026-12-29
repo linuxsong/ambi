@@ -16,28 +16,30 @@ var (
 )
 
 type phase1State struct {
-	tree                     *treeStore
-	baseCx                   *Cx
-	oracle                   *frameOracleRun
-	onBoundaryError          func(fn func(error), err error)
-	claimedOrder             []*RenderNode
-	activeNodes              map[NodeID]struct{}
-	seenGlobalKeys           map[GlobalKey]NodeID
-	seenRefs                 map[*Ref]NodeID
-	seenOverflowStates       map[*OverflowState]NodeID
-	seenTextStates           map[*TextFieldState]NodeID
-	seenScrollControllers    map[*ScrollController]NodeID
-	gkUndo                   *domainHandleUndoLog
-	vsIncAudit               *vsIncrementalAuditCtx
-	emittedGlobalKeys        map[GlobalKey]struct{}
-	emittedTombstones        []GlobalKey
-	purgedRefHosts           map[*Ref]purgedRefHost
-	purgedNodeHosts          map[NodeID]purgedRefHost
-	recoveredFaultBoundaries []NodeID
-	detachedRoots            []*RenderNode
-	pendingMount             []*RenderNode
-	pendingUnmount           []*RenderNode
-	cascadeDepth             uint8
+	tree                          *treeStore
+	baseCx                        *Cx
+	oracle                        *frameOracleRun
+	onBoundaryError               func(fn func(error), err error)
+	claimedOrder                  []*RenderNode
+	activeNodes                   map[NodeID]struct{}
+	seenGlobalKeys                map[GlobalKey]NodeID
+	seenRefs                      map[*Ref]NodeID
+	seenOverflowStates            map[*OverflowState]NodeID
+	seenTextStates                map[*TextFieldState]NodeID
+	seenScrollControllers         map[*ScrollController]NodeID
+	gkUndo                        *domainHandleUndoLog
+	vsIncAudit                    *vsIncrementalAuditCtx
+	emittedGlobalKeys             map[GlobalKey]struct{}
+	emittedTombstones             []GlobalKey
+	purgedRefHosts                map[*Ref]purgedRefHost
+	purgedNodeHosts               map[NodeID]purgedRefHost
+	purgedHostRemaps              []pendingPurgedHostRemap
+	priorRecoveredFaultBoundaries []NodeID
+	recoveredFaultBoundaries      []NodeID
+	detachedRoots                 []*RenderNode
+	pendingMount                  []*RenderNode
+	pendingUnmount                []*RenderNode
+	cascadeDepth                  uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -2625,6 +2627,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	b.err = err
 	b.faultModal = captured
 	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, st.purgedRefHosts, st.purgedNodeHosts)
+	st.recordPurgedHostRemap(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id)
 	recordPurgedHostEntries(meta.refs, meta.nodeIDs, purgedRefHost{
 		hostOverlayID:  survivingHostOvID,
 		hostBoundaryID: bn.id,

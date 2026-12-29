@@ -172,6 +172,9 @@ func (p *framePipeline) recoverBoundaryTx(
 	st.baseCx = baseCx
 	st.oracle = p.oracle
 	st.cascadeDepth = p.frameRecoveryRounds
+	if tx != nil {
+		st.priorRecoveredFaultBoundaries = tx.recoveredFaultBoundaries
+	}
 	if trackPhase {
 		st.onBoundaryError = p.enqueueBoundaryError
 	}
@@ -740,7 +743,6 @@ func (p *framePipeline) cleanupFrameUnwind(st *presentRestartState) {
 	p.tree.pruneOrphanObservers()
 	p.unbindDeadOverflowStatesOnUnwind()
 	p.rollbackScrollFrameMutations(st)
-	p.unwindVirtualScrollDirty()
 	p.enqueueOverlayHiddenDismissEvents(st, false)
 }
 

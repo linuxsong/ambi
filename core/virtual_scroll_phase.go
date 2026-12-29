@@ -25,7 +25,6 @@ type postLayoutScratch struct {
 	mainScrollCtrls            map[*ScrollController]NodeID
 	domainHandlesReady         bool
 	domainHandles              domainHandleMaps
-	unwindDirtyIDs             []NodeID
 	roVRC                      verifyReadContext
 	roAttached                 bool
 }
@@ -108,20 +107,6 @@ func (sc *postLayoutScratch) resetDomain() {
 	sc.mainScrollCtrls = shrinkOrClearMap(sc.mainScrollCtrls)
 	sc.domainHandlesReady = false
 	sc.domainHandles = domainHandleMaps{}
-	sc.unwindDirtyIDs = shrinkOrClearSlice(sc.unwindDirtyIDs)
-}
-
-func (p *framePipeline) unwindVirtualScrollDirty() {
-	if p == nil || p.tree == nil {
-		return
-	}
-	sc := &p.postLayoutScratch
-	for _, id := range sc.unwindDirtyIDs {
-		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 && n.kind == kindVirtualScroll {
-			p.tree.markDirty(n, dirtyPostLayout)
-		}
-	}
-	sc.resetDomain()
 }
 
 func (p *framePipeline) commitPostLayoutPrevBoundsAfterOracle(st *presentRestartState) {
@@ -168,6 +153,7 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 		return false
 	}
 	if p.tree.virtualScrollCount == 0 {
+		p.clearStalePostLayoutDirtyWhenEmpty(domainOverlayID)
 		_ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil)
 		return false
 	}
@@ -230,6 +216,24 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 	p.flushSurvivingPostLayoutDiagnostics()
 	p.reportPostLayoutRoundsExceeded(scopeRoot, domainOverlayID != 0)
 	return false
+}
+
+func (p *framePipeline) clearStalePostLayoutDirtyWhenEmpty(domainOverlayID NodeID) {
+	scopeRoot := p.postLayoutScopeRoot(domainOverlayID)
+	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 {
+		return
+	}
+	if domainOverlayID != 0 {
+		ov := scopeRoot.overlayCold()
+		if ov != nil && ov.ovDirty&ovDirtyPostLayout != 0 {
+			clearAllPostLayoutDirtyInScope(scopeRoot, true)
+			ov.ovDirty &^= ovDirtyPostLayout
+		}
+		return
+	}
+	if scopeRoot.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+		clearAllPostLayoutDirtyInScope(scopeRoot, false)
+	}
 }
 
 func (p *framePipeline) reportPostLayoutRoundsExceeded(scopeRoot *RenderNode, isOverlay bool) {
@@ -651,7 +655,12 @@ func (p *framePipeline) handleSingleContainerPhaseAPanic(
 		panic(caught)
 	}
 	wasPrivate := s != nil && overlaySubtreeHasPrivate(vsNode)
-	p.recoverPostLayoutPanic(vsNode.parentPtr, wasPrivate, caught, s, st)
+	capCtx := faultModalCaptureCtx{
+		scratch:        s,
+		failingOverlay: enclosingOverlay(vsNode),
+		failingPrivate: wasPrivate,
+	}
+	p.recoverPostLayoutPanic(vsNode.parentPtr, capCtx, caught, s, st)
 	pass.needMainRestart = true
 }
 

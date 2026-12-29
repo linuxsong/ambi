@@ -8,11 +8,32 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
+func findAnyVirtualScrollNode(t *treeStore) *RenderNode {
+	if t == nil {
+		return nil
+	}
+	if n := findFirstVirtualScrollNode(t.rootNode()); n != nil {
+		return n
+	}
+	for _, id := range t.overlays {
+		if n := findFirstVirtualScrollNode(t.arena.resolve(id)); n != nil {
+			return n
+		}
+	}
+	return nil
+}
+
 func TestVirtualScroll30kSubRowZeroAllocs(t *testing.T) {
 	const rowCount = 30000
 
 	assertSubRowZeroAllocs := func(t *testing.T, name string, hc *headlessCore, wheelX, wheelY float32, builds *int, extents *int) {
 		t.Helper()
+		vsNode := findAnyVirtualScrollNode(hc.liveTree())
+		if vsNode == nil || vsNode.scrollCold() == nil || vsNode.virtualCold() == nil {
+			t.Fatalf("%s: VirtualScroll node missing", name)
+		}
+		sc := vsNode.scrollCold()
+		vc := vsNode.virtualCold()
 		// Prime off exact row boundary and warm double-buffered scenes.
 		hc.SendWheel(corebridge.WheelInput{PositionX: wheelX, PositionY: wheelY, DeltaY: 6})
 		hc.Frame()
@@ -29,13 +50,29 @@ func TestVirtualScroll30kSubRowZeroAllocs(t *testing.T) {
 		if extents != nil {
 			extentsBefore = *extents
 		}
+		minY := sc.offset.Y
+		maxY := sc.offset.Y
 		var step float32 = 4
 		allocs := testing.AllocsPerRun(50, func() {
 			hc.SendWheel(corebridge.WheelInput{PositionX: wheelX, PositionY: wheelY, DeltaY: step})
 			hc.Frame()
+			if y := sc.offset.Y; y < minY {
+				minY = y
+			} else if y > maxY {
+				maxY = y
+			}
 			step = -step
 		})
 		after := hc.Counters()
+		if maxY <= minY {
+			t.Fatalf("%s did not observe live sub-row scroll movement: minY=%v maxY=%v", name, minY, maxY)
+		}
+		if after.Paints <= before.Paints {
+			t.Fatalf("%s did not repaint on sub-row scroll: paints %d -> %d", name, before.Paints, after.Paints)
+		}
+		if len(vc.mountedRows) == 0 {
+			t.Fatalf("%s has no mounted rows during steady sub-row scroll", name)
+		}
 		if after.Renders != before.Renders {
 			t.Fatalf("%s triggered Renders: %d -> %d", name, before.Renders, after.Renders)
 		}
@@ -197,6 +234,13 @@ func TestVirtualScroll30kSubRowZeroAllocs(t *testing.T) {
 		})
 		t.Cleanup(hc.Close)
 
+		vsNode := findAnyVirtualScrollNode(hc.liveTree())
+		if vsNode == nil || vsNode.scrollCold() == nil || vsNode.virtualCold() == nil {
+			t.Fatal("scrollbar drag VirtualScroll node missing")
+		}
+		sc := vsNode.scrollCold()
+		vc := vsNode.virtualCold()
+
 		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 95, 10))
 		for range 3 {
 			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, 16))
@@ -206,6 +250,8 @@ func TestVirtualScroll30kSubRowZeroAllocs(t *testing.T) {
 		}
 		before := hc.Counters()
 		buildsBefore := builds
+		minY := sc.offset.Y
+		maxY := sc.offset.Y
 		toggle := false
 		allocs := testing.AllocsPerRun(50, func() {
 			toggle = !toggle
@@ -215,10 +261,24 @@ func TestVirtualScroll30kSubRowZeroAllocs(t *testing.T) {
 			}
 			hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 95, y))
 			hc.Frame()
+			if off := sc.offset.Y; off < minY {
+				minY = off
+			} else if off > maxY {
+				maxY = off
+			}
 		})
 		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 95, 16))
 		hc.Frame()
 		after := hc.Counters()
+		if maxY <= minY {
+			t.Fatalf("sub-row scrollbar drag did not observe live scroll movement: minY=%v maxY=%v", minY, maxY)
+		}
+		if after.Paints <= before.Paints {
+			t.Fatalf("sub-row scrollbar drag did not repaint: paints %d -> %d", before.Paints, after.Paints)
+		}
+		if len(vc.mountedRows) == 0 {
+			t.Fatal("sub-row scrollbar drag has no mounted rows")
+		}
 		if after.Renders != before.Renders || after.Layouts != before.Layouts || builds != buildsBefore {
 			t.Fatalf("sub-row scrollbar drag triggered rebuild: renders %d->%d layouts %d->%d builds %d->%d",
 				before.Renders, after.Renders, before.Layouts, after.Layouts, buildsBefore, builds)

@@ -344,7 +344,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.publishScratch.refsReady {
 		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.markPinnedSemanticsDirtyForScroll()
 	p.stageSemanticsExportPhase(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)

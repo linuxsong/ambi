@@ -2483,18 +2483,28 @@ func comparePinnedRowChannelProbes(mainTree, refTree *treeStore, row *RenderNode
 		Width:  m.centerClipRight - m.centerClipLeft,
 		Height: row.bounds.Height,
 	}
-	vis := rectToWindowCoords(mainTree, row, chanLocal)
-	if vis.Empty() {
+	if chanLocal.Empty() {
 		return nil
 	}
-	eps := min(float32(0.5), vis.Width/4)
-	midY := vis.Y + vis.Height/2
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, _ := appendSameLayerChain(chainBuf[:0], row)
+	xf := computeNodeSameLayerAffine2D(mainTree, chain, mainTree.presentedScale)
+	lenX := math.Hypot(xf.a, xf.b)
+	midY := chanLocal.Y + chanLocal.Height/2
+	centerWin, okC := xf.apply(chanLocal.Center())
+	leftWin, okL := xf.apply(Point{X: chanLocal.X, Y: midY})
+	rightWin, okR := xf.apply(Point{X: chanLocal.X + chanLocal.Width, Y: midY})
+	if !okC || !okL || !okR || !(lenX > 0) || !isFinite64(lenX) {
+		return nil
+	}
+	ux, uy := xf.a/lenX, xf.b/lenX
+	inStep := min(float64(1), float64(chanLocal.Width)*lenX/4)
 	pts := [5]Point{
-		vis.Center(),
-		{X: vis.X + eps, Y: midY},
-		{X: vis.X + vis.Width - eps, Y: midY},
-		{X: vis.X - 0.5, Y: midY},
-		{X: vis.X + vis.Width + 0.5, Y: midY},
+		centerWin,
+		{X: float32(float64(leftWin.X) + inStep*ux), Y: float32(float64(leftWin.Y) + inStep*uy)},
+		{X: float32(float64(rightWin.X) - inStep*ux), Y: float32(float64(rightWin.Y) - inStep*uy)},
+		{X: float32(float64(leftWin.X) - ux), Y: float32(float64(leftWin.Y) - uy)},
+		{X: float32(float64(rightWin.X) + ux), Y: float32(float64(rightWin.Y) + uy)},
 	}
 	for _, pt := range pts {
 		if err := compareHitPoint(mainTree, refTree, pt, mainToRef, "pinnedRow channel"); err != nil {
@@ -2552,14 +2562,28 @@ func comparePinnedRowDescendantProjections(
 		if err := compareNodeWindowProjections("pinnedRow child", mainTree, refTree, ch, refCh); err != nil {
 			return err
 		}
-		if vis := nodeWindowVisibleRect(mainTree, ch); !vis.Empty() {
-			if err := compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "pinnedRow child"); err != nil {
-				return err
-			}
+		if err := comparePinnedRowDescendantHitProbe(mainTree, refTree, ch, mainToRef); err != nil {
+			return err
 		}
 		if err := comparePinnedRowDescendantProjections(mainTree, refTree, ch, mainToRef, seen); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func comparePinnedRowDescendantHitProbe(mainTree, refTree *treeStore, ch *RenderNode, mainToRef map[NodeID]NodeID) error {
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, has25D := appendSameLayerChain(chainBuf[:0], ch)
+	if has25D {
+		xf := computeNodeSameLayerAffine2D(mainTree, chain, mainTree.presentedScale)
+		if pt, ok := xf.apply(ch.bounds.Center()); ok {
+			return compareHitPoint(mainTree, refTree, pt, mainToRef, "pinnedRow 2.5D child")
+		}
+		return nil
+	}
+	if vis := nodeWindowVisibleRect(mainTree, ch); !vis.Empty() {
+		return compareHitPoint(mainTree, refTree, vis.Center(), mainToRef, "pinnedRow child")
 	}
 	return nil
 }

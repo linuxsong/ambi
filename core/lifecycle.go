@@ -696,7 +696,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if p.publishScratch.refsReady {
 		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.markPinnedSemanticsDirtyForScroll()
 	if !skipPaint {
 		p.stageSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
 	}

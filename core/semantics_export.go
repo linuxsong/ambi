@@ -1063,6 +1063,7 @@ type semAncCtx struct {
 	pinnedShiftX     float32
 	pinnedShiftY     float32
 	pinnedInnerX     float32
+	pinnedScale      float32
 }
 
 type semEntry struct {
@@ -1083,19 +1084,20 @@ type semOut struct {
 }
 
 type semExportState struct {
-	dirty          bool
-	axEnabled      bool
-	cache          map[NodeID]*semOut
-	tree           *SemanticTree
-	axRoot         *platform.AXNode
-	semHash        uint64
-	axHash         uint64
-	rev            uint64
-	lastIDRev      uint64
-	lastViewW      float32
-	lastViewH      float32
-	relationHosts  map[NodeID]struct{}
-	anonAXIDByNode map[NodeID]string
+	dirty               bool
+	pinnedScrollPending bool
+	axEnabled           bool
+	cache               map[NodeID]*semOut
+	tree                *SemanticTree
+	axRoot              *platform.AXNode
+	semHash             uint64
+	axHash              uint64
+	rev                 uint64
+	lastIDRev           uint64
+	lastViewW           float32
+	lastViewH           float32
+	relationHosts       map[NodeID]struct{}
+	anonAXIDByNode      map[NodeID]string
 }
 
 func (s *semExportState) reset() {
@@ -1225,17 +1227,19 @@ func (s *semExportScratch) recordAnonDirtyNode(t *treeStore, n *RenderNode) {
 }
 
 type stagedSemExport struct {
-	stage      semExportStage
-	lastIDRev  uint64
-	nextAnon   map[NodeID]string
-	nextTree   *SemanticTree
-	nextAXRoot *platform.AXNode
-	nextSemH   uint64
-	nextAXH    uint64
-	nextRev    uint64
-	nextViewW  float32
-	nextViewH  float32
-	wantAX     bool
+	stage              semExportStage
+	lastIDRev          uint64
+	nextAnon           map[NodeID]string
+	nextTree           *SemanticTree
+	nextAXRoot         *platform.AXNode
+	nextSemH           uint64
+	nextAXH            uint64
+	nextRev            uint64
+	nextViewW          float32
+	nextViewH          float32
+	nextPinnedSemScale float32
+	hasPinnedSemScale  bool
+	wantAX             bool
 }
 
 func clearPrunedSemanticsDirty(b *semBuilder, n *RenderNode, reason semPruneReason) {
@@ -1439,6 +1443,7 @@ func advanceSemAncCtx(tree *treeStore, n *RenderNode, anc semAncCtx, exportSelf 
 		pinnedShiftX:     anc.pinnedShiftX,
 		pinnedShiftY:     anc.pinnedShiftY,
 		pinnedInnerX:     anc.pinnedInnerX,
+		pinnedScale:      anc.pinnedScale,
 	}
 	if anc.hasPinnedProj && n.flags&flagScrollable != 0 {
 		if sc := n.scrollCold(); sc != nil {
@@ -2090,6 +2095,7 @@ func (b *semBuilder) exportPinnedRowChildren(
 			itemAnc.pinnedShiftX = rowShiftX
 			itemAnc.pinnedShiftY = normFiniteZero(rowShiftY - selfShift.Y)
 			itemAnc.pinnedInnerX = normFiniteZero(-selfShift.X)
+			itemAnc.pinnedScale = scale
 		}
 		if m.active {
 			if zone := pinnedChildZoneAt(m.geom, idx); zone != pinnedZoneCenter && m.zoneNextXF(zone) != m.baseXFX {
@@ -2098,6 +2104,7 @@ func (b *semBuilder) exportPinnedRowChildren(
 				itemAnc.pinnedShiftX = normFiniteZero(m.zoneNextXF(zone))
 				itemAnc.pinnedShiftY = rowShiftY
 				itemAnc.pinnedInnerX = 0
+				itemAnc.pinnedScale = scale
 			}
 		}
 		co := b.exportNode(ch, itemAnc)
@@ -2835,6 +2842,7 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		semScratch = &p.publishScratch.semScratch
 	}
 	semScratch.reset()
+	pinnedSemDirty, nextPinnedSemScale, hasPinnedSemScale := p.stagePinnedSemanticsDirtyForScroll(semScratch)
 
 	idIndexChanged := activeIDs.rev != t.sem.lastIDRev
 	hasRelationWork := len(t.sem.relationHosts) > 0 || len(t.sem.anonAXIDByNode) > 0
@@ -2848,6 +2856,7 @@ func (p *framePipeline) stageSemanticsExportPhase(
 	emptyRootNeedsExport := root == nil && (len(t.overlays) > 0 || (t.sem.tree != nil && t.sem.tree.root != nil && len(t.sem.tree.root.children) > 0))
 	if !force &&
 		!t.sem.dirty &&
+		!pinnedSemDirty &&
 		!emptyRootNeedsExport &&
 		t.sem.tree != nil &&
 		!viewChanged &&
@@ -2856,8 +2865,10 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		(!wantAX || t.sem.axRoot != nil) &&
 		!(idIndexChanged && hasRelationWork) {
 		p.publishScratch.stagedSem = stagedSemExport{
-			stage:     semStageSkipRevOnly,
-			lastIDRev: activeIDs.rev,
+			stage:              semStageSkipRevOnly,
+			lastIDRev:          activeIDs.rev,
+			nextPinnedSemScale: nextPinnedSemScale,
+			hasPinnedSemScale:  hasPinnedSemScale,
 		}
 		return
 	}
@@ -2939,17 +2950,19 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		nextAXH = nextAXHash
 	}
 	p.publishScratch.stagedSem = stagedSemExport{
-		stage:      semStageFull,
-		lastIDRev:  activeIDs.rev,
-		nextAnon:   nextAnon,
-		nextTree:   nextTree,
-		nextAXRoot: nextAXRoot,
-		nextSemH:   nextSemHash,
-		nextAXH:    nextAXH,
-		nextRev:    nextRev,
-		nextViewW:  width,
-		nextViewH:  height,
-		wantAX:     wantAX,
+		stage:              semStageFull,
+		lastIDRev:          activeIDs.rev,
+		nextAnon:           nextAnon,
+		nextTree:           nextTree,
+		nextAXRoot:         nextAXRoot,
+		nextSemH:           nextSemHash,
+		nextAXH:            nextAXH,
+		nextRev:            nextRev,
+		nextViewW:          width,
+		nextViewH:          height,
+		nextPinnedSemScale: nextPinnedSemScale,
+		hasPinnedSemScale:  hasPinnedSemScale,
+		wantAX:             wantAX,
 	}
 }
 
@@ -2993,6 +3006,9 @@ func (p *framePipeline) commitSemanticsExport(staged *stagedSemExport, scratch *
 		return
 	case semStageSkipRevOnly:
 		t.sem.lastIDRev = staged.lastIDRev
+		if staged.hasPinnedSemScale {
+			p.lastPinnedSemScale = staged.nextPinnedSemScale
+		}
 		return
 	case semStageFull:
 		applySemExportScratch(t, scratch)
@@ -3009,6 +3025,10 @@ func (p *framePipeline) commitSemanticsExport(staged *stagedSemExport, scratch *
 		} else {
 			t.sem.axRoot = nil
 		}
+		if staged.hasPinnedSemScale {
+			p.lastPinnedSemScale = staged.nextPinnedSemScale
+		}
+		t.sem.pinnedScrollPending = false
 		t.sem.dirty = false
 	}
 }

@@ -3007,18 +3007,21 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			}
 		}
 
-		// P2 negative RoundingOrigin=-10.5 (half-toward-+inf) and P1-3 large-coord high-scale
-		// (bounds.X=100000, scale=200, pb.Left=1) without float32 numerator border truncation.
+		// P2-1: split LargeCoord_100000_Scale200_PB1 into an in-domain phys-grid case
+		// (origin=20000, scale=200, pb.Left=1 -> 4e6 <= pinnedSafeMaxPhysCoord) and an
+		// explicit out-of-domain fallback case (origin=100000, scale=200 -> 2e7 > cap).
 		for _, tc := range []struct {
-			name   string
-			origin float32
-			scale  float32
-			border float32
-			pad    float32
+			name         string
+			origin       float32
+			scale        float32
+			border       float32
+			pad          float32
+			wantPhysPath bool
 		}{
-			{name: "NegOrigin_-10.5_Scale1.5", origin: -10.5, scale: 1.5, border: 1, pad: 4},
-			{name: "NegOrigin_-10.5_Scale1.0", origin: -10.5, scale: 1.0, border: 1, pad: 4},
-			{name: "LargeCoord_100000_Scale200_PB1", origin: 100000, scale: 200, border: 0.005, pad: 0},
+			{name: "NegOrigin_-10.5_Scale1.5", origin: -10.5, scale: 1.5, border: 1, pad: 4, wantPhysPath: true},
+			{name: "NegOrigin_-10.5_Scale1.0", origin: -10.5, scale: 1.0, border: 1, pad: 4, wantPhysPath: true},
+			{name: "InDomain_20000_Scale200_PB1", origin: 20000, scale: 200, border: 0.005, pad: 0, wantPhysPath: true},
+			{name: "OutOfDomain_100000_Scale200_PB1", origin: 100000, scale: 200, border: 0.005, pad: 0, wantPhysPath: false},
 		} {
 			tr := newTreeStore(NewApp())
 			tr.presentedScale = 0 // intentionally 0 to also prove explicit scale is authoritative
@@ -3063,6 +3066,10 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			rowNode.declaredStyle = NewStyle().Border(tc.border, ColorBorder).Padding(tc.pad).Build()
 			wantChildX := rowNode.bounds.X + cl.Location.X
 
+			_, gotPhys := tryLayoutAnchoredInsetBox(tr, rowNode, true, tc.scale)
+			if gotPhys != tc.wantPhysPath {
+				t.Fatalf("%s: tryLayoutAnchoredInsetBox ok=%v, want %v", tc.name, gotPhys, tc.wantPhysPath)
+			}
 			gotPadBox := nodePaddingBox(tr, rowNode, tc.scale)
 			gotCB := rowContentBox(tr, rowNode, tc.scale)
 			if gotPadBox.X <= rowNode.bounds.X {
@@ -3226,16 +3233,18 @@ func TestPinnedRowSyncGateAndWide100ColsO1(t *testing.T) {
 
 	// 1. Exhaustive truth table for shouldSyncMainPinnedRows.
 	for _, cnt := range []int{0, 1, 5} {
-		for mask := range 32 {
+		for mask := range 128 {
 			force := mask&1 != 0
 			phase1 := mask&2 != 0
 			recov := mask&4 != 0
 			layoutRan := mask&8 != 0
 			vpChg := mask&16 != 0
-			got := shouldSyncMainPinnedRows(cnt, force, phase1, recov, layoutRan, vpChg)
+			pendingBind := mask&32 != 0
+			effChg := mask&64 != 0
+			got := shouldSyncMainPinnedRows(cnt, force, phase1, recov, layoutRan, vpChg, pendingBind, effChg)
 			want := cnt > 0 && mask != 0
 			if got != want {
-				t.Fatalf("shouldSyncMainPinnedRows(cnt=%d, mask=%05b) = %v, want %v", cnt, mask, got, want)
+				t.Fatalf("shouldSyncMainPinnedRows(cnt=%d, mask=%07b) = %v, want %v", cnt, mask, got, want)
 			}
 		}
 	}
@@ -5465,5 +5474,939 @@ func TestPinnedRowElementBuilderAPIAndNilGuards(t *testing.T) {
 	el.OnVisibilityChange(VisibilityOptions{}, nil)
 	if el.interact.observer != nil {
 		t.Fatal("OnVisibilityChange(nil) should not allocate observer")
+	}
+}
+
+// --- #C Deep Closure Regression Suite (DE-2=2B + P0-1..4 + P1-1..5 + P2-2..3) ---
+
+func TestPinnedRowDeepClosure_DE2_2B_SameLayer25DFailClosed(t *testing.T) {
+	t.Parallel()
+	pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+	midStyle := NewStyle().Width(380).Height(40).Shrink(0).Background(ColorBackground).Build()
+
+	t.Run("FourSameLayerPositionsFailClosed", func(t *testing.T) {
+		t.Parallel()
+		for _, pos := range []string{"row_self", "between_src_and_row", "src_self", "above_src"} {
+			scrollRef := NewRef()
+			rowSB := NewStyle().Width(520).Height(44)
+			if pos == "row_self" {
+				rowSB = rowSB.ScaleEffect(1.2)
+			}
+			rowEl := PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface, PinShadow: true},
+				Div().ID("p-l").Style(pinStyle),
+				Div().ID("p-c").Style(midStyle),
+				Div().ID("p-r").Style(pinStyle),
+			).ID("row").Style(rowSB.Build())
+
+			var svChild Element = rowEl
+			if pos == "between_src_and_row" {
+				svChild = Div(rowEl).Style(NewStyle().Width(520).Height(44).RotationEffect(0.2).Build())
+			}
+			svSB := NewStyle().Width(320).Height(80)
+			if pos == "src_self" {
+				svSB = svSB.ScaleEffect(1.1)
+			}
+			svEl := ScrollView(ScrollViewSpec{
+				Axis:  ScrollAxisHorizontal,
+				Child: svChild,
+			}).ID("sv").Ref(scrollRef).Style(svSB.Build())
+
+			var root Element = svEl
+			if pos == "above_src" {
+				root = Div(svEl).Style(NewStyle().Width(360).Height(100).RotationEffect(0.15).Build())
+			}
+			hc := newPinnedHeadless(t, root, 400, 120, 1)
+			assertPinnedVerifyOK(t, hc, pos+"-init")
+			row := mustFindPinnedNode(t, hc.win.pipeline.tree, "row")
+			if isPinnedRowActive(row) {
+				t.Fatalf("%s: expected PinnedRow fail-closed under same-layer 2.5D", pos)
+			}
+			hc.SendWheel(corebridge.WheelInput{PositionX: 160, PositionY: 40, DeltaX: 100})
+			hc.Frame()
+			assertPinnedVerifyOK(t, hc, pos+"-scrolled")
+			if isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "row")) {
+				t.Fatalf("%s: expected PinnedRow to remain fail-closed after scroll", pos)
+			}
+		}
+	})
+
+	t.Run("CrossOverlayHost25DDoesNotDisableOverlayPinnedRow", func(t *testing.T) {
+		t.Parallel()
+		ovScrollRef := NewRef()
+		root := Div(
+			Overlay(OverlaySpec{
+				Position: &Point{X: 0, Y: 0},
+				Content: func(*Cx) Element {
+					return ScrollView(ScrollViewSpec{
+						Axis: ScrollAxisHorizontal,
+						Child: PinnedRow(
+							PinnedRowSpec{ScrollSource: ovScrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+							Div().ID("ov-l").Style(pinStyle),
+							Div().ID("ov-c").Style(midStyle),
+							Div().ID("ov-r").Style(pinStyle),
+						).ID("ov-row").Style(NewStyle().Width(520).Height(44).Build()),
+					}).ID("ov-sv").Ref(ovScrollRef).Style(NewStyle().Width(300).Height(60).Build())
+				},
+			}),
+		).Style(NewStyle().Width(360).Height(120).ScaleEffect(1.2).Build())
+
+		hc := newPinnedHeadless(t, root, 400, 160, 1)
+		assertPinnedVerifyOK(t, hc, "overlay-cross-25d")
+		if !isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "ov-row")) {
+			t.Fatal("Overlay PinnedRow must remain active despite 2.5D ancestor above Overlay host")
+		}
+		// Resize exercises the Overlay fast-path PinnedRow sync gate (overlay_phase.go:998).
+		hc.Resize(420, 160, 1)
+		assertPinnedVerifyOK(t, hc, "overlay-cross-25d-fastpath")
+		if !isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "ov-row")) {
+			t.Fatal("Overlay PinnedRow must remain active after fast-path resize")
+		}
+	})
+
+	t.Run("Dynamic25DToggleResyncsMainPinnedRow", func(t *testing.T) {
+		t.Parallel()
+		scrollRef := NewRef()
+		hoverStyle := NewStyle().Width(360).Height(100).
+			Hover(NewStyle().ScaleEffect(1.2).Build()).Build()
+		root := Div(
+			ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisHorizontal,
+				Child: PinnedRow(
+					PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+					Div().ID("dyn25-l").Style(pinStyle),
+					Div().ID("dyn25-c").Style(midStyle),
+					Div().ID("dyn25-r").Style(pinStyle),
+				).ID("dyn25-row").Style(NewStyle().Width(520).Height(44).Build()),
+			}).ID("dyn25-sv").Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Build()),
+		).ID("dyn25-outer").Style(hoverStyle)
+
+		hc := newPinnedHeadless(t, root, 400, 120, 1)
+		assertPinnedVerifyOK(t, hc, "dyn25-init")
+		if !isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "dyn25-row")) {
+			t.Fatal("expected active PinnedRow before dynamic 2.5D hover")
+		}
+		// Hover outer container -> activates 2.5D dynamically without Phase 1 or Layout.
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 340, Y: 90}})
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "dyn25-hover-on")
+		if isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "dyn25-row")) {
+			t.Fatal("expected PinnedRow to fail-closed immediately when dynamic 2.5D activates on ancestor")
+		}
+		// Move outside -> clears dynamic 2.5D -> PinnedRow reactivates.
+		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 390, Y: 115}})
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "dyn25-hover-off")
+		if !isPinnedRowActive(mustFindPinnedNode(t, hc.win.pipeline.tree, "dyn25-row")) {
+			t.Fatal("expected PinnedRow to reactivate after dynamic 2.5D clears")
+		}
+	})
+}
+
+func TestPinnedRowDeepClosure_P0_1_WindowToNodeUnprojectAndChecked(t *testing.T) {
+	t.Parallel()
+	scrollRef := NewRef()
+	ctrl := NewScrollController()
+	pinStyle := NewStyle().Width(80).Height(40).Shrink(0).Background(ColorSurface).Build()
+	midStyle := NewStyle().Width(400).Height(40).Shrink(0).Background(ColorBackground).Build()
+
+	var gotLeftLocal, gotRightLocal, gotCenterLocal Point
+	var leftClicks, rightClicks, centerClicks int
+
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisHorizontal,
+		Controller: ctrl,
+		Child: PinnedRow(
+			PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+			Div().ID("u-l").Style(pinStyle).OnPointer(func(_ *Cx, e PointerEvent) bool {
+				if e.Phase == PointerDown {
+					gotLeftLocal = e.LocalPosition
+					leftClicks++
+				}
+				return true
+			}),
+			Div().ID("u-c").Style(midStyle).OnPointer(func(_ *Cx, e PointerEvent) bool {
+				if e.Phase == PointerDown {
+					gotCenterLocal = e.LocalPosition
+					centerClicks++
+				}
+				return true
+			}),
+			Div().ID("u-r").Style(pinStyle).OnPointer(func(_ *Cx, e PointerEvent) bool {
+				if e.Phase == PointerDown {
+					gotRightLocal = e.LocalPosition
+					rightClicks++
+				}
+				return true
+			}),
+		).ID("u-row").Style(NewStyle().Width(560).Height(44).Build()),
+	}).ID("u-sv").Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Border(1, ColorBorder).Build())
+
+	hc := newPinnedHeadless(t, root, 360, 100, 1.5)
+	hc.Run(func(any) { ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 140, ScrollOptions{}) })
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p0-1-scrolled")
+
+	tree := hc.win.pipeline.tree
+	lNode := mustFindPinnedNode(t, tree, "u-l")
+	cNode := mustFindPinnedNode(t, tree, "u-c")
+	rNode := mustFindPinnedNode(t, tree, "u-r")
+
+	clickAndCheck := func(label string, target *RenderNode, winPt Point, clicks *int, localOut *Point) {
+		t.Helper()
+		hitPt, okHit := windowToNodeHitPoint(tree, target, winPt)
+		chkPt, okChk := mapWindowPointToNodeChecked(tree, target, winPt)
+		locPt, okLoc := windowToNodeLocal(tree, target, winPt)
+		if !okHit || !okChk || !okLoc || hitPt != chkPt {
+			t.Fatalf("%s: unproject failed: hit=(%+v,%v) chk=(%+v,%v) loc=(%+v,%v)", label, hitPt, okHit, chkPt, okChk, locPt, okLoc)
+		}
+		before := *clicks
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    corebridge.PointerButtonPrimary,
+			Buttons:   corebridge.PointerButtonsPrimary,
+			PointerID: int(MousePointerID),
+			PositionX: winPt.X,
+			PositionY: winPt.Y,
+		})
+		hc.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseUp,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    corebridge.PointerButtonPrimary,
+			PointerID: int(MousePointerID),
+			PositionX: winPt.X,
+			PositionY: winPt.Y,
+		})
+		if *clicks != before+1 {
+			t.Fatalf("%s: pointer click did not hit target at %+v", label, winPt)
+		}
+		if absFloat32(locPt.X-localOut.X) > 1e-3 || absFloat32(locPt.Y-localOut.Y) > 1e-3 {
+			t.Fatalf("%s: windowToNodeLocal=%+v != PointerEvent.LocalPosition=%+v", label, locPt, *localOut)
+		}
+	}
+
+	lWin, _ := nodeWindowBounds(tree, lNode)
+	rWin, _ := nodeWindowBounds(tree, rNode)
+	cVis := nodeWindowVisibleRect(tree, cNode)
+	clickAndCheck("start-pinned", lNode, lWin.Center(), &leftClicks, &gotLeftLocal)
+	clickAndCheck("end-pinned", rNode, rWin.Center(), &rightClicks, &gotRightLocal)
+	clickAndCheck("center-visible", cNode, cVis.Center(), &centerClicks, &gotCenterLocal)
+
+	// Center point occluded under Start pinned zone: checked mapping must reject while unchecked still maps.
+	occludedWinPt := Point{X: lWin.Center().X, Y: cVis.Center().Y}
+	if _, ok := mapWindowPointToNodeChecked(tree, cNode, occludedWinPt); ok {
+		t.Fatalf("mapWindowPointToNodeChecked accepted center-occluded point %+v", occludedWinPt)
+	}
+	if _, ok := windowToNodeHitPoint(tree, cNode, occludedWinPt); !ok {
+		t.Fatalf("windowToNodeHitPoint rejected center-occluded point %+v", occludedWinPt)
+	}
+	// Point outside clipping ScrollView bounds must be rejected by mapWindowPointToNodeChecked.
+	if _, ok := mapWindowPointToNodeChecked(tree, lNode, Point{X: 355, Y: 95}); ok {
+		t.Fatal("mapWindowPointToNodeChecked accepted point outside ScrollView clip")
+	}
+	// Non-2.5D chain must return zero scrollbarAffine2D from nodeSameLayerAffine2D.
+	if xf := nodeSameLayerAffine2D(tree, lNode); xf != (scrollbarAffine2D{}) {
+		t.Fatalf("expected zero affine for non-2.5D node, got %+v", xf)
+	}
+
+	// Cover defensive !m.active branch inside unmapWindowPointThroughPinnedRow.
+	svNode := mustFindPinnedNode(t, tree, "u-sv")
+	savedFlags := svNode.flags
+	svNode.flags |= flagHidden
+	if _, ok := windowToNodeHitPoint(tree, lNode, lWin.Center()); !ok {
+		t.Fatal("windowToNodeHitPoint failed when pinned row metrics degraded inactive")
+	}
+	svNode.flags = savedFlags
+}
+
+func TestPinnedRowDeepClosure_P0_2_P0_4_Embedded25DSubtreeScrollbarEditableCanvasOccluder(t *testing.T) {
+	t.Parallel()
+	scrollRef := NewRef()
+	ctrl := NewScrollController()
+	edState := NewTextFieldState("hello\nworld\nline3\nline4")
+
+	subSVStart := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		ScrollbarY: ScrollbarVisibilityVisible,
+		Child:      Div().Style(NewStyle().Width(60).Height(200).Background(ColorBackground).Build()),
+	}).ID("sub-sv-start").Style(NewStyle().Width(70).Height(50).ScaleEffect(1.1).RotationEffect(0.08).Build())
+
+	subSVCenter := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		ScrollbarY: ScrollbarVisibilityVisible,
+		Child:      Div().Style(NewStyle().Width(60).Height(200).Background(ColorBackground).Build()),
+	}).ID("sub-sv-center").Style(NewStyle().Width(70).Height(50).ScaleEffect(1.05).Build())
+
+	subEdEnd := EditableText(EditableTextSpec{
+		State:      edState,
+		LineLimits: MultiLine(2, 2),
+	}).ID("sub-ed-end").Style(NewStyle().Width(70).Height(40).ScaleEffect(1.1).RotationEffect(-0.08).Build())
+
+	var startCanvasDraws, endCanvasDraws int
+	startTick := NewState(0)
+	startComp := NewComputed(func(r ReadContext) int { return startTick.Get(r) / 2 })
+	endTick := NewState(0)
+	endComp := NewComputed(func(r ReadContext) int { return endTick.Get(r) / 2 })
+	subCanvasStart := Canvas(func(p *Painter) {
+		_ = startComp.Get(p)
+		startCanvasDraws++
+		p.FillRect(0, 0, 20, 20, RGB(0x336699))
+	}).ID("sub-cvs-start").Style(NewStyle().Width(20).Height(20).ScaleEffect(1.2).Build())
+
+	subCanvasEnd := Canvas(func(p *Painter) {
+		_ = endComp.Get(p)
+		endCanvasDraws++
+		p.FillRect(0, 0, 20, 20, RGB(0x996633))
+	}).ID("sub-cvs-end").Style(NewStyle().Width(20).Height(20).ScaleEffect(1.2).Build())
+
+	endCvsRef := NewRef()
+	endCvsCtrl := NewScrollController()
+	zoRef := NewRef()
+	zoCtrl := NewScrollController()
+
+	// Base scrollable panel with visible vertical scrollbar so overlapping Opacity(0) PinnedRow
+	// hits snap.unionHit and exercises recordZeroOpacityPinnedRowOccluders / TrackOccluders.
+	baseSB := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		ScrollbarY: ScrollbarVisibilityVisible,
+		Child:      Div().Style(NewStyle().Width(360).Height(400).Background(ColorBackground).Build()),
+	}).Style(NewStyle().Absolute().Top(0).Left(0).Width(360).Height(130).Build())
+
+	root := Column(
+		Div(
+			baseSB,
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisHorizontal,
+				Controller: zoCtrl,
+				Child: PinnedRow(
+					PinnedRowSpec{ScrollSource: zoRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+					Div().ID("zo-l").Style(NewStyle().Width(80).Height(120).Shrink(0).ScaleEffect(1.1).Background(ColorSurface).Build()),
+					Div().ID("zo-c").Style(NewStyle().Width(470).Height(120).Shrink(0).Build()),
+					Div().ID("zo-r").Style(NewStyle().Width(80).Height(120).Shrink(0).ScaleEffect(1.1).Background(ColorSurface).Build()),
+				).ID("zo-row").Style(NewStyle().Width(630).Height(120).Opacity(0).Build()),
+			}).ID("zo-sv").Ref(zoRef).Style(NewStyle().Absolute().Top(0).Left(0).Width(360).Height(130).Build()),
+			ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisHorizontal,
+				Controller: ctrl,
+				Child: PinnedRow(
+					PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface, PinShadow: true},
+					Column(subSVStart, subCanvasStart).ID("slot-l").Style(NewStyle().Width(90).Height(80).Shrink(0).Background(ColorSurface).Build()),
+					Row(
+						Div().Style(NewStyle().Width(100).Height(80).Shrink(0).Build()),
+						subSVCenter,
+						Div().Style(NewStyle().Width(280).Height(80).Shrink(0).Build()),
+					).ID("slot-c").Style(NewStyle().Width(450).Height(80).Shrink(0).Build()),
+					Div(subEdEnd).ID("slot-r").Style(NewStyle().Width(90).Height(80).Shrink(0).Background(ColorSurface).Build()),
+				).ID("emb-row").Style(NewStyle().Width(630).Height(84).Build()),
+			}).ID("emb-sv").Ref(scrollRef).Style(NewStyle().Absolute().Top(0).Left(0).Width(360).Height(90).Build()),
+		).Style(NewStyle().Width(360).Height(130).Build()),
+		// Dedicated End-only 2.5D Canvas row exercises walkPinnedRowCanvasCheck End-zone stepPinnedRow.
+		ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: endCvsCtrl,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: endCvsRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().Style(NewStyle().Width(70).Height(30).Shrink(0).Background(ColorSurface).Build()),
+				Div().Style(NewStyle().Width(400).Height(30).Shrink(0).Build()),
+				Div(subCanvasEnd).Style(NewStyle().Width(70).Height(30).Shrink(0).Background(ColorSurface).Build()),
+			).ID("end-cvs-row").Style(NewStyle().Width(540).Height(30).Build()),
+		}).Ref(endCvsRef).Style(NewStyle().Width(320).Height(30).Build()),
+	)
+
+	hc := newPinnedHeadless(t, root, 400, 170, 1)
+	assertPinnedVerifyOK(t, hc, "p0-2-4-init")
+
+	// Scroll right so Start/End tracks both have active displacement (zoneNextXF != baseXFX).
+	startDrawsBefore := startCanvasDraws
+	endDrawsBefore := endCanvasDraws
+	hc.Run(func(any) {
+		ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 140, ScrollOptions{})
+		zoCtrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 140, ScrollOptions{})
+		endCvsCtrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 120, ScrollOptions{})
+	})
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p0-2-4-scrolled")
+	if startCanvasDraws <= startDrawsBefore || endCanvasDraws <= endDrawsBefore {
+		t.Fatalf("expected embedded 2.5D Canvases in Start/End zones to repaint after scroll: start %d->%d end %d->%d",
+			startDrawsBefore, startCanvasDraws, endDrawsBefore, endCanvasDraws)
+	}
+	// Trigger reactive Canvas check-only pre-scan (walkPinnedRowCanvasCheck) on both Start and End 2.5D Canvases:
+	// tick=1 keeps Computed=0 (clean pre-scan traverses both Start and End zones), tick=2 triggers repaint.
+	startDrawsBefore = startCanvasDraws
+	endDrawsBefore = endCanvasDraws
+	hc.Run(func(any) { startTick.Set(1); endTick.Set(1) })
+	hc.Run(func(any) { startTick.Set(2); endTick.Set(2) })
+	assertPinnedVerifyOK(t, hc, "p0-2-4-canvas-check")
+	if startCanvasDraws <= startDrawsBefore || endCanvasDraws <= endDrawsBefore {
+		t.Fatalf("expected reactive Canvas check pre-scan to trigger Start/End 2.5D Canvas repaint: start %d->%d end %d->%d",
+			startDrawsBefore, startCanvasDraws, endDrawsBefore, endCanvasDraws)
+	}
+
+	tree := hc.win.pipeline.tree
+	svStart := mustFindPinnedNode(t, tree, "sub-sv-start")
+	svCenter := mustFindPinnedNode(t, tree, "sub-sv-center")
+	edEnd := mustFindPinnedNode(t, tree, "sub-ed-end")
+
+	// P0-4: 2.5D ScrollView inside Start pinned zone must keep visible localLogical scrollbar geometry.
+	rsSV, _ := svStart.effectiveResolvedStyle()
+	geoms := computeScrollbarGeometry(tree, svStart, rsSV, 1, [2]bool{})
+	if !geoms[scrollbarVertical].ok || !geoms[scrollbarVertical].localLogical {
+		t.Fatalf("2.5D ScrollView inside pinned Start zone lost scrollbar geometry: %+v", geoms[scrollbarVertical])
+	}
+
+	// P0-4: nodeSameLayerAffine2D + windowToNodeHitPoint round-trip on 2.5D EditableText inside End pinned zone.
+	visPad, _, _, okPad := editableVisiblePadBox(tree, edEnd)
+	if !okPad || visPad.Empty() {
+		t.Fatalf("editableVisiblePadBox failed for 2.5D EditableText inside pinned End zone: (%+v, %v)", visPad, okPad)
+	}
+	xfEd := nodeSameLayerAffine2D(tree, edEnd)
+	winEdCenter, okApply := xfEd.apply(edEnd.bounds.Center())
+	if !okApply {
+		t.Fatal("nodeSameLayerAffine2D.apply failed for 2.5D EditableText")
+	}
+	backEdCenter, okBack := windowToNodeHitPoint(tree, edEnd, winEdCenter)
+	if !okBack || absFloat32(backEdCenter.X-edEnd.bounds.Center().X) > 1e-2 || absFloat32(backEdCenter.Y-edEnd.bounds.Center().Y) > 1e-2 {
+		t.Fatalf("2.5D EditableText affine/unproject drift: center=%+v win=%+v back=%+v (ok=%v)", edEnd.bounds.Center(), winEdCenter, backEdCenter, okBack)
+	}
+	if hit := hitTestTree(tree, winEdCenter); hit != edEnd {
+		t.Fatalf("hitTestTree(%+v) = %v, want embedded 2.5D EditableText %d", winEdCenter, hit, edEnd.id)
+	}
+
+	// Center 2.5D ScrollView: visible at offset=140, then scrolled under Start pinned zone -> center band clip rejects.
+	rsCenter, _ := svCenter.effectiveResolvedStyle()
+	if g := computeScrollbarGeometry(tree, svCenter, rsCenter, 1, [2]bool{}); !g[scrollbarVertical].ok {
+		t.Fatalf("center 2.5D ScrollView should be visible at offset=140, got %+v", g[scrollbarVertical])
+	}
+	hc.Run(func(any) { ctrl.ScrollToX(hc.win.pipeline.tree.baseCx(), 250, ScrollOptions{}) })
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p0-2-4-center-clipped")
+	if g := computeScrollbarGeometry(tree, svCenter, rsCenter, 1, [2]bool{}); g[scrollbarVertical].ok {
+		t.Fatalf("center 2.5D ScrollView should be clipped when scrolled out of center channel, got %+v", g[scrollbarVertical])
+	}
+	// Also test computeNodeLocalClip25D when center channel clips the entire 2.5D center chain out (centerClipRight<=centerClipLeft).
+	var chainCenterBuf [nodeChainStackCap]*RenderNode
+	chainCenter, _ := appendSameLayerChain(chainCenterBuf[:0], svCenter)
+	embRow := mustFindPinnedNode(t, tree, "emb-row")
+	savedGeom := embRow.pinnedRowCold().geom
+	// Temporarily widen pinned spans so centerClipLeft >= centerClipRight -> pinnedCenterViewport returns false.
+	embRow.pinnedRowCold().geom.startMaxX = 300
+	embRow.pinnedRowCold().geom.endMinX = 300
+	if _, ok := computeNodeLocalClip25D(tree, chainCenter, 1, nodeHasLiveMovingScale); ok {
+		t.Fatal("computeNodeLocalClip25D should return false when PinnedRow center channel collapses")
+	}
+	embRow.pinnedRowCold().geom = savedGeom
+
+	// Exercise stepNodeLocalClipPinnedRow empty-clip & !m.active defensive branches cleanly.
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chainStart, _ := appendSameLayerChain(chainBuf[:0], svStart)
+	rowNode := mustFindPinnedNode(t, tree, "emb-row")
+	phys0 := newPhysEffectState(Rect{Width: 400, Height: 160}, 1)
+	if _, _, ok := stepNodeLocalClipPinnedRow(tree, rowNode, mustFindPinnedNode(t, tree, "slot-l"), Rect{X: 0, Y: 0, Width: 0, Height: 40}, phys0); ok {
+		t.Fatal("stepNodeLocalClipPinnedRow should reject zero-width clip")
+	}
+	embSV := mustFindPinnedNode(t, tree, "emb-sv")
+	saved := embSV.flags
+	embSV.flags &^= flagScrollable
+	if _, ok := computeNodeLocalClip25D(tree, chainStart, 1, nodeHasLiveMovingScale); !ok {
+		t.Fatal("computeNodeLocalClip25D should pass through cleanly when pinned row metrics degrade inactive")
+	}
+	embSV.flags = saved
+}
+
+func TestPinnedRowDeepClosure_P0_3_AggregateSummaryEffect(t *testing.T) {
+	t.Parallel()
+	scrollRef := NewRef()
+	pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+	midStyle := NewStyle().Width(380).Height(40).Shrink(0).Background(ColorBackground).Build()
+	root := ScrollView(ScrollViewSpec{
+		Axis: ScrollAxisHorizontal,
+		Child: PinnedRow(
+			PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+			Div().ID("s-l").Style(pinStyle),
+			Div().ID("s-c").Style(midStyle),
+			Div().ID("s-r").Style(pinStyle),
+		).ID("s-row").Style(NewStyle().Width(520).Height(44).Build()),
+	}).Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Build())
+
+	hc := newPinnedHeadless(t, root, 360, 100, 1)
+	assertPinnedVerifyOK(t, hc, "p0-3-init")
+	tree := hc.win.pipeline.tree
+	row := mustFindPinnedNode(t, tree, "s-row")
+	baseInk := row.inkBounds
+	// White-box verify aggregatePinnedRowSummary applies applyNodeSummaryEffect when row carries a 2.5D override.
+	dyn := row.ensureDynStyle()
+	savedDyn := *dyn
+	dyn.hasResolved = true
+	dyn.hasEffOverride = true
+	dyn.effScale = 2
+	dyn.effRotation = 0
+	hc.win.pipeline.aggregatePinnedRowSummary(row, hc.app.Theme(), row.clipRect)
+	scaledInk := row.inkBounds
+	*dyn = savedDyn
+	if !(scaledInk.Width > baseInk.Width+100 && scaledInk.Height > baseInk.Height+20) {
+		t.Fatalf("aggregatePinnedRowSummary did not apply applyNodeSummaryEffect: base=%+v scaled=%+v", baseInk, scaledInk)
+	}
+}
+
+func TestPinnedRowDeepClosure_P1_1_P1_2_PONRPanicRollbackAndRecovery(t *testing.T) {
+	t.Parallel()
+	pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+	midStyle := NewStyle().Width(380).Height(40).Shrink(0).Background(ColorBackground).Build()
+
+	t.Run("Phase1MountPanicBeforePONRRecoversViaPendingBindingsSync", func(t *testing.T) {
+		t.Parallel()
+		mounted := NewState(false)
+		scrollRef := NewRef()
+		root := Func(func(cx *Cx) Element {
+			if !mounted.Get(cx) {
+				return Div().ID("placeholder").Style(NewStyle().Width(320).Height(80).Build())
+			}
+			return ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisHorizontal,
+				Child: PinnedRow(
+					PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+					Div().ID("rec-l").Style(pinStyle),
+					Div().ID("rec-c").Style(midStyle),
+					Div().ID("rec-r").Style(pinStyle),
+				).ID("rec-row").Style(NewStyle().Width(520).Height(44).Build()),
+			}).ID("rec-sv").Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Build())
+		})
+
+		hc := newPinnedHeadless(t, root, 360, 100, 1)
+		assertPinnedVerifyOK(t, hc, "p1-1-init")
+		pipe := hc.win.pipeline
+
+		// Mount PinnedRow in Phase 1, then inject panic before PONR (step 3).
+		mounted.Set(true)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("inject-p1-1-ponr")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "inject-p1-1-ponr" {
+			t.Fatalf("expected injected PONR panic, got %v", caught)
+		}
+		if !pipe.pendingBindingsSync {
+			t.Fatal("expected pendingBindingsSync=true after pre-PONR Phase 1 panic")
+		}
+		row := findNodeByID(pipe.tree.rootNode(), "rec-row")
+		if row == nil {
+			t.Fatal("expected reconciled rec-row node to remain mounted under Plan A")
+		}
+		if pr := row.pinnedRowCold(); pr.sourceID != 0 || pr.inDirtyPrev {
+			t.Fatalf("pre-PONR panic did not roll back newly synced PinnedRow: sourceID=%d inDirtyPrev=%v", pr.sourceID, pr.inDirtyPrev)
+		}
+		if len(pipe.dirtyPinnedPrev) != 0 {
+			t.Fatalf("dirtyPinnedPrev leaked entries after rollback: %v", pipe.dirtyPinnedPrev)
+		}
+
+		// Recovery frame (no Phase 1): must resolve scrollRef via pendingBindingsSync and activate PinnedRow.
+		rendersBefore := pipe.counters.Renders
+		hc.Frame()
+		if pipe.counters.Renders != rendersBefore {
+			t.Fatalf("expected recovery frame without Phase 1, renders %d -> %d", rendersBefore, pipe.counters.Renders)
+		}
+		assertPinnedVerifyOK(t, hc, "p1-1-recovered")
+		if !isPinnedRowActive(mustFindPinnedNode(t, pipe.tree, "rec-row")) {
+			t.Fatal("rec-row failed to activate on recovery frame via pendingBindingsSync")
+		}
+	})
+
+	t.Run("NonPhase1DeactivationPanicRestoresPrevSourceIDWithoutLeavingZero", func(t *testing.T) {
+		t.Parallel()
+		scrollRef := NewRef()
+		root := ScrollView(ScrollViewSpec{
+			Axis: ScrollAxisHorizontal,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("rb-l").Style(pinStyle),
+				Div().ID("rb-c").Style(midStyle),
+				Div().ID("rb-r").Style(pinStyle),
+			).ID("rb-row").Style(NewStyle().Width(520).Height(44).Build()),
+		}).ID("rb-sv").Ref(scrollRef).Style(NewStyle().WidthPercent(100).Height(80).Build())
+
+		hc := newPinnedHeadless(t, root, 360, 100, 1)
+		assertPinnedVerifyOK(t, hc, "p1-2-init")
+		pipe := hc.win.pipeline
+		row := mustFindPinnedNode(t, pipe.tree, "rb-row")
+		sv := mustFindPinnedNode(t, pipe.tree, "rb-sv")
+		if !isPinnedRowActive(row) || row.pinnedRowCold().sourceID != sv.id {
+			t.Fatalf("expected active rb-row bound to sv=%d, got %d", sv.id, row.pinnedRowCold().sourceID)
+		}
+		prevGeom := row.pinnedRowCold().geom
+
+		// Force a non-Phase1 viewport shrink (120 < 70+70+80) so syncSinglePinnedRow
+		// transitions sourceID sv.id -> 0, then inject panic before PONR.
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("inject-p1-2-ponr")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Resize(120, 100, 1)
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "inject-p1-2-ponr" {
+			t.Fatalf("expected injected P1-2 panic, got %v", caught)
+		}
+		pr := row.pinnedRowCold()
+		if pr.sourceID != sv.id || pr.geom != prevGeom || pr.inDirtyPrev {
+			t.Fatalf("rollback failed to restore baseline: sourceID=%d (want %d) geomMatch=%v inDirtyPrev=%v",
+				pr.sourceID, sv.id, pr.geom == prevGeom, pr.inDirtyPrev)
+		}
+		if len(pipe.dirtyPinnedPrev) != 0 || !pipe.pendingBindingsSync {
+			t.Fatalf("unexpected rollback flags: dirtyPinnedPrev=%v pendingBindingsSync=%v", pipe.dirtyPinnedPrev, pipe.pendingBindingsSync)
+		}
+		// Restore normal viewport and verify full recovery.
+		hc.Resize(360, 100, 1)
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "p1-2-recovered")
+		if !isPinnedRowActive(mustFindPinnedNode(t, pipe.tree, "rb-row")) {
+			t.Fatal("rb-row should remain active after recovery")
+		}
+
+		// Direct unit contracts for styleFrameTx pinned rollback helpers:
+		// inactive tx no-op, duplicate record preserves first baseline, idempotent removeDirtyPinnedPrev,
+		// empty rollback no-op, and dead row skipped safely.
+		var tx styleFrameTx
+		tx.recordPinnedRowBaseline(row, pr) // inactive tx -> no-op
+		if len(tx.pinnedEntries) != 0 {
+			t.Fatal("inactive styleFrameTx must not record pinned baseline")
+		}
+		pipe.rollbackPinnedRowEntries(&tx) // empty -> no-op
+		tx.active = true
+		tx.recordPinnedRowBaseline(row, pr)
+		savedSrc := pr.sourceID
+		pr.sourceID = 0
+		tx.recordPinnedRowBaseline(row, pr) // duplicate -> must preserve first baseline
+		if len(tx.pinnedEntries) != 1 || tx.pinnedEntries[0].prevSourceID != savedSrc {
+			t.Fatalf("duplicate recordPinnedRowBaseline overwrote first baseline: %+v", tx.pinnedEntries)
+		}
+		pr.sourceID = savedSrc
+		pipe.removeDirtyPinnedPrev(row, pr) // !inDirtyPrev -> idempotent no-op
+		deadRow := &RenderNode{id: 999999, flags: flagDead}
+		tx.pinnedEntries = append(tx.pinnedEntries, pinnedRowTxEntry{row: deadRow})
+		pipe.rollbackPinnedRowEntries(&tx)
+	})
+}
+
+func TestPinnedRowDeepClosure_P1_3_Semantics2PCAndPinnedScaleAlias(t *testing.T) {
+	t.Parallel()
+	scrollRef := NewRef()
+	ctrl := NewScrollController()
+	pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+	midStyle := NewStyle().Width(380).Height(40).Shrink(0).Background(ColorBackground).Build()
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisHorizontal,
+		Controller: ctrl,
+		Child: Column(
+			PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+				Div().ID("sem2pc-l").Style(pinStyle),
+				Div().ID("sem2pc-c").Style(midStyle),
+				Div().ID("sem2pc-r").Style(pinStyle),
+			).ID("sem2pc-row").Style(NewStyle().Width(520).Height(44).Build()),
+			PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1},
+				Div().Style(pinStyle),
+				Div().Style(midStyle),
+				Div().Style(pinStyle),
+			).ID("sem2pc-hidden").Style(NewStyle().Width(520).Height(44).Hidden(true).Build()),
+		),
+	}).ID("sem2pc-sv").Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Build())
+
+	hc := newPinnedHeadless(t, root, 360, 100, 1)
+	assertPinnedVerifyOK(t, hc, "p1-3-init")
+	pipe := hc.win.pipeline
+	row := mustFindPinnedNode(t, pipe.tree, "sem2pc-row")
+	if pipe.lastPinnedSemScale != 1 {
+		t.Fatalf("initial lastPinnedSemScale = %v, want 1", pipe.lastPinnedSemScale)
+	}
+
+	// 1. skipPaint=true scroll must NOT mutate live dirtySemantics or lastPinnedSemScale.
+	ctrl.ScrollToX(pipe.tree.baseCx(), 120, ScrollOptions{})
+	pipe.executeFramePipeline(hc.app, true)
+	if row.dirty&dirtySemantics != 0 {
+		t.Fatal("skipPaint=true scroll frame dirtied live row.dirtySemantics")
+	}
+	if pipe.lastPinnedSemScale != 1 {
+		t.Fatalf("skipPaint=true frame prematurely mutated lastPinnedSemScale=%v", pipe.lastPinnedSemScale)
+	}
+	if !pipe.tree.sem.pinnedScrollPending {
+		t.Fatal("expected pinnedScrollPending=true after committed skipPaint scroll")
+	}
+
+	// Subsequent non-skipPaint frame must consume pinnedScrollPending and update semantics.
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p1-3-after-skipPaint-scroll")
+	if pipe.tree.sem.pinnedScrollPending {
+		t.Fatal("expected pinnedScrollPending=false after committed non-skipPaint semantics export")
+	}
+	assertPinnedSemAXBoundsMatch(t, hc, "p1-3-skipPaint-bounds", "sem2pc-l", "sem2pc-c", "sem2pc-r")
+
+	// 2. Pre-PONR panic during DPI switch must NOT commit lastPinnedSemScale or dirty live nodes.
+	pipe.viewScale = 1.5
+	pipe.beforePublishStepHook = func(step int) {
+		if step == 3 {
+			panic("inject-p1-3-dpi-ponr")
+		}
+	}
+	var caught any
+	func() {
+		defer func() { caught = recover() }()
+		pipe.executeFramePipeline(hc.app, false)
+	}()
+	pipe.beforePublishStepHook = nil
+	if caught != "inject-p1-3-dpi-ponr" {
+		t.Fatalf("expected P1-3 PONR panic, got %v", caught)
+	}
+	if pipe.lastPinnedSemScale != 1 {
+		t.Fatalf("pre-PONR panic mutated lastPinnedSemScale=%v, want 1", pipe.lastPinnedSemScale)
+	}
+
+	// Recover at scale=1.5 -> commits lastPinnedSemScale=1.5 and matches Oracle.
+	hc.Resize(360, 100, 1.5)
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p1-3-dpi-150")
+	if pipe.lastPinnedSemScale != 1.5 {
+		t.Fatalf("lastPinnedSemScale = %v, want 1.5", pipe.lastPinnedSemScale)
+	}
+	assertPinnedSemAXBoundsMatch(t, hc, "p1-3-dpi-150-bounds", "sem2pc-l", "sem2pc-c", "sem2pc-r")
+
+	// 3. semAncCtx.pinnedScale prevents cross-DPI cache aliasing when physical shiftX equals old value.
+	lNode := mustFindPinnedNode(t, pipe.tree, "sem2pc-l")
+	cached := pipe.tree.sem.cache[lNode.id]
+	if cached == nil || cached.anc.pinnedScale != 1.5 {
+		t.Fatalf("expected cached semOut with pinnedScale=1.5, got %+v", cached)
+	}
+	// Simulate scale=2.0 with identical pinnedShiftX/pinnedShiftY/pinnedInnerX -> anc equality must fail.
+	nextAnc := cached.anc
+	nextAnc.pinnedScale = 2.0
+	if cached.anc == nextAnc {
+		t.Fatal("semAncCtx failed to distinguish different pinnedScale values")
+	}
+}
+
+func TestPinnedRowDeepClosure_P1_4_Float64AnchorExactCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ExactCase1_Scale175_Orig34_W200_Pad4_Children80_32_80", func(t *testing.T) {
+		t.Parallel()
+		const scale float32 = 1.75
+		tr := newTreeStore(NewApp())
+		lt := layout.NewTree()
+		tr.layout = lt
+
+		rowSt := layout.DefaultStyle()
+		rowSt.Display = layout.DisplayFlex
+		rowSt.FlexDirection = layout.FlexDirectionRow
+		rowSt.Size = layout.Size[layout.Dimension]{Width: layout.Length(200), Height: layout.Length(40)}
+		rowSt.Padding = layout.Rect[layout.Dimension]{
+			Top: layout.Length(4), Right: layout.Length(4),
+			Bottom: layout.Length(4), Left: layout.Length(4),
+		}
+		var childLIDs [3]layout.NodeID
+		for i, w := range [3]float32{80, 32, 80} {
+			cs := layout.DefaultStyle()
+			cs.Size = layout.Size[layout.Dimension]{Width: layout.Length(w), Height: layout.Length(32)}
+			cs.FlexShrink = 0
+			childLIDs[i] = lt.NewNode(cs)
+		}
+		rowLID := lt.NewNode(rowSt)
+		lt.SetChildren(rowLID, childLIDs[0], childLIDs[1], childLIDs[2])
+		opts := layout.Options{
+			RoundingScale:  scale,
+			RoundingOrigin: layout.Point[float32]{X: 34, Y: 0},
+		}
+		if err := lt.Compute(rowLID, layout.Size[layout.AvailableSpace]{Width: layout.Definite(200), Height: layout.Definite(40)}, opts); err != nil {
+			t.Fatalf("Compute failed: %v", err)
+		}
+		rl := lt.Layout(rowLID)
+		roundOrigX := float32(math.Floor(float64(34*scale+0.5))) / scale
+		rowNode := tr.arena.alloc()
+		rowNode.kind = kindPinnedRow
+		rowNode.layoutID = rowLID
+		rowNode.bounds = Rect{X: roundOrigX + rl.Location.X, Y: rl.Location.Y, Width: rl.Size.Width, Height: rl.Size.Height}
+		rowNode.declaredStyle = NewStyle().Width(200).Height(40).Padding(4).Build()
+		for i := range 3 {
+			cl := lt.Layout(childLIDs[i])
+			ch := tr.arena.alloc()
+			ch.kind = kindDiv
+			ch.layoutID = childLIDs[i]
+			ch.parentPtr = rowNode
+			ch.bounds = Rect{
+				X:      rowNode.bounds.X + cl.Location.X,
+				Y:      rowNode.bounds.Y + cl.Location.Y,
+				Width:  cl.Size.Width,
+				Height: cl.Size.Height,
+			}
+			rowNode.children = append(rowNode.children, ch)
+		}
+		geom := computePinnedRowGeom(rowNode, 1, 1, dirRow)
+		rowCB := rowContentBox(tr, rowNode, scale)
+		srcPad := Rect{X: 0, Y: 0, Width: 260, Height: 40}
+		if !pinnedGeomFitsStrictBounds(geom, rowCB, srcPad) {
+			t.Fatalf("Case 1 failed strict bounds: rowCB=%+v geom=%+v ch0=%+v ch2=%+v",
+				rowCB, geom, rowNode.children[0].bounds, rowNode.children[2].bounds)
+		}
+	})
+
+	t.Run("ExactCase2_Scale175_MarginLeft149_1_PadL6_PadR4", func(t *testing.T) {
+		t.Parallel()
+		const scale float32 = 1.75
+		scrollRef := NewRef()
+		ctrl := NewScrollController()
+		root := ScrollView(ScrollViewSpec{
+			Axis:       ScrollAxisHorizontal,
+			Controller: ctrl,
+			Child: PinnedRow(
+				PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface, PinShadow: true},
+				Div().ID("c2-l").Style(NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()),
+				Div().ID("c2-c").Style(NewStyle().Height(40).Grow(1).Background(ColorBackground).Build()),
+				Div().ID("c2-r").Style(NewStyle().Width(80).Height(40).Shrink(0).Background(ColorSurface).Build()),
+			).ID("c2-row").Style(NewStyle().Width(540).Height(48).MarginLeft(149.1).PaddingLeft(6).PaddingRight(4).Build()),
+		}).ID("c2-sv").Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
+
+		hc := newPinnedHeadless(t, root, 360, 80, scale)
+		assertPinnedVerifyOK(t, hc, "p1-4-case2-init")
+		tr := hc.win.pipeline.tree
+		row := mustFindPinnedNode(t, tr, "c2-row")
+		sv := mustFindPinnedNode(t, tr, "c2-sv")
+		if !isPinnedRowActive(row) {
+			t.Fatalf("Case 2 PinnedRow inactive: rowCB=%+v srcPad=%+v l=%+v r=%+v",
+				rowContentBox(tr, row, scale), nodePaddingBox(tr, sv, scale),
+				mustFindPinnedNode(t, tr, "c2-l").bounds, mustFindPinnedNode(t, tr, "c2-r").bounds)
+		}
+		if !pinnedGeomFitsStrictBounds(row.pinnedRowCold().geom, rowContentBox(tr, row, scale), nodePaddingBox(tr, sv, scale)) {
+			t.Fatal("Case 2 pinnedGeomFitsStrictBounds returned false")
+		}
+		hc.Run(func(any) { ctrl.ScrollToX(tr.baseCx(), 180, ScrollOptions{}) })
+		hc.Frame()
+		assertPinnedVerifyOK(t, hc, "p1-4-case2-scrolled")
+	})
+}
+
+func TestPinnedRowDeepClosure_P1_5_NodeLayoutInsetBoxGuards(t *testing.T) {
+	t.Parallel()
+	tr := newTreeStore(NewApp())
+	lt := layout.NewTree()
+	tr.layout = lt
+
+	rowSt := layout.DefaultStyle()
+	rowSt.Size = layout.Size[layout.Dimension]{Width: layout.Length(200), Height: layout.Length(60)}
+	rowSt.Border = layout.Rect[layout.Dimension]{
+		Top: layout.Length(1), Right: layout.Length(1),
+		Bottom: layout.Length(1), Left: layout.Length(1),
+	}
+	rowSt.Padding = layout.Rect[layout.Dimension]{
+		Top: layout.Length(4), Right: layout.Length(4),
+		Bottom: layout.Length(4), Left: layout.Length(4),
+	}
+	lid := lt.NewNode(rowSt)
+	if err := lt.Compute(lid, layout.Size[layout.AvailableSpace]{Width: layout.Definite(200), Height: layout.Definite(60)}, layout.Options{RoundingScale: 1.5}); err != nil {
+		t.Fatalf("Compute failed: %v", err)
+	}
+	rl := lt.Layout(lid)
+	n := tr.arena.alloc()
+	n.kind = kindPinnedRow
+	n.layoutID = lid
+	n.bounds = Rect{X: rl.Location.X, Y: rl.Location.Y, Width: rl.Size.Width, Height: rl.Size.Height}
+	n.declaredStyle = NewStyle().Border(1, ColorBorder).Padding(4).Build()
+
+	// 1. flagHidden early return.
+	n.flags |= flagHidden
+	if got := nodePaddingBox(tr, n, 1.5); got != (Rect{}) {
+		t.Fatalf("hidden nodePaddingBox = %+v, want zero Rect", got)
+	}
+	if got := rowContentBox(tr, n, 1.5); got != (Rect{}) {
+		t.Fatalf("hidden rowContentBox = %+v, want zero Rect", got)
+	}
+	n.flags &^= flagHidden
+
+	// 2. RoundingScale mismatch (layoutScale=1.5 vs explicit s=2.0) falls back to tree.layout.Layout.
+	if _, ok := tryLayoutAnchoredInsetBox(tr, n, false, 2.0); ok {
+		t.Fatal("tryLayoutAnchoredInsetBox accepted mismatched scale=2.0 when layoutScale=1.5")
+	}
+	wantFallbackPad := paddingBoxRect(n.bounds, [4]float32{rl.Border.Top, rl.Border.Right, rl.Border.Bottom, rl.Border.Left})
+	if got := nodePaddingBox(tr, n, 2.0); got != wantFallbackPad {
+		t.Fatalf("mismatched scale fallback nodePaddingBox = %+v, want %+v", got, wantFallbackPad)
+	}
+
+	// 3. Inset endpoint exceeding isSafePinnedPhys64 falls back cleanly even when orig.X*s is in-domain.
+	nOOD := tr.arena.alloc()
+	nOOD.kind = kindPinnedRow
+	nOOD.bounds = Rect{X: 20000, Y: 0, Width: 200, Height: 60}
+	nOOD.declaredStyle = NewStyle().Padding(2000).Build()
+	if _, ok := layoutAnchoredInsetBox(nOOD, layout.Point[float32]{X: 20000, Y: 0}, layout.Size[float32]{Width: 200, Height: 60}, layout.Rect[int32]{}, true, 200); ok {
+		t.Fatal("layoutAnchoredInsetBox accepted out-of-domain inset endpoint (20000+2000)*200 > pinnedSafeMaxPhysCoord")
+	}
+}
+
+func TestPinnedRowDeepClosure_P2_2_UnifiedQuantizedScrollClipAndIntoView(t *testing.T) {
+	t.Parallel()
+	const scale float32 = 1.5
+	scrollRef := NewRef()
+	targetRef := NewRef()
+	ctrl := NewScrollController()
+	pinStyle := NewStyle().Width(70).Height(40).Shrink(0).Background(ColorSurface).Build()
+
+	root := ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisHorizontal,
+		Controller: ctrl,
+		Child: PinnedRow(
+			PinnedRowSpec{ScrollSource: scrollRef, StartCount: 1, EndCount: 1, PinSurface: ColorSurface},
+			Div().ID("q-l").Style(pinStyle),
+			Row(
+				Div().Style(NewStyle().Width(260).Height(40).Shrink(0).Build()),
+				Div().ID("q-target").Ref(targetRef).Focusable(true).Style(NewStyle().Width(60).Height(40).Shrink(0).Background(ColorBackground).Build()),
+				Div().Style(NewStyle().Width(140).Height(40).Shrink(0).Build()),
+			).Style(NewStyle().Width(460).Height(40).Shrink(0).Build()),
+			Div().ID("q-r").Style(pinStyle),
+		).ID("q-row").Style(NewStyle().Width(600).Height(44).Build()),
+	}).ID("q-sv").Ref(scrollRef).Style(NewStyle().Width(320).Height(80).Border(1, ColorBorder).Build())
+
+	hc := newPinnedHeadless(t, root, 360, 100, scale)
+	assertPinnedVerifyOK(t, hc, "p2-2-init")
+	tr := hc.win.pipeline.tree
+	sv := mustFindPinnedNode(t, tr, "q-sv")
+	target := mustFindPinnedNode(t, tr, "q-target")
+
+	// nodeWindowClipRectAtScale must use quantized nodePaddingBox (border=1px -> 1/1.5 = 0.6667, not 1.0):
+	// for the row itself it matches wantPad.X directly; for the center target it shifts by left pinned width (70).
+	wantPad := nodePaddingBox(tr, sv, scale)
+	row := mustFindPinnedNode(t, tr, "q-row")
+	gotRowClip := nodeWindowClipRectAtScale(tr, row, scale)
+	if absFloat32(gotRowClip.X-wantPad.X) > 1e-5 {
+		t.Fatalf("nodeWindowClipRectAtScale(row).X=%v != quantized nodePaddingBox.X=%v", gotRowClip.X, wantPad.X)
+	}
+	gotTargetClip := nodeWindowClipRectAtScale(tr, target, scale)
+	if absFloat32(gotTargetClip.X-(wantPad.X+70)) > 1e-4 {
+		t.Fatalf("nodeWindowClipRectAtScale(target).X=%v != quantized wantPad.X+70 (%v)", gotTargetClip.X, wantPad.X+70)
+	}
+
+	// Exercise both computeScrollIntoNodeOffset (ScrollToNode) and executeIntoViewCommand (Focus reveal).
+	hc.Run(func(any) { ctrl.ScrollToNode(tr.baseCx(), target.id, ScrollOptions{}) })
+	hc.Frame()
+	assertPinnedVerifyOK(t, hc, "p2-2-scrollToNode")
+
+	hc.Run(func(any) { ctrl.ScrollToX(tr.baseCx(), 0, ScrollOptions{}) })
+	hc.Frame()
+	hc.Focus(uint64(target.id))
+	hc.Settle()
+	assertPinnedVerifyOK(t, hc, "p2-2-intoView")
+	if sv.scrollCold().offset.X <= 0 {
+		t.Fatalf("expected Focus ScrollIntoView to reveal q-target, got offset.X=%v", sv.scrollCold().offset.X)
 	}
 }

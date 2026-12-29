@@ -263,7 +263,7 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 			return id
 		}
 	}
-	if s == nil && st != nil && st.needLiveRefCommit {
+	if s == nil && ((st != nil && st.needLiveRefCommit) || p.pendingBindingsSync) {
 		if found := findLiveRefNode(p.tree.rootNode(), r); found != nil {
 			return found.id
 		}

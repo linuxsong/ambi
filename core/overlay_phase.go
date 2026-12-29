@@ -766,7 +766,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if root == nil {
 			continue
 		}
-		if shouldSyncMainPinnedRows(len(p.tree.pinnedRowIDs), st.forceStyleAndLayout, st.phase1Ran, st.mainRecovered, mainLayoutsRan, st.vpChanged) {
+		if shouldSyncMainPinnedRows(len(p.tree.pinnedRowIDs), st.forceStyleAndLayout, st.phase1Ran, st.mainRecovered, mainLayoutsRan, st.vpChanged, p.pendingBindingsSync, p.styleTx.effectActiveChanged) {
 			p.syncPinnedRowBindingsForDomain(st, nil, 0, st.scale)
 		}
 		p.processScrollCommandsForDomain(st, nil, 0)
@@ -995,7 +995,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				didLayout = true
 			}
 		}
-		if len(p.tree.pinnedRowIDs) > 0 && (needStyle || didLayout || ctx.vpChanged) {
+		if len(p.tree.pinnedRowIDs) > 0 && (needStyle || didLayout || ctx.vpChanged || p.pendingBindingsSync) {
 			p.syncPinnedRowBindingsForDomain(st, nil, ovNode.id, ctx.scale)
 		}
 		p.processScrollCommandsForDomain(st, nil, ovNode.id)
@@ -1485,7 +1485,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		return ovStepRejectedOrInactive
 	}
 
-	if len(p.tree.pinnedRowIDs) > 0 && (needBuild || !prevActive || hadStyleWork || styleRecovered || didLayout || ctx.vpChanged || ctx.forceAll) {
+	if len(p.tree.pinnedRowIDs) > 0 && (needBuild || !prevActive || hadStyleWork || styleRecovered || didLayout || ctx.vpChanged || ctx.forceAll || p.pendingBindingsSync) {
 		p.syncPinnedRowBindingsForDomain(tx, s, ovNode.id, ctx.scale)
 	}
 	p.processScrollCommandsForDomain(tx, s, ovNode.id)

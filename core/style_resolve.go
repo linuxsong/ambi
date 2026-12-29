@@ -620,6 +620,9 @@ func (p *framePipeline) resolveDynamicNodeStyle(n *RenderNode, ctx inheritedStyl
 	}
 
 	nextEffScale, nextEffRot, nextEffActive := nodeVisualEffect(n)
+	if prevEffActive != nextEffActive {
+		p.styleTx.effectActiveChanged = true
+	}
 	effChanged := prevEffActive != nextEffActive || (nextEffActive && (prevEffScale != nextEffScale || prevEffRot != nextEffRot))
 	nextMovingScale := p.paintWantScaleLayer(n)
 	p.applyDynamicDiffDirty(n, &p.styleScratch, dst, hadResolved, prevFlags, prevOpacity, prevDir, nextCtx.theme, nextCtx.layoutDir, effMask, effChanged, prevMovingScale != nextMovingScale)

@@ -642,8 +642,11 @@ func (t *treeStore) reconcilePinnedRow(st *phase1State, elem *PinnedRowElement, 
 	return node
 }
 
-func shouldSyncMainPinnedRows(pinnedCount int, forceStyleAndLayout, phase1Ran, mainRecovered, mainLayoutsRan, vpChanged bool) bool {
-	return pinnedCount > 0 && (forceStyleAndLayout || phase1Ran || mainRecovered || mainLayoutsRan || vpChanged)
+func shouldSyncMainPinnedRows(
+	pinnedCount int,
+	forceStyleAndLayout, phase1Ran, mainRecovered, mainLayoutsRan, vpChanged, pendingBindingsSync, effectActiveChanged bool,
+) bool {
+	return pinnedCount > 0 && (forceStyleAndLayout || phase1Ran || mainRecovered || mainLayoutsRan || vpChanged || pendingBindingsSync || effectActiveChanged)
 }
 
 type pinnedSyncEntry struct {
@@ -781,7 +784,7 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 	if (rowDir != dirRow && rowDir != dirRowReverse) || (rs != nil && rs.set[0]&sWrap != 0 && rs.wrap) {
 		return 0, pinnedRowGeom{}
 	}
-	if !pinnedRowValidAncestorChain(row, src) {
+	if !pinnedRowValidAncestorChain(row, src) || pinnedRowHasSameLayer25D(row) {
 		return 0, pinnedRowGeom{}
 	}
 	geom := computePinnedRowGeom(row, pr.startCount, pr.endCount, rowDir)
@@ -792,6 +795,18 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 		return 0, pinnedRowGeom{}
 	}
 	return src.id, geom
+}
+
+// pinnedRowHasSameLayer25D reports whether row or any same-layer ancestor up to
+// the enclosing overlay host (covering row itself, src..row, src, and ancestors
+// above src) has an active 2.5D visual effect (DE-2 = 2B fail-closed).
+func pinnedRowHasSameLayer25D(row *RenderNode) bool {
+	for cur := row; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if _, _, active := nodeVisualEffect(cur); active {
+			return true
+		}
+	}
+	return false
 }
 
 func pinnedRowValidAncestorChain(row, src *RenderNode) bool {
@@ -938,22 +953,12 @@ func spanCovering(lo, hi float32) float32 {
 // (ADR-137 Q5=A quantized physical borders + resolved padding), anchored to
 // n.bounds and falling back to stored layout edges or style values when unavailable.
 func nodeLayoutInsetBox(tree *treeStore, n *RenderNode, includePadding bool, scale float32) Rect {
+	if n.flags&flagHidden != 0 {
+		return Rect{}
+	}
 	if tree != nil && tree.layout != nil && n.layoutID != invalidLayoutID {
-		pb, okPB := tree.layout.PhysicalBorder(n.layoutID)
-		if okPB && !includePadding && pb == (layout.Rect[int32]{}) {
-			return n.bounds
-		}
-		orig, okOrig := tree.layout.UnroundedOrigin(n.layoutID)
-		s := normalizeScale(scale)
-		if okPB && okOrig && isSafePinnedScale(s) && isSafePinnedLogicalBox(n.bounds) {
-			uSize := tree.layout.UnroundedSize(n.layoutID)
-			s64 := float64(s)
-			if isSafePinnedPhys64(float64(orig.X)*s64) &&
-				isSafePinnedPhys64(float64(orig.X+uSize.Width)*s64) &&
-				isSafePinnedPhys64(float64(orig.Y)*s64) &&
-				isSafePinnedPhys64(float64(orig.Y+uSize.Height)*s64) {
-				return layoutAnchoredInsetBox(n, orig, uSize, pb, includePadding, s)
-			}
+		if box, ok := tryLayoutAnchoredInsetBox(tree, n, includePadding, normalizeScale(scale)); ok {
+			return box
 		}
 		l := tree.layout.Layout(n.layoutID)
 		border := [4]float32{l.Border.Top, l.Border.Right, l.Border.Bottom, l.Border.Left}
@@ -972,6 +977,42 @@ func nodeLayoutInsetBox(tree *treeStore, n *RenderNode, includePadding bool, sca
 	return contentBoxRect(n.bounds, border, resolvedPadding(rs, dir))
 }
 
+func tryLayoutAnchoredInsetBox(tree *treeStore, n *RenderNode, includePadding bool, s float32) (Rect, bool) {
+	layoutScale, okScale := tree.layout.RoundingScale(n.layoutID)
+	pb, okPB := tree.layout.PhysicalBorder(n.layoutID)
+	if !okScale || !okPB || s != layoutScale {
+		return Rect{}, false
+	}
+	if !includePadding && pb == (layout.Rect[int32]{}) {
+		return n.bounds, true
+	}
+	orig, okOrig := tree.layout.UnroundedOrigin(n.layoutID)
+	if !okOrig || !isSafePinnedScale(s) || !isSafePinnedLogicalBox(n.bounds) {
+		return Rect{}, false
+	}
+	return layoutAnchoredInsetBox(n, orig, tree.layout.UnroundedSize(n.layoutID), pb, includePadding, s)
+}
+
+func insetEndpointsInSafePhysDomain(
+	orig layout.Point[float32],
+	uSize layout.Size[float32],
+	inT, inR, inB, inL, s float32,
+) bool {
+	s64 := float64(s)
+	return isSafePinnedPhys64(float64(inT)*s64) &&
+		isSafePinnedPhys64(float64(inR)*s64) &&
+		isSafePinnedPhys64(float64(inB)*s64) &&
+		isSafePinnedPhys64(float64(inL)*s64) &&
+		isSafePinnedPhys64(float64(orig.X)*s64) &&
+		isSafePinnedPhys64(float64(orig.X+uSize.Width)*s64) &&
+		isSafePinnedPhys64(float64(orig.Y)*s64) &&
+		isSafePinnedPhys64(float64(orig.Y+uSize.Height)*s64) &&
+		isSafePinnedPhys64(float64(orig.X+inL)*s64) &&
+		isSafePinnedPhys64(float64(orig.X+uSize.Width-inR)*s64) &&
+		isSafePinnedPhys64(float64(orig.Y+inT)*s64) &&
+		isSafePinnedPhys64(float64(orig.Y+uSize.Height-inB)*s64)
+}
+
 func layoutAnchoredInsetBox(
 	n *RenderNode,
 	orig layout.Point[float32],
@@ -979,45 +1020,60 @@ func layoutAnchoredInsetBox(
 	pb layout.Rect[int32],
 	includePadding bool,
 	s float32,
-) Rect {
+) (Rect, bool) {
 	var pad [4]float32
 	if includePadding {
 		rs, _ := n.effectiveResolvedStyle()
 		pad = resolvedPadding(rs, n.effectiveLayoutDir())
 	}
 	if pb == (layout.Rect[int32]{}) && pad == ([4]float32{}) {
-		return n.bounds
+		return n.bounds, true
 	}
 	inT := pad[0] + physBorderToLogical(pb.Top, s)
 	inR := pad[1] + physBorderToLogical(pb.Right, s)
 	inB := pad[2] + physBorderToLogical(pb.Bottom, s)
 	inL := pad[3] + physBorderToLogical(pb.Left, s)
+	if !insetEndpointsInSafePhysDomain(orig, uSize, inT, inR, inB, inL, s) {
+		return Rect{}, false
+	}
 	round := func(v float32) float32 {
 		return float32(math.Floor(float64(v*s+0.5))) / s
 	}
 	rOrigX := round(orig.X)
 	rOrigY := round(orig.Y)
-	x0 := n.bounds.X + (round(orig.X+inL) - rOrigX)
-	x1 := n.bounds.X + (round(orig.X+uSize.Width-inR) - rOrigX)
-	y0 := n.bounds.Y + (round(orig.Y+inT) - rOrigY)
-	y1 := n.bounds.Y + (round(orig.Y+uSize.Height-inB) - rOrigY)
+	rXL := round(orig.X + inL)
+	rXR := round(orig.X + uSize.Width - inR)
+	rYT := round(orig.Y + inT)
+	rYB := round(orig.Y + uSize.Height - inB)
+	dx := float64(n.bounds.X) - float64(rOrigX)
+	dy := float64(n.bounds.Y) - float64(rOrigY)
+	// Cover both float32 parent-relative accumulation (matching placeNode's
+	// n.bounds + roundInto delta) and float64 reassociation-free anchoring
+	// (eliminating -1 ULP shrink on right/bottom edges) without adding pixel tolerance.
+	x0 := min(n.bounds.X+(rXL-rOrigX), float32(dx+float64(rXL)))
+	x1 := max(n.bounds.X+(rXR-rOrigX), float32(dx+float64(rXR)))
+	y0 := min(n.bounds.Y+(rYT-rOrigY), float32(dy+float64(rYT)))
+	y1 := max(n.bounds.Y+(rYB-rOrigY), float32(dy+float64(rYB)))
 	return Rect{
 		X:      x0,
 		Y:      y0,
 		Width:  spanCovering(x0, x1),
 		Height: spanCovering(y0, y1),
-	}
+	}, true
 }
 
 func (p *framePipeline) syncSinglePinnedRow(row *RenderNode, finalSourceID NodeID, finalGeom pinnedRowGeom, scale float32) {
 	pr := row.ensurePinnedRowCold()
 	changed := pr.sourceID != finalSourceID || pr.geom != finalGeom
-	pr.sourceID = finalSourceID
-	pr.geom = finalGeom
 	matchesPrev := pr.prevProjection.matchesCurrent(p.tree, row, finalSourceID, finalGeom, scale)
 	if !changed && matchesPrev {
 		return
 	}
+	if !p.verifyOnly && p.styleTx.active {
+		p.styleTx.recordPinnedRowBaseline(row, pr)
+	}
+	pr.sourceID = finalSourceID
+	pr.geom = finalGeom
 	if row.flags&flagHidden == 0 {
 		p.tree.markDirty(row, dirtySummary|dirtyPaint|dirtySemantics)
 		p.tree.observers.dirty = true
@@ -1273,6 +1329,7 @@ func (p *framePipeline) aggregatePinnedRowSummary(n *RenderNode, nodeTheme *Them
 	if rowPadBox.Height > 0 {
 		ink = unionPinnedDecorSummary(ink, geom, rowPadBox, pr.pinShadow, maxLeftDx, maxRightDx, margin, clips, childClip)
 	}
+	ink, hit, below = applyNodeSummaryEffect(n, ink, hit, below)
 	p.storeNodeSummary(n, ink, hit, below)
 }
 
@@ -2315,6 +2372,9 @@ func (p *framePipeline) paintPinnedTrackPassTx(
 		sc.SetTransform(nextXF)
 		defer sc.SetTransform(prevXF)
 	}
+	prevPhys := p.paintPhys
+	p.paintPhys = prevPhys.stepPinnedRow(m, zone)
+	defer func() { p.paintPhys = prevPhys }()
 	if dx := m.zoneLogicalDx(zone); dx != 0 {
 		prevShiftLen := len(p.scrollbar.scrollShiftStack)
 		prevCurXF := p.scrollbar.curXF
@@ -2394,7 +2454,7 @@ func paintPinnedEdgeShadow(sc *scene.Scene, x0, y0, shadowW, height, sepW float3
 }
 
 func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float32, childViewport Rect, scale float32, phys physEffectState) bool {
-	m := computePinnedRowMetrics(p.tree, n, scale)
+	m := computePinnedRowMetricsWithBaseX(p.tree, n, scale, phys.xf.X)
 	if !m.active {
 		for _, ch := range n.children {
 			if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, phys) {
@@ -2411,14 +2471,16 @@ func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float
 		}
 	}
 	startVP := pinnedTrackViewport(m, pinnedZoneStart, childViewport)
+	startPhys := phys.stepPinnedRow(m, pinnedZoneStart)
 	for idx := range m.geom.startEndIdx {
-		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, startVP, scale, phys) {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, startVP, scale, startPhys) {
 			return true
 		}
 	}
 	endVP := pinnedTrackViewport(m, pinnedZoneEnd, childViewport)
+	endPhys := phys.stepPinnedRow(m, pinnedZoneEnd)
 	for idx := m.geom.endStartIdx; idx < len(n.children); idx++ {
-		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, endVP, scale, phys) {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, endVP, scale, endPhys) {
 			return true
 		}
 	}
@@ -2426,7 +2488,7 @@ func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float
 }
 
 func (p *framePipeline) recordZeroOpacityPinnedRowOccluders(n *RenderNode, scale float32) {
-	m := computePinnedRowMetrics(p.tree, n, scale)
+	m := computePinnedRowMetricsWithBaseX(p.tree, n, scale, p.paintPhys.xf.X)
 	if !m.active {
 		for _, ch := range n.children {
 			p.recordZeroOpacityOccluders(ch, scale)
@@ -2455,6 +2517,9 @@ func (p *framePipeline) recordZeroOpacityPinnedTrackOccluders(n *RenderNode, m p
 	if !hasZone {
 		return
 	}
+	prevPhys := p.paintPhys
+	p.paintPhys = prevPhys.stepPinnedRow(m, zone)
+	defer func() { p.paintPhys = prevPhys }()
 	if dx := m.zoneLogicalDx(zone); dx != 0 {
 		prevShiftLen := len(p.scrollbar.scrollShiftStack)
 		prevCurXF := p.scrollbar.curXF
@@ -2474,7 +2539,7 @@ func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point, phys physEffectSt
 	if t != nil {
 		scale = normalizeScale(t.presentedScale)
 	}
-	m := computePinnedRowMetrics(t, row, scale)
+	m := computePinnedRowMetricsWithBaseX(t, row, scale, phys.xf.X)
 	if !m.active {
 		for _, ch := range slices.Backward(row.children) {
 			if hit := hitTestNode(t, ch, pt, phys); hit != nil {
@@ -2484,14 +2549,16 @@ func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point, phys physEffectSt
 		return nil
 	}
 	endPt := Point{X: m.unprojectZonePtX(pinnedZoneEnd, pt.X), Y: pt.Y}
+	endPhys := phys.stepPinnedRow(m, pinnedZoneEnd)
 	for idx := len(row.children) - 1; idx >= m.geom.endStartIdx; idx-- {
-		if hit := hitTestNode(t, row.children[idx], endPt, phys); hit != nil {
+		if hit := hitTestNode(t, row.children[idx], endPt, endPhys); hit != nil {
 			return hit
 		}
 	}
 	startPt := Point{X: m.unprojectZonePtX(pinnedZoneStart, pt.X), Y: pt.Y}
+	startPhys := phys.stepPinnedRow(m, pinnedZoneStart)
 	for idx := m.geom.startEndIdx - 1; idx >= 0; idx-- {
-		if hit := hitTestNode(t, row.children[idx], startPt, phys); hit != nil {
+		if hit := hitTestNode(t, row.children[idx], startPt, startPhys); hit != nil {
 			return hit
 		}
 	}
@@ -3037,50 +3104,61 @@ func semNodeProjectedBounds(tree *treeStore, n *RenderNode, anc semAncCtx) Rect 
 	return shiftRectToWindowCoords(tree, n, n.bounds)
 }
 
-func (p *framePipeline) markPinnedSemanticsDirtyForScroll() {
+func (p *framePipeline) stagePinnedSemanticsDirtyForScroll(scratch *semExportScratch) (dirty bool, nextScale float32, hasScale bool) {
 	if p == nil || p.verifyOnly || p.tree == nil || len(p.tree.pinnedRowIDs) == 0 {
-		return
+		return false, 0, false
 	}
 	scale := normalizeScale(p.tree.presentedScale)
 	scaleChanged := p.lastPinnedSemScale != 0 && p.lastPinnedSemScale != scale
-	p.lastPinnedSemScale = scale
-	if !scaleChanged && len(p.dirtyScrollPrev) == 0 {
-		return
-	}
-	if scaleChanged {
+	if scaleChanged || p.tree.sem.pinnedScrollPending {
 		for _, id := range p.tree.pinnedRowIDs {
 			row := p.tree.arena.resolve(id)
 			if row != nil && row.flags&(flagDead|flagHidden) == 0 && row.kind == kindPinnedRow {
-				markPinnedSubtreeSemanticsDirty(p.tree, row)
+				stagePinnedSubtreeSemanticsDirty(scratch, p.tree, row)
+				dirty = true
 			}
 		}
-		return
+		return dirty, scale, true
+	}
+	if len(p.dirtyScrollPrev) == 0 {
+		return false, scale, true
 	}
 	for _, scrollID := range p.dirtyScrollPrev {
 		scrollNode := p.tree.arena.resolve(scrollID)
 		if scrollNode == nil || scrollNode.flags&flagDead != 0 {
 			continue
 		}
-		for _, rowID := range p.tree.pinnedRowIDs {
-			row := p.tree.arena.resolve(rowID)
-			if row == nil || row.flags&(flagDead|flagHidden) != 0 || row.kind != kindPinnedRow {
-				continue
-			}
-			if scrollNode == row || isStrictAncestorOf(scrollNode, row) {
-				p.tree.markDirty(row, dirtySemantics)
-			} else if isStrictAncestorOf(row, scrollNode) {
-				p.tree.markDirty(scrollNode, dirtySemantics)
-			}
+		if stagePinnedScrollSemDirty(scratch, p.tree, scrollNode) {
+			dirty = true
 		}
 	}
+	return dirty, scale, true
 }
 
-func markPinnedSubtreeSemanticsDirty(t *treeStore, n *RenderNode) {
+func stagePinnedScrollSemDirty(scratch *semExportScratch, t *treeStore, scrollNode *RenderNode) bool {
+	marked := false
+	for _, rowID := range t.pinnedRowIDs {
+		row := t.arena.resolve(rowID)
+		if row == nil || row.flags&(flagDead|flagHidden) != 0 || row.kind != kindPinnedRow {
+			continue
+		}
+		if scrollNode == row || isStrictAncestorOf(scrollNode, row) {
+			scratch.recordAnonDirtyNode(t, row)
+			marked = true
+		} else if isStrictAncestorOf(row, scrollNode) {
+			scratch.recordAnonDirtyNode(t, scrollNode)
+			marked = true
+		}
+	}
+	return marked
+}
+
+func stagePinnedSubtreeSemanticsDirty(scratch *semExportScratch, t *treeStore, n *RenderNode) {
 	if isPinnedWalkSkipped(n) {
 		return
 	}
-	t.markDirty(n, dirtySemantics)
+	scratch.recordAnonDirtyNode(t, n)
 	for _, ch := range n.children {
-		markPinnedSubtreeSemanticsDirty(t, ch)
+		stagePinnedSubtreeSemanticsDirty(scratch, t, ch)
 	}
 }

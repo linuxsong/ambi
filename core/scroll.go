@@ -754,9 +754,7 @@ func nodeWindowClipRectAtScale(tree *treeStore, n *RenderNode, scale float32) Re
 			}
 		}
 		if cur.flags&flagClips != 0 {
-			rs, _ := cur.effectiveResolvedStyle()
-			borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
-			padBox := paddingBoxRect(cur.bounds, borderW)
+			padBox := nodePaddingBox(tree, cur, s)
 			if hasClip {
 				clip = clip.Intersect(padBox)
 			} else {
@@ -2071,9 +2069,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 			p.win.scroll.pendingSettlements[slotIdx].addMember(cur.id)
 		}
 		st.recordConsumedScrollOwner(cur.id, slotIdx, p.winIfLive())
-		rs, _ := cur.effectiveResolvedStyle()
-		borderW := resolvedBorderWidths(rs, cur.effectiveLayoutDir())
-		padBox := paddingBoxRect(cur.bounds, borderW)
+		padBox := nodePaddingBox(p.tree, cur, scale)
 		prev := sc.offset
 		prevShift := sc.presentedScrollShift(scale)
 		viewRect := Rect{
@@ -2084,7 +2080,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		}
 		next := computeMinimalRevealOffset(sc, targetRect, viewRect)
 		if rule, ok := rules.findBySource(cur.id); ok {
-			next.X = solveStickyAxisReveal(p.tree, cur, sc, rule, targetRect, nodePaddingBox(p.tree, cur, scale), scale)
+			next.X = solveStickyAxisReveal(p.tree, cur, sc, rule, targetRect, padBox, scale)
 		}
 		if next != prev {
 			if !p.verifyOnly && p.win != nil {
@@ -2124,9 +2120,7 @@ func (p *framePipeline) setSettlementOutcome(st *presentRestartState, slotIdx in
 func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scrollCold, target *RenderNode) Point {
 	scale := normalizeScale(tree.presentedScale)
 	rules := collectPinnedRevealRules(target, container)
-	rs, _ := container.effectiveResolvedStyle()
-	borderW := resolvedBorderWidths(rs, container.effectiveLayoutDir())
-	padBox := paddingBoxRect(container.bounds, borderW)
+	padBox := nodePaddingBox(tree, container, scale)
 	curShift := sc.presentedScrollShift(scale)
 	// Compute target rect in container's unscrolled content space.
 	targetRect := target.bounds
@@ -2147,7 +2141,7 @@ func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scr
 	}
 	next := computeMinimalRevealOffset(sc, targetRect, viewRect)
 	if rule, ok := rules.findBySource(container.id); ok {
-		next.X = solveStickyAxisReveal(tree, container, sc, rule, targetRect, nodePaddingBox(tree, container, scale), scale)
+		next.X = solveStickyAxisReveal(tree, container, sc, rule, targetRect, padBox, scale)
 	}
 	return next
 }

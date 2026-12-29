@@ -67,9 +67,7 @@ func uiaARM64FillStubs(dst *[uiaTotalDispatchCount]uintptr)
 type uiaARM64DispatchKind uint8
 
 const (
-	uiaA64StubNoOut uiaARM64DispatchKind = iota
-	uiaA64StubOutPtr
-	uiaA64StubOutI32
+	uiaA64StubOutPtr uiaARM64DispatchKind = iota
 	uiaA64Custom
 )
 
@@ -135,21 +133,8 @@ func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
 	mark(13, uiaA64StubOutPtr, 1)
 	// FragmentRoot (GetFocus=20 is a custom handler)
 	// Invoke / Toggle / Selection / SelectionItem / ExpandCollapse / Value /
-	// RangeValue / Grid / GridItem / Table / TableItem / Window are custom handlers.
-	// TextProvider2 stubs
-	mark(108, uiaA64StubOutPtr, 2)
-	mark(112, uiaA64StubOutPtr, 2)
-	// TextRange stubs
-	mark(117, uiaA64StubOutPtr, 1)
-	mark(118, uiaA64StubOutI32, 2)
-	mark(119, uiaA64StubOutI32, 4)
-	mark(120, uiaA64StubNoOut, 0)
-	mark(128, uiaA64StubOutI32, 4)
-	mark(129, uiaA64StubNoOut, 0)
-	mark(130, uiaA64StubNoOut, 0)
-	mark(131, uiaA64StubNoOut, 0)
-	mark(132, uiaA64StubNoOut, 0)
-	mark(133, uiaA64StubNoOut, 0)
+	// RangeValue / Grid / GridItem / Table / TableItem / Window / TextProvider2 /
+	// TextRange are custom handlers.
 	return tbl
 }
 
@@ -299,8 +284,12 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleWindowGetInteractionState(f.r[0], f.r[1])
 	case 102:
 		return uiaHandleWindowIsTopmost(f.r[0], f.r[1])
-	case 106, 107:
-		return uiaHandleTextEmptySafeArray(f.r[0], f.r[1])
+	case 106:
+		return uiaHandleTextGetSelection(f.r[0], f.r[1])
+	case 107:
+		return uiaHandleTextGetVisibleRanges(f.r[0], f.r[1])
+	case 108:
+		return uiaHandleTextRangeFromChild(f.r[0], f.r[1], f.r[2])
 	case 109:
 		// AAPCS64: X0=this, D0=pt.x, D1=pt.y (HFA), X1=out
 		return uiaHandleTextRangeFromPointCoords(f.r[0], uintptr(math.Float64bits(f.f0)), uintptr(math.Float64bits(f.f1)), f.r[1])
@@ -308,6 +297,8 @@ func uiaARM64DispatchNode(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr {
 		return uiaHandleTextGetDocumentRange(f.r[0], f.r[1])
 	case 111:
 		return uiaHandleTextSupportedSelection(f.r[0], f.r[1])
+	case 112:
+		return uiaHandleTextRangeFromAnnotation(f.r[0], f.r[1], f.r[2])
 	case 113:
 		return uiaHandleTextGetCaretRange(f.r[0], f.r[1], f.r[2])
 	default:
@@ -324,23 +315,22 @@ func uiaARM64DispatchRange(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr 
 	case unknownRelease:
 		return uiaRangeRelease(f.r[0])
 	}
-	switch entry.kind {
-	case uiaA64StubNoOut:
-		return uiaHandleRangeStubNoOut(f.r[0])
-	case uiaA64StubOutPtr:
-		return uiaHandleRangeStubOutPtr(f.r[0], f.r[entry.outArg])
-	case uiaA64StubOutI32:
-		return uiaHandleRangeStubOutI32(f.r[0], f.r[entry.outArg])
-	default:
-	}
 	switch f.dispatchID {
+	case 117:
+		return uiaHandleRangeClone(f.r[0], f.r[1])
+	case 118:
+		return uiaHandleRangeCompare(f.r[0], f.r[1], f.r[2])
+	case 119:
+		return uiaHandleRangeCompareEndpoints(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
+	case 120:
+		return uiaHandleRangeExpandToEnclosingUnit(f.r[0], f.r[1])
 	case 121:
 		// FindAttribute: X0=this, W1=attrID, X2=&VARIANT, W3=backward, X4=out
 		return uiaHandleRangeFindAttribute(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
 	case 122:
 		return uiaHandleRangeFindText(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
 	case 123:
-		return uiaHandleRangeStubVariant(f.r[0], f.r[2])
+		return uiaHandleRangeGetAttributeValue(f.r[0], f.r[1], f.r[2])
 	case 124:
 		return uiaHandleRangeGetBoundingRectangles(f.r[0], f.r[1])
 	case 125:
@@ -349,6 +339,18 @@ func uiaARM64DispatchRange(entry uiaARM64MethodEntry, f *uiaARM64Frame) uintptr 
 		return uiaHandleRangeGetText(f.r[0], f.r[1], f.r[2])
 	case 127:
 		return uiaHandleRangeMove(f.r[0], f.r[1], f.r[2], f.r[3])
+	case 128:
+		return uiaHandleRangeMoveEndpointByUnit(f.r[0], f.r[1], f.r[2], f.r[3], f.r[4])
+	case 129:
+		return uiaHandleRangeMoveEndpointByRange(f.r[0], f.r[1], f.r[2], f.r[3])
+	case 130:
+		return uiaHandleRangeSelect(f.r[0])
+	case 131:
+		return uiaHandleRangeAddToSelection(f.r[0])
+	case 132:
+		return uiaHandleRangeRemoveFromSelection(f.r[0])
+	case 133:
+		return uiaHandleRangeScrollIntoView(f.r[0], f.r[1])
 	case 134:
 		return uiaHandleRangeGetChildren(f.r[0], f.r[1])
 	default:

@@ -23,6 +23,7 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		mRange  = 1 << uiaSlotRangeValue
 		mGrid   = 1 << uiaSlotGrid
 		mTable  = 1 << uiaSlotTable
+		mText2  = 1 << uiaSlotTextProvider2
 	)
 
 	// Verify every role in uiaRoleTable (all 64) produces exact expected base mask without panic.
@@ -45,8 +46,8 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		"table":            mSel | mGrid | mTable,
 		"treegrid":         mSel | mGrid | mTable,
 		"grid":             mSel | mGrid | mTable,
-		"textfield":        mValue,
-		"searchbox":        mValue,
+		"textfield":        mValue | mText2,
+		"searchbox":        mValue | mText2,
 		"combobox":         mValue,
 		"datefield":        mValue,
 		"timefield":        mValue,
@@ -118,6 +119,8 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		{"slider_no_range", platform.AXNode{Role: "slider", Value: "5", Checked: -1}, uiaCollectionContext{}, 0},
 		{"slider_bad_value", platform.AXNode{Role: "slider", Value: "NaN", Min: &min0, Max: &max10, Checked: -1}, uiaCollectionContext{}, 0},
 		{"slider_valid_range", platform.AXNode{Role: "slider", Value: "5", Min: &min0, Max: &max10, Checked: -1}, uiaCollectionContext{}, mRange},
+		{"combobox_readonly_no_text2", platform.AXNode{Role: "combobox", Checked: -1}, uiaCollectionContext{}, mValue},
+		{"combobox_editable_has_text2", platform.AXNode{Role: "combobox", Editable: true, Checked: -1}, uiaCollectionContext{}, mValue | mText2},
 		{"spinbutton_valid_range", platform.AXNode{Role: "spinbutton", Value: "5", Min: &min0, Max: &max10, Checked: -1}, uiaCollectionContext{}, mValue | mRange},
 		{"progressbar_valid_range", platform.AXNode{Role: "progressbar", Value: "2", Min: &min0, Max: &max10, Checked: -1}, uiaCollectionContext{}, mRange},
 		{"separator_valid_range", platform.AXNode{Role: "separator", Value: "3", Min: &min0, Max: &max10, Checked: -1}, uiaCollectionContext{}, mRange},

@@ -15,12 +15,12 @@ func uiaHandleTextRangeFromPointPtr(this, ptPtr, out uintptr) uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if ptPtr == 0 {
-			return uintptr(uiaEInvalidArg)
-		}
 		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ptPtr == 0 {
+			return uintptr(uiaEInvalidArg)
 		}
 		pt := *(*uiaPoint)(addrPointer(ptPtr))
 		return uintptr(h.textRangeFromPoint(pt.x, pt.y, (*uintptr)(addrPointer(out))))
@@ -211,43 +211,51 @@ func uiaS16InteractState(this, out uintptr) uintptr {
 func uiaS16IsTopmost(this, out uintptr) uintptr { return uiaHandleWindowIsTopmost(this, out) }
 
 // Slot 17: ITextProvider2 (11)
-func uiaS17QI(this, riid, out uintptr) uintptr         { return uiaNodeQI(this, 17, riid, out) }
-func uiaS17AddRef(this uintptr) uintptr                { return uiaNodeAddRef(this, 17) }
-func uiaS17Release(this uintptr) uintptr               { return uiaNodeRelease(this, 17) }
-func uiaS17GetSelection(this, out uintptr) uintptr     { return uiaHandleTextEmptySafeArray(this, out) }
-func uiaS17GetVisibleRanges(this, out uintptr) uintptr { return uiaHandleTextEmptySafeArray(this, out) }
-func uiaS17RangeFromChild(this, _, out uintptr) uintptr {
-	return uiaHandleNodeStubOutPtr(this, 17, out)
+func uiaS17QI(this, riid, out uintptr) uintptr     { return uiaNodeQI(this, 17, riid, out) }
+func uiaS17AddRef(this uintptr) uintptr            { return uiaNodeAddRef(this, 17) }
+func uiaS17Release(this uintptr) uintptr           { return uiaNodeRelease(this, 17) }
+func uiaS17GetSelection(this, out uintptr) uintptr { return uiaHandleTextGetSelection(this, out) }
+func uiaS17GetVisibleRanges(this, out uintptr) uintptr {
+	return uiaHandleTextGetVisibleRanges(this, out)
+}
+func uiaS17RangeFromChild(this, child, out uintptr) uintptr {
+	return uiaHandleTextRangeFromChild(this, child, out)
 }
 func uiaS17RangeFromPoint(this, ptPtr, out uintptr) uintptr {
 	return uiaHandleTextRangeFromPointPtr(this, ptPtr, out)
 }
 func uiaS17DocumentRange(this, out uintptr) uintptr { return uiaHandleTextGetDocumentRange(this, out) }
 func uiaS17SupportedSel(this, out uintptr) uintptr  { return uiaHandleTextSupportedSelection(this, out) }
-func uiaS17RangeFromAnnot(this, _, out uintptr) uintptr {
-	return uiaHandleNodeStubOutPtr(this, 17, out)
+func uiaS17RangeFromAnnot(this, annot, out uintptr) uintptr {
+	return uiaHandleTextRangeFromAnnotation(this, annot, out)
 }
 func uiaS17GetCaretRange(this, active, out uintptr) uintptr {
 	return uiaHandleTextGetCaretRange(this, active, out)
 }
 
 // Standalone: ITextRangeProvider (21; index 20 is GetChildren per UIAutomationCore.idl).
-func uiaRQI(this, riid, out uintptr) uintptr   { return uiaRangeQI(this, riid, out) }
-func uiaRAddRef(this uintptr) uintptr          { return uiaRangeAddRef(this) }
-func uiaRRelease(this uintptr) uintptr         { return uiaRangeRelease(this) }
-func uiaRClone(this, out uintptr) uintptr      { return uiaHandleRangeStubOutPtr(this, out) }
-func uiaRCompare(this, _, out uintptr) uintptr { return uiaHandleRangeStubOutI32(this, out) }
-func uiaRCompareEndpoints(this, _, _, _, out uintptr) uintptr {
-	return uiaHandleRangeStubOutI32(this, out)
+func uiaRQI(this, riid, out uintptr) uintptr { return uiaRangeQI(this, riid, out) }
+func uiaRAddRef(this uintptr) uintptr        { return uiaRangeAddRef(this) }
+func uiaRRelease(this uintptr) uintptr       { return uiaRangeRelease(this) }
+func uiaRClone(this, out uintptr) uintptr    { return uiaHandleRangeClone(this, out) }
+func uiaRCompare(this, target, out uintptr) uintptr {
+	return uiaHandleRangeCompare(this, target, out)
 }
-func uiaRExpandToUnit(this, _ uintptr) uintptr { return uiaHandleRangeStubNoOut(this) }
+func uiaRCompareEndpoints(this, ep, target, targetEP, out uintptr) uintptr {
+	return uiaHandleRangeCompareEndpoints(this, ep, target, targetEP, out)
+}
+func uiaRExpandToUnit(this, unit uintptr) uintptr {
+	return uiaHandleRangeExpandToEnclosingUnit(this, unit)
+}
 func uiaRFindAttribute(t, id, vp, bw, out uintptr) uintptr {
 	return uiaHandleRangeFindAttribute(t, id, vp, bw, out)
 }
 func uiaRFindText(t, bstr, bw, ic, out uintptr) uintptr {
 	return uiaHandleRangeFindText(t, bstr, bw, ic, out)
 }
-func uiaRGetAttrValue(this, _, out uintptr) uintptr { return uiaHandleRangeStubVariant(this, out) }
+func uiaRGetAttrValue(this, attrID, out uintptr) uintptr {
+	return uiaHandleRangeGetAttributeValue(this, attrID, out)
+}
 func uiaRGetBoundingRects(this, out uintptr) uintptr {
 	return uiaHandleRangeGetBoundingRectangles(this, out)
 }
@@ -258,15 +266,19 @@ func uiaRGetText(this, maxLen, out uintptr) uintptr { return uiaHandleRangeGetTe
 func uiaRMove(this, unit, count, moved uintptr) uintptr {
 	return uiaHandleRangeMove(this, unit, count, moved)
 }
-func uiaRMoveEndByUnit(this, _, _, _, moved uintptr) uintptr {
-	return uiaHandleRangeStubOutI32(this, moved)
+func uiaRMoveEndByUnit(this, ep, unit, count, moved uintptr) uintptr {
+	return uiaHandleRangeMoveEndpointByUnit(this, ep, unit, count, moved)
 }
-func uiaRMoveEndByRange(this, _, _, _ uintptr) uintptr { return uiaHandleRangeStubNoOut(this) }
-func uiaRSelect(this uintptr) uintptr                  { return uiaHandleRangeStubNoOut(this) }
-func uiaRAddToSelection(this uintptr) uintptr          { return uiaHandleRangeStubNoOut(this) }
-func uiaRRemoveFromSelection(this uintptr) uintptr     { return uiaHandleRangeStubNoOut(this) }
-func uiaRScrollIntoView(this, _ uintptr) uintptr       { return uiaHandleRangeStubNoOut(this) }
-func uiaRGetChildren(this, out uintptr) uintptr        { return uiaHandleRangeGetChildren(this, out) }
+func uiaRMoveEndByRange(this, ep, target, targetEP uintptr) uintptr {
+	return uiaHandleRangeMoveEndpointByRange(this, ep, target, targetEP)
+}
+func uiaRSelect(this uintptr) uintptr              { return uiaHandleRangeSelect(this) }
+func uiaRAddToSelection(this uintptr) uintptr      { return uiaHandleRangeAddToSelection(this) }
+func uiaRRemoveFromSelection(this uintptr) uintptr { return uiaHandleRangeRemoveFromSelection(this) }
+func uiaRScrollIntoView(this, alignToTop uintptr) uintptr {
+	return uiaHandleRangeScrollIntoView(this, alignToTop)
+}
+func uiaRGetChildren(this, out uintptr) uintptr { return uiaHandleRangeGetChildren(this, out) }
 
 func initUIAVtables() uiaVtableBundle {
 	reg := uiaAMD64Reg{seen: make(map[uintptr]struct{}, uiaTotalDispatchCount)}

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
@@ -128,6 +129,7 @@ type fakeGPUBackend struct {
 	newSurfErr    error
 	surfaces      []*fakeRenderSurface
 	configureSurf func(*fakeRenderSurface)
+	onClose       func()
 	closeCnt      int
 }
 
@@ -151,7 +153,11 @@ func (b *fakeGPUBackend) close() {
 	if b.order != nil {
 		*b.order = append(*b.order, "GPU.Close")
 	}
+	fn := b.onClose
 	b.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 type fakeRealWindow struct {
@@ -264,14 +270,15 @@ type fakeRealPlatform struct {
 	identity     platform.AppIdentity
 	setIDCalls   int
 
-	posts      []func()
-	postCalls  int
-	quitCh     chan struct{}
-	quitOnce   sync.Once
-	quitCalls  atomic.Int32
-	fatalTitle string
-	fatalMsg   string
-	fatalCnt   int
+	posts       []func()
+	postCalls   int
+	quitCh      chan struct{}
+	quitOnce    sync.Once
+	quitCalls   atomic.Int32
+	fatalTitle  string
+	fatalMsg    string
+	fatalCnt    int
+	onShowFatal func(title, message string)
 
 	windows          []*fakeRealWindow
 	onNewWindow      func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error)
@@ -305,7 +312,11 @@ func (p *fakeRealPlatform) ShowFatalMessage(title, message string) {
 	p.fatalTitle = title
 	p.fatalMsg = message
 	p.fatalCnt++
+	fn := p.onShowFatal
 	p.mu.Unlock()
+	if fn != nil {
+		fn(title, message)
+	}
 }
 
 func (p *fakeRealPlatform) Run(ready func()) error {
@@ -567,6 +578,53 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		}
 		if len(reported) != 0 {
 			t.Fatalf("OpenWindow failures must not report to OnError, got %v", reported)
+		}
+
+		// 4) P1-4: Real-host Parent validation & platOpts.Parent forwarding.
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var capturedOpts []platform.WindowOptions
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			capturedOpts = append(capturedOpts, opts)
+			return &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}, nil
+		}
+		liveApp := NewApp()
+		err := liveApp.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(la *App) error {
+			// Headless window belonging to same App must be rejected as Parent.
+			headlessWin := &Window{app: la, headless: true}
+			if _, werr := la.OpenWindow(WindowOptions{Parent: headlessWin}, Div()); !errors.Is(werr, errInvalidWindowParent) {
+				t.Fatalf("headless parent err = %v, want errInvalidWindowParent", werr)
+			}
+			// Opening-state real window belonging to same App must be rejected as Parent.
+			openingWin := &Window{app: la, plat: &fakeRealWindow{}}
+			openingWin.host = &realWindowHost{win: openingWin, state: realWinOpening}
+			if _, werr := la.OpenWindow(WindowOptions{Parent: openingWin}, Div()); !errors.Is(werr, errInvalidWindowParent) {
+				t.Fatalf("opening parent err = %v, want errInvalidWindowParent", werr)
+			}
+
+			// Valid open real parent forwards platOpts.Parent == parentWin.plat.
+			parentWin, werr := la.OpenWindow(WindowOptions{Title: "Parent", Width: 200, Height: 120}, Div())
+			if werr != nil {
+				return werr
+			}
+			childWin, werr := la.OpenWindow(WindowOptions{Title: "Child", Width: 120, Height: 80, Parent: parentWin}, Div())
+			if werr != nil {
+				return werr
+			}
+			if len(capturedOpts) != 2 || capturedOpts[1].Parent != parentWin.plat {
+				t.Fatalf("child platOpts.Parent = %v, want %v", capturedOpts[len(capturedOpts)-1].Parent, parentWin.plat)
+			}
+			childWin.Close()
+
+			// Closed real parent must be rejected.
+			parentWin.Close()
+			if _, werr := la.OpenWindow(WindowOptions{Parent: parentWin}, Div()); !errors.Is(werr, errInvalidWindowParent) {
+				t.Fatalf("closed parent err = %v, want errInvalidWindowParent", werr)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (Parent validation): %v", err)
 		}
 	})
 
@@ -841,6 +899,94 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		if len(order2) != 0 || gpuBE2.closeCnt != 0 || onClosedCnt != 0 {
 			t.Fatalf("FFI-tripped rollback ran teardown: order=%v gpuClose=%d onClosed=%d", order2, gpuBE2.closeCnt, onClosedCnt)
 		}
+
+		// 3) P1-2: ActiveFFITripped() during rollbackFailedOpen Surface.Close aborts before PlatWindow.Close/destroyCore/GPU.Close.
+		t.Run("FFITripMidRollbackSurfaceClose", func(t *testing.T) {
+			var order3 []string
+			plat3 := newFakeRealPlatform()
+			gpuBE3 := &fakeGPUBackend{order: &order3}
+			var fw3 *fakeRealWindow
+			plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw3 = &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order3}
+				return fw3, nil
+			}
+			g3 := platform.NewFFIGuard(nil)
+			defer g3.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g3)
+			defer platform.EndActiveFFIGuard(g3)
+
+			var removedCnt, onClosed3 int
+			app3 := NewApp()
+			hook3 := &realTestAgentHook{
+				onAdded:   func(any) { panic("rollback-surf-trip-boom") },
+				onRemoved: func(any) { removedCnt++ },
+			}
+			if _, herr := corebridge.AppBridge(app3).AttachAgentHook(hook3); herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			gpuBE3.configureSurf = func(s *fakeRenderSurface) {
+				s.onClose = func() {
+					g3.Catch("ffi-during-rollback-surface-close")
+				}
+			}
+			err3 := app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE3, nil }, func(a *App) error {
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120, OnClosed: func() { onClosed3++ }}, Div())
+				}()
+				if gotPanic != "rollback-surf-trip-boom" {
+					t.Fatalf("got panic %#v, want rollback-surf-trip-boom", gotPanic)
+				}
+				return nil
+			})
+			if err3 != nil {
+				t.Fatalf("runWithPlatform: %v", err3)
+			}
+			if !slices.Equal(order3, []string{"Surface.Close"}) || fw3.closeCnt != 0 || removedCnt != 0 || onClosed3 != 0 || gpuBE3.closeCnt != 0 {
+				t.Fatalf("mid-rollback FFI trip did not abort teardown: order=%v winClose=%d removed=%d onClosed=%d gpuClose=%d",
+					order3, fw3.closeCnt, removedCnt, onClosed3, gpuBE3.closeCnt)
+			}
+		})
+
+		// 4) P1-2: ActiveFFITripped() during abortOpening Surface.Close aborts before pw.Close/GPU.Close.
+		t.Run("FFITripMidAbortOpeningSurfaceClose", func(t *testing.T) {
+			var order4 []string
+			plat4 := newFakeRealPlatform()
+			gpuBE4 := &fakeGPUBackend{order: &order4}
+			var fw4 *fakeRealWindow
+			plat4.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw4 = &fakeRealWindow{plat: plat4, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order4}
+				return fw4, nil
+			}
+			g4 := platform.NewFFIGuard(nil)
+			defer g4.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g4)
+			defer platform.EndActiveFFIGuard(g4)
+
+			gpuBE4.configureSurf = func(s *fakeRenderSurface) {
+				s.onClose = func() {
+					g4.Catch("ffi-during-abort-opening-surf-close")
+				}
+				if fw4 != nil {
+					fw4.h.Closed()
+				}
+			}
+			app4 := NewApp()
+			err4 := app4.runWithPlatform(plat4, func() (gpuBackend, error) { return gpuBE4, nil }, func(a *App) error {
+				if _, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {
+					t.Fatalf("abortOpening err = %v, want errWindowClosedDuringOpen", werr)
+				}
+				return nil
+			})
+			if err4 != nil {
+				t.Fatalf("runWithPlatform: %v", err4)
+			}
+			if !slices.Equal(order4, []string{"Surface.Close"}) || fw4.closeCnt != 0 || gpuBE4.closeCnt != 0 {
+				t.Fatalf("mid-abortOpening FFI trip did not abort teardown: order=%v winClose=%d gpuClose=%d",
+					order4, fw4.closeCnt, gpuBE4.closeCnt)
+			}
+		})
 	})
 
 	t.Run("RunIdentityAndSetupErrorCleanup", func(t *testing.T) {
@@ -962,6 +1108,9 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 		"surfaceAbandon",
 		"onWindowAdded",
 		"inFrameOrWorkTx",
+		"nestedTxFocusInOnActiveChange",
+		"nestedFocusInFrameAndFatalModal",
+		"zeroWindowGPUClose",
 	}
 	for _, phase := range busyPhases {
 		t.Run("BusyPhase_"+phase, func(t *testing.T) {
@@ -1330,6 +1479,74 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 					plat.getAppHandler().Terminate()
 					assertDeferredInPlace(a, gpuBE.surfaces[0])
 					w.host.endTx()
+
+				case "nestedTxFocusInOnActiveChange":
+					var w *Window
+					w, err := a.OpenWindow(WindowOptions{
+						Width:  200,
+						Height: 120,
+						OnActiveChange: func(_ *Cx, active bool) {
+							if active && !triggered {
+								triggered = true
+								// Nested FocusChanged(false) enters/exits inner beginTx/endTx.
+								// Outer txDepth MUST remain 1 and hostCallbackDepth MUST remain 1.
+								fw.h.FocusChanged(false)
+								if w.host.txDepth != 1 {
+									deferredAssertErr = errors.New("nested endTx cleared outer txDepth")
+									return
+								}
+								plat.getAppHandler().Terminate()
+								assertDeferredInPlace(a, gpuBE.surfaces[0])
+							}
+						},
+					}, Div())
+					if err != nil {
+						return err
+					}
+					fw.h.FocusChanged(true)
+
+				case "nestedFocusInFrameAndFatalModal":
+					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					fw.h.FocusChanged(true)
+					surf := gpuBE.surfaces[0]
+					surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("modal-fatal-lost"))
+					}
+					plat.onShowFatal = func(_, _ string) {
+						triggered = true
+						// Simulate OS modal dialog stealing focus synchronously while outer handleFrame holds txDepth == 1.
+						fw.h.FocusChanged(false)
+						if w.host.txDepth != 1 {
+							deferredAssertErr = errors.New("nested FocusChanged inside ShowFatalMessage cleared outer frame txDepth")
+							return
+						}
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, surf)
+					}
+					fw.h.Frame(platform.FrameInfo{})
+
+				case "zeroWindowGPUClose":
+					a.SetQuitOnLastWindowClosed(false)
+					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					gpuBE.onClose = func() {
+						triggered = true
+						h := a.host.Load()
+						if h.gpuOpDepth != 1 {
+							deferredAssertErr = errors.New("zeroWindowGPUClose missing gpuOpDepth guard")
+							return
+						}
+						plat.getAppHandler().Terminate()
+						if h.raster == nil || a.fonts.sys == nil || !a.isAlive() || h.shutdownDone || !h.terminatePending || plat.quitCalls.Load() < 1 {
+							deferredAssertErr = errors.New("zeroWindowGPUClose Terminate did not defer cleanly")
+						}
+					}
+					w.Close()
 				}
 				return nil
 			})
@@ -1432,6 +1649,97 @@ func TestRealAppZeroWindowGPUReleaseWinOpenGen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
+
+	// P1-3: Single-window close inside sibling OnUnmount(A) preserves strict
+	// OnUnmount(A) -> OnUnmount(B) -> OnWindowRemoved -> OnClosed order,
+	// releases GPU/raster, and honors quitOnLast via windowDestroyHooks.afterFinalize.
+	t.Run("CloseInsideSiblingOnUnmountStrictOrderAndGPURelease", func(t *testing.T) {
+		plat2 := newFakeRealPlatform()
+		gpuBE2 := &fakeGPUBackend{}
+		var fw2 *fakeRealWindow
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw2 = &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw2, nil
+		}
+
+		var events []string
+		app2 := NewApp()
+		hook2 := &realTestAgentHook{
+			onRemoved: func(any) {
+				events = append(events, "OnWindowRemoved")
+			},
+		}
+		if _, err := corebridge.AppBridge(app2).AttachAgentHook(hook2); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+
+		var closeTimeState realWinState
+		var rasterNilAfterUnmount bool
+		var gpuCloseAfterUnmount int
+		var quitAfterUnmount int32
+		err := app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+			show := NewState(true)
+			var w *Window
+			var werr error
+			w, werr = a.OpenWindow(WindowOptions{
+				Width:  200,
+				Height: 120,
+				OnClosed: func() {
+					events = append(events, "OnClosed")
+				},
+			}, Func(func(cx *Cx) Element {
+				if !show.Get(cx) {
+					return Div()
+				}
+				// Unmount runs in reverse sibling order (last child first), so place B
+				// before A to trigger w.Close() during the first sibling OnUnmount(A)
+				// and verify sibling OnUnmount(B) still completes before OnWindowRemoved/OnClosed.
+				return Column(
+					Mount(func(*InitContext) *probeComp {
+						return &probeComp{
+							unmountFn: func() {
+								events = append(events, "OnUnmount(B)")
+							},
+						}
+					}),
+					Mount(func(*InitContext) *probeComp {
+						return &probeComp{
+							unmountFn: func() {
+								events = append(events, "OnUnmount(A)")
+								w.Close()
+								// While drainingUnmounts is still active, wh.state must remain realWinClosing.
+								closeTimeState = w.host.state
+							},
+						}
+					}),
+				)
+			}))
+			if werr != nil {
+				return werr
+			}
+			fw2.h.Frame(platform.FrameInfo{})
+			show.Set(false)
+			fw2.h.Frame(platform.FrameInfo{})
+			rasterNilAfterUnmount = a.host.Load().raster == nil
+			gpuCloseAfterUnmount = gpuBE2.closeCnt
+			quitAfterUnmount = plat2.quitCalls.Load()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		wantOrder := []string{"OnUnmount(A)", "OnUnmount(B)", "OnWindowRemoved", "OnClosed"}
+		if !slices.Equal(events, wantOrder) {
+			t.Fatalf("OnUnmount close order = %v, want %v", events, wantOrder)
+		}
+		if closeTimeState != realWinClosing {
+			t.Fatalf("wh.state immediately after w.Close() inside OnUnmount = %v, want realWinClosing", closeTimeState)
+		}
+		if gpuCloseAfterUnmount != 1 || gpuBE2.closeCnt != 1 || !rasterNilAfterUnmount || quitAfterUnmount < 1 {
+			t.Fatalf("OnUnmount close final state mismatch: gpuCloseAfter=%d finalGpuClose=%d rasterNil=%v quit=%d",
+				gpuCloseAfterUnmount, gpuBE2.closeCnt, rasterNilAfterUnmount, quitAfterUnmount)
+		}
+	})
 }
 
 // Anchor #5: Pre-Run App.Post drain + coalesced plat.Post wakeup pump + postMu shutdown linearization under -race.
@@ -1603,17 +1911,39 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		fw.h.Frame(platform.FrameInfo{})
 		req = fw.requestFrameCnt
 
-		// Multiple mutations inside inFrameOrWorkTx coalesce to at most 1 native RequestFrame.
+		// Multiple mutations inside txDepth > 0 coalesce to at most 1 native RequestFrame,
+		// and a nested handleFrame inside an outer beginTx merges needMore into outer endTx.
 		w.host.beginTx()
 		rootSig.Set(3)
 		childSig.Set(12)
 		a.SetTheme(LightTheme())
 		if fw.requestFrameCnt != req {
-			t.Fatalf("inFrameOrWorkTx did not suppress intermediate RequestFrame: %d != %d", fw.requestFrameCnt, req)
+			t.Fatalf("txDepth > 0 did not suppress intermediate RequestFrame: %d != %d", fw.requestFrameCnt, req)
+		}
+		// Nested Frame inside outer txDepth > 0 must NOT flush RequestFrame until outer endTx,
+		// and merges needMore into wh.needsDeferredWake for the outer endTx to flush once.
+		fw.h.Frame(platform.FrameInfo{})
+		if fw.requestFrameCnt != req {
+			t.Fatalf("nested finishFrameTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
 		}
 		w.host.endTx()
 		if fw.requestFrameCnt != req+1 {
-			t.Fatalf("endTx did not coalesce to 1 RequestFrame: got %d, want %d", fw.requestFrameCnt, req+1)
+			t.Fatalf("outer endTx did not flush merged deferred wake once: got %d, want %d", fw.requestFrameCnt, req+1)
+		}
+		fw.h.Frame(platform.FrameInfo{})
+		req = fw.requestFrameCnt
+
+		// Nested beginTx/endTx keeps suppressing RequestFrame until outermost endTx.
+		w.host.beginTx()
+		w.host.beginTx()
+		rootSig.Set(5)
+		w.host.endTx()
+		if fw.requestFrameCnt != req {
+			t.Fatalf("inner endTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
+		}
+		w.host.endTx()
+		if fw.requestFrameCnt != req+1 {
+			t.Fatalf("outer endTx did not coalesce to 1 RequestFrame: got %d, want %d", fw.requestFrameCnt, req+1)
 		}
 
 		// QuitRequested delegates to Quit (D4668 Q3=A).

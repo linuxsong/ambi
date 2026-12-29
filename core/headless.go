@@ -218,6 +218,13 @@ func (w *Window) notifyOnActiveChange(active bool) {
 	fn := w.meta.onActiveChange
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
+	if w.host != nil && w.host.appHost != nil {
+		h := w.host.appHost
+		h.hostCallbackDepth++
+		defer func() {
+			h.hostCallbackDepth--
+		}()
+	}
 	cx := w.windowEventCx()
 	fn(cx, active)
 }
@@ -722,6 +729,7 @@ type windowDestroyHooks struct {
 	closeOwnedApp      bool
 	beforeCollectSlots func(tree *treeStore)
 	beforeRemoveWindow func()
+	afterFinalize      func(unwinding bool)
 }
 
 func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
@@ -879,6 +887,12 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 			} else {
 				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
+		}
+		if hooks.afterFinalize != nil {
+			unwinding := outerPanicking || merged != nil
+			merged = mergePanic(merged, callRecover(func() {
+				hooks.afterFinalize(unwinding)
+			}))
 		}
 		return merged
 	}

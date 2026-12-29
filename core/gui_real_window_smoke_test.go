@@ -196,6 +196,8 @@ func runVisiblePresentedSmoke() int {
 		go func() {
 			deadline := time.Now().Add(6 * time.Second)
 			stage := 0
+			var postResizeBase uint64
+		pollLoop:
 			for time.Now().Before(deadline) {
 				doneCh := make(chan bool, 1)
 				ok := app.Post(func() {
@@ -209,16 +211,22 @@ func runVisiblePresentedSmoke() int {
 							firstPresented = w.host.presentedFrames
 							firstPhysW, firstPhysH = w.host.physWidth, w.host.physHeight
 							w.SetSize(wantResize)
-							label.Set("Resized")
 							stage = 1
 						}
 						doneCh <- false
 					case 1:
 						curSize := w.Size()
 						physChanged := w.host.physWidth != firstPhysW || w.host.physHeight != firstPhysH
-						if w.host.presentedFrames > firstPresented && curSize == wantResize && physChanged {
+						if curSize == wantResize && physChanged {
+							postResizeBase = w.host.presentedFrames
+							label.Set("Resized")
+							stage = 2
+						}
+						doneCh <- false
+					case 2:
+						if w.host.presentedFrames > postResizeBase && w.host.presentDirty == 0 {
 							presentedAfterResize = w.host.presentedFrames
-							resizedSize = curSize
+							resizedSize = w.Size()
 							resizedPhysW, resizedPhysH = w.host.physWidth, w.host.physHeight
 							w.Close()
 							doneCh <- true
@@ -232,7 +240,7 @@ func runVisiblePresentedSmoke() int {
 				}
 				rem := time.Until(deadline)
 				if rem <= 0 {
-					break
+					break pollLoop
 				}
 				timer := time.NewTimer(rem)
 				select {
@@ -245,13 +253,13 @@ func runVisiblePresentedSmoke() int {
 					timer.Stop()
 					return
 				case <-timer.C:
-					return
+					break pollLoop
 				}
 				time.Sleep(16 * time.Millisecond)
 			}
 			app.Post(func() {
-				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation/resize (first=%d afterResize=%d size=%+v phys=%dx%d->%dx%d)",
-					firstPresented, presentedAfterResize, w.Size(), firstPhysW, firstPhysH, w.host.physWidth, w.host.physHeight)
+				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation/resize (first=%d postResizeBase=%d afterResize=%d size=%+v phys=%dx%d->%dx%d dirty=%d)",
+					firstPresented, postResizeBase, presentedAfterResize, w.Size(), firstPhysW, firstPhysH, w.host.physWidth, w.host.physHeight, w.host.presentDirty)
 				w.Close()
 			})
 		}()

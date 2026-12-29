@@ -106,7 +106,9 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	func() {
 		if pc != nil {
 			defer func() {
-				pc.CompletePresent(pf, presented)
+				if !platform.ActiveFFITripped() {
+					pc.CompletePresent(pf, presented)
+				}
 			}()
 		}
 		if wh.shouldAbortFrame() {
@@ -134,11 +136,15 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		renderErr = h.withGPUOp(func() error {
 			return wh.surface.Render(sc, raster)
 		})
-		if renderErr == nil {
+		if renderErr == nil && !platform.ActiveFFITripped() {
 			presented = true
 		}
 	}()
 
+	if platform.ActiveFFITripped() {
+		wh.needsDeferredWake = false
+		return
+	}
 	if cfgErr != nil {
 		wh.handleRenderError(cfgErr, true)
 		return
@@ -274,7 +280,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 }
 
 func (h *realAppHost) isStopping() bool {
-	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || platform.ActiveFFITripped()
+	return h == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || h.fatalShown || platform.ActiveFFITripped()
 }
 
 func (h *realAppHost) withGPUOp(fn func() error) error {
@@ -325,12 +331,12 @@ func (h *realAppHost) drainUIPump() {
 		return
 	}
 	h.postWakeQueued.Store(false)
-	if h.shuttingDown || h.shutdownDone || h.terminatePending {
+	if h.isStopping() {
 		return
 	}
 	a := h.app
 	a.drainExternalPosts()
-	if a.isAlive() && !h.shuttingDown && !h.shutdownDone && !h.terminatePending {
+	if a.isAlive() && !h.isStopping() {
 		a.drainPost()
 	}
 	if h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
@@ -362,12 +368,12 @@ func (h *realAppHost) releaseGPUAndRaster() {
 	if h.gpu != nil {
 		g := h.gpu
 		h.gpu = nil
-		g.close()
+		h.withGPUOpVoid(g.close)
 	}
 	if h.raster != nil {
 		r := h.raster
 		h.raster = nil
-		r.Close()
+		h.withGPUOpVoid(r.Close)
 	}
 }
 
@@ -382,10 +388,13 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 		return
 	}
 	h.fatalShown = true
+	h.acceptingPosts.Store(false)
 	if fmb, ok := h.app.plat.(platform.FatalMessageBox); ok {
 		fmb.ShowFatalMessage("Graphics Error", err.Error())
 	}
-	h.app.Quit()
+	if !platform.ActiveFFITripped() {
+		h.app.Quit()
+	}
 }
 
 func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
@@ -402,7 +411,7 @@ func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
 
 func (a *App) hasAnyWindowInTx() bool {
 	for _, w := range a.windows {
-		if w != nil && w.host != nil && w.host.inFrameOrWorkTx {
+		if w != nil && w.host != nil && w.host.txDepth > 0 {
 			return true
 		}
 	}
@@ -614,12 +623,12 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 	}
 	if opts.Parent != nil {
 		p := opts.Parent
-		if p.app != a || p.closed || (p.host != nil && p.host.state >= realWinClosing) {
+		if p.app != a || p.closed || p.headless || p.plat == nil || p.host == nil || p.host.state != realWinOpen {
 			return nil, errInvalidWindowParent
 		}
 	}
 	h := a.host.Load()
-	if h == nil || a.plat == nil || h.isStopping() || h.fatalShown {
+	if h == nil || a.plat == nil || h.isStopping() {
 		return nil, errRealHostNotRunning
 	}
 	return h.openWindow(opts, root)

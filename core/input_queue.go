@@ -290,7 +290,9 @@ func (w *Window) sendText(text string) {
 	if w == nil || w.closed || text == "" {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
+	if w.app != nil {
+		w.app.checkUIThread("Window.sendText")
+	}
 	r := &w.input
 	if !w.isVisibleActive() {
 		return

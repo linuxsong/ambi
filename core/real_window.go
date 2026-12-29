@@ -39,11 +39,11 @@ type realWindowHost struct {
 	state              realWinState
 	platVisible        bool
 	rollbackInProgress bool
-	inFrameOrWorkTx    bool
 	needsDeferredWake  bool
 	frameRequested     bool
 	presentDirty       presentDirtyMask
 
+	txDepth         int
 	physWidth       int
 	physHeight      int
 	nextSubID       uint64
@@ -147,6 +147,9 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 		Resizable: !opts.FixedSize,
 		Hidden:    opts.Hidden,
 	}
+	if opts.Parent != nil {
+		platOpts.Parent = opts.Parent.plat
+	}
 	handler := &realWindowHandler{win: w, host: wh}
 	pw, err := a.plat.NewWindow(platOpts, handler)
 	if err != nil {
@@ -228,18 +231,27 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 }
 
 func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
-	if !platform.ActiveFFITripped() {
-		wh.state = realWinClosing
-		wh.rollbackInProgress = true
-		if hasSurface {
-			wh.releaseSurfaceWithDeferredDestroy()
-		}
-		if pw != nil {
-			pw.Close()
-		}
-		wh.appHost.releaseGPUIfNoWindows()
+	defer func() {
+		wh.state = realWinClosed
+	}()
+	if platform.ActiveFFITripped() {
+		return
 	}
-	wh.state = realWinClosed
+	wh.state = realWinClosing
+	wh.rollbackInProgress = true
+	if hasSurface {
+		wh.releaseSurfaceWithDeferredDestroy()
+		if platform.ActiveFFITripped() {
+			return
+		}
+	}
+	if pw != nil {
+		pw.Close()
+		if platform.ActiveFFITripped() {
+			return
+		}
+	}
+	wh.appHost.releaseGPUIfNoWindows()
 }
 
 func (wh *realWindowHost) rollbackFailedOpen() {
@@ -260,8 +272,14 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}()
 	// Surface-first release before closing native window and destroying core tree.
 	wh.releaseSurfaceWithDeferredDestroy()
+	if platform.ActiveFFITripped() {
+		return
+	}
 	if wh.win.plat != nil {
 		wh.win.plat.Close()
+		if platform.ActiveFFITripped() {
+			return
+		}
 	}
 	if !wh.win.closed {
 		_ = callRecover(func() {
@@ -355,43 +373,65 @@ func (wh *realWindowHost) handleClosed() {
 
 	snapGen := h.winOpenGen
 
-	// ADR-066 paired active-change notification before closing if previously active.
-	if !wh.rollbackInProgress && w.active {
-		w.setActive(false)
+	// ADR-066 paired active-change notification before closing if previously active
+	// (including reentrant close triggered during setActive(false) before notify).
+	if !wh.rollbackInProgress {
+		if w.active {
+			w.setActive(false)
+		} else if w.meta.lastReportedActive {
+			w.notifyOnActiveChange(false)
+		}
+		if platform.ActiveFFITripped() {
+			wh.state = realWinClosed
+			return
+		}
 	}
 
 	// Surface-first release (respecting DeferredDestroy and X11 Abandon).
 	wh.releaseSurfaceWithDeferredDestroy()
-
-	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
-	if !w.closed {
-		w.destroyCore(windowDestroyHooks{})
+	if platform.ActiveFFITripped() {
+		wh.state = realWinClosed
+		return
 	}
-	wh.state = realWinClosed
 
-	if !wh.rollbackInProgress && !platform.ActiveFFITripped() && w.meta.onClosed != nil {
-		onClosed := w.meta.onClosed
-		w.meta.onClosed = nil
-		tok := pushActiveUIApp(a)
-		func() {
-			h.hostCallbackDepth++
-			defer func() {
-				h.hostCallbackDepth--
-				popActiveUIApp(tok)
+	finishClosed := func(unwinding bool) {
+		wh.state = realWinClosed
+		if unwinding || platform.ActiveFFITripped() {
+			return
+		}
+		if !wh.rollbackInProgress && w.meta.onClosed != nil {
+			onClosed := w.meta.onClosed
+			w.meta.onClosed = nil
+			tok := pushActiveUIApp(a)
+			func() {
+				h.hostCallbackDepth++
+				defer func() {
+					h.hostCallbackDepth--
+					popActiveUIApp(tok)
+				}()
+				onClosed()
 			}()
-			onClosed()
-		}()
-	}
+		}
 
-	// Zero-window GPU release & quit-on-last only after all reentrant callbacks,
-	// re-verifying len(a.windows) == 0, !h.isStopping() (incl. !h.terminatePending),
-	// and winOpenGen == snapGen (D4674).
-	if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
-		h.releaseGPUAndRaster()
-		if a.quitOnLast {
-			a.Quit()
+		// Zero-window GPU release & quit-on-last only after all reentrant callbacks,
+		// re-verifying len(a.windows) == 0, !h.isStopping() (incl. !h.terminatePending),
+		// and winOpenGen == snapGen (D4674).
+		if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
+			h.releaseGPUAndRaster()
+			if a.quitOnLast {
+				a.Quit()
+			}
 		}
 	}
+
+	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
+	// Passing finishClosed via afterFinalize guarantees identical ordering on both
+	// synchronous close and deferred close inside OnUnmount (drainingUnmounts).
+	if !w.closed {
+		w.destroyCore(windowDestroyHooks{afterFinalize: finishClosed})
+		return
+	}
+	finishClosed(false)
 }
 
 func (wh *realWindowHost) isOccluded() bool {
@@ -416,7 +456,7 @@ func (wh *realWindowHost) onNeedsFrame() {
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
 	}
-	if wh.inFrameOrWorkTx {
+	if wh.txDepth > 0 {
 		wh.needsDeferredWake = true
 		return
 	}
@@ -432,11 +472,14 @@ func (wh *realWindowHost) requestNativeFrame() {
 }
 
 func (wh *realWindowHost) beginTx() {
-	wh.inFrameOrWorkTx = true
+	wh.txDepth++
 }
 
 func (wh *realWindowHost) endTx() {
-	wh.inFrameOrWorkTx = false
+	wh.txDepth--
+	if wh.txDepth > 0 {
+		return
+	}
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		wh.needsDeferredWake = false
 		return
@@ -562,7 +605,7 @@ func (wh *realWindowHost) shouldAbortFrame() bool {
 }
 
 func (wh *realWindowHost) finishFrameTx() {
-	wh.inFrameOrWorkTx = false
+	wh.txDepth--
 	if wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
 		return
@@ -575,6 +618,10 @@ func (wh *realWindowHost) finishFrameTx() {
 		p.hasUnsettledFrameWork() ||
 		p.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork()
+	if wh.txDepth > 0 {
+		wh.needsDeferredWake = needMore
+		return
+	}
 	wh.needsDeferredWake = false
 	if needMore {
 		wh.requestNativeFrame()

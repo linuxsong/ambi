@@ -562,7 +562,6 @@ func (b *uiaBridge) collectUIAWebHosts() []uiaWebHostSnapshot {
 		}
 		out = append(out, uiaWebHostSnapshot{
 			id:         h.spec.ID,
-			container:  h.container,
 			boundsPx:   h.placement.container,
 			holePx:     h.placement.hole,
 			holeRadius: h.placement.radius,

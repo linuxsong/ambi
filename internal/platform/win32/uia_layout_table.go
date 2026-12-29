@@ -266,7 +266,6 @@ func uiaPlanWindowWaitForInputIdle(ms int32, inFrame bool) (idle bool, hr uint32
 // WebView2 container HWND in window client physical pixels.
 type uiaWebHostSnapshot struct {
 	id         string
-	container  uintptr
 	boundsPx   rect
 	holePx     rect
 	holeRadius int32

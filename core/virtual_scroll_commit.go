@@ -124,12 +124,25 @@ func (p *framePipeline) runVirtualScrollStage2Container(
 		} else {
 			rowNode, activeSub = p.reconcileVirtualRowInTx(localSt, vsNode, &reconcileCx, parentPath, item, tx)
 		}
+		var readOff bool
+		var builtOff Point
+		if item.action == vBuildRebuild || item.action == vBuildNew {
+			readOff = item.readScrollOffset
+			if readOff {
+				builtOff = plan.proj.projOffset
+			}
+		} else if prevEntry != nil {
+			readOff = prevEntry.readScrollOffset
+			builtOff = prevEntry.builtScrollOffset
+		}
 		tx.nextRows = append(tx.nextRows, virtualRowEntry{
-			index:   item.index,
-			rowKind: item.rowKind,
-			rowKey:  item.rowKey,
-			nodeID:  rowNode.id,
-			rowSub:  activeSub,
+			index:             item.index,
+			rowKind:           item.rowKind,
+			readScrollOffset:  readOff,
+			rowKey:            item.rowKey,
+			nodeID:            rowNode.id,
+			rowSub:            activeSub,
+			builtScrollOffset: builtOff,
 		})
 		dstEntry := &tx.nextRows[len(tx.nextRows)-1]
 		p.runStyleLayoutPlaceRowWithRecoveryInTx(st, s, vsNode, vc, &plan.proj, item, rowNode, prevEntry, dstEntry, styleCtx, inhMask, tx)
@@ -655,14 +668,18 @@ func writeVirtualRowLayoutBox(
 }
 
 func firstVisualRowNode(n *RenderNode) *RenderNode {
-	cur := n
-	for cur != nil && cur.isTransparentHost() {
-		if len(cur.children) == 0 {
-			return nil
-		}
-		cur = cur.children[0]
+	if n.skipMainLayer() {
+		return nil
 	}
-	return cur
+	if !n.isTransparentHost() {
+		return n
+	}
+	for _, ch := range n.children {
+		if vis := firstVisualRowNode(ch); vis != nil {
+			return vis
+		}
+	}
+	return nil
 }
 
 func virtualScrollInheritedCtx(vc *virtualScrollCold, t *treeStore) inheritedStyleCtx {
@@ -1263,6 +1280,7 @@ func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
 	for _, r := range oldRoots {
 		col.scanSubtree(r, vsNode, s)
 	}
+	hostOv := enclosingOverlay(vsNode)
 	failingPrivate := overlaySubtreeHasPrivate(vsNode) || subtreeListHasPrivate(oldRoots)
 	var meta purgedFaultMeta
 	collectPurgedFaultMeta(oldRoots, vsNode.id, nil, &meta)
@@ -1275,9 +1293,7 @@ func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
 		for _, r := range localSt.detachedRoots {
 			col.scanSubtree(r, vsNode, s)
 		}
-		failingPrivate = failingPrivate ||
-			claimedNodesHavePrivate(localSt.claimedOrder, vsNode) ||
-			subtreeListHasPrivate(localSt.detachedRoots)
+		failingPrivate = failingPrivate || localStHasPrivateInLayer(hostOv, vsNode, localSt)
 		collectPurgedFaultMeta(localSt.claimedOrder, vsNode.id, nil, &meta)
 		collectPurgedFaultMeta(localSt.detachedRoots, vsNode.id, localSt.activeNodes, &meta)
 		mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
@@ -1295,7 +1311,7 @@ func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
 	}
 	return faultModalCaptureCtx{
 		scratch:         s,
-		failingOverlay:  enclosingOverlay(vsNode),
+		failingOverlay:  hostOv,
 		failingPrivate:  failingPrivate,
 		preCaptured:     col.items,
 		purgedRefs:      meta.refs,
@@ -1305,22 +1321,29 @@ func (p *framePipeline) captureVirtualScrollEscapeFaultCtx(
 	}
 }
 
-func localStHasPrivateUnderOverlay(ovNode *RenderNode, localSt *phase1State) bool {
-	if ovNode == nil || localSt == nil {
+func localStHasPrivateInLayer(layerOv, exclude *RenderNode, localSt *phase1State) bool {
+	if localSt == nil {
 		return false
 	}
 	for _, u := range localSt.claimedOrder {
-		if u != nil && u != ovNode && u.flags&flagDead == 0 && !u.isOverlayHost() &&
-			u.flags&(flagOwnPrivate|flagPrivate) != 0 && enclosingOverlay(u) == ovNode {
+		if u != nil && u != exclude && u.flags&flagDead == 0 && !u.isOverlayHost() &&
+			u.flags&(flagOwnPrivate|flagPrivate) != 0 && enclosingOverlay(u) == layerOv {
 			return true
 		}
 	}
 	for _, r := range localSt.detachedRoots {
-		if r != nil && r != ovNode && enclosingOverlay(r) == ovNode && subtreeListHasPrivate([]*RenderNode{r}) {
+		if r != nil && r != exclude && enclosingOverlay(r) == layerOv && subtreeListHasPrivate([]*RenderNode{r}) {
 			return true
 		}
 	}
 	return false
+}
+
+func localStHasPrivateUnderOverlay(ovNode *RenderNode, localSt *phase1State) bool {
+	if ovNode == nil {
+		return false
+	}
+	return localStHasPrivateInLayer(ovNode, ovNode, localSt)
 }
 
 func (p *framePipeline) rollbackVirtualScrollStage2Container(

@@ -342,6 +342,17 @@ func (w *Window) ScaleSource() ReadSource[float32] {
 	return windowScaleSource{win: w, owner: w.app, state: &env.scale}
 }
 
+func (cx *Cx) verifyShadowWindowEnv() *windowEnvValues {
+	if cx.readTarget == nil || !cx.readTarget.verifyShadow || cx.tree == nil || cx.tree.verifySourceTree == nil {
+		return nil
+	}
+	win := cx.tree.verifySourceTree.win
+	if win == nil {
+		return nil
+	}
+	return win.env
+}
+
 // WindowScale returns the current window's display scale factor and subscribes
 // cx when live. Returns 1 when cx is nil, windowless, or the window is closed.
 func (cx *Cx) WindowScale() float32 {
@@ -359,6 +370,9 @@ func (cx *Cx) WindowScale() float32 {
 		return 1
 	}
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		if env := cx.verifyShadowWindowEnv(); env != nil {
+			cx.recordRead(&env.scale.src)
+		}
 		return normalizeScale(cx.tree.verifyScale)
 	}
 	if cx.win == nil {
@@ -472,11 +486,11 @@ func (cx *Cx) readWindowEdgeInset(
 	}
 	// 3. Oracle read-only snapshot.
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
-		if cx.readTarget != nil && cx.readTarget.verifyShadow && cx.tree.verifySourceTree != nil && cx.tree.verifySourceTree.win != nil && cx.tree.verifySourceTree.win.env != nil {
+		if env := cx.verifyShadowWindowEnv(); env != nil {
 			if envKeyID != 0 {
 				cx.recordDefaultEnvDep(envKeyID)
 			}
-			cx.recordRead(&pickState(cx.tree.verifySourceTree.win.env).src)
+			cx.recordRead(&pickState(env).src)
 		}
 		return pickVerify(cx.tree.verifyInsets)
 	}

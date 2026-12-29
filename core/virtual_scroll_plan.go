@@ -55,6 +55,7 @@ type virtualRowPlanItem struct {
 	rowX                   float32
 	rowY                   float32
 	stillMoving            bool
+	readScrollOffset       bool
 }
 
 type virtualContainerPlan struct {
@@ -128,7 +129,7 @@ func computeVirtualAxisGeom(
 		vpMain:     vpMain,
 		originMain: originMain,
 		totalMain:  totalMain,
-		maxLogical: float64(maxMain32),
+		maxLogical: maxLogical64,
 		maxMain32:  maxMain32,
 	}
 }
@@ -364,22 +365,17 @@ func scrollMetricsEqual(n *RenderNode, sc *scrollCold, proj *virtualProjectedMet
 		n.contentSize == proj.contentSize
 }
 
-func (p *framePipeline) resolvePinnedFocusIndex(
-	vsNode *RenderNode,
-	vc *virtualScrollCold,
-	proj *virtualProjectedMetrics,
-	winRes *virtualWindowResult,
-) int {
+func (p *framePipeline) findFocusedMountedRow(vsNode *RenderNode, vc *virtualScrollCold) (virtualRowEntry, bool) {
 	if !vc.pinFocused || len(vc.mountedRows) == 0 {
-		return -1
+		return virtualRowEntry{}, false
 	}
 	focID := p.currentFocusedNodeID()
 	if !focID.Valid() {
-		return -1
+		return virtualRowEntry{}, false
 	}
 	focNode := p.tree.arena.resolve(focID)
 	if focNode == nil || focNode.flags&flagDead != 0 {
-		return -1
+		return virtualRowEntry{}, false
 	}
 	var rowNode *RenderNode
 	for cur := focNode; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
@@ -389,20 +385,24 @@ func (p *framePipeline) resolvePinnedFocusIndex(
 		}
 	}
 	if rowNode == nil {
-		return -1
+		return virtualRowEntry{}, false
 	}
-	pos := -1
 	for i := range vc.mountedRows {
 		if vc.mountedRows[i].nodeID == rowNode.id {
-			pos = i
-			break
+			return vc.mountedRows[i], true
 		}
 	}
-	if pos < 0 {
-		return -1
-	}
-	entry := vc.mountedRows[pos]
-	if entry.index < 0 || entry.index >= vc.itemCount {
+	return virtualRowEntry{}, false
+}
+
+func (p *framePipeline) resolvePinnedFocusIndex(
+	vsNode *RenderNode,
+	vc *virtualScrollCold,
+	proj *virtualProjectedMetrics,
+	winRes *virtualWindowResult,
+) int {
+	entry, ok := p.findFocusedMountedRow(vsNode, vc)
+	if !ok || entry.index < 0 || entry.index >= vc.itemCount {
 		return -1
 	}
 	ext := canonicalExtent(vc, proj.extentsPtr, entry.index)
@@ -422,6 +422,9 @@ func (p *framePipeline) resolvePinnedFocusIndex(
 func isPinnedFocusIdentityValid(vc *virtualScrollCold, entry virtualRowEntry) bool {
 	if vc.itemKey == nil {
 		return entry.rowKind == vRowInt
+	}
+	if entry.rowKind == vRowTempIdx {
+		return true
 	}
 	if entry.rowKind != vRowKey {
 		return false
@@ -515,6 +518,9 @@ func (p *framePipeline) tryShortCircuitMountedWindow(
 		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
 			return false
 		}
+		if entry.readScrollOffset && entry.builtScrollOffset != proj.projOffset {
+			return false
+		}
 		if entry.rowSub == nil || entry.rowSub.state != computedClean {
 			return false
 		}
@@ -586,14 +592,22 @@ func (p *framePipeline) populateVirtualContainerPlanItems(
 	matchedOld := make([]bool, len(vc.mountedRows))
 	forceRebuildAll := vc.specDirty || !vc.hasPlacedWindow || vc.placed.viewport != proj.placed.viewport || vc.placed.scale != proj.placed.scale
 
-	p.assignRowKeysAndMatchOld(vc, proj, indices, sameIndices, items, matchedOld)
+	focusedTempIdx := -1
+	if entry, ok := p.findFocusedMountedRow(plan.node, vc); ok && entry.rowKind == vRowTempIdx {
+		focusedTempIdx = entry.index
+	}
+	p.assignRowKeysAndMatchOld(vc, proj, indices, sameIndices, focusedTempIdx, items, matchedOld)
 
 	for i := range items {
 		item := &items[i]
 		item.extent = canonicalExtent(vc, proj.extentsPtr, item.index)
 		item.pos = itemOffset64(vc, proj.extentsPtr, item.index)
 		computeVirtualRowBox(proj, item)
-		p.classifyVirtualRowAction(item, forceRebuildAll)
+		var prevEntry *virtualRowEntry
+		if item.oldPos >= 0 && item.oldPos < len(vc.mountedRows) {
+			prevEntry = &vc.mountedRows[item.oldPos]
+		}
+		p.classifyVirtualRowAction(item, prevEntry, proj.projOffset, forceRebuildAll)
 	}
 	plan.items = items
 	for oldPos, entry := range vc.mountedRows {
@@ -629,6 +643,7 @@ func (p *framePipeline) assignRowKeysAndMatchOld(
 	proj *virtualProjectedMetrics,
 	indices []int,
 	sameIndices bool,
+	focusedTempIdx int,
 	items []virtualRowPlanItem,
 	matchedOld []bool,
 ) {
@@ -660,7 +675,7 @@ func (p *framePipeline) assignRowKeysAndMatchOld(
 		clear(matchedOld)
 		clear(sc.scratchKeyIdx)
 	}
-	p.assignRowKeysFull(sc, vc, proj, indices, items, matchedOld)
+	p.assignRowKeysFull(sc, vc, proj, indices, focusedTempIdx, items, matchedOld)
 }
 
 func (p *framePipeline) assignRowIntKeys(
@@ -756,11 +771,31 @@ func (p *framePipeline) assignRowKeysSteadyWindow(
 	return true
 }
 
+func (p *framePipeline) matchExistingTempIdxRow(
+	vc *virtualScrollCold,
+	idx int,
+	matchedOld []bool,
+) (virtualRowPlanItem, bool) {
+	oldPos := vc.findMountedRowByIndex(idx)
+	if oldPos < 0 || matchedOld[oldPos] || vc.mountedRows[oldPos].rowKind != vRowTempIdx {
+		return virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}, false
+	}
+	matchedOld[oldPos] = true
+	return virtualRowPlanItem{
+		index:   idx,
+		rowKind: vRowTempIdx,
+		oldPos:  oldPos,
+		oldNode: p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID),
+		oldSub:  vc.mountedRows[oldPos].rowSub,
+	}, true
+}
+
 func (p *framePipeline) assignRowKeysFull(
 	sc *postLayoutScratch,
 	vc *virtualScrollCold,
 	proj *virtualProjectedMetrics,
 	indices []int,
+	focusedTempIdx int,
 	items []virtualRowPlanItem,
 	matchedOld []bool,
 ) {
@@ -768,25 +803,22 @@ func (p *framePipeline) assignRowKeysFull(
 		key := vc.itemKey(idx)
 		if _, dup := sc.scratchKeyIdx[key]; dup {
 			proj.nextDiagSig.duplicateItemKey = true
-			item := virtualRowPlanItem{index: idx, rowKind: vRowTempIdx, oldPos: -1}
-			if oldPos := vc.findMountedRowByIndex(idx); oldPos >= 0 && !matchedOld[oldPos] && vc.mountedRows[oldPos].rowKind == vRowTempIdx {
-				item.oldPos = oldPos
-				item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
-				item.oldSub = vc.mountedRows[oldPos].rowSub
-				matchedOld[oldPos] = true
-			}
-			items[i] = item
+			items[i], _ = p.matchExistingTempIdxRow(vc, idx, matchedOld)
 			continue
 		}
 		sc.scratchKeyIdx[key] = i
-		item := virtualRowPlanItem{index: idx, rowKind: vRowKey, rowKey: key, oldPos: -1}
-		if len(vc.mountedRows) > 0 {
-			if oldPos, ok := sc.oldKeyPos[key]; ok && !matchedOld[oldPos] {
-				item.oldPos = oldPos
-				item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
-				item.oldSub = vc.mountedRows[oldPos].rowSub
-				matchedOld[oldPos] = true
+		if idx == focusedTempIdx {
+			if item, ok := p.matchExistingTempIdxRow(vc, idx, matchedOld); ok {
+				items[i] = item
+				continue
 			}
+		}
+		item := virtualRowPlanItem{index: idx, rowKind: vRowKey, rowKey: key, oldPos: -1}
+		if oldPos, ok := sc.oldKeyPos[key]; len(vc.mountedRows) > 0 && ok && !matchedOld[oldPos] {
+			item.oldPos = oldPos
+			item.oldNode = p.tree.arena.resolve(vc.mountedRows[oldPos].nodeID)
+			item.oldSub = vc.mountedRows[oldPos].rowSub
+			matchedOld[oldPos] = true
 		}
 		items[i] = item
 	}
@@ -812,6 +844,8 @@ func computeVirtualRowBox(proj *virtualProjectedMetrics, item *virtualRowPlanIte
 
 func (p *framePipeline) classifyVirtualRowAction(
 	item *virtualRowPlanItem,
+	prevEntry *virtualRowEntry,
+	projOffset Point,
 	forceRebuildAll bool,
 ) {
 	if item.oldPos < 0 || item.oldNode == nil || item.oldNode.flags&flagDead != 0 {
@@ -824,6 +858,10 @@ func (p *framePipeline) classifyVirtualRowAction(
 		return
 	}
 	if forceRebuildAll || item.oldSub == nil {
+		item.action = vBuildRebuild
+		return
+	}
+	if prevEntry != nil && prevEntry.readScrollOffset && prevEntry.builtScrollOffset != projOffset {
 		item.action = vBuildRebuild
 		return
 	}
@@ -898,7 +936,8 @@ func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualC
 			}
 			newSub := peekVirtualRowSub(t, vsNode.id, vc, &plan.poolPopped)
 			item.newSub = newSub
-			el := invokeVirtualBuildItem(t.app, baseCx, vc, &plan.proj, newSub, item.index)
+			item.readScrollOffset = false
+			el := invokeVirtualBuildItem(t.app, baseCx, vc, &plan.proj, newSub, item.index, &item.readScrollOffset)
 			resolved, hasContent, err := unwrapSingleSlot(el)
 			if err != nil {
 				panic(err)
@@ -942,6 +981,7 @@ func invokeVirtualBuildItem(
 	proj *virtualProjectedMetrics,
 	sub *nodeSubscriber,
 	index int,
+	readScrollOffset *bool,
 ) Element {
 	tok := &ctxLiveness{}
 	tok.live.Store(true)
@@ -951,14 +991,15 @@ func invokeVirtualBuildItem(
 	rowCx.readTarget = sub.beginRecord()
 	rowCx.liveness = tok
 	vcCtx := &VirtualScrollContext{
-		app:          app,
-		cx:           &rowCx,
-		vc:           vc,
-		extents:      proj.extentsPtr,
-		viewport:     proj.placed.viewport,
-		scale:        proj.placed.scale,
-		scrollOffset: proj.projOffset,
-		liveness:     tok,
+		app:              app,
+		cx:               &rowCx,
+		vc:               vc,
+		extents:          proj.extentsPtr,
+		viewport:         proj.placed.viewport,
+		scale:            proj.placed.scale,
+		scrollOffset:     proj.projOffset,
+		readScrollOffset: readScrollOffset,
+		liveness:         tok,
 	}
 	return vc.buildItem(vcCtx, index)
 }

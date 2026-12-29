@@ -232,14 +232,15 @@ func checkTransientCtxAppSafe(app *App, op string) {
 // isolation, and App disposal state first. On the owning App's UI thread after
 // BuildItem returns, all methods become zero-value no-ops without panicking.
 type VirtualScrollContext struct {
-	app          *App
-	cx           *Cx
-	vc           *virtualScrollCold
-	extents      *blockedExtentIndex
-	viewport     Size
-	scale        float32
-	scrollOffset Point
-	liveness     *ctxLiveness
+	app              *App
+	cx               *Cx
+	vc               *virtualScrollCold
+	extents          *blockedExtentIndex
+	viewport         Size
+	scale            float32
+	scrollOffset     Point
+	readScrollOffset *bool
+	liveness         *ctxLiveness
 }
 
 func (vc *VirtualScrollContext) live() bool {
@@ -282,6 +283,9 @@ func (vc *VirtualScrollContext) Scale() float32 {
 func (vc *VirtualScrollContext) ScrollOffset() Point {
 	if !vc.guardLive("VirtualScrollContext.ScrollOffset") {
 		return Point{}
+	}
+	if vc.readScrollOffset != nil {
+		*vc.readScrollOffset = true
 	}
 	return vc.scrollOffset
 }
@@ -366,16 +370,18 @@ type virtualDiagSig struct {
 }
 
 type virtualRowEntry struct {
-	index        int
-	rowKind      uint8
-	hasLayoutBox bool
-	rowKey       string
-	nodeID       NodeID
-	rowSub       *nodeSubscriber
-	lastLayoutW  float32
-	lastLayoutH  float32
-	lastPlacedX  float32
-	lastPlacedY  float32
+	index             int
+	rowKind           uint8
+	hasLayoutBox      bool
+	readScrollOffset  bool
+	rowKey            string
+	nodeID            NodeID
+	rowSub            *nodeSubscriber
+	lastLayoutW       float32
+	lastLayoutH       float32
+	lastPlacedX       float32
+	lastPlacedY       float32
+	builtScrollOffset Point
 }
 
 type pendingPostLayoutDiag struct {

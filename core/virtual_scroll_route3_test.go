@@ -3,11 +3,13 @@ package core
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
 )
 
 func TestVirtualScrollRoute3Bug1DirtyNestedFiveHandlesRelease(t *testing.T) {
@@ -3727,6 +3729,1212 @@ func TestVirtualScrollR5FinalClosureP1AndP2(t *testing.T) {
 		hc.Frame()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("post-settle VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestVirtualScrollR6FinalClosure(t *testing.T) {
+	plain := NewStyle().Width(120).Height(80).Build()
+
+	// P1-1: Cx.WindowScale() must record verifyShadow read in verifyArena so Cold Oracle matches.
+	t.Run("P1_1_WindowScale_VerifyIncremental", func(t *testing.T) {
+		var observedScale float32
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  4,
+				ItemExtent: 20,
+				BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+					sc := vc.Cx().WindowScale()
+					if idx == 0 {
+						observedScale = sc
+					}
+					return Div().ID("r6-scale-row-" + strconv.Itoa(idx) + "-" + strconv.Itoa(int(sc)))
+				},
+			}).Style(vsBoxStyle(120, 60)),
+			Width:                140,
+			Height:               80,
+			Scale:                1,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		if observedScale != 1 {
+			t.Fatalf("initial WindowScale = %v, want 1", observedScale)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("initial VerifyIncremental failed: %v", err)
+		}
+
+		hc.Resize(140, 80, 2)
+		if observedScale != 2 {
+			t.Fatalf("resized WindowScale = %v, want 2", observedScale)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("resize-frame VerifyIncremental failed: %v", err)
+		}
+		if _, err := hc.Inspect("r6-scale-row-0-2"); err != nil {
+			t.Fatalf("expected row rebuilt for scale 2: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-resize VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P1-2: Topology A modal in faultDismissRetrying whose VS in-row ErrorBoundary refails
+	// during runPostLayoutPhaseForDomain must force-dismiss the modal instead of leaving it active.
+	t.Run("P1_2_TopologyA_Retrying_VS_InRow_Boundary_Refail", func(t *testing.T) {
+		var retryFn func()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Overlay(OverlaySpec{
+				Modal:           true,
+				Scrim:           true,
+				DismissOnEscape: true,
+				OnDismiss: func(*Cx) {
+					if retryFn != nil {
+						retryFn()
+					}
+				},
+				Content: func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  3,
+						ItemExtent: 20,
+						BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+							if idx == 0 {
+								return ErrorBoundary(
+									func(*Cx) Element { panic("r6-vs-inrow-persistent-boom") },
+									func(_ error, retry func()) Element {
+										if retryFn == nil {
+											retryFn = retry
+										}
+										return Div().ID("r6-vs-inrow-fb")
+									},
+								)
+							}
+							return Div().ID("r6-vs-ok-" + strconv.Itoa(idx))
+						},
+					}).Style(vsBoxStyle(120, 60))
+				},
+			}),
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		if !hc.ModalActive() {
+			t.Fatal("expected initial Topology A fault modal active")
+		}
+		ovNode := findOverlayHost(hc.liveTree().rootNode())
+		if ovNode == nil || ovNode.overlayCold() == nil || !ovNode.overlayCold().faultActive {
+			t.Fatalf("expected active fault overlay, got %v", ovNode)
+		}
+		if retryFn == nil {
+			t.Fatal("expected in-row ErrorBoundary retry callback captured")
+		}
+
+		// Pressing Escape calls OnDismiss -> retryFn() -> faultDismissRetrying.
+		// On next frame VS row 0 refails inside runPostLayoutPhaseForDomain -> must force-dismiss.
+		hc.win.sendKey(KeyEvent{Key: KeyEscape})
+		hc.Frame()
+		if hc.ModalActive() || ovNode.overlayCold().faultDismiss != faultDismissForced {
+			t.Fatalf("expected Topology A modal force-dismissed after VS in-row refail: active=%v phase=%d",
+				hc.ModalActive(), ovNode.overlayCold().faultDismiss)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("force-dismiss VerifyIncremental failed: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("post-dismiss VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P1-3: Overlay failure entries (Style / Layout / Paint / CleanDescendant) and
+	// recoverBoundaryTxCascade must preserve .Private() from both bn.children and panicking fallback.
+	t.Run("P1_3_OverlayFault_PrivatePreserved_Style_Layout_Paint_CleanScan", func(t *testing.T) {
+		// (a) Style cascade: M1 -> BN_mid(fallback creates .Private() then panics) -> BN_outer.
+		crashStyle := NewState(false)
+		hcStyle := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return Div().Style(plain).Paint(PaintBindings{
+										Background: NewComputed(func(rc ReadContext) Color {
+											if crashStyle.Get(rc) {
+												panic("r6-style-mid-boom")
+											}
+											return ColorSurface
+										}),
+									})
+								},
+								func(error, func()) Element {
+									return Column(
+										Div().Private().Style(plain),
+										Func(func(*Cx) Element { panic("r6-style-mid-fb-boom") }),
+									)
+								},
+							)
+						},
+					})
+				},
+				func(error, func()) Element { return Div().ID("r6-style-outer-fb") },
+			).ID("r6-style-outer-eb"),
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcStyle.Close()
+		hcStyle.Run(func(any) { crashStyle.Set(true) })
+		outerStyleID, err := hcStyle.liveTree().lookupByID("r6-style-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r6-style-outer-eb: %v", err)
+		}
+		if fm := hcStyle.liveTree().arena.resolve(outerStyleID).boundaryCold().faultModal; fm == nil || !fm.private {
+			t.Fatalf("style cascade must preserve .Private() from panicking fallback, got %+v", fm)
+		}
+		if err := hcStyle.VerifyIncremental(); err != nil {
+			t.Fatalf("style cascade VerifyIncremental failed: %v", err)
+		}
+
+		// (b) Layout panic inside .Private() modal overlay (layoutAndPlaceOverlay).
+		crashLayout := NewState(false)
+		hcLayout := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(cx *Cx) Element {
+							txt := "measure-target"
+							if crashLayout.Get(cx) {
+								txt = "measure-boom"
+							}
+							return Column(
+								Div().Private().Style(vsBoxStyle(40, 20)),
+								Text(txt).ID("r6-layout-ov-leaf"),
+							)
+						},
+					})
+				},
+				func(error, func()) Element { return Div().ID("r6-layout-outer-fb") },
+			).ID("r6-layout-outer-eb"),
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hcLayout.Close()
+		hcLayout.liveTree().leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+			if crashLayout.Peek() {
+				if n := hcLayout.liveTree().arena.resolve(id); n != nil && n.cold != nil && n.cold.explicitID == "r6-layout-ov-leaf" {
+					panic("r6-layout-ov-boom")
+				}
+			}
+			return layout.Size[float32]{}, false
+		}
+		hcLayout.Run(func(any) {
+			crashLayout.Set(true)
+		})
+		outerLayoutID, err := hcLayout.liveTree().lookupByID("r6-layout-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r6-layout-outer-eb: %v", err)
+		}
+		if fm := hcLayout.liveTree().arena.resolve(outerLayoutID).boundaryCold().faultModal; fm == nil || !fm.private {
+			t.Fatalf("layout panic in modal must preserve .Private(), got %+v", fm)
+		}
+
+		// (c) Paint cascade: M1 -> BN_mid(Paint panics -> fallback builds .Private() whose PaintBindings panics
+		// during runFallbackStyleScoped -> runFallbackInPaintTxCascade defer marks failingPrivate ->
+		// bubbles to paintOverlayLayerTx -> BN_outer).
+		crashPaint := NewState(false)
+		hcPaint := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return Canvas(func(*Painter) {
+										if crashPaint.Peek() {
+											panic("r6-paint-mid-boom")
+										}
+									}).Style(vsBoxStyle(40, 20))
+								},
+								func(error, func()) Element {
+									return Column(
+										Div().Private().Style(vsBoxStyle(20, 10)),
+										Div().Style(vsBoxStyle(20, 10)).Paint(PaintBindings{
+											Background: NewComputed(func(ReadContext) Color {
+												panic("r6-paint-mid-fb-style-boom")
+											}),
+										}),
+									)
+								},
+							)
+						},
+					})
+				},
+				func(error, func()) Element { return Div().ID("r6-paint-outer-fb") },
+			).ID("r6-paint-outer-eb"),
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hcPaint.Close()
+		hcPaint.Run(func(any) {
+			crashPaint.Set(true)
+			ov := findOverlayHost(hcPaint.liveTree().rootNode())
+			ov.overlayCold().ovDirty |= ovDirtyPaint
+			hcPaint.liveTree().markOverlaySubDirty(ov)
+			hcPaint.win.pipeline.render.visualStale = true
+		})
+		outerPaintID, err := hcPaint.liveTree().lookupByID("r6-paint-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r6-paint-outer-eb: %v", err)
+		}
+		if fm := hcPaint.liveTree().arena.resolve(outerPaintID).boundaryCold().faultModal; fm == nil || !fm.private {
+			t.Fatalf("paint cascade must preserve .Private() from fallback defer, got %+v", fm)
+		}
+
+		// (d) verifyCleanOverlayDescendants: clean modal M1 has .Private() + Ref rDup;
+		// main tree steals rDup on Frame 2 -> verifyCleanOverlayDescendants fails -> BN_outer captures Private.
+		rDup := NewRef()
+		stealDup := NewState(false)
+		hcClean := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Func(func(cx *Cx) Element {
+					if stealDup.Get(cx) {
+						return Div().Ref(rDup).ID("r6-clean-steal")
+					}
+					return Div().ID("r6-clean-idle")
+				}),
+				ErrorBoundary(
+					func(*Cx) Element {
+						return Overlay(OverlaySpec{
+							Modal: true,
+							Content: func(*Cx) Element {
+								return Div().Private().Ref(rDup).Style(vsBoxStyle(40, 20))
+							},
+						})
+					},
+					func(error, func()) Element { return Div().ID("r6-clean-outer-fb") },
+				).ID("r6-clean-outer-eb"),
+			),
+			Width:                200,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcClean.Close()
+		hcClean.Run(func(any) { stealDup.Set(true) })
+		outerCleanID, err := hcClean.liveTree().lookupByID("r6-clean-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r6-clean-outer-eb: %v", err)
+		}
+		if fm := hcClean.liveTree().arena.resolve(outerCleanID).boundaryCold().faultModal; fm == nil || !fm.private {
+			t.Fatalf("verifyCleanOverlayDescendants must preserve .Private(), got %+v", fm)
+		}
+		if err := hcClean.VerifyIncremental(); err != nil {
+			t.Fatalf("verifyCleanOverlayDescendants VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P1-4: Main-tree non-modal mid boundary (recordedPurged == false) must preserve purgedFaultMeta
+	// across Style, Layout, and Paint cascades so outer modal-owning boundary suppresses TriggerRef.
+	t.Run("P1_4_MainTree_NonModal_MidBoundary_PurgedFaultMeta_Preserved", func(t *testing.T) {
+		for _, mode := range []string{"style", "layout", "paint"} {
+			t.Run(mode, func(t *testing.T) {
+				rOrig := NewRef()
+				rFb := NewRef()
+				crash := NewState(false)
+				m2Pt := Point{X: 16, Y: 16}
+				m3Pt := Point{X: 120, Y: 16}
+				useVerify := mode == "style"
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Root: Column(
+						ErrorBoundary(
+							func(*Cx) Element {
+								return Column(
+									Overlay(OverlaySpec{
+										Modal: true,
+										Scrim: true,
+										Content: func(*Cx) Element {
+											return Div().Style(vsBoxStyle(60, 30)).ID("r6-p14-m1-" + mode)
+										},
+									}),
+									// Main-tree mid boundary with NO modal inside (recordedPurged == false).
+									ErrorBoundary(
+										func(cx *Cx) Element {
+											switch mode {
+											case "style":
+												return Div().Ref(rOrig).Style(vsBoxStyle(40, 20)).Paint(PaintBindings{
+													Background: NewComputed(func(rc ReadContext) Color {
+														if crash.Get(rc) {
+															panic("r6-p14-style-boom")
+														}
+														return ColorSurface
+													}),
+												})
+											case "layout":
+												txt := "p14-layout-leaf"
+												if crash.Get(cx) {
+													txt = "p14-layout-leaf-boom"
+												}
+												return Column(
+													Div().Ref(rOrig).Style(vsBoxStyle(20, 10)),
+													Text(txt).ID("r6-p14-layout-leaf"),
+												).ID("r6-p14-layout-mid")
+											default:
+												return Column(
+													Div().Ref(rOrig).Style(vsBoxStyle(20, 10)),
+													Canvas(func(*Painter) {
+														if crash.Peek() {
+															panic("r6-p14-paint-boom")
+														}
+													}).Style(vsBoxStyle(20, 10)),
+												).ID("r6-p14-paint-mid")
+											}
+										},
+										func(error, func()) Element {
+											if mode == "paint" {
+												// Succeeds in recoverBoundaryTxCascade, then panics in runFallbackStyleScoped
+												// so runFallbackInPaintTxCascade defer captures rFb into capCtx.
+												return Column(
+													Div().Ref(rFb).Style(vsBoxStyle(20, 10)),
+													Div().Style(vsBoxStyle(20, 10)).Paint(PaintBindings{
+														Background: NewComputed(func(ReadContext) Color {
+															panic("r6-p14-paint-fb-style-boom")
+														}),
+													}),
+												)
+											}
+											return Column(
+												Div().Ref(rFb).Style(vsBoxStyle(20, 10)),
+												Func(func(*Cx) Element { panic("r6-p14-mid-fb-boom") }),
+											)
+										},
+									),
+								)
+							},
+							func(error, func()) Element { return Div().ID("r6-p14-outer-fb-" + mode) },
+						),
+						Overlay(OverlaySpec{
+							Modal:      true,
+							TriggerRef: rOrig,
+							Position:   &m2Pt,
+							Content:    func(*Cx) Element { return Div().Style(vsBoxStyle(40, 20)).ID("r6-p14-m2-" + mode) },
+						}),
+						Overlay(OverlaySpec{
+							Modal:      true,
+							TriggerRef: rFb,
+							Position:   &m3Pt,
+							Content:    func(*Cx) Element { return Div().Style(vsBoxStyle(40, 20)).ID("r6-p14-m3-" + mode) },
+						}),
+					),
+					Width:                300,
+					Height:               200,
+					VerifyIncremental:    useVerify,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+				if mode == "layout" {
+					hc.liveTree().leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+						if crash.Peek() {
+							n := hc.liveTree().arena.resolve(id)
+							if n != nil && n.cold != nil && n.cold.explicitID == "r6-p14-layout-leaf" {
+								panic("r6-p14-layout-boom")
+							}
+						}
+						return layout.Size[float32]{}, false
+					}
+				}
+
+				hc.Run(func(any) {
+					crash.Set(true)
+					switch mode {
+					case "layout":
+						id, _ := hc.liveTree().lookupByID("r6-p14-layout-leaf")
+						hc.liveTree().markDirty(hc.liveTree().arena.resolve(id), dirtyLayout)
+					case "paint":
+						id, _ := hc.liveTree().lookupByID("r6-p14-paint-mid")
+						hc.liveTree().markDirty(hc.liveTree().arena.resolve(id), dirtyPaint)
+						hc.win.pipeline.render.visualStale = true
+					}
+				})
+
+				tr := hc.liveTree()
+				top := activeModalNode(tr)
+				if top == nil || !top.overlayCold().faultBoundaryID.Valid() {
+					t.Fatalf("mode=%s: expected outer synthetic fault modal active, got %v", mode, top)
+				}
+				for _, idName := range []string{"r6-p14-m2-" + mode, "r6-p14-m3-" + mode} {
+					info, err := hc.Inspect(idName)
+					if err != nil {
+						t.Fatalf("mode=%s inspect %s: %v", mode, idName, err)
+					}
+					host := enclosingOverlay(tr.arena.resolve(NodeID(info.NodeID)))
+					if host.overlayCold().isIndependentModal() || host.overlayCold().ownerModalID != top.id {
+						t.Fatalf("mode=%s: %s must be suppressed by outer fault modal %d, got indep=%v owner=%d",
+							mode, idName, top.id, host.overlayCold().isIndependentModal(), host.overlayCold().ownerModalID)
+					}
+				}
+				if useVerify {
+					if err := hc.VerifyIncremental(); err != nil {
+						t.Fatalf("mode=%s VerifyIncremental failed: %v", mode, err)
+					}
+				}
+			})
+		}
+	})
+
+	// P1-5: Opt-in VirtualScrollContext.ScrollOffset() row tracking (main + overlay fast path + Oracle).
+	t.Run("P1_5_ScrollOffset_OptIn_Rebuild_MainAndOverlay", func(t *testing.T) {
+		ctrl := NewScrollController()
+		readRow0 := NewState(true)
+		var builds [4]int
+		var lastRow0OffY float32
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				ItemCount:  20,
+				ItemExtent: 30,
+				Overscan:   0,
+				BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+					if idx < len(builds) && !vc.Cx().tree.arena.isVerifyArena {
+						builds[idx]++
+					}
+					if idx == 0 && readRow0.Get(vc) {
+						off := vc.ScrollOffset()
+						lastRow0OffY = off.Y
+						return Div().ID("r6-off-row0-" + strconv.Itoa(int(off.Y)))
+					}
+					return Div().ID("r6-off-row-" + strconv.Itoa(idx))
+				},
+			}).Style(vsBoxStyle(120, 90)),
+			Width:                140,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		if lastRow0OffY != 0 {
+			t.Fatalf("initial row0 offset = %v, want 0", lastRow0OffY)
+		}
+		// Move to Y=5 first so mountedRows = [0, 1, 2, 3] is established; then scroll 5 -> 10
+		// keeping the exact same 4-row window so tryShortCircuitMountedWindow hits the readScrollOffset guard!
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 5}, ScrollOptions{}) })
+		if lastRow0OffY != 5 {
+			t.Fatalf("after scroll 5, row0 offset = %v, want 5", lastRow0OffY)
+		}
+		b0Before, b1Before := builds[0], builds[1]
+
+		// Sub-row scroll within identical 4-row window [0..3]: ONLY row 0 (opt-in) rebuilds; row 1 has 0 rebuilds.
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 10}, ScrollOptions{}) })
+		if lastRow0OffY != 10 {
+			t.Fatalf("after scroll 10, row0 offset = %v, want 10", lastRow0OffY)
+		}
+		if builds[0] <= b0Before {
+			t.Fatalf("row0 must rebuild when ScrollOffset changed: before=%d after=%d", b0Before, builds[0])
+		}
+		if builds[1] != b1Before {
+			t.Fatalf("row1 (not reading ScrollOffset) must NOT rebuild: before=%d after=%d", b1Before, builds[1])
+		}
+		if _, err := hc.Inspect("r6-off-row0-10"); err != nil {
+			t.Fatalf("expected updated row0 ID: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after opt-in rebuild failed: %v", err)
+		}
+
+		// Opt out row 0, then scroll again by 5px: neither row 0 nor row 1 rebuilds.
+		hc.Run(func(any) { readRow0.Set(false) })
+		b0OptOut, b1OptOut := builds[0], builds[1]
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 15}, ScrollOptions{}) })
+		if builds[0] != b0OptOut || builds[1] != b1OptOut {
+			t.Fatalf("after opting out ScrollOffset, neither row should rebuild: row0 %d->%d row1 %d->%d",
+				b0OptOut, builds[0], b1OptOut, builds[1])
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after opt-out failed: %v", err)
+		}
+
+		// Overlay single-VS fast path must also reject short-circuit when entry.readScrollOffset && offset changed.
+		ovCtrl := NewScrollController()
+		var ovRow0Off float32
+		hcOv := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Overlay(OverlaySpec{
+				Modal: true,
+				Content: func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ovCtrl,
+						ItemCount:  20,
+						ItemExtent: 30,
+						Overscan:   0,
+						BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+							if idx == 0 {
+								off := vc.ScrollOffset()
+								ovRow0Off = off.Y
+								return Div().ID("r6-ov-off0-" + strconv.Itoa(int(off.Y)))
+							}
+							return Div().ID("r6-ov-off-" + strconv.Itoa(idx))
+						},
+					}).Style(vsBoxStyle(120, 90))
+				},
+			}),
+			Width:                160,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcOv.Close()
+		// First wheel establishes 4-row window [0..3]; second sub-row wheel keeps identical [0..3] window
+		// so canShortCircuitSingleOverlayVirtualScroll directly hits entry.readScrollOffset != sc.offset!
+		hcOv.SendWheel(corebridge.WheelInput{PositionX: 60, PositionY: 45, DeltaY: 5})
+		hcOv.Frame()
+		off1 := ovRow0Off
+		hcOv.SendWheel(corebridge.WheelInput{PositionX: 60, PositionY: 45, DeltaY: 5})
+		hcOv.Frame()
+		if ovRow0Off <= off1 {
+			t.Fatalf("overlay VS row0 must rebuild on sub-row wheel within same window: off1=%v off2=%v", off1, ovRow0Off)
+		}
+		if err := hcOv.VerifyIncremental(); err != nil {
+			t.Fatalf("overlay VS ScrollOffset VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P1-6: Round 0 must defer geometric scroll commands (IntoView / RevealFocus / ToNode + same-ctrl To)
+	// when a dirty ancestor VirtualScroll has not yet placed Frame-N rows.
+	t.Run("P1_6_Round0_Defer_DirtyAncestor_VS_Geometric_ScrollCmds", func(t *testing.T) {
+		spacerH := NewState(float32(0))
+		ctrl := NewScrollController()
+		row2Ref := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Func(func(cx *Cx) Element {
+					return Div().Style(vsBoxStyle(120, spacerH.Get(cx)))
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl,
+					ItemCount:  20,
+					ItemExtent: 30,
+					Overscan:   1,
+					BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+						d := Div().ID("r6-defer-row-" + strconv.Itoa(idx)).Focusable(true)
+						if idx == 2 {
+							d = d.Ref(row2Ref)
+						}
+						return d
+					},
+				}).Style(vsBoxStyle(120, 60)),
+			),
+			Width:                140,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Frame 2: shift VS host down by 80px (marks VS dirtyPostLayout) AND queue ScrollTo(300) +
+		// ScrollToNode(row2) on same ctrl + ScrollIntoView(row2) in the SAME frame.
+		// Round 0 must defer both ctrl commands (keeping supersede order) and ScrollIntoView until Round 1,
+		// after Step B places rows at their new Frame-2 Y coordinates!
+		hc.Run(func(any) {
+			cx := hc.liveTree().baseCx()
+			spacerH.Set(80)
+			ctrl.ScrollTo(cx, Point{Y: 300}, ScrollOptions{})
+			row2ID, _ := hc.liveTree().lookupByID("r6-defer-row-2")
+			ctrl.ScrollToNode(cx, row2ID, ScrollOptions{})
+			row2Ref.ScrollIntoView(cx, ScrollOptions{})
+		})
+		// Viewport is 60px tall, row 2 spans [60, 90] in VS content space -> minimal reveal offset is 30 (NOT 110!).
+		if got := ctrl.Offset().Y; got != 30 {
+			t.Fatalf("after same-frame host shift + ScrollToNode/IntoView, offset.Y = %v, want 30", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-6 VerifyIncremental failed: %v", err)
+		}
+
+		// Also exercise cmdDeferred forcing Round 1 even when Round 0 Step B hits short-circuit (stepProgressed==false),
+		// plus hasDeferredScrollAncestor (both true & false) and FlashScrollbars non-deferral.
+		outerWrapCtrl := NewScrollController()
+		sibRef := NewRef()
+		indepRef := NewRef()
+		vsRowRef := NewRef()
+		hcMix := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Div().Ref(indepRef).ID("r6-defer-indep").Style(vsBoxStyle(40, 10)),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: outerWrapCtrl,
+					Child: Column(
+						Div().Ref(sibRef).ID("r6-defer-sib").Style(vsBoxStyle(100, 20)),
+						VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  6,
+							ItemExtent: 20,
+							BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+								d := Div().ID("r6-mix-row-" + strconv.Itoa(idx))
+								if idx == 0 {
+									d = d.Ref(vsRowRef)
+								}
+								return d
+							},
+						}).Style(vsBoxStyle(100, 40)),
+					),
+				}).Style(vsBoxStyle(100, 50)),
+			),
+			Width:                120,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcMix.Close()
+		hcMix.Run(func(any) {
+			cx := hcMix.liveTree().baseCx()
+			vsNode := findFirstVirtualScrollNode(hcMix.liveTree().rootNode())
+			hcMix.liveTree().markDirty(vsNode, dirtyPostLayout)
+			// vsRowRef defers outerWrapCtrl -> sibRef hits hasDeferredScrollAncestor()==true,
+			// indepRef hits hasDeferredScrollAncestor()==false, FlashScrollbars hits cmd.kind==scrollCmdFlash.
+			vsRowRef.ScrollIntoView(cx, ScrollOptions{})
+			sibRef.ScrollIntoView(cx, ScrollOptions{})
+			indepRef.ScrollIntoView(cx, ScrollOptions{})
+			outerWrapCtrl.FlashScrollbars(cx)
+		})
+		if err := hcMix.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-6 mixed-defer VerifyIncremental failed: %v", err)
+		}
+
+		hc.Run(func(any) {
+			vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+			hc.liveTree().markDirty(vsNode, dirtyPostLayout)
+			row2Ref.ScrollIntoView(hc.liveTree().baseCx(), ScrollOptions{})
+		})
+		if got := ctrl.Offset().Y; got != 30 {
+			t.Fatalf("short-circuit dirty VS defer offset.Y = %v, want 30", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-6 short-circuit VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P1-7: scrollCmdToNode must preproject intermediate VirtualScroll ancestors and skip on intermediate panic.
+	t.Run("P1_7_ScrollToNode_Intermediate_VS_Preproject_And_PanicSkip", func(t *testing.T) {
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		innerCount := NewState(20)
+		innerPanic := NewState(false)
+		var outerErr error
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(cx *Cx) Element {
+					cnt := innerCount.Get(cx)
+					boom := innerPanic.Get(cx)
+					return ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: outerCtrl,
+						Child: Column(
+							Div().Style(vsBoxStyle(120, 40)),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: innerCtrl,
+								ItemCount:  cnt,
+								ItemExtentAt: func(i int) float32 {
+									if boom {
+										panic("r6-p17-inter-vs-boom")
+									}
+									return 20
+								},
+								BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+									return Div().ID("r6-p17-inner-row-" + strconv.Itoa(idx))
+								},
+							}).Style(vsBoxStyle(120, 80)),
+							Div().Style(vsBoxStyle(120, 120)),
+						),
+					}).Style(vsBoxStyle(120, 100))
+				},
+				func(error, func()) Element { return Div().ID("r6-p17-fb") },
+			).OnError(func(err error) { outerErr = err }),
+			Width:                140,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Scroll inner VS to 200 so row 10 is mounted; then issue outerCtrl.ScrollToNode(row10)
+		// -> preprojects intermediate inner VS!
+		hc.Run(func(any) { innerCtrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 200}, ScrollOptions{}) })
+		row10ID, err := hc.liveTree().lookupByID("r6-p17-inner-row-10")
+		if err != nil {
+			t.Fatalf("lookup r6-p17-inner-row-10: %v", err)
+		}
+		// Keep inner VS clean while firing outerCtrl.ScrollToNode so Round 0 preprojects intermediate inner VS directly.
+		hc.Run(func(any) { outerCtrl.ScrollToNode(hc.liveTree().baseCx(), row10ID, ScrollOptions{}) })
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-7 preproject VerifyIncremental failed: %v", err)
+		}
+
+		// Now arm intermediate inner VS ItemExtentAt panic WITHOUT dirtying inner VS via specDirty
+		// (only invalidating extentsValid so Round 0 does NOT defer outerCtrl.ScrollToNode, forcing
+		// preprojectScrollCommandContainers -> cmdSkippedNodes -> isScrollCmdSkipped(scrollCmdToNode)
+		// -> hasSkippedVirtualAncestor!).
+		innerVSNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		hc.Run(func(any) {
+			innerPanic.Set(true)
+		})
+		if outerErr == nil || !strings.Contains(outerErr.Error(), "r6-p17-inter-vs-boom") {
+			t.Fatalf("expected outer ErrorBoundary to catch intermediate VS panic, got %v", outerErr)
+		}
+		if _, err := hc.Inspect("r6-p17-fb"); err != nil {
+			t.Fatalf("expected fallback mounted after intermediate VS panic: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P1-7 panic-skip VerifyIncremental failed: %v", err)
+		}
+
+		// Dedicated direct check for clean intermediate VS panic during Round 0 preproject + isScrollCmdSkipped:
+		_ = innerVSNode
+		var boomExtent bool
+		outerCtrl2 := NewScrollController()
+		innerCtrl2 := NewScrollController()
+		row0SkipRef := NewRef()
+		var outerErr2 error
+		hcSkip := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: outerCtrl2,
+						Child: Column(
+							Div().Style(vsBoxStyle(120, 40)),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: innerCtrl2,
+								ItemCount:  20,
+								ItemExtentAt: func(int) float32 {
+									if boomExtent {
+										panic("r6-p17-clean-inter-boom")
+									}
+									return 20
+								},
+								BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+									d := Div().ID("r6-p17-skip-row-" + strconv.Itoa(idx))
+									if idx == 0 {
+										d = d.Ref(row0SkipRef)
+									}
+									return d
+								},
+							}).Style(vsBoxStyle(120, 80)),
+							Div().Style(vsBoxStyle(120, 120)),
+						),
+					}).Style(vsBoxStyle(120, 100))
+				},
+				func(error, func()) Element { return Div().ID("r6-p17-skip-fb") },
+			).OnError(func(err error) { outerErr2 = err }),
+			Width:                140,
+			Height:               120,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hcSkip.Close()
+		row0SkipID, err := hcSkip.liveTree().lookupByID("r6-p17-skip-row-0")
+		if err != nil {
+			t.Fatalf("lookup r6-p17-skip-row-0: %v", err)
+		}
+		// Keep innerVS clean (no dirtyPostLayout / specDirty) while invalidating extentsValid so Round 0
+		// Step A preprojects innerVS, catches boomExtent into cmdSkippedNodes, and isScrollCmdSkipped
+		// skips outerCtrl2.ScrollToNode(row0SkipID) (leaving outerCtrl2 unscrolled and settling false).
+		innerVS2 := findFirstVirtualScrollNode(hcSkip.liveTree().rootNode())
+		boomExtent = true
+		innerVS2.virtualCold().extentsValid = false
+		settled := true
+		settledCalled := false
+		hcSkip.Run(func(any) {
+			cx := hcSkip.liveTree().baseCx()
+			outerCtrl2.ScrollToNode(cx, row0SkipID, ScrollOptions{
+				OnSettled: func(_ *Cx, ok bool) {
+					settledCalled = true
+					settled = ok
+				},
+			})
+			// Exercise isIntoViewCmdKind, non-ScrollToNode, and !same branches in isScrollCmdSkipped while skipped is non-empty.
+			row0SkipRef.ScrollIntoView(cx, ScrollOptions{})
+			outerCtrl2.ScrollToNode(cx, NodeID(999999), ScrollOptions{})
+			outerCtrl2.FlashScrollbars(cx)
+		})
+		if !settledCalled || settled {
+			t.Fatalf("expected skipped scrollCmdToNode to settle false, got called=%v settled=%v", settledCalled, settled)
+		}
+		if outerCtrl2.Offset().Y != 0 {
+			t.Fatalf("expected skipped outerCtrl2 offset unchanged (0), got %v", outerCtrl2.Offset().Y)
+		}
+		_ = outerErr2
+	})
+
+	// P2-1: Main-domain Phase A (planSingleContainerPhaseA and projectVirtualScrollMetricsForCmd)
+	// must run ItemExtentAt / ItemKey inside phaseBuild so Signal writes panic with lifecyclePhaseError.
+	t.Run("P2_1_MainDomain_PhaseA_PhaseBuild_Guard", func(t *testing.T) {
+		for _, sub := range []string{"plan_ItemExtentAt", "plan_ItemKey", "cmd_preproject_ItemExtentAt"} {
+			t.Run(sub, func(t *testing.T) {
+				sig := NewState(0)
+				triggerWrite := NewState(false)
+				ctrl := NewScrollController()
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Root: VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						Controller: ctrl,
+						ItemCount:  10,
+						ItemExtentAt: func(int) float32 {
+							if (sub == "plan_ItemExtentAt" || sub == "cmd_preproject_ItemExtentAt") && triggerWrite.Peek() {
+								sig.Set(1)
+							}
+							return 20
+						},
+						ItemKey: func(i int) string {
+							if sub == "plan_ItemKey" && triggerWrite.Peek() {
+								sig.Set(1)
+							}
+							return "k-" + strconv.Itoa(i)
+						},
+						BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+							if idx == 0 {
+								_ = sig.Get(vc)
+							}
+							return Div().ID("r6-p21-" + strconv.Itoa(idx))
+						},
+					}).Style(vsBoxStyle(120, 60)),
+					Width:                140,
+					Height:               80,
+					VerifyIncremental:    false,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+
+				var caught any
+				func() {
+					defer func() { caught = recover() }()
+					hc.Run(func(any) {
+						triggerWrite.Set(true)
+						vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+						vsNode.virtualCold().specDirty = true
+						hc.liveTree().markDirty(vsNode, dirtyPostLayout)
+						if sub == "cmd_preproject_ItemExtentAt" {
+							ctrl.ScrollToIndex(hc.liveTree().baseCx(), 5, ScrollOptions{})
+						}
+					})
+				}()
+				if _, ok := caught.(lifecyclePhaseError); !ok {
+					t.Fatalf("sub=%s: expected uncatchable lifecyclePhaseError, got %T (%v)", sub, caught, caught)
+				}
+			})
+		}
+	})
+
+	// P2-2: Private content inside a nested non-modal child Overlay must NOT pollute outer non-private modal.
+	t.Run("P2_2_NestedNonModalPrivate_NoOuterModalPollution", func(t *testing.T) {
+		escapeNow := NewState(false)
+		rDup := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return Overlay(OverlaySpec{
+						Modal: true,
+						Content: func(*Cx) Element {
+							return VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  2,
+								ItemExtent: 25,
+								BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+									if idx == 0 {
+										return Column(
+											Div().Ref(rDup),
+											Overlay(OverlaySpec{
+												Modal: false,
+												Content: func(*Cx) Element {
+													return Div().Private().ID("r6-p22-nested-nonmodal-priv")
+												},
+											}),
+										)
+									}
+									if escapeNow.Get(vc) {
+										return Div().Ref(rDup)
+									}
+									return Div().ID("r6-p22-row1")
+								},
+							}).Style(vsBoxStyle(120, 60))
+						},
+					})
+				},
+				func(error, func()) Element { return Div().ID("r6-p22-outer-fb") },
+			).ID("r6-p22-outer-eb"),
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		hc.Run(func(any) { escapeNow.Set(true) })
+		outerID, err := hc.liveTree().lookupByID("r6-p22-outer-eb")
+		if err != nil {
+			t.Fatalf("lookup r6-p22-outer-eb: %v", err)
+		}
+		fm := hc.liveTree().arena.resolve(outerID).boundaryCold().faultModal
+		if fm == nil {
+			t.Fatal("expected faultModal captured on outer-eb")
+		}
+		if fm.private {
+			t.Fatalf("nested non-modal .Private() must NOT pollute outer non-private modal: %+v", fm)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-2 VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P2-3: Huge totalMain > math.MaxFloat32 keeps un-clamped maxLogical64 so atBottom is not falsely triggered.
+	t.Run("P2_3_HugeTotalExtent_MaxLogical64_NoFalseAtBottom", func(t *testing.T) {
+		vc := newVirtualScrollCold()
+		vc.itemCount = 1_000_000
+		vc.itemExtent = 1e35 // totalMain = 1e41 >> math.MaxFloat32 (~3.4e38)
+		sc := &scrollCold{canScrollY: true}
+		placed := virtualScrollPlacedSnapshot{
+			viewport: Size{Width: 100, Height: 100},
+		}
+		geom := computeVirtualAxisGeom(vc, sc, placed, nil)
+		if geom.maxLogical <= float64(math.MaxFloat32) {
+			t.Fatalf("geom.maxLogical = %g, want > math.MaxFloat32 (%g)", geom.maxLogical, float64(math.MaxFloat32))
+		}
+		if geom.maxMain32 != math.MaxFloat32 {
+			t.Fatalf("geom.maxMain32 = %g, want math.MaxFloat32", geom.maxMain32)
+		}
+		// At logical offset == math.MaxFloat32, atBottom must be false (not clamped to last items with huge blank gap).
+		win := computeVirtualWindow(vc, nil, float64(math.MaxFloat32), geom.maxLogical, 100, 0, 0, 0, false, 0, -1, nil)
+		if win.hasWindow && win.winEnd == vc.itemCount-1 {
+			t.Fatalf("at offset MaxFloat32 < maxLogical64, must not falsely snap to last item: %+v", win)
+		}
+	})
+
+	// P2-4: firstVisualRowNode must skip Overlay roots and leading Overlay children inside transparent hosts.
+	t.Run("P2_4_FirstVisualRowNode_OverlayRoot_And_TransparentHostLeadingOverlay", func(t *testing.T) {
+		tick := NewState(0)
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  3,
+				ItemExtent: 25,
+				BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+					switch idx {
+					case 0:
+						return Overlay(OverlaySpec{
+							Content: func(*Cx) Element { return Div().ID("r6-p24-ov0") },
+						})
+					case 1:
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Fragment(
+									Overlay(OverlaySpec{
+										Content: func(*Cx) Element { return Div().ID("r6-p24-ov1") },
+									}),
+									Div().ID("r6-p24-vis1").Style(vsBoxStyle(100, 25)),
+								)
+							},
+							func(error, func()) Element { return Div() },
+						)
+					default:
+						return Div().ID("r6-p24-row2-" + strconv.Itoa(tick.Get(vc)))
+					}
+				},
+			}).Style(vsBoxStyle(120, 80)),
+			Width:                140,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		rows := vsNode.virtualCold().mountedRows
+		if len(rows) != 3 {
+			t.Fatalf("mountedRows = %d, want 3", len(rows))
+		}
+		if rows[0].hasLayoutBox {
+			t.Fatal("Overlay-only row 0 must have hasLayoutBox=false")
+		}
+		if !rows[1].hasLayoutBox {
+			t.Fatal("transparent host row 1 with leading Overlay + Div must locate Div and set hasLayoutBox=true")
+		}
+
+		// Trigger non-short-circuit reuse of rows 0 & 1 by dirtying only row 2.
+		hc.Run(func(any) { tick.Set(1) })
+		rowsAfter := vsNode.virtualCold().mountedRows
+		if rowsAfter[0].hasLayoutBox || !rowsAfter[1].hasLayoutBox {
+			t.Fatalf("reuse broke layoutBox state: row0=%v row1=%v", rowsAfter[0].hasLayoutBox, rowsAfter[1].hasLayoutBox)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-4 VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P2-6: ScrollToNode / ScrollIntoView / RevealFocus targeting a zero-extent pinned row must preserve pinnedTargetIdx.
+	t.Run("P2_6_ZeroExtentRow_PinPreserved_On_ScrollCmds", func(t *testing.T) {
+		ctrl := NewScrollController()
+		zeroRef := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				ItemCount:  10,
+				ItemExtentAt: func(i int) float32 {
+					if i == 5 {
+						return 0
+					}
+					return 20
+				},
+				BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+					d := Div().ID("r6-p26-row-" + strconv.Itoa(idx)).Focusable(true)
+					if idx == 5 {
+						d = d.Ref(zeroRef)
+					}
+					return d
+				},
+			}).Style(vsBoxStyle(120, 60)),
+			Width:                140,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Pin zero-extent row 5 via ScrollToIndex(5).
+		hc.Run(func(any) { ctrl.ScrollToIndex(hc.liveTree().baseCx(), 5, ScrollOptions{}) })
+		vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		if got := vsNode.virtualCold().pinnedTargetIdx; got != 5 {
+			t.Fatalf("after ScrollToIndex(5), pinnedTargetIdx = %d, want 5", got)
+		}
+		row5ID, err := hc.liveTree().lookupByID("r6-p26-row-5")
+		if err != nil {
+			t.Fatalf("row 5 not mounted: %v", err)
+		}
+
+		// 1. ScrollToNode targeting row 5 must preserve pinnedTargetIdx == 5.
+		hc.Run(func(any) { ctrl.ScrollToNode(hc.liveTree().baseCx(), row5ID, ScrollOptions{}) })
+		if got := vsNode.virtualCold().pinnedTargetIdx; got != 5 {
+			t.Fatalf("after ScrollToNode(row5), pinnedTargetIdx = %d, want 5", got)
+		}
+		if _, err := hc.Inspect("r6-p26-row-5"); err != nil {
+			t.Fatalf("row 5 unmounted after ScrollToNode: %v", err)
+		}
+
+		// 2. ScrollIntoView targeting row 5 must preserve pinnedTargetIdx == 5.
+		hc.Run(func(any) { zeroRef.ScrollIntoView(hc.liveTree().baseCx(), ScrollOptions{}) })
+		if got := vsNode.virtualCold().pinnedTargetIdx; got != 5 {
+			t.Fatalf("after ScrollIntoView(row5), pinnedTargetIdx = %d, want 5", got)
+		}
+		if _, err := hc.Inspect("r6-p26-row-5"); err != nil {
+			t.Fatalf("row 5 unmounted after ScrollIntoView: %v", err)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-6 VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// P2-7: PinFocused must retain a focused vRowTempIdx row (and preserve its NodeID & focus)
+	// even after its duplicate-key partner scrolls out of the viewport.
+	t.Run("P2_7_PinFocused_TempIdxRow_Retained", func(t *testing.T) {
+		ctrl := NewScrollController()
+		row4Ref := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ctrl,
+				PinFocused: true,
+				ItemCount:  40,
+				ItemExtent: 20,
+				Overscan:   0,
+				ItemKey: func(i int) string {
+					if i == 1 || i == 4 {
+						return "dup-key"
+					}
+					return "k-" + strconv.Itoa(i)
+				},
+				BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+					d := Div().ID("r6-p27-row-" + strconv.Itoa(idx)).Focusable(true)
+					if idx == 4 {
+						d = d.Ref(row4Ref)
+					}
+					return d
+				},
+			}).Style(vsBoxStyle(120, 100)),
+			Width:                140,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		row4ID, err := hc.liveTree().lookupByID("r6-p27-row-4")
+		if err != nil {
+			t.Fatalf("lookup row 4: %v", err)
+		}
+		if hc.liveTree().arena.resolve(row4ID).cold.virtualRowKind != vRowTempIdx {
+			t.Fatalf("expected row 4 to be vRowTempIdx, got %d", hc.liveTree().arena.resolve(row4ID).cold.virtualRowKind)
+		}
+
+		// Focus row 4 and settle its reveal command on Frame 2.
+		hc.Run(func(any) { row4Ref.Focus(hc.liveTree().baseCx()) })
+		hc.Frame()
+		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+			t.Fatalf("expected focus on row 4 (%d), got %d", row4ID, got)
+		}
+
+		// Step 1: Scroll to Y=80 so duplicate partner row 1 leaves viewport while focused vRowTempIdx row 4 stays inside.
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 80}, ScrollOptions{}) })
+		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+			t.Fatalf("partner scroll-out while focused row 4 stays visible must preserve exact NodeID (%d), got %d", row4ID, got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-7 partner-scroll-out VerifyIncremental failed: %v", err)
+		}
+
+		// Step 2: Scroll far away to Y=400 so both row 1 and row 4 leave the visible window (row 4 pinned via PinFocused).
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 400}, ScrollOptions{}) })
+		vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+			t.Fatalf("scrolling away must preserve focus on vRowTempIdx row 4 (%d), got %d pinnedFocusIdx=%d",
+				row4ID, got, vsNode.virtualCold().pinnedFocusIdx)
+		}
+		if vsNode.virtualCold().pinnedFocusIdx != 4 {
+			t.Fatalf("pinnedFocusIdx = %d, want 4", vsNode.virtualCold().pinnedFocusIdx)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-7 scroll-away VerifyIncremental failed: %v", err)
+		}
+
+		// Step 3: Steady frame while still scrolled away (row 4 remains pinned as vRowTempIdx).
+		hc.Frame()
+		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+			t.Fatalf("steady frame lost focus on pinned vRowTempIdx row 4: got %d", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-7 steady VerifyIncremental failed: %v", err)
+		}
+
+		// Step 4: Scroll back to top (row 1 and row 4 both visible again) -> row 4 seamlessly retains same NodeID & focus.
+		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 0}, ScrollOptions{}) })
+		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+			t.Fatalf("scrolling back lost focus on vRowTempIdx row 4: got %d", got)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("P2-7 scroll-back VerifyIncremental failed: %v", err)
 		}
 	})
 }

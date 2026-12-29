@@ -872,16 +872,18 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 			}
 		}
 		dv.mountedRows = append(dv.mountedRows, virtualRowEntry{
-			index:        entry.index,
-			rowKind:      entry.rowKind,
-			hasLayoutBox: entry.hasLayoutBox,
-			rowKey:       entry.rowKey,
-			nodeID:       rid,
-			rowSub:       clonedSub,
-			lastLayoutW:  entry.lastLayoutW,
-			lastLayoutH:  entry.lastLayoutH,
-			lastPlacedX:  entry.lastPlacedX,
-			lastPlacedY:  entry.lastPlacedY,
+			index:             entry.index,
+			rowKind:           entry.rowKind,
+			hasLayoutBox:      entry.hasLayoutBox,
+			readScrollOffset:  entry.readScrollOffset,
+			rowKey:            entry.rowKey,
+			nodeID:            rid,
+			rowSub:            clonedSub,
+			lastLayoutW:       entry.lastLayoutW,
+			lastLayoutH:       entry.lastLayoutH,
+			lastPlacedX:       entry.lastPlacedX,
+			lastPlacedY:       entry.lastPlacedY,
+			builtScrollOffset: entry.builtScrollOffset,
 		})
 	}
 }
@@ -2318,6 +2320,10 @@ func compareVirtualMountedRows(
 				path, i,
 				mr.hasLayoutBox, mr.lastLayoutW, mr.lastLayoutH, mr.lastPlacedX, mr.lastPlacedY,
 				rr.hasLayoutBox, rr.lastLayoutW, rr.lastLayoutH, rr.lastPlacedX, rr.lastPlacedY)
+		}
+		if mr.readScrollOffset != rr.readScrollOffset || mr.builtScrollOffset != rr.builtScrollOffset {
+			return mismatchf("%s mountedRows[%d] scrollOffsetDep main=(%v,%v) ref=(%v,%v)",
+				path, i, mr.readScrollOffset, mr.builtScrollOffset, rr.readScrollOffset, rr.builtScrollOffset)
 		}
 		mappedID, ok := mainToRef[mr.nodeID]
 		if !ok || mappedID != rr.nodeID {

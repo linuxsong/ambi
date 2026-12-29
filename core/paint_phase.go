@@ -1199,7 +1199,9 @@ func (p *framePipeline) paintErrorBoundaryTx(
 		panic(err)
 	}
 	p.frameRecoveryRounds++
-	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx); fbErr != nil {
+	capCtx := tx.takePaintCascadeCap()
+	if fbErr := p.runFallbackInPaintTxCascade(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx, &capCtx); fbErr != nil {
+		tx.setPaintCascadeCap(capCtx)
 		panic(fbErr)
 	}
 }
@@ -1290,16 +1292,52 @@ func (p *framePipeline) runFallbackInPaintTx(
 	origClip Rect,
 	tx *presentRestartState,
 ) error {
+	return p.runFallbackInPaintTxCascade(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx, nil)
+}
+
+func (p *framePipeline) runFallbackInPaintTxCascade(
+	sc *scene.Scene,
+	n *RenderNode,
+	err error,
+	th *Theme,
+	parentOpacity float32,
+	viewport Rect,
+	scale float32,
+	origBounds Rect,
+	origClip Rect,
+	tx *presentRestartState,
+	capCtx *faultModalCaptureCtx,
+) error {
 	const seedMode = seedAllActiveOverlays
 	wasCollapsed := n.flags&flagCollapsed != 0
 	committed := false
+	ovBefore := enclosingOverlay(n)
+	if capCtx != nil && ovBefore != nil && capCtx.failingOverlay == nil {
+		capCtx.failingOverlay = ovBefore
+		capCtx.failingPrivate = capCtx.failingPrivate || overlaySubtreeHasPrivate(ovBefore)
+	}
+	var recoveredWithModal bool
 	defer func() {
 		if committed {
 			return
 		}
+		if capCtx != nil && capCtx.failingOverlay != nil && enclosingOverlay(n) == capCtx.failingOverlay {
+			if subtreeListHasPrivate(n.children) {
+				capCtx.failingPrivate = true
+			}
+		}
 		if tx != nil && len(n.children) > 0 {
-			if nb := n.boundaryCold(); (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
+			nb := n.boundaryCold()
+			if (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
 				recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+			} else if capCtx != nil && !recoveredWithModal {
+				var meta purgedFaultMeta
+				mergeCapCtxPurgedIntoMeta(*capCtx, &meta)
+				collectPurgedFaultMeta(n.children, n.id, nil, &meta)
+				capCtx.purgedRefs = meta.refs
+				capCtx.purgedNodeIDs = meta.nodeIDs
+				capCtx.deadBoundaryIDs = meta.deadBoundaryIDs
+				capCtx.deadOverlayIDs = meta.deadOverlayIDs
 			}
 		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
@@ -1317,8 +1355,22 @@ func (p *framePipeline) runFallbackInPaintTx(
 	dir := p.tree.effectiveLayoutDir()
 	hadDeferredHost := subtreeContainsDeferredReconcileHost(n)
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+	trackUnrecordedMainPurge := capCtx != nil && tx != nil && ovBefore == nil
+	var preRecoverUnrecorded purgedFaultMeta
+	if trackUnrecordedMainPurge {
+		collectPurgedFaultMeta(n.children, n.id, nil, &preRecoverUnrecorded)
+		mergeCapCtxPurgedIntoMeta(*capCtx, &preRecoverUnrecorded)
+	}
+	if fbErr := p.recoverBoundaryTxCascade(n, err, appTheme, dir, seedMode, nil, tx, capCtx); fbErr != nil {
 		return fbErr
+	}
+	if nb := n.boundaryCold(); nb != nil && nb.faultModal != nil {
+		recoveredWithModal = true
+	} else if trackUnrecordedMainPurge {
+		capCtx.purgedRefs = preRecoverUnrecorded.refs
+		capCtx.purgedNodeIDs = preRecoverUnrecorded.nodeIDs
+		capCtx.deadBoundaryIDs = preRecoverUnrecorded.deadBoundaryIDs
+		capCtx.deadOverlayIDs = preRecoverUnrecorded.deadOverlayIDs
 	}
 	ov := enclosingOverlay(n)
 	if !inVirtualRow {

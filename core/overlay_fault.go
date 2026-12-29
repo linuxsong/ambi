@@ -391,6 +391,14 @@ func overlaySubtreeHasPrivate(ovNode *RenderNode) bool {
 	return subtreeListHasPrivate(overlayContentChildren(ovNode))
 }
 
+func overlayFaultCaptureCtx(s *overlayScratch, ovNode *RenderNode) faultModalCaptureCtx {
+	return faultModalCaptureCtx{
+		scratch:        s,
+		failingOverlay: ovNode,
+		failingPrivate: overlaySubtreeHasPrivate(ovNode),
+	}
+}
+
 func subtreeListHasPrivate(nodes []*RenderNode) bool {
 	for _, n := range nodes {
 		if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
@@ -756,6 +764,17 @@ func mergePurgedHostMapsIntoMeta(
 			dst.nodeIDs = append(dst.nodeIDs, id)
 		}
 		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, h.hostBoundaryID)
+	}
+}
+
+func mergeCapCtxPurgedIntoMeta(capCtx faultModalCaptureCtx, dst *purgedFaultMeta) {
+	dst.refs = append(dst.refs, capCtx.purgedRefs...)
+	dst.nodeIDs = append(dst.nodeIDs, capCtx.purgedNodeIDs...)
+	for _, id := range capCtx.deadBoundaryIDs {
+		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, id)
+	}
+	for _, id := range capCtx.deadOverlayIDs {
+		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, id)
 	}
 }
 

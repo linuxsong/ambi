@@ -154,12 +154,12 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 	}
 	if p.tree.virtualScrollCount == 0 {
 		p.clearStalePostLayoutDirtyWhenEmpty(domainOverlayID)
-		_ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil)
+		_, _ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil, nil)
 		return false
 	}
 	scopeRoot := p.postLayoutScopeRoot(domainOverlayID)
 	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 {
-		_ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil)
+		_, _ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil, nil)
 		return false
 	}
 	requireFullHandleAudit := s != nil || p.verifyOnly || (domainOverlayID == 0 && (st.mainRecovered || st.phase1Ran))
@@ -186,7 +186,7 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 		sc.clearRoundAuditState()
 
 		// 2. Step A: consume scroll commands and record deep cmdApplied ancestor trails.
-		cmdProgressed := p.runPostLayoutStepACommands(st, s, domainOverlayID, scopeRoot, scale)
+		cmdProgressed, cmdDeferred := p.runPostLayoutStepACommands(st, s, domainOverlayID, scopeRoot, scale, round == 0)
 
 		// 3. Round >= 1 reprobe (strictly AFTER Step A, BEFORE Step B).
 		if round >= 1 {
@@ -205,7 +205,7 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 			return true
 		}
 		clearPostLayoutSubDirty(scopeRoot, domainOverlayID != 0)
-		if !(cmdProgressed || stepProgressed) || st == nil || !st.scrollBatch.hasUnconsumed() {
+		if !(cmdProgressed || stepProgressed || cmdDeferred) || st == nil || !st.scrollBatch.hasUnconsumed() {
 			p.flushSurvivingPostLayoutOnErrors()
 			completedNormally = true
 			return false
@@ -296,18 +296,24 @@ func (p *framePipeline) runPostLayoutStepACommands(
 	domainOverlayID NodeID,
 	scopeRoot *RenderNode,
 	scale float32,
-) bool {
+	deferDirtyTargets bool,
+) (progressed bool, deferred bool) {
 	sc := &p.postLayoutScratch
 	sc.clearCmdProjExtents()
 	sc.cmdAppliedNodes = shrinkOrClearMap(sc.cmdAppliedNodes)
 	if st == nil || !st.scrollBatch.hasUnconsumed() {
-		return false
+		return false, false
 	}
-	p.preprojectScrollCommandContainers(st, s, domainOverlayID, scale)
+	var deferredBuf [4]NodeID
+	var deferredCtrls []NodeID
+	if deferDirtyTargets {
+		deferredCtrls = p.collectDeferredScrollCtrlNodes(st, s, domainOverlayID, deferredBuf[:0])
+	}
+	p.preprojectScrollCommandContainers(st, s, domainOverlayID, scale, deferredCtrls)
 	if sc.cmdAppliedNodes == nil && len(sc.cmdProjMap) > 0 {
 		sc.cmdAppliedNodes = make(map[NodeID]struct{}, len(sc.cmdProjMap))
 	}
-	progressed := p.processScrollCommandsForDomain(st, s, domainOverlayID, sc.cmdProjMap, sc.cmdSkippedNodes, sc.cmdAppliedNodes)
+	progressed, deferred = p.processScrollCommandsForDomain(st, s, domainOverlayID, sc.cmdProjMap, sc.cmdSkippedNodes, sc.cmdAppliedNodes, deferredCtrls)
 	sc.clearCmdProjExtents()
 	for id := range sc.cmdAppliedNodes {
 		n := p.tree.arena.resolve(id)
@@ -316,7 +322,15 @@ func (p *framePipeline) runPostLayoutStepACommands(
 		}
 		p.markForcedAuditAncestors(n.parentPtr, scopeRoot)
 	}
-	return progressed
+	return progressed, deferred
+}
+
+func (p *framePipeline) preprojectIntermediateVirtualAncestors(start, stop *RenderNode, scale float32) {
+	for cur := start; cur != nil && cur != stop && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.kind == kindVirtualScroll {
+			p.projectVirtualScrollMetricsForCmd(cur, scale)
+		}
+	}
 }
 
 func (p *framePipeline) preprojectScrollCommandContainers(
@@ -324,6 +338,7 @@ func (p *framePipeline) preprojectScrollCommandContainers(
 	s *overlayScratch,
 	domainOverlayID NodeID,
 	scale float32,
+	deferredCtrls []NodeID,
 ) {
 	for i := range st.scrollBatch.cmds {
 		if st.scrollBatch.consumed[i] {
@@ -337,18 +352,30 @@ func (p *framePipeline) preprojectScrollCommandContainers(
 		if !found || domID != domainOverlayID || domNode == nil {
 			continue
 		}
-		if !isIntoViewCmdKind(cmd.kind) {
-			if domNode.kind == kindVirtualScroll {
-				p.projectVirtualScrollMetricsForCmd(domNode, scale)
-			}
+		if len(deferredCtrls) > 0 && p.shouldDeferScrollCmd(cmd, domNode, deferredCtrls) {
 			continue
 		}
-		for cur := domNode.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-			if cur.kind == kindVirtualScroll {
-				p.projectVirtualScrollMetricsForCmd(cur, scale)
+		if isIntoViewCmdKind(cmd.kind) {
+			p.preprojectIntermediateVirtualAncestors(domNode.parentPtr, nil, scale)
+			continue
+		}
+		if domNode.kind == kindVirtualScroll {
+			p.projectVirtualScrollMetricsForCmd(domNode, scale)
+		}
+		if cmd.kind == scrollCmdToNode {
+			rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
+			if targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget); same {
+				p.preprojectIntermediateVirtualAncestors(targetGeom.parentPtr, domNode, scale)
 			}
 		}
 	}
+}
+
+func enterBuildPhaseIfLive(app *App, op string) (phaseToken, bool) {
+	if app == nil || app.isVerifyReadOnly() {
+		return phaseToken{}, false
+	}
+	return app.enterPhaseOp(phaseBuild, op), true
 }
 
 func (p *framePipeline) projectVirtualScrollMetricsForCmd(n *RenderNode, scale float32) {
@@ -366,12 +393,18 @@ func (p *framePipeline) projectVirtualScrollMetricsForCmd(n *RenderNode, scale f
 	var proj virtualProjectedMetrics
 	var caught any
 	func() {
+		tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.PhaseA")
+		completed := false
 		defer func() {
+			if entered {
+				tok.leave(completed)
+			}
 			if r := recover(); r != nil {
 				caught = r
 			}
 		}()
 		p.projectVirtualScrollMetrics(n, scale, false, &proj)
+		completed = true
 	}()
 	if caught != nil {
 		proj.releaseOwnedExtents()
@@ -700,13 +733,19 @@ func (p *framePipeline) planSingleContainerPhaseA(
 	vsNode *RenderNode,
 	plan *virtualContainerPlan,
 ) (caught any) {
+	tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.PhaseA")
+	completed := false
 	defer func() {
+		if entered {
+			tok.leave(completed)
+		}
 		p.releasePhaseAROVRC()
 		if r := recover(); r != nil {
 			caught = r
 		}
 	}()
 	p.planVirtualScrollContainer(vsNode, pass.scale, plan)
+	completed = true
 	p.releasePhaseAROVRC()
 	return nil
 }

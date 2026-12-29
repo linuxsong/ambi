@@ -471,10 +471,31 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 		Root:                 Div(),
 		Width:                200,
 		Height:               120,
+		Scale:                2,
 		VerifyIncrementalSet: true,
 		VerifyIncremental:    false,
 	})
 	defer hcA.Close()
+	nonDefaultPrefs := SystemPreferences{
+		Appearance:          AppearanceDark,
+		HasAccentColor:      true,
+		AccentColor:         RGB(0x3366cc),
+		ReducedMotion:       true,
+		ReducedTransparency: true,
+		HighContrast:        true,
+		ForcedColors:        true,
+		BoldText:            true,
+		TextScale:           1.5,
+		FullKeyboardAccess:  false,
+		ScreenReaderActive:  true,
+	}
+	hcA.app.applySystemPreferences(nonDefaultPrefs, false)
+	hcA.SetSystemLocale(corebridge.LocaleDTO{
+		Languages:         []string{"fr-FR"},
+		RegionalFormat:    "fr-FR",
+		DecimalSeparator:  ",",
+		GroupingSeparator: " ",
+	})
 	hcA.Frame()
 	appB := NewApp()
 
@@ -498,6 +519,29 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 	expiredCx, _ := makeTransientRowCx(hcA.win, false)
 	liveCx, tok := makeTransientRowCx(hcA.win, true)
 	defer tok.live.Store(false)
+
+	// Verify liveCx actually observes every non-default scale, locale, and preference
+	// before testing that expiredCx falls back to safe defaults (anti-tautology guard).
+	if got := liveCx.WindowScale(); got != 2 {
+		t.Fatalf("live Cx.WindowScale() = %v, want 2", got)
+	}
+	if got := liveCx.Locale(); got.RegionalFormat != "fr-FR" {
+		t.Fatalf("live Cx.Locale().RegionalFormat = %q, want fr-FR", got.RegionalFormat)
+	}
+	if got := liveCx.Appearance(); got != AppearanceDark {
+		t.Fatalf("live Cx.Appearance() = %v, want AppearanceDark", got)
+	}
+	if col, ok := liveCx.AccentColor(); !ok || col != nonDefaultPrefs.AccentColor {
+		t.Fatalf("live Cx.AccentColor() = (%+v, %v), want (%+v, true)", col, ok, nonDefaultPrefs.AccentColor)
+	}
+	if !liveCx.ReducedMotion() || !liveCx.ReducedTransparency() || !liveCx.HighContrast() ||
+		!liveCx.ForcedColors() || !liveCx.BoldText() || liveCx.TextScale() != 1.5 ||
+		liveCx.FullKeyboardAccess() || !liveCx.ScreenReaderActive() {
+		t.Fatalf("live Cx did not reflect all non-default system preferences: rm=%v rt=%v hc=%v fc=%v bt=%v ts=%v fka=%v sr=%v",
+			liveCx.ReducedMotion(), liveCx.ReducedTransparency(), liveCx.HighContrast(),
+			liveCx.ForcedColors(), liveCx.BoldText(), liveCx.TextScale(),
+			liveCx.FullKeyboardAccess(), liveCx.ScreenReaderActive())
+	}
 
 	for m := range cxType.Methods() {
 		name := m.Name

@@ -411,6 +411,23 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+	paintCascadeCap          faultModalCaptureCtx
+}
+
+func (st *presentRestartState) takePaintCascadeCap() faultModalCaptureCtx {
+	if st == nil {
+		return faultModalCaptureCtx{}
+	}
+	capCtx := st.paintCascadeCap
+	st.paintCascadeCap = faultModalCaptureCtx{}
+	return capCtx
+}
+
+func (st *presentRestartState) setPaintCascadeCap(capCtx faultModalCaptureCtx) {
+	if st == nil {
+		return
+	}
+	st.paintCascadeCap = capCtx
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -993,7 +1010,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				didLayout = true
 			}
 		}
-		_ = p.processScrollCommandsForDomain(st, nil, ovNode.id, nil, nil, nil)
+		_, _ = p.processScrollCommandsForDomain(st, nil, ovNode.id, nil, nil, nil, nil)
 		if ov.ovDirty&ovDirtyPostLayout != 0 {
 			clearShortCircuitedOverlayVirtualScrollDirty(ovNode)
 		}
@@ -1478,7 +1495,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		ov.ovDirty &^= ovDirtyLayout
 	}
 
-	if ov.spec.modal && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissRetrying && subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
+	if shouldForceDismissTopologyARetry(ovNode, ov) {
 		p.forceDismissTopologyAOverlay(ovNode, ov, s, ctx, tx)
 		return ovStepRejectedOrInactive
 	}
@@ -1486,6 +1503,10 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if p.runPostLayoutPhaseForDomain(tx, s, ovNode.id) {
 		ctx.res.mainRecovered = true
 		ctx.res.needMainRestart = true
+		return ovStepRejectedOrInactive
+	}
+	if shouldForceDismissTopologyARetry(ovNode, ov) {
+		p.forceDismissTopologyAOverlay(ovNode, ov, s, ctx, tx)
 		return ovStepRejectedOrInactive
 	}
 	p.summarizeOverlayLayer(ovNode, ctx.baseTheme, ctx.viewport, didLayout || ctx.vpChanged || needBuild || ctx.forceAll)
@@ -1511,6 +1532,13 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	return ovStepProgressed
 }
 
+func shouldForceDismissTopologyARetry(ovNode *RenderNode, ov *overlayCold) bool {
+	return ov.spec.modal &&
+		!ov.faultBoundaryID.Valid() &&
+		ov.faultDismiss == faultDismissRetrying &&
+		subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode))
+}
+
 func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *overlayScratch, ctx *overlayRunCtx, tx *presentRestartState) (needRestart bool) {
 	if _, dup := s.cleanVerified[ovNode.id]; dup {
 		return false
@@ -1523,7 +1551,7 @@ func (p *framePipeline) verifyCleanOverlayDescendants(ovNode *RenderNode, s *ove
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	p.recoverBoundaryCascadeTx(ovNode.parentPtr, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
+	p.recoverBoundaryCascadeTx(ovNode.parentPtr, recoveredToError(caught), ctx.baseTheme, ctx.baseDir, s, tx, overlayFaultCaptureCtx(s, ovNode))
 	ctx.res.mainRecovered = true
 	ctx.res.needMainRestart = true
 	return true
@@ -2903,13 +2931,7 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMainOnly, s, tx, capCtx); fbErr != nil {
-			nextCapCtx := faultModalCaptureCtx{scratch: capCtx.scratch}
-			if capCtx.failingOverlay != nil && !isDescendantOrSelf(capCtx.failingOverlay, bn) {
-				nextCapCtx.failingOverlay = capCtx.failingOverlay
-				nextCapCtx.failingPrivate = capCtx.failingPrivate
-			}
-			capCtx = nextCapCtx
+		if fbErr := p.recoverBoundaryTxCascade(bn, routedErr, baseTheme, baseDir, seedMainOnly, s, tx, &capCtx); fbErr != nil {
 			curNode = bn.parentPtr
 			curErr = fbErr
 			continue
@@ -2978,6 +3000,7 @@ func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode,
 		}
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
+		capCtx := overlayFaultCaptureCtx(s, ovNode)
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, stopAt, curErr)
 			if bn == nil {
@@ -2988,7 +3011,7 @@ func (p *framePipeline) runOverlayStylePhaseInternal(ovNode, stopAt *RenderNode,
 			}
 			p.frameRecoveryRounds++
 			recovered = true
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode}); fbErr != nil {
+			if fbErr := p.recoverBoundaryTxCascade(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, s, tx, &capCtx); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -3026,14 +3049,14 @@ func (p *framePipeline) layoutAndPlaceOverlay(ovNode *RenderNode, ov *overlayCol
 	// Consume any layout panic handed off from fast path before re-running one-shot Measure hooks.
 	if target, fpPep, ok := p.consumeFastPathPanic(tx, ovNode, true); ok {
 		p.resetLayoutTreeForRecovery()
-		p.recoverBoundaryCascadeTx(target, fpPep.err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
+		p.recoverBoundaryCascadeTx(target, fpPep.err, ctx.baseTheme, ctx.baseDir, s, tx, overlayFaultCaptureCtx(s, ovNode))
 		return overlayLayoutResult{needMainRestart: true}
 	}
 	res, pep := p.layoutAndPlaceOverlayCore(ovNode, ov, anchor, ctx)
 	if pep != nil {
 		// Unique t.layout was reset: recover boundary and escalate to rerun main Phase 3a + 3c.
 		p.resetLayoutTreeForRecovery()
-		p.recoverBoundaryCascadeTx(p.tree.arena.resolve(pep.nodeID), pep.err, ctx.baseTheme, ctx.baseDir, s, tx, faultModalCaptureCtx{scratch: s, failingOverlay: ovNode})
+		p.recoverBoundaryCascadeTx(p.tree.arena.resolve(pep.nodeID), pep.err, ctx.baseTheme, ctx.baseDir, s, tx, overlayFaultCaptureCtx(s, ovNode))
 		return overlayLayoutResult{needMainRestart: true}
 	}
 	return res
@@ -3451,6 +3474,10 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 	err := recoveredToError(panicVal)
 	curNode := ovNode.parentPtr
 	curErr := err
+	capCtx := overlayFaultCaptureCtx(nil, ovNode)
+	if prevCap := tx.takePaintCascadeCap(); prevCap.failingOverlay == ovNode {
+		capCtx.failingPrivate = capCtx.failingPrivate || prevCap.failingPrivate
+	}
 	for {
 		bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
 		if bn == nil {
@@ -3460,7 +3487,7 @@ func (p *framePipeline) paintOverlayLayerTx(sc *scene.Scene, ovNode *RenderNode,
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, p.tree.effectiveLayoutDir(), seedAllActiveOverlays, nil, tx, faultModalCaptureCtx{failingOverlay: ovNode}); fbErr != nil {
+		if fbErr := p.recoverBoundaryTxCascade(bn, routedErr, baseTheme, p.tree.effectiveLayoutDir(), seedAllActiveOverlays, nil, tx, &capCtx); fbErr != nil {
 			curNode = bn.parentPtr
 			curErr = fbErr
 			continue

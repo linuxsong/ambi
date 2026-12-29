@@ -146,6 +146,9 @@ func (p *framePipeline) canShortCircuitSingleOverlayVirtualScroll(n *RenderNode,
 		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
 			return false
 		}
+		if entry.readScrollOffset && entry.builtScrollOffset != sc.offset {
+			return false
+		}
 		if !nodeSubscriberIsMaterializedClean(entry.rowSub) {
 			return false
 		}

@@ -2291,16 +2291,18 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"blockedExtentIndex.blockHasPos": clsCompared,
 
 		// virtualRowEntry fields
-		"virtualRowEntry.index":        clsCompared,
-		"virtualRowEntry.rowKind":      clsCompared,
-		"virtualRowEntry.hasLayoutBox": clsCompared,
-		"virtualRowEntry.rowKey":       clsCompared,
-		"virtualRowEntry.nodeID":       clsCompared,
-		"virtualRowEntry.rowSub":       clsCompared,
-		"virtualRowEntry.lastLayoutW":  clsCompared,
-		"virtualRowEntry.lastLayoutH":  clsCompared,
-		"virtualRowEntry.lastPlacedX":  clsCompared,
-		"virtualRowEntry.lastPlacedY":  clsCompared,
+		"virtualRowEntry.index":             clsCompared,
+		"virtualRowEntry.rowKind":           clsCompared,
+		"virtualRowEntry.hasLayoutBox":      clsCompared,
+		"virtualRowEntry.readScrollOffset":  clsCompared,
+		"virtualRowEntry.rowKey":            clsCompared,
+		"virtualRowEntry.nodeID":            clsCompared,
+		"virtualRowEntry.rowSub":            clsCompared,
+		"virtualRowEntry.lastLayoutW":       clsCompared,
+		"virtualRowEntry.lastLayoutH":       clsCompared,
+		"virtualRowEntry.lastPlacedX":       clsCompared,
+		"virtualRowEntry.lastPlacedY":       clsCompared,
+		"virtualRowEntry.builtScrollOffset": clsCompared,
 
 		// virtualScrollPlacedSnapshot fields
 		"virtualScrollPlacedSnapshot.hostBounds":   clsCompared,
@@ -2539,6 +2541,24 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 				check: func() error {
 					return compareNodeIdentityAndScopes("vs/row0", mainVS.children[0], refVS.children[0], mainTree, refTree, map[*Ref]NodeID{})
 				},
+			},
+			{
+				name: "virtualRowEntry.readScrollOffset",
+				mutate: func() func() {
+					orig := refVS.virtualCold().mountedRows[0].readScrollOffset
+					refVS.virtualCold().mountedRows[0].readScrollOffset = !orig
+					return func() { refVS.virtualCold().mountedRows[0].readScrollOffset = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "virtualRowEntry.builtScrollOffset",
+				mutate: func() func() {
+					orig := refVS.virtualCold().mountedRows[0].builtScrollOffset
+					refVS.virtualCold().mountedRows[0].builtScrollOffset = Point{Y: orig.Y + 7}
+					return func() { refVS.virtualCold().mountedRows[0].builtScrollOffset = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
 			},
 			{
 				name: "nodeCold.virtualRowKey",

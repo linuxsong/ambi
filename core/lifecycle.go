@@ -112,7 +112,54 @@ const (
 	seedAllActiveOverlays
 )
 
-func (p *framePipeline) recoverBoundaryTx(
+func recordPurgedBoundaryMetaOnTx(bn *RenderNode, inCap faultModalCaptureCtx, tx *presentRestartState) {
+	survivingHostOvID := enclosingOverlayID(bn)
+	var meta purgedFaultMeta
+	collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+	for _, id := range inCap.deadBoundaryIDs {
+		meta.deadBoundaryIDs = appendUniqueNodeID(meta.deadBoundaryIDs, id)
+	}
+	for _, id := range inCap.deadOverlayIDs {
+		meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
+	}
+	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
+	entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
+	recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+	recordPurgedHostEntries(inCap.purgedRefs, inCap.purgedNodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+}
+
+func buildCascadeFaultCaptureCtx(
+	bn *RenderNode,
+	inCap faultModalCaptureCtx,
+	bnOwnedPrivate bool,
+	recordedPurged bool,
+	unrecordedMeta *purgedFaultMeta,
+	st *phase1State,
+) faultModalCaptureCtx {
+	next := faultModalCaptureCtx{scratch: inCap.scratch}
+	if inCap.failingOverlay != nil && !isDescendantOrSelf(inCap.failingOverlay, bn) {
+		next.failingOverlay = inCap.failingOverlay
+		next.failingPrivate = inCap.failingPrivate
+		if enclosingOverlay(bn) == inCap.failingOverlay {
+			fbPrivate := subtreeListHasPrivate(bn.children) || localStHasPrivateInLayer(inCap.failingOverlay, bn, st)
+			next.failingPrivate = next.failingPrivate || bnOwnedPrivate || fbPrivate
+		}
+	}
+	if !recordedPurged && unrecordedMeta != nil {
+		collectPurgedFaultMeta(bn.children, bn.id, nil, unrecordedMeta)
+		collectPurgedFaultMeta(st.claimedOrder, bn.id, nil, unrecordedMeta)
+		collectPurgedFaultMeta(st.detachedRoots, bn.id, st.activeNodes, unrecordedMeta)
+		mergePurgedHostMapsIntoMeta(st.purgedRefHosts, st.purgedNodeHosts, unrecordedMeta)
+		mergePurgedHostRemapsIntoMeta(st.purgedHostRemaps, unrecordedMeta)
+		next.purgedRefs = unrecordedMeta.refs
+		next.purgedNodeIDs = unrecordedMeta.nodeIDs
+		next.deadBoundaryIDs = unrecordedMeta.deadBoundaryIDs
+		next.deadOverlayIDs = unrecordedMeta.deadOverlayIDs
+	}
+	return next
+}
+
+func (p *framePipeline) recoverBoundaryTxCascade(
 	bn *RenderNode,
 	err error,
 	baseTheme *Theme,
@@ -120,31 +167,29 @@ func (p *framePipeline) recoverBoundaryTx(
 	seedMode boundarySeedMode,
 	s *overlayScratch,
 	tx *presentRestartState,
-	capCtx faultModalCaptureCtx,
+	capCtx *faultModalCaptureCtx,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
 	}
+	var inCap faultModalCaptureCtx
+	if capCtx != nil {
+		inCap = *capCtx
+	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
-	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx, tx)
-	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
-		survivingHostOvID := enclosingOverlayID(bn)
-		var meta purgedFaultMeta
-		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
-		for _, id := range capCtx.deadBoundaryIDs {
-			meta.deadBoundaryIDs = appendUniqueNodeID(meta.deadBoundaryIDs, id)
-		}
-		for _, id := range capCtx.deadOverlayIDs {
-			meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
-		}
-		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
-		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
-		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
-		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, inCap, tx)
+	bnOwnedPrivate := bn.flags&(flagOwnPrivate|flagPrivate) != 0 || subtreeListHasPrivate(bn.children)
+	recordedPurged := tx != nil && (captured != nil || enclosingOverlay(bn) != nil)
+	var unrecordedMeta purgedFaultMeta
+	if recordedPurged {
+		recordPurgedBoundaryMetaOnTx(bn, inCap, tx)
+	} else if tx != nil && capCtx != nil {
+		collectPurgedFaultMeta(bn.children, bn.id, nil, &unrecordedMeta)
+		mergeCapCtxPurgedIntoMeta(inCap, &unrecordedMeta)
 	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
@@ -216,6 +261,9 @@ func (p *framePipeline) recoverBoundaryTx(
 		}
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
+		if capCtx != nil {
+			*capCtx = buildCascadeFaultCaptureCtx(bn, inCap, bnOwnedPrivate, recordedPurged, &unrecordedMeta, st)
+		}
 		return fbErr
 	}
 	if trackPhase {

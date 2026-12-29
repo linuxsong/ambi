@@ -45,6 +45,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
 		p.resetLayoutTreeForRecovery()
+		var capCtx faultModalCaptureCtx
 		for {
 			bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
 			if bn == nil {
@@ -54,7 +55,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+			if fbErr := p.recoverBoundaryTxCascade(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, &capCtx); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -142,6 +143,7 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 		didReset = true
 		curNode := p.tree.arena.resolve(pep.nodeID)
 		curErr := pep.err
+		var capCtx faultModalCaptureCtx
 		for {
 			innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
 			if innerBN == nil {
@@ -151,7 +153,7 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+			if fbErr := p.recoverBoundaryTxCascade(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, &capCtx); fbErr != nil {
 				curNode = innerBN.parentPtr
 				curErr = fbErr
 				continue

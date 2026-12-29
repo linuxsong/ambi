@@ -12,11 +12,15 @@ import (
 
 const (
 	appRootPath    = dbus.ObjectPath("/org/a11y/atspi/accessible/root")
+	cachePath      = dbus.ObjectPath("/org/a11y/atspi/cache")
 	accessibleBase = dbus.ObjectPath("/org/a11y/atspi/accessible")
 	nullPath       = dbus.ObjectPath("/org/a11y/atspi/null")
 	nodePathPrefix = "/org/a11y/atspi/accessible/e"
 
 	socketIface       = "org.a11y.atspi.Socket"
+	cacheIface        = "org.a11y.atspi.Cache"
+	eventObjectIface  = "org.a11y.atspi.Event.Object"
+	eventWindowIface  = "org.a11y.atspi.Event.Window"
 	accessibleIface   = "org.a11y.atspi.Accessible"
 	applicationIface  = "org.a11y.atspi.Application"
 	componentIface    = "org.a11y.atspi.Component"
@@ -41,6 +45,7 @@ const (
 	errFailed           = "org.freedesktop.DBus.Error.Failed"
 
 	accessibleIfaceVersion      uint32 = 1
+	cacheIfaceVersion           uint32 = 2
 	componentIfaceVersion       uint32 = 1
 	actionIfaceVersion          uint32 = 1
 	valueIfaceVersion           uint32 = 1
@@ -74,6 +79,7 @@ type parsedPathKind uint8
 const (
 	pathInvalid parsedPathKind = iota
 	pathAppRoot
+	pathCache
 	pathAccessibleBase
 	pathEpochDir
 	pathWindowNode
@@ -121,6 +127,8 @@ func parseObjectPath(path dbus.ObjectPath) parsedPath {
 	switch path {
 	case appRootPath:
 		return parsedPath{kind: pathAppRoot}
+	case cachePath:
+		return parsedPath{kind: pathCache}
 	case accessibleBase:
 		return parsedPath{kind: pathAccessibleBase}
 	}

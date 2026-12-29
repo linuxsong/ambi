@@ -37,8 +37,125 @@ type scrollbarAxisState struct {
 	wasHeld     bool
 }
 
+type scrollbarAffine2D struct {
+	a, b, c, d, tx, ty float64
+}
+
+func identityScrollbarAffine2D() scrollbarAffine2D {
+	return scrollbarAffine2D{a: 1, d: 1}
+}
+
+func (m scrollbarAffine2D) isLinearIdentity() bool {
+	return m.a == 1 && m.b == 0 && m.c == 0 && m.d == 1
+}
+
+func (m scrollbarAffine2D) isFinite() bool {
+	return isFinite64(m.a) && isFinite64(m.b) && isFinite64(m.c) && isFinite64(m.d) && isFinite64(m.tx) && isFinite64(m.ty)
+}
+
+func (m scrollbarAffine2D) translate(dx, dy float32) scrollbarAffine2D {
+	dx64, dy64 := float64(dx), float64(dy)
+	return scrollbarAffine2D{
+		a:  m.a,
+		b:  m.b,
+		c:  m.c,
+		d:  m.d,
+		tx: m.tx + m.a*dx64 + m.c*dy64,
+		ty: m.ty + m.b*dx64 + m.d*dy64,
+	}
+}
+
+func (m scrollbarAffine2D) concatEffect(origin Point, es, er float32) scrollbarAffine2D {
+	ox, oy := float64(origin.X), float64(origin.Y)
+	s := float64(es)
+	var m00, m01, m10, m11 float64
+	if er == 0 {
+		m00, m01 = s, 0
+		m10, m11 = 0, s
+	} else {
+		sin, cos := math.Sincos(float64(er))
+		m00, m01 = s*cos, -s*sin
+		m10, m11 = s*sin, s*cos
+	}
+	etx := ox - (m00*ox + m01*oy)
+	ety := oy - (m10*ox + m11*oy)
+	return scrollbarAffine2D{
+		a:  m.a*m00 + m.c*m10,
+		b:  m.b*m00 + m.d*m10,
+		c:  m.a*m01 + m.c*m11,
+		d:  m.b*m01 + m.d*m11,
+		tx: m.a*etx + m.c*ety + m.tx,
+		ty: m.b*etx + m.d*ety + m.ty,
+	}
+}
+
+func (m scrollbarAffine2D) invert() (scrollbarAffine2D, bool) {
+	if !m.isFinite() {
+		return scrollbarAffine2D{}, false
+	}
+	det := m.a*m.d - m.b*m.c
+	if !(det > 0) || math.IsInf(det, 0) {
+		return scrollbarAffine2D{}, false
+	}
+	invDet := 1.0 / det
+	ia := m.d * invDet
+	ib := -m.b * invDet
+	ic := -m.c * invDet
+	id := m.a * invDet
+	res := scrollbarAffine2D{
+		a:  ia,
+		b:  ib,
+		c:  ic,
+		d:  id,
+		tx: -(ia*m.tx + ic*m.ty),
+		ty: -(ib*m.tx + id*m.ty),
+	}
+	if !res.isFinite() {
+		return scrollbarAffine2D{}, false
+	}
+	return res, true
+}
+
+func (m scrollbarAffine2D) apply(pt Point) (Point, bool) {
+	if !isFinite(pt.X) || !isFinite(pt.Y) {
+		return Point{}, false
+	}
+	x := m.a*float64(pt.X) + m.c*float64(pt.Y) + m.tx
+	y := m.b*float64(pt.X) + m.d*float64(pt.Y) + m.ty
+	fx, okX := finiteFloat32From64(x)
+	fy, okY := finiteFloat32From64(y)
+	if !okX || !okY {
+		return Point{}, false
+	}
+	return Point{X: fx, Y: fy}, true
+}
+
+func (m scrollbarAffine2D) mapRectAABB(r Rect) (Rect, bool) {
+	if r.Empty() {
+		return Rect{}, false
+	}
+	corners, ok := rectCornersFinite(r)
+	if !ok {
+		return Rect{}, false
+	}
+	var mapped [4]Point
+	for i, c := range corners {
+		mp, okPt := m.apply(c)
+		if !okPt {
+			return Rect{}, false
+		}
+		mapped[i] = mp
+	}
+	pad := float64(0)
+	if !m.isLinearIdentity() {
+		pad = 1
+	}
+	return aabbFromMappedCorners(mapped, pad)
+}
+
 type scrollbarAxisGeom struct {
 	ok            bool
+	localLogical  bool
 	localPhysRect Rect
 	physRadius    float32
 	winHitRect    Rect
@@ -96,6 +213,8 @@ type presentedScrollbarClip struct {
 	winBounds Rect
 	borderW   [4]float32
 	radii     [4]float32
+	invXF     scrollbarAffine2D
+	hasXF     bool
 }
 
 type presentedScrollbarAxis struct {
@@ -106,6 +225,8 @@ type presentedScrollbarAxis struct {
 	winThumbRect Rect
 	clipStart    uint32
 	clipCount    uint16
+	invXF        scrollbarAffine2D
+	hasXF        bool
 }
 
 type presentedScrollbarOccluder struct {
@@ -114,6 +235,8 @@ type presentedScrollbarOccluder struct {
 	radii      [4]float32
 	clipStart  uint32
 	clipCount  uint16
+	invXF      scrollbarAffine2D
+	hasXF      bool
 }
 
 type presentedScrollbarSnapshot struct {
@@ -148,6 +271,8 @@ type scrollbarPaintState struct {
 	pendingFlashScrollIDs []NodeID
 
 	recordSnap       bool
+	curXF            scrollbarAffine2D
+	effectDepth      int
 	scrollShiftStack []Point
 	clipStack        []presentedScrollbarClip
 
@@ -271,6 +396,13 @@ func scrollbarCandidateBetter(cand, best scrollbarHitCandidate) bool {
 }
 
 func pointInPresentedClip(c presentedScrollbarClip, pt Point) bool {
+	if c.hasXF {
+		var ok bool
+		pt, ok = c.invXF.apply(pt)
+		if !ok {
+			return false
+		}
+	}
 	if c.borderW != ([4]float32{}) {
 		return pointInInsetRoundedClip(c.winBounds, c.borderW, c.radii, pt)
 	}
@@ -296,7 +428,15 @@ func presentedAxisOccluded(snap *presentedScrollbarSnapshot, axOrder uint32, pt 
 		if occ.paintOrder <= axOrder {
 			break
 		}
-		if pointInRoundedRect(occ.winBounds, occ.radii, pt) &&
+		testPt := pt
+		if occ.hasXF {
+			var ok bool
+			testPt, ok = occ.invXF.apply(pt)
+			if !ok {
+				continue
+			}
+		}
+		if pointInRoundedRect(occ.winBounds, occ.radii, testPt) &&
 			pointMatchesPresentedClips(snap.clips, occ.clipStart, occ.clipCount, pt) {
 			return true
 		}
@@ -313,7 +453,15 @@ func hitTestPresentedScrollbar(snap *presentedScrollbarSnapshot, pt Point) (pres
 	found := false
 	for i := range snap.axes {
 		ax := snap.axes[i]
-		if !ax.winHitRect.Contains(pt) || !pointMatchesPresentedClips(snap.clips, ax.clipStart, ax.clipCount, pt) {
+		testPt := pt
+		if ax.hasXF {
+			var ok bool
+			testPt, ok = ax.invXF.apply(pt)
+			if !ok {
+				continue
+			}
+		}
+		if !ax.winHitRect.Contains(testPt) || !pointMatchesPresentedClips(snap.clips, ax.clipStart, ax.clipCount, pt) {
 			continue
 		}
 		if presentedAxisOccluded(snap, ax.paintOrder, pt) {
@@ -324,7 +472,7 @@ func hitTestPresentedScrollbar(snap *presentedScrollbarSnapshot, pt Point) (pres
 			axis:       ax.axis,
 			paintOrder: ax.paintOrder,
 			visible:    true,
-			inThumb:    pointInScrollbarThumbBand(ax.axis, ax.winHitRect, ax.winThumbRect, pt),
+			inThumb:    pointInScrollbarThumbBand(ax.axis, ax.winHitRect, ax.winThumbRect, testPt),
 		}
 		if !found || scrollbarCandidateBetter(cand, bestCand) {
 			best = ax
@@ -356,6 +504,77 @@ func nodeAndAncestorsWindowInnerClipContains(t *treeStore, node *RenderNode, pt 
 	return true
 }
 
+// mapWindowPointToNodeChecked maps winPt into target's local hit-testing space
+// while verifying every clipping node along the same-layer chain (including target).
+func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) (Point, bool) {
+	if t == nil || target == nil || target.flags&flagDead != 0 || !isFinite(winPt.X) || !isFinite(winPt.Y) {
+		return Point{}, false
+	}
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain := chainBuf[:0]
+	for cur := target; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagDead != 0 {
+			return Point{}, false
+		}
+		chain = append(chain, cur)
+	}
+	var phys physEffectState
+	if len(chain) > 0 {
+		phys = newPhysEffectState(layerRootViewport(chain[len(chain)-1]), t.presentedScale)
+	}
+	pt := winPt
+	for i, cur := range slices.Backward(chain) {
+		var ok bool
+		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
+		if !ok {
+			return Point{}, false
+		}
+		if es, er, effActive := nodeVisualEffect(cur); effActive {
+			if cur.hitExtent.Empty() {
+				return Point{}, false
+			}
+			pt, ok = unmapPointByEffect(cur, es, er, pt)
+			if !ok {
+				return Point{}, false
+			}
+		}
+		if cur.flags&flagClips != 0 {
+			rs, _ := cur.effectiveResolvedStyle()
+			dir := cur.effectiveLayoutDir()
+			if !pointInInsetRoundedClip(cur.bounds, resolvedBorderWidths(rs, dir), resolvedRadii(rs, dir), pt) {
+				return Point{}, false
+			}
+		}
+		if i > 0 {
+			phys, ok = phys.stepScroll(cur)
+			if !ok {
+				return Point{}, false
+			}
+			if cur.flags&flagScrollable != 0 {
+				if sc := cur.scrollCold(); sc != nil {
+					pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
+				}
+			}
+		}
+	}
+	if !isFinite(pt.X) || !isFinite(pt.Y) {
+		return Point{}, false
+	}
+	return pt, true
+}
+
+func resolveScrollbarHoverPoint(t *treeStore, cur *RenderNode, geoms [2]scrollbarAxisGeom, pt Point) (Point, bool) {
+	useLocal := (geoms[scrollbarVertical].ok && geoms[scrollbarVertical].localLogical) ||
+		(geoms[scrollbarHorizontal].ok && geoms[scrollbarHorizontal].localLogical)
+	if useLocal {
+		return mapWindowPointToNodeChecked(t, cur, pt)
+	}
+	if !nodeAndAncestorsWindowInnerClipContains(t, cur, pt) {
+		return Point{}, false
+	}
+	return pt, true
+}
+
 func resolveLiveScrollbarTarget(
 	t *treeStore,
 	rawHit *RenderNode,
@@ -377,14 +596,21 @@ func resolveLiveScrollbarTarget(
 			continue
 		}
 		sc := cur.scrollCold()
-		if sc == nil || !nodeAndAncestorsWindowInnerClipContains(t, cur, pt) {
+		if sc == nil {
 			continue
 		}
 		rs, _ := cur.effectiveResolvedStyle()
 		geoms := computeScrollbarGeometry(t, cur, rs, scale, [2]bool{})
+		if !geoms[scrollbarVertical].ok && !geoms[scrollbarHorizontal].ok {
+			continue
+		}
+		testPt, ok := resolveScrollbarHoverPoint(t, cur, geoms, pt)
+		if !ok {
+			continue
+		}
 		for ax := range scrollbarAxis(2) {
 			geom := geoms[ax]
-			if !geom.ok || geom.trackSpan <= 0 || !geom.winHitRect.Contains(pt) {
+			if !geom.ok || geom.trackSpan <= 0 || !geom.winHitRect.Contains(testPt) {
 				continue
 			}
 			visible := sc.scrollbar[ax].lastOpacity > 0
@@ -396,7 +622,7 @@ func resolveLiveScrollbarTarget(
 				axis:       ax,
 				paintOrder: depthOrder,
 				visible:    visible,
-				inThumb:    pointInScrollbarThumbBand(ax, geom.winHitRect, geom.winThumbRect, pt),
+				inThumb:    pointInScrollbarThumbBand(ax, geom.winHitRect, geom.winThumbRect, testPt),
 			}
 			if !found || scrollbarCandidateBetter(cand, best) {
 				best = cand
@@ -462,18 +688,17 @@ func horizontalScrollbarTrack(winVisPB Rect, dir LayoutDirection, hasVertical bo
 	}, true
 }
 
-func buildScrollbarAxisGeom(
+func computeScrollbarThumbRect(
 	axis scrollbarAxis,
-	winTrack Rect,
+	track Rect,
 	view, minOff, maxOff, offset float32,
-	s, ancPhysShiftX, ancPhysShiftY float32,
 	active bool,
-) scrollbarAxisGeom {
-	trackLen := winTrack.Height
-	trackOrigin := winTrack.Y
+) (rawThumb Rect, trackSpan float32) {
+	trackLen := track.Height
+	trackOrigin := track.Y
 	if axis == scrollbarHorizontal {
-		trackLen = winTrack.Width
-		trackOrigin = winTrack.X
+		trackLen = track.Width
+		trackOrigin = track.X
 	}
 	contentSpan := view + (maxOff - minOff)
 	thumbLen := trackLen
@@ -481,29 +706,37 @@ func buildScrollbarAxisGeom(
 		minLen := min(scrollbarMinThumbLen, trackLen)
 		thumbLen = clampScrollAxis(trackLen*view/contentSpan, minLen, trackLen)
 	}
-	trackSpan := max(float32(0), trackLen-thumbLen)
+	trackSpan = max(float32(0), trackLen-thumbLen)
 	ratio := clamp01Finite((offset - minOff) / (maxOff - minOff))
 	thumbW := scrollbarRestThumbWidth
 	if active {
 		thumbW = scrollbarActiveThumbWidth
 	}
 	inset := (scrollbarTrackWidth - thumbW) * 0.5
-	var rawWinThumb Rect
 	if axis == scrollbarHorizontal {
-		rawWinThumb = Rect{
+		return Rect{
 			X:      trackOrigin + ratio*trackSpan,
-			Y:      winTrack.Y + inset,
+			Y:      track.Y + inset,
 			Width:  thumbLen,
 			Height: thumbW,
-		}
-	} else {
-		rawWinThumb = Rect{
-			X:      winTrack.X + inset,
-			Y:      trackOrigin + ratio*trackSpan,
-			Width:  thumbW,
-			Height: thumbLen,
-		}
+		}, trackSpan
 	}
+	return Rect{
+		X:      track.X + inset,
+		Y:      trackOrigin + ratio*trackSpan,
+		Width:  thumbW,
+		Height: thumbLen,
+	}, trackSpan
+}
+
+func buildScrollbarAxisGeom(
+	axis scrollbarAxis,
+	winTrack Rect,
+	view, minOff, maxOff, offset float32,
+	s, ancPhysShiftX, ancPhysShiftY float32,
+	active bool,
+) scrollbarAxisGeom {
+	rawWinThumb, trackSpan := computeScrollbarThumbRect(axis, winTrack, view, minOff, maxOff, offset, active)
 	winPhysX0 := float32(math.Round(float64(rawWinThumb.X) * float64(s)))
 	winPhysY0 := float32(math.Round(float64(rawWinThumb.Y) * float64(s)))
 	winPhysX1 := float32(math.Round(float64(rawWinThumb.X+rawWinThumb.Width) * float64(s)))
@@ -536,7 +769,93 @@ func buildScrollbarAxisGeom(
 	}
 }
 
+func buildLocalScrollbarAxisGeom(
+	axis scrollbarAxis,
+	localTrack Rect,
+	view, minOff, maxOff, offset float32,
+	active bool,
+) scrollbarAxisGeom {
+	rawThumb, trackSpan := computeScrollbarThumbRect(axis, localTrack, view, minOff, maxOff, offset, active)
+	return scrollbarAxisGeom{
+		ok:           true,
+		localLogical: true,
+		physRadius:   min(rawThumb.Width, rawThumb.Height) * 0.5,
+		winHitRect:   localTrack,
+		winThumbRect: rawThumb,
+		trackSpan:    trackSpan,
+	}
+}
+
+func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
+	top := chain[len(chain)-1]
+	clip := layerRootViewport(top)
+	if clip.Empty() {
+		return Rect{}, false
+	}
+	phys := newPhysEffectState(clip, s)
+	for i, cur := range slices.Backward(chain) {
+		es, er, effActive := nodeVisualEffect(cur)
+		var ok bool
+		phys, _, ok = phys.stepNode(cur, wantScaleLayer(cur))
+		if !ok || (effActive && cur.inkBounds.Empty()) {
+			return Rect{}, false
+		}
+		if effActive {
+			clip = unmapRectByEffectExact(cur, es, er, clip)
+			if clip.Empty() {
+				return Rect{}, false
+			}
+		}
+		if i == 0 {
+			continue
+		}
+		phys, ok = phys.stepScroll(cur)
+		if !ok {
+			return Rect{}, false
+		}
+		if cur.flags&flagClips != 0 {
+			ancRS, _ := cur.effectiveResolvedStyle()
+			ancBW := resolvedBorderWidths(ancRS, cur.effectiveLayoutDir())
+			clip = clip.Intersect(paddingBoxRect(cur.bounds, ancBW))
+			if clip.Empty() {
+				return Rect{}, false
+			}
+		}
+		if cur.flags&flagScrollable != 0 && clip != unboundedClipRect {
+			if ancSc := cur.scrollCold(); ancSc != nil {
+				sh := ancSc.presentedScrollShift(s)
+				clip.X += sh.X
+				clip.Y += sh.Y
+			}
+		}
+	}
+	return clip, true
+}
+
+func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
+	clip, ok := computeNodeLocalClip25D(chain, s, wantScaleLayer)
+	if !ok {
+		return Rect{}, false
+	}
+	localVisPB := pb.Intersect(clip)
+	if localVisPB.Empty() {
+		return Rect{}, false
+	}
+	return localVisPB, true
+}
+
 func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
+	return computeScrollbarGeometryWith(t, n, rs, scale, active, nodeHasLiveMovingScale)
+}
+
+func computeScrollbarGeometryWith(
+	t *treeStore,
+	n *RenderNode,
+	rs *resolvedStyle,
+	scale float32,
+	active [2]bool,
+	wantScaleLayer func(*RenderNode) bool,
+) [2]scrollbarAxisGeom {
 	if n == nil || n.flags&(flagDead|flagHidden|flagCollapsed) != 0 || n.flags&flagScrollable == 0 {
 		return [2]scrollbarAxisGeom{}
 	}
@@ -550,6 +869,37 @@ func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, sc
 	pb := paddingBoxRect(n.bounds, borderW)
 	if pb.Empty() {
 		return [2]scrollbarAxisGeom{}
+	}
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, has25D := appendSameLayerChain(chainBuf[:0], n)
+	canDrawY := sc.canScrollY && sc.max.Y > sc.min.Y && effectiveScrollbarVisibility(n, rs, scrollbarVertical) != ScrollbarVisibilityHidden
+	canDrawX := sc.canScrollX && sc.max.X > sc.min.X && effectiveScrollbarVisibility(n, rs, scrollbarHorizontal) != ScrollbarVisibilityHidden
+	if !canDrawY && !canDrawX {
+		return [2]scrollbarAxisGeom{}
+	}
+	if has25D {
+		localVisPB, ok := computeScrollbarLocalVisPB25D(chain, pb, s, wantScaleLayer)
+		if !ok {
+			return [2]scrollbarAxisGeom{}
+		}
+		var geoms [2]scrollbarAxisGeom
+		if canDrawY {
+			if vTrack, ok := verticalScrollbarTrack(pb, localVisPB, dir); ok {
+				geoms[scrollbarVertical] = buildLocalScrollbarAxisGeom(
+					scrollbarVertical, vTrack, sc.viewport.Height, sc.min.Y, sc.max.Y, sc.offset.Y,
+					active[scrollbarVertical],
+				)
+			}
+		}
+		if canDrawX {
+			if hTrack, ok := horizontalScrollbarTrack(localVisPB, dir, geoms[scrollbarVertical].ok); ok {
+				geoms[scrollbarHorizontal] = buildLocalScrollbarAxisGeom(
+					scrollbarHorizontal, hTrack, sc.viewport.Width, sc.min.X, sc.max.X, sc.offset.X,
+					active[scrollbarHorizontal],
+				)
+			}
+		}
+		return geoms
 	}
 	winPB := pb
 	var ancPhysShiftX, ancPhysShiftY float32
@@ -577,7 +927,7 @@ func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, sc
 		return [2]scrollbarAxisGeom{}
 	}
 	var geoms [2]scrollbarAxisGeom
-	if sc.canScrollY && sc.max.Y > sc.min.Y && effectiveScrollbarVisibility(n, rs, scrollbarVertical) != ScrollbarVisibilityHidden {
+	if canDrawY {
 		if vTrack, ok := verticalScrollbarTrack(winPB, winVisPB, dir); ok {
 			geoms[scrollbarVertical] = buildScrollbarAxisGeom(
 				scrollbarVertical, vTrack, sc.viewport.Height, sc.min.Y, sc.max.Y, sc.offset.Y,
@@ -585,7 +935,7 @@ func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, sc
 			)
 		}
 	}
-	if sc.canScrollX && sc.max.X > sc.min.X && effectiveScrollbarVisibility(n, rs, scrollbarHorizontal) != ScrollbarVisibilityHidden {
+	if canDrawX {
 		if hTrack, ok := horizontalScrollbarTrack(winVisPB, dir, geoms[scrollbarVertical].ok); ok {
 			geoms[scrollbarHorizontal] = buildScrollbarAxisGeom(
 				scrollbarHorizontal, hTrack, sc.viewport.Width, sc.min.X, sc.max.X, sc.offset.X,

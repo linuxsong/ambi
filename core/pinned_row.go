@@ -597,7 +597,9 @@ func (t *treeStore) reconcilePinnedRow(st *phase1State, elem *PinnedRowElement, 
 	if created {
 		node = st.allocNode(kindPinnedRow)
 	}
-	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
+	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, elem.interact, migrated)
+	childPrevText := prevNodeEffectiveRawTextColor(t, node, nodePrevText)
+	childPrevTheme := prevNodePresentedTheme(t, node, nodePrevTheme)
 	t.syncDivObserverConfig(node, elem.interact)
 
 	startCount := max(elem.spec.StartCount, 0)
@@ -619,12 +621,12 @@ func (t *treeStore) reconcilePinnedRow(st *phase1State, elem *PinnedRowElement, 
 	} else if specChanged {
 		t.markDirty(node, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 	}
-	t.syncNodeStyle(node, elem.style, elem.paint)
+	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 
 	oldChildren := node.children
 	if len(elem.children) > 0 || len(oldChildren) > 0 {
 		childCx := childCxForNode(rc.cx, node)
-		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated, rc.nodePath)
+		newChildren := t.reconcileContainerChildren(st, node, childCx, elem.children, oldChildren, migrated || rc.parentMigrated, rc.nodePath, childPrevText, childPrevTheme)
 		if !slices.Equal(oldChildren, newChildren) {
 			if pr.prevProjection.valid && (pr.prevProjection.sourceID != 0 || pr.prevProjection.hasFrozenDx) {
 				t.capturePinnedRowReorderedPrevOps(node, oldChildren, newChildren)
@@ -2248,7 +2250,7 @@ func (p *framePipeline) paintPinnedCenterPassTx(
 	}
 	sc.PushClip(toSceneRect(centerClip))
 	defer sc.PopClip()
-	p.pushPresentedRectClip(shiftLocalRectByAncestors(centerClip, p.scrollbar.scrollShiftStack))
+	p.pushPresentedRectClip(centerClip)
 	defer p.popPresentedClip()
 	for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
 		p.paintNodeWithPrivacyTx(sc, n.children[idx], nodeTheme, effOpacity, centerVP, scale, tx, exemptPrivacy)
@@ -2281,8 +2283,10 @@ func (p *framePipeline) paintPinnedTrackPassTx(
 	}
 	if dx := m.zoneLogicalDx(zone); dx != 0 {
 		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		prevCurXF := p.scrollbar.curXF
 		p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, Point{X: -dx, Y: 0})
-		defer p.restoreScrollShiftLen(prevShiftLen)
+		p.scrollbar.curXF = prevCurXF.translate(dx, 0)
+		defer p.restoreScrollbarScrollState(prevShiftLen, prevCurXF)
 	}
 	backdropRect := Rect{
 		X:      zoneMinX,
@@ -2296,7 +2300,7 @@ func (p *framePipeline) paintPinnedTrackPassTx(
 			Bounds: toSceneRect(backdropRect),
 			Fill:   toSceneColor(bg),
 		})
-		p.recordPresentedOccluder(shiftLocalRectByAncestors(backdropRect, p.scrollbar.scrollShiftStack), [4]float32{})
+		p.recordPresentedOccluder(backdropRect, [4]float32{})
 		if isPrivate {
 			sc.AddPrivateMask(toSceneRect(backdropRect))
 		}
@@ -2355,11 +2359,11 @@ func paintPinnedEdgeShadow(sc *scene.Scene, x0, y0, shadowW, height, sepW float3
 	}
 }
 
-func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float32, childViewport Rect, scale float32) bool {
+func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float32, childViewport Rect, scale float32, phys physEffectState) bool {
 	m := computePinnedRowMetrics(p.tree, n, scale)
 	if !m.active {
 		for _, ch := range n.children {
-			if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale) {
+			if p.walkCanvasCheckSubtree(ch, effOpacity, childViewport, scale, phys) {
 				return true
 			}
 		}
@@ -2367,20 +2371,20 @@ func (p *framePipeline) walkPinnedRowCanvasCheck(n *RenderNode, effOpacity float
 	}
 	if centerVP, ok := pinnedCenterViewport(m, childViewport); ok {
 		for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
-			if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, centerVP, scale) {
+			if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, centerVP, scale, phys) {
 				return true
 			}
 		}
 	}
 	startVP := pinnedTrackViewport(m, pinnedZoneStart, childViewport)
 	for idx := range m.geom.startEndIdx {
-		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, startVP, scale) {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, startVP, scale, phys) {
 			return true
 		}
 	}
 	endVP := pinnedTrackViewport(m, pinnedZoneEnd, childViewport)
 	for idx := m.geom.endStartIdx; idx < len(n.children); idx++ {
-		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, endVP, scale) {
+		if p.walkCanvasCheckSubtree(n.children[idx], effOpacity, endVP, scale, phys) {
 			return true
 		}
 	}
@@ -2402,7 +2406,7 @@ func (p *framePipeline) recordZeroOpacityPinnedRowOccluders(n *RenderNode, scale
 			Width:  m.centerClipRight - m.centerClipLeft,
 			Height: 2 * unboundedClipCoord,
 		}
-		p.pushPresentedRectClip(shiftLocalRectByAncestors(centerClip, p.scrollbar.scrollShiftStack))
+		p.pushPresentedRectClip(centerClip)
 		for idx := m.geom.startEndIdx; idx < m.geom.endStartIdx; idx++ {
 			p.recordZeroOpacityOccluders(n.children[idx], scale)
 		}
@@ -2417,10 +2421,12 @@ func (p *framePipeline) recordZeroOpacityPinnedTrackOccluders(n *RenderNode, m p
 	if !hasZone {
 		return
 	}
-	prevShiftLen := len(p.scrollbar.scrollShiftStack)
 	if dx := m.zoneLogicalDx(zone); dx != 0 {
+		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		prevCurXF := p.scrollbar.curXF
 		p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, Point{X: -dx, Y: 0})
-		defer p.restoreScrollShiftLen(prevShiftLen)
+		p.scrollbar.curXF = prevCurXF.translate(dx, 0)
+		defer p.restoreScrollbarScrollState(prevShiftLen, prevCurXF)
 	}
 	for idx := startIdx; idx < endIdx; idx++ {
 		p.recordZeroOpacityOccluders(n.children[idx], scale)
@@ -2429,7 +2435,7 @@ func (p *framePipeline) recordZeroOpacityPinnedTrackOccluders(n *RenderNode, m p
 
 // --- HitTest ---
 
-func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point) *RenderNode {
+func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point, phys physEffectState) *RenderNode {
 	var scale float32 = 1
 	if t != nil {
 		scale = normalizeScale(t.presentedScale)
@@ -2437,7 +2443,7 @@ func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point) *RenderNode {
 	m := computePinnedRowMetrics(t, row, scale)
 	if !m.active {
 		for _, ch := range slices.Backward(row.children) {
-			if hit := hitTestNode(t, ch, pt); hit != nil {
+			if hit := hitTestNode(t, ch, pt, phys); hit != nil {
 				return hit
 			}
 		}
@@ -2445,19 +2451,19 @@ func hitTestPinnedRow(t *treeStore, row *RenderNode, pt Point) *RenderNode {
 	}
 	endPt := Point{X: m.unprojectZonePtX(pinnedZoneEnd, pt.X), Y: pt.Y}
 	for idx := len(row.children) - 1; idx >= m.geom.endStartIdx; idx-- {
-		if hit := hitTestNode(t, row.children[idx], endPt); hit != nil {
+		if hit := hitTestNode(t, row.children[idx], endPt, phys); hit != nil {
 			return hit
 		}
 	}
 	startPt := Point{X: m.unprojectZonePtX(pinnedZoneStart, pt.X), Y: pt.Y}
 	for idx := m.geom.startEndIdx - 1; idx >= 0; idx-- {
-		if hit := hitTestNode(t, row.children[idx], startPt); hit != nil {
+		if hit := hitTestNode(t, row.children[idx], startPt, phys); hit != nil {
 			return hit
 		}
 	}
 	if pt.X >= m.centerClipLeft && pt.X < m.centerClipRight {
 		for idx := m.geom.endStartIdx - 1; idx >= m.geom.startEndIdx; idx-- {
-			if hit := hitTestNode(t, row.children[idx], pt); hit != nil {
+			if hit := hitTestNode(t, row.children[idx], pt, phys); hit != nil {
 				return hit
 			}
 		}

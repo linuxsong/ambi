@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
@@ -1185,6 +1186,263 @@ func TestPainterTextColorLiveInheritedThemeAndInactiveGuard(t *testing.T) {
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after Painter.TextColor theme switch: %v", err)
 	}
+}
+
+// #25: TestCanvasNonOracleDelayAndOracleCommittedTapeDrift verifies escaped Painter safety
+// after resetAfterPaint(), non-Oracle Canvas Delay wake, Oracle verifyCanvasDelayWakes,
+// root->nil clearEmptyCanvasState both branches, rewindCanvasPaintTx delayLogLen rollback,
+// and committed canvas tape drift detection for delayWakeAt, motionMode, and motionEpoch.
+func TestCanvasNonOracleDelayAndOracleCommittedTapeDrift(t *testing.T) {
+	t.Parallel()
+
+	t.Run("escaped_painter_inert_and_non_oracle_canvas_delay_wakes_on_due", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		var escaped *Painter
+		var lastVal float32 = -1
+		draws := 0
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				anim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(60*time.Millisecond).Ease(Linear))
+				return Canvas(func(p *Painter) {
+					escaped = p
+					draws++
+					lastVal = anim.Value(p)
+					p.FillRect(0, 0, 20, 20, RGB(0x2266aa))
+				}).Style(NewStyle().Width(60).Height(40).Build())
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Escaped Painter after resetAfterPaint() must be completely inert and zero-panic.
+		if escaped == nil {
+			t.Fatal("expected captured Painter")
+		}
+		if v := anim.Value(escaped); v != 100 {
+			t.Fatalf("escaped Painter anim.Value = %v, want fallback targetRaw 100", v)
+		}
+		if anim.Animating(escaped) {
+			t.Fatal("escaped Painter anim.Animating must return false")
+		}
+		escaped.wakeAt(time.Now().Add(time.Second))
+		_ = escaped.motionMode()
+		_ = escaped.motionEpoch()
+
+		if hc.Animating() {
+			t.Fatal("non-Oracle Canvas in pure Delay must report Animating() == false")
+		}
+		if !hasDedicatedDelayTimer(hc.win) {
+			t.Fatal("non-Oracle Canvas in pure Delay must arm dedicated AnimDelayWake timer")
+		}
+		if lastVal != 0 {
+			t.Fatalf("during delay lastVal = %v, want 0", lastVal)
+		}
+
+		// Advance past 60ms delay into interpolation (t=110ms => ~50).
+		hc.Advance(110 * time.Millisecond)
+		if !hc.Animating() {
+			t.Fatal("expected Animating() == true after non-Oracle Canvas delay expired")
+		}
+		if lastVal <= 20 || lastVal >= 80 {
+			t.Fatalf("non-Oracle Canvas mid-interpolation lastVal = %v, want ~50", lastVal)
+		}
+	})
+
+	t.Run("oracle_verifyCanvasDelayWakes_clearEmpty_rewind_and_committed_tape_drift", func(t *testing.T) {
+		t.Parallel()
+		var anim Animated[float32]
+		failSecond := NewState(false)
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			anim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(80*time.Millisecond).Ease(Linear))
+			return Column(
+				Canvas(func(p *Painter) {
+					_ = anim.Value(p)
+					p.FillRect(0, 0, 20, 20, RGB(0x3377bb))
+				}).Style(NewStyle().Width(40).Height(20).Build()),
+				ErrorBoundary(
+					func(*Cx) Element {
+						return Canvas(func(p *Painter) {
+							_ = anim.Value(p)
+							if failSecond.Get(p) {
+								panic(errors.New("canvas paint panic to trigger rewindCanvasPaintTx"))
+							}
+							p.FillRect(0, 0, 20, 20, RGB(0xbb3333))
+						}).Style(NewStyle().Width(40).Height(20).Build())
+					},
+					func(_ error, _ func()) Element {
+						return Div().Style(NewStyle().Width(40).Height(20).Build())
+					},
+				),
+			)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Trigger rewindCanvasPaintTx (including delayLogLen rewind) via ErrorBoundary catch in paint.
+		failSecond.Set(true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		// Verify committed canvas tape drift checks for delayWakeAt, motionMode, and motionEpoch.
+		pipe := hc.pipeline()
+		t0 := pipe.now
+		baseRec := &canvasSceneRecording{
+			now:         t0,
+			delayWakeAt: t0.Add(50 * time.Millisecond),
+			motionMode:  platform.MotionFull,
+			motionEpoch: pipe.effectiveMotionEpoch(),
+		}
+		pipe.oracle = &frameOracleRun{vrc: &verifyReadContext{app: hc.app, now: t0}}
+		defer func() { pipe.oracle = nil }()
+
+		// delayWakeAt reached -> panic mismatch
+		pipe.now = t0.Add(50 * time.Millisecond)
+		if !recoverPanic(func() { pipe.verifyCommittedCanvasDynamicInputs("/c", baseRec) }) {
+			t.Fatal("expected mismatch panic when committed canvas delayWakeAt reached")
+		}
+		pipe.now = t0
+
+		// motionMode drifted -> panic mismatch
+		badMode := *baseRec
+		badMode.motionMode = platform.MotionWithoutMovement
+		if !recoverPanic(func() { pipe.verifyCommittedCanvasDynamicInputs("/c", &badMode) }) {
+			t.Fatal("expected mismatch panic when committed canvas motionMode drifted")
+		}
+
+		// motionEpoch drifted -> panic mismatch
+		badEpoch := *baseRec
+		badEpoch.motionEpoch.movementVersion++
+		if !recoverPanic(func() { pipe.verifyCommittedCanvasDynamicInputs("/c", &badEpoch) }) {
+			t.Fatal("expected mismatch panic when committed canvas motionEpoch drifted")
+		}
+		pipe.oracle = nil
+
+		// True root -> nil exercises clearEmptyCanvasState in BOTH main and verifyOnly.
+		pipe.rootEl = nil
+		pipe.tree.rootSub.state = computedDirty
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if len(pipe.tree.anim.delayWakes) != 0 {
+			t.Fatalf("root->nil must clear canvas delayWakes, got %+v", pipe.tree.anim.delayWakes)
+		}
+	})
+}
+
+func TestPainterCanRecordAnimClockSymmetry(t *testing.T) {
+	t.Parallel()
+	app := NewApp()
+	now := time.Unix(100, 0)
+	wake := now.Add(50 * time.Millisecond)
+
+	var nilP *Painter
+	nilP.stillMoving()
+	nilP.wakeAt(wake)
+	if got := nilP.frameTime(); !got.IsZero() {
+		t.Fatalf("nil Painter.frameTime() = %v, want zero", got)
+	}
+
+	dummyPipe := &framePipeline{}
+	dummyNode := &RenderNode{}
+	for _, tc := range []struct {
+		name string
+		p    *Painter
+	}{
+		{name: "not_live", p: &Painter{app: app, readTarget: &readRecorder{}, now: now}},
+		{name: "nil_readTarget", p: &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, now: now}},
+		{name: "nil_app", p: &Painter{pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: &readRecorder{}, now: now}},
+	} {
+		rec := &canvasSceneRecording{}
+		tc.p.rec = rec
+		gotNow := tc.p.frameTime()
+		if tc.p.live() {
+			if !gotNow.Equal(now) {
+				t.Fatalf("%s: frameTime() = %v, want %v", tc.name, gotNow, now)
+			}
+		} else if !gotNow.IsZero() {
+			t.Fatalf("%s: frameTime() = %v, want zero", tc.name, gotNow)
+		}
+		tc.p.stillMoving()
+		tc.p.wakeAt(wake)
+		if tc.p.readTarget != nil && (tc.p.readTarget.stillMoving || !tc.p.readTarget.delayWakeAt.IsZero()) {
+			t.Fatalf("%s: readTarget mutated unexpectedly: %+v", tc.name, tc.p.readTarget)
+		}
+		if !rec.now.IsZero() || !rec.delayWakeAt.IsZero() {
+			t.Fatalf("%s: recording mutated unexpectedly: %+v", tc.name, rec)
+		}
+	}
+
+	roTarget := &readRecorder{}
+	roRec := &canvasSceneRecording{}
+	roP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: roTarget, rec: roRec, now: now}
+	app.withPhase(phaseVerifyReadOnly, func() {
+		if got := roP.frameTime(); !got.Equal(now) {
+			t.Fatalf("VerifyReadOnly frameTime() = %v, want %v", got, now)
+		}
+		roP.stillMoving()
+		roP.wakeAt(wake)
+	})
+	if roTarget.stillMoving || !roTarget.delayWakeAt.IsZero() || !roRec.now.IsZero() || !roRec.delayWakeAt.IsZero() {
+		t.Fatalf("VerifyReadOnly must block both stillMoving and wakeAt: target=%+v rec=%+v", roTarget, roRec)
+	}
+
+	okTarget := &readRecorder{}
+	okRec := &canvasSceneRecording{}
+	okP := &Painter{app: app, pipe: dummyPipe, node: dummyNode, sc: &scene.Scene{}, readTarget: okTarget, rec: okRec, now: now}
+	if got := okP.frameTime(); !got.Equal(now) || !okRec.now.Equal(now) {
+		t.Fatalf("live Painter.frameTime() = %v (rec.now=%v), want %v", got, okRec.now, now)
+	}
+	okRec.now = time.Time{}
+	okP.stillMoving()
+	okP.wakeAt(wake)
+	if !okTarget.stillMoving || !okTarget.delayWakeAt.Equal(wake) || !okRec.now.Equal(now) || !okRec.delayWakeAt.Equal(wake) {
+		t.Fatalf("live Painter failed to record anim clock symmetrically: target=%+v rec=%+v", okTarget, okRec)
+	}
+}
+
+func TestCommittedCanvasStaticAndSettledMotionModeToggleOracleClean(t *testing.T) {
+	t.Parallel()
+	var anim Animated[float32]
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Column(
+			Canvas(func(p *Painter) {
+				p.FillRect(0, 0, 40, 20, testRGB(0.2, 0.4, 0.8))
+			}).Style(NewStyle().Width(40).Height(20).Build()),
+			Canvas(func(p *Painter) {
+				w := anim.Value(p)
+				p.FillRect(0, 0, 10+w, 20, testRGB(0.8, 0.3, 0.2))
+			}).Style(NewStyle().Width(80).Height(20).Build()),
+		),
+		Width:                200,
+		Height:               120,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	t.Cleanup(hc.Close)
+	hc.Settle()
+	assertVerifyClean(t, hc)
+
+	hc.win.Run(func(cx *Cx) {
+		anim.AnimateTo(cx, 30, Timing{}.Duration(100*time.Millisecond).Ease(Linear))
+	})
+	hc.Frame()
+	hc.Advance(120 * time.Millisecond)
+	assertVerifyClean(t, hc)
+
+	hc.app.setMotionMode(platform.MotionWithoutMovement)
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after setMotionMode(WithoutMovement) failed: %v", err)
+	}
+	hc.app.setMotionMode(platform.MotionFull)
+	hc.Frame()
+	assertVerifyClean(t, hc)
 }
 
 func TestCanvasDrawImageAndBufferContracts(t *testing.T) {

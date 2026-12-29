@@ -1048,7 +1048,7 @@ func (st *presentRestartState) allocExecutedExplicitScroll(cmd scrollCommand) *e
 
 // rollbackScrollFrameMutations restores scroll offsets and pendingSettlement slots
 // mutated during an aborted frame while leaving win.scroll.commands intact for replay.
-func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
+func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, skipOffsets []NodeID) {
 	if p == nil || p.verifyOnly || p.win == nil || st == nil {
 		return
 	}
@@ -1093,6 +1093,9 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState) {
 		restoreFlash(u.flashExt[i])
 	}
 	restoreOffset := func(o scrollOffsetUndo) {
+		if slices.Contains(skipOffsets, o.nodeID) {
+			return
+		}
 		n := p.tree.arena.resolve(o.nodeID)
 		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
 			return

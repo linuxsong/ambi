@@ -2728,7 +2728,7 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			{X: nan32, Y: 0, Width: 320, Height: 40},
 		} {
 			cvTick.Set(idx + 1)
-			if !pipe.walkPinnedRowCanvasCheck(rowNode, 1, badVP, 1) {
+			if !pipe.walkPinnedRowCanvasCheck(rowNode, 1, badVP, 1, newPhysEffectState(Rect{Width: 320, Height: 80}, 1)) {
 				t.Fatalf("walkPinnedRowCanvasCheck spuriously culled pinned Canvas under badVP=%+v", badVP)
 			}
 			sc := &scene.Scene{}

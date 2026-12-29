@@ -77,7 +77,14 @@ func (item extPostItem) shouldDropOnWindowClose(win *Window, drainedToZero bool)
 }
 
 func (a *App) signalExtWake() {
-	if a == nil || a.extWakeCh == nil {
+	if a == nil {
+		return
+	}
+	if h := a.host.Load(); h != nil {
+		h.enqueueUIPump()
+		return
+	}
+	if a.extWakeCh == nil {
 		return
 	}
 	select {
@@ -844,6 +851,10 @@ func (a *App) closeBareWindowCollectPanic(w *Window) any {
 }
 
 func (a *App) closeApp() {
+	a.closeAppInternal(false)
+}
+
+func (a *App) closeAppInternal(alreadyClosing bool) {
 	if a == nil {
 		return
 	}
@@ -860,11 +871,19 @@ func (a *App) closeApp() {
 		panic(lifecyclePhaseError{op: "App.Close", phase: "producingFrame"})
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
-		a.postMu.Unlock()
-		return
+	if alreadyClosing {
+		if a.lifeState == appClosed {
+			a.postMu.Unlock()
+			return
+		}
+		a.lifeState = appClosing
+	} else {
+		if a.lifeState != appAlive {
+			a.postMu.Unlock()
+			return
+		}
+		a.lifeState = appClosing
 	}
-	a.lifeState = appClosing
 	a.postMu.Unlock()
 
 	tok := pushActiveUIApp(a)

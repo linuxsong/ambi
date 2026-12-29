@@ -347,6 +347,7 @@ type App struct {
 	fileDialogStub         *headlessFileDialogStub
 	extDragOuts            []*externalDragOutSession
 	extDragOutStarting     bool
+	host                   atomic.Pointer[realAppHost]
 	fonts                  appFontState
 	sysOps                 atomic.Pointer[appSystemOps]
 	actBindGen             atomic.Uint64

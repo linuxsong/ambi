@@ -1,0 +1,722 @@
+package core
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/gpu"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/gpu/webgputest"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+// Anchor #7: Busy key fallbackText single-tx, Alt+F4 system key passthrough, KeyUp false, overflow false.
+func TestRealWindowBusyKeyFallbackAndSystemKeyPassthrough(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var fw *fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		return fw, nil
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		state := NewTextFieldState("")
+		var fieldRef Ref
+		consumeKey := false
+		w, err := a.OpenWindow(WindowOptions{Width: 300, Height: 120}, Div(
+			EditableText(EditableTextSpec{State: state}).Ref(&fieldRef).
+				Style(NewStyle().Width(200).Height(32).Build()).
+				OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+					return consumeKey && ev.Key == "b"
+				}),
+		))
+		if err != nil {
+			return err
+		}
+		fw.h.Frame(platform.FrameInfo{})
+		fw.h.FocusChanged(true)
+		w.requestFocusNode(fieldRef.NodeID())
+		fw.h.Frame(platform.FrameInfo{})
+
+		// 1. KeyUp (!e.Down) always returns false.
+		if fw.h.Key(platform.KeyEvent{Down: false, Key: "a", Text: "a", TextInputCandidate: true}) {
+			t.Fatal("KeyUp must return false")
+		}
+
+		// 2. Sync printable key: L1.5 consumes "z" directly (returns true), so platform skips Handler.Text -> single "z".
+		if !fw.h.Key(platform.KeyEvent{Down: true, Key: "z", Text: "z", TextInputCandidate: true}) {
+			t.Fatal("sync printable key focused on EditableText must be consumed by L1.5")
+		}
+		if state.Text(nil) != "z" {
+			t.Fatalf("sync text = %q, want %q", state.Text(nil), "z")
+		}
+
+		// Sync AltGr/Ctrl+Alt layout character: L1.5 declines modified chord (returns false),
+		// so platform delivers Handler.Text("@") -> single "@".
+		if fw.h.Key(platform.KeyEvent{Down: true, Key: "q", Text: "@", Mods: platform.ModCtrl | platform.ModAlt, TextInputCandidate: true}) {
+			t.Fatal("sync Ctrl+Alt layout character must return false so platform delivers Handler.Text")
+		}
+		fw.h.Text("@")
+		if state.Text(nil) != "z@" {
+			t.Fatalf("after AltGr text = %q, want %q", state.Text(nil), "z@")
+		}
+
+		// 3. Busy state (simulated via dispatchDepth > 0):
+		//    - printable "a" (TextInputCandidate=true) returns true and inserts once on drain.
+		//    - AltGr "@" (TextInputCandidate=true, L1.5 declines) hits fromQueue && !consumed && fallbackText replay!
+		//    - system chord Alt+F4 (TextInputCandidate=false) returns false (never swallows OS shortcuts).
+		//    - consumed key "b" returns true and does NOT replay fallbackText on drain.
+		consumeKey = true
+		w.input.dispatchDepth = 1
+		if !fw.h.Key(platform.KeyEvent{Down: true, Key: "a", Text: "a", TextInputCandidate: true}) {
+			t.Fatal("busy printable key with TextInputCandidate=true must return true")
+		}
+		if !fw.h.Key(platform.KeyEvent{Down: true, Key: "q", Text: "@", Mods: platform.ModCtrl | platform.ModAlt, TextInputCandidate: true}) {
+			t.Fatal("busy AltGr key with TextInputCandidate=true must return true")
+		}
+		if fw.h.Key(platform.KeyEvent{Down: true, Key: "f4", Mods: platform.ModAlt, TextInputCandidate: false}) {
+			t.Fatal("busy Alt+F4 with TextInputCandidate=false must return false")
+		}
+		if !fw.h.Key(platform.KeyEvent{Down: true, Key: "b", Text: "b", TextInputCandidate: true}) {
+			t.Fatal("busy printable key b must return true")
+		}
+		w.input.dispatchDepth = 0
+		w.drainPendingInputsAtSafeExit()
+		if got := state.Text(nil); got != "z@a@" {
+			t.Fatalf("after busy drain text = %q, want %q (single 'a', single AltGr '@', no 'b' fallback)", got, "z@a@")
+		}
+
+		// 4. Queue overflow: enqueuePendingInput returns false so Handler.Key returns false (never swallows text).
+		w.input.dispatchDepth = 1
+		for range maxPendingInputsCap {
+			if !w.input.enqueuePendingInput(pendingInput{kind: inputKindKey, key: KeyEvent{Key: "x"}}) {
+				t.Fatal("unexpected overflow before cap")
+			}
+		}
+		if fw.h.Key(platform.KeyEvent{Down: true, Key: "q", Text: "q", TextInputCandidate: true}) {
+			t.Fatal("overflowing Handler.Key must return false to avoid swallowing text")
+		}
+		w.input.dispatchDepth = 0
+		w.drainPendingInputsAtSafeExit()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}
+
+// Anchor #8: Q7 unfocused visible real window accepts Pointer/Scroll/Cursor, rejects Key/Text/Paste; headless unchanged.
+func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var fw *fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		return fw, nil
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		act := NewAction("q7.click", Interact)
+		var clicked, actionHits, keyHits, wheelHits int
+		state := NewTextFieldState("")
+		var fieldRef Ref
+		a.On(act.Handle(func(*Cx) error {
+			actionHits++
+			return nil
+		}))
+		w, err := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, Column(
+			Div().Style(NewStyle().Width(120).Height(40).Cursor(CursorPointer).Build()).
+				OnClick(func(*Cx) { clicked++ }).
+				Action(act),
+			Div().Style(NewStyle().Width(120).Height(40).Build()).OnWheel(func(_ *Cx, _ WheelEvent) bool {
+				wheelHits++
+				return true
+			}),
+			EditableText(EditableTextSpec{State: state}).Ref(&fieldRef).Style(NewStyle().Width(120).Height(40).Build()),
+		).OnKeyDown(func(_ *Cx, _ KeyEvent) bool {
+			keyHits++
+			return true
+		}))
+		if err != nil {
+			return err
+		}
+		fw.h.Frame(platform.FrameInfo{})
+
+		// Real window starts unfocused (Active() == false) and visible.
+		if w.Active() || !w.Visible() {
+			t.Fatalf("expected unfocused visible real window: active=%v visible=%v", w.Active(), w.Visible())
+		}
+
+		// Hover cursor resolves to CursorPointer while unfocused (cursor.go:578).
+		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
+		if cur, ready := resolveWindowCursor(w); !ready || cur != CursorPointer || fw.lastCursor != platform.CursorPointer {
+			t.Fatalf("unfocused hover cursor = (%v, %v, plat=%v), want CursorPointer", cur, ready, fw.lastCursor)
+		}
+
+		// Pointer click invokes OnClick AND Action (activationStillValid respects inputKindPointer).
+		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
+		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
+		if clicked != 1 || actionHits != 1 {
+			t.Fatalf("unfocused real click/action = (%d, %d), want (1, 1)", clicked, actionHits)
+		}
+
+		// Scroll delivers while unfocused.
+		fw.h.Scroll(platform.ScrollEvent{X: 20, Y: 60, DY: 24})
+		if wheelHits != 1 {
+			t.Fatalf("unfocused real scroll hits = %d, want 1", wheelHits)
+		}
+
+		// Key, Text, and Paste remain strictly gated by isVisibleActive() while unfocused.
+		if fw.h.Key(platform.KeyEvent{Down: true, Key: "a", Text: "a", TextInputCandidate: true}) {
+			t.Fatal("unfocused Key must be rejected")
+		}
+		fw.h.Text("blocked")
+		w.deliverPaste(platform.PasteData{Text: "blocked", HasText: true})
+		if keyHits != 0 || state.Text(nil) != "" {
+			t.Fatalf("unfocused Key/Text/Paste leaked: keyHits=%d text=%q", keyHits, state.Text(nil))
+		}
+
+		// Once focused, Key and Text deliver normally.
+		fw.h.FocusChanged(true)
+		w.requestFocusNode(fieldRef.NodeID())
+		fw.h.Frame(platform.FrameInfo{})
+		fw.h.Text("ok")
+		if state.Text(nil) != "ok" {
+			t.Fatalf("focused Text = %q, want ok", state.Text(nil))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+
+	// Control: headless unfocused window keeps rejecting Pointer/Scroll/Cursor.
+	var headlessClicks, headlessWheels int
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  200,
+		Height: 120,
+		Root: Div().Style(NewStyle().Width(100).Height(100).Cursor(CursorPointer).Build()).
+			OnClick(func(*Cx) { headlessClicks++ }).
+			OnWheel(func(_ *Cx, _ WheelEvent) bool { headlessWheels++; return true }),
+	})
+	hc.win.setActive(false)
+	hc.win.sendPointer(PointerEvent{Phase: PointerMove, Position: Point{X: 20, Y: 20}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Primary: true, Position: Point{X: 20, Y: 20}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Button: PointerButtonPrimary, Primary: true, Position: Point{X: 20, Y: 20}})
+	hc.win.sendWheel(WheelEvent{Position: Point{X: 20, Y: 20}, Delta: Point{Y: 20}})
+	if cur, _ := resolveWindowCursor(hc.win); cur != CursorDefault || headlessClicks != 0 || headlessWheels != 0 {
+		t.Fatalf("headless unfocused contract broken: cur=%v clicks=%d wheels=%d", cur, headlessClicks, headlessWheels)
+	}
+}
+
+// Anchor #9: PointerEvent 15 fields + Leave/Cancel explicit phase mapping + NoteInputTime + Scroll Pinch/(0,0) filter.
+func TestRealWindowPointerPhase15FieldsAndScrollFilter(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var fw *fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		return fw, nil
+	}
+
+	// Verify explicit PointerPhase mapping directly (no Leave->Enter / Cancel->Leave off-by-one).
+	if p, ok := mapPlatformPointerPhase(platform.PointerLeave); !ok || p != PointerLeave {
+		t.Fatalf("PointerLeave map = (%v, %v), want (%v, true)", p, ok, PointerLeave)
+	}
+	if p, ok := mapPlatformPointerPhase(platform.PointerCancel); !ok || p != PointerCancel {
+		t.Fatalf("PointerCancel map = (%v, %v), want (%v, true)", p, ok, PointerCancel)
+	}
+	if _, ok := mapPlatformPointerPhase(platform.PointerPhase(99)); ok {
+		t.Fatal("unknown PointerPhase must be rejected")
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		var gotEvents []PointerEvent
+		var gotWheels []WheelEvent
+		w, err := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, Div().Style(NewStyle().Width(300).Height(200).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				gotEvents = append(gotEvents, ev)
+				return true
+			}).
+			OnWheel(func(_ *Cx, ev WheelEvent) bool {
+				gotWheels = append(gotWheels, ev)
+				return true
+			}))
+		if err != nil {
+			return err
+		}
+		fw.h.Frame(platform.FrameInfo{})
+
+		t0 := time.Unix(1700000000, 123456)
+		fw.h.Pointer(platform.PointerEvent{
+			Phase:         platform.PointerDown,
+			Type:          platform.PointerPen,
+			Primary:       true,
+			Button:        platform.PointerButtonPrimary,
+			Buttons:       platform.PointerButtonsPrimary | platform.PointerButtonsSecondary,
+			Eraser:        true,
+			PointerID:     7,
+			X:             42,
+			Y:             58,
+			Clicks:        2,
+			Mods:          platform.ModShift | platform.ModCtrl | platform.ModAlt | platform.ModCmd,
+			Pressure:      0.75,
+			TiltX:         15,
+			TiltY:         -20,
+			Twist:         90,
+			ContactWidth:  12,
+			ContactHeight: 14,
+			Time:          t0,
+		})
+		fw.h.Pointer(platform.PointerEvent{
+			Phase:     platform.PointerCancel,
+			Type:      platform.PointerPen,
+			Primary:   true,
+			PointerID: 7,
+			X:         42,
+			Y:         58,
+		})
+
+		var down PointerEvent
+		foundDown := false
+		for _, ev := range gotEvents {
+			if ev.Phase == PointerDown {
+				down = ev
+				foundDown = true
+				break
+			}
+		}
+		if !foundDown {
+			t.Fatalf("missing PointerDown in %+v", gotEvents)
+		}
+		if down.Phase != PointerDown || down.Type != PointerPen || !down.Primary ||
+			down.Button != PointerButtonPrimary || !down.Eraser || down.PointerID != 7 ||
+			down.Position != (Point{X: 42, Y: 58}) || down.Pressure != 0.75 ||
+			down.TiltX != 15 || down.TiltY != -20 || down.Twist != 90 ||
+			down.ContactSize != (Size{Width: 12, Height: 14}) ||
+			down.Modifiers != (ModifierShift|ModifierControl|ModifierAlt|ModifierCommand) {
+			t.Fatalf("mapped PointerDown fields mismatch: %+v", down)
+		}
+		foundCancel := false
+		for _, ev := range gotEvents {
+			if ev.Phase == PointerCancel && ev.PointerID == 7 {
+				foundCancel = true
+				break
+			}
+		}
+		if !foundCancel {
+			t.Fatalf("missing mapped PointerCancel (PointerID=7) in %+v", gotEvents)
+		}
+		if !w.host.lastInputTime.Equal(t0) {
+			t.Fatalf("lastInputTime = %v, want %v", w.host.lastInputTime, t0)
+		}
+
+		// Scroll filters Pinch and (0, 0), delivers valid deltas with NoteInputTime.
+		fw.h.Scroll(platform.ScrollEvent{X: 10, Y: 10, Pinch: true, Magnify: 0.2})
+		fw.h.Scroll(platform.ScrollEvent{X: 10, Y: 10, DX: 0, DY: 0})
+		t1 := t0.Add(5 * time.Millisecond)
+		fw.h.Scroll(platform.ScrollEvent{X: 10, Y: 10, DX: -4, DY: 12, Mods: platform.ModShift, Time: t1})
+		if len(gotWheels) != 1 || gotWheels[0].Delta != (Point{X: -4, Y: 12}) || gotWheels[0].Modifiers != ModifierShift {
+			t.Fatalf("scroll filter/mapping mismatch: %+v", gotWheels)
+		}
+		if !w.host.lastInputTime.Equal(t1) {
+			t.Fatalf("scroll lastInputTime = %v, want %v", w.host.lastInputTime, t1)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}
+
+// Anchor #10: Wayland Present order & panic CompletePresent(false) + X11 Abandon + GPU error routing + BufferSizer + mixed font reject.
+func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
+	t.Run("WaylandPresentOrderAndPanicCompleteFalse", func(t *testing.T) {
+		var order []string
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{order: &order}
+		var fw *fakeRealWindow
+		var nextPres platform.PresentationFrame
+
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{
+				plat:             plat,
+				opts:             opts,
+				h:                h,
+				width:            opts.Width,
+				height:           opts.Height,
+				scale:            1.5,
+				bufW:             301,
+				bufH:             151,
+				order:            &order,
+				preparePresentFn: func() platform.PresentationFrame { return nextPres },
+			}
+			return fakeRealWindowExtended{fw}, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
+			if err != nil {
+				return err
+			}
+			// BufferSize queried once on OpenWindow, never re-queried during Render.
+			if fw.bufSizeCalls != 1 || w.host.physWidth != 301 || w.host.physHeight != 151 {
+				t.Fatalf("initial BufferSizer snapshot mismatch: calls=%d size=%dx%d", fw.bufSizeCalls, w.host.physWidth, w.host.physHeight)
+			}
+
+			// 1. PreparePresent() == nil -> zero SetNextPresentation/SetNextFrame/Render/CompletePresent, keeps presentDirty.
+			nextPres = nil
+			order = nil
+			fw.h.Frame(platform.FrameInfo{})
+			if !slices.Equal(order, []string{"Configure", "PreparePresent"}) {
+				t.Fatalf("pf==nil call order = %v, want [Configure PreparePresent]", order)
+			}
+			if w.host.presentDirty&presentDirtyFrame == 0 || w.host.presentedFrames != 0 {
+				t.Fatalf("pf==nil lost dirty or incremented presented: dirty=%d presented=%d", w.host.presentDirty, w.host.presentedFrames)
+			}
+
+			// 2. PreparePresent() != nil -> strict SetNextPresentation -> SetNextFrame -> Render -> CompletePresent(true).
+			nextPres = &fakePresFrame{id: 42}
+			order = nil
+			fw.h.Frame(platform.FrameInfo{})
+			want := []string{"PreparePresent", "SetNextPresentation", "SetNextFrame", "Render", "CompletePresent(true)"}
+			if !slices.Equal(order, want) || w.host.presentedFrames != 1 || fw.bufSizeCalls != 1 {
+				t.Fatalf("pf!=nil order=%v want=%v presented=%d bufSizeCalls=%d", order, want, w.host.presentedFrames, fw.bufSizeCalls)
+			}
+
+			// 3. Resized snapshots BufferSize once more and reconfigures.
+			fw.bufW, fw.bufH = 401, 201
+			fw.h.Resized(267, 134, 1.5)
+			if fw.bufSizeCalls != 2 || w.host.physWidth != 401 || w.host.physHeight != 201 {
+				t.Fatalf("Resized BufferSizer snapshot mismatch: calls=%d size=%dx%d", fw.bufSizeCalls, w.host.physWidth, w.host.physHeight)
+			}
+
+			// 4. Render panic still runs CompletePresent(pf, false) and does NOT increment presentedFrames.
+			order = nil
+			gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+				panic("render-panic-wayland")
+			}
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				fw.h.Frame(platform.FrameInfo{})
+			}()
+			if gotPanic != "render-panic-wayland" {
+				t.Fatalf("panic = %#v, want render-panic-wayland", gotPanic)
+			}
+			if !slices.Contains(order, "CompletePresent(false)") || w.host.presentedFrames != 1 {
+				t.Fatalf("render panic cleanup mismatch: order=%v presented=%d", order, w.host.presentedFrames)
+			}
+			gpuBE.surfaces[0].onRender = nil
+
+			// 5. System-font real App rejects attaching embedded-font headless window (D4668 Q6=A).
+			var mixPanic any
+			func() {
+				defer func() { mixPanic = recover() }()
+				_ = corebridge.NewHeadless(corebridge.HeadlessConfig{App: a, Root: Div()})
+			}()
+			if mixPanic == nil {
+				t.Fatal("expected mixed embedded headless + system real-window App to fail")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("X11HoldDestroyNilAbandonAndNonNilCloseThenRelease", func(t *testing.T) {
+		var order []string
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{order: &order}
+		var winIdx int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			winIdx++
+			fw := &fakeRealWindow{
+				plat:           plat,
+				opts:           opts,
+				h:              h,
+				width:          opts.Width,
+				height:         opts.Height,
+				scale:          1,
+				target:         platform.SurfaceTarget{Kind: platform.SurfaceXlib},
+				holdDestroyNil: winIdx == 1,
+				order:          &order,
+			}
+			return fakeRealWindowExtended{fw}, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			a.SetQuitOnLastWindowClosed(false)
+			w1, err := a.OpenWindow(WindowOptions{Width: 160, Height: 120}, Div())
+			if err != nil {
+				return err
+			}
+			w2, err := a.OpenWindow(WindowOptions{Width: 160, Height: 120}, Div())
+			if err != nil {
+				return err
+			}
+
+			// w1: HoldDestroy() == nil && SurfaceXlib -> Surface.Abandon(), 0 Surface.Close().
+			w1.Close()
+			if gpuBE.surfaces[0].abandonCnt != 1 || gpuBE.surfaces[0].closeCnt != 0 {
+				t.Fatalf("X11 HoldDestroy==nil mismatch: abandon=%d close=%d",
+					gpuBE.surfaces[0].abandonCnt, gpuBE.surfaces[0].closeCnt)
+			}
+
+			// w2: HoldDestroy() != nil -> Surface.Close() BEFORE DeferredDestroy.Release.
+			order = nil
+			w2.Close()
+			closeIdx := slices.Index(order, "Surface.Close")
+			relIdx := slices.Index(order, "DeferredDestroy.Release")
+			if closeIdx < 0 || relIdx < 0 || closeIdx > relIdx {
+				t.Fatalf("DeferredDestroy order = %v, want Surface.Close before Release", order)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("GPUErrorRoutingAndSkipBackoff", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+
+		var reported []error
+		app := NewApp()
+		app.OnError(func(err error) { reported = append(reported, err) })
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
+			if err != nil {
+				return err
+			}
+			surf := gpuBE.surfaces[0]
+
+			// 1. Configure StageSurface keeps presentDirtySurfaceConfig and reports OnError without quitting.
+			surf.onConfigure = func(int, int) error {
+				return webgpu.WrapStage(webgpu.StageSurface, errors.New("cfg-surface-fail"))
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if w.host.presentDirty&presentDirtySurfaceConfig == 0 || plat.quitCalls.Load() != 0 || len(reported) != 1 {
+				t.Fatalf("Configure StageSurface handling mismatch: dirty=%d quit=%d errs=%v",
+					w.host.presentDirty, plat.quitCalls.Load(), reported)
+			}
+			surf.onConfigure = nil
+
+			// 2. ErrOccluded does NOT wake and does NOT increment skipStreak.
+			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error { return gpu.ErrOccluded }
+			reqBefore := fw.requestFrameCnt
+			fw.h.Frame(platform.FrameInfo{})
+			if fw.requestFrameCnt != reqBefore || w.host.skipStreak != 0 {
+				t.Fatalf("ErrOccluded mismatch: req=%d->%d skipStreak=%d", reqBefore, fw.requestFrameCnt, w.host.skipStreak)
+			}
+
+			// 3. ErrRevoked resets skipStreak and requests retry frame.
+			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error { return gpu.ErrRevoked }
+			reqBefore = fw.requestFrameCnt
+			fw.h.Frame(platform.FrameInfo{})
+			if fw.requestFrameCnt != reqBefore+1 || w.host.skipStreak != 0 {
+				t.Fatalf("ErrRevoked mismatch: req=%d->%d skipStreak=%d", reqBefore, fw.requestFrameCnt, w.host.skipStreak)
+			}
+
+			// 4. Sustained ErrSkipped hits bounded backoff (> maxConsecutiveSkipWake stops waking).
+			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error { return gpu.ErrSkipped }
+			for range maxConsecutiveSkipWake {
+				fw.h.Frame(platform.FrameInfo{})
+			}
+			reqAtLimit := fw.requestFrameCnt
+			fw.h.Frame(platform.FrameInfo{})
+			if fw.requestFrameCnt != reqAtLimit {
+				t.Fatalf("ErrSkipped exceeded backoff without stopping: req %d -> %d", reqAtLimit, fw.requestFrameCnt)
+			}
+
+			// 5. ErrSceneContent reports OnError only; does NOT show fatal box or Quit.
+			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error { return gpu.ErrSceneContent }
+			fw.h.Frame(platform.FrameInfo{})
+			if plat.fatalCnt != 0 || plat.quitCalls.Load() != 0 || len(reported) != 2 {
+				t.Fatalf("ErrSceneContent mismatch: fatal=%d quit=%d errs=%v", plat.fatalCnt, plat.quitCalls.Load(), reported)
+			}
+
+			// 6. StageDeviceLost reports OnError + ShowFatalMessage once + Quit.
+			surf.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+				return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("gpu-lost"))
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			fw.h.Frame(platform.FrameInfo{})
+			if plat.fatalCnt != 1 || plat.quitCalls.Load() < 1 {
+				t.Fatalf("StageDeviceLost mismatch: fatal=%d quit=%d", plat.fatalCnt, plat.quitCalls.Load())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+}
+
+// Anchor #11: OnCloseRequest veto vs allow, Window.Close() bypass, single OnClosed, FFI tripped skips callbacks.
+func TestRealWindowCloseNegotiationDE3(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var fws []*fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		fws = append(fws, fw)
+		return fw, nil
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		a.SetQuitOnLastWindowClosed(false)
+		allowClose := false
+		var reqCnt, closedCnt int
+		w1, err := a.OpenWindow(WindowOptions{
+			Width:  200,
+			Height: 100,
+			OnCloseRequest: func(cx *Cx) bool {
+				if cx == nil {
+					t.Fatal("OnCloseRequest received nil Cx")
+				}
+				reqCnt++
+				return allowClose
+			},
+			OnClosed: func() { closedCnt++ },
+		}, Div())
+		if err != nil {
+			return err
+		}
+
+		// User close vetoed when OnCloseRequest returns false.
+		if fws[0].h.CloseRequested() {
+			t.Fatal("CloseRequested must return false when OnCloseRequest vetoes")
+		}
+		if w1.Closed() || reqCnt != 1 || closedCnt != 0 {
+			t.Fatalf("after veto: closed=%v req=%d closedCnt=%d", w1.Closed(), reqCnt, closedCnt)
+		}
+
+		// User close allowed when OnCloseRequest returns true -> platform closes -> OnClosed runs exactly once.
+		allowClose = true
+		if !fws[0].h.CloseRequested() {
+			t.Fatal("CloseRequested must return true when OnCloseRequest allows")
+		}
+		fws[0].Close()
+		fws[0].h.Closed() // duplicate native Closed() is idempotent
+		if !w1.Closed() || closedCnt != 1 {
+			t.Fatalf("after allowed close: closed=%v closedCnt=%d", w1.Closed(), closedCnt)
+		}
+
+		// Window.Close() bypasses OnCloseRequest unconditionally and invokes OnClosed once.
+		var w2ReqCnt, w2ClosedCnt int
+		w2, err := a.OpenWindow(WindowOptions{
+			Width:          200,
+			Height:         100,
+			OnCloseRequest: func(*Cx) bool { w2ReqCnt++; return false },
+			OnClosed:       func() { w2ClosedCnt++ },
+		}, Div())
+		if err != nil {
+			return err
+		}
+		w2.Close()
+		if !w2.Closed() || w2ReqCnt != 0 || w2ClosedCnt != 1 {
+			t.Fatalf("Window.Close bypass mismatch: closed=%v req=%d closedCnt=%d", w2.Closed(), w2ReqCnt, w2ClosedCnt)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+
+	// Sub-case: when FFI guard is tripped, Handler.Closed skips OnClosed and OnActiveChange.
+	t.Run("FFITrippedSkipsCallbacks", func(t *testing.T) {
+		plat2 := newFakeRealPlatform()
+		gpuBE2 := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		var activeCnt, closedCnt int
+		app2 := NewApp()
+		err := app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+			_, err := a.OpenWindow(WindowOptions{
+				Width:          200,
+				Height:         100,
+				OnActiveChange: func(*Cx, bool) { activeCnt++ },
+				OnClosed:       func() { closedCnt++ },
+			}, Div())
+			if err != nil {
+				return err
+			}
+			fw.h.FocusChanged(true)
+			if activeCnt != 1 {
+				t.Fatalf("activeCnt = %d, want 1", activeCnt)
+			}
+			g.Catch("ffi-tripped-skip-callbacks")
+			fw.h.Closed()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if activeCnt != 1 || closedCnt != 0 {
+			t.Fatalf("FFI tripped invoked callbacks: active=%d closed=%d", activeCnt, closedCnt)
+		}
+	})
+}
+
+// Verify gpuContextBackend adapter against recording webgputest.Device.
+func TestRealHostGPUContextBackendSmoke(t *testing.T) {
+	plat := newFakeRealPlatform()
+	var fw *fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw = &fakeRealWindow{
+			plat:   plat,
+			opts:   opts,
+			h:      h,
+			width:  opts.Width,
+			height: opts.Height,
+			scale:  1,
+			target: platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: 1},
+		}
+		return fw, nil
+	}
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) {
+		return newGPUContextBackend(webgputest.New())
+	}, func(a *App) error {
+		w, err := a.OpenWindow(WindowOptions{Width: 128, Height: 96}, Div(Text("Hello")).Style(NewStyle().Width(128).Height(96).Build()))
+		if err != nil {
+			return err
+		}
+		fw.h.Frame(platform.FrameInfo{})
+		if w.host.presentedFrames != 1 {
+			t.Fatalf("gpuContextBackend presentedFrames = %d, want 1", w.host.presentedFrames)
+		}
+		w.Close()
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform with webgputest: %v", err)
+	}
+}

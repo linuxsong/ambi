@@ -35,13 +35,17 @@ func normalizeWindowState(raw uint8) WindowState {
 	return WindowStateNormal
 }
 
-// windowMeta holds per-window metadata and size constraints.
+// windowMeta holds per-window metadata, lifecycle callbacks, and size constraints.
 // Per ADR-066 §4.8, headless windows never cache a synthetic normal size.
 type windowMeta struct {
-	title         string
-	minSize       Size
-	maxSize       Size
-	headlessState WindowState
+	title              string
+	minSize            Size
+	maxSize            Size
+	headlessState      WindowState
+	lastReportedActive bool
+	onActiveChange     func(cx *Cx, active bool)
+	onCloseRequest     func(cx *Cx) bool
+	onClosed           func()
 }
 
 // Title returns the window's title, or "" for a nil or closed window.

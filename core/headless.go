@@ -35,6 +35,7 @@ type Window struct {
 	id              uint64
 	app             *App
 	plat            platform.Window
+	host            *realWindowHost
 	pipeline        *framePipeline
 	offscreenRaster corebridge.OffscreenRasterizer
 	active          bool
@@ -202,6 +203,36 @@ func (w *Window) setActive(active bool) {
 			w.resumeScrollbars()
 		}
 		w.wakeIfNeedsNextFrame()
+	}
+	w.notifyOnActiveChange(active)
+}
+
+func (w *Window) notifyOnActiveChange(active bool) {
+	if w == nil || w.closed || w.meta.onActiveChange == nil || platform.ActiveFFITripped() {
+		return
+	}
+	if w.meta.lastReportedActive == active {
+		return
+	}
+	w.meta.lastReportedActive = active
+	fn := w.meta.onActiveChange
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	cx := w.windowEventCx()
+	fn(cx, active)
+}
+
+func (w *Window) windowEventCx() *Cx {
+	if w != nil && w.pipeline != nil && w.pipeline.tree != nil {
+		cx := w.pipeline.tree.baseCx()
+		cx.now = w.currentNow()
+		return cx
+	}
+	return &Cx{
+		app:   w.app,
+		win:   w,
+		theme: w.app.Theme(),
+		now:   w.currentNow(),
 	}
 }
 

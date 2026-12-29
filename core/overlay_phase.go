@@ -669,6 +669,7 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 				p.tree.nodeErrors = p.tree.nodeErrors[:0]
 				p.render.visualStale = true
 				p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
+				p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 			} else {
 				p.clearEmptyFrame(st.baseTheme, st.width, st.height, st.scale)
 			}

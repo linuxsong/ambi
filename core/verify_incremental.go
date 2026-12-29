@@ -1072,6 +1072,8 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	refPipe.viewWidth = width
 	refPipe.viewHeight = height
 	refPipe.viewScale = scale
+	refPipe.physWidth = p.physWidth
+	refPipe.physHeight = p.physHeight
 	refPipe.rootEl = rootEl
 
 	replayTape := tape.cloneForReplay()

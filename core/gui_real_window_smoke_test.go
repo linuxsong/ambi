@@ -146,10 +146,11 @@ func runHiddenPanicSmoke(viaFFI bool) int {
 		fmt.Fprintln(os.Stderr, "HIDDEN_FFI_PANIC_OK")
 		return 0
 	}
-	// On macOS, ready() runs inside applicationDidFinishLaunching: (an ObjC FFI
-	// callback), so panic wraps into *platform.FFIFatalPanic; on Win32/X11/Wayland
-	// ready() is called directly on Go's Run stack and bubbles raw. Both must be
-	// fail-fast with 0 OnClosed invocations.
+	// hidden_go_panic panics directly inside setup(app). On macOS, platform.Run
+	// invokes ready() from applicationDidFinishLaunching: (an ObjC FFI callback),
+	// so the active FFI guard re-raises it as *platform.FFIFatalPanic; on
+	// Win32/X11/Wayland ready() runs on Go's Run stack and bubbles the raw panic.
+	// Both paths must fail fast with 0 OnClosed invocations.
 	if fp, ok := recovered.(*platform.FFIFatalPanic); ok && fp != nil && fp.Value == "core-smoke-go-panic" {
 		fmt.Fprintln(os.Stderr, "HIDDEN_GO_PANIC_OK")
 		return 0
@@ -166,7 +167,12 @@ func runVisiblePresentedSmoke() int {
 	var onClosedCnt atomic.Int32
 	var presentedAfterResize uint64
 	var firstPresented uint64
+	var firstPhysW, firstPhysH int
+	var resizedPhysW, resizedPhysH int
+	var resizedSize Size
 	var smokeErr error
+	wantResize := Size{Width: 360, Height: 240}
+	runDoneCh := make(chan struct{})
 
 	err := Run(AppOptions{
 		Identity: AppIdentity{ID: "dev.ambi.smoke.visible", Name: "AmbiSmokeVisible", Version: "0.1"},
@@ -201,14 +207,19 @@ func runVisiblePresentedSmoke() int {
 					case 0:
 						if w.host.presentedFrames > 0 {
 							firstPresented = w.host.presentedFrames
-							w.SetSize(Size{Width: 360, Height: 240})
+							firstPhysW, firstPhysH = w.host.physWidth, w.host.physHeight
+							w.SetSize(wantResize)
 							label.Set("Resized")
 							stage = 1
 						}
 						doneCh <- false
 					case 1:
-						if w.host.presentedFrames > firstPresented {
+						curSize := w.Size()
+						physChanged := w.host.physWidth != firstPhysW || w.host.physHeight != firstPhysH
+						if w.host.presentedFrames > firstPresented && curSize == wantResize && physChanged {
 							presentedAfterResize = w.host.presentedFrames
+							resizedSize = curSize
+							resizedPhysW, resizedPhysH = w.host.physWidth, w.host.physHeight
 							w.Close()
 							doneCh <- true
 							return
@@ -219,18 +230,34 @@ func runVisiblePresentedSmoke() int {
 				if !ok {
 					return
 				}
-				if <-doneCh {
+				rem := time.Until(deadline)
+				if rem <= 0 {
+					break
+				}
+				timer := time.NewTimer(rem)
+				select {
+				case done := <-doneCh:
+					timer.Stop()
+					if done {
+						return
+					}
+				case <-runDoneCh:
+					timer.Stop()
+					return
+				case <-timer.C:
 					return
 				}
 				time.Sleep(16 * time.Millisecond)
 			}
 			app.Post(func() {
-				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation (first=%d afterResize=%d)", firstPresented, presentedAfterResize)
+				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation/resize (first=%d afterResize=%d size=%+v phys=%dx%d->%dx%d)",
+					firstPresented, presentedAfterResize, w.Size(), firstPhysW, firstPhysH, w.host.physWidth, w.host.physHeight)
 				w.Close()
 			})
 		}()
 		return nil
 	})
+	close(runDoneCh)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "visible_presented Run failed: %v\n", err)
 		return 20
@@ -239,12 +266,14 @@ func runVisiblePresentedSmoke() int {
 		fmt.Fprintf(os.Stderr, "visible_presented failed: %v\n", smokeErr)
 		return 21
 	}
-	if firstPresented == 0 || presentedAfterResize <= firstPresented || onClosedCnt.Load() != 1 {
-		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d onClosed=%d\n",
-			firstPresented, presentedAfterResize, onClosedCnt.Load())
+	physChanged := resizedPhysW != firstPhysW || resizedPhysH != firstPhysH
+	if firstPresented == 0 || presentedAfterResize <= firstPresented || resizedSize != wantResize || !physChanged || onClosedCnt.Load() != 1 {
+		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d size=%+v phys=%dx%d->%dx%d onClosed=%d\n",
+			firstPresented, presentedAfterResize, resizedSize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, onClosedCnt.Load())
 		return 22
 	}
-	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d\n", firstPresented, presentedAfterResize)
+	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d phys=%dx%d->%dx%d\n",
+		firstPresented, presentedAfterResize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH)
 	return 0
 }
 

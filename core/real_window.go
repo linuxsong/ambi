@@ -32,7 +32,6 @@ const maxConsecutiveSkipWake = 4
 type realWindowHost struct {
 	appHost *realAppHost
 	win     *Window
-	plat    platform.Window
 
 	targetKind platform.SurfaceKind
 	surface    renderSurface
@@ -147,22 +146,22 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 		Hidden:    opts.Hidden,
 	}
 	handler := &realWindowHandler{win: w, host: wh}
-	pw, err := h.plat.NewWindow(platOpts, handler)
+	pw, err := a.plat.NewWindow(platOpts, handler)
 	if err != nil {
-		if len(a.windows) == 0 {
-			h.releaseGPUAndRaster()
-		}
+		h.releaseGPUIfNoWindows()
 		return nil, err
 	}
 	if pw == nil {
-		if len(a.windows) == 0 {
-			h.releaseGPUAndRaster()
-		}
+		h.releaseGPUIfNoWindows()
 		return nil, errors.New("core: platform.NewWindow returned nil window")
 	}
 
 	w.plat = pw
-	wh.plat = pw
+	if wh.state != realWinOpening || h.isStopping() {
+		wh.abortOpening(pw, false)
+		return nil, errWindowClosedDuringOpen
+	}
+
 	lw, lh, sc := pw.Size()
 	if lw > 0 && isFinite(lw) {
 		pipe.viewWidth = lw
@@ -179,17 +178,15 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	wh.targetKind = target.Kind
 	surf, err := h.gpu.newSurface(target)
 	if err != nil {
-		wh.state = realWinClosing
-		wh.rollbackInProgress = true
-		pw.Close()
-		wh.state = realWinClosed
-		if len(a.windows) == 0 {
-			h.releaseGPUAndRaster()
-		}
+		wh.abortOpening(pw, false)
 		return nil, err
 	}
 
 	wh.surface = surf
+	if wh.state != realWinOpening || h.isStopping() {
+		wh.abortOpening(pw, true)
+		return nil, errWindowClosedDuringOpen
+	}
 	if physW > 0 && physH > 0 {
 		wh.presentDirty = presentDirtySurfaceConfig | presentDirtyFrame
 	}
@@ -223,32 +220,53 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 	return w, nil
 }
 
+func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
+	if !platform.ActiveFFITripped() {
+		wh.state = realWinClosing
+		wh.rollbackInProgress = true
+		if hasSurface {
+			wh.releaseSurfaceWithDeferredDestroy()
+		}
+		if pw != nil {
+			pw.Close()
+		}
+		wh.appHost.releaseGPUIfNoWindows()
+	}
+	wh.state = realWinClosed
+}
+
 func (wh *realWindowHost) rollbackFailedOpen() {
 	if wh == nil || wh.state == realWinClosed {
+		return
+	}
+	if platform.ActiveFFITripped() {
+		wh.state = realWinClosed
 		return
 	}
 	wh.rollbackInProgress = true
 	if wh.state < realWinClosing {
 		wh.state = realWinClosing
 	}
+	defer func() {
+		wh.state = realWinClosed
+		wh.appHost.releaseGPUIfNoWindows()
+	}()
 	// Surface-first release before closing native window and destroying core tree.
 	wh.releaseSurfaceWithDeferredDestroy()
+	if wh.win.plat != nil {
+		wh.win.plat.Close()
+	}
 	if !wh.win.closed {
-		wh.win.destroyCore(windowDestroyHooks{})
-	}
-	if wh.plat != nil {
-		wh.plat.Close()
-	}
-	wh.state = realWinClosed
-	if h := wh.appHost; h != nil && len(h.app.windows) == 0 && !h.shuttingDown && !h.shutdownDone {
-		h.releaseGPUAndRaster()
+		_ = callRecover(func() {
+			wh.win.destroyCore(windowDestroyHooks{})
+		})
 	}
 }
 
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 	var releaseHold func()
-	if wh.plat != nil {
-		if dd, ok := wh.plat.(platform.DeferredDestroy); ok {
+	if wh.win != nil && wh.win.plat != nil {
+		if dd, ok := wh.win.plat.(platform.DeferredDestroy); ok {
 			releaseHold = dd.HoldDestroy()
 		}
 	}
@@ -270,8 +288,8 @@ func (wh *realWindowHost) requestForceClose() {
 	if wh == nil || wh.state >= realWinClosing || wh.win.closed {
 		return
 	}
-	if wh.plat != nil {
-		wh.plat.Close()
+	if wh.win.plat != nil {
+		wh.win.plat.Close()
 	}
 	if wh.state != realWinClosed {
 		wh.handleClosed()
@@ -282,8 +300,8 @@ func (wh *realWindowHost) shutdownCloseWindow() {
 	if wh == nil || wh.state == realWinClosed {
 		return
 	}
-	if wh.plat != nil {
-		wh.plat.Close()
+	if wh.win.plat != nil {
+		wh.win.plat.Close()
 	}
 	if wh.state != realWinClosed {
 		wh.handleClosed()
@@ -306,6 +324,10 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 
 func (wh *realWindowHost) handleClosed() {
 	if wh == nil || wh.state == realWinClosed || wh.state == realWinClosing {
+		return
+	}
+	if wh.state == realWinOpening {
+		wh.state = realWinClosed
 		return
 	}
 	wh.state = realWinClosing
@@ -356,17 +378,17 @@ func (wh *realWindowHost) handleClosed() {
 }
 
 func (wh *realWindowHost) isOccluded() bool {
-	if wh == nil || wh.plat == nil {
+	if wh == nil || wh.win == nil || wh.win.plat == nil {
 		return false
 	}
-	if occ, ok := wh.plat.(platform.Occlusion); ok {
+	if occ, ok := wh.win.plat.(platform.Occlusion); ok {
 		return occ.Occluded()
 	}
 	return false
 }
 
 func (wh *realWindowHost) isOpen() bool {
-	return wh != nil && wh.state == realWinOpen && !wh.win.closed
+	return wh != nil && wh.win != nil && wh.state == realWinOpen && !wh.win.closed
 }
 
 func (wh *realWindowHost) canDispatchEvent() bool {
@@ -385,11 +407,11 @@ func (wh *realWindowHost) onNeedsFrame() {
 }
 
 func (wh *realWindowHost) requestNativeFrame() {
-	if !wh.isOpen() || wh.frameRequested || wh.appHost.isStopping() {
+	if !wh.isOpen() || wh.frameRequested || wh.win.plat == nil || wh.appHost.isStopping() {
 		return
 	}
 	wh.frameRequested = true
-	wh.plat.RequestFrame()
+	wh.win.plat.RequestFrame()
 }
 
 func (wh *realWindowHost) beginTx() {
@@ -427,7 +449,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 		p.viewScale = ns
 		changed = true
 	}
-	physW, physH := snapshotWindowPhysSize(wh.plat, p.viewWidth, p.viewHeight, p.viewScale)
+	physW, physH := snapshotWindowPhysSize(wh.win.plat, p.viewWidth, p.viewHeight, p.viewScale)
 	if physW != wh.physWidth || physH != wh.physHeight {
 		wh.physWidth, wh.physHeight = physW, physH
 		p.physWidth, p.physHeight = physW, physH

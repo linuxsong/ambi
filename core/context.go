@@ -567,7 +567,9 @@ func (a *App) attachPlatform(p platform.Platform) {
 	old := a.plat
 	a.clipboard.clearLast()
 	a.clipboard.watcherAttached = false
+	a.postMu.Lock()
 	a.plat = p
+	a.postMu.Unlock()
 	if old != nil {
 		if w, ok := old.(platform.ClipboardWatcher); ok {
 			w.WatchClipboard(nil)
@@ -601,6 +603,16 @@ func (a *App) attachPlatform(p platform.Platform) {
 			a.enqueuePlatformActivation(gen, payload)
 		})
 	}
+}
+
+func (a *App) currentPlatform() platform.Platform {
+	if a == nil {
+		return nil
+	}
+	a.postMu.Lock()
+	p := a.plat
+	a.postMu.Unlock()
+	return p
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.

@@ -160,11 +160,12 @@ func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
 			t.Fatalf("unfocused hover cursor = (%v, %v, plat=%v), want CursorPointer", cur, ready, fw.lastCursor)
 		}
 
-		// Pointer click invokes OnClick AND Action (activationStillValid respects inputKindPointer).
+		// Pointer click invokes OnClick while unfocused, but semantic Action stays
+		// gated by isVisibleActive() per D4668 Q7=A.
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
-		if clicked != 1 || actionHits != 1 {
-			t.Fatalf("unfocused real click/action = (%d, %d), want (1, 1)", clicked, actionHits)
+		if clicked != 1 || actionHits != 0 {
+			t.Fatalf("unfocused real click/action = (%d, %d), want (1, 0)", clicked, actionHits)
 		}
 
 		// Scroll delivers while unfocused.
@@ -183,8 +184,13 @@ func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
 			t.Fatalf("unfocused Key/Text/Paste leaked: keyHits=%d text=%q", keyHits, state.Text(nil))
 		}
 
-		// Once focused, Key and Text deliver normally.
+		// Once focused, semantic Action activation and Key/Text deliver normally.
 		fw.h.FocusChanged(true)
+		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
+		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
+		if clicked != 2 || actionHits != 1 {
+			t.Fatalf("focused real click/action = (%d, %d), want (2, 1)", clicked, actionHits)
+		}
 		w.requestFocusNode(fieldRef.NodeID())
 		fw.h.Frame(platform.FrameInfo{})
 		fw.h.Text("ok")
@@ -345,19 +351,25 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 		gpuBE := &fakeGPUBackend{order: &order}
 		var fw *fakeRealWindow
 		var nextPres platform.PresentationFrame
+		var onPreparePresent func()
 
 		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
 			fw = &fakeRealWindow{
-				plat:             plat,
-				opts:             opts,
-				h:                h,
-				width:            opts.Width,
-				height:           opts.Height,
-				scale:            1.5,
-				bufW:             301,
-				bufH:             151,
-				order:            &order,
-				preparePresentFn: func() platform.PresentationFrame { return nextPres },
+				plat:   plat,
+				opts:   opts,
+				h:      h,
+				width:  opts.Width,
+				height: opts.Height,
+				scale:  1.5,
+				bufW:   301,
+				bufH:   151,
+				order:  &order,
+				preparePresentFn: func() platform.PresentationFrame {
+					if onPreparePresent != nil {
+						onPreparePresent()
+					}
+					return nextPres
+				},
 			}
 			return fakeRealWindowExtended{fw}, nil
 		}
@@ -373,34 +385,69 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 				t.Fatalf("initial BufferSizer snapshot mismatch: calls=%d size=%dx%d", fw.bufSizeCalls, w.host.physWidth, w.host.physHeight)
 			}
 
-			// 1. PreparePresent() == nil -> zero SetNextPresentation/SetNextFrame/Render/CompletePresent, keeps presentDirty.
+			// 1. PreparePresent() == nil -> zero Configure/SetNextPresentation/SetNextFrame/Render/CompletePresent,
+			// preserving both presentDirtySurfaceConfig and presentDirtyFrame.
 			nextPres = nil
 			order = nil
 			fw.h.Frame(platform.FrameInfo{})
-			if !slices.Equal(order, []string{"Configure", "PreparePresent"}) {
-				t.Fatalf("pf==nil call order = %v, want [Configure PreparePresent]", order)
+			if !slices.Equal(order, []string{"PreparePresent"}) {
+				t.Fatalf("pf==nil call order = %v, want [PreparePresent]", order)
 			}
-			if w.host.presentDirty&presentDirtyFrame == 0 || w.host.presentedFrames != 0 {
-				t.Fatalf("pf==nil lost dirty or incremented presented: dirty=%d presented=%d", w.host.presentDirty, w.host.presentedFrames)
+			wantBothDirty := presentDirtySurfaceConfig | presentDirtyFrame
+			if w.host.presentDirty&wantBothDirty != wantBothDirty || w.host.nextSubID != 0 || w.host.presentedFrames != 0 {
+				t.Fatalf("pf==nil lost dirty or advanced ids: dirty=%d nextSubID=%d presented=%d",
+					w.host.presentDirty, w.host.nextSubID, w.host.presentedFrames)
 			}
 
-			// 2. PreparePresent() != nil -> strict SetNextPresentation -> SetNextFrame -> Render -> CompletePresent(true).
+			// 2. pf != nil && Configure error -> paired CompletePresent(false) and preserves presentDirtySurfaceConfig.
+			nextPres = &fakePresFrame{id: 40}
+			gpuBE.surfaces[0].onConfigure = func(int, int) error {
+				return webgpu.WrapStage(webgpu.StageSurface, errors.New("wayland-cfg-err"))
+			}
+			order = nil
+			fw.h.Frame(platform.FrameInfo{})
+			if !slices.Equal(order, []string{"PreparePresent", "Configure", "CompletePresent(false)"}) {
+				t.Fatalf("pf!=nil Configure err order = %v, want [PreparePresent Configure CompletePresent(false)]", order)
+			}
+			if w.host.presentDirty&presentDirtySurfaceConfig == 0 || w.host.nextSubID != 0 || w.host.presentedFrames != 0 {
+				t.Fatalf("Configure err state mismatch: dirty=%d nextSubID=%d presented=%d",
+					w.host.presentDirty, w.host.nextSubID, w.host.presentedFrames)
+			}
+			gpuBE.surfaces[0].onConfigure = nil
+
+			// 3. Reentrant abort during PreparePresent() skips Configure/Render and pairs CompletePresent(false).
+			nextPres = &fakePresFrame{id: 41}
+			onPreparePresent = func() {
+				a.host.Load().terminatePending = true
+			}
+			order = nil
+			fw.h.Frame(platform.FrameInfo{})
+			if !slices.Equal(order, []string{"PreparePresent", "CompletePresent(false)"}) {
+				t.Fatalf("PreparePresent abort order = %v, want [PreparePresent CompletePresent(false)]", order)
+			}
+			if w.host.nextSubID != 0 || w.host.presentedFrames != 0 {
+				t.Fatalf("PreparePresent abort advanced ids: nextSubID=%d presented=%d", w.host.nextSubID, w.host.presentedFrames)
+			}
+			onPreparePresent = nil
+			a.host.Load().terminatePending = false
+
+			// 4. PreparePresent() != nil -> strict PreparePresent -> Configure -> SetNextPresentation -> SetNextFrame -> Render -> CompletePresent(true).
 			nextPres = &fakePresFrame{id: 42}
 			order = nil
 			fw.h.Frame(platform.FrameInfo{})
-			want := []string{"PreparePresent", "SetNextPresentation", "SetNextFrame", "Render", "CompletePresent(true)"}
+			want := []string{"PreparePresent", "Configure", "SetNextPresentation", "SetNextFrame", "Render", "CompletePresent(true)"}
 			if !slices.Equal(order, want) || w.host.presentedFrames != 1 || fw.bufSizeCalls != 1 {
 				t.Fatalf("pf!=nil order=%v want=%v presented=%d bufSizeCalls=%d", order, want, w.host.presentedFrames, fw.bufSizeCalls)
 			}
 
-			// 3. Resized snapshots BufferSize once more and reconfigures.
+			// 5. Resized snapshots BufferSize once more and reconfigures.
 			fw.bufW, fw.bufH = 401, 201
 			fw.h.Resized(267, 134, 1.5)
 			if fw.bufSizeCalls != 2 || w.host.physWidth != 401 || w.host.physHeight != 201 {
 				t.Fatalf("Resized BufferSizer snapshot mismatch: calls=%d size=%dx%d", fw.bufSizeCalls, w.host.physWidth, w.host.physHeight)
 			}
 
-			// 4. Render panic still runs CompletePresent(pf, false) and does NOT increment presentedFrames.
+			// 6. Render panic still runs CompletePresent(pf, false) and does NOT increment presentedFrames.
 			order = nil
 			gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
 				panic("render-panic-wayland")

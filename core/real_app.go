@@ -42,13 +42,6 @@ type WindowOptions struct {
 	OnClosed        func()
 }
 
-type realAppState uint8
-
-const (
-	realAppIdle realAppState = iota
-	realAppRunning
-)
-
 type renderSurface interface {
 	Configure(width, height int) error
 	SetNextPresentation(frame platform.PresentationFrame)
@@ -93,40 +86,49 @@ type inlineRenderExecutor struct{}
 
 func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	h := wh.appHost
-	if wh.presentDirty&presentDirtySurfaceConfig != 0 {
-		cfgErr := h.withInRender(func() error {
-			return wh.surface.Configure(wh.physWidth, wh.physHeight)
-		})
-		if cfgErr != nil {
-			wh.handleRenderError(cfgErr, true)
-			return
-		}
-		wh.presentDirty &^= presentDirtySurfaceConfig
-	}
-
 	var pc platform.PresentationController
 	var pf platform.PresentationFrame
-	if ctrl, ok := wh.plat.(platform.PresentationController); ok {
+	if ctrl, ok := wh.win.plat.(platform.PresentationController); ok {
 		pc = ctrl
 		pf = pc.PreparePresent()
 		if pf == nil {
-			// Wayland frame callback not ready yet: keep presentDirty and make
-			// zero GPU or frame-ID calls until the next Frame callback.
+			// Wayland frame callback not ready yet: keep presentDirty
+			// (including presentDirtySurfaceConfig) and make zero GPU or
+			// frame-ID calls until the next Frame callback.
 			return
 		}
 	}
 
-	wh.nextSubID++
-	subID := wh.nextSubID
-
+	var cfgErr error
 	var renderErr error
 	presented := false
+	aborted := false
 	func() {
 		if pc != nil {
 			defer func() {
 				pc.CompletePresent(pf, presented)
 			}()
 		}
+		if wh.shouldAbortFrame() {
+			aborted = true
+			return
+		}
+		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
+			cfgErr = h.withInRender(func() error {
+				return wh.surface.Configure(wh.physWidth, wh.physHeight)
+			})
+			if cfgErr != nil {
+				return
+			}
+			wh.presentDirty &^= presentDirtySurfaceConfig
+		}
+		if wh.shouldAbortFrame() {
+			aborted = true
+			return
+		}
+
+		wh.nextSubID++
+		subID := wh.nextSubID
 		wh.surface.SetNextPresentation(pf)
 		wh.surface.SetNextFrame(subID)
 		renderErr = h.withInRender(func() error {
@@ -137,6 +139,14 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		}
 	}()
 
+	if cfgErr != nil {
+		wh.handleRenderError(cfgErr, true)
+		return
+	}
+	if aborted {
+		wh.needsDeferredWake = false
+		return
+	}
 	if renderErr != nil {
 		wh.handleRenderError(renderErr, false)
 		return
@@ -148,13 +158,11 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 
 type realAppHost struct {
 	app     *App
-	plat    platform.Platform
 	openGPU gpuBackendFactory
 	gpu     gpuBackend
 	raster  *text.GlyphRasterizer
 	exec    inlineRenderExecutor
 
-	state            realAppState
 	shuttingDown     bool
 	shutdownDone     bool
 	inRender         bool
@@ -202,7 +210,6 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 
 	h := &realAppHost{
 		app:     a,
-		plat:    plat,
 		openGPU: openGPU,
 	}
 	h.acceptingPosts.Store(true)
@@ -238,12 +245,13 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		if platform.ActiveFFITripped() {
 			return
 		}
-		h.state = realAppRunning
 		// Drain posts enqueued before plat.Run attached.
 		h.drainUIPump()
 		if setup != nil {
 			if err := setup(a); err != nil {
 				setupErr = err
+				h.acceptingPosts.Store(false)
+				h.terminatePending = true
 				a.Quit()
 				return
 			}
@@ -280,7 +288,11 @@ func (h *realAppHost) enqueueUIPump() {
 		return
 	}
 	if h.postWakeQueued.CompareAndSwap(false, true) {
-		h.plat.Post(h.drainUIPump)
+		if plat := h.app.currentPlatform(); plat != nil {
+			plat.Post(h.drainUIPump)
+		} else {
+			h.postWakeQueued.Store(false)
+		}
 	}
 }
 
@@ -349,12 +361,18 @@ func (h *realAppHost) releaseGPUAndRaster() {
 	}
 }
 
+func (h *realAppHost) releaseGPUIfNoWindows() {
+	if h != nil && len(h.app.windows) == 0 && !h.isStopping() {
+		h.releaseGPUAndRaster()
+	}
+}
+
 func (h *realAppHost) handleFatalGPUError(err error) {
 	if h == nil || h.fatalShown {
 		return
 	}
 	h.fatalShown = true
-	if fmb, ok := h.plat.(platform.FatalMessageBox); ok {
+	if fmb, ok := h.app.plat.(platform.FatalMessageBox); ok {
 		fmb.ShowFatalMessage("Graphics Error", err.Error())
 	}
 	h.app.Quit()
@@ -513,8 +531,10 @@ func (a *App) Quit() {
 	if a == nil {
 		return
 	}
-	if h := a.host.Load(); h != nil && h.plat != nil {
-		h.plat.Quit()
+	if h := a.host.Load(); h != nil {
+		if plat := a.currentPlatform(); plat != nil {
+			plat.Quit()
+		}
 	}
 }
 
@@ -567,7 +587,7 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 		}
 	}
 	h := a.host.Load()
-	if h == nil || h.plat == nil || h.shuttingDown || h.shutdownDone || h.terminatePending || h.fatalShown {
+	if h == nil || a.plat == nil || h.isStopping() || h.fatalShown {
 		return nil, errRealHostNotRunning
 	}
 	return h.openWindow(opts, root)
@@ -615,6 +635,9 @@ func (w *Window) Activate() {
 	if w.hidden {
 		w.show()
 	}
+	if w.closed {
+		return
+	}
 	if w.plat != nil {
 		w.plat.Activate()
 		return
@@ -633,6 +656,9 @@ func (w *Window) Hide() {
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
 	w.hide()
+	if w.closed {
+		return
+	}
 	if w.plat != nil {
 		w.plat.Hide()
 	}

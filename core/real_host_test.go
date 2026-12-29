@@ -660,12 +660,208 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		}
 	})
 
+	t.Run("SyncClosedDuringOpeningSingleAndMultiWindow", func(t *testing.T) {
+		// 1) Single-window: platform synchronously fires Handler.Closed() inside NewWindow.
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var onClosedCnt int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			h.Closed()
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			if _, werr := a.OpenWindow(WindowOptions{
+				Width:    200,
+				Height:   120,
+				OnClosed: func() { onClosedCnt++ },
+			}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {
+				t.Fatalf("single-window sync Closed during Opening err = %v, want errWindowClosedDuringOpen", werr)
+			}
+			if len(gpuBE.surfaces) != 0 || onClosedCnt != 0 || len(a.Windows()) != 0 || gpuBE.closeCnt != 1 || plat.quitCalls.Load() != 0 {
+				t.Fatalf("single-window sync Closed state mismatch: surfs=%d onClosed=%d wins=%d gpuClose=%d quit=%d",
+					len(gpuBE.surfaces), onClosedCnt, len(a.Windows()), gpuBE.closeCnt, plat.quitCalls.Load())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (single): %v", err)
+		}
+
+		// 2) Multi-window: w1 stays alive while w2 hits sync Closed() inside NewWindow,
+		//    and w3 hits sync Closed() inside gpu.newSurface() (Surface-first rollback).
+		var order []string
+		plat2 := newFakeRealPlatform()
+		gpuBE2 := &fakeGPUBackend{order: &order}
+		var winSeq int
+		var w3Fake *fakeRealWindow
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			winSeq++
+			fw := &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order}
+			if winSeq == 2 {
+				h.Closed()
+			}
+			if winSeq == 3 {
+				w3Fake = fw
+			}
+			return fw, nil
+		}
+
+		app2 := NewApp()
+		var w2Closed, w3Closed int
+		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+			w1, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+			if err != nil {
+				return err
+			}
+			if _, werr := a.OpenWindow(WindowOptions{
+				Width:    180,
+				Height:   100,
+				OnClosed: func() { w2Closed++ },
+			}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {
+				t.Fatalf("multi-window sync Closed during NewWindow err = %v, want errWindowClosedDuringOpen", werr)
+			}
+			if len(gpuBE2.surfaces) != 1 || w2Closed != 0 || gpuBE2.closeCnt != 0 || len(a.Windows()) != 1 || w1.Closed() {
+				t.Fatalf("multi-window sync Closed state mismatch: surfs=%d w2Closed=%d gpuClose=%d wins=%d w1Closed=%v",
+					len(gpuBE2.surfaces), w2Closed, gpuBE2.closeCnt, len(a.Windows()), w1.Closed())
+			}
+
+			// w3: sync Closed() inside newSurface triggers Surface-first abortOpening(pw, true).
+			order = nil
+			gpuBE2.configureSurf = func(*fakeRenderSurface) {
+				if w3Fake != nil {
+					w3Fake.h.Closed()
+				}
+			}
+			if _, werr := a.OpenWindow(WindowOptions{
+				Width:    180,
+				Height:   100,
+				OnClosed: func() { w3Closed++ },
+			}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {
+				t.Fatalf("sync Closed during newSurface err = %v, want errWindowClosedDuringOpen", werr)
+			}
+			gpuBE2.configureSurf = nil
+			surfIdx := slices.Index(order, "Surface.Close")
+			winIdx := slices.Index(order, "PlatWindow.Close")
+			if surfIdx < 0 || winIdx < 0 || surfIdx > winIdx || w3Closed != 0 || gpuBE2.closeCnt != 0 || len(a.Windows()) != 1 {
+				t.Fatalf("newSurface abort order/state mismatch: order=%v w3Closed=%d gpuClose=%d wins=%d",
+					order, w3Closed, gpuBE2.closeCnt, len(a.Windows()))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (multi): %v", err)
+		}
+	})
+
+	t.Run("RollbackFFITrippedAndSecondaryRemovePanic", func(t *testing.T) {
+		// 1) Secondary panic in OnWindowRemoved during rollback must NOT mask original OnWindowAdded panic,
+		//    and must still honor Surface-first -> PlatWindow.Close -> GPU release.
+		var order []string
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{order: &order}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			return &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order}, nil
+		}
+
+		app := NewApp()
+		hook := &realTestAgentHook{
+			onAdded:   func(any) { panic("on-window-added-primary") },
+			onRemoved: func(any) { panic("on-window-removed-secondary") },
+		}
+		if _, err := corebridge.AppBridge(app).AttachAgentHook(hook); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+			}()
+			if gotPanic != "on-window-added-primary" {
+				t.Fatalf("rollback masked primary panic: got %#v, want on-window-added-primary", gotPanic)
+			}
+			surfIdx := slices.Index(order, "Surface.Close")
+			winIdx := slices.Index(order, "PlatWindow.Close")
+			if surfIdx < 0 || winIdx < 0 || surfIdx > winIdx {
+				t.Fatalf("rollback order = %v, want Surface.Close before PlatWindow.Close", order)
+			}
+			if len(a.Windows()) != 0 || gpuBE.closeCnt != 1 {
+				t.Fatalf("secondary-panic rollback leaked state: wins=%d gpuClose=%d", len(a.Windows()), gpuBE.closeCnt)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (secondary panic): %v", err)
+		}
+
+		// 2) ActiveFFITripped() during OnWindowAdded short-circuits rollbackFailedOpen with 0 native teardown.
+		var order2 []string
+		plat2 := newFakeRealPlatform()
+		gpuBE2 := &fakeGPUBackend{order: &order2}
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			return &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order2}, nil
+		}
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		app2 := NewApp()
+		var onClosedCnt int
+		hook2 := &realTestAgentHook{
+			onAdded: func(any) {
+				g.Catch("ffi-during-open")
+				panic("ffi-open-unwind")
+			},
+		}
+		if _, err := corebridge.AppBridge(app2).AttachAgentHook(hook2); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{
+					Width:    200,
+					Height:   120,
+					OnClosed: func() { onClosedCnt++ },
+				}, Div())
+			}()
+			if gotPanic != "ffi-open-unwind" {
+				t.Fatalf("got panic %#v, want ffi-open-unwind", gotPanic)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (ffi tripped): %v", err)
+		}
+		if len(order2) != 0 || gpuBE2.closeCnt != 0 || onClosedCnt != 0 {
+			t.Fatalf("FFI-tripped rollback ran teardown: order=%v gpuClose=%d onClosed=%d", order2, gpuBE2.closeCnt, onClosedCnt)
+		}
+	})
+
 	t.Run("RunIdentityAndSetupErrorCleanup", func(t *testing.T) {
 		plat := newFakeRealPlatform()
 		gpuBE := &fakeGPUBackend{}
 		wantErr := errors.New("setup-boom")
 
 		app := NewApp()
+		var postAfterSetupErr bool
+		var termPendingAfterSetupErr bool
+		plat.runLoopDriver = func(p *fakeRealPlatform, ready func()) error {
+			ready()
+			// P2-1: setup error immediately flips acceptingPosts=false and terminatePending=true.
+			postAfterSetupErr = app.Post(func() {})
+			if h := app.host.Load(); h != nil {
+				termPendingAfterSetupErr = h.terminatePending
+			}
+			p.drainPosts()
+			return nil
+		}
+
 		app.ensureSysOps().identity = AppIdentity{ID: "dev.ambi.test", Name: "AmbiTest", Version: "1.0"}
 		var onClosedCnt int
 		gotErr := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
@@ -684,6 +880,10 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		})
 		if !errors.Is(gotErr, wantErr) {
 			t.Fatalf("runWithPlatform err = %v, want %v", gotErr, wantErr)
+		}
+		if postAfterSetupErr || !termPendingAfterSetupErr {
+			t.Fatalf("setup error fail-closed flags mismatch: postAccepted=%v terminatePending=%v",
+				postAfterSetupErr, termPendingAfterSetupErr)
 		}
 		if onClosedCnt != 1 || gpuBE.closeCnt != 1 || app.fonts.sys != nil || app.isAlive() {
 			t.Fatalf("setup error cleanup incomplete: onClosed=%d gpuClose=%d fonts=%v alive=%v",
@@ -740,8 +940,10 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 		}
 	})
 
-	// All 6 D4671 busy phases must defer cleanly with zero destruction, then complete in onPlatformShutdownHook.
+	// All 6 D4671 busy phases (including inRender inside Configure and Render) must
+	// defer cleanly with zero destruction, then complete in onPlatformShutdownHook.
 	busyPhases := []string{
+		"inConfigure",
 		"inRender",
 		"producingFrame",
 		"drainingUnmounts",
@@ -791,6 +993,25 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 
 			err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
 				switch phase {
+				case "inConfigure":
+					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					surf := gpuBE.surfaces[0]
+					surf.onConfigure = func(int, int) error {
+						triggered = true
+						plat.getAppHandler().Terminate()
+						assertDeferredInPlace(a, surf)
+						return nil
+					}
+					fw.h.Frame(platform.FrameInfo{})
+					// P1-2: Configure succeeded, but Terminate deferred mid-Configure, so Render MUST NOT run.
+					if surf.renderCnt != 0 || w.host.presentedFrames != 0 {
+						t.Fatalf("inConfigure defer did not skip Render: renderCnt=%d presented=%d",
+							surf.renderCnt, w.host.presentedFrames)
+					}
+
 				case "inRender":
 					_, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
 					if err != nil {
@@ -1186,6 +1407,145 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		plat.getAppHandler().QuitRequested()
 		if plat.quitCalls.Load() < 1 {
 			t.Fatal("QuitRequested did not call Quit")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}
+
+// P1-6 & P2-3: Single platform authority (App.plat / Window.plat) with race-safe rebind + Activate/Hide closed re-check.
+func TestRealHostSinglePlatformAuthorityAndRebindRace(t *testing.T) {
+	p1 := newFakeRealPlatform()
+	p2 := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+
+	app := NewApp()
+	err := app.runWithPlatform(p1, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		a.SetQuitOnLastWindowClosed(false)
+
+		// Stress concurrent attachPlatform writes against cross-goroutine Quit/Post reads under -race.
+		var raceWG sync.WaitGroup
+		stopRace := make(chan struct{})
+		for range 4 {
+			raceWG.Go(func() {
+				for {
+					select {
+					case <-stopRace:
+						return
+					default:
+						a.Quit()
+						a.Post(func() {})
+					}
+				}
+			})
+		}
+		for range 30 {
+			a.attachPlatform(p2)
+			a.attachPlatform(p1)
+		}
+		close(stopRace)
+		raceWG.Wait()
+
+		// Final rebind to p2: subsequent Quit and Post wakeups MUST hit p2 only, never p1.
+		a.attachPlatform(p2)
+		p1QuitsBefore := p1.quitCalls.Load()
+		p2QuitsBefore := p2.quitCalls.Load()
+		p2.mu.Lock()
+		p2PostsBefore := p2.postCalls
+		p2.mu.Unlock()
+		a.host.Load().postWakeQueued.Store(false)
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				for range 20 {
+					a.Quit()
+					a.Post(func() {})
+				}
+			})
+		}
+		a.Quit()
+		wg.Wait()
+
+		if p1.quitCalls.Load() != p1QuitsBefore {
+			t.Fatalf("rebound App.Quit still called old platform p1: %d -> %d", p1QuitsBefore, p1.quitCalls.Load())
+		}
+		if p2.quitCalls.Load() <= p2QuitsBefore {
+			t.Fatalf("rebound App.Quit did not call new platform p2: %d -> %d", p2QuitsBefore, p2.quitCalls.Load())
+		}
+		p2.mu.Lock()
+		p2PostsAfter := p2.postCalls
+		p2.mu.Unlock()
+		if p2PostsAfter <= p2PostsBefore {
+			t.Fatalf("rebound App.Post wake did not target new platform p2: %d -> %d", p2PostsBefore, p2PostsAfter)
+		}
+
+		// Window-level single authority: Window.Activate / Hide / Close / RequestFrame share w.plat.
+		var fw *fakeRealWindow
+		p2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: p2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+		w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+		if err != nil {
+			return err
+		}
+		if w.plat != fw {
+			t.Fatalf("w.plat mismatch: got %v, want %v", w.plat, fw)
+		}
+		w.Hide()
+		w.Activate()
+		if fw.hideCnt != 1 || fw.activateCnt != 1 {
+			t.Fatalf("w.plat hide/activate counts = (%d, %d), want (1, 1)", fw.hideCnt, fw.activateCnt)
+		}
+		w.Close()
+		if fw.closeCnt != 1 {
+			t.Fatalf("w.plat closeCnt = %d, want 1", fw.closeCnt)
+		}
+
+		// P2-3: Window.Hide() skips w.plat.Hide() if w.hide() synchronously closes the window.
+		var fwHideClose *fakeRealWindow
+		p2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fwHideClose = &fakeRealWindow{plat: p2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fwHideClose, nil
+		}
+		var wHide *Window
+		wHide, err = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div().Style(NewStyle().Width(200).Height(120).Build()).
+			OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel && wHide != nil {
+					wHide.Close()
+				}
+				return true
+			}))
+		if err != nil {
+			return err
+		}
+		fwHideClose.h.Frame(platform.FrameInfo{})
+		fwHideClose.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
+		wHide.Hide()
+		if !wHide.Closed() || fwHideClose.hideCnt != 0 {
+			t.Fatalf("Window.Hide after sync close in hide(): closed=%v hideCnt=%d, want true/0", wHide.Closed(), fwHideClose.hideCnt)
+		}
+
+		// P2-3: Window.Activate() skips w.plat.Activate() if w.show() synchronously closes the window.
+		var fwActClose *fakeRealWindow
+		p2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fwActClose = &fakeRealWindow{plat: p2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fwActClose, nil
+		}
+		var wAct *Window
+		wAct, err = a.OpenWindow(WindowOptions{Width: 200, Height: 120, Hidden: true}, Div())
+		if err != nil {
+			return err
+		}
+		wAct.setOnNeedsFrame(func() {
+			wAct.Close()
+		})
+		wAct.Activate()
+		if !wAct.Closed() || fwActClose.activateCnt != 0 {
+			t.Fatalf("Window.Activate after sync close in show(): closed=%v activateCnt=%d, want true/0", wAct.Closed(), fwActClose.activateCnt)
 		}
 		return nil
 	})

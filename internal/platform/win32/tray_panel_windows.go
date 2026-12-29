@@ -18,6 +18,7 @@ var (
 	_ platform.TrayPanelWorkArea       = (*trayPanel)(nil)
 	_ platform.TrayPanelAnchoredSizing = (*trayPanel)(nil)
 	_ platform.AppearanceWindow        = (*trayPanel)(nil)
+	_ platform.BufferSizer             = (*trayPanel)(nil)
 	_ platform.Occlusion               = (*trayPanel)(nil)
 	_ platform.VisibleArea             = (*trayPanel)(nil)
 	_ platform.DeferredDestroy         = (*trayPanel)(nil)
@@ -282,6 +283,18 @@ func (tp *trayPanel) handleDPIChanged() {
 	if tp.closed {
 		return
 	}
+	pending, outermost := tp.applyDPIChanged()
+	if !outermost {
+		return
+	}
+	tp.flushDPIChangeNotifications(pending)
+}
+
+func (tp *trayPanel) applyDPIChanged() (pending win32DPIChangeState, outermost bool) {
+	tp.dpiChange.begin()
+	defer func() {
+		pending, outermost = tp.dpiChange.end()
+	}()
 	in := tp.resolveAnchor(tp.activeAnchor(nil))
 	mon := tp.queryTargetMonitor(in)
 	mon.dpi = tp.dpi
@@ -296,10 +309,10 @@ func (tp *trayPanel) handleDPIChanged() {
 	r := clientRect(tp.hwnd)
 	tp.width, tp.height = r.width(), r.height()
 	if !tp.hidden {
-		tp.reportSize()
 		tp.placeIME()
 	}
 	tp.accessibilityScaleChanged()
+	return
 }
 
 func (tp *trayPanel) detachOwner() {

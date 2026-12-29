@@ -1163,6 +1163,41 @@ export function normalizeGeometry(rawW, rawH, dpr) {
   return { width, height, scale, physWidth, physHeight };
 }
 
+// extractDevicePixelContentBox reads the latest matching ResizeObserver entry's
+// authoritative devicePixelContentBoxSize. found is false when entries are
+// absent or target another element, leaving any prior box untouched; found is
+// true with box=null when the matching entry lacks valid positive dimensions.
+function extractDevicePixelContentBox(entries, target) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return { found: false, box: null };
+  }
+  let matched = null;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.target !== undefined && entry.target !== target) continue;
+    matched = entry;
+    break;
+  }
+  if (!matched) {
+    return { found: false, box: null };
+  }
+  const sizeList = matched.devicePixelContentBoxSize;
+  const item = Array.isArray(sizeList) ? sizeList[0] : sizeList;
+  const inlineSize = item ? item.inlineSize : NaN;
+  const blockSize = item ? item.blockSize : NaN;
+  if (!Number.isFinite(inlineSize) || !Number.isFinite(blockSize) || inlineSize <= 0 || blockSize <= 0) {
+    return { found: true, box: null };
+  }
+  return {
+    found: true,
+    box: {
+      physWidth: clamp(Math.round(inlineSize), MIN_PHYSICAL, MAX_PHYSICAL),
+      physHeight: clamp(Math.round(blockSize), MIN_PHYSICAL, MAX_PHYSICAL),
+    },
+  };
+}
+
 function encodeResize(g) {
   const buf = new ArrayBuffer(21);
   const dv = new DataView(buf);
@@ -3574,6 +3609,7 @@ export function createHostController(env = {}) {
   let wasmBootPhase = "idle";
   let wasmAbortCtrl = null;
   let lastGeom = null;
+  let lastDevicePixelBox = null;
   let canvas = env.canvas ?? null;
   let container = env.container ?? (doc ? doc.body : null);
   let worker = null;
@@ -3661,7 +3697,55 @@ export function createHostController(env = {}) {
   function sampleCanvasGeometry() {
     const dpr = win ? win.devicePixelRatio : 1;
     const rect = readCanvasRect();
-    return normalizeGeometry(rect.width, rect.height, dpr);
+    const geom = normalizeGeometry(rect.width, rect.height, dpr);
+    if (geom === null) return null;
+    if (
+      lastDevicePixelBox !== null &&
+      lastDevicePixelBox.width === geom.width &&
+      lastDevicePixelBox.height === geom.height &&
+      lastDevicePixelBox.scale === geom.scale
+    ) {
+      return {
+        width: geom.width,
+        height: geom.height,
+        scale: geom.scale,
+        physWidth: lastDevicePixelBox.physWidth,
+        physHeight: lastDevicePixelBox.physHeight,
+      };
+    }
+    return geom;
+  }
+
+  function updateDevicePixelBoxFromEntries(entries) {
+    const parsed = extractDevicePixelContentBox(entries, canvas);
+    if (!parsed.found) return;
+    if (parsed.box === null) {
+      lastDevicePixelBox = null;
+      return;
+    }
+    const dpr = win ? win.devicePixelRatio : 1;
+    const rect = readCanvasRect();
+    const geom = normalizeGeometry(rect.width, rect.height, dpr);
+    if (geom === null) {
+      lastDevicePixelBox = null;
+      return;
+    }
+    lastDevicePixelBox = {
+      width: geom.width,
+      height: geom.height,
+      scale: geom.scale,
+      physWidth: parsed.box.physWidth,
+      physHeight: parsed.box.physHeight,
+    };
+  }
+
+  function observeCanvasDevicePixelBox(observer, target) {
+    try {
+      observer.observe(target, { box: "device-pixel-content-box" });
+    } catch {
+      lastDevicePixelBox = null;
+      observer.observe(target);
+    }
   }
 
   function sampleInitGeometry() {
@@ -4685,6 +4769,7 @@ export function createHostController(env = {}) {
       }
       resizeObserver = null;
     }
+    lastDevicePixelBox = null;
   }
 
   function finalize(code, errorMsg) {
@@ -5669,6 +5754,7 @@ export function createHostController(env = {}) {
           ? win.devicePixelRatio
           : 1;
         if (nextDpr !== activeDpr) {
+          lastDevicePixelBox = null;
           handleResize();
         }
         watchDPR(signal);
@@ -5789,8 +5875,11 @@ export function createHostController(env = {}) {
     const { signal } = inputAbortCtrl;
 
     if (createResizeObserver && canvas) {
-      resizeObserver = createResizeObserver(() => handleResize());
-      resizeObserver.observe(canvas);
+      resizeObserver = createResizeObserver((entries) => {
+        updateDevicePixelBoxFromEntries(entries);
+        handleResize();
+      });
+      observeCanvasDevicePixelBox(resizeObserver, canvas);
     }
     watchDPR(signal);
     bindCanvasInputs(signal);

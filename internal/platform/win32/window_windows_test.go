@@ -2,7 +2,29 @@
 
 package win32
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func TestWindowBufferSizeAndInterface(t *testing.T) {
+	var _ platform.BufferSizer = (*window)(nil)
+	var _ platform.BufferSizer = (*trayPanel)(nil)
+
+	w := &window{width: 1201, height: 799, dpi: 120}
+	if bw, bh := w.BufferSize(); bw != 1201 || bh != 799 {
+		t.Fatalf("BufferSize() = (%d, %d), want (1201, 799)", bw, bh)
+	}
+	w.minimized = true
+	if bw, bh := w.BufferSize(); bw != 1201 || bh != 799 {
+		t.Fatalf("minimized BufferSize() = (%d, %d), want (1201, 799)", bw, bh)
+	}
+	tp := &trayPanel{window: w}
+	if bw, bh := tp.BufferSize(); bw != 1201 || bh != 799 {
+		t.Fatalf("trayPanel.BufferSize() = (%d, %d), want (1201, 799)", bw, bh)
+	}
+}
 
 func TestWindowDragThresholdUsesCurrentDPI(t *testing.T) {
 	metric := func(index int, dpi uint32) int32 {

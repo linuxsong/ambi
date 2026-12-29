@@ -5714,6 +5714,193 @@ async function testAgentBridge4B1(hostMod, workerMod) {
   rt.host.dispose();
 }
 
+async function testResizeObserverDevicePixelContentBox(hostMod) {
+  const { createHostController } = hostMod;
+  const makeFixture = ({ throwOnBoxOption = false } = {}) => {
+    const mqlMap = new Map();
+    const getMql = (q) => {
+      if (!mqlMap.has(q)) {
+        const listeners = new Map();
+        mqlMap.set(q, {
+          matches: false,
+          addEventListener(type, fn, opts) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push({ fn, once: Boolean(opts?.once) });
+          },
+          removeEventListener() {},
+          emit(type) {
+            const list = listeners.get(type) ?? [];
+            listeners.set(type, list.filter((x) => !x.once));
+            for (const x of list) x.fn({});
+          },
+        });
+      }
+      return mqlMap.get(q);
+    };
+    const canvas = {
+      style: {},
+      _rect: { left: 0.4, top: 0, width: 300.4, height: 200.4 },
+      setAttribute() {},
+      removeAttribute() {},
+      addEventListener() {},
+      getBoundingClientRect() { return this._rect; },
+      transferControlToOffscreen() { return { id: "offscreen" }; },
+      focus() {},
+    };
+    const body = { appendChild() {}, removeChild() {} };
+    const doc = {
+      visibilityState: "visible",
+      body,
+      activeElement: canvas,
+      hasFocus: () => true,
+      createElement: () => ({ style: {}, setAttribute() {}, appendChild() {}, focus() {} }),
+      addEventListener() {},
+      querySelector: () => null,
+    };
+    const win = {
+      innerWidth: 300,
+      innerHeight: 200,
+      devicePixelRatio: 1.25,
+      matchMedia: getMql,
+      addEventListener() {},
+    };
+    const observeCalls = [];
+    const posted = [];
+    let resizeCB = null;
+    let disconnected = false;
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      isMac: false,
+      createResizeObserver: (cb) => {
+        resizeCB = cb;
+        return {
+          observe(target, opts) {
+            observeCalls.push({ target, opts });
+            if (throwOnBoxOption && opts && opts.box === "device-pixel-content-box") {
+              throw new TypeError("unsupported box option");
+            }
+          },
+          disconnect() { disconnected = true; },
+        };
+      },
+      createWorker: () => ({
+        onmessage: null,
+        onerror: null,
+        postMessage(data) { posted.push(data); },
+        terminate() {},
+      }),
+    });
+    ctrl.start();
+    const decodeLastResize = () => {
+      const dv = new DataView(posted.at(-1));
+      return {
+        type: dv.getUint8(0),
+        width: dv.getFloat32(1, true),
+        height: dv.getFloat32(5, true),
+        scale: dv.getFloat32(9, true),
+        physWidth: dv.getUint32(13, true),
+        physHeight: dv.getUint32(17, true),
+      };
+    };
+    return { ctrl, win, canvas, getMql, observeCalls, posted, getResizeCB: () => resizeCB, isDisconnected: () => disconnected, decodeLastResize };
+  };
+
+  // 1. Authoritative devicePixelContentBoxSize with +-1 px subpixel offset.
+  const fx = makeFixture();
+  assert.equal(fx.observeCalls.length, 1);
+  assert.deepEqual(fx.observeCalls[0].opts, { box: "device-pixel-content-box" });
+  // Initial Math.round(Math.fround(300.4) * 1.25) = 375, Math.round(Math.fround(200.4) * 1.25) = 250.
+  assert.equal(fx.posted[0].state.physWidth, 375);
+  assert.equal(fx.posted[0].state.physHeight, 250);
+
+  // Ignore entry targeting another element; keep last matching entry.
+  fx.getResizeCB()([
+    { target: { other: true }, devicePixelContentBoxSize: [{ inlineSize: 999, blockSize: 888 }] },
+  ]);
+  assert.equal(fx.posted.length, 1);
+
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 374, blockSize: 249 }] },
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 376, blockSize: 251 }] },
+    { target: { other: true }, devicePixelContentBoxSize: [{ inlineSize: 777, blockSize: 666 }] },
+  ]);
+  assert.equal(fx.posted.length, 2);
+  assert.deepEqual(fx.decodeLastResize(), {
+    type: 1,
+    width: Math.fround(300.4),
+    height: Math.fround(200.4),
+    scale: 1.25,
+    physWidth: 376,
+    physHeight: 251,
+  });
+
+  // Same CSS size and DPR, shifting subpixel offset back by -1 px reports again.
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 375, blockSize: 250 }] },
+  ]);
+  assert.equal(fx.posted.length, 3);
+  assert.equal(fx.decodeLastResize().physWidth, 375);
+  assert.equal(fx.decodeLastResize().physHeight, 250);
+
+  // Invalid devicePixelContentBoxSize clears cached box and falls back safely.
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 376, blockSize: 251 }] },
+  ]);
+  assert.equal(fx.posted.length, 4);
+  assert.equal(fx.decodeLastResize().physWidth, 376);
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 0, blockSize: NaN }] },
+  ]);
+  assert.equal(fx.posted.length, 5);
+  assert.equal(fx.decodeLastResize().physWidth, 375);
+  assert.equal(fx.decodeLastResize().physHeight, 250);
+
+  // Zero canvas rect with valid entry clears cached box cleanly.
+  fx.canvas._rect = { left: 0, top: 0, width: 0, height: 0 };
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 100, blockSize: 100 }] },
+  ]);
+  assert.equal(fx.posted.length, 5);
+
+  // DPR change arriving before ResizeObserver must not reuse a stale box.
+  fx.canvas._rect = { left: 0, top: 0, width: 300, height: 200 };
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 374, blockSize: 249 }] },
+  ]);
+  assert.equal(fx.posted.length, 6);
+  assert.equal(fx.decodeLastResize().physWidth, 374);
+  fx.win.devicePixelRatio = 2;
+  fx.getMql("(resolution: 1.25dppx)").emit("change");
+  assert.equal(fx.posted.length, 7);
+  assert.equal(fx.decodeLastResize().scale, 2);
+  assert.equal(fx.decodeLastResize().physWidth, 600);
+  assert.equal(fx.decodeLastResize().physHeight, 400);
+
+  // Teardown disconnects observer and clears cached state.
+  fx.ctrl.finalize(0, "");
+  assert.equal(fx.isDisconnected(), true);
+  fx.getResizeCB()([
+    { target: fx.canvas, devicePixelContentBoxSize: [{ inlineSize: 601, blockSize: 400 }] },
+  ]);
+  assert.equal(fx.posted.length, 7);
+
+  // 2. Old browser throwing on { box: "device-pixel-content-box" } falls back to observe(canvas).
+  const fb = makeFixture({ throwOnBoxOption: true });
+  assert.equal(fb.observeCalls.length, 2);
+  assert.deepEqual(fb.observeCalls[0].opts, { box: "device-pixel-content-box" });
+  assert.equal(fb.observeCalls[1].opts, undefined);
+  fb.canvas._rect = { left: 0, top: 0, width: 400, height: 300 };
+  fb.getResizeCB()([{ target: fb.canvas }]);
+  assert.equal(fb.posted.length, 2);
+  assert.equal(fb.decodeLastResize().physWidth, 500);
+  assert.equal(fb.decodeLastResize().physHeight, 375);
+  fb.ctrl.finalize(0, "");
+  assert.equal(fb.isDisconnected(), true);
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -5737,6 +5924,7 @@ async function main() {
   const workerMod = await import(workerURL);
   testKeyboardSharedVectors(hostMod);
   await testHostModule(hostMod);
+  await testResizeObserverDevicePixelContentBox(hostMod);
   await testTextBridgeDualPaths(hostMod);
   await testWorkerModule(workerMod);
   await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
@@ -6050,6 +6238,14 @@ async function main() {
     ["worker:agent_queue_cap_close", workerCov, workerSource, "bytes > MAX_AGENT_SESSION_QUEUE_BYTES - sessBytes", "function enqueueAgentMessage(data) {"],
     ["worker:agent_fail_closed_notify_go", workerCov, workerSource, "pushAgentClose(connID);", "function failClosedAgentSession(connID) {"],
     ["worker:agent_go_close_drops_queue", workerCov, workerSource, "dropQueuedAgentSession(connID);", "agentClose(connID) {"],
+
+    // Wave 5 W5-3 checks (ADR-137 Stage 1B-1, ResizeObserver device-pixel-content-box).
+    ["host:ro_extract_miss_target", hostCov, hostSource, "if (!matched) {\n    return { found: false, box: null };\n  }", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_extract_invalid_size", hostCov, hostSource, "return { found: true, box: null };", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_extract_valid_box", hostCov, hostSource, "physWidth: clamp(Math.round(inlineSize), MIN_PHYSICAL, MAX_PHYSICAL),", "function extractDevicePixelContentBox(entries, target) {"],
+    ["host:ro_sample_uses_box", hostCov, hostSource, "physWidth: lastDevicePixelBox.physWidth,", "function sampleCanvasGeometry() {"],
+    ["host:ro_update_zero_geom_clear", hostCov, hostSource, "if (geom === null) {\n      lastDevicePixelBox = null;\n      return;\n    }", "function updateDevicePixelBoxFromEntries(entries) {"],
+    ["host:ro_observe_fallback_catch", hostCov, hostSource, "lastDevicePixelBox = null;\n      observer.observe(target);", "function observeCanvasDevicePixelBox(observer, target) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

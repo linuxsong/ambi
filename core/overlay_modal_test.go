@@ -827,162 +827,123 @@ func TestOverlayFaultModalZeroFrameIdempotencyAndEscapePreempt(t *testing.T) {
 		}
 	})
 
-	t.Run("whitebox_unflushed_zero_frame_idempotency_topology_a_and_b", func(t *testing.T) {
+	t.Run("whitebox_unflushed_zero_frame_idempotency_topology_a", func(t *testing.T) {
 		t.Parallel()
-		for _, topoB := range []bool{false, true} {
-			name := "topology_a"
-			if topoB {
-				name = "topology_b"
-			}
-			t.Run(name, func(t *testing.T) {
-				t.Parallel()
-				app := NewApp()
-				l4EscHits := 0
-				escAct := NewAction("modal.zeroframe."+name, Interact)
-				app.RegisterActions(escAct)
-				app.On(escAct.Handle(func(*Cx) error { l4EscHits++; return nil }))
-				_ = app.BindKeys(Keystroke{Key: KeyEscape}.Bind(escAct))
+		app := NewApp()
+		l4EscHits := 0
+		escAct := NewAction("modal.zeroframe.topology_a", Interact)
+		app.RegisterActions(escAct)
+		app.On(escAct.Handle(func(*Cx) error { l4EscHits++; return nil }))
+		_ = app.BindKeys(Keystroke{Key: KeyEscape}.Bind(escAct))
 
-				dismissHits := 0
-				bgClicks := 0
-				makeRoot := func() Element {
-					if topoB {
-						return Div().Style(NewStyle().Width(320).Height(240).Build()).Children(
-							Div().Style(NewStyle().Width(320).Height(240).Build()).OnClick(func(*Cx) { bgClicks++ }),
-							ErrorBoundary(
-								func(*Cx) Element {
-									return Overlay(OverlaySpec{
-										Modal:                 true,
-										Scrim:                 true,
-										DismissOnOutsideClick: true,
-										DismissOnEscape:       true,
-										OnDismiss:             func(*Cx) { dismissHits++ },
-										Content: func(*Cx) Element {
-											panic("boom-zf-b")
-										},
-									})
-								},
-								func(error, func()) Element { return Div().Style(NewStyle().Width(100).Height(40).Build()) },
-							),
+		dismissHits := 0
+		bgClicks := 0
+		makeRoot := func() Element {
+			return Div().Style(NewStyle().Width(320).Height(240).Build()).Children(
+				Div().Style(NewStyle().Width(320).Height(240).Build()).OnClick(func(*Cx) { bgClicks++ }),
+				Overlay(OverlaySpec{
+					Modal:                 true,
+					Scrim:                 true,
+					DismissOnOutsideClick: true,
+					DismissOnEscape:       true,
+					OnDismiss:             func(*Cx) { dismissHits++ },
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { panic("boom-zf-a") },
+							func(error, func()) Element { return Div().Style(NewStyle().Width(100).Height(40).Build()) },
 						)
-					}
-					return Div().Style(NewStyle().Width(320).Height(240).Build()).Children(
-						Div().Style(NewStyle().Width(320).Height(240).Build()).OnClick(func(*Cx) { bgClicks++ }),
-						Overlay(OverlaySpec{
-							Modal:                 true,
-							Scrim:                 true,
-							DismissOnOutsideClick: true,
-							DismissOnEscape:       true,
-							OnDismiss:             func(*Cx) { dismissHits++ },
-							Content: func(*Cx) Element {
-								return ErrorBoundary(
-									func(*Cx) Element { panic("boom-zf-a") },
-									func(error, func()) Element { return Div().Style(NewStyle().Width(100).Height(40).Build()) },
-								)
-							},
-						}),
-					)
-				}
+					},
+				}),
+			)
+		}
 
-				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-					App:    app,
-					Width:  320,
-					Height: 240,
-					Root:   makeRoot(),
-				})
-				assertNoVerifyErr(t, hc)
-				_, closeBtn := activeFaultEscapeCloseNode(hc.win.pipeline.tree)
-				if closeBtn == nil {
-					t.Fatal("expected shell closeBtn on non-focusable fault fallback")
-				}
-				closePt := closeBtn.bounds.Center()
-				scrimPt := Point{X: 5, Y: 5}
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  320,
+			Height: 240,
+			Root:   makeRoot(),
+		})
+		assertNoVerifyErr(t, hc)
+		_, closeBtn := activeFaultEscapeCloseNode(hc.win.pipeline.tree)
+		if closeBtn == nil {
+			t.Fatal("expected shell closeBtn on non-focusable fault fallback")
+		}
+		closePt := closeBtn.bounds.Center()
+		scrimPt := Point{X: 5, Y: 5}
 
-				// Whitebox unflushed zero-frame rapid inputs (no Frame between events):
-				// 1) Escape + Escape + Repeat Escape + Scrim click + double closeBtn click -> OnDismiss strictly == 1!
-				dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
-				dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
-				dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape, Repeat: true})
-				dispatchUnflushedPointerClick(hc.win, scrimPt)
-				dispatchUnflushedPointerClick(hc.win, closePt)
-				dispatchUnflushedPointerClick(hc.win, closePt)
-				if dismissHits != 1 {
-					t.Fatalf("zero-frame repeated inputs invoked OnDismiss %d times, want 1", dismissHits)
-				}
-				if l4EscHits != 0 || bgClicks != 0 {
-					t.Fatalf("zero-frame blocked events leaked: l4Esc=%d bgClicks=%d", l4EscHits, bgClicks)
-				}
-				// Next frame commits forced dismissal and lifts modal blocking.
-				hc.Settle()
-				assertNoVerifyErr(t, hc)
-				if hc.ModalActive() {
-					t.Fatal("fault modal must be force-dismissed on next frame")
-				}
+		// Whitebox unflushed zero-frame rapid inputs (no Frame between events):
+		// 1) Escape + Escape + Repeat Escape + Scrim click + double closeBtn click -> OnDismiss strictly == 1!
+		dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
+		dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
+		dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape, Repeat: true})
+		dispatchUnflushedPointerClick(hc.win, scrimPt)
+		dispatchUnflushedPointerClick(hc.win, closePt)
+		dispatchUnflushedPointerClick(hc.win, closePt)
+		if dismissHits != 1 {
+			t.Fatalf("zero-frame repeated inputs invoked OnDismiss %d times, want 1", dismissHits)
+		}
+		if l4EscHits != 0 || bgClicks != 0 {
+			t.Fatalf("zero-frame blocked events leaked: l4Esc=%d bgClicks=%d", l4EscHits, bgClicks)
+		}
+		// Next frame commits forced dismissal and lifts modal blocking.
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if hc.ModalActive() {
+			t.Fatal("fault modal must be force-dismissed on next frame")
+		}
 
-				// Contrast with top-level SendKey/SendPointer ADR-092 discrete flush:
-				// 1st SendKey sets Pending, 2nd SendKey flushes the dirty frame first (forcing dismissal),
-				// so OnDismiss is still strictly == 1 and modal is closed cleanly.
-				dismissHits = 0
-				hcFlush := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-					App:    app,
-					Width:  320,
-					Height: 240,
-					Root:   makeRoot(),
-				})
-				assertNoVerifyErr(t, hcFlush)
-				hcFlush.SendKey(corebridge.KeyInput{Key: string(KeyEscape)})
-				hcFlush.SendKey(corebridge.KeyInput{Key: string(KeyEscape)})
-				hcFlush.Settle()
-				if dismissHits != 1 || hcFlush.ModalActive() {
-					t.Fatalf("ADR-092 discrete flush SendKey: dismissHits=%d active=%v, want 1/false", dismissHits, hcFlush.ModalActive())
-				}
-			})
+		// Contrast with top-level SendKey/SendPointer ADR-092 discrete flush:
+		// 1st SendKey sets Pending, 2nd SendKey flushes the dirty frame first (forcing dismissal),
+		// so OnDismiss is still strictly == 1 and modal is closed cleanly.
+		dismissHits = 0
+		hcFlush := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  320,
+			Height: 240,
+			Root:   makeRoot(),
+		})
+		assertNoVerifyErr(t, hcFlush)
+		hcFlush.SendKey(corebridge.KeyInput{Key: string(KeyEscape)})
+		hcFlush.SendKey(corebridge.KeyInput{Key: string(KeyEscape)})
+		hcFlush.Settle()
+		if dismissHits != 1 || hcFlush.ModalActive() {
+			t.Fatalf("ADR-092 discrete flush SendKey: dismissHits=%d active=%v, want 1/false", dismissHits, hcFlush.ModalActive())
 		}
 	})
 
 	t.Run("retry_keeps_zero_frame_pending_lock_until_next_frame_commit", func(t *testing.T) {
 		t.Parallel()
-		for _, topoB := range []bool{false, true} {
-			for _, stayBroken := range []bool{false, true} {
-				name := "topoA"
-				if topoB {
-					name = "topoB"
-				}
-				if stayBroken {
-					name += "_still_broken"
-				} else {
-					name += "_recovers"
-				}
-				t.Run(name, func(t *testing.T) {
-					t.Parallel()
-					crash := NewState(true)
-					dismissHits := 0
-					var retryRef func()
-					makeRoot := func() Element {
-						if topoB {
+		for _, stayBroken := range []bool{false, true} {
+			name := "topoA_recovers"
+			if stayBroken {
+				name = "topoA_still_broken"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				crash := NewState(true)
+				dismissHits := 0
+				var retryRef func()
+				makeRoot := func() Element {
+					return Overlay(OverlaySpec{
+						Modal:           true,
+						Scrim:           true,
+						DismissOnEscape: true,
+						OnDismiss: func(*Cx) {
+							dismissHits++
+							if !stayBroken {
+								crash.Set(false)
+							}
+							if retryRef != nil {
+								retryRef()
+							}
+						},
+						Content: func(cx *Cx) Element {
 							return ErrorBoundary(
-								func(cx *Cx) Element {
-									c := crash.Get(cx)
-									return Overlay(OverlaySpec{
-										Modal:           true,
-										Scrim:           true,
-										DismissOnEscape: true,
-										OnDismiss: func(*Cx) {
-											dismissHits++
-											if !stayBroken {
-												crash.Set(false)
-											}
-											if retryRef != nil {
-												retryRef()
-											}
-										},
-										Content: func(*Cx) Element {
-											if c {
-												panic("retry-boom-b")
-											}
-											return Div().Focusable(true).ID("recovered-b").Style(NewStyle().Width(100).Height(40).Build())
-										},
-									})
+								func(cx2 *Cx) Element {
+									if crash.Get(cx2) {
+										panic("retry-boom-a")
+									}
+									return Div().Focusable(true).ID("recovered-a").Style(NewStyle().Width(100).Height(40).Build())
 								},
 								func(_ error, retry func()) Element {
 									if retryRef == nil {
@@ -991,77 +952,47 @@ func TestOverlayFaultModalZeroFrameIdempotencyAndEscapePreempt(t *testing.T) {
 									return Div().Style(NewStyle().Width(100).Height(40).Build())
 								},
 							)
-						}
-						return Overlay(OverlaySpec{
-							Modal:           true,
-							Scrim:           true,
-							DismissOnEscape: true,
-							OnDismiss: func(*Cx) {
-								dismissHits++
-								if !stayBroken {
-									crash.Set(false)
-								}
-								if retryRef != nil {
-									retryRef()
-								}
-							},
-							Content: func(cx *Cx) Element {
-								return ErrorBoundary(
-									func(cx2 *Cx) Element {
-										if crash.Get(cx2) {
-											panic("retry-boom-a")
-										}
-										return Div().Focusable(true).ID("recovered-a").Style(NewStyle().Width(100).Height(40).Build())
-									},
-									func(_ error, retry func()) Element {
-										if retryRef == nil {
-											retryRef = retry
-										}
-										return Div().Style(NewStyle().Width(100).Height(40).Build())
-									},
-								)
-							},
-						})
-					}
-					hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-						Width:  320,
-						Height: 240,
-						Root:   makeRoot(),
+						},
 					})
-					assertNoVerifyErr(t, hc)
-					_, closeBtn := activeFaultEscapeCloseNode(hc.win.pipeline.tree)
-					if closeBtn == nil {
-						t.Fatal("expected closeBtn before retry")
-					}
-					closePt := closeBtn.bounds.Center()
-
-					// §0.0 item 4: 1st Escape triggers OnDismiss -> calls retry(), keeping Pending lock in zero-frame.
-					dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
-					// Zero-frame 2nd Escape + closeBtn click MUST still be idempotently short-circuited (OnDismiss == 1)!
-					dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
-					dispatchUnflushedPointerClick(hc.win, closePt)
-					if dismissHits != 1 {
-						t.Fatalf("retry() must keep zero-frame Pending lock: dismissHits=%d, want 1", dismissHits)
-					}
-
-					// Next frame commits recovery or advances to Forced.
-					hc.Settle()
-					assertNoVerifyErr(t, hc)
-					if stayBroken {
-						if hc.ModalActive() {
-							t.Fatal("when retry() still fails on next frame, fault modal must advance to Forced and close")
-						}
-					} else {
-						if !hc.ModalActive() {
-							t.Fatal("when retry() succeeds on next frame, modal must stay active and healthy")
-						}
-						ov := hc.win.pipeline.tree.arena.resolve(hc.win.pipeline.tree.activeModalID).overlayCold()
-						if ov.faultActive || ov.faultDismiss != faultDismissIdle {
-							t.Fatalf("recovered modal must clear faultActive/faultDismiss: active=%v phase=%d", ov.faultActive, ov.faultDismiss)
-						}
-					}
+				}
+				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+					Width:  320,
+					Height: 240,
+					Root:   makeRoot(),
 				})
-			}
+				assertNoVerifyErr(t, hc)
+				_, closeBtn := activeFaultEscapeCloseNode(hc.win.pipeline.tree)
+				if closeBtn == nil {
+					t.Fatal("expected closeBtn before retry")
+				}
+				closePt := closeBtn.bounds.Center()
+
+				// §0.0 item 4: 1st Escape triggers OnDismiss -> calls retry(), keeping Pending lock in zero-frame.
+				dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
+				// Zero-frame 2nd Escape + closeBtn click MUST still be idempotently short-circuited (OnDismiss == 1)!
+				dispatchUnflushedKey(hc.win, KeyEvent{Key: KeyEscape})
+				dispatchUnflushedPointerClick(hc.win, closePt)
+				if dismissHits != 1 {
+					t.Fatalf("retry() must keep zero-frame Pending lock: dismissHits=%d, want 1", dismissHits)
+				}
+
+				// Next frame commits recovery or advances to Forced.
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				if stayBroken {
+					if hc.ModalActive() {
+						t.Fatal("when retry() still fails on next frame, fault modal must advance to Forced and close")
+					}
+				} else {
+					if !hc.ModalActive() {
+						t.Fatal("when retry() succeeds on next frame, modal must stay active and healthy")
+					}
+					ov := hc.win.pipeline.tree.arena.resolve(hc.win.pipeline.tree.activeModalID).overlayCold()
+					if ov.faultActive || ov.faultDismiss != faultDismissIdle {
+						t.Fatalf("recovered modal must clear faultActive/faultDismiss: active=%v phase=%d", ov.faultActive, ov.faultDismiss)
+					}
+				}
+			})
 		}
 	})
 }
@@ -1241,36 +1172,6 @@ func TestOverlayFaultModalThreeEdgeClosureTombstoneAndGlobalChrome(t *testing.T)
 		if cTree.activeModalID != m2Node.id || !m2Node.overlayCold().faultActive || m2Node.overlayCold().ownerModalID != 0 {
 			t.Fatalf("after removing winner, loser m2 must become independent fault modal: active=%d m2.fault=%v m2.owner=%d",
 				cTree.activeModalID, m2Node.overlayCold().faultActive, m2Node.overlayCold().ownerModalID)
-		}
-
-		// Healthy outer modal containing a Topology B child modal that crashes does NOT mark outer faultActive.
-		hcHealthyOuter := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
-			Root: Overlay(OverlaySpec{
-				Modal: true,
-				Content: func(*Cx) Element {
-					return Column(
-						Div().Focusable(true).Style(NewStyle().Width(100).Height(40).Build()),
-						ErrorBoundary(
-							func(*Cx) Element {
-								return Overlay(OverlaySpec{
-									Modal: true,
-									Content: func(*Cx) Element {
-										panic("inner-topo-b")
-									},
-								})
-							},
-							func(error, func()) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
-						),
-					)
-				},
-			}),
-		})
-		assertNoVerifyErr(t, hcHealthyOuter)
-		outerHost := findOverlayHost(hcHealthyOuter.win.pipeline.tree.rootNode())
-		if outerHost.overlayCold().faultActive {
-			t.Fatal("healthy outer modal must not become faultActive when inner Topology B modal crashes")
 		}
 	})
 
@@ -1683,428 +1584,8 @@ func TestOverlayFaultModalThreeEdgeClosureTombstoneAndGlobalChrome(t *testing.T)
 	})
 }
 
-func TestOverlayFaultModalAllPhaseCapturePrivateUnionProbeAndCommitMergeOnPanic(t *testing.T) {
+func TestOverlayFaultModalTopologyAProbeAndCommitMergeOnPanic(t *testing.T) {
 	t.Parallel()
-
-	t.Run("all_six_crash_entry_points_and_phase1_migration_capture", func(t *testing.T) {
-		t.Parallel()
-		plain := NewStyle().Width(100).Height(40).Build()
-
-		// 1. Phase 3c Content build crash.
-		hc1 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(*Cx) Element {
-					return Overlay(OverlaySpec{Modal: true, Scrim: true, Content: func(*Cx) Element { panic("content-boom") }})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc1)
-		if !hc1.ModalActive() {
-			t.Fatal("content crash must activate synthetic fault modal")
-		}
-
-		// 2. Phase 3c Conflict scan crash (duplicate Ref in reused overlay vs main tree).
-		dupRef := NewRef()
-		triggerDup := NewState(false)
-		hc2 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					dup := triggerDup.Get(cx)
-					var mainDup Element
-					if dup {
-						mainDup = Div().Ref(dupRef).Style(plain)
-					}
-					return Column(
-						mainDup,
-						Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(*Cx) Element {
-								return Div().Ref(dupRef).Style(plain)
-							},
-						}),
-					)
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc2)
-		triggerDup.Set(true)
-		hc2.Frame()
-		assertNoVerifyErr(t, hc2)
-		if !hc2.ModalActive() {
-			t.Fatal("conflict scan crash must activate synthetic fault modal")
-		}
-
-		// 3. Phase 2 Style (PaintBindings) crash inside new modal.
-		hc3 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(*Cx) Element {
-					return Overlay(OverlaySpec{
-						Modal: true,
-						Scrim: true,
-						Content: func(*Cx) Element {
-							return Div().Style(plain).Paint(PaintBindings{Style: func(FrameClock, *PaintStyleBuilder) { panic("style-boom") }})
-						},
-					})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc3)
-		if !hc3.ModalActive() {
-			t.Fatal("style PaintBindings crash must activate synthetic fault modal")
-		}
-
-		// 4. Phase 3a Layout (Leaf.Measure) crash inside new modal.
-		measureCrash := NewState(false)
-		hc4 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					_ = measureCrash.Get(cx)
-					return Overlay(OverlaySpec{
-						Modal: true,
-						Scrim: true,
-						Content: func(*Cx) Element {
-							return Text("measure-me").ID("measure-target")
-						},
-					})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc4)
-		hc4.win.pipeline.tree.leafMeasureHook = func(_ NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
-			if measureCrash.Peek() {
-				panic("layout-measure-boom")
-			}
-			return layout.Size[float32]{}, false
-		}
-		measureCrash.Set(true)
-		hc4.Frame()
-		if !hc4.ModalActive() {
-			t.Fatal("layout Measure crash must activate synthetic fault modal")
-		}
-
-		// 5. Phase 4a Paint (beforePaintNode) crash inside modal.
-		paintCrash := NewState(false)
-		hc5 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					_ = paintCrash.Get(cx)
-					return Overlay(OverlaySpec{
-						Modal: true,
-						Scrim: true,
-						Content: func(*Cx) Element {
-							return Div().Style(plain).ID("paint-target")
-						},
-					})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc5)
-		targetInfo, err := hc5.Inspect("paint-target")
-		if err != nil {
-			t.Fatal(err)
-		}
-		hc5.win.pipeline.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
-			if paintCrash.Peek() && n.id == NodeID(targetInfo.NodeID) {
-				panic("paint-boom")
-			}
-		}
-		paintCrash.Set(true)
-		hc5.Frame()
-		if !hc5.ModalActive() {
-			t.Fatal("paint crash must activate synthetic fault modal")
-		}
-
-		// 6. Same-frame Round-1 sibling crash + Phase 1 callInBoundary migrating active modal capture.
-		phase1Crash := NewState(false)
-		gk := NewGlobalKey()
-		hc6 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					if phase1Crash.Get(cx) {
-						return Column(
-							Div().Child(Keyed("moved", GlobalKeyed(gk, Overlay(OverlaySpec{
-								Modal:   true,
-								Scrim:   true,
-								Content: func(*Cx) Element { return Div().Style(plain) },
-							})))),
-							Func(func(*Cx) Element { panic("phase1-migrating-boom") }),
-						)
-					}
-					return Column(
-						GlobalKeyed(gk, Overlay(OverlaySpec{
-							Modal:   true,
-							Scrim:   true,
-							Content: func(*Cx) Element { return Div().Style(plain) },
-						})),
-					)
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc6)
-		phase1Crash.Set(true)
-		hc6.Frame()
-		assertNoVerifyErr(t, hc6)
-		if !hc6.ModalActive() {
-			t.Fatal("Phase 1 migrating modal crash must activate synthetic fault modal")
-		}
-
-		// 7. Same-frame Round-1 sibling crash (modal 1 placedReady, sibling overlay crashes in same round).
-		hc7 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(*Cx) Element {
-					return Column(
-						Overlay(OverlaySpec{
-							Modal:   true,
-							Scrim:   true,
-							Content: func(*Cx) Element { return Div().Style(plain) },
-						}),
-						Overlay(OverlaySpec{
-							Position: &Point{X: 10, Y: 10},
-							Content:  func(*Cx) Element { panic("round1-sibling-boom") },
-						}),
-					)
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hc7)
-		if !hc7.ModalActive() {
-			t.Fatal("Round-1 sibling crash must capture placedReady modal into synthetic fault modal")
-		}
-	})
-
-	t.Run("deep_content_private_multi_candidate_union_pending_migration_and_normalize", func(t *testing.T) {
-		t.Parallel()
-		plain := NewStyle().Width(100).Height(40).Build()
-
-		// 1. Whitebox normalizeFaultModalState clears conflicting triggerNode and onDismiss==nil flags WITHOUT touching dismissPhase.
-		r := NewRef()
-		fm := faultModalState{
-			triggerRef:            r,
-			triggerNode:           NodeID(77),
-			dismissOnOutsideClick: true,
-			dismissOnEscape:       true,
-			onDismiss:             nil,
-			dismissPhase:          faultDismissPending,
-		}
-		normalizeFaultModalState(&fm)
-		if fm.triggerNode != 0 || fm.dismissOnOutsideClick || fm.dismissOnEscape {
-			t.Fatalf("normalizeFaultModalState failed: %+v", fm)
-		}
-		if fm.dismissPhase != faultDismissPending {
-			t.Fatalf("normalizeFaultModalState must NOT overwrite dismissPhase, got %d", fm.dismissPhase)
-		}
-
-		// 2. Deep content .Private() + multi-candidate union (M1 Scrim:true, Private:false + M2 Scrim:false, Private:true, OnDismiss:nil).
-		crashOuter := NewState(false)
-		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					if crashOuter.Get(cx) {
-						panic("outer-union-boom")
-					}
-					return Column(
-						Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(*Cx) Element {
-								return Div().Style(plain)
-							},
-						}),
-						Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: false,
-							Content: func(*Cx) Element {
-								return Div().Style(plain).Child(Div().Private().Style(plain))
-							},
-						}),
-					)
-				},
-				func(error, func()) Element {
-					return Div().Style(plain).ID("union-fb")
-				},
-			),
-		})
-		assertNoVerifyErr(t, hc)
-		crashOuter.Set(true)
-		hc.Frame()
-		assertNoVerifyErr(t, hc)
-		if !hc.ModalActive() {
-			t.Fatal("multi-candidate union must activate synthetic fault modal")
-		}
-		bn := hc.win.pipeline.tree.rootNode()
-		gotFM := bn.boundaryCold().faultModal
-		if gotFM == nil || !gotFM.scrim || !gotFM.private {
-			t.Fatalf("expected scrim && private union, got %+v", gotFM)
-		}
-		// closeBtn on private fault modal must preserve flagPrivate and NEVER be redacted!
-		_, closeBtn := activeFaultEscapeCloseNode(hc.win.pipeline.tree)
-		if closeBtn == nil || closeBtn.flags&flagPrivate == 0 || closeBtn.flags&flagRedacted != 0 {
-			t.Fatalf("closeBtn private/redacted flags = 0x%x, want private=true redacted=false", closeBtn.flags)
-		}
-
-		// 3. Cross-boundary migration preserves Pending: inner Topology A modal gets Pending, then outer boundary crashes -> migrates Pending -> advances to Forced!
-		crashOuterMig := NewState(false)
-		hcMig := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					if crashOuterMig.Get(cx) {
-						panic("outer-migrate-pending")
-					}
-					return Overlay(OverlaySpec{
-						Modal: true,
-						Content: func(*Cx) Element {
-							return ErrorBoundary(
-								func(*Cx) Element { panic("inner-fault") },
-								func(error, func()) Element { return Div().Style(plain) },
-							)
-						},
-					})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hcMig)
-		// Trigger Escape (sets inner ov.faultDismiss = Pending) and immediately trigger outer crash in same turn.
-		dispatchUnflushedKey(hcMig.win, KeyEvent{Key: KeyEscape})
-		crashOuterMig.Set(true)
-		hcMig.Settle()
-		assertNoVerifyErr(t, hcMig)
-		if hcMig.ModalActive() {
-			t.Fatal("migrated Pending fault modal must advance to Forced and close on outer boundary fallback")
-		}
-
-		// 4. Active independent modal crashes during frame-2 reconcileOverlayContent AFTER allocating a .Private() child
-		// in localSt.claimedOrder -> hits both claimedNodesHavePrivate and same-NodeID merge in faultModalCollector.addOverlay!
-		crashContentPriv := NewState(false)
-		hcMerge := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: ErrorBoundary(
-				func(*Cx) Element {
-					return Overlay(OverlaySpec{
-						Modal: true,
-						Scrim: true,
-						Content: func(cx *Cx) Element {
-							if crashContentPriv.Get(cx) {
-								return Column(
-									Div().Private().Style(plain),
-									Func(func(*Cx) Element { panic("claimed-private-boom") }),
-								)
-							}
-							return Div().Style(plain)
-						},
-					})
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hcMerge)
-		crashContentPriv.Set(true)
-		hcMerge.Frame()
-		assertNoVerifyErr(t, hcMerge)
-		gotMergeFM := hcMerge.win.pipeline.tree.rootNode().boundaryCold().faultModal
-		if gotMergeFM == nil || !gotMergeFM.private || !gotMergeFM.scrim {
-			t.Fatalf("same-NodeID merge must capture failingPrivate from claimedOrder: got %+v", gotMergeFM)
-		}
-
-		// 5. Phase 1 callInBoundary detaches a subtree containing an active modal AND an inner Topology-B sub-boundary
-		// into st.detachedRoots before a later sibling panics -> hits st.detachedRoots scan + candidate ③ addBoundary!
-		detachAndCrash := NewState(false)
-		hcDet := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					if detachAndCrash.Get(cx) {
-						return Column(
-							Div().Style(plain), // replaces previous child -> queues old subtree into st.detachedRoots!
-							Func(func(*Cx) Element { panic("after-detach-boom") }),
-						)
-					}
-					return Column(
-						ErrorBoundary(
-							func(*Cx) Element {
-								return Overlay(OverlaySpec{
-									Modal:   true,
-									Scrim:   true,
-									Content: func(*Cx) Element { panic("sub-boundary-topo-b") },
-								})
-							},
-							func(error, func()) Element { return Div().Style(plain) },
-						),
-					)
-				},
-				func(error, func()) Element { return Div().Style(plain) },
-			),
-		})
-		assertNoVerifyErr(t, hcDet)
-		detachAndCrash.Set(true)
-		hcDet.Frame()
-		assertNoVerifyErr(t, hcDet)
-		if !hcDet.ModalActive() {
-			t.Fatal("detached sub-boundary faultModal must migrate to outer boundary via st.detachedRoots")
-		}
-		outerFM := hcDet.win.pipeline.tree.rootNode().boundaryCold().faultModal
-		if outerFM == nil || !outerFM.scrim {
-			t.Fatalf("expected migrated scrim from detached sub-boundary, got %+v", outerFM)
-		}
-
-		// 6. Topology B same-frame tombstone (matches hostBoundaryID) + TriggerNode tombstone + narrow viewport closeBtn clamp + resolveSingleOverlayLogicalWork Forced/Pending!
-		tombRefB := NewRef()
-		crashTopoBTomb := NewState(false)
-		sibPosB := Point{X: 10, Y: 10}
-		hcTombB := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  40, // narrow viewport triggers closeBtn width clamp branch
-			Height: 120,
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(*Cx) Element {
-								return Div().Ref(tombRefB).Style(NewStyle().Width(20).Height(20).Build()).
-									Paint(PaintBindings{Background: NewComputed(func(rc ReadContext) Color {
-										if crashTopoBTomb.Get(rc) {
-											panic("topo-b-tomb-boom")
-										}
-										return ColorSurface
-									})})
-							},
-						})
-					},
-					func(error, func()) Element { return Div().Style(NewStyle().Width(20).Height(20).Build()) },
-				),
-				Overlay(OverlaySpec{
-					Modal:      true,
-					Scrim:      true,
-					TriggerRef: tombRefB,
-					Position:   &sibPosB,
-					Content:    func(*Cx) Element { return Div().Style(NewStyle().Width(20).Height(20).Build()) },
-				}),
-			),
-		})
-		assertNoVerifyErr(t, hcTombB)
-		crashTopoBTomb.Set(true)
-		hcTombB.Frame()
-		assertNoVerifyErr(t, hcTombB)
-		topBTomb := activeModalNode(hcTombB.win.pipeline.tree)
-		if topBTomb == nil || !topBTomb.overlayCold().faultBoundaryID.Valid() {
-			t.Fatalf("Topology B hostBoundaryID tombstone must suppress sibling modal: active=%v", topBTomb)
-		}
-	})
 
 	t.Run("topology_a_2c_de_2_probe_commit_merge_on_panic_safe_needs_run_and_explicit_exit", func(t *testing.T) {
 		t.Parallel()
@@ -2676,62 +2157,7 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("p1_2_reconcile_overlay_content_crash_preserves_tombstone", func(t *testing.T) {
-		t.Parallel()
-		r1 := NewRef()
-		crashM1 := NewState(false)
-		m2Pt := Point{X: 16, Y: 16}
-		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(cx *Cx) Element {
-								if crashM1.Get(cx) {
-									panic("m1-frame2-content-boom")
-								}
-								return Div().Ref(r1).Style(plain)
-							},
-						})
-					},
-					func(error, func()) Element { return Div().Style(plain).ID("m1-synth-fb") },
-				),
-				Overlay(OverlaySpec{
-					Modal:      true,
-					Scrim:      true,
-					TriggerRef: r1,
-					Position:   &m2Pt,
-					Content:    func(*Cx) Element { return Div().Style(plain).ID("m2-sib") },
-				}),
-			),
-		})
-		assertNoVerifyErr(t, hc)
-		crashM1.Set(true)
-		hc.Frame()
-		assertNoVerifyErr(t, hc)
-		if err := hc.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental failed: %v", err)
-		}
-		tree := hc.win.pipeline.tree
-		top := activeModalNode(tree)
-		if top == nil || !top.overlayCold().faultBoundaryID.Valid() || !top.overlayCold().faultActive {
-			t.Fatalf("expected outer EB synthetic fault modal active, got %v", top)
-		}
-		m2Info, err := hc.Inspect("m2-sib")
-		if err != nil {
-			t.Fatal(err)
-		}
-		m2Host := enclosingOverlay(tree.arena.resolve(NodeID(m2Info.NodeID)))
-		if m2Host == nil || m2Host.overlayCold().isIndependentModal() || m2Host.overlayCold().ownerModalID != top.id {
-			t.Fatalf("M2 must be suppressed by synthetic fault modal %d, got m2=%+v", top.id, m2Host.overlayCold())
-		}
-	})
-
-	t.Run("p1_3_nested_overlay_surviving_host_and_double_error_boundary_remap", func(t *testing.T) {
+	t.Run("p1_3_nested_overlay_surviving_host_tombstone", func(t *testing.T) {
 		t.Parallel()
 
 		// 1. Topology A: M1 -> EB -> nestedOverlay(rP) crashes -> M1 suppresses root sibling M2(TriggerRef: rP).
@@ -2790,116 +2216,6 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		if treeA.activeModalID != m1Host.id || !m1Host.overlayCold().faultActive || m2HostA.overlayCold().ownerModalID != m1Host.id {
 			t.Fatalf("surviving host M1 must suppress M2: active=%d m1=%d m2.owner=%d",
 				treeA.activeModalID, m1Host.id, m2HostA.overlayCold().ownerModalID)
-		}
-
-		// 2a. Topology B double-error cascade in Phase 1 (callInBoundary): OuterEB -> InnerEB -> M1(r1)
-		// InnerEB body panics AND InnerEB fallback panics -> remaps tombstone hostBoundaryID to OuterEB!
-		r1P1 := NewRef()
-		crashDoubleP1 := NewState(false)
-		hcP1 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return ErrorBoundary(
-							func(cx *Cx) Element {
-								if crashDoubleP1.Get(cx) {
-									panic("inner-p1-boom")
-								}
-								return Overlay(OverlaySpec{
-									Modal:   true,
-									Scrim:   true,
-									Content: func(*Cx) Element { return Div().Ref(r1P1).Style(plain) },
-								})
-							},
-							func(error, func()) Element { panic("inner-p1-fallback-boom") },
-						)
-					},
-					func(error, func()) Element { return Div().Style(plain).ID("outer-p1-fb") },
-				),
-				Overlay(OverlaySpec{
-					Modal:      true,
-					TriggerRef: r1P1,
-					Position:   &m2Pt,
-					Content:    func(*Cx) Element { return Div().Style(plain).ID("m2-p1-sib") },
-				}),
-			),
-		})
-		assertNoVerifyErr(t, hcP1)
-		crashDoubleP1.Set(true)
-		hcP1.Frame()
-		assertNoVerifyErr(t, hcP1)
-		if err := hcP1.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental Phase 1 double-error remap: %v", err)
-		}
-		treeP1 := hcP1.win.pipeline.tree
-		outerTopP1 := activeModalNode(treeP1)
-		m2InfoP1, err := hcP1.Inspect("m2-p1-sib")
-		if err != nil {
-			t.Fatal(err)
-		}
-		m2HostP1 := enclosingOverlay(treeP1.arena.resolve(NodeID(m2InfoP1.NodeID)))
-		if outerTopP1 == nil || !outerTopP1.overlayCold().faultBoundaryID.Valid() || m2HostP1.overlayCold().ownerModalID != outerTopP1.id {
-			t.Fatalf("Phase 1 double-error remap must suppress M2 via OuterEB: top=%v m2.owner=%d",
-				outerTopP1, m2HostP1.overlayCold().ownerModalID)
-		}
-
-		// 2b. Topology B double-error cascade in Phase 3c (recoverBoundaryTx) + P1-8 multi-element Fragment fallback:
-		// M1.Content panics -> InnerEB fallback returns Fragment(Div, Div) -> unwrapSingleSlot panics -> bubbles to OuterEB!
-		r1P3 := NewRef()
-		crashDoubleP3 := NewState(false)
-		hcP3 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return ErrorBoundary(
-							func(*Cx) Element {
-								return Overlay(OverlaySpec{
-									Modal: true,
-									Scrim: true,
-									Content: func(cx *Cx) Element {
-										if crashDoubleP3.Get(cx) {
-											panic("inner-p3-content-boom")
-										}
-										return Div().Ref(r1P3).Style(plain)
-									},
-								})
-							},
-							func(error, func()) Element {
-								return Fragment(Div().Style(plain), Div().Style(plain))
-							},
-						)
-					},
-					func(error, func()) Element { return Div().Style(plain).ID("outer-p3-fb") },
-				),
-				Overlay(OverlaySpec{
-					Modal:      true,
-					TriggerRef: r1P3,
-					Position:   &m2Pt,
-					Content:    func(*Cx) Element { return Div().Style(plain).ID("m2-p3-sib") },
-				}),
-			),
-		})
-		assertNoVerifyErr(t, hcP3)
-		crashDoubleP3.Set(true)
-		hcP3.Frame()
-		assertNoVerifyErr(t, hcP3)
-		if err := hcP3.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental Phase 3c double-error Fragment remap: %v", err)
-		}
-		treeP3 := hcP3.win.pipeline.tree
-		outerTopP3 := activeModalNode(treeP3)
-		m2InfoP3, err := hcP3.Inspect("m2-p3-sib")
-		if err != nil {
-			t.Fatal(err)
-		}
-		m2HostP3 := enclosingOverlay(treeP3.arena.resolve(NodeID(m2InfoP3.NodeID)))
-		if outerTopP3 == nil || !outerTopP3.overlayCold().faultBoundaryID.Valid() || m2HostP3.overlayCold().ownerModalID != outerTopP3.id {
-			t.Fatalf("Phase 3c double-error remap must suppress M2 via OuterEB: top=%v m2.owner=%d",
-				outerTopP3, m2HostP3.overlayCold().ownerModalID)
 		}
 	})
 
@@ -3050,111 +2366,6 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("p1_6_topology_b_ondismiss_sync_hidden_clears_forced_lock", func(t *testing.T) {
-		t.Parallel()
-		app := NewApp()
-		hideOuter := NewState(false)
-		hideOnDismiss := NewState(true)
-		fallbackCalls := 0
-		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			App:    app,
-			Width:  320,
-			Height: 240,
-			Root: Func(func(cx *Cx) Element {
-				wrap := NewStyle()
-				if hideOuter.Get(cx) {
-					wrap = wrap.Hidden(true)
-				}
-				return Div().Style(wrap.Build()).Child(
-					ErrorBoundary(
-						func(*Cx) Element {
-							return Overlay(OverlaySpec{
-								Modal: true,
-								Scrim: true,
-								OnDismiss: func(*Cx) {
-									if hideOnDismiss.Peek() {
-										hideOuter.Set(true)
-									}
-								},
-								Content: func(*Cx) Element { panic("topo-b-hide-boom") },
-							})
-						},
-						func(error, func()) Element {
-							if !app.isVerifyReadOnly() {
-								fallbackCalls++
-							}
-							return Div().Style(plain).ID("topo-b-hide-fb")
-						},
-					),
-				)
-			}),
-		})
-		assertNoVerifyErr(t, hc)
-		if !hc.ModalActive() || fallbackCalls != 1 {
-			t.Fatalf("expected Topology B fault modal active with 1 fallback call, got active=%v calls=%d", hc.ModalActive(), fallbackCalls)
-		}
-		bn := findFirstKind(hc.win.pipeline.tree.rootNode(), kindErrorBoundary)
-		if bn == nil || bn.boundaryCold().faultModal == nil {
-			t.Fatal("expected boundary with faultModal")
-		}
-		// Escape invokes onDismiss -> synchronously sets outer ancestor Hidden(true).
-		// Must settle in a single frame without rerunning fallback or leaving dirty bits!
-		hc.win.sendKey(KeyEvent{Key: KeyEscape})
-		hc.Frame()
-		assertNoVerifyErr(t, hc)
-		if hc.win.pipeline.hasFrameWork() {
-			t.Fatal("Topology B sync hidden exit must converge in 1 frame (!hasFrameWork)")
-		}
-		if fallbackCalls != 1 {
-			t.Fatalf("Pending -> Hidden explicit exit must not rerun fallback: calls=%d want 1", fallbackCalls)
-		}
-		if err := hc.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental after Topology B sync hidden exit: %v", err)
-		}
-		if hc.ModalActive() {
-			t.Fatal("hidden Topology B fault modal must be inactive")
-		}
-		if got := bn.boundaryCold().faultModal.dismissPhase; got != faultDismissIdle {
-			t.Fatalf("sync Hidden(true) inside onDismiss must clear dismissPhase to Idle, got %d", got)
-		}
-		// Unhiding outer ancestor must restore Topology B fault modal via lazy fallback rebuild!
-		hideOuter.Set(false)
-		hc.Frame()
-		assertNoVerifyErr(t, hc)
-		if err := hc.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental after unhiding Topology B modal: %v", err)
-		}
-		if !hc.ModalActive() || fallbackCalls != 2 {
-			t.Fatalf("unhiding outer ancestor must rebuild fallback (calls=%d want 2) and restore modal (active=%v)", fallbackCalls, hc.ModalActive())
-		}
-		if _, btn := activeFaultEscapeCloseNode(hc.win.pipeline.tree); btn == nil || btn.bounds.Empty() {
-			t.Fatalf("restored Topology B fault modal must mount closeBtn, got %v", btn)
-		}
-		// Now escape with no-op onDismiss -> Pending -> Forced must NOT rerun fallback and keeps a 0-child inactive synth host.
-		hideOnDismiss.Set(false)
-		hc.win.sendKey(KeyEvent{Key: KeyEscape})
-		hc.Frame()
-		assertNoVerifyErr(t, hc)
-		if hc.win.pipeline.hasFrameWork() {
-			t.Fatal("Topology B Pending -> Forced must converge in 1 frame (!hasFrameWork)")
-		}
-		if fallbackCalls != 2 {
-			t.Fatalf("Pending -> Forced must not rerun fallback: calls=%d want 2", fallbackCalls)
-		}
-		if err := hc.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental after Topology B Forced dismiss: %v", err)
-		}
-		if hc.ModalActive() || bn.boundaryCold().faultModal.dismissPhase != faultDismissForced || len(bn.children) != 1 {
-			t.Fatalf("no-op onDismiss must force-dismiss and keep 0-child inactive synth host: active=%v phase=%d children=%d",
-				hc.ModalActive(), bn.boundaryCold().faultModal.dismissPhase, len(bn.children))
-		}
-		forcedSynth := bn.children[0]
-		if !forcedSynth.isOverlayHost() || forcedSynth.overlayCold().state != overlayInactive || len(forcedSynth.children) != 0 {
-			t.Fatalf("expected 0-child overlayInactive synthetic host under bn.children[0], got kind=%v state=%v children=%d",
-				forcedSynth.kind, forcedSynth.overlayCold().state, len(forcedSynth.children))
-		}
-	})
-
 	t.Run("p1_8_commit_record_merge_new_dep_and_trigger_node_anchor_ref_tombstones", func(t *testing.T) {
 		t.Parallel()
 
@@ -3293,163 +2504,6 @@ func TestOverlayModalR1ReviewRegressions(t *testing.T) {
 				t.Fatalf("sibling %s must be suppressed by host %d via tombstone, got indep=%v owner=%d",
 					idName, hostOv.id, sibOv.overlayCold().isIndependentModal(), sibOv.overlayCold().ownerModalID)
 			}
-		}
-	})
-
-	t.Run("p2_1_p2_4_p2_5_sync_frame_no_paint_pingpong_and_retried_sub_boundary", func(t *testing.T) {
-		t.Parallel()
-
-		// P2-1: runSyncFrame imports Phase 1 fault tracking (both purgedRefHosts tombstone AND recoveredFaultBoundaries).
-		syncRef := NewRef()
-		syncCrash := NewState(false)
-		var syncRetry func()
-		sibPt := Point{X: 10, Y: 10}
-		appSync := NewApp()
-		treeSync := newTreeStore(appSync)
-		pipeSync := newFramePipeline(treeSync, nil)
-		rootSync := Column(
-			ErrorBoundary(
-				func(cx *Cx) Element {
-					if syncCrash.Get(cx) {
-						panic("sync-frame-p1-boom")
-					}
-					return Overlay(OverlaySpec{
-						Modal:   true,
-						Scrim:   true,
-						Content: func(*Cx) Element { return Div().Ref(syncRef).Style(plain) },
-					})
-				},
-				func(_ error, retry func()) Element {
-					if syncRetry == nil {
-						syncRetry = retry
-					}
-					return Div().Style(plain)
-				},
-			),
-			Overlay(OverlaySpec{
-				Modal:      true,
-				TriggerRef: syncRef,
-				Position:   &sibPt,
-				Content:    func(*Cx) Element { return Div().Style(plain).ID("sync-sib") },
-			}),
-		)
-		pipeSync.runSyncFrame(rootSync, 400, 300, 1)
-		syncCrash.Set(true)
-		pipeSync.runSyncFrame(rootSync, 400, 300, 1)
-		topSync := activeModalNode(treeSync)
-		if topSync == nil || !topSync.overlayCold().faultBoundaryID.Valid() {
-			t.Fatalf("runSyncFrame must activate synthetic fault modal, got %v", topSync)
-		}
-		sibSyncNode := treeSync.arena.resolve(treeSync.ids.resolveByPath("sync-sib"))
-		sibSyncOv := enclosingOverlay(sibSyncNode)
-		if sibSyncOv == nil || sibSyncOv.overlayCold().ownerModalID != topSync.id {
-			t.Fatalf("runSyncFrame must import Phase 1 purgedRefHosts to suppress sibling, got owner=%v want %d", sibSyncOv, topSync.id)
-		}
-		// Now heal via retry() under runSyncFrame -> recoveredFaultBoundaries must clear b.faultModal to nil!
-		syncCrash.Set(false)
-		syncRetry()
-		pipeSync.runSyncFrame(rootSync, 400, 300, 1)
-		syncBN := findFirstKind(treeSync.rootNode(), kindErrorBoundary)
-		if syncBN.boundaryCold().faultModal != nil {
-			t.Fatalf("runSyncFrame must import recoveredFaultBoundaries and clear faultModal, got %+v", syncBN.boundaryCold().faultModal)
-		}
-
-		// P2-4: empty-content (nil fallback) fault modal must NOT trigger cross-frame paint ping-pong
-		// even when an unrelated sibling overlay change forces runOverlaySlowPath + layoutAndPlaceOverlayCore!
-		unrelated := NewState(0)
-		hcPing := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal:   true,
-							Scrim:   true,
-							Content: func(*Cx) Element { panic("empty-fb-boom") },
-						})
-					},
-					func(error, func()) Element { return nil },
-				),
-				Func(func(cx *Cx) Element {
-					_ = unrelated.Get(cx)
-					// Inactive sibling overlay forces runOverlaySlowPath without visually modifying the scene.
-					return Overlay(OverlaySpec{Content: nil})
-				}),
-			),
-		})
-		assertNoVerifyErr(t, hcPing)
-		if _, btn := activeFaultEscapeCloseNode(hcPing.win.pipeline.tree); btn == nil || btn.bounds.Empty() {
-			t.Fatalf("expected centered closeBtn on nil-fallback fault modal, got %v", btn)
-		}
-		paintsBefore := hcPing.Counters().Paints
-		unrelated.Set(1)
-		hcPing.Frame()
-		assertNoVerifyErr(t, hcPing)
-		unrelated.Set(2)
-		hcPing.Frame()
-		assertNoVerifyErr(t, hcPing)
-		if paintsAfter := hcPing.Counters().Paints; paintsAfter != paintsBefore {
-			t.Fatalf("empty-content fault modal must not ping-pong repaints on unrelated frames: %d -> %d", paintsBefore, paintsAfter)
-		}
-
-		// P2-5: nested sub-boundary retries to healthy non-modal in same frame as sibling crashes outer boundary
-		// -> OuterEB must NOT recapture stale subB.faultModal because subB.failed == false!
-		innerBroken := NewState(true)
-		outerSibCrash := NewState(false)
-		var innerRetry func()
-		hcSub := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  320,
-			Height: 240,
-			Root: ErrorBoundary(
-				func(cx *Cx) Element {
-					sibCrash := outerSibCrash.Get(cx)
-					return Column(
-						ErrorBoundary(
-							func(cx2 *Cx) Element {
-								if innerBroken.Get(cx2) {
-									return Overlay(OverlaySpec{
-										Modal:   true,
-										Scrim:   true,
-										Content: func(*Cx) Element { panic("inner-sub-boom") },
-									})
-								}
-								return Div().Style(plain)
-							},
-							func(_ error, retry func()) Element {
-								if innerRetry == nil {
-									innerRetry = retry
-								}
-								return Div().Style(plain)
-							},
-						),
-						Func(func(*Cx) Element {
-							if sibCrash {
-								panic("outer-sibling-boom")
-							}
-							return Div().Style(plain)
-						}),
-					)
-				},
-				func(error, func()) Element { return Div().Style(plain).ID("outer-plain-fb") },
-			),
-		})
-		assertNoVerifyErr(t, hcSub)
-		if !hcSub.ModalActive() {
-			t.Fatal("expected inner sub-boundary fault modal active initially")
-		}
-		innerBroken.Set(false)
-		innerRetry()
-		outerSibCrash.Set(true)
-		hcSub.Frame()
-		assertNoVerifyErr(t, hcSub)
-		if err := hcSub.VerifyIncremental(); err != nil {
-			t.Fatalf("VerifyIncremental on P2-5 retried sub-boundary: %v", err)
-		}
-		outerBN := hcSub.win.pipeline.tree.rootNode()
-		if outerBN.boundaryCold().faultModal != nil || hcSub.ModalActive() {
-			t.Fatalf("outer boundary must NOT recapture stale faultModal from retried healthy sub-boundary: fm=%+v active=%v",
-				outerBN.boundaryCold().faultModal, hcSub.ModalActive())
 		}
 	})
 }

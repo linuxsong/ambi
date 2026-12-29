@@ -119,7 +119,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	seedMode boundarySeedMode,
 	s *overlayScratch,
 	tx *presentRestartState,
-	capCtx faultModalCaptureCtx,
+	extraPurged *purgedFaultMeta,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -129,21 +129,20 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
-	captured := p.tree.captureFaultModalFromRoots(bn, bn.children, nil, capCtx, tx)
-	if tx != nil && (captured != nil || enclosingOverlay(bn) != nil) {
+	if tx != nil && enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
 		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
-		for _, id := range capCtx.deadBoundaryIDs {
-			meta.deadBoundaryIDs = appendUniqueNodeID(meta.deadBoundaryIDs, id)
+		if extraPurged != nil {
+			for _, id := range extraPurged.deadOverlayIDs {
+				meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
+			}
 		}
-		for _, id := range capCtx.deadOverlayIDs {
-			meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
+		remapPurgedHosts(meta.deadOverlayIDs, survivingHostOvID, tx.purgedRefHosts, tx.purgedNodeHosts)
+		recordPurgedHostEntries(meta.refs, meta.nodeIDs, survivingHostOvID, &tx.purgedRefHosts, &tx.purgedNodeHosts)
+		if extraPurged != nil {
+			recordPurgedHostEntries(extraPurged.refs, extraPurged.nodeIDs, survivingHostOvID, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 		}
-		remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, tx.purgedRefHosts, tx.purgedNodeHosts)
-		entry := purgedRefHost{hostOverlayID: survivingHostOvID, hostBoundaryID: bn.id}
-		recordPurgedHostEntries(meta.refs, meta.nodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
-		recordPurgedHostEntries(capCtx.purgedRefs, capCtx.purgedNodeIDs, entry, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 	}
 	tx.purgeBuiltOverlaysInSubtree(bn.children)
 	if s != nil {
@@ -153,7 +152,6 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.children = nil
 	b.failed = true
 	b.err = err
-	b.faultModal = captured
 	trackPhase := p.shouldTrackPhase()
 	if trackPhase {
 		p.enqueueBoundaryError(b.onError, err)
@@ -180,7 +178,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	}
 	p.seedBoundaryMaps(st, seedMode, s, tx)
 	defer func() {
-		if tx != nil && (b.faultModal != nil || enclosingOverlay(bn) != nil) && len(st.detachedRoots) > 0 {
+		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 		}
 		p.tree.finalizeDetached(st)

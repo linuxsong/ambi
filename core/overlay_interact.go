@@ -79,7 +79,7 @@ func overlayEligibleForOutsideClickDismiss(t *treeStore, ovNode *RenderNode, epo
 		return false
 	}
 	ov := ovNode.overlayCold()
-	if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+	if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 		return false
 	}
 	return ov.dismissedEpoch != epoch
@@ -89,22 +89,12 @@ func overlayEligibleForDeactivateDismiss(t *treeStore, ovNode *RenderNode, epoch
 	return overlayMatchesDeactivateDismiss(t, ovNode) && ovNode.overlayCold().dismissedEpoch != epoch
 }
 
-func faultDismissPhaseOf(t *treeStore, ovNode *RenderNode) faultDismissPhase {
-	if t == nil || ovNode == nil {
+func faultDismissPhaseOf(ovNode *RenderNode) faultDismissPhase {
+	if ovNode == nil {
 		return faultDismissIdle
 	}
 	ov := ovNode.overlayCold()
 	if ov == nil {
-		return faultDismissIdle
-	}
-	if ov.faultBoundaryID.Valid() {
-		bn := t.arena.resolve(ov.faultBoundaryID)
-		if bn == nil || bn.flags&flagDead != 0 {
-			return faultDismissIdle
-		}
-		if b := bn.boundaryCold(); b != nil && b.faultModal != nil {
-			return b.faultModal.dismissPhase
-		}
 		return faultDismissIdle
 	}
 	return ov.faultDismiss
@@ -435,28 +425,15 @@ func (r *inputRouter) dismissFaultModal(t *treeStore, ovNode *RenderNode, epoch 
 	if ov == nil || !ov.faultActive {
 		return
 	}
-	if faultDismissPhaseOf(t, ovNode) != faultDismissIdle || ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
+	if faultDismissPhaseOf(ovNode) != faultDismissIdle || ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
 		return
 	}
-	if ov.faultBoundaryID.Valid() {
-		bn := t.arena.resolve(ov.faultBoundaryID)
-		if bn == nil || bn.flags&flagDead != 0 {
-			return
-		}
-		b := bn.boundaryCold()
-		if b == nil || b.faultModal == nil {
-			return
-		}
-		b.faultModal.dismissPhase = faultDismissPending
-		t.markDirty(bn, dirtyReconcile)
+	if !subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
+		ov.faultDismiss = faultDismissRetrying
 	} else {
-		if !subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
-			ov.faultDismiss = faultDismissRetrying
-		} else {
-			ov.faultDismiss = faultDismissPending
-		}
-		t.markDirty(ovNode, dirtyReconcile)
+		ov.faultDismiss = faultDismissPending
 	}
+	t.markDirty(ovNode, dirtyReconcile)
 	if r.win != nil {
 		r.win.wakeIfNeedsNextFrame()
 	}
@@ -528,7 +505,7 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 				plan.suppressTriggerClick = true
 			}
 		}
-		if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+		if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 			continue
 		}
 		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
@@ -615,7 +592,7 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 			suppress = true
 		}
 		ov := ovNode.overlayCold()
-		if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+		if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 			continue
 		}
 		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
@@ -675,7 +652,7 @@ func (w *Window) dispatchFaultModalEscapePreempt(t *treeStore, ev KeyEvent, epoc
 		return true
 	}
 	w.input.escapeConsumedByOverlay = true
-	if faultDismissPhaseOf(t, topModal) == faultDismissIdle && ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
+	if faultDismissPhaseOf(topModal) == faultDismissIdle && ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
 		w.input.dismissFaultModal(t, topModal, epoch)
 	}
 	return true

@@ -1474,10 +1474,8 @@ func (p *framePipeline) runFallbackInPaintTx(
 		if committed {
 			return
 		}
-		if tx != nil && len(n.children) > 0 {
-			if nb := n.boundaryCold(); (nb != nil && nb.faultModal != nil) || enclosingOverlay(n) != nil {
-				recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
-			}
+		if tx != nil && len(n.children) > 0 && enclosingOverlay(n) != nil {
+			recordAndRemapPurgedSubtree(n.children, n, nil, nil, nil, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 		}
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
@@ -1493,7 +1491,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)

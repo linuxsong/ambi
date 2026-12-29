@@ -152,3 +152,66 @@ func (h *ffiFrameTestHandler) Closed() {
 		h.onClosed()
 	}
 }
+
+func TestFFIFailFastPureGoPanicSkipsShutdown(t *testing.T) {
+	t.Run("ReadyPanic", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		pl := p.(*plat)
+		var closed bool
+		pl.order = []*window{{h: &ffiTestHandler{onClosed: func() { closed = true }}}}
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				panic("win32-ready-go-panic")
+			})
+		}()
+		if got != "win32-ready-go-panic" {
+			t.Fatalf("recovered = %#v, want win32-ready-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on pure Go panic unwind")
+		}
+		if !pl.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
+		}
+		if platform.ActiveFFIGuard() != nil {
+			t.Fatal("ActiveFFIGuard was not cleared after pure Go panic unwind")
+		}
+	})
+
+	t.Run("ShutdownHookPanic", func(t *testing.T) {
+		p, err := New()
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		pl := p.(*plat)
+		var closed bool
+		pl.order = []*window{{h: &ffiTestHandler{onClosed: func() { closed = true }}}}
+		pl.SetShutdownHook(func() {
+			panic("win32-hook-go-panic")
+		})
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				p.Quit()
+			})
+		}()
+		if got != "win32-hook-go-panic" {
+			t.Fatalf("recovered = %#v, want win32-hook-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on shutdownHook pure Go panic unwind")
+		}
+		if !pl.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
+		}
+		if platform.ActiveFFIGuard() != nil {
+			t.Fatal("ActiveFFIGuard was not cleared after shutdownHook pure Go panic unwind")
+		}
+	})
+}

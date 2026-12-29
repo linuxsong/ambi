@@ -219,6 +219,7 @@ func (p *plat) Run(ready func()) error {
 	p.ffi.state.Store(0)
 	p.ffi.helperHWND.Store(0)
 	platform.BeginActiveFFIGuard(g)
+	normalExit := false
 	defer func() {
 		p.running = false
 		if g.Tripped() {
@@ -226,10 +227,10 @@ func (p *plat) Run(ready func()) error {
 			g.RethrowIfFatal()
 			return
 		}
-		p.shutdown()
-		if g.Tripped() {
+		if !normalExit {
+			platform.EndActiveFFIGuard(g)
+			g.DisarmWatchdog()
 			p.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
 			return
 		}
 		platform.EndActiveFFIGuard(g)
@@ -243,6 +244,10 @@ func (p *plat) Run(ready func()) error {
 	helper, _, err := procCreateWindowExW.Call(wsExToolWindow, uintptr(unsafe.Pointer(classHelper)), 0,
 		wsPopup, 0, 0, 0, 0, 0, 0, p.instance, 0)
 	if helper == 0 {
+		p.shutdown()
+		if !g.Tripped() {
+			normalExit = true
+		}
 		return fmt.Errorf("win32: CreateWindowExW: %w", err)
 	}
 	p.frameWant, p.frameStop = make(chan struct{}, 1), make(chan struct{})
@@ -290,6 +295,11 @@ func (p *plat) Run(ready func()) error {
 			return nil
 		}
 	}
+	p.shutdown()
+	if g.Tripped() {
+		return nil
+	}
+	normalExit = true
 	return nil
 }
 

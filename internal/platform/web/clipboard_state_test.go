@@ -620,3 +620,37 @@ func TestClipboardStateAsyncWriteResultsAndHasText(t *testing.T) {
 		t.Fatal("beginTeardown did not clear writeHandler")
 	}
 }
+
+func TestClipboardAbortOnFatalZeroCallbacks(t *testing.T) {
+	s := newWebClipboardState()
+	img := newFakePendingImage(false, nil)
+	if _, err := s.prepareWrite(platform.ClipboardData{Image: img}, false); err != nil {
+		t.Fatalf("prepareWrite(pending image): %v", err)
+	}
+	readCalled := false
+	s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {
+		readCalled = true
+	})
+	s.writeHandler = func(platform.ClipboardWriteResult) {
+		t.Fatal("abortOnFatal must not invoke writeHandler")
+	}
+
+	s.abortOnFatal()
+
+	select {
+	case <-s.quitCh:
+	default:
+		t.Fatal("abortOnFatal did not close quitCh")
+	}
+	if img.cancels.Load() != 0 {
+		t.Fatalf("abortOnFatal canceled pending image %d times, want 0", img.cancels.Load())
+	}
+	if readCalled {
+		t.Fatal("abortOnFatal must not invoke read callback")
+	}
+	if s.staging != nil || len(s.retired) != 0 || len(s.readReqs) != 0 || len(s.pendingDeliveries) != 0 ||
+		len(s.inFlight) != 0 || s.confirmed != nil || s.ownership != clipUnowned || s.writeHandler != nil {
+		t.Fatalf("abortOnFatal left residual clipboard state: staging=%v retired=%d reads=%d deliveries=%d inFlight=%d confirmed=%v own=%v handler=%v",
+			s.staging != nil, len(s.retired), len(s.readReqs), len(s.pendingDeliveries), len(s.inFlight), s.confirmed != nil, s.ownership, s.writeHandler != nil)
+	}
+}

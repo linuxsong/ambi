@@ -105,3 +105,74 @@ func (h *ffiTestHandler) Closed() {
 		h.onClosed()
 	}
 }
+
+func TestFFIFailFastPureGoPanicSkipsShutdown(t *testing.T) {
+	t.Run("ReadyPanic", func(t *testing.T) {
+		var closed bool
+		p := &Platform{
+			display: 0xDEAD,
+			wake:    [2]int{-1, -1},
+			windows: map[uintptr]*window{
+				1: {handler: &ffiTestHandler{onClosed: func() { closed = true }}},
+			},
+		}
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				panic("wayland-ready-go-panic")
+			})
+		}()
+		if got != "wayland-ready-go-panic" {
+			t.Fatalf("recovered = %#v, want wayland-ready-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on pure Go panic unwind")
+		}
+		if p.display != 0xDEAD {
+			t.Fatal("display handle was cleared during pure Go panic unwind")
+		}
+		if !p.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark platform dead")
+		}
+		if platform.ActiveFFIGuard() != nil {
+			t.Fatal("ActiveFFIGuard was not cleared after pure Go panic unwind")
+		}
+	})
+
+	t.Run("ShutdownHookPanic", func(t *testing.T) {
+		var closed bool
+		p := &Platform{
+			display: 0xDEAD,
+			wake:    [2]int{-1, -1},
+			windows: map[uintptr]*window{
+				1: {handler: &ffiTestHandler{onClosed: func() { closed = true }}},
+			},
+		}
+		p.SetShutdownHook(func() {
+			panic("wayland-hook-go-panic")
+		})
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				p.Quit()
+			})
+		}()
+		if got != "wayland-hook-go-panic" {
+			t.Fatalf("recovered = %#v, want wayland-hook-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on shutdownHook pure Go panic unwind")
+		}
+		if p.display != 0xDEAD {
+			t.Fatal("display handle was cleared during shutdownHook pure Go panic unwind")
+		}
+		if !p.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark platform dead")
+		}
+		if platform.ActiveFFIGuard() != nil {
+			t.Fatal("ActiveFFIGuard was not cleared after shutdownHook pure Go panic unwind")
+		}
+	})
+}

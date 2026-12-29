@@ -432,6 +432,7 @@ func (p *Platform) Run(ready func()) error {
 	g := platform.NewFFIGuard(p.abortFromFFI)
 	p.ffi = g
 	platform.BeginActiveFFIGuard(g)
+	normalExit := false
 	defer func() {
 		p.running = false
 		if g.Tripped() {
@@ -439,10 +440,10 @@ func (p *Platform) Run(ready func()) error {
 			g.RethrowIfFatal()
 			return
 		}
-		p.shutdown()
-		if g.Tripped() {
+		if !normalExit {
+			platform.EndActiveFFIGuard(g)
+			g.DisarmWatchdog()
 			p.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
 			return
 		}
 		platform.EndActiveFFIGuard(g)
@@ -486,6 +487,11 @@ func (p *Platform) Run(ready func()) error {
 			return p.err
 		}
 	}
+	p.shutdown()
+	if g.Tripped() {
+		return p.err
+	}
+	normalExit = true
 	return p.err
 }
 

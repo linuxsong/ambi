@@ -234,6 +234,7 @@ func (a *app) Run(ready func()) error {
 	g := platform.NewFFIGuard(a.abortFromFFI)
 	a.ffi = g
 	platform.BeginActiveFFIGuard(g)
+	normalExit := false
 	defer func() {
 		a.running = false
 		if g.Tripped() {
@@ -241,10 +242,10 @@ func (a *app) Run(ready func()) error {
 			g.RethrowIfFatal()
 			return
 		}
-		a.stopRunWatches(g)
-		if g.Tripped() {
+		if !normalExit {
+			platform.EndActiveFFIGuard(g)
+			g.DisarmWatchdog()
 			a.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
 			return
 		}
 		platform.EndActiveFFIGuard(g)
@@ -266,12 +267,10 @@ func (a *app) Run(ready func()) error {
 		center := send(send(class("NSWorkspace"), "sharedWorkspace"), "notificationCenter")
 		name := nsString("NSWorkspaceActiveSpaceDidChangeNotification")
 		send(center, "addObserver:selector:name:object:", a.delegate, sel("activeSpaceDidChange:"), name, objc.ID(0))
-		defer func() {
-			if !g.Tripped() {
-				send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
-			}
-		}()
 		send(a.nsApp, "run")
+		if !g.Tripped() {
+			send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
+		}
 	})
 	if g.Tripped() {
 		return nil
@@ -304,6 +303,11 @@ func (a *app) Run(ready func()) error {
 		return nil
 	}
 	a.stopRunLoopTrace()
+	a.stopRunWatches(g)
+	if g.Tripped() {
+		return nil
+	}
+	normalExit = true
 	return nil
 }
 

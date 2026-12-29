@@ -369,6 +369,7 @@ func (p *plat) Run(ready func()) error {
 	stopSIGTERM := p.handleSIGTERM()
 	// Runs after shutdown: a SIGTERM during it belongs to the same quit.
 	defer stopSIGTERM()
+	normalExit := false
 	defer func() {
 		p.running = false
 		if g.Tripped() {
@@ -376,10 +377,10 @@ func (p *plat) Run(ready func()) error {
 			g.RethrowIfFatal()
 			return
 		}
-		p.shutdown()
-		if g.Tripped() {
+		if !normalExit {
+			platform.EndActiveFFIGuard(g)
+			g.DisarmWatchdog()
 			p.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
 			return
 		}
 		platform.EndActiveFFIGuard(g)
@@ -405,6 +406,11 @@ func (p *plat) Run(ready func()) error {
 			return nil
 		}
 	}
+	p.shutdown()
+	if g.Tripped() {
+		return nil
+	}
+	normalExit = true
 	return nil
 }
 

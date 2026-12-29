@@ -105,6 +105,11 @@ func runFFIFailFastChild(scenario string) int {
 					send(w.delegate, "windowShouldClose:", w.nsWindow)
 				})
 				p.Quit()
+			case "shutdown_hook_go_panic":
+				a.SetShutdownHook(func() {
+					panic("darwin-shutdown-hook-go-panic")
+				})
+				p.Quit()
 			case "watchdog":
 				p.Post(func() {
 					// Signal readiness after cold start and window creation so the parent
@@ -128,6 +133,18 @@ func runFFIFailFastChild(scenario string) int {
 		}
 	}()
 
+	if scenario == "shutdown_hook_go_panic" {
+		if rethrown != "darwin-shutdown-hook-go-panic" {
+			fmt.Fprintf(os.Stderr, "expected raw Go panic darwin-shutdown-hook-go-panic, got %#v\n", rethrown)
+			return 18
+		}
+		if platform.ActiveFFIGuard() != nil {
+			fmt.Fprintln(os.Stderr, "UNEXPECTED_ACTIVE_FFI_GUARD")
+			return 19
+		}
+		fmt.Fprintf(os.Stderr, "RAW_GO_PANIC_OK:%v\n", rethrown)
+		return 0
+	}
 	fp, ok := rethrown.(*platform.FFIFatalPanic)
 	if !ok || fp == nil {
 		fmt.Fprintf(os.Stderr, "expected *platform.FFIFatalPanic, got %#v\n", rethrown)
@@ -378,6 +395,24 @@ func TestFFIFailFastDarwinSubprocess(t *testing.T) {
 		}
 		if strings.Contains(stderr, "UNEXPECTED_WINDOW_CLOSED") {
 			t.Fatalf("stderr unexpectedly contains UNEXPECTED_WINDOW_CLOSED:\n%s", stderr)
+		}
+	})
+
+	t.Run("TeardownPureGoPanicPropagatesRawAndSkipsShutdown", func(t *testing.T) {
+		stderr, code, err := spawnFFIFailFastChild(t, "shutdown_hook_go_panic", 5*time.Second)
+		if err != nil {
+			t.Fatalf("spawn shutdown_hook_go_panic child: %v\nstderr:\n%s", err, stderr)
+		}
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstderr:\n%s", code, stderr)
+		}
+		if !strings.Contains(stderr, "RAW_GO_PANIC_OK:darwin-shutdown-hook-go-panic") {
+			t.Fatalf("stderr missing RAW_GO_PANIC_OK:\n%s", stderr)
+		}
+		for _, forbid := range []string{"UNEXPECTED_WINDOW_CLOSED", "UNEXPECTED_ACTIVE_FFI_GUARD"} {
+			if strings.Contains(stderr, forbid) {
+				t.Fatalf("stderr unexpectedly contains %q:\n%s", forbid, stderr)
+			}
 		}
 	})
 
@@ -762,5 +797,36 @@ func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
 	a.reclaimPendingDestroys()
 	if got := releaseTripSpyCalls.Load(); got != 1 || !g.Tripped() || g.Fatal().Value != "release-boom" {
 		t.Fatalf("reclaimPendingDestroys releaseCalls=%d fatal=%#v, want 1/release-boom", got, g.Fatal())
+	}
+}
+
+func TestFFIFailFastDarwinWithPoolPanicAndTrip(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	var ran bool
+	withPool(func() { ran = true })
+	if !ran {
+		t.Fatal("withPool did not execute fn")
+	}
+
+	var gotPanic any
+	func() {
+		defer func() { gotPanic = recover() }()
+		withPool(func() { panic("withpool-go-panic") })
+	}()
+	if gotPanic != "withpool-go-panic" {
+		t.Fatalf("withPool panic = %v, want withpool-go-panic", gotPanic)
+	}
+
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+	g.Catch("withpool-ffi-trip")
+	ran = false
+	withPool(func() { ran = true })
+	if !ran {
+		t.Fatal("withPool skipped fn on tripped guard")
 	}
 }

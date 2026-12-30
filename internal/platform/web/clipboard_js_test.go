@@ -272,3 +272,55 @@ func TestWebClipboardJSValidationAndFocusLostQuitGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestWebClipboardSensitiveBestEffortHint(t *testing.T) {
+	mh := newMockHost(map[string]any{
+		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	var results []platform.ClipboardWriteResult
+
+	err := p.Run(func() {
+		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
+			t.Fatal(err)
+		}
+		p.SetClipboardWriteHandler(func(res platform.ClipboardWriteResult) {
+			results = append(results, res)
+		})
+		if err := p.WriteClipboardData(platform.ClipboardData{
+			Text:      "wasm-secret",
+			HasText:   true,
+			Sensitive: true,
+		}); err != nil {
+			t.Fatalf("WriteClipboardData(Sensitive=true) = %v, want nil (best-effort hint on Web)", err)
+		}
+		if len(mh.clipWrites) != 1 || !mh.clipWrites[0].Get("hasText").Bool() || mh.clipWrites[0].Get("text").String() != "wasm-secret" {
+			t.Fatalf("unexpected JS clipboard write payload: len=%d", len(mh.clipWrites))
+		}
+		mh.onClip.Invoke(js.ValueOf(map[string]any{
+			"type":        "clipboardWriteResult",
+			"writeGen":    1,
+			"ok":          true,
+			"writtenMask": int(platform.ClipboardText),
+			"errCode":     0,
+		}))
+		for p.dispatchOnce() {
+		}
+		if len(results) != 1 || results[0].Err != nil || results[0].Formats != platform.ClipboardText {
+			t.Fatalf("unexpected write result: %+v", results)
+		}
+		if !p.OwnsClipboard() || p.clip.confirmed == nil || !p.clip.confirmed.sensitive {
+			t.Fatalf("Web local clipboard snapshot must retain Sensitive=true: owns=%t confirmed=%+v", p.OwnsClipboard(), p.clip.confirmed)
+		}
+		if txt, ok := p.ReadClipboard(); !ok || txt != "wasm-secret" {
+			t.Fatalf("ReadClipboard = (%q, %t), want (wasm-secret, true)", txt, ok)
+		}
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

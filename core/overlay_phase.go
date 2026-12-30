@@ -403,6 +403,10 @@ type presentRestartState struct {
 	consumedOwnersBuf        [4]scrollConsumedOwner
 	consumedOwnersLen        int
 	consumedOwnersExtra      []scrollConsumedOwner
+	attemptGen               uint64
+	attemptScopeCache        map[NodeID][]*RenderNode
+	willFocusEditable        bool
+	resolvedTextSel          *resolvedFrameTextSelection
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -703,11 +707,16 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
 	for {
+		st.attemptGen++
+		clear(st.attemptScopeCache)
 		st.publishStage = publishStageNone
 		st.emptyRootStaged = false
 		root := p.tree.rootNode()
 		if root == nil {
 			st.emptyRootStaged = true
+			in, _, _ := p.currentStage1TextSelectionInput()
+			st.willFocusEditable = false
+			st.resolvedTextSel = resolveEmptyFrameTextSelection(in)
 			if !st.skipPaint && p.stageEmptyFrameClear(st.baseTheme, st.width, st.height, st.scale) {
 				st.publishStage = publishStageEmptyClearStaged
 			}
@@ -795,6 +804,11 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			st.oracleSummaryDone = true
 		}
 		p.resolveEditableFrames(root, st.scale)
+		st.willFocusEditable = p.predictWillFocusEditable(root, st)
+		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
+		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
+			p.render.visualStale = true
+		}
 		if st.skipPaint {
 			return p.tree.rootNode()
 		}
@@ -2571,15 +2585,10 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if len(s.dfs) == 0 {
-		if len(p.tree.overlays) > 0 {
-			p.tree.sem.dirty = true
-			p.tree.ids.dirty = true
-			if tx != nil {
-				tx.overlayOrderPublished = true
-			}
+		if len(p.tree.overlays) > 0 && tx != nil {
+			tx.overlayOrderPublished = true
 		}
-		p.tree.overlays = nil
-		p.tree.activeModalID = 0
+		p.tree.clearOverlays()
 		if prevHadOverlays || prevScrimHost.Valid() {
 			p.render.visualStale = true
 		}

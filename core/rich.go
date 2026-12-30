@@ -1211,6 +1211,18 @@ func (p *framePipeline) paintRichTextNode(
 	scale float32,
 	contentX, contentY, availW float32,
 ) Rect {
+	return p.paintRichTextNodeWithSelection(sc, n, tc, nil, scale, contentX, contentY, availW, nil)
+}
+
+func (p *framePipeline) paintRichTextNodeWithSelection(
+	sc *scene.Scene,
+	n *RenderNode,
+	tc *textCold,
+	nodeTheme *Theme,
+	scale float32,
+	contentX, contentY, availW float32,
+	tx *presentRestartState,
+) Rect {
 	invScale := 1 / scale
 	visClip := fromSceneRect(sc.CurrentClip())
 	if visClip.Empty() {
@@ -1218,6 +1230,10 @@ func (p *framePipeline) paintRichTextNode(
 	}
 	// Pass 1: paint inline decoration boxes across all lines before any glyphs.
 	extent := paintRichBoxes(sc, tc, contentX, contentY, availW, invScale, visClip)
+
+	// Paint read-only text selection highlight between Pass 1 and Pass 2
+	// without merging into extent so private mask geometry has zero side channel.
+	paintReadOnlyTextSelectionHighlight(sc, n, scale, nodeTheme, tx)
 
 	// Pass 2: paint glyphs (with per-size greeking) and decorations line by line.
 	focusVis := p.focusVisible()

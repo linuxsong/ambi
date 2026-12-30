@@ -18,6 +18,51 @@ func eventGeometryNode(n *RenderNode) *RenderNode {
 	return firstVisualChild(n)
 }
 
+// nodeVisualUnionBounds computes the union of live, visible, non-overlay visual
+// descendant bounds in the same content coordinate space as n.
+func nodeVisualUnionBounds(n *RenderNode) Rect {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return Rect{}
+	}
+	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
+		return n.bounds
+	}
+	var out Rect
+	for _, ch := range n.children {
+		r := nodeVisualUnionBounds(ch)
+		if !r.Empty() {
+			out = out.Union(r)
+		}
+	}
+	return out
+}
+
+// nodeVisualUnionWindowRect computes the union of window-space visible rectangles
+// across all live, visible, non-overlay visual roots of n, respecting scroll
+// offsets and ancestor clips independently for each visual root.
+func nodeVisualUnionWindowRect(tree *treeStore, n *RenderNode) Rect {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return Rect{}
+	}
+	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
+		return nodeWindowVisibleRect(tree, n)
+	}
+	var out Rect
+	for _, ch := range n.children {
+		r := nodeVisualUnionWindowRect(tree, ch)
+		if !r.Empty() {
+			out = out.Union(r)
+		}
+	}
+	return out
+}
+
 func (w *Window) hitTest(pt Point) (NodeID, bool) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || !isFinite(pt.X) || !isFinite(pt.Y) {
 		return 0, false

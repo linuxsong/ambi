@@ -109,36 +109,41 @@ func (r *inputRouter) findNonTouchDragOwner(matchVisual bool) (NodeID, bool) {
 	return 0, false
 }
 
-func (r *inputRouter) findNonTouchCaptureOwner(matchVisual bool) (NodeID, bool) {
+func (r *inputRouter) findNonTouchCaptureOwner(matchVisual bool) (targetID NodeID, isReadOnly bool, found bool) {
 	for i := range r.pointers {
 		s := &r.pointers[i]
-		if s.typ == PointerTouch || !s.capture.targetID.Valid() {
+		if s.typ == PointerTouch || !s.capture.isActive() {
 			continue
 		}
 		if matchVisual && !r.matchesCursorVisual(s) {
 			continue
 		}
-		return s.capture.targetID, true
+		return s.capture.targetID, s.capture.isReadOnlySelection(), true
 	}
-	return 0, false
+	return 0, false, false
+}
+
+func (r *inputRouter) activeCursorOwnerWithKind() (targetID NodeID, isReadOnly bool, ok bool) {
+	// L1: active non-touch drag, preferring cursorVisual identity match.
+	if id, found := r.findNonTouchDragOwner(true); found {
+		return id, false, true
+	}
+	if id, found := r.findNonTouchDragOwner(false); found {
+		return id, false, true
+	}
+	// L2: active non-touch capture, preferring cursorVisual identity match.
+	if id, ro, found := r.findNonTouchCaptureOwner(true); found {
+		return id, ro, true
+	}
+	if id, ro, found := r.findNonTouchCaptureOwner(false); found {
+		return id, ro, true
+	}
+	return 0, false, false
 }
 
 func (r *inputRouter) activeCursorOwner() (targetID NodeID, ok bool) {
-	// L1: active non-touch drag, preferring cursorVisual identity match.
-	if id, found := r.findNonTouchDragOwner(true); found {
-		return id, true
-	}
-	if id, found := r.findNonTouchDragOwner(false); found {
-		return id, true
-	}
-	// L2: active non-touch capture, preferring cursorVisual identity match.
-	if id, found := r.findNonTouchCaptureOwner(true); found {
-		return id, true
-	}
-	if id, found := r.findNonTouchCaptureOwner(false); found {
-		return id, true
-	}
-	return 0, false
+	id, _, found := r.activeCursorOwnerWithKind()
+	return id, found
 }
 
 func (r *inputRouter) hasNonTouchActiveCursorOwner() bool {
@@ -562,19 +567,27 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 		if cur.kind == kindEditableText && cur.flags&flagFocusExcluded != 0 {
 			continue
 		}
-		if c, ok := implicitCursorForNode(cur.kind); ok {
+		if c, ok := implicitCursorForNode(t, cur); ok {
 			return c, true
 		}
 	}
 	return CursorDefault, true
 }
 
-func implicitCursorForNode(kind nodeKind) (Cursor, bool) {
-	switch kind {
+func implicitCursorForNode(t *treeStore, n *RenderNode) (Cursor, bool) {
+	if n == nil {
+		return CursorDefault, false
+	}
+	switch n.kind {
 	case kindEditableText:
 		return CursorText, true
 	case kindTextLink:
 		return CursorPointer, true
+	case kindText:
+		if nodeParticipatesInReadOnlySelection(t, n) {
+			return CursorText, true
+		}
+		return CursorDefault, false
 	default:
 		return CursorDefault, false
 	}
@@ -588,7 +601,10 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {
 		return CursorDefault, true
 	}
-	ownerID, hasOwner := w.input.activeCursorOwner()
+	ownerID, isReadOnlyCap, hasOwner := w.input.activeCursorOwnerWithKind()
+	if hasOwner && isReadOnlyCap {
+		return CursorText, true
+	}
 	if !hasOwner && w.input.editable.drag.active && w.input.editable.drag.pointerType != PointerTouch {
 		return CursorText, true
 	}

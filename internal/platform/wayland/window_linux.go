@@ -107,7 +107,9 @@ type window struct {
 	panel         *trayPanel
 	options       platform.WindowOptions
 	title         string
-	textInput     *platform.TextInput
+	textInput     platform.TextInput
+	hasTextInput  bool
+	textWindowRev uint64 // monotonic revision for semantic text-input changes, hide, or close (never seat enter/leave)
 	accessibility *windowAccessibility
 	webHosts      *linuxwpe.WindowHosts
 
@@ -1311,6 +1313,7 @@ func (w *window) activateSurface() {
 		}
 		if w.acceptsVisibleInput() {
 			w.applyCursorForSeats()
+			w.syncTextInputForSeats()
 		}
 	}
 	w.requestActivation()
@@ -1610,8 +1613,7 @@ func (w *window) destroyObjects() {
 		}
 	}
 }
-func (*window) CommitsCompositionOnBlur() bool { return false }
-func (*window) SetKeyCapture(bool)             {}
+func (*window) SetKeyCapture(bool) {}
 
 func (w *window) StandardTitleBarHeight() float32 {
 	if w.panel == nil && w.current.csd && !w.current.fullscreen {

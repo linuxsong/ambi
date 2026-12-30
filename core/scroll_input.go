@@ -133,6 +133,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 		return
 	}
 	rem := delta
+	scrolled := false
 	for _, id := range slices.Backward(chain) {
 		if r.dispatchRevoked() {
 			return
@@ -159,6 +160,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			rem.Y -= next.Y - prev.Y
 		}
 		if next != prev {
+			scrolled = true
 			sc.offset = next
 			t.markScrollOffsetDirty(n)
 			w.pipeline.markScrollPrevDirty(n)
@@ -173,13 +175,16 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 				rem.Y = 0
 			}
 			if rem.X == 0 && rem.Y == 0 {
-				return
+				break
 			}
 			continue
 		}
 		if rem.X == 0 && rem.Y == 0 {
-			return
+			break
 		}
+	}
+	if scrolled && !r.dispatchRevoked() && w.textSel.drag.active && !w.textSel.drag.stale {
+		w.updateReadOnlySelectionDragAt(w.textSel.drag.lastWinPos)
 	}
 }
 

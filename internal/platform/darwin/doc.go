@@ -127,9 +127,11 @@
 // AppKit's cached one), so elsewhere input methods stay out as before.
 //
 // Key-downs go through -[NSTextInputContext handleEvent:], which also runs
-// the key bindings; Command chords without a composition skip it. Typing
-// and commits arrive as Handler.Text, the composition as Handler.Preedit,
-// rewrites of committed text (Korean) as Handler.ReplaceText. Commands
+// the key bindings; Command chords without a composition skip it. Text
+// inserted through the input context (both composition commits and
+// non-composition inserts or replacement-range rewrites) arrives as
+// Handler.IMECommit with the active Session, while compositions arrive as
+// Handler.Preedit. Commands
 // (doCommandBySelector:) reach Handler.Key at most once per key-down: as
 // typed, except Control chords and commands without a key event, which map
 // to the macOS chord with the same meaning (Control-A becomes Command-Left,
@@ -139,12 +141,12 @@
 // switches Chinese input methods to ASCII).
 //
 // Input methods drop their composition silently when the view stops
-// getting the user's input, so the view commits it (Preedit "" and Text)
-// and discards the input method's copy when the window resigns key, the
-// view resigns first responder or a click is not taken by the input method,
-// before the ui hears of it. When the ui moves focus away from a field
-// it commits the composition itself (CommitsCompositionOnBlur), and the
-// view only discards the input method's copy.
+// getting the user's input, so the view commits it atomically via
+// Handler.IMECommit and discards the input method's copy when the window
+// resigns key, the view resigns first responder or a click is not taken by
+// the input method, before the ui hears of it. Moving focus via SetTextInput
+// silently discards the input method's copy; explicit synchronous flush uses
+// platform.CompositionController.CommitComposition(session).
 //
 // A Secure field gets what NSSecureTextField gives its field editor,
 // following WebKit's password fields: secure keyboard input

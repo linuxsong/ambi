@@ -43,9 +43,17 @@ func (h *harness) loadPinyin() (layout uintptr) {
 	return layout
 }
 
-// imeField is a one-line text field with its caret near its start.
+// imeField is a one-line text field with its caret near its start and a stable
+// non-zero Session derived from id (D4676).
 func imeField(id string) *platform.TextInput {
-	return &platform.TextInput{ID: id, X: 20, Y: 30, W: 200, H: 24, CaretX: 40, CaretY: 33, CaretH: 18}
+	var sess uint64 = 1
+	for i := 0; i < len(id); i++ {
+		sess = sess*131 + uint64(id[i])
+	}
+	if sess == 0 {
+		sess = 1
+	}
+	return &platform.TextInput{Session: sess, ID: id, X: 20, Y: 30, W: 200, H: 24, CaretX: 40, CaretY: 33, CaretH: 18}
 }
 
 // inputContext runs fn on the UI thread with w's input context, 0 when w
@@ -127,7 +135,9 @@ func (h *harness) checkLog(r *recorder, mark int, what string, want ...string) {
 	})
 }
 
-func isText(entry string) bool { return strings.HasPrefix(entry, "text ") }
+func isText(entry string) bool {
+	return strings.HasPrefix(entry, "text ") || strings.HasPrefix(entry, "imecommit ")
+}
 
 func lastIs(prefix string) func([]string) bool {
 	return func(log []string) bool { return len(log) > 0 && strings.HasPrefix(log[len(log)-1], prefix) }
@@ -216,17 +226,17 @@ func TestWin32InputMethod(t *testing.T) {
 		}
 		h.click(platform.PointerButtonPrimary)
 		h.waitLog(r, mark, "the press", logged("down"))
-		h.checkLog(r, mark, "click while composing", `preedit "" 0`, `text "nihao"`, "down")
+		h.checkLog(r, mark, "click while composing", `imecommit "nihao"`, "down")
 		if s := h.pendingComposition(w); s != "" {
 			t.Errorf("composition %q left after the click", s)
 		}
 
-		// Another field drops it without committing; the input method
-		// can compose again.
+		// Another field drops it silently without committing or echoing Preedit("");
+		// the input method can compose again.
 		startComposition(w, "hao")
 		mark = h.mark(r)
 		h.do(func() { w.SetTextInput(imeField("b")) })
-		h.checkLog(r, mark, "field change while composing", `preedit "" 0`)
+		h.checkLog(r, mark, "field change while composing")
 		if s := h.pendingComposition(w); s != "" {
 			t.Logf("composition %q left after canceling it", s)
 		}
@@ -238,7 +248,7 @@ func TestWin32InputMethod(t *testing.T) {
 		h.place(other, 450, 100)
 		h.activate(other)
 		h.waitLog(r, mark, "the focus loss", logged("focus false"))
-		h.checkLog(r, mark, "focus loss while composing", `preedit "" 0`, `text "zai"`, "focus false")
+		h.checkLog(r, mark, "focus loss while composing", `imecommit "zai"`, "focus false")
 		h.do(func() { other.Close() })
 		h.activate(w)
 
@@ -439,7 +449,7 @@ func TestWin32Pinyin(t *testing.T) {
 		// list without committing. The number key selects the candidate.
 		commandKey('1')
 		h.waitLog(r, mark, "the committed text", committed)
-		h.waitLog(r, mark, "the end of the composition", lastIs("text "))
+		h.waitLog(r, mark, "the end of the composition", lastIs("imecommit "))
 
 		// Escape cancels.
 		mark = h.mark(r)

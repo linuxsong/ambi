@@ -13,8 +13,6 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
-
-	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // AppKit requires the process main thread. Locking in init keeps the main
@@ -439,16 +437,14 @@ func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
 // its OS thread guarantees that NSAutoreleasePool new and drain execute on the
 // same thread even when called from non-main goroutines (LockOSThread nests
 // safely on the already-locked main thread). The pool is drained only on normal
-// return when no fatal FFI panic is active so Go panic unwinding never invokes
-// ObjC deallocators on partially torn-down state.
+// return so Go panic unwinding never invokes ObjC deallocators on partially
+// torn-down state.
 func withPool(fn func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	pool := send(class("NSAutoreleasePool"), "new")
 	fn()
-	if !platform.ActiveFFITripped() {
-		send(pool, "drain")
-	}
+	send(pool, "drain")
 }
 
 // nsString returns an autoreleased NSString with exactly the UTF-8 bytes of

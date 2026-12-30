@@ -393,20 +393,13 @@ func uiaClearVariant(out uintptr) {
 	}
 }
 
-func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) (ret uintptr) {
+func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) uintptr {
 	if clearOut != nil {
 		clearOut()
 	}
-	if platform.ActiveFFITripped() {
-		return uintptr(uiaEUnexpected)
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			if clearOut != nil {
-				clearOut()
-			}
-			platform.CatchActiveFFIPanic(r)
-			ret = uintptr(uiaEUnexpected)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()
@@ -417,16 +410,11 @@ func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) (ret uintptr) {
 	return hr
 }
 
-func uiaGuardedQI(out uintptr, fn func() uintptr) (ret uintptr) {
+func uiaGuardedQI(out uintptr, fn func() uintptr) uintptr {
 	uiaClearPtr(out)
-	if platform.ActiveFFITripped() {
-		return uintptr(uiaEUnexpected)
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			uiaClearPtr(out)
-			platform.CatchActiveFFIPanic(r)
-			ret = uintptr(uiaEUnexpected)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()
@@ -437,14 +425,10 @@ func uiaGuardedQI(out uintptr, fn func() uintptr) (ret uintptr) {
 	return hr
 }
 
-func uiaGuardedCount(fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return 0
-	}
+func uiaGuardedCount(fn func() uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = 0
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()

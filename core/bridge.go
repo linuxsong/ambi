@@ -262,9 +262,6 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 		return nil
 	}
 	if a.isSameGoroutineAsCreator() {
-		if !a.admitUserCallback() {
-			return errAppClosed
-		}
 		tok := pushActiveUIApp(a)
 		defer popActiveUIApp(tok)
 		fn()
@@ -498,9 +495,6 @@ func (a *App) runSingleDropCallback(item extPostItem) any {
 func (a *App) runDropCallbacksCollectPanic(items []extPostItem) any {
 	var merged any
 	for i := range items {
-		if !a.admitUserCallback() {
-			break
-		}
 		item := items[i]
 		items[i] = extPostItem{}
 		merged = mergePanic(merged, a.runSingleDropCallback(item))
@@ -643,15 +637,12 @@ func (a *App) drainExternalPostsOnce() (completed bool) {
 			activePanic = recover()
 		}
 		toDrop := a.finishDrainExternalPostsLocked()
-		var dropPanic any
-		if a.admitUserCallback() {
-			dropPanic = a.runDropCallbacksCollectPanic(toDrop)
-		}
+		dropPanic := a.runDropCallbacksCollectPanic(toDrop)
 		if finalPanic := mergePanic(activePanic, dropPanic); finalPanic != nil {
 			a.wakeWindowsWithPendingSideEffectsSafe()
 			panic(finalPanic)
 		}
-		if completed && !abortedByClose && a.admitUserCallback() {
+		if completed && !abortedByClose {
 			a.flushDirtyCursors()
 		}
 	}()
@@ -662,10 +653,6 @@ func (a *App) drainExternalPostsOnce() (completed bool) {
 			abortedByClose = true
 			return false
 		default:
-		}
-		if !a.admitUserCallback() {
-			abortedByClose = true
-			return false
 		}
 		item, ok := a.popNextDrainExternalItem()
 		if !ok {
@@ -723,9 +710,6 @@ func (a *App) snapshotHooks() []agentHookEntry {
 
 func (a *App) notifyWindowAdded(w *Window) {
 	for _, entry := range a.snapshotHooks() {
-		if !a.admitUserCallback() {
-			return
-		}
 		entry.hook.OnWindowAdded(w)
 	}
 }
@@ -733,9 +717,6 @@ func (a *App) notifyWindowAdded(w *Window) {
 func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
 	var merged any
 	for _, entry := range a.snapshotHooks() {
-		if !a.admitUserCallback() {
-			break
-		}
 		merged = mergePanic(merged, callRecover(func() {
 			entry.hook.OnWindowRemoved(w)
 		}))
@@ -745,9 +726,6 @@ func (a *App) notifyWindowRemovedCollectPanic(w *Window) any {
 
 func (a *App) notifyResolveWaiters(w *Window) {
 	for _, entry := range a.snapshotHooks() {
-		if !a.admitUserCallback() {
-			return
-		}
 		entry.hook.OnResolveWaiters(w)
 	}
 }
@@ -827,8 +805,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 	a.pendingOverflowWake = false
 	a.postMu.Unlock()
 
-	// Step 2 (unlocked): run all resource/service cleanup; abort before Step 3
-	// if an FFI fatal trip occurs at any boundary.
+	// Step 2 (unlocked): run all resource/service cleanup.
 	a.clearPendingEffectsAndSelectors()
 	if len(a.postQueue) > 0 {
 		clear(a.postQueue)
@@ -846,56 +823,23 @@ func (a *App) finishCloseApp(firstPanic any) {
 	defer popActiveUIApp(tok)
 
 	a.offscreenRasterFactory = nil
-	if !ffiOutboundAllowed() {
-		return
-	}
 	firstPanic = mergePanic(firstPanic, a.abortSystemServicesOnClose())
-	if !ffiOutboundAllowed() {
-		return
-	}
 	firstPanic = mergePanic(firstPanic, callRecover(a.closeSystemEnvOnClose))
-	if !ffiOutboundAllowed() {
-		return
-	}
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			firstPanic = mergePanic(firstPanic, closeWindowResourcesCollectPanic(w))
-			if !ffiOutboundAllowed() {
-				return
-			}
 		}
 	}
 	firstPanic = mergePanic(firstPanic, a.clipboard.closeAll(a))
-	if !ffiOutboundAllowed() {
-		return
-	}
 	firstPanic = mergePanic(firstPanic, a.abortAllFilePanelsOnAppClose())
-	if !ffiOutboundAllowed() {
-		return
-	}
 	firstPanic = mergePanic(firstPanic, a.abortAllExternalDragOutsOnAppClose())
-	if !ffiOutboundAllowed() {
-		return
-	}
 
 	dropPanic := a.runDropCallbacksCollectPanic(dropped)
-	if !ffiOutboundAllowed() {
-		return
-	}
 	var hookPanic any
 	for _, entry := range hooks {
-		if !a.admitUserCallback() {
-			return
-		}
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
-	if !ffiOutboundAllowed() {
-		return
-	}
 	fontPanic := a.closeFontsCollectPanic()
-	if !ffiOutboundAllowed() {
-		return
-	}
 
 	// Step 3 (under postMu): commit terminal appClosed state and close closedCh.
 	a.postMu.Lock()

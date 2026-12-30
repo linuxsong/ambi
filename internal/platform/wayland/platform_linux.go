@@ -91,7 +91,6 @@ type Platform struct {
 	activeDestroyHolds atomic.Int32
 	shutdownHook       func()
 	pendingDestroys    []*window
-	ffi                *platform.FFIGuard
 }
 
 var _ platform.ShutdownSafety = (*Platform)(nil)
@@ -165,13 +164,10 @@ func (p *Platform) FlushPendingDestroys() {
 }
 
 func (p *Platform) flushPendingDestroys() {
-	if p == nil || p.ffiTripped() || p.isDead() {
+	if p == nil || p.isDead() {
 		return
 	}
 	for _, w := range slices.Clone(p.pendingDestroys) {
-		if p.ffiTripped() {
-			return
-		}
 		if w != nil {
 			w.finishDestroy()
 		}
@@ -429,30 +425,11 @@ func (p *Platform) Run(ready func()) error {
 		return errors.New("wayland: Run called more than once")
 	}
 	p.running = true
-	g := platform.NewFFIGuard(p.abortFromFFI)
-	p.ffi = g
-	platform.BeginActiveFFIGuard(g)
 	normalExit := false
 	defer func() {
 		p.running = false
-		if g.Tripped() {
-			p.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
-			return
-		}
 		if !normalExit {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
 			p.minimalTeardownOnFatal()
-			if g.Tripped() {
-				g.RethrowIfFatal()
-			}
-			return
-		}
-		platform.EndActiveFFIGuard(g)
-		g.DisarmWatchdog()
-		if g.Tripped() {
-			g.RethrowIfFatal()
 		}
 	}()
 	sig := make(chan os.Signal, 1)
@@ -476,36 +453,18 @@ func (p *Platform) Run(ready func()) error {
 	if ready != nil {
 		ready()
 	}
-	for !p.isQuitting() && !g.Tripped() && p.err == nil {
+	for !p.isQuitting() && p.err == nil {
 		p.iterate()
-	}
-	if g.Tripped() {
-		return p.err
 	}
 	p.running = false
 	if hook := p.shutdownHook; hook != nil {
 		p.shutdownHook = nil
 		hook()
-		if g.Tripped() {
-			return p.err
-		}
 	}
 	p.shutdown()
-	if g.Tripped() {
-		return p.err
-	}
 	normalExit = true
+	platform.WaitIfFFIFatal()
 	return p.err
-}
-
-func (p *Platform) ffiTripped() bool {
-	return p != nil && p.ffi != nil && p.ffi.Tripped()
-}
-
-func (p *Platform) abortFromFFI() {
-	p.advanceLifecycle(lifecycleQuitting)
-	p.outbound.Abort()
-	p.wakeLoop()
 }
 
 func (p *Platform) minimalTeardownOnFatal() {
@@ -558,7 +517,7 @@ func (p *Platform) dispatchBatch(queue uintptr) (ok bool) {
 		defer func() {
 			p.input.dispatching = prev
 			if !prev {
-				if ok && !p.ffiTripped() && !p.isShuttingDown() {
+				if ok && !p.isShuttingDown() {
 					p.input.flushPendingMotion(true)
 				} else {
 					p.input.discardPendingMotion()
@@ -574,9 +533,6 @@ func (p *Platform) dispatchBatch(queue uintptr) (ok bool) {
 	}
 	for range maxEventsPerQueue {
 		n := p.dispatchSingle(p.display, queue)
-		if p.ffiTripped() {
-			return true
-		}
 		if n <= 0 {
 			return n == 0
 		}
@@ -595,44 +551,25 @@ func (p *Platform) iterate() {
 	// A key release or focus loss read in the previous poll must cancel
 	// a repeat tick even when the timer woke the loop in the same poll.
 	if !p.dispatchBatch(0) {
-		if !p.ffiTripped() {
-			p.err = p.connectionError()
-		}
-		return
-	}
-	if p.ffiTripped() {
+		p.err = p.connectionError()
 		return
 	}
 	p.flushDisplayChanges()
-	if p.ffiTripped() {
-		return
-	}
 	for _, fn := range q {
 		fn()
-		if p.ffiTripped() {
-			return
-		}
 	}
 	// Never hold feedbackMu across dispatchQueuePending: feedback listeners
 	// lock feedbackMu briefly to remove finished proxies and unlock before
 	// updating UI pacing/clock state.
 	if p.feedbackQueue != 0 && (p.dispatchSingle != nil || p.client.dispatchQueuePending != nil) {
 		if !p.dispatchBatch(p.feedbackQueue) {
-			if !p.ffiTripped() {
-				p.err = p.connectionError()
-			}
-			return
-		}
-		if p.ffiTripped() {
+			p.err = p.connectionError()
 			return
 		}
 	}
 	now := time.Now()
 	for _, w := range p.windows {
 		w.tick(now)
-		if p.ffiTripped() {
-			return
-		}
 	}
 	if p.isQuitting() || p.err != nil {
 		return
@@ -665,9 +602,6 @@ func (p *Platform) iterate() {
 				return
 			}
 			p.wpe.CheckAndDispatch()
-			if p.ffiTripped() {
-				return
-			}
 		}
 		return
 	}
@@ -713,9 +647,6 @@ func (p *Platform) iterate() {
 	}
 	if wpeActive {
 		p.wpe.CheckAndDispatch()
-		if p.ffiTripped() {
-			return
-		}
 	}
 	if fds[1].Revents != 0 || (p.wake[0] >= 0 && p.hasPosted()) {
 		p.mu.Lock()
@@ -752,7 +683,7 @@ func (p *Platform) Post(fn func()) {
 }
 
 // wakeLoop holds only wakeMu (never p.mu), ordered after p.mu when both are
-// acquired, so abortFromFFI can wake the loop without risking deadlock or
+// acquired, so concurrent callers can wake the loop without risking deadlock or
 // writing to a closed or zero-value fd.
 func (p *Platform) wakeLoop() {
 	p.wakeMu.Lock()
@@ -792,7 +723,7 @@ func (p *Platform) Quit() {
 	}
 }
 func (p *Platform) skipNativeCleanup() bool {
-	return p != nil && (p.renderAbandoned.Load() || p.isAbandoning() || p.ffiTripped() ||
+	return p != nil && (p.renderAbandoned.Load() || p.isAbandoning() ||
 		(p.isShuttingDown() && p.activeDestroyHolds.Load() > 0))
 }
 
@@ -884,10 +815,6 @@ func (p *Platform) releaseNativeResources(windows []*window) {
 }
 
 func (p *Platform) shutdown() {
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
 	p.running = false
 	p.advanceLifecycle(lifecycleShuttingDown)
 	p.outbound.BeginShutdown()
@@ -895,16 +822,8 @@ func (p *Platform) shutdown() {
 		p.input.discardPendingMotion()
 	}
 	p.WatchDisplays(nil)
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
 	if p.Services != nil {
 		p.Services.Close()
-		if p.ffiTripped() {
-			p.minimalTeardownOnFatal()
-			return
-		}
 	}
 	var closedWindows []*window
 	for len(p.windows) > 0 {
@@ -914,10 +833,6 @@ func (p *Platform) shutdown() {
 				progressed = true
 				closedWindows = append(closedWindows, w)
 				w.Close()
-				if p.ffiTripped() {
-					p.minimalTeardownOnFatal()
-					return
-				}
 			}
 		}
 		if !progressed {
@@ -925,39 +840,19 @@ func (p *Platform) shutdown() {
 		}
 	}
 	p.FlushPendingDestroys()
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
-	p.outbound.DrainOnShutdown(p.ffiTripped)
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
+	p.outbound.DrainOnShutdown(nil)
 	p.finishClipboard()
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
 	if p.wpe != nil {
 		p.wpe.Close()
 		p.wpe = nil
-		if p.ffiTripped() {
-			p.minimalTeardownOnFatal()
-			return
-		}
 	}
 	p.cancelPendingExternalActivations()
 	p.cancelPendingExports()
 	p.releaseAllActiveExports()
-	p.outbound.DrainOnShutdown(p.ffiTripped)
-	if p.ffiTripped() {
-		p.minimalTeardownOnFatal()
-		return
-	}
+	p.outbound.DrainOnShutdown(nil)
 	p.outbound.MarkDead()
 	// Terminal native-cleanup decision point: crossing this with skipNativeCleanup
 	// true permanently latches lifecycleAbandoning so late hold releases never flip
@@ -968,22 +863,10 @@ func (p *Platform) shutdown() {
 	}
 	if p.input != nil {
 		p.input.close(skipNativeCleanup)
-		if p.ffiTripped() {
-			p.minimalTeardownOnFatal()
-			return
-		}
 	}
 	if !skipNativeCleanup {
 		p.FlushPendingDestroys()
-		if p.ffiTripped() {
-			p.minimalTeardownOnFatal()
-			return
-		}
 		p.releaseNativeResources(closedWindows)
-		if p.ffiTripped() {
-			p.minimalTeardownOnFatal()
-			return
-		}
 	} else {
 		p.forgetListenersLocal()
 	}

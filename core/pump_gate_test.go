@@ -128,7 +128,7 @@ func TestPumpGateDeterministicBarriers(t *testing.T) {
 			}
 			ok := a.Post(func() {
 				base.appHandler.Terminate()
-				termPhase = a.host.Load().stopPhase
+				termPhase = a.host.Load().stopPhaseValue()
 				closedDuringCallback = w.Closed()
 			})
 			if !ok {
@@ -136,9 +136,9 @@ func TestPumpGateDeterministicBarriers(t *testing.T) {
 			}
 			// Top-level shutdown hook must cleanly finish shutdownSync + awaitPumpQuiescent.
 			base.invokeShutdownHook()
-			if !w.Closed() || a.host.Load().stopPhase != hostStopped {
+			if !w.Closed() || a.host.Load().stopPhaseValue() != hostStopped {
 				t.Fatalf("after shutdownHook: closed=%v phase=%v, want true/hostStopped",
-					w.Closed(), a.host.Load().stopPhase)
+					w.Closed(), a.host.Load().stopPhaseValue())
 			}
 			return nil
 		})

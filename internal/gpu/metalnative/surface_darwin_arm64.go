@@ -754,7 +754,7 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 	var completing bool
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 		if d != nil {
 			if completing {
@@ -771,26 +771,14 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 	if d == nil {
 		return
 	}
-	if platform.ActiveFFITripped() {
-		d.wakeOnFFITrip()
-		return
-	}
 
 	var status uint64
 	var errCode int64
 	var errDesc string
 	if mtlCmdBuf != 0 {
 		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
-		if platform.ActiveFFITripped() {
-			d.wakeOnFFITrip()
-			return
-		}
 		if status != mtlCommandBufferStatusCompleted {
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
-			if platform.ActiveFFITripped() {
-				d.wakeOnFFITrip()
-				return
-			}
 		}
 	}
 	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, &completing)
@@ -826,9 +814,6 @@ func (d *Device) handlePresentCompletionCore(epoch, seq, status uint64, errCode 
 	if h := testSurfaceHooks.Load(); h != nil && h.beforePresentFinish != nil {
 		h.beforePresentFinish()
 	}
-	if platform.ActiveFFITripped() {
-		return
-	}
 	if status != mtlCommandBufferStatusCompleted {
 		stage := webgpu.StageDevice
 		if isDeviceLostCmdError(errCode) {
@@ -840,12 +825,8 @@ func (d *Device) handlePresentCompletionCore(epoch, seq, status uint64, errCode 
 		}
 		d.recordCompletionFault(completionFault{stage: stage, errCode: errCode, errDesc: desc})
 	}
-	// Only release native ObjC handles on normal completion while FFI fatal is clear
-	// so panic unwind never emits objc_msgSend before CatchActiveFFIPanic latches.
-	if !platform.ActiveFFITripped() {
-		d.rt.release(item.drawable)
-		d.rt.release(item.cb)
-	}
+	d.rt.release(item.drawable)
+	d.rt.release(item.cb)
 }
 
 func (d *Device) drainPresent(closing bool) {
@@ -853,7 +834,7 @@ func (d *Device) drainPresent(closing bool) {
 	toRelease := stackRel[:0]
 
 	d.present.mu.Lock()
-	for d.present.busyLocked() && !d.isLost() && !d.present.closed && !platform.ActiveFFITripped() {
+	for d.present.busyLocked() && !d.isLost() && !d.present.closed {
 		d.present.cond.Wait()
 	}
 	if closing {
@@ -873,7 +854,5 @@ func (d *Device) drainPresent(closing bool) {
 	d.present.cond.Broadcast()
 	d.present.mu.Unlock()
 
-	if !platform.ActiveFFITripped() {
-		d.rt.releaseBatch(toRelease)
-	}
+	d.rt.releaseBatch(toRelease)
 }

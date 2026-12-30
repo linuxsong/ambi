@@ -83,7 +83,7 @@ func (l *Library) ensureMacOSCallbacks() macOSCallbacks {
 			})
 		})
 		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
-			return guardedFactory(l, token, func(tok uintptr) uintptr {
+			return guardedUintptrCallback(token, func(tok uintptr) uintptr {
 				return buildUpdate(l, tok)
 			})
 		})

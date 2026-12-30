@@ -1457,9 +1457,9 @@ func (w *window) Hide() {
 }
 
 // hideTransitionAborted reports whether a Hide/HidePanel sequence was
-// invalidated by reentrant Close, Activate, another Hide, or FFI fail-fast.
+// invalidated by reentrant Close, Activate, or another Hide.
 func (w *window) hideTransitionAborted(gen uint64) bool {
-	return w.closed || !w.hidden || w.mapping.generation != gen || w.p.ffiTripped()
+	return w.closed || !w.hidden || w.mapping.generation != gen
 }
 
 // retire removes the window from dispatch and releases its input context.
@@ -1501,20 +1501,14 @@ var _ platform.DeferredDestroy = (*window)(nil)
 // Handler.Closed runs (releasing any GPU surface), and only then the X
 // window is destroyed (once any DeferredDestroy holds are released).
 func (w *window) Close() {
-	if w.closed || w.p.ffiTripped() {
+	if w.closed {
 		return
 	}
 	p := w.p
 	w.retire()
-	if p.ffiTripped() {
-		return
-	}
 	if !p.skipNativeCleanup() {
 		p.x.unmapWindow(p.dpy, w.id)
 		p.x.flush(p.dpy)
-	}
-	if p.ffiTripped() {
-		return
 	}
 	w.h.Closed()
 	w.destroyPending = true
@@ -1525,7 +1519,7 @@ func (w *window) Close() {
 // HoldDestroy implements platform.DeferredDestroy. Must be called on the UI
 // thread; the returned release function may be called from any goroutine.
 func (w *window) HoldDestroy() func() {
-	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() || w.p.ffiTripped() {
+	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() {
 		return nil
 	}
 	w.destroyHolds.Add(1)
@@ -1547,7 +1541,7 @@ func (w *window) finishDestroy() {
 		return
 	}
 	p := w.p
-	if !p.renderAbandoned.Load() && !p.isAbandoning() && !p.ffiTripped() &&
+	if !p.renderAbandoned.Load() && !p.isAbandoning() &&
 		p.isShuttingDown() && p.activeDestroyHolds.Load() > 0 {
 		// Keep w queued in pendingDestroys while sibling holds are still active
 		// so shutdown's final FlushPendingDestroys can destroy it once all holds clear.
@@ -1749,7 +1743,7 @@ func (w *window) handle(ev *xEvent) {
 		if p.xi != nil {
 			p.xi.endWindowGestures(w)
 		}
-		if w.closed || p.ffiTripped() {
+		if w.closed {
 			return
 		}
 		w.syncAccessibilityFocus()
@@ -1826,7 +1820,7 @@ func (w *window) focusChange(e *xFocusChangeEvent) {
 	}
 	if !focused {
 		w.retireIMEForBoundary(func() { w.focused = false })
-		if w.closed || w.focused || (w.p != nil && w.p.ffiTripped()) {
+		if w.closed || w.focused {
 			return
 		}
 		w.syncAccessibilityFocus()

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/gpu"
@@ -120,7 +121,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		var pc platform.PresentationController
 		var pf platform.PresentationFrame
 		pw, permit := wh.win.acquireWindowOutbound()
-		if permit == outboundAborted {
+		if permit == outboundDenied {
 			aborted = true
 			return
 		}
@@ -139,9 +140,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		}
 		if pc != nil {
 			defer func() {
-				if ffiOutboundAllowed() {
-					pc.CompletePresent(pf, presented)
-				}
+				pc.CompletePresent(pf, presented)
 			}()
 		}
 
@@ -153,7 +152,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
 			cfgW, cfgH := wh.physWidth, wh.physHeight
 			cfgErr = surf.Configure(cfgW, cfgH)
-			if cfgErr != nil || !ffiOutboundAllowed() {
+			if cfgErr != nil {
 				return
 			}
 			// Abort check #2 (after Configure): protects synchronous Closed/Terminate before Render.
@@ -185,15 +184,11 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 			}
 		}()
 		renderErr = surf.Render(sc, raster)
-		if renderErr == nil && ffiOutboundAllowed() {
+		if renderErr == nil {
 			presented = true
 		}
 	})
 
-	if !ffiOutboundAllowed() {
-		wh.needsDeferredWake = false
-		return
-	}
 	if !ran || skippedNoPres {
 		return
 	}
@@ -232,8 +227,8 @@ type realAppHost struct {
 	raster  *text.GlyphRasterizer
 	exec    inlineRenderExecutor
 
-	stopPhase         hostStopPhase
-	fatalShown        bool
+	stopPhase         atomic.Uint32
+	fatalShown        atomic.Bool
 	zeroWinSettling   bool
 	zeroWinSettle     zeroWinSettleReq
 	gpuOpDepth        int
@@ -299,57 +294,31 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	a.postMu.Lock()
 	a.host.Store(h)
 	a.postMu.Unlock()
-	text.SetFFIPanicGuard(platform.CatchActiveFFIPanic)
-	text.SetFFITrippedCheck(func() bool { return !ffiOutboundAllowed() })
 
 	normalExit := false
 	defer func() {
 		a.postMu.Lock()
 		h.closePumpGateLocked()
-		if !normalExit || !ffiOutboundAllowed() {
+		if !normalExit {
 			a.closeStoppingChLocked()
 		}
 		a.host.CompareAndSwap(h, nil)
 		a.postMu.Unlock()
 		a.postHook = nil
-		if ffiOutboundAllowed() {
-			h.awaitPumpQuiescent()
-		}
-		if ffiOutboundAllowed() {
-			text.SetFFIPanicGuard(nil)
-			text.SetFFITrippedCheck(nil)
-		}
+		h.awaitPumpQuiescent()
 	}()
 
-	if !ffiOutboundAllowed() {
-		return nil
-	}
 	a.attachPlatform(plat)
-	if !ffiOutboundAllowed() {
-		return nil
-	}
 	plat.SetAppHandler(&realAppHandler{app: a, host: h})
-	if !ffiOutboundAllowed() {
-		return nil
-	}
 	if sc, ok := plat.(platform.ShutdownCoordinator); ok {
 		sc.SetShutdownHook(h.onPlatformShutdownHook)
-		if !ffiOutboundAllowed() {
-			return nil
-		}
 	}
 	a.postHook = h.enqueueUIPump
 
 	var setupErr error
 	runErr := plat.Run(func() {
-		if !ffiOutboundAllowed() {
-			return
-		}
 		// Drain posts enqueued before plat.Run attached.
 		h.drainUIPump()
-		if !ffiOutboundAllowed() {
-			return
-		}
 		if setup != nil {
 			if err := setup(a); err != nil {
 				setupErr = err
@@ -358,12 +327,12 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 				return
 			}
 		}
-		if ffiOutboundAllowed() && h.hasPendingUIPumpWork() {
+		if h.hasPendingUIPumpWork() {
 			h.enqueueUIPump()
 		}
 	})
 
-	if ffiOutboundAllowed() && h.stopPhase < hostStopping {
+	if h.stopPhaseValue() < hostStopping {
 		h.shutdownSync()
 	}
 	h.closePumpGate()
@@ -374,8 +343,23 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	return runErr
 }
 
+func (h *realAppHost) stopPhaseValue() hostStopPhase {
+	if h == nil {
+		return hostStopped
+	}
+	return hostStopPhase(h.stopPhase.Load())
+}
+
+func (h *realAppHost) setStopPhase(phase hostStopPhase) {
+	h.stopPhase.Store(uint32(phase))
+}
+
+func (h *realAppHost) casStopPhase(oldPhase, newPhase hostStopPhase) bool {
+	return h.stopPhase.CompareAndSwap(uint32(oldPhase), uint32(newPhase))
+}
+
 func (h *realAppHost) isStopping() bool {
-	return h == nil || h.stopPhase != hostRunning || h.fatalShown || !ffiOutboundAllowed()
+	return h == nil || h.stopPhaseValue() != hostRunning || h.fatalShown.Load()
 }
 
 // closePumpGateLocked closes pumpOpen under caller-held a.postMu
@@ -446,9 +430,7 @@ func (h *realAppHost) requestDeferredTerminate() {
 	a.closeStoppingChLocked()
 	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
-	if h.stopPhase == hostRunning {
-		h.stopPhase = hostTerminateDeferred
-	}
+	h.casStopPhase(hostRunning, hostTerminateDeferred)
 	a.postMu.Unlock()
 }
 
@@ -469,7 +451,7 @@ func (a *App) runHostCallbackScope(fn func()) {
 	completed := false
 	defer func() {
 		h.hostCallbackDepth--
-		if completed && h.hostCallbackDepth == 0 && ffiOutboundAllowed() {
+		if completed && h.hostCallbackDepth == 0 {
 			h.flushDeferredZeroWindowSettle()
 		}
 	}()
@@ -552,7 +534,7 @@ func (h *realAppHost) flushDeferredZeroWindowSettle() {
 // reservePumpWakeLocked reserves a pump wake token while caller holds both
 // App.postMu and h.pumpMu (in postMu -> pumpMu order).
 func (h *realAppHost) reservePumpWakeLocked(plat platform.Platform) pumpDispatch {
-	if !h.pumpOpen || !ffiOutboundAllowed() {
+	if !h.pumpOpen {
 		return pumpDispatch{}
 	}
 	if h.pumpDraining {
@@ -592,13 +574,10 @@ func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint6
 		}
 		h.pumpMu.Unlock()
 
-		if returnedToken && allowRetry && ffiOutboundAllowed() {
+		if returnedToken && allowRetry {
 			h.retryPumpWakeOnce()
 		}
 	}()
-	if !ffiOutboundAllowed() {
-		return
-	}
 	plat.Post(h.drainUIPump)
 	completed = true
 }
@@ -628,7 +607,7 @@ func (h *realAppHost) retryPumpWakeOnce() {
 }
 
 func (h *realAppHost) enqueueUIPump() {
-	if h == nil || h.app == nil || !ffiOutboundAllowed() {
+	if h == nil || h.app == nil {
 		return
 	}
 	a := h.app
@@ -665,7 +644,7 @@ func (h *realAppHost) finishDrainUIPumpStop() {
 
 func (h *realAppHost) shouldContinueDrainUIPump() bool {
 	h.pumpMu.Lock()
-	if !h.pumpOpen || !ffiOutboundAllowed() {
+	if !h.pumpOpen {
 		h.pumpNeedsMore = false
 		h.pumpDraining = false
 		h.pumpMu.Unlock()
@@ -688,7 +667,7 @@ func (h *realAppHost) recoverPumpAfterPanic() {
 	open := h.pumpOpen
 	h.pumpMu.Unlock()
 
-	if !open || !ffiOutboundAllowed() || h.isStopping() {
+	if !open || h.isStopping() {
 		return
 	}
 	h.retryPumpWakeOnce()
@@ -718,7 +697,7 @@ func (h *realAppHost) yieldDrainUIPump() pumpDispatch {
 }
 
 func (h *realAppHost) drainUIPump() {
-	if h == nil || !ffiOutboundAllowed() {
+	if h == nil {
 		return
 	}
 	h.pumpMu.Lock()
@@ -761,9 +740,7 @@ func (h *realAppHost) drainUIPump() {
 		}
 		passes++
 		if passes >= maxPumpDrainPasses {
-			if ffiOutboundAllowed() {
-				h.flushDeferredZeroWindowSettle()
-			}
+			h.flushDeferredZeroWindowSettle()
 			yieldDisp = h.yieldDrainUIPump()
 			normalExit = true
 			break
@@ -772,9 +749,7 @@ func (h *realAppHost) drainUIPump() {
 			continue
 		}
 		normalExit = true
-		if ffiOutboundAllowed() {
-			h.flushDeferredZeroWindowSettle()
-		}
+		h.flushDeferredZeroWindowSettle()
 		break
 	}
 	if yieldDisp.plat != nil {
@@ -793,9 +768,6 @@ func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
 			backend, oerr = h.openGPU()
 			return oerr
 		})
-		if !ffiOutboundAllowed() {
-			return errWindowClosedDuringOpen
-		}
 		if err != nil {
 			return err
 		}
@@ -808,16 +780,13 @@ func (h *realAppHost) ensureGPU(fonts *text.FontSystem) error {
 }
 
 func (h *realAppHost) releaseGPUAndRaster() {
-	if h == nil || !ffiOutboundAllowed() {
+	if h == nil {
 		return
 	}
 	if h.gpu != nil {
 		g := h.gpu
 		h.gpu = nil
 		h.withGPUOpVoid(g.close)
-		if !ffiOutboundAllowed() {
-			return
-		}
 	}
 	if h.raster != nil {
 		r := h.raster
@@ -827,12 +796,12 @@ func (h *realAppHost) releaseGPUAndRaster() {
 }
 
 func (h *realAppHost) handleFatalGPUError(err error) {
-	if h == nil || h.fatalShown || h.isStopping() {
+	if h == nil || h.fatalShown.Load() || h.isStopping() {
 		return
 	}
 	a := h.app
 	a.postMu.Lock()
-	h.fatalShown = true
+	h.fatalShown.Store(true)
 	a.closeStoppingChLocked()
 	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
@@ -848,9 +817,7 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 			}()
 		}
 	}
-	if ffiOutboundAllowed() {
-		a.Quit()
-	}
+	a.Quit()
 }
 
 func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
@@ -879,7 +846,7 @@ func (a *App) hasAnyWindowInTx() bool {
 // without reentering active render/frame/lifecycle/callback/GPU stacks (D4671, D4674).
 func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
-		h.stopPhase < hostStopping &&
+		h.stopPhaseValue() < hostStopping &&
 		!h.zeroWinSettling &&
 		!h.isPumpDraining() &&
 		h.gpuOpDepth == 0 &&
@@ -892,15 +859,11 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 }
 
 func (h *realAppHost) onPlatformShutdownHook() {
-	if h == nil || !ffiOutboundAllowed() {
+	if h == nil {
 		return
 	}
-	defer func() {
-		if ffiOutboundAllowed() {
-			h.awaitPumpQuiescent()
-		}
-	}()
-	if h.stopPhase < hostStopping {
+	defer h.awaitPumpQuiescent()
+	if h.stopPhaseValue() < hostStopping {
 		h.shutdownSync()
 	} else {
 		h.closePumpGate()
@@ -928,16 +891,10 @@ func (h *realAppHost) closeAllWindowsForShutdown() any {
 	a := h.app
 	var firstPanic any
 	for len(a.windows) > 0 {
-		if !ffiOutboundAllowed() {
-			return firstPanic
-		}
 		prevLen := len(a.windows)
 		snap := slices.Clone(a.windows)
 		for _, w := range slices.Backward(snap) {
 			firstPanic = mergePanic(firstPanic, h.closeSingleWindowForShutdown(w))
-			if !ffiOutboundAllowed() {
-				return firstPanic
-			}
 		}
 		if len(a.windows) >= prevLen {
 			break
@@ -947,10 +904,10 @@ func (h *realAppHost) closeAllWindowsForShutdown() any {
 }
 
 func (h *realAppHost) shutdownSync() {
-	if h == nil || h.stopPhase >= hostStopping || !ffiOutboundAllowed() {
+	if h == nil || h.stopPhaseValue() >= hostStopping {
 		return
 	}
-	h.stopPhase = hostStopping
+	h.setStopPhase(hostStopping)
 	a := h.app
 
 	// Linearize closing state, stoppingCh close, cross-thread Post rejection,
@@ -963,23 +920,12 @@ func (h *realAppHost) shutdownSync() {
 	a.postHook = nil
 
 	firstPanic := h.closeAllWindowsForShutdown()
-	if !ffiOutboundAllowed() {
-		return
-	}
-
 	firstPanic = mergePanic(firstPanic, callRecover(h.releaseGPUAndRaster))
-	if !ffiOutboundAllowed() {
-		return
-	}
-
 	firstPanic = mergePanic(firstPanic, callRecover(func() {
 		a.closeAppInternal(true)
 	}))
-	if !ffiOutboundAllowed() {
-		return
-	}
 
-	h.stopPhase = hostStopped
+	h.setStopPhase(hostStopped)
 	if firstPanic != nil {
 		panic(firstPanic)
 	}
@@ -991,19 +937,19 @@ type realAppHandler struct {
 }
 
 func (ah *realAppHandler) QuitRequested() {
-	if ah == nil || ah.app == nil || !ffiOutboundAllowed() {
+	if ah == nil || ah.app == nil {
 		return
 	}
 	ah.app.Quit()
 }
 
 func (ah *realAppHandler) Terminate() {
-	if ah == nil || ah.app == nil || ah.host == nil || !ffiOutboundAllowed() {
+	if ah == nil || ah.app == nil || ah.host == nil {
 		return
 	}
 	h := ah.host
 	a := ah.app
-	if h.stopPhase >= hostStopping {
+	if h.stopPhaseValue() >= hostStopping {
 		a.Quit()
 		return
 	}
@@ -1141,7 +1087,7 @@ func (w *Window) Activate() {
 		return
 	}
 	w.app.checkUIThread("Window.Activate")
-	if w.closed || !ffiOutboundAllowed() {
+	if w.closed {
 		return
 	}
 	if w.isRealHostUnavailable() {
@@ -1156,7 +1102,7 @@ func (w *Window) Activate() {
 	}
 	pw, permit := w.admitWindowOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return
 	case outboundNative:
 		pw.Activate()
@@ -1171,7 +1117,7 @@ func (w *Window) Hide() {
 		return
 	}
 	w.app.checkUIThread("Window.Hide")
-	if w.closed || !ffiOutboundAllowed() {
+	if w.closed {
 		return
 	}
 	if w.isRealHostUnavailable() {
@@ -1207,23 +1153,22 @@ func (w *Window) Close() {
 }
 
 // ---------------------------------------------------------------------------
-// App-level native boundary primitives (D4678):
-//   - Admission primitives fail closed on FFI fatal or stopping realAppHost
-//     while preserving headless/mock attachPlatform(fake) apps (host == nil).
+// App-level native boundary primitives:
+//   - Admission primitives fail closed on a stopping realAppHost while
+//     preserving headless/mock attachPlatform(fake) apps (host == nil).
 //   - Canonical teardown primitives intentionally ignore h.isStopping so normal
-//     Quit teardown still detaches native handlers, checking ffiOutboundAllowed
-//     before each native detach step.
+//     Quit teardown still detaches native handlers and watchers.
 // ---------------------------------------------------------------------------
 
 func (a *App) canAdmitHostOutbound() bool {
 	_, permit := a.admitPlatformOutbound()
-	return permit != outboundAborted
+	return permit != outboundDenied
 }
 
 func (a *App) checkNativePermissionBackend() (native bool, supported bool, admitted bool) {
 	plat, permit := a.admitPlatformOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return false, false, false
 	case outboundHeadless:
 		return false, true, true
@@ -1242,7 +1187,7 @@ func (a *App) invokeNativePermissionEntry(
 ) (dispatched bool, supported bool, ok bool) {
 	plat, permit := a.admitPlatformOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return false, false, false
 	case outboundHeadless:
 		return false, true, true
@@ -1265,7 +1210,7 @@ func (a *App) invokeNativePermissionEntry(
 func (a *App) openNativePermissionSettings(kind platform.PermissionKind) (handled bool, err error) {
 	plat, permit := a.admitPlatformOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return true, ErrUnavailable
 	case outboundHeadless:
 		return false, nil
@@ -1274,11 +1219,7 @@ func (a *App) openNativePermissionSettings(kind platform.PermissionKind) (handle
 		if !ok {
 			return true, ErrUnsupported
 		}
-		err = pp.OpenPermissionSettings(kind)
-		if !ffiOutboundAllowed() {
-			return true, ErrUnavailable
-		}
-		return true, err
+		return true, pp.OpenPermissionSettings(kind)
 	default:
 		return true, ErrUnavailable
 	}
@@ -1287,7 +1228,7 @@ func (a *App) openNativePermissionSettings(kind platform.PermissionKind) (handle
 func (a *App) queryNativeShareSupport(srcWin *Window) (sup CapabilitySupport, handled bool) {
 	plat, permit := a.admitPlatformOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return CapabilityUnsupported, true
 	case outboundHeadless:
 		return CapabilityUnsupported, false
@@ -1300,18 +1241,14 @@ func (a *App) queryNativeShareSupport(srcWin *Window) (sup CapabilitySupport, ha
 	var srcPlat platform.Window
 	if srcWin != nil {
 		pw, wp := srcWin.admitWindowOutbound()
-		if wp == outboundAborted {
+		if wp == outboundDenied {
 			return CapabilityUnsupported, true
 		}
 		if wp == outboundNative {
 			srcPlat = pw
 		}
 	}
-	res := target.ShareSupport(srcPlat)
-	if !ffiOutboundAllowed() {
-		return CapabilityUnsupported, true
-	}
-	return fromPlatformCapabilitySupport(res), true
+	return fromPlatformCapabilitySupport(target.ShareSupport(srcPlat)), true
 }
 
 func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
@@ -1323,7 +1260,7 @@ func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
 ) {
 	plat, platPermit := a.admitPlatformOutbound()
 	switch platPermit {
-	case outboundAborted:
+	case outboundDenied:
 		return nil, nil, false, true, nil
 	case outboundHeadless:
 		return nil, nil, false, false, nil
@@ -1332,7 +1269,7 @@ func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
 	var winPermit outboundPermit
 	if w != nil {
 		pw, winPermit = w.admitWindowOutbound()
-		if winPermit == outboundAborted {
+		if winPermit == outboundDenied {
 			return nil, nil, false, true, nil
 		}
 	}
@@ -1341,9 +1278,6 @@ func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
 		return nil, nil, true, false, ErrUnsupported
 	}
 	support := target.ShareSupport(pw)
-	if !ffiOutboundAllowed() {
-		return nil, nil, false, true, nil
-	}
 	switch support {
 	case platform.CapabilitySupported:
 	case platform.CapabilityRequiresPackage:
@@ -1358,11 +1292,7 @@ func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
 	if !ok {
 		return nil, nil, true, false, ErrUnsupported
 	}
-	supported := st.SupportsShareStreams()
-	if !ffiOutboundAllowed() {
-		return nil, nil, false, true, nil
-	}
-	if !supported {
+	if !st.SupportsShareStreams() {
 		return nil, nil, true, false, ErrUnsupported
 	}
 	return target, pw, true, false, nil
@@ -1373,9 +1303,6 @@ func (a *App) retainNativeShareStream(retainer platform.ShareStreamRetainer) (sf
 		return platform.ShareStreamFile{}, true, nil
 	}
 	sf, err = retainer.RetainShareStream()
-	if !ffiOutboundAllowed() {
-		return platform.ShareStreamFile{}, true, nil
-	}
 	return sf, false, err
 }
 
@@ -1398,7 +1325,7 @@ func (a *App) invokeNativeShareWithTarget(
 	if w != nil {
 		var winPermit outboundPermit
 		pw, winPermit = w.admitWindowOutbound()
-		if winPermit == outboundAborted {
+		if winPermit == outboundDenied {
 			return true
 		}
 	}
@@ -1425,7 +1352,7 @@ func (a *App) invokeNativeShare(
 func (a *App) launchNativeFileDialog(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) (handled bool, aborted bool) {
 	plat, permit := a.admitPlatformOutbound()
 	switch permit {
-	case outboundAborted:
+	case outboundDenied:
 		return true, true
 	case outboundHeadless:
 		return false, false
@@ -1434,7 +1361,7 @@ func (a *App) launchNativeFileDialog(entry *activeFilePanel, reqDTO corebridge.F
 	var platParent platform.Window
 	if entry.parentWin != nil {
 		pw, wp := entry.parentWin.admitWindowOutbound()
-		if wp == outboundAborted {
+		if wp == outboundDenied {
 			return true, true
 		}
 		if wp == outboundNative {
@@ -1524,9 +1451,6 @@ func (a *App) attachNativeClipboardWatcher() {
 		}
 		a.onPlatformClipboardChanged()
 	})
-	if !ffiOutboundAllowed() {
-		return
-	}
 	if a.currentPlatform() != plat {
 		w.WatchClipboard(nil)
 		return
@@ -1573,9 +1497,6 @@ func (a *App) detachNativeClipboardOnClose() any {
 				w.WatchClipboard(nil)
 			}))
 		}
-	}
-	if !ffiOutboundAllowed() {
-		return merged
 	}
 	if detachAsync {
 		if ac, ok := plat.(platform.AsyncClipboard); ok {

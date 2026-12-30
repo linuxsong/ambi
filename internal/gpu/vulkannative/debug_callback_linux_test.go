@@ -3,35 +3,32 @@
 package vulkannative
 
 import (
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestVKDebugUtilsCallbackGuardsFFIPanic(t *testing.T) {
-	defer platform.ResetProcessFFIFatalForTest()
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	origHook := testDebugCallbackHook
-	testDebugCallbackHook = func() {
-		panic("vk-debug-ffi-boom")
-	}
-	defer func() { testDebugCallbackHook = origHook }()
-
-	if got := vkDebugUtilsCallback(0, 0, 0, 0); got != 0 {
-		t.Fatalf("vkDebugUtilsCallback = %d, want 0", got)
-	}
-	if !g.Tripped() || g.Fatal().Value != "vk-debug-ffi-boom" {
-		t.Fatalf("vkDebugUtilsCallback guard fatal = %#v, want vk-debug-ffi-boom", g.Fatal())
+	const envKey = "AMBI_TEST_VK_DEBUG_FFI_PANIC"
+	if os.Getenv(envKey) == "1" {
+		testDebugCallbackHook = func() {
+			panic("vk-debug-ffi-boom")
+		}
+		_ = vkDebugUtilsCallback(0, 0, 0, 0)
+		os.Exit(0)
 	}
 
-	// Once tripped, subsequent debug callbacks short-circuit before running hook/body.
-	var calledAfterTrip bool
-	testDebugCallbackHook = func() { calledAfterTrip = true }
-	if got := vkDebugUtilsCallback(0, 0, 0, 0); got != 0 || calledAfterTrip {
-		t.Fatalf("post-trip vkDebugUtilsCallback = (%d, called=%v), want (0, false)", got, calledAfterTrip)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestVKDebugUtilsCallbackGuardsFFIPanic$")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("err=%v (want exit code 2)\noutput:\n%s", err, out)
+	}
+	s := string(out)
+	if !strings.Contains(s, "ambi: fatal panic in FFI callback") || !strings.Contains(s, "vk-debug-ffi-boom") {
+		t.Fatalf("stderr missing header or panic value:\n%s", s)
 	}
 }

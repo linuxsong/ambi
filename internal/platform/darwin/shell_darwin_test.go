@@ -1857,40 +1857,18 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 				t.Errorf("run2 shutdown = (calls=%d err=%v), want (1, ErrCanceled)", run2Calls, run2Err)
 			}
 
-			// drainOutboundOnShutdown stops before invoking subsequent callbacks when ffiTripped() turns true.
-			aFFI := &app{}
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			aFFI.ffi = g
-			var ffiOrder []int
-			aFFI.openWorkspace = func(objc.ID, func(error)) {}
-			aFFI.OpenURL(context.Background(), "https://example.com/f1", nil, func(error) {
-				ffiOrder = append(ffiOrder, 1)
-				g.Catch("darwin-drain-boom")
-			})
-			aFFI.OpenURL(context.Background(), "https://example.com/f2", nil, func(error) {
-				ffiOrder = append(ffiOrder, 2)
-			})
-			aFFI.drainOutboundOnShutdown()
-			platform.ResetProcessFFIFatalForTest()
-			if !slices.Equal(ffiOrder, []int{1}) {
-				t.Errorf("drainOutboundOnShutdown ignored ffiTripped: order=%v", ffiOrder)
-			}
-
-			// abortFromFFI and minimalTeardownOnFatal discard pending handles with zero callbacks.
+			// minimalTeardownOnFatal discards pending handles with zero callbacks.
 			aAbort := &app{}
 			var abortRan bool
 			aAbort.openWorkspace = func(objc.ID, func(error)) {}
 			aAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
-			aAbort.abortFromFFI()
 			aAbort.minimalTeardownOnFatal()
 			if abortRan || aAbort.outbound.PendingCount() != 0 || !aAbort.outbound.IsShuttingDown() {
-				t.Errorf("abortFromFFI/minimalTeardownOnFatal leaked callback or pending: ran=%v pending=%d",
+				t.Errorf("minimalTeardownOnFatal leaked callback or pending: ran=%v pending=%d",
 					abortRan, aAbort.outbound.PendingCount())
 			}
 
-			// Quit() after BeginShutdown() (including inside drainOutboundOnShutdown) or abortFromFFI() never enqueues.
+			// Quit() after BeginShutdown() (including inside drainOutboundOnShutdown) or minimalTeardownOnFatal() never enqueues.
 			aPostShutdown := &app{}
 			aPostShutdown.openWorkspace = func(objc.ID, func(error)) {}
 			aPostShutdown.OpenURL(context.Background(), "https://example.com/ps", nil, func(error) {
@@ -1907,7 +1885,7 @@ func TestDarwinOutboundBarrierQuitShutdownAndReset(t *testing.T) {
 			}
 			aAbort.Quit()
 			if len(aAbort.queue) != 0 {
-				t.Errorf("Quit after abortFromFFI enqueued %d callback(s)", len(aAbort.queue))
+				t.Errorf("Quit after minimalTeardownOnFatal enqueued %d callback(s)", len(aAbort.queue))
 			}
 		})
 	})

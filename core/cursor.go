@@ -815,14 +815,14 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 			continue
 		}
 		switch pw, permit := w.acquireWindowOutbound(); permit {
-		case outboundAborted:
+		case outboundDenied:
 			w.cursor.phase = cursorFlushIdle
 			normalExit = true
 			return progressed
 		case outboundHeadless:
 		case outboundNative:
 			pw.SetCursor(toPlatformCursor(next))
-			if !ffiOutboundAllowed() || w.cursorEpochStale(startEpoch) {
+			if w.cursorEpochStale(startEpoch) {
 				normalExit = true
 				return true
 			}
@@ -887,7 +887,7 @@ func (a *App) flushDirtyCursors() {
 		}
 	}
 	completed = true
-	if h := a.host.Load(); h != nil && ffiOutboundAllowed() {
+	if h := a.host.Load(); h != nil {
 		h.flushDeferredZeroWindowSettle()
 	}
 }

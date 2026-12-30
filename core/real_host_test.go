@@ -854,144 +854,6 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runWithPlatform (secondary panic): %v", err)
 		}
-
-		// 2) ActiveFFITripped() during OnWindowAdded short-circuits rollbackFailedOpen with 0 native teardown.
-		func() {
-			var order2 []string
-			plat2 := newFakeRealPlatform()
-			gpuBE2 := &fakeGPUBackend{order: &order2}
-			plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				return &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order2}, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			app2 := NewApp()
-			var onClosedCnt int
-			hook2 := &realTestAgentHook{
-				onAdded: func(any) {
-					g.Catch("ffi-during-open")
-					panic("ffi-open-unwind")
-				},
-			}
-			if _, err := corebridge.AppBridge(app2).AttachAgentHook(hook2); err != nil {
-				t.Fatalf("AttachAgentHook: %v", err)
-			}
-			err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
-				var gotPanic any
-				func() {
-					defer func() { gotPanic = recover() }()
-					_, _ = a.OpenWindow(WindowOptions{
-						Width:    200,
-						Height:   120,
-						OnClosed: func() { onClosedCnt++ },
-					}, Div())
-				}()
-				if gotPanic != "ffi-open-unwind" {
-					t.Fatalf("got panic %#v, want ffi-open-unwind", gotPanic)
-				}
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform (ffi tripped): %v", err)
-			}
-			if len(order2) != 0 || gpuBE2.closeCnt != 0 || onClosedCnt != 0 {
-				t.Fatalf("FFI-tripped rollback ran teardown: order=%v gpuClose=%d onClosed=%d", order2, gpuBE2.closeCnt, onClosedCnt)
-			}
-		}()
-
-		// 3) P1-2: ActiveFFITripped() during rollbackFailedOpen Surface.Close aborts before PlatWindow.Close/destroyCore/GPU.Close.
-		t.Run("FFITripMidRollbackSurfaceClose", func(t *testing.T) {
-			var order3 []string
-			plat3 := newFakeRealPlatform()
-			gpuBE3 := &fakeGPUBackend{order: &order3}
-			var fw3 *fakeRealWindow
-			plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw3 = &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order3}
-				return fw3, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g3 := platform.NewFFIGuard(nil)
-			defer g3.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g3)
-			defer platform.EndActiveFFIGuard(g3)
-
-			var removedCnt, onClosed3 int
-			app3 := NewApp()
-			hook3 := &realTestAgentHook{
-				onAdded:   func(any) { panic("rollback-surf-trip-boom") },
-				onRemoved: func(any) { removedCnt++ },
-			}
-			if _, herr := corebridge.AppBridge(app3).AttachAgentHook(hook3); herr != nil {
-				t.Fatalf("AttachAgentHook: %v", herr)
-			}
-			gpuBE3.configureSurf = func(s *fakeRenderSurface) {
-				s.onClose = func() {
-					g3.Catch("ffi-during-rollback-surface-close")
-				}
-			}
-			err3 := app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE3, nil }, func(a *App) error {
-				var gotPanic any
-				func() {
-					defer func() { gotPanic = recover() }()
-					_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120, OnClosed: func() { onClosed3++ }}, Div())
-				}()
-				if gotPanic != "rollback-surf-trip-boom" {
-					t.Fatalf("got panic %#v, want rollback-surf-trip-boom", gotPanic)
-				}
-				return nil
-			})
-			if err3 != nil {
-				t.Fatalf("runWithPlatform: %v", err3)
-			}
-			if !slices.Equal(order3, []string{"Surface.Close"}) || fw3.closeCnt != 0 || removedCnt != 0 || onClosed3 != 0 || gpuBE3.closeCnt != 0 {
-				t.Fatalf("mid-rollback FFI trip did not abort teardown: order=%v winClose=%d removed=%d onClosed=%d gpuClose=%d",
-					order3, fw3.closeCnt, removedCnt, onClosed3, gpuBE3.closeCnt)
-			}
-		})
-
-		// 4) P1-2: ActiveFFITripped() during abortOpening Surface.Close aborts before pw.Close/GPU.Close.
-		t.Run("FFITripMidAbortOpeningSurfaceClose", func(t *testing.T) {
-			var order4 []string
-			plat4 := newFakeRealPlatform()
-			gpuBE4 := &fakeGPUBackend{order: &order4}
-			var fw4 *fakeRealWindow
-			plat4.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw4 = &fakeRealWindow{plat: plat4, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order4}
-				return fw4, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g4 := platform.NewFFIGuard(nil)
-			defer g4.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g4)
-			defer platform.EndActiveFFIGuard(g4)
-
-			gpuBE4.configureSurf = func(s *fakeRenderSurface) {
-				s.onClose = func() {
-					g4.Catch("ffi-during-abort-opening-surf-close")
-				}
-				if fw4 != nil {
-					fw4.h.Closed()
-				}
-			}
-			app4 := NewApp()
-			err4 := app4.runWithPlatform(plat4, func() (gpuBackend, error) { return gpuBE4, nil }, func(a *App) error {
-				if _, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {
-					t.Fatalf("abortOpening err = %v, want errWindowClosedDuringOpen", werr)
-				}
-				return nil
-			})
-			if err4 != nil {
-				t.Fatalf("runWithPlatform: %v", err4)
-			}
-			if !slices.Equal(order4, []string{"Surface.Close"}) || fw4.closeCnt != 0 || gpuBE4.closeCnt != 0 {
-				t.Fatalf("mid-abortOpening FFI trip did not abort teardown: order=%v winClose=%d gpuClose=%d",
-					order4, fw4.closeCnt, gpuBE4.closeCnt)
-			}
-		})
 	})
 
 	t.Run("RunIdentityAndSetupErrorCleanup", func(t *testing.T) {
@@ -1007,7 +869,7 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 			// P2-1: setup error immediately flips acceptingPosts=false and stopPhase=hostTerminateDeferred.
 			postAfterSetupErr = app.Post(func() {})
 			if h := app.host.Load(); h != nil {
-				termPendingAfterSetupErr = h.stopPhase == hostTerminateDeferred
+				termPendingAfterSetupErr = h.stopPhaseValue() == hostTerminateDeferred
 			}
 			p.drainPosts()
 			return nil
@@ -1069,8 +931,8 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 			plat.getAppHandler().Terminate()
 			// After safepoint Terminate: everything is torn down once and stopPhase == hostStopped.
 			h := a.host.Load()
-			if h.stopPhase != hostStopped {
-				t.Fatalf("post-Terminate stopPhase=%v, want hostStopped", h.stopPhase)
+			if h.stopPhaseValue() != hostStopped {
+				t.Fatalf("post-Terminate stopPhase=%v, want hostStopped", h.stopPhaseValue())
 			}
 			if plat.quitCalls.Load() < 1 || gpuBE.closeCnt != 1 || a.fonts.sys != nil || a.isAlive() {
 				t.Fatalf("post-Terminate teardown mismatch: quit=%d gpuClose=%d fonts=%v alive=%v",
@@ -1149,7 +1011,7 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 					deferredAssertErr = errors.New("busy-phase Terminate mutated lifeState/closedCh")
 					return
 				}
-				if h.stopPhase != hostTerminateDeferred {
+				if h.stopPhaseValue() != hostTerminateDeferred {
 					deferredAssertErr = errors.New("busy-phase Terminate did not advance stopPhase to hostTerminateDeferred")
 					return
 				}
@@ -1352,9 +1214,9 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 					// D4674: handleClosed MUST NOT release GPU eagerly once terminate is deferred;
 					// GPU/raster/App teardown is owned solely by top-level onPlatformShutdownHook.
 					h := a.host.Load()
-					if gpuBE.closeCnt != 0 || h.raster == nil || !a.isAlive() || h.stopPhase != hostTerminateDeferred {
+					if gpuBE.closeCnt != 0 || h.raster == nil || !a.isAlive() || h.stopPhaseValue() != hostTerminateDeferred {
 						t.Fatalf("onClosed Terminate triggered premature GPU/App teardown: gpuClose=%d raster=%v alive=%v stopPhase=%v",
-							gpuBE.closeCnt, h.raster != nil, a.isAlive(), h.stopPhase)
+							gpuBE.closeCnt, h.raster != nil, a.isAlive(), h.stopPhaseValue())
 					}
 
 				case "realWinClosingOnActiveChange":
@@ -1610,7 +1472,7 @@ func TestRealAppTerminateNormalAndDeferToSafepoint(t *testing.T) {
 							return
 						}
 						plat.getAppHandler().Terminate()
-						if h.raster == nil || a.fonts.sys == nil || !a.isAlive() || h.stopPhase != hostTerminateDeferred || plat.quitCalls.Load() < 1 {
+						if h.raster == nil || a.fonts.sys == nil || !a.isAlive() || h.stopPhaseValue() != hostTerminateDeferred || plat.quitCalls.Load() < 1 {
 							deferredAssertErr = errors.New("zeroWindowGPUClose Terminate did not defer cleanly")
 						}
 					}
@@ -2692,28 +2554,6 @@ func TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback(t *testing.T) 
 		if err != nil {
 			t.Fatalf("runWithPlatform: %v", err)
 		}
-
-		// P2-1: If shutdownSync trips FFI fatal mid-shutdown, onPlatformShutdownHook skips awaitPumpQuiescent.
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app2 := NewApp()
-		h2 := &realAppHost{app: app2, pumpOpen: true, pumpInFlight: 1}
-		h2.pumpCond = sync.NewCond(&h2.pumpMu)
-		app2.host.Store(h2)
-		if _, herr := corebridge.AppBridge(app2).AttachAgentHook(&threeGatesAgentHook{
-			onClosing: func() { g.Catch("ffi-during-shutdown-hook") },
-		}); herr != nil {
-			t.Fatalf("AttachAgentHook: %v", herr)
-		}
-		// Must return immediately without deadlocking on pumpInFlight == 1.
-		h2.onPlatformShutdownHook()
-		if !g.Tripped() {
-			t.Fatal("expected FFI fatal tripped during shutdownSync")
-		}
 	})
 }
 
@@ -3432,7 +3272,7 @@ func TestR2SystemEnvOutboxCallbackScopeG_P1_2(t *testing.T) {
 				onChange := func() {
 					cbRan = true
 					plat.getAppHandler().Terminate()
-					phaseInside = a.host.Load().stopPhase
+					phaseInside = a.host.Load().stopPhaseValue()
 					winClosedInside = w.Closed()
 					gpuClosedInside = gpuBE.closeCnt
 				}
@@ -3658,7 +3498,7 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 
 			// Re-open window and verify all 4 platform inbound callbacks (WatchClipboard,
 			// WatchSystemPreferences, WatchLocale, AsyncClipboard write result) are blocked
-			// across hostTerminateDeferred, fatalShown, and FFI trip states.
+			// across hostTerminateDeferred and fatalShown states.
 			if _, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); werr != nil {
 				return werr
 			}
@@ -3693,22 +3533,12 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 			fireAllInbound()
 
 			// 2. fatalShown
-			h.stopPhase = hostRunning
-			h.fatalShown = true
-			fireAllInbound()
-
-			// 3. FFI trip
-			h.fatalShown = false
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-			g.Catch("ffi-inbound-gate-test")
+			h.setStopPhase(hostRunning)
+			h.fatalShown.Store(true)
 			fireAllInbound()
 
 			if clipEvents != 0 || prefEvents != 0 || localeEvents != 0 || errEvents != 0 {
-				t.Fatalf("stopping/fatal/FFI-trip inbound callbacks leaked: clip=%d prefs=%d locale=%d errs=%d",
+				t.Fatalf("stopping/fatal inbound callbacks leaked: clip=%d prefs=%d locale=%d errs=%d",
 					clipEvents, prefEvents, localeEvents, errEvents)
 			}
 			return nil
@@ -3759,79 +3589,6 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 		gpuIdx := slices.Index(order, "GPU.Close")
 		if surfIdx < 0 || gpuIdx < 0 || surfIdx > gpuIdx {
 			t.Fatalf("Surface must close strictly before GPU Device: order=%v", order)
-		}
-	})
-
-	t.Run("ShutdownSyncFirstWindowPanicThenSecondWindowFFITripPrefersFFIFatal", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		plat := newFakeRealPlatform()
-		gpuBE := &fakeGPUBackend{}
-		var fws []*fakeRealWindow
-		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
-			fws = append(fws, fw)
-			return fw, nil
-		}
-
-		done := make(chan any, 1)
-		go func() {
-			app := NewApp()
-			var p any
-			func() {
-				defer func() { p = recover() }()
-				_ = app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-					if _, werr := a.OpenWindow(WindowOptions{
-						Width:  200,
-						Height: 120,
-						OnClosed: func() {
-							// Second window (closed second in reverse order) trips FFI fatal.
-							g.Catch("w1-ffi-trip-in-shutdown")
-						},
-					}, Div()); werr != nil {
-						return werr
-					}
-					if _, werr := a.OpenWindow(WindowOptions{
-						Width:  220,
-						Height: 140,
-						OnActiveChange: func(_ *Cx, active bool) {
-							if !active {
-								// First window (closed first in reverse order) throws ordinary Go panic.
-								panic("w2-ordinary-panic")
-							}
-						},
-					}, Div()); werr != nil {
-						return werr
-					}
-					fws[1].h.FocusChanged(true)
-					// Leave a synthetic in-flight pump to confirm FFI fatal skips blocking awaitPumpQuiescent.
-					h := a.host.Load()
-					h.pumpMu.Lock()
-					h.pumpInFlight++
-					h.pumpMu.Unlock()
-					return nil
-				})
-			}()
-			done <- p
-		}()
-
-		select {
-		case p := <-done:
-			if p != nil {
-				t.Fatalf("expected FFI fatal to take precedence without rethrowing Go panic before guard rethrow, got %#v", p)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatal("mixed panic + FFI trip during shutdownSync hung")
-		}
-		if !g.Tripped() || g.Fatal().Value != "w1-ffi-trip-in-shutdown" {
-			t.Fatalf("FFI guard fatal = %#v, want w1-ffi-trip-in-shutdown", g.Fatal())
-		}
-		if gpuBE.closeCnt != 0 {
-			t.Fatalf("GPU.Close emitted %d times after FFI trip, want 0", gpuBE.closeCnt)
 		}
 	})
 

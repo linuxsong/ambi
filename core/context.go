@@ -643,7 +643,7 @@ func (a *App) enterAppClosingLocked() {
 // Callers must hold a.postMu and, when h != nil, must already hold h.pumpMu
 // (canonical lock order: postMu -> pumpMu).
 func (a *App) canAcceptExternalPostLockedWithHost(h *realAppHost) bool {
-	if a.lifeState != appAlive || !ffiOutboundAllowed() {
+	if a.lifeState != appAlive {
 		return false
 	}
 	select {
@@ -1274,17 +1274,13 @@ func (a *App) runPostBatch(batch []func()) {
 		a.postQueue = rem
 	}()
 	for idx = range batch {
-		if !a.admitUserCallback() {
-			completed = true
-			return
-		}
 		batch[idx]()
 	}
 	completed = true
 }
 
 func (a *App) drainPostQueue() {
-	for len(a.postQueue) > 0 && a.admitUserCallback() {
+	for len(a.postQueue) > 0 {
 		batch := a.postQueue
 		a.postQueue = nil
 		a.runPostBatch(batch)
@@ -1313,10 +1309,6 @@ func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 		a.pendingEffects = rem
 	}()
 	for idx = range batch {
-		if !a.admitUserCallback() {
-			completed = true
-			return
-		}
 		r := batch[idx]
 		if r == nil {
 			continue
@@ -1350,7 +1342,7 @@ func (a *App) clearPendingEffectsAndSelectors() {
 
 func (a *App) drainPendingEffects() {
 	depth := 0
-	for (len(a.pendingEffects) > 0 || len(a.pendingSel) > 0) && a.admitUserCallback() {
+	for len(a.pendingEffects) > 0 || len(a.pendingSel) > 0 {
 		if depth >= maxEffectFlushDepth {
 			a.clearPendingEffectsAndSelectors()
 			// Clear runaway queues before dispatching OnError so a panicking handler cannot wedge queued flags.

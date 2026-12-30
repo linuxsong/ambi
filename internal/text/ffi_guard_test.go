@@ -1,77 +1,74 @@
 package text
 
 import (
+	"bytes"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
-func TestSetFFIPanicGuardAndDefaultFallback(t *testing.T) {
-	origStderr := dwriteFFIWriteStderr
-	origExit := dwriteFFIExit
-	t.Cleanup(func() {
-		SetFFIPanicGuard(nil)
-		SetFFITrippedCheck(nil)
-		resetDWriteFFITrippedForTest()
-		dwriteFFIWriteStderr = origStderr
-		dwriteFFIExit = origExit
-	})
+type panickingDWriteErr struct{}
 
-	if dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() unexpectedly true initially")
-	}
+func (panickingDWriteErr) Error() string {
+	panic("dwrite-format-boom")
+}
+
+func TestSetFFIPanicHandlerAndDefaultFallback(t *testing.T) {
+	origStderr, origExit, origHang := dwriteFFIWriteStderr, dwriteFFIExit, dwriteFFIHangOnLoser
+	t.Cleanup(func() {
+		SetFFIPanicHandler(nil)
+		dwriteFFIWriteStderr, dwriteFFIExit, dwriteFFIHangOnLoser = origStderr, origExit, origHang
+		dwriteFatalClaimed.Store(false)
+	})
+	dwriteFatalClaimed.Store(false)
+	dwriteFFIHangOnLoser = false
 
 	var gotVal any
-	SetFFIPanicGuard(func(v any) {
+	SetFFIPanicHandler(func(v any) {
 		gotVal = v
 	})
 	reportDWriteFFIPanic("custom-dwrite-panic")
 	if gotVal != "custom-dwrite-panic" {
-		t.Fatalf("custom guard got %#v, want custom-dwrite-panic", gotVal)
-	}
-	if !dwriteFFITripped() {
-		t.Fatal("reportDWriteFFIPanic did not latch local tripped bit")
+		t.Fatalf("custom handler got %#v, want custom-dwrite-panic", gotVal)
 	}
 
-	// Clearing the guard restores the stderr + exit(2) fail-fast path.
-	resetDWriteFFITrippedForTest()
-	if dwriteFFITripped() {
-		t.Fatal("resetDWriteFFITrippedForTest did not clear local tripped bit")
+	// Clearing the handler restores the default CAS stderr + exit(2) path.
+	SetFFIPanicHandler(nil)
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	var exitCode atomic.Int32
+	var exitCalls atomic.Int32
+	dwriteFFIWriteStderr = func(msg string) {
+		mu.Lock()
+		buf.WriteString(msg)
+		mu.Unlock()
 	}
-	extTripped := false
-	SetFFITrippedCheck(func() bool { return extTripped })
-	if dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() true while external predicate false")
+	dwriteFFIExit = func(code int) {
+		exitCalls.Add(1)
+		exitCode.Store(int32(code))
 	}
-	extTripped = true
-	if !dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() false while external predicate true")
-	}
-	// Once external predicate observes a trip, dwriteFFITripped latches locally and
-	// stays monotonically true even after extTripped clears and SetFFITrippedCheck(nil).
-	extTripped = false
-	SetFFITrippedCheck(nil)
-	if !dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() failed to latch monotonically after external trip")
-	}
-	resetDWriteFFITrippedForTest()
-	if dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() stayed true after resetDWriteFFITrippedForTest")
-	}
-
-	SetFFIPanicGuard(nil)
-	var stderrMsg string
-	var exitCode int
-	dwriteFFIWriteStderr = func(msg string) { stderrMsg = msg }
-	dwriteFFIExit = func(code int) { exitCode = code }
 
 	reportDWriteFFIPanic("unscoped-dwrite-panic")
-	if exitCode != 2 {
-		t.Fatalf("exitCode = %d, want 2", exitCode)
+	reportDWriteFFIPanic("second-suppressed")
+	if exitCode.Load() != 2 || exitCalls.Load() != 1 {
+		t.Fatalf("exit=(code=%d, calls=%d), want (2, 1)", exitCode.Load(), exitCalls.Load())
 	}
-	if !dwriteFFITripped() {
-		t.Fatal("default fallback path did not latch local tripped bit")
+	out := buf.String()
+	if !strings.Contains(out, "unscoped-dwrite-panic") || !strings.Contains(out, "TestSetFFIPanicHandlerAndDefaultFallback") || strings.Contains(out, "second-suppressed") {
+		t.Fatalf("stderr mismatch:\n%s", out)
 	}
-	if !strings.Contains(stderrMsg, "unscoped-dwrite-panic") || !strings.Contains(stderrMsg, "TestSetFFIPanicGuardAndDefaultFallback") {
-		t.Fatalf("stderr output missing panic value or stack:\n%s", stderrMsg)
+
+	// Panicking Error() still emits stack trace and safe formatted panic error.
+	dwriteFatalClaimed.Store(false)
+	buf.Reset()
+	exitCalls.Store(0)
+	reportDWriteFFIPanic(panickingDWriteErr{})
+	out = buf.String()
+	if exitCalls.Load() != 1 ||
+		!strings.Contains(out, "TestSetFFIPanicHandlerAndDefaultFallback") ||
+		!strings.Contains(out, "panic value:") ||
+		!strings.Contains(out, "dwrite-format-boom") {
+		t.Fatalf("panicking value format mismatch: calls=%d out:\n%s", exitCalls.Load(), out)
 	}
 }

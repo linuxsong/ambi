@@ -218,7 +218,7 @@ func TestStartObservesRunLoop(t *testing.T) {
 	}
 }
 
-func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
+func TestSetPanicGuardCaptures(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := load(); err != nil {
@@ -229,41 +229,24 @@ func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
 	defer func() {
 		caCurrentMediaTime = origClock
 		active = origActive
-		SetPanicGuard(nil, nil)
+		SetPanicGuard(nil)
 	}()
 
-	var tripped bool
 	var caught []any
-	var clockCalls int
-	SetPanicGuard(
-		func() bool { return tripped },
-		func(v any) {
-			if !tripped {
-				tripped = true
-				caught = append(caught, v)
-			}
-		},
-	)
+	SetPanicGuard(func(v any) {
+		caught = append(caught, v)
+	})
 	caCurrentMediaTime = func() float64 {
-		clockCalls++
 		panic("trace-boom")
 	}
 	active = &Recorder{}
 
-	// firstCB catches panic and sets tripped.
-	purego.SyscallN(firstCB, 0, activityEntry, 0)
-	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || clockCalls != 1 {
-		t.Fatalf("after firstCB: tripped=%v caught=%v clockCalls=%d", tripped, caught, clockCalls)
-	}
-
-	// Subsequent observer callbacks must short-circuit when tripped.
 	purego.SyscallN(firstCB, 0, activityEntry, 0)
 	purego.SyscallN(lastCB, 0, 0, 0)
-	if clockCalls != 1 {
-		t.Fatalf("observer ran after tripped: clockCalls=%d", clockCalls)
+	if len(caught) != 2 || caught[0] != "trace-boom" || caught[1] != "trace-boom" {
+		t.Fatalf("observer caught = %v, want [trace-boom trace-boom]", caught)
 	}
 
-	// sendEvent: skips Event(Send, event) when tripped but still forwards to super.
 	cls, err := testTargetClass()
 	if err != nil {
 		t.Fatal(err)
@@ -274,40 +257,35 @@ func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	testSent = 0
-	obj.Send(selSendEvent, objc.ID(0))
-	if testSent != 1 || clockCalls != 1 {
-		t.Fatalf("tripped sendEvent: testSent=%d clockCalls=%d, want 1/1", testSent, clockCalls)
-	}
-
-	// Reset tripped and confirm sendEvent: captures Event panic while still forwarding to super.
-	tripped = false
 	caught = nil
-	clockCalls = 0
-	testSent = 0
 	obj.Send(selSendEvent, objc.ID(0))
-	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || testSent != 1 {
-		t.Fatalf("panicking sendEvent: tripped=%v caught=%v testSent=%d", tripped, caught, testSent)
+	if len(caught) != 1 || caught[0] != "trace-boom" || testSent != 1 {
+		t.Fatalf("panicking sendEvent: caught=%v testSent=%d", caught, testSent)
 	}
 }
 
 func TestUnscopedGuardCatchPrintsAndExits(t *testing.T) {
-	origWrite, origExit := traceWriteStderr, traceExit
+	origWrite, origExit, origHang := traceWriteStderr, traceExit, traceHangOnLoser
 	defer func() {
-		traceWriteStderr, traceExit = origWrite, origExit
-		SetPanicGuard(nil, nil)
+		traceWriteStderr, traceExit, traceHangOnLoser = origWrite, origExit, origHang
+		traceFatalClaimed.Store(false)
+		SetPanicGuard(nil)
 	}()
+	traceFatalClaimed.Store(false)
+	traceHangOnLoser = false
 
-	var gotMsg string
+	var gotMsg strings.Builder
 	var gotCode int
-	traceWriteStderr = func(msg string) { gotMsg = msg }
+	traceWriteStderr = func(msg string) { gotMsg.WriteString(msg) }
 	traceExit = func(code int) { gotCode = code }
-	SetPanicGuard(nil, nil)
+	SetPanicGuard(nil)
 
 	guardCatch("standalone-boom")
 	if gotCode != 2 {
 		t.Fatalf("exit code = %d, want 2", gotCode)
 	}
-	if !strings.Contains(gotMsg, "standalone-boom") || !strings.Contains(gotMsg, "TestUnscopedGuardCatchPrintsAndExits") {
-		t.Fatalf("stderr missing panic value or stack:\n%s", gotMsg)
+	out := gotMsg.String()
+	if !strings.Contains(out, "standalone-boom") || !strings.Contains(out, "TestUnscopedGuardCatchPrintsAndExits") {
+		t.Fatalf("stderr missing panic value or stack:\n%s", out)
 	}
 }

@@ -3,9 +3,7 @@ package core
 import (
 	"errors"
 	"slices"
-	"strings"
 	"testing"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -235,227 +233,51 @@ func TestRealWindowScaleSourceResizeAndClose(t *testing.T) {
 	}
 }
 
-type sysEnvFFITripPlatform struct {
+type sysEnvWatcherDetachPlatform struct {
 	*fakeRealPlatform
-	onWatchPrefs   func(func())
-	onWatchLocale  func(func())
-	onDark         func() bool
-	onMotion       func(bool) platform.MotionMode
-	onDoubleClick  func() time.Duration
-	onLocale       func() platform.LocaleSnapshot
-	onDatePrefs    func() platform.DatePreferences
-	onNumberPrefs  func() platform.NumberPreferences
-	watchPrefCalls int
-	watchLocCalls  int
-	darkCalls      int
-	motionCalls    int
-	dciCalls       int
-	localeCalls    int
-	dateCalls      int
-	numCalls       int
+	onWatchPrefs  func(func())
+	onWatchLocale func(func())
 }
 
-func (p *sysEnvFFITripPlatform) WatchAppearance(fn func()) {
-	p.watchPrefCalls++
+func (p *sysEnvWatcherDetachPlatform) WatchAppearance(fn func()) {
 	if p.onWatchPrefs != nil {
 		p.onWatchPrefs(fn)
 	}
 }
 
-func (p *sysEnvFFITripPlatform) WatchLocale(fn func()) {
-	p.watchLocCalls++
+func (p *sysEnvWatcherDetachPlatform) WatchLocale(fn func()) {
 	if p.onWatchLocale != nil {
 		p.onWatchLocale(fn)
 	}
 }
 
-func (p *sysEnvFFITripPlatform) DarkAppearance() bool {
-	p.darkCalls++
-	if p.onDark != nil {
-		return p.onDark()
-	}
-	return false
-}
-
-func (p *sysEnvFFITripPlatform) MotionMode(forced bool) platform.MotionMode {
-	p.motionCalls++
-	if p.onMotion != nil {
-		return p.onMotion(forced)
-	}
-	return platform.MotionFull
-}
-
-func (p *sysEnvFFITripPlatform) DoubleClickInterval() time.Duration {
-	p.dciCalls++
-	if p.onDoubleClick != nil {
-		return p.onDoubleClick()
-	}
-	return 500 * time.Millisecond
-}
-
-func (p *sysEnvFFITripPlatform) DatePreferences() platform.DatePreferences {
-	p.dateCalls++
-	if p.onDatePrefs != nil {
-		return p.onDatePrefs()
-	}
-	return platform.DatePreferences{}
-}
-
-func (p *sysEnvFFITripPlatform) NumberPreferences() platform.NumberPreferences {
-	p.numCalls++
-	if p.onNumberPrefs != nil {
-		return p.onNumberPrefs()
-	}
-	return platform.NumberPreferences{}
-}
-
-type sysEnvFFIRichLocalePlatform struct {
-	*sysEnvFFITripPlatform
-}
-
-func (p *sysEnvFFIRichLocalePlatform) SystemLocale() platform.LocaleSnapshot {
-	p.localeCalls++
-	if p.onLocale != nil {
-		return p.onLocale()
-	}
-	return platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-US"}
-}
-
-// TestSystemEnvPerCallFFIGateAndNormalQuitDetach verifies Commit 2 §3:
-//  1. Normal Quit (hostStopping) executes closeSystemEnvOnClose watcher detaches.
-//  2. Per-call FFI gating stops mid-chain inside DarkAppearance/MotionMode/
-//     DoubleClickInterval, SystemLocale/DatePreferences/NumberPreferences, and
-//     detachPlatformMaskCollectPanic between watcher detaches.
-func TestSystemEnvPerCallFFIGateAndNormalQuitDetach(t *testing.T) {
-	t.Run("NormalQuitDetachesSystemEnvWatchers", func(t *testing.T) {
-		spy := &sysEnvFFITripPlatform{fakeRealPlatform: newFakeRealPlatform()}
-		gpuBE := &fakeGPUBackend{}
-		app := NewApp()
-		var detachAppear, detachLocale int
-		err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-			spy.onWatchPrefs = func(fn func()) {
-				if fn == nil {
-					detachAppear++
-				}
+// TestSystemEnvNormalQuitDetachesWatchers verifies that normal Quit
+// (hostStopping) executes closeSystemEnvOnClose watcher detaches via
+// acquirePlatformOutbound.
+func TestSystemEnvNormalQuitDetachesWatchers(t *testing.T) {
+	spy := &sysEnvWatcherDetachPlatform{fakeRealPlatform: newFakeRealPlatform()}
+	gpuBE := &fakeGPUBackend{}
+	app := NewApp()
+	var detachAppear, detachLocale int
+	err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		spy.onWatchPrefs = func(fn func()) {
+			if fn == nil {
+				detachAppear++
 			}
-			spy.onWatchLocale = func(fn func()) {
-				if fn == nil {
-					detachLocale++
-				}
-			}
-			a.Quit()
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("runWithPlatform: %v", err)
 		}
-		if detachAppear != 1 || detachLocale != 1 {
-			t.Fatalf("normal Quit skipped system_env watcher detaches: appear=%d locale=%d, want 1/1",
-				detachAppear, detachLocale)
+		spy.onWatchLocale = func(fn func()) {
+			if fn == nil {
+				detachLocale++
+			}
 		}
+		a.Quit()
+		return nil
 	})
-
-	t.Run("PerCallPrefLocaleAndDetachChainStopOnFFITrip", func(t *testing.T) {
-		// 1. DarkAppearance trips FFI -> MotionMode(false) and DoubleClickInterval() MUST NOT run.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			spy := &sysEnvFFITripPlatform{
-				fakeRealPlatform: newFakeRealPlatform(),
-				onDark: func() bool {
-					g.Catch("ffi-during-dark-appearance")
-					return true
-				},
-			}
-			_, _ = readPlatformPreferencesAndMotion(spy)
-			if spy.darkCalls != 1 || spy.motionCalls != 0 || spy.dciCalls != 0 {
-				t.Fatalf("pref chain leaked after DarkAppearance trip: dark=%d motion=%d dci=%d",
-					spy.darkCalls, spy.motionCalls, spy.dciCalls)
-			}
-		}()
-
-		// 2. SystemLocale trips FFI -> DatePreferences and NumberPreferences MUST NOT run.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			base := &sysEnvFFITripPlatform{
-				fakeRealPlatform: newFakeRealPlatform(),
-				onLocale: func() platform.LocaleSnapshot {
-					g.Catch("ffi-during-system-locale")
-					return platform.LocaleSnapshot{Languages: []string{"fr-FR"}}
-				},
-			}
-			spy := &sysEnvFFIRichLocalePlatform{sysEnvFFITripPlatform: base}
-			_ = readPlatformLocale(spy)
-			if base.localeCalls != 1 || base.dateCalls != 0 || base.numCalls != 0 {
-				t.Fatalf("locale chain leaked after SystemLocale trip: loc=%d date=%d num=%d",
-					base.localeCalls, base.dateCalls, base.numCalls)
-			}
-		}()
-
-		// 3. DatePreferences trips FFI -> NumberPreferences MUST NOT run.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			base := &sysEnvFFITripPlatform{
-				fakeRealPlatform: newFakeRealPlatform(),
-				onDatePrefs: func() platform.DatePreferences {
-					g.Catch("ffi-during-date-prefs")
-					return platform.DatePreferences{}
-				},
-			}
-			spy := &sysEnvFFIRichLocalePlatform{sysEnvFFITripPlatform: base}
-			_ = readPlatformLocale(spy)
-			if base.localeCalls != 1 || base.dateCalls != 1 || base.numCalls != 0 {
-				t.Fatalf("locale chain leaked after DatePreferences trip: loc=%d date=%d num=%d",
-					base.localeCalls, base.dateCalls, base.numCalls)
-			}
-		}()
-
-		// 4. WatchAppearance(nil) trips FFI inside closeSystemEnvOnClose -> WatchLocale(nil) MUST NOT run.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			spy := &sysEnvFFITripPlatform{fakeRealPlatform: newFakeRealPlatform()}
-			app := NewApp()
-			app.attachPlatform(spy)
-			var detachAppear, detachLocale int
-			spy.onWatchPrefs = func(fn func()) {
-				if fn == nil {
-					detachAppear++
-					g.Catch("ffi-during-watch-appear-detach")
-				}
-			}
-			spy.onWatchLocale = func(fn func()) {
-				if fn == nil {
-					detachLocale++
-				}
-			}
-			app.closeSystemEnvOnClose()
-			if detachAppear != 1 || detachLocale != 0 {
-				t.Fatalf("closeSystemEnvOnClose leaked WatchLocale(nil) after WatchAppearance(nil) trip: appear=%d locale=%d",
-					detachAppear, detachLocale)
-			}
-			// Keep strings import exercised for diagnostic sanity.
-			if !strings.Contains(errFontLocaleConflict.Error(), "WithLocale") {
-				t.Fatalf("unexpected errFontLocaleConflict message: %v", errFontLocaleConflict)
-			}
-		}()
-	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+	if detachAppear != 1 || detachLocale != 1 {
+		t.Fatalf("normal Quit skipped system_env watcher detaches: appear=%d locale=%d, want 1/1",
+			detachAppear, detachLocale)
+	}
 }

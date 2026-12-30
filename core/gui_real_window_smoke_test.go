@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/testexcl"
 )
 
@@ -92,7 +91,7 @@ func runHiddenLifecycleSmoke() int {
 	return 0
 }
 
-func runHiddenPanicSmoke(viaFFI bool) int {
+func runHiddenPanicSmoke(viaPost bool) int {
 	var onClosedCnt atomic.Int32
 	var recovered any
 	func() {
@@ -115,7 +114,7 @@ func runHiddenPanicSmoke(viaFFI bool) int {
 			if err != nil {
 				return err
 			}
-			if !viaFFI {
+			if !viaPost {
 				panic("core-smoke-go-panic")
 			}
 			app.Post(func() {
@@ -133,34 +132,24 @@ func runHiddenPanicSmoke(viaFFI bool) int {
 		fmt.Fprintf(os.Stderr, "OnClosed ran during panic unwind: %d\n", onClosedCnt.Load())
 		return 14
 	}
-	if viaFFI {
-		fp, ok := recovered.(*platform.FFIFatalPanic)
-		if !ok || fp == nil || fp.Value != "core-smoke-ffi-panic" {
-			// On backends whose Post loop does not cross a native C/ObjC frame,
-			// the panic still bubbles up fail-fast as the original value.
-			if recovered != "core-smoke-ffi-panic" {
-				fmt.Fprintf(os.Stderr, "unexpected FFI panic value: %#v\n", recovered)
-				return 15
-			}
+	// On native FFI callback paths (macOS setup/Post, Windows Post), the FFI
+	// boundary prints the original stack trace and calls os.Exit(2) directly
+	// without returning here. Pure Go stack paths (Win32 setup, Linux setup/Post)
+	// bubble up the original Go panic value cleanly.
+	if viaPost {
+		if recovered != "core-smoke-ffi-panic" {
+			fmt.Fprintf(os.Stderr, "unexpected Post panic value: %#v\n", recovered)
+			return 15
 		}
 		fmt.Fprintln(os.Stderr, "HIDDEN_FFI_PANIC_OK")
 		return 0
 	}
-	// hidden_go_panic panics directly inside setup(app). On macOS, platform.Run
-	// invokes ready() from applicationDidFinishLaunching: (an ObjC FFI callback),
-	// so the active FFI guard re-raises it as *platform.FFIFatalPanic; on
-	// Win32/X11/Wayland ready() runs on Go's Run stack and bubbles the raw panic.
-	// Both paths must fail fast with 0 OnClosed invocations.
-	if fp, ok := recovered.(*platform.FFIFatalPanic); ok && fp != nil && fp.Value == "core-smoke-go-panic" {
-		fmt.Fprintln(os.Stderr, "HIDDEN_GO_PANIC_OK")
-		return 0
+	if recovered != "core-smoke-go-panic" {
+		fmt.Fprintf(os.Stderr, "unexpected setup panic value: %#v\n", recovered)
+		return 16
 	}
-	if recovered == "core-smoke-go-panic" {
-		fmt.Fprintln(os.Stderr, "HIDDEN_GO_PANIC_OK")
-		return 0
-	}
-	fmt.Fprintf(os.Stderr, "unexpected Go panic value: %#v\n", recovered)
-	return 16
+	fmt.Fprintln(os.Stderr, "HIDDEN_GO_PANIC_OK")
+	return 0
 }
 
 func runVisiblePresentedSmoke() int {
@@ -331,22 +320,74 @@ func TestGUIRealWindowHiddenLifecycleAndPanicSmoke(t *testing.T) {
 	testexcl.Exclusive(t)
 	requireGUITestScope(t, "hidden")
 
-	for _, tc := range []struct {
+	// Cross-OS panic behavior matrix (ADR-127 §6.3, D4723):
+	//  - macOS: setup() runs inside applicationDidFinishLaunching: (ObjC FFI)
+	//    and Post() runs inside CFRunLoopSource (ObjC FFI) -> both exit(2).
+	//  - Windows: setup() runs on Go's Run stack -> recoverable Go panic;
+	//    Post() runs inside helperProc (Win32 FFI) -> exit(2).
+	//  - Linux (X11/Wayland): both setup() and Post() run on Go's Run loop ->
+	//    recoverable Go panics.
+	setupExits2 := runtime.GOOS == "darwin"
+	postExits2 := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+
+	type smokeCase struct {
 		name     string
 		scenario string
-		wantLog  string
-	}{
-		{"HiddenLifecycle", "hidden_lifecycle", "HIDDEN_LIFECYCLE_OK"},
-		{"HiddenGoPanicFailFast", "hidden_go_panic", "HIDDEN_GO_PANIC_OK"},
-		{"HiddenFFIPanicFailFast", "hidden_ffi_panic", "HIDDEN_FFI_PANIC_OK"},
-	} {
+		wantCode int
+		wantSubs []string
+	}
+	cases := []smokeCase{
+		{
+			name:     "HiddenLifecycle",
+			scenario: "hidden_lifecycle",
+			wantCode: 0,
+			wantSubs: []string{"HIDDEN_LIFECYCLE_OK"},
+		},
+	}
+	if setupExits2 {
+		cases = append(cases, smokeCase{
+			name:     "HiddenSetupPanicDirectExit",
+			scenario: "hidden_go_panic",
+			wantCode: 2,
+			wantSubs: []string{"ambi: fatal panic in FFI callback", "core-smoke-go-panic", "runHiddenPanicSmoke"},
+		})
+	} else {
+		cases = append(cases, smokeCase{
+			name:     "HiddenSetupPanicRecoverableGo",
+			scenario: "hidden_go_panic",
+			wantCode: 0,
+			wantSubs: []string{"HIDDEN_GO_PANIC_OK"},
+		})
+	}
+	if postExits2 {
+		cases = append(cases, smokeCase{
+			name:     "HiddenPostPanicDirectExit",
+			scenario: "hidden_ffi_panic",
+			wantCode: 2,
+			wantSubs: []string{"ambi: fatal panic in FFI callback", "core-smoke-ffi-panic", "runHiddenPanicSmoke"},
+		})
+	} else {
+		cases = append(cases, smokeCase{
+			name:     "HiddenPostPanicRecoverableGo",
+			scenario: "hidden_ffi_panic",
+			wantCode: 0,
+			wantSubs: []string{"HIDDEN_FFI_PANIC_OK"},
+		})
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			stderr, code, err := spawnRealSmokeChild(t, tc.scenario, 10*time.Second)
 			if err != nil {
 				t.Fatalf("spawn %s: %v\nstderr:\n%s", tc.scenario, err, stderr)
 			}
-			if code != 0 || !strings.Contains(stderr, tc.wantLog) {
-				t.Fatalf("%s exit=%d missing %q\nstderr:\n%s", tc.scenario, code, tc.wantLog, stderr)
+			if code != tc.wantCode {
+				t.Fatalf("%s exit=%d, want %d\nstderr:\n%s", tc.scenario, code, tc.wantCode, stderr)
+			}
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(stderr, sub) {
+					t.Fatalf("%s stderr missing %q\nstderr:\n%s", tc.scenario, sub, stderr)
+				}
 			}
 			if strings.Contains(stderr, "UNEXPECTED_") {
 				t.Fatalf("%s emitted unexpected marker:\n%s", tc.scenario, stderr)

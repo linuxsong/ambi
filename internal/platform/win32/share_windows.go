@@ -1231,14 +1231,14 @@ func storageListQI(this, riid, out uintptr) uintptr {
 }
 
 func storageListAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		l := (*storageItemList)(addrPointer(this))
 		return uintptr(atomic.AddUint32(&l.refs, 1))
 	})
 }
 
 func storageListRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		l := (*storageItemList)(addrPointer(this))
 		n := atomic.AddUint32(&l.refs, ^uint32(0))
 		if n == 0 {
@@ -1300,14 +1300,14 @@ func storageIterQI(this, riid, out uintptr) uintptr {
 }
 
 func storageIterAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		it := (*storageItemIterator)(addrPointer(this))
 		return uintptr(atomic.AddUint32(&it.refs, 1))
 	})
 }
 
 func storageIterRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		it := (*storageItemIterator)(addrPointer(this))
 		n := atomic.AddUint32(&it.refs, ^uint32(0))
 		if n == 0 {

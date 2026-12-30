@@ -235,13 +235,15 @@ func (a *App) wakeVisibleLiveWindowsCollectUncatchable() any {
 }
 
 func (a *App) isAttachAborted(s *appSystemEnv, p platform.Platform) bool {
-	return !ffiOutboundAllowed() || !a.canAcceptWindow() || s.pendingRebind || a.currentPlatform() != p
+	return !a.canAcceptWindow() || s.pendingRebind || a.currentPlatform() != p
 }
 
 func (a *App) canRunPlatformCallbackNow(s *appSystemEnv) bool {
+	h := a.host.Load()
 	return a.effectivePhase() == phaseIdle &&
 		!a.isVerifyReadOnly() &&
 		!a.isEngineBusyForSideEffects() &&
+		(h == nil || !h.isHostBusyForSideEffects()) &&
 		(s == nil || !s.attaching)
 }
 
@@ -289,17 +291,14 @@ const (
 )
 
 // detachPlatformMaskCollectPanic is a canonical teardown primitive: it runs
-// even while realAppHost is stopping during normal Quit, and checks
-// ffiOutboundAllowed before each individual native detach step.
+// even while realAppHost is stopping during normal Quit so every installed
+// native watcher and handler is detached.
 func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask) any {
-	if p == nil || mask == 0 || !ffiOutboundAllowed() {
+	if p == nil || mask == 0 {
 		return nil
 	}
 	var merged any
 	if mask&attachSvcWatchPrefs != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		if src, ok := p.(platform.SystemPreferencesSource); ok {
 			merged = mergePanic(merged, callRecover(func() {
 				src.WatchSystemPreferences(nil)
@@ -307,17 +306,11 @@ func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask)
 		}
 	}
 	if mask&attachSvcWatchAppear != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		merged = mergePanic(merged, callRecover(func() {
 			p.WatchAppearance(nil)
 		}))
 	}
 	if mask&attachSvcWatchLocale != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		if lw, ok := p.(platform.LocaleWatcher); ok {
 			merged = mergePanic(merged, callRecover(func() {
 				lw.WatchLocale(nil)
@@ -325,9 +318,6 @@ func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask)
 		}
 	}
 	if mask&attachSvcClipWatch != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		if cw, ok := p.(platform.ClipboardWatcher); ok {
 			merged = mergePanic(merged, callRecover(func() {
 				cw.WatchClipboard(nil)
@@ -335,9 +325,6 @@ func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask)
 		}
 	}
 	if mask&attachSvcAsyncClip != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		if ac, ok := p.(platform.AsyncClipboard); ok {
 			merged = mergePanic(merged, callRecover(func() {
 				ac.SetClipboardWriteHandler(nil)
@@ -345,9 +332,6 @@ func detachPlatformMaskCollectPanic(p platform.Platform, mask attachServiceMask)
 		}
 	}
 	if mask&attachSvcActivation != 0 {
-		if !ffiOutboundAllowed() {
-			return merged
-		}
 		if ap, ok := p.(platform.ActivationPlatform); ok {
 			merged = mergePanic(merged, callRecover(func() {
 				ap.SetActivationHandler(nil)
@@ -386,9 +370,6 @@ func (a *App) attachPlatformServices(
 	p platform.Platform,
 	inFlightHook *attachServiceMask,
 ) bool {
-	if !ffiOutboundAllowed() {
-		return false
-	}
 	if ac, ok := p.(platform.AsyncClipboard); ok {
 		s.installedServices |= attachSvcAsyncClip
 		*inFlightHook = attachSvcAsyncClip
@@ -403,9 +384,6 @@ func (a *App) attachPlatformServices(
 		}
 		*inFlightHook = 0
 	}
-	if !ffiOutboundAllowed() {
-		return false
-	}
 	if _, ok := p.(platform.ClipboardWatcher); ok && len(a.clipboard.changeSubs) > 0 {
 		*inFlightHook = attachSvcClipWatch
 		a.ensureClipboardWatcherAttached()
@@ -413,9 +391,6 @@ func (a *App) attachPlatformServices(
 		if a.isAttachAborted(s, p) {
 			return false
 		}
-	}
-	if !ffiOutboundAllowed() {
-		return false
 	}
 	if ip, ok := p.(platform.IdentityPlatform); ok {
 		if id := a.Identity(); id != (AppIdentity{}) {
@@ -428,9 +403,6 @@ func (a *App) attachPlatformServices(
 				return false
 			}
 		}
-	}
-	if !ffiOutboundAllowed() {
-		return false
 	}
 	if ap, ok := p.(platform.ActivationPlatform); ok {
 		s.installedServices |= attachSvcActivation
@@ -453,9 +425,6 @@ func (a *App) installSystemWatchers(
 	epoch uint64,
 	inFlightHook *attachServiceMask,
 ) bool {
-	if !ffiOutboundAllowed() {
-		return false
-	}
 	if src, ok := p.(platform.SystemPreferencesSource); ok {
 		s.installedServices |= attachSvcWatchPrefs
 		*inFlightHook = attachSvcWatchPrefs
@@ -469,9 +438,6 @@ func (a *App) installSystemWatchers(
 		return false
 	}
 	*inFlightHook = 0
-	if !ffiOutboundAllowed() {
-		return false
-	}
 	if lw, ok := p.(platform.LocaleWatcher); ok {
 		s.installedServices |= attachSvcWatchLocale
 		*inFlightHook = attachSvcWatchLocale
@@ -533,9 +499,6 @@ func (a *App) finishSystemOutboxOnUnwindCollectPanic(env *appSystemEnv) any {
 }
 
 func (a *App) attachPlatformTx(p platform.Platform) {
-	if !ffiOutboundAllowed() {
-		return
-	}
 	if env := a.sysEnv.Load(); a.currentPlatform() == nil && p == nil && (env == nil || !env.attaching) {
 		return
 	}
@@ -560,12 +523,6 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 			return
 		}
 		orig := recover()
-		if !a.admitUserCallback() {
-			if orig != nil {
-				panic(orig)
-			}
-			return
-		}
 		invalPanic := callRecover(func() {
 			a.syncAttachTextLayoutInvalidationOnUnwind(env, &prevLayoutScale, &prevBold)
 		})
@@ -585,7 +542,7 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 			env.pendingRebindPlat = nil
 		}()
 		a.attachPlatformOnce(env, p, &prevLayoutScale, &prevBold)
-		for rebinds := 0; env.pendingRebind && a.canAcceptWindow() && ffiOutboundAllowed(); rebinds++ {
+		for rebinds := 0; env.pendingRebind && a.canAcceptWindow(); rebinds++ {
 			if rebinds >= maxAttachPlatformRebinds {
 				env.pendingRebind = false
 				env.pendingRebindPlat = nil
@@ -603,10 +560,6 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 			a.attachPlatformOnce(env, next, &prevLayoutScale, &prevBold)
 		}
 	}()
-	if !a.admitUserCallback() {
-		normalReturn = true
-		return
-	}
 	if a.canAcceptWindow() {
 		a.Batch(func() {
 			a.syncAttachTextLayoutInvalidationInBatch(env, &prevLayoutScale, &prevBold)
@@ -616,11 +569,11 @@ func (a *App) attachPlatformTx(p platform.Platform) {
 			}
 		})
 	}
-	if a.canAcceptWindow() && a.admitUserCallback() {
+	if a.canAcceptWindow() {
 		a.wakeVisibleLiveWindows()
 	}
 	normalReturn = true
-	if a.canAcceptWindow() && a.admitUserCallback() {
+	if a.canAcceptWindow() {
 		a.flushOrScheduleSystemOutboxes()
 	}
 }
@@ -634,7 +587,7 @@ func (a *App) attachPlatformOnce(
 	oldPlat, oldMask := a.currentPlatform(), a.installedPlatformDetachMask(s)
 	a.clearPlatformBindingState(s)
 	a.detachOldPlatform(oldPlat, oldMask)
-	if !ffiOutboundAllowed() || !a.canAcceptWindow() || s.pendingRebind || p == nil {
+	if !a.canAcceptWindow() || s.pendingRebind || p == nil {
 		return
 	}
 
@@ -730,7 +683,7 @@ func (a *App) closeSystemEnvOnClose() {
 	env.clearDirtyOutboxes()
 	env.outboxPostScheduled = false
 	// Canonical teardown: runs even while realAppHost is stopping during normal
-	// Quit, and fails closed only when the process FFI fatal latch is tripped.
+	// Quit so every installed native watcher is detached.
 	plat, permit := a.acquirePlatformOutbound()
 	if permit != outboundNative {
 		return
@@ -865,16 +818,15 @@ func (a *App) drainSystemOutboxes() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-call FFI-gated native preference and locale readers (kept inside
-// whitelisted system_env.go so preferences.go and locale.go stay 0-FFI).
+// Native preference and locale readers.
 // ---------------------------------------------------------------------------
 
 func readStartupTextScaleFactor(plat platform.Platform) float32 {
-	if plat == nil || !ffiOutboundAllowed() {
+	if plat == nil {
 		return defaultTextScale
 	}
 	if baseSrc, ok := plat.(platform.TextScaleBaselineSource); ok {
-		if scale := baseSrc.StartupTextScaleFactor(); ffiOutboundAllowed() && isFinite(scale) && scale > 0 {
+		if scale := baseSrc.StartupTextScaleFactor(); isFinite(scale) && scale > 0 {
 			return scale
 		}
 	}
@@ -882,46 +834,28 @@ func readStartupTextScaleFactor(plat platform.Platform) float32 {
 }
 
 func readPlatformPreferencesAndMotion(plat platform.Platform) (SystemPreferences, platform.MotionMode) {
-	if plat == nil || !ffiOutboundAllowed() {
+	if plat == nil {
 		return defaultSystemPreferences(), platform.MotionFull
 	}
 	if src, ok := plat.(platform.SystemPreferencesSource); ok {
 		snap := src.SystemPreferences()
-		if !ffiOutboundAllowed() {
-			return defaultSystemPreferences(), platform.MotionFull
-		}
 		return snapshotToPreferences(snap), normalizeMotionMode(snap.MotionMode)
 	}
 	prefs := defaultSystemPreferences()
-	if !ffiOutboundAllowed() {
-		return defaultSystemPreferences(), platform.MotionFull
-	}
 	if plat.DarkAppearance() {
 		prefs.Appearance = AppearanceDark
 	}
-	if !ffiOutboundAllowed() {
-		return defaultSystemPreferences(), platform.MotionFull
-	}
 	mode := normalizeMotionMode(plat.MotionMode(false))
 	prefs.ReducedMotion = mode != platform.MotionFull
-	if !ffiOutboundAllowed() {
-		return defaultSystemPreferences(), platform.MotionFull
-	}
 	prefs.DoubleClickInterval = plat.DoubleClickInterval()
-	if !ffiOutboundAllowed() {
-		return defaultSystemPreferences(), platform.MotionFull
-	}
 	return normalizeSystemPreferences(prefs), mode
 }
 
 func readPlatformForcedMotionMode(plat platform.Platform) platform.MotionMode {
-	if plat == nil || !ffiOutboundAllowed() {
+	if plat == nil {
 		return 0
 	}
 	mode := normalizeMotionMode(plat.MotionMode(true))
-	if !ffiOutboundAllowed() {
-		return 0
-	}
 	if mode != platform.MotionFull {
 		return mode
 	}
@@ -949,7 +883,7 @@ func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
 }
 
 func applyDatePreferences(plat platform.Platform, l Locale) Locale {
-	if plat == nil || !ffiOutboundAllowed() {
+	if plat == nil {
 		return l
 	}
 	reader, ok := plat.(platform.LocaleDatePreferences)
@@ -957,9 +891,6 @@ func applyDatePreferences(plat platform.Platform, l Locale) Locale {
 		return l
 	}
 	dp := reader.DatePreferences()
-	if !ffiOutboundAllowed() {
-		return l
-	}
 	l.FirstWeekday = nil
 	if dp.FirstWeekday != nil {
 		wd := *dp.FirstWeekday
@@ -976,7 +907,7 @@ func applyDatePreferences(plat platform.Platform, l Locale) Locale {
 }
 
 func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
-	if plat == nil || !ffiOutboundAllowed() {
+	if plat == nil {
 		return l
 	}
 	reader, ok := plat.(platform.LocaleNumberPreferences)
@@ -984,9 +915,6 @@ func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
 		return l
 	}
 	np := reader.NumberPreferences()
-	if !ffiOutboundAllowed() {
-		return l
-	}
 	l.DecimalSeparator = np.DecimalSeparator
 	l.GroupingSeparator = np.GroupingSeparator
 	l.numberGrouping = np.Grouping
@@ -996,15 +924,9 @@ func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
 }
 
 func readPlatformLocale(plat platform.Platform) Locale {
-	if !ffiOutboundAllowed() {
-		return Locale{}
-	}
 	var l Locale
 	if src, ok := plat.(platform.LocaleSource); ok {
 		snap := src.SystemLocale()
-		if !ffiOutboundAllowed() {
-			return Locale{}
-		}
 		l = Locale{
 			Languages:      slices.Clone(snap.Languages),
 			RegionalFormat: snap.RegionalFormat,
@@ -1012,27 +934,15 @@ func readPlatformLocale(plat platform.Platform) Locale {
 	} else {
 		l = readSystemLocale()
 	}
-	if !ffiOutboundAllowed() {
-		return Locale{}
-	}
 	l = applyDatePreferences(plat, l)
-	if !ffiOutboundAllowed() {
-		return Locale{}
-	}
 	return normalizeLocale(applyNumberPreferences(plat, l))
 }
 
 func (a *App) readPlatformLocaleChangeForOS(p platform.Platform, goos string) Locale {
-	if !ffiOutboundAllowed() {
-		return Locale{}
-	}
 	if _, hasSource := p.(platform.LocaleSource); hasSource || goos != "linux" {
 		return readPlatformLocale(p)
 	}
 	l := applyDatePreferences(p, a.storedSystemLocale().clone())
-	if !ffiOutboundAllowed() {
-		return Locale{}
-	}
 	return normalizeLocale(applyNumberPreferences(p, l))
 }
 

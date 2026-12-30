@@ -8,56 +8,45 @@ import (
 )
 
 var (
-	dwriteFFIPanicGuard   atomic.Pointer[func(any)]
-	dwriteFFITrippedCheck atomic.Pointer[func() bool]
-	dwriteFFITrippedLocal atomic.Bool
+	dwriteFFIPanicHandler atomic.Pointer[func(any)]
+	dwriteFatalClaimed    atomic.Bool
 	dwriteFFIWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
 	dwriteFFIExit         = os.Exit
+	dwriteFFIHangOnLoser  = true
 )
 
-// SetFFIPanicGuard installs or clears the process-wide handler invoked when a
-// native text FFI callback recovers a Go panic. Passing nil clears the custom
-// handler and restores the default stderr+exit(2) fail-fast behavior.
-func SetFFIPanicGuard(fn func(any)) {
+// SetFFIPanicHandler installs or clears the process-wide handler invoked when a
+// native text FFI callback recovers a Go panic (ADR-127 §6.3, D4723). Passing
+// nil restores the default atomic-CAS stderr + os.Exit(2) fail-fast behavior.
+func SetFFIPanicHandler(fn func(any)) {
 	if fn == nil {
-		dwriteFFIPanicGuard.Store(nil)
+		dwriteFFIPanicHandler.Store(nil)
 		return
 	}
-	dwriteFFIPanicGuard.Store(&fn)
-}
-
-// SetFFITrippedCheck installs or clears the process-wide predicate reporting
-// whether an active FFI panic guard has already tripped. Passing nil clears
-// the external predicate while preserving any locally latched DirectWrite trip.
-func SetFFITrippedCheck(fn func() bool) {
-	if fn == nil {
-		dwriteFFITrippedCheck.Store(nil)
-		return
-	}
-	dwriteFFITrippedCheck.Store(&fn)
-}
-
-func dwriteFFITripped() bool {
-	if dwriteFFITrippedLocal.Load() {
-		return true
-	}
-	if ptr := dwriteFFITrippedCheck.Load(); ptr != nil && *ptr != nil && (*ptr)() {
-		dwriteFFITrippedLocal.Store(true)
-		return true
-	}
-	return false
-}
-
-func resetDWriteFFITrippedForTest() {
-	dwriteFFITrippedLocal.Store(false)
+	dwriteFFIPanicHandler.Store(&fn)
 }
 
 func reportDWriteFFIPanic(val any) {
-	dwriteFFITrippedLocal.Store(true)
-	if ptr := dwriteFFIPanicGuard.Load(); ptr != nil && *ptr != nil {
+	if ptr := dwriteFFIPanicHandler.Load(); ptr != nil && *ptr != nil {
 		(*ptr)(val)
 		return
 	}
-	dwriteFFIWriteStderr(fmt.Sprintf("ambi: fatal panic in DirectWrite FFI callback: %v\n%s", val, debug.Stack()))
+	if !dwriteFatalClaimed.CompareAndSwap(false, true) {
+		if dwriteFFIHangOnLoser {
+			select {}
+		}
+		return
+	}
+	dwriteFFIWriteStderr("ambi: fatal panic in DirectWrite FFI callback\n" + string(debug.Stack()))
+	dwriteFFIWriteStderr(formatDWriteFatalValue(val))
 	dwriteFFIExit(2)
+}
+
+func formatDWriteFatalValue(val any) (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = fmt.Sprintf("panic value: <formatting failed: %T>\n", val)
+		}
+	}()
+	return fmt.Sprintf("panic value: %v\n", val)
 }

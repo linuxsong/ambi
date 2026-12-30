@@ -457,188 +457,74 @@ func TestDWriteFallbackMapCharacters(t *testing.T) {
 func TestDWriteTextSource8CallbacksFFIPanicABI(t *testing.T) {
 	origHook := dwTestCallbackHook
 	var caught []any
-	SetFFIPanicGuard(func(v any) {
+	SetFFIPanicHandler(func(v any) {
 		caught = append(caught, v)
 	})
+	// Use native-heap scratch buffers rather than Go stack addresses converted
+	// to uintptr so callbacks dereferencing out-pointers through nativePtr stay
+	// valid under checkptr and stack movement (G-R3-P2-6).
+	outMem := dwAllocNative(unsafe.Sizeof(uintptr(0)) + unsafe.Sizeof(uint32(0)))
+	if outMem == 0 {
+		t.Fatal("dwAllocNative failed")
+	}
 	t.Cleanup(func() {
 		dwTestCallbackHook = origHook
-		SetFFIPanicGuard(nil)
-		SetFFITrippedCheck(nil)
-		resetDWriteFFITrippedForTest()
+		SetFFIPanicHandler(nil)
+		dwFreeNative(outMem)
 	})
+
+	ptrSlot := outMem
+	lenSlot := outMem + unsafe.Sizeof(uintptr(0))
+	ptrOut := (*uintptr)(nativePtr(ptrSlot))
+	lenOut := (*uint32)(nativePtr(lenSlot))
 
 	dwTestCallbackHook = func(slot int) {
 		panic(slot + 100)
 	}
 
 	// Verify all 8 COM callbacks recover before crossing the FFI boundary,
-	// return exact COM ABI failure values, zero out-pointers prior to panic,
-	// and never dereference out-pointers inside defer.
-	resetDWriteFFITrippedForTest()
-	outPtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceQueryInterface(0, 0, uintptr(unsafe.Pointer(&outPtr))); got != dwHRFail || outPtr != 0 {
-		t.Fatalf("QueryInterface panic: got=0x%x out=0x%x, want 0x%x/0", got, outPtr, dwHRFail)
+	// route to SetFFIPanicHandler, and zero entry out-pointers prior to panic.
+	*ptrOut = 0xdeadbeef
+	if got := dwTextSourceQueryInterface(0, 0, ptrSlot); got != dwHRFail || *ptrOut != 0 {
+		t.Fatalf("QueryInterface panic: got=0x%x out=0x%x, want 0x%x/0", got, *ptrOut, dwHRFail)
 	}
-	resetDWriteFFITrippedForTest()
 	if got := dwTextSourceAddRef(0); got != 1 {
 		t.Fatalf("AddRef panic: got=%d, want 1", got)
 	}
-	resetDWriteFFITrippedForTest()
 	if got := dwTextSourceRelease(0); got != 1 {
 		t.Fatalf("Release panic: got=%d, want 1", got)
 	}
 
-	resetDWriteFFITrippedForTest()
-	textPtr := uintptr(0xdeadbeef)
-	textLen := uint32(0x12345678)
-	if got := dwTextSourceGetTextAtPosition(0, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
-		t.Fatalf("GetTextAtPosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, textPtr, textLen, dwHRFail)
+	*ptrOut, *lenOut = 0xdeadbeef, 0x12345678
+	if got := dwTextSourceGetTextAtPosition(0, 0, ptrSlot, lenSlot); got != dwHRFail || *ptrOut != 0 || *lenOut != 0 {
+		t.Fatalf("GetTextAtPosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, *ptrOut, *lenOut, dwHRFail)
 	}
 
-	resetDWriteFFITrippedForTest()
-	textPtr = 0xdeadbeef
-	textLen = 0x12345678
-	if got := dwTextSourceGetTextBeforePosition(0, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
-		t.Fatalf("GetTextBeforePosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, textPtr, textLen, dwHRFail)
+	*ptrOut, *lenOut = 0xdeadbeef, 0x12345678
+	if got := dwTextSourceGetTextBeforePosition(0, 0, ptrSlot, lenSlot); got != dwHRFail || *ptrOut != 0 || *lenOut != 0 {
+		t.Fatalf("GetTextBeforePosition panic: got=0x%x ptr=0x%x len=%d, want 0x%x/0/0", got, *ptrOut, *lenOut, dwHRFail)
 	}
 
-	resetDWriteFFITrippedForTest()
 	if got := dwTextSourceGetParagraphReadingDirection(0); got != uintptr(dwReadingDirectionLeftToRight) {
 		t.Fatalf("GetParagraphReadingDirection panic: got=%d, want %d", got, dwReadingDirectionLeftToRight)
 	}
 
-	resetDWriteFFITrippedForTest()
-	localeLen := uint32(0x12345678)
-	localePtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceGetLocaleName(0, 0, uintptr(unsafe.Pointer(&localeLen)), uintptr(unsafe.Pointer(&localePtr))); got != dwHRFail || localeLen != 0 || localePtr != 0 {
-		t.Fatalf("GetLocaleName panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, localeLen, localePtr, dwHRFail)
+	*lenOut, *ptrOut = 0x12345678, 0xdeadbeef
+	if got := dwTextSourceGetLocaleName(0, 0, lenSlot, ptrSlot); got != dwHRFail || *lenOut != 0 || *ptrOut != 0 {
+		t.Fatalf("GetLocaleName panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, *lenOut, *ptrOut, dwHRFail)
 	}
 
-	resetDWriteFFITrippedForTest()
-	subLen := uint32(0x12345678)
-	subPtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceGetNumberSubstitution(0, 0, uintptr(unsafe.Pointer(&subLen)), uintptr(unsafe.Pointer(&subPtr))); got != dwHRFail || subLen != 0 || subPtr != 0 {
-		t.Fatalf("GetNumberSubstitution panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, subLen, subPtr, dwHRFail)
+	*lenOut, *ptrOut = 0x12345678, 0xdeadbeef
+	if got := dwTextSourceGetNumberSubstitution(0, 0, lenSlot, ptrSlot); got != dwHRFail || *lenOut != 0 || *ptrOut != 0 {
+		t.Fatalf("GetNumberSubstitution panic: got=0x%x len=%d ptr=0x%x, want 0x%x/0/0", got, *lenOut, *ptrOut, dwHRFail)
 	}
 
 	if len(caught) != 8 {
-		t.Fatalf("guard caught %d panics, want 8 (%v)", len(caught), caught)
+		t.Fatalf("handler caught %d panics, want 8 (%v)", len(caught), caught)
 	}
 	for i := range 8 {
 		if caught[i] != i+100 {
 			t.Fatalf("caught[%d] = %v, want %d", i, caught[i], i+100)
 		}
-	}
-}
-
-// TestDWriteTextSourceAddRefPanicShortCircuitsReleaseNoUAF verifies G-P0-2:
-// once AddRef panics and latches the FFI trip, subsequent Release and all other
-// COM callbacks short-circuit without decrementing refs or calling dwFreeNative,
-// and mapCharacters short-circuits without invoking COM.
-func TestDWriteTextSourceAddRefPanicShortCircuitsReleaseNoUAF(t *testing.T) {
-	origHook := dwTestCallbackHook
-	var caught []any
-	SetFFIPanicGuard(func(v any) { caught = append(caught, v) })
-	resetDWriteFFITrippedForTest()
-
-	baseSources := dwActiveTextSources.Load()
-	textU16 := utf16.Encode([]rune{'A'})
-	locU16, err := windows.UTF16FromString("en-US")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src, err := newDWTextSourceNative(textU16, locU16, dwReadingDirectionLeftToRight)
-	if err != nil || src == 0 {
-		t.Fatalf("newDWTextSourceNative: %v", err)
-	}
-	// Single deterministic cleanup: restore hook FIRST before resetting tripped and
-	// releasing native src, avoiding LIFO t.Cleanup inversion (G-R3 P0-2).
-	t.Cleanup(func() {
-		dwTestCallbackHook = origHook
-		resetDWriteFFITrippedForTest()
-		comRelease(src)
-		SetFFIPanicGuard(nil)
-		SetFFITrippedCheck(nil)
-		resetDWriteFFITrippedForTest()
-	})
-
-	// Panic inside AddRef: latches tripped without incrementing refs.
-	dwTestCallbackHook = func(slot int) {
-		if slot == 1 {
-			panic("dwrite-addref-boom")
-		}
-		t.Errorf("unexpected COM callback slot %d invoked after AddRef panic", slot)
-	}
-	if got := dwTextSourceAddRef(src); got != 1 {
-		t.Fatalf("AddRef panic ret = %d, want 1", got)
-	}
-	if !dwriteFFITripped() || len(caught) != 1 || caught[0] != "dwrite-addref-boom" {
-		t.Fatalf("AddRef trip state mismatch: tripped=%v caught=%v", dwriteFFITripped(), caught)
-	}
-
-	// Release MUST short-circuit: return 1, keep refs == 1, do NOT dwFreeNative (no UAF).
-	if got := dwTextSourceRelease(src); got != 1 {
-		t.Fatalf("post-trip Release ret = %d, want 1", got)
-	}
-	obj := (*dwTextSourceNative)(nativePtr(src))
-	if refs := obj.refs.Load(); refs != 1 {
-		t.Fatalf("post-trip Release modified refs = %d, want 1", refs)
-	}
-	if got := dwActiveTextSources.Load(); got != baseSources+1 {
-		t.Fatalf("post-trip Release freed text source: active=%d, want %d", got, baseSources+1)
-	}
-
-	// comReleaseSafe MUST short-circuit without calling Release or decrementing refs.
-	comReleaseSafe(src)
-	if refs := obj.refs.Load(); refs != 1 || dwActiveTextSources.Load() != baseSources+1 {
-		t.Fatalf("comReleaseSafe mutated refs/active after trip: refs=%d active=%d", obj.refs.Load(), dwActiveTextSources.Load())
-	}
-
-	// All remaining COM callbacks (slots 0, 3, 4, 5, 6, 7) short-circuit cleanly with zeroed out-pointers.
-	outPtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceQueryInterface(src, 0, uintptr(unsafe.Pointer(&outPtr))); got != dwHRFail || outPtr != 0 {
-		t.Fatalf("post-trip QueryInterface = (0x%x, 0x%x), want (0x%x, 0)", got, outPtr, dwHRFail)
-	}
-	textPtr := uintptr(0xdeadbeef)
-	textLen := uint32(0x12345678)
-	if got := dwTextSourceGetTextAtPosition(src, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
-		t.Fatalf("post-trip GetTextAtPosition = (0x%x, 0x%x, %d), want (0x%x, 0, 0)", got, textPtr, textLen, dwHRFail)
-	}
-	textPtr, textLen = 0xdeadbeef, 0x12345678
-	if got := dwTextSourceGetTextBeforePosition(src, 0, uintptr(unsafe.Pointer(&textPtr)), uintptr(unsafe.Pointer(&textLen))); got != dwHRFail || textPtr != 0 || textLen != 0 {
-		t.Fatalf("post-trip GetTextBeforePosition = (0x%x, 0x%x, %d), want (0x%x, 0, 0)", got, textPtr, textLen, dwHRFail)
-	}
-	if got := dwTextSourceGetParagraphReadingDirection(src); got != uintptr(dwReadingDirectionLeftToRight) {
-		t.Fatalf("post-trip GetParagraphReadingDirection = %d, want %d", got, dwReadingDirectionLeftToRight)
-	}
-	locLen := uint32(0x12345678)
-	locPtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceGetLocaleName(src, 0, uintptr(unsafe.Pointer(&locLen)), uintptr(unsafe.Pointer(&locPtr))); got != dwHRFail || locLen != 0 || locPtr != 0 {
-		t.Fatalf("post-trip GetLocaleName = (0x%x, %d, 0x%x), want (0x%x, 0, 0)", got, locLen, locPtr, dwHRFail)
-	}
-	subLen := uint32(0x12345678)
-	subPtr := uintptr(0xdeadbeef)
-	if got := dwTextSourceGetNumberSubstitution(src, 0, uintptr(unsafe.Pointer(&subLen)), uintptr(unsafe.Pointer(&subPtr))); got != dwHRFail || subLen != 0 || subPtr != 0 {
-		t.Fatalf("post-trip GetNumberSubstitution = (0x%x, %d, 0x%x), want (0x%x, 0, 0)", got, subLen, subPtr, dwHRFail)
-	}
-
-	// dwFallbackRef.release, newDWFontFallback, dwriteFontFacePath, and mapCharacters all short-circuit post-trip.
-	baseFallbacks := dwActiveFontFallbacks.Load()
-	var fb dwFontFallback
-	fb.ref = &dwFallbackRef{}
-	fb.ref.ptr.Store(0x1234) // bogus COM pointer: must never be dereferenced once tripped.
-	if _, ok := fb.mapCharacters(dwFallbackQuery{utf16: textU16, locale: "en-US"}); ok {
-		t.Fatal("mapCharacters succeeded despite tripped FFI guard")
-	}
-	fb.ref.release()
-	if fb.ref.ptr.Load() != 0x1234 || dwActiveFontFallbacks.Load() != baseFallbacks {
-		t.Fatalf("dwFallbackRef.release mutated ptr/count after trip: ptr=0x%x fallbacks=%d",
-			fb.ref.ptr.Load(), dwActiveFontFallbacks.Load())
-	}
-	if got := newDWFontFallback(); got != nil {
-		t.Fatalf("newDWFontFallback returned %v after trip, want nil", got)
-	}
-	if got := dwriteFontFacePath(0x1234); got != "" {
-		t.Fatalf("dwriteFontFacePath returned %q after trip, want empty", got)
 	}
 }

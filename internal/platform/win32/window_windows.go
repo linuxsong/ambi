@@ -277,27 +277,13 @@ func (w *window) finishOpening() {
 	}
 }
 
-func wndProcFallback(hwnd, m, wParam, lParam uintptr) uintptr {
-	if uint32(m) == wmClose || uint32(m) == wmQueryEndSession {
-		return 0
-	}
-	return defWindowProc(hwnd, m, wParam, lParam)
-}
-
 // wndProc is the window procedure of every Ambi window.
-func wndProc(hwnd, m, wParam, lParam uintptr) (ret uintptr) {
+func wndProc(hwnd, m, wParam, lParam uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = wndProcFallback(hwnd, m, wParam, lParam)
+			platform.FatalFFIPanic(r)
 		}
 	}()
-	if platform.ActiveFFITripped() {
-		if p := active.Load(); p != nil && p.ffi.state.Load() == 1 {
-			p.handleFatalAbortOnUI()
-		}
-		return wndProcFallback(hwnd, m, wParam, lParam)
-	}
 	p := active.Load()
 	if p == nil {
 		return defWindowProc(hwnd, m, wParam, lParam)
@@ -518,9 +504,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		w.p.enterUI()
 		w.h.Closed()
 		w.p.leaveUI()
-		if !w.p.ffiTripped() {
-			w.p.drainUIADisconnectQueueForDestroy()
-		}
+		w.p.drainUIADisconnectQueueForDestroy()
 		// retire already removed hwnd from p.windows, so the trailing WM_NCDESTROY
 		// falls through to DefWindowProcW and needs completeNCDestroy here.
 		w.completeNCDestroy(hwnd)
@@ -1639,7 +1623,7 @@ func (w *window) retire() {
 // Handler.Closed runs (releasing any GPU surface), and only then the
 // window is destroyed (once any DeferredDestroy holds are released).
 func (w *window) Close() {
-	if w.closed || w.p.ffiTripped() {
+	if w.closed {
 		return
 	}
 	if w.p.menuWindow == w {
@@ -1647,14 +1631,8 @@ func (w *window) Close() {
 	}
 	parent := w.parent
 	w.retire()
-	if w.p.ffiTripped() {
-		return
-	}
 	w.restoreOwnerFocusBeforeHide(parent)
 	call(procShowWindow, w.hwnd, swHide)
-	if w.p.ffiTripped() {
-		return
-	}
 	w.p.enterUI()
 	w.h.Closed()
 	w.p.leaveUI()
@@ -1735,7 +1713,7 @@ func (w *window) finishDestroy() bool {
 	hwnd := w.hwnd
 	w.destroying = true
 	p.drainUIADisconnectQueueForDestroy()
-	if p.ffiTripped() || w.destroyed || w.hwnd != hwnd {
+	if w.destroyed || w.hwnd != hwnd {
 		w.destroying = false
 		return false
 	}

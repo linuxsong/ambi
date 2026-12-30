@@ -926,30 +926,6 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 	p.uia.scheduleRetry = nil
 	p.postAX = nil
 
-	// 8. shutdownUIA skips UiaDisconnectAllProviders when ffiTripped() is true.
-	if qBase, err := newUIANodeCOM(uiaNodeChildMask, &uiaBridgeNode{bridge: b, rec: b.tree.root}); err != nil {
-		t.Fatal(err)
-	} else {
-		qOwn := (*uiaNodeCOM)(addrPointer(qBase))
-		uiaNodePool.clearWithGen(int(qOwn.slot), qOwn.gen)
-		p.uia.disconnectQueue.enqueue(qBase, uiaNodeAddRefBase)
-		uiaNodeReleaseBase(qBase)
-		g := platform.NewFFIGuard(nil)
-		platform.BeginActiveFFIGuard(g)
-		p.ffi.guard = g
-		platform.CatchActiveFFIPanic("test-fatal")
-		p.shutdownUIA()
-		if p.uia.disconnectQueue.len() != 1 {
-			t.Fatalf("shutdownUIA drained queue despite ffiTripped: len=%d", p.uia.disconnectQueue.len())
-		}
-		p.ffi.guard = nil
-		platform.EndActiveFFIGuard(g)
-		g.DisarmWatchdog()
-		platform.ResetProcessFFIFatalForTest()
-		// Clean up the synthetic cleared entry before stop() asserts empty queues.
-		p.uia.disconnectQueue.drainAfterDisconnectAll(uiaNodeReleaseBase)
-	}
-
 	stop()
 	uiaDrainPools(t)
 }

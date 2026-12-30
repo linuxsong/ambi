@@ -99,8 +99,6 @@ type app struct {
 	// suppressWorkspacePrompts disables NSWorkspace user prompts/activation in tests.
 	suppressWorkspacePrompts bool
 	renderAbandoned          atomic.Bool
-	abortModalWakes          atomic.Uint32
-	ffi                      *platform.FFIGuard
 
 	appPresentationState
 }
@@ -228,33 +226,13 @@ func (a *app) Run(ready func()) error {
 	}
 	a.shuttingDown = false
 	a.invalidateDisplayCache()
-	a.abortModalWakes.Store(0)
 	a.prepareOutboundForRun()
 	a.running = true
-	g := platform.NewFFIGuard(a.abortFromFFI)
-	a.ffi = g
-	platform.BeginActiveFFIGuard(g)
 	normalExit := false
 	defer func() {
 		a.running = false
-		if g.Tripped() {
-			a.minimalTeardownOnFatal()
-			g.RethrowIfFatal()
-			return
-		}
 		if !normalExit {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
 			a.minimalTeardownOnFatal()
-			if g.Tripped() {
-				g.RethrowIfFatal()
-			}
-			return
-		}
-		platform.EndActiveFFIGuard(g)
-		g.DisarmWatchdog()
-		if g.Tripped() {
-			g.RethrowIfFatal()
 		}
 	}()
 	if a.launched {
@@ -271,65 +249,28 @@ func (a *app) Run(ready func()) error {
 		name := nsString("NSWorkspaceActiveSpaceDidChangeNotification")
 		send(center, "addObserver:selector:name:object:", a.delegate, sel("activeSpaceDidChange:"), name, objc.ID(0))
 		send(a.nsApp, "run")
-		if !g.Tripped() {
-			send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
-		}
+		send(center, "removeObserver:name:object:", a.delegate, name, objc.ID(0))
 	})
-	if g.Tripped() {
-		return nil
-	}
 	a.running = false
-	var tripped bool
 	withPool(func() {
 		if hook := a.shutdownHook; hook != nil {
 			a.shutdownHook = nil
 			hook()
-			if g.Tripped() {
-				tripped = true
-				return
-			}
 		}
 		a.shutdown()
-		if g.Tripped() {
-			tripped = true
-		}
 	})
-	if tripped {
-		return nil
-	}
 	a.flushClipboard()
-	if g.Tripped() {
-		return nil
-	}
 	a.finishPresentationFeedback()
-	if g.Tripped() {
-		return nil
-	}
 	a.stopRunLoopTrace()
-	if g.Tripped() {
-		return nil
-	}
-	a.stopRunWatches(g)
-	if g.Tripped() {
-		return nil
-	}
+	a.stopRunWatches()
 	normalExit = true
+	platform.WaitIfFFIFatal()
 	return nil
 }
 
-func (a *app) ffiTripped() bool {
-	return a != nil && a.ffi != nil && a.ffi.Tripped()
-}
-
-func (a *app) stopRunWatches(g *platform.FFIGuard) {
+func (a *app) stopRunWatches() {
 	a.WatchScrollbarPreference(nil)
-	if g.Tripped() {
-		return
-	}
 	a.WatchSystemPreferences(nil)
-	if g.Tripped() {
-		return
-	}
 	a.WatchDisplays(nil)
 }
 
@@ -424,20 +365,14 @@ func (a *app) scheduleRelease(ids ...objc.ID) {
 }
 
 func (a *app) reclaimPendingDestroys() {
-	if a == nil || a.ffiTripped() || (a.running && a.callbackDepth > 0) {
+	if a == nil || (a.running && a.callbackDepth > 0) {
 		return
 	}
 	a.reclaimPending.Store(false)
 	for _, w := range slices.Clone(a.windows) {
-		if a.ffiTripped() {
-			return
-		}
 		if w != nil && w.destroyPending && !w.destroyed && w.destroyHolds.Load() == 0 {
 			w.finalize()
 		}
-	}
-	if a.ffiTripped() {
-		return
 	}
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
@@ -446,9 +381,6 @@ func (a *app) reclaimPendingDestroys() {
 			for _, id := range rels {
 				if id != 0 {
 					send(id, "release")
-					if a.ffiTripped() {
-						return
-					}
 				}
 			}
 		})
@@ -479,41 +411,21 @@ func (a *app) prepareOutboundForRun() {
 func (a *app) drainOutboundOnShutdown() {
 	a.enterCallback()
 	defer a.leaveCallback()
-	a.outbound.DrainOnShutdown(a.ffiTripped)
+	a.outbound.DrainOnShutdown(nil)
 }
 
 func (a *app) shutdown() {
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	a.shuttingDown = true
 	// Lock order: a.mu -> a.outbound.mu (leaf lock).
 	a.mu.Lock()
 	a.outbound.BeginShutdown()
 	a.mu.Unlock()
 	a.cancelAllFilePanels()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	a.cancelAllWebDataClears()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	a.cancelAllShareSessions()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	for _, t := range slices.Clone(a.trays) {
 		if t != nil {
 			t.Close()
-			if a.ffiTripped() {
-				a.minimalTeardownOnFatal()
-				return
-			}
 		}
 	}
 	for len(a.windows) > 0 {
@@ -524,10 +436,6 @@ func (a *app) shutdown() {
 			if w != nil && !w.closed {
 				progressed = true
 				w.Close()
-				if a.ffiTripped() {
-					a.minimalTeardownOnFatal()
-					return
-				}
 			}
 		}
 		if !progressed {
@@ -537,22 +445,10 @@ func (a *app) shutdown() {
 	for _, w := range slices.Clone(a.windows) {
 		if w != nil {
 			w.releaseSheetHold()
-			if a.ffiTripped() {
-				a.minimalTeardownOnFatal()
-				return
-			}
 		}
 	}
 	a.FlushPendingDestroys()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	a.drainOutboundOnShutdown()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	// Lock order: a.mu -> a.outbound.mu (leaf lock).
 	a.mu.Lock()
 	a.dead.Store(true)
@@ -562,16 +458,8 @@ func (a *app) shutdown() {
 	a.mu.Unlock()
 	clear(q)
 	a.drainPendingFilePanelCancels()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	a.share.completionsPosted = false
 	a.drainShareCompletions()
-	if a.ffiTripped() {
-		a.minimalTeardownOnFatal()
-		return
-	}
 	if len(a.pendingReleases) > 0 {
 		rels := a.pendingReleases
 		a.pendingReleases = nil
@@ -579,9 +467,6 @@ func (a *app) shutdown() {
 			for _, id := range rels {
 				if id != 0 {
 					send(id, "release")
-					if a.ffiTripped() {
-						return
-					}
 				}
 			}
 		})
@@ -677,7 +562,7 @@ func (a *app) drainPostedBatch(wake func()) {
 	budget := len(a.queue)
 	// Take the first item under the same lock as the snapshot. A concurrent
 	// Post after the last pop will signal the empty-to-nonempty transition.
-	for i := 0; i < budget && len(a.queue) != 0 && !a.dead.Load() && !a.ffiTripped(); i++ {
+	for i := 0; i < budget && len(a.queue) != 0 && !a.dead.Load(); i++ {
 		fn := a.queue[0]
 		a.queue[0] = nil
 		a.queue = a.queue[1:]
@@ -693,7 +578,7 @@ func (a *app) drainPostedBatch(wake func()) {
 		fn()
 		a.mu.Lock()
 	}
-	pending := len(a.queue) != 0 && !a.dead.Load() && !a.ffiTripped()
+	pending := len(a.queue) != 0 && !a.dead.Load()
 	a.mu.Unlock()
 	if pending {
 		wake()
@@ -701,44 +586,6 @@ func (a *app) drainPostedBatch(wake func()) {
 }
 
 var testRunLoopApp atomic.Pointer[app]
-
-const maxAbortModalWakes = 4
-
-func (a *app) abortFromFFI() {
-	if a == nil {
-		return
-	}
-	a.outbound.Abort()
-	if !isMainThread() || a.nsApp == 0 {
-		a.wake()
-		return
-	}
-	a.unwindOnMainForFatal()
-}
-
-func (a *app) unwindOnMainForFatal() {
-	if a == nil || a.nsApp == 0 || !isMainThread() {
-		return
-	}
-	withPool(func() {
-		if menu := send(a.nsApp, "mainMenu"); menu != 0 {
-			send(menu, "cancelTrackingWithoutAnimation")
-		}
-		for _, t := range a.trays {
-			if t != nil && t.menu != 0 {
-				send(t.menu, "cancelTrackingWithoutAnimation")
-			}
-		}
-		if send(a.nsApp, "modalWindow") != 0 && a.abortModalWakes.Add(1) <= maxAbortModalWakes {
-			send(a.nsApp, "stopModal")
-			send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
-			a.wake()
-			return
-		}
-		send(a.nsApp, "stop:", objc.ID(0))
-		send(a.nsApp, "postEvent:atStart:", applicationDefinedEvent(), true)
-	})
-}
 
 func (a *app) minimalTeardownOnFatal() {
 	a.outbound.Abort()
@@ -755,18 +602,12 @@ func (a *app) minimalTeardownOnFatal() {
 var runLoopPerformCallback = purego.NewCallback(func(info uintptr) {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	a := testRunLoopApp.Load()
 	if a == nil {
 		a = theApp
-	}
-	if platform.ActiveFFITripped() {
-		if a != nil {
-			a.unwindOnMainForFatal()
-		}
-		return
 	}
 	if a != nil {
 		a.drainPosted()
@@ -776,12 +617,9 @@ var runLoopPerformCallback = purego.NewCallback(func(info uintptr) {
 var reclaimRunLoopPerformCallback = purego.NewCallback(func(info uintptr) {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 	}()
-	if platform.ActiveFFITripped() {
-		return
-	}
 	if a := testRunLoopApp.Load(); a != nil {
 		a.drainReclaimSafepoint()
 		return
@@ -922,9 +760,6 @@ func (a *app) drainPendingFilePanelCancels() {
 	a.enterCallback()
 	defer a.leaveCallback()
 	for len(a.pendingFilePanelCancels) > 0 {
-		if a.ffiTripped() {
-			return
-		}
 		slot := a.pendingFilePanelCancels[0]
 		a.pendingFilePanelCancels[0] = nil
 		a.pendingFilePanelCancels = a.pendingFilePanelCancels[1:]
@@ -967,9 +802,6 @@ func (a *app) cancelAllFilePanels() {
 	a.enterCallback()
 	defer a.leaveCallback()
 	for _, slot := range maps.Clone(a.filePanels) {
-		if a.ffiTripped() {
-			return
-		}
 		if slot != nil && slot.cancel != nil {
 			slot.cancel(false)
 		}
@@ -1045,16 +877,10 @@ func (a *app) beginNativeFilePanel(
 				}
 				withPool(func() {
 					send(panel, "cancel:", objc.ID(0))
-					if a.ffiTripped() {
-						return
-					}
 					if sheetParentID != 0 && slot.state.Load() == panelStateCanceling && send(panel, "sheetParent") == sheetParentID {
 						send(sheetParentID, "endSheet:", panel)
 					}
 				})
-			}
-			if a.ffiTripped() {
-				return
 			}
 			if (!a.running || a.shuttingDown) && slot.state.CompareAndSwap(panelStateCanceling, panelStateDone) {
 				if a.filePanels != nil && a.filePanels[ownerID] == slot {

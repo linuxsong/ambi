@@ -522,7 +522,7 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 			// 3. Reentrant abort during PreparePresent() skips Configure/Render and pairs CompletePresent(false).
 			nextPres = &fakePresFrame{id: 41}
 			onPreparePresent = func() {
-				a.host.Load().stopPhase = hostTerminateDeferred
+				a.host.Load().setStopPhase(hostTerminateDeferred)
 			}
 			order = nil
 			fw.h.Frame(platform.FrameInfo{})
@@ -533,7 +533,7 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 				t.Fatalf("PreparePresent abort advanced ids: nextSubID=%d presented=%d", w.host.nextSubID, w.host.presentedFrames)
 			}
 			onPreparePresent = nil
-			a.host.Load().stopPhase = hostRunning
+			a.host.Load().setStopPhase(hostRunning)
 
 			// 4. PreparePresent() != nil -> strict PreparePresent -> Configure -> SetNextPresentation -> SetNextFrame -> Render -> CompletePresent(true).
 			nextPres = &fakePresFrame{id: 42}
@@ -743,116 +743,9 @@ func TestRealWindowWaylandPresentOrderAndX11Abandon(t *testing.T) {
 		}
 	})
 
-	// P1-4: If App.OnError trips FFI guard during StageDeviceLost, handleFatalGPUError skips ShowFatalMessage and Quit.
-	t.Run("OnErrorFFITripSkipsShowFatalMessage", func(t *testing.T) {
-		plat := newFakeRealPlatform()
-		gpuBE := &fakeGPUBackend{}
-		var fw *fakeRealWindow
-		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
-			return fw, nil
-		}
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		app.OnError(func(error) {
-			g.Catch("ffi-during-onerror")
-		})
-		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-			_, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
-			if err != nil {
-				return err
-			}
-			gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
-				return webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-with-onerror-trip"))
-			}
-			fw.h.Frame(platform.FrameInfo{})
-			return nil
-		})
-		if err != nil {
-			t.Fatalf("runWithPlatform: %v", err)
-		}
-		if plat.fatalCnt != 0 || plat.quitCalls.Load() != 0 {
-			t.Fatalf("OnError FFI trip still showed fatal box or quit: fatal=%d quit=%d", plat.fatalCnt, plat.quitCalls.Load())
-		}
-	})
-
-	// P1-2: FFI trip inside Render skips CompletePresent, handleRenderError, ShowFatalMessage, Quit, and presentedFrames++.
-	t.Run("RenderFFITripSkipsCompletePresentAndErrorRouting", func(t *testing.T) {
-		for _, tc := range []struct {
-			name      string
-			wayland   bool
-			renderErr error
-		}{
-			{"WaylandRenderTripStageDeviceLost", true, webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("trip-lost"))},
-			{"GenericRenderTripNilErr", false, nil},
-			{"GenericRenderTripPlainErr", false, errors.New("trip-plain")},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var order []string
-				plat := newFakeRealPlatform()
-				gpuBE := &fakeGPUBackend{order: &order}
-				var fw *fakeRealWindow
-				plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-					fw = &fakeRealWindow{
-						plat:   plat,
-						opts:   opts,
-						h:      h,
-						width:  opts.Width,
-						height: opts.Height,
-						scale:  1,
-						order:  &order,
-					}
-					if tc.wayland {
-						fw.preparePresentFn = func() platform.PresentationFrame { return &fakePresFrame{id: 99} }
-						return fakeRealWindowExtended{fw}, nil
-					}
-					return fw, nil
-				}
-
-				defer platform.ResetProcessFFIFatalForTest()
-				g := platform.NewFFIGuard(nil)
-				defer g.DisarmWatchdog()
-				platform.BeginActiveFFIGuard(g)
-				defer platform.EndActiveFFIGuard(g)
-
-				var reported []error
-				app := NewApp()
-				app.OnError(func(err error) { reported = append(reported, err) })
-				err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-					w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
-					if err != nil {
-						return err
-					}
-					gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
-						g.Catch("ffi-render-trip")
-						return tc.renderErr
-					}
-					fw.h.Frame(platform.FrameInfo{})
-					if w.host.presentedFrames != 0 || len(reported) != 0 || plat.fatalCnt != 0 || plat.quitCalls.Load() != 0 {
-						t.Fatalf("%s leaked post-trip effects: presented=%d errs=%v fatal=%d quit=%d",
-							tc.name, w.host.presentedFrames, reported, plat.fatalCnt, plat.quitCalls.Load())
-					}
-					for _, ev := range order {
-						if ev == "CompletePresent(true)" || ev == "CompletePresent(false)" {
-							t.Fatalf("%s called CompletePresent after FFI trip: order=%v", tc.name, order)
-						}
-					}
-					return nil
-				})
-				if err != nil {
-					t.Fatalf("runWithPlatform: %v", err)
-				}
-			})
-		}
-	})
 }
 
-// Anchor #11: OnCloseRequest veto vs allow, Window.Close() bypass, single OnClosed, FFI tripped skips callbacks.
+// Anchor #11: OnCloseRequest veto vs allow, Window.Close() bypass, single OnClosed.
 func TestRealWindowCloseNegotiationDE3(t *testing.T) {
 	plat := newFakeRealPlatform()
 	gpuBE := &fakeGPUBackend{}
@@ -923,212 +816,6 @@ func TestRealWindowCloseNegotiationDE3(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
-
-	// Sub-case: when FFI guard is tripped, Handler.Closed skips OnClosed and OnActiveChange.
-	t.Run("FFITrippedSkipsCallbacks", func(t *testing.T) {
-		func() {
-			plat2 := newFakeRealPlatform()
-			gpuBE2 := &fakeGPUBackend{}
-			var fw *fakeRealWindow
-			plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw = &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
-				return fw, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			var activeCnt, closedCnt int
-			app2 := NewApp()
-			err := app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
-				_, err := a.OpenWindow(WindowOptions{
-					Width:          200,
-					Height:         100,
-					OnActiveChange: func(*Cx, bool) { activeCnt++ },
-					OnClosed:       func() { closedCnt++ },
-				}, Div())
-				if err != nil {
-					return err
-				}
-				fw.h.FocusChanged(true)
-				if activeCnt != 1 {
-					t.Fatalf("activeCnt = %d, want 1", activeCnt)
-				}
-				g.Catch("ffi-tripped-skip-callbacks")
-				fw.h.Closed()
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform: %v", err)
-			}
-			if activeCnt != 1 || closedCnt != 0 {
-				t.Fatalf("FFI tripped invoked callbacks: active=%d closed=%d", activeCnt, closedCnt)
-			}
-		}()
-
-		// P1-2: FFI trip during normal close Surface.Close still releases DeferredDestroy hold
-		// while skipping destroyCore, OnClosed, and zero-window GPU release.
-		t.Run("NormalCloseSurfaceCloseFFITrip", func(t *testing.T) {
-			var order []string
-			plat3 := newFakeRealPlatform()
-			gpuBE3 := &fakeGPUBackend{order: &order}
-			var fw3 *fakeRealWindow
-			plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw3 = &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order}
-				return fakeRealWindowExtended{fw3}, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g3 := platform.NewFFIGuard(nil)
-			defer g3.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g3)
-			defer platform.EndActiveFFIGuard(g3)
-
-			var closedCnt3 int
-			var win3 *Window
-			app3 := NewApp()
-			err := app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE3, nil }, func(a *App) error {
-				var werr error
-				win3, werr = a.OpenWindow(WindowOptions{
-					Width:    200,
-					Height:   100,
-					OnClosed: func() { closedCnt3++ },
-				}, Div())
-				if werr != nil {
-					return werr
-				}
-				gpuBE3.surfaces[0].onClose = func() {
-					g3.Catch("ffi-normal-close-surf-close")
-				}
-				win3.Close()
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform: %v", err)
-			}
-			if fw3.holdReleasedCnt != 1 || win3.closed || closedCnt3 != 0 || gpuBE3.closeCnt != 0 || win3.host.state != realWinClosed {
-				t.Fatalf("normal-close surf FFI trip mismatch: holdRel=%d winClosed=%v onClosed=%d gpuClose=%d state=%v",
-					fw3.holdReleasedCnt, win3.closed, closedCnt3, gpuBE3.closeCnt, win3.host.state)
-			}
-		})
-
-		// P1-2: FFI trip during setActive(false) inside handleClosed skips Surface.Close/destroyCore/OnClosed.
-		t.Run("NormalCloseSetActiveFFITrip", func(t *testing.T) {
-			plat4 := newFakeRealPlatform()
-			gpuBE4 := &fakeGPUBackend{}
-			var fw4 *fakeRealWindow
-			plat4.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw4 = &fakeRealWindow{plat: plat4, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
-				return fw4, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g4 := platform.NewFFIGuard(nil)
-			defer g4.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g4)
-			defer platform.EndActiveFFIGuard(g4)
-
-			var closedCnt4 int
-			var win4 *Window
-			app4 := NewApp()
-			err := app4.runWithPlatform(plat4, func() (gpuBackend, error) { return gpuBE4, nil }, func(a *App) error {
-				var werr error
-				win4, werr = a.OpenWindow(WindowOptions{
-					Width:  200,
-					Height: 100,
-					OnActiveChange: func(_ *Cx, active bool) {
-						if !active {
-							g4.Catch("ffi-normal-close-set-active")
-						}
-					},
-					OnClosed: func() { closedCnt4++ },
-				}, Div())
-				if werr != nil {
-					return werr
-				}
-				fw4.h.FocusChanged(true)
-				win4.Close()
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform: %v", err)
-			}
-			if gpuBE4.surfaces[0].closeCnt != 0 || win4.closed || closedCnt4 != 0 || gpuBE4.closeCnt != 0 || win4.host.state != realWinClosed {
-				t.Fatalf("setActive FFI trip mismatch: surfClose=%d winClosed=%v onClosed=%d gpuClose=%d state=%v",
-					gpuBE4.surfaces[0].closeCnt, win4.closed, closedCnt4, gpuBE4.closeCnt, win4.host.state)
-			}
-		})
-
-		// P1-3: FFI trip during zero-window GPU.Close skips raster.Close() and plat.Quit().
-		t.Run("LastWindowGPUCloseFFITripSkipsRasterAndQuit", func(t *testing.T) {
-			plat5 := newFakeRealPlatform()
-			gpuBE5 := &fakeGPUBackend{}
-			defer platform.ResetProcessFFIFatalForTest()
-			g5 := platform.NewFFIGuard(nil)
-			defer g5.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g5)
-			defer platform.EndActiveFFIGuard(g5)
-
-			var rasterKept bool
-			app5 := NewApp()
-			err := app5.runWithPlatform(plat5, func() (gpuBackend, error) { return gpuBE5, nil }, func(a *App) error {
-				w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
-				if err != nil {
-					return err
-				}
-				gpuBE5.onClose = func() {
-					g5.Catch("ffi-during-gpu-close")
-				}
-				w.Close()
-				rasterKept = a.host.Load().raster != nil
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform: %v", err)
-			}
-			if !rasterKept || plat5.quitCalls.Load() != 0 {
-				t.Fatalf("GPU.Close FFI trip did not skip raster.Close/Quit: rasterKept=%v quit=%d", rasterKept, plat5.quitCalls.Load())
-			}
-		})
-
-		// P1-4: Once FFI guard is tripped, Window.Activate/Hide/Close make zero native window calls.
-		t.Run("ActiveFFITrippedSkipsWindowNativeCalls", func(t *testing.T) {
-			plat6 := newFakeRealPlatform()
-			gpuBE6 := &fakeGPUBackend{}
-			var fw6 *fakeRealWindow
-			plat6.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-				fw6 = &fakeRealWindow{plat: plat6, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
-				return fw6, nil
-			}
-			defer platform.ResetProcessFFIFatalForTest()
-			g6 := platform.NewFFIGuard(nil)
-			defer g6.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g6)
-			defer platform.EndActiveFFIGuard(g6)
-
-			var w6 *Window
-			app6 := NewApp()
-			err := app6.runWithPlatform(plat6, func() (gpuBackend, error) { return gpuBE6, nil }, func(a *App) error {
-				var werr error
-				w6, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 100}, Div())
-				if werr != nil {
-					return werr
-				}
-				g6.Catch("ffi-before-window-calls")
-				w6.Activate()
-				w6.Hide()
-				w6.Close()
-				return nil
-			})
-			if err != nil {
-				t.Fatalf("runWithPlatform: %v", err)
-			}
-			if fw6.activateCnt != 0 || fw6.hideCnt != 0 || fw6.closeCnt != 0 || w6.host.state != realWinClosed {
-				t.Fatalf("FFI tripped window calls leaked to native plat: act=%d hide=%d close=%d state=%v",
-					fw6.activateCnt, fw6.hideCnt, fw6.closeCnt, w6.host.state)
-			}
-		})
-	})
 
 	// P2-2: Window.Close() invoked inside PointerCancel (during setActive(false), after w.active=false
 	// but before notifyOnActiveChange(false)) still emits paired OnActiveChange(false) before OnClosed.
@@ -1413,9 +1100,9 @@ func TestR1ConfigureResizedReconfigAndSyncAbortNoFatal(t *testing.T) {
 					}
 
 					fwA.h.Frame(platform.FrameInfo{})
-					if plat.fatalCnt != 0 || a.host.Load().fatalShown {
+					if plat.fatalCnt != 0 || a.host.Load().fatalShown.Load() {
 						t.Fatalf("stage %s triggered handleFatalGPUError: fatalMsgs=%d fatalShown=%v",
-							stage, plat.fatalCnt, a.host.Load().fatalShown)
+							stage, plat.fatalCnt, a.host.Load().fatalShown.Load())
 					}
 					if stage != "render-terminate" {
 						if !wA.Closed() || wB.Closed() {

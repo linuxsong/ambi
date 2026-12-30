@@ -68,12 +68,9 @@ var (
 func preeditCallbacks() {
 	preeditOnce.Do(func() {
 		preeditStart.callback = purego.NewCallback(func(ic, _, _ uintptr) uintptr {
-			if platform.ActiveFFITripped() {
-				return 0
-			}
 			defer func() {
 				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
+					platform.FatalFFIPanic(r)
 				}
 			}()
 			imTrace("cb start")
@@ -83,12 +80,9 @@ func preeditCallbacks() {
 			return ^uintptr(0) // -1: no length limit
 		})
 		preeditDone.callback = purego.NewCallback(func(ic, _, _ uintptr) {
-			if platform.ActiveFFITripped() {
-				return
-			}
 			defer func() {
 				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
+					platform.FatalFFIPanic(r)
 				}
 			}()
 			imTrace("cb done")
@@ -97,12 +91,9 @@ func preeditCallbacks() {
 			}
 		})
 		preeditDraw.callback = purego.NewCallback(func(ic, _ uintptr, data *ximPreeditDraw) {
-			if platform.ActiveFFITripped() {
-				return
-			}
 			defer func() {
 				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
+					platform.FatalFFIPanic(r)
 				}
 			}()
 			if w := icWindow(ic); w != nil && data != nil {
@@ -110,12 +101,9 @@ func preeditCallbacks() {
 			}
 		})
 		preeditCaret.callback = purego.NewCallback(func(ic, _ uintptr, data *ximPreeditCaret) {
-			if platform.ActiveFFITripped() {
-				return
-			}
 			defer func() {
 				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
+					platform.FatalFFIPanic(r)
 				}
 			}()
 			if w := icWindow(ic); w != nil && data != nil {

@@ -307,7 +307,7 @@ func (a *App) failValidationAsync(s *appSystemOps, spec failValidationSpec) {
 		win = spec.win
 	}
 	a.postWithLease(s, win, func() {
-		if !a.canAcceptWindow() || !a.admitUserCallback() {
+		if !a.canAcceptWindow() {
 			return
 		}
 		var cbCx *Cx
@@ -476,7 +476,7 @@ func (op *sysAsyncOp) settleOnUI(deliver bool, err error) {
 	if op.onSettledUI != nil {
 		op.onSettledUI()
 	}
-	if !deliver || !op.app.canAcceptWindow() || !op.app.admitUserCallback() {
+	if !deliver || !op.app.canAcceptWindow() {
 		return
 	}
 	var cbCx *Cx
@@ -612,14 +612,7 @@ func (a *App) cancelSystemOpsByWindow(w *Window, appClosing bool) {
 
 func (a *App) abortSystemServicesOnClose() any {
 	a.actBindGen.Add(1)
-	var merged any
-	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-		if ap, ok := plat.(platform.ActivationPlatform); ok {
-			merged = mergePanic(merged, callRecover(func() {
-				ap.SetActivationHandler(nil)
-			}))
-		}
-	}
+	merged := a.detachNativeActivationOnClose()
 	s := a.sysOps.Load()
 	if s == nil {
 		return merged

@@ -580,6 +580,10 @@ func (wh *realWindowHost) canDispatchEvent() bool {
 }
 
 func (wh *realWindowHost) onNeedsFrame() {
+	if wh == nil || wh.win == nil || wh.win.app == nil {
+		return
+	}
+	wh.win.app.checkUIThread("realWindowHost.onNeedsFrame")
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
 	}
@@ -627,7 +631,7 @@ func (wh *realWindowHost) endTx(completed bool) {
 	if wh.txDepth > 0 {
 		return
 	}
-	if !wh.isOpen() || wh.appHost.isStopping() {
+	if !completed || !wh.isOpen() || wh.appHost.isStopping() {
 		wh.needsDeferredWake = false
 		wh.flushZeroWindowSettleAtSafepoint(completed)
 		return
@@ -735,6 +739,7 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost) {
 	if !w.drainAppWork() || wh.shouldAbortFrame() {
 		return
 	}
+	wh.needsDeferredWake = false
 
 	paintsBefore := p.counters.Paints
 	p.runFrame()
@@ -772,7 +777,7 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 	if wh.appHost != nil {
 		wh.appHost.hostCallbackDepth--
 	}
-	if wh.shouldAbortFrame() {
+	if !completed || wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
 		wh.flushZeroWindowSettleAtSafepoint(completed)
 		return

@@ -754,7 +754,7 @@ func (op *clipboardReadOp) finishUI(tok *inboundOwnership[DataPackage], err erro
 	if op.ctx != nil && op.ctx.Err() != nil {
 		err = ErrCanceled
 	}
-	if !op.app.canAcceptWindow() || !op.app.admitUserCallback() || (op.win != nil && op.win.isAsyncUnavailable()) || (op.slot != nil && op.slot.dead.Load()) {
+	if !op.app.canAcceptWindow() || (op.win != nil && op.win.isAsyncUnavailable()) || (op.slot != nil && op.slot.dead.Load()) {
 		tok.releaseQueuedWith(closeDataPackageIgnoredErr)
 		return
 	}
@@ -834,19 +834,9 @@ func (c *appClipboardState) ensureMem(a *App) *memClipboard {
 }
 
 func (c *appClipboardState) closeAll(a *App) {
-	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-		if c.watcherAttached {
-			if w, ok := plat.(platform.ClipboardWatcher); ok {
-				w.WatchClipboard(nil)
-			}
-		}
-		if ffiOutboundAllowed() {
-			if ac, ok := plat.(platform.AsyncClipboard); ok {
-				ac.SetClipboardWriteHandler(nil)
-			}
-		}
+	if a != nil {
+		a.detachNativeClipboardOnClose()
 	}
-	c.watcherAttached = false
 	for ci := range c.activeImages {
 		ci.Cancel()
 	}
@@ -867,41 +857,28 @@ func (c *appClipboardState) closeAll(a *App) {
 }
 
 func (a *App) isAsyncClipboardBackend() bool {
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
+	if a == nil {
 		return false
-	case outboundHeadless:
-		return a.clipboard.mem != nil && a.clipboard.mem.asyncMode
-	default:
-		_, ok := plat.(platform.AsyncClipboard)
-		return ok
 	}
+	if a.plat == nil {
+		return a.clipboard.mem != nil && a.clipboard.mem.asyncMode
+	}
+	_, ok := a.plat.(platform.AsyncClipboard)
+	return ok
 }
 
 func (a *App) onPlatformClipboardChanged() {
-	if !a.admitUserCallback() || !a.canAcceptWindow() {
+	if a == nil || !a.canAcceptWindow() {
 		return
 	}
-	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-		if cb, ok := plat.(platform.Clipboard); ok {
-			owns := cb.OwnsClipboard()
-			if !ffiOutboundAllowed() {
-				return
-			}
-			if !owns {
-				a.clipboard.clearLast()
-			}
-		}
-	}
-	if !a.admitUserCallback() {
-		return
+	if cb, ok := a.plat.(platform.Clipboard); ok && !cb.OwnsClipboard() {
+		a.clipboard.clearLast()
 	}
 	a.notifyClipboardChange()
 }
 
 func (a *App) onAsyncClipboardWriteResult(res platform.ClipboardWriteResult) {
-	if !a.admitUserCallback() || !a.canAcceptWindow() {
+	if a == nil || !a.canAcceptWindow() {
 		return
 	}
 	if res.Err != nil {
@@ -921,19 +898,16 @@ func (a *App) hasActiveChangeSub(id uint64) bool {
 }
 
 func (a *App) notifyClipboardChange() {
-	if !a.admitUserCallback() || !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
+	if a == nil || !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
 		return
 	}
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
 	formats := a.queryClipboardFormatsRaw()
-	if !a.admitUserCallback() {
-		return
-	}
 	snapshot := slices.Clone(a.clipboard.changeSubs)
 	a.runHostCallbackScope(func() {
 		for _, sub := range snapshot {
-			if !a.admitUserCallback() || !a.canAcceptWindow() {
+			if !a.canAcceptWindow() {
 				return
 			}
 			if !a.hasActiveChangeSub(sub.id) {
@@ -945,23 +919,14 @@ func (a *App) notifyClipboardChange() {
 }
 
 func (a *App) queryClipboardFormatsRaw() DataFormat {
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
-		return 0
-	case outboundHeadless:
+	if a.plat == nil {
 		if a.clipboard.mem == nil {
 			return 0
 		}
 		return a.clipboard.mem.confirmed.formats()
-	case outboundNative:
 	}
-	if cb, ok := plat.(platform.Clipboard); ok {
-		formats := DataFormat(cb.ClipboardFormats())
-		if !ffiOutboundAllowed() {
-			return 0
-		}
-		return formats
+	if cb, ok := a.plat.(platform.Clipboard); ok {
+		return DataFormat(cb.ClipboardFormats())
 	}
 	// Plain-text fallback platforms cannot probe formats without reading content.
 	return 0
@@ -971,19 +936,12 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if !a.canAcceptWindow() {
 		return ErrUnavailable
 	}
-	plat, permit := a.acquirePlatformOutbound()
-	if permit == outboundAborted {
-		return ErrUnavailable
-	}
 	prep, err := prepareDataPackage(pkg)
-	if !ffiOutboundAllowed() {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
 	// 1. Headless mode: sole authority is memClipboard (0 writes to last).
-	if permit == outboundHeadless {
+	if a.plat == nil {
 		fileEntries, err := extractMemFileEntries(prep.files)
 		if err != nil {
 			return err
@@ -999,35 +957,25 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 		return nil
 	}
 	// 2. Native rich clipboard backend.
-	if cb, ok := plat.(platform.Clipboard); ok {
-		_, isAsync := plat.(platform.AsyncClipboard)
-		return a.writeNativeRichClipboard(cb, isAsync, prep)
+	if cb, ok := a.plat.(platform.Clipboard); ok {
+		return a.writeNativeRichClipboard(cb, prep)
 	}
 	// 3. Plain-text fallback platform: reject non-text formats, never write last.
 	if prep.formats != DataFormatText {
 		return ErrUnsupported
 	}
-	plat.WriteClipboard(prep.text)
-	if !ffiOutboundAllowed() {
-		return nil
-	}
+	a.plat.WriteClipboard(prep.text)
 	a.notifyClipboardChange()
 	return nil
 }
 
-func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep preparedDataPackage) error {
+func (a *App) writeNativeRichClipboard(cb platform.Clipboard, prep preparedDataPackage) error {
 	// Plain-text fast path is strictly forbidden when Sensitive == true.
 	if prep.formats == DataFormatText && !prep.sensitive {
 		if err := cb.WriteClipboardText(prep.text); err != nil {
-			if !ffiOutboundAllowed() {
-				return nil
-			}
 			return err
 		}
-		if !ffiOutboundAllowed() {
-			return nil
-		}
-		if !isAsync {
+		if !a.isAsyncClipboardBackend() {
 			a.clipboard.last = clipboardSnapshot{text: prep.text, hasText: true}
 			a.clipboard.hasLast = true
 			a.clipboard.lastPendingImg = nil
@@ -1036,9 +984,6 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep
 		return nil
 	}
 	paths, fileEntries, err := extractPlatformFilePaths(prep.files)
-	if !ffiOutboundAllowed() {
-		return nil
-	}
 	if err != nil {
 		return err
 	}
@@ -1057,16 +1002,10 @@ func (a *App) writeNativeRichClipboard(cb platform.Clipboard, isAsync bool, prep
 		Sensitive: prep.sensitive,
 	}
 	if err := cb.WriteClipboardData(cd); err != nil {
-		if !ffiOutboundAllowed() {
-			return nil
-		}
 		a.cancelClipboardImageOnUI(ci)
 		return err
 	}
-	if !ffiOutboundAllowed() {
-		return nil
-	}
-	if !isAsync {
+	if !a.isAsyncClipboardBackend() {
 		a.clipboard.last = snapshotFromPrepared(prep, fileEntries)
 		a.clipboard.hasLast = true
 		a.clipboard.lastPendingImg = ci
@@ -1083,11 +1022,7 @@ func (a *App) clearClipboardInternal() error {
 	if !a.canAcceptWindow() {
 		return ErrUnavailable
 	}
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
-		return ErrUnavailable
-	case outboundHeadless:
+	if a.plat == nil {
 		settledSync, err := a.clipboard.ensureMem(a).clear()
 		if err != nil {
 			return err
@@ -1096,37 +1031,23 @@ func (a *App) clearClipboardInternal() error {
 			a.notifyClipboardChange()
 		}
 		return nil
-	case outboundNative:
 	}
-	if cb, ok := plat.(platform.Clipboard); ok {
-		_, isAsync := plat.(platform.AsyncClipboard)
+	if cb, ok := a.plat.(platform.Clipboard); ok {
 		if err := cb.ClearClipboard(); err != nil {
-			if !ffiOutboundAllowed() {
-				return nil
-			}
 			return err
 		}
-		if !ffiOutboundAllowed() {
-			return nil
-		}
-		if !isAsync {
+		if !a.isAsyncClipboardBackend() {
 			a.clipboard.clearLast()
 			a.notifyClipboardChange()
 		}
 		return nil
 	}
-	plat.WriteClipboard("")
-	if !ffiOutboundAllowed() {
-		return nil
-	}
+	a.plat.WriteClipboard("")
 	a.notifyClipboardChange()
 	return nil
 }
 
 func (a *App) startClipboardRead(op *clipboardReadOp) {
-	if !ffiOutboundAllowed() {
-		return
-	}
 	a.clipboard.nextReadID++
 	op.id = a.clipboard.nextReadID
 	if op.win != nil {
@@ -1161,44 +1082,22 @@ func (a *App) startClipboardRead(op *clipboardReadOp) {
 		return
 	}
 
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
-		op.abortLifecycle()
-		return
-	case outboundHeadless:
-		// 1. Headless mode: sole authority is memClipboard (0 reads from last).
+	// 1. Headless mode: sole authority is memClipboard (0 reads from last).
+	if a.plat == nil {
 		pkg := a.clipboard.ensureMem(a).confirmed.toDataPackage(op.want)
 		tok := newInboundOwnership(pkg)
 		defer tok.releaseWith(closeDataPackageIgnoredErr)
 		op.postResult(tok, nil)
 		return
-	case outboundNative:
 	}
 
 	// 2. Native rich clipboard backend.
-	if cb, ok := plat.(platform.Clipboard); ok {
-		_, isAsync := plat.(platform.AsyncClipboard)
-		if !isAsync {
-			if !ffiOutboundAllowed() {
-				op.abortLifecycle()
-				return
-			}
-			owned := cb.OwnsClipboard()
-			if !ffiOutboundAllowed() {
-				op.abortLifecycle()
-				return
-			}
-			if owned && a.clipboard.canServeLastFastPath(op.want) {
-				pkg := a.clipboard.last.toDataPackage(op.want)
-				tok := newInboundOwnership(pkg)
-				defer tok.releaseWith(closeDataPackageIgnoredErr)
-				op.postResult(tok, nil)
-				return
-			}
-		}
-		if !ffiOutboundAllowed() {
-			op.abortLifecycle()
+	if cb, ok := a.plat.(platform.Clipboard); ok {
+		if !a.isAsyncClipboardBackend() && cb.OwnsClipboard() && a.clipboard.canServeLastFastPath(op.want) {
+			pkg := a.clipboard.last.toDataPackage(op.want)
+			tok := newInboundOwnership(pkg)
+			defer tok.releaseWith(closeDataPackageIgnoredErr)
+			op.postResult(tok, nil)
 			return
 		}
 		cb.ReadClipboardData(platform.ClipboardFormat(op.want), op.onPlatformReadResult)
@@ -1210,11 +1109,7 @@ func (a *App) startClipboardRead(op *clipboardReadOp) {
 		op.postError(ErrUnsupported)
 		return
 	}
-	text, ok := plat.ReadClipboard()
-	if !ffiOutboundAllowed() {
-		op.abortLifecycle()
-		return
-	}
+	text, ok := a.plat.ReadClipboard()
 	if len(text) > platform.MaxDataPackageBytes {
 		op.postError(ErrDataTooLarge)
 		return
@@ -1308,20 +1203,11 @@ func (a *App) OwnsClipboard() bool {
 	if a.isVerifyReadOnly() || !a.canAcceptWindow() {
 		return false
 	}
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
-		return false
-	case outboundHeadless:
+	if a.plat == nil {
 		return a.clipboard.mem != nil && a.clipboard.mem.owned
-	case outboundNative:
 	}
-	if cb, ok := plat.(platform.Clipboard); ok {
-		owned := cb.OwnsClipboard()
-		if !ffiOutboundAllowed() {
-			return false
-		}
-		return owned
+	if cb, ok := a.plat.(platform.Clipboard); ok {
+		return cb.OwnsClipboard()
 	}
 	return false
 }
@@ -1350,22 +1236,16 @@ func (a *App) ReadClipboard(ctx context.Context, want DataFormat, done func(Data
 }
 
 func (a *App) ensureClipboardWatcherAttached() {
-	if a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
+	if a.plat == nil || a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
 		return
 	}
-	plat, permit := a.acquirePlatformOutbound()
-	if permit != outboundNative {
-		return
-	}
+	plat := a.plat
 	w, ok := plat.(platform.ClipboardWatcher)
 	if !ok {
 		return
 	}
 	a.clipboard.watcherAttached = true
 	w.WatchClipboard(a.onPlatformClipboardChanged)
-	if !ffiOutboundAllowed() {
-		return
-	}
 	if a.plat != plat {
 		w.WatchClipboard(nil)
 		return
@@ -1405,10 +1285,8 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 			}
 			if len(a.clipboard.changeSubs) == 0 && a.clipboard.watcherAttached {
 				a.clipboard.watcherAttached = false
-				if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-					if w, ok := plat.(platform.ClipboardWatcher); ok {
-						w.WatchClipboard(nil)
-					}
+				if w, ok := a.plat.(platform.ClipboardWatcher); ok {
+					w.WatchClipboard(nil)
 				}
 			}
 		})

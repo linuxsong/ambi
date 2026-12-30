@@ -2048,8 +2048,10 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		fw.h.Frame(platform.FrameInfo{})
 		req = fw.requestFrameCnt
 
-		// Multiple mutations inside txDepth > 0 coalesce to at most 1 native RequestFrame,
-		// and a nested handleFrame inside an outer beginTx merges needMore into outer endTx.
+		// Multiple mutations inside txDepth > 0 suppress intermediate RequestFrame calls;
+		// when a nested handleFrame consumes all pending dirty state, runFrameBody clears
+		// the stale needsDeferredWake so neither nested finishFrameTx nor outer endTx
+		// emits a redundant RequestFrame.
 		w.host.beginTx()
 		rootSig.Set(3)
 		childSig.Set(12)
@@ -2057,18 +2059,14 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		if fw.requestFrameCnt != req {
 			t.Fatalf("txDepth > 0 did not suppress intermediate RequestFrame: %d != %d", fw.requestFrameCnt, req)
 		}
-		// Nested Frame inside outer txDepth > 0 must NOT flush RequestFrame until outer endTx,
-		// and merges needMore into wh.needsDeferredWake for the outer endTx to flush once.
 		fw.h.Frame(platform.FrameInfo{})
 		if fw.requestFrameCnt != req {
 			t.Fatalf("nested finishFrameTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
 		}
 		w.host.endTx(true)
-		if fw.requestFrameCnt != req+1 {
-			t.Fatalf("outer endTx did not flush merged deferred wake once: got %d, want %d", fw.requestFrameCnt, req+1)
+		if fw.requestFrameCnt != req {
+			t.Fatalf("outer endTx emitted redundant RequestFrame after nested Frame consumed mutations: got %d, want %d", fw.requestFrameCnt, req)
 		}
-		fw.h.Frame(platform.FrameInfo{})
-		req = fw.requestFrameCnt
 
 		// Nested beginTx/endTx keeps suppressing RequestFrame until outermost endTx.
 		w.host.beginTx()
@@ -2163,12 +2161,12 @@ func TestRealHostSinglePlatformAuthorityAndRebindRace(t *testing.T) {
 
 		// Final rebind to p2: subsequent Quit and Post wakeups MUST hit p2 only, never p1.
 		a.attachPlatform(p2)
+		a.host.Load().drainUIPump()
 		p1QuitsBefore := p1.quitCalls.Load()
 		p2QuitsBefore := p2.quitCalls.Load()
 		p2.mu.Lock()
 		p2PostsBefore := p2.postCalls
 		p2.mu.Unlock()
-		a.host.Load().postWakeQueued.Store(false)
 
 		var wg sync.WaitGroup
 		for range 4 {

@@ -23,7 +23,9 @@ func ffiOutboundAllowed() bool {
 }
 
 // acquirePlatformOutbound resolves a's current native platform backend together
-// with a fail-closed three-state permit. Safe to call from any goroutine.
+// with a fail-closed three-state permit for canonical teardown and low-level
+// host controls (intentionally ignoring h.isStopping so normal Quit teardown
+// still detaches native watchers/handlers). Safe to call from any goroutine.
 func (a *App) acquirePlatformOutbound() (platform.Platform, outboundPermit) {
 	if a == nil || !ffiOutboundAllowed() {
 		return nil, outboundAborted
@@ -35,10 +37,45 @@ func (a *App) acquirePlatformOutbound() (platform.Platform, outboundPermit) {
 }
 
 // acquireWindowOutbound resolves w's native window handle together with a
-// fail-closed three-state permit.
+// fail-closed three-state permit for canonical teardown and low-level host
+// controls.
 func (w *Window) acquireWindowOutbound() (platform.Window, outboundPermit) {
 	if w == nil || !ffiOutboundAllowed() {
 		return nil, outboundAborted
+	}
+	if w.plat != nil {
+		return w.plat, outboundNative
+	}
+	return nil, outboundHeadless
+}
+
+// admitPlatformOutbound resolves a's backend for starting new outbound host
+// requests (Admission primitive). Unlike acquirePlatformOutbound, it also fails
+// closed when a realAppHost is attached and stopping, while still permitting
+// headless/mock attachPlatform(fake) apps with host == nil.
+func (a *App) admitPlatformOutbound() (platform.Platform, outboundPermit) {
+	if a == nil || !ffiOutboundAllowed() {
+		return nil, outboundAborted
+	}
+	if h := a.host.Load(); h != nil && h.isStopping() {
+		return nil, outboundAborted
+	}
+	if plat := a.currentPlatform(); plat != nil {
+		return plat, outboundNative
+	}
+	return nil, outboundHeadless
+}
+
+// admitWindowOutbound resolves w's window handle for starting new outbound host
+// requests (Admission primitive).
+func (w *Window) admitWindowOutbound() (platform.Window, outboundPermit) {
+	if w == nil || !ffiOutboundAllowed() {
+		return nil, outboundAborted
+	}
+	if w.app != nil {
+		if h := w.app.host.Load(); h != nil && h.isStopping() {
+			return nil, outboundAborted
+		}
 	}
 	if w.plat != nil {
 		return w.plat, outboundNative

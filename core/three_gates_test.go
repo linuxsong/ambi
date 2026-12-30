@@ -1020,294 +1020,16 @@ func TestR1DestroySurfaceNowSkippedByWithGPUOpVoidDoesNotReleaseHold(t *testing.
 	}
 }
 
-type r1ClipboardSpyPlatform struct {
-	*fakeRealPlatform
-	async             bool
-	onFormats         func() platform.ClipboardFormat
-	onOwns            func() bool
-	onWriteText       func(string) error
-	onWriteData       func(platform.ClipboardData) error
-	onClear           func() error
-	onReadData        func(platform.ClipboardFormat, func(platform.ClipboardData, error))
-	ownsCalls         int
-	readDataCalls     int
-	writeHandlerCalls int
-}
-
-func (p *r1ClipboardSpyPlatform) ClipboardFormats() platform.ClipboardFormat {
-	if p.onFormats != nil {
-		return p.onFormats()
-	}
-	return platform.ClipboardText
-}
-
-func (p *r1ClipboardSpyPlatform) WriteClipboardText(text string) error {
-	if p.onWriteText != nil {
-		return p.onWriteText(text)
-	}
-	return nil
-}
-
-func (p *r1ClipboardSpyPlatform) WriteClipboardData(d platform.ClipboardData) error {
-	if p.onWriteData != nil {
-		return p.onWriteData(d)
-	}
-	return nil
-}
-
-func (p *r1ClipboardSpyPlatform) ReadClipboardData(want platform.ClipboardFormat, done func(platform.ClipboardData, error)) {
-	p.readDataCalls++
-	if p.onReadData != nil {
-		p.onReadData(want, done)
-	}
-}
-
-func (p *r1ClipboardSpyPlatform) ClearClipboard() error {
-	if p.onClear != nil {
-		return p.onClear()
-	}
-	return nil
-}
-
-func (p *r1ClipboardSpyPlatform) OwnsClipboard() bool {
-	p.ownsCalls++
-	if p.onOwns != nil {
-		return p.onOwns()
-	}
-	return true
-}
-
-type r1AsyncClipboardSpyPlatform struct {
-	*r1ClipboardSpyPlatform
-}
-
-func (p *r1AsyncClipboardSpyPlatform) SetClipboardWriteHandler(func(platform.ClipboardWriteResult)) {
-	p.writeHandlerCalls++
-}
-
-// TestR1ClipboardAsyncAndNativeFFITripGuards verifies P1-4.
-func TestR1ClipboardAsyncAndNativeFFITripGuards(t *testing.T) {
-	t.Run("AsyncClipboardFFITripDoesNotWriteLastOrNotifyOrProbeOwns", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		base := &r1ClipboardSpyPlatform{fakeRealPlatform: newFakeRealPlatform(), async: true}
-		spy := &r1AsyncClipboardSpyPlatform{r1ClipboardSpyPlatform: base}
-		app := NewApp()
-		app.attachPlatform(spy)
-		var changeCalls int
-		app.OnClipboardChange(func(DataFormat) { changeCalls++ })
-
-		base.onWriteText = func(string) error {
-			g.Catch("ffi-during-async-write-text")
-			return nil
-		}
-		if err := app.WriteClipboard(TextPackage("secret")); err != nil {
-			t.Fatalf("WriteClipboard err = %v", err)
-		}
-		if app.clipboard.hasLast || changeCalls != 0 {
-			t.Fatalf("async WriteClipboardText FFI trip polluted last/notified: hasLast=%v changes=%d",
-				app.clipboard.hasLast, changeCalls)
-		}
-	})
-
-	t.Run("AsyncClipboardWriteDataFFITripAndReadSyncOwnsFFITrip", func(t *testing.T) {
-		// 1. WriteClipboardData on async backend tripping FFI must not write last.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			base := &r1ClipboardSpyPlatform{fakeRealPlatform: newFakeRealPlatform(), async: true}
-			spy := &r1AsyncClipboardSpyPlatform{r1ClipboardSpyPlatform: base}
-			app := NewApp()
-			app.attachPlatform(spy)
-			base.onWriteData = func(platform.ClipboardData) error {
-				g.Catch("ffi-during-async-write-data")
-				return nil
-			}
-			if err := app.WriteClipboard(DataPackage{Text: "sensitive", Sensitive: true}); err != nil {
-				t.Fatalf("WriteClipboardData err = %v", err)
-			}
-			if app.clipboard.hasLast {
-				t.Fatal("async WriteClipboardData FFI trip polluted clipboard.last")
-			}
-		}()
-
-		// 2. Sync ClipboardFormats / OwnsClipboard / startClipboardRead OwnsClipboard FFI trip.
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			spy := &r1ClipboardSpyPlatform{fakeRealPlatform: newFakeRealPlatform()}
-			app := NewApp()
-			app.attachPlatform(spy)
-			spy.onFormats = func() platform.ClipboardFormat {
-				g.Catch("ffi-during-formats")
-				return platform.ClipboardText
-			}
-			if got := app.ClipboardFormats(); got != 0 {
-				t.Fatalf("ClipboardFormats after mid-call FFI trip = %v, want 0", got)
-			}
-		}()
-
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			spy := &r1ClipboardSpyPlatform{fakeRealPlatform: newFakeRealPlatform()}
-			app := NewApp()
-			app.attachPlatform(spy)
-			spy.onOwns = func() bool {
-				g.Catch("ffi-during-owns")
-				return true
-			}
-			if app.OwnsClipboard() {
-				t.Fatal("OwnsClipboard after mid-call FFI trip = true, want false")
-			}
-		}()
-
-		func() {
-			defer platform.ResetProcessFFIFatalForTest()
-			g := platform.NewFFIGuard(nil)
-			defer g.DisarmWatchdog()
-			platform.BeginActiveFFIGuard(g)
-			defer platform.EndActiveFFIGuard(g)
-
-			spy := &r1ClipboardSpyPlatform{fakeRealPlatform: newFakeRealPlatform()}
-			app := NewApp()
-			app.attachPlatform(spy)
-			app.clipboard.hasLast = true
-			app.clipboard.last = clipboardSnapshot{text: "cached", hasText: true}
-			spy.onOwns = func() bool {
-				g.Catch("ffi-during-read-owns")
-				return true
-			}
-			var readDone int
-			app.ReadClipboard(context.Background(), DataFormatText, func(DataPackage, error) { readDone++ })
-			app.drainExternalPosts()
-			if spy.readDataCalls != 0 || readDone != 0 {
-				t.Fatalf("startClipboardRead leaked after OwnsClipboard trip: readData=%d done=%d",
-					spy.readDataCalls, readDone)
-			}
-		}()
-	})
-}
-
-type r1SpyFileHandle struct {
-	closeCalls int
-}
-
-func (*r1SpyFileHandle) Name() string                       { return "a.txt" }
-func (*r1SpyFileHandle) MIMEType() string                   { return "text/plain" }
-func (*r1SpyFileHandle) Size() int64                        { return 1 }
-func (*r1SpyFileHandle) Path() string                       { return "" }
-func (*r1SpyFileHandle) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
-func (*r1SpyFileHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
-func (h *r1SpyFileHandle) Close() error {
-	h.closeCalls++
-	return nil
-}
-
-// TestR1FileDialogFFIFatalBlocksModalInterruptAndCallbacks verifies P1-5.
-func TestR1FileDialogFFIFatalBlocksModalInterruptAndCallbacks(t *testing.T) {
-	defer platform.ResetProcessFFIFatalForTest()
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	app := NewApp()
-	var cancelCalls int
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		App:    app,
-		Width:  200,
-		Height: 120,
-		Root: Div().Style(NewStyle().Width(200).Height(120).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
-			if ev.Phase == PointerCancel {
-				cancelCalls++
-			}
-			return true
-		}),
-	})
-	defer func() {
-		platform.EndActiveFFIGuard(g)
-		g.DisarmWatchdog()
-		platform.ResetProcessFFIFatalForTest()
-		hc.Close()
-	}()
-	hc.Settle()
-	// Arm active pointer so interruptWindowsForModalFilePanel would fire PointerCancel if reached.
-	hc.SendPointer(corebridge.PointerInput{
-		Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse, Primary: true,
-		Button: corebridge.PointerButtonPrimary, PositionX: 10, PositionY: 10,
-	})
-
-	// Pre-register a panel so we can also exercise onFilePanelPlatformDoneOnUI and deliverFileDialogResult under fatal.
-	panelCtx, cancelPanel := context.WithCancel(context.Background())
-	var openDoneCalls int
-	entry := &activeFilePanel{
-		app:         app,
-		kind:        fileDialogOpen,
-		state:       filePanelOpen,
-		panelCtx:    panelCtx,
-		cancelPanel: cancelPanel,
-		callerCtx:   context.Background(),
-		appOpenDone: func([]FileHandle, error) { openDoneCalls++ },
-	}
-	app.filePanels = append(app.filePanels, entry)
-	spyFH := &r1SpyFileHandle{}
-	tr := newInboundOwnership([]FileHandle{spyFH})
-
-	g.Catch("ffi-file-dialog-r1")
-
-	// 1. startFileDialog must return immediately without interrupting windows or posting immediate results.
-	app.OpenFiles(context.Background(), OpenFileOptions{}, func([]FileHandle, error) {
-		openDoneCalls++
-	})
-	// 2. postFileDialogImmediateResult / deliverFileDialogResult / onFilePanelPlatformDoneOnUI must emit 0 callbacks and 0 handle closes.
-	app.postFileDialogImmediateResult(entry, ErrCanceled)
-	app.deliverFileDialogResult(entry, nil, ErrCanceled)
-	app.onFilePanelPlatformDoneOnUI(entry, tr, ErrCanceled)
-	app.drainExternalPosts()
-
-	if cancelCalls != 0 || openDoneCalls != 0 || spyFH.closeCalls != 0 {
-		t.Fatalf("file dialog leaked under FFI fatal: cancel=%d done=%d fhClose=%d, want 0/0/0",
-			cancelCalls, openDoneCalls, spyFH.closeCalls)
-	}
-}
-
-// TestR1OnErrorBlocksClosingAndStopsAfterFirstFFITrip verifies P1-6.
-func TestR1OnErrorBlocksClosingAndStopsAfterFirstFFITrip(t *testing.T) {
-	t.Run("AppClosingBlocksErrorDispatch", func(t *testing.T) {
-		app := NewApp()
-		defer app.closeApp()
-		var got int
-		app.OnError(func(error) { got++ })
-		app.postMu.Lock()
-		app.enterAppClosingLocked()
-		app.postMu.Unlock()
-		if app.isErrorDispatchContextIdle() {
-			t.Fatal("isErrorDispatchContextIdle returned true during appClosing")
-		}
-		app.dispatchError(errors.New("during-closing"))
-		if got != 0 {
-			t.Fatalf("OnError ran %d times during appClosing, want 0", got)
-		}
-	})
-
-	t.Run("StopsAfterFirstCallbackFFITripAndBlocksSyncDispatch", func(t *testing.T) {
+// TestR1FileDialogDualGateAdmission verifies the App-level dual-gate admission
+// primitive for file panels:
+//  1. Pre-check rejects before filePanels registration, AfterFunc binding, or modal
+//     window interruption when FFI fatal or a stopping realAppHost is active.
+//  2. Second fail-closed gate before launching the native backend explicitly unwinds
+//     registration and AfterFunc if fatal/stopping occurs during modal interruption.
+//  3. attachPlatform(fake) + newHeadlessCore (host == nil) continues to route to
+//     native dialogs with optional headless parent handle (Parent == nil).
+func TestR1FileDialogDualGateAdmission(t *testing.T) {
+	t.Run("PreCheckZeroRegisterZeroInterruptOnFFIFatal", func(t *testing.T) {
 		defer platform.ResetProcessFFIFatalForTest()
 		g := platform.NewFFIGuard(nil)
 		defer g.DisarmWatchdog()
@@ -1315,19 +1037,154 @@ func TestR1OnErrorBlocksClosingAndStopsAfterFirstFFITrip(t *testing.T) {
 		defer platform.EndActiveFFIGuard(g)
 
 		app := NewApp()
-		var calls int
-		app.OnError(func(error) {
-			calls++
-			g.Catch("ffi-during-first-onerror")
+		var cancelCalls int
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:   app,
+			Width: 200, Height: 120,
+			Root: Div().Style(NewStyle().Width(200).Height(120).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel {
+					cancelCalls++
+				}
+				return true
+			}),
 		})
-		app.pendingOnErrors = []error{errors.New("e1"), errors.New("e2")}
-		app.flushPendingOnErrors()
-		// Subsequent direct dispatchError must also return silently without invoking OnError.
-		app.dispatchError(errors.New("e3"))
-		if calls != 1 {
-			t.Fatalf("OnError calls = %d, want 1", calls)
+		defer func() {
+			platform.EndActiveFFIGuard(g)
+			g.DisarmWatchdog()
+			platform.ResetProcessFFIFatalForTest()
+			hc.Close()
+		}()
+		hc.Settle()
+		hc.SendPointer(corebridge.PointerInput{
+			Phase: corebridge.PointerPhaseDown, Type: corebridge.PointerTypeMouse, Primary: true,
+			Button: corebridge.PointerButtonPrimary, PositionX: 10, PositionY: 10,
+		})
+
+		g.Catch("ffi-file-dialog-precheck")
+
+		var openDoneCalls int
+		app.OpenFiles(context.Background(), OpenFileOptions{}, func([]FileHandle, error) {
+			openDoneCalls++
+		})
+		if cancelCalls != 0 || openDoneCalls != 0 || len(app.filePanels) != 0 {
+			t.Fatalf("file dialog pre-check leaked under FFI fatal: cancel=%d done=%d panels=%d",
+				cancelCalls, openDoneCalls, len(app.filePanels))
 		}
 	})
+
+	t.Run("SecondGateRollsBackRegistrationAndAfterFuncOnStoppingDuringModalInterrupt", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		var openFilesCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+		dialogPlat := &fileDialogSpyPlatform{
+			fakeRealPlatform: plat,
+			onOpenFiles: func(context.Context, platform.OpenOptions, func([]string, error)) {
+				openFilesCalls++
+			},
+		}
+
+		app := NewApp()
+		var interruptTriggered bool
+		err := app.runWithPlatform(dialogPlat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div().Style(NewStyle().Width(200).Height(120).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerCancel {
+					interruptTriggered = true
+					a.host.Load().requestDeferredTerminate()
+				}
+				return true
+			}))
+			if werr != nil {
+				return werr
+			}
+			fw.h.FocusChanged(true)
+			fw.h.Frame(platform.FrameInfo{})
+			fw.h.Pointer(platform.PointerEvent{
+				Phase: platform.PointerDown, Type: platform.PointerMouse, Primary: true,
+				Button: platform.PointerButtonPrimary, X: 10, Y: 10,
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			a.OpenFiles(ctx, OpenFileOptions{Parent: w}, func([]FileHandle, error) {})
+			if !interruptTriggered {
+				t.Fatal("expected modal interrupt PointerCancel to run")
+			}
+			if openFilesCalls != 0 || len(a.filePanels) != 0 {
+				t.Fatalf("second file dialog gate leaked: openFilesCalls=%d panels=%d, want 0/0",
+					openFilesCalls, len(a.filePanels))
+			}
+			// Canceling callerCtx after rollback must not panic or resurrect panel state.
+			cancel()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("MockHeadlessNativeOptionalParentRoutesToNative", func(t *testing.T) {
+		app := NewApp()
+		var gotOpen int
+		var gotParent platform.Window
+		spy := &fileDialogSpyPlatform{
+			fakeRealPlatform: newFakeRealPlatform(),
+			onOpenFiles: func(_ context.Context, opts platform.OpenOptions, done func([]string, error)) {
+				gotOpen++
+				gotParent = opts.Parent
+				done(nil, platform.ErrCanceled)
+			},
+		}
+		app.attachPlatform(spy)
+		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Width: 160, Height: 100, Root: Div()})
+		defer func() {
+			hc.Close()
+			app.closeApp()
+		}()
+		var doneErr error
+		app.OpenFiles(context.Background(), OpenFileOptions{Parent: hc.win}, func(_ []FileHandle, err error) {
+			doneErr = err
+		})
+		app.drainExternalPosts()
+		if gotOpen != 1 || gotParent != nil || !errors.Is(doneErr, ErrCanceled) {
+			t.Fatalf("mock headless native dialog mismatch: open=%d parent=%v err=%v", gotOpen, gotParent, doneErr)
+		}
+	})
+}
+
+type fileDialogSpyPlatform struct {
+	*fakeRealPlatform
+	onOpenFiles func(context.Context, platform.OpenOptions, func([]string, error))
+}
+
+func (p *fileDialogSpyPlatform) OpenFiles(ctx context.Context, opts platform.OpenOptions, done func([]string, error)) {
+	if p.onOpenFiles != nil {
+		p.onOpenFiles(ctx, opts, done)
+		return
+	}
+	p.fakeRealPlatform.OpenFiles(ctx, opts, done)
+}
+
+// TestR1OnErrorBlocksClosing verifies appClosing suppresses OnError dispatch.
+func TestR1OnErrorBlocksClosing(t *testing.T) {
+	app := NewApp()
+	defer app.closeApp()
+	var got int
+	app.OnError(func(error) { got++ })
+	app.postMu.Lock()
+	app.enterAppClosingLocked()
+	app.postMu.Unlock()
+	if app.isErrorDispatchContextIdle() {
+		t.Fatal("isErrorDispatchContextIdle returned true during appClosing")
+	}
+	app.dispatchError(errors.New("during-closing"))
+	if got != 0 {
+		t.Fatalf("OnError ran %d times during appClosing, want 0", got)
+	}
 }
 
 type r1SpyReaction struct {
@@ -1389,7 +1246,7 @@ func TestR1BatchPostEffectDropAndHooksStopMidBatchOnFFITrip(t *testing.T) {
 	})
 
 	t.Run("DrainAppWorkDropCallbacksAndAgentHooksStopMidBatch", func(t *testing.T) {
-		// 1. drainAppWork skips drainPost when external post trips FFI.
+		// 1. drainAppWork stops draining postQueue (context.go gate) when external post trips FFI.
 		func() {
 			defer platform.ResetProcessFFIFatalForTest()
 			g := platform.NewFFIGuard(nil)
@@ -1402,8 +1259,9 @@ func TestR1BatchPostEffectDropAndHooksStopMidBatchOnFFITrip(t *testing.T) {
 			postRan := false
 			app.postQueue = []func(){func() { postRan = true }}
 			app.postExternal(func() { g.Catch("ffi-drain-app-work") })
-			if ok := w.drainAppWork(); ok || postRan {
-				t.Fatalf("drainAppWork continued after ext post FFI trip: ok=%v postRan=%v", ok, postRan)
+			_ = w.drainAppWork()
+			if postRan {
+				t.Fatalf("drainAppWork ran postQueue after ext post FFI trip: postRan=%v", postRan)
 			}
 		}()
 
@@ -1884,320 +1742,44 @@ func (h *r2TrippingFileHandle) RetainShareStream() (platform.ShareStreamFile, er
 	return platform.ShareStreamFile{}, nil
 }
 
-// TestR2PostWithOwnershipQueuePathSkipsFileCloseOnValidateFFITrip verifies R2 P1-6.
-func TestR2PostWithOwnershipQueuePathSkipsFileCloseOnValidateFFITrip(t *testing.T) {
-	t.Run("RealQueuePathValidateTripSkipsOuterDeferClose", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
+// TestR2ShareRetainFFITripGuard verifies the App-level RetainShareStream
+// admission primitive halts share submission and avoids spawning a background lease.
+func TestR2ShareRetainFFITripGuard(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
 
-		app := NewApp()
-		panelCtx, cancelPanel := context.WithCancel(context.Background())
-		var openDone int
-		entry := &activeFilePanel{
-			app:         app,
-			kind:        fileDialogOpen,
-			state:       filePanelOpen,
-			panelCtx:    panelCtx,
-			cancelPanel: cancelPanel,
-			callerCtx:   context.Background(),
-			appOpenDone: func([]FileHandle, error) { openDone++ },
+	spy := newFFIGateSpyPlatform()
+	gpuBE := &fakeGPUBackend{}
+	app := NewApp()
+	var shareDone int
+	err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+		if werr != nil {
+			return werr
 		}
-		app.filePanels = append(app.filePanels, entry)
-
 		fh := &r2TrippingFileHandle{
-			onPath: func() string {
-				g.Catch("ffi-during-validate-inbound-stream-path")
-				return ""
+			onRetain: func() (platform.ShareStreamFile, error) {
+				g.Catch("ffi-during-retain-share-stream")
+				return platform.ShareStreamFile{}, errors.New("retain-err-after-trip")
 			},
 		}
-		// Route through the real postWithOwnership queue pipeline.
-		app.onFileDialogStreamCallback(entry, []FileHandle{fh}, nil)
-		app.drainExternalPosts()
-
-		if fh.closed != 0 || openDone != 0 {
-			t.Fatalf("postWithOwnership queue path leaked Close/callback after validate FFI trip: closed=%d done=%d",
-				fh.closed, openDone)
-		}
-	})
-
-	t.Run("PostWithOwnershipDropFnSkipsCloseAndExtraUnderFFIFatal", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		g.Catch("ffi-before-post-with-ownership")
-		var closeCnt, extraCnt int
-		tok := newInboundOwnership(123)
-		posted := postWithOwnership(app, nil, tok, func(int) { closeCnt++ }, func(*inboundOwnership[int]) {}, func() { extraCnt++ })
-		if posted || closeCnt != 0 || extraCnt != 0 {
-			t.Fatalf("postWithOwnership dropFn ran under FFI fatal: posted=%v close=%d extra=%d",
-				posted, closeCnt, extraCnt)
-		}
-	})
-}
-
-// TestR2ClipboardPrepareAndShareRetainFFITripGuards verifies R2 P1-7 and P1-8.
-func TestR2ClipboardPrepareAndShareRetainFFITripGuards(t *testing.T) {
-	t.Run("ClipboardPrepareDataPackageFFITripSkipsNativeWrite", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		var writeDataCalls int
-		spy := &r1ClipboardSpyPlatform{
-			fakeRealPlatform: newFakeRealPlatform(),
-			onWriteData: func(platform.ClipboardData) error {
-				writeDataCalls++
-				return nil
-			},
-		}
-		app := NewApp()
-		app.attachPlatform(spy)
-
-		fh := &r2TrippingFileHandle{
-			onPath: func() string {
-				g.Catch("ffi-during-clipboard-prepare-path")
-				return "/tmp/x.txt"
-			},
-		}
-		if err := app.WriteClipboard(DataPackage{Files: []FileHandle{fh}}); err != nil {
-			t.Fatalf("WriteClipboard err = %v, want nil on FFI abort", err)
-		}
-		if writeDataCalls != 0 {
-			t.Fatalf("WriteClipboardData called %d times after prepareDataPackage FFI trip", writeDataCalls)
-		}
-	})
-
-	t.Run("OnPlatformClipboardChangedOwnsTripPreservesLastAndSkipsNotify", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		spy := &r1ClipboardSpyPlatform{
-			fakeRealPlatform: newFakeRealPlatform(),
-			onOwns: func() bool {
-				g.Catch("ffi-during-on-platform-changed-owns")
-				return false
-			},
-		}
-		app := NewApp()
-		app.attachPlatform(spy)
-		app.clipboard.hasLast = true
-		app.clipboard.last = clipboardSnapshot{text: "keep", hasText: true}
-		var notifyCalls int
-		app.OnClipboardChange(func(DataFormat) { notifyCalls++ })
-
-		app.onPlatformClipboardChanged()
-		if !app.clipboard.hasLast || notifyCalls != 0 {
-			t.Fatalf("onPlatformClipboardChanged mutated last/notified after OwnsClipboard trip: hasLast=%v notify=%d",
-				app.clipboard.hasLast, notifyCalls)
-		}
-	})
-
-	t.Run("ShareRetainStreamFFITripSkipsShareAndBGGoroutineAndShellFileAborts", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		spy := newFFIGateSpyPlatform()
-		gpuBE := &fakeGPUBackend{}
-		app := NewApp()
-		var shareDone, shellDone int
-		err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-			w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
-			if werr != nil {
-				return werr
-			}
-			fh := &r2TrippingFileHandle{
-				onRetain: func() (platform.ShareStreamFile, error) {
-					g.Catch("ffi-during-retain-share-stream")
-					return platform.ShareStreamFile{}, errors.New("retain-err-after-trip")
-				},
-			}
-			w.Share(context.Background(), DataPackage{Files: []FileHandle{fh}}, Rect{}, func(error) {
-				shareDone++
-			})
-			// Now already tripped: dispatchShellFile must abort on entry with 0 callbacks/goroutines.
-			a.OpenFile(context.Background(), LocalFile("/tmp/nonexistent"), func(error) {
-				shellDone++
-			})
-			return nil
+		w.Share(context.Background(), DataPackage{Files: []FileHandle{fh}}, Rect{}, func(error) {
+			shareDone++
 		})
-		if err != nil {
-			t.Fatalf("runWithPlatform: %v", err)
-		}
-		if spy.shareCalls != 0 || shareDone != 0 || shellDone != 0 {
-			t.Fatalf("Share/ShellFile leaked under FFI trip: shareCalls=%d shareDone=%d shellDone=%d",
-				spy.shareCalls, shareDone, shellDone)
-		}
-		if s := app.sysOps.Load(); s != nil && s.pendingOps.Load() != 0 {
-			t.Fatalf("Share spawned background lease despite RetainShareStream FFI trip: pendingOps=%d",
-				s.pendingOps.Load())
-		}
+		return nil
 	})
-}
-
-// TestR2BatchTimersPostEventsAndUnmountsShortCircuitOnFFITrip verifies R2 P2-2.
-func TestR2BatchTimersPostEventsAndUnmountsShortCircuitOnFFITrip(t *testing.T) {
-	t.Run("DrainDueTimersStopsAfterFirstFFITrip", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Width: 200, Height: 120, Root: Div(), ManualClock: true})
-		defer func() {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
-			platform.ResetProcessFFIFatalForTest()
-			hc.Close()
-		}()
-		hc.Settle()
-
-		var t1, t2 int
-		hc.win.Run(func(cx *Cx) {
-			cx.After(time.Millisecond, func(*Cx) {
-				t1++
-				g.Catch("ffi-during-timer-1")
-			})
-			cx.After(time.Millisecond, func(*Cx) {
-				t2++
-			})
-		})
-		hc.Advance(10 * time.Millisecond)
-		if t1 != 1 || t2 != 0 {
-			t.Fatalf("drainDueTimers ran second timer after FFI trip: t1=%d t2=%d, want 1/0", t1, t2)
-		}
-	})
-
-	t.Run("DrainPostEventsStopsAfterFirstFFITrip", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Width: 200, Height: 120, Root: Div(), ManualClock: true})
-		defer func() {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
-			platform.ResetProcessFFIFatalForTest()
-			hc.Close()
-		}()
-		var e1, e2 int
-		hc.win.pipeline.lifecycle.postEvents = []func(){
-			func() { e1++; g.Catch("ffi-during-post-event-1") },
-			func() { e2++ },
-		}
-		hc.win.pipeline.drainPostEvents()
-		if e1 != 1 || e2 != 0 {
-			t.Fatalf("drainPostEvents ran second event after FFI trip: e1=%d e2=%d, want 1/0", e1, e2)
-		}
-	})
-
-	t.Run("RunComponentUnmountsStopsAfterFirstFFITrip", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		show := NewState(true)
-		var u1, u2 int
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			App:    app,
-			Width:  200,
-			Height: 120,
-			Root: Func(func(cx *Cx) Element {
-				if !show.Get(cx) {
-					return Div()
-				}
-				return Column(
-					Mount(func(*InitContext) *probeComp {
-						return &probeComp{unmountFn: func() { u2++ }}
-					}),
-					Mount(func(*InitContext) *probeComp {
-						return &probeComp{unmountFn: func() {
-							u1++
-							g.Catch("ffi-during-unmount-1")
-						}}
-					}),
-				)
-			}),
-		})
-		defer func() {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
-			platform.ResetProcessFFIFatalForTest()
-			hc.Close()
-		}()
-		hc.Settle()
-
-		show.Set(false)
-		hc.Settle()
-		if u1 != 1 || u2 != 0 {
-			t.Fatalf("runComponentUnmountsCollectPanic ran second slot after FFI trip: u1=%d u2=%d, want 1/0", u1, u2)
-		}
-	})
-
-	t.Run("DrainPendingInputStopsAfterFirstFFITrip", func(t *testing.T) {
-		defer platform.ResetProcessFFIFatalForTest()
-		g := platform.NewFFIGuard(nil)
-		defer g.DisarmWatchdog()
-		platform.BeginActiveFFIGuard(g)
-		defer platform.EndActiveFFIGuard(g)
-
-		app := NewApp()
-		var p1, p2 int
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			App:    app,
-			Width:  200,
-			Height: 120,
-			Root: Div().Style(NewStyle().Width(200).Height(120).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
-				if ev.Phase == PointerMove {
-					if p1 == 0 {
-						p1++
-						g.Catch("ffi-during-pending-input-1")
-					} else {
-						p2++
-					}
-				}
-				return true
-			}),
-		})
-		defer func() {
-			platform.EndActiveFFIGuard(g)
-			g.DisarmWatchdog()
-			platform.ResetProcessFFIFatalForTest()
-			hc.Close()
-		}()
-		hc.Settle()
-
-		r := &hc.win.input
-		r.queue.events = []pendingInput{
-			{kind: inputKindPointer, pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 10, Y: 10}}},
-			{kind: inputKindPointer, pointer: PointerEvent{Phase: PointerMove, Type: PointerMouse, Primary: true, Position: Point{X: 20, Y: 20}}},
-		}
-		r.queue.head = 0
-		hc.win.drainPendingInputsAtSafeExit()
-		if p1 != 1 || p2 != 0 {
-			t.Fatalf("drainPendingInput ran second event after FFI trip: p1=%d p2=%d, want 1/0", p1, p2)
-		}
-	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+	if spy.shareCalls != 0 || shareDone != 0 {
+		t.Fatalf("Share leaked under RetainShareStream FFI trip: shareCalls=%d shareDone=%d",
+			spy.shareCalls, shareDone)
+	}
+	if s := app.sysOps.Load(); s != nil && s.pendingOps.Load() != 0 {
+		t.Fatalf("Share spawned background lease despite RetainShareStream FFI trip: pendingOps=%d",
+			s.pendingOps.Load())
+	}
 }

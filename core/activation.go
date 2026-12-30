@@ -322,20 +322,12 @@ func (a *App) deliverOneActivation(s *appSystemOps, item queuedActivation) {
 			panic(firstPanic)
 		}
 	}()
-	if !a.admitUserCallback() {
-		return
-	}
 	if item.ev.ActivationToken != "" {
-		if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-			if tc, ok := plat.(platform.ActivationTokenConsumer); ok {
-				tc.OfferActivationToken(item.ev.ActivationToken)
-			}
-		}
-		if !a.admitUserCallback() {
-			return
+		if tc, ok := a.plat.(platform.ActivationTokenConsumer); ok {
+			tc.OfferActivationToken(item.ev.ActivationToken)
 		}
 	}
-	alive := a.canAcceptWindow() && a.admitUserCallback()
+	alive := a.canAcceptWindow()
 	s.act.mu.Lock()
 	var fn func(ActivationEvent)
 	if alive && !s.act.closed {

@@ -137,7 +137,6 @@ func (a *App) hasPendingOnErrors() bool {
 func (a *App) isErrorDispatchContextIdle() bool {
 	return a != nil &&
 		a.lifeState == appAlive &&
-		a.admitUserCallback() &&
 		!a.isVerifyReadOnly() &&
 		a.effectivePhase() == phaseIdle &&
 		a.batchDepth == 0 &&
@@ -226,9 +225,6 @@ func (w *Window) reportWindowError(err error) {
 }
 
 func (a *App) dispatchError(err error) {
-	if !a.admitUserCallback() {
-		return
-	}
 	if a.onError == nil {
 		if !a.hasHeadlessWindow() {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)
@@ -259,10 +255,8 @@ func (a *App) flushPendingOnErrors() {
 	defer func() {
 		a.inOnError = false
 		if completed {
-			if a.admitUserCallback() {
-				a.flushDirtyCursors()
-			}
-		} else if a.admitUserCallback() {
+			a.flushDirtyCursors()
+		} else {
 			a.schedulePostOnUnwind()
 			a.wakeWindowsWithPendingSideEffectsSafe()
 		}

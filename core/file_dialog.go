@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
-	"github.com/linuxsong/ambi/internal/platform"
 )
 
 var (
@@ -108,10 +107,10 @@ func (e *activeFilePanel) wakeWindows() {
 		return
 	}
 	if e.parentWin != nil && e.parentWin.app == e.app && !e.parentWin.async.closedAtomic.Load() {
-		e.parentWin.wakeOnNeedsFrame()
+		e.parentWin.wakeHeadlessNeedsFrame()
 	}
 	if e.ownerWin != nil && e.ownerWin != e.parentWin && e.ownerWin.app == e.app && !e.ownerWin.async.closedAtomic.Load() {
-		e.ownerWin.wakeOnNeedsFrame()
+		e.ownerWin.wakeHeadlessNeedsFrame()
 	}
 }
 
@@ -554,7 +553,7 @@ func (s fileDialogStartSpec) validateOptions() (corebridge.FileDialogRequestDTO,
 }
 
 func (a *App) startFileDialog(spec fileDialogStartSpec) {
-	if !ffiOutboundAllowed() {
+	if !a.canAdmitHostOutbound() {
 		return
 	}
 	parentWin := spec.parentWin()
@@ -651,7 +650,7 @@ func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCanc
 	if cause := entry.effectiveCancelCause(); cause != cancelNone {
 		return cause
 	}
-	if !a.canAcceptWindow() || !ffiOutboundAllowed() {
+	if !a.canAcceptWindow() {
 		return cancelByAppClose
 	}
 	if entry.parentWin != nil && entry.parentWin.closed {
@@ -700,75 +699,15 @@ func (w *Window) interruptForModalFilePanel() {
 }
 
 func (a *App) launchFileDialogBackend(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) {
-	plat, permit := a.acquirePlatformOutbound()
-	switch permit {
-	case outboundAborted:
+	handled, aborted := a.launchNativeFileDialog(entry, reqDTO)
+	if aborted {
 		a.abortFilePanelSilently(entry)
 		return
-	case outboundHeadless:
-		a.dispatchHeadlessFileDialog(entry, reqDTO)
-		return
-	case outboundNative:
 	}
-	var platParent platform.Window
-	if entry.parentWin != nil {
-		pw, wpermit := entry.parentWin.acquireWindowOutbound()
-		if wpermit == outboundAborted {
-			a.abortFilePanelSilently(entry)
-			return
-		}
-		if wpermit == outboundNative {
-			platParent = pw
-		}
-	}
-	if entry.kind == fileDialogOpen {
-		platOpts := platform.OpenOptions{
-			Title:           reqDTO.Title,
-			Multiple:        reqDTO.Multiple,
-			Directories:     reqDTO.Directories,
-			AllowedSuffixes: slices.Clone(reqDTO.AllowedSuffixes),
-			Parent:          platParent,
-			Appearance:      platform.WindowAppearanceSystem,
-		}
-		if reqDTO.Directories {
-			plat.OpenFiles(entry.panelCtx, platOpts, func(paths []string, err error) {
-				a.onFileDialogOpenPathsCallback(entry, paths, err)
-			})
-			return
-		}
-		if stream, ok := plat.(platform.StreamFileDialogs); ok {
-			stream.OpenFileHandles(entry.panelCtx, platOpts, func(handles []platform.FileHandle, err error) {
-				a.onFileDialogStreamCallback(entry, adaptFileHandles(handles), err)
-			})
-			return
-		}
-		plat.OpenFiles(entry.panelCtx, platOpts, func(paths []string, err error) {
-			a.onFileDialogOpenPathsCallback(entry, paths, err)
-		})
+	if handled {
 		return
 	}
-
-	platOpts := platform.SaveOptions{
-		Title:           reqDTO.Title,
-		Name:            reqDTO.Name,
-		Directory:       reqDTO.Directory,
-		AllowedSuffixes: slices.Clone(reqDTO.AllowedSuffixes),
-		Parent:          platParent,
-		Appearance:      platform.WindowAppearanceSystem,
-	}
-	if stream, ok := plat.(platform.StreamFileDialogs); ok {
-		stream.SaveFileHandle(entry.panelCtx, platOpts, func(handle platform.FileHandle, err error) {
-			var adapted []FileHandle
-			if handle != nil && !isNilFileHandle(handle) {
-				adapted = []FileHandle{handle}
-			}
-			a.onFileDialogStreamCallback(entry, adapted, err)
-		})
-		return
-	}
-	plat.SaveFile(entry.panelCtx, platOpts, func(path string, err error) {
-		a.onFileDialogSavePathCallback(entry, path, err)
-	})
+	a.dispatchHeadlessFileDialog(entry, reqDTO)
 }
 
 func (a *App) abortFilePanelSilently(entry *activeFilePanel) {
@@ -915,7 +854,7 @@ func (a *App) onFileDialogSavePathCallback(entry *activeFilePanel, path string, 
 
 func (a *App) postFileDialogImmediateResult(entry *activeFilePanel, err error) {
 	a.postExternal(func() {
-		if !a.canAcceptWindow() || !a.admitUserCallback() {
+		if !a.canAcceptWindow() {
 			return
 		}
 		a.deliverFileDialogResult(entry, nil, err)
@@ -950,18 +889,15 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	entry.cancelPanel()
 	a.removeFilePanel(entry)
 
-	// 3. Silence ONLY on whole-App shutdown (D4474 #2) or FFI fatal unwind.
-	if !a.canAcceptWindow() || !a.admitUserCallback() || cause == cancelByAppClose {
+	// 3. Silence ONLY on whole-App shutdown (D4474 #2).
+	if !a.canAcceptWindow() || cause == cancelByAppClose {
 		return
 	}
 	releaseAndDeliverErr := func(err error) {
-		if !ffiOutboundAllowed() {
-			return
-		}
 		closePanic := callRecover(func() {
 			tr.releaseQueuedWith(closeFilesIgnoredErr)
 		})
-		if !a.canAcceptWindow() || !a.admitUserCallback() {
+		if !a.canAcceptWindow() {
 			if closePanic != nil {
 				panic(closePanic)
 			}
@@ -987,11 +923,9 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		releaseAndDeliverErr(err)
 		return
 	}
-	if !a.canAcceptWindow() || !a.admitUserCallback() {
+	if !a.canAcceptWindow() {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByAppClose))
-		if ffiOutboundAllowed() {
-			tr.releaseQueuedWith(closeFilesIgnoredErr)
-		}
+		tr.releaseQueuedWith(closeFilesIgnoredErr)
 		return
 	}
 	if (entry.callerCtx != nil && entry.callerCtx.Err() != nil) ||
@@ -1007,7 +941,7 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 }
 
 func (a *App) deliverFileDialogResult(entry *activeFilePanel, files []FileHandle, err error) {
-	if entry == nil || !a.admitUserCallback() {
+	if entry == nil {
 		return
 	}
 	var single FileHandle

@@ -1,10 +1,12 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"slices"
-	"sync/atomic"
+	"sync"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
@@ -194,6 +196,12 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	wh.skipStreak = 0
 }
 
+type pumpDispatch struct {
+	host *realAppHost
+	plat platform.Platform
+	tok  uint64
+}
+
 type realAppHost struct {
 	app     *App
 	openGPU gpuBackendFactory
@@ -210,8 +218,19 @@ type realAppHost struct {
 	openingWinDepth   int
 	winOpenGen        uint64
 
-	acceptingPosts atomic.Bool
-	postWakeQueued atomic.Bool
+	// Unified post/pump gate (canonical lock order: App.postMu -> realAppHost.pumpMu).
+	pumpMu          sync.Mutex
+	pumpCond        *sync.Cond
+	pumpOpen        bool
+	pumpDraining    bool
+	pumpNeedsMore   bool
+	pumpInFlight    int
+	nextWakeToken   uint64
+	activeWakeToken uint64
+
+	// Optional test seam between drainUIPump pass completion and atomic
+	// pumpNeedsMore check for deterministic lost-wakeup barrier tests.
+	testAfterDrainPass func()
 }
 
 // Run creates an application, attaches the default native platform backend,
@@ -249,17 +268,20 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	}
 
 	h := &realAppHost{
-		app:     a,
-		openGPU: openGPU,
+		app:      a,
+		openGPU:  openGPU,
+		pumpOpen: true,
 	}
-	h.acceptingPosts.Store(true)
+	h.pumpCond = sync.NewCond(&h.pumpMu)
+	a.postMu.Lock()
 	a.host.Store(h)
+	a.postMu.Unlock()
 	text.SetFFIPanicGuard(platform.CatchActiveFFIPanic)
 
 	normalExit := false
 	defer func() {
 		a.postMu.Lock()
-		h.acceptingPosts.Store(false)
+		h.closePumpGateLocked()
 		if !normalExit || !ffiOutboundAllowed() {
 			a.closeStoppingChLocked()
 		}
@@ -308,13 +330,17 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 				return
 			}
 		}
-		if ffiOutboundAllowed() && h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
+		if ffiOutboundAllowed() && h.hasPendingUIPumpWork() {
 			h.enqueueUIPump()
 		}
 	})
 
 	if ffiOutboundAllowed() && h.stopPhase < hostStopping {
 		h.shutdownSync()
+	}
+	h.closePumpGate()
+	if ffiOutboundAllowed() {
+		h.awaitPumpQuiescent()
 	}
 	normalExit = true
 	if setupErr != nil {
@@ -327,19 +353,73 @@ func (h *realAppHost) isStopping() bool {
 	return h == nil || h.stopPhase != hostRunning || h.fatalShown || !ffiOutboundAllowed()
 }
 
+// closePumpGateLocked closes pumpOpen under caller-held a.postMu
+// (canonical lock order: postMu -> pumpMu). Non-blocking.
+func (h *realAppHost) closePumpGateLocked() {
+	if h == nil {
+		return
+	}
+	h.pumpMu.Lock()
+	h.pumpOpen = false
+	h.pumpNeedsMore = false
+	if h.pumpInFlight == 0 && h.pumpCond != nil {
+		h.pumpCond.Broadcast()
+	}
+	h.pumpMu.Unlock()
+}
+
+// closePumpGate non-blockingly closes the unified post/pump admission gate
+// under the canonical postMu -> pumpMu lock order. Safe to call from
+// requestDeferredTerminate, shutdownSync, and onPlatformShutdownHook.
+func (h *realAppHost) closePumpGate() {
+	if h == nil || h.app == nil {
+		return
+	}
+	a := h.app
+	a.postMu.Lock()
+	a.closeStoppingChLocked()
+	h.closePumpGateLocked()
+	a.postMu.Unlock()
+}
+
+// awaitPumpQuiescent waits for all in-flight cross-thread plat.Post calls
+// reserved before closePumpGate to exit. Must ONLY be called by the top-level
+// teardown owner (onPlatformShutdownHook or after plat.Run returns) without
+// holding postMu or pumpMu.
+func (h *realAppHost) awaitPumpQuiescent() {
+	if h == nil {
+		return
+	}
+	h.pumpMu.Lock()
+	for h.pumpInFlight > 0 {
+		h.pumpCond.Wait()
+	}
+	h.pumpMu.Unlock()
+}
+
+func (h *realAppHost) isPumpDraining() bool {
+	if h == nil {
+		return false
+	}
+	h.pumpMu.Lock()
+	draining := h.pumpDraining
+	h.pumpMu.Unlock()
+	return draining
+}
+
 // requestDeferredTerminate rejects new external posts, idempotently closes
 // stoppingCh (without changing lifeState/closedCh per D4671), cancels any
 // pending zero-window settle, and monotonically advances stopPhase from
-// hostRunning to hostTerminateDeferred under postMu before unlocking so
-// callers may invoke a.Quit() lock-free.
+// hostRunning to hostTerminateDeferred under postMu -> pumpMu before unlocking
+// so callers may invoke a.Quit() lock-free.
 func (h *realAppHost) requestDeferredTerminate() {
 	if h == nil || h.app == nil {
 		return
 	}
 	a := h.app
 	a.postMu.Lock()
-	h.acceptingPosts.Store(false)
 	a.closeStoppingChLocked()
+	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
 	if h.stopPhase == hostRunning {
 		h.stopPhase = hostTerminateDeferred
@@ -436,16 +516,93 @@ func (h *realAppHost) flushDeferredZeroWindowSettle() {
 	}
 }
 
-func (h *realAppHost) enqueueUIPump() {
-	if h == nil || !h.acceptingPosts.Load() || !ffiOutboundAllowed() {
+// reservePumpWakeLocked reserves a pump wake token while caller holds both
+// App.postMu and h.pumpMu (in postMu -> pumpMu order).
+func (h *realAppHost) reservePumpWakeLocked(plat platform.Platform) pumpDispatch {
+	if !h.pumpOpen || !ffiOutboundAllowed() {
+		return pumpDispatch{}
+	}
+	if h.pumpDraining {
+		h.pumpNeedsMore = true
+		return pumpDispatch{}
+	}
+	if h.activeWakeToken != 0 || plat == nil {
+		return pumpDispatch{}
+	}
+	h.nextWakeToken++
+	tok := h.nextWakeToken
+	h.activeWakeToken = tok
+	h.pumpInFlight++
+	return pumpDispatch{
+		host: h,
+		plat: plat,
+		tok:  tok,
+	}
+}
+
+func (h *realAppHost) dispatchPumpWake(plat platform.Platform, tok uint64) {
+	h.dispatchPumpWakeInternal(plat, tok, true)
+}
+
+func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint64, allowRetry bool) {
+	completed := false
+	defer func() {
+		h.pumpMu.Lock()
+		h.pumpInFlight--
+		returnedToken := false
+		if !completed && h.activeWakeToken == tok {
+			h.activeWakeToken = 0
+			returnedToken = true
+		}
+		if h.pumpInFlight == 0 && !h.pumpOpen && h.pumpCond != nil {
+			h.pumpCond.Broadcast()
+		}
+		h.pumpMu.Unlock()
+
+		if returnedToken && allowRetry && ffiOutboundAllowed() {
+			h.retryPumpWakeOnce()
+		}
+	}()
+	plat.Post(h.drainUIPump)
+	completed = true
+}
+
+func (h *realAppHost) retryPumpWakeOnce() {
+	a := h.app
+	if a == nil {
 		return
 	}
-	if h.postWakeQueued.CompareAndSwap(false, true) {
-		if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
-			plat.Post(h.drainUIPump)
-		} else {
-			h.postWakeQueued.Store(false)
-		}
+	a.postMu.Lock()
+	hasWork := len(a.extPosts.queue) > 0
+	if !hasWork && a.isSameGoroutineAsCreator() {
+		hasWork = a.postScheduled || a.hasPendingPostWork()
+	}
+	var disp pumpDispatch
+	if hasWork {
+		h.pumpMu.Lock()
+		disp = h.reservePumpWakeLocked(a.plat)
+		h.pumpMu.Unlock()
+	}
+	a.postMu.Unlock()
+	if disp.plat != nil {
+		_ = callRecover(func() {
+			h.dispatchPumpWakeInternal(disp.plat, disp.tok, false)
+		})
+	}
+}
+
+func (h *realAppHost) enqueueUIPump() {
+	if h == nil || h.app == nil || !ffiOutboundAllowed() {
+		return
+	}
+	a := h.app
+	a.postMu.Lock()
+	h.pumpMu.Lock()
+	disp := h.reservePumpWakeLocked(a.plat)
+	h.pumpMu.Unlock()
+	a.postMu.Unlock()
+	if disp.plat != nil {
+		h.dispatchPumpWake(disp.plat, disp.tok)
 	}
 }
 
@@ -463,21 +620,90 @@ func (h *realAppHost) hasPendingUIPumpWork() bool {
 	return a.postScheduled || a.hasPendingPostWork()
 }
 
+func (h *realAppHost) finishDrainUIPumpStop() {
+	h.pumpMu.Lock()
+	h.pumpNeedsMore = false
+	h.pumpDraining = false
+	h.pumpMu.Unlock()
+}
+
+func (h *realAppHost) shouldContinueDrainUIPump() bool {
+	h.pumpMu.Lock()
+	if !h.pumpOpen || !ffiOutboundAllowed() {
+		h.pumpNeedsMore = false
+		h.pumpDraining = false
+		h.pumpMu.Unlock()
+		return false
+	}
+	if h.pumpNeedsMore {
+		h.pumpNeedsMore = false
+		h.pumpMu.Unlock()
+		return true
+	}
+	h.pumpDraining = false
+	h.pumpMu.Unlock()
+	return false
+}
+
+func (h *realAppHost) recoverPumpAfterPanic() {
+	h.pumpMu.Lock()
+	h.pumpDraining = false
+	h.activeWakeToken = 0
+	open := h.pumpOpen
+	h.pumpMu.Unlock()
+
+	if !open || !ffiOutboundAllowed() || h.isStopping() {
+		return
+	}
+	h.retryPumpWakeOnce()
+}
+
 func (h *realAppHost) drainUIPump() {
 	if h == nil || !ffiOutboundAllowed() {
 		return
 	}
-	h.postWakeQueued.Store(false)
-	if h.isStopping() {
+	h.pumpMu.Lock()
+	if h.pumpDraining {
+		h.pumpNeedsMore = true
+		h.pumpMu.Unlock()
 		return
 	}
-	a := h.app
-	a.drainExternalPosts()
-	if a.isAlive() && !h.isStopping() {
-		a.drainPost()
+	h.activeWakeToken = 0
+	if !h.pumpOpen {
+		h.pumpNeedsMore = false
+		h.pumpMu.Unlock()
+		return
 	}
-	if h.acceptingPosts.Load() && h.hasPendingUIPumpWork() {
-		h.enqueueUIPump()
+	h.pumpDraining = true
+	h.pumpMu.Unlock()
+
+	normalExit := false
+	defer func() {
+		if normalExit {
+			return
+		}
+		h.recoverPumpAfterPanic()
+	}()
+
+	a := h.app
+	for {
+		if h.isStopping() {
+			h.finishDrainUIPumpStop()
+			normalExit = true
+			return
+		}
+		a.drainExternalPosts()
+		if a.isAlive() && !h.isStopping() {
+			a.drainPost()
+		}
+		if h.testAfterDrainPass != nil {
+			h.testAfterDrainPass()
+		}
+		if h.shouldContinueDrainUIPump() {
+			continue
+		}
+		normalExit = true
+		break
 	}
 	if ffiOutboundAllowed() {
 		h.flushDeferredZeroWindowSettle()
@@ -535,8 +761,8 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 	a := h.app
 	a.postMu.Lock()
 	h.fatalShown = true
-	h.acceptingPosts.Store(false)
 	a.closeStoppingChLocked()
+	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
 	a.postMu.Unlock()
 	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
@@ -583,6 +809,7 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
 		h.stopPhase < hostStopping &&
 		!h.zeroWinSettling &&
+		!h.isPumpDraining() &&
 		h.gpuOpDepth == 0 &&
 		h.hostCallbackDepth == 0 &&
 		a.effectivePhase() == phaseIdle &&
@@ -593,10 +820,15 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 }
 
 func (h *realAppHost) onPlatformShutdownHook() {
-	if h == nil || !ffiOutboundAllowed() || h.stopPhase >= hostStopping {
+	if h == nil || !ffiOutboundAllowed() {
 		return
 	}
-	h.shutdownSync()
+	if h.stopPhase < hostStopping {
+		h.shutdownSync()
+	} else {
+		h.closePumpGate()
+	}
+	h.awaitPumpQuiescent()
 }
 
 func (h *realAppHost) shutdownSync() {
@@ -607,10 +839,10 @@ func (h *realAppHost) shutdownSync() {
 	a := h.app
 
 	// Linearize closing state, stoppingCh close, cross-thread Post rejection,
-	// and zero-window settle cancellation under postMu before closing any window.
+	// and zero-window settle cancellation under postMu -> pumpMu before closing any window.
 	a.postMu.Lock()
 	a.enterAppClosingLocked()
-	h.acceptingPosts.Store(false)
+	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
 	a.postMu.Unlock()
 	a.postHook = nil
@@ -705,15 +937,7 @@ func (a *App) Post(fn func()) bool {
 	if a == nil || fn == nil {
 		return false
 	}
-	a.postMu.Lock()
-	if !a.canAcceptExternalPostLocked() {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{fn: fn})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	return true
+	return a.enqueueExternalPost(extPostItem{fn: fn}, nil)
 }
 
 // Quit asks the running native event loop to stop. Safe to call from any goroutine.
@@ -875,4 +1099,339 @@ func (w *Window) Close() {
 	if w.closeSelf != nil {
 		w.closeSelf()
 	}
+}
+
+// ---------------------------------------------------------------------------
+// App-level native boundary primitives (D4678):
+//   - Admission primitives fail closed on FFI fatal or stopping realAppHost
+//     while preserving headless/mock attachPlatform(fake) apps (host == nil).
+//   - Canonical teardown primitives intentionally ignore h.isStopping so normal
+//     Quit teardown still detaches native handlers, checking ffiOutboundAllowed
+//     before each native detach step.
+// ---------------------------------------------------------------------------
+
+func (a *App) canAdmitHostOutbound() bool {
+	_, permit := a.admitPlatformOutbound()
+	return permit != outboundAborted
+}
+
+func (a *App) checkNativePermissionBackend() (native bool, supported bool, admitted bool) {
+	plat, permit := a.admitPlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return false, false, false
+	case outboundHeadless:
+		return false, true, true
+	case outboundNative:
+		_, ok := plat.(platform.PermissionPlatform)
+		return true, ok, true
+	default:
+		return false, false, false
+	}
+}
+
+func (a *App) invokeNativePermissionEntry(
+	request bool,
+	ctx context.Context,
+	done func(platform.PermissionStatus, error),
+) (dispatched bool, supported bool, ok bool) {
+	plat, permit := a.admitPlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return false, false, false
+	case outboundHeadless:
+		return false, true, true
+	case outboundNative:
+		pp, has := plat.(platform.PermissionPlatform)
+		if !has {
+			return false, false, true
+		}
+		if request {
+			pp.RequestPermission(ctx, platform.PermissionNotifications, done)
+		} else {
+			pp.PermissionStatus(ctx, platform.PermissionNotifications, done)
+		}
+		return true, true, true
+	default:
+		return false, false, false
+	}
+}
+
+func (a *App) openNativePermissionSettings(kind platform.PermissionKind) (handled bool, err error) {
+	plat, permit := a.admitPlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return true, ErrUnavailable
+	case outboundHeadless:
+		return false, nil
+	case outboundNative:
+		pp, ok := plat.(platform.PermissionPlatform)
+		if !ok {
+			return true, ErrUnsupported
+		}
+		err = pp.OpenPermissionSettings(kind)
+		if !ffiOutboundAllowed() {
+			return true, ErrUnavailable
+		}
+		return true, err
+	default:
+		return true, ErrUnavailable
+	}
+}
+
+func (a *App) queryNativeShareSupport(srcWin *Window) (sup CapabilitySupport, handled bool) {
+	plat, permit := a.admitPlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return CapabilityUnsupported, true
+	case outboundHeadless:
+		return CapabilityUnsupported, false
+	case outboundNative:
+	}
+	target, ok := plat.(platform.ShareTarget)
+	if !ok {
+		return CapabilityUnsupported, true
+	}
+	var srcPlat platform.Window
+	if srcWin != nil {
+		pw, wp := srcWin.admitWindowOutbound()
+		if wp == outboundAborted {
+			return CapabilityUnsupported, true
+		}
+		if wp == outboundNative {
+			srcPlat = pw
+		}
+	}
+	res := target.ShareSupport(srcPlat)
+	if !ffiOutboundAllowed() {
+		return CapabilityUnsupported, true
+	}
+	return fromPlatformCapabilitySupport(res), true
+}
+
+func (a *App) probeNativeShareTarget(w *Window, hasStreams bool) (
+	target platform.ShareTarget,
+	pw platform.Window,
+	native bool,
+	aborted bool,
+	err error,
+) {
+	plat, platPermit := a.admitPlatformOutbound()
+	switch platPermit {
+	case outboundAborted:
+		return nil, nil, false, true, nil
+	case outboundHeadless:
+		return nil, nil, false, false, nil
+	case outboundNative:
+	}
+	var winPermit outboundPermit
+	if w != nil {
+		pw, winPermit = w.admitWindowOutbound()
+		if winPermit == outboundAborted {
+			return nil, nil, false, true, nil
+		}
+	}
+	target, ok := plat.(platform.ShareTarget)
+	if !ok {
+		return nil, nil, true, false, ErrUnsupported
+	}
+	support := target.ShareSupport(pw)
+	if !ffiOutboundAllowed() {
+		return nil, nil, false, true, nil
+	}
+	switch support {
+	case platform.CapabilitySupported:
+	case platform.CapabilityRequiresPackage:
+		return nil, nil, true, false, ErrUnavailable
+	default:
+		return nil, nil, true, false, ErrUnsupported
+	}
+	if !hasStreams {
+		return target, pw, true, false, nil
+	}
+	st, ok := target.(platform.StreamShareTarget)
+	if !ok {
+		return nil, nil, true, false, ErrUnsupported
+	}
+	supported := st.SupportsShareStreams()
+	if !ffiOutboundAllowed() {
+		return nil, nil, false, true, nil
+	}
+	if !supported {
+		return nil, nil, true, false, ErrUnsupported
+	}
+	return target, pw, true, false, nil
+}
+
+func (a *App) retainNativeShareStream(retainer platform.ShareStreamRetainer) (sf platform.ShareStreamFile, aborted bool, err error) {
+	if !a.canAdmitHostOutbound() {
+		return platform.ShareStreamFile{}, true, nil
+	}
+	sf, err = retainer.RetainShareStream()
+	if !ffiOutboundAllowed() {
+		return platform.ShareStreamFile{}, true, nil
+	}
+	return sf, false, err
+}
+
+func (a *App) invokeNativeShareWithTarget(
+	w *Window,
+	target platform.ShareTarget,
+	ctx context.Context,
+	data platform.ShareData,
+	anchor platform.Rect,
+	done func(error),
+) (aborted bool) {
+	if target == nil {
+		return false
+	}
+	_, platPermit := a.admitPlatformOutbound()
+	if platPermit != outboundNative {
+		return true
+	}
+	var pw platform.Window
+	if w != nil {
+		var winPermit outboundPermit
+		pw, winPermit = w.admitWindowOutbound()
+		if winPermit == outboundAborted {
+			return true
+		}
+	}
+	target.Share(ctx, pw, data, anchor, done)
+	return false
+}
+
+func (a *App) invokeNativeShare(
+	w *Window,
+	ctx context.Context,
+	hasStreams bool,
+	data platform.ShareData,
+	anchor platform.Rect,
+	done func(error),
+) (native bool, aborted bool, err error) {
+	target, pw, native, aborted, err := a.probeNativeShareTarget(w, hasStreams)
+	if aborted || !native || err != nil {
+		return native, aborted, err
+	}
+	target.Share(ctx, pw, data, anchor, done)
+	return true, false, nil
+}
+
+func (a *App) launchNativeFileDialog(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) (handled bool, aborted bool) {
+	plat, permit := a.admitPlatformOutbound()
+	switch permit {
+	case outboundAborted:
+		return true, true
+	case outboundHeadless:
+		return false, false
+	case outboundNative:
+	}
+	var platParent platform.Window
+	if entry.parentWin != nil {
+		pw, wp := entry.parentWin.admitWindowOutbound()
+		if wp == outboundAborted {
+			return true, true
+		}
+		if wp == outboundNative {
+			platParent = pw
+		}
+	}
+	if entry.kind == fileDialogOpen {
+		a.launchNativeOpenDialog(plat, platParent, entry, reqDTO)
+		return true, false
+	}
+	a.launchNativeSaveDialog(plat, platParent, entry, reqDTO)
+	return true, false
+}
+
+func (a *App) launchNativeOpenDialog(
+	plat platform.Platform,
+	platParent platform.Window,
+	entry *activeFilePanel,
+	reqDTO corebridge.FileDialogRequestDTO,
+) {
+	platOpts := platform.OpenOptions{
+		Title:           reqDTO.Title,
+		Multiple:        reqDTO.Multiple,
+		Directories:     reqDTO.Directories,
+		AllowedSuffixes: slices.Clone(reqDTO.AllowedSuffixes),
+		Parent:          platParent,
+		Appearance:      platform.WindowAppearanceSystem,
+	}
+	if !reqDTO.Directories {
+		if stream, ok := plat.(platform.StreamFileDialogs); ok {
+			stream.OpenFileHandles(entry.panelCtx, platOpts, func(handles []platform.FileHandle, err error) {
+				a.onFileDialogStreamCallback(entry, adaptFileHandles(handles), err)
+			})
+			return
+		}
+	}
+	plat.OpenFiles(entry.panelCtx, platOpts, func(paths []string, err error) {
+		a.onFileDialogOpenPathsCallback(entry, paths, err)
+	})
+}
+
+func (a *App) launchNativeSaveDialog(
+	plat platform.Platform,
+	platParent platform.Window,
+	entry *activeFilePanel,
+	reqDTO corebridge.FileDialogRequestDTO,
+) {
+	platOpts := platform.SaveOptions{
+		Title:           reqDTO.Title,
+		Name:            reqDTO.Name,
+		Directory:       reqDTO.Directory,
+		AllowedSuffixes: slices.Clone(reqDTO.AllowedSuffixes),
+		Parent:          platParent,
+		Appearance:      platform.WindowAppearanceSystem,
+	}
+	if stream, ok := plat.(platform.StreamFileDialogs); ok {
+		stream.SaveFileHandle(entry.panelCtx, platOpts, func(handle platform.FileHandle, err error) {
+			var adapted []FileHandle
+			if handle != nil && !isNilFileHandle(handle) {
+				adapted = []FileHandle{handle}
+			}
+			a.onFileDialogStreamCallback(entry, adapted, err)
+		})
+		return
+	}
+	plat.SaveFile(entry.panelCtx, platOpts, func(path string, err error) {
+		a.onFileDialogSavePathCallback(entry, path, err)
+	})
+}
+
+func (a *App) detachNativeClipboardOnClose() {
+	if a == nil {
+		return
+	}
+	watcherAttached := a.clipboard.watcherAttached
+	a.clipboard.watcherAttached = false
+	plat, permit := a.acquirePlatformOutbound()
+	if permit != outboundNative {
+		return
+	}
+	if watcherAttached {
+		if w, ok := plat.(platform.ClipboardWatcher); ok {
+			w.WatchClipboard(nil)
+		}
+	}
+	if !ffiOutboundAllowed() {
+		return
+	}
+	if ac, ok := plat.(platform.AsyncClipboard); ok {
+		ac.SetClipboardWriteHandler(nil)
+	}
+}
+
+func (a *App) detachNativeActivationOnClose() any {
+	plat, permit := a.acquirePlatformOutbound()
+	if permit != outboundNative {
+		return nil
+	}
+	if ap, ok := plat.(platform.ActivationPlatform); ok {
+		return callRecover(func() {
+			ap.SetActivationHandler(nil)
+		})
+	}
+	return nil
 }

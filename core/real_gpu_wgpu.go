@@ -1,4 +1,4 @@
-//go:build !js && !android && !ios && !(darwin && arm64 && ambi_metal_native) && !(windows && (amd64 || arm64) && ambi_d3d11_native)
+//go:build !wasm && !android && !ios && !(darwin && arm64 && ambi_metal_native) && !(windows && (amd64 || arm64) && ambi_d3d11_native)
 
 package core
 

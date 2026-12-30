@@ -1,4 +1,4 @@
-//go:build js || android || ios
+//go:build wasm || android || ios
 
 package core
 

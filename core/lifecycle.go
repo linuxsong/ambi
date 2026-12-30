@@ -895,7 +895,7 @@ func (p *framePipeline) drainPostEvents() {
 	p.drainPendingScrollEvents(&drained)
 	p.drainObserverEvents(&drained)
 	for ; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
-		if p.win != nil && (p.win.closed || (p.win.app != nil && !p.win.app.admitUserCallback())) {
+		if p.win != nil && p.win.closed {
 			return
 		}
 		fn := l.postEvents[l.postHead]
@@ -945,9 +945,6 @@ func runComponentUnmountsCollectPanic(app *App, slots []*componentSlot) any {
 		app.endBatch(merged == nil, tok)
 	}()
 	for _, slot := range slots {
-		if !app.admitUserCallback() {
-			break
-		}
 		if slot == nil {
 			continue
 		}

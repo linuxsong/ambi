@@ -268,11 +268,7 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 	if a.hasActiveExternalDragOut() {
 		return
 	}
-	plat, permit := a.acquirePlatformOutbound()
-	if permit != outboundNative {
-		return
-	}
-	dragSrc, ok := plat.(platform.ExternalDragSource)
+	dragSrc, ok := a.plat.(platform.ExternalDragSource)
 	if !ok {
 		return
 	}
@@ -351,23 +347,15 @@ func (r *inputRouter) startExternalDragOutFromNode(srcID NodeID, pointerID Point
 		sess.onEnd = nil
 	}()
 
-	platNow, platPermit := a.acquirePlatformOutbound()
-	pw, winPermit := w.acquireWindowOutbound()
-	if platPermit != outboundNative || winPermit == outboundAborted || platNow != plat {
-		return
-	}
 	startErr := dragSrc.StartExternalDrag(
 		sess.opCtx,
-		pw,
+		w.plat,
 		platData,
 		platform.DragOperation(allowed),
 		func(chosen platform.DragOperation) {
 			a.onExternalDragOutDone(sess, DropOperation(chosen)&allDropOperations)
 		},
 	)
-	if !ffiOutboundAllowed() {
-		return
-	}
 	if startErr != nil {
 		w.reportWindowError(startErr)
 		return
@@ -384,7 +372,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 			a.recordAppError(errDuplicateExternalDragDone)
 		})
 		if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-			sess.sourceWin.wakeOnNeedsFrame()
+			sess.sourceWin.wakeHeadlessNeedsFrame()
 		}
 		return
 	}
@@ -392,7 +380,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 		a.onExternalDragOutDoneOnUI(sess, chosen)
 	})
 	if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-		sess.sourceWin.wakeOnNeedsFrame()
+		sess.sourceWin.wakeHeadlessNeedsFrame()
 	}
 }
 
@@ -429,7 +417,7 @@ func (a *App) onExternalDragOutDoneOnUI(sess *externalDragOutSession, chosen Dro
 		closeFilesIgnoredErr(ownedFiles)
 	})
 	var endPanic any
-	if a.canAcceptWindow() && a.admitUserCallback() && prevState == extOutRunning && !sourceDead && onEnd != nil && win != nil && !win.closed {
+	if a.canAcceptWindow() && prevState == extOutRunning && !sourceDead && onEnd != nil && win != nil && !win.closed {
 		if t := win.input.tree(); t != nil {
 			if n := t.arena.resolve(srcID); n != nil && n.flags&flagDead == 0 {
 				endPanic = callRecover(func() {

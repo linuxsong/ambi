@@ -81,6 +81,15 @@ func (w *Window) wakeOnNeedsFrame() {
 	}
 }
 
+// wakeHeadlessNeedsFrame wakes headless window runners from background
+// goroutines; real native windows are woken on the UI thread via pumpGate.
+func (w *Window) wakeHeadlessNeedsFrame() {
+	if w == nil || !w.headless {
+		return
+	}
+	w.wakeOnNeedsFrame()
+}
+
 func (w *Window) flushPostEventsIfSafe() {
 	if w == nil || w.closed || w.pipeline == nil || w.app == nil {
 		return
@@ -208,7 +217,7 @@ func (w *Window) setActive(active bool) {
 }
 
 func (w *Window) notifyOnActiveChange(active bool) {
-	if w == nil || w.closed || w.meta.onActiveChange == nil || !w.app.admitUserCallback() {
+	if w == nil || w.closed || w.meta.onActiveChange == nil {
 		return
 	}
 	if w.meta.lastReportedActive == active {
@@ -238,15 +247,15 @@ func (w *Window) windowEventCx() *Cx {
 }
 
 func (w *Window) drainAppWork() bool {
-	if w == nil || w.closed || !w.app.admitUserCallback() {
+	if w == nil || w.closed {
 		return false
 	}
 	w.app.drainExternalPosts()
-	if w.closed || !w.app.admitUserCallback() {
+	if w.closed {
 		return false
 	}
 	w.app.drainPost()
-	return !w.closed && w.app.admitUserCallback()
+	return !w.closed
 }
 
 func (w *Window) onAppThemeChanged() {
@@ -864,13 +873,13 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
 			merged = mergePanic(merged, app.drainPendingCloseAppAfterFinalize())
-			if len(unboundNotify) > 0 && app.canAcceptWindow() && app.admitUserCallback() {
+			if len(unboundNotify) > 0 && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() && app.admitUserCallback() {
+			if (envSafeNotify || envKBNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
@@ -1690,7 +1699,7 @@ func (hc *headlessCore) Advance(d time.Duration) {
 }
 
 func (hc *headlessCore) shouldStopAdvance() bool {
-	return hc.isClosed() || !hc.app.isAlive() || !hc.app.admitUserCallback()
+	return hc.isClosed() || !hc.app.isAlive()
 }
 
 func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {

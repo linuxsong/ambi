@@ -569,8 +569,10 @@ func (a *App) enterAppClosingLocked() {
 	}
 }
 
-// canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
-func (a *App) canAcceptExternalPostLocked() bool {
+// canAcceptExternalPostLockedWithHost reports whether a accepts external posts.
+// Callers must hold a.postMu and, when h != nil, must already hold h.pumpMu
+// (canonical lock order: postMu -> pumpMu).
+func (a *App) canAcceptExternalPostLockedWithHost(h *realAppHost) bool {
 	if a.lifeState != appAlive || !ffiOutboundAllowed() {
 		return false
 	}
@@ -579,10 +581,21 @@ func (a *App) canAcceptExternalPostLocked() bool {
 		return false
 	default:
 	}
-	if h := a.host.Load(); h != nil && !h.acceptingPosts.Load() {
+	if h != nil && !h.pumpOpen {
 		return false
 	}
 	return true
+}
+
+// canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
+func (a *App) canAcceptExternalPostLocked() bool {
+	if h := a.host.Load(); h != nil {
+		h.pumpMu.Lock()
+		ok := a.canAcceptExternalPostLockedWithHost(h)
+		h.pumpMu.Unlock()
+		return ok
+	}
+	return a.canAcceptExternalPostLockedWithHost(nil)
 }
 
 // NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.

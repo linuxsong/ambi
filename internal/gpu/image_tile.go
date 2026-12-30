@@ -223,7 +223,8 @@ func (c *Context) lookupCachedWholeImage(key, version uint64) (*imageEntry, bool
 }
 
 func (c *Context) emitSingleImage(t *drawTarget, img *scene.Image, e *imageEntry, width, height int, workingSpace webgpu.SurfaceColorSpace) error {
-	inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeImageInstance(img, t.dx, t.dy, e, disableBatching, workingSpace)
+	tw, th := c.targetSize(t, width, height)
+	inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeImageInstance(img, t.dx, t.dy, e, disableBatching, workingSpace, tw, th)
 	if !ok {
 		return nil
 	}
@@ -438,73 +439,182 @@ func tileClampAxisUV(s0, s1 float64, tex0, tex1 int, nearest bool) (float32, flo
 	return float32((gMin - float64(tex0)) / texW), float32((gMax - float64(tex0)) / texW)
 }
 
-func affineCornerBounds(wholeRect, m [4]float32, lx0, ly0, lx1, ly1 float64) (minX, minY, maxX, maxY float64) {
-	minX, minY = math.Inf(1), math.Inf(1)
-	maxX, maxY = math.Inf(-1), math.Inf(-1)
-	for _, corner := range [4][2]float64{{lx0, ly0}, {lx1, ly0}, {lx0, ly1}, {lx1, ly1}} {
-		px := float64(wholeRect[0]) + float64(m[0])*corner[0] + float64(m[1])*corner[1]
-		py := float64(wholeRect[1]) + float64(m[2])*corner[0] + float64(m[3])*corner[1]
-		minX, minY = min(minX, px), min(minY, py)
-		maxX, maxY = max(maxX, px), max(maxY, py)
+const (
+	affineMinDet32   float32 = 1.1920928955078125e-7
+	affineG4         float32 = 2.3841886e-7
+	affineF32Up      float32 = 1.000001
+	affineAbsGuard   float32 = 1e-30
+	affineMaxSafeErr float32 = 1e30
+)
+
+type affineBoxF32Result struct {
+	box   clipBox
+	lxMax float64
+	lyMax float64
+	tMax  float64
+	det   float32
+	valid bool
+}
+
+func absF32(v float32) float32 {
+	if v < 0 {
+		return -v
 	}
+	return v
+}
+
+func safeAffineMarginF32(e, wholeSpan float32) float32 {
+	if e >= 0 && e < affineMaxSafeErr {
+		return max(1.0, e)
+	}
+	return max(1.0, wholeSpan)
+}
+
+func affineCornerBoundsF32(rect, m [4]float32, lx0, ly0, lx1, ly1 float32) (minX, minY, maxX, maxY float32) {
+	rx, ry := rect[0], rect[1]
+	a, b, c, d := m[0], m[1], m[2], m[3]
+	p00x, p00y := rx+a*lx0+b*ly0, ry+c*lx0+d*ly0
+	p10x, p10y := rx+a*lx1+b*ly0, ry+c*lx1+d*ly0
+	p01x, p01y := rx+a*lx0+b*ly1, ry+c*lx0+d*ly1
+	p11x, p11y := rx+a*lx1+b*ly1, ry+c*lx1+d*ly1
+	minX = min(min(p00x, p10x), min(p01x, p11x))
+	minY = min(min(p00y, p10y), min(p01y, p11y))
+	maxX = max(max(p00x, p10x), max(p01x, p11x))
+	maxY = max(max(p00y, p10y), max(p01y, p11y))
 	return minX, minY, maxX, maxY
 }
 
-func affineBoxAndSlack(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8) (box clipBox, extraSlack float64, barrier, ok bool) {
-	if !scene.ImageAffineSafe(scene.Rect{X: wholeRect[0], Y: wholeRect[1], W: wholeRect[2], H: wholeRect[3]}, m) {
-		return clipBox{}, 0, false, false
+// evalAffineBoxF32 mirrors vs_image's float32 certified residual envelope for a
+// specific candidate determinant (non-FMA or FMA).
+func evalAffineBoxF32(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, vpW, vpH float32, det float32) affineBoxF32Result {
+	if !(absF32(det) >= affineMinDet32) {
+		return affineBoxF32Result{}
 	}
-	det := float64(m[0])*float64(m[3]) - float64(m[1])*float64(m[2])
-	if math.Abs(det) < 1.1920928955078125e-7 {
-		return clipBox{}, 0, false, false
-	}
-	// Matches vs_image: expand unclipped outer sides by 1 px screen-space
-	// inverse norm, then intersect with the whole-image AABB (+2 px margin).
-	padX := math.Hypot(float64(m[3])/det, -float64(m[1])/det)
-	padY := math.Hypot(-float64(m[2])/det, float64(m[0])/det)
-	lx0, ly0, lx1, ly1 := float64(localBounds[0]), float64(localBounds[1]), float64(localBounds[2]), float64(localBounds[3])
+	a, b, c, d := m[0], m[1], m[2], m[3]
+	invX, invY, invZ, invW := d/det, -b/det, -c/det, a/det
+	padX := float32(math.Hypot(float64(invX), float64(invY)))
+	padY := float32(math.Hypot(float64(invZ), float64(invW)))
+	lx0, ly0, lx1, ly1 := localBounds[0], localBounds[1], localBounds[2], localBounds[3]
 	if clipEdgeMask&imageClipLeft == 0 {
 		lx0 = min(lx0, -padX)
 	}
 	if clipEdgeMask&imageClipRight == 0 {
-		lx1 = max(lx1, float64(wholeRect[2])+padX)
+		lx1 = max(lx1, wholeRect[2]+padX)
 	}
 	if clipEdgeMask&imageClipTop == 0 {
 		ly0 = min(ly0, -padY)
 	}
 	if clipEdgeMask&imageClipBottom == 0 {
-		ly1 = max(ly1, float64(wholeRect[3])+padY)
+		ly1 = max(ly1, wholeRect[3]+padY)
 	}
-	tMinX, tMinY, tMaxX, tMaxY := affineCornerBounds(wholeRect, m, lx0, ly0, lx1, ly1)
-	wMinX, wMinY, wMaxX, wMaxY := affineCornerBounds(wholeRect, m, 0, 0, float64(wholeRect[2]), float64(wholeRect[3]))
-	minX := max(tMinX-1, wMinX-2)
-	minY := max(tMinY-1, wMinY-2)
-	maxX := min(tMaxX+1, wMaxX+2)
-	maxY := min(tMaxY+1, wMaxY+2)
-	box = clipBox{minX, minY, maxX, maxY}
+	tMinX, tMinY, tMaxX, tMaxY := affineCornerBoundsF32(wholeRect, m, lx0, ly0, lx1, ly1)
+	w00x, w00y := wholeRect[0], wholeRect[1]
+	w10x, w10y := w00x+a*wholeRect[2], w00y+c*wholeRect[2]
+	w01x, w01y := w00x+b*wholeRect[3], w00y+d*wholeRect[3]
+	w11x, w11y := w10x+w01x-w00x, w10y+w01y-w00y
+	wholeMinX := min(min(w00x, w10x), min(w01x, w11x)) - 2
+	wholeMinY := min(min(w00y, w10y), min(w01y, w11y)) - 2
+	wholeMaxX := max(max(w00x, w10x), max(w01x, w11x)) + 2
+	wholeMaxY := max(max(w00y, w10y), max(w01y, w11y)) + 2
+
+	clampedMinX, clampedMinY := max(wholeMinX, 0), max(wholeMinY, 0)
+	clampedMaxX, clampedMaxY := min(wholeMaxX, vpW), min(wholeMaxY, vpH)
+	var tx, ty float32
+	if clampedMinX <= clampedMaxX && clampedMinY <= clampedMaxY {
+		tx = max(absF32(clampedMinX-wholeRect[0]), absF32(clampedMaxX-wholeRect[0]))
+		ty = max(absF32(clampedMinY-wholeRect[1]), absF32(clampedMaxY-wholeRect[1]))
+	}
+	tMax := max(tx, ty)
+
+	absA, absB, absC, absD := absF32(a), absF32(b), absF32(c), absF32(d)
+	absE, absF, absG, absH := absF32(invX), absF32(invY), absF32(invZ), absF32(invW)
+	elx := affineG4*(absE*tx+absF*ty) + affineAbsGuard
+	ely := affineG4*(absG*tx+absH*ty) + affineAbsGuard
+	rho0 := absF32((a*invX+b*invZ)-1) + affineG4*(absA*absE+absB*absG+1) +
+		absF32(a*invY+b*invW) + affineG4*(absA*absF+absB*absH) + affineAbsGuard
+	rho1 := absF32(c*invX+d*invZ) + affineG4*(absC*absE+absD*absG) +
+		absF32((c*invY+d*invW)-1) + affineG4*(absC*absF+absD*absH+1) + affineAbsGuard
+	lxMax := max(absF32(lx0), absF32(lx1))
+	lyMax := max(absF32(ly0), absF32(ly1))
+	vx := affineG4*(absF32(wholeRect[0])+absA*lxMax+absB*lyMax) + affineAbsGuard
+	vy := affineG4*(absF32(wholeRect[1])+absC*lxMax+absD*lyMax) + affineAbsGuard
+	ex := (absA*elx + absB*ely + rho0*tMax + vx) * affineF32Up
+	ey := (absC*elx + absD*ely + rho1*tMax + vy) * affineF32Up
+	marginX := safeAffineMarginF32(ex, wholeMaxX-wholeMinX)
+	marginY := safeAffineMarginF32(ey, wholeMaxY-wholeMinY)
+
+	box := clipBox{
+		x0: float64(max(tMinX-marginX, wholeMinX)),
+		y0: float64(max(tMinY-marginY, wholeMinY)),
+		x1: float64(min(tMaxX+marginX, wholeMaxX)),
+		y1: float64(min(tMaxY+marginY, wholeMaxY)),
+	}
+	return affineBoxF32Result{
+		box:   box,
+		lxMax: float64(lxMax),
+		lyMax: float64(lyMax),
+		tMax:  float64(tMax),
+		det:   det,
+		valid: true,
+	}
+}
+
+func affineBoxAndSlack(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, targetW, targetH int) (box clipBox, extraSlack float64, barrier, ok bool) {
+	if !scene.ImageAffineSafe(scene.Rect{X: wholeRect[0], Y: wholeRect[1], W: wholeRect[2], H: wholeRect[3]}, m) {
+		return clipBox{}, 0, false, false
+	}
+	a, b, c, d := m[0], m[1], m[2], m[3]
+	vpW, vpH := float32(max(targetW, 0)), float32(max(targetH, 0))
+	detNonFMA := (a * d) - (b * c)
+	detFMA := float32(math.FMA(float64(a), float64(d), -(float64(b) * float64(c))))
+	r0 := evalAffineBoxF32(wholeRect, localBounds, m, clipEdgeMask, vpW, vpH, detNonFMA)
+	r1 := evalAffineBoxF32(wholeRect, localBounds, m, clipEdgeMask, vpW, vpH, detFMA)
+	if !r0.valid && !r1.valid {
+		return clipBox{}, 0, false, false
+	}
+	if !r0.valid {
+		r0 = r1
+		barrier = true
+	} else if !r1.valid {
+		r1 = r0
+		barrier = true
+	}
+	box = clipBox{
+		x0: min(r0.box.x0, r1.box.x0),
+		y0: min(r0.box.y0, r1.box.y0),
+		x1: max(r0.box.x1, r1.box.x1),
+		y1: max(r0.box.y1, r1.box.y1),
+	}
 	if boxHasNaN(box) {
 		return clipBox{}, 0, false, false
 	}
 	if !boxCoordsSafe(box.x0, box.y0, box.x1, box.y1) ||
 		!boxCoordsSafe(float64(wholeRect[0]), float64(wholeRect[1]), float64(wholeRect[0])+float64(wholeRect[2]), float64(wholeRect[1])+float64(wholeRect[3])) ||
-		math.Abs(float64(m[0])) > maxSafeLinearMatrix || math.Abs(float64(m[1])) > maxSafeLinearMatrix ||
-		math.Abs(float64(m[2])) > maxSafeLinearMatrix || math.Abs(float64(m[3])) > maxSafeLinearMatrix {
+		math.Abs(float64(a)) > maxSafeLinearMatrix || math.Abs(float64(b)) > maxSafeLinearMatrix ||
+		math.Abs(float64(c)) > maxSafeLinearMatrix || math.Abs(float64(d)) > maxSafeLinearMatrix {
 		return box, 0, true, true
 	}
+	lxMax := max(r0.lxMax, r1.lxMax)
+	lyMax := max(r0.lyMax, r1.lyMax)
+	tMax := max(r0.tMax, r1.tMax)
 	maxIn := max(
 		math.Abs(float64(wholeRect[0])), math.Abs(float64(wholeRect[1])),
 		math.Abs(float64(wholeRect[2])), math.Abs(float64(wholeRect[3])),
-		math.Abs(minX), math.Abs(minY), math.Abs(maxX), math.Abs(maxY), 1,
+		math.Abs(box.x0), math.Abs(box.y0), math.Abs(box.x1), math.Abs(box.y1),
+		lxMax, lyMax, 1,
 	)
-	mNorm := math.Abs(float64(m[0])) + math.Abs(float64(m[1])) + math.Abs(float64(m[2])) + math.Abs(float64(m[3])) + 1
-	extraSlack = 8 * mNorm * ulp32(maxIn)
+	det64 := float64(a)*float64(d) - float64(b)*float64(c)
+	detMin := min(math.Abs(float64(r0.det)), math.Abs(float64(r1.det)))
+	detRelErr := max(math.Abs(float64(r0.det)-det64), math.Abs(float64(r1.det)-det64)) / detMin
+	mNorm := math.Abs(float64(a)) + math.Abs(float64(b)) + math.Abs(float64(c)) + math.Abs(float64(d)) + 1
+	extraSlack = 8*mNorm*ulp32(maxIn) + detRelErr*(tMax+1)
 	if math.IsNaN(extraSlack) || math.IsInf(extraSlack, 0) || extraSlack > maxSafeExtraSlack {
 		return box, 0, true, true
 	}
-	return box, extraSlack, false, true
+	return box, extraSlack, barrier, true
 }
 
-func encodeTileInstance(img *scene.Image, grid tileGridSpec, p *tileDrawPlan, nr [4]float32, workingSpace webgpu.SurfaceColorSpace) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
+func encodeTileInstance(img *scene.Image, grid tileGridSpec, p *tileDrawPlan, nr [4]float32, workingSpace webgpu.SurfaceColorSpace, targetW, targetH int) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
 	texW, texH := float64(p.texW), float64(p.texH)
 	nearest := img.Filter == scene.FilterNearest
 	colorXform := resolveImageColorXform(img.ColorSpace, workingSpace)
@@ -549,7 +659,7 @@ func encodeTileInstance(img *scene.Image, grid tileGridSpec, p *tileDrawPlan, nr
 	}
 	m := img.Affine
 	wholeRect := [4]float32{float32(grid.dstX), float32(grid.dstY), grid.wholeW, grid.wholeH}
-	box, extra, aBarrier, valid := affineBoxAndSlack(wholeRect, p.localBounds, m, p.clipEdgeMask)
+	box, extra, aBarrier, valid := affineBoxAndSlack(wholeRect, p.localBounds, m, p.clipEdgeMask, targetW, targetH)
 	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
 	}
@@ -575,7 +685,7 @@ func (c *Context) filterVisibleAffineTiles(plans []tileDrawPlan, img *scene.Imag
 	wholeRect := [4]float32{float32(grid.dstX), float32(grid.dstY), grid.wholeW, grid.wholeH}
 	for i := range plans {
 		p := &plans[i]
-		box, extra, barrier, valid := affineBoxAndSlack(wholeRect, p.localBounds, m, p.clipEdgeMask)
+		box, extra, barrier, valid := affineBoxAndSlack(wholeRect, p.localBounds, m, p.clipEdgeMask, tw, th)
 		if !valid {
 			continue
 		}
@@ -713,11 +823,12 @@ func (c *Context) resolveTile(active, reusable *tiledImage, cachedOnly bool, img
 }
 
 func (c *Context) emitTiledPlans(t *drawTarget, img *scene.Image, grid tileGridSpec, active, reusable *tiledImage, cachedOnly bool, plans []tileDrawPlan, nr [4]float32, width, height int, workingSpace webgpu.SurfaceColorSpace) error {
+	tw, th := c.targetSize(t, width, height)
 	curUnbatchedScissor := t.physScissor
 	scissorChanged := false
 	for i := range plans {
 		p := &plans[i]
-		inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeTileInstance(img, grid, p, nr, workingSpace)
+		inst, batchBox, clipBoxForMask, extraSlack, barrier, ok := encodeTileInstance(img, grid, p, nr, workingSpace, tw, th)
 		if !ok {
 			continue
 		}

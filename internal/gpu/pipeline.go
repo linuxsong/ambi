@@ -2,6 +2,7 @@ package gpu
 
 import (
 	"fmt"
+	"math"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -95,6 +96,54 @@ func encodeImageFlags(clipEdgeMask uint8, nearest, hasAffine bool, colorXform ui
 	}
 	flags |= uint32(colorXform&0x0f) << imageFlagColorShift
 	return float32(flags)
+}
+
+func srgbChannelToLinear(c float32) float64 {
+	x := max(float64(c), 0.0)
+	if x <= 0.04045 {
+		return x / 12.92
+	}
+	return math.Pow((x+0.055)/1.055, 2.4)
+}
+
+func linearChannelToSRGB(c float64) float32 {
+	x := min(max(c, 0.0), 1.0)
+	if x <= 0.0031308 {
+		return float32(x * 12.92)
+	}
+	return float32(1.055*math.Pow(x, 1.0/2.4) - 0.055)
+}
+
+// srgbRGBToDisplayP3 matches apply_image_color_xform (color_xform == 1u) in
+// shaderSource: no input upper clamp, D65 matrix, [0, 1] clamp before OETF.
+func srgbRGBToDisplayP3(r, g, b float32) (float32, float32, float32) {
+	lr := srgbChannelToLinear(r)
+	lg := srgbChannelToLinear(g)
+	lb := srgbChannelToLinear(b)
+	pr := 0.82246197*lr + 0.17753803*lg
+	pg := 0.03319420*lr + 0.96680580*lg
+	pb := 0.01708263*lr + 0.07239744*lg + 0.91051993*lb
+	return linearChannelToSRGB(pr), linearChannelToSRGB(pg), linearChannelToSRGB(pb)
+}
+
+// colorForWorkingSpace converts a straight-alpha sRGB color into ws.
+// sRGB targets pass through unchanged.
+func colorForWorkingSpace(col scene.Color, ws webgpu.SurfaceColorSpace) scene.Color {
+	if ws != webgpu.SurfaceColorSpaceDisplayP3 {
+		return col
+	}
+	r, g, b := srgbRGBToDisplayP3(col.R, col.G, col.B)
+	return scene.Color{R: r, G: g, B: b, A: col.A}
+}
+
+// premulColorForWorkingSpace converts a premultiplied-alpha sRGB color into ws
+// while preserving alpha; non-positive alpha values are returned unchanged.
+func premulColorForWorkingSpace(col scene.Color, ws webgpu.SurfaceColorSpace) scene.Color {
+	if ws != webgpu.SurfaceColorSpaceDisplayP3 || !(col.A > 0) {
+		return col
+	}
+	r, g, b := srgbRGBToDisplayP3(col.R/col.A, col.G/col.A, col.B/col.A)
+	return scene.Color{R: r * col.A, G: g * col.A, B: b * col.A, A: col.A}
 }
 
 const (
@@ -602,8 +651,11 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
 }
 
 fn apply_image_color_xform(texel: vec4<f32>, color_xform: u32) -> vec4<f32> {
-	if (color_xform == 0u || !(texel.a > 0.0)) {
+	if (color_xform == 0u) {
 		return texel;
+	}
+	if (!(texel.a > 0.0)) {
+		return vec4<f32>(0.0);
 	}
 	let straight = texel.rgb / texel.a;
 	let lin = vec3<f32>(
@@ -653,6 +705,7 @@ fn vs_image(@builtin(vertex_index) vi: u32,
 	@location(2) params: vec4<f32>, @location(3) src_uv: vec4<f32>,
 	@location(4) clamp_uv: vec4<f32>, @location(5) xform: vec4<f32>) -> ImageOut {
 	var o: ImageOut;
+	o.params = vec4<f32>(params.xyz, 1.0);
 	let has_affine = (u32(params.z) & 32u) != 0u;
 	if (!has_affine) {
 		// Grown by one pixel, like quads, so fractional edges are anti-aliased.
@@ -663,12 +716,14 @@ fn vs_image(@builtin(vertex_index) vi: u32,
 		if (abs(det) < 1.1920928955078125e-7) {
 			o.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
 			o.inv = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+			o.params = vec4<f32>(params.xyz, 0.0);
 		} else {
 			let inv = vec4<f32>(xform.w, -xform.y, -xform.z, xform.x) / det;
 			// Any pixel within 1 px screen distance of the whole parallelogram has
 			// |delta_local.x| <= length(inv.xy) and |delta_local.y| <= length(inv.zw).
 			// Expand only unclipped outer sides so sheared outer-edge AA fragments
-			// remain inside the tile quad, then intersect with the whole-image AABB.
+			// remain inside the tile quad, pad by certified f32 residual error
+			// (E_screen), then intersect with the whole-image AABB.
 			let pad_x = length(inv.xy);
 			let pad_y = length(inv.zw);
 			let m_mask = u32(params.z) & 15u;
@@ -688,15 +743,55 @@ fn vs_image(@builtin(vertex_index) vi: u32,
 			let w11 = w10 + w01 - rect.xy;
 			let whole_min = min(min(w00, w10), min(w01, w11)) - vec2<f32>(2.0);
 			let whole_max = max(max(w00, w10), max(w01, w11)) + vec2<f32>(2.0);
-			let min_p = max(min(min(p00, p10), min(p01, p11)) - vec2<f32>(1.0), whole_min);
-			let max_p = min(max(max(p00, p10), max(p01, p11)) + vec2<f32>(1.0), whole_max);
+			let clamped_min = max(whole_min, vec2<f32>(0.0));
+			let clamped_max = min(whole_max, viewport.size);
+			let t_valid = all(clamped_min <= clamped_max);
+			let tx = select(0.0, max(abs(clamped_min.x - rect.x), abs(clamped_max.x - rect.x)), t_valid);
+			let ty = select(0.0, max(abs(clamped_min.y - rect.y), abs(clamped_max.y - rect.y)), t_valid);
+			let t_max = max(tx, ty);
+			let g4: f32 = 2.3841886e-7;
+			let f32_up: f32 = 1.000001;
+			let abs_guard: f32 = 1e-30;
+			let abs_a = abs(xform.x);
+			let abs_b = abs(xform.y);
+			let abs_c = abs(xform.z);
+			let abs_d = abs(xform.w);
+			let abs_e = abs(inv.x);
+			let abs_f = abs(inv.y);
+			let abs_g = abs(inv.z);
+			let abs_h = abs(inv.w);
+			let elx = g4 * (abs_e * tx + abs_f * ty) + abs_guard;
+			let ely = g4 * (abs_g * tx + abs_h * ty) + abs_guard;
+			let rho0 = abs((xform.x * inv.x + xform.y * inv.z) - 1.0) +
+				g4 * (abs_a * abs_e + abs_b * abs_g + 1.0) +
+				abs(xform.x * inv.y + xform.y * inv.w) +
+				g4 * (abs_a * abs_f + abs_b * abs_h) + abs_guard;
+			let rho1 = abs(xform.z * inv.x + xform.w * inv.z) +
+				g4 * (abs_c * abs_e + abs_d * abs_g) +
+				abs((xform.z * inv.y + xform.w * inv.w) - 1.0) +
+				g4 * (abs_c * abs_f + abs_d * abs_h + 1.0) + abs_guard;
+			let lx_max = max(abs(lx0), abs(lx1));
+			let ly_max = max(abs(ly0), abs(ly1));
+			let vx = g4 * (abs(rect.x) + abs_a * lx_max + abs_b * ly_max) + abs_guard;
+			let vy = g4 * (abs(rect.y) + abs_c * lx_max + abs_d * ly_max) + abs_guard;
+			let ex = (abs_a * elx + abs_b * ely + rho0 * t_max + vx) * f32_up;
+			let ey = (abs_c * elx + abs_d * ely + rho1 * t_max + vy) * f32_up;
+			let whole_span = whole_max - whole_min;
+			let e_safe = vec2<f32>(
+				select(whole_span.x, ex, ex >= 0.0 && ex < 1e30),
+				select(whole_span.y, ey, ey >= 0.0 && ey < 1e30),
+			);
+			let margin = max(vec2<f32>(1.0), e_safe);
+			let min_p = max(min(min(p00, p10), min(p01, p11)) - margin, whole_min);
+			let max_p = min(max(max(p00, p10), max(p01, p11)) + margin, whole_max);
 			o.pos = to_clip(min_p + corner(vi) * (max_p - min_p));
 			o.inv = inv;
+			// Pass the exact vertex determinant so fs_image reconstructs M with 4 muls.
+			o.params = vec4<f32>(params.xyz, det);
 		}
 	}
 	o.rect = rect;
 	o.radii = radii;
-	o.params = params;
 	o.src_uv = src_uv;
 	o.clamp_uv = clamp_uv;
 	return o;
@@ -723,11 +818,11 @@ fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
 		if (!owned) {
 			return vec4<f32>(0.0);
 		}
-		let inv_det = in.inv.x * in.inv.w - in.inv.y * in.inv.z;
-		if (!(abs(inv_det) > 0.0)) {
+		let det = in.params.w;
+		if (!(abs(det) > 0.0)) {
 			return vec4<f32>(0.0);
 		}
-		let m = vec4<f32>(in.inv.w, -in.inv.y, -in.inv.z, in.inv.x) / inv_det;
+		let m = vec4<f32>(in.inv.w, -in.inv.y, -in.inv.z, in.inv.x) * det;
 		let q0 = in.rect.xy;
 		let q1 = q0 + vec2<f32>(m.x, m.z) * in.rect.z;
 		let q3 = q0 + vec2<f32>(m.y, m.w) * in.rect.w;
@@ -738,7 +833,7 @@ fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
 		let d2 = seg_dist(p, q2, q3);
 		let d3 = seg_dist(p, q3, q0);
 		let d_edge = min(min(d0, d1), min(d2, d3));
-		let s = select(-1.0, 1.0, inv_det > 0.0);
+		let s = select(-1.0, 1.0, det > 0.0);
 		let e0 = q1 - q0;
 		let e1 = q2 - q1;
 		let e2 = q3 - q2;

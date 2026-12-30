@@ -8,11 +8,17 @@ import (
 )
 
 func TestSceneImageSizeAndColorSpaceOffset(t *testing.T) {
-	if got := unsafe.Sizeof(Image{}); got != 104 {
-		t.Fatalf("unsafe.Sizeof(Image{}) = %d, want 104", got)
-	}
-	if got := unsafe.Offsetof(Image{}.ColorSpace); got != 96 {
-		t.Fatalf("unsafe.Offsetof(Image{}.ColorSpace) = %d, want 96", got)
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if got := unsafe.Sizeof(Image{}); got != 104 {
+			t.Fatalf("unsafe.Sizeof(Image{}) = %d, want 104", got)
+		}
+		if got := unsafe.Offsetof(Image{}.ColorSpace); got != 96 {
+			t.Fatalf("unsafe.Offsetof(Image{}.ColorSpace) = %d, want 96", got)
+		}
+	} else {
+		if got, want := unsafe.Offsetof(Image{}.ColorSpace), unsafe.Offsetof(Image{}.HostPrivate)+1; got != want {
+			t.Fatalf("32-bit offsetof(Image.ColorSpace) = %d, want %d", got, want)
+		}
 	}
 	if ColorSpaceSRGB != 0 || ColorSpaceDisplayP3 != 1 {
 		t.Fatalf("unexpected ColorSpace enum values: sRGB=%d P3=%d", ColorSpaceSRGB, ColorSpaceDisplayP3)

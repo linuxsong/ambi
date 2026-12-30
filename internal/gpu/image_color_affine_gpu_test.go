@@ -12,11 +12,11 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func renderWithWorkingSpace(t *testing.T, c *Context, sc *scene.Scene, workingSpace webgpu.SurfaceColorSpace) *image.RGBA {
+func renderWithWorkingSpaceRaster(t *testing.T, c *Context, sc *scene.Scene, raster scene.GlyphRasterizer, workingSpace webgpu.SurfaceColorSpace) *image.RGBA {
 	t.Helper()
 	const format = webgpu.TextureFormatRGBA8Unorm
 	w, h := sc.Width, sc.Height
-	if err := c.prepare(sc, nil, w, h, format, workingSpace); err != nil {
+	if err := c.prepare(sc, raster, w, h, format, workingSpace); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	size := webgpu.Extent3D{Width: uint32(w), Height: uint32(h), DepthOrArrayLayers: 1}
@@ -71,6 +71,25 @@ func renderWithWorkingSpace(t *testing.T, c *Context, sc *scene.Scene, workingSp
 		t.Fatalf("MapRead failed: err=%v out=%v", mapErr, out)
 	}
 	return out
+}
+
+func renderWithWorkingSpace(t *testing.T, c *Context, sc *scene.Scene, workingSpace webgpu.SurfaceColorSpace) *image.RGBA {
+	t.Helper()
+	return renderWithWorkingSpaceRaster(t, c, sc, nil, workingSpace)
+}
+
+func solidAlphaMask(w, h int) *image.Alpha {
+	img := image.NewAlpha(image.Rect(0, 0, w, h))
+	for i := range img.Pix {
+		img.Pix[i] = 255
+	}
+	return img
+}
+
+type solidGlyphRaster struct{}
+
+func (solidGlyphRaster) RasterizeGlyph(scene.GlyphKey) (*image.Alpha, int, int, bool) {
+	return solidAlphaMask(8, 8), 0, -8, true
 }
 
 func srgbToLinGo(c float64) float64 {
@@ -138,6 +157,10 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			{"rot45", [2]float32{220, 40}, [2]float32{260, 180}, [4]float32{0.70710677, -0.70710677, 0.70710677, 0.70710677}, 480, 420},
 			{"strong_shear_det_neg01", [2]float32{20, 120}, [2]float32{180, 36}, [4]float32{1.0, 10.0, 0.01, 0.0}, 580, 200},
 			{"mirror_neg_det", [2]float32{360, 60}, [2]float32{280, 160}, [4]float32{-0.9, -0.25, 0.25, 0.9}, 420, 320},
+			{"diag_1000_001", [2]float32{-40, 80}, [2]float32{600, 300}, [4]float32{1000, 0, 0, 0.01}, 320, 200},
+			{"near_singular_w16000", [2]float32{-20, -20}, [2]float32{16000, 128}, [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556}, 320, 240},
+			{"cond_1e6_params_w_det", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{1.37, 1.6303, 1.1371, 1.3531498}, 420, 320},
+			{"rot37_skew89_90", [2]float32{10, 10}, [2]float32{512, 200}, makeRotSkewMatrix(37, 89.90), 420, 320},
 		}
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -298,14 +321,181 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			}
 		}
 
-		// Verify unpremultiply guard handles nonzero RGB with alpha==0 without NaN.
+		// Verify unpremultiply guard returns vec4(0) for alpha==0 poison RGB:
+		// zero bleed on transparent canvas, exact background preserved on non-black clear.
 		poison := solidTestTileRGBA(8, 8, color.RGBA{R: 255, G: 128, B: 64, A: 0})
+		for _, tc := range []struct {
+			name string
+			src  scene.ColorSpace
+			dst  webgpu.SurfaceColorSpace
+			bg   scene.Color
+			want color.RGBA
+		}{
+			{"p3_to_srgb_transparent", scene.ColorSpaceDisplayP3, webgpu.SurfaceColorSpaceSRGB, scene.Color{}, color.RGBA{0, 0, 0, 0}},
+			{"srgb_to_p3_transparent", scene.ColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3, scene.Color{}, color.RGBA{0, 0, 0, 0}},
+			{"p3_to_srgb_nonblack_bg", scene.ColorSpaceDisplayP3, webgpu.SurfaceColorSpaceSRGB, scene.Color{R: 0.25, G: 0.5, B: 0.75, A: 1}, color.RGBA{64, 128, 191, 255}},
+			{"srgb_to_p3_nonblack_bg", scene.ColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3, scene.Color{R: 0.25, G: 0.5, B: 0.75, A: 1}, color.RGBA{86, 126, 187, 255}},
+		} {
+			var sc scene.Scene
+			sc.Reset(16, 16, tc.bg)
+			sc.AddImage(scene.Image{Bounds: scene.Rect{X: 4, Y: 4, W: 8, H: 8}, Src: poison, Key: 2999, Version: 1, Opacity: 1, ColorSpace: tc.src})
+			got := renderWithWorkingSpace(t, ctx, &sc, tc.dst).RGBAAt(8, 8)
+			want := tc.want
+			if tc.dst == webgpu.SurfaceColorSpaceDisplayP3 && tc.bg.A > 0 {
+				p3bg := colorForWorkingSpace(tc.bg, tc.dst)
+				want = color.RGBA{
+					R: uint8(math.Round(float64(p3bg.R) * 255)),
+					G: uint8(math.Round(float64(p3bg.G) * 255)),
+					B: uint8(math.Round(float64(p3bg.B) * 255)),
+					A: 255,
+				}
+			}
+			if !near(got, want, 1) {
+				t.Fatalf("%s poison pixel = %v, want %v", tc.name, got, want)
+			}
+		}
+	})
+
+	t.Run(label+"/display_p3_vector_primitives_and_nested_layer", func(t *testing.T) {
+		ctx := newCtx(t)
+		clearCol := scene.Color{R: 0.2, G: 0.4, B: 0.8, A: 1}
+		quadFill := scene.Color{R: 1, G: 0, B: 0, A: 1}
+		quadBorder := scene.Color{R: 0, G: 1, B: 0, A: 1}
+		shadowCol := scene.Color{R: 1, G: 0, B: 0, A: 1}
+		maskCol := scene.Color{R: 0, G: 0, B: 1, A: 1}
+		glyphCol := scene.Color{R: 1, G: 0, B: 0, A: 1}
+		gradCol := scene.Color{R: 0.5, G: 0, B: 0, A: 0.5} // premul red a=0.5
+
+		toRGBA := func(c scene.Color) color.RGBA {
+			return color.RGBA{
+				R: uint8(math.Round(float64(c.R) * 255)),
+				G: uint8(math.Round(float64(c.G) * 255)),
+				B: uint8(math.Round(float64(c.B) * 255)),
+				A: uint8(math.Round(float64(c.A) * 255)),
+			}
+		}
 		var sc scene.Scene
-		sc.Reset(16, 16, scene.Color{})
-		sc.AddImage(scene.Image{Bounds: scene.Rect{X: 4, Y: 4, W: 8, H: 8}, Src: poison, Key: 2999, Version: 1, Opacity: 1, ColorSpace: scene.ColorSpaceDisplayP3})
-		got := renderWithWorkingSpace(t, ctx, &sc, webgpu.SurfaceColorSpaceSRGB).RGBAAt(8, 8)
-		if got.A != 0 {
-			t.Fatalf("alpha==0 poison leaked alpha=%d, want 0", got.A)
+		sc.Reset(96, 64, clearCol)
+		// Quad with border
+		sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 2, Y: 2, W: 20, H: 20}, Fill: quadFill, BorderColor: quadBorder, BorderWidth: 3})
+		// Shadow (opaque core under small blur)
+		sc.AddShadow(scene.Shadow{Bounds: scene.Rect{X: 26, Y: 2, W: 20, H: 20}, Blur: 1, Color: shadowCol})
+		// Mask
+		sc.AddMask(scene.Mask{X: 50, Y: 2, Src: solidAlphaMask(12, 12), Key: 4001, Color: maskCol})
+		// Glyph
+		sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 65, Size: 12}, X: 68, Y: 14, Color: glyphCol})
+		// Premultiplied GradMask over transparent-cleared region? Put over clearCol, check against CPU blend.
+		sc.AddGradMask(scene.GradMask{X: 2, Y: 30, Src: solidAlphaMask(16, 16), Key: 4002, T0: 0, GX: 0, GY: 0, Opacity: 1, C0: gradCol, C1: gradCol})
+		// Nested offscreen layer holding a red quad (must convert once, never double-convert).
+		sc.PushLayer(scene.Layer{Bounds: scene.Rect{X: 26, Y: 30, W: 24, H: 24}, Opacity: 1, Scale: 1})
+		sc.PushLayer(scene.Layer{Bounds: scene.Rect{X: 28, Y: 32, W: 20, H: 20}, Opacity: 1, Scale: 1})
+		sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 30, Y: 34, W: 16, H: 16}, Fill: quadFill})
+		sc.PopLayer()
+		sc.PopLayer()
+
+		out := renderWithWorkingSpaceRaster(t, ctx, &sc, solidGlyphRaster{}, webgpu.SurfaceColorSpaceDisplayP3)
+		check := func(name string, x, y int, want color.RGBA) {
+			got := out.RGBAAt(x, y)
+			if !near(got, want, 2) {
+				t.Fatalf("%s at (%d,%d): got=%v want=%v", name, x, y, got, want)
+			}
+		}
+		check("clear", 90, 58, toRGBA(colorForWorkingSpace(clearCol, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("quad_fill", 12, 12, toRGBA(colorForWorkingSpace(quadFill, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("quad_border", 3, 12, toRGBA(colorForWorkingSpace(quadBorder, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("shadow_core", 36, 12, toRGBA(colorForWorkingSpace(shadowCol, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("mask", 56, 8, toRGBA(colorForWorkingSpace(maskCol, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("glyph", 72, 10, toRGBA(colorForWorkingSpace(glyphCol, webgpu.SurfaceColorSpaceDisplayP3)))
+		check("nested_layer_quad", 38, 42, toRGBA(colorForWorkingSpace(quadFill, webgpu.SurfaceColorSpaceDisplayP3)))
+		// GradMask premul red (a=0.5) over P3-converted clearCol.
+		bgP3 := colorForWorkingSpace(clearCol, webgpu.SurfaceColorSpaceDisplayP3)
+		pmP3 := premulColorForWorkingSpace(gradCol, webgpu.SurfaceColorSpaceDisplayP3)
+		wantGrad := toRGBA(scene.Color{
+			R: pmP3.R + bgP3.R*(1-pmP3.A),
+			G: pmP3.G + bgP3.G*(1-pmP3.A),
+			B: pmP3.B + bgP3.B*(1-pmP3.A),
+			A: 1,
+		})
+		check("grad_mask_premul", 10, 38, wantGrad)
+	})
+
+	t.Run(label+"/nearest_affine_tiled_srcrect_srgb_to_p3", func(t *testing.T) {
+		ctx := newCtx(t)
+		src := image.NewRGBA(image.Rect(0, 0, 600, 128))
+		for y := range 128 {
+			for x := range 600 {
+				col := color.RGBA{R: 255, G: 0, B: 0, A: 255}
+				if x >= 300 {
+					col = color.RGBA{R: 0, G: 255, B: 0, A: 255}
+				}
+				src.SetRGBA(x, y, col)
+			}
+		}
+		img := scene.Image{
+			Bounds:     scene.Rect{X: 160, Y: 20, W: 240, H: 80},
+			SrcRect:    scene.Rect{X: 100, Y: 10, W: 400, H: 100},
+			Src:        src,
+			Key:        5100,
+			Version:    1,
+			Affine:     [4]float32{0.8, -0.6, 0.6, 0.8},
+			HasAffine:  true,
+			Opacity:    1,
+			Filter:     scene.FilterNearest,
+			ColorSpace: scene.ColorSpaceSRGB,
+		}
+		var refSc scene.Scene
+		refSc.Reset(400, 320, scene.Color{})
+		refSc.AddImage(img)
+		refOut := renderWithWorkingSpace(t, ctx, &refSc, webgpu.SurfaceColorSpaceDisplayP3)
+
+		tiledCtx := newCtx(t)
+		tiledCtx.cache.maxTexDim = 256
+		tiledOut := renderWithWorkingSpace(t, tiledCtx, &refSc, webgpu.SurfaceColorSpaceDisplayP3)
+		rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
+		if maxDiff > 1 {
+			t.Fatalf("nearest+affine+tiled+SrcRect+P3 mismatch: rmse=%.4f maxDiff=%d at (%d,%d) ref=%v got=%v",
+				rmse, maxDiff, wx, wy, refOut.RGBAAt(wx, wy), tiledOut.RGBAAt(wx, wy))
+		}
+		// Spot-check transformed P3 red pixel inside SrcRect left half (local x=60, y=40).
+		lx, ly := 60.0, 40.0
+		px := int(math.Floor(160 + 0.8*lx - 0.6*ly))
+		py := int(math.Floor(20 + 0.6*lx + 0.8*ly))
+		wantRedP3 := cpuColorXform(color.RGBA{R: 255, G: 0, B: 0, A: 255}, imageColorSRGBToP3)
+		if got := tiledOut.RGBAAt(px, py); !near(got, wantRedP3, 2) {
+			t.Fatalf("transformed P3 red at (%d,%d) = %v, want %v", px, py, got, wantRedP3)
+		}
+	})
+
+	t.Run(label+"/layer_pool_alternating_srgb_p3_reuse", func(t *testing.T) {
+		ctx := newCtx(t)
+		build := func() *scene.Scene {
+			var sc scene.Scene
+			sc.Reset(64, 64, scene.Color{})
+			sc.PushLayer(scene.Layer{Bounds: scene.Rect{X: 8, Y: 8, W: 32, H: 32}, Opacity: 1, Scale: 1})
+			sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 12, Y: 12, W: 24, H: 24}, Fill: scene.Color{R: 1, G: 0, B: 0, A: 1}})
+			sc.PopLayer()
+			return &sc
+		}
+		wantSRGB := color.RGBA{R: 255, G: 0, B: 0, A: 255}
+		wantP3 := cpuColorXform(wantSRGB, imageColorSRGBToP3)
+		for i := range 4 {
+			ws := webgpu.SurfaceColorSpaceSRGB
+			want := wantSRGB
+			if i%2 == 1 {
+				ws = webgpu.SurfaceColorSpaceDisplayP3
+				want = wantP3
+			}
+			out := renderWithWorkingSpace(t, ctx, build(), ws)
+			if got := out.RGBAAt(24, 24); !near(got, want, 2) {
+				t.Fatalf("iter %d ws=%v layer pixel = %v, want %v", i, ws, got, want)
+			}
+			// Transparent pixel outside the quad must remain zero (no stale pooled residue).
+			if got := out.RGBAAt(2, 2); got != (color.RGBA{0, 0, 0, 0}) {
+				t.Fatalf("iter %d ws=%v outside pixel = %v, want transparent", i, ws, got)
+			}
+		}
+		if len(ctx.layerPool) != 1 {
+			t.Fatalf("layerPool len = %d, want 1 reused format-keyed texture", len(ctx.layerPool))
 		}
 	})
 }

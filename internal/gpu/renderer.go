@@ -266,6 +266,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err := validateScene(sc); err != nil {
 		return err
 	}
+	c.mainClear = colorForWorkingSpace(sc.Clear, workingSpace)
 	c.cache.frame++
 	c.planLayers(sc)
 	if len(c.pages) > maxLayerPages {
@@ -527,11 +528,13 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 						params[3] = float32(float64(q.Bounds.Y) + float64(t.dy) + float64(q.Bounds.H)*0.5)
 					}
 				}
+				fill := colorForWorkingSpace(q.Fill, workingSpace)
+				border := colorForWorkingSpace(q.BorderColor, workingSpace)
 				idx := uint32(len(c.quadData))
 				c.quadData = append(c.quadData, quadInstance{
 					rect:   rect,
-					fill:   [4]float32{q.Fill.R, q.Fill.G, q.Fill.B, q.Fill.A},
-					border: [4]float32{q.BorderColor.R, q.BorderColor.G, q.BorderColor.B, q.BorderColor.A},
+					fill:   [4]float32{fill.R, fill.G, fill.B, fill.A},
+					border: [4]float32{border.R, border.G, border.B, border.A},
 					radii:  radii,
 					params: params,
 					edges:  edges,
@@ -577,10 +580,11 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				if !shown {
 					continue
 				}
+				shCol := colorForWorkingSpace(sh.Color, workingSpace)
 				idx := uint32(len(c.shadowData))
 				c.shadowData = append(c.shadowData, shadowInstance{
 					rect:   rect,
-					color:  [4]float32{sh.Color.R, sh.Color.G, sh.Color.B, sh.Color.A},
+					color:  [4]float32{shCol.R, shCol.G, shCol.B, shCol.A},
 					radii:  sr,
 					params: [4]float32{sigma, clipIndex, 0, 0},
 				})
@@ -630,11 +634,12 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				if !shown {
 					continue
 				}
+				mCol := colorForWorkingSpace(m.Color, workingSpace)
 				idx := uint32(len(c.maskData))
 				c.maskData = append(c.maskData, glyphInstance{
 					rect:  rect,
 					uv:    [4]float32{float32(sx), float32(sy), clipIndex, 0},
-					color: [4]float32{m.Color.R, m.Color.G, m.Color.B, m.Color.A},
+					color: [4]float32{mCol.R, mCol.G, mCol.B, mCol.A},
 				})
 				c.maskRefs = append(c.maskRefs, e.page)
 				if !disableBatching {
@@ -645,7 +650,7 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				c.ranges = append(c.ranges, cmdRange{kind: scene.CmdMasks, pass: t.pass, start: uint32(start), end: uint32(len(c.maskData))})
 			}
 		case scene.CmdGradMasks:
-			if err := c.buildGradMaskCmd(sc, &t, cmd, width, height); err != nil {
+			if err := c.buildGradMaskCmd(sc, &t, cmd, width, height, workingSpace); err != nil {
 				return false, err
 			}
 		case scene.CmdGlyphs:
@@ -689,10 +694,13 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				if !shown {
 					continue
 				}
+				// glyphKey intentionally consumed the original sRGB g.Color for
+				// luminance tone bucketing; convert only the emitted vertex color.
+				gCol := colorForWorkingSpace(g.Color, workingSpace)
 				c.glyphData = append(c.glyphData, glyphInstance{
 					rect:  rect,
 					uv:    [4]float32{float32(e.x), float32(e.y), clipIndex, 0},
-					color: [4]float32{g.Color.R, g.Color.G, g.Color.B, g.Color.A},
+					color: [4]float32{gCol.R, gCol.G, gCol.B, gCol.A},
 				})
 				if !disableBatching {
 					if gBarrier {
@@ -734,7 +742,7 @@ func gradMaskFinite(m *scene.GradMask) bool {
 		!math.IsNaN(float64(m.C1.A)) && !math.IsInf(float64(m.C1.A), 0)
 }
 
-func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd, width, height int) error {
+func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd, width, height int, workingSpace webgpu.SurfaceColorSpace) error {
 	start := len(c.gradMaskData)
 	for i := cmd.Start; i < cmd.End; i++ {
 		m := &sc.GradMasks[i]
@@ -760,13 +768,15 @@ func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd
 		if !shown {
 			continue
 		}
+		c0 := premulColorForWorkingSpace(m.C0, workingSpace)
+		c1 := premulColorForWorkingSpace(m.C1, workingSpace)
 		idx := uint32(len(c.gradMaskData))
 		c.gradMaskData = append(c.gradMaskData, gradMaskInstance{
 			rect: rect,
 			uv:   [4]float32{float32(sx), float32(sy), clipIndex, 0},
 			grad: [4]float32{m.T0, m.GX, m.GY, min(m.Opacity, 1)},
-			c0:   [4]float32{m.C0.R, m.C0.G, m.C0.B, m.C0.A},
-			c1:   [4]float32{m.C1.R, m.C1.G, m.C1.B, m.C1.A},
+			c0:   [4]float32{c0.R, c0.G, c0.B, c0.A},
+			c1:   [4]float32{c1.R, c1.G, c1.B, c1.A},
 		})
 		c.gradMaskRefs = append(c.gradMaskRefs, e.page)
 		if !disableBatching {
@@ -779,7 +789,7 @@ func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd
 	return nil
 }
 
-func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disableBatching bool, workingSpace webgpu.SurfaceColorSpace) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
+func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disableBatching bool, workingSpace webgpu.SurfaceColorSpace, targetW, targetH int) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
 	texW, texH := float64(e.extent.Width), float64(e.extent.Height)
 	sx0, sy0, sx1, sy1 := 0.0, 0.0, texW, texH
 	if img.SrcRect != (scene.Rect{}) {
@@ -825,7 +835,7 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 	}
 
 	localBounds := [4]float32{0, 0, rect[2], rect[3]}
-	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, localBounds, img.Affine, 0)
+	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, localBounds, img.Affine, 0, targetW, targetH)
 	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
 	}
@@ -928,7 +938,7 @@ func (c *Context) encode(enc webgpu.CommandEncoder, view webgpu.TextureView, for
 		}
 		c.stats.LayerPasses++
 	}
-	return c.renderPass(enc, view, sc.Clear, 0, main, p, width, height, sc)
+	return c.renderPass(enc, view, c.mainClear, 0, main, p, width, height, sc)
 }
 
 // writeViewport writes the shared 16-byte uniform from persistent storage.

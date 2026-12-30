@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "01e14990b6d2208d8f0cc90bad540be166be7faf0cf54ce023b14cdb23f1488b",
-  "expected_spirv_sha256": "e0b34edcd28325933ea4d3d2c7f2f21589606d05b93efa8b53cc7b96c1e414a3",
+  "expected_wgsl_sha256": "6fd32022ba8d97f0237a0ad7825f972105541636536e4d2805e12b456bfb2451",
+  "expected_spirv_sha256": "2b2f7cc4b49eb5faf261adfc62bc9b9e4a5582809f8d399e50c3397363912ea8",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "reflect_args": [
@@ -102,7 +102,7 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "ce703cc0f89b2c9f3d1b4e8558e99c5b937c1264ab0f47bd259666d28d4e9d39",
+      "sha256": "657a2e8ed3608bbb78b7715de0f00a1add2333248b2671b9b511b72cbad35830",
       "registers": [
         "s1",
         "t0",
@@ -137,7 +137,7 @@
           "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "0db6f8ea8bd3df1ed5e1b4edc43ee8c3f00ec805ebdea87913963672cfb80aba"
+      "reflect_sha256": "6d6954c8d69d831868b4120fff85303316842266a50820ee2505468119ae0836"
     },
     {
       "stage": "fragment",
@@ -272,7 +272,7 @@
       "stage": "vertex",
       "entry": "vs_image",
       "file": "vertex_vs_image.hlsl",
-      "sha256": "6a81a9dae32ff4a2ade962085f44a7051d37caa88845fe6b87cbf195b948eb5f",
+      "sha256": "b8082e4d09730381c56970a3f443fb97eb0c815a6ab85273b3126044a67ae220",
       "registers": [
         "b0"
       ],
@@ -285,11 +285,11 @@
           "kind": "cbuffer",
           "register": "b0",
           "bind_point": 0,
-          "reflect_name": "_15_14",
+          "reflect_name": "_16_15",
           "min_cb_bytes": 16
         }
       ],
-      "reflect_sha256": "8832e2427f2ea1822f5239f64314322ef5a99f0b4fbf9486670252d7de5535b5"
+      "reflect_sha256": "5503192e56397abc05df96843b907f8ab23102161fd6b7694c0af4a3d2924d0b"
     },
     {
       "stage": "vertex",

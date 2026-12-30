@@ -881,12 +881,6 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false
 		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
-			if st.deferredHandleAuditNeeded && p.validateFinalLiveTreeUniqueHandles(st) {
-				p.rollbackEditableCaretRevealRound(st)
-				st.mainRecovered = true
-				st.mainPostLayoutChanged = false
-				continue
-			}
 			return p.tree.rootNode()
 		}
 		p.rollbackEditableCaretRevealRound(st)
@@ -1132,7 +1126,7 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 		s.queue = s.queue[:0]
 		if p.scanMainLayerForOverlaySeed(root, s) {
 			markHandleOwnershipChanged(tx)
-			if p.validateFinalLiveTreeUniqueHandles(tx) {
+			if p.validateMainDomainUniqueHandles(tx) {
 				ctx.res.mainRecovered = true
 				ctx.res.needMainRestart = true
 				return
@@ -1540,7 +1534,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	}
 	// Publish all surviving handles in this Overlay layer (including short-circuited
 	// and budget-truncated VirtualScroll rows) for downstream overlays in this frame.
-	publishLiveSubtreeToOverlayMaps(p.tree, s, ovNode.id, overlayContentChildren(ovNode))
+	publishOverlayLayerFullToMaps(p.tree, s, ovNode.id, overlayContentChildren(ovNode))
 	if shouldForceDismissTopologyARetry(ovNode, ov) {
 		p.forceDismissTopologyAOverlay(ovNode, ov, s, ctx, tx)
 		return ovStepRejectedOrInactive
@@ -2918,6 +2912,21 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 }
 
 func (p *framePipeline) recoverBoundaryCascadeTxWithMode(start *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState, extraPurged *purgedFaultMeta) {
+	p.recoverBoundaryCascadeTxWithHook(start, err, baseTheme, baseDir, seedMode, s, tx, extraPurged, nil, nil)
+}
+
+func (p *framePipeline) recoverBoundaryCascadeTxWithHook(
+	start *RenderNode,
+	err error,
+	baseTheme *Theme,
+	baseDir LayoutDirection,
+	seedMode boundarySeedMode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	extraPurged *purgedFaultMeta,
+	prefixStopVS *RenderNode,
+	onBeforeRecover func(bn *RenderNode),
+) {
 	curNode := start
 	curErr := err
 	for {
@@ -2929,7 +2938,10 @@ func (p *framePipeline) recoverBoundaryCascadeTxWithMode(start *RenderNode, err 
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, s, tx, extraPurged); fbErr != nil {
+		if onBeforeRecover != nil {
+			onBeforeRecover(bn)
+		}
+		if fbErr := p.recoverBoundaryTxWithPrefix(bn, routedErr, baseTheme, baseDir, seedMode, s, tx, extraPurged, prefixStopVS, false); fbErr != nil {
 			extraPurged = nil
 			curNode = bn.parentPtr
 			curErr = fbErr

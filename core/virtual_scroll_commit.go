@@ -594,7 +594,7 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 			return false, p.collectFailedAncestors(bn.parentPtr, vsNode, routedErr)
 		}
 		p.frameRecoveryRounds++
-		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, seedAllLiveTree, s, st, nil)
+		fbErr := p.recoverBoundaryTxWithPrefix(bn, routedErr, appTheme, dir, seedMainDomainLive, s, st, nil, vsNode, true)
 		if fbErr == nil {
 			return true, nil
 		}
@@ -1022,15 +1022,17 @@ func (p *framePipeline) finalizeContainerEscapeRecovery(
 	if vsNode != nil {
 		start = vsNode.parentPtr
 	}
-	p.recoverBoundaryCascadeTxWithMode(
+	p.recoverBoundaryCascadeTxWithHook(
 		start,
 		recoveredToError(caught),
 		p.tree.app.Theme(),
 		p.tree.effectiveLayoutDir(),
-		seedAllLiveTree,
+		seedMainDomainLive,
 		s,
 		st,
 		extraPurged,
+		vsNode,
+		nil,
 	)
 	pass.needMainRestart = true
 }

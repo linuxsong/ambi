@@ -139,25 +139,61 @@ func TestVirtualScrollD4720FourEntryContracts(t *testing.T) {
 	hcA.app.phase = prevPhase
 
 	// Entry 3: Read entries guard expired/live transient contexts via isTransientReadContext
-	// without subscribing on expired contexts while enforcing cross-app checks.
+	// without subscribing on expired contexts and without mutating Computed/Selector/Tracker caches or versions.
 	src := NewState(7)
 	comp := NewComputed(func(rc ReadContext) int { return src.Get(rc) * 2 })
 	sel := NewSelector(func(rc ReadContext) int { return src.Get(rc) })
 	var tracker ReadTracker
-	tracker.Track(hcA.win.pipeline.tree.baseCx(), func(rc ReadContext) { _ = src.Get(rc) })
-	if got := comp.Get(expiredCx); got != 14 {
-		t.Fatalf("comp.Get(expiredCx) = %d, want 14", got)
+	baseCxA := hcA.win.pipeline.tree.baseCx()
+	// Prime comp, sel, and tracker on a live App context so caches/versions are established.
+	if got := comp.Get(baseCxA); got != 14 {
+		t.Fatalf("primed comp.Get = %d, want 14", got)
 	}
-	if !sel.Is(expiredCx, 7) {
-		t.Fatal("sel.Is(expiredCx, 7) = false, want true")
+	if !sel.Is(baseCxA, 7) {
+		t.Fatal("primed sel.Is(7) = false, want true")
 	}
-	if ver := tracker.Version(expiredCx); ver != 0 {
-		t.Fatalf("tracker.Version(expiredCx) = %d, want 0", ver)
+	tracker.Track(baseCxA, func(rc ReadContext) { _ = src.Get(rc) })
+	compVerBefore := comp.core.version
+	compValBefore := comp.value
+	selActiveBefore := sel.activeKey
+	trackerVerBefore := tracker.version
+
+	// Mutate src so comp/sel/tracker become stale, then attach an active readRecorder to expiredCx.
+	src.Set(9)
+	var expRec readRecorder
+	expRec.readScope = true
+	expiredCx.readTarget = &expRec
+	defer func() { expiredCx.readTarget = nil }()
+
+	if got := src.Get(expiredCx); got != 9 {
+		t.Fatalf("src.Get(expiredCx) = %d, want 9", got)
+	}
+	if got := comp.Get(expiredCx); got != 18 {
+		t.Fatalf("comp.Get(expiredCx) = %d, want 18", got)
+	}
+	if !sel.Is(expiredCx, 9) {
+		t.Fatal("sel.Is(expiredCx, 9) = false, want true")
+	}
+	if ver := tracker.Version(expiredCx); ver != trackerVerBefore+1 {
+		t.Fatalf("tracker.Version(expiredCx) = %d, want %d (read-only bumped view without mutating tracker.version)", ver, trackerVerBefore+1)
+	}
+	if len(expRec.reads) != 0 {
+		t.Fatalf("expiredCx read must record 0 subscriptions even with live readRecorder, got %d", len(expRec.reads))
+	}
+	if comp.core.version != compVerBefore || comp.value != compValBefore {
+		t.Fatalf("expiredCx read mutated Computed cache/version: ver %d->%d val %d->%d",
+			compVerBefore, comp.core.version, compValBefore, comp.value)
+	}
+	if sel.activeKey != selActiveBefore {
+		t.Fatalf("expiredCx read mutated Selector activeKey: %d -> %d", selActiveBefore, sel.activeKey)
+	}
+	if tracker.version != trackerVerBefore {
+		t.Fatalf("expiredCx read mutated ReadTracker version: %d -> %d", trackerVerBefore, tracker.version)
 	}
 	appB.Batch(func() {
 		assertCrossAppPanic(t, "expired-State.Get", func() { _ = src.Get(expiredCx) })
 		assertCrossAppPanic(t, "expired-Computed.Get", func() { _ = comp.Get(expiredCx) })
-		assertCrossAppPanic(t, "expired-Selector.Is", func() { _ = sel.Is(expiredCx, 7) })
+		assertCrossAppPanic(t, "expired-Selector.Is", func() { _ = sel.Is(expiredCx, 9) })
 		assertCrossAppPanic(t, "expired-Tracker.Version", func() { _ = tracker.Version(expiredCx) })
 	})
 

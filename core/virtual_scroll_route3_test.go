@@ -2309,6 +2309,7 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		dep := NewState(10)
 		var capturedSub *nodeSubscriber
 		var outerErr error
+		var fbSawCleanSub, onErrSawCleanSub bool
 
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: ErrorBoundary(
@@ -2328,8 +2329,18 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 						},
 					}).ID("p2-1-vs").Style(vsBoxStyle(100, 40))
 				},
-				func(_ error, _ func()) Element { return Div().ID("p2-1-fb") },
-			).OnError(func(err error) { outerErr = err }),
+				func(_ error, _ func()) Element {
+					if capturedSub != nil && !capturedSub.recording && len(capturedSub.nextReads.reads) == 0 {
+						fbSawCleanSub = true
+					}
+					return Div().ID("p2-1-fb")
+				},
+			).OnError(func(err error) {
+				outerErr = err
+				if capturedSub != nil && !capturedSub.recording && len(capturedSub.nextReads.reads) == 0 {
+					onErrSawCleanSub = true
+				}
+			}),
 			Width:                120,
 			Height:               60,
 			VerifyIncremental:    false,
@@ -2354,7 +2365,8 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 			t.Fatalf("expected capturedSub recycled into vc.freeRowSubs, got len=%d", len(vc.freeRowSubs))
 		}
 
-		// Frame 3: re-grow to 1 row and panic inside BuildItem after reading dep (end-to-end verification).
+		// Frame 3: re-grow to 1 row and panic inside BuildItem after reading dep.
+		// Verify teardownUncommittedStep1 aborted capturedSub.recording BEFORE fallback/OnError ran.
 		hc.Run(func(any) {
 			hc.app.Batch(func() {
 				count.Set(1)
@@ -2363,6 +2375,10 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		})
 		if outerErr == nil || !strings.Contains(outerErr.Error(), "stage1-build-panic") {
 			t.Fatalf("expected outer ErrorBoundary to catch stage1-build-panic, got %v", outerErr)
+		}
+		if !fbSawCleanSub || !onErrSawCleanSub {
+			t.Fatalf("teardownUncommittedStep1 must abort pooled subscriber recording before fallback/OnError: fb=%v onErr=%v",
+				fbSawCleanSub, onErrSawCleanSub)
 		}
 		if capturedSub.recording || len(capturedSub.nextReads.reads) != 0 {
 			t.Fatalf("pooled subscriber leaked active recording after Stage 1 BuildItem panic: recording=%v nextReads=%d",

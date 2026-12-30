@@ -1,5 +1,7 @@
 package core
 
+import "maps"
+
 // markHandleOwnershipChanged records that node mount/unmount/replacement or
 // 5-handle ownership may have changed during this frame, scheduling the single
 // final live-tree uniqueness scan before summary/paint.
@@ -41,9 +43,26 @@ func (p *framePipeline) validateFinalLiveTreeUniqueHandles(st *presentRestartSta
 	if p == nil || p.tree == nil || st == nil || !st.deferredHandleAuditNeeded {
 		return false
 	}
+	return p.runHandleUniquenessAudit(st, true)
+}
+
+// validateMainDomainUniqueHandles arbitrates conflicts inside the Main domain
+// before Phase 3c runs overlays (stopping at Overlay hosts, seeding with
+// seedMainDomainLive, and preserving st.deferredHandleAuditNeeded for the
+// end-of-frame full-tree scan).
+func (p *framePipeline) validateMainDomainUniqueHandles(st *presentRestartState) bool {
+	if p == nil || p.tree == nil || st == nil {
+		return false
+	}
+	return p.runHandleUniquenessAudit(st, false)
+}
+
+func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, includeOverlays bool) bool {
 	root := p.tree.rootNode()
 	if root == nil || root.flags&flagDead != 0 {
-		st.deferredHandleAuditNeeded = false
+		if includeOverlays {
+			st.deferredHandleAuditNeeded = false
+		}
 		return false
 	}
 	sc := &p.postLayoutScratch
@@ -59,34 +78,49 @@ func (p *framePipeline) validateFinalLiveTreeUniqueHandles(st *presentRestartSta
 		}
 	}
 
-	dupNode, dupErr := p.scanFinalLiveTreeOrder(root, sc)
+	dupNode, dupErr := p.scanLiveTreeHandlesOrder(root, sc, includeOverlays)
 	if dupErr == nil {
-		st.deferredHandleAuditNeeded = false
+		if includeOverlays {
+			st.deferredHandleAuditNeeded = false
+		}
 		return false
 	}
 	var start *RenderNode
 	if dupNode != nil {
 		start = dupNode.parentPtr
 	}
-	if bn, _ := p.findEnclosingBoundary(start, nil, dupErr); bn != nil {
-		recordVisitedAuditBoundaryTombstones(bn, dupNode, sc.auditGKs, st)
-	}
+	// Capture enclosingVS and visited auditGKs BEFORE the first unmount so
+	// multi-level ErrorBoundary cascades record tombstones for every level's
+	// visited GlobalKeys prior to unloading bn.children.
+	enclosingVS := enclosingVirtualScrollInDomain(dupNode)
+	visitedGKs := maps.Clone(sc.auditGKs)
 	sc.clearAuditMaps()
-	p.recoverBoundaryCascadeTxWithMode(start, dupErr, st.baseTheme, st.baseDir, seedAllLiveTree, nil, st, nil)
+	seedMode := seedAllLiveTree
+	if !includeOverlays {
+		seedMode = seedMainDomainLive
+	}
+	onBeforeRecover := func(bn *RenderNode) {
+		recordVisitedAuditBoundaryTombstones(bn, enclosingVS, visitedGKs, st)
+	}
+	p.recoverBoundaryCascadeTxWithHook(start, dupErr, st.baseTheme, st.baseDir, seedMode, nil, st, nil, nil, onBeforeRecover)
 	return true
 }
 
-// scanFinalLiveTreeOrder scans the live tree in exact materialization order
+// scanLiveTreeHandlesOrder scans the live tree in exact materialization order
 // matching Cold Oracle:
 //  1. Main non-deferred shell -> Main VirtualScroll DFS (each VS scans all of
 //     its own direct row shells before descending into nested VS hosts).
-//  2. Active overlays in tree.overlays order (each Overlay shell -> its VS DFS).
-func (p *framePipeline) scanFinalLiveTreeOrder(root *RenderNode, sc *postLayoutScratch) (*RenderNode, error) {
+//  2. When includeOverlays is true, active overlays in tree.overlays order
+//     (each Overlay shell -> its VS DFS).
+func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayoutScratch, includeOverlays bool) (*RenderNode, error) {
 	if dupNode, err := p.scanLayerNonDeferredShell(root, sc); err != nil {
 		return dupNode, err
 	}
 	if dupNode, err := p.scanLayerVirtualScrollDFS(root, sc); err != nil {
 		return dupNode, err
+	}
+	if !includeOverlays {
+		return nil, nil
 	}
 	for _, ovID := range p.tree.overlays {
 		ovNode := p.tree.arena.resolve(ovID)
@@ -162,11 +196,10 @@ func (p *framePipeline) scanLayerVirtualScrollDFS(n *RenderNode, sc *postLayoutS
 	return nil, nil
 }
 
-func recordVisitedAuditBoundaryTombstones(bn, dupNode *RenderNode, visitedGKs map[GlobalKey]NodeID, st *presentRestartState) {
+func recordVisitedAuditBoundaryTombstones(bn, enclosingVS *RenderNode, visitedGKs map[GlobalKey]NodeID, st *presentRestartState) {
 	if bn == nil || st == nil {
 		return
 	}
-	enclosingVS := enclosingVirtualScrollInDomain(dupNode)
 	escapeWholeVS := enclosingVS != nil && bn != enclosingVS && !isDescendantOrSelf(bn, enclosingVS)
 	if len(visitedGKs) == 0 && !escapeWholeVS {
 		return
@@ -263,9 +296,35 @@ func (p *framePipeline) auditSingleNodeHandles(n *RenderNode, sc *postLayoutScra
 
 // --- Read/Write-Separated Overlay Scratch Map Primitives ---
 
-// publishLiveSubtreeToOverlayMaps publishes handles of live nodes anchored in
-// ownerOverlayID into overlay scratch maps without overwriting GlobalKey tombstones.
+// publishLiveSubtreeToOverlayMaps publishes handles of live non-deferred shell
+// nodes anchored in ownerOverlayID into overlay scratch maps without overwriting
+// GlobalKey tombstones or descending into deferred hosts (Overlay/VirtualScroll).
 func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
+	if t == nil || s == nil || len(roots) == 0 {
+		return
+	}
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 || enclosingOverlayID(n) != ownerOverlayID {
+			return
+		}
+		publishSingleNodeToOverlayMaps(s, ownerOverlayID, n)
+		if n.isDeferredReconcileHost() {
+			return
+		}
+		for _, ch := range n.children {
+			walk(ch)
+		}
+	}
+	for _, r := range roots {
+		walk(r)
+	}
+}
+
+// publishOverlayLayerFullToMaps publishes all live handles inside an overlay
+// layer (non-deferred shell + surviving VirtualScroll rows, stopping at nested
+// Overlay hosts) once the overlay layer has finished post-layout.
+func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
 	if t == nil || s == nil || len(roots) == 0 {
 		return
 	}
@@ -284,6 +343,25 @@ func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverl
 	}
 	for _, r := range roots {
 		walk(r)
+	}
+}
+
+// publishLiveVirtualRowsInOverlayDFS publishes committed VirtualScroll rows in
+// a clean/pruned Overlay subtree in exact single-container DFS order so Hot
+// clean prefixes match Cold full-rebuild s.frame* prefixes identically.
+func publishLiveVirtualRowsInOverlayDFS(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, n *RenderNode) {
+	if t == nil || s == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() || enclosingOverlayID(n) != ownerOverlayID {
+		return
+	}
+	if n.kind == kindVirtualScroll {
+		publishLiveSubtreeToOverlayMaps(t, s, ownerOverlayID, n.children)
+		for _, ch := range n.children {
+			publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch)
+		}
+		return
+	}
+	for _, ch := range n.children {
+		publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch)
 	}
 }
 

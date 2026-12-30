@@ -498,6 +498,9 @@ func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *over
 		return
 	}
 	if !p.shouldDescendVirtualScrollNode(n) {
+		if s != nil {
+			publishLiveVirtualRowsInOverlayDFS(p.tree, s, pass.domainOverlayID, n)
+		}
 		return
 	}
 	if n.kind != kindVirtualScroll {
@@ -523,6 +526,9 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 	}
 	sc := &p.postLayoutScratch
 	if !virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
+		if s != nil {
+			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+		}
 		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 		return
 	}
@@ -572,7 +578,6 @@ func (p *framePipeline) handleVirtualScrollDepthLimit(st *presentRestartState, v
 
 func (p *framePipeline) handleVirtualScrollBudgetTruncated(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
 	sc := &p.postLayoutScratch
-	st.recordTruncatedVS(vsNode.id)
 	if virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
 		p.recordTruncatedVirtualScroll(st, vsNode)
 	}
@@ -588,6 +593,9 @@ func (p *framePipeline) isVirtualScrollBudgetExceeded(st *presentRestartState, p
 func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
 	if p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
+		if s != nil {
+			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+		}
 		vsNode.dirty &^= dirtyPostLayout
 		return
 	}
@@ -608,6 +616,9 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 		return
 	}
 	if plan.shortCircuit {
+		if s != nil {
+			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+		}
 		sc.clearActivePlan()
 		vsNode.dirty &^= dirtyPostLayout
 		return
@@ -666,14 +677,16 @@ func (p *framePipeline) handleSingleContainerPlanPanic(
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	p.recoverBoundaryCascadeTxWithMode(
+	p.recoverBoundaryCascadeTxWithHook(
 		vsNode.parentPtr,
 		recoveredToError(caught),
 		p.tree.app.Theme(),
 		p.tree.effectiveLayoutDir(),
-		seedAllLiveTree,
+		seedMainDomainLive,
 		s,
 		st,
+		nil,
+		vsNode,
 		nil,
 	)
 	pass.needMainRestart = true

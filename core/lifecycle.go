@@ -109,6 +109,7 @@ type boundarySeedMode uint8
 
 const (
 	seedMainOnly boundarySeedMode = iota
+	seedMainDomainLive
 	seedAllActiveOverlays
 	seedAllLiveTree
 )
@@ -122,6 +123,21 @@ func (p *framePipeline) recoverBoundaryTx(
 	s *overlayScratch,
 	tx *presentRestartState,
 	extraPurged *purgedFaultMeta,
+) error {
+	return p.recoverBoundaryTxWithPrefix(bn, err, baseTheme, baseDir, seedMode, s, tx, extraPurged, nil, false)
+}
+
+func (p *framePipeline) recoverBoundaryTxWithPrefix(
+	bn *RenderNode,
+	err error,
+	baseTheme *Theme,
+	baseDir LayoutDirection,
+	seedMode boundarySeedMode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	extraPurged *purgedFaultMeta,
+	prefixStopVS *RenderNode,
+	includeStopRows bool,
 ) error {
 	b := bn.boundaryCold()
 	if b == nil {
@@ -181,7 +197,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	p.seedBoundaryMaps(st, seedMode, s, tx)
+	p.seedBoundaryMaps(st, bn, seedMode, s, tx, prefixStopVS, includeStopRows)
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
@@ -229,29 +245,22 @@ func (p *framePipeline) recoverBoundaryTx(
 	return nil
 }
 
-func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
-	if s != nil && seedMode != seedAllLiveTree {
-		maps.Copy(st.seenGlobalKeys, s.frameGKs)
-		for r, id := range s.frameRefs {
-			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-				st.recordSeenRef(r, id)
-			}
-		}
-		for os, id := range s.frameOverflowStates {
-			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-				st.recordSeenOverflowState(os, id)
-			}
-		}
-		for ts, id := range s.seenTextStates {
-			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-				st.recordSeenTextState(ts, id)
-			}
-		}
-		for c, id := range s.frameScrollControllers {
-			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-				st.recordSeenScrollController(c, id)
-			}
-		}
+func (p *framePipeline) seedBoundaryMaps(
+	st *phase1State,
+	bn *RenderNode,
+	seedMode boundarySeedMode,
+	s *overlayScratch,
+	tx *presentRestartState,
+	prefixStopVS *RenderNode,
+	includeStopRows bool,
+) {
+	if s != nil {
+		p.seedBoundaryMapsFromOverlayScratch(st, s, tx)
+		return
+	}
+	if seedMode == seedMainDomainLive {
+		p.seedMainDomainPrefixMaps(st, bn, prefixStopVS, includeStopRows)
+		seedBoundaryTombstones(st, tx)
 		return
 	}
 	includeDeferred := seedMode == seedAllActiveOverlays || seedMode == seedAllLiveTree
@@ -260,22 +269,7 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		if n == nil || n.flags&flagDead != 0 {
 			return
 		}
-		// Record the overlay host's own handles before deciding whether to descend into its content.
-		if gk := n.globalKey(); gk.Valid() {
-			st.seenGlobalKeys[gk] = n.id
-		}
-		if r := nodeRef(n); r != nil {
-			st.recordSeenRef(r, n.id)
-		}
-		if os := nodeOverflowState(n); os != nil {
-			st.recordSeenOverflowState(os, n.id)
-		}
-		if ts := nodeTextFieldState(n); ts != nil {
-			st.recordSeenTextState(ts, n.id)
-		}
-		if c := nodeScrollController(n); c != nil {
-			st.recordSeenScrollController(c, n.id)
-		}
+		recordNodeHandlesToPhase1Seed(st, n)
 		if n.isDeferredReconcileHost() {
 			if !includeDeferred {
 				return
@@ -291,11 +285,119 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 		}
 	}
 	walk(p.tree.rootNode())
-	if tx != nil {
-		for gk := range tx.tombstoneGKs {
-			st.seenGlobalKeys[gk] = 0
+	seedBoundaryTombstones(st, tx)
+}
+
+func (p *framePipeline) seedBoundaryMapsFromOverlayScratch(st *phase1State, s *overlayScratch, tx *presentRestartState) {
+	maps.Copy(st.seenGlobalKeys, s.frameGKs)
+	for r, id := range s.frameRefs {
+		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			st.recordSeenRef(r, id)
 		}
 	}
+	for os, id := range s.frameOverflowStates {
+		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			st.recordSeenOverflowState(os, id)
+		}
+	}
+	for ts, id := range s.seenTextStates {
+		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			st.recordSeenTextState(ts, id)
+		}
+	}
+	for c, id := range s.frameScrollControllers {
+		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
+			st.recordSeenScrollController(c, id)
+		}
+	}
+	seedBoundaryTombstones(st, tx)
+}
+
+func seedBoundaryTombstones(st *phase1State, tx *presentRestartState) {
+	if tx == nil {
+		return
+	}
+	for gk := range tx.tombstoneGKs {
+		st.seenGlobalKeys[gk] = 0
+	}
+}
+
+func recordNodeHandlesToPhase1Seed(st *phase1State, n *RenderNode) {
+	if gk := n.globalKey(); gk.Valid() {
+		st.seenGlobalKeys[gk] = n.id
+	}
+	if r := nodeRef(n); r != nil {
+		st.recordSeenRef(r, n.id)
+	}
+	if os := nodeOverflowState(n); os != nil {
+		st.recordSeenOverflowState(os, n.id)
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		st.recordSeenTextState(ts, n.id)
+	}
+	if c := nodeScrollController(n); c != nil {
+		st.recordSeenScrollController(c, n.id)
+	}
+}
+
+// seedMainDomainPrefixMaps seeds the exact Main-domain Cold materialization
+// prefix (independent of dirty flags):
+//  1. All live Main non-deferred shell nodes (stopping at Overlay and VS hosts).
+//  2. Main VirtualScroll containers in single-container DFS order up to stopNode
+//     (never entering Overlay content and never scanning VS siblings after stopNode).
+func (p *framePipeline) seedMainDomainPrefixMaps(st *phase1State, bn, prefixStopVS *RenderNode, includeStopRows bool) {
+	root := p.tree.rootNode()
+	seedNonDeferredShellToPhase1(root, st)
+	stopNode := prefixStopVS
+	if stopNode != nil && stopNode.flags&flagDead != 0 {
+		stopNode = bn
+		includeStopRows = false
+	}
+	walkMainVSPrefixToPhase1(root, st, stopNode, includeStopRows)
+}
+
+func seedNonDeferredShellToPhase1(n *RenderNode, st *phase1State) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	recordNodeHandlesToPhase1Seed(st, n)
+	if n.isDeferredReconcileHost() {
+		return
+	}
+	for _, ch := range n.children {
+		seedNonDeferredShellToPhase1(ch, st)
+	}
+}
+
+func walkMainVSPrefixToPhase1(n *RenderNode, st *phase1State, stopNode *RenderNode, includeStopRows bool) bool {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+		return false
+	}
+	if stopNode != nil && n == stopNode {
+		if n.kind == kindVirtualScroll && includeStopRows {
+			for _, ch := range n.children {
+				seedNonDeferredShellToPhase1(ch, st)
+			}
+		}
+		return true
+	}
+	if n.kind == kindVirtualScroll {
+		for _, ch := range n.children {
+			seedNonDeferredShellToPhase1(ch, st)
+		}
+		for _, ch := range n.children {
+			if walkMainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ch := range n.children {
+		if walkMainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *framePipeline) runFallbackReconcile(st *phase1State, bn *RenderNode, err error, baseCx *Cx, nodePath string) (fbErr error) {

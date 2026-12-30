@@ -1060,6 +1060,9 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
 	}
 	if tx != nil {
+		if tx.deferredHandleAuditNeeded && p.validateFinalLiveTreeUniqueHandles(tx) {
+			return true
+		}
 		tx.publishStage = publishStagePaintStaged
 		swapped = true
 		return false
@@ -1507,11 +1510,12 @@ func (p *framePipeline) runFallbackInPaintTx(
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	if hadOverlay {
-		p.overlayUnmountedInPaint = true
-	}
 	hadDeferredHost := hadOverlay || subtreeContainsDeferredReconcileHost(n)
 	hadHandles := subtreeHasAnyHandle(n.children)
+	if hadDeferredHost || (tx != nil && hadHandles &&
+		(p.tree.virtualScrollCount > 0 || p.tree.overlayHostCount > 0)) {
+		p.overlayUnmountedInPaint = true
+	}
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr

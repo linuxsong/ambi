@@ -1309,7 +1309,7 @@ func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) bool {
 	w.ime.queryCache.clear()
 	w.markIMESyncDirty()
 	w.wakeIfNeedsNextFrame()
-	if ev.HasNextPreedit && !w.closed && !r.dispatchRevoked() && ev.Session == w.ime.session.id && !w.hasPendingFocusLeaving(fn.id) {
+	if ev.HasNextPreedit {
 		return w.dispatchPreeditEventStep(ev.NextPreedit)
 	}
 	return true

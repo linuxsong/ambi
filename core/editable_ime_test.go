@@ -1813,11 +1813,15 @@ func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
 	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, fakeComp, 1, false, false, envSL); ok {
 		t.Fatal("P2-4: composing single-line with nil ec.preedit must fail closed")
 	}
-	// R3 strong assertion ④: non-nil but stale ec.preedit (baseRev / baseSel / preeditRev mismatch) fails closed!
+	// R3/R4 strong assertion ④: matching ec.preedit succeeds, while stale ec.preedit
+	// (baseRev / baseSel / preeditRev mismatch) fails closed!
 	hc.win.sendPreedit("fresh", 5)
 	hc.Frame()
 	if ecSL.preedit == nil {
 		t.Fatal("expected non-nil ec.preedit after composing frame")
+	}
+	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &hc.win.ime.comp, 1, false, false, envSL); !ok {
+		t.Fatal("P2-4/R4: matching non-nil ec.preedit fallback should succeed")
 	}
 	// (a) preeditRev mismatch
 	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &imeComposition{active: true, text: "newer", rev: hc.win.ime.comp.rev + 1}, 1, false, false, envSL); ok {
@@ -1980,10 +1984,21 @@ func TestIMER3BatchRuntimeHaltNoopPurityAndGuardAssertions(t *testing.T) {
 	focusEditableByID(t, hcPure, "pure")
 	sessPure := hcPure.win.ime.session.id
 
+	// Non-composing empty-stack Undo is a pure no-op (no editSeq/extSeq bump or pendingCause pollution).
+	esInit, exInit := hcPure.win.ime.editSeq, hcPure.win.ime.externalInvalidation
+	if stPure.Undo() {
+		t.Fatal("expected empty undo stack to return false")
+	}
+	if hcPure.win.ime.editSeq != esInit || hcPure.win.ime.externalInvalidation != exInit || hcPure.win.ime.sync.pendingCause != platform.TextChangeNone {
+		t.Fatalf("R4: empty-stack Undo mutated IME state: editSeq %d->%d extSeq %d->%d cause=%v",
+			esInit, hcPure.win.ime.editSeq, exInit, hcPure.win.ime.externalInvalidation, hcPure.win.ime.sync.pendingCause)
+	}
+
 	hcPure.win.sendIMECommit(platform.IMECommitEvent{Session: sessPure, Text: "!"})
 	es0, ex0 := hcPure.win.ime.editSeq, hcPure.win.ime.externalInvalidation
 	stPure.SetText("go!")
 	stPure.SetSelection(stPure.PeekSelection())
+	stPure.Replace(TextRange{Start: len("go!"), End: len("go!")}, "") // pure no-op Replace (same text & collapsed sel at end)
 	stPure.Edit(nil)
 	stPure.Edit(func(*TextEditBuffer) {})
 	_ = stPure.Redo() // empty redo stack -> pure no-op
@@ -2044,5 +2059,65 @@ func TestIMER3BatchRuntimeHaltNoopPurityAndGuardAssertions(t *testing.T) {
 	hcLeave.SettleSync()
 	if stA.PeekText() != "aaa" || stB.PeekText() != "bbb" {
 		t.Fatalf("R3 ③: IMEBatchEdit was not rejected during pending focus leaving: stA=%q stB=%q", stA.PeekText(), stB.PeekText())
+	}
+
+	// 5. R4 P1 regression: batch [Commit{Text:"A", HasNextPreedit:true}, Commit{Text:"B"}] where
+	//    OnChange requests focus move to another field must halt at NextPreedit (returning false)
+	//    and NEVER execute Commit{Text:"B"} or leave an active composition.
+	stFrom := NewTextFieldState("")
+	stTo := NewTextFieldState("dst")
+	refTo := NewRef()
+	hcR4 := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{
+			State:      stFrom,
+			LineLimits: SingleLine(),
+			OnChange: func(cx *Cx, val string) {
+				if val == "A" {
+					refTo.Focus(cx)
+				}
+			},
+		}).ID("r4_from").Style(NewStyle().Width(200).Height(32).Build()),
+		EditableText(EditableTextSpec{
+			State:      stTo,
+			LineLimits: SingleLine(),
+		}).ID("r4_to").Ref(refTo).Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 140)
+	focusEditableByID(t, hcR4, "r4_from")
+	nidTo, _ := hcR4.win.pipeline.tree.lookupByID("r4_to")
+	sessR4 := hcR4.win.ime.session.id
+	hcR4.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sessR4,
+		Ops: []platform.IMEBatchOp{
+			{
+				Kind: platform.IMEBatchOpCommit,
+				Commit: platform.IMECommitEvent{
+					Session:        sessR4,
+					Text:           "A",
+					HasNextPreedit: true,
+					NextPreedit: platform.PreeditEvent{
+						Session:      sessR4,
+						Text:         "comp",
+						SelStart:     4,
+						SelEnd:       4,
+						HasSelection: true,
+					},
+				},
+			},
+			{
+				Kind:   platform.IMEBatchOpCommit,
+				Commit: platform.IMECommitEvent{Session: sessR4, Text: "B"},
+			},
+		},
+	})
+	if stFrom.PeekText() != "A" {
+		t.Fatalf("R4 P1: batch did not halt after NextPreedit focus-leaving rejection: got %q, want %q", stFrom.PeekText(), "A")
+	}
+	if hcR4.win.ime.comp.active {
+		t.Fatalf("R4 P1: leftover active composition after NextPreedit rejection: %+v", hcR4.win.ime.comp)
+	}
+	hcR4.SettleSync()
+	if hcR4.FocusedNode() != uint64(nidTo) || stFrom.PeekText() != "A" || stTo.PeekText() != "dst" {
+		t.Fatalf("R4 P1: post-settle state mismatch: focus=%d want=%d from=%q to=%q",
+			hcR4.FocusedNode(), nidTo, stFrom.PeekText(), stTo.PeekText())
 	}
 }

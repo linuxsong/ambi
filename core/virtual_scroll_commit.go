@@ -354,6 +354,9 @@ func (p *framePipeline) commitVirtualScrollStep1(
 		}
 	}
 	unmountedAny := p.finalizeVirtualStep1LocalState(st, localSt)
+	if contentChanged {
+		p.syncFocusWithinChainIfNeeded()
+	}
 
 	if len(pendingOnError) > 0 {
 		for _, cb := range pendingOnError {

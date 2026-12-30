@@ -196,7 +196,7 @@ func (r *inputRouter) advanceExternalDragOutOnMove(ev PointerEvent, pointerHandl
 		r.extOutPending = externalDragOutPending{}
 		return
 	}
-	if ps.drag.state != dragIdle || pointerHandled || ps.capture.targetID.Valid() {
+	if ps.drag.state != dragIdle || pointerHandled || ps.capture.isActive() {
 		return
 	}
 	if distSq(r.extOutPending.startPos, ev.Position) < r.win.dragThresholdSq() {
@@ -250,7 +250,7 @@ func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (p
 func (r *inputRouter) isExternalDragOutStartLive(srcID NodeID) bool {
 	w := r.win
 	a := w.app
-	if !a.canAcceptWindow() || !w.isVisibleActive() || r.dispatchRevoked() {
+	if !a.canAcceptWindow() || !w.canAcceptPointerOrWheelInput() || r.dispatchRevoked() {
 		return false
 	}
 	t := r.tree()
@@ -372,7 +372,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 			a.recordAppError(errDuplicateExternalDragDone)
 		})
 		if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-			sess.sourceWin.wakeOnNeedsFrame()
+			sess.sourceWin.wakeHeadlessNeedsFrame()
 		}
 		return
 	}
@@ -380,7 +380,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 		a.onExternalDragOutDoneOnUI(sess, chosen)
 	})
 	if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-		sess.sourceWin.wakeOnNeedsFrame()
+		sess.sourceWin.wakeHeadlessNeedsFrame()
 	}
 }
 

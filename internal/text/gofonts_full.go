@@ -14,13 +14,25 @@ import (
 )
 
 func (fs *FontSystem) registerGoFonts() error {
-	fs.addGoFont(&fs.goSans, "Go", goregular.TTF, WeightRegular)
-	fs.addGoFont(&fs.goSans, "Go Bold", gobold.TTF, WeightBold)
-	fs.addGoFont(&fs.goSansI, "Go Italic", goitalic.TTF, WeightRegular)
-	fs.addGoFont(&fs.goSansI, "Go Bold Italic", gobolditalic.TTF, WeightBold)
-	fs.addGoFont(&fs.goMono, "Go Mono", gomono.TTF, WeightRegular)
-	fs.addGoFont(&fs.goMono, "Go Mono Bold", gomonobold.TTF, WeightBold)
-	fs.addGoFont(&fs.goMonoI, "Go Mono Italic", gomonoitalic.TTF, WeightRegular)
-	fs.addGoFont(&fs.goMonoI, "Go Mono Bold Italic", gomonobolditalic.TTF, WeightBold)
+	fonts := []struct {
+		fam    *family
+		name   string
+		data   []byte
+		weight Weight
+	}{
+		{&fs.goSans, "Go", goregular.TTF, WeightRegular},
+		{&fs.goSans, "Go Bold", gobold.TTF, WeightBold},
+		{&fs.goSansI, "Go Italic", goitalic.TTF, WeightRegular},
+		{&fs.goSansI, "Go Bold Italic", gobolditalic.TTF, WeightBold},
+		{&fs.goMono, "Go Mono", gomono.TTF, WeightRegular},
+		{&fs.goMono, "Go Mono Bold", gomonobold.TTF, WeightBold},
+		{&fs.goMonoI, "Go Mono Italic", gomonoitalic.TTF, WeightRegular},
+		{&fs.goMonoI, "Go Mono Bold Italic", gomonobolditalic.TTF, WeightBold},
+	}
+	for _, f := range fonts {
+		if err := fs.addGoFont(f.fam, f.name, f.data, f.weight); err != nil {
+			return err
+		}
+	}
 	return fs.loadGoFonts()
 }

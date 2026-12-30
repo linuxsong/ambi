@@ -83,7 +83,7 @@ func (l *Library) ensureWindowsCallbacks() windowsCallbacks {
 			return guardedUintptrCallback(token, activateWindowsUpdate)
 		})
 		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
-			return guardedFactory(l, token, buildWindowsUpdate)
+			return guardedUintptrCallback(token, buildWindowsUpdate)
 		})
 		p.callbacks.action = purego.NewCallback(func(request *nativeActionRequest, token uintptr) uintptr {
 			return guardedUintptrAction(request, token, func(req *nativeActionRequest, tok uintptr) uintptr {

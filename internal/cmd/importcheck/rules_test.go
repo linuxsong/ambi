@@ -2342,6 +2342,7 @@ func TestNetimageRulesProdAllowlist(t *testing.T) {
 					"context",
 					"net/http",
 					modPrefix + "/core",
+					modPrefix + "/internal/imagepolicy",
 					modPrefix + "/netimage/sub",
 					"golang.org/x/image/webp",
 					"golang.org/x/image/bmp",
@@ -2357,6 +2358,7 @@ func TestNetimageRulesProdAllowlist(t *testing.T) {
 				Imports: []string{
 					"net/http",
 					modPrefix + "/core",
+					modPrefix + "/internal/imagepolicy",
 					"golang.org/x/image/webp",
 					"golang.org/x/image/bmp",
 					"golang.org/x/image/tiff",
@@ -2368,28 +2370,104 @@ func TestNetimageRulesProdAllowlist(t *testing.T) {
 			spec:     linux,
 			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{"golang.org/x/image/font"}},
 			wantFail: true,
-			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+			wantSub:  "netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)",
 		},
 		{
 			name:     "netimage_rejects_widgets",
 			spec:     linux,
 			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/widgets"}},
 			wantFail: true,
-			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+			wantSub:  "netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)",
 		},
 		{
 			name:     "netimage_rejects_dev",
 			spec:     linux,
 			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/dev"}},
 			wantFail: true,
-			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+			wantSub:  "netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)",
 		},
 		{
 			name:     "netimage_rejects_ambi_internal",
 			spec:     linux,
 			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/internal/scene"}},
 			wantFail: true,
-			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+			wantSub:  "netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name:     "netimage_rejects_imagepolicy_subpkg",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/internal/imagepolicy/sub"}},
+			wantFail: true,
+			wantSub:  "netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name: "imagepolicy_allows_stdlib_and_self_xtest_linux",
+			spec: linux,
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/imagepolicy",
+				Imports:      []string{"encoding/binary", "image/jpeg", "image/png"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/imagepolicy"},
+			},
+		},
+		{
+			name: "imagepolicy_allows_stdlib_and_self_xtest_js",
+			spec: js,
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/imagepolicy",
+				Imports:      []string{"encoding/binary", "image"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/imagepolicy"},
+			},
+		},
+		{
+			name:     "imagepolicy_rejects_x_image_webp",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/imagepolicy", Imports: []string{"golang.org/x/image/webp"}},
+			wantFail: true,
+			wantSub:  "imagepolicy uses the standard library only",
+		},
+		{
+			name:     "imagepolicy_test_rejects_x_image_webp",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/imagepolicy", TestImports: []string{"golang.org/x/image/webp"}},
+			wantFail: true,
+			wantSub:  "imagepolicy uses the standard library only",
+		},
+		{
+			name:     "imagepolicy_xtest_rejects_core",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/imagepolicy", XTestImports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "imagepolicy uses the standard library only",
+		},
+		{
+			name:     "theme_rejects_imagepolicy",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "theme may only import internal/themecalc among ambi internals",
+		},
+		{
+			name:     "platform_web_js_rejects_imagepolicy_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_js_rejects_imagepolicy_test_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", TestImports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_js_rejects_imagepolicy_xtest_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", XTestImports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
 		},
 		{
 			name:     "netimage_js_rejects_syscall_js",
@@ -2466,6 +2544,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				TestImports: []string{
 					"testing",
 					modPrefix + "/core",
+					modPrefix + "/internal/imagepolicy",
 					modPrefix + "/netimage",
 					"golang.org/x/image/webp",
 					"golang.org/x/image/bmp",
@@ -2482,7 +2561,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				TestImports: []string{"testing", modPrefix + "/dev"},
 			},
 			wantFail: true,
-			wantSub:  "netimage internal tests may only import stdlib, core, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
+			wantSub:  "netimage internal tests may only import stdlib, core, internal/imagepolicy, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
 		},
 		{
 			name: "internal_test_rejects_other_x_image",
@@ -2492,7 +2571,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				TestImports: []string{"testing", "golang.org/x/image/font"},
 			},
 			wantFail: true,
-			wantSub:  "netimage internal tests may only import stdlib, core, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
+			wantSub:  "netimage internal tests may only import stdlib, core, internal/imagepolicy, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
 		},
 		{
 			name: "internal_test_rejects_non_d2q5_filename",
@@ -2511,6 +2590,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				XTestImports: []string{
 					"testing",
 					modPrefix + "/core",
+					modPrefix + "/internal/imagepolicy",
 					modPrefix + "/netimage",
 					modPrefix + "/dev",
 					"golang.org/x/image/webp",
@@ -2527,7 +2607,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				XTestImports: []string{"testing", modPrefix + "/widgets"},
 			},
 			wantFail: true,
-			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+			wantSub:  "netimage external tests may only import stdlib, core, internal/imagepolicy, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
 		},
 		{
 			name: "external_test_rejects_x_image_font",
@@ -2536,7 +2616,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				XTestImports: []string{"testing", "golang.org/x/image/font"},
 			},
 			wantFail: true,
-			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+			wantSub:  "netimage external tests may only import stdlib, core, internal/imagepolicy, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
 		},
 		{
 			name: "external_test_rejects_ambi_internal",
@@ -2545,7 +2625,7 @@ func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
 				XTestImports: []string{"testing", modPrefix + "/internal/scene"},
 			},
 			wantFail: true,
-			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+			wantSub:  "netimage external tests may only import stdlib, core, internal/imagepolicy, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
 		},
 	}
 
@@ -2667,6 +2747,130 @@ func TestWidgetsWhitelistNoReflectAndExternalTestLock(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := checkLoadedSet(loadedSet{spec: linux, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestWebGlyphRules(t *testing.T) {
+	linux := target{goos: "linux", goarch: "amd64"}
+	js := target{goos: "js", goarch: "wasm"}
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "webglyph_allows_stdlib_and_self_xtest_linux",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/webglyph",
+				Imports:      []string{"math"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "webglyph_allows_stdlib_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/internal/webglyph",
+				Imports:     []string{"math"},
+				TestImports: []string{"testing"},
+			},
+		},
+		{
+			name:     "webglyph_rejects_syscall_js_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/platform/web on js/wasm may import syscall/js",
+		},
+		{
+			name:     "webglyph_rejects_syscall_js_test_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", TestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
+		},
+		{
+			name:     "webglyph_rejects_text_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_rejects_platform_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_rejects_third_party_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_xtest_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", XTestImports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name: "platform_web_allows_webglyph_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/platform/web",
+				Imports:      []string{"syscall/js", modPrefix + "/internal/platform", modPrefix + "/internal/webglyph"},
+				XTestImports: []string{"testing", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "platform_web_allows_webglyph_on_host",
+			spec: loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/platform/web",
+				Imports:    []string{modPrefix + "/internal/platform", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "text_allows_webglyph_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/text",
+				Imports:    []string{modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name:     "widgets_rejects_webglyph_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/webglyph"}},
+			wantFail: true,
+			wantSub:  "cross-platform upper public packages must not import ambi internals",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
 			if tc.wantFail {
 				for _, v := range got {
 					if strings.Contains(v.rule, tc.wantSub) {

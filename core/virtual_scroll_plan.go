@@ -214,7 +214,7 @@ func (p *framePipeline) tryShortCircuitFromExistingState(n *RenderNode, scale fl
 	if vc.diagSig != nextSig || vc.pinnedTargetIdx != winRes.nextPinnedTarget || vc.pinnedFocusIdx != -1 {
 		return false
 	}
-	if vc.pinFocused && p.currentFocusedNodeID().Valid() {
+	if vc.pinFocused && p.focusNodeID().Valid() {
 		if entry, ok := p.findFocusedMountedRow(n, vc); ok && !windowContainsIndex(&winRes, entry.index) {
 			return false
 		}
@@ -480,7 +480,7 @@ func (p *framePipeline) findFocusedMountedRow(vsNode *RenderNode, vc *virtualScr
 	if !vc.pinFocused || len(vc.mountedRows) == 0 {
 		return virtualRowEntry{}, false
 	}
-	focID := p.currentFocusedNodeID()
+	focID := p.focusNodeID()
 	if !focID.Valid() {
 		return virtualRowEntry{}, false
 	}

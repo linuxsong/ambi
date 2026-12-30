@@ -30,11 +30,12 @@ func TestWaylandFcitxPinyin(t *testing.T) {
 	}
 	swayOnly(t)
 	app := protocolClient(t)
+	var nextSession uint64 = 1
 	h := &fcitxWindow{protocolIMEWindow: protocolIMEWindow{
 		protocolWindowHandler: protocolWindowHandler{focus: make(chan bool, 16)},
-		record:                imeRecorder{id: "first", doc: platform.TextState{MarkStart: -1, MarkEnd: -1}},
+		record:                imeRecorder{session: nextSession, id: "first", doc: platform.TextState{MarkStart: -1, MarkEnd: -1}},
 	}}
-	field := &platform.TextInput{ID: "first", CaretX: 80, CaretY: 90, CaretH: 21}
+	field := &platform.TextInput{Session: nextSession, ID: "first", CaretX: 80, CaretY: 90, CaretH: 21}
 	if err := protocolCall(t, app, func() error {
 		w, err := app.NewWindow(platform.WindowOptions{Title: "Real Fcitx test", Width: 320, Height: 200, Resizable: true}, h)
 		if err == nil {
@@ -74,9 +75,14 @@ func TestWaylandFcitxPinyin(t *testing.T) {
 	setField := func(t *testing.T, id string, multiline, secure bool) {
 		protocolCall(t, app, func() bool {
 			h.window.SetTextInput(nil)
-			h.record = imeRecorder{id: id, doc: platform.TextState{MarkStart: -1, MarkEnd: -1}}
+			var sess uint64
+			if !secure {
+				nextSession++
+				sess = nextSession
+			}
+			h.record = imeRecorder{session: sess, id: id, doc: platform.TextState{MarkStart: -1, MarkEnd: -1}}
 			h.keys = nil
-			h.window.SetTextInput(&platform.TextInput{ID: id, Multiline: multiline, Secure: secure, CaretX: 80, CaretY: 90, CaretH: 21})
+			h.window.SetTextInput(&platform.TextInput{Session: sess, ID: id, Multiline: multiline, Secure: secure, CaretX: 80, CaretY: 90, CaretH: 21})
 			return true
 		})
 	}
@@ -153,6 +159,27 @@ func TestWaylandFcitxPinyin(t *testing.T) {
 		remote(t, "-c")
 		typeKeys(t, "fresh")
 		waitResult(t, "a pending composition crossed the field switch", func(s string) bool { return s == "fresh" })
+	})
+	t.Run("DirectSessionSwitchNoNil", func(t *testing.T) {
+		setField(t, "direct-a", false, false)
+		startPinyin(t)
+		typeKeys(t, "ni")
+		preedit(t)
+		// Switch directly from non-zero Session A to non-zero Session B without
+		// an intermediate SetTextInput(nil) (D4679 FIFO disable+commit -> enable+commit).
+		protocolCall(t, app, func() bool {
+			nextSession++
+			sess := nextSession
+			h.record = imeRecorder{session: sess, id: "direct-b", doc: platform.TextState{MarkStart: -1, MarkEnd: -1}}
+			h.keys = nil
+			h.window.SetTextInput(&platform.TextInput{Session: sess, ID: "direct-b", CaretX: 80, CaretY: 90, CaretH: 21})
+			return true
+		})
+		startPinyin(t)
+		typeKeys(t, "hao")
+		preedit(t)
+		typeKeys(t, "-k", "space")
+		waitResult(t, "direct Session A->B switch did not commit 好", func(s string) bool { return s == "好" })
 	})
 	t.Run("multiline enter and secure direct input", func(t *testing.T) {
 		setField(t, "lines", true, false)

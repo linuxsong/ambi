@@ -71,14 +71,21 @@ func (p *framePipeline) stageUnmountNodes(nodes []*RenderNode) {
 	if p == nil || p.tree == nil || len(nodes) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	for _, u := range nodes {
 		if u == nil || u.flags&flagDead != 0 {
 			continue
+		}
+		if u.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
 		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(u, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
 		}
 		markNodeDead(p.tree, u)
+	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
 	}
 }
 
@@ -86,6 +93,7 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	if p == nil || p.tree == nil || len(roots) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
@@ -94,6 +102,9 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 		for _, ch := range slices.Backward(n.children) {
 			walk(ch)
 		}
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
+		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(n, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
 		}
@@ -101,6 +112,9 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	}
 	for _, r := range slices.Backward(roots) {
 		walk(r)
+	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
 	}
 }
 
@@ -189,6 +203,7 @@ func (p *framePipeline) recoverBoundaryTx(
 				fbErr = commitErr
 			}
 		}
+		p.syncFocusWithinChainIfNeeded()
 	}()
 	if runErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); runErr != nil {
 		return runErr
@@ -313,7 +328,11 @@ func (p *framePipeline) insertPostEventsAt(mark int, fns ...func()) {
 }
 
 func (p *framePipeline) viewportChanged() bool {
-	return p.viewWidth != p.lastWidth || p.viewHeight != p.lastHeight || normalizeScale(p.viewScale) != p.lastScale
+	return p.viewWidth != p.lastWidth ||
+		p.viewHeight != p.lastHeight ||
+		normalizeScale(p.viewScale) != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH
 }
 
 func (p *framePipeline) hasFrameWork() bool {
@@ -370,7 +389,7 @@ func (p *framePipeline) runIdleOracleCheck() {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
 	if p.lastVerifyErr == nil {
 		p.lastVerifyErr = p.verifyCommittedAlias()
 	}
@@ -416,6 +435,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		app.frameTurnDepth++
 	}
 	completed := false
+	didWork := false
 	defer func() {
 		if app != nil {
 			app.frameTurnDepth--
@@ -426,7 +446,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if completed {
 			if app != nil {
 				app.flushOverflowStateWakes()
-				app.flushDirtyCursors()
+				if didWork {
+					app.flushDirtyCursors()
+				} else {
+					app.flushDirtyCursorsOnly()
+				}
 			}
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -434,6 +458,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		wakeOnUnwindSafe(p.win, app, false)
 	}()
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
@@ -441,6 +468,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueOrPendingTimerWork() {
+		didWork = true
 		limitNow = p.win.currentNow()
 		hitMask = p.win.drainPendingDeferredTimerWork(limitNow, budgets)
 		if hitMask == 0 && !p.win.closed && app.isAlive() && p.win.hasDueTimersNow() {
@@ -456,13 +484,20 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
 			return hitMask, limitNow
 		}
 	}
+	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
+	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
+		didWork = true
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
@@ -473,6 +508,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		completed = true
 		return hitMask, limitNow
 	}
+	didWork = true
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
@@ -512,7 +548,6 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	app.notifyResolveWaiters(p.win)
 	completed = true
 	return hitMask, limitNow
 }
@@ -522,8 +557,16 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
+	var gen uint64
+	if !p.verifyOnly && !skipPaint {
+		p.frameGen++
+		gen = p.frameGen
+	}
+	var prevSem semPublishSnapshot
+	semSaved := false
 	p.producingFrame = true
 	defer func() {
+		p.finishFrameSemantics(semSaved, gen, prevSem)
 		p.producingFrame = false
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
@@ -597,10 +640,13 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		activeRefs = p.publishScratch.stagedRefs
 	}
 	if !skipPaint {
-		p.stageSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
+		p.stageSemanticsExportPhaseWithSelection(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	if !skipPaint {
+		prevSem, semSaved = p.beginFrameSemantics(gen)
+	}
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
@@ -609,7 +655,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
 		if p.lastVerifyErr == nil {
 			p.lastVerifyErr = p.verifyCommittedAlias()
 		}
@@ -631,6 +677,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
 		p.win.input.retireOnCommit(root)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
@@ -658,7 +705,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.tree.clearMigratedPrevOps()
-	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+	p.commitAndDrainWithGen(root, baseCx, presentSt.mainLayoutsChanged, gen)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
@@ -677,7 +724,18 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 	st.pendingMount = st.pendingMount[:0]
 }
 
+func (p *framePipeline) drainArenaPendingFree() {
+	if p == nil || p.tree == nil {
+		return
+	}
+	p.tree.arena.drainPendingFree(nil)
+}
+
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
+	p.commitAndDrainWithGen(root, baseCx, layoutsChanged, 0)
+}
+
+func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layoutsChanged bool, presentedGen uint64) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
 	discardSlots := p.lifecycle.discardSlots
@@ -690,8 +748,11 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	if root != nil && layoutsChanged {
 		commitPrevBounds(root)
 	}
-	p.tree.arena.drainPendingFree(nil)
+	p.drainArenaPendingFree()
 	p.producingFrame = false
+	if presentedGen > 0 {
+		p.commitPresentedGen(presentedGen)
+	}
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
@@ -703,6 +764,50 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
+}
+
+func (p *framePipeline) beginFrameSemantics(gen uint64) (semPublishSnapshot, bool) {
+	if gen == 0 || p == nil || p.tree == nil {
+		return semPublishSnapshot{}, false
+	}
+	snap := p.tree.sem.capturePublishSnapshot()
+	p.tree.sem.preCommitTree = snap.tree
+	return snap, true
+}
+
+func (p *framePipeline) finishFrameSemantics(semSaved bool, gen uint64, prevSem semPublishSnapshot) {
+	if !semSaved || p == nil || p.tree == nil {
+		return
+	}
+	p.tree.sem.preCommitTree = nil
+	if p.presentedGen < gen {
+		p.tree.sem.restorePublishSnapshot(prevSem)
+	}
+}
+
+func (p *framePipeline) commitPresentedGen(gen uint64) {
+	if p == nil || gen == 0 {
+		return
+	}
+	p.presentedGen = gen
+	p.hasEverPresented = true
+	if p.tree != nil {
+		p.tree.sem.preCommitTree = nil
+	}
+	w := p.win
+	if w == nil {
+		return
+	}
+	if p.tree != nil {
+		w.lastSemRev = p.tree.sem.rev
+	}
+	if w.app != nil {
+		seq := w.app.frameCommitSeq.Add(1)
+		w.lastCommitSeq = seq
+		if w.app.agentHookCount.Load() == 0 {
+			w.lastNotifiedCommitSeq = seq
+		}
+	}
 }
 
 func (p *framePipeline) drainCommitLifecycle(

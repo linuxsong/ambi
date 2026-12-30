@@ -111,7 +111,7 @@ func TestX11ShutdownAndQuitRejectWindowTrayCreation(t *testing.T) {
 	}
 }
 
-func TestX11AbandoningIsStickyAndHoldDestroyFFIGuard(t *testing.T) {
+func TestX11AbandoningIsSticky(t *testing.T) {
 	var destroyCalls, flushCalls, closeCalls, checkEventCalls int
 	p := &plat{
 		dpy:     1,
@@ -151,15 +151,6 @@ func TestX11AbandoningIsStickyAndHoldDestroyFFIGuard(t *testing.T) {
 	w.finishDestroy()
 	if destroyCalls != 0 || flushCalls != 0 || closeCalls != 0 {
 		t.Fatalf("native cleanup ran after Abandoning: destroy=%d flush=%d close=%d", destroyCalls, flushCalls, closeCalls)
-	}
-
-	g := platform.NewFFIGuard(func() {})
-	defer g.DisarmWatchdog()
-	p2 := &plat{ffi: g, pipeR: -1, pipeW: -1, windows: make(map[uint64]*window)}
-	w2 := &window{p: p2}
-	g.Catch("x11-hold-ffi")
-	if hold := w2.HoldDestroy(); hold != nil {
-		t.Fatal("HoldDestroy succeeded while ffiTripped")
 	}
 }
 
@@ -326,14 +317,13 @@ func TestX11OutboundBarrierQuitShutdownAbortAndRace(t *testing.T) {
 			t.Fatalf("post-Quit OpenURL = %v, want ErrCanceled", postQuitErr)
 		}
 
-		// abortFromFFI discards pending handles silently.
+		// minimalTeardownOnFatal discards pending handles silently.
 		pAbort := newPlat()
 		var abortRan bool
 		pAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
-		pAbort.abortFromFFI()
 		pAbort.minimalTeardownOnFatal()
 		if abortRan || pAbort.outbound.PendingCount() != 0 || !pAbort.outbound.IsShuttingDown() {
-			t.Fatalf("abortFromFFI leaked: ran=%v pending=%d", abortRan, pAbort.outbound.PendingCount())
+			t.Fatalf("minimalTeardownOnFatal leaked: ran=%v pending=%d", abortRan, pAbort.outbound.PendingCount())
 		}
 
 		// Handler.Closed() invoked during shutdown sees BeginShutdown already active.

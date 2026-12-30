@@ -105,7 +105,7 @@ func (w *scrollbarRegistryWatch) arm() {
 // scrollbarRegistryChanged runs in the Windows thread pool. Re-arm before
 // reading the setting again, and only publish the result from the UI thread.
 func scrollbarRegistryChanged(_, _ uintptr, wait, _ uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		return scrollbarRegistryChangedInner(wait)
 	})
 }

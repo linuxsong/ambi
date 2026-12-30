@@ -249,7 +249,7 @@ func (r *inputRouter) validateEditableDragAfterCallback(
 		return nil // already stopped or replaced by a newer drag session; never kill replacement
 	}
 	live := r.resolveLiveEditableForDrag(r.tree(), d)
-	if live == nil || (requireVisibleActive && !r.win.isVisibleActive()) || r.dispatchRevoked() ||
+	if live == nil || (requireVisibleActive && !r.win.canAcceptPointerOrWheelInput()) || r.dispatchRevoked() ||
 		d.targetID != targetID || d.state != state || state.textRev != textRev {
 		r.stopEditableDrag()
 		return nil
@@ -697,7 +697,7 @@ func (r *inputRouter) armEditableEdgeScrollTimer(targetID NodeID, now time.Time)
 
 func (w *Window) onEditableEdgeScrollTick() {
 	r := &w.input
-	if !w.isVisibleActive() {
+	if !w.canAcceptPointerOrWheelInput() {
 		r.stopEditableDrag()
 		return
 	}
@@ -739,10 +739,11 @@ func (w *Window) onEditableEdgeScrollTick() {
 
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(d.pointerID, d.pointerType, PointerMove, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindPointer, d.pointerID, d.pointerType, PointerMove, PointerButtonNone)
 	completed := false
 	defer func() {
 		r.leaveInputDispatch()
+		r.popInputKind(prevKind)
 		if !completed {
 			r.resetEditableInteraction()
 		}

@@ -157,7 +157,7 @@ func (i *input) removeSeat(name uint32) {
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.resetTextInputForWindow(prevText, false)
+		s.freezeUnboundWindow(prevText)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()
@@ -200,20 +200,21 @@ type retireMouseLeave struct {
 }
 
 type seatRetireSnapshot struct {
-	seat          *inputSeat
-	x, y          float32
-	mods          platform.Modifiers
-	hadDrag       bool
-	drag          seatDragState
-	hadPinch      bool
-	mouseScroll   bool
-	mousePressed  platform.PointerButtons
-	mouseHooked   bool
-	prevMouse     *retireMouseLeave
-	mouseLeave    retireMouseLeave
-	retiredTouch  []wlTouchContact
-	tabletPlans   []tabletRetirePlan
-	prevTextField string
+	seat              *inputSeat
+	x, y              float32
+	mods              platform.Modifiers
+	hadDrag           bool
+	drag              seatDragState
+	hadPinch          bool
+	mouseScroll       bool
+	mousePressed      platform.PointerButtons
+	mouseHooked       bool
+	prevMouse         *retireMouseLeave
+	mouseLeave        retireMouseLeave
+	retiredTouch      []wlTouchContact
+	tabletPlans       []tabletRetirePlan
+	prevTextSession   uint64
+	prevPreeditActive bool
 }
 
 func (i *input) windowClosed(w *window) {
@@ -223,6 +224,7 @@ func (i *input) windowClosed(w *window) {
 func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	if w != nil {
 		w.pressSeat, w.pressPointerID, w.pressSerial = 0, 0, 0
+		w.textWindowRev++
 	}
 	if i == nil || w == nil {
 		return
@@ -249,10 +251,11 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	for idx := range snaps {
 		sn := &snaps[idx]
 		s := sn.seat
-		if sn.prevTextField != "" && s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
-			s.p.send(s.textInputProxy, 2)
-			s.commitTextInput("disable")
+		if sn.prevTextSession == 0 || s.textInputProxy == 0 || s.p == nil || s.p.skipNativeCleanup() {
+			continue
 		}
+		s.p.send(s.textInputProxy, 2)
+		s.commitTextInput("disable")
 	}
 	if mode == retireHide {
 		for idx := range snaps {
@@ -279,6 +282,7 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	w.retiringInput = prev
 	if !prev && w.acceptsVisibleInput() {
 		w.applyCursorForSeats()
+		w.syncTextInputForSeats()
 	}
 }
 
@@ -317,10 +321,10 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 		s.directWindowClosed(w)
 	}
 	if s.textWindow == w {
-		snap.prevTextField = s.field
-		s.field, s.batch, s.sent = "", textInputBatch{}, textInputSnapshot{}
-		s.waitForDone = false
-		s.cause = imeChangeOther
+		snap.prevTextSession = s.session
+		snap.prevPreeditActive = s.preeditActive
+		s.seatTargetRev++
+		s.clearAllLocalState()
 		if mode == retireClose {
 			s.textWindow = nil
 		}
@@ -342,7 +346,7 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	s := sn.seat
 	if sn.hadDrag {
-		emit := (mode == retireClose && w.handler != nil && !s.ffiTripped()) ||
+		emit := (mode == retireClose && w.handler != nil) ||
 			(mode == retireHide && w.acceptsInput() && !s.inputStopped())
 		if emit {
 			if eh, ok := w.handler.(platform.ExternalDragHandler); ok {
@@ -391,8 +395,9 @@ func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	for _, plan := range sn.tabletPlans {
 		s.deliverTabletRetire(plan)
 	}
-	if sn.prevTextField != "" && s.field == "" && !s.inputStopped() && s.matchesTextField(w, sn.prevTextField, true) {
-		w.handler.Preedit("", 0)
+	if sn.prevTextSession != 0 && sn.prevPreeditActive && s.session == 0 && !s.inputStopped() && w != nil && !w.closed && w.handler != nil &&
+		platform.ActiveIMESession(w.currentTextInput()) == sn.prevTextSession {
+		w.handler.Preedit(platform.PreeditEvent{Session: sn.prevTextSession})
 	}
 }
 
@@ -400,12 +405,8 @@ func (w *window) acceptsInput() bool {
 	return w != nil && !w.closed && w.handler != nil
 }
 
-func (s *inputSeat) ffiTripped() bool {
-	return s != nil && s.input != nil && s.input.p != nil && s.input.p.ffiTripped()
-}
-
 func (s *inputSeat) inputStopped() bool {
-	return s.ffiTripped() || (s != nil && s.input != nil && s.input.p != nil && s.input.p.isShuttingDown())
+	return s != nil && s.input != nil && s.input.p != nil && s.input.p.isShuttingDown()
 }
 
 func (s *inputSeat) skipNativeCleanup() bool {
@@ -879,7 +880,7 @@ func (i *input) flushPendingMotion(applyCursor bool) {
 	}
 	pm := i.pendingMotion
 	i.pendingMotion = pendingPointerMotion{}
-	if i.p != nil && (i.p.ffiTripped() || i.p.isShuttingDown()) {
+	if i.p != nil && i.p.isShuttingDown() {
 		return
 	}
 	if pm.seat == nil || pm.window == nil || pm.window != pm.seat.pointed ||

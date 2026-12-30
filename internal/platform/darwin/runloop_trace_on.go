@@ -39,7 +39,7 @@ func (a *app) startRunLoopTrace() {
 }
 
 func (a *app) traceRunLoop(path string) error {
-	runlooptrace.SetPanicGuard(platform.ActiveFFITripped, platform.CatchActiveFFIPanic)
+	runlooptrace.SetPanicGuard(platform.FatalFFIPanic)
 	if err := runlooptrace.Start(path); err != nil {
 		return err
 	}

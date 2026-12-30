@@ -62,22 +62,6 @@ func (p *framePipeline) commitPostLayoutPrevBoundsAfterOracle(st *presentRestart
 	}
 }
 
-func (p *framePipeline) currentFocusedNodeID() NodeID {
-	if p == nil {
-		return 0
-	}
-	if p.verifyOnly {
-		if p.tree != nil {
-			return p.tree.verifyFocusedID
-		}
-		return 0
-	}
-	if p.win == nil {
-		return 0
-	}
-	return p.win.focus.nodeID
-}
-
 func (p *framePipeline) postLayoutScopeRoot(domainOverlayID NodeID) *RenderNode {
 	if domainOverlayID.Valid() {
 		return p.tree.arena.resolve(domainOverlayID)
@@ -120,6 +104,7 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 		p.revertPendingPostLayoutDiagnostics()
 	}()
 	scale := normalizeScale(p.tree.presentedScale)
+	hadFocusWithin := len(p.tree.focusWithinChain) > 0
 	idx.resetWalk(layerID)
 	w := layerWalk{
 		p:       p,
@@ -163,7 +148,16 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 	}
 	p.flushSurvivingPostLayoutOnErrors()
 	completedNormally = true
-	return false
+	if !hadFocusWithin || len(p.tree.focusWithinChain) > 0 {
+		return false
+	}
+	// Unmounting the focused row cleared :focus-within on ancestors this frame
+	// has already styled, so the style phase must run again before Paint.
+	if layerID.Valid() {
+		p.tree.markDirty(scopeRoot, dirtyLayout|dirtySummary|dirtyPaint)
+	}
+	p.render.visualStale = true
+	return true
 }
 
 // runLayerPass executes every container of the layer at most once. A container

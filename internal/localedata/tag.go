@@ -12,7 +12,7 @@ import "strings"
 func NormalizeTag(regionalFormat string) string {
 	tag := strings.TrimSpace(regionalFormat)
 	if i := strings.IndexAny(tag, "@."); i >= 0 {
-		tag = tag[:i]
+		tag = strings.TrimSpace(tag[:i])
 	}
 	tag = strings.ReplaceAll(tag, "_", "-")
 	return strings.ToLower(tag)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"io/fs"
 	"os"
@@ -192,7 +193,19 @@ func TestExtractSPVFromRepoTamperedDigest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read spv: %v", err)
 	}
-	tampered := strings.Replace(string(digestBytes), "4ebf0f1a", "00000000", 1)
+	const marker = "ExpectedSPIRVSHA256 = \""
+	idx := bytes.Index(digestBytes, []byte(marker))
+	if idx < 0 || idx+len(marker) >= len(digestBytes) {
+		t.Fatalf("missing ExpectedSPIRVSHA256 in %s", spvDigestFileRel)
+	}
+	tamperedBytes := append([]byte(nil), digestBytes...)
+	pos := idx + len(marker)
+	if tamperedBytes[pos] == '0' {
+		tamperedBytes[pos] = '1'
+	} else {
+		tamperedBytes[pos] = '0'
+	}
+	tampered := string(tamperedBytes)
 	memFS := fstest.MapFS{
 		spvDigestFileRel: &fstest.MapFile{Data: []byte(tampered)},
 		spvSourceFileRel: &fstest.MapFile{Data: spvBytes},

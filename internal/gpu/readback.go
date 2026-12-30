@@ -334,7 +334,7 @@ func (q *ReadbackQueue) Enqueue(sc *scene.Scene, raster scene.GlyphRasterizer, f
 	if q.count >= len(q.slots) {
 		return 0, ErrReadbackQueueFull
 	}
-	if err := q.ctx.prepare(sc, raster, w, h, q.format); err != nil {
+	if err := q.ctx.prepare(sc, raster, w, h, q.format, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		if q.ctx.draw != nil && (q.ctx.draw.DeviceLost() || q.ctx.draw.Fault() != nil) {
 			return 0, q.ctx.stageDeviceErr(err)
 		}

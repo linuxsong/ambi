@@ -501,18 +501,18 @@ func (p *plat) dispatchXInput(ev *xEvent) {
 	switch cookie.EventType {
 	case xiHierarchyChanged:
 		xi.gesture.end()
-		if p.ffiTripped() || p.xi == nil {
+		if p.xi == nil {
 			return
 		}
 		xi.pinch.end()
-		if p.ffiTripped() || p.xi == nil {
+		if p.xi == nil {
 			return
 		}
 		p.refreshXInputDevices()
-		if p.ffiTripped() || p.xi == nil {
+		if p.xi == nil {
 			return
 		}
-		p.xi.cancelRemovedDeviceTouches(p)
+		p.xi.cancelRemovedDeviceTouches()
 	case xiMotion, xiButtonPress, xiButtonRelease:
 		if cookie.Data == nil {
 			return

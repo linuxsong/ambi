@@ -48,75 +48,92 @@ func (rb *renderBridge) swap() {
 }
 
 type framePipeline struct {
-	win                     *Window
-	tree                    *treeStore
-	rootEl                  Element
-	lifecycle               lifecycleHub
-	dirtyScrollPrev         []NodeID
-	dirtyPinnedPrev         []NodeID
-	pinnedRowSyncCalls      uint64
-	lastPinnedSemScale      float32
-	layoutScratch           []layout.NodeID
-	ovScratch               overlayScratch
-	handleIndex             frameHandleIndex
-	postLayoutScratch       postLayoutScratch
-	overflowCommit          overflowCommitScratch
-	fonts                   *text.FontSystem
-	render                  renderBridge
-	scrollbar               scrollbarPaintState
-	canvasImages            canvasImageTracker
-	paths                   *pathCache
-	pendingCheckPanic       *pendingCheckPanic
-	pendingCanvasSubLog     []*nodeSubscriber
-	pendingCanvasAnimLog    []NodeID
-	pendingCanvasDelayLog   []canvasDelayEntry
-	pendingDrawnCanvasLog   []NodeID
-	drawnCanvasIDs          map[NodeID]struct{}
-	nextDrawnCanvasIDs      map[NodeID]struct{}
-	pendingCanvasRecordings []pendingCanvasRec
-	committedCanvasTape     map[string]*canvasSceneRecording
-	verifyCanvasAnimIDs     map[NodeID]struct{}
-	verifyCanvasDelayWakes  map[NodeID]time.Time
-	canvasPaintTxActive     bool
-	counters                corebridge.FrameCounters
-	paintRC                 paintReadCtx
-	styleScratch            resolvedStyle
-	viewWidth               float32
-	viewHeight              float32
-	viewScale               float32
-	now                     time.Time
-	lastFrameNow            time.Time
-	hasCommittedFrame       bool
-	manualClock             bool
-	verifyIncremental       bool
-	oracle                  *frameOracleRun
-	lastVerifyErr           error
-	layoutScale             float32
-	lastWidth               float32
-	lastHeight              float32
-	lastScale               float32
-	paintPhys               physEffectState
-	verifyOnly              bool
-	producingFrame          bool
-	layoutResetInPaint      bool
-	overlayUnmountedInPaint bool
-	pendingBindingsSync     bool
-	frameRecoveryRounds     uint8
-	publishScratch          framePublishScratch
-	styleTx                 styleFrameTx
-	overlayTx               overlayPublishTx
-	beforePublishStepHook   func(int)
+	win                       *Window
+	tree                      *treeStore
+	rootEl                    Element
+	lifecycle                 lifecycleHub
+	dirtyScrollPrev           []NodeID
+	dirtyPinnedPrev           []NodeID
+	pinnedRowSyncCalls        uint64
+	lastPinnedSemScale        float32
+	layoutScratch             []layout.NodeID
+	ovScratch                 overlayScratch
+	handleIndex               frameHandleIndex
+	postLayoutScratch         postLayoutScratch
+	overflowCommit            overflowCommitScratch
+	fonts                     *text.FontSystem
+	render                    renderBridge
+	scrollbar                 scrollbarPaintState
+	canvasImages              canvasImageTracker
+	paths                     *pathCache
+	pendingCheckPanic         *pendingCheckPanic
+	pendingCanvasSubLog       []*nodeSubscriber
+	pendingCanvasAnimLog      []NodeID
+	pendingCanvasDelayLog     []canvasDelayEntry
+	pendingDrawnCanvasLog     []NodeID
+	drawnCanvasIDs            map[NodeID]struct{}
+	nextDrawnCanvasIDs        map[NodeID]struct{}
+	pendingCanvasRecordings   []pendingCanvasRec
+	committedCanvasTape       map[string]*canvasSceneRecording
+	verifyCanvasAnimIDs       map[NodeID]struct{}
+	verifyCanvasDelayWakes    map[NodeID]time.Time
+	canvasPaintTxActive       bool
+	counters                  corebridge.FrameCounters
+	paintRC                   paintReadCtx
+	styleScratch              resolvedStyle
+	viewWidth                 float32
+	viewHeight                float32
+	viewScale                 float32
+	physWidth                 int
+	physHeight                int
+	now                       time.Time
+	lastFrameNow              time.Time
+	hasCommittedFrame         bool
+	manualClock               bool
+	verifyIncremental         bool
+	oracle                    *frameOracleRun
+	lastVerifyErr             error
+	layoutScale               float32
+	lastWidth                 float32
+	lastHeight                float32
+	lastScale                 float32
+	lastPhysW                 int
+	lastPhysH                 int
+	frameGen                  uint64
+	presentedGen              uint64
+	hasEverPresented          bool
+	lastPaintedSelSig         uint64
+	paintPhys                 physEffectState
+	verifyOnly                bool
+	producingFrame            bool
+	layoutResetInPaint        bool
+	overlayUnmountedInPaint   bool
+	focusWithinClearedInPaint bool
+	pendingBindingsSync       bool
+	frameRecoveryRounds       uint8
+	publishScratch            framePublishScratch
+	styleTx                   styleFrameTx
+	overlayTx                 overlayPublishTx
+	beforePublishStepHook     func(int)
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newTreeStore(NewApp())
+		tree = newTreeStore(newInitializedApp())
 	}
 	if tree.layout == nil {
 		tree.layout = layout.NewTree()
 	}
 	if fonts == nil {
-		fs, err := text.NewFontSystem(text.Options{System: false})
+		var (
+			fs  *text.FontSystem
+			err error
+		)
+		if tree.app != nil {
+			fs, err = tree.app.ensureFontsWithLocale(false, fontLocaleRequest{})
+		} else {
+			fs, err = text.NewFontSystem(text.Options{System: false})
+		}
 		if err != nil {
 			panic(err)
 		}
@@ -135,7 +152,7 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newVerifyTreeStore(NewApp())
+		tree = newVerifyTreeStore(newInitializedApp())
 	} else {
 		tree.arena.isVerifyArena = true
 	}
@@ -207,6 +224,10 @@ func (p *framePipeline) liveOpenWindow() *Window {
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
+	var semPubBefore uint64
+	if p != nil && p.tree != nil {
+		semPubBefore = p.tree.sem.publishSeq
+	}
 	defer func() {
 		if completed {
 			p.flushLiveOverflowStateWakes()
@@ -221,6 +242,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		w.drainPendingInsets()
 	}
 	p.flushLiveOverflowStateWakes()
+	if w := p.liveOpenWindow(); w != nil && p.tree != nil && p.tree.sem.publishSeq != semPubBefore {
+		w.app.notifyResolveWaitersIfIdle(w)
+	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
@@ -261,9 +285,15 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			app.endBatch(completed, tok)
 		}()
 	}
+	var gen uint64
+	var prevSem semPublishSnapshot
+	semSaved := false
 	if !p.verifyOnly {
+		p.frameGen++
+		gen = p.frameGen
 		p.producingFrame = true
 		defer func() {
+			p.finishFrameSemantics(semSaved, gen, prevSem)
 			p.producingFrame = false
 			if p.win != nil {
 				p.win.input.clearPreFrameSnapshots()
@@ -285,7 +315,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
-	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
+	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale || p.physWidth != p.lastPhysW || p.physHeight != p.lastPhysH
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -341,9 +371,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.publishScratch.refsReady {
 		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.stageSemanticsExportPhase(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
+	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	prevSem, semSaved = p.beginFrameSemantics(gen)
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
@@ -352,7 +383,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
 		if p.lastVerifyErr == nil {
 			p.lastVerifyErr = p.verifyCommittedAlias()
 		}
@@ -374,6 +405,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
 		p.win.input.retireOnCommit(root)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
@@ -405,9 +437,12 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.tree.clearMigratedPrevOps()
 	if len(p.tree.arena.pendingFree) > 0 {
-		p.tree.arena.drainPendingFree(nil)
+		p.drainArenaPendingFree()
 	}
 	p.producingFrame = false
+	if !p.verifyOnly {
+		p.commitPresentedGen(gen)
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	l := &p.lifecycle
 	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())
@@ -434,6 +469,13 @@ func viewportPhysPixels(dim, scale float32) int {
 	return int(v)
 }
 
+func (p *framePipeline) resolvePhysSize(width, height, scale float32) (int, int) {
+	if p != nil && p.physWidth > 0 && p.physHeight > 0 {
+		return p.physWidth, p.physHeight
+	}
+	return viewportPhysPixels(width, scale), viewportPhysPixels(height, scale)
+}
+
 func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
@@ -441,12 +483,13 @@ func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale flo
 		width != p.lastWidth ||
 		height != p.lastHeight ||
 		scale != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH ||
 		p.render.presentedScene().Clear != clearColor
 	if !needClear {
 		return false
 	}
-	physW := viewportPhysPixels(width, scale)
-	physH := viewportPhysPixels(height, scale)
+	physW, physH := p.resolvePhysSize(width, height, scale)
 	sc := p.render.workBuffer()
 	sc.Reset(physW, physH, clearColor)
 	p.render.workScrollbarSnap().reset()
@@ -461,6 +504,8 @@ func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale f
 		width != p.lastWidth ||
 		height != p.lastHeight ||
 		scale != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH ||
 		p.render.presentedScene().Clear != clearColor
 	if !needClear {
 		return
@@ -476,6 +521,7 @@ func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale f
 	p.render.hasPresented = false
 	p.counters.Paints++
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+	p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 }
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
@@ -979,6 +1025,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	p.layoutResetInPaint = false
 	p.overlayUnmountedInPaint = false
+	p.focusWithinClearedInPaint = false
 	p.pendingCheckPanic = nil
 	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
 	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
@@ -993,8 +1040,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 			return false
 		}
 	}
-	physW := viewportPhysPixels(width, scale)
-	physH := viewportPhysPixels(height, scale)
+	physW, physH := p.resolvePhysSize(width, height, scale)
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)
@@ -1157,6 +1203,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		for _, ch := range n.children {
 			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		}
+		p.paintTransparentHostFocusRing(sc, n, nodeTheme, parentOpacity, viewport, exemptPrivacy)
 		return
 	}
 	effOpacity := parentOpacity * n.opacity
@@ -1265,7 +1312,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
-		richPaintExtent = p.paintTextNode(sc, n, scale)
+		richPaintExtent = p.paintTextNodeWithSelection(sc, n, nodeTheme, scale, tx)
 	case kindEditableText:
 		p.paintEditableTextNode(sc, n, scale)
 	default:
@@ -1283,7 +1330,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.popPresentedClip()
 		sc.PopClip()
 	}
-	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+	if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		ringBounds := toSceneRect(expandRect(n.bounds, focusRingWidth))
 		ringRadii := expandRadii(radii, focusRingWidth)
 		sc.AddQuad(scene.Quad{
@@ -1378,6 +1425,7 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	txMark := p.markCanvasPaintTx()
 	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	if panicVal == nil {
+		p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
 		sc.ReleaseMark(m)
 		return
 	}
@@ -1396,6 +1444,47 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	p.frameRecoveryRounds++
 	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx); fbErr != nil {
 		panic(fbErr)
+	}
+	p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
+}
+
+func (p *framePipeline) paintTransparentHostFocusRing(
+	sc *scene.Scene,
+	n *RenderNode,
+	nodeTheme *Theme,
+	parentOpacity float32,
+	viewport Rect,
+	exemptPrivacy bool,
+) {
+	if parentOpacity <= 0 || !focusRingActiveFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
+		return
+	}
+	u := nodeVisualUnionBounds(n)
+	if u.Empty() {
+		return
+	}
+	ringLogical := expandRect(u, focusRingWidth)
+	if !viewport.Empty() && ringLogical.Intersect(viewport).Empty() {
+		return
+	}
+	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
+	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
+	if enteredPrivate {
+		sc.BeginPrivate()
+	}
+	ringBounds := toSceneRect(ringLogical)
+	ringRadii := [4]float32{}
+	sc.AddQuad(scene.Quad{
+		Bounds:      ringBounds,
+		BorderColor: toSceneColor(nodeTheme.Focus.Resolve(nodeTheme)),
+		BorderWidth: focusRingWidth,
+		Radii:       ringRadii,
+	})
+	if isPrivate {
+		sc.AddPrivateRoundedMask(ringBounds, ringRadii)
+	}
+	if enteredPrivate {
+		sc.EndPrivate()
 	}
 }
 
@@ -1486,6 +1575,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	tx *presentRestartState,
 ) error {
 	wasCollapsed := n.flags&flagCollapsed != 0
+	hadFocusWithin := n.flags&(flagHasFocus|flagHasFocusWithin) != 0
 	committed := false
 	defer func() {
 		if committed {
@@ -1504,6 +1594,10 @@ func (p *framePipeline) runFallbackInPaintTx(
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}
+		p.syncFocusWithinChainIfNeeded()
+		if hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0 {
+			p.focusWithinClearedInPaint = true
+		}
 	}()
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
@@ -1519,6 +1613,9 @@ func (p *framePipeline) runFallbackInPaintTx(
 	}
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, tx, nil); fbErr != nil {
+		if hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0 {
+			p.focusWithinClearedInPaint = true
+		}
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
@@ -1531,32 +1628,28 @@ func (p *framePipeline) runFallbackInPaintTx(
 			return styleErr
 		}
 	}
-	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow ||
-		(hasHandleConsumers && subtreeHasAnyHandle(n.children)) {
+	vp := visualParent(n)
+	topologyRestart := hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow ||
+		(hasHandleConsumers && subtreeHasAnyHandle(n.children))
+	activeSelRestart := tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active
+	modalOrOvRootRestart := ov != nil && (vp == nil || ov.overlayCold().spec.modal)
+	pinnedRestart := vp != nil && vp.kind == kindPinnedRow
+	focusWithinRestart := p.focusWithinClearedInPaint || (hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0)
+	if topologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart || focusWithinRestart {
 		flags := dirtyLayout | dirtyPaint | dirtySummary
 		if inVirtualRow {
 			flags |= dirtyStyle
 		}
 		p.tree.markDirty(n, flags)
-		p.render.visualStale = true
-		committed = true
-		return errOverlayTopologyRestart
-	}
-	vp := visualParent(n)
-	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
-		if vp != nil && vp.kind == kindPinnedRow {
+		if pinnedRestart {
 			p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		}
-		if ovCold := ov.overlayCold(); ovCold != nil {
-			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+		if modalOrOvRootRestart || (ov != nil && focusWithinRestart) {
+			if ovCold := ov.overlayCold(); ovCold != nil {
+				ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+			}
+			p.tree.markOverlaySubDirty(ov)
 		}
-		p.tree.markOverlaySubDirty(ov)
-		p.render.visualStale = true
-		committed = true
-		return errOverlayTopologyRestart
-	}
-	if vp != nil && vp.kind == kindPinnedRow {
-		p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		p.render.visualStale = true
 		committed = true
 		return errOverlayTopologyRestart
@@ -1809,7 +1902,46 @@ func accumulatePrivateLineInk(
 	return ink
 }
 
+func resolveReadOnlySelectionColor(th *Theme, paintActive bool) ResolvedColor {
+	if th == nil {
+		th = &lightThemeBase
+	}
+	if !paintActive && th.SelectionInactive != (Color{}) {
+		return th.SelectionInactive.Resolve(th)
+	}
+	return th.Selection.Resolve(th)
+}
+
+func paintReadOnlyTextSelectionHighlight(sc *scene.Scene, n *RenderNode, scale float32, th *Theme, tx *presentRestartState) {
+	if tx == nil || tx.resolvedTextSel == nil {
+		return
+	}
+	sa, sb, paintActive, ok := tx.resolvedTextSel.rangeForNode(n.id)
+	if !ok {
+		return
+	}
+	selCol := toSceneColor(resolveReadOnlySelectionColor(th, paintActive))
+	if selCol.A <= 0 {
+		return
+	}
+	var rectBuf [8]Rect
+	rects := textSelectionLineRectsInContentCoords(n, sa, sb, scale, rectBuf[:0])
+	for _, r := range rects {
+		if r.Empty() {
+			continue
+		}
+		sc.AddQuad(scene.Quad{
+			Bounds: toSceneRect(r),
+			Fill:   selCol,
+		})
+	}
+}
+
 func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) Rect {
+	return p.paintTextNodeWithSelection(sc, n, nil, scale, nil)
+}
+
+func (p *framePipeline) paintTextNodeWithSelection(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, scale float32, tx *presentRestartState) Rect {
 	if n.cold == nil || n.cold.text == nil {
 		return Rect{}
 	}
@@ -1826,8 +1958,11 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 		return Rect{}
 	}
 	if tc.rich != nil && len(tc.rich.spans) > 0 {
-		return p.paintRichTextNode(sc, n, tc, scale, contentX, contentY, availW)
+		return p.paintRichTextNodeWithSelection(sc, n, tc, nodeTheme, scale, contentX, contentY, availW, tx)
 	}
+	// Paint selection highlight before the col.A <= 0 early exit so transparent
+	// selectable text still shows selection while never expanding private textInk.
+	paintReadOnlyTextSelectionHighlight(sc, n, scale, nodeTheme, tx)
 	col := toSceneColor(tc.color)
 	if col.A <= 0 {
 		return Rect{}

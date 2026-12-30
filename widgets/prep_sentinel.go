@@ -19,7 +19,7 @@ var (
 	_ func(*core.StyleBuilder, core.Color) *core.StyleBuilder              = (*core.StyleBuilder).DefaultBackground
 	_ func(*core.StyleBuilder) *core.StyleBuilder                          = (*core.StyleBuilder).Absolute
 	_ func(*core.StyleBuilder, float32) *core.StyleBuilder                 = (*core.StyleBuilder).Inset
-	_ func(*core.StyleBuilder, bool) *core.StyleBuilder                    = (*core.StyleBuilder).FocusRing
+	_ func(*core.StyleBuilder, core.FocusRingMode) *core.StyleBuilder      = (*core.StyleBuilder).FocusRing
 	_ func(*core.Theme) *core.Theme                                        = core.NormalizeTheme
 	_ func(core.Element) (core.Element, bool)                              = core.SingleSlot
 	_ func(core.Element) core.Element                                      = core.IgnorePointer

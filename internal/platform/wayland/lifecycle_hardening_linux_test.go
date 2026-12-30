@@ -542,14 +542,13 @@ func TestWaylandQuitAndShutdownSettleOutboundAsyncWithoutDeadlock(t *testing.T) 
 			t.Fatalf("fire-and-forget entered pending: %d", p.outbound.PendingCount())
 		}
 
-		// abortFromFFI discards pending handles with zero user callbacks.
+		// minimalTeardownOnFatal discards pending handles with zero user callbacks.
 		pAbort := newTestPlat()
 		var abortRan bool
 		pAbort.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { abortRan = true })
-		pAbort.abortFromFFI()
 		pAbort.minimalTeardownOnFatal()
 		if abortRan || pAbort.outbound.PendingCount() != 0 || !pAbort.outbound.IsShuttingDown() {
-			t.Fatalf("abortFromFFI leaked: ran=%v pending=%d shutting=%v",
+			t.Fatalf("minimalTeardownOnFatal leaked: ran=%v pending=%d shutting=%v",
 				abortRan, pAbort.outbound.PendingCount(), pAbort.outbound.IsShuttingDown())
 		}
 
@@ -739,16 +738,6 @@ func TestWaylandAbandoningIsStickyAndBlocksLateDestroy(t *testing.T) {
 	if destroyCalls != 0 || marshalCalls != 0 || disconnectCalls != 0 || destroyWrapperCalls != 0 {
 		t.Fatalf("native cleanup ran after Abandoning: destroy=%d marshal=%d disconnect=%d wrapper=%d",
 			destroyCalls, marshalCalls, disconnectCalls, destroyWrapperCalls)
-	}
-
-	// HoldDestroy must reject when FFI guard is tripped.
-	g := platform.NewFFIGuard(func() {})
-	defer g.DisarmWatchdog()
-	p2 := &Platform{ffi: g, windows: make(map[uintptr]*window), wake: [2]int{-1, -1}}
-	w2 := &window{p: p2}
-	g.Catch("wayland-hold-ffi")
-	if rel := w2.HoldDestroy(); rel != nil {
-		t.Fatal("HoldDestroy succeeded while ffiTripped")
 	}
 
 	// Check recoverable window: hold cleared during ShuttingDown before terminal decision point.

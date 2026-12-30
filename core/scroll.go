@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 // ScrollAxis selects which axes a ScrollView allows scrolling along.
@@ -813,16 +814,20 @@ const (
 )
 
 type scrollCommand struct {
-	kind             scrollCommandKind
-	seq              uint64
-	suppressFocusSeq uint64
-	ctrl             *ScrollController
-	targetNodeID     NodeID
-	targetRef        *Ref
-	offset           Point
-	index            int
-	hasCallback      bool
-	acceptedAt       time.Time
+	kind                  scrollCommandKind
+	seq                   uint64
+	suppressFocusSeq      uint64
+	ctrl                  *ScrollController
+	targetNodeID          NodeID
+	targetRef             *Ref
+	offset                Point
+	index                 int
+	hasCallback           bool
+	acceptedAt            time.Time
+	hasTargetTextOffset   bool
+	targetTextOffset      int
+	targetTextAffinity    text.Affinity
+	targetTextSoftLineEnd bool
 }
 
 type settlementOutcome uint8
@@ -1443,6 +1448,21 @@ func (w *Window) enqueueRevealFocus(target NodeID) {
 	w.scroll.commands = append(w.scroll.commands, scrollCommand{
 		kind:         scrollCmdRevealFocus,
 		targetNodeID: target,
+	})
+	w.wakeIfNeedsNextFrame()
+}
+
+func (w *Window) enqueueRevealTextSelectionFocusRect(nodeID NodeID, offset int, affinity text.Affinity, softLineEnd bool) {
+	if w == nil || w.closed || !nodeID.Valid() {
+		return
+	}
+	w.scroll.commands = append(w.scroll.commands, scrollCommand{
+		kind:                  scrollCmdRevealFocus,
+		targetNodeID:          nodeID,
+		hasTargetTextOffset:   true,
+		targetTextOffset:      offset,
+		targetTextAffinity:    affinity,
+		targetTextSoftLineEnd: softLineEnd,
 	})
 	w.wakeIfNeedsNextFrame()
 }
@@ -2531,6 +2551,11 @@ func (p *framePipeline) executeIntoViewCommand(
 	scale := normalizeScale(p.tree.presentedScale)
 	rules := collectPinnedRevealRules(target, nil)
 	targetRect := target.bounds
+	if cmd.hasTargetTextOffset && target.kind == kindText {
+		if r, ok := p.textOffsetLineRectInContentCoords(target, cmd.targetTextOffset, cmd.targetTextAffinity, cmd.targetTextSoftLineEnd, scale); ok {
+			targetRect = r
+		}
+	}
 	anyMember := false
 	progressed := false
 	for cur := target.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {

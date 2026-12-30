@@ -128,7 +128,7 @@ func (p *framePipeline) canShortCircuitSingleOverlayVirtualScroll(n *RenderNode,
 	if vc.diagSig != nextSig || vc.pinnedTargetIdx != winRes.nextPinnedTarget {
 		return false
 	}
-	if vc.pinFocused && p.currentFocusedNodeID().Valid() {
+	if vc.pinFocused && p.focusNodeID().Valid() {
 		// Avoid running user ItemKey callback during zero-eval fast-path check;
 		// fall back to slow path only if focus is inside this VirtualScroll.
 		if p.focusedNodeIsInsideVirtualScroll(n) {
@@ -164,7 +164,7 @@ func (p *framePipeline) canShortCircuitSingleOverlayVirtualScroll(n *RenderNode,
 }
 
 func (p *framePipeline) focusedNodeIsInsideVirtualScroll(vsNode *RenderNode) bool {
-	focID := p.currentFocusedNodeID()
+	focID := p.focusNodeID()
 	if !focID.Valid() {
 		return false
 	}

@@ -3301,13 +3301,13 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 		// Focus row 4 and settle its reveal command on Frame 2.
 		hc.Run(func(any) { row4Ref.Focus(hc.liveTree().baseCx()) })
 		hc.Frame()
-		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+		if got := hc.win.pipeline.focusNodeID(); got != row4ID {
 			t.Fatalf("expected focus on row 4 (%d), got %d", row4ID, got)
 		}
 
 		// Step 1: Scroll to Y=80 so duplicate partner row 1 leaves viewport while focused vRowTempIdx row 4 stays inside.
 		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 80}, ScrollOptions{}) })
-		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+		if got := hc.win.pipeline.focusNodeID(); got != row4ID {
 			t.Fatalf("partner scroll-out while focused row 4 stays visible must preserve exact NodeID (%d), got %d", row4ID, got)
 		}
 		if err := hc.VerifyIncremental(); err != nil {
@@ -3317,7 +3317,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 		// Step 2: Scroll far away to Y=400 so both row 1 and row 4 leave the visible window (row 4 pinned via PinFocused).
 		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 400}, ScrollOptions{}) })
 		vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
-		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+		if got := hc.win.pipeline.focusNodeID(); got != row4ID {
 			t.Fatalf("scrolling away must preserve focus on vRowTempIdx row 4 (%d), got %d pinnedFocusIdx=%d",
 				row4ID, got, vsNode.virtualCold().pinnedFocusIdx)
 		}
@@ -3330,7 +3330,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 
 		// Step 3: Steady frame while still scrolled away (row 4 remains pinned as vRowTempIdx).
 		hc.Frame()
-		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+		if got := hc.win.pipeline.focusNodeID(); got != row4ID {
 			t.Fatalf("steady frame lost focus on pinned vRowTempIdx row 4: got %d", got)
 		}
 		if err := hc.VerifyIncremental(); err != nil {
@@ -3339,7 +3339,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 
 		// Step 4: Scroll back to top (row 1 and row 4 both visible again) -> row 4 seamlessly retains same NodeID & focus.
 		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 0}, ScrollOptions{}) })
-		if got := hc.win.pipeline.currentFocusedNodeID(); got != row4ID {
+		if got := hc.win.pipeline.focusNodeID(); got != row4ID {
 			t.Fatalf("scrolling back lost focus on vRowTempIdx row 4: got %d", got)
 		}
 		if err := hc.VerifyIncremental(); err != nil {
@@ -3602,9 +3602,9 @@ func TestVirtualScrollR7FinalClosure(t *testing.T) {
 		hc.Run(func(any) { row4Ref.Focus(hc.liveTree().baseCx()) })
 		hc.Frame()
 		hc.Run(func(any) { ctrl.ScrollTo(hc.liveTree().baseCx(), Point{Y: 400}, ScrollOptions{}) })
-		if vsNode.virtualCold().pinnedFocusIdx != 4 || hc.win.pipeline.currentFocusedNodeID() != oldRow4ID {
+		if vsNode.virtualCold().pinnedFocusIdx != 4 || hc.win.pipeline.focusNodeID() != oldRow4ID {
 			t.Fatalf("expected row 4 pinned with oldRow4ID=%d, got pinned=%d focus=%d",
-				oldRow4ID, vsNode.virtualCold().pinnedFocusIdx, hc.win.pipeline.currentFocusedNodeID())
+				oldRow4ID, vsNode.virtualCold().pinnedFocusIdx, hc.win.pipeline.focusNodeID())
 		}
 
 		// Now change index 4's ItemKey from "dup-key" -> "new4":

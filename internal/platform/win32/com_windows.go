@@ -319,7 +319,7 @@ func comHandlerQueryInterface(this, riid, out uintptr) uintptr {
 }
 
 func comHandlerAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -329,7 +329,7 @@ func comHandlerAddRef(this uintptr) uintptr {
 }
 
 func comHandlerRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}

@@ -367,6 +367,10 @@ type presentRestartState struct {
 	consumedOwnersBuf      [4]scrollConsumedOwner
 	consumedOwnersLen      int
 	consumedOwnersExtra    []scrollConsumedOwner
+	attemptGen             uint64
+	attemptScopeCache      map[NodeID][]*RenderNode
+	willFocusEditable      bool
+	resolvedTextSel        *resolvedFrameTextSelection
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -628,6 +632,8 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		p.handleIndex.openFrame()
 	}
 	for {
+		st.attemptGen++
+		clear(st.attemptScopeCache)
 		st.publishStage = publishStageNone
 		st.emptyRootStaged = false
 		if len(st.truncatedVSIDs) > 0 {
@@ -635,7 +641,11 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		}
 		root := p.tree.rootNode()
 		if root == nil {
+			p.syncFocusWithinChainIfNeeded()
 			st.emptyRootStaged = true
+			in, _, _ := p.currentStage1TextSelectionInput()
+			st.willFocusEditable = false
+			st.resolvedTextSel = resolveEmptyFrameTextSelection(in)
 			if !st.skipPaint && p.stageEmptyFrameClear(st.baseTheme, st.width, st.height, st.scale) {
 				st.publishStage = publishStageEmptyClearStaged
 			}
@@ -648,6 +658,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			p.win.ensurePreFrameFocusSnapshot(p.tree)
 		}
 		forceStyle := st.forceStyleAndLayout && !st.oracleStyleDone
+		p.syncFocusWithinChainIfNeeded()
 		prevRounds := p.frameRecoveryRounds
 		p.runStylePhaseTx(root, st.baseTheme, st.baseDir, forceStyle, st)
 		if p.frameRecoveryRounds != prevRounds {
@@ -730,11 +741,17 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			st.oracleSummaryDone = true
 		}
 		p.resolveEditableFrames(root, st.scale)
+		st.willFocusEditable = p.predictWillFocusEditable(root, st)
+		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
+		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
+			p.render.visualStale = true
+		}
 		if st.skipPaint {
 			return p.tree.rootNode()
 		}
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false
+		p.focusWithinClearedInPaint = false
 		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
 			return p.tree.rootNode()
 		}
@@ -1530,6 +1547,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	s.dropDeadHosts(t)
 	p.handleIndex.openFrame()
 	ov.ovDirty &^= ovDirtySpec | ovDirtyContent | ovDirtySubReconcile
+	p.syncFocusWithinChainIfNeeded()
 	return true, false
 }
 
@@ -1893,6 +1911,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 		p.handleIndex.openFrame()
+		p.syncFocusWithinChainIfNeeded()
 	}
 	if wasActive || wasReady {
 		p.tree.removeOverlayID(ovNode.id)
@@ -2308,15 +2327,10 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if len(s.dfs) == 0 {
-		if len(p.tree.overlays) > 0 {
-			p.tree.sem.dirty = true
-			p.tree.ids.dirty = true
-			if tx != nil {
-				tx.overlayOrderPublished = true
-			}
+		if len(p.tree.overlays) > 0 && tx != nil {
+			tx.overlayOrderPublished = true
 		}
-		p.tree.overlays = nil
-		p.tree.activeModalID = 0
+		p.tree.clearOverlays()
 		if prevHadOverlays || prevScrimHost.Valid() {
 			p.render.visualStale = true
 		}

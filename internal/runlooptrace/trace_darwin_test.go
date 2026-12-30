@@ -3,12 +3,16 @@
 package runlooptrace
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -218,7 +222,7 @@ func TestStartObservesRunLoop(t *testing.T) {
 	}
 }
 
-func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
+func TestSetPanicGuardCaptures(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := load(); err != nil {
@@ -229,41 +233,24 @@ func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
 	defer func() {
 		caCurrentMediaTime = origClock
 		active = origActive
-		SetPanicGuard(nil, nil)
+		SetPanicGuard(nil)
 	}()
 
-	var tripped bool
 	var caught []any
-	var clockCalls int
-	SetPanicGuard(
-		func() bool { return tripped },
-		func(v any) {
-			if !tripped {
-				tripped = true
-				caught = append(caught, v)
-			}
-		},
-	)
+	SetPanicGuard(func(v any) {
+		caught = append(caught, v)
+	})
 	caCurrentMediaTime = func() float64 {
-		clockCalls++
 		panic("trace-boom")
 	}
 	active = &Recorder{}
 
-	// firstCB catches panic and sets tripped.
-	purego.SyscallN(firstCB, 0, activityEntry, 0)
-	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || clockCalls != 1 {
-		t.Fatalf("after firstCB: tripped=%v caught=%v clockCalls=%d", tripped, caught, clockCalls)
-	}
-
-	// Subsequent observer callbacks must short-circuit when tripped.
 	purego.SyscallN(firstCB, 0, activityEntry, 0)
 	purego.SyscallN(lastCB, 0, 0, 0)
-	if clockCalls != 1 {
-		t.Fatalf("observer ran after tripped: clockCalls=%d", clockCalls)
+	if len(caught) != 2 || caught[0] != "trace-boom" || caught[1] != "trace-boom" {
+		t.Fatalf("observer caught = %v, want [trace-boom trace-boom]", caught)
 	}
 
-	// sendEvent: skips Event(Send, event) when tripped but still forwards to super.
 	cls, err := testTargetClass()
 	if err != nil {
 		t.Fatal(err)
@@ -274,40 +261,151 @@ func TestSetPanicGuardCapturesAndSuppresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	testSent = 0
-	obj.Send(selSendEvent, objc.ID(0))
-	if testSent != 1 || clockCalls != 1 {
-		t.Fatalf("tripped sendEvent: testSent=%d clockCalls=%d, want 1/1", testSent, clockCalls)
-	}
-
-	// Reset tripped and confirm sendEvent: captures Event panic while still forwarding to super.
-	tripped = false
 	caught = nil
-	clockCalls = 0
-	testSent = 0
 	obj.Send(selSendEvent, objc.ID(0))
-	if !tripped || len(caught) != 1 || caught[0] != "trace-boom" || testSent != 1 {
-		t.Fatalf("panicking sendEvent: tripped=%v caught=%v testSent=%d", tripped, caught, testSent)
+	if len(caught) != 1 || caught[0] != "trace-boom" || testSent != 1 {
+		t.Fatalf("panicking sendEvent: caught=%v testSent=%d", caught, testSent)
 	}
 }
 
 func TestUnscopedGuardCatchPrintsAndExits(t *testing.T) {
-	origWrite, origExit := traceWriteStderr, traceExit
+	origWrite, origExit, origHang := traceWriteStderr, traceExit, traceHangOnLoser
 	defer func() {
-		traceWriteStderr, traceExit = origWrite, origExit
-		SetPanicGuard(nil, nil)
+		traceWriteStderr, traceExit, traceHangOnLoser = origWrite, origExit, origHang
+		traceFatalClaimed.Store(false)
+		SetPanicGuard(nil)
 	}()
+	traceFatalClaimed.Store(false)
+	traceHangOnLoser = false
 
-	var gotMsg string
+	var gotMsg strings.Builder
 	var gotCode int
-	traceWriteStderr = func(msg string) { gotMsg = msg }
+	traceWriteStderr = func(msg string) { gotMsg.WriteString(msg) }
 	traceExit = func(code int) { gotCode = code }
-	SetPanicGuard(nil, nil)
+	SetPanicGuard(nil)
 
 	guardCatch("standalone-boom")
 	if gotCode != 2 {
 		t.Fatalf("exit code = %d, want 2", gotCode)
 	}
-	if !strings.Contains(gotMsg, "standalone-boom") || !strings.Contains(gotMsg, "TestUnscopedGuardCatchPrintsAndExits") {
-		t.Fatalf("stderr missing panic value or stack:\n%s", gotMsg)
+	out := gotMsg.String()
+	if !strings.Contains(out, "standalone-boom") || !strings.Contains(out, "TestUnscopedGuardCatchPrintsAndExits") {
+		t.Fatalf("stderr missing panic value or stack:\n%s", out)
 	}
+}
+
+type blockingTraceErrorVal struct {
+	unblock <-chan struct{}
+	done    chan<- struct{}
+}
+
+func (b blockingTraceErrorVal) Error() string {
+	defer close(b.done)
+	<-b.unblock
+	return "unblocked"
+}
+
+type reentrantTraceErrorVal struct{}
+
+func (reentrantTraceErrorVal) Error() string {
+	guardCatch("reentrant-inside-trace-error")
+	return "unreachable"
+}
+
+func TestUnscopedGuardCatchBoundedFormat(t *testing.T) {
+	const envKey = "AMBI_TEST_RUNLOOPTRACE_REENTRANT_EXIT"
+	if os.Getenv(envKey) == "1" {
+		SetPanicGuard(nil)
+		guardCatch(reentrantTraceErrorVal{})
+		os.Exit(0)
+	}
+
+	t.Run("NormalAndTimeoutFallback", func(t *testing.T) {
+		origWrite, origExit, origHang, origTimeout := traceWriteStderr, traceExit, traceHangOnLoser, traceFormatTimeout
+		unblock := make(chan struct{})
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		unblockWait := func() {
+			closeOnce.Do(func() { close(unblock) })
+		}
+		t.Cleanup(func() {
+			unblockWait()
+			traceWriteStderr, traceExit, traceHangOnLoser, traceFormatTimeout = origWrite, origExit, origHang, origTimeout
+			traceFatalClaimed.Store(false)
+			SetPanicGuard(nil)
+		})
+
+		traceHangOnLoser = false
+		traceFormatTimeout = 20 * time.Millisecond
+		SetPanicGuard(nil)
+
+		var mu sync.Mutex
+		var buf strings.Builder
+		var exitCode atomic.Int32
+		traceWriteStderr = func(msg string) {
+			mu.Lock()
+			buf.WriteString(msg)
+			mu.Unlock()
+		}
+		traceExit = func(code int) {
+			exitCode.Store(int32(code))
+		}
+
+		// Normal branch of formatTraceFatalValueBounded.
+		traceFatalClaimed.Store(false)
+		guardCatch("bounded-normal-boom")
+		if got := exitCode.Load(); got != 2 {
+			t.Fatalf("normal exit code = %d, want 2", got)
+		}
+		if out := buf.String(); !strings.Contains(out, "ambi: fatal panic in runlooptrace callback") ||
+			!strings.Contains(out, "panic value: bounded-normal-boom") {
+			t.Fatalf("normal stderr missing header or value:\n%s", out)
+		}
+
+		// Timeout fallback branch of formatTraceFatalValueBounded.
+		traceFatalClaimed.Store(false)
+		buf.Reset()
+		exitCode.Store(0)
+		guardCatch(blockingTraceErrorVal{unblock: unblock, done: done})
+		if got := exitCode.Load(); got != 2 {
+			t.Fatalf("timeout exit code = %d, want 2", got)
+		}
+		out := buf.String()
+		for _, want := range []string{
+			"ambi: fatal panic in runlooptrace callback",
+			"TestUnscopedGuardCatchBoundedFormat",
+			"panic value: <formatting timed out>",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("timeout stderr missing %q:\n%s", want, out)
+			}
+		}
+		unblockWait()
+		<-done
+	})
+
+	t.Run("ReentrantErrorSubprocessExit2", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUnscopedGuardCatchBoundedFormat$")
+		cmd.Env = append(os.Environ(), envKey+"=1")
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("reentrant subprocess timed out: %v\noutput:\n%s", ctx.Err(), out)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("reentrant subprocess err=%v (want exit code 2)\noutput:\n%s", err, out)
+		}
+		s := string(out)
+		for _, want := range []string{
+			"ambi: fatal panic in runlooptrace callback",
+			"TestUnscopedGuardCatchBoundedFormat",
+			"panic value: <formatting timed out>",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("reentrant subprocess stderr missing %q:\n%s", want, s)
+			}
+		}
+	})
 }

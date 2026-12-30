@@ -436,13 +436,15 @@ func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
 // withPool runs fn inside a fresh autorelease pool. Locking the goroutine to
 // its OS thread guarantees that NSAutoreleasePool new and drain execute on the
 // same thread even when called from non-main goroutines (LockOSThread nests
-// safely on the already-locked main thread).
+// safely on the already-locked main thread). The pool is drained only on normal
+// return so Go panic unwinding never invokes ObjC deallocators on partially
+// torn-down state.
 func withPool(fn func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	pool := send(class("NSAutoreleasePool"), "new")
-	defer send(pool, "drain")
 	fn()
+	send(pool, "drain")
 }
 
 // nsString returns an autoreleased NSString with exactly the UTF-8 bytes of

@@ -47,13 +47,14 @@ func (h *waylandE2EHandler) TitleBarChanged() {
 func (h *waylandE2EHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (h *waylandE2EHandler) Pointer(platform.PointerEvent) {}
-func (h *waylandE2EHandler) Scroll(platform.ScrollEvent)   {}
-func (h *waylandE2EHandler) Key(platform.KeyEvent) bool    { return false }
-func (h *waylandE2EHandler) Text(string)                   {}
-func (h *waylandE2EHandler) Preedit(string, int)           {}
-func (h *waylandE2EHandler) ReplaceText(int, int, string)  {}
-func (h *waylandE2EHandler) SelectText(int, int)           {}
+func (h *waylandE2EHandler) Pointer(platform.PointerEvent)     {}
+func (h *waylandE2EHandler) Scroll(platform.ScrollEvent)       {}
+func (h *waylandE2EHandler) Key(platform.KeyEvent) bool        { return false }
+func (h *waylandE2EHandler) Text(string)                       {}
+func (h *waylandE2EHandler) Preedit(platform.PreeditEvent)     {}
+func (h *waylandE2EHandler) IMECommit(platform.IMECommitEvent) {}
+func (h *waylandE2EHandler) ReplaceText(int, int, string)      {}
+func (h *waylandE2EHandler) SelectText(int, int)               {}
 func (h *waylandE2EHandler) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }

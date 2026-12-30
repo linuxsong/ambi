@@ -3,150 +3,83 @@
 package accesskit
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/platform"
+	"time"
 )
 
-func TestGuardedFactoryReturnsMinimalUpdateOnTripAndPanic(t *testing.T) {
-	// Not parallel: mutates package-level ActiveFFIGuard.
-	var minimalCalls int
-	var lib Library
-	stubCommonProcedures(&lib.common)
-	origUpdateNew := lib.common.updateNew
-	lib.common.updateNew = func(capN uintptr, focus uint64) uintptr {
-		minimalCalls++
-		if origUpdateNew != nil {
-			return origUpdateNew(capN, focus)
+const accesskitFFIChildEnv = "AMBI_ACCESSKIT_FFI_FATAL_CHILD"
+
+func TestAccessKitFFIPanicDirectExit(t *testing.T) {
+	if scenario := os.Getenv(accesskitFFIChildEnv); scenario != "" {
+		req := &nativeActionRequest{}
+		switch scenario {
+		case "uintptr-cb":
+			guardedUintptrCallback(7, func(uintptr) uintptr { panic("accesskit-uintptr-boom") })
+		case "void-cb":
+			guardedVoidCallback(7, func(uintptr) { panic("accesskit-void-boom") })
+		case "void-action":
+			guardedVoidAction(req, 7, func(*nativeActionRequest, uintptr) { panic("accesskit-void-action-boom") })
+		case "uintptr-action":
+			guardedUintptrAction(req, 7, func(*nativeActionRequest, uintptr) uintptr { panic("accesskit-uintptr-action-boom") })
+		default:
+			os.Exit(11)
 		}
-		return 0xBEEF
+		os.Exit(12)
 	}
 
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	// Panic inside factory must return non-zero minimalUpdate and trip guard.
-	got := guardedFactory(&lib, 7, func(uintptr) uintptr {
-		panic("factory-boom")
-	})
-	if got == 0 {
-		t.Fatal("factory panic returned 0, want non-zero owned minimalUpdate")
+	// Normal return paths remain intact without allocating or panicking.
+	if got := guardedUintptrCallback(7, func(tok uintptr) uintptr { return tok + 1 }); got != 8 {
+		t.Fatalf("guardedUintptrCallback = %d, want 8", got)
 	}
-	if !g.Tripped() || g.Fatal().Value != "factory-boom" {
-		t.Fatalf("guard fatal = %#v, want factory-boom", g.Fatal())
+	var voidSeen uintptr
+	guardedVoidCallback(9, func(tok uintptr) { voidSeen = tok })
+	if voidSeen != 9 {
+		t.Fatalf("guardedVoidCallback saw %d, want 9", voidSeen)
 	}
-	if minimalCalls != 1 {
-		t.Fatalf("minimalUpdate calls = %d, want 1", minimalCalls)
-	}
-
-	// Re-entrant factory call after trip must short-circuit body and still return minimalUpdate.
-	bodyRan := false
-	got = guardedFactory(&lib, 7, func(uintptr) uintptr {
-		bodyRan = true
-		return 0xDEAD
-	})
-	if bodyRan {
-		t.Fatal("factory body executed after guard tripped")
-	}
-	if got == 0 || got == 0xDEAD {
-		t.Fatalf("tripped factory return = %#x, want non-zero minimalUpdate", got)
-	}
-	if minimalCalls != 2 {
-		t.Fatalf("minimalUpdate calls = %d, want 2", minimalCalls)
-	}
-}
-
-func TestGuardedFactoryHandlesNilLibraryGracefully(t *testing.T) {
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	if got := guardedFactory(nil, 1, func(uintptr) uintptr { panic("nil-lib") }); got != 0 {
-		t.Fatalf("nil-lib factory return = %#x, want 0", got)
-	}
-}
-
-func TestGuardedActionDoesNotDoubleFreeAndShortCircuits(t *testing.T) {
-	// Not parallel: mutates package-level ActiveFFIGuard.
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	var frees int
 	req := &nativeActionRequest{}
-	guardedVoidAction(req, 1, func(*nativeActionRequest, uintptr) {
-		frees++
-		panic("void-action-boom")
-	})
-	if frees != 1 || !g.Tripped() || g.Fatal().Value != "void-action-boom" {
-		t.Fatalf("frees=%d fatal=%#v", frees, g.Fatal())
+	var actionReq *nativeActionRequest
+	guardedVoidAction(req, 3, func(r *nativeActionRequest, _ uintptr) { actionReq = r })
+	if actionReq != req {
+		t.Fatalf("guardedVoidAction req mismatch")
+	}
+	if got := guardedUintptrAction(req, 4, func(_ *nativeActionRequest, tok uintptr) uintptr { return tok * 2 }); got != 8 {
+		t.Fatalf("guardedUintptrAction = %d, want 8", got)
 	}
 
-	bodyRan := false
-	guardedVoidAction(req, 1, func(*nativeActionRequest, uintptr) {
-		bodyRan = true
-		frees++
-	})
-	if bodyRan || frees != 1 {
-		t.Fatalf("void action re-entered after trip: ran=%v frees=%d", bodyRan, frees)
+	cases := []struct {
+		scenario string
+		wantVal  string
+	}{
+		{scenario: "uintptr-cb", wantVal: "accesskit-uintptr-boom"},
+		{scenario: "void-cb", wantVal: "accesskit-void-boom"},
+		{scenario: "void-action", wantVal: "accesskit-void-action-boom"},
+		{scenario: "uintptr-action", wantVal: "accesskit-uintptr-action-boom"},
 	}
-
-	// Windows uintptr action path.
-	g2 := platform.NewFFIGuard(nil)
-	defer g2.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g2)
-	defer platform.EndActiveFFIGuard(g2)
-
-	frees = 0
-	if ret := guardedUintptrAction(req, 2, func(*nativeActionRequest, uintptr) uintptr {
-		frees++
-		panic("win-action-boom")
-	}); ret != 0 {
-		t.Fatalf("win action panic return = %#x, want 0", ret)
-	}
-	if frees != 1 || !g2.Tripped() || g2.Fatal().Value != "win-action-boom" {
-		t.Fatalf("frees=%d fatal=%#v", frees, g2.Fatal())
-	}
-	if ret := guardedUintptrAction(req, 2, func(*nativeActionRequest, uintptr) uintptr {
-		frees++
-		return 99
-	}); ret != 0 || frees != 1 {
-		t.Fatalf("win action re-entered: ret=%#x frees=%d", ret, frees)
-	}
-}
-
-func TestGuardedLifecycleCallbacks(t *testing.T) {
-	// Not parallel: mutates package-level ActiveFFIGuard.
-	g := platform.NewFFIGuard(nil)
-	defer g.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	if ret := guardedUintptrCallback(3, func(uintptr) uintptr { panic("activate-boom") }); ret != 0 {
-		t.Fatalf("activation panic return = %#x, want 0", ret)
-	}
-	if !g.Tripped() || g.Fatal().Value != "activate-boom" {
-		t.Fatalf("fatal = %#v, want activate-boom", g.Fatal())
-	}
-	ran := false
-	guardedVoidCallback(3, func(uintptr) { ran = true })
-	if ran {
-		t.Fatal("void callback ran after trip")
-	}
-	if ret := guardedUintptrCallback(3, func(uintptr) uintptr { ran = true; return 5 }); ret != 0 || ran {
-		t.Fatalf("activation ran after trip: ret=%#x ran=%v", ret, ran)
-	}
-
-	g2 := platform.NewFFIGuard(nil)
-	defer g2.DisarmWatchdog()
-	platform.BeginActiveFFIGuard(g2)
-	defer platform.EndActiveFFIGuard(g2)
-	guardedVoidCallback(4, func(uintptr) { panic("deactivate-boom") })
-	if !g2.Tripped() || g2.Fatal().Value != "deactivate-boom" {
-		t.Fatalf("fatal = %#v, want deactivate-boom", g2.Fatal())
+	for _, tc := range cases {
+		t.Run(tc.scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var errBuf bytes.Buffer
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAccessKitFFIPanicDirectExit$")
+			cmd.Env = append(os.Environ(), accesskitFFIChildEnv+"="+tc.scenario)
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("exit = (%v), want exit code 2\nstderr:\n%s", err, errBuf.String())
+			}
+			stderr := errBuf.String()
+			for _, want := range []string{"ambi: fatal panic in FFI callback", tc.wantVal, "TestAccessKitFFIPanicDirectExit"} {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("stderr missing %q:\n%s", want, stderr)
+				}
+			}
+		})
 	}
 }

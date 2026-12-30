@@ -3,6 +3,9 @@
 package wgpunative
 
 import (
+	"errors"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -120,4 +123,60 @@ func growStack(depth int) byte {
 	}
 	pad[depth%len(pad)] = byte(depth)
 	return growStack(depth-1) + pad[depth%len(pad)]
+}
+
+type panickingLogWriter struct {
+	msg string
+}
+
+func (w panickingLogWriter) Write([]byte) (int, error) {
+	panic(w.msg)
+}
+
+func TestCallbacksFFIPanicGuarded(t *testing.T) {
+	const envKey = "AMBI_TEST_WGPUNATIVE_FFI_MODE"
+	if mode := os.Getenv(envKey); mode != "" {
+		initCallbacks()
+		switch mode {
+		case "log":
+			wgpuLog.writeMu.Lock()
+			wgpuLog.writer = panickingLogWriter{msg: "wgpu-log-ffi-boom"}
+			wgpuLog.writeMu.Unlock()
+			var logCB func(level uint32, msg stringView, userdata uintptr)
+			purego.RegisterFunc(&logCB, callbacks.log)
+			msgBytes := []byte("boom")
+			sv := stringView{data: unsafe.SliceData(msgBytes), length: uintptr(len(msgBytes))}
+			logCB(logLevelError, sv, 0)
+			runtime.KeepAlive(msgBytes)
+		case "request-device":
+			panicRel := func(uintptr) { panic("wgpu-request-device-ffi-boom") }
+			lateDeviceRelease.Store(&panicRel)
+			var reqDev func(status uint32, device uintptr, msg stringView, userdata1, userdata2 uintptr)
+			purego.RegisterFunc(&reqDev, callbacks.requestDevice)
+			reqDev(requestStatusSuccess, 0x1234, stringView{}, newToken(), 0)
+		}
+		os.Exit(0)
+	}
+
+	for _, tc := range []struct {
+		mode string
+		want string
+	}{
+		{"log", "wgpu-log-ffi-boom"},
+		{"request-device", "wgpu-request-device-ffi-boom"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCallbacksFFIPanicGuarded$")
+			cmd.Env = append(os.Environ(), envKey+"="+tc.mode)
+			out, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("mode %s: err=%v (want exit code 2)\noutput:\n%s", tc.mode, err, out)
+			}
+			s := string(out)
+			if !strings.Contains(s, "ambi: fatal panic in FFI callback") || !strings.Contains(s, tc.want) {
+				t.Fatalf("mode %s: stderr missing header or panic value %q:\n%s", tc.mode, tc.want, s)
+			}
+		})
+	}
 }

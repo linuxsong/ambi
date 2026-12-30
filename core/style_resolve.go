@@ -330,7 +330,9 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	} else if n.flags != prevFlags {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
-	_ = effMask
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	}
 	return ctx, childInh
 }
 
@@ -449,7 +451,12 @@ func (p *framePipeline) markStaticStyleDirty(
 	nextDir LayoutDirection,
 ) {
 	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
-		if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
+		if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
+			if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+				p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+			}
+			p.tree.ids.dirty = true
+		} else if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
@@ -470,9 +477,22 @@ func (p *framePipeline) markStaticStyleDirty(
 	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
 		p.tree.markDirty(n, dirtySummary)
 	}
-	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
+}
+
+func nodeFocusRingMode(n *RenderNode) FocusRingMode {
+	if n == nil {
+		return FocusRingAuto
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	return rs.focusRingMode()
+}
+
+func nodeNeedsThemeFocusRingRefresh(n *RenderNode) bool {
+	return n.flags&flagHasFocus != 0 ||
+		(n.flags&flagHasFocusWithin != 0 && !n.isTransparentHost() && nodeFocusRingMode(n) == FocusRingWithin)
 }
 
 // transientPointerStateFlags holds pointer-driven transient state bits stripped
@@ -482,7 +502,7 @@ func (p *framePipeline) markStaticStyleDirty(
 const (
 	transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging | flagHasDragOver
 	disabledStrippedStateFlags = flagHasHover | flagHasActive | flagHasDragOver
-	interactionStateMask       = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver
+	interactionStateMask       = flagHasHover | flagHasFocusWithin | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver
 )
 
 func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, effStyleHidden bool) nodeFlags {
@@ -780,8 +800,9 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 		return
 	}
 	// Apply interaction states across the chain in canonical specificity order:
-	// Hover < Focus < Active < Disabled < Dragging < DragOver.
+	// Hover < FocusWithin < Focus < Active < Disabled < Dragging < DragOver.
 	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
+	applyChainStateSlot(c, activeFlags, flagHasFocusWithin, stateSlotFocusWithin, dst)
 	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
 	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
 	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
@@ -792,6 +813,9 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
 	if activeFlags&flagHasHover != 0 && st.hover != nil {
 		dst.apply(st.hover)
+	}
+	if activeFlags&flagHasFocusWithin != 0 && st.focusWithin != nil {
+		dst.apply(st.focusWithin)
 	}
 	if activeFlags&flagHasFocus != 0 && st.focus != nil {
 		dst.apply(st.focus)
@@ -864,6 +888,9 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		}
 	}
 	if prevRS == nil {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
@@ -873,11 +900,17 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	hiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		if hiddenChanged || opacityCrossZero {
 			p.tree.ids.dirty = true
 		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
+	}
+	if prevRS.focusRingMode() != next.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+		p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
 	}
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
@@ -888,7 +921,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
 		p.tree.markDirty(n, dirtySemantics)
 	}
-	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if effChanged {

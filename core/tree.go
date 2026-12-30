@@ -117,6 +117,7 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		if dirty {
 			s.tree.fullDirtySeq++
 		}
+		s.wakeWindowIfNeeded()
 		return
 	}
 	if s.kind == subReconcile && inBuild {
@@ -147,7 +148,7 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 			s.tree.layout.MarkDirty(target.layoutID)
 		}
 		s.tree.editableNeedsResolve = true
-		s.tree.markDirty(target, dirtyLayout|dirtyPaint)
+		s.tree.markDirty(target, dirtyLayout|dirtyPaint|dirtySemantics)
 	case subEditableSelection:
 		s.tree.editableNeedsResolve = true
 		s.tree.markDirty(target, dirtyPaint)
@@ -165,6 +166,13 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		s.tree.markDirty(target, flag)
 	default:
 		panic("core: invalid subscriberKind")
+	}
+	s.wakeWindowIfNeeded()
+}
+
+func (s *nodeSubscriber) wakeWindowIfNeeded() {
+	if s.tree.win != nil && (s.tree.app == nil || !s.tree.app.isVerifyReadOnly()) {
+		s.tree.win.wakeOnNeedsFrame()
 	}
 }
 
@@ -1012,8 +1020,9 @@ type treeStore struct {
 	verifyWindowActive       bool
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
+	verifyFocusNodeID        NodeID
 	verifyFocusVisible       bool
-	verifyFocusedID          NodeID
+	focusWithinChain         []NodeID
 	verifyNoAnimClock        bool
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode
@@ -1023,6 +1032,9 @@ type treeStore struct {
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState
 	verifyPreInterruptTarget NodeID
+	verifyTextSel            frameTextSelectionInput
+	verifyFocusInput         focusSettlementInput
+	verifyPreSem             verifyPreSemBaseline
 	postFrameReconcileDirty  []postFrameReconcileEntry
 	postFrameRootDirty       bool
 	ids                      idIndex
@@ -1045,7 +1057,7 @@ type treeStore struct {
 
 func newTreeStore(app *App) *treeStore {
 	if app == nil {
-		app = NewApp()
+		app = newInitializedApp()
 	}
 	t := &treeStore{
 		app:            app,

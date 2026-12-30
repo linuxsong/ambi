@@ -19,7 +19,7 @@ func canonicalizeWheelInput(ev WheelEvent) (WheelEvent, bool) {
 }
 
 func (w *Window) sendWheel(ev WheelEvent) {
-	if !w.isVisibleActive() {
+	if !w.canAcceptPointerOrWheelInput() {
 		return
 	}
 	canon, ok := canonicalizeWheelInput(ev)
@@ -27,7 +27,7 @@ func (w *Window) sendWheel(ev WheelEvent) {
 		return
 	}
 	r := &w.input
-	if !r.canAcceptSyncInput() {
+	if !r.canAcceptSyncInputFor(inputKindWheel) {
 		r.enqueuePendingInput(pendingInput{kind: inputKindWheel, wheel: canon})
 		return
 	}
@@ -49,10 +49,11 @@ func (w *Window) dispatchWheelSync(ev WheelEvent) (deferred bool) {
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindWheel, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	w.dispatchWheelEvent(ev)
 	completed = true
@@ -133,6 +134,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 		return
 	}
 	rem := delta
+	scrolled := false
 	for _, id := range slices.Backward(chain) {
 		if r.dispatchRevoked() {
 			return
@@ -159,6 +161,7 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 			rem.Y -= next.Y - prev.Y
 		}
 		if next != prev {
+			scrolled = true
 			sc.offset = next
 			clearVirtualScrollPinnedTarget(n)
 			t.markScrollOffsetDirty(n)
@@ -174,13 +177,16 @@ func (w *Window) dispatchWheelEvent(ev WheelEvent) {
 				rem.Y = 0
 			}
 			if rem.X == 0 && rem.Y == 0 {
-				return
+				break
 			}
 			continue
 		}
 		if rem.X == 0 && rem.Y == 0 {
-			return
+			break
 		}
+	}
+	if scrolled && !r.dispatchRevoked() && w.textSel.drag.active && !w.textSel.drag.stale {
+		w.updateReadOnlySelectionDragAt(w.textSel.drag.lastWinPos)
 	}
 }
 

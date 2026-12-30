@@ -515,40 +515,37 @@ func TestClipboardStateReadsOverloadTeardownAndPasteGate(t *testing.T) {
 	if pd, ok := validatePasteMsg(webPasteMsg{text: "hi", imageType: "image/png", imageBytes: []byte{1, 2}}); !ok || pd.Text != "hi" || pd.ImageType != "image/png" {
 		t.Fatalf("valid paste rejected: %+v ok=%t", pd, ok)
 	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must accept synchronous non-image paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must reject async late paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, imageBytes: []byte{1}}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, imageBytes: []byte{1}}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must reject sync paste carrying imageBytes")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, func(string) bool { return false }, nil) {
-		t.Fatal("Secure mode must reject unfocused field")
-	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, func() bool { return false }) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 0, 3, false, 0, func() bool { return false }) {
 		t.Fatal("Secure mode must reject when stillValid is false")
 	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 1, false, "", 0, nil, nil) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 0, 1, false, 0, nil) {
 		t.Fatal("textModeOff must accept sessionGen=0 paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0}, textModeIME, 7, 2, false, 0, nil) {
 		t.Fatal("textModeIME must reject sessionGen=0 paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, true, "a", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 0, 2, false, 0, nil) {
+		t.Fatal("textModeIME must reject paste with session == 0")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, true, 0, nil) {
 		t.Fatal("textModeIME must reject paste while composing")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 1, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 1, nil) {
 		t.Fatal("stale policyGen must be rejected")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(string) bool { return false }, nil) {
-		t.Fatal("unfocused IME field must reject paste")
-	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(id string) bool { return id == "a" }, func() bool { return true }) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 0, func() bool { return true }) {
 		t.Fatal("valid IME paste rejected")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, func() bool { return false }) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 0, func() bool { return false }) {
 		t.Fatal("stillValid=false must reject paste")
 	}
 
@@ -618,5 +615,62 @@ func TestClipboardStateAsyncWriteResultsAndHasText(t *testing.T) {
 	s.beginTeardown()
 	if s.writeHandler != nil {
 		t.Fatal("beginTeardown did not clear writeHandler")
+	}
+}
+
+func TestClipboardAbortOnFatalZeroCallbacks(t *testing.T) {
+	s := newWebClipboardState()
+	img := newFakePendingImage(false, nil)
+	if _, err := s.prepareWrite(platform.ClipboardData{Image: img}, false); err != nil {
+		t.Fatalf("prepareWrite(pending image): %v", err)
+	}
+	readCalled := false
+	s.prepareRead(platform.ClipboardText, func(platform.ClipboardData, error) {
+		readCalled = true
+	})
+	s.writeHandler = func(platform.ClipboardWriteResult) {
+		t.Fatal("abortOnFatal must not invoke writeHandler")
+	}
+
+	s.abortOnFatal()
+
+	select {
+	case <-s.quitCh:
+	default:
+		t.Fatal("abortOnFatal did not close quitCh")
+	}
+	if img.cancels.Load() != 0 {
+		t.Fatalf("abortOnFatal canceled pending image %d times, want 0", img.cancels.Load())
+	}
+	if readCalled {
+		t.Fatal("abortOnFatal must not invoke read callback")
+	}
+	if s.staging != nil || len(s.retired) != 0 || len(s.readReqs) != 0 || len(s.pendingDeliveries) != 0 ||
+		len(s.inFlight) != 0 || s.confirmed != nil || s.ownership != clipUnowned || s.writeHandler != nil {
+		t.Fatalf("abortOnFatal left residual clipboard state: staging=%v retired=%d reads=%d deliveries=%d inFlight=%d confirmed=%v own=%v handler=%v",
+			s.staging != nil, len(s.retired), len(s.readReqs), len(s.pendingDeliveries), len(s.inFlight), s.confirmed != nil, s.ownership, s.writeHandler != nil)
+	}
+}
+
+func TestWebClipboardSensitiveLocalState(t *testing.T) {
+	s := newWebClipboardState()
+	disp, err := s.prepareWrite(platform.ClipboardData{
+		Text:      "secret-token",
+		HasText:   true,
+		Sensitive: true,
+	}, true)
+	if err != nil || !disp.sendNow || !disp.snap.sensitive {
+		t.Fatalf("prepareWrite(Sensitive=true) = (disp=%+v, err=%v)", disp, err)
+	}
+	wr, ok := s.settleWriteResult(disp.gen, true, platform.ClipboardText, ClipErrNone)
+	if !ok || wr.result.Err != nil || wr.result.Formats != platform.ClipboardText {
+		t.Fatalf("settleWriteResult(Sensitive=true) = (wr=%+v, ok=%t)", wr, ok)
+	}
+	if !s.ownsClipboard() || s.confirmed == nil || !s.confirmed.sensitive {
+		t.Fatalf("confirmed local state did not preserve Sensitive=true: owns=%t confirmed=%+v", s.ownsClipboard(), s.confirmed)
+	}
+	out := s.confirmed.toClipboardData(platform.ClipboardText, nil)
+	if !out.Sensitive || !out.HasText || out.Text != "secret-token" {
+		t.Fatalf("toClipboardData = %+v, want Sensitive=true text=secret-token", out)
 	}
 }

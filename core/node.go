@@ -61,7 +61,8 @@ const (
 	subHasPrivate subtreeFlags = 1 << iota
 	subHasOpaque
 	subHasFocus
-	subRovingActive // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
+	subRovingActive      // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
+	subHasSelectionScope // bit 4: subtree (self or descendants) contains at least one live SelectionScope or Selectable text
 )
 
 type nodeKind uint8
@@ -115,7 +116,7 @@ func kindTagName(k nodeKind) string {
 	}
 }
 
-type nodeFlags uint32
+type nodeFlags uint64
 
 const (
 	flagMounted            nodeFlags = 1 << iota // committed at least once
@@ -146,7 +147,7 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 is flagHasDragOver (D4473); bits 29..31 free.
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags; bit 32 is flagHasFocusWithin (D4726 Q8).
 )
 
 // flagHasDragOver marks a node currently highlighted as an active drag-over
@@ -154,7 +155,19 @@ const (
 // sole declaration site, written exclusively via inputRouter.syncDragOverFlag).
 const flagHasDragOver nodeFlags = 1 << 28
 
-const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
+// Explicit bit constants (no iota) for M1.5-rich-1b read-only text selection flags.
+const (
+	flagSelectableText    nodeFlags = 1 << 29 // TextElement.Selectable()
+	flagSelectionScope    nodeFlags = 1 << 30 // SelectionScope host
+	flagSelectionExcluded nodeFlags = 1 << 31 // SelectionExcluded barrier
+	flagHasFocusWithin    nodeFlags = 1 << 32 // self or non-overlay descendant currently holds focus (D4726 Q8)
+)
+
+func isFocusEligibleNode(n *RenderNode) bool {
+	return n != nil && n.flags&(flagSelectionScope|flagSelectableText) != 0
+}
+
+const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable | flagSelectableText | flagSelectionScope
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.
 // All pointer fields live in the first 32 bytes so Go GC ptrdata stays <= 32 B.
@@ -167,8 +180,8 @@ type RenderNode struct {
 
 	// Value-only hot block (zero pointers).
 	id          NodeID
-	layoutID    layout.NodeID
 	flags       nodeFlags
+	layoutID    layout.NodeID
 	dirty       dirtyFlags
 	kind        nodeKind
 	sub         subtreeFlags

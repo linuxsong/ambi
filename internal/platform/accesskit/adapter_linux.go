@@ -112,7 +112,7 @@ func (l *Library) NewUnixAdapter(handler platform.Handler, scale float64, post f
 			})
 		})
 		p.callbacks.factory = purego.NewCallback(func(token uintptr) uintptr {
-			return guardedFactory(l, token, buildUnixUpdate)
+			return guardedUintptrCallback(token, buildUnixUpdate)
 		})
 	})
 	a := &UnixAdapter{

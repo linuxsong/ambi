@@ -223,8 +223,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 
 	t.Run("nodeFlags, subtreeFlags, and divFlag cross-line bit registry", func(t *testing.T) {
 		t.Parallel()
-		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
-			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
+		if got := unsafe.Sizeof(nodeFlags(0)); got != 8 {
+			t.Fatalf("sizeof(nodeFlags) = %d, want 8 (uint64)", got)
 		}
 		nodeEntries := []struct {
 			name string
@@ -260,6 +260,10 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagOwnFocusExcluded", flagOwnFocusExcluded, 1 << 26},
 			{"flagFocusExcluded", flagFocusExcluded, 1 << 27},
 			{"flagHasDragOver", flagHasDragOver, 1 << 28},
+			{"flagSelectableText", flagSelectableText, 1 << 29},
+			{"flagSelectionScope", flagSelectionScope, 1 << 30},
+			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
+			{"flagHasFocusWithin", flagHasFocusWithin, 1 << 32},
 		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
@@ -271,15 +275,54 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			nodeUnion |= e.bit
 		}
-		const reservedNodeBits nodeFlags = 0x7 << 29
+		const reservedNodeBits nodeFlags = 0
 		if nodeUnion&reservedNodeBits != 0 {
 			t.Fatalf("nodeFlags union (%#x) overlaps reserved bits (%#x)", nodeUnion, reservedNodeBits)
 		}
-		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 {
-			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive)
+		const wantAssigned nodeFlags = (1 << 33) - 1
+		if nodeUnion != wantAssigned {
+			t.Fatalf("nodeFlags union = %#x, want bits 0..32 assigned (%#x)", nodeUnion, wantAssigned)
+		}
+		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
+			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)
 		}
 		if divFlagInteractionScope != 1<<0 || divFlagInheritInteraction != 1<<1 || divFlagBlockActivation != 1<<2 || divFlagExcludeFocus != 1<<3 {
 			t.Fatalf("divFlag drift: %#x %#x %#x %#x", divFlagInteractionScope, divFlagInheritInteraction, divFlagBlockActivation, divFlagExcludeFocus)
+		}
+	})
+
+	t.Run("semActionMask bit positions and semActionNames cap", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			bit  semActionMask
+			want semActionMask
+		}{
+			{"semActActivate", semActActivate, 1 << 0},
+			{"semActToggle", semActToggle, 1 << 1},
+			{"semActFocus", semActFocus, 1 << 2},
+			{"semActSetValue", semActSetValue, 1 << 3},
+			{"semActIncrement", semActIncrement, 1 << 4},
+			{"semActDecrement", semActDecrement, 1 << 5},
+			{"semActExpand", semActExpand, 1 << 6},
+			{"semActCollapse", semActCollapse, 1 << 7},
+			{"semActContextMenu", semActContextMenu, 1 << 8},
+			{"semActSelect", semActSelect, 1 << 9},
+			{"semActDeselect", semActDeselect, 1 << 10},
+			{"semActFocusEligible", semActFocusEligible, 1 << 11},
+		}
+		var union semActionMask
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier semActionMask bit", e.name)
+			}
+			union |= e.bit
+		}
+		if len(semActionNames) != 11 {
+			t.Fatalf("len(semActionNames) = %d, want 11 (semActFocusEligible folds into focus)", len(semActionNames))
 		}
 	})
 

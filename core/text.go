@@ -9,17 +9,18 @@ import (
 
 // TextElement describes a text leaf node produced by Text or Rich.
 type TextElement struct {
-	content   string
-	spans     []TextSpan
-	style     styleChain
-	paint     *PaintBindings
-	ref       *Ref
-	id        string
-	scopeID   string
-	key       string
-	globalKey GlobalKey
-	hasKey    bool
-	private   bool
+	content    string
+	spans      []TextSpan
+	style      styleChain
+	paint      *PaintBindings
+	ref        *Ref
+	id         string
+	scopeID    string
+	key        string
+	globalKey  GlobalKey
+	hasKey     bool
+	private    bool
+	selectable bool
 }
 
 func (*TextElement) isElement() {}
@@ -71,6 +72,17 @@ func (t *TextElement) Private() *TextElement {
 		return nil
 	}
 	t.private = true
+	return t
+}
+
+// Selectable enables standalone read-only text selection on this TextElement.
+// Inside an enclosing SelectionScope (without SelectionExcluded) it participates
+// in the enclosing scope. Nil-receiver safe.
+func (t *TextElement) Selectable() *TextElement {
+	if t == nil {
+		return nil
+	}
+	t.selectable = true
 	return t
 }
 

@@ -155,7 +155,7 @@ func dropTargetQueryInterface(this, riid, out uintptr) uintptr {
 }
 
 func dropTargetAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -165,7 +165,7 @@ func dropTargetAddRef(this uintptr) uintptr {
 }
 
 func dropTargetRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}

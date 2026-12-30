@@ -189,7 +189,7 @@ func TestWindowScreenshotLifecycleAndErrorPaths(t *testing.T) {
 		return cap1
 	})
 	img1, err := hc.Screenshot(false)
-	if err != nil || img1.Bounds().Dx() != 64 || cap1 == nil || cap1.renderCnt != 1 || cap1.lastGlyphs != hc.win.fonts {
+	if err != nil || img1.Bounds().Dx() != 64 || cap1 == nil || cap1.renderCnt != 1 || cap1.lastGlyphs != hc.app.fonts.sys {
 		t.Fatalf("capture screenshot failed: img=%v err=%v cap=%+v", img1, err, cap1)
 	}
 	if cap1.lastScene == nil || cap1.lastScene.HasHostPrivate() || len(cap1.lastScene.Images) != 0 {

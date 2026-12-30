@@ -340,6 +340,16 @@ func (p *framePipeline) restoreRolledBackDynEntry(e *dynStyleTxEntry) bool {
 	n.opacity = e.prevOpacity
 	n.flags = (n.flags &^ styleRollbackHotFlags) | (e.prevHotFlags & styleRollbackHotFlags)
 	recomputeStyleDerivedHotFlags(&n.flags)
+	if n.kind == kindText && n.cold != nil && n.cold.text != nil {
+		nextRedacted := n.flags&flagRedacted != 0
+		if n.cold.text.redacted != nextRedacted {
+			n.cold.text.redacted = nextRedacted
+			n.cold.text.para = nil
+			if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
+				p.tree.layout.MarkDirty(n.layoutID)
+			}
+		}
+	}
 	n.setEffectiveLayoutDir(e.prevLayoutDir)
 	if e.hasScrollSnap {
 		p.restoreRolledBackScrollRuntime(n, e.scrollSnap)
@@ -636,6 +646,9 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 		if !p.verifyOnly {
 			p.scrollbar.lastPaintNow = p.now
 			p.scrollbar.hasLastPaintNow = true
+			if st != nil && st.resolvedTextSel != nil {
+				p.lastPaintedSelSig = st.resolvedTextSel.paintSig
+			}
 		}
 		p.render.hasPresented = true
 		p.counters.Paints++
@@ -685,10 +698,14 @@ func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 	if st.skipPaint {
 		p.render.visualStale = true
 		p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
+		p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 		p.tree.sem.dirty = true
 		return
 	}
 	p.publishEmptyFrameClear(st.baseTheme, st.width, st.height, st.scale)
+	if !p.verifyOnly {
+		p.lastPaintedSelSig = 0
+	}
 }
 
 func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
@@ -715,6 +732,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
+		p.syncFocusWithinChainIfNeeded()
 	}
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()

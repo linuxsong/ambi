@@ -18,16 +18,16 @@ import (
 	"golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 	"golang.org/x/image/webp"
+
+	"github.com/linuxsong/ambi/internal/imagepolicy"
 )
 
 const (
-	maxEncodedBytes       = 32 << 20 // 32 MiB
+	maxEncodedBytes       = imagepolicy.MaxEncodedBytes // 32 MiB
 	initialReadCap        = 512 << 10
 	readChunkSize         = 32 << 10
 	maxEmptyReads         = 100
-	sniffHeaderBytes      = 21
-	maxImageDimension     = 8192
-	maxImagePixels        = 32_000_000
+	sniffHeaderBytes      = imagepolicy.SniffHeaderBytes
 	maxDecodeWorksetBytes = 256 << 20 // 256 MiB
 	pngDecodeFixedMargin  = 128 << 10 // 128 KiB (covers Go 1.27 zlib/flate 84,240 B ceiling)
 	goPageSize            = 8192
@@ -64,42 +64,11 @@ const (
 var tiffTypeSizes = [...]uint32{0, 1, 1, 2, 4, 8}
 
 func sniffSupportedImageFormat(hdr []byte) (string, bool) {
-	if len(hdr) >= 8 && string(hdr[:8]) == "\x89PNG\r\n\x1a\n" {
-		return "png", true
-	}
-	if len(hdr) >= 2 && hdr[0] == 0xff && hdr[1] == 0xd8 {
-		return "jpeg", true
-	}
-	if len(hdr) >= 6 && (string(hdr[:6]) == "GIF87a" || string(hdr[:6]) == "GIF89a") {
-		return "gif", true
-	}
-	if len(hdr) >= 2 && hdr[0] == 'B' && hdr[1] == 'M' {
-		return "bmp", true
-	}
-	if len(hdr) >= 4 && (string(hdr[:4]) == "II\x2a\x00" || string(hdr[:4]) == "MM\x00\x2a") {
-		return "tiff", true
-	}
-	return sniffStaticWebP(hdr)
-}
-
-func sniffStaticWebP(hdr []byte) (string, bool) {
-	if len(hdr) < 16 || string(hdr[:4]) != "RIFF" || string(hdr[8:12]) != "WEBP" {
+	f := imagepolicy.SniffFormat(hdr)
+	if !f.IsSupported() {
 		return "", false
 	}
-	switch string(hdr[12:16]) {
-	case "VP8 ", "VP8L":
-		return "webp", true
-	case "VP8X":
-		if len(hdr) < sniffHeaderBytes {
-			return "", false
-		}
-		if hdr[20]&0x02 != 0 {
-			return "", false
-		}
-		return "webp", true
-	default:
-		return "", false
-	}
+	return f.String(), true
 }
 
 func readBoundedImageStream(ctx context.Context, r io.Reader, contentLength int64) ([]byte, error) {
@@ -344,16 +313,11 @@ func safeAlignPage64(n int64) (int64, bool) {
 }
 
 func checkImageDimensions(w, h int) error {
-	if w <= 0 || h <= 0 {
-		return image.ErrFormat
-	}
-	if w > maxImageDimension || h > maxImageDimension {
+	err := imagepolicy.CheckDimensions(w, h)
+	if errors.Is(err, imagepolicy.ErrImageTooLarge) {
 		return ErrImageTooLarge
 	}
-	if int64(w)*int64(h) > maxImagePixels {
-		return ErrImageTooLarge
-	}
-	return nil
+	return err
 }
 
 // pngGray16HasValidTRNS scans PNG chunks between IHDR and IDAT/IEND for a

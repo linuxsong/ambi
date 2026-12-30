@@ -250,6 +250,11 @@ type envScopeSpec struct {
 	equal func(a, b any) bool
 }
 
+type selWrapMeta struct {
+	outerExcluded bool
+	innerScope    bool
+}
+
 type elemMeta struct {
 	key                 string
 	hasKey              bool
@@ -267,6 +272,7 @@ type elemMeta struct {
 	roving              RovingOptions
 	ignorePointer       bool
 	rovingActive        bool
+	selWrap             selWrapMeta
 	semantics           *semanticsSpec
 }
 
@@ -738,6 +744,15 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc = rc.withFlowDepth()
 			rc.meta.rovingActive = true
 			el = v.child
+		case *SelectionScopeElement:
+			rc = rc.withFlowDepth()
+			rc.meta.selWrap.innerScope = true
+			el = v.child
+		case *selectionExcludedElement:
+			rc = rc.withFlowDepth()
+			rc.meta.selWrap.outerExcluded = true
+			rc.meta.selWrap.innerScope = false
+			el = v.child
 		case *envElement:
 			rc = rc.withFlowDepth()
 			rc.meta.envScopes = append(slices.Clone(rc.meta.envScopes), envScopeSpec{
@@ -901,7 +916,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *SelectionScopeElement, *selectionExcludedElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -1240,6 +1255,7 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	var bits uint8
 	if ic.onClick != nil || !isEmptyActionCall(ic.actionCall) {
 		bits |= 1 << 0
+		bits |= (interactActivateCap(ic) & 0x3) << 2
 	}
 	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
 		bits |= 1 << 1
@@ -1295,7 +1311,7 @@ func syncNodeInteract(
 		len(wrapActionHandlers) == 0 {
 		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return changed, prevSemBits != 0
+		return changed, prevSemBits != 0 || changed
 	}
 	ic := c.interact
 	if ic == nil {
@@ -1324,6 +1340,10 @@ func syncNodeInteract(
 		ic.onContextMenu = elemInteract.onContextMenu
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
+		ic.onFocus = elemInteract.onFocus
+		ic.onBlur = elemInteract.onBlur
+		ic.onTextInput = elemInteract.onTextInput
+		ic.onPaste = elemInteract.onPaste
 		ic.actionCall = elemInteract.actionCall
 		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
@@ -1339,6 +1359,10 @@ func syncNodeInteract(
 		ic.onContextMenu = nil
 		ic.onKeyDown = nil
 		ic.onWheel = nil
+		ic.onFocus = nil
+		ic.onBlur = nil
+		ic.onTextInput = nil
+		ic.onPaste = nil
 		ic.actionCall = nil
 		ic.declaredAction = nil
 		ic.actionHandlers = nil
@@ -1369,7 +1393,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
-	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
+	return actionsChanged, prevSemBits != interactSemanticCapBits(ic) || actionsChanged
 }
 
 // keyOwnedOutsideScope reports whether a live node outside a boundary recovery
@@ -1475,6 +1499,14 @@ func (t *treeStore) applyNodeCommon(
 	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
 		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
 		t.markDirty(n, dirtySummary)
+	}
+	if (n.flags&flagSelectionExcluded != 0) != rc.meta.selWrap.outerExcluded {
+		updateFlag(&n.flags, flagSelectionExcluded, rc.meta.selWrap.outerExcluded)
+		t.markDirty(n, dirtySummary|dirtyPaint|dirtySemantics)
+	}
+	if (n.flags&flagSelectionScope != 0) != rc.meta.selWrap.innerScope {
+		updateFlag(&n.flags, flagSelectionScope, rc.meta.selWrap.innerScope)
+		t.markDirty(n, dirtySummary|dirtyPaint|dirtySemantics)
 	}
 
 	hasElemInteract := elemInteract.hasInteractCallbacks()
@@ -1794,11 +1826,15 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		if paintRemoved || oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS) {
 			t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 		}
+		prevRingMode := oldRS.focusRingMode()
 		n.declaredStyle = nextDecl
 		if n.cold != nil {
 			n.cold.styleChain = styleChain{}
 			n.cold.paintBindings = nil
 			clearNodePaintSub(t, n)
+		}
+		if prevRingMode != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
 		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
@@ -1833,6 +1869,9 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		markNodePaintSubDirty(n)
 	}
 	if declChanged || chainChanged || paintRemoved {
+		if oldRS.focusRingMode() != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
 	}
@@ -2095,6 +2134,10 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 		node = st.allocNode(kindText)
 	}
 	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, false, false, nil, migrated)
+	if (node.flags&flagSelectableText != 0) != elem.selectable {
+		updateFlag(&node.flags, flagSelectableText, elem.selectable)
+		t.markDirty(node, dirtySummary|dirtyPaint|dirtySemantics)
+	}
 	c := node.ensureCold()
 	if len(elem.spans) == 0 {
 		t.reconcilePlainTextCold(st, node, c, elem.content)
@@ -2149,6 +2192,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		stateSwapped := ec.state != elem.spec.State
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
 		ec.spec = elem.spec
 		if stateSwapped {
 			st.removeSeenTextStateIfMatch(ec.state, node.id)
@@ -2190,6 +2234,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if readOnlyChanged {
+			t.markDirty(node, dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)

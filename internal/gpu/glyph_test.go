@@ -226,7 +226,7 @@ func TestAtlasToneBucketsMixedFaces(t *testing.T) {
 	// Face 2 disallows tone buckets: black and white share Tone=0.
 	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 1, Size: 16}, X: 30, Y: 20, Color: scene.Color{R: 0, G: 0, B: 0, A: 1}})
 	sc.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 1, Size: 16}, X: 40, Y: 20, Color: scene.Color{R: 1, G: 1, B: 1, A: 1}})
-	if err := c.prepare(&sc, r, 100, 100, webgpu.TextureFormatBGRA8Unorm); err != nil {
+	if err := c.prepare(&sc, r, 100, 100, webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	if len(c.atlas.entries) != 3 {

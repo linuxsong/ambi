@@ -6,13 +6,10 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func guardedWPE(fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return 0
-	}
+func guardedWPE(fn func() uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	return fn()
@@ -32,13 +29,9 @@ func clearPreeditOutputs(outTextPtr, outUnderlinesPtr, outCursorPtr uintptr) {
 
 func guardedGetPreedit(outTextPtr, outUnderlinesPtr, outCursorPtr uintptr, fn func()) {
 	clearPreeditOutputs(outTextPtr, outUnderlinesPtr, outCursorPtr)
-	if platform.ActiveFFITripped() {
-		return
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			clearPreeditOutputs(outTextPtr, outUnderlinesPtr, outCursorPtr)
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	fn()

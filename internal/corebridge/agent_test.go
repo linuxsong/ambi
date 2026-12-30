@@ -41,7 +41,9 @@ func TestAgentDTOAndInterfaces(t *testing.T) {
 	// Compile-time check that AgentRuntime and AgentWindow contracts remain pure stdlib.
 	var _ = (AgentRuntime)(nil)
 	var _ = (AgentWindow)(nil)
+	var _ = (HeadlessAgentExt)(nil)
 	var _ = func(w AgentWindow, cb func(*image.RGBA, *AgentError)) {
+		_, _ = w.Observe(true, AgentCapRead)
 		w.Screenshot(true, cb)
 	}
 	var _ = AgentWindowInfo{InstanceID: 1, ID: "w1", HasPresented: true}

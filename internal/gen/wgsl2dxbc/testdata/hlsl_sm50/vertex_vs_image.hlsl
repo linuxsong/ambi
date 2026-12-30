@@ -13,10 +13,12 @@ struct _11
     float4 _m4;
     float4 _m5;
     float4 _m6;
+    float4 _m7;
+    float4 _m8;
 };
 
 static const float2 _27[6] = { 0.0f.xx, float2(1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, 1.0f), float2(1.0f, 0.0f), 1.0f.xx };
-static const _11 _96 = { 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx };
+static const _11 _102 = { 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx };
 
 cbuffer _15_14 : register(b0)
 {
@@ -32,12 +34,17 @@ static float4 _70;
 static float4 _72;
 static float4 _74;
 static float4 _76;
+static float4 _78;
 static float4 _80;
-static float4 _81;
 static float4 _82;
-static float4 _83;
-static float4 _84;
-static float4 _85;
+static float4 _86;
+static float4 _87;
+static float4 _88;
+static float4 _89;
+static float4 _90;
+static float4 _91;
+static float4 _92;
+static float4 _93;
 
 struct SPIRV_Cross_Input
 {
@@ -47,17 +54,22 @@ struct SPIRV_Cross_Input
     float4 _72 : TEXCOORD3;
     float4 _74 : TEXCOORD4;
     float4 _76 : TEXCOORD5;
+    float4 _78 : TEXCOORD6;
+    float4 _80 : TEXCOORD7;
+    float4 _82 : TEXCOORD8;
     uint gl_VertexIndex : SV_VertexID;
 };
 
 struct SPIRV_Cross_Output
 {
-    nointerpolation float4 _80 : TEXCOORD0;
-    nointerpolation float4 _81 : TEXCOORD1;
-    nointerpolation float4 _82 : TEXCOORD2;
-    nointerpolation float4 _83 : TEXCOORD3;
-    nointerpolation float4 _84 : TEXCOORD4;
-    nointerpolation float4 _85 : TEXCOORD5;
+    nointerpolation float4 _86 : TEXCOORD0;
+    nointerpolation float4 _87 : TEXCOORD1;
+    nointerpolation float4 _88 : TEXCOORD2;
+    nointerpolation float4 _89 : TEXCOORD3;
+    nointerpolation float4 _90 : TEXCOORD4;
+    nointerpolation float4 _91 : TEXCOORD5;
+    nointerpolation float4 _92 : TEXCOORD6;
+    nointerpolation float4 _93 : TEXCOORD7;
     float4 gl_Position : SV_Position;
 };
 
@@ -73,42 +85,35 @@ float4 _38(float2 _37)
 
 void vert_main()
 {
-    _11 _94 = _96;
-    if (_70.w == 0.0f)
+    _11 _100 = _102;
+    float2 _111 = _19(uint(gl_VertexIndex));
+    if (!((uint(clamp(_76.z, 0.0f, 4294967040.0f)) & 32u) != 0u))
     {
-        _94._m0 = _38((_65.xy - 1.0f.xx) + (_19(uint(gl_VertexIndex)) * (_65.zw + 2.0f.xx)));
-        _94._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
+        _100._m0 = _38((_65.xy - 1.0f.xx) + (_111 * (_65.zw + 2.0f.xx)));
+        _100._m1 = _65;
+        _100._m2 = _68;
     }
     else
     {
-        float2 _122 = _65.xy + (float2(_76.xz) * _65.z);
-        float2 _129 = _65.xy + (float2(_76.yw) * _65.w);
-        float2 _132 = (_122 + _129) - _65.xy;
-        float2 _136 = min(min(_65.xy, _122), min(_129, _132)) - 1.0f.xx;
-        _94._m0 = _38(_136 + (_19(uint(gl_VertexIndex)) * ((max(max(_65.xy, _122), max(_129, _132)) + 1.0f.xx) - _136)));
-        float _153 = (_76.x * _76.w) - (_76.y * _76.z);
-        if (abs(_153) < 1.1920928955078125e-07f)
-        {
-            _94._m0 = float4(2.0f, 2.0f, 0.0f, 1.0f);
-            _94._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
-        }
-        else
-        {
-            _94._m6 = float4(_76.w, -_76.y, -_76.z, _76.x) / _153.xxxx;
-        }
+        _100._m0 = _38(lerp(_65.xy, _65.zw, _111));
+        _100._m1 = _68;
+        _100._m2 = _70;
     }
-    _94._m1 = _65;
-    _94._m2 = _68;
-    _94._m3 = _70;
-    _94._m4 = _72;
-    _94._m5 = _74;
-    gl_Position = _94._m0;
-    _80 = _94._m1;
-    _81 = _94._m2;
-    _82 = _94._m3;
-    _83 = _94._m4;
-    _84 = _94._m5;
-    _85 = _94._m6;
+    _100._m3 = _72;
+    _100._m4 = _74;
+    _100._m5 = _76;
+    _100._m6 = _78;
+    _100._m7 = _80;
+    _100._m8 = _82;
+    gl_Position = _100._m0;
+    _86 = _100._m1;
+    _87 = _100._m2;
+    _88 = _100._m3;
+    _89 = _100._m4;
+    _90 = _100._m5;
+    _91 = _100._m6;
+    _92 = _100._m7;
+    _93 = _100._m8;
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
@@ -120,14 +125,19 @@ SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
     _72 = stage_input._72;
     _74 = stage_input._74;
     _76 = stage_input._76;
+    _78 = stage_input._78;
+    _80 = stage_input._80;
+    _82 = stage_input._82;
     vert_main();
     SPIRV_Cross_Output stage_output;
     stage_output.gl_Position = gl_Position;
-    stage_output._80 = _80;
-    stage_output._81 = _81;
-    stage_output._82 = _82;
-    stage_output._83 = _83;
-    stage_output._84 = _84;
-    stage_output._85 = _85;
+    stage_output._86 = _86;
+    stage_output._87 = _87;
+    stage_output._88 = _88;
+    stage_output._89 = _89;
+    stage_output._90 = _90;
+    stage_output._91 = _91;
+    stage_output._92 = _92;
+    stage_output._93 = _93;
     return stage_output;
 }

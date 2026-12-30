@@ -5,6 +5,7 @@ package x11
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -131,35 +132,37 @@ var (
 	imPlats   = map[uintptr]*plat{}
 )
 
+func onIMDestroyedCallback(im uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
+		p.imLost()
+	}
+}
+
+func onIMInstantiateCallback(dpy uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
+		p.imReopen = true
+	}
+}
+
 // imCallbacks creates the two C callbacks once per process (purego
 // callbacks are never freed).
 func imCallbacks() {
 	imCallbacksOnce.Do(func() {
 		imDestroyed.callback = purego.NewCallback(func(im, _, _ uintptr) {
-			if platform.ActiveFFITripped() {
-				return
-			}
-			defer func() {
-				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
-				p.imLost()
-			}
+			onIMDestroyedCallback(im)
 		})
 		imInstantiateCB = purego.NewCallback(func(dpy, _, _ uintptr) {
-			if platform.ActiveFFITripped() {
-				return
-			}
-			defer func() {
-				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
-				p.imReopen = true
-			}
+			onIMInstantiateCallback(dpy)
 		})
 	})
 }
@@ -252,15 +255,43 @@ func (p *plat) openIM() {
 	imTrace("open: preferred=%v style=%s", p.imPreferred, styleName(p.imStyle))
 }
 
+func (p *plat) captureIMResetPreedits() {
+	for _, w := range p.order {
+		w.captureIMResetPreedit()
+	}
+}
+
+// flushIMResetPreedits queues and delivers at most one empty PreeditEvent
+// per window whose active composition was cleared by imLost/reopenIM, using
+// each window's post-reopen textTargetRev (D4679).
+func (p *plat) flushIMResetPreedits() {
+	for _, w := range p.order {
+		sess := w.imResetClearSession
+		w.imResetClearSession = 0
+		if sess == 0 || w.textSession != sess || !w.preeditSessionActive() {
+			continue
+		}
+		w.preedit = nil
+		w.preeditCaret = 0
+		w.preeditDirty = true
+		w.preeditFromXIM = false
+		w.preeditSession = sess
+		w.preeditRev = w.textTargetRev
+	}
+	p.deliverPreedit()
+}
+
 // imLost runs from XNDestroyCallback: Xlib is about to free the input
-// method and all of its contexts. Only forget the handles here; the loop
-// reopens an input method afterwards.
+// method and all of its contexts. Snapshot active compositions and forget
+// the handles here; reopenIM recreates contexts and delivers one empty
+// PreeditEvent barrier once done.
 func (p *plat) imLost() {
 	imTrace("lost")
 	p.im, p.imPreferred, p.imReopen = 0, false, true
+	p.captureIMResetPreedits()
 	for _, w := range p.order {
+		w.textTargetRev++
 		w.ic, w.icFocused, w.spotValid = 0, false, false
-		w.clearPreedit()
 	}
 }
 
@@ -268,37 +299,22 @@ func (p *plat) imLost() {
 // server became available) and recreates the input contexts of all windows
 // with their focus and spot.
 func (p *plat) reopenIM() {
-	if p.ffiTripped() {
-		return
-	}
 	p.imReopen = false
-	for _, w := range p.order {
-		if p.ffiTripped() {
-			return
-		}
-		w.destroyIC()
-		if p.ffiTripped() {
-			return
+	p.captureIMResetPreedits()
+	for _, w := range slices.Clone(p.order) {
+		if !w.closed {
+			w.destroyIC()
 		}
 	}
 	if p.im != 0 {
 		p.imCall("close", func() { p.x.closeIM(p.im) })
 		p.im = 0
-		if p.ffiTripped() {
-			return
-		}
 	}
 	p.openIM()
-	if p.ffiTripped() {
-		return
-	}
-	for _, w := range p.order {
-		if p.ffiTripped() {
-			return
-		}
-		w.createIC()
-		if p.ffiTripped() {
-			return
+	for _, w := range slices.Clone(p.order) {
+		if !w.closed {
+			w.createIC()
 		}
 	}
+	p.flushIMResetPreedits()
 }

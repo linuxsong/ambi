@@ -164,6 +164,7 @@ var (
 	procUiaRaiseStructureChangedEvent          = uiautomationcore.NewProc("UiaRaiseStructureChangedEvent")
 	procUiaRaiseAutomationEvent                = uiautomationcore.NewProc("UiaRaiseAutomationEvent")
 	procUiaRaiseAutomationPropertyChangedEvent = uiautomationcore.NewProc("UiaRaiseAutomationPropertyChangedEvent")
+	procUiaGetReservedNotSupportedValue        = uiautomationcore.NewProc("UiaGetReservedNotSupportedValue")
 )
 
 // uiaNodeCOM is the fixed 160-byte off-heap COM shell shared by all UIA node
@@ -311,6 +312,16 @@ type uiaNodeHandler interface {
 	textGetCaretRange(isActive *int32, out *uintptr) uint32
 }
 
+// uiaTextProviderExtHandler optionally extends uiaNodeHandler with Stage 3B
+// ITextProvider2 methods so Stage 0 spikes and retired tombstones stay untouched.
+type uiaTextProviderExtHandler interface {
+	textGetSelection(out *uintptr) uint32
+	textGetVisibleRanges(out *uintptr) uint32
+	textRangeFromChild(child uintptr, out *uintptr) uint32
+	textSupportedTextSelection(out *int32) uint32
+	textRangeFromAnnotation(annotation uintptr, out *uintptr) uint32
+}
+
 // uiaTextRangeHandler defines the ITextRangeProvider dispatch surface.
 type uiaTextRangeHandler interface {
 	findAttribute(attrID int32, val uiaVariant, backward bool, out *uintptr) uint32
@@ -322,11 +333,30 @@ type uiaTextRangeHandler interface {
 	getChildren(out *uintptr) uint32
 }
 
+// uiaTextRangeExtHandler optionally extends uiaTextRangeHandler with Stage 3B
+// ITextRangeProvider methods so Stage 0 spikes stay untouched.
+type uiaTextRangeExtHandler interface {
+	isLive() bool
+	cloneRange(out *uintptr) uint32
+	compare(targetRange uintptr, out *int32) uint32
+	compareEndpoints(endpoint int32, targetRange uintptr, targetEndpoint int32, out *int32) uint32
+	expandToEnclosingUnit(unit int32) uint32
+	getAttributeValue(attrID int32, out *uiaVariant) uint32
+	moveEndpointByUnit(endpoint, unit, count int32, moved *int32) uint32
+	moveEndpointByRange(endpoint int32, targetRange uintptr, targetEndpoint int32) uint32
+	selectRange() uint32
+	addToSelection() uint32
+	removeFromSelection() uint32
+	scrollIntoView(alignToTop bool) uint32
+}
+
 var (
 	uiaNodePool      comSlotPool[uiaNodeHandler]
 	uiaTextRangePool comSlotPool[uiaTextRangeHandler]
 
-	uiaNoteExternalEvent = platform.NoteExternalEvent
+	uiaNoteExternalEvent       = platform.NoteExternalEvent
+	uiaSafeArrayCreateVectorFn func(vt uint16, lower int32, count uint32) uintptr // optional test seam
+	uiaGetNotSupportedValueFn  func(out *uintptr) uint32                          // optional test seam
 )
 
 func uiaEnter() {
@@ -363,20 +393,13 @@ func uiaClearVariant(out uintptr) {
 	}
 }
 
-func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) (ret uintptr) {
+func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) uintptr {
 	if clearOut != nil {
 		clearOut()
 	}
-	if platform.ActiveFFITripped() {
-		return uintptr(uiaEUnexpected)
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			if clearOut != nil {
-				clearOut()
-			}
-			platform.CatchActiveFFIPanic(r)
-			ret = uintptr(uiaEUnexpected)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()
@@ -387,16 +410,11 @@ func uiaGuardedHRESULT(clearOut func(), fn func() uintptr) (ret uintptr) {
 	return hr
 }
 
-func uiaGuardedQI(out uintptr, fn func() uintptr) (ret uintptr) {
+func uiaGuardedQI(out uintptr, fn func() uintptr) uintptr {
 	uiaClearPtr(out)
-	if platform.ActiveFFITripped() {
-		return uintptr(uiaEUnexpected)
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			uiaClearPtr(out)
-			platform.CatchActiveFFIPanic(r)
-			ret = uintptr(uiaEUnexpected)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()
@@ -407,14 +425,10 @@ func uiaGuardedQI(out uintptr, fn func() uintptr) (ret uintptr) {
 	return hr
 }
 
-func uiaGuardedCount(fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return 0
-	}
+func uiaGuardedCount(fn func() uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = 0
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	uiaEnter()
@@ -1271,32 +1285,93 @@ func uiaHandleTextGetCaretRange(this, isActivePtr, out uintptr) uintptr {
 	})
 }
 
-func uiaHandleTextSupportedSelection(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		*(*int32)(addrPointer(out)) = uiaSupportedTextSelectionSingle
-		return 0
-	})
-}
-
-func uiaHandleTextEmptySafeArray(this, out uintptr) uintptr {
+func uiaHandleTextGetSelection(this, out uintptr) uintptr {
 	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
-		if _, _, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2)); !ok {
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextProviderExtHandler); ok {
+			return uintptr(ext.textGetSelection((*uintptr)(addrPointer(out))))
 		}
 		sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
 		if failed(hr) {
 			return uintptr(hr)
 		}
 		*(*uintptr)(addrPointer(out)) = sa
+		return 0
+	})
+}
+
+func uiaHandleTextGetVisibleRanges(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextProviderExtHandler); ok {
+			return uintptr(ext.textGetVisibleRanges((*uintptr)(addrPointer(out))))
+		}
+		sa, hr := uiaAllocEmptySafeArray(uiaVariantTypeUnknown)
+		if failed(hr) {
+			return uintptr(hr)
+		}
+		*(*uintptr)(addrPointer(out)) = sa
+		return 0
+	})
+}
+
+func uiaHandleTextRangeFromChild(this, child, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextProviderExtHandler); ok {
+			return uintptr(ext.textRangeFromChild(child, (*uintptr)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleTextRangeFromAnnotation(this, annotation, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextProviderExtHandler); ok {
+			return uintptr(ext.textRangeFromAnnotation(annotation, (*uintptr)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleTextSupportedSelection(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		_, h, ok := uiaLookupLiveNode(uiaNodeBase(this, uiaSlotTextProvider2))
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextProviderExtHandler); ok {
+			return uintptr(ext.textSupportedTextSelection((*int32)(addrPointer(out))))
+		}
+		*(*int32)(addrPointer(out)) = uiaSupportedTextSelectionSingle
 		return 0
 	})
 }
@@ -1637,15 +1712,176 @@ func uiaHandleRangeFindAttribute(this, attrIDRaw, varPtr, backwardRaw, out uintp
 		if out == 0 {
 			return uintptr(uiaEPointer)
 		}
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, hasExt := h.(uiaTextRangeExtHandler); hasExt && !ext.isLive() {
+			return uintptr(hrUIAElementNotAvailable)
+		}
 		if varPtr == 0 {
 			return uintptr(uiaEInvalidArg)
+		}
+		val := *(*uiaVariant)(addrPointer(varPtr))
+		return uintptr(h.findAttribute(int32(uint32(attrIDRaw)), val, int32(uint32(backwardRaw)) != 0, (*uintptr)(addrPointer(out))))
+	})
+}
+
+func uiaHandleRangeClone(this, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
 		}
 		h, ok := uiaLookupRange(this)
 		if !ok || h == nil {
 			return uintptr(hrUIAElementNotAvailable)
 		}
-		val := *(*uiaVariant)(addrPointer(varPtr))
-		return uintptr(h.findAttribute(int32(uint32(attrIDRaw)), val, int32(uint32(backwardRaw)) != 0, (*uintptr)(addrPointer(out))))
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.cloneRange((*uintptr)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeCompare(this, targetRange, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.compare(targetRange, (*int32)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeCompareEndpoints(this, epRaw, targetRange, targetEPRaw, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.compareEndpoints(int32(uint32(epRaw)), targetRange, int32(uint32(targetEPRaw)), (*int32)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeExpandToEnclosingUnit(this, unitRaw uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.expandToEnclosingUnit(int32(uint32(unitRaw))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeGetAttributeValue(this, attrIDRaw, out uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearVariant(out) }, func() uintptr {
+		if out == 0 {
+			return uintptr(uiaEPointer)
+		}
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.getAttributeValue(int32(uint32(attrIDRaw)), (*uiaVariant)(addrPointer(out))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeMoveEndpointByUnit(this, epRaw, unitRaw, countRaw, movedOut uintptr) uintptr {
+	return uiaGuardedHRESULT(func() { uiaClearI32(movedOut) }, func() uintptr {
+		if movedOut == 0 {
+			return uintptr(uiaEPointer)
+		}
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.moveEndpointByUnit(int32(uint32(epRaw)), int32(uint32(unitRaw)), int32(uint32(countRaw)), (*int32)(addrPointer(movedOut))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeMoveEndpointByRange(this, epRaw, targetRange, targetEPRaw uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.moveEndpointByRange(int32(uint32(epRaw)), targetRange, int32(uint32(targetEPRaw))))
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeSelect(this uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.selectRange())
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeAddToSelection(this uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.addToSelection())
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeRemoveFromSelection(this uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.removeFromSelection())
+		}
+		return 0
+	})
+}
+
+func uiaHandleRangeScrollIntoView(this, alignToTopRaw uintptr) uintptr {
+	return uiaGuardedHRESULT(nil, func() uintptr {
+		h, ok := uiaLookupRange(this)
+		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, ok := h.(uiaTextRangeExtHandler); ok {
+			return uintptr(ext.scrollIntoView(int32(uint32(alignToTopRaw)) != 0))
+		}
+		return 0
 	})
 }
 
@@ -1656,6 +1892,9 @@ func uiaHandleRangeFindText(this, bstr, backwardRaw, ignoreCaseRaw, out uintptr)
 		}
 		h, ok := uiaLookupRange(this)
 		if !ok || h == nil {
+			return uintptr(hrUIAElementNotAvailable)
+		}
+		if ext, hasExt := h.(uiaTextRangeExtHandler); hasExt && !ext.isLive() {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		text := readBSTR(bstr)
@@ -1725,51 +1964,6 @@ func uiaHandleRangeGetChildren(this, out uintptr) uintptr {
 			return uintptr(hrUIAElementNotAvailable)
 		}
 		return uintptr(h.getChildren((*uintptr)(addrPointer(out))))
-	})
-}
-
-func uiaHandleRangeStubOutPtr(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearPtr(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubOutI32(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearI32(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubVariant(this, out uintptr) uintptr {
-	return uiaGuardedHRESULT(func() { uiaClearVariant(out) }, func() uintptr {
-		if out == 0 {
-			return uintptr(uiaEPointer)
-		}
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
-	})
-}
-
-func uiaHandleRangeStubNoOut(this uintptr) uintptr {
-	return uiaGuardedHRESULT(nil, func() uintptr {
-		if _, ok := uiaLookupRange(this); !ok {
-			return uintptr(hrUIAElementNotAvailable)
-		}
-		return 0
 	})
 }
 
@@ -1877,7 +2071,107 @@ func uiaFreeVariant(v *uiaVariant) {
 	*v = uiaVariant{}
 }
 
+func uiaAllocVectorSafeArray(vt uint16, count int, fill func(dataPtr uintptr) uint32) (uintptr, uint32) {
+	if count == 0 {
+		return uiaAllocEmptySafeArray(vt)
+	}
+	if count < 0 || uint64(count) > math.MaxUint32 {
+		return 0, uiaEInvalidArg
+	}
+	if err := findProcs([]*windows.LazyProc{
+		procUiaSafeArrayCreateVector,
+		procUiaSafeArrayAccessData,
+		procUiaSafeArrayUnaccessData,
+		procUiaSafeArrayDestroy,
+	}); err != nil {
+		return 0, uiaEFail
+	}
+	var sa uintptr
+	if uiaSafeArrayCreateVectorFn != nil {
+		sa = uiaSafeArrayCreateVectorFn(vt, 0, uint32(count))
+	} else {
+		sa = call(procUiaSafeArrayCreateVector, uintptr(vt), 0, uintptr(uint32(count)))
+	}
+	if sa == 0 {
+		return 0, uiaEOutOfMemory
+	}
+	var dataPtr uintptr
+	accessed := false
+	published := false
+	defer func() {
+		if accessed {
+			call(procUiaSafeArrayUnaccessData, sa)
+		}
+		if !published {
+			call(procUiaSafeArrayDestroy, sa)
+		}
+	}()
+	hr := uint32(call(procUiaSafeArrayAccessData, sa, uintptr(unsafe.Pointer(&dataPtr))))
+	if failed(hr) {
+		return 0, hr
+	}
+	accessed = true
+	if dataPtr == 0 {
+		return 0, uiaEFail
+	}
+	if fillHR := fill(dataPtr); failed(fillHR) {
+		return 0, fillHR
+	}
+	call(procUiaSafeArrayUnaccessData, sa)
+	accessed = false
+	published = true
+	return sa, 0
+}
+
+// uiaAllocR8SafeArray builds a zero-based SAFEARRAY(VT_R8). Empty input
+// returns a non-nil 0-element SAFEARRAY(VT_R8).
+func uiaAllocR8SafeArray(vals []float64) (uintptr, uint32) {
+	return uiaAllocVectorSafeArray(uiaVariantTypeR8, len(vals), func(dataPtr uintptr) uint32 {
+		dst := unsafe.Slice((*float64)(addrPointer(dataPtr)), len(vals))
+		copy(dst, vals)
+		return 0
+	})
+}
+
+// uiaFillNotSupportedVariant retrieves UIA's reserved NotSupported sentinel
+// IUnknown without caching it globally. Per COM [out] rules, the returned
+// pointer already carries one owned reference that transfers into out.
+func uiaFillNotSupportedVariant(out *uiaVariant) uint32 {
+	if out == nil {
+		return uiaEPointer
+	}
+	var unk uintptr
+	var hr uint32
+	if uiaGetNotSupportedValueFn != nil {
+		hr = uiaGetNotSupportedValueFn(&unk)
+	} else {
+		if err := procUiaGetReservedNotSupportedValue.Find(); err != nil {
+			return uiaEFail
+		}
+		hr = uint32(call(procUiaGetReservedNotSupportedValue, uintptr(unsafe.Pointer(&unk))))
+	}
+	if failed(hr) {
+		if unk != 0 {
+			comObject(unk).release()
+		}
+		return hr
+	}
+	if unk == 0 {
+		return uiaEFail
+	}
+	*out = uiaVariant{vt: uiaVariantTypeUnknown}
+	out.data[0] = uint64(unk)
+	return 0
+}
+
 func uiaAllocEmptySafeArray(vt uint16) (uintptr, uint32) {
+	if uiaSafeArrayCreateVectorFn != nil {
+		sa := uiaSafeArrayCreateVectorFn(vt, 0, 0)
+		if sa == 0 {
+			return 0, uiaEOutOfMemory
+		}
+		return sa, 0
+	}
 	if err := procUiaSafeArrayCreateVector.Find(); err != nil {
 		return 0, uiaEFail
 	}
@@ -1993,6 +2287,10 @@ type uiaVtableBundle struct {
 }
 
 var nativeUIAVtables = sync.OnceValue(initUIAVtables)
+
+func nativeTextRangeVtable() uintptr {
+	return nativeUIAVtables().textRange
+}
 
 func uiaCallbackSlotCount() int {
 	return nativeUIAVtables().slotsUsed

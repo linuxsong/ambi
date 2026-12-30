@@ -95,10 +95,10 @@ func configureWGPULog(lib *Library) {
 func onWGPULog(level uint32, msg nativeStringView) {
 	text := msg.String()
 	wgpuLog.writeMu.Lock()
+	defer wgpuLog.writeMu.Unlock()
 	w := wgpuLog.writer
 	if w == nil {
 		w = os.Stderr
 	}
 	_, _ = fmt.Fprintf(w, "[wgpu %s] %s\n", wgpuLogLevelName(level), text)
-	wgpuLog.writeMu.Unlock()
 }

@@ -124,15 +124,12 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 }
 
 // Announce implements platform.Announcer, gating on UIA client listeners and
-// queueing through the AccessKit live slot flushed at the uiBusy == 0 safe point.
+// queueing through the active bridge flushed at the uiBusy == 0 safe point.
 func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
 	if message == "" || w.closed || w.hidden || !uiaClientsListening() {
 		return platform.AnnounceNoListener
 	}
 	if w.ax == nil {
-		return platform.AnnounceUnsupported
-	}
-	if _, isUIA := w.ax.adapter.(*uiaBridge); isUIA {
 		return platform.AnnounceUnsupported
 	}
 	if !w.ax.adapter.Publishes() {
@@ -277,7 +274,7 @@ func (p *plat) flushAccessibility() {
 			if w.flushAccessibility() {
 				eventsBlocked = true
 			}
-			if p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() {
+			if p.uiBusy != 0 || p.shuttingDown || p.dead {
 				break
 			}
 		}

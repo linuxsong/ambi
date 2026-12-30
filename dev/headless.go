@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/internal/agentserver"
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
@@ -51,7 +52,10 @@ func WithManualClock() HeadlessOption {
 }
 
 // WithLocale configures the preferred BCP 47 locale tag for text shaping and
-// layout.
+// layout. Because all windows attached to the same App share one FontSystem
+// (D4668 Q6=A, D4721), specifying WithLocale on a second window whose
+// canonicalized language list conflicts with the App's existing shared
+// FontSystem fails fast with a panic instead of mutating sibling windows.
 func WithLocale(tag string) HeadlessOption {
 	return func(c *headlessConfig) {
 		c.cfg.Locale = tag
@@ -195,7 +199,9 @@ type FrameCounters struct {
 
 // Headless drives a core window without creating a native OS window.
 type Headless struct {
-	handle corebridge.HeadlessHandle
+	handle   corebridge.HeadlessHandle
+	agentSrv *agentserver.Server
+	closed   bool
 }
 
 // NewHeadless creates a headless window owning a newly created *core.App and
@@ -230,6 +236,11 @@ func (h *Headless) isNil() bool {
 	return h == nil || h.handle == nil
 }
 
+func (h *Headless) windowStillOpen() bool {
+	width, height := h.handle.Size()
+	return width > 0 && height > 0
+}
+
 // Close closes the headless window and releases its resources. Close is
 // idempotent and safe to call on nil or zero-value receivers. It destroys the
 // *core.App only when created by NewHeadless, never when supplied to
@@ -238,7 +249,23 @@ func (h *Headless) Close() {
 	if h.isNil() {
 		return
 	}
-	h.handle.Close()
+	srv := h.agentSrv
+	h.closed = true
+	h.agentSrv = nil
+
+	firstPanic := callRecoverDev(h.handle.Close)
+	if firstPanic != nil && h.windowStillOpen() {
+		h.closed = false
+		h.agentSrv = srv
+	} else if srv != nil {
+		drainPanic := drainHeadlessAgentServer(h.handle, srv)
+		if firstPanic == nil {
+			firstPanic = drainPanic
+		}
+	}
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 // App returns the *core.App associated with this headless window, or nil for a

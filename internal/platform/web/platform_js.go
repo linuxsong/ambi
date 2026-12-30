@@ -194,20 +194,16 @@ func (p *Platform) Run(ready func()) error {
 		return errAlreadyRunning
 	}
 
-	var firstPanic any
-	hasPanic := false
+	normalExit := false
 	defer func() {
-		if r := recover(); r != nil {
-			firstPanic = r
-			hasPanic = true
-		}
-		p.teardown(&firstPanic, &hasPanic)
-		if hasPanic {
-			panic(firstPanic)
+		if !normalExit {
+			p.minimalTeardownOnFatal()
 		}
 	}()
 
 	if !isHostObject(p.host) || p.host.Get("attach").Type() != js.TypeFunction {
+		p.teardown()
+		normalExit = true
 		return fmt.Errorf("platform/web: %s is not registered", hostGlobalName)
 	}
 
@@ -230,49 +226,57 @@ func (p *Platform) Run(ready func()) error {
 		}
 		<-p.wakeup
 	}
+	p.teardown()
+	normalExit = true
 	return nil
 }
 
-func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
+func (p *Platform) teardown() {
 	p.state.Store(platClosing)
 	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 
 	if w := p.win; w != nil && !w.closed {
-		runRecover(w.Close, firstPanic, hasPanic)
+		w.Close()
 	}
 	p.prefs.clearWatchers()
 	p.locale.clearWatchers()
 	canceledReads := p.clip.beginTeardown()
 	for _, done := range canceledReads {
-		cb := done
-		runRecover(func() { cb(platform.ClipboardData{}, platform.ErrCanceled) }, firstPanic, hasPanic)
+		done(platform.ClipboardData{}, platform.ErrCanceled)
 	}
 	fileDeliveries, remoteResults, openHandles := p.files.drainForTeardown()
 	p.files.releaseTeardownRemoteDialogs(remoteResults)
 	for _, h := range openHandles {
-		hh := h
-		runRecover(func() { _ = hh.Close() }, firstPanic, hasPanic)
+		_ = h.Close()
 	}
 	for _, d := range fileDeliveries {
-		dd := d
-		runRecover(func() { p.invokeFileDelivery(dd, true) }, firstPanic, hasPanic)
+		p.invokeFileDelivery(d, true)
 	}
 	p.clearQueues()
-	runRecover(func() { p.callHostSafe("dispose") }, firstPanic, hasPanic)
-	runRecover(p.releaseJSFuncs, firstPanic, hasPanic)
+	p.callHostSafe("dispose")
+	p.releaseJSFuncs()
 
 	p.state.Store(platClosed)
 }
 
-func runRecover(fn func(), firstPanic *any, hasPanic *bool) {
-	defer func() {
-		if r := recover(); r != nil && !*hasPanic {
-			*firstPanic = r
-			*hasPanic = true
-		}
-	}()
-	fn()
+func (p *Platform) minimalTeardownOnFatal() {
+	p.state.Store(platClosing)
+	p.quitRequested.Store(true)
+	p.agent.closeAll()
+	p.files.abortAllIO(platform.ErrCanceled)
+	p.prefs.clearWatchers()
+	p.locale.clearWatchers()
+	p.clip.abortOnFatal()
+	_, remoteResults, openHandles := p.files.drainForTeardown()
+	p.files.releaseTeardownRemoteDialogs(remoteResults)
+	for _, h := range openHandles {
+		_ = h.Close()
+	}
+	p.clearQueues()
+	p.callHostSafe("dispose")
+	p.releaseJSFuncs()
+	p.state.Store(platClosed)
 }
 
 func isHostObject(v js.Value) bool {
@@ -633,7 +637,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
@@ -644,7 +648,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		if w.closed || p.quitRequested.Load() {
 			return
 		}
-		w.reconcileTextInput(false, false, false, w.text.fieldID)
+		w.reconcileTextInput(false, false, w.text.session)
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
@@ -754,7 +758,7 @@ func (p *Platform) setDocVisible(visible bool) {
 		}
 		w.cancelActiveInput()
 		if !w.closed && !p.quitRequested.Load() {
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 		}
 		if !w.closed && w.ax.active {
 			w.ax.stageReset()
@@ -766,7 +770,7 @@ func (p *Platform) setDocVisible(visible bool) {
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}
-	w.reconcileTextInput(false, false, false, w.text.fieldID)
+	w.reconcileTextInput(false, false, w.text.session)
 	w.flushAXResetIfPresentable()
 }
 

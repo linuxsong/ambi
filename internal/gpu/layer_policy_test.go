@@ -398,7 +398,7 @@ func TestDeviceClipMaskGrowthFailurePreservesOldBindings(t *testing.T) {
 				frame.AddQuad(scene.Quad{Bounds: scene.Rect{X: x, Y: 0, W: 20, H: 20}, Fill: white})
 				frame.PopClip()
 			}
-			if err := c.prepare(&frame, nil, 300, 300, s.format); err == nil {
+			if err := c.prepare(&frame, nil, 300, 300, s.format, webgpu.SurfaceColorSpaceSRGB); err == nil {
 				t.Fatal("expected prepare error on injected clip mask failure")
 			}
 
@@ -484,7 +484,7 @@ func TestDeviceClipMaskGrowthFaultHandleReleasedAndPreservesOldBindings(t *testi
 				frame.AddQuad(scene.Quad{Bounds: scene.Rect{X: 0, Y: 0, W: 40, H: 40}, Fill: white})
 				frame.PopClip()
 			}
-			if err := c.prepare(&frame, nil, 300, 300, s.format); err == nil {
+			if err := c.prepare(&frame, nil, 300, 300, s.format, webgpu.SurfaceColorSpaceSRGB); err == nil {
 				t.Fatal("expected prepare error when FailCreation injects Fault with non-zero handle")
 			}
 
@@ -1050,7 +1050,7 @@ func TestLayerPoolPageLimit(t *testing.T) {
 	first := c.pages[0].tex
 	created := d.Creations
 	over := layerPoolScene(32, maxLayerPages+1)
-	if err := c.prepare(over, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm); err == nil || d.Creations != created {
+	if err := c.prepare(over, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil || d.Creations != created {
 		t.Fatalf("1025 pages: err=%v creations=%d", err, d.Creations-created)
 	}
 	prepareFrame(t, c, sc, nil)

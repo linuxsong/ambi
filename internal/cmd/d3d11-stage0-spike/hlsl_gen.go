@@ -102,7 +102,7 @@ var expectedHLSLContracts = map[string]expectedHLSLContract{
 	"vertex:vs_shadow":      {registers: []string{"b0"}, attrCount: 4},
 	"vertex:vs_glyph":       {registers: []string{"b0"}, attrCount: 3},
 	"vertex:vs_grad_mask":   {registers: []string{"b0"}, attrCount: 5},
-	"vertex:vs_image":       {registers: []string{"b0"}, attrCount: 6},
+	"vertex:vs_image":       {registers: []string{"b0"}, attrCount: 9},
 	"vertex:vs_layer":       {registers: []string{"b0"}, attrCount: 5},
 	"fragment:fs_atlas":     {registers: []string{"t0"}},
 	"fragment:fs_quad":      {registers: []string{"t1"}},

@@ -285,7 +285,9 @@ func (fs *FontSystem) discoverCoreText() {
 	fs.sans, fs.sansI = fs.discoverFamily(darwinSans(), find)
 	fs.mono, fs.monoI = fs.discoverFamily(darwinMono(), find)
 	if ref, ok := ctEmojiFont(); ok && ref.color {
-		fs.emoji = family{fs.register(&faceRec{family: ref.family, psName: ref.ps, weight: WeightRegular, path: ref.path, index: ref.index, color: ColorBitmap})}
+		if reg := fs.register(&faceRec{family: ref.family, psName: ref.ps, weight: WeightRegular, path: ref.path, index: ref.index, color: ColorBitmap}); reg != nil && reg.id != 0 {
+			fs.emoji = family{reg}
+		}
 	}
 }
 
@@ -372,10 +374,14 @@ func (fs *FontSystem) discoverFamily(cands []candidate, find finder) (upright, i
 		for _, ff := range c {
 			if p, ok := find(ff.name); ok {
 				for _, r := range describeFile(p, ff) {
+					reg := fs.register(r)
+					if reg == nil || reg.id == 0 {
+						continue
+					}
 					if r.italic {
-						it = it.add(fs.register(r))
+						it = it.add(reg)
 					} else {
-						up = up.add(fs.register(r))
+						up = up.add(reg)
 					}
 				}
 			}
@@ -628,7 +634,9 @@ func (fs *FontSystem) resolveSystemFamily(canonName string) []*faceRec {
 	} else {
 		fs.ensureFallbackIndex()
 		for _, r := range fs.sysFallback[canonName] {
-			out = append(out, fs.register(r))
+			if reg := fs.register(r); reg != nil && reg.id != 0 {
+				out = append(out, reg)
+			}
 		}
 	}
 	if fs.sysFamilies == nil {
@@ -699,7 +707,9 @@ func (fs *FontSystem) registerSystemCandidates(cands []sysFontCandidate, canonNa
 			col := detectColorFormat(lds[idx])
 			for _, rec := range expandFaceRecs(d, path, idx) {
 				rec.color = col
-				out = append(out, fs.register(rec))
+				if reg := fs.register(rec); reg != nil && reg.id != 0 {
+					out = append(out, reg)
+				}
 			}
 		}
 		f.Close()

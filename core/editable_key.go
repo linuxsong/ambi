@@ -218,7 +218,7 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 		return true
 	}
 	if tChanged || sChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
@@ -284,7 +284,7 @@ func (w *Window) applyEditableSelectionModeWithOldSel(
 	}
 	effectiveChanged := changed || (useOverrideOldSel && state.sel != oldSel)
 	if effectiveChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 		w.fireEditableCallbacksWithReveal(t, targetID, state, oldSel, false, true, revealCaret)
 		return
 	}
@@ -380,7 +380,7 @@ func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCo
 		return true
 	}
 	if tChanged || sChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
@@ -550,7 +550,7 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 	}
 	tChanged, sChanged := state.commitPreparedEdit(prep, editMergeNone)
 	if tChanged || sChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
@@ -744,7 +744,7 @@ func (w *Window) applyEditablePasteInsert(t *treeStore, targetID NodeID, clipTex
 	}
 	tChanged, sChanged := state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
 	if tChanged || sChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
@@ -763,7 +763,7 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	tChanged := state.text != oldText
 	sChanged := state.sel != oldSel
 	if tChanged || sChanged {
-		w.recordEditableMutationOrigin()
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 }

@@ -752,7 +752,8 @@ func TestIMESessionProtocolAndChangeCauseMatrix(t *testing.T) {
 		t.Fatalf("state swap must rotate Session: %d -> %d", sessA, sessB)
 	}
 
-	// Flipping Multiline rotates Session and discards active composition (D4679 §4).
+	// Flipping Multiline rotates Session and discards active composition (D4679 §4),
+	// and VerifyIncremental must remain clean across SingleLine <-> MultiLine flips (P1-6).
 	hcDyn.win.sendPreedit("ml", 2)
 	hcDyn.Frame()
 	useMulti.Set(true)
@@ -761,6 +762,19 @@ func TestIMESessionProtocolAndChangeCauseMatrix(t *testing.T) {
 	if hcDyn.win.ime.comp.active || sessC == 0 || sessC == sessB {
 		t.Fatalf("D4679 §4 Multiline flip must discard comp and rotate Session: active=%v %d->%d", hcDyn.win.ime.comp.active, sessB, sessC)
 	}
+	if err := hcDyn.VerifyIncremental(); err != nil {
+		t.Fatalf("P1-6: VerifyIncremental failed after SingleLine -> MultiLine flip: %v", err)
+	}
+	// Verify reverse flip MultiLine -> SingleLine while composing also passes VerifyIncremental.
+	hcDyn.win.sendPreedit("sl", 2)
+	hcDyn.Frame()
+	useMulti.Set(false)
+	hcDyn.SettleSync()
+	if err := hcDyn.VerifyIncremental(); err != nil {
+		t.Fatalf("P1-6: VerifyIncremental failed after MultiLine -> SingleLine flip: %v", err)
+	}
+	useMulti.Set(true)
+	hcDyn.SettleSync()
 
 	// 3. Programmatic mutations: no-op without comp keeps Session; Edit(nil) & SetText(same) with comp rotate Session (P2-2).
 	sessBeforeNoop := hcDyn.win.ime.session.id
@@ -1372,4 +1386,446 @@ func TestIMEM25EditorSeamSymbols(t *testing.T) {
 		t.Fatalf("imeCaretAnchor(nil) = (%d, %v), want (0, Strong)", off, aff)
 	}
 	_ = time.Second
+}
+
+func TestIMER2P1FocusLeavingAndQueueOriginSplit(t *testing.T) {
+	// P1-1(a): Pending focus leaving A -> B must still allow native IMECommit to A
+	// while suppressing HasNextPreedit so no new composition starts on leaving field.
+	stA := NewTextFieldState("a")
+	stB := NewTextFieldState("b")
+	hc := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: stA, LineLimits: SingleLine()}).ID("fa").Style(NewStyle().Width(200).Height(32).Build()),
+		EditableText(EditableTextSpec{State: stB, LineLimits: SingleLine()}).ID("fb").Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 140)
+	sink := &spyIMECommitSink{}
+	hc.win.setIMECaptureHook(sink)
+	focusEditableByID(t, hc, "fa")
+	nidB, _ := hc.win.pipeline.tree.lookupByID("fb")
+	sessA := hc.win.ime.session.id
+
+	hc.win.sendPreedit("ni", 2)
+	hc.Frame()
+	hc.Focus(uint64(nidB)) // pending focus leaving fa -> fb
+	hc.win.sendIMECommit(platform.IMECommitEvent{
+		Session:         sessA,
+		FromComposition: true,
+		Text:            "你",
+		HasNextPreedit:  true,
+		NextPreedit: platform.PreeditEvent{
+			Session:      sessA,
+			Text:         "hao",
+			SelStart:     3,
+			SelEnd:       3,
+			HasSelection: true,
+		},
+	})
+	if stA.PeekText() != "a你" {
+		t.Fatalf("P1-1(a): IMECommit lost text while focus leaving: got %q, want %q", stA.PeekText(), "a你")
+	}
+	if hc.win.ime.comp.active {
+		t.Fatal("P1-1(a): HasNextPreedit must be suppressed when focus is leaving")
+	}
+	hc.SettleSync()
+	if hc.FocusedNode() != uint64(nidB) || stB.PeekText() != "b" {
+		t.Fatalf("P1-1(a): focus transition corrupted: focus=%d stB=%q", hc.FocusedNode(), stB.PeekText())
+	}
+
+	// P1-1(b): Pending focus leaving A -> B ignores non-empty Preedit update WITHOUT clearing
+	// existing w.ime.comp so migrateActiveEditSession commits it according to blur policy.
+	focusEditableByID(t, hc, "fa")
+	sessA2 := hc.win.ime.session.id
+	hc.win.sendPreedit("ok", 2)
+	hc.Frame()
+	hc.Focus(uint64(nidB))
+	hc.win.sendPreeditEvent(platform.PreeditEvent{
+		Session:      sessA2,
+		Text:         "should_ignore",
+		SelStart:     13,
+		SelEnd:       13,
+		HasSelection: true,
+	})
+	if !hc.win.ime.comp.active || hc.win.ime.comp.text != "ok" {
+		t.Fatalf("P1-1(b): pending focus leaving wiped existing composition: active=%v text=%q",
+			hc.win.ime.comp.active, hc.win.ime.comp.text)
+	}
+	hc.SettleSync()
+	if stA.PeekText() != "a你ok" {
+		t.Fatalf("P1-1(b): preserved composition was not blur-committed to A: got %q, want %q", stA.PeekText(), "a你ok")
+	}
+
+	// P1-2(a): Queued local Backspace followed by caret-relative IMECommit replays both in order.
+	stQ := NewTextFieldState("abc")
+	hcQ := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stQ,
+		LineLimits: SingleLine(),
+	}).ID("q").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	sinkQ := &spyIMECommitSink{}
+	hcQ.win.setIMECaptureHook(sinkQ)
+	focusEditableByID(t, hcQ, "q")
+	sessQ := hcQ.win.ime.session.id
+
+	hcQ.win.pipeline.enqueuePostEvent(func() {})
+	hcQ.win.sendKey(KeyEvent{Key: KeyBackspace})
+	hcQ.win.sendIMECommit(platform.IMECommitEvent{Session: sessQ, Text: "Z"})
+	hcQ.SettleSync()
+	if stQ.PeekText() != "abZ" {
+		t.Fatalf("P1-2(a): queued Backspace + caret-relative IMECommit = %q, want %q", stQ.PeekText(), "abZ")
+	}
+
+	// P1-2(b): Queued local Backspace invalidates queued absolute-offset IME operations via editSeq.
+	hcQ.win.pipeline.enqueuePostEvent(func() {})
+	hcQ.win.sendKey(KeyEvent{Key: KeyBackspace}) // deletes 'Z' -> "ab", bumps editSeq
+	hcQ.win.sendIMECommit(platform.IMECommitEvent{
+		Session:         sessQ,
+		HasReplaceRange: true,
+		ReplaceStart:    0,
+		ReplaceEnd:      3,
+		Text:            "STALE",
+	})
+	hcQ.win.sendIMESelect(platform.IMESelectEvent{Session: sessQ, Start: 0, End: 1})
+	hcQ.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sessQ,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpSelect, Select: platform.IMESelectEvent{Session: sessQ, Start: 0, End: 1}},
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessQ, Text: "STALE_BATCH"}},
+		},
+	})
+	hcQ.SettleSync()
+	if stQ.PeekText() != "ab" || stQ.PeekSelection() != CollapsedSelection(2) {
+		t.Fatalf("P1-2(b): stale absolute-offset IME ops leaked past editSeq: text=%q sel=%+v", stQ.PeekText(), stQ.PeekSelection())
+	}
+	// Verify pendingIMENeedsEditSeq classifies absolute-offset preedit/commit-in-batch accurately.
+	if !pendingIMENeedsEditSeq(&pendingIMEInput{
+		op:      imeOpPreedit,
+		preedit: platform.PreeditEvent{HasReplaceRange: true},
+	}) || !pendingIMENeedsEditSeq(&pendingIMEInput{
+		op: imeOpBatchEdit,
+		batch: platform.IMEBatchEditEvent{Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{HasReplaceRange: true}},
+		}},
+	}) || !pendingIMENeedsEditSeq(&pendingIMEInput{
+		op: imeOpBatchEdit,
+		batch: platform.IMEBatchEditEvent{Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{HasReplaceRange: true}},
+		}},
+	}) || pendingIMENeedsEditSeq(&pendingIMEInput{
+		op: imeOpBatchEdit,
+		batch: platform.IMEBatchEditEvent{Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Text: "ok"}},
+		}},
+	}) {
+		t.Fatal("pendingIMENeedsEditSeq classification mismatch")
+	}
+
+	// P1-2(c): [Commit("A") -> OnChange(SetSelection(0)), Commit("B")] matches identically under sync & queued paths.
+	runSetSelParity := func(queued bool) string {
+		stP := NewTextFieldState("")
+		hcP := newIMEHeadless(t, EditableText(EditableTextSpec{
+			State:      stP,
+			LineLimits: SingleLine(),
+			OnChange: func(_ *Cx, val string) {
+				if val == "A" {
+					stP.SetSelection(CollapsedSelection(0))
+				}
+			},
+		}).ID("p").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+		focusEditableByID(t, hcP, "p")
+		s := hcP.win.ime.session.id
+		if queued {
+			hcP.win.pipeline.enqueuePostEvent(func() {})
+		}
+		hcP.win.sendIMECommit(platform.IMECommitEvent{Session: s, Text: "A"})
+		hcP.win.sendIMECommit(platform.IMECommitEvent{Session: s, Text: "B"})
+		hcP.SettleSync()
+		return stP.PeekText()
+	}
+	syncOut := runSetSelParity(false)
+	queuedOut := runSetSelParity(true)
+	if syncOut != "BA" || queuedOut != "BA" {
+		t.Fatalf("P1-2(c) SetSelection parity failed: sync=%q queued=%q, want both %q", syncOut, queuedOut, "BA")
+	}
+
+	// P1-2(d): Delayed blur-commit of unfocused old field A must NOT pollute new focused field B's
+	// editSeq or ChangeCause.
+	stOld := NewTextFieldState("old")
+	stNew := NewTextFieldState("new")
+	hcBlur := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: stOld, LineLimits: SingleLine()}).ID("old").Style(NewStyle().Width(200).Height(32).Build()),
+		EditableText(EditableTextSpec{State: stNew, LineLimits: SingleLine()}).ID("new").Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 140)
+	blurSink := &spyIMECommitSink{}
+	hcBlur.win.setIMECaptureHook(blurSink)
+	focusEditableByID(t, hcBlur, "old")
+	nidNew, _ := hcBlur.win.pipeline.tree.lookupByID("new")
+	hcBlur.win.sendPreedit("!", 1)
+	hcBlur.Frame()
+	hcBlur.Focus(uint64(nidNew))
+	hcBlur.SettleSync()
+	if stOld.PeekText() != "old!" {
+		t.Fatalf("P1-2(d): old field blur-commit failed: %q", stOld.PeekText())
+	}
+	// Trigger a direct unfocused commit on old field while new field is focused and verify new field's editSeq/cause are untouched.
+	nidOld, _ := hcBlur.win.pipeline.tree.lookupByID("old")
+	editSeqBefore := hcBlur.win.ime.editSeq
+	causeBefore := hcBlur.win.ime.sync.pendingCause
+	hcBlur.win.commitIMECompositionDirect(hcBlur.win.pipeline.tree, nidOld, stOld, "?", nil, false, hcBlur.win.currentNow())
+	if hcBlur.win.ime.editSeq != editSeqBefore || hcBlur.win.ime.sync.pendingCause != causeBefore {
+		t.Fatalf("P1-2(d): unfocused old field commit polluted focused B: editSeq %d->%d cause %v->%v",
+			editSeqBefore, hcBlur.win.ime.editSeq, causeBefore, hcBlur.win.ime.sync.pendingCause)
+	}
+
+	// #IME-DE1: Sticky TextChangeExternal within a frame wins over a subsequent same-session IMECommit.
+	stDE1 := NewTextFieldState("init")
+	hcDE1 := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stDE1,
+		LineLimits: SingleLine(),
+	}).ID("de1").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	de1Sink := &spyIMECommitSink{}
+	hcDE1.win.setIMECaptureHook(de1Sink)
+	focusEditableByID(t, hcDE1, "de1")
+	sessDE1 := hcDE1.win.ime.session.id
+
+	stDE1.SetText("ext") // external mutation first in frame
+	hcDE1.win.sendIMECommit(platform.IMECommitEvent{Session: sessDE1, Text: "!"})
+	hcDE1.SettleSync()
+	if last := de1Sink.sets[len(de1Sink.sets)-1]; last == nil || last.Text != "ext!" || last.ChangeCause != platform.TextChangeExternal {
+		t.Fatalf("#IME-DE1: same-frame external + IMECommit must report TextChangeExternal, got %+v", last)
+	}
+	// Pure IME edit in next frame reports TextChangeIME again.
+	hcDE1.win.sendIMECommit(platform.IMECommitEvent{Session: sessDE1, Text: "?"})
+	hcDE1.SettleSync()
+	if last := de1Sink.sets[len(de1Sink.sets)-1]; last == nil || last.Text != "ext!?" || last.ChangeCause != platform.TextChangeIME {
+		t.Fatalf("#IME-DE1: next pure IME frame must report TextChangeIME, got %+v", last)
+	}
+}
+
+func TestIMER2P1ExitReadGuardRecoveryAndBatchSecure(t *testing.T) {
+	// P1-3: During CompositionController.CommitComposition(sess), session-scoped read queries
+	// succeed read-only without populating queryCache.
+	st := NewTextFieldState("a")
+	hc := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      st,
+		LineLimits: SingleLine(),
+	}).ID("ed").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	var exitReadOK bool
+	var exitReadState platform.TextState
+	var exitCanCache bool
+	var exitCacheValid bool
+	commitSink := &spyIMECommitSink{}
+	commitSink.onCommit = func(sess uint64) {
+		hc.win.ime.queryCache.clear()
+		exitReadState, exitReadOK = hc.win.imeTextStateFor(sess)
+		_, _, _, _, _ = hc.win.imeTextRectFor(sess, 0, len(exitReadState.Text))
+		exitCanCache = hc.win.canWriteIMEQueryCache()
+		exitCacheValid = hc.win.ime.queryCache.valid
+		hc.win.sendIMECommit(platform.IMECommitEvent{Session: sess, FromComposition: true, Text: "你"})
+	}
+	hc.win.setIMECaptureHook(commitSink)
+	focusEditableByID(t, hc, "ed")
+	hc.win.sendPreedit("ni", 2)
+	hc.Frame()
+	hc.win.hide()
+	if !exitReadOK || exitReadState.Text != "ani" || exitReadState.MarkStart != 1 || exitReadState.MarkEnd != 3 {
+		t.Fatalf("P1-3: imeTextStateFor during CommitComposition = (%+v, %v), want ani [1,3)", exitReadState, exitReadOK)
+	}
+	if exitCanCache || exitCacheValid {
+		t.Fatalf("P1-3: exit commit read must not allow/write queryCache: can=%v valid=%v", exitCanCache, exitCacheValid)
+	}
+	if st.PeekText() != "a你" {
+		t.Fatalf("P1-3: exit commit failed: %q", st.PeekText())
+	}
+
+	// P1-4: settleIMEForExit must align with canAcceptControlledIMEInput: when pending postEvents
+	// exist, discard composition without calling CommitComposition or fallback raw-preedit commit.
+	hc.win.show()
+	hc.SettleSync()
+	hc.win.sendPreedit("raw_unconverted", 15)
+	hc.Frame()
+	commitsBefore := len(commitSink.commitSessions)
+	hc.win.pipeline.enqueuePostEvent(func() {})
+	hc.win.hide()
+	if len(commitSink.commitSessions) != commitsBefore {
+		t.Fatalf("P1-4: CommitComposition called while postEvent pending: %d -> %d", commitsBefore, len(commitSink.commitSessions))
+	}
+	if st.PeekText() != "a你" || hc.win.ime.comp.active {
+		t.Fatalf("P1-4: raw preedit leaked on non-idle hide: text=%q active=%v", st.PeekText(), hc.win.ime.comp.active)
+	}
+
+	// P1-5: Fallback local commit OnChange canceling exit (show/setActive(true)) must restore a
+	// non-zero active IME session upon leaving convergeLifecycleState.
+	stRec := NewTextFieldState("x")
+	var hcRec *headlessCore
+	hcRec = newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stRec,
+		LineLimits: SingleLine(),
+		OnChange: func(_ *Cx, _ string) {
+			hcRec.win.show()
+		},
+	}).ID("rec").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	// No-op CompositionController triggers fallback finishComposition(compEndCommit), which rotates
+	// session while hidden-desired -> clears session to 0 -> OnChange cancels hide -> P1-5 restores session!
+	noopCommitSink := &spyIMECommitSink{}
+	hcRec.win.setIMECaptureHook(noopCommitSink)
+	focusEditableByID(t, hcRec, "rec")
+	sessBeforeCancel := hcRec.win.ime.session.id
+	hcRec.win.sendPreedit("y", 1)
+	hcRec.Frame()
+	hcRec.win.hide()
+	if hcRec.win.hidden || stRec.PeekText() != "xy" {
+		t.Fatalf("P1-5: fallback commit hide cancel failed: hidden=%v text=%q", hcRec.win.hidden, stRec.PeekText())
+	}
+	if hcRec.win.ime.session.id == 0 || hcRec.win.ime.session.id == sessBeforeCancel || !hcRec.win.ime.sync.syncDirty {
+		t.Fatalf("P1-5: active IME session not restored after canceled fallback exit: before=%d after=%d dirty=%v",
+			sessBeforeCancel, hcRec.win.ime.session.id, hcRec.win.ime.sync.syncDirty)
+	}
+
+	// P1-7: Sync IMEBatchEdit on Secure field must reject the entire batch with zero partial writes.
+	stSec := NewTextFieldState("secret")
+	hcSec := newIMEHeadless(t, WithSemantics(
+		NewSemantics().Secure(true).Build(),
+		EditableText(EditableTextSpec{State: stSec, LineLimits: SingleLine()}).ID("sec").Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 100)
+	focusEditableByID(t, hcSec, "sec")
+	secSess := hcSec.win.ime.session.id
+	hcSec.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: secSess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: secSess, Text: "X"}},
+			{Kind: platform.IMEBatchOpSelect, Select: platform.IMESelectEvent{Session: secSess, Start: 0, End: 1}},
+		},
+	})
+	if stSec.PeekText() != "secret" || stSec.PeekSelection() != CollapsedSelection(len("secret")) {
+		t.Fatalf("P1-7: sync IMEBatchEdit mutated Secure field: text=%q sel=%+v", stSec.PeekText(), stSec.PeekSelection())
+	}
+
+	// #IME-DE2: Deterministic structural pre-validation rejects negative/inverted ranges atomically.
+	stDE2 := NewTextFieldState("hello")
+	hcDE2 := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stDE2,
+		LineLimits: SingleLine(),
+	}).ID("de2").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	focusEditableByID(t, hcDE2, "de2")
+	sessDE2 := hcDE2.win.ime.session.id
+	badBatches := []platform.IMEBatchEditEvent{
+		{
+			Session: sessDE2,
+			Ops: []platform.IMEBatchOp{
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessDE2, Text: "NO"}},
+				{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{Session: sessDE2, Text: "a", HasReplaceRange: true, ReplaceStart: 3, ReplaceEnd: 1}},
+			},
+		},
+		{
+			Session: sessDE2,
+			Ops: []platform.IMEBatchOp{
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessDE2, Text: "NO"}},
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessDE2, HasReplaceRange: true, ReplaceStart: -1, ReplaceEnd: 1}},
+			},
+		},
+		{
+			Session: sessDE2,
+			Ops: []platform.IMEBatchOp{
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessDE2, Text: "NO"}},
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{
+					Session:        sessDE2,
+					HasNextPreedit: true,
+					NextPreedit:    platform.PreeditEvent{Session: sessDE2, Text: "a", HasReplaceRange: true, ReplaceStart: 2, ReplaceEnd: 1},
+				}},
+			},
+		},
+		{
+			Session: sessDE2,
+			Ops: []platform.IMEBatchOp{
+				{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sessDE2, Text: "NO"}},
+				{Kind: platform.IMEBatchOpSelect, Select: platform.IMESelectEvent{Session: sessDE2, Start: -1, End: 1}},
+			},
+		},
+	}
+	for i, b := range badBatches {
+		hcDE2.win.sendIMEBatchEdit(b)
+		if stDE2.PeekText() != "hello" || hcDE2.win.ime.comp.active {
+			t.Fatalf("#IME-DE2: bad batch %d partially applied: text=%q active=%v", i, stDE2.PeekText(), hcDE2.win.ime.comp.active)
+		}
+	}
+}
+
+func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
+	// P2-2: Invalid HasReplaceRange in IMECommit must NOT discard active composition.
+	st := NewTextFieldState("hello")
+	hc := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      st,
+		LineLimits: SingleLine(),
+	}).ID("ed").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	nid := focusEditableByID(t, hc, "ed")
+	sess := hc.win.ime.session.id
+	hc.win.sendPreedit("keep", 4)
+	hc.Frame()
+
+	hc.win.sendIMECommit(platform.IMECommitEvent{
+		Session:         sess,
+		FromComposition: true,
+		HasReplaceRange: true,
+		ReplaceStart:    0,
+		ReplaceEnd:      999,
+		Text:            "bad",
+	})
+	if !hc.win.ime.comp.active || hc.win.ime.comp.text != "keep" || st.PeekText() != "hello" {
+		t.Fatalf("P2-2: invalid HasReplaceRange destroyed active composition: active=%v comp=%q text=%q",
+			hc.win.ime.comp.active, hc.win.ime.comp.text, st.PeekText())
+	}
+
+	// P2-3: math.MaxInt DeleteBefore/DeleteAfter must clamp cleanly without integer overflow.
+	st.SetSelection(CollapsedSelection(2))
+	sess = hc.win.ime.session.id // SetSelection broke active composition & rotated Session
+	hc.win.sendIMECommit(platform.IMECommitEvent{
+		Session:      sess,
+		DeleteBefore: math.MaxInt,
+		DeleteAfter:  math.MaxInt,
+		Text:         "all_replaced",
+	})
+	if st.PeekText() != "all_replaced" {
+		t.Fatalf("P2-3: math.MaxInt delete failed: got %q, want %q", st.PeekText(), "all_replaced")
+	}
+
+	// P2-4: fallbackMainTreeIMELayout fails closed on version/preedit mismatch (single-line & multi-line).
+	hc.Frame()
+	nSL := hc.win.pipeline.tree.arena.resolve(nid)
+	ecSL := nSL.cold.editable
+	envSL := hc.win.pipeline.textLayoutEnv(ecSL.textScaleFixed)
+	// Version match succeeds.
+	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, nil, 1, false, false, envSL); !ok {
+		t.Fatal("P2-4: matching committed single-line fallback should succeed")
+	}
+	// Composing with nil preedit fails closed.
+	fakeComp := &imeComposition{active: true, text: "x", rev: 1}
+	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, fakeComp, 1, false, false, envSL); ok {
+		t.Fatal("P2-4: composing single-line with nil ec.preedit must fail closed")
+	}
+	// Shortening text in App.Batch without running layout makes layoutTextRev stale -> fails closed!
+	hc.app.Batch(func() {
+		st.SetText("hi")
+		if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, nil, 1, false, false, envSL); ok {
+			t.Fatal("P2-4: stale single-line layoutTextRev after Batch text shrink must fail closed")
+		}
+	})
+	hc.Frame()
+
+	// Multi-line version/preedit mismatch also fails closed.
+	stML := NewTextFieldState("line1\nline2")
+	hcML := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stML,
+		LineLimits: MultiLine(2, 4),
+	}).ID("ml").Style(NewStyle().Width(200).Build()), 260, 140)
+	nidML := focusEditableByID(t, hcML, "ml")
+	nML := hcML.win.pipeline.tree.arena.resolve(nidML)
+	ecML := nML.cold.editable
+	envML := hcML.win.pipeline.textLayoutEnv(ecML.textScaleFixed)
+	if _, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, fakeComp, 1, false, true, envML); ok {
+		t.Fatal("P2-4: composing multi-line with nil ec.preedit must fail closed")
+	}
+	hcML.app.Batch(func() {
+		stML.SetText("a")
+		if _, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, nil, 1, false, true, envML); ok {
+			t.Fatal("P2-4: stale multi-line layoutTextRev after Batch text shrink must fail closed")
+		}
+	})
 }

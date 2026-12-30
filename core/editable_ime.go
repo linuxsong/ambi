@@ -148,6 +148,7 @@ type verifyIMESnapshot struct {
 	selStart     int
 	selEnd       int
 	hasSelection bool
+	multiline    bool
 	rev          uint64
 	clauses      []platform.PreeditClause
 }
@@ -195,7 +196,7 @@ type imeSyncState struct {
 	published      platform.TextInput
 	syncDirty      bool
 	inPlatformSync bool
-	lastEditByIME  bool
+	pendingCause   platform.TextChangeCause
 }
 
 type imeQueryCacheKey struct {
@@ -231,8 +232,8 @@ type windowIMEState struct {
 	comp                 imeComposition
 	session              imeSessionBinding
 	externalInvalidation uint64
+	editSeq              uint64
 	exitCommitSession    uint64
-	exitCommitHandled    bool
 	inIMEEdit            bool
 	sync                 imeSyncState
 	host                 imeHostState
@@ -257,6 +258,7 @@ type pendingIMEInput struct {
 	op           imeInputOp
 	session      uint64
 	extSeq       uint64
+	editSeq      uint64
 	targetNodeID NodeID
 	statePtr     *TextFieldState
 	focusSeq     uint64
@@ -453,7 +455,7 @@ func (p *framePipeline) activeIMEView(n *RenderNode) imeCompView {
 		if !v.active || v.nodeID != n.id || n.flags&flagHasFocus == 0 {
 			return imeCompView{}
 		}
-		if !canAcceptIME(p.tree, n) || n.cold.editable.state != v.statePtr {
+		if !canAcceptIME(p.tree, n) || n.cold.editable.state != v.statePtr || n.cold.editable.effectiveMultiLine() != v.multiline {
 			return imeCompView{}
 		}
 		return imeCompView{
@@ -705,26 +707,35 @@ func (w *Window) invalidateIMEForNodeConfigChange(t *treeStore, nodeID NodeID) {
 	w.markIMESyncDirty()
 }
 
+func (w *Window) noteIMEPendingChangeCause(cause platform.TextChangeCause) {
+	if w == nil || w.closed || cause == platform.TextChangeNone {
+		return
+	}
+	if cause == platform.TextChangeExternal || w.ime.sync.pendingCause == platform.TextChangeNone {
+		w.ime.sync.pendingCause = cause
+	}
+}
+
 func (w *Window) breakActiveCompositionExternal(t *treeStore, nodeID NodeID) {
 	if w == nil || w.closed || !w.ime.comp.active || w.ime.comp.nodeID != nodeID {
 		return
 	}
 	w.discardCompositionInFrame(t)
 	w.rotateActiveIMESession()
-	w.ime.sync.lastEditByIME = false
+	w.noteIMEPendingChangeCause(platform.TextChangeExternal)
 	w.wakeIfNeedsNextFrame()
 }
 
-func (w *Window) recordEditableMutationOrigin() {
-	if w == nil || w.closed {
+func (w *Window) recordEditableMutationOrigin(targetID NodeID, state *TextFieldState) {
+	if w == nil || w.closed || !targetID.Valid() || targetID != w.focus.nodeID || !w.isStateFocusedEditable(state) {
 		return
 	}
 	if w.ime.inIMEEdit {
-		w.ime.sync.lastEditByIME = true
+		w.noteIMEPendingChangeCause(platform.TextChangeIME)
 		return
 	}
-	w.ime.sync.lastEditByIME = false
-	w.ime.externalInvalidation++
+	w.ime.editSeq++
+	w.noteIMEPendingChangeCause(platform.TextChangeExternal)
 }
 
 func (w *Window) withIMEEditOrigin(fn func()) {
@@ -740,6 +751,10 @@ func (w *Window) withIMEEditOrigin(fn func()) {
 // non-composing programmatic mutations keep the same session and mark external
 // change cause for the next sync.
 func (s *TextFieldState) onProgrammaticMutation() {
+	s.onProgrammaticMutationKind(true)
+}
+
+func (s *TextFieldState) onProgrammaticMutationKind(textMutated bool) {
 	if s == nil || s.ownerApp == nil {
 		return
 	}
@@ -754,8 +769,11 @@ func (s *TextFieldState) onProgrammaticMutation() {
 			brokeComp = true
 		}
 		if brokeComp || w.isStateFocusedEditable(s) {
-			w.ime.sync.lastEditByIME = false
-			w.ime.externalInvalidation++
+			w.ime.editSeq++
+			if textMutated {
+				w.ime.externalInvalidation++
+			}
+			w.noteIMEPendingChangeCause(platform.TextChangeExternal)
 			w.ime.queryCache.clear()
 			w.markIMESyncDirty()
 			w.wakeIfNeedsNextFrame()
@@ -813,25 +831,62 @@ func cloneIMEBatchEditEvent(ev platform.IMEBatchEditEvent) platform.IMEBatchEdit
 	return ev
 }
 
-func (w *Window) captureIMEInputIdentity(op imeInputOp, session uint64, commitEv platform.IMECommitEvent) (targetID NodeID, statePtr *TextFieldState, focusSeq, extSeq uint64, ok bool) {
+func pendingIMENeedsEditSeq(in *pendingIMEInput) bool {
+	if in == nil {
+		return false
+	}
+	switch in.op {
+	case imeOpPreedit:
+		return in.preedit.HasReplaceRange
+	case imeOpCommit:
+		return in.commit.HasReplaceRange || (in.commit.HasNextPreedit && in.commit.NextPreedit.HasReplaceRange)
+	case imeOpSelect, imeOpReplaceText, imeOpSelectText:
+		return true
+	case imeOpBatchEdit:
+		return batchEditNeedsEditSeq(in.batch)
+	default:
+		return false
+	}
+}
+
+func batchEditNeedsEditSeq(ev platform.IMEBatchEditEvent) bool {
+	for i := range ev.Ops {
+		op := &ev.Ops[i]
+		switch op.Kind {
+		case platform.IMEBatchOpSelect:
+			return true
+		case platform.IMEBatchOpPreedit:
+			if op.Preedit.HasReplaceRange {
+				return true
+			}
+		case platform.IMEBatchOpCommit:
+			if op.Commit.HasReplaceRange || (op.Commit.HasNextPreedit && op.Commit.NextPreedit.HasReplaceRange) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (w *Window) captureIMEInputIdentity(op imeInputOp, session uint64, commitEv platform.IMECommitEvent) (targetID NodeID, statePtr *TextFieldState, focusSeq, extSeq, editSeq uint64, ok bool) {
 	t := w.input.tree()
 	if t == nil || session == 0 || session != w.ime.session.id {
-		return 0, nil, 0, 0, false
+		return 0, nil, 0, 0, 0, false
 	}
 	fn := t.arena.resolve(w.focus.nodeID)
 	if !canPublishTextInput(t, fn) {
-		return 0, nil, 0, 0, false
+		return 0, nil, 0, 0, 0, false
 	}
 	if editableIsSecure(fn) {
 		if op != imeOpCommit || !isAllowedSecureIMECommit(commitEv) {
-			return 0, nil, 0, 0, false
+			return 0, nil, 0, 0, 0, false
 		}
 	}
-	return fn.id, fn.cold.editable.state, w.focus.pendingSeq, w.ime.externalInvalidation, true
+	return fn.id, fn.cold.editable.state, w.focus.pendingSeq, w.ime.externalInvalidation, w.ime.editSeq, true
 }
 
 func (w *Window) enqueuePendingIMEInput(in pendingIMEInput) {
-	targetID, statePtr, focusSeq, extSeq, ok := w.captureIMEInputIdentity(in.op, in.session, in.commit)
+	targetID, statePtr, focusSeq, extSeq, editSeq, ok := w.captureIMEInputIdentity(in.op, in.session, in.commit)
 	if !ok {
 		return
 	}
@@ -839,6 +894,7 @@ func (w *Window) enqueuePendingIMEInput(in pendingIMEInput) {
 	in.statePtr = statePtr
 	in.focusSeq = focusSeq
 	in.extSeq = extSeq
+	in.editSeq = editSeq
 	w.input.enqueuePendingInput(pendingInput{
 		kind: inputKindIME,
 		ime:  &in,
@@ -858,6 +914,9 @@ func (w *Window) matchesPendingIMEIdentity(in *pendingIMEInput) bool {
 		in.session == 0 ||
 		in.session != w.ime.session.id ||
 		in.extSeq != w.ime.externalInvalidation {
+		return false
+	}
+	if pendingIMENeedsEditSeq(in) && in.editSeq != w.ime.editSeq {
 		return false
 	}
 	fn := t.arena.resolve(w.focus.nodeID)
@@ -952,7 +1011,6 @@ func (w *Window) sendPreeditEvent(ev platform.PreeditEvent) {
 	}
 	if inExitCommit {
 		if w.canAcceptControlledIMEInput() {
-			w.ime.exitCommitHandled = true
 			w.runControlledIMEInput(func() {
 				w.dispatchPreeditEvent(ev)
 			})
@@ -987,7 +1045,6 @@ func (w *Window) sendIMECommit(ev platform.IMECommitEvent) {
 	}
 	if inExitCommit {
 		if w.canAcceptControlledIMEInput() {
-			w.ime.exitCommitHandled = true
 			w.runControlledIMEInput(func() {
 				w.dispatchIMECommitEvent(ev)
 			})
@@ -1121,11 +1178,16 @@ func (w *Window) dispatchPreeditEvent(ev platform.PreeditEvent) {
 		return
 	}
 	fn := t.arena.resolve(w.focus.nodeID)
-	if !canAcceptIME(t, fn) || w.hasPendingFocusLeaving(fn.id) {
+	if !canAcceptIME(t, fn) {
 		if wasActive {
 			w.discardCompositionInFrame(t)
 			w.wakeIfNeedsNextFrame()
 		}
+		return
+	}
+	if w.hasPendingFocusLeaving(fn.id) {
+		// Preserve existing w.ime.comp while focus is leaving so migrateActiveEditSession
+		// settles it according to blur policy instead of dropping text.
 		return
 	}
 	state := fn.cold.editable.state
@@ -1212,7 +1274,7 @@ func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) {
 		return
 	}
 	fn := t.arena.resolve(w.focus.nodeID)
-	if !canPublishTextInput(t, fn) || w.hasPendingFocusLeaving(fn.id) {
+	if !canPublishTextInput(t, fn) {
 		if w.ime.comp.active {
 			w.discardCompositionInFrame(t)
 			w.wakeIfNeedsNextFrame()
@@ -1224,13 +1286,12 @@ func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) {
 	}
 	state := fn.cold.editable.state
 	hadComp := w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == state
-	if w.ime.comp.active {
-		w.discardCompositionInFrame(t)
-	}
 	rng, merge, ok := w.resolveIMECommitRange(state, ev, hadComp)
 	if !ok {
-		w.wakeIfNeedsNextFrame()
 		return
+	}
+	if w.ime.comp.active {
+		w.discardCompositionInFrame(t)
 	}
 	if rng.Start != rng.End || ev.Text != "" {
 		w.withIMEEditOrigin(func() {
@@ -1256,8 +1317,17 @@ func (w *Window) resolveIMECommitRange(state *TextFieldState, ev platform.IMECom
 	}
 	if ev.DeleteBefore > 0 || ev.DeleteAfter > 0 {
 		selRng := state.sel.Range()
-		delStart := alignOffsetToRuneStart(state.text, max(0, selRng.Start-ev.DeleteBefore))
-		delEnd := alignOffsetToRuneEnd(state.text, min(len(state.text), selRng.End+ev.DeleteAfter))
+		rawStart := 0
+		if ev.DeleteBefore < selRng.Start {
+			rawStart = selRng.Start - ev.DeleteBefore
+		}
+		docLen := len(state.text)
+		rawEnd := docLen
+		if ev.DeleteAfter < docLen-selRng.End {
+			rawEnd = selRng.End + ev.DeleteAfter
+		}
+		delStart := alignOffsetToRuneStart(state.text, rawStart)
+		delEnd := alignOffsetToRuneEnd(state.text, rawEnd)
 		return TextRange{Start: delStart, End: delEnd}, editMergeNone, true
 	}
 	merge := insertMergeKind(ev.Text)
@@ -1279,6 +1349,10 @@ func (w *Window) dispatchIMEBatchEditEvent(ev platform.IMEBatchEditEvent) {
 	if t == nil || w.input.dispatchRevoked() || !platform.ValidateIMEBatchEditEvent(ev, w.ime.session.id) {
 		return
 	}
+	fn := t.arena.resolve(w.focus.nodeID)
+	if !canAcceptIME(t, fn) || w.hasPendingFocusLeaving(fn.id) {
+		return
+	}
 	if !w.prevalidateIMEBatchEdit(ev) {
 		return
 	}
@@ -1298,6 +1372,9 @@ func (w *Window) dispatchIMEBatchEditEvent(ev platform.IMEBatchEditEvent) {
 	}
 }
 
+// prevalidateIMEBatchEdit performs deterministic structural pre-validation across
+// all steps without simulating dynamic document length or InputFilter expansion;
+// dynamic runtime bounds errors halt at the offending step.
 func (w *Window) prevalidateIMEBatchEdit(ev platform.IMEBatchEditEvent) bool {
 	for i := range ev.Ops {
 		op := &ev.Ops[i]
@@ -1307,8 +1384,18 @@ func (w *Window) prevalidateIMEBatchEdit(ev platform.IMEBatchEditEvent) bool {
 				w.reportWindowError(errInvalidUTF8Text)
 				return false
 			}
+			if op.Preedit.HasReplaceRange && (op.Preedit.ReplaceStart < 0 || op.Preedit.ReplaceEnd < op.Preedit.ReplaceStart) {
+				return false
+			}
 		case platform.IMEBatchOpCommit:
 			if op.Commit.DeleteBefore < 0 || op.Commit.DeleteAfter < 0 {
+				return false
+			}
+			if op.Commit.HasReplaceRange && (op.Commit.ReplaceStart < 0 || op.Commit.ReplaceEnd < op.Commit.ReplaceStart) {
+				return false
+			}
+			if op.Commit.HasNextPreedit && op.Commit.NextPreedit.HasReplaceRange &&
+				(op.Commit.NextPreedit.ReplaceStart < 0 || op.Commit.NextPreedit.ReplaceEnd < op.Commit.NextPreedit.ReplaceStart) {
 				return false
 			}
 			if !utf8.ValidString(op.Commit.Text) || (op.Commit.HasNextPreedit && !utf8.ValidString(op.Commit.NextPreedit.Text)) {
@@ -1316,6 +1403,9 @@ func (w *Window) prevalidateIMEBatchEdit(ev platform.IMEBatchEditEvent) bool {
 				return false
 			}
 		case platform.IMEBatchOpSelect:
+			if op.Select.Start < 0 || op.Select.End < 0 {
+				return false
+			}
 		}
 	}
 	return true
@@ -1401,7 +1491,7 @@ func (w *Window) finishCompositionDeferSel(mode compEndMode) deferredIMECommitSe
 	compText := w.ime.comp.text
 	w.discardCompositionInFrame(t)
 	w.rotateActiveIMESession()
-	w.ime.sync.lastEditByIME = false
+	w.noteIMEPendingChangeCause(platform.TextChangeExternal)
 	w.wakeIfNeedsNextFrame()
 
 	shouldCommit := mode == compEndCommit || (mode == compEndByPolicy && w.commitsCompositionOnBlur())
@@ -1476,7 +1566,7 @@ func (w *Window) commitIMECompositionCore(
 		} else if accepted {
 			textChanged = tChanged
 			if tChanged || sChanged {
-				w.recordEditableMutationOrigin()
+				w.recordEditableMutationOrigin(targetID, expectedState)
 				if ec.effectiveMultiLine() {
 					w.enqueueRevealEditableCaret(targetID)
 				}
@@ -1624,6 +1714,13 @@ func (w *Window) convergeLifecycleState() {
 	if needFlushPost || hasDeferred {
 		w.flushPostAndPendingAtSafeExit()
 	}
+	if w.closed {
+		return
+	}
+	if w.isVisibleActive() && w.hasEditableNodes() && w.ime.session.id == 0 {
+		w.ensureIMESessionForFocused()
+		w.markIMESyncDirty()
+	}
 	if needSyncInactive && !w.isVisibleActive() {
 		w.syncIMEOnInactiveExit()
 	}
@@ -1634,7 +1731,7 @@ func (w *Window) settleIMEForExit(stillWanted func() bool) bool {
 	if !w.ime.comp.active {
 		return !w.closed && stillWanted()
 	}
-	if w.isIMEBusyForOutbound() {
+	if w.isIMEBusyForOutbound() || !w.canAcceptControlledIMEInput() {
 		w.discardCompositionInFrame(w.pipeline.tree)
 		return !w.closed && stillWanted()
 	}
@@ -1646,11 +1743,9 @@ func (w *Window) settleIMEForExit(stillWanted func() bool) bool {
 		if ctrl, ok := sink.(platform.CompositionController); ok && w.ime.session.id != 0 {
 			sess := w.ime.session.id
 			w.ime.exitCommitSession = sess
-			w.ime.exitCommitHandled = false
 			func() {
 				defer func() {
 					w.ime.exitCommitSession = 0
-					w.ime.exitCommitHandled = false
 				}()
 				ctrl.CommitComposition(sess)
 			}()
@@ -1686,7 +1781,6 @@ func (w *Window) closeIMEStateMemoryOnly() (sink imeHostSink, shouldClear bool) 
 	w.ime.comp.clear()
 	w.ime.session = imeSessionBinding{}
 	w.ime.exitCommitSession = 0
-	w.ime.exitCommitHandled = false
 	w.ime.queryCache.clear()
 	sink = w.activeIMESink()
 	wasActive := w.ime.sync.lastSynced.active
@@ -1731,15 +1825,15 @@ func (w *Window) syncIMEAfterCommit() {
 	next, nextTI := w.computeDesiredTextInput(t)
 	if next == s.lastSynced {
 		s.syncDirty = false
-		s.lastEditByIME = false
+		s.pendingCause = platform.TextChangeNone
 		return
 	}
-	nextTI.ChangeCause = w.computeIMEChangeCause(s.lastSynced, next, s.lastEditByIME)
+	nextTI.ChangeCause = w.computeIMEChangeCause(s.lastSynced, next, s.pendingCause)
 
 	s.lastSynced = next
 	s.published = nextTI
 	s.syncDirty = false
-	s.lastEditByIME = false
+	s.pendingCause = platform.TextChangeNone
 
 	sink := w.activeIMESink()
 	if sink == nil {
@@ -1754,7 +1848,7 @@ func (w *Window) syncIMEAfterCommit() {
 	sink.SetTextInput(&s.published)
 }
 
-func (w *Window) computeIMEChangeCause(prev, next imeTextInputSync, lastEditByIME bool) platform.TextChangeCause {
+func (w *Window) computeIMEChangeCause(prev, next imeTextInputSync, pendingCause platform.TextChangeCause) platform.TextChangeCause {
 	if !next.active || next.secure {
 		return platform.TextChangeNone
 	}
@@ -1768,8 +1862,8 @@ func (w *Window) computeIMEChangeCause(prev, next imeTextInputSync, lastEditByIM
 	if !docOrSelChanged {
 		return platform.TextChangeNone
 	}
-	if lastEditByIME {
-		return platform.TextChangeIME
+	if pendingCause != platform.TextChangeNone {
+		return pendingCause
 	}
 	return platform.TextChangeExternal
 }
@@ -1780,7 +1874,7 @@ func (w *Window) clearPlatformTextInput() {
 	s.lastSynced = imeTextInputSync{}
 	s.published = platform.TextInput{}
 	s.syncDirty = false
-	s.lastEditByIME = false
+	s.pendingCause = platform.TextChangeNone
 	if !wasActive {
 		return
 	}
@@ -1924,8 +2018,23 @@ func (w *Window) imeTextInputFocused(id string) bool {
 	return imeFieldID(t, fn) == id
 }
 
-func (w *Window) liveIMEQueryNode() (*treeStore, *RenderNode) {
-	if !w.isVisibleActive() {
+func (w *Window) isLiveForExitCommitRead() bool {
+	return w != nil &&
+		!w.closed &&
+		!w.hidden &&
+		w.active &&
+		w.app != nil &&
+		w.pipeline != nil &&
+		!w.app.isVerifyReadOnly() &&
+		!w.isBlockedByModalFilePanel()
+}
+
+func (w *Window) liveIMEQueryNodeAllowExit(allowExit bool) (*treeStore, *RenderNode) {
+	if allowExit {
+		if !w.isLiveForExitCommitRead() {
+			return nil, nil
+		}
+	} else if !w.isVisibleActive() {
 		return nil, nil
 	}
 	t := w.liveTreeForIME()
@@ -1942,11 +2051,18 @@ func (w *Window) liveIMEQueryNode() (*treeStore, *RenderNode) {
 	return t, fn
 }
 
+func (w *Window) liveIMEQueryNode() (*treeStore, *RenderNode) {
+	return w.liveIMEQueryNodeAllowExit(false)
+}
+
 func (w *Window) liveIMEQueryNodeForSession(session uint64) (*treeStore, *RenderNode) {
-	if session == 0 || !w.isVisibleActive() || session != w.ime.session.id {
+	if session == 0 || w == nil || session != w.ime.session.id {
 		return nil, nil
 	}
-	return w.liveIMEQueryNode()
+	if w.isInExitCommitScope(session) {
+		return w.liveIMEQueryNodeAllowExit(true)
+	}
+	return w.liveIMEQueryNodeAllowExit(false)
 }
 
 func (w *Window) imeTextStateFor(session uint64) (platform.TextState, bool) {
@@ -2248,11 +2364,18 @@ func (w *Window) fallbackMainTreeIMELayout(
 	rtl, multi bool,
 	env textLayoutEnvSig,
 ) (imeQueryLayout, bool) {
-	if comp != nil && ec.preedit != nil {
-		if multi && ec.preedit.blocks != nil {
+	if comp != nil {
+		pe := ec.preedit
+		if pe == nil || pe.baseRev != state.textRev || pe.baseSel != state.sel || pe.preeditRev != comp.rev {
+			return imeQueryLayout{}, false
+		}
+		if multi {
+			if pe.blocks == nil {
+				return imeQueryLayout{}, false
+			}
 			return imeQueryLayout{
-				doc:    ec.preedit.doc,
-				blocks: ec.preedit.blocks,
+				doc:    pe.doc,
+				blocks: pe.blocks,
 				multi:  true,
 				scale:  scale,
 				rtl:    rtl,
@@ -2260,32 +2383,35 @@ func (w *Window) fallbackMainTreeIMELayout(
 				comp:   comp,
 			}, true
 		}
-		if !multi && ec.preedit.para != nil {
-			return imeQueryLayout{
-				doc:      ec.preedit.doc,
-				para:     ec.preedit.para,
-				breakMap: ec.preedit.breakMap,
-				scrollX:  ec.preedit.committedScrollX,
-				multi:    false,
-				scale:    scale,
-				rtl:      rtl,
-				env:      env,
-				comp:     comp,
-			}, true
+		if pe.para == nil {
+			return imeQueryLayout{}, false
 		}
+		return imeQueryLayout{
+			doc:      pe.doc,
+			para:     pe.para,
+			breakMap: pe.breakMap,
+			scrollX:  pe.committedScrollX,
+			multi:    false,
+			scale:    scale,
+			rtl:      rtl,
+			env:      env,
+			comp:     comp,
+		}, true
+	}
+	if ec.layoutTextRev != state.textRev {
+		return imeQueryLayout{}, false
 	}
 	if multi {
 		if ec.blocks == nil {
 			return imeQueryLayout{}, false
 		}
 		return imeQueryLayout{
-			doc:    ec.blocks.Text(),
+			doc:    state.text,
 			blocks: ec.blocks,
 			multi:  true,
 			scale:  scale,
 			rtl:    rtl,
 			env:    env,
-			comp:   comp,
 		}, true
 	}
 	if ec.para == nil {
@@ -2300,7 +2426,6 @@ func (w *Window) fallbackMainTreeIMELayout(
 		scale:    scale,
 		rtl:      rtl,
 		env:      env,
-		comp:     comp,
 	}, true
 }
 

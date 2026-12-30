@@ -445,9 +445,10 @@ func (s *TextFieldState) SetText(value string) {
 		s.reportTextError(errInvalidUTF8Text)
 		return
 	}
+	prevRev := s.textRev
 	nextSel := clampAndSnapSelection(value, s.sel)
 	s.commitChange(value, nextSel, editMergeNone)
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(s.textRev != prevRev)
 }
 
 // SetSelection updates the selection without altering text or recording undo history.
@@ -466,7 +467,7 @@ func (s *TextFieldState) SetSelection(sel TextSelection) {
 	}
 	nextSel := snapSelectionToGraphemes(s.text, sel)
 	s.setSelectionInternal(nextSel, text.AffinityStrong)
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(false)
 }
 
 func (s *TextFieldState) bumpPasteEditRev() {
@@ -515,10 +516,11 @@ func (s *TextFieldState) Replace(r TextRange, replacement string) {
 		s.reportTextError(errInvalidUTF8Text)
 		return
 	}
+	prevRev := s.textRev
 	next := s.text[:r.Start] + replacement + s.text[r.End:]
 	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
 	s.commitChange(next, CollapsedSelection(caret), editMergeNone)
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(s.textRev != prevRev)
 }
 
 // Edit executes fn against an atomic staging buffer. Invalid offsets or ranges
@@ -530,7 +532,7 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 	}
 	s.checkMutationAllowed("TextFieldState.Edit")
 	if fn == nil {
-		s.onProgrammaticMutation()
+		s.onProgrammaticMutationKind(false)
 		return
 	}
 	tok := pushActiveUIApp(s.ownerApp)
@@ -552,8 +554,9 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 		s.reportTextError(buf.err)
 		return
 	}
+	prevRev := s.textRev
 	s.commitChange(buf.text, buf.sel, editMergeNone)
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(s.textRev != prevRev)
 }
 
 // Undo reverts the latest undo entry if present.
@@ -562,8 +565,9 @@ func (s *TextFieldState) Undo() bool {
 		panic(errNilTextFieldState)
 	}
 	s.checkMutationAllowed("TextFieldState.Undo")
+	prevRev := s.textRev
 	ok := s.undoInternal()
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(s.textRev != prevRev)
 	return ok
 }
 
@@ -596,8 +600,9 @@ func (s *TextFieldState) Redo() bool {
 		panic(errNilTextFieldState)
 	}
 	s.checkMutationAllowed("TextFieldState.Redo")
+	prevRev := s.textRev
 	ok := s.redoInternal()
-	s.onProgrammaticMutation()
+	s.onProgrammaticMutationKind(s.textRev != prevRev)
 	return ok
 }
 

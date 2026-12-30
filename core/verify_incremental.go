@@ -935,6 +935,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		if c := &mainTree.win.ime.comp; c.active && !mainTree.win.hasPendingFocusLeaving(c.nodeID) {
 			if rid, ok := idMap[c.nodeID]; ok {
+				multi := false
+				if srcN := mainTree.arena.resolve(c.nodeID); srcN != nil && srcN.cold != nil && srcN.cold.editable != nil {
+					multi = srcN.cold.editable.effectiveMultiLine()
+				}
 				refTree.verifyIME = verifyIMESnapshot{
 					active:       true,
 					nodeID:       rid,
@@ -943,6 +947,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 					selStart:     c.selStart,
 					selEnd:       c.selEnd,
 					hasSelection: c.hasSelection,
+					multiline:    multi,
 					rev:          c.rev,
 					clauses:      slices.Clone(c.clauses()),
 				}

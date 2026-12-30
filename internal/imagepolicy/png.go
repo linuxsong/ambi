@@ -33,6 +33,8 @@ func planPNGStripEXIF(data []byte) (PatchPlan, error) {
 			if chunkType != "IHDR" || chunkLen != 13 {
 				return PatchPlan{}, fmt.Errorf("%w: first png chunk must be 13-byte IHDR", ErrMalformedContainer)
 			}
+		} else if chunkType == "IHDR" {
+			return PatchPlan{}, fmt.Errorf("%w: duplicate png IHDR chunk at offset %d", ErrMalformedContainer, pos)
 		}
 		if chunkType == "eXIf" {
 			ops = append(ops, ByteOp{Start: pos, End: end})

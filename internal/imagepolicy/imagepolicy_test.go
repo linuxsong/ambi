@@ -79,9 +79,15 @@ func TestParseHeaderDimensions(t *testing.T) {
 	if err := gif.Encode(&gifBuf, palImg, nil); err != nil {
 		t.Fatalf("gif.Encode: %v", err)
 	}
-	vp8x := buildWebP(t, buildWebPVP8X(0x00, 7, 9), buildWebPChunk("VP8 ", makeVP8Keyframe(7, 9)))
-	vp8l := buildWebP(t, buildWebPChunk("VP8L", makeVP8LPayload(11, 13)))
-	vp8 := buildWebP(t, buildWebPChunk("VP8 ", makeVP8Keyframe(15, 17)))
+	// 65537*65535 == math.MaxUint32 exercises 3-byte VP8X width and the exact uint32 canvas boundary.
+	vp8x := buildWebP(t, buildWebPVP8X(0x00, 65537, 65535), buildWebPChunk("VP8 ", makeVP8Keyframe(1025, 513)))
+	vp8lPayload := makeVP8LPayload(4097, 2049)
+	vp8lPayload[4] |= 0x10 // alpha_is_used = 1, version bits [29:31] remain 0
+	vp8l := buildWebP(t, buildWebPChunk("VP8L", vp8lPayload))
+	vp8Payload := makeVP8Keyframe(1025, 513)
+	vp8Payload[7] |= 0xc0 // top 2-bit horizontal scale must be masked off
+	vp8Payload[9] |= 0xc0 // top 2-bit vertical scale must be masked off
+	vp8 := buildWebP(t, buildWebPChunk("VP8 ", vp8Payload))
 
 	okCases := []struct {
 		name string
@@ -92,9 +98,9 @@ func TestParseHeaderDimensions(t *testing.T) {
 		{"png", pngBytes, FormatPNG, 5, 3},
 		{"jpeg", jpegBytes, FormatJPEG, 4, 2},
 		{"gif", gifBuf.Bytes(), FormatGIF, 6, 4},
-		{"webp_vp8x", vp8x, FormatWebP, 7, 9},
-		{"webp_vp8l", vp8l, FormatWebP, 11, 13},
-		{"webp_vp8", vp8, FormatWebP, 15, 17},
+		{"webp_vp8x", vp8x, FormatWebP, 65537, 65535},
+		{"webp_vp8l", vp8l, FormatWebP, 4097, 2049},
+		{"webp_vp8", vp8, FormatWebP, 1025, 513},
 	}
 	for _, tc := range okCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -105,6 +111,14 @@ func TestParseHeaderDimensions(t *testing.T) {
 		})
 	}
 
+	riffZero := buildWebP(t, buildWebPChunk("VP8L", makeVP8LPayload(4, 4)))
+	binary.LittleEndian.PutUint32(riffZero[4:8], 0)
+	riffTooSmall := buildWebP(t, buildWebPChunk("VP8L", makeVP8LPayload(4, 4)))
+	binary.LittleEndian.PutUint32(riffTooSmall[4:8], 16) // < 12 + 5 + 1
+	vp8lBadVersion := makeVP8LPayload(4, 4)
+	vp8lBadVersion[4] |= 0x20                                            // version = 1 (bits 29..31 non-zero)
+	vp8xPixelOverflow := buildWebP(t, buildWebPVP8X(0x00, 65536, 65536)) // math.MaxUint32 + 1
+
 	errCases := []struct {
 		name string
 		data []byte
@@ -113,10 +127,18 @@ func TestParseHeaderDimensions(t *testing.T) {
 		{"bmp_unsupported", []byte("BM\x00\x00"), ErrUnsupportedContainer},
 		{"tiff_unsupported", []byte("II\x2a\x00"), ErrUnsupportedContainer},
 		{"unknown", []byte("nope"), image.ErrFormat},
+		{"webp_vp8x_16b_truncated", []byte("RIFF\x18\x00\x00\x00WEBPVP8X"), image.ErrFormat},
+		{"webp_vp8x_animated_public", buildWebP(t, buildWebPVP8X(webpFlagAnimation, 2, 2)), image.ErrFormat},
+		{"webp_riff_size_zero", riffZero, ErrMalformedContainer},
+		{"webp_chunk_exceeds_riff", riffTooSmall, ErrMalformedContainer},
 		{"webp_vp8x_truncated", []byte("RIFF\x18\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00"), ErrMalformedContainer},
+		{"webp_vp8x_pixel_overflow", vp8xPixelOverflow, ErrMalformedContainer},
 		{"webp_vp8l_bad_sig", buildWebP(t, buildWebPChunk("VP8L", []byte{0x00, 1, 2, 3, 4})), ErrMalformedContainer},
+		{"webp_vp8l_nonzero_version", buildWebP(t, buildWebPChunk("VP8L", vp8lBadVersion)), ErrMalformedContainer},
 		{"webp_vp8_bad_startcode", buildWebP(t, buildWebPChunk("VP8 ", make([]byte, 10))), ErrMalformedContainer},
 		{"webp_vp8_truncated", buildWebP(t, buildWebPChunk("VP8 ", make([]byte, 4))), ErrMalformedContainer},
+		{"webp_vp8_zero_width", buildWebP(t, buildWebPChunk("VP8 ", makeVP8Keyframe(0, 4))), ErrMalformedContainer},
+		{"webp_vp8_zero_height", buildWebP(t, buildWebPChunk("VP8 ", makeVP8Keyframe(4, 0))), ErrMalformedContainer},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -144,15 +166,19 @@ func TestParseHeaderDimensions(t *testing.T) {
 func TestPatchPlanValidationAndApply(t *testing.T) {
 	src := []byte("0123456789")
 	repl := []byte("AB")
-	plan, err := NewPatchPlan(uint64(len(src)), []ByteOp{
+	ops := []ByteOp{
 		{Start: 1, End: 3, Replacement: repl},
 		{Start: 3, End: 6}, // adjacent delete
 		{Start: 8, End: 9, Replacement: []byte("Z")},
-	})
+	}
+	plan, err := NewPatchPlan(uint64(len(src)), ops)
 	if err != nil {
 		t.Fatalf("NewPatchPlan err = %v", err)
 	}
-	// Mutating caller slice must not affect plan immutability.
+	// Mutating caller outer slice and replacement bytes must not affect plan immutability.
+	ops[0].Start = 0
+	ops[0].End = 10
+	ops[0].Replacement = []byte("XXXXXXXXXX")
 	repl[0] = 'X'
 	got, err := Apply(src, plan)
 	if err != nil {
@@ -261,25 +287,55 @@ func TestPlanJPEGNeutralizeOrientation(t *testing.T) {
 					t.Fatalf("le=%v orient=%d unexpected byte change at %d", le, orient, i)
 				}
 			}
-			// Verify real image/jpeg decoder accepts patched bytes.
+			// Verify real image/jpeg decoder accepts patched bytes and re-planning is idempotent.
 			if _, err := jpeg.Decode(bytes.NewReader(out)); err != nil {
 				t.Fatalf("jpeg.Decode(patched le=%v orient=%d) err = %v", le, orient, err)
 			}
+			replan, err := PlanNeutralizeOrientation(out)
+			if err != nil || len(replan.Ops) != 0 {
+				t.Fatalf("le=%v orient=%d replan = (%+v, %v), want 0 ops", le, orient, replan, err)
+			}
 		}
+	}
+
+	// Plain JPEG without APP1, APP1 Exif without 0x0112, and ifd0 > 8 boundary.
+	plainPlan, err := PlanNeutralizeOrientation(base)
+	if err != nil || len(plainPlan.Ops) != 0 {
+		t.Fatalf("plain JPEG plan = (%+v, %v), want 0 ops", plainPlan, err)
+	}
+	noOrientExif, _ := makeJPEGAPP1Exif(true, []exifTagSpec{{tag: 0x010f, typ: 2, count: 2, val: 0x41}})
+	noOrientPlan, err := PlanNeutralizeOrientation(insertAfterSOI(base, noOrientExif))
+	if err != nil || len(noOrientPlan.Ops) != 0 {
+		t.Fatalf("no-0x0112 JPEG plan = (%+v, %v), want 0 ops", noOrientPlan, err)
+	}
+	ifd12Payload := []byte("Exif\x00\x00II\x2a\x00\x0c\x00\x00\x00\xde\xad\xbe\xef\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00")
+	ifd12JPEG := insertAfterSOI(base, makeJPEGSegment(0xe1, ifd12Payload))
+	ifd12Plan, err := PlanNeutralizeOrientation(ifd12JPEG)
+	if err != nil || len(ifd12Plan.Ops) != 1 {
+		t.Fatalf("ifd0=12 JPEG plan = (%+v, %v), want 1 op", ifd12Plan, err)
+	}
+	ifd12Out, err := Apply(ifd12JPEG, ifd12Plan)
+	if err != nil {
+		t.Fatalf("Apply(ifd0=12) err = %v", err)
+	}
+	if got := ifd12Out[2+4+28 : 2+4+30]; !bytes.Equal(got, []byte{0x01, 0x00}) {
+		t.Fatalf("ifd0=12 patched bytes = %x, want 0100", got)
 	}
 
 	// Multi-APP1 Exif + 0xFF fill + XMP APP1 + APP0 preserved untouched and decodable by image/jpeg.
 	app0 := makeJPEGSegment(0xe0, []byte("JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00"))
 	xmp := makeJPEGSegment(0xe1, []byte("http://ns.adobe.com/xap/1.0/\x00<xmp/>"))
-	exif1, _ := makeJPEGAPP1Exif(true, []exifTagSpec{{tag: 0x010f, typ: 2, count: 2, val: 0x41}, {tag: 0x0112, typ: 3, count: 1, val: 6}})
+	exif1, off1 := makeJPEGAPP1Exif(true, []exifTagSpec{{tag: 0x010f, typ: 2, count: 2, val: 0x41}, {tag: 0x0112, typ: 3, count: 1, val: 6}})
 	exif2, _ := makeJPEGAPP1Exif(false, []exifTagSpec{{tag: 0x0112, typ: 3, count: 1, val: 1}})
-	exif3, _ := makeJPEGAPP1Exif(false, []exifTagSpec{{tag: 0x0112, typ: 3, count: 1, val: 8}})
+	exif3, off3 := makeJPEGAPP1Exif(false, []exifTagSpec{{tag: 0x0112, typ: 3, count: 1, val: 8}})
 	var prefix bytes.Buffer
 	prefix.Write([]byte{0xff, 0xff})
 	prefix.Write(app0)
 	prefix.Write(xmp)
+	exif1Start := uint64(2 + prefix.Len())
 	prefix.Write(exif1)
 	prefix.Write(exif2)
+	exif3Start := uint64(2 + prefix.Len())
 	prefix.Write(exif3)
 	multi := insertAfterSOI(base, prefix.Bytes())
 	plan, err := PlanNeutralizeOrientation(multi)
@@ -289,15 +345,28 @@ func TestPlanJPEGNeutralizeOrientation(t *testing.T) {
 	if len(plan.Ops) != 2 {
 		t.Fatalf("multi APP1 ops = %d, want 2 (exif1 and exif3)", len(plan.Ops))
 	}
+	wantOff1 := exif1Start + uint64(off1[0])
+	wantOff3 := exif3Start + uint64(off3[0])
+	if plan.Ops[0].Start != wantOff1 || plan.Ops[0].End != wantOff1+2 ||
+		plan.Ops[1].Start != wantOff3 || plan.Ops[1].End != wantOff3+2 {
+		t.Fatalf("multi APP1 ops = %+v, want [%d,%d) and [%d,%d)", plan.Ops, wantOff1, wantOff1+2, wantOff3, wantOff3+2)
+	}
 	out, err := Apply(multi, plan)
 	if err != nil {
 		t.Fatalf("multi APP1 Apply err = %v", err)
+	}
+	if !bytes.Equal(out[wantOff1:wantOff1+2], []byte{0x01, 0x00}) ||
+		!bytes.Equal(out[wantOff3:wantOff3+2], []byte{0x00, 0x01}) {
+		t.Fatalf("multi APP1 patched bytes = (%x, %x), want (0100, 0001)", out[wantOff1:wantOff1+2], out[wantOff3:wantOff3+2])
 	}
 	if !bytes.Contains(out, xmp) || !bytes.Contains(out, app0) {
 		t.Fatal("XMP or APP0 segment altered")
 	}
 	if _, err := jpeg.Decode(bytes.NewReader(out)); err != nil {
 		t.Fatalf("jpeg.Decode(multi APP1 patched) err = %v", err)
+	}
+	if replan, err := PlanNeutralizeOrientation(out); err != nil || len(replan.Ops) != 0 {
+		t.Fatalf("multi APP1 replan = (%+v, %v), want 0 ops", replan, err)
 	}
 
 	// Standalone TEM (0x01) and RST0..7 (0xD0..0xD7) markers with 0xFF padding are skipped cleanly
@@ -345,6 +414,9 @@ func TestPlanJPEGMalformedFailClosed(t *testing.T) {
 		{"trunc_seg_len", []byte{0xff, 0xd8, 0xff, 0xe0, 0x00}},
 		{"seg_len_lt_2", []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01}},
 		{"seg_len_oob", []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x00}},
+		{"sos_len_0b", []byte{0xff, 0xd8, 0xff, 0xda}},
+		{"sos_len_1b", []byte{0xff, 0xd8, 0xff, 0xda, 0x00}},
+		{"sos_len_oob", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 0x01}},
 		{"trunc_exif_tiff", insertAfterSOI(base, truncTIFF)},
 		{"bad_tiff_byte_order", insertAfterSOI(base, badOrderExif)},
 		{"ifd0_lt_8", insertAfterSOI(base, badIFDOffExif)},
@@ -415,8 +487,19 @@ func TestPlanPNGStripEXIF(t *testing.T) {
 	if err != nil {
 		t.Fatalf("png.Decode(patched) err = %v", err)
 	}
-	if decoded.Bounds() != srcImg.Bounds() || decoded.At(1, 1) != srcImg.At(1, 1) {
-		t.Fatalf("png pixel/bounds mismatch after strip")
+	if decoded.Bounds() != srcImg.Bounds() {
+		t.Fatalf("png bounds mismatch after strip: got %v, want %v", decoded.Bounds(), srcImg.Bounds())
+	}
+	b := srcImg.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			if decoded.At(x, y) != srcImg.At(x, y) {
+				t.Fatalf("png pixel mismatch at (%d,%d): got %v, want %v", x, y, decoded.At(x, y), srcImg.At(x, y))
+			}
+		}
+	}
+	if replan, err := PlanNeutralizeOrientation(out); err != nil || len(replan.Ops) != 0 {
+		t.Fatalf("png replan = (%+v, %v), want 0 ops", replan, err)
 	}
 
 	// Clean PNG without eXIf yields empty plan.
@@ -430,6 +513,7 @@ func TestPlanPNGStripEXIF(t *testing.T) {
 	truncChunk := append([]byte(pngSignature), 0x00, 0x00, 0x00, 0x20, 'I', 'H', 'D', 'R', 0, 0, 0, 0)
 	wrongFirst := append(append([]byte(pngSignature), makePNGChunk("tEXt", []byte("hi"))...), makePNGChunk("IEND", nil)...)
 	badIHDRLen := append(append([]byte(pngSignature), makePNGChunk("IHDR", []byte{1, 2, 3})...), makePNGChunk("IEND", nil)...)
+	dupIHDR := append(append(append([]byte(pngSignature), chunks[0]...), chunks[0]...), makePNGChunk("IEND", nil)...)
 	nonZeroIEND := append(append([]byte(pngSignature), chunks[0]...), makePNGChunk("IEND", []byte{1})...)
 	trailingIEND := append(bytes.Clone(base), 0x00)
 	missingIEND := base[:len(base)-12]
@@ -445,6 +529,7 @@ func TestPlanPNGStripEXIF(t *testing.T) {
 		{"chunk_oob", truncChunk},
 		{"first_not_ihdr", wrongFirst},
 		{"ihdr_wrong_len", badIHDRLen},
+		{"duplicate_ihdr", dupIHDR},
 		{"nonzero_iend", nonZeroIEND},
 		{"trailing_after_iend", trailingIEND},
 		{"missing_iend", missingIEND},
@@ -504,6 +589,9 @@ func TestPlanWebPStripEXIF(t *testing.T) {
 		t.Fatalf("patched vp8x mismatch:\n got len=%d flags=0x%02x riff=%d\nwant len=%d flags=0x%02x riff=%d",
 			len(out), out[20], binary.LittleEndian.Uint32(out[4:8]),
 			len(want), want[20], binary.LittleEndian.Uint32(want[4:8]))
+	}
+	if replan, err := PlanNeutralizeOrientation(out); err != nil || len(replan.Ops) != 0 {
+		t.Fatalf("vp8x replan = (%+v, %v), want 0 ops", replan, err)
 	}
 
 	// Dirty EXIF flag with no EXIF chunk clears only bit 0x08 at offset 20.
@@ -565,6 +653,7 @@ func TestPlanWebPMalformedAndAnimatedRejected(t *testing.T) {
 		{"missing_odd_pad", buildWebP(t, buildWebPVP8X(webpFlagEXIF, 2, 2), vp8, exifOddNoPad), ErrMalformedContainer},
 		{"nonzero_odd_pad", buildWebP(t, buildWebPVP8X(webpFlagEXIF, 2, 2), vp8, exifOddNonZeroPad), ErrMalformedContainer},
 		{"vp8x_bad_size", buildWebP(t, badVP8XSize), ErrMalformedContainer},
+		{"duplicate_vp8x_chunk", buildWebP(t, buildWebPVP8X(0x00, 2, 2), buildWebPVP8X(0x00, 2, 2), vp8), ErrMalformedContainer},
 		{"unknown_primary_direct", buildWebP(t, buildWebPChunk("JUNK", []byte{1, 2})), ErrMalformedContainer},
 		{"anim_flag_direct", buildWebP(t, buildWebPVP8X(webpFlagAnimation, 2, 2), vp8), image.ErrFormat},
 		{"anim_chunk", buildWebP(t, buildWebPVP8X(0x00, 2, 2), buildWebPChunk("ANIM", make([]byte, 6)), vp8), image.ErrFormat},
@@ -572,10 +661,6 @@ func TestPlanWebPMalformedAndAnimatedRejected(t *testing.T) {
 	}
 	for _, tc := range malformed {
 		t.Run(tc.name, func(t *testing.T) {
-			want := tc.want
-			if want == nil {
-				want = ErrMalformedContainer
-			}
 			var err error
 			switch tc.name {
 			case "bad_riff_header_direct", "riff_size_lt_4", "trunc_first_chunk_direct", "unknown_primary_direct", "anim_flag_direct":
@@ -583,8 +668,8 @@ func TestPlanWebPMalformedAndAnimatedRejected(t *testing.T) {
 			default:
 				_, err = PlanNeutralizeOrientation(tc.data)
 			}
-			if !errors.Is(err, want) {
-				t.Fatalf("%s err = %v, want %v", tc.name, err, want)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("%s err = %v, want %v", tc.name, err, tc.want)
 			}
 		})
 	}

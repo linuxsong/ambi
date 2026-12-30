@@ -2449,6 +2449,27 @@ func TestNetimageRulesProdAllowlist(t *testing.T) {
 			wantSub:  "theme may only import internal/themecalc among ambi internals",
 		},
 		{
+			name:     "platform_web_js_rejects_imagepolicy_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", Imports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_js_rejects_imagepolicy_test_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", TestImports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
+			name:     "platform_web_js_rejects_imagepolicy_xtest_import",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/web", XTestImports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web platform uses stdlib",
+		},
+		{
 			name:     "netimage_js_rejects_syscall_js",
 			spec:     js,
 			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{"syscall/js"}},

@@ -3,7 +3,9 @@ package netimage
 import (
 	"bytes"
 	"encoding/binary"
+	"image"
 	"image/color"
+	"image/jpeg"
 	"testing"
 
 	"golang.org/x/image/webp"
@@ -113,5 +115,45 @@ func TestImagePolicyWebPStripDecodesWithXImage(t *testing.T) {
 				t.Fatalf("decoded pixel = %+v, want %+v", gotPx, wantPx)
 			}
 		})
+	}
+}
+
+func TestImagePolicyJPEGNeutralizeWithNetimageEXIF(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 3, 2))
+	src.SetRGBA(0, 0, color.RGBA{R: 255, A: 255})
+	src.SetRGBA(2, 0, color.RGBA{G: 255, A: 255})
+	src.SetRGBA(0, 1, color.RGBA{B: 255, A: 255})
+	src.SetRGBA(2, 1, color.RGBA{R: 255, G: 255, A: 255})
+	var raw bytes.Buffer
+	if err := jpeg.Encode(&raw, src, &jpeg.Options{Quality: 95}); err != nil {
+		t.Fatalf("jpeg.Encode: %v", err)
+	}
+	ctx := t.Context()
+	for _, le := range []bool{true, false} {
+		for orient := uint16(1); orient <= 8; orient++ {
+			withEXIF := injectJPEGEXIFOrientation(raw.Bytes(), le, orient)
+			plan, err := imagepolicy.PlanNeutralizeOrientation(withEXIF)
+			if err != nil {
+				t.Fatalf("le=%v orient=%d PlanNeutralizeOrientation err = %v", le, orient, err)
+			}
+			patched, err := imagepolicy.Apply(withEXIF, plan)
+			if err != nil {
+				t.Fatalf("le=%v orient=%d Apply err = %v", le, orient, err)
+			}
+			if got := jpegOrientation(patched); got != 1 {
+				t.Fatalf("le=%v orient=%d jpegOrientation(patched) = %d, want 1", le, orient, got)
+			}
+			gotDecoded, err := decodeImageBytes(ctx, patched, false)
+			if err != nil {
+				t.Fatalf("le=%v orient=%d decodeImageBytes(patched) err = %v", le, orient, err)
+			}
+			wantDecoded, err := decodeImageBytes(ctx, withEXIF, true)
+			if err != nil {
+				t.Fatalf("le=%v orient=%d decodeImageBytes(orig, ignore) err = %v", le, orient, err)
+			}
+			if gotDecoded.Rect != wantDecoded.Rect || !bytes.Equal(gotDecoded.Pix, wantDecoded.Pix) {
+				t.Fatalf("le=%v orient=%d decoded mismatch: rect %v vs %v", le, orient, gotDecoded.Rect, wantDecoded.Rect)
+			}
+		}
 	}
 }

@@ -28,8 +28,6 @@ const (
 	readChunkSize         = 32 << 10
 	maxEmptyReads         = 100
 	sniffHeaderBytes      = imagepolicy.SniffHeaderBytes
-	maxImageDimension     = imagepolicy.MaxImageDimension
-	maxImagePixels        = imagepolicy.MaxImagePixels
 	maxDecodeWorksetBytes = 256 << 20 // 256 MiB
 	pngDecodeFixedMargin  = 128 << 10 // 128 KiB (covers Go 1.27 zlib/flate 84,240 B ceiling)
 	goPageSize            = 8192

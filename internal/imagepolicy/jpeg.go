@@ -28,6 +28,9 @@ func planJPEGNeutralizeOrientation(data []byte) (PatchPlan, error) {
 			return PatchPlan{}, err
 		}
 		if marker == jpegMarkerSOS {
+			if _, _, _, err := readJPEGSegment(data, next); err != nil {
+				return PatchPlan{}, err
+			}
 			return NewPatchPlan(uint64(len(data)), ops)
 		}
 		if isJPEGStandaloneMarker(marker) {

@@ -12,6 +12,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 )
 
 const (
@@ -131,9 +132,12 @@ func CheckDimensions(width, height int) error {
 }
 
 // ParseHeaderDimensions extracts pixel dimensions without decoding full pixel
-// planes. It supports PNG, JPEG, GIF, and static WebP using stdlib parsers and
-// RFC 9649 WebP header parsing. BMP and TIFF return ErrUnsupportedContainer so
-// callers inspect them with x/image/{bmp,tiff} where available.
+// planes. Like png/jpeg/gif.DecodeConfig, it accepts header prefixes without
+// requiring full container lengths; full framing and zero-pad validation are
+// enforced by PlanNeutralizeOrientation. It supports PNG, JPEG, GIF, and static
+// WebP using stdlib parsers and RFC 9649 WebP header parsing. BMP and TIFF
+// return ErrUnsupportedContainer so callers inspect them with x/image/{bmp,tiff}
+// where available.
 func ParseHeaderDimensions(data []byte) (format Format, width, height int, err error) {
 	format = SniffFormat(data)
 	switch format {
@@ -160,7 +164,11 @@ func parseWebPHeaderDimensions(data []byte) (width, height int, err error) {
 	if len(data) < 20 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
 		return 0, 0, fmt.Errorf("%w: truncated webp header", ErrMalformedContainer)
 	}
+	riffSize := uint64(binary.LittleEndian.Uint32(data[4:8]))
 	chunkSize := uint64(binary.LittleEndian.Uint32(data[16:20]))
+	if riffSize < 12+chunkSize+(chunkSize&1) {
+		return 0, 0, fmt.Errorf("%w: webp RIFF size %d smaller than primary chunk %d", ErrMalformedContainer, riffSize, chunkSize)
+	}
 	switch string(data[12:16]) {
 	case "VP8X":
 		if len(data) < 30 || chunkSize != 10 {
@@ -171,12 +179,18 @@ func parseWebPHeaderDimensions(data []byte) (width, height int, err error) {
 		}
 		width = 1 + int(uint32(data[24])|uint32(data[25])<<8|uint32(data[26])<<16)
 		height = 1 + int(uint32(data[27])|uint32(data[28])<<8|uint32(data[29])<<16)
+		if uint64(width)*uint64(height) > math.MaxUint32 {
+			return 0, 0, fmt.Errorf("%w: VP8X canvas pixel count %dx%d exceeds uint32", ErrMalformedContainer, width, height)
+		}
 		return width, height, nil
 	case "VP8L":
 		if len(data) < 25 || chunkSize < 5 || data[20] != 0x2f {
 			return 0, 0, fmt.Errorf("%w: invalid VP8L header", ErrMalformedContainer)
 		}
 		bits := binary.LittleEndian.Uint32(data[21:25])
+		if bits>>29 != 0 {
+			return 0, 0, fmt.Errorf("%w: invalid VP8L version bits %d", ErrMalformedContainer, bits>>29)
+		}
 		width = 1 + int(bits&0x3fff)
 		height = 1 + int((bits>>14)&0x3fff)
 		return width, height, nil
@@ -189,6 +203,9 @@ func parseWebPHeaderDimensions(data []byte) (width, height int, err error) {
 		}
 		width = int(binary.LittleEndian.Uint16(data[26:28]) & 0x3fff)
 		height = int(binary.LittleEndian.Uint16(data[28:30]) & 0x3fff)
+		if width == 0 || height == 0 {
+			return 0, 0, fmt.Errorf("%w: VP8 zero dimension %dx%d", ErrMalformedContainer, width, height)
+		}
 		return width, height, nil
 	default:
 		return 0, 0, fmt.Errorf("%w: unknown webp primary chunk", ErrMalformedContainer)

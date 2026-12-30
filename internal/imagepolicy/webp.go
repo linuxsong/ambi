@@ -80,6 +80,9 @@ func planWebPVP8XStripEXIF(data []byte, fileLen, riffSize, firstSize, pos uint64
 		if err != nil {
 			return PatchPlan{}, err
 		}
+		if fourCC == "VP8X" {
+			return PatchPlan{}, fmt.Errorf("%w: duplicate webp VP8X chunk at offset %d", ErrMalformedContainer, pos)
+		}
 		if fourCC == "ANIM" || fourCC == "ANMF" {
 			return PatchPlan{}, fmt.Errorf("%w: animated webp chunk %q is not supported", image.ErrFormat, fourCC)
 		}

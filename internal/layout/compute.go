@@ -40,7 +40,16 @@ func (t *Tree) computeRootLayout(root NodeID, available Size[AvailableSpace]) {
 			},
 		}
 		// The initial containing block is not a scroll container.
-		t.layoutOOFBox(candidate, areaSize, Point[float32]{}, direction, Point[Overflow]{}, nil)
+		t.layoutOOFBox(candidate, areaSize, Point[float32]{}, direction, Point[Overflow]{}, nil, nil)
+		if t.shouldRecordPhysPlan() {
+			oofPlan := t.lastRootOOF
+			t.physRoot = physRootSpec{
+				root:    root,
+				isOOF:   true,
+				icbSize: areaSize,
+				oof:     oofPlan,
+			}
+		}
 		return
 	}
 	t.computeInFlowRootLayout(root, available)
@@ -91,6 +100,7 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 
 	// A relatively positioned root is offset by its insets (resolved
 	// against the ICB).
+	var relInset Point[float32]
 	if style.Position == PositionRelative {
 		icbSize := availSizeIntoOptions(available)
 		left := style.Inset.Left.maybeResolve(icbSize.Width)
@@ -98,11 +108,13 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 		top := style.Inset.Top.maybeResolve(icbSize.Height)
 		bottom := style.Inset.Bottom.maybeResolve(icbSize.Height)
 		if isRTL {
-			location.X += (-right).or(left).unwrapOr(0)
+			relInset.X = (-right).or(left).unwrapOr(0)
 		} else {
-			location.X += left.or(-right).unwrapOr(0)
+			relInset.X = left.or(-right).unwrapOr(0)
 		}
-		location.Y += top.or(-bottom).unwrapOr(0)
+		relInset.Y = top.or(-bottom).unwrapOr(0)
+		location.X += relInset.X
+		location.Y += relInset.Y
 	}
 
 	t.setUnroundedCollapsed(root, false)
@@ -120,6 +132,39 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 		physBorder = Rect[int32]{}
 	}
 	t.setPhysBorder(root, physBorder)
+	if t.shouldRecordPhysPlan() {
+		icbSize := availSizeIntoOptions(available)
+		wHasClamp := style.MinSize.Width.Kind != DimAuto || style.MaxSize.Width.Kind != DimAuto
+		hHasClamp := style.MinSize.Height.Kind != DimAuto || style.MaxSize.Height.Kind != DimAuto
+		wSpec := resolvePhysSizeSpec(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding), icbSize.Width, wHasClamp || !rootSizeMatchesStyle(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding)+horizontalAxisSum(border), icbSize.Width))
+		hSpec := resolvePhysSizeSpec(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding), icbSize.Height, hHasClamp || !rootSizeMatchesStyle(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding)+verticalAxisSum(border), icbSize.Height))
+		t.physRoot = physRootSpec{
+			root:        root,
+			location:    location,
+			widthSpec:   wSpec,
+			heightSpec:  hSpec,
+			padding:     padding,
+			physBorder:  physBorder,
+			isRTL:       isRTL,
+			availWidth:  icbSize.Width,
+			hasAvailW:   icbSize.Width.isSome(),
+			availHeight: icbSize.Height,
+			hasAvailH:   icbSize.Height.isSome(),
+			relInset:    relInset,
+		}
+	}
+}
+
+func rootSizeMatchesStyle(dim Dimension, boxSizing BoxSizing, actual, pbSum float32, ctx optF32) bool {
+	res := dim.maybeResolve(ctx)
+	if res.isNone() {
+		return false
+	}
+	want := float32(res)
+	if boxSizing == ContentBox {
+		want += pbSum
+	}
+	return f32BitEq(actual, want)
 }
 
 // computeHiddenLayout gives a node and its descendants a zero layout while
@@ -130,6 +175,7 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 	}
 	t.setUnroundedLayout(id, layoutWithOrder(0))
 	t.setPhysBorder(id, Rect[int32]{})
+	t.recordHiddenPhysPlan(id)
 	for _, child := range t.childIDs(id) {
 		t.computeChildLayout(child, hiddenLayoutInput)
 	}

@@ -5,6 +5,7 @@ package layout
 type gridContainerConstants struct {
 	direction          Direction
 	padding, border    Rect[float32]
+	physBorder         Rect[int32]
 	paddingBorderSize  Size[float32]
 	minSize, maxSize   Size[optF32]
 	preferredSize      Size[optF32]
@@ -26,7 +27,7 @@ func computeGridContainerConstants(style *Style, inputs layoutInput, scale float
 	direction := style.Direction
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width)
-	border, _ := resolveBorder(style.Border, inputs.parentSize.Width, scale)
+	border, physBorder := resolveBorder(style.Border, inputs.parentSize.Width, scale)
 	paddingBorder := rectAdd(padding, border)
 	paddingBorderSize := sumAxes(paddingBorder)
 	var boxSizingAdjustment Size[float32]
@@ -90,6 +91,7 @@ func computeGridContainerConstants(style *Style, inputs layoutInput, scale float
 		direction:          direction,
 		padding:            padding,
 		border:             border,
+		physBorder:         physBorder,
 		paddingBorderSize:  paddingBorderSize,
 		minSize:            minSize,
 		maxSize:            maxSize,
@@ -402,7 +404,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	} else {
 		colPadding.end += inlineScrollbarForAlign
 	}
-	alignTracks(
+	colFree, colEmptyOff, colNumTracks, colEffAlign := alignTracks(
 		containerContentBox.Width,
 		colPadding,
 		line[float32]{start: c.border.Left, end: c.border.Right},
@@ -410,7 +412,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		c.justifyContent,
 		c.direction.isRTL(),
 	)
-	alignTracks(
+	rowFree, rowEmptyOff, rowNumTracks, rowEffAlign := alignTracks(
 		containerContentBox.Height,
 		line[float32]{start: c.padding.Top, end: c.padding.Bottom},
 		line[float32]{start: c.border.Top, end: c.border.Bottom},
@@ -425,6 +427,56 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	baselineItem := gridBaselineItem(items)
 	var baselineY, baseline float32
 	var itemOverflowRect Rect[float32]
+	physItemStart := len(t.physGridItemScratch)
+	defer func() {
+		t.physGridItemScratch = t.physGridItemScratch[:physItemStart]
+	}()
+	recordGridItem := func(it *gridItem, box nodeLayout, gridArea Rect[float32], shim float32) {
+		if !t.shouldRecordPhysPlan() {
+			return
+		}
+		st := &t.nodes[it.node].style
+		areaW := optF32(gridArea.Right - gridArea.Left)
+		areaH := optF32(gridArea.Bottom - gridArea.Top)
+		padH := horizontalAxisSum(it.physPadding)
+		padV := verticalAxisSum(it.physPadding)
+		pbH := horizontalAxisSum(rectAdd(it.physPadding, box.border))
+		pbV := verticalAxisSum(rectAdd(it.physPadding, box.border))
+		wMatch := rootSizeMatchesStyle(it.size.Width, it.boxSizing, box.size.Width, pbH, areaW)
+		hMatch := rootSizeMatchesStyle(it.size.Height, it.boxSizing, box.size.Height, pbV, areaH)
+		wSpec := resolvePhysSizeSpec(it.size.Width, it.boxSizing, box.size.Width, padH, areaW, !wMatch || it.minSize.Width.Kind != DimAuto || it.maxSize.Width.Kind != DimAuto)
+		hSpec := resolvePhysSizeSpec(it.size.Height, it.boxSizing, box.size.Height, padV, areaH, !hMatch || it.minSize.Height.Kind != DimAuto || it.maxSize.Height.Kind != DimAuto)
+		relH := relativeOffset(st.Position, line[optF32]{
+			start: st.Inset.Left.resolveToOption(float32(areaW)),
+			end:   st.Inset.Right.resolveToOption(float32(areaW)),
+		}, c.direction)
+		relV := relativeOffset(st.Position, line[optF32]{
+			start: st.Inset.Top.resolveToOption(float32(areaH)),
+			end:   st.Inset.Bottom.resolveToOption(float32(areaH)),
+		}, DirectionLTR)
+		stretchX := it.physHorizAlign.keyword() == AlignItemsStretch && it.size.Width.IsAuto() && it.minSize.Width.IsAuto() && it.maxSize.Width.IsAuto() && it.aspectRatio.isNone()
+		stretchY := it.physVertAlign.keyword() == AlignItemsStretch && it.size.Height.IsAuto() && it.minSize.Height.IsAuto() && it.maxSize.Height.IsAuto() && it.aspectRatio.isNone()
+		t.physGridItemScratch = append(t.physGridItemScratch, physGridItemPlan{
+			node:           it.node,
+			padding:        it.physPadding,
+			physBorder:     it.physBorder,
+			margin:         it.physMarginOpt,
+			colIndexes:     it.columnIndexes,
+			rowIndexes:     it.rowIndexes,
+			horizAlign:     it.physHorizAlign,
+			vertAlign:      it.physVertAlign,
+			widthSpec:      wSpec,
+			heightSpec:     hSpec,
+			stretchX:       stretchX,
+			stretchY:       stretchY,
+			targetSize:     box.size,
+			baselineShim:   shim,
+			relInset:       Point[float32]{X: relH, Y: relV},
+			overflow:       it.overflow,
+			reverseInline:  st.Direction != c.direction,
+			isBaselineItem: it.participatesInBaselineAlignment(),
+		})
+	}
 	for idx := range items {
 		it := &items[idx]
 		if inputs.runMode == runModeBaseline && it != baselineItem &&
@@ -456,6 +508,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			}
 		} else if inputs.runMode == runModePerformLayout {
 			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
+			recordGridItem(it, box, gridArea, 0)
 		}
 	}
 	// The final shim moves each box once, without reducing the area used
@@ -470,6 +523,21 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			box.location.Y += it.baselineShim
 			box.margin.Top += it.baselineShim
 			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
+			var left, right float32
+			if c.direction.isRTL() {
+				left = columns[int(it.columnIndexes.end)-1].offset
+				right = columns[int(it.columnIndexes.start)].offset
+			} else {
+				left = columns[int(it.columnIndexes.start)+1].offset
+				right = columns[int(it.columnIndexes.end)].offset
+			}
+			gridArea := Rect[float32]{
+				Top:    rows[int(it.rowIndexes.start)+1].offset,
+				Bottom: rows[int(it.rowIndexes.end)].offset,
+				Left:   left,
+				Right:  right,
+			}
+			recordGridItem(it, box, gridArea, it.baselineShim)
 		}
 	}
 	gridContainerBaseline := none
@@ -478,6 +546,9 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	}
 	if inputs.runMode == runModeBaseline {
 		return outputFromSizes(containerBorderBox, Rect[float32]{}, gridContainerBaseline)
+	}
+	if t.shouldRecordPhysPlan() {
+		t.recordGridPhysPlan(node, &c, c.physBorder, finalColCounts, finalRowCounts, columns, rows, colFree, rowFree, colEmptyOff, rowEmptyOff, colNumTracks, rowNumTracks, colEffAlign, rowEffAlign, t.physGridItemScratch[physItemStart:])
 	}
 
 	// Position hidden children and collect out-of-flow candidates.

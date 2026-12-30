@@ -15,16 +15,20 @@ type gridItem struct {
 	row    line[originZeroLine]
 	column line[originZeroLine]
 
-	overflow    Point[Overflow]
-	boxSizing   BoxSizing
-	size        Size[Dimension]
-	minSize     Size[Dimension]
-	maxSize     Size[Dimension]
-	aspectRatio optF32
-	padding     Rect[Dimension]
-	border      Rect[Dimension]
-	margin      Rect[Dimension]
-	physBorder  Rect[int32]
+	overflow       Point[Overflow]
+	boxSizing      BoxSizing
+	size           Size[Dimension]
+	minSize        Size[Dimension]
+	maxSize        Size[Dimension]
+	aspectRatio    optF32
+	padding        Rect[Dimension]
+	border         Rect[Dimension]
+	margin         Rect[Dimension]
+	physBorder     Rect[int32]
+	physPadding    Rect[float32]
+	physMarginOpt  Rect[optF32]
+	physHorizAlign AlignItems
+	physVertAlign  AlignItems
 
 	alignSelf         AlignItems
 	justifySelf       AlignItems

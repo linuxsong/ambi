@@ -8,16 +8,15 @@ func alignTracks(
 	tracks []gridTrack,
 	trackAlignmentStyle AlignContent,
 	axisIsReversed bool,
-) {
+) (freeSpace float32, emptyGridOffset float32, numTracks int, effectiveAlign AlignContent) {
 	var usedSize float32
-	numTracks := 0
 	for i := range tracks {
 		usedSize += tracks[i].baseSize
 		if i%2 == 1 && !tracks[i].isCollapsed {
 			numTracks++
 		}
 	}
-	freeSpace := gridContainerContentBoxSize - usedSize
+	freeSpace = gridContainerContentBoxSize - usedSize
 	origin := padding.start + border.start
 
 	const gap = 0
@@ -26,8 +25,8 @@ func alignTracks(
 	if axisIsReversed {
 		trackAlignment = trackAlignment.reversed()
 	}
+	effectiveAlign = trackAlignment
 
-	var emptyGridOffset float32
 	if numTracks == 0 {
 		emptyGridOffset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, true)
 	}
@@ -42,6 +41,7 @@ func alignTracks(
 		if isNonCollapsedTrack {
 			offset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, isFirst)
 		}
+		tr.alignOffset = offset
 		tr.offset = totalOffset + offset
 		totalOffset = totalOffset + offset + tr.baseSize
 		if isNonCollapsedTrack {
@@ -58,6 +58,7 @@ func alignTracks(
 			positionTrack(i, &tracks[i])
 		}
 	}
+	return freeSpace, emptyGridOffset, numTracks, effectiveAlign
 }
 
 type gridItemLayout struct {
@@ -179,10 +180,14 @@ func (t *Tree) alignAndPositionItem(
 	}
 	var result gridItemLayout
 	t.layoutGridItem(mode, it, optSize(containingBlockSize), &result)
+	box, margin := result.box, result.margin
 	if mode == runModePerformLayout {
 		it.physBorder = result.physBorder
+		it.physPadding = box.padding
+		it.physMarginOpt = margin
+		it.physHorizAlign = result.horizontal.resolveSelfRelative(itemDirection, direction, true)
+		it.physVertAlign = result.vertical.resolveSelfRelative(itemDirection, direction, false)
 	}
-	box, margin := result.box, result.margin
 	horizAlign := result.horizontal.resolveSelfRelative(itemDirection, direction, true)
 	vertAlign := result.vertical.resolveSelfRelative(itemDirection, direction, false)
 	finalSize := box.size

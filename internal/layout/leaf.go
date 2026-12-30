@@ -16,7 +16,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	// Both horizontal and vertical percentage padding/borders resolve against
 	// the container's inline size (width), as specified by CSS.
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
+	border, physBorder := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorder := rectAdd(padding, border)
 	pbSum := sumAxes(paddingBorder)
 	var boxSizingAdjustment Size[float32]
@@ -136,15 +136,22 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	}
 
 	firstBaseline := none
-	if inputs.runMode == runModePerformLayout && n.leaf != nil {
-		// A summary never proves overflow or final geometry valid. Only the
-		// scalar for this exact leaf question is reusable within the Compute.
-		if t.baselines != nil && !t.checkActive() {
-			if e := t.baselines.memo.find(id, &inputs); e != nil && sizeBitEq(e.size, size) {
-				return outputFromSizes(size, overflow, e.first)
-			}
+	if inputs.runMode == runModePerformLayout {
+		knownContent := Size[optF32]{
+			Width:  sizeOr(known, nodeSize).Width.maybeSub(some(horizontalAxisSum(contentBoxInset))).maybeMax(some(0)),
+			Height: sizeOr(known, nodeSize).Height.maybeSub(some(verticalAxisSum(contentBoxInset))).maybeMax(some(0)),
 		}
-		firstBaseline = leafFirstBaseline(n, size, contentBoxInset)
+		t.recordLeafPhysPlan(id, padding, physBorder, scrollbarGutter, style.Overflow, style.Direction.isRTL(), measuredSize, knownContent)
+		if n.leaf != nil {
+			// A summary never proves overflow or final geometry valid. Only the
+			// scalar for this exact leaf question is reusable within the Compute.
+			if t.baselines != nil && !t.checkActive() {
+				if e := t.baselines.memo.find(id, &inputs); e != nil && sizeBitEq(e.size, size) {
+					return outputFromSizes(size, overflow, e.first)
+				}
+			}
+			firstBaseline = leafFirstBaseline(n, size, contentBoxInset)
+		}
 	}
 	return outputFromSizes(size, overflow, firstBaseline)
 }

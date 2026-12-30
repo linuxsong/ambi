@@ -375,6 +375,18 @@ type Tree struct {
 	// physBorderUndo records modified physBorders entries for the current
 	// Compute so a panic rolls them back in O(dirty) without copying the table.
 	physBorderUndo []physBorderUndoEntry
+	// Canonical float64 physical edge plan and committed geometry side tables
+	// (FOLLOWUPS #136 scheme B*). Kept out-of-line so unsafe.Sizeof(node{})
+	// stays 1024 and scale == 0 performs zero allocations.
+	physGeoms           []physGeomEntry
+	physGeomUndo        []physGeomUndoEntry
+	physPlans           []physNodePlan
+	physContainers      []physContainerPlan
+	physEdgeScratch     []edgeRecord
+	physGridLinePool    [][]edgeID
+	physGridItemScratch []physGridItemPlan
+	physRoot            physRootSpec
+	lastRootOOF         physOOFPlan
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -453,6 +465,20 @@ func (t *Tree) Reset() {
 	t.physRects = t.physRects[:0]
 	t.physBorders = t.physBorders[:0]
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.physGeoms = t.physGeoms[:0]
+	t.physGeomUndo = t.physGeomUndo[:0]
+	for i := range t.physPlans {
+		t.physPlans[i].valid = false
+		t.physPlans[i].dirty = false
+		t.physPlans[i].subtreeDirty = false
+		t.physPlans[i].containerIdx = -1
+	}
+	t.physPlans = t.physPlans[:0]
+	t.physContainers = t.physContainers[:0]
+	t.physEdgeScratch = t.physEdgeScratch[:0]
+	t.physGridItemScratch = t.physGridItemScratch[:0]
+	t.physRoot = physRootSpec{}
+	t.lastRootOOF = physOOFPlan{}
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -614,6 +640,7 @@ func (t *Tree) setChildren(id NodeID, children []NodeID, reparent bool) {
 	for _, c := range children {
 		if t.topRoot(c) != newTop {
 			t.clearSubtreeCaches(c)
+			t.invalidatePhysSubtree(c)
 		}
 	}
 	for _, c := range n.children {
@@ -699,6 +726,15 @@ func (t *Tree) InvalidateAll() {
 		t.clearCache(NodeID(i))
 		t.nodes[i].pending = false
 	}
+	for i := range t.physGeoms {
+		t.physGeoms[i].valid = false
+		t.physGeoms[i].committed = false
+	}
+	for i := range t.physPlans {
+		t.physPlans[i].valid = false
+		t.physPlans[i].dirty = true
+		t.physPlans[i].subtreeDirty = false
+	}
 	t.pending = t.pending[:0]
 	t.roots = t.roots[:0]
 }
@@ -729,6 +765,14 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	if int(id) < len(t.physBorders) {
 		t.physBorders[id] = Rect[int32]{}
+	}
+	if int(id) < len(t.physGeoms) {
+		t.physGeoms[id] = physGeomEntry{}
+	}
+	if int(id) < len(t.physPlans) {
+		t.physPlans[id].valid = false
+		t.physPlans[id].dirty = false
+		t.physPlans[id].subtreeDirty = false
 	}
 	t.free = append(t.free, id)
 	t.live--
@@ -967,10 +1011,23 @@ func (t *Tree) hasPendingUnderRoot(root NodeID) bool {
 
 func (t *Tree) invalidateSubtree(root NodeID) {
 	t.clearSubtreeCaches(root)
+	if len(t.physPlans) > 0 {
+		t.invalidatePhysPlanSubtree(root)
+	}
 	if t.baselines != nil && len(t.baselines.deps.entries) != 0 {
 		t.dropBaselineEdge(root, false)
 	}
 	t.compactPending()
+}
+
+func (t *Tree) invalidatePhysPlanSubtree(id NodeID) {
+	if int(id) < len(t.physPlans) {
+		t.physPlans[id].valid = false
+		t.physPlans[id].dirty = true
+	}
+	for _, c := range t.nodes[id].children {
+		t.invalidatePhysPlanSubtree(c)
+	}
 }
 
 func (t *Tree) clearSubtreeCaches(id NodeID) {
@@ -1005,6 +1062,10 @@ func (t *Tree) markSubtreeLayoutChanged(id NodeID) {
 
 func (t *Tree) markSubtreeUnrounded(id NodeID, all bool) {
 	n := &t.nodes[id]
+	if len(t.physGeoms) > 0 && int(id) < len(t.physGeoms) {
+		t.physGeoms[id].valid = false
+		t.physGeoms[id].committed = false
+	}
 	if !all && n.roundScale == 0 && !n.layoutChanged && !n.subtreeChanged {
 		return
 	}
@@ -1105,9 +1166,12 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 
 	t.activeRoundingScale = opts.RoundingScale
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.physGeomUndo = t.physGeomUndo[:0]
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+		t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
+		t.ensurePhysPlansLen(len(t.nodes))
 	}
 
 	completed := false
@@ -1115,8 +1179,10 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		wasRoundAll := t.roundAll
 		t.roundAll = false
 		t.activeRoundingScale = 0
+		t.physEdgeScratch = t.physEdgeScratch[:0]
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
+			t.physGeomUndo = t.physGeomUndo[:0]
 			return
 		}
 		for _, u := range slices.Backward(t.physBorderUndo) {
@@ -1124,7 +1190,14 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 				t.physBorders[u.id] = u.prev
 			}
 		}
+		for i := len(t.physGeomUndo) - 1; i >= 0; i-- {
+			u := &t.physGeomUndo[i]
+			if int(u.id) < len(t.physGeoms) {
+				t.physGeoms[u.id] = u.prev
+			}
+		}
 		t.physBorderUndo = t.physBorderUndo[:0]
+		t.physGeomUndo = t.physGeomUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1169,11 +1242,19 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.computeRootLayout(root, available)
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
+		t.commitPhysicalGeometry(root, opts.RoundingScale, opts.RoundingOrigin)
 		for _, u := range t.physBorderUndo {
 			if t.valid(u.id) && int(u.id) < len(t.physBorders) && t.physBorders[u.id] != u.prev {
 				t.markChanged(u.id)
 			}
 		}
+		for i := range t.physGeomUndo {
+			u := &t.physGeomUndo[i]
+			if t.valid(u.id) && int(u.id) < len(t.physGeoms) && !physGeomEntryEq(t.physGeoms[u.id], u.prev) {
+				t.markChanged(u.id)
+			}
+		}
+		t.verifyPhysicalGeometry(root, available, opts)
 	} else {
 		t.markSubtreeUnrounded(root, all)
 	}
@@ -1188,15 +1269,17 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 // Generation reports how many Computes have completed.
 func (t *Tree) Generation() uint64 { return t.generation }
 
-// ChangedSince reports whether the Layout, PhysicalRect, or PhysicalBorder of
-// id or of a node in its subtree, or the subtree's structure, may differ from
-// right after the Compute that completed generation gen. It may report a
-// change that did not happen, never the reverse. Unknown nodes report true.
+// ChangedSince reports whether the Layout, PhysicalRect, PhysicalBorder, or
+// PhysicalGeometry of id or of a node in its subtree, or the subtree's
+// structure, may differ from right after the Compute that completed generation
+// gen. It may report a change that did not happen, never the reverse. Unknown
+// nodes report true.
 //
-// Rounding compares each layout, PhysicalRect, and PhysicalBorder it
-// recomputes with the previous one, so the report is exact for rounded
-// Computes. Unrounded layouts are not tracked: any node whose latest layout is
-// unrounded reports true until a rounded Compute completes for it.
+// Rounding compares each layout, PhysicalRect, PhysicalBorder, and
+// PhysicalGeometry it recomputes with the previous one, so the report is exact
+// for rounded Computes. Unrounded layouts are not tracked: any node whose
+// latest layout is unrounded reports true until a rounded Compute completes
+// for it.
 func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
 	if !t.valid(id) || gen > t.generation {
 		return true

@@ -16,12 +16,15 @@ func (*Tree) checkGeometryWrite()       {}
 func (*Tree) disableBaselineMemo() bool { return false }
 
 func (*Tree) checkActive() bool        { return false }
+func (*Tree) allowCheckPhysPlan() bool { return false }
 func (*Tree) forceEagerAutoMin() bool  { return false }
 func (*Tree) forceRawParentSize() bool { return false }
 
 func (*Tree) verifyCacheHit(NodeID, *layoutInput, layoutOutput) {}
 
 func (*Tree) verifyParentSizeNorm(NodeID, *layoutInput, Size[optF32], layoutOutput) {}
+
+func (*Tree) verifyPhysicalGeometry(NodeID, Size[AvailableSpace], Options) {}
 
 func (*Tree) verifyLeafMeasurePurity(*node, Size[float32], Size[AvailableSpace], Size[float32]) {}
 

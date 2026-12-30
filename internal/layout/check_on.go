@@ -23,6 +23,7 @@ type treeCheck struct {
 	queryDepth         int
 	noBaselineMemo     bool
 	active             bool
+	recordPhysPlan     bool
 	purityActive       bool
 	forceEagerAutoMin  bool
 	forceRawParentSize bool
@@ -32,6 +33,7 @@ type treeCheck struct {
 }
 
 func (t *Tree) checkActive() bool        { return t.check.active }
+func (t *Tree) allowCheckPhysPlan() bool { return t.check.recordPhysPlan }
 func (t *Tree) forceEagerAutoMin() bool  { return t.check.forceEagerAutoMin }
 func (t *Tree) forceRawParentSize() bool { return t.check.forceRawParentSize }
 
@@ -76,6 +78,7 @@ func (t *Tree) prepareCheckScratch() *Tree {
 		t.check.scratch = s
 	}
 	s.check.active = true
+	s.check.recordPhysPlan = false
 	s.check.forceEagerAutoMin = true
 	s.check.forceRawParentSize = false
 	s.nodes = s.nodes[:0]
@@ -89,6 +92,18 @@ func (t *Tree) prepareCheckScratch() *Tree {
 	s.activeRoundingScale = t.activeRoundingScale
 	s.physRects = s.physRects[:0]
 	s.physBorders = s.physBorders[:0]
+	s.physGeoms = s.physGeoms[:0]
+	s.physGeomUndo = s.physGeomUndo[:0]
+	for i := range s.physPlans {
+		s.physPlans[i].valid = false
+		s.physPlans[i].dirty = false
+		s.physPlans[i].subtreeDirty = false
+		s.physPlans[i].containerIdx = -1
+	}
+	s.physPlans = s.physPlans[:0]
+	s.physContainers = s.physContainers[:0]
+	s.physEdgeScratch = s.physEdgeScratch[:0]
+	s.physRoot = physRootSpec{}
 	s.err = nil
 	t.check.pairs = t.check.pairs[:0]
 	t.check.childScratch = t.check.childScratch[:0]
@@ -514,5 +529,45 @@ func (t *Tree) verifyFlexResolveClampCheck(child *flexItem, target float32, maxM
 			"layoutcheck: flex L2 resolve clamp mismatch on node %d: lazy=%v (0x%08x), eager=%v (0x%08x)",
 			child.node, got, math.Float32bits(got), want, math.Float32bits(want),
 		))
+	}
+}
+
+// verifyPhysicalGeometry compares every node's committed PhysicalGeometry
+// against a fresh cold Compute of the same root subtree under identical options.
+func (t *Tree) verifyPhysicalGeometry(root NodeID, available Size[AvailableSpace], opts Options) {
+	if t.check.active || opts.RoundingScale <= 0 {
+		return
+	}
+	var s *Tree
+	func() {
+		t.check.active = true
+		defer func() { t.check.active = false }()
+		s = t.prepareCheckScratch()
+		s.check.recordPhysPlan = true
+		s.physRects = ensureSliceLen(s.physRects, len(t.nodes))
+		s.physBorders = ensureSliceLen(s.physBorders, len(t.nodes))
+		s.physGeoms = ensureSliceLen(s.physGeoms, len(t.nodes))
+		s.ensurePhysPlansLen(len(t.nodes))
+		copyRoot := t.cloneSubtreeForCheck(s, root)
+		s.computeRootLayout(copyRoot, available)
+		s.roundLayout(copyRoot, opts.RoundingScale, opts.RoundingOrigin)
+		s.commitPhysicalGeometry(copyRoot, opts.RoundingScale, opts.RoundingOrigin)
+		s.activeRoundingScale = 0
+	}()
+	for _, p := range t.check.pairs {
+		var origE, copyE physGeomEntry
+		if int(p.orig) < len(t.physGeoms) {
+			origE = t.physGeoms[p.orig]
+		}
+		if int(p.copy) < len(s.physGeoms) {
+			copyE = s.physGeoms[p.copy]
+		}
+		if origE.valid != copyE.valid || (origE.valid && !physGeomPayloadEq(origE.geom, copyE.geom)) {
+			panic(fmt.Sprintf(
+				"layoutcheck: PhysicalGeometry mismatch on node %d (under %d, scale=%v origin=%+v):\n  incremental: valid=%v %+v\n  fresh:       valid=%v %+v",
+				p.orig, root, opts.RoundingScale, opts.RoundingOrigin,
+				origE.valid, origE.geom, copyE.valid, copyE.geom,
+			))
+		}
 	}
 }

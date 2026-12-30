@@ -870,7 +870,14 @@ func (t *Tree) expandFlexibleTracks(
 		innerNodeSize:        innerNodeSize,
 	}
 
+	for i := range axisTracks {
+		tr := &axisTracks[i]
+		tr.preFlexBaseSize = tr.baseSize
+		tr.isFree = false
+	}
+
 	var flexFraction float32
+	canCloseFree := false
 	switch availForExpansion.Kind {
 	case AvailableDefinite:
 		var usedSpace float32
@@ -881,6 +888,7 @@ func (t *Tree) expandFlexibleTracks(
 			flexFraction = 0
 		} else {
 			flexFraction = findSizeOfFr(axisTracks, availForExpansion.Value)
+			canCloseFree = flexFraction > 0
 		}
 	case AvailableMinContent:
 		flexFraction = 0
@@ -933,15 +941,21 @@ func (t *Tree) expandFlexibleTracks(
 		maxSz := axisMaxSize.unwrapOr(posInf32)
 		if hypotheticalSize < minSz {
 			flexFraction = findSizeOfFr(axisTracks, minSz)
+			canCloseFree = flexFraction > 0
 		} else if hypotheticalSize > maxSz {
 			flexFraction = findSizeOfFr(axisTracks, maxSz)
+			canCloseFree = flexFraction > 0
 		}
 	}
 
 	for i := range axisTracks {
 		tr := &axisTracks[i]
 		if tr.maxTrackSizingFunction.isFr() {
-			tr.baseSize = f32Max(tr.baseSize, tr.maxTrackSizingFunction.Value*flexFraction)
+			scaled := tr.maxTrackSizingFunction.Value * flexFraction
+			if canCloseFree && scaled >= tr.baseSize {
+				tr.isFree = true
+			}
+			tr.baseSize = f32Max(tr.baseSize, scaled)
 		}
 	}
 }

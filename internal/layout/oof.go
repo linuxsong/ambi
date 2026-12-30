@@ -373,18 +373,26 @@ func (t *Tree) computeOOFLayout(id NodeID, out *layoutOutput) {
 	}
 	style := &t.nodes[id].style
 	area := out.oofPositioningArea
-	overflowRect := t.performOOFLayout(candidates, area.size, area.offset, style.Direction, style.Overflow, gridInfo)
+	overflowRect := t.performOOFLayout(id, candidates, area.size, area.offset, style.Direction, style.Overflow, gridInfo)
 	t.putCandidates(candidates)
 	out.scrollableOverflowRect = rectUnion(out.scrollableOverflowRect, overflowRect)
 }
 
 // performOOFLayout lays out the given out-of-flow candidates against an
 // inset-resolution area and returns their scrollable overflow contribution.
-func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float32] {
+func (t *Tree) performOOFLayout(container NodeID, candidates []oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float32] {
 	var overflowRect Rect[float32]
 	isScrollContainer := containerOverflow.X.isScrollContainer() || containerOverflow.Y.isScrollContainer()
 	for _, candidate := range candidates {
-		l := t.layoutOOFBox(candidate, areaSize, areaOffset, direction, containerOverflow, gridInfo)
+		var oofPlan physOOFPlan
+		var planPtr *physOOFPlan
+		if t.shouldRecordPhysPlan() {
+			planPtr = &oofPlan
+		}
+		l := t.layoutOOFBox(candidate, areaSize, areaOffset, direction, containerOverflow, gridInfo, planPtr)
+		if planPtr != nil {
+			t.recordOOFPhysPlan(container, oofPlan)
+		}
 
 		// Location is measured from the scroll origin (the inline-start
 		// edge: right side in RTL).
@@ -405,7 +413,7 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float32
 // areaSize/areaOffset describe the inset-resolution area of the containing
 // block (border box minus borders and scrollbar gutters), relative to the
 // containing block's border box.
-func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout {
+func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo, outPlan *physOOFPlan) nodeLayout {
 	childStyle := &t.nodes[candidate.node].style
 	if gridInfo != nil {
 		areaRect := Rect[float32]{
@@ -575,5 +583,37 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		physBorder = Rect[int32]{}
 	}
 	t.setPhysBorder(candidate.node, physBorder)
+	if t.shouldRecordPhysPlan() {
+		wSpec := resolvePhysSizeSpec(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, horizontalAxisSum(padding), areaOpt.Width, childStyle.MinSize.Width.Kind != DimAuto || childStyle.MaxSize.Width.Kind != DimAuto || !rootSizeMatchesStyle(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, paddingBorderSum.Width, areaOpt.Width))
+		hSpec := resolvePhysSizeSpec(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, verticalAxisSum(padding), areaOpt.Height, childStyle.MinSize.Height.Kind != DimAuto || childStyle.MaxSize.Height.Kind != DimAuto || !rootSizeMatchesStyle(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, paddingBorderSum.Height, areaOpt.Height))
+		stretchXOK := stretchWidth && f32BitEq(finalSize.Width, stretchFitSize.Width)
+		stretchYOK := stretchHeight && f32BitEq(finalSize.Height, stretchFitSize.Height)
+		p := physOOFPlan{
+			node:           candidate.node,
+			isGrid:         gridInfo != nil,
+			gridRow:        childStyle.GridRow,
+			gridColumn:     childStyle.GridColumn,
+			inset:          Rect[optF32]{Left: left, Right: right, Top: top, Bottom: bottom},
+			margin:         margin,
+			size:           finalSize,
+			widthSpec:      wSpec,
+			heightSpec:     hSpec,
+			stretchX:       stretchXOK,
+			stretchY:       stretchYOK,
+			staticPosition: sp,
+			justifySelf:    justifySelf,
+			alignSelf:      alignSelf,
+			isScrollX:      containerOverflow.X.isScrollContainer(),
+			isScrollY:      containerOverflow.Y.isScrollContainer(),
+			isRTL:          direction.isRTL(),
+			overflow:       overflow,
+			reverseInline:  itemDirection != direction,
+		}
+		if outPlan != nil {
+			*outPlan = p
+		} else {
+			t.lastRootOOF = p
+		}
+	}
 	return l
 }

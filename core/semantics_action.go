@@ -204,7 +204,7 @@ func semanticNodeSupportsAction(t *treeStore, n *RenderNode, op semActionMask) b
 	if role == RoleNone {
 		role = RoleGroup
 	}
-	return computeNodeSemanticActions(t, n, role)&op != 0
+	return semVisibleActionMask(computeNodeSemanticActions(t, n, role))&op != 0
 }
 
 func (w *Window) invokeSemanticActivate(t *treeStore, target *RenderNode) {

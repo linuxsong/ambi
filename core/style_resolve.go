@@ -302,7 +302,9 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	} else if n.flags != prevFlags {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
-	_ = effMask
+	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+		p.tree.markDirty(n, dirtyPaint|dirtySummary)
+	}
 	return ctx, childInh
 }
 

@@ -279,6 +279,13 @@ type ClipboardData struct {
 	Custom     map[string][]byte
 	// Sensitive is written: it asks clipboard history, cloud sync and
 	// clipboard managers to skip the content.
+	//
+	// Honest platform tiering (D2927, D4471, D4473 #RICH-2):
+	//   - Native desktop/mobile and Headless backends forward Sensitive to the OS/mem store.
+	//   - Web treats Sensitive as a best-effort hint (W3C Async Clipboard API has no standard
+	//     concealed-data flag) while preserving Sensitive: true in Go local clipboard state.
+	//   - Plain-text fallback platforms that do not implement platform.Clipboard reject
+	//     Sensitive payloads with ErrUnsupported without invoking WriteClipboard.
 	Sensitive bool
 }
 

@@ -5374,6 +5374,32 @@ esac
 		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadAKEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ACCESSKIT must be 0 or 1") {
 			st.Fatalf("vm-test invalid AMBI_VM_ACCESSKIT rc=%d, want 1\n%s", rc, out)
 		}
+		emptyAKRunCmdOut := filepath.Join(st.TempDir(), "run-empty-ak.cmd")
+		vmEmptyAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=",
+			"MOCK_RUN_CMD_OUT=" + emptyAKRunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test empty AMBI_VM_ACCESSKIT rc=%d, want 0\n%s", rc, out)
+		}
+		emptyAKRunCmd, err := os.ReadFile(emptyAKRunCmdOut)
+		if err != nil {
+			st.Fatalf("read empty-ak run.cmd: %v", err)
+		}
+		emptyAKText := string(emptyAKRunCmd)
+		if !strings.Contains(emptyAKText, "echo AMBI_VM_ACCESSKIT=1\r\n") || !strings.Contains(emptyAKText, "missing accesskit.dll") {
+			st.Fatalf("empty AMBI_VM_ACCESSKIT did not behave as default=1:\n%s", emptyAKText)
+		}
+		for _, forbidden := range []string{
+			"set AMBI_ACCESSKIT=1\r\n",
+			"set AMBI_WIN32_UIA=1\r\n",
+			"set AMBI_WIN32_UIA=\r\n",
+			"-test.skip=",
+		} {
+			if strings.Contains(emptyAKText, forbidden) {
+				st.Fatalf("empty AMBI_VM_ACCESSKIT run.cmd unexpectedly contains %q:\n%s", forbidden, emptyAKText)
+			}
+		}
 		noAKJobDir := filepath.Join(st.TempDir(), "no-ak-job")
 		noAKRunCmdOut := filepath.Join(st.TempDir(), "run-no-ak.cmd")
 		vmNoAKEnv := append([]string{
@@ -5419,6 +5445,72 @@ esac
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmNoAKEnv); rc != 1 || !strings.Contains(out, "does not support e2e") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e rc=%d, want 1\n%s", rc, out)
 		}
+		win32Repo := filepath.Join(st.TempDir(), "win32-repo")
+		if out, err := exec.Command("git", "clone", "-q", mainRepo, win32Repo).CombinedOutput(); err != nil {
+			st.Fatalf("git clone mainRepo for win32: %v\n%s", err, out)
+		}
+		win32Dir := filepath.Join(win32Repo, "internal", "platform", "win32")
+		if err := os.MkdirAll(win32Dir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(win32Dir, "stub_test.go"), []byte("package win32\nimport \"testing\"\nfunc TestWin32Stub(t *testing.T) {}\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "wgpu", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "webview2", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "accesskit", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		for rel, content := range map[string]string{
+			"third_party/wgpu/windows-amd64/wgpu_native.dll":        "wgpu",
+			"third_party/webview2/windows-amd64/WebView2Loader.dll": "wv2",
+			"third_party/accesskit/windows-amd64/accesskit.dll":     "ak",
+			"third_party/accesskit/windows-amd64/VERSION":           "0.23.2\n",
+		} {
+			if err := os.WriteFile(filepath.Join(win32Repo, rel), []byte(content), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		const wantAutoSkip = `"-test.skip=^(TestWin32AccessKitUIA3Subprocess|TestWin32UIAStage4AABDiff)$|^TestAccessibilityFlushTriStateAndQueryReschedule/real-accesskit-dll$"`
+		w32NoAKOut := filepath.Join(st.TempDir(), "run-w32-no-ak.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			"MOCK_RUN_CMD_OUT=" + w32NoAKOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=0 rc=%d, want 0\n%s", rc, out)
+		}
+		w32NoAKData, err := os.ReadFile(w32NoAKOut)
+		if err != nil || !strings.Contains(string(w32NoAKData), wantAutoSkip) {
+			st.Fatalf("win32 AMBI_VM_ACCESSKIT=0 run.cmd missing auto -test.skip %s: err=%v\n%s", wantAutoSkip, err, w32NoAKData)
+		}
+		w32CustomSkipOut := filepath.Join(st.TempDir(), "run-w32-custom-skip.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			`AMBI_VM_TEST_ARGS=-test.skip "^TestCustom"`,
+			"MOCK_RUN_CMD_OUT=" + w32CustomSkipOut,
+			"MOCK_VM_RESULT=### pkg\n=== RUN   TestWin32Stub\n--- PASS: TestWin32Stub (0.00s)\nPASS\n",
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=0 custom skip rc=%d, want 0\n%s", rc, out)
+		}
+		w32CustomSkipData, err := os.ReadFile(w32CustomSkipOut)
+		if err != nil || strings.Contains(string(w32CustomSkipData), wantAutoSkip) || !strings.Contains(string(w32CustomSkipData), `-test.skip "^TestCustom"`) {
+			st.Fatalf("win32 custom -test.skip unexpectedly overridden: err=%v\n%s", err, w32CustomSkipData)
+		}
+		w32AKOut := filepath.Join(st.TempDir(), "run-w32-ak.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_RUN_CMD_OUT=" + w32AKOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=1 rc=%d, want 0\n%s", rc, out)
+		}
+		w32AKData, err := os.ReadFile(w32AKOut)
+		if err != nil || strings.Contains(string(w32AKData), "-test.skip=") {
+			st.Fatalf("win32 AMBI_VM_ACCESSKIT=1 run.cmd unexpectedly injected -test.skip: err=%v\n%s", err, w32AKData)
+		}
 		akRunCmdOut := filepath.Join(st.TempDir(), "run-ak.cmd")
 		vmAKEnv := append([]string{
 			"AMBI_VM_ACCESSKIT=1",
@@ -5436,6 +5528,7 @@ esac
 			"echo AMBI_VM_ACCESSKIT=1\r\n",
 			"set AMBI_VM_ACCESSKIT=1\r\n",
 			"set AMBI_ACCESSKIT=1\r\n",
+			"set AMBI_WIN32_UIA=\r\n",
 			"missing accesskit.dll",
 		} {
 			if !strings.Contains(akText, want) {

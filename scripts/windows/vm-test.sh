@@ -127,7 +127,7 @@ machine=${AMBI_VM_MACHINE:-virt,gic-version=3}
 run_timeout=${AMBI_VM_TIMEOUT:-1800}
 vm_arch=${AMBI_VM_ARCH:-amd64}
 vm_accesskit_explicit=0
-if [[ -n ${AMBI_VM_ACCESSKIT+x} ]]; then
+if [[ -n ${AMBI_VM_ACCESSKIT:-} ]]; then
 	vm_accesskit_explicit=1
 fi
 vm_accesskit=${AMBI_VM_ACCESSKIT:-1}
@@ -589,7 +589,7 @@ build_job() {
 	if [[ $vm_accesskit == 0 ]]; then
 		printf 'set AMBI_VM_ACCESSKIT=0\r\nset AMBI_ACCESSKIT=\r\nset AMBI_ACCESSKIT_LIB=\r\nset AMBI_WIN32_UIA=1\r\n' >>"$job/run.cmd"
 	elif [[ $vm_accesskit_explicit == 1 ]]; then
-		printf 'set AMBI_VM_ACCESSKIT=1\r\nset AMBI_ACCESSKIT=1\r\n' >>"$job/run.cmd"
+		printf 'set AMBI_VM_ACCESSKIT=1\r\nset AMBI_ACCESSKIT=1\r\nset AMBI_WIN32_UIA=\r\n' >>"$job/run.cmd"
 	fi
 	# Keep the probe credentials in sync with vm-setup.cmd. Leave them
 	# unset on older images that lack the standard local account.
@@ -751,8 +751,13 @@ build_job() {
 		mv "$built_bin" "$job/bin/$exe"
 		# errorlevel 1 is false for the negative NTSTATUS codes of a crash.
 		# The start time matches the package to the times in foreground.log.
+		local test_args=${AMBI_VM_TEST_ARGS:-}
+		if [[ $vm_accesskit == 0 && $rel == internal/platform/win32 && $test_args != *-test.skip* && $test_args != *-skip* ]]; then
+			local no_ak_skip='"-test.skip=^(TestWin32AccessKitUIA3Subprocess|TestWin32UIAStage4AABDiff)$|^TestAccessibilityFlushTriStateAndQueryReschedule/real-accesskit-dll$"'
+			test_args="${test_args:+$test_args }$no_ak_skip"
+		fi
 		printf 'echo.\r\necho ### %s\r\necho started at %%time%%\r\ncd /d "%%work%%\\src\\%s"\r\n"%%work%%\\bin\\%s" -test.v -test.timeout=20m %s\r\nif %%errorlevel%% neq 0 set rc=1\r\n' \
-			"$path" "${rel//\//\\}" "$exe" "${AMBI_VM_TEST_ARGS:-}" >>"$job/run.cmd"
+			"$path" "${rel//\//\\}" "$exe" "$test_args" >>"$job/run.cmd"
 	done <"$batch_map"
 	# Stop the watcher and give it a moment to write its last line.
 	printf 'echo.>"%%~dp0foreground.stop"\r\nping -n 2 127.0.0.1 >nul\r\nexit /b %%rc%%\r\n' >>"$job/run.cmd"

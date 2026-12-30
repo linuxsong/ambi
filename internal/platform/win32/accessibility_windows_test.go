@@ -540,7 +540,7 @@ func TestAccessibilityFlushTriStateAndQueryReschedule(t *testing.T) {
 		}
 	})
 
-	if loadWindowAccessKit() == nil && os.Getenv("AMBI_GUI_TESTS") != "1" {
+	if os.Getenv("AMBI_GUI_TESTS") != "1" && loadWindowAccessKit() == nil {
 		return
 	}
 
@@ -594,6 +594,10 @@ func TestAccessibilityFlushTriStateAndQueryReschedule(t *testing.T) {
 			if w.ax == nil {
 				p.shutdown()
 				t.Fatal("loadWindowAccessKit failed; real accesskit.dll is required under AMBI_GUI_TESTS=1")
+			}
+			if _, isUIA := w.ax.adapter.(*uiaBridge); isUIA {
+				p.shutdown()
+				t.Fatal("real-accesskit-dll unexpectedly initialized native *uiaBridge")
 			}
 			return w, hwnd
 		}

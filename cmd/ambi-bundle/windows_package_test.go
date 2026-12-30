@@ -1111,6 +1111,11 @@ func TestAccessKitBundlePolicyDecoupledFromOptional(t *testing.T) {
 		t.Cleanup(func() { accessKitBundlePolicyForTarget = orig })
 
 		s := windowsBuildFixture(t)
+		if err := os.WriteFile("THIRD_PARTY_NOTICES.md", []byte(
+			"# Third-party notices\n\n## Taffy\n\ntaffy fixture\n\n## AccessKit\n\naccesskit overview fixture\n\n## Test-only material\n\nTest-only data fixture\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
 		akPkgDir := filepath.Join("internal", "platform", "accesskit")
 		if err := os.MkdirAll(akPkgDir, 0o755); err != nil {
 			t.Fatal(err)
@@ -1196,8 +1201,13 @@ func TestAccessKitBundlePolicyDecoupledFromOptional(t *testing.T) {
 						t.Errorf("zip unexpectedly contains %s", forbidden)
 					}
 				}
-				if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("AccessKit — LICENSE-MIT")) {
-					t.Errorf("notices unexpectedly include AccessKit license")
+				if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("## Taffy")) {
+					t.Errorf("notices missing unrelated ## Taffy section")
+				}
+				for _, forbidden := range []string{"## AccessKit", "AccessKit — LICENSE-MIT"} {
+					if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte(forbidden)) {
+						t.Errorf("notices unexpectedly include %q", forbidden)
+					}
 				}
 				if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "" {
 					t.Fatalf("PE disabledByBundle = (%q, %v), want (\"\", nil)", got, err)
@@ -1226,8 +1236,10 @@ func TestAccessKitBundlePolicyDecoupledFromOptional(t *testing.T) {
 					t.Errorf("zip missing %s", required)
 				}
 			}
-			if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("AccessKit — LICENSE-MIT")) {
-				t.Errorf("notices missing AccessKit license")
+			for _, required := range []string{"## AccessKit", "AccessKit — LICENSE-MIT"} {
+				if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte(required)) {
+					t.Errorf("notices missing %q", required)
+				}
 			}
 			if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "" {
 				t.Fatalf("explicit PE disabledByBundle = (%q, %v), want (\"\", nil)", got, err)
@@ -1252,6 +1264,11 @@ func TestAccessKitBundlePolicyDecoupledFromOptional(t *testing.T) {
 			for _, forbidden := range []string{"demo/accesskit.dll", "demo/accesskit.dll.VERSION"} {
 				if _, ok := files[forbidden]; ok {
 					t.Errorf("zip unexpectedly contains %s", forbidden)
+				}
+			}
+			for _, forbidden := range []string{"## AccessKit", "AccessKit — LICENSE-MIT"} {
+				if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte(forbidden)) {
+					t.Errorf("notices unexpectedly include %q", forbidden)
 				}
 			}
 			if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "1" {

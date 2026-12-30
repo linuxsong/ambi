@@ -1697,49 +1697,6 @@ type verifyReadContext struct {
 	noAnimClock       bool
 	checks            map[depNode]any
 	propsOverrides    map[any]any
-	guardApp          *App
-	activeAppTok      activeUIAppToken
-	prevVRC           *verifyReadContext
-	pushedVerify      bool
-}
-
-func (v *verifyReadContext) attachUnboundGuard(target *App) {
-	if v == nil || target == nil || v.guardApp != nil {
-		return
-	}
-	v.guardApp = target
-	v.activeAppTok = pushActiveUIApp(target)
-	target.computedDepth++
-	if target.verifyCtx == nil {
-		v.prevVRC = target.verifyCtx
-		target.verifyCtx = v
-		v.pushedVerify = true
-	}
-}
-
-func (v *verifyReadContext) releaseUnboundGuard() {
-	if v == nil {
-		return
-	}
-	if v.activeAppTok.pushed {
-		tok := v.activeAppTok
-		v.activeAppTok = activeUIAppToken{}
-		popActiveUIApp(tok)
-	}
-	target := v.guardApp
-	if target == nil {
-		return
-	}
-	v.guardApp = nil
-	if v.pushedVerify {
-		target.verifyCtx = v.prevVRC
-		v.prevVRC = nil
-		v.pushedVerify = false
-	}
-	if target.computedDepth > 0 {
-		target.computedDepth--
-	}
-	target.flushPendingImageUpdatesIfWritable()
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}

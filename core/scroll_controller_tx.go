@@ -11,12 +11,8 @@ func (st *phase1State) checkScrollControllerAvailable(c *ScrollController, id No
 	if c == nil {
 		return
 	}
-	if prevID, dup := st.seenScrollControllers[c]; dup {
-		if prevID != id {
-			panic(errDuplicateScrollController)
-		}
-	} else if st.vsIncAudit != nil {
-		st.vsIncAudit.checkPreFrameScrollController(c, id)
+	if prevID, dup := st.seenScrollControllers[c]; dup && prevID != id {
+		panic(errDuplicateScrollController)
 	}
 	if st.tree.scrollControllerOwnerConflict(c) {
 		panic(errDuplicateScrollController)
@@ -30,10 +26,6 @@ func (st *phase1State) recordSeenScrollController(c *ScrollController, id NodeID
 	if st.seenScrollControllers == nil {
 		st.seenScrollControllers = make(map[*ScrollController]NodeID)
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordScrollCtrlBeforeWrite(st.seenScrollControllers, c)
-		st.gkUndo.undoSetOvPendingScrollCtrl(c, id)
-	}
 	st.seenScrollControllers[c] = id
 }
 
@@ -43,10 +35,6 @@ func (st *phase1State) removeSeenScrollControllerIfMatch(c *ScrollController, id
 	}
 	if st.seenScrollControllers[c] != id {
 		return
-	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordScrollCtrlBeforeWrite(st.seenScrollControllers, c)
-		st.gkUndo.undoDeleteOvPendingScrollCtrlIfMatch(c, id)
 	}
 	delete(st.seenScrollControllers, c)
 }

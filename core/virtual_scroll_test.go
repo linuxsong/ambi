@@ -797,15 +797,10 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 	t.Run("pending_next_level_survives_gate_b_retry", func(t *testing.T) {
 		nestedState := NewState(0)
 		c1Base := NewState(0)
-		c1ROSeen := 0
 		c1WritableHit := false
 		c1Comp := NewComputed(func(rc ReadContext) int {
 			v := c1Base.Get(rc)
 			if v > 0 {
-				if IsVerifyReadOnly(rc) && !c1WritableHit {
-					c1ROSeen++
-					return 0 // Pass Phase A read-only check so Gate B runs and triggers retry
-				}
 				c1WritableHit = true
 			}
 			return v
@@ -862,8 +857,8 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 				c1Base.Set(1)
 			})
 		})
-		if c1ROSeen == 0 || !c1WritableHit {
-			t.Fatalf("expected Gate B retry path hit (c1ROSeen=%d, c1WritableHit=%v)", c1ROSeen, c1WritableHit)
+		if !c1WritableHit {
+			t.Fatal("expected check-only Computed rebuild on C1")
 		}
 		if nestedBuilds != beforeNested+1 {
 			t.Fatalf("nested N0 did not expand alongside C1 update: %d -> %d", beforeNested, nestedBuilds)
@@ -1396,18 +1391,13 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 			}
 		}
 
-		// Gate B check-only panic triggers whole-level rollback and ErrorBoundary recovery.
+		// Check-only Computed panic triggers container teardown and ErrorBoundary recovery.
 		gateBase := NewState(0)
 		panicInComp := false
-		gateROSeen := 0
 		gateTripped := false
 		gateComp := NewComputed(func(rc ReadContext) int {
 			v := gateBase.Get(rc)
 			if panicInComp && v > 0 {
-				if IsVerifyReadOnly(rc) && !gateTripped {
-					gateROSeen++
-					return 0 // Pass Phase A read-only check so panic happens inside writable Gate B
-				}
 				gateTripped = true
 				panic("gate B computed boom")
 			}
@@ -1439,8 +1429,8 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 		defer hcGate.Close()
 		panicInComp = true
 		hcGate.Run(func(any) { gateBase.Set(1) })
-		if gateROSeen == 0 || !gateTripped {
-			t.Fatalf("expected genuine Gate B panic (gateROSeen=%d, gateTripped=%v)", gateROSeen, gateTripped)
+		if !gateTripped {
+			t.Fatal("expected check-only Computed panic")
 		}
 		if len(gateErrs) != 1 || !strings.Contains(gateErrs[0].Error(), "gate B computed boom") {
 			t.Fatalf("expected single Gate B computed panic caught by ErrorBoundary, got %v", gateErrs)
@@ -2089,12 +2079,8 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 			t.Fatalf("targetIndices cap = %d, want <= %d after shrink",
 				cap(sc.targetIndices), postLayoutScratchRetainCap)
 		}
-		if cap(sc.handleUndo.frameGKs) > postLayoutScratchRetainCap {
-			t.Fatalf("handleUndo.frameGKs cap = %d, want <= %d after shrink",
-				cap(sc.handleUndo.frameGKs), postLayoutScratchRetainCap)
-		}
-		if len(sc.forcedAuditHosts) != 0 || len(sc.forcedAuditAncestors) != 0 || len(sc.domainGlobalKeyOwners) != 0 {
-			t.Fatalf("expected round audit maps cleared after frame")
+		if len(sc.auditGKs) != 0 || len(sc.auditRefs) != 0 || len(sc.auditOverflowStates) != 0 || len(sc.auditTextStates) != 0 || len(sc.auditScrollCtrls) != 0 {
+			t.Fatalf("expected final audit scratch maps cleared after frame")
 		}
 	})
 }

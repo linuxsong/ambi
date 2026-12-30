@@ -39,25 +39,23 @@ func (m *virtualProjectedMetrics) releaseOwnedExtents() {
 }
 
 type virtualRowPlanItem struct {
-	index                  int
-	rowKind                uint8
-	rowKey                 string
-	action                 virtualRowBuildAction
-	oldPos                 int
-	oldNode                *RenderNode
-	oldSub                 *nodeSubscriber
-	newSub                 *nodeSubscriber
-	builtEl                Element
-	clearCheckOnlyInPhaseB bool
-	extent                 float32
-	pos                    float64
-	rowW                   float32
-	rowH                   float32
-	rowX                   float32
-	rowY                   float32
-	stillMoving            bool
-	delayWakeAt            time.Time
-	readScrollOffset       bool
+	index            int
+	rowKind          uint8
+	rowKey           string
+	action           virtualRowBuildAction
+	oldPos           int
+	oldNode          *RenderNode
+	oldSub           *nodeSubscriber
+	newSub           *nodeSubscriber
+	extent           float32
+	pos              float64
+	rowW             float32
+	rowH             float32
+	rowX             float32
+	rowY             float32
+	stillMoving      bool
+	delayWakeAt      time.Time
+	readScrollOffset bool
 }
 
 type virtualContainerPlan struct {
@@ -72,30 +70,6 @@ type virtualContainerPlan struct {
 	poolPopped     int
 	items          []virtualRowPlanItem
 	leavingRows    []virtualRowEntry
-}
-
-// --- Barrier Phase A (100% pure read-only, zero writes to live tree or authoritative tables) ---
-
-func (p *framePipeline) acquirePhaseAROVRC() *verifyReadContext {
-	if p.oracle != nil && p.oracle.vrc != nil {
-		return p.oracle.vrc
-	}
-	sc := &p.postLayoutScratch
-	if !sc.roAttached {
-		sc.roVRC = verifyReadContext{app: p.tree.app, now: p.now}
-		sc.roVRC.attachUnboundGuard(p.tree.app)
-		sc.roAttached = true
-	}
-	return &sc.roVRC
-}
-
-func (p *framePipeline) releasePhaseAROVRC() {
-	sc := &p.postLayoutScratch
-	if sc.roAttached {
-		sc.roVRC.releaseUnboundGuard()
-		sc.roVRC = verifyReadContext{}
-		sc.roAttached = false
-	}
 }
 
 type virtualAxisGeom struct {
@@ -167,6 +141,162 @@ func computeVirtualWindowForAxis(
 	return winRes
 }
 
+func computeProjectedScrollBounds(
+	sc *scrollCold,
+	placed virtualScrollPlacedSnapshot,
+	geom virtualAxisGeom,
+	skipStickToBottom bool,
+) (contentSize Size, minPt, maxPt, projOffset Point) {
+	contentMain := clampFiniteFloat32(max(float64(geom.vpMain), geom.totalMain))
+	if geom.isHoriz {
+		contentSize = Size{Width: contentMain, Height: placed.viewport.Height}
+		if geom.rtlHoriz {
+			minPt = Point{X: -geom.maxMain32}
+		} else {
+			maxPt = Point{X: geom.maxMain32}
+		}
+	} else {
+		contentSize = Size{Width: placed.viewport.Width, Height: contentMain}
+		maxPt = Point{Y: geom.maxMain32}
+	}
+	projOffset = sc.offset
+	if !skipStickToBottom && sc.stickToBottom && sc.canScrollY {
+		wasAtBottom := !sc.hasPrevMax || projOffset.Y >= sc.prevMaxY-1
+		if wasAtBottom && (!sc.hasPrevMax || maxPt.Y > sc.prevMaxY) {
+			projOffset.Y = maxPt.Y
+		}
+	}
+	projOffset = clampScrollPoint(projOffset, minPt, maxPt)
+	if !sc.canScrollX {
+		projOffset.X = 0
+	}
+	if !sc.canScrollY {
+		projOffset.Y = 0
+	}
+	return contentSize, minPt, maxPt, projOffset
+}
+
+// tryShortCircuitFromExistingState performs a zero-callback, zero-allocation
+// preflight check using only cached placed/extents/window state.
+func (p *framePipeline) tryShortCircuitFromExistingState(n *RenderNode, scale float32) bool {
+	vc := n.virtualCold()
+	sc := n.scrollCold()
+	if vc == nil || sc == nil || !vc.hasPlacedWindow || vc.specDirty || vc.pendingInhMask != 0 {
+		return false
+	}
+	if _, cmdApplied := p.postLayoutScratch.cmdAppliedNodes[n.id]; cmdApplied {
+		return false
+	}
+	val := validateVirtualScrollConfig(vc)
+	curPlaced := computeVirtualScrollPlacedSnapshot(n, sc, scale)
+	nextSig := configValidationDiagSig(val)
+	if curPlaced.hostHidden || val.blockingErr != nil {
+		return isEmptyHiddenVirtualScrollSteady(n, vc, sc, curPlaced, nextSig)
+	}
+	var extentsPtr *blockedExtentIndex
+	if val.mode == virtualExtentVariable {
+		if !vc.extentsValid ||
+			vc.syncedMode != virtualExtentVariable ||
+			vc.syncedItemCount != vc.itemCount ||
+			(vc.dataVersion != 0 && vc.syncedDataVersion != vc.dataVersion) {
+			return false
+		}
+		extentsPtr = &vc.extents
+	}
+	if vc.placed != curPlaced {
+		return false
+	}
+	geom := computeVirtualAxisGeom(vc, sc, curPlaced, extentsPtr)
+	contentSize, minPt, maxPt, projOffset := computeProjectedScrollBounds(sc, curPlaced, geom, false)
+	if !scrollStateMatchesValues(n, sc, curPlaced.viewport, contentSize, minPt, maxPt, projOffset, true, maxPt.Y) {
+		return false
+	}
+	winRes := computeVirtualWindowForAxis(vc, extentsPtr, sc, curPlaced, geom, projOffset, &p.postLayoutScratch.targetIndices)
+	if winRes.truncated {
+		nextSig.rowBudgetExceeded = true
+	}
+	if vc.diagSig != nextSig || vc.pinnedTargetIdx != winRes.nextPinnedTarget || vc.pinnedFocusIdx != -1 {
+		return false
+	}
+	if vc.pinFocused && p.currentFocusedNodeID().Valid() {
+		if entry, ok := p.findFocusedMountedRow(n, vc); ok && !windowContainsIndex(&winRes, entry.index) {
+			return false
+		}
+	}
+	if !winRes.hasWindow && !winRes.hasPinnedTarget {
+		return len(vc.mountedRows) == 0 && len(n.children) == 0
+	}
+	if !mountedRowsMatchWindow(vc.mountedRows, &winRes, -1) {
+		return false
+	}
+	return p.allMountedRowsCleanForShortCircuit(vc, projOffset)
+}
+
+func isEmptyHiddenVirtualScrollSteady(
+	n *RenderNode,
+	vc *virtualScrollCold,
+	sc *scrollCold,
+	curPlaced virtualScrollPlacedSnapshot,
+	nextSig virtualDiagSig,
+) bool {
+	return len(vc.mountedRows) == 0 &&
+		len(n.children) == 0 &&
+		!vc.extentsValid &&
+		vc.placed == curPlaced &&
+		vc.diagSig == nextSig &&
+		vc.pinnedTargetIdx == -1 &&
+		vc.pinnedFocusIdx == -1 &&
+		sc.contentSize == (Size{}) &&
+		sc.min == (Point{}) &&
+		sc.max == (Point{}) &&
+		sc.offset == (Point{}) &&
+		n.contentSize == (Size{})
+}
+
+func scrollStateMatchesValues(
+	n *RenderNode,
+	sc *scrollCold,
+	viewport Size,
+	contentSize Size,
+	minPt Point,
+	maxPt Point,
+	projOffset Point,
+	hasPrevMax bool,
+	prevMaxY float32,
+) bool {
+	return sc.viewport == viewport &&
+		sc.contentSize == contentSize &&
+		sc.min == minPt &&
+		sc.max == maxPt &&
+		sc.offset == projOffset &&
+		sc.hasPrevMax == hasPrevMax &&
+		sc.prevMaxY == prevMaxY &&
+		n.contentSize == contentSize
+}
+
+func (p *framePipeline) allMountedRowsCleanForShortCircuit(vc *virtualScrollCold, projOffset Point) bool {
+	for i := range vc.mountedRows {
+		entry := vc.mountedRows[i]
+		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
+			return false
+		}
+		if entry.readScrollOffset && entry.builtScrollOffset != projOffset {
+			return false
+		}
+		if entry.rowSub == nil || entry.rowSub.state != computedClean {
+			return false
+		}
+		rowNode := p.tree.arena.resolve(entry.nodeID)
+		if rowNode == nil || rowNode.flags&flagDead != 0 {
+			return false
+		}
+		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *framePipeline) projectVirtualScrollMetrics(
 	n *RenderNode,
 	scale float32,
@@ -212,37 +342,7 @@ func (p *framePipeline) projectVirtualScrollMetrics(
 	out.originMain = geom.originMain
 	out.maxLogical = geom.maxLogical
 
-	contentMain := clampFiniteFloat32(max(float64(geom.vpMain), geom.totalMain))
-	if geom.isHoriz {
-		out.contentSize = Size{Width: contentMain, Height: out.placed.viewport.Height}
-		if geom.rtlHoriz {
-			out.min = Point{X: -geom.maxMain32}
-			out.max = Point{}
-		} else {
-			out.min = Point{}
-			out.max = Point{X: geom.maxMain32}
-		}
-	} else {
-		out.contentSize = Size{Width: out.placed.viewport.Width, Height: contentMain}
-		out.min = Point{}
-		out.max = Point{Y: geom.maxMain32}
-	}
-
-	projOffset := sc.offset
-	if !skipStickToBottom && sc.stickToBottom && sc.canScrollY {
-		wasAtBottom := !sc.hasPrevMax || projOffset.Y >= sc.prevMaxY-1
-		if wasAtBottom && (!sc.hasPrevMax || out.max.Y > sc.prevMaxY) {
-			projOffset.Y = out.max.Y
-		}
-	}
-	projOffset = clampScrollPoint(projOffset, out.min, out.max)
-	if !sc.canScrollX {
-		projOffset.X = 0
-	}
-	if !sc.canScrollY {
-		projOffset.Y = 0
-	}
-	out.projOffset = projOffset
+	out.contentSize, out.min, out.max, out.projOffset = computeProjectedScrollBounds(sc, out.placed, geom, skipStickToBottom)
 	out.hasPrevMax = true
 	out.prevMaxY = out.max.Y
 }
@@ -357,14 +457,17 @@ func canShortCircuitEmptyValidVirtualScroll(n *RenderNode, vc *virtualScrollCold
 }
 
 func scrollMetricsEqual(n *RenderNode, sc *scrollCold, proj *virtualProjectedMetrics) bool {
-	return sc.viewport == proj.placed.viewport &&
-		sc.contentSize == proj.contentSize &&
-		sc.min == proj.min &&
-		sc.max == proj.max &&
-		sc.offset == proj.projOffset &&
-		sc.hasPrevMax == proj.hasPrevMax &&
-		sc.prevMaxY == proj.prevMaxY &&
-		n.contentSize == proj.contentSize
+	return scrollStateMatchesValues(
+		n,
+		sc,
+		proj.placed.viewport,
+		proj.contentSize,
+		proj.min,
+		proj.max,
+		proj.projOffset,
+		proj.hasPrevMax,
+		proj.prevMaxY,
+	)
 }
 
 func (p *framePipeline) findFocusedMountedRow(vsNode *RenderNode, vc *virtualScrollCold) (virtualRowEntry, bool) {
@@ -512,26 +615,7 @@ func (p *framePipeline) tryShortCircuitMountedWindow(
 	if !mountedRowsMatchWindow(vc.mountedRows, winRes, pinFocusIdx) {
 		return false
 	}
-	for i := range vc.mountedRows {
-		entry := vc.mountedRows[i]
-		if entry.rowKind == vRowTempIdx && !vc.diagSig.duplicateItemKey {
-			return false
-		}
-		if entry.readScrollOffset && entry.builtScrollOffset != proj.projOffset {
-			return false
-		}
-		if entry.rowSub == nil || entry.rowSub.state != computedClean {
-			return false
-		}
-		rowNode := p.tree.arena.resolve(entry.nodeID)
-		if rowNode == nil || rowNode.flags&flagDead != 0 {
-			return false
-		}
-		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
-			return false
-		}
-	}
-	return true
+	return p.allMountedRowsCleanForShortCircuit(vc, proj.projOffset)
 }
 
 func assembleSortedTargetIndices(win *virtualWindowResult, pinFocusIdx int, dst []int) []int {
@@ -866,38 +950,46 @@ func (p *framePipeline) classifyVirtualRowAction(
 		item.action = vBuildRebuild
 		return
 	}
-	if p.nodeSubscriberNeedsRunReadOnly(item.oldSub) {
+	if p.nodeSubscriberNeedsRunForVS(item.oldSub) {
 		item.action = vBuildRebuild
 		return
 	}
-	if item.oldSub.state == computedCheck {
-		item.clearCheckOnlyInPhaseB = true
-	}
 	if item.oldNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
-		if p.subtreeNeedsVirtualRowReconcileReadOnly(item.oldNode) {
+		if p.subtreeNeedsVirtualRowReconcile(item.oldNode) {
 			item.action = vBuildReconcileExisting
-			item.clearCheckOnlyInPhaseB = false
 			return
 		}
-		item.clearCheckOnlyInPhaseB = true
 	}
 	item.action = vBuildReuse
 }
 
-func (p *framePipeline) nodeSubscriberNeedsRunReadOnly(s *nodeSubscriber) bool {
+func (p *framePipeline) nodeSubscriberNeedsRunForVS(s *nodeSubscriber) bool {
 	if s == nil || s.state == computedDirty {
 		return true
 	}
 	if s.state == computedClean {
 		return false
 	}
-	vrc := p.acquirePhaseAROVRC()
-	for _, rec := range s.deps {
-		if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
+	if p.tree.app != nil && p.tree.app.isVerifyReadOnly() {
+		vrc := p.tree.app.verifyCtxForReadOnly()
+		if vrc == nil {
 			return true
 		}
+		for _, rec := range s.deps {
+			if rec.dep.depPeekVersionReadOnly(vrc) != rec.version {
+				return true
+			}
+		}
+		return false
 	}
-	return false
+	return s.needsRun(p.tree.app)
+}
+
+func (p *framePipeline) subtreeNeedsVirtualRowReconcile(n *RenderNode) bool {
+	if p.tree.app == nil || !p.tree.app.isVerifyReadOnly() {
+		return resolveCheckOnlyDirtySubtree(p.tree, n)
+	}
+	return p.subtreeNeedsVirtualRowReconcileReadOnly(n)
 }
 
 func (p *framePipeline) subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode) bool {
@@ -907,7 +999,7 @@ func (p *framePipeline) subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode) b
 	if n.kind == kindErrorBoundary || n.dirty&dirtyReconcile != 0 {
 		return true
 	}
-	if n.cold != nil && n.cold.buildSub != nil && p.nodeSubscriberNeedsRunReadOnly(n.cold.buildSub) {
+	if n.cold != nil && n.cold.buildSub != nil && p.nodeSubscriberNeedsRunForVS(n.cold.buildSub) {
 		return true
 	}
 	for _, ch := range n.children {
@@ -922,40 +1014,6 @@ func (p *framePipeline) subtreeNeedsVirtualRowReconcileReadOnly(n *RenderNode) b
 		}
 	}
 	return false
-}
-
-func (p *framePipeline) planVirtualScrollStage1(domainBaseCx *Cx, plan *virtualContainerPlan) {
-	t := p.tree
-	vsNode := plan.node
-	vc := plan.vc
-	baseCx := t.buildNodeCx(vsNode, domainBaseCx)
-	runBuild := func() {
-		for i := range plan.items {
-			item := &plan.items[i]
-			if item.action != vBuildRebuild && item.action != vBuildNew {
-				continue
-			}
-			newSub := peekVirtualRowSub(t, vsNode.id, vc, &plan.poolPopped)
-			item.newSub = newSub
-			item.readScrollOffset = false
-			el := invokeVirtualBuildItem(t.app, baseCx, vc, &plan.proj, newSub, item.index, &item.readScrollOffset)
-			resolved, hasContent, err := unwrapSingleSlot(el)
-			if err != nil {
-				panic(err)
-			}
-			if !hasContent {
-				resolved = Div()
-			}
-			item.builtEl = resolved
-			item.stillMoving = newSub.nextReads.stillMoving
-			item.delayWakeAt = newSub.nextReads.delayWakeAt
-		}
-	}
-	if t.app != nil && !t.app.isVerifyReadOnly() {
-		t.app.withBuildPhase(t, runBuild)
-	} else {
-		runBuild()
-	}
 }
 
 func peekVirtualRowSub(t *treeStore, hostID NodeID, vc *virtualScrollCold, popped *int) *nodeSubscriber {
@@ -1007,17 +1065,4 @@ func invokeVirtualBuildItem(
 		liveness:         tok,
 	}
 	return vc.buildItem(vcCtx, index)
-}
-
-func rollbackSingleVirtualScrollStage1(plan *virtualContainerPlan) {
-	if plan == nil {
-		return
-	}
-	plan.proj.releaseOwnedExtents()
-	for j := range plan.items {
-		if sub := plan.items[j].newSub; sub != nil {
-			sub.abortRecord()
-			plan.items[j].newSub = nil
-		}
-	}
 }

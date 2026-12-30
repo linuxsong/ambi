@@ -1,32 +1,22 @@
 package core
 
 type postLayoutScratch struct {
-	cmdProjMap                 map[NodeID]*virtualProjectedMetrics
-	cmdProjBuf                 []virtualProjectedMetrics
-	cmdSkippedNodes            map[NodeID]struct{}
-	cmdAppliedNodes            map[NodeID]struct{}
-	handleUndo                 domainHandleUndoLog
-	forcedAuditHosts           map[NodeID]struct{}
-	forcedAuditAncestors       map[NodeID]struct{}
-	domainGlobalKeyOwners      map[GlobalKey][]NodeID
-	domainGlobalKeyOwnersReady bool
-	pendingDiagErrors          []pendingPostLayoutDiag
-	pendingDiagSigUndo         []pendingDiagSigUndoEntry
-	pendingOnErrors            []pendingPostLayoutOnError
-	activePlan                 virtualContainerPlan
-	activeTx                   virtualContainerTx
-	targetIndices              []int
-	scratchKeyIdx              map[string]int
-	oldKeyPos                  map[string]int
-	mainGKs                    map[GlobalKey]NodeID
-	mainRefs                   map[*Ref]NodeID
-	mainOverflowStates         map[*OverflowState]NodeID
-	mainTextStates             map[*TextFieldState]NodeID
-	mainScrollCtrls            map[*ScrollController]NodeID
-	domainHandlesReady         bool
-	domainHandles              domainHandleMaps
-	roVRC                      verifyReadContext
-	roAttached                 bool
+	cmdProjMap          map[NodeID]*virtualProjectedMetrics
+	cmdProjBuf          []virtualProjectedMetrics
+	cmdSkippedNodes     map[NodeID]struct{}
+	cmdAppliedNodes     map[NodeID]struct{}
+	pendingDiagErrors   []pendingPostLayoutDiag
+	pendingDiagSigUndo  []pendingDiagSigUndoEntry
+	pendingOnErrors     []pendingPostLayoutOnError
+	activePlan          virtualContainerPlan
+	targetIndices       []int
+	scratchKeyIdx       map[string]int
+	oldKeyPos           map[string]int
+	auditGKs            map[GlobalKey]NodeID
+	auditRefs           map[*Ref]NodeID
+	auditOverflowStates map[*OverflowState]NodeID
+	auditTextStates     map[*TextFieldState]NodeID
+	auditScrollCtrls    map[*ScrollController]NodeID
 }
 
 func shrinkOrClearSlice[T any](s []T) []T {
@@ -59,54 +49,29 @@ func (sc *postLayoutScratch) clearCmdProjExtents() {
 	sc.cmdSkippedNodes = shrinkOrClearMap(sc.cmdSkippedNodes)
 }
 
-func (sc *postLayoutScratch) clearRoundAuditState() {
-	sc.forcedAuditHosts = shrinkOrClearMap(sc.forcedAuditHosts)
-	sc.forcedAuditAncestors = shrinkOrClearMap(sc.forcedAuditAncestors)
-	sc.domainGlobalKeyOwners = shrinkOrClearMap(sc.domainGlobalKeyOwners)
-	sc.domainGlobalKeyOwnersReady = false
-}
-
-func (sc *postLayoutScratch) isForcedAuditHost(id NodeID) bool {
-	if sc.forcedAuditHosts == nil {
-		return false
-	}
-	_, ok := sc.forcedAuditHosts[id]
-	return ok
-}
-
-func (sc *postLayoutScratch) isForcedAuditAncestor(id NodeID) bool {
-	if sc.forcedAuditAncestors == nil {
-		return false
-	}
-	_, ok := sc.forcedAuditAncestors[id]
-	return ok
-}
-
-func (sc *postLayoutScratch) clearActivePlanAndTx() {
+func (sc *postLayoutScratch) clearActivePlan() {
 	sc.activePlan.proj.releaseOwnedExtents()
 	sc.activePlan = virtualContainerPlan{}
-	sc.activeTx = virtualContainerTx{}
+}
+
+func (sc *postLayoutScratch) clearAuditMaps() {
+	sc.auditGKs = shrinkOrClearMap(sc.auditGKs)
+	sc.auditRefs = shrinkOrClearMap(sc.auditRefs)
+	sc.auditOverflowStates = shrinkOrClearMap(sc.auditOverflowStates)
+	sc.auditTextStates = shrinkOrClearMap(sc.auditTextStates)
+	sc.auditScrollCtrls = shrinkOrClearMap(sc.auditScrollCtrls)
 }
 
 func (sc *postLayoutScratch) resetDomain() {
 	sc.clearCmdProjExtents()
-	sc.clearActivePlanAndTx()
+	sc.clearActivePlan()
 	sc.cmdAppliedNodes = shrinkOrClearMap(sc.cmdAppliedNodes)
-	sc.handleUndo.clear()
-	sc.clearRoundAuditState()
 	sc.pendingDiagErrors = shrinkOrClearSlice(sc.pendingDiagErrors)
 	sc.pendingDiagSigUndo = shrinkOrClearSlice(sc.pendingDiagSigUndo)
 	sc.pendingOnErrors = shrinkOrClearSlice(sc.pendingOnErrors)
 	sc.targetIndices = shrinkOrClearSlice(sc.targetIndices)
 	sc.scratchKeyIdx = shrinkOrClearMap(sc.scratchKeyIdx)
 	sc.oldKeyPos = shrinkOrClearMap(sc.oldKeyPos)
-	sc.mainGKs = shrinkOrClearMap(sc.mainGKs)
-	sc.mainRefs = shrinkOrClearMap(sc.mainRefs)
-	sc.mainOverflowStates = shrinkOrClearMap(sc.mainOverflowStates)
-	sc.mainTextStates = shrinkOrClearMap(sc.mainTextStates)
-	sc.mainScrollCtrls = shrinkOrClearMap(sc.mainScrollCtrls)
-	sc.domainHandlesReady = false
-	sc.domainHandles = domainHandleMaps{}
 }
 
 func (p *framePipeline) commitPostLayoutPrevBoundsAfterOracle(st *presentRestartState) {
@@ -162,9 +127,8 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 		_, _ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil, nil, nil, nil)
 		return false
 	}
-	requireFullHandleAudit := s != nil || p.verifyOnly || (domainOverlayID == 0 && (st.mainRecovered || st.phase1Ran))
 	hasCmds := st != nil && st.scrollBatch.hasUnconsumed()
-	if !requireFullHandleAudit && !hasCmds && scopeRoot.dirty&(dirtyPostLayout|subDirtyPostLayout) == 0 {
+	if !hasCmds && !domainHasPostLayoutDirty(scopeRoot, domainOverlayID) {
 		return false
 	}
 
@@ -182,24 +146,11 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 	scale := normalizeScale(p.tree.presentedScale)
 
 	for round := range maxTightBoxRoundsPerFrame {
-		// 1. Start of every round (BEFORE Step A): clear forcedAudit* and lazy GK owners.
-		sc.clearRoundAuditState()
-
-		// 2. Step A: consume scroll commands and record deep cmdApplied ancestor trails.
+		// Step A: consume scroll commands and ensure applied deep targets are reachable in DFS.
 		cmdProgressed, cmdDeferred := p.runPostLayoutStepACommands(st, s, domainOverlayID, scopeRoot, scale, round == 0)
 
-		// 3. Round >= 1 reprobe (strictly AFTER Step A, BEFORE Step B).
-		if round >= 1 {
-			requireFullHandleAudit = true
-			if s == nil {
-				p.resetMainDomainHandlesForReprobe(st)
-			} else {
-				p.purgeDomainVirtualRowsFromOverlayMaps(scopeRoot, s)
-			}
-		}
-
-		// 4. Step B: single-container DFS pass.
-		stepProgressed, restart := p.runPostLayoutStepBDFS(st, s, scopeRoot, domainOverlayID, scale, requireFullHandleAudit)
+		// Step B: single-container DFS pass with 2-step pipeline (Step 1 reconcile -> Step 2 style/layout/place).
+		stepProgressed, restart := p.runPostLayoutStepBDFS(st, s, scopeRoot, domainOverlayID, scale)
 		if restart {
 			p.flushSurvivingPostLayoutOnErrors()
 			return true
@@ -219,6 +170,16 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 	p.flushSurvivingPostLayoutDiagnostics()
 	p.reportPostLayoutRoundsExceeded(scopeRoot, domainOverlayID != 0)
 	return false
+}
+
+func domainHasPostLayoutDirty(scopeRoot *RenderNode, domainOverlayID NodeID) bool {
+	if domainOverlayID != 0 {
+		if ov := scopeRoot.overlayCold(); ov != nil && ov.ovDirty&ovDirtyPostLayout != 0 {
+			return true
+		}
+		return overlayHasPendingPostLayout(scopeRoot)
+	}
+	return scopeRoot.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0
 }
 
 func (p *framePipeline) clearStalePostLayoutDirtyWhenEmpty(domainOverlayID NodeID) {
@@ -293,6 +254,22 @@ func clearPostLayoutSubDirty(n *RenderNode, isOverlayRoot bool) bool {
 	return !isOverlayRoot && (anyDirty || n.dirty&dirtyPostLayout != 0)
 }
 
+func markPostLayoutSubDirtyPath(n, scopeRoot *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	n.dirty |= dirtyPostLayout
+	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			break
+		}
+		cur.dirty |= subDirtyPostLayout
+		if cur == scopeRoot {
+			break
+		}
+	}
+}
+
 func (p *framePipeline) runPostLayoutStepACommands(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -320,10 +297,7 @@ func (p *framePipeline) runPostLayoutStepACommands(
 	sc.clearCmdProjExtents()
 	for id := range sc.cmdAppliedNodes {
 		n := p.tree.arena.resolve(id)
-		if n == nil || n.flags&flagDead != 0 {
-			continue
-		}
-		p.markForcedAuditAncestors(n.parentPtr, scopeRoot)
+		markPostLayoutSubDirtyPath(n, scopeRoot)
 	}
 	return progressed, deferred
 }
@@ -476,14 +450,13 @@ func virtualScrollMountedRowsHaveLocalWork(t *treeStore, vc *virtualScrollCold) 
 }
 
 type vsDFSPassState struct {
-	scopeRoot              *RenderNode
-	domainOverlayID        NodeID
-	scale                  float32
-	requireFullHandleAudit bool
-	passContainers         int
-	budgetTruncated        bool
-	stepProgressed         bool
-	needMainRestart        bool
+	scopeRoot       *RenderNode
+	domainOverlayID NodeID
+	scale           float32
+	passContainers  int
+	budgetTruncated bool
+	stepProgressed  bool
+	needMainRestart bool
 }
 
 func (p *framePipeline) runPostLayoutStepBDFS(
@@ -492,13 +465,11 @@ func (p *framePipeline) runPostLayoutStepBDFS(
 	scopeRoot *RenderNode,
 	domainOverlayID NodeID,
 	scale float32,
-	requireFullHandleAudit bool,
 ) (stepProgressed bool, needMainRestart bool) {
 	pass := vsDFSPassState{
-		scopeRoot:              scopeRoot,
-		domainOverlayID:        domainOverlayID,
-		scale:                  scale,
-		requireFullHandleAudit: requireFullHandleAudit,
+		scopeRoot:       scopeRoot,
+		domainOverlayID: domainOverlayID,
+		scale:           scale,
 	}
 	if domainOverlayID != 0 {
 		for _, ch := range overlayContentChildren(scopeRoot) {
@@ -516,20 +487,17 @@ func (p *framePipeline) runPostLayoutStepBDFS(
 	return pass.stepProgressed, false
 }
 
-func (p *framePipeline) shouldDescendVirtualScrollNode(pass *vsDFSPassState, n *RenderNode) bool {
+func (p *framePipeline) shouldDescendVirtualScrollNode(n *RenderNode) bool {
 	sc := &p.postLayoutScratch
-	return pass.requireFullHandleAudit ||
-		n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 ||
-		virtualScrollSelfNeedsWork(p.tree, n, sc.cmdAppliedNodes) ||
-		sc.isForcedAuditHost(n.id) ||
-		sc.isForcedAuditAncestor(n.id)
+	return n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 ||
+		virtualScrollSelfNeedsWork(p.tree, n, sc.cmdAppliedNodes)
 }
 
 func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, n *RenderNode, depth int) {
 	if pass.needMainRestart || isStoppedLayerNode(n) {
 		return
 	}
-	if !p.shouldDescendVirtualScrollNode(pass, n) {
+	if !p.shouldDescendVirtualScrollNode(n) {
 		return
 	}
 	if n.kind != kindVirtualScroll {
@@ -546,7 +514,7 @@ func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *over
 
 func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
 	if depth >= maxVirtualScrollNestDepth {
-		p.handleVirtualScrollDepthLimit(st, s, pass, vsNode)
+		p.handleVirtualScrollDepthLimit(st, vsNode)
 		return
 	}
 	if pass.budgetTruncated {
@@ -555,11 +523,6 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 	}
 	sc := &p.postLayoutScratch
 	if !virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
-		if pass.requireFullHandleAudit || sc.isForcedAuditHost(vsNode.id) {
-			if p.auditContainerReadOnlyAndCommit(st, s, pass, vsNode, false) {
-				return
-			}
-		}
 		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 		return
 	}
@@ -584,13 +547,19 @@ func (p *framePipeline) descendVirtualScrollMountedRows(st *presentRestartState,
 	}
 }
 
-func (p *framePipeline) handleVirtualScrollDepthLimit(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
-	sc := &p.postLayoutScratch
-	if pass.requireFullHandleAudit || sc.isForcedAuditHost(vsNode.id) || sc.isForcedAuditAncestor(vsNode.id) {
-		if p.auditContainerReadOnlyAndCommit(st, s, pass, vsNode, true) {
-			return
-		}
+func (p *framePipeline) recordTruncatedVirtualScroll(st *presentRestartState, vsNode *RenderNode) {
+	st.recordTruncatedVS(vsNode.id)
+	if vc := vsNode.virtualCold(); vc != nil {
+		next := vc.diagSig
+		next.nestBudgetExceeded = true
+		p.queueVirtualDiagChanges(vsNode, vc, next)
 	}
+	p.tree.markDirty(vsNode, dirtyPostLayout)
+}
+
+func (p *framePipeline) handleVirtualScrollDepthLimit(st *presentRestartState, vsNode *RenderNode) {
+	sc := &p.postLayoutScratch
+	st.recordTruncatedVS(vsNode.id)
 	if virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) || vsNode.dirty&subDirtyPostLayout != 0 {
 		if vc := vsNode.virtualCold(); vc != nil {
 			next := vc.diagSig
@@ -603,145 +572,77 @@ func (p *framePipeline) handleVirtualScrollDepthLimit(st *presentRestartState, s
 
 func (p *framePipeline) handleVirtualScrollBudgetTruncated(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
 	sc := &p.postLayoutScratch
+	st.recordTruncatedVS(vsNode.id)
 	if virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
-		if vc := vsNode.virtualCold(); vc != nil {
-			next := vc.diagSig
-			next.nestBudgetExceeded = true
-			p.queueVirtualDiagChanges(vsNode, vc, next)
-		}
-		p.tree.markDirty(vsNode, dirtyPostLayout)
-	}
-	if pass.requireFullHandleAudit || sc.isForcedAuditHost(vsNode.id) {
-		if p.auditContainerReadOnlyAndCommit(st, s, pass, vsNode, false) {
-			return
-		}
+		p.recordTruncatedVirtualScroll(st, vsNode)
 	}
 	p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 }
 
-func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
-	sc := &p.postLayoutScratch
-	for attempt := 0; ; attempt++ {
-		sc.clearActivePlanAndTx()
-		plan := &sc.activePlan
-		if caught := p.planSingleContainerPhaseA(pass, vsNode, plan); caught != nil {
-			p.handleSingleContainerPhaseAPanic(st, s, pass, vsNode, plan, caught)
-			return
-		}
-
-		if plan.shortCircuit {
-			sc.clearActivePlanAndTx()
-			if attempt == 0 && (pass.requireFullHandleAudit || sc.isForcedAuditHost(vsNode.id)) {
-				if p.auditContainerReadOnlyAndCommit(st, s, pass, vsNode, false) {
-					return
-				}
-			}
-			vsNode.dirty &^= dirtyPostLayout
-			return
-		}
-
-		if p.checkStage2BudgetExceededForAttempt(st, s, pass, vsNode, plan, attempt) {
-			sc.clearActivePlanAndTx()
-			return
-		}
-
-		if caught := p.buildSingleContainerStage1PhaseA(plan); caught != nil {
-			p.handleSingleContainerPhaseAPanic(st, s, pass, vsNode, plan, caught)
-			return
-		}
-
-		p.ensureDomainHandles(st, s, pass.domainOverlayID)
-		dm := sc.domainHandles
-		sc.handleUndo.begin(dm)
-		if attempt > 0 {
-			p.stripContainerMountedRowsFromDomainMapsUndo(vsNode, &sc.handleUndo)
-		}
-
-		tx := &sc.activeTx
-		isRetry, phaseBCaught := p.runSingleContainerPhaseB(st, pass, dm, plan, tx)
-		if phaseBCaught != nil {
-			p.rollbackSingleContainerPhaseB(st, s, pass, dm, plan, tx, phaseBCaught)
-			sc.clearActivePlanAndTx()
-			pass.needMainRestart = true
-			return
-		}
-
-		if p.finalizeSingleVirtualScrollContainer(st, s, dm, pass.domainOverlayID, plan, tx, isRetry) {
-			pass.stepProgressed = true
-		}
-		sc.handleUndo.clear()
-		sc.clearActivePlanAndTx()
-		if !isRetry {
-			return
-		}
-	}
-}
-
-func (p *framePipeline) handleSingleContainerPhaseAPanic(
-	st *presentRestartState,
-	s *overlayScratch,
-	pass *vsDFSPassState,
-	vsNode *RenderNode,
-	plan *virtualContainerPlan,
-	caught any,
-) {
-	rollbackSingleVirtualScrollStage1(plan)
-	p.postLayoutScratch.clearActivePlanAndTx()
-	if isUncatchablePanic(caught) {
-		panic(caught)
-	}
-	seedSnap := p.buildPhase3bEscapeSeedSnap(
-		st,
-		s,
-		pass,
-		p.postLayoutScratch.domainHandles,
-		p.postLayoutScratch.domainHandlesReady,
-		vsNode,
-	)
-	p.recoverPostLayoutPanic(vsNode.parentPtr, nil, seedSnap, caught, s, st)
-	pass.needMainRestart = true
-}
-
-func (p *framePipeline) checkStage2BudgetExceededForAttempt(
-	st *presentRestartState,
-	s *overlayScratch,
-	pass *vsDFSPassState,
-	vsNode *RenderNode,
-	plan *virtualContainerPlan,
-	attempt int,
-) bool {
+func (p *framePipeline) isVirtualScrollBudgetExceeded(st *presentRestartState, pass *vsDFSPassState) bool {
 	overPass := pass.passContainers+1 > maxVirtualScrollContainersPerPass
 	overFrame := st != nil && st.frameStage2Count+1 > maxVirtualScrollTotalStage2PerFrame
-	if !overPass && !overFrame {
-		pass.passContainers++
-		if st != nil {
-			st.frameStage2Count++
-		}
-		return false
-	}
-	rollbackSingleVirtualScrollStage1(plan)
-	pass.budgetTruncated = true
-	if plan.vc != nil {
-		next := plan.vc.diagSig
-		next.nestBudgetExceeded = true
-		p.queueVirtualDiagChanges(vsNode, plan.vc, next)
-	}
-	p.tree.markDirty(vsNode, dirtyPostLayout)
-	if attempt == 0 && (pass.requireFullHandleAudit || p.postLayoutScratch.isForcedAuditHost(vsNode.id)) {
-		_ = p.auditContainerReadOnlyAndCommit(st, s, pass, vsNode, false)
-	}
-	return true
+	return overPass || overFrame
 }
 
-func (p *framePipeline) planSingleContainerPhaseA(
+func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
+	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
+	if p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
+		vsNode.dirty &^= dirtyPostLayout
+		return
+	}
+
+	// 2. Zero-callback 256/512 container budget precheck BEFORE invoking ItemExtentAt/ItemKey/BuildItem.
+	if p.isVirtualScrollBudgetExceeded(st, pass) {
+		pass.budgetTruncated = true
+		p.recordTruncatedVirtualScroll(st, vsNode)
+		return
+	}
+
+	// 3. Project metrics, compute window, re-check post-projection short-circuit, and classify row actions.
+	sc := &p.postLayoutScratch
+	sc.clearActivePlan()
+	plan := &sc.activePlan
+	if caught := p.planSingleContainerProtected(pass, vsNode, plan); caught != nil {
+		p.handleSingleContainerPlanPanic(st, s, pass, vsNode, caught)
+		return
+	}
+	if plan.shortCircuit {
+		sc.clearActivePlan()
+		vsNode.dirty &^= dirtyPostLayout
+		return
+	}
+
+	pass.passContainers++
+	if st != nil {
+		st.frameStage2Count++
+	}
+
+	// 4. Standard 2-step pipeline: Step 1 (pure reconcile + atomic commit & release localSt) -> Step 2 (style/layout/place).
+	step2Ctx, progressed1, ok := p.runVirtualScrollStep1(st, s, pass, plan)
+	if !ok {
+		sc.clearActivePlan()
+		return
+	}
+	if progressed1 {
+		pass.stepProgressed = true
+	}
+	if step2Ctx.runStep2 {
+		if p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items) {
+			pass.stepProgressed = true
+		}
+	}
+	sc.clearActivePlan()
+}
+
+func (p *framePipeline) planSingleContainerProtected(
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	plan *virtualContainerPlan,
 ) (caught any) {
-	tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.PhaseA")
+	tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.Plan")
 	completed := false
 	defer func() {
-		p.releasePhaseAROVRC()
 		if entered {
 			tok.leave(completed)
 		}
@@ -751,24 +652,31 @@ func (p *framePipeline) planSingleContainerPhaseA(
 	}()
 	p.planVirtualScrollContainer(vsNode, pass.scale, plan)
 	completed = true
-	p.releasePhaseAROVRC()
 	return nil
 }
 
-func (p *framePipeline) buildSingleContainerStage1PhaseA(
-	plan *virtualContainerPlan,
-) (caught any) {
-	if plan.emptyOrInvalid {
-		return nil
+func (p *framePipeline) handleSingleContainerPlanPanic(
+	st *presentRestartState,
+	s *overlayScratch,
+	pass *vsDFSPassState,
+	vsNode *RenderNode,
+	caught any,
+) {
+	p.postLayoutScratch.clearActivePlan()
+	if isUncatchablePanic(caught) {
+		panic(caught)
 	}
-	defer func() {
-		if r := recover(); r != nil {
-			caught = r
-		}
-	}()
-	domainBaseCx := p.buildPostLayoutBaseCx()
-	p.planVirtualScrollStage1(domainBaseCx, plan)
-	return nil
+	p.recoverBoundaryCascadeTxWithMode(
+		vsNode.parentPtr,
+		recoveredToError(caught),
+		p.tree.app.Theme(),
+		p.tree.effectiveLayoutDir(),
+		seedAllLiveTree,
+		s,
+		st,
+		nil,
+	)
+	pass.needMainRestart = true
 }
 
 func (p *framePipeline) buildPostLayoutBaseCx() *Cx {

@@ -27,9 +27,6 @@ type phase1State struct {
 	seenOverflowStates    map[*OverflowState]NodeID
 	seenTextStates        map[*TextFieldState]NodeID
 	seenScrollControllers map[*ScrollController]NodeID
-	gkUndo                *domainHandleUndoLog
-	vsIncAudit            *vsIncrementalAuditCtx
-	emittedGlobalKeys     map[GlobalKey]struct{}
 	emittedTombstones     []GlobalKey
 	purgedRefHosts        map[*Ref]NodeID
 	purgedNodeHosts       map[NodeID]NodeID
@@ -87,14 +84,8 @@ func (st *phase1State) checkGlobalKeyAvailable(gk GlobalKey, id NodeID) {
 	if !gk.Valid() {
 		return
 	}
-	if prevID, dup := st.seenGlobalKeys[gk]; dup {
-		if prevID != id {
-			panic(errDuplicateGlobalKey)
-		}
-		return
-	}
-	if st.vsIncAudit != nil {
-		st.vsIncAudit.checkPreFrameGlobalKey(gk, id)
+	if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != id {
+		panic(errDuplicateGlobalKey)
 	}
 }
 
@@ -105,13 +96,7 @@ func (st *phase1State) recordSeenGlobalKey(gk GlobalKey, id NodeID) {
 	if st.seenGlobalKeys == nil {
 		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
-	}
 	st.seenGlobalKeys[gk] = id
-	if st.emittedGlobalKeys != nil {
-		st.emittedGlobalKeys[gk] = struct{}{}
-	}
 }
 
 func (st *phase1State) recordGlobalKeyTombstone(gk GlobalKey) {
@@ -120,9 +105,6 @@ func (st *phase1State) recordGlobalKeyTombstone(gk GlobalKey) {
 	}
 	if st.seenGlobalKeys == nil {
 		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
-	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
 	}
 	st.seenGlobalKeys[gk] = NodeID(0)
 	st.emittedTombstones = append(st.emittedTombstones, gk)
@@ -135,9 +117,6 @@ func (st *phase1State) removeSeenGlobalKeyIfMatch(gk GlobalKey, id NodeID) {
 	if st.seenGlobalKeys[gk] != id {
 		return
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordFrameGKBeforeWrite(st.seenGlobalKeys, gk)
-	}
 	delete(st.seenGlobalKeys, gk)
 }
 
@@ -146,12 +125,8 @@ func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) 
 		return
 	}
 	checkOwnerMatch(s.ownerApp, st.tree.app, "OverflowRow")
-	if prevID, dup := st.seenOverflowStates[s]; dup {
-		if prevID != id {
-			panic(errDuplicateOverflowState)
-		}
-	} else if st.vsIncAudit != nil {
-		st.vsIncAudit.checkPreFrameOverflowState(s, id)
+	if prevID, dup := st.seenOverflowStates[s]; dup && prevID != id {
+		panic(errDuplicateOverflowState)
 	}
 	if st.tree.overflowStateOwnerConflict(s) {
 		panic(errDuplicateOverflowState)
@@ -165,9 +140,6 @@ func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
 	if st.seenOverflowStates == nil {
 		st.seenOverflowStates = make(map[*OverflowState]NodeID)
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, s)
-	}
 	st.seenOverflowStates[s] = id
 }
 
@@ -178,9 +150,6 @@ func (st *phase1State) removeSeenOverflowStateIfMatch(s *OverflowState, id NodeI
 	if st.seenOverflowStates[s] != id {
 		return
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordOverflowBeforeWrite(st.seenOverflowStates, s)
-	}
 	delete(st.seenOverflowStates, s)
 }
 
@@ -188,12 +157,8 @@ func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
 	if r == nil {
 		return
 	}
-	if prevID, dup := st.seenRefs[r]; dup {
-		if prevID != id {
-			panic(errDuplicateRef)
-		}
-	} else if st.vsIncAudit != nil {
-		st.vsIncAudit.checkPreFrameRef(r, id)
+	if prevID, dup := st.seenRefs[r]; dup && prevID != id {
+		panic(errDuplicateRef)
 	}
 	if st.tree.refOwnerConflict(r) {
 		panic(errDuplicateRef)
@@ -207,10 +172,6 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 	if st.seenRefs == nil {
 		st.seenRefs = make(map[*Ref]NodeID)
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordRefBeforeWrite(st.seenRefs, r)
-		st.gkUndo.undoSetOvPendingRef(r, id)
-	}
 	st.seenRefs[r] = id
 }
 
@@ -221,10 +182,6 @@ func (st *phase1State) removeSeenRefIfMatch(r *Ref, id NodeID) {
 	if st.seenRefs[r] != id {
 		return
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordRefBeforeWrite(st.seenRefs, r)
-		st.gkUndo.undoDeleteOvPendingRefIfMatch(r, id)
-	}
 	delete(st.seenRefs, r)
 }
 
@@ -232,12 +189,8 @@ func (st *phase1State) checkTextStateAvailable(s *TextFieldState, id NodeID) {
 	if s == nil {
 		return
 	}
-	if prevID, dup := st.seenTextStates[s]; dup {
-		if prevID != id {
-			panic(errDupTextFieldState)
-		}
-	} else if st.vsIncAudit != nil {
-		st.vsIncAudit.checkPreFrameTextState(s, id)
+	if prevID, dup := st.seenTextStates[s]; dup && prevID != id {
+		panic(errDupTextFieldState)
 	}
 	if st.tree.textFieldStateOwnerConflict(s) {
 		panic(errDupTextFieldState)
@@ -251,9 +204,6 @@ func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
 	if st.seenTextStates == nil {
 		st.seenTextStates = make(map[*TextFieldState]NodeID)
 	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
-	}
 	st.seenTextStates[s] = id
 }
 
@@ -263,9 +213,6 @@ func (st *phase1State) removeSeenTextStateIfMatch(s *TextFieldState, id NodeID) 
 	}
 	if st.seenTextStates[s] != id {
 		return
-	}
-	if st.gkUndo != nil {
-		st.gkUndo.recordTextBeforeWrite(st.seenTextStates, s)
 	}
 	delete(st.seenTextStates, s)
 }
@@ -602,7 +549,7 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 }
 
 func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath string) {
-	if n == nil {
+	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	st.claimExistingNode(n)
@@ -1443,9 +1390,6 @@ func (t *treeStore) applyNodeCommon(
 	if oldGK.Valid() && oldGK != rc.meta.globalKey {
 		oldSGK := scopedGlobalKey{hostID: hostID, key: oldGK}
 		if t.globalKeys[oldSGK] == n.id {
-			if st.gkUndo != nil {
-				st.gkUndo.recordGlobalKeyBeforeWrite(t, oldSGK)
-			}
 			delete(t.globalKeys, oldSGK)
 		}
 		st.removeSeenGlobalKeyIfMatch(oldGK, n.id)
@@ -1453,9 +1397,6 @@ func (t *treeStore) applyNodeCommon(
 	if rc.meta.globalKey.Valid() {
 		st.recordSeenGlobalKey(rc.meta.globalKey, n.id)
 		newSGK := scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}
-		if st.gkUndo != nil {
-			st.gkUndo.recordGlobalKeyBeforeWrite(t, newSGK)
-		}
 		t.globalKeys[newSGK] = n.id
 	}
 	prevText = rc.prevInheritedTextColor
@@ -2760,16 +2701,18 @@ func (t *treeStore) releaseFailedSubtree(st *phase1State, u, expectedParent *Ren
 	if u == nil || u.parentPtr != expectedParent {
 		return
 	}
-	for i := range u.children {
-		ch := u.children[i]
-		if ch == nil {
-			continue
+	if !u.isDeferredReconcileHost() {
+		for i := range u.children {
+			ch := u.children[i]
+			if ch == nil {
+				continue
+			}
+			if ch.parentPtr != u {
+				u.children[i] = nil
+				continue
+			}
+			t.releaseFailedSubtree(st, ch, u)
 		}
-		if ch.parentPtr != u {
-			u.children[i] = nil
-			continue
-		}
-		t.releaseFailedSubtree(st, ch, u)
 	}
 	delete(st.activeNodes, u.id)
 	st.queueSubtreeDetach(u)

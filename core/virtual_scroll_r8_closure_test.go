@@ -761,182 +761,6 @@ func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
 			})
 		}
 	})
-
-	// (c) Direct unit coverage of domainHandleUndoLog.mark()/replayTo() (0 allocs),
-	// phase3bSeedSnap inner-recovery live-binding merge for subsequent outer cascade, and nil/edge guards.
-	t.Run("UndoMark_ReplayTo_And_InnerLiveBindingMergeIntoSeedSnap", func(t *testing.T) {
-		var nilUndo *domainHandleUndoLog
-		if nilUndo.mark() != (domainHandleUndoMark{}) {
-			t.Fatal("nil undo mark must be zero")
-		}
-		nilUndo.replayTo(nil, domainHandleUndoMark{})
-		if (*phase3bSeedSnap)(nil).asDomainMaps().frameGKs != nil {
-			t.Fatal("nil phase3bSeedSnap.asDomainMaps must be zero")
-		}
-
-		// Verify mark() + replayTo() rolls back [mark..len] while preserving [0..mark-1].
-		gkA, gkB := NewGlobalKey(), NewGlobalKey()
-		rA, rB := NewRef(), NewRef()
-		ovfA, ovfB := NewOverflowState(), NewOverflowState()
-		txtA, txtB := NewTextFieldState("a"), NewTextFieldState("b")
-		ctrlA, ctrlB := NewScrollController(), NewScrollController()
-		app := NewApp()
-		tree := newTreeStore(app)
-		dm := domainHandleMaps{
-			frameGKs:        make(map[GlobalKey]NodeID),
-			frameRefs:       make(map[*Ref]NodeID),
-			frameOverflow:   make(map[*OverflowState]NodeID),
-			frameText:       make(map[*TextFieldState]NodeID),
-			frameScroll:     make(map[*ScrollController]NodeID),
-			ovPendingRefs:   make(map[*Ref]NodeID),
-			ovPendingScroll: make(map[*ScrollController]NodeID),
-		}
-		var u domainHandleUndoLog
-		u.begin(dm)
-		u.recordGlobalKeyBeforeWrite(tree, scopedGlobalKey{key: gkA})
-		tree.globalKeys[scopedGlobalKey{key: gkA}] = 1
-		u.undoSetFrameGK(gkA, 1)
-		u.undoSetRef(rA, 1)
-		u.undoSetOverflow(ovfA, 1)
-		u.undoSetText(txtA, 1)
-		u.undoSetScrollCtrl(ctrlA, 1)
-
-		// Zero-allocation check on mark().
-		allocs := testing.AllocsPerRun(100, func() {
-			_ = u.mark()
-		})
-		if allocs != 0 {
-			t.Fatalf("domainHandleUndoLog.mark() allocated %.1f allocs/op, want 0", allocs)
-		}
-		m := u.mark()
-
-		// Speculative writes after checkpoint.
-		u.recordGlobalKeyBeforeWrite(tree, scopedGlobalKey{key: gkB})
-		tree.globalKeys[scopedGlobalKey{key: gkB}] = 2
-		u.undoSetFrameGK(gkB, 2)
-		u.undoSetRef(rB, 2)
-		u.undoSetOverflow(ovfB, 2)
-		u.undoSetText(txtB, 2)
-		u.undoSetScrollCtrl(ctrlB, 2)
-
-		u.replayTo(tree, m)
-		if dm.frameGKs[gkA] != 1 || dm.frameRefs[rA] != 1 || dm.frameOverflow[ovfA] != 1 || dm.frameText[txtA] != 1 || dm.frameScroll[ctrlA] != 1 {
-			t.Fatal("replayTo(m) must preserve prefix writes before checkpoint")
-		}
-		if _, ok := dm.frameGKs[gkB]; ok {
-			t.Fatal("replayTo(m) must undo speculative gkB write")
-		}
-		if _, ok := dm.frameRefs[rB]; ok {
-			t.Fatal("replayTo(m) must undo speculative rB write")
-		}
-		if _, ok := dm.frameScroll[ctrlB]; ok {
-			t.Fatal("replayTo(m) must undo speculative ctrlB write")
-		}
-		if _, ok := tree.globalKeys[scopedGlobalKey{key: gkB}]; ok {
-			t.Fatal("replayTo(m) must undo speculative tree.globalKeys write")
-		}
-		// Negative mark clamp branch.
-		u.replayTo(tree, domainHandleUndoMark{gks: -1, frameGKs: -1, refs: -1, ovPendingRefs: -1, overflows: -1, texts: -1, scrollCtrls: -1, ovPendingScroll: -1})
-		if len(dm.frameGKs) != 0 || len(dm.frameRefs) != 0 {
-			t.Fatal("replayTo(negative) must clamp to 0 and revert all entries")
-		}
-
-		// Inner recovery merges surviving fallback bindings + tombstones into shared phase3bSeedSnap
-		// so a subsequent outer recovery sees the inner surviving fallback Ref/GK and rejects conflict!
-		rInnerFb := NewRef()
-		gkInnerFb := NewGlobalKey()
-		gkInnerOld := NewGlobalKey()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element { return Div().GlobalKey(gkInnerOld).ID("p12c-inner-body") },
-					func(_ error, _ func()) Element { return Div().Ref(rInnerFb).GlobalKey(gkInnerFb).ID("p12c-inner-fb") },
-				).ID("p12c-inner-eb"),
-				ErrorBoundary(
-					func(*Cx) Element { return Div().ID("p12c-sib-body") },
-					func(_ error, _ func()) Element { return Div().Ref(rInnerFb).ID("p12c-sib-fb-dup") },
-				).ID("p12c-sib-eb"),
-			),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    false,
-			VerifyIncrementalSet: true,
-		})
-		defer hc.Close()
-
-		tr := hc.liveTree()
-		innerEBID, _ := tr.lookupByID("p12c-inner-eb")
-		sibEBID, _ := tr.lookupByID("p12c-sib-eb")
-		p := hc.win.pipeline
-		tx := &presentRestartState{tombstoneGKs: map[GlobalKey]struct{}{gkA: {}}}
-		seedSnap := &phase3bSeedSnap{
-			frameGKs:  map[GlobalKey]NodeID{gkInnerOld: tr.arena.resolve(innerEBID).children[0].id, gkB: NodeID(999999)},
-			frameRefs: map[*Ref]NodeID{rA: NodeID(999999)}, // dead ID pruned during sync
-		}
-		p.frameRecoveryRounds = 0
-		if err := p.recoverBoundaryTxWithSeed(tr.arena.resolve(innerEBID), errors.New("inner-boom"), hc.app.Theme(), tr.effectiveLayoutDir(), seedMainOnly, nil, tx, nil, seedSnap); err != nil {
-			t.Fatalf("inner recoverBoundaryTxWithSeed failed: %v", err)
-		}
-		if _, ok := seedSnap.frameRefs[rInnerFb]; !ok {
-			t.Fatal("inner recovery must merge surviving fallback Ref into phase3bSeedSnap")
-		}
-		if _, ok := seedSnap.frameGKs[gkInnerFb]; !ok {
-			t.Fatal("inner recovery must merge surviving fallback GlobalKey into phase3bSeedSnap")
-		}
-		if seedSnap.frameGKs[gkA] != 0 {
-			t.Fatalf("seedSnap must preserve tombstone gkA=0, got %d", seedSnap.frameGKs[gkA])
-		}
-		// Subsequent recovery on sibling boundary using the same seedSnap must see rInnerFb and fail with errDuplicateRef!
-		sibErr := p.recoverBoundaryTxWithSeed(tr.arena.resolve(sibEBID), errors.New("sib-boom"), hc.app.Theme(), tr.effectiveLayoutDir(), seedMainOnly, nil, tx, nil, seedSnap)
-		if !errors.Is(sibErr, errDuplicateRef) {
-			t.Fatalf("subsequent recovery sharing seedSnap must reject duplicate rInnerFb, got %v", sibErr)
-		}
-
-		// Also verify syncPhase3bSeedSnapAfterRecovery deletes dead GK/Ref entries and handles nil dst maps.
-		deadSnap := &phase3bSeedSnap{
-			frameGKs:  map[GlobalKey]NodeID{gkB: NodeID(999999)},
-			frameRefs: map[*Ref]NodeID{rA: NodeID(999999)},
-		}
-		liveID := tr.arena.resolve(innerEBID).children[0].id
-		syncSt := &phase1State{
-			activeNodes: map[NodeID]struct{}{liveID: {}},
-			seenGlobalKeys: map[GlobalKey]NodeID{
-				gkB:       NodeID(999999),
-				gkInnerFb: liveID,
-			},
-			seenRefs: map[*Ref]NodeID{
-				rA:       NodeID(999999),
-				rInnerFb: liveID,
-			},
-		}
-		syncPhase3bSeedSnapAfterRecovery(tr, syncSt, deadSnap)
-		if _, ok := deadSnap.frameGKs[gkB]; ok {
-			t.Fatal("syncPhase3bSeedSnapAfterRecovery must delete dead GK entry")
-		}
-		if _, ok := deadSnap.frameRefs[rA]; ok {
-			t.Fatal("syncPhase3bSeedSnapAfterRecovery must delete dead Ref entry")
-		}
-		if deadSnap.frameGKs[gkInnerFb] != liveID || deadSnap.frameRefs[rInnerFb] != liveID {
-			t.Fatal("syncPhase3bSeedSnapAfterRecovery must merge live entries")
-		}
-		// Nil frameGKs / frameRefs live-entry init branches.
-		emptySnap := &phase3bSeedSnap{}
-		syncPhase3bSeedSnapAfterRecovery(tr, &phase1State{
-			activeNodes:    map[NodeID]struct{}{liveID: {}},
-			seenGlobalKeys: map[GlobalKey]NodeID{gkInnerFb: liveID},
-			seenRefs:       map[*Ref]NodeID{rInnerFb: liveID},
-		}, emptySnap)
-		if emptySnap.frameGKs[gkInnerFb] != liveID || emptySnap.frameRefs[rInnerFb] != liveID {
-			t.Fatalf("syncPhase3bSeedSnapAfterRecovery must init nil maps for live GK/Ref, got gk=%d ref=%d", emptySnap.frameGKs[gkInnerFb], emptySnap.frameRefs[rInnerFb])
-		}
-		emptyTombSnap := &phase3bSeedSnap{}
-		syncPhase3bSeedSnapAfterRecovery(tr, &phase1State{
-			seenGlobalKeys: map[GlobalKey]NodeID{gkA: 0},
-		}, emptyTombSnap)
-		if v, ok := emptyTombSnap.frameGKs[gkA]; !ok || v != 0 {
-			t.Fatalf("syncPhase3bSeedSnapAfterRecovery must init frameGKs for tombstone, got ok=%v v=%d", ok, v)
-		}
-	})
 }
 
 func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
@@ -1363,32 +1187,6 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 			if !errors.Is(outerOvErr, errDuplicateRef) {
 				t.Fatalf("overlay inner fallback reusing clean VS1 Ref must fail with errDuplicateRef, got %v", outerOvErr)
 			}
-
-			// Cover buildPhase3bEscapeSeedSnap edge branches: st.tombstoneGKs != empty when !dmReady,
-			// nil map lazy-init in setSnapMapIfMissing, nil/dead child in fillPhase3bSnapBeforeCutoff,
-			// and overlay domain traversal without hitting cutoffNode.
-			gkTomb := NewGlobalKey()
-			p := hc.win.pipeline
-			stTomb := &presentRestartState{tombstoneGKs: map[GlobalKey]struct{}{gkTomb: {}}}
-			snapMain := p.buildPhase3bEscapeSeedSnap(stTomb, nil, nil, domainHandleMaps{}, false, nil)
-			if v, ok := snapMain.frameGKs[gkTomb]; !ok || v != 0 {
-				t.Fatalf("buildPhase3bEscapeSeedSnap must seed st.tombstoneGKs=0, got ok=%v v=%d", ok, v)
-			}
-			emptySnap := &phase3bSeedSnap{}
-			addNodeHandlesToSnapIfMissing(emptySnap, &RenderNode{
-				id:   501,
-				kind: kindDiv,
-				cold: &nodeCold{globalKey: gkTomb, ref: rOvPrior},
-			})
-			if emptySnap.frameGKs[gkTomb] != 501 || emptySnap.frameRefs[rOvPrior] != 501 {
-				t.Fatal("setSnapMapIfMissing must lazily init nil maps")
-			}
-			ovFake := &RenderNode{
-				id:       600,
-				kind:     kindOverlay,
-				children: []*RenderNode{nil, {id: 601, kind: kindDiv, flags: flagDead}, {id: 602, kind: kindDiv}},
-			}
-			p.fillPhase3bSnapBeforeCutoff(&phase3bSeedSnap{}, ovFake, 600, nil)
 		})
 	})
 
@@ -1508,22 +1306,6 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 			if _, err := hc2.liveTree().lookupByID("p15a2-fb-reuse-unvisited"); err != nil {
 				t.Fatalf("expected in-row fallback reusing unvisited GK to mount cleanly: %v", err)
 			}
-
-			// Cover recordAuditFailureTombstones direct edge branches: nil/stolen child skip & nil frameGKs init.
-			p := hc2.win.pipeline
-			fakeHost := &RenderNode{id: 700, kind: kindVirtualScroll}
-			fakeBN := &RenderNode{
-				id:        701,
-				kind:      kindErrorBoundary,
-				parentPtr: fakeHost,
-				children:  []*RenderNode{nil},
-			}
-			p.recordAuditFailureTombstones(fakeBN, fakeHost, nil, &phase3bSeedSnap{}, nil, &presentRestartState{})
-			nilSnap := &phase3bSeedSnap{}
-			p.recordPhase3bSnapTombstone(gkVisited2, nilSnap, nil, &presentRestartState{})
-			if v, ok := nilSnap.frameGKs[gkVisited2]; !ok || v != 0 {
-				t.Fatalf("recordPhase3bSnapTombstone must init nil frameGKs, got ok=%v v=%d", ok, v)
-			}
 		})
 
 		t.Run("escape_out_of_host_tombstones_all_mounted_rows", func(t *testing.T) {
@@ -1594,15 +1376,6 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 			if !errors.Is(outerErr, errDuplicateGlobalKey) {
 				t.Fatalf("expected errDuplicateGlobalKey when escape fallback reuses mountedRow GK, got %v", outerErr)
 			}
-			// Cover walkAll !isOwnedLiveChild guard (stolen/dead mountedRow skipped).
-			hc.win.pipeline.recordAuditFailureTombstones(
-				nil,
-				&RenderNode{id: 710, kind: kindVirtualScroll},
-				&virtualScrollCold{mountedRows: []virtualRowEntry{{nodeID: NodeID(999999)}}},
-				&phase3bSeedSnap{},
-				nil,
-				&presentRestartState{},
-			)
 		})
 	})
 
@@ -1760,25 +1533,6 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 		}
 		if start := p.scrollCmdAncestorWalkStart(cmdToHidden, outerNode); start != row0Node.parentPtr {
 			t.Fatalf("P2-D: scrollCmdAncestorWalkStart = %v, want row0.parentPtr %v", start, row0Node.parentPtr)
-		}
-
-		// P2-C: syncPhase3bSeedSnapAfterRecovery sweeps dead entries NOT present in st.seen*, while keeping tombstone 0.
-		gkTomb := NewGlobalKey()
-		gkUnseenDead := NewGlobalKey()
-		rUnseenDead := NewRef()
-		snapSweep := &phase3bSeedSnap{
-			frameGKs:  map[GlobalKey]NodeID{gkTomb: 0, gkUnseenDead: NodeID(888888)},
-			frameRefs: map[*Ref]NodeID{rUnseenDead: NodeID(888888)},
-		}
-		syncPhase3bSeedSnapAfterRecovery(tr, &phase1State{}, snapSweep)
-		if v, ok := snapSweep.frameGKs[gkTomb]; !ok || v != 0 {
-			t.Fatalf("P2-C: tombstone 0 must be preserved, got ok=%v v=%d", ok, v)
-		}
-		if _, ok := snapSweep.frameGKs[gkUnseenDead]; ok {
-			t.Fatal("P2-C: unseen dead GK entry must be swept")
-		}
-		if _, ok := snapSweep.frameRefs[rUnseenDead]; ok {
-			t.Fatal("P2-C: unseen dead Ref entry must be swept")
 		}
 
 		// P2-E: projectRevealTargetAcrossScrollWithOffset uses explicit projected offsetX rather than stale sc.offset.X.

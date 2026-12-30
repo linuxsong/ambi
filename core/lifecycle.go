@@ -110,6 +110,7 @@ type boundarySeedMode uint8
 const (
 	seedMainOnly boundarySeedMode = iota
 	seedAllActiveOverlays
+	seedAllLiveTree
 )
 
 func (p *framePipeline) recoverBoundaryTx(
@@ -122,20 +123,6 @@ func (p *framePipeline) recoverBoundaryTx(
 	tx *presentRestartState,
 	extraPurged *purgedFaultMeta,
 ) error {
-	return p.recoverBoundaryTxWithSeed(bn, err, baseTheme, baseDir, seedMode, s, tx, extraPurged, nil)
-}
-
-func (p *framePipeline) recoverBoundaryTxWithSeed(
-	bn *RenderNode,
-	err error,
-	baseTheme *Theme,
-	baseDir LayoutDirection,
-	seedMode boundarySeedMode,
-	s *overlayScratch,
-	tx *presentRestartState,
-	extraPurged *purgedFaultMeta,
-	seedSnap *phase3bSeedSnap,
-) error {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
@@ -145,8 +132,7 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
 	oldChildren := bn.children
-	deferDetach := seedSnap != nil && seedSnap.deferDetachBoundaryID == bn.id
-	if !deferDetach && tx != nil && enclosingOverlay(bn) != nil {
+	if tx != nil && enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
 		collectPurgedFaultMeta(oldChildren, bn.id, nil, &meta)
@@ -162,15 +148,12 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 		}
 	}
 	tx.purgeBuiltOverlaysInSubtree(oldChildren)
+	var unmountedOld []*RenderNode
 	if s != nil {
-		p.purgeSubtreeFromOverlayMaps(oldChildren, s)
+		unmountedOld = collectLiveSubtreeNodes(oldChildren)
+		purgeDeadOrUnmountedFromOverlayMaps(p.tree, s, unmountedOld)
 	}
-	if seedSnap != nil {
-		purgeSubtreeFromDomainMaps(oldChildren, seedSnap.asDomainMaps(), nil)
-	}
-	if !deferDetach {
-		p.stageSubtreeUnmount(oldChildren)
-	}
+	p.stageSubtreeUnmount(oldChildren)
 	bn.children = nil
 	b.failed = true
 	b.err = err
@@ -198,16 +181,7 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	if seedSnap != nil {
-		p.seedBoundaryMapsFromPhase3bSnap(st, tx, seedSnap)
-	} else {
-		p.seedBoundaryMaps(st, seedMode, s, tx)
-	}
-	if deferDetach {
-		for _, old := range oldChildren {
-			p.tree.releaseFailedSubtree(st, old, bn)
-		}
-	}
+	p.seedBoundaryMaps(st, seedMode, s, tx)
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
@@ -218,22 +192,16 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 		for gk, id := range st.seenGlobalKeys {
 			if id == 0 {
 				p.recordOverlayTombstone(gk, s, tx)
-				continue
-			}
-			if s != nil {
-				if _, active := st.activeNodes[id]; active {
-					s.frameGKs[gk] = id
-				}
 			}
 		}
 		if s != nil {
-			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
-			syncOverlayScratchScrollControllersAfterRecovery(p.tree, bn, st, s)
-		}
-		if seedSnap != nil {
-			syncPhase3bSeedSnapAfterRecovery(p.tree, st, seedSnap)
+			purgeDeadOrUnmountedFromOverlayMaps(p.tree, s, nil)
+			if bn.flags&flagDead == 0 {
+				publishLiveSubtreeToOverlayMaps(p.tree, s, enclosingOverlayID(bn), bn.children)
+			}
 		}
 		tx.importPhase1FaultTracking(st)
+		markHandleOwnershipChanged(tx)
 		if tx != nil {
 			tx.markNeedLiveRefCommit()
 			tx.markNeedLiveScrollCtrlCommit()
@@ -261,176 +229,38 @@ func (p *framePipeline) recoverBoundaryTxWithSeed(
 	return nil
 }
 
-func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
-	inOverlay := enclosingOverlay(bn) != nil
-	for r, id := range st.seenRefs {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameRefs, r)
-			if inOverlay {
-				delete(s.ovPendingRefs, r)
-			}
-			continue
-		}
-		s.frameRefs[r] = id
-		if _, active := st.activeNodes[id]; inOverlay && active {
-			s.ovPendingRefs[r] = id
-		}
-	}
-	for os, id := range st.seenOverflowStates {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameOverflowStates, os)
-			continue
-		}
-		s.frameOverflowStates[os] = id
-	}
-	for ts, id := range st.seenTextStates {
-		if t.arena.resolve(id) == nil {
-			delete(s.seenTextStates, ts)
-			continue
-		}
-		s.seenTextStates[ts] = id
-	}
-}
-
-func syncOverlayScratchScrollControllersAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
-	inOverlay := enclosingOverlay(bn) != nil
-	for c, id := range st.seenScrollControllers {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameScrollControllers, c)
-			if inOverlay {
-				delete(s.ovPendingScrollControllers, c)
-			}
-			continue
-		}
-		s.frameScrollControllers[c] = id
-		if _, active := st.activeNodes[id]; inOverlay && active {
-			s.ovPendingScrollControllers[c] = id
-		}
-	}
-}
-
-func (p *framePipeline) seedBoundaryMapsFromPhase3bSnap(st *phase1State, tx *presentRestartState, snap *phase3bSeedSnap) {
-	t := p.tree
-	for gk, id := range snap.frameGKs {
-		if id == 0 || t.arena.resolve(id) != nil {
-			st.seenGlobalKeys[gk] = id
-		}
-	}
-	for r, id := range snap.frameRefs {
-		if t.arena.resolve(id) != nil {
-			st.recordSeenRef(r, id)
-		}
-	}
-	for os, id := range snap.frameOverflow {
-		if t.arena.resolve(id) != nil {
-			st.recordSeenOverflowState(os, id)
-		}
-	}
-	for ts, id := range snap.frameText {
-		if t.arena.resolve(id) != nil {
-			st.recordSeenTextState(ts, id)
-		}
-	}
-	for c, id := range snap.frameScroll {
-		if t.arena.resolve(id) != nil {
-			st.recordSeenScrollController(c, id)
-		}
-	}
-	if tx != nil {
-		for gk := range tx.tombstoneGKs {
-			st.seenGlobalKeys[gk] = 0
-		}
-	}
-}
-
-func syncSeedSnapMap[K comparable](t *treeStore, dst *map[K]NodeID, seen map[K]NodeID, active map[NodeID]struct{}) {
-	for k, id := range seen {
-		if t.arena.resolve(id) == nil {
-			if *dst != nil {
-				delete(*dst, k)
-			}
-			continue
-		}
-		if _, isActive := active[id]; !isActive {
-			continue
-		}
-		if *dst == nil {
-			*dst = make(map[K]NodeID, 4)
-		}
-		(*dst)[k] = id
-	}
-	for k, id := range *dst {
-		if t.arena.resolve(id) == nil {
-			delete(*dst, k)
-		}
-	}
-}
-
-func syncPhase3bSeedSnapAfterRecovery(t *treeStore, st *phase1State, snap *phase3bSeedSnap) {
-	for gk, id := range st.seenGlobalKeys {
-		if id == 0 {
-			if snap.frameGKs == nil {
-				snap.frameGKs = make(map[GlobalKey]NodeID, 4)
-			}
-			snap.frameGKs[gk] = 0
-			continue
-		}
-		if t.arena.resolve(id) == nil {
-			if snap.frameGKs != nil && snap.frameGKs[gk] == id {
-				delete(snap.frameGKs, gk)
-			}
-			continue
-		}
-		if _, isActive := st.activeNodes[id]; isActive {
-			if snap.frameGKs == nil {
-				snap.frameGKs = make(map[GlobalKey]NodeID, 4)
-			}
-			snap.frameGKs[gk] = id
-		}
-	}
-	for gk, id := range snap.frameGKs {
-		if id != 0 && t.arena.resolve(id) == nil {
-			delete(snap.frameGKs, gk)
-		}
-	}
-	syncSeedSnapMap(t, &snap.frameRefs, st.seenRefs, st.activeNodes)
-	syncSeedSnapMap(t, &snap.frameOverflow, st.seenOverflowStates, st.activeNodes)
-	syncSeedSnapMap(t, &snap.frameText, st.seenTextStates, st.activeNodes)
-	syncSeedSnapMap(t, &snap.frameScroll, st.seenScrollControllers, st.activeNodes)
-}
-
 func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
-	if s != nil {
+	if s != nil && seedMode != seedAllLiveTree {
 		maps.Copy(st.seenGlobalKeys, s.frameGKs)
 		for r, id := range s.frameRefs {
-			if p.tree.arena.resolve(id) != nil {
+			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
 				st.recordSeenRef(r, id)
 			}
 		}
 		for os, id := range s.frameOverflowStates {
-			if p.tree.arena.resolve(id) != nil {
+			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
 				st.recordSeenOverflowState(os, id)
 			}
 		}
 		for ts, id := range s.seenTextStates {
-			if p.tree.arena.resolve(id) != nil {
+			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
 				st.recordSeenTextState(ts, id)
 			}
 		}
 		for c, id := range s.frameScrollControllers {
-			if p.tree.arena.resolve(id) != nil {
+			if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
 				st.recordSeenScrollController(c, id)
 			}
 		}
 		return
 	}
-	includeActiveOverlays := seedMode == seedAllActiveOverlays
+	includeDeferred := seedMode == seedAllActiveOverlays || seedMode == seedAllLiveTree
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
 			return
 		}
-		// Record the overlay host's own GlobalKey/Ref before deciding whether to descend into its content.
+		// Record the overlay host's own handles before deciding whether to descend into its content.
 		if gk := n.globalKey(); gk.Valid() {
 			st.seenGlobalKeys[gk] = n.id
 		}
@@ -447,7 +277,7 @@ func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedM
 			st.recordSeenScrollController(c, n.id)
 		}
 		if n.isDeferredReconcileHost() {
-			if !includeActiveOverlays {
+			if !includeDeferred {
 				return
 			}
 			if n.isOverlayHost() {

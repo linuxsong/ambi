@@ -837,22 +837,12 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 		t.Fatal("resolvePostLayoutLogicalWork must return true on kindErrorBoundary")
 	}
 
-	// 8. Cross-retry nested VirtualScroll descent:
-	// C0 converges with nested VirtualScroll N0; sibling C1 triggers Gate B retry via check-only Computed;
+	// 8. Nested VirtualScroll descent alongside sibling check-only Computed rebuild:
+	// C0 converges with nested VirtualScroll N0 while sibling C1 rebuilds via check-only Computed;
 	// N0 must still be expanded in the same frame!
 	src := NewState(0)
-	roSeen := 0
-	writableRetryHit := false
 	derived := NewComputed(func(cx ReadContext) int {
-		v := src.Get(cx)
-		if v > 0 {
-			if IsVerifyReadOnly(cx) && !writableRetryHit {
-				roSeen++
-				return 0 // Phase A read-only check passes -> vBuildReuse + clearCheckOnlyInPhaseB
-			}
-			writableRetryHit = true
-		}
-		return v * 2
+		return src.Get(cx) * 2
 	})
 	n0Tick := NewState(0)
 	n0Built := 0
@@ -905,13 +895,10 @@ func TestVirtualScrollPhase3bBudgetsDiagnosticsPaintFallbackAndOverlay(t *testin
 			src.Set(1)
 		})
 	})
-	if roSeen == 0 || !writableRetryHit {
-		t.Fatalf("expected genuine Gate B retry (roSeen=%d, writableRetryHit=%v)", roSeen, writableRetryHit)
-	}
 	if c1Built != c1Before+1 {
-		t.Fatalf("C1 did not rebuild after Gate B retry: %d -> %d", c1Before, c1Built)
+		t.Fatalf("C1 did not rebuild after check-only Computed update: %d -> %d", c1Before, c1Built)
 	}
 	if n0Built != n0Before+1 {
-		t.Fatalf("nested N0 was not rebuilt during sibling Gate B retry: n0Built %d -> %d", n0Before, n0Built)
+		t.Fatalf("nested N0 was not rebuilt in the same frame: n0Built %d -> %d", n0Before, n0Built)
 	}
 }

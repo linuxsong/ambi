@@ -1119,6 +1119,25 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, sk
 	}
 }
 
+func (p *framePipeline) undoScrollOffsetAndPinForNode(st *presentRestartState, id NodeID) {
+	if p == nil || st == nil || !id.Valid() {
+		return
+	}
+	u := &st.scrollUndo
+	for i := range u.offsetsLen {
+		if u.offsetsBuf[i].nodeID == id {
+			p.restoreScrollOffsetUndo(u.offsetsBuf[i], nil)
+			return
+		}
+	}
+	for i := range u.offsetsExt {
+		if u.offsetsExt[i].nodeID == id {
+			p.restoreScrollOffsetUndo(u.offsetsExt[i], nil)
+			return
+		}
+	}
+}
+
 func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets []NodeID) {
 	if slices.Contains(skipOffsets, o.nodeID) {
 		return

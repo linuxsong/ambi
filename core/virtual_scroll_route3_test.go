@@ -712,10 +712,10 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 		sPep := &overlayScratch{}
 		sPep.ensureMaps()
 		txPep := &presentRestartState{}
-		hcPep.win.pipeline.recoverPostLayoutPanic(nil, nil, nil, phaseErrorPanic{nodeID: ebPepNode.id, err: errors.New("pep-live-eb")}, sPep, txPep)
+		hcPep.win.pipeline.recoverBoundaryCascadeTxWithMode(ebPepNode, errors.New("pep-live-eb"), hcPep.app.Theme(), trPep.effectiveLayoutDir(), seedAllLiveTree, sPep, txPep, nil)
 		hcPep.Frame()
 		if pepCaught == nil || !strings.Contains(pepCaught.Error(), "pep-live-eb") {
-			t.Fatalf("expected recoverPostLayoutPanic to resolve live pep.nodeID inclusive onto pep-eb, got %v", pepCaught)
+			t.Fatalf("expected recoverBoundaryCascadeTxWithMode to route live node inclusive onto pep-eb, got %v", pepCaught)
 		}
 	})
 
@@ -773,7 +773,7 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 			t.Fatalf("expected outer-reconcile-existing-fb rendered: %v", err)
 		}
 
-		// Also cover nil/dead row root defense in validateVirtualRowRootInTx.
+		// Also cover nil/dead row root defense in validateVirtualRowRootInStep1.
 		for _, tc := range []struct {
 			name string
 			row  *RenderNode
@@ -784,10 +784,10 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 			var caught any
 			func() {
 				defer func() { caught = recover() }()
-				validateVirtualRowRootInTx(&phase1State{}, &RenderNode{}, tc.row)
+				validateVirtualRowRootInStep1(&phase1State{}, &RenderNode{}, tc.row)
 			}()
 			if err, ok := caught.(error); !ok || !errors.Is(err, errDuplicateGlobalKey) {
-				t.Fatalf("validateVirtualRowRootInTx(%s) panic = %v, want errDuplicateGlobalKey", tc.name, caught)
+				t.Fatalf("validateVirtualRowRootInStep1(%s) panic = %v, want errDuplicateGlobalKey", tc.name, caught)
 			}
 		}
 	})
@@ -843,28 +843,11 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 		ovID := enclosingOverlayID(outerNode)
 
 		st := &presentRestartState{}
-		localSt := newPhase1State(tr)
-		localSt.baseCx = tr.baseCx()
-		tx := &virtualContainerTx{localSt: localSt}
-		if fbErr := hc.win.pipeline.recoverSingleRowBoundaryInTx(st, outerNode, errors.New("remap-outer-boom"), tx); fbErr != nil {
-			t.Fatalf("recoverSingleRowBoundaryInTx failed: %v", fbErr)
+		if fbErr := hc.win.pipeline.recoverBoundaryTx(outerNode, errors.New("remap-outer-boom"), hc.app.Theme(), tr.effectiveLayoutDir(), seedAllLiveTree, nil, st, nil); fbErr != nil {
+			t.Fatalf("recoverBoundaryTx failed: %v", fbErr)
 		}
-		if len(st.purgedRefHosts) != 0 {
-			t.Fatalf("st.purgedRefHosts mutated prematurely before commit: %+v", st.purgedRefHosts)
-		}
-		if got := localSt.purgedRefHosts[rowRef]; got != ovID {
-			t.Fatalf("expected localSt.purgedRefHosts[rowRef] = ovID(%d), got %d", ovID, got)
-		}
-		dm := domainHandleMaps{
-			frameGKs:      make(map[GlobalKey]NodeID),
-			frameRefs:     make(map[*Ref]NodeID),
-			frameOverflow: make(map[*OverflowState]NodeID),
-			frameText:     make(map[*TextFieldState]NodeID),
-			frameScroll:   make(map[*ScrollController]NodeID),
-		}
-		hc.win.pipeline.finalizeVirtualStage2LocalState(st, nil, dm, localSt)
 		if got := st.purgedRefHosts[rowRef]; got != ovID {
-			t.Fatalf("expected st.purgedRefHosts[rowRef] = ovID(%d) on commit, got %d", ovID, got)
+			t.Fatalf("expected st.purgedRefHosts[rowRef] = ovID(%d), got %d", ovID, got)
 		}
 	})
 }
@@ -1113,15 +1096,10 @@ func TestVirtualScrollRoute3PostGateBRetryOverlayAndBudget(t *testing.T) {
 		txtOv := NewTextFieldState("ov-retry")
 		ctrlOv := NewScrollController()
 		src := NewState(0)
-		roSeen := 0
 		writableHit := false
 		comp := NewComputed(func(rc ReadContext) int {
 			v := src.Get(rc)
 			if v > 0 {
-				if IsVerifyReadOnly(rc) && !writableHit {
-					roSeen++
-					return 0
-				}
 				writableHit = true
 			}
 			return v
@@ -1168,13 +1146,13 @@ func TestVirtualScrollRoute3PostGateBRetryOverlayAndBudget(t *testing.T) {
 
 		hc.Run(func(any) { src.Set(1) })
 		if ovErr != nil {
-			t.Fatalf("overlay Gate B retry must not self-conflict on handles: %v", ovErr)
+			t.Fatalf("overlay check-only rebuild must not self-conflict on handles: %v", ovErr)
 		}
-		if roSeen == 0 || !writableHit {
-			t.Fatalf("expected genuine Overlay Gate B retry (roSeen=%d, writableHit=%v)", roSeen, writableHit)
+		if !writableHit {
+			t.Fatal("expected check-only Computed evaluation on Overlay VirtualScroll rebuild")
 		}
 		if _, err := hc.Inspect("ov-retry-row-1"); err != nil {
-			t.Fatalf("expected updated row after Overlay Gate B retry: %v", err)
+			t.Fatalf("expected updated row after Overlay check-only rebuild: %v", err)
 		}
 	})
 }
@@ -1251,85 +1229,55 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 		t.Fatalf("expected top-level VS ref (%d) and child overlay ref (%d) preserved", outerRef.NodeID(), childOvRef.NodeID())
 	}
 
-	// White-box verification of purgeDomainVirtualRowsFromOverlayMaps:
-	// preserves top-level VS host handles, does not penetrate child overlay children,
-	// and does NOT clear child overlay placedReady/ovProcessed/cleanVerified!
+	// White-box verification of purgeDeadOrUnmountedFromOverlayMaps:
+	// purges only entries targeting actuallyUnmounted or dead/nil nodes, while
+	// preserving live mappings transferred to another Overlay and GlobalKey tombstones.
 	tr := hc.liveTree()
 	if len(tr.overlays) < 2 {
 		t.Fatalf("expected at least 2 overlays (parent + child), got %d", len(tr.overlays))
 	}
-	parentOv := tr.arena.resolve(tr.overlays[0])
 	childOv := tr.arena.resolve(tr.overlays[1])
 	topVSID := outerRef.NodeID()
 	childBodyID := childOvRef.NodeID()
 	rowNode := tr.arena.resolve(topVSID).virtualCold().mountedRows[0].nodeID
 	rowNodePtr := tr.arena.resolve(rowNode)
 	rowDummyRef := NewRef()
-	rowNodePtr.ensureCold().ref = rowDummyRef
-	// Also test a child Overlay host INSIDE the mounted row:
-	// purgeVirtualRowSubtreeFromDomainMaps clears the host's own handle, stops (does NOT penetrate children),
-	// and does NOT clear placedReady/ovProcessed/cleanVerified!
-	inRowOvHost := tr.arena.alloc()
-	inRowOvHost.kind = kindOverlay
-	inRowOvHost.parentPtr = rowNodePtr
-	inRowOvHostRef := NewRef()
-	inRowOvHost.ensureCold().ref = inRowOvHostRef
-	inRowOvChild := tr.arena.alloc()
-	inRowOvChild.kind = kindDiv
-	inRowOvChild.parentPtr = inRowOvHost
-	inRowOvChildRef := NewRef()
-	inRowOvChild.ensureCold().ref = inRowOvChildRef
-	inRowOvHost.children = []*RenderNode{inRowOvChild}
-	rowNodePtr.children = append(rowNodePtr.children, inRowOvHost)
+	transferredRef := NewRef()
+	tombGK := NewGlobalKey()
 
 	s := &overlayScratch{}
 	s.ensureMaps()
+	s.frameGKs[tombGK] = 0
 	s.frameRefs[outerRef] = topVSID
 	s.frameRefs[childOvRef] = childBodyID
 	s.frameRefs[rowDummyRef] = rowNode
 	s.ovPendingRefs[rowDummyRef] = rowNode
-	s.frameRefs[inRowOvHostRef] = inRowOvHost.id
-	s.frameRefs[inRowOvChildRef] = inRowOvChild.id
+	// Simulate transferredRef already taken over by live childOv body (not in actuallyUnmounted).
+	s.frameRefs[transferredRef] = childBodyID
+	s.ovPendingRefs[transferredRef] = childBodyID
 	s.placedReady[childOv.id] = struct{}{}
 	s.ovProcessed[childOv.id] = struct{}{}
 	s.cleanVerified[childOv.id] = struct{}{}
-	s.placedReady[inRowOvHost.id] = struct{}{}
-	s.ovProcessed[inRowOvHost.id] = struct{}{}
-	s.cleanVerified[inRowOvHost.id] = struct{}{}
 
-	hc.win.pipeline.purgeDomainVirtualRowsFromOverlayMaps(parentOv, s)
-	rowNodePtr.cold.ref = nil
-	rowNodePtr.children = rowNodePtr.children[:len(rowNodePtr.children)-1]
-	inRowOvHost.children = nil
-	markNodeDead(tr, inRowOvChild)
-	markNodeDead(tr, inRowOvHost)
+	purgeDeadOrUnmountedFromOverlayMaps(tr, s, []*RenderNode{rowNodePtr})
 
 	if _, ok := s.frameRefs[rowDummyRef]; ok {
-		t.Fatal("expected mounted row ref purged from s.frameRefs")
+		t.Fatal("expected unmounted row ref purged from s.frameRefs")
 	}
 	if _, ok := s.ovPendingRefs[rowDummyRef]; ok {
-		t.Fatal("expected mounted row ref purged from s.ovPendingRefs")
+		t.Fatal("expected unmounted row ref purged from s.ovPendingRefs")
 	}
-	if _, ok := s.frameRefs[inRowOvHostRef]; ok {
-		t.Fatal("expected in-row child overlay host's own handle purged from s.frameRefs")
+	if s.frameRefs[transferredRef] != childBodyID || s.ovPendingRefs[transferredRef] != childBodyID {
+		t.Fatal("valid mapping already owned by another live Overlay must be preserved")
 	}
-	if s.frameRefs[inRowOvChildRef] != inRowOvChild.id {
-		t.Fatal("in-row child overlay's children must NOT be penetrated or purged")
-	}
-	if _, ok := s.placedReady[inRowOvHost.id]; !ok {
-		t.Fatal("in-row child overlay placedReady must NOT be cleared")
-	}
-	if _, ok := s.ovProcessed[inRowOvHost.id]; !ok {
-		t.Fatal("in-row child overlay ovProcessed must NOT be cleared")
-	}
-	if _, ok := s.cleanVerified[inRowOvHost.id]; !ok {
-		t.Fatal("in-row child overlay cleanVerified must NOT be cleared")
+	if v, ok := s.frameGKs[tombGK]; !ok || v != 0 {
+		t.Fatalf("GlobalKey tombstone 0 must be preserved, got ok=%v v=%d", ok, v)
 	}
 	if s.frameRefs[outerRef] != topVSID {
-		t.Fatal("top-level VS host handle must NOT be purged by purgeDomainVirtualRowsFromOverlayMaps")
+		t.Fatal("top-level VS host handle must NOT be purged")
 	}
 	if s.frameRefs[childOvRef] != childBodyID {
-		t.Fatal("child overlay content handle must NOT be penetrated or purged")
+		t.Fatal("child overlay content handle must NOT be purged")
 	}
 	if _, ok := s.placedReady[childOv.id]; !ok {
 		t.Fatal("child overlay placedReady must NOT be cleared")
@@ -1457,19 +1405,17 @@ func TestVirtualScrollRoute3DeepCmdAppliedAndDepth18Settle(t *testing.T) {
 		if d16Node.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 || d17Node.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
 			t.Fatalf("expected depth >= 16 dirty bits cleared: d16=%#x d17=%#x", d16Node.dirty, d17Node.dirty)
 		}
-		// Clean up synthetic node before Close.
-		// Also test auditSubtreeHandlesReadOnly with penetrateNestedVirtual=true and incAudit!=nil!
+		// Clean up synthetic node before Close and verify final handle scan accepts clean nested node.
 		d17Row := tr.arena.alloc()
 		d17Row.kind = kindDiv
 		d17Row.parentPtr = d17Node
 		d17Row.ensureCold().ref = NewRef()
 		d17Node.children = []*RenderNode{d17Row}
 		d16Node.virtualCold().mountedRows = []virtualRowEntry{{index: 0, rowKind: vRowInt, nodeID: d17Node.id}}
-		penPass := vsDFSPassState{scopeRoot: tr.rootNode(), requireFullHandleAudit: false}
-		if hc.win.pipeline.auditContainerReadOnlyAndCommit(&presentRestartState{}, nil, &penPass, d16Node, true) {
-			t.Fatal("penetrating read-only audit on clean nested synthetic node should not trigger restart")
+		auditSt := &presentRestartState{deferredHandleAuditNeeded: true}
+		if hc.win.pipeline.validateFinalLiveTreeUniqueHandles(auditSt) {
+			t.Fatal("final handle scan on clean nested synthetic node should not trigger restart")
 		}
-		hc.win.pipeline.postLayoutScratch.resetDomain()
 		d16Node.virtualCold().mountedRows = nil
 		d17Node.children = nil
 		markNodeDead(tr, d17Row)
@@ -2077,52 +2023,6 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 	})
 }
 
-func TestVirtualScrollRoute3CompareTreeDFSOrderAndSlowPath33(t *testing.T) {
-	// Build a tree with depth 32 (stack path) and depth 36 (>= 33 heap fallback slow path).
-	buildChain := func(parent *RenderNode, startID NodeID, length int) (*RenderNode, NodeID) {
-		cur := parent
-		nextID := startID
-		for range length {
-			n := &RenderNode{id: nextID, parentPtr: cur}
-			nextID++
-			if cur != nil {
-				cur.children = append(cur.children, n)
-			}
-			cur = n
-		}
-		return cur, nextID
-	}
-
-	root := &RenderNode{id: 1}
-	// Left branch: total chain length from leaf to root == 32 (fits exactly in [32]*RenderNode stack buffer).
-	leftLeaf, nextID := buildChain(root, 2, 31)
-	// Right branch: total chain length from leaf to root == 36 (triggers >= 33 heap fallback!).
-	rightLeaf, nextID := buildChain(root, nextID, 35)
-	// Give leftLeaf a child so rightLeaf vs leftLeaf's ancestor also tests strict ancestor < descendant at depth >= 33.
-	rightMid := rightLeaf.parentPtr.parentPtr
-
-	if got := compareTreeDFSOrder(leftLeaf, leftLeaf); got != 0 {
-		t.Fatalf("compareTreeDFSOrder(self, self) = %d, want 0", got)
-	}
-	if got := compareTreeDFSOrder(leftLeaf, rightLeaf); got >= 0 {
-		t.Fatalf("expected leftLeaf (depth 32) < rightLeaf (depth 36), got %d", got)
-	}
-	if got := compareTreeDFSOrder(rightLeaf, leftLeaf); got <= 0 {
-		t.Fatalf("expected rightLeaf > leftLeaf, got %d", got)
-	}
-	if got := compareTreeDFSOrder(rightMid, rightLeaf); got >= 0 {
-		t.Fatalf("expected strict ancestor rightMid < rightLeaf, got %d", got)
-	}
-	if got := compareTreeDFSOrder(rightLeaf, rightMid); got <= 0 {
-		t.Fatalf("expected descendant rightLeaf > rightMid, got %d", got)
-	}
-	// Disconnected roots fallback compares NodeID deterministically.
-	orphan := &RenderNode{id: nextID}
-	if got := compareTreeDFSOrder(root, orphan); got >= 0 {
-		t.Fatalf("expected disconnected root(1) < orphan(%d), got %d", orphan.id, got)
-	}
-}
-
 func TestVirtualScrollPrepB38aSeams(t *testing.T) {
 	t.Run("builditem_captured_cx_expires_and_clears_readtarget_and_blocks_expired_task_after", func(t *testing.T) {
 		var staleCx *Cx
@@ -2452,38 +2352,6 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		hc.Run(func(any) { count.Set(0) })
 		if len(vc.freeRowSubs) == 0 || vc.freeRowSubs[len(vc.freeRowSubs)-1] != capturedSub {
 			t.Fatalf("expected capturedSub recycled into vc.freeRowSubs, got len=%d", len(vc.freeRowSubs))
-		}
-
-		// Direct pre-teardown check (R5 P2-2 anti-false-green): run Stage 1 plan + panic + rollbackSingleVirtualScrollStage1
-		// directly while the VirtualScroll container is still live (zero teardownOnDead assistance) and verify
-		// capturedSub was immediately aborted and cleared!
-		vsNode := tr.arena.resolve(vsID)
-		savedCount := vc.itemCount
-		savedBuild := vc.buildItem
-		vc.itemCount = 1
-		vc.buildItem = func(vctx *VirtualScrollContext, _ int) Element {
-			_ = dep.Get(vctx)
-			panic("direct-stage1-boom")
-		}
-		var directPlan virtualContainerPlan
-		hc.win.pipeline.planVirtualScrollContainer(vsNode, 1, &directPlan)
-		var directCaught any
-		func() {
-			defer func() { directCaught = recover() }()
-			hc.win.pipeline.planVirtualScrollStage1(hc.win.pipeline.buildPostLayoutBaseCx(), &directPlan)
-		}()
-		if directCaught == nil {
-			t.Fatal("expected direct Stage 1 BuildItem panic")
-		}
-		if len(directPlan.items) != 1 || directPlan.items[0].newSub != capturedSub {
-			t.Fatalf("expected item.newSub assigned to pooled capturedSub BEFORE BuildItem panic, got %+v", directPlan.items)
-		}
-		rollbackSingleVirtualScrollStage1(&directPlan)
-		vc.itemCount = savedCount
-		vc.buildItem = savedBuild
-		if directPlan.items[0].newSub != nil || capturedSub.recording || len(capturedSub.nextReads.reads) != 0 || len(capturedSub.deps) != 0 {
-			t.Fatalf("rollbackSingleVirtualScrollStage1 failed to abort pooled newSub prior to teardown: newSub=%v recording=%v nextReads=%d deps=%d",
-				directPlan.items[0].newSub, capturedSub.recording, len(capturedSub.nextReads.reads), len(capturedSub.deps))
 		}
 
 		// Frame 3: re-grow to 1 row and panic inside BuildItem after reading dep (end-to-end verification).

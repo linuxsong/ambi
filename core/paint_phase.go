@@ -1482,7 +1482,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	origClip Rect,
 	tx *presentRestartState,
 ) error {
-	const seedMode = seedAllActiveOverlays
+	const seedMode = seedAllLiveTree
 	wasCollapsed := n.flags&flagCollapsed != 0
 	committed := false
 	defer func() {
@@ -1510,6 +1510,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.overlayUnmountedInPaint = true
 	}
 	hadDeferredHost := hadOverlay || subtreeContainsDeferredReconcileHost(n)
+	hadHandles := subtreeHasAnyHandle(n.children)
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
@@ -1524,7 +1525,11 @@ func (p *framePipeline) runFallbackInPaintTx(
 			return styleErr
 		}
 	}
-	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow {
+	crossLayerHandlesChanged := tx != nil &&
+		(p.tree.virtualScrollCount > 0 || p.tree.overlayHostCount > 0) &&
+		(hadHandles || subtreeHasAnyHandle(n.children))
+	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow || crossLayerHandlesChanged {
+		markHandleOwnershipChanged(tx)
 		flags := dirtyLayout | dirtyPaint | dirtySummary
 		if inVirtualRow {
 			flags |= dirtyStyle

@@ -15,21 +15,14 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 	c1Version := NewState(0)
 	gkC1 := NewGlobalKey()
 	refC1 := NewRef()
-	gateROSeen := 0
-	gateBPanicked := false
-	tripped := false
+	panicked := false
 	c1Stage2Runs := 0
 	var caught error
 	app := NewApp()
 
 	c0Comp := NewComputed(func(rc ReadContext) int {
 		if trigger.Get(rc) {
-			if IsVerifyReadOnly(rc) && !tripped {
-				gateROSeen++
-				return 0 // Pass Phase A read-only check so C0 enters vBuildReuse + Gate B
-			}
-			tripped = true
-			gateBPanicked = true
+			panicked = true
 			panic("gate-b-c0-boom")
 		}
 		return 0
@@ -86,11 +79,11 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 		})
 	})
 
-	if gateROSeen == 0 || !gateBPanicked {
-		t.Fatalf("expected C0 to pass Phase A read-only check and panic in writable Gate B (roSeen=%d, panicked=%v)", gateROSeen, gateBPanicked)
+	if !panicked {
+		t.Fatal("expected C0 check-only Computed to panic")
 	}
 	if c1Stage2Runs != 1 {
-		t.Fatalf("expected C1 Stage 2 to run exactly once without collateral rollback from C0 Gate B panic, got c1Stage2Runs=%d", c1Stage2Runs)
+		t.Fatalf("expected C1 to run once without collateral rollback from C0 panic, got c1Stage2Runs=%d", c1Stage2Runs)
 	}
 	if caught == nil || !strings.Contains(caught.Error(), "gate-b-c0-boom") {
 		t.Fatalf("expected C0 ErrorBoundary to catch gate-b-c0-boom, got %v", caught)
@@ -1559,59 +1552,9 @@ func TestVirtualScrollR1P1Blueprint617OverflowPhaseAPanicZeroMutation(t *testing
 	if !refOv.NodeID().Valid() || !tree.scrollControllers[ctrlOv].Valid() {
 		t.Fatal("expected overflow #256 handles mounted")
 	}
-	origGKLen := len(tree.globalKeys)
-	origRefID := tree.refs[refOv]
-	origOvfID := tree.overflowStates[ovfOv]
-	origTxtID := tree.textFieldHosts[txtOv].nodeID
-	origCtrlID := tree.scrollControllers[ctrlOv]
 
-	p := hc.win.pipeline
-	sc := &p.postLayoutScratch
-	sc.resetDomain()
-	dm := domainHandleMaps{
-		frameGKs:        make(map[GlobalKey]NodeID),
-		frameRefs:       make(map[*Ref]NodeID),
-		ovPendingRefs:   make(map[*Ref]NodeID),
-		frameOverflow:   make(map[*OverflowState]NodeID),
-		frameText:       make(map[*TextFieldState]NodeID),
-		frameScroll:     make(map[*ScrollController]NodeID),
-		ovPendingScroll: make(map[*ScrollController]NodeID),
-	}
-	sc.domainHandles = dm
-	sc.domainHandlesReady = true
-	batch0 := findFirstVirtualScrollNode(tree.rootNode())
-	if batch0 == nil {
-		t.Fatal("expected first VirtualScroll node")
-	}
 	tripBatch0.Set(true)
 	tickAll.Set(1)
-	pass := vsDFSPassState{
-		scopeRoot:              tree.rootNode(),
-		scale:                  1,
-		requireFullHandleAudit: true,
-	}
-	var plan virtualContainerPlan
-	planCaught := p.planSingleContainerPhaseA(&pass, batch0, &plan)
-	if planCaught != nil {
-		t.Fatalf("expected planSingleContainerPhaseA to succeed before Stage 1 BuildItem panic, got %v", planCaught)
-	}
-	phaseACaught := p.buildSingleContainerStage1PhaseA(&plan)
-	rollbackSingleVirtualScrollStage1(&plan)
-	if phaseACaught == nil {
-		t.Fatal("expected Phase A panic on batch0, got nil")
-	}
-	if len(dm.frameGKs) != 0 || len(dm.frameRefs) != 0 || len(dm.ovPendingRefs) != 0 ||
-		len(dm.frameOverflow) != 0 || len(dm.frameText) != 0 || len(dm.frameScroll) != 0 || len(dm.ovPendingScroll) != 0 {
-		t.Fatalf("Phase A panic mutated domain handle maps: gks=%d refs=%d ovRefs=%d ovf=%d txt=%d scroll=%d ovScroll=%d",
-			len(dm.frameGKs), len(dm.frameRefs), len(dm.ovPendingRefs), len(dm.frameOverflow), len(dm.frameText), len(dm.frameScroll), len(dm.ovPendingScroll))
-	}
-	if len(tree.globalKeys) != origGKLen || tree.refs[refOv] != origRefID ||
-		tree.overflowStates[ovfOv] != origOvfID || tree.textFieldHosts[txtOv].nodeID != origTxtID ||
-		tree.scrollControllers[ctrlOv] != origCtrlID {
-		t.Fatal("Phase A panic mutated authoritative handle tables")
-	}
-	sc.resetDomain()
-
 	hc.Frame()
 	if caught == nil || !strings.Contains(caught.Error(), "batch0-phase-a-boom") {
 		t.Fatalf("expected batch[0] ErrorBoundary to recover Phase A panic, got %v", caught)
@@ -2282,15 +2225,10 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 
 	t.Run("overflow_256_preserves_gate_b_retry_host_for_next_frame", func(t *testing.T) {
 		src := NewState(0)
-		roSeen := 0
 		writableHit := false
 		comp := NewComputed(func(rc ReadContext) int {
 			v := src.Get(rc)
 			if v > 0 {
-				if IsVerifyReadOnly(rc) && !writableHit {
-					roSeen++
-					return 0
-				}
 				writableHit = true
 			}
 			return v * 10
@@ -2339,8 +2277,8 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 				retryTick.Set(1)
 			})
 		})
-		if roSeen == 0 || !writableHit {
-			t.Fatalf("expected C0 to trigger Gate B retry alongside >256 overflow (roSeen=%d, writableHit=%v)", roSeen, writableHit)
+		if !writableHit {
+			t.Fatal("expected C0 check-only Computed rebuild alongside >256 overflow")
 		}
 		if !hc.win.pipeline.hasUnsettledFrameWork() {
 			t.Fatal("expected unsettled frame work for retryHost + overflow")
@@ -2359,15 +2297,10 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		tickB := NewState(0)
 		retrySrc := NewState(0)
 		nestedTick := NewState(0)
-		roSeen := 0
 		writableHit := false
 		retryComp := NewComputed(func(rc ReadContext) int {
 			v := retrySrc.Get(rc)
 			if v > 0 {
-				if IsVerifyReadOnly(rc) && !writableHit {
-					roSeen++
-					return 0
-				}
 				writableHit = true
 			}
 			return v
@@ -2390,13 +2323,12 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			return Column(kids...)
 		}
 
-		// Two 255-container batches consume 510 Stage 2 units; third overlay has 2 containers:
-		// C1 (Gate B retry -> attempt 0 consumes 511, retry attempt 1 consumes 512) followed by
-		// C0 (contains nested N0) -> C0 hits 512+1 > 512 truncation and descends budgetTruncated
-		// into nested N0, preserving both C0 and N0 dirty for next frame!
+		// Two batches (256 + 255 = 511) plus C1 in the third overlay consume all 512
+		// per-frame Stage 2 units, so C0 (containing nested N0) hits 512+1 > 512
+		// truncation and descends budgetTruncated into nested N0, preserving both dirty.
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: Column(
-				makeSimpleBatch(255, tickA),
+				makeSimpleBatch(256, tickA),
 				Overlay(OverlaySpec{
 					Position: &Point{X: 1, Y: 1},
 					Content:  func(*Cx) Element { return makeSimpleBatch(255, tickB) },
@@ -2456,8 +2388,8 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 				nestedTick.Set(1)
 			})
 		})
-		if roSeen == 0 || !writableHit {
-			t.Fatalf("expected Gate B retry to push frameStage2Count over 512 (roSeen=%d, writableHit=%v)", roSeen, writableHit)
+		if !writableHit {
+			t.Fatal("expected C1 check-only Computed rebuild to consume the 512th budget slot")
 		}
 		if !hc.win.pipeline.hasUnsettledFrameWork() {
 			t.Fatal("expected unsettled frame work after >512 budget exceeded with nested VirtualScroll")
@@ -2494,35 +2426,32 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		tree := hc.liveTree()
 		vsNode := findFirstVirtualScrollNode(tree.rootNode())
 
-		// 1. auditContainerReadOnlyAndCommit skips nil/dead hosts.
-		deadHost := &RenderNode{flags: flagDead}
+		// 1. validateFinalLiveTreeUniqueHandles skips when deferredHandleAuditNeeded is false
+		// and re-panics uncatchable cross-app OverflowState panic when enabled.
 		auditSt := &presentRestartState{}
-		auditPass := vsDFSPassState{scopeRoot: tree.rootNode(), requireFullHandleAudit: true}
-		if p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, nil, true) || p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, deadHost, true) {
-			t.Fatal("nil/dead hosts must not trigger restart")
+		if p.validateFinalLiveTreeUniqueHandles(auditSt) {
+			t.Fatal("deferredHandleAuditNeeded=false must not trigger restart")
 		}
-		p.postLayoutScratch.resetDomain()
-
-		// 2. auditContainerReadOnlyAndCommit re-panics uncatchable cross-app OverflowState panic.
 		otherApp := NewApp()
 		foreignOvf := NewOverflowState()
 		foreignOvf.ownerApp = otherApp
 		rowNode := tree.arena.resolve(vsNode.virtualCold().mountedRows[0].nodeID)
 		rowNode.kind = kindOverflowRow
 		rowNode.ensureCold().overflow = &overflowCold{state: foreignOvf}
+		auditSt.markHandleOwnershipChanged()
 		var uncatchable any
 		func() {
 			defer func() { uncatchable = recover() }()
-			_ = p.auditContainerReadOnlyAndCommit(auditSt, nil, &auditPass, vsNode, true)
+			_ = p.validateFinalLiveTreeUniqueHandles(auditSt)
 		}()
-		p.postLayoutScratch.resetDomain()
+		p.postLayoutScratch.clearAuditMaps()
 		rowNode.kind = kindDiv
 		rowNode.cold.overflow = nil
 		if !isUncatchablePanic(uncatchable) {
 			t.Fatalf("expected uncatchable cross-app panic re-thrown, got %T(%v)", uncatchable, uncatchable)
 		}
 
-		// 3. assignRowKeysSteadyWindow returns false when a mounted row has rowKind != vRowKey.
+		// 2. assignRowKeysSteadyWindow returns false when a mounted row has rowKind != vRowKey.
 		vc := vsNode.virtualCold()
 		items := make([]virtualRowPlanItem, 1)
 		matchedOld := make([]bool, len(vc.mountedRows))
@@ -2531,7 +2460,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			t.Fatal("expected assignRowKeysSteadyWindow to return false when mounted row has vRowInt")
 		}
 
-		// 4. finalizeVirtualStage2LocalState purges unmounted overlay hosts from st.builtOverlays.
+		// 3. finalizeVirtualStep1LocalState purges unmounted overlay hosts from st.builtOverlays.
 		var ovHost *RenderNode
 		for _, ch := range rowNode.children {
 			if ch != nil && ch.isOverlayHost() {
@@ -2545,16 +2474,9 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		st := &presentRestartState{}
 		st.markBuiltOverlay(ovHost.id)
 		localSt := &phase1State{detachedRoots: []*RenderNode{ovHost}}
-		dm := domainHandleMaps{
-			frameGKs:      make(map[GlobalKey]NodeID),
-			frameRefs:     make(map[*Ref]NodeID),
-			frameOverflow: make(map[*OverflowState]NodeID),
-			frameText:     make(map[*TextFieldState]NodeID),
-			frameScroll:   make(map[*ScrollController]NodeID),
-		}
-		p.finalizeVirtualStage2LocalState(st, nil, dm, localSt)
+		p.finalizeVirtualStep1LocalState(st, nil, localSt)
 		if st.hasBuiltOverlay(ovHost.id) {
-			t.Fatalf("expected finalizeVirtualStage2LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
+			t.Fatalf("expected finalizeVirtualStep1LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}
 	})
 }

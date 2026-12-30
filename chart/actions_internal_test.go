@@ -417,12 +417,14 @@ func TestStalePlotCachePieRadiiAndNonFiniteAnchors(t *testing.T) {
 		if got := comp.plotForEvent(m2, core.Size{Width: 300, Height: 200}); got == p1 {
 			t.Fatal("stale cached plot reused for a different model")
 		}
-		st := xyInteractState{hovering: true, hoverIdx: 0, ax: p1.px[0] + 1}
-		if ends := comp.resolveClickEnds(m2, 0, st); !slices.Equal(ends, m2.endTimes) {
-			t.Fatalf("resolveClickEnds reused stale model buckets: %v, want %v", ends, m2.endTimes)
+		// bucketEnds uses the committed hoverBucketLayer directly (single source of truth),
+		// independent of whether lastPlotModel matches m.
+		st := xyInteractState{hovering: true, hoverIdx: 0, hoverBucketLayer: 1, ax: p1.px[0] + 1}
+		if ends := st.bucketEnds(m2); !slices.Equal(ends, ends2) {
+			t.Fatalf("bucketEnds mismatch on model swap: %v, want %v", ends, ends2)
 		}
-		if ends := comp.resolveClickEnds(m1, 0, st); !slices.Equal(ends, ends1) {
-			t.Fatalf("resolveClickEnds missed matching model bucket: %v, want %v", ends, ends1)
+		if ends := st.bucketEnds(m1); !slices.Equal(ends, ends1) {
+			t.Fatalf("bucketEnds mismatch on matching model: %v, want %v", ends, ends1)
 		}
 	})
 

@@ -474,6 +474,96 @@ func TestTooltipContentAndAllMissingAndBarsPointerEnd(t *testing.T) {
 		}
 		mustVerifyIncremental(t, h)
 	})
+
+	t.Run("overlapping_buckets_skip_paint_enter_uses_single_source", func(t *testing.T) {
+		short, long := testBaseTime.Add(4*time.Minute), testBaseTime.Add(8*time.Minute)
+		for _, tc := range []struct {
+			name      string
+			longFirst bool
+		}{
+			{"short_first", false},
+			{"long_first", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var tipH, clickH chart.Hover
+				shortLayer := chart.Bars(chart.S("short", []float64{1})).Until([]time.Time{short})
+				longLayer := chart.Bars(chart.S("long", []float64{2})).Until([]time.Time{long})
+				layers := []chart.Layer{shortLayer, longLayer}
+				if tc.longFirst {
+					layers = []chart.Layer{longLayer, shortLayer}
+				}
+				layers = append(layers, chart.Tooltip().Content(func(_ *core.Cx, hv chart.Hover) core.Element {
+					tipH = hv
+					return core.Text(hv.Label)
+				}))
+				root := chart.XY().ID("ov").XTime([]time.Time{testBaseTime}).Padding(0, 0, 0, 0).
+					Layers(layers...).
+					OnClick(func(_ *core.Cx, hv chart.Hover) { clickH = hv }).
+					Element()
+				h := newHeadlessVerify(t, root, dev.WithSize(400, 250))
+				info, err := dev.Inspect(h, "ov")
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.Focus(info.NodeID)
+				pt := plotMidPointX(t, h, "ov", 0.25) // inside overlap [09:00, 09:04)
+				// Send PointerMove without Settle so Enter runs through skipPaint=true
+				// flush (new model built without Paint updating lastPlotModel).
+				h.SendPointer(core.PointerEvent{
+					Phase:     core.PointerMove,
+					Type:      core.PointerMouse,
+					PointerID: core.MousePointerID,
+					Position:  pt,
+				})
+				h.SendKey(core.KeyEvent{Key: core.KeyEnter})
+				h.Settle()
+				if !clickH.End.Equal(short) || !tipH.End.Equal(short) {
+					t.Fatalf("%s: expected narrow bucket end %v, got tip=%v click=%v", tc.name, short, tipH.End, clickH.End)
+				}
+				if tipH.Label != clickH.Label || !strings.HasSuffix(tipH.Label, "09:04") {
+					t.Fatalf("%s: tip label=%q click label=%q", tc.name, tipH.Label, clickH.Label)
+				}
+				mustVerifyIncremental(t, h)
+			})
+		}
+	})
+
+	t.Run("bars_and_lines_hide_all_bars_preserves_endtimes", func(t *testing.T) {
+		starts := []time.Time{testBaseTime, testBaseTime.Add(10 * time.Minute)}
+		ends := []time.Time{testBaseTime.Add(4 * time.Minute), testBaseTime.Add(14 * time.Minute)}
+		var tipH chart.Hover
+		root := chart.XY().ID("bl").XTime(starts).Legend(chart.Bottom).Padding(0, 0, 0, 0).Layers(
+			chart.Bars(chart.S("bars", []float64{1, 2})).Until(ends),
+			chart.Lines(chart.S("line", []float64{3, 4})),
+			chart.Tooltip().Content(func(_ *core.Cx, hv chart.Hover) core.Element {
+				tipH = hv
+				return core.Text(hv.Label)
+			}),
+		).Element()
+		h := newHeadlessVerify(t, root, dev.WithSize(400, 250))
+		// Hide the sole bar series via Shift-click on legend/0 so only line remains.
+		leg0, err := dev.InspectPath(h, "bl/legend/0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		clickAtMod(h, leg0.VisibleRect.Center(), core.ModifierShift)
+		info, err := dev.Inspect(h, "bl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Focus(info.NodeID)
+		h.Press(core.KeyRight)
+		if !tipH.End.Equal(ends[0]) {
+			t.Fatalf("after hiding all bars, tooltip End = %v, want preserved %v", tipH.End, ends[0])
+		}
+		if !strings.Contains(tipH.Label, "09:04") {
+			t.Fatalf("after hiding all bars, tooltip label = %q, want bucket end 09:04", tipH.Label)
+		}
+		if n, _ := h.Find("bl"); !strings.Contains(n.Value(), "09:04") {
+			t.Fatalf("after hiding all bars, semantic value = %q, want bucket end 09:04", n.Value())
+		}
+		mustVerifyIncremental(t, h)
+	})
 }
 
 func TestInteractiveLegendWithModifiersAndReset(t *testing.T) {

@@ -362,8 +362,7 @@ func (comp *xyComponent) buildView(cx *core.Cx, base *model) core.Element {
 		sem.OnActivate(func(cx *core.Cx) {
 			cur := comp.interact.Peek().clampToCount(m.n)
 			if i := cur.current(m.n); i >= 0 {
-				clickEnds := comp.resolveClickEnds(m, i, cur)
-				m.onClick(cx, m.hoverWithEnds(i, clickEnds))
+				m.onClick(cx, m.hoverWithEnds(i, cur.bucketEnds(m)))
 			}
 		})
 	}
@@ -507,15 +506,6 @@ func (comp *xyComponent) plotForEvent(m *model, sz core.Size) *plot {
 		return comp.lastPlot
 	}
 	return m.layoutAnchor(sz.Width, sz.Height, comp.padMetrics.Peek())
-}
-
-func (comp *xyComponent) resolveClickEnds(m *model, i int, st xyInteractState) []time.Time {
-	if st.hovering && m.buckets && m.hit == nil && comp.lastPlot != nil && comp.lastPlotModel == m {
-		if b := comp.lastPlot.bucketAt(m, i, st.ax); b != nil {
-			return b
-		}
-	}
-	return m.endTimes
 }
 
 func (m *model) tooltipAnchor(st xyInteractState, i int, box plotBoxState, pm padMetricsState) (x, y float32, ok bool) {
@@ -742,8 +732,7 @@ func (comp *xyComponent) handleKey(cx *core.Cx, m *model, ev core.KeyEvent) bool
 		if m.onClick == nil || i < 0 {
 			return false
 		}
-		ends := comp.resolveClickEnds(m, i, cur)
-		m.onClick(cx, m.hoverWithEnds(i, ends))
+		m.onClick(cx, m.hoverWithEnds(i, cur.bucketEnds(m)))
 		return true
 	case core.KeyEscape:
 		return comp.handleEscapeKey(cur)

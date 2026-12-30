@@ -204,7 +204,7 @@ func TestReversedTimeDomainBucketsAndWithHiddenEndTimes(t *testing.T) {
 		t.Fatalf("reversed bucket 0 midpoint hit = (%d, %v), want (0, true)", got, hit)
 	}
 
-	// Hiding first layer updates cp.endTimes to second layer's ends; hiding all sets nil.
+	// Hiding first layer updates cp.endTimes to second layer's ends; hiding all bar layers preserves m.endTimes.
 	if !slices.Equal(m.endTimes, ends1) {
 		t.Fatalf("initial endTimes = %v, want %v", m.endTimes, ends1)
 	}
@@ -213,7 +213,7 @@ func TestReversedTimeDomainBucketsAndWithHiddenEndTimes(t *testing.T) {
 		t.Fatalf("after hiding first layer endTimes = %v, want %v", onlySecond.endTimes, ends2)
 	}
 	noneVisible := m.withHidden([]bool{true, true})
-	if noneVisible.endTimes != nil {
-		t.Fatalf("after hiding all bar layers endTimes = %v, want nil", noneVisible.endTimes)
+	if !slices.Equal(noneVisible.endTimes, ends1) {
+		t.Fatalf("after hiding all bar layers endTimes = %v, want preserved %v", noneVisible.endTimes, ends1)
 	}
 }

@@ -1210,17 +1210,20 @@ func (m *model) withHidden(mask []bool) *model {
 	cp.series = keep(m.series)
 	cp.layers = make([]rlayer, len(m.layers))
 	cp.isolated = false
-	cp.endTimes = nil
+	var firstVisibleEnds []time.Time
 	for i, l := range m.layers {
 		l.series = keep(l.series)
 		if l.kind == kLines && !l.points && !l.noMarks {
 			l.isolated = hasIsolated(l.series)
 			cp.isolated = cp.isolated || l.isolated
 		}
-		if l.kind == kBars && cp.endTimes == nil && len(l.series) > 0 && len(l.ends) > 0 {
-			cp.endTimes = l.ends
+		if l.kind == kBars && firstVisibleEnds == nil && len(l.series) > 0 && len(l.ends) > 0 {
+			firstVisibleEnds = l.ends
 		}
 		cp.layers[i] = l
+	}
+	if firstVisibleEnds != nil {
+		cp.endTimes = firstVisibleEnds
 	}
 	cp.hidden = nil
 	for _, s := range m.series {

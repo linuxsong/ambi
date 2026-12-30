@@ -140,12 +140,13 @@ type bundleManifest struct {
 }
 
 type bundleAssetsPayload struct {
-	Worker         string `json:"worker"`
-	GPUExecutor    string `json:"gpuExecutor"`
-	WebGL2Executor string `json:"webgl2Executor"`
-	WebGL2Shaders  string `json:"webgl2Shaders"`
-	WasmExec       string `json:"wasmExec"`
-	AppWasm        string `json:"appWasm"`
+	Worker         string             `json:"worker"`
+	GPUExecutor    string             `json:"gpuExecutor"`
+	WebGL2Executor string             `json:"webgl2Executor"`
+	WebGL2Shaders  string             `json:"webgl2Shaders"`
+	WasmExec       string             `json:"wasmExec"`
+	AppWasm        string             `json:"appWasm"`
+	Agent          *bundleAgentConfig `json:"agent,omitempty"`
 }
 
 func lookupAssetDef(logicalName string) (bundleAssetDef, bool) {
@@ -267,8 +268,15 @@ func RenderIndexHTMLWithMode(title string, mode BundleMode) []byte {
 // (falling back to logical names). Production bundles with a content-hashed
 // app.wasm emit a matching fetch preload hint and #ambi-bundle-assets map.
 func RenderIndexHTMLWithAssets(title string, mode BundleMode, assetNames map[string]string) []byte {
+	return renderIndexHTMLWithAgent(title, mode, assetNames, nil)
+}
+
+func renderIndexHTMLWithAgent(title string, mode BundleMode, assetNames map[string]string, agentCfg *bundleAgentConfig) []byte {
 	if title == "" {
 		title = "ambi"
+	}
+	if mode == ModeProd {
+		agentCfg = nil
 	}
 	resolve := func(logical string) string {
 		if n := assetNames[logical]; n != "" {
@@ -285,6 +293,7 @@ func RenderIndexHTMLWithAssets(title string, mode BundleMode, assetNames map[str
 		WebGL2Shaders:  "./" + resolve("webgl2_shaders_gen.mjs"),
 		WasmExec:       "./" + resolve("wasm_exec.js"),
 		AppWasm:        "./" + appWasmFile,
+		Agent:          agentCfg,
 	}
 	assetsJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -907,17 +916,31 @@ func NewHandler(files BundleFiles) http.Handler {
 
 // NewHandlerWithMode serves "/" and the eight static bundle assets resolved
 // via resolveAssetFilename according to mode (bundle-manifest.json and all
-// other paths, including stale unhashed prod names, return 404).
+// other paths, including stale unhashed prod names and /__ambi/agent/*, return 404).
 func NewHandlerWithMode(files BundleFiles, mode BundleMode) http.Handler {
+	return newHandlerWithRelay(files, mode, nil)
+}
+
+func newHandlerWithRelay(files BundleFiles, mode BundleMode, relay *agentRelay) http.Handler {
+	if mode == ModeProd {
+		relay = nil
+	}
 	routes := make(map[string]assetRoute, len(bundleAssetDefs)+1)
 	for _, def := range bundleAssetDefs {
-		actualName, rt := buildAssetRoute(def, files, mode)
+		effective := files
+		if def.name == "index.html" && relay != nil {
+			effective.IndexHTML = injectAgentConfigIntoIndexHTML(files.IndexHTML, relay.clientConfig())
+		}
+		actualName, rt := buildAssetRoute(def, effective, mode)
 		routes["/"+actualName] = rt
 		if def.name == "index.html" {
 			routes["/"] = rt
 		}
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveAgentRoutes(relay, w, r) {
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 			return

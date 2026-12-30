@@ -357,6 +357,7 @@ func (tp *trayPanel) ShowAtTray(anchor *platform.TrayAnchor) {
 	if wasHidden {
 		tp.mapping.generation++
 		tp.hidden = false
+		tp.updateICFocus()
 		tp.p.x.mapWindow(tp.p.dpy, tp.id)
 	}
 	tp.p.x.raiseWindow(tp.p.dpy, tp.id)
@@ -387,19 +388,24 @@ func (tp *trayPanel) HidePanel() {
 	if tp.closed || tp.hidden {
 		return
 	}
-	tp.hidden = true
-	tp.mapping.generation++
-	gen := tp.mapping.generation
-	tp.clearAccessibilityAnnouncements()
-	tp.frameRequested = false
-	tp.contentLost = false
-	tp.resizePending = false
-	tp.clearPreedit()
+	var gen uint64
+	tp.retireIMEForBoundary(func() {
+		tp.hidden = true
+		tp.mapping.generation++
+		gen = tp.mapping.generation
+		tp.clearAccessibilityAnnouncements()
+		tp.frameRequested = false
+		tp.contentLost = false
+		tp.resizePending = false
+	})
+	if tp.hideTransitionAborted(gen) {
+		return
+	}
 	tp.resetPointerButtons()
 	if tp.p.xi != nil {
 		tp.p.xi.endWindowGestures(tp.window)
 	}
-	if tp.closed || !tp.hidden || tp.mapping.generation != gen || tp.p.ffiTripped() {
+	if tp.hideTransitionAborted(gen) {
 		return
 	}
 	tp.p.x.withdrawWindow(tp.p.dpy, tp.id, tp.p.x.defaultScreen(tp.p.dpy))

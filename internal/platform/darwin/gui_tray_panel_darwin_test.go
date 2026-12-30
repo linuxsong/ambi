@@ -584,8 +584,8 @@ func TestGUITrayPanel(t *testing.T) {
 			}
 			send(panel.view, "insertText:replacementRange:", attributed("你好"), noRange)
 			log := rec.takeLog()
-			if !slices.Contains(log, "preedit:nihao@5") || !slices.Contains(log, "text:你好") {
-				t.Errorf("panel IME log = %v, want preedit:nihao@5 and text:你好", log)
+			if !slices.Contains(log, "preedit:nihao@5") || !slices.Contains(log, "imecommit:你好") {
+				t.Errorf("panel IME log = %v, want preedit:nihao@5 and imecommit:你好", log)
 			}
 		})
 	})
@@ -839,8 +839,8 @@ func TestGUITrayPanelPeer(t *testing.T) {
 			t.Errorf("panel keys when peer had foreground = %+v, want down", rec.keys)
 		}
 		log := rec.takeLog()
-		if !slices.Contains(log, "preedit:py@2") || !slices.Contains(log, "text:拼") {
-			t.Errorf("peer IME log = %v, want preedit:py@2 and text:拼", log)
+		if !slices.Contains(log, "preedit:py@2") || !slices.Contains(log, "imecommit:拼") {
+			t.Errorf("peer IME log = %v, want preedit:py@2 and imecommit:拼", log)
 		}
 		panel.HidePanel()
 	})

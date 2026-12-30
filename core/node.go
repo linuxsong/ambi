@@ -59,7 +59,8 @@ const (
 	subHasPrivate subtreeFlags = 1 << iota
 	subHasOpaque
 	subHasFocus
-	subRovingActive // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
+	subRovingActive      // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
+	subHasSelectionScope // bit 4: subtree (self or descendants) contains at least one live SelectionScope or Selectable text
 )
 
 type nodeKind uint8
@@ -76,6 +77,7 @@ const (
 	kindCanvas
 	kindOverflowRow
 	kindTextLink
+	kindPinnedRow
 )
 
 func kindTagName(k nodeKind) string {
@@ -102,6 +104,8 @@ func kindTagName(k nodeKind) string {
 		return "overflow-row"
 	case kindTextLink:
 		return "link"
+	case kindPinnedRow:
+		return "pinned-row"
 	default:
 		return "node"
 	}
@@ -130,7 +134,7 @@ const (
 	flagStyleHidden                              // effective style-driven hidden (own or inherited, Phase 2 SSOT)
 	flagCollapsed                                // effective overflow-collapsed hidden (Phase 3a SSOT)
 	flagHasDragging                              // bit 19: node is the active in-app drag target (D4470 #4)
-	_                                            // bit 20: reserved for M1.4f flagStylePresented (keeps iota pure for iotamixing)
+	flagStylePresented                           // bit 20: node has been visually presented at least once
 	flagIgnorePointer                            // bit 21: skips pointer hit-testing for this node and its subtree (core.IgnorePointer)
 	flagRovingActive                             // bit 22: marks preferred roving tab-stop slot when ActiveRef is unset (core.RovingActive)
 	flagInteractionScope                         // bit 23: publishes this node's effective interaction flags to descendants
@@ -138,10 +142,26 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 reserved for M1.4h-1 / M1.6c-2 flagHasDragOver (D4473); bits 29..31 free.
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags.
 )
 
-const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable
+// flagHasDragOver marks a node currently highlighted as an active drag-over
+// target (shared across M1.6c-2 external drop and future M1.4h-1 in-app drop;
+// sole declaration site, written exclusively via inputRouter.syncDragOverFlag).
+const flagHasDragOver nodeFlags = 1 << 28
+
+// Explicit bit constants (no iota) for M1.5-rich-1b read-only text selection flags.
+const (
+	flagSelectableText    nodeFlags = 1 << 29 // TextElement.Selectable()
+	flagSelectionScope    nodeFlags = 1 << 30 // SelectionScope host
+	flagSelectionExcluded nodeFlags = 1 << 31 // SelectionExcluded barrier
+)
+
+func isFocusEligibleNode(n *RenderNode) bool {
+	return n != nil && n.flags&(flagSelectionScope|flagSelectableText) != 0
+}
+
+const summaryAffectingFlags = flagOpaque | flagPrivate | flagHidden | flagClips | flagScrollable | flagSelectableText | flagSelectionScope
 
 // RenderNode is the mutable retained UI tree node owned exclusively by the UI thread.
 // All pointer fields live in the first 32 bytes so Go GC ptrdata stays <= 32 B.
@@ -175,14 +195,41 @@ type nodeEnvScope struct {
 	equal func(a, b any) bool
 }
 
+type animChannelKind uint8
+
+const (
+	animChBg animChannelKind = iota
+	animChBorder
+	animChText
+	animChOpacity
+	animChScale
+	animChRotation
+	animChannelCount
+)
+
+type nodeAnimCold struct {
+	channels          [animChannelCount]animChannel
+	styleAllMotionVer uint64
+	styleMovementVer  uint64
+	targetResolved    resolvedStyle
+	targetRawText     Color
+	targetOpacity     float32
+	targetHasRawText  bool
+	hasTarget         bool
+}
+
 type themeScopeCold struct {
-	override *Theme
-	dep      *sourceCore
+	override          *Theme
+	presentedOverride *Theme
+	dep               *sourceCore
 }
 
 type dynamicStyleCold struct {
 	resolved         resolvedStyle
 	hasResolved      bool
+	hasEffOverride   bool
+	effScale         float32
+	effRotation      float32
 	lastRawTextColor Color
 	hasRawTextColor  bool
 	lastStateFlags   nodeFlags
@@ -220,6 +267,8 @@ type textCold struct {
 	lastBreakWords bool
 	lastRTL        bool
 	redacted       bool
+	textScaleFixed bool
+	lastEnv        textLayoutEnvSig
 	rich           *richTextCold
 }
 
@@ -251,6 +300,7 @@ type nodeCold struct {
 	styleChain    styleChain
 	paintBindings *PaintBindings
 	dynStyle      *dynamicStyleCold
+	anim          *nodeAnimCold
 
 	// Text payload.
 	text     *textCold
@@ -297,6 +347,9 @@ type nodeCold struct {
 
 	// Geometry and viewport visibility observer declarations and delivery state (nil when unobserved).
 	observer *observerCold
+
+	// PinnedRow sticky-column spec, synced binding, and committed previous-frame projection.
+	pinnedRow *pinnedRowCold
 }
 
 func (n *RenderNode) ensureCold() *nodeCold {
@@ -423,6 +476,13 @@ func (n *RenderNode) overflowCold() *overflowCold {
 	return n.cold.overflow
 }
 
+func (n *RenderNode) pinnedRowCold() *pinnedRowCold {
+	if n == nil || n.kind != kindPinnedRow || n.cold == nil {
+		return nil
+	}
+	return n.cold.pinnedRow
+}
+
 func (n *RenderNode) boundaryCold() *errorBoundaryCold {
 	if n == nil || n.kind != kindErrorBoundary || n.cold == nil {
 		return nil
@@ -430,17 +490,58 @@ func (n *RenderNode) boundaryCold() *errorBoundaryCold {
 	return n.cold.boundary
 }
 
+func styleSpecIsStaticOnly(spec *styleSpec) bool {
+	if spec == nil {
+		return true
+	}
+	if spec.states != nil {
+		return false
+	}
+	return spec.core.set[0]&sTransition == 0 || spec.core.transition <= 0
+}
+
+func chainIsStaticOnly(chain styleChain, paint *PaintBindings) bool {
+	if paint != nil || chain.s1 != nil || chain.more != nil {
+		return false
+	}
+	return styleSpecIsStaticOnly(chain.s0)
+}
+
 func (n *RenderNode) hasStaticStyleOnly() bool {
-	if n.declaredStyle.spec != nil && n.declaredStyle.spec.states != nil {
+	if n.declaredStyle.spec != nil && !styleSpecIsStaticOnly(n.declaredStyle.spec) {
 		return false
 	}
 	if n.cold == nil {
 		return true
 	}
-	if n.cold.paintBindings != nil || n.cold.styleChain.s1 != nil || n.cold.styleChain.more != nil {
+	return chainIsStaticOnly(n.cold.styleChain, n.cold.paintBindings)
+}
+
+func (n *RenderNode) hasInteractiveStates() bool {
+	if n == nil {
 		return false
 	}
-	return n.cold.styleChain.s0 == nil || n.cold.styleChain.s0.states == nil
+	if n.declaredStyle.spec != nil && n.declaredStyle.spec.states != nil {
+		return true
+	}
+	if n.cold == nil {
+		return false
+	}
+	c := &n.cold.styleChain
+	if c.s0 != nil && c.s0.states != nil {
+		return true
+	}
+	if c.s1 != nil && c.s1.states != nil {
+		return true
+	}
+	if c.more != nil {
+		for _, sp := range *c.more {
+			if sp != nil && sp.states != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (n *RenderNode) ensureDynStyle() *dynamicStyleCold {

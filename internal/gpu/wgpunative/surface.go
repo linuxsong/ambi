@@ -3,6 +3,7 @@
 package wgpunative
 
 import (
+	"fmt"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -53,10 +54,19 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 			result.AlphaModes = append(result.AlphaModes, webgpu.AlphaModeOpaque)
 		}
 	}
+	if len(result.Formats) > 0 {
+		result.ColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	}
 	return result
 }
 
 func (d *Device) ConfigureSurface(surface webgpu.Surface, config webgpu.SurfaceConfiguration) {
+	if config.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
+		if d.faults != nil {
+			d.faults.record(webgpu.WrapStage(webgpu.StageSurface, fmt.Errorf("wgpunative: unsupported surface color space %v", config.ColorSpace)), false)
+		}
+		return
+	}
 	d.fn.surfaceConfigure(uintptr(surface), &surfaceConfiguration{device: d.device, format: textureFormats[config.Format],
 		usage: uint64(config.Usage), width: config.Width, height: config.Height, alphaMode: alphaModes[config.AlphaMode], presentMode: presentModeFifo})
 }

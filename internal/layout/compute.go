@@ -72,7 +72,7 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 
 	style = &t.nodes[root].style
 	padding := resolveRectOrZero(style.Padding, availableWidth)
-	border := resolveRectOrZero(style.Border, availableWidth)
+	border, physBorder := resolveBorder(style.Border, availableWidth, t.activeRoundingScale)
 	margin := resolveRectOrZero(style.Margin, availableWidth)
 	var scrollbarSize Size[float32]
 	if style.Overflow.Y == OverflowScroll {
@@ -116,6 +116,10 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 		border:                 border,
 		margin:                 margin,
 	})
+	if style.Display == DisplayNone {
+		physBorder = Rect[int32]{}
+	}
+	t.setPhysBorder(root, physBorder)
 }
 
 // computeHiddenLayout gives a node and its descendants a zero layout while
@@ -125,6 +129,7 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 		n.evictedGen = t.nodes[n.parent].cacheGen
 	}
 	t.setUnroundedLayout(id, layoutWithOrder(0))
+	t.setPhysBorder(id, Rect[int32]{})
 	for _, child := range t.childIDs(id) {
 		t.computeChildLayout(child, hiddenLayoutInput)
 	}
@@ -142,31 +147,53 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 // parent's cumulative position, so subtrees where neither changed since the
 // last pass are skipped (unless a full pass is due).
 func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
-	t.roundLayoutInner(root, origin.X, origin.Y, scale, t.roundAll)
+	t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
+	t.roundLayoutInner(root, origin.X, origin.Y, float64(origin.X), float64(origin.Y), scale, float64(scale), t.roundAll, false)
 	t.roundAll = false
 }
 
 // roundLayoutInner reports whether a rounded layout in id's subtree changed,
-// and marks the nodes whose subtree's did (see ChangedSince).
-func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY, scale float32, all bool) bool {
+// and marks the nodes whose subtree's did (see ChangedSince). It also writes
+// integer physical border-box edges into t.physRects using float64 cumulative
+// origins so deep trees never accumulate float32 drift.
+func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY float32, cumulativeX64, cumulativeY64 float64, scale float32, scale64 float64, all, forcePhys bool) bool {
 	n := &t.nodes[id]
 	origin := Point[float32]{X: cumulativeX, Y: cumulativeY}
 	self := all || n.layoutChanged || !f32BitEq(n.roundScale, scale) || !pointBitEq(n.roundOrigin, origin)
-	if !self && !n.subtreeChanged {
+	if !self && !forcePhys && !n.subtreeChanged {
 		return false
 	}
 	unroundedChanged := n.layoutChanged
 	n.layoutChanged, n.subtreeChanged = false, false
 	changed := false
-	if self {
+	childForcePhys := forcePhys
+	nodeX64 := cumulativeX64 + float64(n.unrounded.location.X)
+	nodeY64 := cumulativeY64 + float64(n.unrounded.location.Y)
+	if self || forcePhys {
 		oldScale := n.roundScale
+		oldOrigin := n.roundOrigin
+		oldPhys := t.physRects[id]
+		newPhys := PhysRect{
+			X0: roundPhysCoord(nodeX64, scale64),
+			Y0: roundPhysCoord(nodeY64, scale64),
+			// Match the solver's float32(loc+size) for sibling end edges while
+			// preserving float64 cumulative origins across tree depth.
+			X1: roundPhysCoord(cumulativeX64+float64(n.unrounded.location.X+n.unrounded.size.Width), scale64),
+			Y1: roundPhysCoord(cumulativeY64+float64(n.unrounded.location.Y+n.unrounded.size.Height), scale64),
+		}
+		t.physRects[id] = newPhys
 		n.roundOrigin = origin
 		n.roundScale = scale
 		old := n.final
 		oldCollapsed := n.collapsed
 		roundInto(&n.final, &n.unrounded, cumulativeX, cumulativeY, scale)
 		n.collapsed = n.unroundedCollapsed
-		changed = oldScale <= 0 || !nodeLayoutBitEq(n.final, old) || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		changed = oldScale <= 0 || !nodeLayoutBitEq(n.final, old) || newPhys != oldPhys || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		// Propagate physical recomputation if the ancestor moved or changed
+		// scale, even if float32 rounding absorbed the delta in child origins.
+		if unroundedChanged || !pointBitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
+			childForcePhys = true
+		}
 	}
 	cumulativeX += n.unrounded.location.X
 	cumulativeY += n.unrounded.location.Y
@@ -176,7 +203,7 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX, cumulativeY, scale float
 	// containing block is its parent in this port, so visiting all children
 	// is equivalent.
 	for _, child := range t.childIDs(id) {
-		if t.roundLayoutInner(child, cumulativeX, cumulativeY, scale, all) {
+		if t.roundLayoutInner(child, cumulativeX, cumulativeY, nodeX64, nodeY64, scale, scale64, all, childForcePhys) {
 			changed = true
 		}
 	}

@@ -972,6 +972,87 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 		assertOracleClean(t, hcCommit)
 	})
 
+	t.Run("post_frame_root_dirty_preserves_full_dirty_seq", func(t *testing.T) {
+		var anim Animated[float32]
+		trigger := NewState(false)
+		var seenVals []float32
+		rootEl := Func(func(cx *Cx) Element {
+			v := anim.Value(cx)
+			return Column(
+				Div().Style(NewStyle().Width(120).Height(80).Build()).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						seenVals = append(seenVals, v)
+					}
+					return true
+				}),
+				Func(func(ccx *Cx) Element {
+					if trigger.Get(ccx) {
+						anim.AnimateTo(ccx, 10, Timing{}.Duration(0))
+					}
+					return Div().Style(NewStyle().Width(20).Height(20).Build())
+				}),
+			)
+		})
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 rootEl,
+			Width:                200,
+			Height:               120,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		t.Cleanup(hc.Close)
+		hc.Frame()
+
+		// Trigger build-phase read-then-write declarative Animated -> sets postFrameRootDirty on root.
+		trigger.Set(true)
+		hc.Frame()
+		if hc.win.input.lastFlushedFullDirtySeq == hc.win.pipeline.tree.fullDirtySeq {
+			t.Fatalf("postFrameRootDirty frame commit erased fullDirtySeq invariant: lastFlushed=%d full=%d",
+				hc.win.input.lastFlushedFullDirtySeq, hc.win.pipeline.tree.fullDirtySeq)
+		}
+		rBefore := hc.Counters().Renders
+		hc.win.sendPointer(mouseEv(PointerDown, PointerButtonPrimary, 10, 10))
+		if hc.Counters().Renders != rBefore+1 || !slices.Equal(seenVals, []float32{10}) {
+			t.Fatalf("discrete input after postFrameRootDirty: renders=%d->%d seenVals=%v, want +1/[10]",
+				rBefore, hc.Counters().Renders, seenVals)
+		}
+
+		// Also exercise runSyncFrameBody (core/paint_phase.go) preserving lastFlushedFullDirtySeq < fullDirtySeq.
+		var animSync Animated[float32]
+		triggerSync := NewState(false)
+		syncRoot := Func(func(cx *Cx) Element {
+			_ = animSync.Value(cx)
+			return Column(
+				Div().Style(NewStyle().Width(100).Height(60).Build()),
+				Func(func(ccx *Cx) Element {
+					if triggerSync.Get(ccx) {
+						animSync.AnimateTo(ccx, 20, Timing{}.Duration(0))
+					}
+					return Div().Style(NewStyle().Width(20).Height(20).Build())
+				}),
+			)
+		})
+		hcSync := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 syncRoot,
+			Width:                200,
+			Height:               120,
+			Scale:                1,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		t.Cleanup(hcSync.Close)
+		hcSync.win.pipeline.runSyncFrame(syncRoot, 200, 120, 1)
+		triggerSync.Set(true)
+		hcSync.win.pipeline.runSyncFrame(syncRoot, 200, 120, 1)
+		if hcSync.win.input.lastFlushedFullDirtySeq == hcSync.win.pipeline.tree.fullDirtySeq {
+			t.Fatalf("runSyncFrameBody postFrameRootDirty erased fullDirtySeq invariant: lastFlushed=%d full=%d",
+				hcSync.win.input.lastFlushedFullDirtySeq, hcSync.win.pipeline.tree.fullDirtySeq)
+		}
+	})
+
 	t.Run("paint_only_and_false_dirty_zero_flush", func(t *testing.T) {
 		raw := NewState(0)
 		parity := NewComputed(func(rc ReadContext) int { return raw.Get(rc) % 2 })

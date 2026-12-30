@@ -573,7 +573,7 @@ func collectAgentNodeActions(
 	maxActionCap uint8,
 ) []string {
 	var actions []string
-	listable := sn.actionMask & agentListableActionMask
+	listable := semVisibleActionMask(sn.actionMask) & agentListableActionMask
 	if listable != 0 {
 		for bit, name := range semActionNames {
 			if listable&(1<<bit) != 0 {

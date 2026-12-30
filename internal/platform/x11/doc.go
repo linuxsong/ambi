@@ -23,8 +23,8 @@
 // A requested frame carries ContentLost only if it coalesces with Expose.
 //
 // Text: Key events carry normalized key names and
-// the ui runtime edits text itself; typed and IME-committed text arrives via
-// Handler.Text. XIM contexts use on-the-spot preedit (XIMPreeditCallbacks)
+// the ui runtime edits text itself; typed text arrives via Handler.Text and
+// IME-committed text arrives via Handler.IMECommit. XIM contexts use on-the-spot preedit (XIMPreeditCallbacks)
 // when the input method offers it: the composition is reported through
 // Handler.Preedit and drawn by the ui inside the field. Otherwise, or with
 // AMBI_XIM_STYLE=nothing, they use XIMPreeditNothing|XIMStatusNothing and

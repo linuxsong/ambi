@@ -5,8 +5,6 @@ import (
 	"time"
 )
 
-const defaultDragThresholdSq = 16.0
-
 type dragState uint8
 
 const (
@@ -65,6 +63,17 @@ type secondaryPress struct {
 	pending                [2]contextMenuPending
 	suppressedUpButtons    PointerButtons
 	consumedOutsideButtons PointerButtons
+	suppressedMoveButtons  PointerButtons
+}
+
+func (s *secondaryPress) suppressCanceledGesture(mask PointerButtons) {
+	s.suppressedUpButtons |= mask
+	s.suppressedMoveButtons |= mask
+}
+
+func (s *secondaryPress) clearSuppressed(mask PointerButtons) {
+	s.suppressedUpButtons &^= mask
+	s.suppressedMoveButtons &^= mask
 }
 
 func contextMenuSlot(btn PointerButton) (int, bool) {
@@ -165,6 +174,9 @@ func nodeHasContextMenuHandler(n *RenderNode) bool {
 }
 
 func nodeVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	if n != nil && n.isTransparentHost() {
+		return nodeVisualUnionWindowRect(tree, n)
+	}
 	return nodeWindowVisibleRect(tree, n)
 }
 
@@ -175,30 +187,18 @@ func (r *inputRouter) postEventsLen() int {
 	return len(r.win.pipeline.lifecycle.postEvents)
 }
 
-func (r *inputRouter) findDragTarget(chain []NodeID) NodeID {
-	t := r.tree()
-	if t == nil {
-		return 0
-	}
-	for _, id := range slices.Backward(chain) {
-		n := t.arena.resolve(id)
-		if nodeCanReceiveDrag(t, n) {
-			return n.id
-		}
-	}
-	return 0
-}
-
-func (r *inputRouter) initPendingDrag(sess *pointerSession, chain []NodeID, pos Point) {
-	dragTarget := r.findDragTarget(chain)
+func (r *inputRouter) initPendingDragForTarget(sess *pointerSession, dragTarget NodeID, pos Point) {
 	if !dragTarget.Valid() {
 		return
 	}
 	t := r.tree()
 	var localStart Point
 	if t != nil {
-		if bounds, valid := nodeLiveBounds(t, t.arena.resolve(dragTarget)); valid {
-			localStart = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+		targetNode := t.arena.resolve(dragTarget)
+		if _, valid := nodeLiveBounds(t, targetNode); valid {
+			if local, ok := windowToNodeLocal(t, targetNode, pos); ok {
+				localStart = local
+			}
 		}
 	}
 	sess.drag = pointerDrag{
@@ -259,6 +259,7 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if r.win == nil || r.win.closed {
 		return
 	}
+	r.clearExternalDragOutPendingForButton(id, typ, PointerButtonNone)
 	if r.isEditableDragPointer(id, typ) {
 		r.resetEditableInteraction()
 	}
@@ -266,7 +267,12 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if sessIdx < 0 {
 		return
 	}
-	r.abortExistingDrag(&r.pointers[sessIdx])
+	sess := &r.pointers[sessIdx]
+	clearSessionPendingReadOnlyLinkForButton(sess, PointerButtonNone)
+	if _, cleared := r.clearSessionCapture(sess, captureClearMovePanic); cleared {
+		r.win.markCursorDirty()
+	}
+	r.abortExistingDrag(sess)
 }
 
 func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
@@ -281,7 +287,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < defaultDragThresholdSq {
+		if pointerHandled || sess.capture.isActive() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)
@@ -384,7 +390,9 @@ func (r *inputRouter) invokeDrag(
 	}
 	if valid {
 		ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-		ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+		if local, ok := windowToNodeLocal(t, n, pos); ok {
+			ev.LocalPosition = local
+		}
 	}
 	if phase == DragStart {
 		ev.LocalPosition = localStart
@@ -543,7 +551,9 @@ func (r *inputRouter) deliverDeferredDragCancel(ob dragCancelObligation) {
 		if n := t.arena.resolve(ob.targetID); nodeCanReceiveDrag(t, n) {
 			if bounds, valid := nodeLiveBounds(t, n); valid {
 				ev.TargetSize = Size{Width: bounds.Width, Height: bounds.Height}
-				ev.LocalPosition = ev.Position.Sub(Point{X: bounds.X, Y: bounds.Y})
+				if local, ok := windowToNodeLocal(t, n, ev.Position); ok {
+					ev.LocalPosition = local
+				}
 			}
 			fn := n.cold.interact.onDrag
 			cx, depth := r.pushEventCx(t, n, r.eventNow())
@@ -663,7 +673,13 @@ func (r *inputRouter) dispatchContextMenu(chain []NodeID, anchorID NodeID, filte
 			Position:   pos,
 		}
 		if bounds, valid := nodeLiveBounds(t, n); valid {
-			ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+			if source == ContextMenuPointer {
+				if local, ok := windowToNodeLocal(t, n, pos); ok {
+					ev.LocalPosition = local
+				}
+			} else {
+				ev.LocalPosition = pos.Sub(Point{X: bounds.X, Y: bounds.Y})
+			}
 		}
 		if r.invokeNodeContextMenu(t, n, ev, onMenu, wraps) {
 			return true

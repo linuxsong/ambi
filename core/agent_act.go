@@ -385,7 +385,7 @@ func validateAgentActStaticMask(
 	if op == agentOpScrollTo {
 		return nil
 	}
-	if mask&op.toSemMask() == 0 {
+	if semVisibleActionMask(mask)&op.toSemMask() == 0 {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrBadRequest,
 			Message: "element " + req.Target + " does not support " + req.Op,

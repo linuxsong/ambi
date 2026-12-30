@@ -22,6 +22,8 @@ const (
 
 type pendingInputKind uint8
 
+const inputKindNone pendingInputKind = 0
+
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
@@ -81,7 +83,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -96,7 +98,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -133,11 +135,18 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 }
 
 func (w *Window) isLiveActive() bool {
-	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
 }
 
 func (w *Window) isVisibleActive() bool {
 	return w.isLiveActive() && !w.hidden
+}
+
+func (w *Window) isLiveForLogicalFlush(requireActive bool) bool {
+	if requireActive {
+		return w.isVisibleActive()
+	}
+	return w.isLiveVisibleForExternalDrag()
 }
 
 func (r *inputRouter) isEngineIdleForInput() bool {
@@ -426,6 +435,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)
 			r.clearPendingInputsSlice()
 			r.retireAll(deliveryNotify)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 			w.flushPostEventsIfSafe()
 			completed = true
 			return
@@ -474,6 +484,10 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 }
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
+	return w.prepareLogicalFlush(in, true)
+}
+
+func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	r := &w.input
 	r.flush = discreteFlushState{
 		phase:       flushDraining,
@@ -505,7 +519,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive) {
 		completed = true
 		return false
 	}
@@ -529,7 +543,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
+	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive)
 	completed = true
 	return !aborted
 }
@@ -595,16 +609,12 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		n.dirty &^= subDirtyOverlay
 		return false
 	}
-	phase := faultDismissPhaseOf(t, n)
+	phase := faultDismissPhaseOf(n)
 	if phase.isPendingOrRetrying() {
 		return true
 	}
 	if phase == faultDismissForced {
-		if ov.faultBoundaryID.Valid() {
-			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
-				return true
-			}
-		} else if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
 			return true
 		}
 		ov.ovDirty = 0
@@ -666,6 +676,8 @@ func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
 func (r *inputRouter) retireForFlushAbort() {
 	r.flush.aborted = true
 	r.discardPendingInputsOnExit()
+	r.extOutPending = externalDragOutPending{}
+	extNeedWake := r.retireExternalDragNoWake(deliveryNotify, true)
 	r.clearPreFrameSnapshots()
 
 	var hBuf [nodeChainStackCap]NodeID
@@ -674,13 +686,17 @@ func (r *inputRouter) retireForFlushAbort() {
 	flags := flagTargets[:0]
 	for i := range r.pointers {
 		s := &r.pointers[i]
-		flags = appendUniqueID(flags, s.capture.targetID)
+		if s.capture.isExplicit() {
+			flags = appendUniqueID(flags, s.capture.targetID)
+		}
 		if s.drag.state == dragActive {
 			flags = appendUniqueID(flags, s.drag.targetID)
 		}
 		for b := range s.presses {
 			flags = appendUniqueID(flags, s.presses[b].targetID)
 		}
+		r.clearSessionCapture(s, captureClearFlushAbort)
+		clearSessionPendingReadOnlyLinkForButton(s, PointerButtonNone)
 	}
 
 	r.hoverChain = r.hoverChain[:0]
@@ -703,10 +719,12 @@ func (r *inputRouter) retireForFlushAbort() {
 		if keep == 0 {
 			continue
 		}
+		r.nextPointerSessionGen++
 		r.pointers[kept] = pointerSession{
 			id:              s.id,
 			typ:             s.typ,
 			primary:         s.primary,
+			gen:             r.nextPointerSessionGen,
 			retainedButtons: keep,
 		}
 		kept++
@@ -715,7 +733,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.pointers = r.pointers[:kept]
 	r.recomputePrimaryTouchActive()
 
-	needWake := false
+	needWake := extNeedWake
 	t := r.tree()
 	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
 		needWake = true

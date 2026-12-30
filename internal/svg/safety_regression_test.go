@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/testexcl"
 )
 
 func TestTemplateOffscreenBudgetAndTiling(t *testing.T) {
@@ -160,6 +162,7 @@ func TestTemplateOffscreenBudgetAndTiling(t *testing.T) {
 }
 
 func TestCSSDeclarationCollapseAndSelectorMerge(t *testing.T) {
+	testexcl.Exclusive(t)
 	// 1. Repeated declarations within a rule block collapse to <= numCSSProps while preserving !important.
 	var declBuf strings.Builder
 	declBuf.WriteString("fill: #ff0000 !important; ")
@@ -217,19 +220,23 @@ func TestCSSDeclarationCollapseAndSelectorMerge(t *testing.T) {
 	}
 
 	// 4. Worst-case repeated selectors x repeated declarations x many elements runs linearly.
-	var stress strings.Builder
-	stress.WriteString(`<svg viewBox="0 0 100 100"><style>`)
 	var block strings.Builder
 	for i := range 200 {
 		fmt.Fprintf(&block, "fill: #%06x; ", i)
 	}
 	block.WriteString("fill: #123456;")
 	blockStr := block.String()
+	var stressCSSBuf strings.Builder
 	for range 1000 {
-		stress.WriteString(".a {")
-		stress.WriteString(blockStr)
-		stress.WriteString("}")
+		stressCSSBuf.WriteString(".a {")
+		stressCSSBuf.WriteString(blockStr)
+		stressCSSBuf.WriteString("}")
 	}
+	stressCSS := stressCSSBuf.String()
+
+	var stress strings.Builder
+	stress.WriteString(`<svg viewBox="0 0 100 100"><style>`)
+	stress.WriteString(stressCSS)
 	stress.WriteString(`</style>`)
 	for range 2000 {
 		stress.WriteString(`<rect class="a" x="0" y="0" width="10" height="10" style="fill:#ff0000;fill:#00ff00"/>`)
@@ -249,6 +256,40 @@ func TestCSSDeclarationCollapseAndSelectorMerge(t *testing.T) {
 	img := v.RasterizeRGBA(100, 100, false, v.root.children[0].leaf.fillSpec.color)
 	if img.RGBAAt(2, 2).G != 255 || img.RGBAAt(2, 2).R != 0 {
 		t.Fatalf("expected inline collapsed fill #00ff00, got %+v", img.RGBAAt(2, 2))
+	}
+
+	// White-box structural collapse check: duplicate declarations collapse to one
+	// slot per rule and identical selectors merge into a single indexed rule.
+	stressRules, stressCount, err := parseStyleSheet(stressCSS, 0)
+	if err != nil {
+		t.Fatalf("stress parseStyleSheet failed: %v", err)
+	}
+	if stressCount != 1000 || len(stressRules) != 1000 {
+		t.Fatalf("stress rules = (count=%d len=%d), want (1000, 1000)", stressCount, len(stressRules))
+	}
+	for i, r := range stressRules {
+		if len(r.decls) != 1 || r.decls[0].prop != "fill" || r.decls[0].val != "#123456" || r.decls[0].important {
+			t.Fatalf("stress rule %d decls = %+v, want single non-important fill=#123456", i, r.decls)
+		}
+	}
+	stressIdx := buildCSSIndex(stressRules)
+	if stressIdx == nil || len(stressIdx.rules) != 1 || len(stressIdx.byClass) != 1 || len(stressIdx.byClass["a"]) != 1 || len(stressIdx.byID) != 0 || len(stressIdx.byTag) != 0 {
+		t.Fatalf("stress index not collapsed: %+v", stressIdx)
+	}
+	fillPID, ok := cssPropIDOf("fill")
+	if !ok {
+		t.Fatal("cssPropIDOf(fill) returned ok=false")
+	}
+	for pid, dv := range stressIdx.rules[0].props {
+		if pid == fillPID {
+			if !dv.set || dv.val != "#123456" || dv.important || dv.order != 999 {
+				t.Fatalf("stress fill slot = %+v, want set val=#123456 important=false order=999", dv)
+			}
+			continue
+		}
+		if dv.set {
+			t.Fatalf("unexpected non-fill slot %d populated: %+v", pid, dv)
+		}
 	}
 
 	// 5. Large unique class lists reuse a single classSet for both bucket dedup and O(1) matching.
@@ -272,8 +313,10 @@ func TestCSSDeclarationCollapseAndSelectorMerge(t *testing.T) {
 			t.Fatalf("big classList cascade fill = %q, want #0011c7", a["fill"])
 		}
 	}
-	if time.Since(bigStart) > time.Second {
-		t.Fatalf("big classList apply took %v, expected linear O(1) set lookup", time.Since(bigStart))
+	bigElapsed := time.Since(bigStart)
+	t.Logf("CSS stress timings: parse=%v big_apply=%v", elapsed, bigElapsed)
+	if bigElapsed > time.Second {
+		t.Fatalf("big classList apply took %v, expected linear O(1) set lookup", bigElapsed)
 	}
 }
 

@@ -56,6 +56,7 @@ const (
 	semSetDescribedBy
 	semSetOnSelect
 	semSetOptions
+	semSetPresentationalDescendants
 )
 
 // invalidMask bits record rejected caller inputs on a SemanticsBuilder so
@@ -94,22 +95,23 @@ type semanticsSpec struct {
 	sortDirection SortDirection
 	live          LivePoliteness
 
-	selected                bool
-	expanded                bool
-	hasExpanded             bool
-	liveAtomic              bool
-	invalid                 bool
-	required                bool
-	readOnly                bool
-	secure                  bool
-	busy                    bool
-	modal                   bool
-	multiselectable         bool
-	hidden                  bool
-	excludeDescendants      bool
-	editable                bool
-	highlightableSuggestion bool
-	gridView                bool
+	selected                  bool
+	expanded                  bool
+	hasExpanded               bool
+	liveAtomic                bool
+	invalid                   bool
+	required                  bool
+	readOnly                  bool
+	secure                    bool
+	busy                      bool
+	modal                     bool
+	multiselectable           bool
+	hidden                    bool
+	excludeDescendants        bool
+	presentationalDescendants bool
+	editable                  bool
+	highlightableSuggestion   bool
+	gridView                  bool
 
 	headingLevel uint8
 	level        int
@@ -664,6 +666,19 @@ func (b *SemanticsBuilder) ExcludeDescendants(exclude bool) *SemanticsBuilder {
 	return b
 }
 
+// PresentationalDescendants prunes same-layer semantic descendants (nodes,
+// states, and actions) while still allowing collectText to derive plain text
+// labels from visible presentational descendants (WAI-ARIA 1.2 §5.2.9).
+func (b *SemanticsBuilder) PresentationalDescendants(presentational bool) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetPresentationalDescendants
+	s.presentationalDescendants = presentational
+	return b
+}
+
 // HeadingLevel sets the heading level (1..6). Values <= 0 clear the heading
 // level; values > 6 clear it and record an ErrInvalidInput diagnostic. When no
 // explicit Role is set, a valid heading level implies RoleHeading. When both
@@ -1061,6 +1076,9 @@ func mergeSemanticsBoolFlags(out, outer *semanticsSpec, m uint64) {
 	if m&semSetExcludeDescendants != 0 {
 		out.excludeDescendants = outer.excludeDescendants
 	}
+	if m&semSetPresentationalDescendants != 0 {
+		out.presentationalDescendants = outer.presentationalDescendants
+	}
 	if m&semSetEditable != 0 {
 		out.editable = outer.editable
 	}
@@ -1234,6 +1252,7 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		a.multiselectable == b.multiselectable &&
 		a.hidden == b.hidden &&
 		a.excludeDescendants == b.excludeDescendants &&
+		a.presentationalDescendants == b.presentationalDescendants &&
 		a.editable == b.editable &&
 		a.highlightableSuggestion == b.highlightableSuggestion &&
 		a.gridView == b.gridView &&
@@ -1318,7 +1337,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 		if oldCold == nil {
 			return
 		}
-		visChanged := oldCold.spec.hidden || oldCold.spec.excludeDescendants
+		visChanged := oldCold.spec.hidden || oldCold.spec.excludeDescendants || oldCold.spec.presentationalDescendants
 		c.semantics = nil
 		t.setRelationHost(n.id, false)
 		t.markDirty(n, dirtySemantics)
@@ -1337,7 +1356,7 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 		t.setRelationHost(n.id, specHasRelationRefs(&norm))
 		reportSemanticsInvalidDiag(t, diagMask)
 		t.markDirty(n, dirtySemantics)
-		if norm.hidden || norm.excludeDescendants {
+		if norm.hidden || norm.excludeDescendants || norm.presentationalDescendants {
 			t.ids.dirty = true
 		}
 		return
@@ -1350,7 +1369,9 @@ func syncNodeSemantics(t *treeStore, n *RenderNode, c *nodeCold, nextRaw *semant
 	oldSpec := oldCold.spec
 	oldTarget := resolveRawRefTarget(t, oldSpec.activeDescendant)
 	nextTarget := resolveRawRefTarget(t, norm.activeDescendant)
-	visChanged := oldSpec.hidden != norm.hidden || oldSpec.excludeDescendants != norm.excludeDescendants
+	visChanged := oldSpec.hidden != norm.hidden ||
+		oldSpec.excludeDescendants != norm.excludeDescendants ||
+		oldSpec.presentationalDescendants != norm.presentationalDescendants
 	changed := !semanticsSpecEquivalent(&oldSpec, &norm, oldTarget, nextTarget) ||
 		oldSpec.activeDescendant != norm.activeDescendant ||
 		!oldSpec.labelledBy.equalRefs(norm.labelledBy) ||

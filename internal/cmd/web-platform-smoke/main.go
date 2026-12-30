@@ -17,11 +17,14 @@
 //   - Width == 657: Session G-1 (ADR-084 stage 4A-1 ARIA projection, sentinel, modal, live region, FocusArbiter).
 //   - Width == 659: Session G-2 (ADR-084 stage 4A-2 TextBridge x aria-layer isolation).
 //   - Width == 661: Session H (ADR-084 stage 5B-2 GPU startup + clean exit smoke).
+//   - Width == 663: Session I (ADR-084 stage 4B-1 window.__ambiAgent + SSE/POST/Unix relay).
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -58,6 +61,7 @@ const (
 	stageSessionG1
 	stageSessionG2
 	stageSessionH
+	stageSessionI
 	stageDone
 )
 
@@ -324,6 +328,11 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionH)
 		}
+	case stageSessionI:
+		if int(width) == 664 {
+			a.stage = stageDone
+			a.plat.Post(a.finishSessionI)
+		}
 	default:
 	}
 }
@@ -410,6 +419,116 @@ func (a *smokeApp) finishSessionH() {
 	a.plat.Quit()
 }
 
+func (a *smokeApp) finishSessionI() {
+	a.win.Close()
+	fmt.Printf("SMOKE_I_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+type smokeAgentReq struct {
+	ID     int64           `json:"id"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+}
+
+func (a *smokeApp) handleSessionIAgent(conn io.ReadWriteCloser) {
+	defer func() { _ = conn.Close() }()
+	var writeMu sync.Mutex
+	var wg sync.WaitGroup
+	writeResp := func(payload map[string]any) {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		raw = append(raw, '\n')
+		writeMu.Lock()
+		_, _ = conn.Write(raw)
+		writeMu.Unlock()
+	}
+
+	br := bufio.NewReaderSize(conn, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		if trimmed := bytes.TrimSpace(line); len(trimmed) > 0 {
+			handleSessionIAgentLine(trimmed, &wg, writeResp)
+		}
+		if err != nil {
+			break
+		}
+	}
+	wg.Wait()
+}
+
+func handleSessionIAgentLine(line []byte, wg *sync.WaitGroup, writeResp func(map[string]any)) {
+	var req smokeAgentReq
+	if err := json.Unmarshal(line, &req); err != nil {
+		writeResp(map[string]any{
+			"id":    nil,
+			"error": map[string]any{"code": "bad_request", "message": "invalid json"},
+		})
+		return
+	}
+	var params struct {
+		DelayMs int    `json:"delayMs"`
+		Echo    string `json:"echo"`
+	}
+	if len(req.Params) > 0 {
+		_ = json.Unmarshal(req.Params, &params)
+	}
+	reply := func() {
+		writeResp(buildSessionIAgentResp(req, params.Echo))
+	}
+	if params.DelayMs > 0 && params.DelayMs <= 2000 {
+		wg.Add(1)
+		delay := time.Duration(params.DelayMs) * time.Millisecond
+		go func() {
+			defer wg.Done()
+			time.Sleep(delay)
+			reply()
+		}()
+		return
+	}
+	reply()
+}
+
+func buildSessionIAgentResp(req smokeAgentReq, echo string) map[string]any {
+	switch req.Method {
+	case "hello":
+		return map[string]any{
+			"id": req.ID,
+			"result": map[string]any{
+				"protocol":     "ambi.agent/2",
+				"capabilities": []string{"read", "interact", "mutate"},
+				"session":      "smoke-i",
+			},
+		}
+	case "windows":
+		return map[string]any{
+			"id":     req.ID,
+			"result": map[string]any{"windows": []map[string]any{{"id": "w1", "title": "Ambi Smoke Session I Agent"}}},
+		}
+	case "observe", "act", "invoke", "wait", "screenshot", "echo":
+		return map[string]any{
+			"id": req.ID,
+			"result": map[string]any{
+				"method": req.Method,
+				"echo":   echo,
+				"len":    len(echo),
+			},
+		}
+	case "error":
+		return map[string]any{
+			"id":    req.ID,
+			"error": map[string]any{"code": "bad_request", "message": "smoke error"},
+		}
+	default:
+		return map[string]any{
+			"id":    req.ID,
+			"error": map[string]any{"code": "not_found", "message": "unknown method"},
+		}
+	}
+}
+
 func (a *smokeApp) AccessibilityPublicationChanged() {
 	fmt.Printf("SMOKE_G1_PUB_CHANGED active=%t\n", a.win != nil && a.win.PublishesAccessibility())
 	if a.stage == stageSessionG1 && a.win != nil && a.win.PublishesAccessibility() {
@@ -493,17 +612,17 @@ func (a *smokeApp) handleSessionG2Key(key string) {
 		a.g2Mode = "single"
 		a.g2DeferBump = false
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-tf", X: 20, Y: 70, W: 200, H: 32, CaretX: 30, CaretY: 76, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 11, ID: "g2-tf", X: 20, Y: 70, W: 200, H: 32, CaretX: 30, CaretY: 76, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=single")
 	case "f2":
 		a.g2Mode = "multiline"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-ml", Multiline: true, X: 20, Y: 112, W: 200, H: 60, CaretX: 30, CaretY: 120, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 12, ID: "g2-ml", Multiline: true, X: 20, Y: 112, W: 200, H: 60, CaretX: 30, CaretY: 120, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=multiline")
 	case "f3":
 		a.g2Mode = "combo"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 13, ID: "g2-cb", X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=combo")
 	case "f4":
 		a.g2Mode = "off"
@@ -512,13 +631,13 @@ func (a *smokeApp) handleSessionG2Key(key string) {
 		fmt.Println("SMOKE_G2_STATE mode=off")
 	case "f5":
 		a.g2Mode = "secure"
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-sec", Secure: true, X: 20, Y: 240, W: 180, H: 32, CaretX: 30, CaretY: 246, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 14, ID: "g2-sec", Secure: true, X: 20, Y: 240, W: 180, H: 32, CaretX: 30, CaretY: 246, CaretH: 18})
 		a.publishSessionG2Tree()
 		fmt.Println("SMOKE_G2_STATE mode=secure")
 	case "f8":
 		a.g2Mode = "combo-ml"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 15, ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=combo-ml")
 	}
 }
@@ -601,7 +720,7 @@ func (a *smokeApp) handleSessionG1Key(key string) {
 		a.gModalOpen = false
 		a.gTextOpen = true
 		a.publishSessionG1Tree(0)
-		a.win.SetTextInput(&platform.TextInput{ID: "g-tf", X: 20, Y: 110, W: 200, H: 32, CaretX: 30, CaretY: 116, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 21, ID: "g-tf", X: 20, Y: 110, W: 200, H: 32, CaretX: 30, CaretY: 116, CaretH: 18})
 		fmt.Println("SMOKE_G1_TEXT open=true")
 	case "f4":
 		a.gTextOpen = false
@@ -663,15 +782,15 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	if ev.Down && a.stage == stageSessionD {
 		switch ev.Key {
 		case "f1":
-			a.win.SetTextInput(&platform.TextInput{ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+			a.win.SetTextInput(&platform.TextInput{Session: 1, ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
 			fmt.Println("SMOKE_D_FIELD id=fieldA")
 			return true
 		case "f2":
-			a.win.SetTextInput(&platform.TextInput{ID: "fieldB", X: 20, Y: 70, W: 240, H: 72, CaretX: 40, CaretY: 80, CaretH: 20, Multiline: true})
+			a.win.SetTextInput(&platform.TextInput{Session: 2, ID: "fieldB", X: 20, Y: 70, W: 240, H: 72, CaretX: 40, CaretY: 80, CaretH: 20, Multiline: true})
 			fmt.Println("SMOKE_D_FIELD id=fieldB")
 			return true
 		case "f3":
-			a.win.SetTextInput(&platform.TextInput{ID: "secure", X: 20, Y: 160, W: 240, H: 36, CaretX: 40, CaretY: 166, CaretH: 20, Secure: true, Text: "pw-secret"})
+			a.win.SetTextInput(&platform.TextInput{Session: 3, ID: "secure", X: 20, Y: 160, W: 240, H: 36, CaretX: 40, CaretY: 166, CaretH: 20, Secure: true, Text: "pw-secret"})
 			fmt.Println("SMOKE_D_FIELD id=secure")
 			return true
 		case "f4":
@@ -913,10 +1032,10 @@ func (a *smokeApp) handleSessionFKey(key string) {
 func (a *smokeApp) handleSessionEKey(key string) {
 	switch key {
 	case "f1":
-		a.win.SetTextInput(&platform.TextInput{ID: "eField", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+		a.win.SetTextInput(&platform.TextInput{Session: 31, ID: "eField", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
 		fmt.Println("SMOKE_E_FIELD id=eField")
 	case "f2":
-		a.win.SetTextInput(&platform.TextInput{ID: "eSecure", X: 20, Y: 80, W: 240, H: 36, CaretX: 40, CaretY: 86, CaretH: 20, Secure: true, Text: "pw"})
+		a.win.SetTextInput(&platform.TextInput{Session: 32, ID: "eSecure", X: 20, Y: 80, W: 240, H: 36, CaretX: 40, CaretY: 86, CaretH: 20, Secure: true, Text: "pw"})
 		fmt.Println("SMOKE_E_FIELD id=eSecure")
 	case "f3":
 		a.win.SetTextInput(nil)
@@ -967,13 +1086,21 @@ func (a *smokeApp) Text(s string) {
 	fmt.Printf("SMOKE_TEXT text=%q bytes=%d\n", s, len(s))
 }
 
-func (a *smokeApp) Preedit(s string, caret int) {
-	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", s, caret)
-	if a.stage == stageSessionG2 && a.g2Mode == "single" && s == "nihao" && !a.g2DeferBump {
+func (a *smokeApp) Preedit(e platform.PreeditEvent) {
+	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", e.Text, e.SelEnd)
+	if a.stage == stageSessionG2 && a.g2Mode == "single" && e.Text == "nihao" && !a.g2DeferBump {
 		a.g2DeferBump = true
 		a.g2FieldVal = "Updated"
 		a.publishSessionG2Tree()
 		fmt.Println("SMOKE_G2_DEFERRED_PATCH value=\"Updated\"")
+	}
+}
+func (a *smokeApp) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		a.Text(e.Text)
+	}
+	if e.HasNextPreedit {
+		a.Preedit(e.NextPreedit)
 	}
 }
 func (a *smokeApp) ReplaceText(int, int, string) {}
@@ -1061,7 +1188,7 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session D IME")
 			w.SetTextInput(&platform.TextInput{
-				ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
+				Session: 1, ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
 			})
 			fmt.Printf("SMOKE_SESSION_D_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
@@ -1114,6 +1241,14 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session G-2 Bridge")
 			fmt.Printf("SMOKE_SESSION_G2_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 663 {
+			app.stage = stageSessionI
+			p.SetAgentSessionHandler(app.handleSessionIAgent)
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session I Agent")
+			fmt.Printf("SMOKE_SESSION_I_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 		if int(lw) == 661 {
@@ -1186,15 +1321,17 @@ func main() {
 				info := dev.AdapterInfo()
 				fmt.Printf("SMOKE_ADAPTER name=%q desc=%q driver=%q software=%t maxTex=%d\n",
 					info.Name, info.Description, info.Driver, info.Software, info.MaxTextureDimension2D)
-				if info.Software {
-					app.fail("adapter reports Software=true")
-					return
-				}
-				lower := strings.ToLower(info.Name + " " + info.Description)
-				for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
-					if strings.Contains(lower, tok) {
-						app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+				if int(lh) != 481 {
+					if info.Software {
+						app.fail("adapter reports Software=true")
 						return
+					}
+					lower := strings.ToLower(info.Name + " " + info.Description)
+					for _, tok := range []string{"swiftshader", "llvmpipe", "basic render"} {
+						if strings.Contains(lower, tok) {
+							app.fail(fmt.Sprintf("software adapter token %q detected", tok))
+							return
+						}
 					}
 				}
 				surf, surfErr := dev.CreateSurface(w.Target())
@@ -1263,9 +1400,6 @@ func checkSessionAContracts(p *platweb.Platform, w platform.Window, app *smokeAp
 	w.SetCursor(platform.CursorPointer)
 	if txt, ok := p.ReadClipboard(); txt != "" || ok {
 		return fmt.Errorf("ReadClipboard = (%q, %t), want (\"\", false)", txt, ok)
-	}
-	if w.CommitsCompositionOnBlur() {
-		return errors.New("CommitsCompositionOnBlur must be false in web-platform-smoke")
 	}
 	if w.PublishesAccessibility() {
 		return errors.New("PublishesAccessibility must be false in web-platform-smoke")

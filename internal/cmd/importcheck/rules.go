@@ -171,6 +171,16 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 	if isManagedLowLevelInternal(ip) {
 		c.forbidImports(p, isAnyPublicOrLegacyUI, "low-level internal packages must not import public packages")
 	}
+	if matchesTree(ip, modPrefix+"/internal/themecalc") {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/themecalc")
+			},
+			"themecalc uses the standard library only",
+		)
+	}
 	if matchesTree(ip, modPrefix+"/internal/localedata") {
 		c.onlyAllowedWithXTest(
 			p,
@@ -179,6 +189,16 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/localedata")
 			},
 			"localedata uses the standard library only",
+		)
+	}
+	if matchesTree(ip, modPrefix+"/internal/imagepolicy") {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/imagepolicy")
+			},
+			"imagepolicy uses the standard library only",
 		)
 	}
 	if matchesTree(ip, modPrefix+"/internal/cldr") {
@@ -474,15 +494,25 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 		}, "dev must not import widgets, theme, chart, netimage or collections")
 	}
 	if top == "widgets" {
-		c.forbidImports(p, func(imp string) bool {
-			return matchesTree(imp, modPrefix+"/theme")
-		}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
+		c.checkWidgetsRules(p, ip, top)
 	}
-	if top == "theme" || top == "netimage" || top == "collections" {
-		selfBase := modPrefix + "/" + top
+	if top == "theme" {
+		selfBase := modPrefix + "/theme"
+		c.onlyAllowed(p, func(imp string) bool {
+			return isStdlib(imp) ||
+				matchesTree(imp, modPrefix+"/core") ||
+				matchesTree(imp, selfBase) ||
+				imp == modPrefix+"/internal/themecalc"
+		}, "theme may only import stdlib, core, internal/themecalc and theme packages")
+	}
+	if top == "collections" {
+		selfBase := modPrefix + "/collections"
 		c.onlyAllowed(p, func(imp string) bool {
 			return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, selfBase)
-		}, top+" may only import stdlib, core and "+top+" packages")
+		}, "collections may only import stdlib, core and collections packages")
+	}
+	if top == "netimage" {
+		c.checkNetimageRules(p)
 	}
 	if slices.Contains(layer3Pkgs, top) {
 		c.forbidImports(p, func(imp string) bool {
@@ -499,12 +529,58 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 	c.checkNonCoreTestsD2Q5(p, isPrivateSubpackage(ip, top))
 }
 
+func (c *ruleChecker) checkWidgetsRules(p *pkgInfo, ip, top string) {
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, modPrefix+"/theme")
+	}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
+	c.onlyAllowed(p, func(imp string) bool {
+		return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, modPrefix+"/widgets")
+	}, "widgets may only import stdlib, core and widgets packages")
+	c.forbidImports(p, func(imp string) bool {
+		return imp == "reflect"
+	}, "widgets production packages must not import reflect (Q9=A)")
+	if !isPrivateSubpackage(ip, top) {
+		for _, file := range p.TestGoFiles {
+			c.add("widgets public packages must use external package widgets_test tests (ADR-128)", p.ImportPath, file)
+		}
+	}
+}
+
+func isNetimageProdAllowed(imp string) bool {
+	return isStdlib(imp) ||
+		matchesTree(imp, modPrefix+"/core") ||
+		matchesTree(imp, modPrefix+"/netimage") ||
+		imp == modPrefix+"/internal/imagepolicy" ||
+		imp == "golang.org/x/image/webp" ||
+		imp == "golang.org/x/image/bmp" ||
+		imp == "golang.org/x/image/tiff"
+}
+
+func (c *ruleChecker) checkNetimageRules(p *pkgInfo) {
+	c.onlyAllowed(p, isNetimageProdAllowed,
+		"netimage may only import stdlib, core, internal/imagepolicy, netimage and x/image/(webp|bmp|tiff)")
+	for _, imp := range p.TestImports {
+		if !isNetimageProdAllowed(imp) && imp != modPrefix+"/internal/testexcl" {
+			c.add("netimage internal tests may only import stdlib, core, internal/imagepolicy, netimage, x/image/(webp|bmp|tiff) and internal/testexcl", p.ImportPath, imp)
+		}
+	}
+	for _, imp := range p.XTestImports {
+		if !isNetimageProdAllowed(imp) && !matchesTree(imp, modPrefix+"/dev") && imp != modPrefix+"/internal/testexcl" {
+			c.add("netimage external tests may only import stdlib, core, internal/imagepolicy, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl", p.ImportPath, imp)
+		}
+	}
+}
+
 func (c *ruleChecker) checkUpperPublicInternalImports(p *pkgInfo, top string) {
 	allowed := upperInternalAllowlist(top)
 	rule := "cross-platform upper public packages must not import ambi internals"
 	switch top {
 	case "calendar":
 		rule = "calendar may only import internal/cldr among ambi internals"
+	case "theme":
+		rule = "theme may only import internal/themecalc among ambi internals"
+	case "netimage":
+		rule = "netimage may only import internal/imagepolicy among ambi internals"
 	case "dev":
 		rule = "dev may only import internal/corebridge, internal/agentserver and internal/swscreenshot among ambi internals"
 	case "desktop":
@@ -1055,6 +1131,10 @@ func upperInternalAllowlist(top string) []string {
 	switch top {
 	case "calendar":
 		return []string{modPrefix + "/internal/cldr"}
+	case "theme":
+		return []string{modPrefix + "/internal/themecalc"}
+	case "netimage":
+		return []string{modPrefix + "/internal/imagepolicy"}
 	case "dev":
 		return []string{modPrefix + "/internal/corebridge", modPrefix + "/internal/agentserver", modPrefix + "/internal/swscreenshot"}
 	case "desktop":

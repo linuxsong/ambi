@@ -125,48 +125,24 @@ func TestWebViewLazyAndUnavailableFallback(t *testing.T) {
 	p.wpe.Close()
 }
 
-type webViewTextLinesHandler struct {
-	webViewTestHandler
-	known map[string]bool
-}
-
-func (h *webViewTextLinesHandler) TextLines(id string) (platform.AccessibleText, bool) {
-	return platform.AccessibleText{}, h.known[id]
-}
-
-func TestWaylandIMECurrentTextFieldForWebView(t *testing.T) {
+func TestWaylandWebHostLookup(t *testing.T) {
 	t.Setenv("AMBI_WPE_DISABLE", "1")
 	p := &Platform{wake: [2]int{-1, -1}}
-	h := &webViewTextLinesHandler{known: map[string]bool{"root/editor": true}}
-	w := &window{p: p, handler: h, scale: 1}
-	seat := &inputSeat{input: &input{p: p}, seatTextInput: seatTextInput{textWindow: w}}
+	w := &window{p: p, handler: &webViewTestHandler{}, scale: 1}
 
-	// Regular self-drawn text field works via TextLinesHandler.
-	seat.field = "root/editor"
-	if !seat.currentTextField() {
-		t.Fatal("currentTextField = false for known TextLines field")
+	if w.hasWebHost("root/wv") {
+		t.Fatal("hasWebHost = true before WebView host exists")
 	}
-	// Unknown ID is rejected when not a live WebView host.
-	seat.field = "root/wv"
-	w.textInput = &platform.TextInput{ID: "root/wv"}
-	if seat.currentTextField() {
-		t.Fatal("currentTextField = true before WebView host exists")
-	}
-	// Live WebView host matching seat.field and w.textInput.ID is accepted.
 	w.ensureWebHosts().AddTestScaleHost("root/wv", 1, nil)
-	if !seat.currentTextField() {
-		t.Fatal("currentTextField = false for live matching WebView host")
+	if !w.hasWebHost("root/wv") {
+		t.Fatal("hasWebHost = false for live matching WebView host")
 	}
-	// Mismatched field ID is rejected even when WebView host exists.
-	seat.field = "root/other"
-	if seat.currentTextField() {
-		t.Fatal("currentTextField = true for mismatched field ID")
+	if w.hasWebHost("root/other") {
+		t.Fatal("hasWebHost = true for mismatched host ID")
 	}
-	seat.field = "root/wv"
-	// Closed window is always rejected.
 	w.closed = true
-	if w.hasWebHost("root/wv") || seat.currentTextField() {
-		t.Fatal("closed window must report false for hasWebHost/currentTextField")
+	if w.hasWebHost("root/wv") {
+		t.Fatal("closed window must report false for hasWebHost")
 	}
 }
 

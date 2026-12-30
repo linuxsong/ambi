@@ -1655,7 +1655,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 					t.Fatalf("keyboard events leaked while retiring: keys=%+v texts=%v", h1.keys, h1.texts)
 				}
 				s1.textInputEvent(0, []uintptr{5})
-				s1.textInputEvent(2, []uintptr{0, 0})
+				s1.textInputEvent(2, []uintptr{0, 0, 0})
 				s1.textInputEvent(3, []uintptr{0})
 				s1.textInputEvent(4, []uintptr{1, 1})
 				s1.textInputEvent(5, []uintptr{uintptr(s1.commits)})
@@ -1717,6 +1717,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 		s.textWindow = w1
 		s.session = 1
 		s.field = "f1"
+		s.preeditActive = true
 		s.enabledAt = 1
 		s.commits = 1
 		w1.Hide()

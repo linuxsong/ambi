@@ -1313,6 +1313,7 @@ func (w *window) activateSurface() {
 		}
 		if w.acceptsVisibleInput() {
 			w.applyCursorForSeats()
+			w.syncTextInputForSeats()
 		}
 	}
 	w.requestActivation()

@@ -10,14 +10,6 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-type waylandWirePhase uint8
-
-const (
-	wireIdle waylandWirePhase = iota
-	wireNeedDisable
-	wireAwaitingDisableDone
-)
-
 type seatTextInput struct {
 	textInputProxy    uintptr
 	textWindow        *window
@@ -27,31 +19,21 @@ type seatTextInput struct {
 	commits           uint32
 	enabledAt         uint32
 	waitForDone       bool
-	wirePhase         waylandWirePhase
-	pendingWindow     *window // entered window awaiting disable barrier completion
-	pendingWinRev     uint64  // window.textWindowRev captured when queued
-	preeditActive     bool    // tracks whether Handler currently displays non-empty preedit
+	preeditActive     bool // tracks whether Handler currently displays non-empty preedit
 	cause             uint32
 	sent              textInputSnapshot
 	pendingSurround   surroundingText // committed surrounding computed during waitForDone
 	commitSurroundRev uint64          // window.textWindowRev matching pending/sent surrounding
-	syncedWinRev      uint64          // window.textWindowRev last synced to compositor
 	batch             textInputBatch
 }
 
-func (s *seatTextInput) clearSessionLocalState() {
+func (s *seatTextInput) clearAllLocalState() {
 	s.field, s.session = "", 0
 	s.batch, s.sent = textInputBatch{}, textInputSnapshot{}
-	s.pendingSurround, s.commitSurroundRev, s.syncedWinRev = surroundingText{}, 0, 0
+	s.pendingSurround, s.commitSurroundRev = surroundingText{}, 0
+	s.waitForDone = false
 	s.preeditActive = false
 	s.cause = imeChangeOther
-}
-
-func (s *seatTextInput) clearAllLocalState() {
-	s.clearSessionLocalState()
-	s.waitForDone = false
-	s.wirePhase = wireIdle
-	s.pendingWindow, s.pendingWinRev = nil, 0
 }
 
 func (w *window) currentTextInput() *platform.TextInput {
@@ -75,28 +57,7 @@ func (s *inputSeat) bindTextInput() {
 	s.p.listen(s.textInputProxy, s.textInputEvent)
 }
 
-func (w *window) SetTextInput(value *platform.TextInput) {
-	prev, hadPrev := w.textInput, w.hasTextInput
-	if value != nil {
-		w.textInput = *value
-		w.hasTextInput = true
-	} else {
-		w.textInput = platform.TextInput{}
-		w.hasTextInput = false
-	}
-	// Updating only accessibility ID under the same active non-zero Session
-	// never bumps textWindowRev, disrupts composition, or emits protocol ops.
-	if hadPrev && value != nil && platform.ActiveIMESession(&prev) != 0 && waylandTextInputSemanticEqual(prev, *value) {
-		if !w.closed && w.p != nil && w.p.input != nil {
-			for _, s := range w.p.input.seats {
-				if s.textWindow == w && s.session == value.Session {
-					s.field = value.ID
-				}
-			}
-		}
-		return
-	}
-	w.textWindowRev++
+func (w *window) syncTextInputForSeats() {
 	if w.closed || w.p == nil || w.p.input == nil {
 		return
 	}
@@ -110,7 +71,31 @@ func (w *window) SetTextInput(value *platform.TextInput) {
 	}
 }
 
+func (w *window) SetTextInput(value *platform.TextInput) {
+	prev, hadPrev := w.textInput, w.hasTextInput
+	if value != nil {
+		w.textInput = *value
+		w.hasTextInput = true
+	} else {
+		w.textInput = platform.TextInput{}
+		w.hasTextInput = false
+	}
+	// Only a pure accessibility-ID change under the same active Session skips
+	// bumping textWindowRev; syncTextInput still runs so external document,
+	// selection, CaretRect, or post-Hide recovery updates are never dropped,
+	// while unchanged snapshots remain deduplicated by sendTextInput (D4679).
+	idOnlyChange := hadPrev && value != nil && prev.ID != value.ID &&
+		platform.ActiveIMESession(&prev) != 0 && waylandTextInputSemanticEqual(prev, *value)
+	if !idOnlyChange {
+		w.textWindowRev++
+	}
+	w.syncTextInputForSeats()
+}
+
 func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
+	if s.inputStopped() {
+		return
+	}
 	switch op {
 	case 0: // enter
 		if len(a) < 1 {
@@ -123,7 +108,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		}
 		prev := s.textWindow
 		s.textWindow = nil
-		s.freezeUnboundWindow(prev, true)
+		s.freezeUnboundWindow(prev)
 		if s.textInputProxy == 0 || s.p == nil {
 			return
 		}
@@ -141,7 +126,7 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 		if s.textWindow != nil && a[0] != 0 && s.textWindow.surface == a[0] {
 			prev := s.textWindow
 			s.textWindow = nil
-			s.freezeUnboundWindow(prev, true)
+			s.freezeUnboundWindow(prev)
 		}
 	case 2: // preedit_string
 		if len(a) < 3 {
@@ -168,8 +153,8 @@ func (s *inputSeat) textInputEvent(op uint32, a []uintptr) {
 }
 
 // freezeUnboundWindow locally retires a seat whose surface left or whose proxy
-// disconnected without issuing any wire disable+commit (D4676 P0-1).
-func (s *inputSeat) freezeUnboundWindow(w *window, notifyPreedit bool) {
+// disconnected without issuing any wire disable+commit (D4676 P0-1, D4679).
+func (s *inputSeat) freezeUnboundWindow(w *window) {
 	var winRev uint64
 	if w != nil {
 		winRev = w.textWindowRev
@@ -178,7 +163,7 @@ func (s *inputSeat) freezeUnboundWindow(w *window, notifyPreedit bool) {
 	prevPreedit := s.preeditActive
 	s.seatTargetRev++
 	s.clearAllLocalState()
-	if prevSession == 0 || !notifyPreedit || !prevPreedit {
+	if prevSession == 0 || !prevPreedit {
 		return
 	}
 	if w == nil || w.closed || w.hidden || w.retiringInput || w.handler == nil || w.textWindowRev != winRev || s.session != 0 {
@@ -190,45 +175,20 @@ func (s *inputSeat) freezeUnboundWindow(w *window, notifyPreedit bool) {
 	w.handler.Preedit(platform.PreeditEvent{Session: prevSession})
 }
 
-// beginWireDisable freezes the current enabled session on an entered surface
-// and enforces the two-phase done barrier so at most one unacknowledged commit
-// is ever in flight on the wire (text-input-unstable-v3.xml:446-456, D4676 P0-2).
-func (s *inputSeat) beginWireDisable(w *window, queueTarget bool) {
-	wasWaiting := s.waitForDone
+// disableTextInput issues a standard FIFO disable+commit on an entered surface
+// and clears waitForDone so a follow-up enable+state+commit can proceed
+// immediately without waiting for a nonexistent disable done ACK (D4679).
+func (s *inputSeat) disableTextInput() {
 	prevSession := s.session
 	s.seatTargetRev++
-	s.clearSessionLocalState()
-	if queueTarget && w != nil {
-		s.pendingWindow, s.pendingWinRev = w, w.textWindowRev
-	} else {
-		s.pendingWindow, s.pendingWinRev = nil, 0
-	}
+	s.clearAllLocalState()
 	if prevSession == 0 {
 		return
 	}
-	if s.textInputProxy == 0 || s.p == nil || s.p.skipNativeCleanup() {
-		s.wirePhase = wireIdle
-		s.waitForDone = false
-		s.pendingWindow, s.pendingWinRev = nil, 0
-		return
+	if s.textInputProxy != 0 && s.p != nil && !s.p.skipNativeCleanup() {
+		s.p.send(s.textInputProxy, 2)
+		s.commitTextInput("disable")
 	}
-	if wasWaiting {
-		s.wirePhase = wireNeedDisable
-		s.waitForDone = true
-		return
-	}
-	s.p.send(s.textInputProxy, 2)
-	s.commitTextInput("disable")
-	s.wirePhase = wireAwaitingDisableDone
-	s.waitForDone = true
-}
-
-func (s *inputSeat) resetTextInput(disable bool) {
-	if disable {
-		s.beginWireDisable(s.textWindow, false)
-		return
-	}
-	s.freezeUnboundWindow(s.textWindow, false)
 }
 
 func (s *inputSeat) commitTextInput(reason string) {
@@ -243,7 +203,7 @@ func (s *inputSeat) canSyncTextInput(w *window, want uint64) bool {
 	if w == nil || want == 0 || w.closed || w.hidden || w.retiringInput || w.handler == nil {
 		return false
 	}
-	if s.textWindow != w || s.textInputProxy == 0 || s.waitForDone || s.wirePhase != wireIdle {
+	if s.textWindow != w || s.textInputProxy == 0 || s.waitForDone {
 		return false
 	}
 	if s.p != nil && s.p.skipNativeCleanup() {
@@ -257,21 +217,16 @@ func (s *inputSeat) syncTextInput() {
 	if w == nil || s.textInputProxy == 0 {
 		return
 	}
-	if s.wirePhase != wireIdle {
-		s.pendingWindow, s.pendingWinRev = w, w.textWindowRev
-		return
-	}
 	value := w.currentTextInput()
 	mode := waylandSyncAction(s.session, value)
 	if mode == waylandSyncDisable || w.closed || w.hidden {
-		s.beginWireDisable(w, false)
-		return
-	}
-	if mode == waylandSyncSwitchSession {
-		s.beginWireDisable(w, true)
+		s.disableTextInput()
 		return
 	}
 	want := platform.ActiveIMESession(value)
+	if mode == waylandSyncSwitchSession {
+		s.disableTextInput()
+	}
 	if !s.canSyncTextInput(w, want) {
 		return
 	}
@@ -279,14 +234,10 @@ func (s *inputSeat) syncTextInput() {
 	tiRev := w.textWindowRev
 	entrySeatRev := s.seatTargetRev
 	enable := s.session == 0
-	if !enable && s.syncedWinRev == tiRev {
-		s.field = ti.ID
-		return
-	}
 	commitsBefore := s.commits
 	next := textSnapshot(w, want, &ti)
-	// Re-verify liveness, seat/window revisions, and wire phase after
-	// synchronous handler queries before sending enable/update + commit.
+	// Re-verify liveness and seat/window revisions after synchronous handler
+	// queries before sending enable/update + commit.
 	if !s.canSyncTextInput(w, want) || s.commits != commitsBefore || s.seatTargetRev != entrySeatRev || w.textWindowRev != tiRev {
 		return
 	}
@@ -298,46 +249,15 @@ func (s *inputSeat) syncTextInput() {
 		fallbackCause = imeChangeOther
 	}
 	cause := waylandChangeCause(&ti, fallbackCause)
-	s.sendTextInput(next, enable, cause)
+	committed := s.sendTextInput(next, enable, cause)
 	s.cause = imeChangeOther
-	if enable {
+	if enable && committed {
 		s.enabledAt = s.commits
 	}
 	s.pendingSurround = surroundingText{}
 	s.commitSurroundRev = tiRev
-	s.syncedWinRev = tiRev
 	s.field = ti.ID
 	s.session = want
-}
-
-func (s *inputSeat) handleWireBarrierDone(serial uint32) bool {
-	if s.wirePhase == wireIdle {
-		return false
-	}
-	if serial != s.commits {
-		return true
-	}
-	if s.wirePhase == wireNeedDisable {
-		if s.textWindow == nil || s.textWindow.closed || s.textInputProxy == 0 || s.p == nil || s.p.skipNativeCleanup() {
-			s.clearAllLocalState()
-			return true
-		}
-		// Emit exactly one disable+commit and wait for its matching done
-		// before enabling any queued target (D4676 P0-2).
-		s.p.send(s.textInputProxy, 2)
-		s.commitTextInput("disable")
-		s.wirePhase = wireAwaitingDisableDone
-		s.waitForDone = true
-		return true
-	}
-	// wireAwaitingDisableDone: disable has been acknowledged by compositor.
-	s.wirePhase = wireIdle
-	s.waitForDone = false
-	s.pendingWindow, s.pendingWinRev = nil, 0
-	if w := s.textWindow; w != nil && !w.closed && !w.hidden && !w.retiringInput && platform.ActiveIMESession(w.currentTextInput()) != 0 {
-		s.syncTextInput()
-	}
-	return true
 }
 
 func textSnapshot(w *window, session uint64, value *platform.TextInput) textInputSnapshot {
@@ -350,7 +270,8 @@ func textSnapshotWithFallback(w *window, session uint64, value *platform.TextInp
 	if ok {
 		surround = waylandCommittedSurrounding(doc, value, fallback, afterCommit)
 	}
-	rect := textInputRectangle(w, session, value, doc.SelEnd)
+	cursor, _ := waylandSelectionOffsets(doc)
+	rect := textInputRectangle(w, session, value, cursor)
 	hint := uint32(0)
 	if value != nil && value.Multiline {
 		hint = 0x200
@@ -374,12 +295,12 @@ func textInputRectangle(w *window, session uint64, value *platform.TextInput, of
 	return [4]int32{int32(left), int32(top), max(1, int32(right-left)), max(1, int32(bottom-top))}
 }
 
-func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uint32) {
+func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uint32) bool {
 	if s.p != nil && s.p.skipNativeCleanup() {
-		return
+		return false
 	}
 	if !enable && next == s.sent {
-		return
+		return false
 	}
 	p, proxy := s.p, s.textInputProxy
 	if enable {
@@ -405,21 +326,18 @@ func (s *inputSeat) sendTextInput(next textInputSnapshot, enable bool, cause uin
 	}
 	s.commitTextInput(reason)
 	s.sent, s.cause = next, imeChangeOther
+	return true
 }
 
 func (s *inputSeat) applyTextInput(serial uint32) {
 	batch := s.batch
 	s.batch = textInputBatch{}
-	if s.handleWireBarrierDone(serial) {
-		return
-	}
 	w, session, enabledAt, seatRev := s.textWindow, s.session, s.enabledAt, s.seatTargetRev
 	current := func() bool {
 		return session != 0 && w != nil && !w.closed && !w.hidden && !w.retiringInput &&
 			w.handler != nil && s.textWindow == w && s.session == session &&
-			s.enabledAt == enabledAt && s.seatTargetRev == seatRev && s.wirePhase == wireIdle &&
-			platform.ActiveIMESession(w.currentTextInput()) == session &&
-			(s.keyboard == 0 || s.focused == w)
+			s.enabledAt == enabledAt && s.seatTargetRev == seatRev &&
+			platform.ActiveIMESession(w.currentTextInput()) == session
 	}
 	if int32(serial-enabledAt) < 0 || !current() {
 		return
@@ -461,7 +379,6 @@ func (s *inputSeat) applyTextInput(serial uint32) {
 		s.cause = imeChangeOther
 		s.pendingSurround = surroundingText{}
 		s.commitSurroundRev = tiRev
-		s.syncedWinRev = tiRev
 	}
 }
 

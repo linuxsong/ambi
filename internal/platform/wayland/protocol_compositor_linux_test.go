@@ -200,7 +200,6 @@ type protocolIMEWindow struct {
 	record imeRecorder
 }
 
-func (h *protocolIMEWindow) TextState() (platform.TextState, bool) { return h.record.TextState() }
 func (h *protocolIMEWindow) TextStateFor(session uint64) (platform.TextState, bool) {
 	return h.record.TextStateFor(session)
 }
@@ -209,9 +208,6 @@ func (h *protocolIMEWindow) TextRectFor(session uint64, start, end int) (float32
 }
 func (h *protocolIMEWindow) TextIndexAtFor(session uint64, x, y float32) int {
 	return h.record.TextIndexAtFor(session, x, y)
-}
-func (h *protocolIMEWindow) TextLines(id string) (platform.AccessibleText, bool) {
-	return h.record.TextLines(id)
 }
 func (h *protocolIMEWindow) Preedit(e platform.PreeditEvent)     { h.record.Preedit(e) }
 func (h *protocolIMEWindow) IMECommit(e platform.IMECommitEvent) { h.record.IMECommit(e) }
@@ -343,6 +339,10 @@ func TestWaylandCompositorTextInput(t *testing.T) {
 		return im.cause == imeChangeInputMethod && strings.HasSuffix(im.surround.text, "拼")
 	})
 	if delta := protocolCall(t, app, func() uint32 {
+		// Clear the follow-up preedit mark before exercising non-composing
+		// external document edits (12 distinct snapshots -> 12 commits).
+		h.record.doc.Text = h.record.committedText()
+		h.record.doc.MarkStart, h.record.doc.MarkEnd = -1, -1
 		for _, seat := range app.input.seats {
 			if seat.textWindow == h.window {
 				before := seat.commits

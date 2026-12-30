@@ -157,7 +157,7 @@ func (i *input) removeSeat(name uint32) {
 		s.closeDataDevice()
 		prevText := s.textWindow
 		s.textWindow = nil
-		s.freezeUnboundWindow(prevText, true)
+		s.freezeUnboundWindow(prevText)
 		s.p.release(s.textInputProxy, 0)
 		s.textInputProxy = 0
 		s.closeTablet()
@@ -200,21 +200,21 @@ type retireMouseLeave struct {
 }
 
 type seatRetireSnapshot struct {
-	seat            *inputSeat
-	x, y            float32
-	mods            platform.Modifiers
-	hadDrag         bool
-	drag            seatDragState
-	hadPinch        bool
-	mouseScroll     bool
-	mousePressed    platform.PointerButtons
-	mouseHooked     bool
-	prevMouse       *retireMouseLeave
-	mouseLeave      retireMouseLeave
-	retiredTouch    []wlTouchContact
-	tabletPlans     []tabletRetirePlan
-	prevTextSession uint64
-	deferDisable    bool
+	seat              *inputSeat
+	x, y              float32
+	mods              platform.Modifiers
+	hadDrag           bool
+	drag              seatDragState
+	hadPinch          bool
+	mouseScroll       bool
+	mousePressed      platform.PointerButtons
+	mouseHooked       bool
+	prevMouse         *retireMouseLeave
+	mouseLeave        retireMouseLeave
+	retiredTouch      []wlTouchContact
+	tabletPlans       []tabletRetirePlan
+	prevTextSession   uint64
+	prevPreeditActive bool
 }
 
 func (i *input) windowClosed(w *window) {
@@ -254,15 +254,8 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 		if sn.prevTextSession == 0 || s.textInputProxy == 0 || s.p == nil || s.p.skipNativeCleanup() {
 			continue
 		}
-		if sn.deferDisable {
-			continue
-		}
 		s.p.send(s.textInputProxy, 2)
 		s.commitTextInput("disable")
-		if mode == retireHide {
-			s.wirePhase = wireAwaitingDisableDone
-			s.waitForDone = true
-		}
 	}
 	if mode == retireHide {
 		for idx := range snaps {
@@ -289,6 +282,7 @@ func (i *input) retireWindow(w *window, mode windowRetireMode) {
 	w.retiringInput = prev
 	if !prev && w.acceptsVisibleInput() {
 		w.applyCursorForSeats()
+		w.syncTextInputForSeats()
 	}
 }
 
@@ -328,19 +322,11 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 	}
 	if s.textWindow == w {
 		snap.prevTextSession = s.session
-		wasWaiting := s.waitForDone
+		snap.prevPreeditActive = s.preeditActive
 		s.seatTargetRev++
+		s.clearAllLocalState()
 		if mode == retireClose {
-			s.clearAllLocalState()
 			s.textWindow = nil
-		} else {
-			s.clearSessionLocalState()
-			s.pendingWindow, s.pendingWinRev = nil, 0
-			if snap.prevTextSession != 0 && wasWaiting {
-				snap.deferDisable = true
-				s.wirePhase = wireNeedDisable
-				s.waitForDone = true
-			}
 		}
 	}
 	if s.focused == w {
@@ -409,7 +395,7 @@ func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	for _, plan := range sn.tabletPlans {
 		s.deliverTabletRetire(plan)
 	}
-	if sn.prevTextSession != 0 && s.session == 0 && !s.inputStopped() && w != nil && !w.closed && w.handler != nil &&
+	if sn.prevTextSession != 0 && sn.prevPreeditActive && s.session == 0 && !s.inputStopped() && w != nil && !w.closed && w.handler != nil &&
 		platform.ActiveIMESession(w.currentTextInput()) == sn.prevTextSession {
 		w.handler.Preedit(platform.PreeditEvent{Session: sn.prevTextSession})
 	}

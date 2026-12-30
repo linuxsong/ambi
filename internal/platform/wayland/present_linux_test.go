@@ -931,7 +931,7 @@ func TestWaylandShutdownSkipsWindowTeardownProtocolCalls(t *testing.T) {
 
 		var ss platform.ShutdownSafety = p
 		ss.MarkRenderThreadAbandoned()
-		seat.freezeUnboundWindow(w, true)
+		seat.freezeUnboundWindow(w)
 
 		mc.mu.Lock()
 		calls := len(mc.calls)

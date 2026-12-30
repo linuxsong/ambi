@@ -81,6 +81,7 @@ let nextHostInstanceID = 0;
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
+const TEXT_COMMIT_FLAG_FROM_COMPOSITION = 1;
 const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
 const LOCALE_HEADER_SIZE = 16;
 const MAX_LOCALE_PAYLOAD_BYTES = 4096;
@@ -1333,14 +1334,14 @@ function encodeTextPreedit(sessionGen, rawCaretU16, rawText, tsMs) {
   return buf;
 }
 
-function encodeTextCommit(sessionGen, originKeySeq, rawText, tsMs) {
+function encodeTextCommit(sessionGen, originKeySeq, rawText, tsMs, fromComposition = false) {
   const truncated = truncateUTF8Bytes(rawText, MAX_TEXT_PAYLOAD_BYTES);
   if (truncated.length === 0) return null;
   const textBytes = textEncoder.encode(truncated);
   const buf = new ArrayBuffer(TEXT_COMMIT_HEADER_SIZE + textBytes.byteLength);
   const dv = new DataView(buf);
   dv.setUint8(0, MSG_TEXT_COMMIT);
-  dv.setUint8(1, 0);
+  dv.setUint8(1, fromComposition ? TEXT_COMMIT_FLAG_FROM_COMPOSITION : 0);
   dv.setUint16(2, textBytes.byteLength, true);
   dv.setUint16(4, originKeySeq & 0xffff, true);
   dv.setUint16(6, 0, true);
@@ -3888,7 +3889,7 @@ function createTextBridge(deps) {
       const finalText = String(ec.text ?? "");
       clearEditContextValue(ec);
       if (finalText.length > 0) {
-        const buf = encodeTextCommit(activeGen, 0, finalText, eventTimestampMs(ev));
+        const buf = encodeTextCommit(activeGen, 0, finalText, eventTimestampMs(ev), true);
         if (buf) sendControl(buf);
         return;
       }
@@ -3963,7 +3964,7 @@ function createTextBridge(deps) {
       const committed = String(nextHost.value ?? "");
       nextHost.value = "";
       if (committed.length > 0) {
-        const buf = encodeTextCommit(activeGen, 0, committed, eventTimestampMs(ev));
+        const buf = encodeTextCommit(activeGen, 0, committed, eventTimestampMs(ev), true);
         if (buf) sendControl(buf);
         return;
       }

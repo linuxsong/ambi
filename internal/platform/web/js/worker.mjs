@@ -114,6 +114,7 @@ const LIFECYCLE_UNLOAD = 3;
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
+const TEXT_COMMIT_FLAG_FROM_COMPOSITION = 1;
 const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
 const LOCALE_HEADER_SIZE = 16;
 const AX_ACTIVATE_PAYLOAD_SIZE = 2;
@@ -471,14 +472,14 @@ function isValidTextPreeditPacket(u8, pos) {
 
 function isValidTextCommitPacket(u8, pos) {
   if (u8.byteLength - pos < TEXT_COMMIT_HEADER_SIZE) return 0;
-  const reserved = u8[pos + 1];
+  const flags = u8[pos + 1];
   const dv = new DataView(u8.buffer, u8.byteOffset + pos, TEXT_COMMIT_HEADER_SIZE);
   const textLen = dv.getUint16(2, true);
   const reserved2 = dv.getUint16(6, true);
   const sessionGen = readSafeU64(dv, 8);
   const tsMs = dv.getFloat64(16, true);
   if (
-    reserved !== 0 || reserved2 !== 0 ||
+    (flags & ~TEXT_COMMIT_FLAG_FROM_COMPOSITION) !== 0 || reserved2 !== 0 ||
     textLen < 1 || textLen > MAX_TEXT_PAYLOAD_BYTES ||
     sessionGen < 1 ||
     !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)

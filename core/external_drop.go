@@ -427,9 +427,11 @@ func (r *inputRouter) retireExternalDragOnCommit(t *treeStore, _ time.Time) bool
 
 func (r *inputRouter) abortAllInAppDrags() {
 	r.resetEditableInteraction()
+	r.clearActiveReadOnlySelectionCapture()
 	r.cancelActiveScrollbarDrag(r.tree())
 	r.extOutPending = externalDragOutPending{}
 	for i := range r.pointers {
+		clearSessionPendingReadOnlyLinkForButton(&r.pointers[i], PointerButtonNone)
 		if r.pointers[i].drag.state != dragIdle {
 			r.abortExistingDrag(&r.pointers[i])
 		}

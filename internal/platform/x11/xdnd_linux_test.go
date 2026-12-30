@@ -316,9 +316,10 @@ func TestX11XDNDTransportReadDroppedDataEmptyTextSetsHasText(t *testing.T) {
 			},
 		},
 		x: &xlibAPI{
-			deleteProperty: func(uintptr, uint64, uint64) int32 { return 0 },
-			flush:          func(uintptr) int32 { return 0 },
-			free:           func(unsafe.Pointer) int32 { return 0 },
+			deleteProperty:  func(uintptr, uint64, uint64) int32 { return 0 },
+			flush:           func(uintptr) int32 { return 0 },
+			free:            func(unsafe.Pointer) int32 { return 0 },
+			checkTypedEvent: func(uintptr, int32, *xEvent) int32 { return 0 },
 			convertSelection: func(_ uintptr, sel, target, prop, _, _ uint64) int32 {
 				lastSel, lastTarget, lastProp = sel, target, prop
 				return 0

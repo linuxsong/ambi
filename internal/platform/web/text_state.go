@@ -47,19 +47,22 @@ func sameBaseTextWireSnap(a, b webTextWireSnap) bool {
 type webTextState struct {
 	// Declared field state persists across focus/visibility/hide loss.
 	declared  bool
-	fieldID   string
+	session   uint64 // process-wide non-zero IME session token (D4676)
+	fieldID   string // optional accessibility semantic ID (orthogonal to session)
 	secure    bool
 	multiline bool
 	rect      [4]float32 // x, y, w, h
 	caret     [3]float32 // caretX, caretY, caretH
 
 	// Effective runtime state.
-	mode         webTextMode
-	sessionGen   uint64
-	composing    bool
-	preedit      string
-	preeditCaret int
-	lastSentSnap webTextWireSnap
+	mode          webTextMode
+	sessionGen    uint64
+	composing     bool
+	preedit       string
+	preeditCaret  int
+	lastSentSnap  webTextWireSnap
+	lastSentValid bool // true only while lastSentSnap is known to match the JS host (D4679)
+	hostEverSent  bool // true once any text-bridge side effect was initiated for this window
 
 	// Zero-alloc fixed ring pairing MsgKey(keySeq) with MsgTextCommit(originKeySeq).
 	suppressedKeySeqs  [8]uint16
@@ -105,6 +108,9 @@ func (s *webTextState) desiredMode(active bool) webTextMode {
 	}
 	if s.secure {
 		return textModeSecure
+	}
+	if s.session == 0 {
+		return textModeOff
 	}
 	return textModeIME
 }
@@ -153,48 +159,88 @@ func (s *webTextState) resetComposition() {
 	s.preeditCaret = 0
 }
 
-// setDeclared updates only the declared metadata from in without copying
-// document text or selection offsets (guaranteeing zero plaintext retention
-// for Secure fields).
-func (s *webTextState) setDeclared(in *platform.TextInput) (metaChanged bool, fieldSwitch bool, prevFieldID string) {
-	prevFieldID = s.fieldID
-	if in == nil {
+type webTextSetResult struct {
+	metaChanged bool
+	axLinkDirty bool
+	prevSession uint64
+}
+
+// setDeclared copies only declared metadata by value from in without retaining
+// the caller pointer or document plaintext (D4676). Non-secure inputs require
+// a non-zero Session; Session == 0 never falls back to ID. Multiline is
+// immutable within each non-zero Session (D4679); if a caller unlawfully flips
+// Multiline in place under the same Session, Web defensively rotates
+// sessionGen to rebuild the EditHost silently as a fail-safe fallback.
+// Changing only the accessibility ID within the same non-zero Session sets
+// axLinkDirty without rotating sessionGen or disturbing active composition.
+func (s *webTextState) setDeclared(in *platform.TextInput) webTextSetResult {
+	res := webTextSetResult{prevSession: s.session}
+	if in == nil || (!in.Secure && in.Session == 0) {
 		if !s.declared {
-			return false, false, prevFieldID
+			return res
 		}
-		metaChanged = s.mode == textModeIME
+		res.metaChanged = s.mode == textModeIME
 		s.declared = false
+		s.session = 0
 		s.fieldID = ""
 		s.secure = false
 		s.multiline = false
 		s.rect = [4]float32{}
 		s.caret = [3]float32{}
-		return metaChanged, false, prevFieldID
+		return res
 	}
 	rect, caret := sanitizeTextRect(in.X, in.Y, in.W, in.H, in.CaretX, in.CaretY, in.CaretH)
-	fieldSwitch = s.declared && s.fieldID != in.ID
-	metaChanged = s.mode == textModeIME && (s.fieldID != in.ID || s.multiline != in.Multiline || s.secure != in.Secure)
+	nextSession := in.Session
+	if in.Secure {
+		nextSession = 0
+	}
+	sameSession := s.declared && !s.secure && !in.Secure && s.session == nextSession
+	res.axLinkDirty = sameSession && s.fieldID != in.ID && s.mode == textModeIME
+	res.metaChanged = s.mode == textModeIME && (!sameSession || s.multiline != in.Multiline || s.secure != in.Secure)
 	s.declared = true
+	s.session = nextSession
 	s.fieldID = in.ID
 	s.secure = in.Secure
 	s.multiline = in.Multiline
 	s.rect = rect
 	s.caret = caret
-	return metaChanged, fieldSwitch, prevFieldID
+	return res
+}
+
+func (s *webTextState) invalidateLastSent() {
+	s.hostEverSent = true
+	s.lastSentValid = false
+}
+
+func (s *webTextState) commitLastSent(snap webTextWireSnap) {
+	s.lastSentSnap = snap
+	s.lastSentValid = true
+	s.hostEverSent = true
 }
 
 // applyTransition mutates the effective text-input state and produces the
 // unidirectional wire snapshot if the main-thread bridge must be updated.
-// It remains pure with respect to AX state: callers supply an optional
-// read-only peekLink callback and handle any linkOverflow terminal clear or
-// linkSeq commit after applyTransition returns. Callers must deliver any
-// Preedit("", 0) clear only after this returns and only when sessionChanged is true.
+// It commits lastSentSnap immediately for unit tests without JS host callbacks;
+// Window.reconcileTextInputWithForce uses planTransitionWithLink plus
+// invalidateLastSent/commitLastSent across host side effects (D4679).
 func (s *webTextState) applyTransition(active, metaChanged bool) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool) {
 	sessionChanged, prevComposing, snap, shouldSend, _ = s.applyTransitionWithLink(active, metaChanged, nil, false)
 	return sessionChanged, prevComposing, snap, shouldSend
 }
 
 func (s *webTextState) applyTransitionWithLink(
+	active, metaChanged bool,
+	peekLink func(wantMode webTextMode) (nodeID uint32, linkSeq uint64, overflow bool),
+	forceSend bool,
+) (sessionChanged bool, prevComposing bool, snap webTextWireSnap, shouldSend bool, linkOverflow bool) {
+	sessionChanged, prevComposing, snap, shouldSend, linkOverflow = s.planTransitionWithLink(active, metaChanged, peekLink, forceSend)
+	if shouldSend {
+		s.commitLastSent(snap)
+	}
+	return sessionChanged, prevComposing, snap, shouldSend, linkOverflow
+}
+
+func (s *webTextState) planTransitionWithLink(
 	active, metaChanged bool,
 	peekLink func(wantMode webTextMode) (nodeID uint32, linkSeq uint64, overflow bool),
 	forceSend bool,
@@ -242,10 +288,10 @@ func (s *webTextState) applyTransitionWithLink(
 		}
 	}
 
-	if wantMode != textModeIME && !s.lastSentSnap.active {
+	if wantMode != textModeIME && (!s.hostEverSent || (s.lastSentValid && !s.lastSentSnap.active)) {
 		return sessionChanged, prevComposing, snap, false, false
 	}
-	if !(forceSend && wantMode == textModeIME) && sameBaseTextWireSnap(snap, s.lastSentSnap) {
+	if !(forceSend && wantMode == textModeIME) && s.lastSentValid && sameBaseTextWireSnap(snap, s.lastSentSnap) {
 		return sessionChanged, prevComposing, snap, false, false
 	}
 	if peekLink != nil {
@@ -259,7 +305,6 @@ func (s *webTextState) applyTransitionWithLink(
 			snap.textBridgeLinkSeq = linkSeq
 		}
 	}
-	s.lastSentSnap = snap
 	return sessionChanged, prevComposing, snap, true, linkOverflow
 }
 

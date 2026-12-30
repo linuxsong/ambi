@@ -835,7 +835,13 @@ func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (
 			ink = ink.Union(shadowExtentRect(n.bounds, elev.shadow))
 		}
 	}
-	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+	if n.isTransparentHost() {
+		if focusRingActiveFor(n, nodeTheme, p.focusVisible()) {
+			if u := nodeVisualUnionBounds(n); !u.Empty() {
+				ink = ink.Union(expandRect(u, focusRingWidth))
+			}
+		}
+	} else if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
 		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
 	}
 	if n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil {
@@ -861,6 +867,9 @@ func (p *framePipeline) storeNodeSummary(n *RenderNode, ink, hit Rect, below sub
 	}
 	if n.flags&flagRovingActive != 0 {
 		sub |= subRovingActive
+	}
+	if n.flags&(flagSelectionScope|flagSelectableText) != 0 {
+		sub |= subHasSelectionScope
 	}
 	n.inkBounds = ink
 	n.hitExtent = hit

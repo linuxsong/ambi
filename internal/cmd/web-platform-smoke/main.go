@@ -777,17 +777,17 @@ func (a *smokeApp) handleSessionG2Key(key string) {
 		a.g2Mode = "single"
 		a.g2DeferBump = false
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-tf", X: 20, Y: 70, W: 200, H: 32, CaretX: 30, CaretY: 76, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 11, ID: "g2-tf", X: 20, Y: 70, W: 200, H: 32, CaretX: 30, CaretY: 76, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=single")
 	case "f2":
 		a.g2Mode = "multiline"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-ml", Multiline: true, X: 20, Y: 112, W: 200, H: 60, CaretX: 30, CaretY: 120, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 12, ID: "g2-ml", Multiline: true, X: 20, Y: 112, W: 200, H: 60, CaretX: 30, CaretY: 120, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=multiline")
 	case "f3":
 		a.g2Mode = "combo"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 13, ID: "g2-cb", X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=combo")
 	case "f4":
 		a.g2Mode = "off"
@@ -796,13 +796,13 @@ func (a *smokeApp) handleSessionG2Key(key string) {
 		fmt.Println("SMOKE_G2_STATE mode=off")
 	case "f5":
 		a.g2Mode = "secure"
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-sec", Secure: true, X: 20, Y: 240, W: 180, H: 32, CaretX: 30, CaretY: 246, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 14, ID: "g2-sec", Secure: true, X: 20, Y: 240, W: 180, H: 32, CaretX: 30, CaretY: 246, CaretH: 18})
 		a.publishSessionG2Tree()
 		fmt.Println("SMOKE_G2_STATE mode=secure")
 	case "f8":
 		a.g2Mode = "combo-ml"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 15, ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=combo-ml")
 	}
 }
@@ -885,7 +885,7 @@ func (a *smokeApp) handleSessionG1Key(key string) {
 		a.gModalOpen = false
 		a.gTextOpen = true
 		a.publishSessionG1Tree(0)
-		a.win.SetTextInput(&platform.TextInput{ID: "g-tf", X: 20, Y: 110, W: 200, H: 32, CaretX: 30, CaretY: 116, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 21, ID: "g-tf", X: 20, Y: 110, W: 200, H: 32, CaretX: 30, CaretY: 116, CaretH: 18})
 		fmt.Println("SMOKE_G1_TEXT open=true")
 	case "f4":
 		a.gTextOpen = false
@@ -947,15 +947,15 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	if ev.Down && a.stage == stageSessionD {
 		switch ev.Key {
 		case "f1":
-			a.win.SetTextInput(&platform.TextInput{ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+			a.win.SetTextInput(&platform.TextInput{Session: 1, ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
 			fmt.Println("SMOKE_D_FIELD id=fieldA")
 			return true
 		case "f2":
-			a.win.SetTextInput(&platform.TextInput{ID: "fieldB", X: 20, Y: 70, W: 240, H: 72, CaretX: 40, CaretY: 80, CaretH: 20, Multiline: true})
+			a.win.SetTextInput(&platform.TextInput{Session: 2, ID: "fieldB", X: 20, Y: 70, W: 240, H: 72, CaretX: 40, CaretY: 80, CaretH: 20, Multiline: true})
 			fmt.Println("SMOKE_D_FIELD id=fieldB")
 			return true
 		case "f3":
-			a.win.SetTextInput(&platform.TextInput{ID: "secure", X: 20, Y: 160, W: 240, H: 36, CaretX: 40, CaretY: 166, CaretH: 20, Secure: true, Text: "pw-secret"})
+			a.win.SetTextInput(&platform.TextInput{Session: 3, ID: "secure", X: 20, Y: 160, W: 240, H: 36, CaretX: 40, CaretY: 166, CaretH: 20, Secure: true, Text: "pw-secret"})
 			fmt.Println("SMOKE_D_FIELD id=secure")
 			return true
 		case "f4":
@@ -1200,10 +1200,10 @@ func (a *smokeApp) handleSessionFKey(key string) {
 func (a *smokeApp) handleSessionEKey(key string) {
 	switch key {
 	case "f1":
-		a.win.SetTextInput(&platform.TextInput{ID: "eField", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
+		a.win.SetTextInput(&platform.TextInput{Session: 31, ID: "eField", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20})
 		fmt.Println("SMOKE_E_FIELD id=eField")
 	case "f2":
-		a.win.SetTextInput(&platform.TextInput{ID: "eSecure", X: 20, Y: 80, W: 240, H: 36, CaretX: 40, CaretY: 86, CaretH: 20, Secure: true, Text: "pw"})
+		a.win.SetTextInput(&platform.TextInput{Session: 32, ID: "eSecure", X: 20, Y: 80, W: 240, H: 36, CaretX: 40, CaretY: 86, CaretH: 20, Secure: true, Text: "pw"})
 		fmt.Println("SMOKE_E_FIELD id=eSecure")
 	case "f3":
 		a.win.SetTextInput(nil)
@@ -1254,13 +1254,21 @@ func (a *smokeApp) Text(s string) {
 	fmt.Printf("SMOKE_TEXT text=%q bytes=%d\n", s, len(s))
 }
 
-func (a *smokeApp) Preedit(s string, caret int) {
-	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", s, caret)
-	if a.stage == stageSessionG2 && a.g2Mode == "single" && s == "nihao" && !a.g2DeferBump {
+func (a *smokeApp) Preedit(e platform.PreeditEvent) {
+	fmt.Printf("SMOKE_PREEDIT text=%q caret=%d\n", e.Text, e.SelEnd)
+	if a.stage == stageSessionG2 && a.g2Mode == "single" && e.Text == "nihao" && !a.g2DeferBump {
 		a.g2DeferBump = true
 		a.g2FieldVal = "Updated"
 		a.publishSessionG2Tree()
 		fmt.Println("SMOKE_G2_DEFERRED_PATCH value=\"Updated\"")
+	}
+}
+func (a *smokeApp) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		a.Text(e.Text)
+	}
+	if e.HasNextPreedit {
+		a.Preedit(e.NextPreedit)
 	}
 }
 func (a *smokeApp) ReplaceText(int, int, string) {}
@@ -1367,7 +1375,7 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session D IME")
 			w.SetTextInput(&platform.TextInput{
-				ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
+				Session: 1, ID: "fieldA", X: 20, Y: 20, W: 240, H: 36, CaretX: 40, CaretY: 26, CaretH: 20,
 			})
 			fmt.Printf("SMOKE_SESSION_D_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
@@ -1590,9 +1598,6 @@ func checkSessionAContracts(p *platweb.Platform, w platform.Window, app *smokeAp
 	w.SetCursor(platform.CursorPointer)
 	if txt, ok := p.ReadClipboard(); txt != "" || ok {
 		return fmt.Errorf("ReadClipboard = (%q, %t), want (\"\", false)", txt, ok)
-	}
-	if w.CommitsCompositionOnBlur() {
-		return errors.New("CommitsCompositionOnBlur must be false in web-platform-smoke")
 	}
 	if w.PublishesAccessibility() {
 		return errors.New("PublishesAccessibility must be false in web-platform-smoke")

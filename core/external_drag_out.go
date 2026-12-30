@@ -196,7 +196,7 @@ func (r *inputRouter) advanceExternalDragOutOnMove(ev PointerEvent, pointerHandl
 		r.extOutPending = externalDragOutPending{}
 		return
 	}
-	if ps.drag.state != dragIdle || pointerHandled || ps.capture.targetID.Valid() {
+	if ps.drag.state != dragIdle || pointerHandled || ps.capture.isActive() {
 		return
 	}
 	if distSq(r.extOutPending.startPos, ev.Position) < r.win.dragThresholdSq() {

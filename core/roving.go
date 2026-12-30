@@ -164,7 +164,7 @@ func subtreeHasOwnRovingActive(children []*RenderNode, inheritedActive bool) boo
 		if !activeHere && nodeHasLiveRoving(ch) {
 			continue
 		}
-		if activeHere && canReceiveFocusUnblockedByModal(ch) {
+		if activeHere && isTabStopUnblockedByModal(ch) {
 			return true
 		}
 		if !activeHere && rovingActiveDescendantPrunable(ch) {
@@ -209,7 +209,11 @@ func recordRovingFocus(t *treeStore, focusedID NodeID) {
 	if t == nil || !focusedID.Valid() {
 		return
 	}
-	for cur := t.arena.resolve(focusedID); cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+	focused := t.arena.resolve(focusedID)
+	if !isTabStop(t, focused) {
+		return
+	}
+	for cur := focused; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
 		if isActiveRovingGroup(cur) {
 			cur.cold.roving.lastFocused = focusedID
 		}
@@ -237,7 +241,7 @@ func firstRovingActiveSlot(t *treeStore, g, cur *RenderNode, inheritedActive boo
 		}
 		return nil
 	}
-	if activeHere && canReceiveFocus(t, cur) {
+	if activeHere && isTabStop(t, cur) {
 		return cur
 	}
 	if !activeHere && rovingActiveDescendantPrunable(cur) {
@@ -269,7 +273,7 @@ func firstRovingSlotWithLookup(t *treeStore, g, cur *RenderNode, resolveRef func
 	if cur != g && isActiveRovingGroup(cur) {
 		return rovingStopWithLookup(t, cur, resolveRef)
 	}
-	if canReceiveFocus(t, cur) {
+	if isTabStop(t, cur) {
 		return cur
 	}
 	for _, ch := range cur.children {
@@ -291,7 +295,7 @@ func firstRovingSlotForFKAWithLookup(t *treeStore, g, cur *RenderNode, resolveRe
 	if cur != g && isActiveRovingGroup(cur) {
 		return rovingStopForFKAWithLookup(t, cur, resolveRef)
 	}
-	if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
+	if isTabStop(t, cur) && isNodeFKAExempt(cur) {
 		return cur
 	}
 	for _, ch := range cur.children {
@@ -307,7 +311,7 @@ func exemptRovingAncestor(t *treeStore, g, node *RenderNode) *RenderNode {
 		return nil
 	}
 	for cur := node.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-		if canReceiveFocus(t, cur) && isNodeFKAExempt(cur) {
+		if isTabStop(t, cur) && isNodeFKAExempt(cur) {
 			return cur
 		}
 		if cur == g {
@@ -365,7 +369,7 @@ func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) Nod
 	if ref := rc.opts.ActiveRef; ref != nil {
 		// Read refs via lookupTreeRef to avoid ActiveRef.NodeID() lifecycle checks and cross-window leaks.
 		if id := lookupTreeRef(t, ref, resolveRef); id.Valid() {
-			if target := t.arena.resolve(id); target != nil && isSameLayerDescendantOrSelf(target, g) && canReceiveFocus(t, target) {
+			if target := t.arena.resolve(id); target != nil && isSameLayerDescendantOrSelf(target, g) && isTabStop(t, target) {
 				return target
 			}
 		}
@@ -378,7 +382,7 @@ func rovingStopWithLookup(t *treeStore, g *RenderNode, resolveRef func(*Ref) Nod
 			if stop := rovingStopWithLookup(t, directSub, resolveRef); stop != nil {
 				return stop
 			}
-		} else if canReceiveFocus(t, cand) {
+		} else if isTabStop(t, cand) {
 			return cand
 		}
 	}
@@ -475,7 +479,7 @@ func scanRovingArrow(t *treeStore, g, cur *RenderNode, st *rovingArrowScan) {
 		}
 		return
 	}
-	if canReceiveFocus(t, cur) {
+	if isTabStop(t, cur) {
 		st.visit(cur, nil)
 	}
 	for _, ch := range cur.children {
@@ -620,19 +624,23 @@ func (w *Window) handleRovingGroupKey(t *treeStore, g, from *RenderNode, ev KeyE
 }
 
 type rovingSlotCollector struct {
-	focused  *RenderNode
-	items    []NodeID
-	lostSlot NodeID
-	fka      bool
+	focused       *RenderNode
+	items         []NodeID
+	lostSlot      NodeID
+	lostInsertIdx int
+	fka           bool
 }
 
-func recordFKALostSlot(t *treeStore, g *RenderNode, sc *rovingSlotCollector) {
-	if anc := exemptRovingAncestor(t, g, sc.focused); anc != nil {
-		sc.lostSlot = anc.id
-		return
+func recordLostRovingAnchor(t *treeStore, g *RenderNode, sc *rovingSlotCollector) {
+	if !sc.fka {
+		if anc := exemptRovingAncestor(t, g, sc.focused); anc != nil {
+			sc.lostSlot = anc.id
+			return
+		}
 	}
-	sc.items = append(sc.items, sc.focused.id)
-	sc.lostSlot = sc.focused.id
+	if sc.lostInsertIdx < 0 {
+		sc.lostInsertIdx = len(sc.items)
+	}
 }
 
 func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, resolveRef func(*Ref) NodeID) {
@@ -645,20 +653,22 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 			if stop == sc.focused || (sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur)) {
 				sc.lostSlot = stop.id
 			}
-		} else if !sc.fka && sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur) {
-			recordFKALostSlot(t, g, sc)
+		} else if sc.focused != nil && isSameLayerDescendantOrSelf(sc.focused, cur) {
+			recordLostRovingAnchor(t, g, sc)
 		}
 		return
 	}
-	if canReceiveFocus(t, cur) {
+	if isTabStop(t, cur) {
 		if sc.fka || isNodeFKAExempt(cur) {
 			sc.items = append(sc.items, cur.id)
 			if cur == sc.focused {
 				sc.lostSlot = cur.id
 			}
 		} else if cur == sc.focused {
-			recordFKALostSlot(t, g, sc)
+			recordLostRovingAnchor(t, g, sc)
 		}
+	} else if cur == sc.focused {
+		recordLostRovingAnchor(t, g, sc)
 	}
 	for _, ch := range cur.children {
 		scanRovingSlots(t, g, ch, sc, resolveRef)
@@ -666,7 +676,7 @@ func scanRovingSlots(t *treeStore, g, cur *RenderNode, sc *rovingSlotCollector, 
 }
 
 func collectRovingSlotIDs(t *treeStore, g, cur *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
-	sc := rovingSlotCollector{items: dst, fka: isFullKeyboardAccessEnabled(t)}
+	sc := rovingSlotCollector{items: dst, lostInsertIdx: -1, fka: isFullKeyboardAccessEnabled(t)}
 	scanRovingSlots(t, g, cur, &sc, resolveRef)
 	return sc.items
 }
@@ -676,12 +686,13 @@ func capturePreFrameRovingScopes(t *treeStore, focused *RenderNode, dst []prevRo
 		if !isActiveRovingGroup(cur) {
 			continue
 		}
-		sc := rovingSlotCollector{focused: focused, fka: isFullKeyboardAccessEnabled(t)}
+		sc := rovingSlotCollector{focused: focused, lostInsertIdx: -1, fka: isFullKeyboardAccessEnabled(t)}
 		scanRovingSlots(t, cur, cur, &sc, nil)
 		dst = append(dst, prevRovingScope{
-			groupID:  cur.id,
-			items:    sc.items,
-			lostSlot: sc.lostSlot,
+			groupID:       cur.id,
+			items:         sc.items,
+			lostSlot:      sc.lostSlot,
+			lostInsertIdx: sc.lostInsertIdx,
 		})
 	}
 	return dst

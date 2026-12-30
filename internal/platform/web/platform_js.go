@@ -637,7 +637,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
@@ -648,7 +648,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		if w.closed || p.quitRequested.Load() {
 			return
 		}
-		w.reconcileTextInput(false, false, false, w.text.fieldID)
+		w.reconcileTextInput(false, false, w.text.session)
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
@@ -759,7 +759,7 @@ func (p *Platform) setDocVisible(visible bool) {
 		w.syncHostsWindowVisibility()
 		w.cancelActiveInput()
 		if !w.closed && !p.quitRequested.Load() {
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 		}
 		if !w.closed && w.ax.active {
 			w.ax.stageReset()
@@ -772,7 +772,7 @@ func (p *Platform) setDocVisible(visible bool) {
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}
-	w.reconcileTextInput(false, false, false, w.text.fieldID)
+	w.reconcileTextInput(false, false, w.text.session)
 	w.flushAXResetIfPresentable()
 }
 

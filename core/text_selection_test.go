@@ -1634,8 +1634,12 @@ func TestReadOnlySelectionSingleNodeDisabledPrefixAppendStrictMidAndAltText(t *t
 	})
 	hcSingle.Settle()
 	// Forward pure prefix append survives without setting drag.stale.
-	hcSingle.win.textSel.drag.active = true
-	hcSingle.win.textSel.drag.stale = false
+	hcSingle.win.textSel.drag = readOnlySelectionDrag{
+		active:          true,
+		scopeID:         sScope.id,
+		anchorUnitStart: makeReadOnlySelectionPoint(sTxt, 0),
+		anchorUnitEnd:   makeReadOnlySelectionPoint(sTxt, 0),
+	}
 	singleText.Set("Hello world")
 	hcSingle.Settle()
 	snap, ok := roSemTree(hcSingle).TextSelection()
@@ -1705,8 +1709,12 @@ func TestReadOnlySelectionSingleNodeDisabledPrefixAppendStrictMidAndAltText(t *t
 		)
 	})
 	hcMulti.Settle()
-	hcMulti.win.textSel.drag.active = true
-	hcMulti.win.textSel.drag.stale = false
+	hcMulti.win.textSel.drag = readOnlySelectionDrag{
+		active:          true,
+		scopeID:         mScope.id,
+		anchorUnitStart: makeReadOnlySelectionPoint(mLo, 1),
+		anchorUnitEnd:   makeReadOnlySelectionPoint(mLo, 1),
+	}
 	hiTxt.Set("Tail+more")
 	hcMulti.Settle()
 	if snapM, okM := roSemTree(hcMulti).TextSelection(); !okM || snapM.PlainText != "irst\nMiddle\nTail" || hcMulti.win.textSel.drag.stale {
@@ -1750,8 +1758,12 @@ func TestReadOnlySelectionSingleNodeDisabledPrefixAppendStrictMidAndAltText(t *t
 		(&Cx{app: hcMulti.win.app, win: hcMulti.win}).SelectAllText(mScope.id)
 	})
 	hcMulti.Settle()
-	hcMulti.win.textSel.drag.active = true
-	hcMulti.win.textSel.drag.stale = false
+	hcMulti.win.textSel.drag = readOnlySelectionDrag{
+		active:          true,
+		scopeID:         mScope.id,
+		anchorUnitStart: makeReadOnlySelectionPoint(mLo, 0),
+		anchorUnitEnd:   makeReadOnlySelectionPoint(mLo, 0),
+	}
 	loTxt.Set("First+appended") // low node does not allow prefix append in multi-node selection
 	hcMulti.Settle()
 	if hcMulti.win.textSel.active || !hcMulti.win.textSel.drag.stale {
@@ -3552,8 +3564,13 @@ func TestReadOnlySelectionR2Regressions(t *testing.T) {
 		showRetireScope.Set(false)
 		hcRet.Settle()
 		roSendMouseUp(hcRet, ptRet)
-		if sess := roFindMouseSession(hcRet); sess != nil && (sess.downButtons != 0 || sess.secondary.suppressedUpButtons != 0) {
-			t.Fatalf("RetireCommit teardown left dirty button state: down=%v supp=%v", sess.downButtons, sess.secondary.suppressedUpButtons)
+		sessRet := roFindMouseSession(hcRet)
+		if sessRet == nil {
+			t.Fatal("expected live mouse session after RetireCommit teardown")
+		}
+		if sessRet.downButtons != 0 || sessRet.secondary.suppressedUpButtons != 0 || sessRet.secondary.suppressedMoveButtons != 0 {
+			t.Fatalf("RetireCommit teardown left dirty button state: down=%v suppUp=%v suppMove=%v",
+				sessRet.downButtons, sessRet.secondary.suppressedUpButtons, sessRet.secondary.suppressedMoveButtons)
 		}
 		if retireOuterUps != 0 {
 			t.Fatalf("RetireCommit teardown leaked %d orphan PointerUp(s)", retireOuterUps)
@@ -6401,6 +6418,206 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		assertNoVerifyErr(t, hc)
 	})
 
+	t.Run("R2_P1_StreamingLiveDragAnchorEvolutionAndDestructiveInvalidation", func(t *testing.T) {
+		// (1) Active single-node drag on nodeA -> streaming prefix append " world" -> continue dragging
+		// into nodeB preserves active selection ("Hello world\nWor") and live drag (!stale).
+		textA := NewState("Hello")
+		hc := newROSelHC(Func(func(cx *Cx) Element {
+			return SelectionScope(Column(
+				Text(textA.Get(cx)).ID("r2_p1_a").Style(NewStyle().Width(200).Height(24).Build()),
+				Text("World").ID("r2_p1_b").Style(NewStyle().Width(200).Height(24).Build()),
+			).ID("r2_p1_scope"))
+		}), 240, 100, 1, true)
+		defer hc.Close()
+
+		nodeA := roLookupNode(t, hc, "r2_p1_a")
+		nodeB := roLookupNode(t, hc, "r2_p1_b")
+		hc.win.pipeline.ensureTextParagraphForBounds(nodeA, 1)
+		hc.win.pipeline.ensureTextParagraphForBounds(nodeB, 1)
+		bLine := &nodeB.cold.text.para.Lines[0]
+		bCX, bCY, bAW := textContentBox(nodeB)
+		bOX, bTop, bH, _ := richLineMetrics(nodeB.cold.text, bLine, bCX, bCY, bAW, 1)
+		ptB3 := Point{X: bOX + bLine.CaretXAffinity(3, text.AffinityStrong), Y: bTop + bH*0.5}
+
+		// Start drag on nodeA [0..5] ("Hello").
+		ptA0 := Point{X: nodeA.bounds.X + 1, Y: nodeA.bounds.Y + 10}
+		ptAEnd := Point{X: nodeA.bounds.X + 150, Y: nodeA.bounds.Y + 10}
+		roSendMouseDown(hc, ptA0, ModifierNone, 1)
+		roSendMouseMove(hc, ptAEnd, PointerButtonsPrimary)
+		hc.Settle()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "Hello" {
+			t.Fatalf("case 1 initial drag = %q (ok=%v), want Hello", snap.PlainText, ok)
+		}
+		// Stream-append " world" while drag is held, then continue dragging into nodeB@3.
+		textA.Set("Hello world")
+		hc.Settle()
+		if !hc.win.textSel.drag.active || hc.win.textSel.drag.stale {
+			t.Fatalf("case 1 live drag unexpectedly invalidated on streaming append: %+v", hc.win.textSel.drag)
+		}
+		roSendMouseMove(hc, ptB3, PointerButtonsPrimary)
+		hc.Settle()
+		if !hc.win.textSel.drag.active || hc.win.textSel.drag.stale {
+			t.Fatalf("case 1 live drag killed after continuing into nodeB: %+v", hc.win.textSel.drag)
+		}
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "Hello world\nWor" {
+			t.Fatalf("case 1 post-stream cross-node drag = %q (ok=%v), want \"Hello world\\nWor\"", snap.PlainText, ok)
+		}
+		roSendMouseUp(hc, ptB3)
+		hc.Settle()
+
+		// (2) Collapsed pointer down at a@0 (inactive selection, live drag) -> stream append -> drag into b.
+		textA.Set("Hello")
+		hc.Settle()
+		roSendMouseDown(hc, ptA0, ModifierNone, 1)
+		hc.Settle()
+		if hc.win.textSel.active || !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatalf("case 2 precondition failed: active=%v liveDrag=%v", hc.win.textSel.active, hc.win.hasLiveReadOnlySelectionDrag())
+		}
+		textA.Set("Hello world")
+		hc.Settle()
+		if !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatalf("case 2 collapsed drag stale after streaming append: %+v", hc.win.textSel.drag)
+		}
+		roSendMouseMove(hc, ptB3, PointerButtonsPrimary)
+		hc.Settle()
+		if !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatalf("case 2 live drag killed after continuing from collapsed append into nodeB: %+v", hc.win.textSel.drag)
+		}
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "Hello world\nWor" {
+			t.Fatalf("case 2 collapsed->append->drag = %q (ok=%v), want \"Hello world\\nWor\"", snap.PlainText, ok)
+		}
+		roSendMouseUp(hc, ptB3)
+		hc.Settle()
+
+		// (3) Double-click word drag on "cafe" -> streaming combining mark "\u0301" -> inward grapheme snap
+		// evolves anchorUnitEnd cleanly and subsequent drag into nodeB survives; plus unit collapse (sOff>=eOff)
+		// when reversed drag over "a e" loses single-rune anchor word "e" to combining mark "\u0301".
+		textA.Set("cafe")
+		hc.Settle()
+		roSendMouseDown(hc, Point{X: nodeA.bounds.X + 8, Y: nodeA.bounds.Y + 10}, ModifierNone, 2)
+		hc.Settle()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "cafe" {
+			t.Fatalf("case 3a double-click = %q (ok=%v), want cafe", snap.PlainText, ok)
+		}
+		textA.Set("cafe\u0301")
+		hc.Settle()
+		if !hc.win.hasLiveReadOnlySelectionDrag() || hc.win.textSel.drag.anchorUnitEnd.offset != 3 {
+			t.Fatalf("case 3a combining mark append did not evolve anchorUnitEnd to 3: %+v", hc.win.textSel.drag)
+		}
+		roSendMouseMove(hc, ptB3, PointerButtonsPrimary)
+		hc.Settle()
+		if !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatalf("case 3a live word drag killed after continuing into nodeB: %+v", hc.win.textSel.drag)
+		}
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "cafe\u0301\nWorld" {
+			t.Fatalf("case 3a word drag after combining mark = %q (ok=%v), want \"cafe\\u0301\\nWorld\"", snap.PlainText, ok)
+		}
+		roSendMouseUp(hc, ptB3)
+		hc.Settle()
+
+		// Case 3b: Double-click single-rune word "e" in "a e", drag backward to "a", then append "\u0301":
+		// active selection shrinks to "a " while anchor word [2,3) collapses (sOff==eOff==2) -> drag marked stale.
+		textA.Set("a e")
+		hc.Settle()
+		hc.win.pipeline.ensureTextParagraphForBounds(nodeA, 1)
+		aLine := &nodeA.cold.text.para.Lines[0]
+		aCX, aCY, aAW := textContentBox(nodeA)
+		aOX, aTop, aH, _ := richLineMetrics(nodeA.cold.text, aLine, aCX, aCY, aAW, 1)
+		ptWordE := Point{X: aOX + aLine.CaretXAffinity(2, text.AffinityStrong) + 2, Y: aTop + aH*0.5}
+		roSendMouseDown(hc, ptWordE, ModifierNone, 2)
+		roSendMouseMove(hc, ptA0, PointerButtonsPrimary)
+		hc.Settle()
+		if snap, ok := roSemTree(hc).TextSelection(); !ok || snap.PlainText != "a e" {
+			t.Fatalf("case 3b reversed word drag = %q (ok=%v), want \"a e\"", snap.PlainText, ok)
+		}
+		textA.Set("a e\u0301")
+		hc.Settle()
+		if !hc.win.textSel.drag.stale {
+			t.Fatalf("case 3b collapsed anchor unit (sOff>=eOff) must mark live drag stale: %+v", hc.win.textSel.drag)
+		}
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isActive() {
+			t.Fatal("case 3b collapsed anchor unit must clear active RO selection capture")
+		}
+		roSendMouseUp(hc, ptA0)
+		hc.Settle()
+
+		// (4) Collapsed pointer down at a@0 -> destructive shrink ("Hello" -> "Hi") marks drag.stale = true
+		// and clears capture on that exact frame (and hiding/excluding nodeA does the same).
+		textA.Set("Hello")
+		hc.Settle()
+		roSendMouseDown(hc, ptA0, ModifierNone, 1)
+		hc.Settle()
+		if !hc.win.hasLiveReadOnlySelectionDrag() {
+			t.Fatal("case 4 precondition failed: expected live collapsed drag")
+		}
+		textA.Set("Hi")
+		hc.Settle()
+		if !hc.win.textSel.drag.stale {
+			t.Fatalf("case 4 destructive shrink failed to mark collapsed drag stale on same frame: %+v", hc.win.textSel.drag)
+		}
+		if sess := roFindMouseSession(hc); sess != nil && sess.capture.isActive() {
+			t.Fatal("case 4 destructive shrink must clear active RO selection capture")
+		}
+		roSendMouseUp(hc, ptA0)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("R2_P2A_CrossScopeFocusSwitchResetsGoalXPx", func(t *testing.T) {
+		// Two side-by-side columns with separate SelectionScopes: establish a high goalXPx in the
+		// right-hand scope via Shift+Down, switch focus to the left-hand scope, and press Shift+Down.
+		// Left scope must compute its own column-0 goalXPx (landing near offset 0 on line 2), NOT
+		// reuse the right scope's high goalXPx (which would snap to the end of line 2).
+		hc := newROSelHC(
+			Row(
+				SelectionScope(Column(
+					Text("LeftLineZero123456").ID("r2_p2a_l1").Style(NewStyle().Width(150).Height(22).Build()),
+					Text("LeftLineOne1234567").ID("r2_p2a_l2").Style(NewStyle().Width(150).Height(22).Build()),
+				).ID("r2_p2a_scope_l").Style(NewStyle().Width(160).Build())),
+				SelectionScope(Column(
+					Text("RightLineZero12345").ID("r2_p2a_r1").Style(NewStyle().Width(150).Height(22).Build()),
+					Text("RightLineOne123456").ID("r2_p2a_r2").Style(NewStyle().Width(150).Height(22).Build()),
+				).ID("r2_p2a_scope_r").Style(NewStyle().Width(160).Build())),
+			),
+			360, 100, 1, true,
+		)
+		defer hc.Close()
+
+		scopeL := roLookupNode(t, hc, "r2_p2a_scope_l")
+		scopeR := roLookupNode(t, hc, "r2_p2a_scope_r")
+		l2 := roLookupNode(t, hc, "r2_p2a_l2")
+		r1 := roLookupNode(t, hc, "r2_p2a_r1")
+
+		// Seed high goalXPx in right scope (X >= 160 + caret near end of RightLineZero12345).
+		hc.Focus(uint64(scopeR.id))
+		hc.Settle()
+		hc.Run(func(any) {
+			(&Cx{app: hc.win.app, win: hc.win}).SetReadOnlyTextSelection(scopeR.id,
+				TextSelectionBoundary{NodeID: r1.id, Offset: 0},
+				TextSelectionBoundary{NodeID: r1.id, Offset: len("RightLineZero12345")},
+			)
+		})
+		hc.Settle()
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		if !hc.win.textSel.hasGoalX || hc.win.textSel.goalXPx < 200 {
+			t.Fatalf("precondition failed: expected right-scope hasGoalX=true goalXPx>=200, got %v/%v",
+				hc.win.textSel.hasGoalX, hc.win.textSel.goalXPx)
+		}
+
+		// Switch focus to left scope while right scope's selection & high goalXPx are still present,
+		// then press Shift+Down -> left scope must reset goalXPx to left scope's col-0 X and land at l2@0.
+		hc.Focus(uint64(scopeL.id))
+		hc.Settle()
+		roSendKey(hc, KeyDown, ModifierShift, false)
+		hc.Settle()
+		if hc.win.textSel.scopeID != scopeL.id || hc.win.textSel.focus.nodeID != l2.id || hc.win.textSel.focus.offset != 0 {
+			t.Fatalf("R2 P2-A: cross-scope Shift+Down reused stale goalXPx: scope=%d focus=%+v goalX=%v (want l2@0)",
+				hc.win.textSel.scopeID, hc.win.textSel.focus, hc.win.textSel.goalXPx)
+		}
+		assertNoVerifyErr(t, hc)
+	})
+
 	t.Run("P1_2_ChordedAndLinkPromoSuppressedMovesAndPrimaryFirstRelease", func(t *testing.T) {
 		// Case A: Captured-down chorded Secondary absorbed under RO capture -> Primary released first ->
 		// held Secondary Move must be swallowed with zero Move leak and zero hover/scrollbar hover sync,
@@ -6821,9 +7038,9 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		// keep sampleY = yMid (NOT clamp to visTop=12) and resolve line 0 instead of dropping it to line 1.
 		hc := newROSelHC(
 			SelectionScope(
-				Div(
-					Text("A\nBBBBBB").ID("r1d_p16_txt").Style(NewStyle().Width(100).Height(90).FontSize(24).PaddingTop(12).Build()),
-					Text("").ID("r1d_p16_empty").Style(NewStyle().Width(20).Height(40).PaddingTop(12).Build()),
+				Column(
+					Text("A\nBBBBBB").ID("r1d_p16_txt").Style(NewStyle().Width(100).Height(76).FontSize(24).PaddingTop(12).Build()),
+					Text("").ID("r1d_p16_empty").Style(NewStyle().Width(20).Height(60).Build()),
 				).ID("r1d_p16_round").Style(NewStyle().Width(140).Height(140).Radius(64).OverflowHidden().Build()),
 			),
 			180, 180, 1, true,
@@ -6855,13 +7072,21 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 			t.Fatalf("P1-6: directHit in top padding dropped visible line 0: ok=%v off=%d (want <=1)", ok, off)
 		}
 
-		// Empty paragraph with directHit=true above visTop also uses yMid instead of clamping to visTop.
+		// Empty paragraph (0 shaped lines) with directHit=true: sampling at visBottom (Y=136) is clipped out
+		// by the bottom Radius(64) arc (xArc≈41.7 > Width=20 => okAtBottom == false), while probing strictly
+		// below visBottom keeps sampleY = yMid (Y=106, xArc≈7.4 < 20 => okBelow == true).
+		emptyTxt.cold.text.para = &text.Paragraph{}
 		eChain, eHas25D := appendSameLayerChain(chainBuf[:0], emptyTxt)
 		eVis, eClip, okEV := textParticipantVisibleContentBox(hc.win.pipeline.tree, eChain, eHas25D, 1)
-		if okEV {
-			if _, _, _, _, _, _, okEmpty := hitTestTextNodeLines(hc.win.pipeline, emptyTxt, eChain, true, true, Point{X: eVis.X + 10, Y: eVis.Y - 4}, eVis, eClip, 1); !okEmpty {
-				t.Fatal("P1-6: empty paragraph directHit above visTop unexpectedly failed")
-			}
+		if !okEV {
+			t.Fatal("precondition failed: visible box empty for r1d_p16_empty")
+		}
+		eBottomY := eVis.Y + eVis.Height
+		if _, _, _, _, _, _, okAtBottom := hitTestTextNodeLines(hc.win.pipeline, emptyTxt, eChain, true, true, Point{X: eVis.X + 10, Y: eBottomY}, eVis, eClip, 1); okAtBottom {
+			t.Fatalf("precondition failed: empty paragraph at visBottom=%v should be clipped out by Radius(64)", eBottomY)
+		}
+		if _, _, _, _, _, _, okBelow := hitTestTextNodeLines(hc.win.pipeline, emptyTxt, eChain, true, true, Point{X: eVis.X + 10, Y: eBottomY + 4}, eVis, eClip, 1); !okBelow {
+			t.Fatalf("P1-6: empty paragraph directHit below visBottom must retain yMid instead of clamping to visBottom (eVis=%+v)", eVis)
 		}
 	})
 

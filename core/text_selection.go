@@ -1091,6 +1091,56 @@ func (w *Window) clearTextSelection() {
 	}
 }
 
+func (w *Window) invalidateLiveReadOnlySelectionDrag() {
+	w.textSel.drag.stale = true
+	w.input.clearActiveReadOnlySelectionCapture()
+}
+
+func (w *Window) evolveLiveReadOnlySelectionDrag() {
+	if !w.hasLiveSelectionTree() || !w.textSel.drag.active || w.textSel.drag.stale {
+		return
+	}
+	t := w.pipeline.tree
+	d := &w.textSel.drag
+	scopeRoot := t.arena.resolve(d.scopeID)
+	anchorNode := t.arena.resolve(d.anchorUnitStart.nodeID)
+	if !isValidSelectionScopeRoot(t, scopeRoot) || enclosingSelectionScopeRoot(t, anchorNode) != scopeRoot {
+		w.invalidateLiveReadOnlySelectionDrag()
+		return
+	}
+	tc := anchorNode.cold.text
+	curText := tc.content
+	curFP := richAltTextFingerprint(tc, len(curText))
+	if d.anchorUnitStart.text == curText && d.anchorUnitStart.embedFP == curFP &&
+		d.anchorUnitEnd.text == curText && d.anchorUnitEnd.embedFP == curFP {
+		return
+	}
+	if !strings.HasPrefix(curText, d.anchorUnitStart.text) ||
+		richAltTextFingerprint(tc, len(d.anchorUnitStart.text)) != d.anchorUnitStart.embedFP ||
+		d.anchorUnitStart.offset < 0 || d.anchorUnitEnd.offset < d.anchorUnitStart.offset || d.anchorUnitEnd.offset > len(curText) {
+		w.invalidateLiveReadOnlySelectionDrag()
+		return
+	}
+	if d.anchorUnitStart.offset == d.anchorUnitEnd.offset {
+		off := snapOffsetInwardLeft(curText, d.anchorUnitStart.offset)
+		if w.textSel.active && w.textSel.scopeID == d.scopeID && w.textSel.anchor.nodeID == anchorNode.id {
+			off = w.textSel.anchor.offset
+		}
+		pt := readOnlySelectionPoint{nodeID: anchorNode.id, offset: off, text: curText, embedFP: curFP}
+		d.anchorUnitStart = pt
+		d.anchorUnitEnd = pt
+		return
+	}
+	sOff := snapOffsetInwardRight(curText, d.anchorUnitStart.offset)
+	eOff := snapOffsetInwardLeft(curText, d.anchorUnitEnd.offset)
+	if sOff >= eOff {
+		w.invalidateLiveReadOnlySelectionDrag()
+		return
+	}
+	d.anchorUnitStart = readOnlySelectionPoint{nodeID: anchorNode.id, offset: sOff, text: curText, embedFP: curFP}
+	d.anchorUnitEnd = readOnlySelectionPoint{nodeID: anchorNode.id, offset: eOff, text: curText, embedFP: curFP}
+}
+
 func (w *Window) commitTextSelectionAfterOracle(resolved *resolvedFrameTextSelection, willFocusEditable bool) {
 	if w == nil || resolved == nil {
 		return
@@ -1104,8 +1154,7 @@ func (w *Window) commitTextSelectionAfterOracle(resolved *resolvedFrameTextSelec
 		return
 	}
 	if willFocusEditable && w.textSel.drag.active && !w.textSel.drag.stale {
-		w.textSel.drag.stale = true
-		w.input.clearActiveReadOnlySelectionCapture()
+		w.invalidateLiveReadOnlySelectionDrag()
 		return
 	}
 	if resolved.active && resolved.evolvedBaseline && w.textSel.active && w.textSel.scopeID == resolved.scopeID {
@@ -1114,6 +1163,7 @@ func (w *Window) commitTextSelectionAfterOracle(resolved *resolvedFrameTextSelec
 		w.textSel.strictMidIDs = resolved.strictMidIDs
 		w.textSel.strictMidHash = resolved.strictMidHash
 	}
+	w.evolveLiveReadOnlySelectionDrag()
 }
 
 // --- Public snapshot builder and Cx / Ref programmatic APIs (D4663, D4665) ---

@@ -666,14 +666,16 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	var focusOff int
 	focusAff := text.AffinityStrong
 	focusSoftEnd := false
+	sameScope := false
 	if w.textSel.active && w.textSel.scopeID == scopeRoot.id {
 		anchor = w.textSel.anchor
 		focusIdx = findParticipantIndex(parts, w.textSel.focus.nodeID)
 		focusOff = w.textSel.focus.offset
 		focusAff = w.textSel.focusAffinity
 		focusSoftEnd = w.textSel.focusSoftLineEnd
+		sameScope = anchor.nodeID.Valid() && focusIdx >= 0
 	}
-	if !anchor.nodeID.Valid() || focusIdx < 0 {
+	if !sameScope {
 		firstIdx := firstNonEmptySelectionParticipant(parts)
 		if firstIdx < 0 {
 			return true
@@ -714,7 +716,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 		}
 	case roKeyMoveLineUp, roKeyMoveLineDown:
 		keepGoal = true
-		if !w.textSel.hasGoalX {
+		if !sameScope || !w.textSel.hasGoalX {
 			goalX = w.pipeline.readOnlyCaretFlowX(parts[focusIdx], focusOff, focusAff, focusSoftEnd)
 		}
 		dir := 1

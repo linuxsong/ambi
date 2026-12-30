@@ -43,7 +43,7 @@ func (p *framePipeline) validateFinalLiveTreeUniqueHandles(st *presentRestartSta
 	if p == nil || p.tree == nil || st == nil || !st.deferredHandleAuditNeeded {
 		return false
 	}
-	return p.runHandleUniquenessAudit(st, true)
+	return p.runHandleUniquenessAudit(st, nil, 0, true)
 }
 
 // validateMainDomainUniqueHandles arbitrates conflicts inside the Main domain
@@ -54,13 +54,24 @@ func (p *framePipeline) validateMainDomainUniqueHandles(st *presentRestartState)
 	if p == nil || p.tree == nil || st == nil {
 		return false
 	}
-	return p.runHandleUniquenessAudit(st, false)
+	return p.runHandleUniquenessAudit(st, nil, 0, false)
 }
 
-func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, includeOverlays bool) bool {
+// validateOverlayPrefixUniqueHandles arbitrates conflicts up through curOvID
+// (Main + s.placedOrder + curOvID) immediately after an overlay layer detects a
+// publish conflict, preventing polluted scratch maps from reaching downstream
+// overlays while never peeking at unprocessed overlays.
+func (p *framePipeline) validateOverlayPrefixUniqueHandles(st *presentRestartState, s *overlayScratch, curOvID NodeID) bool {
+	if p == nil || p.tree == nil || st == nil || s == nil || !curOvID.Valid() {
+		return false
+	}
+	return p.runHandleUniquenessAudit(st, s, curOvID, false)
+}
+
+func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, s *overlayScratch, curOvID NodeID, fullTree bool) bool {
 	root := p.tree.rootNode()
 	if root == nil || root.flags&flagDead != 0 {
-		if includeOverlays {
+		if fullTree {
 			st.deferredHandleAuditNeeded = false
 		}
 		return false
@@ -78,9 +89,9 @@ func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, includ
 		}
 	}
 
-	dupNode, dupErr := p.scanLiveTreeHandlesOrder(root, sc, includeOverlays)
+	dupNode, dupErr := p.scanLiveTreeHandlesOrder(root, sc, s, curOvID, fullTree)
 	if dupErr == nil {
-		if includeOverlays {
+		if fullTree {
 			st.deferredHandleAuditNeeded = false
 		}
 		return false
@@ -96,13 +107,21 @@ func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, includ
 	visitedGKs := maps.Clone(sc.auditGKs)
 	sc.clearAuditMaps()
 	seedMode := seedAllLiveTree
-	if !includeOverlays {
-		seedMode = seedMainDomainLive
+	var cascadeScratch *overlayScratch
+	var prefixHost *RenderNode
+	if !fullTree {
+		if curOvID.Valid() && s != nil {
+			seedMode = seedOverlayLayerPrefix
+			cascadeScratch = s
+			prefixHost = p.tree.arena.resolve(curOvID)
+		} else {
+			seedMode = seedMainDomainLive
+		}
 	}
 	onBeforeRecover := func(bn *RenderNode) {
 		recordVisitedAuditBoundaryTombstones(bn, enclosingVS, visitedGKs, st)
 	}
-	p.recoverBoundaryCascadeTxWithHook(start, dupErr, st.baseTheme, st.baseDir, seedMode, nil, st, nil, nil, onBeforeRecover)
+	p.recoverBoundaryCascadeTxWithHook(start, dupErr, st.baseTheme, st.baseDir, seedMode, cascadeScratch, st, nil, prefixHost, onBeforeRecover)
 	return true
 }
 
@@ -110,26 +129,40 @@ func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, includ
 // matching Cold Oracle:
 //  1. Main non-deferred shell -> Main VirtualScroll DFS (each VS scans all of
 //     its own direct row shells before descending into nested VS hosts).
-//  2. When includeOverlays is true, active overlays in tree.overlays order
-//     (each Overlay shell -> its VS DFS).
-func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayoutScratch, includeOverlays bool) (*RenderNode, error) {
+//  2. When fullTree is true, active overlays in tree.overlays order; when
+//     curOvID is valid, completed s.placedOrder overlays followed by curOvID.
+func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayoutScratch, s *overlayScratch, curOvID NodeID, fullTree bool) (*RenderNode, error) {
 	if dupNode, err := p.scanLayerNonDeferredShell(root, sc); err != nil {
 		return dupNode, err
 	}
 	if dupNode, err := p.scanLayerVirtualScrollDFS(root, sc); err != nil {
 		return dupNode, err
 	}
-	if !includeOverlays {
+	if fullTree {
+		return p.scanOverlayListHandles(p.tree.overlays, sc, true)
+	}
+	if !curOvID.Valid() || s == nil {
 		return nil, nil
 	}
-	for _, ovID := range p.tree.overlays {
+	if dupNode, err := p.scanOverlayListHandles(s.placedOrder, sc, false); err != nil {
+		return dupNode, err
+	}
+	if ovNode := p.tree.arena.resolve(curOvID); ovNode != nil && ovNode.flags&flagDead == 0 {
+		return p.scanOverlayLayerHandles(ovNode, sc)
+	}
+	return nil, nil
+}
+
+func (p *framePipeline) scanOverlayListHandles(ids []NodeID, sc *postLayoutScratch, requireActive bool) (*RenderNode, error) {
+	for _, ovID := range ids {
 		ovNode := p.tree.arena.resolve(ovID)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {
 			continue
 		}
-		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive {
-			continue
+		if requireActive {
+			if ov := ovNode.overlayCold(); ov == nil || ov.state != overlayActive {
+				continue
+			}
 		}
 		if dupNode, err := p.scanOverlayLayerHandles(ovNode, sc); err != nil {
 			return dupNode, err
@@ -297,18 +330,22 @@ func (p *framePipeline) auditSingleNodeHandles(n *RenderNode, sc *postLayoutScra
 // --- Read/Write-Separated Overlay Scratch Map Primitives ---
 
 // publishLiveSubtreeToOverlayMaps publishes handles of live non-deferred shell
-// nodes anchored in ownerOverlayID into overlay scratch maps without overwriting
-// GlobalKey tombstones or descending into deferred hosts (Overlay/VirtualScroll).
-func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
+// nodes whose hosting domain is ownerOverlayID into overlay scratch maps without
+// overwriting tombstones or existing different live winners, stopping at deferred
+// hosts (Overlay/VirtualScroll) after publishing the host node's own handles.
+func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) bool {
 	if t == nil || s == nil || len(roots) == 0 {
-		return
+		return false
 	}
+	conflict := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 || enclosingOverlayID(n) != ownerOverlayID {
+		if n == nil || n.flags&flagDead != 0 || nodeDomainOverlayID(n) != ownerOverlayID {
 			return
 		}
-		publishSingleNodeToOverlayMaps(s, ownerOverlayID, n)
+		if publishSingleNodeToOverlayMaps(t, s, ownerOverlayID, n) {
+			conflict = true
+		}
 		if n.isDeferredReconcileHost() {
 			return
 		}
@@ -319,21 +356,26 @@ func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverl
 	for _, r := range roots {
 		walk(r)
 	}
+	return conflict
 }
 
 // publishOverlayLayerFullToMaps publishes all live handles inside an overlay
 // layer (non-deferred shell + surviving VirtualScroll rows, stopping at nested
-// Overlay hosts) once the overlay layer has finished post-layout.
-func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
+// Overlay hosts after publishing the host node's own handles) once the overlay
+// layer has finished post-layout.
+func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) bool {
 	if t == nil || s == nil || len(roots) == 0 {
-		return
+		return false
 	}
+	conflict := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 || enclosingOverlayID(n) != ownerOverlayID {
+		if n == nil || n.flags&flagDead != 0 || nodeDomainOverlayID(n) != ownerOverlayID {
 			return
 		}
-		publishSingleNodeToOverlayMaps(s, ownerOverlayID, n)
+		if publishSingleNodeToOverlayMaps(t, s, ownerOverlayID, n) {
+			conflict = true
+		}
 		if n.isOverlayHost() {
 			return
 		}
@@ -344,52 +386,116 @@ func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlay
 	for _, r := range roots {
 		walk(r)
 	}
+	return conflict
 }
 
 // publishLiveVirtualRowsInOverlayDFS publishes committed VirtualScroll rows in
 // a clean/pruned Overlay subtree in exact single-container DFS order so Hot
 // clean prefixes match Cold full-rebuild s.frame* prefixes identically.
-func publishLiveVirtualRowsInOverlayDFS(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, n *RenderNode) {
-	if t == nil || s == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() || enclosingOverlayID(n) != ownerOverlayID {
-		return
+func publishLiveVirtualRowsInOverlayDFS(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, n *RenderNode) bool {
+	if t == nil || s == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() || nodeDomainOverlayID(n) != ownerOverlayID {
+		return false
 	}
+	conflict := false
 	if n.kind == kindVirtualScroll {
-		publishLiveSubtreeToOverlayMaps(t, s, ownerOverlayID, n.children)
-		for _, ch := range n.children {
-			publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch)
+		if publishLiveSubtreeToOverlayMaps(t, s, ownerOverlayID, n.children) {
+			conflict = true
 		}
-		return
+		for _, ch := range n.children {
+			if publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch) {
+				conflict = true
+			}
+		}
+		return conflict
 	}
 	for _, ch := range n.children {
-		publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch)
+		if publishLiveVirtualRowsInOverlayDFS(t, s, ownerOverlayID, ch) {
+			conflict = true
+		}
 	}
+	return conflict
 }
 
-func publishSingleNodeToOverlayMaps(s *overlayScratch, ownerOverlayID NodeID, n *RenderNode) {
+func canWriteOverlayHandle(t *treeStore, prev NodeID, exists bool, curID NodeID, keepZero bool) (write bool, conflict bool) {
+	if !exists {
+		return true, false
+	}
+	if keepZero && !prev.Valid() {
+		return false, true
+	}
+	if prev == curID {
+		return true, false
+	}
+	if prevNode := t.arena.resolve(prev); prevNode != nil && prevNode.flags&flagDead == 0 {
+		return false, true
+	}
+	return true, false
+}
+
+func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, n *RenderNode) bool {
 	inOverlay := ownerOverlayID.Valid()
+	conflict := false
 	if gk := n.globalKey(); gk.Valid() {
-		if prev, exists := s.frameGKs[gk]; !exists || prev != 0 {
+		prev, exists := s.frameGKs[gk]
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, true)
+		if c {
+			conflict = true
+		}
+		if write {
 			s.frameGKs[gk] = n.id
 		}
 	}
 	if r := nodeRef(n); r != nil {
-		s.frameRefs[r] = n.id
-		if inOverlay {
-			s.ovPendingRefs[r] = n.id
+		prev, exists := s.frameRefs[r]
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		if c || t.refOwnerConflict(r) {
+			conflict = true
+			write = false
+		}
+		if write {
+			s.frameRefs[r] = n.id
+			if inOverlay {
+				s.ovPendingRefs[r] = n.id
+			}
 		}
 	}
 	if os := nodeOverflowState(n); os != nil {
-		s.frameOverflowStates[os] = n.id
-	}
-	if ts := nodeTextFieldState(n); ts != nil {
-		s.seenTextStates[ts] = n.id
-	}
-	if c := nodeScrollController(n); c != nil {
-		s.frameScrollControllers[c] = n.id
-		if inOverlay {
-			s.ovPendingScrollControllers[c] = n.id
+		prev, exists := s.frameOverflowStates[os]
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		if c || t.overflowStateOwnerConflict(os) {
+			conflict = true
+			write = false
+		}
+		if write {
+			s.frameOverflowStates[os] = n.id
 		}
 	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		prev, exists := s.seenTextStates[ts]
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		if c || t.textFieldStateOwnerConflict(ts) {
+			conflict = true
+			write = false
+		}
+		if write {
+			s.seenTextStates[ts] = n.id
+		}
+	}
+	if c := nodeScrollController(n); c != nil {
+		prev, exists := s.frameScrollControllers[c]
+		write, dup := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		if dup || t.scrollControllerOwnerConflict(c) {
+			conflict = true
+			write = false
+		}
+		if write {
+			s.frameScrollControllers[c] = n.id
+			if inOverlay {
+				s.ovPendingScrollControllers[c] = n.id
+			}
+		}
+	}
+	return conflict
 }
 
 // purgeDeadOrUnmountedFromOverlayMaps deletes entries from overlay scratch maps

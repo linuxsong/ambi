@@ -110,6 +110,7 @@ type boundarySeedMode uint8
 const (
 	seedMainOnly boundarySeedMode = iota
 	seedMainDomainLive
+	seedOverlayLayerPrefix
 	seedAllActiveOverlays
 	seedAllLiveTree
 )
@@ -255,11 +256,16 @@ func (p *framePipeline) seedBoundaryMaps(
 	includeStopRows bool,
 ) {
 	if s != nil {
+		if prefixStopVS != nil || seedMode == seedOverlayLayerPrefix {
+			p.seedDomainPrefixMaps(st, bn, s, prefixStopVS, includeStopRows)
+			seedOverlayScratchTombstones(st, s, tx)
+			return
+		}
 		p.seedBoundaryMapsFromOverlayScratch(st, s, tx)
 		return
 	}
 	if seedMode == seedMainDomainLive {
-		p.seedMainDomainPrefixMaps(st, bn, prefixStopVS, includeStopRows)
+		p.seedDomainPrefixMaps(st, bn, nil, prefixStopVS, includeStopRows)
 		seedBoundaryTombstones(st, tx)
 		return
 	}
@@ -313,6 +319,17 @@ func (p *framePipeline) seedBoundaryMapsFromOverlayScratch(st *phase1State, s *o
 	seedBoundaryTombstones(st, tx)
 }
 
+func seedOverlayScratchTombstones(st *phase1State, s *overlayScratch, tx *presentRestartState) {
+	if s != nil {
+		for gk, id := range s.frameGKs {
+			if !id.Valid() {
+				st.seenGlobalKeys[gk] = 0
+			}
+		}
+	}
+	seedBoundaryTombstones(st, tx)
+}
+
 func seedBoundaryTombstones(st *phase1State, tx *presentRestartState) {
 	if tx == nil {
 		return
@@ -340,20 +357,86 @@ func recordNodeHandlesToPhase1Seed(st *phase1State, n *RenderNode) {
 	}
 }
 
-// seedMainDomainPrefixMaps seeds the exact Main-domain Cold materialization
-// prefix (independent of dirty flags):
-//  1. All live Main non-deferred shell nodes (stopping at Overlay and VS hosts).
-//  2. Main VirtualScroll containers in single-container DFS order up to stopNode
-//     (never entering Overlay content and never scanning VS siblings after stopNode).
-func (p *framePipeline) seedMainDomainPrefixMaps(st *phase1State, bn, prefixStopVS *RenderNode, includeStopRows bool) {
+// seedDomainPrefixMaps seeds the exact domain-parameterized Cold materialization
+// prefix (independent of dirty flags and Overlay post-layout rounds):
+//   - Main domain (s == nil): Main non-deferred shell + Main VS DFS up to stopNode.
+//   - Overlay domain (s != nil): Full Main domain + completed upstream overlays in
+//     s.placedOrder + current overlay non-deferred shell + current overlay VS DFS
+//     up to stopNode (never leaking Round 0 later VS siblings or unprocessed overlays).
+func (p *framePipeline) seedDomainPrefixMaps(
+	st *phase1State,
+	bn *RenderNode,
+	s *overlayScratch,
+	prefixStopVS *RenderNode,
+	includeStopRows bool,
+) {
 	root := p.tree.rootNode()
 	seedNonDeferredShellToPhase1(root, st)
-	stopNode := prefixStopVS
-	if stopNode != nil && stopNode.flags&flagDead != 0 {
-		stopNode = bn
-		includeStopRows = false
+	if s == nil {
+		stopNode, incRows := resolvePrefixStopNode(bn, prefixStopVS, includeStopRows)
+		walkDomainVSPrefixToPhase1(root, st, stopNode, incRows)
+		return
 	}
-	walkMainVSPrefixToPhase1(root, st, stopNode, includeStopRows)
+	// Overlay domain: seed full Main VS + completed upstream overlays in s.placedOrder.
+	walkDomainVSPrefixToPhase1(root, st, nil, false)
+	curOv := resolvePrefixOverlayHost(bn, prefixStopVS)
+	var curOvID NodeID
+	if curOv != nil {
+		curOvID = curOv.id
+	}
+	for _, ovID := range s.placedOrder {
+		if ovID == curOvID {
+			continue
+		}
+		ovNode := p.tree.arena.resolve(ovID)
+		if ovNode == nil || ovNode.flags&flagDead != 0 {
+			continue
+		}
+		seedOverlayLayerFullToPhase1(ovNode, st)
+	}
+	if curOv == nil || curOv.flags&flagDead != 0 {
+		return
+	}
+	children := overlayContentChildren(curOv)
+	for _, ch := range children {
+		seedNonDeferredShellToPhase1(ch, st)
+	}
+	stopNode, incRows := resolvePrefixStopNode(bn, prefixStopVS, includeStopRows)
+	for _, ch := range children {
+		if walkDomainVSPrefixToPhase1(ch, st, stopNode, incRows) {
+			break
+		}
+	}
+}
+
+func resolvePrefixOverlayHost(bn, prefixStopVS *RenderNode) *RenderNode {
+	if prefixStopVS != nil && prefixStopVS.flags&flagDead == 0 {
+		if prefixStopVS.isOverlayHost() {
+			return prefixStopVS
+		}
+		return enclosingOverlay(prefixStopVS)
+	}
+	return enclosingOverlay(bn)
+}
+
+func resolvePrefixStopNode(bn, prefixStopVS *RenderNode, includeStopRows bool) (*RenderNode, bool) {
+	if prefixStopVS == nil || prefixStopVS.isOverlayHost() {
+		return nil, false
+	}
+	if prefixStopVS.flags&flagDead != 0 {
+		return bn, false
+	}
+	return prefixStopVS, includeStopRows
+}
+
+func seedOverlayLayerFullToPhase1(ovNode *RenderNode, st *phase1State) {
+	children := overlayContentChildren(ovNode)
+	for _, ch := range children {
+		seedNonDeferredShellToPhase1(ch, st)
+	}
+	for _, ch := range children {
+		walkDomainVSPrefixToPhase1(ch, st, nil, false)
+	}
 }
 
 func seedNonDeferredShellToPhase1(n *RenderNode, st *phase1State) {
@@ -369,7 +452,7 @@ func seedNonDeferredShellToPhase1(n *RenderNode, st *phase1State) {
 	}
 }
 
-func walkMainVSPrefixToPhase1(n *RenderNode, st *phase1State, stopNode *RenderNode, includeStopRows bool) bool {
+func walkDomainVSPrefixToPhase1(n *RenderNode, st *phase1State, stopNode *RenderNode, includeStopRows bool) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
 	}
@@ -386,14 +469,14 @@ func walkMainVSPrefixToPhase1(n *RenderNode, st *phase1State, stopNode *RenderNo
 			seedNonDeferredShellToPhase1(ch, st)
 		}
 		for _, ch := range n.children {
-			if walkMainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
+			if walkDomainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
 				return true
 			}
 		}
 		return false
 	}
 	for _, ch := range n.children {
-		if walkMainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
+		if walkDomainVSPrefixToPhase1(ch, st, stopNode, includeStopRows) {
 			return true
 		}
 	}
@@ -760,7 +843,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

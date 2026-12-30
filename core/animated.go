@@ -426,6 +426,10 @@ func resolveDeclarativeApp(cx *Cx, owner *App) (*App, *Window) {
 
 func (a *Animated[T]) checkDeclarativeWrite(cx *Cx, op string) (app *App, win *Window, th *Theme, now time.Time, skip bool) {
 	app, win = resolveDeclarativeApp(cx, a.src.ownerApp)
+	if cx != nil && cx.liveness != nil && cx.isExpired() {
+		checkTransientCtxAppSafe(cx.effectiveApp(), op)
+		return app, win, nil, time.Time{}, true
+	}
 	if app != nil {
 		app.checkUIThread(op)
 		checkOwnerMatch(a.src.ownerApp, app, op)

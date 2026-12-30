@@ -167,7 +167,6 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 	}
 	p.flushSurvivingPostLayoutOnErrors()
 	completedNormally = true
-	p.flushSurvivingPostLayoutDiagnostics()
 	p.reportPostLayoutRoundsExceeded(scopeRoot, domainOverlayID != 0)
 	return false
 }
@@ -517,7 +516,7 @@ func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *over
 
 func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
 	if depth >= maxVirtualScrollNestDepth {
-		p.handleVirtualScrollDepthLimit(st, vsNode)
+		p.handleVirtualScrollDepthLimit(vsNode)
 		return
 	}
 	if pass.budgetTruncated {
@@ -563,9 +562,8 @@ func (p *framePipeline) recordTruncatedVirtualScroll(st *presentRestartState, vs
 	p.tree.markDirty(vsNode, dirtyPostLayout)
 }
 
-func (p *framePipeline) handleVirtualScrollDepthLimit(st *presentRestartState, vsNode *RenderNode) {
+func (p *framePipeline) handleVirtualScrollDepthLimit(vsNode *RenderNode) {
 	sc := &p.postLayoutScratch
-	st.recordTruncatedVS(vsNode.id)
 	if virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) || vsNode.dirty&subDirtyPostLayout != 0 {
 		if vc := vsNode.virtualCold(); vc != nil {
 			next := vc.diagSig
@@ -581,6 +579,9 @@ func (p *framePipeline) handleVirtualScrollBudgetTruncated(st *presentRestartSta
 	if virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
 		p.recordTruncatedVirtualScroll(st, vsNode)
 	}
+	if s != nil {
+		publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+	}
 	p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 }
 
@@ -590,12 +591,19 @@ func (p *framePipeline) isVirtualScrollBudgetExceeded(st *presentRestartState, p
 	return overPass || overFrame
 }
 
+func (p *framePipeline) clearTruncatedVSRecord(st *presentRestartState, id NodeID) {
+	if st != nil && len(st.truncatedVSIDs) > 0 {
+		delete(st.truncatedVSIDs, id)
+	}
+}
+
 func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
 	if p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
 		if s != nil {
 			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 		}
+		p.clearTruncatedVSRecord(st, vsNode.id)
 		vsNode.dirty &^= dirtyPostLayout
 		return
 	}
@@ -619,6 +627,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 		if s != nil {
 			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 		}
+		p.clearTruncatedVSRecord(st, vsNode.id)
 		sc.clearActivePlan()
 		vsNode.dirty &^= dirtyPostLayout
 		return
@@ -643,6 +652,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 			pass.stepProgressed = true
 		}
 	}
+	p.clearTruncatedVSRecord(st, vsNode.id)
 	sc.clearActivePlan()
 }
 

@@ -573,6 +573,15 @@ func (t TaskContext) UpdateLatest(fn func(cx *Cx)) bool {
 }
 
 func resolveAsyncOwner(cx *Cx, w *Window) (NodeID, *componentSlot, bool) {
+	if cx == nil {
+		return 0, nil, false
+	}
+	if cx.liveness != nil {
+		if cx.isExpired() {
+			checkTransientCtxAppSafe(cx.effectiveApp(), "Cx.Async")
+		}
+		return 0, nil, false
+	}
 	if cx.scope == nil {
 		return 0, nil, true
 	}

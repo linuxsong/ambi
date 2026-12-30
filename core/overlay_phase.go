@@ -753,14 +753,6 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 }
 
 func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderNode {
-	p.lastTruncatedVSIDs = nil
-	defer func() {
-		if st != nil && len(st.truncatedVSIDs) > 0 {
-			p.lastTruncatedVSIDs = st.truncatedVSIDs
-		} else {
-			p.lastTruncatedVSIDs = nil
-		}
-	}()
 	p.tree.presentedScale = normalizeScale(st.scale)
 	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)
@@ -1534,7 +1526,16 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	}
 	// Publish all surviving handles in this Overlay layer (including short-circuited
 	// and budget-truncated VirtualScroll rows) for downstream overlays in this frame.
-	publishOverlayLayerFullToMaps(p.tree, s, ovNode.id, overlayContentChildren(ovNode))
+	// If any handle collides with an already-winning live owner, arbitrate up through
+	// this overlay layer immediately and restart so polluted maps never reach downstream overlays.
+	if publishOverlayLayerFullToMaps(p.tree, s, ovNode.id, overlayContentChildren(ovNode)) {
+		markHandleOwnershipChanged(tx)
+		if p.validateOverlayPrefixUniqueHandles(tx, s, ovNode.id) {
+			ctx.res.mainRecovered = true
+			ctx.res.needMainRestart = true
+			return ovStepRejectedOrInactive
+		}
+	}
 	if shouldForceDismissTopologyARetry(ovNode, ov) {
 		p.forceDismissTopologyAOverlay(ovNode, ov, s, ctx, tx)
 		return ovStepRejectedOrInactive

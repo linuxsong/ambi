@@ -101,7 +101,6 @@ type framePipeline struct {
 	overlayUnmountedInPaint bool
 	pendingBindingsSync     bool
 	frameRecoveryRounds     uint8
-	lastTruncatedVSIDs      map[NodeID]struct{}
 	publishScratch          framePublishScratch
 	styleTx                 styleFrameTx
 	overlayTx               overlayPublishTx
@@ -353,7 +352,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

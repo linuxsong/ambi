@@ -1,10 +1,12 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
@@ -698,29 +700,48 @@ func TestVirtualScrollD4720ZeroCallbackBudgetPrecheckAndOracleBarrier(t *testing
 		t.Fatalf("256-budget precheck must invoke 0 callbacks on #257, got ext=%d key=%d build=%d",
 			extCalls257, keyCalls257, buildCalls257)
 	}
-	if len(hc.win.pipeline.lastTruncatedVSIDs) == 0 {
-		t.Fatal("expected lastTruncatedVSIDs populated on truncated frame")
+	vs257ID, err := hc.liveTree().lookupByID("vs-257-trunc")
+	if err != nil {
+		t.Fatalf("lookup vs-257-trunc: %v", err)
+	}
+	vs257Node := hc.liveTree().arena.resolve(vs257ID)
+	if vs257Node.dirty&dirtyPostLayout == 0 || !vs257Node.virtualCold().diagSig.nestBudgetExceeded {
+		t.Fatalf("expected #257 truncated on Frame 1 with dirtyPostLayout & nestBudgetExceeded, got dirty=0x%x diag=%+v",
+			vs257Node.dirty, vs257Node.virtualCold().diagSig)
 	}
 	if hc.win.pipeline.lastVerifyErr != nil {
 		t.Fatalf("Oracle truncation barrier failed on Frame 1: %v", hc.win.pipeline.lastVerifyErr)
 	}
 
 	// Frame 2 converges #257 automatically (because Frame 1 preserved dirtyPostLayout)
-	// and clears lastTruncatedVSIDs while keeping strict Oracle verification.
+	// while keeping strict Oracle verification.
 	hc.Frame()
 	if buildCalls257 == 0 || extCalls257 == 0 || keyCalls257 == 0 {
 		t.Fatalf("expected #257 to converge on Frame 2, got ext=%d key=%d build=%d",
 			extCalls257, keyCalls257, buildCalls257)
 	}
-	if len(hc.win.pipeline.lastTruncatedVSIDs) != 0 {
-		t.Fatalf("expected lastTruncatedVSIDs cleared after convergence, got %v", hc.win.pipeline.lastTruncatedVSIDs)
+	if vs257Node.dirty&dirtyPostLayout != 0 {
+		t.Fatalf("expected #257 dirtyPostLayout cleared after Frame 2 convergence, got 0x%x", vs257Node.dirty)
 	}
 	if hc.win.pipeline.lastVerifyErr != nil {
 		t.Fatalf("Oracle verification failed on Frame 2 convergence: %v", hc.win.pipeline.lastVerifyErr)
 	}
 
-	// Negative check: Oracle barrier skips ONLY the truncated VS subtree and STILL catches
-	// mismatches on nodes outside the truncated container!
+	// B-P1-7: Explicit hc.VerifyIncremental() and idle Oracle check pass nil mainTruncatedIDs
+	// (zero stale cross-frame skip state!), and still catch outside-node mutations!
+	outID, _ := hc.liveTree().lookupByID("outside-strict-node")
+	outNode := hc.liveTree().arena.resolve(outID)
+	outNode.opacity = 0.5
+	if idleErr := hc.VerifyIncremental(); idleErr == nil || !strings.Contains(idleErr.Error(), "opacity") {
+		t.Fatalf("B-P1-7: explicit VerifyIncremental after truncated Frame 1 must catch outside opacity mismatch, got %v", idleErr)
+	}
+	outNode.opacity = 1
+	hc.win.pipeline.runIdleOracleCheck()
+	if hc.win.pipeline.lastVerifyErr != nil {
+		t.Fatalf("B-P1-7: runIdleOracleCheck failed on clean converged tree: %v", hc.win.pipeline.lastVerifyErr)
+	}
+
+	// Negative checks on explicit per-frame compareTreesAndScenesWithTruncated:
 	hcRef := newHeadlessCore(corebridge.HeadlessConfig{
 		Root:                 makeRoot(false),
 		Width:                40,
@@ -731,34 +752,108 @@ func TestVirtualScrollD4720ZeroCallbackBudgetPrecheckAndOracleBarrier(t *testing
 	defer hcRef.Close()
 	hcRef.Frame()
 
-	vs257ID, err := hc.liveTree().lookupByID("vs-257-trunc")
-	if err != nil {
-		t.Fatalf("lookup vs-257-trunc: %v", err)
-	}
 	mainPipe := hc.win.pipeline
 	refPipe := hcRef.win.pipeline
-	mainPipe.lastTruncatedVSIDs = map[NodeID]struct{}{vs257ID: {}}
-	defer func() { mainPipe.lastTruncatedVSIDs = nil }()
+	refVSID, _ := hcRef.liveTree().lookupByID("vs-257-trunc")
+	refVS := hcRef.liveTree().arena.resolve(refVSID)
+	mainTrunc := map[NodeID]struct{}{vs257ID: {}}
+	refTrunc := map[NodeID]struct{}{refVSID: {}}
 
-	// Mutate an outside node's opacity on refTree -> must still fail comparison!
+	// 1. Main-only truncation (ref NOT truncated) MUST be rejected!
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, nil); cmpErr == nil || !strings.Contains(cmpErr.Error(), "main-only truncated") {
+		t.Fatalf("B-P1-7: main-only truncation must be rejected, got %v", cmpErr)
+	}
+
+	// 2. Truncated VS host's own bounds/style/spec/handles MUST still be checked!
+	savedBounds := refVS.bounds
+	refVS.bounds.Width += 5
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil || !strings.Contains(cmpErr.Error(), "geometry") {
+		t.Fatalf("B-P1-7: truncated VS host bounds corruption must be caught, got %v", cmpErr)
+	}
+	refVS.bounds = savedBounds
+
+	savedItemCount := refVS.virtualCold().itemCount
+	refVS.virtualCold().itemCount = 999
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil || !strings.Contains(cmpErr.Error(), "spec mismatch") {
+		t.Fatalf("B-P1-7: truncated VS host spec corruption must be caught, got %v", cmpErr)
+	}
+	refVS.virtualCold().itemCount = savedItemCount
+
+	savedExplicitID := refVS.cold.explicitID
+	refVS.cold.explicitID = "corrupted-id"
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil {
+		t.Fatal("B-P1-7: truncated VS host identity/explicitID corruption must be caught")
+	}
+	refVS.cold.explicitID = savedExplicitID
+
+	savedDeclStyle := refVS.declaredStyle
+	refVS.declaredStyle = NewStyle().Width(20).Height(4).Background(ColorAccent).Build()
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil {
+		t.Fatal("B-P1-7: truncated VS host style corruption must be caught")
+	}
+	refVS.declaredStyle = savedDeclStyle
+
+	savedCtrl := refVS.scrollCold().controller
+	refVS.scrollCold().controller = NewScrollController()
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil || !strings.Contains(cmpErr.Error(), "ScrollController") {
+		t.Fatalf("B-P1-7: truncated VS host ScrollController mismatch must be caught, got %v", cmpErr)
+	}
+	refVS.scrollCold().controller = savedCtrl
+
+	// 3. Outside node opacity mismatch MUST still fail comparison!
 	refOutID, _ := hcRef.liveTree().lookupByID("outside-strict-node")
 	refOut := hcRef.liveTree().arena.resolve(refOutID)
 	refOut.opacity = 0.25
-	if cmpErr := compareTreesAndScenesWithMode(mainPipe, refPipe, nil, true); cmpErr == nil || !strings.Contains(cmpErr.Error(), "opacity") {
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr == nil || !strings.Contains(cmpErr.Error(), "opacity") {
 		t.Fatalf("expected Oracle barrier to still catch outside-node opacity mismatch, got %v", cmpErr)
 	}
 	refOut.opacity = 1
-	// Mutate children inside truncated VS on refTree -> must be skipped by truncation barrier!
-	refVSID, _ := hcRef.liveTree().lookupByID("vs-257-trunc")
-	refVS := hcRef.liveTree().arena.resolve(refVSID)
+
+	// 4. Children inside truncated VS skipped cleanly when BOTH truncated!
 	savedChildren := refVS.children
 	refVS.children = nil
 	defer func() { refVS.children = savedChildren }()
-	if cmpErr := compareTreesAndScenesWithMode(mainPipe, refPipe, nil, true); cmpErr != nil {
+	if cmpErr := compareTreesAndScenesWithTruncated(mainPipe, refPipe, nil, true, mainTrunc, refTrunc); cmpErr != nil {
 		t.Fatalf("expected Oracle barrier to skip truncated VS subtree mismatch, got %v", cmpErr)
 	}
 
-	// Overlay-hosted truncated VS barrier: ancestor overlay skips propagated ovDirty* bits cleanly.
+	// 5. B-P1-7: depth-16 symmetric tree MUST NOT disable tree-wide Oracle verification!
+	var buildDepth func(d int) Element
+	buildDepth = func(d int) Element {
+		if d >= maxVirtualScrollNestDepth {
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 4,
+				BuildItem:  func(*VirtualScrollContext, int) Element { return Div().ID("depth16-leaf") },
+			}).ID("depth16-host").Style(vsBoxStyle(20, 4))
+		}
+		return VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  1,
+			ItemExtent: 4,
+			BuildItem:  func(*VirtualScrollContext, int) Element { return buildDepth(d + 1) },
+		}).Style(vsBoxStyle(20, 4))
+	}
+	hcD16 := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 Column(buildDepth(0), Div().ID("depth16-outside").Style(vsBoxStyle(20, 4))),
+		Width:                40,
+		Height:               60,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hcD16.Close()
+	if hcD16.win.pipeline.lastVerifyErr != nil {
+		t.Fatalf("B-P1-7 depth-16 symmetric Oracle failed: %v", hcD16.win.pipeline.lastVerifyErr)
+	}
+	// Mutate tree-wide virtualScrollCount to prove depth-16 did NOT short-circuit global aggregate checks.
+	hcD16.liveTree().virtualScrollCount++
+	if aggErr := hcD16.VerifyIncremental(); aggErr == nil || !strings.Contains(aggErr.Error(), "virtualScrollCount") {
+		t.Fatalf("B-P1-7: depth-16 tree must NOT skip global virtualScrollCount check, got %v", aggErr)
+	}
+	hcD16.liveTree().virtualScrollCount--
+
+	// 6. Overlay-hosted truncated VS barrier: ancestor overlay skips propagated ovDirtyPostLayout cleanly.
 	hcOv := newHeadlessCore(corebridge.HeadlessConfig{
 		Root: Overlay(OverlaySpec{
 			Content: func(*Cx) Element {
@@ -780,9 +875,6 @@ func TestVirtualScrollD4720ZeroCallbackBudgetPrecheckAndOracleBarrier(t *testing
 		VerifyIncrementalSet: true,
 	})
 	defer hcOv.Close()
-	if len(hcOv.win.pipeline.lastTruncatedVSIDs) == 0 {
-		t.Fatal("expected overlay 512-budget truncation to populate lastTruncatedVSIDs")
-	}
 	if hcOv.win.pipeline.lastVerifyErr != nil {
 		t.Fatalf("Overlay Oracle truncation barrier failed: %v", hcOv.win.pipeline.lastVerifyErr)
 	}
@@ -1614,11 +1706,12 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 	})
 
 	t.Run("Opus_P1C_overlay_clean_vs_prefix_matches_cold_rebuild", func(t *testing.T) {
-		gkPrefix := NewGlobalKey()
+		// Sub-case 1 (B-P1-8 hardened): Outer VS is genuinely CLEAN (no dirty Func in its row!)
+		// so visitVirtualScrollContainerDFS takes the clean-skip publish hook before descending
+		// into the dirty nested inner VS whose EB fallback tries to reuse gkNestedOuter!
 		gkNestedOuter := NewGlobalKey()
-		boomVS2 := NewState(false)
-		relayoutShort := NewState[float32](80)
-		var ovOuterErr error
+		boomInner := NewState(false)
+		var outerRowErr, topOuterErr error
 
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: Overlay(OverlaySpec{
@@ -1626,48 +1719,38 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 				Content: func(*Cx) Element {
 					return ErrorBoundary(
 						func(*Cx) Element {
-							return Column(
-								// 1. Completely clean sibling subtree containing VS_1 (pruned by shouldDescend -> publishLiveVirtualRowsInOverlayDFS).
-								Div(
-									VirtualScroll(VirtualScrollSpec{
-										Axis:       ScrollAxisVertical,
-										ItemCount:  1,
-										ItemExtent: 20,
-										BuildItem: func(*VirtualScrollContext, int) Element {
-											return Div().GlobalKey(gkPrefix).ID("ov-p1c-clean-vs1-row")
-										},
-									}).Style(vsBoxStyle(80, 20)),
-								),
-								// 2. Clean outer VS hosting dirty nested inner VS (visitVirtualScrollContainerDFS clean publish + short-circuit publish).
-								VirtualScroll(VirtualScrollSpec{
-									Axis:       ScrollAxisVertical,
-									ItemCount:  1,
-									ItemExtent: 30,
-									BuildItem: func(*VirtualScrollContext, int) Element {
-										return Column(
-											Div().GlobalKey(gkNestedOuter).ID("ov-p1c-nested-outer-row").Style(vsBoxStyle(80, 10)),
-											Func(func(cx *Cx) Element {
-												return Div(
-													VirtualScroll(VirtualScrollSpec{
-														Axis:       ScrollAxisVertical,
-														ItemCount:  1,
-														ItemExtent: 10,
-														BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-															if boomVS2.Get(vc) {
-																panic("ov-p1c-nested-inner-fail")
-															}
-															return Div().ID("ov-p1c-inner-row")
-														},
-													}).Style(vsBoxStyle(80, 10)),
-												).Style(NewStyle().Width(relayoutShort.Get(cx)).Height(14).Build())
-											}),
-										)
-									},
-								}).Style(vsBoxStyle(80, 30)),
-							)
+							return VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 30,
+								BuildItem: func(*VirtualScrollContext, int) Element {
+									return Column(
+										Div().GlobalKey(gkNestedOuter).ID("ov-p1c-nested-outer-row").Style(vsBoxStyle(80, 10)),
+										ErrorBoundary(
+											func(*Cx) Element {
+												return VirtualScroll(VirtualScrollSpec{
+													Axis:       ScrollAxisVertical,
+													ItemCount:  1,
+													ItemExtent: 10,
+													BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+														if boomInner.Get(vc) {
+															panic("ov-p1c-nested-inner-fail")
+														}
+														return Div().ID("ov-p1c-inner-row")
+													},
+												}).Style(vsBoxStyle(80, 10))
+											},
+											func(_ error, _ func()) Element {
+												// Reuses gkNestedOuter from clean outer VS row -> MUST collide with outer VS row!
+												return Div().GlobalKey(gkNestedOuter).ID("ov-p1c-inner-dup-fb")
+											},
+										).OnError(func(err error) { outerRowErr = err }),
+									)
+								},
+							}).ID("ov-p1c-clean-outer-vs").Style(vsBoxStyle(80, 30))
 						},
 						func(_ error, _ func()) Element { return Div().ID("ov-p1c-outer-fb") },
-					).OnError(func(err error) { ovOuterErr = err })
+					).OnError(func(err error) { topOuterErr = err })
 				},
 			}),
 			Width:                120,
@@ -1677,25 +1760,24 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 		})
 		defer hc.Close()
 
-		// Frame 2: inner VS panics -> outer EB catches it cleanly (also hits clean outer VS publish in Overlay).
-		hc.Run(func(any) {
-			hc.app.Batch(func() {
-				relayoutShort.Set(90)
-				boomVS2.Set(true)
-			})
-		})
-		if ovOuterErr == nil || !strings.Contains(ovOuterErr.Error(), "ov-p1c-nested-inner-fail") {
-			t.Fatalf("expected ovOuterErr to catch ov-p1c-nested-inner-fail, got %v", ovOuterErr)
+		// Frame 2: only nested inner VS is dirty; outer VS is clean -> visitVirtualScrollContainerDFS
+		// publishes outer row's gkNestedOuter before descending, rejecting inner EB fallback!
+		hc.Run(func(any) { boomInner.Set(true) })
+		if outerRowErr == nil || !strings.Contains(outerRowErr.Error(), "ov-p1c-nested-inner-fail") {
+			t.Fatalf("expected inner EB to see ov-p1c-nested-inner-fail, got %v", outerRowErr)
+		}
+		if !errors.Is(topOuterErr, errDuplicateGlobalKey) {
+			t.Fatalf("expected clean outer VS prefix gkNestedOuter to reject inner fallback with errDuplicateGlobalKey, got %v", topOuterErr)
 		}
 		if hc.win.pipeline.lastVerifyErr != nil {
-			t.Fatalf("Opus P1-C Overlay prefix VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			t.Fatalf("Opus P1-C Overlay clean nested prefix VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
 		}
 
-		// Second sub-case: Overlay clean prefix sibling VS_1(gkPrefix) vs dirty VS_2 failing into EB_2
-		// whose fallback tries to reuse gkPrefix -> MUST collide with VS_1's gkPrefix just like Cold Oracle!
+		// Sub-case 2 (B-P1-8 hardened): Wrap clean VS_1 in its OWN ErrorBoundary (eb1) and assert
+		// EB_2's fallback hits errDuplicateGlobalKey against VS_1's published prefix WITHOUT tripping eb1!
 		gkCleanSib := NewGlobalKey()
 		boomSib2 := NewState(false)
-		var topErr error
+		var eb1Err, eb2Err, topErr error
 		hcSib := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: Overlay(OverlaySpec{
 				Position: &Point{X: 4, Y: 4},
@@ -1704,16 +1786,21 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 						func(*Cx) Element {
 							return Column(
 								EditableText(EditableTextSpec{State: NewTextFieldState("seed-ts")}).Style(vsBoxStyle(40, 14)),
-								Div(
-									VirtualScroll(VirtualScrollSpec{
-										Axis:       ScrollAxisVertical,
-										ItemCount:  1,
-										ItemExtent: 20,
-										BuildItem: func(*VirtualScrollContext, int) Element {
-											return Div().GlobalKey(gkCleanSib).ID("ov-sib-vs1-gk")
-										},
-									}).Style(vsBoxStyle(80, 20)),
-								),
+								ErrorBoundary(
+									func(*Cx) Element {
+										return Div(
+											VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 20,
+												BuildItem: func(*VirtualScrollContext, int) Element {
+													return Div().GlobalKey(gkCleanSib).ID("ov-sib-vs1-gk")
+												},
+											}).Style(vsBoxStyle(80, 20)),
+										)
+									},
+									func(_ error, _ func()) Element { return Div().ID("ov-sib-eb1-fb-must-not-run") },
+								).OnError(func(err error) { eb1Err = err }),
 								ErrorBoundary(
 									func(*Cx) Element {
 										return VirtualScroll(VirtualScrollSpec{
@@ -1731,7 +1818,7 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 									func(_ error, _ func()) Element {
 										return Div().GlobalKey(gkCleanSib).ID("ov-sib-eb2-dup-fb")
 									},
-								),
+								).OnError(func(err error) { eb2Err = err }),
 							)
 						},
 						func(_ error, _ func()) Element { return Div().ID("ov-sib-top-fb") },
@@ -1746,6 +1833,12 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 		defer hcSib.Close()
 
 		hcSib.Run(func(any) { boomSib2.Set(true) })
+		if eb1Err != nil {
+			t.Fatalf("clean prefix VS_1 boundary must NOT trip, got %v", eb1Err)
+		}
+		if eb2Err == nil || !strings.Contains(eb2Err.Error(), "ov-sib-vs2-fail") {
+			t.Fatalf("expected EB_2 to see ov-sib-vs2-fail first, got %v", eb2Err)
+		}
 		if !errors.Is(topErr, errDuplicateGlobalKey) {
 			t.Fatalf("expected clean Overlay VS_1 prefix gkCleanSib to reject EB_2 fallback with errDuplicateGlobalKey, got %v", topErr)
 		}
@@ -1909,10 +2002,11 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 
 	t.Run("P2_1_clean_outer_vs_not_recorded_as_truncated_when_nested_inner_vs_truncates", func(t *testing.T) {
 		tick := NewState(0)
-		// 256 dirty sibling VS containers fill the per-pass budget on Frame 2,
-		// followed by a CLEAN outer VS hosting a DIRTY nested inner VS.
-		sibs := make([]Element, 257)
-		for i := range 256 {
+		// B-P1-8: Place 257 dirty sibling VS containers BEFORE the clean outer VS so
+		// sibling #257 hits passContainers+1 > 256 and sets pass.budgetTruncated = true,
+		// ensuring clean outer VS genuinely enters handleVirtualScrollBudgetTruncated!
+		sibs := make([]Element, 258)
+		for i := range 257 {
 			sibs[i] = VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  1,
@@ -1923,7 +2017,7 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 				},
 			}).Style(vsBoxStyle(20, 2))
 		}
-		sibs[256] = VirtualScroll(VirtualScrollSpec{
+		sibs[257] = VirtualScroll(VirtualScrollSpec{
 			Axis:       ScrollAxisVertical,
 			ItemCount:  1,
 			ItemExtent: 10,
@@ -1950,19 +2044,930 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 		})
 		defer hc.Close()
 
-		// Frame 2: settle #257 outer+inner first so outer is mounted and clean.
+		// Frame 2: settle #257 and #258 outer+inner so clean outer VS is fully mounted and clean.
 		hc.Frame()
-		// Frame 3: bump tick so the 256 siblings + dirty-inner-vs are dirty, while clean-outer-vs itself is CLEAN!
+		// Frame 3: bump tick so the 257 siblings (tripping pass.budgetTruncated=true at #257)
+		// + dirty-inner-vs are dirty, while clean-outer-vs itself is CLEAN and enters
+		// handleVirtualScrollBudgetTruncated!
 		hc.Run(func(any) { tick.Set(1) })
 		tr := hc.liveTree()
 		outerID, _ := tr.lookupByID("p2-1-clean-outer-vs")
 		innerID, _ := tr.lookupByID("p2-1-dirty-inner-vs")
-		trunc := hc.win.pipeline.lastTruncatedVSIDs
-		if _, hasOuter := trunc[outerID]; hasOuter {
-			t.Fatalf("P2-1: clean outer VS (%d) must NOT be recorded in lastTruncatedVSIDs", outerID)
+		outerNode := tr.arena.resolve(outerID)
+		innerNode := tr.arena.resolve(innerID)
+		if outerNode.virtualCold().diagSig.nestBudgetExceeded || outerNode.dirty&dirtyPostLayout != 0 {
+			t.Fatalf("P2-1: clean outer VS must NOT be marked truncated/dirty, got diag=%+v dirty=0x%x",
+				outerNode.virtualCold().diagSig, outerNode.dirty)
 		}
-		if _, hasInner := trunc[innerID]; !hasInner {
-			t.Fatalf("P2-1: dirty nested inner VS (%d) MUST be recorded in lastTruncatedVSIDs, got %v", innerID, trunc)
+		if !innerNode.virtualCold().diagSig.nestBudgetExceeded || innerNode.dirty&dirtyPostLayout == 0 {
+			t.Fatalf("P2-1: dirty nested inner VS MUST be marked truncated/dirty, got diag=%+v dirty=0x%x",
+				innerNode.virtualCold().diagSig, innerNode.dirty)
+		}
+		// Directly verify st.truncatedVSIDs via runPostLayoutPhaseForDomain with clean outer + dirty inner.
+		stCheck := &presentRestartState{}
+		passCheck := &vsDFSPassState{scale: 1, budgetTruncated: true}
+		hc.win.pipeline.handleVirtualScrollBudgetTruncated(stCheck, nil, passCheck, outerNode, 0)
+		if _, hasOuter := stCheck.truncatedVSIDs[outerID]; hasOuter {
+			t.Fatalf("P2-1: clean outer VS (%d) must NOT be recorded in st.truncatedVSIDs", outerID)
+		}
+		if _, hasInner := stCheck.truncatedVSIDs[innerID]; !hasInner {
+			t.Fatalf("P2-1: dirty nested inner VS (%d) MUST be recorded in st.truncatedVSIDs, got %v", innerID, stCheck.truncatedVSIDs)
+		}
+	})
+}
+
+func TestVirtualScrollD4720R2Closure(t *testing.T) {
+	t.Run("B_P1_1_teardown_tombstone_prefix_matches_cold_oracle_all_4_cases", func(t *testing.T) {
+		// Case 1: Main VS_1 Step 1 (Row 0 claimed GK_dup, Row 1 panics) + later clean sibling Main VS_2 (also holds GK_dup).
+		// Both Hot and independent Cold must emit GK_dup tombstone on VS_1 Step 1 escape -> EB_outer fallback reusing GK_dup
+		// MUST fail with errDuplicateGlobalKey and escalate to EB_top!
+		runMainStep1LaterVS := func(hot bool) string {
+			gkDup := NewGlobalKey()
+			trip := NewState(!hot)
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						return Column(
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 20,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											tVal := trip.Get(vc)
+											if idx == 0 {
+												if tVal {
+													return Div().GlobalKey(gkDup).ID("bp11-c1-r0-claimed")
+												}
+												return Div().ID("bp11-c1-r0-init")
+											}
+											if tVal {
+												panic("bp11-c1-r1-step1-boom")
+											}
+											return Div().ID("bp11-c1-r1-init")
+										},
+									}).Style(vsBoxStyle(80, 40))
+								},
+								func(_ error, _ func()) Element {
+									return Div().GlobalKey(gkDup).ID("bp11-c1-eb-outer-fb")
+								},
+							),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 20,
+								BuildItem: func(*VirtualScrollContext, int) Element {
+									return Div().GlobalKey(gkDup).ID("bp11-c1-later-vs2-row")
+								},
+							}).Style(vsBoxStyle(80, 20)),
+						)
+					},
+					func(_ error, _ func()) Element { return Div().ID("bp11-c1-eb-top-fb") },
+				),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+			}
+			if _, err := hc.Inspect("bp11-c1-eb-top-fb"); err == nil {
+				return "eb-top"
+			}
+			if _, err := hc.Inspect("bp11-c1-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			return "other"
+		}
+		if hot, cold := runMainStep1LaterVS(true), runMainStep1LaterVS(false); hot != "eb-top" || hot != cold {
+			t.Fatalf("B-P1-1 Case 1 Hot vs Cold mismatch: hot=%q cold=%q want eb-top", hot, cold)
+		}
+
+		// Case 2: Main VS_1 Step 2 escape + later clean sibling Main VS_2 holding GK_dup.
+		runMainStep2LaterVS := func(hot bool) string {
+			gkDup := NewGlobalKey()
+			trip := NewState(!hot)
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						return Column(
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 20,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											if idx == 0 {
+												if trip.Get(vc) {
+													return Div().GlobalKey(gkDup).ID("bp11-c2-r0-gk").Style(vsBoxStyle(60, 20))
+												}
+												return Div().ID("bp11-c2-r0-init").Style(vsBoxStyle(60, 20))
+											}
+											return Div().ID("bp11-c2-r1").Style(vsBoxStyle(60, 20)).Paint(PaintBindings{
+												Background: NewComputed(func(rc ReadContext) Color {
+													if trip.Get(rc) {
+														panic("bp11-c2-r1-step2-boom")
+													}
+													return ColorSurface
+												}),
+											})
+										},
+									}).Style(vsBoxStyle(80, 40))
+								},
+								func(_ error, _ func()) Element {
+									return Div().GlobalKey(gkDup).ID("bp11-c2-eb-outer-fb")
+								},
+							),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 20,
+								BuildItem: func(*VirtualScrollContext, int) Element {
+									return Div().GlobalKey(gkDup).ID("bp11-c2-later-vs2-row")
+								},
+							}).Style(vsBoxStyle(80, 20)),
+						)
+					},
+					func(_ error, _ func()) Element { return Div().ID("bp11-c2-eb-top-fb") },
+				),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+			}
+			if _, err := hc.Inspect("bp11-c2-eb-top-fb"); err == nil {
+				return "eb-top"
+			}
+			if _, err := hc.Inspect("bp11-c2-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			return "other"
+		}
+		if hot, cold := runMainStep2LaterVS(true), runMainStep2LaterVS(false); hot != "eb-top" || hot != cold {
+			t.Fatalf("B-P1-1 Case 2 Hot vs Cold mismatch: hot=%q cold=%q want eb-top", hot, cold)
+		}
+
+		// Case 3: Main VS_1 Step 1 escape + unprocessed Overlay holding GK_dup in Frame 1 (and dropping it in Frame 2).
+		runMainStep1UnprocessedOv := func(hot bool) string {
+			gkDup := NewGlobalKey()
+			trip := NewState(!hot)
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						return Column(
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 20,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											tVal := trip.Get(vc)
+											if idx == 0 {
+												if tVal {
+													return Div().GlobalKey(gkDup).ID("bp11-c3-r0-claimed")
+												}
+												return Div().ID("bp11-c3-r0-init")
+											}
+											if tVal {
+												panic("bp11-c3-r1-step1-boom")
+											}
+											return Div().ID("bp11-c3-r1-init")
+										},
+									}).Style(vsBoxStyle(80, 40))
+								},
+								func(_ error, _ func()) Element {
+									return Div().GlobalKey(gkDup).ID("bp11-c3-eb-outer-fb")
+								},
+							),
+							Overlay(OverlaySpec{
+								Position: &Point{X: 4, Y: 44},
+								Content: func(cx *Cx) Element {
+									if !trip.Get(cx) {
+										return Div().GlobalKey(gkDup).ID("bp11-c3-ov-old")
+									}
+									return Div().ID("bp11-c3-ov-new")
+								},
+							}),
+						)
+					},
+					func(_ error, _ func()) Element { return Div().ID("bp11-c3-eb-top-fb") },
+				),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+			}
+			if _, err := hc.Inspect("bp11-c3-eb-top-fb"); err == nil {
+				return "eb-top"
+			}
+			if _, err := hc.Inspect("bp11-c3-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			return "other"
+		}
+		if hot, cold := runMainStep1UnprocessedOv(true), runMainStep1UnprocessedOv(false); hot != "eb-top" || hot != cold {
+			t.Fatalf("B-P1-1 Case 3 Hot vs Cold mismatch: hot=%q cold=%q want eb-top", hot, cold)
+		}
+
+		// Case 4: Overlay A VS_1 Step 1 escape + unprocessed Overlay B holding GK_dup in Frame 1 (dropping in Frame 2).
+		runOverlayAStep1UnprocessedOvB := func(hot bool) string {
+			gkDup := NewGlobalKey()
+			trip := NewState(!hot)
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Column(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 4, Y: 4},
+						Content: func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return ErrorBoundary(
+										func(*Cx) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  2,
+												ItemExtent: 20,
+												BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+													tVal := trip.Get(vc)
+													if idx == 0 {
+														if tVal {
+															return Div().GlobalKey(gkDup).ID("bp11-c4-r0-claimed")
+														}
+														return Div().ID("bp11-c4-r0-init")
+													}
+													if tVal {
+														panic("bp11-c4-r1-step1-boom")
+													}
+													return Div().ID("bp11-c4-r1-init")
+												},
+											}).Style(vsBoxStyle(80, 40))
+										},
+										func(_ error, _ func()) Element {
+											return Div().GlobalKey(gkDup).ID("bp11-c4-eb-outer-fb")
+										},
+									)
+								},
+								func(_ error, _ func()) Element { return Div().ID("bp11-c4-eb-top-fb") },
+							)
+						},
+					}),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 4, Y: 50},
+						Content: func(cx *Cx) Element {
+							if !trip.Get(cx) {
+								return Div().GlobalKey(gkDup).ID("bp11-c4-ovB-old")
+							}
+							return Div().ID("bp11-c4-ovB-new")
+						},
+					}),
+				),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+			}
+			if _, err := hc.Inspect("bp11-c4-eb-top-fb"); err == nil {
+				return "eb-top"
+			}
+			if _, err := hc.Inspect("bp11-c4-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			return "other"
+		}
+		if hot, cold := runOverlayAStep1UnprocessedOvB(true), runOverlayAStep1UnprocessedOvB(false); hot != "eb-top" || hot != cold {
+			t.Fatalf("B-P1-1 Case 4 Hot vs Cold mismatch: hot=%q cold=%q want eb-top", hot, cold)
+		}
+
+		// Case 5 (prefix live-owner preservation): When a preceding prefix owner (Main shell, Overlay shell,
+		// or preceding Overlay VS) legitimately owns GK_keep, prefixHasOtherGlobalKeyOwner returns true
+		// across Main and Overlay branches so teardown does NOT tombstone the live prefix winner!
+		gkMainKeep := NewGlobalKey()
+		gkOvShellKeep := NewGlobalKey()
+		gkOvPrevVSKeep := NewGlobalKey()
+		gkUnmounted := NewGlobalKey()
+		hcKeep := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Div().GlobalKey(gkMainKeep).ID("bp11-keep-main"),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return Column(
+							Div().GlobalKey(gkOvShellKeep).ID("bp11-keep-ov-shell"),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 20,
+								BuildItem: func(*VirtualScrollContext, int) Element {
+									return Div().GlobalKey(gkOvPrevVSKeep).ID("bp11-keep-ov-prev-vs-row")
+								},
+							}).Style(vsBoxStyle(80, 20)),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 20,
+								BuildItem: func(*VirtualScrollContext, int) Element {
+									return Div().GlobalKey(gkUnmounted).ID("bp11-keep-ov-cur-vs-row")
+								},
+							}).ID("bp11-keep-cur-vs").Style(vsBoxStyle(80, 20)),
+						)
+					},
+				}),
+			),
+			Width:                120,
+			Height:               100,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hcKeep.Close()
+		trK := hcKeep.liveTree()
+		mainKeepID, _ := trK.lookupByID("bp11-keep-main")
+		ovShellKeepID, _ := trK.lookupByID("bp11-keep-ov-shell")
+		ovPrevVSRowID, _ := trK.lookupByID("bp11-keep-ov-prev-vs-row")
+		curVSID, _ := trK.lookupByID("bp11-keep-cur-vs")
+		curRowID, _ := trK.lookupByID("bp11-keep-ov-cur-vs-row")
+		curVSNode := trK.arena.resolve(curVSID)
+		excl := map[NodeID]struct{}{curRowID: {}}
+		sKeep := &overlayScratch{}
+		sKeep.ensureMaps()
+		sKeep.frameGKs[gkMainKeep] = mainKeepID
+		sKeep.frameGKs[gkOvShellKeep] = ovShellKeepID
+		sKeep.frameGKs[gkOvPrevVSKeep] = ovPrevVSRowID
+		sKeep.frameGKs[gkUnmounted] = curRowID
+		if !prefixHasOtherGlobalKeyOwner(trK, sKeep, curVSNode, gkMainKeep, excl) {
+			t.Fatal("expected Main prefix owner in s.frameGKs to return true")
+		}
+		if !prefixHasOtherGlobalKeyOwner(trK, sKeep, curVSNode, gkOvShellKeep, excl) {
+			t.Fatal("expected Overlay shell prefix owner in s.frameGKs to return true")
+		}
+		if !prefixHasOtherGlobalKeyOwner(trK, sKeep, curVSNode, gkOvPrevVSKeep, excl) {
+			t.Fatal("expected preceding Overlay VS prefix owner in s.frameGKs to return true")
+		}
+		if prefixHasOtherGlobalKeyOwner(trK, sKeep, curVSNode, gkUnmounted, excl) {
+			t.Fatal("excluded unmounted node in s.frameGKs must return false")
+		}
+		if !prefixHasOtherGlobalKeyOwner(trK, nil, curVSNode, gkMainKeep, excl) {
+			t.Fatal("expected Main non-deferred shell owner (s==nil) to return true")
+		}
+		// Dead owner in s.frameGKs must return false.
+		deadN := trK.arena.alloc()
+		markNodeDead(trK, deadN)
+		gkDead := NewGlobalKey()
+		sKeep.frameGKs[gkDead] = deadN.id
+		if prefixHasOtherGlobalKeyOwner(trK, sKeep, curVSNode, gkDead, excl) {
+			t.Fatal("dead owner in s.frameGKs must return false")
+		}
+	})
+
+	t.Run("B_P1_2_step1_immediate_panic_does_not_tombstone_previous_frame_oldRoots", func(t *testing.T) {
+		runCase := func(hot bool) string {
+			gk0 := NewGlobalKey()
+			trip := NewState(!hot)
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return VirtualScroll(VirtualScrollSpec{
+									Axis:       ScrollAxisVertical,
+									ItemCount:  1,
+									ItemExtent: 20,
+									BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+										if trip.Get(vc) {
+											panic("bp12-immediate-step1-boom")
+										}
+										return Div().GlobalKey(gk0).ID("bp12-old-row0")
+									},
+								}).Style(vsBoxStyle(80, 20))
+							},
+							func(_ error, _ func()) Element {
+								// Reuses GK_0 from Frame 1 oldRoots (never claimed in Frame 2!).
+								return Div().GlobalKey(gk0).ID("bp12-eb-outer-fb")
+							},
+						)
+					},
+					func(_ error, _ func()) Element { return Div().ID("bp12-eb-top-fb") },
+				),
+				Width:                120,
+				Height:               60,
+				VerifyIncremental:    hot,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+				if hc.win.pipeline.lastVerifyErr != nil {
+					t.Fatalf("B-P1-2 VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+				}
+			}
+			if _, err := hc.Inspect("bp12-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			if _, err := hc.Inspect("bp12-eb-top-fb"); err == nil {
+				return "eb-top"
+			}
+			return "other"
+		}
+		if hot, cold := runCase(true), runCase(false); hot != "eb-outer" || hot != cold {
+			t.Fatalf("B-P1-2 Hot vs Cold mismatch: hot=%q cold=%q want eb-outer", hot, cold)
+		}
+	})
+
+	t.Run("B_P1_3_nested_overlay_host_own_globalKey_preserved_in_outer_overlay_publish", func(t *testing.T) {
+		runCase := func(hot bool) (string, error) {
+			gkOv := NewGlobalKey()
+			trip := NewState(!hot)
+			var topErr error
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Column(
+									GlobalKeyed(gkOv, Overlay(OverlaySpec{
+										Position: &Point{X: 40, Y: 4},
+										Content:  func(*Cx) Element { return Div().ID("bp13-nested-ov-content") },
+									})),
+									ErrorBoundary(
+										func(*Cx) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 20,
+												BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+													if trip.Get(vc) {
+														panic("bp13-vs2-boom")
+													}
+													return Div().ID("bp13-vs2-row")
+												},
+											}).Style(vsBoxStyle(80, 20))
+										},
+										func(_ error, _ func()) Element {
+											// Reuses GK_ov held by nested Overlay host inside OV_outer -> MUST hit errDuplicateGlobalKey!
+											return Div().GlobalKey(gkOv).ID("bp13-eb1-illegal-fb")
+										},
+									),
+								)
+							},
+							func(_ error, _ func()) Element { return Div().ID("bp13-eb-top-fb") },
+						).OnError(func(err error) { topErr = err })
+					},
+				}),
+				Width:                120,
+				Height:               80,
+				VerifyIncremental:    hot,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.Run(func(any) { trip.Set(true) })
+				if hc.win.pipeline.lastVerifyErr != nil {
+					t.Fatalf("B-P1-3 VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+				}
+			}
+			if _, err := hc.Inspect("bp13-eb-top-fb"); err == nil {
+				return "eb-top", topErr
+			}
+			if _, err := hc.Inspect("bp13-eb1-illegal-fb"); err == nil {
+				return "eb1", topErr
+			}
+			return "other", topErr
+		}
+		hotRes, hotErr := runCase(true)
+		coldRes, coldErr := runCase(false)
+		if hotRes != "eb-top" || hotRes != coldRes || !errors.Is(hotErr, errDuplicateGlobalKey) || !errors.Is(coldErr, errDuplicateGlobalKey) {
+			t.Fatalf("B-P1-3 Hot vs Cold mismatch: hot=(%q,%v) cold=(%q,%v)", hotRes, hotErr, coldRes, coldErr)
+		}
+	})
+
+	t.Run("B_P1_4_overlay_round1_recovery_uses_domain_prefix_without_leaking_later_vs2", func(t *testing.T) {
+		runCase := func(hot bool) string {
+			ctrlInner := NewScrollController()
+			r2 := NewRef()
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Column(
+									ErrorBoundary(
+										func(*Cx) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 40,
+												BuildItem: func(*VirtualScrollContext, int) Element {
+													return VirtualScroll(VirtualScrollSpec{
+														Axis:       ScrollAxisVertical,
+														ItemCount:  30,
+														ItemExtent: 20,
+														Controller: ctrlInner,
+														BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+															if idx >= 8 {
+																panic("bp14-round1-inner-vs-boom")
+															}
+															return Div().ID("bp14-inner-" + strconv.Itoa(idx))
+														},
+													}).Style(vsBoxStyle(80, 40))
+												},
+											}).Style(vsBoxStyle(80, 40))
+										},
+										func(_ error, _ func()) Element {
+											return Div().Ref(r2).ID("bp14-eb1-fb")
+										},
+									),
+									ErrorBoundary(
+										func(*Cx) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 20,
+												BuildItem: func(*VirtualScrollContext, int) Element {
+													return Div().Ref(r2).ID("bp14-vs2-r2")
+												},
+											}).Style(vsBoxStyle(80, 20))
+										},
+										func(_ error, _ func()) Element { return Div().ID("bp14-eb2-fb") },
+									),
+								)
+							},
+							func(_ error, _ func()) Element { return Div().ID("bp14-eb-outer-fb") },
+						)
+					},
+				}),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    hot,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if hot {
+				hc.win.Run(func(cx *Cx) { ctrlInner.ScrollToY(cx, 200, ScrollOptions{}) })
+				hc.Frame()
+				if hc.win.pipeline.lastVerifyErr != nil {
+					t.Fatalf("B-P1-4 VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+				}
+			} else {
+				hc.win.Run(func(cx *Cx) { ctrlInner.ScrollToY(cx, 200, ScrollOptions{}) })
+				hc.Frame()
+			}
+			if _, err := hc.Inspect("bp14-eb1-fb"); err == nil {
+				if _, err2 := hc.Inspect("bp14-eb2-fb"); err2 == nil {
+					return "eb1+eb2"
+				}
+				return "eb1"
+			}
+			if _, err := hc.Inspect("bp14-eb-outer-fb"); err == nil {
+				return "eb-outer"
+			}
+			return "other"
+		}
+		if hot, cold := runCase(true), runCase(false); hot != "eb1+eb2" || hot != cold {
+			t.Fatalf("B-P1-4 Hot vs Cold mismatch: hot=%q cold=%q want eb1+eb2", hot, cold)
+		}
+
+		// Overlay Step 2 in-row ErrorBoundary recovery exercises resolvePrefixOverlayHost
+		// with a live (non-dead) prefixStopVS inside an active Overlay.
+		inRowFailOv := NewState(false)
+		hcOvInRow := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Overlay(OverlaySpec{
+				Position: &Point{X: 4, Y: 4},
+				Content: func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  1,
+						ItemExtent: 24,
+						BuildItem: func(*VirtualScrollContext, int) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return Div().Style(vsBoxStyle(60, 24)).Paint(PaintBindings{
+										Background: NewComputed(func(rc ReadContext) Color {
+											if inRowFailOv.Get(rc) {
+												panic("bp14-ov-step2-inrow-boom")
+											}
+											return ColorSurface
+										}),
+									})
+								},
+								func(_ error, _ func()) Element { return Div().ID("bp14-ov-inrow-fb").Style(vsBoxStyle(60, 24)) },
+							)
+						},
+					}).Style(vsBoxStyle(80, 30))
+				},
+			}),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcOvInRow.Close()
+		hcOvInRow.Run(func(any) { inRowFailOv.Set(true) })
+		if _, err := hcOvInRow.Inspect("bp14-ov-inrow-fb"); err != nil {
+			t.Fatalf("expected bp14-ov-inrow-fb mounted: %v", err)
+		}
+		if hcOvInRow.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("B-P1-4 Overlay Step 2 in-row VerifyIncremental failed: %v", hcOvInRow.win.pipeline.lastVerifyErr)
+		}
+	})
+
+	t.Run("B_P1_5_overlay_publish_preserves_winners_and_arbitrates_before_downstream_overlays", func(t *testing.T) {
+		// Counterexample A: Overlay1 shell holds Ref(r1) + EB1(VS1 Row0: Ref(r1)+Ref(r2)) + downstream Overlay2(EB2: Ref(r2)).
+		// EB1 must fail cleanly and downstream legal Overlay2(EB2: Ref(r2)) must SURVIVE without being killed!
+		r1 := NewRef()
+		r2 := NewRef()
+		tripA := NewState(false)
+		var eb1Err, eb2Err error
+
+		hcA := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 4},
+					Content: func(*Cx) Element {
+						return Column(
+							Div().Ref(r1).ID("bp15-ov1-shell-r1").Style(vsBoxStyle(40, 14)),
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  1,
+										ItemExtent: 20,
+										BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+											if tripA.Get(vc) {
+												return Column(
+													Div().Ref(r1).ID("bp15-vs1-dup-r1"),
+													Div().Ref(r2).ID("bp15-vs1-pollute-r2"),
+												)
+											}
+											return Div().ID("bp15-vs1-clean")
+										},
+									}).Style(vsBoxStyle(80, 20))
+								},
+								func(_ error, _ func()) Element { return Div().ID("bp15-eb1-fb") },
+							).OnError(func(err error) { eb1Err = err }),
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 44},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Div().Ref(r2).ID("bp15-ov2-legal-r2").Style(vsBoxStyle(40, 14))
+							},
+							func(_ error, _ func()) Element { return Div().ID("bp15-eb2-fb-must-not-run") },
+						).OnError(func(err error) { eb2Err = err })
+					},
+				}),
+			),
+			Width:                120,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcA.Close()
+
+		hcA.Run(func(any) { tripA.Set(true) })
+		if !errors.Is(eb1Err, errDuplicateRef) {
+			t.Fatalf("B-P1-5 Case A: expected EB1 to catch errDuplicateRef, got %v", eb1Err)
+		}
+		if eb2Err != nil {
+			t.Fatalf("B-P1-5 Case A: downstream legal Overlay2 EB2 must NOT be killed, got %v", eb2Err)
+		}
+		if _, err := hcA.Inspect("bp15-ov2-legal-r2"); err != nil {
+			t.Fatalf("B-P1-5 Case A: expected bp15-ov2-legal-r2 surviving: %v", err)
+		}
+		if hcA.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("B-P1-5 Case A VerifyIncremental failed: %v", hcA.win.pipeline.lastVerifyErr)
+		}
+
+		// Counterexample B: Main live owner M(gk1, r1) + Overlay1(EB1: VS1(reusing gk1/r1) + VS2(panic)).
+		// Rollback of EB1 MUST NOT erase Main live owner M from s.frameGKs/s.frameRefs!
+		gk1 := NewGlobalKey()
+		rMain := NewRef()
+		tripB := NewState(false)
+		var topOvErr error
+
+		hcB := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				Div().GlobalKey(gk1).Ref(rMain).ID("bp15-main-owner-M").Style(vsBoxStyle(40, 14)),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 24},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return ErrorBoundary(
+									func(*Cx) Element {
+										return Column(
+											VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 20,
+												BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+													if tripB.Get(vc) {
+														return Div().GlobalKey(gk1).Ref(rMain).ID("bp15-vs1-steal")
+													}
+													return Div().ID("bp15-vs1-init")
+												},
+											}).Style(vsBoxStyle(80, 20)),
+											VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 20,
+												BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+													if tripB.Get(vc) {
+														panic("bp15-vs2-panic")
+													}
+													return Div().ID("bp15-vs2-init")
+												},
+											}).Style(vsBoxStyle(80, 20)),
+										)
+									},
+									func(_ error, _ func()) Element {
+										// If Main owner M was preserved in s.frame*, reusing gk1/rMain MUST be rejected!
+										return Div().GlobalKey(gk1).Ref(rMain).ID("bp15-eb1-illegal-reuse")
+									},
+								)
+							},
+							func(_ error, _ func()) Element { return Div().ID("bp15-ov1-top-fb") },
+						).OnError(func(err error) { topOvErr = err })
+					},
+				}),
+			),
+			Width:                120,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcB.Close()
+
+		hcB.Run(func(any) { tripB.Set(true) })
+		if topOvErr == nil || (!errors.Is(topOvErr, errDuplicateGlobalKey) && !errors.Is(topOvErr, errDuplicateRef)) {
+			t.Fatalf("B-P1-5 Case B: Main owner M must survive EB1 rollback and reject reuse, got %v", topOvErr)
+		}
+		if _, err := hcB.Inspect("bp15-main-owner-M"); err != nil {
+			t.Fatalf("B-P1-5 Case B: Main owner M must remain live: %v", err)
+		}
+		if _, err := hcB.Inspect("bp15-ov1-top-fb"); err != nil {
+			t.Fatalf("B-P1-5 Case B: expected bp15-ov1-top-fb mounted: %v", err)
+		}
+		if hcB.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("B-P1-5 Case B VerifyIncremental failed: %v", hcB.win.pipeline.lastVerifyErr)
+		}
+
+		// Direct coverage of all 5 handle categories in publishSingleNodeToOverlayMaps:
+		// live winner is preserved (conflict=true), dead previous owner is cleanly replaced (conflict=false).
+		trP := newTreeStore(NewApp())
+		sP := &overlayScratch{}
+		sP.ensureMaps()
+		ovHost := trP.arena.alloc()
+		ovHost.kind = kindOverlay
+		nWinner := trP.arena.alloc()
+		nWinner.parentPtr = ovHost
+		nChallenger := trP.arena.alloc()
+		nChallenger.parentPtr = ovHost
+		nDeadPrev := trP.arena.alloc()
+		nDeadPrev.parentPtr = ovHost
+		markNodeDead(trP, nDeadPrev)
+		osP := NewOverflowState()
+		tsP := NewTextFieldState("p")
+		scP := NewScrollController()
+		refDead := NewRef()
+		sP.frameOverflowStates[osP] = nWinner.id
+		sP.seenTextStates[tsP] = nWinner.id
+		sP.frameScrollControllers[scP] = nWinner.id
+		sP.frameRefs[refDead] = nDeadPrev.id
+		nChallenger.ensureCold().overflow = &overflowCold{state: osP}
+		nChallenger.ensureCold().editable = &editableCold{state: tsP}
+		nChallenger.ensureCold().scroll = &scrollCold{controller: scP}
+		nChallenger.ensureCold().ref = refDead
+		if !publishSingleNodeToOverlayMaps(trP, sP, ovHost.id, nChallenger) {
+			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live Overflow/TextField/ScrollController winners")
+		}
+		if sP.frameOverflowStates[osP] != nWinner.id || sP.seenTextStates[tsP] != nWinner.id || sP.frameScrollControllers[scP] != nWinner.id {
+			t.Fatal("expected live winners preserved without overwrite across Overflow/TextField/ScrollController")
+		}
+		if sP.frameRefs[refDead] != nChallenger.id {
+			t.Fatal("expected dead previous Ref owner cleanly replaced by live challenger")
+		}
+	})
+
+	t.Run("B_P1_6_transient_rowCx_blocked_at_resolveAsyncOwner_resolveTimerOwner_and_Animated", func(t *testing.T) {
+		var escapedRowCx *Cx
+		var liveAnimSettledCalls int
+		liveAnim := &Animated[float32]{}
+		expAnim := &Animated[float32]{}
+		var liveBuildDone bool
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 20,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					escapedRowCx = vc.Cx()
+					// Live BuildItem AnimateTo + OnSettled MUST NOT arm a window owner-0 settle timer!
+					liveAnim.AnimateTo(vc.Cx(), 10, Timing{}.Duration(10*time.Millisecond)).OnSettled(func(*Cx) {
+						liveAnimSettledCalls++
+					})
+					liveBuildDone = true
+					return Div().ID("bp16-row")
+				},
+			}).Style(vsBoxStyle(80, 20)),
+			Width:                100,
+			Height:               40,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		if !liveBuildDone || escapedRowCx == nil || !escapedRowCx.isExpired() {
+			t.Fatalf("expected captured expired rowCx, got build=%v cx=%v", liveBuildDone, escapedRowCx != nil)
+		}
+		// Live BuildItem AnimateTo.OnSettled must NOT have bound window owner 0 settle timer!
+		if liveAnim.settle != settleNone || liveAnimSettledCalls != 0 {
+			t.Fatalf("B-P1-6: live BuildItem AnimateTo.OnSettled must not arm window owner-0 settle timer, got settle=%v calls=%d",
+				liveAnim.settle, liveAnimSettledCalls)
+		}
+
+		// Start a real window-scoped task ("win-task") on ownerNodeID=0; escapedRowCx.CancelTask("win-task")
+		// MUST NOT cancel it, and escapedRowCx.TaskRunning("win-task") MUST return false!
+		taskRelease := make(chan struct{})
+		defer close(taskRelease)
+		hc.win.Run(func(cx *Cx) {
+			cx.Task("win-task", func(tctx TaskContext) func(*Cx) {
+				select {
+				case <-taskRelease:
+				case <-tctx.Done():
+				}
+				return nil
+			})
+		})
+		if hc.win.async.tasks[taskKey{ownerNodeID: 0, key: "win-task"}] == nil {
+			t.Fatal("expected window-scoped win-task to be active")
+		}
+		if escapedRowCx.TaskRunning("win-task") {
+			t.Fatal("B-P1-6: escaped rowCx.TaskRunning must not observe window owner-0 task")
+		}
+		escapedRowCx.CancelTask("win-task")
+		if hc.win.async.tasks[taskKey{ownerNodeID: 0, key: "win-task"}] == nil {
+			t.Fatal("B-P1-6: escaped rowCx.CancelTask must NOT cancel window owner-0 task")
+		}
+
+		// Async service & clipboard entries on escapedRowCx must be no-ops and NEVER mint active window *Cx callbacks!
+		var leakedCb int
+		escapedRowCx.ReadClipboard(context.Background(), DataFormatText, func(*Cx, DataPackage, error) { leakedCb++ })
+		escapedRowCx.OpenURL(context.Background(), "https://example.com", func(*Cx, error) { leakedCb++ })
+		escapedRowCx.RequestPermission(context.Background(), PermissionNotifications, func(*Cx, PermissionStatus, error) { leakedCb++ })
+		if leakedCb != 0 {
+			t.Fatalf("B-P1-6: escaped rowCx async services must not run callback, got %d", leakedCb)
+		}
+
+		// Expired rowCx.AnimateTo.OnSettled must skip without mutating targetRaw or arming settle timer!
+		expAnim.AnimateTo(escapedRowCx, 42, Timing{}.Duration(10*time.Millisecond)).OnSettled(func(*Cx) { leakedCb++ })
+		if expAnim.targetRaw != 0 || expAnim.settle != settleNone || leakedCb != 0 {
+			t.Fatalf("B-P1-6: expired rowCx AnimateTo must be no-op, got target=%v settle=%v cb=%d",
+				expAnim.targetRaw, expAnim.settle, leakedCb)
+		}
+
+		// Cross-App expired rowCx calls MUST still enforce cross-App panic!
+		appB := NewApp()
+		appB.Batch(func() {
+			assertCrossAppPanic(t, "bp16-CancelTask", func() { escapedRowCx.CancelTask("win-task") })
+			assertCrossAppPanic(t, "bp16-ReadClipboard", func() {
+				escapedRowCx.ReadClipboard(context.Background(), DataFormatText, func(*Cx, DataPackage, error) {})
+			})
+			assertCrossAppPanic(t, "bp16-OpenURL", func() {
+				escapedRowCx.OpenURL(context.Background(), "https://example.com", func(*Cx, error) {})
+			})
+			assertCrossAppPanic(t, "bp16-RequestPermission", func() {
+				escapedRowCx.RequestPermission(context.Background(), PermissionNotifications, func(*Cx, PermissionStatus, error) {})
+			})
+			assertCrossAppPanic(t, "bp16-AnimateTo", func() {
+				expAnim.AnimateTo(escapedRowCx, 99, Timing{}.Duration(10*time.Millisecond))
+			})
+			assertCrossAppPanic(t, "bp16-resolveTimerOwner", func() {
+				_, _ = resolveTimerOwner(escapedRowCx, hc.win)
+			})
+		})
+		if _, ok := resolveTimerOwner(escapedRowCx, hc.win); ok {
+			t.Fatal("B-P1-6: resolveTimerOwner on expired rowCx must return false")
 		}
 	})
 }

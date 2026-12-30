@@ -1287,6 +1287,19 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	skipPaint bool,
 	scrollBatch *scrollCmdBatch,
 ) (err error) {
+	return p.verifyFrameAgainstOracleWithFrameState(rootEl, width, height, scale, now, scrollbarNow, refTree, tape, skipPaint, scrollBatch, nil)
+}
+
+func (p *framePipeline) verifyFrameAgainstOracleWithFrameState(
+	rootEl Element,
+	width, height, scale float32,
+	now, scrollbarNow time.Time,
+	refTree *treeStore,
+	tape *verifyBuildTape,
+	skipPaint bool,
+	scrollBatch *scrollCmdBatch,
+	mainTruncatedIDs map[NodeID]struct{},
+) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
 	}
@@ -1395,7 +1408,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 			err = mismatchf("%s", rem)
 			return
 		}
-		err = compareTreesAndScenesWithMode(p, refPipe, vrc, skipPaint)
+		err = compareTreesAndScenesWithTruncated(p, refPipe, vrc, skipPaint, mainTruncatedIDs, presentSt.truncatedVSIDs)
 	})
 	return err
 }
@@ -1511,6 +1524,15 @@ func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadCont
 }
 
 func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verifyReadContext, skipPaint bool) error {
+	return compareTreesAndScenesWithTruncated(mainPipe, refPipe, vrc, skipPaint, nil, nil)
+}
+
+func compareTreesAndScenesWithTruncated(
+	mainPipe, refPipe *framePipeline,
+	vrc *verifyReadContext,
+	skipPaint bool,
+	mainTruncIDs, refTruncIDs map[NodeID]struct{},
+) error {
 	mainTree, refTree := mainPipe.tree, refPipe.tree
 	if mainTree.ids.dirty {
 		return mismatchf("main tree idIndex is dirty after frame")
@@ -1519,10 +1541,19 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		return mismatchf("reference tree idIndex is dirty after frame")
 	}
 	var truncatedPaths map[string]struct{}
-	if len(mainPipe.lastTruncatedVSIDs) > 0 || len(refPipe.lastTruncatedVSIDs) > 0 {
-		truncatedPaths = make(map[string]struct{}, len(mainPipe.lastTruncatedVSIDs)+len(refPipe.lastTruncatedVSIDs))
-		collectTruncatedVSPaths(mainTree, mainPipe.lastTruncatedVSIDs, truncatedPaths)
-		collectTruncatedVSPaths(refTree, refPipe.lastTruncatedVSIDs, truncatedPaths)
+	if len(mainTruncIDs) > 0 || len(refTruncIDs) > 0 {
+		refPaths := make(map[string]struct{}, len(refTruncIDs))
+		collectTruncatedVSPaths(refTree, refTruncIDs, refPaths)
+		if len(mainTruncIDs) > 0 {
+			mainPaths := make(map[string]struct{}, len(mainTruncIDs))
+			collectTruncatedVSPaths(mainTree, mainTruncIDs, mainPaths)
+			for path := range mainPaths {
+				if _, ok := refPaths[path]; !ok {
+					return mismatchf("main-only truncated VirtualScroll at %q (ref not truncated)", path)
+				}
+			}
+		}
+		truncatedPaths = refPaths
 	}
 	mv := collectOracleTreeViewWithBarrier(mainTree, truncatedPaths)
 	rv := collectOracleTreeViewWithBarrier(refTree, truncatedPaths)
@@ -1910,12 +1941,9 @@ func compareNodePairWithMode(
 ) error {
 	mn, rn := me.node, re.node
 	if me.truncatedVS || re.truncatedVS {
-		if mn.kind != rn.kind {
-			return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
-		}
-		return nil
+		return compareTruncatedVSHost(path, mainTree, refTree, me, re, lastMainIDByRef, skipPaint)
 	}
-	if err := compareNodeHotWithBarrier(path, mn, rn, me.childIndex, re.childIndex, skipPaint, me.ancestorOfTrunc || re.ancestorOfTrunc); err != nil {
+	if err := compareNodeHotWithBarrier(path, mn, rn, me.childIndex, re.childIndex, skipPaint, me.ancestorOfTrunc || re.ancestorOfTrunc, false); err != nil {
 		return err
 	}
 	if err := compareNodeIdentityAndScopes(path, mn, rn, mainTree, refTree, lastMainIDByRef); err != nil {
@@ -2357,8 +2385,8 @@ func compareNodeOverlayWithBarrier(
 		rDirty &^= ovDirtyPaint | ovDirtySemantics | ovDirtySubPaint
 	}
 	if ancestorOfTrunc {
-		mDirty &^= ovDirtyPostLayout | ovDirtyPaint | ovDirtySummary | ovDirtySemantics
-		rDirty &^= ovDirtyPostLayout | ovDirtyPaint | ovDirtySummary | ovDirtySemantics
+		mDirty &^= ovDirtyPostLayout | ovDirtySubPaint
+		rDirty &^= ovDirtyPostLayout | ovDirtySubPaint
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
@@ -2967,7 +2995,7 @@ func compareNodeVirtualScroll(path string, mn, rn *RenderNode, mainToRef map[Nod
 	return compareVirtualMountedRows(path, mn, rn, mv.mountedRows, rv.mountedRows, mainToRef)
 }
 
-func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) error {
+func compareVirtualScrollSpecOnly(path string, mv, rv *virtualScrollCold) error {
 	if mv.itemCount != rv.itemCount ||
 		!float32Equal(mv.itemExtent, rv.itemExtent) ||
 		(mv.itemExtentAt == nil) != (rv.itemExtentAt == nil) ||
@@ -2979,6 +3007,13 @@ func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) err
 		mv.rawAxisInvalid != rv.rawAxisInvalid {
 		return mismatchf("%s virtualCold spec mismatch", path)
 	}
+	return nil
+}
+
+func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) error {
+	if err := compareVirtualScrollSpecOnly(path, mv, rv); err != nil {
+		return err
+	}
 	if mv.extentsValid != rv.extentsValid ||
 		mv.syncedMode != rv.syncedMode ||
 		mv.syncedItemCount != rv.syncedItemCount ||
@@ -2988,6 +3023,36 @@ func compareVirtualScrollSpecAndSync(path string, mv, rv *virtualScrollCold) err
 			rv.extentsValid, rv.syncedMode, rv.syncedItemCount, rv.syncedDataVersion)
 	}
 	return nil
+}
+
+func compareTruncatedVSHost(
+	path string,
+	mainTree, refTree *treeStore,
+	me, re oracleNodeEntry,
+	lastMainIDByRef map[*Ref]NodeID,
+	skipPaint bool,
+) error {
+	mn, rn := me.node, re.node
+	if err := compareNodeHotWithBarrier(path, mn, rn, me.childIndex, re.childIndex, skipPaint, false, true); err != nil {
+		return err
+	}
+	if err := compareNodeIdentityAndScopes(path, mn, rn, mainTree, refTree, lastMainIDByRef); err != nil {
+		return err
+	}
+	if err := compareNodeStyles(path, mn, rn, me.effTheme, re.effTheme); err != nil {
+		return err
+	}
+	if nodeScrollController(mn) != nodeScrollController(rn) {
+		return mismatchf("%s truncated VS ScrollController handle mismatch", path)
+	}
+	mv, rv := mn.virtualCold(), rn.virtualCold()
+	if (mv == nil) != (rv == nil) {
+		return mismatchf("%s virtualCold presence main=%v ref=%v", path, mv != nil, rv != nil)
+	}
+	if mv == nil {
+		return nil
+	}
+	return compareVirtualScrollSpecOnly(path, mv, rv)
 }
 
 func compareVirtualScrollStateAndPlacement(path string, mv, rv *virtualScrollCold) error {
@@ -3576,17 +3641,21 @@ func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
 }
 
 func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool) error {
-	return compareNodeHotWithBarrier(path, mn, rn, mci, rci, skipPaint, false)
+	return compareNodeHotWithBarrier(path, mn, rn, mci, rci, skipPaint, false, false)
 }
 
-func compareNodeHotWithBarrier(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool, ancestorOfTrunc bool) error {
+func compareNodeHotWithBarrier(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool, ancestorOfTrunc bool, isTruncHost bool) error {
 	if mn.kind != rn.kind {
 		return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
 	}
 	if mn.flags&flagDead != 0 || rn.flags&flagDead != 0 {
 		return mismatchf("%s dead flag set on live tree node: main=0x%x ref=0x%x", path, mn.flags, rn.flags)
 	}
-	if (mn.flags &^ (flagMounted | flagDead)) != (rn.flags &^ (flagMounted | flagDead)) {
+	flagIgnore := flagMounted | flagDead
+	if isTruncHost {
+		flagIgnore |= flagScrollable
+	}
+	if (mn.flags &^ flagIgnore) != (rn.flags &^ flagIgnore) {
 		return mismatchf("%s flags main=0x%x ref=0x%x", path, mn.flags, rn.flags)
 	}
 	mask := framePhaseDirtyMask
@@ -3594,7 +3663,10 @@ func compareNodeHotWithBarrier(path string, mn, rn *RenderNode, mci, rci int, sk
 		mask &^= dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics | subDirtyCanvasCheck
 	}
 	if ancestorOfTrunc {
-		mask &^= dirtyPostLayout | subDirtyPostLayout | subDirtyOverlay | dirtySummary | subDirtySummary | dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics
+		mask &^= subDirtyPostLayout | subDirtyOverlay | subDirtySummary | subDirtyPaint | subDirtySemantics
+	}
+	if isTruncHost {
+		mask &^= dirtyPostLayout | subDirtyPostLayout | dirtySummary | subDirtySummary | dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics
 	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)
@@ -3610,6 +3682,13 @@ func compareNodeHotWithBarrier(path string, mn, rn *RenderNode, mci, rci int, sk
 	}
 	if !float32Equal(mn.opacity, rn.opacity) {
 		return mismatchf("%s opacity main=%v ref=%v", path, mn.opacity, rn.opacity)
+	}
+	if isTruncHost {
+		if mn.bounds != rn.bounds || mn.prevBounds != rn.prevBounds {
+			return mismatchf("%s geometry mismatch: main=(bounds=%+v prev=%+v) ref=(bounds=%+v prev=%+v)",
+				path, mn.bounds, mn.prevBounds, rn.bounds, rn.prevBounds)
+		}
+		return nil
 	}
 	if mn.bounds != rn.bounds || mn.clipRect != rn.clipRect || mn.inkBounds != rn.inkBounds ||
 		mn.hitExtent != rn.hitExtent || mn.contentSize != rn.contentSize || mn.prevBounds != rn.prevBounds {

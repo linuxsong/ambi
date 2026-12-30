@@ -869,25 +869,97 @@ func (p *framePipeline) prunePinnedRowsForUnmounted(actuallyUnmounted []*RenderN
 	t.pinnedRowIDs = kept
 }
 
-func liveTreeHasOtherGlobalKeyOwner(n *RenderNode, gk GlobalKey, exclude map[NodeID]struct{}) bool {
+func nonDeferredShellHasOtherGK(n *RenderNode, gk GlobalKey, exclude map[NodeID]struct{}) bool {
 	if n == nil || n.flags&flagDead != 0 {
 		return false
 	}
 	if _, excluded := exclude[n.id]; !excluded && n.globalKey() == gk {
 		return true
 	}
-	if n.isOverlayHost() {
-		ov := n.overlayCold()
-		if ov == nil || ov.state != overlayActive {
-			return false
-		}
+	if n.isDeferredReconcileHost() {
+		return false
 	}
 	for _, ch := range n.children {
-		if liveTreeHasOtherGlobalKeyOwner(ch, gk, exclude) {
+		if nonDeferredShellHasOtherGK(ch, gk, exclude) {
 			return true
 		}
 	}
 	return false
+}
+
+// domainVSPrefixHasOtherGK checks whether a GlobalKey is owned by any live node
+// (excluding unmountedSet) inside VirtualScroll containers strictly preceding
+// stopVS in single-container DFS order within the same domain.
+func domainVSPrefixHasOtherGK(n, stopVS *RenderNode, gk GlobalKey, exclude map[NodeID]struct{}) (found bool, stopped bool) {
+	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
+		return false, false
+	}
+	if stopVS != nil && n == stopVS {
+		return false, true
+	}
+	if n.kind == kindVirtualScroll {
+		for _, ch := range n.children {
+			if nonDeferredShellHasOtherGK(ch, gk, exclude) {
+				return true, true
+			}
+		}
+		for _, ch := range n.children {
+			if f, s := domainVSPrefixHasOtherGK(ch, stopVS, gk, exclude); s {
+				return f, true
+			}
+		}
+		return false, false
+	}
+	for _, ch := range n.children {
+		if f, s := domainVSPrefixHasOtherGK(ch, stopVS, gk, exclude); s {
+			return f, true
+		}
+	}
+	return false, false
+}
+
+// prefixHasOtherGlobalKeyOwner restricts other-owner lookup to the Cold
+// materialization prefix preceding vsNode so teardown tombstones never peek at
+// later sibling VirtualScroll containers or unprocessed overlays.
+func prefixHasOtherGlobalKeyOwner(t *treeStore, s *overlayScratch, vsNode *RenderNode, gk GlobalKey, exclude map[NodeID]struct{}) bool {
+	if t == nil {
+		return false
+	}
+	if s != nil {
+		ownerID, ok := s.frameGKs[gk]
+		if !ok || !ownerID.Valid() {
+			return false
+		}
+		if _, excluded := exclude[ownerID]; excluded {
+			return false
+		}
+		owner := t.arena.resolve(ownerID)
+		if owner == nil || owner.flags&flagDead != 0 {
+			return false
+		}
+		curOv := enclosingOverlay(vsNode)
+		if curOv == nil || enclosingOverlayID(owner) != curOv.id {
+			return true
+		}
+		children := overlayContentChildren(curOv)
+		for _, ch := range children {
+			if nonDeferredShellHasOtherGK(ch, gk, exclude) {
+				return true
+			}
+		}
+		for _, ch := range children {
+			if f, stop := domainVSPrefixHasOtherGK(ch, vsNode, gk, exclude); stop {
+				return f
+			}
+		}
+		return false
+	}
+	root := t.rootNode()
+	if nonDeferredShellHasOtherGK(root, gk, exclude) {
+		return true
+	}
+	found, _ := domainVSPrefixHasOtherGK(root, vsNode, gk, exclude)
+	return found
 }
 
 func (p *framePipeline) consumeActuallyUnmountedForTeardown(
@@ -895,6 +967,7 @@ func (p *framePipeline) consumeActuallyUnmountedForTeardown(
 	s *overlayScratch,
 	vsNode *RenderNode,
 	actuallyUnmounted []*RenderNode,
+	tombstoneNodes []*RenderNode,
 	localSt *phase1State,
 	uncatchable bool,
 ) *purgedFaultMeta {
@@ -907,15 +980,14 @@ func (p *framePipeline) consumeActuallyUnmountedForTeardown(
 	var extraPurged *purgedFaultMeta
 	if !uncatchable {
 		extraPurged = collectPurgedFaultMetaFromNodes(actuallyUnmounted, vsNode, localSt)
-		root := p.tree.rootNode()
-		for _, u := range actuallyUnmounted {
-			if gk := u.globalKey(); gk.Valid() && !liveTreeHasOtherGlobalKeyOwner(root, gk, unmountedSet) {
+		for _, u := range tombstoneNodes {
+			if gk := u.globalKey(); gk.Valid() && !prefixHasOtherGlobalKeyOwner(p.tree, s, vsNode, gk, unmountedSet) {
 				p.recordOverlayTombstone(gk, s, st)
 			}
 		}
 		if localSt != nil {
 			for _, gk := range localSt.emittedTombstones {
-				if !liveTreeHasOtherGlobalKeyOwner(root, gk, unmountedSet) {
+				if !prefixHasOtherGlobalKeyOwner(p.tree, s, vsNode, gk, unmountedSet) {
 					p.recordOverlayTombstone(gk, s, st)
 				}
 			}
@@ -1039,8 +1111,8 @@ func (p *framePipeline) finalizeContainerEscapeRecovery(
 
 // teardownUncommittedStep1 rolls back an uncommitted Step 1 container failure:
 // truncates vc.freeRowSubs by plan.poolPopped, deduplicates oldSub/newSub recycling,
-// computes the unique actuallyUnmounted set, consumes tombstones/overlay/pinned/unmount,
-// resets container state, and hands escape recovery to seedAllLiveTree cascade.
+// computes the unique actuallyUnmounted set (plus claimedThisFrame for tombstones),
+// resets container state, and hands escape recovery to seedMainDomainLive cascade.
 func (p *framePipeline) teardownUncommittedStep1(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -1088,7 +1160,8 @@ func (p *framePipeline) teardownUncommittedStep1(
 		pending = localSt.pendingUnmount
 	}
 	actuallyUnmounted := collectActuallyUnmountedOwned(vsNode, oldRoots, builtRoots, claimed, detached, pending)
-	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, localSt, uncatchable)
+	claimedThisFrame := collectActuallyUnmountedOwned(vsNode, builtRoots, claimed)
+	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, claimedThisFrame, localSt, uncatchable)
 	p.resetFailedVirtualScrollContainer(st, vsNode, vc, plan.sc, &plan.proj)
 	p.finalizeContainerEscapeRecovery(st, s, pass, vsNode, extraPurged, caught, uncatchable)
 }
@@ -1096,7 +1169,7 @@ func (p *framePipeline) teardownUncommittedStep1(
 // teardownCommittedContainer tears down a Step 2 committed container failure:
 // recycles ONLY active subscribers from committed vc.mountedRows (never reading
 // plan.poolPopped/oldSub/newSub), computes the unique actuallyUnmounted set,
-// resets container state, and hands escape recovery to seedAllLiveTree cascade.
+// resets container state, and hands escape recovery to seedMainDomainLive cascade.
 func (p *framePipeline) teardownCommittedContainer(
 	st *presentRestartState,
 	s *overlayScratch,
@@ -1120,7 +1193,7 @@ func (p *framePipeline) teardownCommittedContainer(
 		mountedRoots = collectMountedRowRoots(t, vc.mountedRows)
 	}
 	actuallyUnmounted := collectActuallyUnmountedOwned(vsNode, mountedRoots, vsNode.children)
-	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, nil, uncatchable)
+	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, actuallyUnmounted, nil, uncatchable)
 	p.resetFailedVirtualScrollContainer(st, vsNode, vc, sc, nil)
 	p.finalizeContainerEscapeRecovery(st, s, pass, vsNode, extraPurged, caught, uncatchable)
 }

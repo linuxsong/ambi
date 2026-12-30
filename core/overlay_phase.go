@@ -1062,7 +1062,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 		if len(p.tree.pinnedRowIDs) > 0 && (needStyle || didLayout || ctx.vpChanged || p.pendingBindingsSync) {
 			p.syncPinnedRowBindingsForDomain(st, nil, ovNode.id, ctx.scale)
 		}
-		_, _ = p.processScrollCommandsForDomain(st, nil, ovNode.id, nil, nil, nil, nil)
+		_ = p.processScrollCommandsForDomain(st, nil, ovNode.id, nil)
 		if ov.ovDirty&ovDirtyPostLayout != 0 {
 			clearShortCircuitedOverlayVirtualScrollDirty(ovNode)
 		}
@@ -1736,6 +1736,9 @@ func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, excl
 		visited[n.id] = struct{}{}
 		if gk := n.globalKey(); gk.Valid() {
 			p.recordOverlayTombstone(gk, s, tx)
+		}
+		if n.isDeferredReconcileHost() && !n.isOverlayHost() {
+			return
 		}
 		for _, ch := range n.children {
 			if ch != nil && ch.parentPtr == n {
@@ -2913,21 +2916,6 @@ func (p *framePipeline) recoverBoundaryCascadeTx(start *RenderNode, err error, b
 }
 
 func (p *framePipeline) recoverBoundaryCascadeTxWithMode(start *RenderNode, err error, baseTheme *Theme, baseDir LayoutDirection, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState, extraPurged *purgedFaultMeta) {
-	p.recoverBoundaryCascadeTxWithHook(start, err, baseTheme, baseDir, seedMode, s, tx, extraPurged, nil, nil)
-}
-
-func (p *framePipeline) recoverBoundaryCascadeTxWithHook(
-	start *RenderNode,
-	err error,
-	baseTheme *Theme,
-	baseDir LayoutDirection,
-	seedMode boundarySeedMode,
-	s *overlayScratch,
-	tx *presentRestartState,
-	extraPurged *purgedFaultMeta,
-	prefixStopVS *RenderNode,
-	onBeforeRecover func(bn *RenderNode),
-) {
 	curNode := start
 	curErr := err
 	for {
@@ -2939,10 +2927,7 @@ func (p *framePipeline) recoverBoundaryCascadeTxWithHook(
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if onBeforeRecover != nil {
-			onBeforeRecover(bn)
-		}
-		if fbErr := p.recoverBoundaryTxWithPrefix(bn, routedErr, baseTheme, baseDir, seedMode, s, tx, extraPurged, prefixStopVS, false); fbErr != nil {
+		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, s, tx, extraPurged); fbErr != nil {
 			extraPurged = nil
 			curNode = bn.parentPtr
 			curErr = fbErr

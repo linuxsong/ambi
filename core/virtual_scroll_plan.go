@@ -145,7 +145,6 @@ func computeProjectedScrollBounds(
 	sc *scrollCold,
 	placed virtualScrollPlacedSnapshot,
 	geom virtualAxisGeom,
-	skipStickToBottom bool,
 ) (contentSize Size, minPt, maxPt, projOffset Point) {
 	contentMain := clampFiniteFloat32(max(float64(geom.vpMain), geom.totalMain))
 	if geom.isHoriz {
@@ -160,7 +159,7 @@ func computeProjectedScrollBounds(
 		maxPt = Point{Y: geom.maxMain32}
 	}
 	projOffset = sc.offset
-	if !skipStickToBottom && sc.stickToBottom && sc.canScrollY {
+	if sc.stickToBottom && sc.canScrollY {
 		wasAtBottom := !sc.hasPrevMax || projOffset.Y >= sc.prevMaxY-1
 		if wasAtBottom && (!sc.hasPrevMax || maxPt.Y > sc.prevMaxY) {
 			projOffset.Y = maxPt.Y
@@ -184,9 +183,6 @@ func (p *framePipeline) tryShortCircuitFromExistingState(n *RenderNode, scale fl
 	if vc == nil || sc == nil || !vc.hasPlacedWindow || vc.specDirty || vc.pendingInhMask != 0 {
 		return false
 	}
-	if _, cmdApplied := p.postLayoutScratch.cmdAppliedNodes[n.id]; cmdApplied {
-		return false
-	}
 	val := validateVirtualScrollConfig(vc)
 	curPlaced := computeVirtualScrollPlacedSnapshot(n, sc, scale)
 	nextSig := configValidationDiagSig(val)
@@ -207,7 +203,7 @@ func (p *framePipeline) tryShortCircuitFromExistingState(n *RenderNode, scale fl
 		return false
 	}
 	geom := computeVirtualAxisGeom(vc, sc, curPlaced, extentsPtr)
-	contentSize, minPt, maxPt, projOffset := computeProjectedScrollBounds(sc, curPlaced, geom, false)
+	contentSize, minPt, maxPt, projOffset := computeProjectedScrollBounds(sc, curPlaced, geom)
 	if !scrollStateMatchesValues(n, sc, curPlaced.viewport, contentSize, minPt, maxPt, projOffset, true, maxPt.Y) {
 		return false
 	}
@@ -300,7 +296,6 @@ func (p *framePipeline) allMountedRowsCleanForShortCircuit(vc *virtualScrollCold
 func (p *framePipeline) projectVirtualScrollMetrics(
 	n *RenderNode,
 	scale float32,
-	skipStickToBottom bool,
 	out *virtualProjectedMetrics,
 ) {
 	vc := n.virtualCold()
@@ -342,7 +337,7 @@ func (p *framePipeline) projectVirtualScrollMetrics(
 	out.originMain = geom.originMain
 	out.maxLogical = geom.maxLogical
 
-	out.contentSize, out.min, out.max, out.projOffset = computeProjectedScrollBounds(sc, out.placed, geom, skipStickToBottom)
+	out.contentSize, out.min, out.max, out.projOffset = computeProjectedScrollBounds(sc, out.placed, geom)
 	out.hasPrevMax = true
 	out.prevMaxY = out.max.Y
 }
@@ -366,18 +361,19 @@ func configValidationDiagSig(val virtualConfigValidation) virtualDiagSig {
 }
 
 func (p *framePipeline) planVirtualScrollContainer(
+	st *presentRestartState,
+	s *overlayScratch,
+	domainOverlayID NodeID,
 	n *RenderNode,
 	scale float32,
 	plan *virtualContainerPlan,
-	forceStep1 bool,
 ) {
 	sc := &p.postLayoutScratch
-	_, cmdApplied := sc.cmdAppliedNodes[n.id]
 	plan.node = n
 	plan.vc = n.virtualCold()
 	plan.sc = n.scrollCold()
 	plan.pinnedFocusIdx = -1
-	p.projectVirtualScrollMetrics(n, scale, cmdApplied, &plan.proj)
+	p.projectVirtualScrollMetrics(n, scale, &plan.proj)
 	if plan.vc == nil || plan.sc == nil || plan.proj.placed.hostHidden || plan.proj.val.blockingErr != nil {
 		plan.emptyOrInvalid = true
 		plan.shortCircuit = canShortCircuitEmptyVirtualScroll(n, plan.vc, plan.sc, &plan.proj)
@@ -385,6 +381,11 @@ func (p *framePipeline) planVirtualScrollContainer(
 			plan.leavingRows = append([]virtualRowEntry(nil), plan.vc.mountedRows...)
 		}
 		return
+	}
+
+	pulled := false
+	if p.hasPullableScrollCmd(st, s, n) {
+		pulled = p.processScrollCommandsForDomain(st, s, domainOverlayID, &plan.proj)
 	}
 
 	vc := plan.vc
@@ -419,7 +420,7 @@ func (p *framePipeline) planVirtualScrollContainer(
 		return
 	}
 
-	if !forceStep1 && p.tryShortCircuitMountedWindow(n, vc, plan.sc, proj, &winRes, pinFocusIdx) {
+	if !pulled && p.tryShortCircuitMountedWindow(n, vc, plan.sc, proj, &winRes, pinFocusIdx) {
 		plan.shortCircuit = true
 		return
 	}

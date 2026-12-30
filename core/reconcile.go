@@ -27,7 +27,6 @@ type phase1State struct {
 	seenOverflowStates    map[*OverflowState]NodeID
 	seenTextStates        map[*TextFieldState]NodeID
 	seenScrollControllers map[*ScrollController]NodeID
-	emittedTombstones     []GlobalKey
 	purgedRefHosts        map[*Ref]NodeID
 	purgedNodeHosts       map[NodeID]NodeID
 	detachedRoots         []*RenderNode
@@ -107,7 +106,6 @@ func (st *phase1State) recordGlobalKeyTombstone(gk GlobalKey) {
 		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
 	}
 	st.seenGlobalKeys[gk] = NodeID(0)
-	st.emittedTombstones = append(st.emittedTombstones, gk)
 }
 
 func (st *phase1State) removeSeenGlobalKeyIfMatch(gk GlobalKey, id NodeID) {

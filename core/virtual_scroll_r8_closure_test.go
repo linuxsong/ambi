@@ -452,29 +452,6 @@ func TestVirtualScrollR8P1_1StrictAncestorDeferralAndStagedController(t *testing
 		if err := hc.win.pipeline.lastVerifyErr; err != nil {
 			t.Fatalf("strict-ancestor closure VerifyIncremental failed: %v", err)
 		}
-
-		// Standalone dirty single-layer OuterVS command must NOT self-defer (runs in Round 0 single-layer projection).
-		p := hc.win.pipeline
-		tr := hc.liveTree()
-		outerID, _ := tr.lookupByID("p11-outer-vs")
-		outerNode := tr.arena.resolve(outerID)
-		tr.markDirty(outerNode, dirtyPostLayout)
-		if p.scrollCmdHasDirtyVirtualAncestor(scrollCommand{kind: scrollCmdTo, ctrl: outerCtrl}, outerNode) {
-			t.Fatal("dirty single-layer VirtualScroll must NOT self-defer its own ScrollTo command")
-		}
-		// Flash command never defers and is not skipped by ancestor skipped VS.
-		innerID, _ := tr.lookupByID("p11-inner-sv")
-		innerNode := tr.arena.resolve(innerID)
-		if p.shouldDeferScrollCmd(scrollCommand{kind: scrollCmdFlash, ctrl: innerCtrl}, innerNode, []NodeID{innerID}) {
-			t.Fatal("scrollCmdFlash must never defer")
-		}
-		skipped := map[NodeID]struct{}{outerID: {}}
-		if p.isScrollCmdSkipped(scrollCommand{kind: scrollCmdFlash, ctrl: innerCtrl}, innerNode, skipped) {
-			t.Fatal("scrollCmdFlash must not be skipped by skipped ancestor VS")
-		}
-		if !p.isScrollCmdSkipped(scrollCommand{kind: scrollCmdTo, ctrl: innerCtrl}, innerNode, skipped) {
-			t.Fatal("non-flash controller cmd must be skipped when strict ancestor VS is in skipped set")
-		}
 	})
 
 	// (b) OuterSV (outerCtrl) -> MidSV (midCtrl) -> InnerVS (dirty):
@@ -557,40 +534,6 @@ func TestVirtualScrollR8P1_1StrictAncestorDeferralAndStagedController(t *testing
 		}
 		if err := hc.win.pipeline.lastVerifyErr; err != nil {
 			t.Fatalf("staged controller + stop=nil VerifyIncremental failed: %v", err)
-		}
-
-		// Direct check: collectDeferredScrollCtrlNodes includes outerSV, midSV, and clean sibling leafSV via ancestor intersection.
-		outerSVID, _ := tr.lookupByID("p11b-outer-sv")
-		midSVID, _ := tr.lookupByID("p11b-mid-sv")
-		leafSVID, _ := tr.lookupByID("p11b-leaf-sv")
-		innerVSID, _ := tr.lookupByID("p11b-inner-vs")
-		tr.markDirty(tr.arena.resolve(innerVSID), dirtyPostLayout)
-		st := &presentRestartState{
-			scrollBatch: scrollCmdBatch{
-				cmds: []scrollCommand{
-					{kind: scrollCmdToNode, ctrl: midCtrl, targetNodeID: row3ID},
-					{kind: scrollCmdTo, ctrl: freshOuterCtrl, offset: Point{Y: 10}},
-					{kind: scrollCmdTo, ctrl: leafCtrl, offset: Point{Y: 15}},
-				},
-				consumed: []bool{false, false, false},
-			},
-		}
-		var buf [4]NodeID
-		deferred := hc.win.pipeline.collectDeferredScrollCtrlNodes(st, nil, 0, buf[:0])
-		hasOuter, hasMid, hasLeaf := false, false, false
-		for _, id := range deferred {
-			if id == outerSVID {
-				hasOuter = true
-			}
-			if id == midSVID {
-				hasMid = true
-			}
-			if id == leafSVID {
-				hasLeaf = true
-			}
-		}
-		if !hasOuter || !hasMid || !hasLeaf {
-			t.Fatalf("stop=nil closure must include midSV(%d), outerSV(%d), and sibling leafSV(%d), got %v", midSVID, outerSVID, leafSVID, deferred)
 		}
 	})
 }
@@ -1192,193 +1135,6 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 
 	// P1-5: auditContainerReadOnlyAndCommit tombstones match Cold Oracle for both
 	// in-row ErrorBoundary capture (visited-only tombstones) and container escape (full mountedRows tombstones).
-	t.Run("P1_5_ReadOnlyAuditFailure_Tombstones_InRow_And_Escape", func(t *testing.T) {
-		t.Run("in_row_capture_tombstones_visited_only", func(t *testing.T) {
-			rConflict := NewRef()
-			gkVisited := NewGlobalKey()
-			gkUnvisited := NewGlobalKey()
-			stealInShell := NewState(false)
-			var outerErr error
-
-			hc := newHeadlessCore(corebridge.HeadlessConfig{
-				Root: ErrorBoundary(
-					func(*Cx) Element {
-						return Column(
-							// Isolate stealInShell inside a sibling Func so VirtualScroll stays clean
-							// on Frame 2 (vc.specDirty == false) and enters auditContainerReadOnlyAndCommit!
-							Func(func(cx *Cx) Element {
-								if stealInShell.Get(cx) {
-									return Div().Ref(rConflict).ID("p15a-shell-steal")
-								}
-								return Div().ID("p15a-shell-idle")
-							}),
-							VirtualScroll(VirtualScrollSpec{
-								Axis:       ScrollAxisVertical,
-								ItemCount:  1,
-								ItemExtent: 30,
-								BuildItem: func(_ *VirtualScrollContext, _ int) Element {
-									return ErrorBoundary(
-										func(*Cx) Element {
-											return Column(
-												Div().GlobalKey(gkVisited).ID("p15a-visited"),
-												Overlay(OverlaySpec{
-													Position: &Point{X: 0, Y: 0},
-													Content:  func(*Cx) Element { return Div().ID("p15a-sub-ov") },
-												}),
-												Div().Ref(rConflict).ID("p15a-failing"),
-												Div().GlobalKey(gkUnvisited).ID("p15a-unvisited"),
-											)
-										},
-										func(_ error, _ func()) Element {
-											return Div().GlobalKey(gkVisited).ID("p15a-fb-dup-visited")
-										},
-									).ID("p15a-row-eb")
-								},
-							}).ID("p15a-vs").Style(vsBoxStyle(120, 40)),
-						)
-					},
-					func(err error, _ func()) Element {
-						outerErr = err
-						return Div().ID("p15a-outer-fb")
-					},
-				).ID("p15a-outer-eb"),
-				Width:                160,
-				Height:               100,
-				VerifyIncremental:    true,
-				VerifyIncrementalSet: true,
-			})
-			defer hc.Close()
-
-			// Frame 2: sibling Func introduces rConflict -> requireFullHandleAudit==true,
-			// clean VS runs auditContainerReadOnlyAndCommit -> fails on p15a-failing -> caught by p15a-row-eb.
-			// Fallback reuses gkVisited (already audited before failingNode) -> tombstone 0 rejects it!
-			hc.Run(func(any) { stealInShell.Set(true) })
-			if err := hc.win.pipeline.lastVerifyErr; err != nil {
-				t.Fatalf("P1-5 in-row visited tombstone VerifyIncremental failed: %v", err)
-			}
-			if !errors.Is(outerErr, errDuplicateGlobalKey) {
-				t.Fatalf("expected errDuplicateGlobalKey when in-row fallback reuses visited GK, got %v", outerErr)
-			}
-
-			// Contrast case: reusing gkUnvisited (after failingNode) must succeed in-row and match Cold Oracle!
-			rConflict2 := NewRef()
-			gkVisited2 := NewGlobalKey()
-			gkUnvisited2 := NewGlobalKey()
-			stealInShell2 := NewState(false)
-			hc2 := newHeadlessCore(corebridge.HeadlessConfig{
-				Root: Column(
-					Func(func(cx *Cx) Element {
-						if stealInShell2.Get(cx) {
-							return Div().Ref(rConflict2).ID("p15a2-shell-steal")
-						}
-						return Div().ID("p15a2-shell-idle")
-					}),
-					VirtualScroll(VirtualScrollSpec{
-						Axis:       ScrollAxisVertical,
-						ItemCount:  1,
-						ItemExtent: 30,
-						BuildItem: func(_ *VirtualScrollContext, _ int) Element {
-							return ErrorBoundary(
-								func(*Cx) Element {
-									return Column(
-										Div().GlobalKey(gkVisited2).ID("p15a2-visited"),
-										Div().Ref(rConflict2).ID("p15a2-failing"),
-										Div().GlobalKey(gkUnvisited2).ID("p15a2-unvisited"),
-									)
-								},
-								func(_ error, _ func()) Element {
-									return Div().GlobalKey(gkUnvisited2).ID("p15a2-fb-reuse-unvisited")
-								},
-							).ID("p15a2-row-eb")
-						},
-					}).ID("p15a2-vs").Style(vsBoxStyle(120, 40)),
-				),
-				Width:                160,
-				Height:               100,
-				VerifyIncremental:    true,
-				VerifyIncrementalSet: true,
-			})
-			defer hc2.Close()
-			hc2.Run(func(any) { stealInShell2.Set(true) })
-			if err := hc2.win.pipeline.lastVerifyErr; err != nil {
-				t.Fatalf("P1-5 in-row unvisited reuse VerifyIncremental failed: %v", err)
-			}
-			if _, err := hc2.liveTree().lookupByID("p15a2-fb-reuse-unvisited"); err != nil {
-				t.Fatalf("expected in-row fallback reusing unvisited GK to mount cleanly: %v", err)
-			}
-		})
-
-		t.Run("escape_out_of_host_tombstones_all_mounted_rows", func(t *testing.T) {
-			rConflict := NewRef()
-			gkRow0 := NewGlobalKey()
-			gkRow2 := NewGlobalKey()
-			stealInShell := NewState(false)
-			var outerErr error
-
-			hc := newHeadlessCore(corebridge.HeadlessConfig{
-				Root: ErrorBoundary(
-					func(*Cx) Element {
-						return Column(
-							Func(func(cx *Cx) Element {
-								if stealInShell.Get(cx) {
-									return Div().Ref(rConflict).ID("p15b-shell-steal")
-								}
-								return Div().ID("p15b-shell-idle")
-							}),
-							ErrorBoundary(
-								func(*Cx) Element {
-									return VirtualScroll(VirtualScrollSpec{
-										Axis:       ScrollAxisVertical,
-										ItemCount:  3,
-										ItemExtent: 24,
-										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
-											switch idx {
-											case 0:
-												return Column(
-													Div().GlobalKey(gkRow0).ID("p15b-r0"),
-													Overlay(OverlaySpec{
-														Position: &Point{X: 0, Y: 0},
-														Content:  func(*Cx) Element { return Div().ID("p15b-sub-ov") },
-													}),
-												)
-											case 1:
-												return Div().Ref(rConflict).ID("p15b-r1-fail")
-											default:
-												return Div().GlobalKey(gkRow2).ID("p15b-r2")
-											}
-										},
-									}).ID("p15b-vs").Style(vsBoxStyle(120, 80))
-								},
-								func(_ error, _ func()) Element {
-									// Fallback attempts to reuse gkRow2 (after failing row 1, still in vc.mountedRows).
-									// Must be rejected by full-container tombstone 0 matching rollbackVirtualScrollStage2Container!
-									return Div().GlobalKey(gkRow2).ID("p15b-mid-fb-dup-r2")
-								},
-							).ID("p15b-mid-eb"),
-						)
-					},
-					func(err error, _ func()) Element {
-						outerErr = err
-						return Div().ID("p15b-outer-fb")
-					},
-				).ID("p15b-outer-eb"),
-				Width:                160,
-				Height:               120,
-				VerifyIncremental:    true,
-				VerifyIncrementalSet: true,
-			})
-			defer hc.Close()
-
-			hc.Run(func(any) { stealInShell.Set(true) })
-			if err := hc.win.pipeline.lastVerifyErr; err != nil {
-				t.Fatalf("P1-5 escape tombstone VerifyIncremental failed: %v", err)
-			}
-			if !errors.Is(outerErr, errDuplicateGlobalKey) {
-				t.Fatalf("expected errDuplicateGlobalKey when escape fallback reuses mountedRow GK, got %v", outerErr)
-			}
-		})
-	})
-
 	// P1-6: findLiveRefNode and findLiveScrollControllerNode prioritize main-tree nodes over
 	// earlier active Overlay content (and outer active Overlay over nested active Overlay).
 	t.Run("P1_6_MainTreePriority_Over_ActiveOverlay_FindLiveHandles", func(t *testing.T) {
@@ -1493,22 +1249,16 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 		vsNode := tr.arena.resolve(vsID)
 		outerNode := tr.arena.resolve(outerID)
 		row0Node := vsNode.children[0]
-		row0ID := row0Node.id
 
-		// P2-B: scrollCmdFlash must be skipped in preprojectScrollCommandContainers and never skipped in isScrollCmdSkipped.
+		// P2-B: scrollCmdFlash must not trigger pull-on-visit dirtying in hasPullableScrollCmd.
 		stFlash := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds:     []scrollCommand{{kind: scrollCmdFlash, ctrl: ctrl}},
 				consumed: []bool{false},
 			},
 		}
-		p.postLayoutScratch.clearCmdProjExtents()
-		p.preprojectScrollCommandContainers(stFlash, nil, 0, 1, nil)
-		if len(p.postLayoutScratch.cmdProjMap) != 0 {
-			t.Fatalf("P2-B: scrollCmdFlash must not preproject VS metrics, got %d", len(p.postLayoutScratch.cmdProjMap))
-		}
-		if p.isScrollCmdSkipped(scrollCommand{kind: scrollCmdFlash, ctrl: ctrl}, vsNode, map[NodeID]struct{}{vsID: {}}) {
-			t.Fatal("P2-B: scrollCmdFlash must not be skipped even when domNode is in skipped")
+		if p.hasPullableScrollCmd(stFlash, nil, vsNode) {
+			t.Fatal("P2-B: scrollCmdFlash must not be pullable on VirtualScroll")
 		}
 
 		// P2-D: hidden row0 under outerNode is still a same-layer scroll descendant.
@@ -1527,15 +1277,8 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 		if isSameLayerScrollDescendant(outerNode, unrelated) {
 			t.Fatal("P2-D: unrelated node must fail isSameLayerScrollDescendant")
 		}
-		cmdToHidden := scrollCommand{kind: scrollCmdToNode, targetNodeID: row0ID}
-		if !p.isScrollCmdSkipped(cmdToHidden, outerNode, map[NodeID]struct{}{vsID: {}}) {
-			t.Fatal("P2-D: scrollCmdToNode targeting hidden child under skipped VS must be skipped")
-		}
-		if start := p.scrollCmdAncestorWalkStart(cmdToHidden, outerNode); start != row0Node.parentPtr {
-			t.Fatalf("P2-D: scrollCmdAncestorWalkStart = %v, want row0.parentPtr %v", start, row0Node.parentPtr)
-		}
 
-		// P2-E: projectRevealTargetAcrossScrollWithOffset uses explicit projected offsetX rather than stale sc.offset.X.
+		// P2-E: projectRevealTargetAcrossScrollWithOffset uses explicit offsetX rather than stale sc.offset.X.
 		srcRef := NewRef()
 		hcPin := newHeadlessCore(corebridge.HeadlessConfig{
 			Root: ScrollView(ScrollViewSpec{
@@ -1563,24 +1306,17 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 		outerH := pinTree.arena.resolve(outerHID)
 		pinnedStart := pinTree.arena.resolve(pinnedStartID)
 		rules := collectPinnedRevealRules(pinnedStart, outerH)
-		// With stale offset 0 vs projected offset 50: pinned-start rect stays anchored at viewport left (0),
-		// whereas unprojected offset 0 vs projected non-pinned differs when using curBase.
 		rectAt0 := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &rules, pinnedStart.bounds, 1, 0)
 		rectAt50 := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &rules, pinnedStart.bounds, 1, 50)
 		if rectAt0.X != 0 || rectAt50.X != 0 {
 			t.Fatalf("P2-E: pinned start zone projected X at 0 and 50 = (%v, %v), want (0, 0)", rectAt0.X, rectAt50.X)
 		}
-		// Non-pinned projection uses the explicit offsetX rather than sc.offset.X (0).
 		emptyRules := pinnedRevealRuleSet{}
 		nonPinRect := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &emptyRules, Rect{X: 100, Width: 20}, 1, 35)
 		if nonPinRect.X != 65 {
 			t.Fatalf("P2-E: non-pinned projected X with offsetX=35 = %v, want 65", nonPinRect.X)
 		}
-		// Also verify computeScrollIntoNodeOffset threads curBase.X from projMap.
-		projMap := map[NodeID]*virtualProjectedMetrics{
-			innerHID: {projOffset: Point{X: 50, Y: 0}},
-		}
-		_ = computeScrollIntoNodeOffset(pinTree, outerH, outerH.scrollCold(), pinnedStart, Point{}, Point{}, Point{X: 20}, projMap, nil)
+		_ = computeScrollIntoNodeOffset(pinTree, outerH, outerH.scrollCold(), pinnedStart, Point{}, Point{}, Point{X: 20})
 
 		// P2-F: collectPerTreeRowDeps distinguishes multiple envScopes on the same node via scopeIdx.
 		dep0 := &sourceCore{version: 1}

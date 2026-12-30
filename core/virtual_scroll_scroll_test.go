@@ -537,8 +537,7 @@ func TestVirtualScrollCommandsReadyFIFOAndSettlement(t *testing.T) {
 				okOuter, okInner, outerCtrl.Offset().Y, innerCtrl.Offset().Y)
 		}
 
-		// DE3: 5-step chained ScrollToIndex + unmounted Ref chain exceeds maxTightBoxRoundsPerFrame (4)
-		// and reports errPostLayoutRoundsExceeded while clearing post-layout dirty flags.
+		// D4724 #4: 5-level nested ScrollToIndex pulls on visit in a SINGLE DFS pass with ZERO errors!
 		ctrls := make([]*ScrollController, 5)
 		refs := make([]*Ref, 5)
 		for i := range 5 {
@@ -563,21 +562,72 @@ func TestVirtualScrollCommandsReadyFIFOAndSettlement(t *testing.T) {
 				},
 			}).Style(vsBoxStyle(180, 40))
 		}
-		hcDE3 := newHeadlessCore(corebridge.HeadlessConfig{
+		hcPull5 := newHeadlessCore(corebridge.HeadlessConfig{
 			Root:                 buildNested(0),
 			Width:                200,
 			Height:               60,
 			Scale:                1,
 			VerifyIncrementalSet: true,
-			VerifyIncremental:    false,
+			VerifyIncremental:    true,
+		})
+		defer hcPull5.Close()
+		hcPull5.Run(func(any) {
+			cx := hcPull5.win.pipeline.tree.baseCx()
+			for i := range 5 {
+				ctrls[i].ScrollToIndex(cx, 15, ScrollOptions{})
+			}
+		})
+		hcPull5.Settle()
+		if hcPull5.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("D4724 5-level ScrollToIndex VerifyIncremental failed: %v", hcPull5.win.pipeline.lastVerifyErr)
+		}
+		if len(hcPull5.Errors()) != 0 {
+			t.Fatalf("D4724 5-level ScrollToIndex must complete in 1 pass with 0 errors, got %v", hcPull5.Errors())
+		}
+		if ctrls[4].Offset().Y != 600 {
+			t.Fatalf("D4724 5-level ScrollToIndex leaf offset.Y = %v, want 600", ctrls[4].Offset().Y)
+		}
+
+		// DE3 (D4724 #4): 5-level chained geometry commands (ScrollIntoView) exceed
+		// maxTightBoxRoundsPerFrame (4) and report errPostLayoutRoundsExceeded.
+		geoRefs := make([]*Ref, 5)
+		for i := range 5 {
+			geoRefs[i] = NewRef()
+		}
+		var buildGeoChain func(level int) Element
+		buildGeoChain = func(level int) Element {
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  5,
+				ItemExtent: 40,
+				Overscan:   1,
+				BuildItem: func(_ *VirtualScrollContext, index int) Element {
+					// With Height=40 and Overscan=1 at offset=0: row 0 (visible) + row 1 (offscreen
+					// in overscan, holds geoRefs[level]) mount initially; scrolling row 1 into view
+					// shifts offset to 40 and mounts row 2 (next level VirtualScroll)!
+					if index == 1 {
+						return Div().Ref(geoRefs[level]).Style(vsBoxStyle(180, 40))
+					}
+					if index == 2 && level+1 < 5 {
+						return buildGeoChain(level + 1)
+					}
+					return Div().Style(vsBoxStyle(180, 40))
+				},
+			}).Style(vsBoxStyle(180, 40))
+		}
+		hcDE3 := newHeadlessCore(corebridge.HeadlessConfig{
+			Root:                 buildGeoChain(0),
+			Width:                200,
+			Height:               60,
+			Scale:                1,
+			VerifyIncrementalSet: true,
+			VerifyIncremental:    true,
 		})
 		defer hcDE3.Close()
 		hcDE3.Run(func(any) {
 			cx := hcDE3.win.pipeline.tree.baseCx()
-			// Round 0 unlocks ctrls[1], Round 1 unlocks ctrls[2], Round 2 unlocks ctrls[3],
-			// Round 3 unlocks ctrls[4], leaving ctrls[4] unconsumed after 4 rounds -> errPostLayoutRoundsExceeded!
 			for i := range 5 {
-				ctrls[i].ScrollToIndex(cx, 15, ScrollOptions{})
+				geoRefs[i].ScrollIntoView(cx, ScrollOptions{})
 			}
 		})
 		hcDE3.Settle()
@@ -588,7 +638,10 @@ func TestVirtualScrollCommandsReadyFIFOAndSettlement(t *testing.T) {
 			}
 		}
 		if !foundDE3 {
-			t.Fatalf("expected errPostLayoutRoundsExceeded after 5-level chain, got errors=%v", hcDE3.Errors())
+			t.Fatalf("expected errPostLayoutRoundsExceeded after 5-level ScrollIntoView chain, got errors=%v", hcDE3.Errors())
+		}
+		if hcDE3.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("5-level ScrollIntoView VerifyIncremental failed: %v", hcDE3.win.pipeline.lastVerifyErr)
 		}
 	})
 }

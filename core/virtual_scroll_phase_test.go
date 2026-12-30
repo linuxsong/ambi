@@ -258,20 +258,73 @@ func TestVirtualScrollPhase3bHandleIsolationAuditAndRollback(t *testing.T) {
 	if hc.liveTree().globalKeys[sgkVS] != row0ID {
 		t.Fatalf("expected clean VS globalKey under hostID=%d", vsClean.id)
 	}
-	// Full frame with VerifyIncremental=true: Shell emits gkShared then panics in Phase 1 ->
-	// Shell catches shell-phase1-boom, Phase 1 tombstone blocks VS in Phase 3b (matching Oracle).
+	// Full frame with VerifyIncremental=true (D4724 #1): Phase 1 shell rollback tombstone
+	// stops at the deferred VirtualScroll boundary; clean VS keeps its live row intact.
 	hc.Run(func(any) { emitInShell.Set(true) })
+	if hc.win.pipeline.lastVerifyErr != nil {
+		t.Fatalf("VerifyIncremental failed after shell rollback: %v", hc.win.pipeline.lastVerifyErr)
+	}
 	if shellCaught == nil || !strings.Contains(shellCaught.Error(), "shell-phase1-boom") {
 		t.Fatalf("expected shell ErrorBoundary to catch shell-phase1-boom, got %v", shellCaught)
 	}
-	if !errors.Is(vsRollbackCaught, errDuplicateGlobalKey) {
-		t.Fatalf("expected Phase 1 rollback tombstone errDuplicateGlobalKey on VS, got vsErr=%v", vsRollbackCaught)
+	if vsRollbackCaught != nil {
+		t.Fatalf("D4724 #1: Phase 1 tombstone must stop at VirtualScroll boundary, got vsErr=%v", vsRollbackCaught)
 	}
 	if _, err := hc.Inspect("shell-fb"); err != nil {
 		t.Fatalf("expected shell-fb fallback rendered: %v", err)
 	}
-	if _, err := hc.Inspect("vs-fb"); err != nil {
-		t.Fatalf("expected vs-fb fallback rendered: %v", err)
+	if _, err := hc.Inspect("vs-gk"); err != nil {
+		t.Fatalf("expected clean VS row vs-gk to survive shell rollback: %v", err)
+	}
+
+	// Contrast (D4724 #2): a LIVE non-failing Shell holding the same GlobalKey as VS
+	// MUST still be arbitrated at the layer boundary, rejecting the duplicate VS row.
+	gkLiveDup := NewGlobalKey()
+	stealLive := NewState(false)
+	var liveDupVSErr error
+	hcLiveDup := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Div(
+			Func(func(cx *Cx) Element {
+				if stealLive.Get(cx) {
+					return Div().GlobalKey(gkLiveDup).ID("live-shell-winner")
+				}
+				return Div().ID("live-shell-idle")
+			}),
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().GlobalKey(gkLiveDup).ID("live-vs-dup")
+							}
+							return Div().ID("live-vs-other")
+						},
+					}).Style(vsBoxStyle(200, 60))
+				},
+				func(_ error, _ func()) Element { return Text("live-vs-fb").ID("live-vs-fb") },
+			).OnError(func(err error) { liveDupVSErr = err }),
+		).Style(vsBoxStyle(200, 100)),
+		Width:                200,
+		Height:               100,
+		VerifyIncrementalSet: true,
+		VerifyIncremental:    true,
+	})
+	defer hcLiveDup.Close()
+	hcLiveDup.Run(func(any) { stealLive.Set(true) })
+	if hcLiveDup.win.pipeline.lastVerifyErr != nil {
+		t.Fatalf("live shell vs VS dup VerifyIncremental failed: %v", hcLiveDup.win.pipeline.lastVerifyErr)
+	}
+	if !errors.Is(liveDupVSErr, errDuplicateGlobalKey) {
+		t.Fatalf("expected live shell winner to reject duplicate VS row, got %v", liveDupVSErr)
+	}
+	if _, err := hcLiveDup.Inspect("live-shell-winner"); err != nil {
+		t.Fatalf("expected live-shell-winner mounted: %v", err)
+	}
+	if _, err := hcLiveDup.Inspect("live-vs-fb"); err != nil {
+		t.Fatalf("expected live-vs-fb mounted: %v", err)
 	}
 
 	// 1b. Shell emits the same Ref as clean VS live row then panics in Phase 1 ->

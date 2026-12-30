@@ -2155,20 +2155,20 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		vc.itemCount = 4
 		vc.itemExtent = 20
 
-		if _, ok := recomputeVirtualScrollToIndexPos(n, sc, nil, Point{}, 0); ok {
+		if _, _, ok := computeVirtualScrollToIndexPhysicalOffset(vc, sc, nil, Point{}, 0); ok {
 			t.Fatal("expected ok=false when proj == nil")
 		}
 		proj := &virtualProjectedMetrics{
 			vpMain:     60,
 			maxLogical: 80,
 		}
-		if _, ok := recomputeVirtualScrollToIndexPos(n, sc, proj, Point{}, -1); ok {
+		if _, _, ok := computeVirtualScrollToIndexPhysicalOffset(vc, sc, proj, Point{}, -1); ok {
 			t.Fatal("expected ok=false for out-of-range index")
 		}
 		// Both canScrollX and canScrollY false -> physicalScrollOffset returns false.
 		sc.canScrollX = false
 		sc.canScrollY = false
-		if _, ok := recomputeVirtualScrollToIndexPos(n, sc, proj, Point{}, 2); ok {
+		if _, _, ok := computeVirtualScrollToIndexPhysicalOffset(vc, sc, proj, Point{}, 2); ok {
 			t.Fatal("expected ok=false when neither scroll axis is enabled")
 		}
 	})
@@ -2474,7 +2474,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		st := &presentRestartState{}
 		st.markBuiltOverlay(ovHost.id)
 		localSt := &phase1State{detachedRoots: []*RenderNode{ovHost}}
-		p.finalizeVirtualStep1LocalState(st, nil, nil, localSt)
+		p.finalizeVirtualStep1LocalState(st, nil, localSt)
 		if st.hasBuiltOverlay(ovHost.id) {
 			t.Fatalf("expected finalizeVirtualStep1LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}

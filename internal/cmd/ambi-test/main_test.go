@@ -5194,6 +5194,9 @@ esac
 		if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
 			st.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
 		}
+		if strings.Contains(string(runCmdData), "set AMBI_ACCESSKIT=1\r\n") || strings.Contains(string(runCmdData), "set AMBI_WIN32_UIA=1\r\n") {
+			st.Fatalf("default amd64 run.cmd unexpectedly forced backend env:\n%s", runCmdData)
+		}
 
 		// Verify missing result.log with exit-code.txt fails explicitly.
 		vmNoResultEnv := append([]string{"MOCK_VM_NO_RESULT_LOG=1"}, vmEnv...)
@@ -5362,6 +5365,89 @@ esac
 		}, vmEnv...)
 		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
 			st.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
+		}
+
+		// Verify AMBI_VM_ACCESSKIT rejects invalid values, supports explicit
+		// no-DLL native UIA mode (AMBI_VM_ACCESSKIT=0), and explicit fallback
+		// mode (AMBI_VM_ACCESSKIT=1).
+		vmBadAKEnv := append([]string{"AMBI_VM_ACCESSKIT=2"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadAKEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ACCESSKIT must be 0 or 1") {
+			st.Fatalf("vm-test invalid AMBI_VM_ACCESSKIT rc=%d, want 1\n%s", rc, out)
+		}
+		noAKJobDir := filepath.Join(st.TempDir(), "no-ak-job")
+		noAKRunCmdOut := filepath.Join(st.TempDir(), "run-no-ak.cmd")
+		vmNoAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			"MOCK_JOB_DIR_OUT=" + noAKJobDir,
+			"MOCK_RUN_CMD_OUT=" + noAKRunCmdOut,
+			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: expected unit test log\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 rc=%d, want 0\n%s", rc, out)
+		}
+		noAKRunCmd, err := os.ReadFile(noAKRunCmdOut)
+		if err != nil {
+			st.Fatalf("read no-ak run.cmd: %v", err)
+		}
+		noAKText := string(noAKRunCmd)
+		for _, want := range []string{
+			"echo AMBI_VM_ACCESSKIT=0\r\n",
+			"set AMBI_VM_ACCESSKIT=0\r\n",
+			"set AMBI_ACCESSKIT=\r\n",
+			"set AMBI_ACCESSKIT_LIB=\r\n",
+			"set AMBI_WIN32_UIA=1\r\n",
+			"unexpected accesskit.dll in guest bin",
+			"unexpected accesskit.dll in guest workspace",
+			"echo ACCESSKIT_ABSENT=1\r\n",
+		} {
+			if !strings.Contains(noAKText, want) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=0 run.cmd missing %q:\n%s", want, noAKText)
+			}
+		}
+		if strings.Contains(noAKText, "missing accesskit.dll") {
+			st.Fatalf("AMBI_VM_ACCESSKIT=0 run.cmd unexpectedly checks missing accesskit.dll:\n%s", noAKText)
+		}
+		for _, forbidden := range []string{
+			filepath.Join(noAKJobDir, "bin", "accesskit.dll"),
+			filepath.Join(noAKJobDir, "bin", "accesskit.dll.VERSION"),
+			filepath.Join(noAKJobDir, "src", "third_party", "accesskit"),
+		} {
+			if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=0 job staged unexpected AccessKit artifact %s: %v", forbidden, err)
+			}
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmNoAKEnv); rc != 1 || !strings.Contains(out, "does not support e2e") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e rc=%d, want 1\n%s", rc, out)
+		}
+		akRunCmdOut := filepath.Join(st.TempDir(), "run-ak.cmd")
+		vmAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_RUN_CMD_OUT=" + akRunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 rc=%d, want 0\n%s", rc, out)
+		}
+		akRunCmd, err := os.ReadFile(akRunCmdOut)
+		if err != nil {
+			st.Fatalf("read ak run.cmd: %v", err)
+		}
+		akText := string(akRunCmd)
+		for _, want := range []string{
+			"echo AMBI_VM_ACCESSKIT=1\r\n",
+			"set AMBI_VM_ACCESSKIT=1\r\n",
+			"set AMBI_ACCESSKIT=1\r\n",
+			"missing accesskit.dll",
+		} {
+			if !strings.Contains(akText, want) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=1 run.cmd missing %q:\n%s", want, akText)
+			}
+		}
+		vmAKDegradeEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: missing dll\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKDegradeEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without AccessKit") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 degrade rc=%d, want 1\n%s", rc, out)
 		}
 
 		vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)

@@ -1051,3 +1051,234 @@ func TestBundleRealNoticesCompleteness(t *testing.T) {
 		}
 	}
 }
+
+func TestAccessKitBundlePolicyDecoupledFromOptional(t *testing.T) {
+	t.Run("default_policies_per_target", func(t *testing.T) {
+		cases := []struct {
+			target string
+			want   accessKitBundlePolicy
+		}{
+			{"darwin/arm64", accessKitOmitAndDisableByDefault},
+			{"darwin-arm64", accessKitOmitAndDisableByDefault},
+			{"linux/amd64", accessKitBundleByDefault},
+			{"linux/arm64", accessKitBundleByDefault},
+			{"windows/amd64", accessKitBundleByDefault},
+			{"windows-amd64", accessKitBundleByDefault},
+			{"windows/arm64", accessKitUnsupported},
+			{"plan9/amd64", accessKitUnsupported},
+		}
+		for _, tc := range cases {
+			if got := defaultAccessKitBundlePolicy(tc.target); got != tc.want {
+				t.Errorf("defaultAccessKitBundlePolicy(%q) = %v, want %v", tc.target, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("unsupported_policy_behavior", func(t *testing.T) {
+		orig := accessKitBundlePolicyForTarget
+		accessKitBundlePolicyForTarget = func(string) accessKitBundlePolicy { return accessKitUnsupported }
+		t.Cleanup(func() { accessKitBundlePolicyForTarget = orig })
+
+		s := windowsBuildFixture(t)
+		s.AccessKit = ""
+		if err := applyAccessKitPolicy(&s); err != nil {
+			t.Fatalf("unsupported default policy error: %v", err)
+		}
+		if !s.WithoutAccessKit || s.AccessKit != "" {
+			t.Fatalf("unsupported default got (WithoutAccessKit=%v, AccessKit=%q), want (true, \"\")", s.WithoutAccessKit, s.AccessKit)
+		}
+
+		sExplicit := windowsBuildFixture(t)
+		if err := applyAccessKitPolicy(&sExplicit); err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Fatalf("unsupported explicit -accesskit got %v, want not supported error", err)
+		}
+
+		sConflict := windowsBuildFixture(t)
+		sConflict.WithoutAccessKit = true
+		if err := applyAccessKitPolicy(&sConflict); err == nil || !strings.Contains(err.Error(), "conflicts with -accesskit") {
+			t.Fatalf("conflict got %v, want conflict error", err)
+		}
+	})
+
+	t.Run("omit_allow_fallback_windows_end_to_end", func(t *testing.T) {
+		orig := accessKitBundlePolicyForTarget
+		accessKitBundlePolicyForTarget = func(target string) accessKitBundlePolicy {
+			if target == "windows/amd64" {
+				return accessKitOmitAllowFallbackByDefault
+			}
+			return orig(target)
+		}
+		t.Cleanup(func() { accessKitBundlePolicyForTarget = orig })
+
+		s := windowsBuildFixture(t)
+		akPkgDir := filepath.Join("internal", "platform", "accesskit")
+		if err := os.MkdirAll(akPkgDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sentinelMagic := []byte("AMBI_AK_SENTINEL")
+		if err := os.WriteFile(filepath.Join(akPkgDir, "disabled.go"), []byte(
+			"package accesskit\n"+
+				"var disabledByBundle string\n"+
+				"var Sentinel = struct {\n"+
+				"\tMagic [16]byte\n"+
+				"\tVal   *string\n"+
+				"}{\n"+
+				"\tMagic: [16]byte{'A','M','B','I','_','A','K','_','S','E','N','T','I','N','E','L'},\n"+
+				"\tVal:   &disabledByBundle,\n"+
+				"}\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile("main.go", []byte(
+			"package main\nimport (\n\t\"os\"\n\t\"github.com/linuxsong/ambi/internal/platform/accesskit\"\n)\nfunc main() {\n\tos.Stdout.Write(accesskit.Sentinel.Magic[:])\n\tos.Stdout.WriteString(*accesskit.Sentinel.Val)\n}\n",
+		), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Place both a third_party DLL and ambient AMBI_ACCESSKIT_LIB (including a mismatched suffix)
+		// to prove default omit-allow-fallback ignores both without failing or bundling them.
+		tpDir := filepath.Join("third_party", "accesskit", "windows-amd64")
+		if err := os.MkdirAll(tpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tpDir, "accesskit.dll"), []byte("third-party ambient"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		readZip := func(archive string) map[string][]byte {
+			t.Helper()
+			z, err := zip.OpenReader(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer z.Close()
+			files := make(map[string][]byte)
+			for _, f := range z.File {
+				rc, err := f.Open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				files[f.Name], err = io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			return files
+		}
+
+		for _, tc := range []struct {
+			name string
+			env  string
+		}{
+			{"ignores_third_party", ""},
+			{"ignores_valid_env_dll", s.AccessKit},
+			{"ignores_mismatched_env_so", filepath.Join(t.TempDir(), "wrong.so")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("AMBI_ACCESSKIT_LIB", tc.env)
+				defSpec := s
+				defSpec.AccessKit = ""
+				defSpec.accessKitDir = ""
+				if err := defSpec.complete(); err != nil {
+					t.Fatalf("complete() failed: %v", err)
+				}
+				if defSpec.WithoutAccessKit || defSpec.AccessKit != "" {
+					t.Fatalf("complete() = (WithoutAccessKit=%v, AccessKit=%q), want (false, \"\")",
+						defSpec.WithoutAccessKit, defSpec.AccessKit)
+				}
+				out, err := buildBundle(defSpec, ".", "-s -w", t.TempDir())
+				if err != nil {
+					t.Fatalf("buildBundle() failed: %v", err)
+				}
+				files := readZip(out[0])
+				for _, forbidden := range []string{"demo/accesskit.dll", "demo/accesskit.dll.VERSION"} {
+					if _, ok := files[forbidden]; ok {
+						t.Errorf("zip unexpectedly contains %s", forbidden)
+					}
+				}
+				if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("AccessKit — LICENSE-MIT")) {
+					t.Errorf("notices unexpectedly include AccessKit license")
+				}
+				if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "" {
+					t.Fatalf("PE disabledByBundle = (%q, %v), want (\"\", nil)", got, err)
+				}
+			})
+		}
+
+		// Explicit -accesskit bundles the DLL, VERSION, notices, and keeps disabledByBundle empty.
+		t.Run("explicit_accesskit_bundles", func(t *testing.T) {
+			t.Setenv("AMBI_ACCESSKIT_LIB", "")
+			expSpec := s
+			if err := expSpec.complete(); err != nil {
+				t.Fatalf("complete() failed: %v", err)
+			}
+			if expSpec.WithoutAccessKit || expSpec.AccessKit == "" {
+				t.Fatalf("explicit -accesskit got (WithoutAccessKit=%v, AccessKit=%q)",
+					expSpec.WithoutAccessKit, expSpec.AccessKit)
+			}
+			out, err := buildBundle(expSpec, ".", "-s -w", t.TempDir())
+			if err != nil {
+				t.Fatalf("buildBundle() failed: %v", err)
+			}
+			files := readZip(out[0])
+			for _, required := range []string{"demo/accesskit.dll", "demo/accesskit.dll.VERSION"} {
+				if _, ok := files[required]; !ok {
+					t.Errorf("zip missing %s", required)
+				}
+			}
+			if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("AccessKit — LICENSE-MIT")) {
+				t.Errorf("notices missing AccessKit license")
+			}
+			if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "" {
+				t.Fatalf("explicit PE disabledByBundle = (%q, %v), want (\"\", nil)", got, err)
+			}
+		})
+
+		// Explicit -without-accesskit omits the DLL and injects disabledByBundle=1.
+		t.Run("explicit_without_accesskit_disables", func(t *testing.T) {
+			t.Setenv("AMBI_ACCESSKIT_LIB", s.AccessKit)
+			offSpec := s
+			offSpec.AccessKit = ""
+			offSpec.accessKitDir = ""
+			offSpec.WithoutAccessKit = true
+			if err := offSpec.complete(); err != nil {
+				t.Fatalf("complete() failed: %v", err)
+			}
+			out, err := buildBundle(offSpec, ".", "-s -w", t.TempDir())
+			if err != nil {
+				t.Fatalf("buildBundle() failed: %v", err)
+			}
+			files := readZip(out[0])
+			for _, forbidden := range []string{"demo/accesskit.dll", "demo/accesskit.dll.VERSION"} {
+				if _, ok := files[forbidden]; ok {
+					t.Errorf("zip unexpectedly contains %s", forbidden)
+				}
+			}
+			if got, err := readPESentinelString(files["demo/demo.exe"], sentinelMagic); err != nil || got != "1" {
+				t.Fatalf("explicit -without-accesskit PE disabledByBundle = (%q, %v), want (\"1\", nil)", got, err)
+			}
+		})
+
+		// Explicit -accesskit with missing path returns an error instead of silently omitting.
+		t.Run("explicit_accesskit_missing_errors", func(t *testing.T) {
+			missSpec := s
+			missSpec.AccessKit = filepath.Join(t.TempDir(), "missing.dll")
+			if err := missSpec.complete(); err == nil || !strings.Contains(err.Error(), "AccessKit library not found") {
+				t.Fatalf("missing explicit -accesskit got %v, want not found error", err)
+			}
+		})
+	})
+
+	t.Run("omit_and_disable_missing_explicit_errors", func(t *testing.T) {
+		orig := accessKitBundlePolicyForTarget
+		accessKitBundlePolicyForTarget = func(string) accessKitBundlePolicy { return accessKitOmitAndDisableByDefault }
+		t.Cleanup(func() { accessKitBundlePolicyForTarget = orig })
+
+		s := windowsBuildFixture(t)
+		s.Target = "darwin/arm64"
+		s.AccessKit = filepath.Join(t.TempDir(), "missing.dylib")
+		if err := applyAccessKitPolicy(&s); err == nil || !strings.Contains(err.Error(), "AccessKit library not found") {
+			t.Fatalf("missing explicit macOS -accesskit got %v, want not found error", err)
+		}
+	})
+}

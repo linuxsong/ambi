@@ -404,7 +404,7 @@ func runStage4AABHost(t *testing.T, backend string) {
 		t.Setenv("AMBI_ACCESSKIT", "")
 	case "accesskit":
 		t.Setenv("AMBI_WIN32_UIA", "0")
-		t.Setenv("AMBI_ACCESSKIT", "")
+		t.Setenv("AMBI_ACCESSKIT", "1")
 	default:
 		t.Fatalf("unknown AB backend %q", backend)
 	}
@@ -518,7 +518,7 @@ func collectStage4ABackendSnapshot(t *testing.T, backend string) uiaABSnapshot {
 	if backend == "native" {
 		env = append(env, "AMBI_WIN32_UIA=1", "AMBI_ACCESSKIT=")
 	} else {
-		env = append(env, "AMBI_WIN32_UIA=0", "AMBI_ACCESSKIT=")
+		env = append(env, "AMBI_WIN32_UIA=0", "AMBI_ACCESSKIT=1")
 	}
 	cmd.Env = env
 	stdin, err := cmd.StdinPipe()

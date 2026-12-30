@@ -338,28 +338,8 @@ func (s *spec) complete() error {
 			}
 		}
 	}
-	if s.WithoutAccessKit && s.AccessKit != "" {
-		return errors.New("-without-accesskit conflicts with -accesskit")
-	}
-	if supportsAccessKitByDefault(s.Target) {
-		if !s.WithoutAccessKit {
-			var err error
-			s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
-			if err != nil {
-				return err
-			}
-		}
-	} else if s.AccessKit != "" {
-		if _, ok := nativedeps.Lookup(nativedeps.ComponentAccessKit, s.Target); !ok {
-			return fmt.Errorf("-accesskit is not supported on target %s", s.Target)
-		}
-		var err error
-		s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
-		if err != nil {
-			return err
-		}
-	} else {
-		s.WithoutAccessKit = true
+	if err := applyAccessKitPolicy(s); err != nil {
+		return err
 	}
 	if s.WGPU == "" {
 		s.WGPU = findWGPU(s.Target, libName)

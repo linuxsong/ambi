@@ -53,21 +53,39 @@ type accessKitWindow struct {
 	activated    bool
 }
 
-var accessKitUnavailableOnce sync.Once
+var (
+	accessKitUnavailableOnce  sync.Once
+	accessKitDisabledByBundle = accesskit.DisabledByBundle
+	loadAccessKitLibrary      = accesskit.Load
+)
 
 func accessibilityDisabled() bool {
 	return os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0"
 }
 
+func logAccessKitUnavailable(err error) {
+	accessKitUnavailableOnce.Do(func() {
+		log.Printf("win32: AccessKit unavailable: %v", err)
+	})
+}
+
 func loadWindowAccessKit() *accesskit.Library {
-	if accessibilityDisabled() || accesskit.DisabledByBundle() {
+	return loadWindowAccessKitForRequest(os.Getenv("AMBI_ACCESSKIT") == "1")
+}
+
+func loadWindowAccessKitForRequest(explicitAccessKit bool) *accesskit.Library {
+	if accessibilityDisabled() {
 		return nil
 	}
-	lib, err := accesskit.Load()
+	if accessKitDisabledByBundle() {
+		if explicitAccessKit {
+			logAccessKitUnavailable(accesskit.ErrDisabled)
+		}
+		return nil
+	}
+	lib, err := loadAccessKitLibrary()
 	if err != nil {
-		accessKitUnavailableOnce.Do(func() {
-			log.Printf("win32: AccessKit unavailable: %v", err)
-		})
+		logAccessKitUnavailable(err)
 		return nil
 	}
 	return lib
@@ -77,27 +95,29 @@ func (w *window) initAccessibility() {
 	if w.closed || w.hwnd == 0 {
 		return
 	}
-	if accessibilityDisabled() {
+	accessKit := os.Getenv("AMBI_ACCESSKIT")
+	switch selectWin32A11yBackend(os.Getenv("AMBI_A11Y"), accessKit, os.Getenv("AMBI_WIN32_UIA")) {
+	case win32A11yDisabled:
 		return
-	}
-	if os.Getenv("AMBI_WIN32_UIA") == "1" {
+	case win32A11yNativeUIA:
 		w.ax = &accessKitWindow{adapter: newUIABridge(w)}
 		return
+	case win32A11yAccessKit:
+		lib := loadWindowAccessKitForRequest(accessKit == "1")
+		if lib == nil {
+			return
+		}
+		w.ax = &accessKitWindow{}
+		w.ax.adapter = lib.NewWindowsAdapter(
+			w.hwnd,
+			w.axFocused(),
+			float64(w.scale()),
+			accesskit.WindowsAdapterOptions{RefuseNonClientSupport: w.overlay()},
+			w.h,
+			w.p.Post,
+			w.activateAccessibility,
+		)
 	}
-	lib := loadWindowAccessKit()
-	if lib == nil {
-		return
-	}
-	w.ax = &accessKitWindow{}
-	w.ax.adapter = lib.NewWindowsAdapter(
-		w.hwnd,
-		w.axFocused(),
-		float64(w.scale()),
-		accesskit.WindowsAdapterOptions{RefuseNonClientSupport: w.overlay()},
-		w.h,
-		w.p.Post,
-		w.activateAccessibility,
-	)
 }
 
 // PublishesAccessibility implements platform.Window.

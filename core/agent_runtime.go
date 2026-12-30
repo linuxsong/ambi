@@ -351,6 +351,10 @@ func (w *Window) flushDiscreteInputForAgent() {
 		if completed {
 			app.flushOverflowStateWakes()
 			app.flushDirtyCursors()
+			if !w.closed && w.host != nil && pipe.counters.Paints != w.host.seenPaints {
+				w.host.presentDirty |= presentDirtyFrame
+				w.host.onNeedsFrame()
+			}
 			w.wakeIfNeedsNextFrame()
 			return
 		}

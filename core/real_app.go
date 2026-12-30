@@ -469,6 +469,15 @@ func (h *realAppHost) hasResourceLease() bool {
 	return h == nil || h.openingWinDepth > 0 || h.gpuOpDepth > 0 || h.zeroWinSettling
 }
 
+// isHostOnlyBusy reports whether h holds any host-layer resource lease,
+// host callback scope, or window transaction without recursing into
+// App.isEngineBusyForSideEffects.
+func (h *realAppHost) isHostOnlyBusy() bool {
+	return h.hasResourceLease() ||
+		h.hostCallbackDepth > 0 ||
+		h.app.hasAnyWindowInTx()
+}
+
 // isHostBusyForSideEffects is the single source of truth reporting whether
 // a realAppHost or its App is inside an active resource lease, host-dispatched
 // user callback, engine side-effect busy section, or window frame/event tx.
@@ -477,10 +486,7 @@ func (h *realAppHost) isHostBusyForSideEffects() bool {
 	if h == nil || h.app == nil {
 		return true
 	}
-	return h.hasResourceLease() ||
-		h.hostCallbackDepth > 0 ||
-		h.app.isEngineBusyForSideEffects() ||
-		h.app.hasAnyWindowInTx()
+	return h.isHostOnlyBusy() || h.app.isEngineBusyForSideEffects()
 }
 
 func (h *realAppHost) canRunZeroWindowSettleNow() bool {

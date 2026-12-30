@@ -54,6 +54,7 @@ type realWindowHost struct {
 	nextSubID       uint64
 	skipStreak      int
 	presentedFrames uint64
+	seenPaints      uint64
 	lastInputTime   time.Time
 }
 
@@ -437,6 +438,9 @@ func (wh *realWindowHost) flushZeroWindowSettleAtSafepoint(completed bool) {
 		return
 	}
 	wh.appHost.flushDeferredZeroWindowSettle()
+	if wh.win != nil && wh.win.app != nil {
+		wh.win.app.notifyAllResolveWaitersIfIdle()
+	}
 }
 
 func (wh *realWindowHost) handleCloseRequested() bool {
@@ -747,9 +751,9 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost) {
 	}
 	wh.needsDeferredWake = false
 
-	paintsBefore := p.counters.Paints
 	p.runFrame()
-	if p.counters.Paints != paintsBefore {
+	if p.counters.Paints != wh.seenPaints {
+		wh.seenPaints = p.counters.Paints
 		wh.presentDirty |= presentDirtyFrame
 	}
 

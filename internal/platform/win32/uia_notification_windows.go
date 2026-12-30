@@ -2,20 +2,20 @@
 
 package win32
 
-import (
-	"math"
-	"runtime"
-)
+import "math"
 
 // procUiaRaiseNotificationEvent is intentionally kept outside requiredProcs
 // because it was introduced in Windows 10 1709 (preserving 1703 startup).
 var (
 	procUiaRaiseNotificationEvent = uiautomationcore.NewProc("UiaRaiseNotificationEvent")
 
-	// Optional process-level seams used by unit and VM tests to exercise the
-	// Windows 10 1703 LiveRegionChanged fallback deterministically.
+	// Optional process-level seams used by unit and VM tests to exercise
+	// 1703 fallback steps and reentrancy deterministically.
 	uiaNotificationEventAvailableFn func() bool
 	uiaRaiseNotificationEventFn     func(base uintptr, kind, processing int32, displayString, activityID string) uint32
+	uiaAnnounceRaiseStructFn        func(base uintptr, ev uiaQueuedEvent)
+	uiaAnnounceRaisePropFn          func(base uintptr, propID int32, oldVal, newVal uiaPropValue)
+	uiaAnnounceRaiseAutoFn          func(base uintptr, eventID int32)
 )
 
 func uiaHasNotificationEvent() bool {
@@ -52,7 +52,7 @@ func uiaRaiseNotificationEvent(base uintptr, message string, assertive bool) uin
 		return uiaEOutOfMemory
 	}
 	defer uiaFreeBSTR(activityBSTR)
-	hr := uint32(call(
+	return uint32(call(
 		procUiaRaiseNotificationEvent,
 		base,
 		uintptr(uint32(kind)),
@@ -60,9 +60,30 @@ func uiaRaiseNotificationEvent(base uintptr, message string, assertive bool) uin
 		displayBSTR,
 		activityBSTR,
 	))
-	runtime.KeepAlive(displayBSTR)
-	runtime.KeepAlive(activityBSTR)
-	return hr
+}
+
+func uiaEmitAnnounceStruct(base uintptr, ev uiaQueuedEvent) {
+	if uiaAnnounceRaiseStructFn != nil {
+		uiaAnnounceRaiseStructFn(base, ev)
+		return
+	}
+	raiseUIAStructureChangedEvent(base, ev)
+}
+
+func uiaEmitAnnounceProp(base uintptr, propID int32, oldVal, newVal uiaPropValue) {
+	if uiaAnnounceRaisePropFn != nil {
+		uiaAnnounceRaisePropFn(base, propID, oldVal, newVal)
+		return
+	}
+	raiseUIAPropertyChangedEvent(base, propID, oldVal, newVal)
+}
+
+func uiaEmitAnnounceAuto(base uintptr, eventID int32) {
+	if uiaAnnounceRaiseAutoFn != nil {
+		uiaAnnounceRaiseAutoFn(base, eventID)
+		return
+	}
+	raiseUIAAutomationEvent(base, eventID)
 }
 
 func (b *uiaBridge) navigateRecord(rec *uiaNodeRecord, direction int32) *uiaNodeRecord {
@@ -92,7 +113,6 @@ func (b *uiaBridge) allocLiveFallbackSlot() *uiaNodeRecord {
 	}
 	b.announce.liveFallbackSlot = slot
 	b.announce.lastFallbackMsg = ""
-	b.announce.retireSlotPending = false
 	return slot
 }
 
@@ -100,7 +120,6 @@ func (b *uiaBridge) retireLiveFallbackSlot() {
 	slot := b.announce.liveFallbackSlot
 	b.announce.liveFallbackSlot = nil
 	b.announce.lastFallbackMsg = ""
-	b.announce.retireSlotPending = false
 	if slot == nil {
 		return
 	}
@@ -110,21 +129,22 @@ func (b *uiaBridge) retireLiveFallbackSlot() {
 	b.retireNodeCOM(slot)
 }
 
-func (b *uiaBridge) canContinueAnnounceOutbound(w *window, kit *accessKitWindow) bool {
-	if b == nil || w == nil || w.p == nil {
-		return false
-	}
-	p := w.p
-	return !w.closed && w.ax == kit && !w.inFrame && b.Publishes() &&
-		p.uiBusy == 0 && !p.shuttingDown && !p.dead && !p.ffiTripped()
-}
-
-func (b *uiaBridge) fallbackSlotLive(w *window, kit *accessKitWindow, slot *uiaNodeRecord) bool {
-	return b.canContinueAnnounceOutbound(w, kit) && b.announce.liveFallbackSlot == slot && !slot.retired
-}
-
-func (b *uiaBridge) raiseRootNotification(message string, assertive bool) {
+func (b *uiaBridge) raiseRootNotification(message string, assertive bool) uint32 {
 	if b.tree.root == nil || b.tree.root.retired {
+		return hrUIAElementNotAvailable
+	}
+	rootBase, err := b.ensureCOM(b.tree.root)
+	if err != nil || uiaNodeAddRefBase(rootBase) == 0 {
+		return hrUIAElementNotAvailable
+	}
+	defer uiaNodeReleaseBase(rootBase)
+	return uiaRaiseNotificationEvent(rootBase, message, assertive)
+}
+
+func (b *uiaBridge) flushFallbackRetire() {
+	removedRID := b.announce.pendingRemovedRID
+	b.announce.pendingRemovedRID = 0
+	if removedRID == 0 || b.tree.root == nil || b.tree.root.retired {
 		return
 	}
 	rootBase, err := b.ensureCOM(b.tree.root)
@@ -132,29 +152,11 @@ func (b *uiaBridge) raiseRootNotification(message string, assertive bool) {
 		return
 	}
 	defer uiaNodeReleaseBase(rootBase)
-	_ = uiaRaiseNotificationEvent(rootBase, message, assertive)
-}
-
-func (b *uiaBridge) flushFallbackRetire() {
-	slot := b.announce.liveFallbackSlot
-	if slot == nil || slot.retired {
-		b.announce.liveFallbackSlot = nil
-		b.announce.lastFallbackMsg = ""
-		b.announce.retireSlotPending = false
-		return
-	}
-	removedRID := slot.runtimeID
-	if b.tree.root != nil && !b.tree.root.retired {
-		if rootBase, err := b.ensureCOM(b.tree.root); err == nil && uiaNodeAddRefBase(rootBase) != 0 {
-			raiseUIAStructureChangedEvent(rootBase, uiaQueuedEvent{
-				kind:       uiaEventStruct,
-				structKind: uiaStructChildRemoved,
-				removedRID: removedRID,
-			})
-			uiaNodeReleaseBase(rootBase)
-		}
-	}
-	b.retireLiveFallbackSlot()
+	uiaEmitAnnounceStruct(rootBase, uiaQueuedEvent{
+		kind:       uiaEventStruct,
+		structKind: uiaStructChildRemoved,
+		removedRID: removedRID,
+	})
 }
 
 func (b *uiaBridge) flushFallbackAttach() {
@@ -170,13 +172,13 @@ func (b *uiaBridge) flushFallbackAttach() {
 		return
 	}
 	defer uiaNodeReleaseBase(base)
-	raiseUIAStructureChangedEvent(base, uiaQueuedEvent{
+	uiaEmitAnnounceStruct(base, uiaQueuedEvent{
 		kind:       uiaEventStruct,
 		structKind: uiaStructChildAdded,
 	})
 }
 
-func (b *uiaBridge) flushFallbackClear(w *window, kit *accessKitWindow) {
+func (b *uiaBridge) withLiveFallbackBase(fn func(slot *uiaNodeRecord, base uintptr)) {
 	slot := b.announce.liveFallbackSlot
 	if slot == nil || slot.retired {
 		return
@@ -187,65 +189,12 @@ func (b *uiaBridge) flushFallbackClear(w *window, kit *accessKitWindow) {
 		return
 	}
 	defer uiaNodeReleaseBase(base)
-
-	oldMsg := slot.props.name
-	oldLive := slot.props.liveSetting
-	slot.props = uiaLiveFallbackProps("", uiaLiveSettingOff)
-	b.announce.lastFallbackMsg = ""
-
-	if oldMsg != "" {
-		raiseUIAPropertyChangedEvent(base, uiaPropName, uiaOptionalBSTRProp(oldMsg), uiaEmptyProp())
-		if !b.fallbackSlotLive(w, kit, slot) {
-			return
-		}
-	}
-	if oldLive != uiaLiveSettingOff {
-		raiseUIAPropertyChangedEvent(base, uiaPropLiveSetting, uiaI4Prop(oldLive), uiaI4Prop(uiaLiveSettingOff))
-	}
+	fn(slot, base)
 }
 
-func (b *uiaBridge) flushFallbackEmit(w *window, kit *accessKitWindow) {
-	slot := b.announce.liveFallbackSlot
-	if slot == nil || slot.retired {
-		return
-	}
-	step, ok := b.announce.pop()
-	if !ok {
-		return
-	}
-	base, err := b.ensureCOM(slot)
-	if err != nil || uiaNodeAddRefBase(base) == 0 {
-		b.retireLiveFallbackSlot()
-		return
-	}
-	defer uiaNodeReleaseBase(base)
-
-	oldMsg := slot.props.name
-	oldLive := slot.props.liveSetting
-	targetLive := uiaLiveSettingForAssertive(step.assertive)
-	slot.props = uiaLiveFallbackProps(step.message, targetLive)
-	b.announce.lastFallbackMsg = step.message
-
-	if oldMsg != step.message {
-		raiseUIAPropertyChangedEvent(base, uiaPropName, uiaOptionalBSTRProp(oldMsg), uiaOptionalBSTRProp(step.message))
-		if !b.fallbackSlotLive(w, kit, slot) {
-			return
-		}
-	}
-	if oldLive != targetLive {
-		raiseUIAPropertyChangedEvent(base, uiaPropLiveSetting, uiaI4Prop(oldLive), uiaI4Prop(targetLive))
-		if !b.fallbackSlotLive(w, kit, slot) {
-			return
-		}
-	}
-	raiseUIAAutomationEvent(base, uiaEventIDLiveRegionChanged)
-}
-
-func (b *uiaBridge) flushNextAnnouncement(w *window, kit *accessKitWindow) {
-	if b.announce.needsFallbackRetire() {
-		b.flushFallbackRetire()
-		return
-	}
+// flushNextAnnouncement executes at most one outbound UIA call per invocation
+// so flushUIAEvents re-validates every safety guard after each STA call.
+func (b *uiaBridge) flushNextAnnouncement() {
 	if len(b.announce.queue) == 0 {
 		return
 	}
@@ -253,12 +202,18 @@ func (b *uiaBridge) flushNextAnnouncement(w *window, kit *accessKitWindow) {
 		b.announce.clearQueue()
 		return
 	}
-	if uiaHasNotificationEvent() {
+	if !b.announce.forceFallback && uiaHasNotificationEvent() {
 		step, ok := b.announce.pop()
 		if !ok {
 			return
 		}
-		b.raiseRootNotification(step.message, step.assertive)
+		gen := b.announce.clearGen
+		if b.raiseRootNotification(step.message, step.assertive) == uiaENotImpl {
+			b.announce.forceFallback = true
+			if b.announce.clearGen == gen {
+				b.announce.pushFront(step)
+			}
+		}
 		return
 	}
 	switch b.announce.planFallbackStep() {
@@ -266,9 +221,45 @@ func (b *uiaBridge) flushNextAnnouncement(w *window, kit *accessKitWindow) {
 		return
 	case uiaFallbackAttach:
 		b.flushFallbackAttach()
-	case uiaFallbackClear:
-		b.flushFallbackClear(w, kit)
-	case uiaFallbackEmit:
-		b.flushFallbackEmit(w, kit)
+	case uiaFallbackClearName:
+		b.withLiveFallbackBase(func(slot *uiaNodeRecord, base uintptr) {
+			oldMsg := slot.props.name
+			slot.props.name = ""
+			uiaEmitAnnounceProp(base, uiaPropName, uiaOptionalBSTRProp(oldMsg), uiaEmptyProp())
+		})
+	case uiaFallbackClearLive:
+		b.withLiveFallbackBase(func(slot *uiaNodeRecord, base uintptr) {
+			oldLive := slot.props.liveSetting
+			slot.props.liveSetting = uiaLiveSettingOff
+			b.announce.lastFallbackMsg = ""
+			uiaEmitAnnounceProp(base, uiaPropLiveSetting, uiaI4Prop(oldLive), uiaI4Prop(uiaLiveSettingOff))
+		})
+	case uiaFallbackEmitName:
+		cur := b.announce.queue[0]
+		b.withLiveFallbackBase(func(slot *uiaNodeRecord, base uintptr) {
+			oldMsg := slot.props.name
+			if b.announce.lastFallbackMsg == cur.message {
+				b.announce.lastFallbackMsg = ""
+			}
+			slot.props.name = cur.message
+			uiaEmitAnnounceProp(base, uiaPropName, uiaOptionalBSTRProp(oldMsg), uiaOptionalBSTRProp(cur.message))
+		})
+	case uiaFallbackEmitLive:
+		cur := b.announce.queue[0]
+		targetLive := uiaLiveSettingForAssertive(cur.assertive)
+		b.withLiveFallbackBase(func(slot *uiaNodeRecord, base uintptr) {
+			oldLive := slot.props.liveSetting
+			slot.props.liveSetting = targetLive
+			uiaEmitAnnounceProp(base, uiaPropLiveSetting, uiaI4Prop(oldLive), uiaI4Prop(targetLive))
+		})
+	case uiaFallbackEmitRegion:
+		cur, ok := b.announce.pop()
+		if !ok {
+			return
+		}
+		b.withLiveFallbackBase(func(_ *uiaNodeRecord, base uintptr) {
+			b.announce.lastFallbackMsg = cur.message
+			uiaEmitAnnounceAuto(base, uiaEventIDLiveRegionChanged)
+		})
 	}
 }

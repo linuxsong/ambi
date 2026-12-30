@@ -44,7 +44,7 @@ func TestUIAAnnounceParams(t *testing.T) {
 
 func TestUIAAnnounceStateLifecycle(t *testing.T) {
 	var st uiaAnnounceState
-	if st.hasPending() || st.needsFallbackRetire() || st.fallbackSlotActive() {
+	if st.hasPending() || st.fallbackSlotActive() {
 		t.Fatalf("zero state should be idle: %+v", st)
 	}
 	if got := st.planFallbackStep(); got != uiaFallbackNone {
@@ -60,7 +60,9 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 		t.Fatal("empty message must not enqueue")
 	}
 
-	// Enqueue two identical messages and step through attach -> emit -> clear -> emit.
+	// Enqueue two identical messages and verify the full single-step state machine:
+	// Attach -> EmitName -> EmitLive -> EmitRegion -> ClearName -> ClearLive ->
+	// EmitName -> EmitLive -> EmitRegion.
 	st.enqueue("Saved", false)
 	st.enqueue("Saved", true)
 	if !st.hasPending() {
@@ -70,13 +72,21 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 		t.Fatalf("plan without slot = %d, want attach", got)
 	}
 
-	slot := &uiaNodeRecord{runtimeID: 42}
+	slot := &uiaNodeRecord{runtimeID: 42, props: uiaLiveFallbackProps("", uiaLiveSettingOff)}
 	st.liveFallbackSlot = slot
 	if !st.fallbackSlotActive() {
 		t.Fatal("expected active fallback slot")
 	}
-	if got := st.planFallbackStep(); got != uiaFallbackEmit {
-		t.Fatalf("plan first emit = %d, want emit", got)
+	if got := st.planFallbackStep(); got != uiaFallbackEmitName {
+		t.Fatalf("first step = %d, want emitName", got)
+	}
+	slot.props.name = "Saved"
+	if got := st.planFallbackStep(); got != uiaFallbackEmitLive {
+		t.Fatalf("second step = %d, want emitLive", got)
+	}
+	slot.props.liveSetting = uiaLiveSettingPolite
+	if got := st.planFallbackStep(); got != uiaFallbackEmitRegion {
+		t.Fatalf("third step = %d, want emitRegion", got)
 	}
 	item, ok := st.pop()
 	if !ok || item.message != "Saved" || item.assertive {
@@ -84,13 +94,27 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 	}
 	st.lastFallbackMsg = item.message
 
-	// Duplicate message triggers clear before emit.
-	if got := st.planFallbackStep(); got != uiaFallbackClear {
-		t.Fatalf("plan duplicate = %d, want clear", got)
+	// Duplicate message steps through ClearName -> ClearLive before re-emitting.
+	if got := st.planFallbackStep(); got != uiaFallbackClearName {
+		t.Fatalf("duplicate step 1 = %d, want clearName", got)
+	}
+	slot.props.name = ""
+	if got := st.planFallbackStep(); got != uiaFallbackClearLive {
+		t.Fatalf("duplicate step 2 = %d, want clearLive", got)
+	}
+	slot.props.liveSetting = uiaLiveSettingOff
+	// Even if lastFallbackMsg were still stale after both props cleared, plan advances to EmitName.
+	if got := st.planFallbackStep(); got != uiaFallbackEmitName {
+		t.Fatalf("duplicate post-clear with stale lastFallbackMsg = %d, want emitName", got)
 	}
 	st.lastFallbackMsg = ""
-	if got := st.planFallbackStep(); got != uiaFallbackEmit {
-		t.Fatalf("plan post-clear = %d, want emit", got)
+	slot.props.name = "Saved"
+	if got := st.planFallbackStep(); got != uiaFallbackEmitLive {
+		t.Fatalf("duplicate step 4 = %d, want emitLive", got)
+	}
+	slot.props.liveSetting = uiaLiveSettingAssertive
+	if got := st.planFallbackStep(); got != uiaFallbackEmitRegion {
+		t.Fatalf("duplicate step 5 = %d, want emitRegion", got)
 	}
 	item, ok = st.pop()
 	if !ok || item.message != "Saved" || !item.assertive {
@@ -100,33 +124,47 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 		t.Fatal("queue should be empty after popping both items")
 	}
 
-	// Clear transitions retireSlotPending once and hides slot immediately.
+	// pendingRemovedRID keeps hasPending true until flushed.
+	st.pendingRemovedRID = 42
+	if !st.hasPending() {
+		t.Fatal("pendingRemovedRID must keep hasPending true")
+	}
+	st.pendingRemovedRID = 0
 	st.enqueue("Pending", false)
-	if !st.clear() {
-		t.Fatal("first clear with active slot should return true")
+	gen0 := st.clearGen
+	st.clearQueue()
+	if st.clearGen != gen0+1 {
+		t.Fatalf("clearQueue gen = %d, want %d", st.clearGen, gen0+1)
 	}
-	if st.fallbackSlotActive() || !st.needsFallbackRetire() || !st.hasPending() {
-		t.Fatalf("unexpected post-clear state: active=%v needsRetire=%v pending=%v",
-			st.fallbackSlotActive(), st.needsFallbackRetire(), st.hasPending())
+	st.clearQueue() // idempotent on empty queue, still advances clearGen
+	if st.clearGen != gen0+2 {
+		t.Fatalf("empty clearQueue gen = %d, want %d", st.clearGen, gen0+2)
 	}
-	if st.clear() {
-		t.Fatal("repeated clear should return false")
-	}
-	if len(st.queue) != 0 {
-		t.Fatalf("clear should drop queued items, got %d", len(st.queue))
+	if st.hasPending() {
+		t.Fatal("clearQueue should empty queue")
 	}
 
-	// Retired slot resets cleanly on clear.
+	// pushFront ignores empty messages and restores ordering ahead of later items.
+	st.pushFront(uiaAnnouncement{message: "", assertive: true})
+	if st.hasPending() {
+		t.Fatal("empty pushFront must not enqueue")
+	}
+	st.enqueue("Second", false)
+	st.pushFront(uiaAnnouncement{message: "First", assertive: true})
+	first, ok := st.pop()
+	if !ok || first.message != "First" || !first.assertive {
+		t.Fatalf("pushFront first pop = (%+v, %v), want First assertive", first, ok)
+	}
+	second, ok := st.pop()
+	if !ok || second.message != "Second" || second.assertive {
+		t.Fatalf("pushFront second pop = (%+v, %v), want Second polite", second, ok)
+	}
+
+	// Retired slot is reported inactive.
 	slot.retired = true
-	st.retireSlotPending = false
-	if st.clear() {
-		t.Fatal("clear with retired slot should return false")
+	if st.fallbackSlotActive() {
+		t.Fatal("retired slot must not be active")
 	}
-	if st.liveFallbackSlot != nil || st.lastFallbackMsg != "" {
-		t.Fatalf("clear should reset retired slot state: %+v", st)
-	}
-	// Clear queue idempotency on empty slice.
-	st.clearQueue()
 }
 
 func TestUIALiveFallbackProps(t *testing.T) {
@@ -134,18 +172,18 @@ func TestUIALiveFallbackProps(t *testing.T) {
 	if props.controlType != uiaControlTypeGroup || props.ariaRole != "status" {
 		t.Fatalf("unexpected fallback role/type: %+v", props)
 	}
-	if props.isControl || props.isContent || !props.offscreen {
-		t.Fatalf("fallback must be RawView-only offscreen: control=%v content=%v offscreen=%v",
+	if !props.isControl || !props.isContent || !props.offscreen {
+		t.Fatalf("fallback must be control+content offscreen: control=%v content=%v offscreen=%v",
 			props.isControl, props.isContent, props.offscreen)
 	}
 	if props.isFocusable {
 		t.Fatal("fallback must not be focusable")
 	}
-	if v := props.lookup(uiaPropIsControlElement, 1234, true, true, false); v.kind != uiaPropBool || v.b {
-		t.Fatalf("IsControlElement = %+v, want false", v)
+	if v := props.lookup(uiaPropIsControlElement, 1234, true, true, false); v.kind != uiaPropBool || !v.b {
+		t.Fatalf("IsControlElement = %+v, want true", v)
 	}
-	if v := props.lookup(uiaPropIsContentElement, 1234, true, true, false); v.kind != uiaPropBool || v.b {
-		t.Fatalf("IsContentElement = %+v, want false", v)
+	if v := props.lookup(uiaPropIsContentElement, 1234, true, true, false); v.kind != uiaPropBool || !v.b {
+		t.Fatalf("IsContentElement = %+v, want true", v)
 	}
 	if v := props.lookup(uiaPropLiveSetting, 1234, false, false, false); v.kind != uiaPropI4 || v.i4 != uiaLiveSettingPolite {
 		t.Fatalf("LiveSetting = %+v, want %d", v, uiaLiveSettingPolite)
@@ -163,7 +201,6 @@ func TestUIALiveFallbackProps(t *testing.T) {
 }
 
 func TestUIANavigateWithTrailingSlot(t *testing.T) {
-	// Empty root + active fallback slot.
 	emptyTree := newUIATree()
 	slot := &uiaNodeRecord{
 		key:       uiaNodeKey{parentRuntimeID: uiaLiveFallbackParentKey, childIndex: 1},
@@ -198,7 +235,6 @@ func TestUIANavigateWithTrailingSlot(t *testing.T) {
 		})
 	}
 
-	// Non-empty root with two semantic children + trailing fallback slot.
 	tree := newUIATree()
 	c1 := tree.allocNode(uiaNodeKey{id: "c1"})
 	c2 := tree.allocNode(uiaNodeKey{id: "c2"})
@@ -239,7 +275,6 @@ func TestUIANavigateWithTrailingSlot(t *testing.T) {
 		})
 	}
 
-	// Verify retired slot delegates back to tree.navigate.
 	tail.retired = true
 	if got := uiaNavigateWithTrailingSlot(&tree, tail, tree.root, uiaNavLastChild); got != c2 {
 		t.Fatalf("retired slot root LastChild = %v, want c2", got)
@@ -247,8 +282,6 @@ func TestUIANavigateWithTrailingSlot(t *testing.T) {
 	if got := uiaNavigateWithTrailingSlot(&tree, tail, c2, uiaNavNextSibling); got != nil {
 		t.Fatalf("retired slot c2 NextSibling = %v, want nil", got)
 	}
-
-	// Verify semantic root.children was never mutated.
 	if len(tree.root.children) != 2 || tree.root.children[1] != c2 {
 		t.Fatalf("tree.root.children mutated: %+v", tree.root.children)
 	}

@@ -94,16 +94,17 @@ type uiaABActionResult struct {
 	TextRectNonEmpty        bool               `json:"text_rect_non_empty"`
 	TextCaretActive         bool               `json:"text_caret_active"`
 	TextAfterSelect         string             `json:"text_after_select"`
-	EventsObserved          []string           `json:"events_observed,omitempty"`
 	Announcements           []uiaABAnnounceObs `json:"announcements,omitempty"`
 }
 
 // uiaABAllowlistEntry documents one exact (Key, Field) difference between the
 // AccessKit baseline and native UIA. Global field-only ignores are forbidden.
+// When WantNative is non-empty, only that exact native value is allowlisted.
 type uiaABAllowlistEntry struct {
-	Key    string
-	Field  string
-	Reason string
+	Key        string
+	Field      string
+	WantNative string
+	Reason     string
 }
 
 type uiaABDiff struct {
@@ -175,7 +176,7 @@ func uiaFloatClose(a, b float64) bool {
 
 func (d *uiaABDiffer) record(key, field, baseVal, nativeVal string) {
 	ak := uiaABAllowKey{key: key, field: field}
-	if entry, ok := d.allow[ak]; ok && entry.Reason != "" {
+	if entry, ok := d.allow[ak]; ok && entry.Reason != "" && (entry.WantNative == "" || entry.WantNative == nativeVal) {
 		d.used[ak] = true
 		d.rep.Allowlisted = append(d.rep.Allowlisted, uiaABDiff{
 			Key:      key,
@@ -278,6 +279,10 @@ func (d *uiaABDiffer) compareNode(base, native uiaABNode) {
 func (d *uiaABDiffer) compareChildren(parentKey string, baseKids, nativeKids []uiaABNode) {
 	baseUsed := make([]bool, len(baseKids))
 	nativeUsed := make([]bool, len(nativeKids))
+	pairedNI := make([]int, len(baseKids))
+	for i := range pairedNI {
+		pairedNI[i] = -1
+	}
 	pair := func(match func(a, b uiaABNode) bool) {
 		for bi := range baseKids {
 			if baseUsed[bi] {
@@ -290,6 +295,7 @@ func (d *uiaABDiffer) compareChildren(parentKey string, baseKids, nativeKids []u
 				if match(baseKids[bi], nativeKids[ni]) {
 					baseUsed[bi] = true
 					nativeUsed[ni] = true
+					pairedNI[bi] = ni
 					d.compareNode(baseKids[bi], nativeKids[ni])
 					break
 				}
@@ -307,6 +313,19 @@ func (d *uiaABDiffer) compareChildren(parentKey string, baseKids, nativeKids []u
 	pair(func(a, b uiaABNode) bool {
 		return a.Name != "" && a.Name == b.Name
 	})
+	prevNI := -1
+	for bi, ni := range pairedNI {
+		if ni < 0 {
+			continue
+		}
+		if ni <= prevNI {
+			d.record(parentKey+"/"+uiaNodeMatchKey(nativeKids[ni]), "child_order",
+				fmt.Sprintf("base_idx=%d(prev_native=%d)", bi, prevNI),
+				fmt.Sprintf("native_idx=%d", ni))
+		} else {
+			prevNI = ni
+		}
+	}
 	for bi := range baseKids {
 		if !baseUsed[bi] {
 			d.record(parentKey+"/"+uiaNodeMatchKey(baseKids[bi]), "child_presence", "present", "missing")

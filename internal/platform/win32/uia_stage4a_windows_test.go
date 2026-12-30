@@ -4,6 +4,7 @@ package win32
 
 import (
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -179,8 +180,49 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	t.Cleanup(func() { uiaClientsListening = prevListen })
 
 	prevAvail := uiaNotificationEventAvailableFn
+	prevStruct := uiaAnnounceRaiseStructFn
+	prevProp := uiaAnnounceRaisePropFn
+	prevAuto := uiaAnnounceRaiseAutoFn
 	uiaNotificationEventAvailableFn = func() bool { return false }
-	t.Cleanup(func() { uiaNotificationEventAvailableFn = prevAvail })
+	var trace []string
+	uiaAnnounceRaiseStructFn = func(base uintptr, ev uiaQueuedEvent) {
+		switch ev.structKind {
+		case uiaStructChildAdded:
+			trace = append(trace, "ChildAdded")
+		case uiaStructChildRemoved:
+			trace = append(trace, "ChildRemoved")
+		}
+		raiseUIAStructureChangedEvent(base, ev)
+	}
+	uiaAnnounceRaisePropFn = func(base uintptr, propID int32, oldVal, newVal uiaPropValue) {
+		switch propID {
+		case uiaPropName:
+			if newVal.kind == uiaPropEmpty {
+				trace = append(trace, "ClearName")
+			} else {
+				trace = append(trace, "EmitName:"+newVal.str)
+			}
+		case uiaPropLiveSetting:
+			if newVal.i4 == uiaLiveSettingOff {
+				trace = append(trace, "ClearLive")
+			} else {
+				trace = append(trace, "EmitLive")
+			}
+		}
+		raiseUIAPropertyChangedEvent(base, propID, oldVal, newVal)
+	}
+	uiaAnnounceRaiseAutoFn = func(base uintptr, eventID int32) {
+		if eventID == uiaEventIDLiveRegionChanged {
+			trace = append(trace, "EmitRegion")
+		}
+		raiseUIAAutomationEvent(base, eventID)
+	}
+	t.Cleanup(func() {
+		uiaNotificationEventAvailableFn = prevAvail
+		uiaAnnounceRaiseStructFn = prevStruct
+		uiaAnnounceRaisePropFn = prevProp
+		uiaAnnounceRaiseAutoFn = prevAuto
+	})
 
 	p, w, stop := newUIATestWindow(t, platform.WindowOptions{Title: "Stage4A 1703", Width: 320, Height: 200}, &recorder{})
 	installSkipDisconnectAllGuard(t, p)
@@ -200,7 +242,7 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	p.axFlushPosted = false
 	p.flushAccessibility()
 
-	// Enqueue duplicate announcement to cover attach -> emit -> clear -> emit.
+	// Duplicate announcement must trace exact single-step transitions.
 	if res := w.Announce("Saved", false); res != platform.AnnounceDelivered {
 		t.Fatalf("first 1703 Announce = %v", res)
 	}
@@ -209,6 +251,14 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	}
 	p.axFlushPosted = false
 	p.flushAccessibility()
+
+	wantTrace := []string{
+		"ChildAdded", "EmitName:Saved", "EmitLive", "EmitRegion",
+		"ClearName", "ClearLive", "EmitName:Saved", "EmitLive", "EmitRegion",
+	}
+	if !slices.Equal(trace, wantTrace) {
+		t.Fatalf("1703 trace = %v, want %v", trace, wantTrace)
+	}
 
 	slot := b.announce.liveFallbackSlot
 	if slot == nil || slot.retired || slot.parent != b.tree.root {
@@ -248,7 +298,10 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	}
 	uiaNodeReleaseBase(uiaNodeBase(got, uiaSlotFragment))
 
-	// Fallback slot must never claim keyboard focus even if focusKey happens to match.
+	// Live fallback slot rejects SetFocus and never claims keyboard focus.
+	if hr := slotNode.fragmentSetFocus(); hr != uiaEInvalidOperation {
+		t.Fatalf("live fallback fragmentSetFocus hr = %#x, want UIA_E_INVALIDOPERATION", hr)
+	}
 	savedFocusKey := b.tree.focusKey
 	b.tree.focusKey = slot.key
 	var focusVar uiaVariant
@@ -258,24 +311,58 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	}
 	b.tree.focusKey = savedFocusKey
 
-	// ClearAnnouncements drops only announcements and retires the slot, leaving eventQueue intact.
+	// ClearAnnouncements retires slot immediately into a tombstone before flush,
+	// and queues ChildRemoved ahead of existing eventQueue entries.
+	slotBase := slot.comBase
+	slotObj := *(*uiaNodeCOM)(addrPointer(slotBase))
+	slotRID := slot.runtimeID
 	b.eventQueue = append(b.eventQueue, uiaQueuedEvent{
 		kind:            uiaEventAutomation,
 		eventID:         uiaEventIDInvokeInvoked,
 		sender:          btn1,
 		senderRuntimeID: btn1.runtimeID,
 	})
+	var retireOrder []string
+	uiaAnnounceRaiseStructFn = func(base uintptr, ev uiaQueuedEvent) {
+		if ev.structKind == uiaStructChildRemoved && ev.removedRID == slotRID && len(b.eventQueue) == 1 {
+			retireOrder = append(retireOrder, "ChildRemovedBeforeEventQueue")
+		}
+		raiseUIAStructureChangedEvent(base, ev)
+	}
 	b.ClearAnnouncements()
+	if b.announce.liveFallbackSlot != nil || b.announce.pendingRemovedRID != slotRID || !b.Pending() {
+		t.Fatalf("ClearAnnouncements state unexpected: slot=%v pendingRID=%d pending=%v",
+			b.announce.liveFallbackSlot, b.announce.pendingRemovedRID, b.Pending())
+	}
 	if len(b.eventQueue) != 1 {
 		t.Fatalf("ClearAnnouncements touched eventQueue: len=%d", len(b.eventQueue))
 	}
-	if !b.Pending() {
-		t.Fatal("Pending() must stay true while fallback retirement is queued")
+	tombHandler, ok := uiaNodePool.getWithGen(int(slotObj.slot), slotObj.gen)
+	if !ok {
+		t.Fatal("expected tombstone in pool immediately after ClearAnnouncements")
 	}
+	var tombNav uintptr
+	if hr := tombHandler.navigate(uiaNavParent, &tombNav); hr != 0 || tombNav != 0 {
+		t.Fatalf("tombstone Navigate(Parent) = (%#x, %#x), want (0, 0)", hr, tombNav)
+	}
+	if hr := tombHandler.navigate(uiaNavPreviousSibling, &tombNav); hr != 0 || tombNav != 0 {
+		t.Fatalf("tombstone Navigate(PreviousSibling) = (%#x, %#x), want (0, 0)", hr, tombNav)
+	}
+	var tombName uiaVariant
+	if hr := tombHandler.propertyValue(uiaPropName, &tombName); hr != hrUIAElementNotAvailable {
+		t.Fatalf("tombstone propertyValue(Name) hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+	if hr := tombHandler.fragmentSetFocus(); hr != hrUIAElementNotAvailable {
+		t.Fatalf("tombstone fragmentSetFocus hr = %#x, want ELEMENTNOTAVAILABLE", hr)
+	}
+
 	p.axFlushPosted = false
 	p.flushAccessibility()
-	if b.announce.liveFallbackSlot != nil || b.Pending() {
-		t.Fatalf("expected fallback slot retired after flush: slot=%v pending=%v", b.announce.liveFallbackSlot, b.Pending())
+	if !slices.Equal(retireOrder, []string{"ChildRemovedBeforeEventQueue"}) {
+		t.Fatalf("retireOrder = %v, want ChildRemovedBeforeEventQueue", retireOrder)
+	}
+	if b.announce.pendingRemovedRID != 0 || b.Pending() {
+		t.Fatalf("expected retired state drained after flush: rid=%d pending=%v", b.announce.pendingRemovedRID, b.Pending())
 	}
 
 	// Re-create fallback slot and close directly to verify Close retires slot before tree.root.
@@ -288,8 +375,7 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	if slot2 == nil || slot2.comBase == 0 {
 		t.Fatal("expected second fallback slot before Close")
 	}
-	slot2Base := slot2.comBase
-	slot2Obj := *(*uiaNodeCOM)(addrPointer(slot2Base))
+	slot2Obj := *(*uiaNodeCOM)(addrPointer(slot2.comBase))
 	w.Close()
 	if h, ok := uiaNodePool.getWithGen(int(slot2Obj.slot), slot2Obj.gen); !ok {
 		t.Fatal("expected retired tombstone in pool before disconnect drain")
@@ -302,4 +388,443 @@ func TestWin32UIAStage4AFallback1703AndCleanup(t *testing.T) {
 	uiaDrainPools(t)
 	stop()
 	uiaAssertPoolsEmpty(t)
+}
+
+func TestWin32UIAStage4AFallback1703StepReentrancy(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	newHarness := func(t *testing.T) (*plat, *window, *uiaBridge, func()) {
+		t.Helper()
+		uiaClientsListening = func() bool { return true }
+		uiaNotificationEventAvailableFn = func() bool { return false }
+		uiaAnnounceRaiseStructFn = nil
+		uiaAnnounceRaisePropFn = nil
+		uiaAnnounceRaiseAutoFn = nil
+		p, w, stop := newUIATestWindow(t, platform.WindowOptions{Title: "Stage4A Reentry", Width: 240, Height: 160}, &recorder{})
+		installSkipDisconnectAllGuard(t, p)
+		w.hidden = false
+		if err := triggerRealWMGetObject(w.hwnd); err != nil {
+			stop()
+			t.Fatalf("real WM_GETOBJECT(-25) failed: %v", err)
+		}
+		b := w.ax.adapter.(*uiaBridge)
+		t.Cleanup(stop)
+		return p, w, b, func() {
+			uiaDrainPools(t)
+			stop()
+			uiaAssertPoolsEmpty(t)
+		}
+	}
+
+	t.Cleanup(func() {
+		uiaNotificationEventAvailableFn = nil
+		uiaAnnounceRaiseStructFn = nil
+		uiaAnnounceRaisePropFn = nil
+		uiaAnnounceRaiseAutoFn = nil
+	})
+
+	// Case 1: Hide during Attach stops EmitName/EmitLive/EmitRegion and retires slot.
+	t.Run("HideDuringAttach", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		prevListen := uiaClientsListening
+		t.Cleanup(func() { uiaClientsListening = prevListen })
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var propOrAuto int
+		uiaAnnounceRaiseStructFn = func(_ uintptr, ev uiaQueuedEvent) {
+			if ev.structKind == uiaStructChildAdded {
+				w.hidden = true
+				w.clearAccessibilityAnnouncements()
+			}
+		}
+		uiaAnnounceRaisePropFn = func(uintptr, int32, uiaPropValue, uiaPropValue) { propOrAuto++ }
+		uiaAnnounceRaiseAutoFn = func(uintptr, int32) { propOrAuto++ }
+		if res := w.Announce("HiddenMsg", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce = %v", res)
+		}
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		if propOrAuto != 0 || b.announce.liveFallbackSlot != nil || b.Pending() {
+			t.Fatalf("HideDuringAttach leaked outbound calls: propOrAuto=%d slot=%v pending=%v",
+				propOrAuto, b.announce.liveFallbackSlot, b.Pending())
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+
+	// Case 2: ClearAnnouncements + Announce("C") during ClearName of duplicate "B".
+	t.Run("ClearAndReannounceDuringClearName", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		prevListen := uiaClientsListening
+		t.Cleanup(func() { uiaClientsListening = prevListen })
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var steps []string
+		uiaAnnounceRaiseStructFn = func(uintptr, uiaQueuedEvent) {}
+		uiaAnnounceRaisePropFn = func(_ uintptr, propID int32, _ uiaPropValue, newVal uiaPropValue) {
+			switch propID {
+			case uiaPropName:
+				if newVal.kind == uiaPropEmpty {
+					steps = append(steps, "ClearName")
+					b.ClearAnnouncements()
+					_ = w.Announce("C", false)
+				} else {
+					steps = append(steps, "EmitName:"+newVal.str)
+				}
+			case uiaPropLiveSetting:
+				if newVal.i4 == uiaLiveSettingOff {
+					steps = append(steps, "ClearLive")
+				} else {
+					steps = append(steps, "EmitLive")
+				}
+			}
+		}
+		uiaAnnounceRaiseAutoFn = func(_ uintptr, eventID int32) {
+			if eventID == uiaEventIDLiveRegionChanged {
+				steps = append(steps, "EmitRegion:"+b.announce.lastFallbackMsg)
+			}
+		}
+		_ = w.Announce("B", false)
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		steps = nil
+		_ = w.Announce("B", true)
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		want := []string{"ClearName", "EmitName:C", "EmitLive", "EmitRegion:C"}
+		if !slices.Equal(steps, want) {
+			t.Fatalf("steps = %v, want %v", steps, want)
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+
+	// Case 3: Listener disconnects during EmitName aborts EmitLive/EmitRegion and retires slot.
+	t.Run("ListenerDroppedDuringEmitName", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		prevListen := uiaClientsListening
+		t.Cleanup(func() { uiaClientsListening = prevListen })
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var extra int
+		uiaAnnounceRaiseStructFn = func(uintptr, uiaQueuedEvent) {}
+		uiaAnnounceRaisePropFn = func(_ uintptr, propID int32, _ uiaPropValue, _ uiaPropValue) {
+			if propID == uiaPropName {
+				uiaClientsListening = func() bool { return false }
+				return
+			}
+			extra++
+		}
+		uiaAnnounceRaiseAutoFn = func(uintptr, int32) { extra++ }
+		_ = w.Announce("Drop", false)
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		if extra != 0 || b.announce.liveFallbackSlot != nil || b.Pending() {
+			t.Fatalf("ListenerDropped leaked calls: extra=%d slot=%v pending=%v",
+				extra, b.announce.liveFallbackSlot, b.Pending())
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+
+	// Case 4: InSendMessageEx toggles true during ClearLive, pauses cleanly, and resumes once.
+	t.Run("InSendMessageDuringClearLive", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		prevListen := uiaClientsListening
+		t.Cleanup(func() { uiaClientsListening = prevListen })
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var steps []string
+		uiaAnnounceRaiseStructFn = func(uintptr, uiaQueuedEvent) {}
+		uiaAnnounceRaisePropFn = func(_ uintptr, propID int32, _ uiaPropValue, newVal uiaPropValue) {
+			if propID == uiaPropLiveSetting && newVal.i4 == uiaLiveSettingOff {
+				steps = append(steps, "ClearLive")
+				p.uia.inSendMessage = func() bool { return true }
+			} else if propID == uiaPropName && newVal.kind == uiaPropBSTR {
+				steps = append(steps, "EmitName:"+newVal.str)
+			} else if propID == uiaPropLiveSetting {
+				steps = append(steps, "EmitLive")
+			}
+		}
+		uiaAnnounceRaiseAutoFn = func(_ uintptr, eventID int32) {
+			if eventID == uiaEventIDLiveRegionChanged {
+				steps = append(steps, "EmitRegion:"+b.announce.lastFallbackMsg)
+			}
+		}
+		_ = w.Announce("Repeat", false)
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		steps = nil
+		var retried bool
+		p.uia.scheduleRetry = func(uint64) { retried = true }
+		_ = w.Announce("Repeat", true)
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		if !slices.Equal(steps, []string{"ClearLive"}) || !retried || !b.Pending() {
+			t.Fatalf("expected pause after ClearLive: steps=%v retried=%v pending=%v", steps, retried, b.Pending())
+		}
+		p.uia.inSendMessage = nil
+		p.uia.scheduleRetry = nil
+		p.clearUIARetry()
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		want := []string{"ClearLive", "EmitName:Repeat", "EmitLive", "EmitRegion:Repeat"}
+		if !slices.Equal(steps, want) {
+			t.Fatalf("resumed steps = %v, want %v", steps, want)
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+}
+
+func TestWin32UIAStage4APlaceholderSetRootNilAndENotImplFallback(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+
+	prevListen := uiaClientsListening
+	prevAvail := uiaNotificationEventAvailableFn
+	prevRaise := uiaRaiseNotificationEventFn
+	prevStruct := uiaAnnounceRaiseStructFn
+	prevProp := uiaAnnounceRaisePropFn
+	prevAuto := uiaAnnounceRaiseAutoFn
+	t.Cleanup(func() {
+		uiaClientsListening = prevListen
+		uiaNotificationEventAvailableFn = prevAvail
+		uiaRaiseNotificationEventFn = prevRaise
+		uiaAnnounceRaiseStructFn = prevStruct
+		uiaAnnounceRaisePropFn = prevProp
+		uiaAnnounceRaiseAutoFn = prevAuto
+	})
+	uiaClientsListening = func() bool { return true }
+	uiaNotificationEventAvailableFn = func() bool { return true }
+	var primaryCalls int
+	uiaRaiseNotificationEventFn = func(uintptr, int32, int32, string, string) uint32 {
+		primaryCalls++
+		return uiaENotImpl
+	}
+	var regions []string
+	uiaAnnounceRaiseStructFn = func(uintptr, uiaQueuedEvent) {}
+	uiaAnnounceRaisePropFn = func(uintptr, int32, uiaPropValue, uiaPropValue) {}
+	var bRef *uiaBridge
+	uiaAnnounceRaiseAutoFn = func(_ uintptr, eventID int32) {
+		if eventID == uiaEventIDLiveRegionChanged && bRef != nil {
+			regions = append(regions, bRef.announce.lastFallbackMsg)
+		}
+	}
+
+	p, w, stop := newUIATestWindow(t, platform.WindowOptions{Title: "Stage4A E_NOTIMPL", Width: 300, Height: 200}, &recorder{})
+	installSkipDisconnectAllGuard(t, p)
+	defer stop()
+
+	b := w.ax.adapter.(*uiaBridge)
+	bRef = b
+	w.hidden = false
+	p.enterUI()
+	if err := triggerRealWMGetObject(w.hwnd); err != nil {
+		t.Fatalf("real WM_GETOBJECT(-25) failed: %v", err)
+	}
+	if b.state != uiaBridgePlaceholder {
+		t.Fatalf("expected Placeholder, got %d", b.state)
+	}
+	if res := w.Announce("FallbackMsg", false); res != platform.AnnounceDelivered {
+		t.Fatalf("Announce = %v", res)
+	}
+	p.leaveUI()
+
+	// Flushing while still Placeholder triggers E_NOTIMPL -> forceFallback=true -> 1703 slot delivery without losing msg.
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	if primaryCalls != 1 || !b.announce.forceFallback || !slices.Equal(regions, []string{"FallbackMsg"}) {
+		t.Fatalf("E_NOTIMPL fallback unexpected: primary=%d force=%v regions=%v",
+			primaryCalls, b.announce.forceFallback, regions)
+	}
+
+	// Promote Placeholder -> Active with SetRoot and then clear via SetRoot(nil),
+	// verifying the trailing fallback slot stays symmetric at root.
+	w.SetAccessibility(&platform.AXNode{ID: "win", Role: "window", W: 300, H: 200, Checked: -1})
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	if b.state != uiaBridgeActive || b.announce.liveFallbackSlot == nil {
+		t.Fatalf("expected Active with fallback slot, got state=%d slot=%v", b.state, b.announce.liveFallbackSlot)
+	}
+	w.SetAccessibility(nil)
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	slot := b.announce.liveFallbackSlot
+	if got := b.navigateRecord(b.tree.root, uiaNavFirstChild); got != slot {
+		t.Fatalf("SetRoot(nil) root.FirstChild = %v, want slot", got)
+	}
+	if got := b.navigateRecord(b.tree.root, uiaNavLastChild); got != slot {
+		t.Fatalf("SetRoot(nil) root.LastChild = %v, want slot", got)
+	}
+	if got := b.navigateRecord(slot, uiaNavParent); got != b.tree.root {
+		t.Fatalf("SetRoot(nil) slot.Parent = %v, want root", got)
+	}
+	// Second announcement skips primary API completely because forceFallback is sticky.
+	_ = w.Announce("Second", false)
+	p.axFlushPosted = false
+	p.flushAccessibility()
+	if primaryCalls != 1 || !slices.Equal(regions, []string{"FallbackMsg", "Second"}) {
+		t.Fatalf("sticky forceFallback unexpected: primary=%d regions=%v", primaryCalls, regions)
+	}
+
+	w.Close()
+	p.flushPendingDestroys()
+	p.flushAccessibility()
+	uiaDrainPools(t)
+	stop()
+	uiaAssertPoolsEmpty(t)
+}
+
+func TestWin32UIAStage4APrimaryReentrancyAndENotImpl(t *testing.T) {
+	t.Setenv("AMBI_WIN32_UIA", "1")
+	t.Setenv("AMBI_ACCESSKIT", "")
+	newHarness := func(t *testing.T) (*plat, *window, *uiaBridge, func()) {
+		t.Helper()
+		prevListen := uiaClientsListening
+		prevAvail := uiaNotificationEventAvailableFn
+		prevRaise := uiaRaiseNotificationEventFn
+		prevStruct := uiaAnnounceRaiseStructFn
+		prevProp := uiaAnnounceRaisePropFn
+		prevAuto := uiaAnnounceRaiseAutoFn
+		t.Cleanup(func() {
+			uiaClientsListening = prevListen
+			uiaNotificationEventAvailableFn = prevAvail
+			uiaRaiseNotificationEventFn = prevRaise
+			uiaAnnounceRaiseStructFn = prevStruct
+			uiaAnnounceRaisePropFn = prevProp
+			uiaAnnounceRaiseAutoFn = prevAuto
+		})
+		uiaClientsListening = func() bool { return true }
+		uiaNotificationEventAvailableFn = func() bool { return true }
+		uiaAnnounceRaiseStructFn = func(uintptr, uiaQueuedEvent) {}
+		uiaAnnounceRaisePropFn = func(uintptr, int32, uiaPropValue, uiaPropValue) {}
+		uiaAnnounceRaiseAutoFn = func(uintptr, int32) {}
+
+		p, w, stop := newUIATestWindow(t, platform.WindowOptions{Title: "Stage4A PrimaryReentry", Width: 240, Height: 160}, &recorder{})
+		installSkipDisconnectAllGuard(t, p)
+		w.hidden = false
+		if err := triggerRealWMGetObject(w.hwnd); err != nil {
+			stop()
+			t.Fatalf("real WM_GETOBJECT(-25) failed: %v", err)
+		}
+		t.Cleanup(stop)
+		return p, w, w.ax.adapter.(*uiaBridge), func() {
+			uiaDrainPools(t)
+			stop()
+			uiaAssertPoolsEmpty(t)
+		}
+	}
+
+	// Case 1: ClearAnnouncements + Announce("C") re-entering during S_OK keeps "C".
+	t.Run("ClearAndReannounceDuringPrimarySuccess", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		p, w, _, cleanup := newHarness(t)
+		defer cleanup()
+		var sent []string
+		uiaRaiseNotificationEventFn = func(_ uintptr, _, _ int32, msg, _ string) uint32 {
+			sent = append(sent, msg)
+			if msg == "A" {
+				w.clearAccessibilityAnnouncements()
+				if res := w.Announce("C", false); res != platform.AnnounceDelivered {
+					t.Errorf("re-entrant Announce(C) = %v", res)
+				}
+			}
+			return 0
+		}
+		if res := w.Announce("A", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce(A) = %v", res)
+		}
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		want := []string{"A", "C"}
+		if !slices.Equal(sent, want) {
+			t.Fatalf("primary sent = %v, want %v", sent, want)
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+
+	// Case 2: ClearAnnouncements during E_NOTIMPL on an already-empty queue bumps
+	// clearGen so the popped item is not resurrected into the 1703 fallback.
+	t.Run("ClearDuringPrimaryENotImpl", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var primaryCalls, fallbackCalls int
+		uiaRaiseNotificationEventFn = func(_ uintptr, _, _ int32, _, _ string) uint32 {
+			primaryCalls++
+			w.clearAccessibilityAnnouncements()
+			return uiaENotImpl
+		}
+		uiaAnnounceRaiseAutoFn = func(_ uintptr, eventID int32) {
+			if eventID == uiaEventIDLiveRegionChanged {
+				fallbackCalls++
+			}
+		}
+		if res := w.Announce("Stale", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce(Stale) = %v", res)
+		}
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		if primaryCalls != 1 || fallbackCalls != 0 || !b.announce.forceFallback || b.Pending() {
+			t.Fatalf("ClearDuringPrimaryENotImpl unexpected: primary=%d fallback=%d force=%v pending=%v",
+				primaryCalls, fallbackCalls, b.announce.forceFallback, b.Pending())
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
+
+	// Case 3: E_NOTIMPL without ClearAnnouncements pushes the item back ahead of
+	// queued announcements and delivers both in order via the 1703 fallback slot.
+	t.Run("ENotImplWithoutClearRequeuesFront", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		p, w, b, cleanup := newHarness(t)
+		defer cleanup()
+		var primaryCalls int
+		var regions []string
+		uiaRaiseNotificationEventFn = func(_ uintptr, _, _ int32, _, _ string) uint32 {
+			primaryCalls++
+			return uiaENotImpl
+		}
+		uiaAnnounceRaiseAutoFn = func(_ uintptr, eventID int32) {
+			if eventID == uiaEventIDLiveRegionChanged {
+				regions = append(regions, b.announce.lastFallbackMsg)
+			}
+		}
+		if res := w.Announce("A", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce(A) = %v", res)
+		}
+		if res := w.Announce("B", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce(B) = %v", res)
+		}
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		want := []string{"A", "B"}
+		if primaryCalls != 1 || !b.announce.forceFallback || !slices.Equal(regions, want) {
+			t.Fatalf("ENotImplWithoutClearRequeuesFront unexpected: primary=%d force=%v regions=%v want=%v",
+				primaryCalls, b.announce.forceFallback, regions, want)
+		}
+		w.Close()
+		p.flushPendingDestroys()
+		p.flushAccessibility()
+	})
 }

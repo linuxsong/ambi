@@ -223,4 +223,26 @@ func TestUIADiffABSnapshotsExactAllowlistAndUnused(t *testing.T) {
 			t.Fatalf("fallback pairing missing %q:\n%s", want, fPair)
 		}
 	}
+
+	// Swapped sibling order must fail with child_order mismatch.
+	swapped := baseABFixture()
+	swapped.Root.Children[0], swapped.Root.Children[1] = swapped.Root.Children[1], swapped.Root.Children[0]
+	repSwap := uiaDiffABSnapshots(baseABFixture(), swapped, nil)
+	if !strings.Contains(repSwap.format(), "field=child_order") {
+		t.Fatalf("expected child_order mismatch for swapped siblings:\n%s", repSwap.format())
+	}
+
+	// WantNative constraint must reject a mismatched native value even when (Key, Field) matches.
+	wantBase := baseABFixture()
+	wantNative := baseABFixture()
+	wantNative.Root.Children[1].HeadingLevel = 80053
+	repWant := uiaDiffABSnapshots(wantBase, wantNative, []uiaABAllowlistEntry{
+		{Key: "id:h1", Field: "heading_level", WantNative: "80051", Reason: "must stay H1"},
+	})
+	if repWant.ok() || !strings.Contains(repWant.format(), "MISMATCH key=id:h1 field=heading_level baseline=80051 native=80053") {
+		t.Fatalf("WantNative mismatch must fail:\n%s", repWant.format())
+	}
+	if len(repWant.Allowlisted) != 0 || len(repWant.UnusedAllowlist) != 1 {
+		t.Fatalf("unexpected allowlist stats for WantNative mismatch: allow=%+v unused=%+v", repWant.Allowlisted, repWant.UnusedAllowlist)
+	}
 }

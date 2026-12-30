@@ -455,15 +455,23 @@ func (b *uiaBridge) Announce(message string, assertive bool) {
 }
 
 func (b *uiaBridge) ClearAnnouncements() {
-	if !b.announce.clear() {
+	b.announce.clearQueue()
+	slot := b.announce.liveFallbackSlot
+	if slot == nil || slot.retired {
+		b.announce.liveFallbackSlot = nil
+		b.announce.lastFallbackMsg = ""
 		return
 	}
-	if b.state == uiaBridgeClosed || b.tree.root == nil || b.tree.root.retired || b.w == nil || b.w.closed {
-		b.retireLiveFallbackSlot()
-		return
-	}
-	if b.w.p != nil && !b.w.p.axFlushing {
-		b.w.scheduleAccessibilityFlush()
+	removedRID := slot.runtimeID
+	exposed := slot.comBase != 0
+	// Retire immediately into a *uiaRetiredNode tombstone (matching applyStagedRoot)
+	// so inbound Navigate/GetPropertyValue see removal before ChildRemoved flushes.
+	b.retireLiveFallbackSlot()
+	if exposed && b.Publishes() && b.tree.root != nil && !b.tree.root.retired && b.w != nil && !b.w.closed {
+		b.announce.pendingRemovedRID = removedRID
+		if b.w.p != nil && !b.w.p.axFlushing {
+			b.w.scheduleAccessibilityFlush()
+		}
 	}
 }
 
@@ -849,8 +857,13 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 			clear(b.eventQueue)
 			b.eventQueue = b.eventQueue[:0]
 			b.announce.clearQueue()
+			b.announce.pendingRemovedRID = 0
 			b.retireLiveFallbackSlot()
 			return false
+		}
+		if b.announce.pendingRemovedRID != 0 {
+			b.flushFallbackRetire()
+			continue
 		}
 		if len(b.eventQueue) > 0 {
 			ev := b.popEvent()
@@ -874,7 +887,11 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 			uiaNodeReleaseBase(base)
 			continue
 		}
-		b.flushNextAnnouncement(w, kit)
+		if w.hidden {
+			b.announce.clearQueue()
+			return false
+		}
+		b.flushNextAnnouncement()
 	}
 	return false
 }
@@ -982,6 +999,7 @@ func (b *uiaBridge) Close() {
 	// Retire the 1703 fallback slot before tree.root so its tombstone retains
 	// a live rootBase strong reference and pools drain cleanly child-first.
 	b.announce.clearQueue()
+	b.announce.pendingRemovedRID = 0
 	b.retireLiveFallbackSlot()
 	for key, rec := range b.tree.nodes {
 		delete(b.tree.nodes, key)
@@ -1369,6 +1387,9 @@ func (n *uiaBridgeNode) fragmentSetFocus() uint32 {
 	b, rec, ok := n.liveReady()
 	if !ok {
 		return hrUIAElementNotAvailable
+	}
+	if rec == b.announce.liveFallbackSlot {
+		return uiaEInvalidOperation
 	}
 	dispatch, noop, hr := uiaPlanSetFocus(&rec.pat, rec.key.id, b.effectiveFocused(), rec.key == b.tree.focusKey)
 	if hr != 0 || noop {

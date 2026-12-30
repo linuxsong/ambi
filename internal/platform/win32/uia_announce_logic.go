@@ -20,23 +20,28 @@ type uiaAnnouncement struct {
 	assertive bool
 }
 
-type uiaFallbackActionKind uint8
+type uiaFallbackStep uint8
 
 const (
-	uiaFallbackNone uiaFallbackActionKind = iota
+	uiaFallbackNone uiaFallbackStep = iota
 	uiaFallbackAttach
-	uiaFallbackClear
-	uiaFallbackEmit
+	uiaFallbackClearName
+	uiaFallbackClearLive
+	uiaFallbackEmitName
+	uiaFallbackEmitLive
+	uiaFallbackEmitRegion
 )
 
 // uiaAnnounceState is the single converged state field on uiaBridge for
 // outbound announcements (Win10 1709+ NotificationEvent queue and the lazy
-// Win10 1703 RawView trailing live-region fallback slot).
+// Win10 1703 trailing live-region fallback slot).
 type uiaAnnounceState struct {
 	queue             []uiaAnnouncement
 	liveFallbackSlot  *uiaNodeRecord
 	lastFallbackMsg   string
-	retireSlotPending bool
+	pendingRemovedRID int32
+	clearGen          uint32
+	forceFallback     bool
 }
 
 func (s *uiaAnnounceState) enqueue(message string, assertive bool) {
@@ -46,30 +51,24 @@ func (s *uiaAnnounceState) enqueue(message string, assertive bool) {
 	s.queue = append(s.queue, uiaAnnouncement{message: message, assertive: assertive})
 }
 
+func (s *uiaAnnounceState) pushFront(item uiaAnnouncement) {
+	if item.message == "" {
+		return
+	}
+	s.queue = append(s.queue, uiaAnnouncement{})
+	copy(s.queue[1:], s.queue)
+	s.queue[0] = item
+}
+
 func (s *uiaAnnounceState) clearQueue() {
+	// Always bump clearGen even when the queue is already empty so an in-flight
+	// primary raiseRootNotification never resurrects a popped item on E_NOTIMPL.
+	s.clearGen++
 	if len(s.queue) == 0 {
 		return
 	}
 	clear(s.queue)
 	s.queue = nil
-}
-
-// clear drops queued announcements and flags an active 1703 fallback slot for
-// deferred ChildRemoved + retirement at the next UI safe point. It returns true
-// only when retireSlotPending transitions from false to true.
-func (s *uiaAnnounceState) clear() bool {
-	s.clearQueue()
-	if s.liveFallbackSlot == nil || s.liveFallbackSlot.retired {
-		s.liveFallbackSlot = nil
-		s.lastFallbackMsg = ""
-		s.retireSlotPending = false
-		return false
-	}
-	if s.retireSlotPending {
-		return false
-	}
-	s.retireSlotPending = true
-	return true
 }
 
 func (s *uiaAnnounceState) pop() (uiaAnnouncement, bool) {
@@ -89,32 +88,42 @@ func (s *uiaAnnounceState) pop() (uiaAnnouncement, bool) {
 	return item, true
 }
 
-func (s *uiaAnnounceState) needsFallbackRetire() bool {
-	return s.retireSlotPending && s.liveFallbackSlot != nil && !s.liveFallbackSlot.retired
-}
-
 func (s *uiaAnnounceState) hasPending() bool {
-	return len(s.queue) > 0 || s.needsFallbackRetire()
+	return len(s.queue) > 0 || s.pendingRemovedRID != 0
 }
 
-// fallbackSlotActive reports whether the 1703 fallback slot is currently
-// visible in the RawView tail. Pending removals hide it immediately while
-// keeping its COM shell alive until ChildRemoved finishes outbound delivery.
 func (s *uiaAnnounceState) fallbackSlotActive() bool {
-	return s.liveFallbackSlot != nil && !s.liveFallbackSlot.retired && !s.retireSlotPending
+	return s.liveFallbackSlot != nil && !s.liveFallbackSlot.retired
 }
 
-func (s *uiaAnnounceState) planFallbackStep() uiaFallbackActionKind {
+// planFallbackStep derives the single next outbound UIA call solely from
+// liveFallbackSlot props, lastFallbackMsg, and queue[0], enabling safe-point
+// re-checks after every single outbound step.
+func (s *uiaAnnounceState) planFallbackStep() uiaFallbackStep {
 	if len(s.queue) == 0 {
 		return uiaFallbackNone
 	}
-	if s.liveFallbackSlot == nil || s.liveFallbackSlot.retired {
+	slot := s.liveFallbackSlot
+	if slot == nil || slot.retired {
 		return uiaFallbackAttach
 	}
-	if s.lastFallbackMsg == s.queue[0].message {
-		return uiaFallbackClear
+	cur := s.queue[0]
+	if s.lastFallbackMsg == cur.message {
+		if slot.props.name != "" {
+			return uiaFallbackClearName
+		}
+		if slot.props.liveSetting != uiaLiveSettingOff {
+			return uiaFallbackClearLive
+		}
 	}
-	return uiaFallbackEmit
+	targetLive := uiaLiveSettingForAssertive(cur.assertive)
+	if slot.props.name != cur.message {
+		return uiaFallbackEmitName
+	}
+	if slot.props.liveSetting != targetLive {
+		return uiaFallbackEmitLive
+	}
+	return uiaFallbackEmitRegion
 }
 
 func uiaNotificationParams(assertive bool) (kind, processing int32, activityID string) {
@@ -132,14 +141,20 @@ func uiaLiveSettingForAssertive(assertive bool) int32 {
 	return uiaLiveSettingPolite
 }
 
+// uiaLiveFallbackProps configures the lazy Win10 1703 status live-region slot.
+// Both isControl and isContent must be true: Win11 UIAutomationCore retargets
+// LiveRegionChanged from IsControlElement=false nodes up to the window root on
+// default TreeScope_Subtree subscriptions (dropping Name and LiveSetting), and
+// Chromium, Gecko, AccessKit Windows, and uia_tree.go all mark status controls
+// as control+content elements.
 func uiaLiveFallbackProps(message string, liveSetting int32) uiaNodeProps {
 	return uiaNodeProps{
 		role:           "status",
 		controlType:    uiaControlTypeGroup,
 		name:           message,
 		ariaRole:       "status",
-		isControl:      false,
-		isContent:      false,
+		isControl:      true,
+		isContent:      true,
 		isEnabled:      true,
 		isDataValid:    true,
 		offscreen:      true,
@@ -148,8 +163,8 @@ func uiaLiveFallbackProps(message string, liveSetting int32) uiaNodeProps {
 	}
 }
 
-// uiaNavigateWithTrailingSlot symmetrically appends slot as the final RawView
-// child of tree.root without mutating tree.root.children or uia_tree.go.
+// uiaNavigateWithTrailingSlot symmetrically appends slot as the final child of
+// tree.root without mutating tree.root.children or uia_tree.go.
 func uiaNavigateWithTrailingSlot(tree *uiaTree, slot, rec *uiaNodeRecord, direction int32) *uiaNodeRecord {
 	if tree == nil || rec == nil || rec.retired {
 		return nil

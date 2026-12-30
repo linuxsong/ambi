@@ -95,9 +95,9 @@ function hasLoneSurrogate(str) {
 }
 
 function isWellFormedUTF8WithinLimit(str, limit) {
-  if (typeof str !== "string") return false;
+  if (typeof str !== "string" || str.length > limit) return false;
   const wellFormed = typeof str.isWellFormed === "function" ? str.isWellFormed() : !hasLoneSurrogate(str);
-  if (!wellFormed || str.length > limit) return false;
+  if (!wellFormed) return false;
   if (str.length * 3 <= limit) return true;
   return utf8ByteLength(str) <= limit;
 }

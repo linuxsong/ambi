@@ -747,6 +747,9 @@ func (s *webHostState) resolveInboundEvent(ev webHostWireEvent) (string, platfor
 	}
 	switch ev.kind {
 	case platform.WebViewEventLoad:
+		// D4-b (v1 policy A): cross-origin loads cannot expose contentWindow.location.href
+		// under SOP, so the host falls back to the last validated navigate URL. Treat URL as
+		// informational/non-empty only and never use it for security or origin attribution.
 		if ev.url == "" || len(ev.url) > MaxWebViewURLBytes || !utf8.ValidString(ev.url) || hasASCIIControlOrSpace(ev.url) {
 			return "", platform.WebViewEvent{}, false
 		}

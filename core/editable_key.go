@@ -21,6 +21,23 @@ func (r *inputRouter) resolveLiveEditable(id NodeID) *RenderNode {
 	return n
 }
 
+func hasTextInputHandler(fn *RenderNode) bool {
+	return fn != nil && fn.kind == kindDiv && fn.flags&(flagDead|flagDisabled) == 0 &&
+		fn.cold != nil && fn.cold.interact != nil && fn.cold.interact.onTextInput != nil
+}
+
+func hasPasteHandler(fn *RenderNode) bool {
+	return fn != nil && fn.kind == kindDiv && fn.flags&(flagDead|flagDisabled) == 0 &&
+		fn.cold != nil && fn.cold.interact != nil && fn.cold.interact.onPaste != nil
+}
+
+func printableKeyText(ev KeyEvent) string {
+	if ev.Key == KeySpace && ev.Text == "" && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
+		return " "
+	}
+	return ev.Text
+}
+
 func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	r := &w.input
 	in := pendingInput{kind: inputKindPaste, paste: pd}
@@ -55,21 +72,31 @@ func (w *Window) dispatchPasteEvent(pd platform.PasteData) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
 	}
-	fn := r.resolveLiveEditable(w.focus.nodeID)
-	if fn == nil || fn.cold.editable.spec.ReadOnly {
+	if fn := r.resolveLiveEditable(w.focus.nodeID); fn != nil {
+		if fn.cold.editable.spec.ReadOnly {
+			return
+		}
+		// Cancel any earlier in-flight asynchronous Mod+V reads so the newer
+		// synchronous deliverPaste never races or reorders behind stale reads.
+		w.bumpActiveEditPasteEpoch()
+		st := fn.cold.editable.state
+		w.applyEditablePastePayload(t, pasteContext{
+			targetID: fn.id,
+			state:    st,
+			epoch:    w.focus.activeEdit.pasteEpoch,
+			editRev:  st.pasteEditRev,
+			focusSeq: w.focus.pendingSeq,
+		}, pd.Text)
 		return
 	}
-	// Cancel any earlier in-flight asynchronous Mod+V reads so the newer
-	// synchronous deliverPaste never races or reorders behind stale reads.
-	w.bumpActiveEditPasteEpoch()
-	st := fn.cold.editable.state
-	w.applyEditablePastePayload(t, pasteContext{
-		targetID: fn.id,
-		state:    st,
-		epoch:    w.focus.activeEdit.pasteEpoch,
-		editRev:  st.pasteEditRev,
-		focusSeq: w.focus.pendingSeq,
-	}, pd.Text)
+	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasPasteHandler(divFn) {
+		w.bumpActiveEditPasteEpoch()
+		w.applyDivPastePayload(t, pasteContext{
+			targetID: divFn.id,
+			epoch:    w.focus.nextPasteEpoch,
+			focusSeq: w.focus.pendingSeq,
+		}, pd.Text)
+	}
 }
 
 func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
@@ -94,7 +121,11 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 		r.popInputKind(prevKind)
 	}()
 	if t := r.tree(); t != nil {
-		w.applyEditablePastePayload(t, ap.pasteContext, ap.text)
+		if ap.state == nil {
+			w.applyDivPastePayload(t, ap.pasteContext, ap.text)
+		} else {
+			w.applyEditablePastePayload(t, ap.pasteContext, ap.text)
+		}
 	}
 	completed = true
 	return false
@@ -134,16 +165,27 @@ func (w *Window) dispatchTextEvent(s string) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
 	}
-	fn := r.resolveLiveEditable(w.focus.nodeID)
-	if fn == nil || fn.cold.editable.spec.ReadOnly {
+	if fn := r.resolveLiveEditable(w.focus.nodeID); fn != nil {
+		if fn.cold.editable.spec.ReadOnly {
+			return
+		}
+		merge := insertMergeKind(s)
+		if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == fn.cold.editable.state {
+			w.breakActiveCompositionExternal(t, fn.id)
+			merge = editMergeNone
+		}
+		w.applyEditableInsert(t, fn.id, s, merge)
 		return
 	}
-	merge := insertMergeKind(s)
-	if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == fn.cold.editable.state {
-		w.breakActiveCompositionExternal(t, fn.id)
-		merge = editMergeNone
+	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasTextInputHandler(divFn) {
+		if isAllLineBreakOrControl(s) {
+			return
+		}
+		cb := divFn.cold.interact.onTextInput
+		w.input.withNodeEventCx(t, divFn, func(cx *Cx) {
+			cb(cx, s)
+		})
 	}
-	w.applyEditableInsert(t, fn.id, s, merge)
 }
 
 func insertMergeKind(s string) editMergeKind {
@@ -199,14 +241,14 @@ func (w *Window) fireEditableCallbacksWithReveal(t *treeStore, targetID NodeID, 
 	})
 }
 
-func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
+func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) (handled, accepted bool, err error) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
-		return false
+		return false, false, nil
 	}
 	ec := fn.cold.editable
 	if ec.spec.ReadOnly {
-		return true
+		return true, false, nil
 	}
 	state := ec.state
 	oldSel := state.sel
@@ -214,17 +256,24 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 	allowTab := multi || ec.spec.AcceptsTab
 	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab, merge)
 	if err != nil {
-		w.reportWindowError(err)
-		return true
+		return true, false, err
 	}
 	if !accepted {
-		return true
+		return true, false, nil
 	}
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
-	return true
+	return true, true, nil
+}
+
+func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
+	handled, _, err := w.applyEditableEditResult(t, targetID, rng, inserted, merge)
+	if err != nil {
+		w.reportWindowError(err)
+	}
+	return handled
 }
 
 func (w *Window) applyEditableInsert(t *treeStore, targetID NodeID, inserted string, merge editMergeKind) bool {
@@ -346,7 +395,7 @@ func isSinglePrintableKey(k KeyName) bool {
 
 // shouldProtectEditableTextKey prevents L4 global bindings from stealing
 // plain/Shift Space or single printable character keys from a focused writable
-// EditableText, even when KeyEvent.Text is empty (D3980).
+// EditableText or Div with OnTextInput, even when KeyEvent.Text is empty (D3980).
 func (w *Window) shouldProtectEditableTextKey(focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
 	if w.focus.pendingSeq != focusSeqBefore {
 		return false
@@ -357,8 +406,10 @@ func (w *Window) shouldProtectEditableTextKey(focusedID NodeID, focusSeqBefore u
 	if ev.Key != KeySpace && !isSinglePrintableKey(ev.Key) {
 		return false
 	}
-	fn := w.input.resolveLiveEditable(focusedID)
-	return fn != nil && !fn.cold.editable.spec.ReadOnly
+	if fn := w.input.resolveLiveEditable(focusedID); fn != nil {
+		return !fn.cold.editable.spec.ReadOnly
+	}
+	return hasTextInputHandler(w.input.resolveLiveKeyTarget(focusedID))
 }
 
 func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCold, outdent bool) bool {
@@ -397,9 +448,11 @@ func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, foc
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
 		return false
 	}
+	mod := modKeyForOS(goos)
+	word := wordModForOS(goos)
 	fn := w.input.resolveLiveEditable(focusedID)
 	if fn == nil {
-		return false
+		return w.dispatchKeyL15Div(t, focusedID, ev, mod, goos)
 	}
 	ec := fn.cold.editable
 	// Escape always bubbles to L3.5/L5 without entering text filtering.
@@ -413,8 +466,6 @@ func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, foc
 		}
 		return w.handleEditableTab(t, fn.id, ec, ev.Modifiers == ModifierShift)
 	}
-	mod := modKeyForOS(goos)
-	word := wordModForOS(goos)
 	if ev.Modifiers == mod {
 		if consumed := w.handleEditableModKeyForOS(t, fn, ec, ev.Key, goos); consumed {
 			return true
@@ -432,10 +483,7 @@ func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, foc
 	if isEditableNonTextKey(ev.Key) {
 		return false
 	}
-	textIn := ev.Text
-	if ev.Key == KeySpace && textIn == "" && ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) == 0 {
-		textIn = " "
-	}
+	textIn := printableKeyText(ev)
 	if textIn == "" || !textInputModifiersAllowed(ev.Modifiers, goos) {
 		return false
 	}
@@ -450,6 +498,36 @@ func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, foc
 		return false
 	}
 	return w.applyEditableInsert(t, fn.id, textIn, insertMergeKind(textIn))
+}
+
+func (w *Window) dispatchKeyL15Div(t *treeStore, focusedID NodeID, ev KeyEvent, mod Modifiers, goos string) bool {
+	divFn := w.input.resolveLiveKeyTarget(focusedID)
+	if divFn == nil || divFn.kind != kindDiv {
+		return false
+	}
+	if ev.Modifiers == mod && ev.Key == "v" && hasPasteHandler(divFn) {
+		w.handleDivPaste(divFn)
+		return true
+	}
+	if !hasTextInputHandler(divFn) || isEditableNonTextKey(ev.Key) {
+		return false
+	}
+	textIn := printableKeyText(ev)
+	if textIn == "" || !textInputModifiersAllowed(ev.Modifiers, goos) {
+		return false
+	}
+	if !utf8.ValidString(textIn) {
+		w.reportWindowError(errInvalidUTF8Text)
+		return true
+	}
+	if isAllLineBreakOrControl(textIn) {
+		return false
+	}
+	cb := divFn.cold.interact.onTextInput
+	w.input.withNodeEventCx(t, divFn, func(cx *Cx) {
+		cb(cx, textIn)
+	})
+	return true
 }
 
 func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editableCold, key KeyName) bool {
@@ -559,12 +637,20 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 }
 
 func (w *Window) isPasteContextValid(pc pasteContext) bool {
-	return pc.state != nil &&
-		w.isVisibleActive() &&
-		w.focus.pendingSeq == pc.focusSeq &&
-		w.focus.pending.kind == focusIntentNone &&
-		w.focus.nodeID == pc.targetID &&
-		w.focus.activeEdit.pasteEpoch == pc.epoch &&
+	if !w.isVisibleActive() ||
+		w.focus.pendingSeq != pc.focusSeq ||
+		w.focus.pending.kind != focusIntentNone ||
+		w.focus.nodeID != pc.targetID {
+		return false
+	}
+	if pc.state == nil {
+		t := w.input.tree()
+		return t != nil &&
+			w.focus.nextPasteEpoch == pc.epoch &&
+			nodeEligibleForKeyInput(t, t.arena.resolve(pc.targetID)) &&
+			hasPasteHandler(t.arena.resolve(pc.targetID))
+	}
+	return w.focus.activeEdit.pasteEpoch == pc.epoch &&
 		pc.state.pasteEditRev == pc.editRev
 }
 
@@ -609,18 +695,10 @@ func (w *Window) popPasteQueueHead() *asyncPasteEntry {
 	return head
 }
 
-func (w *Window) handleEditablePaste(fn *RenderNode, ec *editableCold) {
+func (w *Window) enqueueAsyncPaste(targetID NodeID, pc pasteContext) {
 	w.pruneInvalidPasteQueue()
-	entry := &asyncPasteEntry{
-		ctx: pasteContext{
-			targetID: fn.id,
-			state:    ec.state,
-			epoch:    w.focus.activeEdit.pasteEpoch,
-			editRev:  ec.state.pasteEditRev,
-			focusSeq: w.focus.pendingSeq,
-		},
-	}
-	op := w.app.newClipboardReadOpForWindow(w, fn.id, nil, w.async.ensureCtx(), DataFormatText, func(pkg DataPackage, err error) {
+	entry := &asyncPasteEntry{ctx: pc}
+	op := w.app.newClipboardReadOpForWindow(w, targetID, nil, w.async.ensureCtx(), DataFormatText, func(pkg DataPackage, err error) {
 		w.onEditablePasteReadDone(entry, pkg, err)
 	})
 	if op == nil {
@@ -629,6 +707,38 @@ func (w *Window) handleEditablePaste(fn *RenderNode, ec *editableCold) {
 	entry.op = op
 	w.async.pasteQueue = append(w.async.pasteQueue, entry)
 	w.app.startClipboardRead(op)
+}
+
+func (w *Window) handleEditablePaste(fn *RenderNode, ec *editableCold) {
+	w.enqueueAsyncPaste(fn.id, pasteContext{
+		targetID: fn.id,
+		state:    ec.state,
+		epoch:    w.focus.activeEdit.pasteEpoch,
+		editRev:  ec.state.pasteEditRev,
+		focusSeq: w.focus.pendingSeq,
+	})
+}
+
+func (w *Window) handleDivPaste(fn *RenderNode) {
+	w.enqueueAsyncPaste(fn.id, pasteContext{
+		targetID: fn.id,
+		epoch:    w.focus.nextPasteEpoch,
+		focusSeq: w.focus.pendingSeq,
+	})
+}
+
+func (w *Window) applyDivPastePayload(t *treeStore, pc pasteContext, clipText string) {
+	if !w.isPasteContextValid(pc) {
+		return
+	}
+	fn := w.input.resolveLiveKeyTarget(pc.targetID)
+	if !hasPasteHandler(fn) {
+		return
+	}
+	cb := fn.cold.interact.onPaste
+	w.input.withNodeEventCx(t, fn, func(cx *Cx) {
+		_ = cb(cx, PasteEvent{Text: clipText})
+	})
 }
 
 func (w *Window) onEditablePasteReadDone(entry *asyncPasteEntry, pkg DataPackage, err error) {

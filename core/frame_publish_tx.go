@@ -21,10 +21,8 @@ type framePublishScratch struct {
 	refsChanged       bool
 	stagedTextStates  map[*TextFieldState]NodeID
 	nextTextHosts     map[*TextFieldState]textFieldHostEntry
-	textReady         bool
 	textChanged       bool
 	stagedScrollCtrls map[*ScrollController]NodeID
-	scrollReady       bool
 	scrollChanged     bool
 	idScratch         idIndexScratch
 	semScratch        semExportScratch
@@ -37,10 +35,8 @@ func (s *framePublishScratch) reset() {
 	s.refsChanged = false
 	clear(s.stagedTextStates)
 	clear(s.nextTextHosts)
-	s.textReady = false
 	s.textChanged = false
 	clear(s.stagedScrollCtrls)
-	s.scrollReady = false
 	s.scrollChanged = false
 	s.idScratch.reset()
 	s.semScratch.reset()
@@ -251,20 +247,26 @@ type pinnedRowTxEntry struct {
 	wasInDirtyPrev bool
 }
 
+type virtualRowAnimTxEntry struct {
+	moving  bool
+	delayAt time.Time
+}
+
 type styleFrameTx struct {
-	active              bool
-	effectActiveChanged bool
-	dynEntries          []dynStyleTxEntry
-	dynIndex            map[NodeID]int
-	animEntries         []animTxEntry
-	animIndex           map[NodeID]int
-	paintAnimPool       map[NodeID]paintAnimTxEntry
-	pinnedEntries       []pinnedRowTxEntry
-	pinnedIndex         map[NodeID]int
-	presentedNodes      []NodeID
-	presentedSeen       map[NodeID]struct{}
-	themeShells         []*RenderNode
-	overlayTextHosts    []*RenderNode
+	active               bool
+	effectActiveChanged  bool
+	dynEntries           []dynStyleTxEntry
+	dynIndex             map[NodeID]int
+	animEntries          []animTxEntry
+	animIndex            map[NodeID]int
+	paintAnimPool        map[NodeID]paintAnimTxEntry
+	virtualRowSubEntries map[*nodeSubscriber]virtualRowAnimTxEntry
+	pinnedEntries        []pinnedRowTxEntry
+	pinnedIndex          map[NodeID]int
+	presentedNodes       []NodeID
+	presentedSeen        map[NodeID]struct{}
+	themeShells          []*RenderNode
+	overlayTextHosts     []*RenderNode
 }
 
 func (p *framePipeline) beforePublishStep(step int) {
@@ -301,6 +303,7 @@ func (p *framePipeline) clearStyleAnimTx() {
 	tx.animEntries = tx.animEntries[:0]
 	clear(tx.animIndex)
 	clear(tx.paintAnimPool)
+	clear(tx.virtualRowSubEntries)
 	clear(tx.pinnedEntries)
 	tx.pinnedEntries = tx.pinnedEntries[:0]
 	clear(tx.pinnedIndex)
@@ -466,6 +469,9 @@ func (p *framePipeline) rollbackStyleAnimTx(snapRestored []NodeID) []NodeID {
 				p.tree.markDirty(n, dirtyStyle)
 			}
 		}
+		if p.tree.canRecordAnimState() {
+			commitVirtualRowAnimPool(p.tree, tx.virtualRowSubEntries)
+		}
 		// Always arm durable pendingSync on rollback so the next successful non-skipPaint
 		// frame runs B.4 syncTreePresentedState to sweep stale theme shells and flags.
 		p.tree.presented.pendingSync = true
@@ -561,6 +567,39 @@ func (tx *styleFrameTx) recordPaintAnim(id NodeID, moving bool, delayAt time.Tim
 	}
 	tx.paintAnimPool[id] = paintAnimTxEntry{moving: moving, delayAt: delayAt}
 	return true
+}
+
+func (tx *styleFrameTx) clearVirtualRowAnim(sub *nodeSubscriber) {
+	if tx == nil || sub == nil || len(tx.virtualRowSubEntries) == 0 {
+		return
+	}
+	delete(tx.virtualRowSubEntries, sub)
+}
+
+func (p *framePipeline) stageVirtualRowAnim(sub *nodeSubscriber, moving bool, delayAt time.Time) {
+	if p == nil || p.tree == nil || sub == nil {
+		return
+	}
+	tx := &p.styleTx
+	if !tx.active {
+		if p.tree.canRecordAnimState() {
+			p.tree.anim.setVirtualRowMoving(sub, moving)
+			p.tree.anim.setVirtualRowDelayWake(sub, delayAt)
+		}
+		return
+	}
+	if !moving && delayAt.IsZero() {
+		_, staged := tx.virtualRowSubEntries[sub]
+		_, trackedMoving := p.tree.anim.virtualRowSubs[sub]
+		_, trackedDelay := p.tree.anim.virtualRowDelayWakes[sub]
+		if !staged && !trackedMoving && !trackedDelay {
+			return
+		}
+	}
+	if tx.virtualRowSubEntries == nil {
+		tx.virtualRowSubEntries = make(map[*nodeSubscriber]virtualRowAnimTxEntry, 4)
+	}
+	tx.virtualRowSubEntries[sub] = virtualRowAnimTxEntry{moving: moving, delayAt: delayAt}
 }
 
 func (tx *styleFrameTx) recordPresentedCandidate(n *RenderNode) {
@@ -676,8 +715,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	if p.canvasPaintTxActive {
 		p.rollbackCanvasPaintTx()
 	}
-	if st != nil && (st.hadPhase1 || st.phase1RefsPending || st.phase1TextPending || st.phase1ScrollPending ||
-		st.needLiveRefCommit || st.needLiveTextCommit || st.needLiveScrollCtrlCommit) {
+	if p.handleIndex.open || (st != nil && st.hadPhase1) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()
@@ -685,13 +723,16 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	snapRestored := p.rollbackStyleAnimTx(snapBuf[:0])
 	p.rollbackScrollFrameMutations(st, snapRestored)
 	p.rollbackOverlayPublishTx()
+	p.handleIndex.closeFrame()
 	if p.tree != nil {
+		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlays...)
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
+		p.syncFocusWithinChainIfNeeded()
 	}
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()

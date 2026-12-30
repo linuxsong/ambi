@@ -261,7 +261,8 @@ func (d *overflowDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return
 
 func (d *overflowDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
-		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "OverflowState")
+		owner := d.depOwner()
+		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "OverflowState")
 	}
 	return d.src.version
 }
@@ -605,6 +606,9 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 		c.overflow = &overflowCold{}
 	}
 	oc := c.overflow
+	if oc.state != nil && oc.state != elem.state {
+		st.removeSeenOverflowStateIfMatch(oc.state, node.id)
+	}
 	oc.state = elem.state
 	st.recordSeenOverflowState(elem.state, node.id)
 

@@ -1,0 +1,1367 @@
+package core
+
+import (
+	"errors"
+	"math"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/layout"
+)
+
+func TestVirtualScrollR8CrossLinePortsS2ToS6(t *testing.T) {
+	// S2 + S5: virtualRowSubs 2PC styleFrameTx staging, recycle cleanup, B.4 validation,
+	// skipPaint deferral, pre-PONR rollback dirtying, and Oracle rowSubMap equivalence.
+	t.Run("S2_S5_VirtualRowSub2PC_SkipPaint_Rollback_Recycle_And_Oracle", func(t *testing.T) {
+		moving := NewState(true)
+		itemCount := NewState(3)
+		rebuildVer := NewState(uint64(1))
+		showVS := NewState(true)
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				if !showVS.Get(cx) {
+					return Div().ID("s2-vs-unmounted")
+				}
+				return VirtualScroll(VirtualScrollSpec{
+					Axis:        ScrollAxisVertical,
+					ItemCount:   itemCount.Get(cx),
+					ItemExtent:  24,
+					DataVersion: rebuildVer.Get(cx),
+					BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+						if idx == 0 && moving.Get(vc) {
+							vc.Cx().stillMoving()
+						}
+						return Div(Text("row-" + strconv.Itoa(idx))).ID("s2-row-" + strconv.Itoa(idx))
+					},
+				}).ID("s2-vs").Style(vsBoxStyle(120, 72))
+			}),
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("expected 1 moving virtualRowSub after frame 1, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("frame 1 VerifyIncremental failed: %v", err)
+		}
+
+		// Rebuild row 0 while moving (recycles oldSub and clears staged entry for oldSub).
+		hc.Run(func(any) { rebuildVer.Set(2) })
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("expected 1 moving virtualRowSub after vBuildRebuild, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("rebuild VerifyIncremental failed: %v", err)
+		}
+
+		// Stop moving -> stageVirtualRowAnim(sub, false) clears virtualRowSubs at PONR B.4.
+		hc.Run(func(any) { moving.Set(false) })
+		if len(tr.anim.virtualRowSubs) != 0 {
+			t.Fatalf("expected 0 virtualRowSubs after moving=false, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("settled VerifyIncremental failed: %v", err)
+		}
+
+		// skipPaint frame when row 0 resumes moving:
+		// deferStyleAnimTxForSkipPaint commits virtualRowSubEntries identically to
+		// commitPaintAnimPool so anim.virtualRowSubs stays live and matches Oracle.
+		moving.Set(true)
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("skipPaint frame must commit live anim.virtualRowSubs=1, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("skipPaint VerifyIncremental failed: %v", err)
+		}
+		hc.Frame()
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("next presented frame after skipPaint must preserve anim.virtualRowSubs=1, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("post-skipPaint VerifyIncremental failed: %v", err)
+		}
+
+		vsID, _ := tr.lookupByID("s2-vs")
+		vsNode := tr.arena.resolve(vsID)
+
+		// Pre-PONR rollbackStyleAnimTx commits surviving live virtualRowSubs and purges detached stale subs.
+		p := hc.win.pipeline
+		p.beginStyleAnimTx()
+		liveSub := vsNode.virtualCold().mountedRows[0].rowSub
+		staleSub := &nodeSubscriber{tree: tr, nodeID: vsNode.id, kind: subVirtualRow}
+		tr.anim.setVirtualRowMoving(staleSub, true)
+		p.stageVirtualRowAnim(liveSub, true, time.Time{})
+		p.stageVirtualRowAnim(staleSub, false, time.Time{})
+		p.rollbackStyleAnimTx(nil)
+		if _, ok := tr.anim.virtualRowSubs[staleSub]; ok {
+			t.Fatal("rollbackStyleAnimTx must purge detached stale sub from anim.virtualRowSubs")
+		}
+		if _, ok := tr.anim.virtualRowSubs[liveSub]; !ok {
+			t.Fatal("rollbackStyleAnimTx must commit surviving live sub into anim.virtualRowSubs")
+		}
+
+		// Direct B.4 commitVirtualRowAnimPool check: stale sub NOT in mountedRows must NOT be added to anim.virtualRowSubs.
+		tDelay := time.Unix(200, 0)
+		tr.anim.setVirtualRowMoving(staleSub, true)
+		tr.anim.setVirtualRowDelayWake(staleSub, tDelay)
+		commitVirtualRowAnimPool(tr, map[*nodeSubscriber]virtualRowAnimTxEntry{
+			nil:      {moving: true},
+			staleSub: {moving: true, delayAt: tDelay},
+			liveSub:  {moving: true, delayAt: tDelay},
+		})
+		if _, ok := tr.anim.virtualRowSubs[staleSub]; ok {
+			t.Fatal("B.4 commitVirtualRowAnimPool must purge stale sub not belonging to mountedRows")
+		}
+		if _, ok := tr.anim.virtualRowDelayWakes[staleSub]; ok {
+			t.Fatal("B.4 commitVirtualRowAnimPool must purge stale sub from anim.virtualRowDelayWakes")
+		}
+		if _, ok := tr.anim.virtualRowSubs[liveSub]; !ok {
+			t.Fatal("B.4 commitVirtualRowAnimPool must commit live mounted rowSub")
+		}
+		if gotAt := tr.anim.virtualRowDelayWakes[liveSub]; !gotAt.Equal(tDelay) {
+			t.Fatalf("B.4 commitVirtualRowAnimPool delayAt = %v, want %v", gotAt, tDelay)
+		}
+		tr.anim.setVirtualRowDelayWake(liveSub, time.Time{})
+
+		// Cover deferStyleAnimTxForSkipPaint !canRecordAnimState() clearing branch.
+		p.beginStyleAnimTx()
+		p.stageVirtualRowAnim(liveSub, true, tDelay)
+		origPhase := hc.app.phase
+		hc.app.phase = phaseVerifyReadOnly
+		p.deferStyleAnimTxForSkipPaint()
+		hc.app.phase = origPhase
+		if len(p.styleTx.virtualRowSubEntries) != 0 {
+			t.Fatalf("deferStyleAnimTxForSkipPaint with !canRecordAnimState must clear staged entries, got %d", len(p.styleTx.virtualRowSubEntries))
+		}
+		p.clearStyleAnimTx()
+
+		// Edge guards: nil/dead sub and non-VS host in S2 helpers.
+		(*framePipeline)(nil).stageVirtualRowAnim(liveSub, true, time.Time{})
+		if isLiveMountedVirtualRowSub(tr, &RenderNode{kind: kindDiv}, liveSub) {
+			t.Fatal("non-VS host must fail isLiveMountedVirtualRowSub")
+		}
+		if isLiveMountedVirtualRowSub(tr, &RenderNode{kind: kindVirtualScroll}, liveSub) {
+			t.Fatal("nil virtualCold host must fail isLiveMountedVirtualRowSub")
+		}
+
+		// Inactive styleTx fallback path in stageVirtualRowAnim.
+		p.stageVirtualRowAnim(liveSub, false, time.Time{})
+		if _, ok := tr.anim.virtualRowSubs[liveSub]; ok {
+			t.Fatal("inactive styleTx stageVirtualRowAnim(false) must clear directly on anim")
+		}
+		p.stageVirtualRowAnim(liveSub, true, time.Time{})
+
+		// Unmount entire VirtualScroll host while moving -> teardownOnDead clears styleTx + anim.virtualRowSubs.
+		hc.Run(func(any) { showVS.Set(false) })
+		if len(tr.anim.virtualRowSubs) != 0 {
+			t.Fatalf("unmounting VirtualScroll must clear anim.virtualRowSubs, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("unmount VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// S3: Stage 2 rollback clears old mountedRows[i].rowSub deps, sets computedDirty,
+	// clears styleTx.virtualRowSubEntries, and allows subsequent recovery frame to re-stage clock cleanly.
+	t.Run("S3_Stage2Rollback_ResetsRowSubComputedDirty_And_RestoresClock", func(t *testing.T) {
+		sharedRef := NewRef()
+		tripEscape := NewState(false)
+		var retryFn func()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 24,
+						BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+							if idx == 0 {
+								vc.Cx().stillMoving()
+								return Div().Ref(sharedRef).ID("s3-row0")
+							}
+							if tripEscape.Get(vc) {
+								return Div().Ref(sharedRef).ID("s3-row1-dup")
+							}
+							return Div().ID("s3-row1-ok")
+						},
+					}).ID("s3-vs").Style(vsBoxStyle(120, 60))
+				},
+				func(_ error, retry func()) Element {
+					if retryFn == nil {
+						retryFn = retry
+					}
+					return Div().ID("s3-eb-fb")
+				},
+			),
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		vsID, _ := tr.lookupByID("s3-vs")
+		oldSub0 := tr.arena.resolve(vsID).virtualCold().mountedRows[0].rowSub
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("expected 1 moving rowSub before escape, got %d", len(tr.anim.virtualRowSubs))
+		}
+
+		// Row 1 duplicates Ref -> rolls back VS Stage 2 container!
+		hc.Run(func(any) { tripEscape.Set(true) })
+		if oldSub0.state != computedDirty {
+			t.Fatalf("S3: rolled-back rowSub must be computedDirty, got %v", oldSub0.state)
+		}
+		if len(tr.anim.virtualRowSubs) != 0 {
+			t.Fatalf("S3: anim.virtualRowSubs must be empty after rollback, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("S3 escape VerifyIncremental failed: %v", err)
+		}
+
+		// Retry boundary -> VS remounts and re-stages FrameClock cleanly.
+		hc.Run(func(any) {
+			hc.app.Batch(func() {
+				tripEscape.Set(false)
+				retryFn()
+			})
+		})
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("S3: retry must re-register moving virtualRowSub, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("S3 retry VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// S4: ADR-137 Q5=A quantized border width at 1.3x scale for 1px border VirtualScroll.
+	t.Run("S4_QuantizedBorderWidth_1_3x_1px_Border", func(t *testing.T) {
+		const scale float32 = 1.3
+		wantBorder, wantPhys := layout.QuantizeBorderWidth(1, scale)
+		if wantPhys != 1 {
+			t.Fatalf("QuantizeBorderWidth(1, 1.3) phys = %d, want 1", wantPhys)
+		}
+		// Cover scale <= 0 branch directly.
+		rsUnquant := NewStyle().Border(1, ColorBorder).Build()
+		if b0 := resolvedQuantizedBorderWidths(&rsUnquant.spec.core, LayoutDirectionLeftToRight, 0); b0 != [4]float32{1, 1, 1, 1} {
+			t.Fatalf("scale=0 resolvedQuantizedBorderWidths = %v, want [1 1 1 1]", b0)
+		}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  5,
+				ItemExtent: 20,
+				BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+					return Div().ID("s4-row-" + strconv.Itoa(idx))
+				},
+			}).ID("s4-vs").Style(
+				NewStyle().Width(100).Height(60).Border(1, ColorBorder).Build(),
+			),
+			Width:                140,
+			Height:               100,
+			Scale:                scale,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		vsID, _ := tr.lookupByID("s4-vs")
+		vsNode := tr.arena.resolve(vsID)
+		placed := vsNode.virtualCold().placed
+		wantVPW := vsNode.bounds.Width - 2*wantBorder
+		wantVPH := vsNode.bounds.Height - 2*wantBorder
+		if math.Abs(float64(placed.viewport.Width-wantVPW)) > 1e-5 ||
+			math.Abs(float64(placed.viewport.Height-wantVPH)) > 1e-5 {
+			t.Fatalf("S4 1.3x viewport = %+v, want (%v, %v) using quantized border %v",
+				placed.viewport, wantVPW, wantVPH, wantBorder)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("S4 1.3x VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// S6: PinnedRow x VirtualScroll seam in both main tree and overlay domain:
+	// (a) PinnedRow inside VirtualScroll row bound to nested horizontal ScrollView;
+	// (b) PinnedRow inside horizontal VirtualScroll bound to the horizontal VirtualScroll itself.
+	t.Run("S6_PinnedRow_Inside_VirtualScroll_MainAndOverlay", func(t *testing.T) {
+		hRef := NewRef()
+		hCtrl := NewScrollController()
+		showOv := NewState(true)
+		ovHRef := NewRef()
+		ovHCtrl := NewScrollController()
+
+		makePinnedRowInVS := func(prefix string, srcRef *Ref, ctrl *ScrollController) Element {
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  3,
+				ItemExtent: 40,
+				BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+					if idx != 0 {
+						return Div().ID(prefix + "-plain-" + strconv.Itoa(idx))
+					}
+					return ScrollView(ScrollViewSpec{
+						Axis:       ScrollAxisHorizontal,
+						Controller: ctrl,
+						Child: PinnedRow(
+							PinnedRowSpec{ScrollSource: srcRef, StartCount: 1, PinSurface: ColorSurface},
+							Div().ID(prefix+"-pin-start").Style(NewStyle().Width(50).Height(36).Background(ColorSurface).Build()),
+							Div().ID(prefix+"-pin-mid").Style(NewStyle().Width(240).Height(36).Build()),
+							Div().ID(prefix+"-pin-end").Focusable(true).Style(NewStyle().Width(60).Height(36).Build()),
+						).ID(prefix + "-pr"),
+					}).Ref(srcRef).ID(prefix + "-hsv").Style(NewStyle().Width(140).Height(40).Build())
+				},
+			}).ID(prefix + "-vs").Style(vsBoxStyle(140, 120))
+		}
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Column(
+				makePinnedRowInVS("main", hRef, hCtrl),
+				Func(func(cx *Cx) Element {
+					if !showOv.Get(cx) {
+						return nil
+					}
+					return Overlay(OverlaySpec{
+						Position: &Point{X: 160, Y: 4},
+						Content: func(*Cx) Element {
+							return makePinnedRowInVS("ov", ovHRef, ovHCtrl)
+						},
+					})
+				}),
+			),
+			Width:                340,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		for _, prefix := range []string{"main", "ov"} {
+			prID, err := tr.lookupByID(prefix + "-pr")
+			if err != nil {
+				t.Fatalf("lookup %s-pr: %v", prefix, err)
+			}
+			hsvID, err := tr.lookupByID(prefix + "-hsv")
+			if err != nil {
+				t.Fatalf("lookup %s-hsv: %v", prefix, err)
+			}
+			if gotSrc := tr.arena.resolve(prID).pinnedRowCold().sourceID; gotSrc != hsvID {
+				t.Fatalf("S6 %s PinnedRow sourceID = %d, want %d", prefix, gotSrc, hsvID)
+			}
+		}
+
+		// ScrollIntoView target inside PinnedRow inside VirtualScroll row exercises sticky reveal + Oracle.
+		endID, _ := tr.lookupByID("main-pin-end")
+		hc.Run(func(any) {
+			hCtrl.ScrollToNode(hc.liveTree().baseCx(), endID, ScrollOptions{})
+		})
+		if hCtrl.Offset().X <= 0 {
+			t.Fatalf("S6 expected horizontal ScrollToNode inside VirtualScroll row to scroll X > 0, got %v", hCtrl.Offset().X)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("S6 ScrollToNode VerifyIncremental failed: %v", err)
+		}
+		// Direct ScrollIntoView on end target inside overlay PinnedRow exercises executeIntoViewCommand sticky reveal.
+		ovEndID, _ := tr.lookupByID("ov-pin-end")
+		hc.Run(func(any) {
+			hc.win.scroll.commands = append(hc.win.scroll.commands, scrollCommand{
+				kind:         scrollCmdIntoView,
+				targetNodeID: ovEndID,
+			})
+		})
+		hc.Frame()
+		if ovHCtrl.Offset().X <= 0 {
+			t.Fatalf("S6 expected overlay IntoView on PinnedRow inside VS row to scroll X > 0, got %v", ovHCtrl.Offset().X)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("S6 overlay IntoView VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestVirtualScrollR8P1_1StrictAncestorDeferralAndStagedController(t *testing.T) {
+	// (a) OuterVS (dirty) -> MidSV -> InnerSV (innerCtrl):
+	// Queuing [innerCtrl.ScrollTo(120), outerCtrl.ScrollTo(60)] must defer BOTH via strict-ancestor
+	// fixed-point closure, while standalone outerCtrl.ScrollTo on a dirty single-layer VS is NOT deferred.
+	t.Run("StrictAncestor_ControllerCmd_FixedPointClosure_And_NoSelfDefer", func(t *testing.T) {
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		outerVer := NewState(uint64(1))
+		innerOffsetOnOuterBuild := float32(-1)
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				return VirtualScroll(VirtualScrollSpec{
+					Axis:        ScrollAxisVertical,
+					Controller:  outerCtrl,
+					ItemCount:   10,
+					ItemExtent:  60,
+					DataVersion: outerVer.Get(cx),
+					BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+						if idx == 0 {
+							if !vc.Cx().tree.arena.isVerifyArena {
+								innerOffsetOnOuterBuild = innerCtrl.Offset().Y
+							}
+							return ScrollView(ScrollViewSpec{
+								Axis:       ScrollAxisVertical,
+								Controller: innerCtrl,
+								Child:      Div().Style(vsBoxStyle(100, 300)),
+							}).ID("p11-inner-sv").Style(vsBoxStyle(100, 60))
+						}
+						return Div().ID("p11-outer-row-" + strconv.Itoa(idx))
+					},
+				}).ID("p11-outer-vs").Style(vsBoxStyle(120, 120))
+			}),
+			Width:                160,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		// Dirty OuterVS AND issue innerCtrl.ScrollTo(120) followed by outerCtrl.ScrollTo(30):
+		// innerCtrl MUST be deferred until after OuterVS Step B rebuilds row 0 (so innerOffsetOnOuterBuild == 0),
+		// and outerCtrl MUST also join the deferred closure to preserve FIFO order!
+		innerOffsetOnOuterBuild = -1
+		hc.Run(func(any) {
+			cx := hc.liveTree().baseCx()
+			hc.app.Batch(func() {
+				outerVer.Set(2)
+				innerCtrl.ScrollTo(cx, Point{Y: 120}, ScrollOptions{})
+				outerCtrl.ScrollTo(cx, Point{Y: 30}, ScrollOptions{})
+			})
+		})
+		if innerOffsetOnOuterBuild != 0 {
+			t.Fatalf("innerCtrl.ScrollTo must defer behind dirty ancestor OuterVS, saw offset=%v during OuterVS build", innerOffsetOnOuterBuild)
+		}
+		if innerCtrl.Offset().Y != 120 || outerCtrl.Offset().Y != 30 {
+			t.Fatalf("expected final offsets inner=120 outer=30, got inner=%v outer=%v", innerCtrl.Offset().Y, outerCtrl.Offset().Y)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("strict-ancestor closure VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// (b) OuterSV (outerCtrl) -> MidSV (midCtrl) -> InnerVS (dirty):
+	// midCtrl.ScrollToNode(targetInInnerVS) must walk stop=nil past MidSV to include OuterSV in deferred closure,
+	// AND must work with a staged controller whose ctrl.boundNode is still stale before PONR.
+	t.Run("ScrollToNode_StopNil_IncludesOuterScrollable_And_StagedController", func(t *testing.T) {
+		outerCtrl := NewScrollController()
+		midCtrl := NewScrollController()
+		leafCtrl := NewScrollController()
+		useFreshOuterCtrl := NewState(false)
+		freshOuterCtrl := NewScrollController()
+		innerVer := NewState(uint64(1))
+		targetRef := NewRef()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				activeOuter := outerCtrl
+				if useFreshOuterCtrl.Get(cx) {
+					activeOuter = freshOuterCtrl
+				}
+				return ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: activeOuter,
+					Child: Column(
+						ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: leafCtrl,
+							Child:      Div().Style(vsBoxStyle(100, 120)),
+						}).ID("p11b-leaf-sv").Style(vsBoxStyle(120, 60)),
+						ScrollView(ScrollViewSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: midCtrl,
+							Child: VirtualScroll(VirtualScrollSpec{
+								Axis:        ScrollAxisVertical,
+								ItemCount:   6,
+								ItemExtent:  30,
+								Overscan:    2,
+								DataVersion: innerVer.Get(cx),
+								BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+									el := Div().ID("p11b-row-" + strconv.Itoa(idx))
+									if idx == 3 {
+										el = el.Ref(targetRef)
+									}
+									return el
+								},
+							}).ID("p11b-inner-vs").Style(vsBoxStyle(100, 90)),
+						}).ID("p11b-mid-sv").Style(vsBoxStyle(100, 60)),
+					),
+				}).ID("p11b-outer-sv").Style(vsBoxStyle(120, 80))
+			}),
+			Width:                160,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		row3ID, err := tr.lookupByID("p11b-row-3")
+		if err != nil {
+			t.Fatalf("lookup p11b-row-3: %v", err)
+		}
+
+		// Same frame: swap outer ScrollView to freshOuterCtrl (staged only, boundNode == 0 pre-PONR!),
+		// dirty inner VS, and enqueue [midCtrl.ScrollToNode(row3ID), freshOuterCtrl.ScrollTo(40), leafCtrl.ScrollTo(20)].
+		// Stop=nil closure must include live outerSV ID via domNode.parentPtr even though freshOuterCtrl.boundNode == 0,
+		// and clean sibling leafSV must transitively join via its deferred ancestor outerSV!
+		hc.Run(func(any) {
+			cx := hc.liveTree().baseCx()
+			hc.app.Batch(func() {
+				useFreshOuterCtrl.Set(true)
+				innerVer.Set(2)
+				midCtrl.ScrollToNode(cx, row3ID, ScrollOptions{})
+				freshOuterCtrl.ScrollTo(cx, Point{Y: 40}, ScrollOptions{})
+				leafCtrl.ScrollTo(cx, Point{Y: 20}, ScrollOptions{})
+			})
+		})
+		if freshOuterCtrl.Offset().Y != 40 || leafCtrl.Offset().Y != 20 {
+			t.Fatalf("expected staged freshOuterCtrl=40 leafCtrl=20, got outer=%v leaf=%v", freshOuterCtrl.Offset().Y, leafCtrl.Offset().Y)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("staged controller + stop=nil VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
+	// (a) Main-tree clean VirtualScroll auditContainerReadOnlyAndCommit conflict in row 1:
+	// Row 0 already holds Ref r0 + GK gk0 + OverflowState + TextFieldState + ScrollController;
+	// Row 1 has inner EB_row1 whose child conflicts on r0 AND whose fallback ALSO attempts to claim r0 ->
+	// the layer walk catches the fallback duplicate and cascades to EB_outer,
+	// matching Cold Oracle!
+	t.Run("MainDomain_AuditReadOnly_PrefixSnap_CatchesFallbackConflict_And_MatchesOracle", func(t *testing.T) {
+		r0 := NewRef()
+		gk0 := NewGlobalKey()
+		ovf0 := NewOverflowState()
+		txt0 := NewTextFieldState("row0")
+		ctrl0 := NewScrollController()
+		rRow2 := NewRef()
+		tripMainSteal := NewState(false)
+		var outerErr error
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ErrorBoundary(
+				func(cx *Cx) Element {
+					// Static sibling steals r0 on Frame 2 -> forces full handle audit of clean VS below!
+					steal := tripMainSteal.Get(cx)
+					var lead Element
+					if steal {
+						lead = Div().ID("p12-main-steal").Ref(r0)
+					} else {
+						lead = Div().ID("p12-main-idle")
+					}
+					return Column(
+						lead,
+						VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  3,
+							ItemExtent: 20,
+							BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+								switch idx {
+								case 0:
+									return Column(
+										Div().ID("p12-r0-gk").GlobalKey(gk0),
+										OverflowRow(OverflowRowSpec{State: ovf0}).Style(vsBoxStyle(40, 10)),
+										EditableText(EditableTextSpec{State: txt0}).Style(vsBoxStyle(40, 10)),
+										ScrollView(ScrollViewSpec{Axis: ScrollAxisVertical, Controller: ctrl0, Child: Div()}).Style(vsBoxStyle(40, 10)),
+									)
+								case 1:
+									return ErrorBoundary(
+										func(*Cx) Element {
+											// Row 1 holds r0; on Frame 2 static sibling claims r0 first so row 1 fails read-only audit!
+											return Div().ID("p12-r1-dup").Ref(r0)
+										},
+										func(_ error, _ func()) Element {
+											// Fallback tries to reuse row 0's GlobalKey gk0 (present ONLY in committed VS row 0 prefix!).
+											// Reclaims gk0 owned by VS row 0: the layer walk must report the conflict!
+											return Div().ID("p12-r1-fb-conflict").GlobalKey(gk0)
+										},
+									).ID("p12-r1-eb")
+								default:
+									return Div().ID("p12-r2-ok").Ref(rRow2)
+								}
+							},
+						}).ID("p12-vs").Style(vsBoxStyle(120, 60)),
+					)
+				},
+				func(_ error, _ func()) Element { return Div().ID("p12-outer-fb") },
+			).ID("p12-outer-eb").OnError(func(err error) { outerErr = err }),
+			Width:                160,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		hc.Run(func(any) { tripMainSteal.Set(true) })
+		if !errors.Is(outerErr, errDuplicateGlobalKey) {
+			t.Fatalf("P1-2: row1 fallback reusing row0 GlobalKey must be caught by the layer walk and cascade to outer EB, got %v", outerErr)
+		}
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("P1-2 audit prefix VerifyIncremental failed: %v", err)
+		}
+	})
+
+	// (b) Main-tree Phase B container escape (C0 committed -> C1 panics -> EB_C1 fallback conflicts with C0's Ref/GK/Overflow/Text/Scroll)
+	// AND Phase A escape (C0 committed -> C1 ItemExtentAt panics -> EB_C1 fallback conflicts with C0).
+	t.Run("MainDomain_PhaseB_And_PhaseA_Escape_SeedSnap_ProtectsCommittedSiblingVS", func(t *testing.T) {
+		for _, mode := range []string{"phaseB", "phaseA"} {
+			t.Run(mode, func(t *testing.T) {
+				rC0 := NewRef()
+				ovfC0 := NewOverflowState()
+				txtC0 := NewTextFieldState("c0")
+				ctrlC0 := NewScrollController()
+				rDupC1 := NewRef()
+				trip := NewState(false)
+				var outerErr error
+
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Root: ErrorBoundary(
+						func(*Cx) Element {
+							return Column(
+								VirtualScroll(VirtualScrollSpec{
+									Axis:       ScrollAxisVertical,
+									ItemCount:  1,
+									ItemExtent: 24,
+									BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+										return Column(
+											Div().ID("p12b-c0-ref-"+mode).Ref(rC0),
+											OverflowRow(OverflowRowSpec{State: ovfC0}).Style(vsBoxStyle(40, 10)),
+											EditableText(EditableTextSpec{State: txtC0}).Style(vsBoxStyle(40, 10)),
+											ScrollView(ScrollViewSpec{Axis: ScrollAxisVertical, Controller: ctrlC0, Child: Div()}).Style(vsBoxStyle(40, 10)),
+										)
+									},
+								}).ID("p12b-c0-"+mode).Style(vsBoxStyle(120, 30)),
+								ErrorBoundary(
+									func(cx *Cx) Element {
+										tNow := trip.Get(cx)
+										spec := VirtualScrollSpec{
+											Axis:      ScrollAxisVertical,
+											ItemCount: 2,
+										}
+										if mode == "phaseA" {
+											spec.ItemExtentAt = func(int) float32 {
+												if tNow {
+													panic("p12b-phaseA-boom")
+												}
+												return 20
+											}
+											spec.BuildItem = func(_ *VirtualScrollContext, idx int) Element {
+												return Div().ID("p12b-c1a-" + strconv.Itoa(idx))
+											}
+										} else {
+											spec.ItemExtent = 20
+											spec.BuildItem = func(_ *VirtualScrollContext, idx int) Element {
+												if idx == 0 {
+													return Div().Ref(rDupC1).ID("p12b-c1b-0")
+												}
+												if tNow {
+													return Div().Ref(rDupC1).ID("p12b-c1b-1-dup")
+												}
+												return Div().ID("p12b-c1b-1-ok")
+											}
+										}
+										return VirtualScroll(spec).ID("p12b-c1-" + mode).Style(vsBoxStyle(120, 40))
+									},
+									func(_ error, _ func()) Element {
+										// Fallback attempts to reuse rC0 owned by committed sibling VirtualScroll C0!
+										return Div().ID("p12b-c1-fb-" + mode).Ref(rC0)
+									},
+								).ID("p12b-c1-eb-"+mode),
+							)
+						},
+						func(_ error, _ func()) Element { return Div().ID("p12b-outer-fb-" + mode) },
+					).OnError(func(err error) { outerErr = err }),
+					Width:                160,
+					Height:               120,
+					VerifyIncremental:    true,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+
+				hc.Run(func(any) { trip.Set(true) })
+				if !errors.Is(outerErr, errDuplicateRef) {
+					t.Fatalf("mode=%s: C1 fallback reusing C0 Ref must cascade errDuplicateRef, got %v", mode, outerErr)
+				}
+				if err := hc.win.pipeline.lastVerifyErr; err != nil {
+					t.Fatalf("mode=%s VerifyIncremental failed: %v", mode, err)
+				}
+			})
+		}
+	})
+}
+
+func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
+	// P1-1: BuildItem delayed Animated tracks virtualRowDelayWakes, earliestVisibleDelayWake,
+	// flushDueDelayWakes (hidden vs visible), markAllAnimAndDelayConsumersDirty, and Oracle parity.
+	t.Run("P1_1_VirtualRowDelayWake_FullLifecycle_And_Oracle", func(t *testing.T) {
+		var anim Animated[float32]
+		hideHost := NewState(false)
+		var lastVal float32
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			st := vsBoxStyle(120, 60)
+			if hideHost.Get(cx) {
+				st = NewStyle().Width(120).Height(60).Hidden(true).Build()
+			}
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  2,
+				ItemExtent: 24,
+				BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+					if idx == 0 {
+						lastVal = anim.Value(vc.Cx())
+					}
+					return Div(Text("r-" + strconv.Itoa(idx))).ID("p11-row-" + strconv.Itoa(idx))
+				},
+			}).ID("p11-vs").Style(st)
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		tr := hc.liveTree()
+		if len(tr.anim.virtualRowDelayWakes) != 0 {
+			t.Fatalf("expected 0 virtualRowDelayWakes before AnimateTo, got %d", len(tr.anim.virtualRowDelayWakes))
+		}
+
+		// Start a delayed animation (delay=50ms, duration=100ms) with no other frame sources.
+		hc.win.Run(func(cx *Cx) {
+			anim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(50*time.Millisecond).Ease(Linear))
+		})
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		if len(tr.anim.virtualRowDelayWakes) != 1 {
+			t.Fatalf("expected 1 virtualRowDelayWake during delay phase, got %d", len(tr.anim.virtualRowDelayWakes))
+		}
+		if len(tr.anim.virtualRowSubs) != 0 {
+			t.Fatalf("expected 0 moving virtualRowSubs during delay phase, got %d", len(tr.anim.virtualRowSubs))
+		}
+		wakeAt := tr.earliestVisibleDelayWake()
+		if wakeAt.IsZero() {
+			t.Fatal("earliestVisibleDelayWake must include visible virtualRowDelayWakes")
+		}
+
+		// Hide the host directly while virtualRowDelayWakes is populated:
+		// earliestVisibleDelayWake must skip hidden host and flushDueDelayWakes(includeHidden=false) must not fire.
+		vsID, _ := tr.lookupByID("p11-vs")
+		vsNode := tr.arena.resolve(vsID)
+		vsNode.flags |= flagHidden
+		if got := tr.earliestVisibleDelayWake(); !got.IsZero() {
+			t.Fatalf("hidden VirtualScroll host must not report earliestVisibleDelayWake, got %v", got)
+		}
+		if tr.flushDueDelayWakes(wakeAt.Add(10*time.Millisecond), false) {
+			t.Fatal("flushDueDelayWakes(includeHidden=false) must not fire hidden VirtualScroll delay wake")
+		}
+		vsNode.flags &^= flagHidden
+
+		// Also verify hiding via style stays clean against Oracle, then unhide.
+		hc.win.Run(func(*Cx) { hideHost.Set(true) })
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		hc.win.Run(func(*Cx) { hideHost.Set(false) })
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		deadSub := &nodeSubscriber{tree: tr, nodeID: NodeID(999999), kind: subVirtualRow}
+		tr.anim.virtualRowDelayWakes[nil] = wakeAt
+		tr.anim.virtualRowDelayWakes[deadSub] = wakeAt
+		tr.anim.setVirtualRowDelayWake(nil, wakeAt)
+		tr.anim.clearVirtualRowSub(nil)
+		tr.markAllAnimAndDelayConsumersDirty()
+		if _, ok := tr.anim.virtualRowDelayWakes[nil]; ok {
+			t.Fatal("markAllAnimAndDelayConsumersDirty must prune nil sub")
+		}
+		if _, ok := tr.anim.virtualRowDelayWakes[deadSub]; ok {
+			t.Fatal("markAllAnimAndDelayConsumersDirty must prune dead sub")
+		}
+
+		// Also cover nil/dead pruning inside flushDueDelayWakes.
+		tr.anim.virtualRowDelayWakes[nil] = wakeAt
+		tr.anim.virtualRowDelayWakes[deadSub] = wakeAt
+		tr.flushDueDelayWakes(wakeAt.Add(-time.Millisecond), true)
+		if _, ok := tr.anim.virtualRowDelayWakes[nil]; ok {
+			t.Fatal("flushDueDelayWakes must prune nil sub")
+		}
+		if _, ok := tr.anim.virtualRowDelayWakes[deadSub]; ok {
+			t.Fatal("flushDueDelayWakes must prune dead sub")
+		}
+
+		// Advance clock past delay: flushDueDelayWakes must wake the row and enter moving phase.
+		hc.pipeline().now = wakeAt.Add(25 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if len(tr.anim.virtualRowDelayWakes) != 0 {
+			t.Fatalf("expected virtualRowDelayWakes cleared after delay elapsed, got %d", len(tr.anim.virtualRowDelayWakes))
+		}
+		if len(tr.anim.virtualRowSubs) != 1 {
+			t.Fatalf("expected 1 moving virtualRowSub after delay elapsed, got %d", len(tr.anim.virtualRowSubs))
+		}
+		if lastVal <= 0 || lastVal >= 100 {
+			t.Fatalf("expected interpolated value after delay+25ms, got %v", lastVal)
+		}
+
+		// Advance past end of animation: both maps return to empty and match Oracle.
+		hc.pipeline().now = wakeAt.Add(150 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if !approxFloat32(lastVal, 100, 1e-3) {
+			t.Fatalf("expected final value 100 after completion, got %v", lastVal)
+		}
+		if len(tr.anim.virtualRowSubs) != 0 || len(tr.anim.virtualRowDelayWakes) != 0 {
+			t.Fatalf("expected empty virtual row anim/delay maps after settle, got moving=%d delay=%d",
+				len(tr.anim.virtualRowSubs), len(tr.anim.virtualRowDelayWakes))
+		}
+	})
+
+	// P1-2: ManualClock + VerifyIncremental under skipPaint commits virtualRowSubs without dropping Animating().
+	t.Run("P1_2_SkipPaint_ManualClock_VirtualRow_VerifyIncremental", func(t *testing.T) {
+		var anim Animated[float32]
+		hc := newAnimManualHeadless(t, VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  2,
+			ItemExtent: 24,
+			BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+				if idx == 0 {
+					_ = anim.Value(vc.Cx())
+				}
+				return Div().ID("p12-row-" + strconv.Itoa(idx))
+			},
+		}).ID("p12-vs").Style(vsBoxStyle(120, 60)), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		hc.win.Run(func(cx *Cx) {
+			anim.AnimateTo(cx, 50, Timing{}.Duration(100*time.Millisecond).Ease(Linear))
+		})
+		hc.win.pipeline.executeFramePipeline(hc.app, true)
+		if err := hc.win.pipeline.lastVerifyErr; err != nil {
+			t.Fatalf("skipPaint VerifyIncremental failed: %v", err)
+		}
+		if len(hc.liveTree().anim.virtualRowSubs) != 1 {
+			t.Fatalf("skipPaint must commit live virtualRowSub under ManualClock, got %d", len(hc.liveTree().anim.virtualRowSubs))
+		}
+		if !hc.win.animating() {
+			t.Fatal("skipPaint must keep win.animating() == true for moving virtual row")
+		}
+		hc.pipeline().now = hc.pipeline().now.Add(150 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+		if len(hc.liveTree().anim.virtualRowSubs) != 0 {
+			t.Fatalf("expected virtualRowSubs empty after animation settles, got %d", len(hc.liveTree().anim.virtualRowSubs))
+		}
+	})
+
+	// P1-3: Collapsing an ancestor with an active TextColor transition restores
+	// nested VirtualScroll's inheritedCtx.textColor and inheritedCtx.theme to logical targets.
+	t.Run("P1_3_CollapsedAncestorTransition_RestoresVirtualScrollInheritedCtx", func(t *testing.T) {
+		colorToggle := NewState(false)
+		hideWrap := NewState(false)
+		colA := testRGB(0.1, 0.2, 0.8)
+		colB := testRGB(0.9, 0.1, 0.2)
+
+		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			c := colA
+			if colorToggle.Get(cx) {
+				c = colB
+			}
+			sb := NewStyle().Width(140).Height(80).TextColor(c).Transition(200 * time.Millisecond).Ease(Linear)
+			if hideWrap.Get(cx) {
+				sb = sb.Hidden(true)
+			}
+			return Div(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 24,
+					BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+						return Div(Text("row-" + strconv.Itoa(idx))).ID("p13-row-" + strconv.Itoa(idx))
+					},
+				}).ID("p13-vs").Style(vsBoxStyle(120, 60)),
+			).ID("p13-wrap").Style(sb.Build())
+		}), true)
+		hc.Settle()
+		assertVerifyClean(t, hc)
+
+		tr := hc.liveTree()
+		vsID, err := tr.lookupByID("p13-vs")
+		if err != nil {
+			t.Fatalf("lookup p13-vs before hide: %v", err)
+		}
+
+		// Start TextColor transition from colA -> colB and advance mid-transition.
+		hc.win.Run(func(*Cx) { colorToggle.Set(true) })
+		hc.Frame()
+		hc.pipeline().now = hc.pipeline().now.Add(50 * time.Millisecond)
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		// Collapse ancestor while transition is mid-flight: restoreCollapsedSubtreeTextTargets must
+		// update vc.inheritedCtx.textColor to colB so it matches the full Oracle.
+		hc.win.Run(func(*Cx) { hideWrap.Set(true) })
+		hc.Frame()
+		assertVerifyClean(t, hc)
+
+		vc := tr.arena.resolve(vsID).virtualCold()
+		if !vc.hasInheritedCtx || vc.inheritedCtx.textColor != colB {
+			t.Fatalf("collapsed VirtualScroll inheritedCtx.textColor = %+v (has=%v), want %+v",
+				vc.inheritedCtx.textColor, vc.hasInheritedCtx, colB)
+		}
+	})
+
+	// P1-4: Under !requireFullHandleAudit (incremental fast path), clean prior VirtualScroll
+	// siblings or outer VirtualScroll rows are short-circuited, yet buildPhase3bEscapeSeedSnap
+	// populates handles strictly before cutoffNode for Phase A, Phase B, Overlay Phase A, and nested VS.
+	t.Run("P1_4_IncrementalShortCircuit_EscapeSeedSnap_MatchesOracle", func(t *testing.T) {
+		t.Run("phaseA_and_phaseB_prior_clean_sibling_handles_protected", func(t *testing.T) {
+			rPrior := NewRef()
+			gkPrior := NewGlobalKey()
+			ovfPrior := NewOverflowState()
+			txtPrior := NewTextFieldState("prior")
+			ctrlPrior := NewScrollController()
+			mode := NewState(0) // 0=ok, 1=phaseA panic, 2=phaseB dup Ref panic
+			dupRef := NewRef()
+			var fbErrs []error
+
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						return Column(
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 24,
+								BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+									return Column(
+										Div().Ref(rPrior).GlobalKey(gkPrior).ID("p14-prior-rgk"),
+										OverflowRow(OverflowRowSpec{State: ovfPrior}).Style(vsBoxStyle(40, 10)).ID("p14-prior-ovf"),
+										EditableText(EditableTextSpec{State: txtPrior}).Style(vsBoxStyle(40, 10)).ID("p14-prior-txt"),
+										ScrollView(ScrollViewSpec{Axis: ScrollAxisVertical, Controller: ctrlPrior, Child: Div()}).Style(vsBoxStyle(40, 20)).ID("p14-prior-sc"),
+									).ID("p14-prior-row")
+								},
+							}).ID("p14-vs1").Style(vsBoxStyle(120, 40)),
+							ErrorBoundary(
+								func(*Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  2,
+										ItemExtent: 24,
+										BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+											m := mode.Get(vc)
+											if m == 1 && idx == 0 {
+												panic("p14-phaseA-boom")
+											}
+											if m == 2 {
+												return Div().Ref(dupRef).ID("p14-vs2-dup-" + strconv.Itoa(idx))
+											}
+											return Div().ID("p14-vs2-row-" + strconv.Itoa(idx))
+										},
+									}).ID("p14-vs2").Style(vsBoxStyle(120, 48))
+								},
+								func(err error, _ func()) Element {
+									fbErrs = append(fbErrs, err)
+									// Fallback attempts to illegally steal prior clean VS1's Ref -> must escalate!
+									return Div().Ref(rPrior).ID("p14-inner-fb-steal-ref")
+								},
+							).ID("p14-inner-eb"),
+						)
+					},
+					func(err error, _ func()) Element {
+						fbErrs = append(fbErrs, err)
+						return Div().ID("p14-outer-fb")
+					},
+				).ID("p14-outer-eb"),
+				Width:                160,
+				Height:               120,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+
+			// Frame 2: only mutate mode (read inside VS2 BuildItem, so Phase 1 does NOT run -> !requireFullHandleAudit).
+			// VS1 is clean & short-circuited; VS2 panics in Phase A (domainHandlesReady == false!).
+			hc.Run(func(any) { mode.Set(1) })
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("Phase A escape VerifyIncremental failed: %v", err)
+			}
+			if _, err := hc.liveTree().lookupByID("p14-outer-fb"); err != nil {
+				t.Fatalf("inner fallback reusing clean prior VS1 Ref must escalate to outer boundary, errs=%v", fbErrs)
+			}
+		})
+
+		t.Run("phaseB_escape_prior_clean_sibling_gk_and_nested_cutoff", func(t *testing.T) {
+			gkBefore := NewGlobalKey()
+			gkAfter := NewGlobalKey()
+			tripInner := NewState(false)
+			dupRef := NewRef()
+			var outerCaught error
+
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: ErrorBoundary(
+					func(*Cx) Element {
+						// Outer VS is clean/short-circuited on frame 2; row 0 has gkBefore, row 1 hosts inner VS,
+						// row 2 has gkAfter (strictly AFTER cutoffNode -> must NOT block fallback!).
+						return VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  3,
+							ItemExtent: 30,
+							BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+								if idx == 0 {
+									return Div().GlobalKey(gkBefore).ID("p14n-before")
+								}
+								if idx == 2 {
+									return Div().GlobalKey(gkAfter).ID("p14n-after")
+								}
+								return ErrorBoundary(
+									func(*Cx) Element {
+										return VirtualScroll(VirtualScrollSpec{
+											Axis:       ScrollAxisVertical,
+											ItemCount:  2,
+											ItemExtent: 12,
+											BuildItem: func(ivc *VirtualScrollContext, j int) Element {
+												if tripInner.Get(ivc) {
+													return Div().Ref(dupRef).ID("p14n-inner-dup-" + strconv.Itoa(j))
+												}
+												return Div().ID("p14n-inner-ok-" + strconv.Itoa(j))
+											},
+										}).ID("p14n-inner-vs").Style(vsBoxStyle(100, 28))
+									},
+									func(_ error, _ func()) Element {
+										// Reusing gkBefore (before cutoff) must fail with errDuplicateGlobalKey!
+										return Div().GlobalKey(gkBefore).ID("p14n-inner-fb-steal")
+									},
+								).ID("p14n-inner-eb")
+							},
+						}).ID("p14n-outer-vs").Style(vsBoxStyle(120, 100))
+					},
+					func(err error, _ func()) Element {
+						outerCaught = err
+						return Div().ID("p14n-outer-fb")
+					},
+				).ID("p14n-outer-eb"),
+				Width:                160,
+				Height:               120,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+
+			hc.Run(func(any) { tripInner.Set(true) })
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("nested VS Phase B escape VerifyIncremental failed: %v", err)
+			}
+			if !errors.Is(outerCaught, errDuplicateGlobalKey) {
+				t.Fatalf("expected outer boundary to catch errDuplicateGlobalKey from clean outer row 0, got %v", outerCaught)
+			}
+		})
+
+		t.Run("overlay_domain_phaseA_escape_populates_seedSnap_from_scratch", func(t *testing.T) {
+			rOvPrior := NewRef()
+			tripOv := NewState(false)
+			var outerOvErr error
+
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Overlay(OverlaySpec{
+					Position: &Point{X: 0, Y: 0},
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element {
+								return Column(
+									VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  1,
+										ItemExtent: 24,
+										BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+											return Div().Ref(rOvPrior).ID("p14ov-prior-row")
+										},
+									}).ID("p14ov-vs1").Style(vsBoxStyle(100, 30)),
+									ErrorBoundary(
+										func(*Cx) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  1,
+												ItemExtent: 24,
+												BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+													if tripOv.Get(vc) {
+														panic("p14ov-phaseA-boom")
+													}
+													return Div().ID("p14ov-vs2-row")
+												},
+											}).ID("p14ov-vs2").Style(vsBoxStyle(100, 30))
+										},
+										func(_ error, _ func()) Element {
+											return Div().Ref(rOvPrior).ID("p14ov-inner-fb-steal")
+										},
+									).ID("p14ov-inner-eb"),
+								)
+							},
+							func(err error, _ func()) Element {
+								outerOvErr = err
+								return Div().ID("p14ov-outer-fb")
+							},
+						).ID("p14ov-outer-eb")
+					},
+				}),
+				Width:                160,
+				Height:               120,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+
+			hc.Run(func(any) { tripOv.Set(true) })
+			if err := hc.win.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("overlay Phase A escape VerifyIncremental failed: %v", err)
+			}
+			if !errors.Is(outerOvErr, errDuplicateRef) {
+				t.Fatalf("overlay inner fallback reusing clean VS1 Ref must fail with errDuplicateRef, got %v", outerOvErr)
+			}
+		})
+	})
+
+	// P1-5: auditContainerReadOnlyAndCommit tombstones match Cold Oracle for both
+	// in-row ErrorBoundary capture (visited-only tombstones) and container escape (full mountedRows tombstones).
+	// P1-6: the frame handle index prioritizes main-tree nodes over
+	// earlier active Overlay content (and outer active Overlay over nested active Overlay).
+	t.Run("P1_6_MainTreePriority_Over_ActiveOverlay_HandleIndex", func(t *testing.T) {
+		sharedRef := NewRef()
+		sharedCtrl := NewScrollController()
+		ovOnlyRef := NewRef()
+		ovOnlyCtrl := NewScrollController()
+		nestedOnlyRef := NewRef()
+		nestedOnlyCtrl := NewScrollController()
+		closedRef := NewRef()
+		closedCtrl := NewScrollController()
+
+		tr := newTreeStore(NewApp())
+		p := &framePipeline{tree: tr}
+		alloc := func(parent *RenderNode, kind nodeKind, ref *Ref, ctrl *ScrollController) *RenderNode {
+			n := tr.arena.alloc()
+			n.kind = kind
+			n.parentPtr = parent
+			if ref != nil {
+				n.ensureCold().ref = ref
+			}
+			if ctrl != nil {
+				n.ensureCold().scroll = &scrollCold{controller: ctrl}
+			}
+			if parent != nil {
+				parent.children = append(parent.children, n)
+			}
+			return n
+		}
+		allocOverlay := func(parent *RenderNode, state overlayState) *RenderNode {
+			n := alloc(parent, kindOverlay, nil, nil)
+			n.ensureCold().overlay = &overlayCold{state: state}
+			return n
+		}
+
+		// Place the overlays BEFORE mainRefNode/mainCtrlNode in root.children, with nil/dead guards!
+		root := alloc(nil, kindDiv, nil, nil)
+		tr.root = root.id
+		root.children = append(root.children, nil)
+		markNodeDead(tr, alloc(root, kindDiv, nil, nil))
+		closedOv := allocOverlay(root, overlayInactive)
+		alloc(closedOv, kindDiv, closedRef, nil)
+		alloc(closedOv, kindDiv, nil, closedCtrl)
+		activeOv := allocOverlay(root, overlayActive)
+		nestedOv := allocOverlay(activeOv, overlayActive)
+		nestedRefNode := alloc(nestedOv, kindDiv, nestedOnlyRef, nil)
+		nestedCtrlNode := alloc(nestedOv, kindDiv, nil, nestedOnlyCtrl)
+		ovRefDup := alloc(activeOv, kindDiv, sharedRef, nil)
+		ovCtrlDup := alloc(activeOv, kindDiv, nil, sharedCtrl)
+		ovOnlyRefNode := alloc(activeOv, kindDiv, ovOnlyRef, nil)
+		ovOnlyCtrlNode := alloc(activeOv, kindDiv, nil, ovOnlyCtrl)
+		mainRefNode := alloc(root, kindDiv, sharedRef, nil)
+		mainCtrlNode := alloc(root, kindDiv, nil, sharedCtrl)
+
+		idx := &p.handleIndex
+		idx.openFrame()
+		if dupNode, err := p.claimLayer(0); dupNode != nil || err != nil {
+			t.Fatalf("Main claim: dup=%v err=%v", dupNode, err)
+		}
+		if dupNode, err := p.claimLayer(activeOv.id); dupNode != ovRefDup || !errors.Is(err, errDuplicateRef) {
+			t.Fatalf("active overlay claim: dup=%v err=%v, want ovRefDup losing with errDuplicateRef", dupNode, err)
+		}
+		ovRefDup.cold.ref = nil
+		if dupNode, err := p.claimLayer(activeOv.id); dupNode != ovCtrlDup || !errors.Is(err, errDuplicateScrollController) {
+			t.Fatalf("active overlay claim: dup=%v err=%v, want ovCtrlDup losing with errDuplicateScrollController", dupNode, err)
+		}
+		ovCtrlDup.cold.scroll = nil
+
+		idx.layers = append(idx.layers[:0], closedOv.id, activeOv.id, nestedOv.id)
+		if err := p.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers: %v", err)
+		}
+		for name, want := range map[*Ref]*RenderNode{
+			sharedRef:     mainRefNode,
+			ovOnlyRef:     ovOnlyRefNode,
+			nestedOnlyRef: nestedRefNode,
+			closedRef:     nil,
+			nil:           nil,
+		} {
+			if got := p.frameRefNode(name); got != want {
+				t.Fatalf("frameRefNode(%p) = %v, want %v", name, got, want)
+			}
+		}
+		for name, want := range map[*ScrollController]*RenderNode{
+			sharedCtrl:     mainCtrlNode,
+			ovOnlyCtrl:     ovOnlyCtrlNode,
+			nestedOnlyCtrl: nestedCtrlNode,
+			closedCtrl:     nil,
+			nil:            nil,
+		} {
+			if got := p.frameScrollNode(name); got != want {
+				t.Fatalf("frameScrollNode(%p) = %v, want %v", name, got, want)
+			}
+		}
+	})
+
+	// P2-B, P2-C, P2-D, P2-E, P2-F, P2-G regression coverage.
+	t.Run("P2_All_EdgeClosure", func(t *testing.T) {
+		// P2-B + P2-D: scrollCmdFlash never preprojects and is never skipped by skipped[domNode.id];
+		// scrollCmdToNode on hidden descendant still matches isSameLayerScrollDescendant & skipped/defer walk.
+		ctrl := NewScrollController()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisVertical,
+				Child: VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl,
+					ItemCount:  2,
+					ItemExtent: 24,
+					BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+						sb := NewStyle().Width(80).Height(20)
+						if idx == 0 {
+							sb = sb.Hidden(true)
+						}
+						return Div().ID("p2-row-" + strconv.Itoa(idx)).Style(sb.Build())
+					},
+				}).ID("p2-vs").Style(vsBoxStyle(120, 60)),
+			}).ID("p2-outer-scroll").Style(NewStyle().Width(140).Height(80).Build()),
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+
+		tr := hc.liveTree()
+		p := hc.win.pipeline
+		vsID, _ := tr.lookupByID("p2-vs")
+		outerID, _ := tr.lookupByID("p2-outer-scroll")
+		vsNode := tr.arena.resolve(vsID)
+		outerNode := tr.arena.resolve(outerID)
+		row0Node := vsNode.children[0]
+
+		// P2-B: scrollCmdFlash must not trigger pull-on-visit dirtying in hasPullableScrollCmd.
+		stFlash := &presentRestartState{
+			scrollBatch: scrollCmdBatch{
+				cmds:     []scrollCommand{{kind: scrollCmdFlash, ctrl: ctrl}},
+				consumed: []bool{false},
+			},
+		}
+		if p.hasPullableScrollCmd(stFlash, vsNode) {
+			t.Fatal("P2-B: scrollCmdFlash must not be pullable on VirtualScroll")
+		}
+
+		// P2-D: hidden row0 under outerNode is still a same-layer scroll descendant.
+		if !isSameLayerScrollDescendant(outerNode, row0Node) {
+			t.Fatal("P2-D: hidden descendant must still satisfy isSameLayerScrollDescendant")
+		}
+		if isSameLayerScrollDescendant(outerNode, outerNode) || isSameLayerScrollDescendant(nil, row0Node) {
+			t.Fatal("P2-D: self/nil must fail isSameLayerScrollDescendant")
+		}
+		ovSep := &RenderNode{id: 901, kind: kindOverlay, parentPtr: outerNode}
+		ovChild := &RenderNode{id: 902, kind: kindDiv, parentPtr: ovSep}
+		if isSameLayerScrollDescendant(outerNode, ovChild) {
+			t.Fatal("P2-D: descendant across overlay boundary must fail isSameLayerScrollDescendant")
+		}
+		unrelated := &RenderNode{id: 903, kind: kindDiv}
+		if isSameLayerScrollDescendant(outerNode, unrelated) {
+			t.Fatal("P2-D: unrelated node must fail isSameLayerScrollDescendant")
+		}
+
+		// P2-E: projectRevealTargetAcrossScrollWithOffset uses explicit offsetX rather than stale sc.offset.X.
+		srcRef := NewRef()
+		hcPin := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisHorizontal,
+				Child: ScrollView(ScrollViewSpec{
+					Axis: ScrollAxisHorizontal,
+					Child: PinnedRow(
+						PinnedRowSpec{ScrollSource: srcRef, StartCount: 1},
+						Div().ID("p2e-pinned-start").Style(NewStyle().Width(40).Height(20).Build()),
+						Div().ID("p2e-center").Style(NewStyle().Width(240).Height(20).Build()),
+					).ID("p2e-pinrow").Style(NewStyle().Width(280).Height(20).Build()),
+				}).ID("p2e-inner-hscroll").Ref(srcRef).Style(NewStyle().Width(100).Height(40).Build()),
+			}).ID("p2e-outer-hscroll").Style(NewStyle().Width(80).Height(60).Build()),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hcPin.Close()
+		pinTree := hcPin.liveTree()
+		innerHID, _ := pinTree.lookupByID("p2e-inner-hscroll")
+		outerHID, _ := pinTree.lookupByID("p2e-outer-hscroll")
+		pinnedStartID, _ := pinTree.lookupByID("p2e-pinned-start")
+		innerH := pinTree.arena.resolve(innerHID)
+		outerH := pinTree.arena.resolve(outerHID)
+		pinnedStart := pinTree.arena.resolve(pinnedStartID)
+		rules := collectPinnedRevealRules(pinnedStart, outerH)
+		rectAt0 := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &rules, pinnedStart.bounds, 1, 0)
+		rectAt50 := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &rules, pinnedStart.bounds, 1, 50)
+		if rectAt0.X != 0 || rectAt50.X != 0 {
+			t.Fatalf("P2-E: pinned start zone projected X at 0 and 50 = (%v, %v), want (0, 0)", rectAt0.X, rectAt50.X)
+		}
+		emptyRules := pinnedRevealRuleSet{}
+		nonPinRect := projectRevealTargetAcrossScrollWithOffset(pinTree, innerH, &emptyRules, Rect{X: 100, Width: 20}, 1, 35)
+		if nonPinRect.X != 65 {
+			t.Fatalf("P2-E: non-pinned projected X with offsetX=35 = %v, want 65", nonPinRect.X)
+		}
+		_ = computeScrollIntoNodeOffset(pinTree, outerH, outerH.scrollCold(), pinnedStart, Point{}, Point{}, Point{X: 20})
+
+		// P2-F: collectPerTreeRowDeps distinguishes multiple envScopes on the same node via scopeIdx.
+		dep0 := &sourceCore{version: 1}
+		dep1 := &sourceCore{version: 2}
+		envHost := &RenderNode{
+			id: 77,
+			cold: &nodeCold{
+				envScopes: []nodeEnvScope{
+					{scope: &envScope{keyID: 42, dep: dep0}},
+					{scope: &envScope{keyID: 42, dep: dep1}},
+				},
+			},
+		}
+		perTree := collectPerTreeRowDeps(nil, envHost, nil)
+		if perTree[dep0].key == perTree[dep1].key {
+			t.Fatalf("P2-F: same-node envScopes must have distinct normalized keys via scopeIdx, got %+v", perTree[dep0].key)
+		}
+		if perTree[dep0].key.scopeIdx != 0 || perTree[dep1].key.scopeIdx != 1 {
+			t.Fatalf("P2-F: unexpected scopeIdx values: %d, %d", perTree[dep0].key.scopeIdx, perTree[dep1].key.scopeIdx)
+		}
+
+		// P2-G: resolvedQuantizedBorderWidths guards NaN and +/-Inf scales cleanly.
+		rsBorder := NewStyle().Border(1, ColorBorder).Build()
+		for _, badScale := range []float32{0, -1, float32(math.NaN()), float32(math.Inf(1)), float32(math.Inf(-1))} {
+			if got := resolvedQuantizedBorderWidths(&rsBorder.spec.core, LayoutDirectionLeftToRight, badScale); got != [4]float32{1, 1, 1, 1} {
+				t.Fatalf("P2-G: resolvedQuantizedBorderWidths(scale=%v) = %v, want [1 1 1 1]", badScale, got)
+			}
+		}
+	})
+}

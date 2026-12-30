@@ -2775,12 +2775,7 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 					mainBaseCx.now = wbNow
 					stMain := wbPipe.tree.runRootPhase1WithOracle(wbPipe.rootEl, mainBaseCx, false, wbPipe.enqueueBoundaryError, wbPipe.oracle, false)
 					mainPresentSt.importPhase1Tombstones(stMain.seenGlobalKeys)
-					mainPresentSt.phase1Refs = stMain.seenRefs
-					mainPresentSt.phase1RefsPending = true
-					mainPresentSt.phase1TextStates = stMain.seenTextStates
-					mainPresentSt.phase1TextPending = true
-					mainPresentSt.phase1ScrollControllers = stMain.seenScrollControllers
-					mainPresentSt.phase1ScrollPending = true
+					wbPipe.handleIndex.openFrame()
 					wbPipe.appendLifecycleFromPhase1(stMain)
 					mainPresentSt.phase1Ran = true
 					mainPresentSt.hadPhase1 = true
@@ -2829,24 +2824,19 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 						refPipe.stageUnmountNodes(stRef.pendingUnmount)
 						stRef.pendingUnmount = stRef.pendingUnmount[:0]
 					}
+					refPipe.handleIndex.openFrame()
 					refPresentSt := presentRestartState{
-						forceStyleAndLayout:     true,
-						forceSummary:            true,
-						forceOverlays:           true,
-						phase1Ran:               true,
-						hadPhase1:               true,
-						phase1Refs:              stRef.seenRefs,
-						phase1RefsPending:       true,
-						phase1TextStates:        stRef.seenTextStates,
-						phase1TextPending:       true,
-						phase1ScrollControllers: stRef.seenScrollControllers,
-						phase1ScrollPending:     true,
-						width:                   wbPipe.viewWidth,
-						height:                  wbPipe.viewHeight,
-						scale:                   wbScale,
-						baseTheme:               refBaseCx.theme,
-						baseDir:                 refBaseCx.layoutDir,
-						trackOracle:             true,
+						forceStyleAndLayout: true,
+						forceSummary:        true,
+						forceOverlays:       true,
+						phase1Ran:           true,
+						hadPhase1:           true,
+						width:               wbPipe.viewWidth,
+						height:              wbPipe.viewHeight,
+						scale:               wbScale,
+						baseTheme:           refBaseCx.theme,
+						baseDir:             refBaseCx.layoutDir,
+						trackOracle:         true,
 					}
 					refPresentSt.importPhase1Tombstones(stRef.seenGlobalKeys)
 					refRoot := refPipe.runPresentStagesWithRestart(&refPresentSt)

@@ -99,6 +99,10 @@ func (cx *Cx) After(d time.Duration, fn func(*Cx)) TimerHandle {
 		}
 		p = cx.win.pipeline
 	}
+	if cx.isExpired() {
+		checkTransientCtxAppSafe(app, "Cx.After")
+		return TimerHandle{}
+	}
 	checkWindowStateWriteAllowed(app, p, "Cx.After")
 	if cx.win == nil {
 		if app != nil {
@@ -121,6 +125,15 @@ func (cx *Cx) After(d time.Duration, fn func(*Cx)) TimerHandle {
 }
 
 func resolveTimerOwner(cx *Cx, w *Window) (NodeID, bool) {
+	if cx == nil {
+		return 0, false
+	}
+	if cx.liveness != nil {
+		if cx.isExpired() {
+			checkTransientCtxAppSafe(cx.effectiveApp(), "Cx.After")
+		}
+		return 0, false
+	}
 	if cx.scope == nil {
 		return 0, true
 	}

@@ -32,35 +32,94 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id              uint64
-	app             *App
-	plat            platform.Window
-	host            *realWindowHost
-	pipeline        *framePipeline
-	offscreenRaster corebridge.OffscreenRasterizer
-	active          bool
-	hidden          bool
-	closed          bool
-	headless        bool
-	hideGen         uint64
-	deactivateGen   uint64
-	onNeedsFrame    atomic.Pointer[func()]
-	input           inputRouter
-	cursor          windowCursorState
-	meta            windowMeta
-	env             *windowEnvValues
-	pendingInsets   *WindowInsets
-	focus           focusState
-	timers          timerQueue
-	async           windowAsyncState
-	share           *windowShareState
-	closeSelf       func()
-	errLedger       errorLedger
-	mountedActions  map[string]windowAction
-	announcements   []Announcement
-	scroll          scrollWindowState
-	ime             windowIMEState
-	textSel         readOnlyTextSelectionState
+	id                    uint64
+	app                   *App
+	plat                  platform.Window
+	host                  *realWindowHost
+	pipeline              *framePipeline
+	offscreenRaster       corebridge.OffscreenRasterizer
+	active                bool
+	hidden                bool
+	closed                bool
+	headless              bool
+	hideGen               uint64
+	deactivateGen         uint64
+	onNeedsFrame          atomic.Pointer[func()]
+	input                 inputRouter
+	cursor                windowCursorState
+	meta                  windowMeta
+	env                   *windowEnvValues
+	pendingInsets         *WindowInsets
+	focus                 focusState
+	timers                timerQueue
+	async                 windowAsyncState
+	share                 *windowShareState
+	closeSelf             func()
+	errLedger             errorLedger
+	mountedActions        map[string]windowAction
+	announcements         []Announcement
+	scroll                scrollWindowState
+	ime                   windowIMEState
+	textSel               readOnlyTextSelectionState
+	lastSemRev            uint64
+	lastCommitSeq         uint64
+	lastNotifiedCommitSeq uint64
+}
+
+func (w *Window) pendingAsyncTaskCount() int {
+	if w == nil {
+		return 0
+	}
+	n := int(w.async.pending.Load())
+	if w.app != nil {
+		n += int(w.app.clipboard.pendingReads.Load()) + len(w.app.clipboard.activeImages)
+		if s := w.app.sysOps.Load(); s != nil {
+			n += int(s.pendingOps.Load())
+		}
+	}
+	return n
+}
+
+func (w *Window) isBusyForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	if w.isWindowOwnBusyForSideEffects() {
+		return true
+	}
+	if w.host != nil && (w.host.surfaceOpDepth > 0 || w.host.state != realWinOpen) {
+		return true
+	}
+	return w.app != nil && w.app.isEngineOrPhaseBusyForAgent()
+}
+
+func (w *Window) isQuiescentForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	p := w.pipeline
+	if p == nil || w.isBusyForAgent() {
+		return false
+	}
+	if w.app != nil {
+		if !w.app.canAcceptWindow() ||
+			w.app.hasPendingPostWork() ||
+			w.app.hasPendingExternalPostsIgnoringCurrent() ||
+			len(w.app.pendingImageUpdates) > 0 {
+			return false
+		}
+	}
+	if p.hasPendingLifecycleWork() ||
+		p.hasUnsettledFrameWork() ||
+		(p.manualClock && p.needsAnimationFrame()) ||
+		w.input.canDrainPendingInputs() ||
+		w.hasDueOrPendingTimerWork() ||
+		w.pendingInsets != nil ||
+		w.ime.sync.syncDirty ||
+		w.cursor.phase == cursorFlushDeferred {
+		return false
+	}
+	return true
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -203,6 +262,37 @@ func (w *Window) setActive(active bool) {
 	w.setDesiredActive(active)
 }
 
+// windowActiveEnvBatch coalesces Cx.WindowActive subscriber notifications for
+// one active-state transition until the transition's core side effects are done.
+type windowActiveEnvBatch struct {
+	app  *App
+	tok  activeUIAppToken
+	open bool
+}
+
+func (b *windowActiveEnvBatch) begin(w *Window, active bool) {
+	if w.env == nil || w.env.active.value == active {
+		return
+	}
+	if w.app != nil && w.env.active.src.subs.len() > 0 {
+		b.app = w.app
+		b.tok = w.app.beginBatch()
+		b.open = true
+	}
+	w.syncWindowActiveEnvLocked(active)
+}
+
+func (b *windowActiveEnvBatch) end(completed bool) {
+	if !b.open {
+		return
+	}
+	b.open = false
+	b.app.endBatch(completed, b.tok)
+	if completed {
+		b.app.flushOverflowStateWakes()
+	}
+}
+
 func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
 		return false
@@ -210,6 +300,9 @@ func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	wasVisibleActive := !w.hidden
 	w.active = false
 	w.clearIMESession()
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, false)
 	if w.textSel.active && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 		w.wakeIfNeedsNextFrame()
@@ -231,11 +324,15 @@ func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
+	envBatch.end(true)
 	return true
 }
 
 func (w *Window) applyActivateTransition() {
 	w.active = true
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, true)
 	if w.textSel.active && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 	}
@@ -251,6 +348,7 @@ func (w *Window) applyActivateTransition() {
 		w.resumeScrollbars()
 	}
 	w.wakeIfNeedsNextFrame()
+	envBatch.end(true)
 }
 
 func (w *Window) notifyOnActiveChange(active bool) {
@@ -439,7 +537,7 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		out.Elevation = mapBridgeElevation(rs.elevationValue())
 		out.Cursor = mapBridgeCursor(rs.cursor)
 	}
-	if n.kind == kindScrollView {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll {
 		if sc := n.scrollCold(); sc != nil {
 			switch sc.axis {
 			case ScrollAxisHorizontal:
@@ -666,7 +764,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var app *App
 	ownsApp := false
 	if cfg.App == nil {
-		app = NewApp()
+		app = newInitializedApp()
 		ownsApp = true
 		if cfg.Identity != (corebridge.AppIdentityDTO{}) {
 			app.ensureSysOps().identity = AppIdentity{
@@ -741,7 +839,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			maxSize:       Size{Width: maxW, Height: maxH},
 			headlessState: initState,
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, true),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -836,10 +934,11 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	}
 	win.pendingInsets = nil
 	win.cursor.resetOnClose()
-	envSafeChanged, envKBChanged, envScaleChanged := win.clearEnvValuesSilent()
+	envSafeChanged, envKBChanged, envScaleChanged, envActiveChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
 	envScaleNotify := envScaleChanged || win.envScaleHasSubscribers()
+	envActiveNotify := envActiveChanged || win.envActiveHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
@@ -946,10 +1045,10 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify || envScaleNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify || envActiveNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
-					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, unwinding)
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, envActiveNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {
@@ -1642,11 +1741,7 @@ func (hc *headlessCore) settleAtCurrentNow(remaining *timerBudgets) (hitLimit, a
 }
 
 func (hc *headlessCore) hasPendingAsyncWork() bool {
-	if hc.isClosed() {
-		return false
-	}
-	s := hc.app.sysOps.Load()
-	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0 || (s != nil && s.pendingOps.Load() > 0)
+	return !hc.isClosed() && hc.win.pendingAsyncTaskCount() > 0
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {
@@ -1870,7 +1965,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (hc *headlessCore) SemanticTree() any {

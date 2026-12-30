@@ -56,28 +56,32 @@ func (b *agentBudget) written(size int) {
 
 // session serves one Agent connection on the UI thread.
 type session struct {
-	server       *Server
-	granted      uint8
-	hello        bool
-	replay       *replayCache
-	pending      map[string]*pendingRequest
-	out          func(agent.Response)
-	closeFn      func()
-	drainFn      func(timeout time.Duration)
-	inHandle     int
-	drainTimeout time.Duration
-	closed       atomic.Bool
+	server             *Server
+	granted            uint8
+	hello              bool
+	replay             *replayCache
+	pending            map[string]*pendingRequest
+	out                func(agent.Response)
+	closeFn            func()
+	stopReadFn         func()
+	startDrainFn       func(deadline time.Time)
+	inHandle           int
+	pendingExecWaiters int
+	drainPending       bool
+	closed             atomic.Bool
 }
 
 type sessionIO struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	queue     [][]byte
-	budget    agentBudget
-	draining  bool
-	closed    bool
-	closeOnce sync.Once
-	writeDone chan struct{}
+	mu         sync.Mutex
+	cond       *sync.Cond
+	queue      [][]byte
+	budget     agentBudget
+	readClosed bool
+	draining   bool
+	closed     bool
+	drainOnce  sync.Once
+	closeOnce  sync.Once
+	writeDone  chan struct{}
 }
 
 // Serve serves one Agent protocol session over r and w until EOF, error, or
@@ -119,8 +123,21 @@ func (s *Server) serveWithClose(r io.Reader, w io.Writer, closeStreams func()) {
 		s.enqueueResponse(sess, state, resp, teardown)
 	}
 	sess.closeFn = teardown
-	sess.drainFn = func(timeout time.Duration) {
-		drainSession(sess, state, timeout, teardown)
+	sess.stopReadFn = func() {
+		state.mu.Lock()
+		state.readClosed = true
+		state.mu.Unlock()
+	}
+	sess.startDrainFn = func(deadline time.Time) {
+		sess.closed.Store(true)
+		state.mu.Lock()
+		state.readClosed = true
+		state.draining = true
+		state.cond.Broadcast()
+		state.mu.Unlock()
+		state.drainOnce.Do(func() {
+			go finishSessionDrain(state, deadline, teardown)
+		})
 	}
 	if !s.registerSession(sess) {
 		close(state.writeDone)
@@ -153,14 +170,9 @@ func (s *Server) enqueueResponse(sess *session, state *sessionIO, resp agent.Res
 	state.cond.Signal()
 }
 
-func drainSession(sess *session, state *sessionIO, timeout time.Duration, teardown func()) {
-	sess.closed.Store(true)
-	state.mu.Lock()
-	state.draining = true
-	state.cond.Broadcast()
-	state.mu.Unlock()
-	if timeout > 0 {
-		timer := time.NewTimer(timeout)
+func finishSessionDrain(state *sessionIO, deadline time.Time, teardown func()) {
+	if wait := time.Until(deadline); wait > 0 {
+		timer := time.NewTimer(wait)
 		select {
 		case <-state.writeDone:
 			timer.Stop()
@@ -207,14 +219,22 @@ func nextQueuedLine(state *sessionIO) ([]byte, bool) {
 }
 
 func (s *Server) runSessionReader(r io.Reader, sess *session, state *sessionIO, teardown func()) {
-	defer teardown()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), maxScannerBytes)
 	for sc.Scan() {
 		state.mu.Lock()
-		accepted := !state.closed && !state.draining && state.budget.accept()
+		if state.closed || state.draining {
+			state.mu.Unlock()
+			return
+		}
+		if state.readClosed {
+			state.mu.Unlock()
+			continue
+		}
+		accepted := state.budget.accept()
 		state.mu.Unlock()
 		if !accepted {
+			teardown()
 			return
 		}
 		var req agent.Request
@@ -223,8 +243,14 @@ func (s *Server) runSessionReader(r io.Reader, sess *session, state *sessionIO, 
 			continue
 		}
 		if !s.app.Post(func() { sess.handle(req) }) {
-			return
+			break
 		}
+	}
+	state.mu.Lock()
+	shouldTeardown := !state.closed && !state.draining && !state.readClosed
+	state.mu.Unlock()
+	if shouldTeardown {
+		teardown()
 	}
 }
 

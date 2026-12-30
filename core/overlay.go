@@ -123,6 +123,7 @@ const (
 	ovDirtyPaint
 	ovDirtySemantics
 	ovDirtySubPaint
+	ovDirtyPostLayout
 )
 
 type overlayRejectCode uint8

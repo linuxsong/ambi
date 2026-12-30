@@ -239,8 +239,8 @@ func (a *Animated[T]) Value(at FrameClock) T {
 		return zero
 	}
 	readSourceDep(at, &a.src, "Animated.Value")
-	_, _, _, isNil := inspectReadContext(at)
-	if isNil {
+	_, _, _, isNil, expired := inspectReadContext(at)
+	if isNil || expired {
 		return a.targetRaw
 	}
 	val, _, phase, wakeAt := a.evalAt(at.frameTime(), at.motionMode(), at.motionEpoch(), clockTheme(at))
@@ -264,8 +264,8 @@ func (a *Animated[T]) Animating(at FrameClock) bool {
 		return false
 	}
 	readSourceDep(at, &a.src, "Animated.Animating")
-	_, _, _, isNil := inspectReadContext(at)
-	if isNil {
+	_, _, _, isNil, expired := inspectReadContext(at)
+	if isNil || expired {
 		return false
 	}
 	_, _, phase, wakeAt := a.evalAt(at.frameTime(), at.motionMode(), at.motionEpoch(), clockTheme(at))
@@ -426,6 +426,13 @@ func resolveDeclarativeApp(cx *Cx, owner *App) (*App, *Window) {
 
 func (a *Animated[T]) checkDeclarativeWrite(cx *Cx, op string) (app *App, win *Window, th *Theme, now time.Time, skip bool) {
 	app, win = resolveDeclarativeApp(cx, a.src.ownerApp)
+	if cx != nil && cx.liveness != nil && cx.isExpired() {
+		cxApp := cx.effectiveApp()
+		checkTransientCtxAppSafe(cxApp, op)
+		checkNotDisposing(a.src.ownerApp, op)
+		checkOwnerMatch(a.src.ownerApp, cxApp, op)
+		return app, win, nil, time.Time{}, true
+	}
 	if app != nil {
 		app.checkUIThread(op)
 		checkOwnerMatch(a.src.ownerApp, app, op)

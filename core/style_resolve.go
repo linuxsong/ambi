@@ -46,12 +46,12 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, tx); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -72,7 +72,7 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -194,6 +194,12 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	} else {
 		childCtx = inheritFromCleanNode(p.tree, n, childCtx)
 	}
+	if n.kind == kindVirtualScroll {
+		p.cacheVirtualScrollInheritedStyle(n, childCtx, childInh, hadSubDirty, forceAll)
+		n.dirty &^= dirtyStyle | subDirtyStyle
+		n.setInhDirtyMask(0)
+		return
+	}
 	if childInh != 0 {
 		n.addInhDirtyMask(childInh)
 	}
@@ -214,6 +220,28 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	// so recovery restarts never drop sibling inheritance updates.
 	n.dirty &^= dirtyStyle | subDirtyStyle
 	n.setInhDirtyMask(0)
+}
+
+func (p *framePipeline) cacheVirtualScrollInheritedStyle(
+	n *RenderNode,
+	childCtx inheritedStyleCtx,
+	childInh inheritedDirtyMask,
+	hadSubDirty bool,
+	forceAll bool,
+) {
+	vc := n.ensureVirtualCold()
+	diffMask := diffInheritedStyleCtx(vc.inheritedCtx, childCtx, vc.hasInheritedCtx)
+	ctxChanged := !vc.hasInheritedCtx || diffMask != 0
+	vc.inheritedCtx = childCtx
+	vc.hasInheritedCtx = true
+	if forceAll {
+		vc.pendingInhMask |= inhAll
+	} else {
+		vc.pendingInhMask |= childInh | diffMask
+	}
+	if ctxChanged || childInh != 0 || hadSubDirty || forceAll {
+		p.tree.markDirty(n, dirtyPostLayout)
+	}
 }
 
 func inheritFromCleanNode(t *treeStore, n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
@@ -302,7 +330,7 @@ func (p *framePipeline) resolveHostNodeStyle(n *RenderNode, ctx inheritedStyleCt
 	} else if n.flags != prevFlags {
 		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
 	}
-	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	return ctx, childInh
@@ -423,7 +451,12 @@ func (p *framePipeline) markStaticStyleDirty(
 	nextDir LayoutDirection,
 ) {
 	if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) || prevDir != nextDir {
-		if n.flags&flagStyleHidden != prevFlags&flagStyleHidden || (prevOpacity <= 0) != (n.opacity <= 0) {
+		if n.flags&flagStyleHidden != prevFlags&flagStyleHidden {
+			if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+				p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+			}
+			p.tree.ids.dirty = true
+		} else if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
@@ -444,9 +477,22 @@ func (p *framePipeline) markStaticStyleDirty(
 	if effMask&inhTheme != 0 && (styleUsesThemeShadow(rs) || (styleUsesThemeElevation(rs) && rs.set[1]&sShadow == 0)) {
 		p.tree.markDirty(n, dirtySummary)
 	}
-	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
+}
+
+func nodeFocusRingMode(n *RenderNode) FocusRingMode {
+	if n == nil {
+		return FocusRingAuto
+	}
+	rs, _ := n.effectiveResolvedStyle()
+	return rs.focusRingMode()
+}
+
+func nodeNeedsThemeFocusRingRefresh(n *RenderNode) bool {
+	return n.flags&flagHasFocus != 0 ||
+		(n.flags&flagHasFocusWithin != 0 && !n.isTransparentHost() && nodeFocusRingMode(n) == FocusRingWithin)
 }
 
 // transientPointerStateFlags holds pointer-driven transient state bits stripped
@@ -456,7 +502,7 @@ func (p *framePipeline) markStaticStyleDirty(
 const (
 	transientPointerStateFlags = flagHasHover | flagHasActive | flagHasDragging | flagHasDragOver
 	disabledStrippedStateFlags = flagHasHover | flagHasActive | flagHasDragOver
-	interactionStateMask       = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver
+	interactionStateMask       = flagHasHover | flagHasFocusWithin | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver
 )
 
 func nodeScopeInteractionFlags(n *RenderNode, inherited nodeFlags, effDisabled, effStyleHidden bool) nodeFlags {
@@ -754,8 +800,9 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 		return
 	}
 	// Apply interaction states across the chain in canonical specificity order:
-	// Hover < Focus < Active < Disabled < Dragging < DragOver.
+	// Hover < FocusWithin < Focus < Active < Disabled < Dragging < DragOver.
 	applyChainStateSlot(c, activeFlags, flagHasHover, stateSlotHover, dst)
+	applyChainStateSlot(c, activeFlags, flagHasFocusWithin, stateSlotFocusWithin, dst)
 	applyChainStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, dst)
 	applyChainStateSlot(c, activeFlags, flagHasActive, stateSlotActive, dst)
 	applyChainStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, dst)
@@ -766,6 +813,9 @@ func foldNodeCoreAndStates(n *RenderNode, activeFlags nodeFlags, dst *resolvedSt
 func applyActiveStates(st *stateStyleTable, activeFlags nodeFlags, dst *resolvedStyle) {
 	if activeFlags&flagHasHover != 0 && st.hover != nil {
 		dst.apply(st.hover)
+	}
+	if activeFlags&flagHasFocusWithin != 0 && st.focusWithin != nil {
+		dst.apply(st.focusWithin)
 	}
 	if activeFlags&flagHasFocus != 0 && st.focus != nil {
 		dst.apply(st.focus)
@@ -838,6 +888,9 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		}
 	}
 	if prevRS == nil {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
@@ -847,11 +900,17 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	hiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		if hiddenChanged || opacityCrossZero {
 			p.tree.ids.dirty = true
 		}
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
+	}
+	if prevRS.focusRingMode() != next.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+		p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
 	}
 	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
 		p.tree.markDirty(n, dirtySummary)
@@ -862,7 +921,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
 		p.tree.markDirty(n, dirtySemantics)
 	}
-	if effMask&inhTheme != 0 && n.flags&flagHasFocus != 0 {
+	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}
 	if effChanged {
@@ -1105,7 +1164,7 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 }
 
 func nodeClipsContent(n *RenderNode, rs *resolvedStyle) bool {
-	if n.kind == kindScrollView || editableMultiLineScrollEligible(n) {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll || editableMultiLineScrollEligible(n) {
 		return true
 	}
 	return rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
@@ -1115,7 +1174,7 @@ func nodeClipsContent(n *RenderNode, rs *resolvedStyle) bool {
 func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
 	var canX, canY bool
 	switch {
-	case n.kind == kindScrollView:
+	case n.kind == kindScrollView || n.kind == kindVirtualScroll:
 		sc := n.ensureScrollCold()
 		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
 		canY = sc.axis != ScrollAxisHorizontal

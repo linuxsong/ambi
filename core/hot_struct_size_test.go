@@ -387,10 +387,11 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(OverlaySpec{}); got != 104 {
 		t.Fatalf("sizeof(OverlaySpec) = %d, want 104", got)
 	}
-	// Cx has 121 B of pre-existing fields plus 8 B uint64 NodeID = 129 B (aligns to 136 B);
-	// keeping nodeID in the pointer-free tail preserves ptrdata(Cx) == 128 B (+0 B).
-	if got := unsafe.Sizeof(Cx{}); got != 136 {
-		t.Fatalf("sizeof(Cx) = %d, want 136", got)
+	// Cx packs its 128 B pointer prefix (including liveness) ahead of the
+	// pointer-free scalar tail (nodeID + layoutDir = 9 B, aligning to 144 B),
+	// preserving ptrdata(Cx) == 128 B (+0 B).
+	if got := unsafe.Sizeof(Cx{}); got != 144 {
+		t.Fatalf("sizeof(Cx) = %d, want 144", got)
 	}
 	if got := typePtrData(reflect.TypeFor[Cx]()); got != 128 {
 		t.Fatalf("ptrdata(Cx) = %d, want 128 (+0 B)", got)
@@ -429,5 +430,25 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 		if ch.cold != nil {
 			t.Fatalf("static wrapper/flag child[%d] must keep cold == nil, got %+v", i, ch.cold)
 		}
+	}
+}
+
+func TestVirtualScrollStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(dirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(dirtyFlags) = %d, want 2", got)
+	}
+	if got := unsafe.Sizeof(overlayDirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(overlayDirtyFlags) = %d, want 2", got)
+	}
+	// Lock scrollCold size at exact ec6e4b1c M1.4c baseline (+0 B invariant).
+	if got := unsafe.Sizeof(scrollCold{}); got != 512 {
+		t.Fatalf("sizeof(scrollCold) = %d, want 512 (+0 B)", got)
+	}
+	if got := unsafe.Sizeof(VirtualScrollElement{}); got > 240 {
+		t.Fatalf("sizeof(VirtualScrollElement) = %d, want <= 240", got)
 	}
 }

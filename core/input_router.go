@@ -161,22 +161,36 @@ type retireBatch struct {
 	clearedHover []NodeID
 }
 
+type inputDispatchFrame struct {
+	pointerID           PointerID
+	pointerType         PointerType
+	phase               PointerPhase
+	button              PointerButton
+	startCommitGen      uint64
+	startHideGen        uint64
+	aborted             bool
+	allowHiddenInactive bool
+}
+
 type inputRouter struct {
 	win *Window
 
-	dispatchDepth           int
-	commitGen               uint64
-	actionEpoch             uint64
-	activeActionEpoch       uint64
-	activePointerID         PointerID
-	activePointerType       PointerType
-	activePhase             PointerPhase
-	activeButton            PointerButton
-	activeInputKind         pendingInputKind
-	activeStartCommitGen    uint64
-	activeStartHideGen      uint64
-	activeAborted           bool
-	escapeConsumedByOverlay bool
+	dispatchDepth             int
+	commitGen                 uint64
+	actionEpoch               uint64
+	activeActionEpoch         uint64
+	activePointerID           PointerID
+	activePointerType         PointerType
+	activePhase               PointerPhase
+	activeButton              PointerButton
+	activeInputKind           pendingInputKind
+	activeStartCommitGen      uint64
+	activeStartHideGen        uint64
+	activeAborted             bool
+	activeAllowHiddenInactive bool
+	escapeConsumedByOverlay   bool
+	dispatchFrameBacking      [8]inputDispatchFrame
+	dispatchFrameStack        []inputDispatchFrame
 
 	pointers              []pointerSession
 	primaryTouchActive    bool
@@ -226,7 +240,43 @@ func (r *inputRouter) wakeIfNeeded(needWake bool) {
 	}
 }
 
+func (r *inputRouter) pushActiveDispatchFrame() {
+	if r.dispatchFrameStack == nil {
+		r.dispatchFrameStack = r.dispatchFrameBacking[:0]
+	}
+	r.dispatchFrameStack = append(r.dispatchFrameStack, inputDispatchFrame{
+		pointerID:           r.activePointerID,
+		pointerType:         r.activePointerType,
+		phase:               r.activePhase,
+		button:              r.activeButton,
+		startCommitGen:      r.activeStartCommitGen,
+		startHideGen:        r.activeStartHideGen,
+		aborted:             r.activeAborted,
+		allowHiddenInactive: r.activeAllowHiddenInactive,
+	})
+}
+
+func (r *inputRouter) popActiveDispatchFrame() {
+	n := len(r.dispatchFrameStack)
+	if n == 0 {
+		return
+	}
+	f := r.dispatchFrameStack[n-1]
+	r.dispatchFrameStack = r.dispatchFrameStack[:n-1]
+	r.activePointerID = f.pointerID
+	r.activePointerType = f.pointerType
+	r.activePhase = f.phase
+	r.activeButton = f.button
+	r.activeStartCommitGen = f.startCommitGen
+	r.activeStartHideGen = f.startHideGen
+	r.activeAborted = f.aborted
+	r.activeAllowHiddenInactive = f.allowHiddenInactive
+}
+
 func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) {
+	if r.dispatchDepth > 0 {
+		r.pushActiveDispatchFrame()
+	}
 	r.dispatchDepth++
 	if r.win != nil && r.win.app != nil {
 		r.win.app.inputDispatchDepth++
@@ -245,6 +295,29 @@ func (r *inputRouter) enterInputDispatch(id PointerID, typ PointerType, phase Po
 		r.activeStartHideGen = 0
 	}
 	r.activeAborted = false
+	r.activeAllowHiddenInactive = false
+}
+
+func (r *inputRouter) enterAgentDispatch() {
+	if r.dispatchDepth > 0 {
+		r.pushActiveDispatchFrame()
+	}
+	r.dispatchDepth++
+	if r.win != nil && r.win.app != nil {
+		r.win.app.inputDispatchDepth++
+	}
+	r.activePointerID = 0
+	r.activePointerType = PointerMouse
+	r.activePhase = 0
+	r.activeButton = PointerButtonNone
+	r.activeStartCommitGen = r.commitGen
+	if r.win != nil {
+		r.activeStartHideGen = r.win.hideGen
+	} else {
+		r.activeStartHideGen = 0
+	}
+	r.activeAborted = false
+	r.activeAllowHiddenInactive = true
 }
 
 func (r *inputRouter) enterInputDispatchWithKind(kind pendingInputKind, id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) pendingInputKind {
@@ -269,6 +342,10 @@ func (r *inputRouter) leaveInputDispatch() {
 			r.win.app.inputDispatchDepth--
 		}
 	}
+	if r.dispatchDepth > 0 {
+		r.popActiveDispatchFrame()
+		return
+	}
 	if r.dispatchDepth == 0 {
 		r.activePointerID = 0
 		r.activePointerType = PointerMouse
@@ -278,17 +355,21 @@ func (r *inputRouter) leaveInputDispatch() {
 		r.activeStartCommitGen = 0
 		r.activeStartHideGen = 0
 		r.activeAborted = false
+		r.activeAllowHiddenInactive = false
+		if r.dispatchFrameStack != nil {
+			r.dispatchFrameStack = r.dispatchFrameStack[:0]
+		}
 	}
 }
 
 func (r *inputRouter) dismissDispatchAborted() bool {
-	return r == nil ||
-		r.win == nil ||
-		r.win.closed ||
-		r.win.hidden ||
-		!r.win.activeSatisfiesInputKind(r.activeInputKind) ||
-		r.win.hideGen != r.activeStartHideGen ||
-		r.activeAborted
+	if r == nil || r.win == nil || r.win.closed {
+		return true
+	}
+	if !r.activeAllowHiddenInactive && (r.win.hidden || !r.win.activeSatisfiesInputKind(r.activeInputKind)) {
+		return true
+	}
+	return r.win.hideGen != r.activeStartHideGen || r.activeAborted
 }
 
 func (r *inputRouter) dispatchRevoked() bool {
@@ -2641,10 +2722,18 @@ func invokePointerHandlers(cx *Cx, ev PointerEvent, onPointer PointerHandler, wr
 	return false
 }
 
-func (r *inputRouter) retireAll(delivery retirementDelivery) {
-	if r.dispatchDepth > 0 {
-		r.activeAborted = true
+func (r *inputRouter) markDispatchAborted() {
+	if r.dispatchDepth <= 0 {
+		return
 	}
+	r.activeAborted = true
+	for idx := range r.dispatchFrameStack {
+		r.dispatchFrameStack[idx].aborted = true
+	}
+}
+
+func (r *inputRouter) retireAll(delivery retirementDelivery) {
+	r.markDispatchAborted()
 	if r.flush.phase != flushIdle {
 		r.flush.aborted = true
 	}
@@ -3464,6 +3553,7 @@ func (r *inputRouter) commitDirectScrollOffset(t *treeStore, n *RenderNode, sc *
 		return
 	}
 	sc.offset = next
+	clearVirtualScrollPinnedTarget(n)
 	t.markScrollOffsetDirty(n)
 	r.win.pipeline.markScrollPrevDirty(n)
 	r.win.scroll.offsetsDirty = true
@@ -3624,10 +3714,25 @@ func (r *inputRouter) handleScrollbarDragMove(ev PointerEvent) {
 	next := sc.offset
 	if drag.target.axis == scrollbarHorizontal {
 		deltaPx := curLocal.X - drag.startPointerAxis
-		next.X = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.X-sc.min.X)/geom.trackSpan, sc.min.X, sc.max.X)
+		nextX := float64(drag.startOffset) + float64(deltaPx)*(float64(sc.max.X)-float64(sc.min.X))/float64(geom.trackSpan)
+		next.X = clampScrollAxis64(nextX, sc.min.X, sc.max.X)
 	} else {
 		deltaPx := curLocal.Y - drag.startPointerAxis
-		next.Y = clampScrollAxis(drag.startOffset+deltaPx*(sc.max.Y-sc.min.Y)/geom.trackSpan, sc.min.Y, sc.max.Y)
+		nextY := float64(drag.startOffset) + float64(deltaPx)*(float64(sc.max.Y)-float64(sc.min.Y))/float64(geom.trackSpan)
+		next.Y = clampScrollAxis64(nextY, sc.min.Y, sc.max.Y)
 	}
 	r.commitDirectScrollOffset(t, n, sc, next)
+}
+
+func clampScrollAxis64(v float64, lo, hi float32) float32 {
+	if math.IsNaN(v) {
+		return lo
+	}
+	if v < float64(lo) {
+		return lo
+	}
+	if v > float64(hi) {
+		return hi
+	}
+	return clampScrollAxis(float32(v), lo, hi)
 }

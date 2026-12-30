@@ -55,12 +55,12 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
 			}
-			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMainOnly, tx); styleErr != nil {
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
 				panic(styleErr)
 			}
 			root = p.tree.rootNode()
@@ -120,7 +120,7 @@ func (p *framePipeline) computeSubtreeLayoutSafe(fbLID layout.NodeID, targetRect
 	return nil, nil
 }
 
-func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, seedMode boundarySeedMode, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
+func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
 	prevScale := p.layoutScale
 	p.layoutScale = normalizeScale(scale)
 	defer func() {
@@ -152,16 +152,16 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
 				curNode = innerBN.parentPtr
 				curErr = fbErr
 				continue
 			}
 			if ov := enclosingOverlay(bn); ov != nil {
-				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
 					return invalidLayoutID, didReset, styleErr
 				}
-			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMode, tx); styleErr != nil {
+			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
 				return invalidLayoutID, didReset, styleErr
 			}
 			break
@@ -175,13 +175,13 @@ func (p *framePipeline) resetLayoutTreeForRecovery() {
 	}
 	p.tree.layout.Reset()
 	root := p.tree.rootNode()
-	resetLayoutIDs(root)
+	resetLayoutIDs(p.tree, root)
 	if root != nil {
 		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySummary)
 	}
 }
 
-func resetLayoutIDs(n *RenderNode) {
+func resetLayoutIDs(t *treeStore, n *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
@@ -193,8 +193,21 @@ func resetLayoutIDs(n *RenderNode) {
 		ov.ovDirty |= ovDirtyLayout
 		ov.lastMatchSig = overlayMatchSig{}
 	}
+	resetVirtualScrollLayoutID(t, n)
 	for _, ch := range n.children {
-		resetLayoutIDs(ch)
+		resetLayoutIDs(t, ch)
+	}
+}
+
+func resetVirtualScrollLayoutID(t *treeStore, n *RenderNode) {
+	if n.kind != kindVirtualScroll {
+		return
+	}
+	if vc := n.virtualCold(); vc != nil {
+		vc.invalidatePlacedSnapshot()
+	}
+	if t != nil {
+		t.markDirty(n, dirtyPostLayout)
 	}
 }
 
@@ -213,6 +226,10 @@ func layoutChildrenTargetID(vp *RenderNode) layout.NodeID {
 func (p *framePipeline) syncVisualParentChildren(vp *RenderNode) {
 	targetID := layoutChildrenTargetID(vp)
 	if vp == nil || targetID == invalidLayoutID || p.tree == nil || p.tree.layout == nil {
+		return
+	}
+	if vp.kind == kindVirtualScroll {
+		p.tree.layout.SetChildren(targetID)
 		return
 	}
 	base := len(p.layoutScratch)
@@ -252,12 +269,28 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	tbKind layout.ToolbarItemKind,
 	tbPrio int32,
 ) layout.NodeID {
+	return p.syncLayoutTreeInternal(n, matchMinWidth, tbKind, tbPrio, false, 0, 0)
+}
+
+func (p *framePipeline) syncLayoutTreeWithTightBox(n *RenderNode, width, height float32) layout.NodeID {
+	return p.syncLayoutTreeInternal(n, -1, layout.ToolbarItemFixed, 0, true, width, height)
+}
+
+func (p *framePipeline) syncLayoutTreeInternal(
+	n *RenderNode,
+	matchMinWidth float32,
+	tbKind layout.ToolbarItemKind,
+	tbPrio int32,
+	tight bool,
+	tightW float32,
+	tightH float32,
+) layout.NodeID {
 	if n.skipMainLayer() {
 		return invalidLayoutID
 	}
 	if n.isTransparentHost() {
 		for _, ch := range n.children {
-			if lid := p.syncLayoutTreeWithToolbar(ch, matchMinWidth, tbKind, tbPrio); lid != invalidLayoutID {
+			if lid := p.syncLayoutTreeInternal(ch, matchMinWidth, tbKind, tbPrio, tight, tightW, tightH); lid != invalidLayoutID {
 				return lid
 			}
 		}
@@ -269,6 +302,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	if !styleHidden {
 		ls.ToolbarItemKind = tbKind
 		ls.ToolbarPriority = tbPrio
+		if tight {
+			applyTightBoxLayoutStyle(&ls, tightW, tightH)
+		}
 	}
 	if n.kind == kindScrollView {
 		return p.syncScrollViewLayoutTree(n, rs, ls, matchMinWidth)
@@ -276,6 +312,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	if !styleHidden {
 		if matchMinWidth >= 0 {
 			ls.MinSize.Width = layout.Length(matchMinWidth)
+		}
+		if n.kind == kindVirtualScroll {
+			ls.Overflow = virtualScrollOuterOverflow(n)
 		}
 		if editableMultiLineScrollEligible(n) {
 			ls.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowHidden, Y: layout.OverflowHidden}
@@ -304,6 +343,9 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	if n.kind == kindText || n.kind == kindEditableText {
 		return n.layoutID
 	}
+	if n.kind == kindVirtualScroll {
+		return n.layoutID
+	}
 	base := len(p.layoutScratch)
 	defer func() { p.layoutScratch = p.layoutScratch[:base] }()
 	if n.kind == kindOverflowRow {
@@ -321,6 +363,21 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 	}
 	p.tree.layout.SetChildren(n.layoutID, p.layoutScratch[base:]...)
 	return n.layoutID
+}
+
+func applyTightBoxLayoutStyle(ls *layout.Style, width, height float32) {
+	zero := layout.Length(0)
+	tightSize := layout.Size[layout.Dimension]{
+		Width:  layout.Length(width),
+		Height: layout.Length(height),
+	}
+	ls.Position = layout.PositionRelative
+	ls.Inset = layout.Rect[layout.Dimension]{}
+	ls.Margin = layout.Rect[layout.Dimension]{Left: zero, Right: zero, Top: zero, Bottom: zero}
+	ls.AspectRatio = 0
+	ls.Size = tightSize
+	ls.MinSize = tightSize
+	ls.MaxSize = tightSize
 }
 
 func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, rs *resolvedStyle, ls layout.Style, matchMinWidth float32) layout.NodeID {
@@ -442,6 +499,9 @@ func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
 	if n.flags&flagHidden == prevFlags&flagHidden {
 		return
 	}
+	if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+		p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+	}
 	p.tree.actionsDirty = true
 	p.tree.ids.dirty = true
 	if n.isOverlayHost() {
@@ -469,7 +529,10 @@ func (p *framePipeline) setSubtreeCollapsed(n *RenderNode, collapsed bool) {
 		return
 	}
 	p.syncNodeCollapsed(n, collapsed)
-	if n.isOverlayHost() {
+	if n.isDeferredReconcileHost() {
+		if n.kind == kindVirtualScroll {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
 		return
 	}
 	if n.kind == kindOverflowRow {
@@ -510,13 +573,19 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 	p.syncNodeCollapsed(n, ancestorCollapsed)
 	if n.layoutID == invalidLayoutID {
 		n.bounds = Rect{}
-		n.contentSize = Size{}
+		if n.kind != kindVirtualScroll {
+			n.contentSize = Size{}
+		}
 		if n.bounds != prevBounds || n.contentSize != prevContent {
 			dirty := dirtySummary
 			if prevBounds != (Rect{}) {
 				dirty |= dirtySemantics
 			}
 			p.tree.markDirty(n, dirty)
+		}
+		if n.kind == kindVirtualScroll {
+			p.markVirtualScrollPlaceDirty(n, scale)
+			return
 		}
 		if n.kind == kindOverflowRow {
 			p.collectOverflowRowFrameCollapsed(n, ancestorCollapsed)
@@ -529,7 +598,9 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 	var l layout.Layout
 	if n.flags&flagHidden != 0 {
 		n.bounds = Rect{}
-		n.contentSize = Size{}
+		if n.kind != kindVirtualScroll {
+			n.contentSize = Size{}
+		}
 	} else {
 		l = p.tree.layout.Layout(n.layoutID)
 		n.bounds = Rect{
@@ -538,9 +609,11 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 			Width:  l.Size.Width,
 			Height: l.Size.Height,
 		}
-		n.contentSize = Size{
-			Width:  l.ContentSize.Width,
-			Height: l.ContentSize.Height,
+		if n.kind != kindVirtualScroll {
+			n.contentSize = Size{
+				Width:  l.ContentSize.Width,
+				Height: l.ContentSize.Height,
+			}
 		}
 	}
 	if n.bounds != prevBounds || n.contentSize != prevContent {
@@ -552,6 +625,10 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		if sc := n.scrollCold(); sc != nil {
 			sc.invalidateContentCache()
 		}
+	}
+	if n.kind == kindVirtualScroll {
+		p.markVirtualScrollPlaceDirty(n, scale)
+		return
 	}
 	if n.flags&flagScrollable != 0 && n.flags&flagHidden == 0 && n.kind != kindEditableText {
 		p.syncPlacedScrollMetrics(n, l, scale)
@@ -701,8 +778,30 @@ func clearLayoutDirty(n *RenderNode) {
 		return
 	}
 	n.dirty &^= dirtyLayout | subDirtyLayout
+	if n.kind == kindVirtualScroll {
+		return
+	}
 	for _, ch := range n.children {
 		clearLayoutDirty(ch)
+	}
+}
+
+func virtualScrollOuterOverflow(n *RenderNode) layout.Point[layout.Overflow] {
+	if sc := n.scrollCold(); sc != nil && sc.axis == ScrollAxisHorizontal {
+		return layout.Point[layout.Overflow]{X: layout.OverflowScroll, Y: layout.OverflowHidden}
+	}
+	return layout.Point[layout.Overflow]{X: layout.OverflowHidden, Y: layout.OverflowScroll}
+}
+
+func (p *framePipeline) markVirtualScrollPlaceDirty(n *RenderNode, scale float32) {
+	vc := n.virtualCold()
+	if vc == nil {
+		p.tree.markDirty(n, dirtyPostLayout)
+		return
+	}
+	cur := computeVirtualScrollPlacedSnapshot(n, n.scrollCold(), scale)
+	if !vc.hasPlacedWindow || vc.placed != cur || (cur.hostHidden && (len(vc.mountedRows) > 0 || len(n.children) > 0)) {
+		p.tree.markDirty(n, dirtyPostLayout)
 	}
 }
 
@@ -828,7 +927,7 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
 	if n.kind == kindTextLink {
-		return textLinkSummaryBounds(n, nodeTheme, p.focusVisible())
+		return textLinkSummaryBounds(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme)
 	}
 	ink = n.bounds
 	hit = n.bounds
@@ -838,18 +937,18 @@ func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (
 		}
 	}
 	if n.isTransparentHost() {
-		if focusRingActiveFor(n, nodeTheme, p.focusVisible()) {
+		if focusRingActiveFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 			if u := nodeVisualUnionBounds(n); !u.Empty() {
 				ink = ink.Union(expandRect(u, focusRingWidth))
 			}
 		}
-	} else if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+	} else if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
 	}
 	if n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil {
 		ink = richTextSelfInkBounds(n, n.cold.text, ink)
 	}
-	if n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
+	if n.kind != kindVirtualScroll && n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
 		cs := p.tree.layout.Layout(n.layoutID).ContentSize
 		n.contentSize = Size{Width: cs.Width, Height: cs.Height}
 	}
@@ -1037,6 +1136,19 @@ func resolvedBorderWidths(rs *resolvedStyle, dir LayoutDirection) [4]float32 {
 		} else {
 			b[1] = v
 		}
+	}
+	return b
+}
+
+// resolvedQuantizedBorderWidths returns [top, right, bottom, left] border widths
+// snapped to integer physical pixels under ADR-137 Q5=A via layout.QuantizeBorderWidth.
+func resolvedQuantizedBorderWidths(rs *resolvedStyle, dir LayoutDirection, scale float32) [4]float32 {
+	b := resolvedBorderWidths(rs, dir)
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
+		return b
+	}
+	for i := range b {
+		b[i], _ = layout.QuantizeBorderWidth(b[i], scale)
 	}
 	return b
 }

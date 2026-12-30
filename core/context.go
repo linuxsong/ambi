@@ -168,9 +168,24 @@ func checkNotDisposing(app *App, op string) {
 }
 
 func checkReadAllowed(rc ReadContext, op string) {
-	app, _, _, isNil := inspectReadContext(rc)
+	app, _, _, isNil, expired := inspectReadContext(rc)
+	if expired || isTransientReadContext(rc) {
+		checkTransientCtxAppSafe(app, op)
+		return
+	}
 	if !isNil && app != nil {
 		checkNotDisposing(app, op)
+	}
+}
+
+func isTransientReadContext(rc ReadContext) bool {
+	switch ctx := rc.(type) {
+	case *VirtualScrollContext:
+		return ctx != nil
+	case *Cx:
+		return ctx != nil && ctx.liveness != nil
+	default:
+		return false
 	}
 }
 
@@ -393,7 +408,10 @@ type App struct {
 	extWakeCh              chan struct{}
 	drainableWinCount      int
 	extPosts               extPostState
+	agentCfg               appAgentConfig
 	agentHooks             []agentHookEntry
+	agentHookCount         atomic.Int32
+	frameCommitSeq         atomic.Uint64
 	plat                   platform.Platform
 	motion                 appMotionState
 	clipboard              appClipboardState
@@ -548,6 +566,10 @@ func (a *App) hasUnwindPostWork() bool {
 }
 
 func (a *App) finishPostWork(completed bool) {
+	a.finishPostWorkWithNotify(completed, true)
+}
+
+func (a *App) finishPostWorkWithNotify(completed, notifyWaiters bool) {
 	if a == nil {
 		return
 	}
@@ -559,7 +581,11 @@ func (a *App) finishPostWork(completed bool) {
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
-	a.flushDirtyCursors()
+	if notifyWaiters {
+		a.flushDirtyCursors()
+		return
+	}
+	a.flushDirtyCursorsOnly()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -604,6 +630,40 @@ func (a *App) isBusyOrPending() bool {
 		a.hasPendingExternalPostOrDraining())
 }
 
+type appAgentConfig struct {
+	maxCap       Capability
+	hiddenMaxCap Capability
+}
+
+func clampCapability(c Capability) Capability {
+	if c > Sensitive {
+		return Sensitive
+	}
+	return c
+}
+
+// SetAgentCapability caps the maximum capability granted to Agent sessions
+// attached to a (default: Mutate). Downgrading takes immediate effect via
+// min(sess.granted, liveMax); raising later never escalates past negotiated cap.
+// Out-of-range values clamp into [Read, Sensitive]. Guarded by checkWriteAllowed.
+func (a *App) SetAgentCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentCapability")
+	a.agentCfg.maxCap = clampCapability(maxCap)
+}
+
+// SetAgentHiddenWindowCapability caps the maximum capability allowed for act
+// and invoke requests targeting hidden windows (default: Read). Clamps [Read, Sensitive].
+func (a *App) SetAgentHiddenWindowCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentHiddenWindowCapability")
+	a.agentCfg.hiddenMaxCap = clampCapability(maxCap)
+}
+
 func newApp() *App {
 	a := &App{
 		lifeState:   appAlive,
@@ -612,6 +672,10 @@ func newApp() *App {
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
 		quitOnLast:  true,
+		agentCfg: appAgentConfig{
+			maxCap:       Mutate,
+			hiddenMaxCap: Read,
+		},
 	}
 	a.controlSizeDep.ownerApp = a
 	a.componentStylesDep.ownerApp = a
@@ -668,14 +732,20 @@ func (a *App) canAcceptExternalPostLocked() bool {
 	return a.canAcceptExternalPostLockedWithHost(nil)
 }
 
-// NewApp creates an isolated App initialized with LightTheme and
-// LayoutDirectionAutomatic (following the effective Locale's language direction,
-// defaulting to left-to-right).
-func NewApp() *App {
+func newInitializedApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
 	a.layoutDir = LayoutDirectionAutomatic
 	return a
+}
+
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
+func NewApp() *App {
+	app := newInitializedApp()
+	app.maybeAutoAttachAgent()
+	return app
 }
 
 // attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
@@ -1236,6 +1306,7 @@ func (a *App) drainPost() {
 	a.checkUIThread("drainPost")
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
+	hadPostWork := a.hasPendingPostWork() || a.postScheduled
 	a.postScheduled = false
 	if a.panicUnwindDepth > 0 {
 		return
@@ -1258,7 +1329,7 @@ func (a *App) drainPost() {
 		completed = true
 	}
 	runDrain()
-	a.finishPostWork(true)
+	a.finishPostWorkWithNotify(true, hadPostWork)
 }
 
 func (a *App) runPostBatch(batch []func()) {
@@ -1382,17 +1453,35 @@ type Cx struct {
 	env            *envScope
 	theme          *Theme
 	themeDep       *sourceCore
-	layoutDir      LayoutDirection
 	layoutDirDep   *sourceCore
 	defaultEnvDeps map[uint32]*sourceCore
 	now            time.Time
 	scope          Scope
 	readTarget     *readRecorder
+	liveness       *ctxLiveness
 	nodeID         NodeID
+	layoutDir      LayoutDirection
 }
 
 func newCx(app *App) *Cx {
 	return &Cx{app: app}
+}
+
+func (cx *Cx) effectiveApp() *App {
+	if cx == nil {
+		return nil
+	}
+	if cx.app != nil {
+		return cx.app
+	}
+	if cx.win != nil {
+		return cx.win.app
+	}
+	return nil
+}
+
+func (cx *Cx) isExpired() bool {
+	return cx != nil && cx.liveness != nil && !cx.liveness.live.Load()
 }
 
 // Theme returns the active Theme for cx, subscribing to its scope theme dependency when tracked.
@@ -1456,14 +1545,17 @@ func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
 }
 
 func (cx *Cx) recordRead(dep depNode) {
-	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	cx.readTarget.record(dep)
 }
 
 func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
-	if cx == nil {
+	if cx == nil || cx.isExpired() {
 		return false
 	}
 	for s := cx.env; s != nil; s = s.parent {
@@ -1475,7 +1567,10 @@ func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
 }
 
 func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
-	if cx == nil || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	dep := cx.defaultEnvDeps[keyID]
@@ -1599,7 +1694,7 @@ func (cx *Cx) frameTime() time.Time {
 }
 
 func (cx *Cx) canRecordAnimClock() bool {
-	if cx == nil || cx.readTarget == nil {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
 		return false
 	}
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
@@ -1720,7 +1815,10 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 // the request. Calling CapturePointer during forbidden frame phases or while
 // producing a frame panics with lifecyclePhaseError.
 func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return CaptureHandle{}
+	}
+	if cx.app == nil {
 		return CaptureHandle{}
 	}
 	var p *framePipeline
@@ -1739,7 +1837,10 @@ func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx
 // ReleasePointer during forbidden frame phases or while producing a frame
 // panics with lifecyclePhaseError.
 func (cx *Cx) ReleasePointer(h CaptureHandle) {
-	if cx == nil || !h.Valid() {
+	if cx == nil {
+		return
+	}
+	if !h.Valid() {
 		return
 	}
 	app := cx.app
@@ -1905,11 +2006,12 @@ func (v *verifyReadContext) motionEpoch() motionEpochState {
 
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
-	reads       []depRecord
-	index       map[depNode]int
-	readScope   bool
-	stillMoving bool
-	delayWakeAt time.Time
+	reads        []depRecord
+	index        map[depNode]int
+	readScope    bool
+	stillMoving  bool
+	verifyShadow bool
+	delayWakeAt  time.Time
 }
 
 func (r *readRecorder) recordWakeAt(at time.Time) {
@@ -1930,12 +2032,19 @@ func (r *readRecorder) record(dep depNode) {
 	if dep == nil {
 		return
 	}
+	r.recordWithVersion(dep, dep.depVersion())
+}
+
+func (r *readRecorder) recordWithVersion(dep depNode, version uint64) {
+	if dep == nil {
+		return
+	}
 	if r.index != nil {
 		if _, ok := r.index[dep]; ok {
 			return
 		}
 		r.index[dep] = len(r.reads)
-		r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+		r.reads = append(r.reads, depRecord{dep: dep, version: version})
 		return
 	}
 	for i := range r.reads {
@@ -1950,7 +2059,23 @@ func (r *readRecorder) record(dep depNode) {
 		}
 		r.index[dep] = len(r.reads)
 	}
-	r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+	r.reads = append(r.reads, depRecord{dep: dep, version: version})
+}
+
+func verifyShadowRecorder(rc ReadContext) *readRecorder {
+	var cx *Cx
+	switch ctx := rc.(type) {
+	case *Cx:
+		cx = ctx
+	case *VirtualScrollContext:
+		if ctx != nil && ctx.live() {
+			cx = ctx.cx
+		}
+	}
+	if cx == nil || cx.isExpired() || cx.readTarget == nil || !cx.readTarget.verifyShadow {
+		return nil
+	}
+	return cx.readTarget
 }
 
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
@@ -2118,7 +2243,7 @@ func captureNodeApp(cc *computedContext, ownerApp *App, deps []depRecord, op str
 // verification scope. Because VerifyReadOnly is strictly entry-established, this value
 // remains constant throughout any Computed or ReadTracker callback.
 func IsVerifyReadOnly(rc ReadContext) bool {
-	_, vrc, _, _ := inspectReadContext(rc)
+	_, vrc, _, _, _ := inspectReadContext(rc)
 	return vrc != nil
 }
 
@@ -2139,13 +2264,20 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 	owner := dep.depOwner()
 	checkReadAllowed(rc, op)
 	checkNotDisposing(owner, op)
-	app, vrc, track, isNil := inspectReadContext(rc)
+	app, vrc, track, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		checkPeekAllowed(owner, op)
 		return
 	}
+	if expired {
+		checkOwnerMatch(owner, app, op)
+		return
+	}
 	if vrc != nil {
-		checkGraphOwner(owner, nil, app, op)
+		_ = checkGraphOwner(owner, nil, app, op)
+		if rec := verifyShadowRecorder(rc); rec != nil {
+			rec.recordWithVersion(dep, dep.depPeekVersionReadOnly(vrc))
+		}
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -2186,56 +2318,92 @@ func isActiveUIAppVerifyReadOnly() bool {
 	return activeUIAppIfVerifyReadOnly() != nil
 }
 
-func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool) {
+func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
 	if app == nil {
 		if act := activeUIAppIfVerifyReadOnly(); act != nil {
 			vrc := act.verifyCtxForReadOnly()
-			return act, vrc, false, false
+			return act, vrc, false, false, false
 		}
-		return nil, nil, true, false
+		return nil, nil, true, false, false
 	}
 	if app.isVerifyReadOnly() {
 		vrc := app.verifyCtxForReadOnly()
-		return app, vrc, false, false
+		return app, vrc, false, false, false
 	}
-	return app, nil, true, false
+	return app, nil, true, false, false
 }
 
-func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil bool) {
+func inspectExpiredAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
+	if app == nil {
+		if act := activeUIAppIfVerifyReadOnly(); act != nil {
+			vrc := act.verifyCtxForReadOnly()
+			return act, vrc, false, false, true
+		}
+		return nil, nil, false, false, true
+	}
+	if app.isVerifyReadOnly() {
+		vrc := app.verifyCtxForReadOnly()
+		return app, vrc, false, false, true
+	}
+	return app, nil, false, false, true
+}
+
+func resolveExpiredAppVRC(nodeApp *App) *verifyReadContext {
+	if nodeApp == nil {
+		return nil
+	}
+	if nodeApp.isVerifyReadOnly() {
+		return nodeApp.verifyCtxForReadOnly()
+	}
+	return &verifyReadContext{app: nodeApp}
+}
+
+func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil, expired bool) {
 	switch ctx := rc.(type) {
 	case nil:
-		return nil, nil, false, true
+		return nil, nil, false, true, false
 	case *verifyReadContext:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
-		return requireVerifyReadApp(ctx), ctx, false, false
+		return requireVerifyReadApp(ctx), ctx, false, false, false
 	case *computedContext:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
 		if ctx.isReadOnly() {
 			activeVRC := ctx.activeVerifyCtx()
-			return requireVerifyReadApp(activeVRC), activeVRC, false, false
+			return requireVerifyReadApp(activeVRC), activeVRC, false, false, false
 		}
-		return ctx.effectiveApp(), nil, true, false
+		return ctx.effectiveApp(), nil, true, false, false
 	case *Cx:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
+		}
+		if ctx.isExpired() {
+			return inspectExpiredAppReadContext(ctx.effectiveApp())
+		}
+		return inspectBoundAppReadContext(ctx.app)
+	case *VirtualScrollContext:
+		if ctx == nil {
+			return nil, nil, false, true, false
+		}
+		if !ctx.live() {
+			return inspectExpiredAppReadContext(ctx.app)
 		}
 		return inspectBoundAppReadContext(ctx.app)
 	case *paintReadCtx:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
 		return inspectBoundAppReadContext(ctx.app)
 	case *Painter:
 		if ctx == nil || !ctx.live() {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
 		return inspectBoundAppReadContext(ctx.app)
 	default:
-		return nil, nil, true, false
+		return nil, nil, true, false, false
 	}
 }
 

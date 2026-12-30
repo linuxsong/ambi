@@ -101,36 +101,66 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		// 3. compareAnimClockState 5-slot + moving sets mismatch branches.
 		am := &animClockState{rootReconcile: true}
 		ar := &animClockState{rootReconcile: false}
-		if compareAnimClockState(am, ar, nil) == nil {
+		if compareAnimClockState(am, ar, nil, nil) == nil {
 			t.Fatal("expected rootReconcile mismatch")
 		}
 		ar.rootReconcile = true
 		am.rootDelayWake = t0
-		if compareAnimClockState(am, ar, nil) == nil {
+		if compareAnimClockState(am, ar, nil, nil) == nil {
 			t.Fatal("expected rootDelayWake mismatch")
 		}
 		ar.rootDelayWake = t0
 		am.reconcileIDs = map[NodeID]struct{}{1: {}}
-		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, nil) == nil {
 			t.Fatal("expected reconcileIDs mismatch")
 		}
 		ar.reconcileIDs = map[NodeID]struct{}{10: {}}
 		am.paintIDs = map[NodeID]struct{}{1: {}}
-		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, nil) == nil {
 			t.Fatal("expected paintIDs mismatch")
 		}
 		ar.paintIDs = map[NodeID]struct{}{10: {}}
 		am.transitionIDs = map[NodeID]struct{}{1: {}}
-		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, nil) == nil {
 			t.Fatal("expected transitionIDs mismatch")
 		}
 		ar.transitionIDs = map[NodeID]struct{}{10: {}}
+		mSub := &nodeSubscriber{nodeID: 1, kind: subVirtualRow}
+		rSub := &nodeSubscriber{nodeID: 10, kind: subVirtualRow}
+		am.virtualRowSubs = map[*nodeSubscriber]struct{}{mSub: {}}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
+			t.Fatal("expected virtualRowSubs len mismatch")
+		}
+		ar.virtualRowSubs = map[*nodeSubscriber]struct{}{rSub: {}}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, nil) == nil {
+			t.Fatal("expected virtualRowSubs missing in rowSubMap mismatch")
+		}
+		rSubOther := &nodeSubscriber{nodeID: 11, kind: subVirtualRow}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSubOther}) == nil {
+			t.Fatal("expected virtualRowSubs mapped missing in ref mismatch")
+		}
+		am.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{mSub: t0}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
+			t.Fatal("expected virtualRowDelayWakes len mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0}
+		if compareVirtualRowDelayWakes(am.virtualRowDelayWakes, ar.virtualRowDelayWakes, nil) == nil {
+			t.Fatal("expected virtualRowDelayWakes missing in rowSubMap mismatch")
+		}
+		if compareVirtualRowDelayWakes(am.virtualRowDelayWakes, ar.virtualRowDelayWakes, map[*nodeSubscriber]*nodeSubscriber{mSub: rSubOther}) == nil {
+			t.Fatal("expected virtualRowDelayWakes mapped missing in ref mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0.Add(time.Second)}
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
+			t.Fatal("expected virtualRowDelayWakes timestamp mismatch")
+		}
+		ar.virtualRowDelayWakes = map[*nodeSubscriber]time.Time{rSub: t0}
 		am.delayWakes = map[NodeID]delayWakeRec{1: {transitionAt: t0}}
-		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
 			t.Fatal("expected delayWakes mismatch")
 		}
 		ar.delayWakes = map[NodeID]delayWakeRec{10: {transitionAt: t0}, 20: {paintAt: t0}}
-		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}) == nil {
+		if compareAnimClockState(am, ar, map[NodeID]NodeID{1: 10}, map[*nodeSubscriber]*nodeSubscriber{mSub: rSub}) == nil {
 			t.Fatal("expected delayWakes non-canvas count mismatch")
 		}
 

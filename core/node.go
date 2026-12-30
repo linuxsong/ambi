@@ -26,6 +26,8 @@ const (
 	subDirtyOverlay                            // Phase 3c: descendant overlay has pending work
 	subDirtySemantics                          // Phase 4b: descendant needs semantics export
 	subDirtyCanvasCheck                        // Phase 4a: descendant Canvas check-only invalidation
+	dirtyPostLayout                            // Phase 3b: post-layout deferred reconcile (VirtualScroll)
+	subDirtyPostLayout                         // Phase 3b: descendant needs post-layout deferred reconcile
 )
 
 type inheritedDirtyMask uint16
@@ -78,6 +80,7 @@ const (
 	kindOverflowRow
 	kindTextLink
 	kindPinnedRow
+	kindVirtualScroll
 )
 
 func kindTagName(k nodeKind) string {
@@ -106,12 +109,14 @@ func kindTagName(k nodeKind) string {
 		return "link"
 	case kindPinnedRow:
 		return "pinned-row"
+	case kindVirtualScroll:
+		return "virtual-scroll"
 	default:
 		return "node"
 	}
 }
 
-type nodeFlags uint32
+type nodeFlags uint64
 
 const (
 	flagMounted            nodeFlags = 1 << iota // committed at least once
@@ -142,7 +147,7 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags.
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags; bit 32 is flagHasFocusWithin (D4726 Q8).
 )
 
 // flagHasDragOver marks a node currently highlighted as an active drag-over
@@ -155,6 +160,7 @@ const (
 	flagSelectableText    nodeFlags = 1 << 29 // TextElement.Selectable()
 	flagSelectionScope    nodeFlags = 1 << 30 // SelectionScope host
 	flagSelectionExcluded nodeFlags = 1 << 31 // SelectionExcluded barrier
+	flagHasFocusWithin    nodeFlags = 1 << 32 // self or non-overlay descendant currently holds focus (D4726 Q8)
 )
 
 func isFocusEligibleNode(n *RenderNode) bool {
@@ -174,8 +180,8 @@ type RenderNode struct {
 
 	// Value-only hot block (zero pointers).
 	id          NodeID
-	layoutID    layout.NodeID
 	flags       nodeFlags
+	layoutID    layout.NodeID
 	dirty       dirtyFlags
 	kind        nodeKind
 	sub         subtreeFlags
@@ -294,6 +300,9 @@ type nodeCold struct {
 	inEachRow       bool
 	eachRowKey      string
 	eachRowScopePos int
+	virtualRowKind  uint8
+	virtualRowIdx   int
+	virtualRowKey   string
 	ref             *Ref
 
 	// Style extensions.
@@ -341,6 +350,9 @@ type nodeCold struct {
 
 	// Scroll container config, runtime state, and O(1) summary cache.
 	scroll *scrollCold
+
+	// VirtualScroll container config, extent index, and post-layout window state.
+	virtual *virtualScrollCold
 
 	// OverflowRow layout metadata and frame-local collapsed snapshot (nil for non-overflow rows).
 	overflow *overflowCold
@@ -439,6 +451,10 @@ func (n *RenderNode) isOverlayHost() bool {
 	return n != nil && n.kind == kindOverlay
 }
 
+func (n *RenderNode) isDeferredReconcileHost() bool {
+	return n != nil && (n.kind == kindOverlay || n.kind == kindVirtualScroll)
+}
+
 func (n *RenderNode) skipMainLayer() bool {
 	return n == nil || n.flags&flagDead != 0 || n.isOverlayHost()
 }
@@ -488,6 +504,21 @@ func (n *RenderNode) boundaryCold() *errorBoundaryCold {
 		return nil
 	}
 	return n.cold.boundary
+}
+
+func (n *RenderNode) virtualCold() *virtualScrollCold {
+	if n == nil || n.kind != kindVirtualScroll || n.cold == nil {
+		return nil
+	}
+	return n.cold.virtual
+}
+
+func (n *RenderNode) ensureVirtualCold() *virtualScrollCold {
+	c := n.ensureCold()
+	if c.virtual == nil {
+		c.virtual = newVirtualScrollCold()
+	}
+	return c.virtual
 }
 
 func styleSpecIsStaticOnly(spec *styleSpec) bool {

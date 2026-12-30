@@ -1072,7 +1072,7 @@ func (p *framePipeline) commitGeometryObservers(root *RenderNode, st *presentRes
 	themeVerChanged := themeVer != obs.lastCommittedThemeVer
 	dirChanged := dir != obs.lastCommittedDir
 
-	if p.frameRecoveryRounds > 0 || (st != nil && (st.hadPhase1 || st.hadOverlayReconcile || st.overlayOrderPublished || len(st.deactivatedOverlays) > 0)) {
+	if p.frameRecoveryRounds > 0 || (st != nil && (st.hadPhase1 || st.hadOverlayReconcile || st.hadPostLayoutReconcile || st.overlayOrderPublished || len(st.deactivatedOverlays) > 0)) {
 		obs.orderDirty = true
 	}
 
@@ -1092,9 +1092,12 @@ func (p *framePipeline) commitGeometryObservers(root *RenderNode, st *presentRes
 		p.frameRecoveryRounds > 0 ||
 		(st != nil && (st.hadPhase1 ||
 			st.hadOverlayReconcile ||
+			st.hadPostLayoutReconcile ||
 			st.overlayOrderPublished ||
 			st.mainLayoutsChanged ||
 			st.overlayLayoutsChanged ||
+			st.mainPostLayoutChanged ||
+			st.postLayoutPlacedLen > 0 ||
 			st.relocatedLen > 0 ||
 			len(st.deactivatedOverlays) > 0 ||
 			st.vpChangedEver))

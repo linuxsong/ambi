@@ -1,7 +1,6 @@
 package core
 
 import (
-	"maps"
 	"slices"
 	"time"
 )
@@ -16,6 +15,7 @@ const framePhaseDirtyMask = dirtyReconcile | subDirtyReconcile |
 	dirtyPaint | subDirtyPaint |
 	dirtySemantics | subDirtySemantics |
 	dirtySummary | subDirtySummary |
+	dirtyPostLayout | subDirtyPostLayout |
 	subDirtyOverlay | subDirtyCanvasCheck
 
 type lifecycleHub struct {
@@ -71,14 +71,21 @@ func (p *framePipeline) stageUnmountNodes(nodes []*RenderNode) {
 	if p == nil || p.tree == nil || len(nodes) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	for _, u := range nodes {
 		if u == nil || u.flags&flagDead != 0 {
 			continue
+		}
+		if u.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
 		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(u, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
 		}
 		markNodeDead(p.tree, u)
+	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
 	}
 }
 
@@ -86,6 +93,7 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	if p == nil || p.tree == nil || len(roots) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
@@ -93,6 +101,9 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 		}
 		for _, ch := range slices.Backward(n.children) {
 			walk(ch)
+		}
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
 		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(n, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
@@ -102,25 +113,19 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	for _, r := range slices.Backward(roots) {
 		walk(r)
 	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
+	}
 }
-
-type boundarySeedMode uint8
-
-const (
-	seedMainOnly boundarySeedMode = iota
-	seedAllActiveOverlays
-)
 
 func (p *framePipeline) recoverBoundaryTx(
 	bn *RenderNode,
 	err error,
 	baseTheme *Theme,
 	baseDir LayoutDirection,
-	seedMode boundarySeedMode,
-	s *overlayScratch,
 	tx *presentRestartState,
 	extraPurged *purgedFaultMeta,
-) error {
+) (fbErr error) {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
@@ -129,10 +134,11 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 		p.win.ensurePreFrameFocusSnapshot(p.tree)
 	}
+	oldChildren := bn.children
 	if tx != nil && enclosingOverlay(bn) != nil {
 		survivingHostOvID := enclosingOverlayID(bn)
 		var meta purgedFaultMeta
-		collectPurgedFaultMeta(bn.children, bn.id, nil, &meta)
+		collectPurgedFaultMeta(oldChildren, bn.id, nil, &meta)
 		if extraPurged != nil {
 			for _, id := range extraPurged.deadOverlayIDs {
 				meta.deadOverlayIDs = appendUniqueNodeID(meta.deadOverlayIDs, id)
@@ -144,11 +150,8 @@ func (p *framePipeline) recoverBoundaryTx(
 			recordPurgedHostEntries(extraPurged.refs, extraPurged.nodeIDs, survivingHostOvID, &tx.purgedRefHosts, &tx.purgedNodeHosts)
 		}
 	}
-	tx.purgeBuiltOverlaysInSubtree(bn.children)
-	if s != nil {
-		p.purgeSubtreeFromOverlayMaps(bn.children, s)
-	}
-	p.stageSubtreeUnmount(bn.children)
+	tx.purgeBuiltOverlaysInSubtree(oldChildren)
+	p.stageSubtreeUnmount(oldChildren)
 	bn.children = nil
 	b.failed = true
 	b.err = err
@@ -176,7 +179,12 @@ func (p *framePipeline) recoverBoundaryTx(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
-	p.seedBoundaryMaps(st, seedMode, s, tx)
+	st.scopeRoot = bn
+	inDeferredRow := isInsideOwnLayerDeferredHost(bn, enclosingOverlayID(bn))
+	p.seedRecovery(st, bn)
+	if !inDeferredRow {
+		seedBoundaryTombstones(st, tx)
+	}
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
@@ -184,33 +192,21 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.tree.finalizeDetached(st)
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
-		for gk, id := range st.seenGlobalKeys {
-			if id == 0 {
-				p.recordOverlayTombstone(gk, s, tx)
-				continue
-			}
-			if s != nil {
-				if _, active := st.activeNodes[id]; active {
-					s.frameGKs[gk] = id
-				}
-			}
+		if !inDeferredRow {
+			tx.importPhase1Tombstones(st.seenGlobalKeys)
 		}
-		if s != nil {
-			syncOverlayScratchRefsAfterRecovery(p.tree, bn, st, s)
-			syncOverlayScratchScrollControllersAfterRecovery(p.tree, bn, st, s)
-		}
+		p.ovScratch.dropDeadHosts(p.tree)
 		tx.importPhase1FaultTracking(st)
-		if tx != nil {
-			tx.markNeedLiveRefCommit()
-			tx.markNeedLiveScrollCtrlCommit()
-		} else {
-			p.tree.commitLiveRefs(p.tree.rootNode())
-			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
-			p.tree.commitLiveScrollControllers(p.tree.rootNode())
+		p.handleIndex.openFrame()
+		if tx == nil {
+			if commitErr := p.commitLiveHandles(); commitErr != nil && fbErr == nil {
+				fbErr = commitErr
+			}
 		}
+		p.syncFocusWithinChainIfNeeded()
 	}()
-	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
-		return fbErr
+	if runErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); runErr != nil {
+		return runErr
 	}
 	if trackPhase {
 		for _, n := range st.pendingMount {
@@ -227,118 +223,42 @@ func (p *framePipeline) recoverBoundaryTx(
 	return nil
 }
 
-func syncOverlayScratchRefsAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
-	inOverlay := enclosingOverlay(bn) != nil
-	for r, id := range st.seenRefs {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameRefs, r)
-			if inOverlay {
-				delete(s.ovPendingRefs, r)
-			}
-			continue
-		}
-		s.frameRefs[r] = id
-		if _, active := st.activeNodes[id]; inOverlay && active {
-			s.ovPendingRefs[r] = id
+func isInsideOwnLayerDeferredHost(n *RenderNode, layerOvID NodeID) bool {
+	if n == nil || enclosingOverlayID(n) != layerOvID {
+		return false
+	}
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.isDeferredReconcileHost() {
+			return true
 		}
 	}
-	for os, id := range st.seenOverflowStates {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameOverflowStates, os)
-			continue
-		}
-		s.frameOverflowStates[os] = id
-	}
-	for ts, id := range st.seenTextStates {
-		if t.arena.resolve(id) == nil {
-			delete(s.seenTextStates, ts)
-			continue
-		}
-		s.seenTextStates[ts] = id
-	}
+	return false
 }
 
-func syncOverlayScratchScrollControllersAfterRecovery(t *treeStore, bn *RenderNode, st *phase1State, s *overlayScratch) {
-	inOverlay := enclosingOverlay(bn) != nil
-	for c, id := range st.seenScrollControllers {
-		if t.arena.resolve(id) == nil {
-			delete(s.frameScrollControllers, c)
-			if inOverlay {
-				delete(s.ovPendingScrollControllers, c)
-			}
-			continue
-		}
-		s.frameScrollControllers[c] = id
-		if _, active := st.activeNodes[id]; inOverlay && active {
-			s.ovPendingScrollControllers[c] = id
-		}
-	}
-}
-
-func (p *framePipeline) seedBoundaryMaps(st *phase1State, seedMode boundarySeedMode, s *overlayScratch, tx *presentRestartState) {
-	if s != nil {
-		maps.Copy(st.seenGlobalKeys, s.frameGKs)
-		for r, id := range s.frameRefs {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenRef(r, id)
-			}
-		}
-		for os, id := range s.frameOverflowStates {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenOverflowState(os, id)
-			}
-		}
-		for ts, id := range s.seenTextStates {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenTextState(ts, id)
-			}
-		}
-		for c, id := range s.frameScrollControllers {
-			if p.tree.arena.resolve(id) != nil {
-				st.recordSeenScrollController(c, id)
-			}
-		}
+func seedBoundaryTombstones(st *phase1State, tx *presentRestartState) {
+	if tx == nil {
 		return
 	}
-	includeActiveOverlays := seedMode == seedAllActiveOverlays
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		// Record the overlay host's own GlobalKey/Ref before deciding whether to descend into its content.
-		if gk := n.globalKey(); gk.Valid() {
-			st.seenGlobalKeys[gk] = n.id
-		}
-		if r := nodeRef(n); r != nil {
-			st.recordSeenRef(r, n.id)
-		}
-		if os := nodeOverflowState(n); os != nil {
-			st.recordSeenOverflowState(os, n.id)
-		}
-		if ts := nodeTextFieldState(n); ts != nil {
-			st.recordSeenTextState(ts, n.id)
-		}
-		if c := nodeScrollController(n); c != nil {
-			st.recordSeenScrollController(c, n.id)
-		}
-		if n.isOverlayHost() {
-			if !includeActiveOverlays {
-				return
-			}
-			if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
-				return
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
+	for gk := range tx.tombstoneGKs {
+		st.seenGlobalKeys[gk] = 0
 	}
-	walk(p.tree.rootNode())
-	if tx != nil {
-		for gk := range tx.tombstoneGKs {
-			st.seenGlobalKeys[gk] = 0
-		}
+}
+
+func recordNodeHandlesToPhase1Seed(st *phase1State, n *RenderNode) {
+	if gk := n.globalKey(); gk.Valid() {
+		st.seenGlobalKeys[gk] = n.id
+	}
+	if r := nodeRef(n); r != nil {
+		st.recordSeenRef(r, n.id)
+	}
+	if os := nodeOverflowState(n); os != nil {
+		st.recordSeenOverflowState(os, n.id)
+	}
+	if ts := nodeTextFieldState(n); ts != nil {
+		st.recordSeenTextState(ts, n.id)
+	}
+	if c := nodeScrollController(n); c != nil {
+		st.recordSeenScrollController(c, n.id)
 	}
 }
 
@@ -471,7 +391,10 @@ func (p *framePipeline) runIdleOracleCheck() {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
+	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
+	if p.lastVerifyErr == nil {
+		p.lastVerifyErr = p.verifyCommittedAlias()
+	}
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -514,6 +437,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		app.frameTurnDepth++
 	}
 	completed := false
+	didWork := false
 	defer func() {
 		if app != nil {
 			app.frameTurnDepth--
@@ -524,7 +448,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if completed {
 			if app != nil {
 				app.flushOverflowStateWakes()
-				app.flushDirtyCursors()
+				if didWork {
+					app.flushDirtyCursors()
+				} else {
+					app.flushDirtyCursorsOnly()
+				}
 			}
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -532,6 +460,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		wakeOnUnwindSafe(p.win, app, false)
 	}()
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
@@ -539,6 +470,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueOrPendingTimerWork() {
+		didWork = true
 		limitNow = p.win.currentNow()
 		hitMask = p.win.drainPendingDeferredTimerWork(limitNow, budgets)
 		if hitMask == 0 && !p.win.closed && app.isAlive() && p.win.hasDueTimersNow() {
@@ -554,18 +486,24 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
 			return hitMask, limitNow
 		}
 	}
+	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
+	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
+		didWork = true
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
 	hasPendingIME := p.win != nil && p.win.ime.sync.syncDirty
-	semPubBefore := p.tree.sem.publishSeq
 	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs && !hasPendingIME {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
@@ -573,6 +511,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		completed = true
 		return hitMask, limitNow
 	}
+	didWork = true
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
@@ -617,9 +556,6 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	if p.tree.sem.publishSeq != semPubBefore || needFrame || hasDrainablePostEvents {
-		app.notifyResolveWaiters(p.win)
-	}
 	completed = true
 	return hitMask, limitNow
 }
@@ -629,8 +565,16 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
+	var gen uint64
+	if !p.verifyOnly && !skipPaint {
+		p.frameGen++
+		gen = p.frameGen
+	}
+	var prevSem semPublishSnapshot
+	semSaved := false
 	p.producingFrame = true
 	defer func() {
+		p.finishFrameSemantics(semSaved, gen, prevSem)
 		p.producingFrame = false
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
@@ -688,12 +632,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.phase1Refs = st.seenRefs
-		presentSt.phase1RefsPending = true
-		presentSt.phase1TextStates = st.seenTextStates
-		presentSt.phase1TextPending = true
-		presentSt.phase1ScrollControllers = st.seenScrollControllers
-		presentSt.phase1ScrollPending = true
+		p.handleIndex.openFrame()
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
@@ -713,6 +652,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	if !skipPaint {
+		prevSem, semSaved = p.beginFrameSemantics(gen)
+	}
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
@@ -721,7 +663,10 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.resolvedTextSel, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
+		if p.lastVerifyErr == nil {
+			p.lastVerifyErr = p.verifyCommittedAlias()
+		}
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -763,12 +708,13 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	hiddenDismissEnqueued = true
 	p.commitOverlayBoundsAfterOracle(root, &presentSt)
+	p.commitPostLayoutPrevBoundsAfterOracle(&presentSt)
 	if !p.verifyOnly {
 		p.commitOverflowStates(root)
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.tree.clearMigratedPrevOps()
-	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+	p.commitAndDrainWithGen(root, baseCx, presentSt.mainLayoutsChanged, gen)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
@@ -795,6 +741,10 @@ func (p *framePipeline) drainArenaPendingFree() {
 }
 
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
+	p.commitAndDrainWithGen(root, baseCx, layoutsChanged, 0)
+}
+
+func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layoutsChanged bool, presentedGen uint64) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
 	discardSlots := p.lifecycle.discardSlots
@@ -809,6 +759,9 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	}
 	p.drainArenaPendingFree()
 	p.producingFrame = false
+	if presentedGen > 0 {
+		p.commitPresentedGen(presentedGen)
+	}
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
@@ -820,6 +773,50 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
+}
+
+func (p *framePipeline) beginFrameSemantics(gen uint64) (semPublishSnapshot, bool) {
+	if gen == 0 || p == nil || p.tree == nil {
+		return semPublishSnapshot{}, false
+	}
+	snap := p.tree.sem.capturePublishSnapshot()
+	p.tree.sem.preCommitTree = snap.tree
+	return snap, true
+}
+
+func (p *framePipeline) finishFrameSemantics(semSaved bool, gen uint64, prevSem semPublishSnapshot) {
+	if !semSaved || p == nil || p.tree == nil {
+		return
+	}
+	p.tree.sem.preCommitTree = nil
+	if p.presentedGen < gen {
+		p.tree.sem.restorePublishSnapshot(prevSem)
+	}
+}
+
+func (p *framePipeline) commitPresentedGen(gen uint64) {
+	if p == nil || gen == 0 {
+		return
+	}
+	p.presentedGen = gen
+	p.hasEverPresented = true
+	if p.tree != nil {
+		p.tree.sem.preCommitTree = nil
+	}
+	w := p.win
+	if w == nil {
+		return
+	}
+	if p.tree != nil {
+		w.lastSemRev = p.tree.sem.rev
+	}
+	if w.app != nil {
+		seq := w.app.frameCommitSeq.Add(1)
+		w.lastCommitSeq = seq
+		if w.app.agentHookCount.Load() == 0 {
+			w.lastNotifiedCommitSeq = seq
+		}
+	}
 }
 
 func (p *framePipeline) drainCommitLifecycle(

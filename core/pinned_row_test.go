@@ -1957,13 +1957,13 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		row.children = []*RenderNode{target, tree.arena.alloc()}
 		sv.children = []*RenderNode{row}
 
-		got := computeScrollIntoNodeOffset(tree, sv, sc, target)
+		got := computeScrollIntoNodeOffset(tree, sv, sc, target, sc.offset, sc.min, sc.max)
 		if got.X != 110 {
 			t.Fatalf("Codex P1-3 offset = %v, want 110", got.X)
 		}
 		// Second call at offset=110 must be a fixed point!
 		sc.offset.X = got.X
-		got2 := computeScrollIntoNodeOffset(tree, sv, sc, target)
+		got2 := computeScrollIntoNodeOffset(tree, sv, sc, target, sc.offset, sc.min, sc.max)
 		if got2.X != 110 {
 			t.Fatalf("Codex P1-3 second call fixed point = %v, want 110", got2.X)
 		}
@@ -2036,14 +2036,14 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		// Entrypoint 1: computeScrollIntoNodeOffset.
 		tree1, _, sv1, row1, target1 := buildCase()
 		sc1 := sv1.scrollCold()
-		next1 := computeScrollIntoNodeOffset(tree1, sv1, sc1, target1)
+		next1 := computeScrollIntoNodeOffset(tree1, sv1, sc1, target1, sc1.offset, sc1.min, sc1.max)
 		sc1.offset = next1
 		rule1 := pinnedRevealRule{row: row1, sourceID: sv1.id, zone: pinnedZoneStart}
 		s1, e1 := evalPinnedRevealSpan(tree1, sv1, rule1, row1.bounds, row1.bounds, sv1.bounds, target1.bounds, scale, next1.X)
 		if s1 < 0 || e1 > padW {
 			t.Fatalf("computeScrollIntoNodeOffset failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", next1.X, s1, e1, padW)
 		}
-		fixed1 := computeScrollIntoNodeOffset(tree1, sv1, sc1, target1)
+		fixed1 := computeScrollIntoNodeOffset(tree1, sv1, sc1, target1, sc1.offset, sc1.min, sc1.max)
 		if fixed1.X != next1.X {
 			t.Fatalf("computeScrollIntoNodeOffset not fixed point: 1st=%v 2nd=%v", next1.X, fixed1.X)
 		}
@@ -2052,7 +2052,7 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		tree2, pipe2, sv2, row2, target2 := buildCase()
 		st := presentRestartState{scale: scale}
 		var execRec executedExplicitScroll
-		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1)
+		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1, nil)
 		off2 := sv2.scrollCold().offset.X
 		rule2 := pinnedRevealRule{row: row2, sourceID: sv2.id, zone: pinnedZoneStart}
 		s2, e2 := evalPinnedRevealSpan(tree2, sv2, rule2, row2.bounds, row2.bounds, sv2.bounds, target2.bounds, scale, off2)
@@ -2060,9 +2060,9 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 			t.Fatalf("executeIntoViewCommand failed to reveal in one step: offset=%v span=[%v, %v] vp=[0, %v]", off2, s2, e2, padW)
 		}
 		if off2 != next1.X {
-			t.Fatalf("dual entrypoints disagreed: executeIntoView=%v computeScrollIntoNodeOffset=%v", off2, next1.X)
+			t.Fatalf("dual entrypoints disagreed: executeIntoView=%v computeScrollIntoView=%v", off2, next1.X)
 		}
-		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1)
+		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1, nil)
 		if sv2.scrollCold().offset.X != off2 {
 			t.Fatalf("executeIntoViewCommand not fixed point: 1st=%v 2nd=%v", off2, sv2.scrollCold().offset.X)
 		}
@@ -2666,7 +2666,8 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 			t.Fatalf("degenerated over-domain row must emit 0 reveal rules, got %d", rules.count)
 		}
 		// Without sticky left deduction (leftW=80), revealing over-c at X=80 needs offset=80 (not 0).
-		if gotOff := computeScrollIntoNodeOffset(overTree, overSV, overSV.scrollCold(), overCenter); gotOff.X != 80 {
+		overSC := overSV.scrollCold()
+		if gotOff := computeScrollIntoNodeOffset(overTree, overSV, overSC, overCenter, overSC.offset, overSC.min, overSC.max); gotOff.X != 80 {
 			t.Fatalf("ScrollIntoView on degenerated over-domain center = %v, want 80 (no sticky deduction)", gotOff.X)
 		}
 
@@ -2684,12 +2685,12 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		hcCand := newPinnedHeadless(t, padRoot, 320, 80, 1)
 		candPipe := hcCand.win.pipeline
 		candRow := mustFindPinnedNode(t, candPipe.tree, "cand-row")
-		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1e-4, false); sid != 0 {
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, 1e-4, false); sid != 0 {
 			t.Fatalf("evalPinnedRowCandidate(scale=1e-4) = %d, want 0", sid)
 		}
 		// Simulate rowPadBox > 1<<21 while rowCB <= 1<<21 via padding on a synthetic layout box.
 		candRow.bounds = Rect{X: 0, Y: 0, Width: pinnedSafeMaxLogicalCoord + 20, Height: 40}
-		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1, false); sid != 0 {
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, 1, false); sid != 0 {
 			t.Fatalf("evalPinnedRowCandidate(over-domain rowPadBox) = %d, want 0", sid)
 		}
 
@@ -2863,9 +2864,9 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 				// ScrollIntoView fixed-point consistency with quantized ScrollView border.
 				midNode := mustFindPinnedNode(t, tree, "q-mid0")
 				sc := sv.scrollCold()
-				rev1 := computeScrollIntoNodeOffset(tree, sv, sc, midNode)
+				rev1 := computeScrollIntoNodeOffset(tree, sv, sc, midNode, sc.offset, sc.min, sc.max)
 				sc.offset = rev1
-				rev2 := computeScrollIntoNodeOffset(tree, sv, sc, midNode)
+				rev2 := computeScrollIntoNodeOffset(tree, sv, sc, midNode, sc.offset, sc.min, sc.max)
 				if rev2.X != rev1.X {
 					t.Fatalf("mode=%s pad=%v: ScrollIntoView not fixed point: 1st=%v 2nd=%v", mc.name, pad, rev1.X, rev2.X)
 				}

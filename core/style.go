@@ -264,7 +264,7 @@ const (
 )
 
 const (
-	sFocusRing uint64 = 1 << 41 // bit 41: StyleBuilder.FocusRing(visible bool) (D4474 #3)
+	sFocusRing uint64 = 1 << 41 // bit 41: StyleBuilder.FocusRing(mode FocusRingMode) (D4726 #2)
 	sElevation uint64 = 1 << 47 // bit 47
 )
 
@@ -385,12 +385,35 @@ type layoutRareStyle struct {
 	justifySelf     Align
 }
 
+// FocusRingMode controls focus ring visibility on an element and its subtree (D4726 #2).
+type FocusRingMode uint8
+
+const (
+	// FocusRingAuto draws the default keyboard focus ring when the element itself holds focus.
+	FocusRingAuto FocusRingMode = iota
+	// FocusRingNone disables the system focus ring for the element.
+	FocusRingNone
+	// FocusRingWithin draws a 2px outer focus ring on this container when a descendant
+	// with FocusRingNone holds visible keyboard focus (and this container is the innermost
+	// eligible FocusRingWithin ancestor).
+	FocusRingWithin
+)
+
+func normalizeFocusRingMode(mode FocusRingMode) FocusRingMode {
+	switch mode {
+	case FocusRingNone, FocusRingWithin:
+		return mode
+	default:
+		return FocusRingAuto
+	}
+}
+
 // paintRareStyle holds sparsely set paint declarations (56 B on 64-bit, within the 64 B span).
 type paintRareStyle struct {
-	shadow          BoxShadow
-	radiiLogical    [4]float32
-	elevation       Elevation
-	focusRingHidden bool
+	shadow        BoxShadow
+	radiiLogical  [4]float32
+	elevation     Elevation
+	focusRingMode FocusRingMode
 }
 
 func (s *resolvedStyle) setBg(c Color) {
@@ -559,8 +582,11 @@ func (s *resolvedStyle) elevationValue() Elevation {
 	return s.paintRareValues().elevation
 }
 
-func (s *resolvedStyle) focusRingHidden() bool {
-	return s != nil && s.set[1]&sFocusRing != 0 && s.paintRareValues().focusRingHidden
+func (s *resolvedStyle) focusRingMode() FocusRingMode {
+	if s == nil || s.set[1]&sFocusRing == 0 {
+		return FocusRingAuto
+	}
+	return normalizeFocusRingMode(s.paintRareValues().focusRingMode)
 }
 
 func (s *resolvedStyle) apply(r *resolvedStyle) {
@@ -688,7 +714,7 @@ func (s *resolvedStyle) applyPaintRare(r *resolvedStyle, m1 uint64) {
 		v.elevation = rv.elevation
 	}
 	if m1&sFocusRing != 0 {
-		v.focusRingHidden = rv.focusRingHidden
+		v.focusRingMode = rv.focusRingMode
 	}
 	if m1&sRadiusLogical != 0 {
 		applyFourSides(&v.radiiLogical, &rv.radiiLogical, m1, sRadiusLogical, sRadiusTopStart)

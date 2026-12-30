@@ -46,7 +46,7 @@ func MultiLine(minRows, maxRows int) LineLimits {
 
 func (l LineLimits) isMulti() bool { return l.Kind == LineLimitsMulti }
 
-// PasteEvent carries clipboard text delivered to EditableTextSpec.OnPaste.
+// PasteEvent carries clipboard text delivered to EditableTextSpec.OnPaste and DivElement.OnPaste.
 type PasteEvent struct {
 	Text string
 }
@@ -867,6 +867,14 @@ func singleLineOriginX(line *text.Line, contentRect Rect, scale float32, textAli
 		return contentRect.X - extentMin
 	}
 	return contentRect.X - extentMin - frameScrollX
+}
+
+func (p *framePipeline) resolveEditableLayer(scopeRoot *RenderNode, layerID NodeID) {
+	if layerID.Valid() {
+		p.resolveEditableOverlayChildren(scopeRoot, p.tree.presentedScale)
+		return
+	}
+	p.resolveEditableInSubtree(scopeRoot, p.tree.presentedScale)
 }
 
 func (p *framePipeline) resolveEditableOverlayChildren(ovNode *RenderNode, scale float32) {

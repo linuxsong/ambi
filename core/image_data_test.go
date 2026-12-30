@@ -734,10 +734,10 @@ func TestActiveUIAppsCrossGIDOverflowAndNestedBatch(t *testing.T) {
 			onRemoved: func(w any) {
 				act, _ := currentActiveUIApp(gid)
 				switch w {
-				case hcBClose2.win:
+				case hcBClose2.win.agentWindow():
 					hookSeenApp2 = act
 					assertNotDirectlyDirty("OnWindowRemoved(2-level close)", 40)
-				case hcBClose3.win:
+				case hcBClose3.win.agentWindow():
 					hookSeenApp3 = act
 					assertNotDirectlyDirty("OnWindowRemoved(3-level close)", 41)
 				}

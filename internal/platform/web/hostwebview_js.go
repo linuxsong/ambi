@@ -38,10 +38,11 @@ func (p webHostSyncPatch) toJSMap() map[string]any {
 		removes[i] = id
 	}
 	return map[string]any{
-		"syncSeq":  float64(p.syncSeq),
-		"clearAll": p.clearAll,
-		"upserts":  upserts,
-		"removes":  removes,
+		"syncSeq":       float64(p.syncSeq),
+		"clearAll":      p.clearAll,
+		"windowVisible": p.windowVisible,
+		"upserts":       upserts,
+		"removes":       removes,
 	}
 }
 
@@ -187,6 +188,29 @@ func isValidJSFloat(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
+func readBoundedJSString(v js.Value, maxBytes int) (string, bool) {
+	if v.Type() != js.TypeString {
+		return "", false
+	}
+	// Check JS UTF-16 length before copying into Go memory; for all strings
+	// utf8ByteLen >= utf16Len (including U+FFFD replacement for lone surrogates).
+	// Box via Object(v) because syscall/js forbids Value.Length/Get on js.TypeString.
+	boxed := js.Global().Get("Object").Invoke(v)
+	lenVal := boxed.Get("length")
+	if lenVal.Type() != js.TypeNumber {
+		return "", false
+	}
+	rawLen := lenVal.Float()
+	if !isValidJSFloat(rawLen) || rawLen < 0 || rawLen > float64(maxBytes) {
+		return "", false
+	}
+	s := v.String()
+	if len(s) > maxBytes || !utf8.ValidString(s) {
+		return "", false
+	}
+	return s, true
+}
+
 func parseJSHostEvent(v js.Value) (webHostWireEvent, int, bool) {
 	if !isHostObject(v) {
 		return webHostWireEvent{}, 0, false
@@ -204,8 +228,8 @@ func parseJSHostEvent(v js.Value) (webHostWireEvent, int, bool) {
 	if !isValidJSFloat(rawKind) || math.Trunc(rawKind) != rawKind || rawKind < 1 || rawKind > 255 {
 		return webHostWireEvent{}, 0, false
 	}
-	hostID := idVal.String()
-	if !isValidHostID(hostID) {
+	hostID, ok := readBoundedJSString(idVal, MaxHostIDBytes)
+	if !ok || !isValidHostID(hostID) {
 		return webHostWireEvent{}, 0, false
 	}
 	ev := webHostWireEvent{
@@ -214,22 +238,22 @@ func parseJSHostEvent(v js.Value) (webHostWireEvent, int, bool) {
 		kind:   platform.WebViewEventKind(uint8(rawKind)),
 	}
 	if u := v.Get("url"); u.Type() == js.TypeString {
-		s := u.String()
-		if len(s) > MaxWebViewURLBytes || !utf8.ValidString(s) {
+		s, ok := readBoundedJSString(u, MaxWebViewURLBytes)
+		if !ok {
 			return webHostWireEvent{}, 0, false
 		}
 		ev.url = s
 	}
 	if d := v.Get("data"); d.Type() == js.TypeString {
-		s := d.String()
-		if len(s) > MaxWebViewMessageBytes || !utf8.ValidString(s) {
+		s, ok := readBoundedJSString(d, MaxWebViewMessageBytes)
+		if !ok {
 			return webHostWireEvent{}, 0, false
 		}
 		ev.data = s
 	}
 	if o := v.Get("origin"); o.Type() == js.TypeString {
-		s := o.String()
-		if len(s) > MaxWebViewURLBytes || !utf8.ValidString(s) {
+		s, ok := readBoundedJSString(o, MaxWebViewURLBytes)
+		if !ok {
 			return webHostWireEvent{}, 0, false
 		}
 		ev.origin = s

@@ -254,11 +254,23 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 			t.Fatalf("post-drain count mismatch: delivered=%d want=%d", len(h.hostEvs)-beforeCntBP, MaxHostEventQueueLen)
 		}
 
-		// Window Hide/Activate and doc visibility sync host visibility.
+		// Window Hide/Activate and doc visibility emit lightweight windowVisible patches without mutating item.visible.
+		beforeVis := len(mh.syncPatches)
 		win.Hide()
 		win.Activate()
 		p.setDocVisible(false)
 		p.setDocVisible(true)
+		if len(mh.syncPatches) != beforeVis+4 {
+			t.Fatalf("expected 4 visibility patches, got %d", len(mh.syncPatches)-beforeVis)
+		}
+		wantWinVis := []bool{false, true, false, true}
+		for i, want := range wantWinVis {
+			sp := mh.syncPatches[beforeVis+i]
+			if sp.Get("windowVisible").Bool() != want || sp.Get("upserts").Length() != 0 || sp.Get("removes").Length() != 0 {
+				t.Fatalf("visibility patch[%d] unexpected: windowVisible=%t upserts=%d removes=%d",
+					i, sp.Get("windowVisible").Bool(), sp.Get("upserts").Length(), sp.Get("removes").Length())
+			}
+		}
 		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
 			t.Fatalf("close command failed: %v", err)
 		}

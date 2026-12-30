@@ -2975,6 +2975,7 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     term_events, _ = wait_for_terminated(page)
     assert term_events[0]["code"] == 0, term_events
     assert not errors, f"[{label}] page errors: {errors}"
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"[{label}] Blocked aria-hidden warning found: {logs}"
     assert not blocked_urls, f"[{label}] unexpected external urls: {blocked_urls}"
     context.close()
     print(f"SESSION_J_OK label={label}", flush=True)

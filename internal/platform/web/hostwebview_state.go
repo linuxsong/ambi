@@ -50,10 +50,11 @@ type webHostWireSpec struct {
 }
 
 type webHostSyncPatch struct {
-	syncSeq  uint64
-	clearAll bool
-	upserts  []webHostWireSpec
-	removes  []string
+	syncSeq       uint64
+	clearAll      bool
+	windowVisible bool
+	upserts       []webHostWireSpec
+	removes       []string
 }
 
 type webHostWireCmd struct {
@@ -394,13 +395,14 @@ func intersectHostRect(a, b platform.Rect) platform.Rect {
 	return platform.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
-func buildWireSpec(e *webHostEntry, windowVisible bool) webHostWireSpec {
+func buildWireSpec(e *webHostEntry) webHostWireSpec {
 	rect := sanitizeHostRect(e.rect)
 	clip := intersectHostRect(rect, sanitizeHostRect(e.clip))
 	cutout := sanitizeHostRect(e.cutout)
 	cutoutHidden := e.mode == platform.HostLive && !cutout.Empty() && !intersectHostRect(clip, cutout).Empty()
-	visible := windowVisible &&
-		!e.windowHidden &&
+	// Spec visibility reflects only host-level state; window/document visibility
+	// travels out-of-band on webHostSyncPatch.windowVisible.
+	visible := !e.windowHidden &&
 		e.mode == platform.HostLive &&
 		!rect.Empty() &&
 		!clip.Empty() &&
@@ -461,7 +463,6 @@ func (s *webHostState) updateExistingEntry(
 	e *webHostEntry,
 	spec platform.HostSpec,
 	rejected bool,
-	windowVisible bool,
 	patch *webHostSyncPatch,
 	rejectedEvents *[]rejectedHostEvent,
 ) {
@@ -494,7 +495,7 @@ func (s *webHostState) updateExistingEntry(
 		}
 		return
 	}
-	nextWire := buildWireSpec(e, windowVisible)
+	nextWire := buildWireSpec(e)
 	if !e.hasWire || !sameWireState(e.lastWire, nextWire) {
 		e.lastWire = nextWire
 		e.hasWire = true
@@ -505,7 +506,6 @@ func (s *webHostState) updateExistingEntry(
 func (s *webHostState) createEntry(
 	spec platform.HostSpec,
 	rejected bool,
-	windowVisible bool,
 	patch *webHostSyncPatch,
 	rejectedEvents *[]rejectedHostEvent,
 ) *webHostEntry {
@@ -535,14 +535,24 @@ func (s *webHostState) createEntry(
 		})
 		return e
 	}
-	wire := buildWireSpec(e, windowVisible)
+	wire := buildWireSpec(e)
 	e.lastWire = wire
 	e.hasWire = true
 	patch.upserts = append(patch.upserts, wire)
 	return e
 }
 
+func (s *webHostState) hasLiveWire() bool {
+	for _, e := range s.entries {
+		if !e.rejected && e.hasWire {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (webHostSyncPatch, bool, []rejectedHostEvent) {
+	winVisChanged := !s.hasWinVis || s.windowVisible != windowVisible
 	s.windowVisible = windowVisible
 	s.hasWinVis = true
 	if s.entries == nil && len(specs) == 0 {
@@ -564,9 +574,12 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		}
 		seen[spec.ID] = struct{}{}
 		ordered = append(ordered, spec)
+		if len(ordered) >= MaxWebViewHosts {
+			break
+		}
 	}
 
-	var patch webHostSyncPatch
+	patch := webHostSyncPatch{windowVisible: windowVisible}
 	var rejectedEvents []rejectedHostEvent
 
 	// Remove retired hosts before adding new ones so full-capacity replacements succeed.
@@ -584,13 +597,13 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		spec := ordered[i]
 		rejected := validateWebViewConfig(spec.Config) != nil
 		if e, exists := s.entries[spec.ID]; exists {
-			s.updateExistingEntry(e, spec, rejected, windowVisible, &patch, &rejectedEvents)
+			s.updateExistingEntry(e, spec, rejected, &patch, &rejectedEvents)
 			continue
 		}
 		if len(s.entries) >= MaxWebViewHosts {
 			continue
 		}
-		e := s.createEntry(spec, rejected, windowVisible, &patch, &rejectedEvents)
+		e := s.createEntry(spec, rejected, &patch, &rejectedEvents)
 		if e == nil {
 			continue
 		}
@@ -600,7 +613,7 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		s.entries = nil
 	}
 
-	if len(patch.upserts) == 0 && len(patch.removes) == 0 {
+	if len(patch.upserts) == 0 && len(patch.removes) == 0 && !(winVisChanged && s.hasLiveWire()) {
 		return webHostSyncPatch{}, false, rejectedEvents
 	}
 	seq, ok := s.allocSyncSeq()
@@ -617,30 +630,17 @@ func (s *webHostState) setWindowVisible(windowVisible bool) (webHostSyncPatch, b
 	}
 	s.windowVisible = windowVisible
 	s.hasWinVis = true
-	if len(s.entries) == 0 {
-		return webHostSyncPatch{}, false
-	}
-	var patch webHostSyncPatch
-	for _, e := range s.entries {
-		if e.rejected {
-			continue
-		}
-		nextWire := buildWireSpec(e, windowVisible)
-		if !e.hasWire || !sameWireState(e.lastWire, nextWire) {
-			e.lastWire = nextWire
-			e.hasWire = true
-			patch.upserts = append(patch.upserts, nextWire)
-		}
-	}
-	if len(patch.upserts) == 0 {
+	if !s.hasLiveWire() {
 		return webHostSyncPatch{}, false
 	}
 	seq, ok := s.allocSyncSeq()
 	if !ok {
 		return webHostSyncPatch{}, false
 	}
-	patch.syncSeq = seq
-	return patch, true
+	return webHostSyncPatch{
+		syncSeq:       seq,
+		windowVisible: windowVisible,
+	}, true
 }
 
 func (s *webHostState) takeClearAll() (webHostSyncPatch, bool) {
@@ -700,11 +700,11 @@ func (s *webHostState) planPostMessage(id, data string) (webHostWireCmd, error) 
 	if e.rejected {
 		return webHostWireCmd{}, platform.ErrUnsupported
 	}
-	if !utf8.ValidString(data) {
-		return webHostWireCmd{}, errWebViewMessageInvalid
-	}
 	if len(data) > MaxWebViewMessageBytes {
 		return webHostWireCmd{}, errWebViewMessageTooLarge
+	}
+	if !utf8.ValidString(data) {
+		return webHostWireCmd{}, errWebViewMessageInvalid
 	}
 	if e.expectedOrigin == "" {
 		return webHostWireCmd{}, errWebViewNoOrigin

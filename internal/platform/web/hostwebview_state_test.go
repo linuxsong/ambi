@@ -133,11 +133,11 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	if _, send, rej := s.planSync(nil, true); send || len(rej) != 0 {
 		t.Fatalf("empty planSync: send=%t rej=%v", send, rej)
 	}
-	// Hidden window preserves focus level while keeping visible false.
+	// Hidden window preserves both spec visible and focus level, reporting windowVisible=false on the patch.
 	var hid webHostState
 	if p, send, _ := hid.planSync([]platform.HostSpec{
 		{ID: "h1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Focus: true},
-	}, false); !send || p.upserts[0].visible || !p.upserts[0].focus {
+	}, false); !send || p.windowVisible || !p.upserts[0].visible || !p.upserts[0].focus {
 		t.Fatalf("hidden window planSync unexpected: send=%t patch=%+v", send, p)
 	}
 
@@ -198,7 +198,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatalf("disjoint clip should hide host: %+v", patch)
 	}
 
-	// Window visibility toggles emit incremental updates and suppress redundant ones.
+	// Window visibility toggles emit lightweight windowVisible patches without resending upserts.
 	patch, send = s.setWindowVisible(true)
 	if send || len(patch.upserts) != 0 {
 		t.Fatalf("same window visibility should be no-op: %+v", patch)
@@ -208,13 +208,19 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	}
 	s.planSync(specsLive, true)
 	patch, send = s.setWindowVisible(false)
-	if !send || len(patch.upserts) != 1 || patch.upserts[0].visible {
+	if !send || patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
 		t.Fatalf("setWindowVisible(false) unexpected: send=%t patch=%+v", send, patch)
 	}
 	patch, send = s.setWindowVisible(true)
-	if !send || len(patch.upserts) != 1 || !patch.upserts[0].visible {
+	if !send || !patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
 		t.Fatalf("setWindowVisible(true) unexpected: send=%t patch=%+v", send, patch)
 	}
+	// planSync with unchanged specs but flipped windowVisible still emits the new flag.
+	patch, send, _ = s.planSync(specsLive, false)
+	if !send || patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
+		t.Fatalf("planSync windowVisible flip unexpected: send=%t patch=%+v", send, patch)
+	}
+	s.planSync(specsLive, true)
 
 	// Rejected config emits ErrUnsupported once with gen and removes any prior live DOM entry.
 	specsReject := []platform.HostSpec{
@@ -251,11 +257,13 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatal("rejected-only table must not emit clearAll")
 	}
 
-	// Cap boundary test: MaxWebViewHosts and MaxWebViewHosts+1, then full-cap same-frame replacement.
+	// Cap boundary test: deduplicate before truncating to MaxWebViewHosts, then full-cap same-frame replacement.
 	var capped webHostState
-	many := make([]platform.HostSpec, MaxWebViewHosts+1)
-	for i := range many {
-		many[i] = platform.HostSpec{
+	many := make([]platform.HostSpec, MaxWebViewHosts+2)
+	many[0] = platform.HostSpec{ID: "h-000", Kind: platform.HostWebView, Rect: platform.Rect{W: 10, H: 10}, Clip: platform.Rect{W: 10, H: 10}, Mode: platform.HostLive}
+	many[1] = many[0] // duplicate before cap must not consume a slot
+	for i := 1; i <= MaxWebViewHosts; i++ {
+		many[i+1] = platform.HostSpec{
 			ID:   fmt.Sprintf("h-%03d", i),
 			Kind: platform.HostWebView,
 			Rect: platform.Rect{W: 10, H: 10},
@@ -269,7 +277,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	}
 	// Replace h-000 with h-064 at full capacity (remove-before-add must succeed).
 	replaced := make([]platform.HostSpec, MaxWebViewHosts)
-	copy(replaced, many[1:MaxWebViewHosts+1])
+	copy(replaced, many[2:MaxWebViewHosts+2])
 	patch, send, _ = capped.planSync(replaced, true)
 	if !send || len(patch.removes) != 1 || patch.removes[0] != "h-000" || len(patch.upserts) != 1 || patch.upserts[0].id != "h-064" || len(capped.entries) != MaxWebViewHosts {
 		t.Fatalf("full-cap same-frame replace failed: send=%t removes=%v upserts=%v len=%d", send, patch.removes, patch.upserts, len(capped.entries))
@@ -321,6 +329,10 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	}
 	if _, err := s.planPostMessage("v1", strings.Repeat("a", MaxWebViewMessageBytes+1)); !errors.Is(err, errWebViewMessageTooLarge) {
 		t.Fatalf("oversized post err = %v", err)
+	}
+	// Oversized payload with trailing invalid UTF-8 must report size error first (O(1) length check).
+	if _, err := s.planPostMessage("v1", strings.Repeat("a", MaxWebViewMessageBytes)+"\xff"); !errors.Is(err, errWebViewMessageTooLarge) {
+		t.Fatalf("oversized+invalid utf8 post err = %v, want errWebViewMessageTooLarge", err)
 	}
 	postCmd, err := s.planPostMessage("v1", "ping")
 	if err != nil || postCmd.cmd != "postMessage" || postCmd.targetOrigin != "http://127.0.0.1:8080" || postCmd.data != "ping" {

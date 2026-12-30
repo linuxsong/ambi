@@ -984,8 +984,11 @@ func TestWebGlyphConcurrentCommitAndPublish(t *testing.T) {
 		t.Fatalf("unexpected winning Advance: %v", results[0].Advance)
 	}
 	mask, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: entries[0].Face, Glyph: entries[0].Glyph, Size: 16})
-	if !ok || mask.Pix[0] != wantPix {
-		t.Fatalf("unexpected winning bitmap pixel: ok=%v pix0=%x want=%x (adv=%v)", ok, mask.Pix[0], wantPix, results[0].Advance)
+	if !ok || mask == nil || len(mask.Pix) == 0 {
+		t.Fatalf("unexpected winning bitmap: ok=%v mask=%v (adv=%v)", ok, mask, results[0].Advance)
+	}
+	if mask.Pix[0] != wantPix {
+		t.Fatalf("unexpected winning bitmap pixel: pix0=%x want=%x (adv=%v)", mask.Pix[0], wantPix, results[0].Advance)
 	}
 	// Confirm LRU holds the exact winner pixel and was not overwritten by loser.
 	fs.webGlyph.mu.Lock()
@@ -1119,6 +1122,145 @@ func TestWebGlyphRerasterizeRejectionAndClose(t *testing.T) {
 	}
 	if _, ok := fs.ColorGlyph(cEntry.Face, cEntry.Glyph, 16); ok {
 		t.Fatal("ColorGlyph after Close must return false")
+	}
+}
+
+func TestWebGlyphArchiveQuotaInkPages(t *testing.T) {
+	// Sparse epochs: every new epoch must charge one full inkCache page.
+	fs, err := NewFontSystem(Options{})
+	if err != nil {
+		t.Fatalf("NewFontSystem: %v", err)
+	}
+	defer fs.Close()
+
+	makeProv := func(fill byte) *fakeWebGlyphProvider {
+		return &fakeWebGlyphProvider{
+			fn: func(req webglyph.Request) webglyph.Result {
+				return makeMonoResult(1, 1, fill, 0, 1, 4, len(req.ClusterStarts))
+			},
+		}
+	}
+	req := makeWebRequest("s", 16)
+	var sparseEntries []WebGlyphEntry
+
+	fs.SetWebGlyphProvider(makeProv(0x11))
+	e1, r1 := fs.ResolveWebGlyph(req)
+	if r1.Status != webglyph.StatusReady || e1.Glyph != 1 {
+		t.Fatalf("sparse epoch 1 = (%+v, %+v)", e1, r1)
+	}
+	sparseEntries = append(sparseEntries, e1)
+
+	fs.webGlyph.mu.Lock()
+	perEpoch := fs.webGlyph.archiveBytes
+	fs.webGlyph.maxArchiveBytes = perEpoch * 3
+	fs.webGlyph.mu.Unlock()
+	minEpochCharge := webGlyphEpochOverhead + webGlyphInkPageBytes + webGlyphPtrBytes*2
+	if perEpoch < minEpochCharge {
+		t.Fatalf("sparse epoch archiveBytes = %d, want >= %d", perEpoch, minEpochCharge)
+	}
+
+	for i := 2; i <= 3; i++ {
+		fs.SetWebGlyphProvider(makeProv(byte(0x10 + i)))
+		ei, ri := fs.ResolveWebGlyph(req)
+		if ri.Status != webglyph.StatusReady || ei.Glyph != 1 {
+			t.Fatalf("sparse epoch %d = (%+v, %+v)", i, ei, ri)
+		}
+		sparseEntries = append(sparseEntries, ei)
+	}
+	fs.webGlyph.mu.Lock()
+	used := fs.webGlyph.archiveBytes
+	epochs := fs.webGlyph.epochCount
+	fs.webGlyph.mu.Unlock()
+	if used != perEpoch*3 || epochs != 3 {
+		t.Fatalf("after 3 sparse epochs: archiveBytes=%d (want %d) epochCount=%d (want 3)", used, perEpoch*3, epochs)
+	}
+
+	// 4th sparse epoch must fail closed without advancing archiveBytes or epochCount.
+	fs.SetWebGlyphProvider(makeProv(0x44))
+	if e4, r4 := fs.ResolveWebGlyph(req); r4.Status != webglyph.StatusRejected || e4.Face != 0 {
+		t.Fatalf("4th sparse epoch did not fail closed: (%+v, %+v)", e4, r4)
+	}
+	fs.webGlyph.mu.Lock()
+	if fs.webGlyph.archiveBytes != perEpoch*3 || fs.webGlyph.epochCount != 3 {
+		t.Fatalf("rejected epoch mutated quota state: bytes=%d epochs=%d", fs.webGlyph.archiveBytes, fs.webGlyph.epochCount)
+	}
+	fs.webGlyph.mu.Unlock()
+	for i, ent := range sparseEntries {
+		mask, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: ent.Face, Glyph: ent.Glyph, Size: 16})
+		if !ok || mask == nil || len(mask.Pix) == 0 {
+			t.Fatalf("archived sparse epoch %d unreadable after quota rejection", i+1)
+		}
+	}
+
+	// Single epoch crossing the 256-GID inkCache page boundary must charge a new page.
+	fs2, err := NewFontSystem(Options{})
+	if err != nil {
+		t.Fatalf("NewFontSystem: %v", err)
+	}
+	defer fs2.Close()
+
+	fs2.SetWebGlyphProvider(makeProv(0x55))
+	setWebGlyphBudgetForTest(fs2, 0, 0)
+	var firstEntry WebGlyphEntry
+	for i := 1; i <= 255; i++ {
+		e, r := fs2.ResolveWebGlyph(makeWebRequest(fmt.Sprintf("p%d", i), 16))
+		if r.Status != webglyph.StatusReady || int(e.Glyph) != i {
+			t.Fatalf("gid %d resolve = (%+v, %+v)", i, e, r)
+		}
+		if i == 1 {
+			firstEntry = e
+		}
+	}
+
+	req256 := makeWebRequest("p256", 16)
+	res256 := makeMonoResult(1, 1, 0x55, 0, 1, 4, len(req256.ClusterStarts))
+	desc256 := newWebGlyphDesc(req256, res256)
+	key256 := encodeWebGlyphKey(req256)
+
+	fs2.webGlyph.mu.Lock()
+	ep := fs2.webGlyph.active[0]
+	before256 := fs2.webGlyph.archiveBytes
+	pagesBefore := len(ep.ink.pages)
+	nextBefore := ep.nextGID
+	expectedDelta := webGlyphDescBytes(key256, desc256) + webGlyphPtrBytes + webGlyphInkPageBytes
+	if len(ep.descs) == cap(ep.descs) {
+		expectedDelta += max(1, cap(ep.descs)) * webGlyphPtrBytes
+	}
+	fs2.webGlyph.maxArchiveBytes = before256 + expectedDelta - 1
+	fs2.webGlyph.mu.Unlock()
+	if pagesBefore != 1 || nextBefore != 256 {
+		t.Fatalf("unexpected pre-boundary state: pages=%d nextGID=%d", pagesBefore, nextBefore)
+	}
+
+	// One byte short of the new inkCache page must fail closed without allocating GID 256 or growing ink.pages.
+	if e, r := fs2.ResolveWebGlyph(req256); r.Status != webglyph.StatusRejected || e.Face != 0 {
+		t.Fatalf("gid 256 should fail closed 1 byte short: (%+v, %+v)", e, r)
+	}
+	fs2.webGlyph.mu.Lock()
+	if fs2.webGlyph.archiveBytes != before256 || len(ep.ink.pages) != 1 || ep.nextGID != 256 {
+		t.Fatalf("rejected gid 256 mutated state: bytes=%d->%d pages=%d nextGID=%d",
+			before256, fs2.webGlyph.archiveBytes, len(ep.ink.pages), ep.nextGID)
+	}
+	// Grant the exact required delta and verify gid 256 succeeds and charges the new inkCache page.
+	fs2.webGlyph.maxArchiveBytes = before256 + expectedDelta
+	fs2.webGlyph.mu.Unlock()
+
+	e256, r256 := fs2.ResolveWebGlyph(req256)
+	if r256.Status != webglyph.StatusReady || e256.Face != firstEntry.Face || e256.Glyph != 256 {
+		t.Fatalf("gid 256 with exact quota = (%+v, %+v), want face=%d gid=256", e256, r256, firstEntry.Face)
+	}
+	fs2.webGlyph.mu.Lock()
+	gotDelta := fs2.webGlyph.archiveBytes - before256
+	pagesAfter := len(ep.ink.pages)
+	ink256 := ep.ink.get(font.GID(256))
+	fs2.webGlyph.mu.Unlock()
+	if gotDelta != expectedDelta || pagesAfter != 2 || ink256 == nil || !ink256.cached || !ink256.ok {
+		t.Fatalf("gid 256 accounting mismatch: delta=%d want=%d pages=%d ink256=%+v", gotDelta, expectedDelta, pagesAfter, ink256)
+	}
+	for _, gid := range []uint32{1, 256} {
+		if mask, _, _, ok := fs2.RasterizeGlyph(scene.GlyphKey{Face: firstEntry.Face, Glyph: gid, Size: 16}); !ok || mask == nil {
+			t.Fatalf("failed to rasterize gid=%d after page boundary commit", gid)
+		}
 	}
 }
 

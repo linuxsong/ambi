@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unsafe"
 
 	"github.com/go-text/typesetting/font"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -63,6 +64,8 @@ const (
 	maxWebGlyphArchiveBytes = 32 << 20
 	webGlyphDescOverhead    = 256
 	webGlyphEpochOverhead   = 256
+	webGlyphInkPageBytes    = int(unsafe.Sizeof([256]inkEntry{}))
+	webGlyphPtrBytes        = int(unsafe.Sizeof((*webGlyphDesc)(nil)))
 )
 
 // WebGlyphEntry holds the allocated Face/Glyph ID pair returned by
@@ -596,11 +599,7 @@ func (fs *FontSystem) commitWebGlyph(
 	}
 
 	chIdx := webChannelIndex(desc.color)
-	needEpoch := s.active[chIdx] == nil || s.active[chIdx].nextGID > webGlyphMaxGID
-	charge := webGlyphDescBytes(key, desc)
-	if needEpoch {
-		charge += webGlyphEpochOverhead
-	}
+	charge := webGlyphArchiveChargeLocked(s, chIdx, key, desc)
 	if s.maxArchiveBytes <= 0 || charge > s.maxArchiveBytes || s.archiveBytes > s.maxArchiveBytes-charge {
 		return WebGlyphEntry{}, webglyph.Result{Status: webglyph.StatusRejected}
 	}
@@ -624,6 +623,27 @@ func webChannelIndex(color bool) int {
 		return 1
 	}
 	return 0
+}
+
+func webGlyphArchiveChargeLocked(s *webGlyphStore, chIdx int, key string, desc *webGlyphDesc) int {
+	total := webGlyphDescBytes(key, desc)
+	ep := s.active[chIdx]
+	if ep == nil || ep.nextGID > webGlyphMaxGID {
+		// New epoch allocates the epoch/spec shell, its first inkCache page,
+		// the first ink.pages pointer slot, and the initial descs slot.
+		return total + webGlyphEpochOverhead + webGlyphInkPageBytes + webGlyphPtrBytes*2
+	}
+	pageIdx := int(ep.nextGID >> 8)
+	if pageIdx >= len(ep.ink.pages) {
+		total += (pageIdx + 1 - len(ep.ink.pages)) * webGlyphPtrBytes
+	}
+	if pageIdx >= len(ep.ink.pages) || ep.ink.pages[pageIdx] == nil {
+		total += webGlyphInkPageBytes
+	}
+	if len(ep.descs) == cap(ep.descs) {
+		total += max(1, cap(ep.descs)) * webGlyphPtrBytes
+	}
+	return total
 }
 
 func webGlyphDescBytes(key string, desc *webGlyphDesc) int {

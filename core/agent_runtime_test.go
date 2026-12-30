@@ -3434,21 +3434,51 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			if w.isBusyForAgent() {
 				t.Fatal("clearing surfaceOpDepth must clear isBusyForAgent()")
 			}
-
-			// 2. Host-level hostCallbackDepth > 0 (without window txDepth) makes isEngineOrPhaseBusyForAgent()==true.
-			h := a.host.Load()
-			h.hostCallbackDepth = 1
-			if !a.isEngineOrPhaseBusyForAgent() || !w.isBusyForAgent() {
-				t.Fatal("hostCallbackDepth > 0 must report App/Window busy for Agent")
+			// Drain the pending label change so window is quiescent before testing host callback safepoint wakes.
+			fw.h.Frame(platform.FrameInfo{})
+			if !w.isQuiescentForAgent() {
+				t.Fatal("expected quiescent window before OnCloseRequest safepoint test")
 			}
-			h.hostCallbackDepth = 0
+
+			// 2. Real host callback scope (OnCloseRequest -> runHostCallbackScope) & real non-frame tx
+			//    (FocusChanged -> runTx) mark App/Window busy for Agent and notify waiters upon normal exit.
+			var sawBusyInCloseReq bool
+			w.meta.onCloseRequest = func(*Cx) bool {
+				sawBusyInCloseReq = a.isEngineOrPhaseBusyForAgent() && w.isBusyForAgent() && !w.isQuiescentForAgent()
+				return false
+			}
+			resolvesBeforeCloseReq := hook.stableResolves
+			if fw.h.CloseRequested() {
+				t.Fatal("OnCloseRequest returned false, expected CloseRequested()==false")
+			}
+			w.meta.onCloseRequest = nil
+			if !sawBusyInCloseReq {
+				t.Fatal("OnCloseRequest (runHostCallbackScope) must mark App/Window busy for Agent")
+			}
 			if a.isEngineOrPhaseBusyForAgent() || w.isBusyForAgent() {
-				t.Fatal("clearing hostCallbackDepth must clear Agent busy state")
+				t.Fatal("exiting OnCloseRequest must clear Agent busy state")
+			}
+			if hook.stableResolves <= resolvesBeforeCloseReq {
+				t.Fatalf("exiting OnCloseRequest safepoint must notify waiters: resolves=%d->%d",
+					resolvesBeforeCloseReq, hook.stableResolves)
 			}
 
-			// 3. During native Frame's GPU surface.Render (surfaceOpDepth==1, txDepth==1, gpuOpDepth==1):
+			var sawBusyInFocusTx bool
+			w.meta.onActiveChange = func(*Cx, bool) {
+				sawBusyInFocusTx = a.isEngineOrPhaseBusyForAgent() && w.isBusyForAgent()
+			}
+			resolvesBeforeFocus := hook.stableResolves
+			fw.h.FocusChanged(true)
+			w.meta.onActiveChange = nil
+			if !sawBusyInFocusTx || w.isBusyForAgent() || hook.stableResolves <= resolvesBeforeFocus {
+				t.Fatalf("FocusChanged (runTx) busy/safepoint mismatch: sawBusy=%v busyAfter=%v resolves=%d->%d",
+					sawBusyInFocusTx, w.isBusyForAgent(), resolvesBeforeFocus, hook.stableResolves)
+			}
+
+			// 3. During native Frame's GPU surface.Render (realFrameActive, surfaceOpDepth==1, gpuOpDepth==1):
 			//    isBusyForAgent()==true blocks reentrant flush, and exiting finishFrameTx notifies
 			//    OnResolveWaiters with Stable==true at the top-level safepoint.
+			label.Set("trigger-render-callback")
 			var sawBusyInRender bool
 			var flushBlockedInRender bool
 			surf.onRender = func(_ *scene.Scene, _ scene.GlyphRasterizer) error {
@@ -3475,6 +3505,383 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			if hook.stableResolves <= resolvesBefore {
 				t.Fatalf("expected finishFrameTx safepoint to notify OnResolveWaiters with Stable==true: resolves=%d->%d",
 					resolvesBefore, hook.stableResolves)
+			}
+		})
+	})
+
+	t.Run("AppPostDrainedInFrameSingleWindow", func(t *testing.T) {
+		runRealHost(t, func(a *App, _ *fakeRealPlatform, _ *fakeGPUBackend, fw *fakeRealWindow, surf *fakeRenderSurface, w *Window, _ *State[string]) {
+			aw := w.agentWindow()
+			pingAct := NewAction("app.ping", Interact)
+			a.RegisterActions(pingAct)
+			pingRuns := 0
+			a.On(pingAct.Handle(func(*Cx) error {
+				pingRuns++
+				return nil
+			}))
+
+			rev0 := aw.WaitState().SemRev
+			var actRes corebridge.AgentExecResult
+			var obsSnap corebridge.AgentObserveSnapshot
+			var obsErr *corebridge.AgentError
+			var invRes corebridge.AgentExecResult
+			var postRan bool
+
+			if !a.Post(func() {
+				postRan = true
+				actRes = aw.Act(corebridge.AgentActRequest{
+					Rev:        rev0,
+					Target:     "real-btn",
+					Op:         "activate",
+					GrantedCap: corebridge.AgentCapMutate,
+				})
+				aw.FlushDiscreteInput()
+				obsSnap, obsErr = aw.Observe(true, corebridge.AgentCapRead)
+				invRes = corebridge.AppBridge(a).(corebridge.AgentRuntime).AgentInvokeApp("app.ping", nil, json.Unmarshal)
+			}) {
+				t.Fatal("App.Post rejected")
+			}
+
+			// Do NOT run pump; trigger native Frame directly so handleFrame -> realFramePreDrain -> drainAppWork
+			// executes the Agent RPCs, then transitions to realFrameActive and presents in the SAME frame.
+			reqBefore := fw.requestFrameCnt
+			fw.h.Frame(platform.FrameInfo{})
+
+			if !postRan {
+				t.Fatal("App.Post callback did not drain during handleFrame")
+			}
+			if actRes.Err != nil || !actRes.Executed {
+				t.Fatalf("Act in handleFrame pre-drain failed: %+v", actRes)
+			}
+			if obsErr != nil || findAgentSnap(obsSnap.Tree, "real-btn").Label != "activated" {
+				t.Fatalf("Observe in handleFrame pre-drain = (%+v, %+v), want label=activated", obsSnap, obsErr)
+			}
+			if invRes.Err != nil || !invRes.Executed || pingRuns != 1 {
+				t.Fatalf("AgentInvokeApp in handleFrame pre-drain = %+v runs=%d, want OK/1", invRes, pingRuns)
+			}
+			if w.pipeline.counters.Paints != 2 || surf.renderCnt != 2 || w.host.seenPaints != 2 || w.host.presentDirty != 0 {
+				t.Fatalf("single-pass present mismatch: paints=%d renders=%d seen=%d dirty=%#x",
+					w.pipeline.counters.Paints, surf.renderCnt, w.host.seenPaints, w.host.presentDirty)
+			}
+			if fw.requestFrameCnt != reqBefore {
+				t.Fatalf("same-frame present must not emit redundant RequestFrame: req=%d->%d",
+					reqBefore, fw.requestFrameCnt)
+			}
+		})
+	})
+
+	t.Run("AppPostDrainedInFrameMultiWindowCrossWindow", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetAgentCapability(Mutate)
+		labelB := NewState("b-v1")
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			wA, errA := a.OpenWindow(WindowOptions{Title: "WinA", Width: 200, Height: 120}, Div().ID("a-root").Child(Text("A")))
+			if errA != nil {
+				t.Fatalf("OpenWindow A: %v", errA)
+			}
+			wB, errB := a.OpenWindow(WindowOptions{Title: "WinB", Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				lbl := labelB.Get(cx)
+				return WithSemantics(NewSemantics().Role(RoleButton).Label(lbl).OnActivate(func(*Cx) {
+					labelB.Set("b-activated")
+				}).Build(), Div().ID("b-btn").Child(Text(lbl)))
+			}))
+			if errB != nil {
+				t.Fatalf("OpenWindow B: %v", errB)
+			}
+			fwA, fwB := plat.windows[0], plat.windows[1]
+			surfB := gpuBE.surfaces[1]
+			fwA.h.Frame(platform.FrameInfo{})
+			fwB.h.Frame(platform.FrameInfo{})
+
+			awB := wB.agentWindow()
+			revB := awB.WaitState().SemRev
+			var actB corebridge.AgentExecResult
+			var obsB corebridge.AgentObserveSnapshot
+			var obsBErr *corebridge.AgentError
+			if !a.Post(func() {
+				actB = awB.Act(corebridge.AgentActRequest{
+					Rev:        revB,
+					Target:     "b-btn",
+					Op:         "activate",
+					GrantedCap: corebridge.AgentCapMutate,
+				})
+				awB.FlushDiscreteInput()
+				obsB, obsBErr = awB.Observe(true, corebridge.AgentCapRead)
+			}) {
+				t.Fatal("App.Post rejected")
+			}
+
+			// Trigger Frame on Window A only: must drain Window B's Agent RPC without false cross-window busy.
+			fwA.h.Frame(platform.FrameInfo{})
+			if actB.Err != nil || !actB.Executed {
+				t.Fatalf("cross-window Act on B during A.Frame failed: %+v", actB)
+			}
+			if obsBErr != nil || findAgentSnap(obsB.Tree, "b-btn").Label != "b-activated" {
+				t.Fatalf("cross-window Observe on B = (%+v, %+v), want b-activated", obsB, obsBErr)
+			}
+			if wB.host.presentDirty&presentDirtyFrame == 0 {
+				t.Fatal("cross-window flush on B must mark B presentDirtyFrame")
+			}
+
+			// Window B's subsequent Frame presents the flushed scene to B's GPU surface.
+			fwB.h.Frame(platform.FrameInfo{})
+			if surfB.renderCnt != 2 || wB.host.seenPaints != wB.pipeline.counters.Paints || wB.host.presentDirty != 0 {
+				t.Fatalf("Window B present mismatch: renders=%d seen=%d paints=%d dirty=%#x",
+					surfB.renderCnt, wB.host.seenPaints, wB.pipeline.counters.Paints, wB.host.presentDirty)
+			}
+			_ = wA
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("WaitAfterRevNonQuiescentNotLostDuringRealFrameActive", func(t *testing.T) {
+		runRealHost(t, func(a *App, _ *fakeRealPlatform, _ *fakeGPUBackend, fw *fakeRealWindow, surf *fakeRenderSurface, w *Window, label *State[string]) {
+			aw := w.agentWindow()
+			rev0 := aw.WaitState().SemRev
+			var resolveEvents []corebridge.AgentWindowWaitState
+			hook := &realAgentResolveHook{
+				onResolve: func(raw any) {
+					if winH, ok := raw.(corebridge.AgentWindow); ok {
+						resolveEvents = append(resolveEvents, winH.WaitState())
+					}
+				},
+			}
+			detach, herr := corebridge.AppBridge(a).AttachAgentHook(hook)
+			if herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			defer detach()
+
+			label.Set("v2-after-rev")
+			var commitPreservedDuringRender bool
+			var resolvesDuringRender int
+			surf.onRender = func(_ *scene.Scene, _ scene.GlyphRasterizer) error {
+				// p.runFrame() already finished and called flushDirtyCursors() -> notifyResolveWaitersIfIdle,
+				// but realFrameActive busy guard must prevent early consumption of lastNotifiedCommitSeq!
+				commitPreservedDuringRender = w.lastCommitSeq > w.lastNotifiedCommitSeq
+				resolvesDuringRender = len(resolveEvents)
+				// Keep window non-quiescent across finishFrameTx exit so only hasNewCommit can wake waiter.
+				w.pendingInsets = &WindowInsets{SafeArea: EdgeInsets{Top: 8}}
+				return nil
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			surf.onRender = nil
+
+			if !commitPreservedDuringRender {
+				t.Fatal("lastNotifiedCommitSeq was prematurely consumed during realFrameActive before GPU present")
+			}
+			if resolvesDuringRender != 0 {
+				t.Fatalf("OnResolveWaiters fired %d times during realFrameActive, want 0", resolvesDuringRender)
+			}
+			if len(resolveEvents) != 1 {
+				t.Fatalf("post-finishFrameTx OnResolveWaiters count = %d, want 1", len(resolveEvents))
+			}
+			st := resolveEvents[0]
+			if st.WaiterGated || st.Stable || st.SemRev <= rev0 {
+				t.Fatalf("non-quiescent after_rev waiter wake state = %+v, want WaiterGated=false Stable=false SemRev>%d",
+					st, rev0)
+			}
+			if w.lastNotifiedCommitSeq != w.lastCommitSeq {
+				t.Fatalf("lastNotifiedCommitSeq=%d != lastCommitSeq=%d after safepoint wake",
+					w.lastNotifiedCommitSeq, w.lastCommitSeq)
+			}
+			w.pendingInsets = nil
+		})
+	})
+
+	t.Run("OnClosedSiblingBusyIsolationAndPreDrainAbortSafepoint", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetQuitOnLastWindowClosed(false)
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var sawSiblingBusyInOnClosed bool
+			var sawAppBusyInOnClosed bool
+			var w2 *Window
+
+			w1, err1 := a.OpenWindow(WindowOptions{
+				Title:  "W1",
+				Width:  200,
+				Height: 120,
+				OnClosed: func() {
+					sawSiblingBusyInOnClosed = w2.isBusyForAgent()
+					sawAppBusyInOnClosed = a.isEngineOrPhaseBusyForAgent()
+				},
+			}, Div().ID("w1").Child(Text("1")))
+			if err1 != nil {
+				t.Fatalf("OpenWindow W1: %v", err1)
+			}
+			var err2 error
+			w2, err2 = a.OpenWindow(WindowOptions{
+				Title:  "W2",
+				Width:  200,
+				Height: 120,
+			}, Div().ID("w2").Child(Text("2")))
+			if err2 != nil {
+				t.Fatalf("OpenWindow W2: %v", err2)
+			}
+			fw1, fw2 := plat.windows[0], plat.windows[1]
+			fw1.h.Frame(platform.FrameInfo{})
+			fw2.h.Frame(platform.FrameInfo{})
+
+			hook := &realAgentResolveHook{}
+			detach, herr := corebridge.AppBridge(a).AttachAgentHook(hook)
+			if herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			defer detach()
+
+			// Close W1 inside App.Post drained during W1's handleFrame pre-drain:
+			// exercises closeNativeAndCore + handleClosed + OnClosed sibling isolation AND
+			// finishFrameTx pre-drain abort safepoint path (prevPhase == realFramePreDrain).
+			resolvesBefore := hook.stableResolves
+			if !a.Post(func() { w1.Close() }) {
+				t.Fatal("App.Post close W1 rejected")
+			}
+			fw1.h.Frame(platform.FrameInfo{})
+
+			if !sawSiblingBusyInOnClosed || !sawAppBusyInOnClosed {
+				t.Fatalf("OnClosed sibling isolation failed: siblingBusy=%v appBusy=%v",
+					sawSiblingBusyInOnClosed, sawAppBusyInOnClosed)
+			}
+			if w2.isBusyForAgent() || a.isEngineOrPhaseBusyForAgent() {
+				t.Fatalf("post-close sibling/App must be idle: w2Busy=%v appBusy=%v",
+					w2.isBusyForAgent(), a.isEngineOrPhaseBusyForAgent())
+			}
+			if hook.stableResolves <= resolvesBefore {
+				t.Fatalf("expected post-close safepoint to notify sibling W2 waiter: resolves=%d->%d",
+					resolvesBefore, hook.stableResolves)
+			}
+
+			// Verify handleFatalGPUError wraps ShowFatalMessage with enterAgentBusy/leaveAgentBusy(false)
+			// and fails closed via fatalShown.
+			var sawBusyInFatal bool
+			plat.onShowFatal = func(_, _ string) {
+				sawBusyInFatal = a.isEngineOrPhaseBusyForAgent() && w2.isBusyForAgent()
+			}
+			a.host.Load().handleFatalGPUError(errors.New("synthetic fatal gpu"))
+			if !sawBusyInFatal || !a.isEngineOrPhaseBusyForAgent() {
+				t.Fatalf("fatal GPU error busy state mismatch: inFatal=%v afterFatal=%v",
+					sawBusyInFatal, a.isEngineOrPhaseBusyForAgent())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("HiddenAndOccludedFlushRetainsPresentDirtyUntilVisibleFrame", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetAgentCapability(Mutate)
+		label := NewState("v1")
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{
+				plat:   plat,
+				opts:   opts,
+				h:      h,
+				width:  opts.Width,
+				height: opts.Height,
+				scale:  1,
+				bufW:   int(opts.Width),
+				bufH:   int(opts.Height),
+			}
+			return fakeRealWindowExtended{fw}, nil
+		}
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{
+				Title:  "OccludedAgent",
+				Width:  240,
+				Height: 160,
+			}, Func(func(cx *Cx) Element {
+				lbl := label.Get(cx)
+				return WithSemantics(NewSemantics().Role(RoleButton).Label(lbl).Build(), Div().ID("occ-btn").Child(Text(lbl)))
+			}))
+			if werr != nil {
+				t.Fatalf("OpenWindow: %v", werr)
+			}
+			surf := gpuBE.surfaces[0]
+			fw.h.Frame(platform.FrameInfo{})
+			if w.pipeline.counters.Paints != 1 || surf.renderCnt != 1 || w.host.seenPaints != 1 {
+				t.Fatalf("initial frame mismatch: paints=%d renders=%d seen=%d",
+					w.pipeline.counters.Paints, surf.renderCnt, w.host.seenPaints)
+			}
+			aw := w.agentWindow()
+
+			// 1. Occluded window: Agent flush paints, Frame updates seenPaints without GPU render and keeps presentDirtyFrame.
+			fw.occluded = true
+			label.Set("occluded-v2")
+			aw.FlushDiscreteInput()
+			fw.h.Frame(platform.FrameInfo{})
+			if w.pipeline.counters.Paints != 2 || w.host.seenPaints != 2 || surf.renderCnt != 1 || w.host.presentDirty&presentDirtyFrame == 0 {
+				t.Fatalf("occluded flush/frame mismatch: paints=%d seen=%d renders=%d dirty=%#x",
+					w.pipeline.counters.Paints, w.host.seenPaints, surf.renderCnt, w.host.presentDirty)
+			}
+
+			// 2. Hidden window: visibility false -> true triggers RequestFrame and next Frame presents.
+			fw.occluded = false
+			fw.h.VisibilityChanged(false)
+			label.Set("hidden-v3")
+			aw.FlushDiscreteInput()
+			fw.h.Frame(platform.FrameInfo{})
+			if w.pipeline.counters.Paints != 3 || w.host.seenPaints != 3 || surf.renderCnt != 1 || w.host.presentDirty&presentDirtyFrame == 0 {
+				t.Fatalf("hidden flush/frame mismatch: paints=%d seen=%d renders=%d dirty=%#x",
+					w.pipeline.counters.Paints, w.host.seenPaints, surf.renderCnt, w.host.presentDirty)
+			}
+
+			w.host.frameRequested = false
+			reqBeforeVis := fw.requestFrameCnt
+			fw.h.VisibilityChanged(true)
+			if fw.requestFrameCnt <= reqBeforeVis {
+				t.Fatalf("VisibilityChanged(true) with retained presentDirtyFrame must request frame: %d->%d",
+					reqBeforeVis, fw.requestFrameCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != 2 || w.host.presentDirty != 0 {
+				t.Fatalf("restored visible frame did not present: renders=%d dirty=%#x",
+					surf.renderCnt, w.host.presentDirty)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("ConsecutiveFlushesAndCloseDuringFlush", func(t *testing.T) {
+		runRealHost(t, func(a *App, _ *fakeRealPlatform, _ *fakeGPUBackend, fw *fakeRealWindow, surf *fakeRenderSurface, w *Window, label *State[string]) {
+			aw := w.agentWindow()
+			for _, v := range []string{"c1", "c2", "c3"} {
+				label.Set(v)
+				aw.FlushDiscreteInput()
+			}
+			if w.pipeline.counters.Paints != 4 || surf.renderCnt != 1 || w.host.presentDirty&presentDirtyFrame == 0 {
+				t.Fatalf("after 3 consecutive flushes: paints=%d renders=%d dirty=%#x",
+					w.pipeline.counters.Paints, surf.renderCnt, w.host.presentDirty)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != 2 || w.host.seenPaints != 4 || w.host.presentDirty != 0 {
+				t.Fatalf("single Frame after 3 flushes mismatch: renders=%d seen=%d dirty=%#x",
+					surf.renderCnt, w.host.seenPaints, w.host.presentDirty)
+			}
+
+			// Window closed during flush via queued Post: must exit cleanly without requesting a frame.
+			reqBeforeClose := fw.requestFrameCnt
+			a.post(func() { w.Close() })
+			aw.FlushDiscreteInput()
+			if !w.closed || fw.requestFrameCnt != reqBeforeClose {
+				t.Fatalf("close during flush mismatch: closed=%v req=%d->%d",
+					w.closed, reqBeforeClose, fw.requestFrameCnt)
 			}
 		})
 	})

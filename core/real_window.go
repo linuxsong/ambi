@@ -27,6 +27,14 @@ const (
 	presentDirtySurfaceConfig presentDirtyMask = 1 << 1
 )
 
+type realFramePhase uint8
+
+const (
+	realFrameIdle     realFramePhase = iota
+	realFramePreDrain                // handleFrame -> drainAppWork (allows Agent RPC while keeping M1.7a tx shell)
+	realFrameActive                  // p.runFrame -> configureAndPresent -> finishFrameTx (blocks Agent)
+)
+
 const maxConsecutiveSkipWake = 4
 
 type realWindowHost struct {
@@ -47,6 +55,7 @@ type realWindowHost struct {
 	needsDeferredWake  bool
 	frameRequested     bool
 	presentDirty       presentDirtyMask
+	framePhase         realFramePhase
 
 	txDepth         int
 	physWidth       int
@@ -87,6 +96,7 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 		}
 		if completed {
 			h.flushDeferredZeroWindowSettle()
+			h.notifyWaitersAtHostSafepoint()
 			return
 		}
 		if len(a.windows) == 0 && !h.hasResourceLease() && !h.isStopping() {
@@ -353,6 +363,7 @@ func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) bool {
 		}
 		if h.gpuOpDepth == 0 {
 			h.flushDeferredZeroWindowSettle()
+			h.notifyWaitersAtHostSafepoint()
 		}
 	}()
 	fn(surf)
@@ -406,6 +417,11 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 }
 
 func (wh *realWindowHost) closeNativeAndCore() {
+	wh.appHost.enterAgentBusy()
+	completed := false
+	defer func() {
+		wh.appHost.leaveAgentBusy(completed)
+	}()
 	var closePanic any
 	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
 		closePanic = callRecover(pw.Close)
@@ -417,6 +433,7 @@ func (wh *realWindowHost) closeNativeAndCore() {
 	if merged := mergePanic(closePanic, handlePanic); merged != nil {
 		panic(merged)
 	}
+	completed = true
 }
 
 func (wh *realWindowHost) requestForceClose() {
@@ -438,9 +455,6 @@ func (wh *realWindowHost) flushZeroWindowSettleAtSafepoint(completed bool) {
 		return
 	}
 	wh.appHost.flushDeferredZeroWindowSettle()
-	if wh.win != nil && wh.win.app != nil {
-		wh.win.app.notifyAllResolveWaitersIfIdle()
-	}
 }
 
 func (wh *realWindowHost) handleCloseRequested() bool {
@@ -472,6 +486,12 @@ func (wh *realWindowHost) handleClosed() {
 	h := wh.appHost
 	w := wh.win
 	a := w.app
+
+	h.enterAgentBusy()
+	completed := false
+	defer func() {
+		h.leaveAgentBusy(completed)
+	}()
 
 	snapGen := h.winOpenGen
 
@@ -506,11 +526,15 @@ func (wh *realWindowHost) handleClosed() {
 			tok := pushActiveUIApp(a)
 			func() {
 				h.hostCallbackDepth++
+				h.enterAgentBusy()
+				completedOnClosed := false
 				defer func() {
 					h.hostCallbackDepth--
+					h.leaveAgentBusy(completedOnClosed)
 					popActiveUIApp(tok)
 				}()
 				onClosed()
+				completedOnClosed = true
 			}()
 		}
 
@@ -542,6 +566,7 @@ func (wh *realWindowHost) handleClosed() {
 	if merged := mergePanic(priorPanic, destroyPanic); merged != nil {
 		panic(merged)
 	}
+	completed = true
 }
 
 func (wh *realWindowHost) isOccluded() bool {
@@ -599,9 +624,15 @@ func (wh *realWindowHost) requestNativeFrame() {
 
 func (wh *realWindowHost) runTx(fn func()) {
 	wh.beginTx()
+	wh.appHost.enterAgentBusy()
 	completed := false
 	defer func() {
+		endCompleted := false
+		defer func() {
+			wh.appHost.leaveAgentBusy(endCompleted)
+		}()
 		wh.endTx(completed)
+		endCompleted = completed
 	}()
 	fn()
 	completed = true
@@ -734,6 +765,7 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	}
 
 	wh.beginTx()
+	wh.framePhase = realFramePreDrain
 	completed := false
 	defer func() {
 		wh.finishFrameTx(completed)
@@ -750,6 +782,9 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost) {
 		return
 	}
 	wh.needsDeferredWake = false
+
+	wh.framePhase = realFrameActive
+	h.enterAgentBusy()
 
 	p.runFrame()
 	if p.counters.Paints != wh.seenPaints {
@@ -783,13 +818,24 @@ func (wh *realWindowHost) shouldAbortFrame() bool {
 }
 
 func (wh *realWindowHost) finishFrameTx(completed bool) {
+	prevPhase := wh.framePhase
+	wh.framePhase = realFrameIdle
 	wh.txDepth--
 	if wh.appHost != nil {
 		wh.appHost.hostCallbackDepth--
 	}
+	safepointOK := false
+	defer func() {
+		if prevPhase == realFrameActive {
+			wh.appHost.leaveAgentBusy(safepointOK)
+		} else if safepointOK {
+			wh.appHost.notifyWaitersAtHostSafepoint()
+		}
+	}()
 	if !completed || wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
 		wh.flushZeroWindowSettleAtSafepoint(completed)
+		safepointOK = completed
 		return
 	}
 	w := wh.win
@@ -805,6 +851,7 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 		wh.requestNativeFrame()
 	}
 	wh.flushZeroWindowSettleAtSafepoint(completed)
+	safepointOK = completed
 }
 
 func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {

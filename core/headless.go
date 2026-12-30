@@ -86,7 +86,7 @@ func (w *Window) isBusyForAgent() bool {
 	if w.isWindowOwnBusyForSideEffects() {
 		return true
 	}
-	if w.host != nil && (w.host.surfaceOpDepth > 0 || w.host.txDepth > 0) {
+	if w.host != nil && (w.host.surfaceOpDepth > 0 || w.host.state != realWinOpen) {
 		return true
 	}
 	return w.app != nil && w.app.isEngineOrPhaseBusyForAgent()

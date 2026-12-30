@@ -768,6 +768,9 @@ func (a *App) notifyResolveWaitersIfIdle(w *Window) {
 	if a == nil || w == nil || w.closed || a.agentHookCount.Load() == 0 {
 		return
 	}
+	if w.isBusyForAgent() {
+		return
+	}
 	quiescent := w.isQuiescentForAgent()
 	commitSeq := w.lastCommitSeq
 	hasNewCommit := commitSeq > w.lastNotifiedCommitSeq

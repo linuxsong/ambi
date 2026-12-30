@@ -681,7 +681,7 @@ func (a *App) isEngineOrPhaseBusyForAgent() bool {
 	if a == nil {
 		return false
 	}
-	if h := a.host.Load(); h != nil && h.isHostOnlyBusy() {
+	if h := a.host.Load(); h != nil && h.isBusyForAgent() {
 		return true
 	}
 	return a.isVerifyReadOnly() ||

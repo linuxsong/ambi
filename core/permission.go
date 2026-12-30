@@ -190,14 +190,13 @@ func (a *App) dispatchPermission(spec permDispatchSpec) {
 		failWithStatus(PermissionUnsupported, ErrUnsupported)
 		return
 	}
-	var nativePP platform.PermissionPlatform
-	if a.plat != nil {
-		var ok bool
-		nativePP, ok = a.plat.(platform.PermissionPlatform)
-		if !ok {
-			failWithStatus(PermissionUnsupported, ErrUnsupported)
-			return
-		}
+	native, supported, admitted := a.checkNativePermissionBackend()
+	if !admitted {
+		return
+	}
+	if native && !supported {
+		failWithStatus(PermissionUnsupported, ErrUnsupported)
+		return
 	}
 
 	res := &permAsyncResult{}
@@ -218,26 +217,24 @@ func (a *App) dispatchPermission(spec permDispatchSpec) {
 		},
 	})
 
-	if a.plat != nil {
-		invokeNativePermission(nativePP, spec.request, op.ctx, wrapPlatformPermDone(a, s, op, res))
-		return
+	if native {
+		dispatched, sup, ok := a.invokeNativePermissionEntry(spec.request, op.ctx, wrapPlatformPermDone(a, s, op, res))
+		if !ok {
+			op.abortLifecycle()
+			return
+		}
+		if dispatched {
+			return
+		}
+		if !sup {
+			res.status = PermissionUnsupported
+			op.finishOnUI(ErrUnsupported)
+			return
+		}
 	}
 	a.postOpCompletionWithLease(s, op, func() {
 		a.commitHeadlessPermissionOnUI(s, op, spec, res)
 	})
-}
-
-func invokeNativePermission(
-	pp platform.PermissionPlatform,
-	request bool,
-	ctx context.Context,
-	done func(platform.PermissionStatus, error),
-) {
-	if request {
-		pp.RequestPermission(ctx, platform.PermissionNotifications, done)
-		return
-	}
-	pp.PermissionStatus(ctx, platform.PermissionNotifications, done)
 }
 
 func (a *App) commitHeadlessPermissionOnUI(
@@ -253,27 +250,30 @@ func (a *App) commitHeadlessPermissionOnUI(
 		op.finishOnUI(ErrCanceled)
 		return
 	}
-	if a.plat == nil {
-		ha := s.ensureHeadlessAsync()
-		if spec.request {
-			st := ha.permissionRequestResult(spec.kind)
-			res.status = st
-			op.commitOnSuccessUI = func() {
-				s.ensureHeadlessAsync().setPermissionStatus(spec.kind, st)
-			}
-		} else {
-			res.status = ha.permissionStatus(spec.kind)
-		}
-		op.finishOnUI(nil)
+	dispatched, supported, ok := a.invokeNativePermissionEntry(spec.request, op.ctx, wrapPlatformPermDone(a, s, op, res))
+	if !ok {
+		op.abortLifecycle()
 		return
 	}
-	pp, ok := a.plat.(platform.PermissionPlatform)
-	if !ok {
+	if dispatched {
+		return
+	}
+	if !supported {
 		res.status = PermissionUnsupported
 		op.finishOnUI(ErrUnsupported)
 		return
 	}
-	invokeNativePermission(pp, spec.request, op.ctx, wrapPlatformPermDone(a, s, op, res))
+	ha := s.ensureHeadlessAsync()
+	if spec.request {
+		st := ha.permissionRequestResult(spec.kind)
+		res.status = st
+		op.commitOnSuccessUI = func() {
+			s.ensureHeadlessAsync().setPermissionStatus(spec.kind, st)
+		}
+	} else {
+		res.status = ha.permissionStatus(spec.kind)
+	}
+	op.finishOnUI(nil)
 }
 
 // OpenPermissionSettings opens the operating system's permission settings page
@@ -289,15 +289,11 @@ func (a *App) OpenPermissionSettings(kind PermissionKind) error {
 	if !isValidPermissionKind(kind) {
 		return ErrUnsupported
 	}
-	if a.plat == nil {
-		a.ensureSysOps().ensureHeadlessAsync().recordPermissionSettingsOpened(kind)
-		return nil
+	if handled, err := a.openNativePermissionSettings(platform.PermissionNotifications); handled {
+		return err
 	}
-	pp, ok := a.plat.(platform.PermissionPlatform)
-	if !ok {
-		return ErrUnsupported
-	}
-	return pp.OpenPermissionSettings(platform.PermissionNotifications)
+	a.ensureSysOps().ensureHeadlessAsync().recordPermissionSettingsOpened(kind)
+	return nil
 }
 
 // OpenPermissionSettings opens the host permission settings page from a live Cx.

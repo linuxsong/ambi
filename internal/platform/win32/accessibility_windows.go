@@ -274,7 +274,7 @@ func (p *plat) flushAccessibility() {
 			if w.flushAccessibility() {
 				eventsBlocked = true
 			}
-			if p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() {
+			if p.uiBusy != 0 || p.shuttingDown || p.dead {
 				break
 			}
 		}

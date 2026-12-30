@@ -132,35 +132,37 @@ var (
 	imPlats   = map[uintptr]*plat{}
 )
 
+func onIMDestroyedCallback(im uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
+		p.imLost()
+	}
+}
+
+func onIMInstantiateCallback(dpy uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
+		p.imReopen = true
+	}
+}
+
 // imCallbacks creates the two C callbacks once per process (purego
 // callbacks are never freed).
 func imCallbacks() {
 	imCallbacksOnce.Do(func() {
 		imDestroyed.callback = purego.NewCallback(func(im, _, _ uintptr) {
-			if platform.ActiveFFITripped() {
-				return
-			}
-			defer func() {
-				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
-				p.imLost()
-			}
+			onIMDestroyedCallback(im)
 		})
 		imInstantiateCB = purego.NewCallback(func(dpy, _, _ uintptr) {
-			if platform.ActiveFFITripped() {
-				return
-			}
-			defer func() {
-				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
-				p.imReopen = true
-			}
+			onIMInstantiateCallback(dpy)
 		})
 	})
 }
@@ -297,42 +299,21 @@ func (p *plat) imLost() {
 // server became available) and recreates the input contexts of all windows
 // with their focus and spot.
 func (p *plat) reopenIM() {
-	if p.ffiTripped() {
-		return
-	}
 	p.imReopen = false
 	p.captureIMResetPreedits()
 	for _, w := range slices.Clone(p.order) {
-		if p.ffiTripped() {
-			return
-		}
 		if !w.closed {
 			w.destroyIC()
-		}
-		if p.ffiTripped() {
-			return
 		}
 	}
 	if p.im != 0 {
 		p.imCall("close", func() { p.x.closeIM(p.im) })
 		p.im = 0
-		if p.ffiTripped() {
-			return
-		}
 	}
 	p.openIM()
-	if p.ffiTripped() {
-		return
-	}
 	for _, w := range slices.Clone(p.order) {
-		if p.ffiTripped() {
-			return
-		}
 		if !w.closed {
 			w.createIC()
-		}
-		if p.ffiTripped() {
-			return
 		}
 	}
 	p.flushIMResetPreedits()

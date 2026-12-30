@@ -602,7 +602,7 @@ func (r *inputRouter) handleContextMenuOnDown(chain []NodeID, ev PointerEvent, b
 }
 
 func (r *inputRouter) finalizeContextMenuTakeover(id PointerID, typ PointerType, btn PointerButton, btnIdx int, mask PointerButtons, pos Point) {
-	if r.win == nil || r.win.closed || r.win.hidden || !r.win.active || r.activeAborted {
+	if r.win == nil || !r.win.canAcceptPointerOrWheelInput() || r.activeAborted {
 		return
 	}
 	sessIdx := r.findSessionIdx(id, typ)

@@ -338,7 +338,7 @@ func (k *prefsKeyWatch) arm() bool {
 }
 
 func prefsRegistryChanged(_, _ uintptr, wait, _ uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		return prefsRegistryChangedInner(wait)
 	})
 }

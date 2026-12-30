@@ -413,9 +413,10 @@ func registerUNDelegateClass() {
 	if proto := objc.GetProtocol("UNUserNotificationCenterDelegate"); proto != nil {
 		cls.AddProtocol(proto)
 	}
-	cls.AddMethod(
+	addMethodGuarded(
+		cls,
 		sel("userNotificationCenter:willPresentNotification:withCompletionHandler:"),
-		objc.NewIMP(wrapUNWillPresentMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, notification objc.ID, handler objc.ID, called *bool) {
+		func(_ objc.ID, _ objc.SEL, _ objc.ID, notification objc.ID, handler objc.ID) {
 			withBgPool(func() {
 				opts := unNotificationPresentationBanner | unNotificationPresentationList | unNotificationPresentationSound
 				if notification != 0 {
@@ -429,15 +430,15 @@ func registerUNDelegateClass() {
 						opts = presentationOptions(platform.NotificationPresentationDefault, !hasSound)
 					}
 				}
-				*called = true
 				invokeForeignBlock(uintptr(handler), uintptr(opts))
 			})
-		})),
+		},
 		"v40@0:8@16@24@?32",
 	)
-	cls.AddMethod(
+	addMethodGuarded(
+		cls,
 		sel("userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:"),
-		objc.NewIMP(wrapUNDidReceiveMethod(func(_ objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, handler objc.ID, called *bool) {
+		func(_ objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, handler objc.ID) {
 			withBgPool(func() {
 				if theApp != nil && response != 0 {
 					req := send(send(response, "notification"), "request")
@@ -469,10 +470,9 @@ func registerUNDelegateClass() {
 						}
 					})
 				}
-				*called = true
 				invokeForeignBlock(uintptr(handler))
 			})
-		})),
+		},
 		"v40@0:8@16@24@?32",
 	)
 }

@@ -125,7 +125,7 @@ func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible
 
 func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
 	return !r.inActiveDispatchRevoked() &&
-		r.win.isVisibleActive() &&
+		r.win.canAcceptInputKind(r.activeInputKind) &&
 		r.win.actionDispatchReady() &&
 		r.win.hideGen == startHideGen &&
 		r.win.deactivateGen == startDeactivateGen &&
@@ -160,33 +160,41 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 	}
 }
 
-func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {
+func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCandidate, fromQueue bool) (consumed, deferred, enqueued bool) {
 	r := &w.input
-	in := pendingInput{kind: inputKindKey, key: ev}
+	fb := ""
+	if textInputCandidate {
+		fb = fallbackText
+	}
+	in := pendingInput{kind: inputKindKey, key: ev, fallbackText: fb}
 	if !w.prepareDiscreteInput(in) {
-		return false
+		return false, false, false
 	}
 	if w.pipeline.lifecycle.hasPostEvents() {
-		r.pushFrontPendingInput(in)
-		return true
+		ok := r.pushFrontPendingInput(in)
+		return false, true, ok
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindKey, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
-	w.dispatchKeyEvent(ev)
+	consumed = w.dispatchKeyEvent(ev)
+	if fromQueue && !consumed && fb != "" && !r.dispatchRevoked() {
+		w.dispatchTextEvent(fb)
+	}
 	completed = true
-	return false
+	return consumed, false, false
 }
 
-func (w *Window) dispatchKeyEvent(ev KeyEvent) {
+func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 	r := &w.input
 	t := r.tree()
 	if t == nil || r.dispatchRevoked() {
-		return
+		return false
 	}
 	r.clearEditableClickRecord()
 	w.focus.lastInputKeyboard = true
@@ -197,8 +205,11 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	prevEpoch := r.pushActionEpoch(epoch)
 	defer r.popActionEpoch(prevEpoch)
 
-	if w.dispatchFaultModalEscapePreempt(t, ev, epoch) || r.dispatchRevoked() {
-		return
+	if w.dispatchFaultModalEscapePreempt(t, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
 	}
 
 	focusSeqBefore := w.focus.pendingSeq
@@ -208,31 +219,52 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	var chain []NodeID
 	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {
 		chain = r.fillNodeChain(chainBuf[:0], fn)
-		if r.invokeNodeKeyDown(t, fn, ev) || r.dispatchRevoked() {
-			return
+		if r.invokeNodeKeyDown(t, fn, ev) {
+			return true
+		}
+		if r.dispatchRevoked() {
+			return false
 		}
 	}
-	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
-		return
+	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) {
+		return true
 	}
-	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
-		return
+	if r.dispatchRevoked() {
+		return false
 	}
-	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) || r.dispatchRevoked() {
-		return
+	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) {
+		return true
 	}
-	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) || r.dispatchRevoked() {
-		return
+	if r.dispatchRevoked() {
+		return false
 	}
-	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) || r.dispatchRevoked() {
-		return
+	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
 	}
 	if !w.shouldProtectEditableTextKey(focusedID, focusSeqBefore, ev) {
-		if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
-			return
+		if w.dispatchKeyL4Bindings(ev) {
+			return true
+		}
+		if r.dispatchRevoked() {
+			return false
 		}
 	}
-	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
+	return w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
 }
 
 func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {
@@ -369,52 +401,50 @@ func (w *Window) keyActionOriginID() NodeID {
 	return 0
 }
 
-func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) {
+func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
-		return
+		return false
 	}
 	if ev.Key == KeyTab && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
-		w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers == ModifierShift)
-		return
+		return w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers == ModifierShift)
 	}
 	if ev.Key == KeyTab && (ev.Modifiers == ModifierControl || ev.Modifiers == ModifierControl|ModifierShift) {
 		if fn := w.input.resolveLiveEditable(focusedID); fn != nil && !fn.cold.editable.spec.ReadOnly && fn.cold.editable.spec.AcceptsTab {
-			w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers&ModifierShift != 0)
-			return
+			return w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers&ModifierShift != 0)
 		}
 	}
 	if (ev.Key == KeyMenu && ev.Modifiers == ModifierNone) || (ev.Key == KeyF10 && ev.Modifiers == ModifierShift) {
-		w.dispatchKeyL5ContextMenu(t, focusedID, ev)
-		return
+		return w.dispatchKeyL5ContextMenu(t, focusedID, ev)
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
 		if !ev.Repeat && w.hasLiveReadOnlySelectionDrag() {
 			w.clearTextSelection()
-			return
+			return true
 		}
 		focused := w.input.resolveLiveKeyTarget(focusedID)
 		if focused == nil {
-			return
+			return false
 		}
 		if !ev.Repeat {
 			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.hasActiveSelectionOrDragForScope(scope.id) {
 				w.clearTextSelection()
-				return
+				return true
 			}
 			w.requestBlur()
 		}
-		return
+		return true
 	}
-	w.dispatchKeyL5Scroll(t, focusedID, ev)
+	return w.dispatchKeyL5Scroll(t, focusedID, ev)
 }
 
-func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
+func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) bool {
 	var buf [32]NodeID
 	eff := collectEffectiveTabStopsForAnchor(t, t.rootNode(), focusedID, buf[:0], nil)
 	if len(eff.stops) == 0 {
-		return
+		return false
 	}
 	w.requestFocusNode(pickNextTabStop(eff, reverse))
+	return true
 }
 
 func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {

@@ -109,7 +109,7 @@ func (r *inputRouter) invokeNodeKeyDown(t *treeStore, n *RenderNode, ev KeyEvent
 }
 
 func keyActivatable(t *treeStore, n *RenderNode) bool {
-	if !canReceiveFocus(t, n) || n.cold == nil || n.cold.interact == nil {
+	if !isTabStop(t, n) || n.cold == nil || n.cold.interact == nil {
 		return false
 	}
 	ic := n.cold.interact
@@ -227,6 +227,12 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 		}
 	}
 	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) {
 		return true
 	}
 	if r.dispatchRevoked() {
@@ -411,10 +417,19 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 		return w.dispatchKeyL5ContextMenu(t, focusedID, ev)
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
-		if w.input.resolveLiveKeyTarget(focusedID) == nil {
+		if !ev.Repeat && w.hasLiveReadOnlySelectionDrag() {
+			w.clearTextSelection()
+			return true
+		}
+		focused := w.input.resolveLiveKeyTarget(focusedID)
+		if focused == nil {
 			return false
 		}
 		if !ev.Repeat {
+			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.hasActiveSelectionOrDragForScope(scope.id) {
+				w.clearTextSelection()
+				return true
+			}
 			w.requestBlur()
 		}
 		return true

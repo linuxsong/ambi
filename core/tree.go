@@ -986,6 +986,9 @@ type treeStore struct {
 	verifyScrollbarHover     scrollbarHoverState
 	verifyScrollbarDrag      scrollbarDragState
 	verifyPreInterruptTarget NodeID
+	verifyTextSel            frameTextSelectionInput
+	verifyFocusInput         focusSettlementInput
+	verifyPreSem             verifyPreSemBaseline
 	postFrameReconcileDirty  []postFrameReconcileEntry
 	postFrameRootDirty       bool
 	ids                      idIndex

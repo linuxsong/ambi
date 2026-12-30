@@ -63,6 +63,17 @@ type secondaryPress struct {
 	pending                [2]contextMenuPending
 	suppressedUpButtons    PointerButtons
 	consumedOutsideButtons PointerButtons
+	suppressedMoveButtons  PointerButtons
+}
+
+func (s *secondaryPress) suppressCanceledGesture(mask PointerButtons) {
+	s.suppressedUpButtons |= mask
+	s.suppressedMoveButtons |= mask
+}
+
+func (s *secondaryPress) clearSuppressed(mask PointerButtons) {
+	s.suppressedUpButtons &^= mask
+	s.suppressedMoveButtons &^= mask
 }
 
 func contextMenuSlot(btn PointerButton) (int, bool) {
@@ -163,6 +174,9 @@ func nodeHasContextMenuHandler(n *RenderNode) bool {
 }
 
 func nodeVisibleRect(tree *treeStore, n *RenderNode) Rect {
+	if n != nil && n.isTransparentHost() {
+		return nodeVisualUnionWindowRect(tree, n)
+	}
 	return nodeWindowVisibleRect(tree, n)
 }
 
@@ -253,7 +267,12 @@ func (r *inputRouter) abortDragOnMovePanic(id PointerID, typ PointerType) {
 	if sessIdx < 0 {
 		return
 	}
-	r.abortExistingDrag(&r.pointers[sessIdx])
+	sess := &r.pointers[sessIdx]
+	clearSessionPendingReadOnlyLinkForButton(sess, PointerButtonNone)
+	if _, cleared := r.clearSessionCapture(sess, captureClearMovePanic); cleared {
+		r.win.markCursorDirty()
+	}
+	r.abortExistingDrag(sess)
 }
 
 func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
@@ -268,7 +287,7 @@ func (r *inputRouter) advanceDragOnMove(ev PointerEvent, pointerHandled bool) {
 	switch sess.drag.state {
 	case dragIdle:
 	case dragPending:
-		if pointerHandled || sess.capture.targetID.Valid() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
+		if pointerHandled || sess.capture.isActive() || distSq(sess.drag.startPos, ev.Position) < r.win.dragThresholdSq() {
 			return
 		}
 		r.startDragAndMove(sessIdx, ev)

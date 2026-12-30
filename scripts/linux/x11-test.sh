@@ -7,8 +7,8 @@
 #
 #   scripts/linux/x11-test.sh [go test flags...]        default: -v
 #
-# From macOS or Linux inside the unified GUI container:
-#   scripts/linux/container-test.sh x11
+# From macOS or Linux inside the IME container (private Xorg + Openbox):
+#   scripts/linux/container-test.sh x11-wm
 # Set AMBI_X11_GPU=1 to also run the wgpu/lavapipe surface smoke test
 # (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
 # Set AMBI_X11_ONLY_WM=1 to skip pass 1 and run only the Openbox WM tests.

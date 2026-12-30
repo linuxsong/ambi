@@ -97,6 +97,7 @@ type framePipeline struct {
 	lastScale               float32
 	lastPhysW               int
 	lastPhysH               int
+	lastPaintedSelSig       uint64
 	paintPhys               physEffectState
 	verifyOnly              bool
 	producingFrame          bool
@@ -217,6 +218,10 @@ func (p *framePipeline) liveOpenWindow() *Window {
 
 func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float32) {
 	completed := false
+	var semPubBefore uint64
+	if p != nil && p.tree != nil {
+		semPubBefore = p.tree.sem.publishSeq
+	}
 	defer func() {
 		if completed {
 			p.flushLiveOverflowStateWakes()
@@ -231,6 +236,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 		w.drainPendingInsets()
 	}
 	p.flushLiveOverflowStateWakes()
+	if w := p.liveOpenWindow(); w != nil && p.tree != nil && p.tree.sem.publishSeq != semPubBefore {
+		w.app.notifyResolveWaiters(w)
+	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
@@ -356,7 +364,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.publishScratch.refsReady {
 		activeRefs = p.publishScratch.stagedRefs
 	}
-	p.stageSemanticsExportPhase(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
+	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
 	// --- PONR ---
@@ -367,7 +375,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.resolvedTextSel, false)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -386,6 +394,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
 		p.win.input.retireOnCommit(root)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
@@ -416,7 +425,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	p.tree.clearMigratedPrevOps()
 	if len(p.tree.arena.pendingFree) > 0 {
-		p.tree.arena.drainPendingFree(nil)
+		p.drainArenaPendingFree()
 	}
 	p.producingFrame = false
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
@@ -1178,6 +1187,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		for _, ch := range n.children {
 			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		}
+		p.paintTransparentHostFocusRing(sc, n, nodeTheme, parentOpacity, viewport, exemptPrivacy)
 		return
 	}
 	effOpacity := parentOpacity * n.opacity
@@ -1286,7 +1296,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	var richPaintExtent Rect
 	switch n.kind {
 	case kindText:
-		richPaintExtent = p.paintTextNode(sc, n, scale)
+		richPaintExtent = p.paintTextNodeWithSelection(sc, n, nodeTheme, scale, tx)
 	case kindEditableText:
 		p.paintEditableTextNode(sc, n, scale)
 	default:
@@ -1399,6 +1409,7 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	txMark := p.markCanvasPaintTx()
 	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	if panicVal == nil {
+		p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
 		sc.ReleaseMark(m)
 		return
 	}
@@ -1417,6 +1428,47 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	p.frameRecoveryRounds++
 	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx); fbErr != nil {
 		panic(fbErr)
+	}
+	p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
+}
+
+func (p *framePipeline) paintTransparentHostFocusRing(
+	sc *scene.Scene,
+	n *RenderNode,
+	nodeTheme *Theme,
+	parentOpacity float32,
+	viewport Rect,
+	exemptPrivacy bool,
+) {
+	if parentOpacity <= 0 || !focusRingActiveFor(n, nodeTheme, p.focusVisible()) {
+		return
+	}
+	u := nodeVisualUnionBounds(n)
+	if u.Empty() {
+		return
+	}
+	ringLogical := expandRect(u, focusRingWidth)
+	if !viewport.Empty() && ringLogical.Intersect(viewport).Empty() {
+		return
+	}
+	isPrivate := !exemptPrivacy && n.flags&flagPrivate != 0
+	enteredPrivate := isPrivate && sc.PrivateDepth() == 0
+	if enteredPrivate {
+		sc.BeginPrivate()
+	}
+	ringBounds := toSceneRect(ringLogical)
+	ringRadii := [4]float32{}
+	sc.AddQuad(scene.Quad{
+		Bounds:      ringBounds,
+		BorderColor: toSceneColor(nodeTheme.Focus.Resolve(nodeTheme)),
+		BorderWidth: focusRingWidth,
+		Radii:       ringRadii,
+	})
+	if isPrivate {
+		sc.AddPrivateRoundedMask(ringBounds, ringRadii)
+	}
+	if enteredPrivate {
+		sc.EndPrivate()
 	}
 }
 
@@ -1544,27 +1596,22 @@ func (p *framePipeline) runFallbackInPaintTx(
 	} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx); styleErr != nil {
 		return styleErr
 	}
-	if hadOverlay || p.overlayUnmountedInPaint || subtreeContainsOverlay(n) {
-		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
-		p.render.visualStale = true
-		committed = true
-		return errOverlayTopologyRestart
-	}
 	vp := visualParent(n)
-	if ov != nil && (vp == nil || ov.overlayCold().spec.modal) {
-		if vp != nil && vp.kind == kindPinnedRow {
+	overlayTopologyRestart := hadOverlay || p.overlayUnmountedInPaint || subtreeContainsOverlay(n)
+	activeSelRestart := tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active
+	modalOrOvRootRestart := ov != nil && (vp == nil || ov.overlayCold().spec.modal)
+	pinnedRestart := vp != nil && vp.kind == kindPinnedRow
+	if overlayTopologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart {
+		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
+		if pinnedRestart {
 			p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		}
-		if ovCold := ov.overlayCold(); ovCold != nil {
-			ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+		if modalOrOvRootRestart {
+			if ovCold := ov.overlayCold(); ovCold != nil {
+				ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
+			}
+			p.tree.markOverlaySubDirty(ov)
 		}
-		p.tree.markOverlaySubDirty(ov)
-		p.render.visualStale = true
-		committed = true
-		return errOverlayTopologyRestart
-	}
-	if vp != nil && vp.kind == kindPinnedRow {
-		p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		p.render.visualStale = true
 		committed = true
 		return errOverlayTopologyRestart
@@ -1815,7 +1862,46 @@ func accumulatePrivateLineInk(
 	return ink
 }
 
+func resolveReadOnlySelectionColor(th *Theme, paintActive bool) ResolvedColor {
+	if th == nil {
+		th = &lightThemeBase
+	}
+	if !paintActive && th.SelectionInactive != (Color{}) {
+		return th.SelectionInactive.Resolve(th)
+	}
+	return th.Selection.Resolve(th)
+}
+
+func paintReadOnlyTextSelectionHighlight(sc *scene.Scene, n *RenderNode, scale float32, th *Theme, tx *presentRestartState) {
+	if tx == nil || tx.resolvedTextSel == nil {
+		return
+	}
+	sa, sb, paintActive, ok := tx.resolvedTextSel.rangeForNode(n.id)
+	if !ok {
+		return
+	}
+	selCol := toSceneColor(resolveReadOnlySelectionColor(th, paintActive))
+	if selCol.A <= 0 {
+		return
+	}
+	var rectBuf [8]Rect
+	rects := textSelectionLineRectsInContentCoords(n, sa, sb, scale, rectBuf[:0])
+	for _, r := range rects {
+		if r.Empty() {
+			continue
+		}
+		sc.AddQuad(scene.Quad{
+			Bounds: toSceneRect(r),
+			Fill:   selCol,
+		})
+	}
+}
+
 func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale float32) Rect {
+	return p.paintTextNodeWithSelection(sc, n, nil, scale, nil)
+}
+
+func (p *framePipeline) paintTextNodeWithSelection(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, scale float32, tx *presentRestartState) Rect {
 	if n.cold == nil || n.cold.text == nil {
 		return Rect{}
 	}
@@ -1832,8 +1918,11 @@ func (p *framePipeline) paintTextNode(sc *scene.Scene, n *RenderNode, scale floa
 		return Rect{}
 	}
 	if tc.rich != nil && len(tc.rich.spans) > 0 {
-		return p.paintRichTextNode(sc, n, tc, scale, contentX, contentY, availW)
+		return p.paintRichTextNodeWithSelection(sc, n, tc, nodeTheme, scale, contentX, contentY, availW, tx)
 	}
+	// Paint selection highlight before the col.A <= 0 early exit so transparent
+	// selectable text still shows selection while never expanding private textInk.
+	paintReadOnlyTextSelectionHighlight(sc, n, scale, nodeTheme, tx)
 	col := toSceneColor(tc.color)
 	if col.A <= 0 {
 		return Rect{}

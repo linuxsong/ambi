@@ -954,7 +954,9 @@ func (h *realWindowHandler) Text(text string) {
 	h.host.handleText(text)
 }
 
-func (h *realWindowHandler) Preedit(string, int) {}
+func (h *realWindowHandler) Preedit(platform.PreeditEvent) {}
+
+func (h *realWindowHandler) IMECommit(platform.IMECommitEvent) {}
 
 func (h *realWindowHandler) ReplaceText(int, int, string) {}
 

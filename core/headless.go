@@ -59,6 +59,7 @@ type Window struct {
 	mountedActions  map[string]windowAction
 	announcements   []Announcement
 	scroll          scrollWindowState
+	textSel         readOnlyTextSelectionState
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -189,6 +190,12 @@ func (w *Window) setActive(active bool) {
 	}
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
+	if w.textSel.active && w.pipeline != nil {
+		w.pipeline.render.visualStale = true
+		if !active {
+			w.wakeIfNeedsNextFrame()
+		}
+	}
 	if !active {
 		w.deactivateGen++
 		w.focus.pendingRovingActivate.invalidate()
@@ -880,6 +887,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
 			win.focus = focusState{}
+			win.textSel = readOnlyTextSelectionState{}
 			if win.pipeline != nil {
 				win.pipeline.fonts = nil
 			}
@@ -993,7 +1001,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	tree.commitScrollControllers(nil)
 	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
-	tree.arena.drainPendingFree(nil)
+	pipe.drainArenaPendingFree()
 	tree.rootSub.clearDeps()
 	tree.root = 0
 	tree.presentedScale = 0
@@ -1826,7 +1834,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (hc *headlessCore) SemanticTree() any {

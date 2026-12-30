@@ -94,18 +94,19 @@ func (h *waylandPanelWindowHandler) VisibilityChanged(v bool) {
 	h.visibility = append(h.visibility, v)
 }
 
-func (h *waylandPanelWindowHandler) Pointer(platform.PointerEvent) {}
-func (h *waylandPanelWindowHandler) Scroll(platform.ScrollEvent)   {}
-func (h *waylandPanelWindowHandler) Key(platform.KeyEvent) bool    { return false }
-func (h *waylandPanelWindowHandler) Text(string)                   {}
-func (h *waylandPanelWindowHandler) Preedit(string, int)           {}
-func (h *waylandPanelWindowHandler) TitleBarChanged()              {}
-func (h *waylandPanelWindowHandler) StateChanged()                 {}
-func (h *waylandPanelWindowHandler) Moved()                        {}
-func (h *waylandPanelWindowHandler) CloseRequested() bool          { return false }
-func (h *waylandPanelWindowHandler) AXAction(string, string)       {}
-func (h *waylandPanelWindowHandler) ReplaceText(int, int, string)  {}
-func (h *waylandPanelWindowHandler) SelectText(int, int)           {}
+func (h *waylandPanelWindowHandler) Pointer(platform.PointerEvent)     {}
+func (h *waylandPanelWindowHandler) Scroll(platform.ScrollEvent)       {}
+func (h *waylandPanelWindowHandler) Key(platform.KeyEvent) bool        { return false }
+func (h *waylandPanelWindowHandler) Text(string)                       {}
+func (h *waylandPanelWindowHandler) Preedit(platform.PreeditEvent)     {}
+func (h *waylandPanelWindowHandler) IMECommit(platform.IMECommitEvent) {}
+func (h *waylandPanelWindowHandler) TitleBarChanged()                  {}
+func (h *waylandPanelWindowHandler) StateChanged()                     {}
+func (h *waylandPanelWindowHandler) Moved()                            {}
+func (h *waylandPanelWindowHandler) CloseRequested() bool              { return false }
+func (h *waylandPanelWindowHandler) AXAction(string, string)           {}
+func (h *waylandPanelWindowHandler) ReplaceText(int, int, string)      {}
+func (h *waylandPanelWindowHandler) SelectText(int, int)               {}
 func (h *waylandPanelWindowHandler) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }

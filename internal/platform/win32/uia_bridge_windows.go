@@ -306,6 +306,7 @@ type uiaBridge struct {
 	tree       uiaTree
 	text       uiaTextBridgeState
 	winState   uiaWindowSyncState
+	announce   uiaAnnounceState
 	stagedRoot *platform.AXNode
 	stagedSeq  uint64
 	appliedSeq uint64
@@ -369,14 +370,14 @@ func (b *uiaBridge) Publishes() bool {
 }
 
 func (b *uiaBridge) hasEvents() bool {
-	return len(b.eventQueue) > 0
+	return len(b.eventQueue) > 0 || b.announce.hasPending()
 }
 
 func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgeClosed || b.state == uiaBridgeInactive {
 		return false
 	}
-	if len(b.eventQueue) > 0 {
+	if len(b.eventQueue) > 0 || b.announce.hasPending() {
 		return true
 	}
 	if b.state == uiaBridgePlaceholder {
@@ -446,9 +447,33 @@ func (b *uiaBridge) dropQueuedFocusEvents() {
 	b.eventQueue = dst
 }
 
-func (b *uiaBridge) Announce(string, bool) {}
+func (b *uiaBridge) Announce(message string, assertive bool) {
+	if message == "" || !b.Publishes() {
+		return
+	}
+	b.announce.enqueue(message, assertive)
+}
 
-func (b *uiaBridge) ClearAnnouncements() {}
+func (b *uiaBridge) ClearAnnouncements() {
+	b.announce.clearQueue()
+	slot := b.announce.liveFallbackSlot
+	if slot == nil || slot.retired {
+		b.announce.liveFallbackSlot = nil
+		b.announce.lastFallbackMsg = ""
+		return
+	}
+	removedRID := slot.runtimeID
+	exposed := slot.comBase != 0
+	// Retire immediately into a *uiaRetiredNode tombstone (matching applyStagedRoot)
+	// so inbound Navigate/GetPropertyValue see removal before ChildRemoved flushes.
+	b.retireLiveFallbackSlot()
+	if exposed && b.Publishes() && b.tree.root != nil && !b.tree.root.retired && b.w != nil && !b.w.closed {
+		b.announce.pendingRemovedRID = removedRID
+		if b.w.p != nil && !b.w.p.axFlushing {
+			b.w.scheduleAccessibilityFlush()
+		}
+	}
+}
 
 func (b *uiaBridge) nodeProviderOptions(rec *uiaNodeRecord) int32 {
 	if rec == b.tree.root && b.refuseNonClient {
@@ -749,12 +774,13 @@ func (b *uiaBridge) popEvent() uiaQueuedEvent {
 	return ev
 }
 
+func (b *uiaBridge) isLiveTreeNode(rec *uiaNodeRecord) bool {
+	return rec != nil && !rec.retired && b.tree.nodes[rec.key] == rec
+}
+
 func (b *uiaBridge) isEventSenderAlive(ev uiaQueuedEvent) bool {
 	rec := ev.sender
-	if rec == nil || rec.retired || rec.runtimeID != ev.senderRuntimeID {
-		return false
-	}
-	if b.tree.nodes[rec.key] != rec {
+	if !b.isLiveTreeNode(rec) || rec.runtimeID != ev.senderRuntimeID {
 		return false
 	}
 	if rec.comBase != 0 {
@@ -764,6 +790,56 @@ func (b *uiaBridge) isEventSenderAlive(ev uiaQueuedEvent) bool {
 		}
 	}
 	return true
+}
+
+func (b *uiaBridge) liveRelationTargets(targets []*uiaNodeRecord) []*uiaNodeRecord {
+	var out []*uiaNodeRecord
+	for _, t := range targets {
+		if b.isLiveTreeNode(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (b *uiaBridge) fillRelationPropertyVariant(rec *uiaNodeRecord, propID int32, out *uiaVariant) uint32 {
+	if out == nil {
+		return uiaEPointer
+	}
+	*out = uiaVariant{}
+	if b == nil || b.state == uiaBridgeClosed || !b.isLiveTreeNode(rec) || rec.relations == nil {
+		return 0
+	}
+	if propID == uiaPropLabeledBy {
+		if len(rec.relations.labeledBy) == 0 {
+			return 0
+		}
+		target := rec.relations.labeledBy[0]
+		if !b.isLiveTreeNode(target) {
+			return 0
+		}
+		base, err := b.ensureCOM(target)
+		if err != nil {
+			return uiaEOutOfMemory
+		}
+		if uiaNodeAddRefBase(base) == 0 {
+			return 0
+		}
+		*out = uiaVariant{vt: uiaVariantTypeUnknown}
+		out.data[0] = uint64(base)
+		return 0
+	}
+	live := b.liveRelationTargets(rec.relations.describedBy)
+	if len(live) == 0 {
+		return 0
+	}
+	var sa uintptr
+	if hr := b.allocNodeListSafeArray(live, &sa); failed(hr) {
+		return hr
+	}
+	*out = uiaVariant{vt: uiaVariantTypeArray | uiaVariantTypeUnknown}
+	out.data[0] = uint64(sa)
+	return 0
 }
 
 func raiseUIAStructureChangedEvent(base uintptr, ev uiaQueuedEvent) {
@@ -804,11 +880,30 @@ func raiseUIAPropertyChangedEvent(base uintptr, propID int32, oldVal, newVal uia
 	runtime.KeepAlive(&newVar)
 }
 
-func raiseUIAEvent(base uintptr, ev uiaQueuedEvent) {
+func (b *uiaBridge) raiseRelationPropertyChangedEvent(base uintptr, rec *uiaNodeRecord, propID int32) {
+	if procUiaRaiseAutomationPropertyChangedEvent.Find() != nil {
+		return
+	}
+	var oldVar, newVar uiaVariant
+	defer uiaFreeVariant(&newVar)
+	if failed(b.fillRelationPropertyVariant(rec, propID, &newVar)) {
+		return
+	}
+	call(procUiaRaiseAutomationPropertyChangedEvent, base, uintptr(uint32(propID)),
+		uintptr(unsafe.Pointer(&oldVar)), uintptr(unsafe.Pointer(&newVar)))
+	runtime.KeepAlive(&oldVar)
+	runtime.KeepAlive(&newVar)
+}
+
+func (b *uiaBridge) raiseUIAEvent(base uintptr, ev uiaQueuedEvent) {
 	switch ev.kind {
 	case uiaEventStruct:
 		raiseUIAStructureChangedEvent(base, ev)
 	case uiaEventProperty:
+		if ev.propID == uiaPropLabeledBy || ev.propID == uiaPropDescribedBy {
+			b.raiseRelationPropertyChangedEvent(base, ev.sender, ev.propID)
+			return
+		}
 		raiseUIAPropertyChangedEvent(base, ev.propID, ev.oldVal, ev.newVal)
 	case uiaEventAutomation:
 		raiseUIAAutomationEvent(base, ev.eventID)
@@ -822,7 +917,7 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 	p := w.p
 	kit := w.ax
 	for b.hasEvents() {
-		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() {
+		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() || !b.Publishes() {
 			return false
 		}
 		if p.uiaInSendMessage() {
@@ -831,27 +926,42 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 		if !uiaClientsListening() {
 			clear(b.eventQueue)
 			b.eventQueue = b.eventQueue[:0]
+			b.announce.clearQueue()
+			b.announce.pendingRemovedRID = 0
+			b.retireLiveFallbackSlot()
 			return false
 		}
-		ev := b.popEvent()
-		if !b.isEventSenderAlive(ev) {
+		if b.announce.pendingRemovedRID != 0 {
+			b.flushFallbackRetire()
 			continue
 		}
-		if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
-			if !b.effectiveFocused() {
-				b.lastNotifiedFocusRID = -1
+		if len(b.eventQueue) > 0 {
+			ev := b.popEvent()
+			if !b.isEventSenderAlive(ev) {
 				continue
 			}
-			if ev.sender != b.tree.focusTarget() {
+			if ev.kind == uiaEventAutomation && ev.eventID == uiaEventIDFocusChanged {
+				if !b.effectiveFocused() {
+					b.lastNotifiedFocusRID = -1
+					continue
+				}
+				if ev.sender != b.tree.focusTarget() {
+					continue
+				}
+			}
+			base, err := b.ensureCOM(ev.sender)
+			if err != nil || uiaNodeAddRefBase(base) == 0 {
 				continue
 			}
-		}
-		base, err := b.ensureCOM(ev.sender)
-		if err != nil || uiaNodeAddRefBase(base) == 0 {
+			b.raiseUIAEvent(base, ev)
+			uiaNodeReleaseBase(base)
 			continue
 		}
-		raiseUIAEvent(base, ev)
-		uiaNodeReleaseBase(base)
+		if w.hidden {
+			b.announce.clearQueue()
+			return false
+		}
+		b.flushNextAnnouncement()
 	}
 	return false
 }
@@ -956,6 +1066,11 @@ func (b *uiaBridge) Close() {
 	b.rootDirty = false
 	clear(b.eventQueue)
 	b.eventQueue = nil
+	// Retire the 1703 fallback slot before tree.root so its tombstone retains
+	// a live rootBase strong reference and pools drain cleanly child-first.
+	b.announce.clearQueue()
+	b.announce.pendingRemovedRID = 0
+	b.retireLiveFallbackSlot()
 	for key, rec := range b.tree.nodes {
 		delete(b.tree.nodes, key)
 		rec.retired = true
@@ -1148,8 +1263,15 @@ func (n *uiaBridgeNode) providerOptions() int32 {
 
 func (n *uiaBridgeNode) propertyValue(propID int32, out *uiaVariant) uint32 {
 	b := n.bridge
+	if propID == uiaPropLabeledBy || propID == uiaPropDescribedBy {
+		b, rec, ok := n.liveReady()
+		if !ok {
+			return hrUIAElementNotAvailable
+		}
+		return b.fillRelationPropertyVariant(rec, propID, out)
+	}
 	windowFocused := b.effectiveFocused()
-	isFocusTarget := n.rec.key == b.tree.focusKey
+	isFocusTarget := n.rec != b.announce.liveFallbackSlot && n.rec.key == b.tree.focusKey
 	forceOffscreen := b.w != nil && (b.w.hidden || b.w.minimized)
 	val := n.rec.props.lookup(propID, uiaProcessID, windowFocused, isFocusTarget, forceOffscreen)
 	return uiaFillVariant(val, out)
@@ -1181,7 +1303,7 @@ func (n *uiaBridgeNode) returnFragment(target *uiaNodeRecord, slot int, out *uin
 }
 
 func (n *uiaBridgeNode) navigate(direction int32, out *uintptr) uint32 {
-	return n.returnFragment(n.bridge.tree.navigate(n.rec, direction), uiaSlotFragment, out)
+	return n.returnFragment(n.bridge.navigateRecord(n.rec, direction), uiaSlotFragment, out)
 }
 
 func (n *uiaBridgeNode) getRuntimeID(out *uintptr) uint32 {
@@ -1342,6 +1464,9 @@ func (n *uiaBridgeNode) fragmentSetFocus() uint32 {
 	b, rec, ok := n.liveReady()
 	if !ok {
 		return hrUIAElementNotAvailable
+	}
+	if rec == b.announce.liveFallbackSlot {
+		return uiaEInvalidOperation
 	}
 	dispatch, noop, hr := uiaPlanSetFocus(&rec.pat, rec.key.id, b.effectiveFocused(), rec.key == b.tree.focusKey)
 	if hr != 0 || noop {

@@ -637,6 +637,156 @@ func needsPreFrameCold(src *RenderNode) bool {
 		src.kind == kindPinnedRow
 }
 
+type preFrameSelState uint8
+
+const (
+	preSelAbsent preFrameSelState = iota
+	preSelKnown
+	preSelUnmappable
+)
+
+type verifyPreSemBaseline struct {
+	hasBaseline   bool
+	preSemRev     uint64
+	preSemHash    uint64
+	preSelHash    uint64
+	preSelState   preFrameSelState
+	refPreSelHash uint64
+}
+
+func mapOptionalNodeID(id NodeID, idMap map[NodeID]NodeID) NodeID {
+	if !id.Valid() || idMap == nil {
+		return 0
+	}
+	return idMap[id]
+}
+
+func mapNodeIDSlice(ids []NodeID, idMap map[NodeID]NodeID) []NodeID {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]NodeID, len(ids))
+	for i, id := range ids {
+		out[i] = mapOptionalNodeID(id, idMap)
+	}
+	return out
+}
+
+func canMapSemanticSelectionToRef(src *semanticTextSelection, idMap map[NodeID]NodeID) bool {
+	if src == nil {
+		return true
+	}
+	if _, ok := idMap[src.scopeNodeID]; !ok {
+		return false
+	}
+	if _, ok := idMap[src.anchor.NodeID]; !ok {
+		return false
+	}
+	if _, ok := idMap[src.focus.NodeID]; !ok {
+		return false
+	}
+	for i := range src.segments {
+		if _, ok := idMap[src.segments[i].NodeID]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap map[NodeID]NodeID) {
+	if mainTree == nil || refTree == nil {
+		return
+	}
+	if w := mainTree.win; w != nil {
+		if w.textSel.active {
+			refTree.verifyTextSel = frameTextSelectionInput{
+				active:  true,
+				scopeID: mapOptionalNodeID(w.textSel.scopeID, idMap),
+				anchor: readOnlySelectionPoint{
+					nodeID:  mapOptionalNodeID(w.textSel.anchor.nodeID, idMap),
+					offset:  w.textSel.anchor.offset,
+					text:    w.textSel.anchor.text,
+					embedFP: w.textSel.anchor.embedFP,
+				},
+				focus: readOnlySelectionPoint{
+					nodeID:  mapOptionalNodeID(w.textSel.focus.nodeID, idMap),
+					offset:  w.textSel.focus.offset,
+					text:    w.textSel.focus.text,
+					embedFP: w.textSel.focus.embedFP,
+				},
+				strictMidIDs:  mapNodeIDSlice(w.textSel.strictMidIDs, idMap),
+				strictMidHash: w.textSel.strictMidHash,
+			}
+		}
+		pend := w.focus.pending
+		if pend.kind == focusIntentNode {
+			pend.nodeID = mapOptionalNodeID(pend.nodeID, idMap)
+		}
+		var stack []overlayFocusEntry
+		if len(w.focus.overlayStack) > 0 {
+			stack = make([]overlayFocusEntry, len(w.focus.overlayStack))
+			for i, e := range w.focus.overlayStack {
+				e.overlayID = mapOptionalNodeID(e.overlayID, idMap)
+				e.returnFocus = mapOptionalNodeID(e.returnFocus, idMap)
+				e.triggerNode = mapOptionalNodeID(e.triggerNode, idMap)
+				e.triggerRovingGroup = mapOptionalNodeID(e.triggerRovingGroup, idMap)
+				stack[i] = e
+			}
+		}
+		srcSnap := &w.focus.snap
+		var tmpSnap preFrameFocusSnapshot
+		if !srcSnap.hasSnapshot {
+			fillPreFrameFocusSnapshot(w, mainTree, &tmpSnap)
+			srcSnap = &tmpSnap
+		}
+		snap := preFrameFocusSnapshot{
+			hasSnapshot:        srcSnap.hasSnapshot,
+			tabOrder:           mapNodeIDSlice(srcSnap.tabOrder, idMap),
+			prevFocusOverlays:  mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
+			tabAnchor:          mapOptionalNodeID(srcSnap.tabAnchor, idMap),
+			tabAnchorInsertIdx: srcSnap.tabAnchorInsertIdx,
+			prevActiveModalID:  mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+		}
+		if len(srcSnap.rovingScopes) > 0 {
+			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))
+			for i, rs := range srcSnap.rovingScopes {
+				snap.rovingScopes[i] = prevRovingScope{
+					groupID:       mapOptionalNodeID(rs.groupID, idMap),
+					items:         mapNodeIDSlice(rs.items, idMap),
+					lostSlot:      mapOptionalNodeID(rs.lostSlot, idMap),
+					lostInsertIdx: rs.lostInsertIdx,
+				}
+			}
+		}
+		refTree.verifyFocusInput = focusSettlementInput{
+			startFocus:        mapOptionalNodeID(w.focus.nodeID, idMap),
+			startVisible:      w.focus.focusVisible,
+			lastInputKeyboard: w.focus.lastInputKeyboard,
+			pending:           pend,
+			overlayStack:      stack,
+			snap:              snap,
+		}
+	}
+	if mainTree.sem.tree != nil {
+		base := verifyPreSemBaseline{
+			hasBaseline: true,
+			preSemRev:   mainTree.sem.rev,
+			preSemHash:  mainTree.sem.semHash,
+			preSelHash:  mainTree.sem.lastSelHash,
+		}
+		if mainTree.sem.tree.textSelection == nil {
+			base.preSelState = preSelAbsent
+		} else if canMapSemanticSelectionToRef(mainTree.sem.tree.textSelection, idMap) {
+			base.preSelState = preSelKnown
+			base.refPreSelHash = mainTree.sem.lastSelHash
+		} else {
+			base.preSelState = preSelUnmappable
+			base.refPreSelHash = mainTree.sem.lastSelHash
+		}
+		refTree.verifyPreSem = base
+	}
+}
+
 // clonePreFrameTree builds an isolated skeleton of mainTree carrying only
 // non-derived pre-frame state (matching identity, interactive flags, prevBounds,
 // Ref bindings, and shared component/propsSlot handles behind isolated componentSlot shells).
@@ -662,6 +812,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.verifyScrollbarAutoHide = treeScrollbarAutoHide(mainTree)
 	mainRoot := mainTree.rootNode()
 	if mainRoot == nil {
+		freezeOracleSelectionAndFocusBaselines(mainTree, refTree, nil)
 		return refTree
 	}
 	idMap := make(map[NodeID]NodeID)
@@ -761,6 +912,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	}
 	refRoot := cloneNode(mainRoot, nil)
 	if refRoot == nil {
+		freezeOracleSelectionAndFocusBaselines(mainTree, refTree, idMap)
 		return refTree
 	}
 	refTree.root = refRoot.id
@@ -851,6 +1003,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	if len(mainTree.migratedPrevOps) > 0 {
 		refTree.migratedPrevOps = cloneMigratedPrevOps(mainTree.migratedPrevOps, idMap)
 	}
+	freezeOracleSelectionAndFocusBaselines(mainTree, refTree, idMap)
 	if len(mainTree.presented.prevMap) > 0 {
 		refTree.presented.prevMap = make(map[NodeID]presentedStylePrev, len(mainTree.presented.prevMap))
 		for mid := range mainTree.presented.prevMap {
@@ -1171,6 +1324,20 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	skipPaint bool,
 	scrollBatch *scrollCmdBatch,
 ) (err error) {
+	return p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, now, scrollbarNow, refTree, tape, skipPaint, scrollBatch, nil, false)
+}
+
+func (p *framePipeline) verifyFrameAgainstOracleFull(
+	rootEl Element,
+	width, height, scale float32,
+	now, scrollbarNow time.Time,
+	refTree *treeStore,
+	tape *verifyBuildTape,
+	skipPaint bool,
+	scrollBatch *scrollCmdBatch,
+	mainResolvedSel *resolvedFrameTextSelection,
+	idleVerify bool,
+) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
 	}
@@ -1279,13 +1446,13 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 			refTree.rebuildIDIndex()
 		}
 		if !skipPaint {
-			refPipe.runSemanticsExportPhase(refRoot, width, height, p.tree.sem.axEnabled)
+			refPipe.runSemanticsExportPhaseWithSelection(refRoot, width, height, p.tree.sem.axEnabled, presentSt.resolvedTextSel)
 		}
 		if rem := replayTape.unconsumedSummary(); rem != "" {
 			err = mismatchf("%s", rem)
 			return
 		}
-		err = compareTreesAndScenesWithMode(p, refPipe, vrc, skipPaint)
+		err = compareTreesAndScenesWithSelection(p, refPipe, vrc, skipPaint, mainResolvedSel, presentSt.resolvedTextSel, idleVerify)
 	})
 	return err
 }
@@ -1354,6 +1521,17 @@ func compareTreesAndScenes(mainPipe, refPipe *framePipeline, vrc *verifyReadCont
 }
 
 func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verifyReadContext, skipPaint bool) error {
+	return compareTreesAndScenesWithSelection(mainPipe, refPipe, vrc, skipPaint, nil, nil, false)
+}
+
+func compareTreesAndScenesWithSelection(
+	mainPipe, refPipe *framePipeline,
+	vrc *verifyReadContext,
+	skipPaint bool,
+	mainResolvedSel *resolvedFrameTextSelection,
+	refResolvedSel *resolvedFrameTextSelection,
+	idleVerify bool,
+) error {
 	mainTree, refTree := mainPipe.tree, refPipe.tree
 	if mainTree.ids.dirty {
 		return mismatchf("main tree idIndex is dirty after frame")
@@ -1454,6 +1632,9 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if err := compareIDIndex(mainTree, refTree, mv, rv, mainToRef); err != nil {
 		return err
 	}
+	if err := compareResolvedTextSelection(mainResolvedSel, refResolvedSel, mainToRef); err != nil {
+		return err
+	}
 	if skipPaint {
 		if !mainPipe.render.visualStale {
 			return mismatchf("skipPaint frame did not mark main visualStale")
@@ -1482,10 +1663,121 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 			}
 		}
 	}
-	if err := compareSemanticExports(mainPipe, refPipe, mainToRef); err != nil {
+	if err := compareSemanticExportsWithIdle(mainPipe, refPipe, mainToRef, idleVerify); err != nil {
 		return err
 	}
 	return compareRenderBridges(&mainPipe.render, &refPipe.render)
+}
+
+func compareResolvedTextSelection(mainSel, refSel *resolvedFrameTextSelection, mainToRef map[NodeID]NodeID) error {
+	if mainSel == nil && refSel == nil {
+		return nil
+	}
+	mActive := mainSel != nil && mainSel.active
+	rActive := refSel != nil && refSel.active
+	mCleared := mainSel != nil && mainSel.clearedFromPrior
+	rCleared := refSel != nil && refSel.clearedFromPrior
+	if mActive != rActive || mCleared != rCleared {
+		return mismatchf("resolved text selection state mismatch: main=(active=%v cleared=%v) ref=(active=%v cleared=%v)",
+			mActive, mCleared, rActive, rCleared)
+	}
+	if !mActive {
+		return nil
+	}
+	if mainToRef[mainSel.scopeID] != refSel.scopeID {
+		return mismatchf("resolved text selection scope mismatch: main=%d->%d ref=%d", mainSel.scopeID, mainToRef[mainSel.scopeID], refSel.scopeID)
+	}
+	if mainToRef[mainSel.anchor.nodeID] != refSel.anchor.nodeID ||
+		mainSel.anchor.offset != refSel.anchor.offset ||
+		mainSel.anchor.text != refSel.anchor.text ||
+		mainSel.anchor.embedFP != refSel.anchor.embedFP ||
+		mainSel.anchorPartIdx != refSel.anchorPartIdx ||
+		mainSel.anchorPrivate != refSel.anchorPrivate {
+		return mismatchf("resolved text selection anchor mismatch: main=%+v ref=%+v", mainSel.anchor, refSel.anchor)
+	}
+	if mainToRef[mainSel.focus.nodeID] != refSel.focus.nodeID ||
+		mainSel.focus.offset != refSel.focus.offset ||
+		mainSel.focus.text != refSel.focus.text ||
+		mainSel.focus.embedFP != refSel.focus.embedFP ||
+		mainSel.focusPartIdx != refSel.focusPartIdx ||
+		mainSel.focusPrivate != refSel.focusPrivate {
+		return mismatchf("resolved text selection focus mismatch: main=%+v ref=%+v", mainSel.focus, refSel.focus)
+	}
+	if mainSel.plainText != refSel.plainText ||
+		mainSel.hasPrivate != refSel.hasPrivate ||
+		mainSel.paintActive != refSel.paintActive ||
+		mainSel.evolvedBaseline != refSel.evolvedBaseline ||
+		mainSel.strictMidHash != refSel.strictMidHash ||
+		len(mainSel.strictMidIDs) != len(refSel.strictMidIDs) ||
+		len(mainSel.segments) != len(refSel.segments) {
+		return mismatchf("resolved text selection summary mismatch: main=(plain=%q priv=%v active=%v evolved=%v segs=%d) ref=(plain=%q priv=%v active=%v evolved=%v segs=%d)",
+			mainSel.plainText, mainSel.hasPrivate, mainSel.paintActive, mainSel.evolvedBaseline, len(mainSel.segments),
+			refSel.plainText, refSel.hasPrivate, refSel.paintActive, refSel.evolvedBaseline, len(refSel.segments))
+	}
+	for i, mid := range mainSel.strictMidIDs {
+		if mainToRef[mid] != refSel.strictMidIDs[i] {
+			return mismatchf("resolved text selection strictMidIDs[%d] mismatch: main=%d->%d ref=%d", i, mid, mainToRef[mid], refSel.strictMidIDs[i])
+		}
+	}
+	for i := range mainSel.segments {
+		ms, rs := mainSel.segments[i], refSel.segments[i]
+		if mainToRef[ms.nodeID] != rs.nodeID ||
+			ms.participantIndex != rs.participantIndex ||
+			ms.start != rs.start ||
+			ms.end != rs.end ||
+			ms.full != rs.full ||
+			ms.private != rs.private ||
+			ms.text != rs.text {
+			return mismatchf("resolved text selection segment[%d] mismatch: main=%+v ref=%+v", i, ms, rs)
+		}
+	}
+	return nil
+}
+
+func compareTextSelectionSnapshotPair(label string, mSnap TextSelectionSnapshot, mOK bool, rSnap TextSelectionSnapshot, rOK bool, mainToRef map[NodeID]NodeID) error {
+	if mOK != rOK {
+		return mismatchf("%s presence mismatch: main=%v ref=%v", label, mOK, rOK)
+	}
+	if !mOK {
+		return nil
+	}
+	if mainToRef[mSnap.ScopeNodeID] != rSnap.ScopeNodeID ||
+		mSnap.ScopeSemanticID != rSnap.ScopeSemanticID ||
+		mSnap.PlainText != rSnap.PlainText ||
+		mSnap.HasPrivate != rSnap.HasPrivate ||
+		mSnap.Redacted != rSnap.Redacted ||
+		len(mSnap.Segments) != len(rSnap.Segments) {
+		return mismatchf("%s header mismatch: main=%+v ref=%+v", label, mSnap, rSnap)
+	}
+	if mainToRef[mSnap.Anchor.NodeID] != rSnap.Anchor.NodeID ||
+		mSnap.Anchor.SemanticID != rSnap.Anchor.SemanticID ||
+		mSnap.Anchor.ParticipantIndex != rSnap.Anchor.ParticipantIndex ||
+		mSnap.Anchor.Offset != rSnap.Anchor.Offset ||
+		mSnap.Anchor.Redacted != rSnap.Anchor.Redacted {
+		return mismatchf("%s anchor mismatch: main=%+v ref=%+v", label, mSnap.Anchor, rSnap.Anchor)
+	}
+	if mainToRef[mSnap.Focus.NodeID] != rSnap.Focus.NodeID ||
+		mSnap.Focus.SemanticID != rSnap.Focus.SemanticID ||
+		mSnap.Focus.ParticipantIndex != rSnap.Focus.ParticipantIndex ||
+		mSnap.Focus.Offset != rSnap.Focus.Offset ||
+		mSnap.Focus.Redacted != rSnap.Focus.Redacted {
+		return mismatchf("%s focus mismatch: main=%+v ref=%+v", label, mSnap.Focus, rSnap.Focus)
+	}
+	for i := range mSnap.Segments {
+		ms, rs := mSnap.Segments[i], rSnap.Segments[i]
+		if mainToRef[ms.NodeID] != rs.NodeID ||
+			ms.SemanticID != rs.SemanticID ||
+			ms.ParticipantIndex != rs.ParticipantIndex ||
+			ms.Start != rs.Start ||
+			ms.End != rs.End ||
+			ms.Text != rs.Text ||
+			ms.Full != rs.Full ||
+			ms.Private != rs.Private ||
+			ms.Redacted != rs.Redacted {
+			return mismatchf("%s segment[%d] mismatch: main=%+v ref=%+v", label, i, ms, rs)
+		}
+	}
+	return nil
 }
 
 func nonCanvasDelayRec(r delayWakeRec) delayWakeRec {
@@ -3756,6 +4048,10 @@ func compareIDIndex(mainTree, refTree *treeStore, mv, rv oracleTreeView, mainToR
 }
 
 func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[NodeID]NodeID) error {
+	return compareSemanticExportsWithIdle(mainPipe, refPipe, mainToRef, false)
+}
+
+func compareSemanticExportsWithIdle(mainPipe, refPipe *framePipeline, mainToRef map[NodeID]NodeID, idleVerify bool) error {
 	ms, rs := &mainPipe.tree.sem, &refPipe.tree.sem
 	if ms.dirty || rs.dirty {
 		return mismatchf("sem.dirty after export: main=%v ref=%v", ms.dirty, rs.dirty)
@@ -3782,9 +4078,25 @@ func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[Node
 		if err := verifyRelationAndAnonInvariants(mainPipe.tree, ms.tree, ms.axRoot, ms.axEnabled); err != nil {
 			return err
 		}
+		mSel, mSelOK := ms.tree.TextSelection()
+		rSel, rSelOK := rs.tree.TextSelection()
+		if err := compareTextSelectionSnapshotPair("sem.tree.TextSelection", mSel, mSelOK, rSel, rSelOK, mainToRef); err != nil {
+			return err
+		}
+		mRedSel, mRedSelOK := ms.tree.Redacted().TextSelection()
+		rRedSel, rRedSelOK := rs.tree.Redacted().TextSelection()
+		if err := compareTextSelectionSnapshotPair("sem.tree.Redacted().TextSelection", mRedSel, mRedSelOK, rRedSel, rRedSelOK, mainToRef); err != nil {
+			return err
+		}
 	}
 	if ms.semHash != rs.semHash {
 		return mismatchf("sem.semHash mismatch: main=0x%x ref=0x%x", ms.semHash, rs.semHash)
+	}
+	if ms.lastSelHash != rs.lastSelHash {
+		return mismatchf("sem.lastSelHash mismatch: main=0x%x ref=0x%x", ms.lastSelHash, rs.lastSelHash)
+	}
+	if err := compareSemRevBaseline(ms, rs, refPipe.tree.verifyPreSem, idleVerify); err != nil {
+		return err
 	}
 	if !ms.axEnabled {
 		return nil
@@ -3794,6 +4106,47 @@ func compareSemanticExports(mainPipe, refPipe *framePipeline, mainToRef map[Node
 	}
 	if ms.axHash != rs.axHash {
 		return mismatchf("sem.axHash mismatch: main=0x%x ref=0x%x", ms.axHash, rs.axHash)
+	}
+	return nil
+}
+
+func compareSemRevBaseline(ms, rs *semExportState, pre verifyPreSemBaseline, idleVerify bool) error {
+	if !pre.hasBaseline {
+		return nil
+	}
+	if ms.rev < pre.preSemRev {
+		return mismatchf("semRev regressed: mainRev=%d preRev=%d", ms.rev, pre.preSemRev)
+	}
+	treeChanged := rs.semHash != pre.preSemHash
+	mainSelChanged := ms.lastSelHash != pre.preSelHash
+	refSelChanged := rs.lastSelHash != pre.refPreSelHash
+	if idleVerify {
+		if refSelChanged || rs.semHash != pre.preSemHash || ms.rev != pre.preSemRev {
+			return mismatchf("idle semRev baseline mismatch: mainRev=%d preRev=%d treeChanged=%v refSelChanged=%v",
+				ms.rev, pre.preSemRev, treeChanged, refSelChanged)
+		}
+		return nil
+	}
+	if pre.preSelState == preSelUnmappable {
+		if pre.preSelHash == 0 {
+			return mismatchf("unmappable pre-frame selection has zero preSelHash")
+		}
+		if (treeChanged || mainSelChanged) && ms.rev <= pre.preSemRev {
+			return mismatchf("unmappable pre-frame selection did not advance semRev: mainRev=%d preRev=%d (treeChanged=%v mainSelChanged=%v)",
+				ms.rev, pre.preSemRev, treeChanged, mainSelChanged)
+		}
+		return nil
+	}
+	if mainSelChanged != refSelChanged {
+		return mismatchf("selection change mismatch: mainSelChanged=%v refSelChanged=%v", mainSelChanged, refSelChanged)
+	}
+	wantAdvance := treeChanged || refSelChanged
+	if wantAdvance && ms.rev <= pre.preSemRev {
+		return mismatchf("semRev did not advance: mainRev=%d preRev=%d (treeChanged=%v refSelChanged=%v)",
+			ms.rev, pre.preSemRev, treeChanged, refSelChanged)
+	}
+	if !wantAdvance && ms.rev != pre.preSemRev {
+		return mismatchf("semRev unexpectedly advanced: mainRev=%d preRev=%d", ms.rev, pre.preSemRev)
 	}
 	return nil
 }

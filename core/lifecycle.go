@@ -469,7 +469,7 @@ func (p *framePipeline) runIdleOracleCheck() {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -562,6 +562,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
+	semPubBefore := p.tree.sem.publishSeq
 	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
@@ -608,7 +609,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	app.notifyResolveWaiters(p.win)
+	if p.tree.sem.publishSeq != semPubBefore || needFrame || hasDrainablePostEvents {
+		app.notifyResolveWaiters(p.win)
+	}
 	completed = true
 	return hitMask, limitNow
 }
@@ -698,7 +701,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		activeRefs = p.publishScratch.stagedRefs
 	}
 	if !skipPaint {
-		p.stageSemanticsExportPhase(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch)
+		p.stageSemanticsExportPhaseWithSelection(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
@@ -710,7 +713,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleWithScroll(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.resolvedTextSel, false)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -729,6 +732,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitEditableFrames()
 	}
 	if !p.verifyOnly && p.win != nil {
+		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
 		p.win.input.retireOnCommit(root)
 		p.win.settleFocusOnCommit(root, presentSt.hadExplicitScroll, presentSt.suppressedFocusSeq)
 		if root == nil && len(p.win.mountedActions) > 0 {
@@ -774,6 +778,13 @@ func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
 	st.pendingMount = st.pendingMount[:0]
 }
 
+func (p *framePipeline) drainArenaPendingFree() {
+	if p == nil || p.tree == nil {
+		return
+	}
+	p.tree.arena.drainPendingFree(nil)
+}
+
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
@@ -787,7 +798,7 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	if root != nil && layoutsChanged {
 		commitPrevBounds(root)
 	}
-	p.tree.arena.drainPendingFree(nil)
+	p.drainArenaPendingFree()
 	p.producingFrame = false
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0

@@ -976,21 +976,17 @@ func validatePasteMsg(msg webPasteMsg) (platform.PasteData, bool) {
 func (s *webClipboardState) acceptPasteTarget(
 	msg webPasteMsg,
 	mode webTextMode,
+	session uint64,
 	sessionGen uint64,
 	composing bool,
-	fieldID string,
 	syncPolicyGen uint64,
-	fieldFocused func(string) bool,
 	stillValid func() bool,
 ) bool {
 	if msg.policyGen != syncPolicyGen {
 		return false
 	}
 	if msg.sessionGen > 0 {
-		if mode != textModeIME || sessionGen != msg.sessionGen || composing {
-			return false
-		}
-		if fieldFocused != nil && !fieldFocused(fieldID) {
+		if mode != textModeIME || session == 0 || sessionGen != msg.sessionGen || composing {
 			return false
 		}
 		return stillValid == nil || stillValid()
@@ -1001,9 +997,6 @@ func (s *webClipboardState) acceptPasteTarget(
 	// Preserve 2A-1 zero-packet Secure invariant: accept only 0ms synchronous
 	// non-image pastes while the Secure field remains focused.
 	if mode != textModeSecure || msg.async || len(msg.imageBytes) > 0 {
-		return false
-	}
-	if fieldFocused != nil && !fieldFocused(fieldID) {
 		return false
 	}
 	return stillValid == nil || stillValid()

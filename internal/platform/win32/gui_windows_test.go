@@ -146,9 +146,19 @@ func (r *recorder) Text(s string) {
 	r.texts = append(r.texts, s)
 	r.log = append(r.log, fmt.Sprintf("text %q", s))
 }
-func (r *recorder) Preedit(s string, caret int) {
-	note("Preedit %q %d", s, caret)
-	r.log = append(r.log, fmt.Sprintf("preedit %q %d", s, caret))
+func (r *recorder) Preedit(e platform.PreeditEvent) {
+	note("Preedit %q %d", e.Text, e.SelEnd)
+	r.log = append(r.log, fmt.Sprintf("preedit %q %d", e.Text, e.SelEnd))
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	note("IMECommit %q next=%t", e.Text, e.HasNextPreedit)
+	if e.Text != "" {
+		r.texts = append(r.texts, e.Text)
+	}
+	r.log = append(r.log, fmt.Sprintf("imecommit %q", e.Text))
+	if e.HasNextPreedit {
+		r.log = append(r.log, fmt.Sprintf("preedit %q %d", e.NextPreedit.Text, e.NextPreedit.SelEnd))
+	}
 }
 func (r *recorder) FocusChanged(f bool) {
 	note("FocusChanged %v", f)
@@ -174,7 +184,25 @@ func (r *recorder) TextRect(start, end int) (x, y, w, h float32, ok bool) {
 	return x, y, 0, h, ok
 }
 func (r *recorder) TextIndexAt(float32, float32) int { return -1 }
-func (r *recorder) HostEvent(string, any)            {}
+func (r *recorder) TextStateFor(session uint64) (platform.TextState, bool) {
+	if session == 0 {
+		return platform.TextState{}, false
+	}
+	return r.TextState()
+}
+func (r *recorder) TextRectFor(session uint64, start, end int) (x, y, w, h float32, ok bool) {
+	if session == 0 {
+		return 0, 0, 0, 0, false
+	}
+	return r.TextRect(start, end)
+}
+func (r *recorder) TextIndexAtFor(session uint64, x, y float32) int {
+	if session == 0 {
+		return -1
+	}
+	return r.TextIndexAt(x, y)
+}
+func (r *recorder) HostEvent(string, any) {}
 func (r *recorder) Closed() {
 	r.closed++
 	if r.onClosed != nil {

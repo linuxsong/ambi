@@ -78,12 +78,13 @@ func TestReconversionPreservesCommittedText(t *testing.T) {
 			const original = "a😀b"
 			doc := &fakeDoc{text: original, caret: len(original)}
 			rec := &recorder{doc: doc}
-			w := &window{ready: true, h: rec, ime: imeState{drawn: true}}
+			w := &window{ready: true, h: rec, ime: imeState{drawn: true, session: 1}}
 			// A replacement starting inside the surrogate pair selects the
-			// whole rune. Updates must not move the replacement target.
+			// whole rune atomically in PreeditEvent. Updates inside the active
+			// composition must keep HasReplaceRange false.
 			w.imeSetMarkedText("ka", nsRange{Location: 2}, nsRange{Location: 2, Length: 1})
 			w.imeSetMarkedText("か", nsRange{Location: 1}, nsRange{Length: 1})
-			wantLog(t, rec, "reconversion", "select:1-5", "preedit:ka@2", "preedit:か@3")
+			wantLog(t, rec, "reconversion", "preedit:1-5:ka@2", "preedit:か@3")
 			if st := doc.state(); doc.text != original || st.Text != "aかb" || st.MarkStart != 1 || st.MarkEnd != 4 {
 				t.Fatalf("committed = %q, composing = %+v", doc.text, st)
 			}
@@ -159,8 +160,20 @@ func loadTextInputTest() {
 	})
 }
 
+func drawnInputSession(id string) uint64 {
+	var h uint64 = 14695981039346656037
+	for i := 0; i < len(id); i++ {
+		h ^= uint64(id[i])
+		h *= 1099511628211
+	}
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
 func drawnInput(id string) *platform.TextInput {
-	return &platform.TextInput{ID: id, X: 20, Y: 40, W: 300, H: 20}
+	return &platform.TextInput{Session: drawnInputSession(id), ID: id, X: 20, Y: 40, W: 300, H: 20}
 }
 
 // openDrawn opens a hidden window whose focused field is a Drawn one holding
@@ -355,12 +368,12 @@ func TestGUITextInputClientEditing(t *testing.T) {
 	}
 
 	onMain(t, func() { insertText(w, nsString("你好"), noRange); q = query() })
-	wantLog(t, rec, "insertText over the composition", "preedit:@0", "text:你好")
+	wantLog(t, rec, "insertText over the composition", "imecommit:你好")
 	check("committed", q, ranges{nsRange{Location: 6}, noRange, false})
 
 	onMain(t, func() { setMarked(w, nsString("x"), nsRange{Location: 1}, noRange) })
 	onMain(t, func() { send(w.view, "unmarkText"); q = query() })
-	wantLog(t, rec, "unmarkText", "preedit:x@1", "preedit:@0", "text:x")
+	wantLog(t, rec, "unmarkText", "preedit:x@1", "imecommit:x")
 	check("unmarked", q, ranges{nsRange{Location: 7}, noRange, false})
 
 	onMain(t, func() { setMarked(w, nsString(""), nsRange{}, noRange) })
@@ -378,16 +391,16 @@ func TestGUITextInputClientEditing(t *testing.T) {
 	// (the Korean input method retypes the syllable before the caret),
 	// widened to whole code points.
 	onMain(t, func() { insertText(w, nsString("하"), nsRange{Location: 3, Length: 1}) })
-	wantLog(t, rec, "insertText with replacementRange", "replace:5-6:하")
+	wantLog(t, rec, "insertText with replacementRange", "imecommit:5-6:하")
 	onMain(t, func() { insertText(w, nsString("Z"), nsRange{Location: 2, Length: 1}) })
-	wantLog(t, rec, "replacementRange inside a surrogate pair", "replace:1-5:Z")
+	wantLog(t, rec, "replacementRange inside a surrogate pair", "imecommit:1-5:Z")
 	onMain(t, func() { setMarked(w, nsString("ka"), nsRange{Location: 2}, nsRange{Length: 1}) })
-	wantLog(t, rec, "setMarkedText over committed text", "select:0-1", "preedit:ka@2")
+	wantLog(t, rec, "setMarkedText over committed text", "preedit:0-1:ka@2")
 	// With a composition, insertText replaces it whatever the range says.
 	onMain(t, func() { insertText(w, nsString("か"), nsRange{Location: 9, Length: 9}) })
-	wantLog(t, rec, "insertText with a composition", "preedit:@0", "text:か")
+	wantLog(t, rec, "insertText with a composition", "imecommit:か")
 	onMain(t, func() { insertText(w, attributed("!"), noRange) })
-	wantLog(t, rec, "insertText NSAttributedString", "text:!")
+	wantLog(t, rec, "insertText NSAttributedString", "imecommit:!")
 	rec.get(func() {
 		if rec.doc.text != "か!Z하你好x" || len(rec.keys) != 0 {
 			t.Errorf("document %q, keys %+v", rec.doc.text, rec.keys)
@@ -630,7 +643,7 @@ func TestGUIDrawnCompositionKeys(t *testing.T) {
 			send(w.view, "keyDown:", event)
 		}
 	})
-	wantLog(t, rec, "confirm then cancel", "preedit:ni@2", "preedit:@0", "text:你", "preedit:ni@2", "preedit:@0")
+	wantLog(t, rec, "confirm then cancel", "preedit:ni@2", "imecommit:你", "preedit:ni@2", "preedit:@0")
 	rec.get(func() {
 		if len(rec.keys) != 0 {
 			t.Errorf("input method keys reached the window: %+v", rec.keys)
@@ -678,12 +691,12 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 	rec.takeLog()
 	compose("ka")
 	onMain(t, func() { notify("NSWindowDidResignKeyNotification") })
-	wantLog(t, rec, "window resigned key", "preedit:@0", "text:ka", "focus:false")
+	wantLog(t, rec, "window resigned key", "imecommit:ka", "focus:false")
 
 	reset(drawnInput("query"))
 	compose("zh")
 	onMain(t, func() { send(w.nsWindow, "makeFirstResponder:", objc.ID(0)) })
-	wantLog(t, rec, "view resigned first responder", "preedit:@0", "text:zh")
+	wantLog(t, rec, "view resigned first responder", "imecommit:zh")
 
 	reset(drawnInput("query"))
 	compose("wo")
@@ -691,5 +704,41 @@ func TestGUIDrawnCompositionEnds(t *testing.T) {
 		postToWindow(w, mouseEvent(w, evLeftDown, 100, 50, 0, 1))
 		postToWindow(w, mouseEvent(w, evLeftUp, 100, 50, 0, 1))
 	})
-	wantLog(t, rec, "click", "preedit:@0", "text:wo", "pointer-down")
+	wantLog(t, rec, "click", "imecommit:wo", "pointer-down")
+}
+
+// TestGUIDrawnCommitCompositionControllerAndSessionSwitch verifies the real NSView
+// CommitComposition(session) (withPool + discardMarkedText) path and silent
+// session-switch discard (D4676).
+func TestGUIDrawnCommitCompositionControllerAndSessionSwitch(t *testing.T) {
+	requireGUI(t)
+	w, rec := openDrawn(t, "ambi commit controller and session switch", "abc")
+	onMain(t, func() {
+		w.SetTextInput(&platform.TextInput{Session: 1, ID: "query", X: 20, Y: 40, W: 300, H: 20})
+	})
+	rec.takeLog()
+
+	// 1. Exported CommitComposition(session) flushes active marked text atomically via IMECommit.
+	var ctrl platform.CompositionController = w
+	var hasMarkedAfter bool
+	onMain(t, func() {
+		setMarked(w, nsString("你好"), nsRange{Location: 2}, noRange)
+		ctrl.CommitComposition(99) // mismatched session is no-op
+		ctrl.CommitComposition(1)
+		hasMarkedAfter = sendBool(w.view, "hasMarkedText")
+	})
+	wantLog(t, rec, "CommitComposition real view", "preedit:你好@6", "imecommit:你好")
+	if hasMarkedAfter {
+		t.Error("hasMarkedText remained true after CommitComposition")
+	}
+
+	// 2. Switching to a new Session silently discards marked text without Preedit echo.
+	onMain(t, func() {
+		setMarked(w, nsString("拼"), nsRange{Location: 1}, noRange)
+	})
+	rec.takeLog()
+	onMain(t, func() {
+		w.SetTextInput(&platform.TextInput{Session: 2, ID: "query", X: 20, Y: 40, W: 300, H: 20})
+	})
+	wantLog(t, rec, "session switch silent discard")
 }

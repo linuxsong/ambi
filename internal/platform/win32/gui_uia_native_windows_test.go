@@ -813,14 +813,16 @@ func TestWin32UIANativeStage1LifecycleAndEdgeCases(t *testing.T) {
 			b.state, b.exposedPlaceholder, b.Pending(), b.tree.root.comBase == rootBase)
 	}
 
-	// 3. Announce returns AnnounceNoListener when hidden and AnnounceUnsupported when visible in stage 1.
+	// 3. Announce returns AnnounceNoListener when hidden and AnnounceDelivered when visible.
 	if res := w.Announce("msg", false); res != platform.AnnounceNoListener {
 		t.Fatalf("hidden Announce = %v, want AnnounceNoListener", res)
 	}
 	w.hidden = false
-	if res := w.Announce("msg", false); res != platform.AnnounceUnsupported {
-		t.Fatalf("Announce = %v, want AnnounceUnsupported", res)
+	if res := w.Announce("msg", false); res != platform.AnnounceDelivered {
+		t.Fatalf("Announce = %v, want AnnounceDelivered", res)
 	}
+	p.axFlushPosted = false
+	p.flushAccessibility()
 	w.hidden = true
 
 	// 4. Active SetRoot(nil) clears subtree, resets root props/bounds, keeps

@@ -747,13 +747,17 @@ func (r *inputRouter) retireForFlushAbort() {
 	flags := flagTargets[:0]
 	for i := range r.pointers {
 		s := &r.pointers[i]
-		flags = appendUniqueID(flags, s.capture.targetID)
+		if s.capture.isExplicit() {
+			flags = appendUniqueID(flags, s.capture.targetID)
+		}
 		if s.drag.state == dragActive {
 			flags = appendUniqueID(flags, s.drag.targetID)
 		}
 		for b := range s.presses {
 			flags = appendUniqueID(flags, s.presses[b].targetID)
 		}
+		r.clearSessionCapture(s, captureClearFlushAbort)
+		clearSessionPendingReadOnlyLinkForButton(s, PointerButtonNone)
 	}
 
 	r.hoverChain = r.hoverChain[:0]

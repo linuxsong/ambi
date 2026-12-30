@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -110,6 +111,10 @@ func TestSetFFIPanicHandlerAndDefaultFallback(t *testing.T) {
 }
 
 func TestReportDWriteFFIPanicReentrantErrorSubprocessExit2(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("os/exec subprocess tests are not supported on js/wasm")
+	}
+
 	const envKey = "AMBI_TEST_TEXT_DWRITE_REENTRANT_FFI"
 	if os.Getenv(envKey) == "1" {
 		// Production default dwriteFFIHangOnLoser == true, nil handler.

@@ -60,6 +60,10 @@ func TestLinuxWPEFFIPanicDirectExit(t *testing.T) {
 		t.Fatalf("guardedWPE = %d, want 42", got)
 	}
 
+	if runtime.GOOS == "js" {
+		t.Skip("os/exec subprocess tests are not supported on js/wasm")
+	}
+
 	for _, tc := range []struct {
 		scenario string
 		wantVal  string

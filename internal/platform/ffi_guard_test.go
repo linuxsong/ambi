@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -205,6 +206,10 @@ func TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2(t *testing.T) {
 			FatalFFIPanic(reentrantFatalErrorVal{})
 		}
 		return
+	}
+
+	if runtime.GOOS == "js" {
+		t.Skip("os/exec subprocess tests are not supported on js/wasm")
 	}
 
 	for _, tc := range []struct {

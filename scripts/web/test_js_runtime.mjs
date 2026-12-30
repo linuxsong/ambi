@@ -5998,6 +5998,8 @@ async function testHostWebView3C1(hostMod, workerMod) {
     "http://.example/",
     "http://example./",
     "http://a_b.example/",
+    "https://example.com/\uD800",
+    "https://example.com/a\uDC00b",
     "not a url",
   ];
   for (const raw of badURLVectors) {
@@ -6140,10 +6142,14 @@ async function testHostWebView3C1(hostMod, workerMod) {
   assert.equal(f1.style.pointerEvents, "auto");
   assert.equal(f1.inert, false);
   assert.equal(f1.focused, true);
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+  assert.equal(hostEvents().length, 1);
+  assert.equal(hostEvents()[0].kind, 5);
 
   // Load before navigate is ignored.
+  const evBeforePreLoad = hostEvents().length;
   f1.emit("load");
-  assert.equal(hostEvents().length, 0);
+  assert.equal(hostEvents().length, evBeforePreLoad);
 
   // Invalid navigate URL and mismatched targetOrigin are atomically rejected.
   emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "navigate", url: "javascript:alert(1)", targetOrigin: "http://127.0.0.1:4123" });
@@ -6157,13 +6163,14 @@ async function testHostWebView3C1(hostMod, workerMod) {
   // Initial about:blank load is filtered; real child load emits and binds child focus capture.
   f1.contentWindow.location.href = "about:blank";
   f1.emit("load");
-  assert.equal(hostEvents().length, 0);
+  assert.equal(hostEvents().length, evBeforePreLoad);
   f1.contentWindow.location.href = "http://127.0.0.1:4123/child.html";
   f1.emit("load");
   assert.equal(hostEvents().at(-1).kind, 1);
   assert.equal(hostEvents().at(-1).url, "http://127.0.0.1:4123/child.html");
 
-  // Re-navigation swaps contentDocument and aborts the previous child focus listener.
+  // Re-navigation swaps contentDocument and aborts the previous child focus listener;
+  // crossing to an opaque/cross-origin frame also aborts the old listener.
   const oldChildTarget = f1._childDocTarget;
   assert.equal(oldChildTarget.listenerCount("focus"), 1);
   const newChildTarget = makeFakeTarget();
@@ -6174,8 +6181,28 @@ async function testHostWebView3C1(hostMod, workerMod) {
   f1.emit("load");
   assert.equal(oldChildTarget.listenerCount("focus"), 0);
   assert.equal(newChildTarget.listenerCount("focus"), 1);
+  Object.defineProperty(f1, "contentDocument", {
+    configurable: true,
+    get() { throw new Error("cross-origin"); },
+  });
+  f1.emit("load");
+  assert.equal(newChildTarget.listenerCount("focus"), 0);
+  Object.defineProperty(f1, "contentDocument", {
+    configurable: true,
+    writable: true,
+    value: {
+      addEventListener: newChildTarget.addEventListener.bind(newChildTarget),
+      emit: newChildTarget.emit.bind(newChildTarget),
+    },
+  });
+  f1.emit("load");
+  assert.equal(newChildTarget.listenerCount("focus"), 1);
 
   // Same-origin child document capture focus notifies host (Gecko/Firefox path).
+  doc.activeElement = canvas;
+  docTarget.emit("focusin", { target: canvas });
+  assert.equal(ctrl.getState().hostFocusedID, "");
+  assert.equal(hostEvents().at(-1).kind, 6);
   doc.activeElement = f1;
   f1.contentDocument.emit("focus");
   assert.equal(ctrl.getState().hostFocusedID, "wv1");
@@ -6196,6 +6223,7 @@ async function testHostWebView3C1(hostMod, workerMod) {
   // PostMessage outbound & inbound strict origin/source validation.
   emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 99, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "stale-gen" });
   emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://evil.example", data: "wrong-origin" });
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "A\uD800B" });
   emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "ping" });
   emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "unknown" });
   assert.deepEqual(f1._sent, [{ data: "ping", targetOrigin: "http://127.0.0.1:4123" }]);
@@ -6205,6 +6233,7 @@ async function testHostWebView3C1(hostMod, workerMod) {
   winTarget.emit("message", { source: f1.contentWindow, origin: "null", data: "null-orig" });
   winTarget.emit("message", { source: f1.contentWindow, origin: "http://evil.example", data: "bad-orig" });
   winTarget.emit("message", { source: f1.contentWindow, origin: "http://127.0.0.1:4123", data: { nonString: true } });
+  winTarget.emit("message", { source: f1.contentWindow, origin: "http://127.0.0.1:4123", data: "A\uD800B" });
   winTarget.emit("message", { source: f1.contentWindow, origin: "http://127.0.0.1:4123", data: "pong" });
   assert.equal(hostEvents().length, evBefore + 1);
   assert.equal(hostEvents().at(-1).kind, 4);
@@ -6315,7 +6344,8 @@ async function testHostWebView3C1(hostMod, workerMod) {
   const f2 = iframes[1];
   assert.equal(f2.style.clipPath, "none");
 
-  // Delayed visibility: focus:true declared while hidden takes focus once becoming visible.
+  // Delayed visibility: focus:true declared while hidden takes focus once becoming visible
+  // and immediately updates hostFocusedID without waiting for focusin.
   emitFromWorker({
     type: "syncHosts",
     syncSeq: 5,
@@ -6330,42 +6360,129 @@ async function testHostWebView3C1(hostMod, workerMod) {
     removes: [],
   });
   assert.equal(doc.activeElement, f2);
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+
+  // Same-frame two-host focus transfer (both orders) must NOT bounce through canvas.
+  const callsBeforeSwap = winFocusReconcileCalls;
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 7,
+    upserts: [
+      { id: "wv1", gen: 2, x: 0, y: 0, w: 100, h: 80, clipX: 0, clipY: 0, clipW: 100, clipH: 80, order: 1, mode: 1, visible: true, focus: false },
+      { id: "wvB", gen: 3, x: 120, y: 0, w: 100, h: 80, clipX: 120, clipY: 0, clipW: 100, clipH: 80, order: 2, mode: 1, visible: true, focus: true },
+    ],
+    removes: [],
+  });
+  const fB = iframes.at(-1);
+  assert.equal(doc.activeElement, fB);
+  assert.equal(ctrl.getState().hostFocusedID, "wvB");
+  assert.equal(winFocusReconcileCalls, callsBeforeSwap);
+  // Reverse order: new focus target listed before released host.
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 8,
+    upserts: [
+      { id: "wv1", gen: 2, x: 0, y: 0, w: 100, h: 80, clipX: 0, clipY: 0, clipW: 100, clipH: 80, order: 1, mode: 1, visible: true, focus: true },
+      { id: "wvB", gen: 3, x: 120, y: 0, w: 100, h: 80, clipX: 120, clipY: 0, clipW: 100, clipH: 80, order: 2, mode: 1, visible: true, focus: false },
+    ],
+    removes: [],
+  });
+  assert.equal(doc.activeElement, f2);
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+  assert.equal(winFocusReconcileCalls, callsBeforeSwap);
+
+  // Narrowed ignoreHostEl: releasing wv1 while wvB holds DOM focus must NOT steal wvB's focus.
+  doc.activeElement = fB;
+  docTarget.emit("focusin", { target: fB });
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 9,
+    upserts: [
+      { id: "wv1", gen: 2, x: 0, y: 0, w: 100, h: 80, clipX: 0, clipY: 0, clipW: 100, clipH: 80, order: 1, mode: 3, visible: false, focus: false },
+    ],
+    removes: [],
+  });
+  assert.equal(doc.activeElement, fB);
+  assert.equal(ctrl.getState().hostFocusedID, "wvB");
 
   // Full-capacity (64) same-frame remove-before-add succeeds.
   const fullUpserts = [];
   for (let i = 0; i < 64; i += 1) {
     fullUpserts.push({ id: `cap-${i}`, gen: 10 + i, x: 0, y: 0, w: 10, h: 10, clipX: 0, clipY: 0, clipW: 10, clipH: 10, order: 0, mode: 1, visible: true, focus: false });
   }
-  emitFromWorker({ type: "syncHosts", syncSeq: 7, upserts: fullUpserts, removes: ["wv1"] });
+  emitFromWorker({ type: "syncHosts", syncSeq: 10, upserts: fullUpserts, removes: ["wv1", "wvB"] });
   assert.equal(ctrl.getState().hostWebViewCount, 64);
   emitFromWorker({
     type: "syncHosts",
-    syncSeq: 8,
+    syncSeq: 11,
     upserts: [{ id: "cap-64", gen: 99, x: 0, y: 0, w: 10, h: 10, clipX: 0, clipY: 0, clipW: 10, clipH: 10, order: 0, mode: 1, visible: true, focus: false }],
     removes: ["cap-0"],
   });
   assert.equal(ctrl.getState().hostWebViewCount, 64);
-  emitFromWorker({ type: "syncHosts", syncSeq: 9, clearAll: true });
+  emitFromWorker({ type: "syncHosts", syncSeq: 12, clearAll: true });
   assert.equal(ctrl.getState().hostWebViewCount, 0);
 
-  // Re-create host and verify hide/suspend/resume/close & dispose cancel pending focusSettle timer.
+  // R2 P1-1 / P2: no spurious encodeFocus(true) on hide, pagehide(persisted), or background OS window,
+  // and no transient visibility flash of a modal-blocked iframe during suspendClear.
   emitFromWorker({
     type: "syncHosts",
-    syncSeq: 10,
-    upserts: [{ id: "wv2", gen: 200, x: 0, y: 0, w: 50, h: 50, clipX: 0, clipY: 0, clipW: 50, clipH: 50, order: 0, mode: 1, visible: true, focus: false }],
+    syncSeq: 13,
+    upserts: [{ id: "wv2", gen: 200, x: 0, y: 0, w: 50, h: 50, clipX: 0, clipY: 0, clipW: 50, clipH: 50, order: 0, mode: 1, visible: true, focus: true }],
     removes: [],
   });
   const fLast = iframes.at(-1);
-  emitFromWorker({ type: "setVisible", visible: false });
+  // Install modal outside wv2 so wv2 is modal-blocked.
+  emitFromWorker({
+    type: "axApplyPatch",
+    patchSeq: 5,
+    fullReset: true,
+    focusNodeID: 0,
+    modalNodeID: 1,
+    textBridgeNodeID: 0,
+    textBridgeLinkSeq: 0,
+    upserts: [{ id: 1, parentID: 0, tag: "div", role: "dialog", text: "", winX: 400, winY: 300, w: 150, h: 100, focusable: true, disabled: false, isModal: true, attrs: {}, childIDs: [] }],
+    removes: [],
+  });
   assert.equal(fLast.style.visibility, "hidden");
-  emitFromWorker({ type: "setVisible", visible: true });
-  assert.equal(fLast.style.visibility, "visible");
+  const focusTrueCount = () => postedToWorker.filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 5 && new Uint8Array(m)[1] === 1).length;
+  const fTrueBeforeSuspend = focusTrueCount();
+  let visFlashedTrue = false;
+  let lastVisVal = fLast.style.visibility;
+  Object.defineProperty(fLast.style, "visibility", {
+    configurable: true,
+    get() { return lastVisVal; },
+    set(v) {
+      if (v === "visible") visFlashedTrue = true;
+      lastVisVal = v;
+    },
+  });
   winTarget.emit("pagehide", { persisted: true });
-  assert.equal(fLast.style.visibility, "hidden");
+  assert.equal(visFlashedTrue, false, "modal-blocked iframe must never flash visible on pagehide(persisted)");
+  assert.equal(focusTrueCount(), fTrueBeforeSuspend);
+  delete fLast.style.visibility;
+  fLast.style.visibility = lastVisVal;
   winTarget.emit("pageshow", { persisted: true });
   assert.equal(fLast.style.visibility, "visible");
 
+  // Re-focus wv2 while OS window is unfocused -> hide/close must NOT emit encodeFocus(true).
+  doc.activeElement = fLast;
+  docTarget.emit("focusin", { target: fLast });
+  docHasFocus = false;
+  const fTrueBeforeHide = focusTrueCount();
+  emitFromWorker({ type: "setVisible", visible: false });
+  assert.equal(fLast.style.visibility, "hidden");
+  assert.equal(focusTrueCount(), fTrueBeforeHide);
+  emitFromWorker({ type: "setVisible", visible: true });
+  docHasFocus = true;
+  assert.equal(fLast.style.visibility, "visible");
+  // Close while background OS window must NOT emit encodeFocus(true).
+  doc.activeElement = fLast;
+  docTarget.emit("focusin", { target: fLast });
+  docHasFocus = false;
+  const fTrueBeforeClose = focusTrueCount();
   emitFromWorker({ type: "hostCommand", hostID: "wv2", gen: 200, cmd: "close" });
+  assert.equal(focusTrueCount(), fTrueBeforeClose);
+  docHasFocus = true;
   assert.equal(fLast.removed, true);
   assert.equal(fLast._signals[0].aborted, true);
   assert.equal(ctrl.getState().hostWebViewCount, 0);
@@ -6396,8 +6513,12 @@ async function testHostWebView3C1(hostMod, workerMod) {
   assert.equal(posted.filter((m) => m.type === "hostCommand").length, 1);
 
   // Enqueue hostEvent BEFORE control message without hostHandler -> FIFO barrier holds control message behind it.
+  // Lone surrogates are rejected in both hostCommand and enqueueHostEvent.
+  rt.host.hostCommand({ hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "A\uD800B" });
+  assert.equal(posted.filter((m) => m.type === "hostCommand").length, 1);
   rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "", gen: 1, kind: 1 });
   rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 1, delta: 9 });
+  rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 4, data: "A\uD800B", origin: "http://127.0.0.1:4123" });
   rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 4, data: "ok", origin: "http://127.0.0.1:4123" });
   rt.enqueueMessage(new Uint8Array([5, 1]).buffer);
   await Promise.resolve();
@@ -6644,7 +6765,7 @@ async function main() {
     ["host:sentinel_insert_before", hostCov, hostSource, "insertBeforeCompat(parent, el, c);", "function ensureSentinel() {"],
     ["host:sentinel_apply_visible_show", hostCov, hostSource, "sentinelEl.tabIndex = show ? 0 : -1;", "function applyVisible(visible) {\n    if (!ariaActive) {"],
     ["host:sentinel_enter_suppress_keyup", hostCov, hostSource, "if (code !== \"\") recordSuppressedSentinelCode(code);", "function ensureSentinel() {"],
-    ["host:focus_arbiter_external_guard", hostCov, hostSource, "if (!trustDetachedOwned && doc && !isAppOwned(doc.activeElement)) return;", "function reconcileFocus(arg = false) {", "return;"],
+    ["host:focus_arbiter_external_guard", hostCov, hostSource, "if (!trustDetachedOwned && doc && !isAppOwned(act)) return;", "function reconcileFocus(arg = false) {", "return;"],
     ["host:focus_arbiter_sync_after_move", hostCov, hostSource, "syncFocusState(target);", "function reconcileFocus(arg = false) {"],
     ["host:aria_full_reset_clear", hostCov, hostSource, "if (msg.fullReset) {\n        clearLayerContent();\n      } else {", "function applyPatch(msg) {", "clearLayerContent();"],
     ["host:aria_moved_parents_geom", hostCov, hostSource, "movedParents.add(u.id);", "function applyPatch(msg) {"],
@@ -6781,7 +6902,12 @@ async function main() {
     // Wave 7 W7-4 checks (ADR-084 Stage 3C-1 R1, Web HostWebView controlled iframe).
     ["host:3c1_parse_url_reject_ipv6", hostCov, hostSource, "if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {\n    return false;\n  }", "function isValidCanonicalIPv6JS(inner) {", "return false;"],
     ["host:3c1_parse_url_ok", hostCov, hostSource, "return { url: raw, origin: canonOrigin };", "export function parseSafeWebViewURL(raw) {"],
-    ["host:3c1_focus_arbiter_skip_host", hostCov, hostSource, "if (!ignoreHostGuard && getHostBridge?.()?.isOwnNode(doc?.activeElement)) return;", "function reconcileFocus(arg = false) {"],
+    ["host:3c1_focus_arbiter_skip_host", hostCov, hostSource, "if (getHostBridge?.()?.isOwnNode(act) && act !== ignoreHostEl) return;", "function reconcileFocus(arg = false) {"],
+    ["host:3c1_well_formed_reject", hostCov, hostSource, "if (!wellFormed || str.length > limit) return false;", "function isWellFormedUTF8WithinLimit(str, limit) {", "return false;"],
+    ["host:3c1_child_clear_on_catch", hostCov, hostSource, "} catch {\n          clearChildFocus();", "function createEntry(item) {"],
+    ["host:3c1_apply_sync_phase2_enter", hostCov, hostSource, "onHostFocusEntered?.(targetEntry.iframe);", "function applySync(patch) {"],
+    ["host:3c1_release_guard_inactive", hostCov, hostSource, "if (!focusArbiter.canApplyAXPresentation()) return;", "onHostFocusReleased: (releasedEl) => {"],
+    ["worker:3c1_well_formed_reject", workerCov, workerSource, "if (!wellFormed || str.length > limit) return false;", "function isWellFormedUTF8WithinLimit(str, limit) {", "return false;"],
     ["host:3c1_focus_settle_fire", hostCov, hostSource, "osWindowFocused = Boolean(doc && typeof doc.hasFocus === \"function\" ? doc.hasFocus() : false);\n      syncFocusState();", "function scheduleFocusSettle() {", "syncFocusState();"],
     ["host:3c1_focus_settle_clear", hostCov, hostSource, "clr(focusSettleTimer);", "function clearFocusSettle() {"],
     ["host:3c1_win_focus_internal_skip", hostCov, hostSource, "if (internalFocusTransfer > 0) return;", "function bindWindowInputs(signal) {"],
@@ -6795,8 +6921,8 @@ async function main() {
     ["host:3c1_load_cross_origin_fallback", hostCov, hostSource, "// Cross-origin frame location is intentionally unreadable.", "function createEntry(item) {"],
     ["host:3c1_child_doc_focus_capture", hostCov, hostSource, "onHostFocusEntered?.(entry.iframe);", "function createEntry(item) {"],
     ["host:3c1_child_abort_rebind", hostCov, hostSource, "entry.childAbortCtrl.abort();", "function createEntry(item) {"],
-    ["host:3c1_upsert_replace_gen", hostCov, hostSource, "if (entry && item.gen > entry.gen) {", "function upsertEntry(item) {"],
-    ["host:3c1_focus_falling_edge", hostCov, hostSource, "if (existed && prevSpecFocus && !entry.specFocus && interactive) {", "function upsertEntry(item) {"],
+    ["host:3c1_upsert_replace_gen", hostCov, hostSource, "if (entry && item.gen > entry.gen) {", "function upsertEntry(item, releaseCtx, focusCandidates) {"],
+    ["host:3c1_focus_falling_edge", hostCov, hostSource, "if (existed && prevSpecFocus && !entry.specFocus && interactive) {", "function upsertEntry(item, releaseCtx, focusCandidates) {"],
     ["host:3c1_apply_sync_clear_all", hostCov, hostSource, "clearAllEntries(true);", "function applySync(patch) {"],
     ["host:3c1_cmd_navigate_origin_check", hostCov, hostSource, 'if (!parsed || typeof msg.targetOrigin !== "string" || parsed.origin !== msg.targetOrigin) return;', "function applyCommand(msg) {"],
     ["host:3c1_cmd_navigate", hostCov, hostSource, "entry.iframe.src = parsed.url;", "function applyCommand(msg) {"],

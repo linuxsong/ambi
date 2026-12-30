@@ -79,6 +79,29 @@ function isUTF8WithinLimit(str, limit) {
   return utf8ByteLength(str) <= limit;
 }
 
+function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= str.length) return true;
+      const next = str.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function isWellFormedUTF8WithinLimit(str, limit) {
+  if (typeof str !== "string") return false;
+  const wellFormed = typeof str.isWellFormed === "function" ? str.isWellFormed() : !hasLoneSurrogate(str);
+  if (!wellFormed || str.length > limit) return false;
+  if (str.length * 3 <= limit) return true;
+  return utf8ByteLength(str) <= limit;
+}
+
 const CLIP_RESULT_QUEUE_MAX = 64;
 const CLIP_RESULT_QUEUE_MAX_BYTES = 112 * 1024 * 1024;
 const CLIP_RESULT_PLACEHOLDER_EXTRA = 96;
@@ -1219,7 +1242,7 @@ export function createWorkerRuntime(deps = {}) {
     if (
       typeof data.hostID !== "string" ||
       data.hostID === "" ||
-      !isUTF8WithinLimit(data.hostID, MAX_HOST_ID_BYTES) ||
+      !isWellFormedUTF8WithinLimit(data.hostID, MAX_HOST_ID_BYTES) ||
       !isPositiveSafeInt(data.gen) ||
       typeof data.kind !== "number" ||
       !VALID_HOST_EVENT_KINDS.has(data.kind)
@@ -1231,9 +1254,9 @@ export function createWorkerRuntime(deps = {}) {
     const origin = typeof data.origin === "string" ? data.origin : "";
     const delta = data.delta === undefined ? 0 : data.delta;
     if (
-      !isUTF8WithinLimit(url, MAX_HOST_URL_BYTES) ||
-      !isUTF8WithinLimit(msgData, MAX_HOST_MESSAGE_BYTES) ||
-      !isUTF8WithinLimit(origin, MAX_HOST_URL_BYTES) ||
+      !isWellFormedUTF8WithinLimit(url, MAX_HOST_URL_BYTES) ||
+      !isWellFormedUTF8WithinLimit(msgData, MAX_HOST_MESSAGE_BYTES) ||
+      !isWellFormedUTF8WithinLimit(origin, MAX_HOST_URL_BYTES) ||
       (delta !== -1 && delta !== 0 && delta !== 1)
     ) {
       return;
@@ -1694,9 +1717,19 @@ export function createWorkerRuntime(deps = {}) {
       if (
         typeof cmd.hostID !== "string" ||
         cmd.hostID === "" ||
-        !isUTF8WithinLimit(cmd.hostID, MAX_HOST_ID_BYTES) ||
+        !isWellFormedUTF8WithinLimit(cmd.hostID, MAX_HOST_ID_BYTES) ||
         !isPositiveSafeInt(cmd.gen) ||
         !VALID_HOST_COMMANDS.has(cmd.cmd)
+      ) {
+        return;
+      }
+      const cmdURL = typeof cmd.url === "string" ? cmd.url : "";
+      const cmdOrigin = typeof cmd.targetOrigin === "string" ? cmd.targetOrigin : "";
+      const cmdData = typeof cmd.data === "string" ? cmd.data : "";
+      if (
+        !isWellFormedUTF8WithinLimit(cmdURL, MAX_HOST_URL_BYTES) ||
+        !isWellFormedUTF8WithinLimit(cmdOrigin, MAX_HOST_URL_BYTES) ||
+        !isWellFormedUTF8WithinLimit(cmdData, MAX_HOST_MESSAGE_BYTES)
       ) {
         return;
       }
@@ -1705,9 +1738,9 @@ export function createWorkerRuntime(deps = {}) {
         hostID: cmd.hostID,
         gen: cmd.gen,
         cmd: cmd.cmd,
-        url: typeof cmd.url === "string" ? cmd.url : "",
-        targetOrigin: typeof cmd.targetOrigin === "string" ? cmd.targetOrigin : "",
-        data: typeof cmd.data === "string" ? cmd.data : "",
+        url: cmdURL,
+        targetOrigin: cmdOrigin,
+        data: cmdData,
       });
     },
     showFatal(title, message) {

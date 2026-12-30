@@ -340,7 +340,7 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: strings.Repeat("a", MaxWebViewURLBytes+1)}); ok {
 		t.Fatal("oversized load url must be rejected")
 	}
-	for _, badLoad := range []string{"about:blank", "ABOUT:BLANK", "http://127.0.0.1:8080/\nfoo"} {
+	for _, badLoad := range []string{"", "about:blank", "ABOUT:BLANK", "http://127.0.0.1:8080/\nfoo"} {
 		if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: badLoad}); ok {
 			t.Fatalf("bad load url %q must be rejected", badLoad)
 		}

@@ -4,6 +4,7 @@ package web
 
 import (
 	"errors"
+	"strings"
 	"syscall/js"
 	"testing"
 
@@ -213,6 +214,44 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 		drainPlatform(p)
 		if len(h.hostEvs) != 5 {
 			t.Fatalf("hostEvs = %d, want 5: %+v", len(h.hostEvs), h.hostEvs)
+		}
+
+		// Go-side p.inQueue backpressure: byte cap (5 x 60 KiB -> 4 accepted) and count cap (270 -> 256).
+		beforeBP := len(h.hostEvs)
+		bigMsg := strings.Repeat("m", 60*1024)
+		mh.onHost.Invoke(jsHostEv(strings.Repeat("x", MaxHostIDBytes+1), gen, platform.WebViewEventFocusIn, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventLoad, strings.Repeat("u", MaxWebViewURLBytes+1), "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", strings.Repeat("d", MaxWebViewMessageBytes+1), "http://127.0.0.1:8080", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", "ok", strings.Repeat("o", MaxWebViewURLBytes+1), 0))
+		for range 5 {
+			mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", bigMsg, "http://127.0.0.1:8080", 0))
+		}
+		p.mu.Lock()
+		gotCnt, gotBytes := p.hostQueueCount, p.hostQueueBytes
+		p.mu.Unlock()
+		if gotCnt != 4 || gotBytes > MaxHostEventQueueBytes {
+			t.Fatalf("byte backpressure failed: count=%d bytes=%d cap=%d", gotCnt, gotBytes, MaxHostEventQueueBytes)
+		}
+		drainPlatform(p)
+		p.mu.Lock()
+		gotCnt, gotBytes = p.hostQueueCount, p.hostQueueBytes
+		p.mu.Unlock()
+		if gotCnt != 0 || gotBytes != 0 || len(h.hostEvs) != beforeBP+4 {
+			t.Fatalf("post-drain byte backpressure mismatch: count=%d bytes=%d delivered=%d", gotCnt, gotBytes, len(h.hostEvs)-beforeBP)
+		}
+		beforeCntBP := len(h.hostEvs)
+		for range 270 {
+			mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusIn, "", "", "", 0))
+		}
+		p.mu.Lock()
+		gotCnt = p.hostQueueCount
+		p.mu.Unlock()
+		if gotCnt != MaxHostEventQueueLen {
+			t.Fatalf("count backpressure failed: count=%d want=%d", gotCnt, MaxHostEventQueueLen)
+		}
+		drainPlatform(p)
+		if len(h.hostEvs) != beforeCntBP+MaxHostEventQueueLen {
+			t.Fatalf("post-drain count mismatch: delivered=%d want=%d", len(h.hostEvs)-beforeCntBP, MaxHostEventQueueLen)
 		}
 
 		// Window Hide/Activate and doc visibility sync host visibility.

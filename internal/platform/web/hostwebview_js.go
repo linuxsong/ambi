@@ -5,6 +5,7 @@ package web
 import (
 	"math"
 	"syscall/js"
+	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -186,45 +187,62 @@ func isValidJSFloat(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-func parseJSHostEvent(v js.Value) (webHostWireEvent, bool) {
+func parseJSHostEvent(v js.Value) (webHostWireEvent, int, bool) {
 	if !isHostObject(v) {
-		return webHostWireEvent{}, false
+		return webHostWireEvent{}, 0, false
 	}
 	idVal := v.Get("hostID")
 	kindVal := v.Get("kind")
 	if idVal.Type() != js.TypeString || kindVal.Type() != js.TypeNumber {
-		return webHostWireEvent{}, false
+		return webHostWireEvent{}, 0, false
 	}
 	gen, ok := parseSafeJSUint(v.Get("gen"), 1)
 	if !ok {
-		return webHostWireEvent{}, false
+		return webHostWireEvent{}, 0, false
 	}
 	rawKind := kindVal.Float()
 	if !isValidJSFloat(rawKind) || math.Trunc(rawKind) != rawKind || rawKind < 1 || rawKind > 255 {
-		return webHostWireEvent{}, false
+		return webHostWireEvent{}, 0, false
+	}
+	hostID := idVal.String()
+	if !isValidHostID(hostID) {
+		return webHostWireEvent{}, 0, false
 	}
 	ev := webHostWireEvent{
-		hostID: idVal.String(),
+		hostID: hostID,
 		gen:    gen,
 		kind:   platform.WebViewEventKind(uint8(rawKind)),
 	}
 	if u := v.Get("url"); u.Type() == js.TypeString {
-		ev.url = u.String()
+		s := u.String()
+		if len(s) > MaxWebViewURLBytes || !utf8.ValidString(s) {
+			return webHostWireEvent{}, 0, false
+		}
+		ev.url = s
 	}
 	if d := v.Get("data"); d.Type() == js.TypeString {
-		ev.data = d.String()
+		s := d.String()
+		if len(s) > MaxWebViewMessageBytes || !utf8.ValidString(s) {
+			return webHostWireEvent{}, 0, false
+		}
+		ev.data = s
 	}
 	if o := v.Get("origin"); o.Type() == js.TypeString {
-		ev.origin = o.String()
+		s := o.String()
+		if len(s) > MaxWebViewURLBytes || !utf8.ValidString(s) {
+			return webHostWireEvent{}, 0, false
+		}
+		ev.origin = s
 	}
 	if dl := v.Get("delta"); dl.Type() == js.TypeNumber {
 		rawDelta := dl.Float()
 		if !isValidJSFloat(rawDelta) || math.Trunc(rawDelta) != rawDelta || rawDelta < -1 || rawDelta > 1 {
-			return webHostWireEvent{}, false
+			return webHostWireEvent{}, 0, false
 		}
 		ev.delta = int(rawDelta)
 	}
-	return ev, true
+	estBytes := len(ev.hostID) + len(ev.url) + len(ev.data) + len(ev.origin) + 32
+	return ev, estBytes, true
 }
 
 func (w *Window) handleHostEvent(wireEv webHostWireEvent) {
@@ -242,18 +260,27 @@ func (p *Platform) handleJSHost(args []js.Value) any {
 	if p == nil || p.state.Load() != platRunning || p.quitRequested.Load() || len(args) < 1 {
 		return nil
 	}
-	wireEv, ok := parseJSHostEvent(args[0])
+	wireEv, estBytes, ok := parseJSHostEvent(args[0])
 	if !ok {
 		return nil
 	}
+	enqueued := false
 	p.mu.Lock()
-	if p.state.Load() == platRunning && !p.quitRequested.Load() {
+	if p.state.Load() == platRunning && !p.quitRequested.Load() &&
+		p.hostQueueCount < MaxHostEventQueueLen &&
+		estBytes <= MaxHostEventQueueBytes-p.hostQueueBytes {
 		p.inQueue = append(p.inQueue, inboundItem{
-			kind:   inboundHostEvent,
-			hostEv: wireEv,
+			kind:     inboundHostEvent,
+			hostEv:   wireEv,
+			estBytes: estBytes,
 		})
+		p.hostQueueCount++
+		p.hostQueueBytes += estBytes
+		enqueued = true
 	}
 	p.mu.Unlock()
-	p.signalWakeup()
+	if enqueued {
+		p.signalWakeup()
+	}
 	return nil
 }

@@ -817,8 +817,8 @@ func (w *Window) Activate() {
 	w.shown = true
 	needFrame := w.plat.latestGeom.docVisible && (w.frameState == frameDeferredHidden || w.pendingResumeFrame)
 	w.plat.callHostSafe("setVisible", true)
-	w.syncHostsWindowVisibility()
 	w.plat.callHostSafe("focus")
+	w.syncHostsWindowVisibility()
 	if needFrame && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}

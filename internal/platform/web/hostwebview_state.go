@@ -747,7 +747,7 @@ func (s *webHostState) resolveInboundEvent(ev webHostWireEvent) (string, platfor
 	}
 	switch ev.kind {
 	case platform.WebViewEventLoad:
-		if len(ev.url) > MaxWebViewURLBytes || !utf8.ValidString(ev.url) || hasASCIIControlOrSpace(ev.url) {
+		if ev.url == "" || len(ev.url) > MaxWebViewURLBytes || !utf8.ValidString(ev.url) || hasASCIIControlOrSpace(ev.url) {
 			return "", platform.WebViewEvent{}, false
 		}
 		if len(ev.url) >= 6 && strings.EqualFold(ev.url[:6], "about:") {

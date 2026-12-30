@@ -83,11 +83,13 @@ type Platform struct {
 	u8Clamped   js.Value
 
 	// Queues and wakeup channel (SSOT rows 5 & 6).
-	mu         sync.Mutex
-	postQueue  []func()
-	inQueue    []inboundItem
-	pendingRAF pendingRAFEvent
-	wakeup     chan struct{}
+	mu             sync.Mutex
+	postQueue      []func()
+	inQueue        []inboundItem
+	hostQueueCount int
+	hostQueueBytes int
+	pendingRAF     pendingRAFEvent
+	wakeup         chan struct{}
 
 	// Single-window state and latest host geometry (UI thread only).
 	win        *Window
@@ -286,6 +288,8 @@ func (p *Platform) clearQueues() {
 	p.mu.Lock()
 	p.postQueue = nil
 	p.inQueue = nil
+	p.hostQueueCount = 0
+	p.hostQueueBytes = 0
 	p.pendingRAF = pendingRAFEvent{}
 	p.clip.clearQueuesLocked()
 	p.mu.Unlock()
@@ -558,8 +562,19 @@ func (p *Platform) popInbound() (inboundItem, bool) {
 	if len(p.inQueue) == 0 {
 		p.inQueue = nil
 	}
-	if item.kind == inboundPaste {
+	switch item.kind {
+	case inboundPaste:
 		p.clip.notePasteDequeuedLocked(item.estBytes)
+	case inboundHostEvent:
+		p.hostQueueCount--
+		p.hostQueueBytes -= item.estBytes
+		if p.hostQueueCount < 0 {
+			p.hostQueueCount = 0
+		}
+		if p.hostQueueBytes < 0 {
+			p.hostQueueBytes = 0
+		}
+	default:
 	}
 	return item, true
 }

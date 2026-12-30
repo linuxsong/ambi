@@ -258,6 +258,11 @@ func (s *win32IMEState) ownsLocalState(closed bool, snapSession, snapRev uint64)
 	return !s.stale && s.matchesTarget(closed, snapSession, snapRev)
 }
 
+func (s *win32IMEState) muted() bool {
+	n := len(s.activeOp)
+	return n > 0 && s.activeOp[n-1].muteEcho
+}
+
 func (s *win32IMEState) resolveEnvelope(closed bool) (win32IMEOpFrame, bool) {
 	if n := len(s.activeOp); n > 0 {
 		top := s.activeOp[n-1]
@@ -469,7 +474,6 @@ func (s *win32IMEState) cancelComposition(h win32IMEHooks) {
 		return
 	}
 	h.notifyCancel(func(notify func(), hasComp func() bool) {
-		s.stale = true
 		s.withIMEOp(snapSession, snapRev, true, notify)
 		if !h.closed() && s.targetRev == snapRev {
 			s.stale = hasComp()

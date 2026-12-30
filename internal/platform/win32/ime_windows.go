@@ -80,7 +80,7 @@ func (w *window) imeMessage(m uint32, wParam, lParam uintptr) uintptr {
 	case wmIMEComposition:
 		// Not passed on either: DefWindowProc would send the result again
 		// as WM_IME_CHAR.
-		if !w.ime.stale {
+		if !w.ime.stale && !w.ime.muted() {
 			w.imeComposition(lParam)
 		}
 		return 0

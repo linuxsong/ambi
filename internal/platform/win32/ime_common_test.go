@@ -166,8 +166,14 @@ func TestWin32StateMachineSetTextInputSyncKillFocusReentrancy(t *testing.T) {
 		var associates []bool
 		places := 0
 		axInvalidates := 0
+		ui := &win32CommonHandler{
+			activeSession: 20,
+			hasState:      true,
+			state:         platform.TextState{Text: "好", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1},
+		}
 		var hooks win32IMEHooks
 		hooks = win32IMEHooks{
+			handler:     func() platform.Handler { return ui },
 			associateIC: func(enable bool) { associates = append(associates, enable) },
 			placeIME:    func() { places++ },
 			invalidateAX: func() {
@@ -184,12 +190,22 @@ func TestWin32StateMachineSetTextInputSyncKillFocusReentrancy(t *testing.T) {
 
 		// Orthogonal textInputSeq must keep Session 20 instead of swallowing it when WM_KILLFOCUS bumps targetRev.
 		s.setTextInput(&platform.TextInput{Session: 20, ID: "ed2", X: 10, Y: 20, W: 100, H: 24, CaretX: 12, CaretY: 22, CaretH: 18}, hooks)
-		if !s.field || s.session != 20 || s.id != "ed2" || s.enabled || s.focused {
-			t.Fatalf("sync WM_KILLFOCUS swallowed new session: field=%v sess=%d id=%q enabled=%v focused=%v",
-				s.field, s.session, s.id, s.enabled, s.focused)
+		if !s.field || s.session != 20 || s.id != "ed2" || s.enabled || s.focused || s.stale {
+			t.Fatalf("sync WM_KILLFOCUS corrupted new session: field=%v sess=%d id=%q enabled=%v focused=%v stale=%v",
+				s.field, s.session, s.id, s.enabled, s.focused, s.stale)
 		}
 		if len(associates) != 1 || associates[0] || places != 1 || axInvalidates != 1 {
 			t.Fatalf("unexpected hooks: associates=%v places=%d ax=%d", associates, places, axInvalidates)
+		}
+
+		// Regaining focus on surviving Session 20 must accept direct WM_IME_COMPOSITION and queryCharPosition.
+		s.focused = true
+		s.syncIMEContext(hooks)
+		if _, ok := s.queryCharPosition(0, hooks); !ok {
+			t.Fatal("surviving Session 20 rejected queryCharPosition after refocus")
+		}
+		if !s.applyIMEComposition(true, "好", false, "", 0, hooks) || len(ui.commits) != 1 || ui.commits[0].Session != 20 || ui.commits[0].Text != "好" {
+			t.Fatalf("surviving Session 20 rejected direct WM_IME_COMPOSITION: commits=%+v", ui.commits)
 		}
 	})
 
@@ -214,6 +230,11 @@ func TestWin32StateMachineSetTextInputSyncKillFocusReentrancy(t *testing.T) {
 					outerTI.Session = 10
 				}
 
+				ui := &win32CommonHandler{
+					activeSession: 30,
+					hasState:      true,
+					state:         platform.TextState{Text: "好", SelStart: 3, SelEnd: 3, MarkStart: -1, MarkEnd: -1},
+				}
 				var hooks win32IMEHooks
 				reenter := func() {
 					if !reentered {
@@ -222,6 +243,7 @@ func TestWin32StateMachineSetTextInputSyncKillFocusReentrancy(t *testing.T) {
 					}
 				}
 				hooks = win32IMEHooks{
+					handler: func() platform.Handler { return ui },
 					notifyCancel: func(run func(notify func(), hasComp func() bool)) {
 						run(func() {
 							if point == "dropCancel" {
@@ -243,9 +265,15 @@ func TestWin32StateMachineSetTextInputSyncKillFocusReentrancy(t *testing.T) {
 				}
 
 				s.setTextInput(outerTI, hooks)
-				if !reentered || s.session != 30 || s.id != "inner" || s.spot != spotOf(innerTI) || axCalls != 1 {
-					t.Fatalf("%s outer SetTextInput clobbered inner state: re=%v sess=%d id=%q spot=%+v ax=%d",
-						point, reentered, s.session, s.id, s.spot, axCalls)
+				if !reentered || s.session != 30 || s.id != "inner" || s.spot != spotOf(innerTI) || axCalls != 1 || s.stale {
+					t.Fatalf("%s outer SetTextInput clobbered inner state: re=%v sess=%d id=%q spot=%+v ax=%d stale=%v",
+						point, reentered, s.session, s.id, s.spot, axCalls, s.stale)
+				}
+				if _, ok := s.queryCharPosition(0, hooks); !ok {
+					t.Fatalf("%s surviving Session 30 rejected queryCharPosition", point)
+				}
+				if !s.applyIMEComposition(true, "好", false, "", 0, hooks) || len(ui.commits) != 1 || ui.commits[0].Session != 30 || ui.commits[0].Text != "好" {
+					t.Fatalf("%s surviving Session 30 rejected direct WM_IME_COMPOSITION: commits=%+v", point, ui.commits)
 				}
 			})
 		}
@@ -314,7 +342,29 @@ func TestWin32StateMachineCancelCompositionTargetRevCheck(t *testing.T) {
 		t.Fatal("cancelComposition overwrote stale after window closed")
 	}
 
-	// 4. Nil notifyCancel returns cleanly with stale=false.
+	// 4. Synchronous WM_IME_COMPOSITION echo during CPS_CANCEL notify() is still muted
+	//    and dropped by withIMEOp(..., muteEcho: true) without setting stale prematurely.
+	uiEcho := &win32CommonHandler{activeSession: 12}
+	s = win32IMEState{focused: true, enabled: true, field: true, session: 12, targetRev: 9, started: true, preedit: "旧"}
+	sawMuted := false
+	echoAccepted := true
+	var echoHooks win32IMEHooks
+	echoHooks = win32IMEHooks{
+		handler: func() platform.Handler { return uiEcho },
+		notifyCancel: func(run func(notify func(), hasComp func() bool)) {
+			run(func() {
+				sawMuted = s.muted()
+				echoAccepted = s.applyIMEComposition(true, "echo", false, "", 0, echoHooks)
+			}, func() bool { return false })
+		},
+	}
+	s.cancelComposition(echoHooks)
+	if !sawMuted || echoAccepted || s.muted() || s.stale || len(uiEcho.commits) != 0 {
+		t.Fatalf("sync CPS_CANCEL echo not muted cleanly: sawMuted=%v accepted=%v postMuted=%v stale=%v commits=%+v",
+			sawMuted, echoAccepted, s.muted(), s.stale, uiEcho.commits)
+	}
+
+	// 5. Nil notifyCancel returns cleanly with stale=false.
 	s = win32IMEState{started: true, stale: true}
 	s.cancelComposition(win32IMEHooks{})
 	if s.started || s.stale {

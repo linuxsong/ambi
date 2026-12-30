@@ -276,54 +276,38 @@ func TestDefaultStringsValuesAndBoundaries(t *testing.T) {
 		{"SortDescending", def.SortDescending, "Descending"},
 	}
 	for _, tc := range stringChecks {
+		if tc.got == "" {
+			t.Errorf("DefaultStrings().%s is empty, want %q", tc.name, tc.want)
+		}
 		if tc.got != tc.want {
 			t.Errorf("DefaultStrings().%s = %q, want %q", tc.name, tc.got, tc.want)
 		}
 	}
 
-	if def.CountOverflow != nil {
-		t.Fatalf("DefaultStrings().CountOverflow != nil, want nil")
-	}
-
-	fnChecks := []struct {
-		name string
-		got  string
-		want string
+	funcNilChecks := []struct {
+		name  string
+		isNil bool
 	}{
-		{"RangeSliderStart/empty", def.RangeSliderStart(""), "Start"},
-		{"RangeSliderStart/label", def.RangeSliderStart("Price"), "Price start"},
-		{"RangeSliderEnd/empty", def.RangeSliderEnd(""), "End"},
-		{"RangeSliderEnd/label", def.RangeSliderEnd("Price"), "Price end"},
-		{"TooltipShortcut/emptyLabel", def.TooltipShortcut("", "Ctrl+S"), "Ctrl+S"},
-		{"TooltipShortcut/emptyShortcut", def.TooltipShortcut("Save", ""), "Save"},
-		{"TooltipShortcut/both", def.TooltipShortcut("Save", "Ctrl+S"), "Save (Ctrl+S)"},
-		{"CloseTab", def.CloseTab("Home"), "Close Home"},
-		{"ResizePane", def.ResizePane("Sidebar"), "Resize Sidebar"},
-		{"MovedItemAnnouncement/empty", def.MovedItemAnnouncement("", 2, 5), "Moved to position 2 of 5"},
-		{"MovedItemAnnouncement/label", def.MovedItemAnnouncement("Row A", 2, 5), "Moved Row A to position 2 of 5"},
-		{"ColorFormat", def.ColorFormat("HEX"), "Color format: HEX"},
-		{"ColorSaturationBrightness", def.ColorSaturationBrightness(40, 80, "#AABBCC"), "Saturation 40%, Brightness 80%, #AABBCC"},
-		{"Degrees/zero", def.Degrees(0), "0°"},
-		{"Degrees/positive", def.Degrees(180), "180°"},
-		{"MoreCount", def.MoreCount(3), "+3"},
-		{"SelectSummary/zeroRemaining", def.SelectSummary("Alpha", 0), "Alpha"},
-		{"SelectSummary/negRemaining", def.SelectSummary("Alpha", -1), "Alpha"},
-		{"SelectSummary/emptyPreview", def.SelectSummary("", 3), "+3"},
-		{"SelectSummary/both", def.SelectSummary("Alpha", 3), "Alpha (+3)"},
-		{"RemoveItem/empty", def.RemoveItem(""), "Remove"},
-		{"RemoveItem/label", def.RemoveItem("Tag"), "Remove Tag"},
-		{"ResizeColumn", def.ResizeColumn("Name"), "Resize Name"},
-		{"SortPriority/zeroPriority", def.SortPriority("Ascending", 0), "Ascending"},
-		{"SortPriority/negPriority", def.SortPriority("Ascending", -1), "Ascending"},
-		{"SortPriority/emptyDir", def.SortPriority("", 2), "2"},
-		{"SortPriority/both", def.SortPriority("Ascending", 2), "Ascending (2)"},
-		{"DragItemsCount/zero", def.DragItemsCount(0), "0 items"},
-		{"DragItemsCount/one", def.DragItemsCount(1), "1 item"},
-		{"DragItemsCount/many", def.DragItemsCount(3), "3 items"},
+		{"CountOverflow", def.CountOverflow == nil},
+		{"RangeSliderStart", def.RangeSliderStart == nil},
+		{"RangeSliderEnd", def.RangeSliderEnd == nil},
+		{"TooltipShortcut", def.TooltipShortcut == nil},
+		{"CloseTab", def.CloseTab == nil},
+		{"ResizePane", def.ResizePane == nil},
+		{"MovedItemAnnouncement", def.MovedItemAnnouncement == nil},
+		{"ColorFormat", def.ColorFormat == nil},
+		{"ColorSaturationBrightness", def.ColorSaturationBrightness == nil},
+		{"Degrees", def.Degrees == nil},
+		{"MoreCount", def.MoreCount == nil},
+		{"SelectSummary", def.SelectSummary == nil},
+		{"RemoveItem", def.RemoveItem == nil},
+		{"ResizeColumn", def.ResizeColumn == nil},
+		{"SortPriority", def.SortPriority == nil},
+		{"DragItemsCount", def.DragItemsCount == nil},
 	}
-	for _, tc := range fnChecks {
-		if tc.got != tc.want {
-			t.Errorf("DefaultStrings().%s = %q, want %q", tc.name, tc.got, tc.want)
+	for _, tc := range funcNilChecks {
+		if !tc.isNil {
+			t.Errorf("DefaultStrings().%s != nil, want nil", tc.name)
 		}
 	}
 }
@@ -501,7 +485,7 @@ func TestNewStringsFallbackOverridesAndEquality(t *testing.T) {
 		h.Frame()
 		assertLabels("override "+tc.name, wantBtn, "99+")
 
-		// Reconstruct a distinct StringSet with identical string values (keeping default funcs).
+		// Reconstruct a distinct StringSet with identical string values (all formatter fields nil).
 		activeSet.Set(widgets.NewStrings(cfg))
 		h.Frame()
 		assertLabels("value-equal "+tc.name, wantBtn, "99+")

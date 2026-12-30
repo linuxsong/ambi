@@ -3,13 +3,13 @@ package widgets
 import (
 	"fmt"
 	"strconv"
-	"unsafe"
 
 	"github.com/linuxsong/ambi/core"
 )
 
 // Strings configures localized fallback labels and formatters for widgets.
-// Empty string fields and nil function fields fall back to the English defaults.
+// Empty string fields and nil function fields fall back to the English defaults
+// when compiled via NewStrings.
 type Strings struct {
 	// Loading is the fallback accessible label used by Button.Loading(true) when
 	// Content is present without an explicit Label or text; defaults to "Loading".
@@ -339,21 +339,10 @@ func fillString(v, fallback string) string {
 	return v
 }
 
-// resolveFunc treats nil and package-level default functions as non-custom so
-// NewStrings(DefaultStrings()) and string-only overrides built on top of
-// DefaultStrings() stay on the value-equal/singleton fast path without
-// importing reflect (forbidden in widgets by importcheck). Only scalar uintptr
-// funcval addresses are read for identity comparison and never converted back.
-func resolveFunc[F any](fn, def F, bit uint32, custom *uint32) F {
-	p := *(*uintptr)(unsafe.Pointer(&fn))
-	if p == 0 || p == *(*uintptr)(unsafe.Pointer(&def)) {
-		return def
-	}
-	*custom |= bit
-	return fn
-}
-
-// DefaultStrings returns a copy of the default English widget Strings configuration.
+// DefaultStrings returns a fresh copy of the default English widget Strings
+// configuration with all formatter function fields set to nil. It is intended
+// only as a configuration template passed to NewStrings; do not invoke its nil
+// function fields directly.
 func DefaultStrings() Strings {
 	d := defaultStringSet
 	return Strings{
@@ -366,50 +355,38 @@ func DefaultStrings() Strings {
 		Paste:     d.paste,
 		SelectAll: d.selectAll,
 
-		ClearSearch:      d.clearSearch,
-		DismissToast:     d.dismissToast,
-		RangeSliderStart: d.rangeSliderStart,
-		RangeSliderEnd:   d.rangeSliderEnd,
-		Clear:            d.clear,
-		Suggestions:      d.suggestions,
+		ClearSearch:  d.clearSearch,
+		DismissToast: d.dismissToast,
+		Clear:        d.clear,
+		Suggestions:  d.suggestions,
 
-		Close:                 d.close,
-		Done:                  d.done,
-		OK:                    d.ok,
-		Cancel:                d.cancel,
-		MoreOptions:           d.moreOptions,
-		TooltipShortcut:       d.tooltipShortcut,
-		AllTabs:               d.allTabs,
-		MoreTabs:              d.moreTabs,
-		CloseTab:              d.closeTab,
-		ResizePane:            d.resizePane,
-		MovedItemAnnouncement: d.movedItemAnnouncement,
+		Close:       d.close,
+		Done:        d.done,
+		OK:          d.ok,
+		Cancel:      d.cancel,
+		MoreOptions: d.moreOptions,
+		AllTabs:     d.allTabs,
+		MoreTabs:    d.moreTabs,
 
-		ColorPicker:               d.colorPicker,
-		ChooseColor:               d.chooseColor,
-		ClearColor:                d.clearColor,
-		ColorNone:                 d.colorNone,
-		ColorArea:                 d.colorArea,
-		ColorRestorePrevious:      d.colorRestorePrevious,
-		ColorHex:                  d.colorHex,
-		ColorSwatches:             d.colorSwatches,
-		ColorRed:                  d.colorRed,
-		ColorGreen:                d.colorGreen,
-		ColorBlue:                 d.colorBlue,
-		ColorHue:                  d.colorHue,
-		ColorSaturation:           d.colorSaturation,
-		ColorLightness:            d.colorLightness,
-		ColorBrightness:           d.colorBrightness,
-		ColorAlpha:                d.colorAlpha,
-		ColorFormat:               d.colorFormat,
-		ColorSaturationBrightness: d.colorSaturationBrightness,
-		Degrees:                   d.degrees,
+		ColorPicker:          d.colorPicker,
+		ChooseColor:          d.chooseColor,
+		ClearColor:           d.clearColor,
+		ColorNone:            d.colorNone,
+		ColorArea:            d.colorArea,
+		ColorRestorePrevious: d.colorRestorePrevious,
+		ColorHex:             d.colorHex,
+		ColorSwatches:        d.colorSwatches,
+		ColorRed:             d.colorRed,
+		ColorGreen:           d.colorGreen,
+		ColorBlue:            d.colorBlue,
+		ColorHue:             d.colorHue,
+		ColorSaturation:      d.colorSaturation,
+		ColorLightness:       d.colorLightness,
+		ColorBrightness:      d.colorBrightness,
+		ColorAlpha:           d.colorAlpha,
 
 		SearchPlaceholder: d.searchPlaceholder,
 		NoMatches:         d.noMatches,
-		MoreCount:         d.moreCount,
-		SelectSummary:     d.selectSummary,
-		RemoveItem:        d.removeItem,
 		PinToStart:        d.pinToStart,
 		PinToEnd:          d.pinToEnd,
 		Unpin:             d.unpin,
@@ -418,90 +395,134 @@ func DefaultStrings() Strings {
 		ResetColumns:      d.resetColumns,
 		SortAscending:     d.sortAscending,
 		SortDescending:    d.sortDescending,
-		ResizeColumn:      d.resizeColumn,
-		SortPriority:      d.sortPriority,
-		DragItemsCount:    d.dragItemsCount,
 	}
 }
 
 // NewStrings freezes cfg into an immutable StringSet handle. Empty string fields
-// and nil function fields fall back to DefaultStrings.
+// and nil function fields fall back to the built-in English defaults.
+//
+// StringSets containing custom formatter functions should be constructed outside
+// render callbacks and reused across frames to preserve environment stability.
 func NewStrings(cfg Strings) StringSet {
 	d := defaultStringSet
-	var custom uint32
+	data := *d
+
+	data.loading = fillString(cfg.Loading, d.loading)
+
+	data.undo = fillString(cfg.Undo, d.undo)
+	data.redo = fillString(cfg.Redo, d.redo)
+	data.cut = fillString(cfg.Cut, d.cut)
+	data.copy = fillString(cfg.Copy, d.copy)
+	data.paste = fillString(cfg.Paste, d.paste)
+	data.selectAll = fillString(cfg.SelectAll, d.selectAll)
+
+	data.clearSearch = fillString(cfg.ClearSearch, d.clearSearch)
+	data.dismissToast = fillString(cfg.DismissToast, d.dismissToast)
+	data.clear = fillString(cfg.Clear, d.clear)
+	data.suggestions = fillString(cfg.Suggestions, d.suggestions)
+
+	data.close = fillString(cfg.Close, d.close)
+	data.done = fillString(cfg.Done, d.done)
+	data.ok = fillString(cfg.OK, d.ok)
+	data.cancel = fillString(cfg.Cancel, d.cancel)
+	data.moreOptions = fillString(cfg.MoreOptions, d.moreOptions)
+	data.allTabs = fillString(cfg.AllTabs, d.allTabs)
+	data.moreTabs = fillString(cfg.MoreTabs, d.moreTabs)
+
+	data.colorPicker = fillString(cfg.ColorPicker, d.colorPicker)
+	data.chooseColor = fillString(cfg.ChooseColor, d.chooseColor)
+	data.clearColor = fillString(cfg.ClearColor, d.clearColor)
+	data.colorNone = fillString(cfg.ColorNone, d.colorNone)
+	data.colorArea = fillString(cfg.ColorArea, d.colorArea)
+	data.colorRestorePrevious = fillString(cfg.ColorRestorePrevious, d.colorRestorePrevious)
+	data.colorHex = fillString(cfg.ColorHex, d.colorHex)
+	data.colorSwatches = fillString(cfg.ColorSwatches, d.colorSwatches)
+	data.colorRed = fillString(cfg.ColorRed, d.colorRed)
+	data.colorGreen = fillString(cfg.ColorGreen, d.colorGreen)
+	data.colorBlue = fillString(cfg.ColorBlue, d.colorBlue)
+	data.colorHue = fillString(cfg.ColorHue, d.colorHue)
+	data.colorSaturation = fillString(cfg.ColorSaturation, d.colorSaturation)
+	data.colorLightness = fillString(cfg.ColorLightness, d.colorLightness)
+	data.colorBrightness = fillString(cfg.ColorBrightness, d.colorBrightness)
+	data.colorAlpha = fillString(cfg.ColorAlpha, d.colorAlpha)
+
+	data.searchPlaceholder = fillString(cfg.SearchPlaceholder, d.searchPlaceholder)
+	data.noMatches = fillString(cfg.NoMatches, d.noMatches)
+	data.pinToStart = fillString(cfg.PinToStart, d.pinToStart)
+	data.pinToEnd = fillString(cfg.PinToEnd, d.pinToEnd)
+	data.unpin = fillString(cfg.Unpin, d.unpin)
+	data.moveLeft = fillString(cfg.MoveLeft, d.moveLeft)
+	data.moveRight = fillString(cfg.MoveRight, d.moveRight)
+	data.resetColumns = fillString(cfg.ResetColumns, d.resetColumns)
+	data.sortAscending = fillString(cfg.SortAscending, d.sortAscending)
+	data.sortDescending = fillString(cfg.SortDescending, d.sortDescending)
+
 	if cfg.CountOverflow != nil {
-		custom |= customFuncCountOverflow
+		data.countOverflow = cfg.CountOverflow
+		data.customFuncs |= customFuncCountOverflow
 	}
-	data := stringSetData{
-		loading:       fillString(cfg.Loading, d.loading),
-		countOverflow: cfg.CountOverflow,
-
-		undo:      fillString(cfg.Undo, d.undo),
-		redo:      fillString(cfg.Redo, d.redo),
-		cut:       fillString(cfg.Cut, d.cut),
-		copy:      fillString(cfg.Copy, d.copy),
-		paste:     fillString(cfg.Paste, d.paste),
-		selectAll: fillString(cfg.SelectAll, d.selectAll),
-
-		clearSearch:      fillString(cfg.ClearSearch, d.clearSearch),
-		dismissToast:     fillString(cfg.DismissToast, d.dismissToast),
-		rangeSliderStart: resolveFunc(cfg.RangeSliderStart, d.rangeSliderStart, customFuncRangeSliderStart, &custom),
-		rangeSliderEnd:   resolveFunc(cfg.RangeSliderEnd, d.rangeSliderEnd, customFuncRangeSliderEnd, &custom),
-		clear:            fillString(cfg.Clear, d.clear),
-		suggestions:      fillString(cfg.Suggestions, d.suggestions),
-
-		close:                 fillString(cfg.Close, d.close),
-		done:                  fillString(cfg.Done, d.done),
-		ok:                    fillString(cfg.OK, d.ok),
-		cancel:                fillString(cfg.Cancel, d.cancel),
-		moreOptions:           fillString(cfg.MoreOptions, d.moreOptions),
-		tooltipShortcut:       resolveFunc(cfg.TooltipShortcut, d.tooltipShortcut, customFuncTooltipShortcut, &custom),
-		allTabs:               fillString(cfg.AllTabs, d.allTabs),
-		moreTabs:              fillString(cfg.MoreTabs, d.moreTabs),
-		closeTab:              resolveFunc(cfg.CloseTab, d.closeTab, customFuncCloseTab, &custom),
-		resizePane:            resolveFunc(cfg.ResizePane, d.resizePane, customFuncResizePane, &custom),
-		movedItemAnnouncement: resolveFunc(cfg.MovedItemAnnouncement, d.movedItemAnnouncement, customFuncMovedItemAnnouncement, &custom),
-
-		colorPicker:               fillString(cfg.ColorPicker, d.colorPicker),
-		chooseColor:               fillString(cfg.ChooseColor, d.chooseColor),
-		clearColor:                fillString(cfg.ClearColor, d.clearColor),
-		colorNone:                 fillString(cfg.ColorNone, d.colorNone),
-		colorArea:                 fillString(cfg.ColorArea, d.colorArea),
-		colorRestorePrevious:      fillString(cfg.ColorRestorePrevious, d.colorRestorePrevious),
-		colorHex:                  fillString(cfg.ColorHex, d.colorHex),
-		colorSwatches:             fillString(cfg.ColorSwatches, d.colorSwatches),
-		colorRed:                  fillString(cfg.ColorRed, d.colorRed),
-		colorGreen:                fillString(cfg.ColorGreen, d.colorGreen),
-		colorBlue:                 fillString(cfg.ColorBlue, d.colorBlue),
-		colorHue:                  fillString(cfg.ColorHue, d.colorHue),
-		colorSaturation:           fillString(cfg.ColorSaturation, d.colorSaturation),
-		colorLightness:            fillString(cfg.ColorLightness, d.colorLightness),
-		colorBrightness:           fillString(cfg.ColorBrightness, d.colorBrightness),
-		colorAlpha:                fillString(cfg.ColorAlpha, d.colorAlpha),
-		colorFormat:               resolveFunc(cfg.ColorFormat, d.colorFormat, customFuncColorFormat, &custom),
-		colorSaturationBrightness: resolveFunc(cfg.ColorSaturationBrightness, d.colorSaturationBrightness, customFuncColorSaturationBrightness, &custom),
-		degrees:                   resolveFunc(cfg.Degrees, d.degrees, customFuncDegrees, &custom),
-
-		searchPlaceholder: fillString(cfg.SearchPlaceholder, d.searchPlaceholder),
-		noMatches:         fillString(cfg.NoMatches, d.noMatches),
-		moreCount:         resolveFunc(cfg.MoreCount, d.moreCount, customFuncMoreCount, &custom),
-		selectSummary:     resolveFunc(cfg.SelectSummary, d.selectSummary, customFuncSelectSummary, &custom),
-		removeItem:        resolveFunc(cfg.RemoveItem, d.removeItem, customFuncRemoveItem, &custom),
-		pinToStart:        fillString(cfg.PinToStart, d.pinToStart),
-		pinToEnd:          fillString(cfg.PinToEnd, d.pinToEnd),
-		unpin:             fillString(cfg.Unpin, d.unpin),
-		moveLeft:          fillString(cfg.MoveLeft, d.moveLeft),
-		moveRight:         fillString(cfg.MoveRight, d.moveRight),
-		resetColumns:      fillString(cfg.ResetColumns, d.resetColumns),
-		sortAscending:     fillString(cfg.SortAscending, d.sortAscending),
-		sortDescending:    fillString(cfg.SortDescending, d.sortDescending),
-		resizeColumn:      resolveFunc(cfg.ResizeColumn, d.resizeColumn, customFuncResizeColumn, &custom),
-		sortPriority:      resolveFunc(cfg.SortPriority, d.sortPriority, customFuncSortPriority, &custom),
-		dragItemsCount:    resolveFunc(cfg.DragItemsCount, d.dragItemsCount, customFuncDragItemsCount, &custom),
-
-		customFuncs: custom,
+	if cfg.RangeSliderStart != nil {
+		data.rangeSliderStart = cfg.RangeSliderStart
+		data.customFuncs |= customFuncRangeSliderStart
 	}
-	if custom == 0 && stringFieldsEqual(&data, d) {
+	if cfg.RangeSliderEnd != nil {
+		data.rangeSliderEnd = cfg.RangeSliderEnd
+		data.customFuncs |= customFuncRangeSliderEnd
+	}
+	if cfg.TooltipShortcut != nil {
+		data.tooltipShortcut = cfg.TooltipShortcut
+		data.customFuncs |= customFuncTooltipShortcut
+	}
+	if cfg.CloseTab != nil {
+		data.closeTab = cfg.CloseTab
+		data.customFuncs |= customFuncCloseTab
+	}
+	if cfg.ResizePane != nil {
+		data.resizePane = cfg.ResizePane
+		data.customFuncs |= customFuncResizePane
+	}
+	if cfg.MovedItemAnnouncement != nil {
+		data.movedItemAnnouncement = cfg.MovedItemAnnouncement
+		data.customFuncs |= customFuncMovedItemAnnouncement
+	}
+	if cfg.ColorFormat != nil {
+		data.colorFormat = cfg.ColorFormat
+		data.customFuncs |= customFuncColorFormat
+	}
+	if cfg.ColorSaturationBrightness != nil {
+		data.colorSaturationBrightness = cfg.ColorSaturationBrightness
+		data.customFuncs |= customFuncColorSaturationBrightness
+	}
+	if cfg.Degrees != nil {
+		data.degrees = cfg.Degrees
+		data.customFuncs |= customFuncDegrees
+	}
+	if cfg.MoreCount != nil {
+		data.moreCount = cfg.MoreCount
+		data.customFuncs |= customFuncMoreCount
+	}
+	if cfg.SelectSummary != nil {
+		data.selectSummary = cfg.SelectSummary
+		data.customFuncs |= customFuncSelectSummary
+	}
+	if cfg.RemoveItem != nil {
+		data.removeItem = cfg.RemoveItem
+		data.customFuncs |= customFuncRemoveItem
+	}
+	if cfg.ResizeColumn != nil {
+		data.resizeColumn = cfg.ResizeColumn
+		data.customFuncs |= customFuncResizeColumn
+	}
+	if cfg.SortPriority != nil {
+		data.sortPriority = cfg.SortPriority
+		data.customFuncs |= customFuncSortPriority
+	}
+	if cfg.DragItemsCount != nil {
+		data.dragItemsCount = cfg.DragItemsCount
+		data.customFuncs |= customFuncDragItemsCount
+	}
+
+	if data.customFuncs == 0 && stringFieldsEqual(&data, d) {
 		return StringSet{data: d}
 	}
 	return StringSet{data: &data}

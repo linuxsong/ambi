@@ -5,6 +5,7 @@ package x11
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"unicode/utf8"
 	"unsafe"
@@ -200,41 +201,20 @@ func (w *window) createOnTheSpotIC() uintptr {
 		cPtr(xnPreeditAttributes), uintptr(list), 0)
 }
 
-type x11IMEOpFrame struct {
-	session   uint64
-	targetRev uint64
-	muteEcho  bool
-}
-
-func (w *window) withIMEOp(session, targetRev uint64, muteEcho bool, fn func()) {
-	w.activeOp = append(w.activeOp, x11IMEOpFrame{
-		session:   session,
-		targetRev: targetRev,
-		muteEcho:  muteEcho,
-	})
-	defer func() {
-		if n := len(w.activeOp); n > 0 {
-			w.activeOp = w.activeOp[:n-1]
-		}
-	}()
+func (w *window) withIMMute(fn func()) {
+	w.imMuteDepth++
+	defer func() { w.imMuteDepth-- }()
 	fn()
 }
 
-func (w *window) currentIMEOpMute() bool {
-	return w.closed || !w.focused || !w.textActive || w.textSession == 0 || w.secure || w.ximPreeditIgnored()
+func (w *window) preeditSessionActive() bool {
+	return !w.closed && w.textActive && w.textSession != 0 && !w.secure && !w.ximPreeditIgnored()
 }
 
-// resolveIMEEnvelope resolves the active XIM attribution envelope from
-// w.activeOp. An empty stack or muted frame always fails closed (D4676 P0-3).
-func (w *window) resolveIMEEnvelope() (x11IMEOpFrame, bool) {
-	if len(w.activeOp) == 0 {
-		return x11IMEOpFrame{}, false
-	}
-	top := w.activeOp[len(w.activeOp)-1]
-	if top.muteEcho || top.session == 0 || w.closed || w.secure || w.ximPreeditIgnored() {
-		return x11IMEOpFrame{}, false
-	}
-	return top, true
+// ximAcceptsPreedit reports whether synchronous XIM preedit callbacks are
+// accepted for w's currently focused IME session (D4679).
+func (w *window) ximAcceptsPreedit() bool {
+	return w.imCommitEligible() && w.imMuteDepth == 0
 }
 
 func (w *window) updatePreedit(text []rune, caret int, fromXIM bool, session, rev uint64) {
@@ -257,18 +237,17 @@ func (w *window) ximPreeditIgnored() bool {
 }
 
 func (w *window) ximPreeditReset() {
-	env, ok := w.resolveIMEEnvelope()
-	if !ok {
+	if !w.ximAcceptsPreedit() {
 		return
 	}
-	w.updatePreedit(nil, 0, true, env.session, env.targetRev)
+	w.updatePreedit(nil, 0, true, w.textSession, w.textTargetRev)
 }
 
 func (w *window) drawPreedit(d *ximPreeditDraw) {
-	env, ok := w.resolveIMEEnvelope()
-	if !ok {
+	if !w.ximAcceptsPreedit() {
 		return
 	}
+	session, rev := w.textSession, w.textTargetRev
 	if imTraceOn {
 		t := "<nil>"
 		if d.text != nil {
@@ -283,19 +262,18 @@ func (w *window) drawPreedit(d *ximPreeditDraw) {
 	if t := d.text; t != nil {
 		if t.str == nil && t.length > 0 {
 			// Only the feedback (highlighting) changed.
-			w.updatePreedit(w.preedit, int(d.caret), true, env.session, env.targetRev)
+			w.updatePreedit(w.preedit, int(d.caret), true, session, rev)
 			return
 		}
 		repl = ximTextRunes(t)
 	}
 	text := make([]rune, 0, n-(end-first)+len(repl))
 	text = append(append(append(text, w.preedit[:first]...), repl...), w.preedit[end:]...)
-	w.updatePreedit(text, int(d.caret), true, env.session, env.targetRev)
+	w.updatePreedit(text, int(d.caret), true, session, rev)
 }
 
 func (w *window) movePreeditCaret(d *ximPreeditCaret) {
-	env, ok := w.resolveIMEEnvelope()
-	if !ok {
+	if !w.ximAcceptsPreedit() {
 		return
 	}
 	imTrace("cb caret position=%d direction=%d", d.position, d.direction)
@@ -312,7 +290,7 @@ func (w *window) movePreeditCaret(d *ximPreeditCaret) {
 	case ximAbsolutePosition:
 		pos = int(d.position)
 	}
-	w.updatePreedit(w.preedit, pos, true, env.session, env.targetRev)
+	w.updatePreedit(w.preedit, pos, true, w.textSession, w.textTargetRev)
 	d.position = int32(w.preeditCaret) // the input method reads the result back
 }
 
@@ -355,18 +333,37 @@ func (w *window) clearPreeditSilent() {
 	w.preeditRev = 0
 }
 
+func (w *window) hasOwnedNonEmptyPreedit() bool {
+	if len(w.preedit) == 0 || !w.preeditSessionActive() {
+		return false
+	}
+	if w.preeditDirty {
+		return w.preeditSession == w.textSession && w.preeditRev == w.textTargetRev
+	}
+	return w.preeditSession == w.textSession
+}
+
+// captureIMResetPreedit snapshots an active non-empty preedit owned by w's
+// current session before IM loss or reopen clears local state silently.
+func (w *window) captureIMResetPreedit() {
+	if w.imResetClearSession == 0 && w.hasOwnedNonEmptyPreedit() {
+		w.imResetClearSession = w.textSession
+	}
+	w.clearPreeditSilent()
+}
+
 func (w *window) preeditOwnerMatches() bool {
 	return w.preeditSession != 0 &&
 		w.preeditSession == w.textSession &&
 		w.preeditRev == w.textTargetRev &&
-		w.textActive && !w.secure && !w.ximPreeditIgnored()
+		w.preeditSessionActive()
 }
 
 // deliverPreedit reports changed compositions to the handlers. It runs from
 // the event loop, outside Xlib calls, verifying envelope ownership and
-// consuming dirty state before invoking Handler.Preedit (D4676 P0-3).
+// consuming dirty state before invoking Handler.Preedit (D4676 P0-3, D4679).
 func (p *plat) deliverPreedit() {
-	for _, w := range p.order {
+	for _, w := range slices.Clone(p.order) {
 		if !w.preeditDirty || w.closed {
 			continue
 		}
@@ -381,8 +378,10 @@ func (p *plat) deliverPreedit() {
 		ev := x11PreeditEvent(w.preeditSession, s, caret)
 		w.preeditDirty = false
 		w.preeditFromXIM = false
-		w.preeditSession = 0
 		w.preeditRev = 0
+		if s == "" {
+			w.preeditSession = 0
+		}
 		imTrace("preedit window=%d text=%q caret=%d", w.id, s, caret)
 		w.h.Preedit(ev)
 	}

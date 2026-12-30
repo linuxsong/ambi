@@ -172,15 +172,16 @@ type window struct {
 	downClicks           [platform.PointerButtonCount]int // click count of the press, repeated on release
 	motionTime           uint64                           // server time of the earliest MotionNotify coalesced into the next one; 0 when none
 
-	textActive    bool
-	textID        string          // optional accessibility semantic ID
-	textSession   uint64          // process-wide monotonic non-zero IME session token (D4676)
-	textTargetRev uint64          // monotonic IME target binding/lifecycle epoch
-	activeOp      []x11IMEOpFrame // attribution envelope stack for XFilterEvent and XIC calls (D4676 P0-3)
-	secure        bool            // the active field is a password field: keys bypass the input method
-	icFocused     bool
-	spotValid     bool   // spot has been sent to the current ic
-	spot          xPoint // IME spot of the active text field (physical pixels)
+	textActive          bool
+	textID              string // optional accessibility semantic ID
+	textSession         uint64 // process-wide monotonic non-zero IME session token (D4676)
+	textTargetRev       uint64 // monotonic IME target binding/lifecycle epoch
+	imMuteDepth         int    // nesting depth of muted XIC lifecycle calls (D4679)
+	imResetClearSession uint64 // non-zero session captured on imLost/reopenIM awaiting one empty PreeditEvent
+	secure              bool   // the active field is a password field: keys bypass the input method
+	icFocused           bool
+	spotValid           bool   // spot has been sent to the current ic
+	spot                xPoint // IME spot of the active text field (physical pixels)
 	// Requests that wait for the input method's reply, issued by syncIM
 	// (see there) rather than where they arise.
 	focusPending, resetPending, spotPending bool
@@ -588,11 +589,11 @@ func (w *window) createIC() {
 	p := w.p
 	w.textTargetRev++
 	w.icFocused, w.spotValid = false, false
-	w.clearPreedit()
+	w.clearPreeditSilent()
 	if p.im == 0 {
 		return
 	}
-	w.withIMEOp(0, w.textTargetRev, true, func() {
+	w.withIMMute(func() {
 		p.imCall("create context", func() {
 			if p.imStyle&ximPreeditCallbacks != 0 {
 				if w.ic = w.createOnTheSpotIC(); w.ic == 0 {
@@ -613,7 +614,7 @@ func (w *window) createIC() {
 	}
 	imTrace("ic window=%d style=%s", w.id, styleName(p.imStyle))
 	filter := new(uint64) // C long; heap-allocated because C writes through it
-	w.withIMEOp(0, w.textTargetRev, true, func() {
+	w.withIMMute(func() {
 		p.imCall("create context", func() {
 			if p.x.getICValues(w.ic, cPtr(xnFilterEvents), filter, 0) == 0 {
 				p.x.selectInput(p.dpy, w.id, windowEventMask|int64(*filter))
@@ -630,7 +631,7 @@ func (w *window) destroyIC() {
 	w.textTargetRev++
 	if w.ic != 0 {
 		if !w.p.skipNativeCleanup() && w.p.x != nil && w.p.x.destroyIC != nil {
-			w.withIMEOp(0, w.textTargetRev, true, func() {
+			w.withIMMute(func() {
 				w.p.imCall("destroy context", func() { w.p.x.destroyIC(w.ic) })
 			})
 		}
@@ -639,7 +640,7 @@ func (w *window) destroyIC() {
 	w.icFocused, w.spotValid = false, false
 	w.focusPending, w.resetPending, w.spotPending = false, false, false
 	w.resetDraining = false
-	w.clearPreedit()
+	w.clearPreeditSilent()
 }
 
 // Target implements platform.Window.
@@ -1057,17 +1058,13 @@ func (w *window) SetCursor(c platform.Cursor) {
 	}
 }
 
-// SetTextInput implements platform.Window. It places the IME spot below the
-// caret (or, unknown, the bottom-left of the field), focuses the input
-// context and drops the composition when the field changes. Password
-// fields (Secure) keep the input method out: the context is unfocused and
-// key events are neither filtered by it nor decoded through it, so the
-// input method never sees the keystrokes and shows no preedit or
-// candidates. The reset and the spot are sent by syncIM.
 // SetTextInput implements platform.Window. It copies needed fields by value,
 // places the IME spot below the caret (or, unknown, the bottom-left of the
 // field), focuses the input context for non-zero non-secure sessions, and
-// silently retires any previous composition when the session changes (D4676).
+// silently retires any previous composition when the session or secure state
+// changes (D4676). Password fields (Secure) keep the input method out: the
+// context is unfocused and key events bypass XFilterEvent and XIC decoding.
+// The reset and spot requests are sent by syncIM.
 func (w *window) SetTextInput(ti *platform.TextInput) {
 	if w.closed {
 		return
@@ -1082,6 +1079,7 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 			w.id, w.textID, id, w.textSession, session, secure)
 		w.textTargetRev++
 		w.resetPending = w.ic != 0
+		w.imResetClearSession = 0
 		w.clearPreeditSilent()
 	}
 	w.textActive = session != 0
@@ -1133,7 +1131,7 @@ func (w *window) syncIM() {
 	}
 	if w.resetPending {
 		if w.ic != 0 {
-			w.withIMEOp(0, w.textTargetRev, true, func() {
+			w.withIMMute(func() {
 				p.imCall("reset", func() {
 					if s := p.x.mbResetIC(w.ic); s != nil {
 						p.x.free(s)
@@ -1170,9 +1168,7 @@ func (w *window) applySpot() {
 	}
 	// Input methods that ignore the spot for this style report failure;
 	// that is harmless.
-	w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
-		p.imCall("spot", func() { p.x.setICValues(w.ic, cPtr(xnPreeditAttributes), list, 0) })
-	})
+	p.imCall("spot", func() { p.x.setICValues(w.ic, cPtr(xnPreeditAttributes), list, 0) })
 	p.x.free(list)
 }
 
@@ -1194,12 +1190,10 @@ func (w *window) applyICFocus() {
 	imTrace("focus window=%d ic=%v", w.id, want)
 	// Both wait for a reply (Xlib asks for the filter events first).
 	if want {
-		w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
-			w.p.imCall("focus", func() { w.p.x.setICFocus(w.ic) })
-		})
+		w.p.imCall("focus", func() { w.p.x.setICFocus(w.ic) })
 		return
 	}
-	w.withIMEOp(0, w.textTargetRev, true, func() {
+	w.withIMMute(func() {
 		w.p.imCall("focus", func() { w.p.x.unsetICFocus(w.ic) })
 	})
 }
@@ -1484,6 +1478,7 @@ func (w *window) retire() {
 		w.accessibility.adapter.Close()
 		w.accessibility = nil
 	}
+	w.imResetClearSession = 0
 	w.destroyIC()
 }
 
@@ -1921,7 +1916,7 @@ func (p *plat) baseKeysym(e *xKeyEvent) uint32 {
 }
 
 func (w *window) imCommitEligible() bool {
-	return !w.closed && w.focused && w.textActive && w.textSession != 0 && !w.secure && !w.resetPending && !w.resetDraining
+	return w.focused && w.preeditSessionActive()
 }
 
 func (w *window) acceptsIMCommit() bool {
@@ -1947,6 +1942,7 @@ func (w *window) keyPress(ev *xEvent) {
 			// A commit ends the composition atomically without sending a
 			// separate Preedit("") first (D4672). ibus-x11 does not clear
 			// preedit after committing, so clear local state before IMECommit.
+			w.imResetClearSession = 0
 			if len(w.preedit) > 0 || w.preeditDirty {
 				w.clearPreeditSilent()
 			}

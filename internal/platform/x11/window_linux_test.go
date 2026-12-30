@@ -124,6 +124,7 @@ type preeditEnvelopeHandler struct {
 	platform.Handler
 	events    []platform.PreeditEvent
 	onPreedit func(platform.PreeditEvent)
+	closed    int
 }
 
 func (h *preeditEnvelopeHandler) Preedit(ev platform.PreeditEvent) {
@@ -133,7 +134,39 @@ func (h *preeditEnvelopeHandler) Preedit(ev platform.PreeditEvent) {
 	}
 }
 
-func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
+func (h *preeditEnvelopeHandler) Closed() { h.closed++ }
+
+func newX11ReopenTestPlat(onCreateIC func()) *plat {
+	return &plat{
+		scale:   1,
+		im:      0x10,
+		windows: make(map[uint64]*window),
+		x: &xlibAPI{
+			setLocaleModifiers: func(string) uintptr { return 1 },
+			openIM:             func(uintptr, uintptr, uintptr, uintptr) uintptr { return 0x20 },
+			closeIM:            func(uintptr) int32 { return 0 },
+			getIMValues:        func(uintptr, uintptr, *unsafe.Pointer, uintptr) uintptr { return 1 },
+			setIMValues:        func(uintptr, uintptr, unsafe.Pointer, uintptr) uintptr { return 0 },
+			malloc:             func(uintptr) unsafe.Pointer { return unsafe.Pointer(new(xPoint)) },
+			createIC: func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr {
+				if onCreateIC != nil {
+					onCreateIC()
+				}
+				return 0x30
+			},
+			getICValues:   func(uintptr, uintptr, *uint64, uintptr) uintptr { return 1 },
+			destroyIC:     func(uintptr) {},
+			unsetICFocus:  func(uintptr) {},
+			setICFocus:    func(uintptr) {},
+			unmapWindow:   func(uintptr, uint64) int32 { return 0 },
+			destroyWindow: func(uintptr, uint64) int32 { return 0 },
+			flush:         func(uintptr) int32 { return 0 },
+			eventsQueued:  func(uintptr, int32) int32 { return 0 },
+		},
+	}
+}
+
+func TestX11XIMAcceptsPreeditAndConsumeBeforeDeliver(t *testing.T) {
 	rawA := []byte("拼\x00")
 	drawA := &ximPreeditDraw{
 		caret: 1,
@@ -146,21 +179,12 @@ func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
 	}
 
 	var onFilter func()
-	p := &plat{
-		scale:   1,
-		windows: make(map[uint64]*window),
-		x: &xlibAPI{
-			filterEvent: func(*xEvent, uint64) int32 {
-				if onFilter != nil {
-					onFilter()
-				}
-				return 1
-			},
-			unsetICFocus: func(uintptr) {},
-			setICFocus:   func(uintptr) {},
-			destroyIC:    func(uintptr) {},
-			eventsQueued: func(uintptr, int32) int32 { return 0 },
-		},
+	p := newX11ReopenTestPlat(nil)
+	p.x.filterEvent = func(*xEvent, uint64) int32 {
+		if onFilter != nil {
+			onFilter()
+		}
+		return 1
 	}
 	h := &preeditEnvelopeHandler{}
 	w := &window{p: p, h: h, id: 100, ic: 1, icFocused: true, focused: true}
@@ -169,15 +193,40 @@ func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
 	w.SetTextInput(&platform.TextInput{Session: 10})
 	w.resetPending = false
 
-	// 1. Empty activeOp stack fails closed (never falls back to mutable w.textSession, P0-3).
-	w.drawPreedit(drawA)
-	w.movePreeditCaret(&ximPreeditCaret{direction: ximForwardChar})
-	w.ximPreeditReset()
-	if w.preeditDirty || len(w.preedit) != 0 {
-		t.Fatalf("empty activeOp stack accepted XIM callback: dirty=%v preedit=%q", w.preeditDirty, string(w.preedit))
+	// 1. Verify every condition of ximAcceptsPreedit().
+	if !w.ximAcceptsPreedit() {
+		t.Fatal("active focused window should accept XIM preedit")
+	}
+	for _, tc := range []struct {
+		name  string
+		apply func()
+		undo  func()
+	}{
+		{"closed", func() { w.closed = true }, func() { w.closed = false }},
+		{"unfocused", func() { w.focused = false }, func() { w.focused = true }},
+		{"inactive", func() { w.textActive = false }, func() { w.textActive = true }},
+		{"zeroSession", func() { w.textSession = 0 }, func() { w.textSession = 10 }},
+		{"secure", func() { w.secure = true }, func() { w.secure = false }},
+		{"muted", func() { w.imMuteDepth = 1 }, func() { w.imMuteDepth = 0 }},
+		{"resetPending", func() { w.resetPending = true }, func() { w.resetPending = false }},
+		{"resetDraining", func() { w.resetDraining = true }, func() { w.resetDraining = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.apply()
+			defer tc.undo()
+			if w.ximAcceptsPreedit() {
+				t.Fatalf("ximAcceptsPreedit() = true under %s, want false", tc.name)
+			}
+			w.drawPreedit(drawA)
+			w.movePreeditCaret(&ximPreeditCaret{direction: ximForwardChar})
+			w.ximPreeditReset()
+			if w.preeditDirty || len(w.preedit) != 0 {
+				t.Fatalf("%s accepted XIM callback: dirty=%v preedit=%q", tc.name, w.preeditDirty, string(w.preedit))
+			}
+		})
 	}
 
-	// 2. XFilterEvent pushes live envelope; deliverPreedit consumes dirty state before
+	// 2. XFilterEvent updates preedit; deliverPreedit consumes dirty state before
 	//    invoking Handler.Preedit so reentrant SetTextInput is never clobbered.
 	var ev xEvent
 	ev.any().Type = evKeyPress
@@ -187,7 +236,7 @@ func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
 	}
 	var sawConsumed bool
 	h.onPreedit = func(pe platform.PreeditEvent) {
-		sawConsumed = !w.preeditDirty && w.preeditSession == 0 && w.preeditRev == 0
+		sawConsumed = !w.preeditDirty && w.preeditRev == 0 && w.preeditSession == 10
 		w.SetTextInput(&platform.TextInput{Session: 11})
 		w.resetPending = false
 	}
@@ -211,7 +260,7 @@ func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
 			h.events, w.preeditDirty, w.preeditSession, w.textSession)
 	}
 
-	// 4. Muted XIC operations (unsetICFocus, destroyIC) reject synchronous XIM callbacks.
+	// 4. Muted XIC operations (unsetICFocus, destroyIC, createIC) reject synchronous XIM callbacks.
 	p.x.unsetICFocus = func(uintptr) { w.drawPreedit(drawA) }
 	w.focused = false
 	w.applyICFocus()
@@ -219,12 +268,230 @@ func TestX11ActiveOpEnvelopeAndConsumeBeforeDeliver(t *testing.T) {
 	if len(h.events) != 0 || w.preeditDirty {
 		t.Fatalf("muted unsetICFocus accepted XIM draw: events=%+v dirty=%v", h.events, w.preeditDirty)
 	}
+	w.focused = true
 	p.x.destroyIC = func(uintptr) { w.drawPreedit(drawA) }
 	w.destroyIC()
 	p.deliverPreedit()
 	if len(h.events) != 0 || w.preeditDirty {
 		t.Fatalf("muted destroyIC accepted XIM draw: events=%+v dirty=%v", h.events, w.preeditDirty)
 	}
+	p.x.unsetICFocus = func(uintptr) {}
+	p.x.createIC = func(uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr) uintptr {
+		w.drawPreedit(drawA)
+		return 0x40
+	}
+	w.createIC()
+	p.deliverPreedit()
+	if len(h.events) != 0 || w.preeditDirty {
+		t.Fatalf("muted createIC accepted XIM draw: events=%+v dirty=%v", h.events, w.preeditDirty)
+	}
+}
+
+func TestX11BypassIMSecureIndependentOfTextActive(t *testing.T) {
+	filterCalls := 0
+	p := newX11ReopenTestPlat(nil)
+	p.x.filterEvent = func(*xEvent, uint64) int32 {
+		filterCalls++
+		return 1
+	}
+	p.x.lookupString = func(*xEvent, *byte, int32, *uint64, uintptr) int32 { return 0 }
+	p.x.keycodeToKeysym = func(uintptr, uint8, int32, int32) uint64 { return 0 }
+	h := &preeditEnvelopeHandler{}
+	w := &window{p: p, h: h, id: 101, ic: 1, focused: true}
+	p.windows[w.id] = w
+	p.order = []*window{w}
+
+	// ActiveIMESession returns 0 for Secure:true, so textActive is false while secure is true.
+	w.SetTextInput(&platform.TextInput{Session: 1, Secure: true})
+	if w.textActive || !w.secure {
+		t.Fatalf("secure field state mismatch: textActive=%v secure=%v", w.textActive, w.secure)
+	}
+
+	var keyEv xEvent
+	ke := eventAs[xKeyEvent](&keyEv)
+	ke.Type = evKeyPress
+	ke.Window = w.id
+	ke.Keycode = 38
+	if !p.bypassIM(&keyEv) {
+		t.Fatal("bypassIM = false for secure field with textActive=false, want true")
+	}
+	p.dispatch(&keyEv)
+	if filterCalls != 0 {
+		t.Fatalf("secure key event reached XFilterEvent (%d calls)", filterCalls)
+	}
+
+	// Keycode == 0 (synthetic IM commit) still passes through XFilterEvent.
+	ke.Keycode = 0
+	if p.bypassIM(&keyEv) {
+		t.Fatal("bypassIM = true for synthetic IM commit (keycode 0), want false")
+	}
+
+	// Non-secure field does not bypass IM.
+	ke.Keycode = 38
+	w.SetTextInput(&platform.TextInput{Session: 2, Secure: false})
+	if p.bypassIM(&keyEv) {
+		t.Fatal("bypassIM = true for non-secure field, want false")
+	}
+}
+
+func TestX11DeliverPreeditCloseMutatesOrder(t *testing.T) {
+	rawA := []byte("甲\x00")
+	drawA := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&rawA[0])}}
+	rawB := []byte("乙\x00")
+	drawB := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&rawB[0])}}
+
+	t.Run("closeSelfKeepsDeliveringSibling", func(t *testing.T) {
+		p := newX11ReopenTestPlat(nil)
+		h1 := &preeditEnvelopeHandler{}
+		h2 := &preeditEnvelopeHandler{}
+		w1 := &window{p: p, h: h1, id: 201, ic: 1, focused: true}
+		w2 := &window{p: p, h: h2, id: 202, ic: 2, focused: true}
+		p.windows[w1.id] = w1
+		p.windows[w2.id] = w2
+		p.order = []*window{w1, w2}
+		w1.SetTextInput(&platform.TextInput{Session: 21})
+		w2.SetTextInput(&platform.TextInput{Session: 22})
+		w1.resetPending, w2.resetPending = false, false
+		w1.drawPreedit(drawA)
+		w2.drawPreedit(drawB)
+
+		h1.onPreedit = func(platform.PreeditEvent) { w1.Close() }
+		p.deliverPreedit()
+
+		if !w1.closed || len(p.order) != 1 || p.order[0] != w2 {
+			t.Fatalf("w1 close did not update p.order: closed=%v order=%d", w1.closed, len(p.order))
+		}
+		if len(h1.events) != 1 || h1.events[0].Text != "甲" || len(h2.events) != 1 || h2.events[0].Text != "乙" {
+			t.Fatalf("deliverPreedit skipped sibling after Close: h1=%+v h2=%+v", h1.events, h2.events)
+		}
+	})
+
+	t.Run("closeSiblingSkipsClosedTarget", func(t *testing.T) {
+		p := newX11ReopenTestPlat(nil)
+		h1 := &preeditEnvelopeHandler{}
+		h2 := &preeditEnvelopeHandler{}
+		w1 := &window{p: p, h: h1, id: 203, ic: 1, focused: true}
+		w2 := &window{p: p, h: h2, id: 204, ic: 2, focused: true}
+		p.windows[w1.id] = w1
+		p.windows[w2.id] = w2
+		p.order = []*window{w1, w2}
+		w1.SetTextInput(&platform.TextInput{Session: 23})
+		w2.SetTextInput(&platform.TextInput{Session: 24})
+		w1.resetPending, w2.resetPending = false, false
+		w1.drawPreedit(drawA)
+		w2.drawPreedit(drawB)
+
+		h1.onPreedit = func(platform.PreeditEvent) { w2.Close() }
+		p.deliverPreedit()
+
+		if len(h1.events) != 1 || len(h2.events) != 0 || !w2.closed {
+			t.Fatalf("closed sibling still received preedit: h1=%+v h2=%+v closed=%v", h1.events, h2.events, w2.closed)
+		}
+	})
+}
+
+func TestX11IMLostAndReopenPreeditBarrier(t *testing.T) {
+	raw := []byte("拼\x00")
+	draw := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&raw[0])}}
+
+	setupActive := func(onCreateIC func()) (*plat, *window, *preeditEnvelopeHandler) {
+		p := newX11ReopenTestPlat(onCreateIC)
+		h := &preeditEnvelopeHandler{}
+		w := &window{p: p, h: h, id: 300, ic: 1, icFocused: true, focused: true}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+		w.SetTextInput(&platform.TextInput{Session: 30})
+		w.resetPending = false
+		w.drawPreedit(draw)
+		p.deliverPreedit()
+		if len(h.events) != 1 || h.events[0].Text != "拼" {
+			t.Fatalf("setup preedit failed: %+v", h.events)
+		}
+		h.events = nil
+		return p, w, h
+	}
+
+	t.Run("directReopenWithoutIMLost", func(t *testing.T) {
+		p, _, h := setupActive(nil)
+		p.reopenIM()
+		if len(h.events) != 1 || h.events[0].Session != 30 || h.events[0].Text != "" {
+			t.Fatalf("direct reopenIM events = %+v, want single empty PreeditEvent for Session 30", h.events)
+		}
+		// Subsequent deliverPreedit and reopenIM without composition emit nothing.
+		p.deliverPreedit()
+		p.reopenIM()
+		if len(h.events) != 1 {
+			t.Fatalf("extra empty PreeditEvent emitted: %+v", h.events)
+		}
+	})
+
+	t.Run("imLostDispatchThenReopenSingleEmpty", func(t *testing.T) {
+		p, w, h := setupActive(nil)
+		p.x.filterEvent = func(*xEvent, uint64) int32 {
+			p.imLost()
+			return 1
+		}
+		var ev xEvent
+		ev.any().Type = evKeyPress
+		ev.any().Window = w.id
+		p.dispatch(&ev)
+		if len(h.events) != 0 {
+			t.Fatalf("imLost + dispatch delivered early empty preedit: %+v", h.events)
+		}
+		if !p.imReopen || w.imResetClearSession != 30 {
+			t.Fatalf("imLost state mismatch: imReopen=%v captured=%d", p.imReopen, w.imResetClearSession)
+		}
+		p.reopenIM()
+		p.deliverPreedit()
+		if len(h.events) != 1 || h.events[0].Session != 30 || h.events[0].Text != "" {
+			t.Fatalf("imLost -> reopenIM events = %+v, want exactly one empty PreeditEvent(30)", h.events)
+		}
+	})
+
+	t.Run("reopenReentrantSessionMutationDropsClear", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			mutate func(*window)
+		}{
+			{"switchSession", func(w *window) { w.SetTextInput(&platform.TextInput{Session: 31}) }},
+			{"clearTextInput", func(w *window) { w.SetTextInput(nil) }},
+			{"switchSecure", func(w *window) { w.SetTextInput(&platform.TextInput{Session: 31, Secure: true}) }},
+			{"closeWindow", func(w *window) { w.Close() }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var target *window
+				p, w, h := setupActive(func() {
+					if target != nil {
+						tc.mutate(target)
+					}
+				})
+				target = w
+				p.imLost()
+				p.reopenIM()
+				p.deliverPreedit()
+				if len(h.events) != 0 {
+					t.Fatalf("%s leaked stale empty PreeditEvent: %+v", tc.name, h.events)
+				}
+			})
+		}
+	})
+
+	t.Run("staleDirtyRevNotCapturedOnIMLost", func(t *testing.T) {
+		p := newX11ReopenTestPlat(nil)
+		h := &preeditEnvelopeHandler{}
+		w := &window{p: p, h: h, id: 305, ic: 1, icFocused: true, focused: true}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+		w.SetTextInput(&platform.TextInput{Session: 35})
+		w.resetPending = false
+		w.drawPreedit(draw)
+		w.textTargetRev++ // dirty preedit now belongs to an older rev
+		p.imLost()
+		p.reopenIM()
+		if len(h.events) != 0 {
+			t.Fatalf("stale dirty rev leaked empty PreeditEvent: %+v", h.events)
+		}
+	})
 }
 
 func TestX11TrayPanelOcclusionWake(t *testing.T) {

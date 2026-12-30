@@ -5,6 +5,7 @@ package x11
 import (
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 	"unsafe"
@@ -252,16 +253,43 @@ func (p *plat) openIM() {
 	imTrace("open: preferred=%v style=%s", p.imPreferred, styleName(p.imStyle))
 }
 
+func (p *plat) captureIMResetPreedits() {
+	for _, w := range p.order {
+		w.captureIMResetPreedit()
+	}
+}
+
+// flushIMResetPreedits queues and delivers at most one empty PreeditEvent
+// per window whose active composition was cleared by imLost/reopenIM, using
+// each window's post-reopen textTargetRev (D4679).
+func (p *plat) flushIMResetPreedits() {
+	for _, w := range p.order {
+		sess := w.imResetClearSession
+		w.imResetClearSession = 0
+		if sess == 0 || w.textSession != sess || !w.preeditSessionActive() {
+			continue
+		}
+		w.preedit = nil
+		w.preeditCaret = 0
+		w.preeditDirty = true
+		w.preeditFromXIM = false
+		w.preeditSession = sess
+		w.preeditRev = w.textTargetRev
+	}
+	p.deliverPreedit()
+}
+
 // imLost runs from XNDestroyCallback: Xlib is about to free the input
-// method and all of its contexts. Only forget the handles here; the loop
-// reopens an input method afterwards.
+// method and all of its contexts. Snapshot active compositions and forget
+// the handles here; reopenIM recreates contexts and delivers one empty
+// PreeditEvent barrier once done.
 func (p *plat) imLost() {
 	imTrace("lost")
 	p.im, p.imPreferred, p.imReopen = 0, false, true
+	p.captureIMResetPreedits()
 	for _, w := range p.order {
 		w.textTargetRev++
 		w.ic, w.icFocused, w.spotValid = 0, false, false
-		w.clearPreedit()
 	}
 }
 
@@ -273,11 +301,14 @@ func (p *plat) reopenIM() {
 		return
 	}
 	p.imReopen = false
-	for _, w := range p.order {
+	p.captureIMResetPreedits()
+	for _, w := range slices.Clone(p.order) {
 		if p.ffiTripped() {
 			return
 		}
-		w.destroyIC()
+		if !w.closed {
+			w.destroyIC()
+		}
 		if p.ffiTripped() {
 			return
 		}
@@ -293,13 +324,16 @@ func (p *plat) reopenIM() {
 	if p.ffiTripped() {
 		return
 	}
-	for _, w := range p.order {
+	for _, w := range slices.Clone(p.order) {
 		if p.ffiTripped() {
 			return
 		}
-		w.createIC()
+		if !w.closed {
+			w.createIC()
+		}
 		if p.ffiTripped() {
 			return
 		}
 	}
+	p.flushIMResetPreedits()
 }

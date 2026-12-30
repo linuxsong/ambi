@@ -632,14 +632,7 @@ func (p *plat) dispatch(ev *xEvent) {
 		}
 		return
 	}
-	var consumed bool
-	if w := p.windows[ev.any().Window]; w != nil {
-		w.withIMEOp(w.textSession, w.textTargetRev, w.currentIMEOpMute(), func() {
-			consumed = p.x.filterEvent(ev, 0) != 0
-		})
-	} else {
-		consumed = p.x.filterEvent(ev, 0) != 0
-	}
+	consumed := p.x.filterEvent(ev, 0) != 0
 	if p.ffiTripped() {
 		return
 	}
@@ -697,18 +690,18 @@ func (p *plat) syncIM() {
 	}
 }
 
-// bypassIM reports whether ev is a key event for a window whose active text
-// field is a password field: it must not reach the input method (which
-// would see the keystrokes, compose them and show candidates), so it skips
-// XFilterEvent. Commits from the input method (keycode 0) still pass
-// through the filter, which Xlib uses to track them.
+// bypassIM reports whether ev is a key event for a window currently focused
+// on a password field (w.secure, independent of w.textActive because
+// ActiveIMESession returns 0 for Secure fields): it must not reach the input
+// method, so it skips XFilterEvent. Commits from the input method (keycode 0)
+// still pass through the filter, which Xlib uses to track them.
 func (p *plat) bypassIM(ev *xEvent) bool {
 	a := ev.any()
 	if a.Type != evKeyPress && a.Type != evKeyRelease || eventAs[xKeyEvent](ev).Keycode == 0 {
 		return false
 	}
 	w := p.windows[a.Window]
-	return w != nil && w.secure && w.textActive
+	return w != nil && w.secure
 }
 
 // nextFrame returns when the earliest requested frame is due, and whether

@@ -662,7 +662,11 @@ func (s *webHostState) takeClearAll() (webHostSyncPatch, bool) {
 	if !ok {
 		return webHostSyncPatch{}, false
 	}
-	return webHostSyncPatch{syncSeq: seq, clearAll: true}, true
+	return webHostSyncPatch{
+		syncSeq:       seq,
+		clearAll:      true,
+		windowVisible: s.windowVisible,
+	}, true
 }
 
 func (s *webHostState) resolveNavigateTarget(id string) (*webHostEntry, uint64, error) {

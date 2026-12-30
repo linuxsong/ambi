@@ -1708,6 +1708,7 @@ export function createWorkerRuntime(deps = {}) {
         type: "syncHosts",
         syncSeq: patch.syncSeq,
         clearAll: Boolean(patch.clearAll),
+        ...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),
         upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
         removes: Array.isArray(patch.removes) ? patch.removes : [],
       });

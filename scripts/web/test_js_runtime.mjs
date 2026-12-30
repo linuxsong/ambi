@@ -6988,6 +6988,7 @@ async function testHostFocusResetR3(hostMod, workerMod) {
 
   // R4 cases moved into testHostFocusResetR4(makeR3Harness) to keep functions concise.
   await testHostFocusResetR4(makeR3Harness);
+  await testHostFocusResetR6(makeR3Harness, workerMod);
 }
 
 async function testHostFocusResetR4(makeR3Harness) {
@@ -7478,6 +7479,173 @@ async function testHostFocusResetR4(makeR3Harness) {
   }
 }
 
+async function testHostFocusResetR6(makeR3Harness, workerMod) {
+  const { createWorkerRuntime } = workerMod;
+
+  // R6 P0-1: worker.mjs -> host.mjs end-to-end windowVisible forwarding (false hides, omit preserves, true restores after BFCache).
+  {
+    const h = makeR3Harness();
+    const rt = createWorkerRuntime({ post: (m) => h.emit(m) });
+    rt.host.attach(() => {}, () => {});
+    rt.host.syncHosts({ syncSeq: 1, windowVisible: true, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    const f1 = h.iframes[0];
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    // Hide via worker runtime -> host must receive windowVisible:false and enter STALE_HOST.
+    rt.host.syncHosts({ syncSeq: 2, windowVisible: false, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    // Omitted windowVisible keeps hostWindowVisible=false.
+    rt.host.syncHosts({ syncSeq: 3, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    // BFCache cycle followed by windowVisible:true from worker restores LIVE_HOST.
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.winTarget.emit("pageshow", { persisted: true });
+    rt.host.syncHosts({ syncSeq: 4, windowVisible: true, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+    rt.localStop();
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P1-1: hostWindowVisible=false && canArbitrate=true must NOT promote LIVE_HOST or clear sticky STALE_HOST.pending.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: false, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    const f1 = h.iframes[0];
+    assert.equal(f1.style.visibility, "hidden");
+    assert.notEqual(h.doc.activeElement, f1);
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    // Programmatic focus (win.focus) while hostWindowVisible=false keeps STALE_HOST.pending.
+    h.winTarget.emit("focus");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    // Sticky DOM focus evidence on non-interactive iframe (STALE_HOST) preserves pending STALE_HOST.
+    h.doc.activeElement = f1;
+    h.docTarget.emit("focusin", { target: f1 });
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    // Once windowVisible turns true, LIVE_HOST is restored and focused cleanly.
+    h.emit({ type: "syncHosts", syncSeq: 2, windowVisible: true, upserts: [], removes: [] });
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+    assert.equal(f1.style.visibility, "visible");
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P1-2: Hide -> pagehide(persisted=true) -> pageshow(visible) -> visibilitychange(hidden/visible) -> Activate.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    const f1 = h.iframes[0];
+    h.emit({ type: "setVisible", visible: false });
+    h.emit({ type: "syncHosts", syncSeq: 2, windowVisible: false, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.doc.visibilityState = "visible";
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(f1.style.visibility, "hidden", "pageshow while canvasVisible=false must keep hostWindowVisible=false");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    h.doc.visibilityState = "hidden";
+    h.docTarget.emit("visibilitychange");
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    h.doc.visibilityState = "visible";
+    h.docTarget.emit("visibilitychange");
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    h.emit({ type: "syncHosts", syncSeq: 3, windowVisible: true, upserts: [], removes: [] });
+    h.emit({ type: "setVisible", visible: true });
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P1-3: relayBar hadFocus -> retreat to body -> Escape reclaims APP;
+  // relayBar hadFocus -> move to real external input -> Escape preserves EXTERNAL without stealing focus.
+  {
+    const h = makeR3Harness();
+    const origCreate = h.doc.createElement.bind(h.doc);
+    h.doc.createElement = (tag) => {
+      const el = origCreate(tag);
+      if (tag === "input") el.oncancel = null;
+      return el;
+    };
+    h.emit({ type: "openFileDialog", reqID: 601, multiple: false, acceptSuffixes: [] });
+    const bar1 = h.body.children.find((c) => c.getAttribute("role") === "dialog");
+    assert.ok(bar1);
+    const retry1 = bar1.children[0];
+    h.doc.activeElement = retry1;
+    bar1.emit("focusin", { target: retry1 });
+    h.docTarget.emit("focusin", { target: retry1 });
+    assert.equal(h.ctrl.getState().focusClaimState, "EXTERNAL");
+    // Focus retreats to neutral body before pressing Escape.
+    h.doc.activeElement = h.body;
+    h.winTarget.emit("keydown", { key: "Escape", code: "Escape", target: h.body, preventDefault() {} });
+    assert.equal(h.ctrl.getState().focusClaimState, "APP");
+    assert.equal(h.doc.activeElement, h.canvas);
+
+    // Second relayBar: focus moves to real external input before Escape -> must NOT steal focus.
+    h.emit({ type: "openFileDialog", reqID: 602, multiple: false, acceptSuffixes: [] });
+    const bar2 = h.body.children.find((c) => c.getAttribute("role") === "dialog");
+    assert.ok(bar2);
+    const retry2 = bar2.children[0];
+    h.doc.activeElement = retry2;
+    h.docTarget.emit("focusin", { target: retry2 });
+    assert.equal(h.ctrl.getState().focusClaimState, "EXTERNAL");
+    h.doc.activeElement = h.extInput;
+    h.docTarget.emit("focusin", { target: h.extInput });
+    const cBeforeEsc = h.getFocusCounts().canvas;
+    h.winTarget.emit("keydown", { key: "Escape", code: "Escape", target: h.extInput, preventDefault() {} });
+    assert.equal(h.ctrl.getState().focusClaimState, "EXTERNAL");
+    assert.equal(h.doc.activeElement, h.extInput);
+    assert.equal(h.getFocusCounts().canvas, cBeforeEsc);
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P2-1: direct textBridge.deactivate(false) on pagehide(persisted=false) forwards opts.observeOnly=true with zero .focus().
+  {
+    const h = makeR3Harness({ forceTextarea: true });
+    h.emit({ type: "setTextInput", active: true, multiline: false, sessionGen: 1, x: 0, y: 0, w: 80, h: 24, caretX: 0, caretY: 0, caretH: 18 });
+    const cBefore = h.getFocusCounts().total;
+    h.winTarget.emit("pagehide", { persisted: false });
+    assert.equal(h.getFocusCounts().total, cBefore);
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P2-2: setVisible(false) triggering iframe.blur() synchronously onto externalInput reconciles EXTERNAL immediately.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    const f1 = h.iframes[0];
+    f1.blur = () => { h.doc.activeElement = h.extInput; };
+    const evMark = h.hostEvents().length;
+    const cBefore = h.getFocusCounts().canvas;
+    h.emit({ type: "setVisible", visible: false });
+    assert.equal(h.doc.activeElement, h.extInput);
+    assert.equal(h.ctrl.getState().focusClaimState, "EXTERNAL");
+    assert.equal(h.getFocusCounts().canvas, cBefore);
+    assert.deepEqual(h.hostEvents().slice(evMark).map((e) => e.kind), [6]);
+    h.ctrl.finalize(0, "");
+  }
+
+  // R6 P2-3: clearAll:true with windowVisible:false must not overwrite hostWindowVisible for subsequent hosts.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    h.emit({ type: "syncHosts", syncSeq: 2, clearAll: true, windowVisible: false, upserts: [], removes: [] });
+    assert.equal(h.ctrl.getState().focusClaimState, "APP");
+    h.emit({ type: "syncHosts", syncSeq: 3, upserts: [h.hostSpec("wv2", 1, { focus: true })], removes: [] });
+    const f2 = h.iframes[1];
+    assert.equal(f2.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f2);
+    h.ctrl.finalize(0, "");
+  }
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -7839,21 +8007,26 @@ async function main() {
     ["worker:3c1_well_formed_reject", workerCov, workerSource, "if (!wellFormed) return false;", "function isWellFormedUTF8WithinLimit(str, limit) {", "return false;"],
     ["host:r3_well_formed_len_early_exit", hostCov, hostSource, "if (typeof str !== \"string\" || str.length > limit) return false;", "function isWellFormedUTF8WithinLimit(str, limit) {", "return false;"],
     ["worker:r3_well_formed_len_early_exit", workerCov, workerSource, "if (typeof str !== \"string\" || str.length > limit) return false;", "function isWellFormedUTF8WithinLimit(str, limit) {", "return false;"],
-    ["host:r3_pageshow_neutral_restore", hostCov, hostSource, "return canArbitrate\n    ? makeFocusClaim(\"LIVE_HOST\", entry.id, entry.gen, false)", "function reducePageshowFocus(prevClaim, ctx) {"],
+    ["host:r3_pageshow_neutral_restore", hostCov, hostSource, "return (canArbitrate && hostBridge.isEntryInteractive(entry))\n    ? makeFocusClaim(\"LIVE_HOST\", entry.id, entry.gen, false)", "function reducePageshowFocus(prevClaim, ctx) {"],
     ["host:r3_host_pending_set", hostCov, hostSource, ": makeFocusClaim(\"STALE_HOST\", entry.id, entry.gen, true);", "function reduceHostFocusRequest(prevClaim, entry, ctx) {"],
-    ["host:r3_observe_only_skip_focus", hostCov, hostSource, "if (txn.observeOnly) {\n      if (txn.blurActiveHost && activeEl && hostNodes.has(activeEl)) {\n        withInternalFocusTransfer(() => blurStaleHost(activeEl));\n      }\n      flushDeferred(txn);\n      return plan;\n    }", "function runFocusBarrier(txn) {", "flushDeferred(txn);"],
+    ["host:r3_observe_only_skip_focus", hostCov, hostSource, "if (txn.observeOnly) {\n      if (shouldBlurActiveHost && blurActiveHostAndReconcile(activeEl, ctx)) {\n        plan = planFocusCommit(focusClaim, buildCtx(txn.allowTakeover));\n      }\n      flushDeferred(txn);\n      return plan;\n    }", "function runFocusBarrier(txn) {", "flushDeferred(txn);"],
     ["host:3c1_focus_settle_fire", hostCov, hostSource, "osWindowFocused = Boolean(doc && typeof doc.hasFocus === \"function\" ? doc.hasFocus() : false);\n      focusArbiter?.runFocusTxn(\"focusSettle\"", "function scheduleFocusSettle() {", "runFocusTxn(\"focusSettle\""],
     ["host:3c1_focus_settle_clear", hostCov, hostSource, "clr(focusSettleTimer);", "function clearFocusSettle() {"],
     ["host:3c1_win_focus_internal_skip", hostCov, hostSource, "clearFocusSettle();\n      if (internalFocusTransfer > 0) return;", "function bindWindowInputs(signal) {", "return;"],
     ["host:r5_win_blur_internal_skip", hostCov, hostSource, 'win.addEventListener("blur", (ev) => {\n      if (internalFocusTransfer > 0) return;', "function bindWindowInputs(signal) {", "return;"],
     ["host:r5_detached_not_external", hostCov, hostSource, 'if (el.isConnected === false) {\n    return { kind: "NEUTRAL", hostID: "", gen: 0 };', "function classifyFocusEvidence(el, ctx) {", 'return { kind: "NEUTRAL", hostID: "", gen: 0 };'],
     ["host:r5_child_doc_internal_skip", hostCov, hostSource, "onChildDocFocus: (iframeEl) => {\n        if (internalFocusTransfer > 0) return;", "hostBridge = createHostWebViewBridge({", "return;"],
-    ["host:r5_observe_only_blur_host", hostCov, hostSource, "if (txn.observeOnly) {\n      if (txn.blurActiveHost && activeEl && hostNodes.has(activeEl)) {\n        withInternalFocusTransfer(() => blurStaleHost(activeEl));\n      }", "function runFocusBarrier(txn) {", "blurStaleHost(activeEl)"],
+    ["host:r5_observe_only_blur_host", hostCov, hostSource, "if (txn.observeOnly) {\n      if (shouldBlurActiveHost && blurActiveHostAndReconcile(activeEl, ctx)) {\n        plan = planFocusCommit(focusClaim, buildCtx(txn.allowTakeover));\n      }", "function runFocusBarrier(txn) {", "plan = planFocusCommit(focusClaim, buildCtx(txn.allowTakeover));"],
+    ["host:r6_stale_host_preserve_noninteractive", hostCov, hostSource, "(!ctx?.canArbitrate || !ctx.hostBridge.isEntryInteractive(entry))\n        ) {\n          return prevClaim;", "function reduceDOMEvidence(prevClaim, ev, ctx) {", "return prevClaim;"],
+    ["host:r6_pageshow_keep_hidden_window", hostCov, hostSource, "hostBridge?.setHostWindowVisible(canvasVisible && visible);", "function bindWindowInputs(signal) {"],
+    ["host:r6_relay_had_focus_reclaim", hostCov, hostSource, "const shouldReclaim = wasInsideRemoved || (old.hadFocus && onNeutralOrDetached);", "function unmountRelayBar(restoreFocus, reclaimIfInside = false) {"],
+    ["host:r6_blur_reconcile_helper", hostCov, hostSource, "focusClaim = reduceDOMEvidence(focusClaim, afterEv, ctx);\n        movedToOwner = true;", "function blurActiveHostAndReconcile(activeEl, ctx) {"],
+    ["host:r6_textbridge_run_focus_opts", hostCov, hostSource, "runFocusTxn: (reason, mutate, opts) => focusArbiter.runFocusTxn(reason, mutate, opts),", "textBridge = createTextBridge({"],
     ["host:3c1_aria_emit_modal_state", hostCov, hostSource, "onModalStateChange?.(getModalState());", "function emitModalState() {"],
     ["host:3c1_clip_inset", hostCov, hostSource, "return `inset(${top}px ${right}px ${bottom}px ${left}px)`;", "function formatHostClipPath(rect, clip) {"],
     ["host:3c1_remove_layer_empty", hostCov, hostSource, "removeElementSafe(hostLayer);\n      hostLayer = null;", "function removeLayerIfEmpty() {"],
     ["host:3c1_modal_block_clip", hostCov, hostSource, "return !isRectContained(entry.clip, modalState.rect);", "function isEntryModalBlocked(entry) {"],
-    ["host:3c1_capture_clear_focus_blur", hostCov, hostSource, "if (!plan.canArbitrate || !target) {\n      if (txn.blurActiveHost && activeEl && hostNodes.has(activeEl)) {\n        withInternalFocusTransfer(() => blurStaleHost(activeEl));\n      }", "function runFocusBarrier(txn) {", "blurStaleHost(activeEl)"],
+    ["host:3c1_capture_clear_focus_blur", hostCov, hostSource, "if (!plan.canArbitrate || !target) {\n      if (shouldBlurActiveHost && blurActiveHostAndReconcile(activeEl, ctx)) {", "function runFocusBarrier(txn) {", "blurActiveHostAndReconcile(activeEl, ctx)"],
     ["host:3c1_message_forward", hostCov, hostSource, "kind: HOST_EVENT_MESSAGE,", "function handleWindowMessage(ev) {"],
     ["host:3c1_load_about_filter", hostCov, hostSource, 'if (href !== "" && href.toLowerCase().startsWith("about:")) return;', "function createEntry(item) {"],
     ["host:3c1_load_cross_origin_fallback", hostCov, hostSource, "security or origin attribution).\n          href = \"\";", "function createEntry(item) {", 'href = "";'],
@@ -7873,6 +8046,7 @@ async function main() {
     ["worker:3c1_enqueue_host_event", workerCov, workerSource, "hostEventQueueCount += 1;", "function enqueueHostEvent(data) {"],
     ["worker:3c1_enqueue_host_cap_drop", workerCov, workerSource, "if (hostEventQueueCount >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {\n      return;\n    }", "function enqueueHostEvent(data) {", "return;"],
     ["worker:3c1_host_sync_post", workerCov, workerSource, 'type: "syncHosts",', "syncHosts(patch) {"],
+    ["worker:r6_sync_window_visible", workerCov, workerSource, '...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),', "syncHosts(patch) {"],
     ["worker:3c1_host_cmd_post", workerCov, workerSource, 'type: "hostCommand",', "hostCommand(cmd) {"],
   ];
 

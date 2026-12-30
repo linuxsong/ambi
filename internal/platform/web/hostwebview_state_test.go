@@ -283,8 +283,16 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatalf("full-cap same-frame replace failed: send=%t removes=%v upserts=%v len=%d", send, patch.removes, patch.upserts, len(capped.entries))
 	}
 	clearPatch, clearSend := capped.takeClearAll()
-	if !clearSend || !clearPatch.clearAll || len(capped.entries) != 0 {
+	if !clearSend || !clearPatch.clearAll || !clearPatch.windowVisible || len(capped.entries) != 0 {
 		t.Fatalf("takeClearAll failed: send=%t patch=%+v entries=%d", clearSend, clearPatch, len(capped.entries))
+	}
+	var hiddenClear webHostState
+	hiddenClear.planSync([]platform.HostSpec{
+		{ID: "h-hidden", Kind: platform.HostWebView, Rect: platform.Rect{W: 10, H: 10}, Clip: platform.Rect{W: 10, H: 10}, Mode: platform.HostLive},
+	}, false)
+	hiddenPatch, hiddenSend := hiddenClear.takeClearAll()
+	if !hiddenSend || !hiddenPatch.clearAll || hiddenPatch.windowVisible || len(hiddenClear.entries) != 0 {
+		t.Fatalf("hidden takeClearAll failed: send=%t patch=%+v entries=%d", hiddenSend, hiddenPatch, len(hiddenClear.entries))
 	}
 }
 

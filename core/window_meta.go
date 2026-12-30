@@ -61,7 +61,7 @@ func (w *Window) checkMetaWriteEntry(op string) bool {
 		return false
 	}
 	w.app.checkUIThread(op)
-	if w.closed {
+	if w.closed || w.isRealHostUnavailable() {
 		return false
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, op)

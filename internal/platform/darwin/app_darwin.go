@@ -303,6 +303,9 @@ func (a *app) Run(ready func()) error {
 		return nil
 	}
 	a.stopRunLoopTrace()
+	if g.Tripped() {
+		return nil
+	}
 	a.stopRunWatches(g)
 	if g.Tripped() {
 		return nil

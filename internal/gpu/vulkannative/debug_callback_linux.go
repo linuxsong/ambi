@@ -147,6 +147,9 @@ func vkDebugUtilsCallback(severity, msgTypes uint32, cbData, userData uintptr) (
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	if testDebugCallbackHook != nil {
 		testDebugCallbackHook()
 	}

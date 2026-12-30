@@ -2049,9 +2049,8 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		req = fw.requestFrameCnt
 
 		// Multiple mutations inside txDepth > 0 suppress intermediate RequestFrame calls;
-		// when a nested handleFrame consumes all pending dirty state, runFrameBody clears
-		// the stale needsDeferredWake so neither nested finishFrameTx nor outer endTx
-		// emits a redundant RequestFrame.
+		// per G-P0-1, a synchronous handleFrame arriving while txDepth > 0 defers instead
+		// of running a nested frame, so only the outermost endTx flushes 1 RequestFrame.
 		w.host.beginTx()
 		rootSig.Set(3)
 		childSig.Set(12)
@@ -2059,14 +2058,21 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		if fw.requestFrameCnt != req {
 			t.Fatalf("txDepth > 0 did not suppress intermediate RequestFrame: %d != %d", fw.requestFrameCnt, req)
 		}
+		rendersBeforeNested := gpuBE.surfaces[0].renderCnt
 		fw.h.Frame(platform.FrameInfo{})
-		if fw.requestFrameCnt != req {
-			t.Fatalf("nested finishFrameTx flushed RequestFrame while outer txDepth > 0: got %d, want %d", fw.requestFrameCnt, req)
+		if gpuBE.surfaces[0].renderCnt != rendersBeforeNested || fw.requestFrameCnt != req {
+			t.Fatalf("reentrant Frame while txDepth > 0 must defer without rendering or flushing: renders=%d->%d req=%d->%d",
+				rendersBeforeNested, gpuBE.surfaces[0].renderCnt, req, fw.requestFrameCnt)
 		}
 		w.host.endTx(true)
-		if fw.requestFrameCnt != req {
-			t.Fatalf("outer endTx emitted redundant RequestFrame after nested Frame consumed mutations: got %d, want %d", fw.requestFrameCnt, req)
+		if fw.requestFrameCnt != req+1 {
+			t.Fatalf("outer endTx did not flush deferred wake after reentrant Frame: got %d, want %d", fw.requestFrameCnt, req+1)
 		}
+		fw.h.Frame(platform.FrameInfo{})
+		if gpuBE.surfaces[0].renderCnt != rendersBeforeNested+1 {
+			t.Fatalf("top-level Frame after endTx did not present: renders=%d, want %d", gpuBE.surfaces[0].renderCnt, rendersBeforeNested+1)
+		}
+		req = fw.requestFrameCnt
 
 		// Nested beginTx/endTx keeps suppressing RequestFrame until outermost endTx.
 		w.host.beginTx()
@@ -2083,9 +2089,11 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 		fw.h.Frame(platform.FrameInfo{})
 		req = fw.requestFrameCnt
 
-		// P2-2(a): Starting from needsDeferredWake == false, a nested Frame whose
-		// finishFrameTx observes needMore == true (via a timer becoming due during Render)
-		// propagates the wake into wh.needsDeferredWake so only the outermost endTx calls RequestFrame once.
+		// P2-2(a) + G-P0-1: Starting from needsDeferredWake == false inside txDepth > 0,
+		// a reentrant Frame(ContentLost: true) defers via onNeedsFrame (setting
+		// needsDeferredWake without rendering) so outermost endTx emits 1 RequestFrame,
+		// and a due timer advancing during the subsequent top-level Render schedules
+		// the follow-up RequestFrame cleanly.
 		w.pipeline.manualClock = true
 		w.pipeline.now = time.Unix(1000, 0)
 		w.Run(func(cx *Cx) {
@@ -2095,23 +2103,30 @@ func TestRealWindowRootInvalidateAndThemeDirectionWake(t *testing.T) {
 			t.Fatalf("future timer unexpectedly woke before deadline: deferred=%v req=%d->%d",
 				w.host.needsDeferredWake, req, fw.requestFrameCnt)
 		}
+		w.host.beginTx()
+		if w.host.needsDeferredWake {
+			t.Fatal("expected needsDeferredWake == false before reentrant Frame")
+		}
+		rendersBeforeDue := gpuBE.surfaces[0].renderCnt
+		fw.h.Frame(platform.FrameInfo{ContentLost: true})
+		if gpuBE.surfaces[0].renderCnt != rendersBeforeDue || fw.requestFrameCnt != req || !w.host.needsDeferredWake {
+			t.Fatalf("reentrant Frame inside txDepth > 0 mismatch: renders=%d->%d req=%d->%d deferred=%v",
+				rendersBeforeDue, gpuBE.surfaces[0].renderCnt, req, fw.requestFrameCnt, w.host.needsDeferredWake)
+		}
+		w.host.endTx(true)
+		if fw.requestFrameCnt != req+1 {
+			t.Fatalf("outer endTx did not flush deferred Frame wake: got %d, want %d", fw.requestFrameCnt, req+1)
+		}
+		req = fw.requestFrameCnt
 		gpuBE.surfaces[0].onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
 			w.pipeline.now = w.pipeline.now.Add(10 * time.Millisecond)
 			return nil
 		}
-		w.host.beginTx()
-		if w.host.needsDeferredWake {
-			t.Fatal("expected needsDeferredWake == false before nested Frame")
-		}
-		fw.h.Frame(platform.FrameInfo{ContentLost: true})
+		fw.h.Frame(platform.FrameInfo{})
 		gpuBE.surfaces[0].onRender = nil
-		if fw.requestFrameCnt != req || !w.host.needsDeferredWake {
-			t.Fatalf("nested Frame due-timer wake propagation mismatch: req=%d->%d deferred=%v",
-				req, fw.requestFrameCnt, w.host.needsDeferredWake)
-		}
-		w.host.endTx(true)
-		if fw.requestFrameCnt != req+1 {
-			t.Fatalf("outer endTx did not flush propagated due-timer wake: got %d, want %d", fw.requestFrameCnt, req+1)
+		if gpuBE.surfaces[0].renderCnt != rendersBeforeDue+1 || fw.requestFrameCnt != req+1 {
+			t.Fatalf("top-level Frame due-timer wake mismatch: renders=%d->%d req=%d->%d",
+				rendersBeforeDue, gpuBE.surfaces[0].renderCnt, req, fw.requestFrameCnt)
 		}
 
 		// QuitRequested delegates to Quit (D4668 Q3=A).
@@ -2698,6 +2713,688 @@ func TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback(t *testing.T) 
 		h2.onPlatformShutdownHook()
 		if !g.Tripped() {
 			t.Fatal("expected FFI fatal tripped during shutdownSync")
+		}
+	})
+}
+
+type r2SysEnvRealPlatform struct {
+	*fakeRealPlatform
+	prefs          platform.SystemPreferencesSnapshot
+	onPrefsChanged func()
+	locale         platform.LocaleSnapshot
+	onLocaleChange func()
+	clipWatchCB    func()
+	clipWatchCalls int
+}
+
+var (
+	_ platform.SystemPreferencesSource = (*r2SysEnvRealPlatform)(nil)
+	_ platform.LocaleSource            = (*r2SysEnvRealPlatform)(nil)
+	_ platform.LocaleWatcher           = (*r2SysEnvRealPlatform)(nil)
+	_ platform.ClipboardWatcher        = (*r2SysEnvRealPlatform)(nil)
+)
+
+func (p *r2SysEnvRealPlatform) SystemPreferences() platform.SystemPreferencesSnapshot { return p.prefs }
+func (p *r2SysEnvRealPlatform) WatchSystemPreferences(changed func())                 { p.onPrefsChanged = changed }
+func (p *r2SysEnvRealPlatform) SystemLocale() platform.LocaleSnapshot                 { return p.locale.Clone() }
+func (p *r2SysEnvRealPlatform) WatchLocale(changed func())                            { p.onLocaleChange = changed }
+func (p *r2SysEnvRealPlatform) WatchClipboard(changed func()) {
+	p.clipWatchCB = changed
+	p.clipWatchCalls++
+}
+
+type r2SizeLimitsRealWindow struct {
+	*syncSetSizeRealWindow
+	setLimitsCalls int
+}
+
+var _ platform.SizeLimitsWindow = (*r2SizeLimitsRealWindow)(nil)
+
+func (w *r2SizeLimitsRealWindow) SetSizeLimits(minW, minH, maxW, maxH float32) {
+	w.setLimitsCalls++
+}
+
+// TestR2AppLevelReentrantFrameGuardG_P0_1 verifies G-P0-1 across all 4 App-level
+// reentrant Frame scenarios: sibling Render, OnClick SetSize, App.Batch, and
+// drainExternalPosts.
+func TestR2AppLevelReentrantFrameGuardG_P0_1(t *testing.T) {
+	t.Run("SiblingWindowFrameDefersDuringWinASurfaceRender", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fws []*fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			fws = append(fws, fw)
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			if _, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); werr != nil {
+				return werr
+			}
+			if _, werr := a.OpenWindow(WindowOptions{Width: 220, Height: 140}, Div()); werr != nil {
+				return werr
+			}
+			fwA, fwB := fws[0], fws[1]
+			surfA, surfB := gpuBE.surfaces[0], gpuBE.surfaces[1]
+			fwA.h.Frame(platform.FrameInfo{})
+			fwB.h.Frame(platform.FrameInfo{})
+
+			rendersB := surfB.renderCnt
+			reqB := fwB.requestFrameCnt
+			fired := false
+			surfA.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+				if !fired {
+					fired = true
+					fwB.h.Frame(platform.FrameInfo{ContentLost: true})
+				}
+				return nil
+			}
+			fwA.h.Frame(platform.FrameInfo{ContentLost: true})
+			surfA.onRender = nil
+			if !fired || surfB.renderCnt != rendersB {
+				t.Fatalf("sibling fwB.Frame reentered Render during winA Render: fired=%v rendersB=%d->%d",
+					fired, rendersB, surfB.renderCnt)
+			}
+			if fwB.requestFrameCnt != reqB+1 {
+				t.Fatalf("deferred sibling fwB.Frame did not schedule RequestFrame: %d -> %d", reqB, fwB.requestFrameCnt)
+			}
+			fwB.h.Frame(platform.FrameInfo{})
+			if surfB.renderCnt != rendersB+1 {
+				t.Fatalf("top-level fwB.Frame after defer did not present: rendersB=%d, want %d", surfB.renderCnt, rendersB+1)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("OnClickSetSizeSyncFrameDefersAndActionStillRuns", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var sw *syncSetSizeRealWindow
+		var syncSetSizeCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			sw = &syncSetSizeRealWindow{fakeRealWindow: fw}
+			sw.onSetSize = func(width, height float32) {
+				syncSetSizeCalls++
+				fw.h.Resized(width, height, fw.scale)
+				fw.h.Frame(platform.FrameInfo{})
+			}
+			return sw, nil
+		}
+
+		act := NewAction("r2.p0_1.onclick.setsize", Interact)
+		var clicks, actions int
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var w *Window
+			var werr error
+			w, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 120},
+				Div().
+					Style(NewStyle().Width(200).Height(120).Build()).
+					OnClick(func(*Cx) {
+						clicks++
+						w.SetSize(Size{Width: 340, Height: 220})
+					}).
+					Action(act).
+					On(act.Handle(func(*Cx) error {
+						actions++
+						return nil
+					})),
+			)
+			if werr != nil {
+				return werr
+			}
+			fw := sw.fakeRealWindow
+			surf := gpuBE.surfaces[0]
+			fw.h.Frame(platform.FrameInfo{})
+			fw.h.FocusChanged(true)
+
+			rendersBefore := surf.renderCnt
+			fw.h.Pointer(platform.PointerEvent{
+				Phase: platform.PointerDown, Type: platform.PointerMouse, Primary: true,
+				Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 40, Y: 40,
+			})
+			fw.h.Pointer(platform.PointerEvent{
+				Phase: platform.PointerUp, Type: platform.PointerMouse, Primary: true,
+				Button: platform.PointerButtonPrimary, X: 40, Y: 40,
+			})
+			if syncSetSizeCalls != 1 || clicks != 1 || actions != 1 {
+				t.Fatalf("OnClick SetSize broke Action dispatch: syncSetSize=%d clicks=%d actions=%d, want 1/1/1",
+					syncSetSizeCalls, clicks, actions)
+			}
+			if surf.renderCnt != rendersBefore {
+				t.Fatalf("sync Frame inside OnClick SetSize ran nested Render: %d -> %d", rendersBefore, surf.renderCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != rendersBefore+1 || w.host.physWidth != 340 || w.host.physHeight != 220 {
+				t.Fatalf("follow-up top-level Frame did not present new size: renders=%d phys=%dx%d",
+					surf.renderCnt, w.host.physWidth, w.host.physHeight)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("AppBatchSyncFrameDefersWithoutTornPresent", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+
+		sA := NewState(0)
+		sB := NewState(0)
+		var observedPairs [][2]int
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			if _, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				observedPairs = append(observedPairs, [2]int{sA.Get(cx), sB.Get(cx)})
+				return Div()
+			})); werr != nil {
+				return werr
+			}
+			surf := gpuBE.surfaces[0]
+			fw.h.Frame(platform.FrameInfo{})
+			rendersBefore := surf.renderCnt
+			reqBefore := fw.requestFrameCnt
+			pairsBeforeBatch := len(observedPairs)
+
+			a.Batch(func() {
+				sA.Set(1)
+				// Mid-batch synchronous Frame must defer so torn (1, 0) is never built/rendered.
+				fw.h.Frame(platform.FrameInfo{ContentLost: true})
+				sB.Set(1)
+			})
+			if surf.renderCnt != rendersBefore || len(observedPairs) != pairsBeforeBatch {
+				t.Fatalf("sync Frame during App.Batch rendered or built torn state: renders=%d->%d pairs=%v",
+					rendersBefore, surf.renderCnt, observedPairs)
+			}
+			if fw.requestFrameCnt <= reqBefore {
+				t.Fatalf("deferred Frame during App.Batch did not wake: req=%d->%d", reqBefore, fw.requestFrameCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != rendersBefore+1 || len(observedPairs) <= pairsBeforeBatch {
+				t.Fatalf("post-Batch Frame did not present: renders=%d->%d pairs=%v",
+					rendersBefore, surf.renderCnt, observedPairs)
+			}
+			for _, pair := range observedPairs {
+				if pair != [2]int{0, 0} && pair != [2]int{1, 1} {
+					t.Fatalf("observed torn intermediate state %v in %v", pair, observedPairs)
+				}
+			}
+			if observedPairs[len(observedPairs)-1] != [2]int{1, 1} {
+				t.Fatalf("final observed pair = %v, want [1 1] (all=%v)", observedPairs[len(observedPairs)-1], observedPairs)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("DrainExternalPostsReentrantFramePreservesNeedsDeferredWake", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+
+		sig := NewState(0)
+		var builtVals []int
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				builtVals = append(builtVals, sig.Get(cx))
+				return Div()
+			}))
+			if werr != nil {
+				return werr
+			}
+			surf := gpuBE.surfaces[0]
+			fw.h.Frame(platform.FrameInfo{})
+
+			// Case A: top-level drainUIPump -> drainExternalPosts -> sync Frame defers & requests frame.
+			rendersBefore := surf.renderCnt
+			reqBefore := fw.requestFrameCnt
+			a.Post(func() {
+				sig.Set(1)
+				fw.h.Frame(platform.FrameInfo{ContentLost: true})
+			})
+			plat.drainPosts()
+			if surf.renderCnt != rendersBefore {
+				t.Fatalf("sync Frame inside drainUIPump ran nested Render: %d -> %d", rendersBefore, surf.renderCnt)
+			}
+			if fw.requestFrameCnt <= reqBefore {
+				t.Fatalf("deferred Frame inside drainUIPump did not RequestFrame: %d -> %d", reqBefore, fw.requestFrameCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != rendersBefore+1 || builtVals[len(builtVals)-1] != 1 {
+				t.Fatalf("top-level Frame after drainUIPump defer mismatch: renders=%d vals=%v", surf.renderCnt, builtVals)
+			}
+
+			// Case B: Frame -> drainAppWork -> drainExternalPosts -> sync Frame preserves needsDeferredWake.
+			rendersBefore = surf.renderCnt
+			var sawDeferredWakeAfterReentrant bool
+			a.Post(func() {
+				sig.Set(2)
+				fw.h.Frame(platform.FrameInfo{ContentLost: true})
+				sawDeferredWakeAfterReentrant = w.host.needsDeferredWake
+			})
+			// Deliver the pending external post inside fw.h.Frame's drainAppWork (do not call drainPosts first).
+			fw.h.Frame(platform.FrameInfo{})
+			if !sawDeferredWakeAfterReentrant {
+				t.Fatal("reentrant Frame inside drainAppWork->drainExternalPosts erased needsDeferredWake")
+			}
+			if surf.renderCnt != rendersBefore+1 || builtVals[len(builtVals)-1] != 2 {
+				t.Fatalf("outer Frame after reentrant drainExternalPosts mismatch: renders=%d->%d vals=%v",
+					rendersBefore, surf.renderCnt, builtVals)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+}
+
+// TestR2PumpDrainPassBoundYieldsToNativeLoopG_P1_1 verifies G-P1-1:
+// a self-posting Post callback executes at most maxPumpDrainPasses per native
+// Post turn before yielding back to the native event loop, and Quit() mid-stream
+// terminates cleanly.
+func TestR2PumpDrainPassBoundYieldsToNativeLoopG_P1_1(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+
+	var runs int
+	var perTurnCounts []int
+	plat.runLoopDriver = func(p *fakeRealPlatform, ready func()) error {
+		if ready != nil {
+			ready()
+		}
+		for range 10 {
+			p.mu.Lock()
+			if len(p.posts) == 0 {
+				p.mu.Unlock()
+				break
+			}
+			fn := p.posts[0]
+			p.posts = p.posts[1:]
+			p.mu.Unlock()
+
+			before := runs
+			fn()
+			perTurnCounts = append(perTurnCounts, runs-before)
+			if p.quitCalls.Load() > 0 {
+				break
+			}
+		}
+		return nil
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		var self func()
+		self = func() {
+			runs++
+			if runs == maxPumpDrainPasses+4 {
+				a.Quit()
+				return
+			}
+			a.Post(self)
+		}
+		if !a.Post(self) {
+			t.Fatal("initial self-post rejected")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+	if len(perTurnCounts) != 2 {
+		t.Fatalf("native Post turns = %v (runs=%d), want 2 turns [%d, 4]", perTurnCounts, runs, maxPumpDrainPasses)
+	}
+	if perTurnCounts[0] != maxPumpDrainPasses || perTurnCounts[1] != 4 {
+		t.Fatalf("per-turn runs = %v, want [%d, 4]", perTurnCounts, maxPumpDrainPasses)
+	}
+	if plat.quitCalls.Load() < 1 {
+		t.Fatal("Quit() during self-posting pump stream did not take effect")
+	}
+}
+
+// TestR2SystemEnvOutboxCallbackScopeG_P1_2 verifies G-P1-2:
+// OnSystemPreferencesChange and OnSystemLocaleChange run inside runHostCallbackScope,
+// protecting close-last-window-then-OpenWindow from premature GPU/Quit teardown and
+// deferring reentrant Terminate() to the top-level safepoint.
+func TestR2SystemEnvOutboxCallbackScopeG_P1_2(t *testing.T) {
+	for _, kind := range []string{"prefs", "locale"} {
+		t.Run(kind+"/CloseLastThenOpenWindowKeepsGPUAlive", func(t *testing.T) {
+			base := newFakeRealPlatform()
+			plat := &r2SysEnvRealPlatform{
+				fakeRealPlatform: base,
+				prefs:            platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1},
+				locale:           platform.LocaleSnapshot{Languages: []string{"en-US"}},
+			}
+			gpuBE := &fakeGPUBackend{}
+
+			app := NewApp()
+			var cbRan bool
+			var gpuClosedInside int
+			var quitInside int32
+			var w2 *Window
+			err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				w1, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+				if werr != nil {
+					return werr
+				}
+				onChange := func() {
+					cbRan = true
+					w1.Close()
+					gpuClosedInside = gpuBE.closeCnt
+					quitInside = plat.quitCalls.Load()
+					var err2 error
+					w2, err2 = a.OpenWindow(WindowOptions{Width: 220, Height: 140}, Div())
+					if err2 != nil {
+						t.Errorf("OpenWindow inside %s callback failed: %v", kind, err2)
+					}
+				}
+				if kind == "prefs" {
+					a.OnSystemPreferencesChange(func(SystemPreferences) { onChange() })
+					plat.prefs.Dark = true
+					plat.onPrefsChanged()
+				} else {
+					a.OnSystemLocaleChange(func(Locale) { onChange() })
+					plat.locale.Languages = []string{"ja-JP"}
+					plat.onLocaleChange()
+				}
+				plat.drainPosts()
+				if !cbRan || gpuClosedInside != 0 || quitInside != 0 || gpuBE.closeCnt != 0 || plat.quitCalls.Load() != 0 {
+					t.Fatalf("%s close+reopen leaked teardown: cb=%v gpuIn=%d quitIn=%d gpuAfter=%d quitAfter=%d",
+						kind, cbRan, gpuClosedInside, quitInside, gpuBE.closeCnt, plat.quitCalls.Load())
+				}
+				if w2 == nil || w2.Closed() || len(a.Windows()) != 1 {
+					t.Fatalf("%s replacement window invalid: w2=%v wins=%d", kind, w2, len(a.Windows()))
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+		})
+
+		t.Run(kind+"/ReentrantTerminateDefersToSafepoint", func(t *testing.T) {
+			base := newFakeRealPlatform()
+			plat := &r2SysEnvRealPlatform{
+				fakeRealPlatform: base,
+				prefs:            platform.SystemPreferencesSnapshot{Dark: false, TextScale: 1},
+				locale:           platform.LocaleSnapshot{Languages: []string{"en-US"}},
+			}
+			gpuBE := &fakeGPUBackend{}
+
+			app := NewApp()
+			var cbRan bool
+			var phaseInside hostStopPhase
+			var winClosedInside bool
+			var gpuClosedInside int
+			err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+				if werr != nil {
+					return werr
+				}
+				onChange := func() {
+					cbRan = true
+					plat.getAppHandler().Terminate()
+					phaseInside = a.host.Load().stopPhase
+					winClosedInside = w.Closed()
+					gpuClosedInside = gpuBE.closeCnt
+				}
+				if kind == "prefs" {
+					a.OnSystemPreferencesChange(func(SystemPreferences) { onChange() })
+					plat.prefs.Dark = true
+					plat.onPrefsChanged()
+				} else {
+					a.OnSystemLocaleChange(func(Locale) { onChange() })
+					plat.locale.Languages = []string{"fr-FR"}
+					plat.onLocaleChange()
+				}
+				plat.drainPosts()
+				if !cbRan || phaseInside != hostTerminateDeferred || winClosedInside || gpuClosedInside != 0 {
+					t.Fatalf("%s Terminate did not defer: cb=%v phase=%v winClosed=%v gpuClosed=%d",
+						kind, cbRan, phaseInside, winClosedInside, gpuClosedInside)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+			if gpuBE.closeCnt != 1 || len(app.Windows()) != 0 {
+				t.Fatalf("%s shutdownHook did not complete deferred shutdown: gpuClose=%d wins=%d",
+					kind, gpuBE.closeCnt, len(app.Windows()))
+			}
+		})
+	}
+}
+
+// TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3 verifies G-P1-3 and
+// core-side G-P1-4 lifecycle guards (closing meta writes & stopping clipboard watch).
+func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
+	t.Run("ShutdownSyncIsolatesFirstWindowPanicAndCompletesTeardownAndAwaitPump", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fws []*fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			fws = append(fws, fw)
+			return fw, nil
+		}
+
+		app := NewApp()
+		var w1Closed, w2Closed bool
+		var w1OnClosed int
+		var w1, w2 *Window
+		var gotPanic any
+		pumpDone := make(chan struct{})
+		releasePump := make(chan struct{})
+		var awaitedPumpBeforeRethrow bool
+
+		func() {
+			defer func() { gotPanic = recover() }()
+			_ = app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				var err error
+				w1, err = a.OpenWindow(WindowOptions{
+					Width:    200,
+					Height:   120,
+					OnClosed: func() { w1OnClosed++ },
+				}, Div())
+				if err != nil {
+					return err
+				}
+				w2, err = a.OpenWindow(WindowOptions{
+					Width:  220,
+					Height: 140,
+					OnActiveChange: func(_ *Cx, active bool) {
+						if !active {
+							panic("w2-shutdown-active-boom")
+						}
+					},
+				}, Div())
+				if err != nil {
+					return err
+				}
+				// Focus w2 so shutdownSync (closing in reverse order: w2 then w1) panics on w2.
+				fws[1].h.FocusChanged(true)
+
+				// Simulate an in-flight off-thread plat.Post that finishes slightly after shutdown starts;
+				// onPlatformShutdownHook's defer awaitPumpQuiescent must wait for it even while panicking.
+				h := a.host.Load()
+				h.pumpMu.Lock()
+				h.pumpInFlight++
+				h.pumpMu.Unlock()
+				go func() {
+					<-releasePump
+					time.Sleep(10 * time.Millisecond)
+					h.pumpMu.Lock()
+					h.pumpInFlight--
+					if h.pumpInFlight == 0 && !h.pumpOpen && h.pumpCond != nil {
+						h.pumpCond.Broadcast()
+					}
+					h.pumpMu.Unlock()
+					close(pumpDone)
+				}()
+				close(releasePump)
+				return nil
+			})
+		}()
+
+		select {
+		case <-pumpDone:
+			awaitedPumpBeforeRethrow = true
+		default:
+		}
+		w1Closed = w1 != nil && w1.Closed()
+		w2Closed = w2 != nil && w2.Closed()
+
+		if gotPanic != "w2-shutdown-active-boom" {
+			t.Fatalf("recovered panic = %#v, want w2-shutdown-active-boom", gotPanic)
+		}
+		if !awaitedPumpBeforeRethrow {
+			t.Fatal("shutdown panic unwound before awaitPumpQuiescent finished")
+		}
+		if !w1Closed || !w2Closed || w1OnClosed != 1 {
+			t.Fatalf("windows teardown incomplete: w1Closed=%v w2Closed=%v w1OnClosed=%d", w1Closed, w2Closed, w1OnClosed)
+		}
+		if gpuBE.closeCnt != 1 || len(app.Windows()) != 0 {
+			t.Fatalf("GPU/window cleanup incomplete: gpuClose=%d wins=%d", gpuBE.closeCnt, len(app.Windows()))
+		}
+		if app.fonts.sys != nil {
+			t.Fatal("App.fonts not released on shutdownSync panic")
+		}
+		select {
+		case <-app.closedCh:
+		default:
+			t.Fatal("App.closedCh not closed after shutdownSync panic")
+		}
+	})
+
+	t.Run("HandleClosedSurfaceClosePanicStillDestroysCoreAndClosesState", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+
+		app := NewApp()
+		var onClosedCnt int
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{
+				Width:    200,
+				Height:   120,
+				OnClosed: func() { onClosedCnt++ },
+			}, Div())
+			if werr != nil {
+				return werr
+			}
+			gpuBE.surfaces[0].onClose = func() { panic("surface-close-boom") }
+
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				w.Close()
+			}()
+			if gotPanic != "surface-close-boom" {
+				t.Fatalf("recovered = %#v, want surface-close-boom", gotPanic)
+			}
+			if !w.Closed() || w.host.state != realWinClosed || len(a.Windows()) != 0 || onClosedCnt != 0 {
+				t.Fatalf("post-surface-panic state mismatch: closed=%v state=%v wins=%d onClosed=%d",
+					w.Closed(), w.host.state, len(a.Windows()), onClosedCnt)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if gpuBE.closeCnt != 1 {
+			t.Fatalf("GPU not released cleanly after surface close panic: closeCnt=%d", gpuBE.closeCnt)
+		}
+	})
+
+	t.Run("G_P1_4_ClosingMetaWriteNoOpAndStoppingClipboardWatchBlocked", func(t *testing.T) {
+		base := newFakeRealPlatform()
+		plat := &r2SysEnvRealPlatform{fakeRealPlatform: base}
+		gpuBE := &fakeGPUBackend{}
+		var limWin *r2SizeLimitsRealWindow
+		var setSizeCalls int
+		base.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: base, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			sw := &syncSetSizeRealWindow{
+				fakeRealWindow: fw,
+				onSetSize:      func(float32, float32) { setSizeCalls++ },
+			}
+			limWin = &r2SizeLimitsRealWindow{syncSetSizeRealWindow: sw}
+			return limWin, nil
+		}
+
+		app := NewApp()
+		var clipEvents int
+		var closingMetaRan bool
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var w *Window
+			var werr error
+			w, werr = a.OpenWindow(WindowOptions{
+				Title:  "initial",
+				Width:  200,
+				Height: 120,
+				OnActiveChange: func(_ *Cx, active bool) {
+					if !active && w.host.state == realWinClosing {
+						closingMetaRan = true
+						w.SetTitle("must-not-write")
+						w.SetSize(Size{Width: 400, Height: 300})
+						w.SetSizeLimits(Size{Width: 100, Height: 100}, Size{Width: 500, Height: 500})
+					}
+				},
+			}, Div())
+			if werr != nil {
+				return werr
+			}
+			limWin.h.FocusChanged(true)
+			w.Close()
+			if !closingMetaRan {
+				t.Fatal("OnActiveChange(false) during realWinClosing did not run")
+			}
+			if limWin.title != "" || setSizeCalls != 0 || limWin.setLimitsCalls != 0 {
+				t.Fatalf("meta writes leaked during realWinClosing: title=%q setSize=%d setLimits=%d",
+					limWin.title, setSizeCalls, limWin.setLimitsCalls)
+			}
+
+			// Re-open window, subscribe clipboard changes, enter hostTerminateDeferred, and fire watcher.
+			if _, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); werr != nil {
+				return werr
+			}
+			a.OnClipboardChange(func(DataFormat) { clipEvents++ })
+			if plat.clipWatchCB == nil {
+				t.Fatal("WatchClipboard callback not registered")
+			}
+			a.host.Load().requestDeferredTerminate()
+			plat.clipWatchCB()
+			if clipEvents != 0 {
+				t.Fatalf("clipboard watcher fired %d callbacks during hostTerminateDeferred, want 0", clipEvents)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
 		}
 	})
 }

@@ -795,7 +795,9 @@ func (a *App) drainPrefOutbox(env *appSystemEnv, steps *int, tripped *bool) {
 		if cb := env.onSysPrefs; cb != nil {
 			*steps++
 			snap := env.sysPrefs
-			cb(snap)
+			a.runHostCallbackScope(func() {
+				cb(snap)
+			})
 		}
 	}
 }
@@ -812,7 +814,9 @@ func (a *App) drainLocaleOutbox(env *appSystemEnv, steps *int, tripped *bool) {
 		if cb := env.onLocale; cb != nil {
 			*steps++
 			snap := env.sysLocale.clone()
-			cb(snap)
+			a.runHostCallbackScope(func() {
+				cb(snap)
+			})
 		}
 	}
 }

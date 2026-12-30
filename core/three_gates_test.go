@@ -1753,8 +1753,14 @@ func (h *r2TrippingFileHandle) RetainShareStream() (platform.ShareStreamFile, er
 	return platform.ShareStreamFile{}, nil
 }
 
+type r2EmptyReadCloser struct{}
+
+func (r2EmptyReadCloser) Read([]byte) (int, error) { return 0, io.EOF }
+func (r2EmptyReadCloser) Close() error             { return nil }
+
 // TestR2ShareRetainFFITripGuard verifies the App-level RetainShareStream
-// admission primitive halts share submission and avoids spawning a background lease.
+// admission primitive halts share submission and avoids spawning a background lease
+// even when RetainShareStream trips FFI fatal and returns a valid stream with nil error.
 func TestR2ShareRetainFFITripGuard(t *testing.T) {
 	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
@@ -1765,7 +1771,7 @@ func TestR2ShareRetainFFITripGuard(t *testing.T) {
 	spy := newFFIGateSpyPlatform()
 	gpuBE := &fakeGPUBackend{}
 	app := NewApp()
-	var shareDone int
+	var shareDone, openReadCalls int
 	err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
 		w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
 		if werr != nil {
@@ -1774,7 +1780,15 @@ func TestR2ShareRetainFFITripGuard(t *testing.T) {
 		fh := &r2TrippingFileHandle{
 			onRetain: func() (platform.ShareStreamFile, error) {
 				g.Catch("ffi-during-retain-share-stream")
-				return platform.ShareStreamFile{}, errors.New("retain-err-after-trip")
+				return platform.ShareStreamFile{
+					Name:     "trip.dat",
+					MIMEType: "application/octet-stream",
+					Size:     4,
+					OpenRead: func() (io.ReadCloser, error) {
+						openReadCalls++
+						return r2EmptyReadCloser{}, nil
+					},
+				}, nil
 			},
 		}
 		w.Share(context.Background(), DataPackage{Files: []FileHandle{fh}}, Rect{}, func(error) {
@@ -1785,9 +1799,9 @@ func TestR2ShareRetainFFITripGuard(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
-	if spy.shareCalls != 0 || shareDone != 0 {
-		t.Fatalf("Share leaked under RetainShareStream FFI trip: shareCalls=%d shareDone=%d",
-			spy.shareCalls, shareDone)
+	if spy.shareCalls != 0 || shareDone != 0 || openReadCalls != 0 {
+		t.Fatalf("Share leaked under RetainShareStream FFI trip: shareCalls=%d shareDone=%d openReadCalls=%d",
+			spy.shareCalls, shareDone, openReadCalls)
 	}
 	if s := app.sysOps.Load(); s != nil && s.pendingOps.Load() != 0 {
 		t.Fatalf("Share spawned background lease despite RetainShareStream FFI trip: pendingOps=%d",

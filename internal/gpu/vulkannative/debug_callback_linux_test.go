@@ -27,4 +27,11 @@ func TestVKDebugUtilsCallbackGuardsFFIPanic(t *testing.T) {
 	if !g.Tripped() || g.Fatal().Value != "vk-debug-ffi-boom" {
 		t.Fatalf("vkDebugUtilsCallback guard fatal = %#v, want vk-debug-ffi-boom", g.Fatal())
 	}
+
+	// Once tripped, subsequent debug callbacks short-circuit before running hook/body.
+	var calledAfterTrip bool
+	testDebugCallbackHook = func() { calledAfterTrip = true }
+	if got := vkDebugUtilsCallback(0, 0, 0, 0); got != 0 || calledAfterTrip {
+		t.Fatalf("post-trip vkDebugUtilsCallback = (%d, called=%v), want (0, false)", got, calledAfterTrip)
+	}
 }

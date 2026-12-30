@@ -183,4 +183,87 @@ func TestCallbacksFFIPanicGuarded(t *testing.T) {
 			t.Fatalf("requestDevice callback guard fatal = %#v, want wgpu-request-device-ffi-boom", g.Fatal())
 		}
 	})
+
+	t.Run("TrippedEntryShortCircuitsAll6CallbacksAndCompleteDevice", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+		g.Catch("pre-tripped-wgpu")
+
+		var lateRelCalls int
+		origRel := lateDeviceRelease.Load()
+		spyRel := func(uintptr) { lateRelCalls++ }
+		lateDeviceRelease.Store(&spyRel)
+		defer lateDeviceRelease.Store(origRel)
+
+		wgpuLog.writeMu.Lock()
+		origWriter := wgpuLog.writer
+		var logWrites int
+		wgpuLog.writer = countingLogWriter{onWrite: func() { logWrites++ }}
+		wgpuLog.writeMu.Unlock()
+		defer func() {
+			wgpuLog.writeMu.Lock()
+			wgpuLog.writer = origWriter
+			wgpuLog.writeMu.Unlock()
+		}()
+
+		msgBytes := []byte("blocked")
+		sv := stringView{data: unsafe.SliceData(msgBytes), length: uintptr(len(msgBytes))}
+		defer runtime.KeepAlive(msgBytes)
+
+		rAdapter, tokAdapter := &asyncResult{}, newToken()
+		rDevice, tokDevice := &asyncResult{}, newToken()
+		rMap, tokMap := &asyncResult{}, newToken()
+		sLost, tokLost := &faultSink{}, newToken()
+		sErr, tokErr := &faultSink{}, newToken()
+		receivers.Store(tokAdapter, rAdapter)
+		receivers.Store(tokDevice, rDevice)
+		receivers.Store(tokMap, rMap)
+		receivers.Store(tokLost, sLost)
+		receivers.Store(tokErr, sErr)
+		defer func() {
+			receivers.Delete(tokAdapter)
+			receivers.Delete(tokDevice)
+			receivers.Delete(tokMap)
+			receivers.Delete(tokLost)
+			receivers.Delete(tokErr)
+		}()
+
+		var requestAdapter, requestDevice func(status uint32, handle uintptr, msg stringView, userdata1, userdata2 uintptr)
+		var bufferMap func(status uint32, msg stringView, userdata1, userdata2 uintptr)
+		var deviceLost, uncapturedError func(device uintptr, kind uint32, msg stringView, userdata1, userdata2 uintptr)
+		var logCB func(level uint32, msg stringView, userdata uintptr)
+		purego.RegisterFunc(&requestAdapter, callbacks.requestAdapter)
+		purego.RegisterFunc(&requestDevice, callbacks.requestDevice)
+		purego.RegisterFunc(&bufferMap, callbacks.bufferMap)
+		purego.RegisterFunc(&deviceLost, callbacks.deviceLost)
+		purego.RegisterFunc(&uncapturedError, callbacks.uncapturedErrorEvent)
+		purego.RegisterFunc(&logCB, callbacks.log)
+
+		requestAdapter(2, 0xada, sv, tokAdapter, 0)
+		requestDevice(3, 0xde1, sv, tokDevice, 0)
+		bufferMap(4, sv, tokMap, 0)
+		deviceLost(0xde1, 2, sv, tokLost, 0)
+		uncapturedError(0xde1, 2, sv, tokErr, 0)
+		logCB(logLevelError, sv, 0)
+		completeDevice(newToken(), requestStatusSuccess, 0x5678, nativeStringView{})
+
+		if rAdapter.done || rDevice.done || rMap.done || sLost.get() != nil || sErr.get() != nil || logWrites != 0 || lateRelCalls != 0 {
+			t.Fatalf("tripped wgpu callbacks leaked work: adapter=%v device=%v map=%v lost=%v err=%v logs=%d lateRel=%d",
+				rAdapter.done, rDevice.done, rMap.done, sLost.get(), sErr.get(), logWrites, lateRelCalls)
+		}
+	})
+}
+
+type countingLogWriter struct {
+	onWrite func()
+}
+
+func (w countingLogWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		w.onWrite()
+	}
+	return len(p), nil
 }

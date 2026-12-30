@@ -10,9 +10,15 @@ func TestSetFFIPanicGuardAndDefaultFallback(t *testing.T) {
 	origExit := dwriteFFIExit
 	t.Cleanup(func() {
 		SetFFIPanicGuard(nil)
+		SetFFITrippedCheck(nil)
+		resetDWriteFFITrippedForTest()
 		dwriteFFIWriteStderr = origStderr
 		dwriteFFIExit = origExit
 	})
+
+	if dwriteFFITripped() {
+		t.Fatal("dwriteFFITripped() unexpectedly true initially")
+	}
 
 	var gotVal any
 	SetFFIPanicGuard(func(v any) {
@@ -22,8 +28,29 @@ func TestSetFFIPanicGuardAndDefaultFallback(t *testing.T) {
 	if gotVal != "custom-dwrite-panic" {
 		t.Fatalf("custom guard got %#v, want custom-dwrite-panic", gotVal)
 	}
+	if !dwriteFFITripped() {
+		t.Fatal("reportDWriteFFIPanic did not latch local tripped bit")
+	}
 
 	// Clearing the guard restores the stderr + exit(2) fail-fast path.
+	resetDWriteFFITrippedForTest()
+	if dwriteFFITripped() {
+		t.Fatal("resetDWriteFFITrippedForTest did not clear local tripped bit")
+	}
+	extTripped := false
+	SetFFITrippedCheck(func() bool { return extTripped })
+	if dwriteFFITripped() {
+		t.Fatal("dwriteFFITripped() true while external predicate false")
+	}
+	extTripped = true
+	if !dwriteFFITripped() {
+		t.Fatal("dwriteFFITripped() false while external predicate true")
+	}
+	SetFFITrippedCheck(nil)
+	if dwriteFFITripped() {
+		t.Fatal("dwriteFFITripped() stayed true after SetFFITrippedCheck(nil)")
+	}
+
 	SetFFIPanicGuard(nil)
 	var stderrMsg string
 	var exitCode int
@@ -33,6 +60,9 @@ func TestSetFFIPanicGuardAndDefaultFallback(t *testing.T) {
 	reportDWriteFFIPanic("unscoped-dwrite-panic")
 	if exitCode != 2 {
 		t.Fatalf("exitCode = %d, want 2", exitCode)
+	}
+	if !dwriteFFITripped() {
+		t.Fatal("default fallback path did not latch local tripped bit")
 	}
 	if !strings.Contains(stderrMsg, "unscoped-dwrite-panic") || !strings.Contains(stderrMsg, "TestSetFFIPanicGuardAndDefaultFallback") {
 		t.Fatalf("stderr output missing panic value or stack:\n%s", stderrMsg)

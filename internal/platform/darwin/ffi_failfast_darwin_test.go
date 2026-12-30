@@ -819,34 +819,81 @@ func TestFFIFailFastDarwinReclaimReleasesShortCircuit(t *testing.T) {
 	}
 }
 
+var (
+	poolDrainSpyOnce     sync.Once
+	poolDrainSpyClass    objc.Class
+	poolDrainSpyErr      error
+	poolDrainSpyReleases atomic.Int32
+)
+
 func TestFFIFailFastDarwinWithPoolPanicAndTrip(t *testing.T) {
 	if err := loadRuntime(); err != nil {
 		t.Fatalf("loadRuntime: %v", err)
 	}
+	poolDrainSpyOnce.Do(func() {
+		poolDrainSpyClass, poolDrainSpyErr = registerClassGuarded("AmbiTestPoolDrainSpy", objc.GetClass("NSObject"), nil, []objc.MethodDef{
+			{Cmd: sel("release"), Fn: func(objc.ID, objc.SEL) {
+				poolDrainSpyReleases.Add(1)
+			}},
+		})
+	})
+	if poolDrainSpyErr != nil {
+		t.Fatalf("registerClassGuarded: %v", poolDrainSpyErr)
+	}
+
+	autoreleaseProbe := func() {
+		obj := send(objc.ID(poolDrainSpyClass), "new")
+		send(obj, "autorelease")
+	}
+
+	// 1. Normal path drains the autorelease pool exactly once (probe released == 1).
+	poolDrainSpyReleases.Store(0)
 	var ran bool
-	withPool(func() { ran = true })
+	withPool(func() {
+		ran = true
+		autoreleaseProbe()
+	})
 	if !ran {
 		t.Fatal("withPool did not execute fn")
 	}
+	if got := poolDrainSpyReleases.Load(); got != 1 {
+		t.Fatalf("normal withPool drain releases = %d, want 1", got)
+	}
 
+	// 2. Ordinary Go panic skips send(pool, "drain") (probe released == 0).
+	poolDrainSpyReleases.Store(0)
 	var gotPanic any
 	func() {
 		defer func() { gotPanic = recover() }()
-		withPool(func() { panic("withpool-go-panic") })
+		withPool(func() {
+			autoreleaseProbe()
+			panic("withpool-go-panic")
+		})
 	}()
 	if gotPanic != "withpool-go-panic" {
 		t.Fatalf("withPool panic = %v, want withpool-go-panic", gotPanic)
 	}
+	if got := poolDrainSpyReleases.Load(); got != 0 {
+		t.Fatalf("Go panic withPool drain releases = %d, want 0", got)
+	}
 
+	// 3. FFI trip path skips send(pool, "drain") (probe released == 0).
 	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
 	defer g.DisarmWatchdog()
 	platform.BeginActiveFFIGuard(g)
 	defer platform.EndActiveFFIGuard(g)
 	g.Catch("withpool-ffi-trip")
+	poolDrainSpyReleases.Store(0)
 	ran = false
-	withPool(func() { ran = true })
+	withPool(func() {
+		ran = true
+		autoreleaseProbe()
+	})
 	if !ran {
 		t.Fatal("withPool skipped fn on tripped guard")
+	}
+	if got := poolDrainSpyReleases.Load(); got != 0 {
+		t.Fatalf("FFI tripped withPool drain releases = %d, want 0", got)
 	}
 }

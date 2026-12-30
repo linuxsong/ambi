@@ -763,7 +763,7 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 			d.activeHandlers.Done()
 		}
 	}()
-	if block == nil {
+	if block == nil || platform.ActiveFFITripped() {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
@@ -775,9 +775,9 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 	var status uint64
 	var errCode int64
 	var errDesc string
-	if mtlCmdBuf != 0 {
+	if mtlCmdBuf != 0 && !platform.ActiveFFITripped() {
 		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
-		if status != mtlCommandBufferStatusCompleted {
+		if status != mtlCommandBufferStatusCompleted && !platform.ActiveFFITripped() {
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
 		}
 	}

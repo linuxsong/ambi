@@ -8,9 +8,11 @@ import (
 )
 
 var (
-	dwriteFFIPanicGuard  atomic.Pointer[func(any)]
-	dwriteFFIWriteStderr = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
-	dwriteFFIExit        = os.Exit
+	dwriteFFIPanicGuard   atomic.Pointer[func(any)]
+	dwriteFFITrippedCheck atomic.Pointer[func() bool]
+	dwriteFFITrippedLocal atomic.Bool
+	dwriteFFIWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	dwriteFFIExit         = os.Exit
 )
 
 // SetFFIPanicGuard installs or clears the process-wide handler invoked when a
@@ -24,7 +26,33 @@ func SetFFIPanicGuard(fn func(any)) {
 	dwriteFFIPanicGuard.Store(&fn)
 }
 
+// SetFFITrippedCheck installs or clears the process-wide predicate reporting
+// whether an active FFI panic guard has already tripped. Passing nil clears
+// the external predicate while preserving any locally latched DirectWrite trip.
+func SetFFITrippedCheck(fn func() bool) {
+	if fn == nil {
+		dwriteFFITrippedCheck.Store(nil)
+		return
+	}
+	dwriteFFITrippedCheck.Store(&fn)
+}
+
+func dwriteFFITripped() bool {
+	if dwriteFFITrippedLocal.Load() {
+		return true
+	}
+	if ptr := dwriteFFITrippedCheck.Load(); ptr != nil && *ptr != nil {
+		return (*ptr)()
+	}
+	return false
+}
+
+func resetDWriteFFITrippedForTest() {
+	dwriteFFITrippedLocal.Store(false)
+}
+
 func reportDWriteFFIPanic(val any) {
+	dwriteFFITrippedLocal.Store(true)
 	if ptr := dwriteFFIPanicGuard.Load(); ptr != nil && *ptr != nil {
 		(*ptr)(val)
 		return

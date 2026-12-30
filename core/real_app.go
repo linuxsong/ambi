@@ -300,6 +300,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	a.host.Store(h)
 	a.postMu.Unlock()
 	text.SetFFIPanicGuard(platform.CatchActiveFFIPanic)
+	text.SetFFITrippedCheck(func() bool { return !ffiOutboundAllowed() })
 
 	normalExit := false
 	defer func() {
@@ -312,7 +313,9 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		a.postMu.Unlock()
 		a.postHook = nil
 		if ffiOutboundAllowed() {
+			h.awaitPumpQuiescent()
 			text.SetFFIPanicGuard(nil)
+			text.SetFFITrippedCheck(nil)
 		}
 	}()
 
@@ -362,9 +365,6 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		h.shutdownSync()
 	}
 	h.closePumpGate()
-	if ffiOutboundAllowed() {
-		h.awaitPumpQuiescent()
-	}
 	normalExit = true
 	if setupErr != nil {
 		return setupErr
@@ -586,6 +586,9 @@ func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint6
 			h.retryPumpWakeOnce()
 		}
 	}()
+	if !ffiOutboundAllowed() {
+		return
+	}
 	plat.Post(h.drainUIPump)
 	completed = true
 }
@@ -681,6 +684,29 @@ func (h *realAppHost) recoverPumpAfterPanic() {
 	h.retryPumpWakeOnce()
 }
 
+const maxPumpDrainPasses = 8
+
+// yieldDrainUIPump ends the current drainUIPump turn after maxPumpDrainPasses
+// and, if more work remains, atomically reserves a fresh wake token under the
+// canonical App.postMu -> h.pumpMu lock order so control yields back to the
+// native event loop without starving OS events or losing a wakeup.
+func (h *realAppHost) yieldDrainUIPump() pumpDispatch {
+	a := h.app
+	a.postMu.Lock()
+	hasWork := len(a.extPosts.queue) > 0 || a.postScheduled || a.hasPendingPostWork()
+	h.pumpMu.Lock()
+	more := h.pumpNeedsMore || hasWork
+	h.pumpNeedsMore = false
+	h.pumpDraining = false
+	var disp pumpDispatch
+	if more && h.pumpOpen && !h.isStopping() {
+		disp = h.reservePumpWakeLocked(a.plat)
+	}
+	h.pumpMu.Unlock()
+	a.postMu.Unlock()
+	return disp
+}
+
 func (h *realAppHost) drainUIPump() {
 	if h == nil || !ffiOutboundAllowed() {
 		return
@@ -709,7 +735,8 @@ func (h *realAppHost) drainUIPump() {
 	}()
 
 	a := h.app
-	for {
+	var yieldDisp pumpDispatch
+	for passes := 0; ; {
 		if h.isStopping() {
 			h.finishDrainUIPumpStop()
 			normalExit = true
@@ -722,6 +749,12 @@ func (h *realAppHost) drainUIPump() {
 		if h.testAfterDrainPass != nil {
 			h.testAfterDrainPass()
 		}
+		passes++
+		if passes >= maxPumpDrainPasses {
+			yieldDisp = h.yieldDrainUIPump()
+			normalExit = true
+			break
+		}
 		if h.shouldContinueDrainUIPump() {
 			continue
 		}
@@ -730,6 +763,9 @@ func (h *realAppHost) drainUIPump() {
 	}
 	if ffiOutboundAllowed() {
 		h.flushDeferredZeroWindowSettle()
+	}
+	if yieldDisp.plat != nil {
+		h.dispatchPumpWake(yieldDisp.plat, yieldDisp.tok)
 	}
 }
 
@@ -846,14 +882,55 @@ func (h *realAppHost) onPlatformShutdownHook() {
 	if h == nil || !ffiOutboundAllowed() {
 		return
 	}
+	defer func() {
+		if ffiOutboundAllowed() {
+			h.awaitPumpQuiescent()
+		}
+	}()
 	if h.stopPhase < hostStopping {
 		h.shutdownSync()
 	} else {
 		h.closePumpGate()
 	}
-	if ffiOutboundAllowed() {
-		h.awaitPumpQuiescent()
+}
+
+func (h *realAppHost) closeSingleWindowForShutdown(w *Window) any {
+	a := h.app
+	if w == nil || w.closed {
+		a.removeWindow(w)
+		return nil
 	}
+	if w.host != nil {
+		return callRecover(w.host.shutdownCloseWindow)
+	}
+	if w.closeSelf != nil {
+		return callRecover(w.closeSelf)
+	}
+	p := a.closeBareWindowCollectPanic(w)
+	a.removeWindow(w)
+	return p
+}
+
+func (h *realAppHost) closeAllWindowsForShutdown() any {
+	a := h.app
+	var firstPanic any
+	for len(a.windows) > 0 {
+		if !ffiOutboundAllowed() {
+			return firstPanic
+		}
+		prevLen := len(a.windows)
+		snap := slices.Clone(a.windows)
+		for _, w := range slices.Backward(snap) {
+			firstPanic = mergePanic(firstPanic, h.closeSingleWindowForShutdown(w))
+			if !ffiOutboundAllowed() {
+				return firstPanic
+			}
+		}
+		if len(a.windows) >= prevLen {
+			break
+		}
+	}
+	return firstPanic
 }
 
 func (h *realAppHost) shutdownSync() {
@@ -872,48 +949,27 @@ func (h *realAppHost) shutdownSync() {
 	a.postMu.Unlock()
 	a.postHook = nil
 
-	for len(a.windows) > 0 {
-		if !ffiOutboundAllowed() {
-			return
-		}
-		prevLen := len(a.windows)
-		snap := slices.Clone(a.windows)
-		for _, w := range slices.Backward(snap) {
-			if w == nil || w.closed {
-				a.removeWindow(w)
-				continue
-			}
-			if w.host != nil {
-				w.host.shutdownCloseWindow()
-			} else if w.closeSelf != nil {
-				w.closeSelf()
-			} else {
-				_ = a.closeBareWindowCollectPanic(w)
-				a.removeWindow(w)
-			}
-			if !ffiOutboundAllowed() {
-				return
-			}
-		}
-		if len(a.windows) >= prevLen {
-			break
-		}
-	}
+	firstPanic := h.closeAllWindowsForShutdown()
 	if !ffiOutboundAllowed() {
 		return
 	}
 
-	h.releaseGPUAndRaster()
+	firstPanic = mergePanic(firstPanic, callRecover(h.releaseGPUAndRaster))
 	if !ffiOutboundAllowed() {
 		return
 	}
 
-	a.closeAppInternal(true)
+	firstPanic = mergePanic(firstPanic, callRecover(func() {
+		a.closeAppInternal(true)
+	}))
 	if !ffiOutboundAllowed() {
 		return
 	}
 
 	h.stopPhase = hostStopped
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 type realAppHandler struct {
@@ -1449,7 +1505,12 @@ func (a *App) attachNativeClipboardWatcher() {
 		return
 	}
 	a.clipboard.watcherAttached = true
-	w.WatchClipboard(a.onPlatformClipboardChanged)
+	w.WatchClipboard(func() {
+		if !a.admitUserCallback() || !a.canAdmitHostOutbound() {
+			return
+		}
+		a.onPlatformClipboardChanged()
+	})
 	if !ffiOutboundAllowed() {
 		return
 	}

@@ -20,6 +20,9 @@ func wgpuRequestAdapterCB(status uint32, adapter uintptr, msg *nativeStringView,
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	complete(token, status, adapter, derefStringView(msg))
 	return 0
 }
@@ -31,6 +34,9 @@ func wgpuRequestDeviceCB(status uint32, device uintptr, msg *nativeStringView, t
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	completeDevice(token, status, device, derefStringView(msg))
 	return 0
 }
@@ -42,6 +48,9 @@ func wgpuBufferMapCB(status uint32, msg *nativeStringView, token, _ uintptr) (re
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	complete(token, status, 0, derefStringView(msg))
 	return 0
 }
@@ -53,6 +62,9 @@ func wgpuDeviceLostCB(_ uintptr, reason uint32, msg *nativeStringView, token, _ 
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	onDeviceLost(reason, derefStringView(msg), token)
 	return 0
 }
@@ -64,6 +76,9 @@ func wgpuUncapturedErrorCB(_ uintptr, kind uint32, msg *nativeStringView, token,
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	onUncapturedError(kind, derefStringView(msg), token)
 	return 0
 }
@@ -75,6 +90,9 @@ func wgpuLogCB(level uint32, msg *nativeStringView, _ uintptr) (ret uintptr) {
 			platform.CatchActiveFFIPanic(r)
 		}
 	}()
+	if platform.ActiveFFITripped() {
+		return 0
+	}
 	onWGPULog(level, derefStringView(msg))
 	return 0
 }

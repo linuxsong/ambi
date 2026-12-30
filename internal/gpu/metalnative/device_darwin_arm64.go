@@ -795,7 +795,7 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 			d.activeHandlers.Done()
 		}
 	}()
-	if block == nil {
+	if block == nil || platform.ActiveFFITripped() {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
@@ -808,13 +808,16 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 	if gatePtr := testCompletionGate.Load(); gatePtr != nil && *gatePtr != nil {
 		(*gatePtr)(devID, epoch, seq, d.closeCh)
 	}
+	if platform.ActiveFFITripped() {
+		return
+	}
 
 	var status uint64
 	var errCode int64
 	var errDesc string
 	if mtlCmdBuf != 0 {
 		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
-		if status != mtlCommandBufferStatusCompleted {
+		if status != mtlCommandBufferStatusCompleted && !platform.ActiveFFITripped() {
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
 		}
 	}
@@ -937,7 +940,9 @@ func (d *Device) drainCompletedSlots() {
 		d.inFlight.mu.Unlock()
 	}
 
-	d.rt.releaseBatch(toRelease)
+	if !platform.ActiveFFITripped() {
+		d.rt.releaseBatch(toRelease)
+	}
 	if advanced {
 		d.signalWakeup()
 	}

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // Native callbacks are created once per process (purego cannot free them and
@@ -79,6 +81,9 @@ func complete(token uintptr, status uint32, handle uintptr, msg nativeStringView
 // WGPUDevice handle immediately if the caller already timed out and deleted
 // its receiver token.
 func completeDevice(token uintptr, status uint32, device uintptr, msg nativeStringView) {
+	if platform.ActiveFFITripped() {
+		return
+	}
 	if complete(token, status, device, msg) {
 		return
 	}

@@ -148,4 +148,69 @@ func TestMetalNativeCompletionCallbacksGuardFFIPanics(t *testing.T) {
 			t.Fatal("presentTracker remained busy after recovered panic")
 		}
 	})
+
+	t.Run("TrippedEntryShortCircuitsCmdBufPresentAndDrainReleaseBatch", func(t *testing.T) {
+		id := deviceRegistry.nextID.Add(1)
+		var msgSendCalls atomic.Int32
+		rt := &mtlRuntime{
+			selRelease: 0x9999,
+			selStatus:  0x8888,
+			traceMsgSend: func(uintptr) {
+				msgSendCalls.Add(1)
+			},
+		}
+		d := &Device{
+			id:      id,
+			epoch:   id,
+			rt:      rt,
+			closeCh: make(chan struct{}),
+		}
+		d.inFlight.init(2)
+		d.present.init(2)
+		d.present.pending = append(d.present.pending, pendingPresent{
+			seq:      9,
+			drawable: 0x1111,
+			cb:       0x2222,
+		})
+		deviceRegistry.mu.Lock()
+		deviceRegistry.devices[id] = d
+		deviceRegistry.mu.Unlock()
+		defer unregisterDevice(id)
+
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		// 1. Mid-callback trip during testCompletionGate skips mtlCmdBuf msgU64 and handleCompletion.
+		gate := func(uint64, uint64, uint64, <-chan struct{}) {
+			g.Catch("mid-cmdbuf-trip")
+		}
+		testCompletionGate.Store(&gate)
+		defer testCompletionGate.Store(nil)
+		onCmdBufCompleted(&completionBlockLiteral{devID: id, epoch: id, seq: 1}, 0xdead)
+		testCompletionGate.Store(nil)
+
+		// 2. Pre-tripped entries short-circuit before retainActiveDevice / msgU64.
+		onCmdBufCompleted(&completionBlockLiteral{devID: id, epoch: id, seq: 2}, 0xdead)
+		onPresentCmdBufCompleted(&completionBlockLiteral{devID: id, epoch: id, seq: 9}, 0xdead)
+
+		// 3. drainCompletedSlots skips releaseBatch when tripped even with non-zero native handles.
+		d.inFlight.mu.Lock()
+		d.inFlight.slots[0] = inFlightSlot{
+			seq:    1,
+			done:   true,
+			status: mtlCommandBufferStatusCompleted,
+			cb:     0x3333,
+		}
+		d.inFlight.head = 0
+		d.inFlight.count = 1
+		d.inFlight.mu.Unlock()
+		d.drainCompletedSlots()
+
+		if got := msgSendCalls.Load(); got != 0 {
+			t.Fatalf("tripped metalnative completion/drain emitted %d objc_msgSend calls, want 0", got)
+		}
+	})
 }

@@ -178,6 +178,9 @@ func dwTextSourceQueryInterface(this, riid, out uintptr) (ret uintptr) {
 	}
 	result := (*uintptr)(nativePtr(out))
 	*result = 0
+	if dwriteFFITripped() {
+		return dwHRFail
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(0)
 	}
@@ -203,6 +206,9 @@ func dwTextSourceAddRef(this uintptr) (ret uintptr) {
 			reportDWriteFFIPanic(r)
 		}
 	}()
+	if dwriteFFITripped() {
+		return 1
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(1)
 	}
@@ -220,6 +226,9 @@ func dwTextSourceRelease(this uintptr) (ret uintptr) {
 			reportDWriteFFIPanic(r)
 		}
 	}()
+	if dwriteFFITripped() {
+		return 1
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(2)
 	}
@@ -255,6 +264,9 @@ func dwTextSourceGetTextAtPosition(this, textPosition, outTextString, outTextLen
 	if outTextLength != 0 {
 		*(*uint32)(nativePtr(outTextLength)) = 0
 	}
+	if dwriteFFITripped() {
+		return dwHRFail
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(3)
 	}
@@ -284,6 +296,9 @@ func dwTextSourceGetTextBeforePosition(this, textPosition, outTextString, outTex
 	if outTextLength != 0 {
 		*(*uint32)(nativePtr(outTextLength)) = 0
 	}
+	if dwriteFFITripped() {
+		return dwHRFail
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(4)
 	}
@@ -307,6 +322,9 @@ func dwTextSourceGetParagraphReadingDirection(this uintptr) (ret uintptr) {
 			reportDWriteFFIPanic(r)
 		}
 	}()
+	if dwriteFFITripped() {
+		return uintptr(dwReadingDirectionLeftToRight)
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(5)
 	}
@@ -329,6 +347,9 @@ func dwTextSourceGetLocaleName(this, textPosition, outTextLength, outLocaleName 
 	}
 	if outLocaleName != 0 {
 		*(*uintptr)(nativePtr(outLocaleName)) = 0
+	}
+	if dwriteFFITripped() {
+		return dwHRFail
 	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(6)
@@ -355,6 +376,9 @@ func dwTextSourceGetNumberSubstitution(this, textPosition, outTextLength, outNum
 	if outNumberSub != 0 {
 		*(*uintptr)(nativePtr(outNumberSub)) = 0
 	}
+	if dwriteFFITripped() {
+		return dwHRFail
+	}
 	if dwTestCallbackHook != nil {
 		dwTestCallbackHook(7)
 	}
@@ -373,12 +397,18 @@ type dwFallbackRef struct {
 	ptr atomic.Uintptr
 }
 
+func comReleaseSafe(ptr uintptr) {
+	if ptr != 0 && !dwriteFFITripped() {
+		comRelease(ptr)
+	}
+}
+
 func (r *dwFallbackRef) release() {
-	if r == nil {
+	if r == nil || dwriteFFITripped() {
 		return
 	}
 	if p := r.ptr.Swap(0); p != 0 {
-		comRelease(p)
+		comReleaseSafe(p)
 		dwActiveFontFallbacks.Add(-1)
 	}
 }
@@ -438,7 +468,7 @@ func dwFontStyle(italic bool) uint32 {
 // scale is a FLOAT* out-pointer rather than a by-value float) and resolves the
 // matched IDWriteFont to its canonical local disk file path and face index.
 func (f *dwFontFallback) mapCharacters(q dwFallbackQuery) (dwFallbackResult, bool) {
-	if f == nil || f.ref == nil || len(q.utf16) == 0 {
+	if f == nil || f.ref == nil || len(q.utf16) == 0 || dwriteFFITripped() {
 		return dwFallbackResult{}, false
 	}
 	fb := f.ref.ptr.Load()
@@ -451,7 +481,7 @@ func (f *dwFontFallback) mapCharacters(q dwFallbackQuery) (dwFallbackResult, boo
 	if err != nil || src == 0 {
 		return dwFallbackResult{}, false
 	}
-	defer comRelease(src)
+	defer comReleaseSafe(src)
 
 	var (
 		mappedLen  uint32
@@ -477,8 +507,11 @@ func (f *dwFontFallback) mapCharacters(q dwFallbackQuery) (dwFallbackResult, boo
 	runtime.KeepAlive(&mappedFont)
 	runtime.KeepAlive(&scale)
 	runtime.KeepAlive(f)
+	if dwriteFFITripped() {
+		return dwFallbackResult{}, false
+	}
 	if mappedFont != 0 {
-		defer comRelease(mappedFont)
+		defer comReleaseSafe(mappedFont)
 	}
 	if hr < 0 || mappedFont == 0 || !dwMappedCoversQuery(q.utf16, mappedLen) {
 		return dwFallbackResult{}, false
@@ -493,15 +526,21 @@ func (f *dwFontFallback) mapCharacters(q dwFallbackQuery) (dwFallbackResult, boo
 	var fontFace uintptr
 	hrFace := int32(comCall(mappedFont, dwSlotFontCreateFontFace, uintptr(unsafe.Pointer(&fontFace))))
 	runtime.KeepAlive(&fontFace)
+	if dwriteFFITripped() {
+		return dwFallbackResult{}, false
+	}
 	if fontFace != 0 {
-		defer comRelease(fontFace)
+		defer comReleaseSafe(fontFace)
 	}
 	if hrFace < 0 || fontFace == 0 {
 		return dwFallbackResult{}, false
 	}
 	faceIndex := int(uint32(comCall(fontFace, dwSlotFontFaceGetIndex)))
+	if dwriteFFITripped() {
+		return dwFallbackResult{}, false
+	}
 	path := dwriteFontFacePath(fontFace)
-	if path == "" || faceIndex < 0 {
+	if dwriteFFITripped() || path == "" || faceIndex < 0 {
 		return dwFallbackResult{}, false
 	}
 	return dwFallbackResult{path: path, index: faceIndex}, true

@@ -523,18 +523,20 @@ func (wh *realWindowHost) handleClosed() {
 	}
 
 	// Surface-first release (respecting DeferredDestroy and X11 Abandon).
-	wh.releaseSurfaceWithDeferredDestroy()
+	// Isolate panics so destroyCore ALWAYS executes and advances wh.state to realWinClosed.
+	surfacePanic := callRecover(wh.releaseSurfaceWithDeferredDestroy)
+	priorPanic := mergePanic(activePanic, surfacePanic)
 	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
-		if activePanic != nil {
-			panic(activePanic)
+		if priorPanic != nil {
+			panic(priorPanic)
 		}
 		return
 	}
 
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
-		if unwinding || activePanic != nil || !a.admitUserCallback() {
+		if unwinding || priorPanic != nil || !a.admitUserCallback() {
 			return
 		}
 		if !wh.rollbackInProgress && w.meta.onClosed != nil {
@@ -573,10 +575,10 @@ func (wh *realWindowHost) handleClosed() {
 		})
 	} else {
 		destroyPanic = callRecover(func() {
-			finishClosed(activePanic != nil)
+			finishClosed(priorPanic != nil)
 		})
 	}
-	if merged := mergePanic(activePanic, destroyPanic); merged != nil {
+	if merged := mergePanic(priorPanic, destroyPanic); merged != nil {
 		panic(merged)
 	}
 }
@@ -752,7 +754,11 @@ func (wh *realWindowHost) handleFocusChanged(focused bool) {
 }
 
 func (wh *realWindowHost) canStartFrameNow() bool {
-	if wh == nil || wh.win == nil || wh.surfaceOpDepth > 0 {
+	if wh == nil || wh.win == nil || wh.appHost == nil ||
+		wh.surfaceOpDepth > 0 ||
+		wh.appHost.hasResourceLease() ||
+		wh.win.app.isEngineBusyForSideEffects() ||
+		wh.win.app.hasAnyWindowInTx() {
 		return false
 	}
 	_, blocked := frameStartBlockedPhase(wh.win.app, wh.win.pipeline)

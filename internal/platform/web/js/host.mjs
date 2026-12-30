@@ -1925,7 +1925,7 @@ function isNeutralFocusNode(el, doc) {
 }
 
 function classifyFocusEvidence(el, ctx) {
-  const { doc, canvas, hostBridge, textBridge, ariaBridge, hostNodes, appOwnedNodes } = ctx;
+  const { doc, canvas, hostBridge, textBridge, ariaBridge, hostNodes } = ctx;
   if (isNeutralFocusNode(el, doc)) {
     return { kind: "NEUTRAL", hostID: "", gen: 0 };
   }
@@ -1939,7 +1939,7 @@ function classifyFocusEvidence(el, ctx) {
   if (hostNodes.has(el)) {
     return { kind: "STALE_HOST", hostID: "", gen: 0 };
   }
-  if (el === canvas || textBridge?.isOwnNode(el) || ariaBridge?.isOwnNode(el) || appOwnedNodes.has(el)) {
+  if (el === canvas || textBridge?.isOwnNode(el) || ariaBridge?.isOwnNode(el)) {
     return { kind: "APP", hostID: "", gen: 0 };
   }
   return { kind: "EXTERNAL", hostID: "", gen: 0 };
@@ -1969,9 +1969,6 @@ function reduceProgrammaticFocus(prevClaim, ctx) {
   if (domEvidence.kind === "EXTERNAL" || prevClaim.state === "EXTERNAL") {
     return prevClaim;
   }
-  if (textBusy) {
-    return makeFocusClaim("APP");
-  }
   if (prevClaim.state === "LIVE_HOST") {
     const entry = hostBridge?.getEntry(prevClaim.hostID, prevClaim.gen);
     if (entry && !entry.closed && hostBridge.isEntryInteractive(entry)) {
@@ -1979,10 +1976,13 @@ function reduceProgrammaticFocus(prevClaim, ctx) {
     }
     return makeFocusClaim("APP");
   }
+  if (textBusy) {
+    return makeFocusClaim("APP");
+  }
   if (prevClaim.state === "STALE_HOST") {
     if (!prevClaim.pending) return makeFocusClaim("APP");
     const entry = hostBridge?.getEntry(prevClaim.hostID, prevClaim.gen);
-    if (!entry || entry.closed || !entry.specFocus || !hostBridge.isEntryInteractive(entry)) {
+    if (!entry || entry.closed || !entry.specFocus || !hostBridge.isEntryInteractiveIgnoringWindow(entry)) {
       return makeFocusClaim("APP");
     }
     return canArbitrate
@@ -2005,7 +2005,7 @@ function reducePageshowFocus(prevClaim, ctx) {
   }
   const entry = hostBridge?.getEntry(prevClaim.hostID, prevClaim.gen);
   // BFCache resume restores a neutral body only for the same (id, gen) with explicit specFocus.
-  if (!entry || entry.closed || !entry.specFocus || !hostBridge.isEntryInteractive(entry)) {
+  if (!entry || entry.closed || !entry.specFocus || !hostBridge.isEntryInteractiveIgnoringWindow(entry)) {
     return makeFocusClaim("APP");
   }
   return canArbitrate
@@ -2016,8 +2016,8 @@ function reducePageshowFocus(prevClaim, ctx) {
 function reduceHostFocusRequest(prevClaim, entry, ctx) {
   const { textBusy, canArbitrate, hostBridge, domIsExternal } = ctx;
   if (!entry || entry.closed) return prevClaim;
-  if (textBusy) return makeFocusClaim("APP");
   if (prevClaim.state === "EXTERNAL" || domIsExternal) return prevClaim;
+  if (textBusy) return prevClaim.state === "STALE_HOST" ? makeFocusClaim("APP") : prevClaim;
   if (!hostBridge?.isEntryInteractiveIgnoringWindow(entry)) return prevClaim;
   return canArbitrate
     ? makeFocusClaim("LIVE_HOST", entry.id, entry.gen, false)
@@ -2124,7 +2124,6 @@ function createFocusArbiter(deps) {
   // Single SSOT for focus ownership across canvas, ARIA, TextBridge, HostWebView, and external DOM.
   let focusClaim = makeFocusClaim("APP");
   const hostNodes = new WeakSet();
-  const appOwnedNodes = new WeakSet();
   let publishedHost = { id: "", gen: 0 };
   let publishedWindowFocused = false;
   let txnDepth = 0;
@@ -2154,14 +2153,6 @@ function createFocusArbiter(deps) {
     return Boolean(getTextBridge()?.isOwnNode(el) || getAriaBridge()?.isInteractiveNode(el));
   }
 
-  function preferredAppNode() {
-    const c = getCanvas();
-    const tb = getTextBridge();
-    if (tb?.isActive()) return tb.preferredFocusNode(c);
-    const ariaTarget = getAriaBridge()?.getFocusableTarget();
-    return ariaTarget || c;
-  }
-
   function buildCtx(allowTakeover = false) {
     const tb = getTextBridge();
     const base = {
@@ -2171,7 +2162,6 @@ function createFocusArbiter(deps) {
       textBridge: tb,
       ariaBridge: getAriaBridge(),
       hostNodes,
-      appOwnedNodes,
       textBusy: Boolean(tb?.isActive() || tb?.isComposing()),
       canArbitrate: canArbitrateFocus(),
       osWindowFocused: Boolean(isOSWindowFocused()),
@@ -2205,7 +2195,7 @@ function createFocusArbiter(deps) {
     const ctx = buildCtx(txn.allowTakeover);
     const plan = planFocusCommit(focusClaim, ctx);
     const activeEl = doc ? doc.activeElement : null;
-    if (!plan.canArbitrate || txn.observeOnly) {
+    if (txn.observeOnly) {
       if (txn.blurActiveHost && activeEl && hostNodes.has(activeEl)) {
         withInternalFocusTransfer(() => blurStaleHost(activeEl));
       }
@@ -2213,7 +2203,14 @@ function createFocusArbiter(deps) {
       return plan;
     }
     const target = plan.domTarget;
-    if (target && activeEl !== target && typeof target.focus === "function") {
+    if (!plan.canArbitrate || !target) {
+      if (txn.blurActiveHost && activeEl && hostNodes.has(activeEl)) {
+        withInternalFocusTransfer(() => blurStaleHost(activeEl));
+      }
+      flushDeferred(txn);
+      return plan;
+    }
+    if (activeEl !== target && typeof target.focus === "function") {
       withInternalFocusTransfer(() => {
         if (activeEl && hostNodes.has(activeEl)) {
           blurStaleHost(activeEl);
@@ -2303,13 +2300,6 @@ function createFocusArbiter(deps) {
       barrier() {
         return runFocusBarrier(txn);
       },
-      isClaimingHost(hostID, gen) {
-        return (
-          (focusClaim.state === "LIVE_HOST" || focusClaim.state === "STALE_HOST") &&
-          focusClaim.hostID === hostID &&
-          focusClaim.gen === gen
-        );
-      },
     };
   }
 
@@ -2329,17 +2319,25 @@ function createFocusArbiter(deps) {
     activeTxn = txn;
     txnDepth += 1;
     const handle = makeTxnHandle(txn);
+    let plan = null;
     try {
-      if (typeof mutate === "function") {
-        mutate(handle);
+      try {
+        if (typeof mutate === "function") {
+          mutate(handle);
+        }
+      } finally {
+        if (isRoot) {
+          plan = runFocusBarrier(txn);
+        }
       }
     } finally {
       txnDepth -= 1;
       if (isRoot) {
-        const plan = runFocusBarrier(txn);
         activeTxn = null;
-        publishFocusCommit(txn, plan);
       }
+    }
+    if (isRoot && plan) {
+      publishFocusCommit(txn, plan);
     }
   }
 
@@ -2397,9 +2395,7 @@ function createFocusArbiter(deps) {
     refreshOSWindowFocus,
     isOwnNode,
     isInteractiveNode,
-    preferredAppNode,
     registerHostNode: (el) => { if (el) hostNodes.add(el); },
-    registerAppOwnedNode: (el) => { if (el) appOwnedNodes.add(el); },
     isRegisteredHostNode: (el) => Boolean(el && hostNodes.has(el)),
     getClaimState: () => focusClaim.state,
     getPublishedWindowFocused: () => publishedWindowFocused,
@@ -2589,7 +2585,7 @@ function createAriaBridge(deps) {
       }
       focusArbiter.runFocusTxn("ariaFocusin", (txn) => {
         txn.observeDOM(rec.el);
-      });
+      }, { observeOnly: true });
       if (rec.actionEpoch > 0 && rec.focusable) {
         sendControl(encodeAXAction(AX_ACTION_FOCUS, rec.id, rec.actionEpoch));
       }
@@ -2720,7 +2716,6 @@ function createAriaBridge(deps) {
   function createNodeElement(u) {
     const tag = u.useRangeInput ? "input" : "div";
     const el = doc.createElement(tag);
-    focusArbiter.registerAppOwnedNode(el);
     el.style.position = "absolute";
     el.style.pointerEvents = "none";
     el.style.margin = "0";
@@ -3174,6 +3169,7 @@ function createAriaBridge(deps) {
     const removes = Array.isArray(msg.removes) ? msg.removes : [];
 
     focusArbiter.runFocusTxn("ariaApplyPatch", (txn) => {
+      let hadOwnedAXFocus = Boolean(doc && focusArbiter.isOwnNode(doc.activeElement));
       if (msg.fullReset) {
         clearLayerContent(false);
       } else {
@@ -3193,6 +3189,7 @@ function createAriaBridge(deps) {
         if (!el) {
           el = createNodeElement(u);
         } else if (oldRec.tag !== wantTag) {
+          if (doc && doc.activeElement === el) hadOwnedAXFocus = true;
           const nextEl = createNodeElement(u);
           replaceElementInPlace(el, nextEl);
           el = nextEl;
@@ -3273,7 +3270,11 @@ function createAriaBridge(deps) {
       prepareEditHostMirror();
 
       // Step 2: move focus using the precomputed interactive modal set before inert locks anything.
-      txn.requestProgrammatic();
+      if (hadOwnedAXFocus) {
+        txn.claimApp();
+      } else {
+        txn.requestProgrammatic();
+      }
       txn.barrier();
       suppressLinkedPlaceholder();
 
@@ -3817,13 +3818,17 @@ function createHostWebViewBridge(deps) {
   function applyEntryVisibilityStyle(iframe, vis, interactive) {
     iframe.style.visibility = vis ? "visible" : "hidden";
     iframe.style.pointerEvents = interactive ? "auto" : "none";
-    iframe.inert = !interactive;
     iframe.tabIndex = interactive ? 0 : -1;
     if (interactive) {
+      iframe.inert = false;
       removeAttrCompat(iframe, "aria-hidden");
       return;
     }
-    iframe.setAttribute("aria-hidden", "true");
+    // Avoid Blocked aria-hidden warnings when sticky WebKit blur leaves activeElement on iframe.
+    if (!(doc && doc.activeElement === iframe)) {
+      iframe.inert = true;
+      iframe.setAttribute("aria-hidden", "true");
+    }
   }
 
   function applyEntryStyleWithTxn(entry, txn) {
@@ -3836,21 +3841,23 @@ function createHostWebViewBridge(deps) {
       applyEntryVisibilityStyle(iframe, vis, true);
       return;
     }
-    if (txn && !isPageSuspended() && !isPageUnloading()) {
-      if (isCanvasVisible()) {
-        txn.revokeHost(entry.id, entry.gen);
-      } else {
-        txn.suspendHideHost();
-      }
-      if (doc && doc.activeElement === iframe) {
-        if (!isCanvasVisible()) txn.noteBlurActiveHost();
-        txn.afterBarrier(() => {
-          if (!entry.closed && entry.iframe === iframe) {
-            applyEntryVisibilityStyle(iframe, vis, false);
-          }
-        });
-        return;
-      }
+    if (isPageSuspended() || isPageUnloading() || !txn) {
+      applyEntryVisibilityStyle(iframe, vis, false);
+      return;
+    }
+    if (isCanvasVisible()) {
+      txn.revokeHost(entry.id, entry.gen);
+    } else {
+      txn.suspendHideHost();
+    }
+    if (doc && doc.activeElement === iframe) {
+      txn.noteBlurActiveHost();
+      txn.afterBarrier(() => {
+        if (!entry.closed && entry.iframe === iframe) {
+          applyEntryVisibilityStyle(iframe, vis, false);
+        }
+      });
+      return;
     }
     applyEntryVisibilityStyle(iframe, vis, false);
   }
@@ -3997,6 +4004,7 @@ function createHostWebViewBridge(deps) {
           // D4-b (v1 policy A): cross-origin frame location is unreadable under SOP,
           // so load events fall back to lastNavURL (informational only, never used for
           // security or origin attribution).
+          href = "";
         }
         if (href !== "" && href.toLowerCase().startsWith("about:")) return;
         bindChildFocus();
@@ -4167,6 +4175,15 @@ function createHostWebViewBridge(deps) {
     });
   }
 
+  function applyAllHiddenStyles() {
+    for (const entry of webHosts.values()) {
+      const iframe = entry.iframe;
+      if (!iframe || entry.closed) continue;
+      applyEntryGeometryStyle(iframe, entry);
+      applyEntryVisibilityStyle(iframe, false, false);
+    }
+  }
+
   function prepareVisibilityChange(txn) {
     applyAllStylesInTxn(txn);
   }
@@ -4205,6 +4222,7 @@ function createHostWebViewBridge(deps) {
     applyCommand,
     syncLayerGeom,
     refreshAllStyles,
+    applyAllHiddenStyles,
     prepareVisibilityChange,
     applyModalState,
     emitHostFocusTransition,
@@ -4285,7 +4303,6 @@ function createTextBridge(deps) {
     onCompositionEnd,
     onSessionChange,
     onPasteInvalidate,
-    registerEditHostNode,
   } = deps;
 
   const canvas0 = getCanvas();
@@ -4429,7 +4446,7 @@ function createTextBridge(deps) {
     }
     runFocusTxn("textBridgeDeactivate", (txn) => {
       if (restoreFocus && hadFocus && canRestoreCanvasFocus()) {
-        txn.requestProgrammatic();
+        txn.claimApp();
         txn.barrier();
       }
       teardownDetachedHost(old, oldTag, oldEC);
@@ -4508,6 +4525,7 @@ function createTextBridge(deps) {
     const oldHost = activeHost;
     const oldTag = editHostTag;
     const oldEC = editContext;
+    const hadOldEditHostFocus = Boolean(oldHost && doc && doc.activeElement === oldHost);
     const shouldFocus = allowAutoFocus && shouldAutoFocus();
     const parent = resolveSharedParentContainer(getCanvas, getContainer, doc);
     if (parent && typeof parent.appendChild === "function") {
@@ -4516,7 +4534,6 @@ function createTextBridge(deps) {
     setAriaHiddenSafe(nextHost, false, doc);
     bridgeAbortCtrl = ctrl;
     activeHost = nextHost;
-    registerEditHostNode?.(nextHost);
     editHostTag = tag;
     editContext = ec;
     sessionGen = snap.sessionGen;
@@ -4531,7 +4548,11 @@ function createTextBridge(deps) {
     onBeforeFocusEditHost?.(nextHost);
     if (shouldFocus) {
       runFocusTxn("textBridgeActivate", (txn) => {
-        txn.claimTextBridgeActivate();
+        if (hadOldEditHostFocus) {
+          txn.claimApp();
+        } else {
+          txn.claimTextBridgeActivate();
+        }
         txn.barrier();
         onAfterFocusEditHost?.(nextHost);
         if (oldHost || oldEC) {
@@ -5202,11 +5223,15 @@ export function createHostController(env = {}) {
     return err && err.name === "QuotaExceededError" ? FILE_ERR_DATA_TOO_LARGE : FILE_ERR_IO;
   }
 
-  function restoreFocusIfAllowed() {
+  function restoreFocusIfAllowed(wasInsideRemoved = false) {
     if (!focusArbiter || !focusArbiter.canArbitrateFocus()) {
       return;
     }
     focusArbiter.runFocusTxn("restoreFocus", (txn) => {
+      if (wasInsideRemoved) {
+        txn.claimApp();
+        return;
+      }
       txn.requestProgrammatic();
     });
   }
@@ -5280,7 +5305,6 @@ export function createHostController(env = {}) {
     const { signal } = ctrl;
 
     const bar = doc.createElement("div");
-    focusArbiter?.registerAppOwnedNode(bar);
     bar.setAttribute("role", "dialog");
     bar.setAttribute("aria-label", labelText);
     bar.setAttribute("tabindex", "-1");
@@ -5296,17 +5320,18 @@ export function createHostController(env = {}) {
     bar.style.borderRadius = "8px";
 
     const retryBtn = doc.createElement("button");
-    focusArbiter?.registerAppOwnedNode(retryBtn);
     retryBtn.type = "button";
     retryBtn.textContent = labelText;
     retryBtn.addEventListener("click", () => {
       if (signal.aborted || isFileHostStopped()) return;
+      if (isNodeWithin(doc?.activeElement, bar)) {
+        rec.restoreFocusOnFinish = true;
+      }
       unmountRelayBar(false);
       retryThunk();
     }, { signal });
 
     const cancelBtn = doc.createElement("button");
-    focusArbiter?.registerAppOwnedNode(cancelBtn);
     cancelBtn.type = "button";
     cancelBtn.textContent = "Cancel";
     cancelBtn.addEventListener("click", () => {
@@ -5339,21 +5364,29 @@ export function createHostController(env = {}) {
       rec.inputAbort.abort();
       rec.inputAbort = null;
     }
+    let wasInsideInput = false;
     if (rec.activeInput) {
+      wasInsideInput = isNodeWithin(doc?.activeElement, rec.activeInput);
       removeElementSafe(rec.activeInput);
       rec.activeInput = null;
     }
+    return wasInsideInput;
   }
 
   function finishNativeDialog(rec, errCode, extra = {}) {
-    cleanupInputChooser(rec);
+    const wasInsideInput = cleanupInputChooser(rec);
     pendingDialogs.delete(rec.reqID);
     physicalChooserOpen = false;
     if (!isFileHostStopped()) {
       const canceled = rec.cancelMode === "all";
       const payload = canceled ? {} : extra;
       replyFileDialog(rec.reqID, rec.kind, canceled ? FILE_ERR_ABORTED : errCode, payload);
-      restoreFocusIfOnBody();
+      const onBodyOrDetached = !doc || isNeutralFocusNode(doc.activeElement, doc);
+      if (wasInsideInput || (rec.restoreFocusOnFinish && onBodyOrDetached)) {
+        restoreFocusIfAllowed(true);
+      } else {
+        restoreFocusIfOnBody();
+      }
     }
   }
 
@@ -5501,6 +5534,7 @@ export function createHostController(env = {}) {
       phase: "init",
       activeInput: null,
       inputAbort: null,
+      restoreFocusOnFinish: false,
     };
     pendingDialogs.set(rec.reqID, rec);
     if (typeof win?.showOpenFilePicker === "function" && msg.fsaLossless) {
@@ -5608,6 +5642,7 @@ export function createHostController(env = {}) {
       phase: "init",
       activeInput: null,
       inputAbort: null,
+      restoreFocusOnFinish: false,
     };
     pendingDialogs.set(rec.reqID, rec);
     if (typeof win?.showSaveFilePicker === "function") {
@@ -5803,7 +5838,6 @@ export function createHostController(env = {}) {
   function ensureDownloadContainer() {
     if (downloadContainer) return downloadContainer;
     const box = doc.createElement("div");
-    focusArbiter?.registerAppOwnedNode(box);
     box.setAttribute("role", "status");
     box.setAttribute("aria-live", "polite");
     box.style.position = "fixed";
@@ -5883,7 +5917,6 @@ export function createHostController(env = {}) {
     const ctrl = new AbortController();
     const { signal } = ctrl;
     const row = doc.createElement("div");
-    focusArbiter?.registerAppOwnedNode(row);
     row.style.display = "flex";
     row.style.gap = "8px";
     row.style.alignItems = "center";
@@ -5893,7 +5926,6 @@ export function createHostController(env = {}) {
     row.style.borderRadius = "6px";
 
     const link = doc.createElement("a");
-    focusArbiter?.registerAppOwnedNode(link);
     link.href = url;
     link.download = fileName;
     link.textContent = `Download ${fileName}`;
@@ -5923,7 +5955,6 @@ export function createHostController(env = {}) {
     }, { once: true, signal });
 
     const closeBtn = doc.createElement("button");
-    focusArbiter?.registerAppOwnedNode(closeBtn);
     closeBtn.type = "button";
     closeBtn.textContent = "Dismiss";
     closeBtn.addEventListener("click", () => {
@@ -7081,11 +7112,13 @@ export function createHostController(env = {}) {
       if (internalFocusTransfer > 0) return;
       focusArbiter?.runFocusTxn("winFocus", (txn) => {
         txn.requestProgrammatic();
+        hostBridge?.prepareVisibilityChange(txn);
       });
       ariaBridge?.reconcileEditHostMirror();
       sendLocaleIfChanged();
     }, { signal });
     win.addEventListener("blur", (ev) => {
+      if (internalFocusTransfer > 0) return;
       const stillHasFocus = Boolean(doc && typeof doc.hasFocus === "function" && doc.hasFocus());
       if (!stillHasFocus) {
         osWindowFocused = false;
@@ -7098,7 +7131,7 @@ export function createHostController(env = {}) {
       focusArbiter?.runFocusTxn("winBlur", (txn) => {
         txn.observeDOM(doc ? doc.activeElement : null);
       }, { observeOnly: true });
-      if (stillHasFocus) {
+      if (stillHasFocus && canvasVisible) {
         scheduleFocusSettle();
       }
     }, { signal });
@@ -7109,7 +7142,6 @@ export function createHostController(env = {}) {
       "pagehide",
       (ev) => {
         const persisted = Boolean(ev && ev.persisted);
-        if (persisted) pageSuspended = true;
         osWindowFocused = false;
         bumpForegroundEpoch();
         bumpPasteTargetEpoch();
@@ -7117,27 +7149,39 @@ export function createHostController(env = {}) {
         releaseAllPointersAndGestures();
         clearPendingKey();
         clearFocusSettle();
-        textBridge?.deactivate(false);
         if (persisted) {
-          focusArbiter?.noteSuspended();
-          ariaBridge?.suspendClear();
-          hostBridge?.refreshAllStyles();
-          if (relayBar) {
-            dismissRelayBar(FILE_ERR_ABORTED, false);
+          const commitSuspend = () => {
+            pageSuspended = true;
+            textBridge?.deactivate(false);
+            focusArbiter?.noteSuspended();
+            ariaBridge?.suspendClear();
+            hostBridge?.refreshAllStyles();
+            if (relayBar) {
+              dismissRelayBar(FILE_ERR_ABORTED, false);
+            }
+            agentBridge?.suspend();
+          };
+          if (focusArbiter) {
+            focusArbiter.runFocusTxn("pagehideSuspend", (txn) => {
+              txn.noteBlurActiveHost();
+              txn.afterBarrier(commitSuspend);
+            }, { observeOnly: true });
+          } else {
+            commitSuspend();
           }
-          agentBridge?.suspend();
+          sendControl(encodePageLifecycle(LIFECYCLE_SUSPEND, false));
+          return;
         }
-        const phase = persisted ? LIFECYCLE_SUSPEND : LIFECYCLE_UNLOAD;
-        sendControl(encodePageLifecycle(phase, false));
-        if (!persisted) {
-          // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
-          // Dispose hosts before ARIA so clearing modal state never flashes a blocked iframe visible.
-          pageUnloading = true;
-          hostBridge?.dispose();
-          ariaBridge?.destroy(false);
-          agentBridge?.dispose();
-          releaseAllFileResourcesSync();
-        }
+        // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
+        // Set pageUnloading before deactivating textBridge so unload never emits a redundant encodeFocus(false),
+        // and dispose hosts before ARIA so clearing modal state never flashes a blocked iframe visible.
+        pageUnloading = true;
+        textBridge?.deactivate(false);
+        sendControl(encodePageLifecycle(LIFECYCLE_UNLOAD, false));
+        hostBridge?.dispose();
+        ariaBridge?.destroy(false);
+        agentBridge?.dispose();
+        releaseAllFileResourcesSync();
       },
       { signal },
     );
@@ -7201,9 +7245,16 @@ export function createHostController(env = {}) {
         (ev) => {
           if (internalFocusTransfer > 0) return;
           if (typeof doc.hasFocus === "function") osWindowFocused = doc.hasFocus();
+          const targetEl = ev?.target !== undefined ? ev.target : (doc ? doc.activeElement : null);
+          if (ev?.target === canvas) {
+            focusArbiter?.runFocusTxn("focusin", (txn) => {
+              txn.observeDOM(targetEl);
+            });
+            return;
+          }
           focusArbiter?.runFocusTxn("focusin", (txn) => {
-            txn.observeDOM(ev?.target !== undefined ? ev.target : (doc ? doc.activeElement : null));
-          }, { observeOnly: ev?.target !== canvas });
+            txn.observeDOM(targetEl);
+          }, { observeOnly: true });
         },
         { signal },
       );
@@ -7263,7 +7314,6 @@ export function createHostController(env = {}) {
 
   function applyVisible(visible) {
     if (fatalShown || !canvas) return;
-    canvasVisible = visible;
     if (!visible) {
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
@@ -7272,19 +7322,38 @@ export function createHostController(env = {}) {
       clearPendingKey();
       clearFocusSettle();
       textBridge?.deactivate(false);
+      if (doc && typeof doc.hasFocus === "function") {
+        osWindowFocused = doc.hasFocus();
+      }
+      const commitHide = () => {
+        canvasVisible = false;
+        canvas.style.visibility = "hidden";
+        canvas.style.pointerEvents = "none";
+        ariaBridge?.applyVisible(false);
+        hostBridge?.applyAllHiddenStyles();
+      };
+      if (focusArbiter) {
+        focusArbiter.runFocusTxn("setVisibleFalse", (txn) => {
+          txn.suspendHideHost();
+          txn.noteBlurActiveHost();
+          txn.afterBarrier(commitHide);
+        });
+      } else {
+        commitHide();
+      }
+      return;
     }
-    canvas.style.visibility = visible ? "visible" : "hidden";
-    canvas.style.pointerEvents = visible ? "auto" : "none";
-    ariaBridge?.applyVisible(visible);
+    canvasVisible = true;
+    canvas.style.visibility = "visible";
+    canvas.style.pointerEvents = "auto";
+    ariaBridge?.applyVisible(true);
     if (doc && typeof doc.hasFocus === "function") {
       osWindowFocused = doc.hasFocus();
     }
     if (focusArbiter) {
-      focusArbiter.runFocusTxn(visible ? "setVisibleTrue" : "setVisibleFalse", (txn) => {
+      focusArbiter.runFocusTxn("setVisibleTrue", (txn) => {
         hostBridge?.prepareVisibilityChange(txn);
-        if (visible) {
-          txn.requestProgrammatic();
-        }
+        txn.requestProgrammatic();
       });
     } else {
       hostBridge?.refreshAllStyles();
@@ -7489,7 +7558,6 @@ export function createHostController(env = {}) {
         bumpPasteTargetEpoch();
       },
       onPasteInvalidate: () => bumpPasteTargetEpoch(),
-      registerEditHostNode: (el) => focusArbiter.registerAppOwnedNode(el),
     });
     ariaBridge = createAriaBridge({
       hostID,
@@ -7526,6 +7594,7 @@ export function createHostController(env = {}) {
         }
       },
       onChildDocFocus: (iframeEl) => {
+        if (internalFocusTransfer > 0) return;
         if (typeof doc?.hasFocus === "function") osWindowFocused = doc.hasFocus();
         focusArbiter.runFocusTxn("childDocFocus", (txn) => {
           txn.observeDOM(iframeEl);

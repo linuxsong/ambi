@@ -161,11 +161,13 @@ func onAnyMain(t *testing.T, fn func()) {
 }
 
 func TestMain(m *testing.M) {
-	// Clear AMBI_ACCESSKIT up front so outer shells cannot leak opt-in state
-	// into unit tests, helper subprocesses, or the default GUI suite.
-	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
-		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for tests:", err)
-		os.Exit(1)
+	// Clear AMBI_A11Y and AMBI_ACCESSKIT up front so outer shells cannot leak
+	// override state into unit tests, helper subprocesses, or the default GUI suite.
+	for _, key := range []string{"AMBI_A11Y", "AMBI_ACCESSKIT"} {
+		if err := os.Unsetenv(key); err != nil {
+			fmt.Fprintf(os.Stderr, "darwin: clearing %s for tests: %v\n", key, err)
+			os.Exit(1)
+		}
 	}
 	if scenario := os.Getenv(ffiFailFastChildEnv); scenario != "" {
 		os.Exit(runFFIFailFastChild(scenario))

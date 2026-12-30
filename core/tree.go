@@ -816,7 +816,7 @@ func collectSemIDEntries(
 			isExplicit: true,
 		})
 	}
-	if nodeSemExcludeDescendants(n) {
+	if nodeSemPrunesDescendants(n) {
 		return
 	}
 	for _, ch := range n.children {
@@ -959,6 +959,8 @@ type treeStore struct {
 	overflowRowIDs           []NodeID
 	overflowStates           map[*OverflowState]NodeID
 	overflowSlotScratch      []overflowSlotMeta
+	pinnedRowIDs             []NodeID
+	migratedPrevOps          map[NodeID][]migratedPrevOp
 	editableNodeCount        int
 	textLinkCount            int
 	editableNeedsResolve     bool
@@ -967,6 +969,7 @@ type treeStore struct {
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
 	verifyFocusVisible       bool
+	verifyNoAnimClock        bool
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode
 	verifyMotionEpoch        motionEpochState
@@ -1613,6 +1616,19 @@ func (t *treeStore) removeOverflowRowID(id NodeID) {
 	t.overflowRowIDs = t.overflowRowIDs[:last]
 }
 
+func (t *treeStore) removePinnedRowID(id NodeID) {
+	if t == nil || len(t.pinnedRowIDs) == 0 {
+		return
+	}
+	idx := slices.Index(t.pinnedRowIDs, id)
+	if idx < 0 {
+		return
+	}
+	last := len(t.pinnedRowIDs) - 1
+	t.pinnedRowIDs[idx] = t.pinnedRowIDs[last]
+	t.pinnedRowIDs = t.pinnedRowIDs[:last]
+}
+
 func (t *treeStore) overflowStateOwnerConflict(s *OverflowState) bool {
 	if s == nil || s.ownerTree == nil || s.ownerTree == t {
 		return false
@@ -2064,6 +2080,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		t.win.onNodeDeadExternalDragOut(n.id)
 	}
 	delete(t.sem.relationHosts, n.id)
+	delete(t.migratedPrevOps, n.id)
 	if n.layoutID != invalidLayoutID {
 		if t.layout != nil {
 			t.layout.Remove(n.layoutID)
@@ -2082,6 +2099,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 	}
 	if n.kind == kindOverflowRow {
 		t.removeOverflowRowID(n.id)
+	}
+	if n.kind == kindPinnedRow {
+		t.removePinnedRowID(n.id)
 	}
 	if c := n.cold; c != nil {
 		if c.text != nil {
@@ -2142,6 +2162,9 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		c.interact = nil
 		c.roving = nil
 		c.semantics = nil
+		if c.scroll != nil || c.pinnedRow != nil {
+			freezePrevProjectionForDeadSource(t, n)
+		}
 		if c.scroll != nil {
 			if c.scroll.contentLayoutID != invalidLayoutID && t.layout != nil {
 				t.layout.Remove(c.scroll.contentLayoutID)
@@ -2151,6 +2174,7 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		}
 		// Never mutate t.overflowStates or external *OverflowState here; commit/unwind/close owns unbinds.
 		c.overflow = nil
+		c.pinnedRow = nil
 		if c.observer != nil {
 			retireNodeObserver(t, n)
 		}

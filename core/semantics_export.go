@@ -178,6 +178,8 @@ func parseSemanticActionOp(op string) (semActionMask, bool) {
 // nodeActivationBlocked is the single source of truth for activation blocking
 // across pointer click/press retirement, keyboard L2 activation, Ref.Activate,
 // async RovingOptions.ActivateOnMove, and semantic activate/toggle actions.
+// Semantic ReadOnly is intentionally pure semantic and does not block physical
+// activation (D4664 #Y2); controls enforce physical read-only via BlockActivation.
 func nodeActivationBlocked(n *RenderNode) bool {
 	if n == nil {
 		return false
@@ -193,9 +195,6 @@ func nodeActivationBlocked(n *RenderNode) bool {
 		return true
 	}
 	role := exportSemanticRole(n)
-	if spec.readOnly && isToggleSemanticRole(role) {
-		return true
-	}
 	return role == RoleRadio && spec.checked == TriStateTrue
 }
 
@@ -220,7 +219,8 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 		readOnly = n.cold.semantics.spec.readOnly
 		busy = n.cold.semantics.spec.busy
 	}
-	if readOnly && op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 {
+	if readOnly && (op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 ||
+		(op&semActActivate != 0 && isToggleSemanticRole(exportSemanticRole(n)))) {
 		return false
 	}
 	if busy && op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse) != 0 {
@@ -1058,6 +1058,12 @@ type semAncCtx struct {
 	excludeDesc      bool
 	inLabelScope     bool
 	blockedByOverlay bool
+	hasPinnedProj    bool
+	pinnedDisplaced  bool
+	pinnedShiftX     float32
+	pinnedShiftY     float32
+	pinnedInnerX     float32
+	pinnedScale      float32
 }
 
 type semEntry struct {
@@ -1078,19 +1084,20 @@ type semOut struct {
 }
 
 type semExportState struct {
-	dirty          bool
-	axEnabled      bool
-	cache          map[NodeID]*semOut
-	tree           *SemanticTree
-	axRoot         *platform.AXNode
-	semHash        uint64
-	axHash         uint64
-	rev            uint64
-	lastIDRev      uint64
-	lastViewW      float32
-	lastViewH      float32
-	relationHosts  map[NodeID]struct{}
-	anonAXIDByNode map[NodeID]string
+	dirty               bool
+	pinnedScrollPending bool
+	axEnabled           bool
+	cache               map[NodeID]*semOut
+	tree                *SemanticTree
+	axRoot              *platform.AXNode
+	semHash             uint64
+	axHash              uint64
+	rev                 uint64
+	lastIDRev           uint64
+	lastViewW           float32
+	lastViewH           float32
+	relationHosts       map[NodeID]struct{}
+	anonAXIDByNode      map[NodeID]string
 }
 
 func (s *semExportState) reset() {
@@ -1149,12 +1156,36 @@ func advanceOpacityZero(n *RenderNode, parentOpacityZero bool) bool {
 	return parentOpacityZero || n.opacity <= 0
 }
 
+func nodeSemSpec(n *RenderNode) *semanticsSpec {
+	if n == nil || n.cold == nil || n.cold.semantics == nil {
+		return nil
+	}
+	return &n.cold.semantics.spec
+}
+
 func nodeSemHidden(n *RenderNode) bool {
-	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.hidden
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.hidden
 }
 
 func nodeSemExcludeDescendants(n *RenderNode) bool {
-	return n != nil && n.cold != nil && n.cold.semantics != nil && n.cold.semantics.spec.excludeDescendants
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.excludeDescendants
+}
+
+func nodeSemPresentationalDescendants(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.presentationalDescendants
+}
+
+func nodeSemPrunesDescendants(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && (sp.excludeDescendants || sp.presentationalDescendants)
+}
+
+func nodeUsesPresentationalCollectText(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.presentationalDescendants && !sp.excludeDescendants
 }
 
 type semExportStage uint8
@@ -1220,17 +1251,19 @@ func (s *semExportScratch) recordAnonDirtyNode(t *treeStore, n *RenderNode) {
 }
 
 type stagedSemExport struct {
-	stage      semExportStage
-	lastIDRev  uint64
-	nextAnon   map[NodeID]string
-	nextTree   *SemanticTree
-	nextAXRoot *platform.AXNode
-	nextSemH   uint64
-	nextAXH    uint64
-	nextRev    uint64
-	nextViewW  float32
-	nextViewH  float32
-	wantAX     bool
+	stage              semExportStage
+	lastIDRev          uint64
+	nextAnon           map[NodeID]string
+	nextTree           *SemanticTree
+	nextAXRoot         *platform.AXNode
+	nextSemH           uint64
+	nextAXH            uint64
+	nextRev            uint64
+	nextViewW          float32
+	nextViewH          float32
+	nextPinnedSemScale float32
+	hasPinnedSemScale  bool
+	wantAX             bool
 }
 
 func clearPrunedSemanticsDirty(b *semBuilder, n *RenderNode, reason semPruneReason) {
@@ -1316,7 +1349,7 @@ func semanticLabelBoundary(n *RenderNode) bool {
 	return sp.live != LiveUnset
 }
 
-func nodeShouldSkipCollectText(c, root *RenderNode) bool {
+func nodeShouldSkipCollectText(c, root *RenderNode, inPresentational bool) bool {
 	if c == nil || c.flags&flagDead != 0 || c.isOverlayHost() || c.kind == kindTextLink {
 		return true
 	}
@@ -1331,6 +1364,9 @@ func nodeShouldSkipCollectText(c, root *RenderNode) bool {
 	}
 	if c.kind == kindText && c.cold != nil && c.cold.text != nil && c.cold.text.redacted {
 		return true
+	}
+	if inPresentational {
+		return false
 	}
 	return semanticLabelBoundary(c)
 }
@@ -1354,15 +1390,17 @@ func textNodeSemanticText(c *RenderNode) (text string, hasExplicit bool, isRedac
 	return "", false, false
 }
 
-// collectText joins visible descendant text for label-bearing control roles,
-// skipping overlay hosts, hidden/zero-opacity/semHidden/redacted subtrees,
-// independent document/live boundaries, and children of excludeDescendants.
+// collectText joins visible descendant text for label-bearing control roles
+// and PresentationalDescendants hosts, skipping overlay hosts,
+// hidden/zero-opacity/semHidden/redacted subtrees, independent document/live
+// boundaries (unless inside PresentationalDescendants), and children of
+// excludeDescendants.
 func collectText(root *RenderNode) (label string, private bool) {
 	var first string
 	var parts []string
-	var walk func(c *RenderNode)
-	walk = func(c *RenderNode) {
-		if nodeShouldSkipCollectText(c, root) {
+	var walk func(c *RenderNode, inPresentational bool)
+	walk = func(c *RenderNode, inPresentational bool) {
+		if nodeShouldSkipCollectText(c, root, inPresentational) {
 			return
 		}
 		if c.kind == kindText {
@@ -1384,11 +1422,12 @@ func collectText(root *RenderNode) (label string, private bool) {
 		if nodeSemExcludeDescendants(c) {
 			return
 		}
+		childPresentational := inPresentational || nodeSemPresentationalDescendants(c)
 		for _, ch := range c.children {
-			walk(ch)
+			walk(ch, childPresentational)
 		}
 	}
-	walk(root)
+	walk(root, false)
 	if parts != nil {
 		return strings.Join(parts, " "), private
 	}
@@ -1396,10 +1435,7 @@ func collectText(root *RenderNode) (label string, private bool) {
 }
 
 func nodeHasSignificantSemantics(n *RenderNode) bool {
-	if n == nil || n.cold == nil || n.cold.semantics == nil {
-		return false
-	}
-	return specHasSignificantSemantics(&n.cold.semantics.spec)
+	return specHasSignificantSemantics(nodeSemSpec(n))
 }
 
 func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc semAncCtx) bool {
@@ -1422,13 +1458,30 @@ func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc s
 		nodeHasContextMenuHandler(n)
 }
 
-func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
+func advanceSemAncCtx(tree *treeStore, n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
 	childAnc := semAncCtx{
 		opacityZero:      advanceOpacityZero(n, anc.opacityZero),
 		semHidden:        anc.semHidden || nodeSemHidden(n),
 		excludeDesc:      false,
 		inLabelScope:     anc.inLabelScope,
 		blockedByOverlay: anc.blockedByOverlay,
+		hasPinnedProj:    anc.hasPinnedProj,
+		pinnedDisplaced:  anc.pinnedDisplaced,
+		pinnedShiftX:     anc.pinnedShiftX,
+		pinnedShiftY:     anc.pinnedShiftY,
+		pinnedInnerX:     anc.pinnedInnerX,
+		pinnedScale:      anc.pinnedScale,
+	}
+	if anc.hasPinnedProj && n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			var scale float32 = 1
+			if tree != nil {
+				scale = normalizeScale(tree.presentedScale)
+			}
+			sh := sc.presentedScrollShift(scale)
+			childAnc.pinnedInnerX = normFiniteZero(childAnc.pinnedInnerX - sh.X)
+			childAnc.pinnedShiftY = normFiniteZero(childAnc.pinnedShiftY - sh.Y)
+		}
 	}
 	if exportSelf {
 		effRole := expRole
@@ -1444,9 +1497,10 @@ func advanceSemAncCtx(n *RenderNode, anc semAncCtx, exportSelf bool, expRole Sem
 	return childAnc
 }
 
-// canExportSemNode checks whether n will be exported by exportNode using the
-// exact same layer-boundary, visibility, label-scope, and strict-ancestor
-// ExcludeDescendants rules (allowing n itself to set ExcludeDescendants(true)).
+// canExportSemNodeWithIDs checks whether n will be exported by exportNode using
+// the exact same layer-boundary, visibility, label-scope, and strict-ancestor
+// ExcludeDescendants/PresentationalDescendants rules (allowing n itself to set
+// ExcludeDescendants(true) or PresentationalDescendants(true)).
 func canExportSemNodeWithIDs(t *treeStore, ids *idIndex, n *RenderNode) bool {
 	if t == nil || ids == nil || n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
@@ -1491,10 +1545,10 @@ func canExportSemNodeWithIDs(t *treeStore, ids *idIndex, n *RenderNode) bool {
 		if i == 0 {
 			return exportSelf
 		}
-		if nodeSemExcludeDescendants(node) {
+		if nodeSemPrunesDescendants(node) {
 			return false
 		}
-		anc = advanceSemAncCtx(node, anc, exportSelf, expRole)
+		anc = advanceSemAncCtx(t, node, anc, exportSelf, expRole)
 	}
 	return false
 }
@@ -1984,17 +2038,19 @@ func (b *semBuilder) exportNode(n *RenderNode, anc semAncCtx) *semOut {
 	semID := b.ids.semIDByNode[n.id]
 	expRole := exportSemanticRole(n)
 	exportSelf := nodeShouldExportToSem(n, semID, expRole, anc)
-	excludeDesc := nodeSemExcludeDescendants(n)
+	pruneDesc := nodeSemPrunesDescendants(n)
 
-	childAnc := advanceSemAncCtx(n, anc, exportSelf, expRole)
+	childAnc := advanceSemAncCtx(b.tree, n, anc, exportSelf, expRole)
 
 	var childEntries []semEntry
 	anyChildActiveDesc := false
 	anyChildExternalRef := false
-	if excludeDesc {
+	if pruneDesc {
 		for _, ch := range n.children {
 			clearPrunedSemanticsDirty(b, ch, semPruneLocal)
 		}
+	} else if n.kind == kindPinnedRow {
+		b.exportPinnedRowChildren(n, anc, childAnc, &childEntries, &anyChildActiveDesc, &anyChildExternalRef)
 	} else {
 		for _, ch := range n.children {
 			co := b.exportNode(ch, childAnc)
@@ -2044,6 +2100,57 @@ func (b *semBuilder) buildSplicedOut(anc semAncCtx, childEntries []semEntry, has
 	return out
 }
 
+func (b *semBuilder) exportPinnedRowChildren(
+	n *RenderNode,
+	anc, childAnc semAncCtx,
+	childEntries *[]semEntry,
+	anyChildActiveDesc, anyChildExternalRef *bool,
+) {
+	rowShiftX, rowShiftY := pinnedRowWindowShift(b.tree, n, anc)
+	scale := normalizeScale(b.tree.presentedScale)
+	m := computePinnedRowMetrics(b.tree, n, scale)
+	var selfShift Point
+	if !anc.hasPinnedProj && n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			selfShift = sc.presentedScrollShift(scale)
+		}
+	}
+	for idx, ch := range n.children {
+		itemAnc := childAnc
+		if !anc.hasPinnedProj {
+			itemAnc.hasPinnedProj = true
+			itemAnc.pinnedDisplaced = false
+			itemAnc.pinnedShiftX = rowShiftX
+			itemAnc.pinnedShiftY = normFiniteZero(rowShiftY - selfShift.Y)
+			itemAnc.pinnedInnerX = normFiniteZero(-selfShift.X)
+			itemAnc.pinnedScale = scale
+		}
+		if m.active {
+			if zone := pinnedChildZoneAt(m.geom, idx); zone != pinnedZoneCenter && m.zoneNextXF(zone) != m.baseXFX {
+				itemAnc.hasPinnedProj = true
+				itemAnc.pinnedDisplaced = true
+				itemAnc.pinnedShiftX = normFiniteZero(m.zoneNextXF(zone))
+				itemAnc.pinnedShiftY = rowShiftY
+				itemAnc.pinnedInnerX = 0
+				itemAnc.pinnedScale = scale
+			}
+		}
+		co := b.exportNode(ch, itemAnc)
+		if co == nil {
+			continue
+		}
+		if co.hasActiveDesc {
+			*anyChildActiveDesc = true
+		}
+		if co.hasExternalRef {
+			*anyChildExternalRef = true
+		}
+		if len(co.items) > 0 {
+			*childEntries = append(*childEntries, co.items...)
+		}
+	}
+}
+
 func (b *semBuilder) buildExportedOut(
 	n *RenderNode,
 	semID string,
@@ -2073,6 +2180,7 @@ func (b *semBuilder) buildExportedOut(
 	hasExplicitDesc := spec != nil && spec.setMask&semSetDescription != 0
 	var rel resolvedHostRel
 	evalHostRelationsWith(b.refs, n, spec, b.relTargets, &rel)
+	projBounds := semNodeProjectedBounds(b.tree, n, anc)
 
 	canReuseCached := !b.force &&
 		!b.nodeSelfDirty(n) &&
@@ -2081,6 +2189,7 @@ func (b *semBuilder) buildExportedOut(
 		!cached.spliced &&
 		cached.anc == anc &&
 		len(cached.items) == 1 &&
+		rectBitsEqual(cached.items[0].sem.bounds, projBounds) &&
 		cached.items[0].sem.id == semID &&
 		(!b.wantAX || (cached.hasAX && cached.items[0].ax != nil && cached.items[0].ax.ID == effectiveAXID(cached.items[0].sem, b.anonAXIDByNode))) &&
 		cached.items[0].sem.activeDescendantID == activeDescID &&
@@ -2098,7 +2207,7 @@ func (b *semBuilder) buildExportedOut(
 		return out
 	}
 
-	sn := buildSemNode(b.tree, n, semID, expRole, activeDescID, &rel, childEntries)
+	sn := buildSemNode(b.tree, n, semID, expRole, projBounds, activeDescID, &rel, childEntries)
 	semH := b.computeSemHash(sn, childEntries)
 	axH := b.computeAXHash(sn, childEntries)
 	var ax *platform.AXNode
@@ -2132,7 +2241,7 @@ func nodeUsesCollectText(n *RenderNode, expRole SemanticRole) bool {
 	if role == RoleNone {
 		role = RoleGroup
 	}
-	return isLabelTextControlRole(role)
+	return isLabelTextControlRole(role) || nodeUsesPresentationalCollectText(n)
 }
 
 func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry, wantAX bool) bool {
@@ -2155,7 +2264,7 @@ func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry
 	return true
 }
 
-func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
+func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, projBounds Rect, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
 	role := expRole
 	if role == RoleNone {
 		role = RoleGroup
@@ -2169,7 +2278,7 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 		nodeID:             n.id,
 		id:                 semID,
 		role:               role,
-		bounds:             n.bounds,
+		bounds:             projBounds,
 		activeDescendantID: activeDescID,
 		actionMask:         computeNodeSemanticActions(t, n, role),
 	}
@@ -2331,7 +2440,7 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		}
 		return
 	}
-	if isLabelTextControlRole(role) {
+	if isLabelTextControlRole(role) || nodeUsesPresentationalCollectText(n) {
 		lbl, fromPriv := collectText(n)
 		sn.label = lbl
 		if fromPriv {
@@ -2761,6 +2870,7 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		semScratch = &p.publishScratch.semScratch
 	}
 	semScratch.reset()
+	pinnedSemDirty, nextPinnedSemScale, hasPinnedSemScale := p.stagePinnedSemanticsDirtyForScroll(semScratch)
 
 	idIndexChanged := activeIDs.rev != t.sem.lastIDRev
 	hasRelationWork := len(t.sem.relationHosts) > 0 || len(t.sem.anonAXIDByNode) > 0
@@ -2774,6 +2884,7 @@ func (p *framePipeline) stageSemanticsExportPhase(
 	emptyRootNeedsExport := root == nil && (len(t.overlays) > 0 || (t.sem.tree != nil && t.sem.tree.root != nil && len(t.sem.tree.root.children) > 0))
 	if !force &&
 		!t.sem.dirty &&
+		!pinnedSemDirty &&
 		!emptyRootNeedsExport &&
 		t.sem.tree != nil &&
 		!viewChanged &&
@@ -2782,8 +2893,10 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		(!wantAX || t.sem.axRoot != nil) &&
 		!(idIndexChanged && hasRelationWork) {
 		p.publishScratch.stagedSem = stagedSemExport{
-			stage:     semStageSkipRevOnly,
-			lastIDRev: activeIDs.rev,
+			stage:              semStageSkipRevOnly,
+			lastIDRev:          activeIDs.rev,
+			nextPinnedSemScale: nextPinnedSemScale,
+			hasPinnedSemScale:  hasPinnedSemScale,
 		}
 		return
 	}
@@ -2865,17 +2978,19 @@ func (p *framePipeline) stageSemanticsExportPhase(
 		nextAXH = nextAXHash
 	}
 	p.publishScratch.stagedSem = stagedSemExport{
-		stage:      semStageFull,
-		lastIDRev:  activeIDs.rev,
-		nextAnon:   nextAnon,
-		nextTree:   nextTree,
-		nextAXRoot: nextAXRoot,
-		nextSemH:   nextSemHash,
-		nextAXH:    nextAXH,
-		nextRev:    nextRev,
-		nextViewW:  width,
-		nextViewH:  height,
-		wantAX:     wantAX,
+		stage:              semStageFull,
+		lastIDRev:          activeIDs.rev,
+		nextAnon:           nextAnon,
+		nextTree:           nextTree,
+		nextAXRoot:         nextAXRoot,
+		nextSemH:           nextSemHash,
+		nextAXH:            nextAXH,
+		nextRev:            nextRev,
+		nextViewW:          width,
+		nextViewH:          height,
+		nextPinnedSemScale: nextPinnedSemScale,
+		hasPinnedSemScale:  hasPinnedSemScale,
+		wantAX:             wantAX,
 	}
 }
 
@@ -2919,6 +3034,9 @@ func (p *framePipeline) commitSemanticsExport(staged *stagedSemExport, scratch *
 		return
 	case semStageSkipRevOnly:
 		t.sem.lastIDRev = staged.lastIDRev
+		if staged.hasPinnedSemScale {
+			p.lastPinnedSemScale = staged.nextPinnedSemScale
+		}
 		return
 	case semStageFull:
 		applySemExportScratch(t, scratch)
@@ -2935,6 +3053,10 @@ func (p *framePipeline) commitSemanticsExport(staged *stagedSemExport, scratch *
 		} else {
 			t.sem.axRoot = nil
 		}
+		if staged.hasPinnedSemScale {
+			p.lastPinnedSemScale = staged.nextPinnedSemScale
+		}
+		t.sem.pinnedScrollPending = false
 		t.sem.dirty = false
 	}
 }

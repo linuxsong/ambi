@@ -89,19 +89,8 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *R
 		}
 	}
 	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
-		childPhys, ok := nextPhys.stepScroll(n)
-		if ok {
-			childPt := pt
-			if n.flags&flagScrollable != 0 {
-				if sc := n.scrollCold(); sc != nil {
-					childPt = childPt.Add(sc.presentedScrollShift(childPhys.basePhys))
-				}
-			}
-			for _, ch := range slices.Backward(n.children) {
-				if hit := hitTestNode(t, ch, childPt, childPhys); hit != nil {
-					return hit
-				}
-			}
+		if hit := hitTestNodeChildren(t, n, pt, nextPhys); hit != nil {
+			return hit
 		}
 	}
 	if n.isTransparentHost() {
@@ -118,6 +107,28 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *R
 	radii := resolvedRadii(rs, n.effectiveLayoutDir())
 	if pointInRoundedRect(n.bounds, radii, pt) {
 		return n
+	}
+	return nil
+}
+
+func hitTestNodeChildren(t *treeStore, n *RenderNode, pt Point, nextPhys physEffectState) *RenderNode {
+	childPhys, ok := nextPhys.stepScroll(n)
+	if !ok {
+		return nil
+	}
+	if isPinnedRowActive(n) {
+		return hitTestPinnedRow(t, n, pt, childPhys)
+	}
+	childPt := pt
+	if n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			childPt = childPt.Add(sc.presentedScrollShift(childPhys.basePhys))
+		}
+	}
+	for _, ch := range slices.Backward(n.children) {
+		if hit := hitTestNode(t, ch, childPt, childPhys); hit != nil {
+			return hit
+		}
 	}
 	return nil
 }

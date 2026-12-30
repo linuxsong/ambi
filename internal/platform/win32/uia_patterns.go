@@ -44,8 +44,8 @@ const (
 	uiaEventIDElementAddedToSelection    int32 = 20010
 	uiaEventIDElementRemovedFromSelected int32 = 20011
 	uiaEventIDElementSelected            int32 = 20012
-	uiaEventIDTextSelectionChanged       int32 = 20014 //nolint:unused // Used by Stage 3B UIA text COM bridge.
-	uiaEventIDTextChanged                int32 = 20015 //nolint:unused // Used by Stage 3B UIA text COM bridge.
+	uiaEventIDTextSelectionChanged       int32 = 20014
+	uiaEventIDTextChanged                int32 = 20015
 
 	uiaPropValueValue                 int32 = 30045
 	uiaPropValueIsReadOnly            int32 = 30046
@@ -311,6 +311,9 @@ func uiaComputePatternMask(src *platform.AXNode, isRoot bool, parentCtx uiaColle
 	}
 	if uiaRoleHasValue(src.Role) {
 		mask |= 1 << uiaSlotValue
+	}
+	if axplan.IsTextFieldLike(src) {
+		mask |= 1 << uiaSlotTextProvider2
 	}
 	if uiaRoleHasRangeValue(src) {
 		mask |= 1 << uiaSlotRangeValue

@@ -16,24 +16,23 @@ var (
 )
 
 type phase1State struct {
-	tree                     *treeStore
-	baseCx                   *Cx
-	oracle                   *frameOracleRun
-	onBoundaryError          func(fn func(error), err error)
-	claimedOrder             []*RenderNode
-	activeNodes              map[NodeID]struct{}
-	seenGlobalKeys           map[GlobalKey]NodeID
-	seenRefs                 map[*Ref]NodeID
-	seenOverflowStates       map[*OverflowState]NodeID
-	seenTextStates           map[*TextFieldState]NodeID
-	seenScrollControllers    map[*ScrollController]NodeID
-	purgedRefHosts           map[*Ref]purgedRefHost
-	purgedNodeHosts          map[NodeID]purgedRefHost
-	recoveredFaultBoundaries []NodeID
-	detachedRoots            []*RenderNode
-	pendingMount             []*RenderNode
-	pendingUnmount           []*RenderNode
-	cascadeDepth             uint8
+	tree                  *treeStore
+	baseCx                *Cx
+	oracle                *frameOracleRun
+	onBoundaryError       func(fn func(error), err error)
+	claimedOrder          []*RenderNode
+	activeNodes           map[NodeID]struct{}
+	seenGlobalKeys        map[GlobalKey]NodeID
+	seenRefs              map[*Ref]NodeID
+	seenOverflowStates    map[*OverflowState]NodeID
+	seenTextStates        map[*TextFieldState]NodeID
+	seenScrollControllers map[*ScrollController]NodeID
+	purgedRefHosts        map[*Ref]NodeID
+	purgedNodeHosts       map[NodeID]NodeID
+	detachedRoots         []*RenderNode
+	pendingMount          []*RenderNode
+	pendingUnmount        []*RenderNode
+	cascadeDepth          uint8
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -69,6 +68,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	}
 	if kind == kindOverflowRow {
 		st.tree.overflowRowIDs = append(st.tree.overflowRowIDs, n.id)
+	}
+	if kind == kindPinnedRow {
+		st.tree.pinnedRowIDs = append(st.tree.pinnedRowIDs, n.id)
 	}
 	st.claimNode(n)
 	return n
@@ -988,6 +990,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindOverflowRow)
 		}
 		return t.reconcileOverflowRow(st, v, rc)
+	case *PinnedRowElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindPinnedRow)
+		}
+		return t.reconcilePinnedRow(st, v, rc)
 	case *TextElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {
@@ -1327,6 +1335,9 @@ func (t *treeStore) applyNodeCommon(
 		t.recordPresentedPrevStyle(n, prevText, prevTheme)
 	}
 	st.claimNode(n)
+	if migrated {
+		t.captureMigratedPrevOps(n)
+	}
 	n.parentPtr = rc.parent
 
 	if migrated {
@@ -2299,19 +2310,15 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	resetChanged := resolveBoundaryResetChanged(t, st, b, elem, created, rc.meta.globalKey, rc.nodePath)
 	b.resetKey = elem.resetKey
 	b.hasResetKey = elem.hasResetKey
-	if resetChanged && (b.failed || b.faultModal != nil) {
-		wasFailed := b.failed
+	if resetChanged && b.failed {
 		b.failed = false
 		b.err = nil
-		b.faultModal = nil
-		if wasFailed {
-			if node.cold.buildSub != nil {
-				node.cold.buildSub.state = computedDirty
-			}
-			t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-			node.addInhDirtyMask(inhFallback)
-			t.ids.dirty = true
+		if node.cold.buildSub != nil {
+			node.cold.buildSub.state = computedDirty
 		}
+		t.markDirty(node, dirtyReconcile|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		node.addInhDirtyMask(inhFallback)
+		t.ids.dirty = true
 	}
 	childCx := childCxForNode(rc.cx, node)
 	propMigrated := migrated || rc.parentMigrated
@@ -2383,9 +2390,6 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	}
 	committed = true
 	n.dirty &^= dirtyReconcile | subDirtyReconcile
-	if b.faultModal != nil {
-		st.recordRecoveredFaultBoundary(n.id)
-	}
 }
 
 func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *errorBoundaryCold) (needs bool) {
@@ -2405,45 +2409,6 @@ func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *error
 		}
 	}()
 	return n.cold.buildSub.needsRun(t.app)
-}
-
-func buildFaultModalOverlayElement(bn *RenderNode, fm *faultModalState, contentFn func(*Cx) Element) *overlayElement {
-	return &overlayElement{
-		spec: overlaySnapshot{
-			modal:                 true,
-			scrim:                 fm.scrim,
-			focusOnOpen:           fm.focusOnOpen,
-			restoreFocus:          fm.restoreFocus,
-			dismissOnOutsideClick: fm.dismissOnOutsideClick,
-			dismissOnEscape:       fm.dismissOnEscape,
-			dismissOnHidden:       fm.dismissOnHidden,
-			consumeOutsideClick:   true,
-			triggerRef:            fm.triggerRef,
-			triggerNode:           fm.triggerNode,
-			onDismiss:             fm.onDismiss,
-			content:               contentFn,
-		},
-		ownPrivate:      fm.private,
-		faultBoundaryID: bn.id,
-	}
-}
-
-func makeLazyFaultModalFallbackContent(bnID NodeID) func(*Cx) Element {
-	return func(cx *Cx) Element {
-		if cx == nil || cx.tree == nil {
-			return nil
-		}
-		bn := cx.tree.arena.resolve(bnID)
-		b := bn.boundaryCold()
-		if bn == nil || bn.flags&flagDead != 0 || b == nil || b.fallback == nil {
-			return nil
-		}
-		el := b.fallback(b.err, bn.ensureRetryFn(cx.tree))
-		if _, _, slotErr := unwrapSingleSlot(el); slotErr != nil {
-			panic(slotErr)
-		}
-		return el
-	}
 }
 
 func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, childCx *Cx, err error, parentMigrated bool, nodePath string, prevText Color, prevTheme *Theme) {
@@ -2469,31 +2434,11 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	}()
 	fbCx := *childCx
 	fbCx.readTarget = rec
-	if fm := b.faultModal; fm != nil {
-		switch fm.dismissPhase {
-		case faultDismissPending, faultDismissForced:
-			// Keep an empty synthetic overlay shell without invoking fallback so Phase 2/3c
-			// can observe ancestor flagHidden transitions and lazily rebuild on reappear.
-			synth := buildFaultModalOverlayElement(bn, fm, makeLazyFaultModalFallbackContent(bn.id))
-			t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath, prevText, prevTheme)
-		default:
-			var el Element
-			if b.fallback != nil {
-				el = b.fallback(err, bn.ensureRetryFn(t))
-			}
-			if _, _, slotErr := unwrapSingleSlot(el); slotErr != nil {
-				panic(slotErr)
-			}
-			synth := buildFaultModalOverlayElement(bn, fm, func(*Cx) Element { return el })
-			t.replaceSingleChild(st, bn, &fbCx, synth, parentMigrated, nodePath, prevText, prevTheme)
-		}
-	} else {
-		var el Element
-		if b.fallback != nil {
-			el = b.fallback(err, bn.ensureRetryFn(t))
-		}
-		t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath, prevText, prevTheme)
+	var el Element
+	if b.fallback != nil {
+		el = b.fallback(err, bn.ensureRetryFn(t))
 	}
+	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath, prevText, prevTheme)
 	sub.commitRecord()
 	if t.canRecordAnimState() {
 		t.anim.setReconcileMoving(bn.id, rec.stillMoving)
@@ -2528,20 +2473,16 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	}
 	err := recoveredToError(caught)
 	b := bn.boundaryCold()
-	var captured *faultModalState
 	var meta purgedFaultMeta
 	var survivingHostOvID NodeID
-	if !b.failed {
-		captured = t.captureFaultModalFromPhase1(bn, oldChildren, st, claimMark)
-		if captured != nil || enclosingOverlay(bn) != nil {
-			survivingHostOvID = enclosingOverlayID(bn)
-			collectDirectOwnedPurgedFaultMeta(oldChildren, bn, &meta)
-			collectDirectOwnedPurgedFaultMeta(bn.children, bn, &meta)
-			collectPurgedFaultMeta(st.claimedOrder[claimMark:], bn.id, nil, &meta)
-			for _, r := range st.detachedRoots[detachMark:] {
-				if r != nil && r != bn && isDescendantOrSelf(r, bn) {
-					collectPurgedFaultMeta([]*RenderNode{r}, bn.id, st.activeNodes, &meta)
-				}
+	if !b.failed && enclosingOverlay(bn) != nil {
+		survivingHostOvID = enclosingOverlayID(bn)
+		collectDirectOwnedPurgedFaultMeta(oldChildren, bn, &meta)
+		collectDirectOwnedPurgedFaultMeta(bn.children, bn, &meta)
+		collectPurgedFaultMeta(st.claimedOrder[claimMark:], bn.id, nil, &meta)
+		for _, r := range st.detachedRoots[detachMark:] {
+			if r != nil && r != bn && isDescendantOrSelf(r, bn) {
+				collectPurgedFaultMeta([]*RenderNode{r}, bn.id, st.activeNodes, &meta)
 			}
 		}
 	}
@@ -2554,12 +2495,10 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	}
 	b.failed = true
 	b.err = err
-	b.faultModal = captured
-	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, st.purgedRefHosts, st.purgedNodeHosts)
-	recordPurgedHostEntries(meta.refs, meta.nodeIDs, purgedRefHost{
-		hostOverlayID:  survivingHostOvID,
-		hostBoundaryID: bn.id,
-	}, &st.purgedRefHosts, &st.purgedNodeHosts)
+	if survivingHostOvID.Valid() {
+		remapPurgedHosts(meta.deadOverlayIDs, survivingHostOvID, st.purgedRefHosts, st.purgedNodeHosts)
+		recordPurgedHostEntries(meta.refs, meta.nodeIDs, survivingHostOvID, &st.purgedRefHosts, &st.purgedNodeHosts)
+	}
 	if st.onBoundaryError != nil && b.onError != nil {
 		st.onBoundaryError(b.onError, err)
 	}
@@ -2655,11 +2594,9 @@ func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
 		}
 		bc.failed = false
 		bc.err = nil
-		if bc.faultModal == nil {
-			if ovHost := enclosingOverlay(bn); ovHost != nil {
-				if ov := ovHost.overlayCold(); ov != nil && !ov.faultBoundaryID.Valid() && ov.faultDismiss == faultDismissPending {
-					ov.faultDismiss = faultDismissRetrying
-				}
+		if ovHost := enclosingOverlay(bn); ovHost != nil {
+			if ov := ovHost.overlayCold(); ov != nil && ov.faultDismiss == faultDismissPending {
+				ov.faultDismiss = faultDismissRetrying
 			}
 		}
 		if bn.cold.buildSub != nil {

@@ -1550,7 +1550,7 @@ func TestEffect25DSafeDomainBoundariesAnd6WayFailClosed(t *testing.T) {
 					t.Fatalf("%s: mapWindowPointToNodeChecked must fail closed", tc.name)
 				}
 				svRS, _ := sv.effectiveResolvedStyle()
-				if g := computeScrollbarGeometry(sv, svRS, tc.dpi, [2]bool{}); g[scrollbarVertical].ok || g[scrollbarHorizontal].ok {
+				if g := computeScrollbarGeometry(hc.liveTree(), sv, svRS, tc.dpi, [2]bool{}); g[scrollbarVertical].ok || g[scrollbarHorizontal].ok {
 					t.Fatalf("%s: computeScrollbarGeometry must fail closed, got %+v", tc.name, g)
 				}
 				ed := resolveNodeByRef(hc, edRef)

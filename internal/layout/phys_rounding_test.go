@@ -1017,3 +1017,33 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		}
 	})
 }
+
+func TestTreeRoundingScale(t *testing.T) {
+	t.Parallel()
+	tree := NewTree()
+	if got, ok := tree.RoundingScale(NodeID(999)); ok || got != 0 {
+		t.Fatalf("RoundingScale(invalid) = (%v, %v), want (0, false)", got, ok)
+	}
+	st := DefaultStyle()
+	st.Size = lengthSize(100, 40)
+	root := tree.NewNode(st)
+	avail := definiteAvailable(100, 40)
+
+	// Unrounded Compute must report (0, false).
+	mustCompute(t, tree, root, avail, Options{})
+	if got, ok := tree.RoundingScale(root); ok || got != 0 {
+		t.Fatalf("RoundingScale(unrounded) = (%v, %v), want (0, false)", got, ok)
+	}
+
+	// Rounded Compute records the exact scale.
+	mustCompute(t, tree, root, avail, Options{RoundingScale: 1.5})
+	if got, ok := tree.RoundingScale(root); !ok || got != 1.5 {
+		t.Fatalf("RoundingScale(1.5) = (%v, %v), want (1.5, true)", got, ok)
+	}
+
+	// Recomputing at a new scale updates RoundingScale.
+	mustCompute(t, tree, root, avail, Options{RoundingScale: 2.25})
+	if got, ok := tree.RoundingScale(root); !ok || got != 2.25 {
+		t.Fatalf("RoundingScale(2.25) = (%v, %v), want (2.25, true)", got, ok)
+	}
+}

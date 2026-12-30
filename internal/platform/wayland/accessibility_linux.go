@@ -27,7 +27,7 @@ type windowAccessibility struct {
 var accessKitUnavailable sync.Once
 
 func (w *window) initAccessibility() {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+	if os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0" {
 		return
 	}
 	if os.Getenv("AMBI_ATSPI_NATIVE") == "1" {

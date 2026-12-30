@@ -484,9 +484,7 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 		}, "dev must not import widgets, theme, chart, netimage or collections")
 	}
 	if top == "widgets" {
-		c.forbidImports(p, func(imp string) bool {
-			return matchesTree(imp, modPrefix+"/theme")
-		}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
+		c.checkWidgetsRules(p, ip, top)
 	}
 	if top == "theme" {
 		selfBase := modPrefix + "/theme"
@@ -519,6 +517,23 @@ func (c *ruleChecker) checkNonCoreLayerRules(p *pkgInfo, top string) {
 
 	c.checkUpperPublicInternalImports(p, top)
 	c.checkNonCoreTestsD2Q5(p, isPrivateSubpackage(ip, top))
+}
+
+func (c *ruleChecker) checkWidgetsRules(p *pkgInfo, ip, top string) {
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, modPrefix+"/theme")
+	}, "widgets must not import theme (ADR-128 §3.2 rule 1)")
+	c.onlyAllowed(p, func(imp string) bool {
+		return isStdlib(imp) || matchesTree(imp, modPrefix+"/core") || matchesTree(imp, modPrefix+"/widgets")
+	}, "widgets may only import stdlib, core and widgets packages")
+	c.forbidImports(p, func(imp string) bool {
+		return imp == "reflect"
+	}, "widgets production packages must not import reflect (Q9=A)")
+	if !isPrivateSubpackage(ip, top) {
+		for _, file := range p.TestGoFiles {
+			c.add("widgets public packages must use external package widgets_test tests (ADR-128)", p.ImportPath, file)
+		}
+	}
 }
 
 func isNetimageProdAllowed(imp string) bool {

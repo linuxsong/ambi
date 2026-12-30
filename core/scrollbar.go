@@ -505,62 +505,10 @@ func nodeAndAncestorsWindowInnerClipContains(t *treeStore, node *RenderNode, pt 
 }
 
 // mapWindowPointToNodeChecked maps winPt into target's local hit-testing space
-// while verifying every clipping node along the same-layer chain (including target).
+// while verifying every clipping node and active PinnedRow center channel along
+// the same-layer chain (including target).
 func mapWindowPointToNodeChecked(t *treeStore, target *RenderNode, winPt Point) (Point, bool) {
-	if t == nil || target == nil || target.flags&flagDead != 0 || !isFinite(winPt.X) || !isFinite(winPt.Y) {
-		return Point{}, false
-	}
-	var chainBuf [nodeChainStackCap]*RenderNode
-	chain := chainBuf[:0]
-	for cur := target; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
-		if cur.flags&flagDead != 0 {
-			return Point{}, false
-		}
-		chain = append(chain, cur)
-	}
-	var phys physEffectState
-	if len(chain) > 0 {
-		phys = newPhysEffectState(layerRootViewport(chain[len(chain)-1]), t.presentedScale)
-	}
-	pt := winPt
-	for i, cur := range slices.Backward(chain) {
-		var ok bool
-		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
-		if !ok {
-			return Point{}, false
-		}
-		if es, er, effActive := nodeVisualEffect(cur); effActive {
-			if cur.hitExtent.Empty() {
-				return Point{}, false
-			}
-			pt, ok = unmapPointByEffect(cur, es, er, pt)
-			if !ok {
-				return Point{}, false
-			}
-		}
-		if cur.flags&flagClips != 0 {
-			rs, _ := cur.effectiveResolvedStyle()
-			dir := cur.effectiveLayoutDir()
-			if !pointInInsetRoundedClip(cur.bounds, resolvedBorderWidths(rs, dir), resolvedRadii(rs, dir), pt) {
-				return Point{}, false
-			}
-		}
-		if i > 0 {
-			phys, ok = phys.stepScroll(cur)
-			if !ok {
-				return Point{}, false
-			}
-			if cur.flags&flagScrollable != 0 {
-				if sc := cur.scrollCold(); sc != nil {
-					pt = pt.Add(sc.presentedScrollShift(phys.basePhys))
-				}
-			}
-		}
-	}
-	if !isFinite(pt.X) || !isFinite(pt.Y) {
-		return Point{}, false
-	}
-	return pt, true
+	return mapWindowPointToNode(t, target, winPt, true)
 }
 
 func resolveScrollbarHoverPoint(t *treeStore, cur *RenderNode, geoms [2]scrollbarAxisGeom, pt Point) (Point, bool) {
@@ -600,7 +548,7 @@ func resolveLiveScrollbarTarget(
 			continue
 		}
 		rs, _ := cur.effectiveResolvedStyle()
-		geoms := computeScrollbarGeometry(cur, rs, scale, [2]bool{})
+		geoms := computeScrollbarGeometry(t, cur, rs, scale, [2]bool{})
 		if !geoms[scrollbarVertical].ok && !geoms[scrollbarHorizontal].ok {
 			continue
 		}
@@ -786,7 +734,33 @@ func buildLocalScrollbarAxisGeom(
 	}
 }
 
-func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
+func stepNodeLocalClipPinnedRow(
+	t *treeStore,
+	row, child *RenderNode,
+	clip Rect,
+	phys physEffectState,
+) (Rect, physEffectState, bool) {
+	m := computePinnedRowMetricsWithBaseX(t, row, phys.basePhys, phys.xf.X)
+	if !m.active {
+		return clip, phys, true
+	}
+	zone := pinnedChildZone(row, child)
+	if zone == pinnedZoneCenter {
+		nextClip, ok := pinnedCenterViewport(m, clip)
+		return nextClip, phys, ok
+	}
+	if clip != unboundedClipRect {
+		x0 := m.unprojectZonePtX(zone, clip.X)
+		x1 := m.unprojectZonePtX(zone, clip.X+clip.Width)
+		clip = Rect{X: x0, Y: clip.Y, Width: max(0, x1-x0), Height: clip.Height}
+		if clip.Empty() || !isFiniteBox(clip) {
+			return Rect{}, physEffectState{}, false
+		}
+	}
+	return clip, phys.stepPinnedRow(m, zone), true
+}
+
+func computeNodeLocalClip25D(t *treeStore, chain []*RenderNode, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
 	top := chain[len(chain)-1]
 	clip := layerRootViewport(top)
 	if clip.Empty() {
@@ -809,17 +783,22 @@ func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func
 		if i == 0 {
 			continue
 		}
-		phys, ok = phys.stepScroll(cur)
-		if !ok {
-			return Rect{}, false
-		}
 		if cur.flags&flagClips != 0 {
-			ancRS, _ := cur.effectiveResolvedStyle()
-			ancBW := resolvedBorderWidths(ancRS, cur.effectiveLayoutDir())
-			clip = clip.Intersect(paddingBoxRect(cur.bounds, ancBW))
+			clip = clip.Intersect(nodePaddingBox(t, cur, s))
 			if clip.Empty() {
 				return Rect{}, false
 			}
+		}
+		if isPinnedRowActive(cur) {
+			clip, phys, ok = stepNodeLocalClipPinnedRow(t, cur, chain[i-1], clip, phys)
+			if !ok {
+				return Rect{}, false
+			}
+			continue
+		}
+		phys, ok = phys.stepScroll(cur)
+		if !ok {
+			return Rect{}, false
 		}
 		if cur.flags&flagScrollable != 0 && clip != unboundedClipRect {
 			if ancSc := cur.scrollCold(); ancSc != nil {
@@ -832,8 +811,8 @@ func computeNodeLocalClip25D(chain []*RenderNode, s float32, wantScaleLayer func
 	return clip, true
 }
 
-func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
-	clip, ok := computeNodeLocalClip25D(chain, s, wantScaleLayer)
+func computeScrollbarLocalVisPB25D(t *treeStore, chain []*RenderNode, pb Rect, s float32, wantScaleLayer func(*RenderNode) bool) (Rect, bool) {
+	clip, ok := computeNodeLocalClip25D(t, chain, s, wantScaleLayer)
 	if !ok {
 		return Rect{}, false
 	}
@@ -844,11 +823,12 @@ func computeScrollbarLocalVisPB25D(chain []*RenderNode, pb Rect, s float32, want
 	return localVisPB, true
 }
 
-func computeScrollbarGeometry(n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
-	return computeScrollbarGeometryWith(n, rs, scale, active, nodeHasLiveMovingScale)
+func computeScrollbarGeometry(t *treeStore, n *RenderNode, rs *resolvedStyle, scale float32, active [2]bool) [2]scrollbarAxisGeom {
+	return computeScrollbarGeometryWith(t, n, rs, scale, active, nodeHasLiveMovingScale)
 }
 
 func computeScrollbarGeometryWith(
+	t *treeStore,
 	n *RenderNode,
 	rs *resolvedStyle,
 	scale float32,
@@ -877,7 +857,7 @@ func computeScrollbarGeometryWith(
 		return [2]scrollbarAxisGeom{}
 	}
 	if has25D {
-		localVisPB, ok := computeScrollbarLocalVisPB25D(chain, pb, s, wantScaleLayer)
+		localVisPB, ok := computeScrollbarLocalVisPB25D(t, chain, pb, s, wantScaleLayer)
 		if !ok {
 			return [2]scrollbarAxisGeom{}
 		}
@@ -902,19 +882,26 @@ func computeScrollbarGeometryWith(
 	}
 	winPB := pb
 	var ancPhysShiftX, ancPhysShiftY float32
-	for _, cur := range chain[1:] {
+	pinnedXDone := false
+	for child, cur := n, n.parentPtr; cur != nil && !cur.isOverlayHost(); child, cur = cur, cur.parentPtr {
+		if isPinnedRowActive(cur) {
+			applyScrollbarAncestorPinnedShift(t, cur, child, s, &winPB, &ancPhysShiftX, &pinnedXDone)
+			continue
+		}
 		if cur.flags&flagScrollable == 0 {
 			continue
 		}
 		if ancSc := cur.scrollCold(); ancSc != nil {
 			sx, sy := ancSc.snappedPhysicalShift(s)
-			ancPhysShiftX += sx
+			if !pinnedXDone {
+				ancPhysShiftX += sx
+				winPB.X -= sx / s
+			}
 			ancPhysShiftY += sy
-			winPB.X -= sx / s
 			winPB.Y -= sy / s
 		}
 	}
-	winVisPB := winPB.Intersect(nodeWindowClipRectAtScale(n, s))
+	winVisPB := winPB.Intersect(nodeWindowClipRectAtScale(t, n, s))
 	if winVisPB.Empty() {
 		return [2]scrollbarAxisGeom{}
 	}

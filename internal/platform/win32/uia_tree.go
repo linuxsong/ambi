@@ -263,6 +263,7 @@ type uiaNodeRecord struct {
 
 	props        uiaNodeProps
 	clientBounds uiaRectF
+	textGeom     uiaTextGeomCtx
 
 	patternMask            uint32
 	pat                    uiaPatternState
@@ -1245,6 +1246,15 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 		rec := s.claimChild(key, isAnon, anonChanged, newCT, newMask, parent)
 		clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(childSrc, false, clip, dx, dy)
 		rec.clientBounds = clientBounds
+		rawRect, hasRawRect := uiaNodeRawRect(childSrc, false, s.clientRect)
+		rec.textGeom = uiaTextGeomCtx{
+			fieldRaw:     rawRect,
+			hasFieldRaw:  hasRawRect,
+			clip:         clip,
+			dx:           dx,
+			dy:           dy,
+			clientBounds: clientBounds,
+		}
 		rec.isScroller = childSrc.Scroller
 		rec.props = uiaBuildNodeProps(childSrc, false, parentCtx, offscreen)
 		rec.patternMask = newMask
@@ -1290,6 +1300,7 @@ func uiaResetNodeSemanticLinks(rec *uiaNodeRecord) {
 
 func uiaResetNodeLinks(rec *uiaNodeRecord) {
 	uiaResetNodeSemanticLinks(rec)
+	rec.textGeom = uiaTextGeomCtx{}
 	rec.source = nil
 	rec.inflightFallbackIntent = 0
 	rec.inflightFallbackGen = 0

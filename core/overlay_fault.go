@@ -326,340 +326,10 @@ func (p *framePipeline) forceDismissTopologyAOverlay(ovNode *RenderNode, ov *ove
 	s.ovProcessed[ovNode.id] = struct{}{}
 }
 
-type faultModalCaptureCtx struct {
-	scratch         *overlayScratch
-	failingOverlay  *RenderNode
-	failingPrivate  bool
-	purgedRefs      []*Ref
-	purgedNodeIDs   []NodeID
-	deadBoundaryIDs []NodeID
-	deadOverlayIDs  []NodeID
-}
-
 type purgedFaultMeta struct {
-	refs            []*Ref
-	nodeIDs         []NodeID
-	deadBoundaryIDs []NodeID
-	deadOverlayIDs  []NodeID
-}
-
-type faultModalCandidate struct {
-	nodeID      NodeID
-	isOverlay   bool
-	tier        uint8 // 4: independent active, 3: placedReady, 2: failingOverlay, 1: sub-boundary, 0: self-retry
-	ovNode      *RenderNode
-	declIdx     int
-	state       faultModalState
-	fromMigrate bool
-}
-
-type faultModalCollector struct {
-	tree                *treeStore
-	items               []faultModalCandidate
-	hasRecoveryTrack    bool
-	recoveredBoundaries []NodeID
-}
-
-func (c *faultModalCollector) boundaryFaultModalActive(bn *RenderNode) bool {
-	if bn == nil || bn.flags&flagDead != 0 {
-		return false
-	}
-	b := bn.boundaryCold()
-	if b == nil || b.faultModal == nil {
-		return false
-	}
-	if c.hasRecoveryTrack {
-		return b.failed || !slices.Contains(c.recoveredBoundaries, bn.id)
-	}
-	return b.failed
-}
-
-func overlaySubtreeHasPrivate(ovNode *RenderNode) bool {
-	if ovNode == nil || ovNode.flags&flagDead != 0 {
-		return false
-	}
-	if ovNode.flags&(flagOwnPrivate|flagPrivate) != 0 {
-		return true
-	}
-	return subtreeListHasPrivate(overlayContentChildren(ovNode))
-}
-
-func subtreeListHasPrivate(nodes []*RenderNode) bool {
-	for _, n := range nodes {
-		if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
-			continue
-		}
-		if n.flags&(flagOwnPrivate|flagPrivate) != 0 {
-			return true
-		}
-		if subtreeListHasPrivate(n.children) {
-			return true
-		}
-	}
-	return false
-}
-
-func claimedNodesHavePrivate(claimed []*RenderNode, ovNode *RenderNode) bool {
-	for _, n := range claimed {
-		if n == nil || n == ovNode || n.flags&flagDead != 0 {
-			continue
-		}
-		if n.isOverlayHost() {
-			continue
-		}
-		if n.flags&(flagOwnPrivate|flagPrivate) != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func overlayHasEffectiveFaultAncestor(ovNode *RenderNode) bool {
-	for cur := enclosingOverlay(ovNode.parentPtr); cur != nil; cur = enclosingOverlay(cur.parentPtr) {
-		if ov := cur.overlayCold(); ov != nil && ov.faultActive {
-			return true
-		}
-	}
-	return false
-}
-
-func overlayPassedCaptureGates(ovNode *RenderNode, bn *RenderNode) bool {
-	if ovNode == nil || bn == nil || ovNode.flags&(flagDead|flagHidden) != 0 || !ovNode.isOverlayHost() {
-		return false
-	}
-	if !isDescendantOrSelf(ovNode, bn) {
-		return false
-	}
-	ov := ovNode.overlayCold()
-	if ov == nil || !ov.spec.modal || ov.spec.content == nil || ov.faultDismiss == faultDismissForced {
-		return false
-	}
-	if _, err := validateOverlaySpec(ov.spec); err != nil {
-		return false
-	}
-	return !overlayHasEffectiveFaultAncestor(ovNode)
-}
-
-func (c *faultModalCollector) addOverlay(ovNode *RenderNode, tier uint8, extraPrivate bool) {
-	if ovNode == nil || ovNode.flags&flagDead != 0 {
-		return
-	}
-	ov := ovNode.overlayCold()
-	if ov == nil || !ov.spec.modal {
-		return
-	}
-	if ov.faultBoundaryID.Valid() && !c.boundaryFaultModalActive(c.tree.arena.resolve(ov.faultBoundaryID)) {
-		return
-	}
-	phase := faultDismissPhaseOf(c.tree, ovNode)
-	if phase == faultDismissForced {
-		return
-	}
-	if phase == faultDismissRetrying {
-		phase = faultDismissPending
-	}
-	priv := overlaySubtreeHasPrivate(ovNode) || extraPrivate
-	fromMig := ov.faultBoundaryID.Valid() || phase.isPendingOrRetrying()
-	cand := faultModalCandidate{
-		nodeID:    ovNode.id,
-		isOverlay: true,
-		tier:      tier,
-		ovNode:    ovNode,
-		declIdx:   indexOfNodeID(c.tree.overlays, ovNode.id),
-		state: faultModalState{
-			scrim:                 ov.spec.scrim,
-			focusOnOpen:           ov.spec.focusOnOpen,
-			restoreFocus:          ov.spec.restoreFocus,
-			private:               priv,
-			dismissOnOutsideClick: ov.spec.dismissOnOutsideClick,
-			dismissOnEscape:       ov.spec.dismissOnEscape,
-			dismissOnHidden:       ov.spec.dismissOnHidden,
-			triggerRef:            ov.spec.triggerRef,
-			triggerNode:           ov.spec.triggerNode,
-			onDismiss:             ov.spec.onDismiss,
-			dismissPhase:          phase,
-		},
-		fromMigrate: fromMig,
-	}
-	for i := range c.items {
-		it := &c.items[i]
-		if !it.isOverlay || it.nodeID != ovNode.id {
-			continue
-		}
-		it.state.scrim = it.state.scrim || cand.state.scrim
-		it.state.private = it.state.private || cand.state.private
-		if cand.state.dismissPhase.isPendingOrRetrying() {
-			it.state.dismissPhase = faultDismissPending
-		}
-		it.fromMigrate = it.fromMigrate || cand.fromMigrate
-		if cand.tier > it.tier {
-			it.tier = cand.tier
-			it.ovNode = cand.ovNode
-			it.declIdx = cand.declIdx
-		}
-		return
-	}
-	c.items = append(c.items, cand)
-}
-
-func (c *faultModalCollector) addBoundary(bn *RenderNode, fm *faultModalState, tier uint8) {
-	if bn == nil || fm == nil || fm.dismissPhase == faultDismissForced {
-		return
-	}
-	cp := *fm
-	if cp.dismissPhase == faultDismissRetrying {
-		cp.dismissPhase = faultDismissPending
-	}
-	for i := range c.items {
-		it := &c.items[i]
-		if it.isOverlay || it.nodeID != bn.id {
-			continue
-		}
-		it.state.scrim = it.state.scrim || cp.scrim
-		it.state.private = it.state.private || cp.private
-		if cp.dismissPhase.isPendingOrRetrying() {
-			it.state.dismissPhase = faultDismissPending
-		}
-		if tier > it.tier {
-			it.tier = tier
-		}
-		return
-	}
-	c.items = append(c.items, faultModalCandidate{
-		nodeID:      bn.id,
-		isOverlay:   false,
-		tier:        tier,
-		state:       cp,
-		fromMigrate: true,
-	})
-}
-
-func (c *faultModalCollector) scanSubtree(n *RenderNode, bn *RenderNode, scratch *overlayScratch) {
-	if n == nil || n.flags&flagDead != 0 {
-		return
-	}
-	if n.isOverlayHost() {
-		ov := n.overlayCold()
-		if ov != nil && ov.isIndependentModal() {
-			c.addOverlay(n, 4, false)
-		} else if scratch != nil && ov != nil && ov.spec.modal && !overlayHasEffectiveFaultAncestor(n) {
-			if _, ready := scratch.placedReady[n.id]; ready {
-				c.addOverlay(n, 3, false)
-			}
-		}
-	}
-	if n != bn && c.boundaryFaultModalActive(n) {
-		c.addBoundary(n, n.boundaryCold().faultModal, 1)
-	}
-	for _, ch := range n.children {
-		if ch != nil && ch.parentPtr == n {
-			c.scanSubtree(ch, bn, scratch)
-		}
-	}
-}
-
-func candidateBetter(a, b faultModalCandidate) bool {
-	if a.tier != b.tier {
-		return a.tier > b.tier
-	}
-	if a.isOverlay && b.isOverlay {
-		return overlayHigherPriority(a.ovNode, b.ovNode, a.declIdx, b.declIdx)
-	}
-	return a.isOverlay && !b.isOverlay
-}
-
-func (c *faultModalCollector) finalize() *faultModalState {
-	if len(c.items) == 0 {
-		return nil
-	}
-	bestIdx := 0
-	for i := 1; i < len(c.items); i++ {
-		if candidateBetter(c.items[i], c.items[bestIdx]) {
-			bestIdx = i
-		}
-	}
-	out := c.items[bestIdx].state
-	out.dismissPhase = faultDismissIdle
-	for i := range c.items {
-		it := &c.items[i]
-		out.scrim = out.scrim || it.state.scrim
-		out.private = out.private || it.state.private
-		if it.fromMigrate && it.state.dismissPhase.isPendingOrRetrying() {
-			out.dismissPhase = faultDismissPending
-		}
-	}
-	normalizeFaultModalState(&out)
-	return &out
-}
-
-func (t *treeStore) captureFaultModalFromRoots(bn *RenderNode, roots []*RenderNode, extraRoots []*RenderNode, capCtx faultModalCaptureCtx, tx *presentRestartState) *faultModalState {
-	if t == nil || bn == nil {
-		return nil
-	}
-	col := faultModalCollector{tree: t}
-	if tx != nil {
-		col.hasRecoveryTrack = true
-		col.recoveredBoundaries = tx.recoveredFaultBoundaries
-	}
-	for _, r := range roots {
-		col.scanSubtree(r, bn, capCtx.scratch)
-	}
-	for _, r := range extraRoots {
-		col.scanSubtree(r, bn, capCtx.scratch)
-	}
-	if capCtx.failingOverlay != nil && overlayPassedCaptureGates(capCtx.failingOverlay, bn) {
-		col.addOverlay(capCtx.failingOverlay, 2, capCtx.failingPrivate)
-	}
-	if b := bn.boundaryCold(); b != nil && b.faultModal != nil {
-		col.addBoundary(bn, b.faultModal, 0)
-	}
-	return col.finalize()
-}
-
-func (t *treeStore) captureFaultModalFromPhase1(bn *RenderNode, oldChildren []*RenderNode, st *phase1State, claimMark int) *faultModalState {
-	if t == nil || bn == nil {
-		return nil
-	}
-	col := faultModalCollector{tree: t}
-	if st != nil {
-		col.hasRecoveryTrack = true
-		col.recoveredBoundaries = st.recoveredFaultBoundaries
-	}
-	for _, r := range oldChildren {
-		if r != nil && r.parentPtr == bn {
-			col.scanSubtree(r, bn, nil)
-		}
-	}
-	for _, r := range bn.children {
-		if r != nil && r.parentPtr == bn {
-			col.scanSubtree(r, bn, nil)
-		}
-	}
-	for _, ovID := range t.overlays {
-		ovNode := t.arena.resolve(ovID)
-		if ovNode == nil || ovNode.flags&flagDead != 0 || !isDescendantOrSelf(ovNode, bn) {
-			continue
-		}
-		if ov := ovNode.overlayCold(); ov != nil && ov.isIndependentModal() {
-			col.addOverlay(ovNode, 4, false)
-		}
-	}
-	if st != nil {
-		for _, u := range st.claimedOrder[claimMark:] {
-			if u != nil && u != bn && isDescendantOrSelf(u, bn) {
-				col.scanSubtree(u, bn, nil)
-			}
-		}
-		for _, r := range st.detachedRoots {
-			if r != nil && isDescendantOrSelf(r, bn) {
-				col.scanSubtree(r, bn, nil)
-			}
-		}
-	}
-	if b := bn.boundaryCold(); b != nil && b.faultModal != nil {
-		col.addBoundary(bn, b.faultModal, 0)
-	}
-	return col.finalize()
+	refs           []*Ref
+	nodeIDs        []NodeID
+	deadOverlayIDs []NodeID
 }
 
 func collectDirectOwnedPurgedFaultMeta(children []*RenderNode, owner *RenderNode, dst *purgedFaultMeta) {
@@ -703,9 +373,7 @@ func collectPurgedFaultMeta(
 			if n.id.Valid() {
 				dst.nodeIDs = append(dst.nodeIDs, n.id)
 			}
-			if n.kind == kindErrorBoundary {
-				dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, n.id)
-			} else if n.isOverlayHost() {
+			if n.isOverlayHost() {
 				dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, n.id)
 			}
 		}
@@ -721,91 +389,76 @@ func collectPurgedFaultMeta(
 }
 
 func mergePurgedHostMapsIntoMeta(
-	refsMap map[*Ref]purgedRefHost,
-	nodesMap map[NodeID]purgedRefHost,
+	refsMap map[*Ref]NodeID,
+	nodesMap map[NodeID]NodeID,
 	dst *purgedFaultMeta,
 ) {
 	if dst == nil {
 		return
 	}
-	for r, h := range refsMap {
+	for r, hostOvID := range refsMap {
 		if r != nil {
 			dst.refs = append(dst.refs, r)
 		}
-		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, h.hostBoundaryID)
-		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, h.hostOverlayID)
+		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, hostOvID)
 	}
-	for id, h := range nodesMap {
+	for id, hostOvID := range nodesMap {
 		if id.Valid() {
 			dst.nodeIDs = append(dst.nodeIDs, id)
 		}
-		dst.deadBoundaryIDs = appendUniqueNodeID(dst.deadBoundaryIDs, h.hostBoundaryID)
-		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, h.hostOverlayID)
+		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, hostOvID)
 	}
 }
 
 func recordPurgedHostEntries(
 	refs []*Ref,
 	nodeIDs []NodeID,
-	entry purgedRefHost,
-	refsOut *map[*Ref]purgedRefHost,
-	nodesOut *map[NodeID]purgedRefHost,
+	hostOverlayID NodeID,
+	refsOut *map[*Ref]NodeID,
+	nodesOut *map[NodeID]NodeID,
 ) {
-	if !entry.hostOverlayID.Valid() && !entry.hostBoundaryID.Valid() {
+	if !hostOverlayID.Valid() {
 		return
 	}
 	if len(refs) > 0 {
 		if *refsOut == nil {
-			*refsOut = make(map[*Ref]purgedRefHost, len(refs))
+			*refsOut = make(map[*Ref]NodeID, len(refs))
 		}
 		for _, r := range refs {
 			if r != nil {
-				(*refsOut)[r] = entry
+				(*refsOut)[r] = hostOverlayID
 			}
 		}
 	}
 	if len(nodeIDs) > 0 {
 		if *nodesOut == nil {
-			*nodesOut = make(map[NodeID]purgedRefHost, len(nodeIDs))
+			*nodesOut = make(map[NodeID]NodeID, len(nodeIDs))
 		}
 		for _, id := range nodeIDs {
 			if id.Valid() {
-				(*nodesOut)[id] = entry
+				(*nodesOut)[id] = hostOverlayID
 			}
 		}
 	}
 }
 
-func purgedHostMatchesDead(h purgedRefHost, deadBoundaryIDs, deadOverlayIDs []NodeID) bool {
-	if h.hostBoundaryID.Valid() && slices.Contains(deadBoundaryIDs, h.hostBoundaryID) {
-		return true
-	}
-	return h.hostOverlayID.Valid() && slices.Contains(deadOverlayIDs, h.hostOverlayID)
-}
-
 func remapPurgedHosts(
-	deadBoundaryIDs []NodeID,
 	deadOverlayIDs []NodeID,
 	survivingHostOvID NodeID,
-	newBoundaryID NodeID,
-	refsMap map[*Ref]purgedRefHost,
-	nodesMap map[NodeID]purgedRefHost,
+	refsMap map[*Ref]NodeID,
+	nodesMap map[NodeID]NodeID,
 ) {
-	if len(deadBoundaryIDs) == 0 && len(deadOverlayIDs) == 0 {
+	if len(deadOverlayIDs) == 0 || !survivingHostOvID.Valid() {
 		return
 	}
-	entry := purgedRefHost{
-		hostOverlayID:  survivingHostOvID,
-		hostBoundaryID: newBoundaryID,
-	}
-	for r, h := range refsMap {
-		if purgedHostMatchesDead(h, deadBoundaryIDs, deadOverlayIDs) {
-			refsMap[r] = entry
+	for r, hostOvID := range refsMap {
+		if hostOvID.Valid() && slices.Contains(deadOverlayIDs, hostOvID) {
+			refsMap[r] = survivingHostOvID
 		}
 	}
-	for id, h := range nodesMap {
-		if purgedHostMatchesDead(h, deadBoundaryIDs, deadOverlayIDs) {
-			nodesMap[id] = entry
+	for id, hostOvID := range nodesMap {
+		if hostOvID.Valid() && slices.Contains(deadOverlayIDs, hostOvID) {
+			nodesMap[id] = survivingHostOvID
 		}
 	}
 }
@@ -814,50 +467,43 @@ func recordAndRemapPurgedSubtree(
 	roots []*RenderNode,
 	bn *RenderNode,
 	skipActive map[NodeID]struct{},
-	extraRefs map[*Ref]purgedRefHost,
-	extraNodes map[NodeID]purgedRefHost,
-	dstRefs *map[*Ref]purgedRefHost,
-	dstNodes *map[NodeID]purgedRefHost,
+	extraRefs map[*Ref]NodeID,
+	extraNodes map[NodeID]NodeID,
+	dstRefs *map[*Ref]NodeID,
+	dstNodes *map[NodeID]NodeID,
 ) {
 	if bn == nil || len(roots) == 0 {
 		return
 	}
+	survivingHostOvID := enclosingOverlayID(bn)
+	if !survivingHostOvID.Valid() {
+		return
+	}
 	var meta purgedFaultMeta
 	collectPurgedFaultMeta(roots, bn.id, skipActive, &meta)
-	survivingHostOvID := enclosingOverlayID(bn)
-	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, extraRefs, extraNodes)
-	remapPurgedHosts(meta.deadBoundaryIDs, meta.deadOverlayIDs, survivingHostOvID, bn.id, *dstRefs, *dstNodes)
-	recordPurgedHostEntries(meta.refs, meta.nodeIDs, purgedRefHost{
-		hostOverlayID:  survivingHostOvID,
-		hostBoundaryID: bn.id,
-	}, dstRefs, dstNodes)
+	remapPurgedHosts(meta.deadOverlayIDs, survivingHostOvID, extraRefs, extraNodes)
+	remapPurgedHosts(meta.deadOverlayIDs, survivingHostOvID, *dstRefs, *dstNodes)
+	recordPurgedHostEntries(meta.refs, meta.nodeIDs, survivingHostOvID, dstRefs, dstNodes)
 }
 
 func mergePurgedHosts(
-	dstRefs *map[*Ref]purgedRefHost,
-	dstNodes *map[NodeID]purgedRefHost,
-	srcRefs map[*Ref]purgedRefHost,
-	srcNodes map[NodeID]purgedRefHost,
+	dstRefs *map[*Ref]NodeID,
+	dstNodes *map[NodeID]NodeID,
+	srcRefs map[*Ref]NodeID,
+	srcNodes map[NodeID]NodeID,
 ) {
 	if len(srcRefs) > 0 {
 		if *dstRefs == nil {
-			*dstRefs = make(map[*Ref]purgedRefHost, len(srcRefs))
+			*dstRefs = make(map[*Ref]NodeID, len(srcRefs))
 		}
 		maps.Copy(*dstRefs, srcRefs)
 	}
 	if len(srcNodes) > 0 {
 		if *dstNodes == nil {
-			*dstNodes = make(map[NodeID]purgedRefHost, len(srcNodes))
+			*dstNodes = make(map[NodeID]NodeID, len(srcNodes))
 		}
 		maps.Copy(*dstNodes, srcNodes)
 	}
-}
-
-func (st *phase1State) recordRecoveredFaultBoundary(id NodeID) {
-	if st == nil || !id.Valid() || slices.Contains(st.recoveredFaultBoundaries, id) {
-		return
-	}
-	st.recoveredFaultBoundaries = append(st.recoveredFaultBoundaries, id)
 }
 
 func (st *presentRestartState) hasRetriedFaultOverlay(id NodeID) bool {
@@ -876,9 +522,4 @@ func (st *presentRestartState) importPhase1FaultTracking(p1 *phase1State) {
 		return
 	}
 	mergePurgedHosts(&st.purgedRefHosts, &st.purgedNodeHosts, p1.purgedRefHosts, p1.purgedNodeHosts)
-	for _, id := range p1.recoveredFaultBoundaries {
-		if !slices.Contains(st.recoveredFaultBoundaries, id) {
-			st.recoveredFaultBoundaries = append(st.recoveredFaultBoundaries, id)
-		}
-	}
 }

@@ -19,11 +19,9 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-// oraclePreservedFlags carries pre-frame interactive flags plus pre-frame
-// privacy bits (needed if a Phase 1 ErrorBoundary crashes before reconciling
-// oldChildren and captures deep-content .Private() into faultModalState; all
-// surviving nodes overwrite flagOwnPrivate/flagPrivate during full rebuild).
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagOwnPrivate | flagPrivate | flagStylePresented
+// oraclePreservedFlags carries pre-frame interactive and style-presentation flags
+// into the fresh Oracle reference tree.
+const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagStylePresented
 
 type oracleMismatchError struct {
 	msg string
@@ -995,9 +993,6 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if srcOv.ownerModalID != 0 {
 			dstOv.ownerModalID = idMap[srcOv.ownerModalID]
 		}
-		if srcOv.faultBoundaryID != 0 {
-			dstOv.faultBoundaryID = idMap[srcOv.faultBoundaryID]
-		}
 		if srcOv.faultCloseID != 0 {
 			dstOv.faultCloseID = idMap[srcOv.faultCloseID]
 		}
@@ -1116,17 +1111,11 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			}
 		}
 		if sc.boundary != nil {
-			var fmCopy *faultModalState
-			if sc.boundary.faultModal != nil {
-				cp := *sc.boundary.faultModal
-				fmCopy = &cp
-			}
 			dc.boundary = &errorBoundaryCold{
 				resetKey:    sc.boundary.resetKey,
 				hasResetKey: sc.boundary.hasResetKey,
 				failed:      sc.boundary.failed,
 				err:         sc.boundary.err,
-				faultModal:  fmCopy,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -1449,7 +1438,6 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 			scrollBatch:             oracleScroll,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.importPhase1FaultTracking(st)
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
 		if refTree.ids.dirty {
@@ -2422,9 +2410,6 @@ func compareNodeOverlay(
 		return err
 	}
 	if err := compareMappedNodeID(path+" overlayCold ownerModalID", mainTree, refTree, mo.ownerModalID, ro.ownerModalID, mainToRef); err != nil {
-		return err
-	}
-	if err := compareMappedNodeID(path+" overlayCold faultBoundaryID", mainTree, refTree, mo.faultBoundaryID, ro.faultBoundaryID, mainToRef); err != nil {
 		return err
 	}
 	if err := compareMappedNodeID(path+" overlayCold faultCloseID", mainTree, refTree, mo.faultCloseID, ro.faultCloseID, mainToRef); err != nil {
@@ -3974,25 +3959,6 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 	}
 	if (mb.err == nil) != (rb.err == nil) || (mb.err != nil && mb.err.Error() != rb.err.Error()) {
 		return mismatchf("%s errorBoundary err main=%v ref=%v", path, mb.err, rb.err)
-	}
-	if (mb.faultModal == nil) != (rb.faultModal == nil) {
-		return mismatchf("%s errorBoundary faultModal presence main=%v ref=%v", path, mb.faultModal != nil, rb.faultModal != nil)
-	}
-	if mb.faultModal != nil {
-		mf, rf := mb.faultModal, rb.faultModal
-		if mf.scrim != rf.scrim ||
-			mf.focusOnOpen != rf.focusOnOpen ||
-			mf.restoreFocus != rf.restoreFocus ||
-			mf.private != rf.private ||
-			mf.dismissOnOutsideClick != rf.dismissOnOutsideClick ||
-			mf.dismissOnEscape != rf.dismissOnEscape ||
-			mf.dismissOnHidden != rf.dismissOnHidden ||
-			mf.triggerRef != rf.triggerRef ||
-			mf.triggerNode != rf.triggerNode ||
-			(mf.onDismiss != nil) != (rf.onDismiss != nil) ||
-			mf.dismissPhase != rf.dismissPhase {
-			return mismatchf("%s errorBoundary faultModal mismatch: main=%+v ref=%+v", path, *mf, *rf)
-		}
 	}
 	return nil
 }

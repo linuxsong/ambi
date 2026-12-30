@@ -154,16 +154,21 @@ func uiaScreenToClientPoint(screenX, screenY float64, originX, originY int32, sc
 	return cx, cy, true
 }
 
+func uiaNodeRawRect(src *platform.AXNode, isRoot bool, clientRect uiaRectF) (axplan.Rect, bool) {
+	rawRect, rawOK := axplan.CleanRect(src.X, src.Y, src.W, src.H)
+	if isRoot && !rawOK && !clientRect.empty() {
+		return axplan.CleanRect(float32(clientRect.x), float32(clientRect.y), float32(clientRect.w), float32(clientRect.h))
+	}
+	return rawRect, rawOK
+}
+
 // uiaComputeNodeGeom clips src against any active ancestor Scroller clip using
 // axplan geometry helpers, maps visible bounds back into client coordinates,
 // and only narrows childClip when src.Scroller is true. Invisible Scrollers
 // propagate active=true with an empty rect so nested child scrollers cannot
 // resurrect visibility.
 func uiaComputeNodeGeom(src *platform.AXNode, isRoot bool, clientRect uiaRectF, clip uiaClip, dx, dy float32) (clientBounds uiaRectF, offscreen bool, childClip uiaClip, childDX, childDY float32) {
-	rawRect, rawOK := axplan.CleanRect(src.X, src.Y, src.W, src.H)
-	if isRoot && !rawOK && !clientRect.empty() {
-		rawRect, rawOK = axplan.CleanRect(float32(clientRect.x), float32(clientRect.y), float32(clientRect.w), float32(clientRect.h))
-	}
+	rawRect, rawOK := uiaNodeRawRect(src, isRoot, clientRect)
 	var visRect axplan.Rect
 	visOK := false
 	switch {

@@ -369,6 +369,7 @@ func (p *framePipeline) planVirtualScrollContainer(
 	n *RenderNode,
 	scale float32,
 	plan *virtualContainerPlan,
+	forceStep1 bool,
 ) {
 	sc := &p.postLayoutScratch
 	_, cmdApplied := sc.cmdAppliedNodes[n.id]
@@ -418,7 +419,7 @@ func (p *framePipeline) planVirtualScrollContainer(
 		return
 	}
 
-	if p.tryShortCircuitMountedWindow(n, vc, plan.sc, proj, &winRes, pinFocusIdx) {
+	if !forceStep1 && p.tryShortCircuitMountedWindow(n, vc, plan.sc, proj, &winRes, pinFocusIdx) {
 		plan.shortCircuit = true
 		return
 	}

@@ -200,8 +200,14 @@ func (p *framePipeline) reconcileVirtualRowStep1(
 		if localSt.oracle != nil {
 			rowPath = canonicalPathOfNode(rowNode)
 		}
+		prevMounts := len(localSt.pendingMount)
+		prevDetached := len(localSt.detachedRoots)
+		prevTombstones := len(localSt.emittedTombstones)
 		t.markExistingActive(localSt, rowNode, rowPath)
-		return rowNode, item.oldSub, false
+		rowChanged := len(localSt.pendingMount) != prevMounts ||
+			len(localSt.detachedRoots) != prevDetached ||
+			len(localSt.emittedTombstones) != prevTombstones
+		return rowNode, item.oldSub, rowChanged
 	}
 	if item.action == vBuildReconcileExisting {
 		rowNode := item.oldNode
@@ -365,7 +371,7 @@ func (p *framePipeline) commitVirtualScrollStep1(
 			localSt.detachedRoots = append(localSt.detachedRoots, n)
 		}
 	}
-	unmountedAny := p.finalizeVirtualStep1LocalState(st, s, localSt)
+	unmountedAny := p.finalizeVirtualStep1LocalState(st, s, vsNode, localSt)
 
 	if len(pendingOnError) > 0 {
 		for _, cb := range pendingOnError {
@@ -439,6 +445,7 @@ func truncateFreeRowSubs(vc *virtualScrollCold, poolPopped int) {
 func (p *framePipeline) finalizeVirtualStep1LocalState(
 	st *presentRestartState,
 	s *overlayScratch,
+	vsNode *RenderNode,
 	localSt *phase1State,
 ) bool {
 	t := p.tree
@@ -463,7 +470,9 @@ func (p *framePipeline) finalizeVirtualStep1LocalState(
 		localSt.pendingUnmount = localSt.pendingUnmount[:0]
 	}
 	for _, gk := range localSt.emittedTombstones {
-		p.recordOverlayTombstone(gk, s, st)
+		if !prefixHasOtherGlobalKeyOwner(t, s, vsNode, gk, nil) {
+			p.recordOverlayTombstone(gk, s, st)
+		}
 	}
 	return unmounted
 }

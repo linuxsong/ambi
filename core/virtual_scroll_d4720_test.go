@@ -3808,3 +3808,480 @@ func TestVirtualScrollD4720R3UnifiedPrimitives(t *testing.T) {
 		}
 	})
 }
+
+func TestVirtualScrollD4720R4Closure(t *testing.T) {
+	t.Run("B_R3_P1_1_step1_emittedTombstones_guards_prefix_live_owner", func(t *testing.T) {
+		for _, inOverlay := range []bool{false, true} {
+			for _, wrapWinnerEB := range []bool{false, true} {
+				name := "main"
+				if inOverlay {
+					name = "overlay"
+				}
+				if wrapWinnerEB {
+					name += "_with_eb_main"
+				} else {
+					name += "_no_eb_main"
+				}
+				t.Run(name, func(t *testing.T) {
+					runCase := func(hot bool) (winnerOK, fbOK bool, winnerErr error) {
+						gk1 := NewGlobalKey()
+						trip := NewState(!hot)
+						buildBody := func() Element {
+							var winner Element = Div().GlobalKey(gk1).ID("br4-p11-winner").Style(vsBoxStyle(40, 20))
+							if wrapWinnerEB {
+								winner = ErrorBoundary(
+									func(*Cx) Element { return Div().GlobalKey(gk1).ID("br4-p11-winner").Style(vsBoxStyle(40, 20)) },
+									func(_ error, _ func()) Element { return Div().ID("br4-p11-winner-eb-fb") },
+								).OnError(func(err error) { winnerErr = err })
+							}
+							vs := VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 30,
+								BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+									boom := trip.Get(vc)
+									return ErrorBoundary(
+										func(*Cx) Element {
+											if !boom {
+												return Div().ID("br4-p11-row0-init")
+											}
+											return Column(
+												Div().GlobalKey(gk1).ID("br4-p11-row0-steal"),
+												Func(func(*Cx) Element {
+													panic("br4-p11-row-eb-boom")
+												}),
+											)
+										},
+										func(_ error, _ func()) Element {
+											return Div().ID("br4-p11-row-eb-fb")
+										},
+									)
+								},
+							}).Style(vsBoxStyle(80, 30))
+							return Column(winner, vs)
+						}
+						root := buildBody()
+						if inOverlay {
+							root = Overlay(OverlaySpec{
+								Position: &Point{X: 4, Y: 4},
+								Content:  func(*Cx) Element { return buildBody() },
+							})
+						}
+						hc := newHeadlessCore(corebridge.HeadlessConfig{
+							Root:                 root,
+							Width:                120,
+							Height:               100,
+							VerifyIncremental:    hot,
+							VerifyIncrementalSet: true,
+						})
+						defer hc.Close()
+						if hot {
+							if hc.win.pipeline.lastVerifyErr != nil {
+								t.Fatalf("B-R3-P1-1(%s) init VerifyIncremental failed: %v", name, hc.win.pipeline.lastVerifyErr)
+							}
+							hc.Run(func(any) { trip.Set(true) })
+							if hc.win.pipeline.lastVerifyErr != nil {
+								t.Fatalf("B-R3-P1-1(%s) hot VerifyIncremental failed: %v", name, hc.win.pipeline.lastVerifyErr)
+							}
+						}
+						_, wErr := hc.Inspect("br4-p11-winner")
+						_, fErr := hc.Inspect("br4-p11-row-eb-fb")
+						return wErr == nil, fErr == nil, winnerErr
+					}
+					hW, hF, hErr := runCase(true)
+					cW, cF, cErr := runCase(false)
+					if !hW || !hF || hErr != nil || hW != cW || hF != cF || cErr != nil {
+						t.Fatalf("B-R3-P1-1(%s) mismatch: hot=(w=%v,fb=%v,err=%v) cold=(w=%v,fb=%v,err=%v)",
+							name, hW, hF, hErr, cW, cF, cErr)
+					}
+				})
+			}
+
+			// Control: no upstream live owner -> row EB rollback tombstone MUST still
+			// broadcast and reject a later sibling VS_2 using gk1.
+			ctrlName := "control_no_upstream_main"
+			if inOverlay {
+				ctrlName = "control_no_upstream_overlay"
+			}
+			t.Run(ctrlName, func(t *testing.T) {
+				runCtrl := func(hot bool) (bool, bool, error) {
+					gk1 := NewGlobalKey()
+					trip := NewState(!hot)
+					var vs2Err error
+					buildBody := func() Element {
+						vs1 := VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  1,
+							ItemExtent: 30,
+							BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+								boom := trip.Get(vc)
+								return ErrorBoundary(
+									func(*Cx) Element {
+										if !boom {
+											return Div().ID("br4-p11-ctrl-r0-init")
+										}
+										return Column(
+											Div().GlobalKey(gk1).ID("br4-p11-ctrl-r0-claim"),
+											Func(func(*Cx) Element { panic("br4-p11-ctrl-row-boom") }),
+										)
+									},
+									func(_ error, _ func()) Element { return Div().ID("br4-p11-ctrl-eb1-fb") },
+								)
+							},
+						}).Style(vsBoxStyle(80, 30))
+						vs2 := ErrorBoundary(
+							func(*Cx) Element {
+								return VirtualScroll(VirtualScrollSpec{
+									Axis:       ScrollAxisVertical,
+									ItemCount:  1,
+									ItemExtent: 30,
+									BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+										if trip.Get(vc) {
+											return Div().GlobalKey(gk1).ID("br4-p11-ctrl-vs2-row")
+										}
+										return Div().ID("br4-p11-ctrl-vs2-init")
+									},
+								}).Style(vsBoxStyle(80, 30))
+							},
+							func(_ error, _ func()) Element { return Div().ID("br4-p11-ctrl-eb2-fb") },
+						).OnError(func(err error) { vs2Err = err })
+						return Column(vs1, vs2)
+					}
+					root := buildBody()
+					if inOverlay {
+						root = Overlay(OverlaySpec{
+							Position: &Point{X: 4, Y: 4},
+							Content:  func(*Cx) Element { return buildBody() },
+						})
+					}
+					hc := newHeadlessCore(corebridge.HeadlessConfig{
+						Root:                 root,
+						Width:                120,
+						Height:               100,
+						VerifyIncremental:    hot,
+						VerifyIncrementalSet: true,
+					})
+					defer hc.Close()
+					if hot {
+						hc.Run(func(any) { trip.Set(true) })
+						if hc.win.pipeline.lastVerifyErr != nil {
+							t.Fatalf("B-R3-P1-1(%s) hot VerifyIncremental failed: %v", ctrlName, hc.win.pipeline.lastVerifyErr)
+						}
+					}
+					_, e1 := hc.Inspect("br4-p11-ctrl-eb1-fb")
+					_, e2 := hc.Inspect("br4-p11-ctrl-eb2-fb")
+					return e1 == nil, e2 == nil, vs2Err
+				}
+				h1, h2, hErr := runCtrl(true)
+				c1, c2, cErr := runCtrl(false)
+				if !h1 || !h2 || !errors.Is(hErr, errDuplicateGlobalKey) || h1 != c1 || h2 != c2 || !errors.Is(cErr, errDuplicateGlobalKey) {
+					t.Fatalf("B-R3-P1-1(%s) mismatch: hot=(%v,%v,%v) cold=(%v,%v,%v)", ctrlName, h1, h2, hErr, c1, c2, cErr)
+				}
+			})
+		}
+	})
+
+	t.Run("B_R3_P1_2_tombstone_forces_clean_and_shortcircuit_vs_step1", func(t *testing.T) {
+		mkVS := func(n int, ctrl *ScrollController, build func(*VirtualScrollContext, int) Element) *VirtualScrollElement {
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  n,
+				ItemExtent: 20,
+				Controller: ctrl,
+				BuildItem:  build,
+			}).Style(vsBoxStyle(80, 40))
+		}
+
+		// Matrix A: upstream VS_1 fails leaving tombstone g; downstream VS_2 across
+		// clean / preflight-shortcircuit / window-shortcircuit / nested-in-clean-outer
+		// x 4 k-placements x Main/Overlay domains.
+		modes := []string{"clean", "preflight_sc", "window_sc", "nested_clean_outer"}
+		kPlaces := []string{"later_row", "eb_shell", "nested_row", "unrelated"}
+		for _, mode := range modes {
+			for _, kPlace := range kPlaces {
+				for _, inOverlay := range []bool{false, true} {
+					name := mode + "_" + kPlace + "_main"
+					if inOverlay {
+						name = mode + "_" + kPlace + "_overlay"
+					}
+					t.Run(name, func(t *testing.T) {
+						runCase := func(hot bool) string {
+							g, k := NewGlobalKey(), NewGlobalKey()
+							trip := NewState(!hot)
+							ctrl2 := NewScrollController()
+							up := ErrorBoundary(
+								func(*Cx) Element {
+									return mkVS(2, nil, func(vc *VirtualScrollContext, idx int) Element {
+										if !trip.Get(vc) {
+											return Div().ID("br4-p12-up-init-" + strconv.Itoa(idx))
+										}
+										if idx == 0 {
+											return Div().GlobalKey(g).ID("br4-p12-up-claim-g")
+										}
+										panic("br4-p12-upstream-boom")
+									})
+								},
+								func(_ error, _ func()) Element { return Div().ID("br4-p12-fb1").Style(vsBoxStyle(80, 40)) },
+							)
+							buildInnerVS := func() Element {
+								var ctrl *ScrollController
+								if mode == "window_sc" {
+									ctrl = ctrl2
+								}
+								return mkVS(2, ctrl, func(_ *VirtualScrollContext, idx int) Element {
+									if idx == 0 {
+										return Div().GlobalKey(g).ID("br4-p12-down-g")
+									}
+									switch kPlace {
+									case "later_row":
+										return Div().GlobalKey(k).ID("br4-p12-down-k-row1")
+									case "nested_row":
+										return Div(mkVS(1, nil, func(*VirtualScrollContext, int) Element {
+											return Div().GlobalKey(k).ID("br4-p12-down-k-nested")
+										}))
+									}
+									return Div().ID("br4-p12-down-row1")
+								}).ID("br4-p12-target-vs")
+							}
+							down := ErrorBoundary(
+								func(*Cx) Element {
+									return ErrorBoundary(
+										func(*Cx) Element {
+											vs := buildInnerVS()
+											if mode == "nested_clean_outer" {
+												innerVS := vs
+												vs = VirtualScroll(VirtualScrollSpec{
+													Axis:       ScrollAxisVertical,
+													ItemCount:  1,
+													ItemExtent: 40,
+													BuildItem:  func(*VirtualScrollContext, int) Element { return innerVS },
+												}).Style(vsBoxStyle(80, 40))
+											}
+											if kPlace == "eb_shell" {
+												return Column(Div().GlobalKey(k).ID("br4-p12-eb-shell-k"), vs)
+											}
+											return Column(Div().ID("br4-p12-eb-shell-plain"), vs)
+										},
+										func(_ error, _ func()) Element {
+											return Div().GlobalKey(k).ID("br4-p12-fb2")
+										},
+									)
+								},
+								func(_ error, _ func()) Element { return Div().ID("br4-p12-fbtop") },
+							)
+							var root Element = Column(up, down)
+							if inOverlay {
+								root = Overlay(OverlaySpec{
+									Position: &Point{X: 2, Y: 2},
+									Content:  func(*Cx) Element { return Column(up, down) },
+								})
+							}
+							hc := newHeadlessCore(corebridge.HeadlessConfig{
+								Root:                 root,
+								Width:                120,
+								Height:               160,
+								VerifyIncremental:    hot,
+								VerifyIncrementalSet: true,
+							})
+							defer hc.Close()
+							if hot {
+								if hc.win.pipeline.lastVerifyErr != nil {
+									t.Fatalf("B-R3-P1-2(%s) init VerifyIncremental failed: %v", name, hc.win.pipeline.lastVerifyErr)
+								}
+								switch mode {
+								case "preflight_sc":
+									// Mark target VS dirtyPostLayout with unchanged window/spec so
+									// tryShortCircuitFromExistingState would normally fire if forceStep1 were absent.
+									tr := hc.liveTree()
+									if vsID, err := tr.lookupByID("br4-p12-target-vs"); err == nil {
+										tr.markDirty(tr.arena.resolve(vsID), dirtyPostLayout)
+									}
+									hc.Run(func(any) { trip.Set(true) })
+								case "window_sc":
+									// Enqueue no-op ScrollToY(0) so cmdAppliedNodes bypasses preflight
+									// and tryShortCircuitMountedWindow would normally fire if forceStep1 were absent.
+									hc.win.Run(func(cx *Cx) {
+										trip.Set(true)
+										ctrl2.ScrollToY(cx, 0, ScrollOptions{})
+									})
+									hc.Frame()
+								default:
+									hc.Run(func(any) { trip.Set(true) })
+								}
+								if hc.win.pipeline.lastVerifyErr != nil {
+									t.Fatalf("B-R3-P1-2(%s) hot VerifyIncremental failed: %v", name, hc.win.pipeline.lastVerifyErr)
+								}
+							}
+							if _, err := hc.Inspect("br4-p12-fb1"); err != nil {
+								t.Fatalf("B-R3-P1-2(%s) hot=%v expected fb1 mounted: %v", name, hot, err)
+							}
+							if _, err := hc.Inspect("br4-p12-fb2"); err == nil {
+								return "fb2"
+							}
+							if _, err := hc.Inspect("br4-p12-fbtop"); err == nil {
+								return "fbtop"
+							}
+							return "other"
+						}
+						hotRes, coldRes := runCase(true), runCase(false)
+						if hotRes != "fb2" || hotRes != coldRes {
+							t.Fatalf("B-R3-P1-2(%s) mismatch: hot=%q cold=%q want fb2", name, hotRes, coldRes)
+						}
+					})
+				}
+			}
+		}
+
+		// Matrix B: cross-domain clean Overlay (upstream Main VS_1 leaves tombstone g;
+		// completely clean separate Overlay holds clean VS_2 with g -> runPostLayoutPhaseForDomain
+		// must NOT early-return when hasTombstones==true).
+		t.Run("cross_domain_main_tombstone_to_clean_overlay_vs", func(t *testing.T) {
+			runCross := func(hot bool) string {
+				g, k := NewGlobalKey(), NewGlobalKey()
+				trip := NewState(!hot)
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Root: Column(
+						ErrorBoundary(
+							func(*Cx) Element {
+								return mkVS(2, nil, func(vc *VirtualScrollContext, idx int) Element {
+									if !trip.Get(vc) {
+										return Div()
+									}
+									if idx == 0 {
+										return Div().GlobalKey(g)
+									}
+									panic("br4-p12-main-to-ov-boom")
+								})
+							},
+							func(_ error, _ func()) Element { return Div().ID("br4-p12-cross-fb1").Style(vsBoxStyle(80, 40)) },
+						),
+						Overlay(OverlaySpec{
+							Position: &Point{X: 4, Y: 50},
+							Content: func(*Cx) Element {
+								return ErrorBoundary(
+									func(*Cx) Element {
+										return ErrorBoundary(
+											func(*Cx) Element {
+												return mkVS(2, nil, func(_ *VirtualScrollContext, idx int) Element {
+													if idx == 0 {
+														return Div().GlobalKey(g)
+													}
+													return Div().GlobalKey(k)
+												})
+											},
+											func(_ error, _ func()) Element { return Div().GlobalKey(k).ID("br4-p12-cross-fb2") },
+										)
+									},
+									func(_ error, _ func()) Element { return Div().ID("br4-p12-cross-fbtop") },
+								)
+							},
+						}),
+					),
+					Width:                120,
+					Height:               140,
+					VerifyIncremental:    hot,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+				if hot {
+					hc.Run(func(any) { trip.Set(true) })
+					if hc.win.pipeline.lastVerifyErr != nil {
+						t.Fatalf("B-R3-P1-2(cross_domain) hot VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+					}
+				}
+				if _, err := hc.Inspect("br4-p12-cross-fb2"); err == nil {
+					return "fb2"
+				}
+				if _, err := hc.Inspect("br4-p12-cross-fbtop"); err == nil {
+					return "fbtop"
+				}
+				return "other"
+			}
+			if h, c := runCross(true), runCross(false); h != "fb2" || h != c {
+				t.Fatalf("B-R3-P1-2(cross_domain) mismatch: hot=%q cold=%q want fb2", h, c)
+			}
+		})
+
+		// Matrix C: in-row EB_row catches same-frame tombstone g inside vBuildReuse and
+		// commits Step 1 normally without escaping (hits rowChanged=true in reconcileVirtualRowStep1).
+		for _, inOverlay := range []bool{false, true} {
+			name := "inrow_eb_catches_tombstone_main"
+			if inOverlay {
+				name = "inrow_eb_catches_tombstone_overlay"
+			}
+			t.Run(name, func(t *testing.T) {
+				runInRow := func(hot bool) (bool, bool) {
+					g := NewGlobalKey()
+					trip := NewState(!hot)
+					buildBody := func() Element {
+						up := ErrorBoundary(
+							func(*Cx) Element {
+								return mkVS(2, nil, func(vc *VirtualScrollContext, idx int) Element {
+									if !trip.Get(vc) {
+										return Div()
+									}
+									if idx == 0 {
+										return Div().GlobalKey(g)
+									}
+									panic("br4-p12-inrow-up-boom")
+								})
+							},
+							func(_ error, _ func()) Element { return Div().ID("br4-p12-inrow-fb1").Style(vsBoxStyle(80, 40)) },
+						)
+						down := mkVS(1, nil, func(*VirtualScrollContext, int) Element {
+							return ErrorBoundary(
+								func(*Cx) Element { return Div().GlobalKey(g).ID("br4-p12-inrow-g") },
+								func(_ error, _ func()) Element { return Div().ID("br4-p12-inrow-rowfb") },
+							)
+						})
+						return Column(up, down)
+					}
+					root := buildBody()
+					if inOverlay {
+						root = Overlay(OverlaySpec{
+							Position: &Point{X: 4, Y: 4},
+							Content:  func(*Cx) Element { return buildBody() },
+						})
+					}
+					hc := newHeadlessCore(corebridge.HeadlessConfig{
+						Root:                 root,
+						Width:                120,
+						Height:               120,
+						VerifyIncremental:    hot,
+						VerifyIncrementalSet: true,
+					})
+					defer hc.Close()
+					if hot {
+						hc.Run(func(any) { trip.Set(true) })
+						if hc.win.pipeline.lastVerifyErr != nil {
+							t.Fatalf("B-R3-P1-2(%s) hot VerifyIncremental failed: %v", name, hc.win.pipeline.lastVerifyErr)
+						}
+					}
+					_, errG := hc.Inspect("br4-p12-inrow-g")
+					_, errFB := hc.Inspect("br4-p12-inrow-rowfb")
+					return errG != nil, errFB == nil
+				}
+				hGone, hFB := runInRow(true)
+				cGone, cFB := runInRow(false)
+				if !hGone || !hFB || hGone != cGone || hFB != cFB {
+					t.Fatalf("B-R3-P1-2(%s) mismatch: hot=(gone=%v,fb=%v) cold=(gone=%v,fb=%v)", name, hGone, hFB, cGone, cFB)
+				}
+			})
+		}
+
+		// Direct unit edge checks for virtualScrollDirectShellHitsTombstone / nonDeferredShellHitsTombstone.
+		gkEdge := NewGlobalKey()
+		tomb := map[GlobalKey]struct{}{gkEdge: {}}
+		if virtualScrollDirectShellHitsTombstone(nil, nil, tomb) {
+			t.Fatal("nil tree/node must return false")
+		}
+		trEdge := newTreeStore(NewApp())
+		plainN := trEdge.arena.alloc()
+		if virtualScrollDirectShellHitsTombstone(trEdge, plainN, tomb) {
+			t.Fatal("non-VS node without virtualCold must return false")
+		}
+		if nonDeferredShellHitsTombstone(nil, tomb) {
+			t.Fatal("nil node must return false")
+		}
+	})
+}

@@ -2474,7 +2474,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		st := &presentRestartState{}
 		st.markBuiltOverlay(ovHost.id)
 		localSt := &phase1State{detachedRoots: []*RenderNode{ovHost}}
-		p.finalizeVirtualStep1LocalState(st, nil, localSt)
+		p.finalizeVirtualStep1LocalState(st, nil, nil, localSt)
 		if st.hasBuiltOverlay(ovHost.id) {
 			t.Fatalf("expected finalizeVirtualStep1LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}

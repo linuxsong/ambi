@@ -128,7 +128,8 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 		return false
 	}
 	hasCmds := st != nil && st.scrollBatch.hasUnconsumed()
-	if !hasCmds && !domainHasPostLayoutDirty(scopeRoot, domainOverlayID) {
+	hasTombstones := st != nil && len(st.tombstoneGKs) > 0
+	if !hasCmds && !hasTombstones && !domainHasPostLayoutDirty(scopeRoot, domainOverlayID) {
 		return false
 	}
 
@@ -486,17 +487,61 @@ func (p *framePipeline) runPostLayoutStepBDFS(
 	return pass.stepProgressed, false
 }
 
-func (p *framePipeline) shouldDescendVirtualScrollNode(n *RenderNode) bool {
+func (p *framePipeline) shouldDescendVirtualScrollNode(st *presentRestartState, n *RenderNode) bool {
+	if st != nil && len(st.tombstoneGKs) > 0 {
+		return true
+	}
 	sc := &p.postLayoutScratch
 	return n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 ||
 		virtualScrollSelfNeedsWork(p.tree, n, sc.cmdAppliedNodes)
+}
+
+func nonDeferredShellHitsTombstone(n *RenderNode, tombstones map[GlobalKey]struct{}) bool {
+	if n == nil || n.flags&flagDead != 0 {
+		return false
+	}
+	if gk := n.globalKey(); gk.Valid() {
+		if _, hit := tombstones[gk]; hit {
+			return true
+		}
+	}
+	if n.isDeferredReconcileHost() {
+		return false
+	}
+	for _, ch := range n.children {
+		if isLiveDirectChildOf(ch, n) && nonDeferredShellHitsTombstone(ch, tombstones) {
+			return true
+		}
+	}
+	return false
+}
+
+// virtualScrollDirectShellHitsTombstone reports whether any live direct mounted
+// row shell of vsNode holds a GlobalKey present in tombstones, stopping at
+// deferred reconcile hosts (nested VirtualScroll / Overlay) to match
+// markExistingActive and collectShellOwnedNodes. Zero heap allocations.
+func virtualScrollDirectShellHitsTombstone(t *treeStore, vsNode *RenderNode, tombstones map[GlobalKey]struct{}) bool {
+	if t == nil || vsNode == nil || len(tombstones) == 0 {
+		return false
+	}
+	vc := vsNode.virtualCold()
+	if vc == nil || len(vc.mountedRows) == 0 {
+		return false
+	}
+	for i := range vc.mountedRows {
+		rowNode := t.arena.resolve(vc.mountedRows[i].nodeID)
+		if isLiveDirectChildOf(rowNode, vsNode) && nonDeferredShellHitsTombstone(rowNode, tombstones) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, n *RenderNode, depth int) {
 	if pass.needMainRestart || isStoppedLayerNode(n) {
 		return
 	}
-	if !p.shouldDescendVirtualScrollNode(n) {
+	if !p.shouldDescendVirtualScrollNode(st, n) {
 		if s != nil {
 			publishLiveVirtualRowsInOverlayDFS(p.tree, s, pass.domainOverlayID, n)
 		}
@@ -524,7 +569,9 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 		return
 	}
 	sc := &p.postLayoutScratch
-	if !virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
+	forceStep1 := st != nil && len(st.tombstoneGKs) > 0 &&
+		virtualScrollDirectShellHitsTombstone(p.tree, vsNode, st.tombstoneGKs)
+	if !virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) && !forceStep1 {
 		if s != nil {
 			// Conflict arbitration runs uniformly at processSingleOverlay tail.
 			_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
@@ -532,7 +579,7 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 		return
 	}
-	p.executeSingleVirtualScrollContainer(st, s, pass, vsNode)
+	p.executeSingleVirtualScrollContainer(st, s, pass, vsNode, forceStep1)
 	if pass.needMainRestart {
 		return
 	}
@@ -599,9 +646,9 @@ func (p *framePipeline) clearTruncatedVSRecord(st *presentRestartState, id NodeI
 	}
 }
 
-func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
+func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, forceStep1 bool) {
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
-	if p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
+	if !forceStep1 && p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
 		if s != nil {
 			// Conflict arbitration runs uniformly at processSingleOverlay tail.
 			_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
@@ -622,7 +669,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	sc := &p.postLayoutScratch
 	sc.clearActivePlan()
 	plan := &sc.activePlan
-	if caught := p.planSingleContainerProtected(pass, vsNode, plan); caught != nil {
+	if caught := p.planSingleContainerProtected(pass, vsNode, plan, forceStep1); caught != nil {
 		p.handleSingleContainerPlanPanic(st, s, pass, vsNode, caught)
 		return
 	}
@@ -664,6 +711,7 @@ func (p *framePipeline) planSingleContainerProtected(
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	plan *virtualContainerPlan,
+	forceStep1 bool,
 ) (caught any) {
 	tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.Plan")
 	completed := false
@@ -675,7 +723,7 @@ func (p *framePipeline) planSingleContainerProtected(
 			caught = r
 		}
 	}()
-	p.planVirtualScrollContainer(vsNode, pass.scale, plan)
+	p.planVirtualScrollContainer(vsNode, pass.scale, plan, forceStep1)
 	completed = true
 	return nil
 }

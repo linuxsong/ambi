@@ -105,6 +105,9 @@ type Runner struct {
 	// for a stopped step's process group in tests.
 	stopGrace time.Duration
 
+	// stepTimeoutFn optionally overrides withStepTimeout per step in tests.
+	stepTimeoutFn func(root context.Context, stepName string, timeout time.Duration) (context.Context, context.CancelFunc)
+
 	// docker optionally overrides the docker CLI used to remove a session's
 	// containers in tests.
 	docker func(ctx context.Context, args ...string) ([]byte, error)
@@ -2183,7 +2186,15 @@ func (r *Runner) runStepWithLogMode(
 	}
 	out := &teeWriter{primary: stepLog, mirror: mirror}
 
-	stepCtx, cancel := withStepTimeout(schedCtx, timeout)
+	var (
+		stepCtx context.Context
+		cancel  context.CancelFunc
+	)
+	if r.stepTimeoutFn != nil {
+		stepCtx, cancel = r.stepTimeoutFn(schedCtx, name, timeout)
+	} else {
+		stepCtx, cancel = withStepTimeout(schedCtx, timeout)
+	}
 	ctx.ctx = stepCtx
 	ctx.step = name
 	ctx.notes = nil

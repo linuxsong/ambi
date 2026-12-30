@@ -382,12 +382,22 @@ func (p *framePipeline) reusedContentConflicts(layerID NodeID, tx *presentRestar
 }
 
 // claimLiveLayers rebuilds every sealed layer from the live tree in the layer
-// order of the last overlay pass.
+// order of the last overlay pass. A conflict leaves that order untouched, so the
+// rebuild that follows an outer recovery still visits every active overlay.
 func (p *framePipeline) claimLiveLayers() error {
 	idx := &p.handleIndex
-	order := idx.layers
+	var orderBuf [maxActiveOverlays]NodeID
+	order := append(orderBuf[:0], idx.layers...)
 	idx.openFrame()
 	idx.resetLayers()
+	if err := p.claimLayersInOrder(order); err != nil {
+		idx.layers = append(idx.layers[:0], order...)
+		return err
+	}
+	return nil
+}
+
+func (p *framePipeline) claimLayersInOrder(order []NodeID) error {
 	if _, err := p.claimLayer(0); err != nil {
 		return err
 	}
@@ -430,6 +440,7 @@ func (p *framePipeline) commitLiveHandles() error {
 		t.pruneDeadRefs()
 		t.pruneDeadTextFieldHosts()
 		t.pruneDeadScrollControllers()
+		idx.closeFrame()
 		return err
 	}
 	t.commitRefs(idx.sealed.refs)

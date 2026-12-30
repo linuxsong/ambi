@@ -1372,6 +1372,17 @@ func syncNodeInteract(
 	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
 }
 
+// keyOwnedOutsideScope reports whether a live node outside a boundary recovery
+// scope owns sgk. Overwriting that entry would drop the owner's key when the
+// fallback unwinds; the layer walk publishes the winner once the frame commits.
+func (t *treeStore) keyOwnedOutsideScope(sgk scopedGlobalKey, scopeRoot *RenderNode) bool {
+	if scopeRoot == nil {
+		return false
+	}
+	existing := t.arena.resolve(t.globalKeys[sgk])
+	return existing != nil && existing.flags&flagDead == 0 && !isDescendantOrSelf(existing, scopeRoot)
+}
+
 func (t *treeStore) applyNodeCommon(
 	st *phase1State,
 	n *RenderNode,
@@ -1399,7 +1410,9 @@ func (t *treeStore) applyNodeCommon(
 	if rc.meta.globalKey.Valid() {
 		st.recordSeenGlobalKey(rc.meta.globalKey, n.id)
 		newSGK := scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}
-		t.globalKeys[newSGK] = n.id
+		if !t.keyOwnedOutsideScope(newSGK, st.scopeRoot) {
+			t.globalKeys[newSGK] = n.id
+		}
 	}
 	prevText = rc.prevInheritedTextColor
 	prevTheme = rc.prevPresentedTheme

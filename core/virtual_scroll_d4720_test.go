@@ -597,8 +597,8 @@ func TestVirtualScrollD4720PaintFallbackRestartAndFinalScan(t *testing.T) {
 		t.Fatalf("expected d4720-paint-outer-fb mounted: %v", err)
 	}
 
-	// Non-colliding Paint fallback introducing a fresh Ref in a tree with VirtualScroll
-	// triggers errOverlayTopologyRestart (crossLayerHandlesChanged) and converges cleanly.
+	// A fresh Ref mounted by a Paint fallback restarts the frame because the VirtualScroll
+	// may consume it. The restart converges in this frame and leaves the index closed.
 	freshRef := NewRef()
 	paintBoom2 := NewState(false)
 	hc2 := newHeadlessCore(corebridge.HeadlessConfig{
@@ -633,6 +633,16 @@ func TestVirtualScrollD4720PaintFallbackRestartAndFinalScan(t *testing.T) {
 	hc2.Run(func(any) { paintBoom2.Set(true) })
 	if !freshRef.NodeID().Valid() {
 		t.Fatal("expected freshRef bound after Paint fallback restart")
+	}
+	freshID, err := hc2.liveTree().lookupByID("d4720-paint-fb-fresh")
+	if err != nil {
+		t.Fatalf("expected d4720-paint-fb-fresh mounted: %v", err)
+	}
+	if got := hc2.liveTree().refs[freshRef]; got != freshID || freshRef.NodeID() != freshID {
+		t.Fatalf("freshRef committed=%d bound=%d, want fallback node %d", got, freshRef.NodeID(), freshID)
+	}
+	if hc2.win.pipeline.handleIndex.open {
+		t.Fatal("handle index still open after the restarted frame committed")
 	}
 	if hc2.win.pipeline.lastVerifyErr != nil {
 		t.Fatalf("VerifyIncremental failed after Paint fallback restart: %v", hc2.win.pipeline.lastVerifyErr)

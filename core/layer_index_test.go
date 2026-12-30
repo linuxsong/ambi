@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -1009,6 +1010,7 @@ func TestLayerIndexLiveConflictIsReported(t *testing.T) {
 	hc := newLayerCore(t, Column(
 		Div().Ref(ref).ID("l-owner").Style(vsBoxStyle(20, 10)),
 		Div().Ref(NewRef()).ID("l-dup").Style(vsBoxStyle(20, 10)),
+		Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element { return Div().Style(vsBoxStyle(20, 10)) }}),
 	))
 	p, tree := hc.win.pipeline, hc.liveTree()
 	if err := p.commitLiveHandles(); err != nil {
@@ -1026,6 +1028,9 @@ func TestLayerIndexLiveConflictIsReported(t *testing.T) {
 	if err := p.commitLiveHandles(); !errors.Is(err, errDuplicateRef) {
 		t.Fatalf("conflicting rebuild = %v, want %v", err, errDuplicateRef)
 	}
+	if p.handleIndex.open || len(tree.overlays) != 1 || !slices.Equal(p.handleIndex.layers, tree.overlays) {
+		t.Fatalf("failed rebuild left open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlays)
+	}
 	if len(tree.refs) != 1 || tree.refs[ref] != owner.id {
 		t.Fatalf("committed refs = %v, want only the owner %d", tree.refs, owner.id)
 	}
@@ -1035,5 +1040,262 @@ func TestLayerIndexLiveConflictIsReported(t *testing.T) {
 	}
 	if err := p.verifyCommittedAlias(); err != nil {
 		t.Fatalf("rebuild left alias drift: %v", err)
+	}
+}
+
+// TestLayerIndexPaintFallbackReachesHandleConsumers covers handles first mounted
+// by a Paint fallback: every consumer resolved before Paint must see them in the
+// same frame, in a tree where that consumer is the only reason to restart.
+func TestLayerIndexPaintFallbackReachesHandleConsumers(t *testing.T) {
+	t.Run("scroll_command", func(t *testing.T) {
+		ctrl := NewScrollController()
+		trip := NewState(false)
+		hc := newLayerCore(t, Column(layerPanicPaintEB(trip, "h-eb", func() Element {
+			return ScrollView(ScrollViewSpec{
+				Axis: ScrollAxisVertical, Controller: ctrl, Child: Div().Style(vsBoxStyle(40, 100)),
+			}).ID("h-sv").Style(vsBoxStyle(60, 20))
+		})))
+		var settled []bool
+		hc.win.Run(func(cx *Cx) {
+			trip.Set(true)
+			ctrl.ScrollToY(cx, 30, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settled = append(settled, ok) }})
+		})
+		hc.Frame()
+		assertLayerFrameOK(t, hc, "scroll command")
+		if got := mustLayerNode(t, hc, "h-sv").scrollCold().offset.Y; !slices.Equal(settled, []bool{true}) || got != 30 {
+			t.Fatalf("settled=%v offset=%v, want [true] and 30", settled, got)
+		}
+	})
+
+	t.Run("overlay_anchor", func(t *testing.T) {
+		ref := NewRef()
+		trip := NewState(false)
+		hc := newLayerCore(t, Column(
+			layerPanicPaintEB(trip, "h-eb", func() Element {
+				return Div().Ref(ref).ID("h-anchor").Style(vsBoxStyle(60, 10))
+			}),
+			Overlay(OverlaySpec{AnchorRef: ref, Placement: OverlayBelow, Content: func(*Cx) Element {
+				return Div().ID("h-popup").Style(vsBoxStyle(20, 10))
+			}}),
+		))
+		assertLayerMounted(t, hc, "before", "h-popup", false)
+		hc.Run(func(any) { trip.Set(true) })
+		assertLayerFrameOK(t, hc, "overlay anchor")
+		assertLayerMounted(t, hc, "after", "h-popup", true)
+		placed := enclosingOverlay(mustLayerNode(t, hc, "h-popup")).overlayCold()
+		if want := mustLayerNode(t, hc, "h-anchor").bounds; placed.state != overlayActive || placed.placed.TriggerRect != want {
+			t.Fatalf("overlay state=%v trigger=%v, want active at %v", placed.state, placed.placed.TriggerRect, want)
+		}
+	})
+
+	// ScrollSource only binds to a same-layer ancestor, so the row inside the
+	// fallback binds while the sibling is evaluated again and stays degenerate.
+	t.Run("pinned_row", func(t *testing.T) {
+		ref := NewRef()
+		trip := NewState(false)
+		mkRow := func(id string) Element {
+			return PinnedRow(
+				PinnedRowSpec{ScrollSource: ref, StartCount: 1},
+				Div().Style(vsBoxStyle(20, 20)),
+				Div().Style(vsBoxStyle(200, 20)),
+			).ID(id).Style(vsBoxStyle(220, 20))
+		}
+		hc := newLayerCore(t, Column(
+			layerPanicPaintEB(trip, "h-eb", func() Element {
+				return ScrollView(ScrollViewSpec{Axis: ScrollAxisHorizontal, Child: mkRow("h-inner")}).
+					Ref(ref).ID("h-source").Style(vsBoxStyle(80, 20))
+			}),
+			mkRow("h-sibling"),
+		))
+		syncs := hc.win.pipeline.pinnedRowSyncCalls
+		hc.Run(func(any) { trip.Set(true) })
+		assertLayerFrameOK(t, hc, "pinned row")
+		if got, want := mustLayerNode(t, hc, "h-inner").pinnedRowCold().sourceID, mustLayerNode(t, hc, "h-source").id; got != want {
+			t.Fatalf("inner row sourceID = %d, want %d", got, want)
+		}
+		if hc.win.pipeline.pinnedRowSyncCalls == syncs {
+			t.Fatal("the sibling PinnedRow was not evaluated against the fallback handle")
+		}
+		if got := mustLayerNode(t, hc, "h-sibling").pinnedRowCold().sourceID; got != 0 {
+			t.Fatalf("sibling row bound to non-ancestor source %d", got)
+		}
+	})
+}
+
+// TestLayerIndexPaintFallbackConflictWithoutConsumers covers hardening #H1 in a
+// tree without handle consumers. The owner lives in an earlier failed boundary,
+// which the recovery seed leaves to the layer walk, so absorbing the fallback
+// finds the conflict and the restart lets the document-earlier claimant win.
+func TestLayerIndexPaintFallbackConflictWithoutConsumers(t *testing.T) {
+	for _, handle := range layerHandleCases() {
+		for _, sealed := range []bool{false, true} {
+			name := handle.name + "/mainSealed=" + strconv.FormatBool(sealed)
+			t.Run(name, func(t *testing.T) {
+				mk := handle.mk()
+				trip, always, tick := NewState(false), NewState(true), NewState(0)
+				hc := newLayerCore(t, Column(
+					layerGuard("n-owner-outer", layerPanicBuildEB(always, "n-owner-eb", func() Element { return mk("n-owner") })),
+					Func(func(cx *Cx) Element { return Text(strconv.Itoa(tick.Get(cx))) }),
+					layerGuard("n-late-outer", layerPanicPaintEB(trip, "n-eb", func() Element { return mk("n-late") })),
+				))
+				before := mustLayerNode(t, hc, "n-owner").id
+				hc.Run(func(any) {
+					trip.Set(true)
+					if sealed {
+						tick.Set(1)
+					}
+				})
+				assertLayerFrameOK(t, hc, name)
+				if got := mustLayerNode(t, hc, "n-owner").id; got != before {
+					t.Fatalf("%s: earlier owner remounted: %d -> %d", name, before, got)
+				}
+				assertLayerMounted(t, hc, name, "n-late", false)
+				assertLayerMounted(t, hc, name, "n-late-outer", true)
+			})
+		}
+	}
+}
+
+// TestLayerIndexCascadeOutsideFrameKeepsOverlayHandles covers a recovery without
+// a frame transaction whose inner fallback steals a Ref from an active Overlay.
+// The rebuild after the outer recovery must still visit that Overlay.
+func TestLayerIndexCascadeOutsideFrameKeepsOverlayHandles(t *testing.T) {
+	ref1, ref2, ctrl2 := NewRef(), NewRef(), NewScrollController()
+	hc := newLayerCore(t, Column(
+		layerGuard("x-outer-fb", ErrorBoundary(
+			func(*Cx) Element { return Div().ID("x-healthy").Style(vsBoxStyle(60, 10)) },
+			func(error, func()) Element { return Div().Ref(ref1).ID("x-inner-fb").Style(vsBoxStyle(60, 10)) },
+		)),
+		Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element {
+			return Column(
+				Div().Ref(ref1).ID("x-ref1").Style(vsBoxStyle(20, 10)),
+				Div().Ref(ref2).ID("x-ref2").Style(vsBoxStyle(20, 10)),
+				ScrollView(ScrollViewSpec{
+					Axis: ScrollAxisVertical, Controller: ctrl2, Child: Div().Style(vsBoxStyle(20, 60)),
+				}).ID("x-ctrl2").Style(vsBoxStyle(20, 20)),
+			)
+		}}),
+	))
+	p, tree := hc.win.pipeline, hc.liveTree()
+	layers := slices.Clone(p.handleIndex.layers)
+	if len(layers) != 1 {
+		t.Fatalf("layer order = %v, want the active overlay", layers)
+	}
+	inner := mustLayerNode(t, hc, "x-healthy").parentPtr
+	p.recoverBoundaryCascadeTx(inner, errors.New("x-boom"), hc.app.Theme(), tree.effectiveLayoutDir(), nil, nil)
+	if p.handleIndex.open || !slices.Equal(p.handleIndex.layers, layers) {
+		t.Fatalf("index open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, layers)
+	}
+	for id, ref := range map[string]*Ref{"x-ref1": ref1, "x-ref2": ref2} {
+		if owner := mustLayerNode(t, hc, id); tree.refs[ref] != owner.id || ref.NodeID() != owner.id {
+			t.Fatalf("%s: committed=%d bound=%d, want %d", id, tree.refs[ref], ref.NodeID(), owner.id)
+		}
+	}
+	if owner := mustLayerNode(t, hc, "x-ctrl2"); tree.scrollControllers[ctrl2] != owner.id {
+		t.Fatalf("ctrl2 owner = %d, want %d", tree.scrollControllers[ctrl2], owner.id)
+	}
+	if err := p.verifyCommittedAlias(); err != nil {
+		t.Fatalf("committed alias: %v", err)
+	}
+	hc.Frame()
+	assertLayerFrameOK(t, hc, "next frame")
+	assertLayerMounted(t, hc, "next frame", "x-outer-fb", true)
+	assertLayerMounted(t, hc, "next frame", "x-inner-fb", false)
+}
+
+func layerPanickingFrame(t *testing.T, hc *headlessCore, fn func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected the frame to panic out of the host call")
+		}
+	}()
+	hc.Run(func(any) { fn() })
+}
+
+// TestLayerIndexAbortedFallbackKeepsOutsideKeyOwner covers a Paint fallback that
+// borrows a live GlobalKey and fails with no outer boundary. The aborted frame
+// never publishes a winner, so the borrower must not touch the owner's entry.
+func TestLayerIndexAbortedFallbackKeepsOutsideKeyOwner(t *testing.T) {
+	gk := NewGlobalKey()
+	trip, always, tick := NewState(false), NewState(true), NewState(0)
+	mounts, unmounts := 0, 0
+	hc := newLayerCore(t, Column(
+		layerPanicBuildEB(always, "y-ebA", func() Element {
+			return Func(func(cx *Cx) Element {
+				return Div(
+					Text(strconv.Itoa(tick.Get(cx))),
+					Mount(func(*InitContext) *mountHookComp {
+						return &mountHookComp{onMount: func(*Cx) { mounts++ }, onUnmount: func() { unmounts++ }}
+					}),
+				).GlobalKey(gk).ID("y-owner").Style(vsBoxStyle(60, 10))
+			})
+		}),
+		Func(func(cx *Cx) Element {
+			if tick.Get(cx) != 0 {
+				return Div().ID("y-calm").Style(vsBoxStyle(20, 10))
+			}
+			return layerPanicPaintEB(trip, "y-ebB", func() Element {
+				return Column(
+					Div().GlobalKey(gk).ID("y-borrower").Style(vsBoxStyle(20, 10)),
+					Func(func(*Cx) Element { panic("y-fallback-boom") }),
+				)
+			})
+		}),
+	))
+	before := mustLayerNode(t, hc, "y-owner").id
+	layerPanickingFrame(t, hc, func() { trip.Set(true) })
+	hc.Run(func(any) { tick.Set(1) })
+	assertLayerFrameOK(t, hc, "next frame")
+	assertLayerMounted(t, hc, "next frame", "y-calm", true)
+	if got := mustLayerNode(t, hc, "y-owner").id; got != before || mounts != 1 || unmounts != 0 {
+		t.Fatalf("owner %d -> %d mounts=%d unmounts=%d, want the same node mounted once", before, got, mounts, unmounts)
+	}
+}
+
+// TestLayerIndexAbortedFrameClosesIndex covers an uncaught panic after the index
+// was opened: the abort must close it and restore the layer order of the tree.
+func TestLayerIndexAbortedFrameClosesIndex(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run("beforePublish="+strconv.FormatBool(late), func(t *testing.T) {
+			trip, ref := NewState(false), NewRef()
+			boom := false
+			hc := newLayerCore(t, Column(
+				Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element {
+					return Div().Ref(ref).Style(vsBoxStyle(20, 10))
+				}}),
+				Overlay(OverlaySpec{Position: &Point{X: 40}, Content: func(cx *Cx) Element {
+					if trip.Get(cx) && boom {
+						panic("z-overlay-boom")
+					}
+					return Div().ID("z-second").Style(vsBoxStyle(20, 10))
+				}}),
+				Func(func(cx *Cx) Element { return Text(strconv.FormatBool(trip.Get(cx))) }),
+			))
+			p, tree := hc.win.pipeline, hc.liveTree()
+			openAtPanic := false
+			if late {
+				p.beforePublishStepHook = func(step int) {
+					if step == 2 {
+						openAtPanic = p.handleIndex.open
+						panic("z-publish-boom")
+					}
+				}
+			} else {
+				boom, openAtPanic = true, true
+			}
+			layerPanickingFrame(t, hc, func() { trip.Set(true) })
+			p.beforePublishStepHook = nil
+			boom = false
+			if !openAtPanic {
+				t.Fatal("the aborted frame never opened the index")
+			}
+			if p.handleIndex.open || len(tree.overlays) != 2 || !slices.Equal(p.handleIndex.layers, tree.overlays) {
+				t.Fatalf("index open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlays)
+			}
+			hc.Frame()
+			assertLayerFrameOK(t, hc, "next frame")
+			assertLayerMounted(t, hc, "next frame", "z-second", true)
+		})
 	}
 }

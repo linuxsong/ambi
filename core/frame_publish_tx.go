@@ -706,7 +706,9 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	snapRestored := p.rollbackStyleAnimTx(snapBuf[:0])
 	p.rollbackScrollFrameMutations(st, snapRestored)
 	p.rollbackOverlayPublishTx()
+	p.handleIndex.closeFrame()
 	if p.tree != nil {
+		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlays...)
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()

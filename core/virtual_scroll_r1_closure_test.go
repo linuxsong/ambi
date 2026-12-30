@@ -269,7 +269,7 @@ func TestVirtualScrollR1P0BudgetTruncationFullHandleAudit(t *testing.T) {
 			})
 		})
 		if !anchorRef.NodeID().Valid() {
-			t.Fatal("Overlay >512 Stage 2 truncation dropped anchorRef from ovPendingRefs")
+			t.Fatal("Overlay >512 Stage 2 truncation unbound anchorRef")
 		}
 		if _, err := hc.Inspect("anchored-popup"); err != nil {
 			t.Fatalf("OverlayAnchorRef popup detached after >512 truncation: %v", err)

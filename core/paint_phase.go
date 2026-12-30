@@ -1510,8 +1510,11 @@ func (p *framePipeline) runFallbackInPaintTx(
 	hadOverlay := subtreeContainsOverlay(n)
 	hadDeferredHost := hadOverlay || subtreeContainsDeferredReconcileHost(n)
 	hadHandles := subtreeHasAnyHandle(n.children)
-	if hadDeferredHost || (tx != nil && hadHandles &&
-		(p.tree.virtualScrollCount > 0 || p.tree.overlayHostCount > 0)) {
+	// Overlays, VirtualScroll rows, PinnedRows and queued scroll commands resolve
+	// handles before Paint, so a handle change under them needs another pass.
+	hasHandleConsumers := tx != nil && (p.tree.overlayHostCount > 0 || p.tree.virtualScrollCount > 0 ||
+		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed())
+	if hadDeferredHost || (hasHandleConsumers && hadHandles) {
 		p.overlayUnmountedInPaint = true
 	}
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
@@ -1528,7 +1531,8 @@ func (p *framePipeline) runFallbackInPaintTx(
 			return styleErr
 		}
 	}
-	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow {
+	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow ||
+		(hasHandleConsumers && subtreeHasAnyHandle(n.children)) {
 		flags := dirtyLayout | dirtyPaint | dirtySummary
 		if inVirtualRow {
 			flags |= dirtyStyle

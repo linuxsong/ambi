@@ -2101,7 +2101,7 @@ func (p *framePipeline) collectPublishOverlayAncestors(
 	return n
 }
 
-func (p *framePipeline) overlayLostTargetRefOrNode(ovNode *RenderNode, s *overlayScratch) bool {
+func (p *framePipeline) overlayLostTargetRefOrNode(ovNode *RenderNode) bool {
 	ov := ovNode.overlayCold()
 	if ov == nil {
 		return false
@@ -2176,7 +2176,7 @@ func (p *framePipeline) computeOverlayModalHierarchy(s *overlayScratch, tx *pres
 		if k < 0 || k == i || !ownFault[k] {
 			continue
 		}
-		if p.overlayLostTargetRefOrNode(nodes[i], s) {
+		if p.overlayLostTargetRefOrNode(nodes[i]) {
 			stickyFaultEdge[i] = prevOwner[i]
 		}
 	}

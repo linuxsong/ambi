@@ -402,6 +402,11 @@ func (p *framePipeline) planVirtualScrollContainer(
 	}
 
 	pinFocusIdx := p.resolvePinnedFocusIndex(n, vc, proj, &winRes)
+	enforceVirtualWindowRowBudget(&winRes, pinFocusIdx)
+	plan.win = winRes
+	if winRes.truncated {
+		proj.nextDiagSig.rowBudgetExceeded = true
+	}
 	plan.pinnedFocusIdx = pinFocusIdx
 
 	if !winRes.hasWindow && !winRes.hasPinnedTarget && pinFocusIdx < 0 {

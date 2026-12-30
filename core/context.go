@@ -2080,12 +2080,14 @@ func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool,
 func inspectExpiredAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
 	if app == nil {
 		if act := activeUIAppIfVerifyReadOnly(); act != nil {
-			return act, act.verifyCtxForReadOnly(), false, false, true
+			vrc := act.verifyCtxForReadOnly()
+			return act, vrc, false, false, true
 		}
 		return nil, nil, false, false, true
 	}
 	if app.isVerifyReadOnly() {
-		return app, app.verifyCtxForReadOnly(), false, false, true
+		vrc := app.verifyCtxForReadOnly()
+		return app, vrc, false, false, true
 	}
 	return app, nil, false, false, true
 }

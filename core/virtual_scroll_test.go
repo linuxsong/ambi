@@ -1017,18 +1017,6 @@ func TestVirtualScrollRowSubCtxLiveness7GatesAndUnbound(t *testing.T) {
 	}
 }
 
-type testDisposable struct {
-	onDispose func()
-}
-
-func (d *testDisposable) activate(*Cx) {}
-
-func (d *testDisposable) dispose() {
-	if d.onDispose != nil {
-		d.onDispose()
-	}
-}
-
 func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 	// 1. %i / %k / %t anti-spoof + duplicate ItemKey fallback to vRowTempIdx.
 	t.Run("anti_spoof_and_duplicate_key_fallback", func(t *testing.T) {

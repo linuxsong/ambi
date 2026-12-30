@@ -1139,15 +1139,8 @@ func (p *framePipeline) undoScrollOffsetAndPinForNode(st *presentRestartState, i
 }
 
 func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets []NodeID) {
-	if slices.Contains(skipOffsets, o.nodeID) {
-		return
-	}
 	n := p.tree.arena.resolve(o.nodeID)
-	if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
-		return
-	}
-	sc := n.scrollCold()
-	if sc == nil {
+	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	pinRestored := false
@@ -1156,6 +1149,19 @@ func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets 
 			vc.pinnedTargetIdx = o.prevPinnedTargetIdx
 			pinRestored = true
 		}
+	}
+	if slices.Contains(skipOffsets, o.nodeID) || n.flags&flagScrollable == 0 {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
 	}
 	restored := clampScrollPoint(o.offset, sc.min, sc.max)
 	if !sc.canScrollX {

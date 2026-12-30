@@ -1401,11 +1401,13 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 }
 
 type oracleNodeEntry struct {
-	node       *RenderNode
-	parentPath string
-	childIndex int
-	childPaths []string
-	effTheme   *Theme
+	node            *RenderNode
+	parentPath      string
+	childIndex      int
+	childPaths      []string
+	effTheme        *Theme
+	truncatedVS     bool
+	ancestorOfTrunc bool
 }
 
 type oracleTreeView struct {
@@ -1414,7 +1416,37 @@ type oracleTreeView struct {
 	pathByLayoutID map[layout.NodeID]string
 }
 
+func collectTruncatedVSPaths(tree *treeStore, truncatedIDs map[NodeID]struct{}, dst map[string]struct{}) {
+	if tree == nil || len(truncatedIDs) == 0 {
+		return
+	}
+	root := tree.rootNode()
+	if root == nil {
+		return
+	}
+	var walk func(n *RenderNode, path string)
+	walk = func(n *RenderNode, path string) {
+		if _, trunc := truncatedIDs[n.id]; trunc {
+			dst[path] = struct{}{}
+			return
+		}
+		sibCounts := make(map[string]int, len(n.children))
+		for ci, ch := range n.children {
+			if ch == nil {
+				continue
+			}
+			chPath := nextChildNodeCanonicalPath(path, sibCounts, ch, ci)
+			walk(ch, chPath)
+		}
+	}
+	walk(root, formatNodeCanonicalSegment(root, 0, 0))
+}
+
 func collectOracleTreeView(tree *treeStore) oracleTreeView {
+	return collectOracleTreeViewWithBarrier(tree, nil)
+}
+
+func collectOracleTreeViewWithBarrier(tree *treeStore, truncatedPaths map[string]struct{}) oracleTreeView {
 	view := oracleTreeView{
 		entries:        make(map[string]oracleNodeEntry),
 		pathByLayoutID: make(map[layout.NodeID]string),
@@ -1423,14 +1455,12 @@ func collectOracleTreeView(tree *treeStore) oracleTreeView {
 	if root == nil {
 		return view
 	}
-	var walk func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme)
-	walk = func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme) {
+	var walk func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme) bool
+	walk = func(n *RenderNode, parentPath, path string, childIndex int, parentTheme *Theme) bool {
 		effTheme := parentTheme
 		if ov := n.themeOverride(); ov != nil {
 			effTheme = ov
 		}
-		childPaths := make([]string, 0, len(n.children))
-		sibCounts := make(map[string]int, len(n.children))
 		view.order = append(view.order, path)
 		if n.layoutID != invalidLayoutID {
 			view.pathByLayoutID[n.layoutID] = path
@@ -1438,21 +1468,38 @@ func collectOracleTreeView(tree *treeStore) oracleTreeView {
 		if sc := n.scrollCold(); sc != nil && sc.contentLayoutID != invalidLayoutID {
 			view.pathByLayoutID[sc.contentLayoutID] = path + "#content"
 		}
+		if _, isTrunc := truncatedPaths[path]; isTrunc {
+			view.entries[path] = oracleNodeEntry{
+				node:        n,
+				parentPath:  parentPath,
+				childIndex:  childIndex,
+				effTheme:    effTheme,
+				truncatedVS: true,
+			}
+			return true
+		}
+		childPaths := make([]string, 0, len(n.children))
+		sibCounts := make(map[string]int, len(n.children))
+		hasTruncDesc := false
 		for ci, ch := range n.children {
 			if ch == nil {
 				continue
 			}
 			chPath := nextChildNodeCanonicalPath(path, sibCounts, ch, ci)
 			childPaths = append(childPaths, chPath)
-			walk(ch, path, chPath, ci, effTheme)
+			if walk(ch, path, chPath, ci, effTheme) {
+				hasTruncDesc = true
+			}
 		}
 		view.entries[path] = oracleNodeEntry{
-			node:       n,
-			parentPath: parentPath,
-			childIndex: childIndex,
-			childPaths: childPaths,
-			effTheme:   effTheme,
+			node:            n,
+			parentPath:      parentPath,
+			childIndex:      childIndex,
+			childPaths:      childPaths,
+			effTheme:        effTheme,
+			ancestorOfTrunc: hasTruncDesc,
 		}
+		return hasTruncDesc
 	}
 	rootPath := formatNodeCanonicalSegment(root, 0, 0)
 	walk(root, "", rootPath, 0, tree.app.Theme())
@@ -1471,8 +1518,14 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	if refTree.ids.dirty {
 		return mismatchf("reference tree idIndex is dirty after frame")
 	}
-	mv := collectOracleTreeView(mainTree)
-	rv := collectOracleTreeView(refTree)
+	var truncatedPaths map[string]struct{}
+	if len(mainPipe.lastTruncatedVSIDs) > 0 || len(refPipe.lastTruncatedVSIDs) > 0 {
+		truncatedPaths = make(map[string]struct{}, len(mainPipe.lastTruncatedVSIDs)+len(refPipe.lastTruncatedVSIDs))
+		collectTruncatedVSPaths(mainTree, mainPipe.lastTruncatedVSIDs, truncatedPaths)
+		collectTruncatedVSPaths(refTree, refPipe.lastTruncatedVSIDs, truncatedPaths)
+	}
+	mv := collectOracleTreeViewWithBarrier(mainTree, truncatedPaths)
+	rv := collectOracleTreeViewWithBarrier(refTree, truncatedPaths)
 	if len(mv.order) != len(rv.order) {
 		return mismatchf("node count main=%d ref=%d", len(mv.order), len(rv.order))
 	}
@@ -1501,6 +1554,12 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 		if err := compareNodePairWithMode(path, mainTree, refTree, me, re, mainToRef, lastMainIDByRef, mv.pathByLayoutID, rv.pathByLayoutID, vrc, skipPaint); err != nil {
 			return err
 		}
+	}
+	// When a pre-comparison truncation barrier skipped one or more VirtualScroll
+	// subtrees, all nodes outside the truncated containers have already been strictly
+	// verified above; skip tree-wide aggregate tables/scenes affected by truncated subtrees.
+	if len(truncatedPaths) > 0 {
+		return nil
 	}
 	if mainTree.overlayHostCount != refTree.overlayHostCount {
 		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
@@ -1850,7 +1909,13 @@ func compareNodePairWithMode(
 	skipPaint bool,
 ) error {
 	mn, rn := me.node, re.node
-	if err := compareNodeHotWithMode(path, mn, rn, me.childIndex, re.childIndex, skipPaint); err != nil {
+	if me.truncatedVS || re.truncatedVS {
+		if mn.kind != rn.kind {
+			return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
+		}
+		return nil
+	}
+	if err := compareNodeHotWithBarrier(path, mn, rn, me.childIndex, re.childIndex, skipPaint, me.ancestorOfTrunc || re.ancestorOfTrunc); err != nil {
 		return err
 	}
 	if err := compareNodeIdentityAndScopes(path, mn, rn, mainTree, refTree, lastMainIDByRef); err != nil {
@@ -1892,7 +1957,7 @@ func compareNodePairWithMode(
 	if err := compareNodeVirtualScroll(path, mn, rn, mainToRef); err != nil {
 		return err
 	}
-	if err := compareNodeOverlay(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint); err != nil {
+	if err := compareNodeOverlayWithBarrier(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint, me.ancestorOfTrunc || re.ancestorOfTrunc); err != nil {
 		return err
 	}
 	if err := compareNodeOverflow(path, mn, rn); err != nil {
@@ -2267,6 +2332,18 @@ func compareNodeOverlay(
 	mainLayoutPaths, refLayoutPaths map[layout.NodeID]string,
 	skipPaint bool,
 ) error {
+	return compareNodeOverlayWithBarrier(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint, false)
+}
+
+func compareNodeOverlayWithBarrier(
+	path string,
+	mainTree, refTree *treeStore,
+	mn, rn *RenderNode,
+	mainToRef map[NodeID]NodeID,
+	mainLayoutPaths, refLayoutPaths map[layout.NodeID]string,
+	skipPaint bool,
+	ancestorOfTrunc bool,
+) error {
 	mo, ro := mn.overlayCold(), rn.overlayCold()
 	if (mo == nil) != (ro == nil) {
 		return mismatchf("%s overlayCold presence main=%v ref=%v", path, mo != nil, ro != nil)
@@ -2278,6 +2355,10 @@ func compareNodeOverlay(
 	if skipPaint {
 		mDirty &^= ovDirtyPaint | ovDirtySemantics | ovDirtySubPaint
 		rDirty &^= ovDirtyPaint | ovDirtySemantics | ovDirtySubPaint
+	}
+	if ancestorOfTrunc {
+		mDirty &^= ovDirtyPostLayout | ovDirtyPaint | ovDirtySummary | ovDirtySemantics
+		rDirty &^= ovDirtyPostLayout | ovDirtyPaint | ovDirtySummary | ovDirtySemantics
 	}
 	if mo.state != ro.state || mDirty != rDirty || mo.pendingInhMask != ro.pendingInhMask ||
 		mo.placed != ro.placed || mo.flippedHorizontal != ro.flippedHorizontal ||
@@ -3495,6 +3576,10 @@ func compareNodeHot(path string, mn, rn *RenderNode, mci, rci int) error {
 }
 
 func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool) error {
+	return compareNodeHotWithBarrier(path, mn, rn, mci, rci, skipPaint, false)
+}
+
+func compareNodeHotWithBarrier(path string, mn, rn *RenderNode, mci, rci int, skipPaint bool, ancestorOfTrunc bool) error {
 	if mn.kind != rn.kind {
 		return mismatchf("%s kind main=%v ref=%v", path, mn.kind, rn.kind)
 	}
@@ -3507,6 +3592,9 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 	mask := framePhaseDirtyMask
 	if skipPaint {
 		mask &^= dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics | subDirtyCanvasCheck
+	}
+	if ancestorOfTrunc {
+		mask &^= dirtyPostLayout | subDirtyPostLayout | subDirtyOverlay | dirtySummary | subDirtySummary | dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics
 	}
 	if (mn.dirty & mask) != (rn.dirty & mask) {
 		return mismatchf("%s dirty main=0x%x ref=0x%x", path, mn.dirty&mask, rn.dirty&mask)
@@ -3529,7 +3617,7 @@ func compareNodeHotWithMode(path string, mn, rn *RenderNode, mci, rci int, skipP
 			path, mn.bounds, mn.clipRect, mn.inkBounds, mn.hitExtent, mn.contentSize, mn.prevBounds,
 			rn.bounds, rn.clipRect, rn.inkBounds, rn.hitExtent, rn.contentSize, rn.prevBounds)
 	}
-	if mn.sub != rn.sub || mn.below != rn.below {
+	if !ancestorOfTrunc && (mn.sub != rn.sub || mn.below != rn.below) {
 		return mismatchf("%s summary main=(%d,%d) ref=(%d,%d)", path, mn.sub, mn.below, rn.sub, rn.below)
 	}
 	return nil

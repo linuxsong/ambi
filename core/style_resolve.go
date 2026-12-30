@@ -230,13 +230,14 @@ func (p *framePipeline) cacheVirtualScrollInheritedStyle(
 	forceAll bool,
 ) {
 	vc := n.ensureVirtualCold()
-	ctxChanged := !vc.hasInheritedCtx || vc.inheritedCtx != childCtx
+	diffMask := diffInheritedStyleCtx(vc.inheritedCtx, childCtx, vc.hasInheritedCtx)
+	ctxChanged := !vc.hasInheritedCtx || diffMask != 0
 	vc.inheritedCtx = childCtx
 	vc.hasInheritedCtx = true
 	if forceAll {
 		vc.pendingInhMask |= inhAll
-	} else if childInh != 0 {
-		vc.pendingInhMask |= childInh
+	} else {
+		vc.pendingInhMask |= childInh | diffMask
 	}
 	if ctxChanged || childInh != 0 || hadSubDirty || forceAll {
 		p.tree.markDirty(n, dirtyPostLayout)

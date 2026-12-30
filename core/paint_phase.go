@@ -101,6 +101,7 @@ type framePipeline struct {
 	overlayUnmountedInPaint bool
 	pendingBindingsSync     bool
 	frameRecoveryRounds     uint8
+	lastTruncatedVSIDs      map[NodeID]struct{}
 	publishScratch          framePublishScratch
 	styleTx                 styleFrameTx
 	overlayTx               overlayPublishTx

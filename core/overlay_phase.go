@@ -753,6 +753,14 @@ func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *Re
 }
 
 func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderNode {
+	p.lastTruncatedVSIDs = nil
+	defer func() {
+		if st != nil && len(st.truncatedVSIDs) > 0 {
+			p.lastTruncatedVSIDs = st.truncatedVSIDs
+		} else {
+			p.lastTruncatedVSIDs = nil
+		}
+	}()
 	p.tree.presentedScale = normalizeScale(st.scale)
 	st.capturePrevOverlaysOnce(p.tree.overlays)
 	p.freezeScrollBatchForFrame(st)

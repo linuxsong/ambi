@@ -984,26 +984,77 @@ func evaluatePinnedTarget(
 	res.hasPinnedTarget = true
 	res.pinnedTargetIdx = pinnedTargetIdx
 	res.nextPinnedTarget = pinnedTargetIdx
-	if !res.hasWindow || len(res.indices) < maxVirtualWindowRows {
+	enforceVirtualWindowRowBudget(res, -1)
+}
+
+func virtualWindowBaseRowCount(res *virtualWindowResult) int {
+	if !res.hasWindow {
+		return 0
+	}
+	if res.indices != nil {
+		return len(res.indices)
+	}
+	return res.winEnd - res.winStart + 1
+}
+
+func evictOneVirtualWindowRow(res *virtualWindowResult) {
+	if res.indices != nil {
+		switch {
+		case res.winEnd > res.rawEnd:
+			res.indices = res.indices[:len(res.indices)-1]
+			res.winEnd = res.indices[len(res.indices)-1]
+		case res.winStart < res.rawStart:
+			copy(res.indices, res.indices[1:])
+			res.indices = res.indices[:len(res.indices)-1]
+			res.winStart = res.indices[0]
+		default:
+			res.indices = res.indices[:len(res.indices)-1]
+			res.truncated = true
+			if len(res.indices) == 0 {
+				res.hasWindow = false
+				res.winStart, res.winEnd, res.rawStart, res.rawEnd = 0, 0, 0, 0
+				res.sparse = false
+				return
+			}
+			res.rawEnd = res.indices[len(res.indices)-1]
+			res.winEnd = res.rawEnd
+		}
+		res.sparse = (res.winEnd - res.winStart + 1) != len(res.indices)
 		return
 	}
-	// Yield one overscan slot (or one edge raw slot if no overscan exists) so
-	// mounted positive rows + discrete pinned target stays <= maxVirtualWindowRows
-	// without expanding [winStart, winEnd].
-	if res.winEnd > res.rawEnd {
-		res.indices = res.indices[:len(res.indices)-1]
-		res.winEnd = res.indices[len(res.indices)-1]
-	} else if res.winStart < res.rawStart {
-		copy(res.indices, res.indices[1:])
-		res.indices = res.indices[:len(res.indices)-1]
-		res.winStart = res.indices[0]
-	} else {
-		res.indices = res.indices[:len(res.indices)-1]
-		res.rawEnd = res.indices[len(res.indices)-1]
+	switch {
+	case res.winEnd > res.rawEnd:
+		res.winEnd--
+	case res.winStart < res.rawStart:
+		res.winStart++
+	default:
+		res.rawEnd--
 		res.winEnd = res.rawEnd
 		res.truncated = true
 	}
-	res.sparse = (res.winEnd - res.winStart + 1) != len(res.indices)
+	if res.winStart > res.winEnd {
+		res.hasWindow = false
+		res.winStart, res.winEnd, res.rawStart, res.rawEnd = 0, 0, 0, 0
+	}
+}
+
+// enforceVirtualWindowRowBudget deterministically evicts trailing overscan,
+// leading overscan, then trailing raw rows (synchronizing winStart/winEnd/rawStart/rawEnd)
+// so base window + discrete pinnedTargetIdx + discrete pinFocusIdx stays <= maxVirtualWindowRows.
+func enforceVirtualWindowRowBudget(res *virtualWindowResult, pinFocusIdx int) {
+	if res == nil || !res.hasWindow {
+		return
+	}
+	extra := 0
+	if res.hasPinnedTarget && !windowBaseContains(res, res.pinnedTargetIdx) {
+		extra++
+	}
+	if pinFocusIdx >= 0 && !windowBaseContains(res, pinFocusIdx) && (!res.hasPinnedTarget || pinFocusIdx != res.pinnedTargetIdx) {
+		extra++
+	}
+	for res.hasWindow && virtualWindowBaseRowCount(res)+extra > maxVirtualWindowRows {
+		evictOneVirtualWindowRow(res)
+	}
 }
 
 // computeVirtualWindow computes the pure Scheme-I visible window and optional

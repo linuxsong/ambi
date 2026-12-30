@@ -312,36 +312,51 @@ func findLiveRefNodeInActiveOverlays(n *RenderNode, r *Ref) *RenderNode {
 	return nil
 }
 
+func isLiveScrollControllerTarget(t *treeStore, id NodeID, c *ScrollController) bool {
+	if !id.Valid() {
+		return false
+	}
+	n := t.arena.resolve(id)
+	return n != nil && n.flags&flagDead == 0 && nodeScrollController(n) == c
+}
+
+func isLiveRefTarget(t *treeStore, id NodeID, r *Ref) bool {
+	if !id.Valid() {
+		return false
+	}
+	n := t.arena.resolve(id)
+	return n != nil && n.flags&flagDead == 0 && nodeRef(n) == r
+}
+
 func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *presentRestartState, s *overlayScratch) NodeID {
 	if c == nil || p.tree == nil {
 		return 0
 	}
 	if s != nil {
-		if id, ok := s.ovPendingScrollControllers[c]; ok {
+		if id, ok := s.ovPendingScrollControllers[c]; ok && isLiveScrollControllerTarget(p.tree, id, c) {
 			return id
 		}
-		if id, ok := s.frameScrollControllers[c]; ok {
+		if id, ok := s.frameScrollControllers[c]; ok && isLiveScrollControllerTarget(p.tree, id, c) {
 			return id
 		}
 	}
-	if s == nil && st != nil && st.needLiveScrollCtrlCommit {
+	if s == nil && ((st != nil && st.needLiveScrollCtrlCommit) || p.pendingBindingsSync) {
 		if found := findLiveScrollControllerNode(p.tree.rootNode(), c); found != nil {
 			return found.id
 		}
 		return 0
 	}
 	if st != nil && st.phase1ScrollPending {
-		if id, ok := st.phase1ScrollControllers[c]; ok {
+		if id, ok := st.phase1ScrollControllers[c]; ok && isLiveScrollControllerTarget(p.tree, id, c) {
 			return id
 		}
 	}
-	if id, ok := p.tree.scrollControllers[c]; ok {
-		if n := p.tree.arena.resolve(id); n != nil && nodeScrollController(n) == c {
-			if st != nil && st.phase1ScrollPending && enclosingOverlayID(n) == 0 {
-				return 0
-			}
-			return id
+	if id, ok := p.tree.scrollControllers[c]; ok && isLiveScrollControllerTarget(p.tree, id, c) {
+		n := p.tree.arena.resolve(id)
+		if st != nil && st.phase1ScrollPending && enclosingOverlayID(n) == 0 {
+			return 0
 		}
+		return id
 	}
 	return 0
 }
@@ -351,10 +366,10 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 		return 0
 	}
 	if s != nil {
-		if id, ok := s.ovPendingRefs[r]; ok {
+		if id, ok := s.ovPendingRefs[r]; ok && isLiveRefTarget(p.tree, id, r) {
 			return id
 		}
-		if id, ok := s.frameRefs[r]; ok {
+		if id, ok := s.frameRefs[r]; ok && isLiveRefTarget(p.tree, id, r) {
 			return id
 		}
 	}
@@ -365,17 +380,16 @@ func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *ov
 		return 0
 	}
 	if st != nil && st.phase1RefsPending {
-		if id, ok := st.phase1Refs[r]; ok {
+		if id, ok := st.phase1Refs[r]; ok && isLiveRefTarget(p.tree, id, r) {
 			return id
 		}
 	}
-	if id, ok := p.tree.refs[r]; ok {
-		if n := p.tree.arena.resolve(id); n != nil && nodeRef(n) == r {
-			if st != nil && st.phase1RefsPending && enclosingOverlayID(n) == 0 {
-				return 0
-			}
-			return id
+	if id, ok := p.tree.refs[r]; ok && isLiveRefTarget(p.tree, id, r) {
+		n := p.tree.arena.resolve(id)
+		if st != nil && st.phase1RefsPending && enclosingOverlayID(n) == 0 {
+			return 0
 		}
+		return id
 	}
 	return 0
 }

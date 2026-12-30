@@ -89,8 +89,7 @@ func (p *framePipeline) runVirtualScrollStep1(
 	}
 
 	progressed = p.commitVirtualScrollStep1(st, s, pass.domainOverlayID, plan, localSt, nextRows, pendingOnError, contentChanged)
-	// Release localSt completely before entering Step 2.
-	localSt = nil
+	// localSt goes out of scope immediately upon return, releasing it before Step 2.
 	return step2, progressed, true
 }
 
@@ -495,7 +494,7 @@ func (p *framePipeline) runVirtualScrollStep2(
 			continue
 		}
 		item := &items[i]
-		rowChanged, rowPlaced, escapedErr, uncatchable := p.styleLayoutPlaceRowWithRecoveryStep2(st, s, ctx, item, rowNode, rowEntry)
+		rowChanged, rowPlaced, uncatchable, escapedErr := p.styleLayoutPlaceRowWithRecoveryStep2(st, s, ctx, item, rowNode, rowEntry)
 		if uncatchable != nil {
 			p.teardownCommittedContainer(st, s, pass, vsNode, vc, ctx.sc, uncatchable)
 			return false
@@ -538,7 +537,7 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 	item *virtualRowPlanItem,
 	rowNode *RenderNode,
 	dstEntry *virtualRowEntry,
-) (changed bool, placed bool, escapedErr error, uncatchable any) {
+) (changed bool, placed bool, uncatchable any, escapedErr error) {
 	forceAfterRecovery := false
 	for {
 		var caught any
@@ -555,7 +554,7 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 			return changed || iterChanged, placed || iterPlaced, nil, nil
 		}
 		if isUncatchablePanic(caught) {
-			return false, false, nil, caught
+			return false, false, caught, nil
 		}
 		failNode := rowNode
 		if pep, ok := caught.(phaseErrorPanic); ok {
@@ -565,7 +564,7 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 		}
 		recovered, esc := p.recoverInRowBoundaryStep2(st, s, ctx.vsNode, rowNode, failNode, recoveredToError(caught))
 		if !recovered {
-			return false, false, esc, nil
+			return false, false, nil, esc
 		}
 		markHandleOwnershipChanged(st)
 		changed = true

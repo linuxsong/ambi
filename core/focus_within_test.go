@@ -100,10 +100,11 @@ func TestFocusWithinPseudoClassPrecedenceCursorPartStyleAndOverlayIsolation(t *t
 	})
 
 	t.Run("click_and_tab_activate_without_focusVisible_gate_and_stop_at_overlay", func(t *testing.T) {
-		outerRef, childRef, ovChildRef := NewRef(), NewRef(), NewRef()
+		outerRef, childRef, inhRef, ovChildRef := NewRef(), NewRef(), NewRef(), NewRef()
 		showOv := NewState(false)
 		disableOuter := NewState(false)
 		ovColor := RGB(0x0055aa)
+		inhColor := RGB(0x00aa55)
 
 		hc := newTestHeadless(t, corebridge.HeadlessConfig{
 			Width:                320,
@@ -112,6 +113,9 @@ func TestFocusWithinPseudoClassPrecedenceCursorPartStyleAndOverlayIsolation(t *t
 			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				children := []Element{
+					Div().ID("inhChild").Ref(inhRef).InheritInteractionState(true).
+						Style(NewStyle().Width(40).Height(20).
+							FocusWithin(NewStyle().Background(inhColor).Build()).Build()),
 					Div().ID("child").Ref(childRef).Focusable(true).
 						Style(NewStyle().Width(80).Height(30).Build()),
 				}
@@ -164,6 +168,16 @@ func TestFocusWithinPseudoClassPrecedenceCursorPartStyleAndOverlayIsolation(t *t
 		}
 		if outer.flags&flagHasFocusWithin == 0 || child.flags&flagHasFocusWithin == 0 {
 			t.Fatalf("pointer click did not set flagHasFocusWithin: outer=%#x child=%#x", outer.flags, child.flags)
+		}
+		if rs, ok := outer.effectiveResolvedStyle(); !ok || rs.bg != ovColor.Resolve(hc.app.Theme()) {
+			t.Fatalf("outer FocusWithin resolved bg = %+v (ok=%v), want %+v", rs.bg, ok, ovColor)
+		}
+		if cur, ok := resolveCursorFromNode(tree, outer, false); !ok || cur != CursorPointer {
+			t.Fatalf("outer FocusWithin cursor = (%v, %v), want (CursorPointer, true)", cur, ok)
+		}
+		inhChild := tree.arena.resolve(inhRef.NodeID())
+		if rs, ok := inhChild.effectiveResolvedStyle(); !ok || rs.bg != inhColor.Resolve(hc.app.Theme()) {
+			t.Fatalf("inhChild InheritInteractionState FocusWithin bg = %+v (ok=%v), want %+v", rs.bg, ok, inhColor)
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after click focus-within failed: %v", err)
@@ -523,6 +537,230 @@ func TestFocusWithinGlobalKeyReparentErrorBoundaryOverflowAndDeepChain(t *testin
 		}
 		if err := hcDeep.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental on deep focusWithinChain failed: %v", err)
+		}
+	})
+
+	t.Run("r1_paint_fallback_restart_empty_root_real_overflow_and_grandparent_reparent", func(t *testing.T) {
+		// 1. Common FocusRingWithin grandparent: GlobalKey reparent between FocusRingNone and FocusRingAuto parents.
+		moveToB := NewState(false)
+		gpRef, targetRef := NewRef(), NewRef()
+		gk := NewGlobalKey()
+		hcGP := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				item := Div().GlobalKey(gk).Ref(targetRef).Focusable(true).
+					Style(NewStyle().Width(60).Height(24).FocusRing(FocusRingNone).Build())
+				var aChildren, bChildren []Element
+				if moveToB.Get(cx) {
+					bChildren = []Element{item}
+				} else {
+					aChildren = []Element{item}
+				}
+				return Div().ID("gp").Ref(gpRef).
+					Style(NewStyle().Width(220).Height(80).FocusRing(FocusRingWithin).Build()).
+					Children(
+						Row(
+							Div().ID("pA").Style(NewStyle().Width(100).Height(50).FocusRing(FocusRingNone).Build()).Children(aChildren...),
+							Div().ID("pB").Style(NewStyle().Width(100).Height(50).FocusRing(FocusRingWithin).Build()).Children(bChildren...),
+						),
+					)
+			}),
+		})
+		defer hcGP.Close()
+		hcGP.Frame()
+		hcGP.Focus(uint64(targetRef.NodeID()))
+		hcGP.Settle()
+		gpNode := hcGP.win.pipeline.tree.arena.resolve(gpRef.NodeID())
+		thGP := hcGP.app.Theme()
+		if !hasOuterFocusRingQuad(hcGP.win.pipeline.render.presentedScene(), gpNode.bounds, thGP.Focus, thGP) {
+			t.Fatal("expected ring on grandparent when focused target sits under FocusRingNone parent")
+		}
+		moveToB.Set(true)
+		hcGP.Settle()
+		if hasOuterFocusRingQuad(hcGP.win.pipeline.render.presentedScene(), gpNode.bounds, thGP.Focus, thGP) {
+			t.Fatal("grandparent ring must clear when target reparents under FocusRingWithin sibling parent")
+		}
+		if err := hcGP.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental grandparent reparent failed: %v", err)
+		}
+
+		// 2. Phase 4a paint fallback (main tree + non-modal Overlay) restarts cleanly and clears ancestor FocusWithin/ring.
+		paintBoom := NewState(false)
+		withinBg := RGB(0x2266aa)
+		for _, inOverlay := range []bool{false, true} {
+			paintBoom.Set(false)
+			outerRef, itemRef := NewRef(), NewRef()
+			hcPaint := newTestHeadless(t, corebridge.HeadlessConfig{
+				Width:                240,
+				Height:               140,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+				Root: Func(func(cx *Cx) Element {
+					content := Div().ID("pOuter").Ref(outerRef).
+						Style(NewStyle().Width(180).Height(80).Background(ColorSurface).
+							FocusRing(FocusRingWithin).
+							FocusWithin(NewStyle().Background(withinBg).Build()).Build()).
+						Children(ErrorBoundary(
+							func(*Cx) Element {
+								return Div().ID("pItem").Ref(itemRef).Focusable(true).
+									Style(NewStyle().Width(60).Height(30).FocusRing(FocusRingNone).Build()).
+									Children(Canvas(func(*Painter) {
+										if paintBoom.Peek() {
+											panic(errors.New("r1-paint-boom"))
+										}
+									}).Style(NewStyle().Width(20).Height(20).Build()))
+							},
+							func(error, func()) Element {
+								return Div().ID("pFb").Style(NewStyle().Width(60).Height(30).Build())
+							},
+						))
+					if !inOverlay {
+						return content
+					}
+					pos := Point{X: 10, Y: 10}
+					return Overlay(OverlaySpec{
+						Position: &pos,
+						Content:  func(*Cx) Element { return content },
+					})
+				}),
+			})
+			hcPaint.Frame()
+			hcPaint.Focus(uint64(itemRef.NodeID()))
+			hcPaint.Settle()
+			outer := hcPaint.win.pipeline.tree.arena.resolve(outerRef.NodeID())
+			if outer.flags&flagHasFocusWithin == 0 {
+				t.Fatalf("inOverlay=%v expected flagHasFocusWithin before paint panic", inOverlay)
+			}
+			paintBoom.Set(true)
+			hcPaint.win.pipeline.tree.markDirty(outer, dirtyPaint)
+			hcPaint.Settle()
+			if len(hcPaint.win.pipeline.tree.focusWithinChain) != 0 || outer.flags&flagHasFocusWithin != 0 {
+				t.Fatalf("inOverlay=%v paint fallback left stale focusWithinChain=%v flags=%#x",
+					inOverlay, hcPaint.win.pipeline.tree.focusWithinChain, outer.flags)
+			}
+			if hasOuterFocusRingQuad(hcPaint.win.pipeline.render.presentedScene(), outer.bounds, hcPaint.app.Theme().Focus, hcPaint.app.Theme()) {
+				t.Fatalf("inOverlay=%v paint fallback left stale outer ring quad", inOverlay)
+			}
+			if rs, ok := outer.effectiveResolvedStyle(); !ok || rs.bg == withinBg.Resolve(hcPaint.app.Theme()) {
+				t.Fatalf("inOverlay=%v paint fallback left stale FocusWithin bg: %+v", inOverlay, rs.bg)
+			}
+			if err := hcPaint.VerifyIncremental(); err != nil {
+				t.Fatalf("inOverlay=%v VerifyIncremental after paint fallback failed: %v", inOverlay, err)
+			}
+			hcPaint.Close()
+		}
+
+		// 3. Empty root clears focusWithinChain and passes VerifyIncremental.
+		emptyRoot := NewState(false)
+		erRef := NewRef()
+		hcEmpty := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				if emptyRoot.Get(cx) {
+					return nil
+				}
+				return Div().ID("er").Ref(erRef).Focusable(true).
+					Style(NewStyle().Width(60).Height(30).Build())
+			}),
+		})
+		defer hcEmpty.Close()
+		hcEmpty.Frame()
+		hcEmpty.Focus(uint64(erRef.NodeID()))
+		hcEmpty.Settle()
+		if len(hcEmpty.win.pipeline.tree.focusWithinChain) == 0 {
+			t.Fatal("expected non-empty focusWithinChain before empty root")
+		}
+		emptyRoot.Set(true)
+		hcEmpty.Settle()
+		if len(hcEmpty.win.pipeline.tree.focusWithinChain) != 0 {
+			t.Fatalf("empty root left stale focusWithinChain: %v", hcEmpty.win.pipeline.tree.focusWithinChain)
+		}
+		if err := hcEmpty.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental on empty root failed: %v", err)
+		}
+		// True nil-root frame exercises runPresentStagesStaged's root == nil syncFocusWithinChainIfNeeded branch.
+		hcNilRoot := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 nil,
+		})
+		defer hcNilRoot.Close()
+		hcNilRoot.win.pipeline.tree.focusWithinChain = []NodeID{999}
+		hcNilRoot.win.pipeline.runSyncFrame(nil, 160, 80, 1)
+		if len(hcNilRoot.win.pipeline.tree.focusWithinChain) != 0 {
+			t.Fatalf("nil-root frame left stale focusWithinChain: %v", hcNilRoot.win.pipeline.tree.focusWithinChain)
+		}
+		if err := hcNilRoot.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental on nil root failed: %v", err)
+		}
+
+		// 4. Real OverflowRow layout collapse clears ring on FocusRingWithin ancestor and passes VerifyIncremental.
+		ovRowW := NewState(float32(260))
+		ovSt := NewOverflowState()
+		ovOuterRef, ovChildRef := NewRef(), NewRef()
+		hcRealOv := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                300,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				return OverflowRow(OverflowRowSpec{
+					State: ovSt,
+					Items: []OverflowItemSpec{
+						{
+							Priority: 10,
+							Child:    Div().ID("keep").Style(NewStyle().Width(100).Height(30).Build()),
+						},
+						{
+							Priority: 1,
+							Child: Div().ID("ovOuterR").Ref(ovOuterRef).
+								Style(NewStyle().Width(100).Height(30).FocusRing(FocusRingWithin).Build()).
+								Children(Div().ID("ovChildR").Ref(ovChildRef).Focusable(true).
+									Style(NewStyle().Width(60).Height(24).FocusRing(FocusRingNone).Build())),
+						},
+					},
+				}).Style(NewStyle().Width(ovRowW.Get(cx)).Height(40).Build())
+			}),
+		})
+		defer hcRealOv.Close()
+		hcRealOv.Frame()
+		hcRealOv.Focus(uint64(ovChildRef.NodeID()))
+		hcRealOv.Settle()
+		ovOuterR := hcRealOv.win.pipeline.tree.arena.resolve(ovOuterRef.NodeID())
+		if !hasOuterFocusRingQuad(hcRealOv.win.pipeline.render.presentedScene(), ovOuterR.bounds, hcRealOv.app.Theme().Focus, hcRealOv.app.Theme()) {
+			t.Fatal("expected ring on ovOuterR before OverflowRow shrink")
+		}
+		ovRowW.Set(120)
+		hcRealOv.Settle()
+		if hasOuterFocusRingQuad(hcRealOv.win.pipeline.render.presentedScene(), ovOuterR.bounds, hcRealOv.app.Theme().Focus, hcRealOv.app.Theme()) {
+			t.Fatal("collapsed OverflowRow item retained stale focus ring")
+		}
+		if err := hcRealOv.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after real OverflowRow collapse failed: %v", err)
+		}
+
+		// 5. applyDynamicDiffDirty early-return branches (prevRS==nil and opacityCrossZero) mark FocusRingWithin ancestor dirty.
+		dynParent := &RenderNode{id: 1, kind: kindDiv, declaredStyle: NewStyle().FocusRing(FocusRingWithin).Build()}
+		dynChild := &RenderNode{id: 2, kind: kindDiv, parentPtr: dynParent, flags: flagHasFocus}
+		dynTree := newTreeStore(NewApp())
+		dynPipe := newFramePipeline(dynTree, nil)
+		dynPipe.applyDynamicDiffDirty(dynChild, nil, &resolvedStyle{}, false, flagHasFocus, 1, LayoutDirectionLeftToRight, LightTheme(), LayoutDirectionLeftToRight, 0, false, false)
+		if dynParent.dirty&(dirtySummary|dirtyPaint) == 0 {
+			t.Fatal("prevRS==nil early return did not dirty FocusRingWithin ancestor")
+		}
+		dynParent.dirty = 0
+		dynChild.opacity = 0
+		dynPipe.applyDynamicDiffDirty(dynChild, &resolvedStyle{}, &resolvedStyle{}, true, flagHasFocus, 1, LayoutDirectionLeftToRight, LightTheme(), LayoutDirectionLeftToRight, 0, false, false)
+		if dynParent.dirty&(dirtySummary|dirtyPaint) == 0 {
+			t.Fatal("opacityCrossZero early return did not dirty FocusRingWithin ancestor")
 		}
 	})
 }

@@ -713,6 +713,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		st.emptyRootStaged = false
 		root := p.tree.rootNode()
 		if root == nil {
+			p.syncFocusWithinChainIfNeeded()
 			st.emptyRootStaged = true
 			in, _, _ := p.currentStage1TextSelectionInput()
 			st.willFocusEditable = false

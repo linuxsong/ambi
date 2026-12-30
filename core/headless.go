@@ -200,7 +200,9 @@ func (w *Window) setActive(active bool) {
 			defer func() {
 				if hasActiveBatch {
 					w.app.endBatch(activeBatchCompleted, activeBatchTok)
-					w.app.flushOverflowStateWakes()
+					if activeBatchCompleted {
+						w.app.flushOverflowStateWakes()
+					}
 				}
 			}()
 		}

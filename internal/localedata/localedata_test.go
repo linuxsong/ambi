@@ -84,16 +84,27 @@ func TestNormalizeTagNumberSymbolsAndPreferences(t *testing.T) {
 			{"en-IN", localedata.NumberFormat{Decimal: ".", Grouping: ",", PrimaryGroup: 3, SecondaryGroup: 2, MinimumGroupingDigits: 1}},
 			{"fr-FR", localedata.NumberFormat{Decimal: ",", Grouping: "\u202f", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
 			// Boundary coverage for normalizeASCIITagInto stack buffer [64]byte:
-			// exact cap (64), cap+1 (65 -> NormalizeTag fallback), underscore/suffix, non-ASCII, and missing parent.
+			// exact cap (64), cap+1 (65 -> slow path), underscore/suffix, non-ASCII,
+			// trailing Unicode whitespace before '.', and missing parent.
 			{"de-DE-x-" + strings.Repeat("a", 56), localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
 			{"de-DE-x-" + strings.Repeat("a", 57), localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
 			{"de_DE.UTF-8@numbers=latn", localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
 			{"DE-é", localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"de-CH\u3000.UTF-8", localedata.NumberFormat{Decimal: ".", Grouping: "'", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"DE-CH" + strings.Repeat(" ", 59) + ".UTF-8", localedata.NumberFormat{Decimal: ".", Grouping: "'", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"DE-CH" + strings.Repeat(" ", 60) + ".UTF-8", localedata.NumberFormat{Decimal: ".", Grouping: "'", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"qaa-ZZ-X-" + strings.Repeat("A", 55), en},
 			{"qaa-ZZ-X-" + strings.Repeat("A", 56), en},
 		}
 		for _, tc := range cases {
-			if got := localedata.NumberSymbols(tc.tag); got != tc.want {
+			got := localedata.NumberSymbols(tc.tag)
+			if got != tc.want {
 				t.Errorf("NumberSymbols(%q) = %+v, want %+v", tc.tag, got, tc.want)
+			}
+			// Algebraic equivalence with NormalizeTag on every case (fast, 64/65B, non-ASCII).
+			wantNorm := localedata.NumberSymbols(localedata.NormalizeTag(tc.tag))
+			if got != wantNorm {
+				t.Errorf("NumberSymbols(%q) = %+v diverged from NumberSymbols(NormalizeTag) = %+v", tc.tag, got, wantNorm)
 			}
 		}
 	})

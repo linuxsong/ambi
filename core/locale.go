@@ -141,7 +141,8 @@ func defaultHeadlessLocale() Locale {
 
 // WithRegionalFormat returns a copy with RegionalFormat set to tag and clears
 // derived regional overrides (FirstWeekday, HourCycle, DecimalSeparator,
-// GroupingSeparator, and cached OS number metadata) so they resolve for tag.
+// GroupingSeparator, NumberGrouping, and cached OS number metadata) so they
+// resolve for tag.
 func (l Locale) WithRegionalFormat(tag string) Locale {
 	l = l.clone()
 	l.RegionalFormat = tag

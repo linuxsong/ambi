@@ -419,7 +419,7 @@ func (w *Window) syncWindowActiveEnvLocked(active bool) bool {
 	}
 	w.env.active.value = active
 	w.env.active.src.notifyChanged()
-	if w.app != nil {
+	if w.app != nil && w.env.active.src.subs.len() > 0 {
 		w.app.pendingOverflowWake = true
 	}
 	return true

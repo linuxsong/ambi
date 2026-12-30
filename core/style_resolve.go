@@ -860,6 +860,9 @@ func (p *framePipeline) applyDynamicDiffDirty(
 		}
 	}
 	if prevRS == nil {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		if (prevOpacity <= 0) != (n.opacity <= 0) {
 			p.tree.ids.dirty = true
 		}
@@ -869,7 +872,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	hiddenChanged := n.flags&flagStyleHidden != prevFlags&flagStyleHidden
 	opacityCrossZero := (prevOpacity <= 0) != (n.opacity <= 0)
 	if hiddenChanged || opacityCrossZero || nextDir != prevDir {
-		if hiddenChanged && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
 			p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
 		}
 		if hiddenChanged || opacityCrossZero {

@@ -47,13 +47,13 @@ func compareStringToBytes(a string, b []byte) int {
 func normalizeASCIITagInto(regionalFormat string, buf *[64]byte) (normBytes []byte, normStr string) {
 	tag := strings.TrimSpace(regionalFormat)
 	if i := strings.IndexAny(tag, "@."); i >= 0 {
-		tag = tag[:i]
+		tag = strings.TrimSpace(tag[:i])
 	}
 	needsTransform := false
 	for i := range len(tag) {
 		c := tag[i]
 		if c >= utf8.RuneSelf {
-			return nil, NormalizeTag(tag)
+			return nil, strings.ToLower(strings.ReplaceAll(tag, "_", "-"))
 		}
 		if c == '_' || (c >= 'A' && c <= 'Z') {
 			needsTransform = true
@@ -63,7 +63,7 @@ func normalizeASCIITagInto(regionalFormat string, buf *[64]byte) (normBytes []by
 		return nil, tag
 	}
 	if len(tag) > len(buf) {
-		return nil, NormalizeTag(tag)
+		return nil, strings.ToLower(strings.ReplaceAll(tag, "_", "-"))
 	}
 	for i := range len(tag) {
 		c := tag[i]

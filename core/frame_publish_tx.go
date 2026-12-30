@@ -692,6 +692,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
+		p.syncFocusWithinChainIfNeeded()
 	}
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()

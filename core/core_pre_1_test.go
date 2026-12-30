@@ -58,6 +58,10 @@ func TestNumberGroupingAndNumberFormatPublicAPI(t *testing.T) {
 	if pat.GroupSize(-1) != 0 || pat.GroupSize(0) != 3 || pat.GroupSize(1) != 2 || pat.GroupSize(2) != 0 {
 		t.Fatalf("GroupSize bounds mismatch: %d %d %d %d", pat.GroupSize(-1), pat.GroupSize(0), pat.GroupSize(1), pat.GroupSize(2))
 	}
+	nonRepeat, okNon := NewNumberGrouping(false, 3)
+	if !okNon || nonRepeat.GroupCount() != 1 || nonRepeat.GroupSize(0) != 3 || nonRepeat.RepeatLast() {
+		t.Fatalf("NewNumberGrouping(false, 3) = (%+v, %v)", nonRepeat, okNon)
+	}
 
 	// numberGroupingFromPlatform covers disabled, valid pattern, invalid patterns, and unset.
 	if got := numberGroupingFromPlatform(platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}); !got.Disabled() {
@@ -248,6 +252,38 @@ func TestWindowActiveReactiveBuildEffectOracleAndClose(t *testing.T) {
 		t.Fatal("closed window Cx.WindowActive() must return false")
 	}
 	hc.Close()
+
+	// Real-window initial active=false -> true wakes reactive subscriber without dropping notification.
+	rwApp := NewApp()
+	defer rwApp.closeApp()
+	var rwVals []bool
+	rwWin := &Window{
+		app: rwApp,
+		env: newWindowEnvValues(rwApp, WindowInsets{}, 1, false),
+	}
+	rwApp.windows = append(rwApp.windows, rwWin)
+	rwObs := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    rwApp,
+		Width:  80,
+		Height: 40,
+		Root: Func(func(cx *Cx) Element {
+			rwVals = append(rwVals, rwWin.env.active.Get(cx))
+			return Div()
+		}),
+	})
+	defer rwObs.Close()
+	wakes := 0
+	rwObs.win.setOnNeedsFrame(func() { wakes++ })
+	rwObs.Frame()
+	if len(rwVals) == 0 || rwVals[len(rwVals)-1] {
+		t.Fatalf("real_window initial active = %v, want false", rwVals)
+	}
+	wakes = 0
+	rwWin.setActive(true)
+	rwObs.Frame()
+	if !rwVals[len(rwVals)-1] || wakes == 0 {
+		t.Fatalf("real_window false->true did not wake/update subscriber: vals=%v wakes=%d", rwVals, wakes)
+	}
 }
 
 func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
@@ -316,7 +352,7 @@ func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
 							focusedDuringBlur = cx.FocusedNode()
 							log = append(log, "a:blur")
 							if closeOnBlur {
-								hc.win.closed = true
+								hc.Close()
 							}
 						}),
 				}
@@ -397,7 +433,6 @@ func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
 		if len(log) != 1 || log[0] != "a:blur" {
 			t.Fatalf("closed window during onBlur still dispatched onFocus: %v", log)
 		}
-		hc.win.closed = false
 	})
 
 	t.Run("text_input_L15_hotkey_protection_utf8_and_sync_async_paste", func(t *testing.T) {
@@ -481,10 +516,6 @@ func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
 		if hotkeyCount != 0 {
 			t.Fatalf("global hotkey stole empty-Text printable key from Div OnTextInput: %d", hotkeyCount)
 		}
-		// Control/newline text is not consumed by OnTextInput.
-		if sendKey(KeyEvent{Key: KeyEnter, Text: "\n"}) {
-			t.Fatal("newline unexpectedly consumed by OnTextInput")
-		}
 		// Invalid UTF-8 KeyEvent.Text reports error and consumes.
 		lastErr = nil
 		if !sendKey(KeyEvent{Key: "a", Text: "\xff"}) {
@@ -496,6 +527,21 @@ func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
 		}
 		if len(typed) != 2 || typed[0] != "x" || typed[1] != " " {
 			t.Fatalf("L1.5 typed = %v, want [x, ' ']", typed)
+		}
+		// Control/newline text is not consumed by OnTextInput (neither via SendText nor L1.5).
+		typed = nil
+		hc.SendText("\n")
+		if len(typed) != 0 {
+			t.Fatalf("SendText newline reached OnTextInput: %v", typed)
+		}
+		if sendKey(KeyEvent{Key: KeyEnter, Text: "\n"}) {
+			t.Fatal("newline unexpectedly consumed by OnTextInput")
+		}
+		if sendKey(KeyEvent{Key: "a", Text: "\x01"}) {
+			t.Fatal("control char on printable key unexpectedly consumed by OnTextInput")
+		}
+		if len(typed) != 0 {
+			t.Fatalf("control char reached OnTextInput: %v", typed)
 		}
 
 		// 3. Plain div without OnTextInput lets global hotkey fire normally.
@@ -551,6 +597,101 @@ func TestDivFocusTextInputAndPasteHooks(t *testing.T) {
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after Div text/paste failed: %v", err)
+		}
+	})
+
+	t.Run("div_async_paste_invalidated_by_overlay_roundtrip_and_onPaste_nil_edge", func(t *testing.T) {
+		var pasted []string
+		showOv := NewState(false)
+		hasPaste := NewState(true)
+		divRef, ovChildRef := NewRef(), NewRef()
+		mod := modKeyForOS(runtime.GOOS)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				inp := Div().ID("inp").Ref(divRef).Focusable(true).
+					Style(NewStyle().Width(120).Height(30).Build())
+				if hasPaste.Get(cx) {
+					inp.OnPaste(func(_ *Cx, ev PasteEvent) bool {
+						pasted = append(pasted, ev.Text)
+						return true
+					})
+				}
+				children := []Element{inp}
+				if showOv.Get(cx) {
+					pos := Point{X: 10, Y: 10}
+					children = append(children, Overlay(OverlaySpec{
+						Position:     &pos,
+						FocusOnOpen:  true,
+						RestoreFocus: true,
+						Content: func(*Cx) Element {
+							return Div().ID("ov").Ref(ovChildRef).Focusable(true).
+								Style(NewStyle().Width(80).Height(30).Build())
+						},
+					}))
+				}
+				return Column(children...)
+			}),
+		})
+		defer hc.Close()
+		if err := hc.app.WriteClipboard(TextPackage("stale-roundtrip")); err != nil {
+			t.Fatal(err)
+		}
+		hc.Frame()
+		hc.Focus(uint64(divRef.NodeID()))
+		hc.Settle()
+
+		// 1. Pending Mod+V canceled by Overlay FocusOnOpen -> RestoreFocus round-trip.
+		consumed, _, _ := hc.win.dispatchKeySync(KeyEvent{Key: "v", Modifiers: mod}, "", false, false)
+		if !consumed || len(hc.win.async.pasteQueue) != 1 {
+			t.Fatalf("expected queued Mod+V before overlay round-trip: consumed=%v q=%d", consumed, len(hc.win.async.pasteQueue))
+		}
+		showOv.Set(true)
+		hc.Settle()
+		if len(hc.win.async.pasteQueue) != 0 || hc.win.async.pending.Load() != 0 {
+			t.Fatalf("FocusOnOpen leaked pasteQueue=%d pending=%d", len(hc.win.async.pasteQueue), hc.win.async.pending.Load())
+		}
+		showOv.Set(false)
+		hc.Settle()
+		if hc.FocusedNode() != uint64(divRef.NodeID()) {
+			t.Fatalf("RestoreFocus did not return to div: got %d want %d", hc.FocusedNode(), divRef.NodeID())
+		}
+		if len(pasted) != 0 {
+			t.Fatalf("stale paste delivered after overlay round-trip: %v", pasted)
+		}
+
+		// 2. Same-focus OnPaste(fn1) -> nil -> fn2 edge aborts queue and advances nextPasteEpoch.
+		consumed, _, _ = hc.win.dispatchKeySync(KeyEvent{Key: "v", Modifiers: mod}, "", false, false)
+		if !consumed || len(hc.win.async.pasteQueue) != 1 {
+			t.Fatalf("expected queued Mod+V before OnPaste(nil): consumed=%v q=%d", consumed, len(hc.win.async.pasteQueue))
+		}
+		staleEpoch := hc.win.focus.nextPasteEpoch
+		hasPaste.Set(false)
+		hc.Settle()
+		if len(hc.win.async.pasteQueue) != 0 || hc.win.focus.nextPasteEpoch <= staleEpoch {
+			t.Fatalf("OnPaste(nil) did not abort queue/bump epoch: q=%d epoch=%d stale=%d",
+				len(hc.win.async.pasteQueue), hc.win.focus.nextPasteEpoch, staleEpoch)
+		}
+		hasPaste.Set(true)
+		hc.Settle()
+		hc.win.processAsyncPasteResult(&asyncPasteEntry{
+			ctx: pasteContext{
+				targetID: divRef.NodeID(),
+				epoch:    staleEpoch,
+				focusSeq: hc.win.focus.pendingSeq,
+			},
+			pkg: DataPackage{Text: "stale-after-nil", hasText: true},
+		})
+		hc.Settle()
+		if len(pasted) != 0 {
+			t.Fatalf("stale paste delivered after OnPaste(fn1)->nil->fn2: %v", pasted)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after Div paste round-trip/nil edge failed: %v", err)
 		}
 	})
 }

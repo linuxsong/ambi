@@ -208,6 +208,7 @@ func (p *framePipeline) recoverBoundaryTx(
 			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
 			p.tree.commitLiveScrollControllers(p.tree.rootNode())
 		}
+		p.syncFocusWithinChainIfNeeded()
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
 		return fbErr
@@ -224,7 +225,6 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.addInhDirtyMask(inhAll)
 	p.tree.ids.dirty = true
 	p.tree.actionsDirty = true
-	p.syncFocusWithinChainIfNeeded()
 	return nil
 }
 

@@ -173,6 +173,9 @@ func (w *Window) dispatchTextEvent(s string) {
 		return
 	}
 	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasTextInputHandler(divFn) {
+		if isAllLineBreakOrControl(s) {
+			return
+		}
 		cb := divFn.cold.interact.onTextInput
 		w.input.withNodeEventCx(t, divFn, func(cx *Cx) {
 			cb(cx, s)

@@ -1578,17 +1578,18 @@ func (p *framePipeline) runFallbackInPaintTx(
 		if vp := visualParent(n); vp != nil {
 			p.syncVisualParentChildren(vp)
 		}
+		p.syncFocusWithinChainIfNeeded()
 	}()
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
+	hadFocusWithin := n.flags&(flagHasFocus|flagHasFocusWithin) != 0
 	if hadOverlay {
 		p.overlayUnmountedInPaint = true
 	}
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
 	}
-	p.syncFocusWithinChainIfNeeded()
 	ov := enclosingOverlay(n)
 	if ov != nil {
 		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
@@ -1602,12 +1603,13 @@ func (p *framePipeline) runFallbackInPaintTx(
 	activeSelRestart := tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active
 	modalOrOvRootRestart := ov != nil && (vp == nil || ov.overlayCold().spec.modal)
 	pinnedRestart := vp != nil && vp.kind == kindPinnedRow
-	if overlayTopologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart {
+	focusWithinRestart := hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0
+	if overlayTopologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart || focusWithinRestart {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		if pinnedRestart {
 			p.tree.markDirty(vp, dirtyLayout|dirtyPaint|dirtySummary|dirtySemantics)
 		}
-		if modalOrOvRootRestart {
+		if modalOrOvRootRestart || (ov != nil && focusWithinRestart) {
 			if ovCold := ov.overlayCold(); ovCold != nil {
 				ovCold.ovDirty |= ovDirtySpec | ovDirtyStyle | ovDirtyLayout | ovDirtySummary | ovDirtyPaint
 			}

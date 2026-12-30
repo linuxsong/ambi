@@ -104,6 +104,7 @@ type focusState struct {
 	nodeID                NodeID
 	focusVisible          bool
 	lastInputKeyboard     bool
+	focusedDivHasPaste    bool
 	pending               pendingFocusIntent
 	pendingSeq            uint64
 	pendingRovingActivate pendingRovingActivateState
@@ -1395,6 +1396,12 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	}
 	// Migrate active edit session unconditionally before any early return so
 	// same-node TextFieldState swaps and OnEditEnd updates still settle.
+	curFocusNode := tree.arena.resolve(curFocus)
+	curDivHasPaste := hasPasteHandler(curFocusNode) && nodeEligibleForKeyInput(tree, curFocusNode)
+	if curFocus != startFocus || (f.focusedDivHasPaste && !curDivHasPaste) {
+		w.bumpActiveEditPasteEpoch()
+	}
+	f.focusedDivHasPaste = curDivHasPaste
 	w.migrateActiveEditSession(tree, curFocus)
 	if curFocus != startFocus {
 		w.enqueueDivFocusCallbacks(tree, startFocus, curFocus)

@@ -45,7 +45,7 @@ func MultiLine(minRows, maxRows int) LineLimits {
 
 func (l LineLimits) isMulti() bool { return l.Kind == LineLimitsMulti }
 
-// PasteEvent carries clipboard text delivered to EditableTextSpec.OnPaste.
+// PasteEvent carries clipboard text delivered to EditableTextSpec.OnPaste and DivElement.OnPaste.
 type PasteEvent struct {
 	Text string
 }

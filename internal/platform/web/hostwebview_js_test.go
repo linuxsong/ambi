@@ -1,0 +1,221 @@
+//go:build js && wasm
+
+package web
+
+import (
+	"errors"
+	"syscall/js"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+type mockHostWebView struct {
+	*mockHost
+	onHost      js.Value
+	syncPatches []js.Value
+	commands    []js.Value
+}
+
+func newMockHostWebView() *mockHostWebView {
+	base := newMockHost(map[string]any{
+		"width":      640,
+		"height":     480,
+		"scale":      1,
+		"physWidth":  640,
+		"physHeight": 480,
+		"focused":    true,
+		"docVisible": true,
+	})
+	m := &mockHostWebView{mockHost: base}
+	add := func(name string, fn func(args []js.Value) any) {
+		f := js.FuncOf(func(_ js.Value, args []js.Value) any { return fn(args) })
+		m.funcs = append(m.funcs, f)
+		m.obj.Set(name, f)
+	}
+	add("setHostHandler", func(args []js.Value) any {
+		m.onHost = args[0]
+		return nil
+	})
+	add("syncHosts", func(args []js.Value) any {
+		m.syncPatches = append(m.syncPatches, args[0])
+		return nil
+	})
+	add("hostCommand", func(args []js.Value) any {
+		m.commands = append(m.commands, args[0])
+		return nil
+	})
+	return m
+}
+
+type navPolicyHandler struct {
+	recordingHandler
+	allowFn func(id, url string) bool
+	hostEvs []struct {
+		id string
+		ev any
+	}
+}
+
+func (h *navPolicyHandler) HostAllowNavigation(id, raw string) bool {
+	if h.allowFn != nil {
+		return h.allowFn(id, raw)
+	}
+	return platform.DefaultWebNavigation(raw)
+}
+
+func (h *navPolicyHandler) HostEvent(id string, ev any) {
+	h.hostEvs = append(h.hostEvs, struct {
+		id string
+		ev any
+	}{id: id, ev: ev})
+}
+
+func jsHostEv(id string, gen uint64, kind platform.WebViewEventKind, url, data, origin string, delta int) js.Value {
+	obj := js.Global().Get("Object").New()
+	obj.Set("hostID", id)
+	obj.Set("gen", float64(gen))
+	obj.Set("kind", float64(kind))
+	obj.Set("url", url)
+	obj.Set("data", data)
+	obj.Set("origin", origin)
+	obj.Set("delta", float64(delta))
+	return obj
+}
+
+func TestPlatformHostWebViewWasm(t *testing.T) {
+	mh := newMockHostWebView()
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	var win *Window
+	h := &navPolicyHandler{}
+
+	err := p.Run(func() {
+		if mh.onHost.Type() != js.TypeFunction {
+			t.Fatal("expected setHostHandler callback during Run")
+		}
+		if p.LiveJSFuncs() != 6 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 6", p.LiveJSFuncs())
+		}
+		w, err := p.NewWindow(platform.WindowOptions{Title: "HostWebView"}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		win = w.(*Window)
+
+		if !win.SupportsHost(platform.HostWebView) || win.SupportsHost(0) {
+			t.Fatal("unexpected SupportsHost answers")
+		}
+		if win.HostIsComposited(platform.HostWebView) {
+			t.Fatal("HostIsComposited must be false on Web")
+		}
+		if snap := win.HostSnapshot("wv"); snap != (platform.HostImage{}) {
+			t.Fatalf("HostSnapshot = %+v, want zero", snap)
+		}
+
+		// Sync one valid host and one rejected host (Script).
+		win.SyncHosts([]platform.HostSpec{
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 120}, Clip: platform.Rect{X: 10, Y: 20, W: 180, H: 100}, Mode: platform.HostLive, Order: 2},
+			{ID: "bad", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "x()"}},
+		})
+		if len(mh.syncPatches) != 1 {
+			t.Fatalf("syncPatches = %d, want 1", len(mh.syncPatches))
+		}
+		if len(h.hostEvs) != 1 {
+			t.Fatalf("expected 1 rejected HostEvent, got %+v", h.hostEvs)
+		}
+		rejEv, ok := h.hostEvs[0].ev.(platform.WebViewEvent)
+		if !ok || !errors.Is(rejEv.Err, platform.ErrUnsupported) {
+			t.Fatalf("unexpected rejected event: %#v", h.hostEvs[0].ev)
+		}
+
+		// All unsupported commands return ErrUnsupported.
+		for _, cmd := range []any{
+			nil,
+			"bad",
+			platform.WebViewCommand{Kind: platform.WebViewCmdEval, JS: "1+1"},
+			platform.WebViewCommand{Kind: platform.WebViewCmdBack},
+			platform.WebViewCommand{Kind: platform.WebViewCmdReload},
+			platform.WebViewCommand{Kind: platform.WebViewCmdReply, ReqID: 1},
+			platform.WebViewCommand{Kind: platform.WebViewCmdOptionSelect, ReqID: 1},
+			platform.WebViewCommand{Kind: platform.WebViewCmdContextAction, ReqID: 1},
+			platform.WebViewCommand{Kind: 255},
+		} {
+			if err := win.HostCommand("wv", cmd); !errors.Is(err, platform.ErrUnsupported) {
+				t.Fatalf("HostCommand(%#v) = %v, want ErrUnsupported", cmd, err)
+			}
+		}
+
+		// Dangerous URL rejected; valid Navigate allowed.
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "javascript:alert(1)"}); err == nil {
+			t.Fatal("javascript URL must fail")
+		}
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "http://127.0.0.1:8080/child.html"}); err != nil {
+			t.Fatalf("valid navigate failed: %v", err)
+		}
+		if len(mh.commands) != 1 || mh.commands[0].Get("cmd").String() != "navigate" {
+			t.Fatalf("unexpected navigate commands: %d", len(mh.commands))
+		}
+		gen := uint64(mh.commands[0].Get("gen").Float())
+
+		// PostMessage emits exact targetOrigin.
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdPostMessage, Data: "hello"}); err != nil {
+			t.Fatalf("valid postMessage failed: %v", err)
+		}
+		if len(mh.commands) != 2 || mh.commands[1].Get("targetOrigin").String() != "http://127.0.0.1:8080" {
+			t.Fatalf("unexpected postMessage cmd")
+		}
+
+		// Inbound events: malformed / stale gen / wrong origin ignored; valid delivered.
+		mh.onHost.Invoke()
+		mh.onHost.Invoke(js.ValueOf(123))
+		mh.onHost.Invoke(jsHostEv("wv", 0, platform.WebViewEventFocusIn, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("other", gen, platform.WebViewEventFocusIn, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, 0, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusOut, "", "", "", 2))
+		mh.onHost.Invoke(jsHostEv("wv", gen+9, platform.WebViewEventFocusIn, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", "bad", "http://evil.example", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", "ok", "http://127.0.0.1:8080", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventLoad, "http://127.0.0.1:8080/child.html", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusIn, "", "", "", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusOut, "", "", "", 0))
+		if len(h.hostEvs) != 5 {
+			t.Fatalf("hostEvs = %d, want 5: %+v", len(h.hostEvs), h.hostEvs)
+		}
+
+		// Window Hide/Activate and doc visibility sync host visibility.
+		win.Hide()
+		win.Activate()
+		p.setDocVisible(false)
+		p.setDocVisible(true)
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); err != nil {
+			t.Fatalf("close command failed: %v", err)
+		}
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "https://example.com"}); err == nil {
+			t.Fatal("navigate after close must fail")
+		}
+		win.SyncHosts([]platform.HostSpec{
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
+		})
+
+		// Re-entrant HostAllowNavigation closing window cancels commitNavigate.
+		h.allowFn = func(id, raw string) bool {
+			win.Close()
+			return true
+		}
+		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "https://example.com/a"}); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("reentrant close navigate err = %v, want ErrCanceled", err)
+		}
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs after Run = %d, want 0", p.LiveJSFuncs())
+	}
+	if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdClose}); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("closed HostCommand err = %v, want ErrCanceled", err)
+	}
+}

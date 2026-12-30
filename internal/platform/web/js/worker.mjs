@@ -36,6 +36,18 @@ const MAX_AGENT_SESSION_QUEUE_BYTES = 16 * 1024 * 1024;
 const MAX_AGENT_QUEUE_BYTES = 64 * 1024 * 1024;
 const MAX_AGENT_OUTBOUND_BYTES = 64 * 1024 * 1024;
 
+const MAX_HOST_QUEUE_LEN = 256;
+const MAX_HOST_QUEUE_BYTES = 256 * 1024;
+const MAX_HOST_ID_BYTES = 256;
+const MAX_HOST_URL_BYTES = 8192;
+const MAX_HOST_MESSAGE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
+const HOST_EVENT_LOAD = 1;
+const HOST_EVENT_MESSAGE = 4;
+const HOST_EVENT_FOCUS_IN = 5;
+const HOST_EVENT_FOCUS_OUT = 6;
+const VALID_HOST_COMMANDS = new Set(["navigate", "postMessage", "close"]);
+const VALID_HOST_EVENT_KINDS = new Set([HOST_EVENT_LOAD, HOST_EVENT_MESSAGE, HOST_EVENT_FOCUS_IN, HOST_EVENT_FOCUS_OUT]);
+
 function utf8ByteLength(str) {
   let bytes = 0;
   for (let i = 0; i < str.length; i += 1) {
@@ -692,6 +704,7 @@ export function createWorkerRuntime(deps = {}) {
   let clipboardHandler = null;
   let fileHandler = null;
   let agentHandler = null;
+  let hostHandler = null;
   let fileAbortAllSent = false;
   let activeRafID = null;
   let initState = {};
@@ -725,6 +738,8 @@ export function createWorkerRuntime(deps = {}) {
   let agentQueueBytes = 0;
   const agentSessionBytes = new Map();
   const agentCloseSet = new Set();
+  const hostEventQueue = [];
+  let hostEventQueueBytes = 0;
   let draining = false;
   let drainScheduled = false;
 
@@ -755,6 +770,8 @@ export function createWorkerRuntime(deps = {}) {
     agentQueueBytes = 0;
     agentSessionBytes.clear();
     agentCloseSet.clear();
+    hostEventQueue.length = 0;
+    hostEventQueueBytes = 0;
   }
 
   function localStop() {
@@ -768,6 +785,7 @@ export function createWorkerRuntime(deps = {}) {
     clipboardHandler = null;
     fileHandler = null;
     agentHandler = null;
+    hostHandler = null;
     workerFiles.clear();
     clearInbox();
     if (activeRafID !== null) {
@@ -817,6 +835,7 @@ export function createWorkerRuntime(deps = {}) {
       pendingAppearance !== null ||
       pendingLocale !== null ||
       (agentQueue.length > 0 && agentHandler !== null) ||
+      (hostEventQueue.length > 0 && hostHandler !== null) ||
       (edgeQueue.length > 0 && (edgeQueue[0].kind === "ctrl" || clipboardHandler !== null))
     );
   }
@@ -889,6 +908,14 @@ export function createWorkerRuntime(deps = {}) {
           }
           clipResultBurst = 0;
           agentHandler(item.msg);
+          continue;
+        }
+        if (hostEventQueue.length > 0 && hostHandler !== null) {
+          const item = hostEventQueue.shift();
+          hostEventQueueBytes -= item.bytes;
+          if (hostEventQueueBytes < 0) hostEventQueueBytes = 0;
+          clipResultBurst = 0;
+          hostHandler(item.msg);
           continue;
         }
         if (edgeQueue.length === 0) {
@@ -1177,7 +1204,46 @@ export function createWorkerRuntime(deps = {}) {
     }
     if (data.type === "agentOpen" || data.type === "agentLine" || data.type === "agentClose") {
       enqueueAgentMessage(data);
+      return;
     }
+    if (data.type === "hostEvent") {
+      enqueueHostEvent(data);
+    }
+  }
+
+  function enqueueHostEvent(data) {
+    if (
+      typeof data.hostID !== "string" ||
+      data.hostID === "" ||
+      !isUTF8WithinLimit(data.hostID, MAX_HOST_ID_BYTES) ||
+      !isPositiveSafeInt(data.gen) ||
+      typeof data.kind !== "number" ||
+      !VALID_HOST_EVENT_KINDS.has(data.kind)
+    ) {
+      return;
+    }
+    const url = typeof data.url === "string" ? data.url : "";
+    const msgData = typeof data.data === "string" ? data.data : "";
+    const origin = typeof data.origin === "string" ? data.origin : "";
+    const delta = data.delta === undefined ? 0 : data.delta;
+    if (
+      !isUTF8WithinLimit(url, MAX_HOST_URL_BYTES) ||
+      !isUTF8WithinLimit(msgData, MAX_HOST_MESSAGE_BYTES) ||
+      !isUTF8WithinLimit(origin, MAX_HOST_URL_BYTES) ||
+      (delta !== -1 && delta !== 0 && delta !== 1)
+    ) {
+      return;
+    }
+    const bytes = utf8ByteLength(data.hostID) + utf8ByteLength(url) + utf8ByteLength(msgData) + utf8ByteLength(origin) + 32;
+    if (hostEventQueue.length >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {
+      return;
+    }
+    hostEventQueue.push({
+      msg: { type: "hostEvent", hostID: data.hostID, gen: data.gen, kind: data.kind, url, data: msgData, origin, delta },
+      bytes,
+    });
+    hostEventQueueBytes += bytes;
+    scheduleDrain();
   }
 
   function subAgentSessionBytes(connID, bytes) {
@@ -1601,6 +1667,43 @@ export function createWorkerRuntime(deps = {}) {
       dropQueuedAgentSession(connID);
       post({ type: "agentClose", connID });
     },
+    setHostHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      hostHandler = typeof fn === "function" ? fn : null;
+      scheduleDrain();
+    },
+    syncHosts(patch) {
+      if (hostDisposed || terminalSent || !patch || typeof patch !== "object") return;
+      if (!isPositiveSafeInt(patch.syncSeq)) return;
+      post({
+        type: "syncHosts",
+        syncSeq: patch.syncSeq,
+        clearAll: Boolean(patch.clearAll),
+        upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
+        removes: Array.isArray(patch.removes) ? patch.removes : [],
+      });
+    },
+    hostCommand(cmd) {
+      if (hostDisposed || terminalSent || !cmd || typeof cmd !== "object") return;
+      if (
+        typeof cmd.hostID !== "string" ||
+        cmd.hostID === "" ||
+        !isUTF8WithinLimit(cmd.hostID, MAX_HOST_ID_BYTES) ||
+        !isPositiveSafeInt(cmd.gen) ||
+        !VALID_HOST_COMMANDS.has(cmd.cmd)
+      ) {
+        return;
+      }
+      post({
+        type: "hostCommand",
+        hostID: cmd.hostID,
+        gen: cmd.gen,
+        cmd: cmd.cmd,
+        url: typeof cmd.url === "string" ? cmd.url : "",
+        targetOrigin: typeof cmd.targetOrigin === "string" ? cmd.targetOrigin : "",
+        data: typeof cmd.data === "string" ? cmd.data : "",
+      });
+    },
     showFatal(title, message) {
       if (terminalSent) return;
       post({
@@ -1712,6 +1815,7 @@ export function createWorkerRuntime(deps = {}) {
         workerFilesCount: workerFiles.size,
         workerFilesBeforeStop,
         agentQueueLen: agentQueue.length,
+        hostEventQueueLen: hostEventQueue.length,
       };
     },
   };
@@ -1939,7 +2043,8 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           data.type === "fileWriteCommitResult" ||
           data.type === "agentOpen" ||
           data.type === "agentLine" ||
-          data.type === "agentClose"
+          data.type === "agentClose" ||
+          data.type === "hostEvent"
         )
       ) {
         runtime.enqueueStructuredMessage(data);

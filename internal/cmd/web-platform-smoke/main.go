@@ -18,6 +18,7 @@
 //   - Width == 659: Session G-2 (ADR-084 stage 4A-2 TextBridge x aria-layer isolation).
 //   - Width == 661: Session H (ADR-084 stage 5B-2 GPU startup + clean exit smoke).
 //   - Width == 663: Session I (ADR-084 stage 4B-1 window.__ambiAgent + SSE/POST/Unix relay).
+//   - Width == 665: Session J (ADR-084 stage 3C-1 HostWebView controlled iframe).
 package main
 
 import (
@@ -62,6 +63,7 @@ const (
 	stageSessionG2
 	stageSessionH
 	stageSessionI
+	stageSessionJ
 	stageDone
 )
 
@@ -136,6 +138,9 @@ type smokeApp struct {
 	g2FieldVal  string
 	g2SliderVal string
 	g2DeferBump bool
+
+	jPort      string
+	jModalOpen bool
 }
 
 func (a *smokeApp) fail(msg string) {
@@ -425,6 +430,163 @@ func (a *smokeApp) finishSessionI() {
 	a.plat.Quit()
 }
 
+func (a *smokeApp) finishSessionJ() {
+	a.win.Close()
+	fmt.Printf("SMOKE_J_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) publishSessionJTree() {
+	if a.win == nil || !a.win.PublishesAccessibility() {
+		return
+	}
+	if !a.jModalOpen {
+		a.win.SetAccessibility(&platform.AXNode{
+			ID: "j-root", Role: "window", Label: "J Root",
+			X: 0, Y: 0, W: 665, H: 480,
+		})
+		return
+	}
+	a.win.SetAccessibility(&platform.AXNode{
+		ID: "j-root", Role: "window", Label: "J Root",
+		X: 0, Y: 0, W: 665, H: 480,
+		Children: []*platform.AXNode{
+			{
+				ID: "j-modal", Role: "dialog", Label: "J Modal", Modal: true,
+				X: 380, Y: 40, W: 220, H: 140,
+				Children: []*platform.AXNode{
+					{
+						ID: "j-ok", Role: "button", Label: "OK",
+						Actions: []string{"press", "focus"},
+						X:       400, Y: 90, W: 80, H: 36,
+					},
+				},
+			},
+		},
+	})
+}
+
+func (a *smokeApp) checkSessionJUnsupported() error {
+	hs, ok := a.win.(platform.HostSupport)
+	if !ok || !hs.SupportsHost(platform.HostWebView) || hs.SupportsHost(0) {
+		return errors.New("unexpected HostSupport contract")
+	}
+	hc, ok := a.win.(platform.HostCompositing)
+	if !ok || hc.HostIsComposited(platform.HostWebView) {
+		return errors.New("unexpected HostCompositing contract")
+	}
+	if snap := a.win.HostSnapshot("wv1"); snap != (platform.HostImage{}) {
+		return fmt.Errorf("HostSnapshot = %+v, want zero", snap)
+	}
+	a.win.SyncHosts([]platform.HostSpec{
+		{ID: "wv-script", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "x()"}},
+		{ID: "wv-ephem", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}},
+	})
+	cmds := []platform.WebViewCommand{
+		{Kind: platform.WebViewCmdEval, JS: "1+1"},
+		{Kind: platform.WebViewCmdBack},
+		{Kind: platform.WebViewCmdReload},
+		{Kind: platform.WebViewCmdReply, ReqID: 1},
+		{Kind: platform.WebViewCmdOptionSelect, ReqID: 1},
+		{Kind: platform.WebViewCmdContextAction, ReqID: 1},
+	}
+	for i := range cmds {
+		if err := a.win.HostCommand("wv-script", cmds[i]); !errors.Is(err, platform.ErrUnsupported) {
+			return fmt.Errorf("cmd %d returned %w, want ErrUnsupported", cmds[i].Kind, err)
+		}
+	}
+	if err := a.win.HostCommand("wv-script", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "http://127.0.0.1/a"}); !errors.Is(err, platform.ErrUnsupported) {
+		return fmt.Errorf("rejected navigate returned %w, want ErrUnsupported", err)
+	}
+	a.win.SyncHosts(nil)
+	return nil
+}
+
+func (a *smokeApp) handleSessionJKey(key string) {
+	if len(key) == 1 && key[0] >= '0' && key[0] <= '9' {
+		a.jPort += key
+		return
+	}
+	switch key {
+	case "k":
+		fmt.Println("SMOKE_J_KEY key=k")
+	case "f1":
+		a.jPort = ""
+		a.win.SyncHosts([]platform.HostSpec{
+			{
+				ID:   "wv1",
+				Kind: platform.HostWebView,
+				Rect: platform.Rect{X: 20, Y: 40, W: 260, H: 140},
+				Clip: platform.Rect{X: 20, Y: 40, W: 220, H: 120},
+				Mode: platform.HostLive,
+			},
+		})
+		fmt.Println("SMOKE_J_MOUNTED")
+	case "f2":
+		if err := a.win.HostCommand("wv1", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "javascript:alert(1)"}); err == nil {
+			a.fail("javascript URL should be rejected")
+			return
+		}
+		if err := a.win.HostCommand("wv1", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "file:///etc/passwd"}); err == nil {
+			a.fail("file URL should be rejected")
+			return
+		}
+		target := fmt.Sprintf("http://127.0.0.1:%s/host-webview-child.html", a.jPort)
+		if err := a.win.HostCommand("wv1", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: target}); err != nil {
+			a.fail(fmt.Sprintf("navigate %s failed: %v", target, err))
+			return
+		}
+		fmt.Printf("SMOKE_J_NAVIGATED url=%s\n", target)
+	case "f3":
+		if err := a.win.HostCommand("wv1", platform.WebViewCommand{Kind: platform.WebViewCmdPostMessage, Data: "from-go"}); err != nil {
+			a.fail(fmt.Sprintf("postMessage failed: %v", err))
+			return
+		}
+		fmt.Println("SMOKE_J_POSTED")
+	case "f4":
+		a.win.SyncHosts([]platform.HostSpec{
+			{
+				ID:   "wv1",
+				Kind: platform.HostWebView,
+				Rect: platform.Rect{X: 20, Y: 40, W: 260, H: 140},
+				Clip: platform.Rect{X: 20, Y: 40, W: 220, H: 120},
+				Mode: platform.HostHidden,
+			},
+		})
+		fmt.Println("SMOKE_J_HIDDEN")
+	case "f5":
+		a.win.SyncHosts([]platform.HostSpec{
+			{
+				ID:   "wv1",
+				Kind: platform.HostWebView,
+				Rect: platform.Rect{X: 20, Y: 40, W: 260, H: 140},
+				Clip: platform.Rect{X: 20, Y: 40, W: 220, H: 120},
+				Mode: platform.HostLive,
+			},
+		})
+		fmt.Println("SMOKE_J_SHOWN")
+	case "f6":
+		a.jModalOpen = true
+		a.publishSessionJTree()
+		fmt.Println("SMOKE_J_MODAL_OPEN")
+	case "f7":
+		a.jModalOpen = false
+		a.publishSessionJTree()
+		fmt.Println("SMOKE_J_MODAL_CLOSED")
+	case "f8":
+		if err := a.win.HostCommand("wv1", platform.WebViewCommand{Kind: platform.WebViewCmdEval, JS: "1+1"}); !errors.Is(err, platform.ErrUnsupported) {
+			a.fail(fmt.Sprintf("eval returned %v, want ErrUnsupported", err))
+			return
+		}
+		fmt.Println("SMOKE_J_UNSUPPORTED_OK")
+	case "f9":
+		a.win.SyncHosts(nil)
+		fmt.Println("SMOKE_J_REMOVED")
+	case "f10":
+		a.finishSessionJ()
+	}
+}
+
 type smokeAgentReq struct {
 	ID     int64           `json:"id"`
 	Method string          `json:"method"`
@@ -536,6 +698,9 @@ func (a *smokeApp) AccessibilityPublicationChanged() {
 	}
 	if a.stage == stageSessionG2 && a.win != nil && a.win.PublishesAccessibility() {
 		a.publishSessionG2Tree()
+	}
+	if a.stage == stageSessionJ && a.win != nil && a.win.PublishesAccessibility() {
+		a.publishSessionJTree()
 	}
 }
 
@@ -819,6 +984,9 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	}
 	if ev.Down && a.stage == stageSessionG2 {
 		a.handleSessionG2Key(ev.Key)
+	}
+	if ev.Down && a.stage == stageSessionJ {
+		a.handleSessionJKey(ev.Key)
 	}
 	return false
 }
@@ -1128,7 +1296,26 @@ func (a *smokeApp) AXAction(id, action string) {
 	}
 	fmt.Printf("SMOKE_G1_ACTION id=%s action=%s\n", id, action)
 }
-func (a *smokeApp) HostEvent(string, any) {}
+func (a *smokeApp) HostEvent(id string, ev any) {
+	if a.stage != stageSessionJ {
+		return
+	}
+	wv, ok := ev.(platform.WebViewEvent)
+	if !ok {
+		return
+	}
+	switch wv.Kind {
+	case platform.WebViewEventLoad:
+		fmt.Printf("SMOKE_J_EVENT kind=load id=%s url=%q err=%v\n", id, wv.URL, wv.Err)
+	case platform.WebViewEventMessage:
+		fmt.Printf("SMOKE_J_EVENT kind=msg id=%s origin=%q data=%q\n", id, wv.Origin, wv.Data)
+	case platform.WebViewEventFocusIn:
+		fmt.Printf("SMOKE_J_EVENT kind=focusin id=%s\n", id)
+	case platform.WebViewEventFocusOut:
+		fmt.Printf("SMOKE_J_EVENT kind=focusout id=%s delta=%d\n", id, wv.Delta)
+	default:
+	}
+}
 
 func main() {
 	p := platweb.New()
@@ -1241,6 +1428,17 @@ func main() {
 			w.Activate()
 			w.SetTitle("Ambi Smoke Session I Agent")
 			fmt.Printf("SMOKE_SESSION_I_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 665 {
+			app.stage = stageSessionJ
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session J HostWebView")
+			if err := app.checkSessionJUnsupported(); err != nil {
+				app.fail(err.Error())
+				return
+			}
+			fmt.Printf("SMOKE_SESSION_J_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 		if int(lw) == 661 {

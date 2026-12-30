@@ -99,8 +99,8 @@ func TestPlatformAgentBridgeWasm(t *testing.T) {
 		if mah.onAgent.Type() != js.TypeFunction {
 			t.Fatal("expected setAgentHandler to be bound when handler installed during Run")
 		}
-		if p.LiveJSFuncs() != 5 {
-			t.Fatalf("LiveJSFuncs during Run = %d, want 5", p.LiveJSFuncs())
+		if p.LiveJSFuncs() != 6 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 6", p.LiveJSFuncs())
 		}
 		// Invalid inputs are ignored safely without panicking.
 		mah.onAgent.Invoke()

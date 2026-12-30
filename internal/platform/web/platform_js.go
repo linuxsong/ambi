@@ -215,6 +215,7 @@ func (p *Platform) Run(ready func()) error {
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
+	p.callHostSafe("setHostHandler", p.jsFuncs[5])
 	if p.hasAgentHandler() {
 		p.bindAgentHandlerIfRunning()
 	}
@@ -304,8 +305,11 @@ func (p *Platform) installJSFuncs() {
 	onAgent := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSAgent(args)
 	})
+	onHost := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSHost(args)
+	})
 	p.mu.Lock()
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent}
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent, onHost}
 	p.mu.Unlock()
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
@@ -752,6 +756,7 @@ func (p *Platform) setDocVisible(visible bool) {
 			w.frameState = frameDeferredHidden
 			p.callHostSafe("cancelRAF")
 		}
+		w.syncHostsWindowVisibility()
 		w.cancelActiveInput()
 		if !w.closed && !p.quitRequested.Load() {
 			w.reconcileTextInput(true, false, false, w.text.fieldID)
@@ -763,6 +768,7 @@ func (p *Platform) setDocVisible(visible bool) {
 		return
 	}
 	w.pendingResumeFrame = true
+	w.syncHostsWindowVisibility()
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}

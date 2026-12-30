@@ -1,0 +1,353 @@
+package web
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func TestValidateWebViewConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  any
+		want error
+	}{
+		{name: "nil", cfg: nil, want: nil},
+		{name: "zero value", cfg: platform.WebViewConfig{}, want: nil},
+		{name: "typed nil pointer", cfg: (*platform.WebViewConfig)(nil), want: nil},
+		{name: "zero pointer", cfg: &platform.WebViewConfig{}, want: nil},
+		{name: "script value", cfg: platform.WebViewConfig{Script: "console.log(1)"}, want: platform.ErrUnsupported},
+		{name: "ephemeral value", cfg: platform.WebViewConfig{Ephemeral: true}, want: platform.ErrUnsupported},
+		{name: "script pointer", cfg: &platform.WebViewConfig{Script: "x"}, want: platform.ErrUnsupported},
+		{name: "ephemeral pointer", cfg: &platform.WebViewConfig{Ephemeral: true}, want: platform.ErrUnsupported},
+		{name: "unknown type", cfg: "bad", want: platform.ErrUnsupported},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateWebViewConfig(tc.cfg)
+			if !errors.Is(err, tc.want) || (tc.want == nil && err != nil) {
+				t.Fatalf("validateWebViewConfig(%#v) = %v, want %v", tc.cfg, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateWebViewURLAndOrigin(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		allowFn    func(string) bool
+		wantOrigin string
+		wantErr    error
+	}{
+		{name: "http default port", raw: "http://Example.COM:80/a?b=1", wantOrigin: "http://example.com"},
+		{name: "https default port", raw: "https://example.com:443/path", wantOrigin: "https://example.com"},
+		{name: "http custom port", raw: "http://127.0.0.1:8080/child.html", wantOrigin: "http://127.0.0.1:8080"},
+		{name: "ipv6 default port", raw: "http://[::1]:80/test", wantOrigin: "http://[::1]"},
+		{name: "ipv6 custom port", raw: "https://[::1]:8443/test", wantOrigin: "https://[::1]:8443"},
+		{name: "empty", raw: "", wantErr: errWebViewInvalidURL},
+		{name: "javascript", raw: "javascript:alert(1)", wantErr: errWebViewInvalidURL},
+		{name: "vbscript", raw: "vbscript:msgbox(1)", wantErr: errWebViewInvalidURL},
+		{name: "file", raw: "file:///etc/passwd", wantErr: errWebViewInvalidURL},
+		{name: "data", raw: "data:text/html,<h1>hi</h1>", wantErr: errWebViewInvalidURL},
+		{name: "blob", raw: "blob:https://example.com/123", wantErr: errWebViewInvalidURL},
+		{name: "about", raw: "about:blank", wantErr: errWebViewInvalidURL},
+		{name: "missing host", raw: "https:///nohost", wantErr: errWebViewInvalidURL},
+		{name: "control char", raw: "https://example.com/\nfoo", wantErr: errWebViewInvalidURL},
+		{name: "too long", raw: "https://example.com/" + strings.Repeat("a", MaxWebViewURLBytes), wantErr: errWebViewInvalidURL},
+		{name: "invalid utf8", raw: "https://example.com/\xff", wantErr: errWebViewInvalidURL},
+		{name: "policy blocks even valid https", raw: "https://example.com/a", allowFn: func(string) bool { return false }, wantErr: errWebViewNavigationDenied},
+		{name: "policy allows valid https", raw: "https://example.com/a", allowFn: func(string) bool { return true }, wantOrigin: "https://example.com"},
+		{name: "policy cannot allow javascript", raw: "javascript:alert(1)", allowFn: func(string) bool { return true }, wantErr: errWebViewInvalidURL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURL, gotOrigin, err := validateWebViewURL(tc.raw, tc.allowFn)
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if gotURL != tc.raw || gotOrigin != tc.wantOrigin {
+				t.Fatalf("got (%q, %q), want (%q, %q)", gotURL, gotOrigin, tc.raw, tc.wantOrigin)
+			}
+		})
+	}
+}
+
+func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
+	var s webHostState
+
+	// Empty steady-state emits nothing.
+	if _, send, rej := s.planSync(nil, true); send || len(rej) != 0 {
+		t.Fatalf("empty planSync: send=%t rej=%v", send, rej)
+	}
+	// Hidden window creates host in non-visible state without focusReq.
+	var hid webHostState
+	if p, send, _ := hid.planSync([]platform.HostSpec{
+		{ID: "h1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Focus: true},
+	}, false); !send || p.upserts[0].visible || p.upserts[0].focusReq {
+		t.Fatalf("hidden window planSync unexpected: send=%t patch=%+v", send, p)
+	}
+
+	// Ignore unknown kind, empty ID, oversized ID, and duplicate IDs.
+	specs := []platform.HostSpec{
+		{ID: "bad-kind", Kind: 99, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
+		{ID: "", Kind: platform.HostWebView},
+		{ID: strings.Repeat("x", MaxHostIDBytes+1), Kind: platform.HostWebView},
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 150}, Clip: platform.Rect{X: 0, Y: 0, W: 160, H: 170}, Mode: platform.HostLive, Order: 3, Focus: true},
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 999, Y: 999, W: 10, H: 10}, Clip: platform.Rect{W: 10, H: 10}, Mode: platform.HostHidden},
+		{ID: "v-cutout", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Clip: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Mode: platform.HostLive, Cutout: platform.Rect{X: 20, Y: 20, W: 40, H: 40}},
+		{ID: "v-snap", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Clip: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Mode: platform.HostSnapshot},
+		{ID: "v-bad-mode", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Clip: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Mode: 99},
+	}
+	patch, send, rej := s.planSync(specs, true)
+	if !send || len(rej) != 0 || patch.syncSeq != 1 || len(patch.upserts) != 4 {
+		t.Fatalf("initial planSync: send=%t rej=%v patch=%+v", send, rej, patch)
+	}
+	u0 := patch.upserts[0]
+	if u0.id != "v1" || u0.gen != 1 || !u0.visible || !u0.focusReq || u0.clipX != 10 || u0.clipY != 20 || u0.clipW != 150 || u0.clipH != 150 {
+		t.Fatalf("unexpected v1 upsert: %+v", u0)
+	}
+	if !patch.upserts[1].cutoutHidden || patch.upserts[1].visible {
+		t.Fatalf("cutout host should be hidden: %+v", patch.upserts[1])
+	}
+	if patch.upserts[2].visible || patch.upserts[2].mode != platform.HostSnapshot {
+		t.Fatalf("snapshot host should be hidden: %+v", patch.upserts[2])
+	}
+	if patch.upserts[3].visible || patch.upserts[3].mode != platform.HostHidden {
+		t.Fatalf("invalid mode should normalize to HostHidden: %+v", patch.upserts[3])
+	}
+
+	// Second identical sync emits no patch; focusReq only fires on rising edge.
+	if _, send, _ := s.planSync(specs, true); send {
+		t.Fatal("expected no patch on identical steady-state sync")
+	}
+
+	// Geometry change keeps focusReq false while Focus stays true.
+	specsMoved := []platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Clip: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Mode: platform.HostLive, Order: 3, Focus: true},
+	}
+	patch, send, _ = s.planSync(specsMoved, true)
+	if !send || len(patch.upserts) != 1 || patch.upserts[0].focusReq || len(patch.removes) != 3 {
+		t.Fatalf("unexpected diff patch: send=%t patch=%+v", send, patch)
+	}
+
+	// Disjoint clip hides host cleanly.
+	specsClipped := []platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 50, H: 50}, Clip: platform.Rect{X: 100, Y: 100, W: 50, H: 50}, Mode: platform.HostLive},
+	}
+	patch, send, _ = s.planSync(specsClipped, true)
+	if !send || patch.upserts[0].visible || patch.upserts[0].clipW != 0 {
+		t.Fatalf("disjoint clip should hide host: %+v", patch)
+	}
+
+	// Window visibility toggles emit incremental updates and suppress redundant ones.
+	patch, send = s.setWindowVisible(true)
+	if send || len(patch.upserts) != 0 {
+		t.Fatalf("same window visibility should be no-op: %+v", patch)
+	}
+	specsLive := []platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
+	}
+	s.planSync(specsLive, true)
+	patch, send = s.setWindowVisible(false)
+	if !send || len(patch.upserts) != 1 || patch.upserts[0].visible {
+		t.Fatalf("setWindowVisible(false) unexpected: send=%t patch=%+v", send, patch)
+	}
+	patch, send = s.setWindowVisible(true)
+	if !send || len(patch.upserts) != 1 || !patch.upserts[0].visible {
+		t.Fatalf("setWindowVisible(true) unexpected: send=%t patch=%+v", send, patch)
+	}
+
+	// Rejected config emits ErrUnsupported once and removes any prior live DOM entry.
+	specsReject := []platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Config: platform.WebViewConfig{Ephemeral: true}},
+	}
+	oldGen := s.entries["v1"].gen
+	patch, send, rej = s.planSync(specsReject, true)
+	if !send || len(patch.removes) != 1 || patch.removes[0] != "v1" || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) {
+		t.Fatalf("reject transition unexpected: send=%t patch=%+v rej=%+v", send, patch, rej)
+	}
+	if s.entries["v1"].gen <= oldGen {
+		t.Fatalf("expected bumped gen on config transition: old=%d new=%d", oldGen, s.entries["v1"].gen)
+	}
+	if _, send, rej := s.planSync(specsReject, true); send || len(rej) != 0 {
+		t.Fatalf("repeated rejected sync should stay silent: send=%t rej=%+v", send, rej)
+	}
+
+	// Transition back to valid config allocates a newer generation.
+	rejGen := s.entries["v1"].gen
+	patch, send, rej = s.planSync(specsLive, true)
+	if !send || len(rej) != 0 || len(patch.upserts) != 1 || patch.upserts[0].gen <= rejGen {
+		t.Fatalf("recover from rejected unexpected: send=%t patch=%+v rej=%+v", send, patch, rej)
+	}
+
+	// New rejected host emits once and takeClearAll ignores rejected-only tables.
+	var sr webHostState
+	_, send, rej = sr.planSync([]platform.HostSpec{
+		{ID: "rej", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "alert(1)"}},
+	}, true)
+	if send || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) {
+		t.Fatalf("new rejected host unexpected: send=%t rej=%+v", send, rej)
+	}
+	if _, clearSend := sr.takeClearAll(); clearSend {
+		t.Fatal("rejected-only table must not emit clearAll")
+	}
+
+	// Cap boundary test: MaxWebViewHosts and MaxWebViewHosts+1.
+	var capped webHostState
+	many := make([]platform.HostSpec, MaxWebViewHosts+1)
+	for i := range many {
+		many[i] = platform.HostSpec{
+			ID:   "h-" + string(rune('a'+i%26)) + "-" + strings.Repeat("0", i/26),
+			Kind: platform.HostWebView,
+			Rect: platform.Rect{W: 10, H: 10},
+			Clip: platform.Rect{W: 10, H: 10},
+			Mode: platform.HostLive,
+		}
+	}
+	patch, send, _ = capped.planSync(many, true)
+	if !send || len(patch.upserts) != MaxWebViewHosts || len(capped.entries) != MaxWebViewHosts {
+		t.Fatalf("cap enforcement failed: upserts=%d entries=%d want=%d", len(patch.upserts), len(capped.entries), MaxWebViewHosts)
+	}
+	clearPatch, clearSend := capped.takeClearAll()
+	if !clearSend || !clearPatch.clearAll || len(capped.entries) != 0 {
+		t.Fatalf("takeClearAll failed: send=%t patch=%+v entries=%d", clearSend, clearPatch, len(capped.entries))
+	}
+}
+
+func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
+	var s webHostState
+	s.planSync([]platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
+		{ID: "rej", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}},
+	}, true)
+
+	// Missing and rejected targets.
+	if _, _, err := s.resolveNavigateTarget("missing"); !errors.Is(err, errWebViewNotFound) {
+		t.Fatalf("missing nav err = %v", err)
+	}
+	if _, _, err := s.resolveNavigateTarget("rej"); !errors.Is(err, platform.ErrUnsupported) {
+		t.Fatalf("rejected nav err = %v", err)
+	}
+	if _, err := s.planPostMessage("missing", "hi"); !errors.Is(err, errWebViewNotFound) {
+		t.Fatalf("missing post err = %v", err)
+	}
+	if _, err := s.planPostMessage("rej", "hi"); !errors.Is(err, platform.ErrUnsupported) {
+		t.Fatalf("rejected post err = %v", err)
+	}
+	if _, err := s.planPostMessage("v1", "hi"); !errors.Is(err, errWebViewNoOrigin) {
+		t.Fatalf("no-origin post err = %v", err)
+	}
+
+	// Commit navigate and validate message limits.
+	entry, gen, err := s.resolveNavigateTarget("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	navCmd, err := s.commitNavigate("v1", entry, gen, "http://127.0.0.1:8080/child.html", "http://127.0.0.1:8080")
+	if err != nil || navCmd.cmd != "navigate" || navCmd.targetOrigin != "http://127.0.0.1:8080" {
+		t.Fatalf("commitNavigate = (%+v, %v)", navCmd, err)
+	}
+	if _, err := s.commitNavigate("v1", entry, gen+1, "http://127.0.0.1:8080/stale", "http://127.0.0.1:8080"); !errors.Is(err, platform.ErrCanceled) {
+		t.Fatalf("stale commitNavigate err = %v, want ErrCanceled", err)
+	}
+	if _, err := s.planPostMessage("v1", string([]byte{0xff})); !errors.Is(err, errWebViewMessageInvalid) {
+		t.Fatalf("invalid utf8 post err = %v", err)
+	}
+	if _, err := s.planPostMessage("v1", strings.Repeat("a", MaxWebViewMessageBytes+1)); !errors.Is(err, errWebViewMessageTooLarge) {
+		t.Fatalf("oversized post err = %v", err)
+	}
+	postCmd, err := s.planPostMessage("v1", "ping")
+	if err != nil || postCmd.cmd != "postMessage" || postCmd.targetOrigin != "http://127.0.0.1:8080" || postCmd.data != "ping" {
+		t.Fatalf("planPostMessage = (%+v, %v)", postCmd, err)
+	}
+
+	// Inbound event guards.
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "", gen: gen, kind: platform.WebViewEventFocusIn}); ok {
+		t.Fatal("empty id must be rejected")
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen + 1, kind: platform.WebViewEventFocusIn}); ok {
+		t.Fatal("stale gen must be rejected")
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "rej", gen: s.entries["rej"].gen, kind: platform.WebViewEventFocusIn}); ok {
+		t.Fatal("rejected host event must be rejected")
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: strings.Repeat("a", MaxWebViewURLBytes+1)}); ok {
+		t.Fatal("oversized load url must be rejected")
+	}
+	if _, ev, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: "http://127.0.0.1:8080/child.html"}); !ok || ev.Kind != platform.WebViewEventLoad {
+		t.Fatalf("valid load rejected: ok=%t ev=%+v", ok, ev)
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventMessage, origin: "null", data: "x"}); ok {
+		t.Fatal("null origin must be rejected")
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventMessage, origin: "http://evil.example", data: "x"}); ok {
+		t.Fatal("mismatched origin must be rejected")
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventMessage, origin: "http://127.0.0.1:8080", data: strings.Repeat("b", MaxWebViewMessageBytes+1)}); ok {
+		t.Fatal("oversized message must be rejected")
+	}
+	if id, ev, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventMessage, origin: "http://127.0.0.1:8080", data: "pong"}); !ok || id != "v1" || ev.Data != "pong" || ev.Origin != "http://127.0.0.1:8080" {
+		t.Fatalf("valid message rejected: ok=%t id=%q ev=%+v", ok, id, ev)
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventFocusOut, delta: 2}); ok {
+		t.Fatal("invalid delta must be rejected")
+	}
+	if _, ev, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventFocusOut, delta: -1}); !ok || ev.Delta != -1 {
+		t.Fatalf("valid focusOut rejected: ok=%t ev=%+v", ok, ev)
+	}
+	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventEval}); ok {
+		t.Fatal("unsupported event kind must be rejected")
+	}
+
+	// Close emits close cmd once and subsequent close is idempotent.
+	if cmd, send := s.planClose("v1"); !send || cmd.cmd != "close" || cmd.gen != gen {
+		t.Fatalf("planClose(v1) = (%+v, %t)", cmd, send)
+	}
+	if _, send := s.planClose("v1"); send {
+		t.Fatal("second planClose(v1) must be no-op")
+	}
+	if _, send := s.planClose("rej"); send {
+		t.Fatal("planClose(rej) must not emit DOM close")
+	}
+	if len(s.entries) != 0 {
+		t.Fatalf("expected empty entries, got %d", len(s.entries))
+	}
+
+	// Generation exhaustion guard.
+	var exh webHostState
+	exh.nextGen = maxSafeJSInt
+	if _, ok := exh.allocGen(); ok {
+		t.Fatal("expected allocGen failure at maxSafeJSInt")
+	}
+	exh.syncSeq = maxSafeJSInt
+	if _, ok := exh.allocSyncSeq(); ok {
+		t.Fatal("expected allocSyncSeq failure at maxSafeJSInt")
+	}
+	if _, send := exh.setWindowVisible(false); send {
+		t.Fatal("empty setWindowVisible should not send")
+	}
+	exh.nextGen = 0
+	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
+	if _, send := exh.setWindowVisible(true); send {
+		t.Fatal("syncSeq exhausted setWindowVisible should not send")
+	}
+	if _, send := exh.takeClearAll(); send {
+		t.Fatal("syncSeq exhausted takeClearAll should not send")
+	}
+	exh.nextGen = maxSafeJSInt
+	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "b", Kind: platform.HostWebView}}, true); send {
+		t.Fatal("gen exhausted createEntry should not send")
+	}
+	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "a", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}}}, true); send {
+		t.Fatal("gen exhausted updateExistingEntry should not send")
+	}
+}

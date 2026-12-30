@@ -1101,7 +1101,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 32);
+  assert.equal(Object.keys(rt2.host).length, 35);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -5928,6 +5928,343 @@ async function testResizeObserverDevicePixelContentBox(hostMod) {
   assert.equal(fb.isDisconnected(), true);
 }
 
+async function testHostWebView3C1(hostMod, workerMod) {
+  const { createHostController, parseSafeWebViewURL } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. URL sanitizer checks.
+  assert.equal(parseSafeWebViewURL(""), null);
+  assert.equal(parseSafeWebViewURL("javascript:alert(1)"), null);
+  assert.equal(parseSafeWebViewURL("vbscript:msgbox(1)"), null);
+  assert.equal(parseSafeWebViewURL("file:///etc/passwd"), null);
+  assert.equal(parseSafeWebViewURL("data:text/html,hi"), null);
+  assert.equal(parseSafeWebViewURL("https://"), null);
+  assert.equal(parseSafeWebViewURL("https:///nohost"), null);
+  assert.equal(parseSafeWebViewURL("https://example.com/\nbad"), null);
+  assert.equal(parseSafeWebViewURL("not a url"), null);
+  assert.deepEqual(parseSafeWebViewURL("http://Example.com:80/child.html"), {
+    url: "http://Example.com:80/child.html",
+    origin: "http://example.com",
+  });
+  assert.deepEqual(parseSafeWebViewURL("http://127.0.0.1:4123/child.html"), {
+    url: "http://127.0.0.1:4123/child.html",
+    origin: "http://127.0.0.1:4123",
+  });
+
+  // 2. Host controller + HostWebView + FocusArbiter + aria-layer modal integration.
+  const winTarget = makeFakeTarget();
+  const docTarget = makeFakeTarget();
+  const canvas = makeFakeElement("canvas");
+  canvas._rect = { left: 10, top: 20, width: 640, height: 480 };
+  const body = makeFakeElement("body");
+  const postedToWorker = [];
+  let workerRef = null;
+  const iframes = [];
+  let docHasFocus = true;
+
+  const win = {
+    location: { href: "http://127.0.0.1:4123/", search: "" },
+    devicePixelRatio: 1,
+    innerWidth: 640,
+    innerHeight: 480,
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+  };
+  const doc = {
+    baseURI: "http://127.0.0.1:4123/",
+    visibilityState: "visible",
+    body,
+    activeElement: canvas,
+    hasFocus: () => docHasFocus,
+    createElement(tag) {
+      const el = makeFakeElement(tag);
+      if (tag === "iframe") {
+        const sent = [];
+        el._sent = sent;
+        const childDocTarget = makeFakeTarget();
+        el.contentDocument = {
+          addEventListener: childDocTarget.addEventListener.bind(childDocTarget),
+          emit: childDocTarget.emit.bind(childDocTarget),
+        };
+        el.contentWindow = {
+          location: { href: "http://127.0.0.1:4123/child.html" },
+          postMessage(data, targetOrigin) { sent.push({ data, targetOrigin }); },
+        };
+        el.blur = () => { if (doc.activeElement === el) doc.activeElement = body; };
+        const origFocus = el.focus.bind(el);
+        el.focus = () => { origFocus(); doc.activeElement = el; };
+        iframes.push(el);
+      }
+      return el;
+    },
+    getElementById: () => null,
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+  };
+
+  const ctrl = createHostController({
+    win,
+    doc,
+    canvas,
+    container: body,
+    baseURL: "http://127.0.0.1:4123/",
+    createWorker: () => {
+      workerRef = {
+        onmessage: null,
+        onerror: null,
+        postMessage(msg) { postedToWorker.push(msg); },
+        terminate() {},
+      };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+  const emitFromWorker = (data) => workerRef.onmessage({ data });
+  const hostEvents = () => postedToWorker.filter((m) => m && m.type === "hostEvent");
+
+  emitFromWorker({ type: "setVisible", visible: true });
+
+  // Stale/invalid sync ignored; valid sync mounts iframe with clip-path inset.
+  emitFromWorker({ type: "syncHosts", syncSeq: 0, upserts: [], removes: [] });
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 1,
+    upserts: [
+      { id: "", gen: 1 },
+      { id: "bad-gen", gen: 0 },
+      {
+        id: "wv1", gen: 1,
+        x: 20, y: 30, w: 200, h: 120,
+        clipX: 30, clipY: 40, clipW: 160, clipH: 90,
+        order: 5, mode: 1, visible: true, disabled: false, cutoutHidden: false, focusReq: true,
+      },
+    ],
+    removes: [],
+  });
+  // Stale syncSeq ignored.
+  emitFromWorker({ type: "syncHosts", syncSeq: 1, clearAll: true });
+  assert.equal(ctrl.getState().hostWebViewCount, 1);
+  assert.equal(ctrl.getState().hasHostLayer, true);
+  assert.equal(winTarget.listenerCount("message"), 1);
+  const f1 = iframes[0];
+  assert.equal(f1.style.clipPath, "inset(10px 30px 20px 10px)");
+  assert.equal(f1.style.visibility, "visible");
+  assert.equal(f1.style.pointerEvents, "auto");
+  assert.equal(f1.inert, false);
+  assert.equal(f1.focused, true);
+
+  // Load before navigate is ignored.
+  f1.emit("load");
+  assert.equal(hostEvents().length, 0);
+
+  // Invalid navigate URL ignored; valid navigate sets src and allows load + postMessage.
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "navigate", url: "javascript:alert(1)" });
+  assert.equal(f1.src, undefined);
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "early" });
+  assert.equal(f1._sent.length, 0);
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "navigate", url: "http://127.0.0.1:4123/child.html" });
+  assert.equal(f1.src, "http://127.0.0.1:4123/child.html");
+  f1.emit("load");
+  assert.equal(hostEvents().at(-1).kind, 1);
+  assert.equal(hostEvents().at(-1).url, "http://127.0.0.1:4123/child.html");
+
+  // Same-origin child document capture focus notifies host (Gecko/Firefox path).
+  doc.activeElement = f1;
+  f1.contentDocument.emit("focus");
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+  assert.equal(hostEvents().at(-1).kind, 5);
+  doc.activeElement = canvas;
+  docTarget.emit("focusin", { target: canvas });
+  assert.equal(ctrl.getState().hostFocusedID, "");
+  assert.equal(hostEvents().at(-1).kind, 6);
+
+  // Cross-origin location getter throws -> falls back to lastNavURL.
+  Object.defineProperty(f1.contentWindow, "location", {
+    configurable: true,
+    get() { throw new Error("cross-origin"); },
+  });
+  f1.emit("load");
+  assert.equal(hostEvents().at(-1).url, "http://127.0.0.1:4123/child.html");
+
+  // PostMessage outbound & inbound strict origin/source validation.
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 99, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "stale-gen" });
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://evil.example", data: "wrong-origin" });
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "postMessage", targetOrigin: "http://127.0.0.1:4123", data: "ping" });
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 1, cmd: "unknown" });
+  assert.deepEqual(f1._sent, [{ data: "ping", targetOrigin: "http://127.0.0.1:4123" }]);
+
+  const evBefore = hostEvents().length;
+  winTarget.emit("message", { source: {}, origin: "http://127.0.0.1:4123", data: "spoof-src" });
+  winTarget.emit("message", { source: f1.contentWindow, origin: "null", data: "null-orig" });
+  winTarget.emit("message", { source: f1.contentWindow, origin: "http://evil.example", data: "bad-orig" });
+  winTarget.emit("message", { source: f1.contentWindow, origin: "http://127.0.0.1:4123", data: { nonString: true } });
+  winTarget.emit("message", { source: f1.contentWindow, origin: "http://127.0.0.1:4123", data: "pong" });
+  assert.equal(hostEvents().length, evBefore + 1);
+  assert.equal(hostEvents().at(-1).kind, 4);
+  assert.equal(hostEvents().at(-1).data, "pong");
+
+  // Focus enters iframe via doc focusin; FocusArbiter must NOT steal focus back on win.focus.
+  doc.activeElement = f1;
+  docTarget.emit("focusin", { target: f1 });
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+  assert.equal(hostEvents().at(-1).kind, 5);
+  winTarget.emit("focus");
+  assert.equal(doc.activeElement, f1);
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+
+  // Focus returns to canvas -> FocusOut emitted.
+  doc.activeElement = canvas;
+  docTarget.emit("focusin", { target: canvas });
+  assert.equal(ctrl.getState().hostFocusedID, "");
+  assert.equal(hostEvents().at(-1).kind, 6);
+
+  // Focus enters iframe via win.blur when activeElement switched to iframe.
+  doc.activeElement = f1;
+  winTarget.emit("blur");
+  assert.equal(ctrl.getState().hostFocusedID, "wv1");
+
+  // Modal opens outside iframe -> iframe becomes inert and releases focus.
+  emitFromWorker({
+    type: "axApplyPatch",
+    patchSeq: 1,
+    fullReset: true,
+    focusNodeID: 0,
+    modalNodeID: 1,
+    textBridgeNodeID: 0,
+    textBridgeLinkSeq: 0,
+    upserts: [{ id: 1, parentID: 0, tag: "div", role: "dialog", text: "", winX: 400, winY: 300, w: 150, h: 100, focusable: true, disabled: false, isModal: true, attrs: {}, childIDs: [] }],
+    removes: [],
+  });
+  // Activate ariaLayer first so modal patch applies.
+  const sentinel = body.children.find((c) => c.className === "ambi-ax-sentinel");
+  if (sentinel) sentinel.emit("click");
+  emitFromWorker({
+    type: "axApplyPatch",
+    patchSeq: 2,
+    fullReset: true,
+    focusNodeID: 0,
+    modalNodeID: 1,
+    textBridgeNodeID: 0,
+    textBridgeLinkSeq: 0,
+    upserts: [{ id: 1, parentID: 0, tag: "div", role: "dialog", text: "", winX: 400, winY: 300, w: 150, h: 100, focusable: true, disabled: false, isModal: true, attrs: {}, childIDs: [] }],
+    removes: [],
+  });
+  assert.equal(f1.inert, true);
+  assert.equal(f1.style.pointerEvents, "none");
+  assert.equal(f1.getAttribute("aria-hidden"), "true");
+  assert.equal(ctrl.getState().hostFocusedID, "");
+
+  // Modal covers iframe -> iframe interactive again.
+  emitFromWorker({
+    type: "axApplyPatch",
+    patchSeq: 3,
+    fullReset: false,
+    focusNodeID: 0,
+    modalNodeID: 1,
+    textBridgeNodeID: 0,
+    textBridgeLinkSeq: 0,
+    upserts: [{ id: 1, parentID: 0, tag: "div", role: "dialog", text: "", winX: 0, winY: 0, w: 600, h: 400, focusable: true, disabled: false, isModal: true, attrs: {}, childIDs: [] }],
+    removes: [],
+  });
+  assert.equal(f1.inert, false);
+  assert.equal(f1.style.pointerEvents, "auto");
+
+  // Modal clears -> restored.
+  emitFromWorker({ type: "axClear", patchSeq: 4, textBridgeLinkSeq: 0 });
+  assert.equal(f1.inert, false);
+
+  // Older gen upsert ignored; higher gen destroys old iframe and creates new one.
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 2,
+    upserts: [{ id: "wv1", gen: 0, x: 0, y: 0, w: 10, h: 10, clipX: 0, clipY: 0, clipW: 10, clipH: 10, order: 0, mode: 1, visible: true }],
+    removes: [],
+  });
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 3,
+    upserts: [{ id: "wv1", gen: 2, x: 0, y: 0, w: 100, h: 80, clipX: 0, clipY: 0, clipW: 100, clipH: 80, order: 1, mode: 1, visible: true }],
+    removes: [],
+  });
+  assert.equal(f1.removed, true);
+  assert.equal(iframes.length, 2);
+  const f2 = iframes[1];
+  assert.equal(f2.style.clipPath, "none");
+
+  // Window hide/suspend/resume/close & removes clean up DOM and listeners.
+  emitFromWorker({ type: "setVisible", visible: false });
+  assert.equal(f2.style.visibility, "hidden");
+  emitFromWorker({ type: "setVisible", visible: true });
+  assert.equal(f2.style.visibility, "visible");
+  winTarget.emit("pagehide", { persisted: true });
+  assert.equal(f2.style.visibility, "hidden");
+  winTarget.emit("pageshow", { persisted: true });
+  assert.equal(f2.style.visibility, "visible");
+
+  emitFromWorker({ type: "hostCommand", hostID: "wv1", gen: 2, cmd: "close" });
+  assert.equal(f2.removed, true);
+  assert.equal(ctrl.getState().hostWebViewCount, 0);
+  assert.equal(ctrl.getState().hasHostLayer, false);
+  assert.equal(winTarget.listenerCount("message"), 0);
+
+  // Sync then removes, clearAll, and pagehide(persisted=false) finalize cleanly.
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 4,
+    upserts: [{ id: "wv2", gen: 3, x: 0, y: 0, w: 50, h: 50, clipX: 0, clipY: 0, clipW: 50, clipH: 50, order: 0, mode: 1, visible: true }],
+    removes: [],
+  });
+  emitFromWorker({ type: "syncHosts", syncSeq: 5, upserts: [], removes: ["wv2"] });
+  assert.equal(ctrl.getState().hostWebViewCount, 0);
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 6,
+    upserts: [{ id: "wv3", gen: 4, x: 0, y: 0, w: 50, h: 50, clipX: 0, clipY: 0, clipW: 50, clipH: 50, order: 0, mode: 1, visible: true }],
+    removes: [],
+  });
+  emitFromWorker({ type: "syncHosts", syncSeq: 7, clearAll: true });
+  assert.equal(ctrl.getState().hostWebViewCount, 0);
+
+  emitFromWorker({
+    type: "syncHosts",
+    syncSeq: 8,
+    upserts: [{ id: "wv4", gen: 5, x: 0, y: 0, w: 50, h: 50, clipX: 0, clipY: 0, clipW: 50, clipH: 50, order: 0, mode: 1, visible: true }],
+    removes: [],
+  });
+  winTarget.emit("pagehide", { persisted: false });
+  assert.equal(ctrl.getState().hostWebViewCount, 0);
+  assert.equal(ctrl.getState().hasHostLayer, false);
+  assert.equal(winTarget.listenerCount("message"), 0);
+  ctrl.finalize(0, "");
+
+  // 3. Worker runtime hostEvent / syncHosts / hostCommand validation & drain.
+  const posted = [];
+  const rt = createWorkerRuntime({ post: (m) => posted.push(m) });
+  const gotHostEvents = [];
+  rt.host.attach(() => {}, () => {});
+  rt.host.setHostHandler((ev) => gotHostEvents.push(ev));
+  rt.host.syncHosts({ syncSeq: 0 });
+  rt.host.syncHosts({ syncSeq: 1, clearAll: false, upserts: [{ id: "wv1", gen: 1 }], removes: [] });
+  rt.host.hostCommand({ hostID: "", gen: 1, cmd: "navigate" });
+  rt.host.hostCommand({ hostID: "wv1", gen: 1, cmd: "navigate", url: "http://127.0.0.1:4123/a" });
+  assert.equal(posted.filter((m) => m.type === "syncHosts").length, 1);
+  assert.equal(posted.filter((m) => m.type === "hostCommand").length, 1);
+
+  rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "", gen: 1, kind: 1 });
+  rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 1, delta: 9 });
+  rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 4, data: "ok", origin: "http://127.0.0.1:4123" });
+  await Promise.resolve();
+  assert.equal(gotHostEvents.length, 1);
+  assert.equal(gotHostEvents[0].data, "ok");
+
+  // Fill queue past cap -> excess dropped cleanly.
+  for (let i = 0; i < 270; i += 1) {
+    rt.enqueueStructuredMessage({ type: "hostEvent", hostID: "wv1", gen: 1, kind: 5 });
+  }
+  assert.equal(rt.getState().hostEventQueueLen, 256);
+  rt.localStop();
+  assert.equal(rt.getState().hostEventQueueLen, 0);
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -5961,6 +6298,7 @@ async function main() {
   await testHostRelationProjection(hostMod);
   await testWebCacheAndParallelBoot5B2(hostMod, workerMod);
   await testAgentBridge4B1(hostMod, workerMod);
+  await testHostWebView3C1(hostMod, workerMod);
 
   if (useExternalV8Cov) {
     testRealTimerSubprocess();
@@ -6275,6 +6613,31 @@ async function main() {
     ["host:ro_observe_fallback_catch", hostCov, hostSource, "lastDevicePixelBox = null;\n      observer.observe(target);", "function observeCanvasDevicePixelBox(observer, target) {"],
     ["host:ro_watchdpr_clear_stale", hostCov, hostSource, "if (lastDevicePixelBox !== null && lastDevicePixelBox.dpr !== nextDpr) {\n            lastDevicePixelBox = null;\n          }", "function watchDPR(signal) {"],
     ["host:ro_cb_stopped_return", hostCov, hostSource, "if (finalized || fatalShown) return;\n        updateDevicePixelBoxFromEntries(entries);", "function bindInputs() {"],
+
+    // Wave 7 W7-4 checks (ADR-084 Stage 3C-1, Web HostWebView controlled iframe).
+    ["host:3c1_parse_url_reject", hostCov, hostSource, 'if ((scheme !== "http:" && scheme !== "https:") || !parsed.hostname || !parsed.origin || parsed.origin === "null") {\n    return null;\n  }', "export function parseSafeWebViewURL(raw) {", "return null;"],
+    ["host:3c1_parse_url_ok", hostCov, hostSource, "return { url: raw, origin: parsed.origin };", "export function parseSafeWebViewURL(raw) {"],
+    ["host:3c1_focus_arbiter_skip_host", hostCov, hostSource, "if (getHostBridge?.()?.isOwnNode(doc?.activeElement)) return;", "function reconcileFocus(trustDetachedOwned = false) {"],
+    ["host:3c1_aria_emit_modal_state", hostCov, hostSource, "onModalStateChange?.(getModalState());", "function emitModalState() {"],
+    ["host:3c1_clip_inset", hostCov, hostSource, "return `inset(${top}px ${right}px ${bottom}px ${left}px)`;", "function formatHostClipPath(rect, clip) {"],
+    ["host:3c1_remove_layer_empty", hostCov, hostSource, "removeElementSafe(hostLayer);\n      hostLayer = null;", "function removeLayerIfEmpty() {"],
+    ["host:3c1_modal_block_entry", hostCov, hostSource, "return !isRectContained(entry.rect, modalState.rect);", "function isEntryModalBlocked(entry) {"],
+    ["host:3c1_message_forward", hostCov, hostSource, "kind: HOST_EVENT_MESSAGE,", "function handleWindowMessage(ev) {"],
+    ["host:3c1_load_cross_origin_fallback", hostCov, hostSource, "// Cross-origin frame location is intentionally unreadable.", "function createEntry(item) {"],
+    ["host:3c1_child_doc_focus_capture", hostCov, hostSource, "onHostFocusEntered?.(entry.iframe);", "function createEntry(item) {"],
+    ["host:3c1_upsert_replace_gen", hostCov, hostSource, "if (entry && item.gen > entry.gen) {", "function upsertEntry(item) {"],
+    ["host:3c1_apply_sync_clear_all", hostCov, hostSource, "clearAllEntries(true);", "function applySync(patch) {"],
+    ["host:3c1_cmd_navigate", hostCov, hostSource, "entry.iframe.src = parsed.url;", "function applyCommand(msg) {"],
+    ["host:3c1_cmd_post_message", hostCov, hostSource, "entry.iframe.contentWindow.postMessage(msg.data, entry.expectedOrigin);", "function applyCommand(msg) {"],
+    ["host:3c1_cmd_close", hostCov, hostSource, 'case "close":', "function applyCommand(msg) {"],
+    ["host:3c1_reconcile_focus_in", hostCov, hostSource, "emitHostEvent({ hostID: entry.id, gen: entry.gen, kind: HOST_EVENT_FOCUS_IN });", "function reconcileFocusTarget(target) {"],
+    ["host:3c1_reconcile_focus_out", hostCov, hostSource, "emitHostEvent({ hostID: prev.id, gen: prev.gen, kind: HOST_EVENT_FOCUS_OUT, delta: 0 });", "function reconcileFocusTarget(target) {"],
+    ["host:3c1_worker_msg_dispatch", hostCov, hostSource, 'case "syncHosts":\n        hostBridge?.applySync(msg);', "function handleWorkerMessage(ev) {"],
+    ["worker:3c1_drain_host_event", workerCov, workerSource, "hostHandler(item.msg);", "function drainInbox() {"],
+    ["worker:3c1_enqueue_host_event", workerCov, workerSource, "hostEventQueueBytes += bytes;", "function enqueueHostEvent(data) {"],
+    ["worker:3c1_enqueue_host_cap_drop", workerCov, workerSource, "if (hostEventQueue.length >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {\n      return;\n    }", "function enqueueHostEvent(data) {", "return;"],
+    ["worker:3c1_host_sync_post", workerCov, workerSource, 'type: "syncHosts",', "syncHosts(patch) {"],
+    ["worker:3c1_host_cmd_post", workerCov, workerSource, 'type: "hostCommand",', "hostCommand(cmd) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

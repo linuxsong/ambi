@@ -1,0 +1,237 @@
+//go:build js && wasm
+
+package web
+
+import (
+	"math"
+	"syscall/js"
+
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+func (p webHostSyncPatch) toJSMap() map[string]any {
+	upserts := make([]any, len(p.upserts))
+	for i := range p.upserts {
+		u := &p.upserts[i]
+		upserts[i] = map[string]any{
+			"id":           u.id,
+			"gen":          float64(u.gen),
+			"x":            float64(u.x),
+			"y":            float64(u.y),
+			"w":            float64(u.w),
+			"h":            float64(u.h),
+			"clipX":        float64(u.clipX),
+			"clipY":        float64(u.clipY),
+			"clipW":        float64(u.clipW),
+			"clipH":        float64(u.clipH),
+			"order":        float64(u.order),
+			"mode":         float64(u.mode),
+			"visible":      u.visible,
+			"disabled":     u.disabled,
+			"cutoutHidden": u.cutoutHidden,
+			"focusReq":     u.focusReq,
+		}
+	}
+	removes := make([]any, len(p.removes))
+	for i, id := range p.removes {
+		removes[i] = id
+	}
+	return map[string]any{
+		"syncSeq":  float64(p.syncSeq),
+		"clearAll": p.clearAll,
+		"upserts":  upserts,
+		"removes":  removes,
+	}
+}
+
+func (c webHostWireCmd) toJSMap() map[string]any {
+	return map[string]any{
+		"hostID":       c.hostID,
+		"gen":          float64(c.gen),
+		"cmd":          c.cmd,
+		"url":          c.url,
+		"targetOrigin": c.targetOrigin,
+		"data":         c.data,
+	}
+}
+
+// SupportsHost reports runtime host support on Web: only HostWebView is supported.
+func (w *Window) SupportsHost(kind platform.HostKind) bool {
+	return w != nil && !w.closed && kind == platform.HostWebView
+}
+
+// HostIsComposited reports false on Web because controlled iframes use native
+// browser compositing rather than ambi GPU textures.
+func (w *Window) HostIsComposited(platform.HostKind) bool { return false }
+
+func (w *Window) hostsLive() bool {
+	return w != nil && !w.closed && !w.plat.quitRequested.Load()
+}
+
+// SyncHosts reconciles Worker-side host specifications and emits an incremental
+// patch to the main-thread iframe owner without mirroring DOM state in Go.
+func (w *Window) SyncHosts(specs []platform.HostSpec) {
+	if !w.hostsLive() {
+		return
+	}
+	patch, send, rejected := w.hosts.planSync(specs, w.acceptsInput())
+	if send {
+		w.plat.callHostSafe("syncHosts", patch.toJSMap())
+	}
+	for i := range rejected {
+		if !w.hostsLive() {
+			return
+		}
+		w.handler.HostEvent(rejected[i].id, rejected[i].event)
+	}
+}
+
+func (w *Window) syncHostsWindowVisibility() {
+	if !w.hostsLive() {
+		return
+	}
+	patch, send := w.hosts.setWindowVisible(w.acceptsInput())
+	if send {
+		w.plat.callHostSafe("syncHosts", patch.toJSMap())
+	}
+}
+
+func (w *Window) closeAllHosts() {
+	patch, send := w.hosts.takeClearAll()
+	if send {
+		w.plat.callHostSafe("syncHosts", patch.toJSMap())
+	}
+}
+
+// HostCommand executes the supported HostWebView v1 command subset (Navigate,
+// PostMessage, Close) and explicitly returns platform.ErrUnsupported for
+// unsupported commands such as Eval, Back, Reload, Reply, OptionSelect, and ContextAction.
+func (w *Window) HostCommand(id string, cmd any) error {
+	if !w.hostsLive() {
+		return platform.ErrCanceled
+	}
+	wvCmd, ok := cmd.(platform.WebViewCommand)
+	if !ok {
+		return platform.ErrUnsupported
+	}
+	switch wvCmd.Kind {
+	case platform.WebViewCmdNavigate:
+		return w.execHostNavigate(id, wvCmd.URL)
+	case platform.WebViewCmdPostMessage:
+		wireCmd, err := w.hosts.planPostMessage(id, wvCmd.Data)
+		if err != nil {
+			return err
+		}
+		w.plat.callHostSafe("hostCommand", wireCmd.toJSMap())
+		return nil
+	case platform.WebViewCmdClose:
+		if wireCmd, send := w.hosts.planClose(id); send {
+			w.plat.callHostSafe("hostCommand", wireCmd.toJSMap())
+		}
+		return nil
+	case platform.WebViewCmdEval,
+		platform.WebViewCmdBack,
+		platform.WebViewCmdReload,
+		platform.WebViewCmdReply,
+		platform.WebViewCmdOptionSelect,
+		platform.WebViewCmdContextAction:
+		return platform.ErrUnsupported
+	default:
+		return platform.ErrUnsupported
+	}
+}
+
+func (w *Window) execHostNavigate(id, rawURL string) error {
+	entry, gen, err := w.hosts.resolveNavigateTarget(id)
+	if err != nil {
+		return err
+	}
+	var allowFn func(string) bool
+	if policy, ok := w.handler.(platform.HostNavigationPolicy); ok {
+		allowFn = func(u string) bool {
+			return policy.HostAllowNavigation(id, u)
+		}
+	}
+	normalized, origin, err := validateWebViewURL(rawURL, allowFn)
+	if err != nil {
+		return err
+	}
+	if !w.hostsLive() {
+		return platform.ErrCanceled
+	}
+	wireCmd, err := w.hosts.commitNavigate(id, entry, gen, normalized, origin)
+	if err != nil {
+		return err
+	}
+	w.plat.callHostSafe("hostCommand", wireCmd.toJSMap())
+	return nil
+}
+
+// HostSnapshot returns a zero HostImage because Web iframes cannot be captured
+// into ambi GPU textures.
+func (w *Window) HostSnapshot(string) platform.HostImage { return platform.HostImage{} }
+
+func isValidJSFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func parseJSHostEvent(v js.Value) (webHostWireEvent, bool) {
+	if !isHostObject(v) {
+		return webHostWireEvent{}, false
+	}
+	idVal := v.Get("hostID")
+	kindVal := v.Get("kind")
+	if idVal.Type() != js.TypeString || kindVal.Type() != js.TypeNumber {
+		return webHostWireEvent{}, false
+	}
+	gen, ok := parseSafeJSUint(v.Get("gen"), 1)
+	if !ok {
+		return webHostWireEvent{}, false
+	}
+	rawKind := kindVal.Float()
+	if !isValidJSFloat(rawKind) || math.Trunc(rawKind) != rawKind || rawKind < 1 || rawKind > 255 {
+		return webHostWireEvent{}, false
+	}
+	ev := webHostWireEvent{
+		hostID: idVal.String(),
+		gen:    gen,
+		kind:   platform.WebViewEventKind(uint8(rawKind)),
+	}
+	if u := v.Get("url"); u.Type() == js.TypeString {
+		ev.url = u.String()
+	}
+	if d := v.Get("data"); d.Type() == js.TypeString {
+		ev.data = d.String()
+	}
+	if o := v.Get("origin"); o.Type() == js.TypeString {
+		ev.origin = o.String()
+	}
+	if dl := v.Get("delta"); dl.Type() == js.TypeNumber {
+		rawDelta := dl.Float()
+		if !isValidJSFloat(rawDelta) || math.Trunc(rawDelta) != rawDelta || rawDelta < -1 || rawDelta > 1 {
+			return webHostWireEvent{}, false
+		}
+		ev.delta = int(rawDelta)
+	}
+	return ev, true
+}
+
+func (p *Platform) handleJSHost(args []js.Value) any {
+	if p == nil || p.state.Load() != platRunning || p.quitRequested.Load() || len(args) < 1 {
+		return nil
+	}
+	w := p.win
+	if w == nil || w.closed {
+		return nil
+	}
+	wireEv, ok := parseJSHostEvent(args[0])
+	if !ok {
+		return nil
+	}
+	id, ev, valid := w.hosts.resolveInboundEvent(wireEv)
+	if !valid {
+		return nil
+	}
+	w.handler.HostEvent(id, ev)
+	return nil
+}

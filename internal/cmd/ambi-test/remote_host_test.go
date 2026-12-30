@@ -2785,17 +2785,68 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rLock, outLock := NewRunner(DefaultManifest(), cfgLock, repoLock, &bytes.Buffer{}, &bytes.Buffer{})
+	var lockOut, lockErr bytes.Buffer
+	rLock, err := NewRunner(DefaultManifest(), cfgLock, repoLock, &lockOut, &lockErr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rLock.OS = "darwin"
 	rLock.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
-	rLock.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int { return 0 }
-	rLock.lockPollInterval = 20 * time.Millisecond
-	start := time.Now()
-	rcLock := rLock.RunTier("stage")
-	elapsed := time.Since(start)
-	if rcLock != 1 || elapsed > 2*time.Second {
-		t.Fatalf("locked gui rc=%d elapsed=%v (want rc=1, elapsed < 2s)\n%v", rcLock, elapsed, outLock)
+	execCalled := false
+	rLock.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		execCalled = true
+		return 0
 	}
+	rLock.lockPollInterval = 20 * time.Millisecond
+
+	// Assert the clamped wait budget directly at acquireGUISharedLockRaw without
+	// relying on whole-RunTier wall-clock timing. Cancel immediately once the
+	// first waiting line records the clamped remaining duration.
+	const clampBudget = 2 * time.Second
+	assertClampedRemaining := func(label, log string, requireLine bool) {
+		t.Helper()
+		const prefix = "remaining "
+		found := false
+		rest := log
+		for {
+			_, after, ok := strings.Cut(rest, prefix)
+			if !ok {
+				break
+			}
+			raw, tail, ok := strings.Cut(after, ")")
+			if !ok {
+				break
+			}
+			found = true
+			d, parseErr := time.ParseDuration(strings.TrimSpace(raw))
+			if parseErr != nil || d > clampBudget {
+				t.Fatalf("%s logged unclamped remaining %q (parseErr=%v, want <= %s)\n%s", label, raw, parseErr, clampBudget, log)
+			}
+			rest = tail
+		}
+		if requireLine && !found && !strings.Contains(log, "gui: step deadline expired before acquiring shared lock") {
+			t.Fatalf("%s missing clamped remaining log or expired-deadline note:\n%s", label, log)
+		}
+	}
+
+	clampCtx, cancelClamp := context.WithTimeout(context.Background(), clampBudget)
+	defer cancelClamp()
+	clampOut := newTriggerWriter("lock: waiting for", cancelClamp)
+	if rel, ok := rLock.acquireGUISharedLockRaw(clampCtx, clampOut); ok {
+		rel()
+		t.Fatal("acquireGUISharedLockRaw succeeded while exclusive lock was held")
+	}
+	assertClampedRemaining("acquireGUISharedLockRaw", clampOut.String(), true)
+
+	rcLock := rLock.RunTier("stage")
+	tierLog := lockOut.String() + lockErr.String()
+	if rcLock != 1 || execCalled {
+		t.Fatalf("locked gui rc=%d execCalled=%v (want rc=1, execCalled=false)\n%s", rcLock, execCalled, tierLog)
+	}
+	if !strings.Contains(tierLog, "gui: ") {
+		t.Fatalf("locked gui output missing gui failure reason:\n%s", tierLog)
+	}
+	assertClampedRemaining("RunTier", tierLog, false)
 
 	// 2. Native deps manifest mismatch disables fastpath even when cache file matches current binary SHA.
 	envCache := newFakeRemoteEnv(t)

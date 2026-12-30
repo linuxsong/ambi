@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -78,6 +79,109 @@ func newExecTestRunner(t *testing.T, env ...string) *Runner {
 	return r
 }
 
+// manualDeadlineContext transitions deterministically to
+// context.DeadlineExceeded when expire is called, allowing timeout tests to
+// wait for child readiness before firing the deadline.
+type manualDeadlineContext struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+	err  atomic.Pointer[error]
+}
+
+func newManualDeadlineContext(parent context.Context) (*manualDeadlineContext, func()) {
+	c := &manualDeadlineContext{
+		Context: parent,
+		done:    make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		c.cancel(parent.Err())
+	})
+	return c, func() { _ = stop() }
+}
+
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineContext) Err() error {
+	if p := c.err.Load(); p != nil {
+		return *p
+	}
+	return c.Context.Err()
+}
+
+func (c *manualDeadlineContext) cancel(err error) {
+	c.once.Do(func() {
+		if err == nil {
+			err = context.Canceled
+		}
+		c.err.Store(&err)
+		close(c.done)
+	})
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.cancel(context.DeadlineExceeded)
+}
+
+func waitPIDsOrDone(done <-chan struct{}, timeout time.Duration, paths ...string) ([]int, bool, error) {
+	pids := make([]int, len(paths))
+	deadline := time.Now().Add(timeout)
+	for {
+		allReady := true
+		for i, path := range paths {
+			if pids[i] > 0 {
+				continue
+			}
+			data, err := os.ReadFile(path)
+			if err == nil {
+				if pid, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && pid > 0 {
+					pids[i] = pid
+					continue
+				}
+			}
+			allReady = false
+		}
+		if allReady {
+			return pids, true, nil
+		}
+		if time.Now().After(deadline) {
+			return pids, false, errors.New("timed out waiting for PID files: " + strings.Join(paths, ", "))
+		}
+		select {
+		case <-done:
+			return pids, false, errors.New("step exited before PID files were ready")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func waitGroupGone(pgid int, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if groupGone(pgid) {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func waitProcessGone(pid int, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // A timed-out step's whole process group goes: the leader gets SIGTERM, a
 // grandchild that ignores SIGTERM and holds the output pipe gets SIGKILL
 // after the grace, and Wait does not block on the pipe it holds.
@@ -87,20 +191,36 @@ func TestExecCmdTimeoutStopsProcessGroup(t *testing.T) {
 	leaderPID := filepath.Join(dir, "leader.pid")
 	grandPID := filepath.Join(dir, "grandchild.pid")
 	killGroupOnCleanup(t, leaderPID)
-	script := writeScript(t, dir, "step.sh", `echo $$ >"$1"
-sh -c 'trap "" TERM; echo $$ >"$1"; exec sleep 60' sh "$2" &
+	// Publish grandchild.pid atomically after trap "" TERM is installed, print
+	// started, and only then publish leader.pid so timeout fires after readiness.
+	script := writeScript(t, dir, "step.sh", `sh -c 'trap "" TERM; echo $$ >"$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60' sh "$2" &
+while [ ! -s "$2" ]; do sleep 0.01; done
 echo started
+echo $$ >"$1.tmp" && mv "$1.tmp" "$1"
 sleep 60
 `)
 	r := newExecTestRunner(t)
 	r.stopGrace = 300 * time.Millisecond
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	var out bytes.Buffer
-	start := time.Now()
-	rc := r.execCmdContext(ctx, nil, "", dir, nil, &out, []string{"/bin/sh", script, leaderPID, grandPID})
-	elapsed := time.Since(start)
+	ctx, stopCtx := newManualDeadlineContext(t.Context())
+	defer stopCtx()
+	var out syncBuffer
+	var rc int
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rc = r.execCmdContext(ctx, nil, "", dir, nil, &out, []string{"/bin/sh", script, leaderPID, grandPID})
+	}()
+
+	pids, ready, waitErr := waitPIDsOrDone(done, 30*time.Second, leaderPID, grandPID)
+	if !ready {
+		<-done
+		t.Fatalf("step exited before PIDs ready (err=%v, rc=%d):\n%s", waitErr, rc, out.String())
+	}
+	triggeredAt := time.Now()
+	ctx.expire()
+	<-done
+	elapsed := time.Since(triggeredAt)
 
 	if rc != 1 {
 		t.Fatalf("rc = %d, want 1\n%s", rc, out.String())
@@ -111,12 +231,11 @@ sleep 60
 	if elapsed > 10*time.Second {
 		t.Fatalf("stopping took %v; the grandchild's pipe must not block past the grace", elapsed)
 	}
-	pgid := waitPID(t, leaderPID)
-	grandchild := waitPID(t, grandPID)
-	if !groupGone(pgid) {
+	pgid, grandchild := pids[0], pids[1]
+	if !waitGroupGone(pgid, 5*time.Second) {
 		t.Fatalf("process group %d still has members after the step", pgid)
 	}
-	if err := syscall.Kill(grandchild, 0); !errors.Is(err, syscall.ESRCH) {
+	if err := waitProcessGone(grandchild, 5*time.Second); err != nil {
 		t.Fatalf("grandchild %d survived the step: kill(0) = %v", grandchild, err)
 	}
 }
@@ -166,8 +285,9 @@ func TestRunTierStepTimeoutContinuesWithOtherSteps(t *testing.T) {
 	leaderPID := filepath.Join(work, "leader.pid")
 	grandPID := filepath.Join(work, "grandchild.pid")
 	killGroupOnCleanup(t, leaderPID)
-	writeScript(t, repo, "scripts/check.sh", `echo $$ >`+leaderPID+`
-sh -c 'trap "" TERM; echo $$ >`+grandPID+`; exec sleep 60' &
+	writeScript(t, repo, "scripts/check.sh", `sh -c 'trap "" TERM; echo $$ >"`+grandPID+`.tmp" && mv "`+grandPID+`.tmp" "`+grandPID+`"; exec sleep 60' &
+while [ ! -s "`+grandPID+`" ]; do sleep 0.01; done
+echo $$ >"`+leaderPID+`.tmp" && mv "`+leaderPID+`.tmp" "`+leaderPID+`"
 sleep 60
 `)
 	writeScript(t, repo, "scripts/verify-notify.sh", "echo notify ran\n")
@@ -211,10 +331,10 @@ sleep 60
 	if !strings.Contains(checkLine, "fail") || !strings.Contains(notifyLine, "pass") {
 		t.Fatalf("summary lines check=%q notify=%q", checkLine, notifyLine)
 	}
-	if pgid := waitPID(t, leaderPID); !groupGone(pgid) {
+	if pgid := waitPID(t, leaderPID); !waitGroupGone(pgid, 5*time.Second) {
 		t.Fatalf("timed-out step left process group %d", pgid)
 	}
-	if grandchild := waitPID(t, grandPID); !errors.Is(syscall.Kill(grandchild, 0), syscall.ESRCH) {
+	if grandchild := waitPID(t, grandPID); waitProcessGone(grandchild, 5*time.Second) != nil {
 		t.Fatalf("timed-out step left grandchild %d", grandchild)
 	}
 	if _, err := ParseStepTimeout("soon"); err == nil {

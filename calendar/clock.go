@@ -37,7 +37,11 @@ func sampleClockNow(now func() time.Time) time.Time {
 }
 
 func clockLocaleEqual(a, b core.Locale) bool {
-	if a.RegionalFormat != b.RegionalFormat || a.HourCycle != b.HourCycle {
+	if a.RegionalFormat != b.RegionalFormat ||
+		a.HourCycle != b.HourCycle ||
+		a.DecimalSeparator != b.DecimalSeparator ||
+		a.GroupingSeparator != b.GroupingSeparator ||
+		a.NumberGrouping != b.NumberGrouping {
 		return false
 	}
 	if !slices.Equal(a.Languages, b.Languages) {
@@ -67,6 +71,7 @@ type calendarClockComp struct {
 	lastActive        bool
 	lastHasCustomNow  bool
 	lastDay           Date
+	lastSample        time.Time
 	backoff           time.Duration
 }
 
@@ -112,30 +117,28 @@ func (c *calendarClockComp) syncClock(cx *core.Cx) func() {
 	active := cx.WindowActive()
 	hasCustomNow := p.now != nil
 
+	localeChanged := !clockLocaleEqual(c.lastLocale, loc)
+	reactivated := !c.lastActive && active
+	wasCustom := c.lastHasCustomNow
+	c.lastLocale = loc
+	c.lastActive = active
+	c.lastHasCustomNow = hasCustomNow
+
 	if !hasCustomNow {
-		needResample := !c.armed || c.lastHasCustomNow || !clockLocaleEqual(c.lastLocale, loc) || (!c.lastActive && active)
-		c.lastLocale = loc
-		c.lastActive = active
-		c.lastHasCustomNow = false
-		if !needResample {
+		if c.armed && !wasCustom && !localeChanged && !reactivated {
 			return nil
 		}
-		cur := c.takeInitialOrSample(nil)
-		c.armAt(cx, cur, false)
+		c.armAt(cx, c.takeInitialOrSample(nil), false)
 		return nil
 	}
 
-	c.lastLocale = loc
-	c.lastActive = active
-	wasCustom := c.lastHasCustomNow
-	c.lastHasCustomNow = true
 	cur := c.takeInitialOrSample(p.now)
 	day := DateFromTime(cur)
 	deadline := gregorian.NextMidnight(cur)
-	if c.armed && wasCustom && day == c.lastDay && deadline.Equal(c.scheduledDeadline) {
+	if c.armed && wasCustom && !reactivated && !localeChanged &&
+		day == c.lastDay && deadline.Equal(c.scheduledDeadline) && cur.Equal(c.lastSample) {
 		return nil
 	}
-	c.backoff = 0
 	c.armAt(cx, cur, false)
 	return nil
 }
@@ -159,10 +162,13 @@ func (c *calendarClockComp) armAt(cx *core.Cx, cur time.Time, fromFire bool) {
 			c.backoff = nextClockBackoff(c.backoff)
 			delay = max(delay, c.backoff)
 		}
+	} else {
+		c.backoff = 0
 	}
 	c.stopTimer()
 	gen := c.gen
 	c.lastDay = day
+	c.lastSample = cur
 	c.scheduledDeadline = deadline
 	c.armed = true
 	c.today.Set(day)

@@ -33,10 +33,18 @@ func TestClockLocaleEqualAndBackoff(t *testing.T) {
 	diffDay := core.Locale{Languages: []string{"en-US"}, RegionalFormat: "en-US", HourCycle: core.HourCycle12, FirstWeekday: &tue}
 	diffLang := core.Locale{Languages: []string{"zh-CN"}, RegionalFormat: "en-US", HourCycle: core.HourCycle12, FirstWeekday: &mon}
 	diffFmt := core.Locale{Languages: []string{"en-US"}, RegionalFormat: "de-DE", HourCycle: core.HourCycle12, FirstWeekday: &mon}
+	diffDec := core.Locale{Languages: []string{"en-US"}, RegionalFormat: "en-US", HourCycle: core.HourCycle12, FirstWeekday: &mon, DecimalSeparator: ","}
+	diffGrp := core.Locale{Languages: []string{"en-US"}, RegionalFormat: "en-US", HourCycle: core.HourCycle12, FirstWeekday: &mon, GroupingSeparator: " "}
+	diffNumGrp := core.Locale{Languages: []string{"en-US"}, RegionalFormat: "en-US", HourCycle: core.HourCycle12, FirstWeekday: &mon, NumberGrouping: core.DisabledNumberGrouping()}
 	if !clockLocaleEqual(base, same) {
 		t.Fatal("identical locales should compare equal")
 	}
-	if clockLocaleEqual(base, diffDay) || clockLocaleEqual(base, diffLang) || clockLocaleEqual(base, diffFmt) {
+	if clockLocaleEqual(base, diffDay) ||
+		clockLocaleEqual(base, diffLang) ||
+		clockLocaleEqual(base, diffFmt) ||
+		clockLocaleEqual(base, diffDec) ||
+		clockLocaleEqual(base, diffGrp) ||
+		clockLocaleEqual(base, diffNumGrp) {
 		t.Fatal("distinct locales must not compare equal")
 	}
 	if got := nextClockBackoff(0); got != time.Second {

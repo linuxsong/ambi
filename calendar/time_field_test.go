@@ -301,6 +301,128 @@ func TestTimeFieldZeroTearSingleFrameExternalUpdates(t *testing.T) {
 	}
 }
 
+func TestTimeFieldSyncedDraftAcrossABA(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOf(8, 15, 0))
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+				HourCycle(core.HourCycle24).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				Element()
+		}),
+		dev.WithSize(280, 100),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	h.Settle()
+	// User commits A (08:15) -> 09:15 so raw.rev advances and synced tracks 09:15.
+	focusByID(t, h, "tf/hour")
+	h.Press(core.KeyUp)
+	h.Settle()
+	if got := val.Peek().String(); got != "09:15:00" {
+		t.Fatalf("after KeyUp: %q, want 09:15:00", got)
+	}
+
+	// User enters partial draft "2" on minute without changing external 09:15.
+	focusByID(t, h, "tf/minute")
+	h.Type("2")
+	h.Settle()
+	assertSegValueText(t, h, "tf/minute", "02")
+
+	// External update A(09:15) -> B(21:45) discards partial draft on the same frame.
+	val.Set(calendar.TimeOf(21, 45, 0))
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "21")
+	assertSegValueText(t, h, "tf/minute", "45")
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after A->B: %v", err)
+	}
+
+	// External reset B(21:45) -> A(09:15) must detect change via synced snapshot and stay clean.
+	val.Set(calendar.TimeOf(9, 15, 0))
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "09")
+	assertSegValueText(t, h, "tf/minute", "15")
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after B->A: %v", err)
+	}
+}
+
+func TestTimeField12hLeadingZeroBackspace(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		locale string
+	}{
+		{name: "en_US", locale: "en-US"},
+		{name: "zh_CN", locale: "zh-CN"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			val := core.NewState(calendar.TimeOfDay{})
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: tc.locale, Languages: []string{tc.locale}}).
+						HourCycle(core.HourCycle12).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element()
+				}),
+				dev.WithSize(320, 120),
+				dev.WithManualClock(),
+				dev.WithVerifyIncremental(true),
+			)
+			defer h.Close()
+
+			h.Settle()
+			focusByID(t, h, "tf/hour")
+			hourNode, _ := h.Find("tf/hour")
+			emptyShot, err := h.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			h.Type("0")
+			h.Settle()
+			assertSegValueText(t, h, "tf/hour", "Empty")
+			typedShot, err := h.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if imagesEqual(emptyShot, typedShot) {
+				t.Fatalf("%s: expected pending leading zero to render visually", tc.name)
+			}
+
+			h.Press(core.KeyBackspace)
+			h.Settle()
+			if h.FocusedNode() != hourNode.NodeID() {
+				t.Fatalf("%s: Backspace on pending leading zero moved focus away from hour", tc.name)
+			}
+			assertSegValueText(t, h, "tf/hour", "Empty")
+			clearedShot, err := h.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !imagesEqual(emptyShot, clearedShot) {
+				t.Fatalf("%s: Backspace on pending leading zero did not clear visual text", tc.name)
+			}
+			if err := h.VerifyIncremental(); err != nil {
+				t.Fatalf("VerifyIncremental: %v", err)
+			}
+		})
+	}
+}
+
 func TestTimeField12hRejectsZeroZeroAndEnterCommit(t *testing.T) {
 	t.Parallel()
 
@@ -490,6 +612,57 @@ func TestTimeFieldSharedDayPeriodPrefixes(t *testing.T) {
 		focusByID(t, h, "outside")
 		if got := val.Peek().String(); got != "04:10:00" {
 			t.Fatalf("ak Blur disambiguation = %q, want 04:10:00", got)
+		}
+
+		// Reset to PM, type "an", move focus internally to hour (ak pattern is "h:mm a"),
+		// verify AM disambiguated immediately while focus stays inside, then type "5" -> 05:10:00.
+		val.Set(calendar.TimeOf(16, 10, 0))
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("an")
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		if got := val.Peek().String(); got != "04:10:00" {
+			t.Fatalf("ak internal focus transfer to hour disambiguation = %q, want 04:10:00", got)
+		}
+		h.Type("5")
+		h.Settle()
+		focusByID(t, h, "outside")
+		if got := val.Peek().String(); got != "05:10:00" {
+			t.Fatalf("ak internal move->hour->5 disambiguation = %q, want 05:10:00", got)
+		}
+	})
+
+	t.Run("cv_nnbsp_day_period_accepts_ascii_space", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(3, 20, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "cv", Languages: []string{"cv"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// cv day periods are "к.\u202fу." (AM) and "к.\u202fх." (PM).
+		// Typing an ordinary ASCII space must normalize to match the NNBSP string.
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("к. х.")
+		h.Settle()
+		if got := val.Peek().String(); got != "15:20:00" {
+			t.Fatalf("cv ASCII space dayPeriod match = %q, want 15:20:00", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
 }

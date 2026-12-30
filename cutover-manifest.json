@@ -843,7 +843,7 @@
       ],
       "target_package": "ambi/core",
       "target_stage": "M1.7",
-      "verification_requirements": "Cross-OS FFI controlled Fail-Fast (ADR-127 §6.3), inline/threaded render parity, 0 idle wakeups, macOS Metal + Linux lavapipe/X11/Wayland + Windows WARP smoke e2e, profile-selfcheck.sh symbols check",
+      "verification_requirements": "Cross-OS FFI direct Fail-Fast (ADR-127 §6.3, D4723), inline/threaded render parity, 0 idle wakeups, macOS Metal + Linux lavapipe/X11/Wayland + Windows WARP smoke e2e, profile-selfcheck.sh symbols check",
       "status": "PLANNED",
       "verification_tests": []
     },

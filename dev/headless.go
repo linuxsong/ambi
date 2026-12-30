@@ -52,7 +52,10 @@ func WithManualClock() HeadlessOption {
 }
 
 // WithLocale configures the preferred BCP 47 locale tag for text shaping and
-// layout.
+// layout. Because all windows attached to the same App share one FontSystem
+// (D4668 Q6=A, D4721), specifying WithLocale on a second window whose
+// canonicalized language list conflicts with the App's existing shared
+// FontSystem fails fast with a panic instead of mutating sibling windows.
 func WithLocale(tag string) HeadlessOption {
 	return func(c *headlessConfig) {
 		c.cfg.Locale = tag

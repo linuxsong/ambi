@@ -33,10 +33,11 @@ func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindPaste, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	w.dispatchPasteEvent(pd)
 	completed = true
@@ -86,10 +87,11 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindAsyncPaste, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	if t := r.tree(); t != nil {
 		w.applyEditablePastePayload(t, ap.pasteContext, ap.text)
@@ -110,10 +112,11 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindText, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	w.dispatchTextEvent(s)
 	completed = true

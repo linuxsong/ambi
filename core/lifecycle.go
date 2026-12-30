@@ -408,7 +408,11 @@ func (p *framePipeline) insertPostEventsAt(mark int, fns ...func()) {
 }
 
 func (p *framePipeline) viewportChanged() bool {
-	return p.viewWidth != p.lastWidth || p.viewHeight != p.lastHeight || normalizeScale(p.viewScale) != p.lastScale
+	return p.viewWidth != p.lastWidth ||
+		p.viewHeight != p.lastHeight ||
+		normalizeScale(p.viewScale) != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH
 }
 
 func (p *framePipeline) hasFrameWork() bool {

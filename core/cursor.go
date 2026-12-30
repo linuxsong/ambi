@@ -594,8 +594,8 @@ func implicitCursorForNode(t *treeStore, n *RenderNode) (Cursor, bool) {
 }
 
 func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
-	// L0: closed / hidden / inactive windows always settle immediately to CursorDefault.
-	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.pipeline.tree == nil {
+	// L0: closed / hidden / non-pointer-eligible windows settle immediately to CursorDefault.
+	if w == nil || !w.canAcceptPointerOrWheelInput() || w.pipeline.tree == nil {
 		return CursorDefault, true
 	}
 	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {
@@ -833,8 +833,14 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 		if w.cursor.hasCommitted && w.cursor.committed == next {
 			continue
 		}
-		if w.plat != nil {
-			w.plat.SetCursor(toPlatformCursor(next))
+		switch pw, permit := w.admitWindowOutbound(); permit {
+		case outboundDenied:
+			w.cursor.phase = cursorFlushIdle
+			normalExit = true
+			return progressed
+		case outboundHeadless:
+		case outboundNative:
+			pw.SetCursor(toPlatformCursor(next))
 			if w.cursorEpochStale(startEpoch) {
 				normalExit = true
 				return true
@@ -900,6 +906,9 @@ func (a *App) flushDirtyCursorsOnly() bool {
 		}
 	}
 	completed = true
+	if h := a.host.Load(); h != nil {
+		h.flushDeferredZeroWindowSettle()
+	}
 	return true
 }
 

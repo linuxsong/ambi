@@ -294,56 +294,6 @@ func readSystemLocale() Locale {
 	}
 }
 
-func applyDatePreferences(plat platform.Platform, l Locale) Locale {
-	reader, ok := plat.(platform.LocaleDatePreferences)
-	if !ok {
-		return l
-	}
-	dp := reader.DatePreferences()
-	l.FirstWeekday = nil
-	if dp.FirstWeekday != nil {
-		wd := *dp.FirstWeekday
-		l.FirstWeekday = &wd
-	}
-	l.HourCycle = HourCycleDefault
-	switch dp.HourCycle {
-	case 12:
-		l.HourCycle = HourCycle12
-	case 24:
-		l.HourCycle = HourCycle24
-	}
-	return l
-}
-
-func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
-	reader, ok := plat.(platform.LocaleNumberPreferences)
-	if !ok {
-		return l
-	}
-	np := reader.NumberPreferences()
-	l.DecimalSeparator = np.DecimalSeparator
-	l.GroupingSeparator = np.GroupingSeparator
-	l.numberGrouping = np.Grouping
-	l.sourceRegionalFormat = l.RegionalFormat
-	l.hasNumberSource = true
-	return l
-}
-
-func readPlatformLocale(plat platform.Platform) Locale {
-	var l Locale
-	if src, ok := plat.(platform.LocaleSource); ok {
-		snap := src.SystemLocale()
-		l = Locale{
-			Languages:      slices.Clone(snap.Languages),
-			RegionalFormat: snap.RegionalFormat,
-		}
-	} else {
-		l = readSystemLocale()
-	}
-	l = applyDatePreferences(plat, l)
-	return normalizeLocale(applyNumberPreferences(plat, l))
-}
-
 func directionForLanguages(languages []string) LayoutDirection {
 	if text.PreferredRightToLeft(languages) {
 		return LayoutDirectionRightToLeft
@@ -439,33 +389,22 @@ func (a *App) syncEffectiveLocaleAndFontsInBatch(env *appSystemEnv, prevEffLangs
 }
 
 func (a *App) syncEffectiveLocaleFonts() {
-	if a == nil || !a.canAcceptWindow() || len(a.windows) == 0 {
+	if a == nil || !a.canAcceptWindow() || a.fonts.sys == nil {
 		return
 	}
 	langs := a.effectiveLocale().Languages
-	for _, w := range slices.Clone(a.windows) {
-		if w == nil || w.closed || w.fonts == nil {
-			continue
-		}
-		if w.fonts.SetLanguages(langs) {
-			w.invalidateTextLayoutForPreferencesDirty()
-		}
-	}
-}
-
-func (a *App) readPlatformLocaleChangeForOS(p platform.Platform, goos string) Locale {
-	if _, hasSource := p.(platform.LocaleSource); hasSource || goos != "linux" {
-		return readPlatformLocale(p)
-	}
-	return normalizeLocale(applyNumberPreferences(p, applyDatePreferences(p, a.storedSystemLocale().clone())))
-}
-
-func (a *App) onPlatformLocaleChanged(p platform.Platform, epoch uint64) {
-	next := a.readPlatformLocaleChangeForOS(p, runtime.GOOS)
-	if !a.isCurrentPlatformToken(p, epoch) {
+	canon := text.CanonicalLanguages(langs)
+	changed := a.fonts.sys.SetLanguages(langs)
+	a.fonts.langs = canon
+	if !changed {
 		return
 	}
-	a.applySystemLocale(next)
+	for _, w := range slices.Clone(a.windows) {
+		if w == nil || w.closed {
+			continue
+		}
+		w.invalidateTextLayoutForPreferencesDirty()
+	}
 }
 
 func (a *App) applySystemLocale(next Locale) {
@@ -524,7 +463,7 @@ func (a *App) ensureHeadlessSystemLocaleSeeded() {
 		return
 	}
 	checkWriteAllowed(a, "App.ensureHeadlessSystemLocaleSeeded")
-	if !a.canAcceptWindow() || a.plat != nil {
+	if !a.canAcceptWindow() || a.currentPlatform() != nil {
 		return
 	}
 	env := a.ensureSysEnv()

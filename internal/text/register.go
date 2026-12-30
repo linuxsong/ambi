@@ -290,24 +290,27 @@ func (fs *FontSystem) registerAppFont(blob registeredBlob, res ot.Resource, fp [
 		srcPath = fmt.Sprintf("appfs:%d:%s", fs.nextAppID, blob.source.path)
 	}
 	seenFam := map[string]bool{}
+	sawExhausted := false
 	for _, pf := range parsed {
 		famKey := familyKey(pf.desc.family)
 		// Generic family names are reserved and cannot be overridden by app fonts.
 		if isGenericFamily(famKey) {
 			continue
 		}
-		if !seenFam[pf.desc.family] {
-			seenFam[pf.desc.family] = true
-			blob.families = append(blob.families, pf.desc.family)
-		}
 		cmEntry := &cmapEntry{cm: pf.cm}
 		faceRecs := expandFaceRecs(pf.desc, srcPath, pf.index)
 		list := fs.appFamilies[famKey]
+		registeredAny := false
 		for _, rec := range faceRecs {
 			rec.data, rec.source = blob.data, blob.source
 			rec.cmap = cmEntry
 			rec.color = pf.color
 			reg := fs.register(rec)
+			if reg == nil || reg.id == 0 {
+				sawExhausted = true
+				continue
+			}
+			registeredAny = true
 			var faceChanged bool
 			list, faceChanged = attachAppFace(list, reg)
 			if faceChanged {
@@ -317,11 +320,25 @@ func (fs *FontSystem) registerAppFont(blob registeredBlob, res ot.Resource, fp [
 			// stay idempotent when reactivating the blob later.
 			blob.recs = upsertResourceRec(blob.recs, famKey, reg)
 		}
-		fs.appFamilies[famKey] = list
+		if registeredAny {
+			if !seenFam[pf.desc.family] {
+				seenFam[pf.desc.family] = true
+				blob.families = append(blob.families, pf.desc.family)
+			}
+			fs.appFamilies[famKey] = list
+		}
 	}
-	fs.registeredBlobs[fp] = append(fs.registeredBlobs[fp], blob)
+	if !sawExhausted || len(blob.recs) > 0 {
+		fs.registeredBlobs[fp] = append(fs.registeredBlobs[fp], blob)
+	}
 	if changed {
 		fs.invalidateAfterRegisterLocked()
+	}
+	if sawExhausted {
+		if len(blob.recs) == 0 {
+			return nil, errFaceIDExhausted
+		}
+		return slices.Clone(blob.families), errFaceIDExhausted
 	}
 	return slices.Clone(blob.families), nil
 }

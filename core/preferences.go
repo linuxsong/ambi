@@ -169,48 +169,6 @@ func snapshotToPreferences(snap platform.SystemPreferencesSnapshot) SystemPrefer
 	})
 }
 
-func readStartupTextScaleFactor(plat platform.Platform) float32 {
-	if baseSrc, ok := plat.(platform.TextScaleBaselineSource); ok {
-		if scale := baseSrc.StartupTextScaleFactor(); isFinite(scale) && scale > 0 {
-			return scale
-		}
-	}
-	return defaultTextScale
-}
-
-func readPlatformPreferencesAndMotion(plat platform.Platform) (SystemPreferences, platform.MotionMode) {
-	if plat == nil {
-		return defaultSystemPreferences(), platform.MotionFull
-	}
-	if src, ok := plat.(platform.SystemPreferencesSource); ok {
-		snap := src.SystemPreferences()
-		return snapshotToPreferences(snap), normalizeMotionMode(snap.MotionMode)
-	}
-	prefs := defaultSystemPreferences()
-	if plat.DarkAppearance() {
-		prefs.Appearance = AppearanceDark
-	}
-	mode := normalizeMotionMode(plat.MotionMode(false))
-	prefs.ReducedMotion = mode != platform.MotionFull
-	prefs.DoubleClickInterval = plat.DoubleClickInterval()
-	return normalizeSystemPreferences(prefs), mode
-}
-
-func readPlatformForcedMotionMode(plat platform.Platform) platform.MotionMode {
-	if plat == nil {
-		return 0
-	}
-	if mode := normalizeMotionMode(plat.MotionMode(true)); mode != platform.MotionFull {
-		return mode
-	}
-	return platform.MotionWithoutMovement
-}
-
-func readPlatformPreferences(plat platform.Platform) SystemPreferences {
-	prefs, _ := readPlatformPreferencesAndMotion(plat)
-	return prefs
-}
-
 func effectiveAccentColor(prefs SystemPreferences) Color {
 	if prefs.HasAccentColor {
 		return prefs.AccentColor
@@ -385,18 +343,6 @@ func (a *App) syncDefaultThemeInBatch(prefs SystemPreferences) {
 	for _, win := range slices.Clone(a.windows) {
 		win.onAppThemeChanged()
 	}
-}
-
-func (a *App) onPlatformPreferencesChanged(p platform.Platform, epoch uint64) {
-	nextPrefs, nextMode := readPlatformPreferencesAndMotion(p)
-	if !a.isCurrentPlatformToken(p, epoch) {
-		return
-	}
-	nextForcedMode := readPlatformForcedMotionMode(p)
-	if !a.isCurrentPlatformToken(p, epoch) {
-		return
-	}
-	a.applySystemPreferencesWithMotion(nextPrefs, nextMode, nextForcedMode, true, true)
 }
 
 func (a *App) applySystemPreferences(next SystemPreferences, notify bool) {

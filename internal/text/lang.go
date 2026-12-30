@@ -376,6 +376,12 @@ func firstEnvTag(getenv func(string) string, keys ...string) (string, bool) {
 	return "", false
 }
 
+// CanonicalLanguages canonicalizes BCP 47 language tags, dropping invalid tags
+// and duplicates using the exact same rules as FontSystem.SetLanguages.
+func CanonicalLanguages(tags []string) []string {
+	return canonLangs(tags)
+}
+
 // canonLangs canonicalizes tags, dropping invalid ones and duplicates.
 func canonLangs(tags []string) []string {
 	var out []string

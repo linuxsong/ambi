@@ -116,6 +116,7 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		if dirty {
 			s.tree.fullDirtySeq++
 		}
+		s.wakeWindowIfNeeded()
 		return
 	}
 	if s.kind == subReconcile && inBuild {
@@ -158,6 +159,13 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		s.tree.markDirty(target, flag)
 	default:
 		panic("core: invalid subscriberKind")
+	}
+	s.wakeWindowIfNeeded()
+}
+
+func (s *nodeSubscriber) wakeWindowIfNeeded() {
+	if s.tree.win != nil && (s.tree.app == nil || !s.tree.app.isVerifyReadOnly()) {
+		s.tree.win.wakeOnNeedsFrame()
 	}
 }
 

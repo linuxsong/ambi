@@ -195,7 +195,7 @@ func dmVPQueryInterface(this, riid, out uintptr) uintptr {
 }
 
 func dmVPAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -204,7 +204,7 @@ func dmVPAddRef(this uintptr) uintptr {
 }
 
 func dmVPRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -250,7 +250,7 @@ func dmIntQueryInterface(this, riid, out uintptr) uintptr {
 }
 
 func dmIntAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -259,7 +259,7 @@ func dmIntAddRef(this uintptr) uintptr {
 }
 
 func dmIntRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}

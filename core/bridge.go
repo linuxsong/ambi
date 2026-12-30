@@ -78,7 +78,7 @@ func (item extPostItem) shouldDropOnWindowClose(win *Window, drainedToZero bool)
 	return item.win == win || (drainedToZero && item.bgDiagnostic)
 }
 
-func (a *App) signalExtWake() {
+func (a *App) signalHeadlessExtWake() {
 	if a == nil || a.extWakeCh == nil {
 		return
 	}
@@ -86,6 +86,60 @@ func (a *App) signalExtWake() {
 	case a.extWakeCh <- struct{}{}:
 	default:
 	}
+}
+
+func (a *App) signalExtWake() {
+	if a == nil {
+		return
+	}
+	if h := a.host.Load(); h != nil {
+		h.enqueueUIPump()
+		return
+	}
+	a.signalHeadlessExtWake()
+}
+
+// enqueueExternalPost atomically checks admission, appends item, and reserves a
+// UI pump wake token in a single App.postMu -> realAppHost.pumpMu critical
+// section, then dispatches plat.Post lock-free. extraLocked, if non-nil, runs
+// under App.postMu (and pumpMu when hosted) and MUST NOT acquire any lock or
+// invoke user code.
+func (a *App) enqueueExternalPost(item extPostItem, extraLocked func() bool) bool {
+	if a == nil {
+		return false
+	}
+	var disp pumpDispatch
+	var headlessWake bool
+
+	a.postMu.Lock()
+	h := a.host.Load()
+	if h != nil {
+		h.pumpMu.Lock()
+		if !a.canAcceptExternalPostLockedWithHost(h) || (extraLocked != nil && !extraLocked()) {
+			h.pumpMu.Unlock()
+			a.postMu.Unlock()
+			return false
+		}
+		a.extPosts.queue = append(a.extPosts.queue, item)
+		disp = h.reservePumpWakeLocked(a.plat)
+		h.pumpMu.Unlock()
+		a.postMu.Unlock()
+	} else {
+		if !a.canAcceptExternalPostLockedWithHost(nil) || (extraLocked != nil && !extraLocked()) {
+			a.postMu.Unlock()
+			return false
+		}
+		a.extPosts.queue = append(a.extPosts.queue, item)
+		headlessWake = true
+		a.postMu.Unlock()
+	}
+
+	if disp.plat != nil {
+		disp.host.dispatchPumpWake(disp.plat, disp.tok)
+	} else if headlessWake {
+		a.signalHeadlessExtWake()
+	}
+	return true
 }
 
 func (a *App) canAcceptWindow() bool {
@@ -102,37 +156,26 @@ func (a *App) postExternalWithDrop(fn func(), onDrop func()) bool {
 	if a == nil || fn == nil {
 		return false
 	}
-	a.postMu.Lock()
-	if a.lifeState == appClosed {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+	return a.enqueueExternalPost(extPostItem{
 		fn:     fn,
 		onDrop: onDrop,
-	})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	return true
+	}, nil)
 }
 
 // postExternalIfAliveAndCondWithDrop atomically checks app liveness, optional
 // window liveness, and an optional lock-free allow predicate under a.postMu
 // before enqueuing. allow MUST NOT acquire any lock or invoke user code.
 func (a *App) postExternalIfAliveAndCondWithDrop(win *Window, allow func() bool, fn func(), onDrop func()) bool {
-	a.postMu.Lock()
-	if a.lifeState != appAlive || (win != nil && win.async.closedAtomic.Load()) || (allow != nil && !allow()) {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+	return a.enqueueExternalPost(extPostItem{
 		win:    win,
 		fn:     fn,
 		onDrop: onDrop,
+	}, func() bool {
+		if win != nil && win.async.closedAtomic.Load() {
+			return false
+		}
+		return allow == nil || allow()
 	})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	return true
 }
 
 func (a *App) postExternalIfAliveWithDrop(fn func(), onDrop func()) bool {
@@ -147,19 +190,18 @@ func (a *App) postExternalForWindow(w *Window, fn func(), onDrop func()) bool {
 	if a == nil || w == nil || fn == nil {
 		return false
 	}
-	a.postMu.Lock()
-	if a.lifeState == appClosed || w.async.closedAtomic.Load() {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+	if !a.enqueueExternalPost(extPostItem{
 		win:    w,
 		fn:     fn,
 		onDrop: onDrop,
-	})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	w.wakeOnNeedsFrame()
+	}, func() bool {
+		return !w.async.closedAtomic.Load()
+	}) {
+		return false
+	}
+	// Production invariant: only headless windows wake via onNeedsFrame from
+	// off-UI posts; real native windows wake on the UI thread via pumpGate.
+	w.wakeHeadlessNeedsFrame()
 	return true
 }
 
@@ -167,20 +209,19 @@ func (a *App) postExternalCxForWindow(w *Window, slot *componentSlot, ownerNodeI
 	if a == nil || w == nil || cxFn == nil {
 		return false
 	}
-	a.postMu.Lock()
-	if a.lifeState == appClosed || w.async.closedAtomic.Load() || (slot != nil && slot.dead.Load()) {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+	if !a.enqueueExternalPost(extPostItem{
 		win:         w,
 		slot:        slot,
 		ownerNodeID: ownerNodeID,
 		cxFn:        cxFn,
-	})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	w.wakeOnNeedsFrame()
+	}, func() bool {
+		return !w.async.closedAtomic.Load() && (slot == nil || !slot.dead.Load())
+	}) {
+		return false
+	}
+	// Production invariant: only headless windows wake via onNeedsFrame from
+	// off-UI posts; real native windows wake on the UI thread via pumpGate.
+	w.wakeHeadlessNeedsFrame()
 	return true
 }
 
@@ -188,19 +229,13 @@ func (a *App) postBackgroundDiagnostic(fn func(), onDrop func()) bool {
 	if a == nil || fn == nil {
 		return false
 	}
-	a.postMu.Lock()
-	if a.lifeState == appClosed || a.drainableWinCount <= 0 {
-		a.postMu.Unlock()
-		return false
-	}
-	a.extPosts.queue = append(a.extPosts.queue, extPostItem{
+	return a.enqueueExternalPost(extPostItem{
 		bgDiagnostic: true,
 		fn:           fn,
 		onDrop:       onDrop,
+	}, func() bool {
+		return a.drainableWinCount > 0
 	})
-	a.postMu.Unlock()
-	a.signalExtWake()
-	return true
 }
 
 func (h *appBridgeHandle) Post(fn func()) bool {
@@ -258,7 +293,7 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 
 	select {
 	case <-done:
-	case <-a.closedCh:
+	case <-a.stoppingCh:
 		if state.CompareAndSwap(runSyncPending, runSyncCancelled) {
 			return errAppClosed
 		}
@@ -321,7 +356,11 @@ func (h *appBridgeHandle) Alive() bool {
 	if h == nil || h.app == nil {
 		return false
 	}
-	return h.app.isAlive()
+	a := h.app
+	a.postMu.Lock()
+	ok := a.canAcceptExternalPostLocked()
+	a.postMu.Unlock()
+	return ok
 }
 
 func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach func(), err error) {
@@ -334,7 +373,7 @@ func (h *appBridgeHandle) AttachAgentHook(hook corebridge.AgentHook) (detach fun
 	a := h.app
 	id := nextAgentHookID.Add(1)
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
+	if !a.canAcceptExternalPostLocked() {
 		a.postMu.Unlock()
 		return nil, errAppClosed
 	}
@@ -383,7 +422,7 @@ func (a *App) isAlive() bool {
 		return false
 	}
 	a.postMu.Lock()
-	alive := a.lifeState != appClosed
+	alive := a.lifeState != appClosed && !a.closingFinalized
 	a.postMu.Unlock()
 	return alive
 }
@@ -517,7 +556,7 @@ func (a *App) finishDrainExternalPostsLocked() []extPostItem {
 	a.extPosts.draining = false
 	if head < len(batch) {
 		rem := batch[head:]
-		if a.lifeState == appClosed {
+		if !a.canAcceptExternalPostLocked() {
 			toDrop = collectDropCallbacks(rem)
 		} else {
 			toDrop = a.requeueLiveExternalItemsLocked(rem)
@@ -584,7 +623,7 @@ func (a *App) drainExternalPosts() {
 
 func (a *App) drainExternalPostsOnce() (completed bool) {
 	a.postMu.Lock()
-	if a.lifeState == appClosed || a.extPosts.draining || len(a.extPosts.queue) == 0 {
+	if !a.canAcceptExternalPostLocked() || a.extPosts.draining || len(a.extPosts.queue) == 0 {
 		a.postMu.Unlock()
 		return false
 	}
@@ -617,7 +656,7 @@ func (a *App) drainExternalPostsOnce() (completed bool) {
 
 	for {
 		select {
-		case <-a.closedCh:
+		case <-a.stoppingCh:
 			abortedByClose = true
 			return false
 		default:
@@ -795,16 +834,18 @@ func (a *App) extractAllExternalPostsOnCloseLocked() []extPostItem {
 }
 
 func (a *App) finishCloseApp(firstPanic any) {
+	// Step 1 (under postMu): enter appClosing (closing stoppingCh once),
+	// acquire the one-shot closingFinalized latch, and detach queues/hooks/ledgers.
 	a.postMu.Lock()
-	if a.lifeState == appClosed {
+	a.enterAppClosingLocked()
+	if a.closingFinalized {
 		a.postMu.Unlock()
 		if firstPanic != nil {
 			panic(firstPanic)
 		}
 		return
 	}
-	a.lifeState = appClosed
-	close(a.closedCh)
+	a.closingFinalized = true
 	hooks := a.agentHooks
 	a.agentHooks = nil
 	a.agentHookCount.Store(0)
@@ -820,6 +861,7 @@ func (a *App) finishCloseApp(firstPanic any) {
 	a.pendingOverflowWake = false
 	a.postMu.Unlock()
 
+	// Step 2 (unlocked): run all resource/service cleanup.
 	a.clearPendingEffectsAndSelectors()
 	if len(a.postQueue) > 0 {
 		clear(a.postQueue)
@@ -853,7 +895,17 @@ func (a *App) finishCloseApp(firstPanic any) {
 	for _, entry := range hooks {
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
-	if finalPanic := mergePanic(mergePanic(firstPanic, dropPanic), hookPanic); finalPanic != nil {
+	fontPanic := a.closeFontsCollectPanic()
+
+	// Step 3 (under postMu): commit terminal appClosed state and close closedCh.
+	a.postMu.Lock()
+	if a.lifeState != appClosed {
+		a.lifeState = appClosed
+		close(a.closedCh)
+	}
+	a.postMu.Unlock()
+
+	if finalPanic := mergePanic(mergePanic(mergePanic(firstPanic, dropPanic), hookPanic), fontPanic); finalPanic != nil {
 		panic(finalPanic)
 	}
 }
@@ -895,6 +947,10 @@ func (a *App) closeBareWindowCollectPanic(w *Window) any {
 }
 
 func (a *App) closeApp() {
+	a.closeAppInternal(false)
+}
+
+func (a *App) closeAppInternal(alreadyClosing bool) {
 	if a == nil {
 		return
 	}
@@ -911,11 +967,19 @@ func (a *App) closeApp() {
 		panic(lifecyclePhaseError{op: "App.Close", phase: "producingFrame"})
 	}
 	a.postMu.Lock()
-	if a.lifeState != appAlive {
-		a.postMu.Unlock()
-		return
+	if alreadyClosing {
+		if a.lifeState == appClosed || a.closingFinalized {
+			a.postMu.Unlock()
+			return
+		}
+		a.enterAppClosingLocked()
+	} else {
+		if a.lifeState != appAlive {
+			a.postMu.Unlock()
+			return
+		}
+		a.enterAppClosingLocked()
 	}
-	a.lifeState = appClosing
 	a.postMu.Unlock()
 
 	tok := pushActiveUIApp(a)

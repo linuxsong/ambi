@@ -183,6 +183,7 @@ type inputRouter struct {
 	activePointerType         PointerType
 	activePhase               PointerPhase
 	activeButton              PointerButton
+	activeInputKind           pendingInputKind
 	activeStartCommitGen      uint64
 	activeStartHideGen        uint64
 	activeAborted             bool
@@ -319,6 +320,21 @@ func (r *inputRouter) enterAgentDispatch() {
 	r.activeAllowHiddenInactive = true
 }
 
+func (r *inputRouter) enterInputDispatchWithKind(kind pendingInputKind, id PointerID, typ PointerType, phase PointerPhase, btn PointerButton) pendingInputKind {
+	prev := r.activeInputKind
+	r.enterInputDispatch(id, typ, phase, btn)
+	r.activeInputKind = kind
+	return prev
+}
+
+func (r *inputRouter) popInputKind(prev pendingInputKind) {
+	if r.dispatchDepth == 0 {
+		r.activeInputKind = inputKindNone
+		return
+	}
+	r.activeInputKind = prev
+}
+
 func (r *inputRouter) leaveInputDispatch() {
 	if r.dispatchDepth > 0 {
 		r.dispatchDepth--
@@ -335,6 +351,7 @@ func (r *inputRouter) leaveInputDispatch() {
 		r.activePointerType = PointerMouse
 		r.activePhase = 0
 		r.activeButton = PointerButtonNone
+		r.activeInputKind = inputKindNone
 		r.activeStartCommitGen = 0
 		r.activeStartHideGen = 0
 		r.activeAborted = false
@@ -349,7 +366,7 @@ func (r *inputRouter) dismissDispatchAborted() bool {
 	if r == nil || r.win == nil || r.win.closed {
 		return true
 	}
-	if !r.activeAllowHiddenInactive && (r.win.hidden || !r.win.active) {
+	if !r.activeAllowHiddenInactive && (r.win.hidden || !r.win.activeSatisfiesInputKind(r.activeInputKind)) {
 		return true
 	}
 	return r.win.hideGen != r.activeStartHideGen || r.activeAborted
@@ -1183,10 +1200,11 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(norm.PointerID, norm.Type, norm.Phase, norm.Button)
+	prevKind := r.enterInputDispatchWithKind(inputKindPointer, norm.PointerID, norm.Type, norm.Phase, norm.Button)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	switch norm.Phase {
 	case PointerMove:
@@ -1218,7 +1236,7 @@ func (r *inputRouter) dispatchPointerDown(ev PointerEvent) {
 }
 
 func (w *Window) capturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
-	if w == nil || w.closed || w.hidden || !w.active || w.app == nil || w.pipeline == nil {
+	if w == nil || !w.canAcceptPointerOrWheelInput() {
 		return CaptureHandle{}
 	}
 	if w.app.effectivePhase() != phaseIdle || w.pipeline.lifecycle.drainingPostEvents {
@@ -3301,7 +3319,7 @@ func (r *inputRouter) deliverDeferredPointer(frozen frozenInteractNode, ev Point
 }
 
 func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
-	if r == nil || r.win == nil || r.win.closed || !r.win.isVisibleActive() {
+	if r == nil || !r.win.canAcceptPointerOrWheelInput() {
 		return
 	}
 	if len(r.win.scroll.commands) == 0 || r.win.scroll.drag.active() {
@@ -3382,7 +3400,7 @@ func (r *inputRouter) clearScrollbarHover(t *treeStore, wake bool) bool {
 }
 
 func (r *inputRouter) resyncEditableEdgeScrollAfterScrollbarDragEnd(nodeID NodeID) {
-	if r.win != nil && r.win.isVisibleActive() && r.editable.drag.active && r.editable.drag.targetID == nodeID {
+	if r.win != nil && r.win.canAcceptPointerOrWheelInput() && r.editable.drag.active && r.editable.drag.targetID == nodeID {
 		r.rearmEditableEdgeScrollAfterDiscard(r.eventNow())
 	}
 }
@@ -3528,7 +3546,7 @@ func (r *inputRouter) commitDirectScrollOffset(t *treeStore, n *RenderNode, sc *
 }
 
 func (r *inputRouter) reevaluateScrollbarHoverAfterSuppressionExit(id PointerID, typ PointerType) {
-	if typ == PointerTouch || r == nil || r.win == nil || r.win.closed || r.win.hidden || !r.win.active {
+	if typ == PointerTouch || r == nil || !r.win.canAcceptPointerOrWheelInput() {
 		return
 	}
 	if r.win.scroll.drag.active() {

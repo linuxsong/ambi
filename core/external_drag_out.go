@@ -250,7 +250,7 @@ func buildPlatformClipboardDataFromPrepared(a *App, prep preparedDataPackage) (p
 func (r *inputRouter) isExternalDragOutStartLive(srcID NodeID) bool {
 	w := r.win
 	a := w.app
-	if !a.canAcceptWindow() || !w.isVisibleActive() || r.dispatchRevoked() {
+	if !a.canAcceptWindow() || !w.canAcceptPointerOrWheelInput() || r.dispatchRevoked() {
 		return false
 	}
 	t := r.tree()
@@ -372,7 +372,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 			a.recordAppError(errDuplicateExternalDragDone)
 		})
 		if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-			sess.sourceWin.wakeOnNeedsFrame()
+			sess.sourceWin.wakeHeadlessNeedsFrame()
 		}
 		return
 	}
@@ -380,7 +380,7 @@ func (a *App) onExternalDragOutDone(sess *externalDragOutSession, chosen DropOpe
 		a.onExternalDragOutDoneOnUI(sess, chosen)
 	})
 	if sess.sourceWin != nil && !sess.sourceWin.async.closedAtomic.Load() {
-		sess.sourceWin.wakeOnNeedsFrame()
+		sess.sourceWin.wakeHeadlessNeedsFrame()
 	}
 }
 

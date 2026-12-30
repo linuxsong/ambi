@@ -684,7 +684,7 @@ func (fs *FontSystem) instantiateFallbackFace(path string, index int, desc faceD
 	}
 	picked.color = color
 	reg := fs.register(picked)
-	if reg == nil {
+	if reg == nil || reg.id == 0 {
 		return nil
 	}
 	if wantItalic && !reg.italic && reg.slant == slantNormal && reg.color == NoColor {

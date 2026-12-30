@@ -6,53 +6,35 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-const (
-	ffiHRNoInterface uintptr = 0x80004002 // E_NOINTERFACE
-	hrFail           uintptr = 0x80004005 // E_FAIL
-)
-
 func clearCOMOutPtr(out uintptr) {
 	if out != 0 {
 		*(*uintptr)(*(*unsafe.Pointer)(unsafe.Pointer(&out))) = 0
 	}
 }
 
-func guardedQueryInterface(out uintptr, fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		clearCOMOutPtr(out)
-		return ffiHRNoInterface
-	}
+func guardedQueryInterface(out uintptr, fn func() uintptr) uintptr {
+	clearCOMOutPtr(out)
 	defer func() {
 		if r := recover(); r != nil {
-			clearCOMOutPtr(out)
-			platform.CatchActiveFFIPanic(r)
-			ret = ffiHRNoInterface
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	return fn()
 }
 
-func guardedHRESULT(fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return hrFail
-	}
+func guardedHRESULT(fn func() uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = hrFail
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	return fn()
 }
 
-func guardedUintptr(fallback uintptr, fn func() uintptr) (ret uintptr) {
-	if platform.ActiveFFITripped() {
-		return fallback
-	}
+func guardedUintptr(fn func() uintptr) uintptr {
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
-			ret = fallback
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	return fn()

@@ -923,6 +923,32 @@ func (s *webClipboardState) beginTeardown() []func(platform.ClipboardData, error
 	return canceledReads
 }
 
+func (s *webClipboardState) abortOnFatal() {
+	s.ensureQuitCh()
+	s.quitOnce.Do(func() {
+		close(s.quitCh)
+	})
+	if st := s.staging; st != nil {
+		st.settled = true
+		st.deferredReads = nil
+		s.staging = nil
+	}
+	for _, r := range s.retired {
+		if r != nil {
+			r.settled = true
+			r.deferredReads = nil
+		}
+	}
+	s.retired = nil
+	s.readReqs = nil
+	s.pendingDeliveries = nil
+	s.pendingDrainScheduled = false
+	s.inFlight = nil
+	s.confirmed = nil
+	s.ownership = clipUnowned
+	s.writeHandler = nil
+}
+
 func validatePasteMsg(msg webPasteMsg) (platform.PasteData, bool) {
 	var cd platform.ClipboardData
 	cd.Text = msg.text

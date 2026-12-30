@@ -82,6 +82,8 @@ type framePipeline struct {
 	viewWidth               float32
 	viewHeight              float32
 	viewScale               float32
+	physWidth               int
+	physHeight              int
 	now                     time.Time
 	lastFrameNow            time.Time
 	hasCommittedFrame       bool
@@ -93,6 +95,8 @@ type framePipeline struct {
 	lastWidth               float32
 	lastHeight              float32
 	lastScale               float32
+	lastPhysW               int
+	lastPhysH               int
 	frameGen                uint64
 	presentedGen            uint64
 	hasEverPresented        bool
@@ -118,7 +122,15 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 		tree.layout = layout.NewTree()
 	}
 	if fonts == nil {
-		fs, err := text.NewFontSystem(text.Options{System: false})
+		var (
+			fs  *text.FontSystem
+			err error
+		)
+		if tree.app != nil {
+			fs, err = tree.app.ensureFontsWithLocale(false, fontLocaleRequest{})
+		} else {
+			fs, err = text.NewFontSystem(text.Options{System: false})
+		}
 		if err != nil {
 			panic(err)
 		}
@@ -300,7 +312,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
-	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale
+	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale || p.physWidth != p.lastPhysW || p.physHeight != p.lastPhysH
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -455,6 +467,13 @@ func viewportPhysPixels(dim, scale float32) int {
 	return int(v)
 }
 
+func (p *framePipeline) resolvePhysSize(width, height, scale float32) (int, int) {
+	if p != nil && p.physWidth > 0 && p.physHeight > 0 {
+		return p.physWidth, p.physHeight
+	}
+	return viewportPhysPixels(width, scale), viewportPhysPixels(height, scale)
+}
+
 func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	needClear := p.render.hasPresented ||
@@ -462,12 +481,13 @@ func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale flo
 		width != p.lastWidth ||
 		height != p.lastHeight ||
 		scale != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH ||
 		p.render.presentedScene().Clear != clearColor
 	if !needClear {
 		return false
 	}
-	physW := viewportPhysPixels(width, scale)
-	physH := viewportPhysPixels(height, scale)
+	physW, physH := p.resolvePhysSize(width, height, scale)
 	sc := p.render.workBuffer()
 	sc.Reset(physW, physH, clearColor)
 	p.render.workScrollbarSnap().reset()
@@ -482,6 +502,8 @@ func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale f
 		width != p.lastWidth ||
 		height != p.lastHeight ||
 		scale != p.lastScale ||
+		p.physWidth != p.lastPhysW ||
+		p.physHeight != p.lastPhysH ||
 		p.render.presentedScene().Clear != clearColor
 	if !needClear {
 		return
@@ -497,6 +519,7 @@ func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale f
 	p.render.hasPresented = false
 	p.counters.Paints++
 	p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+	p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 }
 
 func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32) {
@@ -1014,8 +1037,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 			return false
 		}
 	}
-	physW := viewportPhysPixels(width, scale)
-	physH := viewportPhysPixels(height, scale)
+	physW, physH := p.resolvePhysSize(width, height, scale)
 	sc := p.render.workBuffer()
 	clearColor := toSceneColor(th.Background.Resolve(th))
 	sc.Reset(physW, physH, clearColor)

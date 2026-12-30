@@ -145,7 +145,7 @@ func TestReadOnlySelectionRedactedPixelsAndTransparentHostRing(t *testing.T) {
 	//    - Public A/B highlights stay visible in ScreenshotRedacted.
 	//    - Private P highlight is removed and P's redacted black block stays pixel-identical
 	//      across 0%, 50%, and 100% selection (zero side channel).
-	renderWithPrivRatio := func(selectA bool, privPct int, selectB bool) []byte {
+	renderWithPrivRatio := func(selectA bool, privPct int, selectB bool) (redPix, rawPix []byte) {
 		var scopeRef core.Ref
 		var trigger func(*core.Cx)
 		root := core.Div(
@@ -166,10 +166,21 @@ func TestReadOnlySelectionRedactedPixelsAndTransparentHostRing(t *testing.T) {
 		h := dev.NewHeadless(root, dev.WithSize(260, 140), dev.WithManualClock(), dev.WithVerifyIncremental(true))
 		defer h.Close()
 
-		aInfo, _ := dev.Inspect(h, "pub_a")
-		pInfo, _ := dev.Inspect(h, "priv_p")
-		bInfo, _ := dev.Inspect(h, "pub_b")
+		aInfo, err := dev.Inspect(h, "pub_a")
+		if err != nil {
+			t.Fatalf("Inspect pub_a failed: %v", err)
+		}
+		pInfo, err := dev.Inspect(h, "priv_p")
+		if err != nil {
+			t.Fatalf("Inspect priv_p failed: %v", err)
+		}
+		bInfo, err := dev.Inspect(h, "pub_b")
+		if err != nil {
+			t.Fatalf("Inspect pub_b failed: %v", err)
+		}
 
+		wantText := ""
+		wantHasPrivate := false
 		if selectA || privPct > 0 || selectB {
 			trigger = func(cx *core.Cx) {
 				var anc, foc core.TextSelectionBoundary
@@ -189,31 +200,66 @@ func TestReadOnlySelectionRedactedPixelsAndTransparentHostRing(t *testing.T) {
 				}
 				scopeRef.SetReadOnlyTextSelection(cx, anc, foc)
 			}
+			switch {
+			case selectA && selectB:
+				wantText = "PUBLIC-AAA\nSECRET-123456\nPUBLIC-BBB"
+				wantHasPrivate = true
+			case privPct == 50:
+				wantText = "SECRET"
+				wantHasPrivate = true
+			case privPct == 100:
+				wantText = "SECRET-123456"
+				wantHasPrivate = true
+			case selectA:
+				wantText = "PUBLIC-AAA"
+			}
 			if err := h.Click("btn_go"); err != nil {
 				t.Fatal(err)
 			}
 			h.Settle()
 		}
-		img, err := h.ScreenshotRedacted()
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected headless errors (selectA=%v privPct=%d selectB=%v): %v", selectA, privPct, selectB, errs)
+		}
+		snap, ok := h.TextSelection()
+		if wantText == "" {
+			if ok {
+				t.Fatalf("expected no active selection at 0%%, got %+v", snap)
+			}
+		} else if !ok || snap.PlainText != wantText || snap.HasPrivate != wantHasPrivate {
+			t.Fatalf("TextSelection mismatch (selectA=%v privPct=%d selectB=%v): got ok=%v text=%q hasPriv=%v, want text=%q hasPriv=%v",
+				selectA, privPct, selectB, ok, snap.PlainText, snap.HasPrivate, wantText, wantHasPrivate)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed (selectA=%v privPct=%d selectB=%v): %v", selectA, privPct, selectB, err)
+		}
+		redImg, err := h.ScreenshotRedacted()
 		if err != nil {
 			t.Fatalf("ScreenshotRedacted failed: %v", err)
 		}
-		return decodePNG(t, img).Pix
+		rawImg, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot failed: %v", err)
+		}
+		return decodePNG(t, redImg).Pix, decodePNG(t, rawImg).Pix
 	}
 
-	pix0 := renderWithPrivRatio(false, 0, false)
-	pix50 := renderWithPrivRatio(false, 50, false)
-	pix100 := renderWithPrivRatio(false, 100, false)
+	pix0, raw0 := renderWithPrivRatio(false, 0, false)
+	pix50, raw50 := renderWithPrivRatio(false, 50, false)
+	pix100, raw100 := renderWithPrivRatio(false, 100, false)
+	if bytes.Equal(raw0, raw50) || bytes.Equal(raw50, raw100) || bytes.Equal(raw0, raw100) {
+		t.Fatal("unredacted Screenshot must differ across 0%/50%/100% private selection (precondition against false green)")
+	}
 	if !bytes.Equal(pix0, pix50) || !bytes.Equal(pix0, pix100) {
 		t.Fatal("private text redacted pixels changed across 0%/50%/100% selection (side channel leak)")
 	}
 
-	pixPub := renderWithPrivRatio(true, 0, false)
+	pixPub, _ := renderWithPrivRatio(true, 0, false)
 	if bytes.Equal(pix0, pixPub) {
 		t.Fatal("public A selection highlight must remain visible in ScreenshotRedacted")
 	}
 
-	pixAll := renderWithPrivRatio(true, 100, true)
+	pixAll, _ := renderWithPrivRatio(true, 100, true)
 	if bytes.Equal(pixPub, pixAll) {
 		t.Fatal("public B selection highlight must remain visible in ScreenshotRedacted when spanning A+P+B")
 	}

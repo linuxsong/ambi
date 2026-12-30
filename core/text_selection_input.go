@@ -274,8 +274,8 @@ func (r *inputRouter) cancelRejectedReadOnlyPointerGesture(sess *pointerSession,
 	if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
 		sess.secondary.suppressCanceledGesture(mask)
 	}
-	if len(sess.implicitChain) > 0 {
-		leaves, _ := r.collectLeaves(nil, nil, sess.id, sess.typ, sess.primary, visibleButtons(sess), pos, sess.implicitChain)
+	if sess.typ == PointerTouch && len(sess.implicitChain) > 0 {
+		leaves, _ := r.collectLeaves(nil, nil, sess.id, sess.typ, sess.primary, 0, pos, sess.implicitChain)
 		for i := range leaves {
 			r.enqueueLeaveObligation(leaves[i])
 		}
@@ -453,7 +453,7 @@ func (r *inputRouter) cancelAndSuppressButtonsForLinkPromotion(sess *pointerSess
 		}
 		r.clearPressSlot(sess, b)
 		if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
-			sess.secondary.suppressedUpButtons |= mask
+			sess.secondary.suppressCanceledGesture(mask)
 		}
 	}
 }

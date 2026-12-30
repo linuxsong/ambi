@@ -497,8 +497,8 @@ func clipLineBoxToVisible(
 	clipLeft, clipRight = clipContentBox.X, clipContentBox.X+clipContentBox.Width
 	if needSegmentClip {
 		sampleY := (visTop + visBottom) * 0.5
-		if directHit {
-			sampleY = clampFloat32(contentPtY, visTop, visBottom)
+		if directHit && contentPtY >= visTop && contentPtY <= visBottom {
+			sampleY = contentPtY
 		}
 		clipLeft, clipRight, ok = clipLineSegmentByClips(t, chain, scale, clipLeft, clipRight, sampleY)
 		if !ok {
@@ -553,8 +553,8 @@ func hitTestTextNodeLines(
 		visTop, visBottom := visContentBox.Y, visContentBox.Y+visContentBox.Height
 		if needSegmentClip {
 			sampleY := (visTop + visBottom) * 0.5
-			if directHit {
-				sampleY = clampFloat32(contentPt.Y, visTop, visBottom)
+			if directHit && contentPt.Y >= visTop && contentPt.Y <= visBottom {
+				sampleY = contentPt.Y
 			}
 			var okSeg bool
 			visLeft, visRight, okSeg = clipLineSegmentByClips(t, chain, scale, visLeft, visRight, sampleY)
@@ -648,20 +648,22 @@ func tryDirectHitTextParticipant(
 	has25D, hasXf bool,
 	winPos Point,
 	scale float32,
-	requireInLineBox bool,
+	requireInLineBox, skipBoundsCheck bool,
 ) (textLineHitResult, bool) {
+	if len(chain) == 0 || !layerRootViewport(chain[len(chain)-1]).Contains(winPos) {
+		return textLineHitResult{}, false
+	}
 	t := p.tree
-	contentPt, okPt := windowToNodeHitPoint(t, part, winPos)
+	contentPt, okPt := mapWindowPointToNode(t, part, winPos, true)
 	if !okPt {
 		return textLineHitResult{}, false
 	}
-	rs, _ := part.effectiveResolvedStyle()
-	radii := resolvedRadii(rs, part.effectiveLayoutDir())
-	if !pointInRoundedRect(part.bounds, radii, contentPt) {
-		return textLineHitResult{}, false
-	}
-	if part.flags&flagClips != 0 && !hitInnerClip(part, contentPt) {
-		return textLineHitResult{}, false
+	if !skipBoundsCheck {
+		rs, _ := part.effectiveResolvedStyle()
+		radii := resolvedRadii(rs, part.effectiveLayoutDir())
+		if !pointInRoundedRect(part.bounds, radii, contentPt) {
+			return textLineHitResult{}, false
+		}
 	}
 	visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
 	if !okVis {
@@ -676,6 +678,66 @@ func tryDirectHitTextParticipant(
 		return textLineHitResult{}, false
 	}
 	return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}, true
+}
+
+func projectParticipantNearestLine(
+	p *framePipeline,
+	part *RenderNode,
+	chain []*RenderNode,
+	has25D, hasXf bool,
+	winPos Point,
+	scale float32,
+) (res textLineHitResult, dy, dx float32, ok bool) {
+	t := p.tree
+	visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
+	if !okVis {
+		return textLineHitResult{}, 0, 0, false
+	}
+	var contentPt Point
+	if hasXf {
+		var okPt bool
+		contentPt, okPt = windowToNodeHitPoint(t, part, winPos)
+		if !okPt {
+			return textLineHitResult{}, 0, 0, false
+		}
+	} else {
+		contentPt = winPos.Add(nodeScrollShiftFromAncestors(t, part, scale))
+	}
+	needSegClip := chainNeedsSegmentClip(chain, has25D)
+	off, aff, softEnd, dy, dx, clampedPt, okLine := hitTestTextNodeLines(p, part, chain, needSegClip, false, contentPt, visContent, clipContent, scale)
+	if !okLine {
+		return textLineHitResult{}, 0, 0, false
+	}
+	if hasXf {
+		winClamped, okProj := computeNodeSameLayerAffine2D(t, chain, scale).apply(clampedPt)
+		if !okProj {
+			return textLineHitResult{}, 0, 0, false
+		}
+		dy = float32(math.Abs(float64(winPos.Y - winClamped.Y)))
+		dx = float32(math.Abs(float64(winPos.X - winClamped.X)))
+	}
+	return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}, dy, dx, true
+}
+
+func (p *framePipeline) hitTestScopeParticipantsPass2(parts []*RenderNode, winPos Point, scale float32) textLineHitResult {
+	var chainBuf [nodeChainStackCap]*RenderNode
+	bestDY := float32(math.Inf(1))
+	bestDX := float32(math.Inf(1))
+	var best textLineHitResult
+	for _, part := range parts {
+		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
+		hasXf := has25D || chainHasActivePinnedRow(chain)
+		res, dy, dx, ok := projectParticipantNearestLine(p, part, chain, has25D, hasXf, winPos, scale)
+		if !ok {
+			continue
+		}
+		if !best.found || dy < bestDY || (dy == bestDY && dx < bestDX) {
+			bestDY = dy
+			bestDX = dx
+			best = res
+		}
+	}
+	return best
 }
 
 func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos Point) textLineHitResult {
@@ -698,15 +760,23 @@ func (p *framePipeline) hitTestScopeParticipantsWithParts(scopeRoot *RenderNode,
 	// End->Start->Center + centerClip, 2.5D, scroll, and textLink.hits).
 	var chainBuf [nodeChainStackCap]*RenderNode
 	rawHit := hitTestTree(t, winPos)
-	if rawHit != nil && rawHit.kind == kindTextLink {
+	fromLink := rawHit != nil && rawHit.kind == kindTextLink
+	if fromLink {
 		rawHit = rawHit.parentPtr
 	}
 	if rawHit != nil && rawHit.kind == kindText && slices.Contains(parts, rawHit) {
 		chain, has25D := appendSameLayerChain(chainBuf[:0], rawHit)
 		hasXf := has25D || chainHasActivePinnedRow(chain)
-		if res, ok := tryDirectHitTextParticipant(p, rawHit, chain, has25D, hasXf, winPos, scale, false); ok {
+		if res, ok := tryDirectHitTextParticipant(p, rawHit, chain, has25D, hasXf, winPos, scale, false, fromLink); ok {
 			return res
 		}
+		// Never fall through to Pass 1B and hit a covered participant beneath a topmost
+		// text participant (e.g. click in its self-clipping border band); project onto
+		// rawHit's own nearest visible line first, falling back to Pass 2 only if empty.
+		if res, _, _, ok := projectParticipantNearestLine(p, rawHit, chain, has25D, hasXf, winPos, scale); ok {
+			return res
+		}
+		return p.hitTestScopeParticipantsPass2(parts, winPos, scale)
 	}
 
 	// Pass 1B: fallback direct hit in reverse paint order when an intervening
@@ -715,52 +785,13 @@ func (p *framePipeline) hitTestScopeParticipantsWithParts(scopeRoot *RenderNode,
 	for _, part := range slices.Backward(parts) {
 		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
 		hasXf := has25D || chainHasActivePinnedRow(chain)
-		if res, ok := tryDirectHitTextParticipant(p, part, chain, has25D, hasXf, winPos, scale, true); ok {
+		if res, ok := tryDirectHitTextParticipant(p, part, chain, has25D, hasXf, winPos, scale, true, false); ok {
 			return res
 		}
 	}
 
 	// Pass 2: continuous nearest visible line projection across gaps and margins.
-	bestDY := float32(math.Inf(1))
-	bestDX := float32(math.Inf(1))
-	var best textLineHitResult
-	for _, part := range parts {
-		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
-		hasXf := has25D || chainHasActivePinnedRow(chain)
-		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
-		if !okVis {
-			continue
-		}
-		var contentPt Point
-		if hasXf {
-			var okPt bool
-			contentPt, okPt = windowToNodeHitPoint(t, part, winPos)
-			if !okPt {
-				continue
-			}
-		} else {
-			contentPt = winPos.Add(nodeScrollShiftFromAncestors(t, part, scale))
-		}
-		needSegClip := chainNeedsSegmentClip(chain, has25D)
-		off, aff, softEnd, dy, dx, clampedPt, ok := hitTestTextNodeLines(p, part, chain, needSegClip, false, contentPt, visContent, clipContent, scale)
-		if !ok {
-			continue
-		}
-		if hasXf {
-			winClamped, okProj := computeNodeSameLayerAffine2D(t, chain, scale).apply(clampedPt)
-			if !okProj {
-				continue
-			}
-			dy = float32(math.Abs(float64(winPos.Y - winClamped.Y)))
-			dx = float32(math.Abs(float64(winPos.X - winClamped.X)))
-		}
-		if !best.found || dy < bestDY || (dy == bestDY && dx < bestDX) {
-			bestDY = dy
-			bestDX = dx
-			best = textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
-		}
-	}
-	return best
+	return p.hitTestScopeParticipantsPass2(parts, winPos, scale)
 }
 
 // --- Soft-line geometry for semantic scroll reveal and keyboard navigation ---

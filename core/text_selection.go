@@ -509,6 +509,7 @@ func richAltTextFingerprint(tc *textCold, uptoEnd int) uint64 {
 	var h maphash.Hash
 	h.SetSeed(textSelHashSeed)
 	off := 0
+	matched := false
 	var tmp [16]byte
 	for i := range tc.rich.spans {
 		sp := tc.rich.spans[i]
@@ -521,13 +522,21 @@ func richAltTextFingerprint(tc *textCold, uptoEnd int) uint64 {
 		if !sp.hasAltText() {
 			continue
 		}
+		matched = true
 		binary.LittleEndian.PutUint64(tmp[0:8], uint64(start))
 		binary.LittleEndian.PutUint64(tmp[8:16], uint64(end))
 		_, _ = h.Write(tmp[:])
 		_, _ = h.WriteString(sp.altText())
 		_ = h.WriteByte(0)
 	}
-	return h.Sum64()
+	if !matched {
+		return 0
+	}
+	sig := h.Sum64()
+	if sig == 0 {
+		sig = 1
+	}
+	return sig
 }
 
 func projectTextSelectionSlice(tc *textCold, sa, sb int) string {

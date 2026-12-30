@@ -147,7 +147,7 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 			s.tree.layout.MarkDirty(target.layoutID)
 		}
 		s.tree.editableNeedsResolve = true
-		s.tree.markDirty(target, dirtyLayout|dirtyPaint)
+		s.tree.markDirty(target, dirtyLayout|dirtyPaint|dirtySemantics)
 	case subEditableSelection:
 		s.tree.editableNeedsResolve = true
 		s.tree.markDirty(target, dirtyPaint)
@@ -1011,7 +1011,7 @@ type treeStore struct {
 
 func newTreeStore(app *App) *treeStore {
 	if app == nil {
-		app = NewApp()
+		app = newInitializedApp()
 	}
 	t := &treeStore{
 		app:            app,

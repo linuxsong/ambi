@@ -97,6 +97,9 @@ type framePipeline struct {
 	lastScale               float32
 	lastPhysW               int
 	lastPhysH               int
+	frameGen                uint64
+	presentedGen            uint64
+	hasEverPresented        bool
 	lastPaintedSelSig       uint64
 	paintPhys               physEffectState
 	verifyOnly              bool
@@ -113,7 +116,7 @@ type framePipeline struct {
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newTreeStore(NewApp())
+		tree = newTreeStore(newInitializedApp())
 	}
 	if tree.layout == nil {
 		tree.layout = layout.NewTree()
@@ -146,7 +149,7 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 	if tree == nil {
-		tree = newVerifyTreeStore(NewApp())
+		tree = newVerifyTreeStore(newInitializedApp())
 	} else {
 		tree.arena.isVerifyArena = true
 	}
@@ -237,7 +240,7 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	}
 	p.flushLiveOverflowStateWakes()
 	if w := p.liveOpenWindow(); w != nil && p.tree != nil && p.tree.sem.publishSeq != semPubBefore {
-		w.app.notifyResolveWaiters(w)
+		w.app.notifyResolveWaitersIfIdle(w)
 	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
@@ -279,9 +282,15 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			app.endBatch(completed, tok)
 		}()
 	}
+	var gen uint64
+	var prevSem semPublishSnapshot
+	semSaved := false
 	if !p.verifyOnly {
+		p.frameGen++
+		gen = p.frameGen
 		p.producingFrame = true
 		defer func() {
+			p.finishFrameSemantics(semSaved, gen, prevSem)
 			p.producingFrame = false
 			if p.win != nil {
 				p.win.input.clearPreFrameSnapshots()
@@ -367,6 +376,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	prevSem, semSaved = p.beginFrameSemantics(gen)
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
@@ -428,6 +438,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.drainArenaPendingFree()
 	}
 	p.producingFrame = false
+	if !p.verifyOnly {
+		p.commitPresentedGen(gen)
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	l := &p.lifecycle
 	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())

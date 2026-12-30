@@ -4433,9 +4433,9 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	}
 	if !rectBitsEqual(m.bounds, r.bounds) || m.present != r.present || m.flags != r.flags || m.actionMask != r.actionMask ||
 		m.checked != r.checked || m.hasPopup != r.hasPopup || m.orientation != r.orientation ||
-		m.sortDirection != r.sortDirection || m.live != r.live {
-		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x)",
-			path, m.bounds, m.present, m.flags, m.actionMask, r.bounds, r.present, r.flags, r.actionMask)
+		m.sortDirection != r.sortDirection || m.live != r.live || m.agentMeta != r.agentMeta {
+		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x agent=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x agent=0x%x)",
+			path, m.bounds, m.present, m.flags, m.actionMask, m.agentMeta, r.bounds, r.present, r.flags, r.actionMask, r.agentMeta)
 	}
 	if (m.rare == nil) != (r.rare == nil) {
 		return mismatchf("%s semNode rare nil mismatch: main=%v ref=%v", path, m.rare == nil, r.rare == nil)
@@ -4462,6 +4462,12 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	}
 	if !slices.Equal(mr.describedByIDs, rr.describedByIDs) {
 		return mismatchf("%s semNode describedByIDs mismatch", path)
+	}
+	if mr.hasOptions != rr.hasOptions || !slices.Equal(mr.options, rr.options) {
+		return mismatchf("%s semNode options mismatch", path)
+	}
+	if !slices.Equal(mr.namedActions, rr.namedActions) {
+		return mismatchf("%s semNode namedActions mismatch", path)
 	}
 	return nil
 }

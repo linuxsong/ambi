@@ -6,7 +6,7 @@
 // %LOCALAPPDATA%\app.sock in a directory owned by the current user, with
 // grants only to that user, SYSTEM or Administrators and at least one grant
 // inheritable by files. Headless tests get an in-process client from
-// ui.Headless.Agent. The transport is JSON Lines:
+// dev.Headless.Agent. The transport is JSON Lines:
 // each line is one Request or Response, matched by ID.
 //
 // A session runs hello, windows, observe, act/invoke, wait and screenshot:
@@ -53,8 +53,8 @@ import "encoding/json"
 const Protocol = "ambi.agent/2"
 
 // Capability levels, from least to most powerful. Each level includes the
-// ones below it. They match ui.Read, ui.Interact, ui.Mutate and
-// ui.Sensitive.
+// ones below it. They match core.Read, core.Interact, core.Mutate and
+// core.Sensitive.
 const (
 	CapRead      = "read"
 	CapInteract  = "interact"
@@ -219,8 +219,8 @@ type ObserveResult struct {
 	Focus  string `json:"focus,omitempty"` // full ID of the focused element
 	Tree   *Node  `json:"tree"`            // the window root, or the requested subtree
 	// Busy reports background work of the window that has not finished
-	// (Handle.Go and Cx.Task in the ui package, and the app's clipboard
-	// images being encoded or decoded), Tasks how many. The tree
+	// (Cx.Task, Resource[T], async clipboard, and async system operations in
+	// the core package), Tasks how many. The tree
 	// may change when it completes; wait with Idle to wait for it.
 	Busy  bool `json:"busy,omitempty"`
 	Tasks int  `json:"tasks,omitempty"`
@@ -379,7 +379,10 @@ type Node struct {
 	// Agents can still navigate and operate it.
 	Private bool `json:"private,omitempty"`
 	// Actions lists the supported Op* values followed by the names of
-	// actions handled on this element.
+	// named actions handled on this element and filtered to the session's
+	// live effective capability. Built-in operations omit increment,
+	// decrement, and scroll_to; scroll_to is accepted on any visible live
+	// node without appearing in Actions.
 	Actions []string `json:"actions,omitempty"`
 	// Options lists a select's choices or a text field's suggestions. A
 	// searchbox with suggestions configured reports an empty array when

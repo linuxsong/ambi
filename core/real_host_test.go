@@ -704,8 +704,8 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 			// Reentrant w.Close() inside OnWindowAdded returns errWindowClosedDuringOpen cleanly.
 			panicOnAdd = false
 			hook.onAdded = func(w any) {
-				if win, ok := w.(*Window); ok {
-					win.Close()
+				if aw, ok := w.(agentWindowHandle); ok && aw.win != nil {
+					aw.win.Close()
 				}
 			}
 			if _, werr := a.OpenWindow(WindowOptions{Width: 160, Height: 120}, Div()); !errors.Is(werr, errWindowClosedDuringOpen) {

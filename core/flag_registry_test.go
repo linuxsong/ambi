@@ -305,7 +305,9 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"semActExpand", semActExpand, 1 << 6},
 			{"semActCollapse", semActCollapse, 1 << 7},
 			{"semActContextMenu", semActContextMenu, 1 << 8},
-			{"semActFocusEligible", semActFocusEligible, 1 << 9},
+			{"semActSelect", semActSelect, 1 << 9},
+			{"semActDeselect", semActDeselect, 1 << 10},
+			{"semActFocusEligible", semActFocusEligible, 1 << 11},
 		}
 		var union semActionMask
 		for _, e := range entries {
@@ -317,8 +319,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			union |= e.bit
 		}
-		if len(semActionNames) != 9 {
-			t.Fatalf("len(semActionNames) = %d, want 9 (semActFocusEligible folds into focus)", len(semActionNames))
+		if len(semActionNames) != 11 {
+			t.Fatalf("len(semActionNames) = %d, want 11 (semActFocusEligible folds into focus)", len(semActionNames))
 		}
 	})
 

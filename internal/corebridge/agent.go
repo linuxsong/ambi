@@ -228,8 +228,12 @@ type AgentWindow interface {
 	Info() AgentWindowInfo
 	WaitState() AgentWindowWaitState
 	FlushDiscreteInput()
-	Observe(redactPrivate bool) (AgentObserveSnapshot, *AgentError)
+	Observe(redactPrivate bool, maxActionCap uint8) (AgentObserveSnapshot, *AgentError)
 	NoElementMessage(id string) string
+	// BusyActRequiredCap returns the minimum capability required to execute op
+	// against target while the window is busy, consulting only immutable
+	// presented semantic snapshot metadata (zero flush, zero live arena deref).
+	BusyActRequiredCap(rev uint64, target, op string) uint8
 	// Act atomically performs read-only preflight, node-level capability and
 	// modal checks (AgentErrDenied before Disabled/Stale/BadRequest),
 	// FlushDiscreteInput, liveness and presentation rechecks, post-flush

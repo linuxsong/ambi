@@ -437,6 +437,9 @@ func (p *framePipeline) descendVirtualScrollMountedRows(st *presentRestartState,
 	if vc == nil {
 		return
 	}
+	if !pass.needMainRestart && s != nil && pass.domainOverlayID != 0 {
+		p.publishVirtualScrollRowsToOverlayMaps(s, pass.domainOverlayID, vsNode)
+	}
 	for i := range vc.mountedRows {
 		rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
 		p.dfsVirtualScrollSubtree(st, s, pass, rowNode, nextDepth)
@@ -530,21 +533,19 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	if progressed1 {
 		pass.stepProgressed = true
 	}
-	step2Changed := false
 	if step2Ctx.runStep2 {
-		step2Changed = p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items)
-		if step2Changed {
+		if p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items) {
 			pass.stepProgressed = true
 		}
-	}
-	if !pass.needMainRestart && s != nil && pass.domainOverlayID != 0 && (progressed1 || step2Changed) {
-		p.publishVirtualScrollRowsToOverlayMaps(s, pass.domainOverlayID, vsNode)
 	}
 	p.clearTruncatedVSRecord(st, vsNode.id)
 	sc.clearActivePlan()
 }
 
 func (p *framePipeline) publishVirtualScrollRowsToOverlayMaps(s *overlayScratch, domainOverlayID NodeID, vsNode *RenderNode) {
+	if isInsideFailedBoundaryInLayer(vsNode) {
+		return
+	}
 	vc := vsNode.virtualCold()
 	if vc == nil {
 		return

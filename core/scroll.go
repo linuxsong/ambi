@@ -1900,7 +1900,13 @@ func virtualScrollNestDepth(n *RenderNode) int {
 }
 
 func isTruncatedVirtualScrollCmd(st *presentRestartState, domNode *RenderNode, kind scrollCommandKind) bool {
-	if kind == scrollCmdFlash || isIntoViewCmdKind(kind) || domNode.kind != kindVirtualScroll || st.truncatedVSIDs == nil {
+	if kind == scrollCmdFlash || isIntoViewCmdKind(kind) || domNode.kind != kindVirtualScroll {
+		return false
+	}
+	if virtualScrollNestDepth(domNode) >= maxVirtualScrollNestDepth {
+		return true
+	}
+	if st.truncatedVSIDs == nil {
 		return false
 	}
 	_, truncated := st.truncatedVSIDs[domNode.id]

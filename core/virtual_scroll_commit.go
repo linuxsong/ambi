@@ -399,6 +399,8 @@ func (p *framePipeline) commitVirtualScrollStep1(
 		markHandleOwnershipChanged(st)
 		st.markNeedLiveRefCommit()
 		st.markNeedLiveScrollCtrlCommit()
+		p.tree.ids.dirty = true
+		p.tree.actionsDirty = true
 	}
 	if topoChanged || contentChanged {
 		if st != nil {

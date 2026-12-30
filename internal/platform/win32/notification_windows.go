@@ -209,7 +209,7 @@ func winrtHandlerQueryInterface(this, riid, out uintptr) uintptr {
 }
 
 func winrtHandlerAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}
@@ -219,7 +219,7 @@ func winrtHandlerAddRef(this uintptr) uintptr {
 }
 
 func winrtHandlerRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		if this == 0 {
 			return 0
 		}

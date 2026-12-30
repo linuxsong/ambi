@@ -530,7 +530,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost (injected fault)"))
 		}
-		if err := c.prepare(sc, raster, s.width, s.height, s.format); err != nil {
+		if err := c.prepare(sc, raster, s.width, s.height, s.format, s.colorSpace); err != nil {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
 		if err := c.fault(); err != nil {
@@ -544,7 +544,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		}
 	}
 	var prepareErr error
-	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format) })
+	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format, s.colorSpace) })
 	if prepareErr != nil {
 		return c.stageSurfaceErr(prepareErr)
 	}

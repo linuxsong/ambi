@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 const maxEffectFlushDepth = 32
@@ -172,34 +174,78 @@ func checkReadAllowed(rc ReadContext, op string) {
 	}
 }
 
+func isProducingFrame(app *App, p *framePipeline) bool {
+	return (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame)
+}
+
 func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	if app != nil {
 		checkWriteAllowed(app, op)
 	}
-	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
+	if isProducingFrame(app, p) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
 	}
 }
 
-func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
-	checkWindowRunAllowed(app, p, op)
+// frameStartBlockedPhaseCore reports the blocking phase name when starting a
+// frame is forbidden by lifecycle/reentry invariants. Shared SSOT between
+// checkFrameStartAllowedCore and realWindowHost.canStartFrameNow.
+func frameStartBlockedPhaseCore(app *App, p *framePipeline) (string, bool) {
+	if app != nil {
+		if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+			return eff.String(), true
+		}
+		if app.isVerifyReadOnly() {
+			return phaseVerifyReadOnly.String(), true
+		}
+		switch eff := app.effectivePhase(); eff {
+		case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly, phaseDisposing, phaseMutatingInPlace:
+			return eff.String(), true
+		default:
+		}
+	}
+	if isProducingFrame(app, p) {
+		return "producingFrame", true
+	}
 	if app != nil {
 		if eff := app.effectivePhase(); eff != phaseIdle {
-			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+			return eff.String(), true
 		}
 	}
 	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
-		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
+		return phaseDraining.String(), true
 	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
-		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
+		return "Window.Run", true
+	}
+	return "", false
+}
+
+func frameStartBlockedPhase(app *App, p *framePipeline) (string, bool) {
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		return phase, true
+	}
+	if app != nil && app.frameTurnDepth > 0 {
+		return "frameTurn", true
+	}
+	return "", false
+}
+
+func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 
 func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
-	checkFrameStartAllowedCore(app, p, op)
-	if app != nil && app.frameTurnDepth > 0 {
-		panic(lifecyclePhaseError{op: op, phase: "frameTurn"})
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhase(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 
@@ -343,10 +389,14 @@ type App struct {
 	postMu                 sync.Mutex
 	lifeState              appLifeState
 	closedCh               chan struct{}
+	stoppingCh             chan struct{}
 	extWakeCh              chan struct{}
 	drainableWinCount      int
 	extPosts               extPostState
+	agentCfg               appAgentConfig
 	agentHooks             []agentHookEntry
+	agentHookCount         atomic.Int32
+	frameCommitSeq         atomic.Uint64
 	plat                   platform.Platform
 	motion                 appMotionState
 	clipboard              appClipboardState
@@ -354,11 +404,84 @@ type App struct {
 	fileDialogStub         *headlessFileDialogStub
 	extDragOuts            []*externalDragOutSession
 	extDragOutStarting     bool
+	host                   atomic.Pointer[realAppHost]
+	fonts                  appFontState
 	sysOps                 atomic.Pointer[appSystemOps]
 	sysEnv                 atomic.Pointer[appSystemEnv]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
+	quitOnLast             bool
+	closingFinalized       bool
+}
+
+type appFontState struct {
+	sys    *text.FontSystem
+	langs  []string
+	system bool
+}
+
+type fontLocaleRequest struct {
+	langs  []string
+	strict bool
+}
+
+var (
+	errMixedFontMode      = errors.New("core: cannot attach an embedded-font headless window to a system-font real-window App")
+	errFontLocaleConflict = errors.New("core: headless WithLocale conflicts with App's existing shared FontSystem languages")
+)
+
+func (a *App) ensureFonts(system bool, langs []string) (*text.FontSystem, error) {
+	return a.ensureFontsWithLocale(system, fontLocaleRequest{langs: langs})
+}
+
+func (a *App) ensureFontsWithLocale(system bool, req fontLocaleRequest) (*text.FontSystem, error) {
+	var reqLangs []string
+	if req.strict || len(req.langs) > 0 {
+		reqLangs = text.CanonicalLanguages(req.langs)
+	} else if a != nil {
+		reqLangs = text.CanonicalLanguages(a.effectiveLocale().Languages)
+	}
+	if a == nil {
+		return text.NewFontSystem(text.Options{
+			System:    system,
+			Languages: reqLangs,
+		})
+	}
+	if !system && a.host.Load() != nil {
+		return nil, errMixedFontMode
+	}
+	if a.fonts.sys != nil {
+		if a.fonts.system != system {
+			return nil, errMixedFontMode
+		}
+		if req.strict && !slices.Equal(a.fonts.langs, reqLangs) {
+			return nil, fmt.Errorf("%w: existing=%v requested=%v", errFontLocaleConflict, a.fonts.langs, reqLangs)
+		}
+		return a.fonts.sys, nil
+	}
+	fs, err := text.NewFontSystem(text.Options{
+		System:    system,
+		Languages: reqLangs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.fonts = appFontState{
+		sys:    fs,
+		langs:  reqLangs,
+		system: system,
+	}
+	return fs, nil
+}
+
+func (a *App) closeFontsCollectPanic() any {
+	if a == nil || a.fonts.sys == nil {
+		return nil
+	}
+	fs := a.fonts.sys
+	a.fonts = appFontState{}
+	return callRecover(fs.Close)
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -428,6 +551,10 @@ func (a *App) hasUnwindPostWork() bool {
 }
 
 func (a *App) finishPostWork(completed bool) {
+	a.finishPostWorkWithNotify(completed, true)
+}
+
+func (a *App) finishPostWorkWithNotify(completed, notifyWaiters bool) {
 	if a == nil {
 		return
 	}
@@ -439,7 +566,11 @@ func (a *App) finishPostWork(completed bool) {
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
-	a.flushDirtyCursors()
+	if notifyWaiters {
+		a.flushDirtyCursors()
+		return
+	}
+	a.flushDirtyCursorsOnly()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -484,12 +615,52 @@ func (a *App) isBusyOrPending() bool {
 		a.hasPendingExternalPostOrDraining())
 }
 
+type appAgentConfig struct {
+	maxCap       Capability
+	hiddenMaxCap Capability
+}
+
+func clampCapability(c Capability) Capability {
+	if c > Sensitive {
+		return Sensitive
+	}
+	return c
+}
+
+// SetAgentCapability caps the maximum capability granted to Agent sessions
+// attached to a (default: Mutate). Downgrading takes immediate effect via
+// min(sess.granted, liveMax); raising later never escalates past negotiated cap.
+// Out-of-range values clamp into [Read, Sensitive]. Guarded by checkWriteAllowed.
+func (a *App) SetAgentCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentCapability")
+	a.agentCfg.maxCap = clampCapability(maxCap)
+}
+
+// SetAgentHiddenWindowCapability caps the maximum capability allowed for act
+// and invoke requests targeting hidden windows (default: Read). Clamps [Read, Sensitive].
+func (a *App) SetAgentHiddenWindowCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentHiddenWindowCapability")
+	a.agentCfg.hiddenMaxCap = clampCapability(maxCap)
+}
+
 func newApp() *App {
 	a := &App{
 		lifeState:   appAlive,
 		closedCh:    make(chan struct{}),
+		stoppingCh:  make(chan struct{}),
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
+		quitOnLast:  true,
+		agentCfg: appAgentConfig{
+			maxCap:       Mutate,
+			hiddenMaxCap: Read,
+		},
 	}
 	a.controlSizeDep.ownerApp = a
 	a.componentStylesDep.ownerApp = a
@@ -498,14 +669,68 @@ func newApp() *App {
 	return a
 }
 
-// NewApp creates an isolated App initialized with LightTheme and
-// LayoutDirectionAutomatic (following the effective Locale's language direction,
-// defaulting to left-to-right).
-func NewApp() *App {
+// closeStoppingChLocked idempotently closes a.stoppingCh without mutating
+// a.lifeState or a.closedCh. Callers must hold a.postMu.
+func (a *App) closeStoppingChLocked() {
+	select {
+	case <-a.stoppingCh:
+	default:
+		close(a.stoppingCh)
+	}
+}
+
+// enterAppClosingLocked is the sole transition point from appAlive to appClosing.
+// Callers must hold a.postMu.
+func (a *App) enterAppClosingLocked() {
+	if a.lifeState == appAlive {
+		a.lifeState = appClosing
+		a.closeStoppingChLocked()
+	}
+}
+
+// canAcceptExternalPostLockedWithHost reports whether a accepts external posts.
+// Callers must hold a.postMu and, when h != nil, must already hold h.pumpMu
+// (canonical lock order: postMu -> pumpMu).
+func (a *App) canAcceptExternalPostLockedWithHost(h *realAppHost) bool {
+	if a.lifeState != appAlive {
+		return false
+	}
+	select {
+	case <-a.stoppingCh:
+		return false
+	default:
+	}
+	if h != nil && !h.pumpOpen {
+		return false
+	}
+	return true
+}
+
+// canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
+func (a *App) canAcceptExternalPostLocked() bool {
+	if h := a.host.Load(); h != nil {
+		h.pumpMu.Lock()
+		ok := a.canAcceptExternalPostLockedWithHost(h)
+		h.pumpMu.Unlock()
+		return ok
+	}
+	return a.canAcceptExternalPostLockedWithHost(nil)
+}
+
+func newInitializedApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
 	a.layoutDir = LayoutDirectionAutomatic
 	return a
+}
+
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
+func NewApp() *App {
+	app := newInitializedApp()
+	app.maybeAutoAttachAgent()
+	return app
 }
 
 // attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
@@ -517,6 +742,36 @@ func (a *App) attachPlatform(p platform.Platform) {
 	}
 	a.checkUIThread("App.attachPlatform")
 	a.attachPlatformTx(p)
+}
+
+func (a *App) currentPlatform() platform.Platform {
+	if a == nil {
+		return nil
+	}
+	a.postMu.Lock()
+	p := a.plat
+	a.postMu.Unlock()
+	return p
+}
+
+func (a *App) setPlatformLocked(p platform.Platform) {
+	if a == nil {
+		return
+	}
+	a.postMu.Lock()
+	a.plat = p
+	a.postMu.Unlock()
+}
+
+func (a *App) clearPlatformIfMatches(p platform.Platform) {
+	if a == nil {
+		return
+	}
+	a.postMu.Lock()
+	if a.plat == p {
+		a.plat = nil
+	}
+	a.postMu.Unlock()
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.
@@ -1036,6 +1291,7 @@ func (a *App) drainPost() {
 	a.checkUIThread("drainPost")
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
+	hadPostWork := a.hasPendingPostWork() || a.postScheduled
 	a.postScheduled = false
 	if a.panicUnwindDepth > 0 {
 		return
@@ -1058,7 +1314,7 @@ func (a *App) drainPost() {
 		completed = true
 	}
 	runDrain()
-	a.finishPostWork(true)
+	a.finishPostWorkWithNotify(true, hadPostWork)
 }
 
 func (a *App) runPostBatch(batch []func()) {

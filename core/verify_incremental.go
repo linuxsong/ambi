@@ -21,7 +21,7 @@ import (
 
 // oraclePreservedFlags carries pre-frame interactive and style-presentation flags
 // into the fresh Oracle reference tree.
-const oraclePreservedFlags = flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagStylePresented
+const oraclePreservedFlags = flagHasHover | flagHasFocusWithin | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagStylePresented
 
 type oracleMismatchError struct {
 	msg string
@@ -918,6 +918,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	refTree.root = refRoot.id
 	refTree.verifyMainToRef = idMap
 	if mainTree.win != nil {
+		if fid := mainTree.win.focus.nodeID; fid.Valid() {
+			refTree.verifyFocusNodeID = idMap[fid]
+		}
 		if h := mainTree.win.scroll.hover; h.target.nodeID.Valid() {
 			if rid, ok := idMap[h.target.nodeID]; ok {
 				h.target.nodeID = rid
@@ -940,6 +943,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 			dstOvID = idMap[gp.overlayID]
 		}
 		refTree.globalKeys[scopedGlobalKey{overlayID: dstOvID, key: gp.key}] = gp.dstID
+	}
+	if len(mainTree.focusWithinChain) > 0 {
+		refTree.focusWithinChain = make([]NodeID, 0, len(mainTree.focusWithinChain))
+		for _, mid := range mainTree.focusWithinChain {
+			if rid, ok := idMap[mid]; ok {
+				refTree.focusWithinChain = append(refTree.focusWithinChain, rid)
+			}
+		}
 	}
 	if len(mainTree.overlays) > 0 {
 		refTree.overlays = make([]NodeID, 0, len(mainTree.overlays))
@@ -1350,6 +1361,8 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 	refPipe.viewWidth = width
 	refPipe.viewHeight = height
 	refPipe.viewScale = scale
+	refPipe.physWidth = p.physWidth
+	refPipe.physHeight = p.physHeight
 	refPipe.rootEl = rootEl
 
 	replayTape := tape.cloneForReplay()
@@ -1575,6 +1588,9 @@ func compareTreesAndScenesWithSelection(
 		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
 	}
 	if err := compareMappedNodeID("activeModalID", mainTree, refTree, mainTree.activeModalID, refTree.activeModalID, mainToRef); err != nil {
+		return err
+	}
+	if err := compareFocusWithinChain(mainTree.focusWithinChain, refTree.focusWithinChain, mainToRef); err != nil {
 		return err
 	}
 	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
@@ -2307,6 +2323,19 @@ func compareNodeRoving(path string, mainTree, refTree *treeStore, mn, rn *Render
 	if mTarget != nil && mainToRef[mTarget.id] != rTarget.id {
 		return mismatchf("%s roving lastFocused mismatch: main=%d mapped=%d ref=%d",
 			path, mTarget.id, mainToRef[mTarget.id], rTarget.id)
+	}
+	return nil
+}
+
+func compareFocusWithinChain(mainChain, refChain []NodeID, mainToRef map[NodeID]NodeID) error {
+	if len(mainChain) != len(refChain) {
+		return mismatchf("focusWithinChain len main=%d ref=%d", len(mainChain), len(refChain))
+	}
+	for i := range mainChain {
+		mapped, ok := mainToRef[mainChain[i]]
+		if !ok || mapped != refChain[i] {
+			return mismatchf("focusWithinChain[%d] mismatch: main=%d mapped=%d ok=%v ref=%d", i, mainChain[i], mapped, ok, refChain[i])
+		}
 	}
 	return nil
 }
@@ -3092,7 +3121,11 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onDrag == nil) != (ri.onDrag == nil) ||
 		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) ||
 		(mi.onKeyDown == nil) != (ri.onKeyDown == nil) ||
-		(mi.onWheel == nil) != (ri.onWheel == nil) {
+		(mi.onWheel == nil) != (ri.onWheel == nil) ||
+		(mi.onFocus == nil) != (ri.onFocus == nil) ||
+		(mi.onBlur == nil) != (ri.onBlur == nil) ||
+		(mi.onTextInput == nil) != (ri.onTextInput == nil) ||
+		(mi.onPaste == nil) != (ri.onPaste == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)
 	}
 	if len(mi.wrapPointers) != len(ri.wrapPointers) ||
@@ -3501,6 +3534,7 @@ func styleSpecEqual(a, b *styleSpec) bool {
 		return false
 	}
 	return eqResolvedPtr(a.states.hover, b.states.hover) &&
+		eqResolvedPtr(a.states.focusWithin, b.states.focusWithin) &&
 		eqResolvedPtr(a.states.focus, b.states.focus) &&
 		eqResolvedPtr(a.states.active, b.states.active) &&
 		eqResolvedPtr(a.states.disabled, b.states.disabled) &&
@@ -4431,9 +4465,9 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	}
 	if !rectBitsEqual(m.bounds, r.bounds) || m.present != r.present || m.flags != r.flags || m.actionMask != r.actionMask ||
 		m.checked != r.checked || m.hasPopup != r.hasPopup || m.orientation != r.orientation ||
-		m.sortDirection != r.sortDirection || m.live != r.live {
-		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x)",
-			path, m.bounds, m.present, m.flags, m.actionMask, r.bounds, r.present, r.flags, r.actionMask)
+		m.sortDirection != r.sortDirection || m.live != r.live || m.agentMeta != r.agentMeta {
+		return mismatchf("%s semNode state mismatch: main=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x agent=0x%x) ref=(bounds=%+v pres=0x%x flags=0x%x acts=0x%x agent=0x%x)",
+			path, m.bounds, m.present, m.flags, m.actionMask, m.agentMeta, r.bounds, r.present, r.flags, r.actionMask, r.agentMeta)
 	}
 	if (m.rare == nil) != (r.rare == nil) {
 		return mismatchf("%s semNode rare nil mismatch: main=%v ref=%v", path, m.rare == nil, r.rare == nil)
@@ -4460,6 +4494,12 @@ func compareSemNodeFields(path string, m, r *semNode) error {
 	}
 	if !slices.Equal(mr.describedByIDs, rr.describedByIDs) {
 		return mismatchf("%s semNode describedByIDs mismatch", path)
+	}
+	if mr.hasOptions != rr.hasOptions || !slices.Equal(mr.options, rr.options) {
+		return mismatchf("%s semNode options mismatch", path)
+	}
+	if !slices.Equal(mr.namedActions, rr.namedActions) {
+		return mismatchf("%s semNode namedActions mismatch", path)
 	}
 	return nil
 }

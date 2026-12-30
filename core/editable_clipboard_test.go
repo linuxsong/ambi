@@ -153,7 +153,9 @@ func TestEditableTextAsyncPasteBlockedByInactiveOrHidden(t *testing.T) {
 			case "onpaste_swap_readonly":
 				onPasteFn = func(*Cx, PasteEvent) bool {
 					readOnly.Set(true)
-					hc.win.pipeline.tree.arena.resolve(edID).cold.editable.spec.ReadOnly = true
+					node := hc.win.pipeline.tree.arena.resolve(edID)
+					node.cold.editable.spec.ReadOnly = true
+					hc.win.pipeline.tree.markDirty(node, dirtySemantics)
 					return false
 				}
 				plat.heldDone(platform.ClipboardData{Text: "X", HasText: true}, nil)

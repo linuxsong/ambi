@@ -6,6 +6,8 @@ import (
 	"math"
 	"syscall"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // uiaARM64Frame is packed on the native stack by uiaARM64CommonEntry and
@@ -139,6 +141,11 @@ func buildUIAArm64DispatchTable() [uiaTotalDispatchCount]uiaARM64MethodEntry {
 }
 
 func uiaARM64Dispatch(framePtr uintptr) uintptr {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
 	f := *(*uiaARM64Frame)(addrPointer(framePtr))
 	if f.dispatchID >= uiaTotalDispatchCount {
 		return uiaGuardedHRESULT(nil, func() uintptr { return uintptr(uiaENotImpl) })

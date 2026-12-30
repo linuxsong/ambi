@@ -161,6 +161,7 @@ type Context struct {
 	sets                   map[webgpu.TextureFormat]*pipelineSet
 	atlasCopy              webgpu.RenderPipeline // R8 pipeline that copies glyphs into a new atlas on eviction
 	viewportData           [4]float32            // reused for queue writes
+	mainClear              scene.Color           // clear color converted into the frame's working space
 	uploadSlots            [maxUploadSlots]frameUploadSlot
 	slotCount              int
 	slotIdx                int

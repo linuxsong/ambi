@@ -65,27 +65,31 @@ func (a *App) findLiveWindow(pred func(*Window) bool) *Window {
 	return nil
 }
 
-func (a *App) launchSourceWindow(from *Window) platform.Window {
+func (a *App) launchSourceWindowObj(from *Window) *Window {
 	if from != nil && !from.closed {
-		return from.plat
+		return from
 	}
 	if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden && w.active }); w != nil {
-		return w.plat
+		return w
 	}
 	last := a.liveLastInputWindow()
 	if last != nil && !last.hidden {
-		return last.plat
+		return last
 	}
 	if w := a.findLiveWindow(func(w *Window) bool { return !w.hidden }); w != nil {
-		return w.plat
+		return w
 	}
 	if w := a.findLiveWindow(func(w *Window) bool { return w.active }); w != nil {
-		return w.plat
+		return w
 	}
 	if last != nil {
-		return last.plat
+		return last
 	}
-	if w := a.findLiveWindow(func(*Window) bool { return true }); w != nil {
+	return a.findLiveWindow(func(*Window) bool { return true })
+}
+
+func (a *App) launchSourceWindow(from *Window) platform.Window {
+	if w := a.launchSourceWindowObj(from); w != nil {
 		return w.plat
 	}
 	return nil
@@ -424,17 +428,13 @@ func (a *App) ShareSupport() CapabilitySupport {
 	if a.isVerifyReadOnly() || !a.canAcceptWindow() {
 		return CapabilityUnsupported
 	}
-	if a.plat == nil {
-		if s := a.sysOps.Load(); s != nil && s.headlessAsync != nil {
-			return s.headlessAsync.shareSupport
-		}
-		return CapabilitySupported
+	if sup, handled := a.queryNativeShareSupport(a.launchSourceWindowObj(nil)); handled {
+		return sup
 	}
-	target, ok := a.plat.(platform.ShareTarget)
-	if !ok {
-		return CapabilityUnsupported
+	if s := a.sysOps.Load(); s != nil && s.headlessAsync != nil {
+		return s.headlessAsync.shareSupport
 	}
-	return fromPlatformCapabilitySupport(target.ShareSupport(a.launchSourceWindow(nil)))
+	return CapabilitySupported
 }
 
 type windowShareState struct {
@@ -680,27 +680,14 @@ func checkHeadlessShareSupport(s *appSystemOps) error {
 }
 
 func resolveNativeShareTarget(a *App, w *Window, hasStreams bool) (platform.ShareTarget, error) {
-	target, ok := a.plat.(platform.ShareTarget)
-	if !ok {
-		return nil, ErrUnsupported
-	}
-	switch target.ShareSupport(w.plat) {
-	case platform.CapabilitySupported:
-	case platform.CapabilityRequiresPackage:
+	target, _, _, aborted, err := a.probeNativeShareTarget(w, hasStreams)
+	if aborted {
 		return nil, ErrUnavailable
-	default:
-		return nil, ErrUnsupported
 	}
-	if hasStreams {
-		st, ok := target.(platform.StreamShareTarget)
-		if !ok || !st.SupportsShareStreams() {
-			return nil, ErrUnsupported
-		}
-	}
-	return target, nil
+	return target, err
 }
 
-func retainShareStreams(files []shareFileItem) error {
+func retainShareStreams(a *App, files []shareFileItem) (aborted bool, err error) {
 	for i := range files {
 		if files[i].kind != shareFileDeferred {
 			continue
@@ -709,12 +696,15 @@ func retainShareStreams(files []shareFileItem) error {
 		if !ok {
 			continue
 		}
-		sf, err := retainer.RetainShareStream()
+		sf, ab, err := a.retainNativeShareStream(retainer)
+		if ab {
+			return true, nil
+		}
 		if err != nil {
-			return err
+			return false, err
 		}
 		if sf.OpenRead == nil {
-			return fmt.Errorf("%w: ShareStreamRetainer returned nil OpenRead", ErrInvalidInput)
+			return false, fmt.Errorf("%w: ShareStreamRetainer returned nil OpenRead", ErrInvalidInput)
 		}
 		if sf.Name == "" {
 			sf.Name = files[i].name
@@ -729,7 +719,7 @@ func retainShareStreams(files []shareFileItem) error {
 		files[i].retained = &sf
 		files[i].handle = nil
 	}
-	return nil
+	return false, nil
 }
 
 func (a *App) cancelActiveShare(w *Window, old *shareRequest) {
@@ -945,17 +935,23 @@ func (a *App) dispatchNativeShareOnUI(
 	localPaths []string,
 	streamFiles []platform.ShareStreamFile,
 	normAnchor platform.Rect,
-) {
-	target, err := resolveNativeShareTarget(a, w, len(streamFiles) > 0)
-	if err != nil {
-		op.finishOnUI(err)
-		return
-	}
+) bool {
 	data := platform.ShareData{
 		Clipboard:   spec.clipboardData(pendingImg, localPaths),
 		StreamFiles: streamFiles,
 	}
-	target.Share(op.ctx, w.plat, data, normAnchor, op.wrapPlatformDone(s))
+	native, aborted, err := a.invokeNativeShare(w, op.ctx, len(streamFiles) > 0, data, normAnchor, op.wrapPlatformDone(s))
+	if aborted {
+		op.abortLifecycle()
+		return true
+	}
+	if !native {
+		return false
+	}
+	if err != nil {
+		op.finishOnUI(err)
+	}
+	return true
 }
 
 func (a *App) commitShareFastHeadlessOnUI(
@@ -973,18 +969,17 @@ func (a *App) commitShareFastHeadlessOnUI(
 		op.finishOnUI(ErrCanceled)
 		return
 	}
-	if a.plat == nil {
-		if err := checkHeadlessShareSupport(s); err != nil {
-			op.finishOnUI(err)
-			return
-		}
-		op.commitOnSuccessUI = func() {
-			s.ensureHeadlessAsync().recordOpenedTarget(spec.headlessRecord(nil))
-		}
-		op.finishOnUI(nil)
+	if a.dispatchNativeShareOnUI(s, w, op, spec, nil, nil, nil, normAnchor) {
 		return
 	}
-	a.dispatchNativeShareOnUI(s, w, op, spec, nil, nil, nil, normAnchor)
+	if err := checkHeadlessShareSupport(s); err != nil {
+		op.finishOnUI(err)
+		return
+	}
+	op.commitOnSuccessUI = func() {
+		s.ensureHeadlessAsync().recordOpenedTarget(spec.headlessRecord(nil))
+	}
+	op.finishOnUI(nil)
 }
 
 func (a *App) commitSharePreparedOnUI(
@@ -1008,22 +1003,21 @@ func (a *App) commitSharePreparedOnUI(
 		op.finishOnUI(prepErr)
 		return
 	}
-	if a.plat == nil {
-		if err := checkHeadlessShareSupport(s); err != nil {
-			op.finishOnUI(err)
-			return
-		}
-		op.commitOnSuccessUI = func() {
-			s.ensureHeadlessAsync().recordOpenedTarget(spec.headlessRecord(prep.headlessFiles))
-		}
-		op.finishOnUI(nil)
-		return
-	}
 	var pendingImg platform.PendingImage
 	if spec.frozenImg != nil {
 		pendingImg = &readyPendingImage{png: prep.png, img: spec.frozenImg}
 	}
-	a.dispatchNativeShareOnUI(s, w, op, spec, pendingImg, prep.localPaths, prep.streamFiles, normAnchor)
+	if a.dispatchNativeShareOnUI(s, w, op, spec, pendingImg, prep.localPaths, prep.streamFiles, normAnchor) {
+		return
+	}
+	if err := checkHeadlessShareSupport(s); err != nil {
+		op.finishOnUI(err)
+		return
+	}
+	op.commitOnSuccessUI = func() {
+		s.ensureHeadlessAsync().recordOpenedTarget(spec.headlessRecord(prep.headlessFiles))
+	}
+	op.finishOnUI(nil)
 }
 
 func (a *App) dispatchShareFastPath(
@@ -1035,7 +1029,7 @@ func (a *App) dispatchShareFastPath(
 	normAnchor platform.Rect,
 ) {
 	op := req.op
-	if a.plat == nil {
+	if nativeTarget == nil {
 		a.postOpCompletionWithLease(s, op, func() {
 			a.commitShareFastHeadlessOnUI(s, w, req, spec, normAnchor)
 		})
@@ -1048,10 +1042,13 @@ func (a *App) dispatchShareFastPath(
 			streamFiles[i] = *spec.files[i].retained
 		}
 	}
-	nativeTarget.Share(op.ctx, w.plat, platform.ShareData{
+	data := platform.ShareData{
 		Clipboard:   spec.clipboardData(nil, nil),
 		StreamFiles: streamFiles,
-	}, normAnchor, op.wrapPlatformDone(s))
+	}
+	if a.invokeNativeShareWithTarget(w, nativeTarget, op.ctx, data, normAnchor, op.wrapPlatformDone(s)) {
+		op.abortLifecycle()
+	}
 }
 
 func (a *App) shareFromWindow(
@@ -1064,6 +1061,9 @@ func (a *App) shareFromWindow(
 	anchor Rect,
 	deliverUI func(*Cx, error),
 ) {
+	if !a.canAdmitHostOutbound() {
+		return
+	}
 	s := a.ensureSysOps()
 	fail := func(err error) {
 		a.failValidationAsync(s, failValidationSpec{
@@ -1079,20 +1079,24 @@ func (a *App) shareFromWindow(
 		fail(err)
 		return
 	}
-	var nativeTarget platform.ShareTarget
-	if a.plat == nil {
+	nativeTarget, _, native, aborted, err := a.probeNativeShareTarget(w, spec.hasStreams)
+	if aborted {
+		return
+	}
+	if !native {
 		if err := checkHeadlessShareSupport(s); err != nil {
 			fail(err)
 			return
 		}
-	} else {
-		nativeTarget, err = resolveNativeShareTarget(a, w, spec.hasStreams)
-		if err != nil {
-			fail(err)
-			return
-		}
+	} else if err != nil {
+		fail(err)
+		return
 	}
-	if err := retainShareStreams(spec.files); err != nil {
+	aborted, err = retainShareStreams(a, spec.files)
+	if aborted {
+		return
+	}
+	if err != nil {
 		fail(err)
 		return
 	}
@@ -1121,7 +1125,7 @@ func (a *App) shareFromWindow(
 	a.cancelActiveShare(w, w.share.active)
 	w.share.active = req
 
-	needBG := hasLocalOrDeferredFile(spec.files) || (a.plat == nil && spec.hasStreams) || spec.frozenImg != nil
+	needBG := hasLocalOrDeferredFile(spec.files) || (!native && spec.hasStreams) || spec.frozenImg != nil
 	if !needBG {
 		a.dispatchShareFastPath(s, w, req, spec, nativeTarget, normAnchor)
 		return

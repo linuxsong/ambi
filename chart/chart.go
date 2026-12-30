@@ -5,7 +5,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/linuxsong/ambi/chart/internal/scale"
 	"github.com/linuxsong/ambi/core"
 )
 
@@ -38,6 +40,69 @@ const (
 	// Step holds each value until the next point (d3.curveStepAfter).
 	Step
 )
+
+// Order sorts tooltip rows by value.
+type Order int
+
+// Orders. Missing values sort last.
+const (
+	Asc Order = iota + 1
+	Desc
+)
+
+// Hover describes the data point under the pointer, highlighted with the
+// keyboard or an Agent, or clicked.
+type Hover struct {
+	// Index of the point in the X data (of the slice in a pie chart).
+	Index int
+	// X is the x value: the number for XValues, the Unix time in milliseconds
+	// for XTime, the index for XCategories (or slice index in a pie chart).
+	X float64
+	// Time is the x value of XTime charts (the bucket start for time-bucket
+	// bars).
+	Time time.Time
+	// End is the end of this point's time bucket in time-bucket bars: the
+	// Until entry at Index. It is the zero time.Time for points past the end
+	// of Until and in charts without time-bucket bars.
+	End time.Time
+	// Label is the formatted x value, as in the tooltip title (the slice label
+	// in a pie chart).
+	Label string
+	// Values has one entry per visible series (series hidden with the legend
+	// are left out), in legend order, including missing (NaN) values; one
+	// entry, the slice, in a pie chart.
+	Values []Value
+
+	tip *tipFormat // how DefaultTooltip writes values (nil: defaults)
+}
+
+// tipFormat carries a chart's tooltip options to DefaultTooltip.
+type tipFormat struct {
+	value func(float64) string // YFormat
+	sort  Order
+	share string // pie charts: the slice's share, shown as the value
+}
+
+// Value is one series' value at a hovered point.
+type Value struct {
+	Series string
+	Value  float64 // NaN when missing
+	Color  core.Color
+}
+
+// Range is the X range selected by brushing (OnBrush), From <= To.
+// Values are in X units: numbers for XValues, Unix milliseconds for XTime
+// (use FromTime and ToTime), category indices for XCategories (the first and
+// last category touched).
+type Range struct {
+	From, To float64
+}
+
+// FromTime returns From as a time (XTime charts), in time.Local.
+func (r Range) FromTime() time.Time { return scale.FromUnixMs(r.From, time.Local) }
+
+// ToTime returns To as a time (XTime charts), in time.Local.
+func (r Range) ToTime() time.Time { return scale.FromUnixMs(r.To, time.Local) }
 
 // Series is a named sequence of values, one per X value; NaN marks a missing
 // value. Create it with S.

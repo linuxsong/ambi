@@ -160,6 +160,16 @@ func (s Shadow) Extent() Rect {
 	return s.Bounds.Inset(-(s.Spread + 3*max(s.Blur*0.5, minShadowSigma)))
 }
 
+// ColorSpace identifies the RGB color space of an image's pixels.
+type ColorSpace uint8
+
+const (
+	// ColorSpaceSRGB is the default sRGB color space.
+	ColorSpaceSRGB ColorSpace = iota
+	// ColorSpaceDisplayP3 is Display P3 (P3 primaries, D65 white point, sRGB transfer function).
+	ColorSpaceDisplayP3
+)
+
 // ImageFilter selects texel filtering when sampling an image.
 type ImageFilter uint8
 
@@ -204,6 +214,9 @@ type Image struct {
 	// Host marks native snapshots for explicit texture release. HostPrivate
 	// is never included in Agent screenshots, including copied drag/exit imagery.
 	Host, HostPrivate bool
+	// ColorSpace identifies the RGB encoding of Src pixels; unknown values are
+	// treated as ColorSpaceSRGB by renderers.
+	ColorSpace ColorSpace
 }
 
 // Extent returns the axis-aligned bounding box enclosing the image in target coordinates.

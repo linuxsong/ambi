@@ -124,7 +124,7 @@ func (p *plat) scheduleUIARetry(tok uint64) {
 }
 
 func (p *plat) onUIARetry(tok uint64) {
-	if p == nil || p.shuttingDown || p.dead || p.ffiTripped() {
+	if p == nil || p.shuttingDown || p.dead {
 		return
 	}
 	if !p.uia.retry.consume(tok) {
@@ -144,7 +144,7 @@ func (p *plat) finishUIARetry(eventsBlocked, disconnectBlocked bool) {
 }
 
 func (p *plat) canFlushUIADisconnect(allowShuttingDown bool) bool {
-	return p.uiBusy == 0 && !p.dead && !p.ffiTripped() && !p.anyWindowInFrame() && (allowShuttingDown || !p.shuttingDown)
+	return p.uiBusy == 0 && !p.dead && !p.anyWindowInFrame() && (allowShuttingDown || !p.shuttingDown)
 }
 
 func uiaRetiredHWNDDead(base uintptr) bool {
@@ -265,7 +265,7 @@ func (p *plat) drainUIADisconnectQueueForDestroy() bool {
 
 func (p *plat) shutdownUIA() {
 	p.clearUIARetry()
-	if p.uia.state != uiaPlatformActivated || p.ffiTripped() {
+	if p.uia.state != uiaPlatformActivated {
 		return
 	}
 	var hr uint32
@@ -917,7 +917,7 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 	p := w.p
 	kit := w.ax
 	for b.hasEvents() {
-		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || p.ffiTripped() || !b.Publishes() {
+		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || !b.Publishes() {
 			return false
 		}
 		if p.uiaInSendMessage() {
@@ -1754,7 +1754,7 @@ func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
 			return uiaEInvalidOperation
 		}
 		p := w.p
-		if p != nil && !w.closed && !p.shuttingDown && !p.dead && !p.ffiTripped() &&
+		if p != nil && !w.closed && !p.shuttingDown && !p.dead &&
 			!w.inFrame && p.uiBusy == 0 && !p.axFlushing && w.h != nil {
 			windowFocused := b.effectiveFocused()
 			p.enterUI()

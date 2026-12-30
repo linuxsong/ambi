@@ -332,6 +332,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	if activeFlags&flagHasHover != 0 {
 		applyCursorAndDisplay(st.hover, cursor, hasCursor, hasDisp, hidden)
 	}
+	if activeFlags&flagHasFocusWithin != 0 {
+		applyCursorAndDisplay(st.focusWithin, cursor, hasCursor, hasDisp, hidden)
+	}
 	if activeFlags&flagHasFocus != 0 {
 		applyCursorAndDisplay(st.focus, cursor, hasCursor, hasDisp, hidden)
 	}
@@ -409,6 +412,7 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 		return cursor, hasCursor, hasDisp, hidden
 	}
 	applyChainCursorStateSlot(c, activeFlags, flagHasHover, stateSlotHover, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasFocusWithin, stateSlotFocusWithin, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasActive, stateSlotActive, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, &cursor, &hasCursor, &hasDisp, &hidden)
@@ -594,8 +598,8 @@ func implicitCursorForNode(t *treeStore, n *RenderNode) (Cursor, bool) {
 }
 
 func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
-	// L0: closed / hidden / inactive windows always settle immediately to CursorDefault.
-	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.pipeline.tree == nil {
+	// L0: closed / hidden / non-pointer-eligible windows settle immediately to CursorDefault.
+	if w == nil || !w.canAcceptPointerOrWheelInput() || w.pipeline.tree == nil {
 		return CursorDefault, true
 	}
 	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {
@@ -649,14 +653,13 @@ func (w *Window) isWindowOwnBusyForSideEffects() bool {
 	return false
 }
 
-func (a *App) isEngineBusyForSideEffects() bool {
+func (a *App) isEngineBusyIgnoringExtDraining() bool {
 	if a == nil {
 		return false
 	}
 	if a.batchDepth > 0 ||
 		a.flushingSelDepth > 0 ||
 		a.draining ||
-		a.isExtDraining() ||
 		a.inOnError ||
 		a.inPostHook ||
 		a.panicUnwindDepth > 0 ||
@@ -672,6 +675,29 @@ func (a *App) isEngineBusyForSideEffects() bool {
 		}
 	}
 	return false
+}
+
+func (a *App) isEngineBusyForSideEffects() bool {
+	return a != nil && (a.isExtDraining() || a.isEngineBusyIgnoringExtDraining())
+}
+
+func (a *App) isEngineOrPhaseBusyForAgent() bool {
+	if a == nil {
+		return false
+	}
+	if h := a.host.Load(); h != nil && h.isBusyForAgent() {
+		return true
+	}
+	return a.isVerifyReadOnly() ||
+		a.effectivePhase() != phaseIdle ||
+		a.isEngineBusyIgnoringExtDraining()
+}
+
+func (a *App) canPumpCooperativeInline() bool {
+	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle {
+		return false
+	}
+	return !a.isEngineBusyForSideEffects()
 }
 
 // isEngineBusyForSideEffects is the single source of truth shared by both
@@ -814,8 +840,14 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 		if w.cursor.hasCommitted && w.cursor.committed == next {
 			continue
 		}
-		if w.plat != nil {
-			w.plat.SetCursor(toPlatformCursor(next))
+		switch pw, permit := w.admitWindowOutbound(); permit {
+		case outboundDenied:
+			w.cursor.phase = cursorFlushIdle
+			normalExit = true
+			return progressed
+		case outboundHeadless:
+		case outboundNative:
+			pw.SetCursor(toPlatformCursor(next))
 			if w.cursorEpochStale(startEpoch) {
 				normalExit = true
 				return true
@@ -843,9 +875,9 @@ func (a *App) snapshotWindowsForCursor(stack *[cursorWinStackCap]*Window) []*Win
 	return slices.Clone(a.windows)
 }
 
-func (a *App) flushDirtyCursors() {
+func (a *App) flushDirtyCursorsOnly() bool {
 	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle || a.isEngineBusyForSideEffects() {
-		return
+		return false
 	}
 	completed := false
 	defer func() {
@@ -881,6 +913,17 @@ func (a *App) flushDirtyCursors() {
 		}
 	}
 	completed = true
+	if h := a.host.Load(); h != nil {
+		h.flushDeferredZeroWindowSettle()
+	}
+	return true
+}
+
+func (a *App) flushDirtyCursors() {
+	if !a.flushDirtyCursorsOnly() {
+		return
+	}
+	a.notifyAllResolveWaitersIfIdle()
 }
 
 func (w *Window) finishInputDispatch(completed bool) {

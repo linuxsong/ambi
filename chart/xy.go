@@ -11,9 +11,9 @@ import (
 	"github.com/linuxsong/ambi/core"
 )
 
-// XYChart configures a static chart with X and Y axes: the container of layers
-// returned by XY, Line, Area, Bar, and Sparkline. Call Element to obtain a
-// core.Element suitable for inclusion in a core element tree.
+// XYChart configures an interactive chart with X and Y axes: the container of
+// layers returned by XY, Line, Area, Bar, and Sparkline. Call Element to obtain
+// a core.Element suitable for inclusion in a core element tree.
 //
 // Options are chained and nil-receiver safe. The X data is set with one of
 // XTime, XValues, or XCategories (without any, X is the point index). Times are
@@ -61,6 +61,9 @@ type XYChart struct {
 	xFormat     func(float64) string
 	xTimeFormat func(time.Time) string
 	yFormat     func(float64) string
+
+	onClick func(cx *core.Cx, h Hover)
+	onBrush func(cx *core.Cx, r Range)
 
 	// Layer defaults (nil: not set).
 	curve       *Curve
@@ -305,12 +308,35 @@ func (c *XYChart) XTimeFormat(f func(time.Time) string) *XYChart {
 	return c
 }
 
-// YFormat sets how Y values are formatted on the axis and semantic summary.
+// YFormat sets how Y values are formatted on the axis, tooltip, and semantic
+// summary.
 func (c *XYChart) YFormat(f func(float64) string) *XYChart {
 	if c == nil {
 		return nil
 	}
 	c.yFormat = f
+	return c
+}
+
+// OnClick runs fn when a point is clicked (pressing and releasing within
+// 4 logical pixels), Enter or Space is pressed while a point is highlighted, or
+// the semantic activate action runs on a highlighted point.
+func (c *XYChart) OnClick(fn func(cx *core.Cx, h Hover)) *XYChart {
+	if c == nil {
+		return nil
+	}
+	c.onClick = fn
+	return c
+}
+
+// OnBrush enables brushing: dragging across the plot area selects an X range,
+// passed to fn on release (Escape cancels). Agents select a range with the
+// chart.brush action.
+func (c *XYChart) OnBrush(fn func(cx *core.Cx, r Range)) *XYChart {
+	if c == nil {
+		return nil
+	}
+	c.onBrush = fn
 	return c
 }
 
@@ -511,6 +537,9 @@ type xyPropsSnapshot struct {
 	xTimeFormat func(time.Time) string
 	yFormat     func(float64) string
 
+	onClick func(cx *core.Cx, h Hover)
+	onBrush func(cx *core.Cx, r Range)
+
 	curve       *Curve
 	lineWidth   *float32
 	points      *pointMode
@@ -559,6 +588,8 @@ func (c *XYChart) freeze() *xyPropsSnapshot {
 		xFormat:     c.xFormat,
 		xTimeFormat: c.xTimeFormat,
 		yFormat:     c.yFormat,
+		onClick:     c.onClick,
+		onBrush:     c.onBrush,
 		curve:       clonePtr(c.curve),
 		lineWidth:   clonePtr(c.lineWidth),
 		points:      clonePtr(c.points),
@@ -571,7 +602,7 @@ func (c *XYChart) freeze() *xyPropsSnapshot {
 }
 
 // Element freezes c into an immutable snapshot and returns a core.Element
-// mounted as a zero-mutable-slot component. Calling Element on a nil *XYChart
+// mounted as a stateful chart component. Calling Element on a nil *XYChart
 // returns nil.
 //
 // Outer identity modifiers (Key, GlobalKey, ScopeID) are applied to the mounted
@@ -596,29 +627,6 @@ func (c *XYChart) Element() core.Element {
 	return m
 }
 
-// xyComponent is a stateless component holding only the framework-owned
-// reactive props ReadSource (zero mutable instance slots).
-type xyComponent struct {
-	props core.ReadSource[*xyPropsSnapshot]
-}
-
-func newXYComponent(_ *core.InitContext, props core.ReadSource[*xyPropsSnapshot]) *xyComponent {
-	return &xyComponent{props: props}
-}
-
-func (comp *xyComponent) Build(cx *core.Cx) core.Element {
-	snap := comp.props.Get(cx)
-	if snap == nil {
-		return nil
-	}
-	strs := core.ReadEnvironment(cx, stringsEnvKey).resolved()
-	m, err := snap.resolve(cx.Theme(), strs)
-	if err != nil {
-		return core.Fail(err)
-	}
-	return m.buildView()
-}
-
 func (snap *xyPropsSnapshot) errorf(format string, args ...any) error {
 	if snap.id == "" {
 		return fmt.Errorf("chart: "+format, args...)
@@ -639,6 +647,7 @@ type model struct {
 	endTimes []time.Time // first Bars layer for summary bucket formatting
 	sorted   bool        // xs ascending without NaN
 	buckets  bool        // has time-bucket bars
+	band     bool        // has category bands
 
 	xDomain   *[2]float64
 	yDomain   *[2]float64
@@ -647,11 +656,18 @@ type model struct {
 	yInclude  []float64
 	barsZero  bool // a Bars layer: Y includes zero
 
-	// Points inside the X domain: indices vis0 to vis1-1 of sorted data.
+	// Points inside the X domain: indices vis0 to vis1-1 of sorted data;
+	// scanXs holds xs with out-of-domain values replaced by NaN for unsorted data.
 	vis0, vis1 int
+	scanXs     []float64
 
-	series []*rseries
-	layers []rlayer
+	series    []*rseries
+	hidden    []string // names of series hidden with the legend
+	layers    []rlayer
+	highlight bool
+	isolated  bool
+	tooltip   *TooltipLayer
+	hit       func(s Scales, x, y float32) (int, bool)
 
 	padding *[4]float32
 	legend  Position
@@ -664,15 +680,18 @@ type model struct {
 	xFormat     func(float64) string
 	xTimeFormat func(time.Time) string
 	yFormat     func(float64) string
+	onClick     func(cx *core.Cx, h Hover)
+	onBrush     func(cx *core.Cx, r Range)
 
 	th       themeColors
 	strings  *stringSetData
 	summary  string
 	titleFmt func(time.Time) string // titles of XTime points in summary
+	tipFmt   func(time.Time) string // titles of XTime points in tooltips and Hover.Label
 }
 
 type themeColors struct {
-	muted, border, bg core.Color
+	muted, border, bg, accent core.Color
 }
 
 func themeOf(th *core.Theme) themeColors {
@@ -683,14 +702,16 @@ func themeOf(th *core.Theme) themeColors {
 		muted:  th.TextMuted,
 		border: th.Border,
 		bg:     th.Background,
+		accent: th.Accent,
 	}
 }
 
 // rseries is a series resolved for drawing.
 type rseries struct {
-	name   string
-	values []float64 // len n, NaN padded
-	color  core.Color
+	legendIndex int
+	name        string
+	values      []float64 // len n, NaN padded
+	color       core.Color
 }
 
 type layerKind uint8
@@ -702,6 +723,9 @@ const (
 	kAreas
 	kBars
 	kPoints
+	kHighlight
+	kTooltip
+	kBrush
 	kDraw
 )
 
@@ -799,6 +823,8 @@ func (snap *xyPropsSnapshot) resolve(th *core.Theme, strs *stringSetData) (*mode
 		xFormat:     snap.xFormat,
 		xTimeFormat: snap.xTimeFormat,
 		yFormat:     snap.yFormat,
+		onClick:     snap.onClick,
+		onBrush:     snap.onBrush,
 		th:          themeOf(th),
 		strings:     strs,
 	}
@@ -817,8 +843,17 @@ func (snap *xyPropsSnapshot) resolve(th *core.Theme, strs *stringSetData) (*mode
 		if snap.xTimeFormat != nil {
 			m.titleFmt = snap.xTimeFormat
 		}
+		m.tipFmt = m.titleFmt
+		if m.tooltip != nil && m.tooltip.timeFormat != nil {
+			m.tipFmt = m.tooltip.timeFormat
+		}
 	}
 	m.visibleRange()
+	for _, l := range m.layers {
+		if l.kind == kLines && !l.points && l.isolated {
+			m.isolated = true
+		}
+	}
 	m.summary = m.describe()
 	return m, nil
 }
@@ -892,6 +927,18 @@ func (snap *xyPropsSnapshot) validateLayers() ([kDraw + 1]bool, error) {
 			if l.size != nil && !isNonNegFinite32(*l.size) {
 				return has, snap.errorf("Points: Size must be finite and non-negative")
 			}
+		case *HighlightLayer:
+			has[kHighlight] = true
+			if l.pointSize != nil && !isNonNegFinite32(*l.pointSize) {
+				return has, snap.errorf("Highlight: PointSize must be finite and non-negative")
+			}
+		case *TooltipLayer:
+			has[kTooltip] = true
+			if l.timeFormat != nil && snap.xKind != xTime {
+				return has, snap.errorf("Tooltip: TimeFormat needs XTime")
+			}
+		case *BrushLayer:
+			has[kBrush] = true
 		case *DrawLayer:
 			has[kDraw] = true
 		case invalidLayer:
@@ -939,6 +986,7 @@ func (snap *xyPropsSnapshot) buildXData(m *model) {
 		m.n, m.xs = len(snap.xs), snap.xs
 	case xCategory:
 		m.n = len(snap.cats)
+		m.band = true
 	case xIndex:
 		for _, s := range snap.allSeries() {
 			m.n = max(m.n, len(s.values))
@@ -1032,8 +1080,22 @@ func (snap *xyPropsSnapshot) resolveLayers(m *model, th *core.Theme) error {
 				series:    resolveSeries(l.series),
 				pointSize: pick(l.size, snap.pointSize, 3),
 			}
+		case *HighlightLayer:
+			r = rlayer{
+				kind:      kHighlight,
+				pointSize: pick(l.pointSize, nil, 3.5),
+			}
+			m.highlight = true
+		case *TooltipLayer:
+			r = rlayer{kind: kTooltip}
+			m.tooltip = l // the last one wins
+		case *BrushLayer:
+			r = rlayer{kind: kBrush}
 		case *DrawLayer:
 			r = rlayer{kind: kDraw, draw: l}
+			if m.hit == nil && l.hit != nil {
+				m.hit = l.hit
+			}
 		default:
 			continue
 		}
@@ -1044,8 +1106,9 @@ func (snap *xyPropsSnapshot) resolveLayers(m *model, th *core.Theme) error {
 
 func (snap *xyPropsSnapshot) newResolvedSeries(m *model, s *Series, palette []core.Color) *rseries {
 	r := &rseries{
-		name:   s.name,
-		values: make([]float64, m.n),
+		legendIndex: len(m.series),
+		name:        s.name,
+		values:      make([]float64, m.n),
 	}
 	if snap.spark && len(snap.series) > 0 && s == snap.series[0] {
 		r.name = "value"
@@ -1106,8 +1169,18 @@ func (snap *xyPropsSnapshot) resolveBarsLayer(m *model, l *BarsLayer, series []*
 
 // visibleRange finds the points inside the X domain (all without one).
 func (m *model) visibleRange() {
-	m.vis0, m.vis1 = 0, m.n
-	if m.xDomain == nil || !m.sorted {
+	m.vis0, m.vis1, m.scanXs = 0, m.n, nil
+	if m.xDomain == nil {
+		return
+	}
+	if !m.sorted {
+		m.scanXs = make([]float64, m.n)
+		for i, x := range m.xs {
+			m.scanXs[i] = math.NaN()
+			if m.visible(i) {
+				m.scanXs[i] = x
+			}
+		}
 		return
 	}
 	for m.vis0 < m.n && !m.visible(m.vis0) {
@@ -1116,6 +1189,59 @@ func (m *model) visibleRange() {
 	for m.vis1 > m.vis0 && !m.visible(m.vis1-1) {
 		m.vis1--
 	}
+}
+
+// withHidden returns a shallow copy of m omitting the series marked hidden in
+// mask (indexed by legendIndex). It returns m itself when nothing is hidden.
+func (m *model) withHidden(mask []bool) *model {
+	if !hasAnyTrue(mask) {
+		return m
+	}
+	keep := func(list []*rseries) []*rseries {
+		var out []*rseries
+		for _, s := range list {
+			if s.legendIndex >= len(mask) || !mask[s.legendIndex] {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	cp := *m
+	cp.series = keep(m.series)
+	cp.layers = make([]rlayer, len(m.layers))
+	cp.isolated = false
+	var firstVisibleEnds []time.Time
+	for i, l := range m.layers {
+		l.series = keep(l.series)
+		if l.kind == kLines && !l.points && !l.noMarks {
+			l.isolated = hasIsolated(l.series)
+			cp.isolated = cp.isolated || l.isolated
+		}
+		if l.kind == kBars && firstVisibleEnds == nil && len(l.series) > 0 && len(l.ends) > 0 {
+			firstVisibleEnds = l.ends
+		}
+		cp.layers[i] = l
+	}
+	if firstVisibleEnds != nil {
+		cp.endTimes = firstVisibleEnds
+	}
+	cp.hidden = nil
+	for _, s := range m.series {
+		if s.legendIndex < len(mask) && mask[s.legendIndex] {
+			cp.hidden = append(cp.hidden, s.name)
+		}
+	}
+	cp.summary = cp.describe()
+	return &cp
+}
+
+func hasAnyTrue(mask []bool) bool {
+	for _, b := range mask {
+		if b {
+			return true
+		}
+	}
+	return false
 }
 
 // visible reports whether point i is inside the X domain: its x, or for a time
@@ -1352,6 +1478,53 @@ func (m *model) seriesSummaryStats(s *rseries) SeriesSummary {
 	}
 }
 
+// hover returns the Hover for point i.
+func (m *model) hover(i int) Hover {
+	return m.hoverWithEnds(i, m.endTimes)
+}
+
+func (m *model) hoverWithEnds(i int, ends []time.Time) Hover {
+	h := Hover{Index: i, X: m.xs[i], Label: m.xLabel(i), tip: &tipFormat{value: m.yFormat}}
+	if m.tooltip != nil {
+		h.tip.sort = m.tooltip.sort
+	}
+	if m.kind == xTime {
+		h.Time = m.times[i]
+		if i < len(ends) {
+			h.End = ends[i]
+		}
+		h.Label = m.timeLabel(i, m.tipFmt, ends)
+	}
+	for _, s := range m.series {
+		h.Values = append(h.Values, Value{Series: s.name, Value: s.values[i], Color: s.color})
+	}
+	return h
+}
+
+// next returns the first point inside the X domain after i in direction
+// dir (1 or -1), or -1 for none.
+func (m *model) next(i, dir int) int {
+	for i += dir; i >= 0 && i < m.n; i += dir {
+		if m.visible(i) {
+			return i
+		}
+	}
+	return -1
+}
+
+// pointValue is the semantic value while point i is highlighted with the
+// keyboard or an Agent: the x label and each visible series' value.
+func (m *model) pointValue(i int) string {
+	vals := make([]SeriesValue, len(m.series))
+	for j, s := range m.series {
+		vals[j] = SeriesValue{Series: s.name, Value: m.yLabel(s.values[i])}
+	}
+	return m.resolvedStrings().xyPoint(XYPoint{
+		X:      m.xLabel(i),
+		Values: vals,
+	})
+}
+
 // describe returns the semantic summary: series, point count, x range, and each
 // series' minimum, maximum, and latest value over points inside the X domain.
 func (m *model) describe() string {
@@ -1361,6 +1534,9 @@ func (m *model) describe() string {
 		Points: m.count(),
 		Total:  m.n,
 	}
+	if len(m.hidden) > 0 {
+		summary.Hidden = slices.Clone(m.hidden)
+	}
 	if lo >= 0 {
 		summary.XFrom, summary.XTo = m.xLabel(lo), m.xLabel(hi)
 	}
@@ -1368,84 +1544,4 @@ func (m *model) describe() string {
 		summary.Series[idx] = m.seriesSummaryStats(s)
 	}
 	return m.resolvedStrings().xySummary(summary)
-}
-
-var (
-	chartRootFillStyle     = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Grow(1).MinHeight(0).Build()
-	chartRootBaseStyle     = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Build()
-	chartRootDefaultHStyle = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(200).Build()
-	chartRootSparkHStyle   = core.NewStyle().Gap(6).WidthFull().MinWidth(0).Shrink(0).Height(24).Build()
-	chartTitleStyle        = core.NewStyle().FontSize(13).FontWeight(core.Semibold).Truncate().Build()
-	chartBodyStyle         = core.NewStyle().Row().AlignItems(core.Stretch).Gap(12).Grow(1).MinHeight(0).Build()
-	chartCanvasStyle       = core.NewStyle().Grow(1).MinWidth(0).MinHeight(0).Build()
-	legendVerticalStyle    = core.NewStyle().Gap(4).Shrink(0).JustifyContent(core.Center).MaxWidth(200).Build()
-	legendHorizontalStyle  = core.NewStyle().Gap(4).Shrink(0).FlexWrap().GapX(14).PaddingX(4).Build()
-	legendItemRowStyle     = core.NewStyle().Gap(6).AlignItems(core.Center).MinWidth(0).Build()
-	legendSwatchBaseStyle  = core.NewStyle().Width(10).Height(10).Radius(2).Shrink(0).Build()
-	legendTextStyle        = core.NewStyle().FontSize(12).TextColor(core.ColorTextMuted).Truncate().Build()
-)
-
-func (m *model) buildView() core.Element {
-	root := core.Column()
-	if m.id != "" {
-		root.ID(m.id)
-	}
-	if m.private {
-		root.Private()
-	}
-	switch {
-	case m.fill:
-		root.Style(chartRootFillStyle)
-	case m.height == 200:
-		root.Style(chartRootDefaultHStyle)
-	case m.height == 24:
-		root.Style(chartRootSparkHStyle)
-	default:
-		root.Style(chartRootBaseStyle, core.NewStyle().Height(m.height).Build())
-	}
-	if m.title != "" {
-		root.Child(core.Text(m.title).Style(chartTitleStyle))
-	}
-
-	canvas := core.Canvas(func(painter *core.Painter) {
-		sz := painter.Size()
-		s := painterSurface{painter}
-		p := m.layout(s, sz.Width, sz.Height)
-		m.draw(s, p)
-	}).Style(chartCanvasStyle)
-
-	body := core.Div(canvas).Style(chartBodyStyle)
-	var lg core.Element
-	if m.legend != NoLegend {
-		lg = buildReadOnlyLegend(m.series, m.legend == Right)
-	}
-	switch m.legend {
-	case Top:
-		root.Child(lg)
-	case Right:
-		body.Child(lg)
-	case NoLegend, Bottom:
-	}
-	root.Child(body)
-	if m.legend == Bottom {
-		root.Child(lg)
-	}
-
-	sem := core.NewSemantics().Role(RoleChart).Label(m.label).Value(m.summary).Build()
-	return core.WithSemantics(sem, root)
-}
-
-func buildReadOnlyLegend(series []*rseries, vertical bool) core.Element {
-	var container *core.DivElement
-	if vertical {
-		container = core.Column().Style(legendVerticalStyle)
-	} else {
-		container = core.Row().Style(legendHorizontalStyle)
-	}
-	for _, s := range series {
-		swatch := core.Div().Style(legendSwatchBaseStyle, core.NewStyle().Background(s.color).Build())
-		label := core.Text(s.name).Style(legendTextStyle)
-		container.Child(core.Row(swatch, label).Style(legendItemRowStyle))
-	}
-	return container
 }

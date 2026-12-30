@@ -54,39 +54,66 @@ var (
 	selSendEvent        = objc.RegisterName("sendEvent:")
 	sendEventSubclasses = map[objc.Class]objc.Class{}
 	modeNameBuf         [256]byte
-	ffiPanicGuard       atomic.Pointer[panicGuard]
+	ffiPanicHandler     atomic.Pointer[func(any)]
+	traceFatalClaimed   atomic.Bool
 	traceWriteStderr    = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
 	traceExit           = os.Exit
+	traceHangOnLoser    = true
+	traceFormatTimeout  = 250 * time.Millisecond
 )
 
-type panicGuard struct {
-	tripped func() bool
-	catch   func(any)
-}
-
-// SetPanicGuard installs callbacks allowing the host platform to capture panics
-// raised inside run-loop observer and sendEvent: trampolines without creating a
-// reverse dependency on internal/platform.
-func SetPanicGuard(tripped func() bool, catch func(any)) {
-	if tripped == nil && catch == nil {
-		ffiPanicGuard.Store(nil)
+// SetPanicGuard installs a callback invoked when a panic is recovered inside
+// run-loop observer or sendEvent: trampolines without creating a reverse
+// dependency on internal/platform. Passing nil restores default stderr+exit(2).
+func SetPanicGuard(catch func(any)) {
+	if catch == nil {
+		ffiPanicHandler.Store(nil)
 		return
 	}
-	ffiPanicGuard.Store(&panicGuard{tripped: tripped, catch: catch})
-}
-
-func guardTripped() bool {
-	g := ffiPanicGuard.Load()
-	return g != nil && g.tripped != nil && g.tripped()
+	ffiPanicHandler.Store(&catch)
 }
 
 func guardCatch(val any) {
-	if g := ffiPanicGuard.Load(); g != nil && g.catch != nil {
-		g.catch(val)
+	if ptr := ffiPanicHandler.Load(); ptr != nil && *ptr != nil {
+		(*ptr)(val)
 		return
 	}
-	traceWriteStderr(fmt.Sprintf("ambi: fatal panic in runlooptrace callback: %v\n%s", val, debug.Stack()))
+	if !traceFatalClaimed.CompareAndSwap(false, true) {
+		if traceHangOnLoser {
+			select {}
+		}
+		return
+	}
+	// Write the fixed header and raw stack BEFORE formatting val so that a
+	// panicking, re-entrant, or blocking Error()/String() method cannot prevent
+	// the stack trace from reaching stderr or deadlock termination.
+	traceWriteStderr("ambi: fatal panic in runlooptrace callback\n" + string(debug.Stack()))
+	traceWriteStderr(formatTraceFatalValueBounded(val))
 	traceExit(2)
+}
+
+func formatTraceFatalValueBounded(val any) string {
+	ch := make(chan string, 1)
+	go func() {
+		ch <- formatTraceFatalValue(val)
+	}()
+	timer := time.NewTimer(traceFormatTimeout)
+	defer timer.Stop()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-timer.C:
+		return "panic value: <formatting timed out>\n"
+	}
+}
+
+func formatTraceFatalValue(val any) (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = fmt.Sprintf("panic value: <formatting failed: %T>\n", val)
+		}
+	}()
+	return fmt.Sprintf("panic value: %v\n", val)
 }
 
 // objcSuper is struct objc_super for objc_msgSendSuper2: lookup starts at
@@ -167,9 +194,6 @@ func loadLibs() error {
 				guardCatch(r)
 			}
 		}()
-		if guardTripped() {
-			return
-		}
 		r := active
 		if r == nil {
 			return
@@ -200,9 +224,6 @@ func loadLibs() error {
 				guardCatch(r)
 			}
 		}()
-		if guardTripped() {
-			return
-		}
 		if r := active; r != nil {
 			r.Add(caCurrentMediaTime(), Wait1, 0, currentMode(r))
 		}
@@ -340,13 +361,9 @@ func InterceptSendEvent(obj objc.ID) error {
 							guardCatch(r)
 						}
 					}()
-					if guardTripped() {
-						return
-					}
 					Event(Send, event)
 				}()
-				// Always forward sendEvent: so AppKit consumes [NSApp stop:]'s
-				// dummy event and unwinds the loop cleanly.
+				// Always forward sendEvent: to AppKit's original implementation.
 				msgSuperID(&objcSuper{receiver: self, class: defined}, cmd, event)
 			}}})
 		if err != nil {

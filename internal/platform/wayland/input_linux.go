@@ -346,7 +346,7 @@ func (s *inputSeat) retirePhase1(w *window, mode windowRetireMode) seatRetireSna
 func retirePhase2(w *window, mode windowRetireMode, sn *seatRetireSnapshot) {
 	s := sn.seat
 	if sn.hadDrag {
-		emit := (mode == retireClose && w.handler != nil && !s.ffiTripped()) ||
+		emit := (mode == retireClose && w.handler != nil) ||
 			(mode == retireHide && w.acceptsInput() && !s.inputStopped())
 		if emit {
 			if eh, ok := w.handler.(platform.ExternalDragHandler); ok {
@@ -405,12 +405,8 @@ func (w *window) acceptsInput() bool {
 	return w != nil && !w.closed && w.handler != nil
 }
 
-func (s *inputSeat) ffiTripped() bool {
-	return s != nil && s.input != nil && s.input.p != nil && s.input.p.ffiTripped()
-}
-
 func (s *inputSeat) inputStopped() bool {
-	return s.ffiTripped() || (s != nil && s.input != nil && s.input.p != nil && s.input.p.isShuttingDown())
+	return s != nil && s.input != nil && s.input.p != nil && s.input.p.isShuttingDown()
 }
 
 func (s *inputSeat) skipNativeCleanup() bool {
@@ -884,7 +880,7 @@ func (i *input) flushPendingMotion(applyCursor bool) {
 	}
 	pm := i.pendingMotion
 	i.pendingMotion = pendingPointerMotion{}
-	if i.p != nil && (i.p.ffiTripped() || i.p.isShuttingDown()) {
+	if i.p != nil && i.p.isShuttingDown() {
 		return
 	}
 	if pm.seat == nil || pm.window == nil || pm.window != pm.seat.pointed ||

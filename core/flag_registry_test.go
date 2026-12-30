@@ -223,8 +223,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 
 	t.Run("nodeFlags, subtreeFlags, and divFlag cross-line bit registry", func(t *testing.T) {
 		t.Parallel()
-		if got := unsafe.Sizeof(nodeFlags(0)); got != 4 {
-			t.Fatalf("sizeof(nodeFlags) = %d, want 4 (uint32)", got)
+		if got := unsafe.Sizeof(nodeFlags(0)); got != 8 {
+			t.Fatalf("sizeof(nodeFlags) = %d, want 8 (uint64)", got)
 		}
 		nodeEntries := []struct {
 			name string
@@ -263,6 +263,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagSelectableText", flagSelectableText, 1 << 29},
 			{"flagSelectionScope", flagSelectionScope, 1 << 30},
 			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
+			{"flagHasFocusWithin", flagHasFocusWithin, 1 << 32},
 		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
@@ -278,8 +279,9 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		if nodeUnion&reservedNodeBits != 0 {
 			t.Fatalf("nodeFlags union (%#x) overlaps reserved bits (%#x)", nodeUnion, reservedNodeBits)
 		}
-		if nodeUnion != ^nodeFlags(0) {
-			t.Fatalf("nodeFlags union = %#x, want all 32 bits assigned (%#x)", nodeUnion, ^nodeFlags(0))
+		const wantAssigned nodeFlags = (1 << 33) - 1
+		if nodeUnion != wantAssigned {
+			t.Fatalf("nodeFlags union = %#x, want bits 0..32 assigned (%#x)", nodeUnion, wantAssigned)
 		}
 		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
 			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)
@@ -305,7 +307,9 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"semActExpand", semActExpand, 1 << 6},
 			{"semActCollapse", semActCollapse, 1 << 7},
 			{"semActContextMenu", semActContextMenu, 1 << 8},
-			{"semActFocusEligible", semActFocusEligible, 1 << 9},
+			{"semActSelect", semActSelect, 1 << 9},
+			{"semActDeselect", semActDeselect, 1 << 10},
+			{"semActFocusEligible", semActFocusEligible, 1 << 11},
 		}
 		var union semActionMask
 		for _, e := range entries {
@@ -317,8 +321,8 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			union |= e.bit
 		}
-		if len(semActionNames) != 9 {
-			t.Fatalf("len(semActionNames) = %d, want 9 (semActFocusEligible folds into focus)", len(semActionNames))
+		if len(semActionNames) != 11 {
+			t.Fatalf("len(semActionNames) = %d, want 11 (semActFocusEligible folds into focus)", len(semActionNames))
 		}
 	})
 

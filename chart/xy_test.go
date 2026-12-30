@@ -76,7 +76,7 @@ func TestXYLayerTypedNilNoReflect(t *testing.T) {
 		XTimeDomain(time.Time{}, time.Time{}).XDomain(0, 1).YDomain(0, 1).
 		YMin(0).YFromZero().YInclude(1).Height(100).FillHeight().
 		Padding(1, 1, 1, 1).Legend(chart.Top).Colors(core.Black).
-		XFormat(nil).XTimeFormat(nil).YFormat(nil).Title("t").Label("l").
+		XFormat(nil).XTimeFormat(nil).YFormat(nil).OnClick(nil).OnBrush(nil).Title("t").Label("l").
 		Layers().Add().Curve(chart.Linear).LineWidth(1).Points().NoPoints().
 		PointSize(1).FillOpacity(0.5).Gradient().BarRadius(1).Until(nil).Area().
 		Element() != nil {
@@ -444,11 +444,11 @@ func TestXYSnapshotPreservesSharedSeriesIdentityAndFreezesMutations(t *testing.T
 		}
 
 		// Colors and Series.Color mutations must not affect frozen legend swatch color (0x224466).
-		frozenSwatch, err := dev.InspectPath(h, "frozen/~div[3]")
+		frozenSwatch, err := dev.InspectPath(h, "frozen/frozen-chart/legend/~div[1]")
 		if err != nil {
 			t.Fatalf("InspectPath frozen swatch failed: %v", err)
 		}
-		baseSwatch, err := dev.InspectPath(h, "base/~div[3]")
+		baseSwatch, err := dev.InspectPath(h, "base/base-chart/legend/~div[1]")
 		if err != nil {
 			t.Fatalf("InspectPath base swatch failed: %v", err)
 		}
@@ -621,34 +621,25 @@ func TestXYIdentityKeyAndGlobalKeyOwnedByComponentShell(t *testing.T) {
 			t.Fatalf("Redacted() leaked private chart data: label=%q value=%q", redNode.Label(), redNode.Value())
 		}
 
-		// Verify read-only legend has no fake button role, focusability, or pointer cursor.
-		axRoot := h.AccessibilityTree()
-		if axRoot == nil {
-			t.Fatal("expected non-nil accessibility tree")
+		// Verify interactive XY legend items expose toggle-button semantics with Checked=true,
+		// while read-only pie legends stay non-interactive.
+		leg0, ok := h.Find("finance/revenue/legend/0")
+		if !ok || leg0.Role() != core.RoleButton || leg0.Label() != "secret-a" || leg0.Checked() != core.TriStateTrue {
+			t.Fatalf("expected interactive legend button finance/revenue/legend/0: ok=%v role=%q label=%q checked=%v",
+				ok, leg0.Role(), leg0.Label(), leg0.Checked())
 		}
-		var visitAX func(n *dev.AccessibilityNode)
-		visitAX = func(n *dev.AccessibilityNode) {
-			if n == nil {
-				return
-			}
-			if n.Role == core.RoleButton {
-				t.Fatalf("read-only legend must not expose RoleButton: %+v", n)
-			}
-			if n.Focused || n.Checked != core.TriStateUnset {
-				t.Fatalf("static chart subtree must not expose interactive focus/checked state: %+v", n)
-			}
-			for _, ch := range n.Children {
-				visitAX(ch)
-			}
+		leg1, ok := h.Find("finance/revenue/legend/1")
+		if !ok || leg1.Role() != core.RoleButton || leg1.Label() != "secret-b" || leg1.Checked() != core.TriStateTrue {
+			t.Fatalf("expected interactive legend button finance/revenue/legend/1: ok=%v role=%q label=%q checked=%v",
+				ok, leg1.Role(), leg1.Label(), leg1.Checked())
 		}
-		visitAX(axRoot)
 
 		info, err := dev.InspectPath(h, "finance/revenue")
 		if err != nil {
 			t.Fatalf("InspectPath failed: %v", err)
 		}
-		if !info.Private || info.Focusable || info.Style.Cursor == core.CursorPointer {
-			t.Fatalf("unexpected inspect info: private=%v focusable=%v cursor=%v", info.Private, info.Focusable, info.Style.Cursor)
+		if !info.Private || info.Style.Cursor == core.CursorPointer {
+			t.Fatalf("unexpected inspect info: private=%v cursor=%v", info.Private, info.Style.Cursor)
 		}
 		if bareInfo, err := dev.Inspect(h, "revenue"); err != nil || bareInfo.NodeID != info.NodeID {
 			t.Fatalf("Inspect(revenue) mismatch: err=%v bare=%v path=%v", err, bareInfo.NodeID, info.NodeID)

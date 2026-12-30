@@ -74,7 +74,7 @@ func buildAllResourcesScene() (*scene.Scene, *fakeRaster) {
 
 func submitPreparedFrame(tb testing.TB, c *Context, d *webgputest.Device, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	tb.Helper()
-	if err := c.prepare(sc, raster, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, raster, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		tb.Fatalf("prepare: %v", err)
 	}
 	tex := d.CreateTexture(webgpu.TextureDescriptor{
@@ -508,7 +508,7 @@ func TestUploadSlotsNonSubmitsDoNotAdvanceSlot(t *testing.T) {
 	}
 
 	// 2. prepare failure must not advance slotIdx.
-	if err := c.prepare(nil, nil, 16, 16, webgpu.TextureFormatRGBA8Unorm); err == nil {
+	if err := c.prepare(nil, nil, 16, 16, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 		t.Fatal("expected prepare(nil) error")
 	}
 	if c.slotIdx != 0 {
@@ -594,7 +594,7 @@ func TestUploadSlotsNonSubmitsDoNotAdvanceSlot(t *testing.T) {
 		var frame scene.Scene
 		frame.Reset(32, 32, black)
 		frame.AddQuad(scene.Quad{Bounds: scene.Rect{W: 8, H: 8}, Fill: white})
-		if err := fc.prepare(&frame, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := fc.prepare(&frame, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatal(err)
 		}
 		enc := fd.CreateCommandEncoder()
@@ -775,7 +775,7 @@ func TestUploadSlotsInitAndResizeFailureRollback(t *testing.T) {
 			}
 			d.Calls = nil
 			d.FailCreation = d.Creations + tc.offset
-			if err := c.prepare(&big, nil, big.Width, big.Height, webgpu.TextureFormatRGBA8Unorm); err == nil {
+			if err := c.prepare(&big, nil, big.Width, big.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 				t.Fatal("expected prepare failure on maskTex growth fault")
 			}
 			if snapshotSlotHandles(&c.uploadSlots[0]) != snap0 ||
@@ -836,7 +836,7 @@ func TestUploadSlotsZeroAllocsSteadyState(t *testing.T) {
 	assertZeroFullFrame := func(name string, sc *scene.Scene, r scene.GlyphRasterizer) {
 		t.Helper()
 		for range max(4, c.slotCount) {
-			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatal(err)
 			}
 			enc := c.draw.CreateCommandEncoder()
@@ -849,7 +849,7 @@ func TestUploadSlotsZeroAllocsSteadyState(t *testing.T) {
 			c.draw.ReleaseCommandEncoder(enc)
 		}
 		if allocs := testing.AllocsPerRun(60, func() {
-			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatal(err)
 			}
 			enc := c.draw.CreateCommandEncoder()
@@ -931,7 +931,7 @@ func BenchmarkRenderBatchedGridWebGPUTestMultiSlot(b *testing.B) {
 			sc, f := buildMotionLikeScene(tc.layered)
 			view := webgpu.TextureView(1)
 			draw := func() {
-				if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+				if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 					b.Fatal(err)
 				}
 				enc := c.draw.CreateCommandEncoder()

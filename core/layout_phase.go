@@ -21,7 +21,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 		return
 	}
 	scale = normalizeScale(scale)
-	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale {
+	if !forceAll && root.dirty&(dirtyLayout|subDirtyLayout) == 0 && width == p.lastWidth && height == p.lastHeight && scale == p.lastScale && p.physWidth == p.lastPhysW && p.physHeight == p.lastPhysH {
 		return
 	}
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
@@ -38,6 +38,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 			}
 			p.placeNode(root, 0, 0, scale, false)
 			p.lastWidth, p.lastHeight, p.lastScale = width, height, scale
+			p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 			p.counters.Layouts++
 			clearLayoutDirty(root)
 			return
@@ -441,6 +442,9 @@ func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
 	if n.flags&flagHidden == prevFlags&flagHidden {
 		return
 	}
+	if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+		p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
+	}
 	p.tree.actionsDirty = true
 	p.tree.ids.dirty = true
 	if n.isOverlayHost() {
@@ -826,7 +830,7 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
 	if n.kind == kindTextLink {
-		return textLinkSummaryBounds(n, nodeTheme, p.focusVisible())
+		return textLinkSummaryBounds(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme)
 	}
 	ink = n.bounds
 	hit = n.bounds
@@ -836,12 +840,12 @@ func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (
 		}
 	}
 	if n.isTransparentHost() {
-		if focusRingActiveFor(n, nodeTheme, p.focusVisible()) {
+		if focusRingActiveFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 			if u := nodeVisualUnionBounds(n); !u.Empty() {
 				ink = ink.Union(expandRect(u, focusRingWidth))
 			}
 		}
-	} else if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+	} else if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
 	}
 	if n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil {

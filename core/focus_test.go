@@ -911,14 +911,14 @@ func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
 		Root: Func(func(cx *Cx) Element {
 			styles := []Style{NewStyle().Width(100).Height(30).Background(ColorSurface).Build()}
 			if hideRing.Get(cx) {
-				styles = append(styles, NewStyle().FocusRing(false).Build())
+				styles = append(styles, NewStyle().FocusRing(FocusRingNone).Build())
 			}
 			if overrideShow.Get(cx) {
-				styles = append(styles, NewStyle().FocusRing(true).Build())
+				styles = append(styles, NewStyle().FocusRing(FocusRingAuto).Build())
 			}
 			edStyle := NewStyle().Width(100).Height(30).Build()
 			if edHide.Get(cx) {
-				edStyle = NewStyle().Width(100).Height(30).FocusRing(false).Build()
+				edStyle = NewStyle().Width(100).Height(30).FocusRing(FocusRingNone).Build()
 			}
 			return Column(
 				Div().ID("box").Ref(boxRef).Focusable(true).Private().Style(styles...),
@@ -978,13 +978,13 @@ func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
 	if edNode == nil || edNode.flags&flagHasFocus == 0 {
 		t.Fatal("Tab did not advance focus from FocusRing(false) node to EditableText")
 	}
-	if !focusRingVisibleFor(edNode, hc.app.Theme(), hc.win.focus.focusVisible) {
+	if !focusRingVisibleFor(tree, hc.win.focus.nodeID, hc.win.focus.focusVisible, edNode, hc.app.Theme()) {
 		t.Fatal("EditableText must show focus ring by default")
 	}
 	edHide.Set(true)
 	hc.Frame()
-	if focusRingVisibleFor(edNode, hc.app.Theme(), hc.win.focus.focusVisible) {
-		t.Fatal("EditableText with FocusRing(false) must hide focus ring")
+	if focusRingVisibleFor(tree, hc.win.focus.nodeID, hc.win.focus.focusVisible, edNode, hc.app.Theme()) {
+		t.Fatal("EditableText with FocusRing(FocusRingNone) must hide focus ring")
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after EditableText FocusRing(false) failed: %v", err)

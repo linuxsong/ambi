@@ -20,12 +20,14 @@ type barRecordSurface struct {
 func (s *barRecordSurface) MeasureText(str string, _ core.TextStyle) (w, h float32) {
 	return float32(len([]rune(str))) * 7, 12
 }
-func (*barRecordSurface) DrawText(float32, float32, string, core.TextStyle) {}
+func (*barRecordSurface) DrawText(float32, float32, string, core.TextStyle)       {}
+func (*barRecordSurface) fillRect(float32, float32, float32, float32, core.Color) {}
 func (s *barRecordSurface) fillRoundedRect(x, y, w, h, _ float32, _ core.Color) {
 	s.rects = append(s.rects, recordedBarRect{x: x, y: y, w: w, h: h})
 }
 func (*barRecordSurface) fillCircle(float32, float32, float32, core.Color)                       {}
 func (*barRecordSurface) strokeLine(float32, float32, float32, float32, core.Stroke, core.Color) {}
+func (*barRecordSurface) fill(*vpath, core.Color)                                                {}
 func (*barRecordSurface) fillSeries(*vpath, core.Color)                                          {}
 func (*barRecordSurface) fillSeriesGradient(*vpath, gradient)                                    {}
 func (*barRecordSurface) strokeSeries(*vpath, core.Stroke, core.Color)                           {}
@@ -143,7 +145,7 @@ func TestPlotBandXTimeDomainOrientation(t *testing.T) {
 	if !(p.xl.Map(scale.UnixMs(t0)) > p.xl.Map(scale.UnixMs(t2))) {
 		t.Fatalf("expected reversed X axis direction: x(t0)=%v x(t2)=%v", p.xl.Map(scale.UnixMs(t0)), p.xl.Map(scale.UnixMs(t2)))
 	}
-	m.draw(&rec, p)
+	m.draw(&rec, p, drawState{index: -1})
 	if len(rec.rects) != 2 {
 		t.Fatalf("expected 2 valid rendered time-bucket bars under reversed XTimeDomain, got %d (%+v)", len(rec.rects), rec.rects)
 	}

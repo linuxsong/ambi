@@ -557,7 +557,7 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	ownedApp := panicUnmountHC.app
 	_, _ = corebridge.AppBridge(ownedApp).AttachAgentHook(sharedHook)
 	expectPanicMsg(t, "unmount-boom", panicUnmountHC.Close)
-	if panicUnmountHC.win.fonts != nil || panicUnmountHC.win.pipeline.fonts != nil {
+	if ownedApp.fonts.sys != nil || panicUnmountHC.win.pipeline.fonts != nil {
 		t.Fatal("fonts must be nil after panicking Close")
 	}
 	if len(ownedApp.windows) != 0 {
@@ -575,8 +575,8 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	var capturedWin *Window
 	firstHook := &testAgentHook{
 		onAdded: func(w any) {
-			if win, ok := w.(*Window); ok {
-				capturedWin = win
+			if aw, ok := w.(agentWindowHandle); ok {
+				capturedWin = aw.win
 			}
 		},
 	}
@@ -1546,8 +1546,8 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	var addedWin *Window
 	addHook := &testAgentHook{
 		onAdded: func(w any) {
-			if win, ok := w.(*Window); ok {
-				addedWin = win
+			if aw, ok := w.(agentWindowHandle); ok {
+				addedWin = aw.win
 			}
 			panic("on-window-added-boom")
 		},
@@ -1556,11 +1556,15 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	expectPanicMsg(t, "on-window-added-boom", func() {
 		corebridge.NewHeadless(corebridge.HeadlessConfig{App: addApp, Root: Div()})
 	})
-	if addedWin == nil || addedWin.fonts != nil || addedWin.pipeline.fonts != nil {
-		t.Fatalf("OnWindowAdded panic leaked fonts: win=%v", addedWin)
+	if addedWin == nil || addedWin.pipeline.fonts != nil {
+		t.Fatalf("OnWindowAdded panic leaked window pipeline fonts: win=%v", addedWin)
 	}
 	if len(addApp.windows) != 0 {
 		t.Fatalf("OnWindowAdded panic leaked app.windows: %d", len(addApp.windows))
+	}
+	addApp.closeApp()
+	if addApp.fonts.sys != nil {
+		t.Fatal("addApp.fonts.sys must be nil after closeApp")
 	}
 }
 
@@ -1692,10 +1696,8 @@ func TestAppCloseFallbackClosesCanvasResources(t *testing.T) {
 		t.Fatal("hc2.win.pipeline.paths != nil after finishCloseApp fallback")
 	}
 
-	// Clean up test font handles owned by the bypassed headless shells.
-	if hc1.win.fonts != nil {
-		hc1.win.fonts.Close()
-		hc1.win.fonts = nil
+	if app.fonts.sys != nil {
+		t.Fatal("app.fonts.sys must be nil after closeApp()")
 	}
 	hc2.Close()
 }

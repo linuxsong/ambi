@@ -284,7 +284,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		if !ok || !(caretMulti2.Bounds.H > caretMulti1.Bounds.H*1.5) {
 			t.Fatalf("scale=2.0 empty multi-line caret height did not scale: before=%+v after=%+v ok=%v", caretMulti1, caretMulti2, ok)
 		}
-		wantMultiLineH := editMultiEmptyNode.cold.editable.logicalLineHeight(hc.win.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
+		wantMultiLineH := editMultiEmptyNode.cold.editable.logicalLineHeight(hc.win.pipeline.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
 		if !approxF32(caretMulti2.Bounds.H, wantMultiLineH, 1e-3) {
 			t.Fatalf("scale=2.0 empty multi-line caret H=%v, want %v", caretMulti2.Bounds.H, wantMultiLineH)
 		}
@@ -301,7 +301,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		if !ok || !(caretSingle2.Bounds.H > caretSingle1.Bounds.H*1.5) {
 			t.Fatalf("scale=2.0 empty single-line caret height did not scale: before=%+v after=%+v ok=%v", caretSingle1, caretSingle2, ok)
 		}
-		wantSingleLineH := editSingleEmptyNode.cold.editable.logicalLineHeight(hc.win.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
+		wantSingleLineH := editSingleEmptyNode.cold.editable.logicalLineHeight(hc.win.pipeline.fonts, 1, false, textLayoutEnvSig{effectiveTextScale: 2.0})
 		if !approxF32(caretSingle2.Bounds.H, wantSingleLineH, 1e-3) {
 			t.Fatalf("scale=2.0 empty single-line caret H=%v, want %v", caretSingle2.Bounds.H, wantSingleLineH)
 		}
@@ -335,7 +335,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		// Toggle BoldText with zero component builds.
 		regPlainGlyph := plainNode.cold.text.para.Lines[0].Glyphs[0]
 		regEditGlyph := editSingleNode.cold.editable.para.Lines[0].Glyphs[0]
-		regPlainAlpha := rasterGlyphAlphaSum(hc.win.fonts, regPlainGlyph)
+		regPlainAlpha := rasterGlyphAlphaSum(hc.win.pipeline.fonts, regPlainGlyph)
 		pBold := p2
 		pBold.BoldText = true
 		app.applySystemPreferences(pBold, true)
@@ -362,7 +362,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 			t.Fatalf("BoldText=true did not switch glyph Face: plain %d->%d edit %d->%d",
 				regPlainGlyph.Face, boldPlainGlyph.Face, regEditGlyph.Face, boldEditGlyph.Face)
 		}
-		boldPlainAlpha := rasterGlyphAlphaSum(hc.win.fonts, boldPlainGlyph)
+		boldPlainAlpha := rasterGlyphAlphaSum(hc.win.pipeline.fonts, boldPlainGlyph)
 		if !(boldPlainAlpha > regPlainAlpha) {
 			t.Fatalf("BoldText=true did not increase glyph ink weight: regular=%d bold=%d", regPlainAlpha, boldPlainAlpha)
 		}

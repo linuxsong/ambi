@@ -215,7 +215,7 @@ func (b *uiaBridge) textSyncValid(g uiaTextSyncGuard) bool {
 	if b.appliedSeq != g.seq || b.text.epoch != g.textEpoch || b.text.focusEpoch != g.focusEp || b.effectiveFocused() != g.focused {
 		return false
 	}
-	return w.p == nil || (!w.p.shuttingDown && !w.p.dead && !w.p.ffiTripped())
+	return w.p == nil || (!w.p.shuttingDown && !w.p.dead)
 }
 
 type uiaTextCandidateKind uint8
@@ -350,7 +350,7 @@ func (b *uiaBridge) syncTextFields() {
 	if w == nil || w.closed || b.state != uiaBridgeActive || w.h == nil || w.p == nil {
 		return
 	}
-	if w.p.shuttingDown || w.p.dead || w.p.ffiTripped() || w.inFrame || w.p.uiBusy != 0 {
+	if w.p.shuttingDown || w.p.dead || w.inFrame || w.p.uiBusy != 0 {
 		return
 	}
 	curFocusRID := b.currentTextFocusRID()
@@ -990,7 +990,7 @@ func (r *uiaTextRangeObj) selectRange() uint32 {
 		return preHR
 	}
 	w, p := b.w, b.w.p
-	if !w.closed && !p.shuttingDown && !p.dead && !p.ffiTripped() &&
+	if !w.closed && !p.shuttingDown && !p.dead &&
 		!w.inFrame && p.uiBusy == 0 && !p.axFlushing {
 		startSeq, startTextEp, startFocusEp := b.appliedSeq, b.text.epoch, b.text.focusEpoch
 		startFocused := b.effectiveFocused()

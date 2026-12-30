@@ -26,6 +26,87 @@ const (
 	HourCycle24
 )
 
+// NumberGrouping describes digit grouping widths from right to left.
+// Its zero value uses the regional default from CLDR data.
+type NumberGrouping struct {
+	kind       uint8
+	sizes      [8]uint8
+	count      uint8
+	repeatLast bool
+}
+
+const (
+	numberGroupingUnset uint8 = iota
+	numberGroupingDisabled
+	numberGroupingPattern
+)
+
+// DisabledNumberGrouping returns a NumberGrouping that explicitly disables digit grouping.
+func DisabledNumberGrouping() NumberGrouping {
+	return NumberGrouping{kind: numberGroupingDisabled}
+}
+
+// NewNumberGrouping constructs a validated right-to-left digit grouping pattern.
+// It returns (NumberGrouping{}, false) when sizes is empty, exceeds 8 entries,
+// or contains a group width outside 1..9.
+func NewNumberGrouping(repeatLast bool, sizes ...int) (NumberGrouping, bool) {
+	if len(sizes) == 0 || len(sizes) > len((NumberGrouping{}).sizes) {
+		return NumberGrouping{}, false
+	}
+	out := NumberGrouping{
+		kind:       numberGroupingPattern,
+		count:      uint8(len(sizes)),
+		repeatLast: repeatLast,
+	}
+	for i, sz := range sizes {
+		if sz <= 0 || sz > 9 {
+			return NumberGrouping{}, false
+		}
+		out.sizes[i] = uint8(sz)
+	}
+	return out, true
+}
+
+// IsDefault reports whether g leaves digit grouping at the regional default.
+func (g NumberGrouping) IsDefault() bool {
+	return g.kind == numberGroupingUnset
+}
+
+// Disabled reports whether g explicitly disables digit grouping.
+func (g NumberGrouping) Disabled() bool {
+	return g.kind == numberGroupingDisabled
+}
+
+// GroupCount returns the number of explicit group widths in g, or 0 when unset or disabled.
+func (g NumberGrouping) GroupCount() int {
+	if g.kind != numberGroupingPattern {
+		return 0
+	}
+	return int(g.count)
+}
+
+// GroupSize returns the index-th right-to-left group width, or 0 if out of range.
+func (g NumberGrouping) GroupSize(index int) int {
+	if index < 0 || index >= g.GroupCount() {
+		return 0
+	}
+	return int(g.sizes[index])
+}
+
+// RepeatLast reports whether the leftmost explicit group width repeats for higher digits.
+func (g NumberGrouping) RepeatLast() bool {
+	return g.kind == numberGroupingPattern && g.repeatLast
+}
+
+// NumberFormat is a read-only resolved snapshot of locale number formatting rules.
+type NumberFormat struct {
+	DecimalSeparator      string
+	GroupingSeparator     string
+	Grouping              NumberGrouping
+	MinimumGroupingDigits uint8
+	CustomGrouping        bool
+}
+
 // Locale describes the user's preferred UI languages and regional formatting
 // settings. Languages choose UI translations and automatic layout direction;
 // RegionalFormat chooses date, time, and number formatting defaults.
@@ -46,7 +127,9 @@ type Locale struct {
 	sourceRegionalFormat string
 	numberFormatRegion   string
 	hasNumberSource      bool
-	numberGrouping       platform.NumberGrouping
+	// NumberGrouping holds the system or explicit digit grouping override paired
+	// with RegionalFormat; zero uses the regional CLDR default.
+	NumberGrouping NumberGrouping
 }
 
 func defaultHeadlessLocale() Locale {
@@ -58,7 +141,8 @@ func defaultHeadlessLocale() Locale {
 
 // WithRegionalFormat returns a copy with RegionalFormat set to tag and clears
 // derived regional overrides (FirstWeekday, HourCycle, DecimalSeparator,
-// GroupingSeparator, and cached OS number metadata) so they resolve for tag.
+// GroupingSeparator, NumberGrouping, and cached OS number metadata) so they
+// resolve for tag.
 func (l Locale) WithRegionalFormat(tag string) Locale {
 	l = l.clone()
 	l.RegionalFormat = tag
@@ -69,7 +153,7 @@ func (l Locale) WithRegionalFormat(tag string) Locale {
 	l.sourceRegionalFormat = ""
 	l.numberFormatRegion = ""
 	l.hasNumberSource = false
-	l.numberGrouping = platform.NumberGrouping{}
+	l.NumberGrouping = NumberGrouping{}
 	return l
 }
 
@@ -97,31 +181,26 @@ func (l Locale) ResolvedHourCycle() HourCycle {
 // ResolvedDecimalSeparator returns DecimalSeparator when valid and paired with
 // RegionalFormat, otherwise the regional default; never "".
 func (l Locale) ResolvedDecimalSeparator() string {
-	return l.resolveNumberFormat().decimal
+	return l.ResolvedNumberFormat().DecimalSeparator
 }
 
 // ResolvedGroupingSeparator returns GroupingSeparator when valid and paired
 // with RegionalFormat, otherwise the regional default; never "".
 func (l Locale) ResolvedGroupingSeparator() string {
-	return l.resolveNumberFormat().grouping
+	return l.ResolvedNumberFormat().GroupingSeparator
 }
 
-type numberFormat struct {
-	decimal         string
-	grouping        string
-	groupingPattern platform.NumberGrouping
-	minGrouping     uint8
-	cldrThreeTwo    bool
-}
-
-func (l Locale) resolveNumberFormat() numberFormat {
+// ResolvedNumberFormat returns the resolved decimal/grouping separators,
+// grouping pattern, minimum grouping digits, and whether a custom grouping
+// override replaced the regional CLDR default.
+func (l Locale) ResolvedNumberFormat() NumberFormat {
 	tag := l.RegionalFormat
 	var decOverride, grpOverride string
-	var patOverride platform.NumberGrouping
+	var patOverride NumberGrouping
 	if !l.hasNumberSource || l.RegionalFormat == l.sourceRegionalFormat {
 		decOverride = l.DecimalSeparator
 		grpOverride = l.GroupingSeparator
-		patOverride = l.numberGrouping
+		patOverride = l.NumberGrouping
 		if l.numberFormatRegion != "" {
 			tag = l.numberFormatRegion
 		}
@@ -140,66 +219,84 @@ func (l Locale) resolveNumberFormat() numberFormat {
 		grp = base.Grouping
 	}
 	cldrPat := cldrGroupingPattern(base)
-	pat, cldrThreeTwo := resolveGroupingPattern(base, cldrPat, patOverride)
+	pat, customGrouping := resolveGroupingPattern(cldrPat, patOverride)
 	minGrp := base.MinimumGroupingDigits
 	if minGrp == 0 {
 		minGrp = 1
 	}
-	return numberFormat{
-		decimal:         dec,
-		grouping:        grp,
-		groupingPattern: pat,
-		minGrouping:     minGrp,
-		cldrThreeTwo:    cldrThreeTwo,
+	return NumberFormat{
+		DecimalSeparator:      dec,
+		GroupingSeparator:     grp,
+		Grouping:              pat,
+		MinimumGroupingDigits: minGrp,
+		CustomGrouping:        customGrouping,
 	}
 }
 
 func resolveGroupingPattern(
-	base localedata.NumberFormat,
-	cldrPat platform.NumberGrouping,
-	override platform.NumberGrouping,
-) (platform.NumberGrouping, bool) {
-	cldrThreeTwo := base.PrimaryGroup == 3 && base.SecondaryGroup == 2
-	if override.Kind == platform.NumberGroupingDisabled {
-		return override, false
+	cldrPat NumberGrouping,
+	override NumberGrouping,
+) (NumberGrouping, bool) {
+	if override.kind == numberGroupingDisabled {
+		return override, true
 	}
 	if validNumberGrouping(override) {
-		if cldrThreeTwo && override != cldrPat {
-			cldrThreeTwo = false
-		}
-		return override, cldrThreeTwo
+		return override, override != cldrPat
 	}
-	return cldrPat, cldrThreeTwo
+	return cldrPat, false
 }
 
-func cldrGroupingPattern(base localedata.NumberFormat) platform.NumberGrouping {
+func cldrGroupingPattern(base localedata.NumberFormat) NumberGrouping {
 	primary := base.PrimaryGroup
 	if primary == 0 {
 		primary = 3
 	}
-	pat := platform.NumberGrouping{
-		Kind:       platform.NumberGroupingPattern,
-		Sizes:      [8]uint8{primary},
-		Count:      1,
-		RepeatLast: true,
+	pat := NumberGrouping{
+		kind:       numberGroupingPattern,
+		sizes:      [8]uint8{primary},
+		count:      1,
+		repeatLast: true,
 	}
 	if base.SecondaryGroup > 0 && base.SecondaryGroup != primary {
-		pat.Sizes[1] = base.SecondaryGroup
-		pat.Count = 2
+		pat.sizes[1] = base.SecondaryGroup
+		pat.count = 2
 	}
 	return pat
 }
 
-func validNumberGrouping(g platform.NumberGrouping) bool {
-	if g.Kind != platform.NumberGroupingPattern || g.Count == 0 || int(g.Count) > len(g.Sizes) {
+func validNumberGrouping(g NumberGrouping) bool {
+	if g.kind != numberGroupingPattern || g.count == 0 || int(g.count) > len(g.sizes) {
 		return false
 	}
-	for i := range int(g.Count) {
-		if g.Sizes[i] == 0 || g.Sizes[i] > 9 {
+	for i := range int(g.count) {
+		if g.sizes[i] == 0 || g.sizes[i] > 9 {
 			return false
 		}
 	}
 	return true
+}
+
+func numberGroupingFromPlatform(g platform.NumberGrouping) NumberGrouping {
+	switch g.Kind {
+	case platform.NumberGroupingDisabled:
+		return DisabledNumberGrouping()
+	case platform.NumberGroupingPattern:
+		if g.Count == 0 || int(g.Count) > len(g.Sizes) {
+			return NumberGrouping{}
+		}
+		out := NumberGrouping{
+			kind:       numberGroupingPattern,
+			count:      g.Count,
+			repeatLast: g.RepeatLast,
+		}
+		copy(out.sizes[:g.Count], g.Sizes[:g.Count])
+		if !validNumberGrouping(out) {
+			return NumberGrouping{}
+		}
+		return out
+	default:
+		return NumberGrouping{}
+	}
 }
 
 func isDisallowedNumberSeparatorRune(r rune, allowSpace bool) bool {
@@ -252,7 +349,7 @@ func localeEqual(a, b Locale) bool {
 		a.sourceRegionalFormat == b.sourceRegionalFormat &&
 		a.numberFormatRegion == b.numberFormatRegion &&
 		a.hasNumberSource == b.hasNumberSource &&
-		a.numberGrouping == b.numberGrouping &&
+		a.NumberGrouping == b.NumberGrouping &&
 		weekdaysEqual(a.FirstWeekday, b.FirstWeekday) &&
 		slices.Equal(a.Languages, b.Languages)
 }
@@ -292,56 +389,6 @@ func readSystemLocale() Locale {
 		Languages:      text.SystemLanguages(),
 		RegionalFormat: text.SystemRegionalFormat(),
 	}
-}
-
-func applyDatePreferences(plat platform.Platform, l Locale) Locale {
-	reader, ok := plat.(platform.LocaleDatePreferences)
-	if !ok {
-		return l
-	}
-	dp := reader.DatePreferences()
-	l.FirstWeekday = nil
-	if dp.FirstWeekday != nil {
-		wd := *dp.FirstWeekday
-		l.FirstWeekday = &wd
-	}
-	l.HourCycle = HourCycleDefault
-	switch dp.HourCycle {
-	case 12:
-		l.HourCycle = HourCycle12
-	case 24:
-		l.HourCycle = HourCycle24
-	}
-	return l
-}
-
-func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
-	reader, ok := plat.(platform.LocaleNumberPreferences)
-	if !ok {
-		return l
-	}
-	np := reader.NumberPreferences()
-	l.DecimalSeparator = np.DecimalSeparator
-	l.GroupingSeparator = np.GroupingSeparator
-	l.numberGrouping = np.Grouping
-	l.sourceRegionalFormat = l.RegionalFormat
-	l.hasNumberSource = true
-	return l
-}
-
-func readPlatformLocale(plat platform.Platform) Locale {
-	var l Locale
-	if src, ok := plat.(platform.LocaleSource); ok {
-		snap := src.SystemLocale()
-		l = Locale{
-			Languages:      slices.Clone(snap.Languages),
-			RegionalFormat: snap.RegionalFormat,
-		}
-	} else {
-		l = readSystemLocale()
-	}
-	l = applyDatePreferences(plat, l)
-	return normalizeLocale(applyNumberPreferences(plat, l))
 }
 
 func directionForLanguages(languages []string) LayoutDirection {
@@ -439,33 +486,22 @@ func (a *App) syncEffectiveLocaleAndFontsInBatch(env *appSystemEnv, prevEffLangs
 }
 
 func (a *App) syncEffectiveLocaleFonts() {
-	if a == nil || !a.canAcceptWindow() || len(a.windows) == 0 {
+	if a == nil || !a.canAcceptWindow() || a.fonts.sys == nil {
 		return
 	}
 	langs := a.effectiveLocale().Languages
-	for _, w := range slices.Clone(a.windows) {
-		if w == nil || w.closed || w.fonts == nil {
-			continue
-		}
-		if w.fonts.SetLanguages(langs) {
-			w.invalidateTextLayoutForPreferencesDirty()
-		}
-	}
-}
-
-func (a *App) readPlatformLocaleChangeForOS(p platform.Platform, goos string) Locale {
-	if _, hasSource := p.(platform.LocaleSource); hasSource || goos != "linux" {
-		return readPlatformLocale(p)
-	}
-	return normalizeLocale(applyNumberPreferences(p, applyDatePreferences(p, a.storedSystemLocale().clone())))
-}
-
-func (a *App) onPlatformLocaleChanged(p platform.Platform, epoch uint64) {
-	next := a.readPlatformLocaleChangeForOS(p, runtime.GOOS)
-	if !a.isCurrentPlatformToken(p, epoch) {
+	canon := text.CanonicalLanguages(langs)
+	changed := a.fonts.sys.SetLanguages(langs)
+	a.fonts.langs = canon
+	if !changed {
 		return
 	}
-	a.applySystemLocale(next)
+	for _, w := range slices.Clone(a.windows) {
+		if w == nil || w.closed {
+			continue
+		}
+		w.invalidateTextLayoutForPreferencesDirty()
+	}
 }
 
 func (a *App) applySystemLocale(next Locale) {
@@ -524,7 +560,7 @@ func (a *App) ensureHeadlessSystemLocaleSeeded() {
 		return
 	}
 	checkWriteAllowed(a, "App.ensureHeadlessSystemLocaleSeeded")
-	if !a.canAcceptWindow() || a.plat != nil {
+	if !a.canAcceptWindow() || a.currentPlatform() != nil {
 		return
 	}
 	env := a.ensureSysEnv()
@@ -696,49 +732,49 @@ func decodeHourCycleFromBridge(v uint8) HourCycle {
 	}
 }
 
-func encodeGroupingToBridge(g platform.NumberGrouping) corebridge.NumberGroupingDTO {
-	switch g.Kind {
-	case platform.NumberGroupingDisabled:
+func encodeGroupingToBridge(g NumberGrouping) corebridge.NumberGroupingDTO {
+	switch g.kind {
+	case numberGroupingDisabled:
 		return corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingDisabled}
-	case platform.NumberGroupingPattern:
+	case numberGroupingPattern:
 		if !validNumberGrouping(g) {
 			return corebridge.NumberGroupingDTO{}
 		}
 		var sizes [8]uint8
-		copy(sizes[:g.Count], g.Sizes[:g.Count])
+		copy(sizes[:g.count], g.sizes[:g.count])
 		return corebridge.NumberGroupingDTO{
 			Kind:       corebridge.NumberGroupingPattern,
 			Sizes:      sizes,
-			Count:      g.Count,
-			RepeatLast: g.RepeatLast,
+			Count:      g.count,
+			RepeatLast: g.repeatLast,
 		}
 	default:
 		return corebridge.NumberGroupingDTO{}
 	}
 }
 
-func decodeGroupingFromBridge(dto corebridge.NumberGroupingDTO) platform.NumberGrouping {
+func decodeGroupingFromBridge(dto corebridge.NumberGroupingDTO) NumberGrouping {
 	switch dto.Kind {
 	case corebridge.NumberGroupingDisabled:
-		return platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}
+		return DisabledNumberGrouping()
 	case corebridge.NumberGroupingPattern:
 		if dto.Count == 0 || int(dto.Count) > len(dto.Sizes) {
-			return platform.NumberGrouping{}
+			return NumberGrouping{}
 		}
 		var sizes [8]uint8
 		copy(sizes[:dto.Count], dto.Sizes[:dto.Count])
-		g := platform.NumberGrouping{
-			Kind:       platform.NumberGroupingPattern,
-			Sizes:      sizes,
-			Count:      dto.Count,
-			RepeatLast: dto.RepeatLast,
+		g := NumberGrouping{
+			kind:       numberGroupingPattern,
+			sizes:      sizes,
+			count:      dto.Count,
+			repeatLast: dto.RepeatLast,
 		}
 		if !validNumberGrouping(g) {
-			return platform.NumberGrouping{}
+			return NumberGrouping{}
 		}
 		return g
 	default:
-		return platform.NumberGrouping{}
+		return NumberGrouping{}
 	}
 }
 
@@ -765,7 +801,7 @@ func encodeLocaleToBridgeDTO(locale any) corebridge.LocaleDTO {
 		SourceRegionalFormat: loc.sourceRegionalFormat,
 		NumberFormatRegion:   loc.numberFormatRegion,
 		HasNumberSource:      loc.hasNumberSource,
-		NumberGrouping:       encodeGroupingToBridge(loc.numberGrouping),
+		NumberGrouping:       encodeGroupingToBridge(loc.NumberGrouping),
 	}
 }
 
@@ -779,7 +815,7 @@ func decodeLocaleFromBridgeDTO(dto corebridge.LocaleDTO) Locale {
 		sourceRegionalFormat: dto.SourceRegionalFormat,
 		numberFormatRegion:   dto.NumberFormatRegion,
 		hasNumberSource:      dto.HasNumberSource,
-		numberGrouping:       decodeGroupingFromBridge(dto.NumberGrouping),
+		NumberGrouping:       decodeGroupingFromBridge(dto.NumberGrouping),
 	}
 	if dto.FirstWeekday != nil {
 		wd := *dto.FirstWeekday
@@ -789,7 +825,7 @@ func decodeLocaleFromBridgeDTO(dto corebridge.LocaleDTO) Locale {
 }
 
 func pairManualLocaleSeparators(loc Locale) Locale {
-	if !loc.hasNumberSource && (loc.DecimalSeparator != "" || loc.GroupingSeparator != "") {
+	if !loc.hasNumberSource && (loc.DecimalSeparator != "" || loc.GroupingSeparator != "" || !loc.NumberGrouping.IsDefault()) {
 		loc.sourceRegionalFormat = loc.RegionalFormat
 		loc.hasNumberSource = true
 	}

@@ -1,0 +1,994 @@
+package core
+
+import (
+	"errors"
+	"math"
+	"os"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/gpu"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/platform"
+)
+
+type realWinState uint8
+
+const (
+	realWinOpening realWinState = iota
+	realWinOpen
+	realWinClosing
+	realWinClosed
+)
+
+type presentDirtyMask uint8
+
+const (
+	presentDirtyFrame         presentDirtyMask = 1 << 0
+	presentDirtySurfaceConfig presentDirtyMask = 1 << 1
+)
+
+type realFramePhase uint8
+
+const (
+	realFrameIdle     realFramePhase = iota
+	realFramePreDrain                // handleFrame -> drainAppWork (allows Agent RPC while keeping M1.7a tx shell)
+	realFrameActive                  // p.runFrame -> configureAndPresent -> finishFrameTx (blocks Agent)
+)
+
+const maxConsecutiveSkipWake = 4
+
+type realWindowHost struct {
+	appHost *realAppHost
+	win     *Window
+
+	targetKind platform.SurfaceKind
+	surface    renderSurface
+
+	surfaceOpDepth            int
+	pendingSurfaceDestroy     renderSurface
+	pendingSurfaceAbandon     bool
+	pendingSurfaceHoldRelease func()
+
+	state              realWinState
+	platVisible        bool
+	rollbackInProgress bool
+	needsDeferredWake  bool
+	frameRequested     bool
+	presentDirty       presentDirtyMask
+	framePhase         realFramePhase
+
+	txDepth         int
+	physWidth       int
+	physHeight      int
+	nextSubID       uint64
+	skipStreak      int
+	presentedFrames uint64
+	seenPaints      uint64
+	lastInputTime   time.Time
+}
+
+func snapshotWindowPhysSize(pw platform.Window, width, height, scale float32) (int, int) {
+	if bs, ok := pw.(platform.BufferSizer); ok {
+		if bw, bh := bs.BufferSize(); bw > 0 && bh > 0 {
+			return bw, bh
+		}
+	}
+	s := normalizeScale(scale)
+	pwInt := int(math.Round(float64(width) * float64(s)))
+	phInt := int(math.Round(float64(height) * float64(s)))
+	if pwInt < 0 {
+		pwInt = 0
+	}
+	if phInt < 0 {
+		phInt = 0
+	}
+	return pwInt, phInt
+}
+
+func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, error) {
+	a := h.app
+	h.openingWinDepth++
+	completed := false
+	defer func() {
+		h.openingWinDepth--
+		if h.openingWinDepth != 0 {
+			return
+		}
+		if completed {
+			h.flushDeferredZeroWindowSettle()
+			h.notifyWaitersAtHostSafepoint()
+			return
+		}
+		if len(a.windows) == 0 && !h.hasResourceLease() && !h.isStopping() {
+			_ = callRecover(h.releaseGPUAndRaster)
+		}
+	}()
+	w, err := h.openWindowBody(opts, root)
+	completed = true
+	return w, err
+}
+
+func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window, error) {
+	a := h.app
+	fonts, err := a.ensureFontsWithLocale(true, fontLocaleRequest{})
+	if err != nil {
+		return nil, err
+	}
+	if err := h.ensureGPU(fonts); err != nil {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, err
+	}
+	if opts.Parent != nil && !isValidRealWindowParent(a, opts.Parent) {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, errInvalidWindowParent
+	}
+
+	rawW := normPositiveOrDefault(opts.Width, defaultHeadlessWidth)
+	rawH := normPositiveOrDefault(opts.Height, defaultHeadlessHeight)
+	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(opts.MinWidth, opts.MinHeight, opts.MaxWidth, opts.MaxHeight)
+	initW, initH := platform.ClampContentSize(rawW, rawH, minW, minH, maxW, maxH)
+
+	dir := opts.LayoutDirection
+	if dir > LayoutDirectionRightToLeft {
+		dir = LayoutDirectionAutomatic
+	}
+
+	tree := newTreeStore(a)
+	tree.windowDir = dir
+	pipe := newFramePipeline(tree, fonts)
+	pipe.rootEl = root
+	pipe.viewWidth = initW
+	pipe.viewHeight = initH
+	pipe.viewScale = 1
+	pipe.verifyIncremental = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
+
+	w := &Window{
+		id:       nextWindowID.Add(1),
+		app:      a,
+		pipeline: pipe,
+		active:   false,
+		hidden:   opts.Hidden,
+		headless: false,
+		meta: windowMeta{
+			title:          opts.Title,
+			minSize:        Size{Width: minW, Height: minH},
+			maxSize:        Size{Width: maxW, Height: maxH},
+			onActiveChange: opts.OnActiveChange,
+			onCloseRequest: opts.OnCloseRequest,
+			onClosed:       opts.OnClosed,
+		},
+		env: newWindowEnvValues(a, WindowInsets{}, 1, false),
+	}
+	w.input.win = w
+	w.input.actionEpoch = 1
+	w.timers.win = w
+	w.async.init()
+	tree.win = w
+	pipe.win = w
+
+	wh := &realWindowHost{
+		appHost:     h,
+		win:         w,
+		state:       realWinOpening,
+		platVisible: !opts.Hidden,
+	}
+	w.host = wh
+
+	platOpts := platform.WindowOptions{
+		Title:     opts.Title,
+		Width:     initW,
+		Height:    initH,
+		MinWidth:  minW,
+		MinHeight: minH,
+		MaxWidth:  maxW,
+		MaxHeight: maxH,
+		Resizable: !opts.FixedSize,
+		Hidden:    opts.Hidden,
+	}
+	if opts.Parent != nil {
+		platOpts.Parent = opts.Parent.plat
+	}
+	plat, permit := a.admitPlatformOutbound()
+	if permit != outboundNative {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, errRealHostNotRunning
+	}
+	handler := &realWindowHandler{win: w, host: wh}
+	pw, err := plat.NewWindow(platOpts, handler)
+	if err != nil {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, err
+	}
+	if pw == nil {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, errors.New("core: platform.NewWindow returned nil window")
+	}
+
+	w.plat = pw
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			primary := recover()
+			secondary := wh.abortOpening(pw, wh.surface != nil)
+			if merged := mergePanic(primary, secondary); merged != nil {
+				panic(merged)
+			}
+		}
+	}()
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+
+	lw, lh, sc := pw.Size()
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+	if lw > 0 && isFinite(lw) {
+		pipe.viewWidth = lw
+	}
+	if lh > 0 && isFinite(lh) {
+		pipe.viewHeight = lh
+	}
+	pipe.viewScale = normalizeScale(sc)
+	w.commitWindowScale(pipe.viewScale)
+	physW, physH := snapshotWindowPhysSize(pw, pipe.viewWidth, pipe.viewHeight, pipe.viewScale)
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+	wh.physWidth, wh.physHeight = physW, physH
+	pipe.physWidth, pipe.physHeight = physW, physH
+
+	target := pw.Target()
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+	wh.targetKind = target.Kind
+	var surf renderSurface
+	err = h.withGPUOp(func() error {
+		var serr error
+		surf, serr = h.gpu.newSurface(target)
+		return serr
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	wh.surface = surf
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+	if physW > 0 && physH > 0 {
+		wh.presentDirty = presentDirtySurfaceConfig | presentDirtyFrame
+	}
+	w.setOnNeedsFrame(wh.onNeedsFrame)
+	w.closeSelf = wh.requestForceClose
+
+	wh.state = realWinOpen
+	h.winOpenGen++
+	h.zeroWinSettle = zeroWinSettleReq{}
+	a.postMu.Lock()
+	w.async.countedDrainable = true
+	a.drainableWinCount++
+	a.postMu.Unlock()
+	a.windows = append(a.windows, w)
+	handedOff = true
+
+	committed := false
+	defer func() {
+		if !committed {
+			wh.rollbackFailedOpen()
+		}
+	}()
+	a.notifyWindowAdded(w)
+	if w.closed || wh.state >= realWinClosing {
+		committed = true
+		return nil, errWindowClosedDuringOpen
+	}
+	committed = true
+
+	if !opts.Hidden && wh.platVisible {
+		wh.requestNativeFrame()
+	}
+	return w, nil
+}
+
+func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any {
+	wh.state = realWinClosing
+	wh.rollbackInProgress = true
+	defer func() {
+		wh.state = realWinClosed
+		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
+	}()
+	var firstPanic any
+	if hasSurface {
+		firstPanic = mergePanic(firstPanic, callRecover(wh.releaseSurfaceWithDeferredDestroy))
+	}
+	if pw != nil {
+		firstPanic = mergePanic(firstPanic, callRecover(pw.Close))
+	}
+	return firstPanic
+}
+
+func (wh *realWindowHost) rollbackFailedOpen() {
+	if wh == nil || wh.state == realWinClosed {
+		return
+	}
+	wh.rollbackInProgress = true
+	if wh.state < realWinClosing {
+		wh.state = realWinClosing
+	}
+	defer func() {
+		wh.state = realWinClosed
+		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
+	}()
+	// Surface-first release before closing native window and destroying core tree.
+	// Isolate secondary panics so the primary OpenWindow panic is never masked
+	// and native close + destroyCore always run without leaving an orphan window.
+	_ = callRecover(wh.releaseSurfaceWithDeferredDestroy)
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		_ = callRecover(pw.Close)
+	}
+	if !wh.win.closed {
+		_ = callRecover(func() {
+			wh.win.destroyCore(windowDestroyHooks{})
+		})
+	}
+}
+
+func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) bool {
+	if wh == nil || wh.appHost == nil || wh.surface == nil {
+		return false
+	}
+	h := wh.appHost
+	surf := wh.surface
+	wh.surfaceOpDepth++
+	h.gpuOpDepth++
+	completed := false
+	defer func() {
+		wh.surfaceOpDepth--
+		h.gpuOpDepth--
+		if wh.surfaceOpDepth == 0 && wh.pendingSurfaceDestroy != nil {
+			pendingSurf := wh.pendingSurfaceDestroy
+			abandon := wh.pendingSurfaceAbandon
+			releaseHold := wh.pendingSurfaceHoldRelease
+			wh.pendingSurfaceDestroy = nil
+			wh.pendingSurfaceAbandon = false
+			wh.pendingSurfaceHoldRelease = nil
+			wh.destroySurfaceNow(pendingSurf, abandon, releaseHold)
+		}
+		if !completed {
+			// Ordinary Go panic unwind: surface resources were released above
+			// to prevent leaks; skip zero-window settle, callbacks, and Quit.
+			return
+		}
+		if h.gpuOpDepth == 0 {
+			h.flushDeferredZeroWindowSettle()
+			h.notifyWaitersAtHostSafepoint()
+		}
+	}()
+	fn(surf)
+	completed = true
+	return true
+}
+
+func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, releaseHold func()) {
+	if surf == nil {
+		if releaseHold != nil {
+			releaseHold()
+		}
+		return
+	}
+	closeReturned := false
+	defer func() {
+		if closeReturned && releaseHold != nil {
+			releaseHold()
+		}
+	}()
+	wh.appHost.withGPUOpVoid(func() {
+		if abandon {
+			surf.Abandon()
+		} else {
+			surf.Close()
+		}
+		closeReturned = true
+	})
+}
+
+func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
+	if wh == nil || wh.surface == nil {
+		return
+	}
+	var releaseHold func()
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		if dd, ok := pw.(platform.DeferredDestroy); ok {
+			releaseHold = dd.HoldDestroy()
+		}
+	}
+	surf := wh.surface
+	wh.surface = nil
+	abandon := releaseHold == nil && wh.targetKind == platform.SurfaceXlib
+	if wh.surfaceOpDepth > 0 {
+		wh.pendingSurfaceDestroy = surf
+		wh.pendingSurfaceAbandon = abandon
+		wh.pendingSurfaceHoldRelease = releaseHold
+		return
+	}
+	wh.destroySurfaceNow(surf, abandon, releaseHold)
+}
+
+func (wh *realWindowHost) closeNativeAndCore() {
+	wh.appHost.enterAgentBusy()
+	completed := false
+	defer func() {
+		wh.appHost.leaveAgentBusy(completed)
+	}()
+	var closePanic any
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		closePanic = callRecover(pw.Close)
+	}
+	var handlePanic any
+	if wh.state != realWinClosed {
+		handlePanic = callRecover(wh.handleClosed)
+	}
+	if merged := mergePanic(closePanic, handlePanic); merged != nil {
+		panic(merged)
+	}
+	completed = true
+}
+
+func (wh *realWindowHost) requestForceClose() {
+	if wh == nil || wh.state >= realWinClosing || wh.win.closed {
+		return
+	}
+	wh.closeNativeAndCore()
+}
+
+func (wh *realWindowHost) shutdownCloseWindow() {
+	if wh == nil || wh.state == realWinClosed {
+		return
+	}
+	wh.closeNativeAndCore()
+}
+
+func (wh *realWindowHost) flushZeroWindowSettleAtSafepoint(completed bool) {
+	if !completed || wh == nil || wh.appHost == nil || wh.appHost.hostCallbackDepth != 0 {
+		return
+	}
+	wh.appHost.flushDeferredZeroWindowSettle()
+}
+
+func (wh *realWindowHost) handleCloseRequested() bool {
+	if wh == nil || wh.state != realWinOpen || wh.win == nil || wh.win.closed {
+		return true
+	}
+	fn := wh.win.meta.onCloseRequest
+	if fn == nil {
+		return true
+	}
+	tok := pushActiveUIApp(wh.win.app)
+	defer popActiveUIApp(tok)
+	var res bool
+	wh.win.app.runHostCallbackScope(func() {
+		res = fn(wh.win.windowEventCx())
+	})
+	return res
+}
+
+func (wh *realWindowHost) handleClosed() {
+	if wh == nil || wh.state == realWinClosed || wh.state == realWinClosing {
+		return
+	}
+	if wh.state == realWinOpening {
+		wh.state = realWinClosed
+		return
+	}
+	wh.state = realWinClosing
+	h := wh.appHost
+	w := wh.win
+	a := w.app
+
+	h.enterAgentBusy()
+	completed := false
+	defer func() {
+		h.leaveAgentBusy(completed)
+	}()
+
+	snapGen := h.winOpenGen
+
+	// ADR-066 paired active-change notification before closing if previously active
+	// (including reentrant close triggered during setActive(false) before notify).
+	// Isolate panics so Surface release and destroyCore ALWAYS execute and never
+	// leave a live Surface behind for a subsequent Device teardown UAF.
+	var activePanic any
+	if !wh.rollbackInProgress {
+		activePanic = callRecover(func() {
+			if w.active {
+				w.setActive(false)
+			} else if w.meta.lastReportedActive {
+				w.notifyOnActiveChange(false)
+			}
+		})
+	}
+
+	// Surface-first release (respecting DeferredDestroy and X11 Abandon).
+	// Isolate panics so destroyCore ALWAYS executes and advances wh.state to realWinClosed.
+	surfacePanic := callRecover(wh.releaseSurfaceWithDeferredDestroy)
+	priorPanic := mergePanic(activePanic, surfacePanic)
+
+	finishClosed := func(unwinding bool) {
+		wh.state = realWinClosed
+		if unwinding || priorPanic != nil {
+			return
+		}
+		if !wh.rollbackInProgress && w.meta.onClosed != nil {
+			onClosed := w.meta.onClosed
+			w.meta.onClosed = nil
+			func() {
+				h.hostCallbackDepth++
+				h.enterAgentBusy()
+				completedOnClosed := false
+				defer func() {
+					h.hostCallbackDepth--
+					h.leaveAgentBusy(completedOnClosed)
+				}()
+				tok := pushActiveUIApp(a)
+				defer popActiveUIApp(tok)
+				onClosed()
+				completedOnClosed = true
+			}()
+		}
+
+		// Zero-window GPU release & quit-on-last only after all reentrant callbacks
+		// and active resource leases, re-verifying len(a.windows) == 0, !h.isStopping(),
+		// and winOpenGen == snapGen (D4674).
+		if !h.isStopping() && len(a.windows) == 0 && h.winOpenGen == snapGen {
+			h.requestZeroWindowSettle(a.quitOnLast, snapGen)
+		}
+		wh.flushZeroWindowSettleAtSafepoint(true)
+	}
+
+	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
+	// Refresh snapGen immediately before removeWindow so temporary windows opened and
+	// closed during deferred OnUnmount teardown do not block zero-window GPU release.
+	var destroyPanic any
+	if !w.closed {
+		destroyPanic = callRecover(func() {
+			w.destroyCore(windowDestroyHooks{
+				beforeRemoveWindow: func() { snapGen = h.winOpenGen },
+				afterFinalize:      finishClosed,
+			})
+		})
+	} else {
+		destroyPanic = callRecover(func() {
+			finishClosed(priorPanic != nil)
+		})
+	}
+	if merged := mergePanic(priorPanic, destroyPanic); merged != nil {
+		panic(merged)
+	}
+	completed = true
+}
+
+func (wh *realWindowHost) isOccluded() bool {
+	if wh == nil || wh.win == nil {
+		return false
+	}
+	pw, permit := wh.win.acquireWindowOutbound()
+	if permit != outboundNative {
+		return false
+	}
+	if occ, ok := pw.(platform.Occlusion); ok {
+		return occ.Occluded()
+	}
+	return false
+}
+
+func (wh *realWindowHost) openingAborted() bool {
+	return wh.state != realWinOpening || wh.appHost.isStopping()
+}
+
+func (wh *realWindowHost) isOpen() bool {
+	return wh != nil && wh.win != nil && wh.state == realWinOpen && !wh.win.closed
+}
+
+func (wh *realWindowHost) canDispatchEvent() bool {
+	return wh.isOpen()
+}
+
+func (wh *realWindowHost) onNeedsFrame() {
+	if wh == nil || wh.win == nil || wh.win.app == nil {
+		return
+	}
+	wh.win.app.checkUIThread("realWindowHost.onNeedsFrame")
+	if !wh.isOpen() || wh.appHost.isStopping() {
+		return
+	}
+	if wh.txDepth > 0 {
+		wh.needsDeferredWake = true
+		return
+	}
+	wh.requestNativeFrame()
+}
+
+func (wh *realWindowHost) requestNativeFrame() {
+	if !wh.isOpen() || wh.frameRequested || wh.appHost.isStopping() {
+		return
+	}
+	pw, permit := wh.win.acquireWindowOutbound()
+	if permit != outboundNative {
+		return
+	}
+	wh.frameRequested = true
+	pw.RequestFrame()
+}
+
+func (wh *realWindowHost) runTx(fn func()) {
+	wh.beginTx()
+	wh.appHost.enterAgentBusy()
+	completed := false
+	defer func() {
+		endCompleted := false
+		defer func() {
+			wh.appHost.leaveAgentBusy(endCompleted)
+		}()
+		wh.endTx(completed)
+		endCompleted = completed
+	}()
+	fn()
+	completed = true
+}
+
+func (wh *realWindowHost) beginTx() {
+	wh.txDepth++
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth++
+	}
+}
+
+func (wh *realWindowHost) endTx(completed bool) {
+	wh.txDepth--
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth--
+	}
+	if wh.txDepth > 0 {
+		return
+	}
+	if !completed || !wh.isOpen() || wh.appHost.isStopping() {
+		wh.needsDeferredWake = false
+		wh.flushZeroWindowSettleAtSafepoint(completed)
+		return
+	}
+	if wh.needsDeferredWake {
+		wh.needsDeferredWake = false
+		wh.requestNativeFrame()
+	}
+	wh.flushZeroWindowSettleAtSafepoint(completed)
+}
+
+func (wh *realWindowHost) handleResized(width, height, scale float32) {
+	if !wh.canDispatchEvent() {
+		return
+	}
+	pw, permit := wh.win.admitWindowOutbound()
+	if permit != outboundNative {
+		return
+	}
+	p := wh.win.pipeline
+	changed := false
+	scaleChanged := false
+	if width > 0 && isFinite(width) && p.viewWidth != width {
+		p.viewWidth = width
+		changed = true
+	}
+	if height > 0 && isFinite(height) && p.viewHeight != height {
+		p.viewHeight = height
+		changed = true
+	}
+	ns := normalizeScale(scale)
+	if p.viewScale != ns {
+		p.viewScale = ns
+		scaleChanged = true
+		changed = true
+	}
+	physW, physH := snapshotWindowPhysSize(pw, p.viewWidth, p.viewHeight, p.viewScale)
+	if physW != wh.physWidth || physH != wh.physHeight {
+		wh.physWidth, wh.physHeight = physW, physH
+		p.physWidth, p.physHeight = physW, physH
+		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	if root := p.tree.rootNode(); root != nil {
+		p.tree.markDirty(root, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	}
+	p.tree.sem.dirty = true
+	p.render.visualStale = true
+	wh.win.markCursorDirty()
+	wh.runTx(func() {
+		if scaleChanged {
+			wh.win.commitWindowScale(p.viewScale)
+			if !wh.canDispatchEvent() {
+				return
+			}
+		}
+		wh.onNeedsFrame()
+	})
+}
+
+func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
+	if !wh.canDispatchEvent() {
+		return
+	}
+	// VisibilityChanged ONLY updates the platform confirmation phase platVisible;
+	// it never writes back to Window.hidden (H2 single source of truth).
+	wh.platVisible = visible
+	if !visible {
+		return
+	}
+	wh.skipStreak = 0
+	if wh.presentDirty != 0 || wh.win.pipeline.hasUnsettledFrameWork() || wh.win.pipeline.needsAnimationFrame() {
+		wh.onNeedsFrame()
+	}
+}
+
+func (wh *realWindowHost) handleFocusChanged(focused bool) {
+	if !wh.canDispatchEvent() {
+		return
+	}
+	wh.runTx(func() {
+		wh.win.setActive(focused)
+	})
+}
+
+func (wh *realWindowHost) canStartFrameNow() bool {
+	if wh == nil || wh.win == nil || wh.surfaceOpDepth > 0 || wh.appHost.isHostBusyForSideEffects() {
+		return false
+	}
+	_, blocked := frameStartBlockedPhase(wh.win.app, wh.win.pipeline)
+	return !blocked
+}
+
+func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
+	if !wh.isOpen() || wh.appHost.isStopping() {
+		return
+	}
+	h := wh.appHost
+	wh.frameRequested = false
+	if info.ContentLost {
+		wh.presentDirty |= presentDirtyFrame
+	}
+	if !wh.canStartFrameNow() {
+		wh.onNeedsFrame()
+		return
+	}
+
+	wh.beginTx()
+	wh.framePhase = realFramePreDrain
+	completed := false
+	defer func() {
+		wh.finishFrameTx(completed)
+	}()
+	wh.runFrameBody(h)
+	completed = true
+}
+
+func (wh *realWindowHost) runFrameBody(h *realAppHost) {
+	w := wh.win
+	p := w.pipeline
+
+	if !w.drainAppWork() || wh.shouldAbortFrame() {
+		return
+	}
+	wh.needsDeferredWake = false
+
+	wh.framePhase = realFrameActive
+	h.enterAgentBusy()
+
+	p.runFrame()
+	if p.counters.Paints != wh.seenPaints {
+		wh.seenPaints = p.counters.Paints
+		wh.presentDirty |= presentDirtyFrame
+	}
+
+	// D4671 safepoint check BEFORE Surface.Configure / Surface.Render:
+	// if Terminate() deferred while frame pipeline ran, skip GPU submission
+	// and suppress any follow-up RequestFrame.
+	if wh.shouldAbortFrame() {
+		wh.needsDeferredWake = false
+		return
+	}
+
+	if wh.presentDirty == 0 {
+		return
+	}
+	if !wh.platVisible || wh.isOccluded() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surface == nil {
+		return
+	}
+	sc := p.render.presentedScene()
+	if sc == nil {
+		return
+	}
+	h.exec.configureAndPresent(wh, sc, h.raster)
+}
+
+func (wh *realWindowHost) shouldAbortFrame() bool {
+	return !wh.isOpen() || wh.appHost.isStopping()
+}
+
+func (wh *realWindowHost) finishFrameTx(completed bool) {
+	prevPhase := wh.framePhase
+	wh.framePhase = realFrameIdle
+	wh.txDepth--
+	if wh.appHost != nil {
+		wh.appHost.hostCallbackDepth--
+	}
+	safepointOK := false
+	defer func() {
+		if prevPhase == realFrameActive {
+			wh.appHost.leaveAgentBusy(safepointOK)
+		} else if safepointOK {
+			wh.appHost.notifyWaitersAtHostSafepoint()
+		}
+	}()
+	if !completed || wh.shouldAbortFrame() {
+		wh.needsDeferredWake = false
+		wh.flushZeroWindowSettleAtSafepoint(completed)
+		safepointOK = completed
+		return
+	}
+	w := wh.win
+	p := w.pipeline
+	needMore := wh.needsDeferredWake ||
+		p.needsAnimationFrame() ||
+		w.hasDueTimersNow() ||
+		p.hasUnsettledFrameWork() ||
+		p.lifecycle.hasPostEvents() ||
+		w.input.hasPendingWork()
+	wh.needsDeferredWake = false
+	if needMore {
+		wh.requestNativeFrame()
+	}
+	wh.flushZeroWindowSettleAtSafepoint(completed)
+	safepointOK = completed
+}
+
+func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {
+	if err == nil {
+		return
+	}
+	// Strict errors.Is order: ErrOccluded / ErrRevoked BEFORE ErrSkipped.
+	if errors.Is(err, gpu.ErrOccluded) {
+		wh.skipStreak = 0
+		return
+	}
+	if errors.Is(err, gpu.ErrRevoked) {
+		wh.skipStreak = 0
+		if wh.platVisible && !wh.isOccluded() {
+			wh.needsDeferredWake = true
+		}
+		return
+	}
+	if errors.Is(err, gpu.ErrSkipped) {
+		wh.skipStreak++
+		if wh.skipStreak <= maxConsecutiveSkipWake && wh.platVisible && !wh.isOccluded() {
+			wh.needsDeferredWake = true
+		}
+		return
+	}
+	if errors.Is(err, gpu.ErrSceneContent) {
+		wh.win.reportWindowError(err)
+		return
+	}
+
+	stage, _ := webgpu.StageOf(err)
+	wh.win.reportWindowError(err)
+	if fromConfigure && stage == webgpu.StageSurface {
+		// Preserve presentDirtySurfaceConfig so a subsequent resize can reconfigure.
+		return
+	}
+	if stage == webgpu.StageDeviceLost || stage == webgpu.StageDevice || stage == webgpu.StageAdapter || stage == webgpu.StageLibrary || stage == webgpu.StageSurface {
+		wh.appHost.handleFatalGPUError(err)
+	}
+}
+
+func (wh *realWindowHost) noteInputTime(t time.Time) {
+	if wh == nil {
+		return
+	}
+	wh.lastInputTime = t
+}
+
+// realWindowHandler adapts platform.Handler to realWindowHost.
+type realWindowHandler struct {
+	win  *Window
+	host *realWindowHost
+}
+
+var (
+	_ platform.Handler             = (*realWindowHandler)(nil)
+	_ platform.PresentationHandler = (*realWindowHandler)(nil)
+)
+
+func (h *realWindowHandler) NoteInputTime(t time.Time) {
+	if h != nil && h.host != nil {
+		h.host.noteInputTime(t)
+	}
+}
+
+func (h *realWindowHandler) Frame(info platform.FrameInfo) {
+	h.host.handleFrame(info)
+}
+
+func (h *realWindowHandler) Resized(width, height, scale float32) {
+	h.host.handleResized(width, height, scale)
+}
+
+func (h *realWindowHandler) StateChanged() {}
+
+func (h *realWindowHandler) Moved() {}
+
+func (h *realWindowHandler) TitleBarChanged() {}
+
+func (h *realWindowHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
+	return platform.WindowRegionClient
+}
+
+func (h *realWindowHandler) Pointer(e platform.PointerEvent) {
+	h.host.handlePointer(e)
+}
+
+func (h *realWindowHandler) Scroll(e platform.ScrollEvent) {
+	h.host.handleScroll(e)
+}
+
+func (h *realWindowHandler) Key(e platform.KeyEvent) bool {
+	return h.host.handleKey(e)
+}
+
+func (h *realWindowHandler) Text(text string) {
+	h.host.handleText(text)
+}
+
+func (h *realWindowHandler) Preedit(platform.PreeditEvent) {}
+
+func (h *realWindowHandler) IMECommit(platform.IMECommitEvent) {}
+
+func (h *realWindowHandler) ReplaceText(int, int, string) {}
+
+func (h *realWindowHandler) SelectText(int, int) {}
+
+func (h *realWindowHandler) TextState() (platform.TextState, bool) {
+	return platform.TextState{}, false
+}
+
+func (h *realWindowHandler) TextRect(int, int) (float32, float32, float32, float32, bool) {
+	return 0, 0, 0, 0, false
+}
+
+func (h *realWindowHandler) TextIndexAt(float32, float32) int {
+	return -1
+}
+
+func (h *realWindowHandler) FocusChanged(focused bool) {
+	h.host.handleFocusChanged(focused)
+}
+
+func (h *realWindowHandler) VisibilityChanged(visible bool) {
+	h.host.handleVisibilityChanged(visible)
+}
+
+func (h *realWindowHandler) CloseRequested() bool {
+	return h.host.handleCloseRequested()
+}
+
+func (h *realWindowHandler) Closed() {
+	h.host.handleClosed()
+}
+
+func (h *realWindowHandler) AXAction(string, string) {}
+
+func (h *realWindowHandler) HostEvent(string, any) {}
+
+func (h *realWindowHandler) Presented(platform.PresentationFeedback) {}

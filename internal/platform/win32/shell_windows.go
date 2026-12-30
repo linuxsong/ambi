@@ -378,14 +378,14 @@ func recycleProgressSinkQI(this, riid, out uintptr) uintptr {
 }
 
 func recycleProgressSinkAddRef(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		s := (*recycleProgressSink)(addrPointer(this))
 		return uintptr(atomic.AddUint32(&s.refs, 1))
 	})
 }
 
 func recycleProgressSinkRelease(this uintptr) uintptr {
-	return guardedUintptr(0, func() uintptr {
+	return guardedUintptr(func() uintptr {
 		s := (*recycleProgressSink)(addrPointer(this))
 		n := atomic.AddUint32(&s.refs, ^uint32(0))
 		if n == 0 {

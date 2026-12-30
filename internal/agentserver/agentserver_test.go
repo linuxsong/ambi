@@ -375,7 +375,7 @@ func TestFullSevenMethodsAndPermissions(t *testing.T) {
 	w1.mu.Lock()
 	w1.flushFn = nil
 	w1.info.HasPresented = true
-	w1.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+	w1.observeFn = func(bool, uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 		return corebridge.AgentObserveSnapshot{}, nil
 	}
 	w1.mu.Unlock()
@@ -867,6 +867,7 @@ func TestReplayIntentCoalescingAndP0_07(t *testing.T) {
 		if _, err := c.Invoke(agent.InvokeParams{Action: "app.quit"}); agent.ErrorCode(err) != agent.ErrDenied {
 			t.Fatalf("insufficient cap: %v", err)
 		}
+		c = newPipeClient(t, srv)
 		if _, err := c.Hello(agent.HelloParams{Capabilities: []string{agent.CapMutate}}); err != nil {
 			t.Fatal(err)
 		}
@@ -1075,7 +1076,7 @@ func TestWaiterLifecycleDisconnectAndAppClosing(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		w.mu.Lock()
-		w.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+		w.observeFn = func(bool, uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 			// Re-enter OnAppClosing on the UI thread while handle() is active.
 			srv.OnAppClosing()
 			srv.mu.Lock()
@@ -1385,7 +1386,7 @@ func TestLimitsAndSlowPaths(t *testing.T) {
 		// Observe error and screenshot error/nil image paths.
 		app.windows = []*mockWindow{w}
 		w.mu.Lock()
-		w.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+		w.observeFn = func(bool, uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 			return corebridge.AgentObserveSnapshot{}, &corebridge.AgentError{Code: corebridge.AgentErrFailed, Message: "obs boom"}
 		}
 		w.screenFn = func(bool, func(*image.RGBA, *corebridge.AgentError)) {
@@ -1681,12 +1682,12 @@ func TestR3CloseAndLifecycleHardening(t *testing.T) {
 		handleDone := make(chan struct{})
 		var sweptWhileInHandle atomic.Bool
 		w.mu.Lock()
-		w.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+		w.observeFn = func(bool, uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 			defer close(handleDone)
 			close(entered)
 			<-closed
-			// inHandle > 0 and sess.closed == true: sweepIdleWaiters must drop it immediately.
-			srv.sweepIdleWaiters()
+			// inHandle > 0 and sess.closed == true: sweepWaitersForDrain must drop it immediately.
+			srv.sweepWaitersForDrain(false)
 			sweptWhileInHandle.Store(len(srv.waiters) == 0)
 			return corebridge.AgentObserveSnapshot{
 				Window: "main",
@@ -1728,10 +1729,10 @@ func TestR3CloseAndLifecycleHardening(t *testing.T) {
 		<-handleDone
 		<-obsErr
 		if !sweptWhileInHandle.Load() {
-			t.Fatal("expected sweepIdleWaiters to clear closed session waiter while inHandle > 0")
+			t.Fatal("expected sweepWaitersForDrain to clear closed session waiter while inHandle > 0")
 		}
 
-		// Also verify handle() defer invokes closeUI() when sess.closed is true and drainTimeout == 0.
+		// Also verify handle() defer invokes closeUI() when sess.closed is true and drainPending == false.
 		app2 := newMockApp(false)
 		defer app2.stop()
 		w2 := newMockWindow(2, "w2")
@@ -1744,7 +1745,7 @@ func TestR3CloseAndLifecycleHardening(t *testing.T) {
 		release2 := make(chan struct{})
 		handleDone2 := make(chan struct{})
 		w2.mu.Lock()
-		w2.observeFn = func(bool) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
+		w2.observeFn = func(bool, uint8) (corebridge.AgentObserveSnapshot, *corebridge.AgentError) {
 			defer close(handleDone2)
 			close(entered2)
 			<-release2

@@ -1179,6 +1179,7 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	var bits uint8
 	if ic.onClick != nil || !isEmptyActionCall(ic.actionCall) {
 		bits |= 1 << 0
+		bits |= (interactActivateCap(ic) & 0x3) << 2
 	}
 	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
 		bits |= 1 << 1
@@ -1234,7 +1235,7 @@ func syncNodeInteract(
 		len(wrapActionHandlers) == 0 {
 		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return changed, prevSemBits != 0
+		return changed, prevSemBits != 0 || changed
 	}
 	ic := c.interact
 	if ic == nil {
@@ -1263,6 +1264,10 @@ func syncNodeInteract(
 		ic.onContextMenu = elemInteract.onContextMenu
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
+		ic.onFocus = elemInteract.onFocus
+		ic.onBlur = elemInteract.onBlur
+		ic.onTextInput = elemInteract.onTextInput
+		ic.onPaste = elemInteract.onPaste
 		ic.actionCall = elemInteract.actionCall
 		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
@@ -1278,6 +1283,10 @@ func syncNodeInteract(
 		ic.onContextMenu = nil
 		ic.onKeyDown = nil
 		ic.onWheel = nil
+		ic.onFocus = nil
+		ic.onBlur = nil
+		ic.onTextInput = nil
+		ic.onPaste = nil
 		ic.actionCall = nil
 		ic.declaredAction = nil
 		ic.actionHandlers = nil
@@ -1308,7 +1317,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
-	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
+	return actionsChanged, prevSemBits != interactSemanticCapBits(ic) || actionsChanged
 }
 
 func (t *treeStore) applyNodeCommon(
@@ -1716,11 +1725,15 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		if paintRemoved || oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS) {
 			t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 		}
+		prevRingMode := oldRS.focusRingMode()
 		n.declaredStyle = nextDecl
 		if n.cold != nil {
 			n.cold.styleChain = styleChain{}
 			n.cold.paintBindings = nil
 			clearNodePaintSub(t, n)
+		}
+		if prevRingMode != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
 		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
@@ -1755,6 +1768,9 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		markNodePaintSubDirty(n)
 	}
 	if declChanged || chainChanged || paintRemoved {
+		if oldRS.focusRingMode() != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
 	}
@@ -2026,6 +2042,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		stateSwapped := ec.state != elem.spec.State
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
 		ec.spec = elem.spec
 		if stateSwapped {
 			ec.state = elem.spec.State
@@ -2066,6 +2083,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if readOnlyChanged {
+			t.markDirty(node, dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)

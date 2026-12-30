@@ -250,6 +250,10 @@ type divInteract struct {
 	onContextMenu  ContextMenuHandler
 	onKeyDown      KeyHandler
 	onWheel        WheelHandler
+	onFocus        func(cx *Cx)
+	onBlur         func(cx *Cx)
+	onTextInput    func(cx *Cx, text string)
+	onPaste        func(cx *Cx, ev PasteEvent) bool
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
 	declaredAction *actionMeta
@@ -267,6 +271,10 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onContextMenu != nil ||
 			di.onKeyDown != nil ||
 			di.onWheel != nil ||
+			di.onFocus != nil ||
+			di.onBlur != nil ||
+			di.onTextInput != nil ||
+			di.onPaste != nil ||
 			len(di.actionHandlers) > 0 ||
 			!isEmptyActionCall(di.actionCall) ||
 			di.declaredAction != nil ||
@@ -295,6 +303,10 @@ type interactCold struct {
 	onContextMenu      ContextMenuHandler
 	onKeyDown          KeyHandler
 	onWheel            WheelHandler
+	onFocus            func(cx *Cx)
+	onBlur             func(cx *Cx)
+	onTextInput        func(cx *Cx, text string)
+	onPaste            func(cx *Cx, ev PasteEvent) bool
 	actionHandlers     []ActionHandler
 	actionCall         ActionCall
 	declaredAction     *actionMeta

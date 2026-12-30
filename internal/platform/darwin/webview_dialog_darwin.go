@@ -52,20 +52,20 @@ func webUIDelegateProtocol() *objc.Protocol {
 // addWebUIMethods adds the WKUIDelegate methods. Like the decision handlers,
 // their completion handlers are blocks (@?), so they get explicit encodings.
 func addWebUIMethods(c objc.Class) {
-	c.AddMethod(sel(webAlertSel), objc.NewIMP(wrapWebDialogMethod(webRequestAlert, func(self objc.ID, _ objc.SEL, _, message, frame objc.ID, handler objc.Block, reqID *uint64) {
-		webDialog(self, webRequestAlert, message, 0, frame, handler, reqID)
-	})), webPanelEnc)
-	c.AddMethod(sel(webConfirmSel), objc.NewIMP(wrapWebDialogMethod(webRequestConfirm, func(self objc.ID, _ objc.SEL, _, message, frame objc.ID, handler objc.Block, reqID *uint64) {
-		webDialog(self, webRequestConfirm, message, 0, frame, handler, reqID)
-	})), webPanelEnc)
-	c.AddMethod(sel(webPromptSel), objc.NewIMP(wrapWebPromptMethod(func(self objc.ID, _ objc.SEL, _, message, defaultText, frame objc.ID, handler objc.Block, reqID *uint64) {
-		webDialog(self, webRequestPrompt, message, defaultText, frame, handler, reqID)
-	})), webPromptEnc)
-	c.AddMethod(sel(webFilesSel), objc.NewIMP(wrapWebDialogMethod(webRequestFiles, webOpenPanel)), webPanelEnc)
+	addMethodGuarded(c, sel(webAlertSel), func(self objc.ID, _ objc.SEL, _, message, frame objc.ID, handler objc.Block) {
+		webDialog(self, webRequestAlert, message, 0, frame, handler)
+	}, webPanelEnc)
+	addMethodGuarded(c, sel(webConfirmSel), func(self objc.ID, _ objc.SEL, _, message, frame objc.ID, handler objc.Block) {
+		webDialog(self, webRequestConfirm, message, 0, frame, handler)
+	}, webPanelEnc)
+	addMethodGuarded(c, sel(webPromptSel), func(self objc.ID, _ objc.SEL, _, message, defaultText, frame objc.ID, handler objc.Block) {
+		webDialog(self, webRequestPrompt, message, defaultText, frame, handler)
+	}, webPromptEnc)
+	addMethodGuarded(c, sel(webFilesSel), webOpenPanel, webPanelEnc)
 	addMethodGuarded(c, sel(webCreateSel), webCreateWebView, webCreateEnc)
 }
 
-func webDialog(self objc.ID, kind webRequestKind, message, defaultText, frame objc.ID, handler objc.Block, reqID *uint64) {
+func webDialog(self objc.ID, kind webRequestKind, message, defaultText, frame objc.ID, handler objc.Block) {
 	assertMain("WKWebView JavaScript dialog")
 	if a := webHostApp(self); a != nil {
 		a.enterCallback()
@@ -73,7 +73,6 @@ func webDialog(self objc.ID, kind webRequestKind, message, defaultText, frame ob
 	}
 	h := webDelegates[self]
 	if h == nil || h.view == 0 || h.terminated {
-		*reqID = 0
 		webCallHandler(kind, handler, false, "", nil)
 		return
 	}
@@ -82,7 +81,6 @@ func webDialog(self objc.ID, kind webRequestKind, message, defaultText, frame ob
 		webRequestPrompt: platform.WebViewDialogPrompt,
 	}[kind]
 	id := h.addRequest(kind, handler)
-	*reqID = id
 	h.postEvent(platform.WebViewEvent{
 		Kind: platform.WebViewEventDialog, ReqID: id, Dialog: dialog,
 		Data: goString(message), Default: goString(defaultText),
@@ -90,7 +88,7 @@ func webDialog(self objc.ID, kind webRequestKind, message, defaultText, frame ob
 	})
 }
 
-func webOpenPanel(self objc.ID, _ objc.SEL, _, params, _ objc.ID, handler objc.Block, reqID *uint64) {
+func webOpenPanel(self objc.ID, _ objc.SEL, _, params, _ objc.ID, handler objc.Block) {
 	assertMain("WKWebView open panel")
 	if a := webHostApp(self); a != nil {
 		a.enterCallback()
@@ -98,12 +96,10 @@ func webOpenPanel(self objc.ID, _ objc.SEL, _, params, _ objc.ID, handler objc.B
 	}
 	h := webDelegates[self]
 	if h == nil || h.view == 0 || h.terminated {
-		*reqID = 0
 		webCallHandler(webRequestFiles, handler, false, "", nil)
 		return
 	}
 	id := h.addRequest(webRequestFiles, handler)
-	*reqID = id
 	h.postEvent(platform.WebViewEvent{
 		Kind: platform.WebViewEventFileChooser, ReqID: id,
 		Multiple:    sendBool(params, "allowsMultipleSelection"),

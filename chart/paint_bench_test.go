@@ -118,7 +118,7 @@ func TestXYPlotInvalidatesOnPixelScaleAndTextContext(t *testing.T) {
 		if paintCount == 0 || measuredLeft <= 0 {
 			t.Fatalf("expected valid initial paint and left margin, count=%d left=%v", paintCount, measuredLeft)
 		}
-		lightSwatch, err := dev.InspectPath(h, "ctx/~div[3]")
+		lightSwatch, err := dev.InspectPath(h, "ctx/ctx-chart/legend/~div[1]")
 		if err != nil {
 			t.Fatalf("InspectPath light swatch failed: %v", err)
 		}
@@ -133,7 +133,7 @@ func TestXYPlotInvalidatesOnPixelScaleAndTextContext(t *testing.T) {
 		if paintCount <= beforeTheme {
 			t.Fatalf("expected repaint on theme change: before=%d after=%d", beforeTheme, paintCount)
 		}
-		darkSwatch, err := dev.InspectPath(h, "ctx/~div[3]")
+		darkSwatch, err := dev.InspectPath(h, "ctx/ctx-chart/legend/~div[1]")
 		if err != nil {
 			t.Fatalf("InspectPath dark swatch failed: %v", err)
 		}

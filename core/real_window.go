@@ -197,7 +197,11 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	handedOff := false
 	defer func() {
 		if !handedOff {
-			wh.abortOpening(pw, wh.surface != nil)
+			primary := recover()
+			secondary := wh.abortOpening(pw, wh.surface != nil)
+			if merged := mergePanic(primary, secondary); merged != nil {
+				panic(merged)
+			}
 		}
 	}()
 	if wh.openingAborted() {
@@ -277,7 +281,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	return w, nil
 }
 
-func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
+func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any {
 	wh.state = realWinClosing
 	wh.rollbackInProgress = true
 	defer func() {
@@ -291,9 +295,7 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
 	if pw != nil {
 		firstPanic = mergePanic(firstPanic, callRecover(pw.Close))
 	}
-	if firstPanic != nil {
-		panic(firstPanic)
-	}
+	return firstPanic
 }
 
 func (wh *realWindowHost) rollbackFailedOpen() {

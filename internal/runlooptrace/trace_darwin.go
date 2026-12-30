@@ -59,6 +59,7 @@ var (
 	traceWriteStderr    = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
 	traceExit           = os.Exit
 	traceHangOnLoser    = true
+	traceFormatTimeout  = 250 * time.Millisecond
 )
 
 // SetPanicGuard installs a callback invoked when a panic is recovered inside
@@ -83,9 +84,27 @@ func guardCatch(val any) {
 		}
 		return
 	}
+	// Write the fixed header and raw stack BEFORE formatting val so that a
+	// panicking, re-entrant, or blocking Error()/String() method cannot prevent
+	// the stack trace from reaching stderr or deadlock termination.
 	traceWriteStderr("ambi: fatal panic in runlooptrace callback\n" + string(debug.Stack()))
-	traceWriteStderr(formatTraceFatalValue(val))
+	traceWriteStderr(formatTraceFatalValueBounded(val))
 	traceExit(2)
+}
+
+func formatTraceFatalValueBounded(val any) string {
+	ch := make(chan string, 1)
+	go func() {
+		ch <- formatTraceFatalValue(val)
+	}()
+	timer := time.NewTimer(traceFormatTimeout)
+	defer timer.Stop()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-timer.C:
+		return "panic value: <formatting timed out>\n"
+	}
 }
 
 func formatTraceFatalValue(val any) (out string) {

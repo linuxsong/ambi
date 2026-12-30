@@ -2242,6 +2242,7 @@ type syncSetSizeRealWindow struct {
 	onSetSize func(w, h float32)
 	onSize    func() (float32, float32, float32)
 	onTarget  func() platform.SurfaceTarget
+	onClose   func()
 }
 
 var _ platform.GeometryWindow = (*syncSetSizeRealWindow)(nil)
@@ -2274,6 +2275,12 @@ func (w *syncSetSizeRealWindow) Target() platform.SurfaceTarget {
 		return w.onTarget()
 	}
 	return w.fakeRealWindow.Target()
+}
+func (w *syncSetSizeRealWindow) Close() {
+	if w.onClose != nil {
+		w.onClose()
+	}
+	w.fakeRealWindow.Close()
 }
 
 // TestR1RealWindowReentrantFrameDefersWithoutPanic verifies P0-1:
@@ -2474,7 +2481,7 @@ func TestR1HandleClosedOnActiveChangePanicReleasesSurfaceAndCore(t *testing.T) {
 }
 
 // TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback verifies P1-4,
-// plus P2-1 (onPlatformShutdownHook FFI fatal skips awaitPumpQuiescent) and P2-2
+// G-A-R2 abortOpening primary/secondary panic merging, and P2-2
 // (Window.Activate/Hide ignore stopping realAppHost).
 func TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback(t *testing.T) {
 	t.Run("OpenGPUTriggersDeferredTerminateSkipsNewWindow", func(t *testing.T) {
@@ -2604,6 +2611,61 @@ func TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback(t *testing.T) 
 			if sw.closeCnt != 1 || gpuBE.closeCnt != 1 || plat.quitCalls.Load() != 0 {
 				t.Fatalf("pw.Target panic leaked resources: pwClose=%d gpuClose=%d quit=%d, want 1/1/0",
 					sw.closeCnt, gpuBE.closeCnt, plat.quitCalls.Load())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("WindowTargetPrimaryAndCloseSecondaryPanicPreservesPrimary", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gpuOpenCalls int
+		var failFirst = true
+		var closeCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			if !failFirst {
+				return fw, nil
+			}
+			failFirst = false
+			return &syncSetSizeRealWindow{
+				fakeRealWindow: fw,
+				onTarget: func() platform.SurfaceTarget {
+					panic("pw-target-primary")
+				},
+				onClose: func() {
+					closeCalls++
+					panic("pw-close-secondary")
+				},
+			}, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) {
+			gpuOpenCalls++
+			return gpuBE, nil
+		}, func(a *App) error {
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+			}()
+			if gotPanic != "pw-target-primary" {
+				t.Fatalf("recovered = %#v, want pw-target-primary", gotPanic)
+			}
+			if closeCalls != 1 || len(a.Windows()) != 0 || a.drainableWinCount != 0 || gpuBE.closeCnt != 1 || plat.quitCalls.Load() != 0 {
+				t.Fatalf("primary+secondary abortOpening state mismatch: pwClose=%d wins=%d drainable=%d gpuClose=%d quit=%d, want 1/0/0/1/0",
+					closeCalls, len(a.Windows()), a.drainableWinCount, gpuBE.closeCnt, plat.quitCalls.Load())
+			}
+
+			w2, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+			if werr != nil || w2 == nil {
+				t.Fatalf("subsequent OpenWindow after primary+secondary abortOpening = (%v, %v), want non-nil window", w2, werr)
+			}
+			if len(a.Windows()) != 1 || gpuOpenCalls != 2 {
+				t.Fatalf("subsequent OpenWindow state: wins=%d gpuOpenCalls=%d, want 1/2", len(a.Windows()), gpuOpenCalls)
 			}
 			return nil
 		})

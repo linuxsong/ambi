@@ -3,12 +3,16 @@
 package runlooptrace
 
 import (
+	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -288,4 +292,120 @@ func TestUnscopedGuardCatchPrintsAndExits(t *testing.T) {
 	if !strings.Contains(out, "standalone-boom") || !strings.Contains(out, "TestUnscopedGuardCatchPrintsAndExits") {
 		t.Fatalf("stderr missing panic value or stack:\n%s", out)
 	}
+}
+
+type blockingTraceErrorVal struct {
+	unblock <-chan struct{}
+	done    chan<- struct{}
+}
+
+func (b blockingTraceErrorVal) Error() string {
+	defer close(b.done)
+	<-b.unblock
+	return "unblocked"
+}
+
+type reentrantTraceErrorVal struct{}
+
+func (reentrantTraceErrorVal) Error() string {
+	guardCatch("reentrant-inside-trace-error")
+	return "unreachable"
+}
+
+func TestUnscopedGuardCatchBoundedFormat(t *testing.T) {
+	const envKey = "AMBI_TEST_RUNLOOPTRACE_REENTRANT_EXIT"
+	if os.Getenv(envKey) == "1" {
+		SetPanicGuard(nil)
+		guardCatch(reentrantTraceErrorVal{})
+		os.Exit(0)
+	}
+
+	t.Run("NormalAndTimeoutFallback", func(t *testing.T) {
+		origWrite, origExit, origHang, origTimeout := traceWriteStderr, traceExit, traceHangOnLoser, traceFormatTimeout
+		unblock := make(chan struct{})
+		done := make(chan struct{})
+		var closeOnce sync.Once
+		unblockWait := func() {
+			closeOnce.Do(func() { close(unblock) })
+		}
+		t.Cleanup(func() {
+			unblockWait()
+			traceWriteStderr, traceExit, traceHangOnLoser, traceFormatTimeout = origWrite, origExit, origHang, origTimeout
+			traceFatalClaimed.Store(false)
+			SetPanicGuard(nil)
+		})
+
+		traceHangOnLoser = false
+		traceFormatTimeout = 20 * time.Millisecond
+		SetPanicGuard(nil)
+
+		var mu sync.Mutex
+		var buf strings.Builder
+		var exitCode atomic.Int32
+		traceWriteStderr = func(msg string) {
+			mu.Lock()
+			buf.WriteString(msg)
+			mu.Unlock()
+		}
+		traceExit = func(code int) {
+			exitCode.Store(int32(code))
+		}
+
+		// Normal branch of formatTraceFatalValueBounded.
+		traceFatalClaimed.Store(false)
+		guardCatch("bounded-normal-boom")
+		if got := exitCode.Load(); got != 2 {
+			t.Fatalf("normal exit code = %d, want 2", got)
+		}
+		if out := buf.String(); !strings.Contains(out, "ambi: fatal panic in runlooptrace callback") ||
+			!strings.Contains(out, "panic value: bounded-normal-boom") {
+			t.Fatalf("normal stderr missing header or value:\n%s", out)
+		}
+
+		// Timeout fallback branch of formatTraceFatalValueBounded.
+		traceFatalClaimed.Store(false)
+		buf.Reset()
+		exitCode.Store(0)
+		guardCatch(blockingTraceErrorVal{unblock: unblock, done: done})
+		if got := exitCode.Load(); got != 2 {
+			t.Fatalf("timeout exit code = %d, want 2", got)
+		}
+		out := buf.String()
+		for _, want := range []string{
+			"ambi: fatal panic in runlooptrace callback",
+			"TestUnscopedGuardCatchBoundedFormat",
+			"panic value: <formatting timed out>",
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("timeout stderr missing %q:\n%s", want, out)
+			}
+		}
+		unblockWait()
+		<-done
+	})
+
+	t.Run("ReentrantErrorSubprocessExit2", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUnscopedGuardCatchBoundedFormat$")
+		cmd.Env = append(os.Environ(), envKey+"=1")
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("reentrant subprocess timed out: %v\noutput:\n%s", ctx.Err(), out)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+			t.Fatalf("reentrant subprocess err=%v (want exit code 2)\noutput:\n%s", err, out)
+		}
+		s := string(out)
+		for _, want := range []string{
+			"ambi: fatal panic in runlooptrace callback",
+			"TestUnscopedGuardCatchBoundedFormat",
+			"panic value: <formatting timed out>",
+		} {
+			if !strings.Contains(s, want) {
+				t.Fatalf("reentrant subprocess stderr missing %q:\n%s", want, s)
+			}
+		}
+	})
 }

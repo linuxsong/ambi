@@ -58,11 +58,21 @@ func TestFFIFailFastX11CallbacksDirectExit(t *testing.T) {
 			imPlats[1] = &plat{order: []*window{nil}}
 			imPlatsMu.Unlock()
 			_ = onPreeditStartCallback(0x1)
+		case "preedit-done":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onPreeditDoneCallback(0x1)
 		case "preedit-draw":
 			imPlatsMu.Lock()
 			imPlats[1] = &plat{order: []*window{nil}}
 			imPlatsMu.Unlock()
 			onPreeditDrawCallback(0x1, &ximPreeditDraw{})
+		case "preedit-caret":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onPreeditCaretCallback(0x1, &ximPreeditCaret{})
 		}
 		os.Exit(0)
 	}
@@ -75,7 +85,9 @@ func TestFFIFailFastX11CallbacksDirectExit(t *testing.T) {
 		{"im-destroyed", "onIMDestroyedCallback"},
 		{"im-instantiate", "onIMInstantiateCallback"},
 		{"preedit-start", "onPreeditStartCallback"},
+		{"preedit-done", "onPreeditDoneCallback"},
 		{"preedit-draw", "onPreeditDrawCallback"},
+		{"preedit-caret", "onPreeditCaretCallback"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

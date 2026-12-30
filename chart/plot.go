@@ -11,8 +11,8 @@ import (
 )
 
 // Scales converts between data values and canvas coordinates (logical pixels,
-// origin at the chart canvas' top-left corner) for Draw layers. All methods are
-// safe on the zero-value Scales{}.
+// origin at the chart canvas' top-left corner) for Draw layers and Hit
+// functions. All methods are safe on the zero-value Scales{}.
 type Scales struct{ p *plot }
 
 // Left returns the x coordinate of the plot area's left edge.
@@ -120,6 +120,7 @@ type plot struct {
 	xLabels                  []string  // "" for a tick without label
 	labelH                   float32
 	px                       []float32 // x coordinate of every point
+	labelW                   float32   // measured max Y tick label width
 }
 
 const (
@@ -197,7 +198,7 @@ func (m *model) edge() float32 {
 			}
 		case kPoints:
 			e = max(e, l.pointSize+1)
-		case kGrid, kAxis, kAreas, kBars, kDraw:
+		case kGrid, kAxis, kAreas, kBars, kHighlight, kTooltip, kBrush, kDraw:
 		}
 	}
 	return e
@@ -290,6 +291,7 @@ func (m *model) layout(s surface, w, h float32) *plot {
 	p.top, p.bottom = pad[0], max(pad[0], h-pad[2])
 
 	labelW := m.layoutYAxis(p, s, left)
+	p.labelW = labelW
 	if left != nil && m.padding == nil {
 		pad[3] = max(edge, float32(math.Ceil(float64(labelW)))+labelGap)
 	}
@@ -845,4 +847,172 @@ func shapeCurve(c Curve) shape.Curve {
 	default:
 		return shape.Linear
 	}
+}
+
+// clampX keeps a brush edge inside the plot area.
+func (p *plot) clampX(x float32) float32 { return max(p.left, min(p.right, x)) }
+
+// rangeOf converts a brushed pixel range to X units.
+func (p *plot) rangeOf(x0, x1 float32) Range {
+	a, b := p.invertX(x0), p.invertX(x1)
+	return Range{From: min(a, b), To: max(a, b)}
+}
+
+// index returns the point at canvas position (x, y), if any.
+func (p *plot) index(m *model, x, y float32) (int, bool) {
+	if p == nil || m.n == 0 || len(p.px) != m.n || x < p.left-0.5 || x > p.right+0.5 || y < p.top-0.5 || y > p.bottom+0.5 {
+		return -1, false
+	}
+	if m.hit != nil {
+		i, ok := m.hit(Scales{p}, x, y)
+		return i, ok && i >= 0 && i < m.n
+	}
+	if m.kind == xCategory {
+		i, ok := p.band.Index(float64(x))
+		if !ok || !m.barsZero {
+			return i, ok
+		}
+		x0, x1, ok := p.barX(i, nil)
+		return i, ok && x0 <= x && x < x1
+	}
+	if m.buckets {
+		for i := range m.xs {
+			if p.px[i] <= x && p.bucketAt(m, i, x) != nil {
+				return i, true
+			}
+		}
+		return -1, false
+	}
+	v := p.xl.Invert(float64(x))
+	var i int
+	switch {
+	case m.sorted:
+		i = scale.Nearest(m.xs[m.vis0:m.vis1], v)
+		if i >= 0 {
+			i += m.vis0
+		}
+	case m.scanXs != nil:
+		i = scale.NearestScan(m.scanXs, v)
+	default:
+		i = scale.NearestScan(m.xs, v)
+	}
+	return i, i >= 0
+}
+
+// bucketLayerAt picks the layer index with the narrowest visible bucket
+// containing x at index i so overlapping layers give the same result in either
+// drawing order. It returns -1 when none match.
+func (p *plot) bucketLayerAt(m *model, i int, x float32) int {
+	if p == nil || i < 0 || i >= m.n || i >= len(p.px) {
+		return -1
+	}
+	bestIdx := -1
+	var bestEnd time.Time
+	for j := range m.layers {
+		l := &m.layers[j]
+		if len(l.series) == 0 || i >= len(l.ends) {
+			continue
+		}
+		if x0, x1, ok := p.barX(i, l.ends); ok && x0 <= x && x < x1 &&
+			(bestIdx < 0 || l.ends[i].Before(bestEnd)) {
+			bestIdx = j
+			bestEnd = l.ends[i]
+		}
+	}
+	return bestIdx
+}
+
+// bucketAt picks the narrowest visible bucket containing x at index i so
+// overlapping layers give the same result in either drawing order.
+func (p *plot) bucketAt(m *model, i int, x float32) []time.Time {
+	j := p.bucketLayerAt(m, i, x)
+	if j < 0 {
+		return nil
+	}
+	return m.layers[j].ends
+}
+
+// padMetricsState stores the last measured axis text metrics used during Build
+// to anchor keyboard-highlighted tooltips without reading mutable paint state.
+type padMetricsState struct {
+	labelH float32
+	labelW float32
+	valid  bool
+}
+
+// layoutAnchor computes chart coordinates and scales for Build-time keyboard
+// tooltip anchoring (and fallback hit-testing when paint has not yet run for
+// the current size) using committed axis text metrics or a conservative estimate.
+func (m *model) layoutAnchor(w, h float32, pm padMetricsState) *plot {
+	p := &plot{
+		w:          w,
+		h:          h,
+		kind:       m.kind,
+		strictAscX: isStrictlyAscendingFinite(m.xs),
+	}
+	left, bottom := m.axes()
+	edge := m.edge()
+	p.edge = edge
+	if pm.valid {
+		p.labelH = pm.labelH
+	} else {
+		p.labelH = labelSize * 1.2
+	}
+	pad := m.initialPadding(edge, p.labelH, left, bottom)
+	p.top, p.bottom = pad[0], max(pad[0], h-pad[2])
+	if left != nil && m.padding == nil {
+		lw := pm.labelW
+		if !pm.valid {
+			lw = m.estimateYLabelWidth(p)
+		}
+		p.labelW = lw
+		pad[3] = max(edge, float32(math.Ceil(float64(lw)))+labelGap)
+	}
+	p.left, p.right = pad[3], max(pad[3], w-pad[1])
+	m.layoutYScale(p, left)
+	m.layoutXScale(p)
+	return p
+}
+
+func (m *model) layoutYScale(p *plot, left *AxisLayer) {
+	count := left.tickCount(int((p.bottom - p.top) / yTickPx))
+	var y0, y1 float64
+	if m.yDomain != nil {
+		y0, y1 = m.yDomain[0], m.yDomain[1]
+	} else {
+		y0, y1 = m.yExtent()
+	}
+	p.y = scale.NewLinear(y0, y1, float64(p.bottom), float64(p.top))
+	if m.yDomain == nil && (left != nil || m.has(kGrid)) {
+		p.y = p.y.Nice(count)
+		if m.yMin != nil {
+			p.y.Domain[0] = *m.yMin
+		}
+	}
+}
+
+func (m *model) estimateYLabelWidth(p *plot) float32 {
+	left, _ := m.axes()
+	m.layoutYScale(p, left)
+	count := left.tickCount(int((p.bottom - p.top) / yTickPx))
+	var ticks []float64
+	yfmt := scale.FormatNumber
+	if left != nil && left.values != nil {
+		ticks = left.values
+	} else {
+		ticks = p.y.Ticks(count)
+		yfmt = p.y.TickFormat(count)
+	}
+	if m.yFormat != nil {
+		yfmt = m.yFormat
+	}
+	if left != nil && left.format != nil {
+		yfmt = left.format
+	}
+	var maxW float32
+	for _, v := range ticks {
+		lw := float32(len([]rune(yfmt(v)))) * labelSize * 0.6
+		maxW = max(maxW, lw)
+	}
+	return maxW
 }

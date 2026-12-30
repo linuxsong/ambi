@@ -48,13 +48,15 @@ type gradient struct {
 	c0, c1 core.Color
 }
 
-// surface is the drawing target for XY chart layout and painting.
+// surface is the drawing target for chart layout and painting.
 type surface interface {
 	MeasureText(s string, st core.TextStyle) (w, h float32)
 	DrawText(x, y float32, text string, style core.TextStyle)
+	fillRect(x, y, w, h float32, c core.Color)
 	fillRoundedRect(x, y, w, h, r float32, c core.Color)
 	fillCircle(cx, cy, r float32, c core.Color)
 	strokeLine(x0, y0, x1, y1 float32, stroke core.Stroke, c core.Color)
+	fill(p *vpath, c core.Color)
 	fillSeries(p *vpath, c core.Color)
 	fillSeriesGradient(p *vpath, g gradient)
 	strokeSeries(p *vpath, s core.Stroke, c core.Color)
@@ -63,6 +65,10 @@ type surface interface {
 }
 
 type painterSurface struct{ *core.Painter }
+
+func (s painterSurface) fillRect(x, y, w, h float32, c core.Color) {
+	s.FillRect(x, y, w, h, c)
+}
 
 func (s painterSurface) fillRoundedRect(x, y, w, h, r float32, c core.Color) {
 	s.FillRoundedRect(x, y, w, h, r, c)
@@ -74,6 +80,10 @@ func (s painterSurface) fillCircle(cx, cy, r float32, c core.Color) {
 
 func (s painterSurface) strokeLine(x0, y0, x1, y1 float32, st core.Stroke, c core.Color) {
 	s.StrokeLine(x0, y0, x1, y1, st, c)
+}
+
+func (s painterSurface) fill(p *vpath, c core.Color) {
+	s.FillPath(p.path(), c)
 }
 
 func (s painterSurface) fillSeries(p *vpath, c core.Color) {
@@ -90,8 +100,18 @@ func (s painterSurface) strokeSeries(p *vpath, st core.Stroke, c core.Color) {
 
 func (s painterSurface) painter() *core.Painter { return s.Painter }
 
+// drawState is the interaction state a frame draws: the highlighted point and
+// the brushed range.
+type drawState struct {
+	index    int         // highlighted point, -1 for none
+	ends     []time.Time // bucket ends of the layer under the pointer
+	brush    bool
+	bx0, bx1 float32
+}
+
 // draw paints the chart's layers in declaration order.
-func (m *model) draw(s surface, p *plot) {
+func (m *model) draw(s surface, p *plot, st drawState) {
+	brushed := false
 	// Series are clipped to the plot area plus the room strokes and dots need;
 	// with an X domain (zoomed), exactly at the left and right edges so points
 	// outside the domain do not show.
@@ -128,11 +148,23 @@ func (m *model) draw(s surface, p *plot) {
 			})
 		case kBars:
 			clip(func() { m.drawBars(s, p, l) })
+		case kHighlight:
+			if m.yMin != nil && m.yDomain == nil {
+				clip(func() { m.drawHighlight(s, p, st, l.pointSize) })
+			} else {
+				m.drawHighlight(s, p, st, l.pointSize)
+			}
+		case kBrush:
+			m.drawBrush(s, p, st)
+			brushed = true
 		case kDraw:
 			if l.draw.fn != nil {
 				l.draw.fn(s.painter(), Scales{p})
 			}
 		}
+	}
+	if !brushed {
+		m.drawBrush(s, p, st)
 	}
 }
 
@@ -314,4 +346,50 @@ func (m *model) drawBars(s surface, p *plot, l rlayer) {
 			}
 		}
 	}
+}
+
+func (m *model) drawHighlight(s surface, p *plot, st drawState, size float32) {
+	i := st.index
+	if i < 0 || i >= m.n {
+		return
+	}
+	if m.band || m.buckets {
+		ends := st.ends
+		if ends == nil {
+			ends = m.endTimes
+		}
+		if x0, x1, ok := p.bandX(i, ends); ok {
+			s.fillRect(x0, p.top, x1-x0, p.bottom-p.top, m.th.muted.WithAlpha(0.14))
+		}
+		return
+	}
+	x := p.px[i]
+	if x < p.left-0.5 || x > p.right+0.5 {
+		return
+	}
+	s.strokeLine(snap(x), p.top, snap(x), p.bottom, core.Stroke{}, m.th.muted.WithAlpha(0.6))
+	for _, sr := range m.series {
+		v := sr.values[i]
+		if !finite64(v) || m.belowYMin(v) {
+			continue
+		}
+		y := float32(p.y.Map(v))
+		s.fillCircle(x, y, size+1.5, m.th.bg)
+		s.fillCircle(x, y, size, sr.color)
+	}
+}
+
+func (m *model) drawBrush(s surface, p *plot, st drawState) {
+	if !st.brush {
+		return
+	}
+	x0, x1 := min(st.bx0, st.bx1), max(st.bx0, st.bx1)
+	x0, x1 = max(x0, p.left), min(x1, p.right)
+	if x1 <= x0 {
+		return
+	}
+	a := m.th.accent
+	s.fillRect(x0, p.top, x1-x0, p.bottom-p.top, a.WithAlpha(0.12))
+	s.fillRect(x0, p.top, 1, p.bottom-p.top, a.WithAlpha(0.45))
+	s.fillRect(x1-1, p.top, 1, p.bottom-p.top, a.WithAlpha(0.45))
 }

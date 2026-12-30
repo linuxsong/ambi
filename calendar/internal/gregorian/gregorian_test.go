@@ -310,8 +310,28 @@ func TestADR125EntryDayAndViewMonthHelpers(t *testing.T) {
 	if view != may2026 {
 		t.Fatalf("ClampRangeViewMonth = %d, want %d", view, may2026)
 	}
+	// When minDay sits in 9999-12, multi-month cap keeps 9999-11..9999-12 valid.
+	dec9999 := mustEpoch(t, 9999, time.December, 1)
+	nov9999 := mustEpoch(t, 9999, time.November, 1)
+	if got := gregorian.ClampRangeViewMonth(dec9999, dec9999, 0, 2); got != nov9999 {
+		t.Fatalf("ClampRangeViewMonth 9999-12 (2m) = %d, want 9999-11 (%d)", got, nov9999)
+	}
+	// FitsDay rejects days outside 0001-01-01..9999-12-31.
+	if gregorian.FitsDay(gregorian.FirstEpochDay-1, 0, 0) || gregorian.FitsDay(gregorian.LastEpochDay+1, 0, 0) || gregorian.FitsDay(0, 0, 0) {
+		t.Fatal("FitsDay must reject out-of-range epoch days")
+	}
+	// MonthDiff handles forward, reverse (no uint8 underflow), and cross-year spans.
 	if diff := gregorian.MonthDiff(mustEpoch(t, 2026, time.January, 15), mustEpoch(t, 2027, time.March, 1)); diff != 14 {
-		t.Fatalf("MonthDiff = %d, want 14", diff)
+		t.Fatalf("MonthDiff forward = %d, want 14", diff)
+	}
+	if diff := gregorian.MonthDiff(mustEpoch(t, 2026, time.March, 1), mustEpoch(t, 2026, time.January, 1)); diff != -2 {
+		t.Fatalf("MonthDiff reverse = %d, want -2", diff)
+	}
+	if diff := gregorian.MonthDiff(mustEpoch(t, 2026, time.December, 31), mustEpoch(t, 2027, time.January, 1)); diff != 1 {
+		t.Fatalf("MonthDiff cross-year fwd = %d, want 1", diff)
+	}
+	if diff := gregorian.MonthDiff(mustEpoch(t, 2027, time.January, 1), mustEpoch(t, 2026, time.December, 31)); diff != -1 {
+		t.Fatalf("MonthDiff cross-year rev = %d, want -1", diff)
 	}
 	nc := gregorian.RangeRules{AllowNonContiguous: true, Unavailable: func(int) bool { return true }}
 	if !nc.SpanAllowed(minD, maxD) {

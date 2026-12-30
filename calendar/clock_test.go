@@ -19,9 +19,11 @@ func TestWithClockMidnightRefreshAndCleanup(t *testing.T) {
 		return current
 	}
 	mounted := core.NewState(true)
+	tick := core.NewState(0)
 
 	h := dev.NewHeadless(
 		core.Func(func(cx *core.Cx) core.Element {
+			_ = tick.Get(cx)
 			if !mounted.Get(cx) {
 				return core.Text("unmounted")
 			}
@@ -75,25 +77,125 @@ func TestWithClockMidnightRefreshAndCleanup(t *testing.T) {
 	}
 }
 
-func TestWithClockNilFallbacks(t *testing.T) {
+func TestWithClockWindowReactivationSwitchAndFrozenBackoff(t *testing.T) {
 	t.Parallel()
 
-	h := dev.NewHeadless(
-		core.Column(
-			calendar.WithClock(nil, core.Text("default-clock")),
-			calendar.WithClock(time.Now, nil),
-		),
-		dev.WithSize(200, 100),
-		dev.WithManualClock(),
-		dev.WithVerifyIncremental(true),
-	)
-	defer h.Close()
+	t.Run("window_reactivation_and_clock_replacement", func(t *testing.T) {
+		t.Parallel()
 
-	h.Settle()
-	if errs := h.Errors(); len(errs) != 0 {
-		t.Fatalf("unexpected errors: %v", errs)
-	}
-	if err := h.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental: %v", err)
-	}
+		curA := time.Date(2026, time.December, 30, 23, 0, 0, 0, time.UTC)
+		curB := time.Date(2027, time.January, 2, 12, 0, 0, 0, time.UTC)
+		callsA, callsB := 0, 0
+		useB := core.NewState(false)
+		tick := core.NewState(0)
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				_ = tick.Get(cx)
+				nowFn := func() time.Time {
+					callsA++
+					return curA
+				}
+				if useB.Get(cx) {
+					nowFn = func() time.Time {
+						callsB++
+						return curB
+					}
+				}
+				return calendar.WithClock(nowFn, core.Text("clocked"))
+			}),
+			dev.WithSize(200, 100),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		if callsA != 1 || callsB != 0 {
+			t.Fatalf("initial calls = (%d, %d), want (1, 0)", callsA, callsB)
+		}
+
+		// Inactive window crosses midnight (system sleep), then reactivates -> resamples immediately.
+		h.SetWindowActive(false)
+		h.Settle()
+		curA = time.Date(2026, time.December, 31, 8, 0, 0, 0, time.UTC)
+		h.SetWindowActive(true)
+		h.Settle()
+		beforeSwitch := callsA
+		if beforeSwitch < 2 {
+			t.Fatalf("expected reactivation resample, callsA=%d", beforeSwitch)
+		}
+
+		// Replace clockA with clockB (different day/deadline) -> stops invoking clockA.
+		useB.Set(true)
+		h.Settle()
+		if callsB == 0 {
+			t.Fatal("expected clockB to be sampled after replacement")
+		}
+		callsAfterSwitchA := callsA
+		curB = time.Date(2027, time.January, 3, 0, 0, 1, 0, time.UTC)
+		h.Advance(13 * time.Hour)
+		if callsA != callsAfterSwitchA || callsB < 2 {
+			t.Fatalf("after clockB midnight: callsA=%d (was %d) callsB=%d", callsA, callsAfterSwitchA, callsB)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("frozen_clock_exponential_backoff_stays_bounded", func(t *testing.T) {
+		t.Parallel()
+
+		frozen := time.Date(2026, time.December, 30, 23, 59, 50, 0, time.UTC)
+		calls := 0
+		h := dev.NewHeadless(
+			calendar.WithClock(func() time.Time {
+				calls++
+				return frozen
+			}, core.Text("frozen")),
+			dev.WithSize(200, 100),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		h.Advance(48 * time.Hour)
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("frozen clock hit errors: %v", errs)
+		}
+		if calls < 10 || calls > 100 {
+			t.Fatalf("frozen clock 48h calls = %d, expected bounded exponential backoff (10..100)", calls)
+		}
+	})
+
+	t.Run("nil_clock_unrelated_rebuild_and_nil_child", func(t *testing.T) {
+		t.Parallel()
+
+		tick := core.NewState(0)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				_ = tick.Get(cx)
+				return core.Column(
+					calendar.WithClock(nil, core.Text("default-clock")),
+					calendar.WithClock(time.Now, nil),
+				)
+			}),
+			dev.WithSize(200, 100),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		tick.Set(1)
+		h.Settle()
+		tick.Set(2)
+		h.Settle()
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected errors: %v", errs)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

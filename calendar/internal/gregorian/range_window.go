@@ -59,9 +59,10 @@ func ResolveYearBounds(minYear, maxYear int, includedYears ...int) YearBounds {
 	return YearBounds{Min: lo, Max: hi}
 }
 
-// FitsDay reports whether dayIndex lies within [minDay, maxDay]. Zero leaves a bound open.
+// FitsDay reports whether dayIndex lies within 0001-01-01..9999-12-31 and
+// [minDay, maxDay]. Zero leaves minDay or maxDay open.
 func FitsDay(dayIndex, minDay, maxDay int) bool {
-	if dayIndex == 0 {
+	if dayIndex < FirstEpochDay || dayIndex > LastEpochDay {
 		return false
 	}
 	if minDay != 0 && dayIndex < minDay {
@@ -125,7 +126,7 @@ func MonthDiff(fromDay, toDay int) int {
 	if !okF || !okT {
 		return 0
 	}
-	return (int(ty)-int(fy))*12 + int(tm-fm)
+	return (int(ty)-int(fy))*12 + int(tm) - int(fm)
 }
 
 // ClampRangeViewMonth clamps viewMonthDay (first day of a month) so that
@@ -140,12 +141,6 @@ func ClampRangeViewMonth(viewMonthDay, minDay, maxDay, visibleMonths int) int {
 		view = firstDay
 	}
 	months := max(1, visibleMonths)
-	if months > 1 {
-		lastMaxStart := shiftMonthStart(EpochDays(LastDateYear, uint8(time.December), 1), -(months - 1))
-		if view > lastMaxStart {
-			view = lastMaxStart
-		}
-	}
 	if maxDay != 0 {
 		candidate := MonthStartDay(maxDay)
 		if months > 1 {
@@ -158,6 +153,12 @@ func ClampRangeViewMonth(viewMonthDay, minDay, maxDay, visibleMonths int) int {
 	if minDay != 0 {
 		if minM := MonthStartDay(minDay); view < minM {
 			view = minM
+		}
+	}
+	if months > 1 {
+		lastMaxStart := shiftMonthStart(EpochDays(LastDateYear, uint8(time.December), 1), -(months - 1))
+		if view > lastMaxStart {
+			view = lastMaxStart
 		}
 	}
 	return view
@@ -300,8 +301,8 @@ func (r RangeRules) cacheMatches(cache ScanCache, anchor int, outputGen uint64) 
 
 // BisectUnavailableRange locates the furthest contiguous day from anchor toward
 // clamped (which must be in bounds and share the same direction) without
-// triggering UnavailableRange. Across 0001-01-01..9999-12-31 it makes at most
-// 22 predicate calls.
+// triggering UnavailableRange. Across 0001-01-01..9999-12-31 it makes 1
+// full-span check plus at most 22 bisection probes (<= 23 calls total).
 func (r RangeRules) BisectUnavailableRange(anchor, clamped int) (limit int, blocked bool) {
 	step := 1
 	if clamped < anchor {

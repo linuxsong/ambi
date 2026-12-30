@@ -61,6 +61,7 @@ func (f *TimeFieldElement) HourCycle(c core.HourCycle) *TimeFieldElement {
 }
 
 // Min sets the earliest permitted time. Zero leaves the limit open.
+// If Min is after Max, the allowed range is empty and all non-zero times are rejected.
 func (f *TimeFieldElement) Min(t TimeOfDay) *TimeFieldElement {
 	if f == nil {
 		return nil
@@ -70,6 +71,7 @@ func (f *TimeFieldElement) Min(t TimeOfDay) *TimeFieldElement {
 }
 
 // Max sets the latest permitted time. Zero leaves the limit open.
+// If Min is after Max, the allowed range is empty and all non-zero times are rejected.
 func (f *TimeFieldElement) Max(t TimeOfDay) *TimeFieldElement {
 	if f == nil {
 		return nil
@@ -243,7 +245,7 @@ func (f *TimeFieldElement) Element() core.Element {
 		c.engine = newSegmentEngine(c.adapter(), segmentConfig{
 			external: props.value.String(),
 		})
-		core.Effect(ic, c.syncEffect)
+		core.Effect(ic, c.syncExternalEffect)
 		return c
 	})
 	return applyShellIdentity(el, props.common.ident)
@@ -301,7 +303,7 @@ func (c *timeFieldComp) adapter() segmentAdapter {
 	}
 }
 
-func (c *timeFieldComp) syncEffect(cx *core.Cx) func() {
+func (c *timeFieldComp) syncExternalEffect(cx *core.Cx) func() {
 	p := c.props.Get(cx)
 	cfg := c.resolveConfig(p, cx.Locale())
 	c.engine.syncExternal(cfg)
@@ -369,7 +371,7 @@ func (c *timeFieldComp) setWireValue(cx *core.Cx, cfg segmentConfig, value strin
 		state := c.engine.currentState(cfg)
 		next, ok := c.applyTime(cx, p, state, TimeOfDay{})
 		if ok {
-			c.engine.save(cfg, next)
+			c.engine.save(next)
 		}
 		return ok
 	}
@@ -387,7 +389,7 @@ func (c *timeFieldComp) setWireValue(cx *core.Cx, cfg segmentConfig, value strin
 	state := c.engine.currentState(cfg)
 	next, ok := c.applyTime(cx, p, state, clock)
 	if ok {
-		c.engine.save(cfg, next)
+		c.engine.save(next)
 	}
 	return ok
 }
@@ -396,7 +398,7 @@ func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
 	cfg := c.resolveConfig(p, cx.Locale())
 	rawState := c.engine.state.Get(cx)
-	state := reconcileSegmentState(rawState, true, cfg.external, cfg.twelve, c.adapter())
+	state := reconcileSegmentState(c.engine.baseState(rawState), true, cfg.external, cfg.twelve, c.adapter())
 	th := cx.Theme()
 	textScale := cx.TextScale()
 	m := resolveControlMetrics(th, cx.ControlSize(), textScale)
@@ -414,6 +416,7 @@ func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 		Background(core.ColorSurface).TextColor(core.ColorText).
 		FontSize(m.fontSize).
 		AlignSelf(core.Start).
+		FocusRing(core.FocusRingWithin).
 		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) }).
 		Build()
 
@@ -464,51 +467,52 @@ func (c *timeFieldComp) buildSegment(
 ) core.Element {
 	part := tok.Part
 	lo, hi, digits := timePartBounds(part, cfg.twelve)
-	placeholder := strings.Repeat("–", max(2, tok.Width))
 	width := segmentWidth(cfg.dates, tok, digits, m.fontSize, textScale)
 	segHeightScale := max(float32(1), textScale)
 
+	display := segmentDisplayText(cfg.dates, tok, state)
+	textColor := core.ColorText
+	if display == "" {
+		display = strings.Repeat("–", max(2, tok.Width))
+		textColor = core.ColorTextMuted
+	}
+
 	style := core.NewStyle().
+		Row().AlignItems(core.Center).JustifyContent(core.Center).
 		Width(width).MinWidth(0).PaddingX(3).
 		Height(roundControlPx((m.baseHeight-4)*segHeightScale)).
 		Border(0, core.ColorBorder).
 		Background(core.ColorSurface).
-		TextColor(core.ColorText).
+		TextColor(textColor).
 		FontSize(m.fontSize).
 		Radius(th.RadiusSmall).
+		FocusRing(core.FocusRingNone).
 		FocusFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSelection) }).
 		Build()
 
-	ed := core.EditableText(core.EditableTextSpec{
-		State:       c.engine.fields[part],
-		LineLimits:  core.SingleLine(),
-		ReadOnly:    p.readOnly,
-		Placeholder: placeholder,
-		InputFilter: c.engine.inputFilter(cfg, part),
-		OnChange: func(ecx *core.Cx, _ string) {
-			c.engine.consumePending(ecx, cfg, part)
-		},
-		OnSelectionChange: func(ecx *core.Cx, _ core.TextSelection) {
-			c.engine.consumePending(ecx, cfg, part)
-		},
-		OnPaste: func(ecx *core.Cx, ev core.PasteEvent) bool {
-			return c.engine.paste(ecx, cfg, ev.Text)
-		},
-		OnEditEnd: func(ecx *core.Cx, _ core.EditEndEvent) {
-			c.engine.editEnd(ecx, cfg, part)
-		},
-	}).
+	label := core.Text(display).Style(core.NewStyle().FontSize(m.fontSize).TextColor(textColor).Build())
+	segDiv := core.Div(label).
 		Style(style).
 		Ref(c.engine.refs[part]).
+		Focusable(!p.disabled).
 		Disabled(p.disabled).
 		OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
 			return c.engine.keyDown(ecx, cfg, part, ev)
 		})
+	if !p.readOnly && !p.disabled {
+		segDiv.OnTextInput(func(ecx *core.Cx, text string) {
+			c.engine.typeText(ecx, cfg, part, text)
+		}).OnPaste(func(ecx *core.Cx, ev core.PasteEvent) bool {
+			return c.engine.paste(ecx, cfg, ev.Text)
+		}).OnBlur(func(ecx *core.Cx) {
+			c.engine.blur(ecx, cfg)
+		})
+	}
 	if p.common.ident.id != "" {
-		ed.ID(dateformat.SegmentNames[part])
+		segDiv.ID(dateformat.SegmentNames[part])
 	}
 	if p.common.ident.private {
-		ed.Private()
+		segDiv.Private()
 	}
 
 	val := state.draft[part]
@@ -516,7 +520,8 @@ func (c *timeFieldComp) buildSegment(
 		Role(core.RoleSpinButton).
 		Label(cfg.dates.FieldName(part)).
 		Range(float64(lo), float64(hi)).
-		ReadOnly(p.readOnly)
+		ReadOnly(p.readOnly).
+		PresentationalDescendants(true)
 	if val.set {
 		sem.Value(strconv.Itoa(val.number)).ValueText(segmentDisplayValue(cfg.dates, tok, val))
 	} else {
@@ -533,7 +538,7 @@ func (c *timeFieldComp) buildSegment(
 			c.engine.step(ecx, cfg, part, -1)
 		})
 	}
-	seg := core.WithSemantics(sem.Build(), ed)
+	seg := core.WithSemantics(sem.Build(), segDiv)
 	if p.common.ident.id != "" {
 		return core.WithScopeID(p.common.ident.id, seg)
 	}

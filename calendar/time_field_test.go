@@ -1,6 +1,8 @@
 package calendar_test
 
 import (
+	"image"
+	"math"
 	"runtime"
 	"testing"
 
@@ -26,14 +28,59 @@ func focusByID(t *testing.T, h *dev.Headless, id string) {
 	h.Settle()
 }
 
-func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
+func assertSegValueText(t *testing.T, h *dev.Headless, id, want string) {
+	t.Helper()
+	sn, ok := h.Find(id)
+	if !ok || sn.ValueText() != want {
+		t.Fatalf("%s ValueText = %q (ok=%v), want %q", id, sn.ValueText(), ok, want)
+	}
+}
+
+func imagesEqual(a, b *image.RGBA) bool {
+	if a.Rect != b.Rect || len(a.Pix) != len(b.Pix) {
+		return false
+	}
+	for i := range a.Pix {
+		if a.Pix[i] != b.Pix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func compositeOver(fg, bg core.ResolvedColor) core.ResolvedColor {
+	a := fg.A
+	inv := 1 - a
+	return core.ResolvedColor{
+		R: fg.R*a + bg.R*inv,
+		G: fg.G*a + bg.G*inv,
+		B: fg.B*a + bg.B*inv,
+		A: 1,
+	}
+}
+
+func colorClose(a image.RGBA, x, y int, want core.ResolvedColor) bool {
+	c := a.RGBAAt(x, y)
+	wr := int(math.Round(float64(want.R) * 255))
+	wg := int(math.Round(float64(want.G) * 255))
+	wb := int(math.Round(float64(want.B) * 255))
+	diff := func(u, v int) int {
+		if u > v {
+			return u - v
+		}
+		return v - u
+	}
+	return diff(int(c.R), wr) <= 4 && diff(int(c.G), wg) <= 4 && diff(int(c.B), wb) <= 4
+}
+
+func TestTimeField24hTypingClickPasteUndoAndFocusRing(t *testing.T) {
 	t.Parallel()
 
 	val := core.NewState(calendar.TimeOfDay{})
 	var changes []calendar.TimeOfDay
 	h := dev.NewHeadless(
 		core.Func(func(cx *core.Cx) core.Element {
-			return core.Column(
+			return core.Div(
 				calendar.TimeField(val.Get(cx)).
 					ID("tf").
 					Label("Meeting time").
@@ -43,10 +90,10 @@ func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
 						val.Set(next)
 					}).
 					Element(),
-				core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
-			)
+				core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(24).Height(24).Build()),
+			).Style(core.NewStyle().Column().Padding(16).Gap(8).Build())
 		}),
-		dev.WithSize(280, 120),
+		dev.WithSize(280, 140),
 		dev.WithManualClock(),
 		dev.WithVerifyIncremental(true),
 	)
@@ -57,23 +104,54 @@ func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
 	if !ok || root.Role() != core.RoleTimeField || root.Label() != "Meeting time" || root.Value() != "" {
 		t.Fatalf("initial root sem = %v (ok=%v)", root, ok)
 	}
+	// PresentationalDescendants keeps spinbutton clean with no statictext child nodes.
+	hourSem, _ := h.Find("tf/hour")
+	if hourSem.ChildCount() != 0 {
+		t.Fatalf("spinbutton should have 0 semantic children, got %d", hourSem.ChildCount())
+	}
 
-	// Typing "14" auto-advances to minute; typing "35" commits 14:35:00.
-	focusByID(t, h, "tf/hour")
+	// Mouse click focuses the hour segment directly without EditableText.
+	if err := h.ClickPath("tf/hour"); err != nil {
+		t.Fatalf("ClickPath(tf/hour): %v", err)
+	}
+	h.Settle()
+	if h.FocusedNode() != hourSem.NodeID() {
+		t.Fatalf("click did not focus hour segment: focused=%v want=%v", h.FocusedNode(), hourSem.NodeID())
+	}
+
+	// Keyboard focus shows outer 2px FocusRingWithin and no inner segment focus ring.
+	h.Focus(hourSem.NodeID())
+	h.Settle()
+	shot, err := h.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot: %v", err)
+	}
+	th := h.App().Theme()
+	focusCol := compositeOver(core.ColorFocus.Resolve(th), core.ColorBackground.Resolve(th))
+	rb := root.Bounds()
+	outerSampleX := int(math.Round(float64(rb.X + rb.Width/2)))
+	outerSampleY := int(math.Round(float64(rb.Y - 2)))
+	if outerSampleY < 0 || !colorClose(*shot, outerSampleX, outerSampleY, focusCol) {
+		t.Fatalf("expected FocusRingWithin focus color at (%d,%d), got %v want %+v", outerSampleX, outerSampleY, shot.RGBAAt(outerSampleX, outerSampleY), focusCol)
+	}
+	// Verify no second focus ring is drawn around the inner hour segment.
+	hb := hourSem.Bounds()
+	innerTopX := int(math.Round(float64(hb.X + hb.Width/2)))
+	innerTopY := int(math.Round(float64(hb.Y - 1)))
+	if innerTopY >= int(rb.Y) && colorClose(*shot, innerTopX, innerTopY, focusCol) {
+		t.Fatalf("unexpected inner focus ring at (%d,%d): %v", innerTopX, innerTopY, shot.RGBAAt(innerTopX, innerTopY))
+	}
+
+	// Typing "1" renders "01" immediately; non-digit 'a' is ignored; "4" auto-advances to minute.
 	h.Type("1")
-	if txt, _, _, ok := h.FieldTextPath("tf/hour"); !ok || txt != "01" {
-		t.Fatalf("after typing '1': hour=%q ok=%v", txt, ok)
-	}
-	// Reject invalid non-digit input.
+	assertSegValueText(t, h, "tf/hour", "01")
 	h.Type("a")
-	if txt, _, _, ok := h.FieldTextPath("tf/hour"); !ok || txt != "01" {
-		t.Fatalf("after invalid 'a': hour=%q ok=%v", txt, ok)
-	}
+	assertSegValueText(t, h, "tf/hour", "01")
 	h.Type("4")
 	h.Settle()
 	minNode, _ := h.Find("tf/minute")
 	if h.FocusedNode() != minNode.NodeID() {
-		t.Fatalf("expected auto-advance to minute segment, focused=%v want=%v", h.FocusedNode(), minNode.NodeID())
+		t.Fatalf("expected auto-advance to minute, focused=%v want=%v", h.FocusedNode(), minNode.NodeID())
 	}
 	h.Type("35")
 	h.Settle()
@@ -85,14 +163,28 @@ func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
 		t.Fatalf("root value=%q valueText=%q", root.Value(), root.ValueText())
 	}
 
-	// ArrowUp/Down wraps within segment without carrying.
+	// Cmd/Ctrl+Z must not undo or corrupt segment text or value.
+	beforeUndo, err := h.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot before Undo: %v", err)
+	}
+	h.SendKey(core.KeyEvent{Key: "z", Modifiers: modKeyForOS()})
+	h.Settle()
+	afterUndo, err := h.Screenshot()
+	if err != nil {
+		t.Fatalf("Screenshot after Undo: %v", err)
+	}
+	if val.Peek().String() != "14:35:00" || !imagesEqual(beforeUndo, afterUndo) {
+		t.Fatalf("Mod+Z mutated TimeField: value=%q", val.Peek().String())
+	}
+
+	// ArrowUp wraps within segment; Backspace trims last digit ("15" -> "1") and extends with "9".
 	focusByID(t, h, "tf/hour")
 	h.Press(core.KeyUp)
 	h.Settle()
 	if got := val.Peek().String(); got != "15:35:00" {
 		t.Fatalf("after Up: %q, want 15:35:00", got)
 	}
-	// Backspace trims last digit ("15" -> "1") and keeps typing active for next digit ("9" -> "19").
 	h.Press(core.KeyBackspace)
 	h.Settle()
 	if got := val.Peek().String(); got != "01:35:00" {
@@ -108,42 +200,37 @@ func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
 	focusByID(t, h, "tf/minute")
 	h.Press(core.KeyLeft)
 	h.Settle()
-	hourNode, _ := h.Find("tf/hour")
-	if h.FocusedNode() != hourNode.NodeID() {
-		t.Fatalf("expected Left to focus hour")
+	if h.FocusedNode() != hourSem.NodeID() {
+		t.Fatal("expected Left to focus hour")
 	}
 	h.Press(core.KeyRight)
 	h.Settle()
 	if h.FocusedNode() != minNode.NodeID() {
-		t.Fatalf("expected Right to focus minute")
+		t.Fatal("expected Right to focus minute")
 	}
 	h.Press(core.KeyDelete)
 	h.Settle()
-	// Moving to another segment inside the same field must not mark invalid.
 	focusByID(t, h, "tf/hour")
 	root, _ = h.Find("tf")
 	if root.Invalid() {
 		t.Fatal("internal segment move must not mark field invalid")
 	}
-	// Leaving the field with a partial draft marks invalid.
 	focusByID(t, h, "outside")
 	root, _ = h.Find("tf")
 	if !root.Invalid() {
 		t.Fatal("blur with partial draft must mark field invalid")
 	}
-	// Clearing the remaining segment commits empty TimeOfDay{}.
 	focusByID(t, h, "tf/hour")
 	h.Press(core.KeyDelete)
 	h.Settle()
 	if !val.Peek().IsZero() {
 		t.Fatalf("expected cleared value, got %q", val.Peek().String())
 	}
-	// Pressing Backspace on an empty minute segment moves back to hour.
 	focusByID(t, h, "tf/minute")
 	h.Press(core.KeyBackspace)
 	h.Settle()
-	if h.FocusedNode() != hourNode.NodeID() {
-		t.Fatalf("expected Backspace on empty minute to move focus to hour")
+	if h.FocusedNode() != hourSem.NodeID() {
+		t.Fatal("expected Backspace on empty minute to move focus to hour")
 	}
 	if len(changes) == 0 {
 		t.Fatal("expected OnChange callbacks to fire")
@@ -153,52 +240,72 @@ func TestTimeField24hTypingNavigationAndErase(t *testing.T) {
 	}
 }
 
-func TestTimeFieldTypingSameTextAndEnterCommit(t *testing.T) {
+func TestTimeFieldZeroTearSingleFrameExternalUpdates(t *testing.T) {
 	t.Parallel()
 
-	val := core.NewState(calendar.TimeOf(2, 5, 0))
+	val := core.NewState(calendar.TimeOf(8, 15, 0))
+	cycle := core.NewState(core.HourCycle24)
+	tag := core.NewState("en-US")
+
 	h := dev.NewHeadless(
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.TimeField(val.Get(cx)).
 				ID("tf").
-				HourCycle(core.HourCycle24).
-				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				Locale(core.Locale{RegionalFormat: tag.Get(cx), Languages: []string{tag.Get(cx)}}).
+				HourCycle(cycle.Get(cx)).
 				Element()
 		}),
-		dev.WithSize(260, 100),
+		dev.WithSize(280, 100),
 		dev.WithManualClock(),
 		dev.WithVerifyIncremental(true),
 	)
 	defer h.Close()
 
-	h.Settle()
-	focusByID(t, h, "tf/hour")
-	// Type '2' then press Enter to commit incomplete 2-digit draft explicitly.
-	h.Type("2")
-	h.Press(core.KeyEnter)
-	h.Settle()
-	if got := val.Peek().String(); got != "02:05:00" {
-		t.Fatalf("after Enter commit: %q, want 02:05:00", got)
+	// Single Frame() (no Settle) must already render exact initial value.
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "08")
+	assertSegValueText(t, h, "tf/minute", "15")
+	shot1, err := h.Screenshot()
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Repeating same text with selected range exercises OnSelectionChange fallback.
-	mod := modKeyForOS()
-	h.Press("a", mod)
-	h.Type("2")
-	h.Press(core.KeyEnter)
-	h.Settle()
-	if got := val.Peek().String(); got != "02:05:00" {
-		t.Fatalf("after repeated digit: %q, want 02:05:00", got)
+
+	// External value update reflects in both semantics and rendered pixels on the same single Frame().
+	val.Set(calendar.TimeOf(21, 45, 0))
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "21")
+	assertSegValueText(t, h, "tf/minute", "45")
+	shot2, err := h.Screenshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imagesEqual(shot1, shot2) {
+		t.Fatal("expected rendered pixels to update in the same single Frame() on external value change")
+	}
+
+	// External HourCycle + Locale update reflects on the same single Frame().
+	cycle.Set(core.HourCycle12)
+	tag.Set("en-US")
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "9")
+	assertSegValueText(t, h, "tf/dayPeriod", "PM")
+	shot3, err := h.Screenshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imagesEqual(shot2, shot3) {
+		t.Fatal("expected rendered pixels to update in the same single Frame() on HourCycle change")
 	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
 }
 
-func TestTimeField12hLocaleConversionAndPeriod(t *testing.T) {
+func TestTimeField12hRejectsZeroZeroAndEnterCommit(t *testing.T) {
 	t.Parallel()
 
-	cycle := core.NewState(core.HourCycle24)
 	val := core.NewState(calendar.TimeOf(14, 30, 0))
+	cycle := core.NewState(core.HourCycle12)
 	h := dev.NewHeadless(
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.TimeField(val.Get(cx)).
@@ -215,51 +322,176 @@ func TestTimeField12hLocaleConversionAndPeriod(t *testing.T) {
 	defer h.Close()
 
 	h.Settle()
-	if txt, _, _, ok := h.FieldTextPath("tf/hour"); !ok || txt != "14" {
-		t.Fatalf("24h hour = %q ok=%v, want 14", txt, ok)
-	}
+	assertSegValueText(t, h, "tf/hour", "2")
+	assertSegValueText(t, h, "tf/dayPeriod", "PM")
 
-	// Switch 24h -> 12h: CLDR en-US uses single-digit "h", so 14:30 becomes "2":30 PM.
-	cycle.Set(core.HourCycle12)
-	h.Settle()
-	if txt, _, _, ok := h.FieldTextPath("tf/hour"); !ok || txt != "2" {
-		t.Fatalf("12h hour = %q ok=%v, want 2", txt, ok)
-	}
-	if txt, _, _, ok := h.FieldTextPath("tf/dayPeriod"); !ok || txt != "PM" {
-		t.Fatalf("12h period = %q ok=%v, want PM", txt, ok)
-	}
-	// Replace single-digit "2" with identical "2": exercises OnSelectionChange fallback and auto-advances.
+	// Typing "00" in 12-hour mode must be rejected without leaving a ghost zero value.
 	focusByID(t, h, "tf/hour")
-	h.Press("a", modKeyForOS())
-	h.Type("2")
+	h.Type("00")
 	h.Settle()
+	assertSegValueText(t, h, "tf/hour", "2")
 	if got := val.Peek().String(); got != "14:30:00" {
-		t.Fatalf("after same-text digit '2': %q, want 14:30:00", got)
+		t.Fatalf("typing 00 in 12h changed value to %q", got)
 	}
 
-	// Type 'a' in dayPeriod to switch PM -> AM (02:30:00).
+	// Typing "1" + Enter commits 1:30 PM explicitly.
+	h.Type("1")
+	h.Press(core.KeyEnter)
+	h.Settle()
+	if got := val.Peek().String(); got != "13:30:00" {
+		t.Fatalf("after '1'+Enter: %q, want 13:30:00", got)
+	}
+
+	// Period typing 'a' switches PM -> AM; Down wraps AM -> PM.
 	focusByID(t, h, "tf/dayPeriod")
 	h.Type("a")
 	h.Settle()
-	if got := val.Peek().String(); got != "02:30:00" {
-		t.Fatalf("after typing 'a': %q, want 02:30:00", got)
+	if got := val.Peek().String(); got != "01:30:00" {
+		t.Fatalf("after typing 'a': %q, want 01:30:00", got)
 	}
-	// Step dayPeriod with Down wraps AM -> PM (14:30:00).
 	h.Press(core.KeyDown)
 	h.Settle()
-	if got := val.Peek().String(); got != "14:30:00" {
-		t.Fatalf("after Down on period: %q, want 14:30:00", got)
+	if got := val.Peek().String(); got != "13:30:00" {
+		t.Fatalf("after Down on period: %q, want 13:30:00", got)
 	}
-
-	// Switch back 12h -> 24h: PM hour stays 14.
+	// Switching 12h -> 24h preserves PM hour as 13 on the same single Frame().
 	cycle.Set(core.HourCycle24)
+	h.Frame()
+	assertSegValueText(t, h, "tf/hour", "13")
 	h.Settle()
-	if txt, _, _, ok := h.FieldTextPath("tf/hour"); !ok || txt != "14" {
-		t.Fatalf("converted back 24h hour = %q ok=%v, want 14", txt, ok)
-	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
+}
+
+func TestTimeFieldSharedDayPeriodPrefixes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ja_JP_shared_prefix_reentry", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOfDay{})
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "ja-JP", Languages: []string{"ja-JP"}}).
+						HourCycle(core.HourCycle12).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element(),
+					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+				).Style(core.NewStyle().Column().Gap(8).Build())
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Type("2")
+		h.Type("15")
+		h.Settle()
+		// ja-JP day periods are "午前" / "午後": typing "午" enters ambiguous prefix.
+		focusByID(t, h, "tf/dayPeriod")
+		beforePrefix, err := h.Screenshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Type("午")
+		h.Settle()
+		assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+		afterPrefix, err := h.Screenshot()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if imagesEqual(beforePrefix, afterPrefix) {
+			t.Fatal("expected ja-JP ambiguous prefix '午' to render visually")
+		}
+		// Leave to hour (resets edit) and re-enter dayPeriod: stale "午" must be cleared.
+		focusByID(t, h, "tf/hour")
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("午後")
+		h.Settle()
+		if got := val.Peek().String(); got != "14:15:00" {
+			t.Fatalf("ja-JP after reentry 午後: %q, want 14:15:00", got)
+		}
+	})
+
+	t.Run("hu_HU_shared_prefix", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(3, 20, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "hu-HU", Languages: []string{"hu-HU"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// hu-HU uses "de." / "du.".
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("d")
+		h.Settle()
+		h.Type("u")
+		h.Settle()
+		if got := val.Peek().String(); got != "15:20:00" {
+			t.Fatalf("hu-HU after 'd'+'u': %q, want 15:20:00", got)
+		}
+	})
+
+	t.Run("ak_strict_prefix_disambiguates_on_enter_and_blur", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(16, 10, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "ak", Languages: []string{"ak"}}).
+						HourCycle(core.HourCycle12).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element(),
+					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+				).Style(core.NewStyle().Column().Gap(8).Build())
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// ak uses "AN" (AM) and "ANW" (PM). Typing "an" matches both prefixes.
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("an")
+		h.Settle()
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if got := val.Peek().String(); got != "04:10:00" {
+			t.Fatalf("ak Enter disambiguation = %q, want 04:10:00", got)
+		}
+
+		// Reset to PM, type "an", then blur outside -> must also disambiguate to AM.
+		val.Set(calendar.TimeOf(16, 10, 0))
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("an")
+		h.Settle()
+		focusByID(t, h, "outside")
+		if got := val.Peek().String(); got != "04:10:00" {
+			t.Fatalf("ak Blur disambiguation = %q, want 04:10:00", got)
+		}
+	})
 }
 
 func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
@@ -289,7 +521,6 @@ func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
 		t.Fatalf("wire value = %q, want 09:15:30", root.Value())
 	}
 
-	// Reject wrong precision, out-of-range, and malformed wire values.
 	h.PerformAction("tf", "set_value", "10:00")
 	h.Settle()
 	if val.Peek().String() != "09:15:30" {
@@ -306,7 +537,6 @@ func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
 		t.Fatalf("valid set_value got %q, want 11:22:33", val.Peek().String())
 	}
 
-	// Segment increment/decrement and set_value.
 	h.PerformAction("tf/second", "increment", "")
 	h.Settle()
 	if val.Peek().String() != "11:22:34" {
@@ -323,7 +553,6 @@ func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
 		t.Fatalf("after minute set_value: %q, want 11:45:33", val.Peek().String())
 	}
 
-	// Paste valid ISO time via Mod+V and reject invalid / out-of-range paste.
 	mod := modKeyForOS()
 	focusByID(t, h, "tf/hour")
 	if err := h.SetClipboardText("16:05:12"); err != nil {
@@ -351,7 +580,6 @@ func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
 		t.Fatalf("malformed paste mutated value to %q", val.Peek().String())
 	}
 
-	// Clear via wire set_value("").
 	h.PerformAction("tf", "set_value", "")
 	h.Settle()
 	if !val.Peek().IsZero() {
@@ -359,6 +587,33 @@ func TestTimeFieldShowSecondsMinMaxPasteAndSemantics(t *testing.T) {
 	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func TestTimeFieldInvertedMinMaxRejectsNonZero(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOfDay{})
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				HourCycle(core.HourCycle24).
+				Min(calendar.TimeOf(18, 0, 0)).
+				Max(calendar.TimeOf(8, 0, 0)).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				Element()
+		}),
+		dev.WithSize(280, 100),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	h.PerformAction("tf", "set_value", "12:00")
+	h.Settle()
+	if !val.Peek().IsZero() {
+		t.Fatalf("inverted Min/Max must reject non-zero time, got %q", val.Peek().String())
 	}
 }
 
@@ -391,7 +646,6 @@ func TestTimeFieldReadOnlyDisabledPrivateRTLAndIdentity(t *testing.T) {
 				Paint(core.PaintBindings{}).
 				HourCycle(core.HourCycle24).
 				Element(),
-			// Two anonymous fields must coexist with zero duplicate ID errors.
 			calendar.TimeField(calendar.TimeOf(1, 0, 0)).HourCycle(core.HourCycle24).Element(),
 			calendar.TimeField(calendar.TimeOf(2, 0, 0)).HourCycle(core.HourCycle24).Element(),
 		),
@@ -418,7 +672,6 @@ func TestTimeFieldReadOnlyDisabledPrivateRTLAndIdentity(t *testing.T) {
 	if !ok || !priv.Private() || !priv.Invalid() {
 		t.Fatalf("private/invalid sem mismatch: ok=%v private=%v invalid=%v", ok, priv.Private(), priv.Invalid())
 	}
-	// Under RTL, Left advances from hour to minute and Right returns to hour.
 	focusByID(t, h, "priv-scope/priv/hour")
 	h.Press(core.KeyLeft)
 	h.Settle()
@@ -480,7 +733,6 @@ func TestTimeFieldNilReceiverSafetyAndLocalizedPaste(t *testing.T) {
 	defer h.Close()
 
 	h.Settle()
-	// Paste localized 12h text containing bidi marks and NNBSP.
 	focusByID(t, h, "tf/hour")
 	if err := h.SetClipboardText("\u200e09:45\u202fPM\u200f"); err != nil {
 		t.Fatal(err)
@@ -490,7 +742,6 @@ func TestTimeFieldNilReceiverSafetyAndLocalizedPaste(t *testing.T) {
 	if got := val.Peek().String(); got != "21:45:00" {
 		t.Fatalf("after localized paste: %q, want 21:45:00", got)
 	}
-	// Editing a value initialized with seconds when ShowSeconds is false zeroes seconds.
 	val.Set(calendar.TimeOf(10, 20, 45))
 	h.Settle()
 	h.PerformAction("tf/minute", "increment", "")

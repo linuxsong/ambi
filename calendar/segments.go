@@ -31,33 +31,7 @@ type segmentFieldState struct {
 	typing       bool
 	invalid      bool
 	twelve       bool
-}
-
-type pendingSegmentInput struct {
-	part  cldr.DateField
-	text  string
-	valid bool
-}
-
-func (p *pendingSegmentInput) set(part cldr.DateField, text string) {
-	p.part = part
-	p.text = text
-	p.valid = true
-}
-
-func (p *pendingSegmentInput) take(part cldr.DateField) (string, bool) {
-	if !p.valid || p.part != part {
-		return "", false
-	}
-	text := p.text
-	*p = pendingSegmentInput{}
-	return text, true
-}
-
-func (p *pendingSegmentInput) clear(part cldr.DateField) {
-	if p.valid && p.part == part {
-		*p = pendingSegmentInput{}
-	}
+	rev          uint64
 }
 
 // segmentAdapter defines the value-kind operations consumed by segmentEngine.
@@ -82,31 +56,23 @@ type segmentConfig struct {
 }
 
 type segmentEngine struct {
-	adapter segmentAdapter
-	state   *core.State[segmentFieldState]
-	fields  [cldr.Period + 1]*core.TextFieldState
-	refs    [cldr.Period + 1]*core.Ref
-	pending pendingSegmentInput
+	adapter   segmentAdapter
+	state     *core.State[segmentFieldState]
+	synced    segmentFieldState
+	hasSynced bool
+	refs      [cldr.Period + 1]*core.Ref
 }
 
 func newSegmentEngine(adapter segmentAdapter, initial segmentConfig) segmentEngine {
 	st := reconcileSegmentState(segmentFieldState{}, false, initial.external, initial.twelve, adapter)
 	eng := segmentEngine{
-		adapter: adapter,
-		state:   core.NewState(st),
+		adapter:   adapter,
+		state:     core.NewState(st),
+		synced:    st,
+		hasSynced: true,
 	}
-	for i := range eng.fields {
-		eng.fields[i] = core.NewTextFieldState("")
+	for i := range eng.refs {
 		eng.refs[i] = core.NewRef()
-	}
-	for _, tok := range initial.tokens {
-		if tok.Width == 0 {
-			continue
-		}
-		display := segmentDisplayText(initial.dates, tok, st)
-		eng.fields[tok.Part].SetText(display)
-		eng.fields[tok.Part].SetSelection(core.CollapsedSelection(len(display)))
-		eng.fields[tok.Part].ClearHistory()
 	}
 	return eng
 }
@@ -151,6 +117,12 @@ func segmentDisplayText(dates cldr.DateData, token dateformat.SegmentToken, stat
 	if token.Part == cldr.Period && !value.set {
 		return state.periodPrefix
 	}
+	if state.typing && state.edit == token.Part && state.typed != "" && !value.set {
+		return state.typed
+	}
+	if state.typing && state.edit == token.Part && state.typed == "0" && token.Part != cldr.Period {
+		return state.typed
+	}
 	return segmentDisplayValue(dates, token, value)
 }
 
@@ -166,73 +138,41 @@ func formatSegmentDraft(dates cldr.DateData, tokens []dateformat.SegmentToken, d
 	return text.String()
 }
 
-func (e *segmentEngine) syncExternal(cfg segmentConfig) segmentFieldState {
-	cur := e.state.Peek()
-	next := reconcileSegmentState(cur, true, cfg.external, cfg.twelve, e.adapter)
-	if next != cur {
-		e.state.Set(next)
+func (e *segmentEngine) baseState(raw segmentFieldState) segmentFieldState {
+	if e.hasSynced && e.synced.rev == raw.rev {
+		return e.synced
 	}
-	e.syncTextFields(cfg, next)
-	return next
+	return raw
 }
 
-func (e *segmentEngine) syncTextFields(cfg segmentConfig, state segmentFieldState) {
-	for _, tok := range cfg.tokens {
-		if tok.Width == 0 {
-			continue
-		}
-		display := segmentDisplayText(cfg.dates, tok, state)
-		tf := e.fields[tok.Part]
-		if tf.PeekText() != display {
-			tf.SetText(display)
-			tf.SetSelection(core.CollapsedSelection(len(display)))
-			tf.ClearHistory()
-		}
-	}
+// syncExternal records the committed reconciliation snapshot for the current
+// state revision without calling State.Set, avoiding a redundant rebuild frame
+// after Build has already reconciled the new external props or locale.
+func (e *segmentEngine) syncExternal(cfg segmentConfig) {
+	raw := e.state.Peek()
+	next := reconcileSegmentState(e.baseState(raw), true, cfg.external, cfg.twelve, e.adapter)
+	next.rev = raw.rev
+	e.synced = next
+	e.hasSynced = true
 }
 
-func (e *segmentEngine) save(cfg segmentConfig, next segmentFieldState) {
+func (e *segmentEngine) save(next segmentFieldState) {
+	raw := e.state.Peek()
+	cur := e.baseState(raw)
+	next.rev = cur.rev
+	if next == cur {
+		return
+	}
+	next.rev = raw.rev + 1
 	e.state.Set(next)
-	e.syncTextFields(cfg, next)
 }
 
 func (e *segmentEngine) currentState(cfg segmentConfig) segmentFieldState {
-	return reconcileSegmentState(e.state.Peek(), true, cfg.external, cfg.twelve, e.adapter)
+	return reconcileSegmentState(e.baseState(e.state.Peek()), true, cfg.external, cfg.twelve, e.adapter)
 }
 
 func (e *segmentEngine) editable(cfg segmentConfig) bool {
 	return e.adapter.canEdit() && !cfg.readOnly && !cfg.disabled
-}
-
-func (e *segmentEngine) canAcceptInput(cfg segmentConfig, part cldr.DateField, input string) bool {
-	if !e.editable(cfg) || input == "" {
-		return false
-	}
-	state := e.currentState(cfg)
-	if part == cldr.Period {
-		prefix := ""
-		if state.typing && state.edit == part {
-			prefix = state.periodPrefix
-		}
-		candidate := strings.ToLower(prefix + input)
-		am := strings.HasPrefix(strings.ToLower(cfg.dates.DayPeriod(false)), candidate)
-		pm := strings.HasPrefix(strings.ToLower(cfg.dates.DayPeriod(true)), candidate)
-		return am || pm
-	}
-	if !isASCIIDigits(input) {
-		return false
-	}
-	_, hi, digits := e.adapter.partBounds(part, cfg.twelve)
-	typed := ""
-	if state.typing && state.edit == part {
-		typed = state.typed
-	}
-	next := typed + input
-	if len(next) > digits {
-		return false
-	}
-	number, err := strconv.Atoi(next)
-	return err == nil && number <= hi
 }
 
 func isASCIIDigits(s string) bool {
@@ -244,35 +184,33 @@ func isASCIIDigits(s string) bool {
 	return len(s) > 0
 }
 
-func (e *segmentEngine) inputFilter(cfg segmentConfig, part cldr.DateField) core.InputFilter {
-	return func(ch core.TextEditChange) (string, core.TextSelection, bool) {
-		if !e.canAcceptInput(cfg, part, ch.Inserted) {
-			return "", ch.OldSelection, false
-		}
-		e.pending.set(part, ch.Inserted)
-		if ch.NewText != ch.OldText {
-			return ch.NewText, ch.NewSelection, true
-		}
-		// Flip the caret between endpoints so EditableText always fires
-		// OnSelectionChange when the typed text equals OldText.
-		return ch.OldText, alternateSelection(ch.OldText, ch.OldSelection), true
+func exactPeriodMatch(dates cldr.DateData, prefix string) (int, bool) {
+	if prefix == "" {
+		return 0, false
 	}
+	am := strings.ToLower(dates.DayPeriod(false))
+	pm := strings.ToLower(dates.DayPeriod(true))
+	cand := strings.ToLower(prefix)
+	isAM := am != "" && cand == am
+	isPM := pm != "" && cand == pm
+	if isAM == isPM {
+		return 0, false
+	}
+	if isAM {
+		return 1, true
+	}
+	return 2, true
 }
 
-func alternateSelection(text string, sel core.TextSelection) core.TextSelection {
-	start := core.CollapsedSelection(0)
-	if sel != start {
-		return start
-	}
-	return core.CollapsedSelection(len(text))
-}
-
-func (e *segmentEngine) consumePending(cx *core.Cx, cfg segmentConfig, part cldr.DateField) {
-	input, ok := e.pending.take(part)
+func (e *segmentEngine) resolveExactPeriod(state segmentFieldState, dates cldr.DateData) (segmentFieldState, bool) {
+	pick, ok := exactPeriodMatch(dates, state.periodPrefix)
 	if !ok {
-		return
+		return state, false
 	}
-	e.typeText(cx, cfg, part, input)
+	state.draft.set(cldr.Period, pick)
+	state.periodPrefix = ""
+	state.typing = false
+	return state, true
 }
 
 func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateField, input string) {
@@ -282,6 +220,7 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 	state := e.currentState(cfg)
 	if !state.typing || state.edit != part {
 		state.typed = ""
+		state.periodPrefix = ""
 	}
 	state.typing = true
 	state.edit = part
@@ -291,29 +230,39 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 		return
 	}
 	if !isASCIIDigits(input) {
-		e.syncTextFields(cfg, state)
 		return
 	}
-	_, hi, digits := e.adapter.partBounds(part, cfg.twelve)
+	lo, hi, digits := e.adapter.partBounds(part, cfg.twelve)
 	state.typed += input
 	if len(state.typed) > digits {
-		e.syncTextFields(cfg, state)
 		return
 	}
 	number, err := strconv.Atoi(state.typed)
 	if err != nil || number > hi {
-		e.syncTextFields(cfg, state)
+		return
+	}
+	complete := len(state.typed) == digits || number*10 > hi
+	if complete && number < lo {
+		// Reject impossible values like "00" in 12-hour mode without storing a ghost zero.
+		state.typed = ""
+		state.typing = false
+		e.save(state)
+		return
+	}
+	if !complete && number < lo {
+		// Keep leading zero as pending text without writing an invalid numeric value into draft.
+		e.save(state)
 		return
 	}
 	state.draft.set(part, number)
-	if len(state.typed) == digits || number*10 > hi {
+	if complete {
 		state.typing = false
 		next := e.evaluate(cx, cfg, state, false)
-		e.save(cfg, next)
+		e.save(next)
 		e.move(cx, cfg, part, 1)
 		return
 	}
-	e.save(cfg, state)
+	e.save(state)
 }
 
 func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, state segmentFieldState, input string) {
@@ -321,13 +270,12 @@ func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, state segment
 	am := strings.HasPrefix(strings.ToLower(cfg.dates.DayPeriod(false)), candidate)
 	pm := strings.HasPrefix(strings.ToLower(cfg.dates.DayPeriod(true)), candidate)
 	if !am && !pm {
-		e.syncTextFields(cfg, state)
 		return
 	}
 	if am && pm {
 		state.draft[cldr.Period] = segmentValue{}
 		state.periodPrefix = candidate
-		e.save(cfg, state)
+		e.save(state)
 		return
 	}
 	pick := 1
@@ -338,7 +286,7 @@ func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, state segment
 	state.periodPrefix = ""
 	state.typing = false
 	next := e.evaluate(cx, cfg, state, false)
-	e.save(cfg, next)
+	e.save(next)
 	e.move(cx, cfg, cldr.Period, 1)
 }
 
@@ -348,7 +296,6 @@ func (e *segmentEngine) keyDown(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	}
 	key := logicalHorizontalKey(cx.LayoutDirection(), ev.Key)
 	if key == core.KeyLeft || key == core.KeyRight {
-		e.pending.clear(part)
 		delta := 1
 		if key == core.KeyLeft {
 			delta = -1
@@ -361,27 +308,34 @@ func (e *segmentEngine) keyDown(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	}
 	switch ev.Key {
 	case core.KeyUp, core.KeyDown:
-		e.pending.clear(part)
 		delta := 1
 		if ev.Key == core.KeyDown {
 			delta = -1
 		}
 		e.step(cx, cfg, part, delta)
 	case core.KeyBackspace, core.KeyDelete:
-		e.pending.clear(part)
 		e.erase(cx, cfg, part, ev.Key == core.KeyDelete)
 	case core.KeyEnter:
-		e.pending.clear(part)
-		state := e.currentState(cfg)
-		if !state.typing {
-			return false
-		}
-		state.typing = false
-		next := e.evaluate(cx, cfg, state, false)
-		e.save(cfg, next)
+		return e.commitOnEnter(cx, cfg)
 	default:
 		return false
 	}
+	return true
+}
+
+func (e *segmentEngine) commitOnEnter(cx *core.Cx, cfg segmentConfig) bool {
+	state := e.currentState(cfg)
+	if resolved, ok := e.resolveExactPeriod(state, cfg.dates); ok {
+		next := e.evaluate(cx, cfg, resolved, false)
+		e.save(next)
+		return true
+	}
+	if !state.typing {
+		return false
+	}
+	state.typing = false
+	next := e.evaluate(cx, cfg, state, false)
+	e.save(next)
 	return true
 }
 
@@ -445,7 +399,7 @@ func (e *segmentEngine) erase(cx *core.Cx, cfg segmentConfig, part cldr.DateFiel
 			next.typing = true
 		}
 	}
-	e.save(cfg, next)
+	e.save(next)
 }
 
 func eraseSourceText(state segmentFieldState, part cldr.DateField, value segmentValue, clearAll bool) string {
@@ -488,7 +442,7 @@ func (e *segmentEngine) step(cx *core.Cx, cfg segmentConfig, part cldr.DateField
 	}
 	state.draft.set(part, nextVal)
 	next := e.evaluate(cx, cfg, state, false)
-	e.save(cfg, next)
+	e.save(next)
 }
 
 func (e *segmentEngine) setPart(cx *core.Cx, cfg segmentConfig, part cldr.DateField, number int) bool {
@@ -503,7 +457,7 @@ func (e *segmentEngine) setPart(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	}
 	state.draft.set(part, number)
 	next := e.evaluate(cx, cfg, state, false)
-	e.save(cfg, next)
+	e.save(next)
 	return true
 }
 
@@ -535,24 +489,27 @@ func (e *segmentEngine) paste(cx *core.Cx, cfg segmentConfig, text string) bool 
 	if next.invalid {
 		return true
 	}
-	e.save(cfg, next)
+	e.save(next)
 	return true
 }
 
-func (e *segmentEngine) editEnd(cx *core.Cx, cfg segmentConfig, part cldr.DateField) {
-	e.pending.clear(part)
+func (e *segmentEngine) blur(cx *core.Cx, cfg segmentConfig) {
 	if !e.editable(cfg) {
 		return
 	}
-	focused := cx.FocusedNode()
-	inside := e.containsNode(cfg, focused)
+	inside := e.containsNode(cfg, cx.FocusedNode())
 	state := e.currentState(cfg)
+	if !inside {
+		if resolved, ok := e.resolveExactPeriod(state, cfg.dates); ok {
+			state = resolved
+		}
+	}
 	if !state.typing && state.periodPrefix == "" && !state.invalid && state.draft == e.adapter.fromISO(state.committed, cfg.twelve) {
 		return
 	}
 	state.typing = false
 	next := e.evaluate(cx, cfg, state, !inside)
-	e.save(cfg, next)
+	e.save(next)
 }
 
 func (e *segmentEngine) containsNode(cfg segmentConfig, id core.NodeID) bool {

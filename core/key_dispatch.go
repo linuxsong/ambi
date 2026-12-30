@@ -125,7 +125,7 @@ func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible
 
 func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
 	return !r.inActiveDispatchRevoked() &&
-		r.win.isVisibleActive() &&
+		r.win.canAcceptInputKind(r.activeInputKind) &&
 		r.win.actionDispatchReady() &&
 		r.win.hideGen == startHideGen &&
 		r.win.deactivateGen == startDeactivateGen &&

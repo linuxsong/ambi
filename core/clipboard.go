@@ -1238,24 +1238,7 @@ func (a *App) ReadClipboard(ctx context.Context, want DataFormat, done func(Data
 }
 
 func (a *App) ensureClipboardWatcherAttached() {
-	if a.plat == nil || a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
-		return
-	}
-	plat := a.plat
-	w, ok := plat.(platform.ClipboardWatcher)
-	if !ok {
-		return
-	}
-	a.clipboard.watcherAttached = true
-	w.WatchClipboard(a.onPlatformClipboardChanged)
-	if a.plat != plat {
-		w.WatchClipboard(nil)
-		return
-	}
-	if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
-		a.clipboard.watcherAttached = false
-		w.WatchClipboard(nil)
-	}
+	a.attachNativeClipboardWatcher()
 }
 
 // OnClipboardChange subscribes to clipboard format-change notifications on the
@@ -1286,10 +1269,7 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 				}
 			}
 			if len(a.clipboard.changeSubs) == 0 && a.clipboard.watcherAttached {
-				a.clipboard.watcherAttached = false
-				if w, ok := a.plat.(platform.ClipboardWatcher); ok {
-					w.WatchClipboard(nil)
-				}
+				a.detachNativeClipboardWatcher()
 			}
 		})
 	}

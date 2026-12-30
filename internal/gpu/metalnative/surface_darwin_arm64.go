@@ -740,21 +740,37 @@ func (d *Device) ReleaseSurface(surface webgpu.Surface) {
 	detached.release(d.rt)
 }
 
+func (d *Device) finishPresentCompleting() {
+	d.present.mu.Lock()
+	d.present.completing--
+	if !d.present.busyLocked() {
+		d.present.cond.Broadcast()
+	}
+	d.present.mu.Unlock()
+}
+
 func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	var d *Device
+	var completing bool
 	defer func() {
 		if r := recover(); r != nil {
 			platform.CatchActiveFFIPanic(r)
+		}
+		if d != nil {
+			if completing {
+				d.finishPresentCompleting()
+			}
+			d.activeHandlers.Done()
 		}
 	}()
 	if block == nil {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
-	d := retainActiveDevice(devID)
+	d = retainActiveDevice(devID)
 	if d == nil {
 		return
 	}
-	defer d.activeHandlers.Done()
 
 	var status uint64
 	var errCode int64
@@ -765,10 +781,14 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
 		}
 	}
-	d.handlePresentCompletion(epoch, seq, status, errCode, errDesc)
+	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, &completing)
 }
 
 func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int64, errDesc string) {
+	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, nil)
+}
+
+func (d *Device) handlePresentCompletionCore(epoch, seq, status uint64, errCode int64, errDesc string, deferCompleting *bool) {
 	d.present.mu.Lock()
 	if d.present.closed || epoch != d.epoch {
 		d.present.mu.Unlock()
@@ -782,18 +802,14 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 	// Keep presentTracker busy until fault latching and native releases finish
 	// so WaitIdle cannot return before completion effects become visible.
 	d.present.completing++
+	if deferCompleting != nil {
+		*deferCompleting = true
+	}
 	d.present.mu.Unlock()
 
-	defer func() {
-		d.rt.release(item.drawable)
-		d.rt.release(item.cb)
-		d.present.mu.Lock()
-		d.present.completing--
-		if !d.present.busyLocked() {
-			d.present.cond.Broadcast()
-		}
-		d.present.mu.Unlock()
-	}()
+	if deferCompleting == nil {
+		defer d.finishPresentCompleting()
+	}
 
 	if h := testSurfaceHooks.Load(); h != nil && h.beforePresentFinish != nil {
 		h.beforePresentFinish()
@@ -808,6 +824,12 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 			desc = fmt.Sprintf("present command buffer finished with status %d", status)
 		}
 		d.recordCompletionFault(completionFault{stage: stage, errCode: errCode, errDesc: desc})
+	}
+	// Only release native ObjC handles on normal completion while FFI fatal is clear
+	// so panic unwind never emits objc_msgSend before CatchActiveFFIPanic latches.
+	if !platform.ActiveFFITripped() {
+		d.rt.release(item.drawable)
+		d.rt.release(item.cb)
 	}
 }
 

@@ -418,7 +418,7 @@ func (a *App) isAlive() bool {
 		return false
 	}
 	a.postMu.Lock()
-	alive := a.lifeState != appClosed
+	alive := a.lifeState != appClosed && !a.closingFinalized
 	a.postMu.Unlock()
 	return alive
 }

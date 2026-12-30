@@ -786,9 +786,13 @@ func unregisterDevice(devID uint64) {
 }
 
 func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	var d *Device
 	defer func() {
 		if r := recover(); r != nil {
 			platform.CatchActiveFFIPanic(r)
+		}
+		if d != nil {
+			d.activeHandlers.Done()
 		}
 	}()
 	if block == nil {
@@ -796,11 +800,10 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
 
-	d := retainActiveDevice(devID)
+	d = retainActiveDevice(devID)
 	if d == nil {
 		return
 	}
-	defer d.activeHandlers.Done()
 
 	if gatePtr := testCompletionGate.Load(); gatePtr != nil && *gatePtr != nil {
 		(*gatePtr)(devID, epoch, seq, d.closeCh)

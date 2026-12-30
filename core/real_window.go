@@ -107,6 +107,10 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, err
 	}
+	if opts.Parent != nil && !isValidRealWindowParent(a, opts.Parent) {
+		h.requestZeroWindowSettle(false, h.winOpenGen)
+		return nil, errInvalidWindowParent
+	}
 
 	rawW := normPositiveOrDefault(opts.Width, defaultHeadlessWidth)
 	rawH := normPositiveOrDefault(opts.Height, defaultHeadlessHeight)
@@ -173,7 +177,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	if opts.Parent != nil {
 		platOpts.Parent = opts.Parent.plat
 	}
-	plat, permit := a.acquirePlatformOutbound()
+	plat, permit := a.admitPlatformOutbound()
 	if permit != outboundNative {
 		h.requestZeroWindowSettle(false, h.winOpenGen)
 		return nil, errRealHostNotRunning
@@ -190,14 +194,18 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 
 	w.plat = pw
-	if wh.state != realWinOpening || h.isStopping() {
-		wh.abortOpening(pw, false)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			wh.abortOpening(pw, wh.surface != nil)
+		}
+	}()
+	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
 
 	lw, lh, sc := pw.Size()
-	if !ffiOutboundAllowed() {
-		wh.abortOpening(pw, false)
+	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
 	if lw > 0 && isFinite(lw) {
@@ -209,16 +217,14 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	pipe.viewScale = normalizeScale(sc)
 	w.commitWindowScale(pipe.viewScale)
 	physW, physH := snapshotWindowPhysSize(pw, pipe.viewWidth, pipe.viewHeight, pipe.viewScale)
-	if !ffiOutboundAllowed() {
-		wh.abortOpening(pw, false)
+	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
 	wh.physWidth, wh.physHeight = physW, physH
 	pipe.physWidth, pipe.physHeight = physW, physH
 
 	target := pw.Target()
-	if !ffiOutboundAllowed() {
-		wh.abortOpening(pw, false)
+	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
 	wh.targetKind = target.Kind
@@ -229,17 +235,14 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return serr
 	})
 	if !ffiOutboundAllowed() {
-		wh.abortOpening(pw, false)
 		return nil, errWindowClosedDuringOpen
 	}
 	if err != nil {
-		wh.abortOpening(pw, false)
 		return nil, err
 	}
 
 	wh.surface = surf
-	if wh.state != realWinOpening || h.isStopping() {
-		wh.abortOpening(pw, true)
+	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
 	if physW > 0 && physH > 0 {
@@ -256,6 +259,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	a.drainableWinCount++
 	a.postMu.Unlock()
 	a.windows = append(a.windows, w)
+	handedOff = true
 
 	committed := false
 	defer func() {
@@ -498,14 +502,22 @@ func (wh *realWindowHost) handleClosed() {
 
 	// ADR-066 paired active-change notification before closing if previously active
 	// (including reentrant close triggered during setActive(false) before notify).
+	// Isolate panics so Surface release and destroyCore ALWAYS execute and never
+	// leave a live Surface behind for a subsequent Device teardown UAF.
+	var activePanic any
 	if !wh.rollbackInProgress {
-		if w.active {
-			w.setActive(false)
-		} else if w.meta.lastReportedActive {
-			w.notifyOnActiveChange(false)
-		}
+		activePanic = callRecover(func() {
+			if w.active {
+				w.setActive(false)
+			} else if w.meta.lastReportedActive {
+				w.notifyOnActiveChange(false)
+			}
+		})
 		if !ffiOutboundAllowed() {
 			wh.state = realWinClosed
+			if activePanic != nil {
+				panic(activePanic)
+			}
 			return
 		}
 	}
@@ -514,12 +526,15 @@ func (wh *realWindowHost) handleClosed() {
 	wh.releaseSurfaceWithDeferredDestroy()
 	if !ffiOutboundAllowed() {
 		wh.state = realWinClosed
+		if activePanic != nil {
+			panic(activePanic)
+		}
 		return
 	}
 
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
-		if unwinding || !a.admitUserCallback() {
+		if unwinding || activePanic != nil || !a.admitUserCallback() {
 			return
 		}
 		if !wh.rollbackInProgress && w.meta.onClosed != nil {
@@ -548,14 +563,22 @@ func (wh *realWindowHost) handleClosed() {
 	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
 	// Refresh snapGen immediately before removeWindow so temporary windows opened and
 	// closed during deferred OnUnmount teardown do not block zero-window GPU release.
+	var destroyPanic any
 	if !w.closed {
-		w.destroyCore(windowDestroyHooks{
-			beforeRemoveWindow: func() { snapGen = h.winOpenGen },
-			afterFinalize:      finishClosed,
+		destroyPanic = callRecover(func() {
+			w.destroyCore(windowDestroyHooks{
+				beforeRemoveWindow: func() { snapGen = h.winOpenGen },
+				afterFinalize:      finishClosed,
+			})
 		})
-		return
+	} else {
+		destroyPanic = callRecover(func() {
+			finishClosed(activePanic != nil)
+		})
 	}
-	finishClosed(false)
+	if merged := mergePanic(activePanic, destroyPanic); merged != nil {
+		panic(merged)
+	}
 }
 
 func (wh *realWindowHost) isOccluded() bool {
@@ -570,6 +593,10 @@ func (wh *realWindowHost) isOccluded() bool {
 		return occ.Occluded()
 	}
 	return false
+}
+
+func (wh *realWindowHost) openingAborted() bool {
+	return !ffiOutboundAllowed() || wh.state != realWinOpening || wh.appHost.isStopping()
 }
 
 func (wh *realWindowHost) isOpen() bool {
@@ -724,6 +751,14 @@ func (wh *realWindowHost) handleFocusChanged(focused bool) {
 	})
 }
 
+func (wh *realWindowHost) canStartFrameNow() bool {
+	if wh == nil || wh.win == nil || wh.surfaceOpDepth > 0 {
+		return false
+	}
+	_, blocked := frameStartBlockedPhase(wh.win.app, wh.win.pipeline)
+	return !blocked
+}
+
 func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
@@ -732,6 +767,10 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	wh.frameRequested = false
 	if info.ContentLost {
 		wh.presentDirty |= presentDirtyFrame
+	}
+	if !wh.canStartFrameNow() {
+		wh.onNeedsFrame()
+		return
 	}
 
 	wh.beginTx()

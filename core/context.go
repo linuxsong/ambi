@@ -174,34 +174,78 @@ func checkReadAllowed(rc ReadContext, op string) {
 	}
 }
 
+func isProducingFrame(app *App, p *framePipeline) bool {
+	return (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame)
+}
+
 func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	if app != nil {
 		checkWriteAllowed(app, op)
 	}
-	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
+	if isProducingFrame(app, p) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
 	}
 }
 
-func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
-	checkWindowRunAllowed(app, p, op)
+// frameStartBlockedPhaseCore reports the blocking phase name when starting a
+// frame is forbidden by lifecycle/reentry invariants. Shared SSOT between
+// checkFrameStartAllowedCore and realWindowHost.canStartFrameNow.
+func frameStartBlockedPhaseCore(app *App, p *framePipeline) (string, bool) {
+	if app != nil {
+		if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+			return eff.String(), true
+		}
+		if app.isVerifyReadOnly() {
+			return phaseVerifyReadOnly.String(), true
+		}
+		switch eff := app.effectivePhase(); eff {
+		case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly, phaseDisposing, phaseMutatingInPlace:
+			return eff.String(), true
+		default:
+		}
+	}
+	if isProducingFrame(app, p) {
+		return "producingFrame", true
+	}
 	if app != nil {
 		if eff := app.effectivePhase(); eff != phaseIdle {
-			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+			return eff.String(), true
 		}
 	}
 	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
-		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
+		return phaseDraining.String(), true
 	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
-		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
+		return "Window.Run", true
+	}
+	return "", false
+}
+
+func frameStartBlockedPhase(app *App, p *framePipeline) (string, bool) {
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		return phase, true
+	}
+	if app != nil && app.frameTurnDepth > 0 {
+		return "frameTurn", true
+	}
+	return "", false
+}
+
+func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 
 func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
-	checkFrameStartAllowedCore(app, p, op)
-	if app != nil && app.frameTurnDepth > 0 {
-		panic(lifecyclePhaseError{op: op, phase: "frameTurn"})
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhase(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 

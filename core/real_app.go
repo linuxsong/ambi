@@ -114,6 +114,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	presented := false
 	aborted := false
 	skippedNoPres := false
+	reconfigNeeded := false
 
 	ran := wh.withSurfaceOp(func(surf renderSurface) {
 		var pc platform.PresentationController
@@ -150,22 +151,39 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 			return
 		}
 		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
-			cfgErr = surf.Configure(wh.physWidth, wh.physHeight)
+			cfgW, cfgH := wh.physWidth, wh.physHeight
+			cfgErr = surf.Configure(cfgW, cfgH)
 			if cfgErr != nil || !ffiOutboundAllowed() {
 				return
 			}
-			wh.presentDirty &^= presentDirtySurfaceConfig
 			// Abort check #2 (after Configure): protects synchronous Closed/Terminate before Render.
 			if wh.shouldAbortFrame() {
 				aborted = true
 				return
 			}
+			if wh.physWidth != cfgW || wh.physHeight != cfgH {
+				// Physical size changed during Configure: preserve presentDirtySurfaceConfig
+				// and defer Render until the next frame reconfigures at the new size.
+				reconfigNeeded = true
+				return
+			}
+			wh.presentDirty &^= presentDirtySurfaceConfig
 		}
 
 		wh.nextSubID++
 		subID := wh.nextSubID
 		surf.SetNextPresentation(pf)
 		surf.SetNextFrame(subID)
+		// Consume presentDirtyFrame before Render so synchronous Resized or
+		// Frame(ContentLost: true) arriving during Render or CompletePresent
+		// re-sets presentDirtyFrame and survives this submission.
+		consumedDirtyFrame := wh.presentDirty&presentDirtyFrame != 0
+		wh.presentDirty &^= presentDirtyFrame
+		defer func() {
+			if consumedDirtyFrame && !presented {
+				wh.presentDirty |= presentDirtyFrame
+			}
+		}()
 		renderErr = surf.Render(sc, raster)
 		if renderErr == nil && ffiOutboundAllowed() {
 			presented = true
@@ -179,12 +197,18 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	if !ran || skippedNoPres {
 		return
 	}
-	if cfgErr != nil {
-		wh.handleRenderError(cfgErr, true)
+	// Check abort/closing/stopping BEFORE cfgErr, reconfigNeeded, and renderErr
+	// so synchronous Closed/Terminate surface errors never trigger handleFatalGPUError.
+	if aborted || wh.shouldAbortFrame() {
+		wh.needsDeferredWake = false
 		return
 	}
-	if aborted {
-		wh.needsDeferredWake = false
+	if reconfigNeeded {
+		wh.needsDeferredWake = true
+		return
+	}
+	if cfgErr != nil {
+		wh.handleRenderError(cfgErr, true)
 		return
 	}
 	if renderErr != nil {
@@ -192,7 +216,6 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		return
 	}
 	wh.presentedFrames++
-	wh.presentDirty &^= presentDirtyFrame
 	wh.skipStreak = 0
 }
 
@@ -828,7 +851,9 @@ func (h *realAppHost) onPlatformShutdownHook() {
 	} else {
 		h.closePumpGate()
 	}
-	h.awaitPumpQuiescent()
+	if ffiOutboundAllowed() {
+		h.awaitPumpQuiescent()
+	}
 }
 
 func (h *realAppHost) shutdownSync() {
@@ -981,6 +1006,10 @@ func (a *App) Windows() []*Window {
 	return out
 }
 
+func isValidRealWindowParent(a *App, p *Window) bool {
+	return p != nil && p.app == a && !p.closed && !p.headless && p.plat != nil && p.host != nil && p.host.state == realWinOpen
+}
+
 // OpenWindow creates and attaches a real native window belonging to a.
 // Validation failures return (nil, err) without reporting through App.OnError.
 func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
@@ -994,11 +1023,8 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 	if !a.canAcceptWindow() {
 		return nil, errAppClosed
 	}
-	if opts.Parent != nil {
-		p := opts.Parent
-		if p.app != a || p.closed || p.headless || p.plat == nil || p.host == nil || p.host.state != realWinOpen {
-			return nil, errInvalidWindowParent
-		}
+	if opts.Parent != nil && !isValidRealWindowParent(a, opts.Parent) {
+		return nil, errInvalidWindowParent
 	}
 	h := a.host.Load()
 	if h == nil || a.plat == nil || h.isStopping() || h.zeroWinSettling {
@@ -1036,6 +1062,10 @@ func (w *Window) Closed() bool {
 	return w == nil || w.closed
 }
 
+func (w *Window) isRealHostUnavailable() bool {
+	return w.host != nil && (!w.host.isOpen() || w.host.appHost.isStopping())
+}
+
 // Activate shows w if hidden and asks the window system to focus it.
 func (w *Window) Activate() {
 	if w == nil {
@@ -1045,6 +1075,9 @@ func (w *Window) Activate() {
 	if w.closed || !ffiOutboundAllowed() {
 		return
 	}
+	if w.isRealHostUnavailable() {
+		return
+	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
 	if w.hidden {
 		w.show()
@@ -1052,7 +1085,7 @@ func (w *Window) Activate() {
 	if w.closed {
 		return
 	}
-	pw, permit := w.acquireWindowOutbound()
+	pw, permit := w.admitWindowOutbound()
 	switch permit {
 	case outboundAborted:
 		return
@@ -1072,12 +1105,15 @@ func (w *Window) Hide() {
 	if w.closed || !ffiOutboundAllowed() {
 		return
 	}
+	if w.isRealHostUnavailable() {
+		return
+	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
 	w.hide()
 	if w.closed {
 		return
 	}
-	if pw, permit := w.acquireWindowOutbound(); permit == outboundNative {
+	if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
 		pw.Hide()
 	}
 }
@@ -1398,6 +1434,47 @@ func (a *App) launchNativeSaveDialog(
 	plat.SaveFile(entry.panelCtx, platOpts, func(path string, err error) {
 		a.onFileDialogSavePathCallback(entry, path, err)
 	})
+}
+
+func (a *App) attachNativeClipboardWatcher() {
+	if a == nil || a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
+		return
+	}
+	plat, permit := a.admitPlatformOutbound()
+	if permit != outboundNative {
+		return
+	}
+	w, ok := plat.(platform.ClipboardWatcher)
+	if !ok {
+		return
+	}
+	a.clipboard.watcherAttached = true
+	w.WatchClipboard(a.onPlatformClipboardChanged)
+	if !ffiOutboundAllowed() {
+		return
+	}
+	if a.currentPlatform() != plat {
+		w.WatchClipboard(nil)
+		return
+	}
+	if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
+		a.clipboard.watcherAttached = false
+		w.WatchClipboard(nil)
+	}
+}
+
+func (a *App) detachNativeClipboardWatcher() {
+	if a == nil || !a.clipboard.watcherAttached {
+		return
+	}
+	a.clipboard.watcherAttached = false
+	plat, permit := a.acquirePlatformOutbound()
+	if permit != outboundNative {
+		return
+	}
+	if w, ok := plat.(platform.ClipboardWatcher); ok {
+		w.WatchClipboard(nil)
+	}
 }
 
 func (a *App) detachNativeClipboardOnClose() any {

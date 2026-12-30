@@ -465,7 +465,7 @@ func TestTrueEngineeringFixesCommit1(t *testing.T) {
 					reqBefore, fw.requestFrameCnt, w.host.needsDeferredWake)
 			}
 
-			// 2. finishFrameTx panic unwind: RequestFrame increment MUST be 0, needsDeferredWake cleared.
+			// 2. finishFrameTx panic unwind during Build: RequestFrame increment MUST be 0, needsDeferredWake cleared.
 			panicInBuild = true
 			reqBefore = fw.requestFrameCnt
 			a.Post(func() { count.Set(count.Peek() + 1) })
@@ -482,6 +482,29 @@ func TestTrueEngineeringFixesCommit1(t *testing.T) {
 					reqBefore, fw.requestFrameCnt, w.host.needsDeferredWake)
 			}
 			panicInBuild = false
+
+			// 3. P1-8: finishFrameTx panic unwind directly inside drainAppWork AFTER mutating
+			//    subscribed count (leaving needsDeferredWake == true when entering finishFrameTx(false)).
+			reqBefore = fw.requestFrameCnt
+			a.Post(func() {
+				count.Set(count.Peek() + 1)
+				if !w.host.needsDeferredWake {
+					t.Error("expected subscribed count.Set during drainAppWork to set needsDeferredWake=true")
+				}
+				panic("drain-in-frame-boom")
+			})
+			var p3 any
+			func() {
+				defer func() { p3 = recover() }()
+				fw.h.Frame(platform.FrameInfo{})
+			}()
+			if p3 != "drain-in-frame-boom" {
+				t.Fatalf("p3 = %#v, want drain-in-frame-boom", p3)
+			}
+			if fw.requestFrameCnt != reqBefore || w.host.needsDeferredWake {
+				t.Fatalf("finishFrameTx drainAppWork panic leaked RequestFrame/deferredWake: before=%d after=%d deferred=%v",
+					reqBefore, fw.requestFrameCnt, w.host.needsDeferredWake)
+			}
 			return nil
 		})
 		if err != nil {
@@ -502,20 +525,31 @@ func TestTrueEngineeringFixesCommit1(t *testing.T) {
 		count := NewState(0)
 		var lastBuilt int
 		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
-			_, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+			w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
 				lastBuilt = count.Get(cx)
 				return Div()
 			}))
 			if werr != nil {
 				return werr
 			}
-			// Enqueue a state mutation BEFORE the very first Frame so drainAppWork runs inside
-			// runFrameBody and dirties the tree (setting needsDeferredWake = true during txDepth==1).
+			// P1-8: Run initial frame FIRST so Func subscribes to count (lastBuilt == 0).
+			fw.h.Frame(platform.FrameInfo{})
+			if lastBuilt != 0 {
+				t.Fatalf("initial lastBuilt = %d, want 0", lastBuilt)
+			}
+
+			// Enqueue a mutation on subscribed count; drainAppWork inside runFrameBody sets
+			// needsDeferredWake = true during txDepth == 1, which runFrameBody MUST clear before p.runFrame().
+			var sawDeferredWakeInDrain bool
 			a.Post(func() {
 				count.Set(42)
+				sawDeferredWakeInDrain = w.host.needsDeferredWake
 			})
 			reqBefore := fw.requestFrameCnt
 			fw.h.Frame(platform.FrameInfo{})
+			if !sawDeferredWakeInDrain {
+				t.Fatal("expected subscribed count.Set during drainAppWork to arm needsDeferredWake")
+			}
 			if lastBuilt != 42 {
 				t.Fatalf("lastBuilt = %d, want 42", lastBuilt)
 			}

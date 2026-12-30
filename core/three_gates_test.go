@@ -697,9 +697,16 @@ func TestSetupFailureLockFreeQuitAndMonotonicStopPhase(t *testing.T) {
 		defer platform.EndActiveFFIGuard(g)
 
 		app := NewApp()
+		var aliveInDrop, aliveInHook bool
+		if !app.postExternalWithDrop(func() {}, func() {
+			aliveInDrop = app.isAlive()
+		}) {
+			t.Fatal("postExternalWithDrop failed before finishCloseApp")
+		}
 		var secondHookRan bool
 		if _, err := corebridge.AppBridge(app).AttachAgentHook(&threeGatesAgentHook{
 			onClosing: func() {
+				aliveInHook = app.isAlive()
 				g.Catch("ffi-during-finish-close-step2")
 			},
 		}); err != nil {
@@ -717,6 +724,10 @@ func TestSetupFailureLockFreeQuitAndMonotonicStopPhase(t *testing.T) {
 
 		if secondHookRan {
 			t.Fatal("second OnAppClosing hook ran after FFI trip in Step 2")
+		}
+		if aliveInDrop || aliveInHook || app.isAlive() {
+			t.Fatalf("isAlive() must be false once closingFinalized is set: drop=%v hook=%v after=%v",
+				aliveInDrop, aliveInHook, app.isAlive())
 		}
 		app.postMu.Lock()
 		life := app.lifeState

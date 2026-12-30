@@ -729,4 +729,112 @@ func TestOutboundPermitZeroValueFailClosedAndGateCoverage(t *testing.T) {
 			t.Fatal("withGPUOpVoid ran after fatal")
 		}
 	})
+
+	t.Run("ClipboardWatcherHostPrimitivesAdmissionAndTeardown", func(t *testing.T) {
+		// 1. FFI fatal and stopping realAppHost both block attachNativeClipboardWatcher.
+		func() {
+			defer platform.ResetProcessFFIFatalForTest()
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g)
+			defer platform.EndActiveFFIGuard(g)
+
+			spy := newFFIGateSpyPlatform()
+			app := NewApp()
+			app.attachPlatform(spy)
+			spy.watchClipboardCalls = 0
+			g.Catch("ffi-before-clipboard-watch")
+			unsub := app.OnClipboardChange(func(DataFormat) {})
+			unsub()
+			if spy.watchClipboardCalls != 0 {
+				t.Fatalf("WatchClipboard called %d times under FFI fatal, want 0", spy.watchClipboardCalls)
+			}
+		}()
+
+		// 2. WatchClipboard(cb) tripping FFI fatal during rebind/unsubscribe MUST NOT emit rollback WatchClipboard(nil).
+		func() {
+			defer platform.ResetProcessFFIFatalForTest()
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g)
+			defer platform.EndActiveFFIGuard(g)
+
+			spy := newFFIGateSpyPlatform()
+			app := NewApp()
+			app.attachPlatform(spy)
+			spy.watchClipboardCalls = 0
+			var nilDetachCalls int
+			spy.onWatchClipboard = func(fn func()) {
+				if fn != nil {
+					// Simulate rebind/empty subs + FFI trip inside WatchClipboard(cb).
+					app.setPlatformLocked(nil)
+					g.Catch("ffi-during-watch-clipboard-attach")
+				} else {
+					nilDetachCalls++
+				}
+			}
+			_ = app.OnClipboardChange(func(DataFormat) {})
+			if spy.watchClipboardCalls != 1 || nilDetachCalls != 0 {
+				t.Fatalf("WatchClipboard rollback leaked after FFI trip: total=%d nilDetach=%d, want 1/0",
+					spy.watchClipboardCalls, nilDetachCalls)
+			}
+		}()
+
+		// 3. Stopping realAppHost (hostTerminateDeferred):
+		//    - new subscribe (attachNativeClipboardWatcher) is blocked (0 WatchClipboard calls);
+		//    - unsubscribe of an already-attached watcher (detachNativeClipboardWatcher) STILL detaches;
+		//    - unsubscribe under FFI fatal emits 0 WatchClipboard(nil).
+		stopSpy := newFFIGateSpyPlatform()
+		gpuBE := &fakeGPUBackend{}
+		hostedApp := NewApp()
+		err := hostedApp.runWithPlatform(stopSpy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			unsub1 := a.OnClipboardChange(func(DataFormat) {})
+			var attachCalls, detachCalls int
+			stopSpy.onWatchClipboard = func(fn func()) {
+				if fn != nil {
+					attachCalls++
+				} else {
+					detachCalls++
+				}
+			}
+			a.host.Load().requestDeferredTerminate()
+
+			// Unsubscribing the last active watcher under normal stopping still detaches.
+			unsub1()
+			if detachCalls != 1 {
+				t.Fatalf("detachNativeClipboardWatcher under stopping host = %d, want 1", detachCalls)
+			}
+			// Re-subscribing under stopping host is rejected by Admission primitive.
+			unsub2 := a.OnClipboardChange(func(DataFormat) {})
+			unsub2()
+			if attachCalls != 0 || detachCalls != 1 {
+				t.Fatalf("stopping host leaked watcher calls: attach=%d detach=%d, want 0/1", attachCalls, detachCalls)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+
+		// 3b. Unsubscribe under FFI fatal must NOT emit WatchClipboard(nil).
+		func() {
+			defer platform.ResetProcessFFIFatalForTest()
+			g := platform.NewFFIGuard(nil)
+			defer g.DisarmWatchdog()
+			platform.BeginActiveFFIGuard(g)
+			defer platform.EndActiveFFIGuard(g)
+
+			fatalSpy := newFFIGateSpyPlatform()
+			app := NewApp()
+			app.attachPlatform(fatalSpy)
+			unsub := app.OnClipboardChange(func(DataFormat) {})
+			fatalSpy.watchClipboardCalls = 0
+			g.Catch("ffi-before-clipboard-unsub")
+			unsub()
+			if fatalSpy.watchClipboardCalls != 0 {
+				t.Fatalf("detachNativeClipboardWatcher called WatchClipboard(nil) %d times after FFI fatal",
+					fatalSpy.watchClipboardCalls)
+			}
+		}()
+	})
 }

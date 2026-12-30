@@ -227,7 +227,7 @@ func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
 			return nil
 		}))
 		w, err := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, Column(
-			Div().Style(NewStyle().Width(120).Height(40).Cursor(CursorPointer).Build()).
+			Div().ID("q7-btn").Style(NewStyle().Width(120).Height(40).Cursor(CursorPointer).Build()).
 				OnClick(func(*Cx) { clicked++ }).
 				Action(act),
 			Div().Style(NewStyle().Width(120).Height(40).Build()).OnWheel(func(_ *Cx, _ WheelEvent) bool {
@@ -255,12 +255,18 @@ func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
 			t.Fatalf("unfocused hover cursor = (%v, %v, plat=%v), want CursorPointer", cur, ready, fw.lastCursor)
 		}
 
-		// Pointer click invokes OnClick while unfocused, but semantic Action stays
-		// gated by isVisibleActive() per D4668 Q7=A.
+		// Pointer click invokes both OnClick and bound .Action(act) while unfocused
+		// per D4668 Q7=A; Accessibility semantic actions remain gated by isVisibleActive().
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
-		if clicked != 1 || actionHits != 0 {
-			t.Fatalf("unfocused real click/action = (%d, %d), want (1, 0)", clicked, actionHits)
+		if clicked != 1 || actionHits != 1 {
+			t.Fatalf("unfocused real click/action = (%d, %d), want (1, 1)", clicked, actionHits)
+		}
+		if w.performSemanticAction("q7-btn", "activate", "") {
+			t.Fatal("unfocused Accessibility semantic action must be rejected")
+		}
+		if clicked != 1 || actionHits != 1 {
+			t.Fatalf("unfocused semantic action mutated counters = (%d, %d), want (1, 1)", clicked, actionHits)
 		}
 
 		// Scroll delivers while unfocused.
@@ -279,12 +285,15 @@ func TestRealWindowUnfocusedPointerScrollAndCursorQ7(t *testing.T) {
 			t.Fatalf("unfocused Key/Text/Paste leaked: keyHits=%d text=%q", keyHits, state.Text(nil))
 		}
 
-		// Once focused, semantic Action activation and Key/Text deliver normally.
+		// Once focused, pointer click, Accessibility semantic action, and Key/Text all deliver normally.
 		fw.h.FocusChanged(true)
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerDown, Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, Primary: true, X: 20, Y: 20})
 		fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerUp, Button: platform.PointerButtonPrimary, Primary: true, X: 20, Y: 20})
-		if clicked != 2 || actionHits != 1 {
-			t.Fatalf("focused real click/action = (%d, %d), want (2, 1)", clicked, actionHits)
+		if clicked != 2 || actionHits != 2 {
+			t.Fatalf("focused real click/action = (%d, %d), want (2, 2)", clicked, actionHits)
+		}
+		if !w.performSemanticAction("q7-btn", "activate", "") || clicked != 3 || actionHits != 3 {
+			t.Fatalf("focused semantic action mismatch: clicked=%d actionHits=%d, want 3/3", clicked, actionHits)
 		}
 		w.requestFocusNode(fieldRef.NodeID())
 		fw.h.Frame(platform.FrameInfo{})
@@ -1211,4 +1220,219 @@ func TestRealHostGPUContextBackendSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform with webgputest: %v", err)
 	}
+}
+
+// TestR1UnfocusedRealWindowPointerActionActivationQ7 verifies P1-1:
+// visible unfocused real windows dispatch .Action(call) on pointer click
+// (D4668 Q7=A) while keyboard activation still requires window focus.
+func TestR1UnfocusedRealWindowPointerActionActivationQ7(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var fw *fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		return fw, nil
+	}
+
+	act := NewAction("r1.q7.unfocused.click", Interact)
+	actOnly := NewAction("r1.q7.unfocused.action_only", Interact)
+	var actionCalls, clickCalls, actionOnlyCalls int
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120},
+			Column(
+				Div().
+					Focusable(true).
+					Style(NewStyle().Width(200).Height(60).Build()).
+					OnClick(func(*Cx) { clickCalls++ }).
+					Action(act).
+					On(act.Handle(func(*Cx) error {
+						actionCalls++
+						return nil
+					})),
+				Div().
+					Style(NewStyle().Width(200).Height(60).Build()).
+					Action(actOnly).
+					On(actOnly.Handle(func(*Cx) error {
+						actionOnlyCalls++
+						return nil
+					})),
+			),
+		)
+		if err != nil {
+			return err
+		}
+		fw.h.Frame(platform.FrameInfo{})
+		if w.Active() {
+			t.Fatal("expected newly opened real window to start unfocused")
+		}
+
+		// 1. Unfocused visible real window: keyboard Enter must NOT trigger Action.
+		fw.h.Key(platform.KeyEvent{Key: "Enter", Down: true})
+		if actionCalls != 0 {
+			t.Fatalf("keyboard Enter triggered Action on unfocused real window: %d", actionCalls)
+		}
+
+		// 2. Unfocused visible real window: pointer click MUST trigger both OnClick and Action.
+		fw.h.Pointer(platform.PointerEvent{
+			Phase: platform.PointerDown, Type: platform.PointerMouse, Primary: true,
+			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 40, Y: 30,
+		})
+		fw.h.Pointer(platform.PointerEvent{
+			Phase: platform.PointerUp, Type: platform.PointerMouse, Primary: true,
+			Button: platform.PointerButtonPrimary, X: 40, Y: 30,
+		})
+		if clickCalls != 1 || actionCalls != 1 {
+			t.Fatalf("unfocused real window pointer click mismatch: click=%d action=%d, want 1/1", clickCalls, actionCalls)
+		}
+
+		// 3. Action-only node (no OnClick) also activates on unfocused pointer click.
+		fw.h.Pointer(platform.PointerEvent{
+			Phase: platform.PointerDown, Type: platform.PointerMouse, Primary: true,
+			Button: platform.PointerButtonPrimary, Buttons: platform.PointerButtonsPrimary, X: 40, Y: 90,
+		})
+		fw.h.Pointer(platform.PointerEvent{
+			Phase: platform.PointerUp, Type: platform.PointerMouse, Primary: true,
+			Button: platform.PointerButtonPrimary, X: 40, Y: 90,
+		})
+		if actionOnlyCalls != 1 {
+			t.Fatalf("unfocused real window action-only click mismatch: %d, want 1", actionOnlyCalls)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}
+
+// TestR1ConfigureResizedReconfigAndSyncAbortNoFatal verifies P1-2 and P1-3:
+//   - P1-2: If physical size changes during Surface.Configure, presentDirtySurfaceConfig
+//     is preserved, Render is skipped for the stale size, and the next Frame reconfigures.
+//   - P1-3: If Surface.Configure or Surface.Render synchronously triggers Closed or
+//     Terminate and returns a surface/device error, configureAndPresent exits on abort
+//     WITHOUT calling handleFatalGPUError or killing healthy sibling windows.
+func TestR1ConfigureResizedReconfigAndSyncAbortNoFatal(t *testing.T) {
+	t.Run("P1_2_SizeChangedDuringConfigureDefersRenderAndReconfiguresNextFrame", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+			if err != nil {
+				return err
+			}
+			surf := gpuBE.surfaces[0]
+			resizedDuringCfg := false
+			surf.onConfigure = func(width, height int) error {
+				if !resizedDuringCfg {
+					resizedDuringCfg = true
+					// Synchronously resize during Configure so configured (200x120) is stale.
+					fw.h.Resized(400, 300, 1)
+				}
+				return nil
+			}
+			reqBefore := fw.requestFrameCnt
+			fw.h.Frame(platform.FrameInfo{})
+			if !resizedDuringCfg {
+				t.Fatal("expected onConfigure to run")
+			}
+			if surf.renderCnt != 0 || w.host.presentedFrames != 0 {
+				t.Fatalf("stale-size Configure proceeded to Render: renderCnt=%d presented=%d",
+					surf.renderCnt, w.host.presentedFrames)
+			}
+			if w.host.presentDirty&presentDirtySurfaceConfig == 0 {
+				t.Fatal("presentDirtySurfaceConfig was cleared despite size changing during Configure")
+			}
+			if fw.requestFrameCnt != reqBefore+1 {
+				t.Fatalf("reconfigNeeded did not schedule follow-up RequestFrame: %d -> %d", reqBefore, fw.requestFrameCnt)
+			}
+
+			// Next frame reconfigures at 400x300 and renders cleanly.
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.configureCnt != 2 || surf.lastCfgW != 400 || surf.lastCfgH != 300 ||
+				surf.renderCnt != 1 || w.host.presentedFrames != 1 ||
+				w.host.presentDirty&presentDirtySurfaceConfig != 0 {
+				t.Fatalf("next Frame after reconfigNeeded mismatch: cfgCnt=%d(%dx%d) render=%d presented=%d dirty=%v",
+					surf.configureCnt, surf.lastCfgW, surf.lastCfgH, surf.renderCnt, w.host.presentedFrames, w.host.presentDirty)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("P1_3_SyncClosedInConfigureOrRenderErrorDoesNotFatalSiblingWindow", func(t *testing.T) {
+		for _, stage := range []string{"configure-closed", "render-closed", "render-terminate"} {
+			t.Run(stage, func(t *testing.T) {
+				plat := newFakeRealPlatform()
+				gpuBE := &fakeGPUBackend{}
+				var fws []*fakeRealWindow
+				plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+					fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+					fws = append(fws, fw)
+					return fw, nil
+				}
+
+				app := NewApp()
+				err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+					wA, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+					if err != nil {
+						return err
+					}
+					wB, err := a.OpenWindow(WindowOptions{Width: 240, Height: 140}, Div())
+					if err != nil {
+						return err
+					}
+					fwA, fwB := fws[0], fws[1]
+					surfA := gpuBE.surfaces[0]
+					fatalErr := webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("surface-lost-on-sync-close"))
+
+					switch stage {
+					case "configure-closed":
+						surfA.onConfigure = func(int, int) error {
+							fwA.h.Closed()
+							return fatalErr
+						}
+					case "render-closed":
+						surfA.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+							fwA.h.Closed()
+							return fatalErr
+						}
+					case "render-terminate":
+						surfA.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+							plat.getAppHandler().Terminate()
+							return fatalErr
+						}
+					}
+
+					fwA.h.Frame(platform.FrameInfo{})
+					if plat.fatalCnt != 0 || a.host.Load().fatalShown {
+						t.Fatalf("stage %s triggered handleFatalGPUError: fatalMsgs=%d fatalShown=%v",
+							stage, plat.fatalCnt, a.host.Load().fatalShown)
+					}
+					if stage != "render-terminate" {
+						if !wA.Closed() || wB.Closed() {
+							t.Fatalf("stage %s window states mismatch: wA.Closed=%v wB.Closed=%v", stage, wA.Closed(), wB.Closed())
+						}
+						// Healthy sibling window B continues to render cleanly.
+						fwB.h.Frame(platform.FrameInfo{})
+						if wB.host.presentedFrames != 1 {
+							t.Fatalf("stage %s sibling window B failed to present: %d", stage, wB.host.presentedFrames)
+						}
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("runWithPlatform(%s): %v", stage, err)
+				}
+			})
+		}
+	})
 }

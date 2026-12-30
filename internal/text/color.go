@@ -124,18 +124,29 @@ func (fs *FontSystem) ColorGlyph(face, glyph uint32, size float32) (ColorGlyph, 
 	if spec := fs.rasterSpecs.get(face); spec != nil && spec.web != nil {
 		return spec.web.colorGlyph(face, glyph, size)
 	}
+	cg, ok, webEp := fs.colorGlyphLocked(face, glyph, size)
+	if webEp != nil {
+		return webEp.colorGlyph(face, glyph, size)
+	}
+	return cg, ok
+}
+
+func (fs *FontSystem) colorGlyphLocked(face, glyph uint32, size float32) (ColorGlyph, bool, *webGlyphEpoch) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.closed || face == 0 || uint64(face) > uint64(len(fs.faces)) {
-		return ColorGlyph{}, false
+		return ColorGlyph{}, false, nil
 	}
 	r := fs.faces[face-1]
 	if r == nil {
-		return ColorGlyph{}, false
+		if spec := fs.rasterSpecs.get(face); spec != nil && spec.web != nil {
+			return ColorGlyph{}, false, spec.web
+		}
+		return ColorGlyph{}, false, nil
 	}
 	f := fs.load(r)
 	if f == nil || fs.closed {
-		return ColorGlyph{}, false
+		return ColorGlyph{}, false, nil
 	}
 	ppem := colorPpem(float64(size))
 	k := colorKey{face, glyph, ppem}
@@ -152,12 +163,12 @@ func (fs *FontSystem) ColorGlyph(face, glyph uint32, size float32) (ColorGlyph, 
 		fs.colors[k] = cg
 	}
 	if cg == nil {
-		return ColorGlyph{}, false
+		return ColorGlyph{}, false, nil
 	}
 	out := *cg
 	s := size * cg.unit
 	out.X, out.Y, out.W, out.H, out.unit = cg.X*s, cg.Y*s, cg.W*s, cg.H*s, 0
-	return out, true
+	return out, true, nil
 }
 
 // prepareEmoji prefers CBDT bitmaps and accepts COLR/CPAL on Windows.

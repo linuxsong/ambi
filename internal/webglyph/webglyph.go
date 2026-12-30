@@ -3,11 +3,19 @@
 // It has zero repository dependencies and never imports syscall/js.
 package webglyph
 
-import "math"
+import (
+	"math"
+	"unicode/utf8"
+)
 
 // MaxDimensionPx is the hard upper bound on the width and height of a single
 // rasterized glyph or cluster bitmap in physical pixels.
 const MaxDimensionPx = 1024
+
+// MaxCoordPx bounds finite bearing and advance coordinates so integer pixel
+// conversions (floor/ceil to int or int32) cannot overflow on 32-bit or
+// 64-bit targets.
+const MaxCoordPx = 1 << 20
 
 // Style describes the font selection and physical-pixel sizing for a web glyph
 // rasterization request. SizePx already includes display scaling and must not
@@ -73,7 +81,7 @@ type Provider interface {
 // ValidRequest reports whether req satisfies the structural preconditions for a
 // web glyph rasterization request.
 func ValidRequest(req Request) bool {
-	if req.Text == "" || !isPositiveFinite(req.Style.SizePx) {
+	if req.Text == "" || !utf8.ValidString(req.Text) || !isPositiveFinite(req.Style.SizePx) {
 		return false
 	}
 	if !isFinite(req.Style.DPR) || req.Style.DPR < 0 {
@@ -84,7 +92,7 @@ func ValidRequest(req Request) bool {
 	}
 	textLen := uint64(len(req.Text))
 	for i, start := range req.ClusterStarts {
-		if uint64(start) >= textLen {
+		if uint64(start) >= textLen || !utf8.RuneStart(req.Text[start]) {
 			return false
 		}
 		if i > 0 && start <= req.ClusterStarts[i-1] {
@@ -95,9 +103,9 @@ func ValidRequest(req Request) bool {
 }
 
 // ValidateResult reports whether res is a valid, drawable StatusReady payload
-// for req. Non-ready statuses, non-finite metrics, non-positive or oversized
-// dimensions (> MaxDimensionPx), mismatched pixel buffer lengths, and invalid
-// or non-monotonic cluster prefixes are rejected atomically.
+// for req. Non-ready statuses, non-finite or out-of-range metrics, non-positive
+// or oversized dimensions (> MaxDimensionPx), mismatched pixel buffer lengths,
+// and invalid or non-monotonic cluster prefixes are rejected atomically.
 func ValidateResult(req Request, res Result) bool {
 	if res.Status != StatusReady || !ValidRequest(req) {
 		return false
@@ -113,7 +121,7 @@ func ValidateResult(req Request, res Result) bool {
 	if int64(len(res.Pixels)) != wantPixels {
 		return false
 	}
-	if !isFinite(res.BearingX) || !isFinite(res.BearingY) || !isFinite(res.Advance) || res.Advance < 0 {
+	if !isSafeCoord(res.BearingX) || !isSafeCoord(res.BearingY) || !isSafeCoord(res.Advance) || res.Advance < 0 {
 		return false
 	}
 	return validClusterPrefixes(res.ClusterPrefixes, len(req.ClusterStarts), res.Advance)
@@ -141,4 +149,8 @@ func isFinite(v float32) bool {
 
 func isPositiveFinite(v float32) bool {
 	return v > 0 && isFinite(v)
+}
+
+func isSafeCoord(v float32) bool {
+	return isFinite(v) && math.Abs(float64(v)) <= MaxCoordPx
 }

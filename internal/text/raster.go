@@ -269,6 +269,9 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		return r.rasterizeFTState(st, key)
 	}
 	if st.face == nil {
+		if spec.ft == nil {
+			return nil, 0, 0, false
+		}
 		st.face = spec.newFace()
 	}
 	return rasterizeSpec(spec, st.face, key)
@@ -540,18 +543,32 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
 		return spec.web.inkBounds(key)
 	}
+	x0, y0, x1, y1, ok, webEp := fs.glyphInkBoundsLocked(key)
+	if webEp != nil {
+		return webEp.inkBounds(key)
+	}
+	return x0, y0, x1, y1, ok
+}
+
+func (fs *FontSystem) glyphInkBoundsLocked(key scene.GlyphKey) (x0, y0, x1, y1 int, ok bool, webEp *webGlyphEpoch) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if !fs.validFaceLocked(key.Face) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
 	size := float64(Style{Size: key.Size}.normalize().Size)
 	gid := font.GID(key.Glyph)
 	r := fs.faces[key.Face-1]
 	if r == nil {
 		spec := fs.rasterSpecs.get(key.Face)
-		if spec == nil || spec.ft == nil {
-			return 0, 0, 0, 0, false
+		if spec == nil {
+			return 0, 0, 0, 0, false, nil
+		}
+		if spec.web != nil {
+			return 0, 0, 0, 0, false, spec.web
+		}
+		if spec.ft == nil {
+			return 0, 0, 0, 0, false, nil
 		}
 		tmp := faceRec{
 			face:          spec.newFace(),
@@ -562,20 +579,20 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 		}
 		b, ok := glyphInkBox(&tmp, gid, size)
 		if !ok {
-			return 0, 0, 0, 0, false
+			return 0, 0, 0, 0, false, nil
 		}
 		x0, y0, x1, y1 = expandGlyphInkBoxForRasterizer(b, size, spec.dw != nil || spec.ftSpec != nil, spec.syntheticBold)
-		return x0, y0, x1, y1, true
+		return x0, y0, x1, y1, true, nil
 	}
 	if face := fs.load(r); face == nil || fs.closed {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
 	b, ok := glyphInkBox(r, gid, size)
 	if !ok {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, false, nil
 	}
 	x0, y0, x1, y1 = expandGlyphInkBoxForRasterizer(b, size, r.dw != nil || r.ft != nil, r.syntheticBold)
-	return x0, y0, x1, y1, true
+	return x0, y0, x1, y1, true, nil
 }
 
 // RasterizeGlyph renders an 8-bit coverage mask for key. The mask origin
@@ -595,40 +612,61 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
 		return spec.web.rasterizeMono(key, nil)
 	}
+	mask, offsetX, offsetY, ok, webEp := fs.rasterizeGlyphLocked(key)
+	if webEp != nil {
+		return webEp.rasterizeMono(key, nil)
+	}
+	return mask, offsetX, offsetY, ok
+}
+
+func (fs *FontSystem) rasterizeGlyphLocked(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool, webEp *webGlyphEpoch) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if !fs.validFaceLocked(key.Face) {
-		return nil, 0, 0, false
+		return nil, 0, 0, false, nil
 	}
 	r := fs.faces[key.Face-1]
 	if r == nil {
 		// Face was evicted from the 32-slot LRU after its spec was published;
 		// rasterize directly from the immutable spec so in-flight frames never miss.
-		if spec := fs.rasterSpecs.get(key.Face); spec != nil {
-			if spec.dw != nil {
-				return rasterizeSpecDW(spec, key)
-			}
-			if spec.ct != nil {
-				var ink inkCache
-				return rasterizeSpecCT(spec, &ink, key)
-			}
-			if spec.ftSpec != nil {
-				return fs.ftLib.rasterizeSpecTemp(spec.ftSpec, spec.oblique, spec.syntheticBold, normalizeGlyphKeyArgs(key))
-			}
-			face := spec.newFace()
-			return rasterizeSpec(spec, face, key)
+		spec := fs.rasterSpecs.get(key.Face)
+		if spec == nil {
+			return nil, 0, 0, false, nil
 		}
-		return nil, 0, 0, false
+		if spec.web != nil {
+			return nil, 0, 0, false, spec.web
+		}
+		if spec.dw != nil {
+			m, ox, oy, ok := rasterizeSpecDW(spec, key)
+			return m, ox, oy, ok, nil
+		}
+		if spec.ct != nil {
+			var ink inkCache
+			m, ox, oy, ok := rasterizeSpecCT(spec, &ink, key)
+			return m, ox, oy, ok, nil
+		}
+		if spec.ftSpec != nil {
+			m, ox, oy, ok := fs.ftLib.rasterizeSpecTemp(spec.ftSpec, spec.oblique, spec.syntheticBold, normalizeGlyphKeyArgs(key))
+			return m, ox, oy, ok, nil
+		}
+		if spec.ft == nil {
+			return nil, 0, 0, false, nil
+		}
+		face := spec.newFace()
+		m, ox, oy, ok := rasterizeSpec(spec, face, key)
+		return m, ox, oy, ok, nil
 	}
 	face := fs.load(r)
 	if face == nil || fs.closed || r.spec == nil {
-		return nil, 0, 0, false
+		return nil, 0, 0, false, nil
 	}
 	if r.spec.dw != nil {
-		return rasterizeSpecDW(r.spec, key)
+		m, ox, oy, ok := rasterizeSpecDW(r.spec, key)
+		return m, ox, oy, ok, nil
 	}
 	if r.spec.ct != nil {
-		return rasterizeSpecCT(r.spec, &r.ink, key)
+		m, ox, oy, ok := rasterizeSpecCT(r.spec, &r.ink, key)
+		return m, ox, oy, ok, nil
 	}
 	if r.ft != nil {
 		args := normalizeGlyphKeyArgs(key)
@@ -636,9 +674,11 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 		if fs.ftLib != nil {
 			scratch = &fs.ftLib.scratch
 		}
-		return rasterizeFTFace(r.ft, args.gid, args.emSize, args.shift, r.oblique, r.syntheticBold, args.tone, scratch)
+		m, ox, oy, ok := rasterizeFTFace(r.ft, args.gid, args.emSize, args.shift, r.oblique, r.syntheticBold, args.tone, scratch)
+		return m, ox, oy, ok, nil
 	}
-	return rasterizeSpec(r.spec, face, key)
+	m, ox, oy, ok := rasterizeSpec(r.spec, face, key)
+	return m, ox, oy, ok, nil
 }
 
 func normalizeGlyphKeyArgs(key scene.GlyphKey) sceneGlyphArgs {

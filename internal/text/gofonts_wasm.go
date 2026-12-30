@@ -8,7 +8,11 @@ import (
 )
 
 func (fs *FontSystem) registerGoFonts() error {
-	fs.addGoFont(&fs.goSans, "Go", goregular.TTF, WeightRegular)
-	fs.addGoFont(&fs.goMono, "Go Mono", gomono.TTF, WeightRegular)
+	if err := fs.addGoFont(&fs.goSans, "Go", goregular.TTF, WeightRegular); err != nil {
+		return err
+	}
+	if err := fs.addGoFont(&fs.goMono, "Go Mono", gomono.TTF, WeightRegular); err != nil {
+		return err
+	}
 	return fs.loadGoFonts()
 }

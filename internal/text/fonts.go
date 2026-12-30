@@ -327,6 +327,7 @@ func (fs *FontSystem) register(r *faceRec) *faceRec {
 	}
 	id, ok := fs.allocFaceIDLocked()
 	if !ok {
+		r.loaded, r.err = true, errFaceIDExhausted
 		return r
 	}
 	if r.path != "" {
@@ -337,17 +338,23 @@ func (fs *FontSystem) register(r *faceRec) *faceRec {
 	}
 	r.id = id
 	fs.faces = append(fs.faces, r)
+	fs.sfntFaceCount++
 	fs.colorTable.publish(r.id, r.color)
 	return fs.withSyntheticBold(r, requested)
 }
 
-func (fs *FontSystem) addGoFont(fam *family, name string, data []byte, w Weight) {
+func (fs *FontSystem) addGoFont(fam *family, name string, data []byte, w Weight) error {
 	italic := strings.HasSuffix(name, "Italic")
 	slant := slantNormal
 	if italic {
 		slant = slantItalic
 	}
-	*fam = fam.add(fs.register(&faceRec{family: name, weight: w, width: 5, slant: slant, path: "go:" + name, data: data, italic: italic}))
+	reg := fs.register(&faceRec{family: name, weight: w, width: 5, slant: slant, path: "go:" + name, data: data, italic: italic})
+	if reg == nil || reg.id == 0 {
+		return errFaceIDExhausted
+	}
+	*fam = fam.add(reg)
+	return nil
 }
 
 func (fs *FontSystem) loadGoFonts() error {
@@ -608,7 +615,7 @@ func (fs *FontSystem) instance(r *faceRec, logical float64) *faceRec {
 			italic: r.italic, oblique: r.oblique, syntheticBold: r.syntheticBold, cmap: r.cmap,
 		})
 	}
-	if fs.load(i) == nil {
+	if i == nil || i.id == 0 || fs.load(i) == nil {
 		return r
 	}
 	if r.inst == nil {
@@ -1242,6 +1249,9 @@ func (fs *FontSystem) obliqueTwin(r *faceRec) *faceRec {
 		wght: r.wght, variable: r.variable, omin: r.omin, omax: r.omax, opsz: r.opsz, origin: r.origin,
 		oblique: true, syntheticBold: r.syntheticBold, cmap: r.cmap,
 	})
+	if t == nil || t.id == 0 {
+		return r
+	}
 	r.obliqueTwin = t
 	return t
 }
@@ -1263,6 +1273,9 @@ func (fs *FontSystem) boldTwin(r *faceRec) *faceRec {
 		wght: r.wght, variable: r.variable, omin: r.omin, omax: r.omax, opsz: r.opsz, origin: r.origin,
 		italic: r.italic, oblique: r.oblique, syntheticBold: true, cmap: r.cmap,
 	})
+	if t == nil || t.id == 0 {
+		return r
+	}
 	r.boldTwin = t
 	return t
 }

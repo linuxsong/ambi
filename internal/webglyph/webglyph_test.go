@@ -226,6 +226,53 @@ func TestValidateResult(t *testing.T) {
 			res:  func(r *Result) { r.ClusterPrefixes = []float32{0, nan, 12} },
 		},
 		{
+			name: "valid_max_coord",
+			res: func(r *Result) {
+				r.BearingX = MaxCoordPx
+				r.BearingY = -MaxCoordPx
+				r.Advance = MaxCoordPx
+				r.ClusterPrefixes = []float32{0, MaxCoordPx / 2, MaxCoordPx}
+			},
+			want: true,
+		},
+		{
+			name: "valid_multibyte_utf8_cluster_starts",
+			req: func(q *Request) {
+				q.Text = "中a"
+				q.ClusterStarts = []uint32{0, 3}
+			},
+			want: true,
+		},
+		{
+			name: "reject_invalid_utf8_text",
+			req: func(q *Request) {
+				q.Text = "\xffa"
+				q.ClusterStarts = []uint32{0, 1}
+			},
+		},
+		{
+			name: "reject_mid_rune_cluster_start",
+			req: func(q *Request) {
+				q.Text = "中a"
+				q.ClusterStarts = []uint32{0, 1}
+			},
+		},
+		{
+			name: "reject_bearing_x_over_max_coord",
+			res:  func(r *Result) { r.BearingX = MaxCoordPx + 1 },
+		},
+		{
+			name: "reject_bearing_y_over_max_coord",
+			res:  func(r *Result) { r.BearingY = -(MaxCoordPx + 1) },
+		},
+		{
+			name: "reject_advance_over_max_coord",
+			res: func(r *Result) {
+				r.Advance = MaxCoordPx + 1
+				r.ClusterPrefixes = []float32{0, 1, MaxCoordPx + 1}
+			},
+		},
+		{
 			name: "reject_advance_ne_last_prefix",
 			res:  func(r *Result) { r.Advance = 13 },
 		},

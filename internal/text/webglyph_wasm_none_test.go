@@ -51,4 +51,10 @@ func TestWebGlyphNoGoFontSafe(t *testing.T) {
 	if _, ok := fs.ColorGlyph(cEntry.Face, cEntry.Glyph, 16); !ok {
 		t.Fatal("ColorGlyph failed with zero bundled Go fonts")
 	}
+	if fs.sfntFaceCount != 0 {
+		t.Fatalf("sfntFaceCount = %d after web epochs, want 0", fs.sfntFaceCount)
+	}
+	if p := fs.Layout("hello", Style{Size: 16}, LayoutOptions{}); p == nil || len(p.Lines) != 0 {
+		t.Fatalf("Layout without SFNT fonts = %+v, want empty Paragraph", p)
+	}
 }

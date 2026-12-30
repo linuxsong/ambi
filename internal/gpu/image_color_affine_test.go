@@ -330,6 +330,49 @@ func TestAffineBoxCertifiedEnvelopeCounterexamples(t *testing.T) {
 			wantBarrier: true,
 		},
 		{
+			name:  "three_contraction_same_sign_1",
+			rect:  [4]float32{10, 10, 512, 256},
+			local: [4]float32{254, 0, 508, 254},
+			m:     [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533},
+			mask:  imageClipLeft | imageClipRight | imageClipBottom,
+			vpW:   1024, vpH: 1024,
+			wantBarrier: true,
+		},
+		{
+			name:  "three_contraction_same_sign_2",
+			rect:  [4]float32{10, 10, 512, 256},
+			local: [4]float32{254, 0, 508, 254},
+			m:     [4]float32{0.53770238, 1.0820836, 1.416487, 2.850586},
+			mask:  imageClipLeft | imageClipRight | imageClipBottom,
+			vpW:   1024, vpH: 1024,
+		},
+		{
+			name:  "rho1_fma_contraction",
+			rect:  [4]float32{10, 10, 512, 256},
+			local: [4]float32{254, 0, 508, 254},
+			m:     [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692},
+			mask:  imageClipLeft | imageClipRight | imageClipBottom,
+			vpW:   1024, vpH: 1024,
+		},
+		{
+			name:  "whole_clip_large_neg_origin",
+			rect:  [4]float32{-169999504, 100, 100000, 200},
+			local: [4]float32{99900, 0, 100000, 200},
+			m:     [4]float32{1700, 0, 0, 1.7},
+			mask:  imageClipLeft,
+			vpW:   512, vpH: 500,
+			wantBarrier: true,
+		},
+		{
+			name:  "whole_clip_large_pos_origin",
+			rect:  [4]float32{1073741824, -536869920, 536871232, 536870432},
+			local: [4]float32{536870400, 536869920, 536871232, 536870432},
+			m:     [4]float32{-1, -1, 0, 1},
+			mask:  imageClipLeft | imageClipTop,
+			vpW:   512, vpH: 512,
+			wantBarrier: true,
+		},
+		{
 			name:  "regular_rot45_tight",
 			rect:  [4]float32{100, 40, 600, 300},
 			local: [4]float32{254, 0, 508, 254},
@@ -364,10 +407,11 @@ func TestAffineBoxCertifiedEnvelopeCounterexamples(t *testing.T) {
 					t.Fatalf("corner (%g,%g)->(%g,%g) escaped box=%+v slack=%g", pt[0], pt[1], px, py, box, slack)
 				}
 			}
-			// Both non-FMA and FMA determinant candidates must be bounded inside box.
+			// All three legal IEEE-754 float32 determinant contractions must be bounded inside box.
 			detNon := (tc.m[0] * tc.m[3]) - (tc.m[1] * tc.m[2])
-			detFMA := float32(math.FMA(float64(tc.m[0]), float64(tc.m[3]), -(float64(tc.m[1]) * float64(tc.m[2]))))
-			for _, det := range []float32{detNon, detFMA} {
+			detFMA1 := float32(math.FMA(float64(tc.m[0]), float64(tc.m[3]), -float64(tc.m[1]*tc.m[2])))
+			detFMA2 := float32(math.FMA(-float64(tc.m[1]), float64(tc.m[2]), float64(tc.m[0]*tc.m[3])))
+			for _, det := range []float32{detNon, detFMA1, detFMA2} {
 				r := evalAffineBoxF32(tc.rect, tc.local, tc.m, tc.mask, float32(tc.vpW), float32(tc.vpH), det)
 				if !r.valid {
 					continue

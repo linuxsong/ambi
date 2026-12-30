@@ -485,7 +485,9 @@ func affineCornerBoundsF32(rect, m [4]float32, lx0, ly0, lx1, ly1 float32) (minX
 }
 
 // evalAffineBoxF32 mirrors vs_image's float32 certified residual envelope for a
-// specific candidate determinant (non-FMA or FMA).
+// specific candidate determinant (non-FMA or either FMA contraction), using
+// reconstructed mRec to match fs_image's q0..q3 corners bitwise and float64
+// residual bounds (2*affineG4) to cover any FMA contraction inside rho0/rho1.
 func evalAffineBoxF32(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, vpW, vpH float32, det float32) affineBoxF32Result {
 	if !(absF32(det) >= affineMinDet32) {
 		return affineBoxF32Result{}
@@ -508,14 +510,17 @@ func evalAffineBoxF32(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, 
 		ly1 = max(ly1, wholeRect[3]+padY)
 	}
 	tMinX, tMinY, tMaxX, tMaxY := affineCornerBoundsF32(wholeRect, m, lx0, ly0, lx1, ly1)
+	mRecX, mRecY, mRecZ, mRecW := invW*det, -invY*det, -invZ*det, invX*det
 	w00x, w00y := wholeRect[0], wholeRect[1]
-	w10x, w10y := w00x+a*wholeRect[2], w00y+c*wholeRect[2]
-	w01x, w01y := w00x+b*wholeRect[3], w00y+d*wholeRect[3]
-	w11x, w11y := w10x+w01x-w00x, w10y+w01y-w00y
-	wholeMinX := min(min(w00x, w10x), min(w01x, w11x)) - 2
-	wholeMinY := min(min(w00y, w10y), min(w01y, w11y)) - 2
-	wholeMaxX := max(max(w00x, w10x), max(w01x, w11x)) + 2
-	wholeMaxY := max(max(w00y, w10y), max(w01y, w11y)) + 2
+	w10x, w10y := w00x+mRecX*wholeRect[2], w00y+mRecZ*wholeRect[2]
+	w01x, w01y := w00x+mRecY*wholeRect[3], w00y+mRecW*wholeRect[3]
+	w11x, w11y := w10x+(w01x-w00x), w10y+(w01y-w00y)
+	wPadX := max(2.0, (affineG4*(absF32(wholeRect[0])+absF32(mRecX)*wholeRect[2]+absF32(mRecY)*wholeRect[3])+affineAbsGuard)*affineF32Up)
+	wPadY := max(2.0, (affineG4*(absF32(wholeRect[1])+absF32(mRecZ)*wholeRect[2]+absF32(mRecW)*wholeRect[3])+affineAbsGuard)*affineF32Up)
+	wholeMinX := min(min(w00x, w10x), min(w01x, w11x)) - wPadX
+	wholeMinY := min(min(w00y, w10y), min(w01y, w11y)) - wPadY
+	wholeMaxX := max(max(w00x, w10x), max(w01x, w11x)) + wPadX
+	wholeMaxY := max(max(w00y, w10y), max(w01y, w11y)) + wPadY
 
 	clampedMinX, clampedMinY := max(wholeMinX, 0), max(wholeMinY, 0)
 	clampedMaxX, clampedMaxY := min(wholeMaxX, vpW), min(wholeMaxY, vpH)
@@ -530,10 +535,14 @@ func evalAffineBoxF32(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, 
 	absE, absF, absG, absH := absF32(invX), absF32(invY), absF32(invZ), absF32(invW)
 	elx := affineG4*(absE*tx+absF*ty) + affineAbsGuard
 	ely := affineG4*(absG*tx+absH*ty) + affineAbsGuard
-	rho0 := absF32((a*invX+b*invZ)-1) + affineG4*(absA*absE+absB*absG+1) +
-		absF32(a*invY+b*invW) + affineG4*(absA*absF+absB*absH) + affineAbsGuard
-	rho1 := absF32(c*invX+d*invZ) + affineG4*(absC*absE+absD*absG) +
-		absF32((c*invY+d*invW)-1) + affineG4*(absC*absF+absD*absH+1) + affineAbsGuard
+	a64, b64, c64, d64 := float64(a), float64(b), float64(c), float64(d)
+	e64, f64, g64, h64 := float64(invX), float64(invY), float64(invZ), float64(invW)
+	g464 := float64(affineG4)
+	ag64 := float64(affineAbsGuard)
+	rho0 := float32((math.Abs((a64*e64+b64*g64)-1) + 2*g464*(math.Abs(a64*e64)+math.Abs(b64*g64)+1) +
+		math.Abs(a64*f64+b64*h64) + 2*g464*(math.Abs(a64*f64)+math.Abs(b64*h64)) + ag64) * float64(affineF32Up))
+	rho1 := float32((math.Abs(c64*e64+d64*g64) + 2*g464*(math.Abs(c64*e64)+math.Abs(d64*g64)) +
+		math.Abs((c64*f64+d64*h64)-1) + 2*g464*(math.Abs(c64*f64)+math.Abs(d64*h64)+1) + ag64) * float64(affineF32Up))
 	lxMax := max(absF32(lx0), absF32(lx1))
 	lyMax := max(absF32(ly0), absF32(ly1))
 	vx := affineG4*(absF32(wholeRect[0])+absA*lxMax+absB*lyMax) + affineAbsGuard
@@ -559,33 +568,50 @@ func evalAffineBoxF32(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, 
 	}
 }
 
+// affineBoxAndSlack evaluates all three legal IEEE-754 float32 determinant
+// contractions (non-FMA, fma(a,d,-fl32(b*c)), fma(-b,c,fl32(a*d))) and returns
+// their conservative float64 union. Callers pass c.targetSize(t, width, height)
+// so pooled layer passes match the viewport.size bound seen by vs_image.
 func affineBoxAndSlack(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8, targetW, targetH int) (box clipBox, extraSlack float64, barrier, ok bool) {
 	if !scene.ImageAffineSafe(scene.Rect{X: wholeRect[0], Y: wholeRect[1], W: wholeRect[2], H: wholeRect[3]}, m) {
 		return clipBox{}, 0, false, false
 	}
 	a, b, c, d := m[0], m[1], m[2], m[3]
 	vpW, vpH := float32(max(targetW, 0)), float32(max(targetH, 0))
-	detNonFMA := (a * d) - (b * c)
-	detFMA := float32(math.FMA(float64(a), float64(d), -(float64(b) * float64(c))))
-	r0 := evalAffineBoxF32(wholeRect, localBounds, m, clipEdgeMask, vpW, vpH, detNonFMA)
-	r1 := evalAffineBoxF32(wholeRect, localBounds, m, clipEdgeMask, vpW, vpH, detFMA)
-	if !r0.valid && !r1.valid {
-		return clipBox{}, 0, false, false
+	dets := [3]float32{
+		(a * d) - (b * c),
+		float32(math.FMA(float64(a), float64(d), -float64(b*c))),
+		float32(math.FMA(-float64(b), float64(c), float64(a*d))),
 	}
-	if !r0.valid {
-		r0 = r1
-		barrier = true
-	} else if !r1.valid {
-		r1 = r0
-		barrier = true
+	det64 := float64(a)*float64(d) - float64(b)*float64(c)
+	haveValid := false
+	var lxMax, lyMax, tMax, detMin, detErrMax float64
+	for _, det := range dets {
+		r := evalAffineBoxF32(wholeRect, localBounds, m, clipEdgeMask, vpW, vpH, det)
+		if !r.valid {
+			barrier = true
+			continue
+		}
+		absDet := math.Abs(float64(r.det))
+		errDet := math.Abs(float64(r.det) - det64)
+		if !haveValid {
+			box, lxMax, lyMax, tMax, detMin, detErrMax = r.box, r.lxMax, r.lyMax, r.tMax, absDet, errDet
+			haveValid = true
+			continue
+		}
+		box = clipBox{
+			x0: min(box.x0, r.box.x0),
+			y0: min(box.y0, r.box.y0),
+			x1: max(box.x1, r.box.x1),
+			y1: max(box.y1, r.box.y1),
+		}
+		lxMax = max(lxMax, r.lxMax)
+		lyMax = max(lyMax, r.lyMax)
+		tMax = max(tMax, r.tMax)
+		detMin = min(detMin, absDet)
+		detErrMax = max(detErrMax, errDet)
 	}
-	box = clipBox{
-		x0: min(r0.box.x0, r1.box.x0),
-		y0: min(r0.box.y0, r1.box.y0),
-		x1: max(r0.box.x1, r1.box.x1),
-		y1: max(r0.box.y1, r1.box.y1),
-	}
-	if boxHasNaN(box) {
+	if !haveValid || boxHasNaN(box) {
 		return clipBox{}, 0, false, false
 	}
 	if !boxCoordsSafe(box.x0, box.y0, box.x1, box.y1) ||
@@ -594,18 +620,13 @@ func affineBoxAndSlack(wholeRect, localBounds, m [4]float32, clipEdgeMask uint8,
 		math.Abs(float64(c)) > maxSafeLinearMatrix || math.Abs(float64(d)) > maxSafeLinearMatrix {
 		return box, 0, true, true
 	}
-	lxMax := max(r0.lxMax, r1.lxMax)
-	lyMax := max(r0.lyMax, r1.lyMax)
-	tMax := max(r0.tMax, r1.tMax)
 	maxIn := max(
 		math.Abs(float64(wholeRect[0])), math.Abs(float64(wholeRect[1])),
 		math.Abs(float64(wholeRect[2])), math.Abs(float64(wholeRect[3])),
 		math.Abs(box.x0), math.Abs(box.y0), math.Abs(box.x1), math.Abs(box.y1),
 		lxMax, lyMax, 1,
 	)
-	det64 := float64(a)*float64(d) - float64(b)*float64(c)
-	detMin := min(math.Abs(float64(r0.det)), math.Abs(float64(r1.det)))
-	detRelErr := max(math.Abs(float64(r0.det)-det64), math.Abs(float64(r1.det)-det64)) / detMin
+	detRelErr := detErrMax / detMin
 	mNorm := math.Abs(float64(a)) + math.Abs(float64(b)) + math.Abs(float64(c)) + math.Abs(float64(d)) + 1
 	extraSlack = 8*mNorm*ulp32(maxIn) + detRelErr*(tMax+1)
 	if math.IsNaN(extraSlack) || math.IsInf(extraSlack, 0) || extraSlack > maxSafeExtraSlack {

@@ -161,6 +161,9 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			{"near_singular_w16000", [2]float32{-20, -20}, [2]float32{16000, 128}, [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556}, 320, 240},
 			{"cond_1e6_params_w_det", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{1.37, 1.6303, 1.1371, 1.3531498}, 420, 320},
 			{"rot37_skew89_90", [2]float32{10, 10}, [2]float32{512, 200}, makeRotSkewMatrix(37, 89.90), 420, 320},
+			{"three_contraction_same_sign_1", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533}, 420, 320},
+			{"three_contraction_same_sign_2", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{0.53770238, 1.0820836, 1.416487, 2.850586}, 420, 320},
+			{"rho1_fma_contraction", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692}, 420, 320},
 		}
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -208,6 +211,53 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 				if cracks > 0 || doubles > 0 || maxDiff > 1 {
 					t.Fatalf("%s failed: cracks=%d doubles=%d maxDiff=%d at (%d,%d) ref=%v got=%v",
 						tc.name, cracks, doubles, maxDiff, wx, wy, refOut.RGBAAt(wx, wy), tiledOut.RGBAAt(wx, wy))
+				}
+			})
+		}
+
+		// Verify large-origin whole-image bounds match reconstructed q0..q3 and
+		// do not clip opaque interior columns.
+		for _, tc := range []struct {
+			name string
+			rect scene.Rect
+			m    [4]float32
+			w, h int
+			pts  [][2]int
+		}{
+			{
+				name: "whole_clip_large_neg_origin",
+				rect: scene.Rect{X: -169999504, Y: 100, W: 100000, H: 200},
+				m:    [4]float32{1700, 0, 0, 1.7},
+				w:    512, h: 500,
+				pts: [][2]int{{10, 200}, {250, 200}, {490, 200}},
+			},
+			{
+				name: "whole_clip_large_pos_origin",
+				rect: scene.Rect{X: 1073741824, Y: -536869920, W: 536871232, H: 536870432},
+				m:    [4]float32{-1, -1, 0, 1},
+				w:    512, h: 512,
+				// At y=256 (ly=536870176), x spans [416, 536871648]; at y=500, x spans [172, ...].
+				pts: [][2]int{{420, 256}, {460, 256}, {500, 256}, {180, 500}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				opaque := solidTestTileRGBA(16, 16, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+				var sc scene.Scene
+				sc.Reset(tc.w, tc.h, scene.Color{})
+				sc.AddImage(scene.Image{
+					Bounds:    tc.rect,
+					Src:       opaque,
+					Key:       950 + uint64(tc.w),
+					Version:   1,
+					Affine:    tc.m,
+					HasAffine: true,
+					Opacity:   1,
+				})
+				out := renderWithWorkingSpace(t, refCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+				for _, pt := range tc.pts {
+					if got := out.RGBAAt(pt[0], pt[1]); got.A != 255 {
+						t.Fatalf("%s clipped opaque interior pixel (%d,%d): got=%v, want A=255", tc.name, pt[0], pt[1], got)
+					}
 				}
 			})
 		}

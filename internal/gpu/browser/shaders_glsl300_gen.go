@@ -5,9 +5,9 @@ package browser
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
 	// shaderSource used to generate js/webgl2_shaders_gen.mjs.
-	ExpectedWGSLSHA256 = "6fd32022ba8d97f0237a0ad7825f972105541636536e4d2805e12b456bfb2451"
+	ExpectedWGSLSHA256 = "4fc75e1a4a23271bdacf9f003aaab56967bf330122fafa82a80084fb432007a2"
 
 	// ExpectedWebGL2ShadersJSSHA256 is the exact SHA-256 digest of
 	// js/webgl2_shaders_gen.mjs.
-	ExpectedWebGL2ShadersJSSHA256 = "d3935d9de54dfb3b505dec6de7d990f2fbf54a7751204f53e5982e56468a6565"
+	ExpectedWebGL2ShadersJSSHA256 = "8da9ec1024465c2fd28479634a9828b484b1b8aca269659d6532fc73cdfd54d4"
 )

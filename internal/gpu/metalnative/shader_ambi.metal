@@ -911,15 +911,17 @@ vertex vs_imageOutput vs_image(
             metal::float2 p10_ = (rect_4.xy + (bx * lx1_)) + (by * ly0_);
             metal::float2 p01_ = (rect_4.xy + (bx * lx0_)) + (by * ly1_);
             metal::float2 p11_ = (rect_4.xy + (bx * lx1_)) + (by * ly1_);
+            metal::float4 m_rec = metal::float4(inv.w, -(inv.y), -(inv.z), inv.x) * det;
             metal::float2 w00_ = rect_4.xy;
-            metal::float2 w10_ = rect_4.xy + (bx * rect_4.z);
-            metal::float2 w01_ = rect_4.xy + (by * rect_4.w);
-            metal::float2 w11_ = (w10_ + w01_) - rect_4.xy;
-            metal::float2 whole_min = metal::min(metal::min(w00_, w10_), metal::min(w01_, w11_)) - metal::float2(2.0);
-            metal::float2 whole_max = metal::max(metal::max(w00_, w10_), metal::max(w01_, w11_)) + metal::float2(2.0);
+            metal::float2 w10_ = w00_ + (metal::float2(m_rec.x, m_rec.z) * rect_4.z);
+            metal::float2 w01_ = w00_ + (metal::float2(m_rec.y, m_rec.w) * rect_4.w);
+            metal::float2 w11_ = w10_ + (w01_ - w00_);
+            metal::float2 w_pad = metal::max(metal::float2(2.0), metal::float2((0.00000023841886 * ((metal::abs(rect_4.x) + (metal::abs(m_rec.x) * rect_4.z)) + (metal::abs(m_rec.y) * rect_4.w))) + 0.000000000000000000000000000001, (0.00000023841886 * ((metal::abs(rect_4.y) + (metal::abs(m_rec.z) * rect_4.z)) + (metal::abs(m_rec.w) * rect_4.w))) + 0.000000000000000000000000000001) * 1.000001);
+            metal::float2 whole_min = metal::min(metal::min(w00_, w10_), metal::min(w01_, w11_)) - w_pad;
+            metal::float2 whole_max = metal::max(metal::max(w00_, w10_), metal::max(w01_, w11_)) + w_pad;
             metal::float2 clamped_min = metal::max(whole_min, metal::float2(0.0));
-            metal::float2 _e174 = viewport.size;
-            metal::float2 clamped_max = metal::min(whole_max, _e174);
+            metal::float2 _e217 = viewport.size;
+            metal::float2 clamped_max = metal::min(whole_max, _e217);
             bool t_valid = metal::all(clamped_min <= clamped_max);
             float tx = t_valid ? metal::max(metal::abs(clamped_min.x - rect_4.x), metal::abs(clamped_max.x - rect_4.x)) : 0.0;
             float ty = t_valid ? metal::max(metal::abs(clamped_min.y - rect_4.y), metal::abs(clamped_max.y - rect_4.y)) : 0.0;
@@ -948,20 +950,20 @@ vertex vs_imageOutput vs_image(
             } else {
                 local_4 = false;
             }
-            bool _e339 = local_4;
+            bool _e379 = local_4;
             if (ey >= 0.0) {
                 local_5 = ey < 1000000000000000000000000000000.0;
             } else {
                 local_5 = false;
             }
-            bool _e349 = local_5;
-            metal::float2 e_safe = metal::float2(_e339 ? ex : whole_span.x, _e349 ? ey : whole_span.y);
+            bool _e389 = local_5;
+            metal::float2 e_safe = metal::float2(_e379 ? ex : whole_span.x, _e389 ? ey : whole_span.y);
             metal::float2 margin_1 = metal::max(metal::float2(1.0), e_safe);
             metal::float2 min_p = metal::max(metal::min(metal::min(p00_, p10_), metal::min(p01_, p11_)) - margin_1, whole_min);
             metal::float2 max_p = metal::min(metal::max(metal::max(p00_, p10_), metal::max(p01_, p11_)) + margin_1, whole_max);
-            metal::float2 _e366 = corner(vi_4);
-            metal::float4 _e370 = to_clip(min_p + (_e366 * (max_p - min_p)), viewport);
-            o_4.pos = _e370;
+            metal::float2 _e406 = corner(vi_4);
+            metal::float4 _e410 = to_clip(min_p + (_e406 * (max_p - min_p)), viewport);
+            o_4.pos = _e410;
             o_4.inv = inv;
             o_4.params = metal::float4(params_2.xyz, det);
         }
@@ -970,8 +972,8 @@ vertex vs_imageOutput vs_image(
     o_4.radii = radii_2;
     o_4.src_uv = src_uv;
     o_4.clamp_uv = clamp_uv;
-    ImageOut _e379 = o_4;
-    const auto _tmp = _e379;
+    ImageOut _e419 = o_4;
+    const auto _tmp = _e419;
     return vs_imageOutput { _tmp.pos, _tmp.rect, _tmp.radii, _tmp.params, _tmp.src_uv, _tmp.clamp_uv, _tmp.inv };
 }
 

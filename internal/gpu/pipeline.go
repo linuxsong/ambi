@@ -724,6 +724,9 @@ fn vs_image(@builtin(vertex_index) vi: u32,
 			// Expand only unclipped outer sides so sheared outer-edge AA fragments
 			// remain inside the tile quad, pad by certified f32 residual error
 			// (E_screen), then intersect with the whole-image AABB.
+			let g4: f32 = 2.3841886e-7;
+			let f32_up: f32 = 1.000001;
+			let abs_guard: f32 = 1e-30;
 			let pad_x = length(inv.xy);
 			let pad_y = length(inv.zw);
 			let m_mask = u32(params.z) & 15u;
@@ -737,21 +740,25 @@ fn vs_image(@builtin(vertex_index) vi: u32,
 			let p10 = rect.xy + bx * lx1 + by * ly0;
 			let p01 = rect.xy + bx * lx0 + by * ly1;
 			let p11 = rect.xy + bx * lx1 + by * ly1;
+			// Reconstruct M identically to fs_image so whole-image corners match
+			// q0..q3 bitwise and w_pad covers FMA rounding on large coordinates.
+			let m_rec = vec4<f32>(inv.w, -inv.y, -inv.z, inv.x) * det;
 			let w00 = rect.xy;
-			let w10 = rect.xy + bx * rect.z;
-			let w01 = rect.xy + by * rect.w;
-			let w11 = w10 + w01 - rect.xy;
-			let whole_min = min(min(w00, w10), min(w01, w11)) - vec2<f32>(2.0);
-			let whole_max = max(max(w00, w10), max(w01, w11)) + vec2<f32>(2.0);
+			let w10 = w00 + vec2<f32>(m_rec.x, m_rec.z) * rect.z;
+			let w01 = w00 + vec2<f32>(m_rec.y, m_rec.w) * rect.w;
+			let w11 = w10 + (w01 - w00);
+			let w_pad = max(vec2<f32>(2.0), vec2<f32>(
+				g4 * (abs(rect.x) + abs(m_rec.x) * rect.z + abs(m_rec.y) * rect.w) + abs_guard,
+				g4 * (abs(rect.y) + abs(m_rec.z) * rect.z + abs(m_rec.w) * rect.w) + abs_guard,
+			) * f32_up);
+			let whole_min = min(min(w00, w10), min(w01, w11)) - w_pad;
+			let whole_max = max(max(w00, w10), max(w01, w11)) + w_pad;
 			let clamped_min = max(whole_min, vec2<f32>(0.0));
 			let clamped_max = min(whole_max, viewport.size);
 			let t_valid = all(clamped_min <= clamped_max);
 			let tx = select(0.0, max(abs(clamped_min.x - rect.x), abs(clamped_max.x - rect.x)), t_valid);
 			let ty = select(0.0, max(abs(clamped_min.y - rect.y), abs(clamped_max.y - rect.y)), t_valid);
 			let t_max = max(tx, ty);
-			let g4: f32 = 2.3841886e-7;
-			let f32_up: f32 = 1.000001;
-			let abs_guard: f32 = 1e-30;
 			let abs_a = abs(xform.x);
 			let abs_b = abs(xform.y);
 			let abs_c = abs(xform.z);

@@ -266,7 +266,6 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err := validateScene(sc); err != nil {
 		return err
 	}
-	c.mainClear = colorForWorkingSpace(sc.Clear, workingSpace)
 	c.cache.frame++
 	c.planLayers(sc)
 	if len(c.pages) > maxLayerPages {
@@ -375,6 +374,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err := c.fault(); err != nil {
 		return c.stageDeviceErr(err)
 	}
+	c.mainClear = colorForWorkingSpace(sc.Clear, workingSpace)
 	return nil
 }
 
@@ -917,8 +917,9 @@ func bytesOf[T any](values []T) []byte {
 }
 
 // encode records the render passes drawing the prepared scene into view, a
-// width×height texture of the given format, using sc's clips and clear
-// color: one pass per layer page, deepest first, then the main pass.
+// width×height texture of the given format, using sc's clips and the
+// working-space-converted mainClear saved by prepare: one pass per layer page
+// (cleared transparent), deepest first, then the main pass.
 func (c *Context) encode(enc webgpu.CommandEncoder, view webgpu.TextureView, format webgpu.TextureFormat, width, height int, sc *scene.Scene) error {
 	p, err := c.pipelines(format)
 	if err != nil {

@@ -2761,3 +2761,127 @@ func TestWidgetsWhitelistNoReflectAndExternalTestLock(t *testing.T) {
 		})
 	}
 }
+
+func TestWebGlyphRules(t *testing.T) {
+	linux := target{goos: "linux", goarch: "amd64"}
+	js := target{goos: "js", goarch: "wasm"}
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "webglyph_allows_stdlib_and_self_xtest_linux",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/webglyph",
+				Imports:      []string{"math"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "webglyph_allows_stdlib_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/internal/webglyph",
+				Imports:     []string{"math"},
+				TestImports: []string{"testing"},
+			},
+		},
+		{
+			name:     "webglyph_rejects_syscall_js_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/platform/web on js/wasm may import syscall/js",
+		},
+		{
+			name:     "webglyph_rejects_syscall_js_test_on_js",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", TestImports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "only gpu/browser and internal/platform/web tests on js/wasm may import syscall/js",
+		},
+		{
+			name:     "webglyph_rejects_text_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_rejects_platform_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_rejects_third_party_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name:     "webglyph_xtest_rejects_text",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/webglyph", XTestImports: []string{modPrefix + "/internal/text"}},
+			wantFail: true,
+			wantSub:  "webglyph uses the standard library only",
+		},
+		{
+			name: "platform_web_allows_webglyph_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/internal/platform/web",
+				Imports:      []string{"syscall/js", modPrefix + "/internal/platform", modPrefix + "/internal/webglyph"},
+				XTestImports: []string{"testing", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "platform_web_allows_webglyph_on_host",
+			spec: loadSpec{target: darwin, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/platform/web",
+				Imports:    []string{modPrefix + "/internal/platform", modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name: "text_allows_webglyph_on_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/text",
+				Imports:    []string{modPrefix + "/internal/webglyph"},
+			},
+		},
+		{
+			name:     "widgets_rejects_webglyph_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/widgets", Imports: []string{modPrefix + "/internal/webglyph"}},
+			wantFail: true,
+			wantSub:  "cross-platform upper public packages must not import ambi internals",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}

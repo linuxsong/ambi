@@ -2091,8 +2091,8 @@ func TestScrollUncommittedControllerRebindOracle(t *testing.T) {
 	}
 	assertNoVerifyErr(t, hcCross)
 
-	// 4. Phase 2 recovery sets needLiveScrollCtrlCommit=true; resolvePendingScrollController
-	// must read live tree without writing external controller state.
+	// 4. Phase 2 recovery opens the handle index; the controller lookup
+	// must read the live tree without writing external controller state.
 	rebindAndPanic := NewState(false)
 	ctrlRec := NewScrollController()
 	refRec := NewRef()
@@ -2141,7 +2141,7 @@ func TestScrollUncommittedControllerRebindOracle(t *testing.T) {
 	if !recSettled || r1Ins.Scroll.OffsetY != 0 || r2Ins.Scroll.OffsetY != 55 {
 		t.Fatalf("Phase 2 recovery live rebind failed: settled=%v sv1=%+v sv2=%+v", recSettled, r1Ins.Scroll, r2Ins.Scroll)
 	}
-	// Also exercise resolvePendingRef under needLiveRefCommit=true.
+	// Also exercise the Ref lookup against an open handle index.
 	refPanic := NewState(false)
 	refRec2 := NewRef()
 	rootRefRec := Column(

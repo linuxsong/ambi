@@ -199,6 +199,8 @@ func isNilReadContext(rc ReadContext) bool {
 		return true
 	case *Cx:
 		return ctx == nil
+	case *VirtualScrollContext:
+		return ctx == nil
 	case *computedContext:
 		return ctx == nil
 	case *verifyReadContext:

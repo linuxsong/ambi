@@ -46,12 +46,12 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, tx); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -72,7 +72,7 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -194,6 +194,12 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	} else {
 		childCtx = inheritFromCleanNode(p.tree, n, childCtx)
 	}
+	if n.kind == kindVirtualScroll {
+		p.cacheVirtualScrollInheritedStyle(n, childCtx, childInh, hadSubDirty, forceAll)
+		n.dirty &^= dirtyStyle | subDirtyStyle
+		n.setInhDirtyMask(0)
+		return
+	}
 	if childInh != 0 {
 		n.addInhDirtyMask(childInh)
 	}
@@ -214,6 +220,28 @@ func (p *framePipeline) resolveStyleNode(n *RenderNode, parentCtx inheritedStyle
 	// so recovery restarts never drop sibling inheritance updates.
 	n.dirty &^= dirtyStyle | subDirtyStyle
 	n.setInhDirtyMask(0)
+}
+
+func (p *framePipeline) cacheVirtualScrollInheritedStyle(
+	n *RenderNode,
+	childCtx inheritedStyleCtx,
+	childInh inheritedDirtyMask,
+	hadSubDirty bool,
+	forceAll bool,
+) {
+	vc := n.ensureVirtualCold()
+	diffMask := diffInheritedStyleCtx(vc.inheritedCtx, childCtx, vc.hasInheritedCtx)
+	ctxChanged := !vc.hasInheritedCtx || diffMask != 0
+	vc.inheritedCtx = childCtx
+	vc.hasInheritedCtx = true
+	if forceAll {
+		vc.pendingInhMask |= inhAll
+	} else {
+		vc.pendingInhMask |= childInh | diffMask
+	}
+	if ctxChanged || childInh != 0 || hadSubDirty || forceAll {
+		p.tree.markDirty(n, dirtyPostLayout)
+	}
 }
 
 func inheritFromCleanNode(t *treeStore, n *RenderNode, ctx inheritedStyleCtx) inheritedStyleCtx {
@@ -1136,7 +1164,7 @@ func (p *framePipeline) syncCanvasColdFromStyle(n *RenderNode, ctx inheritedStyl
 }
 
 func nodeClipsContent(n *RenderNode, rs *resolvedStyle) bool {
-	if n.kind == kindScrollView || editableMultiLineScrollEligible(n) {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll || editableMultiLineScrollEligible(n) {
 		return true
 	}
 	return rs != nil && ((rs.set[0]&sOverflowX != 0 && rs.overflowX != overflowVisible) ||
@@ -1146,7 +1174,7 @@ func nodeClipsContent(n *RenderNode, rs *resolvedStyle) bool {
 func (p *framePipeline) syncNodeScrollableStyle(n *RenderNode, rs *resolvedStyle) {
 	var canX, canY bool
 	switch {
-	case n.kind == kindScrollView:
+	case n.kind == kindScrollView || n.kind == kindVirtualScroll:
 		sc := n.ensureScrollCold()
 		canX = sc.axis == ScrollAxisHorizontal || sc.axis == ScrollAxisBoth
 		canY = sc.axis != ScrollAxisHorizontal

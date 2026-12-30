@@ -38,15 +38,17 @@ func (r delayWakeRec) earliest() time.Time {
 // wake deadlines across 4 orthogonal slots for one treeStore.
 // All fields are UI-thread exclusive and never mutated under VerifyReadOnly or verify arenas.
 type animClockState struct {
-	reconcileIDs  map[NodeID]struct{}
-	paintIDs      map[NodeID]struct{}
-	canvasIDs     map[NodeID]struct{}
-	transitionIDs map[NodeID]struct{}
-	scrollbarIDs  map[NodeID]struct{}
-	delayWakes    map[NodeID]delayWakeRec
-	rootReconcile bool
-	rootDelayWake time.Time
-	active        bool
+	reconcileIDs         map[NodeID]struct{}
+	paintIDs             map[NodeID]struct{}
+	canvasIDs            map[NodeID]struct{}
+	transitionIDs        map[NodeID]struct{}
+	scrollbarIDs         map[NodeID]struct{}
+	virtualRowSubs       map[*nodeSubscriber]struct{}
+	virtualRowDelayWakes map[*nodeSubscriber]time.Time
+	delayWakes           map[NodeID]delayWakeRec
+	rootReconcile        bool
+	rootDelayWake        time.Time
+	active               bool
 }
 
 func (a *animClockState) hasAnyConsumers() bool {
@@ -55,7 +57,8 @@ func (a *animClockState) hasAnyConsumers() bool {
 		len(a.paintIDs) > 0 ||
 		len(a.canvasIDs) > 0 ||
 		len(a.transitionIDs) > 0 ||
-		len(a.scrollbarIDs) > 0
+		len(a.scrollbarIDs) > 0 ||
+		len(a.virtualRowSubs) > 0
 }
 
 func (a *animClockState) reset() {
@@ -64,6 +67,8 @@ func (a *animClockState) reset() {
 	clear(a.canvasIDs)
 	clear(a.transitionIDs)
 	clear(a.scrollbarIDs)
+	clear(a.virtualRowSubs)
+	clear(a.virtualRowDelayWakes)
 	clear(a.delayWakes)
 	a.rootReconcile = false
 	a.rootDelayWake = time.Time{}
@@ -148,6 +153,54 @@ func (a *animClockState) replaceCanvasDelayWakes(entries []canvasDelayEntry) {
 		}
 		cur := a.delayWakes[e.id]
 		a.setDelayWake(e.id, delaySlotCanvas, minNonZeroTime(cur.canvasAt, e.at))
+	}
+}
+
+func (a *animClockState) setVirtualRowMoving(sub *nodeSubscriber, moving bool) {
+	if sub == nil {
+		return
+	}
+	if !moving {
+		if len(a.virtualRowSubs) > 0 {
+			delete(a.virtualRowSubs, sub)
+		}
+		return
+	}
+	if a.virtualRowSubs == nil {
+		a.virtualRowSubs = make(map[*nodeSubscriber]struct{}, 4)
+	}
+	a.virtualRowSubs[sub] = struct{}{}
+}
+
+func isLiveVirtualScrollHost(n *RenderNode) bool {
+	return n != nil && n.flags&flagDead == 0 && n.kind == kindVirtualScroll
+}
+
+func (a *animClockState) setVirtualRowDelayWake(sub *nodeSubscriber, at time.Time) {
+	if sub == nil {
+		return
+	}
+	if at.IsZero() {
+		if len(a.virtualRowDelayWakes) > 0 {
+			delete(a.virtualRowDelayWakes, sub)
+		}
+		return
+	}
+	if a.virtualRowDelayWakes == nil {
+		a.virtualRowDelayWakes = make(map[*nodeSubscriber]time.Time, 4)
+	}
+	a.virtualRowDelayWakes[sub] = at
+}
+
+func (a *animClockState) clearVirtualRowSub(sub *nodeSubscriber) {
+	if sub == nil {
+		return
+	}
+	if len(a.virtualRowSubs) > 0 {
+		delete(a.virtualRowSubs, sub)
+	}
+	if len(a.virtualRowDelayWakes) > 0 {
+		delete(a.virtualRowDelayWakes, sub)
 	}
 }
 
@@ -329,6 +382,19 @@ func (t *treeStore) markAnimationConsumersDirty() {
 		}
 		t.markDirty(n, dirtyPaint)
 	}
+	for sub := range a.virtualRowSubs {
+		if sub == nil {
+			delete(a.virtualRowSubs, sub)
+			continue
+		}
+		n := t.arena.resolve(sub.nodeID)
+		if !isLiveVirtualScrollHost(n) {
+			delete(a.virtualRowSubs, sub)
+			continue
+		}
+		sub.state = computedDirty
+		t.markDirty(n, dirtyPostLayout)
+	}
 }
 
 func (t *treeStore) markAllAnimAndDelayConsumersDirty() {
@@ -350,6 +416,19 @@ func (t *treeStore) markAllAnimAndDelayConsumersDirty() {
 			continue
 		}
 		t.markDelayWakeRecDirty(n, rec)
+	}
+	for sub := range a.virtualRowDelayWakes {
+		if sub == nil {
+			delete(a.virtualRowDelayWakes, sub)
+			continue
+		}
+		n := t.arena.resolve(sub.nodeID)
+		if !isLiveVirtualScrollHost(n) {
+			delete(a.virtualRowDelayWakes, sub)
+			continue
+		}
+		sub.state = computedDirty
+		t.markDirty(n, dirtyPostLayout)
 	}
 }
 
@@ -396,6 +475,12 @@ func (t *treeStore) earliestVisibleDelayWake() time.Time {
 		}
 		earliest = minNonZeroTime(earliest, rec.earliest())
 	}
+	for sub, at := range a.virtualRowDelayWakes {
+		if sub == nil || !isNodeAnimVisible(t.arena.resolve(sub.nodeID)) {
+			continue
+		}
+		earliest = minNonZeroTime(earliest, at)
+	}
 	return earliest
 }
 
@@ -408,7 +493,7 @@ func (t *treeStore) flushDueDelayWakes(now time.Time, includeHidden bool) bool {
 		return false
 	}
 	a := &t.anim
-	if a.rootDelayWake.IsZero() && len(a.delayWakes) == 0 {
+	if a.rootDelayWake.IsZero() && len(a.delayWakes) == 0 && len(a.virtualRowDelayWakes) == 0 {
 		return false
 	}
 	fired := false
@@ -441,6 +526,26 @@ func (t *treeStore) flushDueDelayWakes(now time.Time, includeHidden bool) bool {
 			delete(a.delayWakes, id)
 		} else {
 			a.delayWakes[id] = nextRec
+		}
+	}
+	for sub, at := range a.virtualRowDelayWakes {
+		if sub == nil {
+			delete(a.virtualRowDelayWakes, sub)
+			continue
+		}
+		n := t.arena.resolve(sub.nodeID)
+		if !isLiveVirtualScrollHost(n) {
+			delete(a.virtualRowDelayWakes, sub)
+			continue
+		}
+		if !includeHidden && !isNodeAnimVisible(n) {
+			continue
+		}
+		if !at.IsZero() && !at.After(now) {
+			delete(a.virtualRowDelayWakes, sub)
+			sub.state = computedDirty
+			t.markDirty(n, dirtyPostLayout)
+			fired = true
 		}
 	}
 	return fired
@@ -521,6 +626,12 @@ func (t *treeStore) reconcileAnimatingState(root *RenderNode) {
 	}
 	for id := range a.scrollbarIDs {
 		if isNodeAnimVisible(t.arena.resolve(id)) {
+			a.active = true
+			return
+		}
+	}
+	for sub := range a.virtualRowSubs {
+		if sub != nil && isNodeAnimVisible(t.arena.resolve(sub.nodeID)) {
 			a.active = true
 			return
 		}

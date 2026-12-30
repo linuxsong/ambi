@@ -18,11 +18,11 @@ func roundTripTruncatingBorder(t *testing.T) (scale float32, logicalInput float3
 	s64 := float64(scale)
 	for want := int32(2); want <= 64; want++ {
 		w := float32(float64(want) / s64)
-		snapped, phys := quantizeBorderWidth(w, scale)
+		snapped, phys := QuantizeBorderWidth(w, scale)
 		// Nudge upward slightly if raw float32(want/s) fell just under want before floor.
 		if phys != want {
 			w = math.Nextafter32(w, posInf32)
-			snapped, phys = quantizeBorderWidth(w, scale)
+			snapped, phys = QuantizeBorderWidth(w, scale)
 		}
 		if phys == want && math.Floor(float64(snapped)*s64) < float64(want) {
 			return scale, w, want
@@ -35,24 +35,38 @@ func roundTripTruncatingBorder(t *testing.T) (scale float32, logicalInput float3
 func TestPhysQuantizeBorderQ5A(t *testing.T) {
 	// Zero and negative zero preserve sign bits and yield 0 physical pixels.
 	negZero := float32(math.Copysign(0, -1))
-	if logW, physW := quantizeBorderWidth(0, 1.3); math.Float32bits(logW) != 0 || physW != 0 {
-		t.Fatalf("quantizeBorderWidth(+0, 1.3) = (%v, %d), want (+0, 0)", logW, physW)
+	if logW, physW := QuantizeBorderWidth(0, 1.3); math.Float32bits(logW) != 0 || physW != 0 {
+		t.Fatalf("QuantizeBorderWidth(+0, 1.3) = (%v, %d), want (+0, 0)", logW, physW)
 	}
-	if logW, physW := quantizeBorderWidth(negZero, 1.3); math.Float32bits(logW) != math.Float32bits(negZero) || physW != 0 {
-		t.Fatalf("quantizeBorderWidth(-0, 1.3) = (0x%08x, %d), want (-0, 0)", math.Float32bits(logW), physW)
+	if logW, physW := QuantizeBorderWidth(negZero, 1.3); math.Float32bits(logW) != math.Float32bits(negZero) || physW != 0 {
+		t.Fatalf("QuantizeBorderWidth(-0, 1.3) = (0x%08x, %d), want (-0, 0)", math.Float32bits(logW), physW)
 	}
 
 	// NaN and negative zero / negative values stay safe and yield 0 physical pixels.
-	if logW, physW := quantizeBorderWidth(nan32, 1.3); logW != 0 || math.Signbit(float64(logW)) || physW != 0 {
-		t.Fatalf("quantizeBorderWidth(NaN, 1.3) = (%v, %d), want (+0, 0)", logW, physW)
+	if logW, physW := QuantizeBorderWidth(nan32, 1.3); logW != 0 || math.Signbit(float64(logW)) || physW != 0 {
+		t.Fatalf("QuantizeBorderWidth(NaN, 1.3) = (%v, %d), want (+0, 0)", logW, physW)
 	}
-	if logW, physW := quantizeBorderWidth(-2, 1.3); logW != -2 || physW != 0 {
-		t.Fatalf("quantizeBorderWidth(-2, 1.3) = (%v, %d), want (-2, 0)", logW, physW)
+	if logW, physW := QuantizeBorderWidth(-2, 1.3); logW != -2 || physW != 0 {
+		t.Fatalf("QuantizeBorderWidth(-2, 1.3) = (%v, %d), want (-2, 0)", logW, physW)
 	}
 
 	// Overflow clamp hits math.MaxInt32.
-	if _, physW := quantizeBorderWidth(1e12, 1e3); physW != math.MaxInt32 {
+	if _, physW := QuantizeBorderWidth(1e12, 1e3); physW != math.MaxInt32 {
 		t.Fatalf("overflow clamp physW = %d, want MaxInt32", physW)
+	}
+
+	// Non-positive or non-finite scales guard against NaN/Inf propagation.
+	pInf32 := float32(math.Inf(1))
+	nInf32 := float32(math.Inf(-1))
+	for _, badScale := range []float32{0, -1.5, nan32, pInf32, nInf32} {
+		if logW, physW := QuantizeBorderWidth(1.5, badScale); logW != 1.5 || physW != 0 {
+			t.Fatalf("QuantizeBorderWidth(1.5, %v) = (%v, %d), want (1.5, 0)", badScale, logW, physW)
+		}
+		rawBorder := Rect[Dimension]{Left: Length(2), Right: Length(2), Top: Length(2), Bottom: Length(2)}
+		logR, physR := resolveBorder(rawBorder, none, badScale)
+		if logR != (Rect[float32]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
+			t.Fatalf("resolveBorder(badScale=%v) = (%+v, %+v), want unquantized raw + zero phys", badScale, logR, physR)
+		}
 	}
 
 	// roundPhysCoord clamps both bounds, guards NaN, and rounds halves toward +inf.
@@ -85,7 +99,7 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 	for _, scale := range testRoundingScales {
 		var prev int32
 		for _, w := range widths {
-			logW, physW := quantizeBorderWidth(w, scale)
+			logW, physW := QuantizeBorderWidth(w, scale)
 			var want int32
 			if w > 0 {
 				want = max(int32(math.Floor(float64(w)*float64(scale))), 1)

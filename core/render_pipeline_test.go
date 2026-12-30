@@ -86,9 +86,9 @@ func TestPaintReadCtxGuards(t *testing.T) {
 		if IsVerifyReadOnly(nilPRC) {
 			t.Fatal("IsVerifyReadOnly((*paintReadCtx)(nil)) must be false")
 		}
-		app, vrc, track, isNil := inspectReadContext(nilPRC)
-		if app != nil || vrc != nil || track || !isNil {
-			t.Fatalf("inspectReadContext(nilPRC) = (%v, %v, %v, %v)", app, vrc, track, isNil)
+		app, vrc, track, isNil, expired := inspectReadContext(nilPRC)
+		if app != nil || vrc != nil || track || !isNil || expired {
+			t.Fatalf("inspectReadContext(nilPRC) = (%v, %v, %v, %v, %v)", app, vrc, track, isNil, expired)
 		}
 		nilPRC.recordRead(nil)
 		nilPRC.stillMoving()

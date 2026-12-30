@@ -721,12 +721,9 @@ func (p *framePipeline) predictWillFocusEditable(root *RenderNode, st *presentRe
 		if !p.tree.verifyTextSel.active {
 			return false
 		}
-		resolveRef := func(r *Ref) NodeID {
-			return p.resolvePendingRef(r, st, nil)
-		}
 		var stackBuf [maxActiveOverlays]overlayFocusEntry
 		workStack := append(stackBuf[:0], p.tree.verifyFocusInput.overlayStack...)
-		plan := computeFocusSettlementPlan(p.tree, root, &p.tree.verifyFocusInput, workStack, resolveRef, nil)
+		plan := computeFocusSettlementPlan(p.tree, root, &p.tree.verifyFocusInput, workStack, p.frameRefID, nil)
 		nextFocus = plan.nextFocus
 	} else {
 		if p.win == nil || p.win.closed {

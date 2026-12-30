@@ -231,13 +231,17 @@ func checkClosedSourceRead(owner *App, rc ReadContext, op string) {
 	owner.checkUIThread(op)
 	checkReadAllowed(rc, op)
 	checkNotDisposing(owner, op)
-	app, vrc, _, isNil := inspectReadContext(rc)
+	app, vrc, _, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		checkPeekAllowed(owner, op)
 		return
 	}
+	if expired {
+		checkOwnerMatch(owner, app, op)
+		return
+	}
 	if vrc != nil {
-		checkGraphOwner(owner, nil, app, op)
+		_ = checkGraphOwner(owner, nil, app, op)
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -356,6 +360,17 @@ func (w *Window) ScaleSource() ReadSource[float32] {
 	return windowScaleSource{win: w, owner: w.app, state: &env.scale}
 }
 
+func (cx *Cx) verifyShadowWindowEnv() *windowEnvValues {
+	if cx.readTarget == nil || !cx.readTarget.verifyShadow || cx.tree == nil || cx.tree.verifySourceTree == nil {
+		return nil
+	}
+	win := cx.tree.verifySourceTree.win
+	if win == nil {
+		return nil
+	}
+	return win.env
+}
+
 func (cx *Cx) usesDirectWindowEnvRead(app *App) bool {
 	return cx.offline != nil || (app != nil && app.isVerifyReadOnly() && cx.win.env == nil)
 }
@@ -374,6 +389,9 @@ func (cx *Cx) WindowScale() float32 {
 		return 1
 	}
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		if env := cx.verifyShadowWindowEnv(); env != nil {
+			cx.recordRead(&env.scale.src)
+		}
 		return normalizeScale(cx.tree.verifyScale)
 	}
 	if cx.win == nil {
@@ -401,6 +419,9 @@ func (cx *Cx) WindowActive() bool {
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
 		if cx.tree.verifySourceTree != nil && cx.tree.verifySourceTree.win == nil {
 			return false
+		}
+		if env := cx.verifyShadowWindowEnv(); env != nil {
+			cx.recordRead(&env.active.src)
 		}
 		return cx.tree.verifyWindowActive
 	}
@@ -524,6 +545,12 @@ func (cx *Cx) readWindowEdgeInset(
 	}
 	// 3. Oracle read-only snapshot.
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		if env := cx.verifyShadowWindowEnv(); env != nil {
+			if envKeyID != 0 {
+				cx.recordDefaultEnvDep(envKeyID)
+			}
+			cx.recordRead(&pickState(env).src)
+		}
 		return pickVerify(cx.tree.verifyInsets)
 	}
 	// 4. Windowless Cx (no explicit scope): zero with zero defaultEnvDeps writes.

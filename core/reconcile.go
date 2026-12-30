@@ -33,6 +33,9 @@ type phase1State struct {
 	pendingMount          []*RenderNode
 	pendingUnmount        []*RenderNode
 	cascadeDepth          uint8
+	// scopeRoot limits a boundary recovery to its own subtree: a fallback never
+	// migrates a GlobalKey node that lives elsewhere (D4727).
+	scopeRoot *RenderNode
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -60,6 +63,9 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	if kind == kindOverlay {
 		st.tree.overlayHostCount++
 	}
+	if kind == kindVirtualScroll {
+		st.tree.virtualScrollCount++
+	}
 	if kind == kindEditableText {
 		st.tree.editableNodeCount++
 	}
@@ -74,6 +80,45 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	}
 	st.claimNode(n)
 	return n
+}
+
+func (st *phase1State) checkGlobalKeyAvailable(gk GlobalKey, id NodeID) {
+	if !gk.Valid() {
+		return
+	}
+	if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != id {
+		panic(errDuplicateGlobalKey)
+	}
+}
+
+func (st *phase1State) recordSeenGlobalKey(gk GlobalKey, id NodeID) {
+	if !gk.Valid() {
+		return
+	}
+	if st.seenGlobalKeys == nil {
+		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
+	}
+	st.seenGlobalKeys[gk] = id
+}
+
+func (st *phase1State) recordGlobalKeyTombstone(gk GlobalKey) {
+	if !gk.Valid() {
+		return
+	}
+	if st.seenGlobalKeys == nil {
+		st.seenGlobalKeys = make(map[GlobalKey]NodeID)
+	}
+	st.seenGlobalKeys[gk] = NodeID(0)
+}
+
+func (st *phase1State) removeSeenGlobalKeyIfMatch(gk GlobalKey, id NodeID) {
+	if !gk.Valid() || !id.Valid() || st.seenGlobalKeys == nil {
+		return
+	}
+	if st.seenGlobalKeys[gk] != id {
+		return
+	}
+	delete(st.seenGlobalKeys, gk)
 }
 
 func (st *phase1State) checkOverflowStateAvailable(s *OverflowState, id NodeID) {
@@ -99,6 +144,16 @@ func (st *phase1State) recordSeenOverflowState(s *OverflowState, id NodeID) {
 	st.seenOverflowStates[s] = id
 }
 
+func (st *phase1State) removeSeenOverflowStateIfMatch(s *OverflowState, id NodeID) {
+	if s == nil || !id.Valid() || st.seenOverflowStates == nil {
+		return
+	}
+	if st.seenOverflowStates[s] != id {
+		return
+	}
+	delete(st.seenOverflowStates, s)
+}
+
 func (st *phase1State) checkRefAvailable(r *Ref, id NodeID) {
 	if r == nil {
 		return
@@ -119,6 +174,16 @@ func (st *phase1State) recordSeenRef(r *Ref, id NodeID) {
 		st.seenRefs = make(map[*Ref]NodeID)
 	}
 	st.seenRefs[r] = id
+}
+
+func (st *phase1State) removeSeenRefIfMatch(r *Ref, id NodeID) {
+	if r == nil || !id.Valid() || st.seenRefs == nil {
+		return
+	}
+	if st.seenRefs[r] != id {
+		return
+	}
+	delete(st.seenRefs, r)
 }
 
 func (st *phase1State) checkTextStateAvailable(s *TextFieldState, id NodeID) {
@@ -143,13 +208,19 @@ func (st *phase1State) recordSeenTextState(s *TextFieldState, id NodeID) {
 	st.seenTextStates[s] = id
 }
 
+func (st *phase1State) removeSeenTextStateIfMatch(s *TextFieldState, id NodeID) {
+	if s == nil || !id.Valid() || st.seenTextStates == nil {
+		return
+	}
+	if st.seenTextStates[s] != id {
+		return
+	}
+	delete(st.seenTextStates, s)
+}
+
 func (st *phase1State) claimExistingNode(n *RenderNode) {
 	gk := n.globalKey()
-	if gk.Valid() {
-		if prevID, dup := st.seenGlobalKeys[gk]; dup && prevID != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-	}
+	st.checkGlobalKeyAvailable(gk, n.id)
 	ref := nodeRef(n)
 	st.checkRefAvailable(ref, n.id)
 	os := nodeOverflowState(n)
@@ -158,9 +229,7 @@ func (st *phase1State) claimExistingNode(n *RenderNode) {
 	st.checkTextStateAvailable(ts, n.id)
 	ctrl := nodeScrollController(n)
 	st.checkScrollControllerAvailable(ctrl, n.id)
-	if gk.Valid() {
-		st.seenGlobalKeys[gk] = n.id
-	}
+	st.recordSeenGlobalKey(gk, n.id)
 	st.recordSeenRef(ref, n.id)
 	st.recordSeenOverflowState(os, n.id)
 	st.recordSeenTextState(ts, n.id)
@@ -220,6 +289,9 @@ type reconcileContext struct {
 	inEachRow              bool
 	eachRowKey             string
 	eachRowScopePos        int
+	virtualRowKind         uint8
+	virtualRowIdx          int
+	virtualRowKey          string
 	parentMigrated         bool
 	parentPath             string
 	nodePath               string
@@ -334,7 +406,7 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 }
 
 func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
 		t.commitTextFieldHosts(st.seenTextStates)
 		return
 	}
@@ -348,17 +420,15 @@ func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		if outer := outermostOverlay(n); outer != nil {
-			if _, active := st.activeNodes[outer.id]; active {
-				merged[s] = entry.nodeID
-			}
+		if isDeferredDescendantPreservedByPhase1(st, n) {
+			merged[s] = entry.nodeID
 		}
 	}
 	t.commitTextFieldHosts(merged)
 }
 
 func (t *treeStore) commitPhase1Refs(st *phase1State) {
-	if len(t.overlays) == 0 {
+	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
 		t.commitRefs(st.seenRefs)
 		return
 	}
@@ -372,11 +442,9 @@ func (t *treeStore) commitPhase1Refs(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		// Use outermost overlay host membership in st.activeNodes (flagDead is not set yet).
-		if outer := outermostOverlay(n); outer != nil {
-			if _, active := st.activeNodes[outer.id]; active {
-				merged[r] = id
-			}
+		// Use outermost deferred host membership in st.activeNodes (flagDead is not set yet).
+		if isDeferredDescendantPreservedByPhase1(st, n) {
+			merged[r] = id
 		}
 	}
 	t.commitRefs(merged)
@@ -474,7 +542,7 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 			u.children = u.children[:0]
 		}
 		if u.cold != nil && u.cold.globalKey.Valid() {
-			sgk := scopedGlobalKey{overlayID: nodeDomainOverlayID(u), key: u.cold.globalKey}
+			sgk := scopedGlobalKey{hostID: nodeDeferredHostID(u), key: u.cold.globalKey}
 			if t.globalKeys[sgk] == u.id {
 				delete(t.globalKeys, sgk)
 			}
@@ -488,11 +556,11 @@ func (t *treeStore) finalizeDetached(st *phase1State) {
 }
 
 func (t *treeStore) markExistingActive(st *phase1State, n *RenderNode, nodePath string) {
-	if n == nil {
+	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() {
+	if n.isDeferredReconcileHost() {
 		return
 	}
 	if n.kind == kindErrorBoundary {
@@ -529,7 +597,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 		return
 	}
 	st.claimExistingNode(n)
-	if n.isOverlayHost() {
+	if n.isDeferredReconcileHost() {
 		return
 	}
 	childCx := childCxForNode(parentCx, n)
@@ -999,6 +1067,12 @@ func (t *treeStore) reconcileConcreteNode(st *phase1State, el Element, rc reconc
 			rc.nodePath = computeChildCanonicalPath(rc, kindScrollView)
 		}
 		return t.reconcileScrollView(st, v, rc)
+	case *VirtualScrollElement:
+		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
+		if st.oracle != nil {
+			rc.nodePath = computeChildCanonicalPath(rc, kindVirtualScroll)
+		}
+		return t.reconcileVirtualScroll(st, v, rc)
 	case *OverflowRowElement:
 		rc.meta = mergeElemMeta(rc.meta, v.key, v.hasKey, v.globalKey, v.id, v.scopeID)
 		if st.oracle != nil {
@@ -1086,9 +1160,10 @@ func (t *treeStore) matchCandidate(
 		if _, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup {
 			panic(errDuplicateGlobalKey)
 		}
-		sgk := scopedGlobalKey{overlayID: enclosingOverlayID(rc.parent), key: rc.meta.globalKey}
+		sgk := scopedGlobalKey{hostID: enclosingDeferredReconcileHostID(rc.parent), key: rc.meta.globalKey}
 		if id, ok := t.globalKeys[sgk]; ok {
-			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
+			cand := t.arena.resolve(id)
+			if cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) && (st.scopeRoot == nil || isDescendantOrSelf(cand, st.scopeRoot)) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
 			}
@@ -1161,6 +1236,7 @@ func needMetaCold(rc reconcileContext) bool {
 		rc.meta.explicitID != "" ||
 		len(rc.meta.scopeIDs) > 0 ||
 		rc.inEachRow ||
+		rc.virtualRowKind != vRowNone ||
 		len(rc.meta.envScopes) > 0 ||
 		rc.meta.theme != nil ||
 		len(rc.meta.pointerHandlers) > 0 ||
@@ -1320,6 +1396,17 @@ func syncNodeInteract(
 	return actionsChanged, prevSemBits != interactSemanticCapBits(ic) || actionsChanged
 }
 
+// keyOwnedOutsideScope reports whether a live node outside a boundary recovery
+// scope owns sgk. Overwriting that entry would drop the owner's key when the
+// fallback unwinds; the layer walk publishes the winner once the frame commits.
+func (t *treeStore) keyOwnedOutsideScope(sgk scopedGlobalKey, scopeRoot *RenderNode) bool {
+	if scopeRoot == nil {
+		return false
+	}
+	existing := t.arena.resolve(t.globalKeys[sgk])
+	return existing != nil && existing.flags&flagDead == 0 && !isDescendantOrSelf(existing, scopeRoot)
+}
+
 func (t *treeStore) applyNodeCommon(
 	st *phase1State,
 	n *RenderNode,
@@ -1332,24 +1419,24 @@ func (t *treeStore) applyNodeCommon(
 	migrated bool,
 ) (prevText Color, prevTheme *Theme) {
 	// Pre-check GlobalKey and Ref conflicts before mutating any node or table state.
-	if rc.meta.globalKey.Valid() {
-		if prevID, dup := st.seenGlobalKeys[rc.meta.globalKey]; dup && prevID != n.id {
-			panic(errDuplicateGlobalKey)
-		}
-	}
+	st.checkGlobalKeyAvailable(rc.meta.globalKey, n.id)
 	st.checkRefAvailable(ref, n.id)
 
 	oldGK := n.globalKey()
-	domID := enclosingOverlayID(rc.parent)
+	hostID := enclosingDeferredReconcileHostID(rc.parent)
 	if oldGK.Valid() && oldGK != rc.meta.globalKey {
-		oldSGK := scopedGlobalKey{overlayID: domID, key: oldGK}
+		oldSGK := scopedGlobalKey{hostID: hostID, key: oldGK}
 		if t.globalKeys[oldSGK] == n.id {
 			delete(t.globalKeys, oldSGK)
 		}
+		st.removeSeenGlobalKeyIfMatch(oldGK, n.id)
 	}
 	if rc.meta.globalKey.Valid() {
-		st.seenGlobalKeys[rc.meta.globalKey] = n.id
-		t.globalKeys[scopedGlobalKey{overlayID: domID, key: rc.meta.globalKey}] = n.id
+		st.recordSeenGlobalKey(rc.meta.globalKey, n.id)
+		newSGK := scopedGlobalKey{hostID: hostID, key: rc.meta.globalKey}
+		if !t.keyOwnedOutsideScope(newSGK, st.scopeRoot) {
+			t.globalKeys[newSGK] = n.id
+		}
 	}
 	prevText = rc.prevInheritedTextColor
 	prevTheme = rc.prevPresentedTheme
@@ -1369,6 +1456,9 @@ func (t *treeStore) applyNodeCommon(
 		flags := dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
 		if n.dirty&subDirtyOverlay != 0 {
 			flags |= subDirtyOverlay
+		}
+		if n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+			flags |= subDirtyPostLayout
 		}
 		t.markDirty(n, flags)
 		t.ids.dirty = true
@@ -1431,10 +1521,18 @@ func (t *treeStore) applyNodeCommon(
 	c.hasKey = rc.meta.hasKey
 	c.globalKey = rc.meta.globalKey
 
-	rowChanged := c.inEachRow != rc.inEachRow || c.eachRowKey != rc.eachRowKey || c.eachRowScopePos != rc.eachRowScopePos
+	rowChanged := c.inEachRow != rc.inEachRow ||
+		c.eachRowKey != rc.eachRowKey ||
+		c.eachRowScopePos != rc.eachRowScopePos ||
+		c.virtualRowKind != rc.virtualRowKind ||
+		c.virtualRowIdx != rc.virtualRowIdx ||
+		c.virtualRowKey != rc.virtualRowKey
 	c.inEachRow = rc.inEachRow
 	c.eachRowKey = rc.eachRowKey
 	c.eachRowScopePos = rc.eachRowScopePos
+	c.virtualRowKind = rc.virtualRowKind
+	c.virtualRowIdx = rc.virtualRowIdx
+	c.virtualRowKey = rc.virtualRowKey
 
 	if rowChanged || c.explicitID != rc.meta.explicitID || !slices.Equal(c.scopeIDs, rc.meta.scopeIDs) {
 		c.explicitID = rc.meta.explicitID
@@ -1443,6 +1541,9 @@ func (t *treeStore) applyNodeCommon(
 		t.ids.dirty = true
 	}
 	if c.ref != ref {
+		if c.ref != nil {
+			st.removeSeenRefIfMatch(c.ref, n.id)
+		}
 		c.ref = ref
 		t.sem.dirty = true
 	}
@@ -1912,7 +2013,7 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	}
 	if cfg.isEmpty() {
 		if sc := node.scrollCold(); sc != nil {
-			sc.controller = nil
+			st.setNodeScrollController(sc, node.id, nil)
 			sc.onScroll = nil
 			sc.stickToBottom = false
 			sc.chain = ScrollChainPropagate
@@ -1921,7 +2022,7 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	}
 	st.checkScrollControllerAvailable(cfg.controller, node.id)
 	sc := node.ensureScrollCold()
-	sc.controller = cfg.controller
+	st.setNodeScrollController(sc, node.id, cfg.controller)
 	sc.onScroll = cfg.onScroll
 	sc.stickToBottom = cfg.stickToBottom
 	if cfg.hasScrollChain {
@@ -1929,7 +2030,6 @@ func (t *treeStore) syncDivScrollConfig(st *phase1State, node *RenderNode, di *d
 	} else {
 		sc.chain = ScrollChainPropagate
 	}
-	st.recordSeenScrollController(cfg.controller, node.id)
 }
 
 func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement, rc reconcileContext) *RenderNode {
@@ -1954,13 +2054,12 @@ func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement
 	visChanged := normalizeScrollbarVisibility(sc.scrollbarX) != normNewX ||
 		normalizeScrollbarVisibility(sc.scrollbarY) != normNewY
 	sc.axis = elem.spec.Axis
-	sc.controller = elem.spec.Controller
+	st.setNodeScrollController(sc, node.id, elem.spec.Controller)
 	sc.chain = elem.spec.Chain
 	sc.scrollbarX = normNewX
 	sc.scrollbarY = normNewY
 	sc.stickToBottom = elem.spec.StickToBottom
 	sc.onScroll = elem.spec.OnScroll
-	st.recordSeenScrollController(elem.spec.Controller, node.id)
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	} else if axisChanged {
@@ -1971,6 +2070,60 @@ func (t *treeStore) reconcileScrollView(st *phase1State, elem *ScrollViewElement
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	childCx := childCxForNode(rc.cx, node)
 	t.replaceSingleChild(st, node, childCx, elem.spec.Child, migrated || rc.parentMigrated, rc.nodePath, childPrevText, childPrevTheme)
+	node.dirty &^= dirtyReconcile | subDirtyReconcile
+	return node
+}
+
+func (t *treeStore) reconcileVirtualScroll(st *phase1State, elem *VirtualScrollElement, rc reconcileContext) *RenderNode {
+	node, migrated := t.matchCandidate(st, &rc, kindVirtualScroll, nil, nil)
+	created := node == nil
+	if created {
+		node = st.allocNode(kindVirtualScroll)
+	}
+	st.checkScrollControllerAvailable(elem.spec.Controller, node.id)
+	var di *divInteract
+	if elem.onWheel != nil {
+		local := divInteract{onWheel: elem.onWheel}
+		di = &local
+	}
+	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, elem.focusable, di, migrated)
+	sc := node.ensureScrollCold()
+	vc := node.ensureVirtualCold()
+	normAxis, rawAxisInvalid := normalizeVirtualScrollAxis(elem.spec.Axis)
+	axisChanged := sc.axis != normAxis
+	normNewX := normalizeScrollbarVisibility(elem.spec.ScrollbarX)
+	normNewY := normalizeScrollbarVisibility(elem.spec.ScrollbarY)
+	visChanged := normalizeScrollbarVisibility(sc.scrollbarX) != normNewX ||
+		normalizeScrollbarVisibility(sc.scrollbarY) != normNewY
+	sc.axis = normAxis
+	st.setNodeScrollController(sc, node.id, elem.spec.Controller)
+	sc.chain = elem.spec.Chain
+	sc.scrollbarX = normNewX
+	sc.scrollbarY = normNewY
+	sc.stickToBottom = elem.spec.StickToBottom
+	sc.onScroll = elem.spec.OnScroll
+
+	vc.itemCount = elem.spec.ItemCount
+	vc.itemExtent = elem.spec.ItemExtent
+	vc.itemExtentAt = elem.spec.ItemExtentAt
+	vc.dataVersion = elem.spec.DataVersion
+	vc.overscan = clampVirtualOverscan(elem.spec.Overscan)
+	vc.itemKey = elem.spec.ItemKey
+	vc.buildItem = elem.spec.BuildItem
+	vc.pinFocused = elem.spec.PinFocused
+	vc.rawAxisInvalid = rawAxisInvalid
+	vc.specDirty = true
+
+	dirty := dirtyPostLayout
+	if created {
+		dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+	} else if axisChanged {
+		dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySummary
+	} else if visChanged {
+		dirty |= dirtyPaint
+	}
+	t.markDirty(node, dirty)
+	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node
 }
@@ -1999,17 +2152,16 @@ func (t *treeStore) reconcileText(st *phase1State, elem *TextElement, rc reconci
 func (t *treeStore) syncEditableScrollConfig(st *phase1State, node *RenderNode, spec EditableTextSpec) {
 	if spec.ScrollController == nil && spec.OnScroll == nil && spec.ScrollChain == ScrollChainPropagate {
 		if sc := node.scrollCold(); sc != nil {
-			sc.controller = nil
+			st.setNodeScrollController(sc, node.id, nil)
 			sc.onScroll = nil
 			sc.chain = ScrollChainPropagate
 		}
 		return
 	}
 	sc := node.ensureScrollCold()
-	sc.controller = spec.ScrollController
+	st.setNodeScrollController(sc, node.id, spec.ScrollController)
 	sc.onScroll = spec.OnScroll
 	sc.chain = spec.ScrollChain
-	st.recordSeenScrollController(spec.ScrollController, node.id)
 }
 
 func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextElement, rc reconcileContext) *RenderNode {
@@ -2022,9 +2174,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	}
 	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
 	if node == nil {
-		if _, dup := st.seenTextStates[elem.spec.State]; dup {
-			panic(errDupTextFieldState)
-		}
+		st.checkTextStateAvailable(elem.spec.State, 0)
 		node = st.allocNode(kindEditableText)
 	}
 	st.checkTextStateAvailable(elem.spec.State, node.id)
@@ -2045,6 +2195,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
 		ec.spec = elem.spec
 		if stateSwapped {
+			st.removeSeenTextStateIfMatch(ec.state, node.id)
 			ec.state = elem.spec.State
 			// Symmetrically reset committedScrollX, preferredX, and vertical scroll offset on both main and Oracle trees.
 			ec.committedScrollX = 0
@@ -2576,23 +2727,7 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 			if u == nil || u == bn {
 				continue
 			}
-			delete(st.activeNodes, u.id)
-			if gk := u.globalKey(); gk.Valid() {
-				st.seenGlobalKeys[gk] = NodeID(0)
-			}
-			if u.cold != nil && u.cold.ref != nil && st.seenRefs[u.cold.ref] == u.id {
-				delete(st.seenRefs, u.cold.ref)
-			}
-			if os := nodeOverflowState(u); os != nil && st.seenOverflowStates[os] == u.id {
-				delete(st.seenOverflowStates, os)
-			}
-			if s := nodeTextFieldState(u); s != nil && st.seenTextStates[s] == u.id {
-				delete(st.seenTextStates, s)
-			}
-			if ctrl := nodeScrollController(u); ctrl != nil && st.seenScrollControllers[ctrl] == u.id {
-				delete(st.seenScrollControllers, ctrl)
-			}
-			st.queueSubtreeDetach(u)
+			rollbackBoundaryClaimedNode(st, u)
 		}
 		clear(st.claimedOrder[claimMark:])
 		st.claimedOrder = st.claimedOrder[:claimMark]
@@ -2603,20 +2738,42 @@ func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, old
 	bn.children = nil
 }
 
+func rollbackBoundaryClaimedNode(st *phase1State, u *RenderNode) {
+	delete(st.activeNodes, u.id)
+	if gk := u.globalKey(); gk.Valid() {
+		st.recordGlobalKeyTombstone(gk)
+	}
+	if u.cold != nil && u.cold.ref != nil {
+		st.removeSeenRefIfMatch(u.cold.ref, u.id)
+	}
+	if os := nodeOverflowState(u); os != nil {
+		st.removeSeenOverflowStateIfMatch(os, u.id)
+	}
+	if s := nodeTextFieldState(u); s != nil {
+		st.removeSeenTextStateIfMatch(s, u.id)
+	}
+	if ctrl := nodeScrollController(u); ctrl != nil {
+		st.removeSeenScrollControllerIfMatch(ctrl, u.id)
+	}
+	st.queueSubtreeDetach(u)
+}
+
 func (t *treeStore) releaseFailedSubtree(st *phase1State, u, expectedParent *RenderNode) {
 	if u == nil || u.parentPtr != expectedParent {
 		return
 	}
-	for i := range u.children {
-		ch := u.children[i]
-		if ch == nil {
-			continue
+	if !u.isDeferredReconcileHost() {
+		for i := range u.children {
+			ch := u.children[i]
+			if ch == nil {
+				continue
+			}
+			if ch.parentPtr != u {
+				u.children[i] = nil
+				continue
+			}
+			t.releaseFailedSubtree(st, ch, u)
 		}
-		if ch.parentPtr != u {
-			u.children[i] = nil
-			continue
-		}
-		t.releaseFailedSubtree(st, ch, u)
 	}
 	delete(st.activeNodes, u.id)
 	st.queueSubtreeDetach(u)

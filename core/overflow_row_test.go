@@ -1385,8 +1385,8 @@ func TestOverflowRowCommitDiffUnwindAndFallback(t *testing.T) {
 		}
 
 		// 4b. Non-window-root degenerate branch (targetRect 0x0):
-		// Note: recoverBoundaryTx unconditionally unmounts bn.children and seeds all live sibling
-		// GlobalKeys into st.seenGlobalKeys (seedAllActiveOverlays), so end-to-end Paint Fallback
+		// Note: recoverBoundaryTx unconditionally unmounts bn.children and seeds the live healthy
+		// GlobalKeys of its own layer into st.seenGlobalKeys, so end-to-end Paint Fallback
 		// cannot reuse an active sibling GlobalKey node (reusing an active sibling GK raises
 		// errDuplicateGlobalKey, while unmounting the sibling in Phase 1 kills its node before
 		// Phase 4a). Therefore both paint_phase.go:647-650 and :691-694 act as defensive symmetric
@@ -2346,8 +2346,8 @@ func TestOverflowRowScratchRetainAndShrinkThresholds(t *testing.T) {
 		assertOverflowVerifyOK(t, hc, "65->nil slots shrink")
 	})
 
-	// 2. p.overflowCommit (liveBindings, liveSeen, detached, notify) & overlayScratch.frameOverflowStates: 64 retain vs 65 shrink (§0.0 #6).
-	t.Run("64_retain_vs_65_shrink_states_commit_and_overlay_scratch", func(t *testing.T) {
+	// 2. p.overflowCommit (liveBindings, liveSeen, detached, notify) & handleIndex.sealed.overflow: 64 retain vs 65 shrink (§0.0 #6).
+	t.Run("64_retain_vs_65_shrink_states_commit_and_handle_index", func(t *testing.T) {
 		t.Parallel()
 		states := make([]*OverflowState, 65)
 		for i := range states {
@@ -2385,18 +2385,18 @@ func TestOverflowRowScratchRetainAndShrinkThresholds(t *testing.T) {
 		if cap(sc.liveBindings) < 64 || sc.liveSeen == nil {
 			t.Fatalf("64 states must retain liveBindings(cap=%d) and liveSeen(%v)", cap(sc.liveBindings), sc.liveSeen != nil)
 		}
-		if hc.win.pipeline.ovScratch.frameOverflowStates == nil {
-			t.Fatal("64 states must retain ovScratch.frameOverflowStates map")
+		if hc.win.pipeline.handleIndex.sealed.overflow == nil {
+			t.Fatal("64 states must retain handleIndex.sealed.overflow map")
 		}
 
-		// Grow to 65 collapsed states -> exceeds 64 -> shrinks liveBindings, liveSeen, and ovScratch.frameOverflowStates.
+		// Grow to 65 collapsed states -> exceeds 64 -> shrinks liveBindings, liveSeen, and handleIndex.sealed.overflow.
 		count.Set(65)
 		hc.Frame()
 		if sc.liveBindings != nil || sc.liveSeen != nil {
 			t.Fatalf("65 states must shrink liveBindings(%v) and liveSeen(%v) to nil", sc.liveBindings != nil, sc.liveSeen != nil)
 		}
-		if hc.win.pipeline.ovScratch.frameOverflowStates != nil {
-			t.Fatal("65 states must shrink ovScratch.frameOverflowStates to nil")
+		if hc.win.pipeline.handleIndex.sealed.overflow != nil {
+			t.Fatal("65 states must shrink handleIndex.sealed.overflow to nil")
 		}
 
 		// Unmount all 65 collapsed states in one frame -> hits sc.detached (>64) and sc.notify (>64) shrink to nil (§0.0 #6)!

@@ -470,22 +470,24 @@ func resolveRectOrZero(r Rect[Dimension], ctx optF32) Rect[float32] {
 	}
 }
 
-// quantizeBorderWidth snaps a resolved border width to integer physical pixels
+// QuantizeBorderWidth snaps a resolved border width to integer physical pixels
 // under ADR-137 Q5=A (CSS Values 4 / Blink Chrome 109+):
 // w <= 0 -> 0; w > 0 -> max(1, floor(float64(w) * float64(scale))).
 // It returns both the snapped logical width and the exact integer physical
 // width so callers never suffer float32 round-trip truncation at non-power-of-two
 // scales.
-func quantizeBorderWidth(w, scale float32) (float32, int32) {
+func QuantizeBorderWidth(w, scale float32) (logical float32, phys int32) {
 	if !(w > 0) {
 		if math.IsNaN(float64(w)) {
 			return 0, 0
 		}
 		return w, 0
 	}
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
+		return w, 0
+	}
 	s := float64(scale)
 	scaled := math.Floor(float64(w) * s)
-	var phys int32
 	switch {
 	case scaled < 1:
 		phys = 1
@@ -503,15 +505,15 @@ func quantizeBorderWidth(w, scale float32) (float32, int32) {
 // widths (zero when scale <= 0).
 func resolveBorder(r Rect[Dimension], ctx optF32, scale float32) (Rect[float32], Rect[int32]) {
 	raw := resolveRectOrZero(r, ctx)
-	if scale <= 0 {
+	if !(scale > 0) || math.IsInf(float64(scale), 0) {
 		return raw, Rect[int32]{}
 	}
 	var logical Rect[float32]
 	var physical Rect[int32]
-	logical.Left, physical.Left = quantizeBorderWidth(raw.Left, scale)
-	logical.Right, physical.Right = quantizeBorderWidth(raw.Right, scale)
-	logical.Top, physical.Top = quantizeBorderWidth(raw.Top, scale)
-	logical.Bottom, physical.Bottom = quantizeBorderWidth(raw.Bottom, scale)
+	logical.Left, physical.Left = QuantizeBorderWidth(raw.Left, scale)
+	logical.Right, physical.Right = QuantizeBorderWidth(raw.Right, scale)
+	logical.Top, physical.Top = QuantizeBorderWidth(raw.Top, scale)
+	logical.Bottom, physical.Bottom = QuantizeBorderWidth(raw.Bottom, scale)
 	return logical, physical
 }
 

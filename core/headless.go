@@ -496,7 +496,7 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		out.Elevation = mapBridgeElevation(rs.elevationValue())
 		out.Cursor = mapBridgeCursor(rs.cursor)
 	}
-	if n.kind == kindScrollView {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll {
 		if sc := n.scrollCold(); sc != nil {
 			switch sc.axis {
 			case ScrollAxisHorizontal:
@@ -1913,7 +1913,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, p.resolveIdleMainTextSelection(), true)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (hc *headlessCore) SemanticTree() any {

@@ -1359,6 +1359,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 				markTextLinkVisualDirty(tree, oldNode, true)
 			}
 		}
+		if startFocus != 0 && curFocus != startFocus {
+			markFocusVirtualScrollAncestorsDirty(tree, startFocus)
+		}
 		newNode := tree.arena.resolve(curFocus)
 		if newNode != nil {
 			newNode.flags |= flagHasFocus
@@ -1485,6 +1488,26 @@ func (w *Window) enqueueDivFocusCallbacks(tree *treeStore, oldID, newID NodeID) 
 		w.pipeline.enqueuePostEvent(func() {
 			w.invokeDivFocusCallback(tree, newID, newFocus, now, true)
 		})
+	}
+}
+
+func markFocusVirtualScrollAncestorsDirty(tree *treeStore, focusID NodeID) {
+	if tree == nil || !focusID.Valid() {
+		return
+	}
+	oldNode := tree.arena.resolveRaw(focusID)
+	if oldNode == nil {
+		return
+	}
+	for cur := oldNode.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.flags&flagDead == 0 && cur.kind == kindVirtualScroll {
+			if vc := cur.virtualCold(); vc != nil && vc.pinnedFocusIdx >= 0 {
+				tree.markDirty(cur, dirtyPostLayout)
+			}
+		}
+		if cur.isOverlayHost() {
+			break
+		}
 	}
 }
 
@@ -1785,7 +1808,10 @@ func checkFocusQueryAllowed(cx *Cx, op string) bool {
 }
 
 func resolveFocusWriteWindow(cx *Cx, op string) *Window {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return nil
+	}
+	if cx.app == nil {
 		return nil
 	}
 	var p *framePipeline

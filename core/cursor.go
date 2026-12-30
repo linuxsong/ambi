@@ -256,7 +256,8 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 	}
 	const cursorMainDirtyMask = dirtyReconcile | subDirtyReconcile |
 		dirtyLayout | subDirtyLayout |
-		dirtySummary | subDirtySummary
+		dirtySummary | subDirtySummary |
+		dirtyPostLayout | subDirtyPostLayout
 	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask()&^inhInteraction != 0 {
 		return true
 	}
@@ -270,7 +271,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 }
 
 func (p *framePipeline) hasActiveOverlayCursorDirty() bool {
-	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtySummary
+	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtySummary | ovDirtyPostLayout
 	for _, id := range p.tree.overlays {
 		ovNode := p.tree.arena.resolve(id)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {

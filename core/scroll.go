@@ -324,7 +324,8 @@ func (c *ScrollController) ScrollToNode(cx *Cx, target NodeID, opts ScrollOption
 	c.enqueueCmd(cx, scrollCommand{kind: scrollCmdToNode, targetNodeID: target}, opts, "ScrollController.ScrollToNode")
 }
 
-// ScrollToIndex reports a diagnostic error for non-virtual containers and settles false asynchronously.
+// ScrollToIndex minimally reveals the row at index in a bound VirtualScroll container.
+// For non-virtual containers, it reports errScrollToIndexUnsupported and settles false asynchronously.
 func (c *ScrollController) ScrollToIndex(cx *Cx, index int, opts ScrollOptions) {
 	c.enqueueCmd(cx, scrollCommand{kind: scrollCmdToIndex, index: index}, opts, "ScrollController.ScrollToIndex")
 }
@@ -535,9 +536,13 @@ func (sc *scrollCold) presentedScrollShift(scale float32) Point {
 	if sc == nil {
 		return Point{}
 	}
+	return snappedScrollShift(sc.offset, scale)
+}
+
+func snappedScrollShift(offset Point, scale float32) Point {
 	s := normalizeScale(scale)
-	sx := float32(math.Round(float64(sc.offset.X) * float64(s)))
-	sy := float32(math.Round(float64(sc.offset.Y) * float64(s)))
+	sx := float32(math.Round(float64(offset.X) * float64(s)))
+	sy := float32(math.Round(float64(offset.Y) * float64(s)))
 	return Point{X: sx / s, Y: sy / s}
 }
 
@@ -834,16 +839,18 @@ const (
 )
 
 type pendingSettlement struct {
-	seq          uint64
-	isIntoView   bool
-	ctrl         *ScrollController
-	containerID  NodeID
-	targetNodeID NodeID
-	targetRef    *Ref
-	membersBuf   [4]NodeID
-	membersExtra []NodeID
-	outcome      settlementOutcome
-	onSettled    func(cx *Cx, completed bool)
+	seq            uint64
+	isIntoView     bool
+	hasTargetIndex bool
+	targetIndex    int
+	ctrl           *ScrollController
+	containerID    NodeID
+	targetNodeID   NodeID
+	targetRef      *Ref
+	membersBuf     [4]NodeID
+	membersExtra   []NodeID
+	outcome        settlementOutcome
+	onSettled      func(cx *Cx, completed bool)
 }
 
 func addScrollMember(buf *[4]NodeID, extra *[]NodeID, id NodeID) {
@@ -897,17 +904,21 @@ func (s *pendingSettlement) clearMembers() {
 }
 
 type scrollOffsetUndo struct {
-	nodeID NodeID
-	offset Point
+	nodeID              NodeID
+	offset              Point
+	hasPrevPinnedTarget bool
+	prevPinnedTargetIdx int
 }
 
 type scrollSettlementUndo struct {
-	slotIdx      int
-	containerID  NodeID
-	targetNodeID NodeID
-	outcome      settlementOutcome
-	membersBuf   [4]NodeID
-	membersExtra []NodeID
+	slotIdx        int
+	hasTargetIndex bool
+	targetIndex    int
+	containerID    NodeID
+	targetNodeID   NodeID
+	outcome        settlementOutcome
+	membersBuf     [4]NodeID
+	membersExtra   []NodeID
 }
 
 type scrollFlashUndo struct {
@@ -964,6 +975,8 @@ func (st *presentRestartState) recordScrollFlashUndo(p *framePipeline, n *Render
 
 type executedExplicitScroll struct {
 	isIntoView       bool
+	hasTargetIndex   bool
+	targetIndex      int
 	ctrl             *ScrollController
 	containerID      NodeID
 	targetRef        *Ref
@@ -973,22 +986,26 @@ type executedExplicitScroll struct {
 	membersExtra     []NodeID
 }
 
-func (st *presentRestartState) recordScrollOffsetUndo(nodeID NodeID, prev Point) {
-	if st == nil || !nodeID.Valid() {
+func (st *presentRestartState) recordScrollOffsetAndPinUndo(n *RenderNode, prev Point) {
+	if st == nil || n == nil || !n.id.Valid() {
 		return
 	}
 	u := &st.scrollUndo
 	for i := range u.offsetsLen {
-		if u.offsetsBuf[i].nodeID == nodeID {
+		if u.offsetsBuf[i].nodeID == n.id {
 			return
 		}
 	}
 	for i := range u.offsetsExt {
-		if u.offsetsExt[i].nodeID == nodeID {
+		if u.offsetsExt[i].nodeID == n.id {
 			return
 		}
 	}
-	entry := scrollOffsetUndo{nodeID: nodeID, offset: prev}
+	entry := scrollOffsetUndo{nodeID: n.id, offset: prev}
+	if vc := n.virtualCold(); vc != nil {
+		entry.hasPrevPinnedTarget = true
+		entry.prevPinnedTargetIdx = vc.pinnedTargetIdx
+	}
 	if u.offsetsLen < len(u.offsetsBuf) {
 		u.offsetsBuf[u.offsetsLen] = entry
 		u.offsetsLen++
@@ -1014,11 +1031,13 @@ func (st *presentRestartState) recordScrollSettlementUndo(win *Window, slotIdx i
 	}
 	s := &win.scroll.pendingSettlements[slotIdx]
 	entry := scrollSettlementUndo{
-		slotIdx:      slotIdx,
-		containerID:  s.containerID,
-		targetNodeID: s.targetNodeID,
-		outcome:      s.outcome,
-		membersBuf:   s.membersBuf,
+		slotIdx:        slotIdx,
+		hasTargetIndex: s.hasTargetIndex,
+		targetIndex:    s.targetIndex,
+		containerID:    s.containerID,
+		targetNodeID:   s.targetNodeID,
+		outcome:        s.outcome,
+		membersBuf:     s.membersBuf,
 	}
 	if len(s.membersExtra) > 0 {
 		entry.membersExtra = slices.Clone(s.membersExtra)
@@ -1061,6 +1080,8 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, sk
 			return
 		}
 		dst := &p.win.scroll.pendingSettlements[s.slotIdx]
+		dst.hasTargetIndex = s.hasTargetIndex
+		dst.targetIndex = s.targetIndex
 		dst.containerID = s.containerID
 		dst.targetNodeID = s.targetNodeID
 		dst.outcome = s.outcome
@@ -1095,37 +1116,73 @@ func (p *framePipeline) rollbackScrollFrameMutations(st *presentRestartState, sk
 	for i := range u.flashExt {
 		restoreFlash(u.flashExt[i])
 	}
-	restoreOffset := func(o scrollOffsetUndo) {
-		if slices.Contains(skipOffsets, o.nodeID) {
-			return
-		}
-		n := p.tree.arena.resolve(o.nodeID)
-		if n == nil || n.flags&flagDead != 0 || n.flags&flagScrollable == 0 {
-			return
-		}
-		sc := n.scrollCold()
-		if sc == nil {
-			return
-		}
-		restored := clampScrollPoint(o.offset, sc.min, sc.max)
-		if !sc.canScrollX {
-			restored.X = 0
-		}
-		if !sc.canScrollY {
-			restored.Y = 0
-		}
-		if sc.offset == restored {
-			return
-		}
-		sc.offset = restored
-		p.tree.markScrollOffsetDirty(n)
-	}
 	for i := range u.offsetsLen {
-		restoreOffset(u.offsetsBuf[i])
+		p.restoreScrollOffsetUndo(u.offsetsBuf[i], skipOffsets)
 	}
 	for i := range u.offsetsExt {
-		restoreOffset(u.offsetsExt[i])
+		p.restoreScrollOffsetUndo(u.offsetsExt[i], skipOffsets)
 	}
+}
+
+func (p *framePipeline) undoScrollOffsetAndPinForNode(st *presentRestartState, id NodeID) {
+	if p == nil || st == nil || !id.Valid() {
+		return
+	}
+	u := &st.scrollUndo
+	for i := range u.offsetsLen {
+		if u.offsetsBuf[i].nodeID == id {
+			p.restoreScrollOffsetUndo(u.offsetsBuf[i], nil)
+			return
+		}
+	}
+	for i := range u.offsetsExt {
+		if u.offsetsExt[i].nodeID == id {
+			p.restoreScrollOffsetUndo(u.offsetsExt[i], nil)
+			return
+		}
+	}
+}
+
+func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets []NodeID) {
+	n := p.tree.arena.resolve(o.nodeID)
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	pinRestored := false
+	if o.hasPrevPinnedTarget {
+		if vc := n.virtualCold(); vc != nil && vc.pinnedTargetIdx != o.prevPinnedTargetIdx {
+			vc.pinnedTargetIdx = o.prevPinnedTargetIdx
+			pinRestored = true
+		}
+	}
+	if slices.Contains(skipOffsets, o.nodeID) || n.flags&flagScrollable == 0 {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
+	}
+	sc := n.scrollCold()
+	if sc == nil {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
+	}
+	restored := clampScrollPoint(o.offset, sc.min, sc.max)
+	if !sc.canScrollX {
+		restored.X = 0
+	}
+	if !sc.canScrollY {
+		restored.Y = 0
+	}
+	if sc.offset == restored {
+		if pinRestored {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+		return
+	}
+	sc.offset = restored
+	p.tree.markScrollOffsetDirty(n)
 }
 
 type scrollWindowState struct {
@@ -1227,7 +1284,10 @@ func (w *Window) interruptScrollForNode(t *treeStore, containerID NodeID) {
 }
 
 func resolveScrollWriteWindow(cx *Cx, op string) *Window {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return nil
+	}
+	if cx.app == nil {
 		return nil
 	}
 	var p *framePipeline
@@ -1290,11 +1350,6 @@ func (w *Window) reserveFailedSettlement(ctrl *ScrollController, isIntoView bool
 func (c *ScrollController) enqueueCmd(cx *Cx, cmd scrollCommand, opts ScrollOptions, op string) {
 	w := resolveScrollWriteWindow(cx, op)
 	if w == nil {
-		return
-	}
-	if cmd.kind == scrollCmdToIndex {
-		w.reportWindowError(errScrollToIndexUnsupported)
-		w.reserveFailedSettlement(c, false, cmd.targetNodeID, nil, opts)
 		return
 	}
 	// Allow unbound controllers (ownerTree == nil) to resolve in the upcoming frame
@@ -1468,6 +1523,18 @@ func (b *scrollCmdBatch) empty() bool {
 	return b == nil || len(b.cmds) == 0
 }
 
+func (b *scrollCmdBatch) hasUnconsumed() bool {
+	if b == nil || len(b.cmds) == 0 {
+		return false
+	}
+	for i := range b.cmds {
+		if !b.consumed[i] && b.cmds[i].kind != 0 && b.cmds[i].kind != scrollCmdRevealEditableCaret {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *scrollCmdBatch) cloneForOracle() scrollCmdBatch {
 	if len(b.cmds) == 0 {
 		return scrollCmdBatch{}
@@ -1563,70 +1630,189 @@ func (p *framePipeline) resolveScrollCmdNode(id NodeID) *RenderNode {
 	return p.tree.arena.resolve(id)
 }
 
-func (p *framePipeline) resolveScrollCmdTarget(st *presentRestartState, s *overlayScratch, cmd scrollCommand) *RenderNode {
-	if p.tree == nil {
-		return nil
-	}
+func (p *framePipeline) resolveScrollCmdTarget(cmd scrollCommand) *RenderNode {
 	if cmd.targetRef != nil {
-		id := p.resolvePendingRef(cmd.targetRef, st, s)
-		return p.tree.arena.resolve(id)
+		return p.frameRefNode(cmd.targetRef)
 	}
 	return p.resolveScrollCmdNode(cmd.targetNodeID)
 }
 
-func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *presentRestartState, s *overlayScratch) *RenderNode {
-	if ctrl == nil || p.tree == nil {
-		return nil
-	}
-	id := p.resolvePendingScrollController(ctrl, st, s)
-	return p.tree.arena.resolve(id)
-}
-
 type resolvedScrollCmd struct {
-	cmd      scrollCommand
-	batchIdx int
-	slotIdx  int
-	node     *RenderNode
-	target   *RenderNode
+	cmd         scrollCommand
+	batchIdx    int
+	slotIdx     int
+	node        *RenderNode
+	target      *RenderNode
+	toIndexPos  Point
+	toIndexBase Point
+	toIndexZero bool
 }
 
 func isIntoViewCmdKind(k scrollCommandKind) bool {
 	return k == scrollCmdIntoView || k == scrollCmdRevealFocus
 }
 
-func (p *framePipeline) resolveScrollCmdDomainNode(st *presentRestartState, s *overlayScratch, cmd scrollCommand) (*RenderNode, NodeID, bool) {
-	var n *RenderNode
-	if isIntoViewCmdKind(cmd.kind) {
-		n = p.resolveScrollCmdTarget(st, s, cmd)
-	} else {
-		n = p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
-	}
-	if n == nil {
-		return nil, 0, false
-	}
-	return n, enclosingOverlayID(n), true
+func isGeometryScrollCmdKind(k scrollCommandKind) bool {
+	return isIntoViewCmdKind(k) || k == scrollCmdToNode
 }
 
-func (p *framePipeline) validateScrollCmd(cmd scrollCommand, domNode *RenderNode) (node *RenderNode, target *RenderNode, ok bool) {
+// hasPullableScrollCmd reports whether n has at least one unconsumed controller
+// command eligible for pull-on-visit during DFS (D4724 #4): completely
+// independent of dirty flags, requiring no unconsumed geometry command ahead
+// of n's controller command and no pending geometry command targeting n itself.
+func (p *framePipeline) hasPullableScrollCmd(st *presentRestartState, n *RenderNode) bool {
+	if st == nil || st.scrollBatch.empty() || n == nil || n.flags&flagDead != 0 {
+		return false
+	}
+	hasCtrl := false
+	for i := range st.scrollBatch.cmds {
+		if st.scrollBatch.consumed[i] {
+			continue
+		}
+		cmd := st.scrollBatch.cmds[i]
+		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret || cmd.kind == scrollCmdFlash {
+			continue
+		}
+		if isGeometryScrollCmdKind(cmd.kind) {
+			if !hasCtrl {
+				return false
+			}
+			if cmd.kind == scrollCmdToNode {
+				if p.frameScrollNode(cmd.ctrl) == n || isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
+					return false
+				}
+			} else if cmd.targetRef != nil {
+				if isSameLayerScrollDescendant(n, p.frameRefNodeWithin(n, cmd.targetRef)) {
+					return false
+				}
+			} else if isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
+				return false
+			}
+			continue
+		}
+		if p.frameScrollNode(cmd.ctrl) == n {
+			hasCtrl = true
+		}
+	}
+	return hasCtrl
+}
+
+type scrollRoute uint8
+
+const (
+	scrollRouteUnresolved scrollRoute = iota
+	scrollRouteOtherLayer
+	scrollRouteTruncated
+	scrollRouteExecutable
+)
+
+// routeScrollCmd classifies cmd for one layer. The FIFO drain and the
+// command-round limit share it, so both always agree on what is executable.
+func (p *framePipeline) routeScrollCmd(st *presentRestartState, cmd scrollCommand, layerID NodeID) (*RenderNode, scrollRoute) {
+	if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+		return nil, scrollRouteUnresolved
+	}
+	var n *RenderNode
+	if isIntoViewCmdKind(cmd.kind) {
+		n = p.resolveScrollCmdTarget(cmd)
+	} else {
+		n = p.frameScrollNode(cmd.ctrl)
+	}
+	switch {
+	case n == nil:
+		return nil, scrollRouteUnresolved
+	case enclosingOverlayID(n) != layerID:
+		return n, scrollRouteOtherLayer
+	case isTruncatedVirtualScrollCmd(st, n, cmd.kind):
+		return n, scrollRouteTruncated
+	default:
+		return n, scrollRouteExecutable
+	}
+}
+
+func computeVirtualScrollToIndexPhysicalOffset(
+	vc *virtualScrollCold,
+	sc *scrollCold,
+	proj *virtualProjectedMetrics,
+	baseOffset Point,
+	index int,
+) (Point, bool, bool) {
+	if vc == nil || sc == nil || proj == nil {
+		return Point{}, false, false
+	}
+	logicalOff := logicalScrollOffset(baseOffset, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	targetLogical, isZeroExtent, ok := computeVirtualScrollToIndexOffset64(
+		vc,
+		proj.extentsPtr,
+		logicalOff,
+		proj.maxLogical,
+		proj.vpMain,
+		proj.placed.padMainStart,
+		proj.originMain,
+		proj.rtlHoriz,
+		index,
+	)
+	if !ok {
+		return Point{}, false, false
+	}
+	phys, ok := physicalScrollOffset(targetLogical, sc.canScrollX, sc.canScrollY, proj.rtlHoriz)
+	if !ok {
+		return Point{}, false, false
+	}
+	return clampScrollPoint(phys, proj.min, proj.max), isZeroExtent, true
+}
+
+func (p *framePipeline) validateScrollToIndexCmd(
+	cmd scrollCommand,
+	domNode *RenderNode,
+	proj *virtualProjectedMetrics,
+) (Point, bool, bool) {
+	if domNode.kind != kindVirtualScroll {
+		p.reportOverlayError(errScrollToIndexUnsupported)
+		return Point{}, false, false
+	}
+	if domNode.flags&(flagDead|flagHidden) != 0 || domNode.flags&flagScrollable == 0 {
+		return Point{}, false, false
+	}
+	sc := domNode.scrollCold()
+	vc := domNode.virtualCold()
+	if sc == nil || vc == nil || proj == nil || proj.val.blockingErr != nil || proj.placed.hostHidden {
+		return Point{}, false, false
+	}
+	return computeVirtualScrollToIndexPhysicalOffset(vc, sc, proj, proj.projOffset, cmd.index)
+}
+
+func (p *framePipeline) validateScrollCmd(
+	cmd scrollCommand,
+	domNode *RenderNode,
+	proj *virtualProjectedMetrics,
+) (entry resolvedScrollCmd, ok bool) {
 	if isIntoViewCmdKind(cmd.kind) {
 		geom := eventGeometryNode(domNode)
 		if geom == nil || geom.isOverlayHost() || geom.flags&(flagDead|flagHidden) != 0 {
-			return nil, nil, false
+			return resolvedScrollCmd{}, false
 		}
-		return geom, nil, true
+		return resolvedScrollCmd{cmd: cmd, node: geom}, true
 	}
 	if domNode == nil || domNode.flags&flagDead != 0 {
-		return nil, nil, false
+		return resolvedScrollCmd{}, false
 	}
 	if cmd.kind == scrollCmdToNode {
 		rawTarget := p.resolveScrollCmdNode(cmd.targetNodeID)
 		targetGeom, same := isSameLayerScrollTarget(domNode, rawTarget)
 		if !same {
-			return nil, nil, false
+			return resolvedScrollCmd{}, false
 		}
-		return domNode, targetGeom, true
+		return resolvedScrollCmd{cmd: cmd, node: domNode, target: targetGeom}, true
 	}
-	return domNode, nil, true
+	if cmd.kind == scrollCmdToIndex {
+		phys, isZero, valid := p.validateScrollToIndexCmd(cmd, domNode, proj)
+		if !valid {
+			return resolvedScrollCmd{}, false
+		}
+		return resolvedScrollCmd{cmd: cmd, node: domNode, toIndexPos: phys, toIndexBase: proj.projOffset, toIndexZero: isZero}, true
+	}
+	return resolvedScrollCmd{cmd: cmd, node: domNode}, true
 }
 
 func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivors []resolvedScrollCmd, next resolvedScrollCmd) {
@@ -1656,6 +1842,139 @@ func (p *framePipeline) supersedeScrollSurvivor(st *presentRestartState, survivo
 	}
 }
 
+type fifoProjCache struct {
+	buf   [4]virtualProjectedMetrics
+	count int
+	extra []virtualProjectedMetrics
+}
+
+func (c *fifoProjCache) releaseAll() {
+	for i := range c.count {
+		c.buf[i].releaseOwnedExtents()
+	}
+	for i := range c.extra {
+		c.extra[i].releaseOwnedExtents()
+	}
+}
+
+func (c *fifoProjCache) find(id NodeID) *virtualProjectedMetrics {
+	for i := range c.count {
+		if c.buf[i].node != nil && c.buf[i].node.id == id {
+			if c.buf[i].ownsProjectedExtents {
+				c.buf[i].extentsPtr = &c.buf[i].projectedExtents
+			}
+			return &c.buf[i]
+		}
+	}
+	for i := range c.extra {
+		if c.extra[i].node != nil && c.extra[i].node.id == id {
+			if c.extra[i].ownsProjectedExtents {
+				c.extra[i].extentsPtr = &c.extra[i].projectedExtents
+			}
+			return &c.extra[i]
+		}
+	}
+	return nil
+}
+
+func (c *fifoProjCache) add(proj virtualProjectedMetrics) *virtualProjectedMetrics {
+	if c.count < len(c.buf) {
+		idx := c.count
+		c.buf[idx] = proj
+		c.count++
+		if c.buf[idx].ownsProjectedExtents {
+			c.buf[idx].extentsPtr = &c.buf[idx].projectedExtents
+		}
+		return &c.buf[idx]
+	}
+	c.extra = append(c.extra, proj)
+	p := &c.extra[len(c.extra)-1]
+	if p.ownsProjectedExtents {
+		p.extentsPtr = &p.projectedExtents
+	}
+	return p
+}
+
+func (p *framePipeline) projectVirtualScrollForFIFO(n *RenderNode, scale float32, out *virtualProjectedMetrics) bool {
+	var caught any
+	func() {
+		tok, entered := enterBuildPhaseIfLive(p.tree.app, "VirtualScroll.PhaseA")
+		completed := false
+		defer func() {
+			if entered {
+				tok.leave(completed)
+			}
+			if r := recover(); r != nil {
+				caught = r
+			}
+		}()
+		p.projectVirtualScrollMetrics(n, scale, out)
+		completed = true
+	}()
+	if caught != nil {
+		out.releaseOwnedExtents()
+		if isUncatchablePanic(caught) {
+			panic(caught)
+		}
+		return false
+	}
+	return true
+}
+
+func virtualScrollNestDepth(n *RenderNode) int {
+	depth := 0
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.kind == kindVirtualScroll {
+			depth++
+		}
+	}
+	return depth
+}
+
+func isTruncatedVirtualScrollCmd(st *presentRestartState, domNode *RenderNode, kind scrollCommandKind) bool {
+	if kind == scrollCmdFlash || isIntoViewCmdKind(kind) || domNode.kind != kindVirtualScroll {
+		return false
+	}
+	if virtualScrollNestDepth(domNode) >= maxVirtualScrollNestDepth {
+		return true
+	}
+	if st.truncatedVSIDs == nil {
+		return false
+	}
+	_, truncated := st.truncatedVSIDs[domNode.id]
+	return truncated
+}
+
+func (p *framePipeline) resolveFIFOScrollToIndexProj(
+	st *presentRestartState,
+	domNode *RenderNode,
+	scale float32,
+	cache *fifoProjCache,
+	skipped *map[NodeID]struct{},
+) (proj *virtualProjectedMetrics, skip bool, needNextDFS bool) {
+	if st.truncatedVSIDs != nil {
+		if _, truncated := st.truncatedVSIDs[domNode.id]; truncated {
+			return nil, true, false
+		}
+	}
+	if virtualScrollNestDepth(domNode) >= maxVirtualScrollNestDepth {
+		return nil, true, false
+	}
+	if cached := cache.find(domNode.id); cached != nil {
+		return cached, false, false
+	}
+	var fresh virtualProjectedMetrics
+	if !p.projectVirtualScrollForFIFO(domNode, scale, &fresh) {
+		if *skipped == nil {
+			*skipped = make(map[NodeID]struct{}, 2)
+		}
+		(*skipped)[domNode.id] = struct{}{}
+		markPostLayoutSubDirtyPath(domNode, nil)
+		return nil, true, true
+	}
+	return cache.add(fresh), false, false
+}
+
 func (p *framePipeline) supersedeEarlierEditableReveals(st *presentRestartState, beforeIdx int, targetNode *RenderNode) {
 	for j := range beforeIdx {
 		if st.scrollBatch.consumed[j] {
@@ -1672,11 +1991,20 @@ func (p *framePipeline) supersedeEarlierEditableReveals(st *presentRestartState,
 	}
 }
 
-func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) {
+func (p *framePipeline) processScrollCommandsForDomain(
+	st *presentRestartState,
+	domainOverlayID NodeID,
+	pull *virtualProjectedMetrics,
+) (cmdProgressed bool) {
 	if st == nil || st.scrollBatch.empty() {
-		return
+		return false
 	}
-	// Step 1: validate every command in this domain against the live frame tree and
+	var fifoProjs fifoProjCache
+	defer fifoProjs.releaseAll()
+	var skippedNodes map[NodeID]struct{}
+	scale := normalizeScale(p.tree.presentedScale)
+
+	// Step 1: validate every eligible command against the live frame tree and
 	// apply same-source supersession only among valid survivors.
 	var buf [8]resolvedScrollCmd
 	survivors := buf[:0]
@@ -1685,31 +2013,56 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
-		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+		domNode, route := p.routeScrollCmd(st, cmd, domainOverlayID)
+		if pull != nil {
+			if domNode != pull.node || cmd.kind == scrollCmdFlash || isGeometryScrollCmdKind(cmd.kind) {
+				continue
+			}
+			st.scrollBatch.consumed[i] = true
+			slotIdx := p.scrollSettlementSlot(cmd)
+			entry, ok := p.validateScrollCmd(cmd, pull.node, pull)
+			if !ok || scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, entry.node) {
+				p.setSettlementOutcome(st, slotIdx, settlementFalse)
+				continue
+			}
+			entry.batchIdx = i
+			entry.slotIdx = slotIdx
+			p.supersedeScrollSurvivor(st, survivors, entry)
+			survivors = append(survivors, entry)
 			continue
 		}
-		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
-		if !found || domID != domainOverlayID {
+		if route != scrollRouteExecutable {
 			continue
+		}
+		if skippedNodes != nil && cmd.kind != scrollCmdFlash && !isIntoViewCmdKind(cmd.kind) {
+			if _, skip := skippedNodes[domNode.id]; skip {
+				continue
+			}
+		}
+		var cmdProj *virtualProjectedMetrics
+		if cmd.kind == scrollCmdToIndex && domNode.kind == kindVirtualScroll {
+			var skip, needDFS bool
+			cmdProj, skip, needDFS = p.resolveFIFOScrollToIndexProj(st, domNode, scale, &fifoProjs, &skippedNodes)
+			if needDFS {
+				cmdProgressed = true
+			}
+			if skip {
+				continue
+			}
 		}
 		st.scrollBatch.consumed[i] = true
 		slotIdx := p.scrollSettlementSlot(cmd)
-		node, target, ok := p.validateScrollCmd(cmd, domNode)
-		if !ok {
+		entry, ok := p.validateScrollCmd(cmd, domNode, cmdProj)
+		if !ok || scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, entry.node) {
 			p.setSettlementOutcome(st, slotIdx, settlementFalse)
 			continue
 		}
-		if scrollResolvedCmdBlockedByScrollbarTakeover(p.activeScrollbarDrag(), p.activePreInterruptTarget(), cmd, node) {
-			p.setSettlementOutcome(st, slotIdx, settlementFalse)
-			continue
-		}
-		entry := resolvedScrollCmd{cmd: cmd, batchIdx: i, slotIdx: slotIdx, node: node, target: target}
+		entry.batchIdx = i
+		entry.slotIdx = slotIdx
 		p.supersedeScrollSurvivor(st, survivors, entry)
 		survivors = append(survivors, entry)
 	}
 	// Step 2: execute surviving valid commands in original FIFO order.
-	// Final hadExplicitScroll / suppressedFocusSeq are derived once in finishPresentStages
-	// against the committed live tree so Phase 3c/4a unmounts leave zero stale suppression.
 	for i := range survivors {
 		entry := survivors[i]
 		if entry.cmd.kind == 0 {
@@ -1724,12 +2077,21 @@ func (p *framePipeline) processScrollCommandsForDomain(st *presentRestartState, 
 			rec = st.allocExecutedExplicitScroll(entry.cmd)
 		}
 		if isIntoViewCmdKind(entry.cmd.kind) {
-			p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx)
-		} else {
-			p.supersedeEarlierEditableReveals(st, entry.batchIdx, entry.node)
-			p.executeControllerCommand(st, rec, entry.cmd, entry.node, entry.target, entry.slotIdx)
+			if p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx, &fifoProjs) {
+				cmdProgressed = true
+			}
+			continue
+		}
+		p.supersedeEarlierEditableReveals(st, entry.batchIdx, entry.node)
+		execProj := pull
+		if execProj == nil && entry.cmd.kind == scrollCmdToIndex {
+			execProj = fifoProjs.find(entry.node.id)
+		}
+		if p.executeControllerCommand(st, rec, entry, execProj) {
+			cmdProgressed = true
 		}
 	}
+	return cmdProgressed
 }
 
 func (p *framePipeline) hasLaterPendingEditableReveal(b *scrollCmdBatch, afterIdx int, target *RenderNode) bool {
@@ -1745,10 +2107,7 @@ func (p *framePipeline) predictSettledFocus(root *RenderNode, st *presentRestart
 	w := p.win
 	var stackBuf [maxActiveOverlays]overlayFocusEntry
 	workStack := append(stackBuf[:0], w.focus.overlayStack...)
-	resolveRef := func(r *Ref) NodeID {
-		return p.resolvePendingRef(r, st, nil)
-	}
-	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, resolveRef, true)
+	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, p.frameRefID, true)
 	return curFocus
 }
 
@@ -1762,7 +2121,11 @@ func (p *framePipeline) settleOverlayEditableReveal(st *presentRestartState, n *
 	if ov.ovDirty&ovDirtyPaint != 0 {
 		p.render.visualStale = true
 	}
-	ov.ovDirty &= ovDirtySemantics | ovDirtySubPaint
+	keepDirty := ovDirtySemantics | ovDirtySubPaint
+	if overlayHasPendingPostLayout(ovNode) {
+		keepDirty |= ovDirtyPostLayout
+	}
+	ov.ovDirty &= keepDirty
 	return true
 }
 
@@ -1832,6 +2195,7 @@ func (p *framePipeline) processEditableCaretReveals(root *RenderNode, st *presen
 	}
 	if needClearOverlaySub {
 		clearOverlaySubDirty(root)
+		p.restorePendingOverlayPostLayoutSubDirty()
 	}
 }
 
@@ -1904,7 +2268,7 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 		return false
 	}
 	if !p.verifyOnly && p.win != nil {
-		st.recordScrollOffsetUndo(n.id, prev)
+		st.recordScrollOffsetAndPinUndo(n, prev)
 	}
 	st.revealTx.offsets = append(st.revealTx.offsets, scrollOffsetUndo{nodeID: n.id, offset: prev})
 	sc.offset = next
@@ -1991,6 +2355,21 @@ func (p *framePipeline) scrollSettlementSlot(cmd scrollCommand) int {
 	return p.win.findPendingSettlementIdx(cmd.seq)
 }
 
+func isSameLayerScrollDescendant(container, target *RenderNode) bool {
+	if container == nil || target == nil || target == container || target.isOverlayHost() || target.flags&flagDead != 0 {
+		return false
+	}
+	for cur := target.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur == container {
+			return true
+		}
+		if cur.isOverlayHost() {
+			return false
+		}
+	}
+	return false
+}
+
 func isSameLayerScrollTarget(container, target *RenderNode) (*RenderNode, bool) {
 	geom := eventGeometryNode(target)
 	if geom == nil || geom == container || geom.isOverlayHost() || geom.flags&(flagDead|flagHidden) != 0 {
@@ -2011,59 +2390,157 @@ func (p *framePipeline) hasLiveSettlementSlot(slotIdx int) bool {
 	return !p.verifyOnly && p.win != nil && slotIdx >= 0
 }
 
-func (p *framePipeline) executeControllerCommand(st *presentRestartState, rec *executedExplicitScroll, cmd scrollCommand, n, targetGeom *RenderNode, slotIdx int) {
+func (p *framePipeline) commitScrollCommandMutation(
+	st *presentRestartState,
+	n *RenderNode,
+	sc *scrollCold,
+	prevLive Point,
+	next Point,
+	nextPin int,
+) bool {
+	vc := n.virtualCold()
+	pinChanged := vc != nil && vc.pinnedTargetIdx != nextPin
+	if next == prevLive && !pinChanged {
+		return false
+	}
+	if !p.verifyOnly && p.win != nil {
+		st.recordScrollOffsetAndPinUndo(n, prevLive)
+	}
+	if pinChanged {
+		vc.pinnedTargetIdx = nextPin
+	}
+	if next != prevLive {
+		sc.offset = next
+		p.tree.markScrollOffsetDirty(n)
+		p.markScrollPrevDirty(n)
+		return true
+	}
+	p.tree.markDirty(n, dirtyPostLayout)
+	return true
+}
+
+func preservedZeroExtentPinForTarget(cur, target *RenderNode) int {
+	if cur == nil || cur.kind != kindVirtualScroll || target == nil {
+		return -1
+	}
+	vc := cur.virtualCold()
+	if vc == nil {
+		return -1
+	}
+	var rowRoot *RenderNode
+	for n := target; n != nil && !n.isOverlayHost(); n = n.parentPtr {
+		if n.parentPtr == cur {
+			rowRoot = n
+			break
+		}
+	}
+	if rowRoot == nil || rowRoot.cold == nil {
+		return -1
+	}
+	rowIdx := rowRoot.cold.virtualRowIdx
+	if rowIdx < 0 || rowIdx >= vc.itemCount {
+		return -1
+	}
+	var extentsPtr *blockedExtentIndex
+	if vc.extentsValid {
+		extentsPtr = &vc.extents
+	}
+	if canonicalExtent(vc, extentsPtr, rowIdx) != 0 {
+		return -1
+	}
+	return rowIdx
+}
+
+func (p *framePipeline) executeControllerCommand(
+	st *presentRestartState,
+	rec *executedExplicitScroll,
+	entry resolvedScrollCmd,
+	proj *virtualProjectedMetrics,
+) bool {
+	cmd := entry.cmd
+	n := entry.node
+	targetGeom := entry.target
+	slotIdx := entry.slotIdx
+	isToIndex := cmd.kind == scrollCmdToIndex
 	if rec != nil {
 		rec.containerID = n.id
+		if isToIndex {
+			rec.hasTargetIndex = true
+			rec.targetIndex = cmd.index
+		}
 	}
 	if p.hasLiveSettlementSlot(slotIdx) {
 		st.recordScrollSettlementUndo(p.win, slotIdx)
 		p.win.scroll.pendingSettlements[slotIdx].containerID = n.id
+		if isToIndex {
+			p.win.scroll.pendingSettlements[slotIdx].hasTargetIndex = true
+			p.win.scroll.pendingSettlements[slotIdx].targetIndex = cmd.index
+		}
 	}
 	st.recordConsumedScrollOwner(n.id, slotIdx, p.winIfLive())
 	p.setSettlementOutcome(st, slotIdx, settlementTrue)
 
 	sc := n.scrollCold()
 	if sc == nil || n.flags&flagScrollable == 0 {
-		return
+		return false
 	}
-	prev := sc.offset
+	prevLive := sc.offset
+	baseOffset, minOff, maxOff := sc.offset, sc.min, sc.max
+	if proj != nil {
+		baseOffset, minOff, maxOff = proj.projOffset, proj.min, proj.max
+	}
 	var next Point
+	nextPin := -1
 	switch cmd.kind {
 	case scrollCmdTo:
 		next = cmd.offset
 	case scrollCmdToX:
-		next = Point{X: cmd.offset.X, Y: prev.Y}
+		next = Point{X: cmd.offset.X, Y: baseOffset.Y}
 	case scrollCmdToY:
-		next = Point{X: prev.X, Y: cmd.offset.Y}
+		next = Point{X: baseOffset.X, Y: cmd.offset.Y}
 	case scrollCmdBy:
-		next = prev.Add(cmd.offset)
+		next = baseOffset.Add(cmd.offset)
 	case scrollCmdToTop:
-		next = Point{X: prev.X, Y: sc.min.Y}
+		next = Point{X: baseOffset.X, Y: minOff.Y}
 	case scrollCmdToBottom:
-		next = Point{X: prev.X, Y: sc.max.Y}
+		next = Point{X: baseOffset.X, Y: maxOff.Y}
 	case scrollCmdToNode:
-		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom)
+		next = computeScrollIntoNodeOffset(p.tree, n, sc, targetGeom, baseOffset, minOff, maxOff)
+		nextPin = preservedZeroExtentPinForTarget(n, targetGeom)
+	case scrollCmdToIndex:
+		next = entry.toIndexPos
+		if proj != nil && proj.projOffset != entry.toIndexBase {
+			if phys, _, ok := computeVirtualScrollToIndexPhysicalOffset(n.virtualCold(), sc, proj, proj.projOffset, cmd.index); ok {
+				next = phys
+			}
+		}
+		if entry.toIndexZero {
+			nextPin = cmd.index
+		}
 	default:
-		return
+		return false
 	}
-	next = clampScrollPoint(next, sc.min, sc.max)
+	next = clampScrollPoint(next, minOff, maxOff)
 	if !sc.canScrollX {
 		next.X = 0
 	}
 	if !sc.canScrollY {
 		next.Y = 0
 	}
-	if next != prev {
-		if !p.verifyOnly && p.win != nil {
-			st.recordScrollOffsetUndo(n.id, prev)
-		}
-		sc.offset = next
-		p.tree.markScrollOffsetDirty(n)
-		p.markScrollPrevDirty(n)
+	if proj != nil {
+		proj.projOffset = next
 	}
+	return p.commitScrollCommandMutation(st, n, sc, prevLive, next, nextPin)
 }
 
-func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *executedExplicitScroll, cmd scrollCommand, target *RenderNode, slotIdx int) {
+func (p *framePipeline) executeIntoViewCommand(
+	st *presentRestartState,
+	rec *executedExplicitScroll,
+	cmd scrollCommand,
+	target *RenderNode,
+	slotIdx int,
+	projCache *fifoProjCache,
+) bool {
 	if rec != nil {
 		rec.targetNodeID = target.id
 	}
@@ -2080,6 +2557,7 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		}
 	}
 	anyMember := false
+	progressed := false
 	for cur := target.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
 		sc := cur.scrollCold()
 		if cur.flags&flagScrollable == 0 || sc == nil {
@@ -2095,36 +2573,39 @@ func (p *framePipeline) executeIntoViewCommand(st *presentRestartState, rec *exe
 		}
 		st.recordConsumedScrollOwner(cur.id, slotIdx, p.winIfLive())
 		padBox := nodePaddingBox(p.tree, cur, scale)
-		prev := sc.offset
-		prevShift := sc.presentedScrollShift(scale)
+		prevLive := sc.offset
+		baseOffset, minOff, maxOff := sc.offset, sc.min, sc.max
+		prevShift := snappedScrollShift(baseOffset, scale)
 		viewRect := Rect{
 			X:      padBox.X + prevShift.X,
 			Y:      padBox.Y + prevShift.Y,
 			Width:  padBox.Width,
 			Height: padBox.Height,
 		}
-		next := computeMinimalRevealOffset(sc, targetRect, viewRect)
+		next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
 		if rule, ok := rules.findBySource(cur.id); ok {
-			next.X = solveStickyAxisReveal(p.tree, cur, sc, rule, targetRect, padBox, scale)
+			next.X = solveStickyAxisRevealMetrics(p.tree, cur, sc, baseOffset.X, minOff.X, maxOff.X, rule, targetRect, padBox, scale)
 		}
-		if next != prev {
-			if !p.verifyOnly && p.win != nil {
-				st.recordScrollOffsetUndo(cur.id, prev)
+		nextPin := preservedZeroExtentPinForTarget(cur, target)
+		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, nextPin) {
+			progressed = true
+		}
+		if projCache != nil {
+			if cp := projCache.find(cur.id); cp != nil {
+				cp.projOffset = next
 			}
-			sc.offset = next
-			p.tree.markScrollOffsetDirty(cur)
-			p.markScrollPrevDirty(cur)
 		}
 		targetRect = projectRevealTargetAcrossScroll(p.tree, cur, &rules, targetRect, scale)
-		nextShift := sc.presentedScrollShift(scale)
+		nextShift := snappedScrollShift(next, scale)
 		targetRect.Y -= nextShift.Y
 	}
 	if !anyMember && cmd.kind == scrollCmdIntoView {
 		// Target is live inside a non-scrollable chain: nothing to scroll, still completes cleanly.
 		p.setSettlementOutcome(st, slotIdx, settlementTrue)
-		return
+		return false
 	}
 	p.setSettlementOutcome(st, slotIdx, settlementTrue)
+	return progressed
 }
 
 func (p *framePipeline) winIfLive() *Window {
@@ -2142,18 +2623,31 @@ func (p *framePipeline) setSettlementOutcome(st *presentRestartState, slotIdx in
 	p.win.scroll.pendingSettlements[slotIdx].outcome = out
 }
 
-func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scrollCold, target *RenderNode) Point {
+func computeScrollIntoNodeOffset(
+	tree *treeStore,
+	container *RenderNode,
+	sc *scrollCold,
+	target *RenderNode,
+	baseOffset Point,
+	minOff Point,
+	maxOff Point,
+) Point {
 	scale := normalizeScale(tree.presentedScale)
 	rules := collectPinnedRevealRules(target, container)
 	padBox := nodePaddingBox(tree, container, scale)
-	curShift := sc.presentedScrollShift(scale)
+	curShift := snappedScrollShift(baseOffset, scale)
 	// Compute target rect in container's unscrolled content space.
 	targetRect := target.bounds
 	for cur := target.parentPtr; cur != nil && cur != container && !cur.isOverlayHost(); cur = cur.parentPtr {
 		if cur.flags&flagScrollable != 0 {
 			if csc := cur.scrollCold(); csc != nil {
-				targetRect = projectRevealTargetAcrossScroll(tree, cur, &rules, targetRect, scale)
-				sh := csc.presentedScrollShift(scale)
+				curBase := csc.offset
+				sh := snappedScrollShift(curBase, scale)
+				if rule, ok := rules.findBySource(cur.id); ok && rule.zone != pinnedZoneCenter {
+					targetRect = projectRevealTargetAcrossScrollWithOffset(tree, cur, &rules, targetRect, scale, curBase.X)
+				} else {
+					targetRect.X -= sh.X
+				}
 				targetRect.Y -= sh.Y
 			}
 		}
@@ -2164,22 +2658,22 @@ func computeScrollIntoNodeOffset(tree *treeStore, container *RenderNode, sc *scr
 		Width:  padBox.Width,
 		Height: padBox.Height,
 	}
-	next := computeMinimalRevealOffset(sc, targetRect, viewRect)
+	next := computeMinimalRevealOffset(sc, baseOffset, minOff, maxOff, targetRect, viewRect)
 	if rule, ok := rules.findBySource(container.id); ok {
-		next.X = solveStickyAxisReveal(tree, container, sc, rule, targetRect, padBox, scale)
+		next.X = solveStickyAxisRevealMetrics(tree, container, sc, baseOffset.X, minOff.X, maxOff.X, rule, targetRect, padBox, scale)
 	}
 	return next
 }
 
-func computeMinimalRevealOffset(sc *scrollCold, target, view Rect) Point {
-	next := sc.offset
-	if sc.canScrollX && sc.max.X > sc.min.X {
+func computeMinimalRevealOffset(sc *scrollCold, baseOffset, minOff, maxOff Point, target, view Rect) Point {
+	next := baseOffset
+	if sc.canScrollX && maxOff.X > minOff.X {
 		next.X += axisRevealDelta(target.X, target.X+target.Width, view.X, view.X+view.Width)
-		next.X = clampScrollAxis(next.X, sc.min.X, sc.max.X)
+		next.X = clampScrollAxis(next.X, minOff.X, maxOff.X)
 	}
-	if sc.canScrollY && sc.max.Y > sc.min.Y {
+	if sc.canScrollY && maxOff.Y > minOff.Y {
 		next.Y += axisRevealDelta(target.Y, target.Y+target.Height, view.Y, view.Y+view.Height)
-		next.Y = clampScrollAxis(next.Y, sc.min.Y, sc.max.Y)
+		next.Y = clampScrollAxis(next.Y, minOff.Y, maxOff.Y)
 	}
 	return next
 }
@@ -2331,6 +2825,8 @@ func (p *framePipeline) flushReadyScrollSettlements(cutoff uint64) {
 
 func (p *framePipeline) isScrollRecordLive(
 	isIntoView bool,
+	hasTargetIndex bool,
+	targetIndex int,
 	ctrl *ScrollController,
 	containerID NodeID,
 	targetRef *Ref,
@@ -2373,18 +2869,27 @@ func (p *framePipeline) isScrollRecordLive(
 			return false
 		}
 	}
+	if hasTargetIndex {
+		if container.kind != kindVirtualScroll || container.flags&(flagDead|flagHidden) != 0 {
+			return false
+		}
+		vc := container.virtualCold()
+		if vc == nil || !vc.hasMountedRow(targetIndex) {
+			return false
+		}
+	}
 	return true
 }
 
 func (p *framePipeline) verifySettlementLiveness(s *pendingSettlement) bool {
-	return p.isScrollRecordLive(s.isIntoView, s.ctrl, s.containerID, s.targetRef, s.targetNodeID, s.membersBuf, s.membersExtra)
+	return p.isScrollRecordLive(s.isIntoView, s.hasTargetIndex, s.targetIndex, s.ctrl, s.containerID, s.targetRef, s.targetNodeID, s.membersBuf, s.membersExtra)
 }
 
 func (p *framePipeline) resolveFinalScrollFocusSuppression(st *presentRestartState) {
 	st.hadExplicitScroll = false
 	st.suppressedFocusSeq = 0
 	apply := func(rec *executedExplicitScroll) {
-		if !p.isScrollRecordLive(rec.isIntoView, rec.ctrl, rec.containerID, rec.targetRef, rec.targetNodeID, rec.membersBuf, rec.membersExtra) {
+		if !p.isScrollRecordLive(rec.isIntoView, rec.hasTargetIndex, rec.targetIndex, rec.ctrl, rec.containerID, rec.targetRef, rec.targetNodeID, rec.membersBuf, rec.membersExtra) {
 			return
 		}
 		st.hadExplicitScroll = true

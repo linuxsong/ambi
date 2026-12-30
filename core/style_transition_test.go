@@ -865,8 +865,8 @@ func TestStyleTxRawPanicPublishLayerRollbackAndAtomicity(t *testing.T) {
 		sc.reset()
 		semSc.reset()
 
-		// Exercise thin wrappers: rebuildIDIndex, runSemanticsExportPhase, collectLiveScrollControllers,
-		// commitLiveScrollControllers, and runPresentStagesWithRestart.
+		// Exercise thin wrappers: rebuildIDIndex, runSemanticsExportPhase, claimLiveLayers,
+		// commitLiveHandles, and runPresentStagesWithRestart.
 		tree.rebuildIDIndex()
 		if tree.ids.rev != revBefore+1 || tree.ids.dirty {
 			t.Fatalf("rebuildIDIndex failed: rev=%d dirty=%v", tree.ids.rev, tree.ids.dirty)
@@ -880,11 +880,15 @@ func TestStyleTxRawPanicPublishLayerRollbackAndAtomicity(t *testing.T) {
 			t.Fatalf("ActiveDescendant lost on direct runSemanticsExportPhase: %+v", nodeA)
 		}
 
-		liveScrolls := tree.collectLiveScrollControllers(tree.rootNode())
-		if len(liveScrolls) != 1 {
-			t.Fatalf("collectLiveScrollControllers len = %d, want 1", len(liveScrolls))
+		if err := pipe.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers: %v", err)
 		}
-		tree.commitLiveScrollControllers(tree.rootNode())
+		if got := len(pipe.handleIndex.sealed.scroll); got != 1 {
+			t.Fatalf("claimed ScrollControllers = %d, want 1", got)
+		}
+		if err := pipe.commitLiveHandles(); err != nil {
+			t.Fatalf("commitLiveHandles: %v", err)
+		}
 		st := presentRestartState{
 			width:     320,
 			height:    200,

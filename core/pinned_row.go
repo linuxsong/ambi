@@ -660,7 +660,7 @@ type pinnedSyncBatch struct {
 	candByID map[NodeID]NodeID
 }
 
-func (p *framePipeline) syncPinnedRowBindingsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID, scale float32) {
+func (p *framePipeline) syncPinnedRowBindingsForDomain(domainOverlayID NodeID, scale float32) {
 	if p == nil || p.tree == nil {
 		return
 	}
@@ -683,10 +683,10 @@ func (p *framePipeline) syncPinnedRowBindingsForDomain(st *presentRestartState, 
 	if len(batch.entries) == 0 {
 		return
 	}
-	p.syncPinnedRowBatch(&batch, st, s, normalizeScale(scale), false)
+	p.syncPinnedRowBatch(&batch, normalizeScale(scale), false)
 }
 
-func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, st *presentRestartState, scale float32, forceEmpty bool) {
+func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, scale float32, forceEmpty bool) {
 	if p == nil || p.tree == nil || root == nil || len(p.tree.pinnedRowIDs) == 0 {
 		return
 	}
@@ -696,7 +696,7 @@ func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, st *pr
 	if len(batch.entries) == 0 {
 		return
 	}
-	p.syncPinnedRowBatch(&batch, st, nil, normalizeScale(scale), forceEmpty)
+	p.syncPinnedRowBatch(&batch, normalizeScale(scale), forceEmpty)
 }
 
 func collectSubtreePinnedRows(n *RenderNode, out *[]pinnedSyncEntry) {
@@ -711,12 +711,12 @@ func collectSubtreePinnedRows(n *RenderNode, out *[]pinnedSyncEntry) {
 	}
 }
 
-func (p *framePipeline) syncPinnedRowBatch(batch *pinnedSyncBatch, st *presentRestartState, s *overlayScratch, scale float32, forceEmpty bool) {
+func (p *framePipeline) syncPinnedRowBatch(batch *pinnedSyncBatch, scale float32, forceEmpty bool) {
 	batch.candByID = make(map[NodeID]NodeID, len(batch.entries))
 	// Step A: evaluate every row's independent candidate binding and record unconditionally (including 0).
 	for idx := range batch.entries {
 		row := batch.entries[idx].row
-		candSourceID, candGeom := p.evalPinnedRowCandidate(row, st, s, scale, forceEmpty)
+		candSourceID, candGeom := p.evalPinnedRowCandidate(row, scale, forceEmpty)
 		batch.entries[idx].candSourceID = candSourceID
 		batch.entries[idx].candGeom = candGeom
 		batch.candByID[row.id] = candSourceID
@@ -756,7 +756,7 @@ func (p *framePipeline) hasSameSourcePinnedAncestor(row *RenderNode, sourceID No
 	return false
 }
 
-func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentRestartState, s *overlayScratch, scale float32, forceEmpty bool) (NodeID, pinnedRowGeom) {
+func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, scale float32, forceEmpty bool) (NodeID, pinnedRowGeom) {
 	if forceEmpty || !isSafePinnedScale(scale) || row == nil || row.flags&(flagDead|flagHidden|flagScrollable) != 0 {
 		return 0, pinnedRowGeom{}
 	}
@@ -764,11 +764,7 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 	if pr == nil || pr.scrollSource == nil {
 		return 0, pinnedRowGeom{}
 	}
-	srcID := p.resolvePendingRef(pr.scrollSource, st, s)
-	if srcID == 0 {
-		return 0, pinnedRowGeom{}
-	}
-	src := p.tree.arena.resolve(srcID)
+	src := p.frameRefNode(pr.scrollSource)
 	if src == nil || src == row || src.flags&(flagDead|flagHidden) != 0 || src.flags&flagScrollable == 0 {
 		return 0, pinnedRowGeom{}
 	}
@@ -2667,17 +2663,41 @@ func evalPinnedRevealSpan(
 	return proj.X, proj.X + proj.Width
 }
 
-func projectRevealTargetAcrossScroll(tree *treeStore, scrollNode *RenderNode, rules *pinnedRevealRuleSet, targetRect Rect, scale float32) Rect {
+func projectRevealTargetAcrossScrollWithOffset(
+	tree *treeStore,
+	scrollNode *RenderNode,
+	rules *pinnedRevealRuleSet,
+	targetRect Rect,
+	scale float32,
+	offsetX float32,
+) Rect {
+	s := normalizeScale(scale)
+	snapX := float32(math.Round(float64(offsetX) * float64(s)))
 	if rule, ok := rules.findBySource(scrollNode.id); ok && rule.zone != pinnedZoneCenter {
-		mNext := computePinnedRowMetrics(tree, rule.row, scale)
-		if mNext.active && mNext.zoneNextXF(rule.zone) != mNext.baseXFX {
-			outerBaseXFX := pinnedRowBaseTransformX(tree, scrollNode, scale)
-			return projectRectToScrollLocalX(targetRect, mNext.zoneNextXF(rule.zone), outerBaseXFX, scale)
+		if isPinnedRowActive(rule.row) {
+			pr := rule.row.pinnedRowCold()
+			baseXFX := pinnedRowBaseTransformXWithOverride(tree, rule.row, s, scrollNode.id, offsetX)
+			mNext := computePinnedRowMetricsFromState(
+				pr.geom,
+				rowContentBox(tree, rule.row, s),
+				nodePaddingBox(tree, rule.row, s),
+				nodePaddingBox(tree, scrollNode, s),
+				snapX,
+				s,
+				baseXFX,
+			)
+			if mNext.active && mNext.zoneNextXF(rule.zone) != mNext.baseXFX {
+				outerBaseXFX := pinnedRowBaseTransformX(tree, scrollNode, s)
+				return projectRectToScrollLocalX(targetRect, mNext.zoneNextXF(rule.zone), outerBaseXFX, s)
+			}
 		}
 	}
-	nextShift := scrollNode.scrollCold().presentedScrollShift(scale)
-	targetRect.X -= nextShift.X
+	targetRect.X -= snapX / s
 	return targetRect
+}
+
+func projectRevealTargetAcrossScroll(tree *treeStore, scrollNode *RenderNode, rules *pinnedRevealRuleSet, targetRect Rect, scale float32) Rect {
+	return projectRevealTargetAcrossScrollWithOffset(tree, scrollNode, rules, targetRect, scale, scrollNode.scrollCold().offset.X)
 }
 
 func continuousStickyRevealX(
@@ -2736,8 +2756,19 @@ func solveStickyAxisReveal(
 	targetRect, srcPadBox Rect,
 	scale float32,
 ) float32 {
-	curX := sc.offset.X
-	if !sc.canScrollX || sc.max.X <= sc.min.X {
+	return solveStickyAxisRevealMetrics(tree, src, sc, sc.offset.X, sc.min.X, sc.max.X, rule, targetRect, srcPadBox, scale)
+}
+
+func solveStickyAxisRevealMetrics(
+	tree *treeStore,
+	src *RenderNode,
+	sc *scrollCold,
+	curX, minX, maxX float32,
+	rule pinnedRevealRule,
+	targetRect, srcPadBox Rect,
+	scale float32,
+) float32 {
+	if !sc.canScrollX || maxX <= minX {
 		return curX
 	}
 	geom := rule.row.pinnedRowCold().geom
@@ -2747,7 +2778,7 @@ func solveStickyAxisReveal(
 
 	curStart, curEnd := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, curX)
 	if curStart < safeLeft {
-		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X, safeLeft, curX, sc.min.X, curX, true)
+		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X, safeLeft, curX, minX, curX, true)
 		s0, e0 := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, candX)
 		if s0 >= safeLeft {
 			if targetRect.Width <= safeRight-safeLeft && e0 > safeRight {
@@ -2755,14 +2786,14 @@ func solveStickyAxisReveal(
 			}
 			return candX
 		}
-		minS0, _ := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, sc.min.X)
+		minS0, _ := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, minX)
 		if minS0 < safeLeft {
-			return sc.min.X
+			return minX
 		}
-		return bisectStickyRevealLeft(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeLeft, sc.min.X, candX)
+		return bisectStickyRevealLeft(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeLeft, minX, candX)
 	}
 	if curEnd > safeRight {
-		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X+targetRect.Width, safeRight, curX, curX, sc.max.X, false)
+		candX := continuousStickyRevealX(geom, rowCB, srcPadBox, rule.zone, scale, targetRect.X+targetRect.Width, safeRight, curX, curX, maxX, false)
 		s0, e0 := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, candX)
 		if e0 <= safeRight {
 			if targetRect.Width <= safeRight-safeLeft && s0 < safeLeft {
@@ -2770,11 +2801,11 @@ func solveStickyAxisReveal(
 			}
 			return candX
 		}
-		_, maxE := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, sc.max.X)
+		_, maxE := evalPinnedRevealSpan(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, maxX)
 		if maxE > safeRight {
-			return sc.max.X
+			return maxX
 		}
-		return bisectStickyRevealRight(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeRight, candX, sc.max.X)
+		return bisectStickyRevealRight(tree, src, rule, rowCB, rowPadBox, srcPadBox, targetRect, scale, safeRight, candX, maxX)
 	}
 	return curX
 }

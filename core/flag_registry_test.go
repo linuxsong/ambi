@@ -367,6 +367,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"kindOverflowRow", kindOverflowRow, 9, "overflow-row"},
 			{"kindTextLink", kindTextLink, 10, "link"},
 			{"kindPinnedRow", kindPinnedRow, 11, "pinned-row"},
+			{"kindVirtualScroll", kindVirtualScroll, 12, "virtual-scroll"},
 		}
 		for _, k := range kinds {
 			if k.got != k.want {
@@ -374,6 +375,99 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			}
 			if gotTag := kindTagName(k.got); gotTag != k.tag {
 				t.Fatalf("kindTagName(%s) = %q, want %q", k.name, gotTag, k.tag)
+			}
+		}
+	})
+
+	t.Run("dirtyFlags 16-bit ownership 0..15", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(dirtyFlags(0)); got != 2 {
+			t.Fatalf("sizeof(dirtyFlags) = %d, want 2 (uint16)", got)
+		}
+		entries := []struct {
+			name string
+			bit  dirtyFlags
+			want dirtyFlags
+		}{
+			{"dirtyReconcile", dirtyReconcile, 1 << 0},
+			{"subDirtyReconcile", subDirtyReconcile, 1 << 1},
+			{"dirtyStyle", dirtyStyle, 1 << 2},
+			{"subDirtyStyle", subDirtyStyle, 1 << 3},
+			{"dirtyLayout", dirtyLayout, 1 << 4},
+			{"subDirtyLayout", subDirtyLayout, 1 << 5},
+			{"dirtyPaint", dirtyPaint, 1 << 6},
+			{"subDirtyPaint", subDirtyPaint, 1 << 7},
+			{"dirtySemantics", dirtySemantics, 1 << 8},
+			{"dirtySummary", dirtySummary, 1 << 9},
+			{"subDirtySummary", subDirtySummary, 1 << 10},
+			{"subDirtyOverlay", subDirtyOverlay, 1 << 11},
+			{"subDirtySemantics", subDirtySemantics, 1 << 12},
+			{"subDirtyCanvasCheck", subDirtyCanvasCheck, 1 << 13},
+			{"dirtyPostLayout", dirtyPostLayout, 1 << 14},
+			{"subDirtyPostLayout", subDirtyPostLayout, 1 << 15},
+		}
+		var union dirtyFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit in %#x", e.name, union)
+			}
+			union |= e.bit
+		}
+	})
+
+	t.Run("overlayDirtyFlags 16-bit ownership 0..9", func(t *testing.T) {
+		t.Parallel()
+		if got := unsafe.Sizeof(overlayDirtyFlags(0)); got != 2 {
+			t.Fatalf("sizeof(overlayDirtyFlags) = %d, want 2 (uint16)", got)
+		}
+		entries := []struct {
+			name string
+			bit  overlayDirtyFlags
+			want overlayDirtyFlags
+		}{
+			{"ovDirtySpec", ovDirtySpec, 1 << 0},
+			{"ovDirtyContent", ovDirtyContent, 1 << 1},
+			{"ovDirtySubReconcile", ovDirtySubReconcile, 1 << 2},
+			{"ovDirtyStyle", ovDirtyStyle, 1 << 3},
+			{"ovDirtyLayout", ovDirtyLayout, 1 << 4},
+			{"ovDirtySummary", ovDirtySummary, 1 << 5},
+			{"ovDirtyPaint", ovDirtyPaint, 1 << 6},
+			{"ovDirtySemantics", ovDirtySemantics, 1 << 7},
+			{"ovDirtySubPaint", ovDirtySubPaint, 1 << 8},
+			{"ovDirtyPostLayout", ovDirtyPostLayout, 1 << 9},
+		}
+		var union overlayDirtyFlags
+		for _, e := range entries {
+			if e.bit != e.want {
+				t.Fatalf("%s = %#x, want %#x", e.name, e.bit, e.want)
+			}
+			if union&e.bit != 0 {
+				t.Fatalf("%s collides with earlier bit in %#x", e.name, union)
+			}
+			union |= e.bit
+		}
+	})
+
+	t.Run("subscriberKind registry 0..5", func(t *testing.T) {
+		t.Parallel()
+		entries := []struct {
+			name string
+			kind subscriberKind
+			want subscriberKind
+		}{
+			{"subReconcile", subReconcile, 0},
+			{"subPaint", subPaint, 1},
+			{"subEditableText", subEditableText, 2},
+			{"subEditableSelection", subEditableSelection, 3},
+			{"subCanvas", subCanvas, 4},
+			{"subVirtualRow", subVirtualRow, 5},
+		}
+		for _, e := range entries {
+			if e.kind != e.want {
+				t.Fatalf("%s = %d, want %d", e.name, e.kind, e.want)
 			}
 		}
 	})

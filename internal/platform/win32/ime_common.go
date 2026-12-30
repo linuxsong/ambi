@@ -475,8 +475,8 @@ func (s *win32IMEState) cancelComposition(h win32IMEHooks) {
 	}
 	h.notifyCancel(func(notify func(), hasComp func() bool) {
 		s.withIMEOp(snapSession, snapRev, true, notify)
-		if !h.closed() && (s.targetRev == snapRev || !s.composing()) {
-			s.stale = hasComp()
+		if !h.closed() && (s.targetRev == snapRev || !s.composing()) && hasComp() {
+			s.stale = true
 		}
 	})
 }

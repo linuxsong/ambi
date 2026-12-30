@@ -774,3 +774,143 @@ func TestX11HideAndHidePanelRetireIMEBoundary(t *testing.T) {
 		}
 	})
 }
+
+func TestX11OwesPreeditClearAcrossIMLostMultiWindowFlushAndPendingEmpty(t *testing.T) {
+	rawPin := []byte("拼\x00")
+	drawPin := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&rawPin[0])}}
+	drawDeleteAll := &ximPreeditDraw{caret: 0, chgFirst: 0, chgLength: 1, text: nil}
+
+	newComposedWindow := func(p *plat, id, sess uint64, asPanel bool) (*window, *preeditEnvelopeHandler) {
+		h := &preeditEnvelopeHandler{}
+		w := &window{
+			p:           p,
+			h:           h,
+			id:          id,
+			ic:          1,
+			icFocused:   true,
+			focused:     true,
+			currentSize: x11Size{w: 200, h: 160},
+			normalGeom:  x11Size{w: 200, h: 160},
+		}
+		if asPanel {
+			w.panel = &trayPanel{window: w, panelWidth: 200, panelHeight: 160}
+		}
+		p.windows[w.id] = w
+		p.order = append(p.order, w)
+		w.SetTextInput(&platform.TextInput{Session: sess})
+		w.resetPending = false
+		w.drawPreedit(drawPin)
+		p.deliverPreedit()
+		h.events, h.log = nil, nil
+		return w, h
+	}
+
+	// 1. imLost -> FocusOut / Hide / HidePanel -> reopenIM (incl. flushIMResetPreedits):
+	//    exactly one empty PreeditEvent strictly before FocusChanged(false)/VisibilityChanged(false),
+	//    with zero duplicate dispatch on subsequent reopenIM, and no redundant resetPending.
+	for _, tc := range []struct {
+		name    string
+		asPanel bool
+		retire  func(*window)
+		wantLog []string
+	}{
+		{
+			name:    "imLostThenFocusOut",
+			retire:  func(w *window) { w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id}) },
+			wantLog: []string{"preedit:81:", "focus:false"},
+		},
+		{
+			name:    "imLostThenHide",
+			retire:  func(w *window) { w.Hide() },
+			wantLog: []string{"preedit:81:", "vis:false"},
+		},
+		{
+			name:    "imLostThenHidePanel",
+			asPanel: true,
+			retire:  func(w *window) { w.panel.HidePanel() },
+			wantLog: []string{"preedit:81:", "vis:false"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newX11ReopenTestPlat(nil)
+			w, h := newComposedWindow(p, 801, 81, tc.asPanel)
+			p.imLost()
+			if w.imResetClearSession != 81 || len(h.events) != 0 {
+				t.Fatalf("imLost setup mismatch: captured=%d events=%+v", w.imResetClearSession, h.events)
+			}
+			tc.retire(w)
+			if !slices.Equal(h.log, tc.wantLog) {
+				t.Fatalf("%s event order = %v, want %v", tc.name, h.log, tc.wantLog)
+			}
+			if w.imResetClearSession != 0 || w.resetPending {
+				t.Fatalf("%s post-retire state mismatch: imResetClear=%d resetPending=%v", tc.name, w.imResetClearSession, w.resetPending)
+			}
+			// Subsequent reopenIM / flushIMResetPreedits must emit zero duplicate Preedit events.
+			p.reopenIM()
+			p.deliverPreedit()
+			if len(h.events) != 1 {
+				t.Fatalf("%s reopenIM duplicated empty PreeditEvent: events=%+v", tc.name, h.events)
+			}
+		})
+	}
+
+	// 2. Two-window flushIMResetPreedits: window A's empty Preedit callback calls B.Hide();
+	//    window B still receives exactly one empty PreeditEvent before VisibilityChanged(false).
+	t.Run("twoWindowFlushReentrantHideB", func(t *testing.T) {
+		p := newX11ReopenTestPlat(nil)
+		wA, hA := newComposedWindow(p, 811, 82, false)
+		wB, hB := newComposedWindow(p, 812, 83, false)
+		p.imLost()
+		hA.onPreedit = func(platform.PreeditEvent) { wB.Hide() }
+		p.reopenIM()
+		hA.onPreedit = nil
+		if !slices.Equal(hA.log, []string{"preedit:82:"}) {
+			t.Fatalf("window A log = %v, want [preedit:82:]", hA.log)
+		}
+		if !slices.Equal(hB.log, []string{"preedit:83:", "vis:false"}) {
+			t.Fatalf("window B log = %v, want [preedit:83: vis:false]", hB.log)
+		}
+		if wA.imResetClearSession != 0 || wB.imResetClearSession != 0 || wB.preeditDirty {
+			t.Fatalf("post-flush state dirty: A=%d B=%d dirtyB=%v", wA.imResetClearSession, wB.imResetClearSession, wB.preeditDirty)
+		}
+	})
+
+	// 3. Undelivered empty XIM clear (preedit deleted to "" before deliverPreedit) followed by
+	//    Hide / FocusOut / imLost+reopenIM must still deliver exactly one empty PreeditEvent.
+	for _, mode := range []string{"Hide", "FocusOut", "IMLostReopen"} {
+		t.Run("pendingEmptyClearBefore"+mode, func(t *testing.T) {
+			p := newX11ReopenTestPlat(nil)
+			w, h := newComposedWindow(p, 820, 84, false)
+			// XIM callback deletes preedit to "" (preeditDirty=true, len(preedit)==0) before deliverPreedit runs.
+			w.drawPreedit(drawDeleteAll)
+			if !w.preeditDirty || len(w.preedit) != 0 {
+				t.Fatalf("expected pending empty preedit clear: dirty=%v len=%d", w.preeditDirty, len(w.preedit))
+			}
+			switch mode {
+			case "Hide":
+				w.Hide()
+				p.deliverPreedit()
+				if !slices.Equal(h.log, []string{"preedit:84:", "vis:false"}) {
+					t.Fatalf("Hide pending empty clear log = %v, want [preedit:84: vis:false]", h.log)
+				}
+			case "FocusOut":
+				w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id})
+				p.deliverPreedit()
+				if !slices.Equal(h.log, []string{"preedit:84:", "focus:false"}) {
+					t.Fatalf("FocusOut pending empty clear log = %v, want [preedit:84: focus:false]", h.log)
+				}
+			case "IMLostReopen":
+				p.imLost()
+				p.deliverPreedit()
+				if len(h.events) != 0 {
+					t.Fatalf("imLost delivered early preedit: %+v", h.events)
+				}
+				p.reopenIM()
+				p.deliverPreedit()
+				if !slices.Equal(h.log, []string{"preedit:84:"}) {
+					t.Fatalf("imLost+reopenIM pending empty clear log = %v, want [preedit:84:]", h.log)
+				}
+			}
+		})
+	}
+}

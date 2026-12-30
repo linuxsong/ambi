@@ -318,13 +318,15 @@ func ximTextRunes(t *ximText) []rune {
 }
 
 // retireIMEForBoundary atomically retires active IME composition across
-// focus loss, Hide, and HidePanel (D4679). It snapshots owned preedit before
-// advance mutates visibility/focus state, bumps textTargetRev and clears local
-// state silently, schedules XmbResetIC if a composition was active, updates IC
-// focus, and synchronously delivers at most one empty PreeditEvent before the
-// caller continues to FocusChanged/VisibilityChanged.
+// focus loss, Hide, and HidePanel (D4679). It snapshots owned preedit and any
+// pending empty preedit clear before advance mutates visibility/focus state,
+// bumps textTargetRev and clears local state silently, schedules XmbResetIC
+// only if a live non-empty composition was active, updates IC focus, and
+// synchronously delivers at most one empty PreeditEvent before the caller
+// continues to FocusChanged/VisibilityChanged.
 func (w *window) retireIMEForBoundary(advance func()) {
 	hadOwned := w.hasOwnedNonEmptyPreedit()
+	owesClear := w.owesPreeditClear()
 	prevSess := w.textSession
 	if advance != nil {
 		advance()
@@ -336,7 +338,7 @@ func (w *window) retireIMEForBoundary(advance func()) {
 		w.resetPending = w.ic != 0
 	}
 	w.updateICFocus()
-	if hadOwned && prevSess != 0 && !w.closed && w.h != nil {
+	if owesClear && prevSess != 0 && !w.closed && w.h != nil {
 		w.h.Preedit(platform.PreeditEvent{Session: prevSess})
 	}
 }
@@ -362,10 +364,22 @@ func (w *window) hasOwnedNonEmptyPreedit() bool {
 	return w.preeditSession == w.textSession
 }
 
-// captureIMResetPreedit snapshots an active non-empty preedit owned by w's
-// current session before IM loss or reopen clears local state silently.
+// owesPreeditClear reports whether w's currently active session still owes its
+// handler an empty PreeditEvent: either a live non-empty composition, a captured
+// imLost/reopenIM clear barrier, or an undelivered empty XIM/flush clear.
+func (w *window) owesPreeditClear() bool {
+	if !w.preeditSessionActive() {
+		return false
+	}
+	return w.hasOwnedNonEmptyPreedit() ||
+		w.imResetClearSession == w.textSession ||
+		(w.preeditDirty && len(w.preedit) == 0 && w.preeditOwnerMatches())
+}
+
+// captureIMResetPreedit snapshots an active composition or pending empty clear
+// owned by w's current session before IM loss or reopen clears local state silently.
 func (w *window) captureIMResetPreedit() {
-	if w.imResetClearSession == 0 && w.hasOwnedNonEmptyPreedit() {
+	if w.imResetClearSession == 0 && w.owesPreeditClear() {
 		w.imResetClearSession = w.textSession
 	}
 	w.clearPreeditSilent()

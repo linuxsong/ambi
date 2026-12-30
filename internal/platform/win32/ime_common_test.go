@@ -497,6 +497,54 @@ func TestWin32StateMachineCancelResidualPreventsCrossSessionLeak(t *testing.T) {
 			t.Fatalf("Session 30 did not recover after WM_IME_STARTCOMPOSITION: commits=%+v", ui.commits)
 		}
 	})
+
+	t.Run("outerCancelMonotonicStalePreservesReenteredFallbackStale", func(t *testing.T) {
+		var s win32IMEState
+		s.focused = true
+		s.enabled = true
+		s.field = true
+		s.session = 10
+		s.targetRev = 1
+		s.started = true
+		s.preedit = "旧"
+		s.preeditCaret = len("旧")
+
+		ui := &win32CommonHandler{activeSession: 20}
+		reentered := false
+		var hooks win32IMEHooks
+		hooks = win32IMEHooks{
+			handler: func() platform.Handler { return ui },
+			notifyCancel: func(run func(notify func(), hasComp func() bool)) {
+				if !reentered {
+					reentered = true
+					// Outer cancelComposition (snapRev=1): notify() reenters into Session 20
+					// and runs fallbackCommitPreedit, establishing s.stale = true on Session 20.
+					// Outer hasComp() then returns false; monotonic stale write must NOT clear it.
+					run(func() {
+						s.session = 20
+						s.targetRev++
+						s.started = true
+						s.preedit = "新"
+						s.preeditCaret = len("新")
+						s.commitCompositionWith(func() {}, func() { s.cancelComposition(hooks) }, hooks)
+					}, func() bool { return false })
+					return
+				}
+				// Inner cancelComposition invoked by fallbackCommitPreedit.
+				run(func() {}, func() bool { return false })
+			},
+		}
+
+		s.cancelComposition(hooks)
+		if !s.stale || s.session != 20 || len(ui.commits) != 1 || ui.commits[0].Session != 20 || ui.commits[0].Text != "新" {
+			t.Fatalf("outer cancelComposition cleared reentered fallback stale: stale=%v sess=%d commits=%+v",
+				s.stale, s.session, ui.commits)
+		}
+		// Late GCS_RESULTSTR must be dropped while s.stale remains true (no duplicate commit).
+		if s.applyIMEComposition(true, "新", false, "", 0, hooks) || len(ui.commits) != 1 {
+			t.Fatalf("stale fallback target accepted duplicate GCS_RESULTSTR: commits=%+v", ui.commits)
+		}
+	})
 }
 
 func TestWin32StateMachineActiveCommitBroadcastAndIDPop(t *testing.T) {

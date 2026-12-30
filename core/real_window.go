@@ -523,7 +523,6 @@ func (wh *realWindowHost) handleClosed() {
 		if !wh.rollbackInProgress && w.meta.onClosed != nil {
 			onClosed := w.meta.onClosed
 			w.meta.onClosed = nil
-			tok := pushActiveUIApp(a)
 			func() {
 				h.hostCallbackDepth++
 				h.enterAgentBusy()
@@ -531,8 +530,9 @@ func (wh *realWindowHost) handleClosed() {
 				defer func() {
 					h.hostCallbackDepth--
 					h.leaveAgentBusy(completedOnClosed)
-					popActiveUIApp(tok)
 				}()
+				tok := pushActiveUIApp(a)
+				defer popActiveUIApp(tok)
 				onClosed()
 				completedOnClosed = true
 			}()

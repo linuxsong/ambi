@@ -344,20 +344,40 @@ func (w *Window) flushDiscreteInputForAgent() {
 	tok := pushActiveUIApp(app)
 	defer popActiveUIApp(tok)
 
+	syncRealPresent := func(recoverWake bool) {
+		if w.closed || w.host == nil || pipe.counters.Paints == w.host.seenPaints {
+			return
+		}
+		w.host.presentDirty |= presentDirtyFrame
+		if recoverWake {
+			_ = callRecover(w.host.onNeedsFrame)
+			return
+		}
+		w.host.onNeedsFrame()
+	}
+
 	app.frameTurnDepth++
 	completed := false
 	defer func() {
 		app.frameTurnDepth--
 		if completed {
-			app.flushOverflowStateWakes()
-			app.flushDirtyCursors()
 			if !w.closed && w.host != nil && pipe.counters.Paints != w.host.seenPaints {
 				w.host.presentDirty |= presentDirtyFrame
-				w.host.onNeedsFrame()
 			}
+			flushed := false
+			defer func() {
+				if !flushed {
+					syncRealPresent(true)
+				}
+			}()
+			app.flushOverflowStateWakes()
+			app.flushDirtyCursors()
+			flushed = true
+			syncRealPresent(false)
 			w.wakeIfNeedsNextFrame()
 			return
 		}
+		syncRealPresent(true)
 		wakeOnUnwindSafe(w, app, true)
 	}()
 

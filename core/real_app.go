@@ -453,10 +453,14 @@ func (a *App) runHostCallbackScope(fn func()) {
 	completed := false
 	defer func() {
 		h.hostCallbackDepth--
+		settleCompleted := false
+		defer func() {
+			h.leaveAgentBusy(settleCompleted)
+		}()
 		if completed && h.hostCallbackDepth == 0 {
 			h.flushDeferredZeroWindowSettle()
 		}
-		h.leaveAgentBusy(completed)
+		settleCompleted = completed
 	}()
 	fn()
 	completed = true
@@ -493,7 +497,7 @@ func (h *realAppHost) leaveAgentBusy(completed bool) {
 }
 
 func (h *realAppHost) notifyWaitersAtHostSafepoint() {
-	if h != nil && h.app != nil && !h.isBusyForAgent() {
+	if h != nil && h.app != nil && !h.isBusyForAgent() && !h.app.isExtDraining() {
 		h.app.notifyAllResolveWaitersIfIdle()
 	}
 }

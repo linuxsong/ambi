@@ -3731,17 +3731,42 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			fw1.h.Frame(platform.FrameInfo{})
 			fw2.h.Frame(platform.FrameInfo{})
 
-			hook := &realAgentResolveHook{}
+			var postFinishFrameResolves int
+			var totalResolves int
+			hook := &realAgentResolveHook{
+				onResolve: func(any) {
+					totalResolves++
+					if w1.host.framePhase == realFrameIdle {
+						postFinishFrameResolves++
+					}
+				},
+			}
 			detach, herr := corebridge.AppBridge(a).AttachAgentHook(hook)
 			if herr != nil {
 				t.Fatalf("AttachAgentHook: %v", herr)
 			}
 			defer detach()
 
+			// Panic unwind inside runTx (FocusChanged -> OnActiveChange) must leave agentBusyDepth == 0
+			// and MUST NOT trigger OnResolveWaiters.
+			resolvesBeforePanic := totalResolves
+			w2.meta.onActiveChange = func(*Cx, bool) { panic("focus-tx-boom") }
+			func() {
+				defer func() { _ = recover() }()
+				fw2.h.FocusChanged(true)
+			}()
+			w2.meta.onActiveChange = nil
+			h := a.host.Load()
+			if h.agentBusyDepth != 0 || w2.isBusyForAgent() || totalResolves != resolvesBeforePanic {
+				t.Fatalf("panic unwind in runTx mismatch: depth=%d busy=%v resolves=%d->%d",
+					h.agentBusyDepth, w2.isBusyForAgent(), resolvesBeforePanic, totalResolves)
+			}
+
 			// Close W1 inside App.Post drained during W1's handleFrame pre-drain:
 			// exercises closeNativeAndCore + handleClosed + OnClosed sibling isolation AND
-			// finishFrameTx pre-drain abort safepoint path (prevPhase == realFramePreDrain).
-			resolvesBefore := hook.stableResolves
+			// isolates finishFrameTx's prevPhase == realFramePreDrain safepoint wake
+			// (which fires only after framePhase resets to realFrameIdle, distinct from drainExternalPostsOnce).
+			postFinishFrameResolves = 0
 			if !a.Post(func() { w1.Close() }) {
 				t.Fatal("App.Post close W1 rejected")
 			}
@@ -3751,13 +3776,12 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 				t.Fatalf("OnClosed sibling isolation failed: siblingBusy=%v appBusy=%v",
 					sawSiblingBusyInOnClosed, sawAppBusyInOnClosed)
 			}
-			if w2.isBusyForAgent() || a.isEngineOrPhaseBusyForAgent() {
-				t.Fatalf("post-close sibling/App must be idle: w2Busy=%v appBusy=%v",
-					w2.isBusyForAgent(), a.isEngineOrPhaseBusyForAgent())
+			if h.agentBusyDepth != 0 || w2.isBusyForAgent() || a.isEngineOrPhaseBusyForAgent() {
+				t.Fatalf("post-close sibling/App must be idle: depth=%d w2Busy=%v appBusy=%v",
+					h.agentBusyDepth, w2.isBusyForAgent(), a.isEngineOrPhaseBusyForAgent())
 			}
-			if hook.stableResolves <= resolvesBefore {
-				t.Fatalf("expected post-close safepoint to notify sibling W2 waiter: resolves=%d->%d",
-					resolvesBefore, hook.stableResolves)
+			if postFinishFrameResolves != 1 {
+				t.Fatalf("finishFrameTx pre-drain abort safepoint wake count = %d, want 1", postFinishFrameResolves)
 			}
 
 			// Verify handleFatalGPUError wraps ShowFatalMessage with enterAgentBusy/leaveAgentBusy(false)
@@ -3766,10 +3790,10 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			plat.onShowFatal = func(_, _ string) {
 				sawBusyInFatal = a.isEngineOrPhaseBusyForAgent() && w2.isBusyForAgent()
 			}
-			a.host.Load().handleFatalGPUError(errors.New("synthetic fatal gpu"))
-			if !sawBusyInFatal || !a.isEngineOrPhaseBusyForAgent() {
-				t.Fatalf("fatal GPU error busy state mismatch: inFatal=%v afterFatal=%v",
-					sawBusyInFatal, a.isEngineOrPhaseBusyForAgent())
+			h.handleFatalGPUError(errors.New("synthetic fatal gpu"))
+			if !sawBusyInFatal || h.agentBusyDepth != 0 || !a.isEngineOrPhaseBusyForAgent() {
+				t.Fatalf("fatal GPU error busy state mismatch: inFatal=%v depth=%d afterFatal=%v",
+					sawBusyInFatal, h.agentBusyDepth, a.isEngineOrPhaseBusyForAgent())
 			}
 			return nil
 		})
@@ -3885,4 +3909,282 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("ExtDrainingSuppressesIntermediateSafepointNotify", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetQuitOnLastWindowClosed(false)
+		label1 := NewState("init")
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w1, err1 := a.OpenWindow(WindowOptions{Title: "W1", Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				lbl := label1.Get(cx)
+				return WithSemantics(NewSemantics().Role(RoleButton).Label(lbl).Build(), Div().ID("w1-btn").Child(Text(lbl)))
+			}))
+			if err1 != nil {
+				t.Fatalf("OpenWindow W1: %v", err1)
+			}
+			w2, err2 := a.OpenWindow(WindowOptions{Title: "W2", Width: 200, Height: 120}, Div().ID("w2").Child(Text("2")))
+			if err2 != nil {
+				t.Fatalf("OpenWindow W2: %v", err2)
+			}
+			fw1, fw2 := plat.windows[0], plat.windows[1]
+			fw1.h.Frame(platform.FrameInfo{})
+			fw2.h.Frame(platform.FrameInfo{})
+
+			resolves := 0
+			hook := &realAgentResolveHook{
+				onResolve: func(any) { resolves++ },
+			}
+			detach, herr := corebridge.AppBridge(a).AttachAgentHook(hook)
+			if herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			defer detach()
+
+			// Case A: w2.Close() inside App.Post must NOT fire intermediate OnResolveWaiters before label1.Set.
+			midAfterClose := -1
+			if !a.Post(func() {
+				w2.Close()
+				midAfterClose = resolves
+				label1.Set("saved-after-close")
+			}) {
+				t.Fatal("App.Post Case A rejected")
+			}
+			a.drainExternalPosts()
+			if midAfterClose != 0 {
+				t.Fatalf("w2.Close() inside App.Post fired %d premature OnResolveWaiters, want 0", midAfterClose)
+			}
+			fw1.h.Frame(platform.FrameInfo{})
+			obs1, obsErr1 := w1.agentWindow().Observe(true, corebridge.AgentCapRead)
+			if obsErr1 != nil || findAgentSnap(obs1.Tree, "w1-btn").Label != "saved-after-close" {
+				t.Fatalf("Case A Observe = (%+v, %+v), want saved-after-close", obs1, obsErr1)
+			}
+			if resolves == 0 || a.host.Load().agentBusyDepth != 0 {
+				t.Fatalf("Case A post-frame state: resolves=%d depth=%d", resolves, a.host.Load().agentBusyDepth)
+			}
+
+			// Case B: OpenWindow inside App.Post must NOT fire intermediate OnResolveWaiters before label1.Set.
+			resolves = 0
+			midAfterOpen := -1
+			var w3 *Window
+			if !a.Post(func() {
+				var oerr error
+				w3, oerr = a.OpenWindow(WindowOptions{Title: "W3", Width: 180, Height: 100}, Div().ID("w3").Child(Text("3")))
+				if oerr != nil {
+					t.Errorf("OpenWindow W3: %v", oerr)
+				}
+				midAfterOpen = resolves
+				label1.Set("saved-after-open")
+			}) {
+				t.Fatal("App.Post Case B rejected")
+			}
+			a.drainExternalPosts()
+			if midAfterOpen != 0 {
+				t.Fatalf("OpenWindow inside App.Post fired %d premature OnResolveWaiters, want 0", midAfterOpen)
+			}
+			if w3 == nil {
+				t.Fatal("expected W3 opened")
+			}
+			fw1.h.Frame(platform.FrameInfo{})
+			obs2, obsErr2 := w1.agentWindow().Observe(true, corebridge.AgentCapRead)
+			if obsErr2 != nil || findAgentSnap(obs2.Tree, "w1-btn").Label != "saved-after-open" {
+				t.Fatalf("Case B Observe = (%+v, %+v), want saved-after-open", obs2, obsErr2)
+			}
+			if resolves == 0 || a.host.Load().agentBusyDepth != 0 {
+				t.Fatalf("Case B post-frame state: resolves=%d depth=%d", resolves, a.host.Load().agentBusyDepth)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("HostCallbackScopeSettlePanicNoAgentBusyLeak", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetQuitOnLastWindowClosed(false)
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{
+				Title:  "SettlePanic",
+				Width:  200,
+				Height: 120,
+			}, Div().ID("sp").Child(Text("ok")))
+			if werr != nil {
+				t.Fatalf("OpenWindow: %v", werr)
+			}
+			fw := plat.windows[0]
+			fw.h.Frame(platform.FrameInfo{})
+
+			resolves := 0
+			hook := &realAgentResolveHook{
+				onResolve: func(any) { resolves++ },
+			}
+			detach, herr := corebridge.AppBridge(a).AttachAgentHook(hook)
+			if herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			defer detach()
+
+			// Closing the last window inside OnCloseRequest defers zero-window settle to
+			// runHostCallbackScope's exit; panic in GPU.Close must NOT leak agentBusyDepth.
+			gpuBE.onClose = func() { panic("gpu-close-boom") }
+			w.meta.onCloseRequest = func(*Cx) bool {
+				w.Close()
+				return false
+			}
+			var gotPanic any
+			func() {
+				defer func() { gotPanic = recover() }()
+				_ = fw.h.CloseRequested()
+			}()
+			gpuBE.onClose = nil
+
+			if gotPanic != "gpu-close-boom" {
+				t.Fatalf("panic = %#v, want gpu-close-boom", gotPanic)
+			}
+			h := a.host.Load()
+			if h.hostCallbackDepth != 0 || h.agentBusyDepth != 0 || h.isBusyForAgent() {
+				t.Fatalf("hostCallbackScope settle panic leaked depth: hostCb=%d agentBusy=%d busy=%v",
+					h.hostCallbackDepth, h.agentBusyDepth, h.isBusyForAgent())
+			}
+			if resolves != 0 {
+				t.Fatalf("panic unwind during zero-window settle must not fire OnResolveWaiters: got %d", resolves)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("FlushDiscreteInputPostCommitAndCursorPanicStillPresents", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := newInitializedApp()
+		app.SetAgentCapability(Mutate)
+
+		var panicOnCursor bool
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{
+				plat:   plat,
+				opts:   opts,
+				h:      h,
+				width:  opts.Width,
+				height: opts.Height,
+				scale:  1,
+			}
+			return &panicCursorRealWindow{fakeRealWindow: fw, shouldPanic: &panicOnCursor}, nil
+		}
+
+		label := NewState("v1")
+		mountBoom := NewState(false)
+		cursorGrab := NewState(false)
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{
+				Title:  "FlushPanicPresent",
+				Width:  240,
+				Height: 160,
+			}, Func(func(cx *Cx) Element {
+				lbl := label.Get(cx)
+				st := NewStyle().Width(240).Height(160)
+				if cursorGrab.Get(cx) {
+					st = st.Cursor(CursorGrab)
+				}
+				children := []Element{Text(lbl)}
+				if mountBoom.Get(cx) {
+					children = append(children, Mount(func(*InitContext) *mountHookComp {
+						return &mountHookComp{onMount: func(*Cx) {
+							panic("onmount-after-paint-boom")
+						}}
+					}))
+				}
+				return Div().ID("flush-root").Style(st.Build()).Children(children...)
+			}))
+			if werr != nil {
+				t.Fatalf("OpenWindow: %v", werr)
+			}
+			surf := gpuBE.surfaces[0]
+			fw.h.Frame(platform.FrameInfo{})
+			if w.pipeline.counters.Paints != 1 || surf.renderCnt != 1 || w.host.seenPaints != 1 {
+				t.Fatalf("initial frame mismatch: paints=%d renders=%d seen=%d",
+					w.pipeline.counters.Paints, surf.renderCnt, w.host.seenPaints)
+			}
+			// Establish hover inside window so cursor changes trigger pw.SetCursor on flushDirtyCursors.
+			fw.h.Pointer(platform.PointerEvent{Phase: platform.PointerMove, X: 20, Y: 20})
+			aw := w.agentWindow()
+
+			// Case A: Paint commits, then OnMount panics (completed == false unwind path -> syncRealPresent(true)).
+			label.Set("v2-mount-panic")
+			mountBoom.Set(true)
+			w.host.frameRequested = false
+			reqBeforeA := fw.requestFrameCnt
+			var panicA any
+			func() {
+				defer func() { panicA = recover() }()
+				aw.FlushDiscreteInput()
+			}()
+			if panicA != "onmount-after-paint-boom" {
+				t.Fatalf("Case A panic = %#v, want onmount-after-paint-boom", panicA)
+			}
+			if w.pipeline.counters.Paints != 2 || w.host.presentDirty&presentDirtyFrame == 0 || fw.requestFrameCnt <= reqBeforeA {
+				t.Fatalf("Case A unwind lost present: paints=%d dirty=%#x req=%d->%d",
+					w.pipeline.counters.Paints, w.host.presentDirty, reqBeforeA, fw.requestFrameCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != 2 || w.host.seenPaints != 2 || w.host.presentDirty != 0 {
+				t.Fatalf("Case A follow-up Frame failed to present: renders=%d seen=%d dirty=%#x",
+					surf.renderCnt, w.host.seenPaints, w.host.presentDirty)
+			}
+
+			// Case B: Paint commits and loop completes, then flushDirtyCursors -> pw.SetCursor panics
+			//         (!flushed nested defer path -> syncRealPresent(true)).
+			mountBoom.Set(false)
+			label.Set("v3-cursor-panic")
+			cursorGrab.Set(true)
+			w.host.frameRequested = false
+			reqBeforeB := fw.requestFrameCnt
+			panicOnCursor = true
+			var panicB any
+			func() {
+				defer func() { panicB = recover() }()
+				aw.FlushDiscreteInput()
+			}()
+			panicOnCursor = false
+			if panicB != "setcursor-boom" {
+				t.Fatalf("Case B panic = %#v, want setcursor-boom", panicB)
+			}
+			if w.pipeline.counters.Paints != 3 || w.host.presentDirty&presentDirtyFrame == 0 || fw.requestFrameCnt <= reqBeforeB {
+				t.Fatalf("Case B cursor-panic unwind lost present: paints=%d dirty=%#x req=%d->%d",
+					w.pipeline.counters.Paints, w.host.presentDirty, reqBeforeB, fw.requestFrameCnt)
+			}
+			fw.h.Frame(platform.FrameInfo{})
+			if surf.renderCnt != 3 || w.host.seenPaints != 3 || w.host.presentDirty != 0 {
+				t.Fatalf("Case B follow-up Frame failed to present: renders=%d seen=%d dirty=%#x",
+					surf.renderCnt, w.host.seenPaints, w.host.presentDirty)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+}
+
+type panicCursorRealWindow struct {
+	*fakeRealWindow
+	shouldPanic *bool
+}
+
+func (w *panicCursorRealWindow) SetCursor(c platform.Cursor) {
+	if w.shouldPanic != nil && *w.shouldPanic {
+		panic("setcursor-boom")
+	}
+	w.fakeRealWindow.SetCursor(c)
 }

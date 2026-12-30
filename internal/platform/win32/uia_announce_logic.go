@@ -1,8 +1,6 @@
 package win32
 
 const (
-	uiaEventIDLiveRegionChanged int32 = 20024
-
 	uiaNotificationKindActionCompleted int32 = 2
 
 	uiaNotificationProcessingImportantMostRecent   int32 = 1
@@ -58,6 +56,17 @@ func (s *uiaAnnounceState) pushFront(item uiaAnnouncement) {
 	s.queue = append(s.queue, uiaAnnouncement{})
 	copy(s.queue[1:], s.queue)
 	s.queue[0] = item
+}
+
+func (s *uiaAnnounceState) canUsePrimary(hasNative bool) bool {
+	return !s.forceFallback && hasNative
+}
+
+func (s *uiaAnnounceState) handlePrimaryNotImpl(step uiaAnnouncement, gen uint32) {
+	s.forceFallback = true
+	if s.clearGen == gen {
+		s.pushFront(step)
+	}
 }
 
 func (s *uiaAnnounceState) clearQueue() {

@@ -160,6 +160,32 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 		t.Fatalf("pushFront second pop = (%+v, %v), want Second polite", second, ok)
 	}
 
+	// Primary fallback transition respects clearGen and keeps forceFallback sticky.
+	var primary uiaAnnounceState
+	if primary.canUsePrimary(false) || !primary.canUsePrimary(true) {
+		t.Fatalf("initial canUsePrimary unexpected: false=%v true=%v", primary.canUsePrimary(false), primary.canUsePrimary(true))
+	}
+	primary.enqueue("B", false)
+	staleGen := primary.clearGen
+	primary.clearQueue()
+	primary.handlePrimaryNotImpl(uiaAnnouncement{message: "Stale", assertive: true}, staleGen)
+	if primary.canUsePrimary(true) || primary.hasPending() {
+		t.Fatalf("handlePrimaryNotImpl with stale gen unexpected: canUse=%v pending=%v", primary.canUsePrimary(true), primary.hasPending())
+	}
+	primary.enqueue("Later", false)
+	primary.handlePrimaryNotImpl(uiaAnnouncement{message: "Requeue", assertive: true}, primary.clearGen)
+	if primary.canUsePrimary(true) {
+		t.Fatal("forceFallback must stay sticky after handlePrimaryNotImpl")
+	}
+	requeued, ok := primary.pop()
+	if !ok || requeued.message != "Requeue" || !requeued.assertive {
+		t.Fatalf("requeued item = (%+v, %v), want Requeue assertive", requeued, ok)
+	}
+	later, ok := primary.pop()
+	if !ok || later.message != "Later" || later.assertive {
+		t.Fatalf("following item = (%+v, %v), want Later polite", later, ok)
+	}
+
 	// Retired slot is reported inactive.
 	slot.retired = true
 	if st.fallbackSlotActive() {

@@ -4,6 +4,8 @@ package win32
 
 import "math"
 
+const uiaEventIDLiveRegionChanged int32 = 20024
+
 // procUiaRaiseNotificationEvent is intentionally kept outside requiredProcs
 // because it was introduced in Windows 10 1709 (preserving 1703 startup).
 var (
@@ -202,17 +204,14 @@ func (b *uiaBridge) flushNextAnnouncement() {
 		b.announce.clearQueue()
 		return
 	}
-	if !b.announce.forceFallback && uiaHasNotificationEvent() {
+	if b.announce.canUsePrimary(uiaHasNotificationEvent()) {
 		step, ok := b.announce.pop()
 		if !ok {
 			return
 		}
 		gen := b.announce.clearGen
 		if b.raiseRootNotification(step.message, step.assertive) == uiaENotImpl {
-			b.announce.forceFallback = true
-			if b.announce.clearGen == gen {
-				b.announce.pushFront(step)
-			}
+			b.announce.handlePrimaryNotImpl(step, gen)
 		}
 		return
 	}

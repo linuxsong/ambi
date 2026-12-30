@@ -120,7 +120,7 @@ func TestUIADiffABSnapshotsExactAllowlistAndUnused(t *testing.T) {
 	native.Actions.SliderAfterSetValue = 80
 
 	allow := []uiaABAllowlistEntry{
-		{Key: "id:h1", Field: "heading_level", Reason: "AccessKit #840"},
+		{Key: "id:h1", Field: "heading_level", WantNative: "80052", Reason: "AccessKit #840"},
 		{Key: "id:ghost", Field: "name", Reason: "stale entry"},
 		{Key: "id:btn-apply", Field: "name", Reason: ""}, // empty reason must not suppress mismatch
 	}
@@ -244,5 +244,27 @@ func TestUIADiffABSnapshotsExactAllowlistAndUnused(t *testing.T) {
 	}
 	if len(repWant.Allowlisted) != 0 || len(repWant.UnusedAllowlist) != 1 {
 		t.Fatalf("unexpected allowlist stats for WantNative mismatch: allow=%+v unused=%+v", repWant.Allowlisted, repWant.UnusedAllowlist)
+	}
+
+	// Empty WantNative means an exact empty native value, never a wildcard.
+	emptyBase := baseABFixture()
+	emptyBase.Root.Children[0].AriaRole = "button"
+	emptyNativeBad := baseABFixture()
+	emptyNativeBad.Root.Children[0].AriaRole = "bogus"
+	emptyAllow := []uiaABAllowlistEntry{
+		{Key: "id:btn-apply", Field: "aria_role", WantNative: "", Reason: "native omits redundant AriaRole"},
+	}
+	repEmptyBad := uiaDiffABSnapshots(emptyBase, emptyNativeBad, emptyAllow)
+	if repEmptyBad.ok() || !strings.Contains(repEmptyBad.format(), "MISMATCH key=id:btn-apply field=aria_role baseline=button native=bogus") {
+		t.Fatalf("empty WantNative must reject non-empty native value:\n%s", repEmptyBad.format())
+	}
+	if len(repEmptyBad.Allowlisted) != 0 || len(repEmptyBad.UnusedAllowlist) != 1 {
+		t.Fatalf("unexpected allowlist stats for empty WantNative mismatch: allow=%+v unused=%+v", repEmptyBad.Allowlisted, repEmptyBad.UnusedAllowlist)
+	}
+	emptyNativeGood := baseABFixture()
+	emptyNativeGood.Root.Children[0].AriaRole = ""
+	repEmptyGood := uiaDiffABSnapshots(emptyBase, emptyNativeGood, emptyAllow)
+	if !repEmptyGood.ok() || len(repEmptyGood.Allowlisted) != 1 || len(repEmptyGood.UnusedAllowlist) != 0 {
+		t.Fatalf("empty WantNative must accept exact empty native value:\n%s", repEmptyGood.format())
 	}
 }

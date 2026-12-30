@@ -99,7 +99,7 @@ type uiaABActionResult struct {
 
 // uiaABAllowlistEntry documents one exact (Key, Field) difference between the
 // AccessKit baseline and native UIA. Global field-only ignores are forbidden.
-// When WantNative is non-empty, only that exact native value is allowlisted.
+// WantNative must exactly match the expected native value, including "".
 type uiaABAllowlistEntry struct {
 	Key        string
 	Field      string
@@ -176,7 +176,7 @@ func uiaFloatClose(a, b float64) bool {
 
 func (d *uiaABDiffer) record(key, field, baseVal, nativeVal string) {
 	ak := uiaABAllowKey{key: key, field: field}
-	if entry, ok := d.allow[ak]; ok && entry.Reason != "" && (entry.WantNative == "" || entry.WantNative == nativeVal) {
+	if entry, ok := d.allow[ak]; ok && entry.Reason != "" && entry.WantNative == nativeVal {
 		d.used[ak] = true
 		d.rep.Allowlisted = append(d.rep.Allowlisted, uiaABDiff{
 			Key:      key,

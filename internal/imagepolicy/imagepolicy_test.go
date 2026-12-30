@@ -379,6 +379,22 @@ func TestPlanJPEGNeutralizeOrientation(t *testing.T) {
 	if err != nil || len(standalonePlan.Ops) != 1 {
 		t.Fatalf("standalone marker plan = (%+v, %v), want 1 op", standalonePlan, err)
 	}
+
+	// Minimal valid SOS header (Ns=1, Ls=8) and trailing payload after EOI (Motion Photo form)
+	// remain accepted without scanning entropy-coded data to EOF.
+	minimalSOS := []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00}
+	if p, err := PlanNeutralizeOrientation(minimalSOS); err != nil || len(p.Ops) != 0 || p.OutputLen != uint64(len(minimalSOS)) {
+		t.Fatalf("minimal valid SOS plan = (%+v, %v), want empty plan", p, err)
+	}
+	motionPhoto := append(insertAfterSOI(base, exif1), []byte("ftypmp42motion-photo-trailer")...)
+	mpPlan, err := PlanNeutralizeOrientation(motionPhoto)
+	if err != nil || len(mpPlan.Ops) != 1 || mpPlan.OutputLen != uint64(len(motionPhoto)) {
+		t.Fatalf("motion photo JPEG plan = (%+v, %v), want 1 op preserving trailer", mpPlan, err)
+	}
+	mpOut, err := Apply(motionPhoto, mpPlan)
+	if err != nil || !bytes.HasSuffix(mpOut, []byte("ftypmp42motion-photo-trailer")) {
+		t.Fatalf("motion photo trailer altered or Apply failed: %v", err)
+	}
 }
 
 func TestPlanJPEGMalformedFailClosed(t *testing.T) {
@@ -416,7 +432,11 @@ func TestPlanJPEGMalformedFailClosed(t *testing.T) {
 		{"seg_len_oob", []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x00}},
 		{"sos_len_0b", []byte{0xff, 0xd8, 0xff, 0xda}},
 		{"sos_len_1b", []byte{0xff, 0xd8, 0xff, 0xda, 0x00}},
+		{"sos_len_2_empty", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x02}},
 		{"sos_len_oob", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 0x01}},
+		{"sos_ns_0", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3f, 0x00}},
+		{"sos_ns_5", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x10, 0x05, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 0, 0x3f, 0}},
+		{"sos_len_mismatch_ns", []byte{0xff, 0xd8, 0xff, 0xda, 0x00, 0x09, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00}},
 		{"trunc_exif_tiff", insertAfterSOI(base, truncTIFF)},
 		{"bad_tiff_byte_order", insertAfterSOI(base, badOrderExif)},
 		{"ifd0_lt_8", insertAfterSOI(base, badIFDOffExif)},

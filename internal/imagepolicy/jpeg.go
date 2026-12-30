@@ -28,7 +28,11 @@ func planJPEGNeutralizeOrientation(data []byte) (PatchPlan, error) {
 			return PatchPlan{}, err
 		}
 		if marker == jpegMarkerSOS {
-			if _, _, _, err := readJPEGSegment(data, next); err != nil {
+			sosPayload, _, _, err := readJPEGSegment(data, next)
+			if err != nil {
+				return PatchPlan{}, err
+			}
+			if err := validateJPEGSOSHeader(sosPayload); err != nil {
 				return PatchPlan{}, err
 			}
 			return NewPatchPlan(uint64(len(data)), ops)
@@ -83,6 +87,20 @@ func readJPEGSegment(data []byte, pos int) (payload []byte, payloadStart, segEnd
 	payloadStart = pos + 2
 	segEnd = pos + segLen
 	return data[payloadStart:segEnd], payloadStart, segEnd, nil
+}
+
+// validateJPEGSOSHeader checks the ITU-T T.81 Table B.3 SOS header length
+// invariant (Ls == 6 + 2*Ns, i.e., len(payload) == 4 + 2*Ns with 1 <= Ns <= 4)
+// without scanning entropy-coded scan data after the header.
+func validateJPEGSOSHeader(payload []byte) error {
+	if len(payload) < 6 {
+		return fmt.Errorf("%w: truncated jpeg SOS header payload len %d", ErrMalformedContainer, len(payload))
+	}
+	ns := int(payload[0])
+	if ns < 1 || ns > 4 || len(payload) != 4+2*ns {
+		return fmt.Errorf("%w: invalid jpeg SOS header Ns=%d payload len=%d", ErrMalformedContainer, ns, len(payload))
+	}
+	return nil
 }
 
 func appendJPEGExifOps(ops []ByteOp, payload []byte, payloadStart uint64) ([]ByteOp, error) {

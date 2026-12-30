@@ -15,8 +15,10 @@ type ByteOp struct {
 	Replacement []byte
 }
 
-// PatchPlan is an immutable, validated sequence of non-overlapping ByteOps
-// ordered by ascending Start offset.
+// PatchPlan is a validated sequence of non-overlapping ByteOps ordered by
+// ascending Start offset. NewPatchPlan defensively clones ops and replacement
+// slices; callers must not mutate a PatchPlan after construction, and Apply
+// re-validates it before materializing output.
 type PatchPlan struct {
 	InputLen  uint64
 	OutputLen uint64
@@ -110,7 +112,13 @@ func Apply(src []byte, plan PatchPlan) ([]byte, error) {
 
 // PlanNeutralizeOrientation builds a zero-reencode PatchPlan that neutralizes
 // embedded EXIF orientation according to sniffed container bytes (never MIME or
-// filename). Malformed containers fail closed with an error.
+// filename). Fail-closed validation covers the container framing needed to
+// locate patch offsets safely: JPEG markers through the first SOS header
+// (leaving entropy-coded scan data and trailing bytes such as Motion Photo
+// payloads intact), PNG chunk framing with leading IHDR and trailing IEND, and
+// WebP RIFF/chunk bounds with zero odd-size padding. Full pixel-stream decoding
+// and secondary semantic/CRC validation remain the responsibility of downstream
+// decoders.
 //
 // Callers enforce MaxEncodedBytes at read time. GIF and BMP carry no embedded
 // EXIF orientation and return an empty plan. TIFF returns

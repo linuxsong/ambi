@@ -3031,3 +3031,245 @@ func TestObserveNamedActionsImmutableSnapshotNoCrossGenTear(t *testing.T) {
 		t.Fatalf("compareSemNodeFields identical namedActions = %v, want nil", err)
 	}
 }
+
+func TestAgentQuiescenceAndPumpDrainPendingDeferredTimers(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	labelState := NewState("initial")
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:         app,
+		Width:       240,
+		Height:      160,
+		ManualClock: true,
+		Root: Func(func(cx *Cx) Element {
+			return WithSemantics(NewSemantics().Role(RoleButton).Label(labelState.Get(cx)).Build(),
+				Div().ID("timer-target"),
+			)
+		}),
+	})
+	defer hc.Close()
+	w := hc.win
+	aw := w.agentWindow()
+	if !w.isQuiescentForAgent() || !aw.WaitState().Stable {
+		t.Fatalf("expected quiescent initial window, WaitState=%+v", aw.WaitState())
+	}
+
+	// 1. Overflow >512 internalTimerAnimSettle callbacks so 12 spill into off-heap pendingAnimSettles
+	//    while the min-heap itself has no due timers left.
+	t0 := w.currentNow()
+	const extra = 12
+	const total = maxInternalTimersPerTurn + extra
+	var settleRan int
+	for i := range total {
+		idx := i
+		w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, uint64(idx+1), t0, 0, 0, func(win *Window) {
+			if win == nil {
+				return
+			}
+			settleRan++
+			if settleRan == total {
+				labelState.Set("settled-all")
+			}
+		})
+	}
+	budgets := defaultTurnTimerBudgets()
+	hitMask, _ := hc.win.pipeline.runFrameWithTimerBudget(&budgets, false)
+	if hitMask&timerLimitInternal == 0 {
+		t.Fatalf("Turn 1 hitMask = %#x, want timerLimitInternal", hitMask)
+	}
+	if settleRan != maxInternalTimersPerTurn {
+		t.Fatalf("Turn 1 settleRan = %d, want %d", settleRan, maxInternalTimersPerTurn)
+	}
+	if w.hasDueTimersNow() {
+		t.Fatal("expected min-heap hasDueTimersNow() == false after Turn 1 overflow")
+	}
+	if !w.hasPendingDeferredTimerWork() || !w.hasDueOrPendingTimerWork() {
+		t.Fatal("expected off-heap pendingAnimSettles to report pending deferred timer work")
+	}
+	if w.isQuiescentForAgent() || aw.WaitState().Stable {
+		t.Fatalf("off-heap pendingAnimSettles must keep window non-quiescent: WaitState=%+v", aw.WaitState())
+	}
+	if !w.hasWindowFramePendingForAgent(app.extPostQueueLen()) {
+		t.Fatal("hasWindowFramePendingForAgent must return true while off-heap pendingAnimSettles is non-empty")
+	}
+
+	// Cooperative Agent pump drains all off-heap settles + flushes state update frame until Stable.
+	pumped := 0
+	for !aw.WaitState().Stable && pumped < 16 {
+		if !hc.PumpAppOnce() {
+			t.Fatalf("PumpAppOnce returned false before convergence (pumped=%d, settleRan=%d/%d, WaitState=%+v)",
+				pumped, settleRan, total, aw.WaitState())
+		}
+		pumped++
+	}
+	if settleRan != total {
+		t.Fatalf("post-pump settleRan = %d, want %d", settleRan, total)
+	}
+	if w.hasPendingDeferredTimerWork() || !w.isQuiescentForAgent() || !aw.WaitState().Stable {
+		t.Fatalf("expected quiescent stable state after pump: pending=%v WaitState=%+v",
+			w.hasPendingDeferredTimerWork(), aw.WaitState())
+	}
+	obs, obsErr := aw.Observe(true, corebridge.AgentCapRead)
+	if obsErr != nil || findAgentSnap(obs.Tree, "timer-target").Label != "settled-all" {
+		t.Fatalf("post-pump Observe = (%+v, %+v), want label=settled-all", obs, obsErr)
+	}
+
+	// 2. pendingMotionWake alone marks window non-quiescent & pending; with a due heap timer,
+	//    pump drains pendingMotionWake first (hitMask==0) and then drains due heap timer in same turn.
+	motionRan := 0
+	heapRan := 0
+	w.timers.pendingMotionWake = func(*Window) { motionRan++ }
+	if w.hasDueTimersNow() || !w.hasPendingDeferredTimerWork() {
+		t.Fatal("expected pendingMotionWake with empty heap")
+	}
+	if w.isQuiescentForAgent() || !w.hasWindowFramePendingForAgent(app.extPostQueueLen()) {
+		t.Fatal("pendingMotionWake must report non-quiescent and frame-pending for Agent")
+	}
+	w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, 77777, t0, 0, 0, func(win *Window) {
+		if win != nil {
+			heapRan++
+		}
+	})
+	if !hc.PumpAppOnce() {
+		t.Fatal("PumpAppOnce must report progress for pendingMotionWake + due heap timer")
+	}
+	if motionRan != 1 || heapRan != 1 {
+		t.Fatalf("after motion+heap pump: motionRan=%d heapRan=%d, want 1/1", motionRan, heapRan)
+	}
+	if !w.isQuiescentForAgent() || !aw.WaitState().Stable {
+		t.Fatalf("expected quiescent state after motion+heap pump, WaitState=%+v", aw.WaitState())
+	}
+
+	// 3. When pendingAnimSettles exhausts internal budget (hitMask!=0), pump skips drainDueTimers in Turn 1
+	//    and finishes remaining deferred + heap timer in Turn 2.
+	const overflowTotal = maxInternalTimersPerTurn + 4
+	overflowRan := 0
+	for i := range overflowTotal {
+		w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles, internalTimerEntry{
+			kind: internalTimerAnimSettle,
+			key:  uint64(90000 + i),
+			fn:   func(win *Window) { overflowRan++ },
+		})
+	}
+	deferredHeapRan := 0
+	w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, 88888, t0, 0, 0, func(win *Window) {
+		if win != nil {
+			deferredHeapRan++
+		}
+	})
+	if !hc.PumpAppOnce() {
+		t.Fatal("Turn 1 overflow PumpAppOnce must report progress")
+	}
+	if overflowRan != maxInternalTimersPerTurn || deferredHeapRan != 0 {
+		t.Fatalf("Turn 1 overflow must stop before drainDueTimers: overflowRan=%d deferredHeapRan=%d", overflowRan, deferredHeapRan)
+	}
+	if w.isQuiescentForAgent() {
+		t.Fatal("window must remain non-quiescent after Turn 1 budget limit")
+	}
+	if !hc.PumpAppOnce() {
+		t.Fatal("Turn 2 overflow PumpAppOnce must report progress")
+	}
+	if overflowRan != overflowTotal || deferredHeapRan != 1 {
+		t.Fatalf("Turn 2 overflow must drain rest + due heap timer: overflowRan=%d/%d deferredHeapRan=%d",
+			overflowRan, overflowTotal, deferredHeapRan)
+	}
+	if !w.isQuiescentForAgent() || !aw.WaitState().Stable {
+		t.Fatalf("expected quiescent state after Turn 2 overflow pump, WaitState=%+v", aw.WaitState())
+	}
+}
+
+func TestPrePONRStepPanicPreservesSemDirtyAfterRestore(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Mutate)
+
+	labelState := NewState("v0")
+	rootEl := Func(func(cx *Cx) Element {
+		return WithSemantics(NewSemantics().Role(RoleButton).Label(labelState.Get(cx)).Build(),
+			Div().ID("ponr-target"),
+		)
+	})
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  200,
+		Height: 120,
+		Root:   rootEl,
+	})
+	defer hc.Close()
+	pipe := hc.win.pipeline
+	aw := hc.win.agentWindow()
+
+	if pipe.tree.sem.dirty {
+		t.Fatal("expected initial committed frame to clear sem.dirty")
+	}
+
+	runCase := func(name string, targetStep int, nextLabel string, runFrame func()) {
+		t.Helper()
+		prevSt := aw.WaitState()
+		if pipe.tree.sem.dirty {
+			t.Fatalf("%s expected clean sem.dirty before panic injection", name)
+		}
+		labelState.Set(nextLabel)
+		injected := false
+		pipe.beforePublishStepHook = func(step int) {
+			if step == targetStep {
+				injected = true
+				panic("pre-PONR injected panic")
+			}
+		}
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			runFrame()
+		}()
+		pipe.beforePublishStepHook = nil
+
+		if !injected || !panicked {
+			t.Fatalf("%s expected step %d panic: injected=%v panicked=%v", name, targetStep, injected, panicked)
+		}
+		if !pipe.tree.sem.dirty {
+			t.Fatalf("%s pre-PONR step %d panic must preserve tree.sem.dirty == true after unwind", name, targetStep)
+		}
+		if pipe.tree.sem.preCommitTree != nil {
+			t.Fatalf("%s expected preCommitTree == nil after pre-PONR unwind", name)
+		}
+		stAfter := aw.WaitState()
+		if stAfter.PresentedGen != prevSt.PresentedGen || stAfter.SemRev != prevSt.SemRev {
+			t.Fatalf("%s WaitState mutated across pre-PONR unwind: got %+v, want PresentedGen=%d SemRev=%d",
+				name, stAfter, prevSt.PresentedGen, prevSt.SemRev)
+		}
+		// Recovery frame through the same pipeline path re-exports and commits cleanly.
+		runFrame()
+		obs, err := aw.Observe(true, corebridge.AgentCapRead)
+		if err != nil || pipe.tree.sem.dirty || findAgentSnap(obs.Tree, "ponr-target").Label != nextLabel {
+			t.Fatalf("%s recovery frame failed: dirty=%v obs=%+v err=%+v wantLabel=%q",
+				name, pipe.tree.sem.dirty, obs, err, nextLabel)
+		}
+	}
+
+	runCase("executeFramePipeline_step3", 3, "exec-step3", func() { hc.Frame() })
+	runCase("executeFramePipeline_step4", 4, "exec-step4", func() { hc.Frame() })
+	runCase("runSyncFrameBody_step3", 3, "sync-step3", func() { pipe.runSyncFrame(rootEl, 200, 120, 1) })
+	runCase("runSyncFrameBody_step4", 4, "sync-step4", func() { pipe.runSyncFrame(rootEl, 200, 120, 1) })
+
+	// Direct invariant check on restorePublishSnapshot: preserves s.dirty == true set by unwindPresentFailure
+	// even when snap.dirty == false and exported == false.
+	var sem semExportState
+	snapClean := sem.capturePublishSnapshot()
+	sem.dirty = true
+	sem.restorePublishSnapshot(snapClean)
+	if !sem.dirty {
+		t.Fatal("restorePublishSnapshot must OR-preserve s.dirty == true when snap.dirty and exported are false")
+	}
+	sem.dirty = false
+	sem.restorePublishSnapshot(snapClean)
+	if sem.dirty {
+		t.Fatal("restorePublishSnapshot must keep s.dirty == false when s.dirty, snap.dirty, and exported are all false")
+	}
+}

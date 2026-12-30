@@ -754,10 +754,13 @@ func (w *Window) pumpWindowOnceForAgent(app *App) (progressed bool) {
 			return progressed
 		}
 	}
-	if !w.timers.draining && w.hasDueTimersNow() {
+	if !w.timers.draining && w.hasDueOrPendingTimerWork() {
 		budgets := defaultTurnTimerBudgets()
 		now := w.currentNow()
-		_ = w.drainDueTimers(now, &budgets)
+		hitMask := w.drainPendingDeferredTimerWork(now, &budgets)
+		if hitMask == 0 && !w.closed && app.isAlive() && w.hasDueTimersNow() {
+			_ = w.drainDueTimers(now, &budgets)
+		}
 		_ = w.drainAppWork()
 		app.flushOverflowStateWakes()
 		progressed = true

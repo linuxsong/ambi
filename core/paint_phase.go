@@ -361,10 +361,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if p.publishScratch.refsReady {
 		activeRefs = p.publishScratch.stagedRefs
 	}
-	prevSem, semSaved = p.beginFrameSemantics(gen)
 	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	prevSem, semSaved = p.beginFrameSemantics(gen)
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true

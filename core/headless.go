@@ -109,7 +109,7 @@ func (w *Window) isQuiescentForAgent() bool {
 		p.hasUnsettledFrameWork() ||
 		(p.manualClock && p.needsAnimationFrame()) ||
 		w.input.canDrainPendingInputs() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pendingInsets != nil ||
 		w.cursor.phase == cursorFlushDeferred {
 		return false

@@ -718,11 +718,13 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		activeRefs = p.publishScratch.stagedRefs
 	}
 	if !skipPaint {
-		prevSem, semSaved = p.beginFrameSemantics(gen)
 		p.stageSemanticsExportPhaseWithSelection(root, p.viewWidth, p.viewHeight, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
 	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	if !skipPaint {
+		prevSem, semSaved = p.beginFrameSemantics(gen)
+	}
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true

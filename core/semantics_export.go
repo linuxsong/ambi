@@ -1508,7 +1508,7 @@ func (s *semExportState) restorePublishSnapshot(snap semPublishSnapshot) {
 	s.treeNeedsRed = snap.treeNeedsRed
 	s.anonAXIDByNode = snap.anonAXIDByNode
 	s.publishSeq = snap.publishSeq
-	s.dirty = snap.dirty || exported
+	s.dirty = s.dirty || snap.dirty || exported
 	s.pinnedScrollPending = snap.pinnedScrollPending
 }
 

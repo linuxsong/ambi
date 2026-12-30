@@ -422,7 +422,7 @@ func (w *Window) hasWindowFramePendingForAgent(prevExtQueueLen int) bool {
 	pipe := w.pipeline
 	if pipe.hasUnsettledFrameWork() ||
 		pipe.hasPendingLifecycleWork() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pendingInsets != nil ||
 		w.input.canDrainPendingInputs() {
 		return true

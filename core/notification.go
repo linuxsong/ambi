@@ -559,10 +559,7 @@ func (a *App) DismissAllNotifications() error {
 
 // NotificationCapabilities reports notification capabilities from a live Cx.
 func (cx *Cx) NotificationCapabilities() NotificationCapabilities {
-	app, _, expired := resolveClipboardOrSysCx(cx, "Cx.NotificationCapabilities")
-	if expired {
-		return NotificationCapabilities{}
-	}
+	app, _ := resolveCxClipboardAppAndPipe(cx)
 	checkPeekAllowed(app, "Cx.NotificationCapabilities")
 	if !canPeekClipboardCx(cx, app) {
 		return NotificationCapabilities{}
@@ -572,10 +569,7 @@ func (cx *Cx) NotificationCapabilities() NotificationCapabilities {
 
 // DismissNotification removes a notification by ID from a live Cx.
 func (cx *Cx) DismissNotification(id string) error {
-	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.DismissNotification")
-	if expired {
-		return ErrUnavailable
-	}
+	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, "Cx.DismissNotification")
 	if !isLiveClipboardCx(cx, app) {
 		return ErrUnavailable
@@ -585,10 +579,7 @@ func (cx *Cx) DismissNotification(id string) error {
 
 // DismissAllNotifications removes all notifications from a live Cx.
 func (cx *Cx) DismissAllNotifications() error {
-	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.DismissAllNotifications")
-	if expired {
-		return ErrUnavailable
-	}
+	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, "Cx.DismissAllNotifications")
 	if !isLiveClipboardCx(cx, app) {
 		return ErrUnavailable

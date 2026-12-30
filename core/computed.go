@@ -429,7 +429,6 @@ func evalReadOnlyWithCache[T any](
 ) T {
 	vrcApp := requireVerifyReadApp(vrc)
 	resolved := checkGraphOwner(c.ownerApp, c.deps, vrcApp, "Computed")
-	vrc.observeUnboundApp(resolved, "Computed")
 	if c.evaluating {
 		panic(cycleMsg)
 	}
@@ -577,17 +576,13 @@ func (c *Computed[T]) Get(rc ReadContext) T {
 	}
 	checkNotDisposing(c.core.ownerApp, "Computed.Get")
 	if expired && vrc == nil {
-		if reused := resolveExpiredReadOnlyVRC(app, c.core.ownerApp, c.core.deps, "Computed.Get"); reused != nil {
-			vrc = reused
-		} else {
-			vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
-			defer vrc.releaseUnboundGuard()
-		}
+		nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
+		checkNotDisposing(nodeApp, "Computed.Get")
+		vrc = resolveExpiredAppVRC(nodeApp)
 	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(c.core.ownerApp, c.core.deps, app, "Computed.Get")
 		checkNotDisposing(nodeApp, "Computed.Get")
-		vrc.observeUnboundApp(nodeApp, "Computed.Get")
 		val := c.getReadOnly(vrc)
 		if rec := verifyShadowRecorder(rc); rec != nil {
 			rec.recordWithVersion(&c.core, c.core.depPeekVersionReadOnly(vrc))

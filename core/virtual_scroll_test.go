@@ -968,7 +968,10 @@ func TestVirtualScrollRowSubCtxLiveness7GatesAndUnbound(t *testing.T) {
 		t.Fatalf("expected anim.virtualRowSubs cleared once row stopped moving, got %d", len(hc.liveTree().anim.virtualRowSubs))
 	}
 
-	// Expired vc & rowCx gates on owning App UI thread -> zero-value no-ops (no panic).
+	// Expired vc & rowCx gates under D4720 (4 centralized entries):
+	// (1) Handle() returns inert handle; (2) expired Task/After are no-ops never falling back to window owner 0;
+	// (3) read entries keep original app cross-app/UI-thread checks without subscribing;
+	// (4) BuildItem defer marks expired before clearing readTarget=nil.
 	hc.Run(func(any) {
 		if capturedVC.Cx() != nil || capturedVC.Viewport() != (Size{}) || capturedVC.Scale() != 0 || capturedVC.ScrollOffset() != (Point{}) {
 			t.Fatal("expired VirtualScrollContext returned non-zero values")
@@ -979,16 +982,17 @@ func TestVirtualScrollRowSubCtxLiveness7GatesAndUnbound(t *testing.T) {
 		if h := capturedCx.Handle(); h == nil || h.win != nil {
 			t.Fatalf("expired rowCx.Handle() = %+v, want inert zero Handle", h)
 		}
-		if capturedCx.App() != nil {
-			t.Fatal("expired rowCx.App() must return nil")
+		if !capturedCx.isExpired() || capturedCx.readTarget != nil {
+			t.Fatalf("expired rowCx must have isExpired==true and readTarget==nil, got expired=%v readTarget=%v",
+				capturedCx.isExpired(), capturedCx.readTarget != nil)
 		}
-		// Expired registerScopeResource should cleanly dispose resource immediately without panicking.
-		disposed := false
-		capturedCx.registerScopeResource(&testDisposable{onDispose: func() { disposed = true }})
-		if !disposed {
-			t.Fatal("expired rowCx.registerScopeResource did not dispose resource")
+		capturedCx.Task("expired-task", func(TaskContext) func(*Cx) { return nil })
+		th := capturedCx.After(time.Millisecond, func(*Cx) {})
+		if th.win != nil || len(hc.win.async.tasks) != 0 {
+			t.Fatalf("expired rowCx Task/After must be inert no-ops without falling back to window owner 0: th=%+v tasks=%d",
+				th, len(hc.win.async.tasks))
 		}
-		// Expired VirtualScrollContext passed to Track/Replace should not panic.
+		// Expired VirtualScrollContext passed to Track/Replace should not panic or subscribe.
 		tr := NewReadTracker()
 		tr.Track(capturedVC, func(rc ReadContext) { _ = trackState.Get(rc) })
 		tr.Replace(capturedVC, func(rc ReadContext) { _ = trackState.Get(rc) })

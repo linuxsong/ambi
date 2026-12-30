@@ -769,9 +769,6 @@ func (cx *Cx) Dispatch(call ActionCall) error {
 	if cx == nil {
 		return errInvalidActionCall
 	}
-	if cx.guardExpired("Cx.Dispatch") {
-		return context.Canceled
-	}
 	app := cx.app
 	var pipe *framePipeline
 	if cx.win != nil {
@@ -803,9 +800,6 @@ func (cx *Cx) Dispatch(call ActionCall) error {
 // focus-excluded, or activation-blocked.
 func (r *Ref) Activate(cx *Cx) {
 	if r == nil || cx == nil {
-		return
-	}
-	if cx.guardExpired("Ref.Activate") {
 		return
 	}
 	w := cx.win

@@ -263,7 +263,6 @@ func (d *overflowDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 
 	if vrc != nil {
 		owner := d.depOwner()
 		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "OverflowState")
-		vrc.observeUnboundApp(owner, "OverflowState")
 	}
 	return d.src.version
 }

@@ -258,10 +258,7 @@ func checkPeekAllowed(app *App, op string) {
 }
 
 func requireVerifyReadApp(vrc *verifyReadContext) *App {
-	if vrc == nil {
-		panic("core: verifyReadContext requires a non-nil App")
-	}
-	if vrc.app == nil && !vrc.allowUnbound {
+	if vrc == nil || vrc.app == nil {
 		panic("core: verifyReadContext requires a non-nil App")
 	}
 	return vrc.app
@@ -1231,20 +1228,9 @@ func (cx *Cx) isExpired() bool {
 	return cx != nil && cx.liveness != nil && !cx.liveness.live.Load()
 }
 
-func (cx *Cx) guardExpired(op string) bool {
-	if cx == nil || cx.liveness == nil {
-		return false
-	}
-	checkTransientCtxAppSafe(cx.effectiveApp(), op)
-	return !cx.liveness.live.Load()
-}
-
 // Theme returns the active Theme for cx, subscribing to its scope theme dependency when tracked.
 func (cx *Cx) Theme() *Theme {
 	if cx == nil {
-		return LightTheme()
-	}
-	if cx.guardExpired("Cx.Theme") {
 		return LightTheme()
 	}
 	checkReadAllowed(cx, "Cx.Theme")
@@ -1266,9 +1252,6 @@ func (cx *Cx) Theme() *Theme {
 // LayoutDirection returns the active layout direction for cx, subscribing when tracked.
 func (cx *Cx) LayoutDirection() LayoutDirection {
 	if cx == nil {
-		return LayoutDirectionLeftToRight
-	}
-	if cx.guardExpired("Cx.LayoutDirection") {
 		return LayoutDirectionLeftToRight
 	}
 	checkReadAllowed(cx, "Cx.LayoutDirection")
@@ -1346,9 +1329,6 @@ func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
 	if cx == nil {
 		return nil, false
 	}
-	if cx.guardExpired(op) {
-		return nil, false
-	}
 	checkReadAllowed(cx, op)
 	if cx.readTarget != nil && !cx.app.isVerifyReadOnly() {
 		cx.readTarget.readScope = true
@@ -1370,9 +1350,6 @@ func (cx *Cx) ControlSize() ControlSize {
 	if cx == nil {
 		return ControlSizeRegular
 	}
-	if cx.guardExpired("Cx.ControlSize") {
-		return ControlSizeRegular
-	}
 	if val, ok := cx.lookupEnvScope(controlSizeEnvKey.id, "Cx.ControlSize"); ok {
 		if cs, ok := val.(ControlSize); ok && cs >= ControlSizeCompact && cs <= ControlSizeLarge {
 			return cs
@@ -1390,9 +1367,6 @@ func (cx *Cx) ControlSize() ControlSize {
 // over App.ComponentStyles. Returns nil when no non-zero overrides are active.
 func (cx *Cx) ComponentStyles() *ComponentStyles {
 	if cx == nil {
-		return nil
-	}
-	if cx.guardExpired("Cx.ComponentStyles") {
 		return nil
 	}
 	checkReadAllowed(cx, "Cx.ComponentStyles")
@@ -1439,9 +1413,6 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	if cx == nil {
 		return nil, false
 	}
-	if cx.guardExpired("ReadEnvironment") {
-		return nil, false
-	}
 	if val, ok := cx.lookupEnvScope(keyID, "ReadEnvironment"); ok {
 		return val, true
 	}
@@ -1461,9 +1432,6 @@ func (cx *Cx) hasAnimationClock() bool {
 
 func (cx *Cx) frameTime() time.Time {
 	if cx == nil {
-		return time.Time{}
-	}
-	if cx.guardExpired("Cx.frameTime") {
 		return time.Time{}
 	}
 	return cx.now
@@ -1516,28 +1484,9 @@ func (cx *Cx) motionEpoch() motionEpochState {
 	return effectiveMotionEpoch(cx.app)
 }
 
-func disposeExpiredScopeResource(r scopedLifecycle) {
-	if r == nil {
-		return
-	}
-	if eff, ok := r.(*effectNode); ok {
-		eff.disposed = true
-		return
-	}
-	if d, ok := r.(discardableLifecycle); ok {
-		d.discard()
-		return
-	}
-	r.dispose()
-}
-
 func (cx *Cx) registerScopeResource(r scopedLifecycle) {
 	if cx == nil {
 		panic("core: nil Cx cannot register scoped resource")
-	}
-	if cx.guardExpired("registerScopeResource") {
-		disposeExpiredScopeResource(r)
-		return
 	}
 	if cx.scope == nil {
 		panic("core: Cx has no active component scope")
@@ -1548,9 +1497,6 @@ func (cx *Cx) registerScopeResource(r scopedLifecycle) {
 // Batch defers reactive selector reconciliations and Effect microtask scheduling
 // until the outermost Batch on cx's owning App returns.
 func (cx *Cx) Batch(fn func()) {
-	if cx.guardExpired("Cx.Batch") {
-		return
-	}
 	if cx != nil && cx.app != nil {
 		checkNotDisposing(cx.app, "Cx.Batch")
 	}
@@ -1570,9 +1516,6 @@ func (cx *Cx) Batch(fn func()) {
 // post-drain phases (or during VerifyReadOnly) panics with lifecyclePhaseError.
 func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 	if cx == nil {
-		return Rect{}, false
-	}
-	if cx.guardExpired("Cx.NodeBounds") {
 		return Rect{}, false
 	}
 	if cx.app != nil {
@@ -1619,9 +1562,6 @@ func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx
 	if cx == nil {
 		return CaptureHandle{}
 	}
-	if cx.guardExpired("Cx.CapturePointer") {
-		return CaptureHandle{}
-	}
 	if cx.app == nil {
 		return CaptureHandle{}
 	}
@@ -1642,9 +1582,6 @@ func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx
 // panics with lifecyclePhaseError.
 func (cx *Cx) ReleasePointer(h CaptureHandle) {
 	if cx == nil {
-		return
-	}
-	if cx.guardExpired("Cx.ReleasePointer") {
 		return
 	}
 	if !h.Valid() {
@@ -1760,7 +1697,6 @@ type verifyReadContext struct {
 	noAnimClock       bool
 	checks            map[depNode]any
 	propsOverrides    map[any]any
-	allowUnbound      bool
 	guardApp          *App
 	activeAppTok      activeUIAppToken
 	prevVRC           *verifyReadContext
@@ -1804,50 +1740,6 @@ func (v *verifyReadContext) releaseUnboundGuard() {
 		target.computedDepth--
 	}
 	target.flushPendingImageUpdatesIfWritable()
-}
-
-func (v *verifyReadContext) observeUnboundApp(target *App, op string) {
-	if v == nil || target == nil || !v.allowUnbound {
-		return
-	}
-	target.checkUIThread(op)
-	checkNotDisposing(target, op)
-	if v.app == nil {
-		v.app = target
-		if active := target.verifyCtx; active != nil && active != v {
-			v.adoptActiveVerifyCtx(active)
-		}
-		v.attachUnboundGuard(target)
-		return
-	}
-	checkOwnerMatch(target, v.app, op)
-}
-
-func (v *verifyReadContext) adoptActiveVerifyCtx(active *verifyReadContext) {
-	if v.env == nil {
-		v.env = active.env
-	}
-	if v.now.IsZero() {
-		v.now = active.now
-	}
-	if v.propsOverrides == nil {
-		v.propsOverrides = active.propsOverrides
-	}
-	if len(active.checks) == 0 {
-		return
-	}
-	if v.checks == nil {
-		v.checks = make(map[depNode]any, len(active.checks))
-	}
-	for dep, cached := range active.checks {
-		if cur, exists := v.checks[dep]; exists {
-			if cur == verifyInProgressSentinel && cached == verifyInProgressSentinel {
-				panic("core: cycle detected in Computed evaluation")
-			}
-			continue
-		}
-		v.checks[dep] = cached
-	}
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}
@@ -1971,13 +1863,6 @@ func verifyShadowRecorder(rc ReadContext) *readRecorder {
 		return nil
 	}
 	return cx.readTarget
-}
-
-func resolveExpiredReadOnlyVRC(app, ownerApp *App, deps []depRecord, op string) *verifyReadContext {
-	if nodeApp := checkGraphOwner(ownerApp, deps, app, op); nodeApp != nil && nodeApp.isVerifyReadOnly() {
-		return nodeApp.verifyCtxForReadOnly()
-	}
-	return nil
 }
 
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
@@ -2176,8 +2061,7 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 		return
 	}
 	if vrc != nil {
-		resolved := checkGraphOwner(owner, nil, app, op)
-		vrc.observeUnboundApp(resolved, op)
+		_ = checkGraphOwner(owner, nil, app, op)
 		if rec := verifyShadowRecorder(rc); rec != nil {
 			rec.recordWithVersion(dep, dep.depPeekVersionReadOnly(vrc))
 		}
@@ -2236,6 +2120,29 @@ func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool,
 	return app, nil, true, false, false
 }
 
+func inspectExpiredAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
+	if app == nil {
+		if act := activeUIAppIfVerifyReadOnly(); act != nil {
+			return act, act.verifyCtxForReadOnly(), false, false, true
+		}
+		return nil, nil, false, false, true
+	}
+	if app.isVerifyReadOnly() {
+		return app, app.verifyCtxForReadOnly(), false, false, true
+	}
+	return app, nil, false, false, true
+}
+
+func resolveExpiredAppVRC(nodeApp *App) *verifyReadContext {
+	if nodeApp == nil {
+		return nil
+	}
+	if nodeApp.isVerifyReadOnly() {
+		return nodeApp.verifyCtxForReadOnly()
+	}
+	return &verifyReadContext{app: nodeApp}
+}
+
 func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil, expired bool) {
 	switch ctx := rc.(type) {
 	case nil:
@@ -2259,12 +2166,7 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return nil, nil, false, true, false
 		}
 		if ctx.isExpired() {
-			effApp := ctx.effectiveApp()
-			if effApp != nil && effApp.isVerifyReadOnly() {
-				vrc := effApp.verifyCtxForReadOnly()
-				return effApp, vrc, false, false, true
-			}
-			return effApp, nil, false, false, true
+			return inspectExpiredAppReadContext(ctx.effectiveApp())
 		}
 		return inspectBoundAppReadContext(ctx.app)
 	case *VirtualScrollContext:
@@ -2272,11 +2174,7 @@ func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track
 			return nil, nil, false, true, false
 		}
 		if !ctx.live() {
-			if ctx.app != nil && ctx.app.isVerifyReadOnly() {
-				vrc := ctx.app.verifyCtxForReadOnly()
-				return ctx.app, vrc, false, false, true
-			}
-			return ctx.app, nil, false, false, true
+			return inspectExpiredAppReadContext(ctx.app)
 		}
 		return inspectBoundAppReadContext(ctx.app)
 	case *paintReadCtx:

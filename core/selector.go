@@ -540,17 +540,13 @@ func (s *Selector[K]) Is(rc ReadContext, key K) bool {
 	}
 	checkNotDisposing(s.sel.core.ownerApp, "Selector.Is")
 	if expired && vrc == nil {
-		if reused := resolveExpiredReadOnlyVRC(app, s.sel.core.ownerApp, s.sel.core.deps, "Selector.Is"); reused != nil {
-			vrc = reused
-		} else {
-			vrc = &verifyReadContext{app: app, allowUnbound: app == nil}
-			defer vrc.releaseUnboundGuard()
-		}
+		nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
+		checkNotDisposing(nodeApp, "Selector.Is")
+		vrc = resolveExpiredAppVRC(nodeApp)
 	}
 	if vrc != nil {
 		nodeApp := checkGraphOwner(s.sel.core.ownerApp, s.sel.core.deps, app, "Selector.Is")
 		checkNotDisposing(nodeApp, "Selector.Is")
-		vrc.observeUnboundApp(nodeApp, "Selector.Is")
 		match := s.isReadOnlyKey(vrc, key)
 		s.recordVerifyShadowBucket(rc, vrc, key)
 		return match

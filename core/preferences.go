@@ -734,9 +734,6 @@ func (cx *Cx) envApp() *App {
 }
 
 func (cx *Cx) prepareEnvRead(op string) (app *App, offline bool) {
-	if cx.guardExpired(op) {
-		return nil, false
-	}
 	app = cx.envApp()
 	if app == nil {
 		return nil, false

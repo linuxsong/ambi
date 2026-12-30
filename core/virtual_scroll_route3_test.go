@@ -1,12 +1,12 @@
 package core
 
 import (
-	"context"
 	"errors"
 	"math"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
@@ -2124,36 +2124,20 @@ func TestVirtualScrollRoute3CompareTreeDFSOrderAndSlowPath33(t *testing.T) {
 }
 
 func TestVirtualScrollPrepB38aSeams(t *testing.T) {
-	t.Run("expired_virtual_scroll_cx_guards_dispatch_and_ref_activate", func(t *testing.T) {
-		act := NewAction("vs.seam.ping", Mutate)
-		btnRef := NewRef()
+	t.Run("builditem_captured_cx_expires_and_clears_readtarget_and_blocks_expired_task_after", func(t *testing.T) {
 		var staleCx *Cx
-		dispatched := 0
-		clicked := 0
-
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Root: OnAction(
-				act.Handle(func(*Cx) error {
-					dispatched++
-					return nil
-				}),
-				VirtualScroll(VirtualScrollSpec{
-					Axis:       ScrollAxisVertical,
-					ItemCount:  1,
-					ItemExtent: 30,
-					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
-						if staleCx == nil {
-							staleCx = vc.Cx()
-						}
-						return Div().
-							ID("vs-btn").
-							Ref(btnRef).
-							Focusable(true).
-							OnClick(func(*Cx) { clicked++ }).
-							Style(vsBoxStyle(80, 30))
-					},
-				}).Style(vsBoxStyle(100, 40)),
-			),
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 30,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					if staleCx == nil {
+						staleCx = vc.Cx()
+					}
+					return Div().ID("vs-btn").Style(vsBoxStyle(80, 30))
+				},
+			}).Style(vsBoxStyle(100, 40)),
 			Width:                120,
 			Height:               60,
 			VerifyIncremental:    true,
@@ -2161,34 +2145,20 @@ func TestVirtualScrollPrepB38aSeams(t *testing.T) {
 		})
 		defer hc.Close()
 
-		if staleCx == nil || !staleCx.isExpired() {
-			t.Fatal("expected captured BuildItem Cx to be non-nil and expired after frame")
+		if staleCx == nil || !staleCx.isExpired() || staleCx.readTarget != nil {
+			t.Fatalf("expected captured BuildItem Cx expired with readTarget==nil, got cx=%v expired=%v readTarget=%v",
+				staleCx != nil, staleCx != nil && staleCx.isExpired(), staleCx != nil && staleCx.readTarget != nil)
 		}
-		var staleErr error
 		hc.Run(func(any) {
-			staleErr = staleCx.Dispatch(act)
-			btnRef.Activate(staleCx)
+			staleCx.Task("stale", func(TaskContext) func(*Cx) { return nil })
+			th := staleCx.After(time.Millisecond, func(*Cx) {})
+			if th.win != nil || len(hc.win.async.tasks) != 0 {
+				t.Fatalf("expired Cx Task/After must be no-op: th=%+v tasks=%d", th, len(hc.win.async.tasks))
+			}
+			if h := staleCx.Handle(); h == nil || h.win != nil {
+				t.Fatalf("expired Cx Handle() must be inert, got %+v", h)
+			}
 		})
-		if !errors.Is(staleErr, context.Canceled) {
-			t.Fatalf("expired Cx.Dispatch err = %v, want context.Canceled", staleErr)
-		}
-		if dispatched != 0 || clicked != 0 {
-			t.Fatalf("expired Cx must not dispatch or activate: dispatched=%d clicked=%d", dispatched, clicked)
-		}
-
-		// Contrast: live Cx dispatches and activates cleanly.
-		var liveErr error
-		hc.Run(func(any) {
-			liveCx := hc.liveTree().baseCx()
-			liveErr = liveCx.Dispatch(act)
-			btnRef.Activate(liveCx)
-		})
-		if liveErr != nil {
-			t.Fatalf("live Cx.Dispatch err = %v, want nil", liveErr)
-		}
-		if dispatched != 1 || clicked != 1 {
-			t.Fatalf("live Cx expected dispatched=1 clicked=1, got dispatched=%d clicked=%d", dispatched, clicked)
-		}
 	})
 
 	t.Run("exclude_focus_and_interaction_scope_propagate_through_virtual_scroll_rows", func(t *testing.T) {

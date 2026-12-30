@@ -1,9 +1,6 @@
 package core
 
 import (
-	"context"
-	"errors"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -40,6 +37,20 @@ func assertCrossAppPanic(t *testing.T, label string, fn func()) {
 	}
 }
 
+func assertPhasePanic(t *testing.T, label string, fn func()) {
+	t.Helper()
+	var caught any
+	func() {
+		defer func() {
+			caught = recover()
+		}()
+		fn()
+	}()
+	if _, ok := caught.(lifecyclePhaseError); !ok {
+		t.Fatalf("%s: panic = %T(%v), want lifecyclePhaseError", label, caught, caught)
+	}
+}
+
 func assertNoPanic(t *testing.T, label string, fn func()) {
 	t.Helper()
 	var caught any
@@ -54,419 +65,15 @@ func assertNoPanic(t *testing.T, label string, fn func()) {
 	}
 }
 
-type cxMethodTestCase struct {
-	invoke func(cx *Cx)
-	verify func(cx *Cx)
-}
-
-func buildAll56CxMethodCases(t *testing.T, win *Window) map[string]cxMethodTestCase {
-	t.Helper()
-	rootID := win.pipeline.tree.rootNode().id
-	noopDoneErr := func(*Cx, error) {}
-	noopDoneClip := func(*Cx, DataPackage, error) {}
-	noopDonePerm := func(*Cx, PermissionStatus, error) {}
-	noopDoneOpenFiles := func(*Cx, []FileHandle, error) {}
-	noopDoneSaveFile := func(*Cx, FileHandle, error) {}
-	testAct := NewAction("cx.guard.ping", Interact)
-	var pkg DataPackage
-	var fileHandle FileHandle
-
-	return map[string]cxMethodTestCase{
-		"App": {
-			invoke: func(cx *Cx) { _ = cx.App() },
-			verify: func(cx *Cx) {
-				if cx.App() != nil {
-					t.Fatal("expired Cx.App() must return nil")
-				}
-			},
-		},
-		"Theme": {
-			invoke: func(cx *Cx) { _ = cx.Theme() },
-			verify: func(cx *Cx) {
-				if !reflect.DeepEqual(cx.Theme(), LightTheme()) {
-					t.Fatal("expired Cx.Theme() must return LightTheme() fallback")
-				}
-			},
-		},
-		"LayoutDirection": {
-			invoke: func(cx *Cx) { _ = cx.LayoutDirection() },
-			verify: func(cx *Cx) {
-				if cx.LayoutDirection() != LayoutDirectionLeftToRight {
-					t.Fatalf("expired Cx.LayoutDirection() = %v, want LayoutDirectionLeftToRight", cx.LayoutDirection())
-				}
-			},
-		},
-		"ControlSize": {
-			invoke: func(cx *Cx) { _ = cx.ControlSize() },
-			verify: func(cx *Cx) {
-				if cx.ControlSize() != ControlSizeRegular {
-					t.Fatalf("expired Cx.ControlSize() = %v, want ControlSizeRegular", cx.ControlSize())
-				}
-			},
-		},
-		"ComponentStyles": {
-			invoke: func(cx *Cx) { _ = cx.ComponentStyles() },
-			verify: func(cx *Cx) {
-				if cx.ComponentStyles() != nil {
-					t.Fatal("expired Cx.ComponentStyles() must return nil")
-				}
-			},
-		},
-		"Batch": {
-			invoke: func(cx *Cx) { cx.Batch(func() {}) },
-			verify: func(cx *Cx) {
-				ran := false
-				cx.Batch(func() { ran = true })
-				if ran {
-					t.Fatal("expired Cx.Batch() must not invoke fn")
-				}
-			},
-		},
-		"NodeBounds": {
-			invoke: func(cx *Cx) { _, _ = cx.NodeBounds(rootID) },
-			verify: func(cx *Cx) {
-				if r, ok := cx.NodeBounds(rootID); ok || r != (Rect{}) {
-					t.Fatalf("expired Cx.NodeBounds() = (%+v, %v), want zero/false", r, ok)
-				}
-			},
-		},
-		"CapturePointer": {
-			invoke: func(cx *Cx) { _ = cx.CapturePointer(rootID, 1, nil) },
-			verify: func(cx *Cx) {
-				if h := cx.CapturePointer(rootID, 1, nil); h.Valid() {
-					t.Fatal("expired Cx.CapturePointer() must return invalid handle")
-				}
-			},
-		},
-		"ReleasePointer": {
-			invoke: func(cx *Cx) { cx.ReleasePointer(CaptureHandle{}) },
-			verify: func(cx *Cx) { cx.ReleasePointer(CaptureHandle{}) },
-		},
-		"FocusedNode": {
-			invoke: func(cx *Cx) { _ = cx.FocusedNode() },
-			verify: func(cx *Cx) {
-				if cx.FocusedNode() != 0 {
-					t.Fatal("expired Cx.FocusedNode() must return 0")
-				}
-			},
-		},
-		"FocusVisible": {
-			invoke: func(cx *Cx) { _ = cx.FocusVisible() },
-			verify: func(cx *Cx) {
-				if cx.FocusVisible() {
-					t.Fatal("expired Cx.FocusVisible() must return false")
-				}
-			},
-		},
-		"Focus": {
-			invoke: func(cx *Cx) { cx.Focus(rootID) },
-			verify: func(cx *Cx) { cx.Focus(rootID) },
-		},
-		"Blur": {
-			invoke: func(cx *Cx) { cx.Blur() },
-			verify: func(cx *Cx) { cx.Blur() },
-		},
-		"ScrollIntoView": {
-			invoke: func(cx *Cx) { cx.ScrollIntoView(rootID, ScrollOptions{}) },
-			verify: func(cx *Cx) { cx.ScrollIntoView(rootID, ScrollOptions{}) },
-		},
-		"SafeAreaInsets": {
-			invoke: func(cx *Cx) { _ = cx.SafeAreaInsets() },
-			verify: func(cx *Cx) {
-				if cx.SafeAreaInsets() != (EdgeInsets{}) {
-					t.Fatal("expired Cx.SafeAreaInsets() must return zero")
-				}
-			},
-		},
-		"KeyboardInsets": {
-			invoke: func(cx *Cx) { _ = cx.KeyboardInsets() },
-			verify: func(cx *Cx) {
-				if cx.KeyboardInsets() != (EdgeInsets{}) {
-					t.Fatal("expired Cx.KeyboardInsets() must return zero")
-				}
-			},
-		},
-		"WindowInsets": {
-			invoke: func(cx *Cx) { _ = cx.WindowInsets() },
-			verify: func(cx *Cx) {
-				if cx.WindowInsets() != (WindowInsets{}) {
-					t.Fatal("expired Cx.WindowInsets() must return zero")
-				}
-			},
-		},
-		"After": {
-			invoke: func(cx *Cx) { _ = cx.After(time.Millisecond, func(*Cx) {}) },
-			verify: func(cx *Cx) {
-				if h := cx.After(time.Millisecond, func(*Cx) {}); h != (TimerHandle{}) {
-					t.Fatal("expired Cx.After() must return zero TimerHandle")
-				}
-			},
-		},
-		"Announce": {
-			invoke: func(cx *Cx) { cx.Announce("hi", LivePolite) },
-			verify: func(cx *Cx) { cx.Announce("hi", LivePolite) },
-		},
-		"WindowContext": {
-			invoke: func(cx *Cx) { _ = cx.WindowContext() },
-			verify: func(cx *Cx) {
-				if ctx := cx.WindowContext(); ctx == nil || ctx.Err() == nil {
-					t.Fatal("expired Cx.WindowContext() must return pre-canceled context")
-				}
-			},
-		},
-		"Handle": {
-			invoke: func(cx *Cx) { _ = cx.Handle() },
-			verify: func(cx *Cx) {
-				h := cx.Handle()
-				if h == nil || h.Update(func(*Cx) {}) {
-					t.Fatal("expired Cx.Handle() must return non-nil inert handle")
-				}
-			},
-		},
-		"Task": {
-			invoke: func(cx *Cx) { cx.Task("k", func(TaskContext) func(*Cx) { return nil }) },
-			verify: func(cx *Cx) { cx.Task("k", func(TaskContext) func(*Cx) { return nil }) },
-		},
-		"CancelTask": {
-			invoke: func(cx *Cx) { cx.CancelTask("k") },
-			verify: func(cx *Cx) { cx.CancelTask("k") },
-		},
-		"TaskRunning": {
-			invoke: func(cx *Cx) { _ = cx.TaskRunning("k") },
-			verify: func(cx *Cx) {
-				if cx.TaskRunning("k") {
-					t.Fatal("expired Cx.TaskRunning() must return false")
-				}
-			},
-		},
-		"WriteClipboard": {
-			invoke: func(cx *Cx) { _ = cx.WriteClipboard(pkg) },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.WriteClipboard(pkg), ErrUnavailable) {
-					t.Fatal("expired Cx.WriteClipboard() must return ErrUnavailable")
-				}
-			},
-		},
-		"ClearClipboard": {
-			invoke: func(cx *Cx) { _ = cx.ClearClipboard() },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.ClearClipboard(), ErrUnavailable) {
-					t.Fatal("expired Cx.ClearClipboard() must return ErrUnavailable")
-				}
-			},
-		},
-		"ClipboardFormats": {
-			invoke: func(cx *Cx) { _ = cx.ClipboardFormats() },
-			verify: func(cx *Cx) {
-				if cx.ClipboardFormats() != 0 {
-					t.Fatal("expired Cx.ClipboardFormats() must return 0")
-				}
-			},
-		},
-		"OwnsClipboard": {
-			invoke: func(cx *Cx) { _ = cx.OwnsClipboard() },
-			verify: func(cx *Cx) {
-				if cx.OwnsClipboard() {
-					t.Fatal("expired Cx.OwnsClipboard() must return false")
-				}
-			},
-		},
-		"ReadClipboard": {
-			invoke: func(cx *Cx) { cx.ReadClipboard(context.Background(), DataFormatText, noopDoneClip) },
-			verify: func(cx *Cx) {
-				called := false
-				cx.ReadClipboard(context.Background(), DataFormatText, func(*Cx, DataPackage, error) { called = true })
-				if called {
-					t.Fatal("expired Cx.ReadClipboard() must not invoke done")
-				}
-			},
-		},
-		"SendNotification": {
-			invoke: func(cx *Cx) { cx.SendNotification(context.Background(), Notification{Title: "t"}, noopDoneErr) },
-			verify: func(cx *Cx) {
-				cx.SendNotification(context.Background(), Notification{Title: "t"}, noopDoneErr)
-			},
-		},
-		"NotificationCapabilities": {
-			invoke: func(cx *Cx) { _ = cx.NotificationCapabilities() },
-			verify: func(cx *Cx) {
-				if cx.NotificationCapabilities() != (NotificationCapabilities{}) {
-					t.Fatal("expired Cx.NotificationCapabilities() must return zero")
-				}
-			},
-		},
-		"DismissNotification": {
-			invoke: func(cx *Cx) { _ = cx.DismissNotification("id") },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.DismissNotification("id"), ErrUnavailable) {
-					t.Fatal("expired Cx.DismissNotification() must return ErrUnavailable")
-				}
-			},
-		},
-		"DismissAllNotifications": {
-			invoke: func(cx *Cx) { _ = cx.DismissAllNotifications() },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.DismissAllNotifications(), ErrUnavailable) {
-					t.Fatal("expired Cx.DismissAllNotifications() must return ErrUnavailable")
-				}
-			},
-		},
-		"OpenURL": {
-			invoke: func(cx *Cx) { cx.OpenURL(context.Background(), "https://example.com", noopDoneErr) },
-			verify: func(cx *Cx) { cx.OpenURL(context.Background(), "https://example.com", noopDoneErr) },
-		},
-		"OpenFile": {
-			invoke: func(cx *Cx) { cx.OpenFile(context.Background(), fileHandle, noopDoneErr) },
-			verify: func(cx *Cx) { cx.OpenFile(context.Background(), fileHandle, noopDoneErr) },
-		},
-		"RevealFile": {
-			invoke: func(cx *Cx) { cx.RevealFile(context.Background(), fileHandle, noopDoneErr) },
-			verify: func(cx *Cx) { cx.RevealFile(context.Background(), fileHandle, noopDoneErr) },
-		},
-		"TrashFile": {
-			invoke: func(cx *Cx) { cx.TrashFile(context.Background(), fileHandle, noopDoneErr) },
-			verify: func(cx *Cx) { cx.TrashFile(context.Background(), fileHandle, noopDoneErr) },
-		},
-		"Share": {
-			invoke: func(cx *Cx) { cx.Share(context.Background(), pkg, Rect{}, noopDoneErr) },
-			verify: func(cx *Cx) { cx.Share(context.Background(), pkg, Rect{}, noopDoneErr) },
-		},
-		"PermissionStatus": {
-			invoke: func(cx *Cx) { cx.PermissionStatus(context.Background(), PermissionNotifications, noopDonePerm) },
-			verify: func(cx *Cx) {
-				cx.PermissionStatus(context.Background(), PermissionNotifications, noopDonePerm)
-			},
-		},
-		"RequestPermission": {
-			invoke: func(cx *Cx) { cx.RequestPermission(context.Background(), PermissionNotifications, noopDonePerm) },
-			verify: func(cx *Cx) {
-				cx.RequestPermission(context.Background(), PermissionNotifications, noopDonePerm)
-			},
-		},
-		"OpenPermissionSettings": {
-			invoke: func(cx *Cx) { _ = cx.OpenPermissionSettings(PermissionNotifications) },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.OpenPermissionSettings(PermissionNotifications), ErrUnavailable) {
-					t.Fatal("expired Cx.OpenPermissionSettings() must return ErrUnavailable")
-				}
-			},
-		},
-		"Dispatch": {
-			invoke: func(cx *Cx) { _ = cx.Dispatch(testAct) },
-			verify: func(cx *Cx) {
-				if !errors.Is(cx.Dispatch(testAct), context.Canceled) {
-					t.Fatal("expired Cx.Dispatch() must return context.Canceled")
-				}
-			},
-		},
-		"OpenFiles": {
-			invoke: func(cx *Cx) { cx.OpenFiles(context.Background(), OpenFileOptions{}, noopDoneOpenFiles) },
-			verify: func(cx *Cx) { cx.OpenFiles(context.Background(), OpenFileOptions{}, noopDoneOpenFiles) },
-		},
-		"SaveFile": {
-			invoke: func(cx *Cx) { cx.SaveFile(context.Background(), SaveFileOptions{}, noopDoneSaveFile) },
-			verify: func(cx *Cx) { cx.SaveFile(context.Background(), SaveFileOptions{}, noopDoneSaveFile) },
-		},
-		"WindowScale": {
-			invoke: func(cx *Cx) { _ = cx.WindowScale() },
-			verify: func(cx *Cx) {
-				if got := cx.WindowScale(); got != 1 {
-					t.Fatalf("expired Cx.WindowScale() = %v, want 1", got)
-				}
-			},
-		},
-		"Locale": {
-			invoke: func(cx *Cx) { _ = cx.Locale() },
-			verify: func(cx *Cx) {
-				if got := cx.Locale(); !reflect.DeepEqual(got, Locale{}) {
-					t.Fatalf("expired Cx.Locale() = %+v, want zero", got)
-				}
-			},
-		},
-		"Appearance": {
-			invoke: func(cx *Cx) { _ = cx.Appearance() },
-			verify: func(cx *Cx) {
-				if got := cx.Appearance(); got != AppearanceLight {
-					t.Fatalf("expired Cx.Appearance() = %v, want AppearanceLight", got)
-				}
-			},
-		},
-		"AccentColor": {
-			invoke: func(cx *Cx) { _, _ = cx.AccentColor() },
-			verify: func(cx *Cx) {
-				if col, ok := cx.AccentColor(); col != (Color{}) || ok {
-					t.Fatalf("expired Cx.AccentColor() = (%+v, %v), want zero/false", col, ok)
-				}
-			},
-		},
-		"ReducedMotion": {
-			invoke: func(cx *Cx) { _ = cx.ReducedMotion() },
-			verify: func(cx *Cx) {
-				if cx.ReducedMotion() {
-					t.Fatal("expired Cx.ReducedMotion() must return false")
-				}
-			},
-		},
-		"ReducedTransparency": {
-			invoke: func(cx *Cx) { _ = cx.ReducedTransparency() },
-			verify: func(cx *Cx) {
-				if cx.ReducedTransparency() {
-					t.Fatal("expired Cx.ReducedTransparency() must return false")
-				}
-			},
-		},
-		"HighContrast": {
-			invoke: func(cx *Cx) { _ = cx.HighContrast() },
-			verify: func(cx *Cx) {
-				if cx.HighContrast() {
-					t.Fatal("expired Cx.HighContrast() must return false")
-				}
-			},
-		},
-		"ForcedColors": {
-			invoke: func(cx *Cx) { _ = cx.ForcedColors() },
-			verify: func(cx *Cx) {
-				if cx.ForcedColors() {
-					t.Fatal("expired Cx.ForcedColors() must return false")
-				}
-			},
-		},
-		"BoldText": {
-			invoke: func(cx *Cx) { _ = cx.BoldText() },
-			verify: func(cx *Cx) {
-				if cx.BoldText() {
-					t.Fatal("expired Cx.BoldText() must return false")
-				}
-			},
-		},
-		"TextScale": {
-			invoke: func(cx *Cx) { _ = cx.TextScale() },
-			verify: func(cx *Cx) {
-				if got := cx.TextScale(); got != defaultTextScale {
-					t.Fatalf("expired Cx.TextScale() = %v, want %v", got, defaultTextScale)
-				}
-			},
-		},
-		"FullKeyboardAccess": {
-			invoke: func(cx *Cx) { _ = cx.FullKeyboardAccess() },
-			verify: func(cx *Cx) {
-				if !cx.FullKeyboardAccess() {
-					t.Fatal("expired Cx.FullKeyboardAccess() must return true")
-				}
-			},
-		},
-		"ScreenReaderActive": {
-			invoke: func(cx *Cx) { _ = cx.ScreenReaderActive() },
-			verify: func(cx *Cx) {
-				if cx.ScreenReaderActive() {
-					t.Fatal("expired Cx.ScreenReaderActive() must return false")
-				}
-			},
-		},
-	}
-}
-
-func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
+// TestVirtualScrollD4720FourEntryContracts locks the 4 centralized transient-context
+// guards under D4720 and standard nil-scope/phase contracts:
+//  1. rowCx.Handle() returns inert &Handle{} (both live and expired; still enforces cross-app/disposal).
+//  2. Expired transient Cx.Task / Cx.After are inert no-ops (never fall back to window owner 0),
+//     while live BuildItem Cx.Task / Cx.After keep standard phaseBuild lifecyclePhaseError panic.
+//  3. Reactive read entries guard via isTransientReadContext (keeping original app for cross-app/UI checks,
+//     disabling subscriptions on expired contexts without mutating caches).
+//  4. BuildItem defer marks liveness expired before clearing readTarget=nil.
+func TestVirtualScrollD4720FourEntryContracts(t *testing.T) {
 	hcA := newHeadlessCore(corebridge.HeadlessConfig{
 		Root:                 Div(),
 		Width:                200,
@@ -476,180 +83,111 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 		VerifyIncremental:    false,
 	})
 	defer hcA.Close()
-	nonDefaultPrefs := SystemPreferences{
-		Appearance:          AppearanceDark,
-		HasAccentColor:      true,
-		AccentColor:         RGB(0x3366cc),
-		ReducedMotion:       true,
-		ReducedTransparency: true,
-		HighContrast:        true,
-		ForcedColors:        true,
-		BoldText:            true,
-		TextScale:           1.5,
-		FullKeyboardAccess:  false,
-		ScreenReaderActive:  true,
-	}
-	hcA.app.applySystemPreferences(nonDefaultPrefs, false)
-	hcA.SetSystemLocale(corebridge.LocaleDTO{
-		Languages:         []string{"fr-FR"},
-		RegionalFormat:    "fr-FR",
-		DecimalSeparator:  ",",
-		GroupingSeparator: " ",
-	})
-	hcA.Frame()
 	appB := NewApp()
-
-	cases := buildAll56CxMethodCases(t, hcA.win)
-	cxType := reflect.TypeFor[*Cx]()
-	if cxType.NumMethod() != 56 {
-		t.Fatalf("exported *Cx method count = %d, want 56 (update 7-gate guards and this lock test)", cxType.NumMethod())
-	}
-	for m := range cxType.Methods() {
-		name := m.Name
-		if _, ok := cases[name]; !ok {
-			t.Fatalf("exported *Cx method %q is missing from TestExpiredCxAllExportedMethodsGuarded", name)
-		}
-	}
-	for name := range cases {
-		if _, ok := cxType.MethodByName(name); !ok {
-			t.Fatalf("stale test entry %q not found on *Cx", name)
-		}
-	}
 
 	expiredCx, _ := makeTransientRowCx(hcA.win, false)
 	liveCx, tok := makeTransientRowCx(hcA.win, true)
 	defer tok.live.Store(false)
 
-	// Verify liveCx actually observes every non-default scale, locale, and preference
-	// before testing that expiredCx falls back to safe defaults (anti-tautology guard).
-	if got := liveCx.WindowScale(); got != 2 {
-		t.Fatalf("live Cx.WindowScale() = %v, want 2", got)
-	}
-	if got := liveCx.Locale(); got.RegionalFormat != "fr-FR" {
-		t.Fatalf("live Cx.Locale().RegionalFormat = %q, want fr-FR", got.RegionalFormat)
-	}
-	if got := liveCx.Appearance(); got != AppearanceDark {
-		t.Fatalf("live Cx.Appearance() = %v, want AppearanceDark", got)
-	}
-	if col, ok := liveCx.AccentColor(); !ok || col != nonDefaultPrefs.AccentColor {
-		t.Fatalf("live Cx.AccentColor() = (%+v, %v), want (%+v, true)", col, ok, nonDefaultPrefs.AccentColor)
-	}
-	if !liveCx.ReducedMotion() || !liveCx.ReducedTransparency() || !liveCx.HighContrast() ||
-		!liveCx.ForcedColors() || !liveCx.BoldText() || liveCx.TextScale() != 1.5 ||
-		liveCx.FullKeyboardAccess() || !liveCx.ScreenReaderActive() {
-		t.Fatalf("live Cx did not reflect all non-default system preferences: rm=%v rt=%v hc=%v fc=%v bt=%v ts=%v fka=%v sr=%v",
-			liveCx.ReducedMotion(), liveCx.ReducedTransparency(), liveCx.HighContrast(),
-			liveCx.ForcedColors(), liveCx.BoldText(), liveCx.TextScale(),
-			liveCx.FullKeyboardAccess(), liveCx.ScreenReaderActive())
-	}
-
-	for m := range cxType.Methods() {
-		name := m.Name
-		tc := cases[name]
-		assertNoPanic(t, "expired-idle:"+name, func() { tc.verify(expiredCx) })
-
-		prevPhase := hcA.app.phase
-		hcA.app.phase = phaseBuild
-		assertNoPanic(t, "expired-phaseBuild:"+name, func() { tc.verify(expiredCx) })
-		hcA.app.phase = prevPhase
-
+	// Entry 1: Both live and expired transient rowCx.Handle() return inert &Handle{}.
+	for _, tc := range []struct {
+		name string
+		cx   *Cx
+	}{{"live", liveCx}, {"expired", expiredCx}} {
+		h := tc.cx.Handle()
+		if h == nil || h.win != nil || h.Update(func(*Cx) {}) {
+			t.Fatalf("%s transient rowCx.Handle() must return inert handle, got %+v", tc.name, h)
+		}
 		appB.Batch(func() {
-			assertCrossAppPanic(t, "expired-crossApp:"+name, func() { tc.invoke(expiredCx) })
-			assertCrossAppPanic(t, "live-crossApp:"+name, func() { tc.invoke(liveCx) })
+			assertCrossAppPanic(t, tc.name+"-Handle", func() { _ = tc.cx.Handle() })
 		})
 	}
 
-	// PermissionStatus / RequestPermission must also guard cross-App when done == nil.
-	appB.Batch(func() {
-		assertCrossAppPanic(t, "expired-PermissionStatus-nilDone", func() {
-			expiredCx.PermissionStatus(context.Background(), PermissionNotifications, nil)
-		})
-		assertCrossAppPanic(t, "live-PermissionStatus-nilDone", func() {
-			liveCx.PermissionStatus(context.Background(), PermissionNotifications, nil)
-		})
-		assertCrossAppPanic(t, "expired-RequestPermission-nilDone", func() {
-			expiredCx.RequestPermission(context.Background(), PermissionNotifications, nil)
-		})
-		assertCrossAppPanic(t, "live-RequestPermission-nilDone", func() {
-			liveCx.RequestPermission(context.Background(), PermissionNotifications, nil)
-		})
-	})
-
-	// Live transient rowCx.Handle() returns inert handle (never leaks live window handle).
-	liveHandle := liveCx.Handle()
-	if liveHandle == nil || liveHandle.Update(func(*Cx) {}) {
-		t.Fatal("live transient rowCx.Handle() must return inert handle")
-	}
-
-	// Effect / NewResource on expiredCx in both phaseIdle and phaseBuild return disposed/discarded handles.
+	// Entry 2: Expired transient Task / After are no-ops and NEVER fall back to window owner 0;
+	// live BuildItem Task / After keep standard phaseBuild panic!
 	for _, ph := range []framePhase{phaseIdle, phaseBuild} {
 		prev := hcA.app.phase
 		hcA.app.phase = ph
-		assertNoPanic(t, "expired-Effect", func() {
-			eh := Effect(expiredCx, func(*Cx) func() { return nil })
-			if eh.node == nil || !eh.node.disposed {
-				t.Fatalf("phase=%v: expired Effect must return disposed EffectHandle", ph)
-			}
+		assertNoPanic(t, "expired-Task", func() {
+			expiredCx.Task("k", func(TaskContext) func(*Cx) { return nil })
 		})
-		assertNoPanic(t, "expired-NewResource", func() {
-			res := NewResource(
-				expiredCx,
-				func(ReadContext) (int, bool) { return 1, true },
-				func(ResourceContext, int) (int, error) { return 1, nil },
-			)
-			if res == nil || (!res.discarded && !res.disposed) {
-				t.Fatalf("phase=%v: expired NewResource must return discarded Resource", ph)
-			}
+		var th TimerHandle
+		assertNoPanic(t, "expired-After", func() {
+			th = expiredCx.After(time.Millisecond, func(*Cx) {})
 		})
-		hcA.app.phase = prev
-	}
-
-	// Ref.Activate must guard expired Cx in both phaseIdle and phaseBuild and panic cross-app.
-	actRef := NewRef()
-	for _, ph := range []framePhase{phaseIdle, phaseBuild} {
-		prev := hcA.app.phase
-		hcA.app.phase = ph
-		assertNoPanic(t, "expired-Ref.Activate", func() { actRef.Activate(expiredCx) })
-		hcA.app.phase = prev
-	}
-	appB.Batch(func() {
-		assertCrossAppPanic(t, "expired-crossApp:Ref.Activate", func() { actRef.Activate(expiredCx) })
-		assertCrossAppPanic(t, "live-crossApp:Ref.Activate", func() { actRef.Activate(liveCx) })
-	})
-
-	// P0-2: CustomState.UpdateWith must guard expired Cx (phaseIdle no-op, phaseBuild no-panic)
-	// and panic cross-app when invoked from another App's Batch with appA's rowCx.
-	cs := NewCustomState([]int{1}, func(a, b []int) bool {
-		return reflect.DeepEqual(a, b)
-	})
-	for _, ph := range []framePhase{phaseIdle, phaseBuild} {
-		prev := hcA.app.phase
-		hcA.app.phase = ph
-		ran := false
-		assertNoPanic(t, "expired-CustomState.UpdateWith", func() {
-			cs.UpdateWith(expiredCx, func(cur []int) []int {
-				ran = true
-				return append(cur, 2)
-			})
-		})
-		if ran {
-			t.Fatalf("phase=%v: expired CustomState.UpdateWith must not invoke fn", ph)
-		}
-		if got := cs.Peek(); len(got) != 1 || got[0] != 1 {
-			t.Fatalf("phase=%v: expired CustomState.UpdateWith mutated value to %v", ph, got)
+		if th.win != nil || len(hcA.win.async.tasks) != 0 {
+			t.Fatalf("phase=%v: expired Task/After leaked to window owner 0: th=%+v tasks=%d", ph, th, len(hcA.win.async.tasks))
 		}
 		hcA.app.phase = prev
 	}
 	appB.Batch(func() {
-		assertCrossAppPanic(t, "expired-crossApp:CustomState.UpdateWith", func() {
-			cs.UpdateWith(expiredCx, func(cur []int) []int { return cur })
+		assertCrossAppPanic(t, "expired-crossApp-Task", func() {
+			expiredCx.Task("k", func(TaskContext) func(*Cx) { return nil })
 		})
-		assertCrossAppPanic(t, "live-crossApp:CustomState.UpdateWith", func() {
-			cs.UpdateWith(liveCx, func(cur []int) []int { return cur })
+		assertCrossAppPanic(t, "expired-crossApp-After", func() {
+			_ = expiredCx.After(time.Millisecond, func(*Cx) {})
 		})
 	})
+	prevPhase := hcA.app.phase
+	hcA.app.phase = phaseBuild
+	assertPhasePanic(t, "live-BuildItem-Task-phaseBuild", func() {
+		liveCx.Task("live-k", func(TaskContext) func(*Cx) { return nil })
+	})
+	assertPhasePanic(t, "live-BuildItem-After-phaseBuild", func() {
+		_ = liveCx.After(time.Millisecond, func(*Cx) {})
+	})
+	hcA.app.phase = prevPhase
 
-	// Non-expired Cx with scope == nil must preserve the original panic.
+	// Entry 3: Read entries guard expired/live transient contexts via isTransientReadContext
+	// without subscribing on expired contexts while enforcing cross-app checks.
+	src := NewState(7)
+	comp := NewComputed(func(rc ReadContext) int { return src.Get(rc) * 2 })
+	sel := NewSelector(func(rc ReadContext) int { return src.Get(rc) })
+	var tracker ReadTracker
+	tracker.Track(hcA.win.pipeline.tree.baseCx(), func(rc ReadContext) { _ = src.Get(rc) })
+	if got := comp.Get(expiredCx); got != 14 {
+		t.Fatalf("comp.Get(expiredCx) = %d, want 14", got)
+	}
+	if !sel.Is(expiredCx, 7) {
+		t.Fatal("sel.Is(expiredCx, 7) = false, want true")
+	}
+	if ver := tracker.Version(expiredCx); ver != 0 {
+		t.Fatalf("tracker.Version(expiredCx) = %d, want 0", ver)
+	}
+	appB.Batch(func() {
+		assertCrossAppPanic(t, "expired-State.Get", func() { _ = src.Get(expiredCx) })
+		assertCrossAppPanic(t, "expired-Computed.Get", func() { _ = comp.Get(expiredCx) })
+		assertCrossAppPanic(t, "expired-Selector.Is", func() { _ = sel.Is(expiredCx, 7) })
+		assertCrossAppPanic(t, "expired-Tracker.Version", func() { _ = tracker.Version(expiredCx) })
+	})
+
+	// Entry 4: BuildItem defer marks liveness expired before clearing readTarget=nil.
+	var capturedRowCx *Cx
+	hcB := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  1,
+			ItemExtent: 24,
+			BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+				capturedRowCx = vc.Cx()
+				if capturedRowCx.readTarget == nil || capturedRowCx.isExpired() {
+					t.Error("live BuildItem rowCx must have non-nil readTarget and live liveness")
+				}
+				return Div().ID("d4720-row")
+			},
+		}).Style(vsBoxStyle(100, 40)),
+		Width:                120,
+		Height:               60,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	defer hcB.Close()
+	if capturedRowCx == nil || !capturedRowCx.isExpired() || capturedRowCx.readTarget != nil {
+		t.Fatalf("post-BuildItem rowCx must be expired with readTarget==nil, got cx=%v expired=%v readTarget=%v",
+			capturedRowCx != nil, capturedRowCx != nil && capturedRowCx.isExpired(), capturedRowCx != nil && capturedRowCx.readTarget != nil)
+	}
+
+	// Non-expired Cx with scope == nil preserves the original panic.
 	nonExp := *hcA.win.pipeline.tree.baseCx()
 	nonExp.scope = nil
 	nonExp.liveness = nil
@@ -700,74 +238,6 @@ func TestExpiredCxAllExportedMethodsGuarded(t *testing.T) {
 		assertCrossAppPanic(t, "expired-vc-Cx", func() { _ = vcCtx.Cx() })
 		assertCrossAppPanic(t, "expired-vc-State.Get", func() { _ = st.Get(vcCtx) })
 	})
-}
-
-func TestVirtualScrollSeamUnboundVerifyReadContext(t *testing.T) {
-	app := NewApp()
-	src := NewState(10)
-	_ = src.Get(newCx(app))
-	expiredTok := &ctxLiveness{}
-	expiredUnboundCx := &Cx{liveness: expiredTok}
-
-	// Computed.Get(expiredUnboundCx) activates unbound write-protection guard lazily on first read and releases it cleanly.
-	comp := NewComputed(func(rc ReadContext) int {
-		v := src.Get(rc)
-		var caught any
-		func() {
-			defer func() { caught = recover() }()
-			src.Set(99)
-		}()
-		if caught == nil {
-			t.Error("State.Set inside unbound read-only Computed.Get must panic after observing app")
-		}
-		return v * 2
-	})
-	if got := comp.Get(expiredUnboundCx); got != 20 {
-		t.Fatalf("comp.Get(expiredUnboundCx) = %d, want 20", got)
-	}
-	// After Get returns, write-protection guard must be released.
-	src.Set(11)
-
-	sel := NewSelector(func(rc ReadContext) int { return src.Get(rc) })
-	if !sel.Is(expiredUnboundCx, 11) {
-		t.Fatal("sel.Is(expiredUnboundCx, 11) = false, want true")
-	}
-
-	var tr ReadTracker
-	val := 0
-	tr.Track(expiredUnboundCx, func(rc ReadContext) {
-		val = src.Get(rc) + 1
-		var caught any
-		func() {
-			defer func() { caught = recover() }()
-			src.Set(88)
-		}()
-		if caught == nil {
-			t.Error("State.Set inside unbound read-only Track must panic after observing app")
-		}
-	})
-	if val != 12 {
-		t.Fatalf("Track(expiredUnboundCx) = %d, want 12", val)
-	}
-	// Bind tracker once via normal Track so Version(expiredUnboundCx) exercises read-only unbound path.
-	tr.Track(newCx(app), func(rc ReadContext) { _ = src.Get(rc) })
-	src.Set(12)
-	if got := tr.Version(expiredUnboundCx); got != 1 {
-		t.Fatalf("ReadTracker.Version(expiredUnboundCx) = %d, want 1", got)
-	}
-	if tr.version != 0 {
-		t.Fatalf("read-only Version mutated tr.version to %d, want 0", tr.version)
-	}
-	tr.Replace(expiredUnboundCx, func(rc ReadContext) { val = src.Get(rc) + 2 })
-	if val != 14 {
-		t.Fatalf("Replace(expiredUnboundCx) = %d, want 14", val)
-	}
-	// Early return path in Replace(expiredUnboundCx, nil) must also release guard cleanly.
-	tr.Replace(expiredUnboundCx, nil)
-	if got := tr.Version(expiredUnboundCx); got != 1 {
-		t.Fatalf("ReadTracker.Version(expiredUnboundCx) after Replace(nil) = %d, want 1", got)
-	}
-	src.Set(15)
 }
 
 func TestVirtualScrollSeamDeferredBoundariesHostIDAndPhases(t *testing.T) {

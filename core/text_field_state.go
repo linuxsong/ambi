@@ -260,7 +260,6 @@ func (d *textFieldDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64
 	if vrc != nil {
 		owner := d.depOwner()
 		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "TextFieldState")
-		vrc.observeUnboundApp(owner, "TextFieldState")
 	}
 	return d.src.version
 }

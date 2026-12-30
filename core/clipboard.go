@@ -1323,14 +1323,6 @@ func resolveCxClipboardAppAndPipe(cx *Cx) (*App, *framePipeline) {
 	return app, p
 }
 
-func resolveClipboardOrSysCx(cx *Cx, op string) (*App, *framePipeline, bool) {
-	if cx.guardExpired(op) {
-		return nil, nil, true
-	}
-	app, p := resolveCxClipboardAppAndPipe(cx)
-	return app, p, false
-}
-
 func isLiveClipboardCx(cx *Cx, app *App) bool {
 	return cx != nil && cx.offline == nil && app != nil
 }
@@ -1342,10 +1334,7 @@ func canPeekClipboardCx(cx *Cx, app *App) bool {
 // WriteClipboard writes pkg to the clipboard from a live component/event Cx.
 // Offline contexts fail with ErrUnavailable after phase validation.
 func (cx *Cx) WriteClipboard(pkg DataPackage) error {
-	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.WriteClipboard")
-	if expired {
-		return ErrUnavailable
-	}
+	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, "Cx.WriteClipboard")
 	if !isLiveClipboardCx(cx, app) {
 		return ErrUnavailable
@@ -1356,10 +1345,7 @@ func (cx *Cx) WriteClipboard(pkg DataPackage) error {
 // ClearClipboard clears the clipboard from a live component/event Cx.
 // Offline contexts fail with ErrUnavailable after phase validation.
 func (cx *Cx) ClearClipboard() error {
-	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.ClearClipboard")
-	if expired {
-		return ErrUnavailable
-	}
+	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, "Cx.ClearClipboard")
 	if !isLiveClipboardCx(cx, app) {
 		return ErrUnavailable
@@ -1370,10 +1356,7 @@ func (cx *Cx) ClearClipboard() error {
 // ClipboardFormats reports available clipboard formats without reading content.
 // Offline contexts return 0 after Peek phase validation.
 func (cx *Cx) ClipboardFormats() DataFormat {
-	app, _, expired := resolveClipboardOrSysCx(cx, "Cx.ClipboardFormats")
-	if expired {
-		return 0
-	}
+	app, _ := resolveCxClipboardAppAndPipe(cx)
 	checkPeekAllowed(app, "Cx.ClipboardFormats")
 	if !canPeekClipboardCx(cx, app) {
 		return 0
@@ -1384,10 +1367,7 @@ func (cx *Cx) ClipboardFormats() DataFormat {
 // OwnsClipboard reports whether this application owns the current clipboard.
 // Offline contexts return false after Peek phase validation.
 func (cx *Cx) OwnsClipboard() bool {
-	app, _, expired := resolveClipboardOrSysCx(cx, "Cx.OwnsClipboard")
-	if expired {
-		return false
-	}
+	app, _ := resolveCxClipboardAppAndPipe(cx)
 	checkPeekAllowed(app, "Cx.OwnsClipboard")
 	if !canPeekClipboardCx(cx, app) {
 		return false
@@ -1399,10 +1379,7 @@ func (cx *Cx) OwnsClipboard() bool {
 // cx's owning component/window. If the owning component or window unmounts
 // before completion, the read is canceled automatically and done is not called.
 func (cx *Cx) ReadClipboard(ctx context.Context, want DataFormat, done func(*Cx, DataPackage, error)) {
-	app, p, expired := resolveClipboardOrSysCx(cx, "Cx.ReadClipboard")
-	if expired {
-		return
-	}
+	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, "Cx.ReadClipboard")
 	if !canPeekClipboardCx(cx, app) || done == nil || cx.win == nil || cx.win.isAsyncUnavailable() {
 		return

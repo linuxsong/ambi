@@ -1257,9 +1257,6 @@ func resolveScrollWriteWindow(cx *Cx, op string) *Window {
 	if cx == nil {
 		return nil
 	}
-	if cx.guardExpired(op) {
-		return nil
-	}
 	if cx.app == nil {
 		return nil
 	}

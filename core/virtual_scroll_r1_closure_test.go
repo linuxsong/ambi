@@ -2,8 +2,6 @@ package core
 
 import (
 	"errors"
-	"image"
-	"image/color"
 	"math"
 	"strconv"
 	"strings"
@@ -1380,7 +1378,7 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 		unboundComp := NewComputed(func(rc ReadContext) int { return ps.Get(rc) })
 		vrc := &verifyReadContext{app: app}
 		applyPropsOverride(ps, 99, false, vrc)
-		// First exercise adoptActiveVerifyCtx with empty active.checks (returns early).
+		// Exercise zero VirtualScrollContext under verifyReadOnly before active.checks is populated.
 		unboundEmpty := NewComputed(func(rc ReadContext) int { return ps.Get(rc) })
 		unboundSel := NewSelector(func(rc ReadContext) int { return ps.Get(rc) })
 		cachedUnbound := NewComputed(func(rc ReadContext) int { return ps.Get(rc) + 1 })
@@ -1424,8 +1422,7 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 				t.Fatal("unboundSel.Is via zero VirtualScrollContext failed to adopt active checks/overrides")
 			}
 			// Populate active.checks[&cachedUnbound.core] = 100 (cached result, not sentinel), then
-			// evaluate cachedUnbound via zero VirtualScrollContext so adoptActiveVerifyCtx sees an
-			// existing non-cycle entry and continues.
+			// evaluate cachedUnbound via zero VirtualScrollContext so it reuses active verifyReadContext.
 			if got := cachedUnbound.Get(vrc); got != 100 {
 				t.Fatalf("cachedUnbound via active vrc = %d, want 100", got)
 			}
@@ -1439,49 +1436,6 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 				t.Fatal("ReadTracker.Version mismatch via expired vs zero context")
 			}
 		})
-	})
-
-	t.Run("p1_10_release_unbound_guard_flushes_pending_image_updates", func(t *testing.T) {
-		rgba1 := image.NewRGBA(image.Rect(0, 0, 2, 2))
-		rgba1.Set(0, 0, color.RGBA{R: 255, A: 255})
-		rgba2 := image.NewRGBA(image.Rect(0, 0, 2, 2))
-		rgba2.Set(0, 0, color.RGBA{G: 255, A: 255})
-		img := NewImageBuffer(rgba1)
-
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Root: Canvas(func(p *Painter) {
-				p.DrawImageBuffer(img, Rect{Width: 10, Height: 10})
-			}).ID("img-canvas").Style(vsBoxStyle(20, 20)),
-			Width:                40,
-			Height:               40,
-			VerifyIncremental:    false,
-			VerifyIncrementalSet: true,
-		})
-		defer hc.Close()
-
-		boundState := NewState(1)
-		hc.Run(func(any) {
-			boundState.src.depBind(hc.app, "test")
-		})
-		comp := NewComputed(func(rc ReadContext) int {
-			v := boundState.Get(rc)
-			img.Update(rgba2)
-			return v
-		})
-		canvasID, err := hc.liveTree().lookupByID("img-canvas")
-		if err != nil {
-			t.Fatalf("img-canvas not found: %v", err)
-		}
-		canvasNode := hc.liveTree().arena.resolve(canvasID)
-		canvasNode.dirty &^= dirtyPaint
-
-		_ = comp.Get(&VirtualScrollContext{})
-		if len(hc.app.pendingImageUpdates) != 0 {
-			t.Fatalf("pendingImageUpdates not flushed: len=%d", len(hc.app.pendingImageUpdates))
-		}
-		if canvasNode.dirty&dirtyPaint == 0 {
-			t.Fatal("expected canvas node marked dirtyPaint after releaseUnboundGuard flush")
-		}
 	})
 
 	t.Run("p1_11_resolve_overlay_logical_work_guards_error_boundary", func(t *testing.T) {

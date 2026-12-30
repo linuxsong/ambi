@@ -421,10 +421,7 @@ func (a *App) SaveFile(ctx context.Context, opts SaveFileOptions, done func(file
 // When opts.Parent is nil and cx is window-scoped, opts.Parent defaults to cx's window.
 // Inbound handles delivered to done are Caller-Owned (D4470).
 func (cx *Cx) OpenFiles(ctx context.Context, opts OpenFileOptions, done func(cx *Cx, files []FileHandle, err error)) {
-	app, pipe, expired := resolveClipboardOrSysCx(cx, "Cx.OpenFiles")
-	if expired {
-		return
-	}
+	app, pipe := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, pipe, "Cx.OpenFiles")
 	if done == nil || cx == nil || cx.offline != nil || app == nil || !app.canAcceptWindow() {
 		return
@@ -460,10 +457,7 @@ func (cx *Cx) OpenFiles(ctx context.Context, opts OpenFileOptions, done func(cx 
 // When opts.Parent is nil and cx is window-scoped, opts.Parent defaults to cx's window.
 // The inbound handle delivered to done is Caller-Owned (D4470).
 func (cx *Cx) SaveFile(ctx context.Context, opts SaveFileOptions, done func(cx *Cx, file FileHandle, err error)) {
-	app, pipe, expired := resolveClipboardOrSysCx(cx, "Cx.SaveFile")
-	if expired {
-		return
-	}
+	app, pipe := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, pipe, "Cx.SaveFile")
 	if done == nil || cx == nil || cx.offline != nil || app == nil || !app.canAcceptWindow() {
 		return

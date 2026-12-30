@@ -197,9 +197,6 @@ func isLiveAsyncCx(cx *Cx, app *App) bool {
 // resolveLiveAsyncCx centralizes the live-component async entry guard across all
 // Cx.* async methods, preventing duplicated compound bare guards.
 func resolveLiveAsyncCx(cx *Cx, ctx context.Context, opName string) (cxAsyncScope, bool) {
-	if cx.guardExpired(opName) {
-		return cxAsyncScope{}, false
-	}
 	app, p := resolveCxClipboardAppAndPipe(cx)
 	checkWindowRunAllowed(app, p, opName)
 	if !isLiveAsyncCx(cx, app) || cx.win == nil || cx.win.isAsyncUnavailable() {

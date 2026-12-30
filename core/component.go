@@ -358,9 +358,6 @@ func validateScopeRegistration(scope Scope, op string) *App {
 		return ic.app
 	}
 	if cx, ok := scope.(*Cx); ok {
-		if cx.guardExpired(op) {
-			return cx.effectiveApp()
-		}
 		app := cx.effectiveApp()
 		var p *framePipeline
 		if cx.win != nil {
@@ -467,7 +464,6 @@ func (p *propsSlot[P]) depPull(sink *notifyPass, peekOp string, expectedApp *App
 func (p *propsSlot[P]) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
 		checkOwnerMatch(p.src.ownerApp, requireVerifyReadApp(vrc), "propsSlot")
-		vrc.observeUnboundApp(p.src.ownerApp, "propsSlot")
 		if vrc.propsOverrides != nil {
 			if ov, ok := vrc.propsOverrides[p]; ok && !oraclePropsEqual(p.cmp, p.value, ov) {
 				return p.src.version + 1

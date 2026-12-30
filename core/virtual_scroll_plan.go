@@ -987,11 +987,14 @@ func invokeVirtualBuildItem(
 ) Element {
 	tok := &ctxLiveness{}
 	tok.live.Store(true)
-	defer tok.live.Store(false)
 	rowCx := *baseCx
 	rowCx.scope = nil
 	rowCx.readTarget = sub.beginRecord()
 	rowCx.liveness = tok
+	defer func() {
+		tok.live.Store(false)
+		rowCx.readTarget = nil
+	}()
 	vcCtx := &VirtualScrollContext{
 		app:              app,
 		cx:               &rowCx,

@@ -123,7 +123,6 @@ func (d *listDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
 		owner := d.depOwner()
 		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "List")
-		vrc.observeUnboundApp(owner, "List")
 	}
 	return d.src.version
 }

@@ -222,8 +222,7 @@ func checkClosedSourceRead(owner *App, rc ReadContext, op string) {
 		return
 	}
 	if vrc != nil {
-		resolved := checkGraphOwner(owner, nil, app, op)
-		vrc.observeUnboundApp(resolved, op)
+		_ = checkGraphOwner(owner, nil, app, op)
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -359,9 +358,6 @@ func (cx *Cx) WindowScale() float32 {
 	if cx == nil {
 		return 1
 	}
-	if cx.guardExpired("Cx.WindowScale") {
-		return 1
-	}
 	app := cx.envApp()
 	app.checkUIThread("Cx.WindowScale")
 	checkReadAllowed(cx, "Cx.WindowScale")
@@ -464,9 +460,6 @@ func (cx *Cx) readWindowEdgeInset(
 	pickState func(*windowEnvValues) *State[EdgeInsets],
 ) EdgeInsets {
 	if cx == nil {
-		return EdgeInsets{}
-	}
-	if cx.guardExpired(op) {
 		return EdgeInsets{}
 	}
 	cx.app.checkUIThread(op)

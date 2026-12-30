@@ -530,6 +530,7 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 	}
 	s.checkMutationAllowed("TextFieldState.Edit")
 	if fn == nil {
+		s.onProgrammaticMutation()
 		return
 	}
 	tok := pushActiveUIApp(s.ownerApp)

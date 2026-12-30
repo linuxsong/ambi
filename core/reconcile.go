@@ -2019,7 +2019,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		t.imeNeedsResolve = true
 		t.markDirty(node, dirtyPaint)
 		if !t.arena.isVerifyArena && t.win != nil {
-			t.win.markIMESyncDirty()
+			t.win.invalidateIMEForNodeConfigChange(t, node.id)
 		}
 	}
 	st.recordSeenTextState(elem.spec.State, node.id)
@@ -2032,6 +2032,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	} else {
 		ec := c.editable
 		stateSwapped := ec.state != elem.spec.State
+		prevMulti := ec.effectiveMultiLine()
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
 		ec.spec = elem.spec
@@ -2070,6 +2071,9 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+			if !t.arena.isVerifyArena && t.win != nil && prevMulti != ec.effectiveMultiLine() {
+				t.win.invalidateIMEForNodeConfigChange(t, node.id)
+			}
 		} else if placeholderChanged {
 			ec.clearLayoutCache()
 			ec.resolved = false

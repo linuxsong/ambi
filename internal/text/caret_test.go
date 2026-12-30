@@ -715,12 +715,34 @@ func TestLineFirstVisualSpan(t *testing.T) {
 			{Cluster: offC, Advance: 10},
 		},
 	}
-	// Full range breaks at the bidi jump between b (rank 1) and א (rank 3).
-	if x0, x1, first, last, ok := bidi.FirstVisualSpan(0, len(bidiSrc)); !ok || x0 != 0 || x1 != 20 || first != 0 || last != offAlef {
-		t.Fatalf("BiDi first span = (%v,%v,%d,%d,%v), want (0,20,0,%d,true)", x0, x1, first, last, ok, offAlef)
+	// Full range "abאבc" has visual ranks [0,1,3,2,4], forming one visually contiguous span [0, 50].
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(0, len(bidiSrc)); !ok || x0 != 0 || x1 != 50 || first != 0 || last != len(bidiSrc) {
+		t.Fatalf("BiDi full contiguous span = (%v,%v,%d,%d,%v), want (0,50,0,%d,true)", x0, x1, first, last, ok, len(bidiSrc))
 	}
-	// Continuing from offAlef covers contiguous RTL run "אב" (ranks 3, 2) and stops before c (rank 4 -> wait: 4 == maxR+1).
-	// Querying just "אב" yields [20, 40].
+	// Prefix "abא" has visual ranks [0,1,3] (gap at visual slot 2 = 'ב'), so longest contiguous prefix stops at "ab".
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(0, offBet); !ok || x0 != 0 || x1 != 20 || first != 0 || last != offAlef {
+		t.Fatalf("BiDi gapped prefix = (%v,%v,%d,%d,%v), want (0,20,0,%d,true)", x0, x1, first, last, ok, offAlef)
+	}
+	// Classic [0, 2, 1] rank pattern ("aאב"): full range is visually contiguous [0, 30], while "aא" stops at "a".
+	bidi021Src := "aאב"
+	off021Alef := 1
+	off021Bet := 1 + len("א")
+	bidi021 := Line{
+		src: bidi021Src,
+		End: len(bidi021Src),
+		Glyphs: []Glyph{
+			{Cluster: 0, Advance: 10},
+			{Cluster: off021Bet, Advance: 10, rtl: true},
+			{Cluster: off021Alef, Advance: 10, rtl: true},
+		},
+	}
+	if x0, x1, first, last, ok := bidi021.FirstVisualSpan(0, len(bidi021Src)); !ok || x0 != 0 || x1 != 30 || first != 0 || last != len(bidi021Src) {
+		t.Fatalf("BiDi [0,2,1] full = (%v,%v,%d,%d,%v), want (0,30,0,%d,true)", x0, x1, first, last, ok, len(bidi021Src))
+	}
+	if x0, x1, first, last, ok := bidi021.FirstVisualSpan(0, off021Bet); !ok || x0 != 0 || x1 != 10 || first != 0 || last != off021Alef {
+		t.Fatalf("BiDi [0,2,1] gapped = (%v,%v,%d,%d,%v), want (0,10,0,%d,true)", x0, x1, first, last, ok, off021Alef)
+	}
+	// Continuing from offAlef covers contiguous RTL run "אב" (ranks 3, 2) -> [20, 40].
 	if x0, x1, first, last, ok := bidi.FirstVisualSpan(offAlef, offC); !ok || x0 != 20 || x1 != 40 || first != offAlef || last != offC {
 		t.Fatalf("BiDi RTL run = (%v,%v,%d,%d,%v), want (20,40,%d,%d,true)", x0, x1, first, last, ok, offAlef, offC)
 	}

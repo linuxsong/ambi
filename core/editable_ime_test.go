@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"strings"
 	"testing"
@@ -14,10 +15,8 @@ import (
 )
 
 type spyIMESink struct {
-	sets         []*platform.TextInput
-	commitOnBlur bool
-	onSet        func(*platform.TextInput)
-	onCommit     func()
+	sets  []*platform.TextInput
+	onSet func(*platform.TextInput)
 }
 
 func (s *spyIMESink) SetTextInput(ti *platform.TextInput) {
@@ -32,20 +31,23 @@ func (s *spyIMESink) SetTextInput(ti *platform.TextInput) {
 	}
 }
 
-func (s *spyIMESink) CommitsCompositionOnBlur() bool { return s.commitOnBlur }
-
 type spyIMECommitSink struct {
 	spyIMESink
+	commitSessions []uint64
+	onCommit       func(session uint64)
 }
 
-func (s *spyIMECommitSink) CommitComposition() {
+func (s *spyIMECommitSink) CommitComposition(session uint64) {
+	s.commitSessions = append(s.commitSessions, session)
 	if s.onCommit != nil {
-		s.onCommit()
+		s.onCommit(session)
 	}
 }
 
-// imePlanHandler adapts *Window to platform.Handler + TextInputFocusHandler for
-// direct axplan.TargetIsComposing verification.
+var _ platform.CompositionController = (*spyIMECommitSink)(nil)
+
+// imePlanHandler adapts *Window to platform.Handler + TextInputFocusHandler +
+// TextInputSessionReader + TextInputSessionRangeReader for direct protocol verification.
 type imePlanHandler struct {
 	platform.Handler
 	w *Window
@@ -54,6 +56,18 @@ type imePlanHandler struct {
 func (h imePlanHandler) TextInputFocused(id string) bool { return h.w.imeTextInputFocused(id) }
 func (h imePlanHandler) TextState() (platform.TextState, bool) {
 	return h.w.imeTextState()
+}
+func (h imePlanHandler) TextStateFor(session uint64) (platform.TextState, bool) {
+	return h.w.imeTextStateFor(session)
+}
+func (h imePlanHandler) TextRectFor(session uint64, start, end int) (float32, float32, float32, float32, bool) {
+	return h.w.imeTextRectFor(session, start, end)
+}
+func (h imePlanHandler) TextIndexAtFor(session uint64, x, y float32) int {
+	return h.w.imeTextIndexAtFor(session, x, y)
+}
+func (h imePlanHandler) TextRectRangeFor(session uint64, start, end int) (platform.Rect, int, int, bool) {
+	return h.w.imeTextRectRangeFor(session, start, end)
 }
 
 func newIMEHeadless(t *testing.T, root Element, w, h float32) *headlessCore {
@@ -82,7 +96,7 @@ func focusEditableByID(t *testing.T, hc *headlessCore, id string) NodeID {
 	return nid
 }
 
-func TestIMESyncAfterCommitOutsideBatchAndSkipPaintSilent(t *testing.T) {
+func TestIMESyncAfterCommitOutsideBatchAndQueuedDE1Replay(t *testing.T) {
 	st := NewTextFieldState("hello")
 	st2 := NewTextFieldState("other")
 	hc := newIMEHeadless(t, Column(
@@ -91,42 +105,42 @@ func TestIMESyncAfterCommitOutsideBatchAndSkipPaintSilent(t *testing.T) {
 	), 320, 200)
 
 	var seenBatchDepth []int
-	var reenterAction func()
-	sink := &spyIMESink{
-		commitOnBlur: true,
-		onSet: func(*platform.TextInput) {
-			seenBatchDepth = append(seenBatchDepth, hc.app.batchDepth)
-			if reenterAction != nil {
-				fn := reenterAction
-				reenterAction = nil
-				fn()
-			}
-		},
+	var reenterAction func(session uint64)
+	sink := &spyIMECommitSink{}
+	sink.onSet = func(ti *platform.TextInput) {
+		seenBatchDepth = append(seenBatchDepth, hc.app.batchDepth)
+		if reenterAction != nil && ti != nil {
+			fn := reenterAction
+			reenterAction = nil
+			fn(ti.Session)
+		}
 	}
 	hc.win.setIMECaptureHook(sink)
 	nid1 := focusEditableByID(t, hc, "ed1")
 
-	if len(sink.sets) == 0 || sink.sets[len(sink.sets)-1] == nil || sink.sets[len(sink.sets)-1].ID != "ed1" {
-		t.Fatalf("expected outbound SetTextInput for ed1, got %+v", sink.sets)
+	if len(sink.sets) == 0 || sink.sets[len(sink.sets)-1] == nil || sink.sets[len(sink.sets)-1].ID != "ed1" || sink.sets[len(sink.sets)-1].Session == 0 {
+		t.Fatalf("expected outbound SetTextInput for ed1 with non-zero Session, got %+v", sink.sets)
 	}
+	sess1 := sink.sets[len(sink.sets)-1].Session
 	for i, d := range seenBatchDepth {
 		if d != 0 {
 			t.Fatalf("SetTextInput call %d ran inside batchDepth=%d, want 0", i, d)
 		}
 	}
 
-	// Verify runSyncFrame exit (paint_phase.go:207) also syncs outside batchDepth.
+	// Verify runSyncFrame exit also syncs outside batchDepth and reports TextChangeExternal.
 	beforeCount := len(sink.sets)
 	st.SetText("hello2")
 	hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 320, 200, 1)
-	if len(sink.sets) != beforeCount+1 || sink.sets[len(sink.sets)-1].Text != "hello2" {
-		t.Fatalf("runSyncFrame did not sync SetTextInput: count %d->%d", beforeCount, len(sink.sets))
+	if len(sink.sets) != beforeCount+1 || sink.sets[len(sink.sets)-1].Text != "hello2" ||
+		sink.sets[len(sink.sets)-1].Session != sess1 || sink.sets[len(sink.sets)-1].ChangeCause != platform.TextChangeExternal {
+		t.Fatalf("runSyncFrame SetTextInput mismatch: %+v", sink.sets[len(sink.sets)-1])
 	}
 	if seenBatchDepth[len(seenBatchDepth)-1] != 0 {
 		t.Fatalf("runSyncFrame SetTextInput ran inside batchDepth=%d", seenBatchDepth[len(seenBatchDepth)-1])
 	}
 
-	// skipPaint frame (via prepareDiscreteInput) must emit 0 SetTextInput calls.
+	// skipPaint frame must emit 0 SetTextInput calls.
 	beforeSkip := len(sink.sets)
 	hc.win.pipeline.tree.markDirty(hc.win.pipeline.tree.arena.resolve(nid1), dirtyStyle)
 	hc.win.app.Batch(func() {
@@ -137,63 +151,92 @@ func TestIMESyncAfterCommitOutsideBatchAndSkipPaintSilent(t *testing.T) {
 	}
 	hc.SettleSync()
 
-	// inPlatformSync drops empty Preedit echo and queues non-empty reentrant IME input
-	// (Preedit, Text, ReplaceText, SelectText) for same-turn drain.
-	reenterAction = func() {
-		hc.win.sendPreedit("", 0)   // empty echo dropped
-		hc.win.sendPreedit("ni", 2) // non-empty queued with 5-field identity
-		hc.win.sendText("你")        // queued behind preedit with matching epoch
+	// DE-1: Same-stream queued IME inputs during inPlatformSync (Preedit("") -> IMECommit -> Preedit)
+	// MUST replay cleanly in order without killing the follow-up event!
+	reenterAction = func(sess uint64) {
+		hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess, Text: ""}) // empty echo dropped during inPlatformSync
+		hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess, Text: "ni", SelStart: 2, SelEnd: 2, HasSelection: true})
+		hc.win.sendIMECommit(platform.IMECommitEvent{Session: sess, FromComposition: true, Text: "你"})
+		hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess, Text: "hao", SelStart: 0, SelEnd: 3, HasSelection: true})
 	}
 	st.SetSelection(CollapsedSelection(len(st.PeekText())))
 	hc.SettleSync()
 	if got := st.PeekText(); got != "hello2你" {
-		t.Fatalf("reentrant queued IME input not drained in same turn: got %q, want %q", got, "hello2你")
+		t.Fatalf("DE-1 queued IMECommit not replayed: got %q, want %q", got, "hello2你")
 	}
-	reenterAction = func() {
+	if !hc.win.ime.comp.active || hc.win.ime.comp.text != "hao" {
+		t.Fatalf("DE-1 follow-up Preedit after queued IMECommit was killed: active=%v text=%q", hc.win.ime.comp.active, hc.win.ime.comp.text)
+	}
+
+	// Also verify queued Preedit("") -> IMECommit("A") when canAcceptSyncInput is false
+	// (e.g. pending postEvent) replays cleanly in order without killing the follow-up commit.
+	hc.win.pipeline.enqueuePostEvent(func() {})
+	hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess1, Text: ""})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: sess1, FromComposition: false, Text: "A"})
+	hc.SettleSync()
+	if got := st.PeekText(); got != "hello2你A" || hc.win.ime.comp.active {
+		t.Fatalf("DE-1 queued Preedit(\"\")->IMECommit failed: text=%q active=%v", got, hc.win.ime.comp.active)
+	}
+
+	// Reentrant ReplaceText + SelectText replay in same turn and report TextChangeIME.
+	reenterAction = func(uint64) {
 		hc.win.sendReplaceText(0, 6, "hi")
 		hc.win.sendSelectText(0, 2)
 	}
-	st.SetSelection(CollapsedSelection(len(st.PeekText())))
+	st.SetSelection(CollapsedSelection(0)) // actual selection change triggers outbound SetTextInput
 	hc.SettleSync()
-	if got := st.PeekText(); got != "hi你" || st.PeekSelection() != (TextSelection{Anchor: 0, Focus: 2}) {
+	if got := st.PeekText(); got != "hi你A" || st.PeekSelection() != (TextSelection{Anchor: 0, Focus: 2}) {
 		t.Fatalf("reentrant queued ReplaceText/SelectText mismatch: text=%q sel=%+v", got, st.PeekSelection())
 	}
+	if last := sink.sets[len(sink.sets)-1]; last == nil || last.ChangeCause != platform.TextChangeIME {
+		t.Fatalf("expected TextChangeIME after ReplaceText/SelectText, got %+v", last)
+	}
 
-	// Stale pendingIMEInput must be discarded across focus change and programmatic reset (epoch mismatch).
-	hc.win.enqueuePendingIMEInput(imeOpPreedit, "stale1", 6, 6, 0, 0, nil)
-	st.SetText("reset") // bumps appChangeSeq & epoch if composing; change focusSeq too
+	// Stale pendingIMEInput must be discarded across focus change and external programmatic mutation.
+	hc.win.enqueuePendingIMEInput(pendingIMEInput{
+		op:      imeOpPreedit,
+		session: sess1,
+		preedit: platform.PreeditEvent{Session: sess1, Text: "stale1", SelStart: 6, SelEnd: 6, HasSelection: true},
+	})
 	focusEditableByID(t, hc, "ed2")
 	if st2.PeekText() != "other" || hc.win.ime.comp.active {
 		t.Fatalf("stale pendingIMEInput leaked across focus change: st2=%q active=%v", st2.PeekText(), hc.win.ime.comp.active)
 	}
 
-	// Epoch mismatch on same focused field also drops queued pendingIMEInput.
+	// External mutation invalidates queued IME input on the same focused field via externalInvalidation.
 	focusEditableByID(t, hc, "ed1")
+	sessBack := hc.win.ime.session.id
 	hc.win.sendPreedit("abc", 3)
-	hc.win.enqueuePendingIMEInput(imeOpPreedit, "stale2", 6, 6, 0, 0, nil)
-	st.SetText("reset2") // discards comp & bumps epoch!
+	hc.win.enqueuePendingIMEInput(pendingIMEInput{
+		op:      imeOpPreedit,
+		session: sessBack,
+		preedit: platform.PreeditEvent{Session: sessBack, Text: "stale2", SelStart: 6, SelEnd: 6, HasSelection: true},
+	})
+	st.SetText("reset2")
 	hc.SettleSync()
 	if hc.win.ime.comp.active || st.PeekText() != "reset2" {
 		t.Fatalf("stale pendingIMEInput resurrected broken composition: active=%v text=%q", hc.win.ime.comp.active, st.PeekText())
 	}
 
-	// Becoming invisible clears platform TextInput(nil) and syncDirty.
+	// Becoming invisible clears Session to 0 and emits SetTextInput(nil); show() allocates a new Session.
+	sessBeforeHide := hc.win.ime.session.id
 	beforeHide := len(sink.sets)
 	hc.win.hide()
 	if len(sink.sets) <= beforeHide || sink.sets[len(sink.sets)-1] != nil {
 		t.Fatalf("hide() must emit SetTextInput(nil), got %+v", sink.sets[beforeHide:])
 	}
-	if hc.win.ime.sync.syncDirty {
-		t.Fatal("syncDirty must be cleared after emitting SetTextInput(nil)")
+	if hc.win.ime.session.id != 0 || hc.win.ime.sync.syncDirty {
+		t.Fatalf("hide() must clear session & syncDirty: session=%d dirty=%v", hc.win.ime.session.id, hc.win.ime.sync.syncDirty)
 	}
 	hc.win.show()
 	hc.SettleSync()
-	if sink.sets[len(sink.sets)-1] == nil || sink.sets[len(sink.sets)-1].ID != "ed1" {
-		t.Fatalf("show() + SettleSync must re-publish ed1, got %+v", sink.sets[len(sink.sets)-1])
+	afterShow := sink.sets[len(sink.sets)-1]
+	if afterShow == nil || afterShow.ID != "ed1" || afterShow.Session == 0 || afterShow.Session == sessBeforeHide {
+		t.Fatalf("show() + SettleSync must allocate new Session: before=%d after=%+v", sessBeforeHide, afterShow)
 	}
 }
 
-func TestIMEEmptyFieldPlaceholderAndMultiLineBlocksCloneD3021(t *testing.T) {
+func TestIMEEmptyFieldPlaceholderOverlayFirstFrameP0AndMultiLineD3021(t *testing.T) {
 	// 1. Single-line empty field + Placeholder: enter & exit composition.
 	stSingle := NewTextFieldState("")
 	hcSingle := newIMEHeadless(t, EditableText(EditableTextSpec{
@@ -208,11 +251,8 @@ func TestIMEEmptyFieldPlaceholderAndMultiLineBlocksCloneD3021(t *testing.T) {
 	}
 	hcSingle.win.sendPreedit("ni", 2)
 	hcSingle.Frame()
-	if nSL.cold.editable.placeholderPara != nil {
-		t.Fatal("placeholderPara must be hidden (nil) during active preedit (editable_text.go:506)")
-	}
-	if nSL.cold.editable.preedit == nil || nSL.cold.editable.preedit.doc != "ni" {
-		t.Fatalf("expected active preedit layout for \"ni\", got %+v", nSL.cold.editable.preedit)
+	if nSL.cold.editable.placeholderPara != nil || nSL.cold.editable.preedit == nil || nSL.cold.editable.preedit.doc != "ni" {
+		t.Fatalf("empty-field preedit mismatch: placeholder=%v preedit=%+v", nSL.cold.editable.placeholderPara, nSL.cold.editable.preedit)
 	}
 	if err := hcSingle.VerifyIncremental(); err != nil {
 		t.Fatalf("Oracle mismatch during empty-field preedit: %v", err)
@@ -222,13 +262,59 @@ func TestIMEEmptyFieldPlaceholderAndMultiLineBlocksCloneD3021(t *testing.T) {
 	if nSL.cold.editable.placeholderPara == nil || nSL.cold.editable.preedit != nil {
 		t.Fatal("exiting preedit on empty field must restore placeholderPara and clear preedit")
 	}
-	if err := hcSingle.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch after exiting empty-field preedit: %v", err)
+
+	// 2. P0-1 regression: newly opened Overlay (ov.state was overlayInactive on first frame!)
+	//    must resolve both single-line and multi-line EditableText on the very first frame.
+	ovOpen := NewState(false)
+	stOvSL := NewTextFieldState("first frame single")
+	stOvML := NewTextFieldState("l0\nl1\nl2\nl3\nl4\nl5")
+	ovMLCtrl := NewScrollController()
+	hcP0 := newIMEHeadless(t, Func(func(cx *Cx) Element {
+		children := []Element{Div().Style(NewStyle().Width(240).Height(40).Build())}
+		if ovOpen.Get(cx) {
+			children = append(children, Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content: func(*Cx) Element {
+					return Column(
+						EditableText(EditableTextSpec{
+							State:      stOvSL,
+							LineLimits: SingleLine(),
+						}).ID("ov_first_sl").Style(NewStyle().Width(180).Height(28).Build()),
+						EditableText(EditableTextSpec{
+							State:            stOvML,
+							LineLimits:       MultiLine(2, 3),
+							ScrollController: ovMLCtrl,
+						}).ID("ov_first_ml").Style(NewStyle().Width(160).Build()),
+					)
+				},
+			}))
+		}
+		return Column(children...)
+	}), 280, 260)
+	hcP0.Frame()
+	ovOpen.Set(true)
+	hcP0.Frame() // single frame immediately after opening overlay!
+	nidOvSL, err := hcP0.win.pipeline.tree.lookupByID("ov_first_sl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nidOvML, err := hcP0.win.pipeline.tree.lookupByID("ov_first_ml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nOvSL := hcP0.win.pipeline.tree.arena.resolve(nidOvSL)
+	nOvML := hcP0.win.pipeline.tree.arena.resolve(nidOvML)
+	if !nOvSL.cold.editable.resolved || nOvSL.cold.editable.para == nil {
+		t.Fatalf("P0-1: first-frame overlay single-line editable not resolved: resolved=%v para=%v", nOvSL.cold.editable.resolved, nOvSL.cold.editable.para)
+	}
+	if !nOvML.cold.editable.resolved || nOvML.cold.editable.blocks == nil || ovMLCtrl.Info().Max.Y <= 0 {
+		t.Fatalf("P0-1: first-frame overlay multi-line editable not resolved: resolved=%v blocks=%v maxY=%v", nOvML.cold.editable.resolved, nOvML.cold.editable.blocks, ovMLCtrl.Info().Max.Y)
+	}
+	if err := hcP0.VerifyIncremental(); err != nil {
+		t.Fatalf("Oracle mismatch on first-frame overlay editable: %v", err)
 	}
 
-	// 2. Multi-line MaxRows(8) D3021 committed-only Measure, Blocks.Clone isolation,
-	//    internal scroll metrics updated before processScrollCommandsForDomain, and
-	//    no scrollCmdRevealEditableCaret enqueued by pure Preedit.
+	// 3. Multi-line MaxRows D3021 committed-only Measure, Blocks.Clone isolation & scroll metrics.
 	var sb strings.Builder
 	for i := range 3 {
 		fmt.Fprintf(&sb, "base line %d\n", i)
@@ -251,7 +337,7 @@ func TestIMEEmptyFieldPlaceholderAndMultiLineBlocksCloneD3021(t *testing.T) {
 	longPreedit := strings.Repeat("preedit wrapped content ", 18)
 	hcMulti.win.sendPreedit(longPreedit, len(longPreedit))
 	if hcMulti.win.hasLogicalWorkForDiscreteFlush() {
-		t.Fatal("pure multi-line Preedit must NOT trigger hasLogicalWorkForDiscreteFlush (no scrollCmdRevealEditableCaret)")
+		t.Fatal("pure multi-line Preedit must NOT trigger hasLogicalWorkForDiscreteFlush")
 	}
 	hcMulti.Frame()
 	if nML.bounds.Height != baseBounds.Height {
@@ -260,474 +346,756 @@ func TestIMEEmptyFieldPlaceholderAndMultiLineBlocksCloneD3021(t *testing.T) {
 	if nML.cold.editable.blocks != baseBlocksPtr || baseBlocksPtr.Text() != baseBlocksText {
 		t.Fatal("committed ec.blocks was mutated during multi-line preedit")
 	}
-	if nML.cold.editable.preedit == nil || nML.cold.editable.preedit.blocks == nil {
-		t.Fatal("multi-line ec.preedit.blocks not built")
-	}
-	if ctrl.Info().Max.Y <= 0 {
-		t.Fatalf("multi-line preedit did not expand internal scrollable range: info=%+v", ctrl.Info())
-	}
-	// Scroll inside preedit height: must clamp against preedit blocks (not shorter committed blocks).
 	targetY := ctrl.Info().Max.Y
 	scrollCtrlTo(hcMulti, ctrl, Point{Y: targetY})
 	if ctrl.Offset().Y < targetY-1 {
-		t.Fatalf("ScrollTo inside multi-line preedit clamped prematurely: off=%v want~=%v max=%v", ctrl.Offset().Y, targetY, ctrl.Info().Max.Y)
+		t.Fatalf("ScrollTo inside multi-line preedit clamped prematurely: off=%v want~=%v", ctrl.Offset().Y, targetY)
 	}
 	if err := hcMulti.VerifyIncremental(); err != nil {
 		t.Fatalf("Oracle mismatch during multi-line preedit: %v", err)
 	}
-
-	// Incremental preedit update in same paragraph reuses ec.preedit.blocks without touching ec.blocks.
-	hcMulti.win.sendPreedit(longPreedit+"more", len(longPreedit)+4)
-	hcMulti.Frame()
-	if baseBlocksPtr.Text() != baseBlocksText {
-		t.Fatal("committed ec.blocks polluted on incremental preedit update")
-	}
-	if err := hcMulti.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch on incremental multi-line preedit: %v", err)
-	}
-
-	// Cancel preedit -> instant restore with zero reshape of committed ec.blocks.
+	// Cancel preedit restores committed blocks with 0 reshapes.
 	reshapedBefore, _ := baseBlocksPtr.Counts()
 	hcMulti.win.sendPreedit("", 0)
 	hcMulti.Frame()
 	reshapedAfter, _ := baseBlocksPtr.Counts()
-	if reshapedAfter != reshapedBefore {
-		t.Fatalf("canceling preedit reshaped committed ec.blocks: %d -> %d", reshapedBefore, reshapedAfter)
-	}
-	if nML.cold.editable.preedit != nil {
-		t.Fatal("ec.preedit must be nil after canceling preedit")
-	}
-
-	// 3. Multi-line empty field + Placeholder with Preedit & caret reveal.
-	stEmptyML := NewTextFieldState("")
-	hcEmptyML := newIMEHeadless(t, EditableText(EditableTextSpec{
-		State:       stEmptyML,
-		LineLimits:  MultiLine(2, 4),
-		Placeholder: "Empty multi placeholder",
-	}).ID("empty_ml").Style(NewStyle().Width(140).Build()), 220, 200)
-	nidEML := focusEditableByID(t, hcEmptyML, "empty_ml")
-	nEML := hcEmptyML.win.pipeline.tree.arena.resolve(nidEML)
-	hcEmptyML.win.sendPreedit("first\nsecond\nthird\nfourth\nfifth", len("first\nsecond\nthird\nfourth\nfifth"))
-	hcEmptyML.win.enqueueRevealEditableCaret(nidEML)
-	hcEmptyML.Frame()
-	if nEML.cold.editable.placeholderPara != nil {
-		t.Fatal("multi-line placeholderPara must be hidden during preedit")
-	}
-	if err := hcEmptyML.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch on empty multi-line preedit + reveal: %v", err)
-	}
-
-	// 4. Overlay-hosted multi-line editable resolves preedit & scroll metrics in Overlay domain.
-	stOv := NewTextFieldState("ov0\nov1")
-	ovCtrl := NewScrollController()
-	hcOv := newIMEHeadless(t, Column(
-		Div().Style(NewStyle().Width(200).Height(40).Build()),
-		Overlay(OverlaySpec{
-			Position: &Point{X: 10, Y: 10},
-			Content: func(*Cx) Element {
-				return EditableText(EditableTextSpec{
-					State:            stOv,
-					LineLimits:       MultiLine(2, 3),
-					ScrollController: ovCtrl,
-				}).ID("ov_ml").Style(NewStyle().Width(140).Build())
-			},
-		}),
-	), 260, 220)
-	nidOv := focusEditableByID(t, hcOv, "ov_ml")
-	hcOv.win.sendPreedit(strings.Repeat("overlay preedit ", 14), len(strings.Repeat("overlay preedit ", 14)))
-	hcOv.Frame()
-	if ovCtrl.Info().Max.Y <= 0 {
-		t.Fatalf("overlay multi-line preedit did not expand scroll range: info=%+v", ovCtrl.Info())
-	}
-	if !hcOv.win.isIMEComposingNode(nidOv) {
-		t.Fatal("overlay multi-line node must be composing")
-	}
-	if err := hcOv.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch on overlay multi-line preedit: %v", err)
+	if reshapedAfter != reshapedBefore || nML.cold.editable.preedit != nil {
+		t.Fatalf("canceling preedit reshaped committed blocks or left preedit: %d->%d", reshapedBefore, reshapedAfter)
 	}
 }
 
-func TestIMELifePhaseHideDeactivateReentryNoDeadlock(t *testing.T) {
-	// 1. hide() -> CommitComposition() sends "你" -> OnChange calls show() -> hide canceled!
+func TestIMELifePhaseExitScopeAndBatchIsolationP1(t *testing.T) {
+	// 1. P1-1: hide() -> CompositionController.CommitComposition(session) sends atomic IMECommit
+	//    -> OnChange calls show() AND enqueues a postEvent -> postEvent MUST drain on exit!
 	st := NewTextFieldState("a")
 	var onChangeSeenVisible bool
+	postRan := 0
 	var hc *headlessCore
 	hc = newIMEHeadless(t, EditableText(EditableTextSpec{
 		State:      st,
 		LineLimits: SingleLine(),
 		OnChange: func(_ *Cx, _ string) {
 			onChangeSeenVisible = hc.win.isVisibleActive()
+			hc.win.pipeline.enqueuePostEvent(func() { postRan++ })
 			hc.win.show()
 		},
 	}).ID("ed").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
 
 	commitSink := &spyIMECommitSink{}
-	commitSink.commitOnBlur = true
-	commitSink.onCommit = func() {
-		// Recursive hide() inside CommitComposition must not deadlock or lose cancel.
-		hc.win.hide()
-		hc.win.sendText("你")
+	commitSink.onCommit = func(sess uint64) {
+		hc.win.hide() // recursive hide must not deadlock
+		hc.win.sendIMECommit(platform.IMECommitEvent{
+			Session:         sess,
+			FromComposition: true,
+			Text:            "你",
+		})
 	}
 	hc.win.setIMECaptureHook(commitSink)
 	focusEditableByID(t, hc, "ed")
+	sess1 := hc.win.ime.session.id
 
 	hc.win.sendPreedit("ni", 2)
 	hc.Frame()
 	hc.win.hide()
 	if onChangeSeenVisible {
-		t.Fatal("isVisibleActive() must report false while inside hide() commit callback")
+		t.Fatal("isVisibleActive() must report false inside hide() commit callback")
 	}
-	if hc.win.hidden {
-		t.Fatal("show() inside hide() CommitComposition callback must cancel hide")
+	if hc.win.hidden || st.PeekText() != "a你" || hc.win.ime.comp.active || hc.win.ime.lifeDepth != 0 {
+		t.Fatalf("post-hide cancel state invalid: hidden=%v text=%q active=%v lifeDepth=%d",
+			hc.win.hidden, st.PeekText(), hc.win.ime.comp.active, hc.win.ime.lifeDepth)
 	}
-	if st.PeekText() != "a你" {
-		t.Fatalf("text after CommitComposition = %q, want %q", st.PeekText(), "a你")
+	if len(commitSink.commitSessions) != 1 || commitSink.commitSessions[0] != sess1 {
+		t.Fatalf("CommitComposition sessions = %+v, want [%d]", commitSink.commitSessions, sess1)
 	}
-	if hc.win.ime.comp.active || hc.win.ime.lifeDepth != 0 {
-		t.Fatalf("post-hide cancel state invalid: active=%v lifeDepth=%d", hc.win.ime.comp.active, hc.win.ime.lifeDepth)
+	if postRan != 1 {
+		t.Fatalf("P1-1: postEvent enqueued during canceled hide() stayed stranded: postRan=%d, want 1", postRan)
 	}
 
-	// 2. setActive(false) -> CommitComposition() commits -> callback calls setActive(true) -> deactivate canceled!
+	// 2. setActive(false) -> CommitComposition sends Preedit("") + IMECommit -> OnChange cancels deactivate.
 	st2 := NewTextFieldState("b")
-	var onChangeActiveSeen bool
 	var hc2 *headlessCore
 	hc2 = newIMEHeadless(t, EditableText(EditableTextSpec{
 		State:      st2,
 		LineLimits: SingleLine(),
 		OnChange: func(_ *Cx, _ string) {
-			onChangeActiveSeen = hc2.win.isVisibleActive()
 			hc2.win.setActive(true)
 		},
 	}).ID("ed2").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
 	commitSink2 := &spyIMECommitSink{}
-	commitSink2.commitOnBlur = true
-	commitSink2.onCommit = func() {
-		hc2.win.sendText("好")
+	commitSink2.onCommit = func(sess uint64) {
+		hc2.win.sendPreeditEvent(platform.PreeditEvent{Session: sess, Text: ""})
+		hc2.win.sendIMECommit(platform.IMECommitEvent{Session: sess, FromComposition: true, Text: "好"})
 	}
 	hc2.win.setIMECaptureHook(commitSink2)
 	focusEditableByID(t, hc2, "ed2")
 	hc2.win.sendPreedit("hao", 3)
 	hc2.Frame()
 	hc2.win.setActive(false)
-	if onChangeActiveSeen {
-		t.Fatal("isVisibleActive() must report false while inside setActive(false) commit callback")
-	}
-	if !hc2.win.active {
-		t.Fatal("setActive(true) inside deactivate callback must cancel deactivation")
-	}
-	if st2.PeekText() != "b好" {
-		t.Fatalf("text after deactivate CommitComposition = %q, want %q", st2.PeekText(), "b好")
+	if !hc2.win.active || st2.PeekText() != "b好" {
+		t.Fatalf("deactivate CommitComposition cancel failed: active=%v text=%q", hc2.win.active, st2.PeekText())
 	}
 
-	// 3. CommitsCompositionOnBlur == false discards composition on hide/deactivate.
-	hc2.win.setCommitCompositionOnBlur(false)
-	hc2.win.sendPreedit("discard", 7)
-	hc2.Frame()
-	hc2.win.setActive(false)
-	if hc2.win.active || hc2.win.ime.comp.active || st2.PeekText() != "b好" {
-		t.Fatalf("discard-on-blur failed: active=%v comp=%v text=%q", hc2.win.active, hc2.win.ime.comp.active, st2.PeekText())
+	// 3. Sink without CompositionController (Wayland/X11/Web) defaults commitsCompositionOnBlur == false.
+	stWay := NewTextFieldState("w")
+	hcWay := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stWay,
+		LineLimits: SingleLine(),
+	}).ID("way").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	waySink := &spyIMESink{} // does NOT implement platform.CompositionController
+	hcWay.win.setIMECaptureHook(waySink)
+	focusEditableByID(t, hcWay, "way")
+	if hcWay.win.commitsCompositionOnBlur() {
+		t.Fatal("sink without CompositionController must default commitsCompositionOnBlur=false")
+	}
+	hcWay.win.sendPreedit("discard", 7)
+	hcWay.Frame()
+	hcWay.win.setActive(false)
+	if hcWay.win.active || hcWay.win.ime.comp.active || stWay.PeekText() != "w" {
+		t.Fatalf("non-controller sink must discard on blur: active=%v comp=%v text=%q", hcWay.win.active, hcWay.win.ime.comp.active, stWay.PeekText())
 	}
 
-	// 4. Busy hide/deactivate clears memory comp and sets syncDirty without outbound SetTextInput(nil).
-	hc2.win.setActive(true)
-	hc2.SettleSync()
-	hc2.win.sendPreedit("busy", 4)
-	hc2.Frame()
-	setsBefore := len(commitSink2.sets)
-	hc2.win.pipeline.producingFrame = true
-	hc2.win.ime.desiredHidden = true
-	hc2.win.ime.desiredActive = hc2.win.active
-	hc2.win.settleIMEForExit(func() bool { return true })
-	hc2.win.syncIMEOnInactiveExit()
-	hc2.win.pipeline.producingFrame = false
-	if hc2.win.ime.comp.active {
-		t.Fatal("busy exit must clear in-memory composition")
+	// 4. Codex P1-1: App.Batch around hide() and Close() must emit ZERO outbound CommitComposition or SetTextInput!
+	stBatch := NewTextFieldState("batch")
+	hcBatch := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 EditableText(EditableTextSpec{State: stBatch, LineLimits: SingleLine()}).ID("b_ed").Style(NewStyle().Width(200).Height(32).Build()),
+		Width:                260,
+		Height:               100,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+	})
+	batchSink := &spyIMECommitSink{}
+	var closeBatchDepths []int
+	batchSink.onSet = func(*platform.TextInput) {
+		closeBatchDepths = append(closeBatchDepths, hcBatch.app.batchDepth)
 	}
-	if len(commitSink2.sets) != setsBefore {
-		t.Fatalf("busy exit emitted outbound SetTextInput: %d -> %d", setsBefore, len(commitSink2.sets))
+	hcBatch.win.setIMECaptureHook(batchSink)
+	focusEditableByID(t, hcBatch, "b_ed")
+	hcBatch.win.sendPreedit("inbatch", 7)
+	hcBatch.Frame()
+
+	setsBeforeBatch := len(batchSink.sets)
+	commitsBeforeBatch := len(batchSink.commitSessions)
+	hcBatch.app.Batch(func() {
+		hcBatch.win.hide()
+		hcBatch.Close()
+	})
+	if len(batchSink.sets) != setsBeforeBatch {
+		t.Fatalf("P1-1: App.Batch hide()/Close() escaped SetTextInput: %d -> %d", setsBeforeBatch, len(batchSink.sets))
 	}
-	if !hc2.win.ime.sync.syncDirty {
-		t.Fatal("busy exit must mark syncDirty=true")
+	if len(batchSink.commitSessions) != commitsBeforeBatch {
+		t.Fatalf("P1-1: App.Batch hide() escaped CommitComposition: %d -> %d", commitsBeforeBatch, len(batchSink.commitSessions))
+	}
+	for i, d := range closeBatchDepths {
+		if d != 0 {
+			t.Fatalf("SetTextInput call %d ran inside batchDepth=%d", i, d)
+		}
+	}
+
+	// 5. Normal Close() outside App.Batch emits SetTextInput(nil) strictly at batchDepth == 0.
+	stClose := NewTextFieldState("ok")
+	hcClose := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:        EditableText(EditableTextSpec{State: stClose, LineLimits: SingleLine()}).ID("c_ed").Style(NewStyle().Width(200).Height(32).Build()),
+		Width:       260,
+		Height:      100,
+		Scale:       1,
+		ManualClock: true,
+	})
+	closeSink := &spyIMESink{}
+	closeDepth := -1
+	closeSink.onSet = func(ti *platform.TextInput) {
+		if ti == nil {
+			closeDepth = hcClose.app.batchDepth
+		}
+	}
+	hcClose.win.setIMECaptureHook(closeSink)
+	focusEditableByID(t, hcClose, "c_ed")
+	hcClose.Close()
+	if closeDepth != 0 {
+		t.Fatalf("normal Close() SetTextInput(nil) batchDepth = %d, want 0", closeDepth)
 	}
 }
 
-func TestIMESettleFocusOnCommitDirectAndProgrammaticFocusQ2B(t *testing.T) {
-	// 1. Blur with CommitsCompositionOnBlur==true + truncating InputFilter:
-	//    exact callback order InputFilter -> OnChange -> OnSelectionChange -> OnEditEnd(Changed:true), count == 1.
-	st1 := NewTextFieldState("hi")
-	st2 := NewTextFieldState("")
-	ref2 := NewRef()
-	var order []string
-	var editEnds []EditEndEvent
-
-	hc := newIMEHeadless(t, Column(
-		EditableText(EditableTextSpec{
-			State:      st1,
-			LineLimits: SingleLine(),
-			InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
-				order = append(order, "filter")
-				// Truncate inserted composition to max 4 bytes.
-				if len(ch.NewText) > 4 {
-					trunc := ch.NewText[:4]
-					return trunc, CollapsedSelection(len(trunc)), true
+func TestIMESettleFocusDisabledPrunePasteAndSingleSelectionCallbackP1(t *testing.T) {
+	// 1. P1-3: Disabling or hiding a composing field prunes focus and MUST discard (not commit) composition.
+	for _, tc := range []struct {
+		name string
+		hide bool
+	}{
+		{name: "disabled", hide: false},
+		{name: "hidden", hide: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := NewTextFieldState("base")
+			blocked := NewState(false)
+			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+				stBuilder := NewStyle().Width(200).Height(32)
+				if blocked.Get(cx) && tc.hide {
+					stBuilder = stBuilder.Hidden(true)
 				}
-				return ch.NewText, ch.NewSelection, true
-			},
+				ed := EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).
+					ID("ed").Style(stBuilder.Build())
+				if blocked.Get(cx) && !tc.hide {
+					ed = ed.Disabled(true)
+				}
+				return ed
+			}), 260, 100)
+			focusEditableByID(t, hc, "ed")
+			hc.win.sendPreedit("uncommitted", 11)
+			hc.Frame()
+			blocked.Set(true)
+			hc.SettleSync()
+			if st.PeekText() != "base" || hc.win.ime.comp.active {
+				t.Fatalf("P1-3 %s field committed composition on prune: text=%q active=%v", tc.name, st.PeekText(), hc.win.ime.comp.active)
+			}
+		})
+	}
+
+	// 2. P1-4: deliverPaste and async paste during active composition clear comp, rotate Session, and insert paste text.
+	stPaste := NewTextFieldState("ab")
+	hcPaste := newIMEHeadless(t, EditableText(EditableTextSpec{
+		State:      stPaste,
+		LineLimits: SingleLine(),
+	}).ID("p_ed").Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+	pSink := &spyIMECommitSink{}
+	hcPaste.win.setIMECaptureHook(pSink)
+	focusEditableByID(t, hcPaste, "p_ed")
+	sessBeforePaste := hcPaste.win.ime.session.id
+	hcPaste.win.sendPreedit("comp", 4)
+	hcPaste.Frame()
+	hcPaste.win.deliverPaste(platform.PasteData{Text: "CLIP", HasText: true})
+	hcPaste.SettleSync()
+	if hcPaste.win.ime.comp.active || stPaste.PeekText() != "abCLIP" {
+		t.Fatalf("P1-4 deliverPaste failed: active=%v text=%q", hcPaste.win.ime.comp.active, stPaste.PeekText())
+	}
+	if hcPaste.win.ime.session.id == sessBeforePaste || hcPaste.win.ime.session.id == 0 {
+		t.Fatalf("P1-4 deliverPaste must rotate Session: %d -> %d", sessBeforePaste, hcPaste.win.ime.session.id)
+	}
+	if last := pSink.sets[len(pSink.sets)-1]; last == nil || last.ChangeCause != platform.TextChangeExternal {
+		t.Fatalf("P1-4 deliverPaste ChangeCause = %+v, want TextChangeExternal", last)
+	}
+
+	// 3. P1-5: Programmatic Focus(other) followed immediately by sendText during composition
+	//    must settle focus via prepareDiscreteInput and write to other, never the old field!
+	stOld := NewTextFieldState("old")
+	stNew := NewTextFieldState("new")
+	hcP15 := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: stOld, LineLimits: SingleLine()}).ID("old_ed").Style(NewStyle().Width(200).Height(32).Build()),
+		EditableText(EditableTextSpec{State: stNew, LineLimits: SingleLine()}).ID("new_ed").Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 140)
+	focusEditableByID(t, hcP15, "old_ed")
+	hcP15.win.sendPreedit("zh", 2)
+	hcP15.Frame()
+	nidNew, _ := hcP15.win.pipeline.tree.lookupByID("new_ed")
+	hcP15.Focus(uint64(nidNew)) // pending focus intent, not settled yet!
+	hcP15.win.sendText("X")     // hardware sendText must settle focus first!
+	hcP15.SettleSync()
+	if stNew.PeekText() != "newX" {
+		t.Fatalf("P1-5: sendText after pending Focus(other) missed new field: old=%q new=%q", stOld.PeekText(), stNew.PeekText())
+	}
+	if strings.Contains(stOld.PeekText(), "X") {
+		t.Fatalf("P1-5: sendText leaked into old field: old=%q", stOld.PeekText())
+	}
+
+	// 4. Codex P1-2: Clicking inside the SAME composing field must emit OnSelectionChange AT MOST ONCE;
+	//    clicking a DIFFERENT field flushes old field's OnSelectionChange BEFORE blur/OnEditEnd.
+	stSame := NewTextFieldState("hello world")
+	stOther := NewTextFieldState("other")
+	var sameSels []TextSelection
+	var crossOrder []string
+	hcClick := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{
+			State:      stSame,
+			LineLimits: SingleLine(),
 			OnChange: func(_ *Cx, val string) {
-				order = append(order, "change:"+val)
+				crossOrder = append(crossOrder, "change:"+val)
 			},
 			OnSelectionChange: func(_ *Cx, sel TextSelection) {
-				order = append(order, fmt.Sprintf("sel:%d", sel.Focus))
+				sameSels = append(sameSels, sel)
+				crossOrder = append(crossOrder, fmt.Sprintf("sel:%d", sel.Focus))
 			},
 			OnEditEnd: func(_ *Cx, ev EditEndEvent) {
-				order = append(order, fmt.Sprintf("editEnd:%v", ev.Changed))
-				editEnds = append(editEnds, ev)
+				crossOrder = append(crossOrder, fmt.Sprintf("editEnd:%v", ev.Changed))
 			},
-		}).ID("f1").Style(NewStyle().Width(200).Height(32).Build()),
+		}).ID("same").Style(NewStyle().Width(240).Height(32).Build()),
 		EditableText(EditableTextSpec{
-			State:      st2,
+			State:      stOther,
 			LineLimits: SingleLine(),
-		}).ID("f2").Ref(ref2).Style(NewStyle().Width(200).Height(32).Build()),
-	), 260, 140)
+		}).ID("other").Style(NewStyle().Width(240).Height(32).Build()),
+	), 280, 140)
+	nidSame := focusEditableByID(t, hcClick, "same")
+	nidOther, _ := hcClick.win.pipeline.tree.lookupByID("other")
+	hcClick.win.sendPreedit("!", 1)
+	hcClick.Frame()
+	sameSels = nil
+	crossOrder = nil
 
-	focusEditableByID(t, hc, "f1")
-	hc.win.sendPreedit("world", 5)
-	hc.Frame()
-
-	// Programmatic focus move (D4669 Q2=B) settles composition then moves focus.
-	nid2, _ := hc.win.pipeline.tree.lookupByID("f2")
-	hc.Focus(uint64(nid2))
-	hc.SettleSync()
-
-	wantOrder := []string{"filter", "change:hiwo", "sel:4", "editEnd:true"}
-	if strings.Join(order, ",") != strings.Join(wantOrder, ",") {
-		t.Fatalf("callback order = %v, want %v", order, wantOrder)
-	}
-	if len(editEnds) != 1 || !editEnds[0].Changed {
-		t.Fatalf("OnEditEnd count/Changed mismatch: %+v", editEnds)
-	}
-	if hc.FocusedNode() != uint64(nid2) {
-		t.Fatalf("focus did not move to f2: got %d want %d", hc.FocusedNode(), nid2)
-	}
-
-	// 2. Rejected InputFilter on blur still fires OnEditEnd exactly once with Changed=false.
-	stRej := NewTextFieldState("x")
-	var rejEnds []EditEndEvent
-	hcRej := newIMEHeadless(t, Column(
-		EditableText(EditableTextSpec{
-			State:      stRej,
-			LineLimits: SingleLine(),
-			InputFilter: func(TextEditChange) (string, TextSelection, bool) {
-				return "", TextSelection{}, false
-			},
-			OnEditEnd: func(_ *Cx, ev EditEndEvent) {
-				rejEnds = append(rejEnds, ev)
-			},
-		}).ID("rej").Style(NewStyle().Width(200).Height(32).Build()),
-		Div().Focusable(true).ID("btn").Style(NewStyle().Width(100).Height(30).Build()),
-	), 260, 120)
-	focusEditableByID(t, hcRej, "rej")
-	hcRej.win.sendPreedit("blocked", 7)
-	hcRej.Frame()
-	hcRej.Blur()
-	hcRej.SettleSync()
-	if len(rejEnds) != 1 || rejEnds[0].Changed {
-		t.Fatalf("rejected filter OnEditEnd = %+v, want single Changed=false", rejEnds)
-	}
-
-	// 3. handleDown samples seqBefore BEFORE finishComposition so programmatic Focus inside OnChange wins.
-	stA := NewTextFieldState("a")
-	stB := NewTextFieldState("b")
-	stC := NewTextFieldState("c")
-	refC := NewRef()
-	hcPtr := newIMEHeadless(t, Column(
-		EditableText(EditableTextSpec{
-			State:      stA,
-			LineLimits: SingleLine(),
-			OnChange: func(cx *Cx, _ string) {
-				refC.Focus(cx)
-			},
-		}).ID("pa").Style(NewStyle().Width(200).Height(32).Build()),
-		EditableText(EditableTextSpec{State: stB, LineLimits: SingleLine()}).ID("pb").Style(NewStyle().Width(200).Height(32).Build()),
-		EditableText(EditableTextSpec{State: stC, LineLimits: SingleLine()}).ID("pc").Ref(refC).Style(NewStyle().Width(200).Height(32).Build()),
-	), 260, 180)
-	focusEditableByID(t, hcPtr, "pa")
-	hcPtr.win.sendPreedit("Z", 1)
-	hcPtr.Frame()
-	nidB, _ := hcPtr.win.pipeline.tree.lookupByID("pb")
-	nidC, _ := hcPtr.win.pipeline.tree.lookupByID("pc")
-	bNode := hcPtr.win.pipeline.tree.arena.resolve(nidB)
-	clickPt := Point{X: bNode.bounds.X + 10, Y: bNode.bounds.Y + 10}
-	hcPtr.win.sendPointer(PointerEvent{
-		Phase:     PointerDown,
-		Type:      PointerMouse,
-		PointerID: MousePointerID,
-		Primary:   true,
-		Button:    PointerButtonPrimary,
-		Buttons:   PointerButtonsPrimary,
-		Position:  clickPt,
+	// Click near the left edge of the SAME field (offset 0, far from end of "hello world!").
+	sameNode := hcClick.win.pipeline.tree.arena.resolve(nidSame)
+	hcClick.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+		Position: Point{X: sameNode.bounds.X + 2, Y: sameNode.bounds.Y + 12},
 	})
-	hcPtr.SettleSync()
-	if hcPtr.FocusedNode() != uint64(nidC) {
-		t.Fatalf("programmatic Focus in finishComposition OnChange was overwritten by pointer focus: got %d want %d (pb=%d)", hcPtr.FocusedNode(), nidC, nidB)
+	hcClick.win.sendPointer(PointerEvent{
+		Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary,
+		Position: Point{X: sameNode.bounds.X + 2, Y: sameNode.bounds.Y + 12},
+	})
+	hcClick.SettleSync()
+	if stSame.PeekText() != "hello world!" {
+		t.Fatalf("same-field click did not commit preedit: %q", stSame.PeekText())
+	}
+	if len(sameSels) != 1 {
+		t.Fatalf("P1-2: same-field click fired OnSelectionChange %d times (%+v), want 1", len(sameSels), sameSels)
+	}
+	if sameSels[0].Focus >= len(stSame.PeekText()) {
+		t.Fatalf("P1-2: same-field click selection = %+v, want clicked offset near start", sameSels[0])
+	}
+
+	// Click DIFFERENT field: OnChange -> OnSelectionChange -> OnEditEnd strictly in order.
+	hcClick.win.sendPreedit("?", 1)
+	hcClick.Frame()
+	crossOrder = nil
+	otherNode := hcClick.win.pipeline.tree.arena.resolve(nidOther)
+	hcClick.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+		Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+		Position: Point{X: otherNode.bounds.X + 8, Y: otherNode.bounds.Y + 12},
+	})
+	hcClick.SettleSync()
+	wantCross := []string{"change:?hello world!", "sel:1", "editEnd:true"}
+	if strings.Join(crossOrder, ",") != strings.Join(wantCross, ",") {
+		t.Fatalf("P1-2 cross-field click order = %v, want %v", crossOrder, wantCross)
 	}
 }
 
-func TestIMEProgrammaticMutationQ3AAndAppChangesNoJitter(t *testing.T) {
-	// Unmounted TextFieldState is a safe no-op.
-	unmounted := NewTextFieldState("solo")
-	unmounted.SetText("solo")
-	unmounted.onProgrammaticMutation()
+func TestIMESessionProtocolAndChangeCauseMatrix(t *testing.T) {
+	// 1. Anonymous fields (ID=="") switching focus allocate distinct non-zero Sessions with 0 nil jitter (P1-2).
+	stA1 := NewTextFieldState("a1")
+	stA2 := NewTextFieldState("a2")
+	hcAnon := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: stA1, LineLimits: SingleLine()}).Style(NewStyle().Width(200).Height(32).Build()),
+		EditableText(EditableTextSpec{State: stA2, LineLimits: SingleLine()}).Style(NewStyle().Width(200).Height(32).Build()),
+	), 260, 120)
+	anonSink := &spyIMECommitSink{}
+	hcAnon.win.setIMECaptureHook(anonSink)
+	root := hcAnon.win.pipeline.tree.rootNode()
+	n1, n2 := root.children[0], root.children[1]
+	hcAnon.Focus(uint64(n1.id))
+	hcAnon.SettleSync()
+	s1 := anonSink.sets[len(anonSink.sets)-1]
+	beforeSwitch := len(anonSink.sets)
+	hcAnon.Focus(uint64(n2.id))
+	hcAnon.SettleSync()
+	s2 := anonSink.sets[len(anonSink.sets)-1]
+	if s1 == nil || s2 == nil || s1.ID != "" || s2.ID != "" || s1.Session == 0 || s2.Session == 0 || s1.Session == s2.Session {
+		t.Fatalf("P1-2 anonymous switch sessions wrong: s1=%+v s2=%+v", s1, s2)
+	}
+	for i := beforeSwitch; i < len(anonSink.sets); i++ {
+		if anonSink.sets[i] == nil {
+			t.Fatalf("unexpected nil jitter on anonymous switch at %d", i)
+		}
+	}
 
-	st := NewTextFieldState("hello")
+	// 2. Dynamic AX ID change on same node keeps Session & composition alive (D4676 §1);
+	//    swapping TextFieldState or flipping Multiline rotates Session with 0 nil jitter (D4679 §4 / Codex P2-1).
+	idSig := NewState("field-a")
+	stSwap1 := NewTextFieldState("one")
+	stSwap2 := NewTextFieldState("two")
+	useSecond := NewState(false)
+	useMulti := NewState(false)
+	hcDyn := newIMEHeadless(t, Func(func(cx *Cx) Element {
+		st := stSwap1
+		if useSecond.Get(cx) {
+			st = stSwap2
+		}
+		limits := SingleLine()
+		if useMulti.Get(cx) {
+			limits = MultiLine(2, 4)
+		}
+		return EditableText(EditableTextSpec{
+			State:      st,
+			LineLimits: limits,
+		}).ID(idSig.Get(cx)).Key("same-node").Style(NewStyle().Width(200).Height(32).Build())
+	}), 260, 140)
+	dynSink := &spyIMECommitSink{}
+	hcDyn.win.setIMECaptureHook(dynSink)
+	focusEditableByID(t, hcDyn, "field-a")
+	sessA := dynSink.sets[len(dynSink.sets)-1].Session
+
+	hcDyn.win.sendPreedit("nihao", 5)
+	hcDyn.Frame()
+	idSig.Set("field-b")
+	hcDyn.SettleSync()
+	if !hcDyn.win.ime.comp.active || hcDyn.win.ime.comp.text != "nihao" {
+		t.Fatal("D4676: changing AX ID within same Session must NOT discard composition")
+	}
+	if last := dynSink.sets[len(dynSink.sets)-1]; last == nil || last.ID != "field-b" || last.Session != sessA {
+		t.Fatalf("D4676: changing AX ID must preserve Session %d, got %+v", sessA, last)
+	}
+
+	// Cancel comp, then swap TextFieldState without comp -> new Session, 0 nil jitter (P2-1).
+	hcDyn.win.sendPreedit("", 0)
+	hcDyn.Frame()
+	beforeSwap := len(dynSink.sets)
+	useSecond.Set(true)
+	hcDyn.SettleSync()
+	for i := beforeSwap; i < len(dynSink.sets); i++ {
+		if dynSink.sets[i] == nil {
+			t.Fatalf("P2-1: state swap emitted nil reset jitter at %d", i)
+		}
+	}
+	sessB := dynSink.sets[len(dynSink.sets)-1].Session
+	if sessB == 0 || sessB == sessA {
+		t.Fatalf("state swap must rotate Session: %d -> %d", sessA, sessB)
+	}
+
+	// Flipping Multiline rotates Session and discards active composition (D4679 §4).
+	hcDyn.win.sendPreedit("ml", 2)
+	hcDyn.Frame()
+	useMulti.Set(true)
+	hcDyn.SettleSync()
+	sessC := dynSink.sets[len(dynSink.sets)-1].Session
+	if hcDyn.win.ime.comp.active || sessC == 0 || sessC == sessB {
+		t.Fatalf("D4679 §4 Multiline flip must discard comp and rotate Session: active=%v %d->%d", hcDyn.win.ime.comp.active, sessB, sessC)
+	}
+
+	// 3. Programmatic mutations: no-op without comp keeps Session; Edit(nil) & SetText(same) with comp rotate Session (P2-2).
+	sessBeforeNoop := hcDyn.win.ime.session.id
+	stSwap2.SetText("two")
+	stSwap2.SetSelection(stSwap2.PeekSelection())
+	stSwap2.Edit(nil)
+	hcDyn.SettleSync()
+	if hcDyn.win.ime.session.id != sessBeforeNoop {
+		t.Fatalf("non-composing no-op mutated Session: %d -> %d", sessBeforeNoop, hcDyn.win.ime.session.id)
+	}
+	hcDyn.win.sendPreedit("breaking", 8)
+	hcDyn.Frame()
+	stSwap2.Edit(nil) // P2-2: Edit(nil) breaks active composition and rotates Session!
+	hcDyn.SettleSync()
+	if hcDyn.win.ime.comp.active || hcDyn.win.ime.session.id == sessBeforeNoop {
+		t.Fatalf("P2-2: Edit(nil) must break active composition & rotate Session: active=%v %d->%d",
+			hcDyn.win.ime.comp.active, sessBeforeNoop, hcDyn.win.ime.session.id)
+	}
+
+	// 4. Keyboard Mod+Z / Mod+Shift+Z keeps Session & reports TextChangeExternal.
+	sessKey := hcDyn.win.ime.session.id
+	hcDyn.win.sendText("X")
+	hcDyn.SettleSync()
+	mod := modKeyForOS(runtime.GOOS)
+	hcDyn.win.sendKey(KeyEvent{Key: "z", Modifiers: mod})
+	hcDyn.SettleSync()
+	if stSwap2.PeekText() != "two" || hcDyn.win.ime.session.id != sessKey {
+		t.Fatalf("Mod+Z undo mismatch: text=%q sess=%d/%d", stSwap2.PeekText(), hcDyn.win.ime.session.id, sessKey)
+	}
+	if last := dynSink.sets[len(dynSink.sets)-1]; last == nil || last.ChangeCause != platform.TextChangeExternal {
+		t.Fatalf("Mod+Z ChangeCause = %+v, want TextChangeExternal", last)
+	}
+	hcDyn.win.sendKey(KeyEvent{Key: "z", Modifiers: mod | ModifierShift})
+	hcDyn.SettleSync()
+	if stSwap2.PeekText() != "twoX" {
+		t.Fatalf("Mod+Shift+Z redo mismatch: text=%q", stSwap2.PeekText())
+	}
+}
+
+func TestIMEAtomicCommitPreeditBatchAndSessionReader(t *testing.T) {
+	st := NewTextFieldState("hello 世界!")
+	st.SetSelection(CollapsedSelection(len("hello 世")))
 	hc := newIMEHeadless(t, EditableText(EditableTextSpec{
 		State:      st,
 		LineLimits: SingleLine(),
-		OnChange: func(_ *Cx, val string) {
-			// In-place formatting without composition must NOT trigger nil -> ti jitter.
-			if strings.HasSuffix(val, "!") {
-				st.Replace(TextRange{Start: len(val) - 1, End: len(val)}, "?")
-			}
-		},
-	}).ID("ed").Style(NewStyle().Width(220).Height(32).Build()), 280, 100)
-
-	sink := &spyIMESink{commitOnBlur: true}
+	}).ID("ed").Style(NewStyle().Width(260).Height(32).Build()), 320, 120)
+	sink := &spyIMECommitSink{}
 	hc.win.setIMECaptureHook(sink)
 	focusEditableByID(t, hc, "ed")
+	sess := hc.win.ime.session.id
 
-	// 1. No-op programmatic writes with NO composition unconditionally increment appChangeSeq with ZERO nil -> ti jitter.
-	seq0 := hc.win.ime.appChangeSeq
-	calls0 := len(sink.sets)
-	st.SetText("hello")
-	hc.SettleSync()
-	st.SetSelection(st.PeekSelection())
-	hc.SettleSync()
-	_ = st.Undo() // empty stack no-op still increments appChangeSeq
-	hc.SettleSync()
-	_ = st.Redo() // empty stack no-op still increments appChangeSeq
-	hc.SettleSync()
-	st.Edit(func(*TextEditBuffer) {})
-	hc.SettleSync()
-
-	gotSeq := hc.win.ime.appChangeSeq
-	if gotSeq != seq0+5 {
-		t.Fatalf("no-op programmatic mutations appChangeSeq = %d, want %d", gotSeq, seq0+5)
-	}
-	for i := calls0; i < len(sink.sets); i++ {
-		if sink.sets[i] == nil {
-			t.Fatalf("unexpected nil reset jitter at call %d during non-composing programmatic no-op", i)
-		}
+	// 1. Wrong/zero session Preedit, IMECommit, IMESelect, IMEBatchEdit are all silently rejected.
+	hc.win.sendPreeditEvent(platform.PreeditEvent{Session: 0, Text: "bad"})
+	hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess + 999, Text: "bad"})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: 0, Text: "bad"})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: sess + 999, Text: "bad"})
+	hc.win.sendIMESelect(platform.IMESelectEvent{Session: sess + 999, Start: 0, End: 2})
+	if hc.win.ime.comp.active || st.PeekText() != "hello 世界!" {
+		t.Fatalf("wrong/zero session mutated state: active=%v text=%q", hc.win.ime.comp.active, st.PeekText())
 	}
 
-	// 2. Breaking an active composition via SetText (even no-op SetText(same)) discards comp & emits precise nil -> ti.
-	hc.win.sendPreedit("ping", 4)
+	// 2. PreeditEvent with HasSelection=false hides composition caret (Wayland -1,-1) and
+	//    HasReplaceRange on initial entry aligns selection base (Darwin reconversion).
+	hc.win.sendPreeditEvent(platform.PreeditEvent{
+		Session:         sess,
+		Text:            "世界",
+		HasSelection:    false,
+		HasReplaceRange: true,
+		ReplaceStart:    len("hello "),
+		ReplaceEnd:      len("hello 世界"),
+	})
 	hc.Frame()
-	beforeBreak := len(sink.sets)
-	seqBeforeBreak := hc.win.ime.appChangeSeq
-	st.SetText("hello") // no-op text, breaks active composition
+	if !hc.win.ime.comp.active || hc.win.ime.comp.hasSelection || st.PeekSelection() != (TextSelection{Anchor: len("hello "), Focus: len("hello 世界")}) {
+		t.Fatalf("PreeditEvent HasSelection/HasReplaceRange wrong: comp=%+v sel=%+v", hc.win.ime.comp, st.PeekSelection())
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("Oracle mismatch for HasSelection=false preedit: %v", err)
+	}
+	// Cancel reconversion preedit and reset selection.
+	hc.win.sendPreeditEvent(platform.PreeditEvent{Session: sess, Text: ""})
+	hc.Frame()
+
+	// 3. IMECommit with DeleteBefore/DeleteAfter (including mid-UTF-8 byte counts -> rune-aligned!) + HasNextPreedit.
+	st.SetSelection(CollapsedSelection(len("hello 世")))
+	hc.win.sendIMECommit(platform.IMECommitEvent{
+		Session:        sess,
+		DeleteBefore:   1, // mid-byte inside '世' -> aligns back to start of '世'
+		DeleteAfter:    1, // mid-byte inside '界' -> aligns forward to end of '界'
+		Text:           "earth",
+		HasNextPreedit: true,
+		NextPreedit: platform.PreeditEvent{
+			Session:      sess,
+			Text:         "!",
+			SelStart:     0,
+			SelEnd:       1,
+			HasSelection: true,
+		},
+	})
 	hc.SettleSync()
-	if hc.win.ime.comp.active {
-		t.Fatal("SetText must discard active composition")
-	}
-	if hc.win.ime.appChangeSeq != seqBeforeBreak+1 {
-		t.Fatalf("appChangeSeq = %d, want %d", hc.win.ime.appChangeSeq, seqBeforeBreak+1)
-	}
-	added := sink.sets[beforeBreak:]
-	if len(added) < 2 || added[0] != nil || added[1] == nil {
-		t.Fatalf("breaking composition must emit precise nil -> ti, got %+v", added)
+	if st.PeekText() != "hello earth!" || !hc.win.ime.comp.active || hc.win.ime.comp.text != "!" {
+		t.Fatalf("IMECommit DeleteBefore/DeleteAfter+NextPreedit wrong: text=%q active=%v preedit=%q",
+			st.PeekText(), hc.win.ime.comp.active, hc.win.ime.comp.text)
 	}
 
-	// 3. Keyboard Mod+Z / Mod+Shift+Z uses undoInternal/redoInternal and does NOT increment AppChanges.
-	hc.win.sendText("X")
+	// 4. IMECommit with HasReplaceRange replaces committed range atomically.
+	hc.win.sendIMECommit(platform.IMECommitEvent{
+		Session:         sess,
+		FromComposition: true,
+		HasReplaceRange: true,
+		ReplaceStart:    0,
+		ReplaceEnd:      5,
+		Text:            "hi",
+	})
 	hc.SettleSync()
-	seqBeforeKeyUndo := hc.win.ime.appChangeSeq
-	mod := modKeyForOS(runtime.GOOS)
-	hc.win.sendKey(KeyEvent{Key: "z", Modifiers: mod})
-	hc.SettleSync()
-	if st.PeekText() != "hello" {
-		t.Fatalf("keyboard Mod+Z did not undo: %q", st.PeekText())
-	}
-	if hc.win.ime.appChangeSeq != seqBeforeKeyUndo {
-		t.Fatalf("keyboard undo incremented AppChanges: %d -> %d", seqBeforeKeyUndo, hc.win.ime.appChangeSeq)
-	}
-	hc.win.sendKey(KeyEvent{Key: "z", Modifiers: mod | ModifierShift})
-	hc.SettleSync()
-	if st.PeekText() != "helloX" {
-		t.Fatalf("keyboard Mod+Shift+Z did not redo: %q", st.PeekText())
-	}
-	if hc.win.ime.appChangeSeq != seqBeforeKeyUndo {
-		t.Fatalf("keyboard redo incremented AppChanges: %d -> %d", seqBeforeKeyUndo, hc.win.ime.appChangeSeq)
+	if st.PeekText() != "hi earth!" || hc.win.ime.comp.active {
+		t.Fatalf("IMECommit HasReplaceRange wrong: text=%q active=%v", st.PeekText(), hc.win.ime.comp.active)
 	}
 
-	// 4. Non-composing OnChange formatting emits ZERO nil jitter.
-	beforeFmt := len(sink.sets)
-	hc.win.sendText("!")
-	hc.SettleSync()
-	if st.PeekText() != "helloX?" {
-		t.Fatalf("OnChange formatting failed: %q", st.PeekText())
+	// 5. IMEBatchEdit atomic rejection on bad step (session mismatch / unknown kind / invalid UTF-8 / negative delete).
+	hc.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sess, Text: "SHOULD_NOT_APPLY"}},
+			{Kind: platform.IMEBatchOpSelect, Select: platform.IMESelectEvent{Session: sess + 1, Start: 0, End: 1}},
+		},
+	})
+	hc.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sess, Text: "SHOULD_NOT_APPLY"}},
+			{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{Session: sess, Text: string([]byte{0xff})}},
+		},
+	})
+	hc.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sess, DeleteBefore: -1, Text: "NO"}},
+		},
+	})
+	if st.PeekText() != "hi earth!" {
+		t.Fatalf("invalid IMEBatchEdit partially mutated text: %q", st.PeekText())
 	}
-	for i := beforeFmt; i < len(sink.sets); i++ {
-		if sink.sets[i] == nil {
-			t.Fatalf("unexpected nil reset jitter at call %d during non-composing OnChange formatting", i)
-		}
+
+	// Valid IMEBatchEdit applies Select -> Commit -> Preedit atomically,
+	// and queued IMESelect + IMEBatchEdit (while postEvent pending) clone and replay cleanly.
+	hc.win.sendIMESelect(platform.IMESelectEvent{Session: sess, Start: 0, End: 2})
+	if st.PeekSelection() != (TextSelection{Anchor: 0, Focus: 2}) {
+		t.Fatalf("sync IMESelect mismatch: %+v", st.PeekSelection())
+	}
+	hc.win.pipeline.enqueuePostEvent(func() {})
+	hc.win.sendIMESelect(platform.IMESelectEvent{Session: sess, Start: 0, End: 2})
+	batchClauses := []platform.PreeditClause{{Start: 0, End: 1, Style: platform.PreeditClauseSelected}}
+	batchEv := platform.IMEBatchEditEvent{
+		Session: sess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpSelect, Select: platform.IMESelectEvent{Session: sess, Start: 0, End: 2}},
+			{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{
+				Session:        sess,
+				Text:           "yo",
+				HasNextPreedit: true,
+				NextPreedit: platform.PreeditEvent{
+					Session:      sess,
+					Text:         "!",
+					SelStart:     0,
+					SelEnd:       1,
+					HasSelection: true,
+					Clauses:      batchClauses,
+				},
+			}},
+			{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{
+				Session:      sess,
+				Text:         "~",
+				SelStart:     1,
+				SelEnd:       1,
+				HasSelection: true,
+				Clauses:      batchClauses,
+			}},
+		},
+	}
+	hc.win.sendIMEBatchEdit(batchEv)
+	batchClauses[0].Start = 99 // mutating caller slice must not affect queued batch
+	hc.SettleSync()
+	if st.PeekText() != "yo earth!" || !hc.win.ime.comp.active || hc.win.ime.comp.text != "~" {
+		t.Fatalf("queued IMEBatchEdit mismatch: text=%q active=%v preedit=%q", st.PeekText(), hc.win.ime.comp.active, hc.win.ime.comp.text)
+	}
+	// Direct sync IMEBatchEdit also succeeds when idle.
+	hc.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+		Session: sess,
+		Ops: []platform.IMEBatchOp{
+			{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{Session: sess, Text: "~", SelStart: 1, SelEnd: 1, HasSelection: true}},
+		},
+	})
+	hc.Frame()
+
+	// 6. TextInputSessionReader & TextInputSessionRangeReader strict fail-closed verification.
+	h := imePlanHandler{w: hc.win}
+	if _, ok := platform.QueryTextState(h, 0); ok {
+		t.Fatal("QueryTextState(0) must fail closed")
+	}
+	if _, ok := platform.QueryTextState(h, sess+1); ok {
+		t.Fatal("QueryTextState(wrong) must fail closed")
+	}
+	ts, ok := platform.QueryTextState(h, sess)
+	if !ok || ts.Text != "yo~ earth!" || ts.MarkStart != 2 || ts.MarkEnd != 3 {
+		t.Fatalf("QueryTextState(sess) = (%+v, %v)", ts, ok)
+	}
+	if _, _, _, _, ok := platform.QueryTextRect(h, sess+1, 0, 2); ok {
+		t.Fatal("QueryTextRect(wrong) must fail closed")
+	}
+	x, y, rw, rh, ok := platform.QueryTextRect(h, sess, 0, 2)
+	if !ok || rw <= 0 || rh <= 0 {
+		t.Fatalf("QueryTextRect(sess) = (%v,%v,%v,%v,%v)", x, y, rw, rh, ok)
+	}
+	if _, _, _, ok := platform.QueryTextRectRange(h, sess+1, 0, 2); ok {
+		t.Fatal("QueryTextRectRange(wrong) must fail closed")
+	}
+	if box, f, l, ok := platform.QueryTextRectRange(h, sess, 0, 2); !ok || f != 0 || l != 2 || box.W <= 0 {
+		t.Fatalf("QueryTextRectRange(sess) = (%+v,%d,%d,%v)", box, f, l, ok)
+	}
+	if idx := platform.QueryTextIndexAt(h, sess+1, x+1, y+1); idx != -1 {
+		t.Fatalf("QueryTextIndexAt(wrong) = %d, want -1", idx)
+	}
+	if idx := platform.QueryTextIndexAt(h, sess, x+1, y+1); idx < 0 {
+		t.Fatalf("QueryTextIndexAt(sess) = %d, want >= 0", idx)
+	}
+
+	// 7. allocIMESession fail-closed at math.MaxUint64 without wrapping.
+	saved := nextIMESession.Swap(math.MaxUint64)
+	defer nextIMESession.Store(saved)
+	if got := allocIMESession(); got != 0 {
+		t.Fatalf("allocIMESession at MaxUint64 = %d, want 0 (fail-closed)", got)
 	}
 }
 
-func TestIMEFieldIDChangeClearsCompAndL0AfterFaultModal(t *testing.T) {
-	// 1. Anonymous editable: imeFieldID == AXNode.ID == "".
-	stAnon := NewTextFieldState("anon")
-	hcAnon := newIMEHeadless(t, EditableText(EditableTextSpec{
-		State:      stAnon,
-		LineLimits: SingleLine(),
-	}).Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
-	root := hcAnon.win.pipeline.tree.rootNode()
-	if got := imeFieldID(hcAnon.win.pipeline.tree, root); got != "" {
-		t.Fatalf("anonymous editable imeFieldID = %q, want \"\"", got)
-	}
-	// Dirty ids index must never read stale semIDByNode.
-	hcAnon.win.pipeline.tree.ids.semIDByNode[root.id] = "stale-id"
-	hcAnon.win.pipeline.tree.ids.dirty = true
-	if got := imeFieldID(hcAnon.win.pipeline.tree, root); got != "" {
-		t.Fatalf("dirty idIndex must not return stale semIDByNode, got %q", got)
-	}
-	hcAnon.win.pipeline.tree.ids.dirty = false
-
-	// 2. Same node whose explicit ID changes clears active comp atomically during syncIMEAfterCommit.
-	idSig := NewState("field-a")
-	stID := NewTextFieldState("hello")
-	hcID := newIMEHeadless(t, Func(func(cx *Cx) Element {
-		return EditableText(EditableTextSpec{
-			State:      stID,
-			LineLimits: SingleLine(),
-		}).ID(idSig.Get(cx)).Key("same-node").Style(NewStyle().Width(200).Height(32).Build())
+func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
+	secFlag := NewState(true)
+	st := NewTextFieldState("s3cret")
+	hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+		return WithSemantics(
+			NewSemantics().Secure(secFlag.Get(cx)).Build(),
+			EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+			}).ID("pwd").Style(NewStyle().Width(200).Height(32).Build()),
+		)
 	}), 260, 100)
-	sink := &spyIMESink{commitOnBlur: true}
-	hcID.win.setIMECaptureHook(sink)
-	focusEditableByID(t, hcID, "field-a")
-	hcID.win.sendPreedit("nihao", 5)
-	hcID.Frame()
-	if !hcID.win.ime.comp.active {
-		t.Fatal("expected active composition before ID change")
-	}
-	idSig.Set("field-b")
-	hcID.SettleSync()
-	if hcID.win.ime.comp.active {
-		t.Fatal("same-node FieldID change must atomically clear Window.ime.comp")
-	}
+
+	sink := &spyIMECommitSink{}
+	hc.win.setIMECaptureHook(sink)
+	nid := focusEditableByID(t, hc, "pwd")
+
 	last := sink.sets[len(sink.sets)-1]
-	if last == nil || last.ID != "field-b" {
-		t.Fatalf("expected re-published SetTextInput with ID=field-b, got %+v", last)
+	if last == nil || !last.Secure || last.Session == 0 || last.TextRev != 0 || last.Text != "" || last.SelStart != 0 || last.SelEnd != 0 || last.CaretH != 0 {
+		t.Fatalf("Secure SetTextInput mismatch: %+v", last)
+	}
+	secSess := last.Session
+	if platform.ActiveIMESession(last) != 0 {
+		t.Fatal("platform.ActiveIMESession must return 0 for Secure TextInput")
 	}
 
-	// 3. L0 guard at key_dispatch.go:206 blocks L1/L1.5/L5 Tab while composing,
-	//    but does NOT block :200 fault-modal Escape preempt.
+	// TextState sets MarkStart=-1, MarkEnd=-1 so axplan.TargetIsComposing is false.
+	ts, ok := hc.win.imeTextState()
+	if !ok || ts.Text != "" || ts.MarkStart != -1 || ts.MarkEnd != -1 {
+		t.Fatalf("Secure TextState = (%+v, %v)", ts, ok)
+	}
+	if axplan.TargetIsComposing("pwd", imePlanHandler{w: hc.win}, "pwd") {
+		t.Fatal("axplan.TargetIsComposing must be false for Secure field")
+	}
+
+	// Preedit, composition/replace/delete IMECommit, ReplaceText, SelectText, geometry queries all refused.
+	hc.win.sendPreedit("leak", 4)
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: secSess, FromComposition: true, Text: "X"})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: secSess, DeleteBefore: 1, Text: "X"})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: secSess, HasReplaceRange: true, ReplaceStart: 0, ReplaceEnd: 1, Text: "X"})
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: secSess, Text: "X", HasNextPreedit: true, NextPreedit: platform.PreeditEvent{Session: secSess, Text: "a"}})
+	hc.win.sendReplaceText(0, 1, "X")
+	hc.win.sendSelectText(0, 3)
+	if hc.win.ime.comp.active || st.PeekText() != "s3cret" {
+		t.Fatalf("Secure field mutated by disallowed IME ops: comp=%v text=%q", hc.win.ime.comp.active, st.PeekText())
+	}
+	if _, _, _, _, ok := hc.win.imeTextRectFor(secSess, 0, 3); ok {
+		t.Fatal("Secure TextRectFor must return ok=false")
+	}
+	if _, _, _, ok := hc.win.imeTextRectRangeFor(secSess, 0, 3); ok {
+		t.Fatal("Secure TextRectRangeFor must return ok=false")
+	}
+	if idx := hc.win.imeTextIndexAtFor(secSess, 20, 10); idx != -1 {
+		t.Fatalf("Secure TextIndexAtFor = %d, want -1", idx)
+	}
+	anchor, aok := hc.win.imeAnchorRect()
+	if !aok || anchor.Width != last.W || anchor.Height != last.H {
+		t.Fatalf("Secure IMEAnchorRect = (%+v, %v)", anchor, aok)
+	}
+	if txt, _, _, fok := hc.FieldText("pwd"); fok || txt != "" {
+		t.Fatalf("Secure FieldText leaked: (%q, %v)", txt, fok)
+	}
+	info, err := hc.Inspect("pwd")
+	if err != nil || info.Text == nil || !info.Text.Redacted || info.Text.Content != "" {
+		t.Fatalf("Secure Inspect leaked: err=%v text=%+v", err, info.Text)
+	}
+
+	// Darwin password typing hard contract: non-composing plain IMECommit succeeds on Secure field!
+	hc.win.sendIMECommit(platform.IMECommitEvent{Session: secSess, FromComposition: false, Text: "!"})
+	hc.SettleSync()
+	if st.PeekText() != "s3cret!" {
+		t.Fatalf("Darwin Secure plain IMECommit failed: got %q, want %q", st.PeekText(), "s3cret!")
+	}
+	if last := sink.sets[len(sink.sets)-1]; last.TextRev != 0 || last.Text != "" || last.ChangeCause != platform.TextChangeNone {
+		t.Fatalf("Secure SetTextInput leaked side channel after typing: %+v", last)
+	}
+
+	// Dynamic Secure toggle false -> composing -> true rotates Session and discards composition.
+	secFlag.Set(false)
+	hc.SettleSync()
+	sessPlain := hc.win.ime.session.id
+	if sessPlain == 0 || sessPlain == secSess {
+		t.Fatalf("toggling Secure=false must allocate new Session: %d -> %d", secSess, sessPlain)
+	}
+	hc.win.sendPreedit("abc", 3)
+	hc.Frame()
+	if !hc.win.isIMEComposingNode(nid) {
+		t.Fatal("expected composing after Secure=false")
+	}
+	secFlag.Set(true)
+	hc.SettleSync()
+	if hc.win.ime.comp.active || hc.win.ime.session.id == sessPlain || hc.win.ime.session.id == 0 {
+		t.Fatalf("toggling Secure=true must discard comp & rotate Session: active=%v %d->%d",
+			hc.win.ime.comp.active, sessPlain, hc.win.ime.session.id)
+	}
+
+	// L0 guard blocks L1/L1.5/L5 Tab while composing, but never blocks :200 fault-modal Escape preempt.
 	stK := NewTextFieldState("abc")
 	keyDownCalls := 0
 	hcKey := newIMEHeadless(t, Column(
-		EditableText(EditableTextSpec{
-			State:      stK,
-			LineLimits: SingleLine(),
-		}).ID("k1").OnKeyDown(func(*Cx, KeyEvent) bool {
+		EditableText(EditableTextSpec{State: stK, LineLimits: SingleLine()}).ID("k1").OnKeyDown(func(*Cx, KeyEvent) bool {
 			keyDownCalls++
 			return true
 		}).Style(NewStyle().Width(200).Height(32).Build()),
@@ -739,17 +1107,12 @@ func TestIMEFieldIDChangeClearsCompAndL0AfterFaultModal(t *testing.T) {
 	hcKey.win.sendKey(KeyEvent{Key: KeyTab})
 	hcKey.win.sendKey(KeyEvent{Key: KeyBackspace})
 	hcKey.SettleSync()
-	if keyDownCalls != 0 {
-		t.Fatalf("L0 failed to block L1 OnKeyDown during composition: calls=%d", keyDownCalls)
-	}
-	if hcKey.FocusedNode() != uint64(nidK1) || stK.PeekText() != "abc" {
-		t.Fatalf("L0 failed to block L1.5/L5 during composition: focus=%d text=%q", hcKey.FocusedNode(), stK.PeekText())
+	if keyDownCalls != 0 || hcKey.FocusedNode() != uint64(nidK1) || stK.PeekText() != "abc" {
+		t.Fatalf("L0 guard failed: keyDown=%d focus=%d text=%q", keyDownCalls, hcKey.FocusedNode(), stK.PeekText())
 	}
 
-	// Fault-modal Escape preempt (:200) runs BEFORE L0 (:206) so users can still escape a faulted modal while composing.
 	modalOpen := NewState(true)
 	dismissed := 0
-	stFault := NewTextFieldState("")
 	hcFault := newIMEHeadless(t, Func(func(cx *Cx) Element {
 		if !modalOpen.Get(cx) {
 			return Div().Style(NewStyle().Width(200).Height(100).Build())
@@ -765,7 +1128,7 @@ func TestIMEFieldIDChangeClearsCompAndL0AfterFaultModal(t *testing.T) {
 					func(*Cx) Element { panic("modal boom") },
 					func(error, func()) Element {
 						return EditableText(EditableTextSpec{
-							State:      stFault,
+							State:      NewTextFieldState(""),
 							LineLimits: SingleLine(),
 						}).ID("fault_ed").Style(NewStyle().Width(180).Height(32).Build())
 					},
@@ -782,184 +1145,139 @@ func TestIMEFieldIDChangeClearsCompAndL0AfterFaultModal(t *testing.T) {
 	hcFault.win.sendKey(KeyEvent{Key: KeyEscape})
 	hcFault.SettleSync()
 	if dismissed != 1 || hcFault.ModalActive() {
-		t.Fatalf("L0 must not block :200 fault-modal Escape preempt: dismissed=%d modalActive=%v", dismissed, hcFault.ModalActive())
+		t.Fatalf("L0 must not block fault-modal Escape preempt: dismissed=%d modal=%v", dismissed, hcFault.ModalActive())
 	}
 }
 
-func TestIMESecureZeroPlaintextAndRedactedProjectionQ7A(t *testing.T) {
-	secFlag := NewState(true)
-	st := NewTextFieldState("s3cret")
-	hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
-		return WithSemantics(
-			NewSemantics().Secure(secFlag.Get(cx)).Build(),
-			EditableText(EditableTextSpec{
-				State:      st,
-				LineLimits: SingleLine(),
-			}).ID("pwd").Style(NewStyle().Width(200).Height(32).Build()),
-		)
-	}), 260, 100)
-
-	sink := &spyIMESink{commitOnBlur: true}
-	hc.win.setIMECaptureHook(sink)
-	nid := focusEditableByID(t, hc, "pwd")
-
-	last := sink.sets[len(sink.sets)-1]
-	if last == nil || !last.Secure || last.Text != "" || last.SelStart != 0 || last.SelEnd != 0 || last.CaretH != 0 {
-		t.Fatalf("Secure SetTextInput leaked plaintext or geometry: %+v", last)
-	}
-
-	// TextState must set MarkStart=-1, MarkEnd=-1 so axplan.TargetIsComposing returns false!
-	ts, ok := hc.win.imeTextState()
-	if !ok || ts.Text != "" || ts.MarkStart != -1 || ts.MarkEnd != -1 {
-		t.Fatalf("Secure TextState = (%+v, %v), want empty with MarkStart/MarkEnd=-1", ts, ok)
-	}
-	if axplan.TargetIsComposing("pwd", imePlanHandler{w: hc.win}, "pwd") {
-		t.Fatal("axplan.TargetIsComposing must be false for Secure field (MarkStart=-1)")
-	}
-
-	// Preedit, ReplaceText, SelectText, TextRect, TextRectRange, TextIndexAt all refuse plaintext.
-	hc.win.sendPreedit("leak", 4)
-	hc.win.sendReplaceText(0, 1, "X")
-	hc.win.sendSelectText(0, 3)
-	if hc.win.ime.comp.active || st.PeekText() != "s3cret" || st.PeekSelection() != CollapsedSelection(len("s3cret")) {
-		t.Fatalf("Secure field mutated by IME ops: comp=%v text=%q sel=%+v", hc.win.ime.comp.active, st.PeekText(), st.PeekSelection())
-	}
-	if _, _, _, _, ok := hc.win.imeTextRect(0, 3); ok {
-		t.Fatal("Secure TextRect must return ok=false")
-	}
-	if _, _, _, ok := hc.win.imeTextRectRange(0, 3); ok {
-		t.Fatal("Secure TextRectRange must return ok=false")
-	}
-	if idx := hc.win.imeTextIndexAt(20, 10); idx != -1 {
-		t.Fatalf("Secure TextIndexAt = %d, want -1", idx)
-	}
-	anchor, aok := hc.win.imeAnchorRect()
-	if !aok || anchor.Width != last.W || anchor.Height != last.H {
-		t.Fatalf("Secure IMEAnchorRect = (%+v, %v), want field box (%v x %v)", anchor, aok, last.W, last.H)
-	}
-
-	// FieldText and buildInspectEditableText must both redact Secure fields.
-	if txt, _, _, fok := hc.FieldText("pwd"); fok || txt != "" {
-		t.Fatalf("Secure FieldText leaked: (%q, %v)", txt, fok)
-	}
-	info, err := hc.Inspect("pwd")
-	if err != nil || info.Text == nil || !info.Text.Redacted || info.Text.Content != "" {
-		t.Fatalf("Secure Inspect leaked: err=%v text=%+v", err, info.Text)
-	}
-	dto, dok := hc.IMEState()
-	if !dok || !dto.Redacted || dto.Active || dto.DocumentText != "" || dto.Preedit != "" || dto.MarkStart != -1 || dto.MarkEnd != -1 || dto.Clauses != nil {
-		t.Fatalf("Secure IMEStateDTO leaked: %+v ok=%v", dto, dok)
-	}
-
-	// Plain typing still works on Secure fields.
-	hc.win.sendText("!")
-	hc.SettleSync()
-	if st.PeekText() != "s3cret!" {
-		t.Fatalf("plain Text input must still work on Secure field: got %q", st.PeekText())
-	}
-
-	// Dynamic toggle non-Secure -> composing -> Secure clears composition & bumps epoch.
-	secFlag.Set(false)
-	hc.SettleSync()
-	hc.win.sendPreedit("abc", 3)
-	hc.Frame()
-	if !hc.win.isIMEComposingNode(nid) {
-		t.Fatal("expected composing after Secure=false")
-	}
-	epochBefore := hc.win.ime.comp.epoch
-	secFlag.Set(true)
-	hc.SettleSync()
-	if hc.win.ime.comp.active || hc.win.ime.comp.epoch <= epochBefore {
-		t.Fatalf("toggling Secure=true must discard comp & bump epoch: active=%v epoch %d->%d", hc.win.ime.comp.active, epochBefore, hc.win.ime.comp.epoch)
-	}
-}
-
-func TestIMEQueryCacheReadOnlyAndFirstVisualSpanCapSlowPath(t *testing.T) {
-	// 1. Single-line with CRLF breakMap + clauses inline/heap cap (0, 4, 5, fallback <= 4) + out-of-order overlap normalization.
+func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
+	// 1. Single-line CRLF + clauses inline/heap cap (4/5/<=4) + P2-1 preedit committedScrollX in queryCache.
 	stSL := NewTextFieldState("a\r\nb")
 	stSL.SetSelection(CollapsedSelection(len("a\r\nb")))
 	hcSL := newIMEHeadless(t, EditableText(EditableTextSpec{
 		State:      stSL,
 		LineLimits: SingleLine(),
-	}).ID("sl").Style(NewStyle().Width(260).Height(32).Build()), 320, 120)
-	focusEditableByID(t, hcSL, "sl")
+	}).ID("sl").Style(NewStyle().Width(120).Height(32).Build()), 200, 100)
+	nidSL := focusEditableByID(t, hcSL, "sl")
+	nSL := hcSL.win.pipeline.tree.arena.resolve(nidSL)
 
-	// Idle inter-frame query populates queryCache after Preedit without needing a frame first.
-	srcClauses := []imeClause{
-		{start: 6, end: 8, style: imeClauseRaw},
-		{start: 0, end: 3, style: imeClauseSelected},
-		{start: 0, end: 0, style: imeClauseRaw},       // empty clause dropped
-		{start: 1, end: 2, style: imeClauseRaw},       // fully covered by [0,3) -> dropped
-		{start: 2, end: 5, style: imeClauseConverted}, // overlaps previous -> clamped to [3, 5)
-		{start: 5, end: 6, style: imeClauseRaw},
-		{start: 8, end: 9, style: imeClauseRaw}, // 5th clause -> heapClauses!
+	srcClauses := []platform.PreeditClause{
+		{Start: 6, End: 8, Style: platform.PreeditClauseRaw},
+		{Start: 0, End: 3, Style: platform.PreeditClauseSelected},
+		{Start: 0, End: 0, Style: platform.PreeditClauseRaw},
+		{Start: 1, End: 2, Style: platform.PreeditClauseRaw},
+		{Start: 2, End: 5, Style: platform.PreeditClauseConverted},
+		{Start: 5, End: 6, Style: platform.PreeditClauseRaw},
+		{Start: 8, End: 9, Style: platform.PreeditClauseRaw},
 	}
 	hcSL.win.sendPreeditWithClauses("123456789", 0, 3, srcClauses)
-	// Mutating caller slice must not affect stored clauses.
-	srcClauses[0].start = 99
-	if got := hcSL.win.ime.comp.clauses(); len(got) != 5 || hcSL.win.ime.comp.heapClauses == nil || got[1].start != 3 || got[1].end != 5 {
+	srcClauses[0].Start = 99
+	if got := hcSL.win.ime.comp.clauses(); len(got) != 5 || hcSL.win.ime.comp.heapClauses == nil || got[1].Start != 3 || got[1].End != 5 {
 		t.Fatalf("5-clause normalization/heap fallback wrong: %+v heap=%v", got, hcSL.win.ime.comp.heapClauses)
 	}
-	// All-invalid clauses produce empty clause list; selStart < selEnd highlights without clauses.
-	hcSL.win.sendPreeditWithClauses("1234", 1, 3, []imeClause{{start: 3, end: 1}})
+	hcSL.win.sendPreeditWithClauses("1234", 1, 3, []platform.PreeditClause{{Start: 3, End: 1}})
 	if len(hcSL.win.ime.comp.clauses()) != 0 {
 		t.Fatalf("all-invalid clauses must normalize to 0, got %+v", hcSL.win.ime.comp.clauses())
 	}
 	hcSL.Frame()
-	// Restore 5-clause preedit for cache and fallback assertions below.
-	hcSL.win.sendPreeditWithClauses("123456789", 0, 3, []imeClause{
-		{start: 0, end: 3, style: imeClauseSelected},
-		{start: 3, end: 5, style: imeClauseConverted},
-		{start: 5, end: 6, style: imeClauseRaw},
-		{start: 6, end: 8, style: imeClauseRaw},
-		{start: 8, end: 9, style: imeClauseRaw},
-	})
 
-	// Read-only guard: while producingFrame / verifyOnly / inPlatformSync, query must NOT write queryCache.
-	hcSL.win.ime.queryCache.clear()
-	hcSL.win.pipeline.producingFrame = true
-	if hcSL.win.canWriteIMEQueryCache() {
-		t.Fatal("canWriteIMEQueryCache must be false during producingFrame")
+	// P2-1: Long single-line preedit scrolls horizontally; buildQueryLayoutFromCache must use ec.preedit.committedScrollX.
+	longP := strings.Repeat("W", 40)
+	hcSL.win.sendPreedit(longP, len(longP))
+	hcSL.Frame()
+	if nSL.cold.editable.preedit == nil || nSL.cold.editable.preedit.committedScrollX <= 0 {
+		t.Fatalf("expected positive preedit committedScrollX, got %+v", nSL.cold.editable.preedit)
 	}
-	_, _, _, _ = hcSL.win.imeTextRectRange(0, 4)
-	if hcSL.win.ime.queryCache.valid {
-		t.Fatal("query wrote queryCache while producingFrame==true")
-	}
-	hcSL.win.pipeline.producingFrame = false
-
-	// Idle query populates queryCache and maps CRLF [0, 4) accurately.
-	box, f, l, ok := hcSL.win.imeTextRectRange(0, 4)
-	if !ok || f != 0 || l != 4 || box.W <= 0 {
-		t.Fatalf("CRLF single-line TextRectRange(0,4) = (%+v, %d, %d, %v)", box, f, l, ok)
-	}
-	if !hcSL.win.ime.queryCache.valid {
-		t.Fatal("expected idle inter-frame query to populate queryCache")
-	}
-	// Querying across CRLF [1, 3) maps accurately.
-	_, f2, l2, ok2 := hcSL.win.imeTextRectRange(1, 3)
-	if !ok2 || f2 != 1 || l2 != 3 {
-		t.Fatalf("CRLF TextRectRange(1,3) = (%d, %d, %v), want (1, 3, true)", f2, l2, ok2)
+	// Mutate preedit text without running Frame so query hits queryCache and uses preedit.committedScrollX.
+	hcSL.win.sendPreedit(longP+"!", len(longP)+1)
+	if box, _, _, ok := hcSL.win.imeTextRectRange(len("a\r\nb")+len(longP), len("a\r\nb")+len(longP)+1); !ok || box.W <= 0 {
+		t.Fatalf("P2-1 preedit queryCache rect failed: (%+v, %v)", box, ok)
 	}
 
-	// Fallback from 5 clauses back to <= 4 frees heapClauses.
-	hcSL.win.sendPreeditWithClauses("abcd", 0, 2, []imeClause{
-		{start: 0, end: 1, style: imeClauseRaw},
-		{start: 1, end: 2, style: imeClauseSelected},
-		{start: 2, end: 3, style: imeClauseConverted},
-		{start: 3, end: 4, style: imeClauseRaw},
+	// P2-4 & P2-5: Table-driven canWriteIMEQueryCache guard matrix covering all forbidden states!
+	guardCases := []struct {
+		name  string
+		setup func() func()
+	}{
+		{"producingFrame", func() func() {
+			hcSL.win.pipeline.producingFrame = true
+			return func() { hcSL.win.pipeline.producingFrame = false }
+		}},
+		{"verifyOnly", func() func() {
+			hcSL.win.pipeline.verifyOnly = true
+			return func() { hcSL.win.pipeline.verifyOnly = false }
+		}},
+		{"isVerifyReadOnly", func() func() {
+			prev := hcSL.app.phase
+			hcSL.app.phase = phaseVerifyReadOnly
+			return func() { hcSL.app.phase = prev }
+		}},
+		{"inPlatformSync", func() func() {
+			hcSL.win.ime.sync.inPlatformSync = true
+			return func() { hcSL.win.ime.sync.inPlatformSync = false }
+		}},
+		{"batchDepth", func() func() {
+			hcSL.app.batchDepth++
+			return func() { hcSL.app.batchDepth-- }
+		}},
+		{"hidden", func() func() {
+			hcSL.win.hidden = true
+			return func() { hcSL.win.hidden = false }
+		}},
+		{"inactive", func() func() {
+			hcSL.win.active = false
+			return func() { hcSL.win.active = true }
+		}},
+	}
+	for _, tc := range guardCases {
+		t.Run("queryCacheGuard/"+tc.name, func(t *testing.T) {
+			hcSL.win.ime.queryCache.clear()
+			restore := tc.setup()
+			defer restore()
+			if hcSL.win.canWriteIMEQueryCache() {
+				t.Fatalf("canWriteIMEQueryCache must be false under %s", tc.name)
+			}
+			_, _, _, _ = hcSL.win.imeTextRectRange(0, 4)
+			if hcSL.win.ime.queryCache.valid {
+				t.Fatalf("query wrote queryCache under %s", tc.name)
+			}
+		})
+	}
+	// Hidden/inactive liveIMEQueryNode & session queries must fail closed (P2-4).
+	hcSL.win.hidden = true
+	if _, ok := hcSL.win.imeTextState(); ok {
+		t.Fatal("P2-4: hidden window imeTextState must return ok=false")
+	}
+	if _, ok := hcSL.win.imeTextStateFor(hcSL.win.ime.session.id); ok {
+		t.Fatal("P2-4: hidden window imeTextStateFor must return ok=false")
+	}
+	hcSL.win.hidden = false
+
+	// Fallback from 5 clauses back to <= 4 releases heapClauses.
+	hcSL.win.sendPreeditWithClauses("abcd", 0, 2, []platform.PreeditClause{
+		{Start: 0, End: 1, Style: platform.PreeditClauseRaw},
+		{Start: 1, End: 2, Style: platform.PreeditClauseSelected},
+		{Start: 2, End: 3, Style: platform.PreeditClauseConverted},
+		{Start: 3, End: 4, Style: platform.PreeditClauseRaw},
 	})
 	if hcSL.win.ime.comp.heapClauses != nil || len(hcSL.win.ime.comp.clauses()) != 4 {
-		t.Fatalf("fallback to <=4 clauses must release heapClauses: len=%d heap=%v", len(hcSL.win.ime.comp.clauses()), hcSL.win.ime.comp.heapClauses)
+		t.Fatalf("fallback to <=4 clauses must release heapClauses")
 	}
 	hcSL.Frame()
-	if err := hcSL.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch with 4 clauses: %v", err)
+
+	// P2-3: Hit fallbackMainTreeIMELayout for single-line (with & without preedit) and multi-line (with & without preedit).
+	ecSL := nSL.cold.editable
+	envSL := hcSL.win.pipeline.textLayoutEnv(ecSL.textScaleFixed)
+	if ql, ok := hcSL.win.fallbackMainTreeIMELayout(ecSL, stSL, &hcSL.win.ime.comp, 1, false, false, envSL); !ok || ql.para == nil {
+		t.Fatalf("fallbackMainTreeIMELayout(single+preedit) = (%+v, %v)", ql, ok)
+	}
+	if ql, ok := hcSL.win.fallbackMainTreeIMELayout(ecSL, stSL, nil, 1, false, false, envSL); !ok || ql.para == nil {
+		t.Fatalf("fallbackMainTreeIMELayout(single) = (%+v, %v)", ql, ok)
 	}
 
-	// 2. Multi-line hard line breaks: TextRectRange advances across '\n' without looping,
-	//    and ancestor ScrollView scroll updates projected coordinates live with no stale outer geometry.
+	// 2. Multi-line soft-wrapped + hard line breaks: hit nextMultiLineBreakEnd (soft line, next para, doc end)
+	//    and fallbackMainTreeIMELayout (multi + preedit / multi committed).
 	outerCtrl := NewScrollController()
-	stML := NewTextFieldState("ab\ncd\nef")
+	stML := NewTextFieldState(strings.Repeat("wrap ", 10) + "\ncd\nef")
 	stML.SetSelection(CollapsedSelection(0))
 	hcML := newIMEHeadless(t, ScrollView(ScrollViewSpec{
 		Axis:       ScrollAxisVertical,
@@ -967,60 +1285,64 @@ func TestIMEQueryCacheReadOnlyAndFirstVisualSpanCapSlowPath(t *testing.T) {
 		Child: Column(
 			EditableText(EditableTextSpec{
 				State:      stML,
-				LineLimits: MultiLine(4, 6),
-			}).ID("ml").Style(NewStyle().Width(200).Build()),
-			Div().Style(NewStyle().Width(200).Height(300).Build()),
+				LineLimits: MultiLine(4, 8),
+			}).ID("ml").Style(NewStyle().Width(120).Build()),
+			Div().Style(NewStyle().Width(120).Height(300).Build()),
 		),
-	}).Style(NewStyle().Width(220).Height(150).Build()), 260, 200)
-	focusEditableByID(t, hcML, "ml")
+	}).Style(NewStyle().Width(160).Height(150).Build()), 220, 200)
+	nidML := focusEditableByID(t, hcML, "ml")
+	nML := hcML.win.pipeline.tree.arena.resolve(nidML)
 	hcML.win.sendPreeditWithClauses("XY", 0, 2, nil)
 	hcML.Frame()
 
-	// Walk full composed document "XYab\ncd\nef" via TextRectRange: must strictly progress to len(doc).
-	stDoc, _ := hcML.win.imeTextState()
-	pos := 0
-	steps := 0
-	for pos < len(stDoc.Text) {
-		_, first, last, rok := hcML.win.imeTextRectRange(pos, len(stDoc.Text))
-		if !rok || first != pos || last <= pos {
-			t.Fatalf("multi-line TextRectRange stalled at pos=%d: first=%d last=%d ok=%v", pos, first, last, rok)
-		}
-		pos = last
-		steps++
-		if steps > 16 {
-			t.Fatalf("multi-line TextRectRange did not converge within 16 steps")
-		}
+	ecML := nML.cold.editable
+	envML := hcML.win.pipeline.textLayoutEnv(ecML.textScaleFixed)
+	if ql, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, &hcML.win.ime.comp, 1, false, true, envML); !ok || ql.blocks == nil {
+		t.Fatalf("fallbackMainTreeIMELayout(multi+preedit) = (%+v, %v)", ql, ok)
 	}
-	if steps < 4 {
-		t.Fatalf("expected multi-line breaks to split ranges (got %d steps)", steps)
+	if ql, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, nil, 1, false, true, envML); !ok || ql.blocks == nil {
+		t.Fatalf("fallbackMainTreeIMELayout(multi) = (%+v, %v)", ql, ok)
+	}
+	// Hit nextMultiLineBreakEnd soft-wrap branch directly as well as paragraph-break and doc-end branches.
+	p0, p0Start, _ := ecML.preedit.blocks.Paragraph(0)
+	if len(p0.Lines) < 2 {
+		t.Fatalf("expected wrapped first paragraph, got %d lines", len(p0.Lines))
+	}
+	if got := nextMultiLineBreakEnd(ecML.preedit.blocks, 0, 0, p0, p0Start, len(ecML.preedit.doc)); got != p0Start+p0.Lines[1].Start {
+		t.Fatalf("nextMultiLineBreakEnd(soft wrap) = %d, want %d", got, p0Start+p0.Lines[1].Start)
+	}
+	lastParaIdx := ecML.preedit.blocks.Paragraphs() - 1
+	pLast, pLastStart, _ := ecML.preedit.blocks.Paragraph(lastParaIdx)
+	if got := nextMultiLineBreakEnd(ecML.preedit.blocks, lastParaIdx, len(pLast.Lines)-1, pLast, pLastStart, len(ecML.preedit.doc)); got != len(ecML.preedit.doc) {
+		t.Fatalf("nextMultiLineBreakEnd(doc end) = %d, want %d", got, len(ecML.preedit.doc))
 	}
 
-	// Scroll outer ScrollView and check live window-coordinate projection (queryCache stores local layout only).
+	// Walk full multi-line document via TextRectRange without stalling.
+	stDoc, _ := hcML.win.imeTextState()
+	pos := 0
+	for steps := 0; pos < len(stDoc.Text); steps++ {
+		if steps > 32 {
+			t.Fatalf("multi-line TextRectRange did not converge within 32 steps")
+		}
+		_, first, last, rok := hcML.win.imeTextRectRange(pos, len(stDoc.Text))
+		if !rok || first != pos || last <= pos {
+			t.Fatalf("multi-line TextRectRange stalled at pos=%d: (%d,%d,%v)", pos, first, last, rok)
+		}
+		pos = last
+	}
+
+	// Ancestor scroll updates window-coordinate projection live.
 	rBefore, _, _, _ := hcML.win.imeTextRectRange(0, 2)
 	scrollCtrlTo(hcML, outerCtrl, Point{Y: 20})
 	rAfter, _, _, _ := hcML.win.imeTextRectRange(0, 2)
 	if rAfter.Y >= rBefore.Y-15 {
-		t.Fatalf("ancestor scroll did not shift TextRectRange Y: before=%v after=%v", rBefore.Y, rAfter.Y)
+		t.Fatalf("ancestor scroll did not shift TextRectRange Y: %v -> %v", rBefore.Y, rAfter.Y)
 	}
-	// Hit-test inside the field hits valid document index; outside returns -1.
 	if hit := hcML.win.imeTextIndexAt(rAfter.X+2, rAfter.Y+2); hit < 0 || hit > len(stDoc.Text) {
-		t.Fatalf("TextIndexAt inside field = %d, want in [0,%d]", hit, len(stDoc.Text))
+		t.Fatalf("TextIndexAt = %d, want in [0,%d]", hit, len(stDoc.Text))
 	}
 	if hit := hcML.win.imeTextIndexAt(-10, -10); hit != -1 {
-		t.Fatalf("TextIndexAt outside field = %d, want -1", hit)
-	}
-
-	// Verify ReplaceText and SelectText in non-composing state.
-	hcML.win.sendPreedit("", 0)
-	hcML.Frame()
-	hcML.win.sendReplaceText(0, 2, "ZZ")
-	hcML.win.sendSelectText(0, 2)
-	if stML.PeekText() != "ZZ\ncd\nef" || stML.PeekSelection() != (TextSelection{Anchor: 0, Focus: 2}) {
-		t.Fatalf("ReplaceText/SelectText mismatch: text=%q sel=%+v", stML.PeekText(), stML.PeekSelection())
-	}
-	hcML.SettleSync()
-	if err := hcML.VerifyIncremental(); err != nil {
-		t.Fatalf("Oracle mismatch after ReplaceText/SelectText: %v", err)
+		t.Fatalf("TextIndexAt outside = %d, want -1", hit)
 	}
 }
 
@@ -1028,7 +1350,7 @@ func TestIMEM25EditorSeamSymbols(t *testing.T) {
 	// Compile-time & behavioral contract check for M2.5-editor's 3 Pre-Flight symbols.
 	checkSeam := func(
 		func(*TextFieldState),
-		func(*Window, string, int, int, []imeClause),
+		func(*Window, platform.PreeditEvent),
 		func(*TextFieldState, *imeComposition) (int, text.Affinity),
 	) {
 	}

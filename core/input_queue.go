@@ -166,19 +166,22 @@ func (r *inputRouter) canAcceptSyncInput() bool {
 	return r.win.isVisibleActive() &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
 	return r.win.isLiveActive() &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canDrainPendingInputs() bool {
 	return r.win.isLiveActive() &&
 		r.isEngineIdleForInput() &&
+		!r.win.ime.sync.inPlatformSync &&
 		r.hasPendingWork()
 }
 
@@ -259,25 +262,10 @@ func (w *Window) sendText(text string) {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
-	r := &w.input
-	if w.ime.sync.inPlatformSync {
-		w.enqueuePendingIMEInput(imeOpText, text, 0, 0, 0, 0, nil)
-		return
-	}
-	if w.ime.comp.active && !w.hidden && w.active {
-		if w.canAcceptControlledIMEInput() {
-			w.dispatchTextIMEControlled(text)
-			if w.ime.lifeDepth == 0 {
-				w.drainPendingInputsAtSafeExit()
-			}
-			return
-		}
-		w.enqueuePendingIMEInput(imeOpText, text, 0, 0, 0, 0, nil)
-		return
-	}
 	if !w.isVisibleActive() {
 		return
 	}
+	r := &w.input
 	if !r.canAcceptSyncInput() {
 		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
 		return

@@ -936,14 +936,15 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if c := &mainTree.win.ime.comp; c.active && !mainTree.win.hasPendingFocusLeaving(c.nodeID) {
 			if rid, ok := idMap[c.nodeID]; ok {
 				refTree.verifyIME = verifyIMESnapshot{
-					active:   true,
-					nodeID:   rid,
-					statePtr: c.statePtr,
-					text:     c.text,
-					selStart: c.selStart,
-					selEnd:   c.selEnd,
-					rev:      c.rev,
-					clauses:  slices.Clone(c.clauses()),
+					active:       true,
+					nodeID:       rid,
+					statePtr:     c.statePtr,
+					text:         c.text,
+					selStart:     c.selStart,
+					selEnd:       c.selEnd,
+					hasSelection: c.hasSelection,
+					rev:          c.rev,
+					clauses:      slices.Clone(c.clauses()),
 				}
 			}
 		}

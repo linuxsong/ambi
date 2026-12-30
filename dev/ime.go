@@ -17,6 +17,19 @@ const (
 	IMEClauseSelected
 )
 
+// IMEChangeCause classifies why the focused field's committed document or
+// selection changed before the latest SetTextInput synchronization.
+type IMEChangeCause uint8
+
+const (
+	// IMEChangeNone reports geometry, focus, or state sync without a document or selection edit.
+	IMEChangeNone IMEChangeCause = iota
+	// IMEChangeIME reports a document or selection update originated by an IME event.
+	IMEChangeIME
+	// IMEChangeExternal reports a document or selection update originated outside the IME.
+	IMEChangeExternal
+)
+
 // IMEClause describes one styled segment of an active IME preedit string in
 // UTF-8 byte offsets relative to IMEState.Preedit.
 type IMEClause struct {
@@ -25,12 +38,38 @@ type IMEClause struct {
 	Style IMEClauseStyle
 }
 
+// IMEPreedit describes a session-scoped preedit payload carried by an atomic
+// IMECommit follow-up preedit.
+type IMEPreedit struct {
+	Session        uint64
+	Text           string
+	SelectionStart int
+	SelectionEnd   int
+	HasSelection   bool
+	Clauses        []IMEClause
+}
+
+// IMECommit describes one atomic session-scoped IME commit event.
+type IMECommit struct {
+	Session         uint64
+	FromComposition bool
+	DeleteBefore    int
+	DeleteAfter     int
+	HasReplaceRange bool
+	ReplaceStart    int
+	ReplaceEnd      int
+	Text            string
+	HasNextPreedit  bool
+	NextPreedit     IMEPreedit
+}
+
 // IMEState snapshots the focused editable field as seen by an input method.
 // Secure fields set Redacted=true with empty DocumentText and Preedit, nil
 // Clauses, and MarkStart=MarkEnd=-1.
 type IMEState struct {
 	Active            bool
 	Redacted          bool
+	Session           uint64
 	FieldID           string
 	DocumentText      string
 	Preedit           string
@@ -55,11 +94,29 @@ type IMETextInput struct {
 	SelectionStart int
 	SelectionEnd   int
 	Selecting      bool
-	AppChanges     uint32
+	Session        uint64
+	TextRev        uint64
+	ChangeCause    IMEChangeCause
 }
 
-// SendPreedit injects an IME preedit update with a collapsed caret offset.
-// Empty text ends the active composition. Nil and closed handles are safe no-ops.
+func encodeIMEClausesToBridge(clauses []IMEClause) []corebridge.IMEClauseDTO {
+	if len(clauses) == 0 {
+		return nil
+	}
+	dto := make([]corebridge.IMEClauseDTO, len(clauses))
+	for i, cl := range clauses {
+		dto[i] = corebridge.IMEClauseDTO{
+			Start: cl.Start,
+			End:   cl.End,
+			Style: uint8(cl.Style),
+		}
+	}
+	return dto
+}
+
+// SendPreedit injects an IME preedit update bound to the current active IME
+// session with a collapsed caret offset. Empty text ends the active composition.
+// Nil and closed handles are safe no-ops.
 func (h *Headless) SendPreedit(text string, caret int) {
 	if h.isNil() {
 		return
@@ -67,24 +124,44 @@ func (h *Headless) SendPreedit(text string, caret int) {
 	h.handle.SendPreedit(text, caret)
 }
 
-// SendPreeditWithClauses injects an IME preedit update with selection offsets
-// and styled clauses. Empty text ends the active composition.
+// SendPreeditWithClauses injects an IME preedit update bound to the current
+// active IME session with selection offsets and styled clauses. Empty text ends
+// the active composition.
 func (h *Headless) SendPreeditWithClauses(text string, selectionStart, selectionEnd int, clauses []IMEClause) {
 	if h.isNil() {
 		return
 	}
-	var dto []corebridge.IMEClauseDTO
-	if len(clauses) > 0 {
-		dto = make([]corebridge.IMEClauseDTO, len(clauses))
-		for i, cl := range clauses {
-			dto[i] = corebridge.IMEClauseDTO{
-				Start: cl.Start,
-				End:   cl.End,
-				Style: uint8(cl.Style),
-			}
+	h.handle.SendPreeditWithClauses(text, selectionStart, selectionEnd, encodeIMEClausesToBridge(clauses))
+}
+
+// SendIMECommit injects one atomic session-scoped IME commit event. Nil and
+// closed handles are safe no-ops.
+func (h *Headless) SendIMECommit(ev IMECommit) {
+	if h.isNil() {
+		return
+	}
+	dto := corebridge.IMECommitDTO{
+		Session:         ev.Session,
+		FromComposition: ev.FromComposition,
+		DeleteBefore:    ev.DeleteBefore,
+		DeleteAfter:     ev.DeleteAfter,
+		HasReplaceRange: ev.HasReplaceRange,
+		ReplaceStart:    ev.ReplaceStart,
+		ReplaceEnd:      ev.ReplaceEnd,
+		Text:            ev.Text,
+		HasNextPreedit:  ev.HasNextPreedit,
+	}
+	if ev.HasNextPreedit {
+		dto.NextPreedit = corebridge.IMEPreeditDTO{
+			Session:      ev.NextPreedit.Session,
+			Text:         ev.NextPreedit.Text,
+			SelStart:     ev.NextPreedit.SelectionStart,
+			SelEnd:       ev.NextPreedit.SelectionEnd,
+			HasSelection: ev.NextPreedit.HasSelection,
+			Clauses:      encodeIMEClausesToBridge(ev.NextPreedit.Clauses),
 		}
 	}
-	h.handle.SendPreeditWithClauses(text, selectionStart, selectionEnd, dto)
+	h.handle.SendIMECommit(dto)
 }
 
 // ReplaceText replaces UTF-8 byte range [start, end) in the focused editable
@@ -115,9 +192,9 @@ func (h *Headless) SetCommitCompositionOnBlur(commit bool) {
 }
 
 // SetIMECaptureHook registers headless platform callbacks observing outbound
-// SetTextInput updates and optional CommitComposition exit notifications.
-// Passing both nil removes any installed hook.
-func (h *Headless) SetIMECaptureHook(onSet func(input *IMETextInput), onCommit func()) {
+// SetTextInput updates and optional CompositionController.CommitComposition(session)
+// exit notifications. Passing both nil removes any installed hook.
+func (h *Headless) SetIMECaptureHook(onSet func(input *IMETextInput), onCommit func(session uint64)) {
 	if h.isNil() {
 		return
 	}
@@ -144,7 +221,9 @@ func (h *Headless) SetIMECaptureHook(onSet func(input *IMETextInput), onCommit f
 				SelectionStart: ti.SelStart,
 				SelectionEnd:   ti.SelEnd,
 				Selecting:      ti.Selecting,
-				AppChanges:     ti.AppChanges,
+				Session:        ti.Session,
+				TextRev:        ti.TextRev,
+				ChangeCause:    IMEChangeCause(ti.ChangeCause),
 			}
 			onSet(&cp)
 		}
@@ -178,6 +257,7 @@ func (h *Headless) IMEState() (IMEState, bool) {
 	return IMEState{
 		Active:            dto.Active,
 		Redacted:          dto.Redacted,
+		Session:           dto.Session,
 		FieldID:           dto.FieldID,
 		DocumentText:      dto.DocumentText,
 		Preedit:           dto.Preedit,

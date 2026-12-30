@@ -111,6 +111,7 @@ func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
 	}
 	wasVisibleActive := w.active
 	w.hidden = true
+	w.clearIMESession()
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
@@ -153,6 +154,7 @@ func (w *Window) applyShowTransition() {
 	w.syncDelayWakeTimer()
 	w.resumeScrollbars()
 	if w.hasEditableNodes() {
+		w.ensureIMESessionForFocused()
 		w.markIMESyncDirty()
 	}
 	w.wakeIfNeedsNextFrame()
@@ -198,6 +200,7 @@ func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	}
 	wasVisibleActive := !w.hidden
 	w.active = false
+	w.clearIMESession()
 	if w.textSel.active && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 		w.wakeIfNeedsNextFrame()
@@ -232,6 +235,7 @@ func (w *Window) applyActivateTransition() {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
+		w.ensureIMESessionForFocused()
 		w.markIMESyncDirty()
 	}
 	if !w.hidden {
@@ -810,6 +814,8 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	pipe := win.pipeline
 	finalized := false
 	var unboundNotify []unboundOverflowState
+	var imeCloseSink imeHostSink
+	var imeCloseWasActive bool
 	finalizeClose := func(outerPanicking bool) any {
 		if finalized {
 			return nil
@@ -841,7 +847,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			if win.focus.activeEdit.state != nil {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
-			win.closeIMEState()
+			imeCloseSink, imeCloseWasActive = win.closeIMEStateMemoryOnly()
 			win.focus = focusState{}
 			win.textSel = readOnlyTextSelectionState{}
 			if win.fonts != nil {
@@ -861,6 +867,14 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
 			}
 		}()
+		if imeCloseWasActive && imeCloseSink != nil && (app == nil || app.batchDepth == 0) {
+			imeCloseWasActive = false
+			sink := imeCloseSink
+			imeCloseSink = nil
+			merged = mergePanic(merged, callRecover(func() {
+				sink.SetTextInput(nil)
+			}))
+		}
 		if app != nil {
 			if closeOwnedApp {
 				merged = mergePanic(merged, callRecover(app.closeApp))
@@ -2389,6 +2403,21 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
+func decodeBridgeIMEClauses(clauses []corebridge.IMEClauseDTO) []platform.PreeditClause {
+	if len(clauses) == 0 {
+		return nil
+	}
+	converted := make([]platform.PreeditClause, len(clauses))
+	for i, cl := range clauses {
+		converted[i] = platform.PreeditClause{
+			Start: cl.Start,
+			End:   cl.End,
+			Style: platform.PreeditClauseStyle(cl.Style),
+		}
+	}
+	return converted
+}
+
 func (hc *headlessCore) SendPreedit(preeditText string, caret int) {
 	if hc.isClosed() {
 		return
@@ -2400,18 +2429,35 @@ func (hc *headlessCore) SendPreeditWithClauses(preeditText string, selStart, sel
 	if hc.isClosed() {
 		return
 	}
-	var converted []imeClause
-	if len(clauses) > 0 {
-		converted = make([]imeClause, len(clauses))
-		for i, cl := range clauses {
-			converted[i] = imeClause{
-				start: cl.Start,
-				end:   cl.End,
-				style: mapBridgeIMEClauseStyle(cl.Style),
-			}
+	hc.win.sendPreeditWithClauses(preeditText, selStart, selEnd, decodeBridgeIMEClauses(clauses))
+}
+
+func (hc *headlessCore) SendIMECommit(dto corebridge.IMECommitDTO) {
+	if hc.isClosed() {
+		return
+	}
+	ev := platform.IMECommitEvent{
+		Session:         dto.Session,
+		FromComposition: dto.FromComposition,
+		DeleteBefore:    dto.DeleteBefore,
+		DeleteAfter:     dto.DeleteAfter,
+		HasReplaceRange: dto.HasReplaceRange,
+		ReplaceStart:    dto.ReplaceStart,
+		ReplaceEnd:      dto.ReplaceEnd,
+		Text:            dto.Text,
+		HasNextPreedit:  dto.HasNextPreedit,
+	}
+	if dto.HasNextPreedit {
+		ev.NextPreedit = platform.PreeditEvent{
+			Session:      dto.NextPreedit.Session,
+			Text:         dto.NextPreedit.Text,
+			SelStart:     dto.NextPreedit.SelStart,
+			SelEnd:       dto.NextPreedit.SelEnd,
+			HasSelection: dto.NextPreedit.HasSelection,
+			Clauses:      decodeBridgeIMEClauses(dto.NextPreedit.Clauses),
 		}
 	}
-	hc.win.sendPreeditWithClauses(preeditText, selStart, selEnd, converted)
+	hc.win.sendIMECommit(ev)
 }
 
 func (hc *headlessCore) ReplaceText(start, end int, replacement string) {
@@ -2435,7 +2481,7 @@ func (hc *headlessCore) SetCommitCompositionOnBlur(commit bool) {
 	hc.win.setCommitCompositionOnBlur(commit)
 }
 
-func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInputDTO), onCommit func()) {
+func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInputDTO), onCommit func(session uint64)) {
 	if hc.isClosed() {
 		return
 	}

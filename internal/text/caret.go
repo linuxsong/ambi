@@ -880,23 +880,25 @@ func (l *Line) FirstVisualSpan(start, end int) (x0, x1 float32, first, last int,
 		ranks[slots[v].idx] = v
 	}
 	minR, maxR := ranks[k0], ranks[k0]
-	x0, x1 = c.segs[k0].left, c.segs[k0].right
-	kLast := k0
+	curX0, curX1 := c.segs[k0].left, c.segs[k0].right
+	bestX0, bestX1, bestKLast := curX0, curX1, k0
 	for k := k0 + 1; k < k1; k++ {
 		r := ranks[k]
-		switch r {
-		case minR - 1:
+		if r < minR {
 			minR = r
-		case maxR + 1:
-			maxR = r
-		default:
-			return x0, x1, c.segs[k0].start, c.segs[kLast].end, true
 		}
-		x0 = min(x0, c.segs[k].left)
-		x1 = max(x1, c.segs[k].right)
-		kLast = k
+		if r > maxR {
+			maxR = r
+		}
+		curX0 = min(curX0, c.segs[k].left)
+		curX1 = max(curX1, c.segs[k].right)
+		// Since ranks is a bijection on [0, len(c.segs)), prefix [k0, k] is
+		// visually contiguous without holes iff maxR - minR == k - k0.
+		if maxR-minR == k-k0 {
+			bestX0, bestX1, bestKLast = curX0, curX1, k
+		}
 	}
-	return x0, x1, c.segs[k0].start, c.segs[kLast].end, true
+	return bestX0, bestX1, c.segs[k0].start, c.segs[bestKLast].end, true
 }
 
 func (l *Line) firstVisualSpanLTR(s, e int, lineLeft, lineRight float32) (x0, x1 float32, first, last int, ok bool) {

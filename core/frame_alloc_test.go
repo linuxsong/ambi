@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestPaintBindingsSteadyFrameZeroAllocs(t *testing.T) {
@@ -871,9 +872,9 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	hc.Focus(uint64(nid))
 	hc.SettleSync()
 
-	hc.win.sendPreeditWithClauses("nihao", 0, 2, []imeClause{
-		{start: 0, end: 2, style: imeClauseSelected},
-		{start: 2, end: 5, style: imeClauseRaw},
+	hc.win.sendPreeditWithClauses("nihao", 0, 2, []platform.PreeditClause{
+		{Start: 0, End: 2, Style: platform.PreeditClauseSelected},
+		{Start: 2, End: 5, Style: platform.PreeditClauseRaw},
 	})
 	// Warm both scene buffers and caches.
 	hc.Frame()
@@ -921,9 +922,9 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	}
 	hcML.Focus(uint64(nidML))
 	hcML.SettleSync()
-	hcML.win.sendPreeditWithClauses("composing", 0, 4, []imeClause{
-		{start: 0, end: 4, style: imeClauseSelected},
-		{start: 4, end: 9, style: imeClauseConverted},
+	hcML.win.sendPreeditWithClauses("composing", 0, 4, []platform.PreeditClause{
+		{Start: 0, End: 4, Style: platform.PreeditClauseSelected},
+		{Start: 4, End: 9, Style: platform.PreeditClauseConverted},
 	})
 	hcML.Frame()
 	nodeML := hcML.win.pipeline.tree.arena.resolve(nidML)

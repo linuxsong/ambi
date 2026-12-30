@@ -120,12 +120,6 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	return false
 }
 
-func (w *Window) dispatchTextIMEControlled(s string) {
-	w.runControlledIMEInput(func() {
-		w.dispatchTextEvent(s)
-	})
-}
-
 func (w *Window) dispatchTextEvent(s string) {
 	r := &w.input
 	t := r.tree()
@@ -143,7 +137,7 @@ func (w *Window) dispatchTextEvent(s string) {
 	}
 	merge := insertMergeKind(s)
 	if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == fn.cold.editable.state {
-		w.discardCompositionInFrame(t)
+		w.breakActiveCompositionExternal(t, fn.id)
 		merge = editMergeNone
 	}
 	w.applyEditableInsert(t, fn.id, s, merge)
@@ -223,6 +217,9 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 	if !accepted {
 		return true
 	}
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin()
+	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
 }
@@ -249,6 +246,20 @@ func (w *Window) applyEditableSelectionMode(
 	preferredX float32,
 	revealCaret bool,
 ) {
+	w.applyEditableSelectionModeWithOldSel(t, targetID, nextSel, nextAff, keepPreferredX, preferredX, revealCaret, false, TextSelection{})
+}
+
+func (w *Window) applyEditableSelectionModeWithOldSel(
+	t *treeStore,
+	targetID NodeID,
+	nextSel TextSelection,
+	nextAff text.Affinity,
+	keepPreferredX bool,
+	preferredX float32,
+	revealCaret bool,
+	useOverrideOldSel bool,
+	overrideOldSel TextSelection,
+) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
 		return
@@ -257,6 +268,9 @@ func (w *Window) applyEditableSelectionMode(
 	state := ec.state
 	state.checkMutationAllowed("TextFieldState.applyEditableSelection")
 	oldSel := state.sel
+	if useOverrideOldSel {
+		oldSel = overrideOldSel
+	}
 	nextSel = clampAndSnapSelection(state.text, nextSel)
 	changed := state.setSelectionInternal(nextSel, nextAff)
 	if keepPreferredX {
@@ -268,7 +282,9 @@ func (w *Window) applyEditableSelectionMode(
 	} else {
 		ec.clearPreferredX()
 	}
-	if changed {
+	effectiveChanged := changed || (useOverrideOldSel && state.sel != oldSel)
+	if effectiveChanged {
+		w.recordEditableMutationOrigin()
 		w.fireEditableCallbacksWithReveal(t, targetID, state, oldSel, false, true, revealCaret)
 		return
 	}
@@ -362,6 +378,9 @@ func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCo
 	}
 	if !accepted {
 		return true
+	}
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin()
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
@@ -530,6 +549,9 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 		return
 	}
 	tChanged, sChanged := state.commitPreparedEdit(prep, editMergeNone)
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin()
+	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
@@ -679,6 +701,9 @@ func (w *Window) applyEditablePastePayload(t *treeStore, pc pasteContext, clipTe
 	if !isWritableEditableForState(fn, pc.state) {
 		return
 	}
+	if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == pc.state {
+		w.breakActiveCompositionExternal(t, fn.id)
+	}
 	ec := fn.cold.editable
 	if ec.spec.OnPaste != nil {
 		cb := ec.spec.OnPaste
@@ -718,6 +743,9 @@ func (w *Window) applyEditablePasteInsert(t *treeStore, targetID NodeID, clipTex
 		return
 	}
 	tChanged, sChanged := state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin()
+	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
@@ -732,7 +760,12 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	if !ok {
 		return
 	}
-	w.fireEditableCallbacks(t, targetID, state, oldSel, state.text != oldText, state.sel != oldSel)
+	tChanged := state.text != oldText
+	sChanged := state.sel != oldSel
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin()
+	}
+	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 }
 
 func (w *Window) handleEditableNavOrEditKeyForOS(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers, goos string) bool {

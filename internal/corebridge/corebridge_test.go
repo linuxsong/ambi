@@ -148,10 +148,11 @@ func (h *dummyHeadless) ClearNotifications()              {}
 func (h *dummyHeadless) SendPreedit(string, int)          {}
 func (h *dummyHeadless) SendPreeditWithClauses(string, int, int, []IMEClauseDTO) {
 }
-func (h *dummyHeadless) ReplaceText(int, int, string)                     {}
-func (h *dummyHeadless) SelectText(int, int)                              {}
-func (h *dummyHeadless) SetCommitCompositionOnBlur(bool)                  {}
-func (h *dummyHeadless) SetIMECaptureHook(func(*IMETextInputDTO), func()) {}
+func (h *dummyHeadless) SendIMECommit(IMECommitDTO)                             {}
+func (h *dummyHeadless) ReplaceText(int, int, string)                           {}
+func (h *dummyHeadless) SelectText(int, int)                                    {}
+func (h *dummyHeadless) SetCommitCompositionOnBlur(bool)                        {}
+func (h *dummyHeadless) SetIMECaptureHook(func(*IMETextInputDTO), func(uint64)) {}
 func (h *dummyHeadless) IMEState() (IMEStateDTO, bool) {
 	return IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
 }

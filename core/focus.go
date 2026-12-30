@@ -1435,6 +1435,9 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 				w.discardCompositionInFrame(tree)
 			}
 		}
+		if newEditNode.Valid() {
+			w.syncIMESessionForFocusedNode(tree, tree.arena.resolve(newEditNode))
+		}
 		return
 	}
 	if old.state != nil {
@@ -1463,15 +1466,17 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 
 	hasActiveComp := w.ime.comp.active && w.ime.comp.nodeID == old.nodeID && w.ime.comp.statePtr == old.state
 	sameNodeSwap := old.nodeID.Valid() && old.nodeID == newEditNode && old.state != newState
-	if sameNodeSwap {
-		w.ime.sync.platformResetPending = true
-	}
 	f.activeEdit = activeEditSession{
 		nodeID:     newEditNode,
 		state:      newState,
 		onEditEnd:  newOnEditEnd,
 		readOnly:   newReadOnly,
 		pasteEpoch: nextEpoch,
+	}
+	if newEditNode.Valid() {
+		w.syncIMESessionForFocusedNode(tree, tree.arena.resolve(newEditNode))
+	} else {
+		w.clearIMESession()
 	}
 
 	oldID := old.nodeID

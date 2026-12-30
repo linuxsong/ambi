@@ -5,6 +5,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -225,28 +226,29 @@ type editableLayoutKey struct {
 }
 
 type editableResolvedSig struct {
-	state           *TextFieldState
-	textRev         uint64
-	sel             TextSelection
-	aff             text.Affinity
-	activeFocus     bool
-	contentW        float32
-	contentH        float32
-	padBoxW         float32
-	padBoxH         float32
-	padV            float32
-	scale           float32
-	textAlign       Align
-	rtl             bool
-	hidden          bool
-	redacted        bool
-	multiLine       bool
-	hasPlaceholder  bool
-	preeditActive   bool
-	preeditRev      uint64
-	preeditSelStart int
-	preeditSelEnd   int
-	env             textLayoutEnvSig
+	state               *TextFieldState
+	textRev             uint64
+	sel                 TextSelection
+	aff                 text.Affinity
+	activeFocus         bool
+	contentW            float32
+	contentH            float32
+	padBoxW             float32
+	padBoxH             float32
+	padV                float32
+	scale               float32
+	textAlign           Align
+	rtl                 bool
+	hidden              bool
+	redacted            bool
+	multiLine           bool
+	hasPlaceholder      bool
+	preeditActive       bool
+	preeditRev          uint64
+	preeditSelStart     int
+	preeditSelEnd       int
+	preeditHasSelection bool
+	env                 textLayoutEnvSig
 }
 
 type editablePreeditLayout struct {
@@ -946,28 +948,29 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	}
 	wantKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi, env)
 	sig := editableResolvedSig{
-		state:           ec.state,
-		textRev:         ec.state.textRev,
-		sel:             ec.state.sel,
-		aff:             ec.state.affinity,
-		activeFocus:     activeFocus,
-		contentW:        contentRect.Width,
-		contentH:        contentRect.Height,
-		padBoxW:         padBox.Width,
-		padBoxH:         padBox.Height,
-		padV:            pad[0] + pad[2],
-		scale:           scale,
-		textAlign:       ec.textAlign,
-		rtl:             rtl,
-		hidden:          hidden,
-		redacted:        ec.redacted,
-		multiLine:       multi,
-		hasPlaceholder:  hasPlaceholder,
-		preeditActive:   preeditActive,
-		preeditRev:      comp.rev,
-		preeditSelStart: comp.selStart,
-		preeditSelEnd:   comp.selEnd,
-		env:             env,
+		state:               ec.state,
+		textRev:             ec.state.textRev,
+		sel:                 ec.state.sel,
+		aff:                 ec.state.affinity,
+		activeFocus:         activeFocus,
+		contentW:            contentRect.Width,
+		contentH:            contentRect.Height,
+		padBoxW:             padBox.Width,
+		padBoxH:             padBox.Height,
+		padV:                pad[0] + pad[2],
+		scale:               scale,
+		textAlign:           ec.textAlign,
+		rtl:                 rtl,
+		hidden:              hidden,
+		redacted:            ec.redacted,
+		multiLine:           multi,
+		hasPlaceholder:      hasPlaceholder,
+		preeditActive:       preeditActive,
+		preeditRev:          comp.rev,
+		preeditSelStart:     comp.selStart,
+		preeditSelEnd:       comp.selEnd,
+		preeditHasSelection: comp.hasSelection,
+		env:                 env,
 	}
 	layoutFresh := ec.layoutTextRev == ec.state.textRev && ec.layoutKey == wantKey &&
 		((multi && ec.blocks != nil) || (!multi && ec.para != nil))
@@ -1287,7 +1290,7 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 	if preeditActive {
 		paintSingleLinePreeditUnderlines(sc, ec, comp, line, breakMap, originX, topY, lineH, invScale)
 	}
-	if focused && ec.caretColor.A > 0 {
+	if focused && ec.caretColor.A > 0 && (!preeditActive || comp.hasSelection) {
 		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
 		projFocus := origToProjOffset(caretOff, breakMap)
 		caretX := originX + line.CaretXAffinity(projFocus, caretAff)*invScale
@@ -1324,26 +1327,26 @@ func paintSingleLinePreeditHighlights(sc *scene.Scene, ec *editableCold, comp im
 	selCol := toSceneColor(ec.selectionColor)
 	paintedSelected := false
 	for _, cl := range comp.clauses {
-		if cl.style != imeClauseSelected {
+		if cl.Style != platform.PreeditClauseSelected {
 			continue
 		}
-		ps := origToProjOffset(markStart+cl.start, breakMap)
-		pe := origToProjOffset(markStart+cl.end, breakMap)
+		ps := origToProjOffset(markStart+cl.Start, breakMap)
+		pe := origToProjOffset(markStart+cl.End, breakMap)
 		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, selCol)
 		paintedSelected = true
 	}
-	if !paintedSelected && comp.selStart < comp.selEnd {
+	if !paintedSelected && comp.hasSelection && comp.selStart < comp.selEnd {
 		ps := origToProjOffset(markStart+comp.selStart, breakMap)
 		pe := origToProjOffset(markStart+comp.selEnd, breakMap)
 		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, selCol)
 	}
 }
 
-func preeditClauseUnderlineThickness(style imeClauseStyle) float32 {
+func preeditClauseUnderlineThickness(style platform.PreeditClauseStyle) float32 {
 	switch style {
-	case imeClauseSelected:
+	case platform.PreeditClauseSelected:
 		return 2
-	case imeClauseConverted:
+	case platform.PreeditClauseConverted:
 		return 1.5
 	default:
 		return 1
@@ -1363,9 +1366,9 @@ func paintSingleLinePreeditUnderlines(sc *scene.Scene, ec *editableCold, comp im
 		return
 	}
 	for _, cl := range comp.clauses {
-		thick := preeditClauseUnderlineThickness(cl.style)
-		ps := origToProjOffset(markStart+cl.start, breakMap)
-		pe := origToProjOffset(markStart+cl.end, breakMap)
+		thick := preeditClauseUnderlineThickness(cl.Style)
+		ps := origToProjOffset(markStart+cl.Start, breakMap)
+		pe := origToProjOffset(markStart+cl.End, breakMap)
 		paintLineRangeQuads(sc, line, ps, pe, originX, topY+max(0, lineH-thick), thick, invScale, col)
 	}
 }
@@ -1427,7 +1430,7 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 			paintMultiLinePreeditUnderlines(sc, ec, comp, bl, originX, topY, lineH, invScale)
 		}
 	}
-	if focused && ec.caretColor.A > 0 {
+	if focused && ec.caretColor.A > 0 && (!preeditActive || comp.hasSelection) {
 		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
 		paintEditableMultiLineCaret(sc, ec, blocks, caretOff, caretAff, contentRect.X, availW, textOriginY, viewTopY, viewBottomY, scale, invScale)
 	}
@@ -1443,15 +1446,15 @@ func paintMultiLinePreeditHighlights(sc *scene.Scene, ec *editableCold, comp ime
 	selCol := toSceneColor(ec.selectionColor)
 	paintedSelected := false
 	for _, cl := range comp.clauses {
-		if cl.style != imeClauseSelected {
+		if cl.Style != platform.PreeditClauseSelected {
 			continue
 		}
-		s := max(markStart+cl.start, ls) - bl.Start
-		e := min(markStart+cl.end, le) - bl.Start
+		s := max(markStart+cl.Start, ls) - bl.Start
+		e := min(markStart+cl.End, le) - bl.Start
 		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY, lineH, invScale, selCol)
 		paintedSelected = true
 	}
-	if !paintedSelected && comp.selStart < comp.selEnd {
+	if !paintedSelected && comp.hasSelection && comp.selStart < comp.selEnd {
 		s := max(markStart+comp.selStart, ls) - bl.Start
 		e := min(markStart+comp.selEnd, le) - bl.Start
 		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY, lineH, invScale, selCol)
@@ -1473,9 +1476,9 @@ func paintMultiLinePreeditUnderlines(sc *scene.Scene, ec *editableCold, comp ime
 		return
 	}
 	for _, cl := range comp.clauses {
-		thick := preeditClauseUnderlineThickness(cl.style)
-		s := max(markStart+cl.start, ls) - bl.Start
-		e := min(markStart+cl.end, le) - bl.Start
+		thick := preeditClauseUnderlineThickness(cl.Style)
+		s := max(markStart+cl.Start, ls) - bl.Start
+		e := min(markStart+cl.End, le) - bl.Start
 		paintLineRangeQuads(sc, bl.Line, s, e, originX, topY+max(0, lineH-thick), thick, invScale, col)
 	}
 }

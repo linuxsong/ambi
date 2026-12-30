@@ -1500,8 +1500,10 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	// Step 3: sample focus sequence before IME finish and dismiss callbacks so
 	// programmatic Focus/Blur inside OnChange/OnDismiss suppresses default pointer focus below.
 	seqBefore := r.win.focus.pendingSeq
+	var pendingCommitSel deferredIMECommitSel
+	defer r.flushDeferredIMECommitSel(&pendingCommitSel)
 	if r.win.ime.comp.active {
-		r.win.finishComposition(compEndByPolicy)
+		pendingCommitSel = r.win.finishCompositionDeferSel(compEndByPolicy)
 		if r.dispatchRevoked() {
 			return
 		}
@@ -1598,6 +1600,12 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	if isPrimaryROCandidate {
 		editTarget = r.findEditablePointerTarget(chain)
 	}
+	if !(isPrimaryROCandidate && editTarget != nil && pendingCommitSel.matchesTarget(editTarget)) {
+		r.flushDeferredIMECommitSel(&pendingCommitSel)
+		if r.dispatchRevoked() {
+			return
+		}
+	}
 	if !(isPrimaryROCandidate && r.win.textSel.drag.active && r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget)) {
 		r.applyDefaultPointerFocus(ev, prevVisibleButtons, seqBefore, chain)
 	}
@@ -1618,7 +1626,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	if isPrimaryROCandidate {
 		if editTarget != nil {
 			r.win.clearTextSelection()
-			r.beginEditablePointerGesture(editTarget, ev, rawClicks)
+			r.beginEditablePointerGestureWithOldSel(editTarget, ev, rawClicks, &pendingCommitSel)
 			return
 		}
 		if r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget) {

@@ -169,6 +169,10 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 }
 
 func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev PointerEvent, rawClicks int) {
+	r.beginEditablePointerGestureWithOldSel(target, ev, rawClicks, nil)
+}
+
+func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, ev PointerEvent, rawClicks int, deferred *deferredIMECommitSel) {
 	t := r.tree()
 	ec := target.editableCold()
 	state := ec.state
@@ -179,6 +183,13 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	if !ok {
 		r.clearEditableClickRecord()
 		return
+	}
+	useOverrideOldSel := false
+	var overrideOldSel TextSelection
+	if deferred != nil && deferred.active && deferred.nodeID == target.id && deferred.state == state {
+		useOverrideOldSel = true
+		overrideOldSel = deferred.oldSel
+		deferred.active = false
 	}
 	multi := ec.effectiveMultiLine()
 	var mode editableSelectMode
@@ -227,6 +238,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 	}
 	if mode == editableSelectChar && r.win != nil && !r.win.ime.sync.lastSynced.selecting {
 		r.win.markIMESyncDirty()
+		r.win.wakeIfPendingDeferredWork()
 	}
 	completed := false
 	defer func() {
@@ -234,7 +246,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 			r.resetEditableInteraction()
 		}
 	}()
-	r.win.applyEditableSelectionMode(t, target.id, nextSel, nextAff, false, 0, true)
+	r.win.applyEditableSelectionModeWithOldSel(t, target.id, nextSel, nextAff, false, 0, true, useOverrideOldSel, overrideOldSel)
 	completed = true
 	_ = r.validateEditableDragAfterCallback(gen, target.id, state, textRev, false)
 }
@@ -435,8 +447,12 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 	scale := normalizeScale(t.presentedScale)
 
 	if ec.effectiveMultiLine() {
+		blocks := ec.blocks
 		if !ec.hasFreshBlocks() {
-			return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+			if ec.preedit == nil || ec.preedit.blocks == nil || ec.preedit.doc != state.text {
+				return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+			}
+			blocks = ec.preedit.blocks
 		}
 		var scrollY float32
 		if sc := n.scrollCold(); sc != nil {
@@ -444,13 +460,21 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 		}
 		textOriginY := padBoxY + pad[0] - scrollY
 		shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
-		idx, aff := ec.blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
+		idx, aff := blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
 		return idx, aff, true
 	}
-	if ec.para == nil || len(ec.para.Lines) == 0 || ec.layoutTextRev != state.textRev {
-		return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+	para := ec.para
+	breakMap := ec.breakMap
+	scrollX := ec.committedScrollX
+	if para == nil || len(para.Lines) == 0 || ec.layoutTextRev != state.textRev {
+		if ec.preedit == nil || ec.preedit.para == nil || len(ec.preedit.para.Lines) == 0 || ec.preedit.doc != state.text {
+			return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+		}
+		para = ec.preedit.para
+		breakMap = ec.preedit.breakMap
+		scrollX = ec.preedit.committedScrollX
 	}
-	line := &ec.para.Lines[0]
+	line := &para.Lines[0]
 	winContentRect := Rect{
 		X:      contentX,
 		Y:      contentY,
@@ -458,9 +482,9 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 		Height: localContentRect.Height,
 	}
 	focused := n.flags&flagHasFocus != 0 && r.win.active
-	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, ec.committedScrollX)
+	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, scrollX)
 	projIdx, aff := line.IndexAtX((pos.X - originX) * scale)
-	return projToOrigOffset(projIdx, ec.breakMap), aff, true
+	return projToOrigOffset(projIdx, breakMap), aff, true
 }
 
 func editableWordRangeAt(s string, idx int) (start, end int) {

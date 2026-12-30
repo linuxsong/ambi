@@ -21,10 +21,8 @@ type framePublishScratch struct {
 	refsChanged       bool
 	stagedTextStates  map[*TextFieldState]NodeID
 	nextTextHosts     map[*TextFieldState]textFieldHostEntry
-	textReady         bool
 	textChanged       bool
 	stagedScrollCtrls map[*ScrollController]NodeID
-	scrollReady       bool
 	scrollChanged     bool
 	idScratch         idIndexScratch
 	semScratch        semExportScratch
@@ -37,10 +35,8 @@ func (s *framePublishScratch) reset() {
 	s.refsChanged = false
 	clear(s.stagedTextStates)
 	clear(s.nextTextHosts)
-	s.textReady = false
 	s.textChanged = false
 	clear(s.stagedScrollCtrls)
-	s.scrollReady = false
 	s.scrollChanged = false
 	s.idScratch.reset()
 	s.semScratch.reset()
@@ -702,8 +698,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	if p.canvasPaintTxActive {
 		p.rollbackCanvasPaintTx()
 	}
-	if st != nil && (st.hadPhase1 || st.phase1RefsPending || st.phase1TextPending || st.phase1ScrollPending ||
-		st.needLiveRefCommit || st.needLiveTextCommit || st.needLiveScrollCtrlCommit) {
+	if p.handleIndex.open || (st != nil && st.hadPhase1) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()

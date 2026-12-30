@@ -58,6 +58,7 @@ type framePipeline struct {
 	lastPinnedSemScale      float32
 	layoutScratch           []layout.NodeID
 	ovScratch               overlayScratch
+	handleIndex             frameHandleIndex
 	postLayoutScratch       postLayoutScratch
 	overflowCommit          overflowCommitScratch
 	fonts                   *text.FontSystem
@@ -319,9 +320,8 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			onErr = p.enqueueBoundaryError
 		}
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
-		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.recordPhase1Handles(st, hadDeferred)
+		p.handleIndex.openFrame()
 		if !p.verifyOnly {
 			p.appendLifecycleFromPhase1(st)
 		} else if len(st.pendingUnmount) > 0 {
@@ -353,6 +353,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
+		if p.lastVerifyErr == nil {
+			p.lastVerifyErr = p.verifyCommittedAlias()
+		}
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -1059,9 +1062,6 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 		p.paintFaultEscapeCloseChromeTx(sc, escapeModal, escapeCloseBtn, th, viewport, scale, tx)
 	}
 	if tx != nil {
-		if tx.deferredHandleAuditNeeded && p.validateFinalLiveTreeUniqueHandles(tx) {
-			return true
-		}
 		tx.publishStage = publishStagePaintStaged
 		swapped = true
 		return false
@@ -1485,7 +1485,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 	origClip Rect,
 	tx *presentRestartState,
 ) error {
-	const seedMode = seedAllLiveTree
 	wasCollapsed := n.flags&flagCollapsed != 0
 	committed := false
 	defer func() {
@@ -1516,24 +1515,20 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.overlayUnmountedInPaint = true
 	}
 	inVirtualRow := p.tree != nil && enclosingVirtualScrollInDomain(n) != nil
-	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
+	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, tx, nil); fbErr != nil {
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
 	if !inVirtualRow {
 		if ov != nil {
-			if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+			if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
 				return styleErr
 			}
-		} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, seedMode, tx); styleErr != nil {
+		} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), n, appTheme, dir, false, tx); styleErr != nil {
 			return styleErr
 		}
 	}
-	crossLayerHandlesChanged := tx != nil &&
-		(p.tree.virtualScrollCount > 0 || p.tree.overlayHostCount > 0) &&
-		(hadHandles || subtreeHasAnyHandle(n.children))
-	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow || crossLayerHandlesChanged {
-		markHandleOwnershipChanged(tx)
+	if hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow {
 		flags := dirtyLayout | dirtyPaint | dirtySummary
 		if inVirtualRow {
 			flags |= dirtyStyle
@@ -1567,11 +1562,13 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if isWindowVisualRoot {
 		targetRect = viewport
 	}
-	fbLID, didReset, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale, seedMode, tx)
+	fbLID, didReset, layoutErr := p.computeFallbackLayoutScoped(n, targetRect, scale, tx)
 	if layoutErr != nil {
 		return layoutErr
 	}
-	if didReset || p.layoutResetInPaint {
+	// Sealed layers keep their handles: a fallback handle that is already owned
+	// restarts the frame so the layer walk makes the later claimant lose (#H1).
+	if didReset || p.layoutResetInPaint || (tx != nil && !p.absorbPaintFallback(n)) {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		p.render.visualStale = true
 		committed = true
@@ -1592,7 +1589,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 			cur.bounds = n.bounds
 		}
-		p.syncPinnedRowBindingsForSubtree(n, tx, scale, windowRootEmpty)
+		p.syncPinnedRowBindingsForSubtree(n, scale, windowRootEmpty)
 		p.summarizeNode(p.tree.rootNode(), appTheme, viewport, false)
 		clearWindowRootFallbackDirty(n)
 		p.counters.Layouts++
@@ -1613,7 +1610,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if targetRect.Width > 0 && targetRect.Height > 0 && fbLID != invalidLayoutID {
 		p.placeNode(n, targetRect.X, targetRect.Y, scale, wasCollapsed)
 		p.syncVisualParentChildren(vp)
-		p.syncPinnedRowBindingsForSubtree(n, tx, scale, false)
+		p.syncPinnedRowBindingsForSubtree(n, scale, false)
 		fbClip := origClip.Intersect(targetRect)
 		p.summarizeNode(n, th, fbClip, true)
 		p.resolveEditableInSubtree(n, scale)
@@ -1638,7 +1635,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		n.clipRect = Rect{}
 		n.hitExtent = Rect{}
 		p.syncVisualParentChildren(vp)
-		p.syncPinnedRowBindingsForSubtree(n, tx, scale, true)
+		p.syncPinnedRowBindingsForSubtree(n, scale, true)
 		p.resolveEditableInSubtree(n, scale)
 	}
 	if ov != nil {

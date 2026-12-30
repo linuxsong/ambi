@@ -1790,43 +1790,6 @@ func (t *treeStore) commitRefs(nextRefs map[*Ref]NodeID) {
 	t.refs = nextRefs
 }
 
-func collectLiveRefsInto(root *RenderNode, dst *map[*Ref]NodeID) {
-	if root == nil {
-		return
-	}
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		if r := nodeRef(n); r != nil {
-			if *dst == nil {
-				*dst = make(map[*Ref]NodeID)
-			}
-			(*dst)[r] = n.id
-		}
-		if n.isOverlayHost() {
-			ov := n.overlayCold()
-			if ov == nil || ov.state != overlayActive {
-				return
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
-	}
-	walk(root)
-}
-
-func (t *treeStore) collectLiveRefs(root *RenderNode) map[*Ref]NodeID {
-	if t == nil || root == nil {
-		return nil
-	}
-	var live map[*Ref]NodeID
-	collectLiveRefsInto(root, &live)
-	return live
-}
-
 func (t *treeStore) commitStagedRefs(staged *map[*Ref]NodeID) {
 	if t == nil || staged == nil || (len(t.refs) == 0 && len(*staged) == 0) {
 		return
@@ -1854,13 +1817,6 @@ func (t *treeStore) commitStagedRefs(staged *map[*Ref]NodeID) {
 	}
 	t.refs, *staged = *staged, t.refs
 	clear(*staged)
-}
-
-func (t *treeStore) commitLiveRefs(root *RenderNode) {
-	if t == nil {
-		return
-	}
-	t.commitRefs(t.collectLiveRefs(root))
 }
 
 func (t *treeStore) pruneDeadRefs() {
@@ -1995,43 +1951,6 @@ func (t *treeStore) commitTextFieldHosts(nextStates map[*TextFieldState]NodeID) 
 	t.textFieldHosts = nextHosts
 }
 
-func collectLiveTextFieldHostsInto(root *RenderNode, dst *map[*TextFieldState]NodeID) {
-	if root == nil {
-		return
-	}
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		if st := nodeTextFieldState(n); st != nil {
-			if *dst == nil {
-				*dst = make(map[*TextFieldState]NodeID)
-			}
-			(*dst)[st] = n.id
-		}
-		if n.isOverlayHost() {
-			ov := n.overlayCold()
-			if ov == nil || ov.state != overlayActive {
-				return
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
-	}
-	walk(root)
-}
-
-func (t *treeStore) collectLiveTextFieldHosts(root *RenderNode) map[*TextFieldState]NodeID {
-	if t == nil || root == nil {
-		return nil
-	}
-	var live map[*TextFieldState]NodeID
-	collectLiveTextFieldHostsInto(root, &live)
-	return live
-}
-
 // validateTextFieldHostAppOwnership verifies cross-App ownership before PONR
 // without mutating any external TextFieldState field (no initDeps/bindApp).
 func (t *treeStore) validateTextFieldHostAppOwnership(nextStates map[*TextFieldState]NodeID) {
@@ -2157,13 +2076,6 @@ func (t *treeStore) commitStagedTextFieldHosts(stagedStates *map[*TextFieldState
 	}
 	t.textFieldHosts, *stagedHosts = *stagedHosts, t.textFieldHosts
 	clear(*stagedHosts)
-}
-
-func (t *treeStore) commitLiveTextFieldHosts(root *RenderNode) {
-	if t == nil {
-		return
-	}
-	t.commitTextFieldHosts(t.collectLiveTextFieldHosts(root))
 }
 
 func (t *treeStore) pruneDeadTextFieldHosts() {

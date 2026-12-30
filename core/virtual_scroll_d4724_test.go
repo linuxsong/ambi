@@ -711,7 +711,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		if progressed := pU.processScrollCommandsForDomain(stPanic, nil, 0, nil); !progressed {
+		if progressed := pU.processScrollCommandsForDomain(stPanic, 0, nil); !progressed {
 			t.Fatal("FIFO catchable ItemExtentAt panic must return cmdProgressed == true to schedule next DFS")
 		}
 		if stPanic.scrollBatch.consumed[0] || stPanic.scrollBatch.consumed[1] {
@@ -721,7 +721,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 			t.Fatal("FIFO catchable panic must mark target VirtualScroll dirtyPostLayout")
 		}
 
-		// domainHasUnconsumedScrollCmd skips RevealEditableCaret / zero kind and returns false when none belong to this domain.
+		// layerHasExecutableScrollCmd skips RevealEditableCaret and commands that belong to another layer.
 		stOtherDom := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds: []scrollCommand{
@@ -731,14 +731,14 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		if pU.domainHasUnconsumedScrollCmd(stOtherDom, nil, NodeID(999)) {
-			t.Fatal("domainHasUnconsumedScrollCmd must return false for other domain")
+		if pU.layerHasExecutableScrollCmd(stOtherDom, NodeID(999)) {
+			t.Fatal("layerHasExecutableScrollCmd must return false for another layer")
 		}
 	})
 
-	// 4. Hardening #2: markPullableScrollTargets filters with hasPullableScrollCmd,
-	//    avoiding spurious dirtying when blocked by a preceding or same-container geometry command.
-	t.Run("Hardening2_MarkPullableScrollTargetsNoSpuriousDirtying", func(t *testing.T) {
+	// 4. Hardening #2: hasPullableScrollCmd rejects a pull-on-visit that is blocked
+	//    by a preceding or same-container geometry command.
+	t.Run("Hardening2_PullableScrollCmdNoSpuriousPull", func(t *testing.T) {
 		ctrl := NewScrollController()
 		geoRef := NewRef()
 		childRef := NewRef()
@@ -770,7 +770,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 		row0ID, _ := tr.lookupByID("h2-row0")
 		vsNode := tr.arena.resolve(vsID)
 
-		// Case A: Preceding geometry command blocks clean VS -> must NOT mark dirtyPostLayout!
+		// Case A: Preceding geometry command blocks clean VS -> must NOT be pullable!
 		stPreceding := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds: []scrollCommand{
@@ -780,13 +780,11 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		vsNode.dirty &^= dirtyPostLayout
-		p.markPullableScrollTargets(stPreceding, nil, 0, tr.rootNode())
-		if vsNode.dirty&dirtyPostLayout != 0 {
-			t.Fatal("H2 Case A: preceding geometry command must block markPullableScrollTargets")
+		if p.hasPullableScrollCmd(stPreceding, vsNode) {
+			t.Fatal("H2 Case A: preceding geometry command must block hasPullableScrollCmd")
 		}
 
-		// Case B: Trailing ScrollToNode targeting same VS -> must NOT mark dirtyPostLayout!
+		// Case B: Trailing ScrollToNode targeting same VS -> must NOT be pullable!
 		stSameToNode := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds: []scrollCommand{
@@ -796,12 +794,11 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		p.markPullableScrollTargets(stSameToNode, nil, 0, tr.rootNode())
-		if vsNode.dirty&dirtyPostLayout != 0 {
-			t.Fatal("H2 Case B: same-container trailing ScrollToNode must block markPullableScrollTargets")
+		if p.hasPullableScrollCmd(stSameToNode, vsNode) {
+			t.Fatal("H2 Case B: same-container trailing ScrollToNode must block hasPullableScrollCmd")
 		}
 
-		// Case C: Trailing ScrollIntoView targeting mounted descendant of same VS -> must NOT mark dirtyPostLayout!
+		// Case C: Trailing ScrollIntoView targeting mounted descendant of same VS -> must NOT be pullable!
 		stSameInto := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds: []scrollCommand{
@@ -811,21 +808,19 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		p.markPullableScrollTargets(stSameInto, nil, 0, tr.rootNode())
-		if vsNode.dirty&dirtyPostLayout != 0 {
-			t.Fatal("H2 Case C: same-container descendant ScrollIntoView must block markPullableScrollTargets")
+		if p.hasPullableScrollCmd(stSameInto, vsNode) {
+			t.Fatal("H2 Case C: same-container descendant ScrollIntoView must block hasPullableScrollCmd")
 		}
 
-		// Case D: Unblocked controller command -> MUST mark dirtyPostLayout!
+		// Case D: Unblocked controller command -> MUST be pullable!
 		stEligible := &presentRestartState{
 			scrollBatch: scrollCmdBatch{
 				cmds:     []scrollCommand{{kind: scrollCmdToY, ctrl: ctrl, offset: Point{Y: 20}}},
 				consumed: []bool{false},
 			},
 		}
-		p.markPullableScrollTargets(stEligible, nil, 0, tr.rootNode())
-		if vsNode.dirty&dirtyPostLayout == 0 {
-			t.Fatal("H2 Case D: unblocked pullable controller command must mark dirtyPostLayout")
+		if !p.hasPullableScrollCmd(stEligible, vsNode) {
+			t.Fatal("H2 Case D: unblocked controller command must be pullable")
 		}
 	})
 
@@ -1006,12 +1001,11 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 		}
 	})
 
-	// 6. P1-4: Overlay shell tombstone in s.frameGKs vs:
+	// 6. P1-4: Overlay shell tombstone of the current overlay round vs:
 	//    - inrow: Step 2 panic inside in-row EB triggers recoverBoundaryTx(inDeferredRow=true) -> skips shell tombstone 0
-	//      at core/lifecycle.go:280 and mounts fallback reusing gkShellTomb!
+	//      and mounts fallback reusing gkShellTomb!
 	//    - shell: VS uncaught panic escapes to outer shell EB2 via finalizeContainerEscapeRecovery ->
-	//      recoverBoundaryTx(seedLayerLive, inDeferredRow=false) -> preserves shell tombstone 0 at core/lifecycle.go:324
-	//      in dropOwnLayerRowSeeds and escalates errDuplicateGlobalKey!
+	//      recoverBoundaryTx(inDeferredRow=false) -> seeds shell tombstone 0 and escalates errDuplicateGlobalKey!
 	t.Run("OverlayShellTombstoneIsolationVsInRowAndShellEB", func(t *testing.T) {
 		for _, target := range []string{"inrow", "shell"} {
 			t.Run(target, func(t *testing.T) {
@@ -1025,7 +1019,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 								Position: &Point{X: 0, Y: 0},
 								Content: func(*Cx) Element {
 									return Column(
-										// 1. Overlay shell EB that records gkShellTomb then panics on trip -> writes s.frameGKs[gkShellTomb]=0.
+										// 1. Overlay shell EB that records gkShellTomb then panics on trip -> gkShellTomb is tombstoned for this layer.
 										ErrorBoundary(
 											func(cx *Cx) Element {
 												if trip.Get(cx) {
@@ -1039,7 +1033,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 											func(_ error, _ func()) Element { return Div().ID("ov-tomb-fb") },
 										),
 										// 2. Overlay VS with an in-row EB whose child panics in Step 2 (PaintBindings.Style) when target=="inrow",
-										//    entering recoverBoundaryTx(..., seedLayerLive, s, st) with inDeferredRow=true!
+										//    entering recoverBoundaryTx with inDeferredRow=true!
 										VirtualScroll(VirtualScrollSpec{
 											Axis:       ScrollAxisVertical,
 											ItemCount:  1,
@@ -1064,8 +1058,8 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 											},
 										}).Style(vsBoxStyle(80, 20)),
 										// 3. Second overlay shell EB wrapping a VS that panics uncaught when target=="shell" ->
-										//    escapes via finalizeContainerEscapeRecovery -> recoverBoundaryTx(seedLayerLive, s, st) ->
-										//    dropOwnLayerRowSeeds preserves shell tombstone 0 so fallback reusing gkShellTomb escalates!
+										//    escapes via finalizeContainerEscapeRecovery -> recoverBoundaryTx ->
+										//    seeds shell tombstone 0 so fallback reusing gkShellTomb escalates!
 										ErrorBoundary(
 											func(*Cx) Element {
 												return VirtualScroll(VirtualScrollSpec{
@@ -1371,19 +1365,18 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 
 		t.Run("whitebox_stale_live_owner_overwritten_and_purged_all_5_handles", func(t *testing.T) {
 			tr := newTreeStore(NewApp())
-			s := &overlayScratch{}
-			s.ensureMaps()
+			p := &framePipeline{tree: tr}
 			ov := tr.arena.alloc()
 			ov.kind = kindOverlay
-			nOld := tr.arena.alloc()
-			nOld.kind = kindOverflowRow
-			nOld.parentPtr = ov
-			nNew := tr.arena.alloc()
-			nNew.kind = kindOverflowRow
-			nNew.parentPtr = ov
-			nNewText := tr.arena.alloc()
-			nNewText.kind = kindEditableText
-			nNewText.parentPtr = ov
+			allocChild := func(kind nodeKind) *RenderNode {
+				n := tr.arena.alloc()
+				n.kind = kind
+				n.parentPtr = ov
+				return n
+			}
+			nOld := allocChild(kindOverflowRow)
+			nNew := allocChild(kindOverflowRow)
+			nNewText := allocChild(kindEditableText)
 
 			gk := NewGlobalKey()
 			ref := NewRef()
@@ -1392,40 +1385,50 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 			ctrl := NewScrollController()
 
 			// nOld is LIVE (not flagDead), but no longer owns any of the 5 handles!
-			s.frameGKs[gk] = nOld.id
-			s.frameRefs[ref] = nOld.id
-			s.ovPendingRefs[ref] = nOld.id
-			s.frameOverflowStates[ovState] = nOld.id
-			s.seenTextStates[tfState] = nOld.id
-			s.frameScrollControllers[ctrl] = nOld.id
-			s.ovPendingScrollControllers[ctrl] = nOld.id
+			idx := &p.handleIndex
+			idx.openFrame()
+			idx.cur = handleTable{
+				globalKeys: map[GlobalKey]NodeID{gk: nOld.id},
+				refs:       map[*Ref]NodeID{ref: nOld.id},
+				overflow:   map[*OverflowState]NodeID{ovState: nOld.id},
+				text:       map[*TextFieldState]NodeID{tfState: nOld.id},
+				scroll:     map[*ScrollController]NodeID{ctrl: nOld.id},
+			}
 
-			// 1. Live challengers owning all 5 handles must overwrite stale live nOld with conflict == false.
+			// 1. Live challengers owning all 5 handles must overwrite stale live nOld without conflict.
 			nNew.ensureCold().globalKey = gk
 			nNew.ensureCold().ref = ref
 			nNew.ensureCold().overflow = &overflowCold{state: ovState}
 			nNew.ensureCold().scroll = &scrollCold{controller: ctrl}
 			nNewText.ensureCold().editable = &editableCold{state: tfState}
-			if publishSingleNodeToOverlayMaps(tr, s, ov.id, nNew) || publishSingleNodeToOverlayMaps(tr, s, ov.id, nNewText) {
-				t.Fatal("stale live previous owner must be overwritten without reporting conflict")
+			walk := layerWalk{p: p, idx: idx, visit: layerVisitClaim, layerID: ov.id}
+			for _, n := range []*RenderNode{nNew, nNewText} {
+				if err := walk.claim(n); err != nil {
+					t.Fatalf("stale live previous owner must be overwritten without conflict, got %v", err)
+				}
 			}
-			if s.frameGKs[gk] != nNew.id || s.frameRefs[ref] != nNew.id || s.ovPendingRefs[ref] != nNew.id ||
-				s.frameOverflowStates[ovState] != nNew.id || s.seenTextStates[tfState] != nNewText.id ||
-				s.frameScrollControllers[ctrl] != nNew.id || s.ovPendingScrollControllers[ctrl] != nNew.id {
-				t.Fatal("expected all 5 handle maps updated to live new owners")
+			if idx.cur.globalKeys[gk] != nNew.id || idx.cur.refs[ref] != nNew.id || idx.cur.overflow[ovState] != nNew.id ||
+				idx.cur.text[tfState] != nNewText.id || idx.cur.scroll[ctrl] != nNew.id {
+				t.Fatal("expected all 5 handle tables updated to live new owners")
 			}
 
-			// 2. Abandon all 5 handles on live nodes -> purgeDeadOrUnmountedFromOverlayMaps(nil) must delete all 5.
+			// 2. Abandoning all 5 handles on live nodes removes every one of them from the staged result.
 			nNew.cold.globalKey = GlobalKey{}
 			nNew.cold.ref = nil
 			nNew.cold.overflow.state = nil
 			nNew.cold.scroll.controller = nil
 			nNewText.cold.editable.state = nil
-			purgeDeadOrUnmountedFromOverlayMaps(tr, s, nil)
-			if len(s.frameGKs) != 0 || len(s.frameRefs) != 0 || len(s.ovPendingRefs) != 0 ||
-				len(s.frameOverflowStates) != 0 || len(s.seenTextStates) != 0 ||
-				len(s.frameScrollControllers) != 0 || len(s.ovPendingScrollControllers) != 0 {
-				t.Fatalf("expected all 5 abandoned handle maps empty after purge")
+			var live handleTable
+			stageLiveHandles(tr, &live.globalKeys, idx.cur.globalKeys, (*RenderNode).globalKey)
+			stageLiveHandles(tr, &live.refs, idx.cur.refs, nodeRef)
+			stageLiveHandles(tr, &live.overflow, idx.cur.overflow, nodeOverflowState)
+			stageLiveHandles(tr, &live.text, idx.cur.text, nodeTextFieldState)
+			stageLiveHandles(tr, &live.scroll, idx.cur.scroll, nodeScrollController)
+			if len(live.globalKeys)+len(live.refs)+len(live.overflow)+len(live.text)+len(live.scroll) != 0 {
+				t.Fatalf("expected all 5 abandoned handles dropped, got %+v", live)
+			}
+			if p.frameRefNode(ref) != nil || p.frameScrollNode(ctrl) != nil {
+				t.Fatal("abandoned handles must not resolve")
 			}
 		})
 	})
@@ -1712,7 +1715,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				consumed: []bool{false, false},
 			},
 		}
-		if hc.win.pipeline.hasPullableScrollCmd(stCheck, nil, innerVSNode) {
+		if hc.win.pipeline.hasPullableScrollCmd(stCheck, innerVSNode) {
 			t.Fatal("P2-B: outer ScrollToNode targeting inner VS descendant must block inner VS pull-on-visit")
 		}
 
@@ -1857,8 +1860,8 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 	})
 
 	// 13. R2 P1-2: Overlay handle publish strictly enforces D4724 #3 (same-layer healthy beats
-	//     failed ErrorBoundary fallback) across DFS, shell publish, two-phase layer full publish,
-	//     and canWriteOverlayHandle same-layer healthy overwrite.
+	//     failed ErrorBoundary fallback) across container execution, incremental and full claims,
+	//     and same-layer healthy-first arbitration.
 	t.Run("R2_P1_2_OverlayHealthyFirstPublishAndOverwrite", func(t *testing.T) {
 		// (1) Earlier VS_A in-row failed EB fallback steals ctrl (ScrollView or VirtualScroll);
 		//     later healthy VS_B mounts VS_healthy(ctrl) -> healthy MUST win, scroll to 80, settle true,
@@ -2133,63 +2136,65 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 			})
 		}
 
-		// (4) Same-layer healthy overwrites failed-fallback owner in canWriteOverlayHandle (write=true, conflict=true),
-		//     while cross-overlay earlier owner is preserved without overwrite (write=false, conflict=true).
-		t.Run("canWriteOverlayHandle_same_layer_healthy_overwrite_vs_cross_layer_preserve", func(t *testing.T) {
+		// (4) Same-layer healthy nodes outrank an earlier failed fallback, while a sealed
+		//     earlier overlay keeps its handle against a healthy node of a later overlay.
+		t.Run("same_layer_healthy_outranks_failed_fallback_vs_cross_layer_sealed_owner_wins", func(t *testing.T) {
 			tr := newTreeStore(NewApp())
-			s := &overlayScratch{}
-			s.ensureMaps()
+			p := &framePipeline{tree: tr}
 			ovA := tr.arena.alloc()
 			ovA.kind = kindOverlay
+			ovA.ensureCold().overlay = &overlayCold{state: overlayActive}
 			ovB := tr.arena.alloc()
 			ovB.kind = kindOverlay
+			ovB.ensureCold().overlay = &overlayCold{state: overlayActive}
 			ebA := tr.arena.alloc()
 			ebA.kind = kindErrorBoundary
 			ebA.parentPtr = ovA
 			ebA.ensureCold().boundary = &errorBoundaryCold{failed: true}
 			fallbackA := tr.arena.alloc()
 			fallbackA.parentPtr = ebA
+			ebA.children = []*RenderNode{fallbackA}
 			healthyA := tr.arena.alloc()
 			healthyA.parentPtr = ovA
+			ovA.children = []*RenderNode{ebA, healthyA}
 			healthyB := tr.arena.alloc()
 			healthyB.parentPtr = ovB
+			ovB.children = []*RenderNode{healthyB}
 
 			gkSame := NewGlobalKey()
 			refSame := NewRef()
 			ctrlSame := NewScrollController()
 			refCross := NewRef()
-
-			fallbackA.ensureCold().globalKey = gkSame
-			fallbackA.ensureCold().ref = refSame
-			fallbackA.ensureCold().scroll = &scrollCold{controller: ctrlSame}
-			s.frameGKs[gkSame] = fallbackA.id
-			s.frameRefs[refSame] = fallbackA.id
-			s.ovPendingRefs[refSame] = fallbackA.id
-			s.frameScrollControllers[ctrlSame] = fallbackA.id
-			s.ovPendingScrollControllers[ctrlSame] = fallbackA.id
-
-			// Same-layer healthyA overwrites failed fallbackA and still reports conflict=true for layer arbitration.
-			healthyA.ensureCold().globalKey = gkSame
-			healthyA.ensureCold().ref = refSame
-			healthyA.ensureCold().scroll = &scrollCold{controller: ctrlSame}
-			if !publishSingleNodeToOverlayMaps(tr, s, ovA.id, healthyA) {
-				t.Fatal("same-layer healthy overwrite must still report conflict=true to trigger arbitration")
-			}
-			if s.frameGKs[gkSame] != healthyA.id || s.frameRefs[refSame] != healthyA.id || s.ovPendingRefs[refSame] != healthyA.id ||
-				s.frameScrollControllers[ctrlSame] != healthyA.id || s.ovPendingScrollControllers[ctrlSame] != healthyA.id {
-				t.Fatal("same-layer healthy node must overwrite failed-boundary fallback in overlay maps")
+			for _, n := range []*RenderNode{fallbackA, healthyA} {
+				n.ensureCold().globalKey = gkSame
+				n.ensureCold().ref = refSame
+				n.ensureCold().scroll = &scrollCold{controller: ctrlSame}
 			}
 
-			// Cross-overlay healthyB must NOT overwrite earlier ovA failed fallback owner.
+			idx := &p.handleIndex
+			idx.openFrame()
+			walk := layerWalk{p: p, idx: idx, visit: layerVisitClaim, layerID: ovA.id}
+			if walk.layer(nil, ovA.children) || walk.dupNode != fallbackA || !errors.Is(walk.dupErr, errDuplicateGlobalKey) {
+				t.Fatalf("same-layer duplicate: dupNode=%v err=%v, want fallbackA losing with errDuplicateGlobalKey", walk.dupNode, walk.dupErr)
+			}
+			if idx.cur.globalKeys[gkSame] != healthyA.id || idx.cur.refs[refSame] != healthyA.id || idx.cur.scroll[ctrlSame] != healthyA.id {
+				t.Fatal("same-layer healthy node must own every handle shared with a failed fallback")
+			}
+			idx.cur.clear()
+
+			healthyA.cold.globalKey = GlobalKey{}
+			healthyA.cold.ref = nil
+			healthyA.cold.scroll = nil
 			fallbackA.cold.ref = refCross
-			s.frameRefs[refCross] = fallbackA.id
-			s.ovPendingRefs[refCross] = fallbackA.id
 			healthyB.ensureCold().ref = refCross
-			if !publishSingleNodeToOverlayMaps(tr, s, ovB.id, healthyB) {
-				t.Fatal("cross-overlay duplicate Ref must report conflict=true")
+			if dupNode, err := p.claimLayer(ovA.id); dupNode != nil || err != nil {
+				t.Fatalf("claimLayer(ovA): dup=%v err=%v", dupNode, err)
 			}
-			if s.frameRefs[refCross] != fallbackA.id || s.ovPendingRefs[refCross] != fallbackA.id {
-				t.Fatal("cross-overlay healthy node must preserve earlier overlay winner without overwrite")
+			if dupNode, err := p.claimLayer(ovB.id); dupNode != healthyB || !errors.Is(err, errDuplicateRef) {
+				t.Fatalf("claimLayer(ovB): dup=%v err=%v, want healthyB losing with errDuplicateRef", dupNode, err)
+			}
+			if p.frameRefNode(refCross) != fallbackA {
+				t.Fatal("sealed earlier overlay must keep its handle against a later overlay")
 			}
 		})
 	})
@@ -2307,10 +2312,9 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 
 // TestD4724R2PreOverlayStyleFallbackDefer verifies that when an ErrorBoundary inside
 // an Overlay panics during runOverlayStylePhaseInternal (in-place same-layer recovery
-// without main restart), lifecycle.go passes bn.children into publishLiveSubtreeToOverlayMaps.
-// When VirtualScroll containers exist, failed fallback roots (isInsideFailedBoundaryInLayer(r))
-// MUST be skipped so a stealing VS_thief(ctrl) inside the fallback cannot write s before
-// Round 0 DFS and permanently consume ctrl.ScrollToIndex ahead of healthy VS_outer -> VS_inner(ctrl).
+// without main restart), the fallback is ranked after every healthy node of the same layer,
+// so a stealing VS_thief(ctrl) inside the fallback cannot claim ctrl before the healthy
+// containers run and permanently consume ctrl.ScrollToIndex ahead of healthy VS_outer -> VS_inner(ctrl).
 func TestD4724R2PreOverlayStyleFallbackDefer(t *testing.T) {
 	for _, hot := range []bool{false, true} {
 		sub := "cold_fresh_overlay"

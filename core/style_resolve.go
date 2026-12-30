@@ -46,12 +46,12 @@ func (p *framePipeline) runStylePhase(root *RenderNode, baseTheme *Theme, baseDi
 }
 
 func (p *framePipeline) runStylePhaseTx(root *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) {
-	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, seedMainOnly, tx); err != nil {
+	if err := p.runStylePhaseScoped(root, nil, baseTheme, baseDir, forceAll, tx); err != nil {
 		panic(err)
 	}
 }
 
-func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, seedMode boundarySeedMode, tx *presentRestartState) error {
+func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme *Theme, baseDir LayoutDirection, forceAll bool, tx *presentRestartState) error {
 	p.checkWritablePhase("runStylePhase")
 	if root == nil || (!forceAll && root.dirty&(dirtyStyle|subDirtyStyle) == 0 && root.inhDirtyMask() == 0) {
 		return nil
@@ -72,7 +72,7 @@ func (p *framePipeline) runStylePhaseScoped(root, stopAt *RenderNode, baseTheme 
 				return p.collectFailedAncestors(bn.parentPtr, stopAt, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, seedMode, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue

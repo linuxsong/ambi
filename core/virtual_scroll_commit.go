@@ -23,12 +23,11 @@ type virtualStep2Context struct {
 
 func (p *framePipeline) runVirtualScrollStep1(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	plan *virtualContainerPlan,
 ) (step2 virtualStep2Context, progressed bool, ok bool) {
 	if plan.emptyOrInvalid {
-		progressed = p.commitEmptyVirtualScrollContainer(st, s, pass.domainOverlayID, plan)
+		progressed = p.commitEmptyVirtualScrollContainer(st, pass.domainOverlayID, plan)
 		return virtualStep2Context{}, progressed, true
 	}
 
@@ -79,11 +78,11 @@ func (p *framePipeline) runVirtualScrollStep1(
 	contentChanged := false
 	caught := p.executeStep1RowsProtected(localSt, domainBaseCx, plan, &nextRows, &contentChanged)
 	if caught != nil {
-		p.teardownUncommittedStep1(st, s, pass, plan, localSt, nextRows, pendingOnError, caught)
+		p.teardownUncommittedStep1(st, pass, plan, localSt, nextRows, pendingOnError, caught)
 		return virtualStep2Context{}, false, false
 	}
 
-	progressed = p.commitVirtualScrollStep1(st, s, pass.domainOverlayID, plan, localSt, nextRows, pendingOnError, contentChanged)
+	progressed = p.commitVirtualScrollStep1(st, pass.domainOverlayID, plan, localSt, nextRows, pendingOnError, contentChanged)
 	// localSt goes out of scope immediately upon return, releasing it before Step 2.
 	return step2, progressed, true
 }
@@ -256,7 +255,6 @@ func (p *framePipeline) reconcileVirtualRowStep1(
 
 func (p *framePipeline) commitEmptyVirtualScrollContainer(
 	st *presentRestartState,
-	s *overlayScratch,
 	domainOverlayID NodeID,
 	plan *virtualContainerPlan,
 ) bool {
@@ -276,9 +274,7 @@ func (p *framePipeline) commitEmptyVirtualScrollContainer(
 			}
 		}
 		if len(roots) > 0 {
-			unmounted := collectLiveSubtreeNodes(roots)
 			st.purgeBuiltOverlaysInSubtree(roots)
-			purgeDeadOrUnmountedFromOverlayMaps(t, s, unmounted)
 			p.stageSubtreeUnmount(roots)
 			unmountedAny = true
 		}
@@ -307,9 +303,7 @@ func (p *framePipeline) commitEmptyVirtualScrollContainer(
 	)
 	vsNode.dirty &^= dirtyPostLayout
 	if unmountedAny || topoChanged {
-		markHandleOwnershipChanged(st)
-		st.markNeedLiveRefCommit()
-		st.markNeedLiveScrollCtrlCommit()
+		p.handleIndex.openFrame()
 	}
 	if topoChanged || unmountedAny {
 		if st != nil {
@@ -327,7 +321,6 @@ func (p *framePipeline) commitEmptyVirtualScrollContainer(
 
 func (p *framePipeline) commitVirtualScrollStep1(
 	st *presentRestartState,
-	s *overlayScratch,
 	domainOverlayID NodeID,
 	plan *virtualContainerPlan,
 	localSt *phase1State,
@@ -360,7 +353,7 @@ func (p *framePipeline) commitVirtualScrollStep1(
 			localSt.detachedRoots = append(localSt.detachedRoots, n)
 		}
 	}
-	unmountedAny := p.finalizeVirtualStep1LocalState(st, s, localSt)
+	unmountedAny := p.finalizeVirtualStep1LocalState(st, localSt)
 
 	if len(pendingOnError) > 0 {
 		for _, cb := range pendingOnError {
@@ -396,9 +389,7 @@ func (p *framePipeline) commitVirtualScrollStep1(
 	)
 
 	if unmountedAny || topoChanged || contentChanged {
-		markHandleOwnershipChanged(st)
-		st.markNeedLiveRefCommit()
-		st.markNeedLiveScrollCtrlCommit()
+		p.handleIndex.openFrame()
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 	}
@@ -430,7 +421,6 @@ func truncateFreeRowSubs(vc *virtualScrollCold, poolPopped int) {
 
 func (p *framePipeline) finalizeVirtualStep1LocalState(
 	st *presentRestartState,
-	s *overlayScratch,
 	localSt *phase1State,
 ) bool {
 	t := p.tree
@@ -446,7 +436,6 @@ func (p *framePipeline) finalizeVirtualStep1LocalState(
 	st.importPhase1FaultTracking(localSt)
 	if len(localSt.pendingUnmount) > 0 {
 		unmounted = true
-		purgeDeadOrUnmountedFromOverlayMaps(t, s, localSt.pendingUnmount)
 	}
 	if !p.verifyOnly {
 		p.appendLifecycleFromPhase1(localSt)
@@ -461,7 +450,6 @@ func (p *framePipeline) finalizeVirtualStep1LocalState(
 
 func (p *framePipeline) runVirtualScrollStep2(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	ctx *virtualStep2Context,
 	items []virtualRowPlanItem,
@@ -485,13 +473,13 @@ func (p *framePipeline) runVirtualScrollStep2(
 			continue
 		}
 		item := &items[i]
-		rowChanged, rowPlaced, uncatchable, escapedErr := p.styleLayoutPlaceRowWithRecoveryStep2(st, s, ctx, item, rowNode, rowEntry)
+		rowChanged, rowPlaced, uncatchable, escapedErr := p.styleLayoutPlaceRowWithRecoveryStep2(st, ctx, item, rowNode, rowEntry)
 		if uncatchable != nil {
-			p.teardownCommittedContainer(st, s, pass, vsNode, vc, ctx.sc, uncatchable)
+			p.teardownCommittedContainer(st, pass, vsNode, vc, ctx.sc, uncatchable)
 			return false
 		}
 		if escapedErr != nil {
-			p.teardownCommittedContainer(st, s, pass, vsNode, vc, ctx.sc, escapedErr)
+			p.teardownCommittedContainer(st, pass, vsNode, vc, ctx.sc, escapedErr)
 			return false
 		}
 		if rowChanged {
@@ -523,7 +511,6 @@ func (p *framePipeline) runVirtualScrollStep2(
 
 func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 	st *presentRestartState,
-	s *overlayScratch,
 	ctx *virtualStep2Context,
 	item *virtualRowPlanItem,
 	rowNode *RenderNode,
@@ -553,11 +540,10 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 				failNode = resolved
 			}
 		}
-		recovered, esc := p.recoverInRowBoundaryStep2(st, s, ctx.vsNode, rowNode, failNode, recoveredToError(caught))
+		recovered, esc := p.recoverInRowBoundaryStep2(st, ctx.vsNode, rowNode, failNode, recoveredToError(caught))
 		if !recovered {
 			return false, false, nil, esc
 		}
-		markHandleOwnershipChanged(st)
 		changed = true
 		forceAfterRecovery = true
 		dstEntry.hasLayoutBox = false
@@ -566,7 +552,6 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 
 func (p *framePipeline) recoverInRowBoundaryStep2(
 	st *presentRestartState,
-	s *overlayScratch,
 	vsNode *RenderNode,
 	rowNode *RenderNode,
 	startNode *RenderNode,
@@ -585,7 +570,7 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 			return false, p.collectFailedAncestors(bn.parentPtr, vsNode, routedErr)
 		}
 		p.frameRecoveryRounds++
-		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, seedLayerLive, s, st, nil)
+		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, st, nil)
 		if fbErr == nil {
 			return true, nil
 		}
@@ -870,7 +855,6 @@ func (p *framePipeline) prunePinnedRowsForUnmounted(actuallyUnmounted []*RenderN
 
 func (p *framePipeline) consumeActuallyUnmountedForTeardown(
 	st *presentRestartState,
-	s *overlayScratch,
 	vsNode *RenderNode,
 	actuallyUnmounted []*RenderNode,
 	localSt *phase1State,
@@ -885,7 +869,6 @@ func (p *framePipeline) consumeActuallyUnmountedForTeardown(
 			st.purgeBuiltOverlay(u.id)
 		}
 	}
-	purgeDeadOrUnmountedFromOverlayMaps(p.tree, s, actuallyUnmounted)
 	p.prunePinnedRowsForUnmounted(actuallyUnmounted)
 	p.stageUnmountNodes(actuallyUnmounted)
 	return extraPurged
@@ -961,16 +944,13 @@ func (p *framePipeline) resetFailedVirtualScrollContainer(
 
 func (p *framePipeline) finalizeContainerEscapeRecovery(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	extraPurged *purgedFaultMeta,
 	caught any,
 	uncatchable bool,
 ) {
-	markHandleOwnershipChanged(st)
-	st.markNeedLiveRefCommit()
-	st.markNeedLiveScrollCtrlCommit()
+	p.handleIndex.openFrame()
 	if uncatchable {
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
@@ -981,26 +961,16 @@ func (p *framePipeline) finalizeContainerEscapeRecovery(
 	if vsNode != nil {
 		start = vsNode.parentPtr
 	}
-	p.recoverBoundaryCascadeTxWithMode(
-		start,
-		recoveredToError(caught),
-		p.tree.app.Theme(),
-		p.tree.effectiveLayoutDir(),
-		seedLayerLive,
-		s,
-		st,
-		extraPurged,
-	)
+	p.recoverBoundaryCascadeTx(start, recoveredToError(caught), p.tree.app.Theme(), p.tree.effectiveLayoutDir(), st, extraPurged)
 	pass.needMainRestart = true
 }
 
 // teardownUncommittedStep1 rolls back an uncommitted Step 1 container failure:
 // truncates vc.freeRowSubs by plan.poolPopped, deduplicates oldSub/newSub recycling,
 // computes the unique actuallyUnmounted set, resets container state, and hands
-// escape recovery to seedLayerLive cascade (D4724 #1/#2: no frame tombstones).
+// escape recovery to the boundary cascade (D4724 #1: no frame tombstones).
 func (p *framePipeline) teardownUncommittedStep1(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	plan *virtualContainerPlan,
 	localSt *phase1State,
@@ -1045,18 +1015,17 @@ func (p *framePipeline) teardownUncommittedStep1(
 		pending = localSt.pendingUnmount
 	}
 	actuallyUnmounted := collectActuallyUnmountedOwned(vsNode, oldRoots, builtRoots, claimed, detached, pending)
-	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, localSt, uncatchable)
+	extraPurged := p.consumeActuallyUnmountedForTeardown(st, vsNode, actuallyUnmounted, localSt, uncatchable)
 	p.resetFailedVirtualScrollContainer(st, vsNode, vc, plan.sc, &plan.proj)
-	p.finalizeContainerEscapeRecovery(st, s, pass, vsNode, extraPurged, caught, uncatchable)
+	p.finalizeContainerEscapeRecovery(st, pass, vsNode, extraPurged, caught, uncatchable)
 }
 
 // teardownCommittedContainer tears down a Step 2 committed container failure:
 // recycles ONLY active subscribers from committed vc.mountedRows (never reading
 // plan.poolPopped/oldSub/newSub), computes the unique actuallyUnmounted set,
-// resets container state, and hands escape recovery to seedLayerLive cascade.
+// resets container state, and hands escape recovery to the boundary cascade.
 func (p *framePipeline) teardownCommittedContainer(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	vc *virtualScrollCold,
@@ -1077,9 +1046,9 @@ func (p *framePipeline) teardownCommittedContainer(
 		mountedRoots = collectMountedRowRoots(t, vc.mountedRows)
 	}
 	actuallyUnmounted := collectActuallyUnmountedOwned(vsNode, mountedRoots, vsNode.children)
-	extraPurged := p.consumeActuallyUnmountedForTeardown(st, s, vsNode, actuallyUnmounted, nil, uncatchable)
+	extraPurged := p.consumeActuallyUnmountedForTeardown(st, vsNode, actuallyUnmounted, nil, uncatchable)
 	p.resetFailedVirtualScrollContainer(st, vsNode, vc, sc, nil)
-	p.finalizeContainerEscapeRecovery(st, s, pass, vsNode, extraPurged, caught, uncatchable)
+	p.finalizeContainerEscapeRecovery(st, pass, vsNode, extraPurged, caught, uncatchable)
 }
 
 // --- Authoritative Extents, Scroll Metrics, Diagnostics, and Window Snapshot Commit ---

@@ -54,12 +54,12 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
 			}
-			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMainOnly, tx); styleErr != nil {
+			if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
 				panic(styleErr)
 			}
 			root = p.tree.rootNode()
@@ -119,7 +119,7 @@ func (p *framePipeline) computeSubtreeLayoutSafe(fbLID layout.NodeID, targetRect
 	return nil, nil
 }
 
-func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, seedMode boundarySeedMode, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
+func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect Rect, scale float32, tx *presentRestartState) (fbLID layout.NodeID, didReset bool, err error) {
 	prevScale := p.layoutScale
 	p.layoutScale = normalizeScale(scale)
 	defer func() {
@@ -151,16 +151,16 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, nil); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
 				curNode = innerBN.parentPtr
 				curErr = fbErr
 				continue
 			}
 			if ov := enclosingOverlay(bn); ov != nil {
-				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {
+				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
 					return invalidLayoutID, didReset, styleErr
 				}
-			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, seedMode, tx); styleErr != nil {
+			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
 				return invalidLayoutID, didReset, styleErr
 			}
 			break

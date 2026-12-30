@@ -1610,23 +1610,11 @@ func (p *framePipeline) resolveScrollCmdNode(id NodeID) *RenderNode {
 	return p.tree.arena.resolve(id)
 }
 
-func (p *framePipeline) resolveScrollCmdTarget(st *presentRestartState, s *overlayScratch, cmd scrollCommand) *RenderNode {
-	if p.tree == nil {
-		return nil
-	}
+func (p *framePipeline) resolveScrollCmdTarget(cmd scrollCommand) *RenderNode {
 	if cmd.targetRef != nil {
-		id := p.resolvePendingRef(cmd.targetRef, st, s)
-		return p.tree.arena.resolve(id)
+		return p.frameRefNode(cmd.targetRef)
 	}
 	return p.resolveScrollCmdNode(cmd.targetNodeID)
-}
-
-func (p *framePipeline) resolveScrollCmdCtrlNode(ctrl *ScrollController, st *presentRestartState, s *overlayScratch) *RenderNode {
-	if ctrl == nil || p.tree == nil {
-		return nil
-	}
-	id := p.resolvePendingScrollController(ctrl, st, s)
-	return p.tree.arena.resolve(id)
 }
 
 type resolvedScrollCmd struct {
@@ -1652,7 +1640,7 @@ func isGeometryScrollCmdKind(k scrollCommandKind) bool {
 // command eligible for pull-on-visit during DFS (D4724 #4): completely
 // independent of dirty flags, requiring no unconsumed geometry command ahead
 // of n's controller command and no pending geometry command targeting n itself.
-func (p *framePipeline) hasPullableScrollCmd(st *presentRestartState, s *overlayScratch, n *RenderNode) bool {
+func (p *framePipeline) hasPullableScrollCmd(st *presentRestartState, n *RenderNode) bool {
 	if st == nil || st.scrollBatch.empty() || n == nil || n.flags&flagDead != 0 {
 		return false
 	}
@@ -1670,32 +1658,56 @@ func (p *framePipeline) hasPullableScrollCmd(st *presentRestartState, s *overlay
 				return false
 			}
 			if cmd.kind == scrollCmdToNode {
-				if p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s) == n || isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
+				if p.frameScrollNode(cmd.ctrl) == n || isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
 					return false
 				}
-			} else if target := p.resolveScrollCmdTarget(st, s, cmd); isSameLayerScrollDescendant(n, target) {
+			} else if cmd.targetRef != nil {
+				if isSameLayerScrollDescendant(n, p.frameRefNodeWithin(n, cmd.targetRef)) {
+					return false
+				}
+			} else if isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
 				return false
 			}
 			continue
 		}
-		if p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s) == n {
+		if p.frameScrollNode(cmd.ctrl) == n {
 			hasCtrl = true
 		}
 	}
 	return hasCtrl
 }
 
-func (p *framePipeline) resolveScrollCmdDomainNode(st *presentRestartState, s *overlayScratch, cmd scrollCommand) (*RenderNode, NodeID, bool) {
+type scrollRoute uint8
+
+const (
+	scrollRouteUnresolved scrollRoute = iota
+	scrollRouteOtherLayer
+	scrollRouteTruncated
+	scrollRouteExecutable
+)
+
+// routeScrollCmd classifies cmd for one layer. The FIFO drain and the
+// command-round limit share it, so both always agree on what is executable.
+func (p *framePipeline) routeScrollCmd(st *presentRestartState, cmd scrollCommand, layerID NodeID) (*RenderNode, scrollRoute) {
+	if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
+		return nil, scrollRouteUnresolved
+	}
 	var n *RenderNode
 	if isIntoViewCmdKind(cmd.kind) {
-		n = p.resolveScrollCmdTarget(st, s, cmd)
+		n = p.resolveScrollCmdTarget(cmd)
 	} else {
-		n = p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
+		n = p.frameScrollNode(cmd.ctrl)
 	}
-	if n == nil {
-		return nil, 0, false
+	switch {
+	case n == nil:
+		return nil, scrollRouteUnresolved
+	case enclosingOverlayID(n) != layerID:
+		return n, scrollRouteOtherLayer
+	case isTruncatedVirtualScrollCmd(st, n, cmd.kind):
+		return n, scrollRouteTruncated
+	default:
+		return n, scrollRouteExecutable
 	}
-	return n, enclosingOverlayID(n), true
 }
 
 func computeVirtualScrollToIndexPhysicalOffset(
@@ -1961,7 +1973,6 @@ func (p *framePipeline) supersedeEarlierEditableReveals(st *presentRestartState,
 
 func (p *framePipeline) processScrollCommandsForDomain(
 	st *presentRestartState,
-	s *overlayScratch,
 	domainOverlayID NodeID,
 	pull *virtualProjectedMetrics,
 ) (cmdProgressed bool) {
@@ -1982,14 +1993,9 @@ func (p *framePipeline) processScrollCommandsForDomain(
 			continue
 		}
 		cmd := st.scrollBatch.cmds[i]
-		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
-			continue
-		}
+		domNode, route := p.routeScrollCmd(st, cmd, domainOverlayID)
 		if pull != nil {
-			if cmd.kind == scrollCmdFlash || isGeometryScrollCmdKind(cmd.kind) {
-				continue
-			}
-			if p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s) != pull.node {
+			if domNode != pull.node || cmd.kind == scrollCmdFlash || isGeometryScrollCmdKind(cmd.kind) {
 				continue
 			}
 			st.scrollBatch.consumed[i] = true
@@ -2005,11 +2011,7 @@ func (p *framePipeline) processScrollCommandsForDomain(
 			survivors = append(survivors, entry)
 			continue
 		}
-		domNode, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd)
-		if !found || domID != domainOverlayID {
-			continue
-		}
-		if isTruncatedVirtualScrollCmd(st, domNode, cmd.kind) {
+		if route != scrollRouteExecutable {
 			continue
 		}
 		if skippedNodes != nil && cmd.kind != scrollCmdFlash && !isIntoViewCmdKind(cmd.kind) {
@@ -2085,10 +2087,7 @@ func (p *framePipeline) predictSettledFocus(root *RenderNode, st *presentRestart
 	w := p.win
 	var stackBuf [maxActiveOverlays]overlayFocusEntry
 	workStack := append(stackBuf[:0], w.focus.overlayStack...)
-	resolveRef := func(r *Ref) NodeID {
-		return p.resolvePendingRef(r, st, nil)
-	}
-	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, resolveRef, true)
+	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, p.frameRefID, true)
 	return curFocus
 }
 

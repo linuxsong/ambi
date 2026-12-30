@@ -1,19 +1,13 @@
 package core
 
 type postLayoutScratch struct {
-	pendingDiagErrors   []pendingPostLayoutDiag
-	pendingDiagSigUndo  []pendingDiagSigUndoEntry
-	pendingOnErrors     []pendingPostLayoutOnError
-	activePlan          virtualContainerPlan
-	targetIndices       []int
-	scratchKeyIdx       map[string]int
-	oldKeyPos           map[string]int
-	auditGKs            map[GlobalKey]NodeID
-	auditRefs           map[*Ref]NodeID
-	auditOverflowStates map[*OverflowState]NodeID
-	auditTextStates     map[*TextFieldState]NodeID
-	auditScrollCtrls    map[*ScrollController]NodeID
-	auditFailed         []*RenderNode
+	pendingDiagErrors  []pendingPostLayoutDiag
+	pendingDiagSigUndo []pendingDiagSigUndoEntry
+	pendingOnErrors    []pendingPostLayoutOnError
+	activePlan         virtualContainerPlan
+	targetIndices      []int
+	scratchKeyIdx      map[string]int
+	oldKeyPos          map[string]int
 }
 
 func shrinkOrClearSlice[T any](s []T) []T {
@@ -40,15 +34,6 @@ func shrinkOrClearMap[K comparable, V any](m map[K]V) map[K]V {
 func (sc *postLayoutScratch) clearActivePlan() {
 	sc.activePlan.proj.releaseOwnedExtents()
 	sc.activePlan = virtualContainerPlan{}
-}
-
-func (sc *postLayoutScratch) clearAuditMaps() {
-	sc.auditGKs = shrinkOrClearMap(sc.auditGKs)
-	sc.auditRefs = shrinkOrClearMap(sc.auditRefs)
-	sc.auditOverflowStates = shrinkOrClearMap(sc.auditOverflowStates)
-	sc.auditTextStates = shrinkOrClearMap(sc.auditTextStates)
-	sc.auditScrollCtrls = shrinkOrClearMap(sc.auditScrollCtrls)
-	sc.auditFailed = shrinkOrClearSlice(sc.auditFailed)
 }
 
 func (sc *postLayoutScratch) resetDomain() {
@@ -100,22 +85,26 @@ func (p *framePipeline) postLayoutScopeRoot(domainOverlayID NodeID) *RenderNode 
 	return p.tree.rootNode()
 }
 
-func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) (needMainRestart bool) {
+// runLayerPhase is the per-layer post-layout pipeline: walk the layer (claiming
+// handles and executing VirtualScroll containers in canonical order), sync
+// PinnedRow bindings, then drain scroll commands, repeating while commands make
+// progress. An open handle index is sealed for this layer before returning.
+func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, syncPinned bool) (needMainRestart bool) {
 	if p == nil || p.tree == nil {
 		return false
 	}
-	if p.tree.virtualScrollCount == 0 {
-		p.clearStalePostLayoutDirtyWhenEmpty(domainOverlayID)
-		_ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil)
+	scopeRoot := p.postLayoutScopeRoot(layerID)
+	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 {
 		return false
 	}
-	scopeRoot := p.postLayoutScopeRoot(domainOverlayID)
-	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 {
-		_ = p.processScrollCommandsForDomain(st, s, domainOverlayID, nil)
-		return false
+	hasContainers := p.tree.virtualScrollCount > 0
+	if !hasContainers {
+		p.clearStalePostLayoutDirtyWhenEmpty(layerID)
 	}
 	hasCmds := st != nil && st.scrollBatch.hasUnconsumed()
-	if !hasCmds && !domainHasPostLayoutDirty(scopeRoot, domainOverlayID) {
+	idx := &p.handleIndex
+	walkLayer := idx.open || (hasContainers && (hasCmds || domainHasPostLayoutDirty(scopeRoot, layerID)))
+	if !walkLayer && !syncPinned && !hasCmds {
 		return false
 	}
 
@@ -131,37 +120,79 @@ func (p *framePipeline) runPostLayoutPhaseForDomain(st *presentRestartState, s *
 		p.revertPendingPostLayoutDiagnostics()
 	}()
 	scale := normalizeScale(p.tree.presentedScale)
+	idx.resetWalk(layerID)
+	w := layerWalk{
+		p:       p,
+		idx:     idx,
+		run:     hasContainers,
+		layerID: layerID,
+		failed:  idx.failed[:0],
+	}
+	defer func() { idx.failed = shrinkOrClearSlice(w.failed) }()
 
 	for round := 0; ; round++ {
-		p.markPullableScrollTargets(st, s, domainOverlayID, scopeRoot)
-		stepProgressed, restart := p.runPostLayoutStepBDFS(st, s, scopeRoot, domainOverlayID, scale)
-		if restart {
-			p.flushSurvivingPostLayoutOnErrors()
-			return true
+		if walkLayer {
+			w.pass = vsDFSPassState{domainOverlayID: layerID, scale: scale}
+			if !p.runLayerPass(st, &w) {
+				p.flushSurvivingPostLayoutOnErrors()
+				return true
+			}
 		}
-		if s != nil && domainOverlayID != 0 && (stepProgressed || (st != nil && st.scrollBatch.hasUnconsumed())) {
-			_ = publishOverlayLayerFullToMaps(p.tree, s, domainOverlayID, overlayContentChildren(scopeRoot))
+		if (syncPinned || w.pass.stepProgressed) && len(p.tree.pinnedRowIDs) > 0 {
+			p.syncPinnedRowBindingsForDomain(layerID, scale)
 		}
-		if stepProgressed && len(p.tree.pinnedRowIDs) > 0 {
-			p.syncPinnedRowBindingsForDomain(st, s, domainOverlayID, scale)
+		syncPinned = false
+		if walkLayer {
+			clearPostLayoutSubDirty(scopeRoot, layerID != 0)
 		}
-		clearPostLayoutSubDirty(scopeRoot, domainOverlayID != 0)
 		if st == nil || !st.scrollBatch.hasUnconsumed() {
 			break
 		}
 		if round == maxTightBoxRoundsPerFrame {
-			if p.domainHasUnconsumedScrollCmd(st, s, domainOverlayID) {
-				p.reportPostLayoutRoundsExceeded(scopeRoot, domainOverlayID != 0)
+			if p.layerHasExecutableScrollCmd(st, layerID) {
+				p.reportPostLayoutRoundsExceeded(st, scopeRoot, layerID)
 			}
 			break
 		}
-		if !p.processScrollCommandsForDomain(st, s, domainOverlayID, nil) {
+		if !p.processScrollCommandsForDomain(st, layerID, nil) || !hasContainers {
 			break
 		}
+	}
+	if idx.open {
+		idx.seal(p.tree, layerID)
 	}
 	p.flushSurvivingPostLayoutOnErrors()
 	completedNormally = true
 	return false
+}
+
+// runLayerPass executes every container of the layer at most once. A container
+// that opens the index during a non-claiming walk stops it; the layer is then
+// walked again from its start to claim the handles already passed, and execution
+// resumes after that container.
+func (p *framePipeline) runLayerPass(st *presentRestartState, w *layerWalk) bool {
+	idx := w.idx
+	for {
+		claiming := idx.open
+		w.visit = layerVisitNone
+		if claiming {
+			w.visit = layerVisitClaim
+		}
+		w.gated = !claiming && (st == nil || !st.scrollBatch.hasUnconsumed())
+		idx.cur.clear()
+		if w.layer(st, w.roots(w.layerID)) {
+			return true
+		}
+		if w.pass.needMainRestart {
+			idx.cur.clear()
+			return false
+		}
+		if w.dupErr != nil {
+			idx.cur.clear()
+			p.recoverBoundaryCascadeTx(w.dupNode.parentPtr, w.dupErr, st.baseTheme, st.baseDir, st, nil)
+			return false
+		}
+	}
 }
 
 func domainHasPostLayoutDirty(scopeRoot *RenderNode, domainOverlayID NodeID) bool {
@@ -192,8 +223,15 @@ func (p *framePipeline) clearStalePostLayoutDirtyWhenEmpty(domainOverlayID NodeI
 	}
 }
 
-func (p *framePipeline) reportPostLayoutRoundsExceeded(scopeRoot *RenderNode, isOverlay bool) {
-	clearAllPostLayoutDirtyInScope(scopeRoot, isOverlay)
+// reportPostLayoutRoundsExceeded settles the layer's post-layout dirt, except
+// for budget-truncated containers, which must resume next frame.
+func (p *framePipeline) reportPostLayoutRoundsExceeded(st *presentRestartState, scopeRoot *RenderNode, layerID NodeID) {
+	clearAllPostLayoutDirtyInScope(scopeRoot, layerID != 0)
+	for id := range st.truncatedVSIDs {
+		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 && enclosingOverlayID(n) == layerID {
+			p.tree.markDirty(n, dirtyPostLayout)
+		}
+	}
 	p.reportOverlayError(errPostLayoutRoundsExceeded)
 }
 
@@ -262,45 +300,14 @@ func markPostLayoutSubDirtyPath(n, scopeRoot *RenderNode) {
 	}
 }
 
-func (p *framePipeline) markPullableScrollTargets(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID, scopeRoot *RenderNode) {
-	if st == nil || st.scrollBatch.empty() {
-		return
-	}
+// layerHasExecutableScrollCmd reports whether a command that this layer could
+// still execute is left over once the command rounds are used up.
+func (p *framePipeline) layerHasExecutableScrollCmd(st *presentRestartState, layerID NodeID) bool {
 	for i := range st.scrollBatch.cmds {
 		if st.scrollBatch.consumed[i] {
 			continue
 		}
-		cmd := st.scrollBatch.cmds[i]
-		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret || cmd.kind == scrollCmdFlash || isGeometryScrollCmdKind(cmd.kind) {
-			continue
-		}
-		n := p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s)
-		if n == nil || n.flags&flagDead != 0 || n.kind != kindVirtualScroll {
-			continue
-		}
-		if enclosingOverlayID(n) != domainOverlayID {
-			continue
-		}
-		if !p.hasPullableScrollCmd(st, s, n) {
-			continue
-		}
-		markPostLayoutSubDirtyPath(n, scopeRoot)
-	}
-}
-
-func (p *framePipeline) domainHasUnconsumedScrollCmd(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID) bool {
-	if st == nil || st.scrollBatch.empty() {
-		return false
-	}
-	for i := range st.scrollBatch.cmds {
-		if st.scrollBatch.consumed[i] {
-			continue
-		}
-		cmd := st.scrollBatch.cmds[i]
-		if cmd.kind == 0 || cmd.kind == scrollCmdRevealEditableCaret {
-			continue
-		}
-		if _, domID, found := p.resolveScrollCmdDomainNode(st, s, cmd); found && domID == domainOverlayID {
+		if _, route := p.routeScrollCmd(st, st.scrollBatch.cmds[i], layerID); route == scrollRouteExecutable {
 			return true
 		}
 	}
@@ -351,7 +358,6 @@ func virtualScrollMountedRowsHaveLocalWork(t *treeStore, vc *virtualScrollCold) 
 }
 
 type vsDFSPassState struct {
-	scopeRoot       *RenderNode
 	domainOverlayID NodeID
 	scale           float32
 	passContainers  int
@@ -360,93 +366,23 @@ type vsDFSPassState struct {
 	needMainRestart bool
 }
 
-func (p *framePipeline) runPostLayoutStepBDFS(
-	st *presentRestartState,
-	s *overlayScratch,
-	scopeRoot *RenderNode,
-	domainOverlayID NodeID,
-	scale float32,
-) (stepProgressed bool, needMainRestart bool) {
-	pass := vsDFSPassState{
-		scopeRoot:       scopeRoot,
-		domainOverlayID: domainOverlayID,
-		scale:           scale,
-	}
-	if domainOverlayID != 0 {
-		for _, ch := range overlayContentChildren(scopeRoot) {
-			p.dfsVirtualScrollSubtree(st, s, &pass, ch, 0)
-			if pass.needMainRestart {
-				return false, true
-			}
-		}
-		return pass.stepProgressed, false
-	}
-	p.dfsVirtualScrollSubtree(st, s, &pass, scopeRoot, 0)
-	if pass.needMainRestart {
-		return false, true
-	}
-	return pass.stepProgressed, false
-}
-
-func (p *framePipeline) shouldDescendVirtualScrollNode(n *RenderNode) bool {
-	return n.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 ||
-		virtualScrollSelfNeedsWork(p.tree, n)
-}
-
-func (p *framePipeline) dfsVirtualScrollSubtree(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, n *RenderNode, depth int) {
-	if pass.needMainRestart || isStoppedLayerNode(n) {
-		return
-	}
-	if !p.shouldDescendVirtualScrollNode(n) {
-		return
-	}
-	if n.kind != kindVirtualScroll {
-		for _, ch := range n.children {
-			p.dfsVirtualScrollSubtree(st, s, pass, ch, depth)
-			if pass.needMainRestart {
-				return
-			}
-		}
-		return
-	}
-	p.visitVirtualScrollContainerDFS(st, s, pass, n, depth)
-}
-
-func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
+// visitVirtualScrollContainer decides what a layer walk does with one container
+// before its rows are visited.
+func (p *framePipeline) visitVirtualScrollContainer(st *presentRestartState, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
 	if depth >= maxVirtualScrollNestDepth {
-		p.handleVirtualScrollDepthLimit(vsNode)
+		if depth == maxVirtualScrollNestDepth {
+			p.handleVirtualScrollDepthLimit(vsNode)
+		}
+		return
+	}
+	if !virtualScrollSelfNeedsWork(p.tree, vsNode) && !p.hasPullableScrollCmd(st, vsNode) {
 		return
 	}
 	if pass.budgetTruncated {
-		p.handleVirtualScrollBudgetTruncated(st, s, pass, vsNode, depth)
+		p.recordTruncatedVirtualScroll(st, vsNode)
 		return
 	}
-	if !virtualScrollSelfNeedsWork(p.tree, vsNode) {
-		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
-		return
-	}
-	p.executeSingleVirtualScrollContainer(st, s, pass, vsNode)
-	if pass.needMainRestart {
-		return
-	}
-	p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
-}
-
-func (p *framePipeline) descendVirtualScrollMountedRows(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, nextDepth int) {
-	vc := vsNode.virtualCold()
-	if vc == nil {
-		return
-	}
-	if !pass.needMainRestart && s != nil && pass.domainOverlayID != 0 {
-		p.publishVirtualScrollRowsToOverlayMaps(s, pass.domainOverlayID, vsNode)
-	}
-	for i := range vc.mountedRows {
-		rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID)
-		p.dfsVirtualScrollSubtree(st, s, pass, rowNode, nextDepth)
-		if pass.needMainRestart {
-			return
-		}
-	}
+	p.executeSingleVirtualScrollContainer(st, pass, vsNode)
 }
 
 func (p *framePipeline) recordTruncatedVirtualScroll(st *presentRestartState, vsNode *RenderNode) {
@@ -470,13 +406,6 @@ func (p *framePipeline) handleVirtualScrollDepthLimit(vsNode *RenderNode) {
 	}
 }
 
-func (p *framePipeline) handleVirtualScrollBudgetTruncated(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode, depth int) {
-	if virtualScrollSelfNeedsWork(p.tree, vsNode) {
-		p.recordTruncatedVirtualScroll(st, vsNode)
-	}
-	p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
-}
-
 func (p *framePipeline) isVirtualScrollBudgetExceeded(st *presentRestartState, pass *vsDFSPassState) bool {
 	overPass := pass.passContainers+1 > maxVirtualScrollContainersPerPass
 	overFrame := st != nil && st.frameStage2Count+1 > maxVirtualScrollTotalStage2PerFrame
@@ -489,9 +418,9 @@ func (p *framePipeline) clearTruncatedVSRecord(st *presentRestartState, id NodeI
 	}
 }
 
-func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, s *overlayScratch, pass *vsDFSPassState, vsNode *RenderNode) {
+func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartState, pass *vsDFSPassState, vsNode *RenderNode) {
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
-	if !p.hasPullableScrollCmd(st, s, vsNode) && p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
+	if !p.hasPullableScrollCmd(st, vsNode) && p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
 		p.clearTruncatedVSRecord(st, vsNode.id)
 		vsNode.dirty &^= dirtyPostLayout
 		return
@@ -508,8 +437,8 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	sc := &p.postLayoutScratch
 	sc.clearActivePlan()
 	plan := &sc.activePlan
-	if caught := p.planSingleContainerProtected(st, s, pass, vsNode, plan); caught != nil {
-		p.handleSingleContainerPlanPanic(st, s, pass, vsNode, caught)
+	if caught := p.planSingleContainerProtected(st, pass, vsNode, plan); caught != nil {
+		p.handleSingleContainerPlanPanic(st, pass, vsNode, caught)
 		return
 	}
 	if plan.shortCircuit {
@@ -525,7 +454,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	}
 
 	// 4. Standard 2-step pipeline: Step 1 (pure reconcile + atomic commit & release localSt) -> Step 2 (style/layout/place).
-	step2Ctx, progressed1, ok := p.runVirtualScrollStep1(st, s, pass, plan)
+	step2Ctx, progressed1, ok := p.runVirtualScrollStep1(st, pass, plan)
 	if !ok {
 		sc.clearActivePlan()
 		return
@@ -534,7 +463,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 		pass.stepProgressed = true
 	}
 	if step2Ctx.runStep2 {
-		if p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items) {
+		if p.runVirtualScrollStep2(st, pass, &step2Ctx, plan.items) {
 			pass.stepProgressed = true
 		}
 	}
@@ -542,24 +471,8 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	sc.clearActivePlan()
 }
 
-func (p *framePipeline) publishVirtualScrollRowsToOverlayMaps(s *overlayScratch, domainOverlayID NodeID, vsNode *RenderNode) {
-	if isInsideFailedBoundaryInLayer(vsNode) {
-		return
-	}
-	vc := vsNode.virtualCold()
-	if vc == nil {
-		return
-	}
-	for i := range vc.mountedRows {
-		if rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID); rowNode != nil && rowNode.flags&flagDead == 0 {
-			publishLiveSubtreeRootToOverlayMaps(p.tree, s, domainOverlayID, rowNode)
-		}
-	}
-}
-
 func (p *framePipeline) planSingleContainerProtected(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	plan *virtualContainerPlan,
@@ -574,14 +487,13 @@ func (p *framePipeline) planSingleContainerProtected(
 			caught = r
 		}
 	}()
-	p.planVirtualScrollContainer(st, s, pass.domainOverlayID, vsNode, pass.scale, plan)
+	p.planVirtualScrollContainer(st, pass.domainOverlayID, vsNode, pass.scale, plan)
 	completed = true
 	return nil
 }
 
 func (p *framePipeline) handleSingleContainerPlanPanic(
 	st *presentRestartState,
-	s *overlayScratch,
 	pass *vsDFSPassState,
 	vsNode *RenderNode,
 	caught any,
@@ -590,16 +502,7 @@ func (p *framePipeline) handleSingleContainerPlanPanic(
 	if isUncatchablePanic(caught) {
 		panic(caught)
 	}
-	p.recoverBoundaryCascadeTxWithMode(
-		vsNode.parentPtr,
-		recoveredToError(caught),
-		p.tree.app.Theme(),
-		p.tree.effectiveLayoutDir(),
-		seedLayerLive,
-		s,
-		st,
-		nil,
-	)
+	p.recoverBoundaryCascadeTx(vsNode.parentPtr, recoveredToError(caught), p.tree.app.Theme(), p.tree.effectiveLayoutDir(), st, nil)
 	pass.needMainRestart = true
 }
 

@@ -2685,12 +2685,12 @@ func TestPinnedRowFractionalScaleQuantizationMatrix(t *testing.T) {
 		hcCand := newPinnedHeadless(t, padRoot, 320, 80, 1)
 		candPipe := hcCand.win.pipeline
 		candRow := mustFindPinnedNode(t, candPipe.tree, "cand-row")
-		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1e-4, false); sid != 0 {
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, 1e-4, false); sid != 0 {
 			t.Fatalf("evalPinnedRowCandidate(scale=1e-4) = %d, want 0", sid)
 		}
 		// Simulate rowPadBox > 1<<21 while rowCB <= 1<<21 via padding on a synthetic layout box.
 		candRow.bounds = Rect{X: 0, Y: 0, Width: pinnedSafeMaxLogicalCoord + 20, Height: 40}
-		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, nil, nil, 1, false); sid != 0 {
+		if sid, _ := candPipe.evalPinnedRowCandidate(candRow, 1, false); sid != 0 {
 			t.Fatalf("evalPinnedRowCandidate(over-domain rowPadBox) = %d, want 0", sid)
 		}
 

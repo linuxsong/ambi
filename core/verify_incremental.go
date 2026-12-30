@@ -1370,7 +1370,6 @@ func (p *framePipeline) verifyFrameAgainstOracleWithFrameState(
 		refBaseCx := refTree.baseCx()
 		refBaseCx.now = now
 		st := refTree.runRootPhase1WithOracle(rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
-		hadDeferred := refTree.virtualScrollCount > 0
 		if len(st.pendingUnmount) > 0 {
 			refPipe.stageUnmountNodes(st.pendingUnmount)
 			st.pendingUnmount = st.pendingUnmount[:0]
@@ -1395,7 +1394,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithFrameState(
 			scrollBatch:         oracleScroll,
 		}
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.recordPhase1Handles(st, hadDeferred)
+		refPipe.handleIndex.openFrame()
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
 		if refTree.ids.dirty {

@@ -660,7 +660,7 @@ type pinnedSyncBatch struct {
 	candByID map[NodeID]NodeID
 }
 
-func (p *framePipeline) syncPinnedRowBindingsForDomain(st *presentRestartState, s *overlayScratch, domainOverlayID NodeID, scale float32) {
+func (p *framePipeline) syncPinnedRowBindingsForDomain(domainOverlayID NodeID, scale float32) {
 	if p == nil || p.tree == nil {
 		return
 	}
@@ -683,10 +683,10 @@ func (p *framePipeline) syncPinnedRowBindingsForDomain(st *presentRestartState, 
 	if len(batch.entries) == 0 {
 		return
 	}
-	p.syncPinnedRowBatch(&batch, st, s, normalizeScale(scale), false)
+	p.syncPinnedRowBatch(&batch, normalizeScale(scale), false)
 }
 
-func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, st *presentRestartState, scale float32, forceEmpty bool) {
+func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, scale float32, forceEmpty bool) {
 	if p == nil || p.tree == nil || root == nil || len(p.tree.pinnedRowIDs) == 0 {
 		return
 	}
@@ -696,7 +696,7 @@ func (p *framePipeline) syncPinnedRowBindingsForSubtree(root *RenderNode, st *pr
 	if len(batch.entries) == 0 {
 		return
 	}
-	p.syncPinnedRowBatch(&batch, st, nil, normalizeScale(scale), forceEmpty)
+	p.syncPinnedRowBatch(&batch, normalizeScale(scale), forceEmpty)
 }
 
 func collectSubtreePinnedRows(n *RenderNode, out *[]pinnedSyncEntry) {
@@ -711,12 +711,12 @@ func collectSubtreePinnedRows(n *RenderNode, out *[]pinnedSyncEntry) {
 	}
 }
 
-func (p *framePipeline) syncPinnedRowBatch(batch *pinnedSyncBatch, st *presentRestartState, s *overlayScratch, scale float32, forceEmpty bool) {
+func (p *framePipeline) syncPinnedRowBatch(batch *pinnedSyncBatch, scale float32, forceEmpty bool) {
 	batch.candByID = make(map[NodeID]NodeID, len(batch.entries))
 	// Step A: evaluate every row's independent candidate binding and record unconditionally (including 0).
 	for idx := range batch.entries {
 		row := batch.entries[idx].row
-		candSourceID, candGeom := p.evalPinnedRowCandidate(row, st, s, scale, forceEmpty)
+		candSourceID, candGeom := p.evalPinnedRowCandidate(row, scale, forceEmpty)
 		batch.entries[idx].candSourceID = candSourceID
 		batch.entries[idx].candGeom = candGeom
 		batch.candByID[row.id] = candSourceID
@@ -756,7 +756,7 @@ func (p *framePipeline) hasSameSourcePinnedAncestor(row *RenderNode, sourceID No
 	return false
 }
 
-func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentRestartState, s *overlayScratch, scale float32, forceEmpty bool) (NodeID, pinnedRowGeom) {
+func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, scale float32, forceEmpty bool) (NodeID, pinnedRowGeom) {
 	if forceEmpty || !isSafePinnedScale(scale) || row == nil || row.flags&(flagDead|flagHidden|flagScrollable) != 0 {
 		return 0, pinnedRowGeom{}
 	}
@@ -764,11 +764,7 @@ func (p *framePipeline) evalPinnedRowCandidate(row *RenderNode, st *presentResta
 	if pr == nil || pr.scrollSource == nil {
 		return 0, pinnedRowGeom{}
 	}
-	srcID := p.resolvePendingRef(pr.scrollSource, st, s)
-	if srcID == 0 {
-		return 0, pinnedRowGeom{}
-	}
-	src := p.tree.arena.resolve(srcID)
+	src := p.frameRefNode(pr.scrollSource)
 	if src == nil || src == row || src.flags&(flagDead|flagHidden) != 0 || src.flags&flagScrollable == 0 {
 		return 0, pinnedRowGeom{}
 	}

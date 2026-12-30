@@ -33,6 +33,9 @@ type phase1State struct {
 	pendingMount          []*RenderNode
 	pendingUnmount        []*RenderNode
 	cascadeDepth          uint8
+	// scopeRoot limits a boundary recovery to its own subtree: a fallback never
+	// migrates a GlobalKey node that lives elsewhere (D4727).
+	scopeRoot *RenderNode
 }
 
 func newPhase1State(t *treeStore) *phase1State {
@@ -1144,7 +1147,8 @@ func (t *treeStore) matchCandidate(
 		}
 		sgk := scopedGlobalKey{hostID: enclosingDeferredReconcileHostID(rc.parent), key: rc.meta.globalKey}
 		if id, ok := t.globalKeys[sgk]; ok {
-			if cand := t.arena.resolve(id); cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) {
+			cand := t.arena.resolve(id)
+			if cand != nil && nodeMatchesSpec(cand, kind, compType, propsType) && (st.scopeRoot == nil || isDescendantOrSelf(cand, st.scopeRoot)) {
 				markCandidateUsed(rc, cand)
 				return cand, cand.parentPtr != rc.parent
 			}

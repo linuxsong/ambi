@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
@@ -709,13 +710,11 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 		trPep := hcPep.liveTree()
 		ebPepID, _ := trPep.lookupByID("pep-eb")
 		ebPepNode := trPep.arena.resolve(ebPepID)
-		sPep := &overlayScratch{}
-		sPep.ensureMaps()
 		txPep := &presentRestartState{}
-		hcPep.win.pipeline.recoverBoundaryCascadeTxWithMode(ebPepNode, errors.New("pep-live-eb"), hcPep.app.Theme(), trPep.effectiveLayoutDir(), seedAllLiveTree, sPep, txPep, nil)
+		hcPep.win.pipeline.recoverBoundaryCascadeTx(ebPepNode, errors.New("pep-live-eb"), hcPep.app.Theme(), trPep.effectiveLayoutDir(), txPep, nil)
 		hcPep.Frame()
 		if pepCaught == nil || !strings.Contains(pepCaught.Error(), "pep-live-eb") {
-			t.Fatalf("expected recoverBoundaryCascadeTxWithMode to route live node inclusive onto pep-eb, got %v", pepCaught)
+			t.Fatalf("expected recoverBoundaryCascadeTx to route live node inclusive onto pep-eb, got %v", pepCaught)
 		}
 	})
 
@@ -843,7 +842,7 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 		ovID := enclosingOverlayID(outerNode)
 
 		st := &presentRestartState{}
-		if fbErr := hc.win.pipeline.recoverBoundaryTx(outerNode, errors.New("remap-outer-boom"), hc.app.Theme(), tr.effectiveLayoutDir(), seedAllLiveTree, nil, st, nil); fbErr != nil {
+		if fbErr := hc.win.pipeline.recoverBoundaryTx(outerNode, errors.New("remap-outer-boom"), hc.app.Theme(), tr.effectiveLayoutDir(), st, nil); fbErr != nil {
 			t.Fatalf("recoverBoundaryTx failed: %v", fbErr)
 		}
 		if got := st.purgedRefHosts[rowRef]; got != ovID {
@@ -1229,9 +1228,9 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 		t.Fatalf("expected top-level VS ref (%d) and child overlay ref (%d) preserved", outerRef.NodeID(), childOvRef.NodeID())
 	}
 
-	// White-box verification of purgeDeadOrUnmountedFromOverlayMaps:
-	// purges only entries targeting actuallyUnmounted or dead/nil nodes, while
-	// preserving live mappings transferred to another Overlay and GlobalKey tombstones.
+	// White-box verification of frame-local handle and host liveness: only entries
+	// targeting dead nodes disappear, while live mappings transferred to another
+	// Overlay and live overlay hosts stay.
 	tr := hc.liveTree()
 	if len(tr.overlays) < 2 {
 		t.Fatalf("expected at least 2 overlays (parent + child), got %d", len(tr.overlays))
@@ -1239,57 +1238,39 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 	childOv := tr.arena.resolve(tr.overlays[1])
 	topVSID := outerRef.NodeID()
 	childBodyID := childOvRef.NodeID()
-	rowNode := tr.arena.resolve(topVSID).virtualCold().mountedRows[0].nodeID
-	rowNodePtr := tr.arena.resolve(rowNode)
-	rowDummyRef := NewRef()
 	transferredRef := NewRef()
-	tombGK := NewGlobalKey()
 	transferredNode := tr.arena.alloc()
 	transferredNode.parentPtr = childOv
 	transferredNode.ensureCold().ref = transferredRef
+	unmountedRef := NewRef()
+	unmountedRow := tr.arena.alloc()
+	unmountedRow.parentPtr = tr.arena.resolve(topVSID)
+	unmountedRow.ensureCold().ref = unmountedRef
+	markNodeDead(tr, unmountedRow)
+
+	sealed := map[*Ref]NodeID{
+		outerRef:       topVSID,
+		childOvRef:     childBodyID,
+		transferredRef: transferredNode.id,
+		unmountedRef:   unmountedRow.id,
+	}
+	var live handleTable
+	stageLiveHandles(tr, &live.refs, sealed, nodeRef)
+	delete(sealed, unmountedRef)
+	if !maps.Equal(live.refs, sealed) {
+		t.Fatalf("live refs = %v, want every live owner and no unmounted row: %v", live.refs, sealed)
+	}
 
 	s := &overlayScratch{}
 	s.ensureMaps()
-	s.frameGKs[tombGK] = 0
-	s.frameRefs[outerRef] = topVSID
-	s.frameRefs[childOvRef] = childBodyID
-	s.frameRefs[rowDummyRef] = rowNode
-	s.ovPendingRefs[rowDummyRef] = rowNode
-	// Simulate transferredRef already taken over by a live node in childOv (not in actuallyUnmounted).
-	s.frameRefs[transferredRef] = transferredNode.id
-	s.ovPendingRefs[transferredRef] = transferredNode.id
 	s.placedReady[childOv.id] = struct{}{}
 	s.ovProcessed[childOv.id] = struct{}{}
-	s.cleanVerified[childOv.id] = struct{}{}
-
-	purgeDeadOrUnmountedFromOverlayMaps(tr, s, []*RenderNode{rowNodePtr})
-
-	if _, ok := s.frameRefs[rowDummyRef]; ok {
-		t.Fatal("expected unmounted row ref purged from s.frameRefs")
-	}
-	if _, ok := s.ovPendingRefs[rowDummyRef]; ok {
-		t.Fatal("expected unmounted row ref purged from s.ovPendingRefs")
-	}
-	if s.frameRefs[transferredRef] != transferredNode.id || s.ovPendingRefs[transferredRef] != transferredNode.id {
-		t.Fatal("valid mapping already owned by another live Overlay must be preserved")
-	}
-	if v, ok := s.frameGKs[tombGK]; !ok || v != 0 {
-		t.Fatalf("GlobalKey tombstone 0 must be preserved, got ok=%v v=%d", ok, v)
-	}
-	if s.frameRefs[outerRef] != topVSID {
-		t.Fatal("top-level VS host handle must NOT be purged")
-	}
-	if s.frameRefs[childOvRef] != childBodyID {
-		t.Fatal("child overlay content handle must NOT be purged")
-	}
+	s.dropDeadHosts(tr)
 	if _, ok := s.placedReady[childOv.id]; !ok {
 		t.Fatal("child overlay placedReady must NOT be cleared")
 	}
 	if _, ok := s.ovProcessed[childOv.id]; !ok {
 		t.Fatal("child overlay ovProcessed must NOT be cleared")
-	}
-	if _, ok := s.cleanVerified[childOv.id]; !ok {
-		t.Fatal("child overlay cleanVerified must NOT be cleared")
 	}
 }
 
@@ -1322,7 +1303,7 @@ func TestVirtualScrollRoute3DeepCmdAppliedAndDepth18Settle(t *testing.T) {
 		defer hc.Close()
 
 		// Both outer and deep VS are completely clean; ScrollTo(0) clamps to same offset (no dirtyPostLayout set),
-		// yet markPullableScrollTargets marks the path so DFS visits the deep nested VS and settles cleanly.
+		// yet its pullable command dirties the path so the layer walk visits the deep nested VS and settles cleanly.
 		hc.Run(func(any) {
 			deepCtrl.ScrollTo(hc.win.pipeline.tree.baseCx(), Point{Y: 0}, ScrollOptions{})
 		})
@@ -1408,17 +1389,17 @@ func TestVirtualScrollRoute3DeepCmdAppliedAndDepth18Settle(t *testing.T) {
 		if d16Node.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 || d17Node.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
 			t.Fatalf("expected depth >= 16 dirty bits cleared: d16=%#x d17=%#x", d16Node.dirty, d17Node.dirty)
 		}
-		// Clean up synthetic node before Close and verify final handle scan accepts clean nested node.
+		// Clean up synthetic node before Close and verify the handle claim accepts the clean nested node.
 		d17Row := tr.arena.alloc()
 		d17Row.kind = kindDiv
 		d17Row.parentPtr = d17Node
 		d17Row.ensureCold().ref = NewRef()
 		d17Node.children = []*RenderNode{d17Row}
 		d16Node.virtualCold().mountedRows = []virtualRowEntry{{index: 0, rowKind: vRowInt, nodeID: d17Node.id}}
-		auditSt := &presentRestartState{deferredHandleAuditNeeded: true}
-		if hc.win.pipeline.validateFinalLiveTreeUniqueHandles(auditSt) {
-			t.Fatal("final handle scan on clean nested synthetic node should not trigger restart")
+		if err := hc.win.pipeline.claimLiveLayers(); err != nil {
+			t.Fatalf("handle claim on clean nested synthetic node should not conflict: %v", err)
 		}
+		hc.win.pipeline.handleIndex.closeFrame()
 		d16Node.virtualCold().mountedRows = nil
 		d17Node.children = nil
 		markNodeDead(tr, d17Row)
@@ -2598,7 +2579,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 	})
 
 	// P1-2: Topology A modal in faultDismissRetrying whose VS in-row ErrorBoundary refails
-	// during runPostLayoutPhaseForDomain must force-dismiss the modal instead of leaving it active.
+	// during runLayerPhase must force-dismiss the modal instead of leaving it active.
 	t.Run("P1_2_TopologyA_Retrying_VS_InRow_Boundary_Refail", func(t *testing.T) {
 		var retryFn func()
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -2651,7 +2632,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 		}
 
 		// Pressing Escape calls OnDismiss -> retryFn() -> faultDismissRetrying.
-		// On next frame VS row 0 refails inside runPostLayoutPhaseForDomain -> must force-dismiss.
+		// On next frame VS row 0 refails inside runLayerPhase -> must force-dismiss.
 		hc.win.sendKey(KeyEvent{Key: KeyEscape})
 		hc.Frame()
 		if hc.ModalActive() || ovNode.overlayCold().faultDismiss != faultDismissForced {

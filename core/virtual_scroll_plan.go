@@ -362,7 +362,6 @@ func configValidationDiagSig(val virtualConfigValidation) virtualDiagSig {
 
 func (p *framePipeline) planVirtualScrollContainer(
 	st *presentRestartState,
-	s *overlayScratch,
 	domainOverlayID NodeID,
 	n *RenderNode,
 	scale float32,
@@ -384,8 +383,8 @@ func (p *framePipeline) planVirtualScrollContainer(
 	}
 
 	pulled := false
-	if p.hasPullableScrollCmd(st, s, n) {
-		pulled = p.processScrollCommandsForDomain(st, s, domainOverlayID, &plan.proj)
+	if p.hasPullableScrollCmd(st, n) {
+		pulled = p.processScrollCommandsForDomain(st, domainOverlayID, &plan.proj)
 	}
 
 	vc := plan.vc

@@ -281,7 +281,7 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 			hc.Settle()
 		}
 
-		// No overlay (phase1ScrollPending path): ScrollToY, ScrollBy, ScrollToBottom, ScrollToTop.
+		// No overlay: ScrollToY, ScrollBy, ScrollToBottom, ScrollToTop.
 		clickBtn(func(cx *Cx) { ctrl.ScrollToY(cx, 60, ScrollOptions{}) })
 		if ctrl.Offset().Y != 60 {
 			t.Fatalf("ScrollToY(60) got %v", ctrl.Offset().Y)
@@ -314,7 +314,7 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 			t.Fatalf("ScrollChainContain leaked excess wheel to outer ScrollView: outer=%v", outerCtrl.Offset().Y)
 		}
 
-		// Overlay slow path -> needLiveScrollCtrlCommit=true: test both live controller hit and unmounted controller miss (0).
+		// Overlay slow path -> open handle index: test both live controller hit and unmounted controller miss (0).
 		settledDead := true
 		clickBtn(func(cx *Cx) {
 			showOv.Set(true)
@@ -323,10 +323,10 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 			deadCtrl.ScrollToY(cx, 10, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settledDead = ok }})
 		})
 		if ctrl.Offset().Y != 35 {
-			t.Fatalf("needLiveScrollCtrlCommit live hit failed: got %v, want 35", ctrl.Offset().Y)
+			t.Fatalf("open index live hit failed: got %v, want 35", ctrl.Offset().Y)
 		}
 		if settledDead {
-			t.Fatal("unmounted deadCtrl command under needLiveScrollCtrlCommit must settle false")
+			t.Fatal("unmounted deadCtrl command under an open index must settle false")
 		}
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)
@@ -1049,7 +1049,7 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 			t.Fatalf("Focus(otherRef) must drop reveal, got off=%v", ctrl.Offset().Y)
 		}
 
-		// 6. OnChange opens overlay & FocusRef(ovEdRef) -> needLiveRefCommit resolves new overlay ref -> reveal dropped.
+		// 6. OnChange opens overlay & FocusRef(ovEdRef) -> open handle index resolves new overlay ref -> reveal dropped.
 		hc.Focus(uint64(edID))
 		hc.Settle()
 		mode = "focus_ov_ref"
@@ -1077,7 +1077,7 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 
 	t.Run("same_frame_roving_anchor_trigger_ref_rebind_and_restore", func(t *testing.T) {
 		// Exercise full resolveRef chain: roving ActiveRef, nested roving fallback, Overlay AnchorRef/TriggerRef,
-		// RestoreFocus, and needLiveRefCommit hit & miss (0).
+		// RestoreFocus, and open handle index hit & miss.
 		st := NewTextFieldState(makeNumberedLines(35))
 		ctrl := NewScrollController()
 		activeRef := NewRef()
@@ -1171,7 +1171,7 @@ func TestEditableCaretRevealAndArbitration(t *testing.T) {
 		st.SetSelection(CollapsedSelection(len(st.PeekText())))
 		hc.Settle()
 
-		// Focus staleRef (unbound) under Overlay slow path -> hits resolvePendingRef needLiveRefCommit miss returning 0, focus stays on ed -> reveal succeeds.
+		// Focus staleRef (unbound) under Overlay slow path -> misses in the open handle index, focus stays on ed -> reveal succeeds.
 		focusStale = true
 		useSecond.Set(true)
 		hc.SendText("1")

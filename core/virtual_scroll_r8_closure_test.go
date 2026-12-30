@@ -542,7 +542,7 @@ func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
 	// (a) Main-tree clean VirtualScroll auditContainerReadOnlyAndCommit conflict in row 1:
 	// Row 0 already holds Ref r0 + GK gk0 + OverflowState + TextFieldState + ScrollController;
 	// Row 1 has inner EB_row1 whose child conflicts on r0 AND whose fallback ALSO attempts to claim r0 ->
-	// P1-2 seedSnap (captured after replayTo(lastGoodMark)) catches the fallback duplicate and cascades to EB_outer,
+	// the layer walk catches the fallback duplicate and cascades to EB_outer,
 	// matching Cold Oracle!
 	t.Run("MainDomain_AuditReadOnly_PrefixSnap_CatchesFallbackConflict_And_MatchesOracle", func(t *testing.T) {
 		r0 := NewRef()
@@ -588,7 +588,7 @@ func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
 										},
 										func(_ error, _ func()) Element {
 											// Fallback tries to reuse row 0's GlobalKey gk0 (present ONLY in committed VS row 0 prefix!).
-											// Without P1-2 seedSnap, seedMainOnly would skip VS row 0 and silently miss gk0 conflict!
+											// Reclaims gk0 owned by VS row 0: the layer walk must report the conflict!
 											return Div().ID("p12-r1-fb-conflict").GlobalKey(gk0)
 										},
 									).ID("p12-r1-eb")
@@ -610,7 +610,7 @@ func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
 
 		hc.Run(func(any) { tripMainSteal.Set(true) })
 		if !errors.Is(outerErr, errDuplicateGlobalKey) {
-			t.Fatalf("P1-2: row1 fallback reusing row0 GlobalKey must be caught via seedSnap and cascade to outer EB, got %v", outerErr)
+			t.Fatalf("P1-2: row1 fallback reusing row0 GlobalKey must be caught by the layer walk and cascade to outer EB, got %v", outerErr)
 		}
 		if err := hc.win.pipeline.lastVerifyErr; err != nil {
 			t.Fatalf("P1-2 audit prefix VerifyIncremental failed: %v", err)
@@ -696,7 +696,7 @@ func TestVirtualScrollR8P1_2Phase3bSeedCheckpointSnapshot(t *testing.T) {
 
 				hc.Run(func(any) { trip.Set(true) })
 				if !errors.Is(outerErr, errDuplicateRef) {
-					t.Fatalf("mode=%s: C1 fallback reusing C0 Ref must cascade errDuplicateRef via seedSnap, got %v", mode, outerErr)
+					t.Fatalf("mode=%s: C1 fallback reusing C0 Ref must cascade errDuplicateRef, got %v", mode, outerErr)
 				}
 				if err := hc.win.pipeline.lastVerifyErr; err != nil {
 					t.Fatalf("mode=%s VerifyIncremental failed: %v", mode, err)
@@ -1135,9 +1135,9 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 
 	// P1-5: auditContainerReadOnlyAndCommit tombstones match Cold Oracle for both
 	// in-row ErrorBoundary capture (visited-only tombstones) and container escape (full mountedRows tombstones).
-	// P1-6: findLiveRefNode and findLiveScrollControllerNode prioritize main-tree nodes over
+	// P1-6: the frame handle index prioritizes main-tree nodes over
 	// earlier active Overlay content (and outer active Overlay over nested active Overlay).
-	t.Run("P1_6_MainTreePriority_Over_ActiveOverlay_FindLiveHandles", func(t *testing.T) {
+	t.Run("P1_6_MainTreePriority_Over_ActiveOverlay_HandleIndex", func(t *testing.T) {
 		sharedRef := NewRef()
 		sharedCtrl := NewScrollController()
 		ovOnlyRef := NewRef()
@@ -1147,69 +1147,87 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 		closedRef := NewRef()
 		closedCtrl := NewScrollController()
 
-		mainRefNode := &RenderNode{id: 10, kind: kindDiv, cold: &nodeCold{ref: sharedRef}}
-		mainCtrlNode := &RenderNode{id: 11, kind: kindDiv, cold: &nodeCold{scroll: &scrollCold{controller: sharedCtrl}}}
-		nestedRefNode := &RenderNode{id: 20, kind: kindDiv, cold: &nodeCold{ref: nestedOnlyRef}}
-		nestedCtrlNode := &RenderNode{id: 21, kind: kindDiv, cold: &nodeCold{scroll: &scrollCold{controller: nestedOnlyCtrl}}}
-		nestedOv := &RenderNode{
-			id:       19,
-			kind:     kindOverlay,
-			cold:     &nodeCold{overlay: &overlayCold{state: overlayActive}},
-			children: []*RenderNode{nestedRefNode, nestedCtrlNode},
+		tr := newTreeStore(NewApp())
+		p := &framePipeline{tree: tr}
+		alloc := func(parent *RenderNode, kind nodeKind, ref *Ref, ctrl *ScrollController) *RenderNode {
+			n := tr.arena.alloc()
+			n.kind = kind
+			n.parentPtr = parent
+			if ref != nil {
+				n.ensureCold().ref = ref
+			}
+			if ctrl != nil {
+				n.ensureCold().scroll = &scrollCold{controller: ctrl}
+			}
+			if parent != nil {
+				parent.children = append(parent.children, n)
+			}
+			return n
 		}
-		ovRefDup := &RenderNode{id: 30, kind: kindDiv, cold: &nodeCold{ref: sharedRef}}
-		ovCtrlDup := &RenderNode{id: 31, kind: kindDiv, cold: &nodeCold{scroll: &scrollCold{controller: sharedCtrl}}}
-		ovOnlyRefNode := &RenderNode{id: 32, kind: kindDiv, cold: &nodeCold{ref: ovOnlyRef}}
-		ovOnlyCtrlNode := &RenderNode{id: 33, kind: kindDiv, cold: &nodeCold{scroll: &scrollCold{controller: ovOnlyCtrl}}}
-		activeOv := &RenderNode{
-			id:       18,
-			kind:     kindOverlay,
-			cold:     &nodeCold{overlay: &overlayCold{state: overlayActive}},
-			children: []*RenderNode{nestedOv, ovRefDup, ovCtrlDup, ovOnlyRefNode, ovOnlyCtrlNode},
-		}
-		closedOv := &RenderNode{
-			id:   17,
-			kind: kindOverlay,
-			cold: &nodeCold{overlay: &overlayCold{state: overlayInactive}},
-			children: []*RenderNode{
-				{id: 40, kind: kindDiv, cold: &nodeCold{ref: closedRef}},
-				{id: 41, kind: kindDiv, cold: &nodeCold{scroll: &scrollCold{controller: closedCtrl}}},
-			},
-		}
-		// Place activeOv BEFORE mainRefNode/mainCtrlNode in root.children, with nil/dead guards!
-		deadNode := &RenderNode{id: 42, kind: kindDiv, flags: flagDead}
-		root := &RenderNode{
-			id:       1,
-			kind:     kindDiv,
-			children: []*RenderNode{nil, deadNode, closedOv, activeOv, mainRefNode, mainCtrlNode},
+		allocOverlay := func(parent *RenderNode, state overlayState) *RenderNode {
+			n := alloc(parent, kindOverlay, nil, nil)
+			n.ensureCold().overlay = &overlayCold{state: state}
+			return n
 		}
 
-		if got := findLiveRefNode(root, sharedRef); got != mainRefNode {
-			t.Fatalf("findLiveRefNode(sharedRef) = %v, want main tree node %d", got, mainRefNode.id)
+		// Place the overlays BEFORE mainRefNode/mainCtrlNode in root.children, with nil/dead guards!
+		root := alloc(nil, kindDiv, nil, nil)
+		tr.root = root.id
+		root.children = append(root.children, nil)
+		markNodeDead(tr, alloc(root, kindDiv, nil, nil))
+		closedOv := allocOverlay(root, overlayInactive)
+		alloc(closedOv, kindDiv, closedRef, nil)
+		alloc(closedOv, kindDiv, nil, closedCtrl)
+		activeOv := allocOverlay(root, overlayActive)
+		nestedOv := allocOverlay(activeOv, overlayActive)
+		nestedRefNode := alloc(nestedOv, kindDiv, nestedOnlyRef, nil)
+		nestedCtrlNode := alloc(nestedOv, kindDiv, nil, nestedOnlyCtrl)
+		ovRefDup := alloc(activeOv, kindDiv, sharedRef, nil)
+		ovCtrlDup := alloc(activeOv, kindDiv, nil, sharedCtrl)
+		ovOnlyRefNode := alloc(activeOv, kindDiv, ovOnlyRef, nil)
+		ovOnlyCtrlNode := alloc(activeOv, kindDiv, nil, ovOnlyCtrl)
+		mainRefNode := alloc(root, kindDiv, sharedRef, nil)
+		mainCtrlNode := alloc(root, kindDiv, nil, sharedCtrl)
+
+		idx := &p.handleIndex
+		idx.openFrame()
+		if dupNode, err := p.claimLayer(0); dupNode != nil || err != nil {
+			t.Fatalf("Main claim: dup=%v err=%v", dupNode, err)
 		}
-		if got := findLiveScrollControllerNode(root, sharedCtrl); got != mainCtrlNode {
-			t.Fatalf("findLiveScrollControllerNode(sharedCtrl) = %v, want main tree node %d", got, mainCtrlNode.id)
+		if dupNode, err := p.claimLayer(activeOv.id); dupNode != ovRefDup || !errors.Is(err, errDuplicateRef) {
+			t.Fatalf("active overlay claim: dup=%v err=%v, want ovRefDup losing with errDuplicateRef", dupNode, err)
 		}
-		if got := findLiveRefNode(root, ovOnlyRef); got != ovOnlyRefNode {
-			t.Fatalf("findLiveRefNode(ovOnlyRef) = %v, want active overlay node %d", got, ovOnlyRefNode.id)
+		ovRefDup.cold.ref = nil
+		if dupNode, err := p.claimLayer(activeOv.id); dupNode != ovCtrlDup || !errors.Is(err, errDuplicateScrollController) {
+			t.Fatalf("active overlay claim: dup=%v err=%v, want ovCtrlDup losing with errDuplicateScrollController", dupNode, err)
 		}
-		if got := findLiveScrollControllerNode(root, ovOnlyCtrl); got != ovOnlyCtrlNode {
-			t.Fatalf("findLiveScrollControllerNode(ovOnlyCtrl) = %v, want active overlay node %d", got, ovOnlyCtrlNode.id)
+		ovCtrlDup.cold.scroll = nil
+
+		idx.layers = append(idx.layers[:0], closedOv.id, activeOv.id, nestedOv.id)
+		if err := p.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers: %v", err)
 		}
-		if got := findLiveRefNode(root, nestedOnlyRef); got != nestedRefNode {
-			t.Fatalf("findLiveRefNode(nestedOnlyRef) = %v, want nested overlay node %d", got, nestedRefNode.id)
+		for name, want := range map[*Ref]*RenderNode{
+			sharedRef:     mainRefNode,
+			ovOnlyRef:     ovOnlyRefNode,
+			nestedOnlyRef: nestedRefNode,
+			closedRef:     nil,
+			nil:           nil,
+		} {
+			if got := p.frameRefNode(name); got != want {
+				t.Fatalf("frameRefNode(%p) = %v, want %v", name, got, want)
+			}
 		}
-		if got := findLiveScrollControllerNode(root, nestedOnlyCtrl); got != nestedCtrlNode {
-			t.Fatalf("findLiveScrollControllerNode(nestedOnlyCtrl) = %v, want nested overlay node %d", got, nestedCtrlNode.id)
-		}
-		if got := findLiveRefNode(root, closedRef); got != nil {
-			t.Fatalf("findLiveRefNode(closedRef) = %v, want nil", got)
-		}
-		if got := findLiveScrollControllerNode(root, closedCtrl); got != nil {
-			t.Fatalf("findLiveScrollControllerNode(closedCtrl) = %v, want nil", got)
-		}
-		if findLiveRefNode(nil, sharedRef) != nil || findLiveScrollControllerNode(nil, sharedCtrl) != nil {
-			t.Fatal("nil root must return nil")
+		for name, want := range map[*ScrollController]*RenderNode{
+			sharedCtrl:     mainCtrlNode,
+			ovOnlyCtrl:     ovOnlyCtrlNode,
+			nestedOnlyCtrl: nestedCtrlNode,
+			closedCtrl:     nil,
+			nil:            nil,
+		} {
+			if got := p.frameScrollNode(name); got != want {
+				t.Fatalf("frameScrollNode(%p) = %v, want %v", name, got, want)
+			}
 		}
 	})
 
@@ -1257,7 +1275,7 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 				consumed: []bool{false},
 			},
 		}
-		if p.hasPullableScrollCmd(stFlash, nil, vsNode) {
+		if p.hasPullableScrollCmd(stFlash, vsNode) {
 			t.Fatal("P2-B: scrollCmdFlash must not be pullable on VirtualScroll")
 		}
 

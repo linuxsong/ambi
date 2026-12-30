@@ -3,12 +3,14 @@ package core
 import (
 	"context"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 type d4720MountComp struct {
@@ -316,9 +318,9 @@ func TestVirtualScrollD4720TeardownStep1AndStep2Separation(t *testing.T) {
 }
 
 func TestVirtualScrollD4720FinalScanAllFiveHandleConflicts(t *testing.T) {
-	// Exercise validateFinalLiveTreeUniqueHandles / validateMainDomainUniqueHandles
+	// Exercise the per-layer handle claims
 	// across all 5 handle categories colliding between INDEPENDENT VirtualScroll
-	// containers (both Step 1 containers commit independently; only final scan catches them),
+	// containers (both Step 1 containers commit independently; only the layer walk catches them),
 	// plus cross-layer Main VS vs Overlay VS conflict.
 	cases := []struct {
 		name      string
@@ -586,7 +588,7 @@ func TestVirtualScrollD4720PaintFallbackRestartAndFinalScan(t *testing.T) {
 	})
 	defer hc.Close()
 
-	// Duplicate Ref introduced in Paint fallback is rejected by seedAllLiveTree and caught by outer EB.
+	// Duplicate Ref introduced in Paint fallback is rejected by the live handle index and caught by outer EB.
 	hc.Run(func(any) { paintBoom.Set(true) })
 	if !errors.Is(outerErr, errDuplicateRef) {
 		t.Fatalf("expected errDuplicateRef from Paint fallback colliding with VirtualScroll row, got %v", outerErr)
@@ -881,9 +883,9 @@ func TestVirtualScrollD4720ZeroCallbackBudgetPrecheckAndOracleBarrier(t *testing
 }
 
 func TestVirtualScrollD4720OverlayMapsAndRemainingFourSeams(t *testing.T) {
-	t.Run("overlay_4_maps_purge_preserves_transferred_live_overlay_mapping_and_dead_node_cleanup", func(t *testing.T) {
-		app := NewApp()
-		tr := newTreeStore(app)
+	t.Run("handle_index_keeps_transferred_live_owner_and_drops_dead_or_abandoned", func(t *testing.T) {
+		tr := newTreeStore(NewApp())
+		p := &framePipeline{tree: tr}
 		ovA := tr.arena.alloc()
 		ovA.kind = kindOverlay
 		ovB := tr.arena.alloc()
@@ -901,66 +903,70 @@ func TestVirtualScrollD4720OverlayMapsAndRemainingFourSeams(t *testing.T) {
 		rTransferred := NewRef()
 		rDead := NewRef()
 		cTransferred := NewScrollController()
-		cUnmounted := NewScrollController()
+		cAbandoned := NewScrollController()
 		gkTomb := NewGlobalKey()
-		gkLiveB := NewGlobalKey()
 
 		nodeB.ensureCold().ref = rTransferred
-		nodeB.ensureCold().globalKey = gkLiveB
 		nodeB.ensureScrollCold().controller = cTransferred
-		markNodeDead(tr, deadNode) // already dead before purge!
+		deadNode.ensureCold().ref = rDead
+		markNodeDead(tr, deadNode)
+
+		idx := &p.handleIndex
+		idx.openFrame()
+		idx.sealed.refs = map[*Ref]NodeID{rTransferred: nodeB.id, rDead: deadNode.id}
+		idx.sealed.scroll = map[*ScrollController]NodeID{cTransferred: nodeB.id, cAbandoned: nodeA.id}
+
+		if p.frameRefNode(rTransferred) != nodeB || p.frameScrollNode(cTransferred) != nodeB {
+			t.Fatal("handles transferred to live Overlay B must resolve to it")
+		}
+		if p.frameRefNode(rDead) != nil {
+			t.Fatal("handle owned by a dead node must not resolve")
+		}
+		if p.frameScrollNode(cAbandoned) != nil {
+			t.Fatal("handle abandoned by live nodeA must not resolve")
+		}
+
+		var live handleTable
+		stageLiveHandles(tr, &live.refs, idx.sealed.refs, nodeRef)
+		stageLiveHandles(tr, &live.scroll, idx.sealed.scroll, nodeScrollController)
+		if len(live.refs) != 1 || live.refs[rTransferred] != nodeB.id {
+			t.Fatalf("staged refs = %v, want only the live transferred owner", live.refs)
+		}
+		if len(live.scroll) != 1 || live.scroll[cTransferred] != nodeB.id {
+			t.Fatalf("staged controllers = %v, want only the live transferred owner", live.scroll)
+		}
 
 		s := &overlayScratch{}
 		s.ensureMaps()
-		s.frameGKs[gkTomb] = 0
-		s.frameRefs[rTransferred] = nodeB.id
-		s.ovPendingRefs[rTransferred] = nodeB.id
-		s.frameRefs[rDead] = deadNode.id
-		s.ovPendingRefs[rDead] = deadNode.id
-		s.frameScrollControllers[cTransferred] = nodeB.id
-		s.ovPendingScrollControllers[cTransferred] = nodeB.id
-		s.frameScrollControllers[cUnmounted] = nodeA.id
-		s.ovPendingScrollControllers[cUnmounted] = nodeA.id
-		s.placedReady[ovB.id] = struct{}{}
-		s.placedReady[deadNode.id] = struct{}{}
-
-		purgeDeadOrUnmountedFromOverlayMaps(tr, s, []*RenderNode{nodeA, deadNode})
-
-		if s.frameRefs[rTransferred] != nodeB.id || s.ovPendingRefs[rTransferred] != nodeB.id {
-			t.Fatal("purge must preserve Ref mapping already transferred to live Overlay B")
+		for _, id := range []NodeID{ovB.id, deadNode.id} {
+			s.placedReady[id] = struct{}{}
+			s.ovProcessed[id] = struct{}{}
 		}
-		if s.frameScrollControllers[cTransferred] != nodeB.id || s.ovPendingScrollControllers[cTransferred] != nodeB.id {
-			t.Fatal("purge must preserve ScrollController mapping already transferred to live Overlay B")
-		}
-		if _, exists := s.frameRefs[rDead]; exists {
-			t.Fatal("purge must delete entry targeting dead node even when dead before purge")
-		}
-		if _, exists := s.frameScrollControllers[cUnmounted]; exists {
-			t.Fatal("purge must delete entry targeting actuallyUnmounted nodeA")
-		}
-		if v, exists := s.frameGKs[gkTomb]; !exists || v != 0 {
-			t.Fatalf("purge must preserve GlobalKey tombstone 0, got exists=%v v=%d", exists, v)
-		}
+		s.dropDeadHosts(tr)
 		if _, exists := s.placedReady[ovB.id]; !exists {
-			t.Fatal("purge must preserve live ovB in placedReady")
+			t.Fatal("live ovB must stay in placedReady")
+		}
+		if _, exists := s.ovProcessed[ovB.id]; !exists {
+			t.Fatal("live ovB must stay in ovProcessed")
 		}
 		if _, exists := s.placedReady[deadNode.id]; exists {
-			t.Fatal("purge must delete dead node from placedReady")
+			t.Fatal("dead node must leave placedReady")
+		}
+		if _, exists := s.ovProcessed[deadNode.id]; exists {
+			t.Fatal("dead node must leave ovProcessed")
 		}
 
-		// publishLiveSubtreeToOverlayMaps ignores mismatched ownerOverlayID and preserves tombstone 0.
 		nodeB.ensureCold().globalKey = gkTomb
-		publishLiveSubtreeToOverlayMaps(tr, s, ovA.id, []*RenderNode{nodeB})
-		if s.frameGKs[gkTomb] != 0 {
-			t.Fatal("publish must not overwrite GlobalKey tombstone 0")
+		walk := layerWalk{p: p, idx: idx, visit: layerVisitClaim, layerID: ovB.id, tombstones: map[GlobalKey]struct{}{gkTomb: {}}}
+		if err := walk.claim(nodeB); !errors.Is(err, errDuplicateGlobalKey) {
+			t.Fatalf("tombstoned GlobalKey claim = %v, want errDuplicateGlobalKey", err)
 		}
-		publishLiveSubtreeToOverlayMaps(tr, s, ovB.id, []*RenderNode{nodeB})
-		if s.frameGKs[gkTomb] != 0 {
-			t.Fatal("publish must preserve GlobalKey tombstone 0 even in matching overlay")
+		if _, exists := idx.cur.globalKeys[gkTomb]; exists {
+			t.Fatal("tombstoned GlobalKey must stay unclaimed")
 		}
 	})
 
-	t.Run("seam1_resolvePendingScrollController_and_Ref_pendingBindingsSync_and_liveness", func(t *testing.T) {
+	t.Run("seam1_frame_handle_lookup_follows_open_index_and_liveness", func(t *testing.T) {
 		ctrl := NewScrollController()
 		ref := NewRef()
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -978,46 +984,61 @@ func TestVirtualScrollD4720OverlayMapsAndRemainingFourSeams(t *testing.T) {
 
 		p := hc.win.pipeline
 		tr := hc.liveTree()
+		scrollID := func() NodeID {
+			if n := p.frameScrollNode(ctrl); n != nil {
+				return n.id
+			}
+			return 0
+		}
 		wantCtrlID := tr.scrollControllers[ctrl]
 		wantRefID := tr.refs[ref]
-		// Clear authoritative map to prove p.pendingBindingsSync triggers live-tree lookup.
+		if got := scrollID(); !got.Valid() || got != wantCtrlID {
+			t.Fatalf("closed index controller = %d, want committed %d", got, wantCtrlID)
+		}
+		if got := p.frameRefID(ref); !got.Valid() || got != wantRefID {
+			t.Fatalf("closed index ref = %d, want committed %d", got, wantRefID)
+		}
+
+		// An open index that has not claimed a layer must not fall through to the committed tables.
+		p.handleIndex.openFrame()
+		if got := scrollID(); got != 0 {
+			t.Fatalf("open unclaimed index leaked committed controller owner %d", got)
+		}
+		if got := p.frameRefID(ref); got != 0 {
+			t.Fatalf("open unclaimed index leaked committed ref owner %d", got)
+		}
+
+		// Claimed layers answer from the live tree even when the committed tables are empty.
 		delete(tr.scrollControllers, ctrl)
 		delete(tr.refs, ref)
-		p.pendingBindingsSync = true
-		if got := p.resolvePendingScrollController(ctrl, &presentRestartState{}, nil); got != wantCtrlID {
-			t.Fatalf("resolvePendingScrollController under pendingBindingsSync = %d, want %d", got, wantCtrlID)
+		if err := p.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers: %v", err)
 		}
-		if got := p.resolvePendingRef(ref, &presentRestartState{}, nil); got != wantRefID {
-			t.Fatalf("resolvePendingRef under pendingBindingsSync = %d, want %d", got, wantRefID)
+		if got := scrollID(); got != wantCtrlID {
+			t.Fatalf("claimed controller = %d, want %d", got, wantCtrlID)
 		}
-		p.pendingBindingsSync = false
+		if got := p.frameRefID(ref); got != wantRefID {
+			t.Fatalf("claimed ref = %d, want %d", got, wantRefID)
+		}
 
-		// Dead ID in overlayScratch must be rejected by liveness check.
 		dead := tr.arena.alloc()
+		dead.ensureCold().ref = ref
+		dead.ensureScrollCold().controller = ctrl
 		markNodeDead(tr, dead)
-		s := &overlayScratch{}
-		s.ensureMaps()
-		s.ovPendingScrollControllers[ctrl] = dead.id
-		s.ovPendingRefs[ref] = dead.id
-		if got := p.resolvePendingScrollController(ctrl, nil, s); got != 0 {
-			t.Fatalf("dead ScrollController target in ovPendingScrollControllers must not resolve, got %d", got)
+		p.handleIndex.sealed.scroll[ctrl] = dead.id
+		p.handleIndex.sealed.refs[ref] = dead.id
+		if got := scrollID(); got != 0 {
+			t.Fatalf("dead ScrollController owner must not resolve, got %d", got)
 		}
-		if got := p.resolvePendingRef(ref, nil, s); got != 0 {
-			t.Fatalf("dead Ref target in ovPendingRefs must not resolve, got %d", got)
+		if got := p.frameRefID(ref); got != 0 {
+			t.Fatalf("dead Ref owner must not resolve, got %d", got)
 		}
-		// Invalid NodeID and phase1-pending main-layer suppression must return 0.
-		if isLiveScrollControllerTarget(tr, 0, ctrl) || isLiveRefTarget(tr, 0, ref) {
-			t.Fatal("invalid NodeID must fail liveness target check")
+		if liveHandleOwner(tr, map[*Ref]NodeID{ref: 0}, ref, nodeRef) != nil {
+			t.Fatal("invalid NodeID must not resolve")
 		}
+		p.handleIndex.closeFrame()
 		tr.scrollControllers[ctrl] = wantCtrlID
 		tr.refs[ref] = wantRefID
-		pendingSt := &presentRestartState{phase1ScrollPending: true, phase1RefsPending: true}
-		if got := p.resolvePendingScrollController(ctrl, pendingSt, nil); got != 0 {
-			t.Fatalf("phase1ScrollPending main-layer fallback must return 0, got %d", got)
-		}
-		if got := p.resolvePendingRef(ref, pendingSt, nil); got != 0 {
-			t.Fatalf("phase1RefsPending main-layer fallback must return 0, got %d", got)
-		}
 	})
 
 	t.Run("seam2_restoreScrollOffsetUndo_restores_pinnedTargetIdx_before_early_return", func(t *testing.T) {
@@ -1481,17 +1502,20 @@ func TestVirtualScrollD4720R1PaintSchemeAPlus(t *testing.T) {
 		}
 	})
 
-	t.Run("runPaintPhaseTx_in_tx_final_handle_audit_rolls_back_canvas_tx_cleanly", func(t *testing.T) {
-		dupRef := NewRef()
+	t.Run("runPaintPhaseTx_in_tx_sealed_layer_conflict_rolls_back_canvas_tx_cleanly", func(t *testing.T) {
+		sealedRef := NewRef()
 		hc := newHeadlessCore(corebridge.HeadlessConfig{
-			Root: ErrorBoundary(
-				func(*Cx) Element {
-					return Column(
-						Div().Ref(dupRef).ID("paint-tx-ref-a").Style(vsBoxStyle(40, 20)),
-						Div().ID("paint-tx-ref-b").Style(vsBoxStyle(40, 20)),
-					)
-				},
-				func(_ error, _ func()) Element { return Div().ID("paint-tx-audit-fb").Style(vsBoxStyle(40, 20)) },
+			Root: Column(
+				ErrorBoundary(
+					func(*Cx) Element { return Div().ID("paint-tx-body").Style(vsBoxStyle(40, 20)) },
+					func(_ error, _ func()) Element {
+						return Div().Ref(sealedRef).ID("paint-tx-fb").Style(vsBoxStyle(40, 20))
+					},
+				),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 4, Y: 30},
+					Content:  func(*Cx) Element { return Div().Ref(sealedRef).ID("paint-tx-ov").Style(vsBoxStyle(20, 10)) },
+				}),
 			),
 			Width:                80,
 			Height:               60,
@@ -1502,20 +1526,27 @@ func TestVirtualScrollD4720R1PaintSchemeAPlus(t *testing.T) {
 
 		p := hc.win.pipeline
 		tr := hc.liveTree()
-		idB, _ := tr.lookupByID("paint-tx-ref-b")
-		nodeB := tr.arena.resolve(idB)
-		// Inject a duplicate Ref directly into nodeB so runPaintPhaseTx reaches its
-		// in-transaction validateFinalLiveTreeUniqueHandles(tx) == true branch.
-		nodeB.ensureCold().ref = dupRef
+		tripped := false
+		tr.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if !tripped && n.cold != nil && n.cold.explicitID == "paint-tx-body" {
+				tripped = true
+				panic("paint-tx-boom")
+			}
+		}
+		if err := p.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers: %v", err)
+		}
 		p.render.visualStale = true
 		tx := &presentRestartState{
-			baseTheme:                 hc.app.Theme(),
-			baseDir:                   tr.effectiveLayoutDir(),
-			deferredHandleAuditNeeded: true,
+			baseTheme: hc.app.Theme(),
+			baseDir:   tr.effectiveLayoutDir(),
 		}
 		restarted := p.runPaintPhaseTx(tr.rootNode(), hc.app.Theme(), 80, 60, 1, tx)
+		if !tripped {
+			t.Fatal("expected paint-tx-body panic to fire")
+		}
 		if !restarted {
-			t.Fatal("expected runPaintPhaseTx to return restarted=true on in-tx handle conflict")
+			t.Fatal("expected runPaintPhaseTx to return restarted=true on a sealed overlay handle conflict")
 		}
 		if p.canvasPaintTxActive {
 			t.Fatal("expected canvasPaintTxActive == false after in-tx rollback")
@@ -1715,8 +1746,8 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 
 	t.Run("Opus_P1C_overlay_clean_vs_prefix_matches_cold_rebuild", func(t *testing.T) {
 		// Sub-case 1 (B-P1-8 hardened): Outer VS is genuinely CLEAN (no dirty Func in its row!)
-		// so visitVirtualScrollContainerDFS takes the clean-skip publish hook before descending
-		// into the dirty nested inner VS whose EB fallback tries to reuse gkNestedOuter!
+		// so its row handles are claimed without executing it, before the walk descends into the
+		// dirty nested inner VS whose EB fallback tries to reuse gkNestedOuter!
 		gkNestedOuter := NewGlobalKey()
 		boomInner := NewState(false)
 		var outerRowErr, topOuterErr error
@@ -1768,8 +1799,8 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 		})
 		defer hc.Close()
 
-		// Frame 2: only nested inner VS is dirty; outer VS is clean -> visitVirtualScrollContainerDFS
-		// publishes outer row's gkNestedOuter before descending, rejecting inner EB fallback!
+		// Frame 2: only nested inner VS is dirty; outer VS is clean -> the claiming layerWalk
+		// claims outer row's gkNestedOuter before descending, rejecting inner EB fallback!
 		hc.Run(func(any) { boomInner.Set(true) })
 		if outerRowErr == nil || !strings.Contains(outerRowErr.Error(), "ov-p1c-nested-inner-fail") {
 			t.Fatalf("expected inner EB to see ov-p1c-nested-inner-fail, got %v", outerRowErr)
@@ -1858,7 +1889,7 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 		}
 	})
 
-	t.Run("P1_1_scanMainLayerForOverlaySeed_arbitrates_main_only_and_keeps_deferredHandleAuditNeeded", func(t *testing.T) {
+	t.Run("P1_1_main_layer_claim_arbitrates_main_only_and_keeps_index_open", func(t *testing.T) {
 		rDup := NewRef()
 		oldOvGK := NewGlobalKey()
 		step2 := NewState(false)
@@ -1917,14 +1948,16 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 			t.Fatalf("P1-1 VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
 		}
 
-		// Direct invariant check: conflict-free validateMainDomainUniqueHandles MUST NOT clear deferredHandleAuditNeeded.
-		st := &presentRestartState{deferredHandleAuditNeeded: true}
-		if hc.win.pipeline.validateMainDomainUniqueHandles(st) {
-			t.Fatal("expected clean tree validateMainDomainUniqueHandles == false")
+		// Direct invariant check: a conflict-free Main claim keeps the index open for the layers after it.
+		pipe := hc.win.pipeline
+		pipe.handleIndex.openFrame()
+		if dupNode, err := pipe.claimLayer(0); dupNode != nil || err != nil {
+			t.Fatalf("clean Main layer claim conflicted: dup=%v err=%v", dupNode, err)
 		}
-		if !st.deferredHandleAuditNeeded {
-			t.Fatal("validateMainDomainUniqueHandles must NOT clear deferredHandleAuditNeeded when conflict-free")
+		if !pipe.handleIndex.open || !pipe.handleIndex.mainSealed {
+			t.Fatal("conflict-free Main claim must seal Main and keep the index open")
 		}
+		pipe.handleIndex.closeFrame()
 	})
 
 	t.Run("P2_1_clean_outer_vs_not_recorded_as_truncated_when_nested_inner_vs_truncates", func(t *testing.T) {
@@ -1984,8 +2017,8 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 				}
 
 				// Bump tick: 255 fits budget (total 256); 256 exhausts budget before dirty-inner-vs;
-				// 257 sets pass.budgetTruncated=true at #257 so clean-outer-vs genuinely enters
-				// handleVirtualScrollBudgetTruncated.
+				// 257 sets pass.budgetTruncated=true at #257 so clean-outer-vs is genuinely
+				// visited by a truncated pass.
 				hc.Run(func(any) { tick.Set(1) })
 				if hc.win.pipeline.lastVerifyErr != nil {
 					t.Fatalf("P2-1(%d) hot tick VerifyIncremental failed: %v", nDirtySibs, hc.win.pipeline.lastVerifyErr)
@@ -2006,10 +2039,17 @@ func TestVirtualScrollD4720R1ColdPrefixSeedsAndP1Cases(t *testing.T) {
 						nDirtySibs, gotInnerTrunc, wantInnerTrunc, innerNode.virtualCold().diagSig, innerNode.dirty)
 				}
 				if nDirtySibs == 257 {
-					// Directly verify st.truncatedVSIDs via handleVirtualScrollBudgetTruncated.
+					// Directly verify st.truncatedVSIDs with a layer walk whose budget is already used up.
 					stCheck := &presentRestartState{}
-					passCheck := &vsDFSPassState{scale: 1, budgetTruncated: true}
-					hc.win.pipeline.handleVirtualScrollBudgetTruncated(stCheck, nil, passCheck, outerNode, 0)
+					walkCheck := layerWalk{
+						p:    hc.win.pipeline,
+						idx:  &hc.win.pipeline.handleIndex,
+						run:  true,
+						pass: vsDFSPassState{scale: 1, budgetTruncated: true},
+					}
+					if !walkCheck.rows(stCheck, []*RenderNode{outerNode}, 0) {
+						t.Fatal("truncated pass must finish the layer walk")
+					}
 					if _, hasOuter := stCheck.truncatedVSIDs[outerID]; hasOuter {
 						t.Fatalf("P2-1: clean outer VS (%d) must NOT be recorded in st.truncatedVSIDs", outerID)
 					}
@@ -2257,7 +2297,7 @@ func TestVirtualScrollD4720R2Closure(t *testing.T) {
 		}
 
 		// Counterexample B: Main live owner M(gk1, r1) + Overlay1(EB1: VS1(reusing gk1/r1) + VS2(panic)).
-		// Rollback of EB1 MUST NOT erase Main live owner M from s.frameGKs/s.frameRefs!
+		// Rollback of EB1 MUST NOT erase Main live owner M from the sealed handle index!
 		gk1 := NewGlobalKey()
 		rMain := NewRef()
 		tripB := NewState(false)
@@ -2330,54 +2370,81 @@ func TestVirtualScrollD4720R2Closure(t *testing.T) {
 			t.Fatalf("B-P1-5 Case B VerifyIncremental failed: %v", hcB.win.pipeline.lastVerifyErr)
 		}
 
-		// Direct coverage of all 5 handle categories in publishSingleNodeToOverlayMaps:
-		// live winner is preserved (conflict=true), dead previous owner is cleanly replaced (conflict=false).
+		// Direct coverage of layerWalk.claim: a live sealed winner is preserved and reported,
+		// a dead previous owner is replaced.
 		trP := newTreeStore(NewApp())
-		sP := &overlayScratch{}
-		sP.ensureMaps()
+		pipeP := &framePipeline{tree: trP}
 		ovHost := trP.arena.alloc()
 		ovHost.kind = kindOverlay
-		nWinner := trP.arena.alloc()
-		nWinner.kind = kindOverflowRow
-		nWinner.parentPtr = ovHost
-		nWinnerText := trP.arena.alloc()
-		nWinnerText.kind = kindEditableText
-		nWinnerText.parentPtr = ovHost
-		nChallenger := trP.arena.alloc()
-		nChallenger.kind = kindOverflowRow
-		nChallenger.parentPtr = ovHost
-		nChallengerText := trP.arena.alloc()
-		nChallengerText.kind = kindEditableText
-		nChallengerText.parentPtr = ovHost
-		nDeadPrev := trP.arena.alloc()
-		nDeadPrev.parentPtr = ovHost
-		markNodeDead(trP, nDeadPrev)
+		allocChild := func(kind nodeKind) *RenderNode {
+			n := trP.arena.alloc()
+			n.kind = kind
+			n.parentPtr = ovHost
+			return n
+		}
+		nWinner := allocChild(kindOverflowRow)
+		nWinnerText := allocChild(kindEditableText)
+		nChallenger := allocChild(kindOverflowRow)
+		nChallengerText := allocChild(kindEditableText)
+		nDeadPrev := allocChild(kindDiv)
+		gkP := NewGlobalKey()
 		osP := NewOverflowState()
 		tsP := NewTextFieldState("p")
 		scP := NewScrollController()
+		refP := NewRef()
 		refDead := NewRef()
+		nWinner.ensureCold().globalKey = gkP
+		nWinner.ensureCold().ref = refP
 		nWinner.ensureCold().overflow = &overflowCold{state: osP}
-		nWinnerText.ensureCold().editable = &editableCold{state: tsP}
 		nWinner.ensureCold().scroll = &scrollCold{controller: scP}
-		sP.frameOverflowStates[osP] = nWinner.id
-		sP.seenTextStates[tsP] = nWinnerText.id
-		sP.frameScrollControllers[scP] = nWinner.id
-		sP.frameRefs[refDead] = nDeadPrev.id
-		nChallenger.ensureCold().overflow = &overflowCold{state: osP}
-		nChallengerText.ensureCold().editable = &editableCold{state: tsP}
-		nChallenger.ensureCold().scroll = &scrollCold{controller: scP}
+		nWinnerText.ensureCold().editable = &editableCold{state: tsP}
+		nDeadPrev.ensureCold().ref = refDead
+		markNodeDead(trP, nDeadPrev)
+
+		idxP := &pipeP.handleIndex
+		idxP.openFrame()
+		walkP := layerWalk{p: pipeP, idx: idxP, visit: layerVisitClaim, layerID: ovHost.id}
+		for _, n := range []*RenderNode{nWinner, nWinnerText} {
+			if err := walkP.claim(n); err != nil {
+				t.Fatalf("winner claim: %v", err)
+			}
+		}
+		idxP.publish(trP)
+		idxP.cur.refs = map[*Ref]NodeID{refDead: nDeadPrev.id}
+
 		nChallenger.ensureCold().ref = refDead
-		if !publishSingleNodeToOverlayMaps(trP, sP, ovHost.id, nChallenger) {
-			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live Overflow/ScrollController winners")
+		if err := walkP.claim(nChallenger); err != nil {
+			t.Fatalf("dead previous Ref owner must be replaced without conflict, got %v", err)
 		}
-		if !publishSingleNodeToOverlayMaps(trP, sP, ovHost.id, nChallengerText) {
-			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live TextField winner")
-		}
-		if sP.frameOverflowStates[osP] != nWinner.id || sP.seenTextStates[tsP] != nWinnerText.id || sP.frameScrollControllers[scP] != nWinner.id {
-			t.Fatal("expected live winners preserved without overwrite across Overflow/TextField/ScrollController")
-		}
-		if sP.frameRefs[refDead] != nChallenger.id {
+		if idxP.cur.refs[refDead] != nChallenger.id {
 			t.Fatal("expected dead previous Ref owner cleanly replaced by live challenger")
+		}
+		challenges := []struct {
+			node *RenderNode
+			take func()
+			drop func()
+			want error
+		}{
+			{nChallenger, func() { nChallenger.cold.globalKey = gkP }, func() { nChallenger.cold.globalKey = GlobalKey{} }, errDuplicateGlobalKey},
+			{nChallenger, func() { nChallenger.cold.ref = refP }, func() { nChallenger.cold.ref = nil }, errDuplicateRef},
+			{nChallenger, func() { nChallenger.cold.overflow = &overflowCold{state: osP} }, func() { nChallenger.cold.overflow = nil }, errDuplicateOverflowState},
+			{nChallenger, func() { nChallenger.cold.scroll = &scrollCold{controller: scP} }, func() { nChallenger.cold.scroll = nil }, errDuplicateScrollController},
+			{nChallengerText, func() { nChallengerText.ensureCold().editable = &editableCold{state: tsP} }, func() { nChallengerText.cold.editable = nil }, errDupTextFieldState},
+		}
+		for _, challenge := range challenges {
+			challenge.take()
+			if err := walkP.claim(challenge.node); !errors.Is(err, challenge.want) {
+				t.Fatalf("claim against live winner = %v, want %v", err, challenge.want)
+			}
+			challenge.drop()
+		}
+		if idxP.sealed.globalKeys[gkP] != nWinner.id || idxP.sealed.refs[refP] != nWinner.id ||
+			idxP.sealed.overflow[osP] != nWinner.id || idxP.sealed.scroll[scP] != nWinner.id ||
+			idxP.sealed.text[tsP] != nWinnerText.id {
+			t.Fatal("expected live winners preserved across all five handle categories")
+		}
+		if len(idxP.cur.globalKeys)+len(idxP.cur.overflow)+len(idxP.cur.scroll)+len(idxP.cur.text) != 0 {
+			t.Fatal("losing claims must not leave entries in the walked layer")
 		}
 	})
 
@@ -2806,7 +2873,7 @@ func TestVirtualScrollD4720R3UnifiedPrimitives(t *testing.T) {
 		}
 
 		// Subcase B: Later sibling VS_2 mounts GlobalKeyed(gkOv, Overlay(...)) in Round 0
-		// (publishing gkOv into s.frameGKs). In Round 1, preceding VS_1(inner) claims gkOv
+		// (claiming gkOv in the handle index). In Round 1, preceding VS_1(inner) claims gkOv
 		// and panics; teardown MUST NOT treat later VS_2's nested Overlay host as a prefix
 		// owner, so gkOv MUST be tombstoned and EB_1 fallback reusing gkOv MUST escalate to EB_top!
 		runSubcaseB := func(hot bool) string {
@@ -2985,7 +3052,7 @@ func TestVirtualScrollD4720R3UnifiedPrimitives(t *testing.T) {
 			})
 		}
 
-		// Verify scanOverlayListHandles enforces placedReady + skipID filtering.
+		// Verify claimLiveLayers seals exactly the overlays recorded in the layer order.
 		gkReady := NewGlobalKey()
 		gkUnready := NewGlobalKey()
 		gkCur := NewGlobalKey()
@@ -3012,29 +3079,27 @@ func TestVirtualScrollD4720R3UnifiedPrimitives(t *testing.T) {
 		defer hcFilter.Close()
 		trF := hcFilter.liveTree()
 		readyShellID, _ := trF.lookupByID("g2-filter-ready")
-		unreadyShellID, _ := trF.lookupByID("g2-filter-unready")
-		curShellID, _ := trF.lookupByID("g2-filter-cur")
 		readyOv := enclosingOverlay(trF.arena.resolve(readyShellID))
-		unreadyOv := enclosingOverlay(trF.arena.resolve(unreadyShellID))
-		curOv := enclosingOverlay(trF.arena.resolve(curShellID))
 
-		sF := &overlayScratch{}
-		sF.ensureMaps()
-		sF.placedOrder = []NodeID{readyOv.id, unreadyOv.id, curOv.id}
-		sF.placedReady[readyOv.id] = struct{}{}
-		scAudit := &postLayoutScratch{}
-		if dupN, err := hcFilter.win.pipeline.scanOverlayListHandles(sF.placedOrder, scAudit, false, sF.placedReady, curOv.id); dupN != nil || err != nil {
-			t.Fatalf("scanOverlayListHandles unexpected error: dup=%v err=%v", dupN, err)
+		pipeF := hcFilter.win.pipeline
+		idxF := &pipeF.handleIndex
+		idxF.layers = append(idxF.layers[:0], readyOv.id)
+		if err := pipeF.claimLiveLayers(); err != nil {
+			t.Fatalf("claimLiveLayers unexpected error: %v", err)
 		}
-		if _, ok := scAudit.auditGKs[gkReady]; !ok {
-			t.Fatal("scanOverlayListHandles must scan ready upstream overlay")
+		if got := idxF.sealed.globalKeys[gkReady]; got != readyShellID {
+			t.Fatalf("ready upstream overlay owner = %d, want %d", got, readyShellID)
 		}
-		if _, ok := scAudit.auditGKs[gkUnready]; ok {
-			t.Fatal("scanOverlayListHandles must skip unready overlay")
+		if _, ok := idxF.sealed.globalKeys[gkUnready]; ok {
+			t.Fatal("claimLiveLayers must skip an overlay outside the layer order")
 		}
-		if _, ok := scAudit.auditGKs[gkCur]; ok {
-			t.Fatal("scanOverlayListHandles must skip skipID (curOv)")
+		if _, ok := idxF.sealed.globalKeys[gkCur]; ok {
+			t.Fatal("claimLiveLayers must skip the overlay still being processed")
 		}
+		if !slices.Equal(idxF.layers, []NodeID{readyOv.id}) {
+			t.Fatalf("sealed layer order = %v, want [%d]", idxF.layers, readyOv.id)
+		}
+		idxF.closeFrame()
 	})
 
 	t.Run("G2_P1_4_nested_overlay_escape_to_ready_outer_overlay_sees_later_sibling", func(t *testing.T) {

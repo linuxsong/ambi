@@ -104,25 +104,14 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	}
 }
 
-type boundarySeedMode uint8
-
-const (
-	seedMainOnly boundarySeedMode = iota
-	seedLayerLive
-	seedAllActiveOverlays
-	seedAllLiveTree
-)
-
 func (p *framePipeline) recoverBoundaryTx(
 	bn *RenderNode,
 	err error,
 	baseTheme *Theme,
 	baseDir LayoutDirection,
-	seedMode boundarySeedMode,
-	s *overlayScratch,
 	tx *presentRestartState,
 	extraPurged *purgedFaultMeta,
-) error {
+) (fbErr error) {
 	b := bn.boundaryCold()
 	if b == nil {
 		return err
@@ -148,11 +137,6 @@ func (p *framePipeline) recoverBoundaryTx(
 		}
 	}
 	tx.purgeBuiltOverlaysInSubtree(oldChildren)
-	var unmountedOld []*RenderNode
-	if s != nil {
-		unmountedOld = collectLiveSubtreeNodes(oldChildren)
-		purgeDeadOrUnmountedFromOverlayMaps(p.tree, s, unmountedOld)
-	}
 	p.stageSubtreeUnmount(oldChildren)
 	bn.children = nil
 	b.failed = true
@@ -181,8 +165,12 @@ func (p *framePipeline) recoverBoundaryTx(
 	if st.oracle != nil {
 		nodePath = canonicalPathOfNode(bn)
 	}
+	st.scopeRoot = bn
 	inDeferredRow := isInsideOwnLayerDeferredHost(bn, enclosingOverlayID(bn))
-	p.seedBoundaryMaps(st, bn, seedMode, s, tx, inDeferredRow)
+	p.seedRecovery(st, bn)
+	if !inDeferredRow {
+		seedBoundaryTombstones(st, tx)
+	}
 	defer func() {
 		if tx != nil && enclosingOverlay(bn) != nil && len(st.detachedRoots) > 0 {
 			recordAndRemapPurgedSubtree(st.detachedRoots, bn, st.activeNodes, st.purgedRefHosts, st.purgedNodeHosts, &tx.purgedRefHosts, &tx.purgedNodeHosts)
@@ -191,31 +179,19 @@ func (p *framePipeline) recoverBoundaryTx(
 		p.stageUnmountNodes(st.pendingUnmount)
 		st.pendingUnmount = st.pendingUnmount[:0]
 		if !inDeferredRow {
-			for gk, id := range st.seenGlobalKeys {
-				if id == 0 {
-					p.recordOverlayTombstone(gk, s, tx)
-				}
-			}
+			tx.importPhase1Tombstones(st.seenGlobalKeys)
 		}
-		if s != nil {
-			purgeDeadOrUnmountedFromOverlayMaps(p.tree, s, nil)
-			if !inDeferredRow && bn.flags&flagDead == 0 {
-				publishLiveSubtreeToOverlayMaps(p.tree, s, enclosingOverlayID(bn), bn.children)
-			}
-		}
+		p.ovScratch.dropDeadHosts(p.tree)
 		tx.importPhase1FaultTracking(st)
-		markHandleOwnershipChanged(tx)
-		if tx != nil {
-			tx.markNeedLiveRefCommit()
-			tx.markNeedLiveScrollCtrlCommit()
-		} else {
-			p.tree.commitLiveRefs(p.tree.rootNode())
-			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
-			p.tree.commitLiveScrollControllers(p.tree.rootNode())
+		p.handleIndex.openFrame()
+		if tx == nil {
+			if commitErr := p.commitLiveHandles(); commitErr != nil && fbErr == nil {
+				fbErr = commitErr
+			}
 		}
 	}()
-	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
-		return fbErr
+	if runErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); runErr != nil {
+		return runErr
 	}
 	if trackPhase {
 		for _, n := range st.pendingMount {
@@ -232,80 +208,6 @@ func (p *framePipeline) recoverBoundaryTx(
 	return nil
 }
 
-func (p *framePipeline) seedBoundaryMaps(
-	st *phase1State,
-	bn *RenderNode,
-	seedMode boundarySeedMode,
-	s *overlayScratch,
-	tx *presentRestartState,
-	inDeferredRow bool,
-) {
-	if s != nil {
-		p.seedBoundaryMapsFromOverlayScratch(st, s, tx, !inDeferredRow)
-		if seedMode == seedLayerLive {
-			dropOwnLayerRowSeeds(p.tree, bn, st)
-		}
-		return
-	}
-	includeDeferred := seedMode == seedAllActiveOverlays || seedMode == seedAllLiveTree
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		recordNodeHandlesToPhase1Seed(st, n)
-		if n.isDeferredReconcileHost() {
-			if !includeDeferred {
-				return
-			}
-			if n.isOverlayHost() {
-				if ov := n.overlayCold(); ov == nil || ov.state != overlayActive {
-					return
-				}
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
-	}
-	walk(p.tree.rootNode())
-	if !inDeferredRow {
-		seedBoundaryTombstones(st, tx)
-	}
-}
-
-func (p *framePipeline) seedBoundaryMapsFromOverlayScratch(st *phase1State, s *overlayScratch, tx *presentRestartState, includeTombstones bool) {
-	for gk, id := range s.frameGKs {
-		if !id.Valid() && !includeTombstones {
-			continue
-		}
-		st.seenGlobalKeys[gk] = id
-	}
-	for r, id := range s.frameRefs {
-		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-			st.recordSeenRef(r, id)
-		}
-	}
-	for os, id := range s.frameOverflowStates {
-		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-			st.recordSeenOverflowState(os, id)
-		}
-	}
-	for ts, id := range s.seenTextStates {
-		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-			st.recordSeenTextState(ts, id)
-		}
-	}
-	for c, id := range s.frameScrollControllers {
-		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 {
-			st.recordSeenScrollController(c, id)
-		}
-	}
-	if includeTombstones {
-		seedBoundaryTombstones(st, tx)
-	}
-}
-
 func isInsideOwnLayerDeferredHost(n *RenderNode, layerOvID NodeID) bool {
 	if n == nil || enclosingOverlayID(n) != layerOvID {
 		return false
@@ -316,32 +218,6 @@ func isInsideOwnLayerDeferredHost(n *RenderNode, layerOvID NodeID) bool {
 		}
 	}
 	return false
-}
-
-func dropOwnLayerRowSeedMap[K comparable](t *treeStore, m map[K]NodeID, layerOvID NodeID, keepZero bool) {
-	for k, id := range m {
-		if keepZero && !id.Valid() {
-			continue
-		}
-		if n := t.arena.resolve(id); n != nil && isInsideOwnLayerDeferredHost(n, layerOvID) {
-			delete(m, k)
-		}
-	}
-}
-
-// dropOwnLayerRowSeeds strips handles owned by non-Overlay deferred hosts
-// (e.g. VirtualScroll rows) in bn's own layer from st's seed maps so intra-layer
-// handle conflicts are arbitrated uniformly at the layer boundary (D4724 #2).
-func dropOwnLayerRowSeeds(t *treeStore, bn *RenderNode, st *phase1State) {
-	if t == nil || bn == nil || st == nil {
-		return
-	}
-	layerOvID := enclosingOverlayID(bn)
-	dropOwnLayerRowSeedMap(t, st.seenGlobalKeys, layerOvID, true)
-	dropOwnLayerRowSeedMap(t, st.seenRefs, layerOvID, false)
-	dropOwnLayerRowSeedMap(t, st.seenOverflowStates, layerOvID, false)
-	dropOwnLayerRowSeedMap(t, st.seenTextStates, layerOvID, false)
-	dropOwnLayerRowSeedMap(t, st.seenScrollControllers, layerOvID, false)
 }
 
 func seedBoundaryTombstones(st *phase1State, tx *presentRestartState) {
@@ -495,6 +371,9 @@ func (p *framePipeline) runIdleOracleCheck() {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
 	p.lastVerifyErr = p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	if p.lastVerifyErr == nil {
+		p.lastVerifyErr = p.verifyCommittedAlias()
+	}
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -701,9 +580,8 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
-		hadDeferred := p.tree.virtualScrollCount > 0
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
-		presentSt.recordPhase1Handles(st, hadDeferred)
+		p.handleIndex.openFrame()
 		p.appendLifecycleFromPhase1(st)
 		p.counters.Renders++
 		presentSt.phase1Ran = true
@@ -732,6 +610,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
 		p.lastVerifyErr = p.verifyFrameAgainstOracleWithFrameState(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs)
+		if p.lastVerifyErr == nil {
+			p.lastVerifyErr = p.verifyCommittedAlias()
+		}
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

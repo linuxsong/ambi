@@ -2426,11 +2426,10 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		tree := hc.liveTree()
 		vsNode := findFirstVirtualScrollNode(tree.rootNode())
 
-		// 1. validateFinalLiveTreeUniqueHandles skips when deferredHandleAuditNeeded is false
-		// and re-panics uncatchable cross-app OverflowState panic when enabled.
-		auditSt := &presentRestartState{}
-		if p.validateFinalLiveTreeUniqueHandles(auditSt) {
-			t.Fatal("deferredHandleAuditNeeded=false must not trigger restart")
+		// 1. claimLiveLayers accepts a clean live tree and re-panics the uncatchable
+		// cross-app OverflowState panic.
+		if err := p.claimLiveLayers(); err != nil {
+			t.Fatalf("clean live tree must claim without conflict: %v", err)
 		}
 		otherApp := NewApp()
 		foreignOvf := NewOverflowState()
@@ -2438,13 +2437,12 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		rowNode := tree.arena.resolve(vsNode.virtualCold().mountedRows[0].nodeID)
 		rowNode.kind = kindOverflowRow
 		rowNode.ensureCold().overflow = &overflowCold{state: foreignOvf}
-		auditSt.markHandleOwnershipChanged()
 		var uncatchable any
 		func() {
 			defer func() { uncatchable = recover() }()
-			_ = p.validateFinalLiveTreeUniqueHandles(auditSt)
+			_ = p.claimLiveLayers()
 		}()
-		p.postLayoutScratch.clearAuditMaps()
+		p.handleIndex.closeFrame()
 		rowNode.kind = kindDiv
 		rowNode.cold.overflow = nil
 		if !isUncatchablePanic(uncatchable) {
@@ -2474,7 +2472,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		st := &presentRestartState{}
 		st.markBuiltOverlay(ovHost.id)
 		localSt := &phase1State{detachedRoots: []*RenderNode{ovHost}}
-		p.finalizeVirtualStep1LocalState(st, nil, localSt)
+		p.finalizeVirtualStep1LocalState(st, localSt)
 		if st.hasBuiltOverlay(ovHost.id) {
 			t.Fatalf("expected finalizeVirtualStep1LocalState to delete unmounted overlay %d from st.builtOverlays", ovHost.id)
 		}

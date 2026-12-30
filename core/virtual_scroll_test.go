@@ -2067,8 +2067,14 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 			t.Fatalf("targetIndices cap = %d, want <= %d after shrink",
 				cap(sc.targetIndices), postLayoutScratchRetainCap)
 		}
-		if len(sc.auditGKs) != 0 || len(sc.auditRefs) != 0 || len(sc.auditOverflowStates) != 0 || len(sc.auditTextStates) != 0 || len(sc.auditScrollCtrls) != 0 {
-			t.Fatalf("expected final audit scratch maps cleared after frame")
+		idx := &hc.win.pipeline.handleIndex
+		if idx.open || idx.mainSealed {
+			t.Fatalf("handle index must be closed after frame: open=%v mainSealed=%v", idx.open, idx.mainSealed)
+		}
+		for _, table := range []*handleTable{&idx.cur, &idx.sealed} {
+			if len(table.globalKeys)+len(table.refs)+len(table.overflow)+len(table.text)+len(table.scroll) != 0 {
+				t.Fatalf("expected handle index tables cleared after frame, got %+v", table)
+			}
 		}
 	})
 }

@@ -705,6 +705,7 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer lock.Release()
 
 	// Spawn a long-lived child while parent holds the kernel lock.
 	child := startControlledHelperProcess(t, lockPath, "sleep", "", "STARTED")

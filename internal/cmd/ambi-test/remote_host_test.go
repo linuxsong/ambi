@@ -2800,10 +2800,11 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 	rLock.lockPollInterval = 20 * time.Millisecond
 
 	// Assert the clamped wait budget directly at acquireGUISharedLockRaw without
-	// relying on whole-RunTier wall-clock timing. Cancel immediately once the
-	// first waiting line records the clamped remaining duration.
-	const clampBudget = 2 * time.Second
-	assertClampedRemaining := func(label, log string, requireLine bool) {
+	// relying on whole-RunTier wall-clock timing. Use a 30s budget distinct from
+	// 10m and cancel immediately once the first waiting line records the clamped
+	// remaining duration.
+	const clampBudget = 30 * time.Second
+	assertClampedRemaining := func(label, log string, minDur, maxDur time.Duration, requireLine bool) {
 		t.Helper()
 		const prefix = "remaining "
 		found := false
@@ -2819,13 +2820,13 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 			}
 			found = true
 			d, parseErr := time.ParseDuration(strings.TrimSpace(raw))
-			if parseErr != nil || d > clampBudget {
-				t.Fatalf("%s logged unclamped remaining %q (parseErr=%v, want <= %s)\n%s", label, raw, parseErr, clampBudget, log)
+			if parseErr != nil || d < minDur || d > maxDur {
+				t.Fatalf("%s logged unexpected remaining %q (parseErr=%v, want [%s, %s])\n%s", label, raw, parseErr, minDur, maxDur, log)
 			}
 			rest = tail
 		}
-		if requireLine && !found && !strings.Contains(log, "gui: step deadline expired before acquiring shared lock") {
-			t.Fatalf("%s missing clamped remaining log or expired-deadline note:\n%s", label, log)
+		if requireLine && !found {
+			t.Fatalf("%s missing clamped remaining log line:\n%s", label, log)
 		}
 	}
 
@@ -2836,7 +2837,7 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 		rel()
 		t.Fatal("acquireGUISharedLockRaw succeeded while exclusive lock was held")
 	}
-	assertClampedRemaining("acquireGUISharedLockRaw", clampOut.String(), true)
+	assertClampedRemaining("acquireGUISharedLockRaw", clampOut.String(), clampBudget-5*time.Second, clampBudget, true)
 
 	rcLock := rLock.RunTier("stage")
 	tierLog := lockOut.String() + lockErr.String()
@@ -2846,7 +2847,10 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 	if !strings.Contains(tierLog, "gui: ") {
 		t.Fatalf("locked gui output missing gui failure reason:\n%s", tierLog)
 	}
-	assertClampedRemaining("RunTier", tierLog, false)
+	if !strings.Contains(tierLog, "timed out") && !strings.Contains(tierLog, context.DeadlineExceeded.Error()) && !strings.Contains(tierLog, "step deadline expired") {
+		t.Fatalf("locked gui output missing lock-wait timeout reason:\n%s", tierLog)
+	}
+	assertClampedRemaining("RunTier", tierLog, 0, 0, false)
 
 	// 2. Native deps manifest mismatch disables fastpath even when cache file matches current binary SHA.
 	envCache := newFakeRemoteEnv(t)

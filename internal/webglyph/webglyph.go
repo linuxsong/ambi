@@ -74,6 +74,10 @@ type Result struct {
 }
 
 // Provider rasterizes web system fallback glyphs or color emoji runs.
+// Implementations must be safe for concurrent use, and returned Pixels and
+// ClusterPrefixes slices must not be retained or mutated by subsequent calls.
+// An archived epoch may continue calling its original Provider for
+// re-rasterization after provider replacement or clearing until FontSystem.Close.
 type Provider interface {
 	Rasterize(Request) Result
 }

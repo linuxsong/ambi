@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"unsafe"
 
 	"github.com/go-text/typesetting/font"
 	"github.com/linuxsong/ambi/internal/scene"
@@ -340,22 +341,42 @@ func TestWebGlyphSizeContract(t *testing.T) {
 		}
 	}
 
-	// Extreme color scaling overflow guards must fail closed cleanly.
+	// Extreme color scaling overflow guards and domain parity must fail closed cleanly.
 	hugeExt := font.GlyphExtents{XBearing: 1e6, YBearing: 1e6, Width: 1024, Height: -1024}
-	if _, _, _, _, ok := scaledColorRect(hugeExt, 1e-35, 4096); ok {
+	if _, _, _, _, _, _, _, _, ok := scaledColorRect(hugeExt, 1e-35, 4096); ok {
 		t.Fatal("expected scaledColorRect float32 overflow guard to reject extreme scale")
 	}
-	if _, _, _, _, ok := scaledColorRect(font.GlyphExtents{XBearing: 1, Width: 1, Height: -1}, math.SmallestNonzeroFloat32, 4096); ok {
+	if _, _, _, _, _, _, _, _, ok := scaledColorRect(font.GlyphExtents{XBearing: 1, Width: 1, Height: -1}, math.SmallestNonzeroFloat32, 4096); ok {
 		t.Fatal("expected scaledColorRect scale guard to reject subnormal baseSize")
 	}
-	if _, _, _, _, ok := scaledColorRect(hugeExt, 0, 16); ok {
+	if _, _, _, _, _, _, _, _, ok := scaledColorRect(hugeExt, 0, 16); ok {
 		t.Fatal("expected scaledColorRect to reject zero baseSize")
+	}
+	// Underflow to w==0 must be rejected consistently across rect, ColorGlyph, and inkBounds.
+	tinyExt := font.GlyphExtents{Width: 1, Height: -1}
+	if _, _, _, _, _, _, _, _, ok := scaledColorRect(tinyExt, 4096, math.SmallestNonzeroFloat32); ok {
+		t.Fatal("expected scaledColorRect to reject underflowed zero width/height")
 	}
 	if _, _, _, _, ok := scaledColorInkBounds(hugeExt, 1, 4096); ok {
 		t.Fatal("expected scaledColorInkBounds to reject coordinate exceeding MaxInt32")
 	}
+	if _, ok := buildWebColorGlyph(cEntry.Face, cEntry.Glyph, 4096, &webGlyphDesc{
+		req: webglyph.Request{Style: webglyph.Style{SizePx: 1}}, width: 1024, height: 1024, bearingX: 1e6, bearingY: 1e6,
+	}, nil); ok {
+		t.Fatal("expected buildWebColorGlyph to share isSafeIntCoord domain with scaledColorInkBounds")
+	}
 	if _, _, _, _, ok := scaledColorInkBounds(hugeExt, 0, 16); ok {
 		t.Fatal("expected scaledColorInkBounds to reject zero baseSize")
+	}
+	// Large coordinate 1 ULP endpoint rounding must be conservatively wrapped.
+	ulpExt := font.GlyphExtents{XBearing: 1_000_000, YBearing: -1_000_000, Width: 2, Height: -2}
+	ux0, uy0, ux1, uy1, ok := scaledColorInkBounds(ulpExt, 1, 25.5)
+	if !ok || ux0 != 25_500_000 || uy0 != 25_500_000 || ux1 != 25_500_052 || uy1 != 25_500_052 {
+		t.Fatalf("large color 1 ULP inkBounds = (%d,%d,%d,%d,%v), want (25500000,25500000,25500052,25500052,true)", ux0, uy0, ux1, uy1, ok)
+	}
+	// Sub-1/128 px SizePx aliases to normSize==0 and must be rejected by ResolveWebGlyph.
+	if e, r := fs.ResolveWebGlyph(makeWebRequest("A", 1.0/256.0)); r.Status != webglyph.StatusRejected || e.Face != 0 {
+		t.Fatalf("normSize==0 request = (%+v, %+v), want StatusRejected", e, r)
 	}
 }
 
@@ -753,6 +774,45 @@ func TestWebGlyphProviderSwitchingLimitsAndReentrancy(t *testing.T) {
 		t.Fatal("epoch quota exhaustion corrupted previously archived face")
 	}
 
+	// Archive byte quota exhaustion fails closed without allocating new GID/epoch and persists across provider switches.
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Lock()
+	origArchiveCap := fs.webGlyph.maxArchiveBytes
+	usedArchive := fs.webGlyph.archiveBytes
+	fs.webGlyph.maxArchiveBytes = usedArchive + 1
+	fs.webGlyph.mu.Unlock()
+	if e, r := fs.ResolveWebGlyph(makeWebRequest("overbytes", 16)); r.Status != webglyph.StatusRejected || e.Face != 0 {
+		t.Fatalf("archiveBytes exhaustion did not fail closed: (%+v, %+v)", e, r)
+	}
+	fs.SetWebGlyphProvider(uncomparableWebProvider{tag: []byte("c"), fill: 0x30})
+	if e, r := fs.ResolveWebGlyph(makeWebRequest("overbytes2", 16)); r.Status != webglyph.StatusRejected || e.Face != 0 {
+		t.Fatalf("archiveBytes must persist across provider switch: (%+v, %+v)", e, r)
+	}
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxArchiveBytes = origArchiveCap
+	fs.webGlyph.mu.Unlock()
+	if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: u1.Face, Glyph: u1.Glyph, Size: 16}); !ok {
+		t.Fatal("archiveBytes exhaustion corrupted previously archived face")
+	}
+
+	// Verify cloneWebRequest detaches Text, Lang, and FontStack substrings from caller backing storage.
+	doc := strings.Repeat("d", 1024) + "ab" + "en" + "system-ui"
+	subReq := webglyph.Request{
+		Style: webglyph.Style{
+			FontStack: []string{doc[1028:]},
+			SizePx:    16,
+			Lang:      doc[1026:1028],
+		},
+		Text:          doc[1024:1026],
+		ClusterStarts: []uint32{0, 1},
+	}
+	cloned := cloneWebRequest(subReq)
+	if unsafe.StringData(cloned.Text) == unsafe.StringData(subReq.Text) ||
+		unsafe.StringData(cloned.Style.Lang) == unsafe.StringData(subReq.Style.Lang) ||
+		unsafe.StringData(cloned.Style.FontStack[0]) == unsafe.StringData(subReq.Style.FontStack[0]) {
+		t.Fatal("cloneWebRequest did not clone string backing storage")
+	}
+
 	// Reentrant provider switching mid-callback must return StatusPending without deadlocking.
 	var reentrant *fakeWebGlyphProvider
 	replacement := &fakeWebGlyphProvider{
@@ -889,7 +949,7 @@ func TestWebGlyphConcurrentCommitAndPublish(t *testing.T) {
 			if n == 1 {
 				return makeMonoResult(2, 2, 0x11, 0, 2, 4, len(req.ClusterStarts))
 			}
-			return makeMonoResult(2, 2, 0x99, 0, 2, 4, len(req.ClusterStarts))
+			return makeMonoResult(2, 2, 0x99, 0, 2, 6, len(req.ClusterStarts))
 		},
 	}
 	fs.SetWebGlyphProvider(prov)
@@ -897,14 +957,12 @@ func TestWebGlyphConcurrentCommitAndPublish(t *testing.T) {
 	req := makeWebRequest("race", 16)
 	var wg sync.WaitGroup
 	entries := make([]WebGlyphEntry, 2)
-	statuses := make([]webglyph.Status, 2)
+	results := make([]webglyph.Result, 2)
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			e, r := fs.ResolveWebGlyph(req)
-			entries[idx] = e
-			statuses[idx] = r.Status
+			entries[idx], results[idx] = fs.ResolveWebGlyph(req)
 		}(i)
 	}
 	<-entered
@@ -912,24 +970,29 @@ func TestWebGlyphConcurrentCommitAndPublish(t *testing.T) {
 	close(release)
 	wg.Wait()
 
-	if statuses[0] != webglyph.StatusReady || statuses[1] != webglyph.StatusReady || entries[0] != entries[1] {
-		t.Fatalf("concurrent same-key commit mismatch: entries=%+v statuses=%+v", entries, statuses)
+	if results[0].Status != webglyph.StatusReady || results[1].Status != webglyph.StatusReady || entries[0] != entries[1] {
+		t.Fatalf("concurrent same-key commit mismatch: entries=%+v results=%+v", entries, results)
+	}
+	if results[0].Advance != results[1].Advance {
+		t.Fatalf("concurrent same-key Advance drifted: %v vs %v", results[0].Advance, results[1].Advance)
 	}
 	// Verify losing goroutine did not overwrite winner's bitmap in LRU.
-	winnerPix := byte(0x11)
-	if entries[0].Face == 0 {
-		t.Fatal("expected allocated faceID")
+	wantPix := byte(0x11)
+	if results[0].Advance == 6 {
+		wantPix = 0x99
+	} else if results[0].Advance != 4 {
+		t.Fatalf("unexpected winning Advance: %v", results[0].Advance)
 	}
 	mask, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: entries[0].Face, Glyph: entries[0].Glyph, Size: 16})
-	if !ok || (mask.Pix[0] != winnerPix && mask.Pix[0] != 0x99) {
-		t.Fatalf("unexpected winning bitmap pixel: ok=%v pix0=%x", ok, mask.Pix[0])
+	if !ok || mask.Pix[0] != wantPix {
+		t.Fatalf("unexpected winning bitmap pixel: ok=%v pix0=%x want=%x (adv=%v)", ok, mask.Pix[0], wantPix, results[0].Advance)
 	}
-	// Confirm LRU holds the exact pixel that remained after both commits.
+	// Confirm LRU holds the exact winner pixel and was not overwritten by loser.
 	fs.webGlyph.mu.Lock()
 	cached, hit := fs.webGlyph.bitmaps.get(webBitmapKey{face: entries[0].Face, gid: uint16(entries[0].Glyph)})
 	fs.webGlyph.mu.Unlock()
-	if !hit || cached.alpha == nil || cached.alpha.Pix[0] != mask.Pix[0] {
-		t.Fatalf("LRU bitmap drifted after concurrent commit: hit=%v", hit)
+	if !hit || cached.alpha == nil || cached.alpha.Pix[0] != wantPix {
+		t.Fatalf("LRU bitmap drifted after concurrent commit: hit=%v want=%x", hit, wantPix)
 	}
 
 	// White-box coverage of the lock-outside-miss -> locked recheck web epoch branch and spec.ft==nil guard.

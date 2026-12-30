@@ -7,6 +7,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/go-text/typesetting/font"
@@ -55,6 +56,13 @@ const (
 	maxWebGlyphNegEntries    = 4096
 	maxWebGlyphNegBytes      = 1 << 20
 	webGlyphNegEntryOverhead = 64
+
+	// maxWebGlyphArchiveBytes bounds the cumulative lightweight descriptor and
+	// epoch metadata retained permanently across all web glyph epochs until
+	// FontSystem.Close. Provider switches do not reset this counter.
+	maxWebGlyphArchiveBytes = 32 << 20
+	webGlyphDescOverhead    = 256
+	webGlyphEpochOverhead   = 256
 )
 
 // WebGlyphEntry holds the allocated Face/Glyph ID pair returned by
@@ -291,45 +299,46 @@ func cacheLocalInkExtents(gid uint16, desc *webGlyphDesc, localInk *inkCache) {
 	}
 }
 
-// scaledColorRect computes the float32 placement rectangle shared by
-// buildWebColorGlyph and scaledColorInkBounds so ink bounds always wrap the
-// exact drawn rectangle after float32 rounding.
-func scaledColorRect(ext font.GlyphExtents, baseSize, size float32) (x, y, w, h float32, ok bool) {
+// scaledColorRect computes the float32 placement rectangle and its conservative
+// integer pixel bounds shared by buildWebColorGlyph and scaledColorInkBounds
+// so ColorGlyph and GlyphInkBounds share an identical domain and the bounds
+// always wrap the drawn endpoints even after float32 rounding.
+func scaledColorRect(ext font.GlyphExtents, baseSize, size float32) (x, y, w, h float32, ix0, iy0, ix1, iy1 int, ok bool) {
 	scale := float64(size) / float64(baseSize)
 	if !isPositiveFinite64(scale) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
 	ox := math.Floor(float64(ext.XBearing))
 	oy := math.Floor(-float64(ext.YBearing))
 	fx, fy := ox*scale, oy*scale
 	fw, fh := float64(ext.Width)*scale, float64(-ext.Height)*scale
 	if !isFinite64(fx) || !isFinite64(fy) || !isFinite64(fw) || !isFinite64(fh) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
 	x, y, w, h = float32(fx), float32(fy), float32(fw), float32(fh)
 	if !isFinite64(float64(x)) || !isFinite64(float64(y)) || !isFinite64(float64(w)) || !isFinite64(float64(h)) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
-	return x, y, w, h, true
-}
-
-func scaledColorInkBounds(ext font.GlyphExtents, baseSize, size float32) (x0, y0, x1, y1 int, ok bool) {
-	x, y, w, h, ok := scaledColorRect(ext, baseSize, size)
-	if !ok {
-		return 0, 0, 0, 0, false
+	if !(w > 0 && h > 0) {
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
 	fx0 := math.Floor(float64(x))
 	fy0 := math.Floor(float64(y))
-	fx1 := math.Ceil(float64(x) + float64(w))
-	fy1 := math.Ceil(float64(y) + float64(h))
+	fx1 := math.Ceil(max(float64(x)+float64(w), float64(x+w)))
+	fy1 := math.Ceil(max(float64(y)+float64(h), float64(y+h)))
 	if !isSafeIntCoord(fx0) || !isSafeIntCoord(fy0) || !isSafeIntCoord(fx1) || !isSafeIntCoord(fy1) {
-		return 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, 0, false
 	}
-	return int(fx0), int(fy0), int(fx1), int(fy1), true
+	return x, y, w, h, int(fx0), int(fy0), int(fx1), int(fy1), true
+}
+
+func scaledColorInkBounds(ext font.GlyphExtents, baseSize, size float32) (x0, y0, x1, y1 int, ok bool) {
+	_, _, _, _, x0, y0, x1, y1, ok = scaledColorRect(ext, baseSize, size)
+	return x0, y0, x1, y1, ok
 }
 
 func buildWebColorGlyph(face, glyph uint32, size float32, desc *webGlyphDesc, rgba *image.RGBA) (ColorGlyph, bool) {
-	x, y, w, h, ok := scaledColorRect(desc.extents(), desc.req.Style.SizePx, size)
+	x, y, w, h, _, _, _, _, ok := scaledColorRect(desc.extents(), desc.req.Style.SizePx, size)
 	if !ok {
 		return ColorGlyph{}, false
 	}
@@ -347,32 +356,35 @@ func buildWebColorGlyph(face, glyph uint32, size float32, desc *webGlyphDesc, rg
 // bounded bitmap LRU for one FontSystem. Lock order is strictly FontSystem.mu
 // before store.mu; Provider.Rasterize is always invoked with no lock held.
 type webGlyphStore struct {
-	maxEpochs    int
-	bitmapBudget int
-	maxNegBytes  int
+	maxEpochs       int
+	bitmapBudget    int
+	maxNegBytes     int
+	maxArchiveBytes int
 
-	mu          sync.Mutex
-	closed      bool
-	provider    webglyph.Provider
-	providerGen uint64
-	active      [2]*webGlyphEpoch // 0: NoColor, 1: ColorBitmap
-	selection   map[string]webGlyphResolved
-	negCache    map[string]webGlyphNegEntry
-	negBytes    int
-	epochCount  int
-	bitmaps     *lru[webBitmapKey, webBitmapVal]
+	mu           sync.Mutex
+	closed       bool
+	provider     webglyph.Provider
+	providerGen  uint64
+	active       [2]*webGlyphEpoch // 0: NoColor, 1: ColorBitmap
+	selection    map[string]webGlyphResolved
+	negCache     map[string]webGlyphNegEntry
+	negBytes     int
+	archiveBytes int
+	epochCount   int
+	bitmaps      *lru[webBitmapKey, webBitmapVal]
 }
 
 func newWebGlyphStore() *webGlyphStore {
 	budget := defaultWebGlyphBitmapBytes
 	maxEnt := defaultMaxWebGlyphBitmapEntries
 	return &webGlyphStore{
-		maxEpochs:    defaultMaxWebGlyphEpochs,
-		bitmapBudget: budget,
-		maxNegBytes:  maxWebGlyphNegBytes,
-		selection:    map[string]webGlyphResolved{},
-		negCache:     map[string]webGlyphNegEntry{},
-		bitmaps:      newByteLRU[webBitmapKey, webBitmapVal](maxEnt, maxEnt, 0, budget, budget, budget),
+		maxEpochs:       defaultMaxWebGlyphEpochs,
+		bitmapBudget:    budget,
+		maxNegBytes:     maxWebGlyphNegBytes,
+		maxArchiveBytes: maxWebGlyphArchiveBytes,
+		selection:       map[string]webGlyphResolved{},
+		negCache:        map[string]webGlyphNegEntry{},
+		bitmaps:         newByteLRU[webBitmapKey, webBitmapVal](maxEnt, maxEnt, 0, budget, budget, budget),
 	}
 }
 
@@ -418,6 +430,7 @@ func (s *webGlyphStore) close() {
 	clear(s.selection)
 	clear(s.negCache)
 	s.negBytes = 0
+	s.archiveBytes = 0
 	s.bitmaps.clear()
 }
 
@@ -489,11 +502,12 @@ func (fs *FontSystem) WebGlyphProvider() webglyph.Provider {
 // ResolveWebGlyph resolves req through the configured webglyph.Provider. On
 // StatusReady it allocates (or reuses) a dense 16-bit glyph ID inside the
 // active monochrome or color epoch and returns validated metadata (pixels are
-// fetched lazily via RasterizeGlyph or ColorGlyph). StatusPending is never
+// fetched lazily via RasterizeGlyph or ColorGlyph; returned pixel buffers are
+// shared read-only and must not be mutated by callers). StatusPending is never
 // negatively cached and never yields a Face or Glyph ID. StatusNoInk preserves
 // validated Advance and ClusterPrefixes across cache hits.
 func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webglyph.Result) {
-	if fs == nil || !webglyph.ValidRequest(req) || req.Style.SizePx > maxFontSize {
+	if fs == nil || !webglyph.ValidRequest(req) || req.Style.SizePx > maxFontSize || normSize(req.Style.SizePx) == 0 {
 		return WebGlyphEntry{}, webglyph.Result{Status: webglyph.StatusRejected}
 	}
 	if webGlyphRequestBytes(req) > maxWebGlyphRequestBytes {
@@ -581,6 +595,16 @@ func (fs *FontSystem) commitWebGlyph(
 		return WebGlyphEntry{Face: prev.face, Glyph: uint32(prev.gid), Color: prev.desc.color}, prev.desc.publicResult()
 	}
 
+	chIdx := webChannelIndex(desc.color)
+	needEpoch := s.active[chIdx] == nil || s.active[chIdx].nextGID > webGlyphMaxGID
+	charge := webGlyphDescBytes(key, desc)
+	if needEpoch {
+		charge += webGlyphEpochOverhead
+	}
+	if s.maxArchiveBytes <= 0 || charge > s.maxArchiveBytes || s.archiveBytes > s.maxArchiveBytes-charge {
+		return WebGlyphEntry{}, webglyph.Result{Status: webglyph.StatusRejected}
+	}
+
 	ep, ok := fs.activeWebEpochLocked(s, provider, desc.color)
 	if !ok {
 		return WebGlyphEntry{}, webglyph.Result{Status: webglyph.StatusRejected}
@@ -590,15 +614,31 @@ func (fs *FontSystem) commitWebGlyph(
 	ep.descs = append(ep.descs, desc)
 	ep.ink.set(font.GID(gid), desc.extents(), true)
 	s.selection[key] = webGlyphResolved{face: ep.faceID, gid: gid, desc: desc}
+	s.archiveBytes += charge
 	s.putBitmapLocked(webBitmapKey{face: ep.faceID, gid: gid}, bmp, pixBytes)
 	return WebGlyphEntry{Face: ep.faceID, Glyph: uint32(gid), Color: desc.color}, desc.publicResult()
 }
 
+func webChannelIndex(color bool) int {
+	if color {
+		return 1
+	}
+	return 0
+}
+
+func webGlyphDescBytes(key string, desc *webGlyphDesc) int {
+	total := webGlyphDescOverhead + len(key) + len(desc.req.Text) + len(desc.req.Style.Lang)
+	total += len(desc.req.ClusterStarts)*4 + len(desc.clusterPrefixes)*4
+	for _, fam := range desc.req.Style.FontStack {
+		total += 16 + len(fam)
+	}
+	return total
+}
+
 func (fs *FontSystem) activeWebEpochLocked(s *webGlyphStore, provider webglyph.Provider, color bool) (*webGlyphEpoch, bool) {
-	chIdx := 0
+	chIdx := webChannelIndex(color)
 	chFormat := NoColor
 	if color {
-		chIdx = 1
 		chFormat = ColorBitmap
 	}
 	if ep := s.active[chIdx]; ep != nil && ep.nextGID <= webGlyphMaxGID {
@@ -713,7 +753,17 @@ func copyWebBitmap(res webglyph.Result) webBitmapVal {
 }
 
 func cloneWebRequest(req webglyph.Request) webglyph.Request {
-	req.Style.FontStack = slices.Clone(req.Style.FontStack)
+	req.Text = strings.Clone(req.Text)
+	req.Style.Lang = strings.Clone(req.Style.Lang)
+	if len(req.Style.FontStack) > 0 {
+		stack := make([]string, len(req.Style.FontStack))
+		for i, fam := range req.Style.FontStack {
+			stack[i] = strings.Clone(fam)
+		}
+		req.Style.FontStack = stack
+	} else {
+		req.Style.FontStack = nil
+	}
 	req.ClusterStarts = slices.Clone(req.ClusterStarts)
 	return req
 }

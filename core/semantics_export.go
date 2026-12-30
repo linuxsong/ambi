@@ -404,6 +404,7 @@ type semNodeRare struct {
 	labelledByIDs   []string
 	describedByIDs  []string
 	options         []string
+	namedActions    []*actionMeta
 	hasOptions      bool
 }
 
@@ -1334,7 +1335,7 @@ func cloneRareForRedaction(r *semNodeRare, present semFieldPresence) *semNodeRar
 	cloned.inlineSemantics = nil
 	cloned.options = nil
 	cloned.hasOptions = false
-	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 {
+	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 && len(cloned.namedActions) == 0 {
 		return nil
 	}
 	return &cloned
@@ -2709,6 +2710,7 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 		agentMeta:          packSemAgentMeta(n, spec, anc),
 	}
 	applySemNodeBaseFlags(sn, n, spec)
+	applySemNodeNamedActions(sn, n, anc)
 	applySemNodeTextAndProps(sn, n, spec, role, rel)
 	applySemNodeRedactionAndSecure(sn, n)
 
@@ -2780,6 +2782,40 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 	if spec.gridView {
 		sn.flags |= semFlagGridView
 	}
+}
+
+func appendValidNamedActionMetas(dst []*actionMeta, handlers []ActionHandler) []*actionMeta {
+	for _, h := range handlers {
+		if !h.valid() {
+			continue
+		}
+		if !slices.Contains(dst, h.meta) {
+			dst = append(dst, h.meta)
+		}
+	}
+	return dst
+}
+
+func applySemNodeNamedActions(sn *semNode, n *RenderNode, anc semAncCtx) {
+	if anc.blockedByOverlay || n.flags&flagDisabled != 0 || n.cold == nil || n.cold.interact == nil {
+		return
+	}
+	ic := n.cold.interact
+	if len(ic.actionHandlers) == 0 && len(ic.wrapActionHandlers) == 0 {
+		return
+	}
+	var metas []*actionMeta
+	metas = appendValidNamedActionMetas(metas, ic.actionHandlers)
+	metas = appendValidNamedActionMetas(metas, ic.wrapActionHandlers)
+	if len(metas) == 0 {
+		return
+	}
+	if len(metas) > 1 {
+		slices.SortStableFunc(metas, func(a, b *actionMeta) int {
+			return strings.Compare(a.name, b.name)
+		})
+	}
+	sn.ensureRare().namedActions = metas
 }
 
 func applySemNodeRelations(sn *semNode, n *RenderNode, spec *semanticsSpec, rel *resolvedHostRel) {
@@ -2939,7 +2975,7 @@ func applySemNodeRedactionAndSecure(sn *semNode, n *RenderNode) {
 			sn.rare.describedByIDs = nil
 			sn.rare.options = nil
 			sn.rare.hasOptions = false
-			if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 {
+			if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 && len(sn.rare.namedActions) == 0 {
 				sn.rare = nil
 			}
 		}
@@ -2975,8 +3011,8 @@ func semNodeMatchesFullRedaction(sn *semNode) bool {
 	if sn.rare == nil {
 		return true
 	}
-	if sn.present&semRarePresentMask == 0 {
-		if sn.rare.level == 0 {
+	if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 {
+		if len(sn.rare.namedActions) == 0 {
 			return false
 		}
 	}
@@ -3238,6 +3274,15 @@ func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
 		buf = binary.AppendUvarint(buf, uint64(len(sn.rare.options)))
 		for _, opt := range sn.rare.options {
 			buf = appendHashString(buf, opt)
+		}
+	} else {
+		buf = append(buf, 0)
+	}
+	if sn.rare != nil && len(sn.rare.namedActions) > 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(sn.rare.namedActions)))
+		for _, meta := range sn.rare.namedActions {
+			buf = appendHashString(buf, meta.name)
+			buf = append(buf, mapCoreCapabilityToBridge(meta.cap))
 		}
 	} else {
 		buf = append(buf, 0)

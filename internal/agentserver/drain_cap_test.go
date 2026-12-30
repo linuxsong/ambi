@@ -890,3 +890,102 @@ func TestServerDrainCloseTwoPhaseNonBlockingAndInHandle(t *testing.T) {
 		}
 	})
 }
+
+func TestExecSettlementWaitsForStableAcrossTwoFrames(t *testing.T) {
+	t.Parallel()
+
+	// Direct unit check on waiterReadyNow: PresentedGen >= NextGen with Stable=false must NOT resolve.
+	if waiterReadyNow(
+		corebridge.AgentWindowWaitState{HasPresented: true, Gen: 2, PresentedGen: 2, SemRev: 1, Stable: false},
+		&waiter{idle: true, tasks: false, execSettlement: true},
+	) {
+		t.Fatal("waiterReadyNow must require Stable=true even when PresentedGen >= NextGen")
+	}
+	if !waiterReadyNow(
+		corebridge.AgentWindowWaitState{HasPresented: true, Gen: 3, PresentedGen: 3, SemRev: 2, Stable: true},
+		&waiter{idle: true, tasks: false, execSettlement: true},
+	) {
+		t.Fatal("waiterReadyNow must resolve once Stable=true")
+	}
+
+	app := newMockApp(false)
+	defer app.stop()
+	w := newMockWindow(1, "main")
+	w.waitState.Stable = false
+	w.waitState.WaitersReady = true
+	w.actFn = func(corebridge.AgentActRequest) corebridge.AgentExecResult {
+		return corebridge.AgentExecResult{NextGen: 2, Executed: true}
+	}
+	app.windows = []*mockWindow{w}
+
+	srv, err := Attach(app)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	c := newPipeClient(t, srv)
+	if _, err := c.Hello(agent.HelloParams{Capabilities: []string{agent.CapInteract}}); err != nil {
+		t.Fatal(err)
+	}
+
+	type actOut struct {
+		res agent.ActResult
+		err error
+	}
+	done := make(chan actOut, 1)
+	go func() {
+		res, err := c.Act(agent.ActParams{Rev: 1, Target: "btn", Op: agent.OpActivate})
+		done <- actOut{res: res, err: err}
+	}()
+	waitUntil(t, time.Second, func() bool {
+		ch := make(chan bool, 1)
+		app.Post(func() {
+			ch <- len(srv.waiters) == 1 && len(srv.waiters[1].waiters) == 1
+		})
+		return <-ch
+	})
+
+	// Frame 1 commits NextGen=2, but follow-up work (e.g. OpFocus / OnMount) keeps Stable=false.
+	// Waiter MUST stay pending and not return stale Rev=1 early.
+	stillPending := make(chan bool, 1)
+	app.Post(func() {
+		w.mu.Lock()
+		w.waitState.Gen = 2
+		w.waitState.PresentedGen = 2
+		w.waitState.SemRev = 1
+		w.waitState.Stable = false
+		w.waitState.WaitersReady = true
+		w.mu.Unlock()
+		srv.OnResolveWaiters(w)
+		stillPending <- len(srv.waiters) == 1 && len(srv.waiters[1].waiters) == 1
+	})
+	if !<-stillPending {
+		t.Fatal("frame 1 with PresentedGen>=NextGen and Stable=false resolved exec waiter prematurely")
+	}
+	select {
+	case out := <-done:
+		t.Fatalf("Act returned prematurely after frame 1 before Stable=true: %+v", out)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	// Frame 2 finishes semantic settlement (SemRev=2, Stable=true) -> waiter resolves with Rev=2.
+	app.Post(func() {
+		w.mu.Lock()
+		w.waitState.Gen = 3
+		w.waitState.PresentedGen = 3
+		w.waitState.SemRev = 2
+		w.waitState.Stable = true
+		w.waitState.WaitersReady = true
+		w.mu.Unlock()
+		srv.OnResolveWaiters(w)
+	})
+	select {
+	case out := <-done:
+		if out.err != nil || !out.res.OK || out.res.Rev != 2 {
+			t.Fatalf("Act after frame 2 settlement = %+v, want OK/Rev=2", out)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Act after Stable=true")
+	}
+}

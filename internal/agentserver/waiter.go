@@ -20,7 +20,6 @@ const (
 
 type waiter struct {
 	afterRev       uint64
-	afterGen       uint64
 	idle           bool
 	tasks          bool
 	execSettlement bool
@@ -159,8 +158,7 @@ func waiterReadyNow(st corebridge.AgentWindowWaitState, wt *waiter) bool {
 		return false
 	}
 	idle := st.Stable && st.BusyTasks == 0
-	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && st.Stable) ||
-		(wt.afterGen > 0 && st.HasPresented && st.PresentedGen >= wt.afterGen)
+	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && st.Stable)
 	return (wt.afterRev == 0 || st.SemRev > wt.afterRev) && settled
 }
 

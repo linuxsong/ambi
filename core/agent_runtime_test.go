@@ -2803,3 +2803,231 @@ func TestAgentInvokeAppCapabilityClamp(t *testing.T) {
 		t.Fatalf("AgentInvokeApp(Cap(99)) under Sensitive = %+v runs=%d, want OK/1", resOK, runs)
 	}
 }
+
+func TestObserveNamedActionsImmutableSnapshotNoCrossGenTear(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+
+	actOldA := NewAction("node.oldA", Interact)
+	actOldB := NewAction("node.oldB", Mutate)
+	actNew := NewAction("node.new", Interact)
+	actDup := NewAction("node.dup", Interact)
+	app.RegisterActions(actOldA, actOldB, actNew, actDup)
+
+	mode := NewState(0) // 0=oldA+oldB, 1=producingFrame swap to new, 2=skipPaint key-rebuild to new, 3=same-node swap back to oldA, 4=remove last action
+	var hc *headlessCore
+	var midBuildObserved bool
+	var midBuildActionsMutate []string
+	var midBuildActionsInteract []string
+	var midBuildPrivActions []string
+	var midBuildPrivLabel string
+
+	hc = newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  320,
+		Height: 200,
+		Root: Func(func(cx *Cx) Element {
+			m := mode.Get(cx)
+			if m == 1 && !IsVerifyReadOnly(cx) && hc != nil && hc.win.pipeline.producingFrame {
+				aw := hc.win.agentWindow()
+				if obsM, err := aw.Observe(false, corebridge.AgentCapMutate); err == nil {
+					if n := findAgentSnap(obsM.Tree, "host"); n != nil {
+						midBuildActionsMutate = slices.Clone(n.Actions)
+					}
+				}
+				if obsI, err := aw.Observe(true, corebridge.AgentCapInteract); err == nil {
+					if n := findAgentSnap(obsI.Tree, "host"); n != nil {
+						midBuildActionsInteract = slices.Clone(n.Actions)
+					}
+					if p := findAgentSnap(obsI.Tree, "priv-host"); p != nil {
+						midBuildPrivActions = slices.Clone(p.Actions)
+						midBuildPrivLabel = p.Label
+					}
+				}
+				midBuildObserved = true
+			}
+
+			var host Element
+			switch m {
+			case 0:
+				// Unsorted + duplicate handler + invalid handler exercises sorting, pointer dedup, and !h.valid().
+				host = OnAction(actOldA.Handle(func(*Cx) error { return nil }),
+					Div().ID("host").
+						On(ActionHandler{}).
+						On(actOldB.Handle(func(*Cx) error { return nil })).
+						On(actOldA.Handle(func(*Cx) error { return nil })),
+				)
+			case 1:
+				host = Div().ID("host").On(actNew.Handle(func(*Cx) error { return nil }))
+			case 2:
+				host = Div().Key("rebuilt").ID("host").On(actNew.Handle(func(*Cx) error { return nil }))
+			case 3:
+				host = Div().Key("rebuilt").ID("host").On(actOldA.Handle(func(*Cx) error { return nil }))
+			default:
+				host = Div().Key("rebuilt").ID("host")
+			}
+
+			privHost := Div().ID("priv-host").Private().
+				On(actOldA.Handle(func(*Cx) error { return nil })).
+				Child(Text("secret-text"))
+
+			return Column(host, privHost)
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	// 1. Initial committed snapshot has sorted deduped named actions; Redacted() preserves Private namedActions.
+	obs0, err0 := aw.Observe(true, corebridge.AgentCapMutate)
+	if err0 != nil {
+		t.Fatalf("initial Observe failed: %+v", err0)
+	}
+	if got := findAgentSnap(obs0.Tree, "host").Actions; !slices.Equal(got, []string{"node.oldA", "node.oldB"}) {
+		t.Fatalf("initial host.Actions = %v, want [node.oldA node.oldB]", got)
+	}
+	obsRead, errRead := aw.Observe(true, corebridge.AgentCapRead)
+	if errRead != nil || len(findAgentSnap(obsRead.Tree, "host").Actions) != 0 {
+		t.Fatalf("read-cap Observe host.Actions = (%+v, %+v), want filtered empty", obsRead, errRead)
+	}
+	priv0 := findAgentSnap(obs0.Tree, "priv-host")
+	if priv0 == nil || priv0.Label != "" || !slices.Equal(priv0.Actions, []string{"node.oldA"}) {
+		t.Fatalf("redacted priv-host = %+v, want empty label + [node.oldA]", priv0)
+	}
+
+	// 2. During producingFrame (mode 0 -> 1), Observe reads preCommit immutable semNodeRare.namedActions (no tear).
+	mode.Set(1)
+	hc.Settle()
+	if !midBuildObserved {
+		t.Fatal("expected mid-build producingFrame Observe to run")
+	}
+	if !slices.Equal(midBuildActionsMutate, []string{"node.oldA", "node.oldB"}) {
+		t.Fatalf("mid-build Mutate host.Actions = %v, want committed [node.oldA node.oldB]", midBuildActionsMutate)
+	}
+	if !slices.Equal(midBuildActionsInteract, []string{"node.oldA"}) {
+		t.Fatalf("mid-build Interact host.Actions = %v, want committed [node.oldA]", midBuildActionsInteract)
+	}
+	if midBuildPrivLabel != "" || !slices.Equal(midBuildPrivActions, []string{"node.oldA"}) {
+		t.Fatalf("mid-build redacted priv-host = label:%q actions:%v, want empty/[node.oldA]", midBuildPrivLabel, midBuildPrivActions)
+	}
+	obs1, err1 := aw.Observe(false, corebridge.AgentCapMutate)
+	if err1 != nil || !slices.Equal(findAgentSnap(obs1.Tree, "host").Actions, []string{"node.new"}) {
+		t.Fatalf("post-commit mode=1 host.Actions = %+v err=%+v, want [node.new]", obs1, err1)
+	}
+
+	// 3. skipPaint=true rebuilds host under new Key (frees old NodeID) & swaps to actNew while old snapshot had actNew -> swap back to actOldA via skipPaint.
+	mode.Set(3)
+	hc.Settle()
+	revBeforeSkip := aw.WaitState().SemRev
+	oldSN, ok := hc.win.pipeline.tree.sem.tree.Find("host")
+	if !ok || !oldSN.NodeID().Valid() {
+		t.Fatal("expected host in sem.tree before skipPaint")
+	}
+	oldHostID := oldSN.NodeID()
+
+	// Switch to mode=1 (drops Key("rebuilt") -> frees oldHostID & swaps action to actNew) and trigger real skipPaint=true.
+	mode.Set(1)
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerDown,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Button:    PointerButtonPrimary,
+		Buttons:   PointerButtonsPrimary,
+		Position:  Point{X: 300, Y: 180},
+	})
+	hc.win.sendPointer(PointerEvent{
+		Phase:     PointerUp,
+		Type:      PointerMouse,
+		PointerID: MousePointerID,
+		Button:    PointerButtonPrimary,
+		Position:  Point{X: 300, Y: 180},
+	})
+	if hc.win.pipeline.tree.arena.resolve(oldHostID) != nil {
+		t.Fatal("expected skipPaint drainPendingFree to reclaim old host NodeID")
+	}
+	// Observe without flushing must still read committed immutable sem.tree snapshot ([node.oldA]), zero tear!
+	obsSkip, errSkip := aw.Observe(false, corebridge.AgentCapMutate)
+	if errSkip != nil || obsSkip.Rev != revBeforeSkip {
+		t.Fatalf("skipPaint Observe = rev:%d err:%+v, want rev:%d", obsSkip.Rev, errSkip, revBeforeSkip)
+	}
+	if got := findAgentSnap(obsSkip.Tree, "host").Actions; !slices.Equal(got, []string{"node.oldA"}) {
+		t.Fatalf("skipPaint Observe host.Actions = %v, want committed [node.oldA] (no cross-gen tear)", got)
+	}
+
+	// Settle commits new frame -> semHash reflects namedActions change -> rev bumps and actions become [node.new].
+	hc.Settle()
+	obsAfterSkip, _ := aw.Observe(false, corebridge.AgentCapMutate)
+	if obsAfterSkip.Rev <= revBeforeSkip || !slices.Equal(findAgentSnap(obsAfterSkip.Tree, "host").Actions, []string{"node.new"}) {
+		t.Fatalf("post-skipPaint settled Observe = rev:%d actions:%v, want >%d/[node.new]",
+			obsAfterSkip.Rev, findAgentSnap(obsAfterSkip.Tree, "host").Actions, revBeforeSkip)
+	}
+
+	// 4. syncNodeInteract actionsChanged -> dirtySemantics: same-node swap (mode 2 -> 3) & remove last action (c.interact = nil, mode 3 -> 4).
+	mode.Set(2)
+	hc.Settle()
+	revMode2 := aw.WaitState().SemRev
+	mode.Set(3)
+	hc.Settle()
+	obsMode3, _ := aw.Observe(false, corebridge.AgentCapMutate)
+	if obsMode3.Rev <= revMode2 || !slices.Equal(findAgentSnap(obsMode3.Tree, "host").Actions, []string{"node.oldA"}) {
+		t.Fatalf("same-node action swap = rev:%d actions:%v, want >%d/[node.oldA]",
+			obsMode3.Rev, findAgentSnap(obsMode3.Tree, "host").Actions, revMode2)
+	}
+	revMode3 := obsMode3.Rev
+	mode.Set(4)
+	hc.Settle()
+	obsMode4, _ := aw.Observe(false, corebridge.AgentCapMutate)
+	if obsMode4.Rev <= revMode3 || len(findAgentSnap(obsMode4.Tree, "host").Actions) != 0 {
+		t.Fatalf("remove last action (c.interact=nil) = rev:%d actions:%v, want >%d/[]",
+			obsMode4.Rev, findAgentSnap(obsMode4.Tree, "host").Actions, revMode3)
+	}
+
+	// 5. D3612 coverage for full redaction with namedActions, applySemNodeRedactionAndSecure,
+	//    and P2-1 compareSemNodeFields (agent=0x%x & namedActions mismatch).
+	privNoAct := &semNode{flags: semFlagPrivate, rare: &semNodeRare{minVal: 1}}
+	if cloneRareForRedaction(privNoAct.rare, semHasRange) != nil {
+		t.Fatal("cloneRareForRedaction without namedActions/level must return nil")
+	}
+	privWithAct := &semNode{flags: semFlagPrivate, rare: &semNodeRare{namedActions: []*actionMeta{actOldA.meta}}}
+	if got := cloneRareForRedaction(privWithAct.rare, 0); got == nil || !slices.Equal(got.namedActions, []*actionMeta{actOldA.meta}) {
+		t.Fatalf("cloneRareForRedaction with namedActions = %+v, want preserved namedActions", got)
+	}
+	redactedNode := &RenderNode{flags: flagRedacted}
+	snRedacted := &semNode{rare: &semNodeRare{minVal: 2, namedActions: []*actionMeta{actOldA.meta}}}
+	applySemNodeRedactionAndSecure(snRedacted, redactedNode)
+	if snRedacted.rare == nil || !slices.Equal(snRedacted.rare.namedActions, []*actionMeta{actOldA.meta}) {
+		t.Fatalf("applySemNodeRedactionAndSecure must preserve namedActions: %+v", snRedacted.rare)
+	}
+	snRedactedNoAct := &semNode{rare: &semNodeRare{minVal: 2}}
+	applySemNodeRedactionAndSecure(snRedactedNoAct, redactedNode)
+	if snRedactedNoAct.rare != nil {
+		t.Fatalf("applySemNodeRedactionAndSecure without namedActions/level must clear rare: %+v", snRedactedNoAct.rare)
+	}
+	snInvalidOnly := &semNode{}
+	applySemNodeNamedActions(snInvalidOnly, &RenderNode{
+		cold: &nodeCold{interact: &interactCold{actionHandlers: []ActionHandler{{}}}},
+	}, semAncCtx{})
+	if snInvalidOnly.rare != nil {
+		t.Fatalf("applySemNodeNamedActions with only invalid handlers must leave rare nil: %+v", snInvalidOnly.rare)
+	}
+	if !semNodeMatchesFullRedaction(snRedacted) {
+		t.Fatal("semNodeMatchesFullRedaction must accept rare holding only namedActions")
+	}
+	if semNodeMatchesFullRedaction(&semNode{rare: &semNodeRare{}}) {
+		t.Fatal("semNodeMatchesFullRedaction must reject empty non-nil rare without level or namedActions")
+	}
+
+	// compareSemNodeFields P2-1 agentMeta mismatch formatting & P1-2 namedActions mismatch.
+	snA := &semNode{id: "n", agentMeta: 0x05, rare: &semNodeRare{namedActions: []*actionMeta{actOldA.meta}}}
+	snB := &semNode{id: "n", agentMeta: 0x09, rare: &semNodeRare{namedActions: []*actionMeta{actOldA.meta}}}
+	if err := compareSemNodeFields("n", snA, snB); err == nil || !strings.Contains(err.Error(), "agent=0x5") || !strings.Contains(err.Error(), "agent=0x9") {
+		t.Fatalf("compareSemNodeFields agentMeta mismatch = %v, want agent=0x5 and agent=0x9", err)
+	}
+	snC := &semNode{id: "n", agentMeta: 0x05, rare: &semNodeRare{namedActions: []*actionMeta{actNew.meta}}}
+	if err := compareSemNodeFields("n", snA, snC); err == nil || !strings.Contains(err.Error(), "namedActions mismatch") {
+		t.Fatalf("compareSemNodeFields namedActions mismatch = %v, want namedActions mismatch", err)
+	}
+	if err := compareSemNodeFields("n", snA, &semNode{id: "n", agentMeta: 0x05, rare: &semNodeRare{namedActions: []*actionMeta{actOldA.meta}}}); err != nil {
+		t.Fatalf("compareSemNodeFields identical namedActions = %v, want nil", err)
+	}
+}

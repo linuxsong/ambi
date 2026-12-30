@@ -116,17 +116,18 @@ type semanticsSpec struct {
 	headingLevel uint8
 	level        int
 
-	index          int
-	hasIndex       bool
-	count          int
-	hasCount       bool
+	index    int
+	count    int
+	hasIndex bool
+	hasCount bool
+
 	rowIndex       int
-	hasRowIndex    bool
 	columnIndex    int
-	hasColumnIndex bool
 	rowCount       int
-	hasRowCount    bool
 	columnCount    int
+	hasRowIndex    bool
+	hasColumnIndex bool
+	hasRowCount    bool
 	hasColumnCount bool
 
 	activeDescendant *Ref

@@ -523,7 +523,6 @@ func (sess *session) awaitExecSettlement(
 ) {
 	timeout := sess.server.actTimeout
 	wt := &waiter{
-		afterGen:       res.NextGen,
 		idle:           true,
 		tasks:          false,
 		execSettlement: true,

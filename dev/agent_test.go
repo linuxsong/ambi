@@ -1224,3 +1224,58 @@ func TestDevAgentIdleSetValueOrdering(t *testing.T) {
 	_, err = cInteract.Act(agent.ActParams{Rev: rev, Target: "ed", Op: "bogus"})
 	assertAgentErrCode(t, err, agent.ErrBadRequest)
 }
+
+func TestDevAgentActTwoFrameSettlementNoStale(t *testing.T) {
+	mounted := core.NewState(false)
+	status := core.NewState("initial")
+	followHits := 0
+
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		items := []core.Element{
+			core.WithSemantics(core.NewSemantics().Role(core.RoleButton).Label("Trigger").OnActivate(func(*core.Cx) {
+				mounted.Set(true)
+			}).Build(), core.Div().ID("trigger")),
+			core.Text(status.Get(cx)).ID("status"),
+			core.WithSemantics(core.NewSemantics().Role(core.RoleButton).Label("Follow").OnActivate(func(*core.Cx) {
+				followHits++
+			}).Build(), core.Div().ID("follow")),
+		}
+		if mounted.Get(cx) {
+			items = append(items, core.Mount(func(*core.InitContext) *devHookComp {
+				return &devHookComp{onMount: func(*core.Cx) {
+					status.Set("settled-frame-2")
+				}}
+			}))
+		}
+		return core.Column(items...)
+	}))
+	defer h.Close()
+
+	c := h.Agent()
+	defer c.Close()
+	mustHello(t, c, agent.CapRead, agent.CapInteract, agent.CapMutate)
+
+	obs0, err := c.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Observe failed: %v", err)
+	}
+	res1, err := c.Act(agent.ActParams{Rev: obs0.Rev, Target: "trigger", Op: agent.OpActivate})
+	if err != nil || !res1.OK {
+		t.Fatalf("Act(trigger) = (%+v, %v), want OK", res1, err)
+	}
+	obs1, err := c.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("post-act Observe failed: %v", err)
+	}
+	if st := obs1.Tree.Find("status"); st == nil || st.Label != "settled-frame-2" {
+		t.Fatalf("status after Act = %+v, want settled-frame-2", st)
+	}
+	if res1.Rev != obs1.Rev {
+		t.Fatalf("Act returned premature Rev=%d before 2-frame settled Rev=%d", res1.Rev, obs1.Rev)
+	}
+	// Immediate follow-up Act using res1.Rev must succeed without ErrStale.
+	res2, err := c.Act(agent.ActParams{Rev: res1.Rev, Target: "follow", Op: agent.OpActivate})
+	if err != nil || !res2.OK || followHits != 1 {
+		t.Fatalf("follow-up Act(res1.Rev) = (%+v, %v) hits=%d, want OK/1", res2, err, followHits)
+	}
+}

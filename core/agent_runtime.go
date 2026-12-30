@@ -417,7 +417,7 @@ func (w *Window) observeForAgent(redactPrivate bool, maxActionCap uint8) (corebr
 		activeActions = w.app.actions.active
 	}
 	var focusID string
-	rootSnap := projectSemNodeForAgent(srcTree.root, rawTree.root, tree, rawTree.byID, activeActions, maxActionCap, &focusID)
+	rootSnap := projectSemNodeForAgent(srcTree.root, rawTree.root, rawTree.byID, activeActions, maxActionCap, &focusID)
 	return corebridge.AgentObserveSnapshot{
 		Window:    windowAgentID(w.id),
 		Rev:       rawTree.Rev(),
@@ -431,7 +431,6 @@ func (w *Window) observeForAgent(redactPrivate bool, maxActionCap uint8) (corebr
 func projectSemNodeForAgent(
 	sn *semNode,
 	raw *semNode,
-	tree *treeStore,
 	rawByID map[string]*semNode,
 	activeActions map[string]*actionMeta,
 	maxActionCap uint8,
@@ -472,7 +471,7 @@ func projectSemNodeForAgent(
 		Modal:           sn.flags&semFlagModal != 0,
 		Busy:            sn.flags&semFlagBusy != 0,
 		Private:         sn.flags&semFlagPrivate != 0,
-		Actions:         collectAgentNodeActions(sn, tree, activeActions, maxActionCap),
+		Actions:         collectAgentNodeActions(sn, activeActions, maxActionCap),
 	}
 	if sn.present&semHasExpanded != 0 {
 		expanded := sn.flags&semFlagExpandedVal != 0
@@ -487,7 +486,7 @@ func projectSemNodeForAgent(
 			if raw != nil && idx < len(raw.children) {
 				rawChild = raw.children[idx]
 			}
-			if childSnap := projectSemNodeForAgent(child, rawChild, tree, rawByID, activeActions, maxActionCap, focusID); childSnap != nil {
+			if childSnap := projectSemNodeForAgent(child, rawChild, rawByID, activeActions, maxActionCap, focusID); childSnap != nil {
 				snap.Children = append(snap.Children, childSnap)
 			}
 		}
@@ -568,7 +567,6 @@ func projectSemNodeRareFields(snap *corebridge.AgentNodeSnapshot, sn *semNode) {
 
 func collectAgentNodeActions(
 	sn *semNode,
-	tree *treeStore,
 	activeActions map[string]*actionMeta,
 	maxActionCap uint8,
 ) []string {
@@ -581,7 +579,18 @@ func collectAgentNodeActions(
 			}
 		}
 	}
-	named := collectLiveNamedActions(sn.nodeID, tree, activeActions, maxActionCap)
+	if sn.rare == nil || len(sn.rare.namedActions) == 0 || len(activeActions) == 0 {
+		return actions
+	}
+	var named []string
+	for _, meta := range sn.rare.namedActions {
+		if activeActions[meta.name] != meta {
+			continue
+		}
+		if mapCoreCapabilityToBridge(meta.cap) <= maxActionCap {
+			named = append(named, meta.name)
+		}
+	}
 	if len(named) == 0 {
 		return actions
 	}
@@ -593,46 +602,6 @@ func collectAgentNodeActions(
 		}
 	}
 	return actions
-}
-
-func appendEligibleNamedActions(
-	dst []string,
-	handlers []ActionHandler,
-	activeActions map[string]*actionMeta,
-	maxActionCap uint8,
-) []string {
-	for _, handler := range handlers {
-		if !handler.valid() {
-			continue
-		}
-		if activeActions[handler.meta.name] != handler.meta {
-			continue
-		}
-		if mapCoreCapabilityToBridge(handler.meta.cap) <= maxActionCap {
-			dst = append(dst, handler.meta.name)
-		}
-	}
-	return dst
-}
-
-func collectLiveNamedActions(
-	nodeID NodeID,
-	tree *treeStore,
-	activeActions map[string]*actionMeta,
-	maxActionCap uint8,
-) []string {
-	if !nodeID.Valid() || tree == nil || len(activeActions) == 0 {
-		return nil
-	}
-	node := tree.arena.resolve(nodeID)
-	if !nodeEligibleForKeyInput(tree, node) || node.cold == nil || node.cold.interact == nil {
-		return nil
-	}
-	ic := node.cold.interact
-	var named []string
-	named = appendEligibleNamedActions(named, ic.actionHandlers, activeActions, maxActionCap)
-	named = appendEligibleNamedActions(named, ic.wrapActionHandlers, activeActions, maxActionCap)
-	return named
 }
 
 func (w *Window) screenshotForAgent(redactPrivate bool, done func(img *image.RGBA, err *corebridge.AgentError)) {

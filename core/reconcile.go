@@ -1235,7 +1235,7 @@ func syncNodeInteract(
 		len(wrapActionHandlers) == 0 {
 		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return changed, prevSemBits != 0
+		return changed, prevSemBits != 0 || changed
 	}
 	ic := c.interact
 	if ic == nil {
@@ -1309,7 +1309,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
-	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
+	return actionsChanged, prevSemBits != interactSemanticCapBits(ic) || actionsChanged
 }
 
 func (t *treeStore) applyNodeCommon(

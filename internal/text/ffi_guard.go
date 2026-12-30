@@ -41,8 +41,9 @@ func dwriteFFITripped() bool {
 	if dwriteFFITrippedLocal.Load() {
 		return true
 	}
-	if ptr := dwriteFFITrippedCheck.Load(); ptr != nil && *ptr != nil {
-		return (*ptr)()
+	if ptr := dwriteFFITrippedCheck.Load(); ptr != nil && *ptr != nil && (*ptr)() {
+		dwriteFFITrippedLocal.Store(true)
+		return true
 	}
 	return false
 }

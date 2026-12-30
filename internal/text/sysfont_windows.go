@@ -178,18 +178,21 @@ func lookupSystemFamily(family string) ([]sysFontCandidate, bool) {
 }
 
 func dwriteFontFacePath(fontFace uintptr) string {
+	if dwriteFFITripped() {
+		return ""
+	}
 	var nFiles uint32
 	// IDWriteFontFace::GetFiles (slot 4)
-	if int32(comCall(fontFace, 4, uintptr(unsafe.Pointer(&nFiles)), 0)) < 0 || nFiles == 0 {
+	if int32(comCall(fontFace, 4, uintptr(unsafe.Pointer(&nFiles)), 0)) < 0 || dwriteFFITripped() || nFiles == 0 {
 		return ""
 	}
 	files := make([]uintptr, nFiles)
-	if int32(comCall(fontFace, 4, uintptr(unsafe.Pointer(&nFiles)), uintptr(unsafe.Pointer(&files[0])))) < 0 {
+	if int32(comCall(fontFace, 4, uintptr(unsafe.Pointer(&nFiles)), uintptr(unsafe.Pointer(&files[0])))) < 0 || dwriteFFITripped() {
 		return ""
 	}
 	defer func() {
 		for _, f := range files {
-			comRelease(f)
+			comReleaseSafe(f)
 		}
 	}()
 	if files[0] == 0 {
@@ -199,31 +202,31 @@ func dwriteFontFacePath(fontFace uintptr) string {
 	var refKey uintptr
 	var refKeySize uint32
 	// IDWriteFontFile::GetReferenceKey (slot 3)
-	if int32(comCall(files[0], 3, uintptr(unsafe.Pointer(&refKey)), uintptr(unsafe.Pointer(&refKeySize)))) < 0 || refKey == 0 {
+	if int32(comCall(files[0], 3, uintptr(unsafe.Pointer(&refKey)), uintptr(unsafe.Pointer(&refKeySize)))) < 0 || dwriteFFITripped() || refKey == 0 {
 		return ""
 	}
 	var loader uintptr
 	// IDWriteFontFile::GetLoader (slot 4)
-	if int32(comCall(files[0], 4, uintptr(unsafe.Pointer(&loader)))) < 0 || loader == 0 {
+	if int32(comCall(files[0], 4, uintptr(unsafe.Pointer(&loader)))) < 0 || dwriteFFITripped() || loader == 0 {
 		return ""
 	}
-	defer comRelease(loader)
+	defer comReleaseSafe(loader)
 
 	var localLoader uintptr
 	// IUnknown::QueryInterface (slot 0)
-	if int32(comCall(loader, 0, uintptr(unsafe.Pointer(&iidIDWriteLocalFontFileLoader)), uintptr(unsafe.Pointer(&localLoader)))) < 0 || localLoader == 0 {
+	if int32(comCall(loader, 0, uintptr(unsafe.Pointer(&iidIDWriteLocalFontFileLoader)), uintptr(unsafe.Pointer(&localLoader)))) < 0 || dwriteFFITripped() || localLoader == 0 {
 		return ""
 	}
-	defer comRelease(localLoader)
+	defer comReleaseSafe(localLoader)
 
 	var pathLen uint32
 	// IDWriteLocalFontFileLoader::GetFilePathLengthFromKey (slot 4)
-	if int32(comCall(localLoader, 4, refKey, uintptr(refKeySize), uintptr(unsafe.Pointer(&pathLen)))) < 0 || pathLen == 0 || pathLen > 32768 {
+	if int32(comCall(localLoader, 4, refKey, uintptr(refKeySize), uintptr(unsafe.Pointer(&pathLen)))) < 0 || dwriteFFITripped() || pathLen == 0 || pathLen > 32768 {
 		return ""
 	}
 	buf := make([]uint16, pathLen+1)
 	// IDWriteLocalFontFileLoader::GetFilePathFromKey (slot 5)
-	if int32(comCall(localLoader, 5, refKey, uintptr(refKeySize), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))) < 0 {
+	if int32(comCall(localLoader, 5, refKey, uintptr(refKeySize), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))) < 0 || dwriteFFITripped() {
 		return ""
 	}
 	return windows.UTF16ToString(buf)

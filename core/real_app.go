@@ -314,6 +314,8 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 		a.postHook = nil
 		if ffiOutboundAllowed() {
 			h.awaitPumpQuiescent()
+		}
+		if ffiOutboundAllowed() {
 			text.SetFFIPanicGuard(nil)
 			text.SetFFITrippedCheck(nil)
 		}
@@ -485,14 +487,22 @@ func (h *realAppHost) hasResourceLease() bool {
 	return h == nil || h.openingWinDepth > 0 || h.gpuOpDepth > 0 || h.zeroWinSettling
 }
 
-func (h *realAppHost) canRunZeroWindowSettleNow() bool {
-	if h == nil || h.app == nil || h.hasResourceLease() || h.hostCallbackDepth != 0 {
-		return false
+// isHostBusyForSideEffects is the single source of truth reporting whether
+// a realAppHost or its App is inside an active resource lease, host-dispatched
+// user callback, engine side-effect busy section, or window frame/event tx.
+// Shared by canStartFrameNow and canRunZeroWindowSettleNow.
+func (h *realAppHost) isHostBusyForSideEffects() bool {
+	if h == nil || h.app == nil {
+		return true
 	}
-	a := h.app
-	return !a.isEngineBusyForSideEffects() &&
-		a.effectivePhase() == phaseIdle &&
-		!a.hasAnyWindowInTx()
+	return h.hasResourceLease() ||
+		h.hostCallbackDepth > 0 ||
+		h.app.isEngineBusyForSideEffects() ||
+		h.app.hasAnyWindowInTx()
+}
+
+func (h *realAppHost) canRunZeroWindowSettleNow() bool {
+	return h != nil && !h.isHostBusyForSideEffects() && h.app.effectivePhase() == phaseIdle
 }
 
 func (h *realAppHost) requestZeroWindowSettle(quit bool, gen uint64) {
@@ -751,6 +761,9 @@ func (h *realAppHost) drainUIPump() {
 		}
 		passes++
 		if passes >= maxPumpDrainPasses {
+			if ffiOutboundAllowed() {
+				h.flushDeferredZeroWindowSettle()
+			}
 			yieldDisp = h.yieldDrainUIPump()
 			normalExit = true
 			break
@@ -759,10 +772,10 @@ func (h *realAppHost) drainUIPump() {
 			continue
 		}
 		normalExit = true
+		if ffiOutboundAllowed() {
+			h.flushDeferredZeroWindowSettle()
+		}
 		break
-	}
-	if ffiOutboundAllowed() {
-		h.flushDeferredZeroWindowSettle()
 	}
 	if yieldDisp.plat != nil {
 		h.dispatchPumpWake(yieldDisp.plat, yieldDisp.tok)
@@ -1506,7 +1519,7 @@ func (a *App) attachNativeClipboardWatcher() {
 	}
 	a.clipboard.watcherAttached = true
 	w.WatchClipboard(func() {
-		if !a.admitUserCallback() || !a.canAdmitHostOutbound() {
+		if !a.canAdmitHostOutbound() {
 			return
 		}
 		a.onPlatformClipboardChanged()

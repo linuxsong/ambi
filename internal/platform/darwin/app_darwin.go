@@ -246,6 +246,9 @@ func (a *app) Run(ready func()) error {
 			platform.EndActiveFFIGuard(g)
 			g.DisarmWatchdog()
 			a.minimalTeardownOnFatal()
+			if g.Tripped() {
+				g.RethrowIfFatal()
+			}
 			return
 		}
 		platform.EndActiveFFIGuard(g)

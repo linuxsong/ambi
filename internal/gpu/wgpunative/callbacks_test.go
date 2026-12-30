@@ -255,6 +255,41 @@ func TestCallbacksFFIPanicGuarded(t *testing.T) {
 				rAdapter.done, rDevice.done, rMap.done, sLost.get(), sErr.get(), logWrites, lateRelCalls)
 		}
 	})
+
+	t.Run("AwaitShortCircuitsOnPreTripAndMidProgressTrip", func(t *testing.T) {
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		// 1. Mid-progress trip stops subsequent progress() calls immediately (count == 1, !done).
+		var startCalls, progressCalls int
+		res := await(
+			func(uintptr) { startCalls++ },
+			func() {
+				progressCalls++
+				g.Catch("wgpu-await-mid-trip")
+			},
+			10,
+		)
+		if res.done || startCalls != 1 || progressCalls != 1 {
+			t.Fatalf("mid-progress trip await mismatch: done=%v start=%d progress=%d, want false/1/1",
+				res.done, startCalls, progressCalls)
+		}
+
+		// 2. Pre-tripped entry skips start() and progress() completely (0 calls, !done).
+		startCalls, progressCalls = 0, 0
+		res = await(
+			func(uintptr) { startCalls++ },
+			func() { progressCalls++ },
+			10,
+		)
+		if res.done || startCalls != 0 || progressCalls != 0 {
+			t.Fatalf("pre-tripped await mismatch: done=%v start=%d progress=%d, want false/0/0",
+				res.done, startCalls, progressCalls)
+		}
+	})
 }
 
 type countingLogWriter struct {

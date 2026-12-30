@@ -246,7 +246,7 @@ func (a *App) canRunPlatformCallbackNow(s *appSystemEnv) bool {
 }
 
 func (a *App) isCurrentPlatformToken(p platform.Platform, epoch uint64) bool {
-	if a == nil || p == nil || !ffiOutboundAllowed() || !a.canAcceptWindow() || a.currentPlatform() != p {
+	if a == nil || p == nil || !a.canAdmitHostOutbound() || !a.canAcceptWindow() || a.currentPlatform() != p {
 		return false
 	}
 	env := a.sysEnv.Load()
@@ -255,7 +255,7 @@ func (a *App) isCurrentPlatformToken(p platform.Platform, epoch uint64) bool {
 
 func (a *App) wrapPlatformCallback(p platform.Platform, epoch uint64, fn func(platform.Platform, uint64)) func() {
 	return func() {
-		if !a.canAcceptWindow() || !a.admitUserCallback() {
+		if !a.canAcceptWindow() || !a.canAdmitHostOutbound() {
 			return
 		}
 		run := func() {
@@ -392,7 +392,12 @@ func (a *App) attachPlatformServices(
 	if ac, ok := p.(platform.AsyncClipboard); ok {
 		s.installedServices |= attachSvcAsyncClip
 		*inFlightHook = attachSvcAsyncClip
-		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+		ac.SetClipboardWriteHandler(func(res platform.ClipboardWriteResult) {
+			if !a.canAdmitHostOutbound() {
+				return
+			}
+			a.onAsyncClipboardWriteResult(res)
+		})
 		if a.isAttachAborted(s, p) {
 			return false
 		}
@@ -784,7 +789,7 @@ func (a *App) flushOrScheduleSystemOutboxes() {
 }
 
 func (a *App) drainPrefOutbox(env *appSystemEnv, steps *int, tripped *bool) {
-	for a.canAcceptWindow() && a.admitUserCallback() && !*tripped && env.prefNotifyDirty {
+	for a.canAcceptWindow() && a.canAdmitHostOutbound() && !*tripped && env.prefNotifyDirty {
 		if *steps >= maxSystemOutboxDrainSteps {
 			*tripped = true
 			env.prefNotifyDirty = false
@@ -803,7 +808,7 @@ func (a *App) drainPrefOutbox(env *appSystemEnv, steps *int, tripped *bool) {
 }
 
 func (a *App) drainLocaleOutbox(env *appSystemEnv, steps *int, tripped *bool) {
-	for a.canAcceptWindow() && a.admitUserCallback() && !*tripped && env.localeNotifyDirty {
+	for a.canAcceptWindow() && a.canAdmitHostOutbound() && !*tripped && env.localeNotifyDirty {
 		if *steps >= maxSystemOutboxDrainSteps {
 			*tripped = true
 			env.localeNotifyDirty = false
@@ -822,7 +827,7 @@ func (a *App) drainLocaleOutbox(env *appSystemEnv, steps *int, tripped *bool) {
 }
 
 func (a *App) drainSystemOutboxes() {
-	if a == nil || !a.admitUserCallback() {
+	if a == nil || !a.canAdmitHostOutbound() {
 		return
 	}
 	env := a.sysEnv.Load()
@@ -845,14 +850,14 @@ func (a *App) drainSystemOutboxes() {
 		}
 		env.drainingOutbox = false
 		var postPanic any
-		if !normalReturn && a.canAcceptWindow() && a.admitUserCallback() && env.hasDirtyOutbox() {
+		if !normalReturn && a.canAcceptWindow() && a.canAdmitHostOutbound() && env.hasDirtyOutbox() {
 			postPanic = a.enqueueSystemOutboxPostOnUnwindCollectPanic(env)
 		}
 		if merged := mergePanic(orig, postPanic); merged != nil {
 			panic(merged)
 		}
 	}()
-	for a.canAcceptWindow() && a.admitUserCallback() && ((!prefTripped && env.prefNotifyDirty) || (!localeTripped && env.localeNotifyDirty)) {
+	for a.canAcceptWindow() && a.canAdmitHostOutbound() && ((!prefTripped && env.prefNotifyDirty) || (!localeTripped && env.localeNotifyDirty)) {
 		a.drainPrefOutbox(env, &prefSteps, &prefTripped)
 		a.drainLocaleOutbox(env, &localeSteps, &localeTripped)
 	}

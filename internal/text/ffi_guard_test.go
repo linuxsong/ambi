@@ -46,9 +46,16 @@ func TestSetFFIPanicGuardAndDefaultFallback(t *testing.T) {
 	if !dwriteFFITripped() {
 		t.Fatal("dwriteFFITripped() false while external predicate true")
 	}
+	// Once external predicate observes a trip, dwriteFFITripped latches locally and
+	// stays monotonically true even after extTripped clears and SetFFITrippedCheck(nil).
+	extTripped = false
 	SetFFITrippedCheck(nil)
+	if !dwriteFFITripped() {
+		t.Fatal("dwriteFFITripped() failed to latch monotonically after external trip")
+	}
+	resetDWriteFFITrippedForTest()
 	if dwriteFFITripped() {
-		t.Fatal("dwriteFFITripped() stayed true after SetFFITrippedCheck(nil)")
+		t.Fatal("dwriteFFITripped() stayed true after resetDWriteFFITrippedForTest")
 	}
 
 	SetFFIPanicGuard(nil)

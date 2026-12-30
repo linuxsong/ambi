@@ -5,6 +5,7 @@ package metalnative
 import (
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -211,6 +212,177 @@ func TestMetalNativeCompletionCallbacksGuardFFIPanics(t *testing.T) {
 
 		if got := msgSendCalls.Load(); got != 0 {
 			t.Fatalf("tripped metalnative completion/drain emitted %d objc_msgSend calls, want 0", got)
+		}
+	})
+
+	t.Run("ForeignFFITripWakeupUnblocksAllWaitersAndSkipsReleaseBatch", func(t *testing.T) {
+		id := deviceRegistry.nextID.Add(1)
+		var msgSendCalls atomic.Int32
+		rt := &mtlRuntime{
+			selRelease: 0x9999,
+			traceMsgSend: func(uintptr) {
+				msgSendCalls.Add(1)
+			},
+		}
+		d := &Device{
+			id:      id,
+			epoch:   id,
+			rt:      rt,
+			closeCh: make(chan struct{}),
+		}
+		d.inFlight.init(1)
+		d.present.init(2)
+		d.unregisterFFIWakeup = platform.RegisterFFITripWakeup(d.wakeOnFFITrip)
+		defer d.unregisterFFIWakeup()
+
+		// Fill inFlight ring to cap=1 and mark present tracker busy so all 4 waiters block.
+		d.inFlight.mu.Lock()
+		d.inFlight.pushLocked(inFlightSlot{seq: 1, cb: 0x1111})
+		d.inFlight.deferred = append(d.inFlight.deferred, deferredObj{seq: 1, obj: 0x2222})
+		d.inFlight.mu.Unlock()
+		d.present.mu.Lock()
+		d.present.pending = append(d.present.pending, pendingPresent{seq: 1, drawable: 0x3333, cb: 0x4444})
+		d.present.mu.Unlock()
+
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		ringRes := make(chan bool, 1)
+		seqRes := make(chan bool, 1)
+		inFlightDone := make(chan struct{})
+		presentDone := make(chan struct{})
+
+		go func() { ringRes <- d.waitForRingSlot() }()
+		go func() { seqRes <- d.waitForSeq(1) }()
+		go func() {
+			d.drainInFlight(false)
+			close(inFlightDone)
+		}()
+		go func() {
+			d.drainPresent(false)
+			close(presentDone)
+		}()
+
+		// Give goroutines a moment to enter cond.Wait, then trip from a foreign source with zero Metal callbacks.
+		time.Sleep(5 * time.Millisecond)
+		start := time.Now()
+		g.Catch("foreign-ffi-trip-wake")
+
+		deadline := time.After(50 * time.Millisecond)
+		for _, wait := range []struct {
+			name string
+			fn   func() bool
+		}{
+			{"waitForRingSlot", func() bool {
+				select {
+				case ok := <-ringRes:
+					if ok {
+						t.Errorf("waitForRingSlot returned true after FFI trip")
+					}
+					return true
+				case <-deadline:
+					return false
+				}
+			}},
+			{"waitForSeq", func() bool {
+				select {
+				case ok := <-seqRes:
+					if ok {
+						t.Errorf("waitForSeq returned true after FFI trip")
+					}
+					return true
+				case <-deadline:
+					return false
+				}
+			}},
+			{"drainInFlight", func() bool {
+				select {
+				case <-inFlightDone:
+					return true
+				case <-deadline:
+					return false
+				}
+			}},
+			{"drainPresent", func() bool {
+				select {
+				case <-presentDone:
+					return true
+				case <-deadline:
+					return false
+				}
+			}},
+		} {
+			if !wait.fn() {
+				t.Fatalf("%s did not unblock within 50ms of foreign FFI trip (elapsed %v)", wait.name, time.Since(start))
+			}
+		}
+
+		// Closing drain paths and flushDeferred(true) must emit zero objc_msgSend releaseBatch once tripped.
+		d.flushDeferred(true)
+		d.drainInFlight(true)
+		d.drainPresent(true)
+		if got := msgSendCalls.Load(); got != 0 {
+			t.Fatalf("tripped metalnative flush/drain emitted %d objc_msgSend calls, want 0", got)
+		}
+	})
+
+	t.Run("PresentCmdBufTrippedBeforeStatusOrFinishRecordsNoFaultAndNoRelease", func(t *testing.T) {
+		id := deviceRegistry.nextID.Add(1)
+		var msgSendCalls atomic.Int32
+		rt := &mtlRuntime{
+			selRelease: 0x9999,
+			selStatus:  0x8888,
+			traceMsgSend: func(uintptr) {
+				msgSendCalls.Add(1)
+			},
+		}
+		d := &Device{
+			id:      id,
+			epoch:   id,
+			rt:      rt,
+			closeCh: make(chan struct{}),
+		}
+		d.inFlight.init(2)
+		d.present.init(2)
+		d.present.pending = append(d.present.pending,
+			pendingPresent{seq: 11, drawable: 0x1111, cb: 0x2222},
+			pendingPresent{seq: 12, drawable: 0x3333, cb: 0x4444},
+		)
+		deviceRegistry.mu.Lock()
+		deviceRegistry.devices[id] = d
+		deviceRegistry.mu.Unlock()
+		defer unregisterDevice(id)
+
+		defer platform.ResetProcessFFIFatalForTest()
+		g := platform.NewFFIGuard(nil)
+		defer g.DisarmWatchdog()
+		platform.BeginActiveFFIGuard(g)
+		defer platform.EndActiveFFIGuard(g)
+
+		// Case A: trip right before handlePresentCompletionCore checks status/fault (e.g. non-panic trip in beforePresentFinish).
+		testSurfaceHooks.Store(&surfaceTestHooks{
+			beforePresentFinish: func() {
+				g.Catch("trip-before-present-status-fault")
+			},
+		})
+		defer testSurfaceHooks.Store(nil)
+		onPresentCmdBufCompleted(&completionBlockLiteral{devID: id, epoch: id, seq: 11}, 0)
+		testSurfaceHooks.Store(nil)
+
+		if d.isFaulted() {
+			t.Fatalf("onPresentCmdBufCompleted recorded spurious fault on tripped guard: %v", d.fault)
+		}
+
+		// Case B: already tripped on entry with non-zero mtlCmdBuf: must wake & return before msgU64 and before fault/release.
+		onPresentCmdBufCompleted(&completionBlockLiteral{devID: id, epoch: id, seq: 12}, 0xdead)
+		if d.isFaulted() {
+			t.Fatalf("pre-tripped onPresentCmdBufCompleted recorded spurious fault: %v", d.fault)
+		}
+		if got := msgSendCalls.Load(); got != 0 {
+			t.Fatalf("tripped onPresentCmdBufCompleted emitted %d objc_msgSend calls, want 0", got)
 		}
 	})
 }

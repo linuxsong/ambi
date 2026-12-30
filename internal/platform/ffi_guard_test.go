@@ -600,3 +600,62 @@ func TestFFIGuardFireTimeoutNoOpWhenDisarmed(t *testing.T) {
 		t.Fatal("fireTimeout ran when already reported")
 	}
 }
+
+func TestRegisterFFITripWakeup(t *testing.T) {
+	defer ResetProcessFFIFatalForTest()
+	origWrite, origExit := ffiWriteStderr, ffiExit
+	defer func() { ffiWriteStderr, ffiExit = origWrite, origExit }()
+	ffiWriteStderr = func(string) {}
+	ffiExit = func(int) {}
+
+	// 1. Nil registration returns an idempotent no-op unregister.
+	unregNil := RegisterFFITripWakeup(nil)
+	unregNil()
+	unregNil()
+
+	// 2. Normal FFIGuard.Catch broadcasts registered wakeups and skips unregistered ones.
+	var wakeA, wakeB atomic.Int32
+	unregA := RegisterFFITripWakeup(func() { wakeA.Add(1) })
+	defer unregA()
+	unregB := RegisterFFITripWakeup(func() { wakeB.Add(1) })
+	unregB()
+	unregB() // idempotent
+
+	g := NewFFIGuard(nil)
+	g.timeout = time.Hour
+	defer g.DisarmWatchdog()
+	BeginActiveFFIGuard(g)
+	defer EndActiveFFIGuard(g)
+
+	g.Catch("normal-trip")
+	if wakeA.Load() != 1 || wakeB.Load() != 0 {
+		t.Fatalf("normal Catch wakeups: A=%d B=%d, want 1/0", wakeA.Load(), wakeB.Load())
+	}
+
+	// 3. Registering while already tripped invokes fn immediately.
+	var wakeLate atomic.Int32
+	unregLate := RegisterFFITripWakeup(func() { wakeLate.Add(1) })
+	defer unregLate()
+	if wakeLate.Load() != 1 {
+		t.Fatalf("already-tripped register wakeup = %d, want 1", wakeLate.Load())
+	}
+
+	// 4. ResetProcessFFIFatalForTest preserves live registered wakeups; disarmed Catch & unscoped panic both broadcast.
+	EndActiveFFIGuard(g)
+	ResetProcessFFIFatalForTest()
+	wakeA.Store(0)
+
+	gDisarmed := NewFFIGuard(nil)
+	gDisarmed.DisarmWatchdog()
+	gDisarmed.Catch("disarmed-trip")
+	if wakeA.Load() != 1 {
+		t.Fatalf("disarmed Catch wakeup = %d, want 1", wakeA.Load())
+	}
+
+	ResetProcessFFIFatalForTest()
+	wakeA.Store(0)
+	HandleUnscopedFFIPanic("unscoped-trip")
+	if wakeA.Load() != 1 {
+		t.Fatalf("HandleUnscopedFFIPanic wakeup = %d, want 1", wakeA.Load())
+	}
+}

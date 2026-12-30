@@ -123,6 +123,48 @@ func TestD4721SharedFontLocaleOwnershipAndFailFast(t *testing.T) {
 			t.Fatalf("non-strict ensureFonts = (%v, %v), want shared fonts", fs, err)
 		}
 	})
+
+	t.Run("PreFirstWindowEmbeddedHeadlessRejectedInRealApp", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			if a.fonts.sys != nil {
+				t.Fatal("expected nil shared FontSystem before first OpenWindow")
+			}
+			var mixedPanic any
+			func() {
+				defer func() { mixedPanic = recover() }()
+				_ = newHeadlessCore(corebridge.HeadlessConfig{
+					App:    a,
+					Width:  160,
+					Height: 100,
+					Root:   Text("EmbeddedInRealApp"),
+				})
+			}()
+			errObj, ok := mixedPanic.(error)
+			if !ok || !errors.Is(errObj, errMixedFontMode) {
+				t.Fatalf("pre-first-window headless panic = %#v, want wrapped errMixedFontMode", mixedPanic)
+			}
+			if a.fonts.sys != nil {
+				t.Fatal("rejected headless creation must not populate App.fonts")
+			}
+
+			// Subsequent real OpenWindow still initializes system fonts cleanly.
+			w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Text("RealSystemFont"))
+			if werr != nil {
+				return werr
+			}
+			if a.fonts.sys == nil || !a.fonts.system || w.pipeline.fonts != a.fonts.sys {
+				t.Fatalf("real OpenWindow after rejected headless mismatch: sys=%v system=%v winFonts=%v",
+					a.fonts.sys, a.fonts.system, w.pipeline.fonts)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
 }
 
 // TestRealWindowScaleSourceResizeAndClose verifies Window.ScaleSource() sync on

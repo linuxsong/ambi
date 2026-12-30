@@ -6,6 +6,7 @@ import (
 	"io"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1758,9 +1759,32 @@ type r2EmptyReadCloser struct{}
 func (r2EmptyReadCloser) Read([]byte) (int, error) { return 0, io.EOF }
 func (r2EmptyReadCloser) Close() error             { return nil }
 
+// r2PlainFileHandle intentionally does NOT implement platform.ShareStreamRetainer
+// so shareFromWindow sets needBG = true and spawns a background worker unless
+// retainNativeShareStream aborts on FFI trip.
+type r2PlainFileHandle struct {
+	openCalls *atomic.Int32
+}
+
+func (*r2PlainFileHandle) Name() string     { return "plain.dat" }
+func (*r2PlainFileHandle) MIMEType() string { return "application/octet-stream" }
+func (*r2PlainFileHandle) Size() int64      { return 4 }
+func (*r2PlainFileHandle) Path() string     { return "" }
+func (*r2PlainFileHandle) Close() error     { return nil }
+func (*r2PlainFileHandle) OpenWrite() (io.WriteCloser, error) {
+	return nil, ErrUnsupported
+}
+func (h *r2PlainFileHandle) OpenRead() (io.ReadCloser, error) {
+	if h.openCalls != nil {
+		h.openCalls.Add(1)
+	}
+	return r2EmptyReadCloser{}, nil
+}
+
 // TestR2ShareRetainFFITripGuard verifies the App-level RetainShareStream
 // admission primitive halts share submission and avoids spawning a background lease
-// even when RetainShareStream trips FFI fatal and returns a valid stream with nil error.
+// even when RetainShareStream trips FFI fatal and returns a valid stream with nil error
+// alongside a second non-retainer FileHandle that forces needBG == true.
 func TestR2ShareRetainFFITripGuard(t *testing.T) {
 	defer platform.ResetProcessFFIFatalForTest()
 	g := platform.NewFFIGuard(nil)
@@ -1772,6 +1796,7 @@ func TestR2ShareRetainFFITripGuard(t *testing.T) {
 	gpuBE := &fakeGPUBackend{}
 	app := NewApp()
 	var shareDone, openReadCalls int
+	var plainOpenCalls atomic.Int32
 	err := app.runWithPlatform(spy, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
 		w, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
 		if werr != nil {
@@ -1791,20 +1816,73 @@ func TestR2ShareRetainFFITripGuard(t *testing.T) {
 				}, nil
 			},
 		}
-		w.Share(context.Background(), DataPackage{Files: []FileHandle{fh}}, Rect{}, func(error) {
+		plainFH := &r2PlainFileHandle{openCalls: &plainOpenCalls}
+		w.Share(context.Background(), DataPackage{Files: []FileHandle{fh, plainFH}}, Rect{}, func(error) {
 			shareDone++
 		})
+		// Give any erroneously spawned background worker time to run OpenRead.
+		time.Sleep(10 * time.Millisecond)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
-	if spy.shareCalls != 0 || shareDone != 0 || openReadCalls != 0 {
-		t.Fatalf("Share leaked under RetainShareStream FFI trip: shareCalls=%d shareDone=%d openReadCalls=%d",
-			spy.shareCalls, shareDone, openReadCalls)
+	if spy.shareCalls != 0 || shareDone != 0 || openReadCalls != 0 || plainOpenCalls.Load() != 0 {
+		t.Fatalf("Share leaked under RetainShareStream FFI trip: shareCalls=%d shareDone=%d openReadCalls=%d plainOpenCalls=%d",
+			spy.shareCalls, shareDone, openReadCalls, plainOpenCalls.Load())
 	}
 	if s := app.sysOps.Load(); s != nil && s.pendingOps.Load() != 0 {
 		t.Fatalf("Share spawned background lease despite RetainShareStream FFI trip: pendingOps=%d",
 			s.pendingOps.Load())
+	}
+}
+
+// TestR3AwaitPumpQuiescentTripPreservesTextGuard verifies that if an FFI fatal
+// trips while runWithPlatform's defer is waiting in awaitPumpQuiescent(),
+// runWithPlatform re-checks ffiOutboundAllowed() after awaitPumpQuiescent() and
+// skips clearing text.SetFFIPanicGuard / text.SetFFITrippedCheck.
+func TestR3AwaitPumpQuiescentTripPreservesTextGuard(t *testing.T) {
+	defer platform.ResetProcessFFIFatalForTest()
+	g := platform.NewFFIGuard(nil)
+	defer g.DisarmWatchdog()
+	platform.BeginActiveFFIGuard(g)
+	defer platform.EndActiveFFIGuard(g)
+
+	plat := newFakeRealPlatform()
+	plat.skipShutdownHook = true
+	gpuBE := &fakeGPUBackend{}
+
+	done := make(chan error, 1)
+	go func() {
+		app := NewApp()
+		done <- app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			h := a.host.Load()
+			h.pumpMu.Lock()
+			h.pumpInFlight++
+			h.pumpMu.Unlock()
+			go func() {
+				time.Sleep(10 * time.Millisecond)
+				g.Catch("ffi-during-await-pump-quiescent")
+				h.pumpMu.Lock()
+				h.pumpInFlight--
+				if h.pumpInFlight == 0 && !h.pumpOpen && h.pumpCond != nil {
+					h.pumpCond.Broadcast()
+				}
+				h.pumpMu.Unlock()
+			}()
+			return nil
+		})
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWithPlatform deadlocked in awaitPumpQuiescent")
+	}
+	if !g.Tripped() || g.Fatal().Value != "ffi-during-await-pump-quiescent" {
+		t.Fatalf("expected FFI trip during awaitPumpQuiescent, got %#v", g.Fatal())
 	}
 }

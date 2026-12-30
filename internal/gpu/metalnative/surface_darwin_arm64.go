@@ -763,7 +763,7 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 			d.activeHandlers.Done()
 		}
 	}()
-	if block == nil || platform.ActiveFFITripped() {
+	if block == nil {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
@@ -771,14 +771,26 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 	if d == nil {
 		return
 	}
+	if platform.ActiveFFITripped() {
+		d.wakeOnFFITrip()
+		return
+	}
 
 	var status uint64
 	var errCode int64
 	var errDesc string
-	if mtlCmdBuf != 0 && !platform.ActiveFFITripped() {
+	if mtlCmdBuf != 0 {
 		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
-		if status != mtlCommandBufferStatusCompleted && !platform.ActiveFFITripped() {
+		if platform.ActiveFFITripped() {
+			d.wakeOnFFITrip()
+			return
+		}
+		if status != mtlCommandBufferStatusCompleted {
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
+			if platform.ActiveFFITripped() {
+				d.wakeOnFFITrip()
+				return
+			}
 		}
 	}
 	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, &completing)
@@ -814,6 +826,9 @@ func (d *Device) handlePresentCompletionCore(epoch, seq, status uint64, errCode 
 	if h := testSurfaceHooks.Load(); h != nil && h.beforePresentFinish != nil {
 		h.beforePresentFinish()
 	}
+	if platform.ActiveFFITripped() {
+		return
+	}
 	if status != mtlCommandBufferStatusCompleted {
 		stage := webgpu.StageDevice
 		if isDeviceLostCmdError(errCode) {
@@ -838,7 +853,7 @@ func (d *Device) drainPresent(closing bool) {
 	toRelease := stackRel[:0]
 
 	d.present.mu.Lock()
-	for d.present.busyLocked() && !d.isLost() && !d.present.closed {
+	for d.present.busyLocked() && !d.isLost() && !d.present.closed && !platform.ActiveFFITripped() {
 		d.present.cond.Wait()
 	}
 	if closing {
@@ -858,5 +873,7 @@ func (d *Device) drainPresent(closing bool) {
 	d.present.cond.Broadcast()
 	d.present.mu.Unlock()
 
-	d.rt.releaseBatch(toRelease)
+	if !platform.ActiveFFITripped() {
+		d.rt.releaseBatch(toRelease)
+	}
 }

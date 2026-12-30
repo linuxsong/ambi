@@ -429,14 +429,15 @@ type Device struct {
 	nextHandle uint64
 	handles    map[uint64]any
 
-	nextSeq        uint64
-	lastSubSeq     atomic.Uint64
-	inFlight       inFlightRing
-	present        presentTracker
-	reading        *mappedReadNode
-	activeHandlers sync.WaitGroup
-	closeOnce      sync.Once
-	closeCh        chan struct{}
+	nextSeq             uint64
+	lastSubSeq          atomic.Uint64
+	inFlight            inFlightRing
+	present             presentTracker
+	reading             *mappedReadNode
+	activeHandlers      sync.WaitGroup
+	closeOnce           sync.Once
+	closeCh             chan struct{}
+	unregisterFFIWakeup func()
 
 	leakedOnClose          int
 	testCmdErrCode         int64
@@ -471,10 +472,30 @@ func newMetalDevice(rt *mtlRuntime, mtlDev, queue uintptr, scratch abiScratchBlo
 	d.ffi.scratch = scratch
 	d.inFlight.init(maxInFlight)
 	d.present.init(maxInFlight)
+	d.unregisterFFIWakeup = platform.RegisterFFITripWakeup(d.wakeOnFFITrip)
 	deviceRegistry.mu.Lock()
 	deviceRegistry.devices[id] = d
 	deviceRegistry.mu.Unlock()
 	return d
+}
+
+// wakeOnFFITrip broadcasts pure-Go condition variables on FFI fatal trip so
+// waiters exit promptly without making any FFI call.
+func (d *Device) wakeOnFFITrip() {
+	if d == nil {
+		return
+	}
+	d.inFlight.mu.Lock()
+	if d.inFlight.cond != nil {
+		d.inFlight.cond.Broadcast()
+	}
+	d.inFlight.mu.Unlock()
+	d.present.mu.Lock()
+	if d.present.cond != nil {
+		d.present.cond.Broadcast()
+	}
+	d.present.mu.Unlock()
+	d.signalWakeup()
 }
 
 // MaxInFlight returns the configured in-flight command buffer limit.
@@ -687,7 +708,9 @@ func (d *Device) flushDeferred(force bool) {
 		toRelease = d.inFlight.flushDeferredLocked(toRelease)
 	}
 	d.inFlight.mu.Unlock()
-	d.rt.releaseBatch(toRelease)
+	if !platform.ActiveFFITripped() {
+		d.rt.releaseBatch(toRelease)
+	}
 }
 
 func (d *Device) releaseResourceLocked(v any) {
@@ -795,7 +818,7 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 			d.activeHandlers.Done()
 		}
 	}()
-	if block == nil || platform.ActiveFFITripped() {
+	if block == nil {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
@@ -804,12 +827,17 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 	if d == nil {
 		return
 	}
+	if platform.ActiveFFITripped() {
+		d.wakeOnFFITrip()
+		return
+	}
 
 	if gatePtr := testCompletionGate.Load(); gatePtr != nil && *gatePtr != nil {
 		(*gatePtr)(devID, epoch, seq, d.closeCh)
-	}
-	if platform.ActiveFFITripped() {
-		return
+		if platform.ActiveFFITripped() {
+			d.wakeOnFFITrip()
+			return
+		}
 	}
 
 	var status uint64
@@ -817,8 +845,16 @@ func onCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
 	var errDesc string
 	if mtlCmdBuf != 0 {
 		status = d.rt.msgU64(mtlCmdBuf, d.rt.selStatus)
-		if status != mtlCommandBufferStatusCompleted && !platform.ActiveFFITripped() {
+		if platform.ActiveFFITripped() {
+			d.wakeOnFFITrip()
+			return
+		}
+		if status != mtlCommandBufferStatusCompleted {
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
+			if platform.ActiveFFITripped() {
+				d.wakeOnFFITrip()
+				return
+			}
 		}
 	}
 	d.handleCompletion(epoch, seq, status, errCode, errDesc)
@@ -983,24 +1019,24 @@ func (d *Device) waitForRingSlot() bool {
 	d.inFlight.mu.Lock()
 	defer d.inFlight.mu.Unlock()
 	for d.inFlight.count >= d.inFlight.cap {
-		if d.inFlight.closed || d.isFaulted() {
+		if d.inFlight.closed || d.isFaulted() || platform.ActiveFFITripped() {
 			return false
 		}
 		d.inFlight.cond.Wait()
 	}
-	return !d.inFlight.closed && !d.isFaulted()
+	return !d.inFlight.closed && !d.isFaulted() && !platform.ActiveFFITripped()
 }
 
 func (d *Device) waitForSeq(seq uint64) bool {
 	d.inFlight.mu.Lock()
 	defer d.inFlight.mu.Unlock()
 	for d.inFlight.completedSeq < seq {
-		if d.inFlight.closed || d.isFaulted() {
+		if d.inFlight.closed || d.isFaulted() || platform.ActiveFFITripped() {
 			return false
 		}
 		d.inFlight.cond.Wait()
 	}
-	return !d.inFlight.closed && !d.isFaulted()
+	return !d.inFlight.closed && !d.isFaulted() && !platform.ActiveFFITripped()
 }
 
 func (d *Device) drainInFlight(closing bool) {
@@ -1008,7 +1044,7 @@ func (d *Device) drainInFlight(closing bool) {
 	toRelease := stackRel[:0]
 
 	d.inFlight.mu.Lock()
-	for d.inFlight.count > 0 && !d.isLost() && !d.inFlight.closed && !d.inFlight.headDroppedLocked() {
+	for d.inFlight.count > 0 && !d.isLost() && !d.inFlight.closed && !d.inFlight.headDroppedLocked() && !platform.ActiveFFITripped() {
 		d.inFlight.cond.Wait()
 	}
 	if closing {
@@ -1032,7 +1068,9 @@ func (d *Device) drainInFlight(closing bool) {
 	d.inFlight.cond.Broadcast()
 	d.inFlight.mu.Unlock()
 
-	d.rt.releaseBatch(toRelease)
+	if !platform.ActiveFFITripped() {
+		d.rt.releaseBatch(toRelease)
+	}
 	d.signalWakeup()
 }
 
@@ -1068,6 +1106,9 @@ func (d *Device) Close() {
 	d.drainPresent(true)
 	unregisterDevice(d.id)
 	d.activeHandlers.Wait()
+	if d.unregisterFFIWakeup != nil {
+		d.unregisterFFIWakeup()
+	}
 
 	d.mu.Lock()
 	d.closeState.Store(uint32(deviceClosingAwaitingReads))

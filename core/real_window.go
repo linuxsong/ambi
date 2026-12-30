@@ -428,6 +428,24 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 	wh.destroySurfaceNow(surf, abandon, releaseHold)
 }
 
+func (wh *realWindowHost) closeNativeAndCore() {
+	var closePanic any
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		closePanic = callRecover(pw.Close)
+	}
+	if !ffiOutboundAllowed() {
+		wh.state = realWinClosed
+		return
+	}
+	var handlePanic any
+	if wh.state != realWinClosed {
+		handlePanic = callRecover(wh.handleClosed)
+	}
+	if merged := mergePanic(closePanic, handlePanic); merged != nil {
+		panic(merged)
+	}
+}
+
 func (wh *realWindowHost) requestForceClose() {
 	if wh == nil || wh.state >= realWinClosing || wh.win.closed {
 		return
@@ -436,24 +454,14 @@ func (wh *realWindowHost) requestForceClose() {
 		wh.state = realWinClosed
 		return
 	}
-	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
-		pw.Close()
-	}
-	if wh.state != realWinClosed {
-		wh.handleClosed()
-	}
+	wh.closeNativeAndCore()
 }
 
 func (wh *realWindowHost) shutdownCloseWindow() {
 	if wh == nil || wh.state == realWinClosed {
 		return
 	}
-	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
-		pw.Close()
-	}
-	if wh.state != realWinClosed {
-		wh.handleClosed()
-	}
+	wh.closeNativeAndCore()
 }
 
 func (wh *realWindowHost) flushZeroWindowSettleAtSafepoint(completed bool) {
@@ -754,11 +762,7 @@ func (wh *realWindowHost) handleFocusChanged(focused bool) {
 }
 
 func (wh *realWindowHost) canStartFrameNow() bool {
-	if wh == nil || wh.win == nil || wh.appHost == nil ||
-		wh.surfaceOpDepth > 0 ||
-		wh.appHost.hasResourceLease() ||
-		wh.win.app.isEngineBusyForSideEffects() ||
-		wh.win.app.hasAnyWindowInTx() {
+	if wh == nil || wh.win == nil || wh.surfaceOpDepth > 0 || wh.appHost.isHostBusyForSideEffects() {
 		return false
 	}
 	_, blocked := frameStartBlockedPhase(wh.win.app, wh.win.pipeline)
@@ -846,10 +850,6 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 		p.hasUnsettledFrameWork() ||
 		p.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork()
-	if wh.txDepth > 0 {
-		wh.needsDeferredWake = needMore
-		return
-	}
 	wh.needsDeferredWake = false
 	if needMore {
 		wh.requestNativeFrame()

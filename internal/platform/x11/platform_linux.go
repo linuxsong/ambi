@@ -381,6 +381,9 @@ func (p *plat) Run(ready func()) error {
 			platform.EndActiveFFIGuard(g)
 			g.DisarmWatchdog()
 			p.minimalTeardownOnFatal()
+			if g.Tripped() {
+				g.RethrowIfFatal()
+			}
 			return
 		}
 		platform.EndActiveFFIGuard(g)

@@ -17,11 +17,53 @@ import (
 const DefaultFFIWatchdogTimeout = 100 * time.Millisecond
 
 var (
-	activeFFIGuard  atomic.Pointer[FFIGuard]
-	processFFIFatal atomic.Pointer[FFIFatalPanic]
-	ffiWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
-	ffiExit         = os.Exit
+	activeFFIGuard    atomic.Pointer[FFIGuard]
+	processFFIFatal   atomic.Pointer[FFIFatalPanic]
+	ffiTripWakeupMu   sync.Mutex
+	ffiTripWakeups    map[uint64]func()
+	ffiTripWakeupNext uint64
+	ffiWriteStderr    = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	ffiExit           = os.Exit
 )
+
+// RegisterFFITripWakeup registers a pure-Go wakeup callback invoked once any
+// FFI fatal panic trips the process latch, allowing blocked Go waiters (such
+// as GPU completion condition variables) to abort cleanly without emitting FFI
+// calls. The returned unregister function is idempotent.
+func RegisterFFITripWakeup(fn func()) (unregister func()) {
+	if fn == nil {
+		return func() {}
+	}
+	ffiTripWakeupMu.Lock()
+	ffiTripWakeupNext++
+	id := ffiTripWakeupNext
+	if ffiTripWakeups == nil {
+		ffiTripWakeups = make(map[uint64]func(), 4)
+	}
+	ffiTripWakeups[id] = fn
+	ffiTripWakeupMu.Unlock()
+	if ActiveFFITripped() {
+		fn()
+	}
+	return func() {
+		ffiTripWakeupMu.Lock()
+		delete(ffiTripWakeups, id)
+		ffiTripWakeupMu.Unlock()
+	}
+}
+
+func notifyFFITripWakeups() {
+	var stack [8]func()
+	list := stack[:0]
+	ffiTripWakeupMu.Lock()
+	for _, fn := range ffiTripWakeups {
+		list = append(list, fn)
+	}
+	ffiTripWakeupMu.Unlock()
+	for _, fn := range list {
+		fn()
+	}
+}
 
 // FFIFatalPanic preserves the first panic value and stack trace captured at an
 // OS FFI callback boundary so the Go main goroutine can report and rethrow it
@@ -113,6 +155,7 @@ func (g *FFIGuard) Catch(val any) {
 		g.reported = true
 		g.mu.Unlock()
 		defer close(done)
+		notifyFFITripWakeups()
 		ffiWriteStderr(fp.String())
 		ffiExit(2)
 		return
@@ -123,12 +166,11 @@ func (g *FFIGuard) Catch(val any) {
 		g.fireTimeout(fp)
 	})
 	shouldAbort := g.abort != nil
-	if shouldAbort {
-		g.inFlight.Add(1)
-	}
+	g.inFlight.Add(1)
 	g.mu.Unlock()
+	defer g.inFlight.Done()
+	notifyFFITripWakeups()
 	if shouldAbort {
-		defer g.inFlight.Done()
 		g.abort()
 	}
 }
@@ -284,6 +326,7 @@ func HandleUnscopedFFIPanic(val any) {
 		Stack: debug.Stack(),
 	}
 	processFFIFatal.CompareAndSwap(nil, fp)
+	notifyFFITripWakeups()
 	ffiWriteStderr(fp.String())
 	ffiExit(2)
 }

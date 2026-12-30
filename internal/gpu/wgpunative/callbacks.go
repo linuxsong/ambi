@@ -99,11 +99,14 @@ func completeDevice(token uintptr, status uint32, device uintptr, msg nativeStri
 // they run synchronously inside progress on the calling thread.
 func await(start func(token uintptr), progress func(), limit int) *asyncResult {
 	r := &asyncResult{}
+	if platform.ActiveFFITripped() {
+		return r
+	}
 	token := newToken()
 	receivers.Store(token, r)
 	defer receivers.Delete(token)
 	start(token)
-	for i := 0; !r.done && i < limit; i++ {
+	for i := 0; !r.done && i < limit && !platform.ActiveFFITripped(); i++ {
 		progress()
 	}
 	return r

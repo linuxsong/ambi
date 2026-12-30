@@ -152,12 +152,12 @@ func (r *dwReleaseRefs) tryRetain() bool {
 }
 
 func (r *dwReleaseRefs) release() {
-	if r == nil {
+	if r == nil || dwriteFFITripped() {
 		return
 	}
 	if r.refCount.Add(-1) == 0 {
 		if f := r.face.Swap(0); f != 0 {
-			comRelease(f)
+			comReleaseSafe(f)
 		}
 		r.done.Store(true)
 	}

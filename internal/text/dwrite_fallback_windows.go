@@ -407,8 +407,8 @@ func (r *dwFallbackRef) release() {
 	if r == nil || dwriteFFITripped() {
 		return
 	}
-	if p := r.ptr.Swap(0); p != 0 {
-		comReleaseSafe(p)
+	if p := r.ptr.Swap(0); p != 0 && !dwriteFFITripped() {
+		comRelease(p)
 		dwActiveFontFallbacks.Add(-1)
 	}
 }
@@ -423,14 +423,17 @@ type dwFontFallback struct {
 }
 
 func newDWFontFallback() *dwFontFallback {
+	if dwriteFFITripped() {
+		return nil
+	}
 	_, factory2, err := getDWriteFactory()
-	if err != nil || factory2 == 0 {
+	if err != nil || factory2 == 0 || dwriteFFITripped() {
 		return nil
 	}
 	var fb uintptr
 	hr := int32(comCall(factory2, dwSlotFactory2GetSystemFontFallback, uintptr(unsafe.Pointer(&fb))))
 	runtime.KeepAlive(&fb)
-	if hr < 0 || fb == 0 {
+	if hr < 0 || fb == 0 || dwriteFFITripped() {
 		return nil
 	}
 	dwActiveFontFallbacks.Add(1)

@@ -445,6 +445,9 @@ func (a *App) ensureFontsWithLocale(system bool, req fontLocaleRequest) (*text.F
 			Languages: reqLangs,
 		})
 	}
+	if !system && a.host.Load() != nil {
+		return nil, errMixedFontMode
+	}
 	if a.fonts.sys != nil {
 		if a.fonts.system != system {
 			return nil, errMixedFontMode

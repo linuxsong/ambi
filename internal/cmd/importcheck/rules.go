@@ -191,6 +191,16 @@ func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
 			"localedata uses the standard library only",
 		)
 	}
+	if matchesTree(ip, modPrefix+"/internal/webglyph") {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/webglyph")
+			},
+			"webglyph uses the standard library only",
+		)
+	}
 	if matchesTree(ip, modPrefix+"/internal/cldr") {
 		allowCLDR := func(imp string) bool {
 			return isStdlib(imp) || matchesTree(imp, modPrefix+"/internal/localedata")
@@ -684,8 +694,9 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 			return (isStdlib(imp) && (c.spec.target.goos == "js" || imp != "syscall/js")) ||
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/platform/axplan" ||
+				imp == modPrefix+"/internal/webglyph" ||
 				matchesTree(imp, modPrefix+"/internal/platform/web")
-		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform, internal/platform/axplan and internal/platform/web packages only")
+		}, "web platform uses stdlib (syscall/js on js/wasm only), internal/platform, internal/platform/axplan, internal/webglyph and internal/platform/web packages only")
 	}
 	if isAmbiWeb {
 		c.onlyAllowedAll(p, func(imp string) bool {

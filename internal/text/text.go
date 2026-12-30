@@ -405,9 +405,11 @@ func textEngineDisabledByEnv() bool {
 type FontSystem struct {
 	mu sync.Mutex
 
-	faces       []*faceRec // index = Face ID - 1
+	faces       []*faceRec // index = Face ID - 1; nil slots belong to web glyph epochs
+	nextFaceID  uint32     // strictly monotonic global Face ID allocator
 	rasterSpecs rasterSpecTable
 	colorTable  colorFormatTable
+	webGlyph    *webGlyphStore
 	recs        map[recKey]*faceRec
 	fonts       map[fontKey]*parsedFont
 	// cmaps holds the character maps of files checked for coverage (see
@@ -564,6 +566,8 @@ func (fs *FontSystem) Close() {
 	// lock-free readers stop observing specs prior to teardown.
 	psPtr := fs.rasterSpecs.pages.Swap(nil)
 	fs.colorTable.pages.Swap(nil)
+	fs.webGlyph.close()
+	fs.webGlyph = nil
 	if psPtr != nil {
 		for _, page := range *psPtr {
 			if page == nil {

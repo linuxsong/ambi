@@ -304,12 +304,13 @@ func (fs *FontSystem) register(r *faceRec) *faceRec {
 	// Dynamic CoreText fallbacks arrive without an OpenType descriptor
 	// (no width class). Their weight is the query, not the selected face.
 	var requested Weight
+	var k recKey
 	if r.path != "" {
 		fallback := fs.coreText && r.width == 0 && r.data == nil && r.source == nil && r.color == NoColor
 		if fallback {
 			requested = r.weight
 		}
-		k := recKey{r.path, r.index, r.wght, r.opsz, r.oblique, r.syntheticBold}
+		k = recKey{r.path, r.index, r.wght, r.opsz, r.oblique, r.syntheticBold}
 		if old, ok := fs.recs[k]; ok {
 			return fs.withSyntheticBold(old, requested)
 		}
@@ -323,12 +324,18 @@ func (fs *FontSystem) register(r *faceRec) *faceRec {
 				r.weight, r.width = d.weight, d.width
 			}
 		}
+	}
+	id, ok := fs.allocFaceIDLocked()
+	if !ok {
+		return r
+	}
+	if r.path != "" {
 		fs.recs[k] = r
 	}
 	if r.width == 0 {
 		r.width = 5
 	}
-	r.id = uint32(len(fs.faces) + 1)
+	r.id = id
 	fs.faces = append(fs.faces, r)
 	fs.colorTable.publish(r.id, r.color)
 	return fs.withSyntheticBold(r, requested)

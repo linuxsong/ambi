@@ -121,6 +121,9 @@ func (fs *FontSystem) ColorGlyph(face, glyph uint32, size float32) (ColorGlyph, 
 	if fs.ColorFormat(face) != ColorBitmap || !isPositiveFinite(size) || size > maxFontSize {
 		return ColorGlyph{}, false
 	}
+	if spec := fs.rasterSpecs.get(face); spec != nil && spec.web != nil {
+		return spec.web.colorGlyph(face, glyph, size)
+	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.closed || face == 0 || uint64(face) > uint64(len(fs.faces)) {

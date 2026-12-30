@@ -42,6 +42,7 @@ type rasterFaceSpec struct {
 	ct            *ctFace
 	dw            *dwFace
 	ftSpec        *ftFaceSpec
+	web           *webGlyphEpoch
 	colr          *colrTable
 	upem          float64
 	wght          float32
@@ -240,6 +241,9 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
 	}
 	st := &r.states[idx]
+	if spec.web != nil {
+		return spec.web.rasterizeMono(key, &st.ink)
+	}
 	if spec.dw != nil {
 		if st.dw == nil {
 			if !r.retainDW(st, spec) {
@@ -533,6 +537,9 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 	if fs == nil {
 		return 0, 0, 0, 0, false
 	}
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
+		return spec.web.inkBounds(key)
+	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if !fs.validFaceLocked(key.Face) {
@@ -581,6 +588,12 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
 	if mask, offsetX, offsetY, ok, handled := rasterizeBuiltinIcon(key); handled {
 		return mask, offsetX, offsetY, ok
+	}
+	if fs == nil {
+		return nil, 0, 0, false
+	}
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
+		return spec.web.rasterizeMono(key, nil)
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()

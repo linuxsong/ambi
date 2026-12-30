@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea",
-  "expected_spirv_sha256": "4ebf0f1a1df8f6fa118f2dc7864eceb05922462e1f923f369af7de3525a31216",
+  "expected_wgsl_sha256": "01e14990b6d2208d8f0cc90bad540be166be7faf0cf54ce023b14cdb23f1488b",
+  "expected_spirv_sha256": "e0b34edcd28325933ea4d3d2c7f2f21589606d05b93efa8b53cc7b96c1e414a3",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "reflect_args": [
@@ -102,7 +102,7 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "b99b97ed6eb9559033cbe87d218a3d5bd216828b7cbbd51d98ec1469129105a7",
+      "sha256": "ce703cc0f89b2c9f3d1b4e8558e99c5b937c1264ab0f47bd259666d28d4e9d39",
       "registers": [
         "s1",
         "t0",
@@ -116,7 +116,7 @@
           "kind": "sampler",
           "register": "s1",
           "bind_point": 1,
-          "reflect_name": "_17"
+          "reflect_name": "_19"
         },
         {
           "set": 1,
@@ -125,7 +125,7 @@
           "kind": "texture",
           "register": "t0",
           "bind_point": 0,
-          "reflect_name": "_16"
+          "reflect_name": "_18"
         },
         {
           "set": 0,
@@ -134,10 +134,10 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_14"
+          "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "a00309071fb1ad6f0ac2766025e003d9effe2354a769cd3bfb2070151c74c116"
+      "reflect_sha256": "0db6f8ea8bd3df1ed5e1b4edc43ee8c3f00ec805ebdea87913963672cfb80aba"
     },
     {
       "stage": "fragment",
@@ -272,7 +272,7 @@
       "stage": "vertex",
       "entry": "vs_image",
       "file": "vertex_vs_image.hlsl",
-      "sha256": "0e16f6547410fa45487d839cd4903d0c36e026778a6ff090c83e959f00777a90",
+      "sha256": "6a81a9dae32ff4a2ade962085f44a7051d37caa88845fe6b87cbf195b948eb5f",
       "registers": [
         "b0"
       ],

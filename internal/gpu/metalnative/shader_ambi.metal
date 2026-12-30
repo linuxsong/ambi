@@ -312,8 +312,8 @@ metal::float2 erf2_(
     metal::float2 v
 ) {
     metal::float2 s_2 = metal::sign(v);
-    metal::float2 a_1 = metal::min(metal::abs(v), metal::float2(8.0));
-    metal::float2 r1_ = metal::float2(1.0) + ((metal::float2(0.278393) + ((metal::float2(0.230389) + ((metal::float2(0.000972) + (0.078108 * a_1)) * a_1)) * a_1)) * a_1);
+    metal::float2 a_2 = metal::min(metal::abs(v), metal::float2(8.0));
+    metal::float2 r1_ = metal::float2(1.0) + ((metal::float2(0.278393) + ((metal::float2(0.230389) + ((metal::float2(0.000972) + (0.078108 * a_2)) * a_2)) * a_2)) * a_2);
     metal::float2 r2_ = r1_ * r1_;
     return s_2 - (s_2 / (r2_ * r2_));
 }
@@ -361,6 +361,80 @@ metal::float2 mul2_(
     metal::float2 v_1
 ) {
     return metal::float2((m_1.x * v_1.x) + (m_1.y * v_1.y), (m_1.z * v_1.x) + (m_1.w * v_1.y));
+}
+
+float seg_dist(
+    metal::float2 p_5,
+    metal::float2 a_1,
+    metal::float2 b
+) {
+    metal::float2 ab = b - a_1;
+    float denom = metal::dot(ab, ab);
+    if (denom <= 0.0) {
+        return metal::length(p_5 - a_1);
+    }
+    float t = metal::clamp(metal::dot(p_5 - a_1, ab) / denom, 0.0, 1.0);
+    return metal::length(p_5 - (a_1 + (ab * t)));
+}
+
+float srgb_to_linear_ch(
+    float c_1
+) {
+    float x_2 = metal::max(c_1, 0.0);
+    if (x_2 <= 0.04045) {
+        return x_2 / 12.92;
+    }
+    return metal::pow((x_2 + 0.055) / 1.055, 2.4);
+}
+
+float linear_to_srgb_ch(
+    float c_2
+) {
+    float x_3 = metal::clamp(c_2, 0.0, 1.0);
+    if (x_3 <= 0.0031308) {
+        return x_3 * 12.92;
+    }
+    return (1.055 * metal::pow(x_3, 0.41666666)) - 0.055;
+}
+
+metal::float4 apply_image_color_xform(
+    metal::float4 texel_2,
+    uint color_xform
+) {
+    bool local_17 = {};
+    metal::float3 mapped = {};
+    if (!((color_xform == 0u))) {
+        local_17 = !((texel_2.w > 0.0));
+    } else {
+        local_17 = true;
+    }
+    bool _e12 = local_17;
+    if (_e12) {
+        return texel_2;
+    }
+    metal::float3 straight_2 = texel_2.xyz / metal::float3(texel_2.w);
+    float _e18 = srgb_to_linear_ch(straight_2.x);
+    float _e20 = srgb_to_linear_ch(straight_2.y);
+    float _e22 = srgb_to_linear_ch(straight_2.z);
+    metal::float3 lin = metal::float3(_e18, _e20, _e22);
+    mapped = lin;
+    if (color_xform == 1u) {
+        mapped = metal::float3((0.82246196 * lin.x) + (0.17753804 * lin.y), (0.0331942 * lin.x) + (0.9668058 * lin.y), ((0.01708263 * lin.x) + (0.07239744 * lin.y)) + (0.91051996 * lin.z));
+    } else {
+        if (color_xform == 2u) {
+            mapped = metal::float3((1.2249402 * lin.x) - (0.22494018 * lin.y), (-0.04205695 * lin.x) + (1.0420569 * lin.y), ((-0.01963755 * lin.x) - (0.07863605 * lin.y)) + (1.0982736 * lin.z));
+        } else {
+            return texel_2;
+        }
+    }
+    float _e82 = mapped.x;
+    float _e83 = linear_to_srgb_ch(_e82);
+    float _e85 = mapped.y;
+    float _e86 = linear_to_srgb_ch(_e85);
+    float _e88 = mapped.z;
+    float _e89 = linear_to_srgb_ch(_e88);
+    metal::float3 out_rgb = metal::float3(_e83, _e86, _e89);
+    return metal::float4(out_rgb * texel_2.w, texel_2.w);
 }
 
 struct vs_quadInput {
@@ -441,10 +515,10 @@ vertex vs_quadOutput vs_quad(
     metal::float2 _e68 = lo;
     metal::float2 center = _e68 + half_1;
     metal::float2 _e70 = corner(vi);
-    metal::float2 p_5 = center + (((_e70 * 2.0) - metal::float2(1.0)) * (half_1 + metal::float2(1.0)));
-    metal::float4 _e83 = to_clip(p_5, viewport);
+    metal::float2 p_6 = center + (((_e70 * 2.0) - metal::float2(1.0)) * (half_1 + metal::float2(1.0)));
+    metal::float4 _e83 = to_clip(p_6, viewport);
     o.pos = _e83;
-    o.local = p_5 - center;
+    o.local = p_6 - center;
     if (params.x >= 2.0) {
         o.half_size = full_half;
     } else {
@@ -486,11 +560,11 @@ fragment fs_quadOutput fs_quad(
     if (in.params.x >= 2.0) {
         float r_2 = in.half_size.x;
         metal::float2 dxy = metal::abs(in.pos.xy - in.params.zw);
-        float a_2 = metal::max(dxy.x, dxy.y);
-        float b = metal::min(dxy.x, dxy.y);
+        float a_3 = metal::max(dxy.x, dxy.y);
+        float b_1 = metal::min(dxy.x, dxy.y);
         outer_d = -(r_2);
-        if (a_2 > 0.0) {
-            outer_d = (a_2 - r_2) + ((b * b) / (metal::sqrt((a_2 * a_2) + (b * b)) + a_2));
+        if (a_3 > 0.0) {
+            outer_d = (a_3 - r_2) + ((b_1 * b_1) / (metal::sqrt((a_3 * a_3) + (b_1 * b_1)) + a_3));
         }
         float _e35 = outer_d;
         outer = metal::clamp(0.5 - _e35, 0.0, 1.0);
@@ -519,14 +593,14 @@ fragment fs_quadOutput fs_quad(
     float _e106 = inner;
     metal::float3 pm = metal::mix(in.border.xyz * in.border.w, in.fill.xyz * in.fill.w, _e106);
     float _e112 = inner;
-    float a_3 = metal::mix(in.border.w, in.fill.w, _e112);
+    float a_4 = metal::mix(in.border.w, in.fill.w, _e112);
     float _e114 = outer;
     float _e119 = clip_mask_chain(in.pos.xy, in.params.y, mask_tex);
     float cover = _e114 * _e119;
-    if ((a_3 * cover) <= 0.0) {
+    if ((a_4 * cover) <= 0.0) {
         return fs_quadOutput { metal::float4(0.0) };
     }
-    return fs_quadOutput { metal::float4(pm / metal::float3(a_3), a_3 * cover) };
+    return fs_quadOutput { metal::float4(pm / metal::float3(a_4), a_4 * cover) };
 }
 
 
@@ -671,8 +745,8 @@ fragment fs_grad_maskOutput fs_grad_mask(
     const GradMaskOut in_3 = { pos_3, varyings_6.uv, varyings_6.local, varyings_6.grad, varyings_6.c0_, varyings_6.c1_, varyings_6.clip_idx };
     metal::float4 _e6 = tex.read(metal::uint2(naga_f2i32(metal::floor(in_3.uv))), 0);
     float coverage_1 = _e6.x;
-    float t = metal::clamp((in_3.grad.x + (in_3.local.x * in_3.grad.y)) + (in_3.local.y * in_3.grad.z), 0.0, 1.0);
-    metal::float4 pm_1 = metal::mix(in_3.c0_, in_3.c1_, t);
+    float t_1 = metal::clamp((in_3.grad.x + (in_3.local.x * in_3.grad.y)) + (in_3.local.y * in_3.grad.z), 0.0, 1.0);
+    metal::float4 pm_1 = metal::mix(in_3.c0_, in_3.c1_, t_1);
     float _e34 = clip_mask_chain(in_3.pos.xy, in_3.clip_idx, mask_tex);
     float weight = (coverage_1 * in_3.grad.w) * _e34;
     return fs_grad_maskOutput { pm_1 * weight };
@@ -735,11 +809,11 @@ fragment fs_shadowOutput fs_shadow(
     float a = 0.0;
     int i = 0;
     metal::float2 half_3 = in_4.rect.zw * 0.5;
-    metal::float2 p_6 = in_4.pos.xy - (in_4.rect.xy + half_3);
+    metal::float2 p_7 = in_4.pos.xy - (in_4.rect.xy + half_3);
     float sigma_2 = in_4.params.x;
     metal::float4 radii_6 = metal::clamp(in_4.radii, metal::float4(0.0), metal::float4(metal::max(metal::min(in_4.rect.z, in_4.rect.w), 0.0)));
-    float low = p_6.y - half_3.y;
-    float high = p_6.y + half_3.y;
+    float low = p_7.y - half_3.y;
+    float high = p_7.y + half_3.y;
     float start_2 = metal::clamp(-3.0 * sigma_2, low, high);
     float end_2 = metal::clamp(3.0 * sigma_2, low, high);
     float step_1 = (end_2 - start_2) / 4.0;
@@ -762,7 +836,7 @@ fragment fs_shadowOutput fs_shadow(
         {
             float _e51 = a;
             float _e54 = y;
-            float _e56 = shadow_x(p_6.x, p_6.y - _e54, sigma_2, radii_6, half_3);
+            float _e56 = shadow_x(p_7.x, p_7.y - _e54, sigma_2, radii_6, half_3);
             float _e57 = y;
             float _e58 = gaussian(_e57, sigma_2);
             a = _e51 + ((_e56 * _e58) * step_1);
@@ -775,6 +849,10 @@ fragment fs_shadowOutput fs_shadow(
     a = metal::clamp(_e67, 0.0, 1.0) * _e75;
     float _e81 = a;
     return fs_shadowOutput { metal::float4(in_4.color.xyz, in_4.color.w * _e81) };
+}
+
+uint naga_f2u32(float value) {
+    return static_cast<uint>(metal::clamp(value, 0.0, 4294967000.0));
 }
 
 
@@ -807,27 +885,44 @@ vertex vs_imageOutput vs_image(
     const auto clamp_uv = varyings_9.clamp_uv;
     const auto xform = varyings_9.xform;
     ImageOut o_4 = {};
-    if (params_2.w == 0.0) {
-        metal::float2 _e16 = corner(vi_4);
-        metal::float4 _e23 = to_clip((rect_4.xy - metal::float2(1.0)) + (_e16 * (rect_4.zw + metal::float2(2.0))), viewport);
-        o_4.pos = _e23;
+    bool has_affine = (naga_f2u32(params_2.z) & 32u) != 0u;
+    if (!(has_affine)) {
+        metal::float2 _e20 = corner(vi_4);
+        metal::float4 _e27 = to_clip((rect_4.xy - metal::float2(1.0)) + (_e20 * (rect_4.zw + metal::float2(2.0))), viewport);
+        o_4.pos = _e27;
         o_4.inv = metal::float4(1.0, 0.0, 0.0, 1.0);
     } else {
-        metal::float2 p00_ = rect_4.xy;
-        metal::float2 p10_ = rect_4.xy + (metal::float2(xform.x, xform.z) * rect_4.z);
-        metal::float2 p01_ = rect_4.xy + (metal::float2(xform.y, xform.w) * rect_4.w);
-        metal::float2 p11_ = (p10_ + p01_) - rect_4.xy;
-        metal::float2 min_p = metal::min(metal::min(p00_, p10_), metal::min(p01_, p11_)) - metal::float2(1.0);
-        metal::float2 max_p = metal::max(metal::max(p00_, p10_), metal::max(p01_, p11_)) + metal::float2(1.0);
-        metal::float2 _e61 = corner(vi_4);
-        metal::float4 _e65 = to_clip(min_p + (_e61 * (max_p - min_p)), viewport);
-        o_4.pos = _e65;
         float det = (xform.x * xform.w) - (xform.y * xform.z);
         if (metal::abs(det) < 0.00000011920929) {
             o_4.pos = metal::float4(2.0, 2.0, 0.0, 1.0);
             o_4.inv = metal::float4(1.0, 0.0, 0.0, 1.0);
         } else {
-            o_4.inv = metal::float4(xform.w, -(xform.y), -(xform.z), xform.x) / metal::float4(det);
+            metal::float4 inv = metal::float4(xform.w, -(xform.y), -(xform.z), xform.x) / metal::float4(det);
+            float pad_x = metal::length(inv.xy);
+            float pad_y = metal::length(inv.zw);
+            uint m_mask = naga_f2u32(params_2.z) & 15u;
+            float lx0_ = ((m_mask & 1u) != 0u) ? radii_2.x : metal::min(radii_2.x, -(pad_x));
+            float lx1_ = ((m_mask & 2u) != 0u) ? radii_2.z : metal::max(radii_2.z, rect_4.z + pad_x);
+            float ly0_ = ((m_mask & 4u) != 0u) ? radii_2.y : metal::min(radii_2.y, -(pad_y));
+            float ly1_ = ((m_mask & 8u) != 0u) ? radii_2.w : metal::max(radii_2.w, rect_4.w + pad_y);
+            metal::float2 bx = metal::float2(xform.x, xform.z);
+            metal::float2 by = metal::float2(xform.y, xform.w);
+            metal::float2 p00_ = (rect_4.xy + (bx * lx0_)) + (by * ly0_);
+            metal::float2 p10_ = (rect_4.xy + (bx * lx1_)) + (by * ly0_);
+            metal::float2 p01_ = (rect_4.xy + (bx * lx0_)) + (by * ly1_);
+            metal::float2 p11_ = (rect_4.xy + (bx * lx1_)) + (by * ly1_);
+            metal::float2 w00_ = rect_4.xy;
+            metal::float2 w10_ = rect_4.xy + (bx * rect_4.z);
+            metal::float2 w01_ = rect_4.xy + (by * rect_4.w);
+            metal::float2 w11_ = (w10_ + w01_) - rect_4.xy;
+            metal::float2 whole_min = metal::min(metal::min(w00_, w10_), metal::min(w01_, w11_)) - metal::float2(2.0);
+            metal::float2 whole_max = metal::max(metal::max(w00_, w10_), metal::max(w01_, w11_)) + metal::float2(2.0);
+            metal::float2 min_p = metal::max(metal::min(metal::min(p00_, p10_), metal::min(p01_, p11_)) - metal::float2(1.0), whole_min);
+            metal::float2 max_p = metal::min(metal::max(metal::max(p00_, p10_), metal::max(p01_, p11_)) + metal::float2(1.0), whole_max);
+            metal::float2 _e176 = corner(vi_4);
+            metal::float4 _e180 = to_clip(min_p + (_e176 * (max_p - min_p)), viewport);
+            o_4.pos = _e180;
+            o_4.inv = inv;
         }
     }
     o_4.rect = rect_4;
@@ -835,8 +930,8 @@ vertex vs_imageOutput vs_image(
     o_4.params = params_2;
     o_4.src_uv = src_uv;
     o_4.clamp_uv = clamp_uv;
-    ImageOut _e103 = o_4;
-    const auto _tmp = _e103;
+    ImageOut _e187 = o_4;
+    const auto _tmp = _e187;
     return vs_imageOutput { _tmp.pos, _tmp.rect, _tmp.radii, _tmp.params, _tmp.src_uv, _tmp.clamp_uv, _tmp.inv };
 }
 
@@ -862,32 +957,137 @@ fragment fs_imageOutput fs_image(
     const ImageOut in_5 = { pos_5, varyings_10.rect, varyings_10.radii, varyings_10.params, varyings_10.src_uv, varyings_10.clamp_uv, varyings_10.inv };
     metal::float2 local_4 = {};
     float edge = {};
-    if (in_5.params.w == 0.0) {
+    bool local_5 = {};
+    bool local_6 = {};
+    bool local_7 = {};
+    bool local_8 = {};
+    bool local_9 = {};
+    bool local_10 = {};
+    bool local_11 = {};
+    bool local_12 = {};
+    bool local_13 = {};
+    bool local_14 = {};
+    metal::float4 texel = {};
+    uint flags = naga_f2u32(in_5.params.z);
+    bool has_affine_1 = (flags & 32u) != 0u;
+    uint color_xform_1 = (flags >> 6u) & 15u;
+    if (!(has_affine_1)) {
         local_4 = in_5.pos.xy - in_5.rect.xy;
-        metal::float2 _e12 = local_4;
-        float _e16 = sd_round_rect4_(_e12, in_5.rect.zw, in_5.radii);
-        edge = metal::clamp(0.5 - _e16, 0.0, 1.0);
+        metal::float2 _e20 = local_4;
+        float _e24 = sd_round_rect4_(_e20, in_5.rect.zw, in_5.radii);
+        edge = metal::clamp(0.5 - _e24, 0.0, 1.0);
     } else {
-        metal::float2 _e28 = mul2_(in_5.inv, in_5.pos.xy - in_5.rect.xy);
-        local_4 = _e28;
-        float rx = metal::max(metal::length(in_5.inv.xy), 0.000001);
-        float ry = metal::max(metal::length(in_5.inv.zw), 0.000001);
-        float _e40 = local_4.x;
-        float _e43 = local_4.x;
-        float dx = metal::max(-(_e40), _e43 - in_5.rect.z) / rx;
-        float _e50 = local_4.y;
-        float _e53 = local_4.y;
-        float dy = metal::max(-(_e50), _e53 - in_5.rect.w) / ry;
-        float dist_1 = metal::length(metal::float2(metal::max(dx, 0.0), metal::max(dy, 0.0))) + metal::min(metal::max(dx, dy), 0.0);
-        edge = metal::clamp(0.5 - dist_1, 0.0, 1.0);
+        metal::float2 _e36 = mul2_(in_5.inv, in_5.pos.xy - in_5.rect.xy);
+        local_4 = _e36;
+        uint m_mask_1 = flags & 15u;
+        if (!(((m_mask_1 & 1u) == 0u))) {
+            float _e47 = local_4.x;
+            local_5 = _e47 >= in_5.radii.x;
+        } else {
+            local_5 = true;
+        }
+        bool _e52 = local_5;
+        if (_e52) {
+            if (!(((m_mask_1 & 2u) == 0u))) {
+                float _e63 = local_4.x;
+                local_7 = _e63 < in_5.radii.z;
+            } else {
+                local_7 = true;
+            }
+            bool _e68 = local_7;
+            local_6 = _e68;
+        } else {
+            local_6 = false;
+        }
+        bool _e70 = local_6;
+        if (_e70) {
+            if (!(((m_mask_1 & 4u) == 0u))) {
+                float _e81 = local_4.y;
+                local_9 = _e81 >= in_5.radii.y;
+            } else {
+                local_9 = true;
+            }
+            bool _e86 = local_9;
+            local_8 = _e86;
+        } else {
+            local_8 = false;
+        }
+        bool _e88 = local_8;
+        if (_e88) {
+            if (!(((m_mask_1 & 8u) == 0u))) {
+                float _e99 = local_4.y;
+                local_11 = _e99 < in_5.radii.w;
+            } else {
+                local_11 = true;
+            }
+            bool _e104 = local_11;
+            local_10 = _e104;
+        } else {
+            local_10 = false;
+        }
+        bool owned = local_10;
+        if (!(owned)) {
+            return fs_imageOutput { metal::float4(0.0) };
+        }
+        float inv_det = (in_5.inv.x * in_5.inv.w) - (in_5.inv.y * in_5.inv.z);
+        if (!((metal::abs(inv_det) > 0.0))) {
+            return fs_imageOutput { metal::float4(0.0) };
+        }
+        metal::float4 m_2 = metal::float4(in_5.inv.w, -(in_5.inv.y), -(in_5.inv.z), in_5.inv.x) / metal::float4(inv_det);
+        metal::float2 q0_ = in_5.rect.xy;
+        metal::float2 q1_ = q0_ + (metal::float2(m_2.x, m_2.z) * in_5.rect.z);
+        metal::float2 q3_ = q0_ + (metal::float2(m_2.y, m_2.w) * in_5.rect.w);
+        metal::float2 q2_ = q1_ + (q3_ - q0_);
+        metal::float2 p_8 = in_5.pos.xy;
+        float _e160 = seg_dist(p_8, q0_, q1_);
+        float _e161 = seg_dist(p_8, q1_, q2_);
+        float _e162 = seg_dist(p_8, q2_, q3_);
+        float _e163 = seg_dist(p_8, q3_, q0_);
+        float d_edge = metal::min(metal::min(_e160, _e161), metal::min(_e162, _e163));
+        float s_3 = (inv_det > 0.0) ? 1.0 : -1.0;
+        metal::float2 e0_ = q1_ - q0_;
+        metal::float2 e1_ = q2_ - q1_;
+        metal::float2 e2_ = q3_ - q2_;
+        metal::float2 e3_ = q0_ - q3_;
+        float c0_1 = (e0_.x * (p_8.y - q0_.y)) - (e0_.y * (p_8.x - q0_.x));
+        float c1_1 = (e1_.x * (p_8.y - q1_.y)) - (e1_.y * (p_8.x - q1_.x));
+        float c2_ = (e2_.x * (p_8.y - q2_.y)) - (e2_.y * (p_8.x - q2_.x));
+        float c3_ = (e3_.x * (p_8.y - q3_.y)) - (e3_.y * (p_8.x - q3_.x));
+        if ((s_3 * c0_1) >= 0.0) {
+            local_12 = (s_3 * c1_1) >= 0.0;
+        } else {
+            local_12 = false;
+        }
+        bool _e229 = local_12;
+        if (_e229) {
+            local_13 = (s_3 * c2_) >= 0.0;
+        } else {
+            local_13 = false;
+        }
+        bool _e236 = local_13;
+        if (_e236) {
+            local_14 = (s_3 * c3_) >= 0.0;
+        } else {
+            local_14 = false;
+        }
+        bool inside = local_14;
+        float signed_dist = inside ? -(d_edge) : d_edge;
+        edge = metal::clamp(0.5 - signed_dist, 0.0, 1.0);
     }
-    metal::float2 _e76 = local_4;
-    metal::float2 raw_uv = in_5.src_uv.xy + ((_e76 / in_5.rect.zw) * (in_5.src_uv.zw - in_5.src_uv.xy));
+    metal::float2 _e253 = local_4;
+    metal::float2 raw_uv = in_5.src_uv.xy + ((_e253 / in_5.rect.zw) * (in_5.src_uv.zw - in_5.src_uv.xy));
     metal::float2 uv_2 = metal::clamp(raw_uv, in_5.clamp_uv.xy, in_5.clamp_uv.zw);
-    metal::float4 texel_1 = tex.sample(samp, uv_2, metal::level(0.0));
-    float _e96 = edge;
-    float _e104 = clip_mask_chain(in_5.pos.xy, in_5.params.y, mask_tex);
-    return fs_imageOutput { texel_1 * ((_e96 * in_5.params.x) * _e104) };
+    metal::float4 _e272 = tex.sample(samp, uv_2, metal::level(0.0));
+    texel = _e272;
+    if (color_xform_1 != 0u) {
+        metal::float4 _e276 = texel;
+        metal::float4 _e277 = apply_image_color_xform(_e276, color_xform_1);
+        texel = _e277;
+    }
+    metal::float4 _e278 = texel;
+    float _e279 = edge;
+    float _e287 = clip_mask_chain(in_5.pos.xy, in_5.params.y, mask_tex);
+    return fs_imageOutput { _e278 * ((_e279 * in_5.params.x) * _e287) };
 }
 
 
@@ -920,12 +1120,12 @@ vertex vs_layerOutput vs_layer(
     const auto persp = varyings_11.persp;
     LayerOut o_5 = {};
     metal::float2 _e10 = corner(vi_5);
-    metal::float2 p_7 = (rect_5.xy - metal::float2(1.0)) + (_e10 * (rect_5.zw + metal::float2(2.0)));
+    metal::float2 p_9 = (rect_5.xy - metal::float2(1.0)) + (_e10 * (rect_5.zw + metal::float2(2.0)));
     o_5.rect = rect_5;
     o_5.src = src;
     o_5.params = params_3;
     if (src.w == 0.0) {
-        metal::float2 _e28 = mul2_(m, p_7 - params_3.xy);
+        metal::float2 _e28 = mul2_(m, p_9 - params_3.xy);
         metal::float4 _e30 = to_clip(params_3.xy + _e28, viewport);
         o_5.pos = _e30;
         o_5.inv = metal::float4(m.w, -(m.y), -(m.z), m.x) / metal::float4((m.x * m.w) - (m.y * m.z));
@@ -936,7 +1136,7 @@ vertex vs_layerOutput vs_layer(
     metal::float3 r0_ = metal::float3(m.x, m.y, persp.x);
     metal::float3 r1_1 = metal::float3(m.z, m.w, persp.y);
     metal::float3 r2_1 = metal::float3(persp.z, persp.w, src.z);
-    metal::float3 d_4 = metal::float3(p_7 - params_3.xy, 1.0);
+    metal::float3 d_4 = metal::float3(p_9 - params_3.xy, 1.0);
     metal::float3 h = metal::float3(metal::dot(r0_, d_4), metal::dot(r1_1, d_4), metal::dot(r2_1, d_4));
     float _e80 = viewport.size.x;
     float _e95 = viewport.size.y;
@@ -944,16 +1144,16 @@ vertex vs_layerOutput vs_layer(
     metal::float3 peak = metal::max(metal::max(metal::abs(r0_), metal::abs(r1_1)), metal::abs(r2_1));
     float largest = metal::max(metal::max(peak.x, peak.y), peak.z);
     float divisor = as_type<float>(as_type<uint>(metal::max(1.0, largest * 0.00000000023283064)) & 2139095040u);
-    metal::float3 a_4 = r0_ / metal::float3(divisor);
-    metal::float3 b_1 = r1_1 / metal::float3(divisor);
-    metal::float3 c_1 = r2_1 / metal::float3(divisor);
-    metal::float3 c0_1 = metal::cross(b_1, c_1);
-    metal::float3 c1_1 = metal::cross(c_1, a_4);
-    metal::float3 c2_ = metal::cross(a_4, b_1);
-    float det_1 = metal::dot(a_4, c0_1);
-    o_5.inv0_ = metal::float3(c0_1.x, c1_1.x, c2_.x) / metal::float3(det_1);
-    o_5.inv1_ = metal::float3(c0_1.y, c1_1.y, c2_.y) / metal::float3(det_1);
-    o_5.inv2_ = metal::float3(c0_1.z, c1_1.z, c2_.z) / metal::float3(det_1);
+    metal::float3 a_5 = r0_ / metal::float3(divisor);
+    metal::float3 b_2 = r1_1 / metal::float3(divisor);
+    metal::float3 c_3 = r2_1 / metal::float3(divisor);
+    metal::float3 c0_2 = metal::cross(b_2, c_3);
+    metal::float3 c1_2 = metal::cross(c_3, a_5);
+    metal::float3 c2_1 = metal::cross(a_5, b_2);
+    float det_1 = metal::dot(a_5, c0_2);
+    o_5.inv0_ = metal::float3(c0_2.x, c1_2.x, c2_1.x) / metal::float3(det_1);
+    o_5.inv1_ = metal::float3(c0_2.y, c1_2.y, c2_1.y) / metal::float3(det_1);
+    o_5.inv2_ = metal::float3(c0_2.z, c1_2.z, c2_1.z) / metal::float3(det_1);
     LayerOut _e150 = o_5;
     const auto _tmp = _e150;
     return vs_layerOutput { _tmp.pos, _tmp.rect, _tmp.src, _tmp.inv, _tmp.params, _tmp.inv0_, _tmp.inv1_, _tmp.inv2_ };
@@ -981,9 +1181,9 @@ fragment fs_layerOutput fs_layer(
 ) {
     const LayerOut in_6 = { pos_6, varyings_12.rect, varyings_12.src, varyings_12.inv, varyings_12.params, varyings_12.inv0_, varyings_12.inv1_, varyings_12.inv2_ };
     metal::float2 s = {};
-    metal::float4 texel = {};
-    bool local_5 = {};
-    bool local_6 = {};
+    metal::float4 texel_1 = {};
+    bool local_15 = {};
+    bool local_16 = {};
     metal::float2 d_5 = in_6.pos.xy - in_6.params.xy;
     metal::float2 _e9 = mul2_(in_6.inv, d_5);
     s = in_6.pos.xy + (_e9 - d_5);
@@ -996,32 +1196,32 @@ fragment fs_layerOutput fs_layer(
         s = in_6.params.xy + (metal::float2(metal::dot(in_6.inv0_, q_1), metal::dot(in_6.inv1_, q_1)) / metal::float2(sw));
     }
     metal::float2 _e36 = s;
-    metal::float2 t_1 = metal::clamp((_e36 - in_6.rect.xy) + in_6.src.xy, in_6.src.xy - metal::float2(0.5), (in_6.src.xy + in_6.rect.zw) + metal::float2(0.5));
+    metal::float2 t_2 = metal::clamp((_e36 - in_6.rect.xy) + in_6.src.xy, in_6.src.xy - metal::float2(0.5), (in_6.src.xy + in_6.rect.zw) + metal::float2(0.5));
     if (in_6.src.w == 0.0) {
-        local_5 = metal::all(in_6.inv == metal::float4(1.0, 0.0, 0.0, 1.0));
+        local_15 = metal::all(in_6.inv == metal::float4(1.0, 0.0, 0.0, 1.0));
     } else {
-        local_5 = false;
+        local_15 = false;
     }
-    bool _e73 = local_5;
+    bool _e73 = local_15;
     if (_e73) {
         metal::float2 _e74 = s;
         if (!(metal::any(_e74 < in_6.rect.xy))) {
             metal::float2 _e82 = s;
-            local_6 = metal::any(_e82 >= (in_6.rect.xy + in_6.rect.zw));
+            local_16 = metal::any(_e82 >= (in_6.rect.xy + in_6.rect.zw));
         } else {
-            local_6 = true;
+            local_16 = true;
         }
-        bool _e91 = local_6;
+        bool _e91 = local_16;
         if (_e91) {
             return fs_layerOutput { metal::float4(0.0) };
         }
-        metal::float4 _e98 = tex.read(metal::uint2(naga_f2i32(metal::floor(t_1))), 0);
-        texel = _e98;
+        metal::float4 _e98 = tex.read(metal::uint2(naga_f2i32(metal::floor(t_2))), 0);
+        texel_1 = _e98;
     } else {
-        metal::float4 _e106 = tex.sample(samp, t_1 / static_cast<metal::float2>(metal::uint2(tex.get_width(), tex.get_height())), metal::level(0.0));
-        texel = _e106;
+        metal::float4 _e106 = tex.sample(samp, t_2 / static_cast<metal::float2>(metal::uint2(tex.get_width(), tex.get_height())), metal::level(0.0));
+        texel_1 = _e106;
     }
-    metal::float4 _e107 = texel;
+    metal::float4 _e107 = texel_1;
     float _e114 = clip_mask_chain(in_6.pos.xy, in_6.params.w, mask_tex);
     return fs_layerOutput { _e107 * (in_6.params.z * _e114) };
 }

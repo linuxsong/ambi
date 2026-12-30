@@ -17,7 +17,7 @@ var (
 // against ExpectedWGSLSHA256 and ExpectedWebGL2ShadersJSSHA256 so pure-Go CI
 // catches accidental drift without invoking Rust/naga.
 func TestWebGL2ShadersAssetsAndDigests(t *testing.T) {
-	const wantWGSL = "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea"
+	const wantWGSL = "01e14990b6d2208d8f0cc90bad540be166be7faf0cf54ce023b14cdb23f1488b"
 	if ExpectedWGSLSHA256 != wantWGSL {
 		t.Fatalf("ExpectedWGSLSHA256 = %q, want %q", ExpectedWGSLSHA256, wantWGSL)
 	}

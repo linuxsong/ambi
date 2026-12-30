@@ -65,7 +65,7 @@ func openCountingVulkanContext(tb testing.TB, maxInFlight int) (*Context, *vulka
 
 func submitVulkanContinuousFrame(t *testing.T, c *Context, view webgpu.TextureView, width, height int, sc *scene.Scene) {
 	t.Helper()
-	if err := c.prepare(sc, nil, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, nil, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	enc := c.draw.CreateCommandEncoder()

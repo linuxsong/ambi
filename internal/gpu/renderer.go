@@ -248,7 +248,7 @@ func (c *Context) frameUploads(s *frameUploadSlot) [7]instanceUpload {
 	}
 }
 
-func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, height int, format webgpu.TextureFormat) (err error) {
+func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, height int, format webgpu.TextureFormat, workingSpace webgpu.SurfaceColorSpace) (err error) {
 	if c.closed {
 		return ErrClosed
 	}
@@ -273,9 +273,9 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	}
 	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
 	buildFrame := func() (bool, error) {
-		f, bErr := c.buildCommands(sc, raster, bucketizer, width, height)
+		f, bErr := c.buildCommands(sc, raster, bucketizer, width, height, workingSpace)
 		if errors.Is(bErr, errMaskPagesFull) && c.trimMaskCache(true) {
-			f, bErr = c.buildCommands(sc, raster, bucketizer, width, height)
+			f, bErr = c.buildCommands(sc, raster, bucketizer, width, height, workingSpace)
 		}
 		return f, bErr
 	}
@@ -427,7 +427,7 @@ func glyphKey(g *scene.Glyph, bucketizer scene.GlyphToneBucketizer) (scene.Glyph
 // a layer go to its page pass, moved into the page; the layer is
 // composited where it ends (see layer.go). It reports full when the glyph
 // atlas ran out of space at its maximum size.
-func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, width, height int) (full bool, err error) {
+func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, width, height int, workingSpace webgpu.SurfaceColorSpace) (full bool, err error) {
 	c.quadData = c.quadData[:0]
 	c.glyphData = c.glyphData[:0]
 	c.shadowData = c.shadowData[:0]
@@ -600,7 +600,7 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 				if img.Extent().Empty() || !(img.Opacity > 0) {
 					continue
 				}
-				if err := c.buildImageCmd(&t, img, width, height); err != nil {
+				if err := c.buildImageCmd(&t, img, width, height, workingSpace); err != nil {
 					return false, err
 				}
 			}
@@ -779,7 +779,7 @@ func (c *Context) buildGradMaskCmd(sc *scene.Scene, t *drawTarget, cmd scene.Cmd
 	return nil
 }
 
-func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disableBatching bool) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
+func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disableBatching bool, workingSpace webgpu.SurfaceColorSpace) (inst imageInstance, batchBox, clipBoxMask clipBox, extraSlack float64, barrier, ok bool) {
 	texW, texH := float64(e.extent.Width), float64(e.extent.Height)
 	sx0, sy0, sx1, sy1 := 0.0, 0.0, texW, texH
 	if img.SrcRect != (scene.Rect{}) {
@@ -795,6 +795,7 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 		}
 	}
 	nearest := img.Filter == scene.FilterNearest
+	colorXform := resolveImageColorXform(img.ColorSpace, workingSpace)
 	cMinU, cMaxU := clampAxisUV(sx0, sx1, texW, nearest)
 	cMinV, cMaxV := clampAxisUV(sy0, sy1, texH, nearest)
 	srcUV := [4]float32{float32(sx0 / texW), float32(sy0 / texH), float32(sx1 / texW), float32(sy1 / texH)}
@@ -802,10 +803,6 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 
 	b := img.Bounds
 	rect := [4]float32{b.X + dx, b.Y + dy, b.W, b.H}
-	var nearestF float32
-	if nearest {
-		nearestF = 1
-	}
 
 	if !img.HasAffine {
 		if !scene.ImageRectSafe(scene.Rect{X: rect[0], Y: rect[1], W: rect[2], H: rect[3]}) {
@@ -818,7 +815,7 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 		inst = imageInstance{
 			rect:    rect,
 			radii:   scene.NormalizeRadii(b, img.Radii),
-			params:  [4]float32{min(img.Opacity, 1), -1, nearestF, 0},
+			params:  [4]float32{min(img.Opacity, 1), -1, encodeImageFlags(0, nearest, false, colorXform), 0},
 			srcUV:   srcUV,
 			clampUV: clampUV,
 			xform:   [4]float32{1, 0, 0, 1},
@@ -827,13 +824,15 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 		return inst, clipBox{x0, y0, x1, y1}, rectBox(rect[0], rect[1], rect[2], rect[3], 1), 0, rBarrier, true
 	}
 
-	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, img.Affine)
+	localBounds := [4]float32{0, 0, rect[2], rect[3]}
+	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, localBounds, img.Affine, 0)
 	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
 	}
 	inst = imageInstance{
 		rect:    rect,
-		params:  [4]float32{min(img.Opacity, 1), -1, nearestF, 1},
+		radii:   localBounds,
+		params:  [4]float32{min(img.Opacity, 1), -1, encodeImageFlags(0, nearest, true, colorXform), 0},
 		srcUV:   srcUV,
 		clampUV: clampUV,
 		xform:   img.Affine,

@@ -16,7 +16,7 @@ struct _11
 };
 
 static const float2 _27[6] = { 0.0f.xx, float2(1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, 1.0f), float2(1.0f, 0.0f), 1.0f.xx };
-static const _11 _96 = { 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx };
+static const _11 _101 = { 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx, 0.0f.xxxx };
 
 cbuffer _15_14 : register(b0)
 {
@@ -73,42 +73,56 @@ float4 _38(float2 _37)
 
 void vert_main()
 {
-    _11 _94 = _96;
-    if (_70.w == 0.0f)
+    _11 _99 = _101;
+    if (!((uint(clamp(_70.z, 0.0f, 4294967040.0f)) & 32u) != 0u))
     {
-        _94._m0 = _38((_65.xy - 1.0f.xx) + (_19(uint(gl_VertexIndex)) * (_65.zw + 2.0f.xx)));
-        _94._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
+        _99._m0 = _38((_65.xy - 1.0f.xx) + (_19(uint(gl_VertexIndex)) * (_65.zw + 2.0f.xx)));
+        _99._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
     }
     else
     {
-        float2 _122 = _65.xy + (float2(_76.xz) * _65.z);
-        float2 _129 = _65.xy + (float2(_76.yw) * _65.w);
-        float2 _132 = (_122 + _129) - _65.xy;
-        float2 _136 = min(min(_65.xy, _122), min(_129, _132)) - 1.0f.xx;
-        _94._m0 = _38(_136 + (_19(uint(gl_VertexIndex)) * ((max(max(_65.xy, _122), max(_129, _132)) + 1.0f.xx) - _136)));
-        float _153 = (_76.x * _76.w) - (_76.y * _76.z);
-        if (abs(_153) < 1.1920928955078125e-07f)
+        float _131 = (_76.x * _76.w) - (_76.y * _76.z);
+        if (abs(_131) < 1.1920928955078125e-07f)
         {
-            _94._m0 = float4(2.0f, 2.0f, 0.0f, 1.0f);
-            _94._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
+            _99._m0 = float4(2.0f, 2.0f, 0.0f, 1.0f);
+            _99._m6 = float4(1.0f, 0.0f, 0.0f, 1.0f);
         }
         else
         {
-            _94._m6 = float4(_76.w, -_76.y, -_76.z, _76.x) / _153.xxxx;
+            float4 _147 = float4(_76.w, -_76.y, -_76.z, _76.x) / _131.xxxx;
+            float _149 = length(_147.xy);
+            float _151 = length(_147.zw);
+            uint _155 = uint(clamp(_70.z, 0.0f, 4294967040.0f)) & 15u;
+            float _162 = ((_155 & 1u) != 0u) ? _68.x : min(_68.x, -_149);
+            float _170 = ((_155 & 2u) != 0u) ? _68.z : max(_68.z, _65.z + _149);
+            float _177 = ((_155 & 4u) != 0u) ? _68.y : min(_68.y, -_151);
+            float _185 = ((_155 & 8u) != 0u) ? _68.w : max(_68.w, _65.w + _151);
+            float2 _188 = float2(_76.xz);
+            float2 _191 = float2(_76.yw);
+            float2 _196 = (_65.xy + (_188 * _162)) + (_191 * _177);
+            float2 _201 = (_65.xy + (_188 * _170)) + (_191 * _177);
+            float2 _206 = (_65.xy + (_188 * _162)) + (_191 * _185);
+            float2 _211 = (_65.xy + (_188 * _170)) + (_191 * _185);
+            float2 _216 = _65.xy + (_188 * _65.z);
+            float2 _220 = _65.xy + (_191 * _65.w);
+            float2 _223 = (_216 + _220) - _65.xy;
+            float2 _236 = max(min(min(_196, _201), min(_206, _211)) - 1.0f.xx, min(min(_65.xy, _216), min(_220, _223)) - 2.0f.xx);
+            _99._m0 = _38(_236 + (_19(uint(gl_VertexIndex)) * (min(max(max(_196, _201), max(_206, _211)) + 1.0f.xx, max(max(_65.xy, _216), max(_220, _223)) + 2.0f.xx) - _236)));
+            _99._m6 = _147;
         }
     }
-    _94._m1 = _65;
-    _94._m2 = _68;
-    _94._m3 = _70;
-    _94._m4 = _72;
-    _94._m5 = _74;
-    gl_Position = _94._m0;
-    _80 = _94._m1;
-    _81 = _94._m2;
-    _82 = _94._m3;
-    _83 = _94._m4;
-    _84 = _94._m5;
-    _85 = _94._m6;
+    _99._m1 = _65;
+    _99._m2 = _68;
+    _99._m3 = _70;
+    _99._m4 = _72;
+    _99._m5 = _74;
+    gl_Position = _99._m0;
+    _80 = _99._m1;
+    _81 = _99._m2;
+    _82 = _99._m3;
+    _83 = _99._m4;
+    _84 = _99._m5;
+    _85 = _99._m6;
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

@@ -182,7 +182,7 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 	// Device max < 4 cannot fit 1 px gutters on both sides.
 	tinyDev, _ := recordingContextWithMaxTex(t, 3)
 	tinySc := imageScene(scene.Image{Bounds: scene.Rect{W: 16, H: 4}, Src: makeCheckerPattern(10, 4), Key: 2, Version: 1, Opacity: 1})
-	if err := tinyDev.prepare(tinySc, nil, 16, 4, webgpu.TextureFormatRGBA8Unorm); !errors.Is(err, ErrSceneContent) {
+	if err := tinyDev.prepare(tinySc, nil, 16, 4, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); !errors.Is(err, ErrSceneContent) {
 		t.Fatalf("maxTex=3 err = %v, want ErrSceneContent", err)
 	}
 
@@ -243,7 +243,7 @@ func TestTiledImageFastPathVisibleCullLRUAndLifecycle(t *testing.T) {
 	}
 
 	// Requesting evicted tile 0 without Src fails cleanly with ErrSceneContent.
-	if err := c.prepare(&vpLeftNoSrc, nil, 200, 64, webgpu.TextureFormatRGBA8Unorm); !errors.Is(err, ErrSceneContent) {
+	if err := c.prepare(&vpLeftNoSrc, nil, 200, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); !errors.Is(err, ErrSceneContent) {
 		t.Fatalf("evicted tile with nil Src err = %v, want ErrSceneContent", err)
 	}
 

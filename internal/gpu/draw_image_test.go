@@ -365,7 +365,7 @@ func TestGPUImageAffineMirrorAndClamp(t *testing.T) {
 		{"len2_1e20_rect", scene.Image{Bounds: scene.Rect{X: 0, Y: 0, W: 1e20, H: 1e20}}},
 		{"rect_overflow", scene.Image{Bounds: scene.Rect{X: 3.4e38, Y: 0, W: 1e38, H: 10}}},
 	} {
-		if _, _, _, _, _, ok := encodeImageInstance(&tc.img, 0, 0, entry, false); ok {
+		if _, _, _, _, _, ok := encodeImageInstance(&tc.img, 0, 0, entry, false, webgpu.SurfaceColorSpaceSRGB); ok {
 			t.Fatalf("%s: expected encodeImageInstance to reject overflowing float32 vertices", tc.name)
 		}
 	}

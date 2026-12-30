@@ -149,3 +149,14 @@ type AgentHook interface {
 	OnResolveWaiters(window any)
 	OnAppClosing()
 }
+
+// HeadlessAgentExt exposes narrow cooperative-pumping and close-ordering hooks
+// for dev.Headless.Agent without exporting internal runtime state.
+type HeadlessAgentExt interface {
+	IsUIThread() bool
+	AppCanAttach() bool
+	CanPumpInline() bool
+	PumpAppOnce() (progressed bool)
+	ExtWakeCh() <-chan struct{}
+	AfterCloseFinalize(fn func())
+}

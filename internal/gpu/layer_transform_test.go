@@ -647,7 +647,7 @@ func BenchmarkLayerCompositePerspective(b *testing.B) {
 					if kind != "direct" {
 						sc.PopLayer()
 					}
-					if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm); err != nil {
+					if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 						b.Fatal(err)
 					}
 					if !full {

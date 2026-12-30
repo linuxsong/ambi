@@ -37,7 +37,7 @@ func BenchmarkImageUpdateRender(b *testing.B) {
 		sc.Reset(w, h, black)
 		img.Version, img.Src = i+1, pixels[i%2]
 		sc.AddImage(img)
-		if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			b.Fatal(err)
 		}
 		enc := c.draw.CreateCommandEncoder()
@@ -76,7 +76,7 @@ func benchmarkTarget(b *testing.B, c *Context, width, height int) func(*scene.Sc
 	}
 	b.Cleanup(func() { c.draw.ReleaseTextureView(view) })
 	return func(frame *scene.Scene, raster scene.GlyphRasterizer) {
-		if err := c.prepare(frame, raster, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(frame, raster, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			b.Fatal(err)
 		}
 		encoder := c.draw.CreateCommandEncoder()

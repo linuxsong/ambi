@@ -19,21 +19,27 @@ const (
 )
 
 type waiter struct {
-	afterRev uint64
-	afterGen uint64
-	idle     bool
-	tasks    bool
-	session  *session
-	timer    *time.Timer
-	done     func(rev uint64, timedOut bool)
-	resolved bool
+	afterRev       uint64
+	idle           bool
+	tasks          bool
+	execSettlement bool
+	session        *session
+	timer          *time.Timer
+	done           func(rev uint64, timedOut bool)
+	resolved       bool
 }
 
 func (wt *waiter) stopResolved() {
+	if wt.resolved {
+		return
+	}
 	wt.resolved = true
 	if wt.timer != nil {
 		wt.timer.Stop()
 		wt.timer = nil
+	}
+	if wt.execSettlement && wt.session != nil && wt.session.pendingExecWaiters > 0 {
+		wt.session.pendingExecWaiters--
 	}
 }
 
@@ -60,7 +66,17 @@ func (s *Server) addWaiter(w corebridge.AgentWindow, wt *waiter, timeout time.Du
 		wt.done(w.WaitState().SemRev, false)
 		return
 	}
+	if s.draining && !s.phase1WaitersActive && wt.execSettlement {
+		wt.resolved = true
+		if wt.session == nil || !wt.session.closed.Load() {
+			wt.done(w.WaitState().SemRev, false)
+		}
+		return
+	}
 	ws := s.ensureWindowWaiters(id)
+	if !wt.resolved && wt.execSettlement && wt.session != nil {
+		wt.session.pendingExecWaiters++
+	}
 	ws.waiters = append(ws.waiters, wt)
 	s.drainWaiters(id, ws, w, false)
 	if wt.resolved || timeout <= 0 {
@@ -77,8 +93,7 @@ func (s *Server) onWaiterTimeout(id uint64, w corebridge.AgentWindow, wt *waiter
 	if wt.resolved {
 		return
 	}
-	wt.resolved = true
-	wt.timer = nil
+	wt.stopResolved()
 	if ws := s.waiters[id]; ws != nil {
 		removeWaiter(ws, wt)
 		s.pruneWindowWaiters(id, ws)
@@ -87,6 +102,9 @@ func (s *Server) onWaiterTimeout(id uint64, w corebridge.AgentWindow, wt *waiter
 		return
 	}
 	wt.done(w.WaitState().SemRev, true)
+	if wt.execSettlement && wt.session != nil {
+		s.maybeAdvanceSessionDrain(wt.session)
+	}
 }
 
 func removeWaiter(ws *windowWaiters, target *waiter) {
@@ -140,8 +158,7 @@ func waiterReadyNow(st corebridge.AgentWindowWaitState, wt *waiter) bool {
 		return false
 	}
 	idle := st.Stable && st.BusyTasks == 0
-	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && st.Stable) ||
-		(wt.afterGen > 0 && st.HasPresented && st.PresentedGen >= wt.afterGen)
+	settled := !wt.idle || (wt.tasks && idle) || (!wt.tasks && st.Stable)
 	return (wt.afterRev == 0 || st.SemRev > wt.afterRev) && settled
 }
 
@@ -189,6 +206,9 @@ func (s *Server) drainWaitersClosed(id uint64, ws *windowWaiters, w corebridge.A
 			}
 			wt.stopResolved()
 			wt.done(w.WaitState().SemRev, false)
+			if wt.execSettlement && wt.session != nil {
+				s.maybeAdvanceSessionDrain(wt.session)
+			}
 		}
 	}
 	s.continueOrClearWaiters(id, ws, w, true)
@@ -207,7 +227,7 @@ func (s *Server) drainWaitersNormal(id uint64, ws *windowWaiters, w corebridge.A
 		if !st.WaitersReady {
 			return
 		}
-		if !runWaiterRound(ws, w) {
+		if !s.runWaiterRound(ws, w) {
 			return
 		}
 	}
@@ -218,7 +238,7 @@ func (s *Server) drainWaitersNormal(id uint64, ws *windowWaiters, w corebridge.A
 	s.continueOrClearWaiters(id, ws, w, false)
 }
 
-func runWaiterRound(ws *windowWaiters, w corebridge.AgentWindow) bool {
+func (s *Server) runWaiterRound(ws *windowWaiters, w corebridge.AgentWindow) bool {
 	roundEnd := len(ws.waiters)
 	dispatched := false
 	for i := 0; i < roundEnd; {
@@ -246,6 +266,9 @@ func runWaiterRound(ws *windowWaiters, w corebridge.AgentWindow) bool {
 		dispatched = true
 		wt.stopResolved()
 		wt.done(st.SemRev, false)
+		if wt.execSettlement && wt.session != nil {
+			s.maybeAdvanceSessionDrain(wt.session)
+		}
 	}
 	return dispatched
 }

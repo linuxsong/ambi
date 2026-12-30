@@ -236,14 +236,14 @@ func (w *Window) fireEditableCallbacksWithReveal(t *treeStore, targetID NodeID, 
 	})
 }
 
-func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
+func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) (handled, accepted bool, err error) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
-		return false
+		return false, false, nil
 	}
 	ec := fn.cold.editable
 	if ec.spec.ReadOnly {
-		return true
+		return true, false, nil
 	}
 	state := ec.state
 	oldSel := state.sel
@@ -251,14 +251,21 @@ func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange,
 	allowTab := multi || ec.spec.AcceptsTab
 	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab, merge)
 	if err != nil {
-		w.reportWindowError(err)
-		return true
+		return true, false, err
 	}
 	if !accepted {
-		return true
+		return true, false, nil
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
-	return true
+	return true, true, nil
+}
+
+func (w *Window) applyEditableEdit(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) bool {
+	handled, _, err := w.applyEditableEditResult(t, targetID, rng, inserted, merge)
+	if err != nil {
+		w.reportWindowError(err)
+	}
+	return handled
 }
 
 func (w *Window) applyEditableInsert(t *treeStore, targetID NodeID, inserted string, merge editMergeKind) bool {

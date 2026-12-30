@@ -233,6 +233,7 @@ type realAppHost struct {
 	zeroWinSettle     zeroWinSettleReq
 	gpuOpDepth        int
 	hostCallbackDepth int
+	agentBusyDepth    int
 	openingWinDepth   int
 	winOpenGen        uint64
 
@@ -448,12 +449,18 @@ func (a *App) runHostCallbackScope(fn func()) {
 		return
 	}
 	h.hostCallbackDepth++
+	h.enterAgentBusy()
 	completed := false
 	defer func() {
 		h.hostCallbackDepth--
+		settleCompleted := false
+		defer func() {
+			h.leaveAgentBusy(settleCompleted)
+		}()
 		if completed && h.hostCallbackDepth == 0 {
 			h.flushDeferredZeroWindowSettle()
 		}
+		settleCompleted = completed
 	}()
 	fn()
 	completed = true
@@ -467,6 +474,32 @@ func (h *realAppHost) clearZeroWindowSettleLocked() {
 
 func (h *realAppHost) hasResourceLease() bool {
 	return h == nil || h.openingWinDepth > 0 || h.gpuOpDepth > 0 || h.zeroWinSettling
+}
+
+func (h *realAppHost) isBusyForAgent() bool {
+	return h == nil || h.hasResourceLease() || h.agentBusyDepth > 0 || h.fatalShown.Load()
+}
+
+func (h *realAppHost) enterAgentBusy() {
+	if h != nil {
+		h.agentBusyDepth++
+	}
+}
+
+func (h *realAppHost) leaveAgentBusy(completed bool) {
+	if h == nil {
+		return
+	}
+	h.agentBusyDepth--
+	if completed && h.agentBusyDepth == 0 {
+		h.notifyWaitersAtHostSafepoint()
+	}
+}
+
+func (h *realAppHost) notifyWaitersAtHostSafepoint() {
+	if h != nil && h.app != nil && !h.isBusyForAgent() && !h.app.isExtDraining() {
+		h.app.notifyAllResolveWaitersIfIdle()
+	}
 }
 
 // isHostBusyForSideEffects is the single source of truth reporting whether
@@ -809,9 +842,11 @@ func (h *realAppHost) handleFatalGPUError(err error) {
 	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
 		if fmb, ok := plat.(platform.FatalMessageBox); ok {
 			h.hostCallbackDepth++
+			h.enterAgentBusy()
 			func() {
 				defer func() {
 					h.hostCallbackDepth--
+					h.leaveAgentBusy(false)
 				}()
 				fmb.ShowFatalMessage("Graphics Error", err.Error())
 			}()

@@ -575,8 +575,8 @@ func TestLifecycleAntiZombieEffectAndCloseRecovery(t *testing.T) {
 	var capturedWin *Window
 	firstHook := &testAgentHook{
 		onAdded: func(w any) {
-			if win, ok := w.(*Window); ok {
-				capturedWin = win
+			if aw, ok := w.(agentWindowHandle); ok {
+				capturedWin = aw.win
 			}
 		},
 	}
@@ -1546,8 +1546,8 @@ func TestHeadlessConfigValidation(t *testing.T) {
 	var addedWin *Window
 	addHook := &testAgentHook{
 		onAdded: func(w any) {
-			if win, ok := w.(*Window); ok {
-				addedWin = win
+			if aw, ok := w.(agentWindowHandle); ok {
+				addedWin = aw.win
 			}
 			panic("on-window-added-boom")
 		},

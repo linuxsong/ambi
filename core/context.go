@@ -393,7 +393,10 @@ type App struct {
 	extWakeCh              chan struct{}
 	drainableWinCount      int
 	extPosts               extPostState
+	agentCfg               appAgentConfig
 	agentHooks             []agentHookEntry
+	agentHookCount         atomic.Int32
+	frameCommitSeq         atomic.Uint64
 	plat                   platform.Platform
 	motion                 appMotionState
 	clipboard              appClipboardState
@@ -548,6 +551,10 @@ func (a *App) hasUnwindPostWork() bool {
 }
 
 func (a *App) finishPostWork(completed bool) {
+	a.finishPostWorkWithNotify(completed, true)
+}
+
+func (a *App) finishPostWorkWithNotify(completed, notifyWaiters bool) {
 	if a == nil {
 		return
 	}
@@ -559,7 +566,11 @@ func (a *App) finishPostWork(completed bool) {
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
-	a.flushDirtyCursors()
+	if notifyWaiters {
+		a.flushDirtyCursors()
+		return
+	}
+	a.flushDirtyCursorsOnly()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -604,6 +615,40 @@ func (a *App) isBusyOrPending() bool {
 		a.hasPendingExternalPostOrDraining())
 }
 
+type appAgentConfig struct {
+	maxCap       Capability
+	hiddenMaxCap Capability
+}
+
+func clampCapability(c Capability) Capability {
+	if c > Sensitive {
+		return Sensitive
+	}
+	return c
+}
+
+// SetAgentCapability caps the maximum capability granted to Agent sessions
+// attached to a (default: Mutate). Downgrading takes immediate effect via
+// min(sess.granted, liveMax); raising later never escalates past negotiated cap.
+// Out-of-range values clamp into [Read, Sensitive]. Guarded by checkWriteAllowed.
+func (a *App) SetAgentCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentCapability")
+	a.agentCfg.maxCap = clampCapability(maxCap)
+}
+
+// SetAgentHiddenWindowCapability caps the maximum capability allowed for act
+// and invoke requests targeting hidden windows (default: Read). Clamps [Read, Sensitive].
+func (a *App) SetAgentHiddenWindowCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentHiddenWindowCapability")
+	a.agentCfg.hiddenMaxCap = clampCapability(maxCap)
+}
+
 func newApp() *App {
 	a := &App{
 		lifeState:   appAlive,
@@ -612,6 +657,10 @@ func newApp() *App {
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
 		quitOnLast:  true,
+		agentCfg: appAgentConfig{
+			maxCap:       Mutate,
+			hiddenMaxCap: Read,
+		},
 	}
 	a.controlSizeDep.ownerApp = a
 	a.componentStylesDep.ownerApp = a
@@ -668,14 +717,20 @@ func (a *App) canAcceptExternalPostLocked() bool {
 	return a.canAcceptExternalPostLockedWithHost(nil)
 }
 
-// NewApp creates an isolated App initialized with LightTheme and
-// LayoutDirectionAutomatic (following the effective Locale's language direction,
-// defaulting to left-to-right).
-func NewApp() *App {
+func newInitializedApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
 	a.layoutDir = LayoutDirectionAutomatic
 	return a
+}
+
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
+func NewApp() *App {
+	app := newInitializedApp()
+	app.maybeAutoAttachAgent()
+	return app
 }
 
 // attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
@@ -1236,6 +1291,7 @@ func (a *App) drainPost() {
 	a.checkUIThread("drainPost")
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
+	hadPostWork := a.hasPendingPostWork() || a.postScheduled
 	a.postScheduled = false
 	if a.panicUnwindDepth > 0 {
 		return
@@ -1258,7 +1314,7 @@ func (a *App) drainPost() {
 		completed = true
 	}
 	runDrain()
-	a.finishPostWork(true)
+	a.finishPostWorkWithNotify(true, hadPostWork)
 }
 
 func (a *App) runPostBatch(batch []func()) {

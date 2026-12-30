@@ -38,7 +38,7 @@ var stage0BPipelines = [7]pipelineSpec0B{
 	{name: "shadow", vsEntry: "vs_shadow", fsEntry: "fs_shadow", strideBytes: 64, premultiplied: false, layoutIdx: 0, renderPassIdx: 0},
 	{name: "glyph", vsEntry: "vs_glyph", fsEntry: "fs_glyph", strideBytes: 48, premultiplied: false, layoutIdx: 1, renderPassIdx: 0},
 	{name: "gradMask", vsEntry: "vs_grad_mask", fsEntry: "fs_grad_mask", strideBytes: 80, premultiplied: true, layoutIdx: 1, renderPassIdx: 0},
-	{name: "image", vsEntry: "vs_image", fsEntry: "fs_image", strideBytes: 96, premultiplied: true, layoutIdx: 2, renderPassIdx: 0},
+	{name: "image", vsEntry: "vs_image", fsEntry: "fs_image", strideBytes: 144, premultiplied: true, layoutIdx: 2, renderPassIdx: 0},
 	{name: "layer", vsEntry: "vs_layer", fsEntry: "fs_layer", strideBytes: 80, premultiplied: true, layoutIdx: 2, renderPassIdx: 0},
 	{name: "atlasCopy", vsEntry: "vs_glyph", fsEntry: "fs_atlas", strideBytes: 48, premultiplied: false, layoutIdx: 3, renderPassIdx: 1},
 }

@@ -86,11 +86,16 @@ func (sess *session) decode(req agent.Request, v any) bool {
 	return true
 }
 
+func (sess *session) effectiveGranted() uint8 {
+	liveMax, _ := sess.server.runtime.AgentCapabilities()
+	return min(sess.granted, liveMax)
+}
+
 func (sess *session) require(c uint8) *agent.Error {
 	if !sess.hello {
 		return &agent.Error{Code: agent.ErrDenied, Message: "call hello first"}
 	}
-	if c > sess.granted {
+	if c > sess.effectiveGranted() {
 		return &agent.Error{Code: agent.ErrDenied, Message: "requires capability " + capName(c)}
 	}
 	return nil
@@ -147,7 +152,7 @@ func (sess *session) actionsUpTo(maxCap uint8) []agent.ActionInfo {
 }
 
 func (sess *session) handle(req agent.Request) {
-	if sess.closed.Load() {
+	if sess.closed.Load() || sess.drainPending {
 		return
 	}
 	sess.inHandle++
@@ -156,14 +161,8 @@ func (sess *session) handle(req agent.Request) {
 		if sess.inHandle != 0 {
 			return
 		}
-		if d := sess.drainTimeout; d > 0 {
-			sess.drainTimeout = 0
-			if sess.drainFn != nil {
-				sess.drainFn(d)
-			} else if sess.closeFn != nil {
-				sess.closeFn()
-			}
-			sess.closeUI()
+		if sess.drainPending {
+			sess.server.maybeAdvanceSessionDrain(sess)
 			return
 		}
 		if sess.closed.Load() {
@@ -202,20 +201,26 @@ func (sess *session) handleHello(req agent.Request) {
 		return
 	}
 	maxCap, _ := sess.server.runtime.AgentCapabilities()
-	sess.hello = true
-	sess.granted = corebridge.AgentCapRead
+	negotiated := corebridge.AgentCapRead
 	for _, c := range p.Capabilities {
-		if cp, ok := parseCapability(c); ok && cp <= maxCap && cp > sess.granted {
-			sess.granted = cp
+		if cp, ok := parseCapability(c); ok && cp <= maxCap && cp > negotiated {
+			negotiated = cp
 		}
 	}
+	if !sess.hello {
+		sess.hello = true
+		sess.granted = negotiated
+	} else {
+		sess.granted = min(sess.granted, negotiated)
+	}
+	effCap := sess.effectiveGranted()
 	res := agent.HelloResult{
 		Protocol: agent.Protocol,
 		App:      sess.server.runtime.AppName(),
 		Windows:  sess.windowList(),
-		Actions:  sess.actionsUpTo(sess.granted),
+		Actions:  sess.actionsUpTo(effCap),
 	}
-	for c := corebridge.AgentCapRead; c <= sess.granted; c++ {
+	for c := corebridge.AgentCapRead; c <= effCap; c++ {
 		res.Granted = append(res.Granted, capName(c))
 	}
 	sess.ok(req, res)
@@ -244,8 +249,9 @@ func (sess *session) handleObserve(req agent.Request) {
 		sess.fail(req, agent.ErrNotFound, "no presented window")
 		return
 	}
-	redactPrivate := sess.granted < corebridge.AgentCapSensitive
-	snap, aerr := w.Observe(redactPrivate)
+	effCap := sess.effectiveGranted()
+	redactPrivate := effCap < corebridge.AgentCapSensitive
+	snap, aerr := w.Observe(redactPrivate, effCap)
 	if aerr != nil {
 		sess.fail(req, aerr.Code, aerr.Message)
 		return
@@ -288,7 +294,7 @@ func (sess *session) handleScreenshot(req agent.Request) {
 		return
 	}
 	rev := w.WaitState().SemRev
-	redactPrivate := sess.granted < corebridge.AgentCapSensitive
+	redactPrivate := sess.effectiveGranted() < corebridge.AgentCapSensitive
 	w.Screenshot(redactPrivate, func(img *image.RGBA, aerr *corebridge.AgentError) {
 		if sess.closed.Load() {
 			return
@@ -361,9 +367,13 @@ func (sess *session) handleAct(req agent.Request) {
 	}
 	valStr, valIsStr := parseRawJSONString(p.Value)
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Op, rev: p.Rev, arg: p.Value}
-	preAuth := func(w corebridge.AgentWindow) *agent.Error {
+	preAuth := func(w corebridge.AgentWindow, busy bool) *agent.Error {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
-		return sess.requireOn(w, corebridge.AgentCapInteract, hiddenMax)
+		minCap := corebridge.AgentCapInteract
+		if busy {
+			minCap = max(minCap, w.BusyActRequiredCap(p.Rev, p.Target, p.Op))
+		}
+		return sess.requireOn(w, minCap, hiddenMax)
 	}
 	sess.once(req, p.RequestID, op, preAuth, func(w corebridge.AgentWindow) corebridge.AgentExecResult {
 		_, hiddenMax := sess.server.runtime.AgentCapabilities()
@@ -374,7 +384,7 @@ func (sess *session) handleAct(req agent.Request) {
 			Value:         p.Value,
 			ValueString:   valStr,
 			ValueIsString: valIsStr,
-			GrantedCap:    sess.granted,
+			GrantedCap:    sess.effectiveGranted(),
 			HiddenMaxCap:  hiddenMax,
 		})
 	}, nil)
@@ -386,7 +396,7 @@ func (sess *session) handleInvoke(req agent.Request) {
 		return
 	}
 	op := agentOperation{window: p.Window, target: p.Target, name: p.Action, arg: p.Arg}
-	preAuth := func(w corebridge.AgentWindow) *agent.Error {
+	preAuth := func(w corebridge.AgentWindow, _ bool) *agent.Error {
 		meta, ok := sess.server.runtime.AgentLookupAction(p.Action)
 		if !ok {
 			return nil
@@ -401,7 +411,7 @@ func (sess *session) handleInvoke(req agent.Request) {
 			Arg:          p.Arg,
 			DecodeArg:    json.Unmarshal,
 			Target:       p.Target,
-			GrantedCap:   sess.granted,
+			GrantedCap:   sess.effectiveGranted(),
 			HiddenMaxCap: hiddenMax,
 		})
 	}, func() corebridge.AgentExecResult {
@@ -447,7 +457,7 @@ func (sess *session) once(
 	req agent.Request,
 	requestID string,
 	operation agentOperation,
-	preAuth func(w corebridge.AgentWindow) *agent.Error,
+	preAuth func(w corebridge.AgentWindow, busy bool) *agent.Error,
 	execFn func(w corebridge.AgentWindow) corebridge.AgentExecResult,
 	noWindow func() corebridge.AgentExecResult,
 ) {
@@ -481,14 +491,17 @@ func (sess *session) once(
 		record(agent.Response{ID: req.ID, Error: &agent.Error{Code: agent.ErrNotFound, Message: "no presented window"}}, false)
 		return
 	}
+	busy := w.WaitState().BusyForAgent
 	// Check authorization before BusyForAgent so denied callers never receive a transient busy failure.
+	// On idle windows, act defers OpSetValue -> Mutate to core so ErrStale/ErrNotFound/ErrDisabled
+	// take precedence over ErrDenied per ADR-004 and D3424 #1.
 	if preAuth != nil {
-		if e := preAuth(w); e != nil {
+		if e := preAuth(w, busy); e != nil {
 			record(agent.Response{ID: req.ID, Error: e}, false)
 			return
 		}
 	}
-	if w.WaitState().BusyForAgent {
+	if busy {
 		// Transient busy rejections never enter the replay cache (WO12-R10-P0-07).
 		record(agent.Response{ID: req.ID, Error: &agent.Error{Code: agent.ErrFailed, Message: "window is busy"}}, false)
 		return
@@ -510,10 +523,10 @@ func (sess *session) awaitExecSettlement(
 ) {
 	timeout := sess.server.actTimeout
 	wt := &waiter{
-		afterGen: res.NextGen,
-		idle:     true,
-		tasks:    false,
-		session:  sess,
+		idle:           true,
+		tasks:          false,
+		execSettlement: true,
+		session:        sess,
 	}
 	wt.done = func(rev uint64, timedOut bool) {
 		if timedOut {

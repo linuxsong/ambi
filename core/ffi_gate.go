@@ -92,10 +92,16 @@ func (h *realAppHost) withGPUOp(fn func() error) error {
 		return nil
 	}
 	h.gpuOpDepth++
+	completed := false
 	defer func() {
 		h.gpuOpDepth--
+		if completed && h.gpuOpDepth == 0 {
+			h.notifyWaitersAtHostSafepoint()
+		}
 	}()
-	return fn()
+	err := fn()
+	completed = true
+	return err
 }
 
 func (h *realAppHost) withGPUOpVoid(fn func()) {
@@ -103,8 +109,13 @@ func (h *realAppHost) withGPUOpVoid(fn func()) {
 		return
 	}
 	h.gpuOpDepth++
+	completed := false
 	defer func() {
 		h.gpuOpDepth--
+		if completed && h.gpuOpDepth == 0 {
+			h.notifyWaitersAtHostSafepoint()
+		}
 	}()
 	fn()
+	completed = true
 }

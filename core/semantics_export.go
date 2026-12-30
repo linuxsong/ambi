@@ -95,8 +95,14 @@ const (
 	semActExpand
 	semActCollapse
 	semActContextMenu
+	semActSelect
+	semActDeselect
 	semActFocusEligible
 )
+
+const semBusyBlockedActions = semActActivate | semActToggle | semActSetValue |
+	semActIncrement | semActDecrement | semActExpand | semActCollapse |
+	semActSelect | semActDeselect
 
 var semActionNames = [...]string{
 	"activate",
@@ -108,6 +114,8 @@ var semActionNames = [...]string{
 	"expand",
 	"collapse",
 	"context_menu",
+	"select",
+	"deselect",
 }
 
 // axActionNames defines the 8-bit AX action wire order.
@@ -153,9 +161,9 @@ func semVisibleActionMask(m semActionMask) semActionMask {
 
 func semMaskToAXMask(m semActionMask) uint8 {
 	// Bits 0..7 align 1:1 with axActionNames (activate->press, toggle, focus,
-	// set_value, increment, decrement, expand, collapse). Bit 8 (context_menu)
-	// and bit 9 (focus_eligible for read-only selection) are omitted from AX.
-	return uint8(m &^ (semActContextMenu | semActFocusEligible))
+	// set_value, increment, decrement, expand, collapse). Higher bits
+	// (context_menu, select, deselect, focus_eligible) are explicitly omitted from AX.
+	return uint8(m & 0xff)
 }
 
 func parseSemanticActionOp(op string) (semActionMask, bool) {
@@ -178,9 +186,79 @@ func parseSemanticActionOp(op string) (semActionMask, bool) {
 		return semActCollapse, true
 	case "context_menu":
 		return semActContextMenu, true
+	case "select":
+		return semActSelect, true
+	case "deselect":
+		return semActDeselect, true
 	default:
 		return 0, false
 	}
+}
+
+func editableColdOf(n *RenderNode) *editableCold {
+	if n == nil || n.kind != kindEditableText || n.cold == nil {
+		return nil
+	}
+	return n.cold.editable
+}
+
+func nodeReadOnly(n *RenderNode) bool {
+	if n == nil || n.cold == nil {
+		return false
+	}
+	if n.cold.semantics != nil && n.cold.semantics.spec.readOnly {
+		return true
+	}
+	if ec := editableColdOf(n); ec != nil && ec.spec.ReadOnly {
+		return true
+	}
+	return false
+}
+
+func nodeEditableWritable(n *RenderNode) bool {
+	ec := editableColdOf(n)
+	return ec != nil && ec.state != nil && !nodeReadOnly(n)
+}
+
+func isSelectableCollectionRole(role SemanticRole) bool {
+	switch role {
+	case RoleList, RoleListBox, RoleTable, RoleTree, RoleTreeGrid,
+		RoleGrid, RoleTabList, RoleRadioGroup, RoleMenu, RoleMenuBar:
+		return true
+	default:
+		return false
+	}
+}
+
+func nodeMultiselectableEffect(n *RenderNode, expRole SemanticRole) (val bool, override bool) {
+	if n == nil {
+		return false, false
+	}
+	if n.cold != nil && n.cold.semantics != nil {
+		spec := &n.cold.semantics.spec
+		if spec.setMask&semSetMultiselectable != 0 {
+			return spec.multiselectable, true
+		}
+	}
+	if isSelectableCollectionRole(expRole) {
+		return false, true
+	}
+	return false, false
+}
+
+func nodeInMultiselectableContainer(n *RenderNode) bool {
+	if n == nil {
+		return false
+	}
+	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.isOverlayHost() {
+			return false
+		}
+		if val, ok := nodeMultiselectableEffect(cur, exportSemanticRole(cur)); ok {
+			return val
+		}
+	}
+	return false
 }
 
 // nodeActivationBlocked is the single source of truth for activation blocking
@@ -222,16 +300,16 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 	if n.flags&flagBlockActivation != 0 && op&(semActExpand|semActCollapse) != 0 && !hasExplicitOnExpand(n) {
 		return false
 	}
-	var readOnly, busy bool
+	readOnly := nodeReadOnly(n)
+	var busy bool
 	if n.cold != nil && n.cold.semantics != nil {
-		readOnly = n.cold.semantics.spec.readOnly
 		busy = n.cold.semantics.spec.busy
 	}
 	if readOnly && (op&(semActSetValue|semActIncrement|semActDecrement|semActToggle) != 0 ||
 		(op&semActActivate != 0 && isToggleSemanticRole(exportSemanticRole(n)))) {
 		return false
 	}
-	if busy && op&(semActActivate|semActToggle|semActSetValue|semActIncrement|semActDecrement|semActExpand|semActCollapse) != 0 {
+	if busy && op&semBusyBlockedActions != 0 {
 		return false
 	}
 	return true
@@ -251,6 +329,10 @@ func hasActivateHandler(n *RenderNode) bool {
 }
 
 func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) semActionMask {
+	return computeNodeSemanticActionsWithCtx(t, n, role, nodeInMultiselectableContainer(n))
+}
+
+func computeNodeSemanticActionsWithCtx(t *treeStore, n *RenderNode, role SemanticRole, inMultiselectable bool) semActionMask {
 	if n == nil {
 		return 0
 	}
@@ -272,10 +354,10 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 	} else if isFocusEligibleNode(n) {
 		raw |= semActFocusEligible
 	}
+	if (spec != nil && spec.onSetValue != nil) || nodeEditableWritable(n) {
+		raw |= semActSetValue
+	}
 	if spec != nil {
-		if spec.onSetValue != nil {
-			raw |= semActSetValue
-		}
 		if spec.onIncrement != nil {
 			raw |= semActIncrement
 		}
@@ -285,6 +367,12 @@ func computeNodeSemanticActions(t *treeStore, n *RenderNode, role SemanticRole) 
 		expandedCapable := spec.hasExpanded && (spec.onExpand != nil || (!isToggleSemanticRole(role) && hasAct))
 		if expandedCapable {
 			raw |= semActExpand | semActCollapse
+		}
+		if spec.onSelect != nil {
+			raw |= semActSelect
+			if inMultiselectable {
+				raw |= semActDeselect
+			}
 		}
 	}
 	if nodeHasContextMenuHandler(n) {
@@ -315,6 +403,9 @@ type semNodeRare struct {
 	inlineSemantics []InlineSemanticSpan
 	labelledByIDs   []string
 	describedByIDs  []string
+	options         []string
+	namedActions    []*actionMeta
+	hasOptions      bool
 }
 
 // semNode is the immutable exported semantic tree node (200 B / ptrdata 184 B on 64-bit).
@@ -341,8 +432,28 @@ type semNode struct {
 	orientation   SemanticOrientation
 	sortDirection SortDirection
 	live          LivePoliteness
+	agentMeta     uint8 // internal read-only agent preflight projection; fits in existing 3 B pad, excluded from hashes
 
 	children []*semNode
+}
+
+const (
+	semAgentMetaBlockedByOverlay uint8 = 1 << 0
+	semAgentMetaHasOnExpand      uint8 = 1 << 1
+	semAgentMetaActivateCapShift       = 2
+	semAgentMetaActivateCapMask  uint8 = 0x3 << semAgentMetaActivateCapShift
+)
+
+func packSemAgentMeta(n *RenderNode, spec *semanticsSpec, anc semAncCtx) uint8 {
+	var meta uint8
+	if anc.blockedByOverlay {
+		meta |= semAgentMetaBlockedByOverlay
+	}
+	if spec != nil && spec.onExpand != nil {
+		meta |= semAgentMetaHasOnExpand
+	}
+	meta |= (nodeActivateCap(n) & 0x3) << semAgentMetaActivateCapShift
+	return meta
 }
 
 func (n *semNode) ensureRare() *semNodeRare {
@@ -837,6 +948,18 @@ func (s SemNode) InlineSemantics() iter.Seq[InlineSemanticSpan] {
 	}
 }
 
+// Options returns a freshly cloned copy of exported options and whether non-nil
+// options were exported (distinguishing absent/nil from non-nil empty []string{}).
+func (s SemNode) Options() ([]string, bool) {
+	if s.n == nil || s.n.rare == nil || !s.n.rare.hasOptions {
+		return nil, false
+	}
+	if len(s.n.rare.options) == 0 {
+		return []string{}, true
+	}
+	return slices.Clone(s.n.rare.options), true
+}
+
 // Descendants returns a preorder DFS iterator over all strict descendants of s.
 func (s SemNode) Descendants() iter.Seq[SemNode] {
 	return func(yield func(SemNode) bool) {
@@ -1210,7 +1333,9 @@ func cloneRareForRedaction(r *semNodeRare, present semFieldPresence) *semNodeRar
 	cloned.minVal = 0
 	cloned.maxVal = 0
 	cloned.inlineSemantics = nil
-	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 {
+	cloned.options = nil
+	cloned.hasOptions = false
+	if present&(semRarePresentMask&^semHasRange) == 0 && cloned.level == 0 && len(cloned.namedActions) == 0 {
 		return nil
 	}
 	return &cloned
@@ -1277,17 +1402,18 @@ func indexSemTreeByID(n *semNode, dst map[string]*semNode) {
 }
 
 type semAncCtx struct {
-	opacityZero      bool
-	semHidden        bool
-	excludeDesc      bool
-	inLabelScope     bool
-	blockedByOverlay bool
-	hasPinnedProj    bool
-	pinnedDisplaced  bool
-	pinnedShiftX     float32
-	pinnedShiftY     float32
-	pinnedInnerX     float32
-	pinnedScale      float32
+	opacityZero       bool
+	semHidden         bool
+	excludeDesc       bool
+	inLabelScope      bool
+	blockedByOverlay  bool
+	inMultiselectable bool
+	hasPinnedProj     bool
+	pinnedDisplaced   bool
+	pinnedShiftX      float32
+	pinnedShiftY      float32
+	pinnedInnerX      float32
+	pinnedScale       float32
 }
 
 type semEntry struct {
@@ -1313,6 +1439,7 @@ type semExportState struct {
 	axEnabled           bool
 	cache               map[NodeID]*semOut
 	tree                *SemanticTree
+	preCommitTree       *SemanticTree
 	axRoot              *platform.AXNode
 	semHash             uint64
 	axHash              uint64
@@ -1328,6 +1455,63 @@ type semExportState struct {
 	publishSeq          uint64
 }
 
+type semPublishSnapshot struct {
+	tree                *SemanticTree
+	axRoot              *platform.AXNode
+	semHash             uint64
+	axHash              uint64
+	rev                 uint64
+	lastIDRev           uint64
+	lastViewW           float32
+	lastViewH           float32
+	lastSelHash         uint64
+	lastSelNodeSig      uint64
+	treeNeedsRed        bool
+	anonAXIDByNode      map[NodeID]string
+	publishSeq          uint64
+	dirty               bool
+	pinnedScrollPending bool
+}
+
+func (s *semExportState) capturePublishSnapshot() semPublishSnapshot {
+	return semPublishSnapshot{
+		tree:                s.tree,
+		axRoot:              s.axRoot,
+		semHash:             s.semHash,
+		axHash:              s.axHash,
+		rev:                 s.rev,
+		lastIDRev:           s.lastIDRev,
+		lastViewW:           s.lastViewW,
+		lastViewH:           s.lastViewH,
+		lastSelHash:         s.lastSelHash,
+		lastSelNodeSig:      s.lastSelNodeSig,
+		treeNeedsRed:        s.treeNeedsRed,
+		anonAXIDByNode:      s.anonAXIDByNode,
+		publishSeq:          s.publishSeq,
+		dirty:               s.dirty,
+		pinnedScrollPending: s.pinnedScrollPending,
+	}
+}
+
+func (s *semExportState) restorePublishSnapshot(snap semPublishSnapshot) {
+	exported := s.tree != snap.tree || s.rev != snap.rev || s.semHash != snap.semHash || s.publishSeq != snap.publishSeq
+	s.tree = snap.tree
+	s.axRoot = snap.axRoot
+	s.semHash = snap.semHash
+	s.axHash = snap.axHash
+	s.rev = snap.rev
+	s.lastIDRev = snap.lastIDRev
+	s.lastViewW = snap.lastViewW
+	s.lastViewH = snap.lastViewH
+	s.lastSelHash = snap.lastSelHash
+	s.lastSelNodeSig = snap.lastSelNodeSig
+	s.treeNeedsRed = snap.treeNeedsRed
+	s.anonAXIDByNode = snap.anonAXIDByNode
+	s.publishSeq = snap.publishSeq
+	s.dirty = s.dirty || snap.dirty || exported
+	s.pinnedScrollPending = snap.pinnedScrollPending
+}
+
 func (s *semExportState) reset() {
 	if s == nil {
 		return
@@ -1338,6 +1522,7 @@ func (s *semExportState) reset() {
 	clear(s.cache)
 	s.cache = nil
 	s.tree = nil
+	s.preCommitTree = nil
 	s.axRoot = nil
 	s.semHash = 0
 	s.axHash = 0
@@ -1697,17 +1882,21 @@ func nodeShouldExportToSem(n *RenderNode, semID string, role SemanticRole, anc s
 
 func advanceSemAncCtx(tree *treeStore, n *RenderNode, anc semAncCtx, exportSelf bool, expRole SemanticRole) semAncCtx {
 	childAnc := semAncCtx{
-		opacityZero:      advanceOpacityZero(n, anc.opacityZero),
-		semHidden:        anc.semHidden || nodeSemHidden(n),
-		excludeDesc:      false,
-		inLabelScope:     anc.inLabelScope,
-		blockedByOverlay: anc.blockedByOverlay,
-		hasPinnedProj:    anc.hasPinnedProj,
-		pinnedDisplaced:  anc.pinnedDisplaced,
-		pinnedShiftX:     anc.pinnedShiftX,
-		pinnedShiftY:     anc.pinnedShiftY,
-		pinnedInnerX:     anc.pinnedInnerX,
-		pinnedScale:      anc.pinnedScale,
+		opacityZero:       advanceOpacityZero(n, anc.opacityZero),
+		semHidden:         anc.semHidden || nodeSemHidden(n),
+		excludeDesc:       false,
+		inLabelScope:      anc.inLabelScope,
+		blockedByOverlay:  anc.blockedByOverlay,
+		inMultiselectable: anc.inMultiselectable,
+		hasPinnedProj:     anc.hasPinnedProj,
+		pinnedDisplaced:   anc.pinnedDisplaced,
+		pinnedShiftX:      anc.pinnedShiftX,
+		pinnedShiftY:      anc.pinnedShiftY,
+		pinnedInnerX:      anc.pinnedInnerX,
+		pinnedScale:       anc.pinnedScale,
+	}
+	if val, ok := nodeMultiselectableEffect(n, expRole); ok {
+		childAnc.inMultiselectable = val
 	}
 	if anc.hasPinnedProj && n.flags&flagScrollable != 0 {
 		if sc := n.scrollCold(); sc != nil {
@@ -1797,16 +1986,16 @@ func nodeIsSemRedacted(n *RenderNode) bool {
 	if n.flags&flagRedacted != 0 {
 		return true
 	}
-	if n.kind != kindText {
-		return false
-	}
 	if n.cold == nil {
 		return false
 	}
-	if n.cold.text == nil {
-		return false
+	if n.kind == kindText && n.cold.text != nil {
+		return n.cold.text.redacted
 	}
-	return n.cold.text.redacted
+	if n.kind == kindEditableText && n.cold.editable != nil {
+		return n.cold.editable.redacted
+	}
+	return false
 }
 
 type anonRelationTarget struct {
@@ -2444,7 +2633,7 @@ func (b *semBuilder) buildExportedOut(
 		return out
 	}
 
-	sn := buildSemNode(b.tree, n, semID, expRole, projBounds, activeDescID, &rel, childEntries)
+	sn := buildSemNode(b.tree, n, semID, expRole, anc, projBounds, activeDescID, &rel, childEntries)
 	semH := b.computeSemHash(sn, childEntries)
 	axH := b.computeAXHash(sn, childEntries)
 	var ax *platform.AXNode
@@ -2501,7 +2690,7 @@ func semChildrenMatch(oldSem []*semNode, oldAX *platform.AXNode, next []semEntry
 	return true
 }
 
-func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, projBounds Rect, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
+func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRole, anc semAncCtx, projBounds Rect, activeDescID string, rel *resolvedHostRel, childEntries []semEntry) *semNode {
 	role := expRole
 	if role == RoleNone {
 		role = RoleGroup
@@ -2517,9 +2706,11 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 		role:               role,
 		bounds:             projBounds,
 		activeDescendantID: activeDescID,
-		actionMask:         computeNodeSemanticActions(t, n, role),
+		actionMask:         computeNodeSemanticActionsWithCtx(t, n, role, anc.inMultiselectable),
+		agentMeta:          packSemAgentMeta(n, spec, anc),
 	}
 	applySemNodeBaseFlags(sn, n, spec)
+	applySemNodeNamedActions(sn, n, anc)
 	applySemNodeTextAndProps(sn, n, spec, role, rel)
 	applySemNodeRedactionAndSecure(sn, n)
 
@@ -2543,11 +2734,14 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 	if n.flags&flagPrivate != 0 {
 		sn.flags |= semFlagPrivate
 	}
+	if nodeReadOnly(n) {
+		sn.flags |= semFlagReadOnly
+	}
+	if ec := editableColdOf(n); ec != nil && ec.state != nil {
+		sn.flags |= semFlagEditable
+	}
 	if spec == nil {
 		return
-	}
-	if spec.readOnly {
-		sn.flags |= semFlagReadOnly
 	}
 	if spec.required {
 		sn.flags |= semFlagRequired
@@ -2588,6 +2782,40 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 	if spec.gridView {
 		sn.flags |= semFlagGridView
 	}
+}
+
+func appendValidNamedActionMetas(dst []*actionMeta, handlers []ActionHandler) []*actionMeta {
+	for _, h := range handlers {
+		if !h.valid() {
+			continue
+		}
+		if !slices.Contains(dst, h.meta) {
+			dst = append(dst, h.meta)
+		}
+	}
+	return dst
+}
+
+func applySemNodeNamedActions(sn *semNode, n *RenderNode, anc semAncCtx) {
+	if anc.blockedByOverlay || n.flags&flagDisabled != 0 || n.cold == nil || n.cold.interact == nil {
+		return
+	}
+	ic := n.cold.interact
+	if len(ic.actionHandlers) == 0 && len(ic.wrapActionHandlers) == 0 {
+		return
+	}
+	var metas []*actionMeta
+	metas = appendValidNamedActionMetas(metas, ic.actionHandlers)
+	metas = appendValidNamedActionMetas(metas, ic.wrapActionHandlers)
+	if len(metas) == 0 {
+		return
+	}
+	if len(metas) > 1 {
+		slices.SortStableFunc(metas, func(a, b *actionMeta) int {
+			return strings.Compare(a.name, b.name)
+		})
+	}
+	sn.ensureRare().namedActions = metas
 }
 
 func applySemNodeRelations(sn *semNode, n *RenderNode, spec *semanticsSpec, rel *resolvedHostRel) {
@@ -2639,11 +2867,24 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 		if level != 0 {
 			sn.ensureRare().level = level
 		}
+		if spec.setMask&semSetOptions != 0 && spec.options != nil {
+			r := sn.ensureRare()
+			r.options = slices.Clone(spec.options)
+			r.hasOptions = true
+		}
 		applySemNodeCoords(sn, spec)
 	} else {
 		sn.live = effectiveLivePoliteness(role, LiveUnset)
 	}
 	applySemNodeRelations(sn, n, spec, rel)
+	if ec := editableColdOf(n); ec != nil && !nodeIsSemRedacted(n) {
+		if (spec == nil || spec.setMask&semSetValue == 0) && ec.state != nil {
+			sn.value = ec.state.text
+		}
+		if spec == nil || spec.setMask&semSetPlaceholder == 0 {
+			sn.placeholder = ec.spec.Placeholder
+		}
+	}
 
 	if hasExplicitLabel {
 		return
@@ -2732,7 +2973,9 @@ func applySemNodeRedactionAndSecure(sn *semNode, n *RenderNode) {
 			sn.rare.inlineSemantics = nil
 			sn.rare.labelledByIDs = nil
 			sn.rare.describedByIDs = nil
-			if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 {
+			sn.rare.options = nil
+			sn.rare.hasOptions = false
+			if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 && len(sn.rare.namedActions) == 0 {
 				sn.rare = nil
 			}
 		}
@@ -2768,8 +3011,8 @@ func semNodeMatchesFullRedaction(sn *semNode) bool {
 	if sn.rare == nil {
 		return true
 	}
-	if sn.present&semRarePresentMask == 0 {
-		if sn.rare.level == 0 {
+	if sn.present&semRarePresentMask == 0 && sn.rare.level == 0 {
+		if len(sn.rare.namedActions) == 0 {
 			return false
 		}
 	}
@@ -2786,6 +3029,12 @@ func semNodeMatchesFullRedaction(sn *semNode) bool {
 		return false
 	}
 	if len(sn.rare.describedByIDs) != 0 {
+		return false
+	}
+	if sn.rare.hasOptions {
+		return false
+	}
+	if len(sn.rare.options) != 0 {
 		return false
 	}
 	return true
@@ -3019,6 +3268,24 @@ func (b *semBuilder) computeSemHash(sn *semNode, kids []semEntry) uint64 {
 		buf = binary.AppendVarint(buf, int64(sp.Start))
 		buf = binary.AppendVarint(buf, int64(sp.End))
 		buf = append(buf, byte(sp.Role))
+	}
+	if sn.rare != nil && sn.rare.hasOptions {
+		buf = append(buf, 1)
+		buf = binary.AppendUvarint(buf, uint64(len(sn.rare.options)))
+		for _, opt := range sn.rare.options {
+			buf = appendHashString(buf, opt)
+		}
+	} else {
+		buf = append(buf, 0)
+	}
+	if sn.rare != nil && len(sn.rare.namedActions) > 0 {
+		buf = binary.AppendUvarint(buf, uint64(len(sn.rare.namedActions)))
+		for _, meta := range sn.rare.namedActions {
+			buf = appendHashString(buf, meta.name)
+			buf = append(buf, mapCoreCapabilityToBridge(meta.cap))
+		}
+	} else {
+		buf = append(buf, 0)
 	}
 	buf = binary.AppendUvarint(buf, uint64(len(kids)))
 	for _, k := range kids {

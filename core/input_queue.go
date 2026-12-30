@@ -379,9 +379,7 @@ func (r *inputRouter) clearPendingInputsSlice() {
 func (r *inputRouter) triggerPendingOverflow() {
 	r.clearPendingInputsSlice()
 	r.queue.overflow = true
-	if r.dispatchDepth > 0 {
-		r.activeAborted = true
-	}
+	r.markDispatchAborted()
 	r.wakeIfNeeded(true)
 }
 

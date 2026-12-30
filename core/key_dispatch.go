@@ -124,12 +124,16 @@ func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible
 }
 
 func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
-	return !r.inActiveDispatchRevoked() &&
-		r.win.canAcceptInputKind(r.activeInputKind) &&
-		r.win.actionDispatchReady() &&
-		r.win.hideGen == startHideGen &&
-		r.win.deactivateGen == startDeactivateGen &&
-		r.commitGen == startCommitGen
+	if r.inActiveDispatchRevoked() ||
+		!r.win.actionDispatchReady() ||
+		r.win.hideGen != startHideGen ||
+		r.commitGen != startCommitGen {
+		return false
+	}
+	if r.activeAllowHiddenInactive {
+		return true
+	}
+	return r.win.canAcceptInputKind(r.activeInputKind) && r.win.deactivateGen == startDeactivateGen
 }
 
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
@@ -137,8 +141,18 @@ func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
 }
 
 func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, requireFocusEligible bool) {
+	if err := r.activateNodeCoreWithError(t, target, requireFocusEligible); err != nil {
+		r.win.reportActionError(err)
+	}
+}
+
+func (r *inputRouter) activateNodeWithError(t *treeStore, target *RenderNode) error {
+	return r.activateNodeCoreWithError(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode, requireFocusEligible bool) error {
 	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
-		return
+		return nil
 	}
 	targetID := target.id
 	onClick := target.cold.interact.onClick
@@ -150,14 +164,12 @@ func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, require
 		r.withNodeEventCx(t, target, onClick)
 	}
 	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startDeactivateGen, startCommitGen) {
-		return
+		return nil
 	}
 	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
-		return
+		return nil
 	}
-	if err := r.win.dispatchDirect(targetID, call); err != nil {
-		r.win.reportActionError(err)
-	}
+	return r.win.dispatchDirect(targetID, call)
 }
 
 func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCandidate, fromQueue bool) (consumed, deferred, enqueued bool) {

@@ -1253,9 +1253,9 @@ func TestCloseAppMultiWindowReentrantAndPanicPrecedence(t *testing.T) {
 		hook1 := &asyncTestAgentHook{
 			onRemoved: func(w any) {
 				switch w {
-				case hc1.win:
+				case hc1.win.agentWindow():
 					order = append(order, "w1-removed")
-				case hc2.win:
+				case hc2.win.agentWindow():
 					order = append(order, "w2-removed")
 				default:
 					order = append(order, "unknown-removed")

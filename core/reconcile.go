@@ -1179,6 +1179,7 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	var bits uint8
 	if ic.onClick != nil || !isEmptyActionCall(ic.actionCall) {
 		bits |= 1 << 0
+		bits |= (interactActivateCap(ic) & 0x3) << 2
 	}
 	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
 		bits |= 1 << 1
@@ -1234,7 +1235,7 @@ func syncNodeInteract(
 		len(wrapActionHandlers) == 0 {
 		changed := interactHasActions(c.interact)
 		c.interact = nil
-		return changed, prevSemBits != 0
+		return changed, prevSemBits != 0 || changed
 	}
 	ic := c.interact
 	if ic == nil {
@@ -1316,7 +1317,7 @@ func syncNodeInteract(
 	} else {
 		ic.wrapActionHandlers = slices.Clone(wrapActionHandlers)
 	}
-	return actionsChanged, prevSemBits != interactSemanticCapBits(ic)
+	return actionsChanged, prevSemBits != interactSemanticCapBits(ic) || actionsChanged
 }
 
 func (t *treeStore) applyNodeCommon(
@@ -2041,6 +2042,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		stateSwapped := ec.state != elem.spec.State
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
+		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
 		ec.spec = elem.spec
 		if stateSwapped {
 			ec.state = elem.spec.State
@@ -2081,6 +2083,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		} else if readOnlyChanged {
+			t.markDirty(node, dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)

@@ -527,6 +527,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		app.frameTurnDepth++
 	}
 	completed := false
+	didWork := false
 	defer func() {
 		if app != nil {
 			app.frameTurnDepth--
@@ -537,7 +538,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		if completed {
 			if app != nil {
 				app.flushOverflowStateWakes()
-				app.flushDirtyCursors()
+				if didWork {
+					app.flushDirtyCursors()
+				} else {
+					app.flushDirtyCursorsOnly()
+				}
 			}
 			p.win.wakeIfNeedsNextFrame()
 			return
@@ -545,6 +550,9 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		wakeOnUnwindSafe(p.win, app, false)
 	}()
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
@@ -552,6 +560,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if !suppressTimers && p.win != nil && !p.win.closed && !p.win.timers.draining && p.win.hasDueOrPendingTimerWork() {
+		didWork = true
 		limitNow = p.win.currentNow()
 		hitMask = p.win.drainPendingDeferredTimerWork(limitNow, budgets)
 		if hitMask == 0 && !p.win.closed && app.isAlive() && p.win.hasDueTimersNow() {
@@ -567,17 +576,23 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	if p.win != nil {
+		if p.win.pendingInsets != nil {
+			didWork = true
+		}
 		p.win.drainPendingInsets()
 		if p.win.closed {
 			completed = true
 			return hitMask, limitNow
 		}
 	}
+	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
+	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
+		didWork = true
+	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
-	semPubBefore := p.tree.sem.publishSeq
 	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
@@ -585,6 +600,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		completed = true
 		return hitMask, limitNow
 	}
+	didWork = true
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
@@ -624,9 +640,6 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 			return hitMask, limitNow
 		}
 	}
-	if p.tree.sem.publishSeq != semPubBefore || needFrame || hasDrainablePostEvents {
-		app.notifyResolveWaiters(p.win)
-	}
 	completed = true
 	return hitMask, limitNow
 }
@@ -636,8 +649,16 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()
 	}
+	var gen uint64
+	if !p.verifyOnly && !skipPaint {
+		p.frameGen++
+		gen = p.frameGen
+	}
+	var prevSem semPublishSnapshot
+	semSaved := false
 	p.producingFrame = true
 	defer func() {
+		p.finishFrameSemantics(semSaved, gen, prevSem)
 		p.producingFrame = false
 		if p.win != nil {
 			p.win.input.clearPreFrameSnapshots()
@@ -720,6 +741,9 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
+	if !skipPaint {
+		prevSem, semSaved = p.beginFrameSemantics(gen)
+	}
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
@@ -774,7 +798,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.commitGeometryObservers(root, &presentSt, scrollChanged)
 	}
 	p.tree.clearMigratedPrevOps()
-	p.commitAndDrain(root, baseCx, presentSt.mainLayoutsChanged)
+	p.commitAndDrainWithGen(root, baseCx, presentSt.mainLayoutsChanged, gen)
 }
 
 func (p *framePipeline) appendLifecycleFromPhase1(st *phase1State) {
@@ -801,6 +825,10 @@ func (p *framePipeline) drainArenaPendingFree() {
 }
 
 func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChanged bool) {
+	p.commitAndDrainWithGen(root, baseCx, layoutsChanged, 0)
+}
+
+func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layoutsChanged bool, presentedGen uint64) {
 	unmountSlots := p.lifecycle.unmountSlots
 	p.lifecycle.unmountSlots = nil
 	discardSlots := p.lifecycle.discardSlots
@@ -815,6 +843,9 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 	}
 	p.drainArenaPendingFree()
 	p.producingFrame = false
+	if presentedGen > 0 {
+		p.commitPresentedGen(presentedGen)
+	}
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
@@ -826,6 +857,50 @@ func (p *framePipeline) commitAndDrain(root *RenderNode, baseCx *Cx, layoutsChan
 		baseCx.now = p.now
 	}
 	p.drainCommitLifecycle(unmountSlots, discardSlots, mount, onErrors, baseCx, canDrainPost)
+}
+
+func (p *framePipeline) beginFrameSemantics(gen uint64) (semPublishSnapshot, bool) {
+	if gen == 0 || p == nil || p.tree == nil {
+		return semPublishSnapshot{}, false
+	}
+	snap := p.tree.sem.capturePublishSnapshot()
+	p.tree.sem.preCommitTree = snap.tree
+	return snap, true
+}
+
+func (p *framePipeline) finishFrameSemantics(semSaved bool, gen uint64, prevSem semPublishSnapshot) {
+	if !semSaved || p == nil || p.tree == nil {
+		return
+	}
+	p.tree.sem.preCommitTree = nil
+	if p.presentedGen < gen {
+		p.tree.sem.restorePublishSnapshot(prevSem)
+	}
+}
+
+func (p *framePipeline) commitPresentedGen(gen uint64) {
+	if p == nil || gen == 0 {
+		return
+	}
+	p.presentedGen = gen
+	p.hasEverPresented = true
+	if p.tree != nil {
+		p.tree.sem.preCommitTree = nil
+	}
+	w := p.win
+	if w == nil {
+		return
+	}
+	if p.tree != nil {
+		w.lastSemRev = p.tree.sem.rev
+	}
+	if w.app != nil {
+		seq := w.app.frameCommitSeq.Add(1)
+		w.lastCommitSeq = seq
+		if w.app.agentHookCount.Load() == 0 {
+			w.lastNotifiedCommitSeq = seq
+		}
+	}
 }
 
 func (p *framePipeline) drainCommitLifecycle(

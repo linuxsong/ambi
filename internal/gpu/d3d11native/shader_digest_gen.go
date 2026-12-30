@@ -4,13 +4,13 @@ package d3d11native
 
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL shaderSource.
-	ExpectedWGSLSHA256 = "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea"
+	ExpectedWGSLSHA256 = "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366"
 
 	// ExpectedSPIRVSHA256 is the canonical SHA-256 digest of the shared 13 SPIR-V modules.
-	ExpectedSPIRVSHA256 = "4ebf0f1a1df8f6fa118f2dc7864eceb05922462e1f923f369af7de3525a31216"
+	ExpectedSPIRVSHA256 = "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a"
 
 	// ExpectedDXBCSHA256 is the canonical SHA-256 digest across all 13 stripped SM 5.0 DXBC modules.
-	ExpectedDXBCSHA256 = "ff383ca0c3b193ed01ec65ee161525986b0144cb700bd773525e5cfb4e76e2b4"
+	ExpectedDXBCSHA256 = "b4e348f227c75e040d0139731b6dfb363f8cc70d1301089f16d14606aacde3c6"
 
 	// ShaderCompilerVersion records the d3dcompiler_47.dll file version used offline.
 	ShaderCompilerVersion = "10.0.26100.9457"

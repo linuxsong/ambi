@@ -46,14 +46,16 @@ type mockHost struct {
 		msg       string
 		assertive bool
 	}
-	onFileRead   func(opID, workerFileID, offset, maxBytes uint64)
-	onFileWOpen  func(opID, reqID uint64)
-	onFileWChunk func(opID, reqID uint64, data []byte)
-	onFileWClose func(opID, reqID uint64)
-	fileRetFalse bool
-	fatals       [][2]string
-	disposed     int
-	funcs        []js.Func
+	onAXClear      func(seq, link uint64)
+	onSetTextInput func(snap map[string]any)
+	onFileRead     func(opID, workerFileID, offset, maxBytes uint64)
+	onFileWOpen    func(opID, reqID uint64)
+	onFileWChunk   func(opID, reqID uint64, data []byte)
+	onFileWClose   func(opID, reqID uint64)
+	fileRetFalse   bool
+	fatals         [][2]string
+	disposed       int
+	funcs          []js.Func
 }
 
 func newMockHost(initObj map[string]any) *mockHost {
@@ -107,12 +109,16 @@ func newMockHost(initObj map[string]any) *mockHost {
 		return nil
 	})
 	add("axClear", func(args []js.Value) any {
-		m.axClears = append(m.axClears, uint64(args[0].Float()))
+		seq := uint64(args[0].Float())
+		m.axClears = append(m.axClears, seq)
 		var link uint64
 		if len(args) > 1 {
 			link = uint64(args[1].Float())
 		}
 		m.axClearLinks = append(m.axClearLinks, link)
+		if m.onAXClear != nil {
+			m.onAXClear(seq, link)
+		}
 		return nil
 	})
 	add("axAnnounce", func(args []js.Value) any {
@@ -124,7 +130,7 @@ func newMockHost(initObj map[string]any) *mockHost {
 	})
 	add("setTextInput", func(args []js.Value) any {
 		v := args[0]
-		m.textInputs = append(m.textInputs, map[string]any{
+		snap := map[string]any{
 			"active":            v.Get("active").Bool(),
 			"multiline":         v.Get("multiline").Bool(),
 			"sessionGen":        uint64(v.Get("sessionGen").Float()),
@@ -137,7 +143,11 @@ func newMockHost(initObj map[string]any) *mockHost {
 			"caretX":            float32(v.Get("caretX").Float()),
 			"caretY":            float32(v.Get("caretY").Float()),
 			"caretH":            float32(v.Get("caretH").Float()),
-		})
+		}
+		m.textInputs = append(m.textInputs, snap)
+		if m.onSetTextInput != nil {
+			m.onSetTextInput(snap)
+		}
 		return nil
 	})
 	add("setClipboardHandler", func(args []js.Value) any {
@@ -1278,12 +1288,14 @@ func TestPlatformTextInputSessionAndMultilineRebuild(t *testing.T) {
 			t.Fatalf("selection update rotated session: gen=%d want=%d composing=%t", w.text.sessionGen, gen1, w.text.composing)
 		}
 
-		// Multiline toggle within same Session silently rotates sessionGen to rebuild host (D4676).
+		// Defensive fallback for an unlawful in-place Multiline flip under the same
+		// Session (Multiline is immutable per non-zero Session per D4679): Web
+		// silently rotates sessionGen to rebuild the EditHost without leaking Preedit.
 		preBefore := len(h.preedits)
 		w.SetTextInput(&platform.TextInput{Session: 55, ID: "", X: 10, Y: 20, W: 120, H: 30, Multiline: true})
 		gen2 := w.text.sessionGen
 		if gen2 <= gen1 || w.text.composing || len(h.preedits) != preBefore {
-			t.Fatalf("Multiline toggle did not silently rotate session: gen=%d->%d composing=%t pre=%v", gen1, gen2, w.text.composing, h.preedits[preBefore:])
+			t.Fatalf("defensive in-place Multiline fallback failed: gen=%d->%d composing=%t pre=%v", gen1, gen2, w.text.composing, h.preedits[preBefore:])
 		}
 
 		// Attaching an AX ID to the same Session refreshes textBridgeNodeID under the same sessionGen
@@ -2319,7 +2331,7 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			w.SetAccessibility(root)
 
 			// 7-gate resolveTextBridgeNodeID checks.
-			ww.text.setDeclared(&platform.TextInput{ID: "tf1", X: 1, Y: 2, W: 80, H: 24})
+			ww.text.setDeclared(&platform.TextInput{Session: 1, ID: "tf1", X: 1, Y: 2, W: 80, H: 24})
 			ww.text.mode = textModeIME
 			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
 				t.Fatalf("modal-blocked tf1 should resolve to 0, got %d", got)
@@ -2869,6 +2881,132 @@ func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
 					t.Fatalf("%s unexpectedly emitted setTextInput: %+v", tc.name, mh.textInputs)
 				}
 			})
+		}
+	})
+}
+
+func TestWebTextTransitionSyncReentrancy(t *testing.T) {
+	t.Run("S0ToS1SyncReenterRestoresS0WithoutDedupBlindspot", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+		p := newWithHost(mh.obj)
+		h := &recordingHandler{}
+		if err := p.Run(func() {
+			win, err := p.NewWindow(platform.WindowOptions{Title: "reenter-s0"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := win.(*Window)
+			s0 := &platform.TextInput{Session: 10, X: 10, Y: 20, W: 100, H: 24, CaretX: 12, CaretY: 22, CaretH: 18}
+			s1 := &platform.TextInput{Session: 10, X: 50, Y: 20, W: 100, H: 24, CaretX: 52, CaretY: 22, CaretH: 18}
+			w.SetTextInput(s0)
+			if len(mh.textInputs) != 1 || !w.text.lastSentValid || w.text.lastSentSnap.x != 10 {
+				t.Fatalf("initial S0 state mismatch: sent=%d valid=%v snap=%+v", len(mh.textInputs), w.text.lastSentValid, w.text.lastSentSnap)
+			}
+
+			// Reenter S0 synchronously while host processes S1: lastSentValid=false
+			// must prevent S0 from being deduplicated against the pre-S1 lastSentSnap.
+			reentered := false
+			mh.onSetTextInput = func(snap map[string]any) {
+				if !reentered && snap["x"].(float32) == 50 {
+					reentered = true
+					w.SetTextInput(s0)
+				}
+			}
+			w.SetTextInput(s1)
+			mh.onSetTextInput = nil
+
+			if !reentered || len(mh.textInputs) != 3 {
+				t.Fatalf("reentrant S0 restore was dropped by dedup: reentered=%v snaps=%+v", reentered, mh.textInputs)
+			}
+			if mh.textInputs[1]["x"].(float32) != 50 || mh.textInputs[2]["x"].(float32) != 10 {
+				t.Fatalf("unexpected wire order: %+v", mh.textInputs)
+			}
+			if !w.text.lastSentValid || w.text.lastSentSnap.x != 10 {
+				t.Fatalf("outer S1 overwrote inner S0 lastSentSnap: valid=%v snap=%+v", w.text.lastSentValid, w.text.lastSentSnap)
+			}
+			// Subsequent identical S0 now deduplicates cleanly.
+			w.SetTextInput(s0)
+			if len(mh.textInputs) != 3 {
+				t.Fatalf("post-reenter identical S0 was not deduplicated: len=%d", len(mh.textInputs))
+			}
+
+			p.Post(func() {
+				w.Close()
+				p.Quit()
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("axClearSyncReenterRestoresActiveAbortsStaleDeactivate", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+		p := newWithHost(mh.obj)
+		h := &recordingHandler{}
+		if err := p.Run(func() {
+			win, err := p.NewWindow(platform.WindowOptions{Title: "reenter-axclear"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := win.(*Window)
+			p.applyControlMessage(ControlMessage{Type: MsgAXActivate, AXActive: true})
+			w.SetAccessibility(&platform.AXNode{
+				ID: "root", Role: "window",
+				Children: []*platform.AXNode{{ID: "ed", Role: "textfield", Focused: true, Actions: []string{"set_value"}, X: 10, Y: 20, W: 100, H: 24}},
+			})
+			w.SetTextInput(&platform.TextInput{Session: 20, ID: "ed", X: 10, Y: 20, W: 100, H: 24})
+			gen1 := w.text.sessionGen
+			p.applyControlMessage(ControlMessage{Type: MsgTextPreedit, TextSessionGen: gen1, TextCaretU16: 1, TextData: "拼"})
+			if !w.text.composing {
+				t.Fatal("expected composing=true before blur")
+			}
+
+			// Force textBridgeLinkSeq overflow so deactivating (wantID=0 != lastSentTextLinkNodeID) invokes axClear first.
+			w.ax.textBridgeLinkSeq = maxSafeJSInt - 1
+			preBefore := len(h.preedits)
+			reentered := false
+			mh.onAXClear = func(seq, link uint64) {
+				if !reentered {
+					reentered = true
+					// Synchronously restore focus and activate a new IME session during axClear.
+					p.latestGeom.focused = true
+					w.SetTextInput(&platform.TextInput{Session: 21, ID: "ed2", X: 15, Y: 25, W: 120, H: 28})
+				}
+			}
+			// Simulate blur deactivation with emitPreeditClear=true.
+			p.latestGeom.focused = false
+			w.reconcileTextInput(true, false, w.text.session)
+			mh.onAXClear = nil
+
+			if !reentered {
+				t.Fatal("axClear hook did not fire on linkOverflow")
+			}
+			last := mh.textInputs[len(mh.textInputs)-1]
+			if !last["active"].(bool) || last["x"].(float32) != 15 {
+				t.Fatalf("stale outer deactivate overwrote reentered active session: snaps=%+v", mh.textInputs)
+			}
+			if w.text.mode != textModeIME || w.text.session != 21 || !w.text.lastSentValid || !w.text.lastSentSnap.active {
+				t.Fatalf("final state mismatch: mode=%d sess=%d valid=%v snap=%+v",
+					w.text.mode, w.text.session, w.text.lastSentValid, w.text.lastSentSnap)
+			}
+			if len(h.preedits) != preBefore {
+				t.Fatalf("stale outer deactivate leaked empty PreeditEvent: %+v", h.preedits[preBefore:])
+			}
+
+			p.Post(func() {
+				w.Close()
+				p.Quit()
+			})
+		}); err != nil {
+			t.Fatal(err)
 		}
 	})
 }

@@ -396,24 +396,31 @@ func TestDarwinSessionAndFailClosedQueries(t *testing.T) {
 	anon1 := &platform.TextInput{Session: 10, ID: "", SelStart: 0, SelEnd: 0}
 	anon1Sel := &platform.TextInput{Session: 10, ID: "", SelStart: 2, SelEnd: 4}
 	anon1AX := &platform.TextInput{Session: 10, ID: "ax-10", SelStart: 2, SelEnd: 4}
+	anon1Secure := &platform.TextInput{Session: 10, ID: "", Secure: true}
 	anon2 := &platform.TextInput{Session: 11, ID: "", SelStart: 0, SelEnd: 0}
 
-	if darwinSessionShouldDiscard(false, 0, anon1) {
+	if darwinSessionShouldDiscard(false, 0, false, anon1) {
 		t.Fatal("undrawn initial focus should not discard")
 	}
-	if darwinSessionShouldDiscard(true, 10, anon1Sel) {
+	if darwinSessionShouldDiscard(true, 10, false, anon1Sel) {
 		t.Fatal("selection-only update within same Session must not discard")
 	}
-	if darwinSessionShouldDiscard(true, 10, anon1AX) {
+	if darwinSessionShouldDiscard(true, 10, false, anon1AX) {
 		t.Fatal("adding AX ID to same Session must not discard")
 	}
-	if !darwinSessionShouldDiscard(true, 10, anon2) {
+	if !darwinSessionShouldDiscard(true, 10, false, anon1Secure) {
+		t.Fatal("toggling Secure true within same Session must discard")
+	}
+	if !darwinSessionShouldDiscard(true, 10, true, anon1) {
+		t.Fatal("toggling Secure false within same Session must discard")
+	}
+	if !darwinSessionShouldDiscard(true, 10, false, anon2) {
 		t.Fatal("switching Session must discard")
 	}
-	if !darwinSessionShouldDiscard(true, 10, &platform.TextInput{ID: "ax-only"}) {
+	if !darwinSessionShouldDiscard(true, 10, false, &platform.TextInput{ID: "ax-only"}) {
 		t.Fatal("switching from active Session to Session 0 must discard")
 	}
-	if !darwinSessionShouldDiscard(true, 10, nil) {
+	if !darwinSessionShouldDiscard(true, 10, false, nil) {
 		t.Fatal("clearing TextInput to nil must discard")
 	}
 
@@ -456,8 +463,10 @@ func TestDarwinSessionAndFailClosedQueries(t *testing.T) {
 
 type darwinReentrantIMEHandler struct {
 	recorder
-	onTextState func()
-	onIMECommit func(platform.IMECommitEvent)
+	onTextState   func()
+	onTextRect    func()
+	onTextIndexAt func()
+	onIMECommit   func(platform.IMECommitEvent)
 }
 
 func (h *darwinReentrantIMEHandler) TextStateFor(session uint64) (platform.TextState, bool) {
@@ -465,6 +474,20 @@ func (h *darwinReentrantIMEHandler) TextStateFor(session uint64) (platform.TextS
 		h.onTextState()
 	}
 	return h.recorder.TextStateFor(session)
+}
+
+func (h *darwinReentrantIMEHandler) TextRectFor(session uint64, start, end int) (float32, float32, float32, float32, bool) {
+	if h.onTextRect != nil {
+		h.onTextRect()
+	}
+	return h.recorder.TextRectFor(session, start, end)
+}
+
+func (h *darwinReentrantIMEHandler) TextIndexAtFor(session uint64, x, y float32) int {
+	if h.onTextIndexAt != nil {
+		h.onTextIndexAt()
+	}
+	return h.recorder.TextIndexAtFor(session, x, y)
 }
 
 func (h *darwinReentrantIMEHandler) IMECommit(ev platform.IMECommitEvent) {
@@ -656,7 +679,12 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		var sawOpDepth int
 		var sawEnvelopeSession uint64
 		var rejectedAfterSwitch bool
+		reenteredInvalidate := false
 		activeICInvalidate = func() {
+			if reenteredInvalidate {
+				return
+			}
+			reenteredInvalidate = true
 			sawOpDepth = len(w.ime.activeOp)
 			if sawOpDepth > 0 {
 				sawEnvelopeSession = w.ime.activeOp[sawOpDepth-1].session
@@ -688,6 +716,169 @@ func TestDarwinIMEReentrancyAndGenerationGuards(t *testing.T) {
 		}
 		if !w.imeMouse(0, platform.PointerDown) || w.ime.mouse || w.ime.session != 71 {
 			t.Errorf("imeMouse set mouse=true on switched session: mouse=%v sess=%d", w.ime.mouse, w.ime.session)
+		}
+		activeICHandleEvent = nil
+
+		// 8. Secure toggle bumps targetRev, calls discardInputFor, resets same/mouse,
+		//    and restrictInputSources is a safe no-op when w.view == 0 (D4679).
+		wNoView := &window{ready: true, h: h}
+		wNoView.setDrawn(&platform.TextInput{Session: 80, SelStart: 1, SelEnd: 1})
+		revBefore := wNoView.ime.targetRev
+		wNoView.setDrawn(&platform.TextInput{Session: 80, Secure: true, SelStart: 2, SelEnd: 2})
+		if wNoView.ime.targetRev <= revBefore || !wNoView.ime.secure || wNoView.ime.sel != [2]int{2, 2} {
+			t.Errorf("w.view==0 Secure toggle state mismatch: rev=%d->%d secure=%v sel=%v",
+				revBefore, wNoView.ime.targetRev, wNoView.ime.secure, wNoView.ime.sel)
+		}
+
+		discards = 0
+		w = &window{ready: true, h: h, view: view}
+		w.setDrawn(&platform.TextInput{Session: 82})
+		w.ime.mouse, w.ime.mouseSession, w.ime.mouseRev = true, 82, w.ime.targetRev
+		revBefore = w.ime.targetRev
+		activeICDiscard = func() {
+			discards++
+			w.view = 0 // mock view is an NSObject, not NSView
+		}
+		w.setDrawn(&platform.TextInput{Session: 82, Secure: true})
+		if discards != 1 || w.ime.targetRev <= revBefore || !w.ime.secure || w.ime.mouse || w.ime.mouseSession != 0 || w.ime.mouseRev != 0 {
+			t.Errorf("Secure toggle did not discard/bump/clear mouse: discards=%d rev=%d->%d secure=%v mouse=%v/%d/%d",
+				discards, revBefore, w.ime.targetRev, w.ime.secure, w.ime.mouse, w.ime.mouseSession, w.ime.mouseRev)
+		}
+		activeICDiscard = nil
+
+		// 9. doCommandBySelector: and unmarkText both resolve through resolveIMEEnvelope();
+		//    rejected doCommandBySelector: stays consumed (true) when drawn (D4679, P2-4).
+		rCmd := &recorder{doc: &fakeDoc{text: "a", caret: 1, preedit: "拼", preeditCaret: 3}, activeSession: 90}
+		wCmd := &window{ready: true, h: rCmd}
+		if wCmd.handleDoCommandBySelector(sel("insertNewline:")) {
+			t.Error("undrawn window should not consume doCommandBySelector:")
+		}
+		wCmd.setDrawn(&platform.TextInput{Session: 90})
+		// Muted or stale activeOp envelope: doCommandBySelector MUST still return true (consumed) without delivering key.
+		wCmd.withIMEOp(90, wCmd.ime.targetRev, true, func() {
+			if !wCmd.handleDoCommandBySelector(sel("insertNewline:")) {
+				t.Error("muted drawn window failed to consume doCommandBySelector:")
+			}
+			wCmd.handleUnmarkText()
+		})
+		wCmd.withIMEOp(90, wCmd.ime.targetRev-1, false, func() {
+			if !wCmd.handleDoCommandBySelector(sel("insertNewline:")) {
+				t.Error("stale-rev drawn window failed to consume doCommandBySelector:")
+			}
+			wCmd.handleUnmarkText()
+		})
+		if len(rCmd.keys) != 0 || len(rCmd.takeLog()) != 0 {
+			t.Errorf("rejected envelope delivered command or unmark: keys=%+v", rCmd.keys)
+		}
+		// Valid envelope delivers both command and unmarkText commit.
+		if !wCmd.handleDoCommandBySelector(sel("insertNewline:")) || len(rCmd.keys) != 1 || rCmd.keys[0].Key != "enter" {
+			t.Errorf("valid doCommandBySelector failed: keys=%+v", rCmd.keys)
+		}
+		wCmd.handleUnmarkText()
+		wantLog(t, rCmd, "valid handleUnmarkText commits once", "imecommit:拼")
+
+		// 10. imeFirstRectForRange and imeCharIndexAtPoint re-verify w.live() && w.imeOwnsTarget(session, targetRev)
+		//     after Handler query and before returning to AppKit (D4679).
+		hGeom := &darwinReentrantIMEHandler{}
+		hGeom.activeSession = 100
+		hGeom.doc = &fakeDoc{text: "a😀b", caret: 1}
+		wGeom := &window{ready: true, h: hGeom}
+		wGeom.setDrawn(&platform.TextInput{Session: 100})
+		actual := nsRange{Location: nsNotFound}
+		gotRect := wGeom.imeFirstRectForRange(nsRange{Location: nsNotFound}, &actual, func(b platform.Rect) nsRect {
+			return nsRect{Origin: nsPoint{X: float64(b.X), Y: float64(b.Y)}, Size: nsSize{W: float64(b.W), H: float64(b.H)}}
+		})
+		if gotRect.Size.H <= 0 || actual.Location == nsNotFound {
+			t.Errorf("live imeFirstRectForRange failed: rect=%+v actual=%+v", gotRect, actual)
+		}
+		// Switch session inside TextRectFor -> empty rect and actual untouched.
+		actual = nsRange{Location: nsNotFound}
+		hGeom.onTextRect = func() {
+			hGeom.activeSession = 101
+			wGeom.setDrawn(&platform.TextInput{Session: 101})
+		}
+		gotRect = wGeom.imeFirstRectForRange(nsRange{Location: 0, Length: 1}, &actual, func(b platform.Rect) nsRect {
+			return nsRect{Size: nsSize{W: 10, H: 10}}
+		})
+		hGeom.onTextRect = nil
+		if gotRect != (nsRect{}) || actual.Location != nsNotFound {
+			t.Errorf("stale TextRectFor leaked rect: rect=%+v actual=%+v", gotRect, actual)
+		}
+		// Close inside toScreen -> empty rect and actual untouched.
+		actual = nsRange{Location: nsNotFound}
+		gotRect = wGeom.imeFirstRectForRange(nsRange{Location: 0, Length: 1}, &actual, func(b platform.Rect) nsRect {
+			wGeom.closed = true
+			return nsRect{Size: nsSize{W: 10, H: 10}}
+		})
+		if gotRect != (nsRect{}) || actual.Location != nsNotFound {
+			t.Errorf("closed toScreen leaked rect: rect=%+v actual=%+v", gotRect, actual)
+		}
+
+		// imeCharIndexAtPoint live + reentrant session switch inside TextIndexAtFor and toLocal.
+		wGeom.closed = false
+		hGeom.activeSession = 102
+		wGeom.setDrawn(&platform.TextInput{Session: 102})
+		if idx := wGeom.imeCharIndexAtPoint(func() (float32, float32) { return 0, 0 }); idx == nsNotFound {
+			t.Errorf("live imeCharIndexAtPoint = nsNotFound, want valid index")
+		}
+		hGeom.onTextIndexAt = func() {
+			hGeom.activeSession = 103
+			wGeom.setDrawn(&platform.TextInput{Session: 103})
+		}
+		if idx := wGeom.imeCharIndexAtPoint(func() (float32, float32) { return 0, 0 }); idx != nsNotFound {
+			t.Errorf("stale TextIndexAtFor returned %d, want nsNotFound", idx)
+		}
+		hGeom.onTextIndexAt = nil
+		if idx := wGeom.imeCharIndexAtPoint(func() (float32, float32) {
+			wGeom.setDrawn(nil)
+			return 0, 0
+		}); idx != nsNotFound {
+			t.Errorf("stale toLocal returned %d, want nsNotFound", idx)
+		}
+
+		// 11. imeMouse binds (mouseSession, mouseRev) and rejects stale drags/releases after
+		//     session switch, Secure toggle, or rev change (D4679).
+		wMouse := &window{ready: true, h: h, view: view}
+		h.activeSession = 110
+		h.doc = &fakeDoc{text: "a", caret: 1, preedit: "拼", preeditCaret: 3}
+		wMouse.setDrawn(&platform.TextInput{Session: 110})
+		mouseCalls := 0
+		activeICHandleEvent = func(objc.ID) bool {
+			mouseCalls++
+			return true
+		}
+		if !wMouse.imeMouse(0, platform.PointerDown) || !wMouse.ime.mouse ||
+			wMouse.ime.mouseSession != 110 || wMouse.ime.mouseRev != wMouse.ime.targetRev {
+			t.Errorf("PointerDown did not bind mouse ownership: mouse=%v sess=%d rev=%d",
+				wMouse.ime.mouse, wMouse.ime.mouseSession, wMouse.ime.mouseRev)
+		}
+		// Valid drag and release route to inputContext, release clears mouse capture.
+		if !wMouse.imeMouse(0, platform.PointerMove) || !wMouse.ime.mouse || mouseCalls != 2 {
+			t.Errorf("valid PointerMove failed: mouse=%v calls=%d", wMouse.ime.mouse, mouseCalls)
+		}
+		if !wMouse.imeMouse(0, platform.PointerUp) || wMouse.ime.mouse || wMouse.ime.mouseSession != 0 || mouseCalls != 3 {
+			t.Errorf("valid PointerUp did not clear mouse: mouse=%v sess=%d calls=%d", wMouse.ime.mouse, wMouse.ime.mouseSession, mouseCalls)
+		}
+		// Stale targetRev rejects drag/release and clears mouse capture without calling inputContext.
+		if !wMouse.imeMouse(0, platform.PointerDown) || !wMouse.ime.mouse {
+			t.Error("second PointerDown failed")
+			return
+		}
+		wMouse.ime.targetRev++
+		callsBefore := mouseCalls
+		if wMouse.imeMouse(0, platform.PointerMove) || wMouse.ime.mouse || mouseCalls != callsBefore {
+			t.Errorf("stale targetRev PointerMove was not rejected: mouse=%v calls=%d->%d", wMouse.ime.mouse, callsBefore, mouseCalls)
+		}
+		// Session switch via setDrawn clears mouse capture before subsequent drag/release.
+		if !wMouse.imeMouse(0, platform.PointerDown) || !wMouse.ime.mouse {
+			t.Error("third PointerDown failed")
+			return
+		}
+		h.activeSession = 111
+		wMouse.setDrawn(&platform.TextInput{Session: 111})
+		callsBefore = mouseCalls
+		if wMouse.ime.mouse || wMouse.imeMouse(0, platform.PointerUp) || mouseCalls != callsBefore {
+			t.Errorf("session-switched PointerUp was not rejected: mouse=%v calls=%d->%d", wMouse.ime.mouse, callsBefore, mouseCalls)
 		}
 		activeICHandleEvent = nil
 	})

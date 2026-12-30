@@ -1473,7 +1473,7 @@ func (w *window) location(event objc.ID) nsPoint {
 func (w *window) resetPointerState() {
 	w.buttons = 0
 	w.saveTitleBarMouseDown(0)
-	w.ime.mouse = false
+	w.ime.clearMouse()
 }
 
 // cancelPointerStream resets local pointer state before notifying the handler

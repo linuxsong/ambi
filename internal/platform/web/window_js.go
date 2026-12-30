@@ -51,7 +51,8 @@ type Window struct {
 	// Input and SyncPolicy state (SSOT row 3, UI thread only).
 	input webInputState
 	// Text input declared/effective state and key-commit ring (SSOT rows 1 & 2, UI thread only).
-	text webTextState
+	text              webTextState
+	textTransitionGen uint64 // orthogonal reconciliation epoch guarding sync JS reentrancy (D4679)
 	// Incremental accessibility mirror and activation state (SSOT rows 1 & 2, UI thread only).
 	ax webAXState
 }
@@ -232,12 +233,22 @@ func (w *Window) repushActiveTextInput() {
 	w.reconcileTextInputWithForce(false, false, w.text.session, true)
 }
 
+func (w *Window) textTransitionAlive(gen uint64, allowClosedDeactivate bool) bool {
+	if w.textTransitionGen != gen || w.plat.quitRequested.Load() {
+		return false
+	}
+	return !w.closed || allowClosedDeactivate
+}
+
 func (w *Window) reconcileTextInputWithForce(
 	emitPreeditClear, metaChanged bool,
 	prevSession uint64,
 	forceSend bool,
 ) {
-	sessionChanged, prevComposing, snap, shouldSend, linkOverflow := w.text.applyTransitionWithLink(
+	w.textTransitionGen++
+	gen := w.textTransitionGen
+	closing := w.closed
+	sessionChanged, prevComposing, snap, shouldSend, linkOverflow := w.text.planTransitionWithLink(
 		w.textActive(),
 		metaChanged,
 		func(wantMode webTextMode) (uint32, uint64, bool) {
@@ -245,19 +256,32 @@ func (w *Window) reconcileTextInputWithForce(
 		},
 		forceSend,
 	)
+	allowClosedDeactivate := closing && !snap.active
+	if linkOverflow || shouldSend {
+		w.text.invalidateLastSent()
+	}
 	if linkOverflow {
+		if !w.textTransitionAlive(gen, allowClosedDeactivate) {
+			return
+		}
 		w.deactivateAXTerminal()
 	}
 	if shouldSend {
+		if !w.textTransitionAlive(gen, allowClosedDeactivate) {
+			return
+		}
 		if !linkOverflow {
 			w.ax.commitTextBridgeLink(snap.textBridgeNodeID, snap.textBridgeLinkSeq)
 		}
 		w.plat.callHostSafe("setTextInput", snap.toJSMap())
+		if w.textTransitionAlive(gen, false) {
+			w.text.commitLastSent(snap)
+		}
 	}
 	if !sessionChanged || !emitPreeditClear || !prevComposing || prevSession == 0 {
 		return
 	}
-	if w.closed || w.plat.quitRequested.Load() {
+	if !w.textTransitionAlive(gen, false) {
 		return
 	}
 	w.handler.Preedit(platform.PreeditEvent{Session: prevSession})

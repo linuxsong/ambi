@@ -1201,6 +1201,27 @@ func (h *d4640BaseHandler) TextState() (platform.TextState, bool) {
 	return h.doc.state(), true
 }
 
+func (h *d4640BaseHandler) TextStateFor(session uint64) (platform.TextState, bool) {
+	if session == 0 {
+		return platform.TextState{}, false
+	}
+	return h.TextState()
+}
+
+func (h *d4640BaseHandler) TextRectFor(session uint64, start, end int) (float32, float32, float32, float32, bool) {
+	if session == 0 || h.doc == nil {
+		return 0, 0, 0, 0, false
+	}
+	return h.doc.rect(start, end)
+}
+
+func (h *d4640BaseHandler) TextIndexAtFor(session uint64, x, y float32) int {
+	if session == 0 || h.doc == nil {
+		return -1
+	}
+	return h.doc.indexAt(x, y)
+}
+
 func (h *d4640BaseHandler) drain() (values, replaces []string) {
 	values, replaces = slices.Clone(h.values), slices.Clone(h.replaces)
 	h.values, h.replaces = nil, nil
@@ -1394,7 +1415,7 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 					{ID: "tf", Role: "textfield", Value: "ab", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
 				},
 			})
-			w.ime.drawn, w.ime.id = true, "tf"
+			w.ime.drawn, w.ime.id, w.ime.session = true, "tf", 1
 			w.imeSetMarkedText("ni", nsRange{Location: 2}, noRange)
 			if st, ok := h.TextState(); !ok || st.MarkStart < 0 {
 				t.Errorf("expected active composition, got %+v ok=%v", st, ok)

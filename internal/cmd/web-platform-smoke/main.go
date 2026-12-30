@@ -637,7 +637,7 @@ func (a *smokeApp) handleSessionG2Key(key string) {
 	case "f8":
 		a.g2Mode = "combo-ml"
 		a.publishSessionG2Tree()
-		a.win.SetTextInput(&platform.TextInput{Session: 13, ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
+		a.win.SetTextInput(&platform.TextInput{Session: 15, ID: "g2-cb", Multiline: true, X: 20, Y: 186, W: 180, H: 32, CaretX: 30, CaretY: 192, CaretH: 18})
 		fmt.Println("SMOKE_G2_STATE mode=combo-ml")
 	}
 }

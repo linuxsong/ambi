@@ -735,7 +735,10 @@ type Window interface {
 	// Hide hides the window without closing it; Activate shows it again.
 	// Handler.VisibilityChanged(false) reports when the window is hidden,
 	// which may be later (macOS leaves full screen first) or never (when
-	// Activate comes first).
+	// Activate comes first). Hide is also a visibility IME retirement barrier:
+	// while hidden, active IME routing is stopped and any ongoing composition
+	// is retired per backend visibility rules until the window becomes visible
+	// and focused again (D4679).
 	Hide()
 	// Minimize asks the window system to minimize a visible window.
 	Minimize()
@@ -1425,13 +1428,19 @@ type TextInput struct {
 	// placing IME candidate windows; CaretH is 0 when unknown and the
 	// field's rect is used instead.
 	CaretX, CaretY, CaretH float32
-	// Multiline reports whether the field accepts newlines.
+	// Multiline reports whether the field accepts newlines. Within a single
+	// non-zero Session, Multiline is immutable (D4679): switching between
+	// single-line and multi-line inputs must allocate a new non-zero Session
+	// (backends such as Web treat an unlawful in-place Multiline flip only as
+	// a defensive silent-rebuild fallback).
 	Multiline bool
-	// Secure marks a single-line password field. The platform keeps its
-	// text from other processes: macOS turns on secure keyboard input,
-	// allows only Roman input sources and does not show the text to input
-	// methods (ADR-022); X11 keeps the input method out of it (keys bypass
-	// XIM and are decoded with the keyboard layout).
+	// Secure marks a single-line password field. ActiveIMESession returns 0
+	// for Secure fields so Wayland, X11, Win32, and Web keep the input method
+	// disabled (keys bypass XIM/IMM32/TextBridge). On macOS (ADR-022 §3.2
+	// exception, D4679), a Secure field remains Drawn so HIToolbox secure
+	// keyboard input and Roman dead-key layouts still work, while input
+	// sources are restricted to Roman locales, switching Secure discards any
+	// active marked text, and attributedSubstringForProposedRange returns nil.
 	Secure bool
 	// SelStart and SelEnd give the selection byte offsets into Text
 	// (SelStart <= SelEnd; equal for a caret) so accessibility sees changes.
@@ -1446,6 +1455,9 @@ type TextInput struct {
 	Selecting bool
 	// Session is a process-wide monotonic non-zero IME session token (D4676).
 	// Zero strictly means no active IME session (never falls back to ID).
+	// Callers and backends derive the active non-secure IME session via
+	// ActiveIMESession (returning 0 for nil, Secure:true, or Session==0; see
+	// Secure for the macOS ADR-022 §3.2 Roman dead-key exception).
 	// Authorities must fail closed rather than wrap past math.MaxUint64.
 	Session uint64
 	// TextRev increments only when committed text changes (selection-only

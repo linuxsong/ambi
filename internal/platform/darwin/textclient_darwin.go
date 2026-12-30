@@ -23,22 +23,28 @@ type darwinIMEOpFrame struct {
 // TextInputSessionReader when asked. Main-thread only.
 type imeState struct {
 	drawn     bool               // a ui text field is focused
+	secure    bool               // it is a password field (secureinput_darwin.go)
+	selecting bool               // pointer drag is still extending selection (axTextOf)
 	id        string             // optional accessibility semantic ID
 	session   uint64             // process-wide monotonic non-zero IME session token (D4676)
 	targetRev uint64             // single binding/lifecycle epoch guarding reentrancy
 	activeOp  []darwinIMEOpFrame // attribution envelope stack for all inputContext calls (D4676 P1-2)
-	secure    bool               // it is a password field (secureinput_darwin.go)
 	geom      [7]float32         // its rect and caret, to tell the input method when characters move
 	sel       [2]int             // its selection assistive technologies were told of, or got with focus
-	// selecting is set while the pointer pressed in it still makes a
-	// selection; assistive technologies get sel meanwhile (axTextOf).
-	selecting bool
 
-	key        objc.ID // key-down being passed through the input context, or 0
-	keyUsed    bool    // key already reached the ui as a command
-	reported   bool    // the input context reported something to the ui while handling key
-	mouse      bool    // the input context took the left-button press in progress
-	committing bool    // guards commitComposition against reentrant double commit
+	key          objc.ID // key-down being passed through the input context, or 0
+	mouseSession uint64  // IME session owning the left-button capture in progress (D4679)
+	mouseRev     uint64  // targetRev owning the left-button capture in progress (D4679)
+	keyUsed      bool    // key already reached the ui as a command
+	reported     bool    // the input context reported something to the ui while handling key
+	mouse        bool    // the input context took the left-button press in progress
+	committing   bool    // guards commitComposition against reentrant double commit
+}
+
+func (s *imeState) clearMouse() {
+	s.mouse = false
+	s.mouseSession = 0
+	s.mouseRev = 0
 }
 
 // textInputMethods are AmbiPlatformView's required NSTextInputClient
@@ -61,10 +67,7 @@ var textInputMethods = []struct {
 			a.enterCallback()
 			defer a.leaveCallback()
 		}
-		if w := viewWindow(self); w != nil && w.live() && w.ime.drawn {
-			if !w.imeMuted() {
-				w.imeCommand(command)
-			}
+		if viewWindow(self).handleDoCommandBySelector(command) {
 			return
 		}
 		msgSuperID(&objcSuper{receiver: self, class: clsView}, cmd, objc.ID(command))
@@ -83,9 +86,7 @@ var textInputMethods = []struct {
 			a.enterCallback()
 			defer a.leaveCallback()
 		}
-		if w := imeWindow(self); w != nil {
-			w.commitComposition()
-		}
+		viewWindow(self).handleUnmarkText()
 	}},
 	{"selectedRange", func(self objc.ID, _ objc.SEL) nsRange {
 		if a := viewApp(self); a != nil {
@@ -158,25 +159,12 @@ var textInputMethods = []struct {
 		if w == nil {
 			return nsRect{}
 		}
-		st, session, _, ok := w.imeTextState()
-		if !ok {
-			return nsRect{}
-		}
-		if r.Location == nsNotFound {
-			r = range16(st.Text, st.SelStart, st.SelEnd)
-		}
-		resolved, _, _ := composedRangeInWindow(st.Text, r, false)
-		box, covered, ok := firstTextRect(w.h, session, st.Text, resolved)
-		if !ok || !w.live() {
-			return nsRect{}
-		}
-		if actual != nil {
-			*actual = covered
-		}
-		// The content view is flipped and fills the window: logical window
-		// coordinates are view coordinates. Points throughout, no scaling.
-		local := nsRect{Origin: nsPoint{X: float64(box.X), Y: float64(box.Y)}, Size: nsSize{W: float64(box.W), H: float64(box.H)}}
-		return msgRectToRect(w.nsWindow, sel("convertRectToScreen:"), msgConvRect(w.view, sel("convertRect:toView:"), local, 0))
+		return w.imeFirstRectForRange(r, actual, func(box platform.Rect) nsRect {
+			// The content view is flipped and fills the window: logical window
+			// coordinates are view coordinates. Points throughout, no scaling.
+			local := nsRect{Origin: nsPoint{X: float64(box.X), Y: float64(box.Y)}, Size: nsSize{W: float64(box.W), H: float64(box.H)}}
+			return msgRectToRect(w.nsWindow, sel("convertRectToScreen:"), msgConvRect(w.view, sel("convertRect:toView:"), local, 0))
+		})
 	}},
 	{"characterIndexForPoint:", func(self objc.ID, _ objc.SEL, p nsPoint) uint64 {
 		if a := viewApp(self); a != nil {
@@ -187,17 +175,11 @@ var textInputMethods = []struct {
 		if w == nil {
 			return nsNotFound
 		}
-		st, session, _, ok := w.imeTextState()
-		if !ok {
-			return nsNotFound
-		}
-		wp := msgPointToPt(w.nsWindow, sel("convertPointFromScreen:"), p)
-		vp := msgConvPoint(w.view, sel("convertPoint:fromView:"), wp, 0)
-		i := platform.QueryTextIndexAt(w.h, session, float32(vp.X), float32(vp.Y))
-		if i < 0 {
-			return nsNotFound
-		}
-		return utf16Index(st.Text, i)
+		return w.imeCharIndexAtPoint(func() (float32, float32) {
+			wp := msgPointToPt(w.nsWindow, sel("convertPointFromScreen:"), p)
+			vp := msgConvPoint(w.view, sel("convertPoint:fromView:"), wp, 0)
+			return float32(vp.X), float32(vp.Y)
+		})
 	}},
 }
 
@@ -228,6 +210,70 @@ func addTextInputClient(cls objc.Class) error {
 		return errors.New("darwin: cannot adopt NSTextInputClient")
 	}
 	return nil
+}
+
+// handleDoCommandBySelector routes doCommandBySelector: through
+// resolveIMEEnvelope(). When the window has a Drawn field, a rejected envelope
+// still stays consumed (returns true) so AppKit never falls back to msgSuperID
+// / NSBeep (D4679).
+func (w *window) handleDoCommandBySelector(command objc.SEL) bool {
+	if w == nil || !w.live() || !w.ime.drawn {
+		return false
+	}
+	if _, ok := w.resolveIMEEnvelope(); ok {
+		w.imeCommand(command)
+	}
+	return true
+}
+
+// handleUnmarkText routes unmarkText through resolveIMEEnvelope() and commits
+// the composition against the captured (session, targetRev) envelope (D4679).
+func (w *window) handleUnmarkText() {
+	if w == nil {
+		return
+	}
+	if env, ok := w.resolveIMEEnvelope(); ok {
+		w.commitCompositionFor(env.session, env.targetRev)
+	}
+}
+
+func (w *window) imeFirstRectForRange(r nsRange, actual *nsRange, toScreen func(platform.Rect) nsRect) nsRect {
+	st, session, targetRev, ok := w.imeTextState()
+	if !ok {
+		return nsRect{}
+	}
+	if r.Location == nsNotFound {
+		r = range16(st.Text, st.SelStart, st.SelEnd)
+	}
+	resolved, _, _ := composedRangeInWindow(st.Text, r, false)
+	box, covered, ok := firstTextRect(w.h, session, st.Text, resolved)
+	if !ok || !w.live() || !w.imeOwnsTarget(session, targetRev) {
+		return nsRect{}
+	}
+	screenRect := toScreen(box)
+	if !w.live() || !w.imeOwnsTarget(session, targetRev) {
+		return nsRect{}
+	}
+	if actual != nil {
+		*actual = covered
+	}
+	return screenRect
+}
+
+func (w *window) imeCharIndexAtPoint(toLocal func() (float32, float32)) uint64 {
+	st, session, targetRev, ok := w.imeTextState()
+	if !ok {
+		return nsNotFound
+	}
+	x, y := toLocal()
+	if !w.live() || !w.imeOwnsTarget(session, targetRev) {
+		return nsNotFound
+	}
+	i := platform.QueryTextIndexAt(w.h, session, x, y)
+	if i < 0 || !w.live() || !w.imeOwnsTarget(session, targetRev) {
+		return nsNotFound
+	}
+	return utf16Index(st.Text, i)
 }
 
 // firstTextRect converts the normalized AppKit request to byte offsets and
@@ -413,15 +459,16 @@ func darwinPreeditEvent(session uint64, s string, selected nsRange) platform.Pre
 }
 
 // darwinSessionShouldDiscard reports whether transitioning from the current
-// IME session to ti must discard AppKit's active marked text.
-func darwinSessionShouldDiscard(curDrawn bool, curSession uint64, ti *platform.TextInput) bool {
+// IME session or Secure mode to ti must discard AppKit's active marked text
+// (D4679).
+func darwinSessionShouldDiscard(curDrawn bool, curSession uint64, curSecure bool, ti *platform.TextInput) bool {
 	if !curDrawn {
 		return false
 	}
 	if ti == nil {
 		return true
 	}
-	return ti.Session != curSession
+	return ti.Session != curSession || ti.Secure != curSecure
 }
 
 // imeInsertText handles insertText:replacementRange:. Every text insertion
@@ -634,7 +681,7 @@ func (w *window) imeFlagsChanged(event objc.ID) {
 func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 	switch phase {
 	case platform.PointerDown:
-		w.ime.mouse = false
+		w.ime.clearMouse()
 		st, ownerSession, ownerRev, ok := w.imeTextState()
 		if !ok || !composing(st) {
 			return false
@@ -648,6 +695,8 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 		if handled {
 			if w.imeOwnsTarget(ownerSession, ownerRev) {
 				w.ime.mouse = true
+				w.ime.mouseSession = ownerSession
+				w.ime.mouseRev = ownerRev
 			}
 			return true
 		}
@@ -657,12 +706,23 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 		if !w.ime.mouse {
 			return false
 		}
-		w.ime.mouse = phase != platform.PointerUp
-		ownerSession, ownerRev := w.ime.session, w.ime.targetRev
-		if ic := send(w.view, "inputContext"); ic != 0 {
-			w.withIMEOp(ownerSession, ownerRev, ownerSession == 0, func() {
-				sendBool(ic, "handleEvent:", event)
-			})
+		ownerSession, ownerRev := w.ime.mouseSession, w.ime.mouseRev
+		if !w.imeOwnsTarget(ownerSession, ownerRev) {
+			w.ime.clearMouse()
+			return false
+		}
+		if phase == platform.PointerUp {
+			w.ime.clearMouse()
+		}
+		if w.view != 0 {
+			if ic := send(w.view, "inputContext"); ic != 0 {
+				w.withIMEOp(ownerSession, ownerRev, false, func() {
+					sendBool(ic, "handleEvent:", event)
+				})
+			}
+		}
+		if !w.imeOwnsTarget(ownerSession, ownerRev) {
+			w.ime.clearMouse()
 		}
 		return true
 	case platform.PointerLeave, platform.PointerCancel:
@@ -671,8 +731,9 @@ func (w *window) imeMouse(event objc.ID, phase platform.PointerPhase) bool {
 }
 
 // setDrawn records whether ti (nil when nothing is focused) declares a
-// focused text field and reports whether that changed. Leaving a field or
-// switching IME sessions drops the input method's composition silently (D4676).
+// focused text field and reports whether that changed. Leaving a field,
+// switching IME sessions, or toggling Secure drops the input method's
+// composition silently (D4676, D4679).
 func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
 	drawn := ti != nil
 	var id string
@@ -689,11 +750,11 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
 		selecting = cp.Selecting
 		secure = cp.Secure
 	}
-	curSession, oldRev := w.ime.session, w.ime.targetRev
-	if drawn != w.ime.drawn || nextSession != curSession || w.imeMuted() {
+	curSession, oldRev, curSecure := w.ime.session, w.ime.targetRev, w.ime.secure
+	if drawn != w.ime.drawn || nextSession != curSession || secure != curSecure || w.imeMuted() {
 		w.ime.targetRev++
 	}
-	if darwinSessionShouldDiscard(w.ime.drawn, curSession, ti) {
+	if darwinSessionShouldDiscard(w.ime.drawn, curSession, curSecure, ti) {
 		discardRev := w.ime.targetRev
 		w.ime.session = 0
 		w.discardInputFor(curSession, oldRev)
@@ -706,15 +767,16 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
 	// A new field's selection comes with its focus. In the same field, a
 	// selection the pointer is still making is told once it is released,
 	// as NSTextView does.
-	same := drawn && !toggled && ((nextSession != 0 && nextSession == curSession) || (nextSession == 0 && curSession == 0 && id == w.ime.id))
+	same := drawn && !toggled && secure == w.ime.secure &&
+		((nextSession != 0 && nextSession == curSession) || (nextSession == 0 && curSession == 0 && id == w.ime.id))
 	selected := same && !selecting && selection != w.ime.sel
 	if !same || selected {
 		w.ime.sel = selection
 	}
 	w.ime.selecting = selecting
 	w.ime.drawn, w.ime.id, w.ime.session, w.ime.geom = drawn, id, nextSession, geom
-	if !drawn {
-		w.ime.mouse = false
+	if !drawn || nextSession != curSession || secure != w.ime.secure {
+		w.ime.clearMouse()
 	}
 	ownerSession, ownerRev := w.ime.session, w.ime.targetRev
 	if secure != w.ime.secure {

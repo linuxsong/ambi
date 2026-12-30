@@ -219,13 +219,15 @@ func TestWebTextStateTransitions(t *testing.T) {
 		t.Fatalf("identical update should not change or send: changed=%t send=%t", changed, shouldSend)
 	}
 
-	// Multiline change bumps sessionGen and clears composing + ring.
+	// Defensive fallback for an unlawful in-place Multiline flip under the same
+	// Session (Multiline is immutable per non-zero Session per D4679): Web
+	// silently rotates sessionGen and clears composing + ring.
 	st.composing = true
 	st.recordSuppressedKey(5)
 	res = st.setDeclared(&platform.TextInput{Session: 1, ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
 	changed, prevComp, snap, shouldSend = st.applyTransition(true, res.metaChanged)
 	if !changed || !prevComp || !shouldSend || snap.sessionGen != 4 || !snap.multiline || st.composing || st.consumeSuppressedKey(5) {
-		t.Fatalf("multiline switch failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
+		t.Fatalf("defensive in-place Multiline fallback failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
 	}
 
 	// Switching to Secure returns prevSession, sends a single deactivate packet, and never emits coordinates.
@@ -428,5 +430,38 @@ func TestWebTextStateSessionAndAXLinkSemantics(t *testing.T) {
 	if !res.metaChanged || res.prevSession != 11 || !changed || !prevComp || !shouldSend || snap.active || st.mode != textModeOff {
 		t.Fatalf("Session==0 retirement failed: res=%+v chg=%t prevComp=%t send=%t mode=%d snap=%+v",
 			res, changed, prevComp, shouldSend, st.mode, snap)
+	}
+}
+
+func TestWebTextPlanTransitionInvalidatedLastSent(t *testing.T) {
+	var st webTextState
+	s0 := &platform.TextInput{Session: 1, X: 10, Y: 20, W: 100, H: 24}
+	res := st.setDeclared(s0)
+	_, _, snap0, shouldSend, _ := st.planTransitionWithLink(true, res.metaChanged, nil, false)
+	if !shouldSend || !snap0.active || st.lastSentValid {
+		t.Fatalf("planTransitionWithLink must not commit lastSentValid: send=%v snap=%+v valid=%v", shouldSend, snap0, st.lastSentValid)
+	}
+	st.commitLastSent(snap0)
+
+	// Identical update deduplicates when lastSentValid is true.
+	res = st.setDeclared(s0)
+	_, _, _, shouldSend, _ = st.planTransitionWithLink(true, res.metaChanged, nil, false)
+	if shouldSend {
+		t.Fatal("valid lastSentSnap should deduplicate identical S0")
+	}
+
+	// Invalidating before host side effect removes dedup blindspot for both IME restore and Off deactivate.
+	st.invalidateLastSent()
+	_, _, snapRestore, shouldSend, _ := st.planTransitionWithLink(true, false, nil, false)
+	if !shouldSend || !snapRestore.active || snapRestore.x != 10 {
+		t.Fatalf("invalidated lastSent must resend S0: send=%v snap=%+v", shouldSend, snapRestore)
+	}
+
+	// When hostEverSent is true and lastSentValid is false, Off transition must not early-return false.
+	st.commitLastSent(webTextWireSnap{active: false, sessionGen: 1})
+	st.invalidateLastSent()
+	_, _, snapOff, shouldSend, _ := st.planTransitionWithLink(false, false, nil, false)
+	if !shouldSend || snapOff.active {
+		t.Fatalf("invalidated non-IME transition must send deactivate: send=%v snap=%+v", shouldSend, snapOff)
 	}
 }

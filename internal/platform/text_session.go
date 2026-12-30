@@ -2,7 +2,8 @@ package platform
 
 // ActiveIMESession returns the non-zero IME session token declared by ti, or 0
 // when ti is nil, marked Secure, or has Session == 0 (never falls back to ID,
-// D4676).
+// D4676). macOS keeps Secure fields Drawn for HIToolbox secure input and Roman
+// dead-key layouts (ADR-022 §3.2, D4679) rather than routing through this helper.
 func ActiveIMESession(ti *TextInput) uint64 {
 	if ti == nil || ti.Secure {
 		return 0

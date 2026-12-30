@@ -26,7 +26,6 @@ func (f *fakeCursorPlat) Size() (width, height, scale float32)   { return f.widt
 func (f *fakeCursorPlat) SetTitle(title string)                  { f.title = title }
 func (f *fakeCursorPlat) RequestFrame()                          {}
 func (f *fakeCursorPlat) SetTextInput(*platform.TextInput)       {}
-func (f *fakeCursorPlat) CommitsCompositionOnBlur() bool         { return false }
 func (f *fakeCursorPlat) SetKeyCapture(bool)                     {}
 func (f *fakeCursorPlat) PublishesAccessibility() bool           { return false }
 func (f *fakeCursorPlat) SetAccessibility(*platform.AXNode)      {}

@@ -1501,10 +1501,15 @@ func (h *retireSpyHandler) Key(e platform.KeyEvent) bool {
 	}
 	return false
 }
-func (h *retireSpyHandler) Preedit(text string, caret int) {
-	h.preedits = append(h.preedits, text)
+func (h *retireSpyHandler) Preedit(e platform.PreeditEvent) {
+	h.preedits = append(h.preedits, e.Text)
 	if h.onPreedit != nil {
-		h.onPreedit(text, caret)
+		h.onPreedit(e.Text, e.SelEnd)
+	}
+}
+func (h *retireSpyHandler) IMECommit(e platform.IMECommitEvent) {
+	if e.Text != "" {
+		h.texts = append(h.texts, e.Text)
 	}
 }
 func (h *retireSpyHandler) TextInputFocused(id string) bool { return h.focusedID == id }
@@ -1569,7 +1574,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 	t.Run("multi_seat_hide_blocks_reentrant_inbound_allows_text_input_and_defers_leave", func(t *testing.T) {
 		h1 := &retireSpyHandler{focusedID: "f1"}
 		h2 := &retireSpyHandler{}
-		w1 := &window{handler: h1, width: 200, height: 150, textInput: &platform.TextInput{ID: "f1"}}
+		w1 := &window{handler: h1, width: 200, height: 150, textInput: platform.TextInput{Session: 1, ID: "f1"}, hasTextInput: true}
 		w2 := &window{handler: h2, width: 200, height: 150}
 		p, s1 := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
 		p.client.version = func(uintptr) uint32 { return 3 }
@@ -1599,6 +1604,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 		s1.pinchWindow, s1.pinchScale = w1, 1
 		s1.drag = seatDragState{window: w1, offer: &selectionOffer{proxy: 601}}
 		s1.textWindow = w1
+		s1.session = 1
 		s1.field = "f1"
 		s1.enabledAt = 1
 		s1.commits = 1
@@ -1616,7 +1622,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 				// Application API Activate and SetTextInput remain allowed during retire.
 				w1.Activate()
 				h1.focusedID = "f2"
-				w1.SetTextInput(&platform.TextInput{ID: "f2"})
+				w1.SetTextInput(&platform.TextInput{Session: 2, ID: "f2"})
 
 				// Reentrant inbound events on retiring w1 are fenced.
 				s1.pointerEvent(3, []uintptr{50, 50, 0x111, 1}) // Right down -> suppressed debt
@@ -1649,7 +1655,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 					t.Fatalf("keyboard events leaked while retiring: keys=%+v texts=%v", h1.keys, h1.texts)
 				}
 				s1.textInputEvent(0, []uintptr{5})
-				s1.textInputEvent(2, []uintptr{0, 0})
+				s1.textInputEvent(2, []uintptr{0, 0, 0})
 				s1.textInputEvent(3, []uintptr{0})
 				s1.textInputEvent(4, []uintptr{1, 1})
 				s1.textInputEvent(5, []uintptr{uintptr(s1.commits)})
@@ -1673,8 +1679,8 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 		if s1.ignoredButtons&platform.PointerButtonsSecondary == 0 || s1.pressedButtons != 0 {
 			t.Fatalf("reentrant Right down state wrong: ignored=%#x pressed=%#x", s1.ignoredButtons, s1.pressedButtons)
 		}
-		if s1.field != "f2" || len(h1.preedits) != 0 {
-			t.Fatalf("SetTextInput during retire was blocked or old Preedit fired: field=%q preedits=%v", s1.field, h1.preedits)
+		if s1.session != 2 || s1.field != "f2" || len(h1.preedits) != 0 {
+			t.Fatalf("SetTextInput during retire was blocked or old Preedit fired: session=%d field=%q preedits=%v", s1.session, s1.field, h1.preedits)
 		}
 		wantOrder := []platform.PointerPhase{
 			platform.PointerCancel, platform.PointerLeave, // s1 deferred leave after cancel
@@ -1696,7 +1702,7 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 
 	t.Run("retire_hide_emits_disable_preedit_and_enter_closed_priority_and_short_args", func(t *testing.T) {
 		h1, h2 := &retireSpyHandler{focusedID: "f1"}, &retireSpyHandler{}
-		w1 := &window{handler: h1, width: 200, height: 150, textInput: &platform.TextInput{ID: "f1"}}
+		w1 := &window{handler: h1, width: 200, height: 150, textInput: platform.TextInput{Session: 1, ID: "f1"}, hasTextInput: true}
 		w2 := &window{handler: h2, width: 200, height: 150}
 		p, s := newDirectTestPlatform(map[uintptr]*window{5: w1, 6: w2})
 		var disableCalls int
@@ -1709,7 +1715,9 @@ func TestRetireWindowFenceAndDeferredLeave(t *testing.T) {
 		}
 		s.textInputProxy = 401
 		s.textWindow = w1
+		s.session = 1
 		s.field = "f1"
+		s.preeditActive = true
 		s.enabledAt = 1
 		s.commits = 1
 		w1.Hide()

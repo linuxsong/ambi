@@ -71,7 +71,7 @@
 // caret (CFS_EXCLUDE; Chinese input methods also follow a hidden system
 // caret), and IMR_QUERYCHARPOSITION is answered from TextRect for drawn
 // multi-line editors. Its composition window is hidden: compositions go to
-// Handler.Preedit and results to Handler.Text. A click or a focus loss
+// Handler.Preedit and results to Handler.IMECommit. A click or a focus loss
 // commits the composition (ImmNotifyIME CPS_COMPLETE; the shown text if
 // the input method does not at once); another field cancels it.
 // Reconversion and document context (IMR_RECONVERTSTRING,

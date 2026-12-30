@@ -515,40 +515,37 @@ func TestClipboardStateReadsOverloadTeardownAndPasteGate(t *testing.T) {
 	if pd, ok := validatePasteMsg(webPasteMsg{text: "hi", imageType: "image/png", imageBytes: []byte{1, 2}}); !ok || pd.Text != "hi" || pd.ImageType != "image/png" {
 		t.Fatalf("valid paste rejected: %+v ok=%t", pd, ok)
 	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must accept synchronous non-image paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must reject async late paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, imageBytes: []byte{1}}, textModeSecure, 3, false, "pw", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false, imageBytes: []byte{1}}, textModeSecure, 0, 3, false, 0, nil) {
 		t.Fatal("Secure mode must reject sync paste carrying imageBytes")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, func(string) bool { return false }, nil) {
-		t.Fatal("Secure mode must reject unfocused field")
-	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 3, false, "pw", 0, nil, func() bool { return false }) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: false}, textModeSecure, 0, 3, false, 0, func() bool { return false }) {
 		t.Fatal("Secure mode must reject when stillValid is false")
 	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 1, false, "", 0, nil, nil) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0, async: true}, textModeOff, 0, 1, false, 0, nil) {
 		t.Fatal("textModeOff must accept sessionGen=0 paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 0, policyGen: 0}, textModeIME, 7, 2, false, 0, nil) {
 		t.Fatal("textModeIME must reject sessionGen=0 paste")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, true, "a", 0, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 0, 2, false, 0, nil) {
+		t.Fatal("textModeIME must reject paste with session == 0")
+	}
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, true, 0, nil) {
 		t.Fatal("textModeIME must reject paste while composing")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 1, nil, nil) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 1, nil) {
 		t.Fatal("stale policyGen must be rejected")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(string) bool { return false }, nil) {
-		t.Fatal("unfocused IME field must reject paste")
-	}
-	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, func(id string) bool { return id == "a" }, func() bool { return true }) {
+	if !s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 0, func() bool { return true }) {
 		t.Fatal("valid IME paste rejected")
 	}
-	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 2, false, "a", 0, nil, func() bool { return false }) {
+	if s.acceptPasteTarget(webPasteMsg{sessionGen: 2, policyGen: 0}, textModeIME, 7, 2, false, 0, func() bool { return false }) {
 		t.Fatal("stillValid=false must reject paste")
 	}
 

@@ -2302,13 +2302,14 @@ func (h *waylandVKNativeHandler) TitleBarChanged() {}
 func (h *waylandVKNativeHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (h *waylandVKNativeHandler) Pointer(platform.PointerEvent) {}
-func (h *waylandVKNativeHandler) Scroll(platform.ScrollEvent)   {}
-func (h *waylandVKNativeHandler) Key(platform.KeyEvent) bool    { return false }
-func (h *waylandVKNativeHandler) Text(string)                   {}
-func (h *waylandVKNativeHandler) Preedit(string, int)           {}
-func (h *waylandVKNativeHandler) ReplaceText(int, int, string)  {}
-func (h *waylandVKNativeHandler) SelectText(int, int)           {}
+func (h *waylandVKNativeHandler) Pointer(platform.PointerEvent)     {}
+func (h *waylandVKNativeHandler) Scroll(platform.ScrollEvent)       {}
+func (h *waylandVKNativeHandler) Key(platform.KeyEvent) bool        { return false }
+func (h *waylandVKNativeHandler) Text(string)                       {}
+func (h *waylandVKNativeHandler) Preedit(platform.PreeditEvent)     {}
+func (h *waylandVKNativeHandler) IMECommit(platform.IMECommitEvent) {}
+func (h *waylandVKNativeHandler) ReplaceText(int, int, string)      {}
+func (h *waylandVKNativeHandler) SelectText(int, int)               {}
 func (h *waylandVKNativeHandler) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }

@@ -85,11 +85,12 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 		TextData:       "你😀",
 	}
 	commitIn := ControlMessage{
-		Type:           MsgTextCommit,
-		TextSessionGen: 7,
-		OriginKeySeq:   42,
-		TimestampMs:    1700000000430,
-		TextData:       "你好😀",
+		Type:                MsgTextCommit,
+		TextSessionGen:      7,
+		OriginKeySeq:        42,
+		TextFromComposition: true,
+		TimestampMs:         1700000000430,
+		TextData:            "你好😀",
 	}
 
 	batch := bytes.Join([][]byte{
@@ -316,7 +317,7 @@ func TestDecodeControlBatchRejections(t *testing.T) {
 		{name: "bad_preedit_utf8", data: badUTF8Preedit, want: ErrInvalidControlValue},
 		{name: "trunc_commit_header", data: validCommit[:TextCommitHeaderSize-1], want: ErrTruncatedControlMsg},
 		{name: "trunc_commit_body", data: validCommit[:len(validCommit)-1], want: ErrTruncatedControlMsg},
-		{name: "bad_commit_reserved1", data: mutateByte(validCommit, 1, 1), want: ErrInvalidControlValue},
+		{name: "bad_commit_reserved1", data: mutateByte(validCommit, 1, 2), want: ErrInvalidControlValue},
 		{name: "bad_commit_reserved2", data: mutateByte(validCommit, 6, 1), want: ErrInvalidControlValue},
 		{name: "bad_commit_empty", data: EncodeTextCommit(ControlMessage{TextSessionGen: 1, TextData: ""}), want: ErrInvalidControlValue},
 		{name: "bad_commit_len_over_60k", data: overLenCommit, want: ErrInvalidControlValue},

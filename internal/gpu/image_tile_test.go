@@ -356,8 +356,8 @@ func TestTiledImageRoundedAtMaxClipDepthAndScrolledMidTile(t *testing.T) {
 		t.Fatalf("scrolled middle rounded tile: clipMasks=%d imageData=%d, want 0 and >0", len(c.clipMasks), len(c.imageData))
 	}
 	wantRadii := scene.NormalizeRadii(scene.Rect{X: -200, Y: 0, W: 600, H: 128}, scene.UniformRadii(64))
-	if c.imageData[0].radii != wantRadii {
-		t.Fatalf("scrolled middle tile radii = %v, want %v", c.imageData[0].radii, wantRadii)
+	if c.imageData[0].edge0 != wantRadii {
+		t.Fatalf("scrolled middle tile radii = %v, want %v", c.imageData[0].edge0, wantRadii)
 	}
 }
 

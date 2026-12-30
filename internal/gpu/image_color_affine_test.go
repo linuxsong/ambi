@@ -13,11 +13,11 @@ import (
 )
 
 func TestImageInstanceLayout(t *testing.T) {
-	if got := unsafe.Sizeof(imageInstance{}); got != 96 {
-		t.Fatalf("unsafe.Sizeof(imageInstance{}) = %d, want 96", got)
+	if got := unsafe.Sizeof(imageInstance{}); got != 144 {
+		t.Fatalf("unsafe.Sizeof(imageInstance{}) = %d, want 144", got)
 	}
-	if imageStride != 96 {
-		t.Fatalf("imageStride = %d, want 96", imageStride)
+	if imageStride != 144 {
+		t.Fatalf("imageStride = %d, want 144", imageStride)
 	}
 	var inst imageInstance
 	offsets := []struct {
@@ -25,12 +25,15 @@ func TestImageInstanceLayout(t *testing.T) {
 		got  uintptr
 		want uintptr
 	}{
-		{"rect", unsafe.Offsetof(inst.rect), 0},
-		{"radii", unsafe.Offsetof(inst.radii), 16},
-		{"params", unsafe.Offsetof(inst.params), 32},
-		{"srcUV", unsafe.Offsetof(inst.srcUV), 48},
-		{"clampUV", unsafe.Offsetof(inst.clampUV), 64},
-		{"xform", unsafe.Offsetof(inst.xform), 80},
+		{"rectOrBox", unsafe.Offsetof(inst.rectOrBox), 0},
+		{"edge0", unsafe.Offsetof(inst.edge0), 16},
+		{"edge1", unsafe.Offsetof(inst.edge1), 32},
+		{"edge2", unsafe.Offsetof(inst.edge2), 48},
+		{"edge3", unsafe.Offsetof(inst.edge3), 64},
+		{"params", unsafe.Offsetof(inst.params), 80},
+		{"uvAnchor", unsafe.Offsetof(inst.uvAnchor), 96},
+		{"clampUV", unsafe.Offsetof(inst.clampUV), 112},
+		{"uvGrad", unsafe.Offsetof(inst.uvGrad), 128},
 	}
 	for _, tc := range offsets {
 		if tc.got != tc.want {
@@ -63,6 +66,21 @@ func TestImageFlagsEncoding(t *testing.T) {
 						t.Fatalf("colorXform mismatch for bits=%d", bits)
 					}
 				}
+			}
+		}
+	}
+	for active := range uint8(16) {
+		for _, deg := range []bool{false, true} {
+			encoded := encodeAffineImageFlags(0x0a, true, imageColorSRGBToP3, active, deg)
+			if encoded < 0 || encoded >= 32768 || float32(uint32(encoded)) != encoded {
+				t.Fatalf("affine flags not exact integer float32: active=%d deg=%v -> %v", active, deg, encoded)
+			}
+			bits := uint32(encoded)
+			if (bits>>imageFlagEdgeActiveShift)&0x0f != uint32(active) {
+				t.Fatalf("edgeActiveMask mismatch: got %d want %d", (bits>>imageFlagEdgeActiveShift)&0x0f, active)
+			}
+			if ((bits & (1 << imageFlagDegenerateShift)) != 0) != deg {
+				t.Fatalf("degenerate bit mismatch for bits=%d", bits)
 			}
 		}
 	}
@@ -281,120 +299,117 @@ func makeRotSkewMatrix(deg, skewDeg float64) [4]float32 {
 	return [4]float32{float32(c), float32(c*k - s), float32(s), float32(s*k + c)}
 }
 
-func TestAffineBoxCertifiedEnvelopeCounterexamples(t *testing.T) {
-	// Verify all four counterexamples plus a regular rotation matrix produce
-	// certified boxes covering every screen-space corner and both FMA/non-FMA
-	// determinant candidates without underestimating residual error.
+// evalAffineFSCPU mirrors fs_image's float32 anchored seam ownership and SDF
+// coverage calculation for deterministic unit verification.
+func evalAffineFSCPU(inst imageInstance, px, py float32) (owned bool, edge float32) {
+	flags := uint32(inst.params[2])
+	if flags&(1<<imageFlagDegenerateShift) != 0 {
+		return false, 0
+	}
+	mMask := flags & 0x0f
+	activeMask := (flags >> imageFlagEdgeActiveShift) & 0x0f
+	dpX, dpY := px-inst.uvAnchor[2], py-inst.uvAnchor[3]
+	n0x, n0y, n1x, n1y := inst.edge0[0], inst.edge0[1], inst.edge0[2], inst.edge0[3]
+	s0 := n0x*dpX + n0y*dpY
+	s1 := n1x*dpX + n1y*dpY
+	d0, h0x, h0y, d1 := inst.edge1[0], inst.edge1[1], inst.edge1[2], inst.edge1[3]
+	h1x, h1y, d2, h2x := inst.edge2[0], inst.edge2[1], inst.edge2[2], inst.edge2[3]
+	h2y, d3, h3x, h3y := inst.edge3[0], inst.edge3[1], inst.edge3[2], inst.edge3[3]
+	owned = (mMask&1 == 0 || s0 >= d0) &&
+		(mMask&2 == 0 || s0 < d1) &&
+		(mMask&4 == 0 || s1 >= d2) &&
+		(mMask&8 == 0 || s1 < d3)
+	if !owned {
+		return false, 0
+	}
+	t0 := -n0y*dpX + n0x*dpY
+	t1 := -n1y*dpX + n1x*dpY
+	sel := func(a, b float32, cond bool) float32 {
+		if cond {
+			return a
+		}
+		return b
+	}
+	s0In := s0 - sel(d0, h0x, mMask&1 == 0)
+	s1In := sel(d1, h1x, mMask&2 == 0) - s0
+	s2In := s1 - sel(d2, h2x, mMask&4 == 0)
+	s3In := sel(d3, h3x, mMask&8 == 0) - s1
+	in0 := activeMask&1 == 0 || s0In >= 0
+	in1 := activeMask&2 == 0 || s1In >= 0
+	in2 := activeMask&4 == 0 || s2In >= 0
+	in3 := activeMask&8 == 0 || s3In >= 0
+	inside := in0 && in1 && in2 && in3
+	segDist := func(sIn, t, lo, hi float32) float32 {
+		dt := max(max(lo-t, t-hi), 0)
+		return float32(math.Hypot(float64(sIn), float64(dt)))
+	}
+	edgeDist := func(sIn, t, lo, hi float32, active, seam, insideAll, inOther bool) float32 {
+		if !active {
+			return 1e9
+		}
+		if !seam {
+			return segDist(sIn, t, lo, hi)
+		}
+		if insideAll {
+			return sIn
+		}
+		if inOther && sIn < 0 {
+			return -sIn
+		}
+		return 1e9
+	}
+	de0 := edgeDist(s0In, t0, h0x, h0y, activeMask&1 != 0, mMask&1 != 0, inside, in2 && in3)
+	de1 := edgeDist(s1In, t0, h1x, h1y, activeMask&2 != 0, mMask&2 != 0, inside, in2 && in3)
+	de2 := edgeDist(s2In, t1, h2x, h2y, activeMask&4 != 0, mMask&4 != 0, inside, in0 && in1)
+	de3 := edgeDist(s3In, t1, h3x, h3y, activeMask&8 != 0, mMask&8 != 0, inside, in0 && in1)
+	dEdge := min(min(de0, de1), min(de2, de3))
+	sd := dEdge
+	if inside {
+		sd = -dEdge
+	}
+	edge = min(max(0.5-sd, 0), 1)
+	return true, edge
+}
+
+func TestAffineCanonicalAnchorGeometryAndSeams(t *testing.T) {
 	rotSkew := makeRotSkewMatrix(37, 89.90)
 	cases := []struct {
-		name        string
-		rect        [4]float32
-		local       [4]float32
-		m           [4]float32
-		mask        uint8
-		vpW, vpH    int
-		wantBarrier bool
+		name  string
+		rect  [4]float32
+		local [4]float32
+		m     [4]float32
+		mask  uint8
+		vpW   int
+		vpH   int
 	}{
-		{
-			name:  "diag_1000_001",
-			rect:  [4]float32{10, 20, 600, 300},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{1000, 0, 0, 0.01},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   800, vpH: 400,
-		},
-		{
-			name:  "near_singular_w16000",
-			rect:  [4]float32{5, 5, 16000, 128},
-			local: [4]float32{4000, 0, 8000, 128},
-			m:     [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556},
-			mask:  imageClipLeft | imageClipRight,
-			vpW:   1024, vpH: 1024,
-		},
-		{
-			name:  "cond_1e6_params_w_det",
-			rect:  [4]float32{20, 20, 512, 256},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{1.37, 1.6303, 1.1371, 1.3531498},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   1024, vpH: 1024,
-			wantBarrier: true,
-		},
-		{
-			name:  "rot37_skew89_90",
-			rect:  [4]float32{10, 10, 512, 200},
-			local: [4]float32{254, 0, 508, 200},
-			m:     rotSkew,
-			mask:  imageClipLeft | imageClipRight,
-			vpW:   1024, vpH: 1024,
-			wantBarrier: true,
-		},
-		{
-			name:  "three_contraction_same_sign_1",
-			rect:  [4]float32{10, 10, 512, 256},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   1024, vpH: 1024,
-			wantBarrier: true,
-		},
-		{
-			name:  "three_contraction_same_sign_2",
-			rect:  [4]float32{10, 10, 512, 256},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{0.53770238, 1.0820836, 1.416487, 2.850586},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   1024, vpH: 1024,
-		},
-		{
-			name:  "rho1_fma_contraction",
-			rect:  [4]float32{10, 10, 512, 256},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   1024, vpH: 1024,
-		},
-		{
-			name:  "whole_clip_large_neg_origin",
-			rect:  [4]float32{-169999504, 100, 100000, 200},
-			local: [4]float32{99900, 0, 100000, 200},
-			m:     [4]float32{1700, 0, 0, 1.7},
-			mask:  imageClipLeft,
-			vpW:   512, vpH: 500,
-			wantBarrier: true,
-		},
-		{
-			name:  "whole_clip_large_pos_origin",
-			rect:  [4]float32{1073741824, -536869920, 536871232, 536870432},
-			local: [4]float32{536870400, 536869920, 536871232, 536870432},
-			m:     [4]float32{-1, -1, 0, 1},
-			mask:  imageClipLeft | imageClipTop,
-			vpW:   512, vpH: 512,
-			wantBarrier: true,
-		},
-		{
-			name:  "regular_rot45_tight",
-			rect:  [4]float32{100, 40, 600, 300},
-			local: [4]float32{254, 0, 508, 254},
-			m:     [4]float32{0.70710677, -0.70710677, 0.70710677, 0.70710677},
-			mask:  imageClipLeft | imageClipRight | imageClipBottom,
-			vpW:   1024, vpH: 1024,
-		},
+		{"diag_1000_001", [4]float32{10, 20, 600, 300}, [4]float32{0, 0, 254, 254}, [4]float32{1000, 0, 0, 0.01}, imageClipRight | imageClipBottom, 800, 400},
+		{"near_singular_w16000", [4]float32{5, 5, 16000, 128}, [4]float32{0, 0, 4000, 128}, [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556}, imageClipRight, 1024, 1024},
+		{"cond_1e6_params_w_det", [4]float32{20, 20, 512, 256}, [4]float32{254, 0, 508, 254}, [4]float32{1.37, 1.6303, 1.1371, 1.3531498}, imageClipLeft | imageClipRight | imageClipBottom, 1024, 1024},
+		{"rot37_skew89_90", [4]float32{10, 10, 512, 200}, [4]float32{254, 0, 508, 200}, rotSkew, imageClipLeft | imageClipRight, 1024, 1024},
+		{"three_contraction_same_sign_1", [4]float32{10, 10, 512, 256}, [4]float32{0, 0, 254, 254}, [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533}, imageClipRight | imageClipBottom, 1024, 1024},
+		{"three_contraction_same_sign_2", [4]float32{10, 10, 512, 256}, [4]float32{254, 0, 508, 254}, [4]float32{0.53770238, 1.0820836, 1.416487, 2.850586}, imageClipLeft | imageClipRight | imageClipBottom, 1024, 1024},
+		{"rho1_fma_contraction", [4]float32{10, 10, 512, 256}, [4]float32{0, 0, 254, 254}, [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692}, imageClipRight | imageClipBottom, 1024, 1024},
+		{"whole_clip_large_neg_origin", [4]float32{-169999504, 100, 100000, 200}, [4]float32{99900, 0, 100000, 200}, [4]float32{1700, 0, 0, 1.7}, imageClipLeft, 512, 500},
+		{"whole_clip_large_pos_origin", [4]float32{1073741824, -536869920, 536871232, 536870432}, [4]float32{536870400, 536869920, 536871232, 536870432}, [4]float32{-1, -1, 0, 1}, imageClipLeft | imageClipTop, 512, 512},
+		{"regular_rot45_tight", [4]float32{100, 40, 600, 300}, [4]float32{254, 0, 508, 254}, [4]float32{0.70710677, -0.70710677, 0.70710677, 0.70710677}, imageClipLeft | imageClipRight | imageClipBottom, 1024, 1024},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			box, slack, barrier, ok := affineBoxAndSlack(tc.rect, tc.local, tc.m, tc.mask, tc.vpW, tc.vpH)
+			aff, ok := newAffineWholeGeom(tc.rect, tc.m, tc.vpW, tc.vpH)
 			if !ok {
-				t.Fatalf("affineBoxAndSlack rejected valid matrix %+v", tc.m)
+				t.Fatalf("newAffineWholeGeom rejected valid matrix %+v", tc.m)
 			}
-			if tc.wantBarrier && !barrier {
-				t.Fatalf("expected barrier=true for ill-conditioned matrix, got slack=%v", slack)
+			if aff.anchor[0] < -4 || aff.anchor[0] > float32(tc.vpW+4) || aff.anchor[1] < -4 || aff.anchor[1] > float32(tc.vpH+4) {
+				t.Fatalf("anchor %+v escaped viewport %dx%d", aff.anchor, tc.vpW, tc.vpH)
 			}
-			if tc.name == "regular_rot45_tight" && barrier {
-				t.Fatalf("regular rot45 unexpectedly escalated to barrier")
+			inst, box, slack, barrier, ok := aff.encodeTile(tc.local, tc.mask, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+			if !ok {
+				t.Fatalf("encodeTile rejected visible tile %+v", tc.local)
 			}
-			// Every true screen corner of localBounds must lie inside the box.
+			if barrier {
+				t.Fatalf("unexpected barrier=true for viewport-anchored tile box=%+v slack=%g", box, slack)
+			}
 			for _, pt := range [4][2]float64{
 				{float64(tc.local[0]), float64(tc.local[1])},
 				{float64(tc.local[2]), float64(tc.local[1])},
@@ -403,36 +418,197 @@ func TestAffineBoxCertifiedEnvelopeCounterexamples(t *testing.T) {
 			} {
 				px := float64(tc.rect[0]) + float64(tc.m[0])*pt[0] + float64(tc.m[1])*pt[1]
 				py := float64(tc.rect[1]) + float64(tc.m[2])*pt[0] + float64(tc.m[3])*pt[1]
-				if px < box.x0-slack || px > box.x1+slack || py < box.y0-slack || py > box.y1+slack {
-					t.Fatalf("corner (%g,%g)->(%g,%g) escaped box=%+v slack=%g", pt[0], pt[1], px, py, box, slack)
-				}
-			}
-			// All three legal IEEE-754 float32 determinant contractions must be bounded inside box.
-			detNon := (tc.m[0] * tc.m[3]) - (tc.m[1] * tc.m[2])
-			detFMA1 := float32(math.FMA(float64(tc.m[0]), float64(tc.m[3]), -float64(tc.m[1]*tc.m[2])))
-			detFMA2 := float32(math.FMA(-float64(tc.m[1]), float64(tc.m[2]), float64(tc.m[0]*tc.m[3])))
-			for _, det := range []float32{detNon, detFMA1, detFMA2} {
-				r := evalAffineBoxF32(tc.rect, tc.local, tc.m, tc.mask, float32(tc.vpW), float32(tc.vpH), det)
-				if !r.valid {
-					continue
-				}
-				if r.box.x0 < box.x0 || r.box.y0 < box.y0 || r.box.x1 > box.x1 || r.box.y1 > box.y1 {
-					t.Fatalf("union box %+v failed to cover candidate det=%g box=%+v", box, det, r.box)
+				if px >= 0 && px <= float64(tc.vpW) && py >= 0 && py <= float64(tc.vpH) {
+					if px < float64(inst.rectOrBox[0]) || px > float64(inst.rectOrBox[2]) || py < float64(inst.rectOrBox[1]) || py > float64(inst.rectOrBox[3]) {
+						t.Fatalf("in-viewport corner (%g,%g)->(%g,%g) escaped rectOrBox=%+v", pt[0], pt[1], px, py, inst.rectOrBox)
+					}
 				}
 			}
 		})
 	}
-	// Singular matrix is cleanly rejected.
-	if _, _, _, ok := affineBoxAndSlack([4]float32{0, 0, 100, 100}, [4]float32{0, 0, 100, 100}, [4]float32{1, 2, 2, 4}, 0, 256, 256); ok {
+
+	// R3: 1e9 large-origin cancellation counterexample must produce zero coverage at (352.5, 543.5).
+	t.Run("extreme_1e9_origin_cancel", func(t *testing.T) {
+		rect := [4]float32{-1e9, -1.05e9, 2e6, 1246}
+		m := [4]float32{1000, 33, 1050, 34.7}
+		aff, ok := newAffineWholeGeom(rect, m, 1024, 1024)
+		if !ok {
+			t.Fatal("newAffineWholeGeom rejected valid 1e9 counterexample")
+		}
+		inst, _, _, barrier, ok := aff.encodeTile([4]float32{0, 0, rect[2], rect[3]}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if !ok || barrier {
+			t.Fatalf("encodeTile failed: ok=%v barrier=%v", ok, barrier)
+		}
+		if owned, edge := evalAffineFSCPU(inst, 352.5, 543.5); !owned || edge != 0 {
+			t.Fatalf("1e9 counterexample at (352.5,543.5): owned=%v edge=%v, want edge=0", owned, edge)
+		}
+		if owned, edge := evalAffineFSCPU(inst, aff.anchor[0], aff.anchor[1]); !owned || edge != 1 {
+			t.Fatalf("1e9 counterexample at anchor %+v: owned=%v edge=%v, want edge=1", aff.anchor, owned, edge)
+		}
+	})
+
+	// R3: 1e-6 x 1e-6 tiny rect must keep a tight box and zero coverage at (100.5, 100.5).
+	t.Run("tiny_1e-6_rect", func(t *testing.T) {
+		rect := [4]float32{100, 100, 1e-6, 1e-6}
+		aff, ok := newAffineWholeGeom(rect, [4]float32{1, 0, 0, 1}, 256, 256)
+		if !ok {
+			t.Fatal("newAffineWholeGeom rejected 1e-6 rect")
+		}
+		inst, _, _, _, ok := aff.encodeTile([4]float32{0, 0, 1e-6, 1e-6}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if !ok {
+			t.Fatal("encodeTile rejected 1e-6 rect")
+		}
+		if inst.rectOrBox[2]-inst.rectOrBox[0] > 8 || inst.rectOrBox[3]-inst.rectOrBox[1] > 8 {
+			t.Fatalf("1e-6 rect bloated box: %+v", inst.rectOrBox)
+		}
+		if _, edge := evalAffineFSCPU(inst, 100.5, 100.5); edge != 0 {
+			t.Fatalf("1e-6 rect at (100.5,100.5): edge=%v, want 0", edge)
+		}
+	})
+
+	// R3: degenerate zero-thickness geometry sets degenerate bit and returns zero coverage.
+	t.Run("degenerate_zero_thickness", func(t *testing.T) {
+		aff, ok := newAffineWholeGeom([4]float32{100, 100, 10, 10}, [4]float32{1, 0, 0, 1}, 256, 256)
+		if !ok {
+			t.Fatal("setup failed")
+		}
+		aff.degenerate = true
+		inst, _, _, _, ok := aff.encodeTile([4]float32{0, 0, 10, 10}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if !ok {
+			t.Fatal("encodeTile rejected degenerate marker instance")
+		}
+		if uint32(inst.params[2])&(1<<imageFlagDegenerateShift) == 0 {
+			t.Fatal("expected degenerate flag bit to be set")
+		}
+		if _, edge := evalAffineFSCPU(inst, 105, 105); edge != 0 {
+			t.Fatalf("degenerate instance produced edge=%v, want 0", edge)
+		}
+	})
+
+	// R3: high-condition 1x2 mixed mask shares exact split scalar and keeps tight boxes.
+	t.Run("high_cond_1x2_mixed_mask", func(t *testing.T) {
+		rect := [4]float32{10, 10, 512, 200}
+		m := [4]float32{503.77896, -672.14044, 626.1136, -835.35846}
+		aff, ok := newAffineWholeGeom(rect, m, 512, 512)
+		if !ok {
+			t.Fatal("newAffineWholeGeom rejected high-cond 1x2 matrix")
+		}
+		t0, _, _, b0, ok0 := aff.encodeTile([4]float32{0, 0, 254, 200}, imageClipRight, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		t1, _, _, b1, ok1 := aff.encodeTile([4]float32{254, 0, 512, 200}, imageClipLeft, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if !ok0 || !ok1 || b0 || b1 {
+			t.Fatalf("encodeTile failed: ok=(%v,%v) barrier=(%v,%v)", ok0, ok1, b0, b1)
+		}
+		if t0.edge0 != t1.edge0 || t0.uvAnchor[2] != t1.uvAnchor[2] || t0.uvAnchor[3] != t1.uvAnchor[3] {
+			t.Fatalf("shared anchor/normals diverged: t0=(%v,%v) t1=(%v,%v)", t0.edge0, t0.uvAnchor, t1.edge0, t1.uvAnchor)
+		}
+		if math.Float32bits(t0.edge1[3]) != math.Float32bits(t1.edge1[0]) {
+			t.Fatalf("shared split scalar mismatch: left.d1=%x right.d0=%x", math.Float32bits(t0.edge1[3]), math.Float32bits(t1.edge1[0]))
+		}
+		for y := 0; y < 512; y += 8 {
+			for x := 0; x < 512; x += 8 {
+				o0, _ := evalAffineFSCPU(t0, float32(x)+0.5, float32(y)+0.5)
+				o1, _ := evalAffineFSCPU(t1, float32(x)+0.5, float32(y)+0.5)
+				if o0 == o1 {
+					t.Fatalf("high-cond 1x2 seam popcount != 1 at (%d.5,%d.5): o0=%v o1=%v", x, y, o0, o1)
+				}
+			}
+		}
+	})
+
+	// R3: 4x4 tiled affine grid shares exact split scalars and enforces popcount==1.
+	t.Run("tile_4x4_bitwise_popcount_one", func(t *testing.T) {
+		rect := [4]float32{220, 40, 1000, 1000}
+		m := [4]float32{0.3, -0.3, 0.3, 0.3}
+		aff, ok := newAffineWholeGeom(rect, m, 640, 640)
+		if !ok {
+			t.Fatal("newAffineWholeGeom rejected 4x4 grid")
+		}
+		xs := [5]float32{0, 254, 508, 762, 1000}
+		ys := [5]float32{0, 254, 508, 762, 1000}
+		var tiles [4][4]imageInstance
+		for row := range 4 {
+			for col := range 4 {
+				var mask uint8
+				if col > 0 {
+					mask |= imageClipLeft
+				}
+				if col < 3 {
+					mask |= imageClipRight
+				}
+				if row > 0 {
+					mask |= imageClipTop
+				}
+				if row < 3 {
+					mask |= imageClipBottom
+				}
+				inst, _, _, _, valid := aff.encodeTile([4]float32{xs[col], ys[row], xs[col+1], ys[row+1]}, mask, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+				if !valid {
+					t.Fatalf("tile (%d,%d) unexpectedly invisible", row, col)
+				}
+				tiles[row][col] = inst
+			}
+		}
+		for row := range 4 {
+			for col := range 3 {
+				if math.Float32bits(tiles[row][col].edge1[3]) != math.Float32bits(tiles[row][col+1].edge1[0]) {
+					t.Fatalf("vertical seam mismatch at row=%d col=%d", row, col)
+				}
+			}
+		}
+		for row := range 3 {
+			for col := range 4 {
+				if math.Float32bits(tiles[row][col].edge3[1]) != math.Float32bits(tiles[row+1][col].edge2[2]) {
+					t.Fatalf("horizontal seam mismatch at row=%d col=%d", row, col)
+				}
+			}
+		}
+		for y := 0; y < 640; y += 16 {
+			for x := 0; x < 640; x += 16 {
+				pop := 0
+				for row := range 4 {
+					for col := range 4 {
+						if owned, _ := evalAffineFSCPU(tiles[row][col], float32(x)+0.5, float32(y)+0.5); owned {
+							pop++
+						}
+					}
+				}
+				if pop != 1 {
+					t.Fatalf("4x4 grid popcount=%d at (%d.5,%d.5), want 1", pop, x, y)
+				}
+			}
+		}
+	})
+
+	// Singular matrix and completely offscreen image are cleanly rejected.
+	if _, ok := newAffineWholeGeom([4]float32{0, 0, 100, 100}, [4]float32{1, 2, 2, 4}, 256, 256); ok {
 		t.Fatal("expected singular matrix to be rejected")
 	}
-	// Non-positive viewport dimensions safely clamp t_max to 0 without panic.
-	if _, _, _, ok := affineBoxAndSlack([4]float32{10, 10, 100, 100}, [4]float32{0, 0, 100, 100}, [4]float32{1, 0, 0, 1}, 0, 0, 0); !ok {
-		t.Fatal("expected valid box with zero viewport")
+	if _, ok := newAffineWholeGeom([4]float32{5000, 5000, 100, 100}, [4]float32{1, 0, 0, 1}, 256, 256); ok {
+		t.Fatal("expected offscreen image to be culled")
 	}
-	// Non-positive local box with outer overflow hits safeAffineMarginF32 fallback via NaN-free clamp.
-	if got := safeAffineMarginF32(float32(math.NaN()), 42); got != 42 {
-		t.Fatalf("safeAffineMarginF32(NaN, 42) = %v, want 42", got)
+	// Offscreen tile on an otherwise visible image is cleanly culled.
+	aff, ok := newAffineWholeGeom([4]float32{-100, 10, 400, 100}, [4]float32{1, 0, 0, 1}, 256, 256)
+	if !ok {
+		t.Fatal("expected partially visible image to succeed")
+	}
+	if _, vis := aff.clipTileScreenBox([4]float32{0, 0, 50, 100}, imageClipRight); vis {
+		t.Fatal("expected offscreen left tile to be culled")
+	}
+	// Non-positive viewport dimensions safely clamp around origin without panic.
+	if _, ok := newAffineWholeGeom([4]float32{-10, -10, 100, 100}, [4]float32{1, 0, 0, 1}, 0, 0); !ok {
+		t.Fatal("expected origin-covering image with zero viewport to remain valid")
+	}
+	// Non-finite UV rejects cleanly.
+	if _, _, _, _, ok := aff.encodeTile([4]float32{100, 0, 200, 100}, 0, [4]float32{float32(math.NaN()), 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0); ok {
+		t.Fatal("expected NaN srcUV to be rejected")
+	}
+	// Verify offscreen tiles from diag_1000_001 and near_singular_w16000 are accurately culled.
+	diagAff, ok := newAffineWholeGeom([4]float32{10, 20, 600, 300}, [4]float32{1000, 0, 0, 0.01}, 800, 400)
+	if !ok {
+		t.Fatal("diag_1000_001 setup failed")
+	}
+	if _, _, _, _, ok := diagAff.encodeTile([4]float32{254, 0, 508, 254}, imageClipLeft|imageClipRight|imageClipBottom, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0); ok {
+		t.Fatal("expected offscreen diag_1000_001 tile [254..508] to be culled")
 	}
 }
 

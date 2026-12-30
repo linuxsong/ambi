@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "4fc75e1a4a23271bdacf9f003aaab56967bf330122fafa82a80084fb432007a2",
-  "expected_spirv_sha256": "598f2198f4e9cccbc5cce2e3a53b92c8c6362b249ef62926c5a71063ba0993ec",
-  "expected_dxbc_sha256": "3e49f0ac7f7f688fd31ce8a6f725f43dbdd90d9863b9a85b084461202f572e39",
+  "expected_wgsl_sha256": "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366",
+  "expected_spirv_sha256": "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a",
+  "expected_dxbc_sha256": "b4e348f227c75e040d0139731b6dfb363f8cc70d1301089f16d14606aacde3c6",
   "compiler_dll_path": "C:\\WINDOWS\\SYSTEM32\\d3dcompiler_47.dll",
   "compiler_dll_version": "10.0.26100.9457",
   "compiler_dll_sha256": "f3448e24e83671da4db96f98356928a0a54b0294470308fdc8a8919cb8108a7a",
@@ -51,8 +51,8 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.dxbc",
-      "bytes": 25324,
-      "sha256": "ad8262e9e07db84099cf5ec70ca9b5964d591bfaecd3c3600aaf7445a2cbc286",
+      "bytes": 25724,
+      "sha256": "1efa98a57b1154a06b4262938a4182abcf5b30a432c696345e57efd6911dfc5a",
       "registers": [
         "s1",
         "t0",
@@ -129,12 +129,12 @@
       "stage": "vertex",
       "entry": "vs_image",
       "file": "vertex_vs_image.dxbc",
-      "bytes": 5112,
-      "sha256": "e16e96e8daa1bae149416d33f9d27fd8be54e8556f977974deefcf63005bc8c3",
+      "bytes": 1752,
+      "sha256": "82c6c0066206d9e783c8d57f3f266f67a873f8ea3443f6f1e2d62607797bfc6b",
       "registers": [
         "b0"
       ],
-      "attr_count": 6,
+      "attr_count": 9,
       "deterministic": true,
       "disasm_checked": true
     },

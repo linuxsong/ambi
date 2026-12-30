@@ -44,12 +44,15 @@ type shadowInstance struct {
 }
 
 type imageInstance struct {
-	rect    [4]float32 // x, y, w, h (whole image rect for affine tiles)
-	radii   [4]float32 // corner radii (non-affine), or tile local [minLX, minLY, maxLX, maxLY] (affine)
-	params  [4]float32 // opacity, clipIndex, flags (exact integer float32), unused (0)
-	srcUV   [4]float32 // u0, v0, u1, v1 in normalized texture coords
-	clampUV [4]float32 // clampMinU, clampMinV, clampMaxU, clampMaxV
-	xform   [4]float32 // affine 2x2 [a, b, c, d] when hasAffine flag is set
+	rectOrBox [4]float32 // non-affine: [x, y, w, h]; affine: CPU certified tight tile screen box [minX, minY, maxX, maxY]
+	edge0     [4]float32 // non-affine: radii; affine: [N0.x, N0.y, N1.x, N1.y] (inward unit normals)
+	edge1     [4]float32 // affine: [d0, h0.lo, h0.hi, d1]
+	edge2     [4]float32 // affine: [h1.lo, h1.hi, d2, h2.lo]
+	edge3     [4]float32 // affine: [h2.hi, d3, h3.lo, h3.hi]
+	params    [4]float32 // opacity, clipIndex, flags (exact integer float32), unused (0)
+	uvAnchor  [4]float32 // non-affine: srcUV [u0, v0, u1, v1]; affine: [uA, vA, anchor.x, anchor.y]
+	clampUV   [4]float32 // clampMinU, clampMinV, clampMaxU, clampMaxV
+	uvGrad    [4]float32 // affine: [du/dx, du/dy, dv/dx, dv/dy]; non-affine: [0, 0, 0, 0]
 }
 
 const (
@@ -58,9 +61,11 @@ const (
 	imageClipTop    uint8 = 1 << 2
 	imageClipBottom uint8 = 1 << 3
 
-	imageFlagNearestShift = 4
-	imageFlagAffineShift  = 5
-	imageFlagColorShift   = 6
+	imageFlagNearestShift    = 4
+	imageFlagAffineShift     = 5
+	imageFlagColorShift      = 6
+	imageFlagEdgeActiveShift = 10
+	imageFlagDegenerateShift = 14
 
 	imageColorPassthrough uint8 = 0
 	imageColorSRGBToP3    uint8 = 1
@@ -84,7 +89,7 @@ func resolveImageColorXform(src scene.ColorSpace, dst webgpu.SurfaceColorSpace) 
 }
 
 // encodeImageFlags packs image sampling, geometry, seam-clip, and color-space
-// opcodes into params[2] as an exact integer float32 (< 1024 < 2^24) to avoid
+// opcodes into params[2] as an exact integer float32 (< 32768 < 2^24) to avoid
 // denormal flush-to-zero across GPUs and compilers.
 func encodeImageFlags(clipEdgeMask uint8, nearest, hasAffine bool, colorXform uint8) float32 {
 	flags := uint32(clipEdgeMask & 0x0f)
@@ -95,6 +100,15 @@ func encodeImageFlags(clipEdgeMask uint8, nearest, hasAffine bool, colorXform ui
 		flags |= 1 << imageFlagAffineShift
 	}
 	flags |= uint32(colorXform&0x0f) << imageFlagColorShift
+	return float32(flags)
+}
+
+func encodeAffineImageFlags(clipEdgeMask uint8, nearest bool, colorXform, edgeActiveMask uint8, degenerate bool) float32 {
+	flags := uint32(encodeImageFlags(clipEdgeMask, nearest, true, colorXform))
+	flags |= uint32(edgeActiveMask&0x0f) << imageFlagEdgeActiveShift
+	if degenerate {
+		flags |= 1 << imageFlagDegenerateShift
+	}
 	return float32(flags)
 }
 
@@ -624,14 +638,25 @@ fn mul2(m: vec4<f32>, v: vec2<f32>) -> vec2<f32> {
 	return vec2<f32>(m.x * v.x + m.y * v.y, m.z * v.x + m.w * v.y);
 }
 
-fn seg_dist(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
-	let ab = b - a;
-	let denom = dot(ab, ab);
-	if (denom <= 0.0) {
-		return length(p - a);
+fn seg_edge_dist(s_in: f32, t: f32, h_lo: f32, h_hi: f32) -> f32 {
+	let dt = max(max(h_lo - t, t - h_hi), 0.0);
+	return length(vec2<f32>(s_in, dt));
+}
+
+fn affine_edge_dist(s_in: f32, t: f32, h: vec2<f32>, is_active: bool, is_seam: bool, inside: bool, in_other_pair: bool) -> f32 {
+	if (!is_active) {
+		return 1e9;
 	}
-	let t = clamp(dot(p - a, ab) / denom, 0.0, 1.0);
-	return length(p - (a + ab * t));
+	if (!is_seam) {
+		return seg_edge_dist(s_in, t, h.x, h.y);
+	}
+	if (inside) {
+		return s_in;
+	}
+	if (in_other_pair && s_in < 0.0) {
+		return -s_in;
+	}
+	return 1e9;
 }
 
 fn srgb_to_linear_ch(c: f32) -> f32 {
@@ -691,116 +716,43 @@ fn apply_image_color_xform(texel: vec4<f32>, color_xform: u32) -> vec4<f32> {
 
 struct ImageOut {
 	@builtin(position) pos: vec4<f32>,
-	@location(0) @interpolate(flat) rect: vec4<f32>,
-	@location(1) @interpolate(flat) radii: vec4<f32>,
-	@location(2) @interpolate(flat) params: vec4<f32>,
-	@location(3) @interpolate(flat) src_uv: vec4<f32>,
-	@location(4) @interpolate(flat) clamp_uv: vec4<f32>,
-	@location(5) @interpolate(flat) inv: vec4<f32>,
+	@location(0) @interpolate(flat) geo0: vec4<f32>,
+	@location(1) @interpolate(flat) geo1: vec4<f32>,
+	@location(2) @interpolate(flat) geo2: vec4<f32>,
+	@location(3) @interpolate(flat) geo3: vec4<f32>,
+	@location(4) @interpolate(flat) params: vec4<f32>,
+	@location(5) @interpolate(flat) uv_anchor: vec4<f32>,
+	@location(6) @interpolate(flat) clamp_uv: vec4<f32>,
+	@location(7) @interpolate(flat) uv_grad: vec4<f32>,
 };
 
 @vertex
 fn vs_image(@builtin(vertex_index) vi: u32,
-	@location(0) rect: vec4<f32>, @location(1) radii: vec4<f32>,
-	@location(2) params: vec4<f32>, @location(3) src_uv: vec4<f32>,
-	@location(4) clamp_uv: vec4<f32>, @location(5) xform: vec4<f32>) -> ImageOut {
+	@location(0) rect_or_box: vec4<f32>, @location(1) edge0: vec4<f32>,
+	@location(2) edge1: vec4<f32>, @location(3) edge2: vec4<f32>,
+	@location(4) edge3: vec4<f32>, @location(5) params: vec4<f32>,
+	@location(6) uv_anchor: vec4<f32>, @location(7) clamp_uv: vec4<f32>,
+	@location(8) uv_grad: vec4<f32>) -> ImageOut {
 	var o: ImageOut;
-	o.params = vec4<f32>(params.xyz, 1.0);
 	let has_affine = (u32(params.z) & 32u) != 0u;
+	let c = corner(vi);
 	if (!has_affine) {
 		// Grown by one pixel, like quads, so fractional edges are anti-aliased.
-		o.pos = to_clip(rect.xy - vec2<f32>(1.0) + corner(vi) * (rect.zw + vec2<f32>(2.0)));
-		o.inv = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+		o.pos = to_clip(rect_or_box.xy - vec2<f32>(1.0) + c * (rect_or_box.zw + vec2<f32>(2.0)));
+		o.geo0 = rect_or_box;
+		o.geo1 = edge0;
 	} else {
-		let det = xform.x * xform.w - xform.y * xform.z;
-		if (abs(det) < 1.1920928955078125e-7) {
-			o.pos = vec4<f32>(2.0, 2.0, 0.0, 1.0);
-			o.inv = vec4<f32>(1.0, 0.0, 0.0, 1.0);
-			o.params = vec4<f32>(params.xyz, 0.0);
-		} else {
-			let inv = vec4<f32>(xform.w, -xform.y, -xform.z, xform.x) / det;
-			// Any pixel within 1 px screen distance of the whole parallelogram has
-			// |delta_local.x| <= length(inv.xy) and |delta_local.y| <= length(inv.zw).
-			// Expand only unclipped outer sides so sheared outer-edge AA fragments
-			// remain inside the tile quad, pad by certified f32 residual error
-			// (E_screen), then intersect with the whole-image AABB.
-			let g4: f32 = 2.3841886e-7;
-			let f32_up: f32 = 1.000001;
-			let abs_guard: f32 = 1e-30;
-			let pad_x = length(inv.xy);
-			let pad_y = length(inv.zw);
-			let m_mask = u32(params.z) & 15u;
-			let lx0 = select(min(radii.x, -pad_x), radii.x, (m_mask & 1u) != 0u);
-			let lx1 = select(max(radii.z, rect.z + pad_x), radii.z, (m_mask & 2u) != 0u);
-			let ly0 = select(min(radii.y, -pad_y), radii.y, (m_mask & 4u) != 0u);
-			let ly1 = select(max(radii.w, rect.w + pad_y), radii.w, (m_mask & 8u) != 0u);
-			let bx = vec2<f32>(xform.x, xform.z);
-			let by = vec2<f32>(xform.y, xform.w);
-			let p00 = rect.xy + bx * lx0 + by * ly0;
-			let p10 = rect.xy + bx * lx1 + by * ly0;
-			let p01 = rect.xy + bx * lx0 + by * ly1;
-			let p11 = rect.xy + bx * lx1 + by * ly1;
-			// Reconstruct M identically to fs_image so whole-image corners match
-			// q0..q3 bitwise and w_pad covers FMA rounding on large coordinates.
-			let m_rec = vec4<f32>(inv.w, -inv.y, -inv.z, inv.x) * det;
-			let w00 = rect.xy;
-			let w10 = w00 + vec2<f32>(m_rec.x, m_rec.z) * rect.z;
-			let w01 = w00 + vec2<f32>(m_rec.y, m_rec.w) * rect.w;
-			let w11 = w10 + (w01 - w00);
-			let w_pad = max(vec2<f32>(2.0), vec2<f32>(
-				g4 * (abs(rect.x) + abs(m_rec.x) * rect.z + abs(m_rec.y) * rect.w) + abs_guard,
-				g4 * (abs(rect.y) + abs(m_rec.z) * rect.z + abs(m_rec.w) * rect.w) + abs_guard,
-			) * f32_up);
-			let whole_min = min(min(w00, w10), min(w01, w11)) - w_pad;
-			let whole_max = max(max(w00, w10), max(w01, w11)) + w_pad;
-			let clamped_min = max(whole_min, vec2<f32>(0.0));
-			let clamped_max = min(whole_max, viewport.size);
-			let t_valid = all(clamped_min <= clamped_max);
-			let tx = select(0.0, max(abs(clamped_min.x - rect.x), abs(clamped_max.x - rect.x)), t_valid);
-			let ty = select(0.0, max(abs(clamped_min.y - rect.y), abs(clamped_max.y - rect.y)), t_valid);
-			let t_max = max(tx, ty);
-			let abs_a = abs(xform.x);
-			let abs_b = abs(xform.y);
-			let abs_c = abs(xform.z);
-			let abs_d = abs(xform.w);
-			let abs_e = abs(inv.x);
-			let abs_f = abs(inv.y);
-			let abs_g = abs(inv.z);
-			let abs_h = abs(inv.w);
-			let elx = g4 * (abs_e * tx + abs_f * ty) + abs_guard;
-			let ely = g4 * (abs_g * tx + abs_h * ty) + abs_guard;
-			let rho0 = abs((xform.x * inv.x + xform.y * inv.z) - 1.0) +
-				g4 * (abs_a * abs_e + abs_b * abs_g + 1.0) +
-				abs(xform.x * inv.y + xform.y * inv.w) +
-				g4 * (abs_a * abs_f + abs_b * abs_h) + abs_guard;
-			let rho1 = abs(xform.z * inv.x + xform.w * inv.z) +
-				g4 * (abs_c * abs_e + abs_d * abs_g) +
-				abs((xform.z * inv.y + xform.w * inv.w) - 1.0) +
-				g4 * (abs_c * abs_f + abs_d * abs_h + 1.0) + abs_guard;
-			let lx_max = max(abs(lx0), abs(lx1));
-			let ly_max = max(abs(ly0), abs(ly1));
-			let vx = g4 * (abs(rect.x) + abs_a * lx_max + abs_b * ly_max) + abs_guard;
-			let vy = g4 * (abs(rect.y) + abs_c * lx_max + abs_d * ly_max) + abs_guard;
-			let ex = (abs_a * elx + abs_b * ely + rho0 * t_max + vx) * f32_up;
-			let ey = (abs_c * elx + abs_d * ely + rho1 * t_max + vy) * f32_up;
-			let whole_span = whole_max - whole_min;
-			let e_safe = vec2<f32>(
-				select(whole_span.x, ex, ex >= 0.0 && ex < 1e30),
-				select(whole_span.y, ey, ey >= 0.0 && ey < 1e30),
-			);
-			let margin = max(vec2<f32>(1.0), e_safe);
-			let min_p = max(min(min(p00, p10), min(p01, p11)) - margin, whole_min);
-			let max_p = min(max(max(p00, p10), max(p01, p11)) + margin, whole_max);
-			o.pos = to_clip(min_p + corner(vi) * (max_p - min_p));
-			o.inv = inv;
-			// Pass the exact vertex determinant so fs_image reconstructs M with 4 muls.
-			o.params = vec4<f32>(params.xyz, det);
-		}
+		// CPU supplies the certified float64-clipped tight tile screen box [minX, minY, maxX, maxY].
+		o.pos = to_clip(mix(rect_or_box.xy, rect_or_box.zw, c));
+		o.geo0 = edge0;
+		o.geo1 = edge1;
 	}
-	o.rect = rect;
-	o.radii = radii;
-	o.src_uv = src_uv;
+	o.geo2 = edge2;
+	o.geo3 = edge3;
+	o.params = params;
+	o.uv_anchor = uv_anchor;
 	o.clamp_uv = clamp_uv;
+	o.uv_grad = uv_grad;
 	return o;
 }
 
@@ -809,52 +761,68 @@ fn fs_image(in: ImageOut) -> @location(0) vec4<f32> {
 	let flags = u32(in.params.z);
 	let has_affine = (flags & 32u) != 0u;
 	let color_xform = (flags >> 6u) & 15u;
-	var local: vec2<f32>;
 	var edge: f32;
+	var raw_uv: vec2<f32>;
 	if (!has_affine) {
-		local = in.pos.xy - in.rect.xy;
-		edge = clamp(0.5 - sd_round_rect4(local, in.rect.zw, in.radii), 0.0, 1.0);
+		let local = in.pos.xy - in.geo0.xy;
+		edge = clamp(0.5 - sd_round_rect4(local, in.geo0.zw, in.geo1), 0.0, 1.0);
+		raw_uv = in.uv_anchor.xy + (local / in.geo0.zw) * (in.uv_anchor.zw - in.uv_anchor.xy);
 	} else {
-		local = mul2(in.inv, in.pos.xy - in.rect.xy);
+		if ((flags & 16384u) != 0u) {
+			return vec4<f32>(0.0);
+		}
 		let m_mask = flags & 15u;
+		let active_mask = (flags >> 10u) & 15u;
+		let dp = in.pos.xy - in.uv_anchor.zw;
+		let n0 = in.geo0.xy;
+		let n1 = in.geo0.zw;
+		let t0_vec = vec2<f32>(-n0.y, n0.x);
+		let t1_vec = vec2<f32>(-n1.y, n1.x);
+		let s0 = dot(n0, dp);
+		let s1 = dot(n1, dp);
+		let d0 = in.geo1.x;
+		let h0 = in.geo1.yz;
+		let d1 = in.geo1.w;
+		let h1 = in.geo2.xy;
+		let d2 = in.geo2.z;
+		let h2 = vec2<f32>(in.geo2.w, in.geo3.x);
+		let d3 = in.geo3.y;
+		let h3 = in.geo3.zw;
+		// Strict half-open seam ownership using shared (anchor, N, split).
 		let owned =
-			((m_mask & 1u) == 0u || local.x >= in.radii.x) &&
-			((m_mask & 2u) == 0u || local.x < in.radii.z) &&
-			((m_mask & 4u) == 0u || local.y >= in.radii.y) &&
-			((m_mask & 8u) == 0u || local.y < in.radii.w);
+			((m_mask & 1u) == 0u || s0 >= d0) &&
+			((m_mask & 2u) == 0u || s0 < d1) &&
+			((m_mask & 4u) == 0u || s1 >= d2) &&
+			((m_mask & 8u) == 0u || s1 < d3);
 		if (!owned) {
 			return vec4<f32>(0.0);
 		}
-		let det = in.params.w;
-		if (!(abs(det) > 0.0)) {
-			return vec4<f32>(0.0);
-		}
-		let m = vec4<f32>(in.inv.w, -in.inv.y, -in.inv.z, in.inv.x) * det;
-		let q0 = in.rect.xy;
-		let q1 = q0 + vec2<f32>(m.x, m.z) * in.rect.z;
-		let q3 = q0 + vec2<f32>(m.y, m.w) * in.rect.w;
-		let q2 = q1 + (q3 - q0);
-		let p = in.pos.xy;
-		let d0 = seg_dist(p, q0, q1);
-		let d1 = seg_dist(p, q1, q2);
-		let d2 = seg_dist(p, q2, q3);
-		let d3 = seg_dist(p, q3, q0);
-		let d_edge = min(min(d0, d1), min(d2, d3));
-		let s = select(-1.0, 1.0, det > 0.0);
-		let e0 = q1 - q0;
-		let e1 = q2 - q1;
-		let e2 = q3 - q2;
-		let e3 = q0 - q3;
-		let c0 = e0.x * (p.y - q0.y) - e0.y * (p.x - q0.x);
-		let c1 = e1.x * (p.y - q1.y) - e1.y * (p.x - q1.x);
-		let c2 = e2.x * (p.y - q2.y) - e2.y * (p.x - q2.x);
-		let c3 = e3.x * (p.y - q3.y) - e3.y * (p.x - q3.x);
-		let inside = (s * c0 >= 0.0) && (s * c1 >= 0.0) && (s * c2 >= 0.0) && (s * c3 >= 0.0);
+		let t0 = dot(t0_vec, dp);
+		let t1 = dot(t1_vec, dp);
+		let s0_in = s0 - select(h0.x, d0, (m_mask & 1u) == 0u);
+		let s1_in = select(h1.x, d1, (m_mask & 2u) == 0u) - s0;
+		let s2_in = s1 - select(h2.x, d2, (m_mask & 4u) == 0u);
+		let s3_in = select(h3.x, d3, (m_mask & 8u) == 0u) - s1;
+		let in0 = (active_mask & 1u) == 0u || s0_in >= 0.0;
+		let in1 = (active_mask & 2u) == 0u || s1_in >= 0.0;
+		let in2 = (active_mask & 4u) == 0u || s2_in >= 0.0;
+		let in3 = (active_mask & 8u) == 0u || s3_in >= 0.0;
+		let inside = in0 && in1 && in2 && in3;
+		let in_pair0 = in0 && in1;
+		let in_pair1 = in2 && in3;
+		let de0 = affine_edge_dist(s0_in, t0, h0, (active_mask & 1u) != 0u, (m_mask & 1u) != 0u, inside, in_pair1);
+		let de1 = affine_edge_dist(s1_in, t0, h1, (active_mask & 2u) != 0u, (m_mask & 2u) != 0u, inside, in_pair1);
+		let de2 = affine_edge_dist(s2_in, t1, h2, (active_mask & 4u) != 0u, (m_mask & 4u) != 0u, inside, in_pair0);
+		let de3 = affine_edge_dist(s3_in, t1, h3, (active_mask & 8u) != 0u, (m_mask & 8u) != 0u, inside, in_pair0);
+		let d_edge = min(min(de0, de1), min(de2, de3));
 		let signed_dist = select(d_edge, -d_edge, inside);
 		edge = clamp(0.5 - signed_dist, 0.0, 1.0);
+		raw_uv = in.uv_anchor.xy + vec2<f32>(
+			dot(in.uv_grad.xy, dp),
+			dot(in.uv_grad.zw, dp),
+		);
 	}
-	// Texture coordinates from the exact pixel center, clamped to the source region.
-	let raw_uv = in.src_uv.xy + (local / in.rect.zw) * (in.src_uv.zw - in.src_uv.xy);
+	// Texture coordinates clamped to the source region.
 	let uv = clamp(raw_uv, in.clamp_uv.xy, in.clamp_uv.zw);
 	var texel = textureSampleLevel(tex, samp, uv, 0.0);
 	if (color_xform != 0u) {

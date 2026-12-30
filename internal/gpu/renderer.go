@@ -823,29 +823,24 @@ func encodeImageInstance(img *scene.Image, dx, dy float32, e *imageEntry, disabl
 		}
 		x0, y0, x1, y1, rBarrier := rectBoundsAndBarrier(rect)
 		inst = imageInstance{
-			rect:    rect,
-			radii:   scene.NormalizeRadii(b, img.Radii),
-			params:  [4]float32{min(img.Opacity, 1), -1, encodeImageFlags(0, nearest, false, colorXform), 0},
-			srcUV:   srcUV,
-			clampUV: clampUV,
-			xform:   [4]float32{1, 0, 0, 1},
+			rectOrBox: rect,
+			edge0:     scene.NormalizeRadii(b, img.Radii),
+			params:    [4]float32{min(img.Opacity, 1), -1, encodeImageFlags(0, nearest, false, colorXform), 0},
+			uvAnchor:  srcUV,
+			clampUV:   clampUV,
 		}
 		// Same 0.5px SDF boundary as quads: pass exact rect bounds before slack.
 		return inst, clipBox{x0, y0, x1, y1}, rectBox(rect[0], rect[1], rect[2], rect[3], 1), 0, rBarrier, true
 	}
 
-	localBounds := [4]float32{0, 0, rect[2], rect[3]}
-	box, extraSlack, aBarrier, valid := affineBoxAndSlack(rect, localBounds, img.Affine, 0, targetW, targetH)
+	aff, valid := newAffineWholeGeom(rect, img.Affine, targetW, targetH)
 	if !valid {
 		return inst, batchBox, clipBoxMask, 0, false, false
 	}
-	inst = imageInstance{
-		rect:    rect,
-		radii:   localBounds,
-		params:  [4]float32{min(img.Opacity, 1), -1, encodeImageFlags(0, nearest, true, colorXform), 0},
-		srcUV:   srcUV,
-		clampUV: clampUV,
-		xform:   img.Affine,
+	localBounds := [4]float32{0, 0, rect[2], rect[3]}
+	inst, box, extraSlack, aBarrier, valid := aff.encodeTile(localBounds, 0, srcUV, clampUV, img.Opacity, nearest, colorXform)
+	if !valid {
+		return inst, batchBox, clipBoxMask, 0, false, false
 	}
 	return inst, box, box, extraSlack, aBarrier, true
 }

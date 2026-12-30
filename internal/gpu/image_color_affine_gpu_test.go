@@ -161,9 +161,9 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			{"near_singular_w16000", [2]float32{-20, -20}, [2]float32{16000, 128}, [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556}, 320, 240},
 			{"cond_1e6_params_w_det", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{1.37, 1.6303, 1.1371, 1.3531498}, 420, 320},
 			{"rot37_skew89_90", [2]float32{10, 10}, [2]float32{512, 200}, makeRotSkewMatrix(37, 89.90), 420, 320},
-			{"three_contraction_same_sign_1", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533}, 420, 320},
+			{"three_contraction_same_sign_1", [2]float32{-700, -1800}, [2]float32{512, 256}, [4]float32{4.1041484, 4.3014035, 9.108707, 9.546533}, 420, 320},
 			{"three_contraction_same_sign_2", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{0.53770238, 1.0820836, 1.416487, 2.850586}, 420, 320},
-			{"rho1_fma_contraction", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692}, 420, 320},
+			{"rho1_fma_contraction", [2]float32{-350, -1100}, [2]float32{512, 256}, [4]float32{2.5376036, 4.8964205, 5.912582, 11.408692}, 420, 320},
 		}
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -321,6 +321,152 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			}
 			if leaks > 0 {
 				t.Fatalf("strong shear exterior AA leaked %d pixels beyond 0.65 px", leaks)
+			}
+		})
+
+		// R3: 1e9 large-origin cancellation counterexample must render alpha==0
+		// around (352, 543) (pixel center (352.5, 543.5)) while staying opaque inside.
+		t.Run("extreme_1e9_outside_zero_alpha", func(t *testing.T) {
+			opaque := solidTestTileRGBA(16, 16, color.RGBA{R: 255, G: 64, B: 32, A: 255})
+			var sc scene.Scene
+			sc.Reset(1024, 1024, scene.Color{})
+			sc.AddImage(scene.Image{
+				Bounds:    scene.Rect{X: -1e9, Y: -1.05e9, W: 2e6, H: 1246},
+				Src:       opaque,
+				Key:       970,
+				Version:   1,
+				Affine:    [4]float32{1000, 33, 1050, 34.7},
+				HasAffine: true,
+				Opacity:   1,
+			})
+			out := renderWithWorkingSpace(t, refCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+			for y := 527; y <= 559; y++ {
+				for x := 336; x <= 368; x++ {
+					if got := out.RGBAAt(x, y); got.A != 0 {
+						t.Fatalf("1e9 counterexample leaked at (%d,%d): got=%v, want A=0", x, y, got)
+					}
+				}
+			}
+			// Interior anchor point (378, 422) computed in float64 must stay opaque.
+			if got := out.RGBAAt(378, 422); got.A != 255 {
+				t.Fatalf("1e9 counterexample interior (378,422): got=%v, want A=255", got)
+			}
+		})
+
+		// R3: 1e-6 x 1e-6 tiny rect must not blow up into a 4x4 block.
+		t.Run("tiny_1e6_no_4x4_blowup", func(t *testing.T) {
+			opaque := solidTestTileRGBA(16, 16, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+			var sc scene.Scene
+			sc.Reset(256, 256, scene.Color{})
+			sc.AddImage(scene.Image{
+				Bounds:    scene.Rect{X: 100, Y: 100, W: 1e-6, H: 1e-6},
+				Src:       opaque,
+				Key:       971,
+				Version:   1,
+				Affine:    [4]float32{1, 0, 0, 1},
+				HasAffine: true,
+				Opacity:   1,
+			})
+			out := renderWithWorkingSpace(t, refCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+			for y := range 256 {
+				for x := range 256 {
+					if got := out.RGBAAt(x, y); got.A != 0 {
+						t.Fatalf("1e-6 rect blew up at (%d,%d): got=%v, want A=0", x, y, got)
+					}
+				}
+			}
+		})
+
+		// R3: high-condition 1x2 mixed mask tiled image matches single-texture ref.
+		t.Run("high_cond_1x2_mixed_mask", func(t *testing.T) {
+			const w, h = 512, 512
+			src := solidTestTileRGBA(512, 128, color.RGBA{R: 64, G: 32, B: 16, A: 64})
+			img := scene.Image{
+				Bounds:    scene.Rect{X: 10, Y: 10, W: 512, H: 200},
+				Src:       src,
+				Key:       972,
+				Version:   1,
+				Affine:    [4]float32{503.77896, -672.14044, 626.1136, -835.35846},
+				HasAffine: true,
+				Opacity:   1,
+				Filter:    scene.FilterLinear,
+			}
+			var sc scene.Scene
+			sc.Reset(w, h, scene.Color{})
+			sc.AddImage(img)
+			refOut := renderWithWorkingSpace(t, refCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+
+			tiledCtx.cache.maxTexDim = 256
+			before := tiledCtx.Stats().ImageUploads
+			tiledOut := renderWithWorkingSpace(t, tiledCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+			uploads := tiledCtx.Stats().ImageUploads - before
+			mixed := 0
+			for i := range tiledCtx.imageData {
+				mMask := uint32(tiledCtx.imageData[i].params[2]) & 0x0f
+				if mMask > 0 && mMask < 15 {
+					mixed++
+				}
+			}
+			if uploads < 2 || mixed == 0 {
+				t.Fatalf("high-cond 1x2 expected >=2 tiles with mixed mask, got uploads=%d mixed=%d", uploads, mixed)
+			}
+			rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
+			t.Logf("high_cond_1x2_mixed_mask: tiles=%d mixed=%d rmse=%.4f maxDiff=%d at (%d,%d)", uploads, mixed, rmse, maxDiff, wx, wy)
+			if maxDiff > 1 {
+				t.Fatalf("high-cond 1x2 mismatch: maxDiff=%d at (%d,%d) ref=%v got=%v", maxDiff, wx, wy, refOut.RGBAAt(wx, wy), tiledOut.RGBAAt(wx, wy))
+			}
+		})
+
+		// R3: 4x4 translucent affine tiling verifies zero cracks/double-blends and 0.5 px corner AA.
+		t.Run("affine_4x4_tiles_no_crack_no_double_blend", func(t *testing.T) {
+			const w, h = 640, 640
+			src := solidTestTileRGBA(1000, 1000, color.RGBA{R: 64, G: 32, B: 16, A: 64})
+			img := scene.Image{
+				Bounds:    scene.Rect{X: 320, Y: 40, W: 700, H: 700},
+				Src:       src,
+				Key:       973,
+				Version:   1,
+				Affine:    [4]float32{0.55, -0.55, 0.55, 0.55},
+				HasAffine: true,
+				Opacity:   1,
+				Filter:    scene.FilterLinear,
+			}
+			var sc scene.Scene
+			sc.Reset(w, h, scene.Color{})
+			sc.AddImage(img)
+			refOut := renderWithWorkingSpace(t, refCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+
+			tiledCtx.cache.maxTexDim = 256
+			before := tiledCtx.Stats().ImageUploads
+			tiledOut := renderWithWorkingSpace(t, tiledCtx, &sc, webgpu.SurfaceColorSpaceSRGB)
+			uploads := tiledCtx.Stats().ImageUploads - before
+			if uploads != 16 {
+				t.Fatalf("expected 4x4=16 uploaded tiles, got %d", uploads)
+			}
+			cracks, doubles := 0, 0
+			for y := range h {
+				for x := range w {
+					ra := refOut.RGBAAt(x, y).A
+					ga := tiledOut.RGBAAt(x, y).A
+					if ra >= 60 && ga < 50 {
+						cracks++
+					}
+					if ra <= 66 && ga >= 85 {
+						doubles++
+					}
+				}
+			}
+			rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
+			t.Logf("affine_4x4: tiles=%d rmse=%.4f maxDiff=%d at (%d,%d) cracks=%d doubles=%d", uploads, rmse, maxDiff, wx, wy, cracks, doubles)
+			if cracks > 0 || doubles > 0 || maxDiff > 1 {
+				t.Fatalf("affine 4x4 failed: cracks=%d doubles=%d maxDiff=%d at (%d,%d)", cracks, doubles, maxDiff, wx, wy)
+			}
+			// Check top corner (320, 40): just outside corner by > 0.65 px must be A==0.
+			if got := tiledOut.RGBAAt(320, 38); got.A != 0 {
+				t.Fatalf("outside top corner (320,38): got=%v, want A=0", got)
+			}
+			if got := tiledOut.RGBAAt(320, 40); got.A == 0 || got.A >= 64 {
+				t.Fatalf("top corner AA pixel (320,40): got=%v, want 0 < A < 64", got)
 			}
 		})
 	})

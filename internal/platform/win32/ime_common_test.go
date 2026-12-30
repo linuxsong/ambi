@@ -313,18 +313,36 @@ func TestWin32StateMachineCancelCompositionTargetRevCheck(t *testing.T) {
 		t.Fatal("cancelComposition with remaining composition must set stale=true")
 	}
 
-	// 3. Reentrant targetRev bump or window close during CPS_CANCEL prevents stale overwrite.
+	// 3. Reentrant targetRev bump during CPS_CANCEL with residual composition (hasComp==true):
+	//    - when the new target has NOT started composing (!s.composing()), s.stale MUST be set to true
+	//      to block late GCS_RESULTSTR from the old physical HIMC composition (E-P1-1);
+	//    - when the new target HAS already started composing (s.composing()), s.stale MUST NOT be overwritten;
+	//    - when the window closed, s.stale MUST NOT be overwritten.
 	s = win32IMEState{focused: true, enabled: true, session: 10, targetRev: 7, started: true}
 	s.cancelComposition(win32IMEHooks{
 		notifyCancel: func(run func(notify func(), hasComp func() bool)) {
 			run(func() {
 				s.targetRev++
+			}, func() bool { return true })
+		},
+	})
+	if !s.stale {
+		t.Fatal("cancelComposition failed to set stale=true when targetRev bumped without new composition and hasComp()==true")
+	}
+
+	s = win32IMEState{focused: true, enabled: true, session: 10, targetRev: 7, started: true}
+	s.cancelComposition(win32IMEHooks{
+		notifyCancel: func(run func(notify func(), hasComp func() bool)) {
+			run(func() {
+				s.session = 11
+				s.targetRev++
+				s.started = true // new session already began its own composition
 				s.stale = false
 			}, func() bool { return true })
 		},
 	})
 	if s.stale {
-		t.Fatal("cancelComposition overwrote stale after targetRev changed")
+		t.Fatal("cancelComposition overwrote stale=true even though reentered new session was already composing")
 	}
 
 	closed := false
@@ -370,6 +388,115 @@ func TestWin32StateMachineCancelCompositionTargetRevCheck(t *testing.T) {
 	if s.started || s.stale {
 		t.Fatalf("nil notifyCancel left started=%v stale=%v", s.started, s.stale)
 	}
+}
+
+func TestWin32StateMachineCancelResidualPreventsCrossSessionLeak(t *testing.T) {
+	t.Run("syncKillFocusWithResidualCompBlocksLateResultUntilEndComposition", func(t *testing.T) {
+		var s win32IMEState
+		s.focused = true
+		s.enabled = true
+		s.field = true
+		s.session = 10
+		s.started = true
+		s.preedit = "旧"
+		s.preeditCaret = len("旧")
+
+		ui := &win32CommonHandler{
+			activeSession: 20,
+			hasState:      true,
+			state:         platform.TextState{Text: "新词", SelStart: 6, SelEnd: 6, MarkStart: -1, MarkEnd: -1},
+		}
+		var hooks win32IMEHooks
+		hooks = win32IMEHooks{
+			handler: func() platform.Handler { return ui },
+			notifyCancel: func(run func(notify func(), hasComp func() bool)) {
+				run(func() {
+					// Synchronous WM_KILLFOCUS bumps targetRev while physical HIMC keeps residual composition.
+					s.focused = false
+					s.syncIMEContext(hooks)
+				}, func() bool { return true })
+			},
+		}
+
+		s.setTextInput(&platform.TextInput{Session: 20, ID: "ed2", X: 10, Y: 20, W: 100, H: 24}, hooks)
+		if !s.stale || s.session != 20 {
+			t.Fatalf("expected stale=true on Session 20 with residual comp, got stale=%v sess=%d", s.stale, s.session)
+		}
+
+		// Regain focus on Session 20: late GCS_RESULTSTR from Session 10 MUST be blocked while stale.
+		s.focused = true
+		s.syncIMEContext(hooks)
+		if s.applyIMEComposition(true, "旧词", false, "", 0, hooks) || len(ui.commits) != 0 {
+			t.Fatalf("residual stale composition leaked into Session 20: commits=%+v", ui.commits)
+		}
+		if _, ok := s.queryCharPosition(0, hooks); ok {
+			t.Fatal("queryCharPosition succeeded while residual stale composition active")
+		}
+
+		// Once IMM sends WM_IME_ENDCOMPOSITION, stale clears and Session 20 recovers completely.
+		s.wmIMEEndComposition(hooks)
+		if s.stale {
+			t.Fatal("WM_IME_ENDCOMPOSITION did not clear stale")
+		}
+		if _, ok := s.queryCharPosition(0, hooks); !ok {
+			t.Fatal("Session 20 queryCharPosition failed after WM_IME_ENDCOMPOSITION recovery")
+		}
+		if !s.applyIMEComposition(true, "新词", false, "", 0, hooks) || len(ui.commits) != 1 || ui.commits[0].Session != 20 || ui.commits[0].Text != "新词" {
+			t.Fatalf("Session 20 did not recover after WM_IME_ENDCOMPOSITION: commits=%+v", ui.commits)
+		}
+	})
+
+	t.Run("nestedSetTextInputWithResidualCompBlocksLateResultUntilStartComposition", func(t *testing.T) {
+		var s win32IMEState
+		s.focused = true
+		s.enabled = true
+		s.field = true
+		s.session = 10
+		s.started = true
+		s.preedit = "旧"
+		s.preeditCaret = len("旧")
+
+		ui := &win32CommonHandler{
+			activeSession: 30,
+			hasState:      true,
+			state:         platform.TextState{Text: "新词", SelStart: 6, SelEnd: 6, MarkStart: -1, MarkEnd: -1},
+		}
+		reentered := false
+		var hooks win32IMEHooks
+		hooks = win32IMEHooks{
+			handler: func() platform.Handler { return ui },
+			notifyCancel: func(run func(notify func(), hasComp func() bool)) {
+				run(func() {
+					if !reentered {
+						reentered = true
+						s.setTextInput(&platform.TextInput{Session: 30, ID: "ed3", X: 20, Y: 30, W: 100, H: 24}, hooks)
+					}
+				}, func() bool { return true })
+			},
+		}
+
+		s.setTextInput(&platform.TextInput{Session: 20, ID: "ed2", X: 10, Y: 20, W: 100, H: 24}, hooks)
+		if !reentered || s.session != 30 || !s.stale {
+			t.Fatalf("expected Session 30 with stale=true on residual comp, got re=%v sess=%d stale=%v", reentered, s.session, s.stale)
+		}
+
+		// Late GCS_RESULTSTR from old HIMC composition MUST be rejected by Session 30.
+		if s.applyIMEComposition(true, "旧词", false, "", 0, hooks) || len(ui.commits) != 0 {
+			t.Fatalf("residual stale composition leaked into nested Session 30: commits=%+v", ui.commits)
+		}
+
+		// Once IMM sends WM_IME_STARTCOMPOSITION for a new composition, stale clears and Session 30 recovers.
+		s.wmIMEStartComposition(hooks)
+		if s.stale || !s.started {
+			t.Fatalf("WM_IME_STARTCOMPOSITION did not clear stale: stale=%v started=%v", s.stale, s.started)
+		}
+		if _, ok := s.queryCharPosition(0, hooks); !ok {
+			t.Fatal("Session 30 queryCharPosition failed after WM_IME_STARTCOMPOSITION recovery")
+		}
+		if !s.applyIMEComposition(true, "新词", false, "", 0, hooks) || len(ui.commits) != 1 || ui.commits[0].Session != 30 || ui.commits[0].Text != "新词" {
+			t.Fatalf("Session 30 did not recover after WM_IME_STARTCOMPOSITION: commits=%+v", ui.commits)
+		}
+	})
 }
 
 func TestWin32StateMachineActiveCommitBroadcastAndIDPop(t *testing.T) {

@@ -785,6 +785,9 @@ func (w *window) setDrawn(ti *platform.TextInput) (toggled, applied bool) {
 			w.restrictInputSources(secure)
 		})
 	}
+	if !w.live() || w.ime.targetRev != ownerRev {
+		return false, false
+	}
 	if moved && w.view != 0 {
 		// Input methods cache character rects (Rime asks once per
 		// composition); wrap invalidateCharacterCoordinates in an activeOp

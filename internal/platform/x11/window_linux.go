@@ -1182,7 +1182,7 @@ func (w *window) applyICFocus() {
 	if w.ic == 0 {
 		return
 	}
-	want := w.focused && w.textActive && !w.secure
+	want := w.focused && !w.hidden && w.textActive && !w.secure
 	if want == w.icFocused {
 		return
 	}
@@ -1282,6 +1282,7 @@ func (w *window) Activate() {
 		w.mapping.pendingFS = 0
 		w.hidden = false
 		w.occlusion.hidden = false
+		w.updateICFocus()
 		wasOccluded := w.Occluded()
 		if w.mapping.phase != x11MapWithdrawing {
 			w.finishActivateMap()
@@ -1374,37 +1375,43 @@ func (w *window) Hide() {
 	}
 	prevPhase := w.mapping.phase
 	awaitWithdraw := w.mapping.wmManaged || w.mapping.phase == x11MapWithdrawing || p.supportsEWMHState()
-	w.hidden = true
-	w.clearAccessibilityAnnouncements()
-	w.mapping.generation++
-	gen := w.mapping.generation
-	if awaitWithdraw {
-		w.mapping.phase = x11MapWithdrawing
-		w.mapping.withdrawDeadline = time.Now().Add(x11WithdrawTimeout)
-	} else {
-		w.mapping.phase = x11MapHidden
-		w.mapping.withdrawDeadline = time.Time{}
+	var gen uint64
+	w.retireIMEForBoundary(func() {
+		w.hidden = true
+		w.clearAccessibilityAnnouncements()
+		w.mapping.generation++
+		gen = w.mapping.generation
+		if awaitWithdraw {
+			w.mapping.phase = x11MapWithdrawing
+			w.mapping.withdrawDeadline = time.Now().Add(x11WithdrawTimeout)
+		} else {
+			w.mapping.phase = x11MapHidden
+			w.mapping.withdrawDeadline = time.Time{}
+		}
+		w.mapping.wmManaged = false
+		w.mapping.pendingState = nextPending
+		w.mapping.pendingMax = 0
+		w.mapping.pendingFS = 0
+		w.occlusion.hidden = true
+		w.occlusion.wmHidden = false
+		w.occlusion.iconic = false
+		w.observed = x11ObservedWM{}
+		w.intent = x11StateIntent{}
+		w.pendingResize = x11PendingResize{}
+		w.normalCandidate = x11NormalCandidate{}
+	})
+	if w.hideTransitionAborted(gen) {
+		return
 	}
-	w.mapping.wmManaged = false
-	w.mapping.pendingState = nextPending
-	w.mapping.pendingMax = 0
-	w.mapping.pendingFS = 0
-	w.occlusion.hidden = true
-	w.occlusion.wmHidden = false
-	w.occlusion.iconic = false
-	w.observed = x11ObservedWM{}
-	w.intent = x11StateIntent{}
-	w.pendingResize = x11PendingResize{}
-	w.normalCandidate = x11NormalCandidate{}
 	w.leaveExternalDrag()
-	if w.closed || !w.hidden || w.mapping.generation != gen || p.ffiTripped() {
+	if w.hideTransitionAborted(gen) {
 		return
 	}
 	w.resetPointerButtons()
 	if p.xi != nil {
 		p.xi.endWindowGestures(w)
 	}
-	if w.closed || !w.hidden || w.mapping.generation != gen || p.ffiTripped() {
+	if w.hideTransitionAborted(gen) {
 		return
 	}
 	p.x.withdrawWindow(p.dpy, w.id, p.x.defaultScreen(p.dpy))
@@ -1447,6 +1454,12 @@ func (w *window) Hide() {
 		}
 	}
 	w.h.VisibilityChanged(false)
+}
+
+// hideTransitionAborted reports whether a Hide/HidePanel sequence was
+// invalidated by reentrant Close, Activate, another Hide, or FFI fail-fast.
+func (w *window) hideTransitionAborted(gen uint64) bool {
+	return w.closed || !w.hidden || w.mapping.generation != gen || w.p.ffiTripped()
 }
 
 // retire removes the window from dispatch and releases its input context.
@@ -1811,19 +1824,25 @@ func (w *window) focusChange(e *xFocusChangeEvent) {
 	if focused == w.focused {
 		return
 	}
-	w.focused = focused
 	if !focused {
-		w.textTargetRev++
-	}
-	w.syncAccessibilityFocus()
-	w.updateICFocus()
-	if w.panel != nil && !focused {
-		loss := w.panel.prepareFocusLoss(w.panel.classifyDeactivateSuppress())
+		w.retireIMEForBoundary(func() { w.focused = false })
+		if w.closed || w.focused || (w.p != nil && w.p.ffiTripped()) {
+			return
+		}
+		w.syncAccessibilityFocus()
+		if w.panel != nil {
+			loss := w.panel.prepareFocusLoss(w.panel.classifyDeactivateSuppress())
+			w.h.FocusChanged(false)
+			loss.commit()
+			return
+		}
 		w.h.FocusChanged(false)
-		loss.commit()
 		return
 	}
-	w.h.FocusChanged(focused)
+	w.focused = true
+	w.syncAccessibilityFocus()
+	w.updateICFocus()
+	w.h.FocusChanged(true)
 }
 
 func (w *window) button(e *xButtonEvent) {

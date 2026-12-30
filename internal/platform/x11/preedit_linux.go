@@ -208,7 +208,7 @@ func (w *window) withIMMute(fn func()) {
 }
 
 func (w *window) preeditSessionActive() bool {
-	return !w.closed && w.textActive && w.textSession != 0 && !w.secure && !w.ximPreeditIgnored()
+	return !w.closed && !w.hidden && w.textActive && w.textSession != 0 && !w.secure && !w.ximPreeditIgnored()
 }
 
 // ximAcceptsPreedit reports whether synchronous XIM preedit callbacks are
@@ -217,7 +217,7 @@ func (w *window) ximAcceptsPreedit() bool {
 	return w.imCommitEligible() && w.imMuteDepth == 0
 }
 
-func (w *window) updatePreedit(text []rune, caret int, fromXIM bool, session, rev uint64) {
+func (w *window) updatePreedit(text []rune, caret int, session, rev uint64) {
 	if w.secure {
 		text = nil // a late draw for a composition before the password field
 	}
@@ -227,7 +227,7 @@ func (w *window) updatePreedit(text []rune, caret int, fromXIM bool, session, re
 	w.preedit = text
 	w.preeditCaret = max(0, min(len(text), caret))
 	w.preeditDirty = true
-	w.preeditFromXIM = fromXIM
+	w.preeditFromXIM = true
 	w.preeditSession = session
 	w.preeditRev = rev
 }
@@ -240,7 +240,7 @@ func (w *window) ximPreeditReset() {
 	if !w.ximAcceptsPreedit() {
 		return
 	}
-	w.updatePreedit(nil, 0, true, w.textSession, w.textTargetRev)
+	w.updatePreedit(nil, 0, w.textSession, w.textTargetRev)
 }
 
 func (w *window) drawPreedit(d *ximPreeditDraw) {
@@ -262,14 +262,14 @@ func (w *window) drawPreedit(d *ximPreeditDraw) {
 	if t := d.text; t != nil {
 		if t.str == nil && t.length > 0 {
 			// Only the feedback (highlighting) changed.
-			w.updatePreedit(w.preedit, int(d.caret), true, session, rev)
+			w.updatePreedit(w.preedit, int(d.caret), session, rev)
 			return
 		}
 		repl = ximTextRunes(t)
 	}
 	text := make([]rune, 0, n-(end-first)+len(repl))
 	text = append(append(append(text, w.preedit[:first]...), repl...), w.preedit[end:]...)
-	w.updatePreedit(text, int(d.caret), true, session, rev)
+	w.updatePreedit(text, int(d.caret), session, rev)
 }
 
 func (w *window) movePreeditCaret(d *ximPreeditCaret) {
@@ -290,7 +290,7 @@ func (w *window) movePreeditCaret(d *ximPreeditCaret) {
 	case ximAbsolutePosition:
 		pos = int(d.position)
 	}
-	w.updatePreedit(w.preedit, pos, true, w.textSession, w.textTargetRev)
+	w.updatePreedit(w.preedit, pos, w.textSession, w.textTargetRev)
 	d.position = int32(w.preeditCaret) // the input method reads the result back
 }
 
@@ -317,9 +317,28 @@ func ximTextRunes(t *ximText) []rune {
 	return []rune(string(unsafe.Slice((*byte)(t.str), n)))
 }
 
-// clearPreedit drops the composition when the input context resets or dies.
-func (w *window) clearPreedit() {
-	w.updatePreedit(nil, 0, false, w.textSession, w.textTargetRev)
+// retireIMEForBoundary atomically retires active IME composition across
+// focus loss, Hide, and HidePanel (D4679). It snapshots owned preedit before
+// advance mutates visibility/focus state, bumps textTargetRev and clears local
+// state silently, schedules XmbResetIC if a composition was active, updates IC
+// focus, and synchronously delivers at most one empty PreeditEvent before the
+// caller continues to FocusChanged/VisibilityChanged.
+func (w *window) retireIMEForBoundary(advance func()) {
+	hadOwned := w.hasOwnedNonEmptyPreedit()
+	prevSess := w.textSession
+	if advance != nil {
+		advance()
+	}
+	w.textTargetRev++
+	w.imResetClearSession = 0
+	w.clearPreeditSilent()
+	if hadOwned {
+		w.resetPending = w.ic != 0
+	}
+	w.updateICFocus()
+	if hadOwned && prevSess != 0 && !w.closed && w.h != nil {
+		w.h.Preedit(platform.PreeditEvent{Session: prevSess})
+	}
 }
 
 // clearPreeditSilent drops local preedit state without marking preeditDirty

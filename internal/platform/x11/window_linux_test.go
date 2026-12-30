@@ -3,6 +3,8 @@
 package x11
 
 import (
+	"fmt"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -123,16 +125,34 @@ func TestX11SessionSemanticsAndResetWindow(t *testing.T) {
 type preeditEnvelopeHandler struct {
 	platform.Handler
 	events    []platform.PreeditEvent
+	commits   []platform.IMECommitEvent
+	log       []string
 	onPreedit func(platform.PreeditEvent)
 	closed    int
 }
 
 func (h *preeditEnvelopeHandler) Preedit(ev platform.PreeditEvent) {
 	h.events = append(h.events, ev)
+	h.log = append(h.log, fmt.Sprintf("preedit:%d:%s", ev.Session, ev.Text))
 	if h.onPreedit != nil {
 		h.onPreedit(ev)
 	}
 }
+
+func (h *preeditEnvelopeHandler) IMECommit(ev platform.IMECommitEvent) {
+	h.commits = append(h.commits, ev)
+	h.log = append(h.log, fmt.Sprintf("commit:%d:%s", ev.Session, ev.Text))
+}
+
+func (h *preeditEnvelopeHandler) FocusChanged(focused bool) {
+	h.log = append(h.log, fmt.Sprintf("focus:%v", focused))
+}
+
+func (h *preeditEnvelopeHandler) VisibilityChanged(visible bool) {
+	h.log = append(h.log, fmt.Sprintf("vis:%v", visible))
+}
+
+func (h *preeditEnvelopeHandler) Resized(float32, float32, float32) {}
 
 func (h *preeditEnvelopeHandler) Closed() { h.closed++ }
 
@@ -140,8 +160,11 @@ func newX11ReopenTestPlat(onCreateIC func()) *plat {
 	return &plat{
 		scale:   1,
 		im:      0x10,
+		held:    make(map[uint32]string),
 		windows: make(map[uint64]*window),
 		x: &xlibAPI{
+			defaultScreen:      func(uintptr) int32 { return 0 },
+			rootWindow:         func(uintptr, int32) uint64 { return 1 },
 			setLocaleModifiers: func(string) uintptr { return 1 },
 			openIM:             func(uintptr, uintptr, uintptr, uintptr) uintptr { return 0x20 },
 			closeIM:            func(uintptr) int32 { return 0 },
@@ -154,11 +177,40 @@ func newX11ReopenTestPlat(onCreateIC func()) *plat {
 				}
 				return 0x30
 			},
-			getICValues:   func(uintptr, uintptr, *uint64, uintptr) uintptr { return 1 },
-			destroyIC:     func(uintptr) {},
-			unsetICFocus:  func(uintptr) {},
-			setICFocus:    func(uintptr) {},
-			unmapWindow:   func(uintptr, uint64) int32 { return 0 },
+			getICValues:      func(uintptr, uintptr, *uint64, uintptr) uintptr { return 1 },
+			destroyIC:        func(uintptr) {},
+			unsetICFocus:     func(uintptr) {},
+			setICFocus:       func(uintptr) {},
+			mbResetIC:        func(uintptr) unsafe.Pointer { return nil },
+			nextRequest:      func(uintptr) uint64 { return 1 },
+			mapWindow:        func(uintptr, uint64) int32 { return 0 },
+			unmapWindow:      func(uintptr, uint64) int32 { return 0 },
+			withdrawWindow:   func(uintptr, uint64, int32) int32 { return 0 },
+			raiseWindow:      func(uintptr, uint64) int32 { return 0 },
+			moveWindow:       func(uintptr, uint64, int32, int32) int32 { return 0 },
+			resizeWindow:     func(uintptr, uint64, uint32, uint32) int32 { return 0 },
+			moveResizeWindow: func(uintptr, uint64, int32, int32, uint32, uint32) int32 { return 0 },
+			setWMNormalHints: func(uintptr, uint64, *xSizeHints) {},
+			changeProperty:   func(uintptr, uint64, uint64, uint64, int32, int32, *byte, int32) int32 { return 0 },
+			deleteProperty:   func(uintptr, uint64, uint64) int32 { return 0 },
+			sendEvent:        func(uintptr, uint64, int32, int64, *xEvent) int32 { return 0 },
+			sync:             func(uintptr, int32) int32 { return 0 },
+			setInputFocus:    func(uintptr, uint64, int32, uint64) int32 { return 0 },
+			getGeometry: func(_ uintptr, _ uint64, _ *uint64, _, _ *int32, width, height, _, _ *uint32) int32 {
+				if width != nil {
+					*width = 1024
+				}
+				if height != nil {
+					*height = 768
+				}
+				return 1
+			},
+			getWindowAttributes:  func(uintptr, uint64, *xWindowAttributes) int32 { return 0 },
+			translateCoordinates: func(uintptr, uint64, uint64, int32, int32, *int32, *int32, *uint64) int32 { return 0 },
+			queryPointer:         func(uintptr, uint64, *uint64, *uint64, *int32, *int32, *int32, *int32, *uint32) int32 { return 0 },
+			getWindowProperty: func(uintptr, uint64, uint64, int64, int64, int32, uint64, *uint64, *int32, *uint64, *uint64, **byte) int32 {
+				return 1
+			},
 			destroyWindow: func(uintptr, uint64) int32 { return 0 },
 			flush:         func(uintptr) int32 { return 0 },
 			eventsQueued:  func(uintptr, int32) int32 { return 0 },
@@ -520,4 +572,205 @@ func TestX11TrayPanelOcclusionWake(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestX11FocusOutRetiresIMEAndPreventsSplice(t *testing.T) {
+	rawPin := []byte("拼\x00")
+	drawPin := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&rawPin[0])}}
+	rawA := []byte("a\x00")
+	drawA := &ximPreeditDraw{caret: 1, chgFirst: 0, chgLength: 0, text: &ximText{length: 1, str: unsafe.Pointer(&rawA[0])}}
+
+	p := newX11ReopenTestPlat(nil)
+	resets := 0
+	p.x.mbResetIC = func(uintptr) unsafe.Pointer {
+		resets++
+		return nil
+	}
+	h := &preeditEnvelopeHandler{}
+	w := &window{p: p, h: h, id: 400, ic: 1, icFocused: true, focused: true}
+	p.windows[w.id] = w
+	p.order = []*window{w}
+	w.SetTextInput(&platform.TextInput{Session: 40})
+	w.resetPending = false
+	w.drawPreedit(drawPin)
+	p.deliverPreedit()
+	h.events, h.log = nil, nil
+
+	// FocusOut during active composition emits empty PreeditEvent before FocusChanged(false),
+	// clears local w.preedit, and schedules XmbResetIC (resetPending=true).
+	w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id})
+	if !slices.Equal(h.log, []string{"preedit:40:", "focus:false"}) {
+		t.Fatalf("FocusOut event order = %v, want [preedit:40: focus:false]", h.log)
+	}
+	if len(w.preedit) != 0 || !w.resetPending || !w.focusPending {
+		t.Fatalf("FocusOut retirement state mismatch: preedit=%q resetPending=%v focusPending=%v",
+			string(w.preedit), w.resetPending, w.focusPending)
+	}
+
+	// Sync reset + refocus, then PreeditDraw(0,0,"a") produces only "a" (no "a拼" splice).
+	w.syncIM()
+	if resets != 1 || w.icFocused || w.resetPending {
+		t.Fatalf("syncIM after FocusOut mismatch: resets=%d icFocused=%v resetPending=%v", resets, w.icFocused, w.resetPending)
+	}
+	h.events, h.log = nil, nil
+	w.focusChange(&xFocusChangeEvent{Type: evFocusIn, Window: w.id})
+	w.syncIM()
+	w.drawPreedit(drawA)
+	p.deliverPreedit()
+	if len(h.events) != 1 || h.events[0].Session != 40 || h.events[0].Text != "a" {
+		t.Fatalf("refocus PreeditDraw spliced stale text: events=%+v", h.events)
+	}
+
+	// Reentrant Close() inside FocusOut Preedit("") suppresses FocusChanged(false).
+	h.log = nil
+	h.onPreedit = func(platform.PreeditEvent) { w.Close() }
+	w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id})
+	h.onPreedit = nil
+	if !w.closed || !slices.Equal(h.log, []string{"preedit:40:"}) {
+		t.Fatalf("reentrant Close in FocusOut Preedit leaked FocusChanged: closed=%v log=%v", w.closed, h.log)
+	}
+}
+
+func TestX11HideAndHidePanelRetireIMEBoundary(t *testing.T) {
+	rawPin := []byte("拼\x00")
+	drawPin := &ximPreeditDraw{caret: 1, text: &ximText{length: 1, str: unsafe.Pointer(&rawPin[0])}}
+
+	setupVisible := func(asPanel bool, session uint64) (*plat, *window, *preeditEnvelopeHandler) {
+		p := newX11ReopenTestPlat(nil)
+		p.x.utf8LookupString = func(_ uintptr, _ *xEvent, buf *byte, _ int32, _ *uint64, status *int32) int32 {
+			*buf, *status = 'x', lookupChars
+			return 1
+		}
+		h := &preeditEnvelopeHandler{}
+		w := &window{
+			p:           p,
+			h:           h,
+			id:          500 + session,
+			ic:          1,
+			icFocused:   true,
+			focused:     true,
+			currentSize: x11Size{w: 200, h: 160},
+			normalGeom:  x11Size{w: 200, h: 160},
+		}
+		if asPanel {
+			w.panel = &trayPanel{window: w, panelWidth: 200, panelHeight: 160}
+		}
+		p.windows[w.id] = w
+		p.order = []*window{w}
+		w.SetTextInput(&platform.TextInput{Session: session})
+		w.resetPending = false
+		w.drawPreedit(drawPin)
+		p.deliverPreedit()
+		h.events, h.commits, h.log = nil, nil, nil
+		return p, w, h
+	}
+
+	t.Run("windowHideRetiresBlocksHiddenInputAndActivateRestoresICFocus", func(t *testing.T) {
+		p, w, h := setupVisible(false, 50)
+		w.Hide()
+		if !slices.Equal(h.log, []string{"preedit:50:", "vis:false"}) {
+			t.Fatalf("Hide event order = %v, want [preedit:50: vis:false]", h.log)
+		}
+		if !w.hidden || len(w.preedit) != 0 || !w.resetPending || !w.focusPending {
+			t.Fatalf("Hide IME state mismatch: hidden=%v preedit=%q reset=%v focus=%v",
+				w.hidden, string(w.preedit), w.resetPending, w.focusPending)
+		}
+
+		// applyICFocus unfocuses IC while hidden even if X FocusOut has not arrived yet.
+		w.applyICFocus()
+		if w.icFocused {
+			t.Fatal("applyICFocus kept IC focused while hidden")
+		}
+		w.resetPending = false
+
+		// Hidden window drops buffered XIM PreeditDraw, IMECommit, and flushIMResetPreedits.
+		h.events, h.commits, h.log = nil, nil, nil
+		w.drawPreedit(drawPin)
+		p.deliverPreedit()
+		w.keyPress(&xEvent{}) // keycode == 0 synthetic IME commit
+		w.imResetClearSession = 50
+		p.flushIMResetPreedits()
+		if len(h.events) != 0 || len(h.commits) != 0 {
+			t.Fatalf("hidden window accepted IME traffic: preedits=%+v commits=%+v", h.events, h.commits)
+		}
+
+		// Late async FocusOut after Hide must not emit a duplicate empty PreeditEvent.
+		w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id})
+		if !slices.Equal(h.log, []string{"focus:false"}) {
+			t.Fatalf("async FocusOut after Hide emitted duplicate preedit: log=%v", h.log)
+		}
+
+		// Activate restores hidden=false and schedules updateICFocus().
+		w.focusPending = false
+		w.Activate()
+		if w.hidden || !w.focusPending {
+			t.Fatalf("Activate did not restore hidden/focusPending: hidden=%v focusPending=%v", w.hidden, w.focusPending)
+		}
+	})
+
+	t.Run("hidePanelRetiresAndShowAtTrayRestoresICFocus", func(t *testing.T) {
+		_, w, h := setupVisible(true, 60)
+		w.panel.HidePanel()
+		if !slices.Equal(h.log, []string{"preedit:60:", "vis:false"}) {
+			t.Fatalf("HidePanel event order = %v, want [preedit:60: vis:false]", h.log)
+		}
+		if !w.hidden || len(w.preedit) != 0 || !w.resetPending || !w.focusPending {
+			t.Fatalf("HidePanel IME state mismatch: hidden=%v preedit=%q reset=%v focus=%v",
+				w.hidden, string(w.preedit), w.resetPending, w.focusPending)
+		}
+
+		// Async FocusOut after HidePanel does not duplicate empty PreeditEvent.
+		h.log = nil
+		w.focusChange(&xFocusChangeEvent{Type: evFocusOut, Window: w.id})
+		if !slices.Equal(h.log, []string{"focus:false"}) {
+			t.Fatalf("async FocusOut after HidePanel emitted duplicate preedit: log=%v", h.log)
+		}
+
+		// ShowAtTray restores hidden=false and schedules updateICFocus().
+		w.focusPending = false
+		w.panel.ShowAtTray(nil)
+		if w.hidden || !w.focusPending {
+			t.Fatalf("ShowAtTray did not restore hidden/focusPending: hidden=%v focusPending=%v", w.hidden, w.focusPending)
+		}
+	})
+
+	t.Run("reentrantCloseAndActivateInsideHidePreeditAbortVisibilityFalse", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			asPanel bool
+			action  string
+		}{
+			{"windowClose", false, "close"},
+			{"windowActivate", false, "activate"},
+			{"panelClose", true, "close"},
+			{"panelShowAtTray", true, "activate"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, w, h := setupVisible(tc.asPanel, 70)
+				h.onPreedit = func(platform.PreeditEvent) {
+					if tc.action == "close" {
+						w.Close()
+						return
+					}
+					if tc.asPanel {
+						w.panel.ShowAtTray(nil)
+					} else {
+						w.Activate()
+					}
+				}
+				if tc.asPanel {
+					w.panel.HidePanel()
+				} else {
+					w.Hide()
+				}
+				h.onPreedit = nil
+				if slices.Contains(h.log, "vis:false") {
+					t.Fatalf("%s leaked VisibilityChanged(false) after reentrant %s: log=%v", tc.name, tc.action, h.log)
+				}
+				if tc.action == "activate" && w.hidden {
+					t.Fatalf("%s left window hidden after reentrant activate", tc.name)
+				}
+			})
+		}
+	})
 }

@@ -83,6 +83,11 @@ func jsHostEv(id string, gen uint64, kind platform.WebViewEventKind, url, data, 
 	return obj
 }
 
+func drainPlatform(p *Platform) {
+	for p.dispatchOnce() {
+	}
+}
+
 func TestPlatformHostWebViewWasm(t *testing.T) {
 	mh := newMockHostWebView()
 	defer mh.release()
@@ -114,20 +119,41 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 			t.Fatalf("HostSnapshot = %+v, want zero", snap)
 		}
 
-		// Sync one valid host and one rejected host (Script).
+		// Sync one valid host and one rejected host (Script); rejected event must be queued via Post.
 		win.SyncHosts([]platform.HostSpec{
-			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 120}, Clip: platform.Rect{X: 10, Y: 20, W: 180, H: 100}, Mode: platform.HostLive, Order: 2},
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 120}, Clip: platform.Rect{X: 10, Y: 20, W: 180, H: 100}, Mode: platform.HostLive, Order: 2, Focus: true},
 			{ID: "bad", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "x()"}},
 		})
+		if len(h.hostEvs) != 0 {
+			t.Fatalf("rejected event must not fire synchronously inside SyncHosts, got %+v", h.hostEvs)
+		}
 		if len(mh.syncPatches) != 1 {
 			t.Fatalf("syncPatches = %d, want 1", len(mh.syncPatches))
 		}
+		firstUpsert := mh.syncPatches[0].Get("upserts").Index(0)
+		if !firstUpsert.Get("focus").Bool() {
+			t.Fatal("expected level field focus=true in syncHosts wire patch")
+		}
+		drainPlatform(p)
 		if len(h.hostEvs) != 1 {
-			t.Fatalf("expected 1 rejected HostEvent, got %+v", h.hostEvs)
+			t.Fatalf("expected 1 rejected HostEvent after Post drain, got %+v", h.hostEvs)
 		}
 		rejEv, ok := h.hostEvs[0].ev.(platform.WebViewEvent)
 		if !ok || !errors.Is(rejEv.Err, platform.ErrUnsupported) {
 			t.Fatalf("unexpected rejected event: %#v", h.hostEvs[0].ev)
+		}
+
+		// Stale rejected event is dropped if host is removed before Post drains.
+		win.SyncHosts([]platform.HostSpec{
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 120}, Clip: platform.Rect{X: 10, Y: 20, W: 180, H: 100}, Mode: platform.HostLive, Order: 2},
+			{ID: "bad2", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}},
+		})
+		win.SyncHosts([]platform.HostSpec{
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{X: 10, Y: 20, W: 200, H: 120}, Clip: platform.Rect{X: 10, Y: 20, W: 180, H: 100}, Mode: platform.HostLive, Order: 2},
+		})
+		drainPlatform(p)
+		if len(h.hostEvs) != 1 {
+			t.Fatalf("stale rejected event should have been dropped, got %+v", h.hostEvs)
 		}
 
 		// All unsupported commands return ErrUnsupported.
@@ -167,7 +193,7 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 			t.Fatalf("unexpected postMessage cmd")
 		}
 
-		// Inbound events: malformed / stale gen / wrong origin ignored; valid delivered.
+		// Inbound events are queued via p.inQueue and must NOT fire synchronously in handleJSHost.
 		mh.onHost.Invoke()
 		mh.onHost.Invoke(js.ValueOf(123))
 		mh.onHost.Invoke(jsHostEv("wv", 0, platform.WebViewEventFocusIn, "", "", "", 0))
@@ -176,10 +202,15 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusOut, "", "", "", 2))
 		mh.onHost.Invoke(jsHostEv("wv", gen+9, platform.WebViewEventFocusIn, "", "", "", 0))
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", "bad", "http://evil.example", 0))
+		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventLoad, "about:blank", "", "", 0))
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventMessage, "", "ok", "http://127.0.0.1:8080", 0))
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventLoad, "http://127.0.0.1:8080/child.html", "", "", 0))
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusIn, "", "", "", 0))
 		mh.onHost.Invoke(jsHostEv("wv", gen, platform.WebViewEventFocusOut, "", "", "", 0))
+		if len(h.hostEvs) != 1 {
+			t.Fatalf("handleJSHost must enqueue instead of invoking Handler directly, got %d", len(h.hostEvs))
+		}
+		drainPlatform(p)
 		if len(h.hostEvs) != 5 {
 			t.Fatalf("hostEvs = %d, want 5: %+v", len(h.hostEvs), h.hostEvs)
 		}
@@ -195,17 +226,20 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "https://example.com"}); err == nil {
 			t.Fatal("navigate after close must fail")
 		}
+		// Recreate host and verify re-entrant HostAllowNavigation closing window cancels commitNavigate
+		// and emits the final clearAll patch.
 		win.SyncHosts([]platform.HostSpec{
 			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
 		})
-
-		// Re-entrant HostAllowNavigation closing window cancels commitNavigate.
 		h.allowFn = func(id, raw string) bool {
 			win.Close()
 			return true
 		}
 		if err := win.HostCommand("wv", platform.WebViewCommand{Kind: platform.WebViewCmdNavigate, URL: "https://example.com/a"}); !errors.Is(err, platform.ErrCanceled) {
 			t.Fatalf("reentrant close navigate err = %v, want ErrCanceled", err)
+		}
+		if len(mh.syncPatches) == 0 || !mh.syncPatches[len(mh.syncPatches)-1].Get("clearAll").Bool() {
+			t.Fatalf("expected final clearAll patch on Window.Close")
 		}
 		p.Quit()
 	})

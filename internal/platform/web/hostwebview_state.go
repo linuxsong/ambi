@@ -2,8 +2,9 @@ package web
 
 import (
 	"errors"
-	"net"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -45,7 +46,7 @@ type webHostWireSpec struct {
 	visible      bool
 	disabled     bool
 	cutoutHidden bool
-	focusReq     bool
+	focus        bool
 }
 
 type webHostSyncPatch struct {
@@ -76,6 +77,7 @@ type webHostWireEvent struct {
 
 type rejectedHostEvent struct {
 	id    string
+	gen   uint64
 	event platform.WebViewEvent
 }
 
@@ -147,9 +149,37 @@ func validateWebViewConfig(cfg any) error {
 	}
 }
 
-func hasASCIIControl(s string) bool {
+func isASCIIHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isLDHChar(b byte) bool {
+	return isASCIIDigit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+}
+
+func hasInvalidURLBytes(s string) bool {
 	for i := range len(s) {
-		if s[i] < 0x20 || s[i] == 0x7f {
+		b := s[i]
+		if b <= 0x20 || b == 0x7f || b == '\\' {
+			return true
+		}
+		if b != '%' {
+			continue
+		}
+		if i+2 >= len(s) || !isASCIIHex(s[i+1]) || !isASCIIHex(s[i+2]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIControlOrSpace(s string) bool {
+	for i := range len(s) {
+		if s[i] <= 0x20 || s[i] == 0x7f {
 			return true
 		}
 	}
@@ -157,33 +187,171 @@ func hasASCIIControl(s string) bool {
 }
 
 func isAllowedWebScheme(scheme string) bool {
-	return strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")
+	return scheme == "http" || scheme == "https"
 }
 
-func normalizeWebOrigin(u *url.URL) string {
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Host)
-	if h, port, err := net.SplitHostPort(host); err == nil {
-		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-			if strings.Contains(h, ":") {
-				host = "[" + h + "]"
-			} else {
-				host = h
-			}
+func splitSchemeAndAuthority(raw string) (scheme, authority string, ok bool) {
+	sep := strings.Index(raw, "://")
+	if sep <= 0 {
+		return "", "", false
+	}
+	scheme = strings.ToLower(raw[:sep])
+	if !isAllowedWebScheme(scheme) {
+		return "", "", false
+	}
+	rest := raw[sep+3:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		authority = rest
+	} else {
+		authority = rest[:end]
+	}
+	if authority == "" {
+		return "", "", false
+	}
+	for i := range len(authority) {
+		b := authority[i]
+		if b < 0x21 || b > 0x7e || b == '@' || b == '%' || b == '\\' {
+			return "", "", false
 		}
 	}
-	return scheme + "://" + host
+	return scheme, authority, true
+}
+
+func isStrictPort(port string) bool {
+	if port == "" || len(port) > 5 || port[0] == '0' {
+		return false
+	}
+	for i := range len(port) {
+		if !isASCIIDigit(port[i]) {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func isNumericLastLabel(label string) bool {
+	if len(label) >= 2 && label[0] == '0' && (label[1] == 'x' || label[1] == 'X') {
+		for i := 2; i < len(label); i++ {
+			if !isASCIIHex(label[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range len(label) {
+		if !isASCIIDigit(label[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidLDHHost(host string) bool {
+	if host == "" || len(host) > 253 || host[0] == '.' || host[len(host)-1] == '.' {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for i, lbl := range labels {
+		if lbl == "" || len(lbl) > 63 || lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for j := range len(lbl) {
+			if !isLDHChar(lbl[j]) {
+				return false
+			}
+		}
+		if len(lbl) >= 4 && strings.EqualFold(lbl[:4], "xn--") {
+			return false
+		}
+		if i == len(labels)-1 && isNumericLastLabel(lbl) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseIPv6Authority(authority string) (canonHost, port string, ok bool) {
+	closeIdx := strings.IndexByte(authority, ']')
+	if closeIdx <= 1 {
+		return "", "", false
+	}
+	inner := authority[1:closeIdx]
+	tail := authority[closeIdx+1:]
+	if tail != "" {
+		if tail[0] != ':' {
+			return "", "", false
+		}
+		port = tail[1:]
+		if !isStrictPort(port) {
+			return "", "", false
+		}
+	}
+	if strings.ContainsRune(inner, '%') || !strings.ContainsRune(inner, ':') {
+		return "", "", false
+	}
+	addr, err := netip.ParseAddr(inner)
+	if err != nil || !addr.Is6() || addr.Is4In6() || addr.String() != inner {
+		return "", "", false
+	}
+	return "[" + inner + "]", port, true
+}
+
+func parseHostPortAuthority(authority string) (canonHost, port string, ok bool) {
+	if authority[0] == '[' {
+		return parseIPv6Authority(authority)
+	}
+	rawHost := authority
+	if h, p, hasColon := strings.Cut(authority, ":"); hasColon {
+		rawHost = h
+		port = p
+		if strings.IndexByte(port, ':') >= 0 || !isStrictPort(port) {
+			return "", "", false
+		}
+	}
+	if rawHost == "" {
+		return "", "", false
+	}
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
+		if !addr.Is4() || addr.String() != rawHost {
+			return "", "", false
+		}
+		return rawHost, port, true
+	}
+	if !isValidLDHHost(rawHost) {
+		return "", "", false
+	}
+	return strings.ToLower(rawHost), port, true
+}
+
+func canonicalWebOrigin(scheme, canonHost, port string) string {
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if port == "" {
+		return scheme + "://" + canonHost
+	}
+	return scheme + "://" + canonHost + ":" + port
 }
 
 func parseWebViewURL(raw string) (string, string, error) {
-	if raw == "" || len(raw) > MaxWebViewURLBytes || !utf8.ValidString(raw) || hasASCIIControl(raw) {
+	if raw == "" || len(raw) > MaxWebViewURLBytes || !utf8.ValidString(raw) || hasInvalidURLBytes(raw) {
+		return "", "", errWebViewInvalidURL
+	}
+	scheme, authority, ok := splitSchemeAndAuthority(raw)
+	if !ok {
+		return "", "", errWebViewInvalidURL
+	}
+	canonHost, port, ok := parseHostPortAuthority(authority)
+	if !ok {
 		return "", "", errWebViewInvalidURL
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !isAllowedWebScheme(u.Scheme) || u.Hostname() == "" {
+	if err != nil || !strings.EqualFold(u.Scheme, scheme) || u.Host != authority || u.User != nil {
 		return "", "", errWebViewInvalidURL
 	}
-	return raw, normalizeWebOrigin(u), nil
+	return raw, canonicalWebOrigin(scheme, canonHost, port), nil
 }
 
 func validateWebViewURL(raw string, allowFn func(string) bool) (string, string, error) {
@@ -226,7 +394,7 @@ func intersectHostRect(a, b platform.Rect) platform.Rect {
 	return platform.Rect{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
 }
 
-func buildWireSpec(e *webHostEntry, windowVisible, focusReq bool) webHostWireSpec {
+func buildWireSpec(e *webHostEntry, windowVisible bool) webHostWireSpec {
 	rect := sanitizeHostRect(e.rect)
 	clip := intersectHostRect(rect, sanitizeHostRect(e.clip))
 	cutout := sanitizeHostRect(e.cutout)
@@ -253,7 +421,7 @@ func buildWireSpec(e *webHostEntry, windowVisible, focusReq bool) webHostWireSpe
 		visible:      visible,
 		disabled:     e.disabled,
 		cutoutHidden: cutoutHidden,
-		focusReq:     focusReq && visible && !e.disabled,
+		focus:        e.focus,
 	}
 }
 
@@ -272,7 +440,8 @@ func sameWireState(a, b webHostWireSpec) bool {
 		a.mode == b.mode &&
 		a.visible == b.visible &&
 		a.disabled == b.disabled &&
-		a.cutoutHidden == b.cutoutHidden
+		a.cutoutHidden == b.cutoutHidden &&
+		a.focus == b.focus
 }
 
 func normalizeHostMode(mode platform.HostMode) platform.HostMode {
@@ -297,12 +466,12 @@ func (s *webHostState) updateExistingEntry(
 	rejectedEvents *[]rejectedHostEvent,
 ) {
 	if e.rejected != rejected {
-		if !e.rejected && e.hasWire {
-			patch.removes = append(patch.removes, e.id)
-		}
 		gen, ok := s.allocGen()
 		if !ok {
 			return
+		}
+		if !e.rejected && e.hasWire {
+			patch.removes = append(patch.removes, e.id)
 		}
 		*e = webHostEntry{id: spec.ID, gen: gen, rejected: rejected}
 	}
@@ -310,7 +479,6 @@ func (s *webHostState) updateExistingEntry(
 	e.clip = spec.Clip
 	e.mode = normalizeHostMode(spec.Mode)
 	e.order = spec.Order
-	prevFocus := e.focus
 	e.focus = spec.Focus
 	e.disabled = spec.Disabled
 	e.windowHidden = spec.WindowHidden
@@ -320,14 +488,14 @@ func (s *webHostState) updateExistingEntry(
 			e.rejectedSent = true
 			*rejectedEvents = append(*rejectedEvents, rejectedHostEvent{
 				id:    e.id,
+				gen:   e.gen,
 				event: platform.WebViewEvent{Kind: platform.WebViewEventLoad, Err: platform.ErrUnsupported},
 			})
 		}
 		return
 	}
-	focusReq := e.focus && !prevFocus
-	nextWire := buildWireSpec(e, windowVisible, focusReq)
-	if !e.hasWire || !sameWireState(e.lastWire, nextWire) || nextWire.focusReq {
+	nextWire := buildWireSpec(e, windowVisible)
+	if !e.hasWire || !sameWireState(e.lastWire, nextWire) {
 		e.lastWire = nextWire
 		e.hasWire = true
 		patch.upserts = append(patch.upserts, nextWire)
@@ -362,11 +530,12 @@ func (s *webHostState) createEntry(
 		e.rejectedSent = true
 		*rejectedEvents = append(*rejectedEvents, rejectedHostEvent{
 			id:    e.id,
+			gen:   e.gen,
 			event: platform.WebViewEvent{Kind: platform.WebViewEventLoad, Err: platform.ErrUnsupported},
 		})
 		return e
 	}
-	wire := buildWireSpec(e, windowVisible, e.focus)
+	wire := buildWireSpec(e, windowVisible)
 	e.lastWire = wire
 	e.hasWire = true
 	patch.upserts = append(patch.upserts, wire)
@@ -384,9 +553,7 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 	}
 
 	seen := make(map[string]struct{}, min(len(specs), MaxWebViewHosts))
-	var patch webHostSyncPatch
-	var rejectedEvents []rejectedHostEvent
-
+	var ordered []platform.HostSpec
 	for i := range specs {
 		spec := specs[i]
 		if spec.Kind != platform.HostWebView || !isValidHostID(spec.ID) {
@@ -395,9 +562,28 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		if _, dup := seen[spec.ID]; dup {
 			continue
 		}
+		seen[spec.ID] = struct{}{}
+		ordered = append(ordered, spec)
+	}
+
+	var patch webHostSyncPatch
+	var rejectedEvents []rejectedHostEvent
+
+	// Remove retired hosts before adding new ones so full-capacity replacements succeed.
+	for id, e := range s.entries {
+		if _, keep := seen[id]; keep {
+			continue
+		}
+		if !e.rejected && e.hasWire {
+			patch.removes = append(patch.removes, id)
+		}
+		delete(s.entries, id)
+	}
+
+	for i := range ordered {
+		spec := ordered[i]
 		rejected := validateWebViewConfig(spec.Config) != nil
 		if e, exists := s.entries[spec.ID]; exists {
-			seen[spec.ID] = struct{}{}
 			s.updateExistingEntry(e, spec, rejected, windowVisible, &patch, &rejectedEvents)
 			continue
 		}
@@ -408,18 +594,7 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		if e == nil {
 			continue
 		}
-		seen[spec.ID] = struct{}{}
 		s.entries[spec.ID] = e
-	}
-
-	for id, e := range s.entries {
-		if _, keep := seen[id]; keep {
-			continue
-		}
-		if !e.rejected && e.hasWire {
-			patch.removes = append(patch.removes, id)
-		}
-		delete(s.entries, id)
 	}
 	if len(s.entries) == 0 {
 		s.entries = nil
@@ -450,7 +625,7 @@ func (s *webHostState) setWindowVisible(windowVisible bool) (webHostSyncPatch, b
 		if e.rejected {
 			continue
 		}
-		nextWire := buildWireSpec(e, windowVisible, false)
+		nextWire := buildWireSpec(e, windowVisible)
 		if !e.hasWire || !sameWireState(e.lastWire, nextWire) {
 			e.lastWire = nextWire
 			e.hasWire = true
@@ -572,7 +747,10 @@ func (s *webHostState) resolveInboundEvent(ev webHostWireEvent) (string, platfor
 	}
 	switch ev.kind {
 	case platform.WebViewEventLoad:
-		if len(ev.url) > MaxWebViewURLBytes || !utf8.ValidString(ev.url) {
+		if len(ev.url) > MaxWebViewURLBytes || !utf8.ValidString(ev.url) || hasASCIIControlOrSpace(ev.url) {
+			return "", platform.WebViewEvent{}, false
+		}
+		if len(ev.url) >= 6 && strings.EqualFold(ev.url[:6], "about:") {
 			return "", platform.WebViewEvent{}, false
 		}
 		return ev.hostID, platform.WebViewEvent{Kind: platform.WebViewEventLoad, URL: ev.url}, true

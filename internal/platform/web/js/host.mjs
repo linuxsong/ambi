@@ -1946,9 +1946,15 @@ function createFocusArbiter(deps) {
     return true;
   }
 
-  function reconcileFocus(trustDetachedOwned = false) {
-    if (!canArbitrateFocus()) return;
-    if (getHostBridge?.()?.isOwnNode(doc?.activeElement)) return;
+  function reconcileFocus(arg = false) {
+    const opts = typeof arg === "object" && arg !== null
+      ? arg
+      : { trustDetachedOwned: Boolean(arg), ignoreHostGuard: false, requireOSFocus: true };
+    const trustDetachedOwned = Boolean(opts.trustDetachedOwned);
+    const ignoreHostGuard = Boolean(opts.ignoreHostGuard);
+    const requireOSFocus = opts.requireOSFocus !== false;
+    if (requireOSFocus ? !canArbitrateFocus() : !canApplyAXPresentation()) return;
+    if (!ignoreHostGuard && getHostBridge?.()?.isOwnNode(doc?.activeElement)) return;
     if (!trustDetachedOwned && doc && !isAppOwned(doc.activeElement)) return;
     const target = preferredFocusNode();
     if (!target || typeof target.focus !== "function") return;
@@ -2988,32 +2994,235 @@ function createAriaBridge(deps) {
   };
 }
 
-function hasControlChar(str) {
+function hasInvalidURLBytes(str) {
   for (let i = 0; i < str.length; i += 1) {
     const code = str.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) return true;
+    if (code <= 0x20 || code === 0x7f || code === 0x5c) return true;
+    if (code !== 0x25) continue;
+    if (i + 2 >= str.length || !isASCIIHexChar(str.charCodeAt(i + 1)) || !isASCIIHexChar(str.charCodeAt(i + 2))) {
+      return true;
+    }
   }
   return false;
 }
 
+function isASCIIHexChar(code) {
+  return (code >= 0x30 && code <= 0x39) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function isASCIIDigitChar(code) {
+  return code >= 0x30 && code <= 0x39;
+}
+
+function isLDHCode(code) {
+  return isASCIIDigitChar(code) || (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || code === 0x2d;
+}
+
+function splitHostSchemeAuthority(raw) {
+  const sep = raw.indexOf("://");
+  if (sep <= 0) return null;
+  const scheme = raw.slice(0, sep).toLowerCase();
+  if (scheme !== "http" && scheme !== "https") return null;
+  const rest = raw.slice(sep + 3);
+  let end = rest.length;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === "/" || ch === "?" || ch === "#") {
+      end = i;
+      break;
+    }
+  }
+  const authority = rest.slice(0, end);
+  if (authority === "") return null;
+  for (let i = 0; i < authority.length; i += 1) {
+    const code = authority.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e || code === 0x40 || code === 0x25 || code === 0x5c) {
+      return null;
+    }
+  }
+  return { scheme, authority };
+}
+
+function parseStrictPortJS(port) {
+  if (port === "" || port.length > 5 || port.charCodeAt(0) === 0x30) return false;
+  for (let i = 0; i < port.length; i += 1) {
+    if (!isASCIIDigitChar(port.charCodeAt(i))) return false;
+  }
+  const n = Number(port);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function isNumericLastLabelJS(label) {
+  if (label.length >= 2 && label[0] === "0" && (label[1] === "x" || label[1] === "X")) {
+    for (let i = 2; i < label.length; i += 1) {
+      if (!isASCIIHexChar(label.charCodeAt(i))) return false;
+    }
+    return true;
+  }
+  for (let i = 0; i < label.length; i += 1) {
+    if (!isASCIIDigitChar(label.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function parseCanonicalIPv4JS(host) {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (let i = 0; i < 4; i += 1) {
+    const p = parts[i];
+    if (p === "" || p.length > 3) return false;
+    if (p.length > 1 && p.charCodeAt(0) === 0x30) return false;
+    for (let j = 0; j < p.length; j += 1) {
+      if (!isASCIIDigitChar(p.charCodeAt(j))) return false;
+    }
+    if (Number(p) > 255) return false;
+  }
+  return true;
+}
+
+function parseIPv6Hextets(inner) {
+  if (inner.includes("%") || inner.includes(".") || !inner.includes(":")) return null;
+  const dbl = inner.indexOf("::");
+  let left = [];
+  let right = [];
+  if (dbl >= 0) {
+    if (inner.indexOf("::", dbl + 2) >= 0) return null;
+    const lStr = inner.slice(0, dbl);
+    const rStr = inner.slice(dbl + 2);
+    left = lStr === "" ? [] : lStr.split(":");
+    right = rStr === "" ? [] : rStr.split(":");
+    if (left.length + right.length >= 8) return null;
+  } else {
+    left = inner.split(":");
+    if (left.length !== 8) return null;
+  }
+  const parsePart = (part) => {
+    if (part === "" || part.length > 4) return -1;
+    if (part.length > 1 && part[0] === "0") return -1;
+    for (let i = 0; i < part.length; i += 1) {
+      const c = part.charCodeAt(i);
+      const ok = isASCIIDigitChar(c) || (c >= 0x61 && c <= 0x66);
+      if (!ok) return -1;
+    }
+    return parseInt(part, 16);
+  };
+  const out = new Array(8).fill(0);
+  for (let i = 0; i < left.length; i += 1) {
+    const v = parsePart(left[i]);
+    if (v < 0) return null;
+    out[i] = v;
+  }
+  for (let i = 0; i < right.length; i += 1) {
+    const v = parsePart(right[i]);
+    if (v < 0) return null;
+    out[8 - right.length + i] = v;
+  }
+  return out;
+}
+
+function formatCanonicalIPv6(groups) {
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  for (let i = 0; i < 8; i += 1) {
+    if (groups[i] === 0) {
+      if (curStart < 0) curStart = i;
+      const len = i - curStart + 1;
+      if (len >= 2 && len > bestLen) {
+        bestStart = curStart;
+        bestLen = len;
+      }
+    } else {
+      curStart = -1;
+    }
+  }
+  if (bestStart < 0) return groups.map((g) => g.toString(16)).join(":");
+  const head = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+  const tail = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+  return `${head}::${tail}`;
+}
+
+function isValidCanonicalIPv6JS(inner) {
+  const groups = parseIPv6Hextets(inner);
+  if (!groups) return false;
+  if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
+    return false;
+  }
+  return formatCanonicalIPv6(groups) === inner;
+}
+
+function isValidLDHHostJS(host) {
+  if (host === "" || host.length > 253 || host.startsWith(".") || host.endsWith(".")) return false;
+  const labels = host.split(".");
+  for (let i = 0; i < labels.length; i += 1) {
+    const lbl = labels[i];
+    if (lbl === "" || lbl.length > 63 || lbl.startsWith("-") || lbl.endsWith("-")) return false;
+    for (let j = 0; j < lbl.length; j += 1) {
+      if (!isLDHCode(lbl.charCodeAt(j))) return false;
+    }
+    if (lbl.length >= 4 && lbl.slice(0, 4).toLowerCase() === "xn--") return false;
+    if (i === labels.length - 1 && isNumericLastLabelJS(lbl)) return false;
+  }
+  return true;
+}
+
+function parseHostPortAuthorityJS(authority) {
+  if (authority[0] === "[") {
+    const closeIdx = authority.indexOf("]");
+    if (closeIdx <= 1) return null;
+    const inner = authority.slice(1, closeIdx);
+    const tail = authority.slice(closeIdx + 1);
+    let port = "";
+    if (tail !== "") {
+      if (tail[0] !== ":") return null;
+      port = tail.slice(1);
+      if (!parseStrictPortJS(port)) return null;
+    }
+    if (!isValidCanonicalIPv6JS(inner)) return null;
+    return { canonHost: `[${inner}]`, port };
+  }
+  let rawHost = authority;
+  let port = "";
+  const colon = authority.indexOf(":");
+  if (colon >= 0) {
+    rawHost = authority.slice(0, colon);
+    port = authority.slice(colon + 1);
+    if (port.includes(":") || !parseStrictPortJS(port)) return null;
+  }
+  if (rawHost === "") return null;
+  if (parseCanonicalIPv4JS(rawHost)) return { canonHost: rawHost, port };
+  if (!isValidLDHHostJS(rawHost)) return null;
+  return { canonHost: rawHost.toLowerCase(), port };
+}
+
 export function parseSafeWebViewURL(raw) {
-  if (typeof raw !== "string" || raw === "" || !isAgentUTF8WithinLimit(raw, MAX_HOST_URL_BYTES) || hasControlChar(raw)) {
+  if (typeof raw !== "string" || raw === "" || !isAgentUTF8WithinLimit(raw, MAX_HOST_URL_BYTES) || hasInvalidURLBytes(raw)) {
     return null;
   }
-  if (/^https?:\/\/\//i.test(raw)) {
-    return null;
-  }
+  const parts = splitHostSchemeAuthority(raw);
+  if (!parts) return null;
+  const hp = parseHostPortAuthorityJS(parts.authority);
+  if (!hp) return null;
+  const canonPort = (parts.scheme === "http" && hp.port === "80") || (parts.scheme === "https" && hp.port === "443") ? "" : hp.port;
+  const canonOrigin = canonPort === "" ? `${parts.scheme}://${hp.canonHost}` : `${parts.scheme}://${hp.canonHost}:${canonPort}`;
   let parsed;
   try {
     parsed = new URL(raw);
   } catch {
     return null;
   }
-  const scheme = parsed.protocol.toLowerCase();
-  if ((scheme !== "http:" && scheme !== "https:") || !parsed.hostname || !parsed.origin || parsed.origin === "null") {
+  if (
+    parsed.protocol !== `${parts.scheme}:` ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hostname !== hp.canonHost ||
+    parsed.port !== canonPort ||
+    parsed.origin !== canonOrigin ||
+    parsed.origin === "null"
+  ) {
     return null;
   }
-  return { url: raw, origin: parsed.origin };
+  return { url: raw, origin: canonOrigin };
 }
 
 function cleanHostFinite(v) {
@@ -3053,7 +3262,7 @@ function formatHostClipPath(rect, clip) {
 
 function clampHostOrder(order) {
   const n = Math.trunc(cleanHostFinite(order));
-  if (n < 0) return 0;
+  if (n < -MAX_HOST_ORDER) return -MAX_HOST_ORDER;
   return n > MAX_HOST_ORDER ? MAX_HOST_ORDER : n;
 }
 
@@ -3068,6 +3277,7 @@ function createHostWebViewBridge(deps) {
     isStopped,
     isPageUnloading,
     canArbitrateFocus,
+    withInternalFocusTransfer,
     postToWorker,
     onHostFocusEntered,
     onHostFocusReleased,
@@ -3135,7 +3345,7 @@ function createHostWebViewBridge(deps) {
 
   function isEntryModalBlocked(entry) {
     if (!modalState.active) return false;
-    return !isRectContained(entry.rect, modalState.rect);
+    return !isRectContained(entry.clip, modalState.rect);
   }
 
   function isEntryEffectiveVisible(entry) {
@@ -3146,6 +3356,7 @@ function createHostWebViewBridge(deps) {
       entry.specVisible &&
       entry.mode === HOST_MODE_LIVE &&
       !entry.cutoutHidden &&
+      !isEntryModalBlocked(entry) &&
       entry.rect.w > 0 &&
       entry.rect.h > 0 &&
       entry.clip.w > 0 &&
@@ -3154,26 +3365,27 @@ function createHostWebViewBridge(deps) {
   }
 
   function isEntryInteractive(entry) {
-    return isEntryEffectiveVisible(entry) && !entry.disabled && !isEntryModalBlocked(entry);
+    return isEntryEffectiveVisible(entry) && !entry.disabled;
   }
 
-  function emitFocusOutIfMatch(entry, releaseDOMFocus) {
+  function captureAndClearFocus(entry, allowBlur) {
+    const iframe = entry.iframe;
     const hadRecord = focusedHostID === entry.id;
-    const hadDOM = Boolean(doc && doc.activeElement === entry.iframe);
+    const hadDOM = Boolean(doc && iframe && doc.activeElement === iframe);
     if (hadRecord) {
       focusedHostID = "";
       emitHostEvent({ hostID: entry.id, gen: entry.gen, kind: HOST_EVENT_FOCUS_OUT, delta: 0 });
     }
-    if (releaseDOMFocus && hadDOM) {
-      if (typeof entry.iframe?.blur === "function") {
+    if (allowBlur && hadDOM && typeof iframe.blur === "function") {
+      withInternalFocusTransfer(() => {
         try {
-          entry.iframe.blur();
+          iframe.blur();
         } catch {
           // Ignore blur errors during teardown or hide.
         }
-      }
-      onHostFocusReleased?.();
+      });
     }
+    return hadRecord || hadDOM;
   }
 
   function applyEntryStyle(entry) {
@@ -3181,6 +3393,7 @@ function createHostWebViewBridge(deps) {
     if (!iframe || entry.closed) return;
     const vis = isEntryEffectiveVisible(entry);
     const interactive = isEntryInteractive(entry);
+    const needRelease = !interactive ? captureAndClearFocus(entry, true) : false;
     iframe.style.position = "absolute";
     iframe.style.border = "0";
     iframe.style.margin = "0";
@@ -3200,7 +3413,9 @@ function createHostWebViewBridge(deps) {
       return;
     }
     iframe.setAttribute("aria-hidden", "true");
-    emitFocusOutIfMatch(entry, true);
+    if (needRelease) {
+      onHostFocusReleased?.();
+    }
   }
 
   function findHostByElement(el) {
@@ -3240,8 +3455,12 @@ function createHostWebViewBridge(deps) {
 
   function destroyEntry(entry, releaseFocus) {
     if (!entry || entry.closed) return;
+    const needRelease = captureAndClearFocus(entry, releaseFocus);
     entry.closed = true;
-    emitFocusOutIfMatch(entry, releaseFocus);
+    if (entry.childAbortCtrl) {
+      entry.childAbortCtrl.abort();
+      entry.childAbortCtrl = null;
+    }
     if (entry.abortCtrl) {
       entry.abortCtrl.abort();
       entry.abortCtrl = null;
@@ -3249,6 +3468,9 @@ function createHostWebViewBridge(deps) {
     if (entry.iframe) {
       removeElementSafe(entry.iframe);
       entry.iframe = null;
+    }
+    if (releaseFocus && needRelease) {
+      onHostFocusReleased?.();
     }
   }
 
@@ -3266,11 +3488,13 @@ function createHostWebViewBridge(deps) {
       gen: item.gen,
       iframe,
       abortCtrl: ctrl,
+      childAbortCtrl: null,
       rect: { x: 0, y: 0, w: 0, h: 0 },
       clip: { x: 0, y: 0, w: 0, h: 0 },
       order: 0,
       mode: HOST_MODE_LIVE,
       specVisible: false,
+      specFocus: false,
       disabled: false,
       cutoutHidden: false,
       hasNavigated: false,
@@ -3284,28 +3508,35 @@ function createHostWebViewBridge(deps) {
         try {
           const cd = entry.iframe?.contentDocument;
           if (!cd || cd === boundChildDoc || typeof cd.addEventListener !== "function") return;
+          if (entry.childAbortCtrl) {
+            entry.childAbortCtrl.abort();
+            entry.childAbortCtrl = null;
+          }
           boundChildDoc = cd;
+          const childCtrl = new AbortController();
+          entry.childAbortCtrl = childCtrl;
           cd.addEventListener("focus", () => {
-            if (entry.closed || ctrl.signal.aborted) return;
+            if (entry.closed || ctrl.signal.aborted || childCtrl.signal.aborted) return;
             if (doc?.activeElement === entry.iframe) {
               onHostFocusEntered?.(entry.iframe);
             }
-          }, { capture: true, signal: ctrl.signal });
+          }, { capture: true, signal: childCtrl.signal });
         } catch {
           // Cross-origin frame documents are intentionally inaccessible.
         }
       };
       iframe.addEventListener("load", () => {
         if (entry.closed || !entry.hasNavigated || ctrl.signal.aborted) return;
-        bindChildFocus();
-        let url = entry.lastNavURL;
+        let href = "";
         try {
-          const href = entry.iframe?.contentWindow?.location?.href;
-          if (typeof href === "string" && href !== "") url = href;
+          const rawHref = entry.iframe?.contentWindow?.location?.href;
+          if (typeof rawHref === "string") href = rawHref;
         } catch {
           // Cross-origin frame location is intentionally unreadable.
         }
-        emitHostEvent({ hostID: entry.id, gen: entry.gen, kind: HOST_EVENT_LOAD, url });
+        if (href !== "" && href.toLowerCase().startsWith("about:")) return;
+        bindChildFocus();
+        emitHostEvent({ hostID: entry.id, gen: entry.gen, kind: HOST_EVENT_LOAD, url: href || entry.lastNavURL });
       }, { signal: ctrl.signal });
     }
     layer.appendChild(iframe);
@@ -3324,6 +3555,9 @@ function createHostWebViewBridge(deps) {
       destroyEntry(entry, true);
       entry = undefined;
     }
+    const existed = Boolean(entry);
+    const prevSpecFocus = existed ? entry.specFocus : false;
+    const prevWantFocus = existed && isEntryInteractive(entry) && prevSpecFocus;
     if (!entry) {
       if (webHosts.size >= MAX_WEBVIEW_HOSTS) return;
       entry = createEntry(item);
@@ -3345,10 +3579,19 @@ function createHostWebViewBridge(deps) {
     entry.order = clampHostOrder(item.order);
     entry.mode = cleanHostNonNeg(item.mode);
     entry.specVisible = Boolean(item.visible);
+    entry.specFocus = Boolean(item.focus);
     entry.disabled = Boolean(item.disabled);
     entry.cutoutHidden = Boolean(item.cutoutHidden);
     applyEntryStyle(entry);
-    if (item.focusReq && canArbitrateFocus() && isEntryInteractive(entry) && doc?.activeElement !== entry.iframe) {
+    const interactive = isEntryInteractive(entry);
+    if (existed && prevSpecFocus && !entry.specFocus && interactive) {
+      if (captureAndClearFocus(entry, true)) {
+        onHostFocusReleased?.();
+      }
+      return;
+    }
+    const wantFocusNow = interactive && entry.specFocus;
+    if (wantFocusNow && !prevWantFocus && canArbitrateFocus() && doc?.activeElement !== entry.iframe) {
       entry.iframe?.focus?.({ preventScroll: true });
     }
   }
@@ -3370,10 +3613,7 @@ function createHostWebViewBridge(deps) {
       clearAllEntries(true);
       return;
     }
-    const upserts = Array.isArray(patch.upserts) ? patch.upserts : [];
-    for (let i = 0; i < upserts.length; i += 1) {
-      upsertEntry(upserts[i]);
-    }
+    // Remove retired hosts before adding new ones so full-capacity replacements succeed.
     const removes = Array.isArray(patch.removes) ? patch.removes : [];
     for (let i = 0; i < removes.length; i += 1) {
       const rid = removes[i];
@@ -3381,6 +3621,10 @@ function createHostWebViewBridge(deps) {
       if (!entry) continue;
       webHosts.delete(rid);
       destroyEntry(entry, true);
+    }
+    const upserts = Array.isArray(patch.upserts) ? patch.upserts : [];
+    for (let i = 0; i < upserts.length; i += 1) {
+      upsertEntry(upserts[i]);
     }
     removeLayerIfEmpty();
   }
@@ -3406,7 +3650,7 @@ function createHostWebViewBridge(deps) {
     switch (msg.cmd) {
       case "navigate": {
         const parsed = parseSafeWebViewURL(msg.url);
-        if (!parsed) return;
+        if (!parsed || typeof msg.targetOrigin !== "string" || parsed.origin !== msg.targetOrigin) return;
         entry.hasNavigated = true;
         entry.lastNavURL = parsed.url;
         entry.expectedOrigin = parsed.origin;
@@ -4221,6 +4465,29 @@ export function createHostController(env = {}) {
   let focusArbiter = null;
   let agentBridge = null;
   let hostBridge = null;
+  let focusSettleTimer = null;
+  let focusSettleEpoch = 0;
+
+  function clearFocusSettle() {
+    focusSettleEpoch += 1;
+    if (focusSettleTimer !== null) {
+      const clr = typeof win?.clearTimeout === "function" ? win.clearTimeout.bind(win) : clearTimeout;
+      clr(focusSettleTimer);
+      focusSettleTimer = null;
+    }
+  }
+
+  function scheduleFocusSettle() {
+    clearFocusSettle();
+    const epoch = focusSettleEpoch;
+    const setT = typeof win?.setTimeout === "function" ? win.setTimeout.bind(win) : setTimeout;
+    focusSettleTimer = setT(() => {
+      focusSettleTimer = null;
+      if (epoch !== focusSettleEpoch || finalized || fatalShown || pageSuspended) return;
+      osWindowFocused = Boolean(doc && typeof doc.hasFocus === "function" ? doc.hasFocus() : false);
+      syncFocusState();
+    }, 0);
+  }
 
   function queryMedia(query) {
     if (!win || typeof win.matchMedia !== "function") return null;
@@ -5308,6 +5575,7 @@ export function createHostController(env = {}) {
     lastStrictPasteTarget = null;
     releaseAllPointersAndGestures();
     clearPendingKey();
+    clearFocusSettle();
     textBridge?.dispose();
     ariaBridge?.destroy(true);
     hostBridge?.dispose();
@@ -6347,18 +6615,27 @@ export function createHostController(env = {}) {
     if (!win || typeof win.addEventListener !== "function") return;
     win.addEventListener("focus", () => {
       osWindowFocused = true;
+      clearFocusSettle();
+      if (internalFocusTransfer > 0) return;
       focusArbiter?.reconcileFocus();
       ariaBridge?.reconcileEditHostMirror();
       syncFocusState();
       sendLocaleIfChanged();
     }, { signal });
     win.addEventListener("blur", (ev) => {
-      osWindowFocused = false;
+      const stillHasFocus = Boolean(doc && typeof doc.hasFocus === "function" && doc.hasFocus());
+      if (!stillHasFocus) {
+        osWindowFocused = false;
+        clearFocusSettle();
+      }
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
       clearSuppressedTransientKeys();
       textBridge?.discardCompositionOnBlur(ev);
       syncFocusState();
+      if (stillHasFocus) {
+        scheduleFocusSettle();
+      }
     }, { signal });
     win.addEventListener("languagechange", () => {
       sendLocaleIfChanged();
@@ -6375,6 +6652,7 @@ export function createHostController(env = {}) {
         clearSuppressedTransientKeys();
         releaseAllPointersAndGestures();
         clearPendingKey();
+        clearFocusSettle();
         textBridge?.deactivate(false);
         if (persisted) {
           ariaBridge?.suspendClear();
@@ -6775,13 +7053,24 @@ export function createHostController(env = {}) {
       isStopped: () => finalized || fatalShown,
       isPageUnloading: () => pageUnloading,
       canArbitrateFocus: () => focusArbiter.canArbitrateFocus(),
+      withInternalFocusTransfer,
       postToWorker: (msg) => {
         if (worker && !finalized && !fatalShown) {
           worker.postMessage(msg);
         }
       },
       onHostFocusEntered: (el) => syncFocusState(el),
-      onHostFocusReleased: () => focusArbiter.reconcileFocus(true),
+      onHostFocusReleased: () => {
+        focusArbiter.reconcileFocus({
+          trustDetachedOwned: true,
+          ignoreHostGuard: true,
+          requireOSFocus: false,
+        });
+        if (doc && typeof doc.hasFocus === "function") {
+          osWindowFocused = doc.hasFocus();
+        }
+        syncFocusState(doc ? doc.activeElement : undefined);
+      },
     });
     ariaBridge.ensureSentinel();
     mediaQueries = MEDIA_PREFS_QUERIES.map((q) => queryMedia(q));

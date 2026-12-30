@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -34,7 +35,7 @@ func TestValidateWebViewConfig(t *testing.T) {
 	}
 }
 
-func TestValidateWebViewURLAndOrigin(t *testing.T) {
+func TestValidateWebViewURLAndOriginGoldenVectors(t *testing.T) {
 	cases := []struct {
 		name       string
 		raw        string
@@ -42,11 +43,16 @@ func TestValidateWebViewURLAndOrigin(t *testing.T) {
 		wantOrigin string
 		wantErr    error
 	}{
+		// Positive isomorphic subset (including UTF-8 path/query/fragment).
 		{name: "http default port", raw: "http://Example.COM:80/a?b=1", wantOrigin: "http://example.com"},
 		{name: "https default port", raw: "https://example.com:443/path", wantOrigin: "https://example.com"},
 		{name: "http custom port", raw: "http://127.0.0.1:8080/child.html", wantOrigin: "http://127.0.0.1:8080"},
 		{name: "ipv6 default port", raw: "http://[::1]:80/test", wantOrigin: "http://[::1]"},
 		{name: "ipv6 custom port", raw: "https://[::1]:8443/test", wantOrigin: "https://[::1]:8443"},
+		{name: "ipv6 canonical", raw: "https://[2001:db8::1]/doc", wantOrigin: "https://[2001:db8::1]"},
+		{name: "utf8 path query frag", raw: "https://example.com/文档?q=你好#节", wantOrigin: "https://example.com"},
+		{name: "percent encoded path", raw: "http://sub-1.example.com/a%20b?c=%E4%BD%A0", wantOrigin: "http://sub-1.example.com"},
+		// Rejected schemes, syntax, userinfo, non-canonical IPs, punycode, WHATWG numeric labels, ports.
 		{name: "empty", raw: "", wantErr: errWebViewInvalidURL},
 		{name: "javascript", raw: "javascript:alert(1)", wantErr: errWebViewInvalidURL},
 		{name: "vbscript", raw: "vbscript:msgbox(1)", wantErr: errWebViewInvalidURL},
@@ -54,8 +60,47 @@ func TestValidateWebViewURLAndOrigin(t *testing.T) {
 		{name: "data", raw: "data:text/html,<h1>hi</h1>", wantErr: errWebViewInvalidURL},
 		{name: "blob", raw: "blob:https://example.com/123", wantErr: errWebViewInvalidURL},
 		{name: "about", raw: "about:blank", wantErr: errWebViewInvalidURL},
-		{name: "missing host", raw: "https:///nohost", wantErr: errWebViewInvalidURL},
+		{name: "single slash", raw: "http:/example.com", wantErr: errWebViewInvalidURL},
+		{name: "no slash", raw: "http:example.com", wantErr: errWebViewInvalidURL},
+		{name: "triple slash", raw: "https:///nohost", wantErr: errWebViewInvalidURL},
+		{name: "missing host", raw: "https://", wantErr: errWebViewInvalidURL},
+		{name: "userinfo", raw: "https://user:pass@example.com/", wantErr: errWebViewInvalidURL},
+		{name: "percent in host", raw: "https://exa%6dple.com/", wantErr: errWebViewInvalidURL},
+		{name: "backslash", raw: "https://example.com\\path", wantErr: errWebViewInvalidURL},
+		{name: "bad percent hex", raw: "https://example.com/%ZZ", wantErr: errWebViewInvalidURL},
+		{name: "short percent", raw: "https://example.com/%2", wantErr: errWebViewInvalidURL},
 		{name: "control char", raw: "https://example.com/\nfoo", wantErr: errWebViewInvalidURL},
+		{name: "space", raw: "https://example.com/ bad", wantErr: errWebViewInvalidURL},
+		{name: "mapped ipv6 dotted", raw: "http://[::ffff:127.0.0.1]/", wantErr: errWebViewInvalidURL},
+		{name: "mapped ipv6 hex", raw: "http://[::ffff:7f00:1]/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 non canonical zero", raw: "http://[2001:0db8::1]/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 uppercase", raw: "http://[2001:DB8::1]/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 zone", raw: "http://[fe80::1%25eth0]/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 empty", raw: "http://[]/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 trailing garbage", raw: "http://[::1]extra/", wantErr: errWebViewInvalidURL},
+		{name: "ipv6 unclosed", raw: "http://[::1/", wantErr: errWebViewInvalidURL},
+		{name: "hex host bare 0x", raw: "http://0x/", wantErr: errWebViewInvalidURL},
+		{name: "hex host", raw: "http://0x7f000001/", wantErr: errWebViewInvalidURL},
+		{name: "short ipv4", raw: "http://127.1/", wantErr: errWebViewInvalidURL},
+		{name: "octal ipv4", raw: "http://0177.0.0.1/", wantErr: errWebViewInvalidURL},
+		{name: "decimal ipv4", raw: "http://2130706433/", wantErr: errWebViewInvalidURL},
+		{name: "numeric tld", raw: "http://foo.123/", wantErr: errWebViewInvalidURL},
+		{name: "hex tld", raw: "http://foo.0x1a/", wantErr: errWebViewInvalidURL},
+		{name: "leading zero tld", raw: "http://foo.09/", wantErr: errWebViewInvalidURL},
+		{name: "port zero", raw: "http://127.0.0.1:0/", wantErr: errWebViewInvalidURL},
+		{name: "port leading zero", raw: "http://127.0.0.1:0080/", wantErr: errWebViewInvalidURL},
+		{name: "port empty", raw: "http://127.0.0.1:/", wantErr: errWebViewInvalidURL},
+		{name: "port overflow", raw: "http://127.0.0.1:65536/", wantErr: errWebViewInvalidURL},
+		{name: "port alpha", raw: "http://127.0.0.1:abc/", wantErr: errWebViewInvalidURL},
+		{name: "double colon", raw: "http://127.0.0.1:80:90/", wantErr: errWebViewInvalidURL},
+		{name: "empty host with port", raw: "http://:80/", wantErr: errWebViewInvalidURL},
+		{name: "punycode label", raw: "http://xn--bcher-kva.example/", wantErr: errWebViewInvalidURL},
+		{name: "leading hyphen", raw: "http://-bad.example/", wantErr: errWebViewInvalidURL},
+		{name: "trailing hyphen", raw: "http://bad-.example/", wantErr: errWebViewInvalidURL},
+		{name: "empty label", raw: "http://a..b.example/", wantErr: errWebViewInvalidURL},
+		{name: "leading dot", raw: "http://.example/", wantErr: errWebViewInvalidURL},
+		{name: "trailing dot", raw: "http://example./", wantErr: errWebViewInvalidURL},
+		{name: "underscore host", raw: "http://a_b.example/", wantErr: errWebViewInvalidURL},
 		{name: "too long", raw: "https://example.com/" + strings.Repeat("a", MaxWebViewURLBytes), wantErr: errWebViewInvalidURL},
 		{name: "invalid utf8", raw: "https://example.com/\xff", wantErr: errWebViewInvalidURL},
 		{name: "policy blocks even valid https", raw: "https://example.com/a", allowFn: func(string) bool { return false }, wantErr: errWebViewNavigationDenied},
@@ -88,11 +133,11 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	if _, send, rej := s.planSync(nil, true); send || len(rej) != 0 {
 		t.Fatalf("empty planSync: send=%t rej=%v", send, rej)
 	}
-	// Hidden window creates host in non-visible state without focusReq.
+	// Hidden window preserves focus level while keeping visible false.
 	var hid webHostState
 	if p, send, _ := hid.planSync([]platform.HostSpec{
 		{ID: "h1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Focus: true},
-	}, false); !send || p.upserts[0].visible || p.upserts[0].focusReq {
+	}, false); !send || p.upserts[0].visible || !p.upserts[0].focus {
 		t.Fatalf("hidden window planSync unexpected: send=%t patch=%+v", send, p)
 	}
 
@@ -112,7 +157,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatalf("initial planSync: send=%t rej=%v patch=%+v", send, rej, patch)
 	}
 	u0 := patch.upserts[0]
-	if u0.id != "v1" || u0.gen != 1 || !u0.visible || !u0.focusReq || u0.clipX != 10 || u0.clipY != 20 || u0.clipW != 150 || u0.clipH != 150 {
+	if u0.id != "v1" || u0.gen != 1 || !u0.visible || !u0.focus || u0.clipX != 10 || u0.clipY != 20 || u0.clipW != 150 || u0.clipH != 150 {
 		t.Fatalf("unexpected v1 upsert: %+v", u0)
 	}
 	if !patch.upserts[1].cutoutHidden || patch.upserts[1].visible {
@@ -125,18 +170,23 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatalf("invalid mode should normalize to HostHidden: %+v", patch.upserts[3])
 	}
 
-	// Second identical sync emits no patch; focusReq only fires on rising edge.
+	// Second identical sync emits no patch.
 	if _, send, _ := s.planSync(specs, true); send {
 		t.Fatal("expected no patch on identical steady-state sync")
 	}
 
-	// Geometry change keeps focusReq false while Focus stays true.
+	// Focus level change true -> false emits an update.
 	specsMoved := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Clip: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Mode: platform.HostLive, Order: 3, Focus: true},
 	}
 	patch, send, _ = s.planSync(specsMoved, true)
-	if !send || len(patch.upserts) != 1 || patch.upserts[0].focusReq || len(patch.removes) != 3 {
+	if !send || len(patch.upserts) != 1 || !patch.upserts[0].focus || len(patch.removes) != 3 {
 		t.Fatalf("unexpected diff patch: send=%t patch=%+v", send, patch)
+	}
+	specsMoved[0].Focus = false
+	patch, send, _ = s.planSync(specsMoved, true)
+	if !send || len(patch.upserts) != 1 || patch.upserts[0].focus {
+		t.Fatalf("focus falling edge should emit focus=false: send=%t patch=%+v", send, patch)
 	}
 
 	// Disjoint clip hides host cleanly.
@@ -166,7 +216,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		t.Fatalf("setWindowVisible(true) unexpected: send=%t patch=%+v", send, patch)
 	}
 
-	// Rejected config emits ErrUnsupported once and removes any prior live DOM entry.
+	// Rejected config emits ErrUnsupported once with gen and removes any prior live DOM entry.
 	specsReject := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Config: platform.WebViewConfig{Ephemeral: true}},
 	}
@@ -175,8 +225,8 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	if !send || len(patch.removes) != 1 || patch.removes[0] != "v1" || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) {
 		t.Fatalf("reject transition unexpected: send=%t patch=%+v rej=%+v", send, patch, rej)
 	}
-	if s.entries["v1"].gen <= oldGen {
-		t.Fatalf("expected bumped gen on config transition: old=%d new=%d", oldGen, s.entries["v1"].gen)
+	if s.entries["v1"].gen <= oldGen || rej[0].gen != s.entries["v1"].gen {
+		t.Fatalf("expected bumped gen on config transition: old=%d new=%d rejGen=%d", oldGen, s.entries["v1"].gen, rej[0].gen)
 	}
 	if _, send, rej := s.planSync(specsReject, true); send || len(rej) != 0 {
 		t.Fatalf("repeated rejected sync should stay silent: send=%t rej=%+v", send, rej)
@@ -194,19 +244,19 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	_, send, rej = sr.planSync([]platform.HostSpec{
 		{ID: "rej", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "alert(1)"}},
 	}, true)
-	if send || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) {
+	if send || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) || rej[0].gen == 0 {
 		t.Fatalf("new rejected host unexpected: send=%t rej=%+v", send, rej)
 	}
 	if _, clearSend := sr.takeClearAll(); clearSend {
 		t.Fatal("rejected-only table must not emit clearAll")
 	}
 
-	// Cap boundary test: MaxWebViewHosts and MaxWebViewHosts+1.
+	// Cap boundary test: MaxWebViewHosts and MaxWebViewHosts+1, then full-cap same-frame replacement.
 	var capped webHostState
 	many := make([]platform.HostSpec, MaxWebViewHosts+1)
 	for i := range many {
 		many[i] = platform.HostSpec{
-			ID:   "h-" + string(rune('a'+i%26)) + "-" + strings.Repeat("0", i/26),
+			ID:   fmt.Sprintf("h-%03d", i),
 			Kind: platform.HostWebView,
 			Rect: platform.Rect{W: 10, H: 10},
 			Clip: platform.Rect{W: 10, H: 10},
@@ -216,6 +266,13 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	patch, send, _ = capped.planSync(many, true)
 	if !send || len(patch.upserts) != MaxWebViewHosts || len(capped.entries) != MaxWebViewHosts {
 		t.Fatalf("cap enforcement failed: upserts=%d entries=%d want=%d", len(patch.upserts), len(capped.entries), MaxWebViewHosts)
+	}
+	// Replace h-000 with h-064 at full capacity (remove-before-add must succeed).
+	replaced := make([]platform.HostSpec, MaxWebViewHosts)
+	copy(replaced, many[1:MaxWebViewHosts+1])
+	patch, send, _ = capped.planSync(replaced, true)
+	if !send || len(patch.removes) != 1 || patch.removes[0] != "h-000" || len(patch.upserts) != 1 || patch.upserts[0].id != "h-064" || len(capped.entries) != MaxWebViewHosts {
+		t.Fatalf("full-cap same-frame replace failed: send=%t removes=%v upserts=%v len=%d", send, patch.removes, patch.upserts, len(capped.entries))
 	}
 	clearPatch, clearSend := capped.takeClearAll()
 	if !clearSend || !clearPatch.clearAll || len(capped.entries) != 0 {
@@ -270,7 +327,7 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 		t.Fatalf("planPostMessage = (%+v, %v)", postCmd, err)
 	}
 
-	// Inbound event guards.
+	// Inbound event guards including about: and control characters.
 	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "", gen: gen, kind: platform.WebViewEventFocusIn}); ok {
 		t.Fatal("empty id must be rejected")
 	}
@@ -282,6 +339,11 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	}
 	if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: strings.Repeat("a", MaxWebViewURLBytes+1)}); ok {
 		t.Fatal("oversized load url must be rejected")
+	}
+	for _, badLoad := range []string{"about:blank", "ABOUT:BLANK", "http://127.0.0.1:8080/\nfoo"} {
+		if _, _, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: badLoad}); ok {
+			t.Fatalf("bad load url %q must be rejected", badLoad)
+		}
 	}
 	if _, ev, ok := s.resolveInboundEvent(webHostWireEvent{hostID: "v1", gen: gen, kind: platform.WebViewEventLoad, url: "http://127.0.0.1:8080/child.html"}); !ok || ev.Kind != platform.WebViewEventLoad {
 		t.Fatalf("valid load rejected: ok=%t ev=%+v", ok, ev)
@@ -322,7 +384,7 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 		t.Fatalf("expected empty entries, got %d", len(s.entries))
 	}
 
-	// Generation exhaustion guard.
+	// Generation exhaustion guard must not emit removes before allocGen fails.
 	var exh webHostState
 	exh.nextGen = maxSafeJSInt
 	if _, ok := exh.allocGen(); ok {
@@ -336,7 +398,7 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 		t.Fatal("empty setWindowVisible should not send")
 	}
 	exh.nextGen = 0
-	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
+	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, hasWire: true, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
 	if _, send := exh.setWindowVisible(true); send {
 		t.Fatal("syncSeq exhausted setWindowVisible should not send")
 	}
@@ -347,7 +409,8 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "b", Kind: platform.HostWebView}}, true); send {
 		t.Fatal("gen exhausted createEntry should not send")
 	}
-	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "a", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}}}, true); send {
-		t.Fatal("gen exhausted updateExistingEntry should not send")
+	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, hasWire: true, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
+	if patch, send, _ := exh.planSync([]platform.HostSpec{{ID: "a", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}}}, true); send || len(patch.removes) != 0 {
+		t.Fatalf("gen exhausted updateExistingEntry must not emit removes: send=%t patch=%+v", send, patch)
 	}
 }

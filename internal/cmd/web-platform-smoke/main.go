@@ -1317,6 +1317,23 @@ func (a *smokeApp) HostEvent(id string, ev any) {
 		fmt.Printf("SMOKE_J_EVENT kind=load id=%s url=%q err=%v\n", id, wv.URL, wv.Err)
 	case platform.WebViewEventMessage:
 		fmt.Printf("SMOKE_J_EVENT kind=msg id=%s origin=%q data=%q\n", id, wv.Origin, wv.Data)
+		switch wv.Data {
+		case "cmd:hide":
+			a.win.SyncHosts([]platform.HostSpec{
+				{
+					ID:   "wv1",
+					Kind: platform.HostWebView,
+					Rect: platform.Rect{X: 20, Y: 40, W: 260, H: 140},
+					Clip: platform.Rect{X: 20, Y: 40, W: 220, H: 120},
+					Mode: platform.HostHidden,
+				},
+			})
+			fmt.Println("SMOKE_J_CMD_HIDE_DONE")
+		case "cmd:modal":
+			a.jModalOpen = true
+			a.publishSessionJTree()
+			fmt.Println("SMOKE_J_CMD_MODAL_DONE")
+		}
 	case platform.WebViewEventFocusIn:
 		fmt.Printf("SMOKE_J_EVENT kind=focusin id=%s\n", id)
 	case platform.WebViewEventFocusOut:

@@ -739,7 +739,7 @@ export function createWorkerRuntime(deps = {}) {
   let agentQueueBytes = 0;
   const agentSessionBytes = new Map();
   const agentCloseSet = new Set();
-  const hostEventQueue = [];
+  let hostEventQueueCount = 0;
   let hostEventQueueBytes = 0;
   let draining = false;
   let drainScheduled = false;
@@ -771,7 +771,7 @@ export function createWorkerRuntime(deps = {}) {
     agentQueueBytes = 0;
     agentSessionBytes.clear();
     agentCloseSet.clear();
-    hostEventQueue.length = 0;
+    hostEventQueueCount = 0;
     hostEventQueueBytes = 0;
   }
 
@@ -836,8 +836,11 @@ export function createWorkerRuntime(deps = {}) {
       pendingAppearance !== null ||
       pendingLocale !== null ||
       (agentQueue.length > 0 && agentHandler !== null) ||
-      (hostEventQueue.length > 0 && hostHandler !== null) ||
-      (edgeQueue.length > 0 && (edgeQueue[0].kind === "ctrl" || clipboardHandler !== null))
+      (edgeQueue.length > 0 && (
+        edgeQueue[0].kind === "ctrl" ||
+        (edgeQueue[0].kind === "paste" && clipboardHandler !== null) ||
+        (edgeQueue[0].kind === "hostEvent" && hostHandler !== null)
+      ))
     );
   }
 
@@ -911,18 +914,13 @@ export function createWorkerRuntime(deps = {}) {
           agentHandler(item.msg);
           continue;
         }
-        if (hostEventQueue.length > 0 && hostHandler !== null) {
-          const item = hostEventQueue.shift();
-          hostEventQueueBytes -= item.bytes;
-          if (hostEventQueueBytes < 0) hostEventQueueBytes = 0;
-          clipResultBurst = 0;
-          hostHandler(item.msg);
-          continue;
-        }
         if (edgeQueue.length === 0) {
           break;
         }
         if (edgeQueue[0].kind === "paste" && clipboardHandler === null) {
+          break;
+        }
+        if (edgeQueue[0].kind === "hostEvent" && hostHandler === null) {
           break;
         }
         const item = edgeQueue.shift();
@@ -932,6 +930,11 @@ export function createWorkerRuntime(deps = {}) {
           pasteQueueBytes -= item.bytes;
           if (pasteQueueBytes < 0) pasteQueueBytes = 0;
           clipboardHandler(item.msg);
+        } else if (item.kind === "hostEvent") {
+          hostEventQueueCount -= 1;
+          hostEventQueueBytes -= item.bytes;
+          if (hostEventQueueBytes < 0) hostEventQueueBytes = 0;
+          hostHandler(item.msg);
         } else {
           edgeQueueBytes -= item.u8.byteLength;
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(item.u8);
@@ -1236,13 +1239,15 @@ export function createWorkerRuntime(deps = {}) {
       return;
     }
     const bytes = utf8ByteLength(data.hostID) + utf8ByteLength(url) + utf8ByteLength(msgData) + utf8ByteLength(origin) + 32;
-    if (hostEventQueue.length >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {
+    if (hostEventQueueCount >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {
       return;
     }
-    hostEventQueue.push({
+    edgeQueue.push({
+      kind: "hostEvent",
       msg: { type: "hostEvent", hostID: data.hostID, gen: data.gen, kind: data.kind, url, data: msgData, origin, delta },
       bytes,
     });
+    hostEventQueueCount += 1;
     hostEventQueueBytes += bytes;
     scheduleDrain();
   }
@@ -1816,7 +1821,7 @@ export function createWorkerRuntime(deps = {}) {
         workerFilesCount: workerFiles.size,
         workerFilesBeforeStop,
         agentQueueLen: agentQueue.length,
-        hostEventQueueLen: hostEventQueue.length,
+        hostEventQueueLen: hostEventQueueCount,
       };
     },
   };

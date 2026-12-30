@@ -51,12 +51,14 @@ type inboundKind uint8
 const (
 	inboundControl inboundKind = iota + 1
 	inboundPaste
+	inboundHostEvent
 )
 
 type inboundItem struct {
 	kind     inboundKind
 	batch    []byte
 	paste    webPasteMsg
+	hostEv   webHostWireEvent
 	estBytes int
 }
 
@@ -486,11 +488,16 @@ func (p *Platform) dispatchOnce() bool {
 	}
 	if item, ok := p.popInbound(); ok {
 		p.resetClipResultBurst()
-		if item.kind == inboundPaste {
+		switch item.kind {
+		case inboundPaste:
 			if w := p.win; w != nil && !w.closed {
 				w.handlePaste(item.paste)
 			}
-		} else {
+		case inboundHostEvent:
+			if w := p.win; w != nil && !w.closed {
+				w.handleHostEvent(item.hostEv)
+			}
+		default:
 			p.handleInboundBatch(item.batch)
 		}
 		return true

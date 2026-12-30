@@ -362,6 +362,8 @@ def install_routes(context, allowed_host: str, blocked_urls: list[str], inject_w
                 "<script>"
                 "window.addEventListener('message', (ev) => {"
                 "  if (ev.source === window.parent && ev.origin === window.location.origin) {"
+                "    if (ev.data === 'trigger-hide') { window.parent.postMessage('cmd:hide', window.location.origin); return; }"
+                "    if (ev.data === 'trigger-modal') { window.parent.postMessage('cmd:modal', window.location.origin); return; }"
                 "    window.parent.postMessage('echo:' + ev.data, window.location.origin);"
                 "  }"
                 "});"
@@ -2907,7 +2909,7 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     }""")
     assert shown == {"vis": "visible", "pe": "auto", "inert": False}, f"[{label}] shown state mismatch: {shown}"
 
-    # Modal coordination via aria-layer marks out-of-modal iframe inert.
+    # Modal coordination via aria-layer hides and marks out-of-modal iframe inert.
     page.evaluate("() => document.querySelector('button.ambi-ax-sentinel')?.click()")
     page.wait_for_timeout(60)
     page.mouse.click(520, 360)
@@ -2916,18 +2918,44 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     page.wait_for_timeout(60)
     mod_on = page.evaluate("""() => {
       const f = document.querySelector('iframe.ambi-host-webview');
-      return f ? { pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
     }""")
-    assert mod_on == {"pe": "none", "inert": True, "ah": "true"}, f"[{label}] modal inert mismatch: {mod_on}"
+    assert mod_on == {"vis": "hidden", "pe": "none", "inert": True, "ah": "true"}, f"[{label}] modal inert mismatch: {mod_on}"
 
     page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED")
     page.wait_for_timeout(60)
     mod_off = page.evaluate("""() => {
       const f = document.querySelector('iframe.ambi-host-webview');
-      return f ? { pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
     }""")
-    assert mod_off == {"pe": "auto", "inert": False, "ah": None}, f"[{label}] modal clear mismatch: {mod_off}"
+    assert mod_off == {"vis": "visible", "pe": "auto", "inert": False, "ah": None}, f"[{label}] modal clear mismatch: {mod_off}"
+
+    # R1: Focus inside iframe, then hide WITHOUT clicking canvas -> focus must auto-return to canvas.
+    reclaim_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-hide', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_HIDE_DONE", since=reclaim_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mark)
+    page.wait_for_timeout(60)
+    assert page.evaluate("() => document.activeElement?.tagName || ''") == "CANVAS", f"[{label}] hide did not reclaim focus to CANVAS"
+    page.keyboard.press("k")
+    wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=reclaim_mark)
+
+    # Restore HostLive, focus iframe, then open modal WITHOUT clicking canvas -> focus leaves iframe.
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN")
+    reclaim_mod_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mod_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-modal', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_MODAL_DONE", since=reclaim_mod_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mod_mark)
+    page.wait_for_timeout(60)
+    assert page.evaluate("() => document.activeElement?.tagName || ''") != "IFRAME", f"[{label}] modal did not reclaim focus from IFRAME"
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
 
     page.keyboard.press("F8")
     wait_for_marker(page, logs, "SMOKE_J_UNSUPPORTED_OK")

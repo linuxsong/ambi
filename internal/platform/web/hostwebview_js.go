@@ -29,7 +29,7 @@ func (p webHostSyncPatch) toJSMap() map[string]any {
 			"visible":      u.visible,
 			"disabled":     u.disabled,
 			"cutoutHidden": u.cutoutHidden,
-			"focusReq":     u.focusReq,
+			"focus":        u.focus,
 		}
 	}
 	removes := make([]any, len(p.removes))
@@ -79,11 +79,22 @@ func (w *Window) SyncHosts(specs []platform.HostSpec) {
 		w.plat.callHostSafe("syncHosts", patch.toJSMap())
 	}
 	for i := range rejected {
-		if !w.hostsLive() {
-			return
-		}
-		w.handler.HostEvent(rejected[i].id, rejected[i].event)
+		ev := rejected[i]
+		w.plat.Post(func() {
+			w.deliverRejectedHostEvent(ev)
+		})
 	}
+}
+
+func (w *Window) deliverRejectedHostEvent(ev rejectedHostEvent) {
+	if !w.hostsLive() {
+		return
+	}
+	e := w.hosts.entries[ev.id]
+	if e == nil || !e.rejected || e.gen != ev.gen {
+		return
+	}
+	w.handler.HostEvent(ev.id, ev.event)
 }
 
 func (w *Window) syncHostsWindowVisibility() {
@@ -216,22 +227,33 @@ func parseJSHostEvent(v js.Value) (webHostWireEvent, bool) {
 	return ev, true
 }
 
+func (w *Window) handleHostEvent(wireEv webHostWireEvent) {
+	if !w.hostsLive() {
+		return
+	}
+	id, ev, valid := w.hosts.resolveInboundEvent(wireEv)
+	if !valid {
+		return
+	}
+	w.handler.HostEvent(id, ev)
+}
+
 func (p *Platform) handleJSHost(args []js.Value) any {
 	if p == nil || p.state.Load() != platRunning || p.quitRequested.Load() || len(args) < 1 {
-		return nil
-	}
-	w := p.win
-	if w == nil || w.closed {
 		return nil
 	}
 	wireEv, ok := parseJSHostEvent(args[0])
 	if !ok {
 		return nil
 	}
-	id, ev, valid := w.hosts.resolveInboundEvent(wireEv)
-	if !valid {
-		return nil
+	p.mu.Lock()
+	if p.state.Load() == platRunning && !p.quitRequested.Load() {
+		p.inQueue = append(p.inQueue, inboundItem{
+			kind:   inboundHostEvent,
+			hostEv: wireEv,
+		})
 	}
-	w.handler.HostEvent(id, ev)
+	p.mu.Unlock()
+	p.signalWakeup()
 	return nil
 }

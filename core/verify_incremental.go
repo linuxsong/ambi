@@ -1527,6 +1527,37 @@ func compareTreesAndScenesWithMode(mainPipe, refPipe *framePipeline, vrc *verify
 	return compareTreesAndScenesWithTruncated(mainPipe, refPipe, vrc, skipPaint, nil, nil)
 }
 
+func checkMainTruncatedCoveredByRef(mainTree *treeStore, mainTruncIDs map[NodeID]struct{}, refPaths map[string]struct{}) error {
+	if mainTree == nil || len(mainTruncIDs) == 0 {
+		return nil
+	}
+	root := mainTree.rootNode()
+	if root == nil {
+		return nil
+	}
+	var walk func(n *RenderNode, path string) error
+	walk = func(n *RenderNode, path string) error {
+		if _, covered := refPaths[path]; covered {
+			return nil
+		}
+		if _, mainTrunc := mainTruncIDs[n.id]; mainTrunc {
+			return mismatchf("main-only truncated VirtualScroll at %q (ref not truncated)", path)
+		}
+		sibCounts := make(map[string]int, len(n.children))
+		for ci, ch := range n.children {
+			if ch == nil {
+				continue
+			}
+			chPath := nextChildNodeCanonicalPath(path, sibCounts, ch, ci)
+			if err := walk(ch, chPath); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walk(root, formatNodeCanonicalSegment(root, 0, 0))
+}
+
 func compareTreesAndScenesWithTruncated(
 	mainPipe, refPipe *framePipeline,
 	vrc *verifyReadContext,
@@ -1544,14 +1575,8 @@ func compareTreesAndScenesWithTruncated(
 	if len(mainTruncIDs) > 0 || len(refTruncIDs) > 0 {
 		refPaths := make(map[string]struct{}, len(refTruncIDs))
 		collectTruncatedVSPaths(refTree, refTruncIDs, refPaths)
-		if len(mainTruncIDs) > 0 {
-			mainPaths := make(map[string]struct{}, len(mainTruncIDs))
-			collectTruncatedVSPaths(mainTree, mainTruncIDs, mainPaths)
-			for path := range mainPaths {
-				if _, ok := refPaths[path]; !ok {
-					return mismatchf("main-only truncated VirtualScroll at %q (ref not truncated)", path)
-				}
-			}
+		if err := checkMainTruncatedCoveredByRef(mainTree, mainTruncIDs, refPaths); err != nil {
+			return err
 		}
 		truncatedPaths = refPaths
 	}

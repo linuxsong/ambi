@@ -388,6 +388,9 @@ func (p *framePipeline) seedDomainPrefixMaps(
 		if ovID == curOvID {
 			continue
 		}
+		if _, ready := s.placedReady[ovID]; !ready {
+			continue
+		}
 		ovNode := p.tree.arena.resolve(ovID)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {
 			continue
@@ -395,6 +398,10 @@ func (p *framePipeline) seedDomainPrefixMaps(
 		seedOverlayLayerFullToPhase1(ovNode, st)
 	}
 	if curOv == nil || curOv.flags&flagDead != 0 {
+		return
+	}
+	if _, ready := s.placedReady[curOv.id]; ready {
+		seedOverlayLayerFullToPhase1(curOv, st)
 		return
 	}
 	children := overlayContentChildren(curOv)

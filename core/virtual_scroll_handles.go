@@ -119,10 +119,30 @@ func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, s *ove
 		}
 	}
 	onBeforeRecover := func(bn *RenderNode) {
-		recordVisitedAuditBoundaryTombstones(bn, enclosingVS, visitedGKs, st)
+		recordVisitedAuditBoundaryTombstones(bn, enclosingVS, visitedGKs, st, s, curOvID, fullTree)
 	}
 	p.recoverBoundaryCascadeTxWithHook(start, dupErr, st.baseTheme, st.baseDir, seedMode, cascadeScratch, st, nil, prefixHost, onBeforeRecover)
 	return true
+}
+
+// canEnterOverlayInAuditDomain is the single source of truth determining whether
+// an overlay host's content belongs to the current handle-audit visibility domain.
+func canEnterOverlayInAuditDomain(n *RenderNode, s *overlayScratch, curOvID NodeID, fullTree bool) bool {
+	if fullTree {
+		ov := n.overlayCold()
+		return ov != nil && ov.state == overlayActive
+	}
+	if !curOvID.Valid() {
+		return false
+	}
+	if n.id == curOvID {
+		return true
+	}
+	if s == nil {
+		return false
+	}
+	_, ready := s.placedReady[n.id]
+	return ready
 }
 
 // scanLiveTreeHandlesOrder scans the live tree in exact materialization order
@@ -130,7 +150,7 @@ func (p *framePipeline) runHandleUniquenessAudit(st *presentRestartState, s *ove
 //  1. Main non-deferred shell -> Main VirtualScroll DFS (each VS scans all of
 //     its own direct row shells before descending into nested VS hosts).
 //  2. When fullTree is true, active overlays in tree.overlays order; when
-//     curOvID is valid, completed s.placedOrder overlays followed by curOvID.
+//     curOvID is valid, ready s.placedOrder overlays followed by curOvID.
 func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayoutScratch, s *overlayScratch, curOvID NodeID, fullTree bool) (*RenderNode, error) {
 	if dupNode, err := p.scanLayerNonDeferredShell(root, sc); err != nil {
 		return dupNode, err
@@ -139,12 +159,12 @@ func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayou
 		return dupNode, err
 	}
 	if fullTree {
-		return p.scanOverlayListHandles(p.tree.overlays, sc, true)
+		return p.scanOverlayListHandles(p.tree.overlays, sc, true, nil, 0)
 	}
 	if !curOvID.Valid() || s == nil {
 		return nil, nil
 	}
-	if dupNode, err := p.scanOverlayListHandles(s.placedOrder, sc, false); err != nil {
+	if dupNode, err := p.scanOverlayListHandles(s.placedOrder, sc, false, s.placedReady, curOvID); err != nil {
 		return dupNode, err
 	}
 	if ovNode := p.tree.arena.resolve(curOvID); ovNode != nil && ovNode.flags&flagDead == 0 {
@@ -153,8 +173,16 @@ func (p *framePipeline) scanLiveTreeHandlesOrder(root *RenderNode, sc *postLayou
 	return nil, nil
 }
 
-func (p *framePipeline) scanOverlayListHandles(ids []NodeID, sc *postLayoutScratch, requireActive bool) (*RenderNode, error) {
+func (p *framePipeline) scanOverlayListHandles(ids []NodeID, sc *postLayoutScratch, requireActive bool, readySet map[NodeID]struct{}, skipID NodeID) (*RenderNode, error) {
 	for _, ovID := range ids {
+		if skipID.Valid() && ovID == skipID {
+			continue
+		}
+		if readySet != nil {
+			if _, ready := readySet[ovID]; !ready {
+				continue
+			}
+		}
 		ovNode := p.tree.arena.resolve(ovID)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {
 			continue
@@ -229,7 +257,14 @@ func (p *framePipeline) scanLayerVirtualScrollDFS(n *RenderNode, sc *postLayoutS
 	return nil, nil
 }
 
-func recordVisitedAuditBoundaryTombstones(bn, enclosingVS *RenderNode, visitedGKs map[GlobalKey]NodeID, st *presentRestartState) {
+func recordVisitedAuditBoundaryTombstones(
+	bn, enclosingVS *RenderNode,
+	visitedGKs map[GlobalKey]NodeID,
+	st *presentRestartState,
+	s *overlayScratch,
+	curOvID NodeID,
+	fullTree bool,
+) {
 	if bn == nil || st == nil {
 		return
 	}
@@ -248,11 +283,8 @@ func recordVisitedAuditBoundaryTombstones(bn, enclosingVS *RenderNode, visitedGK
 				st.recordTombstone(gk)
 			}
 		}
-		if n.isOverlayHost() {
-			ov := n.overlayCold()
-			if ov == nil || ov.state != overlayActive {
-				return
-			}
+		if n.isOverlayHost() && !canEnterOverlayInAuditDomain(n, s, curOvID, fullTree) {
+			return
 		}
 		nextInside := insideEscapedVS || (escapeWholeVS && n == enclosingVS)
 		for _, ch := range n.children {

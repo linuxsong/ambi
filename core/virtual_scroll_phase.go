@@ -526,7 +526,8 @@ func (p *framePipeline) visitVirtualScrollContainerDFS(st *presentRestartState, 
 	sc := &p.postLayoutScratch
 	if !virtualScrollSelfNeedsWork(p.tree, vsNode, sc.cmdAppliedNodes) {
 		if s != nil {
-			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+			// Conflict arbitration runs uniformly at processSingleOverlay tail.
+			_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 		}
 		p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 		return
@@ -580,7 +581,8 @@ func (p *framePipeline) handleVirtualScrollBudgetTruncated(st *presentRestartSta
 		p.recordTruncatedVirtualScroll(st, vsNode)
 	}
 	if s != nil {
-		publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+		// Conflict arbitration runs uniformly at processSingleOverlay tail.
+		_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 	}
 	p.descendVirtualScrollMountedRows(st, s, pass, vsNode, depth+1)
 }
@@ -601,7 +603,8 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
 	if p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
 		if s != nil {
-			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+			// Conflict arbitration runs uniformly at processSingleOverlay tail.
+			_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 		}
 		p.clearTruncatedVSRecord(st, vsNode.id)
 		vsNode.dirty &^= dirtyPostLayout
@@ -625,7 +628,8 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	}
 	if plan.shortCircuit {
 		if s != nil {
-			publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
+			// Conflict arbitration runs uniformly at processSingleOverlay tail.
+			_ = publishLiveSubtreeToOverlayMaps(p.tree, s, pass.domainOverlayID, vsNode.children)
 		}
 		p.clearTruncatedVSRecord(st, vsNode.id)
 		sc.clearActivePlan()

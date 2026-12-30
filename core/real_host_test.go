@@ -814,7 +814,7 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("RollbackFFITrippedAndSecondaryRemovePanic", func(t *testing.T) {
+	t.Run("RollbackSecondaryPanicIsolation", func(t *testing.T) {
 		// 1) Secondary panic in OnWindowRemoved during rollback must NOT mask original OnWindowAdded panic,
 		//    and must still honor Surface-first -> PlatWindow.Close -> GPU release.
 		var order []string
@@ -854,6 +854,101 @@ func TestRealWindowOpeningReentryAndSurfaceFirstRollback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("runWithPlatform (secondary panic): %v", err)
 		}
+
+		// 2) G-A-P1-2: Secondary panics in Surface.Close AND pw.Close inside rollbackFailedOpen
+		//    must NOT mask the primary OnWindowAdded panic, and must still run pw.Close +
+		//    destroyCore so no orphan window remains in a.windows and drainableWinCount == 0.
+		t.Run("RollbackFailedOpenSurfaceAndCloseSecondaryPanic", func(t *testing.T) {
+			var order2 []string
+			plat2 := newFakeRealPlatform()
+			gpuBE2 := &fakeGPUBackend{order: &order2}
+			var pwCloseInvoked int
+			plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw := &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order2}
+				return &r3ClosePanicWindow{
+					fakeRealWindow: fw,
+					onClosePanic: func() {
+						pwCloseInvoked++
+						panic("rollback-pw-close-secondary")
+					},
+				}, nil
+			}
+			gpuBE2.configureSurf = func(s *fakeRenderSurface) {
+				s.onClose = func() { panic("rollback-surface-close-secondary") }
+			}
+
+			app2 := NewApp()
+			if _, herr := corebridge.AppBridge(app2).AttachAgentHook(&realTestAgentHook{
+				onAdded: func(any) { panic("on-window-added-primary-2") },
+			}); herr != nil {
+				t.Fatalf("AttachAgentHook: %v", herr)
+			}
+			err2 := app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE2, nil }, func(a *App) error {
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+				}()
+				if gotPanic != "on-window-added-primary-2" {
+					t.Fatalf("rollback masked primary panic: got %#v, want on-window-added-primary-2", gotPanic)
+				}
+				a.postMu.Lock()
+				drainable := a.drainableWinCount
+				a.postMu.Unlock()
+				if pwCloseInvoked != 1 || len(a.windows) != 0 || drainable != 0 || gpuBE2.closeCnt != 1 {
+					t.Fatalf("rollback secondary-panic leaked state: pwClose=%d wins=%d drainable=%d gpuClose=%d",
+						pwCloseInvoked, len(a.windows), drainable, gpuBE2.closeCnt)
+				}
+				return nil
+			})
+			if err2 != nil {
+				t.Fatalf("runWithPlatform (rollback secondary): %v", err2)
+			}
+		})
+
+		// 3) G-A-P1-2: Panic in releaseSurfaceWithDeferredDestroy inside abortOpening must still
+		//    execute pw.Close and schedule zero-window GPU release without leaking native window.
+		t.Run("AbortOpeningSurfacePanicStillClosesWindowAndReleasesGPU", func(t *testing.T) {
+			var order3 []string
+			plat3 := newFakeRealPlatform()
+			gpuBE3 := &fakeGPUBackend{order: &order3}
+			var fw3 *fakeRealWindow
+			plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw3 = &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1, order: &order3}
+				return fw3, nil
+			}
+			gpuBE3.configureSurf = func(s *fakeRenderSurface) {
+				s.onClose = func() { panic("abort-opening-surf-panic") }
+				// Abort opening immediately after newSurface returns so openWindowBody
+				// takes the defer abortOpening(pw, true) path with a live surface.
+				if fw3 != nil {
+					fw3.h.Closed()
+				}
+			}
+
+			app3 := NewApp()
+			err3 := app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE3, nil }, func(a *App) error {
+				var gotPanic any
+				func() {
+					defer func() { gotPanic = recover() }()
+					_, _ = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+				}()
+				if gotPanic != "abort-opening-surf-panic" {
+					t.Fatalf("abortOpening panic = %#v, want abort-opening-surf-panic", gotPanic)
+				}
+				a.postMu.Lock()
+				drainable := a.drainableWinCount
+				a.postMu.Unlock()
+				if fw3.closeCnt != 1 || len(a.windows) != 0 || drainable != 0 || gpuBE3.closeCnt != 1 {
+					t.Fatalf("abortOpening leaked resources after surface panic: pwClose=%d wins=%d drainable=%d gpuClose=%d",
+						fw3.closeCnt, len(a.windows), drainable, gpuBE3.closeCnt)
+				}
+				return nil
+			})
+			if err3 != nil {
+				t.Fatalf("runWithPlatform (abortOpening): %v", err3)
+			}
+		})
 	})
 
 	t.Run("RunIdentityAndSetupErrorCleanup", func(t *testing.T) {
@@ -2517,7 +2612,7 @@ func TestR1OpenWindowBodyParentRevalidateStoppingAndPanicRollback(t *testing.T) 
 		}
 	})
 
-	t.Run("P2_1_ShutdownHookFFIFatalSkipsAwaitAndP2_2_StoppingBlocksActivateHide", func(t *testing.T) {
+	t.Run("P2_2_StoppingBlocksActivateHide", func(t *testing.T) {
 		// P2-2: Activate/Hide on a stopping realAppHost perform 0 state mutation and 0 native calls.
 		plat := newFakeRealPlatform()
 		gpuBE := &fakeGPUBackend{}

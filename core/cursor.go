@@ -814,7 +814,7 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 		if w.cursor.hasCommitted && w.cursor.committed == next {
 			continue
 		}
-		switch pw, permit := w.acquireWindowOutbound(); permit {
+		switch pw, permit := w.admitWindowOutbound(); permit {
 		case outboundDenied:
 			w.cursor.phase = cursorFlushIdle
 			normalExit = true

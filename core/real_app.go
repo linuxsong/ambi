@@ -120,7 +120,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	ran := wh.withSurfaceOp(func(surf renderSurface) {
 		var pc platform.PresentationController
 		var pf platform.PresentationFrame
-		pw, permit := wh.win.acquireWindowOutbound()
+		pw, permit := wh.win.admitWindowOutbound()
 		if permit == outboundDenied {
 			aborted = true
 			return

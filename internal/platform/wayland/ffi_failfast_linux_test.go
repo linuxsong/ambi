@@ -3,8 +3,13 @@
 package wayland
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -29,6 +34,42 @@ func TestFFIFailFastWakeLoopSkipsZeroAndClosedFDs(t *testing.T) {
 	var buf [1]byte
 	if n, err := unix.Read(fds[0], buf[:]); n > 0 || !errors.Is(err, unix.EBADF) {
 		t.Fatalf("expected closed wake pipe after shutdown (EBADF, n<=0), got n=%d err=%v", n, err)
+	}
+}
+
+func TestFFIFailFastWaylandDispatcherDirectExit(t *testing.T) {
+	const envKey = "AMBI_TEST_WAYLAND_DISPATCHER_FFI_EXIT"
+	if os.Getenv(envKey) == "1" {
+		id := nextListener.Add(1)
+		listeners.Store(id, listener(func(uint32, []uintptr) {
+			panic("wayland-dispatcher-ffi-boom")
+		}))
+		c := &client{
+			userData: func(uintptr) uintptr { return id },
+		}
+		sig := byte(0)
+		msg := wlMessage{signature: &sig}
+		_ = dispatchWaylandCallback(c, 0x1, 0, &msg, nil)
+		os.Exit(0)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFFIFailFastWaylandDispatcherDirectExit$")
+	cmd.Env = append(os.Environ(), envKey+"=1")
+	out, err := cmd.CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatalf("wayland dispatcher subprocess timed out: %v\noutput:\n%s", ctx.Err(), out)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+		t.Fatalf("err=%v (want exit code 2)\noutput:\n%s", err, out)
+	}
+	s := string(out)
+	for _, want := range []string{"ambi: fatal panic in FFI callback", "wayland-dispatcher-ffi-boom", "dispatchWaylandCallback"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, s)
+		}
 	}
 }
 

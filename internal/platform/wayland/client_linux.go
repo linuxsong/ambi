@@ -156,24 +156,28 @@ var (
 		// The client library is already loaded before any proxy can listen.
 		c, _ := loadClient()
 		return purego.NewCallback(func(_, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
-			defer func() {
-				if r := recover(); r != nil {
-					platform.FatalFFIPanic(r)
-				}
-			}()
-			if msg == nil {
-				return 0
-			}
-			n, _ := scanSignature(msg.signature)
-			var slice []uintptr
-			if n > 0 && args != nil {
-				slice = unsafe.Slice(args, n)
-			}
-			dispatchListener(c, c.userData(proxy), op, msg, slice)
-			return 0
+			return dispatchWaylandCallback(c, proxy, op, msg, args)
 		})
 	})
 )
+
+func dispatchWaylandCallback(c *client, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if msg == nil {
+		return 0
+	}
+	n, _ := scanSignature(msg.signature)
+	var slice []uintptr
+	if n > 0 && args != nil {
+		slice = unsafe.Slice(args, n)
+	}
+	dispatchListener(c, c.userData(proxy), op, msg, slice)
+	return 0
+}
 
 func deleteListener(id uintptr) {
 	if id == 0 {

@@ -2,6 +2,7 @@ package platform
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,6 +17,22 @@ type panickingErrorVal struct{}
 
 func (panickingErrorVal) Error() string {
 	panic("reentrant-error-format-boom")
+}
+
+type reentrantFatalErrorVal struct{}
+
+func (reentrantFatalErrorVal) Error() string {
+	FatalFFIPanic("reentrant-inside-error")
+	return "unreachable"
+}
+
+type blockingErrorVal struct {
+	unblock <-chan struct{}
+}
+
+func (b blockingErrorVal) Error() string {
+	<-b.unblock
+	return "unblocked"
 }
 
 func resetFFIFatalForLocalTest() {
@@ -121,6 +138,42 @@ func TestWaitIfFFIFatalNoOpWhenUnclaimed(t *testing.T) {
 	WaitIfFFIFatal()
 }
 
+func TestFatalFFIPanicFormatTimeoutFallback(t *testing.T) {
+	origWrite, origExit, origHang, origTimeout := ffiWriteStderr, ffiExit, ffiHangOnLoser, ffiFormatTimeout
+	unblock := make(chan struct{})
+	t.Cleanup(func() {
+		close(unblock)
+		ffiWriteStderr, ffiExit, ffiHangOnLoser, ffiFormatTimeout = origWrite, origExit, origHang, origTimeout
+		resetFFIFatalForLocalTest()
+	})
+	resetFFIFatalForLocalTest()
+	ffiHangOnLoser = false
+	ffiFormatTimeout = 20 * time.Millisecond
+
+	var mu sync.Mutex
+	var buf bytes.Buffer
+	var exitCode atomic.Int32
+	ffiWriteStderr = func(msg string) {
+		mu.Lock()
+		buf.WriteString(msg)
+		mu.Unlock()
+	}
+	ffiExit = func(code int) {
+		exitCode.Store(int32(code))
+	}
+
+	FatalFFIPanic(blockingErrorVal{unblock: unblock})
+	if exitCode.Load() != 2 {
+		t.Fatalf("exitCode = %d, want 2", exitCode.Load())
+	}
+	out := buf.String()
+	for _, want := range []string{"ambi: fatal panic in FFI callback", "TestFatalFFIPanicFormatTimeoutFallback", "panic value: <formatting timed out>"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("stderr missing %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2(t *testing.T) {
 	const envKey = "AMBI_TEST_PLATFORM_FATAL_FFI_MODE"
 	if mode := os.Getenv(envKey); mode != "" {
@@ -145,28 +198,41 @@ func TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2(t *testing.T) {
 			<-claimed
 			WaitIfFFIFatal()
 			os.Exit(0)
+		case "reentrant-error":
+			// Production default ffiHangOnLoser == true: Error() re-enters
+			// FatalFFIPanic and blocks on loser select {}; bounded formatting
+			// must time out cleanly and still exit(2) with the raw stack.
+			FatalFFIPanic(reentrantFatalErrorVal{})
 		}
 		return
 	}
 
 	for _, tc := range []struct {
 		mode string
-		want string
+		want []string
 	}{
-		{"direct", "subprocess-direct-exit2"},
-		{"wait-bg", "subprocess-bg-wait-exit2"},
+		{"direct", []string{"ambi: fatal panic in FFI callback", "subprocess-direct-exit2"}},
+		{"wait-bg", []string{"ambi: fatal panic in FFI callback", "subprocess-bg-wait-exit2"}},
+		{"reentrant-error", []string{"ambi: fatal panic in FFI callback", "TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2", "panic value: <formatting timed out>"}},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			cmd := exec.Command(os.Args[0], "-test.run=^TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2$")
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2$")
 			cmd.Env = append(os.Environ(), envKey+"="+tc.mode)
 			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("mode %s timed out: %v\noutput:\n%s", tc.mode, ctx.Err(), out)
+			}
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
 				t.Fatalf("mode %s: err=%v (want exit code 2)\noutput:\n%s", tc.mode, err, out)
 			}
 			s := string(out)
-			if !strings.Contains(s, "ambi: fatal panic in FFI callback") || !strings.Contains(s, tc.want) {
-				t.Fatalf("mode %s: stderr missing header or panic value %q:\n%s", tc.mode, tc.want, s)
+			for _, want := range tc.want {
+				if !strings.Contains(s, want) {
+					t.Fatalf("mode %s: stderr missing %q:\n%s", tc.mode, want, s)
+				}
 			}
 		})
 	}

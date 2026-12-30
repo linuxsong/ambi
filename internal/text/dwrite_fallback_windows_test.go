@@ -460,6 +460,10 @@ func TestDWriteTextSource8CallbacksFFIPanicABI(t *testing.T) {
 	SetFFIPanicHandler(func(v any) {
 		caught = append(caught, v)
 	})
+	t.Cleanup(func() {
+		dwTestCallbackHook = origHook
+		SetFFIPanicHandler(nil)
+	})
 	// Use native-heap scratch buffers rather than Go stack addresses converted
 	// to uintptr so callbacks dereferencing out-pointers through nativePtr stay
 	// valid under checkptr and stack movement (G-R3-P2-6).
@@ -468,8 +472,6 @@ func TestDWriteTextSource8CallbacksFFIPanicABI(t *testing.T) {
 		t.Fatal("dwAllocNative failed")
 	}
 	t.Cleanup(func() {
-		dwTestCallbackHook = origHook
-		SetFFIPanicHandler(nil)
 		dwFreeNative(outMem)
 	})
 

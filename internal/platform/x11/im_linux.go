@@ -132,29 +132,37 @@ var (
 	imPlats   = map[uintptr]*plat{}
 )
 
+func onIMDestroyedCallback(im uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
+		p.imLost()
+	}
+}
+
+func onIMInstantiateCallback(dpy uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
+		p.imReopen = true
+	}
+}
+
 // imCallbacks creates the two C callbacks once per process (purego
 // callbacks are never freed).
 func imCallbacks() {
 	imCallbacksOnce.Do(func() {
 		imDestroyed.callback = purego.NewCallback(func(im, _, _ uintptr) {
-			defer func() {
-				if r := recover(); r != nil {
-					platform.FatalFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.im == im }); p != nil {
-				p.imLost()
-			}
+			onIMDestroyedCallback(im)
 		})
 		imInstantiateCB = purego.NewCallback(func(dpy, _, _ uintptr) {
-			defer func() {
-				if r := recover(); r != nil {
-					platform.FatalFFIPanic(r)
-				}
-			}()
-			if p := imPlatform(func(p *plat) bool { return p.dpy == dpy }); p != nil && (p.im == 0 || !p.imPreferred) {
-				p.imReopen = true
-			}
+			onIMInstantiateCallback(dpy)
 		})
 	})
 }

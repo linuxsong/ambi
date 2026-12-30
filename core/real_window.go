@@ -278,18 +278,22 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 }
 
 func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) {
-	defer func() {
-		wh.state = realWinClosed
-	}()
 	wh.state = realWinClosing
 	wh.rollbackInProgress = true
+	defer func() {
+		wh.state = realWinClosed
+		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
+	}()
+	var firstPanic any
 	if hasSurface {
-		wh.releaseSurfaceWithDeferredDestroy()
+		firstPanic = mergePanic(firstPanic, callRecover(wh.releaseSurfaceWithDeferredDestroy))
 	}
 	if pw != nil {
-		pw.Close()
+		firstPanic = mergePanic(firstPanic, callRecover(pw.Close))
 	}
-	wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 func (wh *realWindowHost) rollbackFailedOpen() {
@@ -305,9 +309,11 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	// Surface-first release before closing native window and destroying core tree.
-	wh.releaseSurfaceWithDeferredDestroy()
+	// Isolate secondary panics so the primary OpenWindow panic is never masked
+	// and native close + destroyCore always run without leaving an orphan window.
+	_ = callRecover(wh.releaseSurfaceWithDeferredDestroy)
 	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
-		pw.Close()
+		_ = callRecover(pw.Close)
 	}
 	if !wh.win.closed {
 		_ = callRecover(func() {
@@ -626,7 +632,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	if !wh.canDispatchEvent() {
 		return
 	}
-	pw, permit := wh.win.acquireWindowOutbound()
+	pw, permit := wh.win.admitWindowOutbound()
 	if permit != outboundNative {
 		return
 	}

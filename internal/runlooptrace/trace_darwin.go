@@ -344,8 +344,7 @@ func InterceptSendEvent(obj objc.ID) error {
 					}()
 					Event(Send, event)
 				}()
-				// Always forward sendEvent: so AppKit consumes [NSApp stop:]'s
-				// dummy event and unwinds the loop cleanly.
+				// Always forward sendEvent: to AppKit's original implementation.
 				msgSuperID(&objcSuper{receiver: self, class: defined}, cmd, event)
 			}}})
 		if err != nil {

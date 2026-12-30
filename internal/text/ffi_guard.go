@@ -5,14 +5,16 @@ import (
 	"os"
 	"runtime/debug"
 	"sync/atomic"
+	"time"
 )
 
 var (
-	dwriteFFIPanicHandler atomic.Pointer[func(any)]
-	dwriteFatalClaimed    atomic.Bool
-	dwriteFFIWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
-	dwriteFFIExit         = os.Exit
-	dwriteFFIHangOnLoser  = true
+	dwriteFFIPanicHandler  atomic.Pointer[func(any)]
+	dwriteFatalClaimed     atomic.Bool
+	dwriteFFIWriteStderr   = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	dwriteFFIExit          = os.Exit
+	dwriteFFIHangOnLoser   = true
+	dwriteFFIFormatTimeout = 250 * time.Millisecond
 )
 
 // SetFFIPanicHandler installs or clears the process-wide handler invoked when a
@@ -38,8 +40,23 @@ func reportDWriteFFIPanic(val any) {
 		return
 	}
 	dwriteFFIWriteStderr("ambi: fatal panic in DirectWrite FFI callback\n" + string(debug.Stack()))
-	dwriteFFIWriteStderr(formatDWriteFatalValue(val))
+	dwriteFFIWriteStderr(formatDWriteFatalValueBounded(val))
 	dwriteFFIExit(2)
+}
+
+func formatDWriteFatalValueBounded(val any) string {
+	ch := make(chan string, 1)
+	go func() {
+		ch <- formatDWriteFatalValue(val)
+	}()
+	timer := time.NewTimer(dwriteFFIFormatTimeout)
+	defer timer.Stop()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-timer.C:
+		return "panic value: <formatting timed out>\n"
+	}
 }
 
 func formatDWriteFatalValue(val any) (out string) {

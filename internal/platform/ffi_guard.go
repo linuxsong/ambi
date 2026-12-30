@@ -5,13 +5,15 @@ import (
 	"os"
 	"runtime/debug"
 	"sync/atomic"
+	"time"
 )
 
 var (
-	ffiFatalClaimed atomic.Bool
-	ffiWriteStderr  = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
-	ffiExit         = os.Exit
-	ffiHangOnLoser  = true
+	ffiFatalClaimed  atomic.Bool
+	ffiWriteStderr   = func(msg string) { _, _ = os.Stderr.WriteString(msg) }
+	ffiExit          = os.Exit
+	ffiHangOnLoser   = true
+	ffiFormatTimeout = 250 * time.Millisecond
 )
 
 // FatalFFIPanic prints the full stack trace and panic value to stderr and
@@ -26,10 +28,10 @@ func FatalFFIPanic(val any) {
 		return
 	}
 	// Write the fixed header and raw stack BEFORE formatting val so that a
-	// panicking Error()/String() method cannot prevent the stack trace from
-	// reaching stderr or deadlock termination.
+	// panicking, re-entrant, or blocking Error()/String() method cannot prevent
+	// the stack trace from reaching stderr or deadlock termination.
 	ffiWriteStderr("ambi: fatal panic in FFI callback\n" + string(debug.Stack()))
-	ffiWriteStderr(formatFatalFFIValue(val))
+	ffiWriteStderr(formatFatalFFIValueBounded(val))
 	ffiExit(2)
 }
 
@@ -39,6 +41,21 @@ func FatalFFIPanic(val any) {
 func WaitIfFFIFatal() {
 	if ffiFatalClaimed.Load() && ffiHangOnLoser {
 		select {}
+	}
+}
+
+func formatFatalFFIValueBounded(val any) string {
+	ch := make(chan string, 1)
+	go func() {
+		ch <- formatFatalFFIValue(val)
+	}()
+	timer := time.NewTimer(ffiFormatTimeout)
+	defer timer.Stop()
+	select {
+	case msg := <-ch:
+		return msg
+	case <-timer.C:
+		return "panic value: <formatting timed out>\n"
 	}
 }
 

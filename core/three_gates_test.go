@@ -188,13 +188,11 @@ func TestZeroWindowSettleDefersWhileOpeningSecondWindow(t *testing.T) {
 	})
 }
 
-// TestSurfaceLeaseOrderingPanicAndFFITrip verifies withSurfaceOp across:
+// TestSurfaceLeaseOrderingAndPanic verifies withSurfaceOp across:
 // 1. synchronous Closed inside PreparePresent (no Configure, strict CompletePresent -> Surface.Close -> HoldRelease -> GPU.Close -> Quit),
 // 2. synchronous Closed inside Configure (no Render, deferred surface/GPU teardown),
 // 3. ordinary Go panic during Render with pendingSurfaceDestroy (releases surface + hold, skips GPU.Close/Quit, rethrows original panic),
-// 4. ordinary Go panic inside Surface.Close (closeReturned==false, does not call releaseHold),
-// 5. FFI trip inside deferred Surface.Close (closeReturned==true, still calls releaseHold, skips GPU.Close/Quit),
-// 6. FFI trip before deferred Surface.Close unwind (skips Close, hold release, and GPU.Close).
+// 4. ordinary Go panic inside Surface.Close (closeReturned==false, does not call releaseHold).
 func TestSurfaceLeaseOrderingAndPanic(t *testing.T) {
 	t.Run("SyncCloseInPreparePresentSkipsConfigureAndOrdersTeardown", func(t *testing.T) {
 		var order []string
@@ -538,10 +536,8 @@ func (p *quitReenterPostMuPlatform) Quit() {
 	p.fakeRealPlatform.Quit()
 }
 
-// TestSetupFailureLockFreeQuitAndMonotonicStopPhase verifies:
-// 1. setup error calls requestDeferredTerminate() (unlocking postMu) before calling a.Quit(),
-// 2. hostStopPhase stays in hostStopping (never reverts to hostRunning, never enters hostStopped) on mid-shutdown FFI trip,
-// 3. finishCloseApp Step 2 FFI trip never sets appClosed and never closes closedCh.
+// TestSetupFailureLockFreeQuitAndMonotonicStopPhase verifies that setup errors
+// call requestDeferredTerminate() (unlocking postMu) before calling a.Quit().
 func TestSetupFailureLockFreeQuitAndMonotonicStopPhase(t *testing.T) {
 	t.Run("SetupErrorCallsQuitLockFree", func(t *testing.T) {
 		base := newFakeRealPlatform()
@@ -1239,7 +1235,7 @@ func TestR2OpenWindowPanicUnderActiveSurfaceOpDoesNotReleaseGPU(t *testing.T) {
 	}
 }
 
-// TestR2RunWithPlatformAbnormalExitClosesStoppingChAndSameThreadRunSyncFFI verifies R2 P1-3.
+// TestR2RunWithPlatformAbnormalExitClosesStoppingCh verifies R2 P1-3.
 func TestR2RunWithPlatformAbnormalExitClosesStoppingCh(t *testing.T) {
 	t.Run("AbnormalPanicExitClosesStoppingChAndStaysClosedAfterHostClear", func(t *testing.T) {
 		plat := newFakeRealPlatform()
@@ -1397,9 +1393,10 @@ func TestHostOutboundAcquireVsAdmitDuringStopping(t *testing.T) {
 
 	spy := &outboundSpyPlatform{fakeRealPlatform: newFakeRealPlatform()}
 	gpuBE := &fakeGPUBackend{}
-	var fw *fakeRealWindow
+	var fws []*fakeRealWindow
 	spy.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
-		fw = &fakeRealWindow{plat: spy.fakeRealPlatform, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		fw := &fakeRealWindow{plat: spy.fakeRealPlatform, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		fws = append(fws, fw)
 		return fw, nil
 	}
 
@@ -1410,8 +1407,20 @@ func TestHostOutboundAcquireVsAdmitDuringStopping(t *testing.T) {
 		if werr != nil {
 			return werr
 		}
+		fw := fws[0]
 		if pw, permit := w.admitWindowOutbound(); pw != fw || permit != outboundNative {
 			t.Fatalf("running admitWindowOutbound = (%v, %d), want (fw, outboundNative)", pw, permit)
+		}
+		wVis, werr := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div())
+		if werr != nil {
+			return werr
+		}
+		fwVis := fws[1]
+		// Render one frame while running so resolveWindowCursor is ready and
+		// surface has a clean baseline before transitioning into stopping state.
+		fwVis.h.Frame(platform.FrameInfo{})
+		if wVis.host.presentedFrames != 1 {
+			t.Fatalf("baseline presentedFrames = %d, want 1", wVis.host.presentedFrames)
 		}
 
 		// Transition host into stopping state (hostTerminateDeferred).
@@ -1427,6 +1436,30 @@ func TestHostOutboundAcquireVsAdmitDuringStopping(t *testing.T) {
 		}
 		if a.canAdmitHostOutbound() {
 			t.Fatal("canAdmitHostOutbound returned true while host is stopping")
+		}
+
+		// G-A-P1-1: flushCursorIfDirty, configureAndPresent, and handleResized
+		// all use admitWindowOutbound and fail closed under stopping without
+		// invoking native backends or falling back to headless commit.
+		cursorsBefore := len(fwVis.cursors)
+		wVis.cursor.dirty = true
+		wVis.cursor.hasCommitted = false
+		if wVis.flushCursorIfDirty() || len(fwVis.cursors) != cursorsBefore || wVis.cursor.hasCommitted {
+			t.Fatalf("stopping flushCursorIfDirty leaked: cursors=%d->%d hasCommitted=%v",
+				cursorsBefore, len(fwVis.cursors), wVis.cursor.hasCommitted)
+		}
+		surfVis := gpuBE.surfaces[1]
+		cfgBefore, rendBefore := surfVis.configureCnt, surfVis.renderCnt
+		h.exec.configureAndPresent(wVis.host, &scene.Scene{}, nil)
+		if surfVis.configureCnt != cfgBefore || surfVis.renderCnt != rendBefore || wVis.host.presentedFrames != 1 {
+			t.Fatalf("stopping configureAndPresent leaked GPU calls: cfg=%d->%d rend=%d->%d presented=%d",
+				cfgBefore, surfVis.configureCnt, rendBefore, surfVis.renderCnt, wVis.host.presentedFrames)
+		}
+		physWBefore, physHBefore, reqBefore := wVis.host.physWidth, wVis.host.physHeight, fwVis.requestFrameCnt
+		fwVis.h.Resized(320, 240, 2)
+		if wVis.host.physWidth != physWBefore || wVis.host.physHeight != physHBefore || fwVis.requestFrameCnt != reqBefore {
+			t.Fatalf("stopping handleResized mutated window state: phys=%dx%d->%dx%d req=%d->%d",
+				physWBefore, physHBefore, wVis.host.physWidth, wVis.host.physHeight, reqBefore, fwVis.requestFrameCnt)
 		}
 
 		// New requests must be rejected without falling back to headless or hitting native.
@@ -1463,9 +1496,9 @@ func TestHostOutboundAcquireVsAdmitDuringStopping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
-	if spy.clipWatchNull == 0 || spy.appearNull == 0 || fw.closeCnt != 1 {
-		t.Fatalf("stopping canonical teardown skipped native detach/close: clipNull=%d appearNull=%d winClose=%d",
-			spy.clipWatchNull, spy.appearNull, fw.closeCnt)
+	if spy.clipWatchNull == 0 || spy.appearNull == 0 || fws[0].closeCnt != 1 || fws[1].closeCnt != 1 {
+		t.Fatalf("stopping canonical teardown skipped native detach/close: clipNull=%d appearNull=%d winClose=%d/%d",
+			spy.clipWatchNull, spy.appearNull, fws[0].closeCnt, fws[1].closeCnt)
 	}
 }
 

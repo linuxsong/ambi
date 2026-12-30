@@ -37,6 +37,10 @@ type affineWholeGeom struct {
 	n0_32          [2]float32
 	n1_32          [2]float32
 	dWhole         [4]float32
+	d0_64          float64
+	d2_64          float64
+	thick0         float64
+	thick1         float64
 	hWhole         [4][2]float32
 	edgeActiveMask uint8
 	degenerate     bool
@@ -191,8 +195,9 @@ func computeEdgeActiveMask(n0_32, n1_32 [2]float32, dWhole [4]float32, anchor pt
 }
 
 // newAffineWholeGeom constructs canonical float64 geometry anchored at the
-// rounded centroid of wholeQuad intersected with the padded viewport. It
-// returns ok=false if the image is invalid or completely outside the viewport.
+// exact centroid of wholeQuad intersected with the padded viewport. It
+// returns ok=false if the image is invalid, degenerate, or completely outside
+// the viewport.
 func newAffineWholeGeom(wholeRect, m [4]float32, targetW, targetH int) (affineWholeGeom, bool) {
 	if !scene.ImageAffineSafe(scene.Rect{X: wholeRect[0], Y: wholeRect[1], W: wholeRect[2], H: wholeRect[3]}, m) {
 		return affineWholeGeom{}, false
@@ -225,8 +230,8 @@ func newAffineWholeGeom(wholeRect, m [4]float32, targetW, targetH int) (affineWh
 		sumX += poly[i].x
 		sumY += poly[i].y
 	}
-	ax := float32(math.Round(sumX / float64(n)))
-	ay := float32(math.Round(sumY / float64(n)))
+	ax := float32(sumX / float64(n))
+	ay := float32(sumY / float64(n))
 	a64 := pt64{float64(ax), float64(ay)}
 
 	g := affineWholeGeom{
@@ -241,9 +246,12 @@ func newAffineWholeGeom(wholeRect, m [4]float32, targetW, targetH int) (affineWh
 	lenV := math.Hypot(ev.x, ev.y)
 	lenU := math.Hypot(eu.x, eu.y)
 	if !(lenU > 0 && lenV > 0 && finite64(lenU) && finite64(lenV)) {
-		g.degenerate = true
-		g.edgeActiveMask = 0x0f
-		return g, true
+		return affineWholeGeom{}, false
+	}
+	thick0 := math.Abs(det) * w * h / lenV
+	thick1 := math.Abs(det) * w * h / lenU
+	if !(thick0 > 0 && thick1 > 0 && finite64(thick0) && finite64(thick1)) {
+		return affineWholeGeom{}, false
 	}
 	n0 := pt64{-ev.y / lenV, ev.x / lenV}
 	if dot64(n0, eu) < 0 {
@@ -259,21 +267,16 @@ func newAffineWholeGeom(wholeRect, m [4]float32, targetW, targetH int) (affineWh
 	g.n0_32 = [2]float32{float32(n0.x), float32(n0.y)}
 	g.n1_32 = [2]float32{float32(n1.x), float32(n1.y)}
 
-	// Compute edge offsets with unquantized float64 normals before rounding once
-	// to float32 so large-coordinate offsets do not inherit quantized-normal drift.
+	// Compute edge offsets with unquantized float64 normals and analytic positive
+	// thicknesses before rounding once to float32 to eliminate cancellation on
+	// large-origin thin strips.
 	d0_64 := dot64(n0, sub64(q0, a64))
-	d1_64 := dot64(n0, sub64(q1, a64))
+	d1_64 := d0_64 + thick0
 	d2_64 := dot64(n1, sub64(q0, a64))
-	d3_64 := dot64(n1, sub64(q3, a64))
+	d3_64 := d2_64 + thick1
+	g.d0_64, g.d2_64, g.thick0, g.thick1 = d0_64, d2_64, thick0, thick1
 	g.dWhole = [4]float32{float32(d0_64), float32(d1_64), float32(d2_64), float32(d3_64)}
-	thick0 := d1_64 - d0_64
-	thick1 := d3_64 - d2_64
-	if !(thick0 > 0 && thick1 > 0 && math.Abs(det)*w*h > 0) {
-		g.degenerate = true
-		g.edgeActiveMask = 0x0f
-	} else {
-		g.edgeActiveMask = computeEdgeActiveMask(g.n0_32, g.n1_32, g.dWhole, a64, vx0, vy0, vx1, vy1)
-	}
+	g.edgeActiveMask = computeEdgeActiveMask(g.n0_32, g.n1_32, g.dWhole, a64, vx0, vy0, vx1, vy1)
 
 	cap0Lo, cap0Hi := viewTangentRange(vx0, vy0, vx1, vy1, a64, g.t0_64)
 	cap1Lo, cap1Hi := viewTangentRange(vx0, vy0, vx1, vy1, a64, g.t1_64)
@@ -314,29 +317,22 @@ func clipPolyHalfPlane64(dst, src []pt64, nx, ny, d float64) []pt64 {
 	return dst
 }
 
-// seamSplits computes the shared float32 seam offsets for clipped edges while
-// leaving unclipped outer edges at their whole-image offsets.
+// seamSplits computes the shared float32 seam offsets for clipped edges using
+// analytic positive thicknesses so IEEE-754 rounding remains strictly monotone
+// (dWhole[0] <= d[0] <= d[1] <= dWhole[1] and dWhole[2] <= d[2] <= d[3] <= dWhole[3]).
 func (g *affineWholeGeom) seamSplits(localBounds [4]float32, clipEdgeMask uint8) [4]float32 {
 	d := g.dWhole
 	if clipEdgeMask&imageClipLeft != 0 {
-		fx := float64(localBounds[0]) / g.w
-		p := pt64{g.q0.x + g.eu.x*fx, g.q0.y + g.eu.y*fx}
-		d[0] = float32(dot64(g.n0_64, sub64(p, g.anchor64)))
+		d[0] = float32(g.d0_64 + (float64(localBounds[0])/g.w)*g.thick0)
 	}
 	if clipEdgeMask&imageClipRight != 0 {
-		fx := float64(localBounds[2]) / g.w
-		p := pt64{g.q0.x + g.eu.x*fx, g.q0.y + g.eu.y*fx}
-		d[1] = float32(dot64(g.n0_64, sub64(p, g.anchor64)))
+		d[1] = float32(g.d0_64 + (float64(localBounds[2])/g.w)*g.thick0)
 	}
 	if clipEdgeMask&imageClipTop != 0 {
-		fy := float64(localBounds[1]) / g.h
-		p := pt64{g.q0.x + g.ev.x*fy, g.q0.y + g.ev.y*fy}
-		d[2] = float32(dot64(g.n1_64, sub64(p, g.anchor64)))
+		d[2] = float32(g.d2_64 + (float64(localBounds[1])/g.h)*g.thick1)
 	}
 	if clipEdgeMask&imageClipBottom != 0 {
-		fy := float64(localBounds[3]) / g.h
-		p := pt64{g.q0.x + g.ev.x*fy, g.q0.y + g.ev.y*fy}
-		d[3] = float32(dot64(g.n1_64, sub64(p, g.anchor64)))
+		d[3] = float32(g.d2_64 + (float64(localBounds[3])/g.h)*g.thick1)
 	}
 	return d
 }
@@ -348,7 +344,7 @@ func (g *affineWholeGeom) seamSplits(localBounds [4]float32, clipEdgeMask uint8)
 // wedges are never cut off while keeping offscreen tiles culled.
 func (g *affineWholeGeom) clipTileScreenBox(localBounds [4]float32, clipEdgeMask uint8) (box [4]float32, visible bool) {
 	if g.degenerate {
-		return [4]float32{g.anchor[0], g.anchor[1], g.anchor[0], g.anchor[1]}, true
+		return box, false
 	}
 	ax, ay := g.anchor64.x, g.anchor64.y
 	x0, y0 := g.viewMinX-ax, g.viewMinY-ay

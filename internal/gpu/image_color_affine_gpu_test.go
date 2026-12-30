@@ -157,7 +157,7 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 			{"rot45", [2]float32{220, 40}, [2]float32{260, 180}, [4]float32{0.70710677, -0.70710677, 0.70710677, 0.70710677}, 480, 420},
 			{"strong_shear_det_neg01", [2]float32{20, 120}, [2]float32{180, 36}, [4]float32{1.0, 10.0, 0.01, 0.0}, 580, 200},
 			{"mirror_neg_det", [2]float32{360, 60}, [2]float32{280, 160}, [4]float32{-0.9, -0.25, 0.25, 0.9}, 420, 320},
-			{"diag_1000_001", [2]float32{-40, 80}, [2]float32{600, 300}, [4]float32{1000, 0, 0, 0.01}, 320, 200},
+			{"diag_1000_001", [2]float32{-40, 80.2}, [2]float32{600, 300}, [4]float32{1000, 0, 0, 0.01}, 320, 200},
 			{"near_singular_w16000", [2]float32{-20, -20}, [2]float32{16000, 128}, [4]float32{0.72650236, 0.72512656, 0.68716395, 0.68861556}, 320, 240},
 			{"cond_1e6_params_w_det", [2]float32{10, 10}, [2]float32{512, 256}, [4]float32{1.37, 1.6303, 1.1371, 1.3531498}, 420, 320},
 			{"rot37_skew89_90", [2]float32{10, 10}, [2]float32{512, 200}, makeRotSkewMatrix(37, 89.90), 420, 320},
@@ -211,6 +211,9 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 				if cracks > 0 || doubles > 0 || maxDiff > 1 {
 					t.Fatalf("%s failed: cracks=%d doubles=%d maxDiff=%d at (%d,%d) ref=%v got=%v",
 						tc.name, cracks, doubles, maxDiff, wx, wy, refOut.RGBAAt(wx, wy), tiledOut.RGBAAt(wx, wy))
+				}
+				if tc.name == "diag_1000_001" && tiledOut.RGBAAt(160, 83).A == 0 {
+					t.Fatalf("diag_1000_001 expected non-zero row-1 seam coverage at (160,83), got %v", tiledOut.RGBAAt(160, 83))
 				}
 			})
 		}

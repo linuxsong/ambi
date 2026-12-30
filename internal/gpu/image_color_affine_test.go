@@ -3,6 +3,7 @@ package gpu
 import (
 	"image"
 	"math"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -203,6 +204,61 @@ func TestColorXformD65MatricesAndRoundtrip(t *testing.T) {
 			}
 		}
 	}
+
+	// Verify production colorForWorkingSpace matches CIE-derived basis vectors.
+	basis := []struct {
+		name string
+		in   scene.Color
+	}{
+		{"red", scene.Color{R: 1, G: 0, B: 0, A: 1}},
+		{"green", scene.Color{R: 0, G: 1, B: 0, A: 1}},
+		{"blue", scene.Color{R: 0, G: 0, B: 1, A: 1}},
+		{"white", scene.Color{R: 1, G: 1, B: 1, A: 1}},
+	}
+	for _, tc := range basis {
+		lin := [3]float64{srgbChannelToLinear(tc.in.R), srgbChannelToLinear(tc.in.G), srgbChannelToLinear(tc.in.B)}
+		wantR := linearChannelToSRGB(derivedS2P[0][0]*lin[0] + derivedS2P[0][1]*lin[1] + derivedS2P[0][2]*lin[2])
+		wantG := linearChannelToSRGB(derivedS2P[1][0]*lin[0] + derivedS2P[1][1]*lin[1] + derivedS2P[1][2]*lin[2])
+		wantB := linearChannelToSRGB(derivedS2P[2][0]*lin[0] + derivedS2P[2][1]*lin[1] + derivedS2P[2][2]*lin[2])
+		got := colorForWorkingSpace(tc.in, webgpu.SurfaceColorSpaceDisplayP3)
+		if math.Abs(float64(got.R-wantR)) > 1e-5 || math.Abs(float64(got.G-wantG)) > 1e-5 || math.Abs(float64(got.B-wantB)) > 1e-5 || got.A != 1 {
+			t.Fatalf("colorForWorkingSpace(%s) = %+v, want CIE (%v,%v,%v,1)", tc.name, got, wantR, wantG, wantB)
+		}
+	}
+}
+
+func TestWGSLImageOutContractAndNoFlatFirst(t *testing.T) {
+	if strings.Contains(shaderSource, "flat, first") || strings.Contains(shaderSource, "flat,first") {
+		t.Fatal("shaderSource must not contain 'flat, first' interpolation modifier")
+	}
+	start := strings.Index(shaderSource, "struct ImageOut {")
+	if start < 0 {
+		t.Fatal("shaderSource missing struct ImageOut")
+	}
+	rest := shaderSource[start:]
+	block, _, ok := strings.Cut(rest, "};")
+	if !ok {
+		t.Fatal("struct ImageOut missing closing brace")
+	}
+	flatVec4Count := strings.Count(block, "@interpolate(flat)")
+	if flatVec4Count != 8 {
+		t.Fatalf("ImageOut @interpolate(flat) count = %d, want 8", flatVec4Count)
+	}
+	for i := range 8 {
+		want := "@location(" + string(rune('0'+i)) + ") @interpolate(flat)"
+		if !strings.Contains(block, want) {
+			t.Fatalf("ImageOut missing %q in:\n%s", want, block)
+		}
+		lineIdx := strings.Index(block, want)
+		lineEnd := strings.IndexByte(block[lineIdx:], '\n')
+		line := block[lineIdx:]
+		if lineEnd >= 0 {
+			line = line[:lineEnd]
+		}
+		if !strings.Contains(line, ": vec4<f32>,") {
+			t.Fatalf("ImageOut location %d is not vec4<f32>: %q", i, line)
+		}
+	}
 }
 
 func TestAffineTileSharedSplitsPopcountOne(t *testing.T) {
@@ -286,6 +342,38 @@ func TestAffineTileSharedSplitsPopcountOne(t *testing.T) {
 					}
 				}
 				x = math.Nextafter32(x, float32(math.Inf(1)))
+			}
+		}
+
+		// Verify actual seamSplits / encodeTile adjacent split scalars match bitwise.
+		aff, ok := newAffineWholeGeom([4]float32{float32(grid.dstX), 10.25, grid.wholeW, grid.wholeH}, [4]float32{1, 0, 0, 1}, 4096, 4096)
+		if !ok {
+			t.Fatalf("cfg %d newAffineWholeGeom failed", idx)
+		}
+		byTile := make(map[int]tileDrawPlan, len(plans))
+		for _, p := range plans {
+			byTile[p.tileIndex] = p
+		}
+		for _, ys := range ySpans {
+			for i := 0; i+1 < len(xSpans); i++ {
+				lp := byTile[ys.gridIdx*grid.cols+xSpans[i].gridIdx]
+				rp := byTile[ys.gridIdx*grid.cols+xSpans[i+1].gridIdx]
+				ld := aff.seamSplits(lp.localBounds, lp.clipEdgeMask)
+				rd := aff.seamSplits(rp.localBounds, rp.clipEdgeMask)
+				if math.Float32bits(ld[1]) != math.Float32bits(rd[0]) {
+					t.Fatalf("cfg %d vertical split bits mismatch: %x != %x", idx, math.Float32bits(ld[1]), math.Float32bits(rd[0]))
+				}
+			}
+		}
+		for _, xs := range xSpans {
+			for i := 0; i+1 < len(ySpans); i++ {
+				tp := byTile[ySpans[i].gridIdx*grid.cols+xs.gridIdx]
+				bp := byTile[ySpans[i+1].gridIdx*grid.cols+xs.gridIdx]
+				td := aff.seamSplits(tp.localBounds, tp.clipEdgeMask)
+				bd := aff.seamSplits(bp.localBounds, bp.clipEdgeMask)
+				if math.Float32bits(td[3]) != math.Float32bits(bd[2]) {
+					t.Fatalf("cfg %d horizontal split bits mismatch: %x != %x", idx, math.Float32bits(td[3]), math.Float32bits(bd[2]))
+				}
 			}
 		}
 	}
@@ -466,22 +554,106 @@ func TestAffineCanonicalAnchorGeometryAndSeams(t *testing.T) {
 		}
 	})
 
-	// R3: degenerate zero-thickness geometry sets degenerate bit and returns zero coverage.
+	// R4: degenerate geometry is rejected upstream (0 uploads / 0 instances)
+	// and clipTileScreenBox defensively returns visible=false if flagged.
 	t.Run("degenerate_zero_thickness", func(t *testing.T) {
+		if _, ok := newAffineWholeGeom([4]float32{100, 100, 1e-20, 1e-20}, [4]float32{1, 0, 0, 1}, 256, 256); ok {
+			t.Fatal("expected sub-minSafeSize degenerate rect to be rejected")
+		}
+		// Underflowed analytic thickness: det != 0 in float64? Check with defensive flag too.
 		aff, ok := newAffineWholeGeom([4]float32{100, 100, 10, 10}, [4]float32{1, 0, 0, 1}, 256, 256)
 		if !ok {
 			t.Fatal("setup failed")
 		}
 		aff.degenerate = true
-		inst, _, _, _, ok := aff.encodeTile([4]float32{0, 0, 10, 10}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if _, vis := aff.clipTileScreenBox([4]float32{0, 0, 10, 10}, 0); vis {
+			t.Fatal("expected clipTileScreenBox to reject degenerate geom")
+		}
+		if _, _, _, _, ok := aff.encodeTile([4]float32{0, 0, 10, 10}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0); ok {
+			t.Fatal("expected encodeTile to reject degenerate geom")
+		}
+	})
+
+	// R4: exact centroid anchor avoids 40-texel UV drift on tiny 1e-5 rects.
+	t.Run("tiny_1e-5_uv_precision", func(t *testing.T) {
+		rect := [4]float32{100.49999237060547, 100.49999237060547, 9.999999747378752e-6, 9.999999747378752e-6}
+		aff, ok := newAffineWholeGeom(rect, [4]float32{1, 0, 0, 1}, 256, 256)
 		if !ok {
-			t.Fatal("encodeTile rejected degenerate marker instance")
+			t.Fatal("newAffineWholeGeom rejected tiny 1e-5 rect")
 		}
-		if uint32(inst.params[2])&(1<<imageFlagDegenerateShift) == 0 {
-			t.Fatal("expected degenerate flag bit to be set")
+		inst, _, _, _, ok := aff.encodeTile([4]float32{0, 0, rect[2], rect[3]}, 0, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+		if !ok {
+			t.Fatal("encodeTile rejected tiny 1e-5 rect")
 		}
-		if _, edge := evalAffineFSCPU(inst, 105, 105); edge != 0 {
-			t.Fatalf("degenerate instance produced edge=%v, want 0", edge)
+		dpX := float32(100.5) - inst.uvAnchor[2]
+		dpY := float32(100.5) - inst.uvAnchor[3]
+		gotU := float64(inst.uvAnchor[0] + inst.uvGrad[0]*dpX + inst.uvGrad[1]*dpY)
+		gotV := float64(inst.uvAnchor[1] + inst.uvGrad[2]*dpX + inst.uvGrad[3]*dpY)
+		wantU := (100.5 - float64(rect[0])) / float64(rect[2])
+		wantV := (100.5 - float64(rect[1])) / float64(rect[3])
+		if math.Abs(gotU-wantU) >= 1e-4 || math.Abs(gotV-wantV) >= 1e-4 {
+			t.Fatalf("tiny 1e-5 UV drift: got=(%.6f,%.6f) want=(%.6f,%.6f)", gotU, gotV, wantU, wantV)
+		}
+		if math.Abs(gotU-wantU)*32767 >= 1 || math.Abs(gotV-wantV)*32767 >= 1 {
+			t.Fatalf("tiny 1e-5 32767-texel drift >= 1: du=%.3f dv=%.3f", math.Abs(gotU-wantU)*32767, math.Abs(gotV-wantV)*32767)
+		}
+	})
+
+	// R4: analytic positive thickness avoids float64 cancellation on 1e9 thin strips.
+	t.Run("road_large_origin_thin_strips", func(t *testing.T) {
+		roadCases := []struct {
+			name string
+			rect [4]float32
+			m    [4]float32
+		}{
+			{"road1_ce1", [4]float32{-999999936, -999998912, 0x1p-24, 100000}, [4]float32{10000, 10000, 10000, 9999.990234375}},
+			{"road2_ce1", [4]float32{-428570912, -999999488, 1e-7, 2574002.5}, [4]float32{1000, 333, 2333.3310546875, 777}},
+			{"road2_ce2", [4]float32{-536870432, -536870432, 0x1p-15, 1073741.875}, [4]float32{1000, 1000, 999.9990234375, 1000}},
+		}
+		for _, tc := range roadCases {
+			t.Run(tc.name, func(t *testing.T) {
+				aff, ok := newAffineWholeGeom(tc.rect, tc.m, 1024, 1024)
+				if !ok {
+					t.Fatalf("%s unexpectedly rejected by newAffineWholeGeom", tc.name)
+				}
+				if !(aff.thick0 > 0 && aff.thick1 > 0) {
+					t.Fatalf("%s non-positive analytic thickness: (%g, %g)", tc.name, aff.thick0, aff.thick1)
+				}
+				s0 := tc.rect[2] / 3
+				s1 := (tc.rect[2] * 2) / 3
+				d01 := aff.seamSplits([4]float32{0, 0, s0, tc.rect[3]}, imageClipRight)[1]
+				d10 := aff.seamSplits([4]float32{s0, 0, s1, tc.rect[3]}, imageClipLeft|imageClipRight)[0]
+				d12 := aff.seamSplits([4]float32{s0, 0, s1, tc.rect[3]}, imageClipLeft|imageClipRight)[1]
+				d21 := aff.seamSplits([4]float32{s1, 0, tc.rect[2], tc.rect[3]}, imageClipLeft)[0]
+				if math.Float32bits(d01) != math.Float32bits(d10) || math.Float32bits(d12) != math.Float32bits(d21) {
+					t.Fatalf("%s split mismatch: (%x,%x) (%x,%x)", tc.name, math.Float32bits(d01), math.Float32bits(d10), math.Float32bits(d12), math.Float32bits(d21))
+				}
+				if !(aff.dWhole[0] <= d01 && d01 <= d12 && d12 <= aff.dWhole[1]) {
+					t.Fatalf("%s non-monotone splits: %v <= %v <= %v <= %v", tc.name, aff.dWhole[0], d01, d12, aff.dWhole[1])
+				}
+				if tc.name == "road2_ce1" {
+					t0, _, _, _, ok0 := aff.encodeTile([4]float32{0, 0, s0, tc.rect[3]}, imageClipRight, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+					t1, _, _, _, ok1 := aff.encodeTile([4]float32{s0, 0, s1, tc.rect[3]}, imageClipLeft|imageClipRight, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+					t2, _, _, _, ok2 := aff.encodeTile([4]float32{s1, 0, tc.rect[2], tc.rect[3]}, imageClipLeft, [4]float32{0, 0, 1, 1}, [4]float32{0, 0, 1, 1}, 1, false, 0)
+					if !ok0 || !ok1 || !ok2 {
+						t.Fatalf("road2_ce1 visible tiles rejected: (%v,%v,%v)", ok0, ok1, ok2)
+					}
+					tiles := [3]imageInstance{t0, t1, t2}
+					for y := 0; y < 1024; y += 32 {
+						for x := 0; x < 1024; x += 32 {
+							pop := 0
+							for i := range tiles {
+								if owned, _ := evalAffineFSCPU(tiles[i], float32(x)+0.5, float32(y)+0.5); owned {
+									pop++
+								}
+							}
+							if pop != 1 {
+								t.Fatalf("road2_ce1 popcount=%d at (%d.5,%d.5), want 1", pop, x, y)
+							}
+						}
+					}
+				}
+			})
 		}
 	})
 

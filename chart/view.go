@@ -93,13 +93,38 @@ func collectSeriesNames(series []*rseries) []string {
 	return names
 }
 
+// activePointer tracks the sole pointer stream currently owning an active
+// drag, press, or legend gesture so concurrent pointers, unrelated PointerUp
+// events, secondary-button cancels, and stale onLost callbacks cannot interfere.
+type activePointer struct {
+	active bool
+	id     core.PointerID
+	typ    core.PointerType
+	gen    uint64
+	cap    core.CaptureHandle
+}
+
+func (p *activePointer) matches(ev core.PointerEvent) bool {
+	return p.active && p.id == ev.PointerID && p.typ == ev.Type
+}
+
+func (p *activePointer) matchesGen(gen uint64) bool {
+	return p.active && p.gen == gen
+}
+
+func (p *activePointer) clear() {
+	*p = activePointer{}
+}
+
+func isPrimaryOrZeroCancel(btn core.PointerButton) bool {
+	return btn == core.PointerButtonNone || btn == core.PointerButtonPrimary
+}
+
 type xyInteractState struct {
 	hovering         bool
 	hoverIdx         int
 	hoverBucketLayer int // 1-based layer index for overlapping time buckets (0: m.endTimes)
 	ax, ay           float32
-	originX          float32
-	originY          float32
 
 	keyed  bool
 	keyIdx int
@@ -148,8 +173,9 @@ func (s xyInteractState) clampToCount(n int) xyInteractState {
 }
 
 // xyComponent is the framework-owned component instance backing an *XYChart.
-// Build reads only props and core.State/CustomState; paint-written hit-test
-// caches (lastPlot, lastPlotGen, lastPostedMetrics) are never read by Build.
+// Build reads only props and core.State/CustomState and never mutates instance
+// fields; paint-written hit-test caches (lastPlot, lastPlotModel,
+// lastPostedMetrics) are never read by Build.
 type xyComponent struct {
 	props      core.ReadSource[*xyPropsSnapshot]
 	interact   *core.State[xyInteractState]
@@ -157,18 +183,19 @@ type xyComponent struct {
 	plotBox    *core.State[plotBoxState]
 	padMetrics *core.State[padMetricsState]
 
-	rootRef *core.Ref
-	plotRef *core.Ref
-	handle  *core.Handle
+	rootRef      *core.Ref
+	plotRef      *core.Ref
+	tipAnchorRef *core.Ref
+	handle       *core.Handle
 
 	// Event-only pointer capture bookkeeping.
-	capHandle    core.CaptureHandle
-	legendCap    core.CaptureHandle
-	pressedLeg   int
-	pointerGen   uint64
-	lastPlot     *plot
-	lastPlotGen  uint64
-	lastPlotMode bool // true when lastPlot came from Paint (real MeasureText)
+	ptrSeq        uint64
+	dragPtr       activePointer
+	legendPtr     activePointer
+	pressedLeg    int
+	lastPlot      *plot
+	lastPlotModel *model
+	lastPlotMode  bool // true when lastPlot came from Paint (real MeasureText)
 
 	// Paint-only last posted metrics to avoid redundant Handle.Update calls.
 	lastPostedMetrics padMetricsState
@@ -176,14 +203,15 @@ type xyComponent struct {
 
 func newXYComponent(ic *core.InitContext, props core.ReadSource[*xyPropsSnapshot]) *xyComponent {
 	comp := &xyComponent{
-		props:      props,
-		interact:   core.NewState(xyInteractState{}),
-		hidden:     core.NewCustomState(hiddenState{}, hiddenStateEqual),
-		plotBox:    core.NewState(plotBoxState{}),
-		padMetrics: core.NewState(padMetricsState{}),
-		rootRef:    core.NewRef(),
-		plotRef:    core.NewRef(),
-		pressedLeg: -1,
+		props:        props,
+		interact:     core.NewState(xyInteractState{}),
+		hidden:       core.NewCustomState(hiddenState{}, hiddenStateEqual),
+		plotBox:      core.NewState(plotBoxState{}),
+		padMetrics:   core.NewState(padMetricsState{}),
+		rootRef:      core.NewRef(),
+		plotRef:      core.NewRef(),
+		tipAnchorRef: core.NewRef(),
+		pressedLeg:   -1,
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
 		snap := comp.props.Get(cx)
@@ -212,8 +240,8 @@ func (comp *xyComponent) OnMount(cx *core.Cx) {
 }
 
 func (comp *xyComponent) OnUnmount() {
-	comp.capHandle = core.CaptureHandle{}
-	comp.legendCap = core.CaptureHandle{}
+	comp.dragPtr.clear()
+	comp.legendPtr.clear()
 	comp.pressedLeg = -1
 }
 
@@ -317,9 +345,7 @@ func (comp *xyComponent) buildView(cx *core.Cx, base *model) core.Element {
 		pm = comp.padMetrics.Get(cx)
 	}
 
-	plotGen := comp.pointerGen + 1
-	comp.pointerGen = plotGen
-	plotDiv := comp.buildPlotDiv(m, st, ds, idx, hoverEnds, box, pm, plotGen)
+	plotDiv := comp.buildPlotDiv(m, st, ds, idx, hoverEnds, box, pm)
 
 	body := core.Div(plotDiv).Style(chartBodyStyle)
 	var lg core.Element
@@ -395,14 +421,13 @@ func (comp *xyComponent) buildPlotDiv(
 	ends []time.Time,
 	box plotBoxState,
 	pm padMetricsState,
-	gen uint64,
 ) *core.DivElement {
 	canvas := core.Canvas(func(painter *core.Painter) {
 		sz := painter.Size()
 		s := painterSurface{painter}
 		p := m.layout(s, sz.Width, sz.Height)
 		m.draw(s, p, ds)
-		comp.recordPaintMetrics(p, gen)
+		comp.recordPaintMetrics(m, p)
 	}).Style(chartCanvasFillStyle)
 
 	plotDiv := core.Div(canvas).
@@ -425,16 +450,18 @@ func (comp *xyComponent) buildPlotDiv(
 		if anchorX, anchorY, ok := m.tooltipAnchor(st, idx, box, pm); ok {
 			h := m.hoverWithEnds(idx, ends)
 			if m.tooltip.content != nil || len(tooltipRows(h, tipFormatOf(h))) > 0 {
-				plotDiv.Child(tooltipOverlay(m.id != "", anchorX, anchorY, h, m.tooltip.content, m.private))
+				anchorEl, overlayEl := tooltipOverlay(m.id != "", comp.tipAnchorRef, anchorX, anchorY, h, m.tooltip.content, m.private)
+				plotDiv.Child(anchorEl)
+				plotDiv.Child(overlayEl)
 			}
 		}
 	}
 	return plotDiv
 }
 
-func (comp *xyComponent) recordPaintMetrics(p *plot, gen uint64) {
+func (comp *xyComponent) recordPaintMetrics(m *model, p *plot) {
 	comp.lastPlot = p
-	comp.lastPlotGen = gen
+	comp.lastPlotModel = m
 	comp.lastPlotMode = true
 	next := padMetricsState{labelH: p.labelH, labelW: p.labelW, valid: true}
 	if comp.handle == nil || next == comp.lastPostedMetrics {
@@ -476,14 +503,14 @@ func (comp *xyComponent) syncPlotBoundsFromEvent(cx *core.Cx) {
 }
 
 func (comp *xyComponent) plotForEvent(m *model, sz core.Size) *plot {
-	if comp.lastPlot != nil && comp.lastPlot.w == sz.Width && comp.lastPlot.h == sz.Height && len(comp.lastPlot.px) == m.n {
+	if comp.lastPlot != nil && comp.lastPlotModel == m && comp.lastPlot.w == sz.Width && comp.lastPlot.h == sz.Height && len(comp.lastPlot.px) == m.n {
 		return comp.lastPlot
 	}
 	return m.layoutAnchor(sz.Width, sz.Height, comp.padMetrics.Peek())
 }
 
 func (comp *xyComponent) resolveClickEnds(m *model, i int, st xyInteractState) []time.Time {
-	if st.hovering && m.buckets && m.hit == nil && comp.lastPlot != nil {
+	if st.hovering && m.buckets && m.hit == nil && comp.lastPlot != nil && comp.lastPlotModel == m {
 		if b := comp.lastPlot.bucketAt(m, i, st.ax); b != nil {
 			return b
 		}
@@ -496,7 +523,10 @@ func (m *model) tooltipAnchor(st xyInteractState, i int, box plotBoxState, pm pa
 		return 0, 0, false
 	}
 	if st.hovering {
-		return st.originX + st.ax, st.originY + st.ay, true
+		if !finite32(st.ax) || !finite32(st.ay) {
+			return 0, 0, false
+		}
+		return st.ax, st.ay, true
 	}
 	if !box.valid {
 		return 0, 0, false
@@ -515,7 +545,10 @@ func (m *model) tooltipAnchor(st xyInteractState, i int, box plotBoxState, pm pa
 			break
 		}
 	}
-	return box.rect.X + ax, box.rect.Y + ay, true
+	if !finite32(ax) || !finite32(ay) {
+		return 0, 0, false
+	}
+	return ax, ay, true
 }
 
 func (comp *xyComponent) handlePointer(cx *core.Cx, m *model, ev core.PointerEvent) bool {
@@ -530,27 +563,33 @@ func (comp *xyComponent) handlePointer(cx *core.Cx, m *model, ev core.PointerEve
 	case core.PointerUp:
 		return comp.handlePointerUp(cx, m, p, ev)
 	case core.PointerCancel:
-		return comp.cancelDrag()
+		return comp.handlePointerCancel(ev)
 	default:
 		return false
 	}
 }
 
+func (p *plot) hoverBucketLayer(m *model, idx int, ok bool, x float32) int {
+	if !ok || !m.buckets || m.hit != nil {
+		return 0
+	}
+	return p.bucketLayerAt(m, idx, x) + 1
+}
+
 func (comp *xyComponent) handlePointerMove(m *model, p *plot, ev core.PointerEvent) bool {
 	cur := comp.interact.Peek()
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
-	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
-	if cur.drag == dragActive {
+	if comp.dragPtr.active || cur.drag != dragNone {
+		if !comp.dragPtr.matches(ev) {
+			return false
+		}
+		cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
 		cur.bx1 = p.clampX(ev.LocalPosition.X)
 		comp.interact.Set(cur)
 		return true
 	}
+	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
 	idx, ok := p.index(m, ev.LocalPosition.X, ev.LocalPosition.Y)
-	bucketLayer := 0
-	if ok && m.buckets && m.hit == nil {
-		bucketLayer = p.bucketLayerAt(m, idx, ev.LocalPosition.X) + 1
-	}
+	bucketLayer := p.hoverBucketLayer(m, idx, ok, ev.LocalPosition.X)
 	if m.tooltip == nil && idx == cur.hoverIdx && ok == cur.hovering && bucketLayer == cur.hoverBucketLayer && !cur.keyed {
 		return false
 	}
@@ -564,7 +603,7 @@ func (comp *xyComponent) handlePointerMove(m *model, p *plot, ev core.PointerEve
 
 func (comp *xyComponent) handlePointerLeave() bool {
 	cur := comp.interact.Peek()
-	if cur.drag == dragActive || !cur.hovering {
+	if comp.dragPtr.active || cur.drag == dragActive || !cur.hovering {
 		return false
 	}
 	cur.hovering = false
@@ -578,14 +617,12 @@ func (comp *xyComponent) handlePointerDown(cx *core.Cx, m *model, p *plot, ev co
 		return false
 	}
 	cur := comp.interact.Peek()
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
+	if comp.dragPtr.active || cur.drag != dragNone {
+		return false
+	}
 	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
 	idx, ok := p.index(m, ev.LocalPosition.X, ev.LocalPosition.Y)
-	bucketLayer := 0
-	if ok && m.buckets && m.hit == nil {
-		bucketLayer = p.bucketLayerAt(m, idx, ev.LocalPosition.X) + 1
-	}
+	bucketLayer := p.hoverBucketLayer(m, idx, ok, ev.LocalPosition.X)
 	cur.hoverIdx, cur.hovering, cur.hoverBucketLayer = idx, ok, bucketLayer
 	if ok {
 		cur.keyed = false
@@ -600,6 +637,20 @@ func (comp *xyComponent) handlePointerDown(cx *core.Cx, m *model, p *plot, ev co
 		comp.interact.Set(cur)
 		return false
 	}
+	gen := comp.ptrSeq + 1
+	comp.ptrSeq = gen
+	comp.dragPtr = activePointer{active: true, id: ev.PointerID, typ: ev.Type, gen: gen}
+	handle := cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
+		comp.loseDrag(gen)
+	})
+	if !handle.Valid() {
+		if comp.dragPtr.matchesGen(gen) {
+			comp.dragPtr.clear()
+		}
+		comp.interact.Set(cur)
+		return false
+	}
+	comp.dragPtr.cap = handle
 	cur.drag = dragActive
 	cur.downX, cur.downY = ev.LocalPosition.X, ev.LocalPosition.Y
 	cur.bx0 = p.clampX(ev.LocalPosition.X)
@@ -608,28 +659,29 @@ func (comp *xyComponent) handlePointerDown(cx *core.Cx, m *model, p *plot, ev co
 	if comp.rootRef.NodeID().Valid() {
 		cx.Focus(comp.rootRef.NodeID())
 	}
-	comp.capHandle = cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
-		comp.cancelDrag()
-	})
 	return true
 }
 
 func (comp *xyComponent) handlePointerUp(cx *core.Cx, m *model, p *plot, ev core.PointerEvent) bool {
-	if ev.Button != core.PointerButtonPrimary {
+	if ev.Button != core.PointerButtonPrimary || !comp.dragPtr.matches(ev) {
 		return false
 	}
 	cur := comp.interact.Peek()
 	was := cur.drag
-	if was == dragNone {
-		return false
-	}
+	handle := comp.dragPtr.cap
+	comp.dragPtr.clear()
 	cur.drag = dragNone
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
 	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
 	cur.bx1 = p.clampX(ev.LocalPosition.X)
-	handle := comp.capHandle
-	comp.capHandle = core.CaptureHandle{}
+	idx, ok := p.index(m, ev.LocalPosition.X, ev.LocalPosition.Y)
+	bucketLayer := 0
+	if ok && m.buckets && m.hit == nil {
+		bucketLayer = p.bucketLayerAt(m, idx, ev.LocalPosition.X) + 1
+	}
+	cur.hoverIdx, cur.hovering, cur.hoverBucketLayer = idx, ok, bucketLayer
+	if ok {
+		cur.keyed = false
+	}
 	comp.interact.Set(cur)
 	if handle.Valid() {
 		cx.ReleasePointer(handle)
@@ -639,14 +691,12 @@ func (comp *xyComponent) handlePointerUp(cx *core.Cx, m *model, p *plot, ev core
 	}
 	dist := math.Hypot(float64(ev.LocalPosition.X-cur.downX), float64(ev.LocalPosition.Y-cur.downY))
 	if dist < clickSlop {
-		if m.onClick != nil {
-			if i, ok := p.index(m, ev.LocalPosition.X, ev.LocalPosition.Y); ok {
-				ends := m.endTimes
-				if m.buckets && m.hit == nil {
-					ends = p.bucketAt(m, i, ev.LocalPosition.X)
-				}
-				m.onClick(cx, m.hoverWithEnds(i, ends))
+		if m.onClick != nil && ok {
+			ends := m.endTimes
+			if m.buckets && m.hit == nil {
+				ends = p.bucketAt(m, idx, ev.LocalPosition.X)
 			}
+			m.onClick(cx, m.hoverWithEnds(idx, ends))
 		}
 		return true
 	}
@@ -656,8 +706,22 @@ func (comp *xyComponent) handlePointerUp(cx *core.Cx, m *model, p *plot, ev core
 	return true
 }
 
+func (comp *xyComponent) handlePointerCancel(ev core.PointerEvent) bool {
+	if !comp.dragPtr.matches(ev) || !isPrimaryOrZeroCancel(ev.Button) {
+		return false
+	}
+	return comp.cancelDrag()
+}
+
+func (comp *xyComponent) loseDrag(gen uint64) bool {
+	if !comp.dragPtr.matchesGen(gen) {
+		return false
+	}
+	return comp.cancelDrag()
+}
+
 func (comp *xyComponent) cancelDrag() bool {
-	comp.capHandle = core.CaptureHandle{}
+	comp.dragPtr.clear()
 	cur := comp.interact.Peek()
 	if cur.drag == dragNone {
 		return false
@@ -737,6 +801,9 @@ func (comp *xyComponent) handleNavKey(cx *core.Cx, m *model, cur xyInteractState
 }
 
 func (comp *xyComponent) handlePointAction(cx *core.Cx, m *model, i int) error {
+	if m.n == 0 {
+		return fmt.Errorf("%w: chart %q has no points", core.ErrInvalidInput, m.id)
+	}
 	if i < 0 || i >= m.n {
 		return fmt.Errorf("%w: chart %q has points 0 to %d, not %d", core.ErrInvalidInput, m.id, m.n-1, i)
 	}
@@ -748,6 +815,9 @@ func (comp *xyComponent) handlePointAction(cx *core.Cx, m *model, i int) error {
 }
 
 func (comp *xyComponent) handleLegendAction(base *model, i int) error {
+	if len(base.series) == 0 {
+		return fmt.Errorf("%w: chart %q has no legend entries", core.ErrInvalidInput, base.id)
+	}
 	if i < 0 || i >= len(base.series) {
 		return fmt.Errorf("%w: chart %q has legend entries 0 to %d, not %d", core.ErrInvalidInput, base.id, len(base.series)-1, i)
 	}
@@ -809,33 +879,43 @@ func (comp *xyComponent) buildLegend(base *model, mask []bool, th *core.Theme, v
 	})
 }
 
+func (comp *xyComponent) loseLegend(i int, gen uint64) bool {
+	if comp.pressedLeg != i || !comp.legendPtr.matchesGen(gen) {
+		return false
+	}
+	comp.pressedLeg = -1
+	comp.legendPtr.clear()
+	return true
+}
+
 func (comp *xyComponent) handleLegendPointer(cx *core.Cx, base *model, i int, ev core.PointerEvent) bool {
 	switch ev.Phase {
 	case core.PointerDown:
-		if ev.Button != core.PointerButtonPrimary {
+		if ev.Button != core.PointerButtonPrimary || comp.pressedLeg >= 0 || comp.legendPtr.active {
 			return false
 		}
+		gen := comp.ptrSeq + 1
+		comp.ptrSeq = gen
 		comp.pressedLeg = i
-		comp.legendCap = cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
-			if comp.pressedLeg == i {
-				comp.pressedLeg = -1
-			}
-			comp.legendCap = core.CaptureHandle{}
+		comp.legendPtr = activePointer{active: true, id: ev.PointerID, typ: ev.Type, gen: gen}
+		handle := cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
+			comp.loseLegend(i, gen)
 		})
+		if !handle.Valid() {
+			comp.loseLegend(i, gen)
+			return false
+		}
+		comp.legendPtr.cap = handle
 		return true
 	case core.PointerUp:
-		if ev.Button != core.PointerButtonPrimary {
+		if ev.Button != core.PointerButtonPrimary || comp.pressedLeg != i || !comp.legendPtr.matches(ev) {
 			return false
 		}
-		pressed := comp.pressedLeg
-		handle := comp.legendCap
+		handle := comp.legendPtr.cap
 		comp.pressedLeg = -1
-		comp.legendCap = core.CaptureHandle{}
+		comp.legendPtr.clear()
 		if handle.Valid() {
 			cx.ReleasePointer(handle)
-		}
-		if pressed != i {
-			return true
 		}
 		inside := ev.LocalPosition.X >= 0 && ev.LocalPosition.X <= ev.TargetSize.Width &&
 			ev.LocalPosition.Y >= 0 && ev.LocalPosition.Y <= ev.TargetSize.Height
@@ -844,10 +924,11 @@ func (comp *xyComponent) handleLegendPointer(cx *core.Cx, base *model, i int, ev
 		}
 		return true
 	case core.PointerCancel:
-		if comp.pressedLeg == i {
-			comp.pressedLeg = -1
+		if comp.pressedLeg != i || !comp.legendPtr.matches(ev) || !isPrimaryOrZeroCancel(ev.Button) {
+			return false
 		}
-		comp.legendCap = core.CaptureHandle{}
+		comp.pressedLeg = -1
+		comp.legendPtr.clear()
 		return true
 	default:
 		return false
@@ -878,7 +959,7 @@ func (m *model) agentBrush(cx *core.Cx, a brushArg) error {
 func (m *model) parseX(raw json.RawMessage) (float64, error) {
 	f := math.NaN()
 	if err := json.Unmarshal(raw, &f); err == nil {
-		return finiteX(f)
+		return m.validateParsedX(f)
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
@@ -902,7 +983,23 @@ func (m *model) parseX(raw json.RawMessage) (float64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return finiteX(f)
+	return m.validateParsedX(f)
+}
+
+func (m *model) validateParsedX(f float64) (float64, error) {
+	if _, err := finiteX(f); err != nil {
+		return 0, err
+	}
+	if m.kind != xCategory {
+		return f, nil
+	}
+	if len(m.cats) == 0 {
+		return 0, errors.New("chart has no categories")
+	}
+	if f != math.Trunc(f) || f < 0 || f >= float64(len(m.cats)) {
+		return 0, fmt.Errorf("category index %v out of range 0 to %d", f, len(m.cats)-1)
+	}
+	return f, nil
 }
 
 func finiteX(f float64) (float64, error) {
@@ -912,13 +1009,22 @@ func finiteX(f float64) (float64, error) {
 	return f, nil
 }
 
-func tooltipOverlay(named bool, anchorX, anchorY float32, h Hover, content func(*core.Cx, Hover) core.Element, private bool) core.Element {
+func tooltipOverlay(
+	named bool,
+	anchorRef *core.Ref,
+	localX, localY float32,
+	h Hover,
+	content func(*core.Cx, Hover) core.Element,
+	private bool,
+) (anchor, overlay core.Element) {
 	if content == nil {
 		content = DefaultTooltip
 	}
-	anchor := core.Rect{X: anchorX, Y: anchorY}
-	return core.Overlay(core.OverlaySpec{
-		AnchorRect:  &anchor,
+	anchorNode := core.Div().
+		Ref(anchorRef).
+		Style(core.NewStyle().Absolute().Left(localX).Top(localY).Size(0).Build())
+	overlay = core.Overlay(core.OverlaySpec{
+		AnchorRef:   anchorRef,
 		Placement:   core.OverlayBeside,
 		Gap:         tipGap,
 		PassThrough: true,
@@ -936,6 +1042,7 @@ func tooltipOverlay(named bool, anchorX, anchorY float32, h Hover, content func(
 			return core.Div(tip).ScopeID("plot")
 		},
 	})
+	return core.IgnorePointer(anchorNode), overlay
 }
 
 // DefaultTooltip returns the default tooltip content of h, without the card

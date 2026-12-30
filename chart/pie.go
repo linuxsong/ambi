@@ -469,9 +469,18 @@ func (m *pieModel) draw(s surface, g *pieGeom) {
 }
 
 func (m *pieModel) index(g *pieGeom, x, y float32) (int, bool) {
-	dx, dy := float64(x-g.cx), float64(y-g.cy)
+	return m.indexWithRadii(g.cx, g.cy, g.inner, g.outer, x, y)
+}
+
+func (m *pieModel) indexAt(w, h, x, y float32) (int, bool) {
+	cx, cy, inner, outer := m.radii(w, h)
+	return m.indexWithRadii(cx, cy, inner, outer, x, y)
+}
+
+func (m *pieModel) indexWithRadii(cx, cy, inner, outer, x, y float32) (int, bool) {
+	dx, dy := float64(x-cx), float64(y-cy)
 	r := math.Hypot(dx, dy)
-	if r > float64(g.outer) || r < float64(g.inner) || m.total == 0 {
+	if outer <= 0 || r > float64(outer) || r < float64(inner) || m.total == 0 {
 		return -1, false
 	}
 	a := math.Atan2(dx, -dy) // clockwise from 12 o'clock
@@ -486,17 +495,23 @@ func (m *pieModel) index(g *pieGeom, x, y float32) (int, bool) {
 	return -1, false
 }
 
+type pressMode uint8
+
+const (
+	pressNone pressMode = iota
+	pressActive
+	pressCancelled // Escape: ignore the rest of the press
+)
+
 type pieInteractState struct {
 	hovering bool
 	hoverIdx int
 	ax, ay   float32
-	originX  float32
-	originY  float32
 
 	keyed  bool
 	keyIdx int
 
-	pressing     bool
+	press        pressMode
 	downX, downY float32
 }
 
@@ -524,28 +539,30 @@ func (s pieInteractState) clampToCount(n int) pieInteractState {
 }
 
 type pieComponent struct {
-	props    core.ReadSource[*piePropsSnapshot]
-	interact *core.State[pieInteractState]
-	plotBox  *core.State[plotBoxState]
-	rootRef  *core.Ref
-	plotRef  *core.Ref
+	props        core.ReadSource[*piePropsSnapshot]
+	interact     *core.State[pieInteractState]
+	plotBox      *core.State[plotBoxState]
+	rootRef      *core.Ref
+	plotRef      *core.Ref
+	tipAnchorRef *core.Ref
 
-	capHandle core.CaptureHandle
-	lastGeom  *pieGeom
+	ptrSeq   uint64
+	pressPtr activePointer
 }
 
 func newPieComponent(_ *core.InitContext, props core.ReadSource[*piePropsSnapshot]) *pieComponent {
 	return &pieComponent{
-		props:    props,
-		interact: core.NewState(pieInteractState{}),
-		plotBox:  core.NewState(plotBoxState{}),
-		rootRef:  core.NewRef(),
-		plotRef:  core.NewRef(),
+		props:        props,
+		interact:     core.NewState(pieInteractState{}),
+		plotBox:      core.NewState(plotBoxState{}),
+		rootRef:      core.NewRef(),
+		plotRef:      core.NewRef(),
+		tipAnchorRef: core.NewRef(),
 	}
 }
 
 func (comp *pieComponent) OnUnmount() {
-	comp.capHandle = core.CaptureHandle{}
+	comp.pressPtr.clear()
 }
 
 var (
@@ -632,7 +649,6 @@ func (comp *pieComponent) buildPlotDiv(m *pieModel, st pieInteractState, side fl
 		sz := p.Size()
 		g := m.geometry(sz.Width, sz.Height)
 		m.draw(painterSurface{p}, g)
-		comp.lastGeom = g
 	}).Style(chartCanvasFillStyle)
 
 	plotDiv := core.Div(canvas).
@@ -650,7 +666,12 @@ func (comp *pieComponent) buildPlotDiv(m *pieModel, st pieInteractState, side fl
 
 	if i := st.current(len(m.slices)); i >= 0 {
 		if anchorX, anchorY, ok := m.tooltipAnchor(st, i, box); ok {
-			plotDiv.Child(tooltipOverlay(m.id != "", anchorX, anchorY, m.hover(i), m.tooltip, m.private))
+			h := m.hover(i)
+			if m.tooltip != nil || len(tooltipRows(h, tipFormatOf(h))) > 0 {
+				anchorEl, overlayEl := tooltipOverlay(m.id != "", comp.tipAnchorRef, anchorX, anchorY, h, m.tooltip, m.private)
+				plotDiv.Child(anchorEl)
+				plotDiv.Child(overlayEl)
+			}
 		}
 	}
 	return plotDiv
@@ -675,7 +696,10 @@ func (m *pieModel) tooltipAnchor(st pieInteractState, i int, box plotBoxState) (
 		return 0, 0, false
 	}
 	if st.hovering {
-		return st.originX + st.ax, st.originY + st.ay, true
+		if !finite32(st.ax) || !finite32(st.ay) {
+			return 0, 0, false
+		}
+		return st.ax, st.ay, true
 	}
 	if !box.valid {
 		return 0, 0, false
@@ -686,44 +710,41 @@ func (m *pieModel) tooltipAnchor(st pieInteractState, i int, box plotBoxState) (
 	r := float64(inner+outer) / 2
 	ax := cx0 + float32(r*math.Sin(mid))
 	ay := cy0 - float32(r*math.Cos(mid))
-	return box.rect.X + ax, box.rect.Y + ay, true
-}
-
-func (comp *pieComponent) geomForEvent(m *pieModel, sz core.Size) *pieGeom {
-	if comp.lastGeom != nil && comp.lastGeom.w == sz.Width && comp.lastGeom.h == sz.Height && len(comp.lastGeom.paths) == len(m.layout) {
-		return comp.lastGeom
+	if !finite32(ax) || !finite32(ay) {
+		return 0, 0, false
 	}
-	return m.geometry(sz.Width, sz.Height)
+	return ax, ay, true
 }
 
 func (comp *pieComponent) handlePointer(cx *core.Cx, m *pieModel, ev core.PointerEvent) bool {
-	g := comp.geomForEvent(m, ev.TargetSize)
 	switch ev.Phase {
 	case core.PointerMove:
-		return comp.handlePointerMove(m, g, ev)
+		return comp.handlePointerMove(m, ev)
 	case core.PointerLeave:
 		return comp.handlePointerLeave()
 	case core.PointerDown:
-		return comp.handlePointerDown(cx, m, g, ev)
+		return comp.handlePointerDown(cx, m, ev)
 	case core.PointerUp:
-		return comp.handlePointerUp(cx, m, g, ev)
+		return comp.handlePointerUp(cx, m, ev)
 	case core.PointerCancel:
-		return comp.cancelPress()
+		return comp.handlePointerCancel(ev)
 	default:
 		return false
 	}
 }
 
-func (comp *pieComponent) handlePointerMove(m *pieModel, g *pieGeom, ev core.PointerEvent) bool {
+func (comp *pieComponent) handlePointerMove(m *pieModel, ev core.PointerEvent) bool {
 	cur := comp.interact.Peek()
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
-	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
-	if cur.pressing {
+	if comp.pressPtr.active || cur.press != pressNone {
+		if !comp.pressPtr.matches(ev) {
+			return false
+		}
+		cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
 		comp.interact.Set(cur)
 		return true
 	}
-	idx, ok := m.index(g, ev.LocalPosition.X, ev.LocalPosition.Y)
+	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
+	idx, ok := m.indexAt(ev.TargetSize.Width, ev.TargetSize.Height, ev.LocalPosition.X, ev.LocalPosition.Y)
 	cur.hoverIdx, cur.hovering = idx, ok
 	if ok {
 		cur.keyed = false
@@ -734,7 +755,7 @@ func (comp *pieComponent) handlePointerMove(m *pieModel, g *pieGeom, ev core.Poi
 
 func (comp *pieComponent) handlePointerLeave() bool {
 	cur := comp.interact.Peek()
-	if cur.pressing || !cur.hovering {
+	if comp.pressPtr.active || cur.press != pressNone || !cur.hovering {
 		return false
 	}
 	cur.hovering = false
@@ -742,67 +763,90 @@ func (comp *pieComponent) handlePointerLeave() bool {
 	return false
 }
 
-func (comp *pieComponent) handlePointerDown(cx *core.Cx, m *pieModel, g *pieGeom, ev core.PointerEvent) bool {
+func (comp *pieComponent) handlePointerDown(cx *core.Cx, m *pieModel, ev core.PointerEvent) bool {
 	if ev.Button != core.PointerButtonPrimary || m.onClick == nil {
 		return false
 	}
 	cur := comp.interact.Peek()
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
+	if comp.pressPtr.active || cur.press != pressNone {
+		return false
+	}
 	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
-	idx, ok := m.index(g, ev.LocalPosition.X, ev.LocalPosition.Y)
+	idx, ok := m.indexAt(ev.TargetSize.Width, ev.TargetSize.Height, ev.LocalPosition.X, ev.LocalPosition.Y)
 	cur.hoverIdx, cur.hovering = idx, ok
 	if ok {
 		cur.keyed = false
 	}
-	cur.pressing = true
+	gen := comp.ptrSeq + 1
+	comp.ptrSeq = gen
+	comp.pressPtr = activePointer{active: true, id: ev.PointerID, typ: ev.Type, gen: gen}
+	handle := cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
+		comp.losePress(gen)
+	})
+	if !handle.Valid() {
+		if comp.pressPtr.matchesGen(gen) {
+			comp.pressPtr.clear()
+		}
+		comp.interact.Set(cur)
+		return false
+	}
+	comp.pressPtr.cap = handle
+	cur.press = pressActive
 	cur.downX, cur.downY = ev.LocalPosition.X, ev.LocalPosition.Y
 	comp.interact.Set(cur)
 	if comp.rootRef.NodeID().Valid() {
 		cx.Focus(comp.rootRef.NodeID())
 	}
-	comp.capHandle = cx.CapturePointer(ev.Target, ev.PointerID, func(_ *core.Cx) {
-		comp.cancelPress()
-	})
 	return true
 }
 
-func (comp *pieComponent) handlePointerUp(cx *core.Cx, m *pieModel, g *pieGeom, ev core.PointerEvent) bool {
-	if ev.Button != core.PointerButtonPrimary {
+func (comp *pieComponent) handlePointerUp(cx *core.Cx, m *pieModel, ev core.PointerEvent) bool {
+	if ev.Button != core.PointerButtonPrimary || !comp.pressPtr.matches(ev) {
 		return false
 	}
 	cur := comp.interact.Peek()
-	if !cur.pressing {
-		return false
-	}
-	cur.pressing = false
-	cur.originX = ev.Position.X - ev.LocalPosition.X
-	cur.originY = ev.Position.Y - ev.LocalPosition.Y
+	was := cur.press
+	handle := comp.pressPtr.cap
+	comp.pressPtr.clear()
+	cur.press = pressNone
 	cur.ax, cur.ay = ev.LocalPosition.X, ev.LocalPosition.Y
-	idx, ok := m.index(g, ev.LocalPosition.X, ev.LocalPosition.Y)
+	idx, ok := m.indexAt(ev.TargetSize.Width, ev.TargetSize.Height, ev.LocalPosition.X, ev.LocalPosition.Y)
 	cur.hoverIdx, cur.hovering = idx, ok
 	if ok {
 		cur.keyed = false
 	}
-	handle := comp.capHandle
-	comp.capHandle = core.CaptureHandle{}
 	comp.interact.Set(cur)
 	if handle.Valid() {
 		cx.ReleasePointer(handle)
 	}
-	if m.onClick != nil && ok && math.Hypot(float64(ev.LocalPosition.X-cur.downX), float64(ev.LocalPosition.Y-cur.downY)) < clickSlop {
+	if was == pressActive && m.onClick != nil && ok &&
+		math.Hypot(float64(ev.LocalPosition.X-cur.downX), float64(ev.LocalPosition.Y-cur.downY)) < clickSlop {
 		m.onClick(cx, m.hover(idx))
 	}
 	return true
 }
 
-func (comp *pieComponent) cancelPress() bool {
-	comp.capHandle = core.CaptureHandle{}
-	cur := comp.interact.Peek()
-	if !cur.pressing {
+func (comp *pieComponent) handlePointerCancel(ev core.PointerEvent) bool {
+	if !comp.pressPtr.matches(ev) || !isPrimaryOrZeroCancel(ev.Button) {
 		return false
 	}
-	cur.pressing = false
+	return comp.cancelPress()
+}
+
+func (comp *pieComponent) losePress(gen uint64) bool {
+	if !comp.pressPtr.matchesGen(gen) {
+		return false
+	}
+	return comp.cancelPress()
+}
+
+func (comp *pieComponent) cancelPress() bool {
+	comp.pressPtr.clear()
+	cur := comp.interact.Peek()
+	if cur.press == pressNone {
+		return false
+	}
+	cur.press = pressNone
 	comp.interact.Set(cur)
 	return true
 }
@@ -822,12 +866,7 @@ func (comp *pieComponent) handleKey(cx *core.Cx, m *pieModel, ev core.KeyEvent) 
 		m.onClick(cx, m.hover(pos))
 		return true
 	case core.KeyEscape:
-		if !cur.keyed && !cur.hovering {
-			return false
-		}
-		cur.keyed, cur.hovering = false, false
-		comp.interact.Set(cur)
-		return true
+		return comp.handleEscapeKey(cur)
 	case core.KeyLeft, core.KeyRight, core.KeyHome, core.KeyEnd:
 		i := 0
 		switch ev.Key {
@@ -854,7 +893,23 @@ func (comp *pieComponent) handleKey(cx *core.Cx, m *pieModel, ev core.KeyEvent) 
 	}
 }
 
+func (comp *pieComponent) handleEscapeKey(cur pieInteractState) bool {
+	switch {
+	case cur.press == pressActive:
+		cur.press = pressCancelled
+	case cur.keyed || cur.hovering:
+		cur.keyed, cur.hovering = false, false
+	default:
+		return false
+	}
+	comp.interact.Set(cur)
+	return true
+}
+
 func (comp *pieComponent) handlePointAction(cx *core.Cx, m *pieModel, i int) error {
+	if len(m.slices) == 0 {
+		return fmt.Errorf("%w: chart %q has no slices", core.ErrInvalidInput, m.id)
+	}
 	if i < 0 || i >= len(m.slices) {
 		return fmt.Errorf("%w: chart %q has slices 0 to %d, not %d", core.ErrInvalidInput, m.id, len(m.slices)-1, i)
 	}

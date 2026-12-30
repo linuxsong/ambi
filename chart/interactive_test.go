@@ -209,9 +209,18 @@ func TestClickAndBrushAndReversedDomain(t *testing.T) {
 		if d := brushed[0].ToTime().Sub(ts[7]); d < -time.Second || d > time.Second {
 			t.Fatalf("to = %v, want %v", brushed[0].ToTime(), ts[7])
 		}
+		// Hover state refreshes on brush release (now at p3, not stale p7).
+		if got := nodeTexts(h, "l/plot/tip"); !strings.HasPrefix(got, "11-10 09:03|") {
+			t.Fatalf("hover tooltip after brush release to p3 = %q, want prefix 11-10 09:03|", got)
+		}
+		// Left-to-right drag refreshes hover tooltip to the release point (p7).
+		h.Drag(p3, p7, 6)
+		if got := nodeTexts(h, "l/plot/tip"); !strings.HasPrefix(got, "11-10 09:07|") {
+			t.Fatalf("hover tooltip after brush release to p7 = %q, want prefix 11-10 09:07|", got)
+		}
 		// Dragging past the plot clamps to the domain end.
 		h.Drag(p7, core.Point{X: r.X + r.Width + 50, Y: p3.Y}, 6)
-		if got := brushed[1].ToTime(); !got.Equal(ts[10]) {
+		if got := brushed[2].ToTime(); !got.Equal(ts[10]) {
 			t.Fatalf("clamped ToTime = %v, want %v", got, ts[10])
 		}
 		mustVerifyIncremental(t, h)
@@ -986,6 +995,176 @@ func TestChartActionRegistrationAndUnmountDuringDrag(t *testing.T) {
 			mustVerifyIncremental(t, h)
 		})
 	}
+}
+
+func TestScrollAndConcurrencyAndPieEscapeRegressions(t *testing.T) {
+	t.Run("keyboard_tooltip_tracks_scroll_container", func(t *testing.T) {
+		xyScroll := core.ScrollView(core.ScrollViewSpec{
+			Child: core.Column(
+				core.Div().Style(core.NewStyle().Height(140).Build()),
+				chart.Line(chart.S("cpu", []float64{10, 40, 80})).ID("sxy").Height(140).Element(),
+				core.Div().Style(core.NewStyle().Height(400).Build()),
+			).Style(core.NewStyle().WidthFull().Build()),
+		}).ID("sv-xy").Style(core.NewStyle().WidthFull().Height(360).Build())
+		hxy := newHeadlessVerify(t, xyScroll, dev.WithSize(420, 360))
+		infoXY, _ := dev.Inspect(hxy, "sxy")
+		hxy.Focus(infoXY.NodeID)
+		hxy.Press(core.KeyRight)
+		tipXY1, err := dev.Inspect(hxy, "tip")
+		if err != nil {
+			t.Fatalf("initial XY tooltip missing: %v", err)
+		}
+		hxy.Scroll(200, 120, 0, 80)
+		hxy.Settle()
+		tipXY2, err := dev.Inspect(hxy, "tip")
+		if err != nil {
+			t.Fatalf("scrolled XY tooltip missing: %v", err)
+		}
+		if d := tipXY2.VisibleRect.Y - tipXY1.VisibleRect.Y; math.Abs(float64(d+80)) > 2 {
+			t.Fatalf("XY tooltip did not follow scroll: oldY=%.2f newY=%.2f delta=%.2f (want ~-80)", tipXY1.VisibleRect.Y, tipXY2.VisibleRect.Y, d)
+		}
+		mustVerifyIncremental(t, hxy)
+
+		pieScroll := core.ScrollView(core.ScrollViewSpec{
+			Child: core.Column(
+				core.Div().Style(core.NewStyle().Height(80).Build()),
+				chart.Pie(chart.Slice("a", 60), chart.Slice("b", 40)).ID("spie").Height(180).Element(),
+				core.Div().Style(core.NewStyle().Height(400).Build()),
+			).Style(core.NewStyle().WidthFull().Build()),
+		}).ID("sv-pie").Style(core.NewStyle().WidthFull().Height(240).Build())
+		hp := newHeadlessVerify(t, pieScroll, dev.WithSize(420, 240))
+		infoP, _ := dev.Inspect(hp, "spie")
+		hp.Focus(infoP.NodeID)
+		hp.Press(core.KeyRight)
+		tipP1, err := dev.Inspect(hp, "tip")
+		if err != nil {
+			t.Fatalf("initial pie tooltip missing: %v", err)
+		}
+		hp.Scroll(200, 120, 0, 120)
+		hp.Settle()
+		tipP2, err := dev.Inspect(hp, "tip")
+		if err != nil {
+			t.Fatalf("scrolled pie tooltip missing: %v", err)
+		}
+		if d := tipP2.VisibleRect.Y - tipP1.VisibleRect.Y; math.Abs(float64(d+120)) > 2 {
+			t.Fatalf("pie tooltip did not follow scroll: oldY=%.2f newY=%.2f delta=%.2f (want ~-120)", tipP1.VisibleRect.Y, tipP2.VisibleRect.Y, d)
+		}
+		mustVerifyIncremental(t, hp)
+	})
+
+	t.Run("xy_pie_concurrent_pointers_and_unrelated_legend_up", func(t *testing.T) {
+		var brushed []chart.Range
+		var sc chart.Scales
+		ts := makeMinuteTimes(testBaseTime, 11)
+		root := chart.Line(chart.S("a", makeWave(11, 0))).ID("mc").XTime(ts).
+			OnBrush(func(_ *core.Cx, r chart.Range) { brushed = append(brushed, r) }).
+			Add(chart.Draw(func(_ *core.Painter, s chart.Scales) { sc = s })).Element()
+		h := newHeadlessVerify(t, root, dev.WithSize(600, 300))
+		r := plotBounds(t, h, "mc")
+		p2 := core.Point{X: r.X + sc.XTime(ts[2]), Y: r.Y + 80}
+		p8 := core.Point{X: r.X + sc.XTime(ts[8]), Y: r.Y + 80}
+
+		h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: p2})
+		// Concurrent touch pointer and secondary cancel must not interfere.
+		h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerTouch, PointerID: 2, Button: core.PointerButtonPrimary, Position: p8})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerTouch, PointerID: 2, Buttons: core.PointerButtonsPrimary, Position: core.Point{X: r.X + r.Width, Y: p8.Y}})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerTouch, PointerID: 2, Button: core.PointerButtonPrimary, Position: core.Point{X: r.X + r.Width, Y: p8.Y}})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: p2})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Buttons: core.PointerButtonsPrimary, Position: p8})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: p8})
+		h.Settle()
+		if len(brushed) != 1 || math.Abs(brushed[0].FromTime().Sub(ts[2]).Seconds()) > 1 || math.Abs(brushed[0].ToTime().Sub(ts[8]).Seconds()) > 1 {
+			t.Fatalf("concurrent pointers corrupted brush: %v (want [%v, %v])", brushed, ts[2], ts[8])
+		}
+
+		// Pie concurrent touch pointer and secondary cancel must not interfere.
+		pieClicks := 0
+		pieRoot := chart.Pie(chart.Slice("a", 60), chart.Slice("b", 40)).ID("mp").
+			OnClick(func(*core.Cx, chart.Hover) { pieClicks++ }).Element()
+		hp := newHeadlessVerify(t, pieRoot, dev.WithSize(400, 240))
+		pr := plotBounds(t, hp, "mp")
+		ppt := core.Point{X: pr.X + pr.Width/2 + (min(pr.Width, pr.Height)/2-2)/2, Y: pr.Y + pr.Height/2}
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: ppt})
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: ppt})
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerTouch, PointerID: 2, Button: core.PointerButtonPrimary, Position: ppt})
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerTouch, PointerID: 2, Button: core.PointerButtonPrimary, Position: ppt})
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonSecondary, Position: ppt})
+		hp.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: ppt})
+		hp.Settle()
+		if pieClicks != 1 {
+			t.Fatalf("pie concurrent pointers corrupted click: got %d, want 1", pieClicks)
+		}
+
+		// Unrelated PointerUp (down started outside legend, released over legend item) must bubble to ancestor.
+		ancestorUps := 0
+		legRoot := core.Column(
+			core.Div().Style(core.NewStyle().Height(20).Build()),
+			chart.Line(chart.S("a", []float64{1, 2}), chart.S("b", []float64{3, 4})).ID("lu").Legend(chart.Bottom).Element(),
+		).OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+			if ev.Phase == core.PointerUp {
+				ancestorUps++
+			}
+			return false
+		})
+		hl := newHeadlessVerify(t, legRoot, dev.WithSize(400, 260))
+		leg0, err := dev.InspectPath(hl, "lu/legend/0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hl.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: 10, Y: 10}})
+		hl.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Buttons: core.PointerButtonsPrimary, Position: leg0.VisibleRect.Center()})
+		hl.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: leg0.VisibleRect.Center()})
+		hl.Settle()
+		if ancestorUps != 1 {
+			t.Fatalf("unrelated legend PointerUp was swallowed: ancestorUps=%d", ancestorUps)
+		}
+		if n, _ := hl.Find("lu"); !strings.HasPrefix(n.Value(), "2 series") {
+			t.Fatalf("unrelated legend PointerUp toggled series: %q", n.Value())
+		}
+		mustVerifyIncremental(t, hl)
+	})
+
+	t.Run("pie_escape_cancels_active_press_and_nan_skips_default_card", func(t *testing.T) {
+		clicks := 0
+		root := chart.Pie(chart.Slice("a", 60), chart.Slice("b", 40)).ID("pesc").
+			OnClick(func(*core.Cx, chart.Hover) { clicks++ }).Element()
+		h := newHeadlessVerify(t, root, dev.WithSize(400, 240))
+		plot := plotBounds(t, h, "pesc")
+		pt := core.Point{X: plot.X + plot.Width/2 + (min(plot.Width, plot.Height)/2-2)/2, Y: plot.Y + plot.Height/2}
+
+		h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+		h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+		h.Settle()
+		h.Press(core.KeyEscape)
+		h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: pt})
+		h.Settle()
+		if clicks != 0 {
+			t.Fatalf("pie Escape did not cancel active press: clicks=%d", clicks)
+		}
+		// Subsequent click works normally.
+		h.ClickAt(pt)
+		if clicks != 1 {
+			t.Fatalf("subsequent pie click after Escape: clicks=%d, want 1", clicks)
+		}
+		mustVerifyIncremental(t, h)
+
+		// All-NaN pie skips default empty tooltip card, but keeps custom Tooltip.
+		for _, custom := range []bool{false, true} {
+			p := chart.Pie(chart.Slice("bad", math.NaN())).ID("pnan")
+			if custom {
+				p.Tooltip(func(*core.Cx, chart.Hover) core.Element { return core.Text("custom-nan") })
+			}
+			hn := newHeadlessVerify(t, p.Element(), dev.WithSize(320, 220))
+			info, _ := dev.Inspect(hn, "pnan")
+			hn.Focus(info.NodeID)
+			hn.Press(core.KeyRight)
+			_, shown := hn.Find("pnan/plot/tip")
+			if shown != custom {
+				t.Fatalf("pie all-NaN custom=%v: tooltip shown=%v", custom, shown)
+			}
+			mustVerifyIncremental(t, hn)
+		}
+	})
 }
 
 func distinctColors(img *image.RGBA) int {

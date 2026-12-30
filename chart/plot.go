@@ -877,7 +877,7 @@ func (p *plot) index(m *model, x, y float32) (int, bool) {
 	}
 	if m.buckets {
 		for i := range m.xs {
-			if p.px[i] <= x && p.bucketAt(m, i, x) != nil {
+			if p.bucketAt(m, i, x) != nil {
 				return i, true
 			}
 		}

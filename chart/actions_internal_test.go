@@ -3,7 +3,9 @@ package chart
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -70,25 +72,72 @@ func TestActionHandlersInternal(t *testing.T) {
 		if err := xyComp.handleLegendAction(xyModel, 5); !errors.Is(err, core.ErrInvalidInput) {
 			t.Fatalf("out-of-range legend action err = %v, want ErrInvalidInput", err)
 		}
+
+		// Empty XY chart error messages.
+		emptyXY := &model{id: "empty"}
+		if err := xyComp.handlePointAction(nil, emptyXY, 0); !errors.Is(err, core.ErrInvalidInput) || !strings.Contains(err.Error(), "has no points") {
+			t.Fatalf("empty xy point action err = %v", err)
+		}
+		if err := xyComp.handleLegendAction(emptyXY, 0); !errors.Is(err, core.ErrInvalidInput) || !strings.Contains(err.Error(), "has no legend entries") {
+			t.Fatalf("empty xy legend action err = %v", err)
+		}
+	})
+
+	t.Run("category_brush_validation", func(t *testing.T) {
+		var brushed []Range
+		catModel := resolveChart(t, Bar(S("v", []float64{10, 20, 30})).
+			ID("cats").
+			XCategories([]string{"a", "b", "c"}).
+			OnBrush(func(_ *core.Cx, r Range) { brushed = append(brushed, r) }))
+
+		// Valid category name and integer index.
+		if err := catModel.agentBrush(nil, brushArg{
+			From: json.RawMessage(`"b"`),
+			To:   json.RawMessage(`2`),
+		}); err != nil {
+			t.Fatalf("valid category brush failed: %v", err)
+		}
+		if !slices.Equal(brushed, []Range{{From: 1, To: 2}}) {
+			t.Fatalf("brushed = %v, want [{1 2}]", brushed)
+		}
+		for _, bad := range []string{`0.5`, `"0.5"`, `-1`, `3`, `99`} {
+			if err := catModel.agentBrush(nil, brushArg{
+				From: json.RawMessage(bad),
+				To:   json.RawMessage(`0`),
+			}); !errors.Is(err, core.ErrInvalidInput) {
+				t.Fatalf("category brush %s err = %v, want ErrInvalidInput", bad, err)
+			}
+		}
+		emptyCats := &model{id: "ec", kind: xCategory, onBrush: func(*core.Cx, Range) {}}
+		if err := emptyCats.agentBrush(nil, brushArg{
+			From: json.RawMessage(`0`),
+			To:   json.RawMessage(`0`),
+		}); !errors.Is(err, core.ErrInvalidInput) || !strings.Contains(err.Error(), "has no categories") {
+			t.Fatalf("empty category brush err = %v", err)
+		}
 	})
 
 	t.Run("pie_point_handler", func(t *testing.T) {
-		pieModel, err := Pie(Slice("200", 90), Slice("500", 10)).ID("pie").freeze().resolve(core.LightTheme(), defaultStringSetData)
+		pm, err := Pie(Slice("200", 90), Slice("500", 10)).ID("pie").freeze().resolve(core.LightTheme(), defaultStringSetData)
 		if err != nil {
 			t.Fatal(err)
 		}
 		pieComp := newPieComponentForTest()
-		if err := pieComp.handlePointAction(nil, pieModel, 1); err != nil {
+		if err := pieComp.handlePointAction(nil, pm, 1); err != nil {
 			t.Fatalf("valid pie point action failed: %v", err)
 		}
 		if st := pieComp.interact.Peek(); !st.keyed || st.keyIdx != 1 || st.hovering {
 			t.Fatalf("pie point action state = %+v", st)
 		}
-		if err := pieComp.handlePointAction(nil, pieModel, -1); !errors.Is(err, core.ErrInvalidInput) {
+		if err := pieComp.handlePointAction(nil, pm, -1); !errors.Is(err, core.ErrInvalidInput) {
 			t.Fatalf("negative pie point action err = %v, want ErrInvalidInput", err)
 		}
-		if err := pieComp.handlePointAction(nil, pieModel, 2); !errors.Is(err, core.ErrInvalidInput) {
+		if err := pieComp.handlePointAction(nil, pm, 2); !errors.Is(err, core.ErrInvalidInput) {
 			t.Fatalf("overflow pie point action err = %v, want ErrInvalidInput", err)
+		}
+		emptyPie := &pieModel{id: "empty-pie"}
+		if err := pieComp.handlePointAction(nil, emptyPie, 0); !errors.Is(err, core.ErrInvalidInput) || !strings.Contains(err.Error(), "has no slices") {
+			t.Fatalf("empty pie point action err = %v", err)
 		}
 	})
 }
@@ -169,31 +218,289 @@ func TestXYAndPieDragCancelAndLegendToggleLogic(t *testing.T) {
 		if pc.cancelPress() {
 			t.Fatal("idle pie cancelPress should return false")
 		}
-		pc.interact.Set(pieInteractState{pressing: true})
-		if !pc.cancelPress() || pc.interact.Peek().pressing {
+		pc.interact.Set(pieInteractState{press: pressActive})
+		if !pc.cancelPress() || pc.interact.Peek().press != pressNone {
 			t.Fatal("active pie cancelPress failed")
+		}
+		pc.interact.Set(pieInteractState{press: pressActive})
+		if !pc.handleEscapeKey(pc.interact.Peek()) || pc.interact.Peek().press != pressCancelled {
+			t.Fatal("Escape during active pie press should transition to pressCancelled")
+		}
+		if pc.handleEscapeKey(pc.interact.Peek()) {
+			t.Fatal("second Escape on cancelled idle pie press should return false")
+		}
+		if !pc.cancelPress() || pc.interact.Peek().press != pressNone {
+			t.Fatal("cancelPress should clear pressCancelled to pressNone")
+		}
+	})
+}
+
+func TestActivePointerGuardsAndRejection(t *testing.T) {
+	t.Run("xy_plot_rejection_ownership_cancel_and_stale_gen", func(t *testing.T) {
+		comp := newXYComponentForTest()
+		m := resolveChart(t, Line(S("a", []float64{10, 20, 30})).OnBrush(func(*core.Cx, Range) {}))
+		p := m.layoutAnchor(300, 200, padMetricsState{})
+		down := core.PointerEvent{
+			Phase:         core.PointerDown,
+			Type:          core.PointerMouse,
+			PointerID:     core.MousePointerID,
+			Button:        core.PointerButtonPrimary,
+			LocalPosition: core.Point{X: p.left + 10, Y: p.top + 10},
+			TargetSize:    core.Size{Width: 300, Height: 200},
+		}
+		// nil Cx simulates CapturePointer returning an invalid handle.
+		if comp.handlePointerDown(nil, m, p, down) {
+			t.Fatal("rejected XY capture must return false")
+		}
+		if comp.dragPtr.active || comp.interact.Peek().drag != dragNone {
+			t.Fatalf("rejected XY capture left stale state: ptr=%+v st=%+v", comp.dragPtr, comp.interact.Peek())
+		}
+
+		// Seed active primary drag (pointer 1, mouse, gen 7).
+		comp.dragPtr = activePointer{active: true, id: 1, typ: core.PointerMouse, gen: 7}
+		comp.interact.Set(xyInteractState{drag: dragActive, downX: p.left + 10, downY: p.top + 10, bx0: p.left + 10, bx1: p.left + 20})
+
+		otherID := core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: 2, LocalPosition: core.Point{X: p.right, Y: p.top + 10}}
+		otherType := core.PointerEvent{Phase: core.PointerMove, Type: core.PointerTouch, PointerID: 1, LocalPosition: core.Point{X: p.right, Y: p.top + 10}}
+		if comp.handlePointerMove(m, p, otherID) || comp.handlePointerMove(m, p, otherType) {
+			t.Fatal("foreign pointer move should be ignored")
+		}
+		if comp.interact.Peek().bx1 != p.left+20 {
+			t.Fatalf("foreign pointer mutated bx1: %v", comp.interact.Peek().bx1)
+		}
+		otherUp := otherID
+		otherUp.Phase, otherUp.Button = core.PointerUp, core.PointerButtonPrimary
+		if comp.handlePointerUp(nil, m, p, otherUp) || !comp.dragPtr.active {
+			t.Fatal("foreign PointerUp interfered with active drag")
+		}
+		secCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: 1, Button: core.PointerButtonSecondary}
+		if comp.handlePointerCancel(secCancel) || comp.interact.Peek().drag != dragActive {
+			t.Fatal("secondary button PointerCancel cancelled primary drag")
+		}
+		if comp.loseDrag(6) || !comp.dragPtr.active {
+			t.Fatal("stale loseDrag generation cleared active drag")
+		}
+		primCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: 1, Button: core.PointerButtonNone}
+		if !comp.handlePointerCancel(primCancel) || comp.dragPtr.active || comp.interact.Peek().drag != dragNone {
+			t.Fatal("matching primary PointerCancel did not clear drag")
+		}
+		comp.dragPtr = activePointer{active: true, id: 1, typ: core.PointerMouse, gen: 9}
+		comp.interact.Set(xyInteractState{drag: dragActive})
+		if !comp.loseDrag(9) || comp.dragPtr.active || comp.interact.Peek().drag != dragNone {
+			t.Fatal("matching loseDrag did not clear drag")
+		}
+	})
+
+	t.Run("legend_rejection_ownership_cancel_and_stale_gen", func(t *testing.T) {
+		comp := newXYComponentForTest()
+		m := resolveChart(t, Line(S("a", []float64{1}), S("b", []float64{2})))
+		down := core.PointerEvent{
+			Phase:         core.PointerDown,
+			Type:          core.PointerMouse,
+			PointerID:     1,
+			Button:        core.PointerButtonPrimary,
+			LocalPosition: core.Point{X: 4, Y: 4},
+			TargetSize:    core.Size{Width: 40, Height: 20},
+		}
+		if comp.handleLegendPointer(nil, m, 0, down) || comp.pressedLeg != -1 || comp.legendPtr.active {
+			t.Fatal("rejected legend capture left stale state")
+		}
+		// Unrelated PointerUp with no press must return false and not toggle.
+		up := down
+		up.Phase = core.PointerUp
+		if comp.handleLegendPointer(nil, m, 0, up) {
+			t.Fatal("unrelated legend PointerUp should return false")
+		}
+
+		comp.pressedLeg = 0
+		comp.legendPtr = activePointer{active: true, id: 1, typ: core.PointerMouse, gen: 5}
+		if comp.handleLegendPointer(nil, m, 1, down) {
+			t.Fatal("second legend pointer down should be ignored while pressed")
+		}
+		foreignUp := up
+		foreignUp.PointerID = 2
+		if comp.handleLegendPointer(nil, m, 0, foreignUp) || comp.pressedLeg != 0 {
+			t.Fatal("foreign legend PointerUp cleared press")
+		}
+		if comp.handleLegendPointer(nil, m, 1, up) || comp.pressedLeg != 0 {
+			t.Fatal("wrong-index legend PointerUp cleared press")
+		}
+		secCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: 1, Button: core.PointerButtonSecondary}
+		if comp.handleLegendPointer(nil, m, 0, secCancel) || comp.pressedLeg != 0 {
+			t.Fatal("secondary legend PointerCancel cleared press")
+		}
+		if comp.loseLegend(0, 4) || comp.loseLegend(1, 5) || comp.pressedLeg != 0 {
+			t.Fatal("stale or mismatched loseLegend cleared press")
+		}
+		primCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: 1, Button: core.PointerButtonNone}
+		if !comp.handleLegendPointer(nil, m, 0, primCancel) || comp.pressedLeg != -1 || comp.legendPtr.active {
+			t.Fatal("matching legend PointerCancel did not clear press")
+		}
+		comp.pressedLeg = 1
+		comp.legendPtr = activePointer{active: true, id: 1, typ: core.PointerMouse, gen: 6}
+		if !comp.loseLegend(1, 6) || comp.pressedLeg != -1 || comp.legendPtr.active {
+			t.Fatal("matching loseLegend did not clear press")
+		}
+	})
+
+	t.Run("pie_rejection_ownership_cancel_and_stale_gen", func(t *testing.T) {
+		pc := newPieComponentForTest()
+		clicked := 0
+		pm, err := Pie(Slice("a", 50), Slice("b", 50)).OnClick(func(*core.Cx, Hover) { clicked++ }).freeze().resolve(core.LightTheme(), defaultStringSetData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		down := core.PointerEvent{
+			Phase:         core.PointerDown,
+			Type:          core.PointerTouch,
+			PointerID:     3,
+			Button:        core.PointerButtonPrimary,
+			LocalPosition: core.Point{X: 120, Y: 100},
+			TargetSize:    core.Size{Width: 200, Height: 200},
+		}
+		if pc.handlePointerDown(nil, pm, down) || pc.pressPtr.active || pc.interact.Peek().press != pressNone {
+			t.Fatal("rejected pie capture left stale state")
+		}
+		pc.pressPtr = activePointer{active: true, id: 3, typ: core.PointerTouch, gen: 11}
+		pc.interact.Set(pieInteractState{press: pressActive, downX: 120, downY: 100})
+
+		foreign := down
+		foreign.PointerID = 4
+		foreign.Phase = core.PointerMove
+		if pc.handlePointerMove(pm, foreign) {
+			t.Fatal("foreign pie pointer move should be ignored")
+		}
+		foreign.Phase = core.PointerUp
+		if pc.handlePointerUp(nil, pm, foreign) || !pc.pressPtr.active {
+			t.Fatal("foreign pie PointerUp interfered with active press")
+		}
+		secCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerTouch, PointerID: 3, Button: core.PointerButtonSecondary}
+		if pc.handlePointerCancel(secCancel) || pc.interact.Peek().press != pressActive {
+			t.Fatal("secondary pie PointerCancel cancelled active press")
+		}
+		if pc.losePress(10) || !pc.pressPtr.active {
+			t.Fatal("stale pie losePress cleared active press")
+		}
+		primCancel := core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerTouch, PointerID: 3, Button: core.PointerButtonNone}
+		if !pc.handlePointerCancel(primCancel) || pc.pressPtr.active || pc.interact.Peek().press != pressNone {
+			t.Fatal("matching pie PointerCancel did not clear press")
+		}
+		pc.pressPtr = activePointer{active: true, id: 3, typ: core.PointerTouch, gen: 12}
+		pc.interact.Set(pieInteractState{press: pressCancelled, downX: 120, downY: 100})
+		up := down
+		up.Phase = core.PointerUp
+		if !pc.handlePointerUp(nil, pm, up) || clicked != 0 || pc.interact.Peek().press != pressNone {
+			t.Fatalf("cancelled pie PointerUp triggered click=%d press=%v", clicked, pc.interact.Peek().press)
+		}
+		pc.pressPtr = activePointer{active: true, id: 3, typ: core.PointerTouch, gen: 13}
+		pc.interact.Set(pieInteractState{press: pressActive})
+		if !pc.losePress(13) || pc.pressPtr.active || pc.interact.Peek().press != pressNone {
+			t.Fatal("matching pie losePress did not clear press")
+		}
+	})
+}
+
+func TestStalePlotCachePieRadiiAndNonFiniteAnchors(t *testing.T) {
+	t.Run("xy_plot_cache_requires_matching_model", func(t *testing.T) {
+		ends1 := times(t0.Add(time.Minute), time.Minute, 2)
+		ends2 := times(t0.Add(5*time.Minute), time.Minute, 2)
+		m1 := resolveChart(t, XY().XTime(times(t0, time.Minute, 2)).Layers(Bars(S("a", []float64{1, 2})).Until(ends1)))
+		m2 := resolveChart(t, XY().XTime(times(t0, time.Minute, 2)).Layers(Bars(S("a", []float64{1, 2})).Until(ends2)))
+		comp := newXYComponentForTest()
+		p1 := m1.layoutAnchor(300, 200, padMetricsState{})
+		comp.lastPlot = p1
+		comp.lastPlotModel = m1
+
+		if got := comp.plotForEvent(m1, core.Size{Width: 300, Height: 200}); got != p1 {
+			t.Fatal("expected matching model to reuse cached plot")
+		}
+		if got := comp.plotForEvent(m2, core.Size{Width: 300, Height: 200}); got == p1 {
+			t.Fatal("stale cached plot reused for a different model")
+		}
+		st := xyInteractState{hovering: true, hoverIdx: 0, ax: p1.px[0] + 1}
+		if ends := comp.resolveClickEnds(m2, 0, st); !slices.Equal(ends, m2.endTimes) {
+			t.Fatalf("resolveClickEnds reused stale model buckets: %v, want %v", ends, m2.endTimes)
+		}
+		if ends := comp.resolveClickEnds(m1, 0, st); !slices.Equal(ends, ends1) {
+			t.Fatalf("resolveClickEnds missed matching model bucket: %v, want %v", ends, ends1)
+		}
+	})
+
+	t.Run("pie_indexAt_recomputes_radii_and_rejects_zero_radius", func(t *testing.T) {
+		solid, err := Pie(Slice("a", 100)).freeze().resolve(core.LightTheme(), defaultStringSetData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		donut, err := Pie(Slice("a", 100)).Donut(0.5).freeze().resolve(core.LightTheme(), defaultStringSetData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if idx, ok := solid.indexAt(200, 200, 100, 100); !ok || idx != 0 {
+			t.Fatalf("solid center hit = (%d, %v), want (0, true)", idx, ok)
+		}
+		if idx, ok := donut.indexAt(200, 200, 100, 100); ok || idx != -1 {
+			t.Fatalf("donut hole hit = (%d, %v), want (-1, false)", idx, ok)
+		}
+		if idx, ok := donut.indexAt(200, 200, 170, 100); !ok || idx != 0 {
+			t.Fatalf("donut ring hit = (%d, %v), want (0, true)", idx, ok)
+		}
+		for _, sz := range [][2]float32{{0, 100}, {100, 0}, {4, 4}} {
+			if idx, ok := solid.indexAt(sz[0], sz[1], sz[0]/2, sz[1]/2); ok || idx != -1 {
+				t.Fatalf("zero-radius pie (%v) hit = (%d, %v)", sz, idx, ok)
+			}
+		}
+	})
+
+	t.Run("non_finite_tooltip_anchors_rejected", func(t *testing.T) {
+		xy := resolveChart(t, Line(S("a", []float64{10, 20})))
+		box := plotBoxState{rect: core.Rect{Width: 300, Height: 200}, valid: true}
+		if _, _, ok := xy.tooltipAnchor(xyInteractState{hovering: true, ax: float32(math.NaN()), ay: 10}, 0, box, padMetricsState{}); ok {
+			t.Fatal("XY accepted NaN hover anchor")
+		}
+		if _, _, ok := xy.tooltipAnchor(xyInteractState{hovering: true, ax: 10, ay: float32(math.Inf(1))}, 0, box, padMetricsState{}); ok {
+			t.Fatal("XY accepted +Inf hover anchor")
+		}
+		nanBox := plotBoxState{rect: core.Rect{Width: float32(math.NaN()), Height: 200}, valid: true}
+		if _, _, ok := xy.tooltipAnchor(xyInteractState{keyed: true, keyIdx: 0}, 0, nanBox, padMetricsState{}); ok {
+			t.Fatal("XY accepted NaN keyed anchor")
+		}
+
+		pm, err := Pie(Slice("a", 10)).freeze().resolve(core.LightTheme(), defaultStringSetData)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, ok := pm.tooltipAnchor(pieInteractState{hovering: true, ax: float32(math.NaN()), ay: 10}, 0, box); ok {
+			t.Fatal("Pie accepted NaN hover anchor")
+		}
+		if _, _, ok := pm.tooltipAnchor(pieInteractState{hovering: true, ax: 10, ay: float32(math.Inf(-1))}, 0, box); ok {
+			t.Fatal("Pie accepted -Inf hover anchor")
+		}
+		if _, _, ok := pm.tooltipAnchor(pieInteractState{keyed: true, keyIdx: 0}, 0, nanBox); ok {
+			t.Fatal("Pie accepted NaN keyed anchor")
 		}
 	})
 }
 
 func newXYComponentForTest() *xyComponent {
 	return &xyComponent{
-		interact:   core.NewState(xyInteractState{}),
-		hidden:     core.NewCustomState(hiddenState{}, hiddenStateEqual),
-		plotBox:    core.NewState(plotBoxState{}),
-		padMetrics: core.NewState(padMetricsState{}),
-		rootRef:    core.NewRef(),
-		plotRef:    core.NewRef(),
-		pressedLeg: -1,
+		interact:     core.NewState(xyInteractState{}),
+		hidden:       core.NewCustomState(hiddenState{}, hiddenStateEqual),
+		plotBox:      core.NewState(plotBoxState{}),
+		padMetrics:   core.NewState(padMetricsState{}),
+		rootRef:      core.NewRef(),
+		plotRef:      core.NewRef(),
+		tipAnchorRef: core.NewRef(),
+		pressedLeg:   -1,
 	}
 }
 
 func newPieComponentForTest() *pieComponent {
 	return &pieComponent{
-		interact: core.NewState(pieInteractState{}),
-		plotBox:  core.NewState(plotBoxState{}),
-		rootRef:  core.NewRef(),
-		plotRef:  core.NewRef(),
+		interact:     core.NewState(pieInteractState{}),
+		plotBox:      core.NewState(plotBoxState{}),
+		rootRef:      core.NewRef(),
+		plotRef:      core.NewRef(),
+		tipAnchorRef: core.NewRef(),
 	}
 }
 

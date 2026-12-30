@@ -2,6 +2,7 @@ package chart
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -178,5 +179,41 @@ func TestBarExtremeCoordinatesFinite(t *testing.T) {
 	tp.px[0] = float32(math.NaN())
 	if _, _, ok := tp.bandX(0, tm.layers[0].ends); ok {
 		t.Fatal("bandX accepted NaN start coordinate")
+	}
+}
+
+func TestReversedTimeDomainBucketsAndWithHiddenEndTimes(t *testing.T) {
+	starts := []time.Time{t0, t0.Add(10 * time.Minute)}
+	ends1 := []time.Time{t0.Add(4 * time.Minute), t0.Add(14 * time.Minute)}
+	ends2 := []time.Time{t0.Add(8 * time.Minute), t0.Add(18 * time.Minute)}
+	c := XY().ID("rev-bars").
+		XTime(starts).
+		XTimeDomain(t0.Add(20*time.Minute), t0).
+		Padding(0, 0, 0, 0).
+		Layers(
+			Bars(S("first", []float64{1, 2})).Until(ends1),
+			Bars(S("second", []float64{3, 4})).Until(ends2),
+		)
+	_, p, m := render(t, c, 200, 100, drawState{index: -1})
+	// Under reversed domain, bucket 0 covers [t0, t0+4m] -> right side (x > px[0] is outside, x < px[0] is inside).
+	x0, x1, ok := p.barX(0, ends1)
+	if !ok {
+		t.Fatal("expected valid reversed bucket 0")
+	}
+	if got, hit := p.index(m, (x0+x1)/2, 50); !hit || got != 0 {
+		t.Fatalf("reversed bucket 0 midpoint hit = (%d, %v), want (0, true)", got, hit)
+	}
+
+	// Hiding first layer updates cp.endTimes to second layer's ends; hiding all sets nil.
+	if !slices.Equal(m.endTimes, ends1) {
+		t.Fatalf("initial endTimes = %v, want %v", m.endTimes, ends1)
+	}
+	onlySecond := m.withHidden([]bool{true, false})
+	if !slices.Equal(onlySecond.endTimes, ends2) {
+		t.Fatalf("after hiding first layer endTimes = %v, want %v", onlySecond.endTimes, ends2)
+	}
+	noneVisible := m.withHidden([]bool{true, true})
+	if noneVisible.endTimes != nil {
+		t.Fatalf("after hiding all bar layers endTimes = %v, want nil", noneVisible.endTimes)
 	}
 }

@@ -224,6 +224,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.addInhDirtyMask(inhAll)
 	p.tree.ids.dirty = true
 	p.tree.actionsDirty = true
+	p.syncFocusWithinChainIfNeeded()
 	return nil
 }
 

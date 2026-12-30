@@ -19,12 +19,12 @@ type styleSpec struct {
 }
 
 type stateStyleTable struct {
-	hover, focus, active, disabled, dragging, dragOver *resolvedStyle
+	hover, focusWithin, focus, active, disabled, dragging, dragOver *resolvedStyle
 }
 
 func (t *stateStyleTable) isEmpty() bool {
 	return t == nil ||
-		(t.hover == nil && t.focus == nil && t.active == nil &&
+		(t.hover == nil && t.focusWithin == nil && t.focus == nil && t.active == nil &&
 			t.disabled == nil && t.dragging == nil && t.dragOver == nil)
 }
 
@@ -41,6 +41,7 @@ func cloneStateTable(src *stateStyleTable) *stateStyleTable {
 		return &cp
 	}
 	dst.hover = cloneSlot(src.hover)
+	dst.focusWithin = cloneSlot(src.focusWithin)
 	dst.focus = cloneSlot(src.focus)
 	dst.active = cloneSlot(src.active)
 	dst.disabled = cloneSlot(src.disabled)
@@ -93,6 +94,7 @@ type stateSlotKind uint8
 
 const (
 	stateSlotHover stateSlotKind = iota
+	stateSlotFocusWithin
 	stateSlotFocus
 	stateSlotActive
 	stateSlotDisabled
@@ -104,6 +106,8 @@ func stateSlotPtr(t *stateStyleTable, kind stateSlotKind) **resolvedStyle {
 	switch kind {
 	case stateSlotHover:
 		return &t.hover
+	case stateSlotFocusWithin:
+		return &t.focusWithin
 	case stateSlotFocus:
 		return &t.focus
 	case stateSlotActive:
@@ -249,6 +253,7 @@ func (b *StyleBuilder) Apply(styles ...Style) *StyleBuilder {
 func (b *StyleBuilder) mergeStateTable(src *stateStyleTable) {
 	dst := b.ensureStates()
 	mergeStateSlot(&dst.hover, src.hover)
+	mergeStateSlot(&dst.focusWithin, src.focusWithin)
 	mergeStateSlot(&dst.focus, src.focus)
 	mergeStateSlot(&dst.active, src.active)
 	mergeStateSlot(&dst.disabled, src.disabled)
@@ -325,7 +330,7 @@ func (b *StyleBuilder) commitStateFunc(kind stateSlotKind, sub *StyleBuilder) *S
 }
 
 // Interaction state methods. Resolved precedence order:
-// Hover < Focus < Active < Disabled < Dragging < DragOver.
+// Hover < FocusWithin < Focus < Active < Disabled < Dragging < DragOver.
 
 // Hover merges style.core into the hover interaction state.
 func (b *StyleBuilder) Hover(style Style) *StyleBuilder {
@@ -335,6 +340,16 @@ func (b *StyleBuilder) Hover(style Style) *StyleBuilder {
 // HoverFunc edits the hover interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) HoverFunc(fn func(*StyleBuilder)) *StyleBuilder {
 	return b.applyStateFunc("HoverFunc", stateSlotHover, fn)
+}
+
+// FocusWithin merges style.core into the :focus-within interaction state.
+func (b *StyleBuilder) FocusWithin(style Style) *StyleBuilder {
+	return b.applyStateStyle("FocusWithin", stateSlotFocusWithin, style)
+}
+
+// FocusWithinFunc edits the :focus-within interaction state inline using a sealed sub-builder.
+func (b *StyleBuilder) FocusWithinFunc(fn func(*StyleBuilder)) *StyleBuilder {
+	return b.applyStateFunc("FocusWithinFunc", stateSlotFocusWithin, fn)
 }
 
 // Focus merges style.core into the focus interaction state.
@@ -1610,15 +1625,13 @@ func (b *StyleBuilder) Elevation(level Elevation) *StyleBuilder {
 	return b
 }
 
-// FocusRing controls whether the default focus ring is drawn when the element
-// has visible keyboard focus. Setting visible=false suppresses the ring, its
-// ink-bounds expansion, and its private redaction expansion without affecting
-// focusability or keyboard navigation. Passing true overrides an earlier
-// FocusRing(false) layer.
-func (b *StyleBuilder) FocusRing(visible bool) *StyleBuilder {
+// FocusRing controls how the system focus ring is drawn when this element or a
+// descendant holds visible keyboard focus (D4726 #2). Unknown values normalize
+// to FocusRingAuto.
+func (b *StyleBuilder) FocusRing(mode FocusRingMode) *StyleBuilder {
 	s := b.ensureWritable()
 	p := s.paintRareValues()
-	p.focusRingHidden = !visible
+	p.focusRingMode = normalizeFocusRingMode(mode)
 	s.setPaintRare(p)
 	s.set[1] |= sFocusRing
 	return b

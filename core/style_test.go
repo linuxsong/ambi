@@ -1236,41 +1236,52 @@ func TestStyleFocusRingAndTextRoleShorthand(t *testing.T) {
 		t.Parallel()
 		th := LightTheme()
 		base := NewStyle().Background(ColorSurface).Build()
-		hidden := NewStyle().FocusRing(false).Build()
-		shown := NewStyle().FocusRing(true).Build()
-		withShadowHidden := NewStyle().Shadow(BoxShadow{Blur: 4, Color: ColorBorder}).FocusRing(false).Build()
+		hidden := NewStyle().FocusRing(FocusRingNone).Build()
+		shown := NewStyle().FocusRing(FocusRingAuto).Build()
+		within := NewStyle().FocusRing(FocusRingWithin).Build()
+		invalid := NewStyle().FocusRing(FocusRingMode(99)).Build()
+		withShadowHidden := NewStyle().Shadow(BoxShadow{Blur: 4, Color: ColorBorder}).FocusRing(FocusRingNone).Build()
 
-		if base.spec.core.focusRingHidden() {
-			t.Fatal("default style must not hide focus ring")
+		if base.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("default style must resolve to FocusRingAuto")
 		}
-		if !hidden.spec.core.focusRingHidden() {
-			t.Fatal("FocusRing(false) must set focusRingHidden")
+		if hidden.spec.core.focusRingMode() != FocusRingNone {
+			t.Fatal("FocusRing(FocusRingNone) must set FocusRingNone")
 		}
-		if shown.spec.core.focusRingHidden() || shown.spec.core.set[1]&sFocusRing == 0 {
-			t.Fatal("FocusRing(true) must set sFocusRing with focusRingHidden=false")
+		if shown.spec.core.focusRingMode() != FocusRingAuto || shown.spec.core.set[1]&sFocusRing == 0 {
+			t.Fatal("FocusRing(FocusRingAuto) must set sFocusRing with FocusRingAuto")
+		}
+		if within.spec.core.focusRingMode() != FocusRingWithin {
+			t.Fatal("FocusRing(FocusRingWithin) must set FocusRingWithin")
+		}
+		if invalid.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("out-of-range FocusRingMode must normalize to FocusRingAuto")
 		}
 		if paintCompatible(&base.spec.core, &hidden.spec.core, th) {
 			t.Fatal("FocusRing change must not be paintCompatible (must trigger dirtySummary for inkBounds)")
 		}
 		if paintCompatible(&hidden.spec.core, &shown.spec.core, th) {
-			t.Fatal("FocusRing(false)->FocusRing(true) must not be paintCompatible")
+			t.Fatal("FocusRingNone->FocusRingAuto must not be paintCompatible")
+		}
+		if paintCompatible(&hidden.spec.core, &within.spec.core, th) {
+			t.Fatal("FocusRingNone->FocusRingWithin must not be paintCompatible")
 		}
 
-		// Layer override: FocusRing(false) followed by FocusRing(true) restores ring while preserving shadow.
+		// Layer override: FocusRingNone followed by FocusRingAuto restores ring while preserving shadow.
 		merged := NewStyle().Apply(withShadowHidden).Apply(shown).Build()
-		if merged.spec.core.focusRingHidden() {
-			t.Fatal("later FocusRing(true) must override earlier FocusRing(false)")
+		if merged.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("later FocusRingAuto must override earlier FocusRingNone")
 		}
 		if merged.spec.core.paintRareValues().shadow.Blur != 4 {
-			t.Fatalf("FocusRing(true) override clobbered shadow: %+v", merged.spec.core.paintRareValues().shadow)
+			t.Fatalf("FocusRingAuto override clobbered shadow: %+v", merged.spec.core.paintRareValues().shadow)
 		}
 
-		// Static Div with FocusRing(false) stays cold == nil.
+		// Static Div with FocusRingNone stays cold == nil.
 		tree := newTreeStore(NewApp())
 		pipe := newFramePipeline(tree, nil)
 		pipe.runSyncFrame(Div().Style(hidden), 200, 100, 1)
 		if root := tree.rootNode(); root == nil || root.cold != nil {
-			t.Fatalf("static Div().Style(FocusRing(false)) must keep cold == nil, got %+v", root)
+			t.Fatalf("static Div().Style(FocusRing(FocusRingNone)) must keep cold == nil, got %+v", root)
 		}
 	})
 

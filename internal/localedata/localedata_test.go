@@ -1,6 +1,7 @@
 package localedata_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -82,6 +83,13 @@ func TestNormalizeTagNumberSymbolsAndPreferences(t *testing.T) {
 			{"es-ES", localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 2}},
 			{"en-IN", localedata.NumberFormat{Decimal: ".", Grouping: ",", PrimaryGroup: 3, SecondaryGroup: 2, MinimumGroupingDigits: 1}},
 			{"fr-FR", localedata.NumberFormat{Decimal: ",", Grouping: "\u202f", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			// Boundary coverage for normalizeASCIITagInto stack buffer [64]byte:
+			// exact cap (64), cap+1 (65 -> NormalizeTag fallback), underscore/suffix, non-ASCII, and missing parent.
+			{"de-DE-x-" + strings.Repeat("a", 56), localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"de-DE-x-" + strings.Repeat("a", 57), localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"de_DE.UTF-8@numbers=latn", localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"DE-é", localedata.NumberFormat{Decimal: ",", Grouping: ".", PrimaryGroup: 3, SecondaryGroup: 3, MinimumGroupingDigits: 1}},
+			{"qaa-ZZ-X-" + strings.Repeat("A", 56), en},
 		}
 		for _, tc := range cases {
 			if got := localedata.NumberSymbols(tc.tag); got != tc.want {

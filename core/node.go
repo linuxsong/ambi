@@ -111,7 +111,7 @@ func kindTagName(k nodeKind) string {
 	}
 }
 
-type nodeFlags uint32
+type nodeFlags uint64
 
 const (
 	flagMounted            nodeFlags = 1 << iota // committed at least once
@@ -142,7 +142,7 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags.
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags; bit 32 is flagHasFocusWithin (D4726 Q8).
 )
 
 // flagHasDragOver marks a node currently highlighted as an active drag-over
@@ -155,6 +155,7 @@ const (
 	flagSelectableText    nodeFlags = 1 << 29 // TextElement.Selectable()
 	flagSelectionScope    nodeFlags = 1 << 30 // SelectionScope host
 	flagSelectionExcluded nodeFlags = 1 << 31 // SelectionExcluded barrier
+	flagHasFocusWithin    nodeFlags = 1 << 32 // self or non-overlay descendant currently holds focus (D4726 Q8)
 )
 
 func isFocusEligibleNode(n *RenderNode) bool {
@@ -174,8 +175,8 @@ type RenderNode struct {
 
 	// Value-only hot block (zero pointers).
 	id          NodeID
-	layoutID    layout.NodeID
 	flags       nodeFlags
+	layoutID    layout.NodeID
 	dirty       dirtyFlags
 	kind        nodeKind
 	sub         subtreeFlags

@@ -332,6 +332,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	if activeFlags&flagHasHover != 0 {
 		applyCursorAndDisplay(st.hover, cursor, hasCursor, hasDisp, hidden)
 	}
+	if activeFlags&flagHasFocusWithin != 0 {
+		applyCursorAndDisplay(st.focusWithin, cursor, hasCursor, hasDisp, hidden)
+	}
 	if activeFlags&flagHasFocus != 0 {
 		applyCursorAndDisplay(st.focus, cursor, hasCursor, hasDisp, hidden)
 	}
@@ -409,6 +412,7 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 		return cursor, hasCursor, hasDisp, hidden
 	}
 	applyChainCursorStateSlot(c, activeFlags, flagHasHover, stateSlotHover, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasFocusWithin, stateSlotFocusWithin, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasActive, stateSlotActive, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, &cursor, &hasCursor, &hasDisp, &hidden)

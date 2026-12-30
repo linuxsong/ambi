@@ -1314,7 +1314,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.popPresentedClip()
 		sc.PopClip()
 	}
-	if focusRingVisibleFor(n, nodeTheme, p.focusVisible()) {
+	if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		ringBounds := toSceneRect(expandRect(n.bounds, focusRingWidth))
 		ringRadii := expandRadii(radii, focusRingWidth)
 		sc.AddQuad(scene.Quad{
@@ -1440,7 +1440,7 @@ func (p *framePipeline) paintTransparentHostFocusRing(
 	viewport Rect,
 	exemptPrivacy bool,
 ) {
-	if parentOpacity <= 0 || !focusRingActiveFor(n, nodeTheme, p.focusVisible()) {
+	if parentOpacity <= 0 || !focusRingActiveFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		return
 	}
 	u := nodeVisualUnionBounds(n)
@@ -1588,6 +1588,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
 	}
+	p.syncFocusWithinChainIfNeeded()
 	ov := enclosingOverlay(n)
 	if ov != nil {
 		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {

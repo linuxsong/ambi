@@ -729,6 +729,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			p.win.ensurePreFrameFocusSnapshot(p.tree)
 		}
 		forceStyle := st.forceStyleAndLayout && !st.oracleStyleDone
+		p.syncFocusWithinChainIfNeeded()
 		prevRounds := p.frameRecoveryRounds
 		p.runStylePhaseTx(root, st.baseTheme, st.baseDir, forceStyle, st)
 		if p.frameRecoveryRounds != prevRounds {
@@ -1637,6 +1638,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		}
 	}
 	ov.ovDirty &^= ovDirtySpec | ovDirtyContent | ovDirtySubReconcile
+	p.syncFocusWithinChainIfNeeded()
 	return true, false
 }
 
@@ -2163,6 +2165,7 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		ovNode.children = nil
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
+		p.syncFocusWithinChainIfNeeded()
 	}
 	if wasActive || wasReady {
 		p.tree.removeOverlayID(ovNode.id)

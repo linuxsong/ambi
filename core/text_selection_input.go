@@ -270,9 +270,12 @@ func (r *inputRouter) cancelRejectedReadOnlyPointerGesture(sess *pointerSession,
 	if sess == nil {
 		return
 	}
-	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, btn, pos, 0)
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, btn, pos)
 	if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
 		sess.secondary.suppressCanceledGesture(mask)
+	}
+	if sess.typ == PointerPen && visibleButtons(sess) == 0 {
+		sess.implicitChain = nil
 	}
 	if sess.typ == PointerTouch && len(sess.implicitChain) > 0 {
 		leaves, _ := r.collectLeaves(nil, nil, sess.id, sess.typ, sess.primary, 0, pos, sess.implicitChain)
@@ -331,7 +334,7 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 		return
 	}
 	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
-	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position, 0)
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
 	gen := r.installReadOnlySelectionCapture(sess, ro.scopeID, ev.Button)
 
 	unit := roSelectChar
@@ -445,7 +448,6 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 }
 
 func (r *inputRouter) cancelAndSuppressButtonsForLinkPromotion(sess *pointerSession, owningBtn PointerButton, pos Point) {
-	var canceledMask PointerButtons
 	owningIdx := -1
 	for b := range sess.presses {
 		btn := PointerButtonPrimary + PointerButton(b)
@@ -453,17 +455,14 @@ func (r *inputRouter) cancelAndSuppressButtonsForLinkPromotion(sess *pointerSess
 			owningIdx = b
 			continue
 		}
-		r.cancelDownNotifiedForReadOnlyCapture(sess, b, btn, pos, canceledMask)
+		r.cancelDownNotifiedForReadOnlyCapture(sess, b, btn, pos)
 		r.clearPressSlot(sess, b)
-		if mask, ok := btn.Mask(); ok {
-			canceledMask |= mask
-			if sess.downButtons&mask != 0 {
-				sess.secondary.suppressCanceledGesture(mask)
-			}
+		if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
+			sess.secondary.suppressCanceledGesture(mask)
 		}
 	}
 	if owningIdx >= 0 {
-		r.cancelDownNotifiedForReadOnlyCapture(sess, owningIdx, owningBtn, pos, canceledMask)
+		r.cancelDownNotifiedForReadOnlyCapture(sess, owningIdx, owningBtn, pos)
 	}
 }
 

@@ -379,6 +379,9 @@ func (r *inputRouter) clearSessionCapture(sess *pointerSession, reason captureCl
 			if mask, ok := capInfo.owningBtn.Mask(); ok && sess.downButtons&mask != 0 {
 				sess.secondary.suppressCanceledGesture(mask)
 			}
+			if sess.typ == PointerPen && visibleButtons(sess) == 0 {
+				sess.implicitChain = nil
+			}
 		}
 	}
 	return capInfo, true
@@ -403,13 +406,7 @@ func (r *inputRouter) clearActiveReadOnlySelectionCapture() {
 	}
 }
 
-func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(
-	sess *pointerSession,
-	btnIdx int,
-	btn PointerButton,
-	pos Point,
-	extraExcluded PointerButtons,
-) {
+func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(sess *pointerSession, btnIdx int, btn PointerButton, pos Point) {
 	if sess == nil || btnIdx < 0 || btnIdx >= len(sess.presses) {
 		return
 	}
@@ -417,7 +414,7 @@ func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(
 	if len(press.downNotified) == 0 {
 		return
 	}
-	remButtons := visibleButtons(sess) &^ extraExcluded
+	remButtons := visibleButtons(sess)
 	if mask, ok := btn.Mask(); ok {
 		remButtons &^= mask
 	}
@@ -1014,6 +1011,9 @@ func visibleButtons(s *pointerSession) PointerButtons {
 	return s.downButtons &^ (s.secondary.consumedOutsideButtons | s.secondary.suppressedMoveButtons)
 }
 
+// isFullyConsumedOutside reports whether every currently held button on an
+// uncaptured session is hidden from visibleButtons (either consumedOutsideButtons
+// or suppressedMoveButtons).
 func isFullyConsumedOutside(s *pointerSession) bool {
 	return s != nil && !s.capture.isActive() && s.downButtons != 0 && visibleButtons(s) == 0
 }
@@ -1525,7 +1525,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	// Step 6: captured down path clears any stale consumed mask for this button.
 	if sess.capture.isActive() {
 		sess.secondary.consumedOutsideButtons &^= mask
-		r.handleCapturedDown(sessIdx, btnIdx, mask, ev)
+		r.handleCapturedDown(sessIdx, btnIdx, mask, prevVisibleButtons, ev)
 		return
 	}
 
@@ -1717,11 +1717,10 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 	r.win.setPendingFocus(pendingFocusIntent{kind: focusIntentBlur, source: focusSourcePointer})
 }
 
-func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
+func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask, prevVisibleButtons PointerButtons, ev PointerEvent) {
 	sess := &r.pointers[sessIdx]
 	isReadOnly := sess.capture.isReadOnlySelection()
 	capTarget := sess.capture.targetID
-	priorDown := sess.downButtons
 	sess.downButtons |= mask
 	sess.secondary.clearPending(ev.Button)
 	clearSessionPendingReadOnlyLinkForButton(sess, ev.Button)
@@ -1732,7 +1731,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 			sess.secondary.clearSuppressed(mask)
 			return
 		}
-		if priorDown&mask == 0 {
+		if prevVisibleButtons&mask == 0 {
 			// Secondary/chorded presses absorbed under read-only capture never deliver
 			// PointerDown to underlying nodes, so suppress their matching Move/Up even
 			// if the primary capture ends first.
@@ -1788,7 +1787,7 @@ func (r *inputRouter) prepareUnCapturedDownChain(ev PointerEvent, prevButtons Po
 		}
 		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
 	}
-	if ev.Type == PointerPen && len(r.pointers[sessIdx].implicitChain) > 0 {
+	if ev.Type == PointerPen && prevButtons != 0 && len(r.pointers[sessIdx].implicitChain) > 0 {
 		return r.copyNodeChain(r.pointers[sessIdx].implicitChain, buf), true
 	}
 	rawHit := hitTestTree(r.tree(), ev.Position)
@@ -2105,11 +2104,11 @@ func (r *inputRouter) afterNonTouchUp(ev PointerEvent) {
 		return
 	}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
+	if ev.Type == PointerPen && sessIdx >= 0 && visibleButtons(&r.pointers[sessIdx]) == 0 {
+		r.pointers[sessIdx].implicitChain = nil
+	}
 	if sessIdx >= 0 && r.pointers[sessIdx].downButtons != 0 && visibleButtons(&r.pointers[sessIdx]) == 0 {
 		return
-	}
-	if ev.Type == PointerPen && sessIdx >= 0 && r.pointers[sessIdx].downButtons == 0 {
-		r.pointers[sessIdx].implicitChain = nil
 	}
 	if ev.Type == PointerMouse || (ev.Type == PointerPen && (sessIdx < 0 || r.pointers[sessIdx].downButtons == 0)) {
 		var buttons PointerButtons
@@ -3224,7 +3223,7 @@ func (r *inputRouter) preInterruptPresentedScrollbarScroll(ev PointerEvent) {
 	}
 	if capIdx := r.findSessionIdx(ev.PointerID, ev.Type); capIdx >= 0 {
 		s := &r.pointers[capIdx]
-		if s.capture.isActive() || s.downButtons != 0 || visibleButtons(s) != 0 {
+		if s.capture.isActive() || s.secondary.consumedOutsideButtons != 0 || visibleButtons(s) != 0 {
 			return
 		}
 	}

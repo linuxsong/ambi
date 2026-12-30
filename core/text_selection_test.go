@@ -7356,7 +7356,38 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 			t.Fatalf("Counterexample A2 EditableText focus failed: got=%d want=%d", hcA.FocusedNode(), edA.id)
 		}
 
-		// A3: Click scrollbar track with fresh Primary while Secondary stays suppressed -> scrolls cleanly.
+		// A3: Queue programmatic ScrollTo then click presented scrollbar thumb with fresh Primary
+		// while Secondary stays suppressed -> preInterruptPresentedScrollbarScroll must interrupt the
+		// queued ScrollTo BEFORE logical flush (settled=true, settledOK=false, offsetY stays 0)
+		// and start dragging the thumb cleanly.
+		ptThumb := Point{X: svA.bounds.X + svA.bounds.Width - 4, Y: svA.bounds.Y + 6}
+		var scrollSettled, scrollSettledOK bool
+		svCtrl.ScrollTo(&Cx{app: hcA.win.app, win: hcA.win}, Point{Y: 200}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) {
+				scrollSettled = true
+				scrollSettledOK = ok
+			},
+		})
+		if len(hcA.win.scroll.commands) == 0 {
+			t.Fatal("Counterexample A3 precondition failed: expected queued ScrollTo command")
+		}
+		roSendPointer(hcA, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptThumb,
+		})
+		if !hcA.win.scroll.drag.active() || svA.scrollCold().offset.Y != 0 {
+			t.Fatalf("Counterexample A3 thumb down after pre-interrupt failed: drag=%v offsetY=%v",
+				hcA.win.scroll.drag.active(), svA.scrollCold().offset.Y)
+		}
+		roSendPointer(hcA, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptThumb,
+		})
+		hcA.Settle()
+		if !scrollSettled || scrollSettledOK || svA.scrollCold().offset.Y != 0 {
+			t.Fatalf("Counterexample A3 queued ScrollTo(200) was not pre-interrupted: settled=%v ok=%v offsetY=%v (want true/false/0)",
+				scrollSettled, scrollSettledOK, svA.scrollCold().offset.Y)
+		}
 		roSendPointer(hcA, PointerEvent{
 			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
 			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptTrack,
@@ -7368,6 +7399,30 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		hcA.Settle()
 		if svA.scrollCold().offset.Y <= 0 {
 			t.Fatalf("Counterexample A3 scrollbar track page failed: offsetY=%v", svA.scrollCold().offset.Y)
+		}
+		// Control: when a button is held via consumedOutsideButtons != 0, preInterruptPresentedScrollbarScroll
+		// must return early without interrupting the queued ScrollTo.
+		sessA.secondary.consumedOutsideButtons |= PointerButtonsSecondary
+		var ctrlSettled, ctrlSettledOK bool
+		svCtrl.ScrollTo(&Cx{app: hcA.win.app, win: hcA.win}, Point{Y: 0}, ScrollOptions{
+			OnSettled: func(_ *Cx, ok bool) {
+				ctrlSettled = true
+				ctrlSettledOK = ok
+			},
+		})
+		roSendPointer(hcA, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptThumb,
+		})
+		roSendPointer(hcA, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptThumb,
+		})
+		hcA.Settle()
+		sessA.secondary.consumedOutsideButtons &^= PointerButtonsSecondary
+		if !ctrlSettled || !ctrlSettledOK || svA.scrollCold().offset.Y != 0 {
+			t.Fatalf("Counterexample A3 consumedOutside guard unexpectedly interrupted ScrollTo(0): settled=%v ok=%v offsetY=%v",
+				ctrlSettled, ctrlSettledOK, svA.scrollCold().offset.Y)
 		}
 
 		// A4: Drag selectable text with fresh Primary while Secondary stays suppressed -> selects cleanly.
@@ -7588,7 +7643,7 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 	t.Run("R3_P1_4_RetireSessionCaptureFallbackDirectHit", func(t *testing.T) {
 		// Directly construct a desynchronized state (active captureReadOnlySelection with stale drag,
 		// bypassing evolveLiveReadOnlySelectionDrag) and invoke retireOnCommit so retireSessionCapture's
-		// !alive fallback path (input_router.go:2842) is genuinely executed and verified.
+		// !alive fallback path (captureClearRetireCommit) is genuinely executed and verified.
 		hc := newROSelHC(
 			SelectionScope(Div(
 				Text("RetireFallbackBody").ID("r3_p14_ret_body").Style(NewStyle().Width(180).Height(26).Build()),
@@ -7707,6 +7762,218 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 				t.Fatalf("R3 P2 (%s): Shift+Right on empty scope failed to clear prior scope selection", tc.name)
 			}
 		}
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("R4_PenImplicitChainAlignmentAndConsumedOutsideDuplicateDown", func(t *testing.T) {
+		// Pen Counterexample A: RO capture chords Secondary -> release Primary (afterNonTouchUp clears
+		// Pen implicitChain because visibleButtons==0) -> pen tip taps external Button and EditableText
+		// while Secondary stays suppressed -> must hit new targets via fresh hitTestTree (not stale chain).
+		var btnClicks int
+		var secDownOnBtn int
+		editState := NewTextFieldState("PenEdit")
+		textHide := NewState("PenShrinkBody")
+		hc := newROSelHC(Func(func(cx *Cx) Element {
+			return Column(
+				SelectionScope(Div(
+					Text(textHide.Get(cx)).ID("r4_pen_txt").Style(NewStyle().Width(180).Height(24).Build()),
+				).ID("r4_pen_scope")),
+				SelectionScope(Div(
+					Text("ZeroInner").ID("r4_pen_zero").Style(NewStyle().Width(24).Height(24).BorderWidth(12).OverflowHidden().Build()),
+				).ID("r4_pen_zero_scope")),
+				Row(
+					Div(Text("ExtBtn")).ID("r4_pen_btn").Focusable(true).Style(NewStyle().Width(80).Height(24).Build()).
+						OnClick(func(*Cx) { btnClicks++ }).
+						OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							if ev.Phase == PointerDown && ev.Button == PointerButtonSecondary {
+								secDownOnBtn++
+							}
+							return false
+						}),
+					EditableText(EditableTextSpec{State: editState}).ID("r4_pen_edit").Style(NewStyle().Width(90).Height(24).Build()),
+				),
+			)
+		}), 240, 120, 1, true)
+		defer hc.Close()
+
+		penTxt := roLookupNode(t, hc, "r4_pen_txt")
+		penZero := roLookupNode(t, hc, "r4_pen_zero")
+		penBtn := roLookupNode(t, hc, "r4_pen_btn")
+		penEdit := roLookupNode(t, hc, "r4_pen_edit")
+		ptTxt := Point{X: penTxt.bounds.X + 8, Y: penTxt.bounds.Y + 10}
+		ptZero := Point{X: penZero.bounds.X + 12, Y: penZero.bounds.Y + 12}
+		ptBtn := Point{X: penBtn.bounds.X + 12, Y: penBtn.bounds.Y + 10}
+		ptEdit := Point{X: penEdit.bounds.X + 12, Y: penEdit.bounds.Y + 10}
+
+		// Pen A: RO capture -> chord Secondary -> release Primary -> tap external Button & EditableText.
+		const penID = PointerID(401)
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Clicks: 1, Position: ptTxt,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptTxt,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptTxt,
+		})
+		if idx := hc.win.input.findSessionIdx(penID, PointerPen); idx < 0 || len(hc.win.input.pointers[idx].implicitChain) != 0 {
+			t.Fatalf("Pen A: afterNonTouchUp must clear Pen implicitChain when visibleButtons==0")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptBtn,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptBtn,
+		})
+		hc.Settle()
+		if btnClicks != 1 || hc.FocusedNode() != uint64(penBtn.id) {
+			t.Fatalf("Pen A button click failed: clicks=%d focused=%d (want 1/%d)", btnClicks, hc.FocusedNode(), penBtn.id)
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptEdit,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptEdit,
+		})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(penEdit.id) {
+			t.Fatalf("Pen A EditableText focus failed: got=%d want=%d", hc.FocusedNode(), penEdit.id)
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsNone, Position: ptEdit,
+		})
+
+		// Pen B: Pen !hit.found rejected -> cancelRejectedReadOnlyPointerGesture clears Pen implicitChain ->
+		// pressing Secondary on external Button hits Button cleanly (not stale zero-inner chain).
+		secDownOnBtn = 0
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Clicks: 1, Position: ptZero,
+		})
+		if idx := hc.win.input.findSessionIdx(penID, PointerPen); idx < 0 || len(hc.win.input.pointers[idx].implicitChain) != 0 {
+			t.Fatalf("Pen B: cancelRejectedReadOnlyPointerGesture must clear Pen implicitChain when visibleButtons==0")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptBtn,
+		})
+		if secDownOnBtn != 1 {
+			t.Fatalf("Pen B Secondary on external Button = %d, want 1", secDownOnBtn)
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary, Position: ptBtn,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsNone, Position: ptBtn,
+		})
+
+		// Pen C: Pen RO capture cleared via destructive shrink (clearSessionCapture -> suppressCanceledGesture)
+		// clears Pen implicitChain -> pressing Secondary on external Button hits Button cleanly.
+		secDownOnBtn = 0
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Clicks: 1, Position: ptTxt,
+		})
+		textHide.Set("Hi")
+		hc.Settle()
+		if idx := hc.win.input.findSessionIdx(penID, PointerPen); idx < 0 || len(hc.win.input.pointers[idx].implicitChain) != 0 {
+			t.Fatalf("Pen C: clearSessionCapture must clear Pen implicitChain when visibleButtons==0")
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptBtn,
+		})
+		if secDownOnBtn != 1 {
+			t.Fatalf("Pen C Secondary on external Button = %d, want 1", secDownOnBtn)
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary, Position: ptBtn,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsNone, Position: ptBtn,
+		})
+
+		// Pen chord control: with a visible button still held (prevButtons != 0), Pen chord down
+		// at another coordinate reuses the active implicitChain (prepareUnCapturedDownChain true branch).
+		secDownOnBtn = 0
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Clicks: 1, Position: ptBtn,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerDown, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Clicks: 1, Position: ptEdit,
+		})
+		if secDownOnBtn != 1 {
+			t.Fatalf("Pen chord control (prevButtons!=0) did not reuse implicitChain for penBtn: secDownOnBtn=%d", secDownOnBtn)
+		}
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary, Position: ptEdit,
+		})
+		roSendPointer(hc, PointerEvent{
+			Phase: PointerUp, Type: PointerPen, PointerID: penID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsNone, Position: ptEdit,
+		})
+
+		// P2: Non-owning button previously hidden by consumedOutsideButtons receives duplicate PointerDown
+		// under active RO capture -> handleCapturedDown sees prevVisibleButtons&mask == 0 and suppresses its Move/Up.
+		var outerUps int
+		hcDup := newROSelHC(
+			Div(
+				SelectionScope(Div(Text("ConsumedDupBody").ID("r4_dup_body").Style(NewStyle().Width(160).Height(24).Build())).ID("r4_dup_scope")),
+			).ID("r4_dup_outer").OnPointer(func(_ *Cx, ev PointerEvent) bool {
+				if ev.Phase == PointerUp {
+					outerUps++
+				}
+				return false
+			}),
+			200, 80, 1, true,
+		)
+		defer hcDup.Close()
+		dupBody := roLookupNode(t, hcDup, "r4_dup_body")
+		ptDup := Point{X: dupBody.bounds.X + 8, Y: dupBody.bounds.Y + 10}
+		roSendMouseDown(hcDup, ptDup, ModifierNone, 1)
+		sessDup := roFindMouseSession(hcDup)
+		if sessDup == nil || !sessDup.capture.isReadOnlySelection() {
+			t.Fatal("P2 dup precondition failed: expected active RO capture")
+		}
+		// Secondary is down but hidden via consumedOutsideButtons (so prevVisibleButtons does NOT contain Secondary).
+		sessDup.downButtons |= PointerButtonsSecondary
+		sessDup.secondary.consumedOutsideButtons |= PointerButtonsSecondary
+		roSendPointer(hcDup, PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsPrimary | PointerButtonsSecondary, Position: ptDup,
+		})
+		if !sessDup.secondary.suppressedUpButtons.Has(PointerButtonSecondary) || !sessDup.secondary.suppressedMoveButtons.Has(PointerButtonSecondary) {
+			t.Fatalf("P2 dup: consumedOutside Secondary re-pressed under RO capture must be suppressed: up=%v move=%v",
+				sessDup.secondary.suppressedUpButtons, sessDup.secondary.suppressedMoveButtons)
+		}
+		roSendPointer(hcDup, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsSecondary, Position: ptDup,
+		})
+		roSendPointer(hcDup, PointerEvent{
+			Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+			Button: PointerButtonSecondary, Buttons: PointerButtonsNone, Position: ptDup,
+		})
+		if outerUps != 0 || sessDup.downButtons != 0 || sessDup.secondary.suppressedUpButtons != 0 || sessDup.secondary.suppressedMoveButtons != 0 {
+			t.Fatalf("P2 dup leaked up or left dirty state: outerUps=%d down=%v up=%v move=%v",
+				outerUps, sessDup.downButtons, sessDup.secondary.suppressedUpButtons, sessDup.secondary.suppressedMoveButtons)
+		}
+		hc.Settle()
 		assertNoVerifyErr(t, hc)
 	})
 }

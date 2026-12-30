@@ -403,7 +403,13 @@ func (r *inputRouter) clearActiveReadOnlySelectionCapture() {
 	}
 }
 
-func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(sess *pointerSession, btnIdx int, btn PointerButton, pos Point) {
+func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(
+	sess *pointerSession,
+	btnIdx int,
+	btn PointerButton,
+	pos Point,
+	extraExcluded PointerButtons,
+) {
 	if sess == nil || btnIdx < 0 || btnIdx >= len(sess.presses) {
 		return
 	}
@@ -411,7 +417,7 @@ func (r *inputRouter) cancelDownNotifiedForReadOnlyCapture(sess *pointerSession,
 	if len(press.downNotified) == 0 {
 		return
 	}
-	remButtons := visibleButtons(sess)
+	remButtons := visibleButtons(sess) &^ extraExcluded
 	if mask, ok := btn.Mask(); ok {
 		remButtons &^= mask
 	}
@@ -1005,19 +1011,11 @@ func visibleButtons(s *pointerSession) PointerButtons {
 	if s == nil {
 		return PointerButtonsNone
 	}
-	return s.downButtons &^ s.secondary.consumedOutsideButtons
+	return s.downButtons &^ (s.secondary.consumedOutsideButtons | s.secondary.suppressedMoveButtons)
 }
 
 func isFullyConsumedOutside(s *pointerSession) bool {
 	return s != nil && !s.capture.isActive() && s.downButtons != 0 && visibleButtons(s) == 0
-}
-
-func isFullySuppressedMove(s *pointerSession) bool {
-	if s == nil || s.capture.isActive() {
-		return false
-	}
-	vis := visibleButtons(s)
-	return vis != 0 && vis&^s.secondary.suppressedMoveButtons == 0
 }
 
 func (r *inputRouter) normalizeCanonicalPointerInput(ev PointerEvent) (PointerEvent, bool) {
@@ -1370,7 +1368,7 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 		r.handleScrollbarDragMove(ev)
 		return
 	}
-	if isFullyConsumedOutside(sess) || isFullySuppressedMove(sess) {
+	if isFullyConsumedOutside(sess) {
 		return
 	}
 	if ev.Pressure == 0 && ev.Buttons != 0 {
@@ -1473,7 +1471,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	// never leave orphaned sessions.
 	var capTargetID NodeID
 	var capActive bool
-	var prevDownButtons PointerButtons
+	var prevConsumedOutside PointerButtons
 	var prevVisibleButtons PointerButtons
 	capIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	if capIdx >= 0 {
@@ -1482,7 +1480,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 		if capActive {
 			capTargetID = s.capture.targetID
 		}
-		prevDownButtons = s.downButtons
+		prevConsumedOutside = s.secondary.consumedOutsideButtons
 		prevVisibleButtons = visibleButtons(s)
 	}
 
@@ -1494,7 +1492,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 
 	// Step 2: chord presses added while an uncaptured outside click is fully
 	// consumed are absorbed into the same consumed gesture (except context menu).
-	if !capActive && prevDownButtons != 0 && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) {
+	if !capActive && prevConsumedOutside != 0 && prevVisibleButtons == 0 && !r.isContextMenuTrigger(ev) {
 		r.recordConsumedOutsideDown(&r.pointers[capIdx], btnIdx, mask, ev, false)
 		return
 	}
@@ -1642,7 +1640,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 			r.syncInteractionFlags(ro.linkID)
 			return
 		}
-		if ro.blankHit && !clickTarget.Valid() {
+		if ro.blankHit && !clickTarget.Valid() && !r.win.textSel.drag.active {
 			r.clearEditableClickRecord()
 			r.win.clearTextSelection()
 		}
@@ -2107,11 +2105,8 @@ func (r *inputRouter) afterNonTouchUp(ev PointerEvent) {
 		return
 	}
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
-	if sessIdx >= 0 {
-		sess := &r.pointers[sessIdx]
-		if (sess.downButtons != 0 && visibleButtons(sess) == 0) || isFullySuppressedMove(sess) {
-			return
-		}
+	if sessIdx >= 0 && r.pointers[sessIdx].downButtons != 0 && visibleButtons(&r.pointers[sessIdx]) == 0 {
+		return
 	}
 	if ev.Type == PointerPen && sessIdx >= 0 && r.pointers[sessIdx].downButtons == 0 {
 		r.pointers[sessIdx].implicitChain = nil
@@ -3456,7 +3451,7 @@ func (r *inputRouter) reevaluateScrollbarHoverAfterSuppressionExit(id PointerID,
 		return
 	}
 	sess := &r.pointers[sessIdx]
-	if !sess.hasLastPos || sess.capture.isActive() || isFullyConsumedOutside(sess) || isFullySuppressedMove(sess) {
+	if !sess.hasLastPos || sess.capture.isActive() || isFullyConsumedOutside(sess) {
 		return
 	}
 	if typ == PointerPen && len(sess.implicitChain) > 0 {

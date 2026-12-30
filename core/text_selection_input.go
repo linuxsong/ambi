@@ -270,7 +270,7 @@ func (r *inputRouter) cancelRejectedReadOnlyPointerGesture(sess *pointerSession,
 	if sess == nil {
 		return
 	}
-	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, btn, pos)
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, btn, pos, 0)
 	if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
 		sess.secondary.suppressCanceledGesture(mask)
 	}
@@ -331,7 +331,7 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 		return
 	}
 	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
-	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position, 0)
 	gen := r.installReadOnlySelectionCapture(sess, ro.scopeID, ev.Button)
 
 	unit := roSelectChar
@@ -445,16 +445,25 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 }
 
 func (r *inputRouter) cancelAndSuppressButtonsForLinkPromotion(sess *pointerSession, owningBtn PointerButton, pos Point) {
+	var canceledMask PointerButtons
+	owningIdx := -1
 	for b := range sess.presses {
 		btn := PointerButtonPrimary + PointerButton(b)
-		r.cancelDownNotifiedForReadOnlyCapture(sess, b, btn, pos)
 		if btn == owningBtn {
+			owningIdx = b
 			continue
 		}
+		r.cancelDownNotifiedForReadOnlyCapture(sess, b, btn, pos, canceledMask)
 		r.clearPressSlot(sess, b)
-		if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
-			sess.secondary.suppressCanceledGesture(mask)
+		if mask, ok := btn.Mask(); ok {
+			canceledMask |= mask
+			if sess.downButtons&mask != 0 {
+				sess.secondary.suppressCanceledGesture(mask)
+			}
 		}
+	}
+	if owningIdx >= 0 {
+		r.cancelDownNotifiedForReadOnlyCapture(sess, owningIdx, owningBtn, pos, canceledMask)
 	}
 }
 
@@ -658,6 +667,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	var partBuf [selectionParticipantsInlineCap]*RenderNode
 	parts := collectScopeParticipants(w.pipeline.tree, scopeRoot, partBuf[:0])
 	if len(parts) == 0 {
+		w.clearTextSelection()
 		return true
 	}
 
@@ -673,11 +683,12 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 		focusOff = w.textSel.focus.offset
 		focusAff = w.textSel.focusAffinity
 		focusSoftEnd = w.textSel.focusSoftLineEnd
-		sameScope = anchor.nodeID.Valid() && focusIdx >= 0
+		sameScope = findParticipantIndex(parts, anchor.nodeID) >= 0 && focusIdx >= 0
 	}
 	if !sameScope {
 		firstIdx := firstNonEmptySelectionParticipant(parts)
 		if firstIdx < 0 {
+			w.clearTextSelection()
 			return true
 		}
 		anchor = makeReadOnlySelectionPoint(parts[firstIdx], 0)

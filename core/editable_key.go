@@ -260,7 +260,11 @@ func (w *Window) applyEditableSelectionMode(
 	nextSel = clampAndSnapSelection(state.text, nextSel)
 	changed := state.setSelectionInternal(nextSel, nextAff)
 	if keepPreferredX {
-		ec.setPreferredX(preferredX)
+		env := ec.resolvedSig.env
+		if !ec.resolved {
+			env = w.pipeline.textLayoutEnv(ec.textScaleFixed)
+		}
+		ec.setPreferredX(preferredX, env)
 	} else {
 		ec.clearPreferredX()
 	}

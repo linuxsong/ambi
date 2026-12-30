@@ -29,6 +29,44 @@ const FILE_ERR_DATA_TOO_LARGE = 5;
 const FILE_ERR_CLOSED = 6;
 const FILE_ERR_IO = 7;
 
+const MAX_AGENT_QUEUE_LEN = 256;
+const MAX_AGENT_CLOSE_QUEUE_LEN = 64;
+const MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_AGENT_SESSION_QUEUE_BYTES = 16 * 1024 * 1024;
+const MAX_AGENT_QUEUE_BYTES = 64 * 1024 * 1024;
+const MAX_AGENT_OUTBOUND_BYTES = 64 * 1024 * 1024;
+
+function utf8ByteLength(str) {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function isUTF8WithinLimit(str, limit) {
+  if (typeof str !== "string" || str.length > limit) return false;
+  if (str.length * 3 <= limit) return true;
+  return utf8ByteLength(str) <= limit;
+}
+
 const CLIP_RESULT_QUEUE_MAX = 64;
 const CLIP_RESULT_QUEUE_MAX_BYTES = 112 * 1024 * 1024;
 const CLIP_RESULT_PLACEHOLDER_EXTRA = 96;
@@ -64,6 +102,7 @@ const LIFECYCLE_UNLOAD = 3;
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
+const TEXT_COMMIT_FLAG_FROM_COMPOSITION = 1;
 const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
 const LOCALE_HEADER_SIZE = 16;
 const AX_ACTIVATE_PAYLOAD_SIZE = 2;
@@ -421,14 +460,14 @@ function isValidTextPreeditPacket(u8, pos) {
 
 function isValidTextCommitPacket(u8, pos) {
   if (u8.byteLength - pos < TEXT_COMMIT_HEADER_SIZE) return 0;
-  const reserved = u8[pos + 1];
+  const flags = u8[pos + 1];
   const dv = new DataView(u8.buffer, u8.byteOffset + pos, TEXT_COMMIT_HEADER_SIZE);
   const textLen = dv.getUint16(2, true);
   const reserved2 = dv.getUint16(6, true);
   const sessionGen = readSafeU64(dv, 8);
   const tsMs = dv.getFloat64(16, true);
   if (
-    reserved !== 0 || reserved2 !== 0 ||
+    (flags & ~TEXT_COMMIT_FLAG_FROM_COMPOSITION) !== 0 || reserved2 !== 0 ||
     textLen < 1 || textLen > MAX_TEXT_PAYLOAD_BYTES ||
     sessionGen < 1 ||
     !isFiniteRange(tsMs, 0, MAX_TIMESTAMP_MS)
@@ -653,6 +692,7 @@ export function createWorkerRuntime(deps = {}) {
   let callbacks = null;
   let clipboardHandler = null;
   let fileHandler = null;
+  let agentHandler = null;
   let fileAbortAllSent = false;
   let activeRafID = null;
   let initState = {};
@@ -680,6 +720,12 @@ export function createWorkerRuntime(deps = {}) {
   let edgeQueueBytes = 0;
   let pasteQueueCount = 0;
   let pasteQueueBytes = 0;
+  const agentQueue = [];
+  let agentNormalCount = 0;
+  let agentCloseCount = 0;
+  let agentQueueBytes = 0;
+  const agentSessionBytes = new Map();
+  const agentCloseSet = new Set();
   let draining = false;
   let drainScheduled = false;
 
@@ -704,6 +750,12 @@ export function createWorkerRuntime(deps = {}) {
     edgeQueueBytes = 0;
     pasteQueueCount = 0;
     pasteQueueBytes = 0;
+    agentQueue.length = 0;
+    agentNormalCount = 0;
+    agentCloseCount = 0;
+    agentQueueBytes = 0;
+    agentSessionBytes.clear();
+    agentCloseSet.clear();
   }
 
   function localStop() {
@@ -716,6 +768,7 @@ export function createWorkerRuntime(deps = {}) {
     callbacks = null;
     clipboardHandler = null;
     fileHandler = null;
+    agentHandler = null;
     workerFiles.clear();
     clearInbox();
     if (activeRafID !== null) {
@@ -764,6 +817,7 @@ export function createWorkerRuntime(deps = {}) {
       pendingPrefs !== null ||
       pendingAppearance !== null ||
       pendingLocale !== null ||
+      (agentQueue.length > 0 && agentHandler !== null) ||
       (edgeQueue.length > 0 && (edgeQueue[0].kind === "ctrl" || clipboardHandler !== null))
     );
   }
@@ -823,6 +877,19 @@ export function createWorkerRuntime(deps = {}) {
           pendingLocale = null;
           clipResultBurst = 0;
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (agentQueue.length > 0 && agentHandler !== null) {
+          const item = agentQueue.shift();
+          if (item.isClose) {
+            agentCloseCount -= 1;
+            agentCloseSet.delete(item.msg.connID);
+          } else {
+            agentNormalCount -= 1;
+            subAgentSessionBytes(item.msg.connID, item.bytes);
+          }
+          clipResultBurst = 0;
+          agentHandler(item.msg);
           continue;
         }
         if (edgeQueue.length === 0) {
@@ -1107,7 +1174,108 @@ export function createWorkerRuntime(deps = {}) {
         return;
       }
       fileHandler({ type: data.type, opID: data.opID, errCode: data.errCode });
+      return;
     }
+    if (data.type === "agentOpen" || data.type === "agentLine" || data.type === "agentClose") {
+      enqueueAgentMessage(data);
+    }
+  }
+
+  function subAgentSessionBytes(connID, bytes) {
+    if (bytes <= 0) return;
+    agentQueueBytes -= bytes;
+    if (agentQueueBytes < 0) agentQueueBytes = 0;
+    const prev = agentSessionBytes.get(connID) || 0;
+    const next = prev - bytes;
+    if (next <= 0) {
+      agentSessionBytes.delete(connID);
+    } else {
+      agentSessionBytes.set(connID, next);
+    }
+  }
+
+  function pushAgentClose(connID) {
+    if (agentCloseSet.has(connID) || agentCloseCount >= MAX_AGENT_CLOSE_QUEUE_LEN) {
+      return;
+    }
+    agentCloseSet.add(connID);
+    agentCloseCount += 1;
+    agentQueue.push({ msg: { type: "agentClose", connID }, isClose: true, bytes: 0 });
+    scheduleDrain();
+  }
+
+  function dropQueuedAgentSession(connID) {
+    let sawOpen = false;
+    let writeIdx = 0;
+    for (let i = 0; i < agentQueue.length; i += 1) {
+      const entry = agentQueue[i];
+      if (entry.msg.connID === connID) {
+        if (entry.msg.type === "agentOpen") sawOpen = true;
+        if (entry.isClose) {
+          agentCloseCount -= 1;
+          agentCloseSet.delete(connID);
+        } else {
+          agentNormalCount -= 1;
+          subAgentSessionBytes(connID, entry.bytes);
+        }
+        continue;
+      }
+      agentQueue[writeIdx] = entry;
+      writeIdx += 1;
+    }
+    agentQueue.length = writeIdx;
+    return sawOpen;
+  }
+
+  function enqueueAgentMessage(data) {
+    if (!isPositiveSafeInt(data.connID)) return;
+    const connID = data.connID;
+    if (data.type === "agentClose") {
+      if (agentHandler === null && dropQueuedAgentSession(connID)) {
+        return;
+      }
+      pushAgentClose(connID);
+      return;
+    }
+    let bytes = 0;
+    if (data.type === "agentLine") {
+      if (typeof data.line !== "string" || data.line.length > MAX_AGENT_LINE_BYTES) {
+        failClosedAgentSession(connID);
+        return;
+      }
+      bytes = utf8ByteLength(data.line);
+      if (bytes > MAX_AGENT_LINE_BYTES) {
+        failClosedAgentSession(connID);
+        return;
+      }
+    }
+    const sessBytes = agentSessionBytes.get(connID) || 0;
+    if (
+      agentNormalCount >= MAX_AGENT_QUEUE_LEN ||
+      bytes > MAX_AGENT_SESSION_QUEUE_BYTES - sessBytes ||
+      bytes > MAX_AGENT_QUEUE_BYTES - agentQueueBytes
+    ) {
+      failClosedAgentSession(connID);
+      return;
+    }
+    const msg = data.type === "agentLine"
+      ? { type: "agentLine", connID, line: data.line }
+      : { type: "agentOpen", connID };
+    agentQueue.push({ msg, isClose: false, bytes });
+    agentNormalCount += 1;
+    if (bytes > 0) {
+      agentQueueBytes += bytes;
+      agentSessionBytes.set(connID, sessBytes + bytes);
+    }
+    scheduleDrain();
+  }
+
+  function failClosedAgentSession(connID) {
+    dropQueuedAgentSession(connID);
+    if (agentHandler !== null) {
+      pushAgentClose(connID);
+    }
+    post({ type: "agentClose", connID });
   }
 
   function handleInboundFileDialogResult(data) {
@@ -1418,6 +1586,22 @@ export function createWorkerRuntime(deps = {}) {
       if (!isPositiveSafeInt(reqID)) return;
       post({ type: "fileWriteAbort", reqID });
     },
+    setAgentHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      agentHandler = typeof fn === "function" ? fn : null;
+      scheduleDrain();
+    },
+    agentSend(connID, line) {
+      if (hostDisposed || terminalSent || !isPositiveSafeInt(connID)) return false;
+      if (!isUTF8WithinLimit(line, MAX_AGENT_OUTBOUND_BYTES)) return false;
+      post({ type: "agentSend", connID, line });
+      return true;
+    },
+    agentClose(connID) {
+      if (hostDisposed || !isPositiveSafeInt(connID)) return;
+      dropQueuedAgentSession(connID);
+      post({ type: "agentClose", connID });
+    },
     showFatal(title, message) {
       if (terminalSent) return;
       post({
@@ -1528,6 +1712,7 @@ export function createWorkerRuntime(deps = {}) {
         activeGPUExecutorsSize: activeGPUExecutors.size,
         workerFilesCount: workerFiles.size,
         workerFilesBeforeStop,
+        agentQueueLen: agentQueue.length,
       };
     },
   };
@@ -1752,7 +1937,10 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           data.type === "fileDialogResult" ||
           data.type === "fileWriteOpenResult" ||
           data.type === "fileWriteChunkResult" ||
-          data.type === "fileWriteCommitResult"
+          data.type === "fileWriteCommitResult" ||
+          data.type === "agentOpen" ||
+          data.type === "agentLine" ||
+          data.type === "agentClose"
         )
       ) {
         runtime.enqueueStructuredMessage(data);

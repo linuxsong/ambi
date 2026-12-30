@@ -18,6 +18,51 @@ func eventGeometryNode(n *RenderNode) *RenderNode {
 	return firstVisualChild(n)
 }
 
+// nodeVisualUnionBounds computes the union of live, visible, non-overlay visual
+// descendant bounds in the same content coordinate space as n.
+func nodeVisualUnionBounds(n *RenderNode) Rect {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return Rect{}
+	}
+	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
+		return n.bounds
+	}
+	var out Rect
+	for _, ch := range n.children {
+		r := nodeVisualUnionBounds(ch)
+		if !r.Empty() {
+			out = out.Union(r)
+		}
+	}
+	return out
+}
+
+// nodeVisualUnionWindowRect computes the union of window-space visible rectangles
+// across all live, visible, non-overlay visual roots of n, respecting scroll
+// offsets and ancestor clips independently for each visual root.
+func nodeVisualUnionWindowRect(tree *treeStore, n *RenderNode) Rect {
+	if n == nil || n.flags&(flagDead|flagHidden) != 0 || n.isOverlayHost() {
+		return Rect{}
+	}
+	if !n.isTransparentHost() {
+		if n.opacity <= 0 {
+			return Rect{}
+		}
+		return nodeWindowVisibleRect(tree, n)
+	}
+	var out Rect
+	for _, ch := range n.children {
+		r := nodeVisualUnionWindowRect(tree, ch)
+		if !r.Empty() {
+			out = out.Union(r)
+		}
+	}
+	return out
+}
+
 func (w *Window) hitTest(pt Point) (NodeID, bool) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil || !isFinite(pt.X) || !isFinite(pt.Y) {
 		return 0, false
@@ -33,9 +78,10 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if t == nil {
 		return nil
 	}
+	scale := normalizeScale(t.presentedScale)
 	escapeModal, escapeCloseBtn := activeFaultEscapeCloseNode(t)
 	if escapeCloseBtn != nil && !nodeBlockedByOverlay(t, escapeModal) {
-		if hit := hitTestNode(t, escapeCloseBtn, pt); hit != nil {
+		if hit := hitTestNode(t, escapeCloseBtn, pt, newPhysEffectState(layerRootViewport(escapeCloseBtn), scale)); hit != nil {
 			return hit
 		}
 	}
@@ -52,7 +98,7 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 			children = overlayContentChildren(ovNode)
 		}
 		for _, ch := range slices.Backward(children) {
-			if hit := hitTestNode(t, ch, pt); hit != nil {
+			if hit := hitTestNode(t, ch, pt, newPhysEffectState(ovNode.clipRect, scale)); hit != nil {
 				return hit
 			}
 		}
@@ -63,10 +109,11 @@ func hitTestTree(t *treeStore, pt Point) *RenderNode {
 	if activeModalNode(t) != nil {
 		return nil
 	}
-	return hitTestNode(t, t.rootNode(), pt)
+	root := t.rootNode()
+	return hitTestNode(t, root, pt, newPhysEffectState(layerRootViewport(root), scale))
 }
 
-func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
+func hitTestNode(t *treeStore, n *RenderNode, pt Point, phys physEffectState) *RenderNode {
 	if n == nil || n.flags&(flagDead|flagHidden|flagIgnorePointer) != 0 || n.isOverlayHost() {
 		return nil
 	}
@@ -76,21 +123,19 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	if !n.hitExtent.Contains(pt) || !n.clipRect.Contains(pt) {
 		return nil
 	}
-	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
-		childPt := pt
-		if n.flags&flagScrollable != 0 {
-			if sc := n.scrollCold(); sc != nil {
-				var scale float32 = 1
-				if t != nil {
-					scale = normalizeScale(t.presentedScale)
-				}
-				childPt = childPt.Add(sc.presentedScrollShift(scale))
-			}
+	nextPhys, _, ok := phys.stepNode(n, nodeHasLiveMovingScale(n))
+	if !ok {
+		return nil
+	}
+	if es, er, effActive := nodeVisualEffect(n); effActive {
+		pt, ok = unmapPointByEffect(n, es, er, pt)
+		if !ok {
+			return nil
 		}
-		for _, ch := range slices.Backward(n.children) {
-			if hit := hitTestNode(t, ch, childPt); hit != nil {
-				return hit
-			}
+	}
+	if len(n.children) > 0 && (n.flags&flagClips == 0 || hitInnerClip(n, pt)) {
+		if hit := hitTestNodeChildren(t, n, pt, nextPhys); hit != nil {
+			return hit
 		}
 	}
 	if n.isTransparentHost() {
@@ -107,6 +152,28 @@ func hitTestNode(t *treeStore, n *RenderNode, pt Point) *RenderNode {
 	radii := resolvedRadii(rs, n.effectiveLayoutDir())
 	if pointInRoundedRect(n.bounds, radii, pt) {
 		return n
+	}
+	return nil
+}
+
+func hitTestNodeChildren(t *treeStore, n *RenderNode, pt Point, nextPhys physEffectState) *RenderNode {
+	childPhys, ok := nextPhys.stepScroll(n)
+	if !ok {
+		return nil
+	}
+	if isPinnedRowActive(n) {
+		return hitTestPinnedRow(t, n, pt, childPhys)
+	}
+	childPt := pt
+	if n.flags&flagScrollable != 0 {
+		if sc := n.scrollCold(); sc != nil {
+			childPt = childPt.Add(sc.presentedScrollShift(childPhys.basePhys))
+		}
+	}
+	for _, ch := range slices.Backward(n.children) {
+		if hit := hitTestNode(t, ch, childPt, childPhys); hit != nil {
+			return hit
+		}
 	}
 	return nil
 }

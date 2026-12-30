@@ -66,10 +66,14 @@ type FileHandle interface {
 type StreamFileDialogs interface {
 	// OpenFileHandles presents a file open dialog and delivers handles on the UI
 	// thread. User cancellation invokes done(nil, nil); abort or ctx cancellation
-	// invokes done(nil, ErrCanceled).
+	// invokes done(nil, ErrCanceled). Native backends must guard done with a
+	// per-request sync.Once so duplicate native triggers are silently suppressed
+	// and done executes at most once.
 	OpenFileHandles(ctx context.Context, opts OpenOptions, done func(handles []FileHandle, err error))
 	// SaveFileHandle presents a save dialog and delivers a write-only handle on
 	// the UI thread. User cancellation invokes done(nil, nil); abort or ctx
-	// cancellation invokes done(nil, ErrCanceled).
+	// cancellation invokes done(nil, ErrCanceled). Native backends must guard done
+	// with a per-request sync.Once so duplicate native triggers are silently
+	// suppressed and done executes at most once.
 	SaveFileHandle(ctx context.Context, opts SaveOptions, done func(handle FileHandle, err error))
 }

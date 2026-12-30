@@ -55,8 +55,12 @@ type accessKitWindow struct {
 
 var accessKitUnavailableOnce sync.Once
 
+func accessibilityDisabled() bool {
+	return os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0"
+}
+
 func loadWindowAccessKit() *accesskit.Library {
-	if os.Getenv("AMBI_ACCESSKIT") == "0" || accesskit.DisabledByBundle() {
+	if accessibilityDisabled() || accesskit.DisabledByBundle() {
 		return nil
 	}
 	lib, err := accesskit.Load()
@@ -73,7 +77,7 @@ func (w *window) initAccessibility() {
 	if w.closed || w.hwnd == 0 {
 		return
 	}
-	if os.Getenv("AMBI_ACCESSKIT") == "0" {
+	if accessibilityDisabled() {
 		return
 	}
 	if os.Getenv("AMBI_WIN32_UIA") == "1" {
@@ -120,15 +124,12 @@ func (w *window) SetAccessibility(root *platform.AXNode) {
 }
 
 // Announce implements platform.Announcer, gating on UIA client listeners and
-// queueing through the AccessKit live slot flushed at the uiBusy == 0 safe point.
+// queueing through the active bridge flushed at the uiBusy == 0 safe point.
 func (w *window) Announce(message string, assertive bool) platform.AnnounceResult {
 	if message == "" || w.closed || w.hidden || !uiaClientsListening() {
 		return platform.AnnounceNoListener
 	}
 	if w.ax == nil {
-		return platform.AnnounceUnsupported
-	}
-	if _, isUIA := w.ax.adapter.(*uiaBridge); isUIA {
 		return platform.AnnounceUnsupported
 	}
 	if !w.ax.adapter.Publishes() {

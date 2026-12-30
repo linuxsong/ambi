@@ -53,6 +53,7 @@ const (
 	uiaPropHelpText              int32 = 30013
 	uiaPropIsControlElement      int32 = 30016
 	uiaPropIsContentElement      int32 = 30017
+	uiaPropLabeledBy             int32 = 30018
 	uiaPropIsPassword            int32 = 30019
 	uiaPropIsOffscreen           int32 = 30022
 	uiaPropOrientation           int32 = 30023
@@ -61,6 +62,7 @@ const (
 	uiaPropAriaRole              int32 = 30101
 	uiaPropAriaProperties        int32 = 30102
 	uiaPropIsDataValidForForm    int32 = 30103
+	uiaPropDescribedBy           int32 = 30105
 	uiaPropLiveSetting           int32 = 30135
 	uiaPropPositionInSet         int32 = 30152
 	uiaPropSizeOfSet             int32 = 30153
@@ -251,6 +253,35 @@ type uiaNodeProps struct {
 	headingLevel   int32
 }
 
+// uiaNodeRelations stores immutable, frame-local target records derived once
+// per tree apply for UIA LabeledBy (30018) and DescribedBy (30105).
+type uiaNodeRelations struct {
+	labeledBy   []*uiaNodeRecord
+	describedBy []*uiaNodeRecord
+}
+
+func (r *uiaNodeRelations) labeledByList() []*uiaNodeRecord {
+	if r == nil {
+		return nil
+	}
+	return r.labeledBy
+}
+
+func (r *uiaNodeRelations) describedByList() []*uiaNodeRecord {
+	if r == nil {
+		return nil
+	}
+	return r.describedBy
+}
+
+func (r *uiaNodeRelations) labeledByEqual(other *uiaNodeRelations) bool {
+	return slices.Equal(r.labeledByList(), other.labeledByList())
+}
+
+func (r *uiaNodeRelations) describedByEqual(other *uiaNodeRelations) bool {
+	return slices.Equal(r.describedByList(), other.describedByList())
+}
+
 type uiaNodeRecord struct {
 	key       uiaNodeKey
 	runtimeID int32
@@ -263,10 +294,12 @@ type uiaNodeRecord struct {
 
 	props        uiaNodeProps
 	clientBounds uiaRectF
+	textGeom     uiaTextGeomCtx
 
 	patternMask            uint32
 	pat                    uiaPatternState
 	source                 *platform.AXNode
+	relations              *uiaNodeRelations
 	selContainer           *uiaNodeRecord
 	selectedItems          []*uiaNodeRecord
 	canSelectMultiple      bool
@@ -1008,10 +1041,11 @@ type uiaGridMeta struct {
 }
 
 type uiaBuildState struct {
-	tree       *uiaTree
-	idCounts   map[string]int
-	seenBuild  map[*platform.AXNode]bool
-	clientRect uiaRectF
+	tree           *uiaTree
+	idCounts       map[string]int
+	seenBuild      map[*platform.AXNode]bool
+	liveWebHostIDs map[string]bool
+	clientRect     uiaRectF
 
 	prevChildren  map[*uiaNodeRecord][]*uiaNodeRecord
 	prevParents   map[*uiaNodeRecord]*uiaNodeRecord
@@ -1019,6 +1053,7 @@ type uiaBuildState struct {
 	prevProps     map[*uiaNodeRecord]uiaNodeProps
 	prevPat       map[*uiaNodeRecord]uiaPatternState
 	prevGridMeta  map[*uiaNodeRecord]uiaGridMeta
+	prevRelations map[*uiaNodeRecord]*uiaNodeRelations
 	prevAnon      map[*uiaNodeRecord][]uiaAnonEntry
 
 	replaced      []*uiaNodeRecord
@@ -1048,6 +1083,9 @@ func uiaScanUniqueIDs(root *platform.AXNode) map[string]int {
 		if n.ID != "" {
 			counts[n.ID]++
 		}
+		if n.Role == "webview" {
+			return
+		}
 		for _, c := range n.Children {
 			walk(c, depth+1)
 		}
@@ -1067,10 +1105,14 @@ func (s *uiaBuildState) childKey(src *platform.AXNode, parent *uiaNodeRecord, sl
 	return uiaNodeKey{parentRuntimeID: parent.runtimeID, childIndex: slot}, true
 }
 
+func (s *uiaBuildState) isOmittedWebView(src *platform.AXNode) bool {
+	return src.Role == "webview" && src.ID != "" && s.liveWebHostIDs[src.ID]
+}
+
 func (s *uiaBuildState) anonShape(srcChildren []*platform.AXNode, parentCtx uiaCollectionContext) []uiaAnonEntry {
 	var sig []uiaAnonEntry
 	for slot, c := range srcChildren {
-		if c == nil || s.isUniqueID(c.ID) {
+		if c == nil || s.isUniqueID(c.ID) || s.isOmittedWebView(c) {
 			continue
 		}
 		ct, _ := uiaResolveControlType(c, false, parentCtx)
@@ -1104,6 +1146,12 @@ func (s *uiaBuildState) capturePrevious() {
 			meta.col = rec.gridItem.col
 		}
 		s.prevGridMeta[rec] = meta
+		if rec.relations != nil {
+			if s.prevRelations == nil {
+				s.prevRelations = make(map[*uiaNodeRecord]*uiaNodeRelations)
+			}
+			s.prevRelations[rec] = rec.relations
+		}
 		if len(rec.anonSig) > 0 {
 			s.prevAnon[rec] = slices.Clone(rec.anonSig)
 		}
@@ -1217,6 +1265,9 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 			continue
 		}
 		s.seenBuild[childSrc] = true
+		if s.isOmittedWebView(childSrc) {
+			continue
+		}
 		key, isAnon := s.childKey(childSrc, parent, slot)
 		newCT, _ := uiaResolveControlType(childSrc, false, parentCtx)
 		newMask := uiaComputePatternMask(childSrc, false, parentCtx)
@@ -1234,6 +1285,15 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 		rec := s.claimChild(key, isAnon, anonChanged, newCT, newMask, parent)
 		clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(childSrc, false, clip, dx, dy)
 		rec.clientBounds = clientBounds
+		rawRect, hasRawRect := uiaNodeRawRect(childSrc, false, s.clientRect)
+		rec.textGeom = uiaTextGeomCtx{
+			fieldRaw:     rawRect,
+			hasFieldRaw:  hasRawRect,
+			clip:         clip,
+			dx:           dx,
+			dy:           dy,
+			clientBounds: clientBounds,
+		}
 		rec.isScroller = childSrc.Scroller
 		rec.props = uiaBuildNodeProps(childSrc, false, parentCtx, offscreen)
 		rec.patternMask = newMask
@@ -1260,11 +1320,15 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 			nextCtx.rowPos.HasRow && nextCtx.rowPos.Row >= 0 && nextCtx.rowPos.Row < math.MaxInt32 {
 			nextCtx.container.table.rowCount = max(nextCtx.container.table.rowCount, int32(nextCtx.rowPos.Row)+1)
 		}
+		if childSrc.Role == "webview" {
+			continue
+		}
 		s.visitChildren(childSrc.Children, rec, nextCtx, nextClip, nextDX, nextDY, depth+1)
 	}
 }
 
 func uiaResetNodeSemanticLinks(rec *uiaNodeRecord) {
+	rec.relations = nil
 	rec.selContainer = nil
 	clear(rec.selectedItems)
 	rec.selectedItems = rec.selectedItems[:0]
@@ -1276,6 +1340,7 @@ func uiaResetNodeSemanticLinks(rec *uiaNodeRecord) {
 
 func uiaResetNodeLinks(rec *uiaNodeRecord) {
 	uiaResetNodeSemanticLinks(rec)
+	rec.textGeom = uiaTextGeomCtx{}
 	rec.source = nil
 	rec.inflightFallbackIntent = 0
 	rec.inflightFallbackGen = 0
@@ -1324,6 +1389,113 @@ func (s *uiaBuildState) resolveFocus() {
 		}
 	}
 	s.tree.focusKey = target
+}
+
+func (rec *uiaNodeRecord) hasLiveSource() bool {
+	return rec != nil && !rec.retired && rec.source != nil
+}
+
+func (s *uiaBuildState) lookupLiveRecordByRawID(rawID string) *uiaNodeRecord {
+	if !s.isUniqueID(rawID) {
+		return nil
+	}
+	var rec *uiaNodeRecord
+	if rawID == s.tree.rootSourceID {
+		rec = s.tree.root
+	} else {
+		rec = s.tree.nodes[uiaNodeKey{id: rawID}]
+	}
+	if !rec.hasLiveSource() {
+		return nil
+	}
+	return rec
+}
+
+func (s *uiaBuildState) resolveRelationKind(
+	srcID uint64,
+	rawIDs []string,
+	expected string,
+	derived bool,
+	lookup func(string) (axplan.RelationTarget, bool),
+	parentOf func(uint64) (uint64, bool),
+	recByRelID []*uiaNodeRecord,
+) []*uiaNodeRecord {
+	ids, ok := axplan.ResolveRelationTargets(axplan.RelationRequest{
+		SourceID: srcID,
+		RawIDs:   rawIDs,
+		Expected: expected,
+		Derived:  derived,
+		IDCounts: s.idCounts,
+		Lookup:   lookup,
+		ParentOf: parentOf,
+	})
+	if !ok {
+		return nil
+	}
+	out := make([]*uiaNodeRecord, len(ids))
+	for i, id := range ids {
+		out[i] = recByRelID[id]
+	}
+	return out
+}
+
+func (s *uiaBuildState) resolveRelations() {
+	var srcs []*uiaNodeRecord
+	for _, rec := range s.tree.nodes {
+		if !rec.hasLiveSource() {
+			continue
+		}
+		wantLabel := rec.source.LabelFromRelation && len(rec.source.LabelledByIDs) > 0
+		wantDesc := rec.source.DescFromRelation && len(rec.source.DescribedByIDs) > 0
+		if wantLabel || wantDesc {
+			srcs = append(srcs, rec)
+		}
+	}
+	if len(srcs) == 0 {
+		return
+	}
+	relIDByRec := make(map[*uiaNodeRecord]uint64, len(s.tree.nodes))
+	recByRelID := make([]*uiaNodeRecord, 1, len(s.tree.nodes)+1)
+	for _, rec := range s.tree.nodes {
+		if !rec.hasLiveSource() {
+			continue
+		}
+		relIDByRec[rec] = uint64(len(recByRelID))
+		recByRelID = append(recByRelID, rec)
+	}
+	lookup := func(rawID string) (axplan.RelationTarget, bool) {
+		rec := s.lookupLiveRecordByRawID(rawID)
+		if rec == nil {
+			return axplan.RelationTarget{}, false
+		}
+		return axplan.RelationTarget{
+			ID:                relIDByRec[rec],
+			Name:              rec.source.Label,
+			LabelFromRelation: rec.source.LabelFromRelation,
+		}, true
+	}
+	parentOf := func(nodeID uint64) (uint64, bool) {
+		if nodeID == 0 || int(nodeID) >= len(recByRelID) {
+			return 0, false
+		}
+		rec := recByRelID[nodeID]
+		if rec == s.tree.root {
+			return 0, true
+		}
+		if rec.parent == nil {
+			return 0, false
+		}
+		pid, ok := relIDByRec[rec.parent]
+		return pid, ok
+	}
+	for _, src := range srcs {
+		srcID := relIDByRec[src]
+		lbl := s.resolveRelationKind(srcID, src.source.LabelledByIDs, src.source.Label, src.source.LabelFromRelation, lookup, parentOf, recByRelID)
+		desc := s.resolveRelationKind(srcID, src.source.DescribedByIDs, src.source.Description, src.source.DescFromRelation, lookup, parentOf, recByRelID)
+		if len(lbl) > 0 || len(desc) > 0 {
+			src.relations = &uiaNodeRelations{labeledBy: lbl, describedBy: desc}
+		}
+	}
 }
 
 func (s *uiaBuildState) parentAliveNotInvalidated(p *uiaNodeRecord) bool {
@@ -1468,7 +1640,7 @@ func (s *uiaBuildState) appendValueAndSelectionEvents(events []uiaQueuedEvent) [
 			continue
 		}
 		prevPat := s.prevPat[rec]
-		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat, s.prevGridMeta[rec])
+		events = appendNodePropEvents(events, rec, s.prevProps[rec], prevPat, s.prevGridMeta[rec], s.prevRelations[rec])
 		if rec.patternMask&(1<<uiaSlotSelectionItem) != 0 {
 			events = appendSelectionAutomationEvent(events, rec, prevPat.isSelected(), rec.pat.isSelected(), changedContainers[rec.selContainer])
 		}
@@ -1496,12 +1668,21 @@ func appendAutomationEvent(events []uiaQueuedEvent, rec *uiaNodeRecord, eventID 
 	})
 }
 
-func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState, prevMeta uiaGridMeta) []uiaQueuedEvent {
+func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps uiaNodeProps, prevPat uiaPatternState, prevMeta uiaGridMeta, prevRel *uiaNodeRelations) []uiaQueuedEvent {
 	newProps := rec.props
 	newPat := rec.pat
 	mask := rec.patternMask
 	if prevProps.name != newProps.name {
 		events = appendPropChangedEvent(events, rec, uiaPropName, uiaOptionalBSTRProp(prevProps.name), uiaOptionalBSTRProp(newProps.name))
+	}
+	if prevProps.fullDescription != newProps.fullDescription {
+		events = appendPropChangedEvent(events, rec, uiaPropFullDescription, uiaOptionalBSTRProp(prevProps.fullDescription), uiaOptionalBSTRProp(newProps.fullDescription))
+	}
+	if !prevRel.labeledByEqual(rec.relations) {
+		events = appendPropChangedEvent(events, rec, uiaPropLabeledBy, uiaEmptyProp(), uiaEmptyProp())
+	}
+	if !prevRel.describedByEqual(rec.relations) {
+		events = appendPropChangedEvent(events, rec, uiaPropDescribedBy, uiaEmptyProp(), uiaEmptyProp())
 	}
 	if prevProps.isEnabled != newProps.isEnabled {
 		events = appendPropChangedEvent(events, rec, uiaPropIsEnabled, uiaBoolProp(prevProps.isEnabled), uiaBoolProp(newProps.isEnabled))
@@ -1663,32 +1844,93 @@ func (t *uiaTree) clearSubtree() (retired []*uiaNodeRecord, events []uiaQueuedEv
 	return retired, events
 }
 
-// apply builds or diffs the semantic tree against root, returns newly retired
-// non-root records, and plans StructureChanged, PropertyChanged, and SelectionItem
-// events without COM side effects.
+func uiaHasLiveRecordForSource(nodes map[uiaNodeKey]*uiaNodeRecord, src *platform.AXNode) bool {
+	for _, rec := range nodes {
+		if rec != nil && !rec.retired && rec.source == src {
+			return true
+		}
+	}
+	return false
+}
+
+func uiaWebViewNodeMismatch(n *platform.AXNode, nodes map[uiaNodeKey]*uiaNodeRecord, idCounts map[string]int, liveIDs map[string]bool) bool {
+	if n.ID == "" {
+		return false
+	}
+	if liveIDs[n.ID] {
+		return uiaHasLiveRecordForSource(nodes, n)
+	}
+	if idCounts[n.ID] == 1 {
+		rec := nodes[uiaNodeKey{id: n.ID}]
+		return rec == nil || rec.retired
+	}
+	return !uiaHasLiveRecordForSource(nodes, n)
+}
+
+// uiaWebViewNeedsResync reports whether the currently applied nodes disagree
+// with liveIDs on which webview nodes should be omitted vs materialized as leaf Panes.
+func uiaWebViewNeedsResync(root *platform.AXNode, nodes map[uiaNodeKey]*uiaNodeRecord, liveIDs map[string]bool) bool {
+	if root == nil {
+		return false
+	}
+	for _, rec := range nodes {
+		if rec != nil && !rec.retired && rec.props.role == "webview" && rec.key.id != "" && liveIDs[rec.key.id] {
+			return true
+		}
+	}
+	idCounts := uiaScanUniqueIDs(root)
+	seen := make(map[*platform.AXNode]bool)
+	var walk func(n *platform.AXNode, depth int) bool
+	walk = func(n *platform.AXNode, depth int) bool {
+		if uiaSkipNodeWalk(n, depth, seen) {
+			return false
+		}
+		seen[n] = true
+		if n.Role == "webview" {
+			return depth > 0 && uiaWebViewNodeMismatch(n, nodes, idCounts, liveIDs)
+		}
+		for _, c := range n.Children {
+			if walk(c, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(root, 0)
+}
+
+// apply builds or diffs the semantic tree without live WebView2 host suppression.
+func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
+	return t.applyWithWebHosts(root, clientW, clientH, nil, promoteInvalidate, suppressEvents)
+}
+
+// applyWithWebHosts builds or diffs the semantic tree against root, omitting
+// webview nodes whose IDs match liveWebHostIDs so UIAutomationCore exposes the
+// native child HWND once as a sibling without duplicates.
 // When suppressEvents is true (initial synchronous build before the root shell
 // has been exposed to UIA), no events are emitted.
-func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
+func (t *uiaTree) applyWithWebHosts(root *platform.AXNode, clientW, clientH float64, liveWebHostIDs map[string]bool, promoteInvalidate, suppressEvents bool) (retired []*uiaNodeRecord, events []uiaQueuedEvent) {
 	if root == nil {
 		return t.clearSubtree()
 	}
 	hadContent := t.hasContent
 	t.treeGen++
 	s := uiaBuildState{
-		tree:          t,
-		idCounts:      uiaScanUniqueIDs(root),
-		seenBuild:     map[*platform.AXNode]bool{root: true},
-		clientRect:    uiaRectF{w: max(0, clientW), h: max(0, clientH)},
-		prevChildren:  make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
-		prevParents:   make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
-		prevIsControl: make(map[*uiaNodeRecord]bool, len(t.nodes)),
-		prevProps:     make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
-		prevPat:       make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
-		prevGridMeta:  make(map[*uiaNodeRecord]uiaGridMeta, len(t.nodes)),
-		prevAnon:      make(map[*uiaNodeRecord][]uiaAnonEntry),
-		replacedSet:   make(map[*uiaNodeRecord]bool),
-		newNodeSet:    make(map[*uiaNodeRecord]bool),
-		invalidated:   make(map[*uiaNodeRecord]bool),
+		tree:           t,
+		idCounts:       uiaScanUniqueIDs(root),
+		seenBuild:      map[*platform.AXNode]bool{root: true},
+		liveWebHostIDs: liveWebHostIDs,
+		clientRect:     uiaRectF{w: max(0, clientW), h: max(0, clientH)},
+		prevChildren:   make(map[*uiaNodeRecord][]*uiaNodeRecord, len(t.nodes)),
+		prevParents:    make(map[*uiaNodeRecord]*uiaNodeRecord, len(t.nodes)),
+		prevIsControl:  make(map[*uiaNodeRecord]bool, len(t.nodes)),
+		prevProps:      make(map[*uiaNodeRecord]uiaNodeProps, len(t.nodes)),
+		prevPat:        make(map[*uiaNodeRecord]uiaPatternState, len(t.nodes)),
+		prevGridMeta:   make(map[*uiaNodeRecord]uiaGridMeta, len(t.nodes)),
+		prevAnon:       make(map[*uiaNodeRecord][]uiaAnonEntry),
+		replacedSet:    make(map[*uiaNodeRecord]bool),
+		newNodeSet:     make(map[*uiaNodeRecord]bool),
+		invalidated:    make(map[*uiaNodeRecord]bool),
 	}
 	s.capturePrevious()
 
@@ -1713,6 +1955,7 @@ func (t *uiaTree) apply(root *platform.AXNode, clientW, clientH float64, promote
 
 	retired = s.collectRetired()
 	s.resolveFocus()
+	s.resolveRelations()
 	t.hasContent = true
 	if !suppressEvents {
 		events = s.planEvents(retired, promoteInvalidate, hadContent)

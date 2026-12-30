@@ -7,8 +7,16 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func (p *framePipeline) restoreScrollShiftLen(prevLen int) {
+func (p *framePipeline) restoreScrollbarScrollState(prevLen int, prevCurXF scrollbarAffine2D) {
 	p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevLen]
+	p.scrollbar.curXF = prevCurXF
+}
+
+func (p *framePipeline) scrollbarLocalToWinAABB(localRect Rect) (Rect, bool) {
+	if p.scrollbar.effectDepth == 0 {
+		return shiftLocalRectByAncestors(localRect, p.scrollbar.scrollShiftStack), true
+	}
+	return p.scrollbar.curXF.mapRectAABB(localRect)
 }
 
 func (p *framePipeline) rewindScrollbarSnapshotTx(m paintCanvasTxMark) {
@@ -30,6 +38,12 @@ func (p *framePipeline) rewindScrollbarSnapshotTx(m paintCanvasTxMark) {
 	if m.sbScrollShiftStackLen < len(p.scrollbar.scrollShiftStack) {
 		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:m.sbScrollShiftStackLen]
 	}
+	if m.sbCurXF == (scrollbarAffine2D{}) {
+		p.scrollbar.curXF = identityScrollbarAffine2D()
+	} else {
+		p.scrollbar.curXF = m.sbCurXF
+	}
+	p.scrollbar.effectDepth = m.sbEffectDepth
 	p.scrollbar.recordSnap = m.sbRecordSnap
 }
 
@@ -38,6 +52,24 @@ func (p *framePipeline) pushPresentedClipForNode(n *RenderNode, borderW, radii [
 		return
 	}
 	inner := paddingBoxRect(n.bounds, borderW)
+	if p.scrollbar.effectDepth > 0 {
+		invXF, ok := p.scrollbar.curXF.invert()
+		if !ok {
+			// Preserve push/pop clipStack pairing while failing closed on singular transforms.
+			p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{})
+			return
+		}
+		var clip presentedScrollbarClip
+		if inner.Empty() || !hasPositiveRadius(radii) {
+			clip = presentedScrollbarClip{winBounds: inner, invXF: invXF, hasXF: true}
+		} else if borderW == ([4]float32{}) {
+			clip = presentedScrollbarClip{winBounds: inner, radii: radii, invXF: invXF, hasXF: true}
+		} else {
+			clip = presentedScrollbarClip{winBounds: n.bounds, borderW: borderW, radii: radii, invXF: invXF, hasXF: true}
+		}
+		p.scrollbar.clipStack = append(p.scrollbar.clipStack, clip)
+		return
+	}
 	var clip presentedScrollbarClip
 	if inner.Empty() || !hasPositiveRadius(radii) {
 		clip = presentedScrollbarClip{
@@ -58,11 +90,26 @@ func (p *framePipeline) pushPresentedClipForNode(n *RenderNode, borderW, radii [
 	p.scrollbar.clipStack = append(p.scrollbar.clipStack, clip)
 }
 
-func (p *framePipeline) pushPresentedRectClip(winRect Rect) {
+func (p *framePipeline) pushPresentedRectClip(localRect Rect) {
 	if !p.scrollbar.recordSnap {
 		return
 	}
-	p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{winBounds: winRect})
+	if p.scrollbar.effectDepth > 0 {
+		invXF, ok := p.scrollbar.curXF.invert()
+		if !ok {
+			p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{})
+			return
+		}
+		p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{
+			winBounds: localRect,
+			invXF:     invXF,
+			hasXF:     true,
+		})
+		return
+	}
+	p.scrollbar.clipStack = append(p.scrollbar.clipStack, presentedScrollbarClip{
+		winBounds: shiftLocalRectByAncestors(localRect, p.scrollbar.scrollShiftStack),
+	})
 }
 
 func (p *framePipeline) popPresentedClip() {
@@ -82,12 +129,38 @@ func (p *framePipeline) appendCurrentClipsToSnap(snap *presentedScrollbarSnapsho
 	return uint32(start), uint16(n)
 }
 
-func (p *framePipeline) recordPresentedOccluder(winBounds Rect, radii [4]float32) {
-	if !p.scrollbar.recordSnap || winBounds.Empty() {
+func (p *framePipeline) recordPresentedOccluder(localBounds Rect, radii [4]float32) {
+	if !p.scrollbar.recordSnap || localBounds.Empty() {
 		return
 	}
 	snap := p.render.workScrollbarSnap()
-	if snap.unionHit.Empty() || winBounds.Intersect(snap.unionHit).Empty() {
+	if snap.unionHit.Empty() {
+		return
+	}
+	if p.scrollbar.effectDepth > 0 {
+		winAABB, ok := p.scrollbar.curXF.mapRectAABB(localBounds)
+		if !ok || winAABB.Intersect(snap.unionHit).Empty() {
+			return
+		}
+		invXF, ok := p.scrollbar.curXF.invert()
+		if !ok {
+			return
+		}
+		snap.paintSeq++
+		clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
+		snap.occluders = append(snap.occluders, presentedScrollbarOccluder{
+			paintOrder: snap.paintSeq,
+			winBounds:  localBounds,
+			radii:      radii,
+			clipStart:  clipStart,
+			clipCount:  clipCount,
+			invXF:      invXF,
+			hasXF:      true,
+		})
+		return
+	}
+	winBounds := shiftLocalRectByAncestors(localBounds, p.scrollbar.scrollShiftStack)
+	if winBounds.Intersect(snap.unionHit).Empty() {
 		return
 	}
 	snap.paintSeq++
@@ -105,7 +178,7 @@ func (p *framePipeline) recordVisualNodeOccluder(n *RenderNode, radii [4]float32
 	if !p.scrollbar.recordSnap || n == nil || n.bounds.Empty() {
 		return
 	}
-	p.recordPresentedOccluder(shiftLocalRectByAncestors(n.bounds, p.scrollbar.scrollShiftStack), radii)
+	p.recordPresentedOccluder(n.bounds, radii)
 }
 
 func (p *framePipeline) recordTextLinkOccluders(n *RenderNode) {
@@ -113,7 +186,7 @@ func (p *framePipeline) recordTextLinkOccluders(n *RenderNode) {
 		return
 	}
 	for _, hit := range n.cold.textLink.hits {
-		p.recordPresentedOccluder(shiftLocalRectByAncestors(hit, p.scrollbar.scrollShiftStack), [4]float32{})
+		p.recordPresentedOccluder(hit, [4]float32{})
 	}
 }
 
@@ -125,7 +198,8 @@ func (p *framePipeline) recordZeroOpacityOccludersIfNeeded(n *RenderNode, scale 
 	if snap.unionHit.Empty() {
 		return
 	}
-	if shiftLocalRectByAncestors(n.hitExtent, p.scrollbar.scrollShiftStack).Intersect(snap.unionHit).Empty() {
+	winHit, ok := p.scrollbarLocalToWinAABB(n.hitExtent)
+	if !ok || winHit.Intersect(snap.unionHit).Empty() {
 		return
 	}
 	p.recordZeroOpacityOccluders(n, scale)
@@ -136,7 +210,8 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 		return
 	}
 	snap := p.render.workScrollbarSnap()
-	if shiftLocalRectByAncestors(n.hitExtent, p.scrollbar.scrollShiftStack).Intersect(snap.unionHit).Empty() {
+	winHit, ok := p.scrollbarLocalToWinAABB(n.hitExtent)
+	if !ok || winHit.Intersect(snap.unionHit).Empty() {
 		return
 	}
 	if n.isTransparentHost() {
@@ -149,54 +224,121 @@ func (p *framePipeline) recordZeroOpacityOccluders(n *RenderNode, scale float32)
 		p.recordTextLinkOccluders(n)
 		return
 	}
+	prevPhys := p.paintPhys
+	prevCurXF := p.scrollbar.curXF
+	prevEffectDepth := p.scrollbar.effectDepth
+	es, er, effActive := nodeVisualEffect(n)
+	nextPhys, _, okStep := prevPhys.stepNode(n, p.paintWantScaleLayer(n))
+	if !okStep || (effActive && n.hitExtent.Empty()) {
+		return
+	}
+	p.paintPhys = nextPhys
+	defer func() { p.paintPhys = prevPhys }()
+	if effActive {
+		p.scrollbar.curXF = prevCurXF.concatEffect(effectOriginPoint(n), es, er)
+		p.scrollbar.effectDepth = prevEffectDepth + 1
+	}
 	rs, _ := n.effectiveResolvedStyle()
 	dir := n.effectiveLayoutDir()
 	radii := resolvedRadii(rs, dir)
 	borderW := resolvedBorderWidths(rs, dir)
 	p.recordVisualNodeOccluder(n, radii)
-	if len(n.children) == 0 {
+	if len(n.children) > 0 {
+		p.recordZeroOpacityChildrenOccluders(n, borderW, radii, scale)
+	}
+	if effActive {
+		p.scrollbar.curXF = prevCurXF
+		p.scrollbar.effectDepth = prevEffectDepth
+	}
+}
+
+func (p *framePipeline) recordZeroOpacityChildrenOccluders(n *RenderNode, borderW, radii [4]float32, scale float32) {
+	prevPhys := p.paintPhys
+	childPhys, okScroll := prevPhys.stepScroll(n)
+	if !okScroll {
 		return
 	}
+	p.paintPhys = childPhys
+	defer func() { p.paintPhys = prevPhys }()
 	pushedClip := n.flags&flagClips != 0
 	if pushedClip {
 		p.pushPresentedClipForNode(n, borderW, radii)
 	}
-	prevShiftLen := len(p.scrollbar.scrollShiftStack)
-	pushedShift := false
-	if n.flags&flagScrollable != 0 {
-		if scCold := n.scrollCold(); scCold != nil {
-			p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, scCold.presentedScrollShift(scale))
-			pushedShift = true
+	if isPinnedRowActive(n) {
+		p.recordZeroOpacityPinnedRowOccluders(n, scale)
+	} else {
+		prevShiftLen := len(p.scrollbar.scrollShiftStack)
+		prevCurXF := p.scrollbar.curXF
+		pushedShift := false
+		if n.flags&flagScrollable != 0 {
+			if scCold := n.scrollCold(); scCold != nil {
+				sh := scCold.presentedScrollShift(scale)
+				p.scrollbar.scrollShiftStack = append(p.scrollbar.scrollShiftStack, sh)
+				p.scrollbar.curXF = prevCurXF.translate(-sh.X, -sh.Y)
+				pushedShift = true
+			}
 		}
-	}
-	for _, ch := range n.children {
-		p.recordZeroOpacityOccluders(ch, scale)
-	}
-	if pushedShift {
-		p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+		for _, ch := range n.children {
+			p.recordZeroOpacityOccluders(ch, scale)
+		}
+		if pushedShift {
+			p.scrollbar.scrollShiftStack = p.scrollbar.scrollShiftStack[:prevShiftLen]
+			p.scrollbar.curXF = prevCurXF
+		}
 	}
 	if pushedClip {
 		p.popPresentedClip()
 	}
 }
 
-func (p *framePipeline) recordPresentedScrollbarAxis(nodeID NodeID, axis scrollbarAxis, winHitRect, winThumbRect Rect) {
+func (p *framePipeline) recordPresentedScrollbarAxis(nodeID NodeID, axis scrollbarAxis, geom scrollbarAxisGeom, invXF scrollbarAffine2D, winAABB Rect) {
 	snap := p.render.workScrollbarSnap()
+	if geom.localLogical {
+		snap.paintSeq++
+		clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
+		snap.axes = append(snap.axes, presentedScrollbarAxis{
+			nodeID:       nodeID,
+			axis:         axis,
+			paintOrder:   snap.paintSeq,
+			winHitRect:   geom.winHitRect,
+			winThumbRect: geom.winThumbRect,
+			clipStart:    clipStart,
+			clipCount:    clipCount,
+			invXF:        invXF,
+			hasXF:        true,
+		})
+		snap.unionHit = unionRect(snap.unionHit, winAABB)
+		return
+	}
 	snap.paintSeq++
 	clipStart, clipCount := p.appendCurrentClipsToSnap(snap)
 	snap.axes = append(snap.axes, presentedScrollbarAxis{
 		nodeID:       nodeID,
 		axis:         axis,
 		paintOrder:   snap.paintSeq,
-		winHitRect:   winHitRect,
-		winThumbRect: winThumbRect,
+		winHitRect:   geom.winHitRect,
+		winThumbRect: geom.winThumbRect,
 		clipStart:    clipStart,
 		clipCount:    clipCount,
 	})
-	snap.unionHit = unionRect(snap.unionHit, winHitRect)
+	snap.unionHit = unionRect(snap.unionHit, geom.winHitRect)
 }
 
 func paintDefaultScrollbarThumb(sc *scene.Scene, geom scrollbarAxisGeom, col ResolvedColor, isPrivate bool) {
+	if geom.localLogical {
+		thumbBounds := toSceneRect(geom.winThumbRect)
+		r := min(geom.winThumbRect.Width, geom.winThumbRect.Height) * 0.5
+		thumbRadii := [4]float32{r, r, r, r}
+		sc.AddQuad(scene.Quad{
+			Bounds: thumbBounds,
+			Radii:  thumbRadii,
+			Fill:   toSceneColor(col),
+		})
+		if isPrivate {
+			sc.AddPrivateRoundedMask(thumbBounds, thumbRadii)
+		}
+		return
+	}
 	prevXF := sc.Transform()
 	sc.SetTransform(scene.Transform{X: prevXF.X, Y: prevXF.Y, Scale: 1})
 	thumbBounds := toSceneRect(geom.localPhysRect)
@@ -250,7 +392,7 @@ func (p *framePipeline) paintNodeScrollbars(
 			active[axis] = hoverMatches || dragMatches
 		}
 	}
-	geoms := computeScrollbarGeometry(n, rs, s, active)
+	geoms := computeScrollbarGeometryWith(p.tree, n, rs, s, active, p.paintWantScaleLayer)
 	now := p.scrollbarSampleNow()
 	movedX := scCold.hasLastPaintedOffset &&
 		math.Round(float64(scCold.offset.X)*float64(s)) != math.Round(float64(scCold.lastPaintedOffset.X)*float64(s))
@@ -262,6 +404,8 @@ func (p *framePipeline) paintNodeScrollbars(
 	var axisMask uint8
 	nodeAnimating := false
 	nodeTracked := false
+	var cachedInvXF scrollbarAffine2D
+	var okInv, hasInv bool
 	for axis := range scrollbarAxis(2) {
 		canAxis := scCold.canScrollY
 		hasOverflow := scCold.max.Y > scCold.min.Y
@@ -271,11 +415,22 @@ func (p *framePipeline) paintNodeScrollbars(
 			hasOverflow = scCold.max.X > scCold.min.X
 			axisMoved = movedX
 		}
+		geomOK := geoms[axis].ok
+		var winAABB Rect
+		if geomOK && geoms[axis].localLogical {
+			if !hasInv {
+				cachedInvXF, okInv = p.scrollbar.curXF.invert()
+				hasInv = true
+			}
+			var okAABB bool
+			winAABB, okAABB = p.scrollbar.curXF.mapRectAABB(geoms[axis].winHitRect)
+			geomOK = okInv && okAABB
+		}
 		rel := scCold.scrollbarRelease[axis]
 		in := scrollbarSampleInput{
 			canAxis:         canAxis,
 			hasOverflow:     hasOverflow,
-			geomOK:          geoms[axis].ok,
+			geomOK:          geomOK,
 			autoHide:        autoHide,
 			axisMoved:       axisMoved,
 			flashPending:    scCold.flashPending,
@@ -295,14 +450,14 @@ func (p *framePipeline) paintNodeScrollbars(
 			continue
 		}
 		axisMask |= 1 << uint8(axis)
-		if st.lastOpacity > 0 && geoms[axis].ok {
+		if st.lastOpacity > 0 {
 			col := baseCol
 			col.A = clamp01Finite(col.A * scrollbarBaseAlpha * st.lastOpacity)
 			if col.A > 0 {
 				paintDefaultScrollbarThumb(sc, geoms[axis], col, isPrivate)
 			}
 			if p.scrollbar.recordSnap && n.flags&flagDisabled == 0 && geoms[axis].trackSpan > 0 {
-				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis].winHitRect, geoms[axis].winThumbRect)
+				p.recordPresentedScrollbarAxis(n.id, axis, geoms[axis], cachedInvXF, winAABB)
 			}
 		}
 		if st.phase == scrollbarPhaseFadeIn || st.phase == scrollbarPhaseFadeOut {
@@ -503,7 +658,7 @@ func (p *framePipeline) syncScrollbarPostCommitState() {
 		p.syncVerifyScrollbarPostCommitState()
 		return
 	}
-	if p.tree != nil && p.tree.canTrackAnim() {
+	if p.tree != nil && p.tree.isLiveAnimTree() {
 		p.tree.anim.replaceScrollbarMoving(sb.animLog)
 	}
 	if p.win != nil {
@@ -540,6 +695,8 @@ func (p *framePipeline) clearEmptyScrollbarState() {
 	sb.commitLog = sb.commitLog[:0]
 	sb.animLog = sb.animLog[:0]
 	sb.trackedLog = sb.trackedLog[:0]
+	sb.curXF = identityScrollbarAffine2D()
+	sb.effectDepth = 0
 	sb.scrollShiftStack = sb.scrollShiftStack[:0]
 	sb.clipStack = sb.clipStack[:0]
 	sb.recordSnap = false
@@ -551,7 +708,7 @@ func (p *framePipeline) clearEmptyScrollbarState() {
 		sb.verifyHasEarliestDL = false
 		return
 	}
-	if p.tree != nil && p.tree.canTrackAnim() {
+	if p.tree != nil && p.tree.isLiveAnimTree() {
 		p.tree.anim.replaceScrollbarMoving(nil)
 	}
 	if p.win != nil {

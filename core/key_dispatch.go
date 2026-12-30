@@ -109,7 +109,7 @@ func (r *inputRouter) invokeNodeKeyDown(t *treeStore, n *RenderNode, ev KeyEvent
 }
 
 func keyActivatable(t *treeStore, n *RenderNode) bool {
-	if !canReceiveFocus(t, n) || n.cold == nil || n.cold.interact == nil {
+	if !isTabStop(t, n) || n.cold == nil || n.cold.interact == nil {
 		return false
 	}
 	ic := n.cold.interact
@@ -215,6 +215,9 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 		}
 	}
 	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
+		return
+	}
+	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
 		return
 	}
 	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) || r.dispatchRevoked() {
@@ -387,10 +390,19 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 		return
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
-		if w.input.resolveLiveKeyTarget(focusedID) == nil {
+		if !ev.Repeat && w.hasLiveReadOnlySelectionDrag() {
+			w.clearTextSelection()
+			return
+		}
+		focused := w.input.resolveLiveKeyTarget(focusedID)
+		if focused == nil {
 			return
 		}
 		if !ev.Repeat {
+			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.hasActiveSelectionOrDragForScope(scope.id) {
+				w.clearTextSelection()
+				return
+			}
 			w.requestBlur()
 		}
 		return
@@ -400,32 +412,46 @@ func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqB
 
 func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
-	if len(stops) == 0 {
+	eff := collectEffectiveTabStopsForAnchor(t, t.rootNode(), focusedID, buf[:0], nil)
+	if len(eff.stops) == 0 {
 		return
 	}
+	w.requestFocusNode(pickNextTabStop(eff, reverse))
+}
+
+func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {
 	idx := indexOfNodeID(stops, focusedID)
-	if idx < 0 {
-		if owner := rovingTabOwner(t.arena.resolve(focusedID)); owner != nil {
-			for i, id := range stops {
-				if isSameLayerDescendantOrSelf(t.arena.resolve(id), owner) {
-					idx = i
-					break
-				}
-			}
+	if idx >= 0 {
+		return idx
+	}
+	owner := rovingTabOwner(t.arena.resolve(focusedID))
+	if owner == nil {
+		return -1
+	}
+	for pos, stopID := range stops {
+		if isSameLayerDescendantOrSelf(t.arena.resolve(stopID), owner) {
+			return pos
 		}
 	}
-	nextIdx := 0
-	if idx < 0 {
+	return -1
+}
+
+func pickNextTabStop(eff effectiveTabStops, reverse bool) NodeID {
+	count := len(eff.stops)
+	if eff.anchorIdx < 0 {
 		if reverse {
-			nextIdx = len(stops) - 1
+			return eff.stops[count-1]
 		}
-	} else if reverse {
-		nextIdx = (idx - 1 + len(stops)) % len(stops)
-	} else {
-		nextIdx = (idx + 1) % len(stops)
+		return eff.stops[0]
 	}
-	w.requestFocusNode(stops[nextIdx])
+	if reverse {
+		return eff.stops[(eff.anchorIdx-1+count)%count]
+	}
+	next := eff.anchorIdx
+	if eff.anchorExact {
+		next++
+	}
+	return eff.stops[next%count]
 }
 
 func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev KeyEvent) bool {

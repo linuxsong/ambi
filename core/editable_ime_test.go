@@ -595,23 +595,23 @@ func TestIMEProgrammaticMutationQ3AAndAppChangesNoJitter(t *testing.T) {
 	hc.win.setIMECaptureHook(sink)
 	focusEditableByID(t, hc, "ed")
 
-	// 1. No-op programmatic writes with NO composition unconditionally increment AppChanges with ZERO nil -> ti jitter.
-	seq0 := sink.sets[len(sink.sets)-1].AppChanges
+	// 1. No-op programmatic writes with NO composition unconditionally increment appChangeSeq with ZERO nil -> ti jitter.
+	seq0 := hc.win.ime.appChangeSeq
 	calls0 := len(sink.sets)
 	st.SetText("hello")
 	hc.SettleSync()
 	st.SetSelection(st.PeekSelection())
 	hc.SettleSync()
-	_ = st.Undo() // empty stack no-op still increments AppChanges
+	_ = st.Undo() // empty stack no-op still increments appChangeSeq
 	hc.SettleSync()
-	_ = st.Redo() // empty stack no-op still increments AppChanges
+	_ = st.Redo() // empty stack no-op still increments appChangeSeq
 	hc.SettleSync()
 	st.Edit(func(*TextEditBuffer) {})
 	hc.SettleSync()
 
-	gotSeq := sink.sets[len(sink.sets)-1].AppChanges
+	gotSeq := hc.win.ime.appChangeSeq
 	if gotSeq != seq0+5 {
-		t.Fatalf("no-op programmatic mutations AppChanges = %d, want %d", gotSeq, seq0+5)
+		t.Fatalf("no-op programmatic mutations appChangeSeq = %d, want %d", gotSeq, seq0+5)
 	}
 	for i := calls0; i < len(sink.sets); i++ {
 		if sink.sets[i] == nil {
@@ -633,7 +633,7 @@ func TestIMEProgrammaticMutationQ3AAndAppChangesNoJitter(t *testing.T) {
 		t.Fatalf("appChangeSeq = %d, want %d", hc.win.ime.appChangeSeq, seqBeforeBreak+1)
 	}
 	added := sink.sets[beforeBreak:]
-	if len(added) < 2 || added[0] != nil || added[1] == nil || added[1].AppChanges != seqBeforeBreak+1 {
+	if len(added) < 2 || added[0] != nil || added[1] == nil {
 		t.Fatalf("breaking composition must emit precise nil -> ti, got %+v", added)
 	}
 

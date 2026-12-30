@@ -300,3 +300,71 @@ func TestX11LauncherOpenURLFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestX11XDNDTransportReadDroppedDataEmptyTextSetsHasText(t *testing.T) {
+	uriBytes := []byte("file:///tmp/a\r\n")
+	var lastSel, lastTarget, lastProp uint64
+	p := &plat{
+		dpy:    1,
+		helper: 77,
+		atoms: atoms{
+			selection: 200,
+			xdnd: xdndAtoms{
+				xdndSelection: 300,
+				utf8String:    301,
+				textURIList:   302,
+			},
+		},
+		x: &xlibAPI{
+			deleteProperty:  func(uintptr, uint64, uint64) int32 { return 0 },
+			flush:           func(uintptr) int32 { return 0 },
+			free:            func(unsafe.Pointer) int32 { return 0 },
+			checkTypedEvent: func(uintptr, int32, *xEvent) int32 { return 0 },
+			convertSelection: func(_ uintptr, sel, target, prop, _, _ uint64) int32 {
+				lastSel, lastTarget, lastProp = sel, target, prop
+				return 0
+			},
+			checkTypedWindowEvent: func(_ uintptr, _ uint64, typ int32, ev *xEvent) int32 {
+				if typ != evSelectionNotify {
+					return 0
+				}
+				n := eventAs[xSelectionEvent](ev)
+				n.Type = evSelectionNotify
+				n.Selection = lastSel
+				n.Target = lastTarget
+				n.Property = lastProp
+				return 1
+			},
+			getWindowProperty: func(_ uintptr, _, _ uint64, _, _ int64, _ int32, _ uint64, actualType *uint64, actualFormat *int32, nitems, after *uint64, data **byte) int32 {
+				*actualFormat = 8
+				*after = 0
+				switch lastTarget {
+				case 301:
+					*actualType = 301
+					*nitems = 0
+					*data = nil
+				case 302:
+					*actualType = 302
+					*nitems = uint64(len(uriBytes))
+					*data = &uriBytes[0]
+				default:
+					*actualType = 0
+					*nitems = 0
+					*data = nil
+				}
+				return 0
+			},
+		},
+	}
+	tr := x11XDNDTransport{w: &window{p: p}}
+	got, err := tr.readDroppedData(xdndDropRequest{hasURIList: true, textTarget: 301}, 42)
+	if err != nil {
+		t.Fatalf("readDroppedData err = %v", err)
+	}
+	if !got.HasText || got.Text != "" {
+		t.Fatalf("readDroppedData empty text = (HasText=%v, Text=%q), want (true, %q)", got.HasText, got.Text, "")
+	}
+	if !reflect.DeepEqual(got.Files, []string{"/tmp/a"}) {
+		t.Fatalf("readDroppedData Files = %v, want [/tmp/a]", got.Files)
+	}
+}

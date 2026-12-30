@@ -833,16 +833,24 @@ func (c *appClipboardState) ensureMem(a *App) *memClipboard {
 	return c.mem
 }
 
-func (c *appClipboardState) closeAll(a *App) {
+func (c *appClipboardState) closeAll(a *App) any {
+	var merged any
 	if a != nil && a.plat != nil {
 		if c.watcherAttached {
-			if w, ok := a.plat.(platform.ClipboardWatcher); ok {
-				w.WatchClipboard(nil)
-			}
 			c.watcherAttached = false
+			if w, ok := a.plat.(platform.ClipboardWatcher); ok {
+				merged = mergePanic(merged, callRecover(func() {
+					w.WatchClipboard(nil)
+				}))
+			}
 		}
-		if ac, ok := a.plat.(platform.AsyncClipboard); ok {
-			ac.SetClipboardWriteHandler(nil)
+		if env := a.sysEnv.Load(); env != nil && env.installedServices&attachSvcAsyncClip != 0 {
+			env.installedServices &^= attachSvcAsyncClip
+			if ac, ok := a.plat.(platform.AsyncClipboard); ok {
+				merged = mergePanic(merged, callRecover(func() {
+					ac.SetClipboardWriteHandler(nil)
+				}))
+			}
 		}
 	}
 	for ci := range c.activeImages {
@@ -862,6 +870,7 @@ func (c *appClipboardState) closeAll(a *App) {
 	if c.mem != nil {
 		c.mem.reset()
 	}
+	return merged
 }
 
 func (a *App) isAsyncClipboardBackend() bool {
@@ -966,8 +975,11 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if cb, ok := a.plat.(platform.Clipboard); ok {
 		return a.writeNativeRichClipboard(cb, prep)
 	}
-	// 3. Plain-text fallback platform: reject non-text formats, never write last.
+	// 3. Plain-text fallback platform: reject non-text formats and sensitive payloads, never write last.
 	if prep.formats != DataFormatText {
+		return ErrUnsupported
+	}
+	if prep.sensitive {
 		return ErrUnsupported
 	}
 	a.plat.WriteClipboard(prep.text)

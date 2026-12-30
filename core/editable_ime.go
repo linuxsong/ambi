@@ -149,7 +149,6 @@ type verifyIMESnapshot struct {
 
 type imeHostSink interface {
 	SetTextInput(ti *platform.TextInput)
-	CommitsCompositionOnBlur() bool
 }
 
 type imeCommitHostSink interface {
@@ -460,11 +459,9 @@ func (w *Window) commitsCompositionOnBlur() bool {
 	if w.ime.host.commitOnBlurSet {
 		return w.ime.host.commitOnBlur
 	}
-	if w.ime.host.sink != nil {
-		return w.ime.host.sink.CommitsCompositionOnBlur()
-	}
-	if w.plat != nil {
-		return w.plat.CommitsCompositionOnBlur()
+	if sink := w.activeIMESink(); sink != nil {
+		_, ok := sink.(platform.CompositionController)
+		return ok
 	}
 	return true
 }
@@ -1319,14 +1316,13 @@ func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platfo
 			appChanges: w.ime.appChangeSeq,
 		}
 		ti := platform.TextInput{
-			ID:         fieldID,
-			X:          fieldRect.X,
-			Y:          fieldRect.Y,
-			W:          fieldRect.Width,
-			H:          fieldRect.Height,
-			Secure:     true,
-			Selecting:  selecting,
-			AppChanges: w.ime.appChangeSeq,
+			ID:        fieldID,
+			X:         fieldRect.X,
+			Y:         fieldRect.Y,
+			W:         fieldRect.Width,
+			H:         fieldRect.Height,
+			Secure:    true,
+			Selecting: selecting,
 		}
 		return sync, ti
 	}
@@ -1355,21 +1351,20 @@ func (w *Window) computeDesiredTextInput(t *treeStore) (imeTextInputSync, platfo
 		appChanges: w.ime.appChangeSeq,
 	}
 	ti := platform.TextInput{
-		ID:         fieldID,
-		X:          fieldRect.X,
-		Y:          fieldRect.Y,
-		W:          fieldRect.Width,
-		H:          fieldRect.Height,
-		Text:       state.text,
-		CaretX:     caretX,
-		CaretY:     caretY,
-		CaretH:     caretH,
-		Multiline:  multi,
-		Secure:     false,
-		SelStart:   rng.Start,
-		SelEnd:     rng.End,
-		Selecting:  selecting,
-		AppChanges: w.ime.appChangeSeq,
+		ID:        fieldID,
+		X:         fieldRect.X,
+		Y:         fieldRect.Y,
+		W:         fieldRect.Width,
+		H:         fieldRect.Height,
+		Text:      state.text,
+		CaretX:    caretX,
+		CaretY:    caretY,
+		CaretH:    caretH,
+		Multiline: multi,
+		Secure:    false,
+		SelStart:  rng.Start,
+		SelEnd:    rng.End,
+		Selecting: selecting,
 	}
 	return sync, ti
 }
@@ -1453,6 +1448,7 @@ type imeQueryLayout struct {
 	multi    bool
 	scale    float32
 	rtl      bool
+	env      textLayoutEnvSig
 	comp     *imeComposition
 }
 
@@ -1463,14 +1459,15 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 	rtl := fn.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	multi := ec.effectiveMultiLine()
 	comp := w.activeIMEForNode(t, fn)
+	env := w.pipeline.textLayoutEnv(ec.textScaleFixed)
 
 	maxWidthPx := float32(0)
 	if multi {
 		maxWidthPx = editableWrapWidthPx(localContentRect.Width, scale)
 	}
-	wantLayoutKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi)
+	wantLayoutKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi, env)
 
-	if ql, ok := w.tryMainTreeIMELayout(ec, state, comp, wantLayoutKey, localContentRect, scale, rtl, multi); ok {
+	if ql, ok := w.tryMainTreeIMELayout(ec, state, comp, wantLayoutKey, localContentRect, scale, rtl, multi, env); ok {
 		return ql, true
 	}
 
@@ -1491,15 +1488,15 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 		textAlign:  ec.textAlign,
 	}
 	if w.ime.queryCache.valid && w.ime.queryCache.key == cacheKey {
-		return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi), true
+		return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi, env), true
 	}
 	if allowCacheWrite && w.canWriteIMEQueryCache() && w.fonts != nil {
-		w.populateIMEQueryCache(ec, state, comp, cacheKey, maxWidthPx, scale, rtl, multi)
+		w.populateIMEQueryCache(ec, state, comp, cacheKey, maxWidthPx, scale, rtl, multi, env)
 		if w.ime.queryCache.valid {
-			return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi), true
+			return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi, env), true
 		}
 	}
-	return w.fallbackMainTreeIMELayout(ec, state, comp, scale, rtl, multi)
+	return w.fallbackMainTreeIMELayout(ec, state, comp, scale, rtl, multi, env)
 }
 
 func (w *Window) tryMainTreeIMELayout(
@@ -1510,9 +1507,10 @@ func (w *Window) tryMainTreeIMELayout(
 	localContentRect Rect,
 	scale float32,
 	rtl, multi bool,
+	env textLayoutEnvSig,
 ) (imeQueryLayout, bool) {
 	if comp != nil {
-		return w.tryMainTreePreeditLayout(ec, state, comp, wantKey, scale, rtl, multi)
+		return w.tryMainTreePreeditLayout(ec, state, comp, wantKey, scale, rtl, multi, env)
 	}
 	if ec.layoutTextRev != state.textRev || ec.layoutKey != wantKey {
 		return imeQueryLayout{}, false
@@ -1527,6 +1525,7 @@ func (w *Window) tryMainTreeIMELayout(
 			multi:  true,
 			scale:  scale,
 			rtl:    rtl,
+			env:    env,
 		}, true
 	}
 	if ec.para == nil {
@@ -1541,6 +1540,7 @@ func (w *Window) tryMainTreeIMELayout(
 		multi:    false,
 		scale:    scale,
 		rtl:      rtl,
+		env:      env,
 	}, true
 }
 
@@ -1551,6 +1551,7 @@ func (w *Window) tryMainTreePreeditLayout(
 	wantKey editableLayoutKey,
 	scale float32,
 	rtl, multi bool,
+	env textLayoutEnvSig,
 ) (imeQueryLayout, bool) {
 	pe := ec.preedit
 	if pe == nil || pe.baseRev != state.textRev || pe.baseSel != state.sel || pe.preeditRev != comp.rev || pe.layoutKey != wantKey {
@@ -1566,6 +1567,7 @@ func (w *Window) tryMainTreePreeditLayout(
 			multi:  true,
 			scale:  scale,
 			rtl:    rtl,
+			env:    env,
 			comp:   comp,
 		}, true
 	}
@@ -1580,6 +1582,7 @@ func (w *Window) tryMainTreePreeditLayout(
 		multi:    false,
 		scale:    scale,
 		rtl:      rtl,
+		env:      env,
 		comp:     comp,
 	}, true
 }
@@ -1591,6 +1594,7 @@ func (w *Window) buildQueryLayoutFromCache(
 	localContentRect Rect,
 	scale float32,
 	rtl, multi bool,
+	env textLayoutEnvSig,
 ) imeQueryLayout {
 	qc := &w.ime.queryCache
 	ql := imeQueryLayout{
@@ -1601,6 +1605,7 @@ func (w *Window) buildQueryLayoutFromCache(
 		multi:    multi,
 		scale:    scale,
 		rtl:      rtl,
+		env:      env,
 		comp:     comp,
 	}
 	if !multi && qc.para != nil && len(qc.para.Lines) > 0 {
@@ -1629,19 +1634,20 @@ func (w *Window) populateIMEQueryCache(
 	key imeQueryCacheKey,
 	maxWidthPx, scale float32,
 	rtl, multi bool,
+	env textLayoutEnvSig,
 ) {
 	doc := state.text
 	if comp != nil {
 		doc = composeIMEText(state.text, state.sel, comp.text)
 	}
-	st := ec.buildTextStyle(scale, rtl)
+	st := ec.buildTextStyle(scale, rtl, env)
 	if !multi {
 		proj, bm := projectSingleLine(doc)
 		opt := text.LayoutOptions{
 			MaxWidth:            0,
 			Wrap:                false,
 			NoHangTrailingSpace: true,
-			LineHeight:          ec.lineHeightPx(scale),
+			LineHeight:          ec.lineHeightPx(scale, env),
 		}
 		para := w.fonts.Layout(proj, st, opt)
 		w.ime.queryCache = imeQueryCache{
@@ -1656,7 +1662,7 @@ func (w *Window) populateIMEQueryCache(
 	opt := text.LayoutOptions{
 		MaxWidth:   maxWidthPx,
 		Wrap:       true,
-		LineHeight: ec.lineHeightPx(scale),
+		LineHeight: ec.lineHeightPx(scale, env),
 	}
 	var blocks *text.Blocks
 	if comp != nil && ec.blocks != nil && ec.layoutTextRev == state.textRev && ec.layoutKey == key.layoutKey {
@@ -1680,6 +1686,7 @@ func (w *Window) fallbackMainTreeIMELayout(
 	comp *imeComposition,
 	scale float32,
 	rtl, multi bool,
+	env textLayoutEnvSig,
 ) (imeQueryLayout, bool) {
 	if comp != nil && ec.preedit != nil {
 		if multi && ec.preedit.blocks != nil {
@@ -1689,6 +1696,7 @@ func (w *Window) fallbackMainTreeIMELayout(
 				multi:  true,
 				scale:  scale,
 				rtl:    rtl,
+				env:    env,
 				comp:   comp,
 			}, true
 		}
@@ -1701,6 +1709,7 @@ func (w *Window) fallbackMainTreeIMELayout(
 				multi:    false,
 				scale:    scale,
 				rtl:      rtl,
+				env:      env,
 				comp:     comp,
 			}, true
 		}
@@ -1715,6 +1724,7 @@ func (w *Window) fallbackMainTreeIMELayout(
 			multi:  true,
 			scale:  scale,
 			rtl:    rtl,
+			env:    env,
 			comp:   comp,
 		}, true
 	}
@@ -1729,6 +1739,7 @@ func (w *Window) fallbackMainTreeIMELayout(
 		multi:    false,
 		scale:    scale,
 		rtl:      rtl,
+		env:      env,
 		comp:     comp,
 	}, true
 }
@@ -1762,7 +1773,7 @@ func (w *Window) caretRectForLayout(
 	invScale := 1 / ql.scale
 	if !ql.multi {
 		if ql.para == nil || len(ql.para.Lines) == 0 {
-			lineH := ec.logicalLineHeight(w.fonts, ql.scale, ql.rtl)
+			lineH := ec.logicalLineHeight(w.fonts, ql.scale, ql.rtl, ql.env)
 			x := emptyEditableCaretX(winContentRect, ec.textAlign, ec.placeholderPara, ql.rtl)
 			return Rect{X: x, Y: winContentRect.Y, Width: 0, Height: lineH}, true
 		}
@@ -2081,15 +2092,12 @@ func (s *bridgeIMESink) SetTextInput(ti *platform.TextInput) {
 		CaretH:     ti.CaretH,
 		Multiline:  ti.Multiline,
 		Secure:     ti.Secure,
-		SelStart:   ti.SelStart,
-		SelEnd:     ti.SelEnd,
-		Selecting:  ti.Selecting,
-		AppChanges: ti.AppChanges,
+		SelStart:  ti.SelStart,
+		SelEnd:    ti.SelEnd,
+		Selecting: ti.Selecting,
 	}
 	s.onSet(&dto)
 }
-
-func (*bridgeIMESink) CommitsCompositionOnBlur() bool { return true }
 
 type bridgeIMECommitSink struct {
 	bridgeIMESink

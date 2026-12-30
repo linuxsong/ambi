@@ -161,11 +161,13 @@ func onAnyMain(t *testing.T, fn func()) {
 }
 
 func TestMain(m *testing.M) {
-	// Clear AMBI_ACCESSKIT up front so outer shells cannot leak opt-in state
-	// into unit tests, helper subprocesses, or the default GUI suite.
-	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
-		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for tests:", err)
-		os.Exit(1)
+	// Clear AMBI_A11Y and AMBI_ACCESSKIT up front so outer shells cannot leak
+	// override state into unit tests, helper subprocesses, or the default GUI suite.
+	for _, key := range []string{"AMBI_A11Y", "AMBI_ACCESSKIT"} {
+		if err := os.Unsetenv(key); err != nil {
+			fmt.Fprintf(os.Stderr, "darwin: clearing %s for tests: %v\n", key, err)
+			os.Exit(1)
+		}
 	}
 	if scenario := os.Getenv(ffiFailFastChildEnv); scenario != "" {
 		os.Exit(runFFIFailFastChild(scenario))
@@ -391,8 +393,9 @@ type recorder struct {
 	// doc is the focused self-drawn field for input method tests (nil:
 	// none); log lists, in order, what the platform reported about it
 	// (preedits, texts, replacements, pointer presses, focus changes).
-	doc *fakeDoc
-	log []string
+	doc           *fakeDoc
+	activeSession uint64 // optional expected Session for TextInputSessionReader (0 accepts any non-zero)
+	log           []string
 
 	consumeKeys bool
 	allowClose  bool
@@ -465,11 +468,47 @@ func (r *recorder) Text(s string) {
 		}
 	})
 }
-func (r *recorder) Preedit(s string, caret int) {
+func (r *recorder) Preedit(e platform.PreeditEvent) {
 	r.note(func() {
-		r.log = append(r.log, fmt.Sprintf("preedit:%s@%d", s, caret))
+		prefix := "preedit:"
+		if e.HasReplaceRange {
+			prefix = fmt.Sprintf("preedit:%d-%d:", e.ReplaceStart, e.ReplaceEnd)
+		}
+		switch {
+		case e.Text == "":
+			r.log = append(r.log, prefix+"@0")
+		case !e.HasSelection:
+			r.log = append(r.log, fmt.Sprintf("%s%s@none", prefix, e.Text))
+		case e.SelStart != e.SelEnd:
+			r.log = append(r.log, fmt.Sprintf("%s%s@%d-%d", prefix, e.Text, e.SelStart, e.SelEnd))
+		default:
+			r.log = append(r.log, fmt.Sprintf("%s%s@%d", prefix, e.Text, e.SelEnd))
+		}
 		if r.doc != nil {
-			r.doc.preedit, r.doc.preeditCaret = s, caret
+			if e.HasReplaceRange {
+				r.doc.caret, r.doc.selected = e.ReplaceEnd, e.ReplaceEnd-e.ReplaceStart
+			}
+			r.doc.preedit, r.doc.preeditCaret = e.Text, e.SelEnd
+		}
+	})
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	r.note(func() {
+		if e.HasReplaceRange {
+			r.log = append(r.log, fmt.Sprintf("imecommit:%d-%d:%s", e.ReplaceStart, e.ReplaceEnd, e.Text))
+		} else {
+			r.log = append(r.log, "imecommit:"+e.Text)
+		}
+		if r.doc != nil {
+			r.doc.preedit, r.doc.preeditCaret = "", 0
+			if e.HasReplaceRange {
+				r.doc.replace(e.ReplaceStart, e.ReplaceEnd, e.Text)
+			} else if e.Text != "" {
+				r.doc.insert(e.Text)
+			}
+			if e.HasNextPreedit {
+				r.doc.preedit, r.doc.preeditCaret = e.NextPreedit.Text, e.NextPreedit.SelEnd
+			}
 		}
 	})
 }
@@ -509,6 +548,36 @@ func (r *recorder) TextIndexAt(x, y float32) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.doc == nil {
+		return -1
+	}
+	return r.doc.indexAt(x, y)
+}
+func (r *recorder) sessionMatchesLocked(session uint64) bool {
+	if session == 0 || r.doc == nil {
+		return false
+	}
+	return r.activeSession == 0 || r.activeSession == session
+}
+func (r *recorder) TextStateFor(session uint64) (platform.TextState, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
+		return platform.TextState{}, false
+	}
+	return r.doc.state(), true
+}
+func (r *recorder) TextRectFor(session uint64, start, end int) (x, y, w, h float32, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
+		return 0, 0, 0, 0, false
+	}
+	return r.doc.rect(start, end)
+}
+func (r *recorder) TextIndexAtFor(session uint64, x, y float32) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
 		return -1
 	}
 	return r.doc.indexAt(x, y)

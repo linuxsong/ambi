@@ -172,6 +172,7 @@ func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window
 
 func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions, parent *window, panel *trayPanel, h platform.Handler) (*window, error) {
 	viewClass := clsView
+	axDisabled := accessibilityDisabled()
 	accessKitLibrary := loadWindowAccessKit()
 	if accessKitLibrary != nil {
 		viewClass = clsAccessKitView
@@ -189,6 +190,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		resizable: opts.Resizable, kind: opts.Kind, modality: opts.Modal,
 		nativeSheet: isNativeSheetOptions(parent, opts.Kind, opts.Modal),
 		normalWidth: rect.Size.W, normalHeight: rect.Size.H,
+		ax: axState{disabled: axDisabled},
 	}
 	w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
 	viewWindows[view] = w
@@ -559,10 +561,6 @@ func (w *window) SetTitle(title string) {
 	withPool(func() { send(w.nsWindow, "setTitle:", nsString(title)) })
 	w.scheduleTitleBarUpdate()
 }
-
-// CommitsCompositionOnBlur implements platform.Window: like NSTextView,
-// leaving a field commits its composition.
-func (w *window) CommitsCompositionOnBlur() bool { return true }
 
 // SetKeyCapture implements platform.Window: while on, the content view
 // takes key equivalents before the main menu (see performKeyEquivalent:).
@@ -1475,7 +1473,7 @@ func (w *window) location(event objc.ID) nsPoint {
 func (w *window) resetPointerState() {
 	w.buttons = 0
 	w.saveTitleBarMouseDown(0)
-	w.ime.mouse = false
+	w.ime.clearMouse()
 }
 
 // cancelPointerStream resets local pointer state before notifying the handler

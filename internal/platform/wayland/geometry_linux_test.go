@@ -167,13 +167,14 @@ func (r *geomHandlerRecorder) VisibilityChanged(v bool) {
 func (r *geomHandlerRecorder) WindowRegionAt(_, _ float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (r *geomHandlerRecorder) Pointer(platform.PointerEvent) {}
-func (r *geomHandlerRecorder) Scroll(platform.ScrollEvent)   {}
-func (r *geomHandlerRecorder) Key(platform.KeyEvent) bool    { return false }
-func (r *geomHandlerRecorder) Text(string)                   {}
-func (r *geomHandlerRecorder) Preedit(string, int)           {}
-func (r *geomHandlerRecorder) ReplaceText(int, int, string)  {}
-func (r *geomHandlerRecorder) SelectText(int, int)           {}
+func (r *geomHandlerRecorder) Pointer(platform.PointerEvent)     {}
+func (r *geomHandlerRecorder) Scroll(platform.ScrollEvent)       {}
+func (r *geomHandlerRecorder) Key(platform.KeyEvent) bool        { return false }
+func (r *geomHandlerRecorder) Text(string)                       {}
+func (r *geomHandlerRecorder) Preedit(platform.PreeditEvent)     {}
+func (r *geomHandlerRecorder) IMECommit(platform.IMECommitEvent) {}
+func (r *geomHandlerRecorder) ReplaceText(int, int, string)      {}
+func (r *geomHandlerRecorder) SelectText(int, int)               {}
 func (r *geomHandlerRecorder) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }

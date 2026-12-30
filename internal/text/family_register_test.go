@@ -1881,6 +1881,8 @@ func BenchmarkRegisterFont(b *testing.B) {
 	defer fs.Close()
 	fs.mu.Lock()
 	baseFaces := len(fs.faces)
+	baseNextFaceID := fs.nextFaceID
+	baseSFNT := fs.sfntFaceCount
 	fs.mu.Unlock()
 
 	b.ReportAllocs()
@@ -1894,6 +1896,8 @@ func BenchmarkRegisterFont(b *testing.B) {
 			}
 		}
 		fs.faces = fs.faces[:baseFaces]
+		fs.nextFaceID = baseNextFaceID
+		fs.sfntFaceCount = baseSFNT
 		fs.nextAppID = 0
 		clear(fs.appFamilies)
 		clear(fs.registeredBlobs)

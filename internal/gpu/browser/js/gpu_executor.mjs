@@ -64,6 +64,16 @@ const TEXTURE_FORMAT = {
 
 const ALPHA_MODE_OPAQUE = 1;
 
+const COLOR_SPACE_SRGB = 0;
+const COLOR_SPACE_DISPLAY_P3 = 1;
+const SYNC_CONFIG_REJECTED = 1;
+const SYNC_CONFIG_RECOVERY_FAILED = 2;
+
+const COLOR_SPACE = {
+  [COLOR_SPACE_SRGB]: "srgb",
+  [COLOR_SPACE_DISPLAY_P3]: "display-p3",
+};
+
 const BLEND_FACTOR = {
   0: "one",
   1: "src-alpha",
@@ -211,7 +221,7 @@ class CmdReader {
   }
 }
 
-function createWebGPUExecutor({ canvases, getWasmMemory }) {
+function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
   let cachedBuf = null;
   let viewU8 = null;
   let viewDV = null;
@@ -222,6 +232,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
   let device = null;
   let onUncaptured = null;
   let preferredFormat = "bgra8unorm";
+  let supportedColorSpaces = [COLOR_SPACE_SRGB];
 
   let jsSubmittedSeq = 0;
   let completedSeq = 0;
@@ -451,6 +462,75 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
     return -(bytes.length + 1);
   }
 
+  function writeSyncConfigRejection(outPtr, outCap, status, msg) {
+    if (outCap < 4 || outPtr === 0 || !viewDV || !viewU8) {
+      return writeSyncError(outPtr, outCap, msg);
+    }
+    viewDV.setUint32(outPtr, status, true);
+    const bytes = utf8Encoder.encode(String(msg || ""));
+    const n = Math.min(bytes.length, outCap - 4);
+    if (n > 0) {
+      viewU8.set(bytes.subarray(0, n), outPtr + 4);
+    }
+    return 4 + n;
+  }
+
+  async function probeSupportedColorSpaces(dev, fmt, gen) {
+    if (typeof supportsDisplayP3 === "boolean") {
+      return supportsDisplayP3 ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+    }
+    if (typeof supportsDisplayP3 === "function") {
+      try {
+        return (await supportsDisplayP3(dev, fmt)) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+      } catch {
+        return [COLOR_SPACE_SRGB];
+      }
+    }
+    if (typeof OffscreenCanvas !== "function") {
+      return [COLOR_SPACE_SRGB];
+    }
+    const useScope = typeof dev.pushErrorScope === "function" && typeof dev.popErrorScope === "function";
+    let scopePushed = false;
+    let probeCtx = null;
+    let syncOK = false;
+    try {
+      const probeCanvas = new OffscreenCanvas(1, 1);
+      probeCtx = probeCanvas.getContext("webgpu");
+      if (probeCtx && typeof probeCtx.configure === "function" && typeof probeCtx.getConfiguration === "function") {
+        if (useScope) {
+          dev.pushErrorScope("validation");
+          scopePushed = true;
+        }
+        probeCtx.configure({
+          device: dev,
+          format: fmt,
+          alphaMode: "opaque",
+          colorSpace: "display-p3",
+        });
+        const applied = probeCtx.getConfiguration();
+        syncOK = Boolean(applied && applied.colorSpace === "display-p3");
+      }
+    } catch {
+      syncOK = false;
+    } finally {
+      if (probeCtx && typeof probeCtx.unconfigure === "function") {
+        safeCall(() => probeCtx.unconfigure());
+      }
+    }
+    let scopeErr = null;
+    if (scopePushed) {
+      try {
+        scopeErr = await dev.popErrorScope();
+      } catch (err) {
+        scopeErr = err;
+      }
+    }
+    if (!isLive(gen)) {
+      return [COLOR_SPACE_SRGB];
+    }
+    return syncOK && scopeErr == null ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+  }
+
   function lookupCanvas(canvasID) {
     if (!canvases) return null;
     if (typeof canvases.get === "function") return canvases.get(canvasID) || null;
@@ -476,7 +556,13 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
     if (!ctx) {
       throw new Error(`webgpu context unavailable for canvasID ${canvasID}`);
     }
-    surfaces.set(surfH, { canvasID, canvas, ctx, configured: false });
+    surfaces.set(surfH, {
+      canvasID,
+      canvas,
+      ctx,
+      configured: false,
+      lastValidConfig: null,
+    });
     activeCanvasIDs.add(canvasID);
     return 0;
   }
@@ -496,7 +582,8 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
       fmts = [FORMAT_BGRA8UNORM, FORMAT_RGBA8UNORM];
     }
     const alphas = [ALPHA_MODE_OPAQUE];
-    const totalBytes = 4 + fmts.length * 4 + 4 + alphas.length * 4;
+    const colorSpaces = supportedColorSpaces;
+    const totalBytes = 4 + fmts.length * 4 + 4 + alphas.length * 4 + 4 + colorSpaces.length * 4;
     if (totalBytes > outCap) {
       throw new RangeError("SurfaceCapabilities output buffer too small");
     }
@@ -513,11 +600,37 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
       viewDV.setUint32(pos, alphas[i], true);
       pos += 4;
     }
+    viewDV.setUint32(pos, colorSpaces.length, true);
+    pos += 4;
+    for (let i = 0; i < colorSpaces.length; i += 1) {
+      viewDV.setUint32(pos, colorSpaces[i], true);
+      pos += 4;
+    }
     return totalBytes;
   }
 
-  function handleSyncConfigureSurface(argDV) {
-    if (argDV.byteLength < 32) throw new RangeError("ConfigureSurface arg too short");
+  function verifyConfiguredColorSpace(ctx, wantCS) {
+    if (typeof ctx.getConfiguration !== "function") {
+      return wantCS === "srgb" ? "" : "WebGPU getConfiguration unavailable to verify colorSpace";
+    }
+    const applied = ctx.getConfiguration();
+    if (!applied) {
+      return "getConfiguration returned null after configure";
+    }
+    if (wantCS !== "srgb") {
+      if (applied.colorSpace !== wantCS) {
+        return `applied colorSpace ${String(applied.colorSpace)} != ${wantCS}`;
+      }
+      return "";
+    }
+    if (applied.colorSpace !== undefined && applied.colorSpace !== "srgb") {
+      return `applied colorSpace ${String(applied.colorSpace)} != srgb`;
+    }
+    return "";
+  }
+
+  function handleSyncConfigureSurface(argDV, outPtr, outCap) {
+    if (argDV.byteLength < 36) throw new RangeError("ConfigureSurface arg too short");
     const dev = requireDevice();
     const surfH = readSafeU64FromDV(argDV, 0);
     const format = argDV.getUint32(8, true);
@@ -525,22 +638,77 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
     const usage = readSafeU64FromDV(argDV, 16);
     const width = argDV.getUint32(24, true);
     const height = argDV.getUint32(28, true);
+    const colorSpace = argDV.getUint32(32, true);
     const surf = surfaces.get(surfH);
     if (!surf) {
       throw new Error(`unknown surface handle: ${surfH}`);
     }
-    if (surf.canvas.width !== width || surf.canvas.height !== height) {
+    const wantCS = COLOR_SPACE[colorSpace];
+    if (!wantCS) {
+      const msg = `unsupported surface color space code: ${colorSpace}`;
+      if (surf.lastValidConfig !== null && !surf.configured) {
+        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED, msg);
+      }
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
+    }
+    const fmtStr = mapTextureFormat(format);
+    const alphaStr = mapAlphaMode(alphaMode);
+    const newCfg = {
+      device: dev,
+      format: fmtStr,
+      usage,
+      alphaMode: alphaStr,
+      colorSpace: wantCS,
+    };
+
+    const prevW = surf.canvas.width;
+    const prevH = surf.canvas.height;
+    const sizeChanged = prevW !== width || prevH !== height;
+    if (sizeChanged) {
       surf.canvas.width = width;
       surf.canvas.height = height;
     }
-    surf.ctx.configure({
-      device: dev,
-      format: mapTextureFormat(format),
-      usage,
-      alphaMode: mapAlphaMode(alphaMode),
-    });
-    surf.configured = true;
-    return 0;
+
+    let applyErr = "";
+    try {
+      surf.ctx.configure(newCfg);
+      applyErr = verifyConfiguredColorSpace(surf.ctx, wantCS);
+    } catch (err) {
+      applyErr = errMessage(err);
+    }
+    if (applyErr === "") {
+      surf.lastValidConfig = { ...newCfg };
+      surf.configured = true;
+      return 0;
+    }
+    if (sizeChanged && (surf.canvas.width !== prevW || surf.canvas.height !== prevH)) {
+      surf.canvas.width = prevW;
+      surf.canvas.height = prevH;
+    }
+    if (surf.lastValidConfig === null) {
+      surf.configured = false;
+      if (wantCS !== "srgb") {
+        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);
+      }
+      throw new Error(applyErr);
+    }
+    try {
+      surf.ctx.configure(surf.lastValidConfig);
+      const restoreErr = verifyConfiguredColorSpace(surf.ctx, surf.lastValidConfig.colorSpace);
+      if (restoreErr !== "") {
+        throw new Error(restoreErr);
+      }
+      surf.configured = true;
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);
+    } catch (restoreErr) {
+      surf.configured = false;
+      return writeSyncConfigRejection(
+        outPtr,
+        outCap,
+        SYNC_CONFIG_RECOVERY_FAILED,
+        `${applyErr}; restore failed: ${errMessage(restoreErr)}`,
+      );
+    }
   }
 
   function handleSyncUnconfigureSurface(argDV) {
@@ -550,8 +718,9 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
     if (!surf) return 0;
     if (surf.configured) {
       safeCall(() => surf.ctx.unconfigure());
-      surf.configured = false;
     }
+    surf.configured = false;
+    surf.lastValidConfig = null;
     return 0;
   }
 
@@ -597,6 +766,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
       safeCall(() => surf.ctx.unconfigure());
       surf.configured = false;
     }
+    surf.lastValidConfig = null;
     surfaces.delete(surfH);
     activeCanvasIDs.delete(surf.canvasID);
     return 0;
@@ -1167,6 +1337,9 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
       if (typeof gpu.getPreferredCanvasFormat === "function") {
         safeCall(() => { preferredFormat = gpu.getPreferredCanvasFormat() || "bgra8unorm"; });
       }
+      const probedColorSpaces = await probeSupportedColorSpaces(dev, preferredFormat, gen);
+      if (!isLive(gen)) return;
+      supportedColorSpaces = probedColorSpaces;
       let info = adapter.info || null;
       if (!info && typeof adapter.requestAdapterInfo === "function") {
         try {
@@ -1282,7 +1455,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory }) {
           case SYNC_SURFACE_CAPABILITIES:
             return handleSyncSurfaceCaps(argDV, outPtr, outCap);
           case SYNC_CONFIGURE_SURFACE:
-            return handleSyncConfigureSurface(argDV);
+            return handleSyncConfigureSurface(argDV, outPtr, outCap);
           case SYNC_UNCONFIGURE_SURFACE:
             return handleSyncUnconfigureSurface(argDV);
           case SYNC_CURRENT_TEXTURE:
@@ -1468,6 +1641,7 @@ export function createGPUExecutor(opts = {}) {
     canvases,
     getWasmMemory,
     preserveDrawingBuffer = false,
+    supportsDisplayP3,
     forceWebGL2 = queryForcesWebGL2(),
     loadWebGL2Executor = () => defaultDynamicImport("./webgl2_executor.mjs"),
     loadWebGL2Shaders = () => defaultDynamicImport("./webgl2_shaders_gen.mjs"),
@@ -1526,6 +1700,7 @@ export function createGPUExecutor(opts = {}) {
         canvases,
         getWasmMemory,
         preserveDrawingBuffer: Boolean(preserveDrawingBuffer),
+        supportsDisplayP3,
         shaders: shadersMod,
       });
       delegate = gl2;
@@ -1585,7 +1760,7 @@ export function createGPUExecutor(opts = {}) {
       }
       let gpuExec;
       try {
-        gpuExec = createWebGPU({ canvases, getWasmMemory });
+        gpuExec = createWebGPU({ canvases, getWasmMemory, supportsDisplayP3 });
         delegate = gpuExec;
         gpuExec.open(reqID, {
           onSubmitDone(seq) {

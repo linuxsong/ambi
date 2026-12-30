@@ -194,13 +194,14 @@ func (*modalMockHandler) FocusChanged(bool)                 {}
 func (*modalMockHandler) WindowRegionAt(float32, float32) platform.WindowRegion {
 	return platform.WindowRegionClient
 }
-func (h *modalMockHandler) Pointer(platform.PointerEvent) { h.pointerCnt++ }
-func (*modalMockHandler) Scroll(platform.ScrollEvent)     {}
-func (*modalMockHandler) Key(platform.KeyEvent) bool      { return false }
-func (*modalMockHandler) Text(string)                     {}
-func (*modalMockHandler) Preedit(string, int)             {}
-func (*modalMockHandler) ReplaceText(int, int, string)    {}
-func (*modalMockHandler) SelectText(int, int)             {}
+func (h *modalMockHandler) Pointer(platform.PointerEvent)   { h.pointerCnt++ }
+func (*modalMockHandler) Scroll(platform.ScrollEvent)       {}
+func (*modalMockHandler) Key(platform.KeyEvent) bool        { return false }
+func (*modalMockHandler) Text(string)                       {}
+func (*modalMockHandler) Preedit(platform.PreeditEvent)     {}
+func (*modalMockHandler) IMECommit(platform.IMECommitEvent) {}
+func (*modalMockHandler) ReplaceText(int, int, string)      {}
+func (*modalMockHandler) SelectText(int, int)               {}
 func (*modalMockHandler) TextState() (platform.TextState, bool) {
 	return platform.TextState{}, false
 }

@@ -41,8 +41,12 @@ func accessKitOmittedFromBundle() bool {
 	return sendBool(value, "boolValue")
 }
 
+func accessibilityDisabled() bool {
+	return os.Getenv("AMBI_A11Y") == "0"
+}
+
 func loadWindowAccessKit() *accesskit.Library {
-	if os.Getenv("AMBI_ACCESSKIT") != "1" || accesskit.DisabledByBundle() || accessKitOmittedFromBundle() {
+	if accessibilityDisabled() || os.Getenv("AMBI_ACCESSKIT") != "1" || accesskit.DisabledByBundle() || accessKitOmittedFromBundle() {
 		return nil
 	}
 	lib, err := accesskit.Load()

@@ -106,7 +106,7 @@ func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
 }
 
 func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style) *shaped {
-	if fs.closed || (len(fs.faces) == 0 && !fs.system) {
+	if fs.closed || (fs.sfntFaceCount == 0 && !fs.system) {
 		return nil
 	}
 	k := shapeKey{s, st.Size, st.Scale, st.Weight, st.Mono, st.Italic, st.BoldText, st.FallbackRightToLeft, st.Lang, st.Family, enc}
@@ -770,7 +770,7 @@ func (fs *FontSystem) fallbackFace(ch *chain, g []rune) *faceRec {
 		r = fs.register(&faceRec{family: ref.family, psName: ref.ps, weight: ch.key.w, path: ref.path, index: ref.index,
 			wght: ref.wght, variable: ref.variable, omin: ref.omin, omax: ref.omax, italic: ref.italic,
 			oblique: ch.key.italic && !ref.italic})
-		if containsFace(ch.faces, r) || !fs.coversAll(r, g) {
+		if r == nil || r.id == 0 || containsFace(ch.faces, r) || !fs.coversAll(r, g) {
 			r = nil
 		}
 		if fs.closed {

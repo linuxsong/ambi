@@ -952,6 +952,122 @@ func paintCompatible(a, b *resolvedStyle, th *Theme) bool {
 	return true
 }
 
+type styleDiffLevel uint8
+
+const (
+	styleDiffNone styleDiffLevel = iota
+	styleDiffPaintOnly
+	styleDiffSummary
+	styleDiffLayout
+)
+
+func (s *resolvedStyle) resolvedEase() Easing {
+	if s == nil || s.set[0]&sEase == 0 {
+		return EaseOut
+	}
+	if s.ease == easeCustom {
+		return s.motionValues().ease
+	}
+	if int(s.ease) < len(easingPresets) {
+		return easingPresets[s.ease]
+	}
+	return EaseOut
+}
+
+func styleEffectiveOpacity(s *resolvedStyle) float32 {
+	if s != nil && s.set[0]&sOpacity != 0 {
+		return s.opacity
+	}
+	return 1
+}
+
+func styleEffectiveScaleRotation(s *resolvedStyle) (scale, rot float32) {
+	scale = 1
+	if s == nil || s.set[0]&(sScaleEffect|sRotationEffect) == 0 {
+		return 1, 0
+	}
+	eff := s.effects()
+	if s.set[0]&sScaleEffect != 0 {
+		scale = eff.scale
+	}
+	if s.set[0]&sRotationEffect != 0 {
+		rot = eff.rotation
+	}
+	return scale, rot
+}
+
+// classifyStyleDiff performs an allocation-free 4-level diff between a and b:
+// none < paint-only < summary (2.5D/shadow/radius/elevation) < layout.
+func classifyStyleDiff(a, b *resolvedStyle, th *Theme) styleDiffLevel {
+	if a == nil && b == nil {
+		return styleDiffNone
+	}
+	var zero resolvedStyle
+	if a == nil {
+		a = &zero
+	}
+	if b == nil {
+		b = &zero
+	}
+	if *a == *b {
+		return styleDiffNone
+	}
+	if (styleEffectiveOpacity(a) <= 0) != (styleEffectiveOpacity(b) <= 0) {
+		return styleDiffLayout
+	}
+	const paintAndTimingBits = sBg | sDefaultBg | sBorderC | sCursor | sTextColor | sUnderline | sOpacity | sTransition | sDelay | sEase | sScrollbarVisibility
+	ca, cb := *a, *b
+	ca.set[0] &^= paintAndTimingBits
+	cb.set[0] &^= paintAndTimingBits
+	ca.bg, cb.bg = ResolvedColor{}, ResolvedColor{}
+	ca.borderC, cb.borderC = ResolvedColor{}, ResolvedColor{}
+	ca.textColor, cb.textColor = ResolvedColor{}, ResolvedColor{}
+	ca.colorTokens, cb.colorTokens = 0, 0
+	ca.cursor, cb.cursor = 0, 0
+	ca.underline, cb.underline = UnderlineNone, UnderlineNone
+	ca.opacity, cb.opacity = 0, 0
+	ca.transition, cb.transition = 0, 0
+	ca.delay, cb.delay = 0, 0
+	ca.ease, cb.ease = 0, 0
+	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
+	if ca.motion != cb.motion && ca.effects() == cb.effects() {
+		ma, mb := ca.motionValues(), cb.motionValues()
+		ma.ease, mb.ease = Easing{}, Easing{}
+		if ma == mb {
+			cb.motion = ca.motion
+		}
+	}
+	if ca.paintRare != cb.paintRare && ca.set[1]&sShadow != 0 && cb.set[1]&sShadow != 0 {
+		pa, pb := ca.paintRareValues(), cb.paintRareValues()
+		if pa.shadow.Color.IsSemantic() || pb.shadow.Color.IsSemantic() {
+			pa.shadow.Color = pa.shadow.Color.Resolve(th).Color()
+			pb.shadow.Color = pb.shadow.Color.Resolve(th).Color()
+			if pa == pb {
+				cb.paintRare = ca.paintRare
+			}
+		}
+	}
+	if ca == cb {
+		if a.elevationValue() != ElevationNone && a.set[1]&sShadow == 0 {
+			if resolveElevation(a, th).shadow != resolveElevation(b, th).shadow {
+				return styleDiffSummary
+			}
+		}
+		return styleDiffPaintOnly
+	}
+	ca.set[0] &^= motionBits
+	cb.set[0] &^= motionBits
+	ca.motion, cb.motion = unique.Handle[motionStyle]{}, unique.Handle[motionStyle]{}
+	ca.set[1] &^= paintRareBits | sRadiusPhys
+	cb.set[1] &^= paintRareBits | sRadiusPhys
+	ca.paintRare, cb.paintRare = unique.Handle[paintRareStyle]{}, unique.Handle[paintRareStyle]{}
+	ca.radii, cb.radii = [4]float32{}, [4]float32{}
+	if ca == cb {
+		return styleDiffSummary
+	}
+	return styleDiffLayout
+}
+
 func sanitizeRadius(r float32) float32 {
 	if !(r > 0) {
 		return 0

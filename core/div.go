@@ -260,6 +260,66 @@ func (d *DivElement) OnKeyDown(fn KeyHandler) *DivElement {
 	return d
 }
 
+// OnFocus sets the focus-gained callback for this container; passing nil clears it.
+func (d *DivElement) OnFocus(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onFocus = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnBlur sets the focus-lost callback for this container; passing nil clears it.
+func (d *DivElement) OnBlur(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onBlur = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnTextInput sets the committed text input callback for this container; passing nil clears it.
+func (d *DivElement) OnTextInput(fn func(cx *Cx, text string)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onTextInput = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnPaste sets the paste event callback for this container; passing nil clears it.
+func (d *DivElement) OnPaste(fn func(cx *Cx, ev PasteEvent) bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onPaste = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
 // OnWheel sets the wheel event callback for this container; passing nil clears it.
 func (d *DivElement) OnWheel(fn WheelHandler) *DivElement {
 	if d == nil {

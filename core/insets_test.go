@@ -1156,6 +1156,6 @@ func TestCloseWindowEnvEarlyZeroReadSourceAndBareWindowSilent(t *testing.T) {
 		}
 
 		// Direct guard check on notifyClosedWindowEnv nil/empty no-op.
-		notifyClosedWindowEnv(nil, nil, false, false, false, false)
+		notifyClosedWindowEnv(nil, nil, false, false, false, false, false)
 	})
 }

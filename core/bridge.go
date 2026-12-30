@@ -858,7 +858,7 @@ func closeWindowResourcesCollectPanic(w *Window) any {
 	w.pendingInsets = nil
 	w.cursor.resetOnClose()
 	var merged any
-	merged = mergePanic(merged, callRecover(func() { _, _, _ = w.clearEnvValuesSilent() }))
+	merged = mergePanic(merged, callRecover(func() { _, _, _, _ = w.clearEnvValuesSilent() }))
 	merged = mergePanic(merged, callRecover(w.closeCanvasResources))
 	merged = mergePanic(merged, callRecover(w.closeScreenshot))
 	merged = mergePanic(merged, callRecover(w.timers.closeAll))

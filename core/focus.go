@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 const focusRingWidth float32 = 2
@@ -1381,6 +1382,9 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	// Migrate active edit session unconditionally before any early return so
 	// same-node TextFieldState swaps and OnEditEnd updates still settle.
 	w.migrateActiveEditSession(tree, curFocus)
+	if curFocus != startFocus {
+		w.enqueueDivFocusCallbacks(tree, startFocus, curFocus)
+	}
 
 	if act.active &&
 		intentHandled &&
@@ -1395,19 +1399,72 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	}
 }
 
-// bumpActiveEditPasteEpoch advances activeEdit.pasteEpoch while an editable
-// session is active, invalidating any in-flight asynchronous paste reads.
+// bumpActiveEditPasteEpoch advances nextPasteEpoch (and activeEdit.pasteEpoch
+// while an editable session is active), invalidating any in-flight
+// asynchronous paste reads for both EditableText and Div OnPaste.
 // Shared across Window.setActive(false), Window.hide(), and modal panel guards.
 func (w *Window) bumpActiveEditPasteEpoch() {
 	if w == nil {
 		return
 	}
 	w.async.abortPasteQueue()
-	if !w.focus.activeEdit.nodeID.Valid() {
+	w.focus.nextPasteEpoch++
+	if w.focus.activeEdit.nodeID.Valid() {
+		w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+	}
+}
+
+func liveDivFocusCallback(tree *treeStore, id NodeID, isFocus bool) func(cx *Cx) {
+	if tree == nil || !id.Valid() {
+		return nil
+	}
+	n := tree.arena.resolve(id)
+	if n == nil || n.kind != kindDiv || n.flags&(flagDead|flagDisabled) != 0 || n.cold == nil || n.cold.interact == nil {
+		return nil
+	}
+	if isFocus {
+		return n.cold.interact.onFocus
+	}
+	return n.cold.interact.onBlur
+}
+
+func (w *Window) invokeDivFocusCallback(tree *treeStore, id NodeID, cb func(cx *Cx), now time.Time, requireFocused bool) {
+	if w.closed || tree == nil {
 		return
 	}
-	w.focus.nextPasteEpoch++
-	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+	target := tree.arena.resolve(id)
+	if target == nil || target.kind != kindDiv || target.flags&(flagDead|flagDisabled) != 0 {
+		return
+	}
+	if requireFocused && w.focus.nodeID != id {
+		return
+	}
+	baseCx := tree.baseCx()
+	baseCx.now = now
+	cx := tree.buildNodeCx(target, baseCx)
+	cb(cx)
+}
+
+func (w *Window) enqueueDivFocusCallbacks(tree *treeStore, oldID, newID NodeID) {
+	if w.pipeline == nil {
+		return
+	}
+	oldBlur := liveDivFocusCallback(tree, oldID, false)
+	newFocus := liveDivFocusCallback(tree, newID, true)
+	if oldBlur == nil && newFocus == nil {
+		return
+	}
+	now := w.pipeline.now
+	if oldBlur != nil {
+		w.pipeline.enqueuePostEvent(func() {
+			w.invokeDivFocusCallback(tree, oldID, oldBlur, now, false)
+		})
+	}
+	if newFocus != nil {
+		w.pipeline.enqueuePostEvent(func() {
+			w.invokeDivFocusCallback(tree, newID, newFocus, now, true)
+		})
+	}
 }
 
 func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {

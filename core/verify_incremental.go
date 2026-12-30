@@ -3094,7 +3094,11 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onDrag == nil) != (ri.onDrag == nil) ||
 		(mi.onContextMenu == nil) != (ri.onContextMenu == nil) ||
 		(mi.onKeyDown == nil) != (ri.onKeyDown == nil) ||
-		(mi.onWheel == nil) != (ri.onWheel == nil) {
+		(mi.onWheel == nil) != (ri.onWheel == nil) ||
+		(mi.onFocus == nil) != (ri.onFocus == nil) ||
+		(mi.onBlur == nil) != (ri.onBlur == nil) ||
+		(mi.onTextInput == nil) != (ri.onTextInput == nil) ||
+		(mi.onPaste == nil) != (ri.onPaste == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)
 	}
 	if len(mi.wrapPointers) != len(ri.wrapPointers) ||

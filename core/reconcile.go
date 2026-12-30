@@ -1263,6 +1263,10 @@ func syncNodeInteract(
 		ic.onContextMenu = elemInteract.onContextMenu
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
+		ic.onFocus = elemInteract.onFocus
+		ic.onBlur = elemInteract.onBlur
+		ic.onTextInput = elemInteract.onTextInput
+		ic.onPaste = elemInteract.onPaste
 		ic.actionCall = elemInteract.actionCall
 		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
@@ -1278,6 +1282,10 @@ func syncNodeInteract(
 		ic.onContextMenu = nil
 		ic.onKeyDown = nil
 		ic.onWheel = nil
+		ic.onFocus = nil
+		ic.onBlur = nil
+		ic.onTextInput = nil
+		ic.onPaste = nil
 		ic.actionCall = nil
 		ic.declaredAction = nil
 		ic.actionHandlers = nil

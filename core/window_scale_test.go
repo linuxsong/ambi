@@ -27,7 +27,7 @@ func TestWindowScaleSourceResizeCloseAndOracleVerifyScale(t *testing.T) {
 		preWin := &Window{
 			app:      app,
 			pipeline: &framePipeline{viewScale: 2},
-			env:      newWindowEnvValues(app, WindowInsets{}, 2),
+			env:      newWindowEnvValues(app, WindowInsets{}, 2, false),
 		}
 		if preWin.Scale() != 2 || preWin.ScaleSource().Peek() != 2 {
 			t.Fatalf("pre-frame scale=%v peek=%v, want 2/2", preWin.Scale(), preWin.ScaleSource().Peek())

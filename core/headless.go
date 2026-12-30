@@ -190,6 +190,22 @@ func (w *Window) setActive(active bool) {
 	}
 	wasVisibleActive := !active && !w.hidden
 	w.active = active
+	var activeBatchTok activeUIAppToken
+	hasActiveBatch := false
+	activeBatchCompleted := false
+	if w.env != nil && w.env.active.value != active {
+		if w.app != nil && w.env.active.src.subs.len() > 0 {
+			activeBatchTok = w.app.beginBatch()
+			hasActiveBatch = true
+			defer func() {
+				if hasActiveBatch {
+					w.app.endBatch(activeBatchCompleted, activeBatchTok)
+					w.app.flushOverflowStateWakes()
+				}
+			}()
+		}
+		w.syncWindowActiveEnvLocked(active)
+	}
 	if w.textSel.active && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 		if !active {
@@ -218,12 +234,24 @@ func (w *Window) setActive(active bool) {
 		if wasVisibleActive {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
+		if hasActiveBatch {
+			activeBatchCompleted = true
+			hasActiveBatch = false
+			w.app.endBatch(true, activeBatchTok)
+			w.app.flushOverflowStateWakes()
+		}
 		w.flushPostAndPendingAtSafeExit()
 	} else {
 		if !w.hidden {
 			w.resumeScrollbars()
 		}
 		w.wakeIfNeedsNextFrame()
+		if hasActiveBatch {
+			activeBatchCompleted = true
+			hasActiveBatch = false
+			w.app.endBatch(true, activeBatchTok)
+			w.app.flushOverflowStateWakes()
+		}
 	}
 	w.notifyOnActiveChange(active)
 }
@@ -716,7 +744,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			maxSize:       Size{Width: maxW, Height: maxH},
 			headlessState: initState,
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, true),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -811,10 +839,11 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	}
 	win.pendingInsets = nil
 	win.cursor.resetOnClose()
-	envSafeChanged, envKBChanged, envScaleChanged := win.clearEnvValuesSilent()
+	envSafeChanged, envKBChanged, envScaleChanged, envActiveChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
 	envScaleNotify := envScaleChanged || win.envScaleHasSubscribers()
+	envActiveNotify := envActiveChanged || win.envActiveHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
@@ -910,10 +939,10 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify || envScaleNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify || envActiveNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
-					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, unwinding)
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, envActiveNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {

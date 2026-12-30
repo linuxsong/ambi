@@ -599,8 +599,8 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 			t.Fatalf("expected style panic without in-row EB to escape to outer EB, got %v", escapedOuterErr)
 		}
 
-		// (d) Row 0 in-row EB recovers (emitting tombstone), then Row 1 panics uncaught ->
-		// container rollback persists localSt.emittedTombstones!
+		// (d) Row 0 in-row EB recovers, then Row 1 panics uncaught ->
+		// container rollback tears down committed rows and escalates cleanly to outer EB.
 		gkRow0EB := NewGlobalKey()
 		tripCascade := NewState(false)
 		var cascadeOuterErr error
@@ -1244,6 +1244,9 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 	rowDummyRef := NewRef()
 	transferredRef := NewRef()
 	tombGK := NewGlobalKey()
+	transferredNode := tr.arena.alloc()
+	transferredNode.parentPtr = childOv
+	transferredNode.ensureCold().ref = transferredRef
 
 	s := &overlayScratch{}
 	s.ensureMaps()
@@ -1252,9 +1255,9 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 	s.frameRefs[childOvRef] = childBodyID
 	s.frameRefs[rowDummyRef] = rowNode
 	s.ovPendingRefs[rowDummyRef] = rowNode
-	// Simulate transferredRef already taken over by live childOv body (not in actuallyUnmounted).
-	s.frameRefs[transferredRef] = childBodyID
-	s.ovPendingRefs[transferredRef] = childBodyID
+	// Simulate transferredRef already taken over by a live node in childOv (not in actuallyUnmounted).
+	s.frameRefs[transferredRef] = transferredNode.id
+	s.ovPendingRefs[transferredRef] = transferredNode.id
 	s.placedReady[childOv.id] = struct{}{}
 	s.ovProcessed[childOv.id] = struct{}{}
 	s.cleanVerified[childOv.id] = struct{}{}
@@ -1267,7 +1270,7 @@ func TestVirtualScrollRoute3OverlayRound2NestedScrollAndChildOverlayReadiness(t 
 	if _, ok := s.ovPendingRefs[rowDummyRef]; ok {
 		t.Fatal("expected unmounted row ref purged from s.ovPendingRefs")
 	}
-	if s.frameRefs[transferredRef] != childBodyID || s.ovPendingRefs[transferredRef] != childBodyID {
+	if s.frameRefs[transferredRef] != transferredNode.id || s.ovPendingRefs[transferredRef] != transferredNode.id {
 		t.Fatal("valid mapping already owned by another live Overlay must be preserved")
 	}
 	if v, ok := s.frameGKs[tombGK]; !ok || v != 0 {
@@ -1319,7 +1322,7 @@ func TestVirtualScrollRoute3DeepCmdAppliedAndDepth18Settle(t *testing.T) {
 		defer hc.Close()
 
 		// Both outer and deep VS are completely clean; ScrollTo(0) clamps to same offset (no dirtyPostLayout set),
-		// yet cmdAppliedNodes records deep-cmd-vs and Step A writes forcedAuditAncestors so Step B visits it cleanly.
+		// yet markPullableScrollTargets marks the path so DFS visits the deep nested VS and settles cleanly.
 		hc.Run(func(any) {
 			deepCtrl.ScrollTo(hc.win.pipeline.tree.baseCx(), Point{Y: 0}, ScrollOptions{})
 		})

@@ -2052,7 +2052,7 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		tree2, pipe2, sv2, row2, target2 := buildCase()
 		st := presentRestartState{scale: scale}
 		var execRec executedExplicitScroll
-		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1)
+		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1, nil)
 		off2 := sv2.scrollCold().offset.X
 		rule2 := pinnedRevealRule{row: row2, sourceID: sv2.id, zone: pinnedZoneStart}
 		s2, e2 := evalPinnedRevealSpan(tree2, sv2, rule2, row2.bounds, row2.bounds, sv2.bounds, target2.bounds, scale, off2)
@@ -2062,7 +2062,7 @@ func TestPinnedRowFocusAndSteadyScrollReveal(t *testing.T) {
 		if off2 != next1.X {
 			t.Fatalf("dual entrypoints disagreed: executeIntoView=%v computeScrollIntoView=%v", off2, next1.X)
 		}
-		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1)
+		pipe2.executeIntoViewCommand(&st, &execRec, scrollCommand{kind: scrollCmdIntoView, targetNodeID: target2.id}, target2, -1, nil)
 		if sv2.scrollCold().offset.X != off2 {
 			t.Fatalf("executeIntoViewCommand not fixed point: 1st=%v 2nd=%v", off2, sv2.scrollCold().offset.X)
 		}

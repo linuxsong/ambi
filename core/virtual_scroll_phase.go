@@ -530,13 +530,30 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	if progressed1 {
 		pass.stepProgressed = true
 	}
+	step2Changed := false
 	if step2Ctx.runStep2 {
-		if p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items) {
+		step2Changed = p.runVirtualScrollStep2(st, s, pass, &step2Ctx, plan.items)
+		if step2Changed {
 			pass.stepProgressed = true
 		}
 	}
+	if !pass.needMainRestart && s != nil && pass.domainOverlayID != 0 && (progressed1 || step2Changed) {
+		p.publishVirtualScrollRowsToOverlayMaps(s, pass.domainOverlayID, vsNode)
+	}
 	p.clearTruncatedVSRecord(st, vsNode.id)
 	sc.clearActivePlan()
+}
+
+func (p *framePipeline) publishVirtualScrollRowsToOverlayMaps(s *overlayScratch, domainOverlayID NodeID, vsNode *RenderNode) {
+	vc := vsNode.virtualCold()
+	if vc == nil {
+		return
+	}
+	for i := range vc.mountedRows {
+		if rowNode := p.tree.arena.resolve(vc.mountedRows[i].nodeID); rowNode != nil && rowNode.flags&flagDead == 0 {
+			publishLiveSubtreeRootToOverlayMaps(p.tree, s, domainOverlayID, rowNode)
+		}
+	}
 }
 
 func (p *framePipeline) planSingleContainerProtected(

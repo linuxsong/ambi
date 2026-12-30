@@ -1636,6 +1636,7 @@ type resolvedScrollCmd struct {
 	node        *RenderNode
 	target      *RenderNode
 	toIndexPos  Point
+	toIndexBase Point
 	toIndexZero bool
 }
 
@@ -1669,7 +1670,7 @@ func (p *framePipeline) hasPullableScrollCmd(st *presentRestartState, s *overlay
 				return false
 			}
 			if cmd.kind == scrollCmdToNode {
-				if p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s) == n {
+				if p.resolveScrollCmdCtrlNode(cmd.ctrl, st, s) == n || isSameLayerScrollDescendant(n, p.resolveScrollCmdNode(cmd.targetNodeID)) {
 					return false
 				}
 			} else if target := p.resolveScrollCmdTarget(st, s, cmd); isSameLayerScrollDescendant(n, target) {
@@ -1777,7 +1778,7 @@ func (p *framePipeline) validateScrollCmd(
 		if !valid {
 			return resolvedScrollCmd{}, false
 		}
-		return resolvedScrollCmd{cmd: cmd, node: domNode, toIndexPos: phys, toIndexZero: isZero}, true
+		return resolvedScrollCmd{cmd: cmd, node: domNode, toIndexPos: phys, toIndexBase: proj.projOffset, toIndexZero: isZero}, true
 	}
 	return resolvedScrollCmd{cmd: cmd, node: domNode}, true
 }
@@ -1888,6 +1889,24 @@ func (p *framePipeline) projectVirtualScrollForFIFO(n *RenderNode, scale float32
 	return true
 }
 
+func virtualScrollNestDepth(n *RenderNode) int {
+	depth := 0
+	for cur := n.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.kind == kindVirtualScroll {
+			depth++
+		}
+	}
+	return depth
+}
+
+func isTruncatedVirtualScrollCmd(st *presentRestartState, domNode *RenderNode, kind scrollCommandKind) bool {
+	if kind == scrollCmdFlash || isIntoViewCmdKind(kind) || domNode.kind != kindVirtualScroll || st.truncatedVSIDs == nil {
+		return false
+	}
+	_, truncated := st.truncatedVSIDs[domNode.id]
+	return truncated
+}
+
 func (p *framePipeline) resolveFIFOScrollToIndexProj(
 	st *presentRestartState,
 	domNode *RenderNode,
@@ -1899,6 +1918,9 @@ func (p *framePipeline) resolveFIFOScrollToIndexProj(
 		if _, truncated := st.truncatedVSIDs[domNode.id]; truncated {
 			return nil, true, false
 		}
+	}
+	if virtualScrollNestDepth(domNode) >= maxVirtualScrollNestDepth {
+		return nil, true, false
 	}
 	if cached := cache.find(domNode.id); cached != nil {
 		return cached, false, false
@@ -1981,6 +2003,9 @@ func (p *framePipeline) processScrollCommandsForDomain(
 		if !found || domID != domainOverlayID {
 			continue
 		}
+		if isTruncatedVirtualScrollCmd(st, domNode, cmd.kind) {
+			continue
+		}
 		if skippedNodes != nil && cmd.kind != scrollCmdFlash && !isIntoViewCmdKind(cmd.kind) {
 			if _, skip := skippedNodes[domNode.id]; skip {
 				continue
@@ -2024,7 +2049,7 @@ func (p *framePipeline) processScrollCommandsForDomain(
 			rec = st.allocExecutedExplicitScroll(entry.cmd)
 		}
 		if isIntoViewCmdKind(entry.cmd.kind) {
-			if p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx) {
+			if p.executeIntoViewCommand(st, rec, entry.cmd, entry.node, entry.slotIdx, &fifoProjs) {
 				cmdProgressed = true
 			}
 			continue
@@ -2459,8 +2484,8 @@ func (p *framePipeline) executeControllerCommand(
 		nextPin = preservedZeroExtentPinForTarget(n, targetGeom)
 	case scrollCmdToIndex:
 		next = entry.toIndexPos
-		if proj != nil && sc.offset != proj.projOffset {
-			if phys, _, ok := computeVirtualScrollToIndexPhysicalOffset(n.virtualCold(), sc, proj, sc.offset, cmd.index); ok {
+		if proj != nil && proj.projOffset != entry.toIndexBase {
+			if phys, _, ok := computeVirtualScrollToIndexPhysicalOffset(n.virtualCold(), sc, proj, proj.projOffset, cmd.index); ok {
 				next = phys
 			}
 		}
@@ -2489,6 +2514,7 @@ func (p *framePipeline) executeIntoViewCommand(
 	cmd scrollCommand,
 	target *RenderNode,
 	slotIdx int,
+	projCache *fifoProjCache,
 ) bool {
 	if rec != nil {
 		rec.targetNodeID = target.id
@@ -2533,6 +2559,11 @@ func (p *framePipeline) executeIntoViewCommand(
 		nextPin := preservedZeroExtentPinForTarget(cur, target)
 		if p.commitScrollCommandMutation(st, cur, sc, prevLive, next, nextPin) {
 			progressed = true
+		}
+		if projCache != nil {
+			if cp := projCache.find(cur.id); cp != nil {
+				cp.projOffset = next
+			}
 		}
 		targetRect = projectRevealTargetAcrossScroll(p.tree, cur, &rules, targetRect, scale)
 		nextShift := snappedScrollShift(next, scale)

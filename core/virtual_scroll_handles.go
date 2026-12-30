@@ -312,12 +312,13 @@ func (p *framePipeline) auditSingleNodeHandles(n *RenderNode, sc *postLayoutScra
 
 // --- Read/Write-Separated Overlay Scratch Map Primitives ---
 
-// publishLiveSubtreeToOverlayMaps publishes handles of live non-deferred shell
-// nodes whose hosting domain is ownerOverlayID into overlay scratch maps without
-// overwriting tombstones or existing different live winners, stopping at deferred
-// hosts (Overlay/VirtualScroll) after publishing the host node's own handles.
-func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
-	if t == nil || s == nil || len(roots) == 0 {
+// publishLiveSubtreeRootToOverlayMaps publishes handles of live non-deferred
+// shell nodes in root's subtree whose hosting domain is ownerOverlayID into
+// overlay scratch maps without overwriting tombstones or existing live owners,
+// stopping at deferred hosts (Overlay/VirtualScroll) after publishing the host
+// node's own handles.
+func publishLiveSubtreeRootToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, root *RenderNode) {
+	if t == nil || s == nil || root == nil {
 		return
 	}
 	var walk func(n *RenderNode)
@@ -333,8 +334,19 @@ func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverl
 			walk(ch)
 		}
 	}
+	walk(root)
+}
+
+// publishLiveSubtreeToOverlayMaps publishes handles of live non-deferred shell
+// nodes whose hosting domain is ownerOverlayID into overlay scratch maps without
+// overwriting tombstones or existing different live winners, stopping at deferred
+// hosts (Overlay/VirtualScroll) after publishing the host node's own handles.
+func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverlayID NodeID, roots []*RenderNode) {
+	if t == nil || s == nil || len(roots) == 0 {
+		return
+	}
 	for _, r := range roots {
-		walk(r)
+		publishLiveSubtreeRootToOverlayMaps(t, s, ownerOverlayID, r)
 	}
 }
 
@@ -346,6 +358,7 @@ func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlay
 	if t == nil || s == nil || len(roots) == 0 {
 		return false
 	}
+	purgeDeadOrUnmountedFromOverlayMaps(t, s, nil)
 	conflict := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
@@ -368,7 +381,15 @@ func publishOverlayLayerFullToMaps(t *treeStore, s *overlayScratch, ownerOverlay
 	return conflict
 }
 
-func canWriteOverlayHandle(t *treeStore, prev NodeID, exists bool, curID NodeID, keepZero bool) (write bool, conflict bool) {
+func canWriteOverlayHandle[K comparable](
+	t *treeStore,
+	prev NodeID,
+	exists bool,
+	curID NodeID,
+	key K,
+	ownerKey func(*RenderNode) K,
+	keepZero bool,
+) (write bool, conflict bool) {
 	if !exists {
 		return true, false
 	}
@@ -378,7 +399,7 @@ func canWriteOverlayHandle(t *treeStore, prev NodeID, exists bool, curID NodeID,
 	if prev == curID {
 		return true, false
 	}
-	if prevNode := t.arena.resolve(prev); prevNode != nil && prevNode.flags&flagDead == 0 {
+	if prevNode := t.arena.resolve(prev); prevNode != nil && prevNode.flags&flagDead == 0 && ownerKey(prevNode) == key {
 		return false, true
 	}
 	return true, false
@@ -389,7 +410,7 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 	conflict := false
 	if gk := n.globalKey(); gk.Valid() {
 		prev, exists := s.frameGKs[gk]
-		write, c := canWriteOverlayHandle(t, prev, exists, n.id, true)
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, gk, (*RenderNode).globalKey, true)
 		if c {
 			conflict = true
 		}
@@ -399,7 +420,7 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 	}
 	if r := nodeRef(n); r != nil {
 		prev, exists := s.frameRefs[r]
-		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, r, nodeRef, false)
 		if c || t.refOwnerConflict(r) {
 			conflict = true
 			write = false
@@ -413,7 +434,7 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 	}
 	if os := nodeOverflowState(n); os != nil {
 		prev, exists := s.frameOverflowStates[os]
-		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, os, nodeOverflowState, false)
 		if c || t.overflowStateOwnerConflict(os) {
 			conflict = true
 			write = false
@@ -424,7 +445,7 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 	}
 	if ts := nodeTextFieldState(n); ts != nil {
 		prev, exists := s.seenTextStates[ts]
-		write, c := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		write, c := canWriteOverlayHandle(t, prev, exists, n.id, ts, nodeTextFieldState, false)
 		if c || t.textFieldStateOwnerConflict(ts) {
 			conflict = true
 			write = false
@@ -435,7 +456,7 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 	}
 	if c := nodeScrollController(n); c != nil {
 		prev, exists := s.frameScrollControllers[c]
-		write, dup := canWriteOverlayHandle(t, prev, exists, n.id, false)
+		write, dup := canWriteOverlayHandle(t, prev, exists, n.id, c, nodeScrollController, false)
 		if dup || t.scrollControllerOwnerConflict(c) {
 			conflict = true
 			write = false
@@ -451,9 +472,9 @@ func publishSingleNodeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverla
 }
 
 // purgeDeadOrUnmountedFromOverlayMaps deletes entries from overlay scratch maps
-// solely when their current stored target ID belongs to actuallyUnmounted or
-// resolves to nil/dead. Valid mappings already transferred to another live
-// Overlay (e.g. r -> N_B) and GlobalKey tombstones (NodeID(0)) are preserved.
+// when their current stored target ID belongs to actuallyUnmounted, resolves to
+// nil/dead, or (for handle maps) points to a live node that no longer owns that
+// handle. Valid live owners and GlobalKey tombstones (NodeID(0)) are preserved.
 func purgeDeadOrUnmountedFromOverlayMaps(t *treeStore, s *overlayScratch, actuallyUnmounted []*RenderNode) {
 	if t == nil || s == nil {
 		return
@@ -467,13 +488,13 @@ func purgeDeadOrUnmountedFromOverlayMaps(t *treeStore, s *overlayScratch, actual
 			}
 		}
 	}
-	purgeOverlayHandleMap(t, s.frameGKs, unmountedSet, true)
-	purgeOverlayHandleMap(t, s.frameRefs, unmountedSet, false)
-	purgeOverlayHandleMap(t, s.ovPendingRefs, unmountedSet, false)
-	purgeOverlayHandleMap(t, s.frameOverflowStates, unmountedSet, false)
-	purgeOverlayHandleMap(t, s.seenTextStates, unmountedSet, false)
-	purgeOverlayHandleMap(t, s.frameScrollControllers, unmountedSet, false)
-	purgeOverlayHandleMap(t, s.ovPendingScrollControllers, unmountedSet, false)
+	purgeOverlayHandleMap(t, s.frameGKs, unmountedSet, (*RenderNode).globalKey, true)
+	purgeOverlayHandleMap(t, s.frameRefs, unmountedSet, nodeRef, false)
+	purgeOverlayHandleMap(t, s.ovPendingRefs, unmountedSet, nodeRef, false)
+	purgeOverlayHandleMap(t, s.frameOverflowStates, unmountedSet, nodeOverflowState, false)
+	purgeOverlayHandleMap(t, s.seenTextStates, unmountedSet, nodeTextFieldState, false)
+	purgeOverlayHandleMap(t, s.frameScrollControllers, unmountedSet, nodeScrollController, false)
+	purgeOverlayHandleMap(t, s.ovPendingScrollControllers, unmountedSet, nodeScrollController, false)
 	purgeOverlayIDSet(t, s.placedReady, unmountedSet)
 	purgeOverlayIDSet(t, s.ovProcessed, unmountedSet)
 	purgeOverlayIDSet(t, s.cleanVerified, unmountedSet)
@@ -492,12 +513,31 @@ func shouldPurgeOverlayMapID(t *treeStore, id NodeID, unmounted map[NodeID]struc
 	return n == nil || n.flags&flagDead != 0
 }
 
-func purgeOverlayHandleMap[K comparable](t *treeStore, m map[K]NodeID, unmounted map[NodeID]struct{}, keepZero bool) {
+func shouldPurgeOverlayHandleEntry[K comparable](
+	t *treeStore,
+	id NodeID,
+	unmounted map[NodeID]struct{},
+	key K,
+	ownerKey func(*RenderNode) K,
+) bool {
+	if shouldPurgeOverlayMapID(t, id, unmounted) {
+		return true
+	}
+	return ownerKey(t.arena.resolve(id)) != key
+}
+
+func purgeOverlayHandleMap[K comparable](
+	t *treeStore,
+	m map[K]NodeID,
+	unmounted map[NodeID]struct{},
+	ownerKey func(*RenderNode) K,
+	keepZero bool,
+) {
 	for k, id := range m {
 		if keepZero && !id.Valid() {
 			continue
 		}
-		if shouldPurgeOverlayMapID(t, id, unmounted) {
+		if shouldPurgeOverlayHandleEntry(t, id, unmounted, k, ownerKey) {
 			delete(m, k)
 		}
 	}

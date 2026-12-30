@@ -2338,9 +2338,17 @@ func TestVirtualScrollD4720R2Closure(t *testing.T) {
 		ovHost := trP.arena.alloc()
 		ovHost.kind = kindOverlay
 		nWinner := trP.arena.alloc()
+		nWinner.kind = kindOverflowRow
 		nWinner.parentPtr = ovHost
+		nWinnerText := trP.arena.alloc()
+		nWinnerText.kind = kindEditableText
+		nWinnerText.parentPtr = ovHost
 		nChallenger := trP.arena.alloc()
+		nChallenger.kind = kindOverflowRow
 		nChallenger.parentPtr = ovHost
+		nChallengerText := trP.arena.alloc()
+		nChallengerText.kind = kindEditableText
+		nChallengerText.parentPtr = ovHost
 		nDeadPrev := trP.arena.alloc()
 		nDeadPrev.parentPtr = ovHost
 		markNodeDead(trP, nDeadPrev)
@@ -2348,18 +2356,24 @@ func TestVirtualScrollD4720R2Closure(t *testing.T) {
 		tsP := NewTextFieldState("p")
 		scP := NewScrollController()
 		refDead := NewRef()
+		nWinner.ensureCold().overflow = &overflowCold{state: osP}
+		nWinnerText.ensureCold().editable = &editableCold{state: tsP}
+		nWinner.ensureCold().scroll = &scrollCold{controller: scP}
 		sP.frameOverflowStates[osP] = nWinner.id
-		sP.seenTextStates[tsP] = nWinner.id
+		sP.seenTextStates[tsP] = nWinnerText.id
 		sP.frameScrollControllers[scP] = nWinner.id
 		sP.frameRefs[refDead] = nDeadPrev.id
 		nChallenger.ensureCold().overflow = &overflowCold{state: osP}
-		nChallenger.ensureCold().editable = &editableCold{state: tsP}
+		nChallengerText.ensureCold().editable = &editableCold{state: tsP}
 		nChallenger.ensureCold().scroll = &scrollCold{controller: scP}
 		nChallenger.ensureCold().ref = refDead
 		if !publishSingleNodeToOverlayMaps(trP, sP, ovHost.id, nChallenger) {
-			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live Overflow/TextField/ScrollController winners")
+			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live Overflow/ScrollController winners")
 		}
-		if sP.frameOverflowStates[osP] != nWinner.id || sP.seenTextStates[tsP] != nWinner.id || sP.frameScrollControllers[scP] != nWinner.id {
+		if !publishSingleNodeToOverlayMaps(trP, sP, ovHost.id, nChallengerText) {
+			t.Fatal("expected publishSingleNodeToOverlayMaps to report conflict on live TextField winner")
+		}
+		if sP.frameOverflowStates[osP] != nWinner.id || sP.seenTextStates[tsP] != nWinnerText.id || sP.frameScrollControllers[scP] != nWinner.id {
 			t.Fatal("expected live winners preserved without overwrite across Overflow/TextField/ScrollController")
 		}
 		if sP.frameRefs[refDead] != nChallenger.id {

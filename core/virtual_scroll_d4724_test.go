@@ -497,7 +497,9 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				okGeo, okIdxFirst, okIdx, ctrlVar.Offset().Y)
 		}
 
-		// Same-container ScrollIntoView -> ScrollToIndex in one FIFO batch hits sc.offset != proj.projOffset recompute.
+		// Same-container ScrollIntoView -> ScrollToIndex in one FIFO batch hits proj.projOffset != entry.toIndexBase recompute:
+		// ScrollIntoView(row 4: [80, 100]) moves viewport [0, 40] -> [60, 100] (offset=60);
+		// then ScrollToIndex(row 1: [20, 40]) must recompute from updated base 60 -> 20 (old stale base 0 would stay at 0!).
 		sameRowRef := NewRef()
 		ctrlSame := NewScrollController()
 		hcSame := newHeadlessCore(corebridge.HeadlessConfig{
@@ -505,11 +507,11 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				Axis:       ScrollAxisVertical,
 				ItemCount:  20,
 				ItemExtent: 20,
-				Overscan:   2,
+				Overscan:   4,
 				Controller: ctrlSame,
 				BuildItem: func(_ *VirtualScrollContext, idx int) Element {
-					if idx == 2 {
-						return Div().Ref(sameRowRef).ID("h1a-same-r2")
+					if idx == 4 {
+						return Div().Ref(sameRowRef).ID("h1a-same-r4")
 					}
 					return Div().ID("h1a-same-r-" + strconv.Itoa(idx))
 				},
@@ -522,21 +524,20 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 		defer hcSame.Close()
 		hcSame.win.Run(func(cx *Cx) {
 			sameRowRef.ScrollIntoView(cx, ScrollOptions{})
-			ctrlSame.ScrollToIndex(cx, 10, ScrollOptions{})
+			ctrlSame.ScrollToIndex(cx, 1, ScrollOptions{})
 		})
 		hcSame.Frame()
 		if hcSame.win.pipeline.lastVerifyErr != nil {
 			t.Fatalf("H1a same-container FIFO VerifyIncremental failed: %v", hcSame.win.pipeline.lastVerifyErr)
 		}
-		// Index 10 spans [200, 220] with viewport=40 -> offset=180.
-		if ctrlSame.Offset().Y != 180 {
-			t.Fatalf("H1a same-container FIFO offY=%v want 180", ctrlSame.Offset().Y)
+		// Row 4 reveal moves offset to 60; then row 1 ([20, 40]) minimal reveal from 60 -> 20 (stale base 0 would yield 0).
+		if ctrlSame.Offset().Y != 20 {
+			t.Fatalf("H1a same-container FIFO offY=%v want 20", ctrlSame.Offset().Y)
 		}
 
-		// 1b: Geometry command (both zero-delta already-visible AND moving) blocks pull-on-visit;
-		// then FIFO ScrollToIndex triggers ItemExtentAt panic inside projectVirtualScrollForFIFO ->
-		// MUST release owned extents, skip trailing ScrollToY on the same container, NEVER leak raw panic,
-		// and route through next-round DFS into ErrorBoundary identically in Hot and Cold!
+		// 1b: End-to-end check that a preceding geometry command (already-visible or moving) + dirty container
+		// ItemExtentAt panic routes cleanly through DFS into ErrorBoundary and skips trailing ScrollToY
+		// identically in Hot and Cold; 1c below directly exercises projectVirtualScrollForFIFO catch/release/re-dirty.
 		for _, alreadyVisible := range []bool{true, false} {
 			sub := "geo_moves"
 			if alreadyVisible {
@@ -988,97 +989,734 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 				}
 			})
 		}
+	})
 
-		// Overlay shell tombstone vs same-overlay VS in-row EB recovery (same frame: in-row EB skips shell tombstone 0
-		// during recoverBoundaryTx; second shell EB preserves shell tombstone 0 in dropOwnLayerRowSeeds).
-		t.Run("OverlayShellTombstoneIsolationVsInRowAndShellEB", func(t *testing.T) {
-			for _, target := range []string{"inrow", "shell"} {
-				t.Run(target, func(t *testing.T) {
-					gkShellTomb := NewGlobalKey()
-					trip := NewState(false)
-					var topErr error
-					hc := newHeadlessCore(corebridge.HeadlessConfig{
-						Root: ErrorBoundary(
-							func(*Cx) Element {
-								return Overlay(OverlaySpec{
-									Position: &Point{X: 0, Y: 0},
-									Content: func(*Cx) Element {
-										return Column(
-											// 1. Overlay shell EB that records gkShellTomb then panics on trip -> leaves tombstone 0 in s.frameGKs.
-											ErrorBoundary(
-												func(cx *Cx) Element {
-													if trip.Get(cx) {
-														return Column(
-															Div().GlobalKey(gkShellTomb).ID("ov-tomb-dead"),
-															Func(func(*Cx) Element { panic("ov-shell-tomb-seed") }),
-														)
-													}
-													return Div().ID("ov-tomb-idle")
-												},
-												func(_ error, _ func()) Element { return Div().ID("ov-tomb-fb") },
-											),
-											// 2. Overlay VS with an in-row EB that panics when target=="inrow".
-											VirtualScroll(VirtualScrollSpec{
-												Axis:       ScrollAxisVertical,
-												ItemCount:  1,
-												ItemExtent: 20,
-												BuildItem: func(_ *VirtualScrollContext, _ int) Element {
-													return ErrorBoundary(
-														func(cx *Cx) Element {
-															if target == "inrow" && trip.Get(cx) {
-																panic("ov-inrow-eb-boom")
-															}
-															return Div().ID("ov-inrow-ok")
-														},
-														func(_ error, _ func()) Element {
-															return Div().ID("ov-inrow-fb-ok")
-														},
+	// 6. P1-4: Overlay shell tombstone in s.frameGKs vs:
+	//    - inrow: Step 2 panic inside in-row EB triggers recoverBoundaryTx(inDeferredRow=true) -> skips shell tombstone 0
+	//      at core/lifecycle.go:280 and mounts fallback reusing gkShellTomb!
+	//    - shell: VS uncaught panic escapes to outer shell EB2 via finalizeContainerEscapeRecovery ->
+	//      recoverBoundaryTx(seedLayerLive, inDeferredRow=false) -> preserves shell tombstone 0 at core/lifecycle.go:324
+	//      in dropOwnLayerRowSeeds and escalates errDuplicateGlobalKey!
+	t.Run("OverlayShellTombstoneIsolationVsInRowAndShellEB", func(t *testing.T) {
+		for _, target := range []string{"inrow", "shell"} {
+			t.Run(target, func(t *testing.T) {
+				gkShellTomb := NewGlobalKey()
+				trip := NewState(false)
+				var topErr error
+				hc := newHeadlessCore(corebridge.HeadlessConfig{
+					Root: ErrorBoundary(
+						func(*Cx) Element {
+							return Overlay(OverlaySpec{
+								Position: &Point{X: 0, Y: 0},
+								Content: func(*Cx) Element {
+									return Column(
+										// 1. Overlay shell EB that records gkShellTomb then panics on trip -> writes s.frameGKs[gkShellTomb]=0.
+										ErrorBoundary(
+											func(cx *Cx) Element {
+												if trip.Get(cx) {
+													return Column(
+														Div().GlobalKey(gkShellTomb).ID("ov-tomb-dead"),
+														Func(func(*Cx) Element { panic("ov-shell-tomb-seed") }),
 													)
-												},
-											}).Style(vsBoxStyle(80, 20)),
-											// 3. Second overlay shell EB that panics when target=="shell" and reuses gkShellTomb ->
-											//    dropOwnLayerRowSeeds MUST preserve shell tombstone 0 so this escalates errDuplicateGlobalKey!
-											ErrorBoundary(
-												func(cx *Cx) Element {
-													if target == "shell" && trip.Get(cx) {
-														panic("ov-shell-eb2-boom")
-													}
-													return Div().ID("ov-shell-eb2-ok")
-												},
-												func(_ error, _ func()) Element {
-													return Div().GlobalKey(gkShellTomb).ID("ov-shell-eb2-fb")
-												},
-											),
-										)
-									},
-								})
+												}
+												return Div().ID("ov-tomb-idle")
+											},
+											func(_ error, _ func()) Element { return Div().ID("ov-tomb-fb") },
+										),
+										// 2. Overlay VS with an in-row EB whose child panics in Step 2 (PaintBindings.Style) when target=="inrow",
+										//    entering recoverBoundaryTx(..., seedLayerLive, s, st) with inDeferredRow=true!
+										VirtualScroll(VirtualScrollSpec{
+											Axis:       ScrollAxisVertical,
+											ItemCount:  1,
+											ItemExtent: 20,
+											BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+												return ErrorBoundary(
+													func(cx *Cx) Element {
+														el := Div().ID("ov-inrow-ok")
+														if target == "inrow" && trip.Get(cx) {
+															el = el.Paint(PaintBindings{
+																Style: func(FrameClock, *PaintStyleBuilder) {
+																	panic("ov-inrow-step2-boom")
+																},
+															})
+														}
+														return el
+													},
+													func(_ error, _ func()) Element {
+														return Div().GlobalKey(gkShellTomb).ID("ov-inrow-fb-ok")
+													},
+												)
+											},
+										}).Style(vsBoxStyle(80, 20)),
+										// 3. Second overlay shell EB wrapping a VS that panics uncaught when target=="shell" ->
+										//    escapes via finalizeContainerEscapeRecovery -> recoverBoundaryTx(seedLayerLive, s, st) ->
+										//    dropOwnLayerRowSeeds preserves shell tombstone 0 so fallback reusing gkShellTomb escalates!
+										ErrorBoundary(
+											func(*Cx) Element {
+												return VirtualScroll(VirtualScrollSpec{
+													Axis:       ScrollAxisVertical,
+													ItemCount:  1,
+													ItemExtent: 20,
+													BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+														if target == "shell" && trip.Get(vc) {
+															panic("ov-shell-vs-escape-boom")
+														}
+														return Div().ID("ov-shell-eb2-ok")
+													},
+												}).Style(vsBoxStyle(80, 20))
+											},
+											func(_ error, _ func()) Element {
+												return Div().GlobalKey(gkShellTomb).ID("ov-shell-eb2-fb")
+											},
+										),
+									)
+								},
+							})
+						},
+						func(_ error, _ func()) Element { return Div().ID("ov-outer-top-fb") },
+					).OnError(func(err error) { topErr = err }),
+					Width:                120,
+					Height:               120,
+					VerifyIncremental:    true,
+					VerifyIncrementalSet: true,
+				})
+				defer hc.Close()
+				hc.Run(func(any) { trip.Set(true) })
+				if hc.win.pipeline.lastVerifyErr != nil {
+					t.Fatalf("target=%s VerifyIncremental failed: %v", target, hc.win.pipeline.lastVerifyErr)
+				}
+				if target == "inrow" {
+					if _, err := hc.Inspect("ov-inrow-fb-ok"); err != nil {
+						t.Fatalf("inrow expected fallback reusing gkShellTomb mounted: %v", err)
+					}
+					if topErr != nil {
+						t.Fatalf("inrow must NOT escalate shell tombstone, got %v", topErr)
+					}
+				} else {
+					if !errors.Is(topErr, errDuplicateGlobalKey) {
+						t.Fatalf("shell expected errDuplicateGlobalKey from preserved shell tombstone, got %v", topErr)
+					}
+					if _, err := hc.Inspect("ov-outer-top-fb"); err != nil {
+						t.Fatalf("shell expected outer top fallback: %v", err)
+					}
+				}
+			})
+		}
+	})
+
+	// 7. P1-1: proj.projOffset is the sole offset SSOT for ScrollToIndex during pull-on-visit and FIFO.
+	t.Run("R1_P1_1_ToIndexBaseProjectionTruth", func(t *testing.T) {
+		t.Run("content_shrink_oversized_row0_idempotent", func(t *testing.T) {
+			count := NewState(6)
+			ctrl := NewScrollController()
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Func(func(cx *Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  count.Get(cx),
+						ItemExtent: 300,
+						Controller: ctrl,
+						BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+							return Div().ID("shrink-r-" + strconv.Itoa(idx))
+						},
+					}).Style(vsBoxStyle(100, 100))
+				}),
+				Width:                120,
+				Height:               120,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			// Frame 1 -> scroll to Y=500 (maxY = 6*300 - 100 = 1700).
+			hc.win.Run(func(cx *Cx) { ctrl.ScrollToY(cx, 500, ScrollOptions{}) })
+			hc.Frame()
+			if ctrl.Offset().Y != 500 {
+				t.Fatalf("setup offset = %v, want 500", ctrl.Offset().Y)
+			}
+			// Frame 2: shrink to 1 oversized row (300px in 100px viewport -> projOffset clamps to 200)
+			// + ScrollToIndex(0). Row 0 [0, 300] already covers [200, 300], so offset MUST stay idempotent at 200.
+			hc.win.Run(func(cx *Cx) {
+				count.Set(1)
+				ctrl.ScrollToIndex(cx, 0, ScrollOptions{})
+			})
+			hc.Frame()
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("shrink VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			}
+			if got := ctrl.Offset().Y; got != 200 {
+				t.Fatalf("shrink oversized row0 ScrollToIndex(0) got=%v, want 200", got)
+			}
+		})
+
+		t.Run("stick_to_bottom_growth_pull_vs_fifo_parity", func(t *testing.T) {
+			cases := []struct {
+				idx   int
+				wantY float32
+			}{
+				{idx: 9, wantY: 180},
+				{idx: 12, wantY: 240},
+				{idx: 15, wantY: 300},
+				{idx: 18, wantY: 360},
+			}
+			for _, tc := range cases {
+				for _, withGeo := range []bool{false, true} {
+					sub := "idx" + strconv.Itoa(tc.idx) + "_pull"
+					if withGeo {
+						sub = "idx" + strconv.Itoa(tc.idx) + "_fifo"
+					}
+					t.Run(sub, func(t *testing.T) {
+						count := NewState(10)
+						ctrl := NewScrollController()
+						geoRef := NewRef()
+						hc := newHeadlessCore(corebridge.HeadlessConfig{
+							Root: Column(
+								ScrollView(ScrollViewSpec{
+									Axis: ScrollAxisVertical,
+									Child: Column(
+										Div().Style(vsBoxStyle(80, 40)),
+										Div().Ref(geoRef).Style(vsBoxStyle(80, 20)),
+									),
+								}).Style(vsBoxStyle(100, 40)),
+								Func(func(cx *Cx) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:          ScrollAxisVertical,
+										ItemCount:     count.Get(cx),
+										ItemExtent:    20,
+										StickToBottom: true,
+										Controller:    ctrl,
+										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+											return Div().ID("stb-idx-" + strconv.Itoa(idx))
+										},
+									}).Style(vsBoxStyle(100, 40))
+								}),
+							),
+							Width:                120,
+							Height:               120,
+							VerifyIncremental:    true,
+							VerifyIncrementalSet: true,
+						})
+						defer hc.Close()
+						if ctrl.Offset().Y != 160 {
+							t.Fatalf("%s initial StickToBottom offset=%v, want 160", sub, ctrl.Offset().Y)
+						}
+						hc.win.Run(func(cx *Cx) {
+							count.Set(20)
+							if withGeo {
+								geoRef.ScrollIntoView(cx, ScrollOptions{})
+							}
+							ctrl.ScrollToIndex(cx, tc.idx, ScrollOptions{})
+						})
+						hc.Frame()
+						if hc.win.pipeline.lastVerifyErr != nil {
+							t.Fatalf("%s VerifyIncremental failed: %v", sub, hc.win.pipeline.lastVerifyErr)
+						}
+						if got := ctrl.Offset().Y; got != tc.wantY {
+							t.Fatalf("%s ScrollToIndex(%d) got=%v, want %v", sub, tc.idx, got, tc.wantY)
+						}
+					})
+				}
+			}
+		})
+	})
+
+	// 8. P1-2: Overlay live node in-place handle transfer and abandonment (zero pendingUnmount).
+	t.Run("R1_P1_2_OverlayInPlaceHandleTransferAndDrop", func(t *testing.T) {
+		t.Run("transfer_ref_and_ctrl_n0_to_n1_zero_unmount", func(t *testing.T) {
+			holder := NewState(0)
+			r := NewRef()
+			innerCtrl := NewScrollController()
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Column(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 0, Y: 0},
+						Content: func(*Cx) Element {
+							return VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  2,
+								ItemExtent: 30,
+								ItemKey:    func(idx int) string { return "k-" + strconv.Itoa(idx) },
+								BuildItem: func(vc *VirtualScrollContext, idx int) Element {
+									h := holder.Get(vc)
+									if idx == h {
+										return ScrollView(ScrollViewSpec{
+											Axis:       ScrollAxisVertical,
+											Controller: innerCtrl,
+											Child:      Div().Ref(r).ID("tr-held-" + strconv.Itoa(idx)).Style(vsBoxStyle(60, 80)),
+										}).ID("tr-sv-" + strconv.Itoa(idx)).Style(vsBoxStyle(60, 30))
+									}
+									return ScrollView(ScrollViewSpec{
+										Axis:  ScrollAxisVertical,
+										Child: Div().ID("tr-idle-" + strconv.Itoa(idx)).Style(vsBoxStyle(60, 80)),
+									}).ID("tr-sv-" + strconv.Itoa(idx)).Style(vsBoxStyle(60, 30))
+								},
+							}).Style(vsBoxStyle(80, 60))
+						},
+					}),
+					Overlay(OverlaySpec{
+						AnchorRef: r,
+						Content: func(*Cx) Element {
+							return Div().ID("ov2-anchored").Style(vsBoxStyle(20, 10))
+						},
+					}),
+				),
+				Width:                160,
+				Height:               160,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			ov2Before, err := hc.Inspect("ov2-anchored")
+			if err != nil {
+				t.Fatalf("Frame 1 ov2-anchored missing: %v", err)
+			}
+			// Transfer Ref(r) & ScrollController from row 0 (Y=0..30) to row 1 (Y=30..60) in-place with zero unmounts,
+			// and verify Ov2 relocates to row 1, innerCtrl.ScrollToY(25) settles true, and subsequent ScrollIntoView(r) settles true.
+			var settledCtrl bool
+			hc.win.Run(func(cx *Cx) {
+				holder.Set(1)
+				innerCtrl.ScrollToY(cx, 25, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settledCtrl = ok }})
+			})
+			hc.Frame()
+			hc.Settle()
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("transfer VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			}
+			ov2After, err := hc.Inspect("ov2-anchored")
+			if err != nil {
+				t.Fatalf("Frame 2 ov2-anchored missing: %v", err)
+			}
+			if ov2After.Bounds.Y <= ov2Before.Bounds.Y {
+				t.Fatalf("Ov2 did not relocate from row 0 to row 1: before=%+v after=%+v", ov2Before.Bounds, ov2After.Bounds)
+			}
+			if !settledCtrl || innerCtrl.Offset().Y != 25 {
+				t.Fatalf("transfer controller command failed: settledCtrl=%v offY=%v", settledCtrl, innerCtrl.Offset().Y)
+			}
+			var settledInto bool
+			hc.win.Run(func(cx *Cx) {
+				r.ScrollIntoView(cx, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { settledInto = ok }})
+			})
+			hc.Frame()
+			hc.Settle()
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("post-transfer ScrollIntoView VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			}
+			if !settledInto {
+				t.Fatal("post-transfer ScrollIntoView(r) expected settled true")
+			}
+		})
+
+		t.Run("abandon_ref_zero_unmount_unanchors_ov2", func(t *testing.T) {
+			attach := NewState(true)
+			r := NewRef()
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Column(
+					Overlay(OverlaySpec{
+						Position: &Point{X: 0, Y: 0},
+						Content: func(*Cx) Element {
+							return VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 30,
+								ItemKey:    func(idx int) string { return "k-" + strconv.Itoa(idx) },
+								BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+									el := Div().ID("ab-row0").Style(vsBoxStyle(60, 30))
+									if attach.Get(vc) {
+										el = el.Ref(r)
+									}
+									return el
+								},
+							}).Style(vsBoxStyle(80, 40))
+						},
+					}),
+					Overlay(OverlaySpec{
+						AnchorRef: r,
+						Content: func(*Cx) Element {
+							return Div().ID("ov2-ab-anchored").Style(vsBoxStyle(20, 10))
+						},
+					}),
+				),
+				Width:                160,
+				Height:               120,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			if _, err := hc.Inspect("ov2-ab-anchored"); err != nil {
+				t.Fatalf("Frame 1 expected ov2-ab-anchored mounted: %v", err)
+			}
+			// Row 0 abandons Ref(r) in-place with zero unmounts -> Ov2 must NOT stay anchored to stale N0!
+			hc.Run(func(any) { attach.Set(false) })
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("abandon VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			}
+			if _, err := hc.Inspect("ov2-ab-anchored"); err == nil {
+				t.Fatal("Frame 2 expected ov2-ab-anchored unmounted after row 0 abandoned Ref(r) in-place")
+			}
+		})
+
+		t.Run("whitebox_stale_live_owner_overwritten_and_purged_all_5_handles", func(t *testing.T) {
+			tr := newTreeStore(NewApp())
+			s := &overlayScratch{}
+			s.ensureMaps()
+			ov := tr.arena.alloc()
+			ov.kind = kindOverlay
+			nOld := tr.arena.alloc()
+			nOld.kind = kindOverflowRow
+			nOld.parentPtr = ov
+			nNew := tr.arena.alloc()
+			nNew.kind = kindOverflowRow
+			nNew.parentPtr = ov
+			nNewText := tr.arena.alloc()
+			nNewText.kind = kindEditableText
+			nNewText.parentPtr = ov
+
+			gk := NewGlobalKey()
+			ref := NewRef()
+			ovState := NewOverflowState()
+			tfState := NewTextFieldState("x")
+			ctrl := NewScrollController()
+
+			// nOld is LIVE (not flagDead), but no longer owns any of the 5 handles!
+			s.frameGKs[gk] = nOld.id
+			s.frameRefs[ref] = nOld.id
+			s.ovPendingRefs[ref] = nOld.id
+			s.frameOverflowStates[ovState] = nOld.id
+			s.seenTextStates[tfState] = nOld.id
+			s.frameScrollControllers[ctrl] = nOld.id
+			s.ovPendingScrollControllers[ctrl] = nOld.id
+
+			// 1. Live challengers owning all 5 handles must overwrite stale live nOld with conflict == false.
+			nNew.ensureCold().globalKey = gk
+			nNew.ensureCold().ref = ref
+			nNew.ensureCold().overflow = &overflowCold{state: ovState}
+			nNew.ensureCold().scroll = &scrollCold{controller: ctrl}
+			nNewText.ensureCold().editable = &editableCold{state: tfState}
+			if publishSingleNodeToOverlayMaps(tr, s, ov.id, nNew) || publishSingleNodeToOverlayMaps(tr, s, ov.id, nNewText) {
+				t.Fatal("stale live previous owner must be overwritten without reporting conflict")
+			}
+			if s.frameGKs[gk] != nNew.id || s.frameRefs[ref] != nNew.id || s.ovPendingRefs[ref] != nNew.id ||
+				s.frameOverflowStates[ovState] != nNew.id || s.seenTextStates[tfState] != nNewText.id ||
+				s.frameScrollControllers[ctrl] != nNew.id || s.ovPendingScrollControllers[ctrl] != nNew.id {
+				t.Fatal("expected all 5 handle maps updated to live new owners")
+			}
+
+			// 2. Abandon all 5 handles on live nodes -> purgeDeadOrUnmountedFromOverlayMaps(nil) must delete all 5.
+			nNew.cold.globalKey = GlobalKey{}
+			nNew.cold.ref = nil
+			nNew.cold.overflow.state = nil
+			nNew.cold.scroll.controller = nil
+			nNewText.cold.editable.state = nil
+			purgeDeadOrUnmountedFromOverlayMaps(tr, s, nil)
+			if len(s.frameGKs) != 0 || len(s.frameRefs) != 0 || len(s.ovPendingRefs) != 0 ||
+				len(s.frameOverflowStates) != 0 || len(s.seenTextStates) != 0 ||
+				len(s.frameScrollControllers) != 0 || len(s.ovPendingScrollControllers) != 0 {
+				t.Fatalf("expected all 5 abandoned handle maps empty after purge")
+			}
+		})
+	})
+
+	// 9. P1-3: Overlay nested VirtualScrolls (6 & 8 levels > maxTightBoxRoundsPerFrame=4)
+	//    reach target index 5 across all levels in a single round via incremental row publish.
+	t.Run("R1_P1_3_OverlayNestedVirtualScrollSingleRoundPull", func(t *testing.T) {
+		for _, depth := range []int{6, 8} {
+			for _, hot := range []bool{false, true} {
+				sub := "depth" + strconv.Itoa(depth) + "_cold"
+				if hot {
+					sub = "depth" + strconv.Itoa(depth) + "_hot"
+				}
+				t.Run(sub, func(t *testing.T) {
+					ctrls := make([]*ScrollController, depth)
+					for i := range depth {
+						ctrls[i] = NewScrollController()
+					}
+					var buildLevel func(d int) Element
+					buildLevel = func(d int) Element {
+						return VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							ItemCount:  10,
+							ItemExtent: 20,
+							Overscan:   0,
+							Controller: ctrls[d],
+							BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+								if idx == 5 && d+1 < depth {
+									return buildLevel(d + 1)
+								}
+								return Div().ID("ovnest-d" + strconv.Itoa(d) + "-r" + strconv.Itoa(idx))
 							},
-							func(_ error, _ func()) Element { return Div().ID("ov-outer-top-fb") },
-						).OnError(func(err error) { topErr = err }),
-						Width:                120,
-						Height:               120,
+						}).Style(vsBoxStyle(100, 20))
+					}
+					show := NewState(hot)
+					root := Func(func(cx *Cx) Element {
+						if !show.Get(cx) {
+							return Div().ID("ovnest-empty")
+						}
+						return Overlay(OverlaySpec{
+							Position: &Point{X: 0, Y: 0},
+							Content:  func(*Cx) Element { return buildLevel(0) },
+						})
+					})
+					settled := make([]bool, depth)
+					hc := newHeadlessCore(corebridge.HeadlessConfig{
+						Root:                 root,
+						Width:                140,
+						Height:               100,
 						VerifyIncremental:    true,
 						VerifyIncrementalSet: true,
 					})
 					defer hc.Close()
-					hc.Run(func(any) { trip.Set(true) })
+					hc.win.Run(func(cx *Cx) {
+						if !hot {
+							show.Set(true)
+						}
+						for i := range depth {
+							k := i
+							ctrls[k].ScrollToIndex(cx, 5, ScrollOptions{
+								OnSettled: func(_ *Cx, ok bool) { settled[k] = ok },
+							})
+						}
+					})
+					hc.Frame()
+					hc.Settle()
 					if hc.win.pipeline.lastVerifyErr != nil {
-						t.Fatalf("target=%s VerifyIncremental failed: %v", target, hc.win.pipeline.lastVerifyErr)
+						t.Fatalf("%s VerifyIncremental failed: %v", sub, hc.win.pipeline.lastVerifyErr)
 					}
-					if target == "inrow" {
-						if _, err := hc.Inspect("ov-inrow-fb-ok"); err != nil {
-							t.Fatalf("inrow expected fallback mounted: %v", err)
+					if errs := hc.Errors(); len(errs) != 0 {
+						t.Fatalf("%s unexpected overlay errors (rounds exceeded?): %v", sub, errs)
+					}
+					for i := range depth {
+						if !settled[i] || ctrls[i].Offset().Y != 100 {
+							t.Fatalf("%s level %d: settled=%v offY=%v want (true, 100)", sub, i, settled[i], ctrls[i].Offset().Y)
 						}
-					} else {
-						if !errors.Is(topErr, errDuplicateGlobalKey) {
-							t.Fatalf("shell expected errDuplicateGlobalKey from preserved shell tombstone, got %v", topErr)
+					}
+					leafID := "ovnest-d" + strconv.Itoa(depth-1) + "-r5"
+					if _, err := hc.Inspect(leafID); err != nil {
+						t.Fatalf("%s expected leaf %s mounted: %v", sub, leafID, err)
+					}
+				})
+			}
+		}
+	})
+
+	// 10. P2-A: Budget-truncated VS skips all non-Flash FIFO controller commands (settles false),
+	//     and depth >= 16 VS skips FIFO ScrollToIndex projection without 4-round spin or errPostLayoutRoundsExceeded.
+	t.Run("R1_P2_A_TruncatedAndDepth16FIFOCommands", func(t *testing.T) {
+		t.Run("truncated_300_dirty_vs_scroll_to_bottom_and_by_settle_false", func(t *testing.T) {
+			for _, cmdKind := range []string{"ScrollToBottom", "ScrollBy"} {
+				t.Run(cmdKind, func(t *testing.T) {
+					const totalVS = 270
+					tick := NewState(0)
+					geoRef := NewRef()
+					tailCtrl := NewScrollController()
+					var settledSeen, settledOK bool
+					hc := newHeadlessCore(corebridge.HeadlessConfig{
+						Root: Column(
+							ScrollView(ScrollViewSpec{
+								Axis: ScrollAxisVertical,
+								Child: Column(
+									// Already visible at offset=0 so geoRef.ScrollIntoView blocks pull-on-visit
+									// without triggering a second post-layout round that would drain the remaining 14 VS.
+									Div().Ref(geoRef).Style(vsBoxStyle(40, 20)),
+									Div().Style(vsBoxStyle(40, 40)),
+								),
+							}).Style(vsBoxStyle(60, 20)),
+							Func(func(cx *Cx) Element {
+								tVal := tick.Get(cx)
+								children := make([]Element, totalVS)
+								for i := range totalVS {
+									var c *ScrollController
+									if i == totalVS-1 {
+										c = tailCtrl
+									}
+									children[i] = VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  5 + tVal,
+										ItemExtent: 10,
+										Controller: c,
+										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+											return Div().ID("trunc-" + strconv.Itoa(tVal) + "-" + strconv.Itoa(idx))
+										},
+									}).Style(vsBoxStyle(40, 20))
+								}
+								return Column(children...)
+							}),
+						),
+						Width:                100,
+						Height:               100,
+						VerifyIncremental:    false,
+						VerifyIncrementalSet: true,
+					})
+					defer hc.Close()
+					// Frame 2: dirty all 270 VS containers -> #269 is truncated (>256 budget).
+					// Preceding geoRef.ScrollIntoView routes tailCtrl command to FIFO (pull == nil),
+					// where isTruncatedVirtualScrollCmd MUST skip it so processRemainingScrollCommands settles false!
+					hc.win.Run(func(cx *Cx) {
+						tick.Set(1)
+						geoRef.ScrollIntoView(cx, ScrollOptions{})
+						opts := ScrollOptions{OnSettled: func(_ *Cx, ok bool) {
+							settledSeen = true
+							settledOK = ok
+						}}
+						if cmdKind == "ScrollToBottom" {
+							tailCtrl.ScrollToBottom(cx, opts)
+						} else {
+							tailCtrl.ScrollBy(cx, Point{Y: 20}, opts)
 						}
-						if _, err := hc.Inspect("ov-outer-top-fb"); err != nil {
-							t.Fatalf("shell expected outer top fallback: %v", err)
-						}
+					})
+					hc.Frame()
+					if !settledSeen || settledOK {
+						t.Fatalf("%s on truncated VS: settledSeen=%v settledOK=%v, want (true, false)", cmdKind, settledSeen, settledOK)
+					}
+					if tailCtrl.Offset().Y != 0 {
+						t.Fatalf("%s on truncated VS unexpectedly moved offset to %v", cmdKind, tailCtrl.Offset().Y)
 					}
 				})
 			}
 		})
+
+		t.Run("depth16_fifo_scroll_to_index_skips_without_spin_or_rounds_exceeded", func(t *testing.T) {
+			geoRef := NewRef()
+			deepCtrl := NewScrollController()
+			extentCalled := false
+			var buildNest func(d int) Element
+			buildNest = func(d int) Element {
+				if d == maxVirtualScrollNestDepth {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  5,
+						Controller: deepCtrl,
+						ItemExtentAt: func(int) float32 {
+							extentCalled = true
+							panic("depth16-extent-must-not-run")
+						},
+						BuildItem: func(_ *VirtualScrollContext, _ int) Element { return Div() },
+					}).Style(vsBoxStyle(40, 20))
+				}
+				return VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 20,
+					BuildItem:  func(_ *VirtualScrollContext, _ int) Element { return buildNest(d + 1) },
+				}).Style(vsBoxStyle(40, 20))
+			}
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Column(
+					ScrollView(ScrollViewSpec{
+						Axis: ScrollAxisVertical,
+						Child: Column(
+							Div().Style(vsBoxStyle(40, 40)),
+							Div().Ref(geoRef).Style(vsBoxStyle(40, 20)),
+						),
+					}).Style(vsBoxStyle(60, 20)),
+					buildNest(0),
+				),
+				Width:                100,
+				Height:               100,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			beforeErrs := len(hc.Errors())
+			var settledSeen, settledOK bool
+			hc.win.Run(func(cx *Cx) {
+				geoRef.ScrollIntoView(cx, ScrollOptions{})
+				deepCtrl.ScrollToIndex(cx, 2, ScrollOptions{
+					OnSettled: func(_ *Cx, ok bool) {
+						settledSeen = true
+						settledOK = ok
+					},
+				})
+			})
+			hc.Frame()
+			hc.Settle()
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("depth16 VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+			}
+			if extentCalled {
+				t.Fatal("depth >= 16 FIFO ScrollToIndex must NOT invoke ItemExtentAt")
+			}
+			for _, e := range hc.Errors()[beforeErrs:] {
+				if errors.Is(e, errPostLayoutRoundsExceeded) {
+					t.Fatalf("depth >= 16 FIFO ScrollToIndex must NOT trigger errPostLayoutRoundsExceeded: %v", hc.Errors()[beforeErrs:])
+				}
+			}
+			if !settledSeen || settledOK {
+				t.Fatalf("depth >= 16 FIFO ScrollToIndex: settledSeen=%v settledOK=%v, want (true, false)", settledSeen, settledOK)
+			}
+		})
+	})
+
+	// 11. P2-B: Outer ScrollToNode targeting a descendant inside an inner VirtualScroll
+	//     must block inner VS from pulling ahead and unmounting the target before FIFO runs.
+	t.Run("R1_P2_B_OuterScrollToNodeBlocksInnerVSPull", func(t *testing.T) {
+		outerCtrl := NewScrollController()
+		innerCtrl := NewScrollController()
+		targetRef := NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Root: ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: outerCtrl,
+				Child: Column(
+					Div().Style(vsBoxStyle(80, 100)),
+					VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  20,
+						ItemExtent: 20,
+						Overscan:   0,
+						Controller: innerCtrl,
+						BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+							if idx == 10 {
+								return Div().Ref(targetRef).ID("p2b-inner-r10")
+							}
+							return Div().ID("p2b-inner-r-" + strconv.Itoa(idx))
+						},
+					}).Style(vsBoxStyle(80, 40)),
+				),
+			}).Style(vsBoxStyle(100, 60)),
+			Width:                120,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+		})
+		defer hc.Close()
+		// Setup: scroll inner VS to Y=200 so row 10 is mounted; outerCtrl remains at Y=0.
+		hc.win.Run(func(cx *Cx) { innerCtrl.ScrollToY(cx, 200, ScrollOptions{}) })
+		hc.Frame()
+		targetID := targetRef.NodeID()
+		if !targetID.Valid() {
+			t.Fatal("setup: expected targetRef mounted in row 10")
+		}
+		// Direct predicate check: trailing outerCtrl.ScrollToNode(targetID) targeting a descendant of innerVS
+		// must make hasPullableScrollCmd(innerVS) return false.
+		innerVSNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		stCheck := &presentRestartState{
+			scrollBatch: scrollCmdBatch{
+				cmds: []scrollCommand{
+					{kind: scrollCmdToY, ctrl: innerCtrl, offset: Point{Y: 0}},
+					{kind: scrollCmdToNode, ctrl: outerCtrl, targetNodeID: targetID},
+				},
+				consumed: []bool{false, false},
+			},
+		}
+		if hc.win.pipeline.hasPullableScrollCmd(stCheck, nil, innerVSNode) {
+			t.Fatal("P2-B: outer ScrollToNode targeting inner VS descendant must block inner VS pull-on-visit")
+		}
+
+		var innerOK bool
+		hc.win.Run(func(cx *Cx) {
+			// Without P2-B, innerCtrl.ScrollToY(0) would pull-on-visit during DFS and unmount row 10
+			// before outerCtrl.ScrollToNode(targetID) runs in FIFO, leaving outerCtrl.Offset().Y == 0!
+			// With P2-B, both enter FIFO while row 10 is still alive, so outerCtrl scrolls to maxY=80.
+			innerCtrl.ScrollToY(cx, 0, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { innerOK = ok }})
+			outerCtrl.ScrollToNode(cx, targetID, ScrollOptions{})
+		})
+		hc.Frame()
+		hc.Settle()
+		if hc.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("P2-B VerifyIncremental failed: %v", hc.win.pipeline.lastVerifyErr)
+		}
+		if !innerOK || outerCtrl.Offset().Y != 80 || innerCtrl.Offset().Y != 0 {
+			t.Fatalf("P2-B unexpected state: innerOK=%v outerY=%v (want 80) innerY=%v (want 0)",
+				innerOK, outerCtrl.Offset().Y, innerCtrl.Offset().Y)
+		}
 	})
 }

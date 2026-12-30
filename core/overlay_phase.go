@@ -723,7 +723,6 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			return nil
 		}
 		if st.vpChanged {
-			p.tree.scrollGeomGen++
 			p.render.visualStale = true
 		}
 		if !p.verifyOnly && p.win != nil && (root.dirty&(dirtyStyle|subDirtyStyle) != 0 || root.inhDirtyMask() != 0) {
@@ -755,7 +754,6 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		mainLayoutsRan := p.counters.Layouts != layoutsBefore
 		if mainLayoutsRan {
 			st.mainLayoutsChanged = true
-			p.tree.selTopoGen++
 		}
 		root = p.tree.rootNode()
 		if root == nil {
@@ -1375,7 +1373,6 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 			s.ovProcessed[ovNode.id] = struct{}{}
 			return ovStepRejectedOrInactive
 		}
-		p.tree.selTopoGen++
 		if tx != nil {
 			tx.hadOverlayReconcile = true
 		}
@@ -2164,13 +2161,11 @@ func (p *framePipeline) deactivateOverlayCore(ovNode *RenderNode, state overlayS
 		}
 		p.stageSubtreeUnmount(ovNode.children)
 		ovNode.children = nil
-		p.tree.selTopoGen++
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 	}
 	if wasActive || wasReady {
 		p.tree.removeOverlayID(ovNode.id)
-		p.tree.selTopoGen++
 		p.tree.ids.dirty = true
 		p.tree.actionsDirty = true
 		p.render.visualStale = true
@@ -2633,7 +2628,6 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 	}
 	if orderChanged || p.tree.activeModalID != prevActiveModal {
-		p.tree.selTopoGen++
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
 	}

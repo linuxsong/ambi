@@ -441,7 +441,6 @@ func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
 	if n.flags&flagHidden == prevFlags&flagHidden {
 		return
 	}
-	p.tree.selTopoGen++
 	p.tree.actionsDirty = true
 	p.tree.ids.dirty = true
 	if n.isOverlayHost() {

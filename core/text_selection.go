@@ -220,13 +220,6 @@ type pendingReadOnlyLink struct {
 	crossedThreshold bool
 }
 
-type selScopeCacheEntry struct {
-	scopeID       NodeID
-	selTopoGen    uint64
-	scrollGeomGen uint64
-	participants  []*RenderNode
-}
-
 type resolvedTextSelectionNodeRange struct {
 	nodeID           NodeID
 	participantIndex int
@@ -311,7 +304,7 @@ func isSelectionExcludedInteractiveRole(role SemanticRole) bool {
 func nodeHasSelectionBlockingInteraction(n *RenderNode) bool {
 	if n.cold != nil && n.cold.interact != nil {
 		ic := n.cold.interact
-		if ic.onClick != nil || ic.onDrag != nil || !isEmptyActionCall(ic.actionCall) {
+		if ic.onClick != nil || ic.onDoubleClick != nil || ic.onDrag != nil || !isEmptyActionCall(ic.actionCall) {
 			return true
 		}
 	}
@@ -355,7 +348,7 @@ func selectionBoundaryKind(n, scopeRoot *RenderNode) selectionBoundary {
 	return selBoundaryAllow
 }
 
-func isValidSelectionScopeRoot(t *treeStore, n *RenderNode) bool {
+func isValidSelectionScopeRootBase(t *treeStore, n *RenderNode) bool {
 	if t == nil || n == nil || n.isOverlayHost() {
 		return false
 	}
@@ -369,6 +362,16 @@ func isValidSelectionScopeRoot(t *treeStore, n *RenderNode) bool {
 		return true
 	}
 	return n.kind == kindText && n.flags&flagSelectableText != 0 && n.cold != nil && n.cold.text != nil
+}
+
+func isValidSelectionScopeRoot(t *treeStore, n *RenderNode) bool {
+	if !isValidSelectionScopeRootBase(t, n) {
+		return false
+	}
+	if n.flags&flagSelectionScope != 0 {
+		return true
+	}
+	return enclosingSelectionScopeRoot(t, n) == n
 }
 
 func appendSelectionParticipant(dst []*RenderNode, n *RenderNode) []*RenderNode {
@@ -433,7 +436,7 @@ func enclosingSelectionScopeRoot(t *treeStore, n *RenderNode) *RenderNode {
 			break
 		}
 		if cur.flags&flagSelectionScope != 0 {
-			if isValidSelectionScopeRoot(t, cur) {
+			if isValidSelectionScopeRootBase(t, cur) {
 				return cur
 			}
 			return nil
@@ -445,7 +448,7 @@ func enclosingSelectionScopeRoot(t *treeStore, n *RenderNode) *RenderNode {
 			break
 		}
 	}
-	if standalone && isValidSelectionScopeRoot(t, textNode) {
+	if standalone && isValidSelectionScopeRootBase(t, textNode) {
 		return textNode
 	}
 	return nil
@@ -478,40 +481,22 @@ func isTextSelectionActiveForPaint(t *treeStore, scopeID, committedFocusID NodeI
 	return scope != nil && scope.id == scopeID
 }
 
-func (p *framePipeline) cachedScopeParticipants(scopeRoot *RenderNode, st *presentRestartState) []*RenderNode {
-	if p == nil || p.tree == nil || scopeRoot == nil {
+func (p *framePipeline) stage1ScopeParticipants(scopeRoot *RenderNode, st *presentRestartState) []*RenderNode {
+	if p == nil || p.tree == nil || scopeRoot == nil || st == nil {
 		return nil
 	}
-	if st != nil {
-		if st.attemptScopeCache != nil {
-			if cached, ok := st.attemptScopeCache[scopeRoot.id]; ok {
-				return cached
-			}
+	if st.attemptScopeCache != nil {
+		if cached, ok := st.attemptScopeCache[scopeRoot.id]; ok {
+			return cached
 		}
-		var buf [selectionParticipantsInlineCap]*RenderNode
-		parts := collectScopeParticipants(p.tree, scopeRoot, buf[:0])
-		cloned := slices.Clone(parts)
-		if st.attemptScopeCache == nil {
-			st.attemptScopeCache = make(map[NodeID][]*RenderNode)
-		}
-		st.attemptScopeCache[scopeRoot.id] = cloned
-		return cloned
-	}
-	c := &p.selScopeCache
-	if c.scopeID == scopeRoot.id &&
-		c.selTopoGen == p.tree.selTopoGen &&
-		c.scrollGeomGen == p.tree.scrollGeomGen {
-		return c.participants
 	}
 	var buf [selectionParticipantsInlineCap]*RenderNode
 	parts := collectScopeParticipants(p.tree, scopeRoot, buf[:0])
 	cloned := slices.Clone(parts)
-	*c = selScopeCacheEntry{
-		scopeID:       scopeRoot.id,
-		selTopoGen:    p.tree.selTopoGen,
-		scrollGeomGen: p.tree.scrollGeomGen,
-		participants:  cloned,
+	if st.attemptScopeCache == nil {
+		st.attemptScopeCache = make(map[NodeID][]*RenderNode)
 	}
+	st.attemptScopeCache[scopeRoot.id] = cloned
 	return cloned
 }
 
@@ -938,7 +923,13 @@ func (p *framePipeline) resolveFrameTextSelection(
 		return &resolvedFrameTextSelection{clearedFromPrior: true}
 	}
 	scopeRoot := p.tree.arena.resolve(in.scopeID)
-	parts := p.cachedScopeParticipants(scopeRoot, st)
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	var parts []*RenderNode
+	if st != nil {
+		parts = p.stage1ScopeParticipants(scopeRoot, st)
+	} else {
+		parts = collectScopeParticipants(p.tree, scopeRoot, partBuf[:0])
+	}
 	if len(parts) == 0 {
 		return &resolvedFrameTextSelection{clearedFromPrior: true}
 	}
@@ -1203,7 +1194,8 @@ func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor
 		w.reportWindowError(fmt.Errorf("%w: node %d", errInvalidSelectionScope, scopeNodeID))
 		return
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(t, scopeRoot, partBuf[:0])
 	aIdx := findParticipantIndex(parts, anchor.NodeID)
 	fIdx := findParticipantIndex(parts, focus.NodeID)
 	if aIdx < 0 || fIdx < 0 {
@@ -1229,7 +1221,7 @@ func (w *Window) setReadOnlyTextSelectionProgrammatic(scopeNodeID NodeID, anchor
 	aPt := makeReadOnlySelectionPoint(parts[aIdx], aSnap)
 	fPt := makeReadOnlySelectionPoint(parts[fIdx], fSnap)
 	w.input.clearActiveReadOnlySelectionCapture()
-	w.applyReadOnlySelectionEndpoints(scopeRoot, aPt, fPt)
+	w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, aPt, fPt, text.AffinityStrong, false)
 }
 
 func (w *Window) selectAllTextProgrammatic(scopeNodeID NodeID) {
@@ -1246,13 +1238,14 @@ func (w *Window) selectAllTextProgrammatic(scopeNodeID NodeID) {
 		w.reportWindowError(fmt.Errorf("%w: node %d", errInvalidSelectionScope, scopeNodeID))
 		return
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(t, scopeRoot, partBuf[:0])
 	if len(parts) == 0 {
 		w.reportWindowError(fmt.Errorf("%w: scope %d has no selectable text", errInvalidSelectionScope, scopeNodeID))
 		return
 	}
 	w.input.clearActiveReadOnlySelectionCapture()
-	w.selectAllInScope(scopeRoot)
+	w.selectAllInScopeWithParts(scopeRoot, parts)
 }
 
 func lookupRefInWindow(w *Window, r *Ref) (NodeID, error) {

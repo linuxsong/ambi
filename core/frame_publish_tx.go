@@ -651,7 +651,6 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 	p.clearEmptyCanvasState()
 	p.tree.clearOverlays()
-	p.tree.selTopoGen++
 	if p.tree.canRecordAnimState() {
 		p.tree.anim.reset()
 	}
@@ -692,7 +691,6 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true
 		p.tree.ids.dirty = true
-		p.tree.selTopoGen++
 	}
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()

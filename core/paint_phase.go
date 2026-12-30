@@ -94,7 +94,6 @@ type framePipeline struct {
 	lastHeight              float32
 	lastScale               float32
 	lastPaintedSelSig       uint64
-	selScopeCache           selScopeCacheEntry
 	paintPhys               physEffectState
 	verifyOnly              bool
 	producingFrame          bool
@@ -1550,7 +1549,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 		tx.purgeBuiltOverlaysInSubtree(n.children)
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
-		p.tree.selTopoGen++
 		p.tree.pruneDeadRefs()
 		p.tree.pruneDeadTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
@@ -1568,7 +1566,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
 		return fbErr
 	}
-	p.tree.selTopoGen++
 	ov := enclosingOverlay(n)
 	if ov != nil {
 		if styleErr := p.runOverlayStylePhaseScoped(ov, n, overlayInheritedCtx(ov.overlayCold(), p.tree), seedMode, tx, false); styleErr != nil {

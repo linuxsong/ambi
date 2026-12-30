@@ -21,22 +21,6 @@ func wordBoundsAtOffset(s string, off int) (start, end int) {
 	return ws, we
 }
 
-func paragraphBoundsAtOffset(s string, off int) (start, end int) {
-	if len(s) == 0 {
-		return 0, 0
-	}
-	off = max(0, min(off, len(s)))
-	start = off
-	for start > 0 && s[start-1] != '\n' {
-		start--
-	}
-	end = off
-	for end < len(s) && s[end] != '\n' {
-		end++
-	}
-	return start, end
-}
-
 func selectionUnitBounds(n *RenderNode, off int, unit readOnlySelectUnit) (start, end int) {
 	if n == nil || n.cold == nil || n.cold.text == nil {
 		return 0, 0
@@ -46,7 +30,10 @@ func selectionUnitBounds(n *RenderNode, off int, unit readOnlySelectUnit) (start
 	case roSelectWord:
 		return wordBoundsAtOffset(s, off)
 	case roSelectParagraph:
-		return paragraphBoundsAtOffset(s, off)
+		if len(s) == 0 {
+			return 0, 0
+		}
+		return text.ParagraphAround(s, max(0, min(off, len(s))))
 	default:
 		off = max(0, min(off, len(s)))
 		return off, off
@@ -75,16 +62,34 @@ func (w *Window) applyReadOnlySelectionEndpoints(scopeRoot *RenderNode, anchor, 
 	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, focus, text.AffinityStrong, false)
 }
 
+func (w *Window) hasSelectionScopeTree(scopeRoot *RenderNode) bool {
+	return w != nil && w.pipeline != nil && w.pipeline.tree != nil && scopeRoot != nil
+}
+
 func (w *Window) applyReadOnlySelectionEndpointsWithAffinity(
 	scopeRoot *RenderNode,
 	anchor, focus readOnlySelectionPoint,
 	aff text.Affinity,
 	softLineEnd bool,
 ) {
-	if w == nil || w.pipeline == nil || w.pipeline.tree == nil || scopeRoot == nil {
+	if !w.hasSelectionScopeTree(scopeRoot) {
 		return
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(w.pipeline.tree, scopeRoot, partBuf[:0])
+	w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, anchor, focus, aff, softLineEnd)
+}
+
+func (w *Window) applyReadOnlySelectionEndpointsWithParts(
+	scopeRoot *RenderNode,
+	parts []*RenderNode,
+	anchor, focus readOnlySelectionPoint,
+	aff text.Affinity,
+	softLineEnd bool,
+) {
+	if !w.hasSelectionScopeTree(scopeRoot) {
+		return
+	}
 	aIdx := findParticipantIndex(parts, anchor.nodeID)
 	fIdx := findParticipantIndex(parts, focus.nodeID)
 	if aIdx < 0 || fIdx < 0 {
@@ -132,14 +137,20 @@ func (w *Window) updateReadOnlySelectionDragAt(winPos Point) {
 		w.clearTextSelection()
 		return
 	}
-	hit := w.pipeline.hitTestScopeParticipants(scopeRoot, winPos)
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(w.pipeline.tree, scopeRoot, partBuf[:0])
+	w.updateReadOnlySelectionDragAtWithParts(scopeRoot, parts, winPos)
+}
+
+func (w *Window) updateReadOnlySelectionDragAtWithParts(scopeRoot *RenderNode, parts []*RenderNode, winPos Point) {
+	d := &w.textSel.drag
+	hit := w.pipeline.hitTestScopeParticipantsWithParts(scopeRoot, parts, winPos)
 	if !hit.found {
 		return
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
 	if d.unit == roSelectChar {
 		focus := makeReadOnlySelectionPoint(hit.node, hit.offset)
-		w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, d.anchorUnitStart, focus, hit.affinity, hit.softLineEnd)
+		w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, d.anchorUnitStart, focus, hit.affinity, hit.softLineEnd)
 		return
 	}
 	uStart, uEnd := selectionUnitBounds(hit.node, hit.offset, d.unit)
@@ -147,15 +158,15 @@ func (w *Window) updateReadOnlySelectionDragAt(winPos Point) {
 	cmpEnd := compareParticipantOrder(parts, hit.node.id, uEnd, d.anchorUnitEnd.nodeID, d.anchorUnitEnd.offset)
 	if cmpStart < 0 {
 		focus := makeReadOnlySelectionPoint(hit.node, uStart)
-		w.applyReadOnlySelectionEndpoints(scopeRoot, d.anchorUnitEnd, focus)
+		w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, d.anchorUnitEnd, focus, text.AffinityStrong, false)
 		return
 	}
 	if cmpEnd > 0 {
 		focus := makeReadOnlySelectionPoint(hit.node, uEnd)
-		w.applyReadOnlySelectionEndpoints(scopeRoot, d.anchorUnitStart, focus)
+		w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, d.anchorUnitStart, focus, text.AffinityStrong, false)
 		return
 	}
-	w.applyReadOnlySelectionEndpoints(scopeRoot, d.anchorUnitStart, d.anchorUnitEnd)
+	w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, d.anchorUnitStart, d.anchorUnitEnd, text.AffinityStrong, false)
 }
 
 // --- Pointer arbitration & cursor participation ---
@@ -255,6 +266,43 @@ func (r *inputRouter) redirectDefaultPointerFocusToScope(scopeID NodeID, seqBefo
 	}
 }
 
+func (r *inputRouter) cancelRejectedReadOnlyPointerGesture(sess *pointerSession, btnIdx int, btn PointerButton, pos Point) {
+	if sess == nil {
+		return
+	}
+	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, btn, pos)
+	if mask, ok := btn.Mask(); ok && sess.downButtons&mask != 0 {
+		sess.secondary.suppressCanceledGesture(mask)
+	}
+	if len(sess.implicitChain) > 0 {
+		leaves, _ := r.collectLeaves(nil, nil, sess.id, sess.typ, sess.primary, visibleButtons(sess), pos, sess.implicitChain)
+		for i := range leaves {
+			r.enqueueLeaveObligation(leaves[i])
+		}
+		clear(sess.implicitChain)
+		sess.implicitChain = sess.implicitChain[:0]
+	}
+}
+
+func (r *inputRouter) installReadOnlySelectionCapture(sess *pointerSession, scopeID NodeID, owningBtn PointerButton) uint64 {
+	if sess.drag.state == dragPending {
+		sess.drag = pointerDrag{}
+	}
+	r.nextCaptureGen++
+	gen := r.nextCaptureGen
+	sess.capture = pointerCapture{
+		kind:      captureReadOnlySelection,
+		targetID:  scopeID,
+		owningBtn: owningBtn,
+		gen:       gen,
+	}
+	r.win.markCursorDirty()
+	if r.win.scroll.hover.matchesPointer(sess.id, sess.typ) {
+		r.clearScrollbarHover(r.tree(), true)
+	}
+	return gen
+}
+
 func (r *inputRouter) beginReadOnlySelectionCapture(
 	sess *pointerSession,
 	btnIdx int,
@@ -264,35 +312,28 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 ) {
 	// Only one pointer owns window-level read-only selection drag at a time.
 	// A rejected second primary pointer cancels its own downNotified obligations,
-	// suppresses its matching PointerUp to preserve PointerDown->PointerCancel
-	// terminal semantics, and returns without redirecting focus away from the
-	// active drag's scope.
+	// flushes live implicitChain Leaves, suppresses its matching Move/Up until Up,
+	// and returns without redirecting focus or clearing the active drag's selection.
 	if r.win.textSel.drag.active {
-		r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
-		if mask, ok := ev.Button.Mask(); ok {
-			sess.secondary.suppressedUpButtons |= mask
+		r.cancelRejectedReadOnlyPointerGesture(sess, btnIdx, ev.Button, ev.Position)
+		return
+	}
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(r.tree(), ro.scopeNode, partBuf[:0])
+	hit := r.win.pipeline.hitTestScopeParticipantsWithParts(ro.scopeNode, parts, ev.Position)
+	if !hit.found {
+		r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+		r.cancelRejectedReadOnlyPointerGesture(sess, btnIdx, ev.Button, ev.Position)
+		if sess.drag.state == dragPending {
+			sess.drag = pointerDrag{}
 		}
+		r.win.clearTextSelection()
 		return
 	}
 	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
 	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
-	if sess.drag.state == dragPending {
-		sess.drag = pointerDrag{}
-	}
-	r.nextCaptureGen++
-	gen := r.nextCaptureGen
-	sess.capture = pointerCapture{
-		kind:      captureReadOnlySelection,
-		targetID:  ro.scopeID,
-		owningBtn: ev.Button,
-		gen:       gen,
-	}
-	r.win.markCursorDirty()
-	if r.win.scroll.hover.matchesPointer(sess.id, sess.typ) {
-		r.clearScrollbarHover(r.tree(), true)
-	}
+	gen := r.installReadOnlySelectionCapture(sess, ro.scopeID, ev.Button)
 
-	hit := r.win.pipeline.hitTestScopeParticipants(ro.scopeNode, ev.Position)
 	unit := roSelectChar
 	if !ev.Modifiers.Shift() {
 		switch {
@@ -316,24 +357,20 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 		clicks:      ev.Clicks,
 		startPos:    ev.Position,
 	}
-	if !hit.found {
-		r.win.textSel.drag = drag
-		return
-	}
 	if ev.Modifiers.Shift() && r.win.textSel.active && r.win.textSel.scopeID == ro.scopeID {
 		drag.unit = roSelectChar
 		drag.anchorUnitStart = r.win.textSel.anchor
 		drag.anchorUnitEnd = r.win.textSel.anchor
 		r.win.textSel.drag = drag
 		focus := makeReadOnlySelectionPoint(hit.node, hit.offset)
-		r.win.applyReadOnlySelectionEndpointsWithAffinity(ro.scopeNode, drag.anchorUnitStart, focus, hit.affinity, hit.softLineEnd)
+		r.win.applyReadOnlySelectionEndpointsWithParts(ro.scopeNode, parts, drag.anchorUnitStart, focus, hit.affinity, hit.softLineEnd)
 		return
 	}
 	uStart, uEnd := selectionUnitBounds(hit.node, hit.offset, unit)
 	drag.anchorUnitStart = makeReadOnlySelectionPoint(hit.node, uStart)
 	drag.anchorUnitEnd = makeReadOnlySelectionPoint(hit.node, uEnd)
 	r.win.textSel.drag = drag
-	r.win.applyReadOnlySelectionEndpoints(ro.scopeNode, drag.anchorUnitStart, drag.anchorUnitEnd)
+	r.win.applyReadOnlySelectionEndpointsWithParts(ro.scopeNode, parts, drag.anchorUnitStart, drag.anchorUnitEnd, text.AffinityStrong, false)
 }
 
 func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev PointerEvent) bool {
@@ -373,29 +410,21 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 	if sess.drag.state == dragPending {
 		sess.drag = pointerDrag{}
 	}
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(t, scopeNode, partBuf[:0])
+	hit := r.win.pipeline.hitTestScopeParticipantsWithParts(scopeNode, parts, pl.startPos)
+	if !hit.found {
+		hit = r.win.pipeline.hitTestScopeParticipantsWithParts(scopeNode, parts, ev.Position)
+	}
+	if !hit.found {
+		r.cancelRejectedReadOnlyPointerGesture(sess, btnIdx, pl.owningBtn, ev.Position)
+		return true
+	}
 	if canReceiveFocus(t, scopeNode) {
 		r.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourcePointer, nodeID: scopeNode.id, visible: false})
 	}
-	r.nextCaptureGen++
-	gen := r.nextCaptureGen
-	sess.capture = pointerCapture{
-		kind:      captureReadOnlySelection,
-		targetID:  pl.scopeID,
-		owningBtn: pl.owningBtn,
-		gen:       gen,
-	}
-	r.win.markCursorDirty()
-	if r.win.scroll.hover.matchesPointer(sess.id, sess.typ) {
-		r.clearScrollbarHover(t, true)
-	}
-	hit := r.win.pipeline.hitTestScopeParticipants(scopeNode, pl.startPos)
-	if !hit.found {
-		hit = r.win.pipeline.hitTestScopeParticipants(scopeNode, ev.Position)
-	}
-	var anchorPt readOnlySelectionPoint
-	if hit.found {
-		anchorPt = makeReadOnlySelectionPoint(hit.node, hit.offset)
-	}
+	gen := r.installReadOnlySelectionCapture(sess, pl.scopeID, pl.owningBtn)
+	anchorPt := makeReadOnlySelectionPoint(hit.node, hit.offset)
 	r.win.textSel.drag = readOnlySelectionDrag{
 		active:           true,
 		gen:              gen,
@@ -411,9 +440,7 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 		clicks:           pl.clicks,
 		startPos:         pl.startPos,
 	}
-	if hit.found {
-		r.win.updateReadOnlySelectionDragAt(ev.Position)
-	}
+	r.win.updateReadOnlySelectionDragAtWithParts(scopeNode, parts, ev.Position)
 	return true
 }
 
@@ -495,10 +522,16 @@ func (w *Window) dispatchKeyL16ReadOnlySelectionForOS(t *treeStore, focusedID No
 }
 
 func (w *Window) selectAllInScope(scopeRoot *RenderNode) {
-	if w == nil || w.pipeline == nil || scopeRoot == nil {
+	if !w.hasSelectionScopeTree(scopeRoot) {
 		return
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	w.input.clearActiveReadOnlySelectionCapture()
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(w.pipeline.tree, scopeRoot, partBuf[:0])
+	w.selectAllInScopeWithParts(scopeRoot, parts)
+}
+
+func (w *Window) selectAllInScopeWithParts(scopeRoot *RenderNode, parts []*RenderNode) {
 	firstIdx := firstNonEmptySelectionParticipant(parts)
 	lastIdx := nextNonEmptySelectionParticipant(parts, len(parts), -1)
 	if firstIdx < 0 || lastIdx < 0 {
@@ -509,7 +542,7 @@ func (w *Window) selectAllInScope(scopeRoot *RenderNode) {
 	last := parts[lastIdx]
 	anchor := makeReadOnlySelectionPoint(first, 0)
 	focus := makeReadOnlySelectionPoint(last, len(last.cold.text.content))
-	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, focus, text.AffinityStrong, false)
+	w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, anchor, focus, text.AffinityStrong, false)
 }
 
 func (w *Window) executeReadOnlyCopy() {
@@ -561,8 +594,14 @@ func classifyReadOnlyExtendKey(ev KeyEvent, mod, word Modifiers, goos string) ro
 		case KeyDown:
 			return roKeyMoveLineDown
 		case KeyHome:
+			if goos == "darwin" {
+				return roKeyMoveDocStart
+			}
 			return roKeyMoveLineStart
 		case KeyEnd:
+			if goos == "darwin" {
+				return roKeyMoveDocEnd
+			}
 			return roKeyMoveLineEnd
 		default:
 			return roKeyMoveNone
@@ -574,11 +613,11 @@ func classifyReadOnlyExtendKey(ev KeyEvent, mod, word Modifiers, goos string) ro
 		case KeyRight:
 			return roKeyMoveWordRight
 		case KeyHome:
-			if word == mod {
+			if word == mod && goos != "darwin" {
 				return roKeyMoveDocStart
 			}
 		case KeyEnd:
-			if word == mod {
+			if word == mod && goos != "darwin" {
 				return roKeyMoveDocEnd
 			}
 		default:
@@ -586,10 +625,6 @@ func classifyReadOnlyExtendKey(ev KeyEvent, mod, word Modifiers, goos string) ro
 		return roKeyMoveNone
 	case mod:
 		switch ev.Key {
-		case KeyHome:
-			return roKeyMoveDocStart
-		case KeyEnd:
-			return roKeyMoveDocEnd
 		case KeyLeft:
 			if goos == "darwin" {
 				return roKeyMoveLineStart
@@ -619,7 +654,9 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	if move == roKeyMoveNone {
 		return false
 	}
-	parts := w.pipeline.cachedScopeParticipants(scopeRoot, nil)
+	w.input.clearActiveReadOnlySelectionCapture()
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(w.pipeline.tree, scopeRoot, partBuf[:0])
 	if len(parts) == 0 {
 		return true
 	}
@@ -690,7 +727,7 @@ func (w *Window) handleReadOnlySelectionExtendKey(scopeRoot *RenderNode, ev KeyE
 	}
 
 	nextFocus := makeReadOnlySelectionPoint(parts[nextIdx], nextOff)
-	w.applyReadOnlySelectionEndpointsWithAffinity(scopeRoot, anchor, nextFocus, aff, nextSoftEnd)
+	w.applyReadOnlySelectionEndpointsWithParts(scopeRoot, parts, anchor, nextFocus, aff, nextSoftEnd)
 	if keepGoal && w.textSel.active {
 		w.textSel.hasGoalX = true
 		w.textSel.goalXPx = goalX

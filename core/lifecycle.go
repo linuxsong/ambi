@@ -778,9 +778,6 @@ func (p *framePipeline) drainArenaPendingFree() {
 	if p == nil || p.tree == nil {
 		return
 	}
-	if len(p.tree.arena.pendingFree) > 0 {
-		p.selScopeCache = selScopeCacheEntry{}
-	}
 	p.tree.arena.drainPendingFree(nil)
 }
 

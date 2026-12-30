@@ -63,6 +63,17 @@ type secondaryPress struct {
 	pending                [2]contextMenuPending
 	suppressedUpButtons    PointerButtons
 	consumedOutsideButtons PointerButtons
+	suppressedMoveButtons  PointerButtons
+}
+
+func (s *secondaryPress) suppressCanceledGesture(mask PointerButtons) {
+	s.suppressedUpButtons |= mask
+	s.suppressedMoveButtons |= mask
+}
+
+func (s *secondaryPress) clearSuppressed(mask PointerButtons) {
+	s.suppressedUpButtons &^= mask
+	s.suppressedMoveButtons &^= mask
 }
 
 func contextMenuSlot(btn PointerButton) (int, bool) {

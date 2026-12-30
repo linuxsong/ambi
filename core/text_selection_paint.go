@@ -35,97 +35,6 @@ func chainHasActivePinnedRow(chain []*RenderNode) bool {
 	return false
 }
 
-func pointInNodeRoundedAndClips(t *treeStore, target *RenderNode, winPos Point, scale float32) (contentPt Point, inside bool) {
-	if t == nil || target == nil || !isFinite(winPos.X) || !isFinite(winPos.Y) {
-		return Point{}, false
-	}
-	var chainBuf [nodeChainStackCap]*RenderNode
-	path, has25D := appendSameLayerChain(chainBuf[:0], target)
-	if len(path) == 0 {
-		return Point{}, false
-	}
-	if has25D || chainHasActivePinnedRow(path) {
-		return pointInNodeRoundedAndClips25D(t, path, winPos, scale)
-	}
-	s := normalizeScale(scale)
-	curPt := winPos
-	for _, cur := range slices.Backward(path) {
-		if !cur.hitExtent.Contains(curPt) || !cur.clipRect.Contains(curPt) {
-			return Point{}, false
-		}
-		if cur != target {
-			if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
-				return Point{}, false
-			}
-			if cur.flags&flagScrollable != 0 {
-				if sc := cur.scrollCold(); sc != nil {
-					curPt = curPt.Add(sc.presentedScrollShift(s))
-				}
-			}
-			continue
-		}
-		rs, _ := cur.effectiveResolvedStyle()
-		radii := resolvedRadii(rs, cur.effectiveLayoutDir())
-		if !pointInRoundedRect(cur.bounds, radii, curPt) {
-			return curPt, false
-		}
-		return curPt, true
-	}
-	return curPt, false
-}
-
-func pointInNodeRoundedAndClips25D(t *treeStore, path []*RenderNode, winPos Point, scale float32) (Point, bool) {
-	top := path[len(path)-1]
-	phys := newPhysEffectState(layerRootViewport(top), scale)
-	curPt := winPos
-	for i, cur := range slices.Backward(path) {
-		if !cur.hitExtent.Contains(curPt) || !cur.clipRect.Contains(curPt) {
-			return Point{}, false
-		}
-		es, er, effActive := nodeVisualEffect(cur)
-		var ok bool
-		phys, _, ok = phys.stepNode(cur, nodeHasLiveMovingScale(cur))
-		if !ok {
-			return Point{}, false
-		}
-		if effActive {
-			curPt, ok = unmapPointByEffect(cur, es, er, curPt)
-			if !ok {
-				return Point{}, false
-			}
-		}
-		if i == 0 {
-			break
-		}
-		if cur.flags&flagClips != 0 && !hitInnerClip(cur, curPt) {
-			return Point{}, false
-		}
-		if isPinnedRowActive(cur) {
-			curPt, phys, ok = unmapWindowPointThroughPinnedRow(t, cur, path[i-1], curPt, phys, true)
-			if !ok {
-				return Point{}, false
-			}
-			continue
-		}
-		phys, ok = phys.stepScroll(cur)
-		if !ok {
-			return Point{}, false
-		}
-		if cur.flags&flagScrollable != 0 {
-			if sc := cur.scrollCold(); sc != nil {
-				curPt = curPt.Add(sc.presentedScrollShift(phys.basePhys))
-			}
-		}
-	}
-	target := path[0]
-	rs, _ := target.effectiveResolvedStyle()
-	radii := resolvedRadii(rs, target.effectiveLayoutDir())
-	if !pointInRoundedRect(target.bounds, radii, curPt) {
-		return curPt, false
-	}
-	return curPt, true
-}
-
 func textParticipantVisibleContentBox(t *treeStore, chain []*RenderNode, has25D bool, scale float32) (visBox, clipBox Rect, ok bool) {
 	if len(chain) == 0 {
 		return Rect{}, Rect{}, false
@@ -732,33 +641,82 @@ func axisDist(v, lo, hi float32) float32 {
 	return 0
 }
 
+func tryDirectHitTextParticipant(
+	p *framePipeline,
+	part *RenderNode,
+	chain []*RenderNode,
+	has25D, hasXf bool,
+	winPos Point,
+	scale float32,
+	requireInLineBox bool,
+) (textLineHitResult, bool) {
+	t := p.tree
+	contentPt, okPt := windowToNodeHitPoint(t, part, winPos)
+	if !okPt {
+		return textLineHitResult{}, false
+	}
+	rs, _ := part.effectiveResolvedStyle()
+	radii := resolvedRadii(rs, part.effectiveLayoutDir())
+	if !pointInRoundedRect(part.bounds, radii, contentPt) {
+		return textLineHitResult{}, false
+	}
+	if part.flags&flagClips != 0 && !hitInnerClip(part, contentPt) {
+		return textLineHitResult{}, false
+	}
+	visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
+	if !okVis {
+		return textLineHitResult{}, false
+	}
+	needSegClip := chainNeedsSegmentClip(chain, has25D)
+	off, aff, softEnd, dy, dx, _, ok := hitTestTextNodeLines(p, part, chain, needSegClip, true, contentPt, visContent, clipContent, scale)
+	if !ok {
+		return textLineHitResult{}, false
+	}
+	if requireInLineBox && (dy != 0 || dx != 0) {
+		return textLineHitResult{}, false
+	}
+	return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}, true
+}
+
 func (p *framePipeline) hitTestScopeParticipants(scopeRoot *RenderNode, winPos Point) textLineHitResult {
 	if p == nil || p.tree == nil || scopeRoot == nil || !isFinite(winPos.X) || !isFinite(winPos.Y) {
 		return textLineHitResult{}
 	}
-	t := p.tree
-	parts := p.cachedScopeParticipants(scopeRoot, nil)
-	if len(parts) == 0 {
+	var partBuf [selectionParticipantsInlineCap]*RenderNode
+	parts := collectScopeParticipants(p.tree, scopeRoot, partBuf[:0])
+	return p.hitTestScopeParticipantsWithParts(scopeRoot, parts, winPos)
+}
+
+func (p *framePipeline) hitTestScopeParticipantsWithParts(scopeRoot *RenderNode, parts []*RenderNode, winPos Point) textLineHitResult {
+	if p == nil || p.tree == nil || scopeRoot == nil || len(parts) == 0 || !isFinite(winPos.X) || !isFinite(winPos.Y) {
 		return textLineHitResult{}
 	}
+	t := p.tree
 	scale := normalizeScale(t.presentedScale)
 
-	// Pass 1: direct hit inside a participant's rounded bounds and all ancestor clips.
+	// Pass 1A: visual topmost direct hit via hitTestTree (covers overlays, PinnedRow
+	// End->Start->Center + centerClip, 2.5D, scroll, and textLink.hits).
 	var chainBuf [nodeChainStackCap]*RenderNode
-	for _, part := range parts {
-		contentPt, inside := pointInNodeRoundedAndClips(t, part, winPos, scale)
-		if !inside {
-			continue
+	rawHit := hitTestTree(t, winPos)
+	if rawHit != nil && rawHit.kind == kindTextLink {
+		rawHit = rawHit.parentPtr
+	}
+	if rawHit != nil && rawHit.kind == kindText && slices.Contains(parts, rawHit) {
+		chain, has25D := appendSameLayerChain(chainBuf[:0], rawHit)
+		hasXf := has25D || chainHasActivePinnedRow(chain)
+		if res, ok := tryDirectHitTextParticipant(p, rawHit, chain, has25D, hasXf, winPos, scale, false); ok {
+			return res
 		}
+	}
+
+	// Pass 1B: fallback direct hit in reverse paint order when an intervening
+	// SelectionExcluded/plain Div overlays a visible text line (e.g. tall rounded
+	// corner text); requires exact clipped line-box containment (dy == 0 && dx == 0).
+	for _, part := range slices.Backward(parts) {
 		chain, has25D := appendSameLayerChain(chainBuf[:0], part)
 		hasXf := has25D || chainHasActivePinnedRow(chain)
-		visContent, clipContent, okVis := textParticipantVisibleContentBox(t, chain, hasXf, scale)
-		if !okVis {
-			continue
-		}
-		needSegClip := chainNeedsSegmentClip(chain, has25D)
-		if off, aff, softEnd, _, _, _, ok := hitTestTextNodeLines(p, part, chain, needSegClip, true, contentPt, visContent, clipContent, scale); ok {
-			return textLineHitResult{node: part, offset: off, affinity: aff, softLineEnd: softEnd, found: true}
+		if res, ok := tryDirectHitTextParticipant(p, part, chain, has25D, hasXf, winPos, scale, true); ok {
+			return res
 		}
 	}
 

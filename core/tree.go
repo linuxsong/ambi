@@ -981,8 +981,6 @@ type treeStore struct {
 	verifyTextSel            frameTextSelectionInput
 	verifyFocusInput         focusSettlementInput
 	verifyPreSem             verifyPreSemBaseline
-	selTopoGen               uint64
-	scrollGeomGen            uint64
 	postFrameReconcileDirty  []postFrameReconcileEntry
 	postFrameRootDirty       bool
 	ids                      idIndex
@@ -1133,7 +1131,6 @@ func (t *treeStore) clearOverlays() {
 		return
 	}
 	if len(t.overlays) > 0 {
-		t.selTopoGen++
 		t.sem.dirty = true
 		t.ids.dirty = true
 	}
@@ -1154,7 +1151,6 @@ func (t *treeStore) removeOverlayID(id NodeID) {
 	if t.activeModalID == id {
 		t.recomputeActiveModalID()
 	}
-	t.selTopoGen++
 	t.sem.dirty = true
 	t.ids.dirty = true
 }
@@ -1398,7 +1394,6 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 		return
 	}
 	t.fullDirtySeq++
-	t.scrollGeomGen++
 	if t.canDeliverObservers() && len(t.observers.active) > 0 {
 		t.observers.dirty = true
 	}

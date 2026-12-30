@@ -377,7 +377,7 @@ func (r *inputRouter) clearSessionCapture(sess *pointerSession, reason captureCl
 		}
 		if reason == captureClearSelectionCleared || reason == captureClearMovePanic || reason == captureClearRetireCommit {
 			if mask, ok := capInfo.owningBtn.Mask(); ok && sess.downButtons&mask != 0 {
-				sess.secondary.suppressedUpButtons |= mask
+				sess.secondary.suppressCanceledGesture(mask)
 			}
 		}
 	}
@@ -1009,6 +1009,14 @@ func isFullyConsumedOutside(s *pointerSession) bool {
 	return s != nil && !s.capture.isActive() && s.downButtons != 0 && visibleButtons(s) == 0
 }
 
+func isFullySuppressedMove(s *pointerSession) bool {
+	if s == nil || s.capture.isActive() {
+		return false
+	}
+	vis := visibleButtons(s)
+	return vis != 0 && vis&^s.secondary.suppressedMoveButtons == 0
+}
+
 func (r *inputRouter) normalizeCanonicalPointerInput(ev PointerEvent) (PointerEvent, bool) {
 	sessIdx := r.findSessionIdx(ev.PointerID, ev.Type)
 	var sess *pointerSession
@@ -1359,7 +1367,7 @@ func (r *inputRouter) handleMoveBody(ev PointerEvent) {
 		r.handleScrollbarDragMove(ev)
 		return
 	}
-	if isFullyConsumedOutside(sess) {
+	if isFullyConsumedOutside(sess) || isFullySuppressedMove(sess) {
 		return
 	}
 	if ev.Pressure == 0 && ev.Buttons != 0 {
@@ -1437,7 +1445,7 @@ func (r *inputRouter) recordConsumedOutsideDown(sess *pointerSession, btnIdx int
 	sess.hasLastPos = true
 	sess.downButtons |= mask
 	sess.secondary.consumedOutsideButtons |= mask
-	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearSuppressed(mask)
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	r.lastClick = clickRecord{}
@@ -1538,7 +1546,7 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	sess = &r.pointers[sessIdx]
 	sess.downButtons |= mask
 	sess.secondary.consumedOutsideButtons &^= mask
-	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearSuppressed(mask)
 	sess.secondary.clearPending(ev.Button)
 	r.clearPressSlot(sess, btnIdx)
 	if ev.Button == PointerButtonPrimary {
@@ -1698,7 +1706,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 	r.clearEditableClickRecord()
 	if isReadOnly {
 		if ev.Button == sess.capture.owningBtn {
-			sess.secondary.suppressedUpButtons &^= mask
+			sess.secondary.clearSuppressed(mask)
 			return
 		}
 		if priorDown&mask == 0 {
@@ -1709,7 +1717,7 @@ func (r *inputRouter) handleCapturedDown(sessIdx, btnIdx int, mask PointerButton
 		}
 		return
 	}
-	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearSuppressed(mask)
 	if ev.Button == PointerButtonPrimary {
 		if sess.drag.state != dragIdle {
 			r.abortExistingDrag(sess)
@@ -1838,7 +1846,7 @@ func (r *inputRouter) abortPendingTouchEnter(id PointerID, typ PointerType, pos 
 func (r *inputRouter) handleConsumedOutsideUp(sessIdx, btnIdx int, mask PointerButtons, ev PointerEvent) {
 	sess := &r.pointers[sessIdx]
 	sess.secondary.consumedOutsideButtons &^= mask
-	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearSuppressed(mask)
 	r.clearPressSlot(sess, btnIdx)
 	sess.downButtons &^= mask
 	clearSessionPendingReadOnlyLinkForButton(sess, ev.Button)
@@ -1903,7 +1911,7 @@ func (r *inputRouter) handleUp(ev PointerEvent) {
 		return
 	}
 	if sess.secondary.suppressedUpButtons.Has(ev.Button) {
-		sess.secondary.suppressedUpButtons &^= mask
+		sess.secondary.clearSuppressed(mask)
 		r.clearPressSlot(sess, btnIdx)
 		sess.downButtons &^= mask
 		clearSessionPendingReadOnlyLinkForButton(sess, ev.Button)
@@ -2250,7 +2258,7 @@ func (r *inputRouter) handleSingleButtonCancel(sessIdx int, ev PointerEvent) {
 		r.stopEditableDrag()
 	}
 	sess.downButtons &^= mask
-	sess.secondary.suppressedUpButtons &^= mask
+	sess.secondary.clearSuppressed(mask)
 	sess.secondary.consumedOutsideButtons &^= mask
 	sess.secondary.clearPending(ev.Button)
 	clearSessionPendingReadOnlyLinkForButton(sess, ev.Button)

@@ -384,6 +384,9 @@ func publishLiveSubtreeToOverlayMaps(t *treeStore, s *overlayScratch, ownerOverl
 	}
 	if t.virtualScrollCount > 0 {
 		for _, r := range roots {
+			if isInsideFailedBoundaryInLayer(r) {
+				continue
+			}
 			_, _ = publishOverlaySubtreePhase(t, s, ownerOverlayID, r, true, nil, false)
 		}
 		return

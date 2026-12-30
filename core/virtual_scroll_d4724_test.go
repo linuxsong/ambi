@@ -2304,3 +2304,118 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 		}
 	})
 }
+
+// TestD4724R2PreOverlayStyleFallbackDefer verifies that when an ErrorBoundary inside
+// an Overlay panics during runOverlayStylePhaseInternal (in-place same-layer recovery
+// without main restart), lifecycle.go passes bn.children into publishLiveSubtreeToOverlayMaps.
+// When VirtualScroll containers exist, failed fallback roots (isInsideFailedBoundaryInLayer(r))
+// MUST be skipped so a stealing VS_thief(ctrl) inside the fallback cannot write s before
+// Round 0 DFS and permanently consume ctrl.ScrollToIndex ahead of healthy VS_outer -> VS_inner(ctrl).
+func TestD4724R2PreOverlayStyleFallbackDefer(t *testing.T) {
+	for _, hot := range []bool{false, true} {
+		sub := "cold_fresh_overlay"
+		if hot {
+			sub = "hot"
+		}
+		t.Run(sub, func(t *testing.T) {
+			showOv := NewState(hot)
+			trip := NewState(false)
+			ctrl := NewScrollController()
+			var settledOK bool
+
+			buildOverlay := func() Element {
+				return Overlay(OverlaySpec{
+					Position: &Point{X: 0, Y: 0},
+					Content: func(*Cx) Element {
+						return Column(
+							ErrorBoundary(
+								func(*Cx) Element {
+									return ErrorBoundary(
+										func(cx *Cx) Element {
+											el := Div().ID("r2pre-style-eb-ok").Style(vsBoxStyle(60, 20))
+											if trip.Get(cx) {
+												el = el.Paint(PaintBindings{
+													Style: func(FrameClock, *PaintStyleBuilder) {
+														panic("r2pre-overlay-style-boom")
+													},
+												})
+											}
+											return el
+										},
+										func(_ error, _ func()) Element {
+											return VirtualScroll(VirtualScrollSpec{
+												Axis:       ScrollAxisVertical,
+												ItemCount:  10,
+												ItemExtent: 20,
+												Controller: ctrl,
+												BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+													return Div().ID("r2pre-thief-r-" + strconv.Itoa(idx))
+												},
+											}).Style(vsBoxStyle(60, 20))
+										},
+									)
+								},
+								func(_ error, _ func()) Element { return Div().ID("r2pre-outer-fb") },
+							),
+							VirtualScroll(VirtualScrollSpec{
+								Axis:       ScrollAxisVertical,
+								ItemCount:  1,
+								ItemExtent: 20,
+								BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+									return VirtualScroll(VirtualScrollSpec{
+										Axis:       ScrollAxisVertical,
+										ItemCount:  10,
+										ItemExtent: 20,
+										Overscan:   0,
+										Controller: ctrl,
+										BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+											return Div().ID("r2pre-healthy-r-" + strconv.Itoa(idx))
+										},
+									}).Style(vsBoxStyle(80, 20))
+								},
+							}).Style(vsBoxStyle(80, 20)),
+						)
+					},
+				})
+			}
+
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Root: Func(func(cx *Cx) Element {
+					if !showOv.Get(cx) {
+						return Div().ID("r2pre-hidden")
+					}
+					return buildOverlay()
+				}),
+				Width:                120,
+				Height:               100,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+
+			hc.win.Run(func(cx *Cx) {
+				if !hot {
+					showOv.Set(true)
+				}
+				trip.Set(true)
+				ctrl.ScrollToIndex(cx, 4, ScrollOptions{
+					OnSettled: func(_ *Cx, ok bool) { settledOK = ok },
+				})
+			})
+			hc.Frame()
+			hc.Settle()
+			if hc.win.pipeline.lastVerifyErr != nil {
+				t.Fatalf("%s VerifyIncremental failed: %v", sub, hc.win.pipeline.lastVerifyErr)
+			}
+			if !settledOK || ctrl.Offset().Y != 80 {
+				t.Fatalf("%s healthy VS_inner: settledOK=%v offY=%v want (true, 80)", sub, settledOK, ctrl.Offset().Y)
+			}
+			if _, err := hc.Inspect("r2pre-healthy-r-4"); err != nil {
+				t.Fatalf("%s expected healthy row 4 mounted: %v", sub, err)
+			}
+			if _, err := hc.Inspect("r2pre-outer-fb"); err != nil {
+				t.Fatalf("%s expected stealing style-phase fallback arbitrated to outer fallback: %v", sub, err)
+			}
+		})
+	}
+}

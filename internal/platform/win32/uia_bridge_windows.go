@@ -304,6 +304,7 @@ type uiaBridge struct {
 	scale                float64
 
 	tree       uiaTree
+	text       uiaTextBridgeState
 	winState   uiaWindowSyncState
 	stagedRoot *platform.AXNode
 	stagedSeq  uint64
@@ -328,6 +329,10 @@ func newUIABridge(w *window) *uiaBridge {
 		lastNotifiedFocusRID: -1,
 		scale:                normalizeUIAScale(float64(w.scale())),
 		tree:                 tree,
+		text: uiaTextBridgeState{
+			store:        newUIATextStore(),
+			lastFocusRID: -1,
+		},
 	}
 }
 
@@ -377,7 +382,7 @@ func (b *uiaBridge) Pending() bool {
 	if b.state == uiaBridgePlaceholder {
 		return b.rootDirty && b.stagedRoot != nil
 	}
-	return b.rootDirty || b.focusDirty || b.winState.dirty
+	return b.rootDirty || b.focusDirty || b.winState.dirty || b.text.dirty != 0
 }
 
 func (b *uiaBridge) SetRoot(root *platform.AXNode) {
@@ -394,7 +399,11 @@ func (b *uiaBridge) setRootWithSeq(root *platform.AXNode, seq uint64) {
 }
 
 func (b *uiaBridge) Invalidate() bool {
-	return false
+	if !b.Publishes() || (b.currentTextFocusRID() <= 0 && b.text.lastFocusRID <= 0) {
+		return false
+	}
+	b.markFocusedTextDirty()
+	return true
 }
 
 func (b *uiaBridge) SetScale(scale float64) {
@@ -409,10 +418,14 @@ func (b *uiaBridge) SetFocused(focused bool) {
 		return
 	}
 	b.focused = focused
+	b.text.focusEpoch++
 	if !focused {
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
+		if b.Publishes() && b.text.lastFocusRID > 0 {
+			b.markFocusedTextDirty()
+		}
 		return
 	}
 	b.focusDirty = true
@@ -630,12 +643,17 @@ func (w *window) syncUIAFocusState() {
 	if !ok || !b.Publishes() {
 		return
 	}
+	b.text.focusEpoch++
 	if !b.effectiveFocused() {
 		// Mirror SetFocused(false) synchronously so leave+return within one UI
 		// turn (without an intervening Update) still re-emits FocusChanged.
 		b.lastNotifiedFocusRID = -1
 		b.focusDirty = false
 		b.dropQueuedFocusEvents()
+		if b.text.lastFocusRID > 0 {
+			b.markFocusedTextDirty()
+		}
+		w.scheduleAccessibilityFlush()
 		return
 	}
 	b.focusDirty = true
@@ -652,6 +670,7 @@ func (b *uiaBridge) applyStagedRoot(promoteInvalidate, suppressEvents bool) {
 	for _, rec := range retired {
 		b.retireNodeCOM(rec)
 	}
+	b.syncTextFieldsOnTreeApply(retired)
 	if len(events) > 0 {
 		b.eventQueue = append(b.eventQueue, events...)
 	}
@@ -663,15 +682,18 @@ func (b *uiaBridge) Update() {
 	if b.state != uiaBridgePlaceholder && b.state != uiaBridgeActive {
 		return
 	}
-	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && b.winState.dirty) {
+	if !b.rootDirty && !b.focusDirty && !(b.state == uiaBridgeActive && (b.winState.dirty || b.text.dirty != 0)) {
 		return
 	}
+	startFocusEpoch := b.text.focusEpoch
 	promoted := false
 	if b.rootDirty {
 		if b.state == uiaBridgePlaceholder {
 			if b.stagedRoot == nil {
 				b.rootDirty = false
-				b.focusDirty = false
+				if b.text.focusEpoch == startFocusEpoch {
+					b.focusDirty = false
+				}
 				return
 			}
 			promoteInvalidate := b.exposedPlaceholder
@@ -704,8 +726,13 @@ func (b *uiaBridge) Update() {
 			b.lastNotifiedFocusRID = -1
 			b.dropQueuedFocusEvents()
 		}
+		if b.text.dirty != 0 || b.currentTextFocusRID() != b.text.lastFocusRID {
+			b.syncTextFields()
+		}
 	}
-	b.focusDirty = false
+	if b.text.focusEpoch == startFocusEpoch {
+		b.focusDirty = false
+	}
 }
 
 func (b *uiaBridge) popEvent() uiaQueuedEvent {
@@ -920,6 +947,9 @@ func (b *uiaBridge) Close() {
 	b.state = uiaBridgeClosed
 	b.exposedPlaceholder = false
 	b.focusDirty = false
+	b.text.focusEpoch++
+	b.text.epoch++
+	b.clearTextFields()
 	b.winState = uiaWindowSyncState{}
 	b.lastNotifiedFocusRID = -1
 	b.stagedRoot = nil
@@ -1965,8 +1995,3 @@ func (n *uiaBridgeNode) windowIsTopmost(out *int32) uint32 {
 	*out = boolToCOM(b.w.hwnd != 0 && call(procGetWindowLongPtrW, b.w.hwnd, gwlExStyle)&wsExTopmost != 0)
 	return 0
 }
-func (*uiaBridgeNode) textRangeFromPoint(float64, float64, *uintptr) uint32 {
-	return uiaENotImpl
-}
-func (*uiaBridgeNode) textGetDocumentRange(*uintptr) uint32      { return uiaENotImpl }
-func (*uiaBridgeNode) textGetCaretRange(*int32, *uintptr) uint32 { return uiaENotImpl }

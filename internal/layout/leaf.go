@@ -16,7 +16,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	// Both horizontal and vertical percentage padding/borders resolve against
 	// the container's inline size (width), as specified by CSS.
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border := resolveRectOrZero(style.Border, parentSize.Width)
+	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorder := rectAdd(padding, border)
 	pbSum := sumAxes(paddingBorder)
 	var boxSizingAdjustment Size[float32]

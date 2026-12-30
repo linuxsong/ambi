@@ -99,7 +99,7 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 
 func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window, error) {
 	a := h.app
-	fonts, err := a.ensureFonts(true, "")
+	fonts, err := a.ensureFontsWithLocale(true, fontLocaleRequest{})
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +142,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 			onCloseRequest: opts.OnCloseRequest,
 			onClosed:       opts.OnClosed,
 		},
-		env: newWindowEnvValues(a, WindowInsets{}),
+		env: newWindowEnvValues(a, WindowInsets{}, 1),
 	}
 	w.input.win = w
 	w.input.actionEpoch = 1
@@ -207,6 +207,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		pipe.viewHeight = lh
 	}
 	pipe.viewScale = normalizeScale(sc)
+	w.commitWindowScale(pipe.viewScale)
 	physW, physH := snapshotWindowPhysSize(pw, pipe.viewWidth, pipe.viewHeight, pipe.viewScale)
 	if !ffiOutboundAllowed() {
 		wh.abortOpening(pw, false)
@@ -653,6 +654,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	}
 	p := wh.win.pipeline
 	changed := false
+	scaleChanged := false
 	if width > 0 && isFinite(width) && p.viewWidth != width {
 		p.viewWidth = width
 		changed = true
@@ -664,6 +666,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	ns := normalizeScale(scale)
 	if p.viewScale != ns {
 		p.viewScale = ns
+		scaleChanged = true
 		changed = true
 	}
 	physW, physH := snapshotWindowPhysSize(pw, p.viewWidth, p.viewHeight, p.viewScale)
@@ -685,7 +688,15 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	wh.win.markCursorDirty()
-	wh.onNeedsFrame()
+	wh.runTx(func() {
+		if scaleChanged {
+			wh.win.commitWindowScale(p.viewScale)
+			if !wh.canDispatchEvent() {
+				return
+			}
+		}
+		wh.onNeedsFrame()
+	})
 }
 
 func (wh *realWindowHost) handleVisibilityChanged(visible bool) {

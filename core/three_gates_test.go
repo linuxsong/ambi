@@ -493,8 +493,8 @@ func TestStoppingChUnblocksRunSyncAndBridgeRejectsClosing(t *testing.T) {
 						sawUnmount = true
 						waitRunSyncUnblocks(t, a)
 						// Verify all 6 bridge acceptance entries reject during appClosing.
-						if a.isAlive() {
-							t.Error("isAlive() returned true during appClosing")
+						if bridge.Alive() || a.canAcceptWindow() {
+							t.Error("bridge.Alive()/canAcceptWindow() returned true during appClosing")
 						}
 						if a.postExternalWithDrop(func() {}, nil) {
 							t.Error("postExternalWithDrop accepted during appClosing")

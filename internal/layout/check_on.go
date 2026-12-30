@@ -86,6 +86,9 @@ func (t *Tree) prepareCheckScratch() *Tree {
 		s.baselines.memo.reset()
 	}
 	s.roundAll = true
+	s.activeRoundingScale = t.activeRoundingScale
+	s.physRects = s.physRects[:0]
+	s.physBorders = s.physBorders[:0]
 	s.err = nil
 	t.check.pairs = t.check.pairs[:0]
 	t.check.childScratch = t.check.childScratch[:0]
@@ -224,6 +227,21 @@ func (t *Tree) verifyDescendantLayouts(checkName, actualLabel, expectedLabel str
 				"layoutcheck: %s descendant %d (under %d) layout differs (inputs=%+v):\n  %s: collapsed=%v %+v\n  %s:  collapsed=%v %+v",
 				checkName, p.orig, rootID, *inputs, actualLabel, origC, origL, expectedLabel, copyC, copyL,
 			))
+		}
+		if t.activeRoundingScale > 0 {
+			var origB, copyB Rect[int32]
+			if int(p.orig) < len(t.physBorders) {
+				origB = t.physBorders[p.orig]
+			}
+			if int(p.copy) < len(s.physBorders) {
+				copyB = s.physBorders[p.copy]
+			}
+			if origB != copyB {
+				panic(fmt.Sprintf(
+					"layoutcheck: %s descendant %d (under %d) physBorder differs (inputs=%+v):\n  %s: %+v\n  %s:  %+v",
+					checkName, p.orig, rootID, *inputs, actualLabel, origB, expectedLabel, copyB,
+				))
+			}
 		}
 	}
 }

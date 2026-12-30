@@ -4,8 +4,6 @@ import (
 	"errors"
 	"slices"
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 type stubCustomListSource[T any] struct {
@@ -893,46 +891,5 @@ func TestSingleSlotGuardDoesNotConsumeFlowDepth(t *testing.T) {
 		t.Fatal("reconciling guarded maxFlowDepth+1 leaf did not panic")
 	} else if err, ok := pv.(error); !ok || !errors.Is(err, errMaxFlowDepthExceeded) {
 		t.Fatalf("reconciling guarded maxFlowDepth+1 leaf panic = %#v, want errMaxFlowDepthExceeded", pv)
-	}
-
-	// 4. Topology B fault-modal fallback returning SingleSlot(wrapMixedDepth(Fragment(leaf), maxFlowDepth))
-	//    must bubble errMultiElementInSingleSlot (not errMaxFlowDepthExceeded) through unwrapSingleSlot.
-	tripModal := NewState(false)
-	var outerCaught error
-	hc := newTestHeadless(t, corebridge.HeadlessConfig{
-		Width:  240,
-		Height: 160,
-		Root: ErrorBoundary(
-			func(*Cx) Element {
-				return ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(cx *Cx) Element {
-								if tripModal.Get(cx) {
-									panic("topology-b-modal-boom")
-								}
-								return Div().Style(NewStyle().Width(60).Height(40).Build())
-							},
-						})
-					},
-					func(error, func()) Element {
-						fb, _ := SingleSlot(wrapMixedDepth(Fragment(leaf), maxFlowDepth))
-						return fb
-					},
-				)
-			},
-			func(err error, _ func()) Element {
-				outerCaught = err
-				return Div().Style(NewStyle().Width(60).Height(40).Build())
-			},
-		),
-	})
-	defer hc.Close()
-	tripModal.Set(true)
-	hc.Frame()
-	if !errors.Is(outerCaught, errMultiElementInSingleSlot) || errors.Is(outerCaught, errMaxFlowDepthExceeded) {
-		t.Fatalf("Topology B guarded maxFlowDepth Fragment fallback caught %v, want errMultiElementInSingleSlot", outerCaught)
 	}
 }

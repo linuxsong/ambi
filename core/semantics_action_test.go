@@ -1103,19 +1103,19 @@ func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
 			Width:  400,
 			Height: 300,
 			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal:   true,
-							Scrim:   true,
-							Content: func(*Cx) Element { panic("sem-fault-boom") },
-						})
+				Overlay(OverlaySpec{
+					Modal: true,
+					Scrim: true,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { panic("sem-fault-boom") },
+							func(error, func()) Element {
+								// Unfocusable fallback mounts shell-managed Close button AND anchors a ConsumeOutsideClick child popover.
+								return Div().Ref(fbAnchor).Style(plain).ID("fault-fb-body")
+							},
+						)
 					},
-					func(error, func()) Element {
-						// Unfocusable fallback mounts shell-managed Close button AND anchors a ConsumeOutsideClick child popover.
-						return Div().Ref(fbAnchor).Style(plain).ID("fault-fb-body")
-					},
-				),
+				}),
 				Overlay(OverlaySpec{
 					AnchorRef:             fbAnchor,
 					DismissOnOutsideClick: true,
@@ -1127,7 +1127,7 @@ func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
 		})
 		assertNoVerifyErr(t, hc)
 		if !hc.ModalActive() {
-			t.Fatal("expected active Topology B fault modal")
+			t.Fatal("expected active Topology A fault modal")
 		}
 		tree := hc.win.pipeline.tree
 		_, closeBtn := activeFaultEscapeCloseNode(tree)

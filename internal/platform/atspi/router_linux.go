@@ -368,6 +368,8 @@ func (r *connRouter) LookupObject(path dbus.ObjectPath) (dbus.ServerObject, bool
 	switch parsed.kind {
 	case pathAppRoot:
 		return routedObject{router: r, path: path, kind: pathAppRoot}, true
+	case pathCache:
+		return routedObject{router: r, path: path, kind: pathCache}, true
 	case pathAccessibleBase:
 		return routedObject{router: r, path: path, kind: pathAccessibleBase}, true
 	case pathEpochDir:
@@ -426,6 +428,18 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 		return errInterface{
 			router: o.router,
 			err:    makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(o.path))),
+		}, true
+	}
+	if o.kind == pathCache {
+		if name == "" {
+			return routedInterface{obj: o, iface: ""}, true
+		}
+		if name == cacheIface || name == propsIface || name == introspectIface {
+			return routedInterface{obj: o, iface: name}, true
+		}
+		return errInterface{
+			router: o.router,
+			err:    makeDBusError(errUnknownInterface, fmt.Sprintf("Object does not implement the interface '%s'", name)),
 		}, true
 	}
 	if name == "" {
@@ -509,6 +523,15 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 		}
 		return "", false
 	}
+	if kind == pathCache {
+		candidates := [3]string{cacheIface, propsIface, introspectIface}
+		for _, cand := range candidates {
+			if hasMethod(kind, ifaces, cand, member) {
+				return cand, true
+			}
+		}
+		return "", false
+	}
 	if kind == pathWindowNode {
 		candidates := [10]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, textIface, editableTextIface, propsIface, introspectIface}
 		for _, cand := range candidates {
@@ -530,12 +553,17 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool {
 	switch iface {
 	case accessibleIface:
+		if kind == pathCache {
+			return false
+		}
 		switch member {
 		case "GetChildAtIndex", "GetChildren", "GetIndexInParent", "GetRelationSet",
 			"GetRole", "GetRoleName", "GetLocalizedRoleName", "GetState",
 			"GetAttributes", "GetApplication", "GetInterfaces":
 			return true
 		}
+	case cacheIface:
+		return kind == pathCache && member == "GetItems"
 	case applicationIface:
 		if kind != pathAppRoot {
 			return false
@@ -714,6 +742,8 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleProperties(m.obj, env.sender, m.method, env.body)
 	case accessibleIface:
 		return r.handleAccessible(m.obj, m.method, env.body)
+	case cacheIface:
+		return r.handleCache(m.method, env.body)
 	case applicationIface:
 		return r.handleApplication(m.method, env.body)
 	case componentIface:
@@ -784,6 +814,9 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 	case pathAppRoot:
 		b.WriteString(xmlAccessibleInterface)
 		b.WriteString(xmlApplicationInterface)
+		b.WriteString(xmlStandardInterfaces)
+	case pathCache:
+		b.WriteString(xmlCacheInterface)
 		b.WriteString(xmlStandardInterfaces)
 	case pathWindowNode:
 		_, _, node, err := r.resolveNode(obj)
@@ -861,6 +894,8 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 	switch iface {
 	case accessibleIface:
 		return kind == pathAppRoot || kind == pathWindowNode
+	case cacheIface:
+		return kind == pathCache
 	case applicationIface:
 		return kind == pathAppRoot
 	case componentIface:
@@ -885,6 +920,12 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 }
 
 func (r *connRouter) resolvePropertyNode(obj routedObject, iface string) (*busSnapshot, *winSnapshot, *pubNode, error) {
+	if obj.kind == pathCache {
+		if !implementsInterface(obj.kind, 0, iface) {
+			return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
+		}
+		return r.currentSnapshot(), nil, nil, nil
+	}
 	if obj.kind != pathWindowNode {
 		if !implementsInterface(obj.kind, 0, iface) {
 			return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
@@ -907,6 +948,8 @@ func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Var
 		return dbus.Variant{}, err
 	}
 	switch iface {
+	case cacheIface:
+		return getCacheProperty(prop)
 	case applicationIface:
 		return r.getApplicationProperty(prop)
 	case componentIface:
@@ -1028,6 +1071,8 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 		return nil, err
 	}
 	switch iface {
+	case cacheIface:
+		return allCacheProperties(), nil
 	case applicationIface:
 		return map[string]dbus.Variant{
 			"ToolkitName":      dbus.MakeVariant(toolkitName),
@@ -1109,6 +1154,8 @@ func hasProperty(iface, prop string) bool {
 		case "version", "Name", "Description", "HelpText", "Parent", "ChildCount", "Locale", "AccessibleId":
 			return true
 		}
+	case cacheIface:
+		return prop == "version"
 	case applicationIface:
 		switch prop {
 		case "ToolkitName", "Version", "ToolkitVersion", "InterfaceVersion", "AtspiVersion", "Id":
@@ -1315,7 +1362,7 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRelationSet takes no arguments")
 		}
-		return []any{[]relationEntry{}}, nil
+		return []any{buildRelationSet(busName, win, node)}, nil
 	case "GetRole":
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRole takes no arguments")
@@ -1364,6 +1411,45 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 	default:
 		return nil, makeDBusError(errUnknownMethod, method)
 	}
+}
+
+func buildRelationSet(busName string, win *winSnapshot, node *pubNode) []relationEntry {
+	if node == nil || win == nil || node.relations == nil {
+		return []relationEntry{}
+	}
+	rel := node.relations
+	var out []relationEntry
+	appendRelationEntry(&out, busName, win, RelationLabelFor, rel.labelFor)
+	appendRelationEntry(&out, busName, win, RelationLabelledBy, rel.labelledBy)
+	appendRelationEntry(&out, busName, win, RelationDescriptionFor, rel.descriptionFor)
+	appendRelationEntry(&out, busName, win, RelationDescribedBy, rel.describedBy)
+	if len(out) == 0 {
+		return []relationEntry{}
+	}
+	return out
+}
+
+func appendRelationEntry(out *[]relationEntry, busName string, win *winSnapshot, kind Relation, targetIDs []uint64) {
+	if len(targetIDs) == 0 {
+		return
+	}
+	refs := make([]objectRef, 0, len(targetIDs))
+	for _, tid := range targetIDs {
+		if win.nodes[tid] == nil {
+			continue
+		}
+		refs = append(refs, objectRef{
+			Name: busName,
+			Path: formatNodePath(win.winEpoch, tid),
+		})
+	}
+	if len(refs) == 0 {
+		return
+	}
+	*out = append(*out, relationEntry{
+		Relation: uint32(kind),
+		Targets:  refs,
+	})
 }
 
 func handleGetChildAtIndex(snap *busSnapshot, win *winSnapshot, node *pubNode, busName string, body []any) ([]any, error) {

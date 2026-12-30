@@ -693,7 +693,7 @@ func (h *realAppHost) drainUIPump() {
 			return
 		}
 		a.drainExternalPosts()
-		if a.isAlive() && !h.isStopping() {
+		if a.canAcceptWindow() && !h.isStopping() {
 			a.drainPost()
 		}
 		if h.testAfterDrainPass != nil {
@@ -1400,30 +1400,51 @@ func (a *App) launchNativeSaveDialog(
 	})
 }
 
-func (a *App) detachNativeClipboardOnClose() {
+func (a *App) detachNativeClipboardOnClose() any {
 	if a == nil {
-		return
+		return nil
 	}
 	watcherAttached := a.clipboard.watcherAttached
 	a.clipboard.watcherAttached = false
+	env := a.sysEnv.Load()
+	detachAsync := env != nil && env.installedServices&attachSvcAsyncClip != 0
+	if detachAsync {
+		env.installedServices &^= attachSvcAsyncClip
+	}
 	plat, permit := a.acquirePlatformOutbound()
 	if permit != outboundNative {
-		return
+		return nil
 	}
+	var merged any
 	if watcherAttached {
 		if w, ok := plat.(platform.ClipboardWatcher); ok {
-			w.WatchClipboard(nil)
+			merged = mergePanic(merged, callRecover(func() {
+				w.WatchClipboard(nil)
+			}))
 		}
 	}
 	if !ffiOutboundAllowed() {
-		return
+		return merged
 	}
-	if ac, ok := plat.(platform.AsyncClipboard); ok {
-		ac.SetClipboardWriteHandler(nil)
+	if detachAsync {
+		if ac, ok := plat.(platform.AsyncClipboard); ok {
+			merged = mergePanic(merged, callRecover(func() {
+				ac.SetClipboardWriteHandler(nil)
+			}))
+		}
 	}
+	return merged
 }
 
 func (a *App) detachNativeActivationOnClose() any {
+	if a == nil {
+		return nil
+	}
+	env := a.sysEnv.Load()
+	if env == nil || env.installedServices&attachSvcActivation == 0 {
+		return nil
+	}
+	env.installedServices &^= attachSvcActivation
 	plat, permit := a.acquirePlatformOutbound()
 	if permit != outboundNative {
 		return nil

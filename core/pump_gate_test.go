@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -390,14 +391,18 @@ func TestTrueEngineeringFixesCommit1(t *testing.T) {
 				t.Fatalf("external drag OnEnd calls = %d, want 1", dragEnded.Load())
 			}
 
-			// 3. Direct off-UI call to realWindowHost.onNeedsFrame must be caught by checkUIThread.
-			offUIPanic := make(chan any, 1)
-			go func() {
-				defer func() { offUIPanic <- recover() }()
-				w.host.onNeedsFrame()
-			}()
-			if pv := <-offUIPanic; pv == nil {
-				t.Fatal("expected checkUIThread panic when calling realWindowHost.onNeedsFrame off UI thread")
+			// 3. Direct off-UI call to realWindowHost.onNeedsFrame must be caught by checkUIThread
+			//    whenever threadGuard is enabled (-race or ambi_dev).
+			if unsafe.Sizeof(threadGuard{}) > 0 {
+				offUIPanic := make(chan any, 1)
+				go func() {
+					defer func() { offUIPanic <- recover() }()
+					w.host.onNeedsFrame()
+				}()
+				want := lifecyclePhaseError{op: "realWindowHost.onNeedsFrame", phase: "non-UI thread"}
+				if pv := <-offUIPanic; pv != want {
+					t.Fatalf("off-UI realWindowHost.onNeedsFrame panic = %#v, want %#v", pv, want)
+				}
 			}
 			return nil
 		})

@@ -833,9 +833,10 @@ func (c *appClipboardState) ensureMem(a *App) *memClipboard {
 	return c.mem
 }
 
-func (c *appClipboardState) closeAll(a *App) {
+func (c *appClipboardState) closeAll(a *App) any {
+	var merged any
 	if a != nil {
-		a.detachNativeClipboardOnClose()
+		merged = a.detachNativeClipboardOnClose()
 	}
 	for ci := range c.activeImages {
 		ci.Cancel()
@@ -854,6 +855,7 @@ func (c *appClipboardState) closeAll(a *App) {
 	if c.mem != nil {
 		c.mem.reset()
 	}
+	return merged
 }
 
 func (a *App) isAsyncClipboardBackend() bool {

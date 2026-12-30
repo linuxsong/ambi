@@ -51,7 +51,7 @@ func (f *fdSpyFile) Close() error {
 }
 
 type fdPathMockPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	mu        sync.Mutex
 	openCalls int
 	saveCalls int

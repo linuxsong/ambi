@@ -410,22 +410,24 @@ func TestHeadlessScreenshotPrivacySiblingZOrderAndOverlay(t *testing.T) {
 		hFault := dev.NewHeadless(
 			core.Div().Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Build()).Children(
 				core.Div().Private().ID("priv-bg").Style(core.NewStyle().Width(80).Height(60).Background(core.RGB(0xff0000)).Build()),
-				core.ErrorBoundary(
-					func(cx *core.Cx) core.Element {
-						if crash.Get(cx) {
-							panic("private-fault-modal-boom")
-						}
-						return core.Overlay(core.OverlaySpec{
-							Modal: true,
-							Scrim: true,
-							Content: func(*core.Cx) core.Element {
-								return core.Div().Private().Style(core.NewStyle().Width(60).Height(40).Background(core.RGB(0x00ff00)).Build())
-							},
-						})
-					},
-					func(error, func()) core.Element {
-						return core.Div().Style(core.NewStyle().Width(80).Height(30).Background(core.RGB(0xdddddd)).Build())
-					},
+				core.Div().Private().Child(
+					core.Overlay(core.OverlaySpec{
+						Modal: true,
+						Scrim: true,
+						Content: func(*core.Cx) core.Element {
+							return core.ErrorBoundary(
+								func(cx *core.Cx) core.Element {
+									if crash.Get(cx) {
+										panic("private-fault-modal-boom")
+									}
+									return core.Div().Style(core.NewStyle().Width(60).Height(40).Background(core.RGB(0x00ff00)).Build())
+								},
+								func(error, func()) core.Element {
+									return core.Div().Style(core.NewStyle().Width(80).Height(30).Background(core.RGB(0xdddddd)).Build())
+								},
+							)
+						},
+					}),
 				),
 			),
 			dev.WithSize(260, 160),

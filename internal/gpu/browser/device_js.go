@@ -85,11 +85,12 @@ type Device struct {
 }
 
 var (
-	_ webgpu.Device              = (*Device)(nil)
-	_ webgpu.SubmissionTracker   = (*Device)(nil)
-	_ webgpu.DeviceEpochProvider = (*Device)(nil)
-	_ webgpu.CallbackPumper      = (*Device)(nil)
-	_ webgpu.SyncMapReadSupport  = (*Device)(nil)
+	_ webgpu.Device                   = (*Device)(nil)
+	_ webgpu.SubmissionTracker        = (*Device)(nil)
+	_ webgpu.DeviceEpochProvider      = (*Device)(nil)
+	_ webgpu.CallbackPumper           = (*Device)(nil)
+	_ webgpu.SyncMapReadSupport       = (*Device)(nil)
+	_ webgpu.SurfaceColorConfigurator = (*Device)(nil)
 )
 
 // Open acquires a fresh single-use executor from globalThis.__ambiCreateGPUExecutor
@@ -1188,14 +1189,39 @@ func (d *Device) SurfaceCapabilities(s webgpu.Surface) webgpu.SurfaceCapabilitie
 	return caps
 }
 
+// ConfigureSurface applies cfg without poisoning the shared Device on
+// recoverable color-space rejection. Callers that need the rejection error
+// should use ConfigureSurfaceColor.
 func (d *Device) ConfigureSurface(s webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
-	if !d.openAndOK() || s == 0 {
-		return
+	_ = d.ConfigureSurfaceColor(s, cfg)
+}
+
+func (d *Device) ConfigureSurfaceColor(s webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+	if !d.openAndOK() {
+		return d.closedOrFaultErr()
 	}
-	n := encodeSyncConfigureSurface((*[32]byte)(d.syncArgBuf[:32]), s, cfg)
-	if _, err := d.syncCall(syncOpConfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:]); err != nil {
+	if s == 0 {
+		return errors.New("gpu/browser: zero surface handle")
+	}
+	n := encodeSyncConfigureSurface((*[syncSurfaceConfigSize]byte)(d.syncArgBuf[:syncSurfaceConfigSize]), s, cfg)
+	outLen, err := d.syncCall(syncOpConfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:])
+	if err != nil {
 		d.recordFault(webgpu.StageSurface, false, err)
+		return d.Fault()
 	}
+	if outLen == 0 {
+		return nil
+	}
+	cfgErr := decodeSyncConfigureResult(d.syncOutBuf[:outLen])
+	if errors.Is(cfgErr, webgpu.ErrSurfaceConfigRejected) {
+		// Per-surface color rejection or rollback must not poison the shared Device.
+		return cfgErr
+	}
+	if cfgErr != nil {
+		d.recordFault(webgpu.StageSurface, false, cfgErr)
+		return d.Fault()
+	}
+	return nil
 }
 
 func (d *Device) UnconfigureSurface(s webgpu.Surface) {

@@ -2142,3 +2142,456 @@ func TestR1MultiWindowDrainingTimersBlocksSiblingReentry(t *testing.T) {
 		assertClockOracleClean(t, hc2)
 	})
 }
+
+// #24: TestTimerMetaIsolation512SaturationAndDrainingPhase verifies:
+//   - 550 internalTimerAnimSettle saturation: Turn 1 runs 512 (reports errTimerLimitExceeded,
+//     38 deferred into pendingAnimSettles), settleAfterTimerLimit 0-frame spin, Turn 2 runs
+//     38 under phaseDraining + draining==true sharing remaining 474 budget;
+//   - all 3 off-heap pendingAnimSettles lifecycle exits: cancelInternalTimer (silent skip, no fn(nil)),
+//     cancelInternalByOwner (collects fn(nil) and skips), and closeAll (collects all fn(nil) & resets head=0);
+//   - Advance(100ms) executes remaining 38 at t0 before future t0+50ms timers;
+//   - dedicatedWakesRun runs at most once per turn without consuming internal budget;
+//   - fn(nil) strict isolation (internalTimerMotion cancels silently without fn(nil));
+//   - wakeOtherWindowsWithPendingSideEffectsSafe, input_queue deferred checks, suppressTimers,
+//     and mid-drain panic cursor compaction.
+func TestTimerMetaIsolation512SaturationAndDrainingPhase(t *testing.T) {
+	t.Parallel()
+
+	t.Run("550_saturation_512_then_38_chronological_advance_and_draining_phase", func(t *testing.T) {
+		t.Parallel()
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Root:        Div().Style(NewStyle().Width(60).Height(30).Build()),
+		})
+		defer hc.Close()
+		w := hc.win
+		t0 := hc.pipeline().now
+
+		const total = 550
+		var ranAtT0, ranInTurn2 int
+		var sawDraining, sawPhaseDraining bool
+		var futureOrder []string
+
+		for i := range total {
+			key := uint64(1000 + i)
+			w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, key, t0, 0, 0, func(win *Window) {
+				if win == nil {
+					return
+				}
+				if win.timers.draining {
+					sawDraining = true
+				}
+				if win.app.phase == phaseDraining {
+					sawPhaseDraining = true
+				}
+				if ranAtT0 < maxInternalTimersPerTurn {
+					ranAtT0++
+				} else {
+					ranInTurn2++
+					futureOrder = append(futureOrder, "deferred")
+				}
+			})
+		}
+		// Schedule a future timer at t0+50ms: must run strictly AFTER the remaining 38 deferred settles!
+		w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, 99999, t0.Add(50*time.Millisecond), 0, 0, func(win *Window) {
+			if win != nil {
+				futureOrder = append(futureOrder, "future50ms")
+			}
+		})
+
+		// Turn 1 via single manual drain with Turn budget (512): executes 512, defers 38 into pendingAnimSettles.
+		budgets := defaultTurnTimerBudgets()
+		hitMask, _ := hc.pipeline().runFrameWithTimerBudget(&budgets, false)
+		if hitMask&timerLimitInternal == 0 {
+			t.Fatalf("Turn 1 hitMask = %#x, want timerLimitInternal", hitMask)
+		}
+		if ranAtT0 != maxInternalTimersPerTurn {
+			t.Fatalf("Turn 1 ran %d settles, want %d", ranAtT0, maxInternalTimersPerTurn)
+		}
+		pendingCount := len(w.timers.pendingAnimSettles) - w.timers.pendingSettlesHead
+		if pendingCount != total-maxInternalTimersPerTurn {
+			t.Fatalf("deferred pendingAnimSettles = %d, want %d", pendingCount, total-maxInternalTimersPerTurn)
+		}
+		if !w.hasPendingDeferredTimerWork() || !w.hasDueOrPendingTimerWork() {
+			t.Fatal("expected hasPendingDeferredTimerWork() && hasDueOrPendingTimerWork() == true")
+		}
+		// ErrTimerLimitExceeded reported once.
+		foundLimitErr := false
+		for _, err := range hc.Errors() {
+			if errors.Is(err, errTimerLimitExceeded) {
+				foundLimitErr = true
+			}
+		}
+		if !foundLimitErr {
+			t.Fatalf("expected errTimerLimitExceeded in Errors(), got %v", hc.Errors())
+		}
+
+		// Dedicated motion wake runs once per turn without consuming internal budget.
+		motionRan := 0
+		w.timers.pendingMotionWake = func(*Window) { motionRan++ }
+
+		// Advance(100ms): Turn 2 drains remaining 38 deferred settles FIRST (at t0 under phaseDraining),
+		// sharing the remaining 474 budget, then runs future50ms at t0+50ms!
+		hc.Advance(100 * time.Millisecond)
+		if motionRan != 1 {
+			t.Fatalf("pendingMotionWake ran %d times, want 1", motionRan)
+		}
+		if ranInTurn2 != total-maxInternalTimersPerTurn {
+			t.Fatalf("Turn 2 ran %d deferred settles, want %d", ranInTurn2, total-maxInternalTimersPerTurn)
+		}
+		if !sawDraining || !sawPhaseDraining {
+			t.Fatalf("expected draining==true (%v) and phaseDraining (%v) during deferred drain", sawDraining, sawPhaseDraining)
+		}
+		if len(futureOrder) != 39 || futureOrder[38] != "future50ms" {
+			t.Fatalf("chronological order violated: len=%d last=%q", len(futureOrder), futureOrder[len(futureOrder)-1])
+		}
+		assertClockOracleClean(t, hc)
+	})
+
+	t.Run("off_heap_pendingAnimSettles_three_exits_and_fn_nil_isolation", func(t *testing.T) {
+		t.Parallel()
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Root:        Div().Style(NewStyle().Width(60).Height(30).Build()),
+		})
+		defer hc.Close()
+		w := hc.win
+		t0 := hc.pipeline().now
+
+		// Schedule 520 anim settles (owners 10, 20, 30) plus 1 internalTimerMotion that must NOT get fn(nil).
+		motionNilCalls := 0
+		w.timers.scheduleInternalTimerWithMeta(w, internalTimerMotion, 7777, t0.Add(time.Second), 0, 0, func(win *Window) {
+			if win == nil {
+				motionNilCalls++
+			}
+		})
+		var cancelByKeyNil, cancelByOwnerNil, closeAllNil int
+		const total = 520
+		for i := range total {
+			key := uint64(2000 + i)
+			var owner NodeID = 30
+			if i == total-1 {
+				owner = 10 // will be cancelled via cancelInternalTimer (must NOT call fn(nil))
+			} else if i >= total-4 {
+				owner = 20 // will be cancelled via cancelInternalByOwner (MUST call fn(nil))
+			}
+			localOwner := owner
+			w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, key, t0, owner, 0, func(win *Window) {
+				if win != nil {
+					return
+				}
+				switch localOwner {
+				case 10:
+					cancelByKeyNil++
+				case 20:
+					cancelByOwnerNil++
+				case 30:
+					closeAllNil++
+				}
+			})
+		}
+		budgets := defaultTurnTimerBudgets()
+		_, _ = hc.pipeline().runFrameWithTimerBudget(&budgets, false)
+		// 8 entries overflowed into pendingAnimSettles: 1 for owner=10, 3 for owner=20, 4 for owner=30.
+		if rem := len(w.timers.pendingAnimSettles) - w.timers.pendingSettlesHead; rem != 8 {
+			t.Fatalf("expected 8 off-heap pendingAnimSettles, got %d", rem)
+		}
+
+		// Exit 1: cancelInternalTimer on off-heap settle (key=2000+519, owner=10) returns true, NO fn(nil).
+		if !w.timers.cancelInternalTimer(internalTimerAnimSettle, 2000+total-1) {
+			t.Fatal("cancelInternalTimer must hit off-heap pendingAnimSettles")
+		}
+		if cancelByKeyNil != 0 {
+			t.Fatalf("cancelInternalTimer must NOT invoke fn(nil), got %d", cancelByKeyNil)
+		}
+
+		// Exit 2: cancelInternalByOwner(20) cancels all 3 off-heap settles AND invokes fn(nil) 3 times.
+		w.timers.cancelInternalByOwner(20)
+		if cancelByOwnerNil != 3 {
+			t.Fatalf("cancelInternalByOwner off-heap fn(nil) count = %d, want 3", cancelByOwnerNil)
+		}
+
+		// Cancel internalTimerMotion silently -> 0 fn(nil).
+		w.timers.cancelInternalTimer(internalTimerMotion, 7777)
+		if motionNilCalls != 0 {
+			t.Fatalf("internalTimerMotion received fn(nil) %d times, want 0", motionNilCalls)
+		}
+
+		// Exit 3: closeAll cancels remaining 4 off-heap settles, invokes fn(nil) 4 times, resets head=0.
+		w.timers.closeAll()
+		if closeAllNil != 4 {
+			t.Fatalf("closeAll off-heap fn(nil) count = %d, want 4", closeAllNil)
+		}
+		if len(w.timers.pendingAnimSettles) != 0 || w.timers.pendingSettlesHead != 0 || w.timers.pendingMotionWake != nil {
+			t.Fatalf("closeAll left dirty deferred queue: len=%d head=%d", len(w.timers.pendingAnimSettles), w.timers.pendingSettlesHead)
+		}
+	})
+
+	t.Run("mid_drain_panic_cursor_compaction_and_suppressTimers", func(t *testing.T) {
+		t.Parallel()
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Root:        Div().Style(NewStyle().Width(60).Height(30).Build()),
+		})
+		defer hc.Close()
+		w := hc.win
+		t0 := hc.pipeline().now
+
+		ranAfterPanic := 0
+		w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles,
+			internalTimerEntry{kind: internalTimerAnimSettle, key: 1, fn: func(*Window) { panic("boom in deferred settle") }},
+			internalTimerEntry{kind: internalTimerAnimSettle, key: 2, fn: func(*Window) { ranAfterPanic++ }},
+		)
+		// suppressTimers=true skips deferred timer drain in runFrameWithTimerBudget.
+		bSup := defaultTurnTimerBudgets()
+		_, _ = hc.pipeline().runFrameWithTimerBudget(&bSup, true)
+		if ranAfterPanic != 0 || len(w.timers.pendingAnimSettles) != 2 {
+			t.Fatal("suppressTimers=true must not drain pendingAnimSettles")
+		}
+
+		// Draining entry 0 panics; cursor must advance past entry 0 so entry 1 drains cleanly next turn.
+		b1 := defaultTurnTimerBudgets()
+		panicked := false
+		func() {
+			defer func() {
+				if recover() != nil {
+					panicked = true
+				}
+			}()
+			w.drainPendingDeferredTimerWork(t0, &b1)
+		}()
+		if !panicked {
+			t.Fatal("expected panic from entry 0")
+		}
+		b2 := defaultTurnTimerBudgets()
+		w.drainPendingDeferredTimerWork(t0, &b2)
+		if ranAfterPanic != 1 {
+			t.Fatalf("entry 1 after panic ran %d times, want 1", ranAfterPanic)
+		}
+		if len(w.timers.pendingAnimSettles) != 0 || w.timers.pendingSettlesHead != 0 {
+			t.Fatalf("expected compacted empty queue after drain: len=%d head=%d", len(w.timers.pendingAnimSettles), w.timers.pendingSettlesHead)
+		}
+	})
+}
+
+func TestHiddenWallClockPendingAnimSettlesRearmsWallTimer(t *testing.T) {
+	t.Parallel()
+
+	for _, withFutureUserTimer := range []bool{false, true} {
+		name := "empty_heap"
+		if withFutureUserTimer {
+			name = "far_future_user_timer"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+				ManualClock:          false,
+				Root:                 Div().Style(NewStyle().Width(60).Height(30).Build()),
+				VerifyIncremental:    false,
+				VerifyIncrementalSet: true,
+			})
+			defer hc.Close()
+			w := hc.win
+			w.hide()
+			paintsBefore := hc.Counters().Paints
+
+			if withFutureUserTimer {
+				w.pipeline.tree.baseCx().After(10*time.Second, func(*Cx) {})
+			}
+
+			const total = 550
+			var ran atomic.Int32
+			dueAt := time.Now()
+			for i := range total {
+				key := uint64(2000 + i)
+				w.timers.scheduleInternalTimerWithMeta(w, internalTimerAnimSettle, key, dueAt, 0, 0, func(win *Window) {
+					if win != nil {
+						ran.Add(1)
+					}
+				})
+			}
+
+			// Drain ONLY posted wall-timer callbacks via extWakeCh (never pump frames).
+			deadline := time.After(3 * time.Second)
+			for ran.Load() < total {
+				hc.win.drainAppWork()
+				if ran.Load() >= total {
+					break
+				}
+				select {
+				case <-hc.app.extWakeCh:
+				case <-deadline:
+					t.Fatalf("%s: timed out draining hidden pendingAnimSettles: ran=%d/%d pending=%d",
+						name, ran.Load(), total, len(w.timers.pendingAnimSettles)-w.timers.pendingSettlesHead)
+				}
+			}
+			if hc.Counters().Paints != paintsBefore {
+				t.Fatalf("%s: hidden window unexpectedly painted: %d -> %d", name, paintsBefore, hc.Counters().Paints)
+			}
+			if withFutureUserTimer && len(w.timers.entries) != 1 {
+				t.Fatalf("%s: far-future user timer count = %d, want 1", name, len(w.timers.entries))
+			}
+		})
+	}
+}
+
+func TestPendingAnimSettlesBudgetExhaustionRecoversEdgeScrollAndScrollbar(t *testing.T) {
+	t.Parallel()
+	longText := "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\n"
+
+	setup := func(t *testing.T) (*headlessCore, *ScrollController, *ScrollController, *ScrollController) {
+		t.Helper()
+		ctrl1 := NewScrollController()
+		ctrl2 := NewScrollController()
+		edCtrl := NewScrollController()
+		st := NewTextFieldState(longText)
+		hc := newClockTestHeadless(t, corebridge.HeadlessConfig{
+			ManualClock: true,
+			Width:       260,
+			Height:      260,
+			Root: Column(
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl1,
+					Child:      Div().Style(NewStyle().Width(80).Height(300).Build()),
+				}).Style(NewStyle().Width(80).Height(60).Build()),
+				ScrollView(ScrollViewSpec{
+					Axis:       ScrollAxisVertical,
+					Controller: ctrl2,
+					Child:      Div().Style(NewStyle().Width(80).Height(300).Build()),
+				}).Style(NewStyle().Width(80).Height(60).Build()),
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 4),
+					ScrollController: edCtrl,
+				}).ID("ed_budget").Style(NewStyle().Width(160).Height(70).Padding(4).Build()),
+			),
+		})
+		hc.app.setScrollbarAutoHide(true)
+		hc.Frame()
+		// Advance 200ms and flash ctrl2 so ctrl1's idle deadline is 200ms earlier than ctrl2's.
+		hc.Advance(200 * time.Millisecond)
+		hc.Run(func(any) { ctrl2.FlashScrollbars(hc.win.pipeline.tree.baseCx()) })
+		hc.Frame()
+		// Advance to 16ms before ctrl1's scrollbar idle deadline so BOTH internalTimerScrollbar
+		// and internalTimerEdgeScroll become due at the exact same timestamp.
+		hc.Advance(scrollbarIdleDelay - 200*time.Millisecond - editableEdgeScrollInterval)
+
+		// Start active editable drag past bottom edge so internalTimerEdgeScroll is armed at dueAt.
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed_budget")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		eb := edNode.bounds
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerDown,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Primary:   true,
+			Button:    PointerButtonPrimary,
+			Buttons:   PointerButtonsPrimary,
+			Position:  Point{X: eb.X + 12, Y: eb.Y + 12},
+		})
+		hc.win.sendPointer(PointerEvent{
+			Phase:     PointerMove,
+			Type:      PointerMouse,
+			PointerID: MousePointerID,
+			Primary:   true,
+			Buttons:   PointerButtonsPrimary,
+			Position:  Point{X: eb.X + 12, Y: eb.Y + eb.Height + 30},
+		})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("precondition failed: expected internalTimerEdgeScroll armed")
+		}
+		hc.Settle()
+		return hc, ctrl1, ctrl2, edCtrl
+	}
+
+	t.Run("runFrameWithTimerBudget_recovers_both", func(t *testing.T) {
+		t.Parallel()
+		hc, ctrl1, ctrl2, edCtrl := setup(t)
+		defer hc.Close()
+		w := hc.win
+		var errCount int
+		hc.app.OnError(func(err error) {
+			if errors.Is(err, errTimerLimitExceeded) {
+				errCount++
+			}
+		})
+
+		dueAt := hc.pipeline().now.Add(editableEdgeScrollInterval)
+		for i := range maxInternalTimersPerTurn + 8 {
+			w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles, internalTimerEntry{
+				kind: internalTimerAnimSettle,
+				key:  uint64(5000 + i),
+				at:   dueAt,
+				fn:   func(*Window) {},
+			})
+		}
+		hc.pipeline().now = dueAt
+		budgets := defaultTurnTimerBudgets()
+		hitMask, _ := hc.pipeline().runFrameWithTimerBudget(&budgets, false)
+		if hitMask&timerLimitInternal == 0 || errCount == 0 {
+			t.Fatalf("expected timerLimitInternal from pendingAnimSettles exhaustion, hitMask=%v errCount=%d", hitMask, errCount)
+		}
+		n1 := hc.liveTree().arena.resolve(ctrl1.NodeID())
+		if n1.dirty&dirtyPaint == 0 {
+			t.Fatal("expected ctrl1 marked dirtyPaint by Window.discardDueByMask -> recoverScrollbarIdleTimer")
+		}
+		nextScrollAt, okScroll := w.timers.hasScrollbarIdleTimerAt()
+		if !okScroll || !nextScrollAt.After(dueAt) {
+			t.Fatalf("expected ctrl2 future scrollbar deadline preserved: ok=%v nextAt=%v dueAt=%v", okScroll, nextScrollAt, dueAt)
+		}
+		if !w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected internalTimerEdgeScroll re-armed by Window.discardDueByMask")
+		}
+		// Drain remaining 8 pending settles + advance 32ms: edge scroll must still tick and scroll!
+		hc.Advance(32 * time.Millisecond)
+		if edCtrl.Info().Offset.Y <= 0 {
+			t.Fatalf("recovered edge scroll failed to scroll after pendingAnimSettles exhaustion: %+v", edCtrl.Info())
+		}
+		if sc1 := n1.scrollCold(); sc1 == nil || sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeOut {
+			t.Fatalf("recovered ctrl1 failed to transition to FadeOut: %+v", sc1)
+		}
+		if sc2 := hc.liveTree().arena.resolve(ctrl2.NodeID()).scrollCold(); sc2 == nil || sc2.scrollbar[scrollbarVertical].phase != scrollbarPhaseVisible {
+			t.Fatalf("expected ctrl2 still visible before its +200ms deadline, got %+v", sc2)
+		}
+	})
+
+	t.Run("advance_settleAfterTimerLimit_recovers_both", func(t *testing.T) {
+		t.Parallel()
+		hc, ctrl1, ctrl2, edCtrl := setup(t)
+		defer hc.Close()
+		w := hc.win
+		dueDelta := editableEdgeScrollInterval
+		dueAt := hc.pipeline().now.Add(dueDelta)
+		for i := range maxInternalTimersPerTurn + 8 {
+			w.timers.pendingAnimSettles = append(w.timers.pendingAnimSettles, internalTimerEntry{
+				kind: internalTimerAnimSettle,
+				key:  uint64(6000 + i),
+				at:   dueAt,
+				fn:   func(*Window) {},
+			})
+		}
+		// Advance hits pendingAnimSettles budget limit, triggers lifecycle.go discardDueByMask AND
+		// headless.go settleAfterTimerLimit (both discardDueByMask call sites) without stalling!
+		hc.Advance(dueDelta)
+		n1 := hc.liveTree().arena.resolve(ctrl1.NodeID())
+		if sc1 := n1.scrollCold(); sc1 == nil || sc1.scrollbar[scrollbarVertical].phase != scrollbarPhaseFadeOut {
+			t.Fatalf("expected ctrl1 recovered and settled into FadeOut via settleAfterTimerLimit, got %+v", sc1)
+		}
+		nextScrollAt, okScroll := w.timers.hasScrollbarIdleTimerAt()
+		if !okScroll || !nextScrollAt.After(dueAt) {
+			t.Fatalf("expected ctrl2 future scrollbar deadline preserved after settleAfterTimerLimit: ok=%v nextAt=%v", okScroll, nextScrollAt)
+		}
+		if !w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected internalTimerEdgeScroll preserved across settleAfterTimerLimit")
+		}
+		hc.Advance(32 * time.Millisecond)
+		if edCtrl.Info().Offset.Y <= 0 {
+			t.Fatalf("edge scroll stalled after settleAfterTimerLimit: %+v", edCtrl.Info())
+		}
+		hc.Advance(LightTheme().DurationSlow + 250*time.Millisecond)
+		if sc2 := hc.liveTree().arena.resolve(ctrl2.NodeID()).scrollCold(); sc2 == nil || sc2.scrollbar[scrollbarVertical].phase == scrollbarPhaseVisible {
+			t.Fatalf("ctrl2 scrollbar stalled instead of auto-hiding: %+v", sc2)
+		}
+	})
+}

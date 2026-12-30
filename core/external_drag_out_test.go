@@ -16,7 +16,7 @@ import (
 )
 
 type extDragMockPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	mu        sync.Mutex
 	calls     int
 	lastCtx   context.Context

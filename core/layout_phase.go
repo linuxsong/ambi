@@ -8,7 +8,7 @@ import (
 )
 
 func (p *framePipeline) needsLayoutPreFrameSnapshots() bool {
-	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || p.tree.textLinkCount > 0)
+	return !p.verifyOnly && p.win != nil && (len(p.tree.overflowRowIDs) > 0 || len(p.tree.pinnedRowIDs) > 0 || p.tree.textLinkCount > 0)
 }
 
 func (p *framePipeline) runLayoutPhase(root *RenderNode, width, height, scale float32, forceAll bool) {
@@ -55,7 +55,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 				panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMainOnly, nil, tx, nil); fbErr != nil {
 				curNode = bn.parentPtr
 				curErr = fbErr
 				continue
@@ -152,7 +152,7 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 			}
 			p.frameRecoveryRounds++
-			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, faultModalCaptureCtx{}); fbErr != nil {
+			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), seedMode, nil, tx, nil); fbErr != nil {
 				curNode = innerBN.parentPtr
 				curErr = fbErr
 				continue
@@ -435,6 +435,7 @@ func (p *framePipeline) ensureTextLeaf(n *RenderNode) layout.SizingLeaf {
 }
 
 func (p *framePipeline) syncNodeCollapsed(n *RenderNode, nextCollapsed bool) {
+	p.styleTx.recordPresentedCandidate(n)
 	prevFlags := n.flags
 	updateFlag(&n.flags, flagCollapsed, nextCollapsed)
 	updateFlag(&n.flags, flagHidden, n.flags&flagStyleHidden != 0 || nextCollapsed)
@@ -650,7 +651,7 @@ func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale flo
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
 	placedPx := editableWrapWidthPx(contentRect.Width, scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
-	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl)
+	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
 
 	var textHeightPx float32
 	if blocks != nil {
@@ -734,7 +735,7 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 		return
 	}
 	n.clipRect = parentClip
-	childClip := nodeChildClip(n, parentClip)
+	childClip := nodeEffectiveChildClip(n, parentClip)
 
 	sc := n.scrollCold()
 	isScrollable := sc != nil && n.flags&flagScrollable != 0
@@ -745,7 +746,7 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 	}
 
 	walkClip := childClip
-	if isScrollable {
+	if isScrollable || isPinnedRowActive(n) {
 		// Decouple descendant summary clips from scroll position so pure scrolling
 		// never invalidates or re-walks off-screen rows.
 		walkClip = unboundedClipRect
@@ -765,16 +766,11 @@ func (p *framePipeline) summarizeNode(n *RenderNode, th *Theme, parentClip Rect,
 	n.dirty &^= dirtySummary | subDirtySummary
 }
 
-func nodeChildClip(n *RenderNode, parentClip Rect) Rect {
-	if n != nil && n.flags&flagClips != 0 {
-		rs, _ := n.effectiveResolvedStyle()
-		borderW := resolvedBorderWidths(rs, n.effectiveLayoutDir())
-		return parentClip.Intersect(paddingBoxRect(n.bounds, borderW))
-	}
-	return parentClip
-}
-
 func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, childClip Rect) {
+	if isPinnedRowActive(n) {
+		p.aggregatePinnedRowSummary(n, nodeTheme, childClip)
+		return
+	}
 	if sc := n.scrollCold(); sc != nil && n.flags&flagScrollable != 0 {
 		var contentInk, contentHit Rect
 		var below subtreeFlags
@@ -810,6 +806,7 @@ func (p *framePipeline) aggregateNodeSummary(n *RenderNode, nodeTheme *Theme, ch
 			hit = hit.Union(ch.hitExtent)
 		}
 	}
+	ink, hit, below = applyNodeSummaryEffect(n, ink, hit, below)
 	p.storeNodeSummary(n, ink, hit, below)
 }
 
@@ -824,7 +821,8 @@ func (p *framePipeline) aggregateNodeSummaryFromScrollCache(n *RenderNode, sc *s
 	shiftedHit := shiftRect(sc.cachedContentHit, -shift.X, -shift.Y)
 	ink = ink.Union(shiftedInk.Intersect(childClip))
 	hit = hit.Union(shiftedHit.Intersect(childClip))
-	p.storeNodeSummary(n, ink, hit, sc.cachedContentBelow)
+	ink, hit, below := applyNodeSummaryEffect(n, ink, hit, sc.cachedContentBelow)
+	p.storeNodeSummary(n, ink, hit, below)
 }
 
 func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
@@ -893,6 +891,19 @@ func paddingBoxRect(bounds Rect, border [4]float32) Rect {
 		Y:      bounds.Y + border[0],
 		Width:  max(0, bounds.Width-border[3]-border[1]),
 		Height: max(0, bounds.Height-border[0]-border[2]),
+	}
+}
+
+func contentBoxRect(bounds Rect, border, pad [4]float32) Rect {
+	left := border[3] + pad[3]
+	right := border[1] + pad[1]
+	top := border[0] + pad[0]
+	bottom := border[2] + pad[2]
+	return Rect{
+		X:      bounds.X + left,
+		Y:      bounds.Y + top,
+		Width:  max(0, bounds.Width-left-right),
+		Height: max(0, bounds.Height-top-bottom),
 	}
 }
 

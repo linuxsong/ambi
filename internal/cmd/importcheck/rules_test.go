@@ -958,7 +958,31 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/widgets"}},
 			wantFail: true,
-			wantSub:  "theme may only import stdlib, core and theme packages",
+			wantSub:  "theme may only import stdlib, core, internal/themecalc and theme packages",
+		},
+		{
+			name: "p1_2_theme_allows_internal_themecalc",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{"math", modPrefix + "/core", modPrefix + "/internal/themecalc"}},
+		},
+		{
+			name:     "p1_2_theme_rejects_other_internal_pkg",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "theme may only import internal/themecalc among ambi internals",
+		},
+		{
+			name:     "p1_2_themecalc_rejects_non_stdlib",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/themecalc", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "themecalc uses the standard library only",
+		},
+		{
+			name: "p1_2_themecalc_allows_stdlib_and_xtest_self",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/internal/themecalc", Imports: []string{"math", "slices"}, XTestImports: []string{"testing", modPrefix + "/internal/themecalc"}},
 		},
 		{
 			name: "p1_2_collections_allows_core_and_self",
@@ -2283,6 +2307,366 @@ func TestLocaledataAndCLDRImportRules(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestNetimageRulesProdAllowlist(t *testing.T) {
+	linux := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+	js := loadSpec{target: target{goos: "js", goarch: "wasm"}, cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "netimage_allows_stdlib_core_self_and_decoders",
+			spec: linux,
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/netimage",
+				Imports: []string{
+					"context",
+					"net/http",
+					modPrefix + "/core",
+					modPrefix + "/netimage/sub",
+					"golang.org/x/image/webp",
+					"golang.org/x/image/bmp",
+					"golang.org/x/image/tiff",
+				},
+			},
+		},
+		{
+			name: "netimage_js_allows_stdlib_core_and_decoders_without_syscall_js",
+			spec: js,
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/netimage",
+				Imports: []string{
+					"net/http",
+					modPrefix + "/core",
+					"golang.org/x/image/webp",
+					"golang.org/x/image/bmp",
+					"golang.org/x/image/tiff",
+				},
+			},
+		},
+		{
+			name:     "netimage_rejects_other_x_image_pkg",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{"golang.org/x/image/font"}},
+			wantFail: true,
+			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name:     "netimage_rejects_widgets",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/widgets"}},
+			wantFail: true,
+			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name:     "netimage_rejects_dev",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/dev"}},
+			wantFail: true,
+			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name:     "netimage_rejects_ambi_internal",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{modPrefix + "/internal/scene"}},
+			wantFail: true,
+			wantSub:  "netimage may only import stdlib, core, netimage and x/image/(webp|bmp|tiff)",
+		},
+		{
+			name:     "netimage_js_rejects_syscall_js",
+			spec:     js,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/netimage", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "syscall/js",
+		},
+		// Regression: theme and collections keep their stricter allowlist unchanged.
+		{
+			name: "theme_allows_stdlib_core_and_self",
+			spec: linux,
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/theme",
+				Imports:    []string{"strings", modPrefix + "/core", modPrefix + "/theme/tokens"},
+			},
+		},
+		{
+			name:     "theme_rejects_x_image_webp",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/theme", Imports: []string{"golang.org/x/image/webp"}},
+			wantFail: true,
+			wantSub:  "theme may only import stdlib, core, internal/themecalc and theme packages",
+		},
+		{
+			name: "collections_allows_stdlib_core_and_self",
+			spec: linux,
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/collections",
+				Imports:    []string{"slices", modPrefix + "/core", modPrefix + "/collections/sub"},
+			},
+		},
+		{
+			name:     "collections_rejects_x_image_tiff",
+			spec:     linux,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/collections", Imports: []string{"golang.org/x/image/tiff"}},
+			wantFail: true,
+			wantSub:  "collections may only import stdlib, core and collections packages",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestNetimageRulesTestAndXTestAllowlist(t *testing.T) {
+	linux := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "internal_test_allows_prod_deps_and_testexcl",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/netimage",
+				TestGoFiles: []string{"decode_internal_test.go"},
+				TestImports: []string{
+					"testing",
+					modPrefix + "/core",
+					modPrefix + "/netimage",
+					"golang.org/x/image/webp",
+					"golang.org/x/image/bmp",
+					"golang.org/x/image/tiff",
+					modPrefix + "/internal/testexcl",
+				},
+			},
+		},
+		{
+			name: "internal_test_rejects_dev",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/netimage",
+				TestGoFiles: []string{"decode_internal_test.go"},
+				TestImports: []string{"testing", modPrefix + "/dev"},
+			},
+			wantFail: true,
+			wantSub:  "netimage internal tests may only import stdlib, core, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
+		},
+		{
+			name: "internal_test_rejects_other_x_image",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/netimage",
+				TestGoFiles: []string{"decode_internal_test.go"},
+				TestImports: []string{"testing", "golang.org/x/image/font"},
+			},
+			wantFail: true,
+			wantSub:  "netimage internal tests may only import stdlib, core, netimage, x/image/(webp|bmp|tiff) and internal/testexcl",
+		},
+		{
+			name: "internal_test_rejects_non_d2q5_filename",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/netimage",
+				TestGoFiles: []string{"loader_test.go"},
+				TestImports: []string{"testing"},
+			},
+			wantFail: true,
+			wantSub:  "D2-Q5",
+		},
+		{
+			name: "external_test_allows_prod_deps_dev_and_testexcl",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/netimage",
+				XTestImports: []string{
+					"testing",
+					modPrefix + "/core",
+					modPrefix + "/netimage",
+					modPrefix + "/dev",
+					"golang.org/x/image/webp",
+					"golang.org/x/image/bmp",
+					"golang.org/x/image/tiff",
+					modPrefix + "/internal/testexcl",
+				},
+			},
+		},
+		{
+			name: "external_test_rejects_widgets",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/netimage",
+				XTestImports: []string{"testing", modPrefix + "/widgets"},
+			},
+			wantFail: true,
+			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+		},
+		{
+			name: "external_test_rejects_x_image_font",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/netimage",
+				XTestImports: []string{"testing", "golang.org/x/image/font"},
+			},
+			wantFail: true,
+			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+		},
+		{
+			name: "external_test_rejects_ambi_internal",
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/netimage",
+				XTestImports: []string{"testing", modPrefix + "/internal/scene"},
+			},
+			wantFail: true,
+			wantSub:  "netimage external tests may only import stdlib, core, netimage, dev, x/image/(webp|bmp|tiff) and internal/testexcl",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: linux, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestWidgetsWhitelistNoReflectAndExternalTestLock(t *testing.T) {
+	linux := loadSpec{target: target{goos: "linux", goarch: "amd64"}, cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "allow_stdlib_core_and_widgets",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"errors", "fmt", "math", modPrefix + "/core", modPrefix + "/widgets/sub"},
+			},
+		},
+		{
+			name: "reject_theme_import",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{modPrefix + "/theme"},
+			},
+			wantFail: true,
+			wantSub:  "widgets must not import theme",
+		},
+		{
+			name: "reject_other_layer_import",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{modPrefix + "/collections"},
+			},
+			wantFail: true,
+			wantSub:  "widgets may only import stdlib, core and widgets packages",
+		},
+		{
+			name: "reject_reflect_in_production",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"reflect", modPrefix + "/core"},
+			},
+			wantFail: true,
+			wantSub:  "widgets production packages must not import reflect",
+		},
+		{
+			name: "reject_reflect_in_private_subpackage",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets/internal/helper",
+				Imports:    []string{"reflect"},
+			},
+			wantFail: true,
+			wantSub:  "widgets production packages must not import reflect",
+		},
+		{
+			name: "reject_public_in_package_test_even_with_internal_suffix",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets",
+				TestGoFiles: []string{"button_internal_test.go"},
+			},
+			wantFail: true,
+			wantSub:  "widgets public packages must use external package widgets_test tests",
+		},
+		{
+			name: "allow_private_subpackage_internal_non_dev_test",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets/internal/helper",
+				TestGoFiles: []string{"helper_test.go"},
+				TestImports: []string{"testing"},
+			},
+		},
+		{
+			name: "reject_private_subpackage_internal_dev_test",
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/widgets/internal/helper",
+				TestGoFiles: []string{"helper_test.go"},
+				TestImports: []string{modPrefix + "/dev"},
+			},
+			wantFail: true,
+			wantSub:  "must not import ambi/dev",
+		},
+		{
+			name: "allow_xtest_dev_theme_reflect_and_testexcl",
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/widgets",
+				Imports:    []string{"errors", modPrefix + "/core"},
+				XTestImports: []string{
+					"reflect",
+					"testing",
+					modPrefix + "/core",
+					modPrefix + "/dev",
+					modPrefix + "/theme",
+					modPrefix + "/widgets",
+					modPrefix + "/internal/testexcl",
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: linux, pkgs: []pkgInfo{tc.pkg}})
 			if tc.wantFail {
 				for _, v := range got {
 					if strings.Contains(v.rule, tc.wantSub) {

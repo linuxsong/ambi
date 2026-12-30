@@ -859,7 +859,7 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		var seen2Loc []Locale
 		app2.OnSystemPreferencesChange(func(sp SystemPreferences) { seen2Prefs = append(seen2Prefs, sp) })
 		app2.OnSystemLocaleChange(func(l Locale) { seen2Loc = append(seen2Loc, l) })
-		genBefore := hc2.win.fonts.Generation()
+		genBefore := hc2.win.pipeline.fonts.Generation()
 		panicAttach := true
 		eff2 := Effect(&Cx{app: app2, scope: &componentSlot{mounted: true}}, func(cx *Cx) func() {
 			if slices.Equal(app2.LocaleSource().Get(cx).Languages, []string{"ja-JP"}) && panicAttach {
@@ -881,8 +881,8 @@ func TestSystemEnvR1ProbeRebindUnwindDetachAndStartupScaleRecovery(t *testing.T)
 		if pv != "attach-batch-effect-boom" {
 			t.Fatalf("panic = %v, want attach-batch-effect-boom", pv)
 		}
-		if hc2.win.fonts.Generation() <= genBefore {
-			t.Fatalf("w.fonts not synced before Batch-exit panic: gen=%d <= %d", hc2.win.fonts.Generation(), genBefore)
+		if hc2.win.pipeline.fonts.Generation() <= genBefore {
+			t.Fatalf("shared fonts not synced before Batch-exit panic: gen=%d <= %d", hc2.win.pipeline.fonts.Generation(), genBefore)
 		}
 		if len(seen2Prefs) != 0 || len(seen2Loc) != 0 {
 			t.Fatalf("attachPlatform outbox reentered during unwind: prefs=%d loc=%d", len(seen2Prefs), len(seen2Loc))

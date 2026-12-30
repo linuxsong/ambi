@@ -164,7 +164,7 @@ func TestBatchSpatial16Vs18CellsLargeList(t *testing.T) {
 	var fit16 scene.Scene
 	fit16.Reset(256, 256, black)
 	fit16.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 18, W: 60, H: 60}, Fill: white})
-	if err := c.prepare(&fit16, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&fit16, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.largeNodes) != 0 || len(c.batch.spatialPool) != 16 {
@@ -175,7 +175,7 @@ func TestBatchSpatial16Vs18CellsLargeList(t *testing.T) {
 	var over18 scene.Scene
 	over18.Reset(256, 256, black)
 	over18.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 18, W: 44, H: 92}, Fill: white})
-	if err := c.prepare(&over18, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&over18, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.largeNodes) != 1 || len(c.batch.spatialPool) != 0 {
@@ -194,7 +194,7 @@ func TestBatchSpatial16Vs18CellsLargeList(t *testing.T) {
 	bidir.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 18, W: 44, H: 92}, Fill: green})  // quad 1: large overlapping glyph 0 (order 1) -> order 2
 	bidir.AddQuad(scene.Quad{Bounds: scene.Rect{X: 200, Y: 200, W: 10, H: 10}, Fill: blue}) // quad 2: disjoint small -> order 0 (merges with quad 0)
 	bidir.AddGlyph(scene.Glyph{Key: key('A'), X: 30, Y: 50, Color: white})                  // glyph 1: small overlapping quad 1 (order 2) -> order 3
-	if err := c.prepare(&bidir, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&bidir, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.drawBatches) != 4 {
@@ -222,7 +222,7 @@ func TestBatchCellCapacity64GlobalBarrier(t *testing.T) {
 		atCap.AddQuad(scene.Quad{Bounds: scene.Rect{X: 2, Y: 2, W: 6, H: 6}, Fill: scene.Color{R: float32(i+1) / 64, A: 1}})
 	}
 	atCap.AddGlyph(scene.Glyph{Key: key('A'), X: 130, Y: 140, Color: white})
-	if err := c.prepare(&atCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&atCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if c.batch.spatialCellLens[0] != maxSpatialPerCell || len(c.batch.spatialPool) != maxSpatialPerCell+1 {
@@ -243,7 +243,7 @@ func TestBatchCellCapacity64GlobalBarrier(t *testing.T) {
 		crossEmptyFirst.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 2, W: 6, H: 6}, Fill: white}) // cell (1,0) only
 	}
 	crossEmptyFirst.AddQuad(scene.Quad{Bounds: scene.Rect{X: 2, Y: 2, W: 20, H: 6}, Fill: green}) // spans empty (0,0) and full (1,0)
-	if err := c.prepare(&crossEmptyFirst, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&crossEmptyFirst, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if c.batch.spatialCellLens[0] != 1 || c.batch.spatialCellLens[1] != 1 ||
@@ -264,7 +264,7 @@ func TestBatchCellCapacity64GlobalBarrier(t *testing.T) {
 	for range maxSpatialPerCell {
 		overCap.AddQuad(scene.Quad{Bounds: scene.Rect{X: 2, Y: 2, W: 6, H: 6}, Fill: red})
 	}
-	if err := c.prepare(&overCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&overCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if c.batch.spatialCellLens[0] != 1 || len(c.batch.spatialPool) != 1 {
@@ -293,7 +293,7 @@ func TestBatchLargeListCapacity32GlobalBarrier(t *testing.T) {
 		atCap.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 18, W: 44, H: 92}, Fill: white})
 	}
 	atCap.AddGlyph(scene.Glyph{Key: key('A'), X: 210, Y: 200, Color: white})
-	if err := c.prepare(&atCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&atCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.largeNodes) != maxLargeItems {
@@ -309,7 +309,7 @@ func TestBatchLargeListCapacity32GlobalBarrier(t *testing.T) {
 	}
 	overCap.AddQuad(scene.Quad{Bounds: scene.Rect{X: 18, Y: 18, W: 44, H: 92}, Fill: red})
 	overCap.AddGlyph(scene.Glyph{Key: key('A'), X: 210, Y: 200, Color: white})
-	if err := c.prepare(&overCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&overCap, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.largeNodes) != 1 || len(c.batch.spatialPool) != 1 {
@@ -339,7 +339,7 @@ func TestBatchSegmentSort4096And4097(t *testing.T) {
 	}
 
 	// 4096 items fit in one segment sort -> 1 batch.
-	if err := c.prepare(buildGrid(maxBatchItemsPerPass), nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(buildGrid(maxBatchItemsPerPass), nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.drawBatches) != 1 || c.batch.uploaded[batchQuad] != maxBatchItemsPerPass {
@@ -347,7 +347,7 @@ func TestBatchSegmentSort4096And4097(t *testing.T) {
 	}
 
 	// 4097 items flush at 4096 and start a second segment -> 2 batches, all 4097 uploaded.
-	if err := c.prepare(buildGrid(maxBatchItemsPerPass+1), nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(buildGrid(maxBatchItemsPerPass+1), nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.drawBatches) != 2 || c.batch.uploaded[batchQuad] != maxBatchItemsPerPass+1 {
@@ -367,7 +367,7 @@ func TestBatchSegmentSort4096And4097(t *testing.T) {
 		multiKey.AddQuad(scene.Quad{Bounds: scene.Rect{X: sx - 1, Y: sy - 1, W: 4, H: 4}, Fill: white})
 		multiKey.PopClip()
 	}
-	if err := c.prepare(&multiKey, nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&multiKey, nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.keys) > maxBatchItemsPerPass || len(c.batch.scissorTable) > maxBatchItemsPerPass+1 {
@@ -380,7 +380,7 @@ func TestBatchSegmentSort4096And4097(t *testing.T) {
 	// Segment boundary followed immediately by a conservative barrier item at index 4096.
 	scBarrier := buildGrid(maxBatchItemsPerPass)
 	scBarrier.AddQuad(scene.Quad{Bounds: scene.Rect{X: -1e10, Y: -1e10, W: 2e10, H: 2e10}, Fill: red})
-	if err := c.prepare(scBarrier, nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(scBarrier, nil, 4096, 4096, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.batch.drawBatches) != 2 || c.batch.uploaded[batchQuad] != maxBatchItemsPerPass+1 {
@@ -473,7 +473,7 @@ func TestBatchNumericSafetyAndScissorNormalization(t *testing.T) {
 	zc.Reset(128, 128, black)
 	zc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 10, Y: 10, W: 16, H: 16}, Fill: white})
 	zc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 40, Y: 10, W: 16, H: 16}, Fill: red})
-	if err := c.prepare(&zc, nil, 128, 128, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&zc, nil, 128, 128, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if c.batch.usedSorted[batchQuad] {
@@ -492,7 +492,7 @@ func TestBatchNumericSafetyAndScissorNormalization(t *testing.T) {
 	}
 	d.Calls = nil
 	flushes := c.Stats().WriteFlushes
-	if err := c.prepare(&over, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm); err == nil || !strings.Contains(err.Error(), "buffer limit") {
+	if err := c.prepare(&over, nil, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil || !strings.Contains(err.Error(), "buffer limit") {
 		t.Fatalf("over-limit prepare = %v, want buffer limit error", err)
 	}
 	for _, call := range d.Calls {
@@ -526,7 +526,7 @@ func TestBatchLargeOriginLayerNotCulledByClipFor(t *testing.T) {
 	sc.PopLayer()
 	sc.PopClip()
 
-	if err := c.prepare(&sc, nil, 23, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&sc, nil, 23, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.layerData) != 1 || c.batch.uploaded[batchLayer] != 1 {
@@ -552,7 +552,7 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 	p1a.PushRoundedClip(scene.Rect{X: 0, Y: 0, W: 60, H: 32}, scene.UniformRadii(4))
 	p1a.AddQuad(scene.Quad{Bounds: scene.Rect{X: 24, Y: 0, W: 1 << 30, H: 32}, Fill: red})
 	p1a.PopClip()
-	if err := c.prepare(&p1a, nil, 23, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&p1a, nil, 23, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.quadData) != 1 || c.batch.uploaded[batchQuad] != 1 {
@@ -581,7 +581,7 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 	barriers.PopClip()
 	// Also unmasked barrier (t.clip.n == 0) under non-empty physScissor.
 	barriers.AddQuad(scene.Quad{Bounds: scene.Rect{X: 0, Y: 0, W: 1 << 30, H: 32}, Fill: white})
-	if err := c.prepare(&barriers, f, 23, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&barriers, f, 23, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.quadData) != 3 || len(c.shadowData) != 1 || len(c.imageData) != 1 || len(c.maskData) != 1 || len(c.gradMaskData) != 1 || len(c.glyphData) != 1 {
@@ -613,7 +613,7 @@ func TestBatchBarrierAndLinearExtraSlackNotCulledByClipFor(t *testing.T) {
 	p1b.AddQuad(scene.Quad{Bounds: scene.Rect{X: 12639, Y: 4391, W: 1, H: 1}, Fill: red})
 	p1b.PopLayer()
 	p1b.PopClip()
-	if err := c.prepare(&p1b, nil, 31, 4420, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&p1b, nil, 31, 4420, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.layerData) != 1 || c.batch.uploaded[batchLayer] != 1 {
@@ -703,7 +703,7 @@ func TestBatchGlyphScissorFilterAvoidsFalseDependency(t *testing.T) {
 	offscreen.AddGlyph(scene.Glyph{Key: key('A'), X: -64, Y: 16, Color: white})
 	offscreen.AddGlyph(scene.Glyph{Key: key('A'), X: 64, Y: 16, Color: white})
 	offscreen.PopClip()
-	if err := c.prepare(&offscreen, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&offscreen, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.glyphData) != 0 || c.batch.uploaded[batchGlyph] != 0 || len(c.batch.drawBatches) != 0 {
@@ -722,7 +722,7 @@ func TestBatchGlyphScissorFilterAvoidsFalseDependency(t *testing.T) {
 	mixed.AddGlyph(scene.Glyph{Key: key('A'), X: 64, Y: 16, Color: white})
 	mixed.AddQuad(scene.Quad{Bounds: scene.Rect{X: 2, Y: 18, W: 8, H: 8}, Fill: blue})
 	mixed.PopClip()
-	if err := c.prepare(&mixed, f, 256, 256, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&mixed, f, 256, 256, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.glyphData) != 1 || c.batch.uploaded[batchGlyph] != 1 {
@@ -841,7 +841,7 @@ func TestBatchPrepareZeroAllocsSteadyState(t *testing.T) {
 	assertZeroFullFrame := func(name string, sc *scene.Scene, r scene.GlyphRasterizer) {
 		t.Helper()
 		for range 4 {
-			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatal(err)
 			}
 			enc := c.draw.CreateCommandEncoder()
@@ -854,7 +854,7 @@ func TestBatchPrepareZeroAllocsSteadyState(t *testing.T) {
 			c.draw.ReleaseCommandEncoder(enc)
 		}
 		if allocs := testing.AllocsPerRun(50, func() {
-			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, r, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatal(err)
 			}
 			enc := c.draw.CreateCommandEncoder()

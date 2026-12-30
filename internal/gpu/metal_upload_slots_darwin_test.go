@@ -14,7 +14,7 @@ import (
 
 func renderMetalTargetReadback(t *testing.T, c *Context, width, height int, sc *scene.Scene, raster scene.GlyphRasterizer) *image.RGBA {
 	t.Helper()
-	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	size := webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1}
@@ -82,7 +82,7 @@ func renderMetalTargetReadback(t *testing.T, c *Context, width, height int, sc *
 
 func submitMetalContinuousFrame(t *testing.T, c *Context, view webgpu.TextureView, width, height int, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	t.Helper()
-	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	enc := c.draw.CreateCommandEncoder()
@@ -153,7 +153,7 @@ func TestMetalUploadSlotsContinuousRenderParity(t *testing.T) {
 		// Submit all frames back-to-back without per-frame WaitIdle.
 		for i := range frames {
 			sc := buildDynamicAlternatingFrame(imgs, i, width, height)
-			if err := c.prepare(sc, f, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, f, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatalf("frame %d prepare: %v", i, err)
 			}
 			enc := c.draw.CreateCommandEncoder()

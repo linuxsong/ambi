@@ -921,8 +921,21 @@ func TestAppearanceLifecycleUnloadAndDialogs(t *testing.T) {
 	if !errors.Is(openErr, platform.ErrUnsupported) || !errors.Is(saveErr, platform.ErrCanceled) {
 		t.Fatalf("openErr=%v saveErr=%v", openErr, saveErr)
 	}
-	if p.LiveJSFuncs() != 0 || mh.disposed != 1 {
-		t.Fatalf("teardown after panic failed: live=%d disposed=%d", p.LiveJSFuncs(), mh.disposed)
+	if p.LiveJSFuncs() != 0 || mh.disposed != 1 || p.state.Load() != platClosed {
+		t.Fatalf("teardown after panic failed: live=%d disposed=%d state=%d", p.LiveJSFuncs(), mh.disposed, p.state.Load())
+	}
+}
+
+func TestRunMissingHostNormalExitError(t *testing.T) {
+	p := newWithHost(js.Undefined())
+	err := p.Run(func() {
+		t.Fatal("ready must not run when host is missing")
+	})
+	if err == nil {
+		t.Fatal("expected error when host is missing")
+	}
+	if p.state.Load() != platClosed || p.LiveJSFuncs() != 0 {
+		t.Fatalf("missing-host normal exit state=%d live=%d, want closed/0", p.state.Load(), p.LiveJSFuncs())
 	}
 }
 
@@ -950,7 +963,7 @@ func TestTimerSleepAfterQuitDoesNotHang(t *testing.T) {
 	}
 }
 
-func TestRunTeardownPreservesFirstPanicWhenCloseAlsoPanics(t *testing.T) {
+func TestRunFailFastOnPanicSkipsWindowClose(t *testing.T) {
 	mh := newMockHost(map[string]any{
 		"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
 	})
@@ -975,8 +988,8 @@ func TestRunTeardownPreservesFirstPanicWhenCloseAlsoPanics(t *testing.T) {
 	if mh.disposed != 1 || p.LiveJSFuncs() != 0 || p.state.Load() != platClosed {
 		t.Fatalf("teardown state invalid: disposed=%d live=%d state=%d", mh.disposed, p.LiveJSFuncs(), p.state.Load())
 	}
-	if h.closedCnt != 1 || h.closeReqCnt != 0 {
-		t.Fatalf("Closed=%d CloseRequested=%d, want 1 and 0", h.closedCnt, h.closeReqCnt)
+	if h.closedCnt != 0 || h.closeReqCnt != 0 {
+		t.Fatalf("Closed=%d CloseRequested=%d, want 0 and 0 under fail-fast teardown", h.closedCnt, h.closeReqCnt)
 	}
 }
 
@@ -1736,17 +1749,15 @@ func TestPlatformR2BoundedDrainSingleTokenAndPanicPropagation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Callback panic propagates through Platform.Run defer teardown:
-	//    cb1 runs once, cb2 receives ErrCanceled without cloning sharedPNG,
-	//    and a secondary panic in cb2 does not mask firstPanic.
+	// 2. Callback panic propagates fail-fast through Platform.Run minimal
+	//    teardown: cb1 runs once, cb2 is not invoked during panic unwind,
+	//    and JS host/callbacks are still released.
 	mh2 := newMockHost(map[string]any{
 		"width": 640, "height": 480, "scale": 1, "physWidth": 640, "physHeight": 480, "focused": true, "docVisible": true,
 	})
 	defer mh2.release()
 	p2 := newWithHost(mh2.obj)
 	cb1Calls, cb2Calls := 0, 0
-	var cb2Data platform.ClipboardData
-	var cb2Err error
 	var recovered any
 	func() {
 		defer func() { recovered = recover() }()
@@ -1760,10 +1771,8 @@ func TestPlatformR2BoundedDrainSingleTokenAndPanicPropagation(t *testing.T) {
 				cb1Calls++
 				panic("boom-first")
 			})
-			p2.ReadClipboardData(platform.ClipboardImage, func(d platform.ClipboardData, err error) {
+			p2.ReadClipboardData(platform.ClipboardImage, func(platform.ClipboardData, error) {
 				cb2Calls++
-				cb2Data = d
-				cb2Err = err
 				panic("boom-second")
 			})
 			if err := p2.WriteClipboardText("replace"); err != nil {
@@ -1777,8 +1786,8 @@ func TestPlatformR2BoundedDrainSingleTokenAndPanicPropagation(t *testing.T) {
 	if recovered != "boom-first" {
 		t.Fatalf("recovered panic = %v, want boom-first", recovered)
 	}
-	if cb1Calls != 1 || cb2Calls != 1 || !errors.Is(cb2Err, platform.ErrCanceled) || cb2Data.ImageBytes != nil {
-		t.Fatalf("panic teardown mismatch: cb1=%d cb2=%d err=%v imgLen=%d", cb1Calls, cb2Calls, cb2Err, len(cb2Data.ImageBytes))
+	if cb1Calls != 1 || cb2Calls != 0 || p2.LiveJSFuncs() != 0 || mh2.disposed != 1 || p2.state.Load() != platClosed {
+		t.Fatalf("fail-fast panic teardown mismatch: cb1=%d cb2=%d live=%d disposed=%d state=%d", cb1Calls, cb2Calls, p2.LiveJSFuncs(), mh2.disposed, p2.state.Load())
 	}
 
 	// 3. platIdle delivers ErrUnavailable once after Run starts; platRunning &&

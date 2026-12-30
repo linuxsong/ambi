@@ -81,7 +81,7 @@ func TestAtlasCopyExplicitLayoutWithoutMaskAndAfterRender(t *testing.T) {
 		if c.activeSlot().maskTexView != 0 {
 			t.Fatalf("maskTexView = %d, want 0 before first prepare", c.activeSlot().maskTexView)
 		}
-		if err := c.prepare(listScene(f, 20, 6, 7, 8), f, 64, 64, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(listScene(f, 20, 6, 7, 8), f, 64, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatalf("prepare triggering eviction before maskTex: %v", err)
 		}
 		if c.Stats().AtlasEvictions != 1 {

@@ -41,15 +41,16 @@ type pendingAsyncPaste struct {
 }
 
 type pendingInput struct {
-	kind       pendingInputKind
-	pointer    PointerEvent
-	key        KeyEvent
-	text       string
-	semantic   semanticInput
-	wheel      WheelEvent
-	paste      platform.PasteData
-	asyncPaste *pendingAsyncPaste
-	ime        *pendingIMEInput
+	kind         pendingInputKind
+	pointer      PointerEvent
+	key          KeyEvent
+	fallbackText string
+	text         string
+	semantic     semanticInput
+	wheel        WheelEvent
+	paste        platform.PasteData
+	asyncPaste   *pendingAsyncPaste
+	ime          *pendingIMEInput
 }
 
 type discreteFlushState struct {
@@ -136,19 +137,54 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 	r.lastFlushedFullDirtySeq = seq
 }
 
+func (w *Window) isLiveBase() bool {
+	return w != nil && !w.closed && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
+}
+
+func (w *Window) activeSatisfiesInputKind(kind pendingInputKind) bool {
+	if w == nil {
+		return false
+	}
+	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
+		return true
+	}
+	return w.active
+}
+
 func (w *Window) isLiveActive() bool {
-	return w != nil && !w.closed && w.effectiveActive() && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
+	return w.isLiveBase() && w.effectiveActive()
 }
 
 func (w *Window) isVisibleActive() bool {
 	return w.isLiveActive() && !w.effectiveHidden()
 }
 
-func (w *Window) isLiveForLogicalFlush(requireActive bool) bool {
-	if requireActive {
-		return w.isVisibleActive()
+// canAcceptPointerOrWheelInput reports whether w may accept pointer, wheel, or
+// hover cursor updates (D4668 Q7=A): visible real windows accept pointer/wheel
+// while unfocused; headless windows keep requiring active for existing test contracts.
+func (w *Window) canAcceptPointerOrWheelInput() bool {
+	return w.canAcceptInputKind(inputKindPointer)
+}
+
+func (w *Window) canAcceptPointerRetainedRelease() bool {
+	return w.isLiveBase() && w.activeSatisfiesInputKind(inputKindPointer)
+}
+
+func (w *Window) canAcceptInputKind(kind pendingInputKind) bool {
+	if !w.isLiveBase() || w.effectiveHidden() {
+		return false
 	}
-	return w.isLiveVisibleForExternalDrag()
+	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
+		return true
+	}
+	return w.effectiveActive()
+}
+
+func (w *Window) isLiveForLogicalFlush(kind pendingInputKind, requireActive bool) bool {
+	if !requireActive {
+		return w.isLiveVisibleForExternalDrag()
+	}
+	return w.canAcceptInputKind(kind)
 }
 
 func (r *inputRouter) isEngineIdleForInput() bool {
@@ -163,7 +199,11 @@ func (r *inputRouter) isEngineIdleForInput() bool {
 }
 
 func (r *inputRouter) canAcceptSyncInput() bool {
-	return r.win.isVisibleActive() &&
+	return r.canAcceptSyncInputFor(inputKindNone)
+}
+
+func (r *inputRouter) canAcceptSyncInputFor(kind pendingInputKind) bool {
+	return r.win.canAcceptInputKind(kind) &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
 		!r.win.pipeline.lifecycle.hasPostEvents() &&
@@ -171,7 +211,7 @@ func (r *inputRouter) canAcceptSyncInput() bool {
 }
 
 func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
-	return r.win.isLiveActive() &&
+	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
 		!r.win.pipeline.lifecycle.hasPostEvents() &&
@@ -179,7 +219,7 @@ func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
 }
 
 func (r *inputRouter) canDrainPendingInputs() bool {
-	return r.win.isLiveActive() &&
+	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
 		!r.win.ime.sync.inPlatformSync &&
 		r.hasPendingWork()
@@ -227,7 +267,7 @@ func canonicalizeKeyInput(ev KeyEvent) (KeyEvent, bool) {
 }
 
 func (w *Window) sendPointer(ev PointerEvent) {
-	if !w.isLiveActive() {
+	if !w.canAcceptPointerRetainedRelease() {
 		return
 	}
 	canon, ok := canonicalizePointerInput(ev)
@@ -247,7 +287,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 		r.consumeRetainedRelease(canon)
 		return
 	}
-	if !r.canAcceptSyncInput() {
+	if !r.canAcceptSyncInputFor(inputKindPointer) {
 		r.enqueuePendingInput(in)
 		return
 	}
@@ -261,7 +301,9 @@ func (w *Window) sendText(text string) {
 	if w == nil || w.closed || text == "" {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
+	if w.app != nil {
+		w.app.checkUIThread("Window.sendText")
+	}
 	if !w.isVisibleActive() {
 		return
 	}
@@ -303,23 +345,38 @@ func (w *Window) deliverPaste(pd platform.PasteData) {
 	w.drainPendingInputsAtSafeExit()
 }
 
-func (w *Window) sendKey(ev KeyEvent) {
+func (w *Window) sendKey(ev KeyEvent) bool {
+	return w.sendKeyWithFallback(ev, "", false)
+}
+
+func (w *Window) sendKeyWithFallback(ev KeyEvent, fallbackText string, textInputCandidate bool) bool {
 	if !w.isVisibleActive() {
-		return
+		return false
 	}
 	canon, ok := canonicalizeKeyInput(ev)
 	if !ok {
-		return
+		return false
 	}
 	r := &w.input
 	if !r.canAcceptSyncInput() {
-		r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: canon})
-		return
+		fb := ""
+		if textInputCandidate {
+			fb = fallbackText
+		}
+		if !r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: canon, fallbackText: fb}) {
+			return false
+		}
+		return textInputCandidate
 	}
-	if deferred := w.dispatchKeySync(canon); deferred {
-		return
+	consumed, deferred, enqueued := w.dispatchKeySync(canon, fallbackText, textInputCandidate, false)
+	if deferred {
+		if !enqueued {
+			return false
+		}
+		return textInputCandidate
 	}
 	w.drainPendingInputsAtSafeExit()
+	return consumed
 }
 
 func (r *inputRouter) clearPendingInputsSlice() {
@@ -358,25 +415,29 @@ func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
 	return true
 }
 
-func (r *inputRouter) enqueuePendingInput(ev pendingInput) {
+func (r *inputRouter) enqueuePendingInput(ev pendingInput) bool {
 	if r.queue.overflow {
-		return
+		return false
 	}
 	if r.tryCoalesceTrailingPointerMove(ev) {
-		return
+		return true
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
-		return
+		return false
 	}
 	r.queue.events = append(r.queue.events, ev)
 	r.wakeIfNeeded(true)
+	return true
 }
 
-func (r *inputRouter) pushFrontPendingInput(ev pendingInput) {
+func (r *inputRouter) pushFrontPendingInput(ev pendingInput) bool {
+	if r.queue.overflow {
+		return false
+	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
-		return
+		return false
 	}
 	if r.queue.head > 0 {
 		r.queue.head--
@@ -385,6 +446,7 @@ func (r *inputRouter) pushFrontPendingInput(ev pendingInput) {
 		r.queue.events = slices.Insert(r.queue.events, 0, ev)
 	}
 	r.wakeIfNeeded(true)
+	return true
 }
 
 func (r *inputRouter) discardPendingInputsOnExit() {
@@ -460,12 +522,15 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			}
 			continue
 		}
+		if !w.canAcceptInputKind(ev.kind) {
+			continue
+		}
 		var deferred bool
 		switch ev.kind {
 		case inputKindPointer:
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
-			deferred = w.dispatchKeySync(ev.key)
+			_, deferred, _ = w.dispatchKeySync(ev.key, ev.fallbackText, ev.fallbackText != "", true)
 		case inputKindText:
 			deferred = w.dispatchTextSync(ev.text)
 		case inputKindSemantic:
@@ -485,7 +550,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 		drained++
-		if w.pipeline.lifecycle.hasPostEvents() || !w.isLiveActive() {
+		if w.pipeline.lifecycle.hasPostEvents() || !w.canAcceptPointerRetainedRelease() {
 			break
 		}
 	}
@@ -528,7 +593,7 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive) {
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive) {
 		completed = true
 		return false
 	}
@@ -552,7 +617,7 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(requireActive)
+	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
 	completed = true
 	return !aborted
 }

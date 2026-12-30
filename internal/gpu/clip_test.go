@@ -272,7 +272,7 @@ func TestPreparePrecheckAndHealthyFlush(t *testing.T) {
 		}
 		sc.PopClip()
 		d.Calls = nil
-		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err == nil || !strings.Contains(err.Error(), "buffer limit") {
+		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil || !strings.Contains(err.Error(), "buffer limit") {
 			t.Fatalf("prepare = %v, want a buffer limit error", err)
 		}
 		for _, call := range d.Calls {
@@ -298,7 +298,7 @@ func TestPreparePrecheckAndHealthyFlush(t *testing.T) {
 		}
 		d.Calls = nil
 		d.FailCreation = d.Creations + 1
-		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err == nil {
+		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 			t.Fatal("prepare succeeded with a faulted buffer creation")
 		}
 		var created uint64
@@ -330,7 +330,7 @@ func TestPreparePrecheckAndHealthyFlush(t *testing.T) {
 			sc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 16, H: 16}, Fill: white})
 		}
 		flushes := c.Stats().WriteFlushes
-		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err == nil {
+		if err := c.prepare(&sc, nil, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 			t.Fatal("prepare succeeded over the buffer limit")
 		}
 		if c.Stats().WriteFlushes != flushes+1 {

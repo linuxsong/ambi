@@ -16,14 +16,22 @@
 //
 // # Color convention
 //
-// Targets use non-sRGB 8-bit formats (BGRA8Unorm or RGBA8Unorm) and scene
-// colors are written as given, without linearization: values are treated as
-// already-encoded sRGB and blended in that space, like browsers do. Colors are
-// straight (non-premultiplied) alpha; blending is the standard "over" operator
-// (color SrcAlpha/OneMinusSrcAlpha, alpha One/OneMinusSrcAlpha). The clear
-// color is premultiplied before use, so target pixels hold premultiplied
-// color; with an opaque clear color this equals straight alpha, and
-// RenderImage results are valid image.RGBA values.
+// Targets use non-sRGB 8-bit formats (BGRA8Unorm or RGBA8Unorm). When the
+// target working space is SurfaceColorSpaceSRGB (the default for Surface,
+// offscreen RenderImage, and ReadbackQueue), scene colors and sRGB images pass
+// through without linearization or matrix conversion, matching browser blending;
+// Display P3 images are converted into sRGB in fs_image. When a Surface is
+// configured for SurfaceColorSpaceDisplayP3, sRGB images are converted in
+// fs_image and CPU vector colors (clear, quads, shadows, masks, glyphs after
+// sRGB glyphTone bucketing, and premultiplied gradient masks) are converted
+// via colorForWorkingSpace / premulColorForWorkingSpace using the matching D65
+// matrix and sRGB transfer curve, with Display P3 images passing through.
+// Colors are straight (non-premultiplied) alpha except where documented as
+// premultiplied; blending is the standard "over" operator (color
+// SrcAlpha/OneMinusSrcAlpha, alpha One/OneMinusSrcAlpha). The clear color is
+// premultiplied before use, so target pixels hold premultiplied color; with an
+// opaque clear color this equals straight alpha, and RenderImage results are
+// valid image.RGBA values.
 //
 // # Rendering
 //

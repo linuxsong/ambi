@@ -659,6 +659,7 @@ func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 	if st.skipPaint {
 		p.render.visualStale = true
 		p.lastWidth, p.lastHeight, p.lastScale = st.width, st.height, st.scale
+		p.lastPhysW, p.lastPhysH = p.physWidth, p.physHeight
 		p.tree.sem.dirty = true
 		return
 	}

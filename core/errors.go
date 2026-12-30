@@ -136,7 +136,7 @@ func (a *App) hasPendingOnErrors() bool {
 
 func (a *App) isErrorDispatchContextIdle() bool {
 	return a != nil &&
-		a.lifeState != appClosed &&
+		a.lifeState == appAlive &&
 		!a.isVerifyReadOnly() &&
 		a.effectivePhase() == phaseIdle &&
 		a.batchDepth == 0 &&

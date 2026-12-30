@@ -3,8 +3,14 @@
 package win32
 
 import (
+	"bytes"
+	"context"
+	"errors"
 	"math"
+	"os"
+	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -529,126 +535,103 @@ func TestUIAStage0MultiInterfaceIdentityAndSlots(t *testing.T) {
 	uiaAssertPoolsEmpty(t)
 }
 
-func TestUIAStage0PanicClearsOutParams(t *testing.T) {
-	// Not parallel: mutates package-level ActiveFFIGuard and uiaNoteExternalEvent.
-	runGuarded := func(name string, fn func(t *testing.T, node *uiaSpikeNode, root, frag, rng comObject, g *platform.FFIGuard)) {
-		t.Helper()
-		t.Run(name, func(t *testing.T) {
-			node := &uiaSpikeNode{}
-			base, err := newUIANodeCOM(uiaAllEnabledNodeMask, node)
-			if err != nil {
-				t.Fatal(err)
+const uiaPanicChildEnv = "AMBI_WIN32_UIA_PANIC_CHILD"
+
+func TestUIAStage0PanicDirectExit(t *testing.T) {
+	if scenario := os.Getenv(uiaPanicChildEnv); scenario != "" {
+		node := &uiaSpikeNode{}
+		base, err := newUIANodeCOM(uiaAllEnabledNodeMask, node)
+		if err != nil {
+			os.Exit(10)
+		}
+		root := comObject(base)
+		frag := comObject(base + uintptr(uiaSlotFragment)*unsafe.Sizeof(uintptr(0)))
+		rng := comObject(base + uintptr(uiaSlotRangeValue)*unsafe.Sizeof(uintptr(0)))
+		switch scenario {
+		case "ptr":
+			node.panicHook = func(s string) {
+				if s == "ptr" {
+					panic("boom-ptr")
+				}
 			}
-			t.Cleanup(func() { uiaNodeReleaseBase(base) })
-			g := platform.NewFFIGuard(nil)
-			t.Cleanup(func() {
-				platform.EndActiveFFIGuard(g)
-				g.DisarmWatchdog()
-			})
-			platform.BeginActiveFFIGuard(g)
-			root := comObject(base)
-			frag := comObject(base + uintptr(uiaSlotFragment)*unsafe.Sizeof(uintptr(0)))
-			rng := comObject(base + uintptr(uiaSlotRangeValue)*unsafe.Sizeof(uintptr(0)))
-			fn(t, node, root, frag, rng, g)
-		})
+			var out uintptr
+			root.call(6, uintptr(unsafe.Pointer(&out)))
+		case "variant":
+			node.panicHook = func(s string) {
+				if s == "variant" {
+					panic("boom-var")
+				}
+			}
+			var v uiaVariant
+			root.call(5, 30003, uintptr(unsafe.Pointer(&v)))
+		case "int32":
+			node.panicHook = func(s string) {
+				if s == "options" {
+					panic("boom-i32")
+				}
+			}
+			var out int32
+			root.call(3, uintptr(unsafe.Pointer(&out)))
+		case "float64":
+			node.panicHook = func(s string) {
+				if s == "f64" {
+					panic("boom-f64")
+				}
+			}
+			var out float64
+			rng.call(4, uintptr(unsafe.Pointer(&out)))
+		case "rect":
+			node.panicHook = func(s string) {
+				if s == "rect" {
+					panic("boom-rect")
+				}
+			}
+			var out uiaRect
+			frag.call(5, uintptr(unsafe.Pointer(&out)))
+		case "enter":
+			uiaNoteExternalEvent = func(platform.ExternalEventKind) {
+				panic("boom-enter")
+			}
+			var out uintptr
+			root.call(6, uintptr(unsafe.Pointer(&out)))
+		default:
+			os.Exit(11)
+		}
+		os.Exit(12)
 	}
 
-	runGuarded("ptr", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
-		t.Helper()
-		node.panicHook = func(s string) {
-			if s == "ptr" {
-				panic("boom-ptr")
+	cases := []struct {
+		scenario string
+		wantVal  string
+	}{
+		{scenario: "ptr", wantVal: "boom-ptr"},
+		{scenario: "variant", wantVal: "boom-var"},
+		{scenario: "int32", wantVal: "boom-i32"},
+		{scenario: "float64", wantVal: "boom-f64"},
+		{scenario: "rect", wantVal: "boom-rect"},
+		{scenario: "enter", wantVal: "boom-enter"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.scenario, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var errBuf bytes.Buffer
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestUIAStage0PanicDirectExit$")
+			cmd.Env = append(os.Environ(), uiaPanicChildEnv+"="+tc.scenario)
+			cmd.Stderr = &errBuf
+			err := cmd.Run()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("exit = (%v), want exit code 2\nstderr:\n%s", err, errBuf.String())
 			}
-		}
-		out := uintptr(0xDEADBEEF)
-		hr := root.call(6, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
-			t.Fatalf("ptr panic: hr=%#x out=%#x tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
-		}
-	})
-	runGuarded("variant", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
-		t.Helper()
-		node.panicHook = func(s string) {
-			if s == "variant" {
-				panic("boom-var")
+			stderr := errBuf.String()
+			for _, want := range []string{"ambi: fatal panic in FFI callback", tc.wantVal} {
+				if !strings.Contains(stderr, want) {
+					t.Fatalf("stderr missing %q:\n%s", want, stderr)
+				}
 			}
-		}
-		v := uiaVariant{vt: 0x1234, data: [2]uint64{0x04030201, 0x08070605}}
-		hr := root.call(5, 30003, uintptr(unsafe.Pointer(&v)))
-		if hr != uiaEUnexpected || v != (uiaVariant{}) || !g.Tripped() {
-			t.Fatalf("variant panic: hr=%#x v=%+v tripped=%v, want E_UNEXPECTED/zero/true", hr, v, g.Tripped())
-		}
-	})
-	runGuarded("int32", func(t *testing.T, node *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
-		t.Helper()
-		node.panicHook = func(s string) {
-			if s == "options" {
-				panic("boom-i32")
-			}
-		}
-		out := int32(-999)
-		hr := root.call(3, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
-			t.Fatalf("int32 panic: hr=%#x out=%d tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
-		}
-	})
-	runGuarded("float64", func(t *testing.T, node *uiaSpikeNode, _, _, rng comObject, g *platform.FFIGuard) {
-		t.Helper()
-		node.panicHook = func(s string) {
-			if s == "f64" {
-				panic("boom-f64")
-			}
-		}
-		out := 123.456
-		hr := rng.call(4, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != 0 || !g.Tripped() {
-			t.Fatalf("float64 panic: hr=%#x out=%v tripped=%v, want E_UNEXPECTED/0/true", hr, out, g.Tripped())
-		}
-	})
-	runGuarded("rect", func(t *testing.T, node *uiaSpikeNode, _, frag, _ comObject, g *platform.FFIGuard) {
-		t.Helper()
-		node.panicHook = func(s string) {
-			if s == "rect" {
-				panic("boom-rect")
-			}
-		}
-		out := uiaRect{left: 1, top: 2, width: 3, height: 4}
-		hr := frag.call(5, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != (uiaRect{}) || !g.Tripped() {
-			t.Fatalf("rect panic: hr=%#x out=%+v tripped=%v, want E_UNEXPECTED/zero/true", hr, out, g.Tripped())
-		}
-	})
-	runGuarded("enter_panic_and_tripped_skip_enter", func(t *testing.T, _ *uiaSpikeNode, root, _, _ comObject, g *platform.FFIGuard) {
-		t.Helper()
-		var enterCalls atomic.Int32
-		prevNote := uiaNoteExternalEvent
-		uiaNoteExternalEvent = func(platform.ExternalEventKind) {
-			enterCalls.Add(1)
-			panic("boom-enter")
-		}
-		t.Cleanup(func() { uiaNoteExternalEvent = prevNote })
-
-		out := uintptr(0xDEADBEEF)
-		hr := root.call(6, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != 0 || !g.Tripped() || enterCalls.Load() != 1 {
-			t.Fatalf("enter panic: hr=%#x out=%#x tripped=%v enters=%d", hr, out, g.Tripped(), enterCalls.Load())
-		}
-
-		// Once tripped, HRESULT/QI/AddRef must short-circuit without calling uiaNoteExternalEvent.
-		out = 0x11223344
-		hr = root.call(6, uintptr(unsafe.Pointer(&out)))
-		if hr != uiaEUnexpected || out != 0 || enterCalls.Load() != 1 {
-			t.Fatalf("tripped HRESULT: hr=%#x out=%#x enters=%d", hr, out, enterCalls.Load())
-		}
-		qiOut := uintptr(0x55667788)
-		hr = root.call(unknownQueryInterface, uintptr(unsafe.Pointer(&iidIUnknown)), uintptr(unsafe.Pointer(&qiOut)))
-		if hr != uiaEUnexpected || qiOut != 0 || enterCalls.Load() != 1 {
-			t.Fatalf("tripped QI: hr=%#x out=%#x enters=%d", hr, qiOut, enterCalls.Load())
-		}
-		if ref := root.call(unknownAddRef); ref != 0 || enterCalls.Load() != 1 {
-			t.Fatalf("tripped AddRef: ref=%d enters=%d, want 0/1", ref, enterCalls.Load())
-		}
-	})
+		})
+	}
 	uiaAssertPoolsEmpty(t)
 }
 

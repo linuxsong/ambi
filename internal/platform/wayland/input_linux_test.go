@@ -1258,30 +1258,6 @@ func TestPointerMotionAbortAndErrorPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("ffi_tripped_discards_pending", func(t *testing.T) {
-		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
-		p.ffi = platform.NewFFIGuard(nil)
-		t.Cleanup(p.ffi.DisarmWatchdog)
-		ptrFn := registeredListener(t, p, s.pointer)
-		ptrFn(0, []uintptr{1, w.surface, 5 * 256, 5 * 256})
-		h.pointers = nil
-		*cursorReqs = nil
-		emitted := false
-		p.client.dispatchPending = func(uintptr) int32 {
-			if !emitted {
-				emitted = true
-				ptrFn(2, []uintptr{1, 99 * 256, 79 * 256})
-				p.ffi.Catch("trip")
-			}
-			return 1
-		}
-		p.dispatchBatch(0)
-		if len(h.pointers) != 0 || len(*cursorReqs) != 0 || p.input.pendingMotion.valid {
-			t.Fatalf("ffi tripped path flushed pending motion: ptrs=%+v cursors=%v pending=%v",
-				h.pointers, *cursorReqs, p.input.pendingMotion.valid)
-		}
-	})
-
 	t.Run("shutdown_discards_pending_without_callbacks", func(t *testing.T) {
 		p, w, h, s, cursorReqs := newMotionTestHarness(t, 9)
 		p.renderAbandoned.Store(true)

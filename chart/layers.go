@@ -9,8 +9,8 @@ import (
 )
 
 // Layer is one drawing step of an XY chart. Layers draw in declaration order.
-// Create them with Grid, AxisLeft, AxisBottom, Lines, Areas, Bars, Points, or
-// Draw.
+// Create them with Grid, AxisLeft, AxisBottom, Lines, Areas, Bars, Points,
+// Highlight, Tooltip, Brush, or Draw.
 type Layer interface{ layer() }
 
 // invalidLayer preserves an unknown or externally wrapped Layer's concrete
@@ -316,15 +316,106 @@ func (p *PointsLayer) Size(r float32) *PointsLayer {
 
 func (*PointsLayer) layer() {}
 
+// HighlightLayer marks the hovered or keyboard-highlighted point. Create it
+// with Highlight.
+type HighlightLayer struct{ pointSize *float32 }
+
+// Highlight returns a layer marking the point under the pointer (or chosen with
+// the keyboard): a vertical line and a dot on each series, or a shaded band on
+// category and time-bucket charts.
+func Highlight() *HighlightLayer { return &HighlightLayer{} }
+
+// PointSize sets the colored dot radius in logical pixels (default 3.5).
+// The background ring extends 1.5 pixels beyond it. Category and time-bucket
+// charts draw a band instead and ignore this option.
+func (h *HighlightLayer) PointSize(r float32) *HighlightLayer {
+	if h == nil {
+		return nil
+	}
+	h.pointSize = &r
+	return h
+}
+
+func (*HighlightLayer) layer() {}
+
+// TooltipLayer shows the hovered or keyboard-highlighted point's values next
+// to the anchor point in a pass-through core.Overlay. Create it with Tooltip.
+type TooltipLayer struct {
+	sort       Order
+	timeFormat func(time.Time) string
+	content    func(cx *core.Cx, h Hover) core.Element
+}
+
+// Tooltip returns a layer showing a tooltip for the hovered point: a card with
+// the formatted x as the title and one row per visible series (color, name,
+// value; missing values are left out). It is a pass-through overlay beside the
+// point that flips horizontally at the window edge. A chart uses its last
+// Tooltip layer, so one added to a ready-made chart replaces the preset's.
+func Tooltip() *TooltipLayer { return &TooltipLayer{} }
+
+// Sort orders the rows by value (missing values last).
+func (t *TooltipLayer) Sort(o Order) *TooltipLayer {
+	if t == nil {
+		return nil
+	}
+	t.sort = o
+	return t
+}
+
+// TimeFormat formats the tooltip title on an XTime chart (default: by the tick
+// interval, as 11-10 09:30). It changes only the tooltip and Hover.Label, not
+// the axis or the semantic summary.
+func (t *TooltipLayer) TimeFormat(f func(time.Time) string) *TooltipLayer {
+	if t == nil {
+		return nil
+	}
+	t.timeFormat = f
+	return t
+}
+
+// Content replaces what the tooltip card shows; the card itself (background,
+// border, corners, padding, shadow) stays. Call DefaultTooltip to include or
+// extend the default title and rows.
+func (t *TooltipLayer) Content(fn func(cx *core.Cx, h Hover) core.Element) *TooltipLayer {
+	if t == nil {
+		return nil
+	}
+	t.content = fn
+	return t
+}
+
+func (*TooltipLayer) layer() {}
+
+// BrushLayer draws the selection while brushing. Create it with Brush.
+type BrushLayer struct{}
+
+// Brush returns the layer drawing the brushed range. Brushing itself is enabled
+// by XYChart.OnBrush; without a Brush layer the selection is drawn on top of
+// all layers.
+func Brush() *BrushLayer { return &BrushLayer{} }
+
+func (*BrushLayer) layer() {}
+
 // DrawLayer paints custom content with the chart's scales. Create it with Draw.
 type DrawLayer struct {
-	fn func(p *core.Painter, s Scales)
+	fn  func(p *core.Painter, s Scales)
+	hit func(s Scales, x, y float32) (int, bool)
 }
 
 // Draw returns a layer calling fn to paint, with the scales of the chart
 // (for example, a threshold line: p.StrokeLine(s.Left(), s.Y(v), s.Right(), s.Y(v), ...)).
 // fn runs on every frame the chart is drawn; keep it free of side effects.
 func Draw(fn func(p *core.Painter, s Scales)) *DrawLayer { return &DrawLayer{fn: fn} }
+
+// Hit replaces the chart's hover lookup: fn returns the index of the X data
+// point at canvas position (x, y), or false for none.
+func (d *DrawLayer) Hit(fn func(s Scales, x, y float32) (index int, ok bool)) *DrawLayer {
+	if d == nil {
+		return nil
+	}
+	d.hit = fn
+	return d
+}
 
 func (*DrawLayer) layer() {}
 
@@ -396,6 +487,32 @@ func classifyAndFreezeLayer(l Layer, seriesMap map[*Series]*Series) (Layer, bool
 			return v, true
 		}
 		return clonePointsLayer(v, seriesMap), true
+	case *HighlightLayer:
+		if v == nil {
+			return nil, false
+		}
+		if seriesMap == nil {
+			return v, true
+		}
+		return &HighlightLayer{pointSize: clonePtr(v.pointSize)}, true
+	case *TooltipLayer:
+		if v == nil {
+			return nil, false
+		}
+		if seriesMap == nil {
+			return v, true
+		}
+		cp := *v
+		return &cp, true
+	case *BrushLayer:
+		if v == nil {
+			return nil, false
+		}
+		if seriesMap == nil {
+			return v, true
+		}
+		cp := *v
+		return &cp, true
 	case *DrawLayer:
 		if v == nil {
 			return nil, false

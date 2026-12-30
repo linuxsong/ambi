@@ -90,10 +90,11 @@ func (w *Window) dispatchSemanticSync(ev semanticInput) (executed, deferred bool
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindSemantic, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
 	epoch := r.nextActionEpoch()
 	prevEpoch := r.pushActionEpoch(epoch)

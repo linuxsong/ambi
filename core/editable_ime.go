@@ -1693,6 +1693,7 @@ func (w *Window) setDesiredActive(active bool) {
 }
 
 func (w *Window) convergeLifecycleState() {
+	prevActive := w.active
 	needFlushPost := false
 	needSyncInactive := false
 	func() {
@@ -1742,6 +1743,9 @@ func (w *Window) convergeLifecycleState() {
 	w.restoreIMESessionIfNeeded()
 	if needSyncInactive && !w.isVisibleActive() {
 		w.syncIMEOnInactiveExit()
+	}
+	if !w.closed && w.active != prevActive {
+		w.notifyOnActiveChange(w.active)
 	}
 }
 
@@ -2181,13 +2185,20 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 	if w.ime.queryCache.valid && w.ime.queryCache.key == cacheKey {
 		return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi, env), true
 	}
-	if allowCacheWrite && w.canWriteIMEQueryCache() && w.fonts != nil {
+	if allowCacheWrite && w.canWriteIMEQueryCache() && w.imeFonts() != nil {
 		w.populateIMEQueryCache(ec, state, comp, cacheKey, maxWidthPx, scale, rtl, multi, env)
 		if w.ime.queryCache.valid {
 			return w.buildQueryLayoutFromCache(ec, state, comp, localContentRect, scale, rtl, multi, env), true
 		}
 	}
 	return w.fallbackMainTreeIMELayout(ec, state, comp, scale, rtl, multi, env)
+}
+
+func (w *Window) imeFonts() *text.FontSystem {
+	if w == nil || w.pipeline == nil {
+		return nil
+	}
+	return w.pipeline.fonts
 }
 
 func (w *Window) tryMainTreeIMELayout(
@@ -2331,6 +2342,10 @@ func (w *Window) populateIMEQueryCache(
 	rtl, multi bool,
 	env textLayoutEnvSig,
 ) {
+	fonts := w.imeFonts()
+	if fonts == nil {
+		return
+	}
 	doc := state.text
 	if comp != nil {
 		doc = composeIMEText(state.text, state.sel, comp.text)
@@ -2344,7 +2359,7 @@ func (w *Window) populateIMEQueryCache(
 			NoHangTrailingSpace: true,
 			LineHeight:          ec.lineHeightPx(scale, env),
 		}
-		para := w.fonts.Layout(proj, st, opt)
+		para := fonts.Layout(proj, st, opt)
 		w.ime.queryCache = imeQueryCache{
 			valid:    true,
 			key:      key,
@@ -2365,7 +2380,7 @@ func (w *Window) populateIMEQueryCache(
 		blocks = ec.blocks.Clone()
 		blocks.Update(doc, nil, rng.Start, rng.End, rng.Start+len(comp.text))
 	} else {
-		blocks = w.fonts.NewBlocks(doc, nil, st, opt)
+		blocks = fonts.NewBlocks(doc, nil, st, opt)
 	}
 	w.ime.queryCache = imeQueryCache{
 		valid:  true,
@@ -2477,7 +2492,7 @@ func (w *Window) caretRectForLayout(
 	invScale := 1 / ql.scale
 	if !ql.multi {
 		if ql.para == nil || len(ql.para.Lines) == 0 {
-			lineH := ec.logicalLineHeight(w.fonts, ql.scale, ql.rtl, ql.env)
+			lineH := ec.logicalLineHeight(w.imeFonts(), ql.scale, ql.rtl, ql.env)
 			x := emptyEditableCaretX(winContentRect, ec.textAlign, ec.placeholderPara, ql.rtl)
 			return Rect{X: x, Y: winContentRect.Y, Width: 0, Height: lineH}, true
 		}

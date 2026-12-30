@@ -35,8 +35,8 @@ type Window struct {
 	id              uint64
 	app             *App
 	plat            platform.Window
+	host            *realWindowHost
 	pipeline        *framePipeline
-	fonts           *text.FontSystem
 	offscreenRaster corebridge.OffscreenRasterizer
 	active          bool
 	hidden          bool
@@ -81,6 +81,15 @@ func (w *Window) wakeOnNeedsFrame() {
 	if ptr := w.onNeedsFrame.Load(); ptr != nil && *ptr != nil {
 		(*ptr)()
 	}
+}
+
+// wakeHeadlessNeedsFrame wakes headless window runners from background
+// goroutines; real native windows are woken on the UI thread via pumpGate.
+func (w *Window) wakeHeadlessNeedsFrame() {
+	if w == nil || !w.headless {
+		return
+	}
+	w.wakeOnNeedsFrame()
 }
 
 func (w *Window) flushPostEventsIfSafe() {
@@ -242,6 +251,36 @@ func (w *Window) applyActivateTransition() {
 		w.resumeScrollbars()
 	}
 	w.wakeIfNeedsNextFrame()
+}
+
+func (w *Window) notifyOnActiveChange(active bool) {
+	if w == nil || w.closed || w.meta.onActiveChange == nil {
+		return
+	}
+	if w.meta.lastReportedActive == active {
+		return
+	}
+	w.meta.lastReportedActive = active
+	fn := w.meta.onActiveChange
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	w.app.runHostCallbackScope(func() {
+		fn(w.windowEventCx(), active)
+	})
+}
+
+func (w *Window) windowEventCx() *Cx {
+	if w != nil && w.pipeline != nil && w.pipeline.tree != nil {
+		cx := w.pipeline.tree.baseCx()
+		cx.now = w.currentNow()
+		return cx
+	}
+	return &Cx{
+		app:   w.app,
+		win:   w,
+		theme: w.app.Theme(),
+		now:   w.currentNow(),
+	}
 }
 
 func (w *Window) drainAppWork() bool {
@@ -666,13 +705,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		verifyInc = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
 	}
 
-	var fontOpts text.Options
+	var fontReq fontLocaleRequest
 	if cfg.Locale != "" {
-		fontOpts.Languages = []string{cfg.Locale}
-	} else if langs := app.effectiveLocale().Languages; len(langs) > 0 {
-		fontOpts.Languages = slices.Clone(langs)
+		fontReq = fontLocaleRequest{langs: []string{cfg.Locale}, strict: true}
 	}
-	fonts, err := text.NewFontSystem(fontOpts)
+	fonts, err := app.ensureFontsWithLocale(false, fontReq)
 	if err != nil {
 		panic(fmt.Errorf("core: failed to initialize embedded font system: %w", err))
 	}
@@ -696,7 +733,6 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		id:       nextWindowID.Add(1),
 		app:      app,
 		pipeline: pipe,
-		fonts:    fonts,
 		active:   true,
 		headless: true,
 		meta: windowMeta{
@@ -746,6 +782,13 @@ func (hc *headlessCore) Close() {
 	hc.closeInternal(hc.ownsApp)
 }
 
+type windowDestroyHooks struct {
+	closeOwnedApp      bool
+	beforeCollectSlots func(tree *treeStore)
+	beforeRemoveWindow func()
+	afterFinalize      func(unwinding bool)
+}
+
 func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if hc == nil || hc.closed {
 		return
@@ -762,6 +805,31 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}
 		return
 	}
+	win.destroyCore(windowDestroyHooks{
+		closeOwnedApp: closeOwnedApp,
+		beforeCollectSlots: func(tree *treeStore) {
+			if tree.ids.dirty && tree.rootNode() != nil {
+				tree.rebuildIDIndex()
+			}
+			hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
+			hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
+		},
+		beforeRemoveWindow: func() {
+			hc.closeSettleTimer()
+			hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
+			hc.closedSnapshotReady = true
+			hc.closingDupErrors = nil
+			hc.closingOverlayErrors = nil
+		},
+	})
+}
+
+func (w *Window) destroyCore(hooks windowDestroyHooks) {
+	win := w
+	if win == nil || win.closed {
+		return
+	}
+	app := win.app
 	win.closed = true
 	if app == nil {
 		win.async.closedAtomic.Store(true)
@@ -778,7 +846,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {
-			app.cancelSystemOpsByWindow(win, closeOwnedApp || !app.canAcceptWindow())
+			app.cancelSystemOpsByWindow(win, hooks.closeOwnedApp || !app.canAcceptWindow())
 		}))
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
@@ -838,11 +906,9 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				dropped = app.closeWindowExternalPosts(win)
 			}
 			merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
-			hc.closeSettleTimer()
-			hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
-			hc.closedSnapshotReady = true
-			hc.closingDupErrors = nil
-			hc.closingOverlayErrors = nil
+			if hooks.beforeRemoveWindow != nil {
+				hooks.beforeRemoveWindow()
+			}
 			win.errLedger.reset()
 			if win.focus.activeEdit.state != nil {
 				win.focus.activeEdit.state.breakUndoCoalescing()
@@ -850,12 +916,6 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			imeCloseSink, imeCloseWasActive = win.closeIMEStateMemoryOnly()
 			win.focus = focusState{}
 			win.textSel = readOnlyTextSelectionState{}
-			if win.fonts != nil {
-				merged = mergePanic(merged, callRecover(func() {
-					win.fonts.Close()
-				}))
-				win.fonts = nil
-			}
 			if win.pipeline != nil {
 				win.pipeline.fonts = nil
 			}
@@ -876,7 +936,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			}))
 		}
 		if app != nil {
-			if closeOwnedApp {
+			if hooks.closeOwnedApp {
 				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
 			merged = mergePanic(merged, app.drainPendingCloseAppAfterFinalize())
@@ -886,7 +946,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify || envScaleNotify) && !closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
 					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, unwinding)
@@ -897,6 +957,12 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			} else {
 				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
+		}
+		if hooks.afterFinalize != nil {
+			unwinding := outerPanicking || merged != nil
+			merged = mergePanic(merged, callRecover(func() {
+				hooks.afterFinalize(unwinding)
+			}))
 		}
 		return merged
 	}
@@ -940,11 +1006,9 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		return
 	}
 	tree := pipe.tree
-	if tree.ids.dirty && tree.rootNode() != nil {
-		tree.rebuildIDIndex()
+	if hooks.beforeCollectSlots != nil {
+		hooks.beforeCollectSlots(tree)
 	}
-	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
-	hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
 	unmountSlots := pipe.lifecycle.unmountSlots
 	discardSlots := pipe.lifecycle.discardSlots
 	collectNode := func(n *RenderNode) {
@@ -1711,6 +1775,10 @@ func (hc *headlessCore) Advance(d time.Duration) {
 	completed = true
 }
 
+func (hc *headlessCore) shouldStopAdvance() bool {
+	return hc.isClosed() || !hc.app.isAlive()
+}
+
 func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {
 	if !win.drainAppWork() {
 		return
@@ -1719,7 +1787,7 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 	remaining := defaultAdvanceTimerBudgets()
 	if hc.hasPendingWorkIgnoringTimers() || win.hasPendingDeferredTimerWork() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
-		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+		if hit || aborted || hc.shouldStopAdvance() {
 			return
 		}
 	}
@@ -1734,27 +1802,27 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 		}
 		pipe.now = stepAt
 		hitMask := win.drainPendingDeferredTimerWork(stepAt, &remaining)
-		if hitMask == 0 && !hc.isClosed() && win.app.isAlive() && win.hasDueTimersNow() {
+		if hitMask == 0 && !hc.shouldStopAdvance() && win.hasDueTimersNow() {
 			hitMask = win.drainDueTimers(stepAt, &remaining)
 		}
 		if hitMask != 0 {
-			if !hc.isClosed() {
+			if !hc.shouldStopAdvance() {
 				framesLeft := maxHeadlessSettleFrames
 				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)
 			}
 			return
 		}
-		if hc.isClosed() || !win.app.isAlive() {
+		if hc.shouldStopAdvance() {
 			return
 		}
 		if hc.hasPendingSettleWork() {
 			hit, aborted := hc.settleAtCurrentNow(&remaining)
-			if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+			if hit || aborted || hc.shouldStopAdvance() {
 				return
 			}
 		}
 	}
-	if hc.isClosed() || !win.app.isAlive() {
+	if hc.shouldStopAdvance() {
 		return
 	}
 	if target.After(pipe.now) {

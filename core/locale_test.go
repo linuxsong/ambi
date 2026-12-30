@@ -597,16 +597,16 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 		})
 		defer hc2.Close()
 
-		gen1 := hc1.win.fonts.Generation()
-		gen2 := hc2.win.fonts.Generation()
+		gen1 := hc1.win.pipeline.fonts.Generation()
+		gen2 := hc2.win.pipeline.fonts.Generation()
 		baseR1, baseR2 := renders1, renders2
 
 		// Switching effective locale updates FontSystem.SetLanguages across all live windows
 		// without re-running component Build functions (Renders == 0).
 		app.SetLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
-		if hc1.win.fonts.Generation() <= gen1 || hc2.win.fonts.Generation() <= gen2 {
+		if hc1.win.pipeline.fonts.Generation() <= gen1 || hc2.win.pipeline.fonts.Generation() <= gen2 {
 			t.Fatalf("font generation did not advance: w1 %d->%d, w2 %d->%d",
-				gen1, hc1.win.fonts.Generation(), gen2, hc2.win.fonts.Generation())
+				gen1, hc1.win.pipeline.fonts.Generation(), gen2, hc2.win.pipeline.fonts.Generation())
 		}
 		hc1.Frame()
 		hc2.Frame()
@@ -630,23 +630,23 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			Root:   makeRoot(&renders3),
 		})
 		defer hc3.Close()
-		gen3 := hc3.win.fonts.Generation()
-		if hc3.win.fonts.SetLanguages([]string{"ja-JP"}) {
+		gen3 := hc3.win.pipeline.fonts.Generation()
+		if hc3.win.pipeline.fonts.SetLanguages([]string{"ja-JP"}) {
 			t.Fatal("new shared-App window did not inherit active effective languages (ja-JP)")
 		}
-		if hc3.win.fonts.Generation() != gen3 {
-			t.Fatalf("redundant SetLanguages(ja-JP) bumped generation: %d -> %d", gen3, hc3.win.fonts.Generation())
+		if hc3.win.pipeline.fonts.Generation() != gen3 {
+			t.Fatalf("redundant SetLanguages(ja-JP) bumped generation: %d -> %d", gen3, hc3.win.pipeline.fonts.Generation())
 		}
 
 		// Clearing override and switching system locale (zh-Hant -> ar-EG) updates all windows
 		// and flips auto RTL cleanly with 0 incremental oracle drift.
-		gen1, gen2, gen3 = hc1.win.fonts.Generation(), hc2.win.fonts.Generation(), hc3.win.fonts.Generation()
+		gen1, gen2, gen3 = hc1.win.pipeline.fonts.Generation(), hc2.win.pipeline.fonts.Generation(), hc3.win.pipeline.fonts.Generation()
 		baseR3 := renders3
 		app.ClearLocaleOverride()
 		app.applySystemLocale(Locale{Languages: []string{"zh-Hant"}, RegionalFormat: "zh-Hant"})
-		if hc1.win.fonts.Generation() <= gen1 || hc2.win.fonts.Generation() <= gen2 || hc3.win.fonts.Generation() <= gen3 {
+		if hc1.win.pipeline.fonts.Generation() <= gen1 || hc2.win.pipeline.fonts.Generation() <= gen2 || hc3.win.pipeline.fonts.Generation() <= gen3 {
 			t.Fatalf("zh-Hant did not advance all window font generations: %d/%d/%d",
-				hc1.win.fonts.Generation(), hc2.win.fonts.Generation(), hc3.win.fonts.Generation())
+				hc1.win.pipeline.fonts.Generation(), hc2.win.pipeline.fonts.Generation(), hc3.win.pipeline.fonts.Generation())
 		}
 		hc1.Frame()
 		hc2.Frame()
@@ -656,14 +656,14 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 				baseR1, renders1, baseR2, renders2, baseR3, renders3)
 		}
 
-		gen1, gen2, gen3 = hc1.win.fonts.Generation(), hc2.win.fonts.Generation(), hc3.win.fonts.Generation()
+		gen1, gen2, gen3 = hc1.win.pipeline.fonts.Generation(), hc2.win.pipeline.fonts.Generation(), hc3.win.pipeline.fonts.Generation()
 		app.applySystemLocale(Locale{Languages: []string{"ar-EG"}, RegionalFormat: "ar-EG"})
 		if app.LayoutDirection() != LayoutDirectionRightToLeft {
 			t.Fatalf("ar-EG did not flip App.LayoutDirection to RTL: %v", app.LayoutDirection())
 		}
-		if hc1.win.fonts.Generation() <= gen1 || hc2.win.fonts.Generation() <= gen2 || hc3.win.fonts.Generation() <= gen3 {
+		if hc1.win.pipeline.fonts.Generation() <= gen1 || hc2.win.pipeline.fonts.Generation() <= gen2 || hc3.win.pipeline.fonts.Generation() <= gen3 {
 			t.Fatalf("ar-EG did not advance all window font generations: %d/%d/%d",
-				hc1.win.fonts.Generation(), hc2.win.fonts.Generation(), hc3.win.fonts.Generation())
+				hc1.win.pipeline.fonts.Generation(), hc2.win.pipeline.fonts.Generation(), hc3.win.pipeline.fonts.Generation())
 		}
 		hc1.Frame()
 		hc2.Frame()
@@ -818,15 +818,15 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		defer eff.Dispose()
 		app.drainPost()
 
-		gen0 := hc.win.fonts.Generation()
+		gen0 := hc.win.pipeline.fonts.Generation()
 		pv := expectPanic(t, "applySystemLocale batch-exit effect panic", func() {
 			app.applySystemLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
 		})
 		if pv != "locale-batch-effect-boom" {
 			t.Fatalf("panic = %v, want locale-batch-effect-boom", pv)
 		}
-		if hc.win.fonts.Generation() <= gen0 {
-			t.Fatalf("applySystemLocale did not sync w.fonts before Batch-exit panic: %d <= %d", hc.win.fonts.Generation(), gen0)
+		if hc.win.pipeline.fonts.Generation() <= gen0 {
+			t.Fatalf("applySystemLocale did not sync shared fonts before Batch-exit panic: %d <= %d", hc.win.pipeline.fonts.Generation(), gen0)
 		}
 		if len(seen) != 0 {
 			t.Fatalf("applySystemLocale outbox reentered during unwind: %+v", seen)
@@ -837,18 +837,18 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		}
 
 		panicTarget = "ko-KR"
-		gen1 := hc.win.fonts.Generation()
+		gen1 := hc.win.pipeline.fonts.Generation()
 		pv = expectPanic(t, "SetLocale batch-exit effect panic", func() {
 			app.SetLocale(Locale{Languages: []string{"ko-KR"}, RegionalFormat: "ko-KR"})
 		})
 		if pv != "locale-batch-effect-boom" {
 			t.Fatalf("SetLocale panic = %v, want locale-batch-effect-boom", pv)
 		}
-		if hc.win.fonts.Generation() <= gen1 {
-			t.Fatalf("SetLocale did not sync w.fonts before Batch-exit panic: %d <= %d", hc.win.fonts.Generation(), gen1)
+		if hc.win.pipeline.fonts.Generation() <= gen1 {
+			t.Fatalf("SetLocale did not sync shared fonts before Batch-exit panic: %d <= %d", hc.win.pipeline.fonts.Generation(), gen1)
 		}
-		if hc.win.fonts.SetLanguages([]string{"ko-KR"}) {
-			t.Fatal("w.fonts did not contain ko-KR after SetLocale batch-exit panic")
+		if hc.win.pipeline.fonts.SetLanguages([]string{"ko-KR"}) {
+			t.Fatal("shared fonts did not contain ko-KR after SetLocale batch-exit panic")
 		}
 	})
 
@@ -899,8 +899,8 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewFontSystem: %v", err)
 		}
-		defer fs.Close()
-		preWin := &Window{app: appWithWin, fonts: fs}
+		appWithWin.fonts.sys = fs
+		preWin := &Window{app: appWithWin}
 		appWithWin.windows = append(appWithWin.windows, preWin)
 		preGen := fs.Generation()
 		appWithWin.ensureHeadlessSystemLocaleSeeded()
@@ -924,7 +924,7 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		})
 		defer hc.Close()
 
-		genBefore := hc.win.fonts.Generation()
+		genBefore := hc.win.pipeline.fonts.Generation()
 		// Non-Languages updates across applySystemLocale, SetLocale, ClearLocaleOverride, and attachPlatform
 		// must NOT clobber per-window WithLocale("ar").
 		app.applySystemLocale(Locale{Languages: []string{"en-US"}, RegionalFormat: "en-GB", HourCycle: HourCycle24})
@@ -933,17 +933,17 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 		app.attachPlatform(&sysEnvRichPlatform{
 			locSnap: platform.LocaleSnapshot{Languages: []string{"en-US"}, RegionalFormat: "en-AU"},
 		})
-		if hc.win.fonts.Generation() != genBefore {
-			t.Fatalf("non-Languages locale update clobbered WithLocale(ar) font generation: %d -> %d", genBefore, hc.win.fonts.Generation())
+		if hc.win.pipeline.fonts.Generation() != genBefore {
+			t.Fatalf("non-Languages locale update clobbered WithLocale(ar) font generation: %d -> %d", genBefore, hc.win.pipeline.fonts.Generation())
 		}
-		if hc.win.fonts.SetLanguages([]string{"ar"}) {
+		if hc.win.pipeline.fonts.SetLanguages([]string{"ar"}) {
 			t.Fatal("non-Languages locale update clobbered per-window WithLocale(ar)")
 		}
 
 		// Actual Languages change DOES sync window fonts.
 		app.SetLocale(Locale{Languages: []string{"ja-JP"}, RegionalFormat: "ja-JP"})
-		if hc.win.fonts.Generation() <= genBefore || hc.win.fonts.SetLanguages([]string{"ja-JP"}) {
-			t.Fatalf("Languages change did not update fonts to ja-JP: gen=%d->%d", genBefore, hc.win.fonts.Generation())
+		if hc.win.pipeline.fonts.Generation() <= genBefore || hc.win.pipeline.fonts.SetLanguages([]string{"ja-JP"}) {
+			t.Fatalf("Languages change did not update fonts to ja-JP: gen=%d->%d", genBefore, hc.win.pipeline.fonts.Generation())
 		}
 		app.ClearLocaleOverride()
 

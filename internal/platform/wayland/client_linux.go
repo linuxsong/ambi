@@ -156,27 +156,28 @@ var (
 		// The client library is already loaded before any proxy can listen.
 		c, _ := loadClient()
 		return purego.NewCallback(func(_, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
-			if platform.ActiveFFITripped() {
-				return 0
-			}
-			defer func() {
-				if r := recover(); r != nil {
-					platform.CatchActiveFFIPanic(r)
-				}
-			}()
-			if msg == nil {
-				return 0
-			}
-			n, _ := scanSignature(msg.signature)
-			var slice []uintptr
-			if n > 0 && args != nil {
-				slice = unsafe.Slice(args, n)
-			}
-			dispatchListener(c, c.userData(proxy), op, msg, slice)
-			return 0
+			return dispatchWaylandCallback(c, proxy, op, msg, args)
 		})
 	})
 )
+
+func dispatchWaylandCallback(c *client, proxy uintptr, op uint32, msg *wlMessage, args *uintptr) int32 {
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+	}()
+	if msg == nil {
+		return 0
+	}
+	n, _ := scanSignature(msg.signature)
+	var slice []uintptr
+	if n > 0 && args != nil {
+		slice = unsafe.Slice(args, n)
+	}
+	dispatchListener(c, c.userData(proxy), op, msg, slice)
+	return 0
+}
 
 func deleteListener(id uintptr) {
 	if id == 0 {
@@ -266,7 +267,7 @@ func cleanupOwnedArgs(c *client, p *Platform, sig *byte, args []uintptr, allowDe
 			}
 		case 'n':
 			if allowDestroyProxy && args[argIdx] != 0 &&
-				!platform.ActiveFFITripped() && !p.ffiTripped() && !p.skipNativeCleanup() &&
+				!p.skipNativeCleanup() &&
 				c != nil && c.destroyProxy != nil {
 				c.destroyProxy(args[argIdx])
 			}
@@ -276,7 +277,7 @@ func cleanupOwnedArgs(c *client, p *Platform, sig *byte, args []uintptr, allowDe
 }
 
 func (p *Platform) listenerActive(proxy, id uintptr) bool {
-	return !p.ffiTripped() && !p.isShuttingDown() && p.tokens[proxy] == id
+	return !p.isShuttingDown() && p.tokens[proxy] == id
 }
 
 func (p *Platform) flushBeforeListener(proxy, id uintptr, applyCursor bool) bool {
@@ -475,7 +476,7 @@ func (p *Platform) listenFeedbackLocked(proxy uintptr, fn func(uint32, []uintptr
 			p.feedbackMu.Lock()
 			active := p.feedbackTokens[proxy] == id
 			p.feedbackMu.Unlock()
-			if !active || p.ffiTripped() || p.isShuttingDown() {
+			if !active || p.isShuttingDown() {
 				return
 			}
 			if entered != nil {

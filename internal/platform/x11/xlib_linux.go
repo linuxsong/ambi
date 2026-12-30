@@ -266,12 +266,9 @@ func (x *xlibAPI) selectLocale() {
 // errorHandler replaces Xlib's default handler, which exits the process.
 // Errors are counted and the first few are logged.
 func errorHandler(_ uintptr, e *xErrorEvent) int32 {
-	if platform.ActiveFFITripped() {
-		return 0
-	}
 	defer func() {
 		if r := recover(); r != nil {
-			platform.CatchActiveFFIPanic(r)
+			platform.FatalFFIPanic(r)
 		}
 	}()
 	if n := xErrors.Add(1); n <= 16 {

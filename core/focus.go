@@ -3,6 +3,8 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"time"
 )
 
 const focusRingWidth float32 = 2
@@ -102,6 +104,7 @@ type focusState struct {
 	nodeID                NodeID
 	focusVisible          bool
 	lastInputKeyboard     bool
+	focusedDivHasPaste    bool
 	pending               pendingFocusIntent
 	pendingSeq            uint64
 	pendingRovingActivate pendingRovingActivateState
@@ -1345,7 +1348,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		}
 
 		const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
-		if oldNode := tree.arena.resolve(startFocus); oldNode != nil && oldNode.id != curFocus {
+		oldNode := tree.arena.resolve(startFocus)
+		if oldNode != nil && oldNode.id != curFocus {
 			oldNode.flags &^= flagHasFocus
 			if oldNode.flags&flagInteractionScope != 0 {
 				oldNode.addInhDirtyMask(inhInteraction)
@@ -1355,7 +1359,8 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 				markTextLinkVisualDirty(tree, oldNode, true)
 			}
 		}
-		if newNode := tree.arena.resolve(curFocus); newNode != nil {
+		newNode := tree.arena.resolve(curFocus)
+		if newNode != nil {
 			newNode.flags |= flagHasFocus
 			if curFocus != startFocus && newNode.flags&flagInteractionScope != 0 {
 				newNode.addInhDirtyMask(inhInteraction)
@@ -1365,7 +1370,18 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 				markTextLinkVisualDirty(tree, newNode, true)
 			}
 		}
+		if curFocus != startFocus {
+			if oldNode != nil {
+				tree.markFocusWithinAncestorsRingDirty(oldNode.parentPtr)
+			}
+			if newNode != nil {
+				tree.markFocusWithinAncestorsRingDirty(newNode.parentPtr)
+			}
+		} else if curVisible != startVisible && newNode != nil {
+			tree.markFocusWithinAncestorsRingDirty(newNode.parentPtr)
+		}
 	}
+	tree.syncFocusWithinChain(curFocus)
 	if curFocus != 0 && curFocus != startFocus {
 		shouldReveal := !hadExplicitScroll
 		if intentHandled && curFocus == intentFocus {
@@ -1380,7 +1396,16 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	}
 	// Migrate active edit session unconditionally before any early return so
 	// same-node TextFieldState swaps and OnEditEnd updates still settle.
+	curFocusNode := tree.arena.resolve(curFocus)
+	curDivHasPaste := hasPasteHandler(curFocusNode) && nodeEligibleForKeyInput(tree, curFocusNode)
+	if curFocus != startFocus || (f.focusedDivHasPaste && !curDivHasPaste) {
+		w.bumpActiveEditPasteEpoch()
+	}
+	f.focusedDivHasPaste = curDivHasPaste
 	w.migrateActiveEditSession(tree, curFocus)
+	if curFocus != startFocus {
+		w.enqueueDivFocusCallbacks(tree, startFocus, curFocus)
+	}
 
 	if act.active &&
 		intentHandled &&
@@ -1395,19 +1420,72 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	}
 }
 
-// bumpActiveEditPasteEpoch advances activeEdit.pasteEpoch while an editable
-// session is active, invalidating any in-flight asynchronous paste reads.
+// bumpActiveEditPasteEpoch advances nextPasteEpoch (and activeEdit.pasteEpoch
+// while an editable session is active), invalidating any in-flight
+// asynchronous paste reads for both EditableText and Div OnPaste.
 // Shared across Window.setActive(false), Window.hide(), and modal panel guards.
 func (w *Window) bumpActiveEditPasteEpoch() {
 	if w == nil {
 		return
 	}
 	w.async.abortPasteQueue()
-	if !w.focus.activeEdit.nodeID.Valid() {
+	w.focus.nextPasteEpoch++
+	if w.focus.activeEdit.nodeID.Valid() {
+		w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+	}
+}
+
+func liveDivFocusCallback(tree *treeStore, id NodeID, isFocus bool) func(cx *Cx) {
+	if tree == nil || !id.Valid() {
+		return nil
+	}
+	n := tree.arena.resolve(id)
+	if n == nil || n.kind != kindDiv || n.flags&(flagDead|flagDisabled) != 0 || n.cold == nil || n.cold.interact == nil {
+		return nil
+	}
+	if isFocus {
+		return n.cold.interact.onFocus
+	}
+	return n.cold.interact.onBlur
+}
+
+func (w *Window) invokeDivFocusCallback(tree *treeStore, id NodeID, cb func(cx *Cx), now time.Time, requireFocused bool) {
+	if w.closed || tree == nil {
 		return
 	}
-	w.focus.nextPasteEpoch++
-	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+	target := tree.arena.resolve(id)
+	if target == nil || target.kind != kindDiv || target.flags&(flagDead|flagDisabled) != 0 {
+		return
+	}
+	if requireFocused && w.focus.nodeID != id {
+		return
+	}
+	baseCx := tree.baseCx()
+	baseCx.now = now
+	cx := tree.buildNodeCx(target, baseCx)
+	cb(cx)
+}
+
+func (w *Window) enqueueDivFocusCallbacks(tree *treeStore, oldID, newID NodeID) {
+	if w.pipeline == nil {
+		return
+	}
+	oldBlur := liveDivFocusCallback(tree, oldID, false)
+	newFocus := liveDivFocusCallback(tree, newID, true)
+	if oldBlur == nil && newFocus == nil {
+		return
+	}
+	now := w.pipeline.now
+	if oldBlur != nil {
+		w.pipeline.enqueuePostEvent(func() {
+			w.invokeDivFocusCallback(tree, oldID, oldBlur, now, false)
+		})
+	}
+	if newFocus != nil {
+		w.pipeline.enqueuePostEvent(func() {
+			w.invokeDivFocusCallback(tree, newID, newFocus, now, true)
+		})
+	}
 }
 
 func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
@@ -1484,20 +1562,142 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	})
 }
 
-func focusRingActiveFor(n *RenderNode, th *Theme, focusVisible bool) bool {
-	if n == nil ||
-		n.flags&flagHasFocus == 0 ||
-		!focusVisible ||
-		th == nil ||
-		th.Focus.Resolve(th).A <= 0 {
-		return false
+func (t *treeStore) collectFocusWithinChain(focusID NodeID, buf []NodeID) []NodeID {
+	out := buf[:0]
+	if t == nil || !focusID.Valid() {
+		return out
 	}
-	rs, _ := n.effectiveResolvedStyle()
-	return !rs.focusRingHidden()
+	for cur := t.arena.resolve(focusID); cur != nil && cur.flags&flagDead == 0 && !cur.isOverlayHost(); cur = cur.parentPtr {
+		out = append(out, cur.id)
+	}
+	return out
 }
 
-func focusRingVisibleFor(n *RenderNode, th *Theme, focusVisible bool) bool {
-	return focusRingActiveFor(n, th, focusVisible) && !n.bounds.Empty()
+func (t *treeStore) markFocusWithinNodeChanged(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	if n.flags&flagInteractionScope != 0 {
+		n.addInhDirtyMask(inhInteraction)
+		t.markDirty(n, dirtyStyle)
+	}
+	if n.hasInteractiveStates() || (n.cold != nil && n.cold.dynStyle != nil && n.cold.dynStyle.lastStateFlags&flagHasFocusWithin != 0) {
+		t.markDirty(n, dirtyStyle)
+	}
+	if nodeFocusRingMode(n) == FocusRingWithin {
+		t.markDirty(n, dirtySummary|dirtyPaint)
+	}
+}
+
+func (t *treeStore) markFocusWithinAncestorsRingDirty(start *RenderNode) {
+	if t == nil {
+		return
+	}
+	for cur := start; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagDead == 0 && nodeFocusRingMode(cur) == FocusRingWithin {
+			t.markDirty(cur, dirtySummary|dirtyPaint)
+		}
+	}
+}
+
+func (t *treeStore) syncFocusWithinChain(focusID NodeID) {
+	if t == nil {
+		return
+	}
+	var buf [nodeChainStackCap]NodeID
+	next := t.collectFocusWithinChain(focusID, buf[:])
+	if slices.Equal(t.focusWithinChain, next) {
+		return
+	}
+	changed := false
+	for _, oldID := range t.focusWithinChain {
+		if slices.Contains(next, oldID) {
+			continue
+		}
+		if oldNode := t.arena.resolve(oldID); oldNode != nil && oldNode.flags&flagHasFocusWithin != 0 {
+			oldNode.flags &^= flagHasFocusWithin
+			t.markFocusWithinNodeChanged(oldNode)
+			changed = true
+		}
+	}
+	for _, newID := range next {
+		if newNode := t.arena.resolve(newID); newNode != nil && newNode.flags&flagHasFocusWithin == 0 {
+			newNode.flags |= flagHasFocusWithin
+			t.markFocusWithinNodeChanged(newNode)
+			changed = true
+		}
+	}
+	if len(next) == 0 {
+		t.focusWithinChain = t.focusWithinChain[:0]
+	} else {
+		t.focusWithinChain = append(t.focusWithinChain[:0], next...)
+	}
+	if changed && t.win != nil {
+		t.win.markCursorDirty()
+	}
+}
+
+func (p *framePipeline) syncFocusWithinChainIfNeeded() {
+	if p == nil || p.tree == nil || (!p.verifyOnly && p.win == nil) {
+		return
+	}
+	fid := p.focusNodeID()
+	if fid == 0 && len(p.tree.focusWithinChain) == 0 {
+		return
+	}
+	p.tree.syncFocusWithinChain(fid)
+}
+
+func resolveFocusRingOwner(t *treeStore, focusID NodeID) NodeID {
+	if t == nil || !focusID.Valid() {
+		return 0
+	}
+	focused := t.arena.resolve(focusID)
+	if focused == nil || focused.flags&(flagDead|flagHidden) != 0 {
+		return 0
+	}
+	if nodeFocusRingMode(focused) != FocusRingNone {
+		return focused.id
+	}
+	for cur := focused.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&(flagDead|flagHidden) == 0 && !cur.isTransparentHost() && nodeFocusRingMode(cur) == FocusRingWithin {
+			return cur.id
+		}
+	}
+	return 0
+}
+
+func focusRingActiveFor(t *treeStore, focusID NodeID, focusVisible bool, n *RenderNode, th *Theme) bool {
+	if n == nil || !focusVisible || th == nil || th.Focus.Resolve(th).A <= 0 {
+		return false
+	}
+	if n.flags&(flagHasFocus|flagHasFocusWithin) == 0 {
+		return false
+	}
+	if n.flags&flagHasFocus != 0 {
+		return nodeFocusRingMode(n) != FocusRingNone
+	}
+	if !n.isTransparentHost() && nodeFocusRingMode(n) == FocusRingWithin {
+		return resolveFocusRingOwner(t, focusID) == n.id
+	}
+	return false
+}
+
+func focusRingVisibleFor(t *treeStore, focusID NodeID, focusVisible bool, n *RenderNode, th *Theme) bool {
+	return focusRingActiveFor(t, focusID, focusVisible, n, th) && !n.bounds.Empty()
+}
+
+func (p *framePipeline) focusNodeID() NodeID {
+	if p == nil || p.tree == nil {
+		return 0
+	}
+	if p.verifyOnly {
+		return p.tree.verifyFocusNodeID
+	}
+	if p.win != nil {
+		return p.win.focus.nodeID
+	}
+	return 0
 }
 
 func (p *framePipeline) focusVisible() bool {

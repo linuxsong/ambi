@@ -157,7 +157,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 			onCloseRequest: opts.OnCloseRequest,
 			onClosed:       opts.OnClosed,
 		},
-		env: newWindowEnvValues(a, WindowInsets{}, 1),
+		env: newWindowEnvValues(a, WindowInsets{}, 1, false),
 	}
 	w.input.win = w
 	w.input.actionEpoch = 1

@@ -976,7 +976,9 @@ type treeStore struct {
 	verifyWindowActive       bool
 	verifySourceTree         *treeStore
 	verifyMainToRef          map[NodeID]NodeID
+	verifyFocusNodeID        NodeID
 	verifyFocusVisible       bool
+	focusWithinChain         []NodeID
 	verifyNoAnimClock        bool
 	verifyInsets             WindowInsets
 	verifyMotionMode         platform.MotionMode

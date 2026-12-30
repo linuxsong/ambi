@@ -148,6 +148,9 @@ func preparePartSpec(scope, inst PartStyle, flags PartStyleFlags) *styleSpec {
 
 func mergePartStates(dst, src *stateStyleTable, skipHover, skipActive, skipDisabled bool) bool {
 	merged := !skipHover && mergePartSlot(&dst.hover, src.hover)
+	if mergePartSlot(&dst.focusWithin, src.focusWithin) {
+		merged = true
+	}
 	if mergePartSlot(&dst.focus, src.focus) {
 		merged = true
 	}

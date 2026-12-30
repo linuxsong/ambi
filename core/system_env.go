@@ -917,7 +917,7 @@ func applyNumberPreferences(plat platform.Platform, l Locale) Locale {
 	np := reader.NumberPreferences()
 	l.DecimalSeparator = np.DecimalSeparator
 	l.GroupingSeparator = np.GroupingSeparator
-	l.numberGrouping = np.Grouping
+	l.NumberGrouping = numberGroupingFromPlatform(np.Grouping)
 	l.sourceRegionalFormat = l.RegionalFormat
 	l.hasNumberSource = true
 	return l

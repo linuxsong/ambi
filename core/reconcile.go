@@ -1264,6 +1264,10 @@ func syncNodeInteract(
 		ic.onContextMenu = elemInteract.onContextMenu
 		ic.onKeyDown = elemInteract.onKeyDown
 		ic.onWheel = elemInteract.onWheel
+		ic.onFocus = elemInteract.onFocus
+		ic.onBlur = elemInteract.onBlur
+		ic.onTextInput = elemInteract.onTextInput
+		ic.onPaste = elemInteract.onPaste
 		ic.actionCall = elemInteract.actionCall
 		ic.declaredAction = elemInteract.declaredAction
 		if len(elemInteract.actionHandlers) == 0 {
@@ -1279,6 +1283,10 @@ func syncNodeInteract(
 		ic.onContextMenu = nil
 		ic.onKeyDown = nil
 		ic.onWheel = nil
+		ic.onFocus = nil
+		ic.onBlur = nil
+		ic.onTextInput = nil
+		ic.onPaste = nil
 		ic.actionCall = nil
 		ic.declaredAction = nil
 		ic.actionHandlers = nil
@@ -1717,11 +1725,15 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		if paintRemoved || oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS) {
 			t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 		}
+		prevRingMode := oldRS.focusRingMode()
 		n.declaredStyle = nextDecl
 		if n.cold != nil {
 			n.cold.styleChain = styleChain{}
 			n.cold.paintBindings = nil
 			clearNodePaintSub(t, n)
+		}
+		if prevRingMode != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
 		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
@@ -1756,6 +1768,9 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 		markNodePaintSubDirty(n)
 	}
 	if declChanged || chainChanged || paintRemoved {
+		if oldRS.focusRingMode() != newRS.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			t.markFocusWithinAncestorsRingDirty(n.parentPtr)
+		}
 		t.markStyleDiffDirty(n, oldRS, oldHasRaw, oldRaw, newRS, newHasRaw, newRaw, paintRemoved)
 		return
 	}

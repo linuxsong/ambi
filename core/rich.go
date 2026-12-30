@@ -1105,11 +1105,11 @@ func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
 	return ink
 }
 
-func textLinkSummaryBounds(n *RenderNode, nodeTheme *Theme, focusVisible bool) (ink, hit Rect) {
+func textLinkSummaryBounds(t *treeStore, focusID NodeID, focusVisible bool, n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
 	if n.cold == nil || n.cold.textLink == nil {
 		return Rect{}, Rect{}
 	}
-	showFocus := focusRingVisibleFor(n, nodeTheme, focusVisible)
+	showFocus := focusRingVisibleFor(t, focusID, focusVisible, n, nodeTheme)
 	for _, r := range n.cold.textLink.hits {
 		hit = hit.Union(r)
 		if showFocus {
@@ -1166,7 +1166,7 @@ func linkNodeForSpan(n *RenderNode, sp TextSpan) *RenderNode {
 }
 
 func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, nodeTheme *Theme) {
-	if !focusRingVisibleFor(n, nodeTheme, p.focusVisible()) || n.cold == nil || n.cold.textLink == nil {
+	if !focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) || n.cold == nil || n.cold.textLink == nil {
 		return
 	}
 	focusCol := toSceneColor(nodeTheme.Focus.Resolve(nodeTheme))
@@ -1182,11 +1182,12 @@ func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, 
 func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, richPaintExtent Rect) {
 	redactLogical := n.bounds.Union(richPaintExtent)
 	focusVis := p.focusVisible()
+	focusID := p.focusNodeID()
 	for _, ch := range n.children {
 		if ch == nil || ch.kind != kindTextLink || ch.flags&(flagDead|flagHidden) != 0 {
 			continue
 		}
-		if !focusRingVisibleFor(ch, nodeTheme, focusVis) || ch.cold == nil || ch.cold.textLink == nil {
+		if !focusRingVisibleFor(p.tree, focusID, focusVis, ch, nodeTheme) || ch.cold == nil || ch.cold.textLink == nil {
 			continue
 		}
 		for _, r := range ch.cold.textLink.hits {

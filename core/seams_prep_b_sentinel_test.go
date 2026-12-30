@@ -63,7 +63,7 @@ var (
 	_ func(int) bool = core.IsComparable[int]
 
 	// Group 13 (P13): StyleBuilder.FocusRing.
-	_ func(*core.StyleBuilder, bool) *core.StyleBuilder = (*core.StyleBuilder).FocusRing
+	_ func(*core.StyleBuilder, core.FocusRingMode) *core.StyleBuilder = (*core.StyleBuilder).FocusRing
 
 	// Group 14 (P15): SingleSlot.
 	_ func(core.Element) (core.Element, bool) = core.SingleSlot

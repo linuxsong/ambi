@@ -71,14 +71,21 @@ func (p *framePipeline) stageUnmountNodes(nodes []*RenderNode) {
 	if p == nil || p.tree == nil || len(nodes) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	for _, u := range nodes {
 		if u == nil || u.flags&flagDead != 0 {
 			continue
+		}
+		if u.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
 		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(u, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
 		}
 		markNodeDead(p.tree, u)
+	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
 	}
 }
 
@@ -86,6 +93,7 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	if p == nil || p.tree == nil || len(roots) == 0 {
 		return
 	}
+	unmountedFocusWithin := false
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 {
@@ -94,6 +102,9 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 		for _, ch := range slices.Backward(n.children) {
 			walk(ch)
 		}
+		if n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
+			unmountedFocusWithin = true
+		}
 		if !p.verifyOnly {
 			classifyUnmountSlot(n, &p.lifecycle.unmountSlots, &p.lifecycle.discardSlots)
 		}
@@ -101,6 +112,9 @@ func (p *framePipeline) stageSubtreeUnmount(roots []*RenderNode) {
 	}
 	for _, r := range slices.Backward(roots) {
 		walk(r)
+	}
+	if unmountedFocusWithin {
+		p.syncFocusWithinChainIfNeeded()
 	}
 }
 
@@ -208,6 +222,7 @@ func (p *framePipeline) recoverBoundaryTx(
 			p.tree.commitLiveTextFieldHosts(p.tree.rootNode())
 			p.tree.commitLiveScrollControllers(p.tree.rootNode())
 		}
+		p.syncFocusWithinChainIfNeeded()
 	}()
 	if fbErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); fbErr != nil {
 		return fbErr

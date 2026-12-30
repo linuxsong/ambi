@@ -46,17 +46,13 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 	t.Run("regional_pairing_WithRegionalFormat_separators_grouping_and_linux_LC_NUMERIC", func(t *testing.T) {
 		wed := time.Wednesday
 		invalidWD := time.Weekday(99)
-		pat32 := platform.NumberGrouping{
-			Kind:       platform.NumberGroupingPattern,
-			Sizes:      [8]uint8{3, 2},
-			Count:      2,
-			RepeatLast: true,
+		pat32, ok32 := NewNumberGrouping(true, 3, 2)
+		if !ok32 {
+			t.Fatal("NewNumberGrouping(true, 3, 2) failed")
 		}
-		pat4 := platform.NumberGrouping{
-			Kind:       platform.NumberGroupingPattern,
-			Sizes:      [8]uint8{4},
-			Count:      1,
-			RepeatLast: true,
+		pat4, ok4 := NewNumberGrouping(true, 4)
+		if !ok4 {
+			t.Fatal("NewNumberGrouping(true, 4) failed")
 		}
 
 		// OS-paired locale with custom separators, custom grouping, date prefs.
@@ -69,7 +65,7 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 			GroupingSeparator:    "'",
 			sourceRegionalFormat: "de-DE",
 			hasNumberSource:      true,
-			numberGrouping:       pat4,
+			NumberGrouping:       pat4,
 		}
 		if got := base.ResolvedFirstWeekday(); got != time.Wednesday {
 			t.Fatalf("ResolvedFirstWeekday = %v, want Wednesday", got)
@@ -83,8 +79,8 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 		if got := base.ResolvedGroupingSeparator(); got != "'" {
 			t.Fatalf("ResolvedGroupingSeparator = %q, want '", got)
 		}
-		if nf := base.resolveNumberFormat(); nf.groupingPattern != pat4 {
-			t.Fatalf("groupingPattern = %+v, want %+v", nf.groupingPattern, pat4)
+		if nf := base.ResolvedNumberFormat(); nf.Grouping != pat4 || !nf.CustomGrouping {
+			t.Fatalf("ResolvedNumberFormat = %+v, want Grouping=%+v CustomGrouping=true", nf, pat4)
 		}
 
 		// Direct RegionalFormat mutation drops OS number settings (separators + grouping),
@@ -99,8 +95,8 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 			t.Fatalf("direct RegionalFormat mutation did not drop OS number separators: dec=%q grp=%q",
 				mutated.ResolvedDecimalSeparator(), mutated.ResolvedGroupingSeparator())
 		}
-		if nf := mutated.resolveNumberFormat(); nf.groupingPattern == pat4 {
-			t.Fatalf("direct RegionalFormat mutation did not drop OS grouping pattern: %+v", nf.groupingPattern)
+		if nf := mutated.ResolvedNumberFormat(); nf.Grouping == pat4 || nf.CustomGrouping {
+			t.Fatalf("direct RegionalFormat mutation did not drop OS grouping pattern: %+v", nf)
 		}
 
 		// WithRegionalFormat clears all overrides and pairing fields and deep-copies Languages.
@@ -112,48 +108,48 @@ func TestLocalePairingAutoDirHeadlessSeedAndCallbackIsolation(t *testing.T) {
 		if switched.FirstWeekday != nil || switched.HourCycle != HourCycleDefault ||
 			switched.DecimalSeparator != "" || switched.GroupingSeparator != "" ||
 			switched.hasNumberSource || switched.sourceRegionalFormat != "" ||
-			switched.numberFormatRegion != "" || switched.numberGrouping != (platform.NumberGrouping{}) {
+			switched.numberFormatRegion != "" || switched.NumberGrouping != (NumberGrouping{}) {
 			t.Fatalf("WithRegionalFormat left stale fields: %+v", switched)
 		}
 		if switched.ResolvedDecimalSeparator() != "." || switched.ResolvedGroupingSeparator() != "," {
 			t.Fatalf("en-IN separators = (%q, %q), want (., ,)",
 				switched.ResolvedDecimalSeparator(), switched.ResolvedGroupingSeparator())
 		}
-		if nf := switched.resolveNumberFormat(); !nf.cldrThreeTwo || nf.groupingPattern != pat32 {
+		if nf := switched.ResolvedNumberFormat(); nf.CustomGrouping || nf.Grouping != pat32 {
 			t.Fatalf("en-IN CLDR 3-2 grouping mismatch: %+v", nf)
 		}
 
-		// Overriding en-IN with a different valid grouping clears cldrThreeTwo; matching keeps it; disabled clears it.
+		// Overriding en-IN with a different valid grouping sets CustomGrouping; matching keeps it false; disabled sets it true.
 		inPat4 := switched
-		inPat4.numberGrouping = pat4
-		if nf := inPat4.resolveNumberFormat(); nf.cldrThreeTwo || nf.groupingPattern != pat4 {
+		inPat4.NumberGrouping = pat4
+		if nf := inPat4.ResolvedNumberFormat(); !nf.CustomGrouping || nf.Grouping != pat4 {
 			t.Fatalf("en-IN custom pat4 = %+v", nf)
 		}
 		inSame := switched
-		inSame.numberGrouping = pat32
-		if nf := inSame.resolveNumberFormat(); !nf.cldrThreeTwo || nf.groupingPattern != pat32 {
+		inSame.NumberGrouping = pat32
+		if nf := inSame.ResolvedNumberFormat(); nf.CustomGrouping || nf.Grouping != pat32 {
 			t.Fatalf("en-IN matching pat32 = %+v", nf)
 		}
 		inDisabled := switched
-		inDisabled.numberGrouping = platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}
-		if nf := inDisabled.resolveNumberFormat(); nf.cldrThreeTwo || nf.groupingPattern.Kind != platform.NumberGroupingDisabled {
+		inDisabled.NumberGrouping = DisabledNumberGrouping()
+		if nf := inDisabled.ResolvedNumberFormat(); !nf.CustomGrouping || !nf.Grouping.Disabled() {
 			t.Fatalf("en-IN disabled grouping = %+v", nf)
 		}
 		// Invalid grouping patterns fall back to CLDR.
-		for _, bad := range []platform.NumberGrouping{
-			{Kind: platform.NumberGroupingUnset, Count: 1, Sizes: [8]uint8{3}},
-			{Kind: platform.NumberGroupingPattern, Count: 0},
-			{Kind: platform.NumberGroupingPattern, Count: 9, Sizes: [8]uint8{3, 3, 3, 3, 3, 3, 3, 3}},
-			{Kind: platform.NumberGroupingPattern, Count: 1, Sizes: [8]uint8{0}},
-			{Kind: platform.NumberGroupingPattern, Count: 1, Sizes: [8]uint8{10}},
+		for _, bad := range []NumberGrouping{
+			{kind: numberGroupingUnset, count: 1, sizes: [8]uint8{3}},
+			{kind: numberGroupingPattern, count: 0},
+			{kind: numberGroupingPattern, count: 9, sizes: [8]uint8{3, 3, 3, 3, 3, 3, 3, 3}},
+			{kind: numberGroupingPattern, count: 1, sizes: [8]uint8{0}},
+			{kind: numberGroupingPattern, count: 1, sizes: [8]uint8{10}},
 		} {
 			if validNumberGrouping(bad) {
 				t.Fatalf("validNumberGrouping(%+v) = true, want false", bad)
 			}
 			loc := switched
-			loc.numberGrouping = bad
-			if nf := loc.resolveNumberFormat(); nf.groupingPattern != pat32 {
-				t.Fatalf("invalid grouping %+v did not fall back to CLDR: got %+v", bad, nf.groupingPattern)
+			loc.NumberGrouping = bad
+			if nf := loc.ResolvedNumberFormat(); nf.Grouping != pat32 {
+				t.Fatalf("invalid grouping %+v did not fall back to CLDR: got %+v", bad, nf.Grouping)
 			}
 		}
 
@@ -692,11 +688,9 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			t.Fatalf("encodeLocaleToBridgeDTO(bad) = %+v", got)
 		}
 		thu := time.Thursday
-		valid8 := platform.NumberGrouping{
-			Kind:       platform.NumberGroupingPattern,
-			Sizes:      [8]uint8{3, 2, 1, 2, 3, 2, 1, 9},
-			Count:      8,
-			RepeatLast: true,
+		valid8, ok8 := NewNumberGrouping(true, 3, 2, 1, 2, 3, 2, 1, 9)
+		if !ok8 {
+			t.Fatal("NewNumberGrouping 8-entry pattern failed")
 		}
 		src := Locale{
 			Languages:            []string{"de-DE"},
@@ -708,19 +702,19 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			sourceRegionalFormat: "de-DE",
 			numberFormatRegion:   "C",
 			hasNumberSource:      true,
-			numberGrouping:       valid8,
+			NumberGrouping:       valid8,
 		}
 		dto := encodeLocaleToBridgeDTO(&src)
 		if round := decodeLocaleFromBridgeDTO(dto); !localeEqual(round, src) {
 			t.Fatalf("bridge round-trip mismatch: got %+v, want %+v", round, src)
 		}
 		// Disabled grouping and invalid grouping encode safely.
-		dis := Locale{HourCycle: HourCycle12, numberGrouping: platform.NumberGrouping{Kind: platform.NumberGroupingDisabled}}
-		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(dis)); dec.HourCycle != HourCycle12 || dec.numberGrouping.Kind != platform.NumberGroupingDisabled {
+		dis := Locale{HourCycle: HourCycle12, NumberGrouping: DisabledNumberGrouping()}
+		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(dis)); dec.HourCycle != HourCycle12 || !dec.NumberGrouping.Disabled() {
 			t.Fatalf("disabled grouping round-trip = %+v", dec)
 		}
-		badEnc := Locale{HourCycle: HourCycle(99), numberGrouping: platform.NumberGrouping{Kind: platform.NumberGroupingPattern, Count: 9}}
-		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(badEnc)); dec.HourCycle != HourCycleDefault || dec.numberGrouping.Kind != platform.NumberGroupingUnset {
+		badEnc := Locale{HourCycle: HourCycle(99), NumberGrouping: NumberGrouping{kind: numberGroupingPattern, count: 9}}
+		if dec := decodeLocaleFromBridgeDTO(encodeLocaleToBridgeDTO(badEnc)); dec.HourCycle != HourCycleDefault || !dec.NumberGrouping.IsDefault() {
 			t.Fatalf("invalid enum encode fallback = %+v", dec)
 		}
 		// Invalid DTO enums decode safely without panicking.
@@ -731,7 +725,7 @@ func TestLocaleFontLanguagesMultiWindowAndPreferredRTL(t *testing.T) {
 			{NumberGrouping: corebridge.NumberGroupingDTO{Kind: corebridge.NumberGroupingPattern, Count: 2, Sizes: [8]uint8{9, 10}}},
 		} {
 			dec := decodeLocaleFromBridgeDTO(badDTO)
-			if dec.HourCycle != HourCycleDefault || dec.numberGrouping.Kind != platform.NumberGroupingUnset {
+			if dec.HourCycle != HourCycleDefault || !dec.NumberGrouping.IsDefault() {
 				t.Fatalf("decodeLocaleFromBridgeDTO(%+v) = %+v", badDTO, dec)
 			}
 		}
@@ -1047,16 +1041,16 @@ func TestLocaleR1UnwindSeedPS1FontGateAndEdgeAssertions(t *testing.T) {
 
 		wantDec := viaHelper.ResolvedDecimalSeparator()
 		wantGrp := viaHelper.ResolvedGroupingSeparator()
-		wantNF := viaHelper.resolveNumberFormat()
+		wantNF := viaHelper.ResolvedNumberFormat()
 		if mutSet.ResolvedDecimalSeparator() != wantDec || mutSet.ResolvedGroupingSeparator() != wantGrp ||
-			mutSet.resolveNumberFormat() != wantNF {
+			mutSet.ResolvedNumberFormat() != wantNF {
 			t.Fatalf("App.SetLocale mutated RegionalFormat diverged from WithRegionalFormat: got=%+v want=%+v",
-				mutSet.resolveNumberFormat(), wantNF)
+				mutSet.ResolvedNumberFormat(), wantNF)
 		}
 		if mutHeadless.ResolvedDecimalSeparator() != wantDec || mutHeadless.ResolvedGroupingSeparator() != wantGrp ||
-			mutHeadless.resolveNumberFormat() != wantNF {
+			mutHeadless.ResolvedNumberFormat() != wantNF {
 			t.Fatalf("headless SetSystemLocale mutated RegionalFormat diverged from WithRegionalFormat: got=%+v want=%+v",
-				mutHeadless.resolveNumberFormat(), wantNF)
+				mutHeadless.ResolvedNumberFormat(), wantNF)
 		}
 	})
 }

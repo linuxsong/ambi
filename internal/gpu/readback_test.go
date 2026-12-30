@@ -1684,7 +1684,7 @@ func TestReadbackZeroOverheadWhenDisabled(t *testing.T) {
 	sc, f := buildMotionLikeScene(true)
 	view := webgpu.TextureView(1)
 	draw := func() {
-		if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatal(err)
 		}
 		enc := c.draw.CreateCommandEncoder()

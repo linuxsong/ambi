@@ -54,7 +54,7 @@ func TestNativeEncodingValidation(t *testing.T) {
 	var sc scene.Scene
 	sc.Reset(8, 8, black)
 	sc.AddQuad(scene.Quad{Bounds: scene.Rect{W: 4, H: 4}, Fill: red})
-	if err := c.prepare(&sc, nil, 8, 8, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&sc, nil, 8, 8, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	// Drawing with the BGRA pipelines into an RGBA target fails validation.

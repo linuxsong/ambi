@@ -44,7 +44,7 @@ func (c *Context) setDeviceForTest(d webgpu.Device) {
 
 func prepareFrame(t *testing.T, c *Context, frame *scene.Scene, raster scene.GlyphRasterizer) {
 	t.Helper()
-	if err := c.prepare(frame, raster, frame.Width, frame.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(frame, raster, frame.Width, frame.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -197,7 +197,7 @@ func TestDeviceAtlasResetsWhenEvictionIsNotEnough(t *testing.T) {
 	}
 
 	// One frame that cannot fit even in an empty maximum-size atlas fails...
-	if err := c.prepare(gridScene(f, 40, 50), f, 64, 64, webgpu.TextureFormatRGBA8Unorm); err == nil {
+	if err := c.prepare(gridScene(f, 40, 50), f, 64, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 		t.Fatal("frame with 10 glyphs fit in a 9-glyph atlas")
 	}
 	// ...and the Context stays usable.
@@ -260,7 +260,7 @@ func TestDeviceImageCacheEviction(t *testing.T) {
 	for k := uint64(10); k < 16; k++ {
 		bad := scene.Image{Bounds: scene.Rect{W: 16, H: 16}, Src: solidImage(maxSourceImageDim+1, 1, rgba(red)), Key: k + 100, Opacity: 1}
 		valid := scene.Image{Bounds: scene.Rect{W: 16, H: 16}, Src: solidImage(16, 16, rgba(red)), Key: k, Opacity: 1}
-		if err := c.prepare(imageScene(valid, bad), nil, 64, 64, webgpu.TextureFormatRGBA8Unorm); err == nil {
+		if err := c.prepare(imageScene(valid, bad), nil, 64, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 			t.Fatalf("error frame k=%d unexpectedly succeeded", k)
 		}
 		if got := c.Stats().ImageCacheBytes; got > uint64(2*size) {
@@ -306,7 +306,7 @@ func TestDeviceMaskPageBudget(t *testing.T) {
 	frame("one mask", keys(0, 1), 0, 1, n-1)
 	// More masks than max pages hold fail the frame.
 	c.maskCache.max = 1
-	if err := c.prepare(keys(0, maskPageSlots+1), nil, 64, 64, webgpu.TextureFormatRGBA8Unorm); err == nil {
+	if err := c.prepare(keys(0, maskPageSlots+1), nil, 64, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err == nil {
 		t.Error("masks beyond max pages: no error")
 	}
 	// Context remains usable under unchanged max=1 when a subsequent scene draws

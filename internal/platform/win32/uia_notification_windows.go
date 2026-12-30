@@ -204,7 +204,7 @@ func (b *uiaBridge) flushNextAnnouncement() {
 		b.announce.clearQueue()
 		return
 	}
-	if b.announce.canUsePrimary(uiaHasNotificationEvent()) {
+	if b.announce.canUsePrimary() && uiaHasNotificationEvent() {
 		step, ok := b.announce.pop()
 		if !ok {
 			return

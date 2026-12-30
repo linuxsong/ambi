@@ -162,19 +162,19 @@ func TestUIAAnnounceStateLifecycle(t *testing.T) {
 
 	// Primary fallback transition respects clearGen and keeps forceFallback sticky.
 	var primary uiaAnnounceState
-	if primary.canUsePrimary(false) || !primary.canUsePrimary(true) {
-		t.Fatalf("initial canUsePrimary unexpected: false=%v true=%v", primary.canUsePrimary(false), primary.canUsePrimary(true))
+	if !primary.canUsePrimary() {
+		t.Fatal("initial canUsePrimary must be true")
 	}
 	primary.enqueue("B", false)
 	staleGen := primary.clearGen
 	primary.clearQueue()
 	primary.handlePrimaryNotImpl(uiaAnnouncement{message: "Stale", assertive: true}, staleGen)
-	if primary.canUsePrimary(true) || primary.hasPending() {
-		t.Fatalf("handlePrimaryNotImpl with stale gen unexpected: canUse=%v pending=%v", primary.canUsePrimary(true), primary.hasPending())
+	if primary.canUsePrimary() || primary.hasPending() {
+		t.Fatalf("handlePrimaryNotImpl with stale gen unexpected: canUse=%v pending=%v", primary.canUsePrimary(), primary.hasPending())
 	}
 	primary.enqueue("Later", false)
 	primary.handlePrimaryNotImpl(uiaAnnouncement{message: "Requeue", assertive: true}, primary.clearGen)
-	if primary.canUsePrimary(true) {
+	if primary.canUsePrimary() {
 		t.Fatal("forceFallback must stay sticky after handlePrimaryNotImpl")
 	}
 	requeued, ok := primary.pop()

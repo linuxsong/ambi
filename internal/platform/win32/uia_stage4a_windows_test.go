@@ -799,8 +799,12 @@ func TestWin32UIAStage4APrimaryReentrancyAndENotImpl(t *testing.T) {
 		defer runtime.UnlockOSThread()
 		p, w, b, cleanup := newHarness(t)
 		defer cleanup()
-		var primaryCalls int
+		var availCalls, primaryCalls int
 		var regions []string
+		uiaNotificationEventAvailableFn = func() bool {
+			availCalls++
+			return true
+		}
 		uiaRaiseNotificationEventFn = func(_ uintptr, _, _ int32, _, _ string) uint32 {
 			primaryCalls++
 			return uiaENotImpl
@@ -819,9 +823,19 @@ func TestWin32UIAStage4APrimaryReentrancyAndENotImpl(t *testing.T) {
 		p.axFlushPosted = false
 		p.flushAccessibility()
 		want := []string{"A", "B"}
-		if primaryCalls != 1 || !b.announce.forceFallback || !slices.Equal(regions, want) {
-			t.Fatalf("ENotImplWithoutClearRequeuesFront unexpected: primary=%d force=%v regions=%v want=%v",
-				primaryCalls, b.announce.forceFallback, regions, want)
+		if availCalls != 1 || primaryCalls != 1 || !b.announce.forceFallback || !slices.Equal(regions, want) {
+			t.Fatalf("ENotImplWithoutClearRequeuesFront unexpected: avail=%d primary=%d force=%v regions=%v want=%v",
+				availCalls, primaryCalls, b.announce.forceFallback, regions, want)
+		}
+		// Subsequent flush after forceFallback=true must short-circuit before probing availability.
+		if res := w.Announce("C", false); res != platform.AnnounceDelivered {
+			t.Fatalf("Announce(C) = %v", res)
+		}
+		p.axFlushPosted = false
+		p.flushAccessibility()
+		if availCalls != 1 || primaryCalls != 1 || !slices.Equal(regions, []string{"A", "B", "C"}) {
+			t.Fatalf("sticky forceFallback failed to short-circuit probe: avail=%d primary=%d regions=%v",
+				availCalls, primaryCalls, regions)
 		}
 		w.Close()
 		p.flushPendingDestroys()

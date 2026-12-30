@@ -58,8 +58,8 @@ func (s *uiaAnnounceState) pushFront(item uiaAnnouncement) {
 	s.queue[0] = item
 }
 
-func (s *uiaAnnounceState) canUsePrimary(hasNative bool) bool {
-	return !s.forceFallback && hasNative
+func (s *uiaAnnounceState) canUsePrimary() bool {
+	return !s.forceFallback
 }
 
 func (s *uiaAnnounceState) handlePrimaryNotImpl(step uiaAnnouncement, gen uint32) {

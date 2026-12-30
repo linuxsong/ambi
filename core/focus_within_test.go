@@ -763,4 +763,143 @@ func TestFocusWithinGlobalKeyReparentErrorBoundaryOverflowAndDeepChain(t *testin
 			t.Fatal("opacityCrossZero early return did not dirty FocusRingWithin ancestor")
 		}
 	})
+
+	t.Run("r2_nested_error_boundary_paint_cascade_single_frame_and_modal_fault_close_unmount", func(t *testing.T) {
+		// 1. Nested ErrorBoundary paint cascade: inner fallback panics so recoverBoundaryTx returns fbErr,
+		//    leaving focusWithinClearedInPaint sticky so the enclosing outer recovery restarts cleanly
+		//    on the VERY FIRST published frame (without calling Settle).
+		paintBoom := NewState(false)
+		withinBg := RGB(0x2277bb)
+		outerRef, itemRef, canvasRef := NewRef(), NewRef(), NewRef()
+		hcCasc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               140,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(*Cx) Element {
+				return Div().ID("cascOuter").Ref(outerRef).
+					Style(NewStyle().Width(180).Height(80).Background(ColorSurface).
+						FocusRing(FocusRingWithin).
+						FocusWithin(NewStyle().Background(withinBg).Build()).Build()).
+					Children(ErrorBoundary(
+						func(*Cx) Element {
+							return ErrorBoundary(
+								func(*Cx) Element {
+									return Div().ID("cascItem").Ref(itemRef).Focusable(true).
+										Style(NewStyle().Width(60).Height(30).FocusRing(FocusRingNone).Build()).
+										Children(Canvas(func(*Painter) {
+											if paintBoom.Peek() {
+												panic(errors.New("r2-inner-paint-boom"))
+											}
+										}).Ref(canvasRef).Style(NewStyle().Width(20).Height(20).Build()))
+								},
+								func(error, func()) Element {
+									panic(errors.New("r2-inner-fallback-boom"))
+								},
+							)
+						},
+						func(error, func()) Element {
+							return Div().ID("cascOuterFb").Style(NewStyle().Width(60).Height(30).Build())
+						},
+					))
+			}),
+		})
+		defer hcCasc.Close()
+		hcCasc.Frame()
+		hcCasc.Focus(uint64(itemRef.NodeID()))
+		hcCasc.Settle()
+
+		treeCasc := hcCasc.win.pipeline.tree
+		thCasc := hcCasc.app.Theme()
+		outerCasc := treeCasc.arena.resolve(outerRef.NodeID())
+		if outerCasc.flags&flagHasFocusWithin == 0 || !hasOuterFocusRingQuad(hcCasc.win.pipeline.render.presentedScene(), outerCasc.bounds, thCasc.Focus, thCasc) {
+			t.Fatal("expected FocusWithin and outer ring before nested paint cascade panic")
+		}
+
+		paintBoom.Set(true)
+		treeCasc.markDirty(treeCasc.arena.resolve(canvasRef.NodeID()), dirtyPaint)
+		hcCasc.Frame() // Single published frame only; do NOT call Settle().
+		if outerCasc.flags&flagHasFocusWithin != 0 || len(treeCasc.focusWithinChain) != 0 {
+			t.Fatalf("nested paint cascade left stale focusWithinChain=%v flags=%#x", treeCasc.focusWithinChain, outerCasc.flags)
+		}
+		if rs, ok := outerCasc.effectiveResolvedStyle(); !ok || rs.bg != ColorSurface.Resolve(thCasc) {
+			t.Fatalf("nested paint cascade left stale FocusWithin bg=%+v, want %+v", rs.bg, ColorSurface.Resolve(thCasc))
+		}
+		if outerCasc.inkBounds != outerCasc.bounds {
+			t.Fatalf("nested paint cascade left expanded inkBounds=%+v bounds=%+v", outerCasc.inkBounds, outerCasc.bounds)
+		}
+		if hasOuterFocusRingQuad(hcCasc.win.pipeline.render.presentedScene(), outerCasc.bounds, thCasc.Focus, thCasc) {
+			t.Fatal("nested paint cascade left stale outer ring quad on first published frame")
+		}
+		if err := hcCasc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after nested paint cascade failed: %v", err)
+		}
+
+		// 2. Modal Overlay fault-close button focused -> overlay recovers and removes closeBtn via
+		//    stageSubtreeUnmount -> focusWithinChain clears immediately and passes VerifyIncremental.
+		recoverModal := NewState(false)
+		hcModal := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(*Cx) Element {
+				return Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(ocx *Cx) Element {
+						if recoverModal.Get(ocx) {
+							return Div().ID("recovered").Focusable(true).
+								Style(NewStyle().Width(100).Height(40).Build())
+						}
+						return ErrorBoundary(
+							func(*Cx) Element { panic("r2-modal-fault") },
+							func(error, func()) Element { return Div().Style(NewStyle().Width(60).Height(30).Build()) },
+						)
+					},
+				})
+			}),
+		})
+		defer hcModal.Close()
+		hcModal.Frame()
+		treeModal := hcModal.win.pipeline.tree
+		if len(treeModal.overlays) != 1 {
+			t.Fatalf("expected 1 modal overlay, got %d", len(treeModal.overlays))
+		}
+		ovCold := treeModal.arena.resolve(treeModal.overlays[0]).overlayCold()
+		if ovCold == nil || !ovCold.faultCloseID.Valid() {
+			t.Fatalf("expected modal faultCloseID, got %+v", ovCold)
+		}
+		closeID := ovCold.faultCloseID
+		hcModal.Focus(uint64(closeID))
+		hcModal.Settle()
+		if len(treeModal.focusWithinChain) == 0 || treeModal.focusWithinChain[0] != closeID {
+			t.Fatalf("expected focusWithinChain to contain faultCloseID %d, got %v", closeID, treeModal.focusWithinChain)
+		}
+		recoverModal.Set(true)
+		hcModal.Frame()
+		if ovCold.faultCloseID.Valid() {
+			t.Fatalf("expected modal faultCloseID cleared after recovery, got %d", ovCold.faultCloseID)
+		}
+		for _, id := range treeModal.focusWithinChain {
+			if id == closeID {
+				t.Fatalf("modal fault-close unmount left stale closeID %d in focusWithinChain: %v", closeID, treeModal.focusWithinChain)
+			}
+		}
+		hcModal.Settle()
+		if err := hcModal.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after modal fault-close removal failed: %v", err)
+		}
+
+		// 3. Direct stageUnmountNodes source check for flat unmounted list carrying flagHasFocusWithin.
+		flatTree := newTreeStore(NewApp())
+		flatPipe := newFramePipeline(flatTree, nil)
+		flatPipe.verifyOnly = true
+		flatNode := flatTree.arena.alloc()
+		flatNode.flags |= flagHasFocusWithin
+		flatTree.focusWithinChain = []NodeID{flatNode.id}
+		flatPipe.stageUnmountNodes([]*RenderNode{flatNode})
+		if len(flatTree.focusWithinChain) != 0 {
+			t.Fatalf("stageUnmountNodes did not clear focusWithinChain: %v", flatTree.focusWithinChain)
+		}
+	})
 }

@@ -192,17 +192,13 @@ func (w *Window) setActive(active bool) {
 	w.active = active
 	var activeBatchTok activeUIAppToken
 	hasActiveBatch := false
-	activeBatchCompleted := false
 	if w.env != nil && w.env.active.value != active {
 		if w.app != nil && w.env.active.src.subs.len() > 0 {
 			activeBatchTok = w.app.beginBatch()
 			hasActiveBatch = true
 			defer func() {
 				if hasActiveBatch {
-					w.app.endBatch(activeBatchCompleted, activeBatchTok)
-					if activeBatchCompleted {
-						w.app.flushOverflowStateWakes()
-					}
+					w.app.endBatch(false, activeBatchTok)
 				}
 			}()
 		}
@@ -237,7 +233,6 @@ func (w *Window) setActive(active bool) {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		if hasActiveBatch {
-			activeBatchCompleted = true
 			hasActiveBatch = false
 			w.app.endBatch(true, activeBatchTok)
 			w.app.flushOverflowStateWakes()
@@ -249,7 +244,6 @@ func (w *Window) setActive(active bool) {
 		}
 		w.wakeIfNeedsNextFrame()
 		if hasActiveBatch {
-			activeBatchCompleted = true
 			hasActiveBatch = false
 			w.app.endBatch(true, activeBatchTok)
 			w.app.flushOverflowStateWakes()

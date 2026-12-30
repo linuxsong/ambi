@@ -48,67 +48,68 @@ func (rb *renderBridge) swap() {
 }
 
 type framePipeline struct {
-	win                     *Window
-	tree                    *treeStore
-	rootEl                  Element
-	lifecycle               lifecycleHub
-	dirtyScrollPrev         []NodeID
-	dirtyPinnedPrev         []NodeID
-	pinnedRowSyncCalls      uint64
-	lastPinnedSemScale      float32
-	layoutScratch           []layout.NodeID
-	ovScratch               overlayScratch
-	overflowCommit          overflowCommitScratch
-	fonts                   *text.FontSystem
-	render                  renderBridge
-	scrollbar               scrollbarPaintState
-	canvasImages            canvasImageTracker
-	paths                   *pathCache
-	pendingCheckPanic       *pendingCheckPanic
-	pendingCanvasSubLog     []*nodeSubscriber
-	pendingCanvasAnimLog    []NodeID
-	pendingCanvasDelayLog   []canvasDelayEntry
-	pendingDrawnCanvasLog   []NodeID
-	drawnCanvasIDs          map[NodeID]struct{}
-	nextDrawnCanvasIDs      map[NodeID]struct{}
-	pendingCanvasRecordings []pendingCanvasRec
-	committedCanvasTape     map[string]*canvasSceneRecording
-	verifyCanvasAnimIDs     map[NodeID]struct{}
-	verifyCanvasDelayWakes  map[NodeID]time.Time
-	canvasPaintTxActive     bool
-	counters                corebridge.FrameCounters
-	paintRC                 paintReadCtx
-	styleScratch            resolvedStyle
-	viewWidth               float32
-	viewHeight              float32
-	viewScale               float32
-	physWidth               int
-	physHeight              int
-	now                     time.Time
-	lastFrameNow            time.Time
-	hasCommittedFrame       bool
-	manualClock             bool
-	verifyIncremental       bool
-	oracle                  *frameOracleRun
-	lastVerifyErr           error
-	layoutScale             float32
-	lastWidth               float32
-	lastHeight              float32
-	lastScale               float32
-	lastPhysW               int
-	lastPhysH               int
-	lastPaintedSelSig       uint64
-	paintPhys               physEffectState
-	verifyOnly              bool
-	producingFrame          bool
-	layoutResetInPaint      bool
-	overlayUnmountedInPaint bool
-	pendingBindingsSync     bool
-	frameRecoveryRounds     uint8
-	publishScratch          framePublishScratch
-	styleTx                 styleFrameTx
-	overlayTx               overlayPublishTx
-	beforePublishStepHook   func(int)
+	win                       *Window
+	tree                      *treeStore
+	rootEl                    Element
+	lifecycle                 lifecycleHub
+	dirtyScrollPrev           []NodeID
+	dirtyPinnedPrev           []NodeID
+	pinnedRowSyncCalls        uint64
+	lastPinnedSemScale        float32
+	layoutScratch             []layout.NodeID
+	ovScratch                 overlayScratch
+	overflowCommit            overflowCommitScratch
+	fonts                     *text.FontSystem
+	render                    renderBridge
+	scrollbar                 scrollbarPaintState
+	canvasImages              canvasImageTracker
+	paths                     *pathCache
+	pendingCheckPanic         *pendingCheckPanic
+	pendingCanvasSubLog       []*nodeSubscriber
+	pendingCanvasAnimLog      []NodeID
+	pendingCanvasDelayLog     []canvasDelayEntry
+	pendingDrawnCanvasLog     []NodeID
+	drawnCanvasIDs            map[NodeID]struct{}
+	nextDrawnCanvasIDs        map[NodeID]struct{}
+	pendingCanvasRecordings   []pendingCanvasRec
+	committedCanvasTape       map[string]*canvasSceneRecording
+	verifyCanvasAnimIDs       map[NodeID]struct{}
+	verifyCanvasDelayWakes    map[NodeID]time.Time
+	canvasPaintTxActive       bool
+	counters                  corebridge.FrameCounters
+	paintRC                   paintReadCtx
+	styleScratch              resolvedStyle
+	viewWidth                 float32
+	viewHeight                float32
+	viewScale                 float32
+	physWidth                 int
+	physHeight                int
+	now                       time.Time
+	lastFrameNow              time.Time
+	hasCommittedFrame         bool
+	manualClock               bool
+	verifyIncremental         bool
+	oracle                    *frameOracleRun
+	lastVerifyErr             error
+	layoutScale               float32
+	lastWidth                 float32
+	lastHeight                float32
+	lastScale                 float32
+	lastPhysW                 int
+	lastPhysH                 int
+	lastPaintedSelSig         uint64
+	paintPhys                 physEffectState
+	verifyOnly                bool
+	producingFrame            bool
+	layoutResetInPaint        bool
+	overlayUnmountedInPaint   bool
+	focusWithinClearedInPaint bool
+	pendingBindingsSync       bool
+	frameRecoveryRounds       uint8
+	publishScratch            framePublishScratch
+	styleTx                   styleFrameTx
+	overlayTx                 overlayPublishTx
+	beforePublishStepHook     func(int)
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -1010,6 +1011,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	}
 	p.layoutResetInPaint = false
 	p.overlayUnmountedInPaint = false
+	p.focusWithinClearedInPaint = false
 	p.pendingCheckPanic = nil
 	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
 	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
@@ -1560,6 +1562,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 ) error {
 	const seedMode = seedAllActiveOverlays
 	wasCollapsed := n.flags&flagCollapsed != 0
+	hadFocusWithin := n.flags&(flagHasFocus|flagHasFocusWithin) != 0
 	committed := false
 	defer func() {
 		if committed {
@@ -1579,15 +1582,20 @@ func (p *framePipeline) runFallbackInPaintTx(
 			p.syncVisualParentChildren(vp)
 		}
 		p.syncFocusWithinChainIfNeeded()
+		if hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0 {
+			p.focusWithinClearedInPaint = true
+		}
 	}()
 	appTheme := p.tree.app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	hadOverlay := subtreeContainsOverlay(n)
-	hadFocusWithin := n.flags&(flagHasFocus|flagHasFocusWithin) != 0
 	if hadOverlay {
 		p.overlayUnmountedInPaint = true
 	}
 	if fbErr := p.recoverBoundaryTx(n, err, appTheme, dir, seedMode, nil, tx, nil); fbErr != nil {
+		if hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0 {
+			p.focusWithinClearedInPaint = true
+		}
 		return fbErr
 	}
 	ov := enclosingOverlay(n)
@@ -1603,7 +1611,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	activeSelRestart := tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active
 	modalOrOvRootRestart := ov != nil && (vp == nil || ov.overlayCold().spec.modal)
 	pinnedRestart := vp != nil && vp.kind == kindPinnedRow
-	focusWithinRestart := hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0
+	focusWithinRestart := p.focusWithinClearedInPaint || (hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0)
 	if overlayTopologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart || focusWithinRestart {
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySummary)
 		if pinnedRestart {

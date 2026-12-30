@@ -816,6 +816,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		}
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false
+		p.focusWithinClearedInPaint = false
 		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
 			return p.tree.rootNode()
 		}

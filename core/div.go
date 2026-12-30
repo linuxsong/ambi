@@ -276,6 +276,7 @@ func (d *DivElement) OnFocus(fn func(cx *Cx)) *DivElement {
 }
 
 // OnBlur sets the focus-lost callback for this container; passing nil clears it.
+// Disabling or unmounting the node while focused suppresses OnBlur.
 func (d *DivElement) OnBlur(fn func(cx *Cx)) *DivElement {
 	if d == nil {
 		return nil

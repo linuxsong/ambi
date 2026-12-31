@@ -755,6 +755,16 @@ func TestLineFirstVisualSpan(t *testing.T) {
 		t.Fatal("BiDi range inside single grapheme should return ok=false")
 	}
 
+	// A physical gap between visually adjacent segments ends the span, as in RangeExtents.
+	gapped := Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: 10}, {Cluster: 2, Advance: 5}, {Cluster: 1, Advance: 10}}}
+	for _, rng := range [][2]int{{0, 2}, {0, 1}, {1, 2}} {
+		want := gapped.RangeExtents(rng[0], rng[1])[0]
+		x0, x1, first, last, ok := gapped.FirstVisualSpan(rng[0], rng[1])
+		if !ok || (Extent{x0, x1}) != want || first != rng[0] || last != first+1 {
+			t.Fatalf("gapped %v = (%v,%v,%d,%d,%v), want %+v over one byte", rng, x0, x1, first, last, ok, want)
+		}
+	}
+
 	// D3612 boundary: RTL lines at caretInlineCap (128, stack fast path) and 129 (heap slow path).
 	makeRTL := func(n int) Line {
 		var sb strings.Builder

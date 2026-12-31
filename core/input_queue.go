@@ -10,6 +10,7 @@ import (
 const (
 	maxPendingInputsCap     = 1024
 	maxPendingInputsPerTurn = 64
+	maxFocusSettleFlushes   = 4
 )
 
 type discreteFlushPhase uint8
@@ -597,19 +598,27 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 		return true
 	}
 	flushed = true
-	w.app.Batch(func() {
-		r.flush.phase = flushRunning
-		defer func() {
-			r.flush.phase = flushDraining
-			w.scroll.preInterruptTarget = 0
-		}()
-		w.pipeline.executeFramePipeline(w.app, true)
-	})
-	_ = w.drainAppWork()
-	if w.app != nil {
-		w.app.flushOverflowStateWakes()
+	aborted := false
+	// Effects drained after a pass may move focus again; settle it before the
+	// input is admitted so it never reaches the node being left.
+	for range maxFocusSettleFlushes {
+		w.app.Batch(func() {
+			r.flush.phase = flushRunning
+			defer func() {
+				r.flush.phase = flushDraining
+				w.scroll.preInterruptTarget = 0
+			}()
+			w.pipeline.executeFramePipeline(w.app, true)
+		})
+		_ = w.drainAppWork()
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
+		aborted = r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
+		if aborted || !w.hasPendingFocusSettlement() {
+			break
+		}
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
 	completed = true
 	return !aborted
 }

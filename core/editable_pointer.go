@@ -179,6 +179,7 @@ func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, 
 	// Clear regular Div lastClick so alternating card <-> editable clicks never trigger outer OnDoubleClick.
 	r.lastClick = clickRecord{}
 
+	r.refreshEditableHitLayout(t, target)
 	idx, aff, ok := r.editableDragHitOffset(t, target, ev.Position)
 	if !ok {
 		r.clearEditableClickRecord()
@@ -411,6 +412,29 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
 	}
 	return r.editableHitOffsetInSpace(t, n, hitPos, isLocal)
+}
+
+// refreshEditableHitLayout lays out the current document when the press that is
+// about to be hit-tested first committed a composition whose text no presented
+// layout shows: an InputFilter rewrote it, or its preedit never reached a frame.
+func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode) {
+	ec := n.editableCold()
+	state, preedit, pipe := ec.state, ec.preedit, r.win.pipeline
+	if ec.layoutTextRev == state.textRev || (preedit != nil && preedit.doc == state.text) {
+		return
+	}
+	scale := normalizeScale(t.presentedScale)
+	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	env := pipe.textLayoutEnv(ec.textScaleFixed)
+	if ec.effectiveMultiLine() {
+		_, contentRect, _ := editablePaddingAndContentRect(n)
+		ec.ensureMultiLineLayout(pipe.fonts, editableWrapWidthPx(contentRect.Width, scale), scale, rtl, env)
+		return
+	}
+	ec.ensureSingleLineLayout(pipe.fonts, scale, rtl, env)
+	if preedit != nil {
+		ec.committedScrollX = preedit.committedScrollX
+	}
 }
 
 func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {

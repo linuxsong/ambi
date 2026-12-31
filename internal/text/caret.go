@@ -876,8 +876,14 @@ func (l *Line) FirstVisualSpan(start, end int) (x0, x1 float32, first, last int,
 		slots = append(slots, visualSlot{seg: seg, idx: i})
 	}
 	slices.SortFunc(slots, compareVisualSlot)
+	// Ranks skip one value at every physical gap, such as an interior ellipsis.
+	gaps, reach := 0, slots[0].seg.right
 	for v := range slots {
-		ranks[slots[v].idx] = v
+		if slots[v].seg.left > reach {
+			gaps++
+		}
+		reach = max(reach, slots[v].seg.right)
+		ranks[slots[v].idx] = v + gaps
 	}
 	minR, maxR := ranks[k0], ranks[k0]
 	curX0, curX1 := c.segs[k0].left, c.segs[k0].right
@@ -892,8 +898,8 @@ func (l *Line) FirstVisualSpan(start, end int) (x0, x1 float32, first, last int,
 		}
 		curX0 = min(curX0, c.segs[k].left)
 		curX1 = max(curX1, c.segs[k].right)
-		// Since ranks is a bijection on [0, len(c.segs)), prefix [k0, k] is
-		// visually contiguous without holes iff maxR - minR == k - k0.
+		// Since ranks are distinct and skip a value at every gap, prefix [k0, k]
+		// is visually contiguous without holes iff maxR - minR == k - k0.
 		if maxR-minR == k-k0 {
 			bestX0, bestX1, bestKLast = curX0, curX1, k
 		}

@@ -863,6 +863,16 @@ func (s *countingIMESink) SetTextInput(ti *platform.TextInput) {
 	}
 }
 
+// assertPaintOnlyFrames fails unless every frame since before painted without
+// re-rendering or laying out, so a 0-alloc result cannot come from idle frames.
+func assertPaintOnlyFrames(t *testing.T, hc *headlessCore, before corebridge.FrameCounters, frames uint64) {
+	t.Helper()
+	after := hc.Counters()
+	if after.Paints-before.Paints != frames || after.Renders != before.Renders || after.Layouts != before.Layouts {
+		t.Fatalf("want %d paint-only frames, counters %+v -> %+v", frames, before, after)
+	}
+}
+
 func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	st := NewTextFieldState("hello world")
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -928,12 +938,14 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	}
 
 	// 2. Steady-state single-line composing paint-only frame allocates 0 times.
+	counters := hc.Counters()
 	if allocs := testing.AllocsPerRun(50, func() {
 		hc.win.pipeline.tree.markDirty(node, dirtyPaint)
 		hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 320, 120, 1)
 	}); allocs != 0 {
 		t.Fatalf("steady composing repaint allocated %v allocs/op, want 0", allocs)
 	}
+	assertPaintOnlyFrames(t, hc, counters, 51)
 
 	// 3. Steady-state multi-line composing repaint allocates 0 times.
 	stML := NewTextFieldState("line one\nline two\nline three")
@@ -966,12 +978,14 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	hcML.Frame()
 	hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
 	hcML.Frame()
+	counters = hcML.Counters()
 	if allocs := testing.AllocsPerRun(50, func() {
 		hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
 		hcML.win.pipeline.runSyncFrame(hcML.win.pipeline.rootEl, 320, 180, 1)
 	}); allocs != 0 {
 		t.Fatalf("steady multi-line composing repaint allocated %v allocs/op, want 0", allocs)
 	}
+	assertPaintOnlyFrames(t, hcML, counters, 51)
 }
 
 // #27: TestM14fSteadyZeroAllocsAndStructLocks enforces steady-state 0 allocs/op for

@@ -156,7 +156,8 @@ func (w *Window) flushPostEventsIfSafe() {
 		return
 	}
 	p := w.pipeline
-	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || w.input.flush.phase == flushRunning ||
+		p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
 	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
@@ -325,6 +326,15 @@ func (w *Window) commitDeactivate() {
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
 		w.wakeIfNeedsNextFrame()
+	}
+	if w.input.flush.phase == flushRunning {
+		w.input.retireForFlushAbort()
+		if wasVisibleActive {
+			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+		}
+		w.wakeIfPendingDeferredWork()
+		envBatch.end(true)
+		return
 	}
 	w.input.retireAll(deliveryNotify)
 	if wasVisibleActive {

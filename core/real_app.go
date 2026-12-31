@@ -1129,7 +1129,7 @@ func (w *Window) Activate() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
-	if w.hidden {
+	if w.effectiveHidden() {
 		w.show()
 	}
 	if w.closed {
@@ -1160,7 +1160,7 @@ func (w *Window) Hide() {
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
 	w.hide()
-	if w.closed {
+	if w.closed || !w.effectiveHidden() {
 		return
 	}
 	if pw, permit := w.admitWindowOutbound(); permit == outboundNative {

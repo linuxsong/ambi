@@ -166,15 +166,10 @@ func (w *Window) dispatchTextEvent(s string) {
 		return
 	}
 	if fn := r.resolveLiveEditable(w.focus.nodeID); fn != nil {
-		if fn.cold.editable.spec.ReadOnly {
+		if fn.cold.editable.spec.ReadOnly || w.hasPendingFocusLeaving(fn.id) {
 			return
 		}
-		merge := insertMergeKind(s)
-		if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == fn.cold.editable.state {
-			w.breakActiveCompositionExternal(t, fn.id)
-			merge = editMergeNone
-		}
-		w.applyEditableInsert(t, fn.id, s, merge)
+		w.applyEditableInsert(t, fn.id, s, insertMergeKind(s))
 		return
 	}
 	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasTextInputHandler(divFn) {
@@ -241,6 +236,9 @@ func (w *Window) fireEditableCallbacksWithReveal(t *treeStore, targetID NodeID, 
 	})
 }
 
+// applyEditableEditResult is the shared editing entry point. An accepted edit
+// that does not come from the IME ends the composition on targetID first, so its
+// queued events cannot replay against the replaced document.
 func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) (handled, accepted bool, err error) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
@@ -251,20 +249,24 @@ func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng Text
 		return true, false, nil
 	}
 	state := ec.state
-	oldSel := state.sel
 	multi := ec.spec.LineLimits.isMulti()
 	allowTab := multi || ec.spec.AcceptsTab
-	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab, merge)
+	prep, err := state.prepareFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab)
 	if err != nil {
 		return true, false, err
 	}
-	if !accepted {
+	if !prep.accepted {
 		return true, false, nil
 	}
+	if !w.ime.inIMEEdit && w.ime.comp.active && w.ime.comp.nodeID == targetID {
+		w.breakActiveCompositionExternal(t, targetID)
+		merge = editMergeNone
+	}
+	tChanged, sChanged := state.commitPreparedEdit(prep, merge)
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
 	}
-	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
+	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 	return true, true, nil
 }
 
@@ -814,9 +816,6 @@ func (w *Window) applyEditablePastePayload(t *treeStore, pc pasteContext, clipTe
 	if !isWritableEditableForState(fn, pc.state) {
 		return
 	}
-	if w.ime.comp.active && w.ime.comp.nodeID == fn.id && w.ime.comp.statePtr == pc.state {
-		w.breakActiveCompositionExternal(t, fn.id)
-	}
 	ec := fn.cold.editable
 	if ec.spec.OnPaste != nil {
 		cb := ec.spec.OnPaste
@@ -855,6 +854,7 @@ func (w *Window) applyEditablePasteInsert(t *treeStore, targetID NodeID, clipTex
 	if !prep.accepted {
 		return
 	}
+	w.breakActiveCompositionExternal(t, targetID)
 	tChanged, sChanged := state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)

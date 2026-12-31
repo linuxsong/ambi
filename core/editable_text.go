@@ -954,8 +954,9 @@ func (p *framePipeline) composingNodeID() NodeID {
 // resolveComposingEditable re-resolves the composing node when overlay
 // processing changed whether it may show its preedit: layers resolve their
 // editables before publishOverlayOrder settles activeModalID and ownership, so
-// a modal opened this frame is only visible to canReceiveFocus from here on.
-func (p *framePipeline) resolveComposingEditable(scale float32) {
+// a modal opened this frame is only visible to canReceiveFocus from here on. The
+// overlay layers are already settled, so the dirt this adds to one is settled here.
+func (p *framePipeline) resolveComposingEditable(root *RenderNode, st *presentRestartState) {
 	if !p.hasEditableNodes() {
 		return
 	}
@@ -967,8 +968,12 @@ func (p *framePipeline) resolveComposingEditable(scale float32) {
 	if ec == nil || !ec.resolved || ec.resolvedSig.preeditActive == p.activeIMEView(n).active {
 		return
 	}
-	p.resolveSingleEditable(n, scale)
+	p.resolveSingleEditable(n, st.scale)
 	p.render.visualStale = true
+	if p.settleOverlayEditableReveal(st, n) {
+		clearOverlaySubDirty(root)
+		p.restorePendingOverlayPostLayoutSubDirty()
+	}
 }
 
 func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
@@ -1089,6 +1094,9 @@ func (p *framePipeline) resolveSingleLineEditable(
 		} else {
 			ec.frameScrollX = 0
 		}
+		return
+	}
+	if p.fonts == nil {
 		return
 	}
 	// Preserve committed frameScrollX untouched while computing preedit scroll independently.

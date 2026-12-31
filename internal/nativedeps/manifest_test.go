@@ -162,6 +162,15 @@ func TestNormalizeAndLookup(t *testing.T) {
 	if pkgs, err := ForTarget("darwin-arm64"); err != nil || len(pkgs) != 1 || pkgs[0].Component != ComponentWGPU {
 		t.Errorf("ForTarget(darwin-arm64) = (%+v, %v), want [wgpu]", pkgs, err)
 	}
+	for _, target := range Targets() {
+		if pkg, ok := Lookup(ComponentWGPU, target); !ok || pkg.Optional {
+			t.Errorf("Lookup(wgpu, %s) = (%+v, %v), want ok=true optional=false", target, pkg, ok)
+		}
+	}
+	optWGPU := wgpuPackage("darwin/arm64", "a.zip", "0", 1, "lib/libwgpu_native.dylib", "libwgpu_native.dylib", "0", 1, "0", 1, "0", 1, true)
+	if !optWGPU.Optional {
+		t.Errorf("wgpuPackage(..., optional=true) did not set Optional=true")
+	}
 	if pkg, ok := Lookup(ComponentAccessKit, "darwin/arm64"); !ok || !pkg.Optional {
 		t.Errorf("Lookup(accesskit, darwin/arm64) = (%+v, %v), want ok=true optional=true", pkg, ok)
 	}

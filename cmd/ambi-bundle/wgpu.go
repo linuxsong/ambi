@@ -192,3 +192,157 @@ func shouldStageBundleSidecar(component, relPath string) bool {
 		return false
 	}
 }
+
+type bundleTargetSpec struct {
+	nativeGPUTag string
+}
+
+var supportedBundleTargets = map[string]bundleTargetSpec{
+	"darwin/arm64":  {nativeGPUTag: "ambi_metal_native"},
+	"linux/amd64":   {nativeGPUTag: "ambi_vulkan_native"},
+	"linux/arm64":   {nativeGPUTag: "ambi_vulkan_native"},
+	"windows/amd64": {nativeGPUTag: "ambi_d3d11_native"},
+}
+
+func normalizeBundleTarget(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if !strings.Contains(s, "/") {
+		s = strings.Replace(s, "-", "/", 1)
+	}
+	if _, ok := supportedBundleTargets[s]; !ok {
+		return "", false
+	}
+	return s, true
+}
+
+// wgpuBundlePolicy decouples default wgpu-native library bundling from
+// manifest presence and build-time backend selection tags.
+type wgpuBundlePolicy uint8
+
+const (
+	wgpuUnsupported wgpuBundlePolicy = iota
+	wgpuBundleByDefault
+	wgpuOmitByDefault
+)
+
+const wgpuLegacyBuildTag = "ambi_wgpu_legacy"
+
+var wgpuBundlePolicyForTarget = defaultWGPUBundlePolicy
+
+func defaultWGPUBundlePolicy(target string) wgpuBundlePolicy {
+	norm, ok := normalizeBundleTarget(target)
+	if !ok {
+		return wgpuUnsupported
+	}
+	if _, pinned := nativedeps.Lookup(nativedeps.ComponentWGPU, norm); !pinned {
+		return wgpuUnsupported
+	}
+	switch norm {
+	case "darwin/arm64":
+		// Stage 0B keeps macOS bundling wgpu-native by default.
+		// ADR-139 Stage 1 flips this single line to wgpuOmitByDefault
+		// together with nativedeps manifest Optional: true.
+		return wgpuBundleByDefault
+	case "linux/amd64", "linux/arm64":
+		// Stage 0B keeps Linux bundling wgpu-native by default.
+		// ADR-139 Stage 3 flips this single line to wgpuOmitByDefault
+		// together with nativedeps manifest Optional: true.
+		return wgpuBundleByDefault
+	case "windows/amd64":
+		// Stage 0B keeps Windows bundling wgpu-native by default.
+		// ADR-139 Stage 2 flips this single line to wgpuOmitByDefault
+		// together with nativedeps manifest Optional: true.
+		return wgpuBundleByDefault
+	default:
+		return wgpuUnsupported
+	}
+}
+
+func (s spec) includeWGPU() bool {
+	return s.WGPU != "" && !s.WithoutWGPU
+}
+
+func applyWGPUPolicy(s *spec) error {
+	if s.WithoutWGPU && s.WGPU != "" {
+		return errors.New("-without-wgpu conflicts with -wgpu")
+	}
+	s.buildTags = nil
+	switch wgpuBundlePolicyForTarget(s.Target) {
+	case wgpuBundleByDefault:
+		if s.WithoutWGPU {
+			s.WGPU = ""
+			if targetSpec, ok := supportedBundleTargets[s.Target]; ok && targetSpec.nativeGPUTag != "" {
+				s.buildTags = []string{targetSpec.nativeGPUTag}
+			}
+			return nil
+		}
+		libPath, err := wgpuSource(s.Target, s.WGPU)
+		if err != nil {
+			return err
+		}
+		s.WGPU = libPath
+		return nil
+	case wgpuOmitByDefault:
+		if s.WGPU != "" {
+			libPath, err := wgpuSource(s.Target, s.WGPU)
+			if err != nil {
+				return err
+			}
+			s.WGPU = libPath
+			s.buildTags = []string{wgpuLegacyBuildTag}
+			return nil
+		}
+		// Ignore ambient AMBI_WGPU_LIB and third_party/wgpu when wgpu is
+		// omitted by default.
+		return nil
+	default:
+		if s.WGPU != "" {
+			return fmt.Errorf("-wgpu is not supported on target %s", s.Target)
+		}
+		s.WithoutWGPU = true
+		return nil
+	}
+}
+
+func wgpuSource(target, explicit string) (string, error) {
+	pkg, ok := nativedeps.Lookup(nativedeps.ComponentWGPU, target)
+	if !ok {
+		return "", fmt.Errorf("wgpu-native is not pinned for target %s", target)
+	}
+	libPath := explicit
+	if libPath == "" || libPath == "auto" {
+		libPath = findWGPU(target, pkg.PrimaryFile)
+	}
+	if libPath == "" {
+		return "", fmt.Errorf("%s not found: pass -wgpu, set AMBI_WGPU_LIB or run %s",
+			pkg.PrimaryFile, nativedeps.CLIHint(target, nativedeps.ComponentWGPU))
+	}
+	if _, err := os.Stat(libPath); err != nil {
+		return "", err
+	}
+	return libPath, nil
+}
+
+// findWGPU returns $AMBI_WGPU_LIB when its base name matches the target's library,
+// else third_party/wgpu/<os>-<arch>/<lib> in the working directory or a
+// parent ("" when there is none).
+func findWGPU(target, lib string) string {
+	if p := os.Getenv("AMBI_WGPU_LIB"); p != "" && filepath.Base(p) == lib {
+		return p
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return nativedeps.FindInstalled(cwd, nativedeps.ComponentWGPU, target, lib)
+}
+
+func appendBuildTagsArg(args, tags []string) []string {
+	if len(tags) == 0 {
+		return args
+	}
+	return append(args, "-tags", strings.Join(tags, ","))
+}

@@ -264,6 +264,30 @@ def wait_for_marker(page, logs: list[str], marker: str, timeout_ms: int = 20000,
     raise AssertionError(f"timed out waiting for marker {marker!r} (since={since}); logs={logs}")
 
 
+def wait_for_js_value(page, expr: str, expected, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if last == expected:
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: expected={expected!r}, last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
+def wait_for_js_predicate(page, expr: str, pred, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if pred(last):
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
 def wait_for_terminated(page, timeout_ms: int = 10000) -> tuple[list[dict], int]:
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
@@ -2832,7 +2856,9 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     page.keyboard.press("F1")
     wait_for_marker(page, logs, "SMOKE_J_MOUNTED")
 
-    info = page.evaluate("""() => {
+    wait_for_js_value(
+        page,
+        """() => {
       const layer = document.querySelector('div.ambi-host-layer');
       const f = document.querySelector('iframe.ambi-host-webview');
       if (!layer || !f) return null;
@@ -2846,17 +2872,20 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
         pointerEvents: f.style.pointerEvents,
         inert: Boolean(f.inert),
       };
-    }""")
-    assert info == {
-        "left": "20px",
-        "top": "40px",
-        "width": "260px",
-        "height": "140px",
-        "clipPath": "inset(0px 40px 20px 0px)",
-        "visibility": "visible",
-        "pointerEvents": "auto",
-        "inert": False,
-    }, f"[{label}] unexpected iframe geometry/style: {info}"
+    }""",
+        {
+            "left": "20px",
+            "top": "40px",
+            "width": "260px",
+            "height": "140px",
+            "clipPath": "inset(0px 40px 20px 0px)",
+            "visibility": "visible",
+            "pointerEvents": "auto",
+            "inert": False,
+        },
+        label,
+        "iframe geometry/style",
+    )
 
     for ch in port:
         page.keyboard.press(ch)
@@ -2895,41 +2924,65 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     # HostHidden preserves DOM node while hiding and making it inert.
     page.keyboard.press("F4")
     wait_for_marker(page, logs, "SMOKE_J_HIDDEN")
-    hid = page.evaluate("""() => {
+    wait_for_js_value(
+        page,
+        """() => {
       const f = document.querySelector('iframe.ambi-host-webview');
       return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
-    }""")
-    assert hid == {"vis": "hidden", "pe": "none", "inert": True}, f"[{label}] hidden state mismatch: {hid}"
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True},
+        label,
+        "hidden state",
+    )
 
     page.keyboard.press("F5")
     wait_for_marker(page, logs, "SMOKE_J_SHOWN")
-    shown = page.evaluate("""() => {
+    wait_for_js_value(
+        page,
+        """() => {
       const f = document.querySelector('iframe.ambi-host-webview');
       return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
-    }""")
-    assert shown == {"vis": "visible", "pe": "auto", "inert": False}, f"[{label}] shown state mismatch: {shown}"
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "shown state",
+    )
 
     # Modal coordination via aria-layer hides and marks out-of-modal iframe inert.
     page.evaluate("() => document.querySelector('button.ambi-ax-sentinel')?.click()")
-    page.wait_for_timeout(60)
+    wait_for_js_value(
+        page,
+        "() => Boolean(window.__ambiHostController?.getState?.().ariaActive)",
+        True,
+        label,
+        "aria layer active after sentinel click",
+    )
     page.mouse.click(520, 360)
     page.keyboard.press("F6")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_OPEN")
-    page.wait_for_timeout(60)
-    mod_on = page.evaluate("""() => {
+    wait_for_js_value(
+        page,
+        """() => {
       const f = document.querySelector('iframe.ambi-host-webview');
       return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
-    }""")
-    assert mod_on == {"vis": "hidden", "pe": "none", "inert": True, "ah": "true"}, f"[{label}] modal inert mismatch: {mod_on}"
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True, "ah": "true"},
+        label,
+        "modal inert state",
+    )
 
     page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED")
-    page.wait_for_timeout(60)
-    mod_off = page.evaluate("""() => {
+    wait_for_js_value(
+        page,
+        """() => {
       const f = document.querySelector('iframe.ambi-host-webview');
       return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
-    }""")
-    assert mod_off == {"vis": "visible", "pe": "auto", "inert": False, "ah": None}, f"[{label}] modal clear mismatch: {mod_off}"
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False, "ah": None},
+        label,
+        "modal clear state",
+    )
 
     # R1: Focus inside iframe, then hide WITHOUT clicking canvas -> focus must auto-return to canvas.
     reclaim_mark = len(logs)
@@ -2938,22 +2991,43 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-hide', window.location.origin)")
     wait_for_marker(page, logs, "SMOKE_J_CMD_HIDE_DONE", since=reclaim_mark)
     wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mark)
-    page.wait_for_timeout(60)
-    assert page.evaluate("() => document.activeElement?.tagName || ''") == "CANVAS", f"[{label}] hide did not reclaim focus to CANVAS"
+    wait_for_js_value(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        "CANVAS",
+        label,
+        "hide reclaim focus to CANVAS",
+    )
     page.keyboard.press("k")
     wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=reclaim_mark)
 
     # Restore HostLive, focus iframe, then open modal WITHOUT clicking canvas -> focus leaves iframe.
+    reclaim_show_mark = len(logs)
     page.keyboard.press("F5")
-    wait_for_marker(page, logs, "SMOKE_J_SHOWN")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN", since=reclaim_show_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "restored shown state before modal reclaim",
+    )
     reclaim_mod_mark = len(logs)
     page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
     wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mod_mark)
     page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-modal', window.location.origin)")
     wait_for_marker(page, logs, "SMOKE_J_CMD_MODAL_DONE", since=reclaim_mod_mark)
     wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mod_mark)
-    page.wait_for_timeout(60)
-    assert page.evaluate("() => document.activeElement?.tagName || ''") != "IFRAME", f"[{label}] modal did not reclaim focus from IFRAME"
+    wait_for_js_predicate(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        lambda tag: tag != "IFRAME",
+        label,
+        "modal reclaim focus off IFRAME",
+    )
     page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
 
@@ -2962,12 +3036,16 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
 
     page.keyboard.press("F9")
     wait_for_marker(page, logs, "SMOKE_J_REMOVED")
-    page.wait_for_timeout(60)
-    rem = page.evaluate("""() => ({
+    wait_for_js_value(
+        page,
+        """() => ({
       iframes: document.querySelectorAll('iframe.ambi-host-webview').length,
       layers: document.querySelectorAll('div.ambi-host-layer').length,
-    })""")
-    assert rem == {"iframes": 0, "layers": 0}, f"[{label}] leaked host DOM after remove: {rem}"
+    })""",
+        {"iframes": 0, "layers": 0},
+        label,
+        "host DOM cleanup after remove",
+    )
 
     page.keyboard.press("F10")
     wait_for_marker(page, logs, "SMOKE_J_CLOSED live_js_funcs=6")

@@ -127,39 +127,52 @@ func (e *PopoverElement) Trigger(r *core.Ref) *PopoverElement {
 	return e
 }
 
-// AnchorRef anchors the popover to the node bound to r.
+func (e *PopoverElement) clearAnchor() {
+	e.anchorRef = nil
+	e.anchorNode = 0
+	e.anchorRect = core.Rect{}
+	e.hasAnchorRect = false
+	e.position = core.Point{}
+	e.hasPosition = false
+}
+
+// AnchorRef anchors the popover to the node bound to r, replacing any prior anchor.
 func (e *PopoverElement) AnchorRef(r *core.Ref) *PopoverElement {
 	if e == nil {
 		return nil
 	}
+	e.clearAnchor()
 	e.anchorRef = r
 	return e
 }
 
-// AnchorNode anchors the popover to an explicit live NodeID.
+// AnchorNode anchors the popover to an explicit live NodeID, replacing any prior anchor.
 func (e *PopoverElement) AnchorNode(id core.NodeID) *PopoverElement {
 	if e == nil {
 		return nil
 	}
+	e.clearAnchor()
 	e.anchorNode = id
 	return e
 }
 
-// AnchorRect places the popover relative to r in window coordinates.
+// AnchorRect places the popover relative to r in window coordinates, replacing any prior anchor.
 func (e *PopoverElement) AnchorRect(r core.Rect) *PopoverElement {
 	if e == nil {
 		return nil
 	}
+	e.clearAnchor()
 	e.anchorRect = r
 	e.hasAnchorRect = true
 	return e
 }
 
-// Position places the popover at a window-coordinate point.
+// Position places the popover at a window-coordinate point, replacing any prior anchor.
 func (e *PopoverElement) Position(p core.Point) *PopoverElement {
 	if e == nil {
 		return nil
 	}
+	e.clearAnchor()
 	e.position = p
 	e.hasPosition = true
 	return e
@@ -394,9 +407,31 @@ func (e *PopoverElement) freezeProps() popoverProps {
 	if e.hasDismissOnEscape {
 		dismissEsc = e.dismissOnEscape
 	}
+	dismissHidden := e.dismissOnHidden
+	if e.onDismiss == nil {
+		dismissOutside = false
+		dismissEsc = false
+		dismissHidden = false
+	}
+	consumeOutside := e.consumeOutsideClick
+	if !dismissOutside {
+		consumeOutside = false
+	}
 	restoreFocus := e.focusOnOpen || e.trigger != nil
 	if e.hasRestoreFocus {
 		restoreFocus = e.restoreFocus
+	}
+	anchorRect := e.anchorRect
+	if e.hasAnchorRect {
+		anchorRect.X = sanitizeFinite(anchorRect.X)
+		anchorRect.Y = sanitizeFinite(anchorRect.Y)
+		anchorRect.Width = max(float32(0), sanitizeFinite(anchorRect.Width))
+		anchorRect.Height = max(float32(0), sanitizeFinite(anchorRect.Height))
+	}
+	position := e.position
+	if e.hasPosition {
+		position.X = sanitizeFinite(position.X)
+		position.Y = sanitizeFinite(position.Y)
 	}
 	anchorRef := e.anchorRef
 	if anchorRef == nil && e.anchorNode == 0 && !e.hasAnchorRect && !e.hasPosition {
@@ -413,17 +448,17 @@ func (e *PopoverElement) freezeProps() popoverProps {
 		trigger:               e.trigger,
 		anchorRef:             anchorRef,
 		anchorNode:            e.anchorNode,
-		anchorRect:            e.anchorRect,
+		anchorRect:            anchorRect,
 		hasAnchorRect:         e.hasAnchorRect,
-		position:              e.position,
+		position:              position,
 		hasPosition:           e.hasPosition,
 		placement:             e.placement,
 		gap:                   gap,
 		matchWidth:            e.matchWidth,
 		dismissOnOutsideClick: dismissOutside,
-		consumeOutsideClick:   e.consumeOutsideClick,
+		consumeOutsideClick:   consumeOutside,
 		dismissOnEscape:       dismissEsc,
-		dismissOnHidden:       e.dismissOnHidden,
+		dismissOnHidden:       dismissHidden,
 		focusOnOpen:           e.focusOnOpen,
 		restoreFocus:          restoreFocus,
 		onDismiss:             e.onDismiss,

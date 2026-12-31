@@ -4,12 +4,60 @@ import "github.com/linuxsong/ambi/core"
 
 const defaultDialogWidth float32 = 400
 
+type dialogBtnKind uint8
+
+const (
+	dialogBtnNone dialogBtnKind = iota
+	dialogBtnConfirm
+	dialogBtnCancel
+	dialogBtnSecondary
+	dialogBtnClose
+)
+
+var dialogBtnSlotStyle = core.NewStyle().Row().Shrink(0).Build()
+
 type dialogChoice struct {
 	configured bool
 	text       string
 	fn         func(*core.Cx)
 	call       core.ActionCall
 	disabled   bool
+}
+
+type dialogResolvedChoices struct {
+	confirmText   string
+	cancelText    string
+	showConfirm   bool
+	showCancel    bool
+	showSecondary bool
+	showClose     bool
+	preferredSafe dialogBtnKind
+}
+
+func resolveDialogChoices(p *dialogProps, strs *stringSetData) dialogResolvedChoices {
+	confirmText := fillString(p.confirm.text, strs.ok)
+	cancelText := fillString(p.cancel.text, strs.cancel)
+	res := dialogResolvedChoices{
+		confirmText:   confirmText,
+		cancelText:    cancelText,
+		showConfirm:   p.confirm.configured && confirmText != "",
+		showCancel:    p.cancel.configured && cancelText != "",
+		showSecondary: p.secondary.configured && p.secondary.text != "",
+		showClose:     p.showCloseButton,
+	}
+	switch {
+	case res.showConfirm && !p.confirm.disabled && !p.destructive:
+		res.preferredSafe = dialogBtnConfirm
+	case res.showCancel && !p.cancel.disabled:
+		res.preferredSafe = dialogBtnCancel
+	case res.showSecondary && !p.secondary.disabled && !p.secondaryDestructive:
+		res.preferredSafe = dialogBtnSecondary
+	case !p.hasContent && res.showClose:
+		res.preferredSafe = dialogBtnClose
+	default:
+		res.preferredSafe = dialogBtnNone
+	}
+	return res
 }
 
 // DialogElement configures a modal dialog or alert dialog backed by core.Overlay.
@@ -89,7 +137,7 @@ func (e *DialogElement) Open(open bool) *DialogElement {
 	return e
 }
 
-// Title sets the dialog heading and default accessible label.
+// Title sets the dialog heading and default accessible name source via LabelledBy.
 func (e *DialogElement) Title(text string) *DialogElement {
 	if e == nil {
 		return nil
@@ -98,7 +146,7 @@ func (e *DialogElement) Title(text string) *DialogElement {
 	return e
 }
 
-// Message sets the body message and default accessible description.
+// Message sets the body message and default accessible description source via DescribedBy.
 func (e *DialogElement) Message(text string) *DialogElement {
 	if e == nil {
 		return nil
@@ -107,7 +155,7 @@ func (e *DialogElement) Message(text string) *DialogElement {
 	return e
 }
 
-// Label sets an explicit accessible label overriding Title.
+// Label sets an explicit accessible label overriding Title's LabelledBy relation.
 func (e *DialogElement) Label(label string) *DialogElement {
 	if e == nil {
 		return nil
@@ -117,7 +165,7 @@ func (e *DialogElement) Label(label string) *DialogElement {
 	return e
 }
 
-// Description sets an explicit accessible description overriding Message.
+// Description sets an explicit accessible description overriding Message's DescribedBy relation.
 func (e *DialogElement) Description(description string) *DialogElement {
 	if e == nil {
 		return nil
@@ -166,6 +214,7 @@ func (e *DialogElement) ConfirmDisabled(disabled bool) *DialogElement {
 }
 
 // Secondary configures an alternate middle/secondary action button.
+// Passing an empty text suppresses rendering the button.
 func (e *DialogElement) Secondary(text string, fn func(*core.Cx)) *DialogElement {
 	if e == nil {
 		return nil
@@ -175,7 +224,8 @@ func (e *DialogElement) Secondary(text string, fn func(*core.Cx)) *DialogElement
 }
 
 // SecondaryAction configures the secondary button to dispatch call and invoke
-// OnDismiss only if Dispatch returns nil error.
+// OnDismiss only if Dispatch returns nil error. Passing an empty text
+// suppresses rendering the button.
 func (e *DialogElement) SecondaryAction(text string, call core.ActionCall) *DialogElement {
 	if e == nil {
 		return nil
@@ -224,8 +274,7 @@ func (e *DialogElement) CancelAction(text string, call core.ActionCall) *DialogE
 }
 
 // Destructive marks the confirm action as destructive: styles it in danger
-// colors, disables Enter confirmation, and prefers initial focus on Cancel when
-// there is no custom body content.
+// colors, disables Enter confirmation, and keeps initial focus off Confirm.
 func (e *DialogElement) Destructive() *DialogElement {
 	if e == nil {
 		return nil
@@ -234,8 +283,8 @@ func (e *DialogElement) Destructive() *DialogElement {
 	return e
 }
 
-// ShowCloseButton displays a header close icon button (ID "close") labeled
-// with the active StringSet's Close string.
+// ShowCloseButton displays a header close icon button labeled with the active
+// StringSet's Close string. When ID is set, its path is <id>/close.
 func (e *DialogElement) ShowCloseButton(show bool) *DialogElement {
 	if e == nil {
 		return nil
@@ -310,7 +359,10 @@ func (e *DialogElement) Private() *DialogElement {
 	return e
 }
 
-// ID sets the explicit external node ID on the dialog card.
+// ID sets the explicit external node ID on the dialog card and namespaces
+// internal dialog parts beneath it (<id>/close, <id>/body, <id>/body/<child>,
+// <id>/secondary, <id>/cancel, <id>/confirm). When unset, no fixed internal IDs
+// are emitted so multiple anonymous dialogs may coexist without collisions.
 func (e *DialogElement) ID(id string) *DialogElement {
 	if e == nil {
 		return nil
@@ -378,6 +430,13 @@ func invokeDialogChoice(cx *core.Cx, c dialogChoice, onDismiss func(*core.Cx)) {
 	}
 }
 
+func wrapDialogScope(scope string, el core.Element) core.Element {
+	if el == nil || scope == "" {
+		return el
+	}
+	return core.WithScopeID(scope, el)
+}
+
 func buildDialogCardStyle(th *core.Theme) core.Style {
 	return core.NewStyle().
 		Column().
@@ -395,45 +454,56 @@ func buildDialogCardStyle(th *core.Theme) core.Style {
 }
 
 type dialogComp struct {
-	props      core.ReadSource[dialogProps]
-	titleRef   *core.Ref
-	messageRef *core.Ref
-	confirmRef *core.Ref
-	cancelRef  *core.Ref
+	props               core.ReadSource[dialogProps]
+	initialFocusSettled *core.State[bool]
+	keepCardFocusable   bool
+	cardRef             *core.Ref
+	titleRef            *core.Ref
+	messageRef          *core.Ref
+	confirmRef          *core.Ref
+	secondaryRef        *core.Ref
+	cancelRef           *core.Ref
+	closeRef            *core.Ref
 }
 
 func newDialogComp(_ *core.InitContext, props core.ReadSource[dialogProps]) *dialogComp {
 	return &dialogComp{
-		props:      props,
-		titleRef:   core.NewRef(),
-		messageRef: core.NewRef(),
-		confirmRef: core.NewRef(),
-		cancelRef:  core.NewRef(),
+		props:               props,
+		initialFocusSettled: core.NewState(false),
+		cardRef:             core.NewRef(),
+		titleRef:            core.NewRef(),
+		messageRef:          core.NewRef(),
+		confirmRef:          core.NewRef(),
+		secondaryRef:        core.NewRef(),
+		cancelRef:           core.NewRef(),
+		closeRef:            core.NewRef(),
 	}
+}
+
+func (c *dialogComp) cardNodeID(p *dialogProps) core.NodeID {
+	if p.common.ident.ref != nil {
+		return p.common.ident.ref.NodeID()
+	}
+	return c.cardRef.NodeID()
 }
 
 func (c *dialogComp) OnMount(cx *core.Cx) {
 	p := c.props.Peek()
-	if p.hasContent {
-		return
+	cardID := c.cardNodeID(&p)
+	focused := cx.FocusedNode()
+	if cardID.Valid() && focused.Valid() && focused == cardID {
+		c.keepCardFocusable = true
 	}
-	var target core.NodeID
-	switch {
-	case p.destructive && p.cancel.configured:
-		target = c.cancelRef.NodeID()
-	case !p.destructive && p.confirm.configured && !p.confirm.disabled:
-		target = c.confirmRef.NodeID()
-	}
-	if target.Valid() {
-		cx.Focus(target)
-	}
+	c.initialFocusSettled.Set(true)
 }
 
-func (c *dialogComp) buildHeader(p *dialogProps, strs *stringSetData) core.Element {
-	if p.title == "" && !p.showCloseButton {
+func (c *dialogComp) buildHeader(p *dialogProps, choices dialogResolvedChoices, strs *stringSetData, gate bool) core.Element {
+	if p.title == "" && !choices.showClose {
 		return nil
 	}
-	row := core.Div().Style(core.NewStyle().Row().AlignItems(core.Center).Gap(8).Shrink(0).Build())
+	idScope := p.common.ident.id
+	row := core.Div().Style(core.NewStyle().Row().AlignItems(core.Center).Gap(8).Shrink(0).Build()).
+		ExcludeFocus(gate && (p.hasContent || choices.preferredSafe != dialogBtnClose))
 	if p.title != "" {
 		titleEl := core.Text(p.title).Ref(c.titleRef).Style(
 			core.NewStyle().TextRole(core.TextRoleTitle).Grow(1).Shrink(1).MinWidth(0).Build(),
@@ -442,9 +512,9 @@ func (c *dialogComp) buildHeader(p *dialogProps, strs *stringSetData) core.Eleme
 	} else {
 		row.Child(Spacer())
 	}
-	if p.showCloseButton {
+	if choices.showClose {
 		closeBtn := IconButton(closeGlyphCanvas(14), strs.close).
-			ID("close").
+			Ref(c.closeRef).
 			Subtle().
 			OnClick(func(ecx *core.Cx) {
 				if p.cancel.configured {
@@ -454,56 +524,82 @@ func (c *dialogComp) buildHeader(p *dialogProps, strs *stringSetData) core.Eleme
 				if p.onDismiss != nil {
 					p.onDismiss(ecx)
 				}
-			}).Element()
-		row.Child(closeBtn)
+			})
+		if idScope != "" {
+			closeBtn.ID("close")
+		}
+		row.Child(closeBtn.Element())
 	}
-	return row
+	return wrapDialogScope(idScope, row)
 }
 
 func (c *dialogComp) buildBody(p *dialogProps) core.Element {
 	if p.message == "" && !p.hasContent {
 		return nil
 	}
-	body := core.Div().ID("body").Style(
+	idScope := p.common.ident.id
+	body := core.Div().Style(
 		core.NewStyle().Column().Gap(12).OverflowYScroll().Shrink(1).MinHeight(0).Build(),
 	)
+	if idScope != "" {
+		body.ID("body")
+	}
 	if p.message != "" {
 		body.Child(core.Text(p.message).Ref(c.messageRef).Style(
 			core.NewStyle().TextColor(core.ColorTextMuted).Build(),
 		))
 	}
 	if p.hasContent {
-		body.Child(p.content)
+		if idScope != "" {
+			body.Child(core.WithScopeID("body", p.content))
+		} else {
+			body.Child(p.content)
+		}
 	}
-	return body
+	return wrapDialogScope(idScope, body)
 }
 
-func (c *dialogComp) buildButtons(p *dialogProps, strs *stringSetData) core.Element {
+func (c *dialogComp) buttonSlot(el core.Element, kind dialogBtnKind, preferred dialogBtnKind, gate bool) core.Element {
+	return core.Div(el).Style(dialogBtnSlotStyle).ExcludeFocus(gate && kind != preferred)
+}
+
+func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices, gate bool) core.Element {
+	idScope := p.common.ident.id
 	var confirmEl, secondaryEl, cancelEl core.Element
-	if ch := p.confirm; ch.configured {
-		label := fillString(ch.text, strs.ok)
-		btn := Button(label).ID("confirm").Ref(c.confirmRef).Disabled(ch.disabled).
+	if choices.showConfirm {
+		ch := p.confirm
+		btn := Button(choices.confirmText).Ref(c.confirmRef).Disabled(ch.disabled).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
+		if idScope != "" {
+			btn.ID("confirm")
+		}
 		if p.destructive {
 			btn.Destructive()
 		} else {
 			btn.Primary()
 		}
-		confirmEl = btn.Element()
+		confirmEl = c.buttonSlot(btn.Element(), dialogBtnConfirm, choices.preferredSafe, gate)
 	}
-	if ch := p.secondary; ch.configured {
-		btn := Button(ch.text).ID("secondary").Disabled(ch.disabled).
+	if choices.showSecondary {
+		ch := p.secondary
+		btn := Button(ch.text).Ref(c.secondaryRef).Disabled(ch.disabled).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
+		if idScope != "" {
+			btn.ID("secondary")
+		}
 		if p.secondaryDestructive {
 			btn.Style(core.NewStyle().TextColor(core.ColorDanger).Build())
 		}
-		secondaryEl = btn.Element()
+		secondaryEl = c.buttonSlot(btn.Element(), dialogBtnSecondary, choices.preferredSafe, gate)
 	}
-	if ch := p.cancel; ch.configured {
-		label := fillString(ch.text, strs.cancel)
-		btn := Button(label).ID("cancel").Ref(c.cancelRef).
+	if choices.showCancel {
+		ch := p.cancel
+		btn := Button(choices.cancelText).Ref(c.cancelRef).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
-		cancelEl = btn.Element()
+		if idScope != "" {
+			btn.ID("cancel")
+		}
+		cancelEl = c.buttonSlot(btn.Element(), dialogBtnCancel, choices.preferredSafe, gate)
 	}
 	if confirmEl == nil && secondaryEl == nil && cancelEl == nil {
 		return nil
@@ -522,7 +618,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, strs *stringSetData) core.Elem
 	if confirmEl != nil {
 		row.Child(confirmEl)
 	}
-	return row
+	return wrapDialogScope(idScope, row)
 }
 
 func (c *dialogComp) buildSemantics(p *dialogProps) core.Semantics {
@@ -531,22 +627,14 @@ func (c *dialogComp) buildSemantics(p *dialogProps) core.Semantics {
 		role = core.RoleAlertDialog
 	}
 	sem := core.NewSemantics().Role(role).Modal(true)
-	switch {
-	case p.hasLabel:
+	if p.hasLabel {
 		sem.Label(p.label)
-	case p.title != "":
-		sem.Label(p.title)
-	}
-	switch {
-	case p.hasDescription:
-		sem.Description(p.description)
-	case p.message != "":
-		sem.Description(p.message)
-	}
-	if p.title != "" {
+	} else if p.title != "" {
 		sem.LabelledBy(c.titleRef)
 	}
-	if p.message != "" {
+	if p.hasDescription {
+		sem.Description(p.description)
+	} else if p.message != "" {
 		sem.DescribedBy(c.messageRef)
 	}
 	return sem.Build()
@@ -555,27 +643,41 @@ func (c *dialogComp) buildSemantics(p *dialogProps) core.Semantics {
 func (c *dialogComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
 	strs := readStrings(cx)
+	choices := resolveDialogChoices(&p, strs)
+	gate := !c.initialFocusSettled.Get(cx)
+
 	card := core.Div()
-	if hdr := c.buildHeader(&p, strs); hdr != nil {
+	if hdr := c.buildHeader(&p, choices, strs, gate); hdr != nil {
 		card.Child(hdr)
 	}
 	if body := c.buildBody(&p); body != nil {
 		card.Child(body)
 	}
-	if btns := c.buildButtons(&p, strs); btns != nil {
+	if btns := c.buildButtons(&p, choices, gate); btns != nil {
 		card.Child(btns)
 	}
 	card.OnKeyDown(func(kcx *core.Cx, ev core.KeyEvent) bool {
-		if ev.Modifiers != core.ModifierNone || ev.Key != core.KeyEnter {
+		if ev.Repeat || ev.Modifiers != core.ModifierNone || ev.Key != core.KeyEnter {
 			return false
 		}
-		if p.destructive || !p.confirm.configured || p.confirm.disabled {
+		if p.destructive || !choices.showConfirm || p.confirm.disabled {
 			return false
 		}
 		invokeDialogChoice(kcx, p.confirm, p.onDismiss)
 		return true
 	})
+
+	cardFocusable := (gate && choices.preferredSafe == dialogBtnNone) || c.keepCardFocusable
+	if cardFocusable {
+		card.Focusable(true)
+	}
 	applyRootVisual(card, buildDialogCardStyle(cx.Theme()), p.common)
+	if cardFocusable {
+		card.Style(core.NewStyle().FocusRing(core.FocusRingNone).Build())
+	}
+	if p.common.ident.ref == nil {
+		card.Ref(c.cardRef)
+	}
 	return core.WithSemantics(c.buildSemantics(&p), card)
 }
 

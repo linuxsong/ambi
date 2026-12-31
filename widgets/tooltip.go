@@ -12,7 +12,7 @@ const (
 	defaultTooltipGap   float32 = 6
 )
 
-var tooltipWrapStyle = core.NewStyle().Row().Shrink(0).Build()
+var tooltipWrapStyle = core.NewStyle().Row().Shrink(0).AlignSelf(core.Start).Build()
 
 // TooltipElement configures a hover-triggered passive tooltip anchored to child.
 type TooltipElement struct {
@@ -46,6 +46,12 @@ type tooltipProps struct {
 // PassThrough enabled; keyboard focus-triggered tooltips will attach later
 // without changing this constructor signature (D4725). The wrapper container
 // never steals focus or intercepts child interactions.
+//
+// An already-open tooltip closes reliably even when clicking a child control
+// that consumes PointerDown (returning true), via OverlaySpec.DismissOnOutsideClick.
+// Cancelling a pending hover delay when a child consumes PointerDown and
+// passive hover tooltips over disabled children require core pointer-routing
+// primitives not present in this phase and are deferred.
 func Tooltip(text string, child core.Element) *TooltipElement {
 	return &TooltipElement{
 		text:      text,
@@ -263,8 +269,10 @@ func (c *tooltipComp) scheduleOpen(cx *core.Cx) {
 func (c *tooltipComp) handlePointer(cx *core.Cx, ev core.PointerEvent) bool {
 	switch ev.Phase {
 	case core.PointerEnter:
-		c.hovered = true
-		c.scheduleOpen(cx)
+		if ev.Type != core.PointerTouch && ev.Buttons == 0 {
+			c.hovered = true
+			c.scheduleOpen(cx)
+		}
 	case core.PointerLeave, core.PointerDown, core.PointerCancel:
 		c.hovered = false
 		c.cancelAndHide()
@@ -305,9 +313,15 @@ func (c *tooltipComp) Build(cx *core.Cx) core.Element {
 	var ov core.Element
 	if c.open.Get(cx) && c.enabled.Get(cx) {
 		ov = core.Overlay(core.OverlaySpec{
-			Placement:   p.placement,
-			Gap:         p.gap,
-			PassThrough: true,
+			Placement:             p.placement,
+			Gap:                   p.gap,
+			PassThrough:           true,
+			DismissOnOutsideClick: true,
+			ConsumeOutsideClick:   false,
+			OnDismiss: func(*core.Cx) {
+				c.hovered = false
+				c.cancelAndHide()
+			},
 			Content: func(ocx *core.Cx) core.Element {
 				formatted := formatTooltipLabel(readStrings(ocx), p.text, p.shortcut)
 				if formatted == "" {

@@ -266,3 +266,79 @@ func TestPopoverPositionAnchorRectConvenienceAndNilSafety(t *testing.T) {
 		t.Fatalf("unexpected errors: %v", h.Errors())
 	}
 }
+
+func TestPopoverLastAnchorWinsSanitizationAndNilOnDismissClamp(t *testing.T) {
+	t.Parallel()
+
+	anchorRef := core.NewRef()
+	h := dev.NewHeadless(
+		core.Div(
+			core.Div().ID("win-anchor").Ref(anchorRef).
+				Style(core.NewStyle().Width(90).Height(28).Build()),
+			// Last anchor setter wins: Position then AnchorRef places below anchorRef.
+			widgets.Popover().
+				ID("last-wins-pop").
+				Position(core.Point{X: 220, Y: 180}).
+				AnchorRef(anchorRef).
+				Gap(5).
+				Content(core.Text("Anchored")).
+				Element(),
+			// NaN / +Inf / negative dimensions are sanitized instead of rejecting the overlay.
+			widgets.Popover().
+				ID("sanitized-rect-pop").
+				AnchorRect(core.Rect{
+					X:      float32(math.NaN()),
+					Y:      float32(math.Inf(1)),
+					Width:  -20,
+					Height: float32(math.Inf(-1)),
+				}).
+				Content(core.Text("Safe")).
+				Element(),
+			widgets.Popover().
+				ID("sanitized-pos-pop").
+				Position(core.Point{
+					X: float32(math.Inf(1)),
+					Y: float32(math.NaN()),
+				}).
+				Content(core.Text("Pos")).
+				Element(),
+			// OnDismiss(nil) with dismiss/consume/hidden flags clamps cleanly without core rejection.
+			widgets.Popover().
+				ID("clamped-dismiss-pop").
+				Position(core.Point{X: 80, Y: 120}).
+				OnDismiss(nil).
+				DismissOnOutsideClick(true).
+				ConsumeOutsideClick(true).
+				DismissOnEscape(true).
+				DismissOnHidden(true).
+				Content(core.Text("Persistent")).
+				Element(),
+		).Style(core.NewStyle().Width(320).Height(240).Padding(12).Build()),
+		dev.WithSize(320, 240),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	anchorInfo, err := dev.Inspect(h, "win-anchor")
+	if err != nil {
+		t.Fatalf("Inspect(win-anchor): %v", err)
+	}
+	popInfo, err := dev.Inspect(h, "last-wins-pop")
+	if err != nil {
+		t.Fatalf("Inspect(last-wins-pop): %v", err)
+	}
+	if popInfo.Bounds.Y != anchorInfo.Bounds.Y+anchorInfo.Bounds.Height+5 {
+		t.Fatalf("Position->AnchorRef Y = %v, want %v", popInfo.Bounds.Y, anchorInfo.Bounds.Y+anchorInfo.Bounds.Height+5)
+	}
+	for _, id := range []string{"sanitized-rect-pop", "sanitized-pos-pop", "clamped-dismiss-pop"} {
+		if _, err := dev.Inspect(h, id); err != nil {
+			t.Fatalf("expected %s to mount cleanly, got error: %v", id, err)
+		}
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected errors: %v", h.Errors())
+	}
+}

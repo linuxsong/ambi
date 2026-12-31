@@ -218,6 +218,9 @@ func TestTooltipImmediateDelayBoundariesAndNilSafety(t *testing.T) {
 		t.Fatal("nil TooltipElement chain must return nil")
 	}
 	if orphan := widgets.Tooltip("orphan", nil).Element(); orphan != nil {
+		if _, ok := core.SingleSlot(orphan); ok {
+			t.Fatal("core.SingleSlot(Tooltip(text, nil).Element()) must report ok=false")
+		}
 		ho := dev.NewHeadless(orphan, dev.WithSize(100, 60), dev.WithVerifyIncremental(true))
 		defer ho.Close()
 		if len(ho.Errors()) != 0 {
@@ -226,6 +229,99 @@ func TestTooltipImmediateDelayBoundariesAndNilSafety(t *testing.T) {
 		if len(ho.FocusOrder()) != 0 {
 			t.Fatalf("orphan Tooltip must render empty element, got focus order %v", ho.FocusOrder())
 		}
+		if st := ho.SemanticTree(); st != nil {
+			count := 0
+			for range st.Root().Children() {
+				count++
+			}
+			if count != 0 {
+				t.Fatalf("orphan Tooltip must mount 0 semantic children, got %d", count)
+			}
+		}
+	}
+
+	// Column stretch must not trigger hover in empty trailing space;
+	// touch / pressed-button PointerEnter must not open tooltip;
+	// open tooltip closes when clicking a child that consumes PointerDown.
+	consumed := 0
+	consumer := core.Div(core.Text("Eat")).ID("eat-btn").
+		Style(core.NewStyle().Width(50).Height(24).Build()).
+		OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+			if ev.Phase == core.PointerDown {
+				consumed++
+				return true
+			}
+			return false
+		})
+	hGuard := dev.NewHeadless(
+		core.Div(
+			widgets.Tooltip("Compact", consumer).Delay(0).ID("eat-tip").Element(),
+		).Style(core.NewStyle().Column().AlignItems(core.Stretch).Width(320).Height(160).Build()),
+		dev.WithSize(320, 160),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer hGuard.Close()
+
+	// Hover far to the right inside the 320px Column must NOT trigger tooltip.
+	moveAway(hGuard, core.Point{X: 280, Y: 12})
+	if _, ok := hGuard.SemanticTree().Find("eat-tip"); ok {
+		t.Fatal("tooltip must not trigger in stretched trailing empty space of Column")
+	}
+
+	eatInfo, err := dev.Inspect(hGuard, "eat-btn")
+	if err != nil {
+		t.Fatalf("Inspect(eat-btn): %v", err)
+	}
+	// Touch PointerEnter must not open tooltip.
+	hGuard.SendPointer(core.PointerEvent{
+		Phase: core.PointerMove, Type: core.PointerTouch, PointerID: 2,
+		Position: eatInfo.Bounds.Center(),
+	})
+	hGuard.Frame()
+	if _, ok := hGuard.SemanticTree().Find("eat-tip"); ok {
+		t.Fatal("touch pointer hover must not open tooltip")
+	}
+	// Mouse PointerEnter while a mouse button is held (drag into target) must not open tooltip.
+	hGuard.SendPointer(core.PointerEvent{
+		Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+		Position: core.Point{X: 280, Y: 120},
+	})
+	hGuard.SendPointer(core.PointerEvent{
+		Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+		Buttons: core.PointerButtonsPrimary, Position: eatInfo.Bounds.Center(),
+	})
+	hGuard.Frame()
+	if _, ok := hGuard.SemanticTree().Find("eat-tip"); ok {
+		t.Fatal("pressed-button mouse hover must not open tooltip")
+	}
+	hGuard.SendPointer(core.PointerEvent{
+		Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+		Button:   core.PointerButtonPrimary,
+		Position: eatInfo.Bounds.Center(),
+	})
+	hGuard.Frame()
+	// Move out, then normal mouse enter opens tooltip; clicking consuming child dismisses it.
+	moveAway(hGuard, core.Point{X: 280, Y: 120})
+	hGuard.SendPointer(core.PointerEvent{
+		Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+		Position: eatInfo.Bounds.Center(),
+	})
+	hGuard.Frame()
+	if _, ok := hGuard.SemanticTree().Find("eat-tip"); !ok {
+		t.Fatal("normal mouse hover must open tooltip")
+	}
+	hGuard.ClickAt(eatInfo.Bounds.Center())
+	hGuard.Settle()
+	if consumed != 1 {
+		t.Fatalf("expected child to consume PointerDown once, got %d", consumed)
+	}
+	if _, ok := hGuard.SemanticTree().Find("eat-tip"); ok {
+		t.Fatal("open tooltip must close even when child consumes PointerDown")
+	}
+	if err := hGuard.VerifyIncremental(); err != nil {
+		t.Fatalf("hGuard VerifyIncremental: %v", err)
 	}
 
 	h := dev.NewHeadless(

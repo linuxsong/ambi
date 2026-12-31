@@ -48,6 +48,28 @@ const HOST_EVENT_FOCUS_OUT = 6;
 const VALID_HOST_COMMANDS = new Set(["navigate", "postMessage", "close"]);
 const VALID_HOST_EVENT_KINDS = new Set([HOST_EVENT_LOAD, HOST_EVENT_MESSAGE, HOST_EVENT_FOCUS_IN, HOST_EVENT_FOCUS_OUT]);
 
+const GLYPH_STATUS_READY = 0;
+const GLYPH_STATUS_NO_INK = 2;
+const GLYPH_STATUS_TOO_LARGE = 3;
+const GLYPH_STATUS_REJECTED = 4;
+const GLYPH_MAX_DIMENSION = 1024;
+const GLYPH_MAX_COORD = 1 << 20;
+const GLYPH_INITIAL_PAD = 8;
+const GLYPH_RETRY_PAD = 32;
+const GLYPH_GENERIC_FAMILIES = new Set([
+  "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
+  "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math",
+  "fangsong", "-apple-system", "BlinkMacSystemFont",
+]);
+const GLYPH_LANG_FAMILIES = {
+  hans: ["PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC"],
+  hant: ["PingFang TC", "Microsoft JhengHei UI", "Noto Sans CJK TC"],
+  hk: ["PingFang HK", "Noto Sans CJK HK"],
+  ja: ["Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Noto Sans CJK JP"],
+  ko: ["Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR"],
+};
+const GLYPH_EMOJI_FAMILIES = ["Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"];
+
 function utf8ByteLength(str) {
   let bytes = 0;
   for (let i = 0; i < str.length; i += 1) {
@@ -711,12 +733,323 @@ function toIndependentUint8(raw, wasmMemory, transferSet) {
   return out;
 }
 
+function glyphRejectedResult() {
+  return { status: GLYPH_STATUS_REJECTED };
+}
+
+function glyphFiniteNumber(value) {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function glyphCSSFamily(family) {
+  if (GLYPH_GENERIC_FAMILIES.has(family)) return family;
+  let escaped = "";
+  for (let i = 0; i < family.length; i += 1) {
+    const code = family.charCodeAt(i);
+    const ch = family[i];
+    if (code === 0) {
+      escaped += "\ufffd";
+    } else if (code < 32 || code === 127) {
+      escaped += `\\${code.toString(16)} `;
+    } else if (ch === "\\" || ch === '"') {
+      escaped += `\\${ch}`;
+    } else {
+      escaped += ch;
+    }
+  }
+  return `"${escaped}"`;
+}
+
+function glyphLanguageKey(lang) {
+  const normalized = lang.toLowerCase();
+  if (normalized === "zh-hk" || normalized.startsWith("zh-hk-")) return "hk";
+  if (normalized === "zh-hant" || normalized.startsWith("zh-hant-") || normalized === "zh-tw" || normalized.startsWith("zh-tw-")) return "hant";
+  if (normalized === "ja" || normalized.startsWith("ja-")) return "ja";
+  if (normalized === "ko" || normalized.startsWith("ko-")) return "ko";
+  if (normalized === "zh" || normalized.startsWith("zh-")) return "hans";
+  return "";
+}
+
+function glyphDecimal(value) {
+  const raw = String(value);
+  if (!raw.includes("e")) return raw;
+  const [mantissa, exponentText] = raw.split("e");
+  const digits = mantissa.replace(".", "");
+  return `0.${"0".repeat(-Number(exponentText) - 1)}${digits}`;
+}
+
+function glyphFont(request) {
+  const style = request.style;
+  const families = [];
+  const seen = new Set();
+  const append = (family) => {
+    if (typeof family !== "string" || family.length === 0 || seen.has(family)) return;
+    seen.add(family);
+    families.push(family);
+  };
+  for (const family of style.fontStack) append(family);
+  for (const family of GLYPH_LANG_FAMILIES[glyphLanguageKey(style.lang)] ?? []) append(family);
+  if (request.colorMode === 1) {
+    for (const family of GLYPH_EMOJI_FAMILIES) append(family);
+  }
+  append("sans-serif");
+  const weight = style.weight === 0 ? 400 : Math.min(1000, Math.max(1, Math.round(style.weight)));
+  const size = glyphDecimal(style.sizePx);
+  return `${style.italic ? "italic " : ""}${weight} ${size}px ${families.map(glyphCSSFamily).join(", ")}`;
+}
+
+function glyphStringOffsets(text, clusterStarts) {
+  if (!Array.isArray(clusterStarts) || clusterStarts.length === 0 || clusterStarts[0] !== 0) return null;
+  const byteToString = new Map([[0, 0]]);
+  let byteOffset = 0;
+  let stringOffset = 0;
+  for (const ch of text) {
+    byteOffset += utf8ByteLength(ch);
+    stringOffset += ch.length;
+    byteToString.set(byteOffset, stringOffset);
+  }
+  const offsets = [0];
+  for (let i = 1; i < clusterStarts.length; i += 1) {
+    const start = clusterStarts[i];
+    if (!Number.isSafeInteger(start) || start <= clusterStarts[i - 1] || start >= byteOffset || !byteToString.has(start)) return null;
+    offsets.push(byteToString.get(start));
+  }
+  return offsets;
+}
+
+function normalizeGlyphRequest(request) {
+  if (!request || typeof request !== "object" || typeof request.text !== "string" || request.text.length === 0) return null;
+  const style = request.style;
+  if (!style || !Array.isArray(style.fontStack) || !glyphFiniteNumber(style.sizePx) || style.sizePx <= 0 || style.sizePx > GLYPH_MAX_COORD) return null;
+  if (!Number.isFinite(style.weight) || style.weight < 0 || typeof style.lang !== "string") return null;
+  if (request.colorMode !== 0 && request.colorMode !== 1) return null;
+  const offsets = glyphStringOffsets(request.text, request.clusterStarts);
+  if (!offsets) return null;
+  return { request, style, offsets };
+}
+
+function configureGlyphContext(context, normalized, langSupported) {
+  const { request, style } = normalized;
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.font = glyphFont(request);
+  if (langSupported) context.lang = style.lang;
+  context.textBaseline = "alphabetic";
+  context.textAlign = "left";
+  context.direction = request.rightToLeft ? "rtl" : "ltr";
+  context.fillStyle = "#000000";
+  context.globalAlpha = 1;
+  context.globalCompositeOperation = "source-over";
+  context.shadowColor = "rgba(0,0,0,0)";
+  context.shadowBlur = 0;
+  context.shadowOffsetX = 0;
+  context.shadowOffsetY = 0;
+  context.filter = "none";
+  context.imageSmoothingEnabled = false;
+}
+
+function readGlyphMetrics(context, text, sizePx) {
+  const measured = context.measureText(text);
+  const fields = ["actualBoundingBoxLeft", "actualBoundingBoxRight", "actualBoundingBoxAscent", "actualBoundingBoxDescent", "width"];
+  for (const field of fields) {
+    if (!glyphFiniteNumber(measured[field])) return null;
+  }
+  if (measured.width < 0 || measured.width > GLYPH_MAX_COORD) return null;
+  let ascent = measured.fontBoundingBoxAscent;
+  let descent = measured.fontBoundingBoxDescent;
+  if (!glyphFiniteNumber(ascent) || !glyphFiniteNumber(descent) || ascent < 0 || descent < 0 || (ascent === 0 && descent === 0)) {
+    ascent = Math.max(measured.actualBoundingBoxAscent, 0.8 * sizePx);
+    descent = Math.max(measured.actualBoundingBoxDescent, 0.2 * sizePx);
+  }
+  return {
+    advance: measured.width,
+    left: measured.actualBoundingBoxLeft,
+    right: measured.actualBoundingBoxRight,
+    actualAscent: measured.actualBoundingBoxAscent,
+    actualDescent: measured.actualBoundingBoxDescent,
+    ascent,
+    descent,
+  };
+}
+
+function measureGlyphPrefixes(context, text, offsets, advance) {
+  if (offsets.length === 1) return [0, advance];
+  const prefixes = [0];
+  for (let i = 1; i < offsets.length; i += 1) {
+    const width = context.measureText(text.slice(0, offsets[i])).width;
+    if (!glyphFiniteNumber(width)) return null;
+    prefixes.push(Math.min(advance, Math.max(prefixes[i - 1], width)));
+  }
+  prefixes.push(advance);
+  return prefixes;
+}
+
+function glyphLayout(metrics, pad) {
+  const drawX = Math.ceil(Math.max(0, metrics.left)) + pad;
+  const drawY = Math.ceil(Math.max(0, metrics.actualAscent)) + pad;
+  return {
+    drawX,
+    drawY,
+    width: drawX + Math.ceil(Math.max(metrics.advance, metrics.right)) + pad,
+    height: drawY + Math.ceil(Math.max(0, metrics.actualDescent)) + pad,
+  };
+}
+
+function findGlyphInk(data, width, height) {
+  let minX = width;
+  let minY = height;
+  let maxX = -1;
+  let maxY = -1;
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (data[(y * width + x) * 4 + 3] === 0) continue;
+      minX = Math.min(minX, x);
+      minY = Math.min(minY, y);
+      maxX = Math.max(maxX, x);
+      maxY = Math.max(maxY, y);
+    }
+  }
+  if (maxX < 0) return null;
+  return { minX, minY, maxX, maxY };
+}
+
+function drawGlyph(canvas, context, normalized, metrics, pad, langSupported) {
+  const layout = glyphLayout(metrics, pad);
+  if (layout.width > GLYPH_MAX_DIMENSION || layout.height > GLYPH_MAX_DIMENSION) return { tooLarge: true };
+  canvas.width = layout.width;
+  canvas.height = layout.height;
+  configureGlyphContext(context, normalized, langSupported);
+  context.fillText(normalized.request.text, layout.drawX, layout.drawY);
+  const image = context.getImageData(0, 0, layout.width, layout.height);
+  const ink = findGlyphInk(image.data, layout.width, layout.height);
+  return { image, ink, layout, tooLarge: false };
+}
+
+function packGlyphPixels(image, ink, colorMode) {
+  const width = ink.maxX - ink.minX + 1;
+  const height = ink.maxY - ink.minY + 1;
+  const bytesPerPixel = colorMode === 1 ? 4 : 1;
+  const pixels = new Uint8Array(width * height * bytesPerPixel);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const source = ((ink.minY + y) * image.width + ink.minX + x) * 4;
+      const alpha = image.data[source + 3];
+      if (colorMode === 0) {
+        pixels[y * width + x] = alpha;
+        continue;
+      }
+      const target = (y * width + x) * 4;
+      for (let channel = 0; channel < 3; channel += 1) {
+        pixels[target + channel] = alpha === 0 ? 0 : Math.floor((image.data[source + channel] * alpha + 127) / 255);
+      }
+      pixels[target + 3] = alpha;
+    }
+  }
+  return { pixels, width, height };
+}
+
+export function createGlyphEngine(deps = {}) {
+  const targetGlobal = deps.globalObj ?? globalThis;
+  const Canvas = Object.prototype.hasOwnProperty.call(deps, "OffscreenCanvas") ? deps.OffscreenCanvas : targetGlobal.OffscreenCanvas;
+  let capability = "unavailable";
+  let canvas = null;
+  let context = null;
+  let langSupported = false;
+  let canvasesCreated = 0;
+  let redraws = 0;
+
+  if (typeof Canvas === "function") {
+    try {
+      canvas = new Canvas(1, 1);
+      canvasesCreated += 1;
+      context = canvas.getContext("2d", { willReadFrequently: true, colorSpace: "srgb" });
+      if (context) {
+        const probe = context.measureText("");
+        const validProbe = ["actualBoundingBoxLeft", "actualBoundingBoxRight", "actualBoundingBoxAscent", "actualBoundingBoxDescent"]
+          .every((field) => glyphFiniteNumber(probe[field]));
+        if (validProbe) {
+          langSupported = "lang" in context;
+          capability = "ready";
+        }
+      }
+    } catch {
+      canvas = null;
+      context = null;
+    }
+  }
+
+  function rasterize(request) {
+    if (capability !== "ready") return glyphRejectedResult();
+    try {
+      const normalized = normalizeGlyphRequest(request);
+      if (!normalized) return glyphRejectedResult();
+      configureGlyphContext(context, normalized, langSupported);
+      const metrics = readGlyphMetrics(context, request.text, normalized.style.sizePx);
+      if (!metrics) return glyphRejectedResult();
+      const prefixes = measureGlyphPrefixes(context, request.text, normalized.offsets, metrics.advance);
+      if (!prefixes) return glyphRejectedResult();
+      const base = {
+        ascent: metrics.ascent,
+        descent: metrics.descent,
+        advance: metrics.advance,
+        clusterPrefixes: prefixes,
+        color: request.colorMode === 1,
+      };
+      let drawn = drawGlyph(canvas, context, normalized, metrics, GLYPH_INITIAL_PAD, langSupported);
+      if (drawn.tooLarge) return { status: GLYPH_STATUS_TOO_LARGE };
+      const touching = drawn.ink && (drawn.ink.minX === 0 || drawn.ink.minY === 0 || drawn.ink.maxX === drawn.layout.width - 1 || drawn.ink.maxY === drawn.layout.height - 1);
+      if (touching) {
+        redraws += 1;
+        drawn = drawGlyph(canvas, context, normalized, metrics, GLYPH_RETRY_PAD, langSupported);
+        if (drawn.tooLarge) return { status: GLYPH_STATUS_TOO_LARGE };
+      }
+      if (!drawn.ink) return { ...base, status: GLYPH_STATUS_NO_INK, pixels: new Uint8Array(0), width: 0, height: 0 };
+      const packed = packGlyphPixels(drawn.image, drawn.ink, request.colorMode);
+      return {
+        ...base,
+        ...packed,
+        bearingX: drawn.ink.minX - drawn.layout.drawX,
+        bearingY: drawn.layout.drawY - drawn.ink.minY,
+        status: GLYPH_STATUS_READY,
+      };
+    } catch {
+      return glyphRejectedResult();
+    }
+  }
+
+  function dispose() {
+    if (capability === "closed") return;
+    capability = "closed";
+    const oldCanvas = canvas;
+    canvas = null;
+    context = null;
+    if (oldCanvas) {
+      safeCall(() => { oldCanvas.width = 0; });
+      safeCall(() => { oldCanvas.height = 0; });
+    }
+  }
+
+  return {
+    capability: () => capability,
+    rasterize,
+    dispose,
+    getState: () => ({
+      capability,
+      canvasesCreated,
+      canvasWidth: canvas?.width ?? 0,
+      canvasHeight: canvas?.height ?? 0,
+      redraws,
+      langSupported,
+    }),
+  };
+}
+
 export function createWorkerRuntime(deps = {}) {
   const post = deps.post ?? ((msg, transfer) => (transfer && transfer.length > 0 ? postMessage(msg, transfer) : postMessage(msg)));
   const requestRAFImpl = deps.requestRAF ?? ((cb) => requestAnimationFrame(cb));
   const cancelRAFImpl = deps.cancelRAF ?? ((id) => cancelAnimationFrame(id));
   const clearTimeoutImpl = deps.clearTimeout ?? ((id) => clearTimeout(id));
   const targetGlobal = deps.globalObj ?? globalThis;
+  const glyphEngine = createGlyphEngine({ globalObj: targetGlobal, ...(Object.prototype.hasOwnProperty.call(deps, "OffscreenCanvas") ? { OffscreenCanvas: deps.OffscreenCanvas } : {}) });
 
   // Strictly orthogonal lifecycle flags:
   // - hostDisposed gates only the platform bridge, inbox, and rAF.
@@ -805,6 +1138,7 @@ export function createWorkerRuntime(deps = {}) {
       sampledFilesBeforeStop = true;
     }
     hostDisposed = true;
+    glyphEngine.dispose();
     callbacks = null;
     clipboardHandler = null;
     fileHandler = null;
@@ -1755,6 +2089,13 @@ export function createWorkerRuntime(deps = {}) {
     dispose() {
       localStop();
     },
+    webGlyphCapability() {
+      return glyphEngine.capability();
+    },
+    webGlyphRasterize(request) {
+      if (hostDisposed || terminalSent) return glyphRejectedResult();
+      return glyphEngine.rasterize(request);
+    },
   });
 
   function installGPUFactory(createGPUExecutor, assets, forceWebGL2) {
@@ -1856,6 +2197,7 @@ export function createWorkerRuntime(deps = {}) {
         workerFilesBeforeStop,
         agentQueueLen: agentQueue.length,
         hostEventQueueLen: hostEventQueueCount,
+        glyph: glyphEngine.getState(),
       };
     },
   };

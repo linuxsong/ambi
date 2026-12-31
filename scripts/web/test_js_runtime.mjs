@@ -248,6 +248,7 @@ async function testDataURLImport() {
   assert.equal(typeof hm.isPlainPrintableKey, "function");
   assert.equal(typeof hm.truncateUTF8Bytes, "function");
   assert.equal(typeof wm.createWorkerRuntime, "function");
+  assert.equal(typeof wm.createGlyphEngine, "function");
 }
 
 function testKeyboardSharedVectors(mod) {
@@ -1104,7 +1105,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 35);
+  assert.equal(Object.keys(rt2.host).length, 37);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -7819,6 +7820,402 @@ async function testHostFocusResetR6(makeR3Harness, workerMod) {
   }
 }
 
+function makeGlyphTestRequest(overrides = {}) {
+  const style = {
+    fontStack: ["serif"],
+    sizePx: 16,
+    weight: 400,
+    italic: false,
+    lang: "",
+    dpr: 1,
+    ...(overrides.style ?? {}),
+  };
+  return {
+    style,
+    text: "A",
+    clusterStarts: [0],
+    rightToLeft: false,
+    colorMode: 0,
+    ...overrides,
+    style,
+  };
+}
+
+function makeFakeGlyphCanvas(options = {}) {
+  const instances = [];
+
+  class FakeGlyphContext {
+    constructor(canvas) {
+      this.canvas = canvas;
+      this.measurements = [];
+      this.fillCalls = [];
+      if (options.langSupported !== false) this.lang = "";
+      this.reset();
+    }
+
+    reset() {
+      this.font = "";
+      this.textBaseline = "";
+      this.textAlign = "";
+      this.direction = "";
+      this.fillStyle = "";
+      this.globalAlpha = 0;
+      this.transforms = [];
+    }
+
+    setTransform(...args) {
+      this.transforms.push(args);
+    }
+
+    measureText(text) {
+      if (options.measureThrow && text !== "") throw new Error("measure failed");
+      this.measurements.push(text);
+      const custom = options.metrics?.(text, this) ?? {};
+      return {
+        actualBoundingBoxLeft: -1,
+        actualBoundingBoxRight: Math.max(1, text.length * 10 + 1),
+        actualBoundingBoxAscent: 12,
+        actualBoundingBoxDescent: 4,
+        fontBoundingBoxAscent: 14,
+        fontBoundingBoxDescent: 5,
+        width: text.length * 10,
+        ...custom,
+      };
+    }
+
+    fillText(text, x, y) {
+      if (options.fillThrow) throw new Error("fill failed");
+      this.fillCalls.push({
+        text,
+        x,
+        y,
+        font: this.font,
+        lang: this.lang,
+        textBaseline: this.textBaseline,
+        textAlign: this.textAlign,
+        direction: this.direction,
+        fillStyle: this.fillStyle,
+        globalAlpha: this.globalAlpha,
+        transforms: this.transforms.map((args) => [...args]),
+      });
+    }
+
+    getImageData(x, y, width, height) {
+      if (options.imageThrow) throw new Error("readback failed");
+      const data = new Uint8ClampedArray(width * height * 4);
+      const setPixel = (px, py, rgba) => {
+        if (px < 0 || py < 0 || px >= width || py >= height) return;
+        data.set(rgba, (py * width + px) * 4);
+      };
+      const fill = this.fillCalls[this.fillCalls.length - 1];
+      if (options.paint) {
+        options.paint({ data, width, height, fill, drawIndex: this.fillCalls.length, setPixel });
+      } else if (!options.noInk && fill) {
+        setPixel(fill.x - 1, fill.y - 12, [200, 100, 50, 128]);
+      }
+      return { data, width, height };
+    }
+  }
+
+  class FakeGlyphCanvas {
+    constructor(width, height) {
+      if (options.constructorThrow) throw new Error("canvas denied");
+      this._width = width;
+      this._height = height;
+      this.context = null;
+      instances.push(this);
+    }
+
+    get width() { return this._width; }
+    set width(value) {
+      if (options.zeroWidthThrow && value === 0) throw new Error("width reset failed");
+      this._width = value;
+      this.context?.reset();
+    }
+    get height() { return this._height; }
+    set height(value) {
+      this._height = value;
+      this.context?.reset();
+    }
+
+    getContext(kind, contextOptions) {
+      this.contextKind = kind;
+      this.contextOptions = contextOptions;
+      if (options.contextThrow) throw new Error("context denied");
+      if (options.nullContext) return null;
+      this.context = new FakeGlyphContext(this);
+      if (options.invalidProbe) {
+        const originalMeasure = this.context.measureText.bind(this.context);
+        this.context.measureText = (text) => {
+          const measured = originalMeasure(text);
+          if (text === "") measured.actualBoundingBoxLeft = NaN;
+          return measured;
+        };
+      }
+      return this.context;
+    }
+  }
+
+  return { Canvas: FakeGlyphCanvas, instances };
+}
+
+function testWorkerGlyph(mod) {
+  const { createGlyphEngine, createWorkerRuntime } = mod;
+
+  for (const Canvas of [null, undefined, 1]) {
+    const engine = createGlyphEngine({ OffscreenCanvas: Canvas });
+    assert.equal(engine.capability(), "unavailable");
+    assert.equal(engine.rasterize(makeGlyphTestRequest()).status, 4);
+    engine.dispose();
+    assert.equal(engine.capability(), "closed");
+  }
+  for (const options of [{ invalidProbe: true }, { nullContext: true }, { contextThrow: true }, { constructorThrow: true }]) {
+    const fixture = makeFakeGlyphCanvas(options);
+    const engine = createGlyphEngine({ OffscreenCanvas: fixture.Canvas });
+    assert.equal(engine.capability(), "unavailable");
+    assert.equal(engine.rasterize(makeGlyphTestRequest()).status, 4);
+    engine.dispose();
+  }
+
+  const monoFixture = makeFakeGlyphCanvas();
+  const monoEngine = createGlyphEngine({ OffscreenCanvas: monoFixture.Canvas });
+  assert.equal(monoEngine.capability(), "ready");
+  assert.equal(monoFixture.instances.length, 1);
+  assert.equal(monoFixture.instances[0].contextKind, "2d");
+  assert.deepEqual(monoFixture.instances[0].contextOptions, { willReadFrequently: true, colorSpace: "srgb" });
+  const mono = monoEngine.rasterize(makeGlyphTestRequest());
+  assert.equal(mono.status, 0);
+  assert.deepEqual([...mono.pixels], [128]);
+  assert.equal(mono.width, 1);
+  assert.equal(mono.height, 1);
+  assert.equal(mono.bearingX, -1);
+  assert.equal(mono.bearingY, 12);
+  assert.equal(mono.ascent, 14);
+  assert.equal(mono.descent, 5);
+  assert.equal(mono.advance, 10);
+  assert.deepEqual(mono.clusterPrefixes, [0, 10]);
+  assert.equal(mono.color, false);
+  let fill = monoFixture.instances[0].context.fillCalls.at(-1);
+  assert.equal(fill.textBaseline, "alphabetic");
+  assert.equal(fill.textAlign, "left");
+  assert.equal(fill.direction, "ltr");
+  assert.equal(fill.fillStyle, "#000000");
+  assert.equal(fill.globalAlpha, 1);
+  assert.deepEqual(fill.transforms, [[1, 0, 0, 1, 0, 0]]);
+  monoEngine.rasterize(makeGlyphTestRequest());
+  assert.equal(monoFixture.instances.length, 1, "rasterization must reuse the sole scratch canvas");
+
+  const prefixFixture = makeFakeGlyphCanvas({
+    metrics(text) {
+      const widths = { ABCD: 40, A: 5, AB: 50, ABC: 15 };
+      return text in widths ? { width: widths[text], actualBoundingBoxRight: widths[text] + 1 } : {};
+    },
+  });
+  const prefixEngine = createGlyphEngine({ OffscreenCanvas: prefixFixture.Canvas });
+  const prefixed = prefixEngine.rasterize(makeGlyphTestRequest({ text: "ABCD", clusterStarts: [0, 1, 2, 3] }));
+  assert.equal(prefixed.status, 0);
+  assert.deepEqual(prefixed.clusterPrefixes, [0, 5, 40, 40, 40]);
+  assert.deepEqual(prefixFixture.instances[0].context.measurements, ["", "ABCD", "A", "AB", "ABC"]);
+  const badPrefixFixture = makeFakeGlyphCanvas({
+    metrics(text) { return text === "A" ? { width: NaN } : {}; },
+  });
+  const badPrefixEngine = createGlyphEngine({ OffscreenCanvas: badPrefixFixture.Canvas });
+  assert.equal(badPrefixEngine.rasterize(makeGlyphTestRequest({ text: "AB", clusterStarts: [0, 1] })).status, 4);
+
+  const colorFixture = makeFakeGlyphCanvas({
+    paint({ fill, setPixel }) {
+      setPixel(fill.x, fill.y, [200, 100, 50, 128]);
+      setPixel(fill.x + 1, fill.y, [255, 255, 255, 0]);
+      setPixel(fill.x + 2, fill.y, [1, 2, 3, 255]);
+    },
+  });
+  const colorEngine = createGlyphEngine({ OffscreenCanvas: colorFixture.Canvas });
+  const color = colorEngine.rasterize(makeGlyphTestRequest({ colorMode: 1 }));
+  assert.equal(color.status, 0);
+  assert.equal(color.color, true);
+  assert.equal(color.width, 3);
+  assert.deepEqual([...color.pixels], [100, 50, 25, 128, 0, 0, 0, 0, 1, 2, 3, 255]);
+  assert.ok(colorFixture.instances[0].context.fillCalls.at(-1).font.includes("Apple Color Emoji"));
+
+  const noInkFixture = makeFakeGlyphCanvas({
+    noInk: true,
+    metrics(text) {
+      if (text === "") return {};
+      return {
+        actualBoundingBoxAscent: 1,
+        actualBoundingBoxDescent: 2,
+        fontBoundingBoxAscent: 0,
+        fontBoundingBoxDescent: 0,
+      };
+    },
+  });
+  const noInkEngine = createGlyphEngine({ OffscreenCanvas: noInkFixture.Canvas });
+  const noInk = noInkEngine.rasterize(makeGlyphTestRequest({ style: { sizePx: 20 } }));
+  assert.equal(noInk.status, 2);
+  assert.equal(noInk.width, 0);
+  assert.equal(noInk.height, 0);
+  assert.equal(noInk.pixels.byteLength, 0);
+  assert.equal(noInk.ascent, 16);
+  assert.equal(noInk.descent, 4);
+  assert.deepEqual(noInk.clusterPrefixes, [0, 10]);
+
+  const retryFixture = makeFakeGlyphCanvas({
+    paint({ fill, drawIndex, setPixel }) {
+      if (drawIndex % 2 === 1) setPixel(0, 0, [1, 2, 3, 255]);
+      else setPixel(fill.x, fill.y, [1, 2, 3, 255]);
+    },
+  });
+  const retryEngine = createGlyphEngine({ OffscreenCanvas: retryFixture.Canvas });
+  assert.equal(retryEngine.rasterize(makeGlyphTestRequest()).status, 0);
+  assert.equal(retryFixture.instances[0].context.fillCalls.length, 2);
+  assert.equal(retryEngine.getState().redraws, 1);
+  retryEngine.rasterize(makeGlyphTestRequest());
+  assert.equal(retryFixture.instances.length, 1);
+  assert.equal(retryEngine.getState().redraws, 2);
+
+  const clippedFixture = makeFakeGlyphCanvas({
+    paint({ setPixel }) { setPixel(0, 0, [1, 2, 3, 255]); },
+  });
+  const clippedEngine = createGlyphEngine({ OffscreenCanvas: clippedFixture.Canvas });
+  assert.equal(clippedEngine.rasterize(makeGlyphTestRequest()).status, 0);
+  assert.equal(clippedFixture.instances[0].context.fillCalls.length, 2, "boundary growth retries exactly once");
+
+  const largeFixture = makeFakeGlyphCanvas({
+    metrics(text) { return text === "" ? {} : { width: 1020, actualBoundingBoxRight: 1020 }; },
+  });
+  const largeEngine = createGlyphEngine({ OffscreenCanvas: largeFixture.Canvas });
+  assert.equal(largeEngine.rasterize(makeGlyphTestRequest()).status, 3);
+  assert.equal(largeFixture.instances[0].context.fillCalls.length, 0);
+  const retryLargeFixture = makeFakeGlyphCanvas({
+    metrics(text) { return text === "" ? {} : { width: 990, actualBoundingBoxRight: 990 }; },
+    paint({ setPixel }) { setPixel(0, 0, [1, 2, 3, 255]); },
+  });
+  const retryLargeEngine = createGlyphEngine({ OffscreenCanvas: retryLargeFixture.Canvas });
+  assert.equal(retryLargeEngine.rasterize(makeGlyphTestRequest()).status, 3);
+  assert.equal(retryLargeFixture.instances[0].context.fillCalls.length, 1);
+
+  const badMetricsFixture = makeFakeGlyphCanvas({
+    metrics(text) {
+      if (text === "A") return { width: NaN };
+      if (text === "B") return { width: -1 };
+      if (text === "C") return { width: (1 << 20) + 1 };
+      if (text === "D") return { actualBoundingBoxLeft: Infinity };
+      return {};
+    },
+  });
+  const badMetricsEngine = createGlyphEngine({ OffscreenCanvas: badMetricsFixture.Canvas });
+  for (const text of ["A", "B", "C", "D"]) {
+    assert.equal(badMetricsEngine.rasterize(makeGlyphTestRequest({ text })).status, 4);
+  }
+  for (const options of [{ measureThrow: true }, { fillThrow: true }, { imageThrow: true }]) {
+    const fixture = makeFakeGlyphCanvas(options);
+    const engine = createGlyphEngine({ OffscreenCanvas: fixture.Canvas });
+    assert.equal(engine.rasterize(makeGlyphTestRequest()).status, 4);
+  }
+
+  const invalidEngine = createGlyphEngine({ OffscreenCanvas: makeFakeGlyphCanvas().Canvas });
+  const invalidRequests = [
+    null,
+    makeGlyphTestRequest({ text: "" }),
+    makeGlyphTestRequest({ style: { fontStack: null } }),
+    makeGlyphTestRequest({ style: { sizePx: 0 } }),
+    makeGlyphTestRequest({ style: { weight: -1 } }),
+    makeGlyphTestRequest({ colorMode: 2 }),
+    makeGlyphTestRequest({ clusterStarts: [] }),
+    makeGlyphTestRequest({ text: "AB", clusterStarts: [1, 0] }),
+    makeGlyphTestRequest({ text: "é", clusterStarts: [0, 1] }),
+  ];
+  for (const request of invalidRequests) assert.equal(invalidEngine.rasterize(request).status, 4);
+
+  const font = colorEngine.rasterize(makeGlyphTestRequest({
+    colorMode: 1,
+    style: {
+      fontStack: ["inherit", "A\"B\\C\u0001\u0000", "", "serif", "BlinkMacSystemFont", 42],
+      weight: 0,
+      italic: true,
+      lang: "zh-Hant",
+    },
+  }));
+  assert.equal(font.status, 0);
+  fill = colorFixture.instances[0].context.fillCalls.at(-1);
+  assert.ok(fill.font.startsWith("italic 400 16px "));
+  assert.ok(fill.font.includes('"inherit"'));
+  assert.ok(fill.font.includes('A\\"B\\\\C\\1 \ufffd'));
+  assert.ok(fill.font.includes(", serif, BlinkMacSystemFont,"));
+  assert.ok(fill.font.includes("PingFang TC"));
+  assert.equal(fill.lang, "zh-Hant");
+  const clampedFont = colorEngine.rasterize(makeGlyphTestRequest({ style: { weight: 2000 } }));
+  assert.equal(clampedFont.status, 0);
+  assert.ok(colorFixture.instances[0].context.fillCalls.at(-1).font.startsWith("1000 16px "));
+  const tinyFont = colorEngine.rasterize(makeGlyphTestRequest({ style: { sizePx: 1e-25 } }));
+  assert.equal(tinyFont.status, 0);
+  const tinySize = colorFixture.instances[0].context.fillCalls.at(-1).font.split(" ")[1];
+  assert.equal(tinySize.includes("e"), false);
+  assert.notEqual(tinySize, "0px");
+  assert.ok(tinySize.endsWith("1px"));
+
+  for (const [lang, family] of [
+    ["zh-Hans", "PingFang SC"],
+    ["zh-Hant", "PingFang TC"],
+    ["zh-HK", "PingFang HK"],
+    ["ja", "Hiragino Kaku Gothic ProN"],
+    ["ko", "Apple SD Gothic Neo"],
+  ]) {
+    assert.equal(monoEngine.rasterize(makeGlyphTestRequest({ style: { lang } })).status, 0);
+    fill = monoFixture.instances[0].context.fillCalls.at(-1);
+    assert.ok(fill.font.includes(family));
+    assert.equal(fill.lang, lang);
+  }
+  assert.equal(monoEngine.rasterize(makeGlyphTestRequest({ rightToLeft: true, style: { fontStack: [], lang: "en-US" } })).status, 0);
+  fill = monoFixture.instances[0].context.fillCalls.at(-1);
+  assert.equal(fill.direction, "rtl");
+  assert.ok(fill.font.endsWith("sans-serif"));
+  const noLangFixture = makeFakeGlyphCanvas({ langSupported: false });
+  const noLangEngine = createGlyphEngine({ OffscreenCanvas: noLangFixture.Canvas });
+  assert.equal(noLangEngine.getState().langSupported, false);
+  assert.equal(noLangEngine.rasterize(makeGlyphTestRequest({ style: { lang: "zh-HK" } })).status, 0);
+  assert.ok(noLangFixture.instances[0].context.fillCalls.at(-1).font.includes("PingFang HK"));
+  assert.equal("lang" in noLangFixture.instances[0].context, false);
+
+  const disposeFixture = makeFakeGlyphCanvas();
+  const disposeEngine = createGlyphEngine({ OffscreenCanvas: disposeFixture.Canvas });
+  const disposedCanvas = disposeFixture.instances[0];
+  disposeEngine.dispose();
+  assert.equal(disposedCanvas.width, 0);
+  assert.equal(disposedCanvas.height, 0);
+  assert.equal(disposeEngine.capability(), "closed");
+  assert.equal(disposeEngine.getState().canvasWidth, 0);
+  assert.equal(disposeEngine.rasterize(makeGlyphTestRequest()).status, 4);
+  disposeEngine.dispose();
+  const partialDisposeFixture = makeFakeGlyphCanvas({ zeroWidthThrow: true });
+  const partialDisposeEngine = createGlyphEngine({ OffscreenCanvas: partialDisposeFixture.Canvas });
+  partialDisposeEngine.dispose();
+  assert.equal(partialDisposeFixture.instances[0].height, 0);
+
+  const runtimeFixture = makeFakeGlyphCanvas();
+  const runtime = createWorkerRuntime({ post() {}, globalObj: {}, OffscreenCanvas: runtimeFixture.Canvas });
+  assert.equal(runtime.host.webGlyphCapability(), "ready");
+  assert.equal(runtime.host.webGlyphRasterize(makeGlyphTestRequest()).status, 0);
+  runtime.localStop();
+  assert.equal(runtime.getState().glyph.capability, "closed");
+  assert.equal(runtime.getState().glyph.canvasWidth, 0);
+  assert.equal(runtime.host.webGlyphCapability(), "closed");
+  assert.equal(runtime.host.webGlyphRasterize(makeGlyphTestRequest()).status, 4);
+  runtime.localStop();
+  monoEngine.dispose();
+  colorEngine.dispose();
+  prefixEngine.dispose();
+  badPrefixEngine.dispose();
+  noInkEngine.dispose();
+  retryEngine.dispose();
+  clippedEngine.dispose();
+  largeEngine.dispose();
+  retryLargeEngine.dispose();
+  badMetricsEngine.dispose();
+  invalidEngine.dispose();
+  noLangEngine.dispose();
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -7845,6 +8242,7 @@ async function main() {
   await testResizeObserverDevicePixelContentBox(hostMod);
   await testTextBridgeDualPaths(hostMod);
   await testWorkerModule(workerMod);
+  testWorkerGlyph(workerMod);
   await testPrefsLocalePasteClipboard2A2a(hostMod, workerMod);
   await testFilesAndVisibility2A2b(hostMod, workerMod);
   await testAriaLayerAndFocusArbiter4A1(hostMod, workerMod);
@@ -8223,6 +8621,51 @@ async function main() {
     ["worker:3c1_host_sync_post", workerCov, workerSource, 'type: "syncHosts",', "syncHosts(patch) {"],
     ["worker:r6_sync_window_visible", workerCov, workerSource, '...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),', "syncHosts(patch) {"],
     ["worker:3c1_host_cmd_post", workerCov, workerSource, 'type: "hostCommand",', "hostCommand(cmd) {"],
+    ["worker:glyph_css_generic", workerCov, workerSource, "if (GLYPH_GENERIC_FAMILIES.has(family)) return family;", "function glyphCSSFamily(family) {"],
+    ["worker:glyph_css_nul", workerCov, workerSource, 'escaped += "\\ufffd";', "function glyphCSSFamily(family) {"],
+    ["worker:glyph_css_control", workerCov, workerSource, 'escaped += `\\\\${code.toString(16)} `;', "function glyphCSSFamily(family) {"],
+    ["worker:glyph_css_escape", workerCov, workerSource, 'escaped += `\\\\${ch}`;', "function glyphCSSFamily(family) {"],
+    ["worker:glyph_css_literal", workerCov, workerSource, "escaped += ch;", "function glyphCSSFamily(family) {"],
+    ["worker:glyph_lang_hk", workerCov, workerSource, 'return "hk";', "function glyphLanguageKey(lang) {"],
+    ["worker:glyph_lang_hant", workerCov, workerSource, 'return "hant";', "function glyphLanguageKey(lang) {"],
+    ["worker:glyph_lang_ja", workerCov, workerSource, 'return "ja";', "function glyphLanguageKey(lang) {"],
+    ["worker:glyph_lang_ko", workerCov, workerSource, 'return "ko";', "function glyphLanguageKey(lang) {"],
+    ["worker:glyph_lang_hans", workerCov, workerSource, 'return "hans";', "function glyphLanguageKey(lang) {"],
+    ["worker:glyph_decimal_exponent", workerCov, workerSource, 'return `0.${"0".repeat(-Number(exponentText) - 1)}${digits}`;', "function glyphDecimal(value) {"],
+    ["worker:glyph_font_skip_family", workerCov, workerSource, "if (typeof family !== \"string\" || family.length === 0 || seen.has(family)) return;", "function glyphFont(request) {"],
+    ["worker:glyph_font_emoji", workerCov, workerSource, "for (const family of GLYPH_EMOJI_FAMILIES) append(family);", "function glyphFont(request) {"],
+    ["worker:glyph_offsets_initial_invalid", workerCov, workerSource, "if (!Array.isArray(clusterStarts) || clusterStarts.length === 0 || clusterStarts[0] !== 0) return null;", "function glyphStringOffsets(text, clusterStarts) {"],
+    ["worker:glyph_offsets_invalid", workerCov, workerSource, "if (!Number.isSafeInteger(start) || start <= clusterStarts[i - 1] || start >= byteOffset || !byteToString.has(start)) return null;", "function glyphStringOffsets(text, clusterStarts) {"],
+    ["worker:glyph_context_lang", workerCov, workerSource, "if (langSupported) context.lang = style.lang;", "function configureGlyphContext(context, normalized, langSupported) {"],
+    ["worker:glyph_metrics_nonfinite", workerCov, workerSource, "if (!glyphFiniteNumber(measured[field])) return null;", "function readGlyphMetrics(context, text, sizePx) {"],
+    ["worker:glyph_metrics_width_invalid", workerCov, workerSource, "if (measured.width < 0 || measured.width > GLYPH_MAX_COORD) return null;", "function readGlyphMetrics(context, text, sizePx) {"],
+    ["worker:glyph_metrics_fallback", workerCov, workerSource, "ascent = Math.max(measured.actualBoundingBoxAscent, 0.8 * sizePx);", "function readGlyphMetrics(context, text, sizePx) {"],
+    ["worker:glyph_prefix_single", workerCov, workerSource, "if (offsets.length === 1) return [0, advance];", "function measureGlyphPrefixes(context, text, offsets, advance) {"],
+    ["worker:glyph_prefix_invalid", workerCov, workerSource, "if (!glyphFiniteNumber(width)) return null;", "function measureGlyphPrefixes(context, text, offsets, advance) {"],
+    ["worker:glyph_prefix_clamp", workerCov, workerSource, "prefixes.push(Math.min(advance, Math.max(prefixes[i - 1], width)));", "function measureGlyphPrefixes(context, text, offsets, advance) {"],
+    ["worker:glyph_scan_no_ink", workerCov, workerSource, "if (maxX < 0) return null;", "function findGlyphInk(data, width, height) {"],
+    ["worker:glyph_draw_too_large", workerCov, workerSource, "if (layout.width > GLYPH_MAX_DIMENSION || layout.height > GLYPH_MAX_DIMENSION) return { tooLarge: true };", "function drawGlyph(canvas, context, normalized, metrics, pad, langSupported) {"],
+    ["worker:glyph_pack_mono", workerCov, workerSource, "pixels[y * width + x] = alpha;", "function packGlyphPixels(image, ink, colorMode) {"],
+    ["worker:glyph_pack_color", workerCov, workerSource, "pixels[target + channel] = alpha === 0 ? 0 : Math.floor((image.data[source + channel] * alpha + 127) / 255);", "function packGlyphPixels(image, ink, colorMode) {"],
+    ["worker:glyph_probe_options", workerCov, workerSource, 'context = canvas.getContext("2d", { willReadFrequently: true, colorSpace: "srgb" });', "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_probe_ready", workerCov, workerSource, 'capability = "ready";', "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_probe_catch", workerCov, workerSource, "} catch {\n      canvas = null;\n      context = null;\n    }", "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_closed_rejected", workerCov, workerSource, 'if (capability !== "ready") return glyphRejectedResult();', "function rasterize(request) {"],
+    ["worker:glyph_request_rejected", workerCov, workerSource, "if (!normalized) return glyphRejectedResult();", "function rasterize(request) {"],
+    ["worker:glyph_metrics_rejected", workerCov, workerSource, "if (!metrics) return glyphRejectedResult();", "function rasterize(request) {"],
+    ["worker:glyph_prefix_rejected", workerCov, workerSource, "if (!prefixes) return glyphRejectedResult();", "function rasterize(request) {"],
+    ["worker:glyph_initial_too_large", workerCov, workerSource, "let drawn = drawGlyph(canvas, context, normalized, metrics, GLYPH_INITIAL_PAD, langSupported);\n      if (drawn.tooLarge) return { status: GLYPH_STATUS_TOO_LARGE };", "function rasterize(request) {"],
+    ["worker:glyph_boundary_retry", workerCov, workerSource, "redraws += 1;", "function rasterize(request) {"],
+    ["worker:glyph_retry_too_large", workerCov, workerSource, "drawn = drawGlyph(canvas, context, normalized, metrics, GLYPH_RETRY_PAD, langSupported);\n        if (drawn.tooLarge) return { status: GLYPH_STATUS_TOO_LARGE };", "function rasterize(request) {"],
+    ["worker:glyph_no_ink_result", workerCov, workerSource, "if (!drawn.ink) return { ...base, status: GLYPH_STATUS_NO_INK, pixels: new Uint8Array(0), width: 0, height: 0 };", "function rasterize(request) {"],
+    ["worker:glyph_ready_result", workerCov, workerSource, "bearingX: drawn.ink.minX - drawn.layout.drawX,", "function rasterize(request) {"],
+    ["worker:glyph_rasterize_catch", workerCov, workerSource, "} catch {\n      return glyphRejectedResult();\n    }", "function rasterize(request) {"],
+    ["worker:glyph_dispose_closed_return", workerCov, workerSource, 'if (capability === "closed") return;', "  function dispose() {\n    if (capability === \"closed\") return;"],
+    ["worker:glyph_dispose_width", workerCov, workerSource, "safeCall(() => { oldCanvas.width = 0; });", "  function dispose() {\n    if (capability === \"closed\") return;"],
+    ["worker:glyph_dispose_height", workerCov, workerSource, "safeCall(() => { oldCanvas.height = 0; });", "  function dispose() {\n    if (capability === \"closed\") return;"],
+    ["worker:glyph_runtime_state", workerCov, workerSource, "glyph: glyphEngine.getState(),", "    getState() {"],
+    ["worker:glyph_host_capability", workerCov, workerSource, "return glyphEngine.capability();", "    webGlyphCapability() {"],
+    ["worker:glyph_host_disposed", workerCov, workerSource, "if (hostDisposed || terminalSent) return glyphRejectedResult();", "    webGlyphRasterize(request) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

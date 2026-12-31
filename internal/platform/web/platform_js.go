@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/webglyph"
 )
 
 const hostGlobalName = "__ambiPlatformHost"
@@ -75,12 +76,13 @@ type Platform struct {
 	fatalShown    atomic.Bool
 
 	// Host bridge and resident JS callbacks (SSOT row 10).
-	host        js.Value
-	perf        js.Value
-	jsFuncs     []js.Func
-	liveFuncCnt atomic.Int32
-	u8Ctor      js.Value
-	u8Clamped   js.Value
+	host          js.Value
+	perf          js.Value
+	jsFuncs       []js.Func
+	liveFuncCnt   atomic.Int32
+	u8Ctor        js.Value
+	u8Clamped     js.Value
+	glyphProvider *jsWebGlyphProvider
 
 	// Queues and wakeup channel (SSOT rows 5 & 6).
 	mu             sync.Mutex
@@ -144,7 +146,17 @@ func newWithHost(host js.Value) *Platform {
 	}
 	p.initFileBridge()
 	p.initAgentBridge()
+	p.glyphProvider = newJSWebGlyphProvider(host)
 	return p
+}
+
+// WebGlyphProvider returns the stable Worker-backed glyph provider. Archived
+// text epochs may retain it until Platform teardown; later calls then reject.
+func (p *Platform) WebGlyphProvider() webglyph.Provider {
+	if p == nil {
+		return nil
+	}
+	return p.glyphProvider
 }
 
 func (p *Platform) workerNowEpochMs() float64 {

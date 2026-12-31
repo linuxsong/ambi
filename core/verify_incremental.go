@@ -1187,6 +1187,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				state:             sc.editable.state,
 				spec:              EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder, Controlled: sc.editable.spec.Controlled},
 				controlledTracked: sc.editable.controlledTracked,
+				controlledState:   sc.editable.controlledState,
 				lastControlled:    sc.editable.lastControlled,
 				proj:              sc.editable.proj,
 				strictBase:        sc.editable.strictBase,
@@ -4648,7 +4649,7 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	if me == nil {
 		return nil
 	}
-	if me.spec.Controlled != re.spec.Controlled || me.controlledTracked != re.controlledTracked ||
+	if me.spec.Controlled != re.spec.Controlled || me.controlledTracked != re.controlledTracked || me.controlledState != re.controlledState ||
 		me.lastControlled != re.lastControlled || me.proj != re.proj || !strictFrameBaselineEqual(&me.strictBase, &re.strictBase) {
 		return mismatchf("%s controlled editable mismatch", path)
 	}

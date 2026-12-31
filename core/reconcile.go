@@ -2226,9 +2226,6 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		if stateSwapped {
 			st.removeSeenTextStateIfMatch(ec.state, node.id)
 			ec.state = elem.spec.State
-			ec.controlledTracked = false
-			ec.lastControlled = ControlledText{}
-			ec.strictBase = strictFrameBaseline{}
 			ec.proj = editableFrameProjection{}
 			// Symmetrically reset committedScrollX, preferredX, and vertical scroll offset on both main and Oracle trees.
 			ec.committedScrollX = 0

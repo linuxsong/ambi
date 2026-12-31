@@ -190,7 +190,11 @@ func TestControlledMergeRevisions(t *testing.T) {
 func TestControlledOracleMismatch(t *testing.T) {
 	s := NewTextFieldState("a")
 	newNode := func(tracked bool) *RenderNode {
-		return &RenderNode{cold: &nodeCold{editable: &editableCold{state: s, controlledTracked: tracked}}}
+		ec := &editableCold{state: s, controlledTracked: tracked}
+		if tracked {
+			ec.controlledState = s
+		}
+		return &RenderNode{cold: &nodeCold{editable: ec}}
 	}
 	if err := compareNodeEditable("controlled", newNode(false), newNode(false)); err != nil {
 		t.Fatalf("equal controlled state failed comparison: %v", err)

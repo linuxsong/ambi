@@ -469,6 +469,9 @@ func TestControlledTextSizeAndAllocs(t *testing.T) {
 	for _, mode := range []ControlledTextMode{ControlledTextNone, ControlledTextStrict, ControlledTextExternal} {
 		ec.spec.Controlled = ControlledText{Mode: mode, Text: s.text}
 		ec.controlledTracked = mode != ControlledTextNone
+		if ec.controlledTracked {
+			ec.controlledState = s
+		}
 		ec.lastControlled = ec.spec.Controlled
 		if got := testing.AllocsPerRun(100, func() {
 			ec.refreshControlledProjection(nil, nil)

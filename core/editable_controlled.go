@@ -116,12 +116,13 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 		return editableFrameProjection{}
 	}
 	s, b := ec.state, &ec.strictBase
-	p := editableFrameProjection{textRev: s.textRev, epochChanged: ec.controlledTracked && c.Epoch != ec.lastControlled.Epoch}
-	if c.Mode == ControlledTextExternal && ec.controlledTracked && c.Text == ec.lastControlled.Text && !p.epochChanged {
+	tracked := ec.controlledTracked && ec.controlledState == s
+	p := editableFrameProjection{textRev: s.textRev, epochChanged: tracked && c.Epoch != ec.lastControlled.Epoch}
+	if c.Mode == ControlledTextExternal && tracked && c.Text == ec.lastControlled.Text && !p.epochChanged {
 		return p
 	}
 	switch {
-	case !ec.controlledTracked && c.Text != "" && s.pristineForControlledInit():
+	case !tracked && c.Text != "" && s.pristineForControlledInit():
 		p.kind = controlledProjInit
 	case c.Mode == ControlledTextStrict && b.active && b.state == s:
 		switch {
@@ -265,13 +266,16 @@ func (p *framePipeline) commitEditableProjection(ec *editableCold, entry textFie
 			}
 		}
 	}
-	if w != nil && (proj.breaksIME() || textMutated || selMutated) {
+	staleNodeComp := w != nil && w.ime.comp.active && w.ime.comp.nodeID == entry.nodeID && w.ime.comp.statePtr != state
+	if w != nil && (staleNodeComp || proj.breaksIME() || textMutated || selMutated) {
 		w.syncIMEAfterControlledCommit(p.tree, entry.nodeID, state, textMutated, selMutated, proj.epochChanged, skipPaint)
 	}
 	ec.controlledTracked = ec.spec.Controlled.Mode != ControlledTextNone
 	if ec.controlledTracked {
+		ec.controlledState = state
 		ec.lastControlled = ec.spec.Controlled
 	} else {
+		ec.controlledState = nil
 		ec.lastControlled = ControlledText{}
 	}
 }

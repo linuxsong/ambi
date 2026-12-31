@@ -210,6 +210,56 @@ func TestControlledIMEMovedState(t *testing.T) {
 	assertSettledOracle(t, hc, "moved composing state")
 }
 
+func TestControlledIMEStateSwapClearsSameNodeComposition(t *testing.T) {
+	for _, projection := range []bool{true, false} {
+		name := "equal"
+		if projection {
+			name = "sync"
+		}
+		t.Run(name, func(t *testing.T) {
+			state := NewTextFieldState("a")
+			nextText := "controlled"
+			if projection {
+				nextText = "draft"
+			}
+			next := NewTextFieldState(nextText)
+			swapped := NewState(false)
+			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+				current, text := state, "a"
+				if swapped.Get(cx) {
+					current, text = next, "controlled"
+				}
+				return EditableText(EditableTextSpec{
+					State: current, Controlled: ControlledText{Mode: ControlledTextExternal, Text: text},
+				}).ID("ed").Style(imeFieldStyle())
+			}), 260, 80)
+			w := hc.win
+			id := focusEditableByID(t, hc, "ed")
+			w.sendPreedit("ni", 2)
+			hc.Frame()
+			oldSession := w.ime.session.id
+			if !w.ime.comp.active || oldSession == 0 {
+				t.Fatal("missing composition before state swap")
+			}
+			swapped.Set(true)
+			hc.Frame()
+			assertFrameOracle(t, hc, "same-node controlled state swap")
+			n := w.pipeline.tree.arena.resolve(id)
+			if n == nil || n.editableCold().state != next || next.text != "controlled" {
+				t.Fatal("state swap did not commit on the original node")
+			}
+			newSession := w.ime.session.id
+			if w.ime.comp.active || newSession == 0 || newSession == oldSession || w.ime.session.statePtr != next {
+				t.Fatalf("composition=%v session=%d/%d state=%p/%p", w.ime.comp.active, oldSession, newSession, state, w.ime.session.statePtr)
+			}
+			hc.SendText("x")
+			if w.ime.session.id != newSession {
+				t.Fatalf("plain text rotated the new session: %d -> %d", newSession, w.ime.session.id)
+			}
+		})
+	}
+}
+
 func TestControlledIMEDeferredSync(t *testing.T) {
 	for _, mode := range []string{"batch", "platform", "skipPaint"} {
 		t.Run(mode, func(t *testing.T) {

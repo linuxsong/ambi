@@ -262,3 +262,164 @@ func checkControlledUnwind(t *testing.T, kind string) {
 	}
 	assertNoVerifyErr(t, hc)
 }
+
+func TestControlledUnwindStateSwapRestoresStrictBaseline(t *testing.T) {
+	state, next := NewTextFieldState("a"), NewTextFieldState("")
+	swapped := NewState(false)
+	trip := true
+	hc := newLayerCore(t, Column(
+		Func(func(cx *Cx) Element {
+			current := state
+			if swapped.Get(cx) {
+				current = next
+			}
+			return EditableText(EditableTextSpec{
+				State: current, Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+			}).ID("field")
+		}),
+		Func(func(cx *Cx) Element {
+			if swapped.Get(cx) && trip {
+				panic("phase one")
+			}
+			return Div()
+		}),
+	))
+	id := focusEditableByID(t, hc, "field")
+	w := hc.win
+	editedBefore := w.focus.activeEdit.editedSinceFocus
+	hc.SendText("x")
+	if state.text != "ax" || !w.focus.activeEdit.editedSinceFocus {
+		t.Fatal("missing strict edit before unwind")
+	}
+	layerPanickingFrame(t, hc, func() { swapped.Set(true) })
+	trip = false
+	ec := hc.pipeline().tree.arena.resolve(id).editableCold()
+	if ec.controlledState != state || !ec.strictBase.active || ec.strictBase.state != state {
+		t.Fatalf("unwind state=%p/%p controlled=%p/%p tracked=%v strict=%+v", ec.state, state, ec.controlledState, state, ec.controlledTracked, ec.strictBase)
+	}
+	var proj editableFrameProjection
+	p := hc.pipeline()
+	p.beforePublishStepHook = func(step int) {
+		if step == 4 {
+			proj = ec.proj
+		}
+	}
+	swapped.Set(false)
+	hc.Frame()
+	p.beforePublishStepHook = nil
+	if ec.state != state || proj.kind != controlledProjStrictRevert || state.text != "a" || state.PeekCanUndo() ||
+		w.focus.activeEdit.editedSinceFocus != editedBefore {
+		t.Fatalf("recovery projection=%v text=%q undo=%v edited=%v/%v", proj.kind, state.text, state.PeekCanUndo(), w.focus.activeEdit.editedSinceFocus, editedBefore)
+	}
+	assertFrameOracle(t, hc, "strict state-swap unwind")
+}
+
+func TestControlledUnwindStateSwapRestoresExternalEpoch(t *testing.T) {
+	state, next := NewTextFieldState("original"), NewTextFieldState("")
+	swapped := NewState(false)
+	epoch := NewState(uint64(0))
+	trip := true
+	hc := newLayerCore(t, Column(
+		Func(func(cx *Cx) Element {
+			current := state
+			if swapped.Get(cx) {
+				current = next
+			}
+			return EditableText(EditableTextSpec{
+				State: current,
+				Controlled: ControlledText{
+					Mode: ControlledTextExternal, Text: "original", Epoch: epoch.Get(cx),
+				},
+			}).ID("field").Style(imeFieldStyle())
+		}),
+		Func(func(cx *Cx) Element {
+			if swapped.Get(cx) && trip {
+				panic("phase one")
+			}
+			return Div()
+		}),
+	))
+	id := focusEditableByID(t, hc, "field")
+	w := hc.win
+	w.sendPreedit("ni", 2)
+	hc.Frame()
+	oldSession := w.ime.session.id
+	if !w.ime.comp.active || oldSession == 0 {
+		t.Fatal("missing composition before unwind")
+	}
+	layerPanickingFrame(t, hc, func() {
+		epoch.Set(1)
+		swapped.Set(true)
+	})
+	trip = false
+	ec := hc.pipeline().tree.arena.resolve(id).editableCold()
+	if ec.controlledState != state || ec.lastControlled.Epoch != 0 || !w.ime.comp.active {
+		t.Fatalf("unwind state=%p/%p controlled=%p/%p last=%+v composition=%+v", ec.state, state, ec.controlledState, state, ec.lastControlled, w.ime.comp)
+	}
+	var proj editableFrameProjection
+	p := hc.pipeline()
+	p.beforePublishStepHook = func(step int) {
+		if step == 4 {
+			proj = ec.proj
+		}
+	}
+	swapped.Set(false)
+	hc.Frame()
+	p.beforePublishStepHook = nil
+	if ec.state != state || proj.kind != controlledProjEpochReset || !proj.epochChanged || w.ime.comp.active ||
+		w.ime.session.id == oldSession || w.ime.session.id == 0 || state.text != "original" {
+		t.Fatalf("recovery projection=%+v composition=%v session=%d/%d text=%q", proj, w.ime.comp.active, oldSession, w.ime.session.id, state.text)
+	}
+	assertFrameOracle(t, hc, "external epoch state-swap unwind")
+}
+
+func TestControlledSuccessfulStateSwapDropsOldSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode ControlledTextMode
+	}{{"none", ControlledTextNone}, {"strict", ControlledTextStrict}, {"external", ControlledTextExternal}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mode := tc.mode
+			state, next := NewTextFieldState("a"), NewTextFieldState("next")
+			swapped := NewState(false)
+			control := NewState(ControlledText{Mode: mode, Text: "a"})
+			hc := newLayerCore(t, Func(func(cx *Cx) Element {
+				current := state
+				if swapped.Get(cx) {
+					current = next
+				}
+				return EditableText(EditableTextSpec{State: current, Controlled: control.Get(cx)}).ID("field")
+			}))
+			id := focusEditableByID(t, hc, "field")
+			hc.SendText("x")
+			swapped.Set(true)
+			hc.Frame()
+			ec := hc.pipeline().tree.arena.resolve(id).editableCold()
+			wantControlledState := next
+			if mode == ControlledTextNone {
+				wantControlledState = nil
+			}
+			if ec.controlledState != wantControlledState || ec.strictBase.active {
+				t.Fatal("successful swap retained the previous controlled snapshot")
+			}
+			var proj editableFrameProjection
+			p := hc.pipeline()
+			p.beforePublishStepHook = func(step int) {
+				if step == 4 {
+					proj = ec.proj
+				}
+			}
+			swapped.Set(false)
+			hc.Frame()
+			p.beforePublishStepHook = nil
+			wantText, wantKind := "a", controlledProjSync
+			if mode == ControlledTextNone {
+				wantText, wantKind = "ax", controlledProjNone
+			}
+			if proj.kind != wantKind || state.text != wantText || ec.strictBase.active {
+				t.Fatalf("mode=%d projection=%v text=%q strictBase=%v", mode, proj.kind, state.text, ec.strictBase.active)
+			}
+			assertFrameOracle(t, hc, "successful state swap")
+		})
+	}
+}

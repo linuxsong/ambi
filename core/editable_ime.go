@@ -816,15 +816,16 @@ func (s *TextFieldState) onProgrammaticMutationKind(textMutated, selMutated bool
 // syncIMEAfterControlledCommit publishes the invalidation in memory. The frame
 // already hid preedit, and platform sync and any wake belong to the frame exit.
 func (w *Window) syncIMEAfterControlledCommit(t *treeStore, nodeID NodeID, state *TextFieldState, textMutated, selMutated, epochChanged, skipPaint bool) {
-	brokeComp := w.ime.comp.active && w.ime.comp.statePtr == state
+	brokeComp := w.ime.comp.active && (w.ime.comp.statePtr == state || w.ime.comp.nodeID == nodeID)
+	compState := w.ime.comp.statePtr
 	if brokeComp {
 		prevID := w.ime.comp.nodeID
 		w.ime.comp.clear()
-		if skipPaint || prevID != nodeID {
+		if skipPaint || prevID != nodeID || compState != state {
 			t.markDirty(t.arena.resolve(prevID), dirtyPaint)
 		}
 	}
-	if (brokeComp || epochChanged) && w.ime.session.id != 0 && w.ime.session.statePtr == state {
+	if (brokeComp || epochChanged) && w.ime.session.id != 0 && (w.ime.session.statePtr == state || (brokeComp && w.ime.session.statePtr == compState)) {
 		w.rotateActiveIMESession()
 	}
 	invalidate := textMutated || brokeComp || epochChanged

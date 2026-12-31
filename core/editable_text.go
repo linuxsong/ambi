@@ -320,6 +320,7 @@ type editableCold struct {
 	committedState    *TextFieldState
 	spec              EditableTextSpec
 	controlledTracked bool
+	controlledState   *TextFieldState
 	lastControlled    ControlledText
 	strictBase        strictFrameBaseline
 	proj              editableFrameProjection

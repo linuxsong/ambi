@@ -196,18 +196,38 @@ func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
 	md, ed := math.Frexp(d)
 	bLoScaled := math.Ldexp(bLo, -eb)
 	cLoScaled := math.Ldexp(cLo, -ec)
+	bUnder := bLo != 0 && math.Abs(bLoScaled) < 0x1p-900
+	cUnder := cLo != 0 && math.Abs(cLoScaled) < 0x1p-900
+	if bUnder {
+		bLoScaled = 0
+	}
+	if cUnder {
+		cLoScaled = 0
+	}
 	e1 := ea + eb
 	e2 := ec + ed
-	if e1 >= e2+3 {
-		return ls
+	var hi int
+	switch {
+	case e1 >= e2+3:
+		hi = ls
+	case e2 >= e1+3:
+		hi = -ls
+	case e1 >= e2:
+		hi = cmpScaledSterbenz(math.Ldexp(ma, e1-e2), mb, bLoScaled, mc, cLoScaled, md)
+	default:
+		hi = cmpScaledSterbenz(ma, mb, bLoScaled, mc, cLoScaled, math.Ldexp(md, e2-e1))
 	}
-	if e2 >= e1+3 {
-		return -ls
+	if hi != 0 || (!bUnder && !cUnder) {
+		return hi
 	}
-	if e1 >= e2 {
-		return cmpScaledSterbenz(math.Ldexp(ma, e1-e2), mb, bLoScaled, mc, cLoScaled, md)
+	var remB, remC float64
+	if bUnder {
+		remB = bLo
 	}
-	return cmpScaledSterbenz(ma, mb, bLoScaled, mc, cLoScaled, math.Ldexp(md, e2-e1))
+	if cUnder {
+		remC = cLo
+	}
+	return cmpExactProd(a, remB, 0, remC, 0, d)
 }
 
 type explicitGridAutoFitMetrics struct {

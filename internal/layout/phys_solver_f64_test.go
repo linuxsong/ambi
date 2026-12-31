@@ -1061,15 +1061,37 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 	if got := cmpExactProd(100, 1, 0x1.8000000000002p-54, 1, 0x1.8000000000003p-54, 100); got != -1 {
 		t.Fatalf("cmpExactProd R3c road1 counterexample = %d, want -1", got)
 	}
-	// Construct corresponding autoRepeatMinDoOverflow style with two single percent components differing at bit -54.
-	lowLimbStyle := DefaultStyle()
-	lowLimbStyle.Display = DisplayGrid
-	lowLimbStyle.GridTemplateColumns = NewGridTemplateTracks(
-		GridTemplateSingle(TrackPercent(99)),
-		GridTemplateRepeat(RepeatAutoFill(), TrackLength(0.01)),
-	)
-	if llReps, _ := computeExplicitGridSizeInAxis(&lowLimbStyle, some(1+0x1.8000000000003p-54), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1); llReps != 2 {
-		t.Fatalf("autoRepeatMinDoOverflow low-limb exact boundary got %d, want 2", llReps)
+	// Exact low-limb boundary via explicitGridAutoFitMetrics (requires Shewchuk expansion; Neumaier would round diff to 0).
+	lowLimbMetrics := explicitGridAutoFitMetrics{
+		innerSize:         100,
+		nonRepP:           99,
+		nonRepPC:          -0x1.8000000000003p-54,
+		perRepL:           1,
+		perRepLC:          0x1.8000000000002p-54,
+		nonAutoTrackCount: 1,
+		repTrackCount:     1,
+	}
+	if lowLimbMetrics.reachesOrOverflows(1) {
+		t.Fatalf("lowLimbMetrics.reachesOrOverflows(1) = true, want false (100*(1+2e-54) < (1+3e-54)*100)")
+	}
+	if gotReps := refineAutoRepeatCount(autoRepeatMinDoOverflow, 1, 100, lowLimbMetrics); gotReps != 2 {
+		t.Fatalf("refineAutoRepeatCount(autoRepeatMinDoOverflow) on low-limb boundary = %d, want 2", gotReps)
+	}
+	// Tiny/subnormal low-limb regressions (bUnder/cUnder stripping + recursion).
+	if got := cmpExactProd(1, 1, math.SmallestNonzeroFloat64, 1, 0, 1); got != 1 {
+		t.Fatalf("subnormal bLo vs 0 = %d, want 1", got)
+	}
+	if got := cmpExactProd(3, 1, math.SmallestNonzeroFloat64, 1.5, 0, 2); got != 1 {
+		t.Fatalf("subnormal bLo on scaled 3 vs 1.5*2 = %d, want 1", got)
+	}
+	if got := cmpExactProd(1, 1e308, math.Ldexp(1, -901), 1e308, 0, 1); got != 1 {
+		t.Fatalf("huge hi with underflowed bLoScaled = %d, want 1", got)
+	}
+	if got := cmpExactProd(100, 1, math.SmallestNonzeroFloat64, 1, 2*math.SmallestNonzeroFloat64, 100); got != -1 {
+		t.Fatalf("subnormal bLo < cLo = %d, want -1", got)
+	}
+	if got := cmpExactProd(100, 1, math.SmallestNonzeroFloat64, 1, math.SmallestNonzeroFloat64, 100); got != 0 {
+		t.Fatalf("subnormal bLo == cLo = %d, want 0", got)
 	}
 
 	// 11b. Road 2 counterexample: bLo > cLo by 1 ULP near 1e-16 and exact equality.
@@ -1100,7 +1122,7 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 			t.Fatalf("1e308 50%% auto-fill strat=%v got reps=%d cols=%d, want 2/2", strat, reps, cols)
 		}
 	}
-	// Also cover non-finite perRepTotalSpace positive-step fallback in computeAutoRepeatRepetitions.
+	// Also cover non-finite perRepTotalSpace positive-step fallback (both max and minOverflow) in computeAutoRepeatRepetitions.
 	overflowStepStyle := DefaultStyle()
 	overflowStepStyle.Display = DisplayGrid
 	overflowStepStyle.Gap.Width = Length(1e8)
@@ -1108,7 +1130,10 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 		GridTemplateRepeat(RepeatAutoFill(), TrackLength(1e8)),
 	)
 	if osReps, _ := computeExplicitGridSizeInAxis(&overflowStepStyle, some(1.5e308), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e300); osReps != 1 {
-		t.Fatalf("overflow perRepTotalSpace positive step fallback: got reps=%d, want 1", osReps)
+		t.Fatalf("overflow perRepTotalSpace positive step fallback (max): got reps=%d, want 1", osReps)
+	}
+	if osMinReps, _ := computeExplicitGridSizeInAxis(&overflowStepStyle, some(1.5e308), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1e300); osMinReps != 2 {
+		t.Fatalf("overflow perRepTotalSpace positive step fallback (minOverflow): got reps=%d, want 2", osMinReps)
 	}
 }
 

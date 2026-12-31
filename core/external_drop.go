@@ -70,7 +70,7 @@ func nextExternalDropSeq(prev uint64) uint64 {
 func (w *Window) isLiveVisibleForExternalDrag() bool {
 	return w != nil &&
 		!w.closed &&
-		!w.hidden &&
+		!w.effectiveHidden() &&
 		w.app != nil &&
 		w.app.canAcceptWindow() &&
 		w.pipeline != nil &&
@@ -215,7 +215,7 @@ func (r *inputRouter) externalDragDispatchAborted() bool {
 	return r == nil ||
 		r.win == nil ||
 		r.win.closed ||
-		r.win.hidden ||
+		r.win.effectiveHidden() ||
 		r.win.hideGen != r.activeStartHideGen ||
 		r.commitGen != r.activeStartCommitGen ||
 		r.win.isBlockedByModalFilePanel()

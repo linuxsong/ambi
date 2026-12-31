@@ -65,6 +65,7 @@ type block struct {
 	run, nRuns int
 	sh         *shaped
 	p          *Paragraph
+	sharedP    bool // p is shared via Blocks.Clone; copy before in-place remap
 }
 
 // NewBlocks lays out s with style runs (see LayoutRuns) paragraph by
@@ -277,6 +278,7 @@ func (b *Blocks) breakLocked(blk *block) bool {
 		return false
 	}
 	blk.p = p
+	blk.sharedP = false
 	b.rebroken++
 	b.remapRuns(blk, 0, blk.nRuns)
 	// The sum layoutShaped ended with: the last top plus its height.
@@ -301,6 +303,10 @@ func (sh *shaped) needsRunRemap(runsMoved, baseMoved bool) bool {
 
 func (b *Blocks) remapRuns(blk *block, from, fromBase int) {
 	if blk.sh.needsRunRemap(from != blk.run, fromBase != len(b.runs)) {
+		if blk.sharedP {
+			blk.p = cloneParagraph(blk.p, false, 0, 0, 0, 0)
+			blk.sharedP = false
+		}
 		b.remapped += remapRuns(blk.p, from, fromBase, blk.run, len(b.runs))
 	}
 }

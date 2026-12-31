@@ -51,12 +51,14 @@ type inboundKind uint8
 const (
 	inboundControl inboundKind = iota + 1
 	inboundPaste
+	inboundHostEvent
 )
 
 type inboundItem struct {
 	kind     inboundKind
 	batch    []byte
 	paste    webPasteMsg
+	hostEv   webHostWireEvent
 	estBytes int
 }
 
@@ -81,11 +83,13 @@ type Platform struct {
 	u8Clamped   js.Value
 
 	// Queues and wakeup channel (SSOT rows 5 & 6).
-	mu         sync.Mutex
-	postQueue  []func()
-	inQueue    []inboundItem
-	pendingRAF pendingRAFEvent
-	wakeup     chan struct{}
+	mu             sync.Mutex
+	postQueue      []func()
+	inQueue        []inboundItem
+	hostQueueCount int
+	hostQueueBytes int
+	pendingRAF     pendingRAFEvent
+	wakeup         chan struct{}
 
 	// Single-window state and latest host geometry (UI thread only).
 	win        *Window
@@ -211,6 +215,7 @@ func (p *Platform) Run(ready func()) error {
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
+	p.callHostSafe("setHostHandler", p.jsFuncs[5])
 	if p.hasAgentHandler() {
 		p.bindAgentHandlerIfRunning()
 	}
@@ -287,6 +292,8 @@ func (p *Platform) clearQueues() {
 	p.mu.Lock()
 	p.postQueue = nil
 	p.inQueue = nil
+	p.hostQueueCount = 0
+	p.hostQueueBytes = 0
 	p.pendingRAF = pendingRAFEvent{}
 	p.clip.clearQueuesLocked()
 	p.mu.Unlock()
@@ -308,8 +315,11 @@ func (p *Platform) installJSFuncs() {
 	onAgent := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSAgent(args)
 	})
+	onHost := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSHost(args)
+	})
 	p.mu.Lock()
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent}
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent, onHost}
 	p.mu.Unlock()
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
@@ -486,11 +496,16 @@ func (p *Platform) dispatchOnce() bool {
 	}
 	if item, ok := p.popInbound(); ok {
 		p.resetClipResultBurst()
-		if item.kind == inboundPaste {
+		switch item.kind {
+		case inboundPaste:
 			if w := p.win; w != nil && !w.closed {
 				w.handlePaste(item.paste)
 			}
-		} else {
+		case inboundHostEvent:
+			if w := p.win; w != nil && !w.closed {
+				w.handleHostEvent(item.hostEv)
+			}
+		default:
 			p.handleInboundBatch(item.batch)
 		}
 		return true
@@ -551,8 +566,19 @@ func (p *Platform) popInbound() (inboundItem, bool) {
 	if len(p.inQueue) == 0 {
 		p.inQueue = nil
 	}
-	if item.kind == inboundPaste {
+	switch item.kind {
+	case inboundPaste:
 		p.clip.notePasteDequeuedLocked(item.estBytes)
+	case inboundHostEvent:
+		p.hostQueueCount--
+		p.hostQueueBytes -= item.estBytes
+		if p.hostQueueCount < 0 {
+			p.hostQueueCount = 0
+		}
+		if p.hostQueueBytes < 0 {
+			p.hostQueueBytes = 0
+		}
+	default:
 	}
 	return item, true
 }
@@ -756,6 +782,7 @@ func (p *Platform) setDocVisible(visible bool) {
 			w.frameState = frameDeferredHidden
 			p.callHostSafe("cancelRAF")
 		}
+		w.syncHostsWindowVisibility()
 		w.cancelActiveInput()
 		if !w.closed && !p.quitRequested.Load() {
 			w.reconcileTextInput(true, false, w.text.session)
@@ -767,6 +794,7 @@ func (p *Platform) setDocVisible(visible bool) {
 		return
 	}
 	w.pendingResumeFrame = true
+	w.syncHostsWindowVisibility()
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}

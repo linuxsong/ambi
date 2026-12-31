@@ -8,6 +8,7 @@ import (
 )
 
 func TestGradMaskRenderMetalAndCrossBackend(t *testing.T) {
+	requireWGPUBackend(t)
 	metalCtx := newMetalTestContext(t)
 	wgpuCtx := newTestContext(t)
 	suite := makeGradMaskSuite()

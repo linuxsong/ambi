@@ -264,6 +264,7 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 			{"flagSelectionScope", flagSelectionScope, 1 << 30},
 			{"flagSelectionExcluded", flagSelectionExcluded, 1 << 31},
 			{"flagHasFocusWithin", flagHasFocusWithin, 1 << 32},
+			{"flagRovingExcluded", flagRovingExcluded, 1 << 33},
 		}
 		var nodeUnion nodeFlags
 		for _, e := range nodeEntries {
@@ -279,12 +280,12 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		if nodeUnion&reservedNodeBits != 0 {
 			t.Fatalf("nodeFlags union (%#x) overlaps reserved bits (%#x)", nodeUnion, reservedNodeBits)
 		}
-		const wantAssigned nodeFlags = (1 << 33) - 1
+		const wantAssigned nodeFlags = (1 << 34) - 1
 		if nodeUnion != wantAssigned {
-			t.Fatalf("nodeFlags union = %#x, want bits 0..32 assigned (%#x)", nodeUnion, wantAssigned)
+			t.Fatalf("nodeFlags union = %#x, want bits 0..33 assigned (%#x)", nodeUnion, wantAssigned)
 		}
-		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 {
-			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope)
+		if subHasPrivate != 1<<0 || subHasOpaque != 1<<1 || subHasFocus != 1<<2 || subRovingActive != 1<<3 || subHasSelectionScope != 1<<4 || subRovingExcluded != 1<<5 {
+			t.Fatalf("subtreeFlags drift: %#x %#x %#x %#x %#x %#x", subHasPrivate, subHasOpaque, subHasFocus, subRovingActive, subHasSelectionScope, subRovingExcluded)
 		}
 		if divFlagInteractionScope != 1<<0 || divFlagInheritInteraction != 1<<1 || divFlagBlockActivation != 1<<2 || divFlagExcludeFocus != 1<<3 {
 			t.Fatalf("divFlag drift: %#x %#x %#x %#x", divFlagInteractionScope, divFlagInheritInteraction, divFlagBlockActivation, divFlagExcludeFocus)

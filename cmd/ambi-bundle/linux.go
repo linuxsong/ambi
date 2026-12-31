@@ -49,17 +49,17 @@ func packageLinux(s spec, bin string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	lib, err := readLinuxELF(s.WGPU, machine)
-	if err != nil {
-		return nil, err
-	}
 	share, err := linuxShare(s)
 	if err != nil {
 		return nil, err
 	}
-	files := []entry{
-		{Name: "bin/" + s.Exe, Mode: 0o755, Data: exe},
-		{Name: "lib/libwgpu_native.so", Mode: 0o644, Data: lib},
+	files := []entry{{Name: "bin/" + s.Exe, Mode: 0o755, Data: exe}}
+	if s.includeWGPU() {
+		lib, err := readLinuxELF(s.WGPU, machine)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, entry{Name: "lib/libwgpu_native.so", Mode: 0o644, Data: lib})
 	}
 	var extraLibData []entry
 	if !s.WithoutAccessKit && s.AccessKit != "" {
@@ -510,17 +510,22 @@ func debPackage(s spec, arch, version, libc string, files, share []entry) (strin
 	if summary == "" {
 		summary = s.Name
 	}
+	depends := []string{libc}
+	if s.includeWGPU() || (!s.WithoutAccessKit && s.AccessKit != "") {
+		depends = append(depends, "libgcc-s1")
+	}
+	depends = append(depends, "libx11-6", "libvulkan1", "libwayland-client0", "libwayland-cursor0", "libxkbcommon0")
 	control := fmt.Sprintf(`Package: %s
 Version: %s
 Architecture: %s
 Maintainer: %s
 Installed-Size: %d
-Depends: %s, libgcc-s1, libx11-6, libvulkan1, libwayland-client0, libwayland-cursor0, libxkbcommon0
+Depends: %s
 Recommends: mesa-vulkan-drivers, fonts-noto-cjk, libxrandr2, libxi6
 Section: misc
 Priority: optional
 Description: %s
-`, pkg, version, arch, oneLine(s.Maintainer), (size+1023)/1024, libc, oneLine(summary))
+`, pkg, version, arch, oneLine(s.Maintainer), (size+1023)/1024, strings.Join(depends, ", "), oneLine(summary))
 	controlTar, err := tarGz([]entry{{Name: "control", Mode: 0o644, Data: []byte(control)}}, "./")
 	if err != nil {
 		return "", err

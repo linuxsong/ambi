@@ -8,6 +8,7 @@ import (
 )
 
 func TestGradMaskVulkanAndCrossBackend(t *testing.T) {
+	requireWGPUBackend(t)
 	vkCtx := newVulkanTestContext(t)
 	wgpuCtx := newTestContext(t)
 	suite := makeGradMaskSuite()

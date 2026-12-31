@@ -731,7 +731,7 @@ func (w *Window) hasPendingWindowSideEffects() bool {
 	if w == nil || w.closed {
 		return false
 	}
-	if w.pendingInsets != nil || w.cursor.phase == cursorFlushDeferred {
+	if w.pendingInsets != nil || w.cursor.phase == cursorFlushDeferred || w.ime.sync.syncDirty {
 		return true
 	}
 	return w.cursor.dirty && (w.app == nil || w.app.frameTurnDepth == 0)

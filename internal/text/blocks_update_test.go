@@ -787,3 +787,100 @@ func TestBlocksExtractEditSpan(t *testing.T) {
 		}
 	})
 }
+
+func TestBlocksClone(t *testing.T) {
+	var nilBlocks *Blocks
+	if nilBlocks.Clone() != nil {
+		t.Fatal("(*Blocks)(nil).Clone() != nil")
+	}
+
+	fs := newGoFS(t)
+	st := Style{Size: 16}
+	opt := LayoutOptions{MaxWidth: 200}
+
+	t.Run("zeroShapeAndBidirectionalIsolation", func(t *testing.T) {
+		s := "alpha\nbeta\ngamma"
+		runs := []Run{{End: len(s), Italic: true}}
+		orig := fs.NewBlocks(s, runs, st, opt)
+		calls := fs.ShapeCalls()
+
+		cp := orig.Clone()
+		if fs.ShapeCalls() != calls {
+			t.Fatalf("Clone shaped paragraphs: calls %d -> %d", calls, fs.ShapeCalls())
+		}
+		if reshaped, rebroken := cp.Counts(); reshaped != 0 || rebroken != 0 {
+			t.Fatalf("Clone counts = (%d, %d), want (0, 0)", reshaped, rebroken)
+		}
+		if cp.runBuf != nil {
+			t.Fatalf("Clone runBuf != nil")
+		}
+		for i := range orig.paras {
+			if !orig.paras[i].sharedP || !cp.paras[i].sharedP {
+				t.Fatalf("para %d sharedP: orig=%v cp=%v, want both true", i, orig.paras[i].sharedP, cp.paras[i].sharedP)
+			}
+		}
+		if !checkSame(t, cp) {
+			t.Fatal("initial clone mismatch")
+		}
+
+		// Mutate clone with prepended run so untouched paragraphs hit remapRuns COW.
+		cpRuns := []Run{{End: 2, Weight: WeightBold}, {End: 2 + len(s), Italic: true}}
+		cp.Update("XX"+s, cpRuns, 0, 0, 2)
+		if !checkSame(t, cp) {
+			t.Fatal("updated clone mismatch")
+		}
+		if !checkSame(t, orig) {
+			t.Fatal("original mutated by clone Update")
+		}
+		if orig.Text() != s {
+			t.Fatalf("orig.Text() = %q, want %q", orig.Text(), s)
+		}
+
+		// Clone again and mutate original so original hits remapRuns COW without affecting cp2.
+		cp2 := orig.Clone()
+		origRuns := []Run{{End: 3, Weight: WeightBold}, {End: 3 + len(s), Italic: true}}
+		orig.Update("YYY"+s, origRuns, 0, 0, 3)
+		if !checkSame(t, orig) {
+			t.Fatal("updated original mismatch")
+		}
+		if !checkSame(t, cp2) {
+			t.Fatal("cp2 mutated by original Update")
+		}
+		if cp2.Text() != s {
+			t.Fatalf("cp2.Text() = %q, want %q", cp2.Text(), s)
+		}
+
+		// Rebreaking clone must leave original options and line counts intact.
+		cp2.SetOptions(LayoutOptions{MaxWidth: 40, BreakWords: true})
+		if !checkSame(t, cp2) {
+			t.Fatal("rebroken cp2 mismatch")
+		}
+		if !checkSame(t, orig) {
+			t.Fatal("orig affected by cp2.SetOptions")
+		}
+	})
+
+	t.Run("plainMultiLinePreeditRoundTrip", func(t *testing.T) {
+		var sb strings.Builder
+		for range 50 {
+			sb.WriteString("line content here\n")
+		}
+		base := sb.String()
+		orig := fs.NewBlocks(base, nil, st, opt)
+		cp := orig.Clone()
+
+		insertAt := len("line content here\n")
+		composed := base[:insertAt] + "nihao" + base[insertAt:]
+		cp.Update(composed, nil, insertAt, insertAt, insertAt+len("nihao"))
+		reshaped, rebroken := cp.Counts()
+		if reshaped != 1 || rebroken != 1 {
+			t.Fatalf("single-paragraph preedit update counts = (%d, %d), want (1, 1)", reshaped, rebroken)
+		}
+		if !checkSame(t, cp) {
+			t.Fatal("composed clone mismatch")
+		}
+		if !checkSame(t, orig) {
+			t.Fatal("original corrupted by preedit clone update")
+		}
+	})
+}

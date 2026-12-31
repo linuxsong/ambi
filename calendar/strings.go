@@ -1,0 +1,122 @@
+package calendar
+
+import "github.com/linuxsong/ambi/core"
+
+// Strings configures localized fallback labels for calendar controls.
+// Empty fields fall back to the built-in English defaults when compiled via NewStrings.
+type Strings struct {
+	Calendar             string
+	CalendarYears        string
+	CalendarUnavailable  string
+	ChooseDate           string
+	EmptyDate            string
+	DateRangePlaceholder string
+	Clear                string
+	Now                  string
+	Done                 string
+}
+
+type stringSetData struct {
+	calendar             string
+	calendarYears        string
+	calendarUnavailable  string
+	chooseDate           string
+	emptyDate            string
+	dateRangePlaceholder string
+	clear                string
+	now                  string
+	done                 string
+}
+
+var defaultStringSetData = &stringSetData{
+	calendar:             "Calendar",
+	calendarYears:        "Years",
+	calendarUnavailable:  "Unavailable",
+	chooseDate:           "Choose date",
+	emptyDate:            "Empty",
+	dateRangePlaceholder: "Start date – End date",
+	clear:                "Clear",
+	now:                  "Now",
+	done:                 "Done",
+}
+
+var defaultStringSet = StringSet{data: defaultStringSetData}
+
+var stringsEnvKey = core.NewCustomEnvironmentKey(defaultStringSet, stringSetEqual)
+
+// StringSet is an immutable handle carrying localized calendar strings across
+// environment scopes. Its zero value behaves identically to NewStrings(DefaultStrings()).
+type StringSet struct {
+	data *stringSetData
+}
+
+func (s StringSet) resolved() *stringSetData {
+	if s.data == nil {
+		return defaultStringSetData
+	}
+	return s.data
+}
+
+func stringSetEqual(a, b StringSet) bool {
+	da, db := a.resolved(), b.resolved()
+	if da == db {
+		return true
+	}
+	return *da == *db
+}
+
+// DefaultStrings returns a fresh copy of the default English calendar Strings configuration.
+func DefaultStrings() Strings {
+	return Strings{
+		Calendar:             defaultStringSetData.calendar,
+		CalendarYears:        defaultStringSetData.calendarYears,
+		CalendarUnavailable:  defaultStringSetData.calendarUnavailable,
+		ChooseDate:           defaultStringSetData.chooseDate,
+		EmptyDate:            defaultStringSetData.emptyDate,
+		DateRangePlaceholder: defaultStringSetData.dateRangePlaceholder,
+		Clear:                defaultStringSetData.clear,
+		Now:                  defaultStringSetData.now,
+		Done:                 defaultStringSetData.done,
+	}
+}
+
+func fillDefault(value, fallback string) string {
+	if value == "" {
+		return fallback
+	}
+	return value
+}
+
+// NewStrings compiles s into an immutable StringSet handle. Empty fields fall
+// back to the built-in English defaults.
+func NewStrings(s Strings) StringSet {
+	d := stringSetData{
+		calendar:             fillDefault(s.Calendar, defaultStringSetData.calendar),
+		calendarYears:        fillDefault(s.CalendarYears, defaultStringSetData.calendarYears),
+		calendarUnavailable:  fillDefault(s.CalendarUnavailable, defaultStringSetData.calendarUnavailable),
+		chooseDate:           fillDefault(s.ChooseDate, defaultStringSetData.chooseDate),
+		emptyDate:            fillDefault(s.EmptyDate, defaultStringSetData.emptyDate),
+		dateRangePlaceholder: fillDefault(s.DateRangePlaceholder, defaultStringSetData.dateRangePlaceholder),
+		clear:                fillDefault(s.Clear, defaultStringSetData.clear),
+		now:                  fillDefault(s.Now, defaultStringSetData.now),
+		done:                 fillDefault(s.Done, defaultStringSetData.done),
+	}
+	if d == *defaultStringSetData {
+		return defaultStringSet
+	}
+	return StringSet{data: &d}
+}
+
+// WithStrings overrides the active calendar StringSet for descendants of child
+// without creating a RenderNode.
+func WithStrings(s StringSet, child core.Element) core.Element {
+	resolved, ok := core.SingleSlot(child)
+	if !ok {
+		return resolved
+	}
+	return core.WithEnvironment(stringsEnvKey, StringSet{data: s.resolved()}, resolved)
+}
+
+func readStrings(cx *core.Cx) *stringSetData {
+	return core.ReadEnvironment(cx, stringsEnvKey).resolved()
+}

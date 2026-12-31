@@ -182,7 +182,7 @@ func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCand
 	if !w.prepareDiscreteInput(in) {
 		return false, false, false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		ok := r.pushFrontPendingInput(in)
 		return false, true, ok
 	}
@@ -226,7 +226,9 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 
 	focusSeqBefore := w.focus.pendingSeq
 	focusedID := w.focus.nodeID
-	// Reserved for L0 IME composition dispatch in a future stage.
+	if w.isIMEComposingNode(focusedID) {
+		return true
+	}
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
 	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {
@@ -469,7 +471,7 @@ func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int
 		return -1
 	}
 	for pos, stopID := range stops {
-		if isSameLayerDescendantOrSelf(t.arena.resolve(stopID), owner) {
+		if isStrictRovingDescendant(t.arena.resolve(stopID), owner) {
 			return pos
 		}
 	}

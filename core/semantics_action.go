@@ -84,7 +84,7 @@ func (w *Window) dispatchSemanticSync(ev semanticInput) (executed, deferred bool
 	} else if t.ids.semNodeByID[ev.id] != ev.targetID || t.arena.resolve(ev.targetID) == nil {
 		return false, false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(pendingInput{kind: inputKindSemantic, semantic: ev})
 		return false, true
 	}

@@ -55,13 +55,17 @@ type Window struct {
 	textTransitionGen uint64 // orthogonal reconciliation epoch guarding sync JS reentrancy (D4679)
 	// Incremental accessibility mirror and activation state (SSOT rows 1 & 2, UI thread only).
 	ax webAXState
+	// Worker-side HostWebView spec registry and monotonic host generations (UI thread only).
+	hosts webHostState
 }
 
 var (
-	_ platform.Window      = (*Window)(nil)
-	_ platform.BufferSizer = (*Window)(nil)
-	_ platform.Occlusion   = (*Window)(nil)
-	_ platform.Announcer   = (*Window)(nil)
+	_ platform.Window          = (*Window)(nil)
+	_ platform.BufferSizer     = (*Window)(nil)
+	_ platform.Occlusion       = (*Window)(nil)
+	_ platform.Announcer       = (*Window)(nil)
+	_ platform.HostSupport     = (*Window)(nil)
+	_ platform.HostCompositing = (*Window)(nil)
 )
 
 func (w *Window) acceptsInput() bool {
@@ -798,15 +802,6 @@ func (w *Window) handleAXSetValue(msg ControlMessage) {
 	}
 }
 
-// SyncHosts is a no-op in stage 1B-2.
-func (w *Window) SyncHosts([]platform.HostSpec) {}
-
-// HostCommand returns platform.ErrUnsupported in stage 1B-2.
-func (w *Window) HostCommand(string, any) error { return platform.ErrUnsupported }
-
-// HostSnapshot returns a zero HostImage in stage 1B-2.
-func (w *Window) HostSnapshot(string) platform.HostImage { return platform.HostImage{} }
-
 // Activate shows a hidden window, focuses the canvas, schedules a frame only
 // when deferred work or a resume frame is pending while docVisible, and reports
 // VisibilityChanged(true) followed by focus synchronization.
@@ -821,6 +816,7 @@ func (w *Window) Activate() {
 	}
 	w.shown = true
 	needFrame := w.plat.latestGeom.docVisible && (w.frameState == frameDeferredHidden || w.pendingResumeFrame)
+	w.syncHostsWindowVisibility()
 	w.plat.callHostSafe("setVisible", true)
 	w.plat.callHostSafe("focus")
 	if needFrame && w.frameState != frameScheduled {
@@ -862,6 +858,7 @@ func (w *Window) Hide() {
 		w.plat.callHostSafe("cancelRAF")
 	}
 	w.plat.callHostSafe("setVisible", false)
+	w.syncHostsWindowVisibility()
 	if w.ax.active {
 		w.ax.stageReset()
 		w.emitAXClear()
@@ -901,6 +898,7 @@ func (w *Window) Close() {
 	w.rafTicket++
 	w.plat.callHostSafe("cancelRAF")
 	w.plat.callHostSafe("setVisible", false)
+	w.closeAllHosts()
 	if w.ax.active {
 		w.emitAXClearTerminal()
 		w.ax = webAXState{}

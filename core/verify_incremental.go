@@ -733,7 +733,6 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			for i, e := range w.focus.overlayStack {
 				e.overlayID = mapOptionalNodeID(e.overlayID, idMap)
 				e.returnFocus = mapOptionalNodeID(e.returnFocus, idMap)
-				e.triggerNode = mapOptionalNodeID(e.triggerNode, idMap)
 				e.triggerRovingGroup = mapOptionalNodeID(e.triggerRovingGroup, idMap)
 				stack[i] = e
 			}
@@ -745,12 +744,15 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			srcSnap = &tmpSnap
 		}
 		snap := preFrameFocusSnapshot{
-			hasSnapshot:        srcSnap.hasSnapshot,
-			tabOrder:           mapNodeIDSlice(srcSnap.tabOrder, idMap),
-			prevFocusOverlays:  mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
-			tabAnchor:          mapOptionalNodeID(srcSnap.tabAnchor, idMap),
-			tabAnchorInsertIdx: srcSnap.tabAnchorInsertIdx,
-			prevActiveModalID:  mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+			hasSnapshot:         srcSnap.hasSnapshot,
+			tabOrder:            mapNodeIDSlice(srcSnap.tabOrder, idMap),
+			prevFocusOverlays:   mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
+			tabAnchor:           mapOptionalNodeID(srcSnap.tabAnchor, idMap),
+			tabAnchorInsertIdx:  srcSnap.tabAnchorInsertIdx,
+			prevActiveModalID:   mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+			prevFocusedID:       mapOptionalNodeID(srcSnap.prevFocusedID, idMap),
+			prevFocusedRef:      srcSnap.prevFocusedRef,
+			focusedRestoreGroup: mapOptionalNodeID(srcSnap.focusedRestoreGroup, idMap),
 		}
 		if len(srcSnap.rovingScopes) > 0 {
 			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))
@@ -954,6 +956,26 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if preID := mainTree.win.scroll.preInterruptTarget; preID.Valid() {
 			refTree.verifyPreInterruptTarget = idMap[preID]
 		}
+		if c := &mainTree.win.ime.comp; c.active {
+			if rid, ok := idMap[c.nodeID]; ok {
+				multi := false
+				if srcN := mainTree.arena.resolve(c.nodeID); srcN != nil && srcN.cold != nil && srcN.cold.editable != nil {
+					multi = srcN.cold.editable.effectiveMultiLine()
+				}
+				refTree.verifyIME = verifyIMESnapshot{
+					active:       true,
+					nodeID:       rid,
+					statePtr:     c.statePtr,
+					text:         c.text,
+					selStart:     c.selStart,
+					selEnd:       c.selEnd,
+					hasSelection: c.hasSelection,
+					multiline:    multi,
+					rev:          c.rev,
+					clauses:      slices.Clone(c.clauses()),
+				}
+			}
+		}
 	}
 	for _, gp := range gkPairs {
 		var dstHostID NodeID
@@ -1152,6 +1174,15 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			}
 		}
 		if sc.editable != nil {
+			var preeditCopy *editablePreeditLayout
+			if sc.editable.preedit != nil {
+				preeditCopy = &editablePreeditLayout{
+					baseRev:          sc.editable.preedit.baseRev,
+					baseSel:          sc.editable.preedit.baseSel,
+					committedScrollX: sc.editable.preedit.committedScrollX,
+					frameScrollX:     sc.editable.preedit.committedScrollX,
+				}
+			}
 			dc.editable = &editableCold{
 				state:            sc.editable.state,
 				spec:             EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder},
@@ -1163,6 +1194,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				family:           sc.editable.family,
 				redacted:         sc.editable.redacted,
 				textScaleFixed:   sc.editable.textScaleFixed,
+				preedit:          preeditCopy,
 				committedScrollX: sc.editable.committedScrollX,
 				frameScrollX:     sc.editable.committedScrollX,
 				preferredX:       sc.editable.preferredX,
@@ -2756,7 +2788,7 @@ func compareNodeOverlayWithBarrier(
 	}
 	if mo.lastMatchSig.enabled != ro.lastMatchSig.enabled ||
 		!float32Equal(mo.lastMatchSig.triggerWidth, ro.lastMatchSig.triggerWidth) ||
-		!float32Equal(mo.lastMatchSig.viewWidth, ro.lastMatchSig.viewWidth) ||
+		!float32Equal(mo.lastMatchSig.safeWidth, ro.lastMatchSig.safeWidth) ||
 		mo.lastMatchSig.rawMinWidth != ro.lastMatchSig.rawMinWidth {
 		return mismatchf("%s overlayCold lastMatchSig mismatch: main=%+v ref=%+v", path, mo.lastMatchSig, ro.lastMatchSig)
 	}
@@ -4655,6 +4687,33 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	}
 	if !text.BlocksEqual(me.blocks, re.blocks) {
 		return mismatchf("%s editable blocks mismatch", path)
+	}
+	return compareEditablePreedit(path, me.preedit, re.preedit)
+}
+
+func compareEditablePreedit(path string, mp, rp *editablePreeditLayout) error {
+	if (mp == nil) != (rp == nil) {
+		return mismatchf("%s editable preedit presence main=%v ref=%v", path, mp != nil, rp != nil)
+	}
+	if mp == nil {
+		return nil
+	}
+	if mp.doc != rp.doc ||
+		mp.baseRev != rp.baseRev ||
+		mp.baseSel != rp.baseSel ||
+		mp.preeditRev != rp.preeditRev ||
+		mp.layoutKey != rp.layoutKey ||
+		!float32Equal(mp.committedScrollX, rp.committedScrollX) ||
+		!float32Equal(mp.frameScrollX, rp.frameScrollX) ||
+		!slices.Equal(mp.breakMap, rp.breakMap) {
+		return mismatchf("%s editable preedit metadata mismatch: main=(docLen=%d rev=%d scroll=%v/%v) ref=(docLen=%d rev=%d scroll=%v/%v)",
+			path, len(mp.doc), mp.preeditRev, mp.committedScrollX, mp.frameScrollX, len(rp.doc), rp.preeditRev, rp.committedScrollX, rp.frameScrollX)
+	}
+	if !text.ParagraphEqual(mp.para, rp.para) {
+		return mismatchf("%s editable preedit para mismatch", path)
+	}
+	if !text.BlocksEqual(mp.blocks, rp.blocks) {
+		return mismatchf("%s editable preedit blocks mismatch", path)
 	}
 	return nil
 }

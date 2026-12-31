@@ -57,3 +57,42 @@ func TestClockLocaleEqualAndBackoff(t *testing.T) {
 		t.Fatalf("nextClockBackoff(40m) = %v, want 1h cap", got)
 	}
 }
+
+// ClockProbe wraps the production clock component setup so external tests in
+// package calendar_test can assert internal backoff state directly without
+// importing ambi/dev from package calendar (D2-Q5).
+type ClockProbe struct {
+	initCount int
+	comp      *calendarClockComp
+}
+
+// Mount wraps child with the same MountWith/syncClock component used by WithClock.
+func (p *ClockProbe) Mount(now func() time.Time, child core.Element) core.Element {
+	props := clockProps{now: now, child: child}
+	return core.MountWith(props, func(ic *core.InitContext, src core.ReadSource[clockProps]) *calendarClockComp {
+		initial := sampleClockNow(now)
+		c := &calendarClockComp{
+			props:      src,
+			today:      core.NewState(DateFromTime(initial)),
+			initialNow: initial,
+		}
+		core.Effect(ic, func(*core.Cx) func() {
+			return c.stopTimer
+		})
+		core.Effect(ic, c.syncClock)
+		p.initCount++
+		p.comp = c
+		return c
+	})
+}
+
+// InitCount returns how many times the captured component initialized.
+func (p *ClockProbe) InitCount() int { return p.initCount }
+
+// Backoff returns the current backoff duration of the captured component.
+func (p *ClockProbe) Backoff() time.Duration {
+	if p.comp == nil {
+		return -1
+	}
+	return p.comp.backoff
+}

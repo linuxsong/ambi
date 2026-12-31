@@ -320,7 +320,7 @@ func (c *timeFieldComp) parsePasteTime(text string, twelve bool) (segmentDraft, 
 
 func (c *timeFieldComp) evaluateTime(cx *core.Cx, state segmentFieldState, count, needed int, blur bool) segmentFieldState {
 	p := c.props.Peek()
-	if count != 0 && count != needed || state.periodPrefix != "" {
+	if count != 0 && count != needed || state.pendingPeriodPrefix() != "" {
 		state.invalid = blur
 		return state
 	}
@@ -354,7 +354,7 @@ func (c *timeFieldComp) applyTime(cx *core.Cx, p timeFieldProps, state segmentFi
 	state.draft = timeSegments(clock, state.twelve)
 	state.typing = false
 	state.invalid = false
-	state.periodPrefix = ""
+	state.typed = ""
 	state.committed = clock.String()
 	if before != state.committed && p.onChange != nil {
 		p.onChange(cx, clock)
@@ -507,6 +507,11 @@ func (c *timeFieldComp) buildSegment(
 		}).OnBlur(func(ecx *core.Cx) {
 			c.engine.blur(ecx, cfg)
 		})
+		if part == cldr.Period {
+			segDiv.OnFocus(func(*core.Cx) {
+				c.engine.focus(cfg, part)
+			})
+		}
 	}
 	if p.common.ident.id != "" {
 		segDiv.ID(dateformat.SegmentNames[part])
@@ -643,6 +648,6 @@ func convertTimeMode(state segmentFieldState, nextTwelve bool) segmentFieldState
 	}
 	state.twelve = nextTwelve
 	state.typing = false
-	state.periodPrefix = ""
+	state.typed = ""
 	return state
 }

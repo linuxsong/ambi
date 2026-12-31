@@ -316,4 +316,46 @@ func TestWithClockWindowReactivationSwitchAndFrozenBackoff(t *testing.T) {
 			t.Fatalf("VerifyIncremental: %v", err)
 		}
 	})
+
+	t.Run("frozen_clock_to_nil_resets_backoff_before_advance", func(t *testing.T) {
+		t.Parallel()
+
+		var probe calendar.ClockProbe
+		frozen := time.Date(2026, time.December, 30, 23, 59, 50, 0, time.UTC)
+		useNil := core.NewState(false)
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				var nowFn func() time.Time
+				if !useNil.Get(cx) {
+					nowFn = func() time.Time { return frozen }
+				}
+				return probe.Mount(nowFn, core.Text("probed"))
+			}),
+			dev.WithSize(200, 100),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		if probe.InitCount() != 1 {
+			t.Fatalf("initial initCount = %d, want 1", probe.InitCount())
+		}
+		h.Advance(4 * time.Hour)
+		if probe.Backoff() <= 0 {
+			t.Fatalf("expected positive backoff after 4h frozen clock, got %v", probe.Backoff())
+		}
+		useNil.Set(true)
+		h.Settle()
+		if probe.InitCount() != 1 {
+			t.Fatalf("initCount after switching to nil = %d, want 1 (same component instance)", probe.InitCount())
+		}
+		if got := probe.Backoff(); got != 0 {
+			t.Fatalf("backoff immediately after custom->nil Settle = %v, want 0", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }

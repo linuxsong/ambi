@@ -3,6 +3,7 @@ package calendar
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/calendar/internal/dateformat"
@@ -22,16 +23,26 @@ func (d *segmentDraft) set(part cldr.DateField, number int) {
 }
 
 type segmentFieldState struct {
-	draft        segmentDraft
-	external     string
-	committed    string
-	typed        string
-	periodPrefix string
-	edit         cldr.DateField
-	typing       bool
-	invalid      bool
-	twelve       bool
-	rev          uint64
+	draft     segmentDraft
+	external  string
+	committed string
+	typed     string
+	edit      cldr.DateField
+	typing    bool
+	invalid   bool
+	twelve    bool
+	rev       uint64
+}
+
+func (s segmentFieldState) pendingPeriodPrefix() string {
+	if !s.draft[cldr.Period].set && s.edit == cldr.Period {
+		return s.typed
+	}
+	return ""
+}
+
+func (s segmentFieldState) hasSelectedPeriodBuffer() bool {
+	return s.edit == cldr.Period && s.draft[cldr.Period].set && s.typed != ""
 }
 
 // segmentAdapter defines the value-kind operations consumed by segmentEngine.
@@ -90,7 +101,7 @@ func reconcileSegmentState(
 			state.committed = external
 			state.invalid = false
 			state.typing = false
-			state.periodPrefix = ""
+			state.typed = ""
 			state.twelve = twelve
 		}
 		state.external = external
@@ -115,12 +126,12 @@ func segmentDisplayValue(dates cldr.DateData, token dateformat.SegmentToken, val
 func segmentDisplayText(dates cldr.DateData, token dateformat.SegmentToken, state segmentFieldState) string {
 	value := state.draft[token.Part]
 	if token.Part == cldr.Period && !value.set {
-		return state.periodPrefix
+		return state.pendingPeriodPrefix()
 	}
 	if state.typing && state.edit == token.Part && state.typed != "" && !value.set {
 		return state.typed
 	}
-	if state.typing && state.edit == token.Part && state.typed == "0" && token.Part != cldr.Period {
+	if state.typing && state.edit == token.Part && state.typed != "" && strings.TrimLeft(state.typed, "0") == "" && token.Part != cldr.Period {
 		return state.typed
 	}
 	return segmentDisplayValue(dates, token, value)
@@ -151,6 +162,9 @@ func (e *segmentEngine) baseState(raw segmentFieldState) segmentFieldState {
 func (e *segmentEngine) syncExternal(cfg segmentConfig) {
 	raw := e.state.Peek()
 	next := reconcileSegmentState(e.baseState(raw), true, cfg.external, cfg.twelve, e.adapter)
+	if !e.editable(cfg) && next.hasSelectedPeriodBuffer() {
+		next.typed = ""
+	}
 	next.rev = raw.rev
 	e.synced = next
 	e.hasSynced = true
@@ -184,15 +198,57 @@ func isASCIIDigits(s string) bool {
 	return len(s) > 0
 }
 
+func normalizePeriodText(s string) string {
+	return strings.ToLower(dateformat.NormalizePasteText(s))
+}
+
+func stripPeriodPunctSpace(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPunct(r) || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func matchPeriodPrefix(dates cldr.DateData, cand string) (am, pm bool) {
+	if cand == "" {
+		return false, false
+	}
+	amText := normalizePeriodText(dates.DayPeriod(false))
+	pmText := normalizePeriodText(dates.DayPeriod(true))
+	am = strings.HasPrefix(amText, cand)
+	pm = strings.HasPrefix(pmText, cand)
+	if am || pm {
+		return am, pm
+	}
+	cs := stripPeriodPunctSpace(cand)
+	if cs == "" {
+		return false, false
+	}
+	am = strings.HasPrefix(stripPeriodPunctSpace(amText), cs)
+	pm = strings.HasPrefix(stripPeriodPunctSpace(pmText), cs)
+	return am, pm
+}
+
 func exactPeriodMatch(dates cldr.DateData, prefix string) (int, bool) {
 	if prefix == "" {
 		return 0, false
 	}
-	am := strings.ToLower(dateformat.NormalizePasteText(dates.DayPeriod(false)))
-	pm := strings.ToLower(dateformat.NormalizePasteText(dates.DayPeriod(true)))
-	cand := strings.ToLower(dateformat.NormalizePasteText(prefix))
+	am := normalizePeriodText(dates.DayPeriod(false))
+	pm := normalizePeriodText(dates.DayPeriod(true))
+	cand := normalizePeriodText(prefix)
 	isAM := am != "" && cand == am
 	isPM := pm != "" && cand == pm
+	if !isAM && !isPM {
+		am = stripPeriodPunctSpace(am)
+		pm = stripPeriodPunctSpace(pm)
+		cand = stripPeriodPunctSpace(cand)
+		if cand != "" {
+			isAM = am != "" && cand == am
+			isPM = pm != "" && cand == pm
+		}
+	}
 	if isAM == isPM {
 		return 0, false
 	}
@@ -203,14 +259,25 @@ func exactPeriodMatch(dates cldr.DateData, prefix string) (int, bool) {
 }
 
 func (e *segmentEngine) resolveExactPeriod(state segmentFieldState, dates cldr.DateData) (segmentFieldState, bool) {
-	pick, ok := exactPeriodMatch(dates, state.periodPrefix)
+	pick, ok := exactPeriodMatch(dates, state.pendingPeriodPrefix())
 	if !ok {
 		return state, false
 	}
 	state.draft.set(cldr.Period, pick)
-	state.periodPrefix = ""
+	state.typed = ""
 	state.typing = false
 	return state, true
+}
+
+func (e *segmentEngine) focus(cfg segmentConfig, part cldr.DateField) {
+	if part != cldr.Period || !e.editable(cfg) {
+		return
+	}
+	state := e.currentState(cfg)
+	if state.hasSelectedPeriodBuffer() {
+		state.typed = ""
+		e.save(state)
+	}
 }
 
 func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateField, input string) {
@@ -218,17 +285,16 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 		return
 	}
 	state := e.currentState(cfg)
-	if !state.typing || state.edit != part {
-		state.typed = ""
-		state.periodPrefix = ""
-	}
-	state.typing = true
-	state.edit = part
-	state.invalid = false
 	if part == cldr.Period {
 		e.typePeriod(cx, cfg, state, input)
 		return
 	}
+	if !state.typing || state.edit != part {
+		state.typed = ""
+	}
+	state.typing = true
+	state.edit = part
+	state.invalid = false
 	if !isASCIIDigits(input) {
 		return
 	}
@@ -266,15 +332,29 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 }
 
 func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, state segmentFieldState, input string) {
-	candidate := strings.ToLower(dateformat.NormalizePasteText(state.periodPrefix + input))
-	am := strings.HasPrefix(strings.ToLower(dateformat.NormalizePasteText(cfg.dates.DayPeriod(false))), candidate)
-	pm := strings.HasPrefix(strings.ToLower(dateformat.NormalizePasteText(cfg.dates.DayPeriod(true))), candidate)
+	normIn := normalizePeriodText(input)
+	if normIn == "" {
+		return
+	}
+	prefix := ""
+	if state.edit == cldr.Period {
+		prefix = state.typed
+	}
+	cand := prefix + normIn
+	am, pm := matchPeriodPrefix(cfg.dates, cand)
+	if !am && !pm && prefix != "" {
+		cand = normIn
+		am, pm = matchPeriodPrefix(cfg.dates, cand)
+	}
 	if !am && !pm {
 		return
 	}
+	state.edit = cldr.Period
+	state.invalid = false
 	if am && pm {
 		state.draft[cldr.Period] = segmentValue{}
-		state.periodPrefix = candidate
+		state.typed = cand
+		state.typing = true
 		e.save(state)
 		return
 	}
@@ -283,9 +363,12 @@ func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, state segment
 		pick = 2
 	}
 	state.draft.set(cldr.Period, pick)
-	state.periodPrefix = ""
 	state.typing = false
+	state.typed = ""
 	next := e.evaluate(cx, cfg, state, false)
+	next.edit = cldr.Period
+	next.typed = cand
+	next.typing = false
 	e.save(next)
 	e.move(cx, cfg, cldr.Period, 1)
 }
@@ -372,7 +455,7 @@ func (e *segmentEngine) move(cx *core.Cx, cfg segmentConfig, part cldr.DateField
 func (e *segmentEngine) erase(cx *core.Cx, cfg segmentConfig, part cldr.DateField, clearAll bool) {
 	state := e.currentState(cfg)
 	value := state.draft[part]
-	hasPending := (part == cldr.Period && state.periodPrefix != "") ||
+	hasPending := (part == cldr.Period && state.pendingPeriodPrefix() != "") ||
 		(part != cldr.Period && state.typing && state.edit == part && state.typed != "")
 	if !clearAll && !value.set && !hasPending {
 		e.move(cx, cfg, part, -1)
@@ -387,20 +470,19 @@ func (e *segmentEngine) erase(cx *core.Cx, cfg segmentConfig, part cldr.DateFiel
 	state.edit = part
 	state.typed = text
 	state.draft[part] = segmentValue{}
-	if part == cldr.Period {
-		state.periodPrefix = text
-	} else if len(text) > 0 {
+	if part != cldr.Period && len(text) > 0 {
 		lo, _, _ := e.adapter.partBounds(part, cfg.twelve)
 		if number, err := strconv.Atoi(text); err == nil && number >= lo {
 			state.draft.set(part, number)
 		}
 	}
 	next := e.evaluate(cx, cfg, state, false)
-	// A shorter number can already be valid. Committing it clears typing,
-	// but the next digit still extends the prefix while focus remains here.
+	// A shorter number can already be valid. Committing it clears typing and typed,
+	// so restore them while focus remains on this segment so the next digit extends it.
 	if state.typing && part != cldr.Period && cx.FocusedNode() == e.refs[part].NodeID() {
-		if !next.typing && next.edit == part && next.typed == text {
+		if !next.typing && next.edit == part {
 			next.typing = true
+			next.typed = text
 		}
 	}
 	e.save(next)
@@ -411,7 +493,7 @@ func eraseSourceText(state segmentFieldState, part cldr.DateField, value segment
 		return ""
 	}
 	if part == cldr.Period {
-		return state.periodPrefix
+		return state.pendingPeriodPrefix()
 	}
 	if state.typing && state.edit == part {
 		return state.typed
@@ -441,8 +523,8 @@ func (e *segmentEngine) step(cx *core.Cx, cfg segmentConfig, part cldr.DateField
 		nextVal = lo
 	}
 	state.typing = false
-	if part == cldr.Period {
-		state.periodPrefix = ""
+	if state.edit == part {
+		state.typed = ""
 	}
 	state.draft.set(part, nextVal)
 	next := e.evaluate(cx, cfg, state, false)
@@ -456,8 +538,8 @@ func (e *segmentEngine) setPart(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	}
 	state := e.currentState(cfg)
 	state.typing = false
-	if part == cldr.Period {
-		state.periodPrefix = ""
+	if state.edit == part {
+		state.typed = ""
 	}
 	state.draft.set(part, number)
 	next := e.evaluate(cx, cfg, state, false)
@@ -488,7 +570,7 @@ func (e *segmentEngine) paste(cx *core.Cx, cfg segmentConfig, text string) bool 
 	state := e.currentState(cfg)
 	state.draft = draft
 	state.typing = false
-	state.periodPrefix = ""
+	state.typed = ""
 	next := e.evaluate(cx, cfg, state, false)
 	if next.invalid {
 		return true
@@ -503,13 +585,16 @@ func (e *segmentEngine) blur(cx *core.Cx, cfg segmentConfig) {
 	}
 	inside := e.containsNode(cfg, cx.FocusedNode())
 	state := e.currentState(cfg)
+	if !state.typing && state.typed == "" && !state.invalid && state.draft == e.adapter.fromISO(state.committed, cfg.twelve) {
+		return
+	}
 	if resolved, ok := e.resolveExactPeriod(state, cfg.dates); ok {
 		state = resolved
 	}
-	if !state.typing && state.periodPrefix == "" && !state.invalid && state.draft == e.adapter.fromISO(state.committed, cfg.twelve) {
-		return
-	}
 	state.typing = false
+	if state.edit != cldr.Period || state.draft[cldr.Period].set {
+		state.typed = ""
+	}
 	next := e.evaluate(cx, cfg, state, !inside)
 	e.save(next)
 }

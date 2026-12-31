@@ -926,3 +926,463 @@ func TestTimeFieldNilReceiverSafetyAndLocalizedPaste(t *testing.T) {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
 }
+
+func TestTimeFieldDayPeriodUnifiedStateMachine(t *testing.T) {
+	t.Parallel()
+
+	t.Run("en_US_switch_backspace_enter_bubble_and_reentry", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(14, 30, 0))
+		outerEnter := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+						HourCycle(core.HourCycle12).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element(),
+					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+				).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					if ev.Key == core.KeyEnter {
+						outerEnter++
+						return true
+					}
+					return false
+				}).Style(core.NewStyle().Column().Gap(8).Build())
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		// a -> p instant switch.
+		h.Type("a")
+		h.Settle()
+		if got := val.Peek().String(); got != "02:30:00" {
+			t.Fatalf("after 'a': %q, want 02:30:00", got)
+		}
+		h.Type("p")
+		h.Settle()
+		if got := val.Peek().String(); got != "14:30:00" {
+			t.Fatalf("after 'a'->'p': %q, want 14:30:00", got)
+		}
+		// p -> Enter must not swallow Enter bubbling to outer container.
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if outerEnter != 1 {
+			t.Fatalf("outerEnter after 'p'+Enter = %d, want 1", outerEnter)
+		}
+		// pm -> Enter must also bubble Enter.
+		h.Type("m")
+		h.Settle()
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if outerEnter != 2 {
+			t.Fatalf("outerEnter after 'pm'+Enter = %d, want 2", outerEnter)
+		}
+		// a -> m -> Backspace clears entire dayPeriod in one step.
+		h.Type("a")
+		h.Type("m")
+		h.Settle()
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+
+		// Select AM, blur out, re-enter dayPeriod and type "m": must not reuse stale "a".
+		val.Set(calendar.TimeOf(14, 30, 0))
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("a")
+		h.Settle()
+		focusByID(t, h, "outside")
+		focusByID(t, h, "tf/dayPeriod")
+		val.Set(calendar.TimeOf(14, 30, 0))
+		h.Settle()
+		h.Type("m")
+		h.Settle()
+		if got := val.Peek().String(); got != "14:30:00" {
+			t.Fatalf("reentry 'm' after blur flipped period: %q, want 14:30:00", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("el_GR_full_word_min_bound_and_disable_recovery", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(15, 0, 0))
+		minTime := core.NewState(calendar.TimeOfDay{})
+		readOnly := core.NewState(false)
+		disabled := core.NewState(false)
+		ancestorDisabled := core.NewState(false)
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					core.Div(
+						calendar.TimeField(val.Get(cx)).
+							ID("tf").
+							Locale(core.Locale{RegionalFormat: "el-GR", Languages: []string{"el-GR"}}).
+							Min(minTime.Get(cx)).
+							ReadOnly(readOnly.Get(cx)).
+							Disabled(disabled.Get(cx)).
+							OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+							Element(),
+					).Disabled(ancestorDisabled.Get(cx)),
+					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+				).Style(core.NewStyle().Column().Gap(8).Build())
+			}),
+			dev.WithSize(360, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// Default el-GR uses 12h clock with "π.μ." (AM) and "μ.μ." (PM).
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("π.μ.")
+		h.Settle()
+		if got := val.Peek().String(); got != "03:00:00" {
+			t.Fatalf("el-GR full π.μ. = %q, want 03:00:00", got)
+		}
+		// Reset to PM and type stripped "πμ" -> must stay AM without flipping to PM.
+		val.Set(calendar.TimeOf(15, 0, 0))
+		h.Settle()
+		focusByID(t, h, "outside")
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("πμ")
+		h.Settle()
+		if got := val.Peek().String(); got != "03:00:00" {
+			t.Fatalf("el-GR stripped πμ = %q, want 03:00:00", got)
+		}
+
+		// Min(12:00) rejects AM: typing π.μ. must keep AM continuation buffer and not flip PM;
+		// then typing extra μ falls back to PM and commits 15:00:00.
+		val.Set(calendar.TimeOf(15, 0, 0))
+		minTime.Set(calendar.TimeOf(12, 0, 0))
+		h.Settle()
+		focusByID(t, h, "outside")
+		focusByID(t, h, "tf/dayPeriod")
+		for _, r := range "π.μ." {
+			h.Type(string(r))
+			h.Settle()
+			root, _ := h.Find("tf")
+			if !root.Invalid() {
+				t.Fatalf("el-GR Min(12:00) after %q expected invalid=true while rejecting AM", string(r))
+			}
+		}
+		h.Type("μ")
+		h.Settle()
+		if got := val.Peek().String(); got != "15:00:00" {
+			t.Fatalf("el-GR after rejected π.μ. + μ: %q, want 15:00:00", got)
+		}
+		root, _ := h.Find("tf")
+		if root.Invalid() {
+			t.Fatal("el-GR valid PM commit should clear invalid")
+		}
+
+		// Helper check: after typing π (AM), toggling ReadOnly, Disabled, or ancestor Disabled
+		// must clear continuation buffer so typing μ switches straight to PM.
+		modes := []struct {
+			name   string
+			toggle func(bool)
+		}{
+			{name: "readOnly", toggle: readOnly.Set},
+			{name: "disabled", toggle: disabled.Set},
+			{name: "ancestorDisabled", toggle: ancestorDisabled.Set},
+		}
+		minTime.Set(calendar.TimeOfDay{})
+		h.Settle()
+		for _, m := range modes {
+			val.Set(calendar.TimeOf(15, 0, 0))
+			h.Settle()
+			focusByID(t, h, "outside")
+			focusByID(t, h, "tf/dayPeriod")
+			h.Type("π")
+			h.Settle()
+			if got := val.Peek().String(); got != "03:00:00" {
+				t.Fatalf("%s before disable: got %q, want 03:00:00", m.name, got)
+			}
+			m.toggle(true)
+			h.Settle()
+			m.toggle(false)
+			h.Settle()
+			focusByID(t, h, "tf/dayPeriod")
+			h.Type("μ")
+			h.Settle()
+			if got := val.Peek().String(); got != "15:00:00" {
+				t.Fatalf("%s after re-enable + μ: got %q, want 15:00:00", m.name, got)
+			}
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("cs_continuation_priority_d_o_stays_am", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(15, 20, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "cs", Languages: []string{"cs"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// cs uses "dop." (AM) and "odp." (PM). Continuation priority keeps "d"+"o"="do" on AM.
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("d")
+		h.Settle()
+		if got := val.Peek().String(); got != "03:20:00" {
+			t.Fatalf("cs after 'd': %q, want 03:20:00", got)
+		}
+		h.Type("o")
+		h.Settle()
+		if got := val.Peek().String(); got != "03:20:00" {
+			t.Fatalf("cs after 'd'+'o': %q, want 03:20:00 (continuation priority)", got)
+		}
+		h.Type("p.")
+		h.Settle()
+		if got := val.Peek().String(); got != "03:20:00" {
+			t.Fatalf("cs after full 'dop.': %q, want 03:20:00", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("ak_same_side_am_variants_and_set_part_preserves_prefix", func(t *testing.T) {
+		t.Parallel()
+
+		variants := []string{"an", "an ", "an.", "a.n."}
+		for _, mode := range []string{"enter", "focus_hour_5", "blur_outside"} {
+			for _, v := range variants {
+				val := core.NewState(calendar.TimeOf(4, 10, 0))
+				h := dev.NewHeadless(
+					core.Func(func(cx *core.Cx) core.Element {
+						return core.Div(
+							calendar.TimeField(val.Get(cx)).
+								ID("tf").
+								Locale(core.Locale{RegionalFormat: "ak", Languages: []string{"ak"}}).
+								HourCycle(core.HourCycle12).
+								OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+								Element(),
+							core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+						).Style(core.NewStyle().Column().Gap(8).Build())
+					}),
+					dev.WithSize(320, 120),
+					dev.WithManualClock(),
+				)
+				h.Settle()
+				focusByID(t, h, "tf/dayPeriod")
+				h.Type(v)
+				h.Settle()
+				switch mode {
+				case "enter":
+					h.Press(core.KeyEnter)
+					h.Settle()
+					if got := val.Peek().String(); got != "04:10:00" {
+						t.Fatalf("ak(%q/%s): got %q, want 04:10:00", v, mode, got)
+					}
+				case "focus_hour_5":
+					focusByID(t, h, "tf/hour")
+					h.Type("5")
+					h.Settle()
+					if got := val.Peek().String(); got != "05:10:00" {
+						t.Fatalf("ak(%q/%s): got %q, want 05:10:00", v, mode, got)
+					}
+				case "blur_outside":
+					focusByID(t, h, "outside")
+					if got := val.Peek().String(); got != "04:10:00" {
+						t.Fatalf("ak(%q/%s): got %q, want 04:10:00", v, mode, got)
+					}
+				}
+				root, _ := h.Find("tf")
+				if root.Invalid() {
+					t.Fatalf("ak(%q/%s): expected valid state after disambiguation", v, mode)
+				}
+				h.Close()
+			}
+		}
+
+		// Setting hour via semantic action while "an" is pending must keep "an" intact.
+		val := core.NewState(calendar.TimeOf(4, 10, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "ak", Languages: []string{"ak"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("an")
+		h.Settle()
+		h.PerformAction("tf/hour", "set_value", "5")
+		h.Settle()
+		// Still pending AM prefix, so hour change has not committed yet.
+		assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+		if got := val.Peek().String(); got != "04:10:00" {
+			t.Fatalf("ak pending set_value committed prematurely: %q", got)
+		}
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if got := val.Peek().String(); got != "05:10:00" {
+			t.Fatalf("ak Enter after set_value(5) with preserved 'an': %q, want 05:10:00", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("ja_JP_ambiguous_prefix_blur_invalid_and_reentry", func(t *testing.T) {
+		t.Parallel()
+
+		for _, follow := range []string{"後", "午後"} {
+			val := core.NewState(calendar.TimeOfDay{})
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return core.Div(
+						calendar.TimeField(val.Get(cx)).
+							ID("tf").
+							Locale(core.Locale{RegionalFormat: "ja-JP", Languages: []string{"ja-JP"}}).
+							HourCycle(core.HourCycle12).
+							OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+							Element(),
+						core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+					).Style(core.NewStyle().Column().Gap(8).Build())
+				}),
+				dev.WithSize(320, 120),
+				dev.WithManualClock(),
+				dev.WithVerifyIncremental(true),
+			)
+			h.Settle()
+			focusByID(t, h, "tf/hour")
+			h.Type("2")
+			h.Type("15")
+			h.Settle()
+			focusByID(t, h, "tf/dayPeriod")
+			emptyShot, err := h.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Type("午")
+			h.Settle()
+			focusByID(t, h, "outside")
+			root, _ := h.Find("tf")
+			if !root.Invalid() {
+				t.Fatalf("ja-JP(%s): external blur on ambiguous '午' must set invalid=true", follow)
+			}
+			assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+			blurredShot, err := h.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if imagesEqual(emptyShot, blurredShot) {
+				t.Fatalf("ja-JP(%s): ambiguous '午' must remain visually rendered after blur", follow)
+			}
+			focusByID(t, h, "tf/dayPeriod")
+			h.Type(follow)
+			h.Settle()
+			if got := val.Peek().String(); got != "14:15:00" {
+				t.Fatalf("ja-JP(%s): got %q, want 14:15:00", follow, got)
+			}
+			if err := h.VerifyIncremental(); err != nil {
+				t.Fatalf("VerifyIncremental: %v", err)
+			}
+			h.Close()
+		}
+	})
+
+	t.Run("erase_1535_backspace_then_9_yields_1935", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(15, 35, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					HourCycle(core.HourCycle24).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		if got := val.Peek().String(); got != "01:35:00" {
+			t.Fatalf("after Backspace on 15: %q, want 01:35:00", got)
+		}
+		h.Type("9")
+		h.Settle()
+		if got := val.Peek().String(); got != "19:35:00" {
+			t.Fatalf("after Backspace then '9': %q, want 19:35:00", got)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("bidi_controls_do_not_clear_day_period", func(t *testing.T) {
+		t.Parallel()
+
+		for _, locale := range []string{"en-US", "he-IL", "ar-EG"} {
+			for _, bidi := range []string{"\u200e", "\u200f", "\u061c"} {
+				val := core.NewState(calendar.TimeOf(14, 30, 0))
+				h := dev.NewHeadless(
+					core.Func(func(cx *core.Cx) core.Element {
+						return calendar.TimeField(val.Get(cx)).
+							ID("tf").
+							Locale(core.Locale{RegionalFormat: locale, Languages: []string{locale}}).
+							HourCycle(core.HourCycle12).
+							OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+							Element()
+					}),
+					dev.WithSize(320, 120),
+					dev.WithManualClock(),
+				)
+				h.Settle()
+				focusByID(t, h, "tf/dayPeriod")
+				h.Type(bidi)
+				h.Settle()
+				if got := val.Peek().String(); got != "14:30:00" {
+					t.Fatalf("locale=%s bidi=%q cleared period: %q", locale, bidi, got)
+				}
+				h.Close()
+			}
+		}
+	})
+}

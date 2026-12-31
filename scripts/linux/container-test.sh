@@ -873,7 +873,7 @@ PY
                 ./internal/gpu/vulkannative/
             }
             vk_step_wayland() {
-              if [[ -z ${MESA_VK_WSI_DEBUG:-} ]]; then
+              if [[ -z ${MESA_VK_WSI_DEBUG+x} ]]; then
                 clock_drift_ms=$(python3 -c "import time; print(f\"{abs(time.clock_gettime(time.CLOCK_MONOTONIC) - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)) * 1000.0:.2f}\")")
                 echo "vulkan-native: |CLOCK_MONOTONIC - CLOCK_MONOTONIC_RAW| = ${clock_drift_ms} ms"
                 if awk -v d="$clock_drift_ms" "BEGIN { exit !(d > 50.0) }"; then

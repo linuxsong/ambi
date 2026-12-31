@@ -762,8 +762,15 @@ esac
 		badPyDir := t.TempDir()
 		writeScript(t, badPyDir, "python3", "echo boom >&2; exit 42\n")
 		errexitBody := "export -f run_vk_step vk_step_wayland\nvk_rc=0\nbash -euo pipefail -c vk_step_wayland || vk_rc=1\nexit \"$vk_rc\"\n"
-		if rc, out := runVKHarness(t, badPyDir, errexitBody); rc != 1 || !strings.Contains(out, "boom") {
-			t.Fatalf("vk_step_wayland prep failure rc=%d want 1:\n%s", rc, out)
+		if rc, out := runVKHarness(t, badPyDir, errexitBody); rc != 1 || !strings.Contains(out, "boom") || strings.Contains(out, "CLOCK_MONOTONIC") {
+			t.Fatalf("vk_step_wayland prep failure rc=%d want 1 without CLOCK_MONOTONIC:\n%s", rc, out)
+		}
+
+		// Explicit empty MESA_VK_WSI_DEBUG="" must skip the clock drift probe instead of overriding it.
+		writeScript(t, badPyDir, "weston", "exit 1\n")
+		emptyWsiBody := "export MESA_VK_WSI_DEBUG=\"\"\nexport -f run_vk_step vk_step_wayland\nbash -euo pipefail -c vk_step_wayland\n"
+		if rc, out := runVKHarness(t, badPyDir, emptyWsiBody); rc == 0 || strings.Contains(out, "boom") || strings.Contains(out, "CLOCK_MONOTONIC") {
+			t.Fatalf("explicit empty MESA_VK_WSI_DEBUG unexpectedly ran clock drift probe (rc=%d):\n%s", rc, out)
 		}
 	})
 }

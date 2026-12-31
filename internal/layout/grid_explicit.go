@@ -28,13 +28,114 @@ func satAddUint32(a, b uint32) uint32 {
 	return a + b
 }
 
-func trackDefiniteValue(fn TrackSizingFunction, parentSize optF64, effScale float64) float64 {
+func trackDefiniteParts(fn TrackSizingFunction, parentSize optF64, effScale float64) (lenPhys, pct float64) {
 	maxSz := fn.Max.definiteValue(parentSize, effScale)
 	minSz := fn.Min.definiteValue(parentSize, effScale)
-	if maxSz.isSome() {
-		return float64(maxSz.maybeMax(minSz))
+	if maxSz.isSome() && (minSz.isNone() || float64(maxSz) > float64(minSz)) {
+		if fn.Max.Kind == MaxTrackLength {
+			return float64(fn.Max.Value) * effScale, 0
+		}
+		return 0, float64(fn.Max.Value)
 	}
-	return float64(minSz)
+	if minSz.isSome() {
+		if fn.Min.Kind == MinTrackLength {
+			return float64(fn.Min.Value) * effScale, 0
+		}
+		return 0, float64(fn.Min.Value)
+	}
+	return 0, 0
+}
+
+func dimDefiniteParts(d Dimension, effScale float64) (lenPhys, pct float64) {
+	switch d.Kind {
+	case DimLength:
+		return float64(d.Value) * effScale, 0
+	case DimPercent:
+		return 0, float64(d.Value)
+	default:
+		return 0, 0
+	}
+}
+
+func gridNeumaierAdd(sum, comp, x float64) (float64, float64) {
+	nextSum := sum + x
+	if math.Abs(sum) >= math.Abs(x) {
+		comp += (sum - nextSum) + x
+	} else {
+		comp += (x - nextSum) + sum
+	}
+	return nextSum, comp
+}
+
+func cmpF64Pair(a, b float64) int {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+type explicitGridAutoFitMetrics struct {
+	innerSize         float64
+	nonRepL, nonRepLC float64
+	nonRepP, nonRepPC float64
+	perRepL, perRepLC float64
+	perRepP, perRepPC float64
+	gapL, gapP        float64
+	nonAutoTrackCount uint16
+	repTrackCount     uint16
+}
+
+func (m explicitGridAutoFitMetrics) compareToContainer(r uint32) int {
+	tracks := uint64(m.nonAutoTrackCount) + uint64(r)*uint64(m.repTrackCount)
+	var gaps uint64
+	if tracks > 0 {
+		gaps = tracks - 1
+	}
+	repL, repLC := gridNeumaierAdd(float64(r)*m.perRepL, 0, float64(r)*m.perRepLC)
+	repL, repLC = gridNeumaierAdd(repL, repLC, float64(gaps)*m.gapL)
+
+	totalP, totalPC := gridNeumaierAdd(m.nonRepP, m.nonRepPC, float64(r)*m.perRepP)
+	totalP, totalPC = gridNeumaierAdd(totalP, totalPC, float64(r)*m.perRepPC)
+	totalP, totalPC = gridNeumaierAdd(totalP, totalPC, float64(gaps)*m.gapP)
+	exactP := totalP + totalPC
+
+	if exactP == 0 {
+		// Pure length tracks and gaps: subtract nonRepL from innerSize first so large tracks cancel cleanly.
+		diff, diffC := gridNeumaierAdd(m.innerSize, 0, -m.nonRepL)
+		diff, diffC = gridNeumaierAdd(diff, diffC, -m.nonRepLC)
+		diff, diffC = gridNeumaierAdd(diff, diffC, -repL)
+		diff, diffC = gridNeumaierAdd(diff, diffC, -repLC)
+		return cmpF64Pair(0, diff+diffC)
+	}
+
+	remPSum, remPComp := gridNeumaierAdd(100, 0, -totalP)
+	remPSum, remPComp = gridNeumaierAdd(remPSum, remPComp, -totalPC)
+	remP := remPSum + remPComp
+
+	if m.nonRepL == 0 && m.nonRepLC == 0 && repL == 0 && repLC == 0 {
+		// Pure percentage tracks and gaps: comparison against 100% is scale- and size-invariant.
+		return cmpF64Pair(0, remP)
+	}
+
+	totalL, totalLC := gridNeumaierAdd(m.nonRepL, m.nonRepLC, repL)
+	totalL, totalLC = gridNeumaierAdd(totalL, totalLC, repLC)
+	totL := totalL + totalLC
+
+	if math.Abs(totL) < 1e305 && math.Abs(remP)*math.Abs(m.innerSize) < 1e305 {
+		return cmpF64Pair(100*totL, remP*m.innerSize)
+	}
+	return cmpF64Pair(totL, (remP/100)*m.innerSize)
+}
+
+func (m explicitGridAutoFitMetrics) fits(r uint32) bool {
+	return m.compareToContainer(r) <= 0
+}
+
+func (m explicitGridAutoFitMetrics) reachesOrOverflows(r uint32) bool {
+	return m.compareToContainer(r) >= 0
 }
 
 // computeExplicitGridSizeInAxis computes the number of auto repetitions and
@@ -128,65 +229,12 @@ func computeExplicitGridSizeInAxis(
 	var numRepetitions uint32 = 1
 
 	if autoFitContainerSize.isSome() && remainingTracks > 0 {
-		innerSize := float64(autoFitContainerSize)
-		parentSize := some(innerSize)
-
-		var nonRepeatingUsed float64
-		var perRepetitionUsed float64
-		it2 := template.iter()
-		for {
-			isRepeat, single, rep, trackOff, trackCount, ok := it2.next()
-			if !ok {
-				break
-			}
-			if !isRepeat {
-				nonRepeatingUsed += trackDefiniteValue(single, parentSize, effScale)
-			} else if !rep.isAuto() {
-				var sum float64
-				for j := 0; j < trackCount; j++ {
-					sum += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize, effScale)
-				}
-				nonRepeatingUsed += sum * float64(rep.Count)
-			} else {
-				for j := 0; j < trackCount; j++ {
-					perRepetitionUsed += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize, effScale)
-				}
-			}
-		}
-		_ = autoRepeatTrackOff
-
-		gapSize := style.Gap.getAbs(axis).resolveOrZero(parentSize, effScale)
-		gapCount := uint32(nonAutoTrackCount) + uint32(repTrackCount)
-		if gapCount > 0 {
-			gapCount--
-		}
-		remaining := innerSize - nonRepeatingUsed
-		firstRepUsed := perRepetitionUsed + float64(gapCount)*gapSize
-		perRepGapSpace := float64(repTrackCount) * gapSize
-		perRepTotalSpace := perRepetitionUsed + perRepGapSpace
-		if firstRepUsed > remaining {
-			numRepetitions = 1
-		} else {
-			numFit := (remaining - firstRepUsed) / perRepTotalSpace
-			if strategy == autoRepeatMaxDoNotOverflow {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
-			} else {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
-			}
-			if numRepetitions > maxReps {
-				numRepetitions = maxReps
-			}
-			if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
-				numRepetitions = refineAutoRepeatCount(
-					strategy, numRepetitions, maxReps, innerSize,
-					remaining, perRepetitionUsed, gapSize, nonAutoTrackCount, repTrackCount,
-				)
-			}
-		}
-		if numRepetitions > maxReps {
-			numRepetitions = maxReps
-		}
+		numRepetitions = computeAutoRepeatRepetitions(
+			template, style, strategy, axis, effScale,
+			float64(autoFitContainerSize), nonAutoTrackCount, repTrackCount, maxReps,
+		)
 	}
+	_ = autoRepeatTrackOff
 
 	var clampedReps uint16
 	if remainingTracks == 0 {
@@ -204,39 +252,109 @@ func computeExplicitGridSizeInAxis(
 	return clampedReps, uint16(totalExplicit)
 }
 
+func computeAutoRepeatRepetitions(
+	template GridTemplateTrackList,
+	style *Style,
+	strategy autoRepeatStrategy,
+	axis absoluteAxis,
+	effScale, innerSize float64,
+	nonAutoTrackCount, repTrackCount uint16,
+	maxReps uint32,
+) uint32 {
+	parentSize := some(innerSize)
+	gapDim := style.Gap.getAbs(axis)
+	gapL, gapP := dimDefiniteParts(gapDim, effScale)
+	metrics := explicitGridAutoFitMetrics{
+		innerSize:         innerSize,
+		gapL:              gapL,
+		gapP:              gapP,
+		nonAutoTrackCount: nonAutoTrackCount,
+		repTrackCount:     repTrackCount,
+	}
+
+	it := template.iter()
+	for {
+		isRepeat, single, rep, trackOff, trackCount, ok := it.next()
+		if !ok {
+			break
+		}
+		if !isRepeat {
+			lp, pp := trackDefiniteParts(single, parentSize, effScale)
+			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAdd(metrics.nonRepL, metrics.nonRepLC, lp)
+			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAdd(metrics.nonRepP, metrics.nonRepPC, pp)
+			continue
+		}
+		if !rep.isAuto() {
+			var sumL, sumLC, sumP, sumPC float64
+			for j := range trackCount {
+				lp, pp := trackDefiniteParts(it.trackAt(trackOff, j), parentSize, effScale)
+				sumL, sumLC = gridNeumaierAdd(sumL, sumLC, lp)
+				sumP, sumPC = gridNeumaierAdd(sumP, sumPC, pp)
+			}
+			c := float64(rep.Count)
+			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAdd(metrics.nonRepL, metrics.nonRepLC, sumL*c)
+			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAdd(metrics.nonRepL, metrics.nonRepLC, sumLC*c)
+			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAdd(metrics.nonRepP, metrics.nonRepPC, sumP*c)
+			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAdd(metrics.nonRepP, metrics.nonRepPC, sumPC*c)
+			continue
+		}
+		for j := range trackCount {
+			lp, pp := trackDefiniteParts(it.trackAt(trackOff, j), parentSize, effScale)
+			metrics.perRepL, metrics.perRepLC = gridNeumaierAdd(metrics.perRepL, metrics.perRepLC, lp)
+			metrics.perRepP, metrics.perRepPC = gridNeumaierAdd(metrics.perRepP, metrics.perRepPC, pp)
+		}
+	}
+
+	if !metrics.fits(1) {
+		return 1
+	}
+
+	nonRepeatingUsed := (metrics.nonRepL + metrics.nonRepLC) + (innerSize*(metrics.nonRepP+metrics.nonRepPC))/100
+	perRepetitionUsed := (metrics.perRepL + metrics.perRepLC) + (innerSize*(metrics.perRepP+metrics.perRepPC))/100
+	gapSize := gapDim.resolveOrZero(parentSize, effScale)
+	gapCount := uint32(nonAutoTrackCount) + uint32(repTrackCount)
+	if gapCount > 0 {
+		gapCount--
+	}
+	remaining := innerSize - nonRepeatingUsed
+	firstRepUsed := perRepetitionUsed + float64(gapCount)*gapSize
+	perRepTotalSpace := perRepetitionUsed + float64(repTrackCount)*gapSize
+
+	numFit := (remaining - firstRepUsed) / perRepTotalSpace
+	var numRepetitions uint32
+	if strategy == autoRepeatMaxDoNotOverflow {
+		numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
+	} else {
+		numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
+	}
+	if numRepetitions > maxReps {
+		numRepetitions = maxReps
+	}
+	if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
+		numRepetitions = refineAutoRepeatCount(strategy, numRepetitions, maxReps, metrics)
+	}
+	return min(numRepetitions, maxReps)
+}
+
 func refineAutoRepeatCount(
 	strategy autoRepeatStrategy,
 	reps, maxReps uint32,
-	innerSize, remaining, perRepetitionUsed, gapSize float64,
-	nonAutoTrackCount, repTrackCount uint16,
+	metrics explicitGridAutoFitMetrics,
 ) uint32 {
-	repUsedFor := func(r uint32) float64 {
-		tracks := uint64(nonAutoTrackCount) + uint64(r)*uint64(repTrackCount)
-		var gaps uint64
-		if tracks > 0 {
-			gaps = tracks - 1
-		}
-		return float64(r)*perRepetitionUsed + float64(gaps)*gapSize
-	}
-	perRepTotal := perRepetitionUsed + float64(repTrackCount)*gapSize
-	tolFor := func(r uint32) float64 {
-		tracks := max(uint64(1), uint64(nonAutoTrackCount)+uint64(r)*uint64(repTrackCount))
-		return min(float64(tracks)*4e-15*innerSize, 0.25*perRepTotal)
-	}
 	if strategy == autoRepeatMaxDoNotOverflow {
-		if reps < maxReps && repUsedFor(reps+1) <= remaining+tolFor(reps+1) {
-			return reps + 1
+		for reps < maxReps && metrics.fits(reps+1) {
+			reps++
 		}
-		if reps > 1 && repUsedFor(reps) > remaining+tolFor(reps) {
-			return reps - 1
+		for reps > 1 && !metrics.fits(reps) {
+			reps--
 		}
 		return reps
 	}
-	if reps > 1 && repUsedFor(reps-1) >= remaining-tolFor(reps-1) {
-		return reps - 1
+	for reps > 1 && metrics.reachesOrOverflows(reps-1) {
+		reps--
 	}
-	if reps < maxReps && repUsedFor(reps) < remaining-tolFor(reps) {
-		return reps + 1
+	for reps < maxReps && !metrics.reachesOrOverflows(reps) {
+		reps++
 	}
 	return reps
 }

@@ -952,19 +952,11 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 		var lineLength, comp float64
 		index := len(flexItems)
 		for idx := range flexItems {
-			// Gaps only occur between items.
-			gapContribution := mainAxisGap
-			if idx == 0 {
-				gapContribution = 0
+			// Gaps only occur between items; add outer size and gap separately so large margins do not swallow gap compensation.
+			lineLength, comp = flexNeumaierAdd(lineLength, comp, flexItems[idx].hypotheticalOuterSize.main(dir))
+			if idx > 0 && mainAxisGap != 0 {
+				lineLength, comp = flexNeumaierAdd(lineLength, comp, mainAxisGap)
 			}
-			term := flexItems[idx].hypotheticalOuterSize.main(dir) + gapContribution
-			nextSum := lineLength + term
-			if math.Abs(lineLength) >= math.Abs(term) {
-				comp += (lineLength - nextSum) + term
-			} else {
-				comp += (term - nextSum) + lineLength
-			}
-			lineLength = nextSum
 			wrapLimit := limit
 			if finiteLimit {
 				wrapLimit = limit + float64(idx+1)*4e-15*limit
@@ -978,6 +970,16 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 		flexItems = flexItems[index:]
 	}
 	return lines
+}
+
+func flexNeumaierAdd(sum, comp, term float64) (float64, float64) {
+	nextSum := sum + term
+	if math.Abs(sum) >= math.Abs(term) {
+		comp += (sum - nextSum) + term
+	} else {
+		comp += (term - nextSum) + sum
+	}
+	return nextSum, comp
 }
 
 func transferMainViaAspectRatio(cross, ratio optF64, isRow bool, effScale float64) optF64 {

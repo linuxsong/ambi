@@ -866,6 +866,84 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 	if y := nTree.Layout(n3).Location.Y; y != 0 {
 		t.Fatalf("Neumaier cancellation case wrapped item 3 to Y=%v, want Y=0", y)
 	}
+
+	// 8. R2-P1: Zero-tolerance exact (Length, Percent) comparison rejects 971.75px real overflow.
+	r2Style := DefaultStyle()
+	r2Style.Display = DisplayGrid
+	r2Style.Size = lengthSize(1e15, 20)
+	r2Style.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackLength(999999919882240)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(9585.75)),
+	)
+	r2Inner := float64(float32(1e15))
+	r2Reps, r2TotalCols := computeExplicitGridSizeInAxis(&r2Style, some(r2Inner), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1)
+	if r2Reps != 7000 || r2TotalCols != 7001 {
+		t.Fatalf("R2-P1 giant+auto-fill: reps=%d totalCols=%d, want reps=7000 totalCols=7001", r2Reps, r2TotalCols)
+	}
+	if used := float64(float32(999999919882240)) + float64(r2Reps)*float64(float32(9585.75)); used > r2Inner {
+		t.Fatalf("R2-P1 giant+auto-fill used=%v exceeds inner=%v", used, r2Inner)
+	}
+
+	// Also exercise mixed (Length + Percent) + MinTrackLength / MinTrackPercent + DimPercent gap + large-float fallback.
+	mixMinStyle := DefaultStyle()
+	mixMinStyle.Display = DisplayGrid
+	mixMinStyle.Gap.Width = Percent(5)
+	mixMinStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(20), MaxTrackFlexFunc(1))),
+		GridTemplateRepeat(RepeatAutoFill(), TrackMinMax(MinTrackPercentFunc(20), MaxTrackAutoFunc())),
+	)
+	if mixReps, mixCols := computeExplicitGridSizeInAxis(&mixMinStyle, some(200), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1); mixReps != 3 || mixCols != 4 {
+		t.Fatalf("mixed L+P min-track + percent-gap: reps=%d cols=%d, want reps=3 cols=4", mixReps, mixCols)
+	}
+	mixMaxStyle := DefaultStyle()
+	mixMaxStyle.Display = DisplayGrid
+	mixMaxStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackMinMax(MinTrackAutoFunc(), MaxTrackLengthFunc(20))),
+		GridTemplateRepeat(RepeatAutoFill(), TrackMinMax(MinTrackAutoFunc(), MaxTrackPercentFunc(25))),
+	)
+	if maxReps, maxCols := computeExplicitGridSizeInAxis(&mixMaxStyle, some(200), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1); maxReps != 3 || maxCols != 4 {
+		t.Fatalf("mixed L+P max-track: reps=%d cols=%d, want reps=3 cols=4", maxReps, maxCols)
+	}
+	bigMixStyle := DefaultStyle()
+	bigMixStyle.Display = DisplayGrid
+	bigMixStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(50)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(100)),
+	)
+	// Trigger mixed large-magnitude fallback path in compareToContainer safely without overflow.
+	if bigReps, _ := computeExplicitGridSizeInAxis(&bigMixStyle, some(1e305), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e301); bigReps != 50 {
+		t.Fatalf("mixed large-float fallback: reps=%d, want 50", bigReps)
+	}
+
+	// 9. R2-P2: Stepwise Neumaier sum (outerSize then gap) preserves gap precision across large +-1e16 margins.
+	gTree := NewTree()
+	gRootStyle := DefaultStyle()
+	gRootStyle.FlexWrap = FlexWrapWrap
+	gRootStyle.Gap.Width = Length(1.5)
+	gRootStyle.Size = lengthSize(3.25, 30)
+
+	g1Style := DefaultStyle()
+	g1Style.Size = lengthSize(0, 10)
+	g1Style.Margin.Left = Length(-1e16)
+	g1Style.FlexShrink = 0
+
+	g2Style := DefaultStyle()
+	g2Style.Size = lengthSize(0, 10)
+	g2Style.FlexShrink = 0
+
+	g3Style := DefaultStyle()
+	g3Style.Size = lengthSize(0, 10)
+	g3Style.Margin.Right = Length(1e16)
+	g3Style.FlexShrink = 0
+
+	g1 := gTree.NewLeaf(g1Style, nil)
+	g2 := gTree.NewLeaf(g2Style, nil)
+	g3 := gTree.NewLeaf(g3Style, nil)
+	gRoot := gTree.NewNode(gRootStyle, g1, g2, g3)
+	mustCompute(t, gTree, gRoot, definiteAvailable(3.25, 30), Options{})
+	if y := gTree.Layout(g3).Location.Y; y != 0 {
+		t.Fatalf("R2-P2 FlexWrap+Gap stepwise Neumaier wrapped item 3 to Y=%v, want Y=0", y)
+	}
 }
 
 func verifyStructBitEqLeaves[T any](t *testing.T, name string, root, cur reflect.Value, path string, eq func(*T, *T) bool) int {

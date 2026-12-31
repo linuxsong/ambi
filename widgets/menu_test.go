@@ -652,3 +652,193 @@ func TestMenuR1ActionErrorsAnonymousSiblingsEmptyContextBlockAndGroupDedup(t *te
 		}
 	})
 }
+
+func TestMenuR2IdentityTokensViewEpochAndEmptyNormalization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("single_escape_slash_id_and_group_collision_isolation", func(t *testing.T) {
+		t.Parallel()
+		var picked string
+		h := dev.NewHeadless(
+			widgets.MenuButton("Esc",
+				widgets.MenuItem{ID: "a/b", Title: "Slash Item", OnSelect: func(*core.Cx) { picked = "slash" }},
+				widgets.MenuRadioGroup("b").ID("a").
+					Item("b", widgets.MenuItem{ID: "b", Title: "Group Option", OnSelect: nil}).
+					OnSelect(func(_ *core.Cx, v string) { picked = "radio:" + v }),
+			).ID("esc").Element(),
+			dev.WithSize(400, 300),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		if err := h.Click("esc"); err != nil {
+			t.Fatalf("Click(esc): %v", err)
+		}
+		h.Settle()
+		slashPath := "esc/menu/" + core.EscapePathSegment("a/b")
+		if _, ok := h.SemanticTree().Find(slashPath); !ok {
+			t.Fatalf("expected single-escaped slash ID path %q, tree=%s", slashPath, h.SemanticTree().String())
+		}
+		if _, ok := h.SemanticTree().Find("esc/menu/a/b"); !ok {
+			t.Fatalf("expected distinct radio option path esc/menu/a/b, tree=%s", h.SemanticTree().String())
+		}
+		if err := h.ClickPath(slashPath); err != nil {
+			t.Fatalf("ClickPath(%s): %v", slashPath, err)
+		}
+		h.Settle()
+		if picked != "slash" {
+			t.Fatalf("picked = %q, want slash", picked)
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("two_pass_stability_same_frame_reorder_and_duplicate_invalidation", func(t *testing.T) {
+		t.Parallel()
+		mode := core.NewState(0)
+		var picked string
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				var items []widgets.MenuItem
+				switch mode.Get(cx) {
+				case 0:
+					// Anonymous [A, B], unique explicit radio group, explicit item1 competing with synthetic item1.
+					items = []widgets.MenuItem{
+						{Title: "Anon A", OnSelect: func(*core.Cx) { picked = "A" }},
+						{Title: "Anon B", OnSelect: func(*core.Cx) { picked = "B" }},
+						{ID: "item1", Title: "Explicit Item1", OnSelect: func(*core.Cx) { picked = "exp1" }},
+						widgets.MenuRadioGroup("r2").ID("grp").
+							Item("r1", widgets.MenuItem{ID: "r1", Title: "Radio 1"}).
+							Item("r2", widgets.MenuItem{ID: "r2", Title: "Radio 2"}).
+							OnSelect(func(_ *core.Cx, v string) { picked = "radio:" + v }),
+						{ID: "a", Title: "Stable A", OnSelect: func(*core.Cx) { picked = "stableA" }},
+					}
+				case 1:
+					// Reorder anonymous [B, A] and prepend another item: anonymous active must clear immediately;
+					// explicit radio group option remains stable across E -> E+1.
+					items = []widgets.MenuItem{
+						{Title: "Anon B", OnSelect: func(*core.Cx) { picked = "B" }},
+						{Title: "Anon A", OnSelect: func(*core.Cx) { picked = "A" }},
+						{ID: "item1", Title: "Explicit Item1", OnSelect: func(*core.Cx) { picked = "exp1" }},
+						widgets.MenuRadioGroup("r2").ID("grp").
+							Item("r1", widgets.MenuItem{ID: "r1", Title: "Radio 1"}).
+							Item("r2", widgets.MenuItem{ID: "r2", Title: "Radio 2"}).
+							OnSelect(func(_ *core.Cx, v string) { picked = "radio:" + v }),
+						{ID: "a", Title: "Stable A", OnSelect: func(*core.Cx) { picked = "stableA" }},
+					}
+				case 2:
+					// Prepend a duplicate "a" so previously stable "a" loses stability immediately.
+					items = []widgets.MenuItem{
+						{ID: "a", Title: "Dup A", OnSelect: func(*core.Cx) { picked = "dupA" }},
+						{ID: "a", Title: "Stable A", OnSelect: func(*core.Cx) { picked = "stableA" }},
+					}
+				}
+				return widgets.MenuButton("Stable", items...).ID("stb").Element()
+			}),
+			dev.WithSize(460, 360),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		btnInfo, err := dev.Inspect(h, "stb")
+		if err != nil {
+			t.Fatalf("Inspect(stb): %v", err)
+		}
+		// Open highlighting Anon A (index 0, anonymous). Reordering [A,B] -> [B,A] must invalidate highlight.
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+		mode.Set(1)
+		h.Settle()
+		if sem, _ := h.SemanticTree().Find("stb/menu/item0"); sem.Selected() {
+			t.Fatal("anonymous highlight must clear after same-frame reorder [A,B] -> [B,A]")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after reorder: %v", err)
+		}
+
+		// Move to stable radio option r2, toggle unrelated reorder back to mode 0 -> r2 stays selected.
+		h.Press(core.KeyName("r"))
+		h.Press(core.KeyDown)
+		if sem, _ := h.SemanticTree().Find("stb/menu/grp/r2"); !sem.Selected() {
+			t.Fatal("expected stable radio option grp/r2 selected before reorder")
+		}
+		mode.Set(0)
+		h.Settle()
+		if sem, _ := h.SemanticTree().Find("stb/menu/grp/r2"); !sem.Selected() {
+			t.Fatal("stable explicit radio option grp/r2 must survive structEpoch E -> E+1")
+		}
+
+		// Select stable "a", then introduce a duplicate "a" -> old stable token must invalidate immediately.
+		h.Press(core.KeyEnd)
+		if sem, _ := h.SemanticTree().Find("stb/menu/a"); !sem.Selected() {
+			t.Fatal("expected stable item 'a' selected")
+		}
+		mode.Set(2)
+		h.Settle()
+		if sem, _ := h.SemanticTree().Find("stb/menu/a"); sem.Selected() {
+			t.Fatal("previously stable 'a' must lose highlight when duplicate 'a' appears")
+		}
+		h.Press(core.KeyEnter)
+		if picked != "" {
+			t.Fatalf("Enter with invalidated duplicate token must not invoke stale item, got %q", picked)
+		}
+	})
+
+	t.Run("separator_only_button_context_and_repeat_enter_guard", func(t *testing.T) {
+		t.Parallel()
+		clicks := 0
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.MenuButton("EmptySep", widgets.MenuSeparator, widgets.MenuSeparator).ID("sep-btn").Element(),
+				widgets.ContextMenu(
+					[]widgets.MenuItem{{ID: "outer", Title: "Outer"}},
+					widgets.ContextMenu(
+						[]widgets.MenuItem{widgets.MenuSeparator, widgets.MenuSeparator},
+						core.Div(core.Text("SepCtx")).ID("sep-ctx-inner").Style(core.NewStyle().Width(120).Height(40).Build()),
+					).Element(),
+				).ID("sep-outer").Element(),
+				widgets.MenuButton("Act",
+					widgets.MenuItem{ID: "go", Title: "Go", OnSelect: func(*core.Cx) { clicks++ }},
+				).ID("rep-btn").Element(),
+			),
+			dev.WithSize(400, 320),
+		)
+		defer h.Close()
+
+		sepSem, ok := h.SemanticTree().Find("sep-btn")
+		if !ok || !sepSem.Disabled() || sepSem.HasPopup() != core.PopupNone {
+			t.Fatalf("separator-only MenuButton must be disabled without HasPopup, got ok=%v dis=%v popup=%v", ok, sepSem.Disabled(), sepSem.HasPopup())
+		}
+		if err := h.RightClick("sep-ctx-inner"); err != nil {
+			t.Fatalf("RightClick(sep-ctx-inner): %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("sep-outer/menu"); ok {
+			t.Fatal("separator-only inner ContextMenu must consume right-click without bubbling to outer")
+		}
+
+		// Repeat Enter/Space on trigger and menu item must be ignored before state mutation.
+		repInfo, err := dev.Inspect(h, "rep-btn")
+		if err != nil {
+			t.Fatalf("Inspect(rep-btn): %v", err)
+		}
+		h.Focus(repInfo.NodeID)
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("rep-btn/menu"); ok {
+			t.Fatal("repeat Enter must not open MenuButton")
+		}
+		h.Press(core.KeyEnter)
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if clicks != 0 {
+			t.Fatalf("repeat Enter must not activate menu item, got clicks=%d", clicks)
+		}
+		if _, ok := h.SemanticTree().Find("rep-btn/menu"); !ok {
+			t.Fatal("repeat Enter must leave menu open")
+		}
+	})
+}

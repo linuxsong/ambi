@@ -316,4 +316,96 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 			t.Fatalf("stable item ID tracking after prepend picked %q, want print", picked)
 		}
 	})
+
+	t.Run("r2_stable_open_timer_survives_epoch_and_leave_cancels_open_timer_and_geom_reset", func(t *testing.T) {
+		t.Parallel()
+		mode := core.NewState(0)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				subItem := widgets.MenuItem{
+					ID:    "sub",
+					Title: "Submenu",
+					Items: []widgets.MenuItem{
+						{ID: "leaf", Title: "Leaf"},
+						{ID: "leaf2", Title: "Leaf 2"},
+						{ID: "leaf3", Title: "Leaf 3"},
+					},
+				}
+				sibItem := widgets.MenuItem{ID: "sib", Title: "Sibling"}
+				var items []widgets.MenuItem
+				switch mode.Get(cx) {
+				case 0:
+					items = []widgets.MenuItem{subItem, sibItem}
+				case 1:
+					// Same height reorder (E -> E+1): PanelRect unchanged, stable open timer survives.
+					items = []widgets.MenuItem{sibItem, subItem}
+				default:
+					// Adding a row changes PanelRect height: recordPlaced cancels pending open timer.
+					items = []widgets.MenuItem{{ID: "head", Title: "Head"}, sibItem, subItem}
+				}
+				return widgets.MenuButton("Timer", items...).ID("tm").Element()
+			}),
+			dev.WithSize(600, 400),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		if err := h.Click("tm"); err != nil {
+			t.Fatalf("Click(tm): %v", err)
+		}
+		h.Settle()
+
+		// 1. Hover sub to schedule open timer; reorder at constant geometry (E -> E+1); stable token still fires.
+		if err := h.HoverPath("tm/menu/sub"); err != nil {
+			t.Fatalf("HoverPath(sub): %v", err)
+		}
+		mode.Set(1)
+		h.Settle()
+		h.Advance(110 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tm/menu/sub/menu"); !ok {
+			t.Fatal("stable open timer token must survive structEpoch E -> E+1 at constant geometry and open submenu")
+		}
+
+		// 2. Geometry shift/reopen resets pointer history so moving straight to Sibling does not hold stale aim.
+		if err := h.ClickPath("tm/menu/sub"); err != nil {
+			t.Fatalf("ClickPath(sub) close: %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("tm/menu/sub"); err != nil {
+			t.Fatalf("ClickPath(sub) reopen: %v", err)
+		}
+		h.Settle()
+		sibInfo, err := dev.InspectPath(h, "tm/menu/sib")
+		if err != nil {
+			t.Fatalf("InspectPath(sib): %v", err)
+		}
+		movePointer(h, sibInfo.Bounds.X+sibInfo.Bounds.Width-10, sibInfo.Bounds.Y+sibInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("tm/menu/sub/menu"); ok {
+			t.Fatal("fresh placement reset must prevent stale pointer position from triggering aim lock")
+		}
+
+		// 3. PointerLeave immediately cancels pending open timer.
+		if err := h.HoverPath("tm/menu/sub"); err != nil {
+			t.Fatalf("HoverPath(sub) #2: %v", err)
+		}
+		h.LeaveWindow()
+		h.Advance(200 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tm/menu/sub/menu"); ok {
+			t.Fatal("LeaveWindow must cancel pending submenu open timer")
+		}
+
+		// 4. Panel geometry change (adding a row) cancels pending open timer via recordPlaced.
+		if err := h.HoverPath("tm/menu/sub"); err != nil {
+			t.Fatalf("HoverPath(sub) #3: %v", err)
+		}
+		mode.Set(2)
+		h.Settle()
+		h.Advance(200 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tm/menu/sub/menu"); ok {
+			t.Fatal("panel geometry change must cancel pending submenu open timer")
+		}
+	})
 }

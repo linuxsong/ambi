@@ -250,15 +250,15 @@ func newToolbarComp(ic *core.InitContext, props core.ReadSource[toolbarProps]) *
 		_ = c.mc.rev.Get(ecx)
 		p := c.props.Get(ecx)
 		_ = c.ovState.Collapsed(ecx)
-		hasStaticOverflow := hasNonSeparatorMenuItem(p.overflowItems)
+		hasStaticOverflow := hasUsableMenuItems(p.overflowItems)
 		hasTrigger := p.overflowMode == ToolbarOverflowMenu || hasStaticOverflow
 		if p.disabled || !hasTrigger {
 			c.mc.syncItems(nil)
 			c.mc.closeAll()
 			return nil
 		}
-		items := c.buildOverflowItems(ecx, &p)
-		if !hasNonSeparatorMenuItem(items) {
+		items, ok := usableMenuItems(c.buildOverflowItems(ecx, &p))
+		if !ok {
 			c.mc.syncItems(nil)
 			c.mc.closeAll()
 			return nil
@@ -278,7 +278,7 @@ func (c *toolbarComp) buildOverflowItems(rc core.ReadContext, p *toolbarProps) [
 		collapsed = c.ovState.Collapsed(rc)
 	}
 	raw := buildToolbarOverflowItems(p.entries, collapsed, p.overflowItems, p.disabled)
-	return expandMenuItems(raw)
+	return normalizeMenuItems(raw)
 }
 
 func (c *toolbarComp) buildRowItems(p *toolbarProps) []core.OverflowItemSpec {
@@ -349,27 +349,33 @@ func (c *toolbarComp) buildOverflowTrigger(
 				c.mc.closeAll()
 				return
 			}
-			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuPickNone, -1, "")
+			if len(menuItems) == 0 {
+				return
+			}
+			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuItems, -1)
 		})
 		more.OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
-			if c.mc.open || ev.Modifiers != core.ModifierNone {
+			if isRepeatActivationKey(ev) {
+				return true
+			}
+			if c.mc.open || ev.Modifiers != core.ModifierNone || len(menuItems) == 0 {
 				return false
 			}
 			switch ev.Key {
 			case core.KeyEnter, core.KeySpace:
-				openMenuByKey(c.mc, menuItems, menuPickFirst)
+				openMenuByKey(c.mc, menuItems, false)
 				return true
 			case core.KeyDown:
 				if p.vertical {
 					return false
 				}
-				openMenuByKey(c.mc, menuItems, menuPickFirst)
+				openMenuByKey(c.mc, menuItems, false)
 				return true
 			case core.KeyUp:
 				if p.vertical {
 					return false
 				}
-				openMenuByKey(c.mc, menuItems, menuPickLast)
+				openMenuByKey(c.mc, menuItems, true)
 				return true
 			default:
 				return false
@@ -411,18 +417,17 @@ func (c *toolbarComp) Build(cx *core.Cx) core.Element {
 	m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 	moreLabel := readStrings(cx).moreOptions
 
-	hasStaticOverflow := hasNonSeparatorMenuItem(p.overflowItems)
+	hasStaticOverflow := hasUsableMenuItems(p.overflowItems)
 	hasTrigger := p.overflowMode == ToolbarOverflowMenu || hasStaticOverflow
 	var menuItems []MenuItem
-	isOpen := c.mc.open && !p.disabled && hasTrigger
+	var usable bool
+	if hasTrigger && !p.disabled {
+		menuItems, usable = usableMenuItems(c.buildOverflowItems(cx, &p))
+	}
+	isOpen := c.mc.open && !p.disabled && hasTrigger && usable
 	validLevels := 0
 	if isOpen {
-		menuItems = c.buildOverflowItems(cx, &p)
-		if !hasNonSeparatorMenuItem(menuItems) {
-			isOpen = false
-		} else {
-			validLevels = c.mc.validLevelCount(menuItems)
-		}
+		validLevels = c.mc.validLevelCount(menuItems)
 	}
 
 	var trigger core.Element

@@ -79,6 +79,49 @@ func TestMenuNestedEightLevelsAndTruncation(t *testing.T) {
 	}
 }
 
+func TestMenuNestedDepth7SeparatorOnlySubmenuDisabled(t *testing.T) {
+	t.Parallel()
+	sepLeaf := widgets.MenuSubmenu("SepOnly", widgets.MenuSeparator, widgets.MenuSeparator)
+	sepLeaf.ID = "sep7"
+	cur := sepLeaf
+	for i := 7; i >= 1; i-- {
+		next := widgets.MenuSubmenu(fmt.Sprintf("Level %d", i), cur)
+		next.ID = fmt.Sprintf("lvl%d", i)
+		cur = next
+	}
+	h := dev.NewHeadless(
+		widgets.MenuButton("DeepSep", cur).ID("ds").Element(),
+		dev.WithSize(1600, 600),
+	)
+	defer h.Close()
+
+	btnInfo, err := dev.Inspect(h, "ds")
+	if err != nil {
+		t.Fatalf("Inspect(ds): %v", err)
+	}
+	h.Focus(btnInfo.NodeID)
+	h.Settle()
+	h.Press(core.KeyDown)
+	path := "ds/menu/lvl1"
+	for d := 1; d <= 6; d++ {
+		h.Press(core.KeyRight)
+		path = fmt.Sprintf("%s/menu/lvl%d", path, d+1)
+	}
+	h.Press(core.KeyRight)
+	sep7Path := path + "/menu/sep7"
+	sem, ok := h.SemanticTree().Find(sep7Path)
+	if !ok || !sem.Disabled() {
+		t.Fatalf("depth-7 separator-only submenu %q must be disabled, got ok=%v disabled=%v", sep7Path, ok, sem.Disabled())
+	}
+	if err := h.ClickPath(sep7Path); err != nil {
+		t.Fatalf("ClickPath(%s): %v", sep7Path, err)
+	}
+	h.Settle()
+	if _, ok := h.SemanticTree().Find(path + "/menu"); !ok {
+		t.Fatal("clicking disabled depth-7 separator-only submenu must not close its parent menu")
+	}
+}
+
 func TestMenuNestedRTLHoverDelayClickAndDynamicInvalidation(t *testing.T) {
 	t.Parallel()
 

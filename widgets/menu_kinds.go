@@ -59,13 +59,6 @@ type menuRadioGroup struct {
 	options []menuRadioOption
 }
 
-func (it *MenuItem) radioOptionID() string {
-	if it.ID != "" {
-		return it.ID
-	}
-	return "item" + strconv.Itoa(it.radioIndex)
-}
-
 // MenuSection returns a non-interactive section heading inside a menu.
 // It cannot be focused or activated and is skipped by keyboard navigation.
 func MenuSection(title string) MenuItem {
@@ -73,7 +66,7 @@ func MenuSection(title string) MenuItem {
 }
 
 // MenuSubmenu returns a submenu item containing items. Nesting deeper than
-// eight menu levels is truncated during expansion.
+// eight menu levels is truncated during normalization.
 func MenuSubmenu(title string, items ...MenuItem) MenuItem {
 	if items == nil {
 		items = []MenuItem{}
@@ -245,110 +238,167 @@ func cloneMenuItems(items []MenuItem) []MenuItem {
 	return out
 }
 
-func hasNonSeparatorMenuItem(items []MenuItem) bool {
+func hasNormalizedVisibleContent(items []MenuItem) bool {
 	for i := range items {
-		if !items[i].Separator {
-			return true
+		it := &items[i]
+		if it.Separator {
+			continue
 		}
+		if it.kind == menuItemRadioGroup {
+			if it.group != nil && len(it.group.options) > 0 {
+				return true
+			}
+			continue
+		}
+		return true
 	}
 	return false
+}
+
+func hasUsableMenuItems(items []MenuItem) bool {
+	_, ok := usableMenuItems(items)
+	return ok
 }
 
 func menuItemHasInvalidCheckbox(it *MenuItem) bool {
 	return it.kind == menuItemCheckbox && (it.Items != nil || it.Separator || it.section)
 }
 
-func menuNeedsExpandAt(items []MenuItem, depth int) bool {
+func menuNeedsNormalizeAt(items []MenuItem, depth int) bool {
+	seenVisible := false
+	pendingSep := false
 	for i := range items {
 		it := &items[i]
 		if it.kind == menuItemRadioGroup || menuItemHasInvalidCheckbox(it) {
 			return true
 		}
-		if it.Separator || it.section {
+		if it.Separator {
+			if it.Items != nil || !seenVisible || pendingSep {
+				return true
+			}
+			pendingSep = true
+			continue
+		}
+		pendingSep = false
+		seenVisible = true
+		if it.section {
 			if it.Items != nil {
 				return true
 			}
 			continue
 		}
-		if it.Items != nil && (depth+1 >= maxMenuDepth || menuNeedsExpandAt(it.Items, depth+1)) {
+		if it.Items != nil && (depth+1 >= maxMenuDepth || menuNeedsNormalizeAt(it.Items, depth+1)) {
 			return true
 		}
 	}
-	return false
+	return pendingSep
 }
 
-// expandMenuItems flattens MenuRadioGroup entries into individual radio items,
-// normalizes invalid combinations, and enforces maxMenuDepth without mutating
-// the caller's slice when expansion is unnecessary.
-func expandMenuItems(items []MenuItem) []MenuItem {
-	return expandMenuItemsAt(items, 0)
+// normalizeMenuItems expands radio groups, sanitizes invalid checkboxes, trims
+// leading/trailing/consecutive separators, and enforces maxMenuDepth without
+// mutating items in place.
+func normalizeMenuItems(items []MenuItem) []MenuItem {
+	return normalizeMenuItemsAt(items, 0)
 }
 
-func expandMenuItemsAt(items []MenuItem, depth int) []MenuItem {
-	if !menuNeedsExpandAt(items, depth) {
+func usableMenuItems(items []MenuItem) ([]MenuItem, bool) {
+	norm := normalizeMenuItems(items)
+	return norm, len(norm) > 0
+}
+
+func normalizeMenuItemsAt(items []MenuItem, depth int) []MenuItem {
+	if !menuNeedsNormalizeAt(items, depth) {
 		return items
 	}
 	out := make([]MenuItem, 0, len(items))
+	seenVisible := false
+	pendingSep := false
 	for srcIdx := range items {
 		it := items[srcIdx]
 		if menuItemHasInvalidCheckbox(&it) {
 			it.kind, it.checked = menuItemNormal, false
 		}
-		if it.kind == menuItemRadioGroup {
-			out = appendExpandedRadioGroup(out, &it, srcIdx)
+		if it.Separator {
+			if seenVisible {
+				pendingSep = true
+			}
 			continue
+		}
+		if it.kind == menuItemRadioGroup {
+			if it.group == nil || len(it.group.options) == 0 {
+				continue
+			}
+			if pendingSep {
+				out = append(out, MenuSeparator)
+				pendingSep = false
+			}
+			out = appendExpandedRadioGroup(out, &it, srcIdx)
+			seenVisible = true
+			continue
+		}
+		if pendingSep {
+			out = append(out, MenuSeparator)
+			pendingSep = false
 		}
 		if it.srcIndex == 0 {
 			it.srcIndex = srcIdx + 1
 		}
-		if it.Separator || it.section {
+		if it.section {
 			it.Items = nil
 			out = append(out, it)
+			seenVisible = true
 			continue
 		}
 		if it.Items != nil {
-			expandSubmenuItem(&it, depth)
+			normalizeSubmenuItem(&it, depth)
 		}
 		out = append(out, it)
+		seenVisible = true
+	}
+	if len(out) == 0 {
+		return nil
 	}
 	return out
 }
 
 func appendExpandedRadioGroup(out []MenuItem, it *MenuItem, srcIdx int) []MenuItem {
 	grp := it.group
-	if grp == nil || len(grp.options) == 0 {
-		return out
-	}
-	grpID := grp.id
-	if grpID == "" {
-		grpID = "group" + strconv.Itoa(srcIdx)
-	}
 	// Allocate a distinct identity per expansion so reusing the same group
 	// value twice in one menu level produces separate RoleGroup containers.
-	groupID := &menuRadioGroup{id: grpID}
+	groupID := &menuRadioGroup{id: grp.id}
 	for optIdx := range grp.options {
 		o := grp.options[optIdx].item
 		o.Disabled = o.Disabled || it.Disabled
 		o.kind = menuItemRadio
 		o.checked = grp.options[optIdx].checked
 		o.radioGroup = groupID
-		o.radioGroupID = grpID
+		o.radioGroupID = grp.id
 		o.radioIndex = optIdx
 		o.radioCount = len(grp.options)
+		o.srcIndex = srcIdx + 1
 		out = append(out, o)
 	}
 	return out
 }
 
-func expandSubmenuItem(it *MenuItem, depth int) {
+func normalizeSubmenuItem(it *MenuItem, depth int) {
 	if depth+1 >= maxMenuDepth {
-		if len(it.Items) == 0 {
+		if !hasNormalizedVisibleContent(it.Items) {
+			// Preserve an empty submenu as a disabled popup trigger instead of
+			// degrading it into an activatable leaf item.
+			it.Items = []MenuItem{}
 			it.Disabled = true
+			return
 		}
 		it.Items = nil
 		return
 	}
-	it.Items = expandMenuItemsAt(it.Items, depth+1)
+	sub := normalizeMenuItemsAt(it.Items, depth+1)
+	if len(sub) == 0 {
+		it.Items = []MenuItem{}
+		return
+	}
+	it.Items = sub
 }
 
 func menuItemChoosable(it *MenuItem) bool {
@@ -370,9 +420,68 @@ func menuStep(items []MenuItem, from, dir int) int {
 }
 
 type resolvedMenuIDs struct {
-	rows   []string // unique node ID within the direct parent (menu list or radio group)
-	full   []string // unique logical key within the menu level ("<group>/<opt>" for radio options)
-	groups []string // unique group container ID for radio option items
+	rows   []string // raw unescaped node ID passed to Div.ID
+	groups []string // raw unescaped radio group container ID passed to WithScopeID
+	full   []string // collision-free escaped internal key ("r:<row>" or "g:<grp>/<row>")
+	stable []bool   // true only when explicit ID won uniqueness competition with zero conflicts
+}
+
+type menuItemToken struct {
+	fullID string
+	stable bool
+	epoch  uint64 // always 0 when stable==true; otherwise layer structEpoch/viewEpoch
+}
+
+func tokenFor(ids resolvedMenuIDs, i int, epoch uint64) menuItemToken {
+	if i < 0 || i >= len(ids.full) {
+		return menuItemToken{}
+	}
+	if ids.stable[i] {
+		return menuItemToken{fullID: ids.full[i], stable: true, epoch: 0}
+	}
+	return menuItemToken{fullID: ids.full[i], stable: false, epoch: epoch}
+}
+
+func resolveToken(tok menuItemToken, ids resolvedMenuIDs, epoch uint64) (int, bool) {
+	if tok.fullID == "" {
+		return -1, false
+	}
+	if !tok.stable && tok.epoch != epoch {
+		return -1, false
+	}
+	for i := range ids.full {
+		if ids.full[i] == tok.fullID && ids.stable[i] == tok.stable {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func preferredRegularID(it *MenuItem, i int) (pref string, explicit bool) {
+	if it.ID != "" {
+		return it.ID, true
+	}
+	if it.srcIndex > 0 {
+		return "item" + strconv.Itoa(it.srcIndex-1), false
+	}
+	return "item" + strconv.Itoa(i), false
+}
+
+func preferredGroupID(it *MenuItem, i int) (pref string, explicit bool) {
+	if it.radioGroupID != "" {
+		return it.radioGroupID, true
+	}
+	if it.srcIndex > 0 {
+		return "group" + strconv.Itoa(it.srcIndex-1), false
+	}
+	return "group" + strconv.Itoa(i), false
+}
+
+func preferredOptionID(it *MenuItem) (pref string, explicit bool) {
+	if it.ID != "" {
+		return it.ID, true
+	}
+	return "item" + strconv.Itoa(it.radioIndex), false
 }
 
 func claimUniqueID(seen map[string]struct{}, preferred, fallbackPrefix string, index int) string {
@@ -394,18 +503,46 @@ func claimUniqueID(seen map[string]struct{}, preferred, fallbackPrefix string, i
 	return candidate
 }
 
-// resolveUniqueMenuIDs assigns collision-free IDs across regular rows, radio
-// group containers, and radio options in a single pass so rendering never
-// computes or re-deduplicates IDs.
+// resolveUniqueMenuIDs runs a two-pass competition scan so explicit IDs that
+// collide with either another explicit ID or a synthetic fallback lose
+// stability together, while uncontested explicit radio group options remain
+// stable across reorders.
 func resolveUniqueMenuIDs(items []MenuItem) resolvedMenuIDs {
 	res := resolvedMenuIDs{
 		rows:   make([]string, len(items)),
-		full:   make([]string, len(items)),
 		groups: make([]string, len(items)),
+		full:   make([]string, len(items)),
+		stable: make([]bool, len(items)),
 	}
+	topPrefCount := make(map[string]int, len(items))
+	optPrefCount := make(map[*menuRadioGroup]map[string]int)
+	countedGroups := make(map[*menuRadioGroup]struct{})
+
+	for i := range items {
+		it := &items[i]
+		if it.Separator {
+			continue
+		}
+		if it.radioGroup != nil {
+			if _, done := countedGroups[it.radioGroup]; !done {
+				countedGroups[it.radioGroup] = struct{}{}
+				gPref, _ := preferredGroupID(it, i)
+				topPrefCount[gPref]++
+				optPrefCount[it.radioGroup] = make(map[string]int, it.radioCount)
+			}
+			oPref, _ := preferredOptionID(it)
+			optPrefCount[it.radioGroup][oPref]++
+			continue
+		}
+		pref, _ := preferredRegularID(it, i)
+		topPrefCount[pref]++
+	}
+
 	seenTop := make(map[string]struct{}, len(items))
-	groupIDs := make(map[*menuRadioGroup]string)
-	groupOpts := make(map[*menuRadioGroup]map[string]struct{})
+	groupIDs := make(map[*menuRadioGroup]string, len(countedGroups))
+	groupStable := make(map[*menuRadioGroup]bool, len(countedGroups))
+	groupOpts := make(map[*menuRadioGroup]map[string]struct{}, len(countedGroups))
+
 	for i := range items {
 		it := &items[i]
 		if it.Separator {
@@ -414,38 +551,65 @@ func resolveUniqueMenuIDs(items []MenuItem) resolvedMenuIDs {
 		if it.radioGroup != nil {
 			gid, ok := groupIDs[it.radioGroup]
 			if !ok {
-				gid = claimUniqueID(seenTop, it.radioGroupID, "group", i)
+				gPref, gExp := preferredGroupID(it, i)
+				gid = claimUniqueID(seenTop, gPref, "group", i)
 				groupIDs[it.radioGroup] = gid
+				groupStable[it.radioGroup] = gExp && topPrefCount[gPref] == 1 && gid == gPref
 				groupOpts[it.radioGroup] = make(map[string]struct{}, it.radioCount)
 			}
-			optID := claimUniqueID(groupOpts[it.radioGroup], it.radioOptionID(), "item", it.radioIndex)
+			oPref, oExp := preferredOptionID(it)
+			optID := claimUniqueID(groupOpts[it.radioGroup], oPref, "item", it.radioIndex)
 			res.groups[i] = gid
 			res.rows[i] = optID
-			res.full[i] = gid + "/" + optID
+			res.full[i] = "g:" + core.EscapePathSegment(gid) + "/" + core.EscapePathSegment(optID)
+			res.stable[i] = groupStable[it.radioGroup] && oExp && optPrefCount[it.radioGroup][oPref] == 1 && optID == oPref
 			continue
 		}
-		preferred := it.ID
-		if preferred == "" && it.srcIndex > 0 {
-			preferred = "item" + strconv.Itoa(it.srcIndex-1)
-		}
-		id := claimUniqueID(seenTop, preferred, "item", i)
+		pref, exp := preferredRegularID(it, i)
+		id := claimUniqueID(seenTop, pref, "item", i)
 		res.rows[i] = id
-		res.full[i] = id
+		res.full[i] = "r:" + core.EscapePathSegment(id)
+		res.stable[i] = exp && topPrefCount[pref] == 1 && id == pref
 	}
 	return res
 }
 
-func resolveItemIndexByID(items []MenuItem, id string) int {
-	if id == "" || len(items) == 0 {
-		return -1
+type menuItemDesc struct {
+	kind         menuItemKind
+	separator    bool
+	section      bool
+	disabled     bool
+	fullID       string
+	stable       bool
+	groupID      string
+	hasSubmenu   bool
+	submenuEmpty bool
+	choosable    bool
+	title        string
+}
+
+func buildMenuItemsDesc(items []MenuItem, ids resolvedMenuIDs) []menuItemDesc {
+	if len(items) == 0 {
+		return nil
 	}
-	ids := resolveUniqueMenuIDs(items)
-	for i := range ids.full {
-		if ids.full[i] == id {
-			return i
+	desc := make([]menuItemDesc, len(items))
+	for i := range items {
+		it := &items[i]
+		desc[i] = menuItemDesc{
+			kind:         it.kind,
+			separator:    it.Separator,
+			section:      it.section,
+			disabled:     it.Disabled,
+			fullID:       ids.full[i],
+			stable:       ids.stable[i],
+			groupID:      ids.groups[i],
+			hasSubmenu:   it.Items != nil,
+			submenuEmpty: it.Items != nil && len(it.Items) == 0,
+			choosable:    menuItemChoosable(it),
+			title:        it.Title,
 		}
 	}
-	return -1
+	return desc
 }
 
 func menuColumns(items []MenuItem) (checks, icons bool) {

@@ -142,20 +142,14 @@ func rovingExcludedBoundary(g, cur *RenderNode) bool {
 }
 
 func isStrictRovingDescendant(cur, g *RenderNode) bool {
-	if cur == nil || g == nil {
+	if g == nil {
 		return false
 	}
-	if cur == g {
-		return true
-	}
-	if cur.flags&flagRovingExcluded != 0 {
-		return false
-	}
-	for p := cur.parentPtr; p != nil && !p.isOverlayHost(); p = p.parentPtr {
+	for p := cur; p != nil; p = p.parentPtr {
 		if p == g {
 			return true
 		}
-		if p.flags&flagRovingExcluded != 0 {
+		if p.isOverlayHost() || p.flags&flagRovingExcluded != 0 {
 			return false
 		}
 	}
@@ -284,12 +278,12 @@ func rovingRestoreOwner(cur *RenderNode) *RenderNode {
 	if owner := rovingTabOwner(cur); owner != nil {
 		return owner
 	}
-	for p := cur.parentPtr; p != nil && !p.isOverlayHost(); p = p.parentPtr {
-		if isActiveRovingGroup(p) {
-			if owner := rovingTabOwner(p); owner != nil {
-				return owner
-			}
-			return p
+	for p := cur; p != nil && !p.isOverlayHost(); p = p.parentPtr {
+		if p.cold != nil && p.cold.roving != nil {
+			return nil
+		}
+		if p.flags&flagRovingExcluded != 0 {
+			return rovingTabOwner(p.parentPtr)
 		}
 	}
 	return nil

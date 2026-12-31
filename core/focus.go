@@ -206,54 +206,17 @@ type effectiveTabStops struct {
 	anchorExact bool
 }
 
-func filterTabStopsForFKAWithAnchor(
-	t *treeStore,
-	stops []NodeID,
-	matchedIdx int,
-	insertIdx int,
-	resolveRef func(*Ref) NodeID,
-) effectiveTabStops {
+func buildEffectiveTabStops(stops []NodeID, matchedIdx, insertIdx int) effectiveTabStops {
 	if len(stops) == 0 {
 		return effectiveTabStops{stops: stops, anchorIdx: -1}
 	}
-	if isFullKeyboardAccessEnabled(t) {
-		if matchedIdx >= 0 {
-			return effectiveTabStops{stops: stops, anchorIdx: matchedIdx, anchorExact: true}
-		}
-		if insertIdx >= 0 {
-			return effectiveTabStops{stops: stops, anchorIdx: insertIdx, anchorExact: false}
-		}
-		return effectiveTabStops{stops: stops, anchorIdx: -1}
+	if matchedIdx >= 0 {
+		return effectiveTabStops{stops: stops, anchorIdx: matchedIdx, anchorExact: true}
 	}
-	outLen := 0
-	anchorIdx := -1
-	anchorExact := false
-	for i, stopID := range stops {
-		if matchedIdx < 0 && i == insertIdx {
-			anchorIdx = outLen
-		}
-		resolved := resolveTabStopForFKAWithLookup(t, stopID, resolveRef)
-		if !resolved.Valid() {
-			if i == matchedIdx {
-				anchorIdx = outLen
-			}
-			continue
-		}
-		if i == matchedIdx {
-			anchorIdx = outLen
-			anchorExact = true
-		}
-		stops[outLen] = resolved
-		outLen++
+	if insertIdx >= 0 {
+		return effectiveTabStops{stops: stops, anchorIdx: insertIdx, anchorExact: false}
 	}
-	if matchedIdx < 0 && insertIdx == len(stops) {
-		anchorIdx = outLen
-	}
-	return effectiveTabStops{
-		stops:       stops[:outLen],
-		anchorIdx:   anchorIdx,
-		anchorExact: anchorExact,
-	}
+	return effectiveTabStops{stops: stops, anchorIdx: -1}
 }
 
 func collectEffectiveTabStopsForAnchor(
@@ -263,8 +226,12 @@ func collectEffectiveTabStopsForAnchor(
 	dst []NodeID,
 	resolveRef func(*Ref) NodeID,
 ) effectiveTabStops {
-	raw, matchedIdx, insertIdx := collectAllTabStopsWithCursorLookup(t, root, anchorID, dst, resolveRef)
-	return filterTabStopsForFKAWithAnchor(t, raw, matchedIdx, insertIdx, resolveRef)
+	if t == nil {
+		return effectiveTabStops{stops: dst, anchorIdx: -1}
+	}
+	filterFKA := !isFullKeyboardAccessEnabled(t)
+	stops, matchedIdx, insertIdx := collectTabStopsWithCursorMode(t, root, anchorID, dst, resolveRef, filterFKA)
+	return buildEffectiveTabStops(stops, matchedIdx, insertIdx)
 }
 
 func collectEffectiveTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
@@ -276,8 +243,10 @@ func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
 }
 
 func collectEffectiveOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
-	raw := collectOverlayOwnTabStops(t, ovNode, dst, resolveRef)
-	return filterTabStopsForFKAWithAnchor(t, raw, -1, -1, resolveRef).stops
+	if t == nil || ovNode == nil {
+		return dst
+	}
+	return collectOverlayOwnTabStopsWithMode(t, ovNode, dst, resolveRef, !isFullKeyboardAccessEnabled(t))
 }
 
 type overlayTabPlanEntry struct {
@@ -439,10 +408,18 @@ type tabStopCursorCollector struct {
 	cursorNode *RenderNode
 	matchedIdx int
 	insertIdx  int
+	filterFKA  bool
+}
+
+func (c *tabStopCursorCollector) rovingStop(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	if c.filterFKA {
+		return rovingStopForFKAWithLookup(t, n, resolveRef)
+	}
+	return rovingStopWithLookup(t, n, resolveRef)
 }
 
 func (c *tabStopCursorCollector) visitRoving(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) {
-	stop := rovingStopWithLookup(t, n, resolveRef)
+	stop := c.rovingStop(t, n, resolveRef)
 	if stop != nil {
 		if c.cursorID.Valid() && c.matchedIdx < 0 &&
 			(stop.id == c.cursorID || (c.cursorNode != nil && isSameLayerDescendantOrSelf(c.cursorNode, n))) {
@@ -458,7 +435,7 @@ func (c *tabStopCursorCollector) visitRoving(t *treeStore, n *RenderNode, resolv
 }
 
 func (c *tabStopCursorCollector) visitNode(t *treeStore, n *RenderNode) {
-	if isTabStop(t, n) {
+	if isTabStop(t, n) && (!c.filterFKA || isNodeFKAExempt(n)) {
 		if c.cursorID.Valid() && n.id == c.cursorID && c.matchedIdx < 0 {
 			c.matchedIdx = len(c.stops)
 		}
@@ -480,6 +457,17 @@ func collectAllTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, 
 }
 
 func collectAllTabStopsWithCursorLookup(t *treeStore, root *RenderNode, cursorID NodeID, dst []NodeID, resolveRef func(*Ref) NodeID) (stops []NodeID, matchedIdx, insertIdx int) {
+	return collectTabStopsWithCursorMode(t, root, cursorID, dst, resolveRef, false)
+}
+
+func collectTabStopsWithCursorMode(
+	t *treeStore,
+	root *RenderNode,
+	cursorID NodeID,
+	dst []NodeID,
+	resolveRef func(*Ref) NodeID,
+	filterFKA bool,
+) (stops []NodeID, matchedIdx, insertIdx int) {
 	if t == nil {
 		return dst, -1, -1
 	}
@@ -488,6 +476,7 @@ func collectAllTabStopsWithCursorLookup(t *treeStore, root *RenderNode, cursorID
 		cursorID:   cursorID,
 		matchedIdx: -1,
 		insertIdx:  -1,
+		filterFKA:  filterFKA,
 	}
 	if cursorID.Valid() {
 		c.cursorNode = t.arena.resolve(cursorID)
@@ -565,7 +554,7 @@ func collectRovingGroupWithExcludesCursor(
 	c *tabStopCursorCollector,
 	resolveRef func(*Ref) NodeID,
 ) {
-	stop := rovingStopWithLookup(t, g, resolveRef)
+	stop := c.rovingStop(t, g, resolveRef)
 	cursorInStrictGroup := c.cursorID.Valid() &&
 		c.matchedIdx < 0 &&
 		c.cursorNode != nil &&
@@ -598,7 +587,9 @@ func collectRovingGroupWithExcludesCursor(
 			// Preserve subgroup encapsulation: never descend into an ordinary active subgroup.
 			if stop != nil && isStrictRovingDescendant(stop, cur) {
 				emitStop()
-			} else if stop == nil && cursorInStrictGroup && c.insertIdx < 0 && isStrictRovingDescendant(c.cursorNode, cur) {
+			}
+			if c.cursorID.Valid() && c.matchedIdx < 0 && c.insertIdx < 0 &&
+				c.cursorNode != nil && isSameLayerDescendantOrSelf(c.cursorNode, cur) {
 				c.insertIdx = len(c.stops)
 			}
 			return
@@ -658,6 +649,10 @@ func emitPlanOverlayCursor(t *treeStore, idx int, plan *overlayTabPlan, c *tabSt
 }
 
 func collectOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
+	return collectOverlayOwnTabStopsWithMode(t, ovNode, dst, resolveRef, false)
+}
+
+func collectOverlayOwnTabStopsWithMode(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID, filterFKA bool) []NodeID {
 	if t == nil || ovNode == nil {
 		return dst
 	}
@@ -665,6 +660,7 @@ func collectOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, r
 		stops:      dst,
 		matchedIdx: -1,
 		insertIdx:  -1,
+		filterFKA:  filterFKA,
 	}
 	for _, ch := range ovNode.children {
 		collectTabStopsCursor(t, ch, &c, resolveRef)
@@ -1059,13 +1055,22 @@ func firstOverlayDescendantFocusTarget(t *treeStore, n *RenderNode, resolveRef f
 	return 0
 }
 
+func isOverlayRootRovingExcluded(visRoot *RenderNode) bool {
+	for cur := visRoot; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagRovingExcluded != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func firstOverlayFocusTargetWithMode(t *treeStore, ovNode *RenderNode, resolveRef func(*Ref) NodeID, tabStopOnly bool) NodeID {
 	if visRoot := firstVisibleOverlayContentNode(ovNode); visRoot != nil {
 		if owner := rovingTabOwner(visRoot); owner != nil {
 			if id := firstOverlayFocusInRovingGroup(t, owner, resolveRef, tabStopOnly); id != 0 {
 				return id
 			}
-		} else if visRoot.flags&flagRovingExcluded != 0 {
+		} else if isOverlayRootRovingExcluded(visRoot) {
 			if id := firstOverlayDescendantFocusTarget(t, visRoot, resolveRef, tabStopOnly); id != 0 {
 				return id
 			}

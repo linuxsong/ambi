@@ -747,6 +747,9 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			el = v.child
 		case *rovingExcludeElement:
 			rc = rc.withFlowDepth()
+			rc.meta.hasRoving = false
+			rc.meta.roving = RovingOptions{}
+			rc.meta.rovingActive = false
 			rc.meta.rovingExcluded = true
 			el = v.child
 		case *SelectionScopeElement:

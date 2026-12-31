@@ -127,6 +127,9 @@ func TestRovingExcludeWrapperAndSnapshotGuards(t *testing.T) {
 	if rovingRestoreOwner(nil) != nil || isStrictRovingDescendant(nil, moreNode) || isStrictRovingDescendant(moreNode, nil) {
 		t.Fatal("nil guards failed")
 	}
+	if isStrictRovingDescendant(ovHost, tree.rootNode()) {
+		t.Fatal("isStrictRovingDescendant must not cross overlay host boundary")
+	}
 	if id, ok := normalizeTriggerNodeID(tree, 0); id != 0 || ok {
 		t.Fatalf("normalizeTriggerNodeID(0) = (%d,%v), want (0,false)", id, ok)
 	}
@@ -438,6 +441,27 @@ func TestRovingExcludeLexicalTabOrderOverlayAndSubgroupEncapsulation(t *testing.
 			t.Fatalf("overlay stops = %v, want [%d %d]", ovStops, mainPRef.NodeID(), pRef.NodeID())
 		}
 	})
+
+	t.Run("subgroup_excluded_child_tab_advances_to_after", func(t *testing.T) {
+		t.Parallel()
+		beforeRef, subARef, subMoreRef, afterRef := NewRef(), NewRef(), NewRef(), NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Column(
+				rovingExcludeDiv(beforeRef, "before"),
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+					RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
+						rovingExcludeDiv(subARef, "subA"),
+						RovingExclude(rovingExcludeDiv(subMoreRef, "subMore")),
+					)),
+					RovingExclude(rovingExcludeDiv(afterRef, "after")),
+				)),
+			),
+		})
+		assertNoVerifyErr(t, hc)
+		focusRefAndSettle(hc, subMoreRef)
+		sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc, afterRef, "Tab from excluded child inside ordinary subgroup must advance to After without wrapping to Before")
+	})
 }
 
 func TestRovingExcludeNestedActiveSubgroupCursorAndFKAContract(t *testing.T) {
@@ -500,12 +524,61 @@ func TestRovingExcludeNestedActiveSubgroupCursorAndFKAContract(t *testing.T) {
 	if stop := rovingStopForFKA(fkaTree, outer); stop == nil || stop.id != outerFieldRef.NodeID() {
 		t.Fatalf("rovingStopForFKA with outerField = %v, want %d", stop, outerFieldRef.NodeID())
 	}
-	// filterTabStopsForFKAWithAnchor replaces the group's stop position (tabA at index 0)
-	// with outerField while keeping excluded exField in place.
+	// Single-pass lexical FKA traversal preserves DOM order [exField, outerField]
+	// instead of replacing the earlier non-exempt group stop tabA with outerField.
 	stops2 := collectEligibleTabStops(fkaTree, nil)
-	if !slices.Equal(stops2, []NodeID{outerFieldRef.NodeID(), exFieldRef.NodeID()}) {
-		t.Fatalf("non-FKA stops with outerField = %v, want [%d %d]", stops2, outerFieldRef.NodeID(), exFieldRef.NodeID())
+	if !slices.Equal(stops2, []NodeID{exFieldRef.NodeID(), outerFieldRef.NodeID()}) {
+		t.Fatalf("non-FKA stops with outerField = %v, want [%d %d]", stops2, exFieldRef.NodeID(), outerFieldRef.NodeID())
 	}
+	focusRefAndSettle(hcFKA, exFieldRef)
+	sendKeyAndSettle(hcFKA, KeyEvent{Key: KeyTab})
+	expectFocusNode(t, hcFKA, outerFieldRef, "non-FKA Tab from exField advances to outerField")
+	sendKeyAndSettle(hcFKA, KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+	expectFocusNode(t, hcFKA, exFieldRef, "non-FKA Shift+Tab from outerField returns to exField")
+
+	// ActiveRef=tabA + focused tabB (both RoleButton) with outerField and trailing afterField:
+	// Tab must advance past the group to afterField (never backwards to exField), Shift+Tab goes to exField,
+	// and unmounting outerField while focused recovers to afterField.
+	tabARef2, tabBRef2, exFieldRef2, outerFieldRef2, afterFieldRef2 := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	showOuterField2 := NewState(true)
+	hcFKANav := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			var outerF Element
+			if showOuterField2.Get(cx) {
+				outerF = rovingExcludeTextField(outerFieldRef2, "outerField2")
+			}
+			return Column(
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal, ActiveRef: tabARef2}, Column(
+					rovingExcludeRoleButton(tabARef2, "tabA2"),
+					rovingExcludeRoleButton(tabBRef2, "tabB2"),
+					RovingExclude(rovingExcludeTextField(exFieldRef2, "exField2")),
+					outerF,
+				)),
+				rovingExcludeTextField(afterFieldRef2, "afterField2"),
+			)
+		}),
+	})
+	hcFKANav.win.app.SetFullKeyboardAccessOverride(false)
+	hcFKANav.Settle()
+	assertNoVerifyErr(t, hcFKANav)
+
+	navStops := collectEligibleTabStops(hcFKANav.liveTree(), nil)
+	wantNav := []NodeID{exFieldRef2.NodeID(), outerFieldRef2.NodeID(), afterFieldRef2.NodeID()}
+	if !slices.Equal(navStops, wantNav) {
+		t.Fatalf("non-FKA nav stops = %v, want %v", navStops, wantNav)
+	}
+	focusRefAndSettle(hcFKANav, tabBRef2)
+	sendKeyAndSettle(hcFKANav, KeyEvent{Key: KeyTab})
+	expectFocusNode(t, hcFKANav, afterFieldRef2, "non-FKA Tab from tabB must advance to afterField2")
+	focusRefAndSettle(hcFKANav, tabBRef2)
+	sendKeyAndSettle(hcFKANav, KeyEvent{Key: KeyTab, Modifiers: ModifierShift})
+	expectFocusNode(t, hcFKANav, exFieldRef2, "non-FKA Shift+Tab from tabB must go to exField2")
+
+	focusRefAndSettle(hcFKANav, outerFieldRef2)
+	showOuterField2.Set(false)
+	hcFKANav.Settle()
+	assertNoVerifyErr(t, hcFKANav)
+	expectFocusNode(t, hcFKANav, afterFieldRef2, "unmounting focused outerField2 under non-FKA recovers to afterField2")
 }
 
 func TestRovingExcludeNestedIndependentRenderNodeFixtures(t *testing.T) {
@@ -910,6 +983,129 @@ func TestRovingExcludeOverlayFocusRestoreMatrix(t *testing.T) {
 		assertNoVerifyErr(t, hc)
 		expectFocusNode(t, hc, outerTabRef, "nested non-excluded mid group must restore to outermost owner")
 	})
+
+	t.Run("disabled_or_hidden_inner_excluded_group_does_not_jump_to_outer", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name         string
+			focusMore    bool
+			hideOnStable bool
+			disableClose bool
+		}{
+			{name: "innerMore_stable_hide", focusMore: true, hideOnStable: true},
+			{name: "innerMore_stable_disable", focusMore: true, hideOnStable: false},
+			{name: "innerMore_close_disable", focusMore: true, disableClose: true},
+			{name: "innerTab_stable_hide", focusMore: false, hideOnStable: true},
+			{name: "innerTab_stable_disable", focusMore: false, hideOnStable: false},
+			{name: "innerTab_close_disable", focusMore: false, disableClose: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				outerTabRef, innerTabRef, innerMoreRef, afterRef, ovBtnRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+				trigRef := innerTabRef
+				if tc.focusMore {
+					trigRef = innerMoreRef
+				}
+				innerHidden := NewState(false)
+				innerDisabled := NewState(false)
+				openOv := NewState(false)
+
+				hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+					Root: Func(func(cx *Cx) Element {
+						innerGrp := RovingExclude(
+							RovingGroup(RovingOptions{Orientation: RovingVertical}, Column(
+								rovingExcludeDiv(innerTabRef, "innerTab"),
+								RovingExclude(rovingExcludeDiv(innerMoreRef, "innerMore")),
+							).Disabled(innerDisabled.Get(cx)).Style(NewStyle().Width(40).Height(40).Hidden(innerHidden.Get(cx)).Build())),
+						)
+						return Column(
+							RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+								rovingExcludeDiv(outerTabRef, "outerTab"),
+								innerGrp,
+							)),
+							rovingExcludeDiv(afterRef, "after"),
+							When(openOv.Get(cx), Overlay(OverlaySpec{
+								TriggerRef:   trigRef,
+								FocusOnOpen:  true,
+								RestoreFocus: true,
+								Content:      func(*Cx) Element { return rovingExcludeDiv(ovBtnRef, "ovBtn") },
+							})),
+						)
+					}),
+				})
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				focusRefAndSettle(hc, trigRef)
+				openOv.Set(true)
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				if tc.hideOnStable {
+					innerHidden.Set(true)
+					hc.Settle()
+					assertNoVerifyErr(t, hc)
+				} else if !tc.disableClose {
+					innerDisabled.Set(true)
+					hc.Settle()
+					assertNoVerifyErr(t, hc)
+				}
+				if tc.disableClose {
+					innerDisabled.Set(true)
+				}
+				openOv.Set(false)
+				hc.Settle()
+				assertNoVerifyErr(t, hc)
+				if got := hc.FocusedNode(); got == uint64(outerTabRef.NodeID()) {
+					t.Fatalf("%s: disabled/hidden inner excluded group escaped to outerTab(%d)", tc.name, outerTabRef.NodeID())
+				}
+			})
+		}
+	})
+
+	t.Run("double_nested_roving_exclude_does_not_cross_two_barriers", func(t *testing.T) {
+		t.Parallel()
+		outerTabRef, midRef, innerMoreRef, afterRef, ovBtnRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		openOv := NewState(false)
+		hideMore := NewState(false)
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+						rovingExcludeDiv(outerTabRef, "outerTab"),
+						RovingExclude(
+							Div().Ref(midRef).Style(NewStyle().Width(40).Height(40).Build()).Child(
+								RovingExclude(rovingExcludeDiv(innerMoreRef, "innerMore").Style(NewStyle().Width(20).Height(20).Hidden(hideMore.Get(cx)).Build())),
+							),
+						),
+					)),
+					rovingExcludeDiv(afterRef, "after"),
+					When(openOv.Get(cx), Overlay(OverlaySpec{
+						TriggerRef:   innerMoreRef,
+						FocusOnOpen:  true,
+						RestoreFocus: true,
+						Content:      func(*Cx) Element { return rovingExcludeDiv(ovBtnRef, "ovBtn") },
+					})),
+				)
+			}),
+		})
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		tree := hc.liveTree()
+		if owner := rovingRestoreOwner(tree.arena.resolve(innerMoreRef.NodeID())); owner != nil {
+			t.Fatalf("double nested RovingExclude crossed two barriers: got %d", owner.id)
+		}
+		focusRefAndSettle(hc, innerMoreRef)
+		hideMore.Set(true)
+		openOv.Set(true)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		if len(hc.win.focus.overlayStack) != 1 || hc.win.focus.overlayStack[0].triggerRovingGroup != 0 {
+			t.Fatalf("double nested RovingExclude falsely bound triggerRovingGroup: %+v", hc.win.focus.overlayStack)
+		}
+		openOv.Set(false)
+		hc.Settle()
+		assertNoVerifyErr(t, hc)
+		expectFocusNode(t, hc, afterRef, "double nested RovingExclude must fall back to afterRef via global tab order, never outerTab")
+	})
 }
 
 func TestRovingExcludeOverlayInitialFocus(t *testing.T) {
@@ -945,6 +1141,16 @@ func TestRovingExcludeOverlayInitialFocus(t *testing.T) {
 						rovingExcludeDiv(nil, "childW"),
 					),
 				)
+			},
+		},
+		{
+			name: "excluded_func_transparent_host_visRoot",
+			build: func(wantRef *Ref) Element {
+				return RovingExclude(Func(func(*Cx) Element {
+					return Div().Ref(wantRef).Focusable(true).Style(NewStyle().Width(60).Height(40).Build()).Child(
+						rovingExcludeDiv(nil, "funcChildBtn"),
+					)
+				}))
 			},
 		},
 		{
@@ -1115,5 +1321,232 @@ func TestRovingExcludeTruncatedSummaryPropagationWhiteBox(t *testing.T) {
 	if (truncHost.dirty|parent.dirty|rootAncestor.dirty)&(dirtySummary|subDirtySummary) != 0 {
 		t.Fatalf("dirtySummary did not converge: trunc=%#x parent=%#x root=%#x",
 			truncHost.dirty, parent.dirty, rootAncestor.dirty)
+	}
+}
+
+func TestRovingExcludeWrapperCollapseOrder(t *testing.T) {
+	t.Parallel()
+
+	colRef, tabARef, tabBRef := NewRef(), NewRef(), NewRef()
+	exGrpRef, exARef, exBRef := NewRef(), NewRef(), NewRef()
+	activeExRef := NewRef()
+
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(
+			// Outer RovingGroup directly wrapping RovingExclude: outer roving metadata is cleared.
+			RovingGroup(RovingOptions{Orientation: RovingHorizontal},
+				RovingExclude(Column(
+					rovingExcludeDiv(tabARef, "tabA"),
+					rovingExcludeDiv(tabBRef, "tabB"),
+				).Ref(colRef)),
+			),
+			// RovingExclude wrapping RovingGroup: inner group re-applies its metadata independently.
+			RovingExclude(
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+					rovingExcludeDiv(exARef, "exA"),
+					rovingExcludeDiv(exBRef, "exB"),
+				).Ref(exGrpRef)),
+			),
+			// RovingActive wrapping RovingExclude: outer RovingActive metadata is cleared.
+			RovingActive(RovingExclude(rovingExcludeDiv(activeExRef, "activeEx"))),
+		),
+	})
+	assertNoVerifyErr(t, hc)
+
+	tree := hc.liveTree()
+	colNode := tree.arena.resolve(colRef.NodeID())
+	if isActiveRovingGroup(colNode) || (colNode.cold != nil && colNode.cold.roving != nil) {
+		t.Fatalf("RovingGroup(RovingExclude(col)) must clear roving metadata on col, got %+v", colNode.cold)
+	}
+	if !isActiveRovingGroup(tree.arena.resolve(exGrpRef.NodeID())) {
+		t.Fatal("RovingExclude(RovingGroup(...)) must remain an active roving group")
+	}
+	activeExNode := tree.arena.resolve(activeExRef.NodeID())
+	if activeExNode.flags&flagRovingActive != 0 || activeExNode.sub&subRovingActive != 0 {
+		t.Fatalf("RovingActive(RovingExclude(more)) must clear flagRovingActive/subRovingActive: flags=%#x sub=%#x",
+			activeExNode.flags, activeExNode.sub)
+	}
+	got := collectEligibleTabStops(tree, nil)
+	want := []NodeID{tabARef.NodeID(), tabBRef.NodeID(), exARef.NodeID(), activeExRef.NodeID()}
+	if !slices.Equal(got, want) {
+		t.Fatalf("collapsed wrapper tab order = %v, want %v", got, want)
+	}
+	// Arrow keys on collapsed tabs must not move focus.
+	focusRefAndSettle(hc, tabARef)
+	sendKeyAndSettle(hc, KeyEvent{Key: KeyRight})
+	expectFocusNode(t, hc, tabARef, "collapsed RovingGroup(RovingExclude(col)) must ignore Right arrow")
+}
+
+func TestRovingExcludeVerifyOracleTriggerNodeWithReadOnlySelection(t *testing.T) {
+	t.Parallel()
+
+	// 1. EditableText group stop + active read-only selection + TriggerNode same-frame unmount and close.
+	edState := NewTextFieldState("hello")
+	edRef, moreRef, ovBtnRef, scopeRef := NewRef(), NewRef(), NewRef(), NewRef()
+	showMore := NewState(true)
+	openOv := NewState(false)
+	var pinnedTrigID NodeID
+
+	hc1 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			var more Element
+			if showMore.Get(cx) {
+				more = RovingExclude(rovingExcludeDiv(moreRef, "more"))
+			}
+			var ov Element
+			if openOv.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					TriggerNode:  pinnedTrigID,
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Content:      func(*Cx) Element { return rovingExcludeDiv(ovBtnRef, "ovBtn") },
+				})
+			}
+			return Column(
+				SelectionScope(Div(Text("selectable read-only sample").ID("ro-sel-1")).Ref(scopeRef)),
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+					EditableText(EditableTextSpec{State: edState}).Ref(edRef).Style(NewStyle().Width(80).Height(24).Build()),
+					more,
+				)),
+				ov,
+			)
+		}),
+	})
+	hc1.Settle()
+	assertNoVerifyErr(t, hc1)
+	pinnedTrigID = moreRef.NodeID()
+	focusRefAndSettle(hc1, moreRef)
+	hc1.Run(func(any) {
+		cx := &Cx{app: hc1.win.app, win: hc1.win}
+		scopeRef.SelectAllText(cx)
+	})
+	hc1.Settle()
+	assertNoVerifyErr(t, hc1)
+	if !hc1.win.textSel.active {
+		t.Fatal("expected active read-only text selection")
+	}
+
+	showMore.Set(false)
+	openOv.Set(true)
+	hc1.Settle()
+	assertNoVerifyErr(t, hc1)
+	expectFocusNode(t, hc1, ovBtnRef, "overlay opens focused under active selection")
+
+	openOv.Set(false)
+	hc1.Settle()
+	assertNoVerifyErr(t, hc1)
+	expectFocusNode(t, hc1, edRef, "closing overlay restores EditableText stop under VerifyIncremental")
+
+	// 2. Churn leading nodes so arena mainID diverges from Oracle refID (idMap[M] != M),
+	// then open a live TriggerNode overlay and verify both stable and close frames.
+	showLeading := NewState(true)
+	showTail := NewState(false)
+	showOv2 := NewState(false)
+	ed2State := NewTextFieldState("world")
+	ed2Ref, more2Ref, ov2BtnRef, scope2Ref := NewRef(), NewRef(), NewRef(), NewRef()
+	var liveTrigID NodeID
+
+	hc2 := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			var lead Element
+			if showLeading.Get(cx) {
+				lead = Column(
+					rovingExcludeDiv(nil, "lead0"),
+					rovingExcludeDiv(nil, "lead1"),
+					rovingExcludeDiv(nil, "lead2"),
+				)
+			}
+			var tail Element
+			if showTail.Get(cx) {
+				tail = rovingExcludeDiv(nil, "tail0")
+			}
+			var ov Element
+			if showOv2.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					TriggerNode:  liveTrigID,
+					FocusOnOpen:  true,
+					RestoreFocus: true,
+					Content:      func(*Cx) Element { return rovingExcludeDiv(ov2BtnRef, "ov2Btn") },
+				})
+			}
+			return Column(
+				lead,
+				SelectionScope(Div(Text("second read-only selection").ID("ro-sel-2")).Ref(scope2Ref)),
+				RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+					EditableText(EditableTextSpec{State: ed2State}).Ref(ed2Ref).Style(NewStyle().Width(80).Height(24).Build()),
+					RovingExclude(rovingExcludeDiv(more2Ref, "more2")),
+				)),
+				tail,
+				ov,
+			)
+		}),
+	})
+	hc2.Settle()
+	showLeading.Set(false)
+	showTail.Set(true)
+	hc2.Settle()
+	liveTrigID = more2Ref.NodeID()
+	refClone := clonePreFrameTree(hc2.liveTree())
+	mappedID, ok := refClone.verifyMainToRef[liveTrigID]
+	if !ok || mappedID == liveTrigID {
+		t.Fatalf("precondition failed: expected idMap[%d] != %d, got (%d, %v)", liveTrigID, liveTrigID, mappedID, ok)
+	}
+	focusRefAndSettle(hc2, more2Ref)
+	hc2.Run(func(any) {
+		cx := &Cx{app: hc2.win.app, win: hc2.win}
+		scope2Ref.SelectAllText(cx)
+	})
+	hc2.Settle()
+	showOv2.Set(true)
+	hc2.Settle()
+	assertNoVerifyErr(t, hc2)
+	// Stable open frame with liveTrigger and active read-only selection must not report specChanged mismatch.
+	hc2.Frame()
+	assertNoVerifyErr(t, hc2)
+	showOv2.Set(false)
+	hc2.Settle()
+	assertNoVerifyErr(t, hc2)
+	expectFocusNode(t, hc2, more2Ref, "closing live TriggerNode overlay restores more2")
+}
+
+func TestRovingExcludeSteadyStateZeroAllocs(t *testing.T) {
+	if allocs := testing.AllocsPerRun(200, func() {
+		if RovingExclude(nil) != emptySlotSingleton {
+			t.Fatal("RovingExclude(nil) must return emptySlotSingleton")
+		}
+	}); allocs != 0 {
+		t.Fatalf("RovingExclude(nil) allocs = %v, want 0", allocs)
+	}
+
+	tabARef, moreRef, ovItemRef := NewRef(), NewRef(), NewRef()
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Column(
+			RovingGroup(RovingOptions{Orientation: RovingHorizontal}, Column(
+				rovingExcludeDiv(tabARef, "tabA"),
+				RovingExclude(rovingExcludeDiv(moreRef, "more")),
+			)),
+			Overlay(OverlaySpec{
+				TriggerRef:   moreRef,
+				AnchorRef:    moreRef,
+				FocusOnOpen:  false,
+				RestoreFocus: false,
+				Content:      func(*Cx) Element { return rovingExcludeDiv(ovItemRef, "ovItem") },
+			}),
+		),
+	})
+	hc.Settle()
+	tree := hc.liveTree()
+	root := tree.rootNode()
+	var buf [16]NodeID
+	if got := collectAllTabStops(tree, root, buf[:0]); len(got) != 3 {
+		t.Fatalf("warmup collectAllTabStops = %v, want 3 stops", got)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		got := collectAllTabStops(tree, root, buf[:0])
+		if len(got) != 3 {
+			t.Fatalf("collectAllTabStops = %v, want 3 stops", got)
+		}
+	}); allocs != 0 {
+		t.Fatalf("collectAllTabStops with RovingExclude and active Overlay allocs = %v, want 0", allocs)
 	}
 }

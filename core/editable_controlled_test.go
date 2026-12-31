@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -189,6 +190,60 @@ func checkStrictCallback(t *testing.T, action string) {
 func TestControlledUnwind(t *testing.T) {
 	for _, kind := range []string{"new", "swap", "overlay", "epoch"} {
 		t.Run(kind, func(t *testing.T) { checkControlledUnwind(t, kind) })
+	}
+}
+
+func TestControlledUnwindBeforePublishPreservesSnapshots(t *testing.T) {
+	for _, mode := range []ControlledTextMode{ControlledTextStrict, ControlledTextExternal} {
+		t.Run(map[ControlledTextMode]string{ControlledTextStrict: "strict", ControlledTextExternal: "external"}[mode], func(t *testing.T) {
+			state := NewTextFieldState("a")
+			control := NewState(ControlledText{Mode: mode, Text: "a"})
+			hc := newLayerCore(t, Func(func(cx *Cx) Element {
+				return EditableText(EditableTextSpec{State: state, Controlled: control.Get(cx)}).ID("field")
+			}))
+			id := focusEditableByID(t, hc, "field")
+			ec := hc.liveTree().arena.resolve(id).editableCold()
+			if mode == ControlledTextStrict {
+				hc.SendText("x")
+			} else {
+				control.Set(ControlledText{Mode: mode, Text: "b", Epoch: 1})
+			}
+			oldControlledState := ec.controlledState
+			oldLastControlled := ec.lastControlled
+			oldStrictBase := ec.strictBase
+			oldStrictBase.baseUndo = slices.Clone(oldStrictBase.baseUndo)
+			oldStrictBase.baseRedo = slices.Clone(oldStrictBase.baseRedo)
+
+			p := hc.pipeline()
+			reached := false
+			p.beforePublishStepHook = func(step int) {
+				if step == 4 {
+					reached = true
+					panic("publish")
+				}
+			}
+			layerPanickingFrame(t, hc, func() {})
+			p.beforePublishStepHook = nil
+			if !reached {
+				t.Fatal("frame did not reach the pre-publish projection")
+			}
+			if ec.controlledState != oldControlledState || ec.lastControlled != oldLastControlled ||
+				!strictFrameBaselineEqual(&ec.strictBase, &oldStrictBase) {
+				t.Fatalf("unwind changed controlled snapshots: state=%p/%p last=%+v/%+v strict=%+v/%+v",
+					ec.controlledState, oldControlledState, ec.lastControlled, oldLastControlled, ec.strictBase, oldStrictBase)
+			}
+			if ec.proj != (editableFrameProjection{}) {
+				t.Fatalf("unwind retained projection: %+v", ec.proj)
+			}
+			if mode == ControlledTextStrict && (state.text != "ax" || !ec.strictBase.active) {
+				t.Fatalf("strict unwind lost its edit or baseline: text=%q strict=%+v", state.text, ec.strictBase)
+			}
+			if mode == ControlledTextExternal && state.text != "a" {
+				t.Fatalf("external unwind published %q", state.text)
+			}
+			hc.Frame()
+			assertFrameOracle(t, hc, "recovered pre-publish unwind")
+		})
 	}
 }
 

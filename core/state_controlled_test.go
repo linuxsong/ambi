@@ -189,18 +189,35 @@ func TestControlledMergeRevisions(t *testing.T) {
 
 func TestControlledOracleMismatch(t *testing.T) {
 	s := NewTextFieldState("a")
-	newNode := func(tracked bool) *RenderNode {
-		ec := &editableCold{state: s, controlledTracked: tracked}
-		if tracked {
-			ec.controlledState = s
+	newNode := func() *RenderNode {
+		ec := &editableCold{
+			state:             s,
+			controlledTracked: true,
+			controlledState:   s,
+			lastControlled:    ControlledText{Mode: ControlledTextExternal, Text: "a"},
 		}
 		return &RenderNode{cold: &nodeCold{editable: ec}}
 	}
-	if err := compareNodeEditable("controlled", newNode(false), newNode(false)); err != nil {
+	if err := compareNodeEditable("controlled", newNode(), newNode()); err != nil {
 		t.Fatalf("equal controlled state failed comparison: %v", err)
 	}
-	err := compareNodeEditable("controlled", newNode(true), newNode(false))
-	if err == nil || !strings.Contains(err.Error(), "controlled editable mismatch") {
-		t.Fatalf("controlled mismatch error = %v", err)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*editableCold)
+	}{
+		{"controlledTracked", func(ec *editableCold) { ec.controlledTracked = false }},
+		{"controlledState", func(ec *editableCold) { ec.controlledState = nil }},
+		{"lastControlled", func(ec *editableCold) { ec.lastControlled.Text = "b" }},
+		{"proj", func(ec *editableCold) { ec.proj.kind = controlledProjSync }},
+		{"strictBase", func(ec *editableCold) { ec.strictBase.active = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			main, ref := newNode(), newNode()
+			tc.mutate(ref.cold.editable)
+			err := compareNodeEditable("controlled", main, ref)
+			if err == nil || !strings.Contains(err.Error(), "controlled editable mismatch") {
+				t.Fatalf("controlled mismatch error = %v", err)
+			}
+		})
 	}
 }

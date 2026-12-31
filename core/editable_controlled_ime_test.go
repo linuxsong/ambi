@@ -2,10 +2,331 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 )
+
+func TestControlledIMEQueriesUseFrameProjection(t *testing.T) {
+	type stateSnapshot struct {
+		active            bool
+		redacted          bool
+		documentText      string
+		preedit           string
+		selectionStart    int
+		selectionEnd      int
+		markStart         int
+		markEnd           int
+		selectionReversed bool
+		clauseCount       int
+	}
+	type querySnapshot struct {
+		state       stateSnapshot
+		stateOK     bool
+		rect        corebridge.IMERectDTO
+		rectOK      bool
+		rangeRect   corebridge.IMERectDTO
+		first       int
+		last        int
+		rangeOK     bool
+		anchor      corebridge.IMERectDTO
+		anchorOK    bool
+		index       int
+		expectedSel TextSelection
+		expectedDoc string
+		projection  controlledProjectionKind
+		composing   bool
+	}
+	for _, tc := range []struct {
+		name   string
+		mode   ControlledTextMode
+		action string
+	}{
+		{"external_text", ControlledTextExternal, "text"},
+		{"strict_text", ControlledTextStrict, "text"},
+		{"strict_selection_revert", ControlledTextStrict, "selection"},
+		{"external_epoch", ControlledTextExternal, "epoch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewTextFieldState("abc")
+			state.SetSelection(CollapsedSelection(len(state.text)))
+			if tc.action == "selection" {
+				state.SetSelection(CollapsedSelection(0))
+			}
+			control := NewState(ControlledText{Mode: tc.mode, Text: state.text})
+			var hc *headlessCore
+			var w *Window
+			var ec *editableCold
+			checking, captured := false, false
+			var during querySnapshot
+			query := func(end int) querySnapshot {
+				var got querySnapshot
+				dto, ok := hc.IMEState()
+				got.stateOK = ok
+				got.state = stateSnapshot{
+					active:            dto.Active,
+					redacted:          dto.Redacted,
+					documentText:      dto.DocumentText,
+					preedit:           dto.Preedit,
+					selectionStart:    dto.SelectionStart,
+					selectionEnd:      dto.SelectionEnd,
+					markStart:         dto.MarkStart,
+					markEnd:           dto.MarkEnd,
+					selectionReversed: dto.SelectionReversed,
+					clauseCount:       len(dto.Clauses),
+				}
+				got.rect, got.rectOK = hc.QueryTextRect(0, end)
+				got.rangeRect, got.first, got.last, got.rangeOK = hc.QueryTextRectRange(0, end)
+				got.anchor, got.anchorOK = hc.IMEAnchorRect()
+				got.index = hc.QueryTextIndexAt(got.anchor.X, got.anchor.Y+got.anchor.Height/2)
+				return got
+			}
+			hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+				return Column(
+					EditableText(EditableTextSpec{
+						State:      state,
+						Controlled: control.Get(cx),
+						OnChange: func(_ *Cx, value string) {
+							if tc.action == "selection" && value == "xabc" {
+								state.SetText("abc")
+							}
+						},
+					}).ID("ed").Style(imeFieldStyle()),
+					Canvas(func(*Painter) {
+						if !checking || captured {
+							return
+						}
+						captured = true
+						doc := ec.frameDocView()
+						during = query(len(doc.text))
+						during.expectedDoc = doc.text
+						during.expectedSel = doc.sel
+						during.projection = ec.proj.kind
+						during.composing = w.ime.comp.active
+					}).Style(NewStyle().Width(10).Height(10).Build()),
+				)
+			}), 260, 100)
+			w = hc.win
+			id := focusEditableByID(t, hc, "ed")
+			ec = w.pipeline.tree.arena.resolve(id).editableCold()
+			if tc.action == "selection" {
+				w.commitIMECompositionDirect(w.pipeline.tree, id, state, "x", nil, false, w.currentNow())
+				if !ec.strictBase.active {
+					t.Fatal("missing strict baseline before selection-only revert")
+				}
+				w.sendPreedit("ni", 2)
+			} else {
+				w.sendPreedit("ni", 2)
+				hc.Frame()
+				assertFrameOracle(t, hc, "composition before projection")
+			}
+			if !w.ime.comp.active {
+				t.Fatal("missing active composition before projection")
+			}
+			oldSession := w.ime.session.id
+			checking = true
+			switch tc.action {
+			case "text":
+				control.Set(ControlledText{Mode: tc.mode, Text: "controlled"})
+			case "epoch":
+				control.Set(ControlledText{Mode: tc.mode, Text: "abc", Epoch: 1})
+			}
+			hc.Frame()
+			checking = false
+			if !captured || !during.composing || during.projection == controlledProjNone {
+				t.Fatalf("paint callback did not observe a live projected composition: captured=%v composing=%v projection=%v",
+					captured, during.composing, during.projection)
+			}
+			rng := during.expectedSel.Range()
+			if !during.stateOK || !during.rectOK || !during.rangeOK || !during.anchorOK {
+				t.Fatalf("projected queries failed: %+v", during)
+			}
+			if during.state.active || during.state.preedit != "" || during.state.markStart != -1 || during.state.markEnd != -1 ||
+				during.state.documentText != during.expectedDoc || during.state.selectionStart != rng.Start || during.state.selectionEnd != rng.End {
+				t.Fatalf("projected IME state=%+v, want doc=%q selection=%v", during.state, during.expectedDoc, rng)
+			}
+			after := query(len(during.expectedDoc))
+			after.expectedDoc, after.expectedSel, after.projection, after.composing = during.expectedDoc, during.expectedSel, during.projection, during.composing
+			if after != during {
+				t.Fatalf("PONR queries changed after commit:\nduring=%+v\nafter=%+v", during, after)
+			}
+			if w.ime.comp.active || w.ime.session.id == oldSession || w.ime.session.id == 0 {
+				t.Fatalf("controlled commit retained composition/session: comp=%v session=%d/%d", w.ime.comp.active, oldSession, w.ime.session.id)
+			}
+			caret, painted := findCaretQuadInBox(w.pipeline.render.presentedScene(), imeFieldGeometryForTest(hc, id))
+			if !painted || caret.Bounds.X != during.anchor.X {
+				t.Fatalf("painted caret=%+v (found=%v), query anchor=%+v", caret.Bounds, painted, during.anchor)
+			}
+			assertFrameOracle(t, hc, tc.name)
+		})
+	}
+}
+
+func TestControlledIMEProjectionUnwindDoesNotPopulateQueryCache(t *testing.T) {
+	state := NewTextFieldState("abc")
+	control := NewState(ControlledText{Mode: ControlledTextExternal, Text: "abc"})
+	var hc *headlessCore
+	checking, captured, cacheDuring := false, false, false
+	hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+		return Column(
+			EditableText(EditableTextSpec{State: state, Controlled: control.Get(cx)}).ID("ed").Style(imeFieldStyle()),
+			Canvas(func(*Painter) {
+				if !checking || captured {
+					return
+				}
+				captured = true
+				hc.IMEState()
+				hc.IMEAnchorRect()
+				hc.QueryTextRect(0, len("controlled"))
+				hc.QueryTextRectRange(0, len("controlled"))
+				hc.QueryTextIndexAt(0, 0)
+				cacheDuring = hc.win.ime.queryCache.valid
+			}).Style(NewStyle().Width(10).Height(10).Build()),
+		)
+	}), 260, 100)
+	w := hc.win
+	id := focusEditableByID(t, hc, "ed")
+	w.sendPreedit("ni", 2)
+	hc.Frame()
+	ec := w.pipeline.tree.arena.resolve(id).editableCold()
+	w.ime.queryCache.clear()
+	p := w.pipeline
+	p.beforePublishStepHook = func(step int) {
+		if step == 4 {
+			panic("publish")
+		}
+	}
+	checking = true
+	layerPanickingFrame(t, hc, func() {
+		control.Set(ControlledText{Mode: ControlledTextExternal, Text: "controlled"})
+	})
+	checking = false
+	p.beforePublishStepHook = nil
+	if !captured || cacheDuring || w.ime.queryCache.valid {
+		t.Fatalf("projected queries populated cache: captured=%v during=%v after=%v", captured, cacheDuring, w.ime.queryCache.valid)
+	}
+	if ec.proj != (editableFrameProjection{}) || state.text != "abc" || !w.ime.comp.active {
+		t.Fatalf("unwind changed committed state: projection=%+v text=%q composing=%v", ec.proj, state.text, w.ime.comp.active)
+	}
+	dto, ok := hc.IMEState()
+	if !ok || !dto.Active || dto.DocumentText == "controlled" {
+		t.Fatalf("unwind query retained projected text: %+v ok=%v", dto, ok)
+	}
+	hc.Frame()
+	assertFrameOracle(t, hc, "recovered controlled IME projection")
+}
+
+func TestControlledIMEModeTransitionMatrix(t *testing.T) {
+	for _, transition := range []string{"controlled_to_none", "none_to_controlled", "external_to_strict", "strict_to_external", "state_swap"} {
+		for _, projection := range []bool{false, true} {
+			for _, composing := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/projection=%v/composing=%v", transition, projection, composing), func(t *testing.T) {
+					fromMode := ControlledTextExternal
+					switch transition {
+					case "none_to_controlled":
+						fromMode = ControlledTextNone
+					case "strict_to_external":
+						fromMode = ControlledTextStrict
+					}
+					state := NewTextFieldState("abc")
+					nextState := NewTextFieldState("abc")
+					if projection {
+						nextState.SetText("draft")
+					}
+					control := NewState(ControlledText{Mode: fromMode, Text: "abc"})
+					swapped := NewState(false)
+					hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+						current := state
+						if transition == "state_swap" && swapped.Get(cx) {
+							current = nextState
+						}
+						return EditableText(EditableTextSpec{State: current, Controlled: control.Get(cx)}).ID("ed").Style(imeFieldStyle())
+					}), 260, 80)
+					w := hc.win
+					id := focusEditableByID(t, hc, "ed")
+					ec := w.pipeline.tree.arena.resolve(id).editableCold()
+					if composing {
+						w.sendPreedit("ni", 2)
+						hc.Frame()
+						assertFrameOracle(t, hc, "composition before transition")
+					}
+					oldSession := w.ime.session.id
+					var projAtPublish editableFrameProjection
+					reached := false
+					w.pipeline.beforePublishStepHook = func(step int) {
+						if step == 4 {
+							reached = true
+							projAtPublish = ec.proj
+						}
+					}
+					nextControl := control.Peek()
+					switch transition {
+					case "controlled_to_none":
+						nextControl = ControlledText{Mode: ControlledTextNone}
+						if projection {
+							nextControl.Text = "ignored"
+						}
+					case "none_to_controlled":
+						nextControl = ControlledText{Mode: ControlledTextExternal, Text: "abc"}
+						if projection {
+							nextControl.Text = "changed"
+						}
+					case "external_to_strict":
+						nextControl = ControlledText{Mode: ControlledTextStrict, Text: "abc"}
+						if projection {
+							nextControl.Text = "changed"
+						}
+					case "strict_to_external":
+						nextControl = ControlledText{Mode: ControlledTextExternal, Text: "abc"}
+						if projection {
+							nextControl.Text = "changed"
+						}
+					case "state_swap":
+						swapped.Set(true)
+					}
+					if transition != "state_swap" {
+						control.Set(nextControl)
+					}
+					hc.Frame()
+					w.pipeline.beforePublishStepHook = nil
+					wantProjection := projection && transition != "controlled_to_none"
+					if !reached || (projAtPublish.kind != controlledProjNone) != wantProjection {
+						t.Fatalf("projection at publish=%+v reached=%v, want projection=%v", projAtPublish, reached, wantProjection)
+					}
+					wantComposing := composing && !wantProjection && transition != "state_swap"
+					if w.ime.comp.active != wantComposing {
+						t.Fatalf("composition after transition=%v, want %v", w.ime.comp.active, wantComposing)
+					}
+					wantSessionChange := transition == "state_swap" || (composing && wantProjection)
+					if (w.ime.session.id != oldSession) != wantSessionChange || w.ime.session.id == 0 {
+						t.Fatalf("session after transition=%d old=%d, want change=%v", w.ime.session.id, oldSession, wantSessionChange)
+					}
+					wantState := state
+					if transition == "state_swap" {
+						wantState = nextState
+					}
+					if ec.state != wantState || w.ime.session.statePtr != wantState {
+						t.Fatalf("state binding=%p/%p, want %p", ec.state, w.ime.session.statePtr, wantState)
+					}
+					wantText := "abc"
+					if wantProjection && transition != "state_swap" {
+						wantText = "changed"
+					}
+					if wantState.text != wantText {
+						t.Fatalf("text after transition=%q, want %q", wantState.text, wantText)
+					}
+					dto, ok := hc.IMEState()
+					if !ok || dto.Active != wantComposing || (wantComposing && dto.Preedit != "ni") {
+						t.Fatalf("IME state after transition=%+v ok=%v", dto, ok)
+					}
+					assertFrameOracle(t, hc, transition)
+				})
+			}
+		}
+	}
+}
 
 func TestControlledIMEFilterResults(t *testing.T) {
 	st := NewTextFieldState("abc")

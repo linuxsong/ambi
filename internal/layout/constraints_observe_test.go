@@ -1353,7 +1353,7 @@ func assertZeroToOneFixedPoint(
 		}
 		layout1 := tree.Layout(obsID)
 		inner1 := innerContentSize(layout1)
-	if inner1.Width+1e-3 < float32(obs0.MinWidth) || inner1.Height+1e-3 < float32(obs0.MinHeight) {
+		if inner1.Width+1e-3 < float32(obs0.MinWidth) || inner1.Height+1e-3 < float32(obs0.MinHeight) {
 			t.Fatalf("%s probe %d: 1-child inner size %+v violates 0-child min bounds %+v", name, probeIdx, inner1, obs0)
 		}
 		if tightX {

@@ -448,6 +448,210 @@ esac
 	})
 }
 
+func TestContainerTestVulkanNativeZeroWGPU(t *testing.T) {
+	t.Parallel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(repoRoot, "scripts", "linux", "container-test.sh")
+	scriptData, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptText := string(scriptData)
+
+	// 1. Static syntax check of the outer script and inner docker bash -c script,
+	// and confirm vulkan-native is NOT in default `all`.
+	if out, err := exec.CommandContext(t.Context(), "bash", "-n", scriptPath).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n container-test.sh failed: %v\n%s", err, out)
+	}
+	const innerStart = `"$run_image" timeout --kill-after=10s "$limit" bash -euo pipefail -c '`
+	const innerEnd = "      ' bash \"$group\""
+	startIdx := strings.Index(scriptText, innerStart)
+	endIdx := strings.Index(scriptText, innerEnd)
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatalf("could not locate inline docker bash script in container-test.sh")
+	}
+	innerScript := scriptText[startIdx+len(innerStart) : endIdx]
+	innerFile := filepath.Join(t.TempDir(), "inner.sh")
+	if err := os.WriteFile(innerFile, []byte(innerScript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), "bash", "-n", innerFile).CombinedOutput(); err != nil {
+		t.Fatalf("bash -n inline docker script failed: %v\n%s", err, out)
+	}
+	if strings.Contains(scriptText, "for g in x11 x11-wm wayland sway ime gpu vulkan-native") {
+		t.Fatalf("vulkan-native must not be added to default all group")
+	}
+
+	// Build a clean fixture repository WITHOUT third_party/wgpu or third_party/accesskit.
+	setupRepo := func(t *testing.T, withDeps bool) string {
+		t.Helper()
+		repo := initTestGitRepo(t)
+		writeFile := func(rel, content string, mode os.FileMode) {
+			p := filepath.Join(repo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, rel := range []string{"scripts/linux/container-test.sh", "scripts/lib/native-deps.sh", "scripts/lib/container-prune.sh"} {
+			data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeFile(rel, string(data), 0o755)
+		}
+		writeFile("scripts/linux/gui.Dockerfile", "FROM ubuntu:26.10\n", 0o644)
+		writeFile("scripts/linux/ime.Dockerfile", "ARG BASE\nFROM ${BASE}\n", 0o644)
+		if withDeps {
+			writeFile("third_party/wgpu/linux-amd64/libwgpu_native.so", "so", 0o644)
+			writeFile("third_party/accesskit/linux-amd64/libaccesskit.so", "so", 0o644)
+		}
+		return repo
+	}
+
+	mockBin := t.TempDir()
+	writeScript(t, mockBin, "go", `printf 'GO %s\n' "$*" >>"$MOCK_GO_LOG"
+case "$*" in
+  *"-components wgpu"*) echo "$PWD/third_party/wgpu/linux-amd64/libwgpu_native.so" ;;
+  *"-components accesskit"*) echo "$PWD/third_party/accesskit/linux-amd64/libaccesskit.so" ;;
+esac
+`)
+	writeScript(t, mockBin, "docker", `case "$1" in
+  info) echo 8589934592 ;;
+  image) exit "${MOCK_IMAGE_RC:-0}" ;;
+  ps) exit 0 ;;
+  inspect) echo false ;;
+  cp) exit 1 ;;
+  rm) exit 0 ;;
+  run)
+    printf 'RUN %s\n' "$*" >>"$MOCK_DOCKER_LOG"
+    tar -tf - >>"$MOCK_TAR_LOG"
+    ;;
+esac
+`)
+	runCT := func(t *testing.T, repo, arch string, extraEnv []string, groups ...string) (int, string, string, string, string) {
+		t.Helper()
+		logDir := t.TempDir()
+		dockerLog := filepath.Join(logDir, "docker.log")
+		goLog := filepath.Join(logDir, "go.log")
+		tarLog := filepath.Join(logDir, "tar.log")
+		args := append([]string{filepath.Join(repo, "scripts", "linux", "container-test.sh"), "--arch", arch}, groups...)
+		cmd := exec.CommandContext(t.Context(), "bash", args...)
+		cmd.Env = append([]string{
+			"PATH=" + mockBin + ":" + os.Getenv("PATH"),
+			"DOCKER_HOST=unix:///tmp/mock.sock",
+			"AMBI_TEST_UNATTENDED=1",
+			"AMBI_AUTO_FETCH=0",
+			"MOCK_DOCKER_LOG=" + dockerLog,
+			"MOCK_GO_LOG=" + goLog,
+			"MOCK_TAR_LOG=" + tarLog,
+		}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		rc := 0
+		if err != nil {
+			if cmd.ProcessState == nil {
+				t.Fatalf("container-test.sh failed to start: %v", err)
+			}
+			rc = cmd.ProcessState.ExitCode()
+		}
+		dLog, _ := os.ReadFile(dockerLog)
+		gLog, _ := os.ReadFile(goLog)
+		tLog, _ := os.ReadFile(tarLog)
+		return rc, string(out), string(dLog), string(gLog), string(tLog)
+	}
+
+	// 2. Standalone vulkan-native works with zero third_party/wgpu and zero third_party/accesskit.
+	for _, arch := range []string{"amd64", "arm64"} {
+		t.Run("standalone_no_deps_"+arch, func(t *testing.T) {
+			t.Parallel()
+			repo := setupRepo(t, false)
+			rc, out, dLog, gLog, tLog := runCT(t, repo, arch, nil, "vulkan-native")
+			if rc != 0 {
+				t.Fatalf("rc=%d want 0\n%s", rc, out)
+			}
+			if gLog != "" {
+				t.Fatalf("standalone vulkan-native unexpectedly invoked go: %s", gLog)
+			}
+			if strings.Contains(tLog, "libwgpu_native.so") || strings.Contains(tLog, "libaccesskit.so") {
+				t.Fatalf("standalone vulkan-native tar unexpectedly contains native .so:\n%s", tLog)
+			}
+			for _, want := range []string{
+				"-e AMBI_WGPU_LIB=",
+				"timeout --kill-after=10s 1200s",
+				"rm -rf third_party/wgpu",
+				"unset AMBI_WGPU_LIB",
+				"WGPU_ABSENT=1",
+				"AMBI_REQUIRE_GPU=1 AMBI_REQUIRE_VULKAN=1 AMBI_VK_VALIDATION=1",
+				"VK_DRIVER_FILES=",
+				"xvfb-run",
+				"weston --backend=headless",
+				"TestSurfaceXlibLavapipeValidationAndPixels",
+				"TestSurfaceWaylandLavapipeValidationAndPixels",
+				"scripts/check-no-gpu-skip.sh",
+				"./internal/gpu/vulkannative/...",
+			} {
+				if !strings.Contains(dLog, want) {
+					t.Fatalf("standalone vulkan-native missing %q:\n%s", want, dLog)
+				}
+			}
+		})
+	}
+
+	// 3. Combined x11 + vulkan-native stages wgpu for x11, and vulkan-native still physically wipes third_party/wgpu inside its container.
+	t.Run("combined_x11_and_vulkan_native", func(t *testing.T) {
+		t.Parallel()
+		repo := setupRepo(t, true)
+		rc, out, dLog, gLog, tLog := runCT(t, repo, "amd64", nil, "x11", "vulkan-native")
+		if rc != 0 {
+			t.Fatalf("rc=%d want 0\n%s", rc, out)
+		}
+		if !strings.Contains(gLog, "-components wgpu") || !strings.Contains(tLog, "third_party/wgpu/linux-amd64/libwgpu_native.so") {
+			t.Fatalf("combined x11 + vulkan-native must still stage wgpu for x11: go=%s tar=%s", gLog, tLog)
+		}
+		if !strings.Contains(dLog, "rm -rf third_party/wgpu") || !strings.Contains(dLog, "WGPU_ABSENT=1") {
+			t.Fatalf("combined vulkan-native container script missing zero-wgpu enforcement:\n%s", dLog)
+		}
+	})
+
+	// 4. Unattended missing image returns exit code 2.
+	t.Run("unattended_missing_image_exits_2", func(t *testing.T) {
+		t.Parallel()
+		repo := setupRepo(t, false)
+		rc, out, dLog, _, _ := runCT(t, repo, "amd64", []string{"MOCK_IMAGE_RC=1"}, "vulkan-native")
+		if rc != 2 || dLog != "" {
+			t.Fatalf("missing image rc=%d want 2, docker=%q\n%s", rc, dLog, out)
+		}
+	})
+
+	// 5. Default `all` must NOT include vulkan-native.
+	t.Run("all_excludes_vulkan_native", func(t *testing.T) {
+		t.Parallel()
+		repo := setupRepo(t, true)
+		rc, out, dLog, _, _ := runCT(t, repo, "amd64", nil, "all")
+		if rc != 0 {
+			t.Fatalf("all rc=%d want 0\n%s", rc, out)
+		}
+		if strings.Contains(dLog, "ambi-gui-vulkan-native-") {
+			t.Fatalf("default `all` unexpectedly ran vulkan-native:\n%s", dLog)
+		}
+	})
+
+	// 6. Usage line advertises vulkan-native.
+	t.Run("usage_lists_vulkan_native", func(t *testing.T) {
+		t.Parallel()
+		cmd := exec.CommandContext(t.Context(), "bash", scriptPath)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "vulkan-native") {
+			t.Fatalf("usage output = %q (err=%v), want vulkan-native", out, err)
+		}
+	})
+}
+
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
 	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))

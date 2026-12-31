@@ -1,11 +1,18 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/sha256"
+	"debug/elf"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -111,6 +118,558 @@ func TestBundleRejectsWrongAccessKitAndWebView2(t *testing.T) {
 			!strings.Contains(err.Error(), "SHA-256 mismatch") ||
 			!strings.Contains(err.Error(), "cmd/ambi-dependencies install") {
 			t.Fatalf("webview2: expected SHA-256 mismatch error, got %v", err)
+		}
+	})
+}
+
+func TestWGPUBundlePolicyMatrix(t *testing.T) {
+	t.Run("normalize_and_default_policy", func(t *testing.T) {
+		for _, tc := range []struct {
+			in      string
+			norm    string
+			wantOK  bool
+			wantPol wgpuBundlePolicy
+		}{
+			{"darwin/arm64", "darwin/arm64", true, wgpuBundleByDefault},
+			{" darwin-arm64 ", "darwin/arm64", true, wgpuBundleByDefault},
+			{"linux/amd64", "linux/amd64", true, wgpuBundleByDefault},
+			{"linux-arm64", "linux/arm64", true, wgpuBundleByDefault},
+			{"windows/amd64", "windows/amd64", true, wgpuBundleByDefault},
+			{"windows/arm64", "", false, wgpuUnsupported},
+			{"plan9/amd64", "", false, wgpuUnsupported},
+			{"", "", false, wgpuUnsupported},
+		} {
+			gotNorm, gotOK := normalizeBundleTarget(tc.in)
+			if gotNorm != tc.norm || gotOK != tc.wantOK {
+				t.Errorf("normalizeBundleTarget(%q) = (%q, %v), want (%q, %v)", tc.in, gotNorm, gotOK, tc.norm, tc.wantOK)
+			}
+			if gotPol := defaultWGPUBundlePolicy(tc.in); gotPol != tc.wantPol {
+				t.Errorf("defaultWGPUBundlePolicy(%q) = %v, want %v", tc.in, gotPol, tc.wantPol)
+			}
+		}
+	})
+
+	t.Run("bundle_by_default_branches", func(t *testing.T) {
+		dir := t.TempDir()
+		t.Chdir(dir)
+		tpDir := filepath.Join(dir, "third_party", "wgpu", "darwin-arm64")
+		if err := os.MkdirAll(tpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tpLib := filepath.Join(tpDir, "libwgpu_native.dylib")
+		if err := os.WriteFile(tpLib, []byte("tp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		envLib := filepath.Join(t.TempDir(), "libwgpu_native.dylib")
+		if err := os.WriteFile(envLib, []byte("env"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		explicitLib := filepath.Join(t.TempDir(), "custom.dylib")
+		if err := os.WriteFile(explicitLib, []byte("explicit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Conflict between -without-wgpu and -wgpu (including "auto").
+		for _, wgpuVal := range []string{explicitLib, "auto"} {
+			s := spec{Target: "darwin/arm64", WithoutWGPU: true, WGPU: wgpuVal}
+			if err := applyWGPUPolicy(&s); err == nil || !strings.Contains(err.Error(), "-without-wgpu conflicts with -wgpu") {
+				t.Fatalf("conflict with %q: got %v", wgpuVal, err)
+			}
+		}
+
+		// Empty and "auto" resolve via AMBI_WGPU_LIB, then third_party, with no build tags.
+		t.Setenv("AMBI_WGPU_LIB", envLib)
+		for _, val := range []string{"", "auto"} {
+			s := spec{Target: "darwin/arm64", WGPU: val}
+			if err := applyWGPUPolicy(&s); err != nil || s.WGPU != envLib || len(s.buildTags) != 0 || !s.includeWGPU() {
+				t.Fatalf("val=%q: got (WGPU=%q, tags=%v, err=%v)", val, s.WGPU, s.buildTags, err)
+			}
+		}
+		t.Setenv("AMBI_WGPU_LIB", "")
+		sTP := spec{Target: "darwin/arm64", WGPU: "auto"}
+		if err := applyWGPUPolicy(&sTP); err != nil || sTP.WGPU != tpLib || len(sTP.buildTags) != 0 {
+			t.Fatalf("auto third_party: got (WGPU=%q, tags=%v, err=%v)", sTP.WGPU, sTP.buildTags, err)
+		}
+
+		// Explicit path skips env/third_party.
+		sExp := spec{Target: "darwin/arm64", WGPU: explicitLib}
+		if err := applyWGPUPolicy(&sExp); err != nil || sExp.WGPU != explicitLib || len(sExp.buildTags) != 0 {
+			t.Fatalf("explicit: got (WGPU=%q, tags=%v, err=%v)", sExp.WGPU, sExp.buildTags, err)
+		}
+
+		// Missing explicit path returns stat error.
+		sMissPath := spec{Target: "darwin/arm64", WGPU: filepath.Join(t.TempDir(), "missing.dylib")}
+		if err := applyWGPUPolicy(&sMissPath); !os.IsNotExist(err) {
+			t.Fatalf("missing path: got %v, want IsNotExist", err)
+		}
+
+		// -without-wgpu ignores AMBI_WGPU_LIB and third_party, and injects native tag per target.
+		t.Setenv("AMBI_WGPU_LIB", envLib)
+		for _, tc := range []struct {
+			target  string
+			wantTag string
+		}{
+			{"darwin/arm64", "ambi_metal_native"},
+			{"linux/amd64", "ambi_vulkan_native"},
+			{"linux/arm64", "ambi_vulkan_native"},
+			{"windows/amd64", "ambi_d3d11_native"},
+		} {
+			s := spec{Target: tc.target, WithoutWGPU: true, buildTags: []string{"stale"}}
+			if err := applyWGPUPolicy(&s); err != nil {
+				t.Fatalf("%s -without-wgpu failed: %v", tc.target, err)
+			}
+			if s.WGPU != "" || s.includeWGPU() || !slices.Equal(s.buildTags, []string{tc.wantTag}) {
+				t.Fatalf("%s -without-wgpu = (WGPU=%q, tags=%v), want (\"\", [%s])", tc.target, s.WGPU, s.buildTags, tc.wantTag)
+			}
+		}
+
+		// Missing wgpu when bundling by default reports CLI hint.
+		emptyDir := t.TempDir()
+		t.Chdir(emptyDir)
+		t.Setenv("AMBI_WGPU_LIB", "")
+		sNotFound := spec{Target: "linux/amd64"}
+		if err := applyWGPUPolicy(&sNotFound); err == nil || !strings.Contains(err.Error(), "libwgpu_native.so not found") {
+			t.Fatalf("missing default wgpu: got %v", err)
+		}
+	})
+
+	t.Run("omit_by_default_branches", func(t *testing.T) {
+		orig := wgpuBundlePolicyForTarget
+		wgpuBundlePolicyForTarget = func(string) wgpuBundlePolicy { return wgpuOmitByDefault }
+		t.Cleanup(func() { wgpuBundlePolicyForTarget = orig })
+
+		dir := t.TempDir()
+		t.Chdir(dir)
+		tpDir := filepath.Join(dir, "third_party", "wgpu", "linux-amd64")
+		if err := os.MkdirAll(tpDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		tpLib := filepath.Join(tpDir, "libwgpu_native.so")
+		if err := os.WriteFile(tpLib, []byte("tp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		envLib := filepath.Join(t.TempDir(), "libwgpu_native.so")
+		if err := os.WriteFile(envLib, []byte("env"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		explicitLib := filepath.Join(t.TempDir(), "custom.so")
+		if err := os.WriteFile(explicitLib, []byte("explicit"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Default omits wgpu, ignores AMBI_WGPU_LIB and third_party, and injects no tag.
+		t.Setenv("AMBI_WGPU_LIB", envLib)
+		for _, without := range []bool{false, true} {
+			s := spec{Target: "linux/amd64", WithoutWGPU: without, buildTags: []string{"stale"}}
+			if err := applyWGPUPolicy(&s); err != nil {
+				t.Fatalf("without=%v: %v", without, err)
+			}
+			if s.WGPU != "" || s.includeWGPU() || len(s.buildTags) != 0 {
+				t.Fatalf("without=%v: got (WGPU=%q, tags=%v), want (\"\", nil)", without, s.WGPU, s.buildTags)
+			}
+		}
+
+		// Explicit -wgpu=auto and -wgpu=<path> bundle wgpu and inject ambi_wgpu_legacy.
+		sAuto := spec{Target: "linux/amd64", WGPU: "auto"}
+		if err := applyWGPUPolicy(&sAuto); err != nil || sAuto.WGPU != envLib || !slices.Equal(sAuto.buildTags, []string{wgpuLegacyBuildTag}) {
+			t.Fatalf("auto env: got (WGPU=%q, tags=%v, err=%v)", sAuto.WGPU, sAuto.buildTags, err)
+		}
+		t.Setenv("AMBI_WGPU_LIB", "")
+		sAutoTP := spec{Target: "linux/amd64", WGPU: "auto"}
+		if err := applyWGPUPolicy(&sAutoTP); err != nil || sAutoTP.WGPU != tpLib || !slices.Equal(sAutoTP.buildTags, []string{wgpuLegacyBuildTag}) {
+			t.Fatalf("auto tp: got (WGPU=%q, tags=%v, err=%v)", sAutoTP.WGPU, sAutoTP.buildTags, err)
+		}
+		sExp := spec{Target: "linux/amd64", WGPU: explicitLib}
+		if err := applyWGPUPolicy(&sExp); err != nil || sExp.WGPU != explicitLib || !slices.Equal(sExp.buildTags, []string{wgpuLegacyBuildTag}) {
+			t.Fatalf("explicit: got (WGPU=%q, tags=%v, err=%v)", sExp.WGPU, sExp.buildTags, err)
+		}
+
+		// Missing -wgpu=auto fails closed.
+		t.Chdir(t.TempDir())
+		sMiss := spec{Target: "linux/amd64", WGPU: "auto"}
+		if err := applyWGPUPolicy(&sMiss); err == nil || !strings.Contains(err.Error(), "libwgpu_native.so not found") {
+			t.Fatalf("missing auto: got %v", err)
+		}
+
+		// Conflict fails closed.
+		sConflict := spec{Target: "linux/amd64", WithoutWGPU: true, WGPU: "auto"}
+		if err := applyWGPUPolicy(&sConflict); err == nil || !strings.Contains(err.Error(), "conflicts with -wgpu") {
+			t.Fatalf("conflict: got %v", err)
+		}
+	})
+
+	t.Run("unsupported_and_unpinned_and_tags_arg", func(t *testing.T) {
+		orig := wgpuBundlePolicyForTarget
+		wgpuBundlePolicyForTarget = func(string) wgpuBundlePolicy { return wgpuUnsupported }
+		t.Cleanup(func() { wgpuBundlePolicyForTarget = orig })
+
+		sDef := spec{Target: "windows/arm64"}
+		if err := applyWGPUPolicy(&sDef); err != nil || !sDef.WithoutWGPU || sDef.includeWGPU() {
+			t.Fatalf("unsupported default: got (WithoutWGPU=%v, err=%v)", sDef.WithoutWGPU, err)
+		}
+		sExp := spec{Target: "windows/arm64", WGPU: "wgpu_native.dll"}
+		if err := applyWGPUPolicy(&sExp); err == nil || !strings.Contains(err.Error(), "not supported") {
+			t.Fatalf("unsupported explicit: got %v", err)
+		}
+		if _, err := wgpuSource("windows/arm64", "wgpu_native.dll"); err == nil || !strings.Contains(err.Error(), "not pinned") {
+			t.Fatalf("unpinned wgpuSource: got %v", err)
+		}
+		if got := appendBuildTagsArg([]string{"build"}, nil); !slices.Equal(got, []string{"build"}) {
+			t.Fatalf("empty tags mutated args: %v", got)
+		}
+		if got := appendBuildTagsArg([]string{"build"}, []string{"a", "b"}); !slices.Equal(got, []string{"build", "-tags", "a,b"}) {
+			t.Fatalf("non-empty tags: %v", got)
+		}
+	})
+}
+
+func writeZeroWGPUFixtureRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skip("needs the host Go toolchain")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOFLAGS", "")
+
+	depDir := filepath.Join(dir, "extdep")
+	if err := os.MkdirAll(depDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles := map[string]string{
+		"go.mod": "module github.com/linuxsong/ambi\n\ngo 1.22\n\nrequire example.com/extdep v0.0.0\n\nreplace example.com/extdep => ./extdep\n",
+		"main.go": `package main
+func main() { println(backendName) }
+`,
+		"backend_default.go": `//go:build !ambi_metal_native && !ambi_d3d11_native && !ambi_vulkan_native && !ambi_wgpu_legacy
+package main
+const backendName = "default"
+`,
+		"backend_metal.go": `//go:build ambi_metal_native
+package main
+import _ "example.com/extdep"
+const backendName = "metal"
+`,
+		"backend_d3d11.go": `//go:build ambi_d3d11_native
+package main
+import _ "example.com/extdep"
+const backendName = "d3d11"
+`,
+		"backend_vulkan.go": `//go:build ambi_vulkan_native
+package main
+import _ "example.com/extdep"
+const backendName = "vulkan"
+`,
+		"backend_legacy.go": `//go:build ambi_wgpu_legacy
+package main
+import _ "example.com/extdep"
+const backendName = "legacy"
+`,
+		"extdep/go.mod":  "module example.com/extdep\n\ngo 1.22\n",
+		"extdep/dep.go":  "package extdep\n",
+		"extdep/LICENSE": "extdep tag-gated license fixture\n",
+		"LICENSE":        "ambi license fixture",
+		"THIRD_PARTY_NOTICES.md": "# Third-party notices\n\n" +
+			"## Taffy\n\ntaffy fixture\n\n" +
+			"## wgpu-native\n\nwgpu overview fixture\n\n### Static Dependencies & Runtime Toolchain Audit\n\nGCC-exception-3.1 pp-rs fixture\n\n" +
+			"## AccessKit\n\naccesskit overview fixture\n\n" +
+			"## Test-only material\n\ntest-only fixture\n",
+		"LICENSE.MIT":      "MIT fixture",
+		"LICENSE.APACHE":   "Apache fixture",
+		"LICENSE-MIT":      "AccessKit MIT fixture",
+		"LICENSE-APACHE":   "AccessKit Apache fixture",
+		"LICENSE.chromium": "AccessKit Chromium fixture",
+	}
+	for rel, content := range writeFiles {
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+func assertNoWGPUNotices(t *testing.T, label string, notices []byte) {
+	t.Helper()
+	if !bytes.Contains(notices, []byte("## Taffy")) {
+		t.Errorf("%s notices missing ## Taffy:\n%s", label, notices)
+	}
+	forbidden := []string{
+		"## wgpu-native",
+		"wgpu overview fixture",
+		"Static Dependencies",
+		"wgpu-native — LICENSE.MIT",
+		"wgpu-native — LICENSE.APACHE",
+		"GCC-exception-3.1",
+		"ZPL-2.1",
+		"winpthreads",
+	}
+	for _, f := range forbidden {
+		if bytes.Contains(notices, []byte(f)) {
+			t.Errorf("%s notices unexpectedly contain %q:\n%s", label, f, notices)
+		}
+	}
+}
+
+func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
+	t.Run("macos_without_wgpu_and_omit_legacy", func(t *testing.T) {
+		dir := writeZeroWGPUFixtureRepo(t)
+		t.Setenv("AMBI_WGPU_LIB", filepath.Join(t.TempDir(), "should-not-read.dylib"))
+		s := spec{
+			Target:      "darwin/arm64",
+			Exe:         "demo",
+			Name:        "ZeroWGPU",
+			ID:          "com.example.zerowgpu",
+			Version:     "1.0.0",
+			WithoutWGPU: true,
+			MinMacOS:    "11.0",
+			Out:         t.TempDir(),
+		}
+		if runtime.GOOS == "darwin" {
+			s.Sign = "-"
+		}
+		out, err := run(s, ".", "-s -w")
+		if err != nil {
+			t.Fatalf("run(-without-wgpu) darwin failed: %v", err)
+		}
+		app := out[0]
+		if _, err := os.Stat(filepath.Join(app, "Contents", "Frameworks")); !os.IsNotExist(err) {
+			t.Fatalf("Contents/Frameworks should not exist when both wgpu and AccessKit are omitted: %v", err)
+		}
+		notices, err := os.ReadFile(filepath.Join(app, "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoWGPUNotices(t, "macOS", notices)
+		if !bytes.Contains(notices, []byte("extdep tag-gated license fixture")) {
+			t.Fatalf("moduleRoots missed build-tag-gated extdep license:\n%s", notices)
+		}
+		if runtime.GOOS == "darwin" {
+			verify := exec.Command("codesign", codesignVerifyArgs(app)...)
+			if vOut, vErr := verify.CombinedOutput(); vErr != nil {
+				t.Fatalf("codesign --verify failed: %v\n%s", vErr, vOut)
+			}
+		}
+
+		// Under wgpuOmitByDefault, explicit -wgpu=auto resolves library and injects ambi_wgpu_legacy.
+		orig := wgpuBundlePolicyForTarget
+		wgpuBundlePolicyForTarget = func(target string) wgpuBundlePolicy {
+			if target == "darwin/arm64" {
+				return wgpuOmitByDefault
+			}
+			return orig(target)
+		}
+		t.Cleanup(func() { wgpuBundlePolicyForTarget = orig })
+
+		fakeLib := filepath.Join(dir, "libwgpu_native.dylib")
+		if err := os.WriteFile(fakeLib, []byte("fake dylib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AMBI_WGPU_LIB", fakeLib)
+		sLegacy := s
+		sLegacy.WithoutWGPU = false
+		sLegacy.WGPU = "auto"
+		sLegacy.Sign = ""
+		sLegacy.Out = t.TempDir()
+		if err := sLegacy.complete(); err != nil {
+			t.Fatalf("legacy complete failed: %v", err)
+		}
+		if !slices.Equal(sLegacy.buildTags, []string{wgpuLegacyBuildTag}) {
+			t.Fatalf("legacy tags = %v, want [%s]", sLegacy.buildTags, wgpuLegacyBuildTag)
+		}
+		legacyOut, err := buildBundle(sLegacy, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("legacy buildBundle failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(legacyOut[0], "Contents", "Frameworks", "libwgpu_native.dylib")); err != nil {
+			t.Fatalf("legacy .app missing libwgpu_native.dylib: %v", err)
+		}
+		legacyNotices, err := os.ReadFile(filepath.Join(legacyOut[0], "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(legacyNotices, []byte("extdep tag-gated license fixture")) || !bytes.Contains(legacyNotices, []byte("wgpu-native — LICENSE.MIT")) {
+			t.Fatalf("legacy notices missing expected sections:\n%s", legacyNotices)
+		}
+	})
+
+	t.Run("windows_without_wgpu_and_omit_legacy", func(t *testing.T) {
+		dir := writeZeroWGPUFixtureRepo(t)
+		t.Setenv("AMBI_WGPU_LIB", filepath.Join(t.TempDir(), "should-not-read.dll"))
+		s := spec{
+			Target:           "windows/amd64",
+			Exe:              "demo",
+			Name:             "ZeroWGPU",
+			Version:          "1.0.0",
+			WithoutWGPU:      true,
+			WithoutAccessKit: true,
+			WithoutWebView2:  true,
+			Out:              t.TempDir(),
+		}
+		if err := s.complete(); err != nil {
+			t.Fatalf("windows complete(-without-wgpu) failed: %v", err)
+		}
+		out, err := buildBundle(s, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("windows buildBundle(-without-wgpu) failed: %v", err)
+		}
+		readZip := func(p string) map[string][]byte {
+			t.Helper()
+			z, err := zip.OpenReader(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer z.Close()
+			files := make(map[string][]byte)
+			for _, f := range z.File {
+				rc, err := f.Open()
+				if err != nil {
+					t.Fatal(err)
+				}
+				files[f.Name], err = io.ReadAll(rc)
+				rc.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			return files
+		}
+		files := readZip(out[0])
+		if _, ok := files["demo/wgpu_native.dll"]; ok {
+			t.Fatalf("windows zip unexpectedly contains wgpu_native.dll")
+		}
+		assertNoWGPUNotices(t, "Windows", files["demo/THIRD-PARTY-NOTICES.txt"])
+		if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("extdep tag-gated license fixture")) {
+			t.Fatalf("windows moduleRoots missed build-tag-gated extdep license:\n%s", files["demo/THIRD-PARTY-NOTICES.txt"])
+		}
+
+		// With explicit wgpu under wgpuOmitByDefault, DLL and fallback toolchain notice return.
+		orig := wgpuBundlePolicyForTarget
+		wgpuBundlePolicyForTarget = func(target string) wgpuBundlePolicy {
+			if target == "windows/amd64" {
+				return wgpuOmitByDefault
+			}
+			return orig(target)
+		}
+		t.Cleanup(func() { wgpuBundlePolicyForTarget = orig })
+		fakeDLL := filepath.Join(dir, "wgpu_native.dll")
+		if err := os.WriteFile(fakeDLL, []byte("fake dll"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Remove ## wgpu-native from fixture notices to confirm windowsToolchainNotice fallback still triggers when includeWGPU=true.
+		if err := os.WriteFile("THIRD_PARTY_NOTICES.md", []byte("# Third-party notices\n\n## Taffy\n\ntaffy fixture\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sLegacy := s
+		sLegacy.WithoutWGPU = false
+		sLegacy.WGPU = fakeDLL
+		sLegacy.Out = t.TempDir()
+		if err := sLegacy.complete(); err != nil {
+			t.Fatalf("windows legacy complete failed: %v", err)
+		}
+		legacyOut, err := buildBundle(sLegacy, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("windows legacy buildBundle failed: %v", err)
+		}
+		legacyFiles := readZip(legacyOut[0])
+		if _, ok := legacyFiles["demo/wgpu_native.dll"]; !ok {
+			t.Fatalf("windows legacy zip missing wgpu_native.dll")
+		}
+		if !bytes.Contains(legacyFiles["demo/THIRD-PARTY-NOTICES.txt"], []byte("GCC-exception-3.1")) {
+			t.Fatalf("windows legacy notices missing GCC-exception-3.1:\n%s", legacyFiles["demo/THIRD-PARTY-NOTICES.txt"])
+		}
+	})
+
+	t.Run("linux_without_wgpu_static_and_accesskit_only", func(t *testing.T) {
+		dir := writeZeroWGPUFixtureRepo(t)
+		t.Setenv("AMBI_WGPU_LIB", filepath.Join(t.TempDir(), "should-not-read.so"))
+
+		// 1. Pure static binary (no wgpu, no AccessKit): omits libgcc-s1 and all .so.
+		sStatic := spec{
+			Target:           "linux/amd64",
+			Exe:              "demo",
+			Name:             "ZeroWGPU",
+			Version:          "1.0.0",
+			WithoutWGPU:      true,
+			WithoutAccessKit: true,
+			Deb:              true,
+			Maintainer:       "Test <test@example.com>",
+			Out:              t.TempDir(),
+		}
+		if err := sStatic.complete(); err != nil {
+			t.Fatalf("linux static complete failed: %v", err)
+		}
+		outStatic, err := buildBundle(sStatic, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("linux static buildBundle failed: %v", err)
+		}
+		tgzRaw, err := os.ReadFile(outStatic[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgzFiles := readTarGz(t, tgzRaw)
+		for _, forbidden := range []string{"demo-1.0.0/lib/libwgpu_native.so", "demo-1.0.0/lib/libaccesskit.so"} {
+			if _, ok := tgzFiles[forbidden]; ok {
+				t.Errorf("static tar.gz unexpectedly contains %s", forbidden)
+			}
+		}
+		assertNoWGPUNotices(t, "Linux static tar.gz", []byte(tgzFiles["demo-1.0.0/share/doc/demo/THIRD-PARTY-NOTICES.txt"]))
+		if !strings.Contains(tgzFiles["demo-1.0.0/share/doc/demo/THIRD-PARTY-NOTICES.txt"], "extdep tag-gated license fixture") {
+			t.Fatalf("linux moduleRoots missed build-tag-gated extdep license")
+		}
+		debRaw, err := os.ReadFile(outStatic[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		members := readAr(t, debRaw)
+		control := readTarGz(t, members["control.tar.gz"])["./control"]
+		wantDependsStatic := "Depends: libc6, libx11-6, libvulkan1, libwayland-client0, libwayland-cursor0, libxkbcommon0\n"
+		if !strings.Contains(control, wantDependsStatic) {
+			t.Fatalf("static .deb control mismatch:\n%s", control)
+		}
+
+		// 2. Without wgpu but keeping AccessKit: omits libwgpu_native.so, retains libaccesskit.so and libgcc-s1.
+		akLib := filepath.Join(dir, "libaccesskit.so")
+		writeTestELF(t, akLib, elf.ET_DYN, elf.EM_X86_64)
+		sAK := sStatic
+		sAK.WithoutAccessKit = false
+		sAK.AccessKit = akLib
+		sAK.accessKitDir = dir
+		sAK.Out = t.TempDir()
+		if err := sAK.complete(); err != nil {
+			t.Fatalf("linux accesskit-only complete failed: %v", err)
+		}
+		outAK, err := buildBundle(sAK, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("linux accesskit-only buildBundle failed: %v", err)
+		}
+		tgzAKRaw, err := os.ReadFile(outAK[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		tgzAK := readTarGz(t, tgzAKRaw)
+		if _, ok := tgzAK["demo-1.0.0/lib/libwgpu_native.so"]; ok {
+			t.Error("accesskit-only tar.gz unexpectedly contains libwgpu_native.so")
+		}
+		if _, ok := tgzAK["demo-1.0.0/lib/libaccesskit.so"]; !ok {
+			t.Error("accesskit-only tar.gz missing libaccesskit.so")
+		}
+		assertNoWGPUNotices(t, "Linux accesskit-only", []byte(tgzAK["demo-1.0.0/share/doc/demo/THIRD-PARTY-NOTICES.txt"]))
+		if !strings.Contains(tgzAK["demo-1.0.0/share/doc/demo/THIRD-PARTY-NOTICES.txt"], "AccessKit — LICENSE-MIT") {
+			t.Error("accesskit-only notices missing AccessKit — LICENSE-MIT")
+		}
+		debAKRaw, err := os.ReadFile(outAK[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		controlAK := readTarGz(t, readAr(t, debAKRaw)["control.tar.gz"])["./control"]
+		wantDependsAK := "Depends: libc6, libgcc-s1, libx11-6, libvulkan1, libwayland-client0, libwayland-cursor0, libxkbcommon0\n"
+		if !strings.Contains(controlAK, wantDependsAK) {
+			t.Fatalf("accesskit-only .deb control mismatch:\n%s", controlAK)
 		}
 	})
 }

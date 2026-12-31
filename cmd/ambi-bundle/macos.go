@@ -90,8 +90,14 @@ func bundleMacOS(s spec, bin string) (string, error) {
 		return "", err
 	}
 
+	includeWGPU := s.includeWGPU()
+	includeAccessKit := !s.WithoutAccessKit && s.AccessKit != ""
 	contents := filepath.Join(stagingApp, "Contents")
-	for _, d := range []string{"MacOS", "Frameworks", "Resources"} {
+	dirs := []string{"MacOS", "Resources"}
+	if includeWGPU || includeAccessKit {
+		dirs = append(dirs, "Frameworks")
+	}
+	for _, d := range dirs {
 		if err := os.MkdirAll(filepath.Join(contents, d), 0o755); err != nil {
 			return "", err
 		}
@@ -99,12 +105,15 @@ func bundleMacOS(s spec, bin string) (string, error) {
 	if err := copyFile(filepath.Join(contents, "MacOS", s.Exe), bin, 0o755); err != nil {
 		return "", err
 	}
-	lib := filepath.Join(contents, "Frameworks", "libwgpu_native.dylib")
-	if err := copyFile(lib, s.WGPU, 0o755); err != nil {
-		return "", err
+	var lib string
+	if includeWGPU {
+		lib = filepath.Join(contents, "Frameworks", "libwgpu_native.dylib")
+		if err := copyFile(lib, s.WGPU, 0o755); err != nil {
+			return "", err
+		}
 	}
 	var accessKit string
-	if !s.WithoutAccessKit && s.AccessKit != "" {
+	if includeAccessKit {
 		var err error
 		accessKit, err = bundleAccessKit(contents, s.AccessKit, s.accessKitDir, s.accessKitSrc)
 		if err != nil {
@@ -141,7 +150,10 @@ func bundleMacOS(s spec, bin string) (string, error) {
 		} else {
 			// Nested code first, then the bundle, which seals Info.plist and the
 			// resources.
-			targets := []string{lib}
+			var targets []string
+			if lib != "" {
+				targets = append(targets, lib)
+			}
 			if accessKit != "" {
 				targets = append(targets, accessKit)
 			}

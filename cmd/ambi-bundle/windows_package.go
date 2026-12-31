@@ -60,7 +60,7 @@ func buildWindows(s spec, pkg, bin, ldflags string, env []string) (err error) {
 	if strings.HasSuffix(pkg, ".go") {
 		return errors.New("a Windows bundle needs a main package directory or import path; go build of individual Go files excludes .syso resources")
 	}
-	dir, err := windowsMainDir(ctx, pkg, env)
+	dir, err := windowsMainDir(ctx, pkg, env, s.buildTags)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,7 @@ func buildWindows(s spec, pkg, bin, ldflags string, env []string) (err error) {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return goBuild(ctx, pkg, bin, env, windowsLDFlags(ldflags, s)...)
+	return goBuild(ctx, pkg, bin, env, s.buildTags, windowsLDFlags(ldflags, s)...)
 }
 
 func windowsLDFlags(base string, s spec) []string {
@@ -106,8 +106,11 @@ type listedPackage struct {
 // any other resource object that the target build links from the package or
 // its dependencies. go list in the target environment applies the same file
 // name constraints as go build.
-func windowsMainDir(ctx context.Context, pkg string, env []string) (string, error) {
-	list := exec.CommandContext(ctx, "go", "list", "-deps", "-json=ImportPath,Name,Dir,DepOnly,SysoFiles", pkg)
+func windowsMainDir(ctx context.Context, pkg string, env, buildTags []string) (string, error) {
+	args := []string{"list", "-deps"}
+	args = appendBuildTagsArg(args, buildTags)
+	args = append(args, "-json=ImportPath,Name,Dir,DepOnly,SysoFiles", pkg)
+	list := exec.CommandContext(ctx, "go", args...)
 	list.Env, list.Stderr = env, os.Stderr
 	out, err := list.Output()
 	if err != nil {
@@ -250,7 +253,10 @@ func packageWindows(s spec, bin string) (string, error) {
 		return z.CreateHeader(&zip.FileHeader{Name: s.Exe + "/" + name, Method: zip.Deflate, ModifiedDate: 1<<5 | 1})
 	}
 	type archiveFile struct{ name, src string }
-	files := []archiveFile{{s.Exe + ".exe", bin}, {"wgpu_native.dll", s.WGPU}}
+	files := []archiveFile{{s.Exe + ".exe", bin}}
+	if s.includeWGPU() {
+		files = append(files, archiveFile{"wgpu_native.dll", s.WGPU})
+	}
 	if !s.WithoutAccessKit && s.AccessKit != "" {
 		files = append(files, archiveFile{"accesskit.dll", s.AccessKit})
 	}

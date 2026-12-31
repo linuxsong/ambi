@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err := json.Unmarshal(metadata, &build); err != nil {
 		return fmt.Errorf("read Go build metadata for %s: %w", bin, err)
 	}
-	roots, err := moduleRoots(pkg, env)
+	roots, err := moduleRoots(pkg, env, s.buildTags)
 	if err != nil {
 		return err
 	}
@@ -48,8 +49,12 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err != nil {
 		return fmt.Errorf("read ambi third-party notices: %w", err)
 	}
+	includeWGPU := s.includeWGPU()
 	includeAccessKit := s.AccessKit != "" && !s.WithoutAccessKit
 	base := productionNotices(source)
+	if !includeWGPU {
+		base = omitNoticeSection(base, "wgpu-native")
+	}
 	if !includeAccessKit {
 		base = omitNoticeSection(base, "AccessKit")
 	}
@@ -97,12 +102,14 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 			return fmt.Errorf("linked Go module %s has no license file in %q", label, root)
 		}
 	}
-	wgpuNoticeDir := noticeSourceDir(s.wgpuDir, s.WGPU)
-	if err := appendNotice(&notices, "wgpu-native", wgpuNoticeDir, "LICENSE.MIT", "LICENSE.APACHE"); err != nil {
-		return err
+	if includeWGPU {
+		wgpuNoticeDir := noticeSourceDir(s.wgpuDir, s.WGPU)
+		if err := appendNotice(&notices, "wgpu-native", wgpuNoticeDir, "LICENSE.MIT", "LICENSE.APACHE"); err != nil {
+			return err
+		}
 	}
 	if s.Target == "windows/amd64" {
-		if !bytes.Contains(notices.Bytes(), []byte("GCC-exception-3.1")) {
+		if includeWGPU && !bytes.Contains(notices.Bytes(), []byte("GCC-exception-3.1")) {
 			notices.WriteString(windowsToolchainNotice)
 			notices.WriteString("\n")
 		}
@@ -213,8 +220,11 @@ func omitNoticeSection(source []byte, heading string) []byte {
 	return out
 }
 
-func moduleRoots(pkg string, env []string) (map[string]string, error) {
-	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Dir,Module", pkg)
+func moduleRoots(pkg string, env, buildTags []string) (map[string]string, error) {
+	args := []string{"list", "-deps"}
+	args = appendBuildTagsArg(args, buildTags)
+	args = append(args, "-json=ImportPath,Dir,Module", pkg)
+	cmd := exec.CommandContext(context.Background(), "go", args...)
 	cmd.Env, cmd.Stderr = env, os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

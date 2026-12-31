@@ -26,6 +26,14 @@
 # On a native Linux Docker host (non-Colima), at least 3072 MiB of RAM and
 # 5632 MiB of RAM + swap are required (override via AMBI_MIN_DOCKER_MEMORY_MIB).
 #
+#   AMBI_LINUX_ACCESSKIT=0|1 (unset or empty defaults to 1 without forcing
+#                            AMBI_ACCESSKIT=1; explicit 1 sets AMBI_ACCESSKIT=1
+#                            and clears AMBI_ATSPI_NATIVE; 0 omits
+#                            libaccesskit.so, sets AMBI_ATSPI_NATIVE=1, clears
+#                            AMBI_ACCESSKIT/AMBI_ACCESSKIT_LIB, and runs
+#                            ./internal/platform/atspi/ with
+#                            AMBI_REQUIRE_ATSPI_CONSTANTS=1)
+#
 # Exit status: 0 pass, 1 failure, 2 needs a person (Docker unavailable, the
 # ambi-atspi instance stopped, too little memory, or an image or native
 # library missing in an unattended run, or no WPE image).
@@ -146,6 +154,18 @@ for arg in "${positional[@]}"; do
 done
 
 unattended=${AMBI_TEST_UNATTENDED:-0}
+linux_accesskit_explicit=0
+if [[ -n ${AMBI_LINUX_ACCESSKIT:-} ]]; then
+  linux_accesskit_explicit=1
+fi
+linux_accesskit=${AMBI_LINUX_ACCESSKIT:-1}
+case "$linux_accesskit" in
+  0|1) ;;
+  *)
+    echo "container-test: AMBI_LINUX_ACCESSKIT must be 0 or 1 (got '$linux_accesskit')" >&2
+    exit 1
+    ;;
+esac
 for group in ${groups[@]+"${groups[@]}"}; do
   if [[ $group == loads && -z ${AMBI_LOAD_OUT:-} ]]; then
     echo "container-test: the loads group needs AMBI_LOAD_OUT, the directory for the run directories" >&2
@@ -498,7 +518,7 @@ stage_linux_native_dep() {
 
 stage_status=0
 stage_linux_native_dep wgpu "linux-$arch" "third_party/wgpu/linux-$arch" "wgpu/linux-$arch/libwgpu_native.so" || stage_status=$?
-if (( stage_status == 0 )); then
+if (( stage_status == 0 )) && [[ $linux_accesskit == 1 ]]; then
   stage_linux_native_dep accesskit "linux-$arch" "third_party/accesskit/linux-$arch" "accesskit/linux-$arch/libaccesskit.so" || stage_status=$?
 fi
 if (( stage_status != 0 )); then
@@ -555,6 +575,12 @@ run_group() {
   if [[ $group == x11-wm && $has_x11_group == 1 ]]; then
     docker_env+=(-e "AMBI_X11_ONLY_WM=1")
   fi
+  docker_env+=(-e "AMBI_LINUX_ACCESSKIT=$linux_accesskit" -e "AMBI_LINUX_ARCH=$arch")
+  if [[ $linux_accesskit == 0 ]]; then
+    docker_env+=(-e "AMBI_ATSPI_NATIVE=1" -e "AMBI_ACCESSKIT=" -e "AMBI_ACCESSKIT_LIB=")
+  elif (( linux_accesskit_explicit )); then
+    docker_env+=(-e "AMBI_ACCESSKIT=1" -e "AMBI_ATSPI_NATIVE=")
+  fi
   local go_build_volume
   if [[ $arch == arm64 ]]; then
     go_build_volume=ambi-gui-go-build
@@ -594,14 +620,39 @@ run_group() {
         tar -xf -
         export GOFLAGS="${GOFLAGS:-} -buildvcs=false"
         export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
+        __linux_accesskit=${AMBI_LINUX_ACCESSKIT:-1}
+        echo "AMBI_LINUX_ACCESSKIT=$__linux_accesskit"
+        if [[ $__linux_accesskit == 0 ]]; then
+          if [[ -e "third_party/accesskit/linux-${AMBI_LINUX_ARCH}/libaccesskit.so" || -L "third_party/accesskit/linux-${AMBI_LINUX_ARCH}/libaccesskit.so" ]]; then
+            echo "container-test: unexpected libaccesskit.so present under AMBI_LINUX_ACCESSKIT=0" >&2
+            exit 1
+          fi
+          echo "ACCESSKIT_ABSENT=1"
+          export AMBI_ATSPI_NATIVE=1
+          unset AMBI_ACCESSKIT AMBI_ACCESSKIT_LIB
+        fi
         case "$1" in
           x11)
-            scripts/linux/atspi-test.sh
+            if [[ $__linux_accesskit == 1 ]]; then
+              scripts/linux/atspi-test.sh
+            else
+              AMBI_REQUIRE_ATSPI_CONSTANTS=1 dbus-run-session -- \
+                go test -p 1 -count=1 -v -timeout 900s \
+                ./internal/platform/atspi/ ./internal/platform/linuxdesktop/ 2>&1 | tee /tmp/x11-atspi.log
+              if grep -qE "^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]" /tmp/x11-atspi.log; then
+                echo "native AT-SPI tests were skipped or did not run" >&2
+                exit 1
+              fi
+            fi
             # The container desktop is controlled, so an idle-check attention is a failure.
             export AMBI_WINDOW_BACKEND=x11 AMBI_X11_TESTS=1 AMBI_GUI_TESTS=1 AMBI_E2E_STRICT_IDLE=1
+            x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/)
+            if [[ -d e2e ]]; then
+              x11_pkgs+=(./e2e/)
+            fi
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
               go test -p 1 -count=1 -v -timeout 900s \
-              ./internal/platform/x11/ ./internal/platform/sni/ ./e2e/ 2>&1 | tee /tmp/x11.log
+              "${x11_pkgs[@]}" 2>&1 | tee /tmp/x11.log
             # TestX11TitleBarWithWM runs in x11-wm (with Openbox); TestGUIWebViewLinux{Composited,PopupsAndInput}
             # require WPEPlatform 2.54+ (routed explicitly to the wpe target); the TestLoad group
             # needs AMBI_LOAD_TESTS=1 (D1170).
@@ -627,7 +678,17 @@ run_group() {
             fi
             ;;
           wayland)
-            scripts/linux/wayland-atspi-test.sh
+            if [[ $__linux_accesskit == 1 ]]; then
+              scripts/linux/wayland-atspi-test.sh
+            else
+              AMBI_REQUIRE_ATSPI_CONSTANTS=1 dbus-run-session -- \
+                go test -p 1 -count=1 -v -timeout 900s \
+                ./internal/platform/atspi/ 2>&1 | tee /tmp/wayland-atspi.log
+              if grep -qE "^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]" /tmp/wayland-atspi.log; then
+                echo "native AT-SPI tests were skipped or did not run" >&2
+                exit 1
+              fi
+            fi
             dbus-run-session -- scripts/linux/wayland-test.sh
             ;;
           sway)

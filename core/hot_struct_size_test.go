@@ -384,8 +384,11 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(RovingOptions{}); got != 16 {
 		t.Fatalf("sizeof(RovingOptions) = %d, want 16", got)
 	}
-	if got := unsafe.Sizeof(OverlaySpec{}); got != 104 {
-		t.Fatalf("sizeof(OverlaySpec) = %d, want 104", got)
+	if got := unsafe.Sizeof(OverlaySpec{}); got != 120 {
+		t.Fatalf("sizeof(OverlaySpec) = %d, want 120", got)
+	}
+	if got := typePtrData(reflect.TypeFor[OverlaySpec]()); got != 96 {
+		t.Fatalf("ptrdata(OverlaySpec) = %d, want 96 (+0 B)", got)
 	}
 	// Cx packs its 128 B pointer prefix (including liveness) ahead of the
 	// pointer-free scalar tail (nodeID + layoutDir = 9 B, aligning to 144 B),

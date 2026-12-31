@@ -239,6 +239,7 @@ type windowIMEState struct {
 	host                 imeHostState
 	queryCache           imeQueryCache
 	lifeDepth            int
+	convergeDepth        int
 	desiredHidden        bool
 	desiredActive        bool
 	pendingNativeOp      imeNativeOp
@@ -1658,6 +1659,16 @@ func (w *Window) setDesiredActive(active bool) {
 }
 
 func (w *Window) convergeLifecycleState() {
+	completed := false
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+		if completed {
+			w.flushPendingNativeWindowOp()
+		} else if w.ime.convergeDepth == 0 {
+			w.ime.pendingNativeOp = imeNativeOpNone
+		}
+	}()
 	prevActive := w.active
 	needFlushPost := false
 	needSyncInactive := false
@@ -1715,21 +1726,20 @@ func (w *Window) convergeLifecycleState() {
 	if !w.closed && w.active != prevActive {
 		w.notifyOnActiveChange(w.active)
 	}
-	w.flushPendingNativeWindowOp()
+	completed = true
 }
 
 // flushPendingNativeWindowOp is the only outlet of Window.Hide and
 // Window.Activate to the native window. It waits for the outermost lifecycle
-// convergence and drops a request the settled visibility contradicts. Without a
-// native window activation is core state, which Window.Activate also records
-// during a convergence so that it still cancels a deactivation in progress.
+// convergence, including the callbacks it runs after the state settles, and
+// drops a request that a closing window or the settled visibility contradicts.
 func (w *Window) flushPendingNativeWindowOp() {
-	if w.ime.lifeDepth > 0 {
+	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
 		return
 	}
 	op := w.ime.pendingNativeOp
 	w.ime.pendingNativeOp = imeNativeOpNone
-	if w.closed || op == imeNativeOpNone || w.effectiveHidden() != (op == imeNativeOpHide) {
+	if w.closed || w.isRealHostUnavailable() || op == imeNativeOpNone || w.effectiveHidden() != (op == imeNativeOpHide) {
 		return
 	}
 	pw, permit := w.admitWindowOutbound()
@@ -1738,8 +1748,6 @@ func (w *Window) flushPendingNativeWindowOp() {
 		pw.Hide()
 	case permit == outboundNative:
 		pw.Activate()
-	case permit == outboundHeadless && op == imeNativeOpActivate:
-		w.setActive(true)
 	}
 }
 

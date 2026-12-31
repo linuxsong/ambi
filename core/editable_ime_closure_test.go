@@ -1228,3 +1228,139 @@ func TestIMEDiscreteInputSettlesPreeditLayout(t *testing.T) {
 		assertSettledOracle(t, hc, "after wheel")
 	})
 }
+
+// Native Hide and Activate wait for the outermost lifecycle convergence, so a
+// callback that closes or re-targets the window never leaks an intermediate
+// request, and a panic drops the request it interrupted.
+func TestIMENativeWindowOpFollowsOutermostConvergence(t *testing.T) {
+	outsideDismiss := func(onDismiss func()) Element {
+		return Overlay(OverlaySpec{
+			Position:              &Point{X: 10, Y: 60},
+			DismissOnOutsideClick: true,
+			OnDismiss:             func(*Cx) { onDismiss() },
+			Content:               func(*Cx) Element { return Div().Style(imeFieldStyle()) },
+		})
+	}
+	field := func() Element {
+		return EditableText(EditableTextSpec{State: NewTextFieldState(""), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle())
+	}
+
+	t.Run("hide_closed_by_dismiss", func(t *testing.T) {
+		var win *Window
+		root := Column(field(), outsideDismiss(func() { win.Close() }))
+		runIMERealWindow(t, WindowOptions{}, root, func(w *Window, native *imeSpyRealWindow) {
+			win = w
+			w.Hide()
+			if !w.Closed() || native.closeCnt != 1 || native.hideCnt != 0 {
+				t.Fatalf("closed=%v native Close x%d Hide x%d, want closed once and never hidden", w.Closed(), native.closeCnt, native.hideCnt)
+			}
+		})
+	})
+
+	t.Run("activate_closed_by_post_event", func(t *testing.T) {
+		runIMERealWindow(t, WindowOptions{}, field(), func(w *Window, native *imeSpyRealWindow) {
+			w.Hide()
+			raised := native.activateCnt
+			w.pipeline.enqueuePostEvent(w.Close)
+			w.Activate()
+			if !w.Closed() || native.closeCnt != 1 || native.activateCnt != raised {
+				t.Fatalf("closed=%v native Close x%d Activate x%d, want closed once and never raised", w.Closed(), native.closeCnt, native.activateCnt-raised)
+			}
+		})
+	})
+
+	t.Run("dismiss_activates_then_hides", func(t *testing.T) {
+		var win *Window
+		var order []string
+		root := Column(
+			field(),
+			outsideDismiss(func() { order = append(order, "hide"); win.Hide() }),
+			outsideDismiss(func() { order = append(order, "activate"); win.Activate() }),
+		)
+		runIMERealWindow(t, WindowOptions{}, root, func(w *Window, native *imeSpyRealWindow) {
+			win = w
+			raised := native.activateCnt
+			w.Hide()
+			if want := []string{"activate", "hide"}; !slices.Equal(order, want) {
+				t.Fatalf("dismiss order = %v, want %v", order, want)
+			}
+			if !w.hidden || native.hideCnt != 1 || native.activateCnt != raised {
+				t.Fatalf("hidden=%v native Hide x%d Activate x%d, want one Hide only", w.hidden, native.hideCnt, native.activateCnt-raised)
+			}
+		})
+	})
+
+	// White-box: no public path flushes at the outermost level while the host is
+	// closing and the core is still open, so the guard is exercised directly.
+	t.Run("closing_host_drops_request", func(t *testing.T) {
+		runIMERealWindow(t, WindowOptions{}, field(), func(w *Window, native *imeSpyRealWindow) {
+			raised := native.activateCnt
+			w.ime.pendingNativeOp = imeNativeOpActivate
+			w.host.state = realWinClosing
+			w.flushPendingNativeWindowOp()
+			w.host.state = realWinOpen
+			if native.activateCnt != raised || w.ime.pendingNativeOp != imeNativeOpNone {
+				t.Fatalf("native Activate x%d pending=%v, want the request dropped", native.activateCnt-raised, w.ime.pendingNativeOp)
+			}
+		})
+	})
+
+	t.Run("activate_panic", func(t *testing.T) {
+		runIMERealWindow(t, WindowOptions{}, field(), func(w *Window, native *imeSpyRealWindow) {
+			w.Hide()
+			raised := native.activateCnt
+			w.pipeline.enqueuePostEvent(func() { panic("post event") })
+			assertPanics(t, "Activate", w.Activate)
+			native.h.FocusChanged(false)
+			if w.Active() || native.activateCnt != raised {
+				t.Fatalf("after focus loss: active=%v native Activate x%d", w.Active(), native.activateCnt-raised)
+			}
+		})
+	})
+
+	t.Run("headless_activate_panic", func(t *testing.T) {
+		hc := newIMEHeadless(t, field(), 260, 100)
+		hc.win.Hide()
+		hc.win.pipeline.enqueuePostEvent(func() { panic("post event") })
+		assertPanics(t, "Activate", hc.win.Activate)
+		hc.win.setActive(false)
+		if hc.win.Active() {
+			t.Fatal("the interrupted Activate reactivated the window")
+		}
+	})
+
+	t.Run("hide_panic", func(t *testing.T) {
+		root := Column(field(), outsideDismiss(func() { panic("dismiss") }))
+		runIMERealWindow(t, WindowOptions{}, root, func(w *Window, native *imeSpyRealWindow) {
+			assertPanics(t, "Hide", w.Hide)
+			hides := native.hideCnt
+			native.h.FocusChanged(false)
+			if w.Active() || native.hideCnt != hides {
+				t.Fatalf("after focus loss: active=%v native Hide x%d", w.Active(), native.hideCnt-hides)
+			}
+		})
+	})
+
+	t.Run("headless_deactivate_wins_over_activate", func(t *testing.T) {
+		st := NewTextFieldState("")
+		var win *Window
+		var order []string
+		hc := newIMEHeadless(t, EditableText(EditableTextSpec{
+			State:             st,
+			LineLimits:        SingleLine(),
+			OnChange:          func(*Cx, string) { order = append(order, "activate"); win.Activate() },
+			OnSelectionChange: func(*Cx, TextSelection) { order = append(order, "deactivate"); win.setActive(false) },
+		}).ID("ed").Style(imeFieldStyle()), 260, 100)
+		win = hc.win
+		focusEditableByID(t, hc, "ed")
+		win.sendPreedit("ni", 2)
+		order = nil
+		win.setActive(false)
+		if want := []string{"activate", "deactivate"}; !slices.Equal(order, want) {
+			t.Fatalf("callback order = %v, want %v", order, want)
+		}
+		if st.PeekText() != "ni" || win.Active() || win.hidden {
+			t.Fatalf("text=%q active=%v hidden=%v, want committed, inactive, and visible", st.PeekText(), win.Active(), win.hidden)
+		}
+	})
+}

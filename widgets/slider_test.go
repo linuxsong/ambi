@@ -134,17 +134,19 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		}
 	})
 
-	t.Run("bind_keyboard_rtl_vertical_semantics_and_sanitize", func(t *testing.T) {
+	t.Run("controlled_keyboard_rtl_vertical_semantics_and_sanitize", func(t *testing.T) {
 		t.Parallel()
-		bound := core.NewState(float32(50))
+		val := core.NewState(float32(50))
+		disabled := core.NewState(false)
 		var ends []float32
 		h := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
 				return core.Column(
-					widgets.Slider(0, 0, 100).
-						ID("sl-bind").
-						Bind(bound).
+					widgets.Slider(val.Get(cx), 0, 100).
+						ID("sl-ctrl").
+						Disabled(disabled.Get(cx)).
 						Style(core.NewStyle().Width(200).Build()).
+						OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
 						OnChangeEnd(func(_ *core.Cx, v float32) { ends = append(ends, v) }).
 						Element(),
 					widgets.Slider(float32(math.NaN()), 10, 5).
@@ -168,52 +170,76 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		)
 		defer h.Close()
 
-		// Focus bound slider.
+		// Focus controlled slider.
 		h.Press(core.KeyTab)
 		// Continuous mode arrow moves 1%; in RTL Left increments to 51.
 		h.Press(core.KeyLeft)
 		h.Frame()
-		if bound.Peek() != 51 {
-			t.Fatalf("RTL Left bound = %v, want 51", bound.Peek())
+		if val.Peek() != 51 {
+			t.Fatalf("RTL Left val = %v, want 51", val.Peek())
 		}
 		// PageUp adds 10% -> 61.
 		h.Press(core.KeyPageUp)
 		h.Frame()
-		if bound.Peek() != 61 {
-			t.Fatalf("PageUp bound = %v, want 61", bound.Peek())
+		if val.Peek() != 61 {
+			t.Fatalf("PageUp val = %v, want 61", val.Peek())
 		}
 		// Modified key is ignored.
 		h.Press(core.KeyRight, core.ModifierShift)
 		h.Frame()
-		if bound.Peek() != 61 {
-			t.Fatalf("Shift+Right mutated slider to %v", bound.Peek())
+		if val.Peek() != 61 {
+			t.Fatalf("Shift+Right mutated slider to %v", val.Peek())
 		}
 		// Home / End.
 		h.Press(core.KeyEnd)
 		h.Frame()
-		if bound.Peek() != 100 {
-			t.Fatalf("End bound = %v, want 100", bound.Peek())
+		if val.Peek() != 100 {
+			t.Fatalf("End val = %v, want 100", val.Peek())
 		}
 		h.Press(core.KeyHome)
 		h.Frame()
-		if bound.Peek() != 0 {
-			t.Fatalf("Home bound = %v, want 0", bound.Peek())
+		if val.Peek() != 0 {
+			t.Fatalf("Home val = %v, want 0", val.Peek())
 		}
 
 		// Semantic actions.
-		if !h.PerformAction("sl-bind", "increment", "") || bound.Peek() != 1 {
-			t.Fatalf("semantic increment bound = %v", bound.Peek())
+		if !h.PerformAction("sl-ctrl", "increment", "") || val.Peek() != 1 {
+			t.Fatalf("semantic increment val = %v", val.Peek())
 		}
-		if !h.PerformAction("sl-bind", "decrement", "") || bound.Peek() != 0 {
-			t.Fatalf("semantic decrement bound = %v", bound.Peek())
+		if !h.PerformAction("sl-ctrl", "decrement", "") || val.Peek() != 0 {
+			t.Fatalf("semantic decrement val = %v", val.Peek())
 		}
-		if !h.PerformAction("sl-bind", "set_value", "42") || bound.Peek() != 42 {
-			t.Fatalf("semantic set_value bound = %v, want 42", bound.Peek())
+		if !h.PerformAction("sl-ctrl", "set_value", "42") || val.Peek() != 42 {
+			t.Fatalf("semantic set_value val = %v, want 42", val.Peek())
 		}
 		// Non-numeric set_value is ignored.
-		_ = h.PerformAction("sl-bind", "set_value", "not-a-number")
-		if bound.Peek() != 42 {
-			t.Fatalf("invalid set_value changed bound to %v", bound.Peek())
+		_ = h.PerformAction("sl-ctrl", "set_value", "not-a-number")
+		if val.Peek() != 42 {
+			t.Fatalf("invalid set_value changed val to %v", val.Peek())
+		}
+
+		// Reject second primary pointer during active drag and finish once when disabled mid-drag.
+		sl, ok := h.Find("sl-ctrl")
+		if !ok {
+			t.Fatal("sl-ctrl not found")
+		}
+		r := sl.Bounds()
+		cy := r.Y + r.Height/2
+		endsBefore := len(ends)
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, Primary: true, PointerID: 1,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 40, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, Primary: true, PointerID: 2,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 160, Y: cy},
+		})
+		disabled.Set(true)
+		h.Frame()
+		if len(ends) != endsBefore+1 {
+			t.Fatalf("mid-drag disable ends = %d, want %d", len(ends), endsBefore+1)
 		}
 
 		// NaN / inverted range clamps cleanly to lo=10, hi=10.
@@ -226,7 +252,7 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		}
 
 		var nilSlider *widgets.SliderElement
-		if nilSlider.Bind(nil).Step(1).Vertical().OnChange(nil).OnChangeEnd(nil).Disabled(true).
+		if nilSlider.Step(1).Vertical().OnChange(nil).OnChangeEnd(nil).Disabled(true).
 			ReadOnly(true).Invalid(true).Label("x").Style().Paint(core.PaintBindings{}).Ref(nil).
 			Private().ID("x").ScopeID("s").Key("k").GlobalKey(core.NewGlobalKey()).Element() != nil {
 			t.Fatal("nil SliderElement must stay nil")

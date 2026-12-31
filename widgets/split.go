@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	splitDividerSize float32 = 6
-	splitKeyStep     float32 = 10
+	splitDividerSize   float32 = 6
+	splitKeyStep       float32 = 10
+	splitAutoKeyPrefix         = "\x00split-idx:"
 )
 
 type paneSizeKind uint8
@@ -17,54 +18,50 @@ type paneSizeKind uint8
 const (
 	paneKindFlex paneSizeKind = iota
 	paneKindFixed
-	paneKindRatio
 )
 
 // PaneElement configures one pane inside a SplitView.
 type PaneElement struct {
-	id            string
-	key           string
-	content       core.Element
-	label         string
-	kind          paneSizeKind
-	value         float32
-	minSize       float32
-	maxSize       float32
-	hasMaxSize    bool
-	minRatio      float32
-	hasMinRatio   bool
-	maxRatio      float32
-	hasMaxRatio   bool
-	onResize      func(*core.Cx, float32)
-	onResizeEnd   func(*core.Cx, float32)
-	collapsible   bool
-	collapsed     bool
-	hasCollapsed  bool
-	onCollapse    func(*core.Cx, bool)
-	hasOnCollapse bool
+	id           string
+	key          string
+	content      core.Element
+	label        string
+	kind         paneSizeKind
+	value        float32
+	minSize      float32
+	maxSize      float32
+	hasMaxSize   bool
+	onResize     func(*core.Cx, float32)
+	onResizeEnd  func(*core.Cx, float32)
+	collapsible  bool
+	collapsed    bool
+	hasCollapsed bool
+	onCollapse   func(*core.Cx, bool)
 }
 
 type paneProps struct {
-	id            string
-	key           string
-	content       core.Element
-	hasContent    bool
-	label         string
-	kind          paneSizeKind
-	value         float32
-	minSize       float32
-	maxSize       float32
-	hasMaxSize    bool
-	minRatio      float32
-	hasMinRatio   bool
-	maxRatio      float32
-	hasMaxRatio   bool
-	onResize      func(*core.Cx, float32)
-	onResizeEnd   func(*core.Cx, float32)
-	collapsible   bool
-	collapsed     bool
-	onCollapse    func(*core.Cx, bool)
-	hasOnCollapse bool
+	id          string
+	key         string
+	content     core.Element
+	hasContent  bool
+	label       string
+	kind        paneSizeKind
+	value       float32
+	minSize     float32
+	maxSize     float32
+	hasMaxSize  bool
+	onResize    func(*core.Cx, float32)
+	onResizeEnd func(*core.Cx, float32)
+	collapsible bool
+	collapsed   bool
+	onCollapse  func(*core.Cx, bool)
+}
+
+func (p *paneProps) maxPx() float32 {
+	if p.hasMaxSize {
+		return p.maxSize
+	}
+	return float32(math.Inf(1))
 }
 
 // Pane creates a flexible pane builder with default weight 1.
@@ -95,7 +92,7 @@ func (p *PaneElement) Key(key string) *PaneElement {
 	return p
 }
 
-// Size sets a fixed size in logical pixels (last of Size/Flex/Ratio wins).
+// Size sets a fixed size in logical pixels (last of Size/Flex wins).
 func (p *PaneElement) Size(px float32) *PaneElement {
 	if p == nil {
 		return nil
@@ -105,24 +102,13 @@ func (p *PaneElement) Size(px float32) *PaneElement {
 	return p
 }
 
-// Flex sets a relative flex weight (default 1; last of Size/Flex/Ratio wins).
+// Flex sets a relative flex weight (default 1; last of Size/Flex wins).
 func (p *PaneElement) Flex(weight float32) *PaneElement {
 	if p == nil {
 		return nil
 	}
 	p.kind = paneKindFlex
 	p.value = max(float32(0), sanitizeFinite(weight))
-	return p
-}
-
-// Ratio sets a proportional weight in [0, 1] whose OnResize callback reports
-// the pane's share of the adjacent pair's main-axis span.
-func (p *PaneElement) Ratio(ratio float32) *PaneElement {
-	if p == nil {
-		return nil
-	}
-	p.kind = paneKindRatio
-	p.value = clamp01(sanitizeFinite(ratio))
 	return p
 }
 
@@ -145,28 +131,9 @@ func (p *PaneElement) MaxSize(px float32) *PaneElement {
 	return p
 }
 
-// MinRatio sets the minimum share [0, 1] of the adjacent pair's main-axis span.
-func (p *PaneElement) MinRatio(ratio float32) *PaneElement {
-	if p == nil {
-		return nil
-	}
-	p.minRatio = clamp01(sanitizeFinite(ratio))
-	p.hasMinRatio = true
-	return p
-}
-
-// MaxRatio sets the maximum share [0, 1] of the adjacent pair's main-axis span.
-func (p *PaneElement) MaxRatio(ratio float32) *PaneElement {
-	if p == nil {
-		return nil
-	}
-	p.maxRatio = clamp01(sanitizeFinite(ratio))
-	p.hasMaxRatio = true
-	return p
-}
-
 // OnResize switches the pane into controlled resize mode. Fixed panes report
-// logical pixels; flexible panes report weight; ratio panes report pair share.
+// logical pixels; flexible panes report weight when more than one flexible pane
+// exists.
 func (p *PaneElement) OnResize(fn func(*core.Cx, float32)) *PaneElement {
 	if p == nil {
 		return nil
@@ -185,7 +152,7 @@ func (p *PaneElement) OnResizeEnd(fn func(*core.Cx, float32)) *PaneElement {
 }
 
 // Collapsible allows a fixed pane to collapse when dragged below half of MinSize
-// or toggled via Enter on its divider.
+// (or below 0 when MinSize is 0) or toggled via Enter on its divider.
 func (p *PaneElement) Collapsible() *PaneElement {
 	if p == nil {
 		return nil
@@ -210,7 +177,6 @@ func (p *PaneElement) OnCollapse(fn func(*core.Cx, bool)) *PaneElement {
 		return nil
 	}
 	p.onCollapse = fn
-	p.hasOnCollapse = fn != nil
 	return p
 }
 
@@ -231,30 +197,25 @@ func (p *PaneElement) freeze(idx int) paneProps {
 		if p.id != "" {
 			key = p.id
 		} else {
-			key = strconv.Itoa(idx)
+			key = splitAutoKeyPrefix + strconv.Itoa(idx)
 		}
 	}
 	return paneProps{
-		id:            p.id,
-		key:           key,
-		content:       content,
-		hasContent:    hasContent,
-		label:         p.label,
-		kind:          p.kind,
-		value:         p.value,
-		minSize:       p.minSize,
-		maxSize:       p.maxSize,
-		hasMaxSize:    p.hasMaxSize,
-		minRatio:      p.minRatio,
-		hasMinRatio:   p.hasMinRatio,
-		maxRatio:      p.maxRatio,
-		hasMaxRatio:   p.hasMaxRatio,
-		onResize:      p.onResize,
-		onResizeEnd:   p.onResizeEnd,
-		collapsible:   p.collapsible && p.kind == paneKindFixed,
-		collapsed:     p.collapsed,
-		onCollapse:    p.onCollapse,
-		hasOnCollapse: p.hasOnCollapse,
+		id:          p.id,
+		key:         key,
+		content:     content,
+		hasContent:  hasContent,
+		label:       p.label,
+		kind:        p.kind,
+		value:       p.value,
+		minSize:     p.minSize,
+		maxSize:     p.maxSize,
+		hasMaxSize:  p.hasMaxSize,
+		onResize:    p.onResize,
+		onResizeEnd: p.onResizeEnd,
+		collapsible: p.collapsible && p.kind == paneKindFixed,
+		collapsed:   p.collapsed,
+		onCollapse:  p.onCollapse,
 	}
 }
 
@@ -382,25 +343,22 @@ type splitPaneMemory struct {
 	kind             paneSizeKind
 	value            float32
 	hasValue         bool
+	lastPx           float32
 	savedCollapse    bool
 	hasSavedCollapse bool
 }
 
-type splitDragSession struct {
-	active      bool
-	seq         uint64
-	handle      core.CaptureHandle
-	pointerID   core.PointerID
-	dividerIdx  int
-	primaryIdx  int
-	neighborIdx int
+type splitDragState struct {
+	session     pointerDragSession
+	dividerKey  string
+	primaryKey  string
+	neighborKey string
 	vertical    bool
 	reverse     bool
 	startPos    float32
 	startPx     [2]float32
 	startVal    [2]float32
 	lastVal     [2]float32
-	collapsed   bool
 	weightPerPx float64
 }
 
@@ -409,8 +367,7 @@ type splitComp struct {
 	version  *core.State[uint64]
 	panes    map[string]splitPaneMemory
 	paneRefs map[string]*core.Ref
-	dragSeq  uint64
-	drag     splitDragSession
+	drag     splitDragState
 }
 
 func newSplitComp(ic *core.InitContext, props core.ReadSource[splitViewProps]) *splitComp {
@@ -420,7 +377,8 @@ func newSplitComp(ic *core.InitContext, props core.ReadSource[splitViewProps]) *
 		panes:    make(map[string]splitPaneMemory),
 		paneRefs: make(map[string]*core.Ref),
 	}
-	c.syncInitialPaneMemory(props.Peek().panes)
+	initProps := props.Peek()
+	c.syncInitialPaneMemory(initProps.panes)
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
 		c.syncInitialPaneMemory(p.panes)
@@ -429,8 +387,10 @@ func newSplitComp(ic *core.InitContext, props core.ReadSource[splitViewProps]) *
 	return c
 }
 
+// syncInitialPaneMemory records first-seen values and prunes stale refs while
+// keeping c.panes entries for temporarily absent panes until unmount (M1c-DE3).
 func (c *splitComp) syncInitialPaneMemory(panes []paneProps) {
-	if len(c.paneRefs) > len(panes) || len(c.panes) > len(panes) {
+	if len(c.paneRefs) > len(panes) {
 		keep := make(map[string]struct{}, len(panes))
 		for i := range panes {
 			keep[panes[i].key] = struct{}{}
@@ -438,11 +398,6 @@ func (c *splitComp) syncInitialPaneMemory(panes []paneProps) {
 		for k := range c.paneRefs {
 			if _, ok := keep[k]; !ok {
 				delete(c.paneRefs, k)
-			}
-		}
-		for k := range c.panes {
-			if _, ok := keep[k]; !ok {
-				delete(c.panes, k)
 			}
 		}
 	}
@@ -476,11 +431,7 @@ func (c *splitComp) paneRef(cx *core.Cx, key string) *core.Ref {
 	return ref
 }
 
-func (c *splitComp) readPaneMemory(pane paneProps) (value float32, closed bool) {
-	return c.effectiveValue(pane), c.isCollapsed(pane)
-}
-
-func (c *splitComp) effectiveValue(pane paneProps) float32 {
+func (c *splitComp) effectiveValue(pane *paneProps) float32 {
 	if pane.onResize != nil {
 		return pane.value
 	}
@@ -490,7 +441,7 @@ func (c *splitComp) effectiveValue(pane paneProps) float32 {
 	return pane.value
 }
 
-func (c *splitComp) isCollapsed(pane paneProps) bool {
+func (c *splitComp) isCollapsed(pane *paneProps) bool {
 	if !pane.collapsible {
 		return false
 	}
@@ -503,7 +454,40 @@ func (c *splitComp) isCollapsed(pane paneProps) bool {
 	return pane.collapsed
 }
 
-func splitTrailingPrimary(left, right paneProps, flexSeen, flexCount int) bool {
+func countFlexPanes(p *splitViewProps) int {
+	n := 0
+	for i := range p.panes {
+		if p.panes[i].kind != paneKindFixed {
+			n++
+		}
+	}
+	return n
+}
+
+func shouldReportPane(pane *paneProps, flexCount int) bool {
+	return pane.kind == paneKindFixed || flexCount > 1
+}
+
+func resolveActivePair(p *splitViewProps, primaryKey, neighborKey string) (primaryIdx, neighborIdx int, ok bool) {
+	if p.disabled {
+		return -1, -1, false
+	}
+	primaryIdx, neighborIdx = -1, -1
+	for i := range p.panes {
+		switch p.panes[i].key {
+		case primaryKey:
+			primaryIdx = i
+		case neighborKey:
+			neighborIdx = i
+		}
+	}
+	if primaryIdx < 0 || neighborIdx < 0 {
+		return -1, -1, false
+	}
+	return primaryIdx, neighborIdx, true
+}
+
+func splitTrailingPrimary(left, right *paneProps, flexSeen, flexCount int) bool {
 	switch {
 	case right.kind != paneKindFixed:
 		return false
@@ -530,101 +514,165 @@ func splitAxisDim(sz core.Size, vertical bool) float32 {
 	return sz.Width
 }
 
-func splitPairBounds(primary, neighbor paneProps, total float32) (lo, hi float32) {
-	lo = primary.minSize
-	if primary.hasMinRatio && total > 0 {
-		lo = max(lo, primary.minRatio*total)
+func splitPairBounds(primary, neighbor *paneProps, total float32, neighborClosed bool) (lo, hi float32) {
+	minOther, maxOther := neighbor.minSize, neighbor.maxPx()
+	if neighborClosed {
+		minOther, maxOther = 0, 0
 	}
-	hi = total - neighbor.minSize
-	if primary.hasMaxSize {
-		hi = min(hi, primary.maxSize)
-	}
-	if primary.hasMaxRatio && total > 0 {
-		hi = min(hi, primary.maxRatio*total)
-	}
-	if neighbor.hasMaxSize {
-		lo = max(lo, total-neighbor.maxSize)
-	}
-	if neighbor.hasMaxRatio && total > 0 {
-		lo = max(lo, total-neighbor.maxRatio*total)
-	}
-	if hi < lo {
-		hi = lo
-	}
-	return lo, hi
+	return max(primary.minSize, total-maxOther), min(primary.maxPx(), total-minOther)
 }
 
-func (c *splitComp) samplePairPx(cx *core.Cx, primary, neighbor paneProps, vertical bool) ([2]float32, bool) {
-	rb0, ok0 := cx.NodeBounds(c.paneRef(cx, primary.key).NodeID())
-	rb1, ok1 := cx.NodeBounds(c.paneRef(cx, neighbor.key).NodeID())
+func (c *splitComp) samplePanePx(cx *core.Cx, key string, vertical bool) (float32, bool) {
+	ref := c.paneRefs[key]
+	if ref == nil {
+		return 0, false
+	}
+	rb, ok := cx.NodeBounds(ref.NodeID())
+	if !ok {
+		return 0, false
+	}
+	return splitAxisDim(core.Size{Width: rb.Width, Height: rb.Height}, vertical), true
+}
+
+func (c *splitComp) samplePairPx(cx *core.Cx, primary, neighbor *paneProps, vertical bool) ([2]float32, bool) {
+	p0, ok0 := c.samplePanePx(cx, primary.key, vertical)
+	p1, ok1 := c.samplePanePx(cx, neighbor.key, vertical)
 	if !ok0 || !ok1 {
 		return [2]float32{}, false
 	}
-	return [2]float32{
-		splitAxisDim(core.Size{Width: rb0.Width, Height: rb0.Height}, vertical),
-		splitAxisDim(core.Size{Width: rb1.Width, Height: rb1.Height}, vertical),
-	}, true
+	return [2]float32{p0, p1}, true
 }
 
-func splitComputeNextValues(
-	primary, neighbor paneProps,
+func paneIsFree(pane *paneProps, value, px float32) bool {
+	return pane.kind != paneKindFixed && value > 0 && px > pane.minSize && px < pane.maxPx()
+}
+
+func (c *splitComp) sampleWeightPerPx(
+	cx *core.Cx,
+	p *splitViewProps,
+	primaryIdx, neighborIdx int,
 	startPx, startVal [2]float32,
-	targetPx float32,
+) float64 {
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
+	if primary.kind == paneKindFixed && neighbor.kind == paneKindFixed {
+		return 0
+	}
+	var pairWeight, pairPx float64
+	if primary.kind != paneKindFixed {
+		pairWeight += float64(startVal[0])
+		pairPx += float64(startPx[0])
+	}
+	if neighbor.kind != paneKindFixed {
+		pairWeight += float64(startVal[1])
+		pairPx += float64(startPx[1])
+	}
+	if paneIsFree(primary, startVal[0], startPx[0]) && paneIsFree(neighbor, startVal[1], startPx[1]) && pairPx > 0 {
+		return pairWeight / pairPx
+	}
+
+	var freeWeight, freePx, totalWeight, totalPx float64
+	for i := range p.panes {
+		pane := &p.panes[i]
+		if pane.kind == paneKindFixed {
+			continue
+		}
+		px, ok := c.samplePanePx(cx, pane.key, p.vertical)
+		if !ok {
+			continue
+		}
+		val := c.effectiveValue(pane)
+		totalWeight += float64(val)
+		totalPx += float64(px)
+		if paneIsFree(pane, val, px) {
+			freeWeight += float64(val)
+			freePx += float64(px)
+		}
+	}
+	switch {
+	case freePx > 0:
+		return freeWeight / freePx
+	case pairPx > 0:
+		return pairWeight / pairPx
+	case totalPx > 0:
+		return totalWeight / totalPx
+	default:
+		return 0
+	}
+}
+
+func (c *splitComp) otherPositiveWeight(p *splitViewProps, primaryKey, neighborKey string) bool {
+	for i := range p.panes {
+		pane := &p.panes[i]
+		if pane.kind == paneKindFixed || pane.key == primaryKey || pane.key == neighborKey {
+			continue
+		}
+		if c.effectiveValue(pane) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *splitComp) computeNextPairValues(
+	p *splitViewProps,
+	primary, neighbor *paneProps,
+	startPx, startVal [2]float32,
+	targetPx, lo, hi float32,
 	weightPerPx float64,
-) (next [2]float32, clampedPx float32) {
+	flexCount int,
+) [2]float32 {
 	total := startPx[0] + startPx[1]
-	lo, hi := splitPairBounds(primary, neighbor, total)
-	clampedPx = clampSliderValue(targetPx, lo, hi)
-	deltaPx := clampedPx - startPx[0]
-	next = startVal
-	switch primary.kind {
-	case paneKindFixed:
-		next[0] = clampedPx
-	case paneKindRatio:
-		if total > 0 {
-			next[0] = clamp01(clampedPx / total)
+	clampedPx := clampSliderValue(targetPx, lo, hi)
+	moved := clampedPx != startPx[0]
+	next := startVal
+	if moved {
+		pairPx := [2]float32{clampedPx, max(float32(0), total-clampedPx)}
+		pair := [2]*paneProps{primary, neighbor}
+		bothFixed := primary.kind == paneKindFixed && neighbor.kind == paneKindFixed
+		for i := range 2 {
+			if !shouldReportPane(pair[i], flexCount) {
+				continue
+			}
+			switch {
+			case bothFixed:
+				next[i] = pairPx[i]
+			case pair[i].kind == paneKindFixed:
+				next[i] = pairPx[i]
+			case weightPerPx > 0:
+				next[i] = float32(min(math.MaxFloat32, float64(pairPx[i])*weightPerPx))
+			}
 		}
-	default:
-		next[0] = max(float32(0), float32(float64(startVal[0])+float64(deltaPx)*weightPerPx))
-	}
-	switch neighbor.kind {
-	case paneKindFixed:
-		next[1] = max(float32(0), total-clampedPx)
-	case paneKindRatio:
-		if total > 0 {
-			next[1] = clamp01((total - clampedPx) / total)
+		// Keep at least one positive flexible weight so freed space keeps a recipient.
+		for i := range 2 {
+			other := 1 - i
+			if pair[i].kind != paneKindFixed && startVal[i] > 0 && next[i] == 0 &&
+				(pair[other].kind == paneKindFixed || next[other] == 0) &&
+				!c.otherPositiveWeight(p, primary.key, neighbor.key) {
+				next[i] = startVal[i]
+				break
+			}
 		}
-	default:
-		next[1] = max(float32(0), float32(float64(startVal[1])-float64(deltaPx)*weightPerPx))
 	}
-	return next, clampedPx
+	return next
 }
 
-func splitWeightPerPx(startPx, startVal [2]float32, primary, neighbor paneProps) float64 {
-	if primary.kind == paneKindFlex && startPx[0] > 0 && startVal[0] > 0 {
-		return float64(startVal[0]) / float64(startPx[0])
+func (c *splitComp) reportPaneValue(cx *core.Cx, pane *paneProps, flexCount int, prevVal, nextVal float32) {
+	if !shouldReportPane(pane, flexCount) || nextVal == prevVal {
+		return
 	}
-	if neighbor.kind == paneKindFlex && startPx[1] > 0 && startVal[1] > 0 {
-		return float64(startVal[1]) / float64(startPx[1])
-	}
-	return 1
-}
-
-func (c *splitComp) applyPaneValue(cx *core.Cx, pane paneProps, nextVal float32) {
 	if pane.onResize != nil {
 		pane.onResize(cx, nextVal)
 		return
 	}
 	m := c.panes[pane.key]
-	if m.value != nextVal || !m.hasValue {
-		m.value = nextVal
-		m.hasValue = true
-		c.panes[pane.key] = m
-		c.bump()
-	}
+	m.value = nextVal
+	m.hasValue = true
+	c.panes[pane.key] = m
+	c.bump()
 }
 
-func (c *splitComp) setCollapse(cx *core.Cx, pane paneProps, collapsed bool) {
+func (c *splitComp) setCollapse(cx *core.Cx, pane *paneProps, collapsed bool) {
 	if !pane.collapsible {
 		return
 	}
@@ -641,102 +689,125 @@ func (c *splitComp) setCollapse(cx *core.Cx, pane paneProps, collapsed bool) {
 	}
 }
 
-func (c *splitComp) resetPair(cx *core.Cx, primary, neighbor paneProps) {
+func (c *splitComp) emitPairResizeEnd(cx *core.Cx, p *splitViewProps, primaryKey, neighborKey string, vals [2]float32) {
+	primaryIdx, neighborIdx, ok := resolveActivePair(p, primaryKey, neighborKey)
+	if !ok {
+		return
+	}
+	flexCount := countFlexPanes(p)
+	pair := [2]*paneProps{&p.panes[primaryIdx], &p.panes[neighborIdx]}
+	for i := range 2 {
+		if shouldReportPane(pair[i], flexCount) && pair[i].onResizeEnd != nil {
+			pair[i].onResizeEnd(cx, vals[i])
+		}
+	}
+}
+
+func (c *splitComp) resetPair(cx *core.Cx, p *splitViewProps, primaryIdx, neighborIdx int) {
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
 	if primary.collapsible && c.isCollapsed(primary) {
 		c.setCollapse(cx, primary, false)
 	}
-	pm := c.panes[primary.key]
-	initVal := primary.value
-	if pm.initialized {
-		initVal = pm.initialValue
-	}
-	c.applyPaneValue(cx, primary, initVal)
-	if neighbor.kind == paneKindRatio {
-		if nm := c.panes[neighbor.key]; nm.initialized {
-			c.applyPaneValue(cx, neighbor, nm.initialValue)
+	flexCount := countFlexPanes(p)
+	pair := [2]*paneProps{primary, neighbor}
+	var resetVals [2]float32
+	for i := range 2 {
+		curVal := c.effectiveValue(pair[i])
+		initVal := curVal
+		if m := c.panes[pair[i].key]; m.initialized {
+			initVal = m.initialValue
 		}
+		resetVals[i] = initVal
+		c.reportPaneValue(cx, pair[i], flexCount, curVal, initVal)
 	}
-	if primary.onResizeEnd != nil {
-		primary.onResizeEnd(cx, initVal)
-	}
+	c.emitPairResizeEnd(cx, p, primary.key, neighbor.key, resetVals)
+}
+
+func (c *splitComp) recordPanePx(key string, px float32) {
+	m := c.panes[key]
+	m.lastPx = px
+	c.panes[key] = m
 }
 
 func (c *splitComp) applyAdjustment(
 	cx *core.Cx,
 	p *splitViewProps,
 	primaryIdx, neighborIdx int,
-	startPx, startVal [2]float32,
+	startPx, startVal, lastVal [2]float32,
 	weightPerPx float64,
 	targetPx float32,
 	allowSnapCollapse bool,
-) ([2]float32, bool) {
-	primary := p.panes[primaryIdx]
-	neighbor := p.panes[neighborIdx]
-	if allowSnapCollapse && primary.collapsible && primary.minSize > 0 {
-		closed := c.isCollapsed(primary)
-		if !closed && targetPx < primary.minSize/2 {
+) [2]float32 {
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
+	flexCount := countFlexPanes(p)
+	total := startPx[0] + startPx[1]
+	lo, hi := splitPairBounds(primary, neighbor, total, c.isCollapsed(neighbor))
+	closed := c.isCollapsed(primary)
+
+	if allowSnapCollapse && primary.collapsible {
+		threshold := primary.minSize / 2
+		if !closed && targetPx < threshold {
+			c.reportPaneValue(cx, primary, flexCount, lastVal[0], startVal[0])
+			c.reportPaneValue(cx, neighbor, flexCount, lastVal[1], startVal[1])
 			c.setCollapse(cx, primary, true)
-			return startVal, true
+			return startVal
 		}
-		if closed && targetPx >= primary.minSize/2 {
+		if closed && targetPx > threshold && lo <= hi {
 			c.setCollapse(cx, primary, false)
-			return startVal, false
-		}
-		if closed {
-			return startVal, true
+			closed = false
 		}
 	}
-	next, _ := splitComputeNextValues(primary, neighbor, startPx, startVal, targetPx, weightPerPx)
-	c.applyPaneValue(cx, primary, next[0])
-	if primary.kind != paneKindFixed && neighbor.kind != paneKindFixed {
-		c.applyPaneValue(cx, neighbor, next[1])
+	// Collapsed panes or infeasible bounds never rewrite remembered sizes.
+	if closed || lo > hi {
+		return lastVal
 	}
-	return next, false
+	clampedPx := clampSliderValue(targetPx, lo, hi)
+	c.recordPanePx(primary.key, clampedPx)
+	c.recordPanePx(neighbor.key, max(float32(0), total-clampedPx))
+	next := c.computeNextPairValues(p, primary, neighbor, startPx, startVal, targetPx, lo, hi, weightPerPx, flexCount)
+	c.reportPaneValue(cx, primary, flexCount, lastVal[0], next[0])
+	c.reportPaneValue(cx, neighbor, flexCount, lastVal[1], next[1])
+	return next
+}
+
+func (c *splitComp) finishDrag(cx *core.Cx, p *splitViewProps, emitEnd bool) {
+	primaryKey, neighborKey, lastVal := c.drag.primaryKey, c.drag.neighborKey, c.drag.lastVal
+	c.drag.session.finish()
+	c.drag.dividerKey = ""
+	c.bump()
+	if emitEnd {
+		c.emitPairResizeEnd(cx, p, primaryKey, neighborKey, lastVal)
+	}
 }
 
 func (c *splitComp) handleLost(cx *core.Cx, tok uint64) {
-	if !c.drag.active || c.drag.seq != tok {
+	if !c.drag.session.matchesToken(tok) {
 		return
 	}
-	snap := c.drag
-	c.drag = splitDragSession{}
 	p := c.props.Peek()
-	c.emitResizeEnd(cx, &p, snap.primaryIdx, snap.neighborIdx, snap.lastVal)
-}
-
-func (c *splitComp) emitResizeEnd(cx *core.Cx, p *splitViewProps, primaryIdx, neighborIdx int, vals [2]float32) {
-	if primaryIdx >= 0 && primaryIdx < len(p.panes) {
-		if fn := p.panes[primaryIdx].onResizeEnd; fn != nil {
-			fn(cx, vals[0])
-		}
-	}
-	if neighborIdx >= 0 && neighborIdx < len(p.panes) {
-		primary := p.panes[primaryIdx]
-		neighbor := p.panes[neighborIdx]
-		if primary.kind != paneKindFixed && neighbor.kind != paneKindFixed && neighbor.onResizeEnd != nil {
-			neighbor.onResizeEnd(cx, vals[1])
-		}
-	}
-}
-
-func (p *splitViewProps) validActivePair(primaryIdx, neighborIdx int) bool {
-	return !p.disabled && primaryIdx >= 0 && neighborIdx >= 0 &&
-		primaryIdx < len(p.panes) && neighborIdx < len(p.panes)
+	c.finishDrag(cx, &p, true)
 }
 
 func (c *splitComp) handleDividerPointer(
 	cx *core.Cx,
 	ev core.PointerEvent,
-	dividerIdx, primaryIdx, neighborIdx int,
+	dividerKey, primaryKey, neighborKey string,
 	reverse bool,
 ) bool {
 	p := c.props.Peek()
-	if !p.validActivePair(primaryIdx, neighborIdx) {
+	primaryIdx, neighborIdx, ok := resolveActivePair(&p, primaryKey, neighborKey)
+	if !ok {
+		if c.drag.session.matchesPointer(ev) {
+			c.finishDrag(cx, &p, false)
+			return true
+		}
 		return false
 	}
 	switch ev.Phase {
 	case core.PointerDown:
-		return c.handlePointerDown(cx, ev, &p, dividerIdx, primaryIdx, neighborIdx, reverse)
+		return c.handlePointerDown(cx, ev, &p, dividerKey, primaryIdx, neighborIdx, reverse)
 	case core.PointerMove:
 		return c.handlePointerMove(cx, ev, &p)
 	case core.PointerUp:
@@ -752,145 +823,136 @@ func (c *splitComp) handlePointerDown(
 	cx *core.Cx,
 	ev core.PointerEvent,
 	p *splitViewProps,
-	dividerIdx, primaryIdx, neighborIdx int,
+	dividerKey string,
+	primaryIdx, neighborIdx int,
 	reverse bool,
 ) bool {
-	if !shouldStartPrimaryDrag(ev, p.disabled, false) {
+	if !shouldStartPrimaryDrag(ev, p.disabled, false) || c.drag.session.active {
 		return false
 	}
-	primary := p.panes[primaryIdx]
-	neighbor := p.panes[neighborIdx]
 	if ev.Clicks >= 2 {
-		c.resetPair(cx, primary, neighbor)
+		c.resetPair(cx, p, primaryIdx, neighborIdx)
 		return true
 	}
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
 	startPx, ok := c.samplePairPx(cx, primary, neighbor, p.vertical)
 	if !ok {
 		return false
 	}
-	startVal := [2]float32{c.effectiveValue(primary), c.effectiveValue(neighbor)}
-	c.dragSeq++
-	tok := c.dragSeq
-	h := cx.CapturePointer(ev.Target, ev.PointerID, func(ecx *core.Cx) {
-		c.handleLost(ecx, tok)
-	})
-	if !h.Valid() {
+	if !c.drag.session.begin(cx, ev, c.handleLost) {
 		return false
 	}
-	c.drag = splitDragSession{
-		active:      true,
-		seq:         tok,
-		handle:      h,
-		pointerID:   ev.PointerID,
-		dividerIdx:  dividerIdx,
-		primaryIdx:  primaryIdx,
-		neighborIdx: neighborIdx,
-		vertical:    p.vertical,
-		reverse:     reverse,
-		startPos:    splitAxisVal(ev.Position, p.vertical),
-		startPx:     startPx,
-		startVal:    startVal,
-		lastVal:     startVal,
-		collapsed:   c.isCollapsed(primary),
-		weightPerPx: splitWeightPerPx(startPx, startVal, primary, neighbor),
-	}
+	startVal := [2]float32{c.effectiveValue(primary), c.effectiveValue(neighbor)}
+	c.drag.dividerKey = dividerKey
+	c.drag.primaryKey = primary.key
+	c.drag.neighborKey = neighbor.key
+	c.drag.vertical = p.vertical
+	c.drag.reverse = reverse
+	c.drag.startPos = splitAxisVal(ev.Position, p.vertical)
+	c.drag.startPx = startPx
+	c.drag.startVal = startVal
+	c.drag.lastVal = startVal
+	c.drag.weightPerPx = c.sampleWeightPerPx(cx, p, primaryIdx, neighborIdx, startPx, startVal)
 	c.bump()
 	return true
 }
 
 func (c *splitComp) handlePointerMove(cx *core.Cx, ev core.PointerEvent, p *splitViewProps) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.session.matchesPointer(ev) {
 		return false
+	}
+	primaryIdx, neighborIdx, ok := resolveActivePair(p, c.drag.primaryKey, c.drag.neighborKey)
+	if !ok {
+		c.finishDrag(cx, p, false)
+		return true
 	}
 	delta := splitAxisVal(ev.Position, c.drag.vertical) - c.drag.startPos
 	if c.drag.reverse {
 		delta = -delta
 	}
-	next, collapsed := c.applyAdjustment(
+	c.drag.lastVal = c.applyAdjustment(
 		cx, p,
-		c.drag.primaryIdx, c.drag.neighborIdx,
-		c.drag.startPx, c.drag.startVal,
+		primaryIdx, neighborIdx,
+		c.drag.startPx, c.drag.startVal, c.drag.lastVal,
 		c.drag.weightPerPx,
 		c.drag.startPx[0]+delta,
 		true,
 	)
-	c.drag.lastVal = next
-	c.drag.collapsed = collapsed
 	return true
 }
 
 func (c *splitComp) handlePointerUp(cx *core.Cx, ev core.PointerEvent, p *splitViewProps) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID || ev.Button != core.PointerButtonPrimary {
+	if !c.drag.session.matchesPointer(ev) || ev.Button != core.PointerButtonPrimary {
 		return false
 	}
-	snap := c.drag
-	c.drag = splitDragSession{}
-	delta := splitAxisVal(ev.Position, snap.vertical) - snap.startPos
-	if snap.reverse {
+	primaryIdx, neighborIdx, ok := resolveActivePair(p, c.drag.primaryKey, c.drag.neighborKey)
+	if !ok {
+		c.finishDrag(cx, p, false)
+		return true
+	}
+	delta := splitAxisVal(ev.Position, c.drag.vertical) - c.drag.startPos
+	if c.drag.reverse {
 		delta = -delta
 	}
-	last, _ := c.applyAdjustment(
+	last := c.applyAdjustment(
 		cx, p,
-		snap.primaryIdx, snap.neighborIdx,
-		snap.startPx, snap.startVal,
-		snap.weightPerPx,
-		snap.startPx[0]+delta,
+		primaryIdx, neighborIdx,
+		c.drag.startPx, c.drag.startVal, c.drag.lastVal,
+		c.drag.weightPerPx,
+		c.drag.startPx[0]+delta,
 		true,
 	)
-	c.bump()
-	c.emitResizeEnd(cx, p, snap.primaryIdx, snap.neighborIdx, last)
+	c.drag.lastVal = last
+	c.finishDrag(cx, p, true)
 	return true
 }
 
 func (c *splitComp) handlePointerCancel(cx *core.Cx, ev core.PointerEvent, p *splitViewProps) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.session.matchesPointer(ev) {
 		return false
 	}
-	snap := c.drag
-	c.drag = splitDragSession{}
-	c.bump()
-	c.emitResizeEnd(cx, p, snap.primaryIdx, snap.neighborIdx, snap.lastVal)
+	c.finishDrag(cx, p, true)
 	return true
 }
 
-func (c *splitComp) adjustDiscrete(cx *core.Cx, primaryIdx, neighborIdx int, target func(startPx, lo, hi float32) float32) {
+func (c *splitComp) adjustDiscrete(cx *core.Cx, primaryKey, neighborKey string, target func(startPx, lo, hi float32) float32) {
 	p := c.props.Peek()
-	if !p.validActivePair(primaryIdx, neighborIdx) {
+	primaryIdx, neighborIdx, ok := resolveActivePair(&p, primaryKey, neighborKey)
+	if !ok {
 		return
 	}
-	primary := p.panes[primaryIdx]
-	neighbor := p.panes[neighborIdx]
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
+	if c.isCollapsed(primary) {
+		return
+	}
 	startPx, ok := c.samplePairPx(cx, primary, neighbor, p.vertical)
 	if !ok {
 		return
 	}
 	startVal := [2]float32{c.effectiveValue(primary), c.effectiveValue(neighbor)}
-	lo, hi := splitPairBounds(primary, neighbor, startPx[0]+startPx[1])
-	next, _ := c.applyAdjustment(
-		cx, &p,
-		primaryIdx, neighborIdx,
-		startPx, startVal,
-		splitWeightPerPx(startPx, startVal, primary, neighbor),
-		target(startPx[0], lo, hi),
-		false,
-	)
-	c.emitResizeEnd(cx, &p, primaryIdx, neighborIdx, next)
+	lo, hi := splitPairBounds(primary, neighbor, startPx[0]+startPx[1], c.isCollapsed(neighbor))
+	wpp := c.sampleWeightPerPx(cx, &p, primaryIdx, neighborIdx, startPx, startVal)
+	next := c.applyAdjustment(cx, &p, primaryIdx, neighborIdx, startPx, startVal, startVal, wpp, target(startPx[0], lo, hi), false)
+	c.emitPairResizeEnd(cx, &p, primaryKey, neighborKey, next)
 }
 
 func (c *splitComp) handleDividerKeyDown(
 	cx *core.Cx,
 	ev core.KeyEvent,
-	primaryIdx, neighborIdx int,
+	primaryKey, neighborKey string,
 	reverse bool,
 ) bool {
 	if ev.Modifiers != core.ModifierNone {
 		return false
 	}
 	p := c.props.Peek()
-	if !p.validActivePair(primaryIdx, neighborIdx) {
+	primaryIdx, _, ok := resolveActivePair(&p, primaryKey, neighborKey)
+	if !ok {
 		return false
 	}
-	primary := p.panes[primaryIdx]
+	primary := &p.panes[primaryIdx]
 	less, more := core.KeyLeft, core.KeyRight
 	if p.vertical {
 		less, more = core.KeyUp, core.KeyDown
@@ -906,25 +968,28 @@ func (c *splitComp) handleDividerKeyDown(
 		c.setCollapse(cx, primary, !closed)
 		return true
 	}
+	if closed {
+		return false
+	}
 	switch ev.Key {
 	case less:
-		c.adjustDiscrete(cx, primaryIdx, neighborIdx, func(cur, _, _ float32) float32 { return cur - splitKeyStep })
+		c.adjustDiscrete(cx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur - splitKeyStep })
 		return true
 	case more:
-		c.adjustDiscrete(cx, primaryIdx, neighborIdx, func(cur, _, _ float32) float32 { return cur + splitKeyStep })
+		c.adjustDiscrete(cx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur + splitKeyStep })
 		return true
 	case core.KeyHome:
-		c.adjustDiscrete(cx, primaryIdx, neighborIdx, func(_, lo, _ float32) float32 { return lo })
+		c.adjustDiscrete(cx, primaryKey, neighborKey, func(_, lo, _ float32) float32 { return lo })
 		return true
 	case core.KeyEnd:
-		c.adjustDiscrete(cx, primaryIdx, neighborIdx, func(_, _, hi float32) float32 { return hi })
+		c.adjustDiscrete(cx, primaryKey, neighborKey, func(_, _, hi float32) float32 { return hi })
 		return true
 	default:
 		return false
 	}
 }
 
-func (c *splitComp) buildPaneElement(cx *core.Cx, pane paneProps, value float32, closed, vertical bool, growScale float64) core.Element {
+func (c *splitComp) buildPaneElement(cx *core.Cx, pane *paneProps, value float32, closed, vertical bool, growScale float64) core.Element {
 	sb := core.NewStyle().Column().OverflowHidden()
 	effVal, minSz, maxSz, hasMax := value, pane.minSize, pane.maxSize, pane.hasMaxSize
 	if closed {
@@ -983,12 +1048,16 @@ func (c *splitComp) buildPaneElement(cx *core.Cx, pane paneProps, value float32,
 func (c *splitComp) buildDivider(
 	cx *core.Cx,
 	p *splitViewProps,
-	dividerIdx, primaryIdx, neighborIdx int,
+	leadingPane, primary, neighbor *paneProps,
 	reversed bool,
 ) core.Element {
-	primary := p.panes[primaryIdx]
 	dir := cx.LayoutDirection()
 	effReverse := reversed != (!p.vertical && dir == core.LayoutDirectionRightToLeft)
+	dividerKey := leadingPane.key + "\x00" + neighbor.key
+	if reversed {
+		dividerKey = leadingPane.key + "\x00" + primary.key
+	}
+	primaryKey, neighborKey := primary.key, neighbor.key
 
 	divSB := core.NewStyle().Shrink(0).JustifyContent(core.Center).AlignItems(core.Stretch)
 	lineSB := core.NewStyle().Background(core.ColorBorder)
@@ -1007,7 +1076,7 @@ func (c *splitComp) buildDivider(
 			divSB.Cursor(core.CursorResizeEW)
 		}
 	}
-	if c.drag.active && c.drag.dividerIdx == dividerIdx {
+	if c.drag.session.active && c.drag.dividerKey == dividerKey {
 		divSB.Background(core.ColorSelection)
 	} else if !p.disabled {
 		divSB.HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceHover) })
@@ -1016,15 +1085,16 @@ func (c *splitComp) buildDivider(
 
 	line := core.IgnorePointer(core.Div().Style(lineSB.Build()))
 	d := core.Div(line).Disabled(p.disabled).Focusable(!p.disabled).Style(divSB.Build())
-	if primary.id != "" {
-		d.ID(primary.id + "-divider")
+	// Align divider external ID with the leading pane so [Flex, Fixed, Flex] never collides.
+	if leadingPane.id != "" {
+		d.ID(leadingPane.id + "-divider")
 	}
 	if !p.disabled {
 		d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
-			return c.handleDividerPointer(ecx, ev, dividerIdx, primaryIdx, neighborIdx, effReverse)
+			return c.handleDividerPointer(ecx, ev, dividerKey, primaryKey, neighborKey, effReverse)
 		})
 		d.OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
-			return c.handleDividerKeyDown(ecx, ev, primaryIdx, neighborIdx, effReverse)
+			return c.handleDividerKeyDown(ecx, ev, primaryKey, neighborKey, effReverse)
 		})
 	}
 
@@ -1032,39 +1102,47 @@ func (c *splitComp) buildDivider(
 	if primary.label != "" {
 		sem.Label(readStrings(cx).resizePane(primary.label))
 	}
-	val := c.effectiveValue(primary)
+	semVal := c.effectiveValue(primary)
 	if c.isCollapsed(primary) {
-		val = 0
+		semVal = 0
+	} else if primary.kind != paneKindFixed {
+		semVal = c.panes[primaryKey].lastPx
 	}
-	sem.Value(formatFloat32(val))
+	sem.Value(formatFloat32(semVal))
 	if !p.disabled {
-		sem.OnIncrement(func(ecx *core.Cx) {
-			curP := c.props.Peek()
-			curPrimary := curP.panes[primaryIdx]
-			if c.isCollapsed(curPrimary) {
-				c.setCollapse(ecx, curPrimary, false)
-				return
-			}
-			c.adjustDiscrete(ecx, primaryIdx, neighborIdx, func(cur, _, _ float32) float32 { return cur + splitKeyStep })
-		})
-		sem.OnDecrement(func(ecx *core.Cx) {
-			c.adjustDiscrete(ecx, primaryIdx, neighborIdx, func(cur, _, _ float32) float32 { return cur - splitKeyStep })
-		})
-		sem.OnSetValue(func(ecx *core.Cx, raw string) {
-			if target, ok := parseSemanticFloat32(raw); ok {
-				c.adjustDiscrete(ecx, primaryIdx, neighborIdx, func(_, _, _ float32) float32 { return target })
-			}
-		})
+		c.wireDividerSemantics(sem, primaryKey, neighborKey)
 	}
-	return core.WithSemantics(sem.Build(), d)
+	return core.Keyed(dividerKey, core.WithSemantics(sem.Build(), d))
+}
+
+func (c *splitComp) wireDividerSemantics(sem *core.SemanticsBuilder, primaryKey, neighborKey string) {
+	sem.OnIncrement(func(ecx *core.Cx) {
+		curP := c.props.Peek()
+		primaryIdx, _, ok := resolveActivePair(&curP, primaryKey, neighborKey)
+		if !ok {
+			return
+		}
+		if curPrimary := &curP.panes[primaryIdx]; c.isCollapsed(curPrimary) {
+			c.setCollapse(ecx, curPrimary, false)
+			return
+		}
+		c.adjustDiscrete(ecx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur + splitKeyStep })
+	})
+	sem.OnDecrement(func(ecx *core.Cx) {
+		c.adjustDiscrete(ecx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur - splitKeyStep })
+	})
+	sem.OnSetValue(func(ecx *core.Cx, raw string) {
+		if target, ok := parseSemanticFloat32(raw); ok {
+			c.adjustDiscrete(ecx, primaryKey, neighborKey, func(_, _, _ float32) float32 { return target })
+		}
+	})
 }
 
 func (c *splitComp) computeGrowScale(p *splitViewProps, vals []float32) float64 {
 	minW := float32(math.MaxFloat32)
 	totalW := 0.0
 	for i := range p.panes {
-		pane := &p.panes[i]
-		if pane.kind != paneKindFixed && vals[i] > 0 {
+		if p.panes[i].kind != paneKindFixed && vals[i] > 0 {
 			minW = min(minW, vals[i])
 			totalW += float64(vals[i])
 		}
@@ -1091,8 +1169,9 @@ func (c *splitComp) Build(cx *core.Cx) core.Element {
 	closed := make([]bool, len(p.panes))
 	flexCount := 0
 	for i := range p.panes {
-		pane := p.panes[i]
-		vals[i], closed[i] = c.readPaneMemory(pane)
+		pane := &p.panes[i]
+		vals[i] = c.effectiveValue(pane)
+		closed[i] = c.isCollapsed(pane)
 		if pane.kind != paneKindFixed {
 			flexCount++
 		}
@@ -1102,18 +1181,19 @@ func (c *splitComp) Build(cx *core.Cx) core.Element {
 	children := make([]core.Element, 0, max(0, len(p.panes)*2-1))
 	flexSeen := 0
 	for i := range p.panes {
-		pane := p.panes[i]
+		pane := &p.panes[i]
 		if pane.kind != paneKindFixed {
 			flexSeen++
 		}
 		children = append(children, c.buildPaneElement(cx, pane, vals[i], closed[i], p.vertical, growScale))
 		if i+1 < len(p.panes) {
-			primaryIdx, neighborIdx := i, i+1
-			reversed := splitTrailingPrimary(pane, p.panes[i+1], flexSeen, flexCount)
+			right := &p.panes[i+1]
+			primary, neighbor := pane, right
+			reversed := splitTrailingPrimary(pane, right, flexSeen, flexCount)
 			if reversed {
-				primaryIdx, neighborIdx = i+1, i
+				primary, neighbor = right, pane
 			}
-			children = append(children, c.buildDivider(cx, &p, i, primaryIdx, neighborIdx, reversed))
+			children = append(children, c.buildDivider(cx, &p, pane, primary, neighbor, reversed))
 		}
 	}
 
@@ -1133,7 +1213,11 @@ func (e *SplitViewElement) Element() core.Element {
 		return nil
 	}
 	panes := make([]paneProps, len(e.panes))
-	copy(panes, e.panes)
+	seen := make(map[string]int, len(e.panes))
+	for i := range e.panes {
+		panes[i] = e.panes[i]
+		panes[i].key = disambiguateKey(panes[i].key, seen)
+	}
 	p := splitViewProps{
 		common:   e.common.freeze(),
 		panes:    panes,

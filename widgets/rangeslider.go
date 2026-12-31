@@ -2,7 +2,7 @@ package widgets
 
 import "github.com/linuxsong/ambi/core"
 
-// RangeSliderElement configures a dual-thumb numeric range slider in [min, max].
+// RangeSliderElement configures a controlled dual-thumb numeric range slider in [min, max].
 type RangeSliderElement struct {
 	common      commonConfig
 	start       float32
@@ -43,8 +43,8 @@ type rangeSliderProps struct {
 	onChangeEnd func(*core.Cx, float32, float32)
 }
 
-// RangeSlider returns a horizontal dual-thumb range slider builder showing
-// [start, end] within [minVal, maxVal].
+// RangeSlider returns a controlled horizontal dual-thumb range slider builder
+// showing [start, end] within [minVal, maxVal].
 func RangeSlider(start, end, minVal, maxVal float32) *RangeSliderElement {
 	return &RangeSliderElement{
 		start: start,
@@ -233,23 +233,19 @@ const (
 	rangeThumbUndecided
 )
 
-type rangeSliderDragSession struct {
-	active    bool
-	seq       uint64
-	handle    core.CaptureHandle
-	pointerID core.PointerID
-	picked    rangeThumbPick
-	values    [2]float32
-}
-
 type rangeSliderComp struct {
-	props   core.ReadSource[rangeSliderProps]
-	dragSeq uint64
-	drag    rangeSliderDragSession
+	props      core.ReadSource[rangeSliderProps]
+	thumbRefs  [2]*core.Ref
+	drag       pointerDragSession
+	dragPicked rangeThumbPick
+	dragValues [2]float32
 }
 
 func newRangeSliderComp(_ *core.InitContext, props core.ReadSource[rangeSliderProps]) *rangeSliderComp {
-	return &rangeSliderComp{props: props}
+	return &rangeSliderComp{
+		props:     props,
+		thumbRefs: [2]*core.Ref{core.NewRef(), core.NewRef()},
+	}
 }
 
 func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, gap float32) {
@@ -279,10 +275,10 @@ func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, ga
 func snapRangeThumbValue(v float32, idx int, cur [2]float32, lo, hi, step, gap float32) float32 {
 	if idx == 0 {
 		limit := max(lo, cur[1]-gap)
-		return snapSliderValue(v, lo, lo, limit, step)
+		return snapRangeGridClamped(v, lo, lo, limit, step, false)
 	}
 	limit := min(hi, cur[0]+gap)
-	return snapSliderValue(v, lo, limit, hi, step)
+	return snapRangeGridClamped(v, lo, limit, hi, step, true)
 }
 
 func pickRangeThumbWithKnob(at, startCenter, endCenter, knob float32) rangeThumbPick {
@@ -308,6 +304,27 @@ func pickRangeThumbWithKnob(at, startCenter, endCenter, knob float32) rangeThumb
 	}
 }
 
+func (c *rangeSliderComp) focusThumb(cx *core.Cx, picked rangeThumbPick) {
+	if picked != rangeThumbStart && picked != rangeThumbEnd {
+		return
+	}
+	ref := c.thumbRefs[picked-rangeThumbStart]
+	if ref != nil && ref.NodeID().Valid() {
+		ref.Focus(cx)
+	}
+}
+
+func (c *rangeSliderComp) syncOppositeFromProps(cur [2]float32) {
+	switch c.dragPicked {
+	case rangeThumbStart:
+		c.dragValues[1] = cur[1]
+	case rangeThumbEnd:
+		c.dragValues[0] = cur[0]
+	default:
+		c.dragValues = cur
+	}
+}
+
 func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32) {
 	p := c.props.Peek()
 	if p.disabled || p.readOnly {
@@ -324,21 +341,29 @@ func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32)
 	}
 }
 
-func (c *rangeSliderComp) handleLost(cx *core.Cx, tok uint64) {
-	if !c.drag.active || c.drag.seq != tok {
-		return
-	}
-	final := c.drag.values
-	c.drag = rangeSliderDragSession{}
-	p := c.props.Peek()
-	if !p.disabled && !p.readOnly && p.onChangeEnd != nil {
+func (c *rangeSliderComp) finishDrag(cx *core.Cx, p *rangeSliderProps, final [2]float32) {
+	c.drag.finish()
+	c.dragPicked = rangeThumbNone
+	if p.onChangeEnd != nil {
 		p.onChangeEnd(cx, final[0], final[1])
 	}
+}
+
+func (c *rangeSliderComp) handleLost(cx *core.Cx, tok uint64) {
+	if !c.drag.matchesToken(tok) {
+		return
+	}
+	p := c.props.Peek()
+	c.finishDrag(cx, &p, c.dragValues)
 }
 
 func (c *rangeSliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float32) bool {
 	p := c.props.Peek()
 	if p.disabled || p.readOnly {
+		if c.drag.matchesPointer(ev) {
+			c.finishDrag(cx, &p, c.dragValues)
+			return true
+		}
 		return false
 	}
 	switch ev.Phase {
@@ -358,35 +383,42 @@ func (c *rangeSliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob 
 func (c *rangeSliderComp) applyDragPosition(
 	cx *core.Cx,
 	p *rangeSliderProps,
+	cur [2]float32,
 	at, span, axisDelta, lo, hi, step, gap, knob float32,
 ) {
-	if c.drag.picked == rangeThumbUndecided {
+	c.syncOppositeFromProps(cur)
+	if c.dragPicked == rangeThumbUndecided {
 		switch {
 		case axisDelta < 0:
-			c.drag.picked = rangeThumbStart
+			c.dragPicked = rangeThumbStart
+			c.focusThumb(cx, rangeThumbStart)
 		case axisDelta > 0:
-			c.drag.picked = rangeThumbEnd
+			c.dragPicked = rangeThumbEnd
+			c.focusThumb(cx, rangeThumbEnd)
 		default:
 			return
 		}
 	}
-	if (c.drag.picked != rangeThumbStart && c.drag.picked != rangeThumbEnd) || span <= 0 {
+	if (c.dragPicked != rangeThumbStart && c.dragPicked != rangeThumbEnd) || span <= 0 {
 		return
 	}
-	idx := int(c.drag.picked - rangeThumbStart)
+	idx := int(c.dragPicked - rangeThumbStart)
 	raw := sliderPointerValueWithKnob(at, span, lo, hi, knob)
-	nextVal := snapRangeThumbValue(raw, idx, c.drag.values, lo, hi, step, gap)
-	if nextVal == c.drag.values[idx] {
+	nextVal := snapRangeThumbValue(raw, idx, c.dragValues, lo, hi, step, gap)
+	if nextVal == c.dragValues[idx] {
 		return
 	}
-	c.drag.values[idx] = nextVal
+	c.dragValues[idx] = nextVal
 	if p.onChange != nil {
-		p.onChange(cx, c.drag.values[0], c.drag.values[1])
+		p.onChange(cx, c.dragValues[0], c.dragValues[1])
 	}
 }
 
 func (c *rangeSliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) bool {
-	if !shouldStartPrimaryDrag(ev, p.disabled, p.readOnly) {
+	if !shouldStartPrimaryDrag(ev, p.disabled, p.readOnly) || c.drag.active {
+		return false
+	}
+	if !c.drag.begin(cx, ev, c.handleLost) {
 		return false
 	}
 	cur, lo, hi, step, gap := normalizeRangeState(p)
@@ -397,61 +429,41 @@ func (c *rangeSliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p
 		fe := sliderFraction(cur[1], lo, hi)
 		picked = pickRangeThumbWithKnob(at, knob/2+fs*span, knob/2+fe*span, knob)
 	}
-	c.dragSeq++
-	tok := c.dragSeq
-	h := cx.CapturePointer(ev.Target, ev.PointerID, func(ecx *core.Cx) {
-		c.handleLost(ecx, tok)
-	})
-	if h.Valid() {
-		c.drag = rangeSliderDragSession{
-			active:    true,
-			seq:       tok,
-			handle:    h,
-			pointerID: ev.PointerID,
-			picked:    picked,
-			values:    cur,
-		}
-	}
-	if h.Valid() && (picked == rangeThumbStart || picked == rangeThumbEnd) {
-		c.applyDragPosition(cx, p, at, span, axisDelta, lo, hi, step, gap, knob)
+	c.dragPicked = picked
+	c.dragValues = cur
+	if picked == rangeThumbStart || picked == rangeThumbEnd {
+		c.focusThumb(cx, picked)
+		c.applyDragPosition(cx, p, cur, at, span, axisDelta, lo, hi, step, gap, knob)
 	}
 	return true
 }
 
 func (c *rangeSliderComp) handlePointerMove(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.matchesPointer(ev) {
 		return false
 	}
-	_, lo, hi, step, gap := normalizeRangeState(p)
+	cur, lo, hi, step, gap := normalizeRangeState(p)
 	at, span, axisDelta := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
-	c.applyDragPosition(cx, p, at, span, axisDelta, lo, hi, step, gap, knob)
+	c.applyDragPosition(cx, p, cur, at, span, axisDelta, lo, hi, step, gap, knob)
 	return true
 }
 
 func (c *rangeSliderComp) handlePointerUp(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID || ev.Button != core.PointerButtonPrimary {
+	if !c.drag.matchesPointer(ev) || ev.Button != core.PointerButtonPrimary {
 		return false
 	}
-	_, lo, hi, step, gap := normalizeRangeState(p)
+	cur, lo, hi, step, gap := normalizeRangeState(p)
 	at, span, axisDelta := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
-	c.applyDragPosition(cx, p, at, span, axisDelta, lo, hi, step, gap, knob)
-	final := c.drag.values
-	c.drag = rangeSliderDragSession{}
-	if p.onChangeEnd != nil {
-		p.onChangeEnd(cx, final[0], final[1])
-	}
+	c.applyDragPosition(cx, p, cur, at, span, axisDelta, lo, hi, step, gap, knob)
+	c.finishDrag(cx, p, c.dragValues)
 	return true
 }
 
 func (c *rangeSliderComp) handlePointerCancel(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.matchesPointer(ev) {
 		return false
 	}
-	final := c.drag.values
-	c.drag = rangeSliderDragSession{}
-	if p.onChangeEnd != nil {
-		p.onChangeEnd(cx, final[0], final[1])
-	}
+	c.finishDrag(cx, p, c.dragValues)
 	return true
 }
 
@@ -482,6 +494,7 @@ func (c *rangeSliderComp) buildThumb(
 		}
 	}
 	thumb := core.Div().
+		Ref(c.thumbRefs[idx]).
 		Disabled(p.disabled).
 		Focusable(!p.disabled).
 		Style(sb.Build())

@@ -126,6 +126,91 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 		}
 	})
 
+	t.Run("r1_p1_6_pointer_down_focuses_thumb_for_keyboard", func(t *testing.T) {
+		t.Parallel()
+		low := core.NewState(float32(20))
+		high := core.NewState(float32(80))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.RangeSlider(low.Get(cx), high.Get(cx), 0, 100).
+					ID("rs-focus").
+					Step(10).
+					Style(core.NewStyle().Width(216).Build()).
+					OnChange(func(_ *core.Cx, s, e float32) {
+						low.Set(s)
+						high.Set(e)
+					}).
+					Element()
+			}),
+			dev.WithSize(300, 120),
+		)
+		defer h.Close()
+		rs, ok := h.Find("rs-focus")
+		if !ok {
+			t.Fatal("rs-focus not found")
+		}
+		r := rs.Bounds()
+		// Click near end thumb (80% of 200 = 160).
+		h.ClickAt(core.Point{X: r.X + 8 + 160, Y: r.Y + r.Height/2})
+		h.Press(core.KeyRight)
+		h.Frame()
+		if high.Peek() != 90 {
+			t.Fatalf("after clicking end thumb and pressing Right, high=%v want 90", high.Peek())
+		}
+	})
+
+	t.Run("r1_p2_external_opposite_sync_and_mingap_grid_snap", func(t *testing.T) {
+		t.Parallel()
+		low := core.NewState(float32(20))
+		high := core.NewState(float32(80))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.RangeSlider(low.Get(cx), high.Get(cx), 0, 100).
+					ID("rs-sync").
+					Step(10).
+					MinGap(15).
+					Style(core.NewStyle().Width(216).Build()).
+					OnChange(func(_ *core.Cx, s, e float32) {
+						low.Set(s)
+						high.Set(e)
+					}).
+					Element()
+			}),
+			dev.WithSize(300, 120),
+		)
+		defer h.Close()
+		rs, ok := h.Find("rs-sync")
+		if !ok {
+			t.Fatal("rs-sync not found")
+		}
+		r := rs.Bounds()
+		cy := r.Y + r.Height/2
+		// Begin dragging start thumb (at 20).
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 40, Y: cy},
+		})
+		// Externally lower high from 80 to 50 mid-drag.
+		high.Set(50)
+		h.Frame()
+		// Drag start far right: limit = 50 - 15 = 35, nearest feasible grid point <= 35 is 30.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 180, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: r.X + 8 + 180, Y: cy},
+		})
+		h.Frame()
+		if low.Peek() != 30 || high.Peek() != 50 {
+			t.Fatalf("after external high update + grid snap got [%v, %v], want [30, 50]", low.Peek(), high.Peek())
+		}
+	})
+
 	t.Run("min_gap_keyboard_rtl_vertical_cancel_and_sanitize", func(t *testing.T) {
 		t.Parallel()
 		low := core.NewState(float32(80)) // deliberately swapped with high=30

@@ -15,6 +15,56 @@ const (
 	sliderPillRadius       float32 = 9999
 )
 
+// pointerDragSession tracks one active primary-pointer capture without caching
+// stale CaptureHandles or allowing a second primary pointer to hijack the drag.
+type pointerDragSession struct {
+	active    bool
+	seq       uint64
+	pointerID core.PointerID
+}
+
+func (d *pointerDragSession) begin(
+	cx *core.Cx,
+	ev core.PointerEvent,
+	onLost func(*core.Cx, uint64),
+) bool {
+	if d.active {
+		return false
+	}
+	nextSeq := d.seq + 1
+	h := cx.CapturePointer(ev.Target, ev.PointerID, func(ecx *core.Cx) {
+		onLost(ecx, nextSeq)
+	})
+	if !h.Valid() {
+		return false
+	}
+	d.active = true
+	d.seq = nextSeq
+	d.pointerID = ev.PointerID
+	return true
+}
+
+func (d *pointerDragSession) matchesPointer(ev core.PointerEvent) bool {
+	return d.active && ev.PointerID == d.pointerID
+}
+
+func (d *pointerDragSession) matchesToken(tok uint64) bool {
+	return d.active && d.seq == tok
+}
+
+func (d *pointerDragSession) finish() {
+	d.active = false
+}
+
+func disambiguateKey(base string, seen map[string]int) string {
+	n := seen[base]
+	seen[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return base + "\x00#" + strconv.Itoa(n)
+}
+
 func logicalHorizontalKey(key core.KeyName, dir core.LayoutDirection) core.KeyName {
 	if dir != core.LayoutDirectionRightToLeft {
 		return key
@@ -104,6 +154,23 @@ func snapSliderValue(v, origin, lo, hi, step float32) float32 {
 		v = float32(o + math.Round((float64(v)-o)/s)*s)
 	}
 	return clampSliderValue(v, lo, hi)
+}
+
+func snapRangeGridClamped(v, origin, lo, hi, step float32, roundUpOnLo bool) float32 {
+	if !isFiniteFloat32(v) {
+		return lo
+	}
+	if step <= 0 || hi <= lo {
+		return clampSliderValue(v, lo, hi)
+	}
+	o, s := float64(origin), float64(step)
+	cand := float32(o + math.Round((float64(v)-o)/s)*s)
+	if !roundUpOnLo && cand > hi {
+		cand = float32(o + math.Floor((float64(hi)-o)/s)*s)
+	} else if roundUpOnLo && cand < lo {
+		cand = float32(o + math.Ceil((float64(lo)-o)/s)*s)
+	}
+	return clampSliderValue(cand, lo, hi)
 }
 
 func sliderPointerValueWithKnob(at, span, lo, hi, knob float32) float32 {

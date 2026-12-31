@@ -2,11 +2,10 @@ package widgets
 
 import "github.com/linuxsong/ambi/core"
 
-// SliderElement configures a single-thumb numeric slider in [min, max].
+// SliderElement configures a controlled single-thumb numeric slider in [min, max].
 type SliderElement struct {
 	common      commonConfig
 	value       float32
-	bound       *core.State[float32]
 	min         float32
 	max         float32
 	step        float32
@@ -23,7 +22,6 @@ type SliderElement struct {
 type sliderProps struct {
 	common      commonConfig
 	value       float32
-	bound       *core.State[float32]
 	min         float32
 	max         float32
 	step        float32
@@ -37,25 +35,14 @@ type sliderProps struct {
 	onChangeEnd func(*core.Cx, float32)
 }
 
-// Slider returns a horizontal slider builder displaying value within [minVal, maxVal].
-// Pass OnChange (or Bind) to update the value.
+// Slider returns a controlled horizontal slider builder displaying value within
+// [minVal, maxVal]. Handle OnChange to store updates.
 func Slider(value, minVal, maxVal float32) *SliderElement {
 	return &SliderElement{
 		value: value,
 		min:   minVal,
 		max:   maxVal,
 	}
-}
-
-// Bind connects the slider directly to a reactive State[float32]. When set,
-// Build reads state.Get(cx) and user changes update state before invoking
-// OnChange and OnChangeEnd.
-func (e *SliderElement) Bind(state *core.State[float32]) *SliderElement {
-	if e == nil {
-		return nil
-	}
-	e.bound = state
-	return e
 }
 
 // Step snaps slider values to multiples of step above min. Zero keeps the
@@ -88,8 +75,8 @@ func (e *SliderElement) OnChange(fn func(*core.Cx, float32)) *SliderElement {
 }
 
 // OnChangeEnd sets the callback invoked when a user gesture completes (on
-// release, cancellation, key press, or semantic adjustment), even if the value
-// did not change.
+// release, cancellation, loss of capture, key press, or semantic adjustment),
+// even if the value did not change.
 func (e *SliderElement) OnChangeEnd(fn func(*core.Cx, float32)) *SliderElement {
 	if e == nil {
 		return nil
@@ -208,36 +195,20 @@ func (e *SliderElement) GlobalKey(key core.GlobalKey) *SliderElement {
 	return e
 }
 
-type sliderDragSession struct {
-	active    bool
-	seq       uint64
-	handle    core.CaptureHandle
-	pointerID core.PointerID
-	value     float32
-}
-
 type sliderComp struct {
-	props   core.ReadSource[sliderProps]
-	dragSeq uint64
-	drag    sliderDragSession
+	props     core.ReadSource[sliderProps]
+	drag      pointerDragSession
+	dragValue float32
 }
 
 func newSliderComp(_ *core.InitContext, props core.ReadSource[sliderProps]) *sliderComp {
 	return &sliderComp{props: props}
 }
 
-func (c *sliderComp) resolvedState(cx *core.Cx, p *sliderProps) (val, lo, hi, step float32) {
+func resolveSliderState(p *sliderProps) (val, lo, hi, step float32) {
 	lo, hi = normalizeSliderBounds(p.min, p.max)
 	step = normalizeSliderStep(p.step)
-	raw := p.value
-	if p.bound != nil {
-		if cx != nil {
-			raw = p.bound.Get(cx)
-		} else {
-			raw = p.bound.Peek()
-		}
-	}
-	return clampSliderValue(raw, lo, hi), lo, hi, step
+	return clampSliderValue(p.value, lo, hi), lo, hi, step
 }
 
 func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
@@ -245,13 +216,9 @@ func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
 	if p.disabled || p.readOnly {
 		return
 	}
-	cur, lo, hi, step := c.resolvedState(nil, &p)
+	cur, lo, hi, step := resolveSliderState(&p)
 	next := snapSliderValue(raw, lo, lo, hi, step)
-	changed := next != cur
-	if changed && p.bound != nil {
-		p.bound.Set(next)
-	}
-	if changed && p.onChange != nil {
+	if next != cur && p.onChange != nil {
 		p.onChange(cx, next)
 	}
 	if p.onChangeEnd != nil {
@@ -259,21 +226,28 @@ func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
 	}
 }
 
-func (c *sliderComp) handleLost(cx *core.Cx, tok uint64) {
-	if !c.drag.active || c.drag.seq != tok {
-		return
-	}
-	final := c.drag.value
-	c.drag = sliderDragSession{}
-	p := c.props.Peek()
-	if !p.disabled && !p.readOnly && p.onChangeEnd != nil {
+func (c *sliderComp) finishDrag(cx *core.Cx, p *sliderProps, final float32) {
+	c.drag.finish()
+	if p.onChangeEnd != nil {
 		p.onChangeEnd(cx, final)
 	}
+}
+
+func (c *sliderComp) handleLost(cx *core.Cx, tok uint64) {
+	if !c.drag.matchesToken(tok) {
+		return
+	}
+	p := c.props.Peek()
+	c.finishDrag(cx, &p, c.dragValue)
 }
 
 func (c *sliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float32) bool {
 	p := c.props.Peek()
 	if p.disabled || p.readOnly {
+		if c.drag.matchesPointer(ev) {
+			c.finishDrag(cx, &p, c.dragValue)
+			return true
+		}
 		return false
 	}
 	switch ev.Phase {
@@ -291,56 +265,38 @@ func (c *sliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float
 }
 
 func (c *sliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p *sliderProps, knob float32) bool {
-	if !shouldStartPrimaryDrag(ev, p.disabled, p.readOnly) {
+	if !shouldStartPrimaryDrag(ev, p.disabled, p.readOnly) || c.drag.active {
 		return false
 	}
-	cur, lo, hi, step := c.resolvedState(nil, p)
+	if !c.drag.begin(cx, ev, c.handleLost) {
+		return false
+	}
+	cur, lo, hi, step := resolveSliderState(p)
 	next := cur
 	if at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob); span > 0 {
 		next = snapSliderValue(sliderPointerValueWithKnob(at, span, lo, hi, knob), lo, lo, hi, step)
 	}
-	c.dragSeq++
-	tok := c.dragSeq
-	h := cx.CapturePointer(ev.Target, ev.PointerID, func(ecx *core.Cx) {
-		c.handleLost(ecx, tok)
-	})
-	if h.Valid() {
-		c.drag = sliderDragSession{
-			active:    true,
-			seq:       tok,
-			handle:    h,
-			pointerID: ev.PointerID,
-			value:     next,
-		}
-	}
-	if next != cur {
-		if p.bound != nil {
-			p.bound.Set(next)
-		}
-		if p.onChange != nil {
-			p.onChange(cx, next)
-		}
+	c.dragValue = next
+	if next != cur && p.onChange != nil {
+		p.onChange(cx, next)
 	}
 	return true
 }
 
 func (c *sliderComp) handlePointerMove(cx *core.Cx, ev core.PointerEvent, p *sliderProps, knob float32) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.matchesPointer(ev) {
 		return false
 	}
-	_, lo, hi, step := c.resolvedState(nil, p)
+	_, lo, hi, step := resolveSliderState(p)
 	at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
 	if span <= 0 {
 		return true
 	}
 	next := snapSliderValue(sliderPointerValueWithKnob(at, span, lo, hi, knob), lo, lo, hi, step)
-	if next == c.drag.value {
+	if next == c.dragValue {
 		return true
 	}
-	c.drag.value = next
-	if p.bound != nil {
-		p.bound.Set(next)
-	}
+	c.dragValue = next
 	if p.onChange != nil {
 		p.onChange(cx, next)
 	}
@@ -348,23 +304,19 @@ func (c *sliderComp) handlePointerMove(cx *core.Cx, ev core.PointerEvent, p *sli
 }
 
 func (c *sliderComp) handlePointerUp(cx *core.Cx, ev core.PointerEvent, p *sliderProps, knob float32) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID || ev.Button != core.PointerButtonPrimary {
+	if !c.drag.matchesPointer(ev) || ev.Button != core.PointerButtonPrimary {
 		return false
 	}
-	prev := c.drag.value
-	c.drag = sliderDragSession{}
-	_, lo, hi, step := c.resolvedState(nil, p)
+	prev := c.dragValue
+	_, lo, hi, step := resolveSliderState(p)
 	final := prev
 	if at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob); span > 0 {
 		final = snapSliderValue(sliderPointerValueWithKnob(at, span, lo, hi, knob), lo, lo, hi, step)
 	}
-	if final != prev {
-		if p.bound != nil {
-			p.bound.Set(final)
-		}
-		if p.onChange != nil {
-			p.onChange(cx, final)
-		}
+	c.dragValue = final
+	c.drag.finish()
+	if final != prev && p.onChange != nil {
+		p.onChange(cx, final)
 	}
 	if p.onChangeEnd != nil {
 		p.onChangeEnd(cx, final)
@@ -373,14 +325,10 @@ func (c *sliderComp) handlePointerUp(cx *core.Cx, ev core.PointerEvent, p *slide
 }
 
 func (c *sliderComp) handlePointerCancel(cx *core.Cx, ev core.PointerEvent, p *sliderProps) bool {
-	if !c.drag.active || ev.PointerID != c.drag.pointerID {
+	if !c.drag.matchesPointer(ev) {
 		return false
 	}
-	final := c.drag.value
-	c.drag = sliderDragSession{}
-	if p.onChangeEnd != nil {
-		p.onChangeEnd(cx, final)
-	}
+	c.finishDrag(cx, p, c.dragValue)
 	return true
 }
 
@@ -389,7 +337,7 @@ func (c *sliderComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	if p.disabled || p.readOnly {
 		return false
 	}
-	cur, lo, hi, step := c.resolvedState(nil, &p)
+	cur, lo, hi, step := resolveSliderState(&p)
 	next, ok := sliderKeyValue(ev, cur, lo, hi, step, p.vertical, cx.LayoutDirection())
 	if !ok {
 		return false
@@ -400,7 +348,7 @@ func (c *sliderComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 
 func (c *sliderComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
-	value, lo, hi, step := c.resolvedState(cx, &p)
+	value, lo, hi, step := resolveSliderState(&p)
 	knobSize, crossSize := sliderMetrics(cx.ControlSize())
 	frac := sliderFraction(value, lo, hi)
 
@@ -423,8 +371,7 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 			return c.handleKeyDown(ecx, ev)
 		})
 	}
-	defStyle := buildSliderAxisStyle(p.vertical, crossSize, p.disabled, p.readOnly)
-	applyRootVisual(d, defStyle, p.common)
+	applyRootVisual(d, buildSliderAxisStyle(p.vertical, crossSize, p.disabled, p.readOnly), p.common)
 
 	sem := core.NewSemantics().
 		Role(core.RoleSlider).
@@ -440,12 +387,12 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 		stepSz := sliderStepSize(lo, hi, step)
 		sem.OnIncrement(func(ecx *core.Cx) {
 			curP := c.props.Peek()
-			cur, _, _, _ := c.resolvedState(nil, &curP)
+			cur, _, _, _ := resolveSliderState(&curP)
 			c.commitDiscrete(ecx, cur+stepSz)
 		})
 		sem.OnDecrement(func(ecx *core.Cx) {
 			curP := c.props.Peek()
-			cur, _, _, _ := c.resolvedState(nil, &curP)
+			cur, _, _, _ := resolveSliderState(&curP)
 			c.commitDiscrete(ecx, cur-stepSz)
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) {
@@ -465,7 +412,6 @@ func (e *SliderElement) Element() core.Element {
 	p := sliderProps{
 		common:      e.common.freeze(),
 		value:       e.value,
-		bound:       e.bound,
 		min:         e.min,
 		max:         e.max,
 		step:        e.step,

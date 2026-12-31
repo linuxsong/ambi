@@ -3,6 +3,8 @@
 
 package layout
 
+import "math"
+
 // axisStaticEdge is the physical alignment of an out-of-flow box's margin
 // box within its static-position area.
 type axisStaticEdge uint8
@@ -198,7 +200,7 @@ func (a *oofAxis) insetModifiedContainingBlock() line[float64] {
 			center := (sp.area.start + sp.area.end) / 2
 			startDistance := center
 			endDistance := a.cbSize - center
-			if abs64(startDistance) <= abs64(endDistance) {
+			if math.Abs(startDistance) <= math.Abs(endDistance) {
 				imcb = line[float64]{start: 0, end: 2 * startDistance}
 			} else {
 				imcb = line[float64]{start: a.cbSize - 2*endDistance, end: a.cbSize}

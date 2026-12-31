@@ -520,7 +520,7 @@ func TestRounding(t *testing.T) {
 		var right float32
 		for i, id := range children {
 			l := tree.Layout(id)
-			if absf(l.Location.X-c.wantX[i]) > 1e-4 || absf(l.Size.Width-c.wantW[i]) > 1e-4 {
+			if math.Abs(float64(l.Location.X-c.wantX[i])) > 1e-4 || math.Abs(float64(l.Size.Width-c.wantW[i])) > 1e-4 {
 				t.Errorf("scale %v padding %v: child %d x=%v w=%v, want x=%v w=%v",
 					c.scale, c.padding, i, l.Location.X, l.Size.Width, c.wantX[i], c.wantW[i])
 			}
@@ -529,7 +529,7 @@ func TestRounding(t *testing.T) {
 					t.Errorf("scale %v: edge %v is not a multiple of 1/scale", c.scale, edge)
 				}
 			}
-			if i > 0 && absf(right-l.Location.X) > 1e-4 {
+			if i > 0 && math.Abs(float64(right-l.Location.X)) > 1e-4 {
 				t.Errorf("scale %v: gap between child %d (ends at %v) and child %d (starts at %v)", c.scale, i-1, right, i, l.Location.X)
 			}
 			right = l.Location.X + l.Size.Width

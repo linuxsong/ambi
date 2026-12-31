@@ -1305,7 +1305,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 			initialFreeSpace = freeSpace
 		}
 		if factorSum < 1 {
-			if partial := initialFreeSpace * factorSum; abs64(partial) < abs64(freeSpace) {
+			if partial := initialFreeSpace * factorSum; math.Abs(partial) < math.Abs(freeSpace) {
 				freeSpace = partial
 			}
 		}
@@ -1384,7 +1384,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 // isNormal reports whether v is a normal float (Rust's f64::is_normal):
 // neither zero, subnormal, infinite nor NaN.
 func isNormal(v float64) bool {
-	a := abs64(v)
+	a := math.Abs(v)
 	return a >= 2.2250738585072014e-308 && a <= math.MaxFloat64
 }
 

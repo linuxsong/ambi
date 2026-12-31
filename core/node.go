@@ -63,6 +63,7 @@ const (
 	subHasFocus
 	subRovingActive      // bit 3: subtree (self or descendants) contains at least one live flagRovingActive node
 	subHasSelectionScope // bit 4: subtree (self or descendants) contains at least one live SelectionScope or Selectable text
+	subRovingExcluded    // bit 5: subtree (self or descendants) contains at least one live flagRovingExcluded node
 )
 
 type nodeKind uint8
@@ -147,7 +148,7 @@ const (
 	flagBlockActivation                          // bit 25: stops click/key/semantic activation without blocking focus/hover/context-menu
 	flagOwnFocusExcluded                         // bit 26: node explicitly excludes itself and descendants from focus
 	flagFocusExcluded                            // bit 27: effective focus exclusion (own or inherited, Phase 2 SSOT)
-	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags; bit 32 is flagHasFocusWithin (D4726 Q8).
+	// bit 28 is flagHasDragOver (D4473); bits 29..31 are M1.5-rich-1b read-only text selection flags; bit 32 is flagHasFocusWithin (D4726 Q8); bit 33 is flagRovingExcluded (D4729).
 )
 
 // flagHasDragOver marks a node currently highlighted as an active drag-over
@@ -161,6 +162,7 @@ const (
 	flagSelectionScope    nodeFlags = 1 << 30 // SelectionScope host
 	flagSelectionExcluded nodeFlags = 1 << 31 // SelectionExcluded barrier
 	flagHasFocusWithin    nodeFlags = 1 << 32 // self or non-overlay descendant currently holds focus (D4726 Q8)
+	flagRovingExcluded    nodeFlags = 1 << 33 // excludes self and descendants from enclosing RovingGroups (core.RovingExclude, D4729)
 )
 
 func isFocusEligibleNode(n *RenderNode) bool {

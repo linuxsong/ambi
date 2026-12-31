@@ -125,6 +125,49 @@ func hasUsableOverlayContent(ovNode *RenderNode, ov *overlayCold) bool {
 	return visRoot != nil && visRoot.layoutID != invalidLayoutID && !ov.placed.PanelRect.Empty()
 }
 
+func snapFaultSafeAxis(size, lo, hi, scale float32, bias snapBias) (float32, bool) {
+	minP, maxP, ok := resolveBoundSpan(lo, hi, size)
+	if !ok {
+		return 0, false
+	}
+	pos := maxP
+	if bias == snapStart {
+		pos = minP
+	}
+	sub := overlaySafeAxis{
+		safeMin:     lo,
+		safeMax:     hi,
+		layoutAvail: hi - lo,
+		viewLimit:   hi,
+	}
+	return snapAxisInBounds(pos, size, sub, scale, bias), true
+}
+
+func placeFaultCloseY(panel Rect, btnH float32, safeY overlaySafeAxis, scale float32) float32 {
+	belowY := panel.Y + panel.Height + faultCloseGap
+	aboveY := panel.Y - faultCloseGap - btnH
+	belowLo := max(belowY, safeY.safeMin)
+	if cand, ok := snapFaultSafeAxis(btnH, belowLo, safeY.safeMax, scale, snapStart); ok {
+		return cand
+	}
+	aboveHi := min(panel.Y-faultCloseGap, safeY.safeMax)
+	if cand, ok := snapFaultSafeAxis(btnH, safeY.safeMin, aboveHi, scale, snapEnd); ok {
+		return cand
+	}
+	interLo := max(panel.Y, safeY.safeMin)
+	interHi := min(panel.Y+panel.Height, safeY.safeMax)
+	if cand, ok := snapFaultSafeAxis(btnH, interLo, interHi, scale, snapEnd); ok {
+		return cand
+	}
+	fullY := overlaySafeAxis{safeMin: 0, safeMax: safeY.viewLimit, layoutAvail: safeY.viewLimit, viewLimit: safeY.viewLimit}
+	y, flipped := placeVerticalWithFlip(belowY, aboveY, btnH, 0, safeY.viewLimit)
+	bias := snapStart
+	if flipped {
+		bias = snapEnd
+	}
+	return snapAxisInBounds(y, btnH, fullY, scale, bias)
+}
+
 func (p *framePipeline) placeOverlayFaultClose(ovNode *RenderNode, ov *overlayCold, closeBtn *RenderNode, ctx *overlayRunCtx) bool {
 	if ovNode == nil || ov == nil || closeBtn == nil || ctx == nil {
 		return false
@@ -161,18 +204,16 @@ func (p *framePipeline) placeOverlayFaultClose(ovNode *RenderNode, ov *overlayCo
 	}
 	btnW, btnH := l.Size.Width, l.Size.Height
 
+	safe := overlaySafeBoxForCtx(ctx, ov.spec.viewportInset)
 	hasValidContent := hasUsableOverlayContent(ovNode, ov)
 	var btnX, btnY float32
 	if !hasValidContent {
-		btnX = snapOverlayCoord(clampAxis((ctx.width-btnW)/2, btnW, ctx.width), ctx.scale)
-		btnY = snapOverlayCoord(clampAxis((ctx.height-btnH)/2, btnH, ctx.height), ctx.scale)
+		rect := computeViewportAlignedPlacement(OverlayViewportCenter, Size{Width: btnW, Height: btnH}, safe, ctx.baseDir, ctx.scale)
+		btnX, btnY = rect.X, rect.Y
 	} else {
 		panel := ov.placed.PanelRect
-		btnX = snapOverlayCoord(clampAxis(panel.X+(panel.Width-btnW)/2, btnW, ctx.width), ctx.scale)
-		belowY := panel.Y + panel.Height + faultCloseGap
-		aboveY := panel.Y - faultCloseGap - btnH
-		y, _ := placeVerticalWithFlip(belowY, aboveY, btnH, ctx.height, true)
-		btnY = snapOverlayCoord(y, ctx.scale)
+		btnX = snapAxisInBounds(panel.X+(panel.Width-btnW)/2, btnW, safe.x, ctx.scale, snapCenter)
+		btnY = placeFaultCloseY(panel, btnH, safe.y, ctx.scale)
 	}
 
 	p.placeNode(closeBtn, btnX-l.Location.X, btnY-l.Location.Y, ctx.scale, false)

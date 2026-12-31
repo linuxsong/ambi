@@ -2,6 +2,7 @@ package layout
 
 import (
 	"math"
+	"reflect"
 	"testing"
 )
 
@@ -408,5 +409,77 @@ func TestFloat64SolverZeroAllocsSteadyState(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("scale=1.5 steady Compute allocated %v/op, want 0", allocs)
+	}
+}
+
+func verifyStructBitEqLeaves[T any](t *testing.T, name string, root, cur reflect.Value, path string, eq func(*T, *T) bool) int {
+	t.Helper()
+	if cur.Kind() == reflect.Struct {
+		count := 0
+		typ := cur.Type()
+		for i := range cur.NumField() {
+			fPath := typ.Field(i).Name
+			if path != "" {
+				fPath = path + "." + fPath
+			}
+			count += verifyStructBitEqLeaves(t, name, root, cur.Field(i), fPath, eq)
+		}
+		return count
+	}
+	var zero T
+	mutPtr := root.Addr().Interface().(*T)
+	writable := reflect.NewAt(cur.Type(), cur.Addr().UnsafePointer()).Elem()
+	switch writable.Kind() {
+	case reflect.Uint32:
+		writable.SetUint(1)
+	case reflect.Float32, reflect.Float64:
+		writable.SetFloat(1)
+	default:
+		t.Fatalf("%s: unexpected leaf kind %v at %s", name, cur.Kind(), path)
+	}
+	if eq(&zero, mutPtr) || eq(mutPtr, &zero) {
+		t.Fatalf("%s: BitEq missed non-zero field %s", name, path)
+	}
+	if writable.Kind() == reflect.Float32 || writable.Kind() == reflect.Float64 {
+		writable.SetFloat(math.Copysign(0, -1))
+		if eq(&zero, mutPtr) || eq(mutPtr, &zero) {
+			t.Fatalf("%s: BitEq failed to distinguish -0.0 from +0.0 at %s", name, path)
+		}
+	}
+	writable.SetZero()
+	return 1
+}
+
+func TestNodeLayoutBitEqCoversAllFields(t *testing.T) {
+	t.Parallel()
+	var nl nodeLayout
+	if got := verifyStructBitEqLeaves(t, "nodeLayout", reflect.ValueOf(&nl).Elem(), reflect.ValueOf(&nl).Elem(), "", nodeLayoutBitEq); got == 0 {
+		t.Fatal("checked 0 nodeLayout fields")
+	}
+	var nl64 nodeLayout64
+	if got := verifyStructBitEqLeaves(t, "nodeLayout64", reflect.ValueOf(&nl64).Elem(), reflect.ValueOf(&nl64).Elem(), "", nodeLayout64BitEq); got == 0 {
+		t.Fatal("checked 0 nodeLayout64 fields")
+	}
+
+	// Verify -0.0 vs +0.0 returns false and distinct NaN payloads return true.
+	negZero32 := float32(math.Copysign(0, -1))
+	negZero64 := math.Copysign(0, -1)
+	if f32BitEq(0, negZero32) || f64BitEq(0, negZero64) {
+		t.Fatal("f32BitEq/f64BitEq treated -0.0 equal to +0.0")
+	}
+	nan32A := math.Float32frombits(0x7fc00001)
+	nan32B := math.Float32frombits(0x7fc00002)
+	nan64A := math.Float64frombits(0x7ff8000000000001)
+	nan64B := math.Float64frombits(0x7ff8000000000002)
+	if !f32BitEq(nan32A, nan32B) || !f64BitEq(nan64A, nan64B) {
+		t.Fatal("f32BitEq/f64BitEq failed to match NaNs with distinct payloads")
+	}
+	a32, b32 := nodeLayout{location: Point[float32]{X: nan32A}}, nodeLayout{location: Point[float32]{X: nan32B}}
+	if !nodeLayoutBitEq(&a32, &b32) {
+		t.Fatal("nodeLayoutBitEq failed to treat distinct NaN payloads as equal")
+	}
+	a64, b64 := nodeLayout64{location: Point[float64]{X: nan64A}}, nodeLayout64{location: Point[float64]{X: nan64B}}
+	if !nodeLayout64BitEq(&a64, &b64) {
+		t.Fatal("nodeLayout64BitEq failed to treat distinct NaN payloads as equal")
 	}
 }

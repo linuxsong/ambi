@@ -272,6 +272,7 @@ type elemMeta struct {
 	roving              RovingOptions
 	ignorePointer       bool
 	rovingActive        bool
+	rovingExcluded      bool
 	selWrap             selWrapMeta
 	semantics           *semanticsSpec
 }
@@ -744,6 +745,13 @@ func (t *treeStore) reconcileSingleRoot(st *phase1State, el Element, rc reconcil
 			rc = rc.withFlowDepth()
 			rc.meta.rovingActive = true
 			el = v.child
+		case *rovingExcludeElement:
+			rc = rc.withFlowDepth()
+			rc.meta.hasRoving = false
+			rc.meta.roving = RovingOptions{}
+			rc.meta.rovingActive = false
+			rc.meta.rovingExcluded = true
+			el = v.child
 		case *SelectionScopeElement:
 			rc = rc.withFlowDepth()
 			rc.meta.selWrap.innerScope = true
@@ -916,7 +924,7 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 		return
 	}
 	switch v := el.(type) {
-	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *SelectionScopeElement, *selectionExcludedElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
+	case *singleSlotGuard, *themeScopeElement, *rovingGroupElement, *ignorePointerElement, *rovingActiveElement, *rovingExcludeElement, *SelectionScopeElement, *selectionExcludedElement, *envElement, *pointerWrapperElement, *contextMenuWrapperElement, *keyDownWrapperElement, *wheelWrapperElement, *actionWrapperElement, *semanticsWrapperElement:
 		rc.childIndex = len(*out)
 		if node := t.reconcileSingleRoot(st, el, rc); node != nil {
 			*out = append(*out, node)
@@ -1498,6 +1506,10 @@ func (t *treeStore) applyNodeCommon(
 	}
 	if (n.flags&flagRovingActive != 0) != rc.meta.rovingActive {
 		updateFlag(&n.flags, flagRovingActive, rc.meta.rovingActive)
+		t.markDirty(n, dirtySummary)
+	}
+	if (n.flags&flagRovingExcluded != 0) != rc.meta.rovingExcluded {
+		updateFlag(&n.flags, flagRovingExcluded, rc.meta.rovingExcluded)
 		t.markDirty(n, dirtySummary)
 	}
 	if (n.flags&flagSelectionExcluded != 0) != rc.meta.selWrap.outerExcluded {

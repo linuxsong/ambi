@@ -162,11 +162,26 @@ func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []N
 	return dst[:n]
 }
 
-func resolveTriggerTargetNode(
+func normalizeTriggerNodeID(t *treeStore, triggerNode NodeID) (NodeID, bool) {
+	if !triggerNode.Valid() {
+		return 0, false
+	}
+	if t != nil && t.arena.isVerifyArena {
+		rid, ok := t.verifyMainToRef[triggerNode]
+		if !ok || !rid.Valid() {
+			return 0, false
+		}
+		return rid, true
+	}
+	return triggerNode, true
+}
+
+func resolveTriggerNodeForOverlay(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
 	excludeOverlay *RenderNode,
+	allowHidden bool,
 	resolveRef func(*Ref) NodeID,
 ) *RenderNode {
 	if t == nil {
@@ -174,32 +189,45 @@ func resolveTriggerTargetNode(
 	}
 	var targetID NodeID
 	if triggerRef != nil {
-		if resolveRef != nil {
-			targetID = resolveRef(triggerRef)
-		} else {
-			targetID = t.refs[triggerRef]
-		}
-	} else if triggerNode != 0 {
-		targetID = triggerNode
-		if t.arena.isVerifyArena {
-			rid, ok := t.verifyMainToRef[triggerNode]
-			if !ok {
-				return nil
-			}
-			targetID = rid
-		}
+		targetID = lookupTreeRef(t, triggerRef, resolveRef)
+	} else if rid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
+		targetID = rid
 	}
 	if !targetID.Valid() {
 		return nil
 	}
 	trig := t.arena.resolve(targetID)
-	if trig == nil || trig.flags&(flagDead|flagHidden) != 0 || trig.isOverlayHost() {
+	blocked := flagDead | flagHidden
+	if allowHidden {
+		blocked = flagDead
+	}
+	if trig == nil || trig.flags&blocked != 0 || trig.isOverlayHost() {
 		return nil
 	}
 	if excludeOverlay != nil && isDescendantOrSelf(trig, excludeOverlay) {
 		return nil
 	}
 	return trig
+}
+
+func resolveTriggerTargetNode(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	resolveRef func(*Ref) NodeID,
+) *RenderNode {
+	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, false, resolveRef)
+}
+
+func resolveOverlayTriggerOriginNode(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	resolveRef func(*Ref) NodeID,
+) *RenderNode {
+	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, true, resolveRef)
 }
 
 func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
@@ -442,7 +470,7 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 		if topModal != nil && ovID == topModal.id && absorbedByModalChild {
 			continue
 		}
-		if topModal != nil && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
+		if topModal != nil && !nodeBlockedByOwnOverlay(ovNode) && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
 			absorbedByModalChild = true
 		}
 		if ov.spec.consumeOutsideClick {

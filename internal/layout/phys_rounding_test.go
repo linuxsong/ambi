@@ -976,7 +976,7 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if got, ok := tree.PhysicalBorder(root); !ok || got != want {
 			t.Fatalf("DisplayFlex abs root PhysicalBorder=(%+v, %v), want %+v", got, ok, want)
 		}
-		if !nodeLayoutBitEq(tree.nodes[root].final, beforeFinal) {
+		if !nodeLayoutBitEq(&tree.nodes[root].final, &beforeFinal) {
 			t.Fatalf("expected identical rounded Layout on abs root border-only reveal (test precondition)")
 		}
 		if afterRect, _ := tree.PhysicalRect(root); afterRect != beforeRect {
@@ -1032,7 +1032,7 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if !ok || afterBorder.Left != 2 {
 			t.Fatalf("updated PhysicalBorder=(%+v, %v), want Left=2", afterBorder, ok)
 		}
-		if !nodeLayoutBitEq(tree.nodes[nodeID].final, beforeFinal) {
+		if !nodeLayoutBitEq(&tree.nodes[nodeID].final, &beforeFinal) {
 			t.Fatalf("expected float64 roundInto to absorb 1->2 border change at origin 4e16 (test precondition)")
 		}
 		if afterRect, _ := tree.PhysicalRect(nodeID); afterRect != beforeRect {

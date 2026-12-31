@@ -677,17 +677,11 @@ func isFinite64(v float64) bool {
 }
 
 func f32BitEq(a, b float32) bool {
-	if a != a && b != b {
-		return true
-	}
-	return math.Float32bits(a) == math.Float32bits(b)
+	return math.Float32bits(a) == math.Float32bits(b) || (a != a && b != b)
 }
 
 func f64BitEq(a, b float64) bool {
-	if a != a && b != b {
-		return true
-	}
-	return math.Float64bits(a) == math.Float64bits(b)
+	return math.Float64bits(a) == math.Float64bits(b) || (a != a && b != b)
 }
 
 func optBitEq(a, b optF64) bool {
@@ -730,7 +724,7 @@ func rect64BitEq(a, b Rect[float64]) bool {
 		f64BitEq(a.Bottom, b.Bottom)
 }
 
-func nodeLayoutBitEq(a, b nodeLayout) bool {
+func nodeLayoutBitEq(a, b *nodeLayout) bool {
 	return a.order == b.order &&
 		pointBitEq(a.location, b.location) &&
 		sizeBitEq(a.size, b.size) &&

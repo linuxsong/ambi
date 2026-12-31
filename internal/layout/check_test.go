@@ -911,7 +911,7 @@ func TestLayoutCheckBaselineWithoutMemo(t *testing.T) {
 		}
 		for i := range cached.nodes {
 			a, b := &cached.nodes[i], &ref.nodes[i]
-			if !nodeLayout64BitEq(&a.unrounded, &b.unrounded) || !nodeLayoutBitEq(a.final, b.final) ||
+			if !nodeLayout64BitEq(&a.unrounded, &b.unrounded) || !nodeLayoutBitEq(&a.final, &b.final) ||
 				!optBitEq(a.cache.finalLayoutEntry.firstBaseline, b.cache.finalLayoutEntry.firstBaseline) {
 				t.Fatalf("baseline memo changed node %d in direction %v", i, dir)
 			}

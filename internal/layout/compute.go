@@ -194,7 +194,7 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX64, cumulativeY64 float64,
 		oldCollapsed := n.collapsed
 		roundInto(&n.final, &n.unrounded, cumulativeX64, cumulativeY64, scale64)
 		n.collapsed = n.unroundedCollapsed
-		changed = oldScale <= 0 || !nodeLayoutBitEq(n.final, old) || newPhys != oldPhys || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		changed = oldScale <= 0 || !nodeLayoutBitEq(&n.final, &old) || newPhys != oldPhys || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
 		if unroundedChanged || !point64BitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
 			childForcePhys = true
 		}

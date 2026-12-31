@@ -16,7 +16,7 @@ const (
 type overlayMatchSig struct {
 	enabled      bool
 	triggerWidth float32
-	viewWidth    float32
+	safeWidth    float32
 	visualRootID NodeID
 	rawMinWidth  layout.Dimension
 }
@@ -527,12 +527,21 @@ type overlayRunCtx struct {
 	width           float32
 	height          float32
 	scale           float32
+	physW           int
+	physH           int
 	viewport        Rect
 	forceAll        bool
 	mainLayoutsRan  bool
 	vpChanged       bool
 	hasPendingBuild bool
 	res             overlayPhaseResult
+}
+
+func overlaySafeBoxForCtx(ctx *overlayRunCtx, inset EdgeInsets) overlaySafeBox {
+	return overlaySafeBox{
+		x: safeAxisRange(ctx.width, inset.Left, inset.Right, ctx.physW, ctx.scale),
+		y: safeAxisRange(ctx.height, inset.Top, inset.Bottom, ctx.physH, ctx.scale),
+	}
 }
 
 func clearPendingFaultDismissIfInactive(ovNode *RenderNode) {
@@ -766,12 +775,16 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 
 func (p *framePipeline) runOverlayPhase(root *RenderNode, st *presentRestartState, mainLayoutsRan bool) overlayPhaseResult {
 	p.checkWritablePhase("runOverlayPhase")
+	scale := normalizeScale(st.scale)
+	physW, physH := p.resolvePhysSize(st.width, st.height, scale)
 	ctx := &overlayRunCtx{
 		baseTheme:      st.baseTheme,
 		baseDir:        st.baseDir,
 		width:          st.width,
 		height:         st.height,
-		scale:          normalizeScale(st.scale),
+		scale:          scale,
+		physW:          physW,
+		physH:          physH,
 		viewport:       Rect{Width: st.width, Height: st.height},
 		forceAll:       st.forceOverlays,
 		mainLayoutsRan: mainLayoutsRan,
@@ -791,7 +804,7 @@ func (p *framePipeline) runOverlayPhase(root *RenderNode, st *presentRestartStat
 
 func (p *framePipeline) overlayTriggerAndFlip(ov *overlayCold, anchor anchorGeometry) (trigger Rect, inheritBesideFlip bool) {
 	trigger = anchor.rect
-	if anchor.kind == anchorRootFallback || anchor.kind == anchorModalViewportCenter {
+	if anchor.kind == anchorRootFallback || anchor.kind == anchorModalViewportCenter || anchor.kind == anchorViewportAlign {
 		trigger = Rect{}
 	}
 	if ov.spec.placement == OverlayBeside && anchor.hostOverlay != 0 {
@@ -816,7 +829,7 @@ func (p *framePipeline) overlayNeedsLayoutAndPlace(
 ) bool {
 	if needBuild || !prevActive || ctx.forceAll || ctx.vpChanged ||
 		ov.ovDirty&(ovDirtySpec|ovDirtyLayout) != 0 ||
-		p.overlayNeedsMatchResync(ov, visRoot, ctx.width) ||
+		p.overlayNeedsMatchResync(ov, visRoot, ctx) ||
 		(st != nil && st.fastPathPanic != nil && st.fastPathPanic.isLayout && st.fastPathPanic.ovID == ovNode.id) {
 		return true
 	}
@@ -867,7 +880,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 		}
 		if multiOverlay {
 			visRoot := firstLayoutVisualChildNode(ovNode)
-			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width) {
+			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx) {
 				return false
 			}
 		}
@@ -927,7 +940,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 			ov.ovDirty &^= ovDirtyStyle
 		}
 		visRoot := firstLayoutVisualChildNode(ovNode)
-		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx.width)) {
+		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx)) {
 			return false, overlayPhaseResult{}, nil
 		}
 		anchor := p.resolveVisibleAnchorGeometry(ovNode, ov, nil, false, false)
@@ -966,7 +979,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 	return true, ctx.res, nil
 }
 
-func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *RenderNode, viewWidth float32) bool {
+func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *RenderNode, ctx *overlayRunCtx) bool {
 	if visRoot == nil {
 		return ov.lastMatchSig.visualRootID != 0
 	}
@@ -976,11 +989,12 @@ func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *Render
 	if !ov.spec.matchWidth && !ov.lastMatchSig.enabled {
 		return ov.lastMatchSig.visualRootID != visRoot.id
 	}
+	safeWidth := safeAxisRange(ctx.width, ov.spec.viewportInset.Left, ov.spec.viewportInset.Right, ctx.physW, ctx.scale).layoutAvail
 	rs, _ := visRoot.effectiveResolvedStyle()
 	raw := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagStyleHidden != 0)
 	return ov.lastMatchSig.enabled != ov.spec.matchWidth ||
 		ov.lastMatchSig.visualRootID != visRoot.id ||
-		ov.lastMatchSig.viewWidth != viewWidth ||
+		ov.lastMatchSig.safeWidth != safeWidth ||
 		ov.lastMatchSig.rawMinWidth != raw.MinSize.Width
 }
 
@@ -1666,6 +1680,9 @@ func (p *framePipeline) resolveVisibleAnchorGeometry(
 	dir := ov.inheritedCtx.layoutDir
 	if !ov.hasInheritedCtx {
 		dir = p.tree.effectiveLayoutDir()
+	}
+	if spec.viewportAlign != OverlayViewportUnset {
+		return anchorGeometry{kind: anchorViewportAlign, dir: dir}
 	}
 	if spec.hasPosition {
 		return anchorGeometry{kind: anchorResolved, rect: Rect{X: spec.position.X, Y: spec.position.Y}, dir: dir}
@@ -2722,6 +2739,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		}
 		return res, nil
 	}
+	safeBox := overlaySafeBoxForCtx(ctx, ov.spec.viewportInset)
 	trigger, inheritBesideFlip := p.overlayTriggerAndFlip(ov, anchor)
 	matchMinW := float32(-1)
 	rs, _ := visRoot.effectiveResolvedStyle()
@@ -2732,7 +2750,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		case layout.DimLength:
 			rawMinW = rawStyle.MinSize.Width.Value
 		case layout.DimPercent:
-			rawMinW = float32((float64(rawStyle.MinSize.Width.Value) * float64(ctx.width)) / 100)
+			rawMinW = float32((float64(rawStyle.MinSize.Width.Value) * float64(safeBox.x.layoutAvail)) / 100)
 		default:
 		}
 		matchMinW = max(clampNonNegFloat32(trigger.Width), rawMinW)
@@ -2743,7 +2761,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		p.layoutScale = prevScale
 	}()
 
-	rootLID, pep, compErr := p.computeOverlayLayoutSafe(visRoot, matchMinW, ctx.width, ctx.height, ctx.scale)
+	rootLID, pep, compErr := p.computeOverlayLayoutSafe(visRoot, matchMinW, safeBox.x.layoutAvail, safeBox.y.layoutAvail, ctx.scale)
 	if pep != nil {
 		return res, pep
 	}
@@ -2754,7 +2772,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	ov.lastMatchSig = overlayMatchSig{
 		enabled:      ov.spec.matchWidth,
 		triggerWidth: trigger.Width,
-		viewWidth:    ctx.width,
+		safeWidth:    safeBox.x.layoutAvail,
 		visualRootID: visRoot.id,
 		rawMinWidth:  rawStyle.MinSize.Width,
 	}
@@ -2788,19 +2806,19 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	panelSize := Size{Width: l.Size.Width, Height: l.Size.Height}
 	var panelRect Rect
 	var flipH, flipV bool
-	if anchor.kind == anchorModalViewportCenter {
-		x := snapOverlayCoord(clampAxis((ctx.width-panelSize.Width)/2, panelSize.Width, ctx.width), ctx.scale)
-		y := snapOverlayCoord(clampAxis((ctx.height-panelSize.Height)/2, panelSize.Height, ctx.height), ctx.scale)
-		panelRect = Rect{X: x, Y: y, Width: panelSize.Width, Height: panelSize.Height}
-	} else {
+	switch anchor.kind {
+	case anchorViewportAlign:
+		panelRect = computeViewportAlignedPlacement(ov.spec.viewportAlign, panelSize, safeBox, anchor.dir, ctx.scale)
+	case anchorModalViewportCenter:
+		panelRect = computeViewportAlignedPlacement(OverlayViewportCenter, panelSize, safeBox, anchor.dir, ctx.scale)
+	default:
 		panelRect, flipH, flipV = computeOverlayPlacement(
 			ov.spec.placement,
 			trigger,
 			panelSize,
 			ov.spec.gap,
 			anchor.dir,
-			ctx.width,
-			ctx.height,
+			safeBox,
 			inheritBesideFlip,
 			ctx.scale,
 		)

@@ -1464,7 +1464,7 @@ func (t *Tree) computeCollapsedChildLayout(id NodeID) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	t.layoutWrites++
-	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(n.final, hidden) {
+	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
 		n.final = hidden
 		t.markChanged(id)
 	}
@@ -1504,7 +1504,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 		t.checkGeometryWrite()
 		t.layoutWrites++
-		if hidden := layoutWithOrder(0); !nodeLayoutBitEq(n.final, hidden) {
+		if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
 			n.final = hidden
 			t.markChanged(id)
 		}

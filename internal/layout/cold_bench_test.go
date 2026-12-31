@@ -420,7 +420,7 @@ func TestColdLayoutTableResizeMeasures(t *testing.T) {
 		t.Fatal(err)
 	}
 	for id := range NodeID(k.nodes) {
-		if !nodeLayoutBitEq(tree.nodes[id].final, freshTree.nodes[id].final) ||
+		if !nodeLayoutBitEq(&tree.nodes[id].final, &freshTree.nodes[id].final) ||
 			!nodeLayout64BitEq(&tree.nodes[id].unrounded, &freshTree.nodes[id].unrounded) {
 			t.Fatalf("node %d layout after resize differs from fresh 1360x800 layout", id)
 		}

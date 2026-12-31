@@ -97,7 +97,7 @@ func TestBaselineQueryIsolation(t *testing.T) {
 	}
 	for i, old := range before {
 		n := &tree.nodes[i]
-		if !nodeLayout64BitEq(&n.unrounded, &old.unrounded) || !nodeLayoutBitEq(n.final, old.final) ||
+		if !nodeLayout64BitEq(&n.unrounded, &old.unrounded) || !nodeLayoutBitEq(&n.final, &old.final) ||
 			n.unroundedCollapsed != old.unroundedCollapsed || n.collapsed != old.collapsed ||
 			n.layoutChanged != old.layoutChanged || n.subtreeChanged != old.subtreeChanged || n.changed != old.changed {
 			t.Fatalf("query changed node %d", i)

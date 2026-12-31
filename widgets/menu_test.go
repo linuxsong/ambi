@@ -1,0 +1,553 @@
+package widgets_test
+
+import (
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
+)
+
+func testIconDot(col core.Color) core.Element {
+	return core.Div().Style(core.NewStyle().Width(10).Height(10).Radius(5).Background(col).Shrink(0).Build())
+}
+
+func TestMenuButtonOpenCloseVariantsAndFocusRestore(t *testing.T) {
+	t.Parallel()
+
+	t.Run("variants_icon_content_label_and_click_toggle", func(t *testing.T) {
+		t.Parallel()
+		var order []string
+		ref := core.NewRef()
+		gk := core.NewGlobalKey()
+		actRename := core.NewAction("menu.rename", core.Mutate)
+		app := core.NewApp()
+		app.On(actRename.Handle(func(*core.Cx) error {
+			order = append(order, "action:rename")
+			return nil
+		}))
+
+		disabled := core.NewState(false)
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(480, 360),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.MenuButton("Primary",
+						widgets.MenuItem{ID: "p1", Title: "One"},
+					).ID("mb-pri").Variant(widgets.MenuButtonPrimary).Element(),
+					widgets.MenuButton("Subtle",
+						widgets.MenuItem{ID: "s1", Title: "Two"},
+					).ID("mb-sub").Variant(widgets.MenuButtonSubtle).Element(),
+					widgets.MenuButton("",
+						widgets.MenuItem{ID: "i1", Title: "Icon Action"},
+					).ID("mb-icon").Icon(testIconDot(core.ColorAccent)).Label("Actions").Element(),
+					widgets.MenuButton("Ignored",
+						widgets.MenuItem{ID: "c1", Title: "Custom Action"},
+					).ID("mb-content").Content(core.Text("Custom Body")).Element(),
+					widgets.MenuButton("More",
+						widgets.MenuItem{
+							ID:       "rename",
+							Title:    "Rename",
+							Subtitle: "Change item name",
+							Icon:     testIconDot(core.ColorAccent),
+							Keys:     "ctrl-shift-r",
+							OnSelect: func(*core.Cx) { order = append(order, "select:rename") },
+							Action:   actRename,
+						},
+						widgets.MenuSeparator,
+						widgets.MenuItem{
+							ID:       "disabled",
+							Title:    "Unavailable",
+							Disabled: true,
+							OnSelect: func(*core.Cx) { order = append(order, "disabled") },
+						},
+						widgets.MenuItem{
+							ID:          "delete",
+							Title:       "Delete",
+							Keys:        "alt-backspace",
+							Destructive: true,
+							OnSelect:    func(*core.Cx) { order = append(order, "delete") },
+						},
+					).ID("mb-main").
+						ScopeID("ms").Key("mk").GlobalKey(gk).Ref(ref).Private().
+						Disabled(disabled.Get(cx)).
+						Paint(core.PaintBindings{}).Style(core.NewStyle().Margin(1).Build()).Element(),
+					core.Div().ID("outside").Style(core.NewStyle().Width(100).Height(30).Build()).Focusable(true),
+				)
+			})),
+		)
+		defer h.Close()
+
+		priInfo, err := dev.Inspect(h, "mb-pri")
+		if err != nil {
+			t.Fatalf("Inspect(mb-pri): %v", err)
+		}
+		subInfo, err := dev.Inspect(h, "mb-sub")
+		if err != nil {
+			t.Fatalf("Inspect(mb-sub): %v", err)
+		}
+		if priInfo.Style.BorderWidths[0] != 1 || subInfo.Style.BorderWidths[0] != 0 {
+			t.Fatalf("variant border mismatch: pri=%v sub=%v", priInfo.Style.BorderWidths, subInfo.Style.BorderWidths)
+		}
+		iconSem, ok := h.Find("mb-icon")
+		if !ok || iconSem.Role() != core.RoleButton || iconSem.Label() != "Actions" || iconSem.HasPopup() != core.PopupMenu {
+			t.Fatalf("icon menu button sem mismatch: ok=%v role=%q label=%q popup=%v", ok, iconSem.Role(), iconSem.Label(), iconSem.HasPopup())
+		}
+		mainSem, ok := h.SemanticTree().Find("ms/mb-main")
+		mainExp, mainHasExp := mainSem.Expanded()
+		if !ok || !mainHasExp || mainExp || !mainSem.Private() {
+			t.Fatalf("main menu button sem mismatch: ok=%v hasExp=%v expanded=%v private=%v", ok, mainHasExp, mainExp, mainSem.Private())
+		}
+		if !ref.NodeID().Valid() {
+			t.Fatal("ref must bind to MenuButton trigger")
+		}
+
+		// Click opens menu.
+		if err := h.ClickPath("ms/mb-main"); err != nil {
+			t.Fatalf("ClickPath open: %v", err)
+		}
+		h.Settle()
+		menuSem, ok := h.SemanticTree().Find("ms/mb-main/menu")
+		if !ok || menuSem.Role() != core.RoleMenu || !menuSem.Private() {
+			t.Fatalf("root menu sem mismatch: ok=%v role=%q private=%v", ok, menuSem.Role(), menuSem.Private())
+		}
+		mainSem, _ = h.SemanticTree().Find("ms/mb-main")
+		if mainExp, mainHasExp := mainSem.Expanded(); !mainHasExp || !mainExp {
+			t.Fatalf("MenuButton must report Expanded=true while open, got hasExp=%v exp=%v", mainHasExp, mainExp)
+		}
+		renameSem, ok := h.SemanticTree().Find("ms/mb-main/menu/rename")
+		if !ok || renameSem.Role() != core.RoleMenuItem || renameSem.Description() != "Change item name" {
+			t.Fatalf("rename item sem mismatch: ok=%v role=%q desc=%q", ok, renameSem.Role(), renameSem.Description())
+		}
+
+		// Clicking the trigger while open closes without immediately reopening.
+		if err := h.ClickPath("ms/mb-main"); err != nil {
+			t.Fatalf("ClickPath close: %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ms/mb-main/menu"); ok {
+			t.Fatal("clicking open MenuButton trigger must close its menu without reopening")
+		}
+
+		// Re-open, click padding does nothing, then click leaf item -> closes & invokes OnSelect then Action.
+		if err := h.ClickPath("ms/mb-main"); err != nil {
+			t.Fatalf("ClickPath reopen: %v", err)
+		}
+		h.Settle()
+		menuInfo, err := dev.InspectPath(h, "ms/mb-main/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(menu): %v", err)
+		}
+		h.ClickAt(core.Point{X: menuInfo.Bounds.X + menuInfo.Bounds.Width/2, Y: menuInfo.Bounds.Y + 2})
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ms/mb-main/menu"); !ok {
+			t.Fatal("clicking menu padding must keep menu open")
+		}
+		if err := h.ClickPath("ms/mb-main/menu/rename"); err != nil {
+			t.Fatalf("ClickPath(rename): %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ms/mb-main/menu"); ok {
+			t.Fatal("choosing a leaf item must close the menu")
+		}
+		want := []string{"select:rename", "action:rename"}
+		if !slices.Equal(order, want) {
+			t.Fatalf("order = %v, want %v", order, want)
+		}
+
+		// Disabling while open closes menu and prevents zombie reopen on re-enable.
+		if err := h.ClickPath("ms/mb-main"); err != nil {
+			t.Fatalf("ClickPath reopen before disable: %v", err)
+		}
+		h.Settle()
+		disabled.Set(true)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ms/mb-main/menu"); ok {
+			t.Fatal("disabling MenuButton must close open menu")
+		}
+		disabled.Set(false)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ms/mb-main/menu"); ok {
+			t.Fatal("re-enabling MenuButton must not resurrect closed menu")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("keyboard_open_escape_outside_click_and_focus_restore", func(t *testing.T) {
+		t.Parallel()
+		var picked string
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.MenuButton("Open",
+					widgets.MenuItem{ID: "first", Title: "Alpha", OnSelect: func(*core.Cx) { picked = "first" }},
+					widgets.MenuItem{ID: "second", Title: "Beta", OnSelect: func(*core.Cx) { picked = "second" }},
+					widgets.MenuItem{ID: "third", Title: "Gamma", OnSelect: func(*core.Cx) { picked = "third" }},
+				).ID("mb").Element(),
+				core.Div().ID("after").Style(core.NewStyle().Width(100).Height(30).Build()).Focusable(true),
+			),
+			dev.WithSize(400, 300),
+		)
+		defer h.Close()
+
+		btnInfo, err := dev.Inspect(h, "mb")
+		if err != nil {
+			t.Fatalf("Inspect(mb): %v", err)
+		}
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+
+		// ArrowUp opens highlighting last item, Home jumps to first, End jumps to last.
+		h.Press(core.KeyUp)
+		thirdSem, ok := h.SemanticTree().Find("mb/menu/third")
+		if !ok || !thirdSem.Selected() {
+			t.Fatalf("ArrowUp must open menu with last item selected, got ok=%v sel=%v", ok, thirdSem.Selected())
+		}
+		h.Press(core.KeyHome)
+		if firstSem, _ := h.SemanticTree().Find("mb/menu/first"); !firstSem.Selected() {
+			t.Fatal("Home must select first item")
+		}
+		h.Press(core.KeyEnd)
+		if lastSem, _ := h.SemanticTree().Find("mb/menu/third"); !lastSem.Selected() {
+			t.Fatal("End must select last item")
+		}
+
+		// Escape closes and restores focus to trigger.
+		h.Press(core.KeyEscape)
+		if _, ok := h.SemanticTree().Find("mb/menu"); ok {
+			t.Fatal("Escape must close menu")
+		}
+		if got := h.FocusedNode(); got != btnInfo.NodeID {
+			t.Fatalf("focus after Escape = %d, want trigger %d", got, btnInfo.NodeID)
+		}
+
+		// ArrowDown opens highlighting first item, Enter activates it.
+		h.Press(core.KeyDown)
+		firstSem, ok := h.SemanticTree().Find("mb/menu/first")
+		if !ok || !firstSem.Selected() {
+			t.Fatalf("ArrowDown must open menu with first item selected, got ok=%v sel=%v", ok, firstSem.Selected())
+		}
+		h.Press(core.KeyEnter)
+		if picked != "first" {
+			t.Fatalf("Enter picked = %q, want first", picked)
+		}
+
+		// Open with Space, close with outside click.
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeySpace)
+		if _, ok := h.SemanticTree().Find("mb/menu"); !ok {
+			t.Fatal("Space must open menu")
+		}
+		h.ClickAt(core.Point{X: 350, Y: 250})
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("mb/menu"); ok {
+			t.Fatal("outside click must close menu")
+		}
+	})
+}
+
+func TestMenuRichKindsTypeaheadAndNormalization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("checkbox_radiogroup_section_typeahead_and_dedup", func(t *testing.T) {
+		t.Parallel()
+		pinned := core.NewState(false)
+		sortMode := core.NewState("name")
+		sortAct := core.NewActionOf[string]("menu.sort", core.Mutate)
+		var lastSort string
+		app := core.NewApp()
+		app.On(sortAct.Handle(func(_ *core.Cx, v string) error {
+			lastSort = v
+			sortMode.Set(v)
+			return nil
+		}))
+
+		var onSelectSort string
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(460, 400),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+			dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
+				p := pinned.Get(cx)
+				s := sortMode.Get(cx)
+				return widgets.MenuButton("View",
+					widgets.MenuSection("Display"),
+					widgets.MenuCheckboxItem(p, widgets.MenuItem{
+						ID:       "pin",
+						Title:    "Pin Panel",
+						Keys:     "mod-p",
+						OnSelect: func(*core.Cx) { pinned.Set(!p) },
+					}),
+					widgets.MenuSeparator,
+					widgets.MenuRadioGroup("sort", s).
+						Item("name", widgets.MenuItem{ID: "name", Title: "Name"}).
+						Item("date", widgets.MenuItem{ID: "date", Title: "Date Modified"}).
+						Item("size", widgets.MenuItem{ID: "size", Title: "Size"}).
+						Action(sortAct),
+					widgets.MenuRadioGroup("align", "left").
+						Item("left", widgets.MenuItem{Title: "Left"}).
+						Item("right", widgets.MenuItem{Title: "Right"}).
+						OnSelect(func(_ *core.Cx, v string) { onSelectSort = v }),
+					// Duplicate explicit IDs must be deduplicated cleanly.
+					widgets.MenuItem{ID: "dup", Title: "Delta One"},
+					widgets.MenuItem{ID: "dup", Title: "Delta Two"},
+					widgets.MenuItem{ID: "dup", Title: "Bad Key", Keys: "not-a-valid-keystroke"},
+					// Invalid combinations normalize gracefully without panicking.
+					widgets.MenuCheckboxItem(true, widgets.MenuSeparator),
+					widgets.MenuCheckboxItem(true, widgets.MenuSection("Ignored Check")),
+					widgets.MenuCheckboxItem(true, widgets.MenuSubmenu("SubWrap", widgets.MenuItem{Title: "Child"})),
+					widgets.MenuCheckboxItem(true, widgets.MenuRadioGroup("gwrap", 1).Item(1, widgets.MenuItem{Title: "One"}).OnSelect(nil)),
+					widgets.MenuCheckboxItem(true, widgets.MenuCheckboxItem(false, widgets.MenuItem{ID: "doublechk", Title: "Double Check"})),
+					// RadioGroup sanitization: nested group/checkbox/radio/action/onselect/submenu/sep/section/dup/uncomparable.
+					widgets.MenuRadioGroup[any]("mixed", []int{1}).
+						Item(1, widgets.MenuItem{Title: "Valid Any"}).
+						Item([]int{2}, widgets.MenuItem{Title: "Uncomparable"}).
+						OnSelect(nil),
+					widgets.MenuRadioGroup("badgrp", "a").
+						Item("a", widgets.MenuCheckboxItem(true, widgets.MenuItem{Title: "Opt A"})).
+						Item("a", widgets.MenuItem{Title: "Dup A"}).
+						Item("b", widgets.MenuItem{
+							Title:     "Opt B",
+							Separator: true,
+							Items:     []widgets.MenuItem{{Title: "X"}},
+							Action:    sortAct.With("b"),
+							OnSelect:  func(*core.Cx) {},
+						}).
+						Disabled(false).
+						OnSelect(nil),
+				).ID("view").Element()
+			})),
+		)
+		defer h.Close()
+
+		btnInfo, err := dev.Inspect(h, "view")
+		if err != nil {
+			t.Fatalf("Inspect(view): %v", err)
+		}
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+
+		secSem, ok := h.SemanticTree().Find("view/menu/item0")
+		if !ok || secSem.Role() != core.RoleHeading || secSem.Label() != "Display" {
+			t.Fatalf("section sem mismatch: ok=%v role=%q label=%q", ok, secSem.Role(), secSem.Label())
+		}
+		pinSem, ok := h.SemanticTree().Find("view/menu/pin")
+		if !ok || pinSem.Role() != core.RoleMenuItemCheckbox || pinSem.Checked() != core.TriStateFalse {
+			t.Fatalf("checkbox item sem mismatch: ok=%v role=%q checked=%v", ok, pinSem.Role(), pinSem.Checked())
+		}
+		grpSem, ok := h.SemanticTree().Find("view/menu/sort")
+		grpCount, grpHasCount := grpSem.Count()
+		if !ok || grpSem.Role() != core.RoleGroup || !grpHasCount || grpCount != 3 {
+			t.Fatalf("radio group sem mismatch: ok=%v role=%q hasCount=%v count=%d", ok, grpSem.Role(), grpHasCount, grpCount)
+		}
+		nameSem, ok := h.SemanticTree().Find("view/menu/sort/name")
+		if !ok || nameSem.Role() != core.RoleMenuItemRadio || nameSem.Checked() != core.TriStateTrue {
+			t.Fatalf("radio option sem mismatch: ok=%v role=%q checked=%v", ok, nameSem.Role(), nameSem.Checked())
+		}
+
+		// Single-letter typeahead cycles across items starting with 'd' (Date Modified -> Delta One -> Delta Two).
+		h.Press(core.KeyName("d"))
+		dateSem, _ := h.SemanticTree().Find("view/menu/sort/date")
+		if !dateSem.Selected() {
+			t.Fatal("first 'd' must select Date Modified")
+		}
+		h.Press(core.KeyName("d"))
+		dup1Sem, _ := h.SemanticTree().Find("view/menu/dup")
+		if !dup1Sem.Selected() {
+			t.Fatal("second 'd' must cycle to Delta One")
+		}
+
+		// Advance past 500ms typeahead timeout, then type multi-char "si" to hit Size.
+		h.Advance(600 * time.Millisecond)
+		h.Settle()
+		h.Press(core.KeyName("s"))
+		h.Press(core.KeyName("i"))
+		sizeSem, _ := h.SemanticTree().Find("view/menu/sort/size")
+		if !sizeSem.Selected() {
+			t.Fatal("typeahead 'si' must select Size")
+		}
+		h.Press(core.KeyEnter)
+		if lastSort != "size" {
+			t.Fatalf("radio action sort = %q, want size", lastSort)
+		}
+
+		// Re-open and toggle checkbox item and OnSelect radio option.
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+		h.Press(core.KeyEnter)
+		if !pinned.Peek() {
+			t.Fatal("activating checkbox item must toggle pinned=true")
+		}
+		if err := h.ClickPath("view"); err != nil {
+			t.Fatalf("ClickPath(view): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("view/menu/align/item1"); err != nil {
+			t.Fatalf("ClickPath(align/item1): %v", err)
+		}
+		h.Settle()
+		if onSelectSort != "right" {
+			t.Fatalf("radio OnSelect = %q, want right", onSelectSort)
+		}
+
+		// Tab closes menu.
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+		h.Press(core.KeyTab)
+		if _, ok := h.SemanticTree().Find("view/menu"); ok {
+			t.Fatal("Tab must close open menu")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("nil_builders_and_empty_items_are_safe", func(t *testing.T) {
+		t.Parallel()
+		var nilMB *widgets.MenuButtonElement
+		if nilMB.Variant(widgets.MenuButtonPrimary).Icon(nil).Content(nil).Label("x").Disabled(true).
+			Style().Paint(core.PaintBindings{}).Ref(nil).Private().ID("x").ScopeID("s").Key("k").
+			GlobalKey(core.GlobalKey{}).Element() != nil {
+			t.Fatal("nil MenuButtonElement chain must return nil")
+		}
+		var nilCM *widgets.ContextMenuElement
+		if nilCM.Disabled(true).Style().Paint(core.PaintBindings{}).Ref(nil).Private().ID("x").
+			ScopeID("s").Key("k").GlobalKey(core.GlobalKey{}).Element() != nil {
+			t.Fatal("nil ContextMenuElement chain must return nil")
+		}
+		var nilRG *widgets.MenuRadioGroupBuilder[int]
+		if nilRG.Item(1, widgets.MenuItem{}).Disabled(true) != nil {
+			t.Fatal("nil MenuRadioGroupBuilder chain must return nil")
+		}
+		if (nilRG.Action(nil)).Title != "" || (nilRG.OnSelect(nil)).Title != "" {
+			t.Fatal("nil MenuRadioGroupBuilder finishers must return zero MenuItem")
+		}
+	})
+}
+
+func TestContextMenuPointerKeyboardDismissAndDisabled(t *testing.T) {
+	t.Parallel()
+	var picked string
+	disabled := core.NewState(false)
+	ref := core.NewRef()
+	gk := core.NewGlobalKey()
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return core.Column(
+				widgets.ContextMenu(
+					[]widgets.MenuItem{
+						{ID: "open", Title: "Open", Keys: "enter", OnSelect: func(*core.Cx) { picked = "open" }},
+						{ID: "copy", Title: "Copy", Keys: "mod-c", OnSelect: func(*core.Cx) { picked = "copy" }},
+					},
+					core.Div(core.Text("Target Area")).
+						ID("target").
+						Focusable(true).
+						Style(core.NewStyle().Width(180).Height(80).Build()),
+				).ID("ctx").ScopeID("cs").Key("ck").GlobalKey(gk).Ref(ref).Private().
+					Disabled(disabled.Get(cx)).
+					Paint(core.PaintBindings{}).Style(core.NewStyle().Margin(1).Build()).Element(),
+				widgets.ContextMenu(
+					nil,
+					core.Div(core.Text("Empty Menu")).ID("empty").Style(core.NewStyle().Width(100).Height(40).Build()),
+				).ID("ctx-empty").Element(),
+			)
+		}),
+		dev.WithSize(420, 320),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	if !ref.NodeID().Valid() {
+		t.Fatal("ContextMenu Ref must bind to host container")
+	}
+
+	// Right-click opens menu anchored at pointer position.
+	if err := h.RightClickPath("cs/target"); err != nil {
+		t.Fatalf("RightClickPath(cs/target): %v", err)
+	}
+	h.Settle()
+	menuSem, ok := h.SemanticTree().Find("cs/ctx/menu")
+	if !ok || menuSem.Role() != core.RoleMenu || !menuSem.Private() {
+		t.Fatalf("context menu sem mismatch: ok=%v role=%q private=%v", ok, menuSem.Role(), menuSem.Private())
+	}
+	if err := h.ClickPath("cs/ctx/menu/open"); err != nil {
+		t.Fatalf("ClickPath(open): %v", err)
+	}
+	h.Settle()
+	if picked != "open" {
+		t.Fatalf("context menu picked = %q, want open", picked)
+	}
+
+	// Shift+F10 opens context menu via keyboard, ArrowDown moves selection, Enter activates Copy.
+	targetInfo, err := dev.InspectPath(h, "cs/target")
+	if err != nil {
+		t.Fatalf("InspectPath(cs/target): %v", err)
+	}
+	h.Focus(targetInfo.NodeID)
+	h.Settle()
+	h.Press(core.KeyF10, core.ModifierShift)
+	openSem, ok := h.SemanticTree().Find("cs/ctx/menu/open")
+	if !ok || !openSem.Selected() {
+		t.Fatalf("Shift+F10 must open context menu with first item selected, got ok=%v sel=%v", ok, openSem.Selected())
+	}
+	h.Press(core.KeyDown)
+	h.Press(core.KeyEnter)
+	if picked != "copy" {
+		t.Fatalf("keyboard context menu picked = %q, want copy", picked)
+	}
+
+	// Menu key opens context menu, Escape closes and restores focus to target.
+	h.Focus(targetInfo.NodeID)
+	h.Settle()
+	h.Press(core.KeyMenu)
+	if _, ok := h.SemanticTree().Find("cs/ctx/menu"); !ok {
+		t.Fatal("Menu key must open context menu")
+	}
+	h.Press(core.KeyEscape)
+	if _, ok := h.SemanticTree().Find("cs/ctx/menu"); ok {
+		t.Fatal("Escape must close context menu")
+	}
+	if got := h.FocusedNode(); got != targetInfo.NodeID {
+		t.Fatalf("focus after Escape = %d, want target %d", got, targetInfo.NodeID)
+	}
+
+	// Empty items do not open a popup.
+	if err := h.RightClick("empty"); err != nil {
+		t.Fatalf("RightClick(empty): %v", err)
+	}
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("ctx-empty/menu"); ok {
+		t.Fatal("empty ContextMenu must not open popup")
+	}
+
+	// Disabled suppresses opening and closes an already open menu.
+	if err := h.RightClickPath("cs/target"); err != nil {
+		t.Fatalf("RightClickPath before disable: %v", err)
+	}
+	h.Settle()
+	disabled.Set(true)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("cs/ctx/menu"); ok {
+		t.Fatal("disabling ContextMenu must close open menu")
+	}
+	if err := h.RightClickPath("cs/target"); err != nil {
+		t.Fatalf("RightClickPath while disabled: %v", err)
+	}
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("cs/ctx/menu"); ok {
+		t.Fatal("disabled ContextMenu must not reopen")
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}

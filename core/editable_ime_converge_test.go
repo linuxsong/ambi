@@ -40,10 +40,17 @@ func batchSelect(session uint64, start, end int) platform.IMEBatchOp {
 
 type imeSpyRealWindow struct {
 	*fakeRealWindow
-	sets []*platform.TextInput
+	sets   []*platform.TextInput
+	onHide func()
 }
 
 func (w *imeSpyRealWindow) SetTextInput(ti *platform.TextInput) { w.sets = append(w.sets, ti) }
+func (w *imeSpyRealWindow) Hide() {
+	if w.onHide != nil {
+		w.onHide()
+	}
+	w.fakeRealWindow.Hide()
+}
 
 // runIMERealWindow opens one real-host window, activates it, focuses the
 // EditableText with id "ed", and hands control to body.
@@ -211,7 +218,7 @@ func TestIMEEmptyPreeditWhileFocusLeavingKeepsComposition(t *testing.T) {
 }
 
 // P1-3: foreign text edits abort every later step; foreign selection edits
-// abort only steps carrying absolute offsets.
+// abort only steps carrying absolute offsets or deleting around the selection.
 func TestIMECompoundStepsHonorForeignEdits(t *testing.T) {
 	resetText := func(st *TextFieldState) { st.SetText("RESET") }
 	moveCaret := func(st *TextFieldState) { st.SetSelection(CollapsedSelection(0)) }
@@ -251,6 +258,21 @@ func TestIMECompoundStepsHonorForeignEdits(t *testing.T) {
 		{"batch_absolute_select_after_caret_move", moveCaret, func(s uint64) func(*Window) {
 			return batch(s, batchCommit(s, "A"), batchSelect(s, 0, 3), batchCommit(s, "B"))
 		}, "xyA", ""},
+		{"batch_delete_before_after_caret_move", moveCaret, func(s uint64) func(*Window) {
+			del := batchCommit(s, "B")
+			del.Commit.DeleteBefore = 3
+			return batch(s, batchCommit(s, "A"), del, batchCommit(s, "C"))
+		}, "xyA", ""},
+		{"batch_delete_after_after_caret_move", moveCaret, func(s uint64) func(*Window) {
+			del := batchCommit(s, "")
+			del.Commit.DeleteAfter = 3
+			return batch(s, batchCommit(s, "A"), del, batchCommit(s, "C"))
+		}, "xyA", ""},
+		{"batch_delete_before_after_own_edit", func(*TextFieldState) {}, func(s uint64) func(*Window) {
+			del := batchCommit(s, "B")
+			del.Commit.DeleteBefore = 2
+			return batch(s, batchCommit(s, "A"), del, batchCommit(s, "C"))
+		}, "xBC", ""},
 		{"batch_absolute_preedit_after_caret_move", moveCaret, func(s uint64) func(*Window) {
 			return batch(s, batchCommit(s, "A"), platform.IMEBatchOp{
 				Kind:    platform.IMEBatchOpPreedit,

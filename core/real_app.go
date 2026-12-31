@@ -1129,21 +1129,14 @@ func (w *Window) Activate() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
+	w.ime.pendingNativeOp = imeNativeOpActivate
 	if w.effectiveHidden() {
 		w.show()
 	}
-	if w.closed {
-		return
-	}
-	pw, permit := w.admitWindowOutbound()
-	switch permit {
-	case outboundDenied:
-		return
-	case outboundNative:
-		pw.Activate()
-	case outboundHeadless:
+	if _, permit := w.admitWindowOutbound(); permit == outboundHeadless && w.ime.lifeDepth > 0 {
 		w.setActive(true)
 	}
+	w.flushPendingNativeWindowOp()
 }
 
 // Hide logically hides w and asks the window system to hide it.
@@ -1159,13 +1152,9 @@ func (w *Window) Hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
+	w.ime.pendingNativeOp = imeNativeOpHide
 	w.hide()
-	if w.closed || !w.effectiveHidden() {
-		return
-	}
-	if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
-		pw.Hide()
-	}
+	w.flushPendingNativeWindowOp()
 }
 
 // Close closes w unconditionally, bypassing OnCloseRequest.

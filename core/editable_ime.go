@@ -241,7 +241,18 @@ type windowIMEState struct {
 	lifeDepth            int
 	desiredHidden        bool
 	desiredActive        bool
+	pendingNativeOp      imeNativeOp
 }
+
+// imeNativeOp is the latest Window.Hide or Window.Activate request not yet
+// forwarded to the native window.
+type imeNativeOp uint8
+
+const (
+	imeNativeOpNone imeNativeOp = iota
+	imeNativeOpHide
+	imeNativeOpActivate
+)
 
 type imeInputOp uint8
 
@@ -852,7 +863,8 @@ func cloneIMEBatchEditEvent(ev platform.IMEBatchEditEvent) platform.IMEBatchEdit
 }
 
 func commitNeedsEditSeq(ev *platform.IMECommitEvent) bool {
-	return ev.HasReplaceRange || (ev.HasNextPreedit && ev.NextPreedit.HasReplaceRange)
+	return ev.HasReplaceRange || ev.DeleteBefore > 0 || ev.DeleteAfter > 0 ||
+		(ev.HasNextPreedit && ev.NextPreedit.HasReplaceRange)
 }
 
 func batchOpNeedsEditSeq(op *platform.IMEBatchOp) bool {
@@ -868,8 +880,8 @@ func batchOpNeedsEditSeq(op *platform.IMEBatchOp) bool {
 	}
 }
 
-// pendingIMENeedsEditSeq reports whether in carries absolute document offsets,
-// which any foreign selection or text edit invalidates.
+// pendingIMENeedsEditSeq reports whether in carries absolute document offsets or
+// surrounding-delete lengths, which any foreign selection or text edit invalidates.
 func pendingIMENeedsEditSeq(in *pendingIMEInput) bool {
 	if in == nil {
 		return false
@@ -1150,8 +1162,7 @@ func (w *Window) dispatchPreeditEventStep(ev platform.PreeditEvent) bool {
 	}
 	if !wasActive && ev.HasReplaceRange {
 		identity := w.captureIMEIdentity(fn.id)
-		w.applyPreeditInitialReplaceRange(t, fn, state, ev)
-		if !w.canContinueIMEEvent(identity, true) {
+		if !w.applyPreeditInitialReplaceRange(t, fn, state, ev) || !w.canContinueIMEEvent(identity, true) {
 			return false
 		}
 	}
@@ -1196,17 +1207,18 @@ func resolvePreeditSelection(ev platform.PreeditEvent) (int, int) {
 	return s0, s1
 }
 
-func (w *Window) applyPreeditInitialReplaceRange(t *treeStore, fn *RenderNode, state *TextFieldState, ev platform.PreeditEvent) {
-	docLen := len(state.text)
-	rs := alignOffsetToRuneStart(state.text, min(max(ev.ReplaceStart, 0), docLen))
-	re := alignOffsetToRuneEnd(state.text, min(max(ev.ReplaceEnd, 0), docLen))
-	if rs > re {
-		rs, re = re, rs
+// applyPreeditInitialReplaceRange selects the committed range a new composition
+// replaces. Like resolveIMECommitRange it reports and refuses an invalid range.
+func (w *Window) applyPreeditInitialReplaceRange(t *treeStore, fn *RenderNode, state *TextFieldState, ev platform.PreeditEvent) bool {
+	if err := validateTextRange(state.text, TextRange{Start: ev.ReplaceStart, End: ev.ReplaceEnd}); err != nil {
+		w.reportWindowError(err)
+		return false
 	}
-	nextSel := snapSelectionToGraphemes(state.text, TextSelection{Anchor: rs, Focus: re})
+	nextSel := snapSelectionToGraphemes(state.text, TextSelection{Anchor: ev.ReplaceStart, Focus: ev.ReplaceEnd})
 	w.withIMEEditOrigin(func() {
 		w.applyEditableSelectionMode(t, fn.id, nextSel, text.AffinityStrong, false, 0, false)
 	})
+	return true
 }
 
 func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) bool {
@@ -1703,6 +1715,32 @@ func (w *Window) convergeLifecycleState() {
 	if !w.closed && w.active != prevActive {
 		w.notifyOnActiveChange(w.active)
 	}
+	w.flushPendingNativeWindowOp()
+}
+
+// flushPendingNativeWindowOp is the only outlet of Window.Hide and
+// Window.Activate to the native window. It waits for the outermost lifecycle
+// convergence and drops a request the settled visibility contradicts. Without a
+// native window activation is core state, which Window.Activate also records
+// during a convergence so that it still cancels a deactivation in progress.
+func (w *Window) flushPendingNativeWindowOp() {
+	if w.ime.lifeDepth > 0 {
+		return
+	}
+	op := w.ime.pendingNativeOp
+	w.ime.pendingNativeOp = imeNativeOpNone
+	if w.closed || op == imeNativeOpNone || w.effectiveHidden() != (op == imeNativeOpHide) {
+		return
+	}
+	pw, permit := w.admitWindowOutbound()
+	switch {
+	case permit == outboundNative && op == imeNativeOpHide:
+		pw.Hide()
+	case permit == outboundNative:
+		pw.Activate()
+	case permit == outboundHeadless && op == imeNativeOpActivate:
+		w.setActive(true)
+	}
 }
 
 func (w *Window) settleIMEForExit(stillWanted func() bool) bool {
@@ -1794,9 +1832,7 @@ func (p *framePipeline) commitIMEFrameState(skipPaint bool) {
 	if p == nil || p.verifyOnly || p.tree == nil {
 		return
 	}
-	if !skipPaint {
-		p.tree.imeNeedsResolve = false
-	}
+	p.tree.imeNeedsResolve = false
 	if p.win != nil {
 		p.win.ime.queryCache.clear()
 		if skipPaint && (p.tree.editableNodeCount > 0 || p.win.ime.sync.lastSynced.active) {
@@ -2173,19 +2209,21 @@ func (w *Window) imeFonts() *text.FontSystem {
 
 // mainTreeIMELayout fills ql from the layout the frame pipeline already resolved
 // on ec, failing closed on any document, selection, or preedit revision mismatch.
-// A nil wantKey also accepts a layout built under an older layout key.
+// A nil wantKey also accepts a layout built under an older layout key. Its scroll
+// is the frame one: equal to the committed scroll between frames, and the scroll
+// being painted while a paint callback queries.
 func mainTreeIMELayout(ec *editableCold, state *TextFieldState, ql imeQueryLayout, wantKey *editableLayoutKey) (imeQueryLayout, bool) {
 	if ql.comp != nil {
 		pe := ec.preedit
 		if !pe.matchesBase(state) || pe.preeditRev != ql.comp.rev || (wantKey != nil && pe.layoutKey != *wantKey) {
 			return imeQueryLayout{}, false
 		}
-		ql.doc, ql.para, ql.breakMap, ql.blocks, ql.scrollX = pe.doc, pe.para, pe.breakMap, pe.blocks, pe.committedScrollX
+		ql.doc, ql.para, ql.breakMap, ql.blocks, ql.scrollX = pe.doc, pe.para, pe.breakMap, pe.blocks, pe.frameScrollX
 	} else {
 		if ec.layoutTextRev != state.textRev || (wantKey != nil && ec.layoutKey != *wantKey) {
 			return imeQueryLayout{}, false
 		}
-		ql.doc, ql.para, ql.breakMap, ql.blocks, ql.scrollX = state.text, ec.para, ec.breakMap, ec.blocks, ec.committedScrollX
+		ql.doc, ql.para, ql.breakMap, ql.blocks, ql.scrollX = state.text, ec.para, ec.breakMap, ec.blocks, ec.frameScrollX
 	}
 	if ql.multi {
 		return ql, ql.blocks != nil
@@ -2193,7 +2231,7 @@ func mainTreeIMELayout(ec *editableCold, state *TextFieldState, ql imeQueryLayou
 	return ql, ql.para != nil
 }
 
-// refreshIMEQueryScrollX replaces the committed scroll of a main-tree layout
+// refreshIMEQueryScrollX replaces the resolved scroll of a main-tree layout
 // with the one the next frame settles on when any input to the single-line
 // scroll changed since the frame that resolved ec.
 func refreshIMEQueryScrollX(ec *editableCold, state *TextFieldState, ql imeQueryLayout, localContentRect Rect, activeFocus bool) imeQueryLayout {
@@ -2202,6 +2240,8 @@ func refreshIMEQueryScrollX(ec *editableCold, state *TextFieldState, ql imeQuery
 	}
 	sig := &ec.resolvedSig
 	if !ec.resolved ||
+		sig.preeditActive ||
+		sig.state != state ||
 		sig.activeFocus != activeFocus ||
 		sig.textRev != state.textRev ||
 		sig.sel != state.sel ||

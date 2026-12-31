@@ -643,6 +643,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		t.editableNeedsResolve ||
+		t.imeNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingLogicalScrollWork() ||

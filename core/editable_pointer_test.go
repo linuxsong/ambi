@@ -870,7 +870,7 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		eID, _ := hcEmpty.win.pipeline.tree.lookupByID("empty_sl")
 		eNode := hcEmpty.win.pipeline.tree.arena.resolve(eID)
 		stEmpty.SetText("stale-unsettled")
-		if _, off, _ := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty); off.X != -eNode.editableCold().committedScrollX {
+		if _, off, _ := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty, 0, false); off.X != -eNode.editableCold().committedScrollX {
 			t.Fatalf("stale single-line editableClickGeom scrollX=%v, want %v", off.X, -eNode.editableCold().committedScrollX)
 		}
 

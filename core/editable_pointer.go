@@ -62,6 +62,10 @@ type editableDragSession struct {
 	lastPos      Point
 	lastMods     Modifiers
 	edgeLastTick time.Time
+	// The press that ended a composition keeps the preedit scroll on screen until
+	// a frame publishes the next committed one.
+	hasScrollXOverride bool
+	scrollXOverride    float32
 	// No shadow timer boolean: w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) is the sole SSOT.
 }
 
@@ -90,7 +94,7 @@ func (r *inputRouter) findEditablePointerTarget(chain []NodeID) *RenderNode {
 	return nil
 }
 
-func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState) (bounds Rect, scrollOff Point, layout editableClickLayoutIdentity) {
+func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState, overrideScrollX float32, override bool) (bounds Rect, scrollOff Point, layout editableClickLayoutIdentity) {
 	_, localContentRect, _ := editablePaddingAndContentRect(target)
 	bounds = shiftRectToWindowCoords(t, target, localContentRect)
 	ec := target.editableCold()
@@ -120,6 +124,9 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		return bounds, scrollOff, layout
 	}
 	if para, _, scrollX := ec.singleLineHitLayout(state); para != nil {
+		if override {
+			scrollX = clampF32(overrideScrollX, 0, singleLineMaxScrollX(&para.Lines[0], bounds.Width, scale))
+		}
 		focused := target.flags&flagHasFocus != 0 && r.win.active
 		scrollOff.X = singleLineOriginX(&para.Lines[0], bounds, scale, ec.textAlign, focused, scrollX) - bounds.X
 	} else {
@@ -128,8 +135,8 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 	return bounds, scrollOff, layout
 }
 
-func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
-	bounds, scrollOff, layout := r.editableClickGeom(t, target, state)
+func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int, overrideScrollX float32, override bool) int {
+	bounds, scrollOff, layout := r.editableClickGeom(t, target, state, overrideScrollX, override)
 	now := r.eventNow()
 	prev := r.editable.lastClick
 	sameTarget := prev.count > 0 &&
@@ -185,7 +192,8 @@ func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, 
 	var idx int
 	var aff text.Affinity
 	var ok bool
-	if overrideScrollX, override := r.refreshEditableHitLayout(t, target, committedNow); override {
+	overrideScrollX, override := r.refreshEditableHitLayout(t, target, committedNow)
+	if override {
 		idx, aff, ok = r.editableHitOffsetAt(t, target, ev.Position, overrideScrollX)
 	} else {
 		idx, aff, ok = r.editableDragHitOffset(t, target, ev.Position)
@@ -213,7 +221,7 @@ func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, 
 		anchorEnd = state.sel.Anchor
 		nextSel = TextSelection{Anchor: anchorStart, Focus: idx}
 	} else {
-		clicks := r.resolveEditableDownClicks(t, target, state, ev, rawClicks)
+		clicks := r.resolveEditableDownClicks(t, target, state, ev, rawClicks, overrideScrollX, override)
 		mode = editableSelectMode((clicks - 1) % 3)
 		if mode == editableSelectChar {
 			anchorStart, anchorEnd = idx, idx
@@ -242,6 +250,9 @@ func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, 
 		anchorEnd:   anchorEnd,
 		lastPos:     ev.Position,
 		lastMods:    ev.Modifiers,
+
+		hasScrollXOverride: override,
+		scrollXOverride:    overrideScrollX,
 	}
 	if ev.Type != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
@@ -369,6 +380,7 @@ func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
 		r.stopEditableDrag()
 		return
 	}
+	r.editable.drag.hasScrollXOverride = false
 	// If the live editable switched to single-line, lost scrollability, or was
 	// clipped completely out of view, keep drag selection alive while immediately
 	// disarming edge auto-scroll.
@@ -403,6 +415,9 @@ func (r *inputRouter) resolveLiveEditableForDrag(t *treeStore, d *editableDragSe
 func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
 	ec := n.editableCold()
 	if !ec.effectiveMultiLine() {
+		if d := &r.editable.drag; d.hasScrollXOverride && d.targetID == n.id {
+			return r.editableHitOffsetAt(t, n, winPos, d.scrollXOverride)
+		}
 		return r.editableHitOffset(t, n, winPos)
 	}
 	hitPos, isLocal, ok := editablePointerPos(t, n, winPos)
@@ -427,8 +442,8 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 // about to be hit-tested first committed a composition whose text no presented
 // layout shows: an InputFilter rewrote it, or its preedit never reached a frame.
 // When that commit is this same press (committedNow), it also returns the preedit
-// scroll still on screen for this one single-line hit test; the committed scroll
-// itself stays owned by commitEditableFrames.
+// scroll still on screen, which the single-line gesture keeps hit-testing with;
+// the committed scroll itself stays owned by commitEditableFrames.
 func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode, committedNow bool) (overrideScrollX float32, override bool) {
 	ec := n.editableCold()
 	state, preedit, pipe := ec.state, ec.preedit, r.win.pipeline

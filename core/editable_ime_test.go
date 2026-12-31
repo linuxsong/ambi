@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -335,9 +336,13 @@ func TestIMEEmptyFieldPlaceholderOverlayFirstFrameP0AndMultiLineD3021(t *testing
 	baseBlocksText := baseBlocksPtr.Text()
 
 	longPreedit := strings.Repeat("preedit wrapped content ", 18)
+	fullDirtySeq := hcMulti.win.pipeline.tree.fullDirtySeq
 	hcMulti.win.sendPreedit(longPreedit, len(longPreedit))
-	if hcMulti.win.hasLogicalWorkForDiscreteFlush() {
-		t.Fatal("pure multi-line Preedit must NOT trigger hasLogicalWorkForDiscreteFlush")
+	if hcMulti.win.pipeline.tree.fullDirtySeq != fullDirtySeq {
+		t.Fatal("D3021 violation: pure multi-line Preedit dirtied the committed layout")
+	}
+	if !hcMulti.win.hasLogicalWorkForDiscreteFlush() {
+		t.Fatal("multi-line Preedit changes the scroll range the next discrete input acts on")
 	}
 	hcMulti.Frame()
 	if nML.bounds.Height != baseBounds.Height {
@@ -1500,6 +1505,37 @@ func TestIMER2P1FocusLeavingAndQueueOriginSplit(t *testing.T) {
 	if stQ.PeekText() != "ab" || stQ.PeekSelection() != CollapsedSelection(2) {
 		t.Fatalf("P1-2(b): stale absolute-offset IME ops leaked past editSeq: text=%q sel=%+v", stQ.PeekText(), stQ.PeekSelection())
 	}
+	// A queued surrounding delete counts bytes around the selection it was computed
+	// against, so a local key replayed before it invalidates it too.
+	for _, key := range []KeyEvent{{Key: KeyBackspace}, editableLineStartKey()} {
+		for _, del := range []platform.IMECommitEvent{{DeleteBefore: 3, Text: "X"}, {DeleteAfter: 3, Text: "X"}} {
+			stDel := NewTextFieldState("abcdef")
+			hcDel := newIMEHeadless(t, EditableText(EditableTextSpec{State: stDel, LineLimits: SingleLine()}).ID("del").
+				Style(NewStyle().Width(200).Height(32).Build()), 260, 100)
+			focusEditableByID(t, hcDel, "del")
+			want := "abcdef"
+			if key.Key == KeyBackspace {
+				want = "abcde"
+			}
+			hcDel.win.pipeline.enqueuePostEvent(func() {})
+			hcDel.win.sendKey(key)
+			del.Session = hcDel.win.ime.session.id
+			hcDel.win.sendIMECommit(del)
+			hcDel.SettleSync()
+			if stDel.PeekText() != want {
+				t.Fatalf("queued %s + surrounding delete %+v = %q, want %q", key.Key, del, stDel.PeekText(), want)
+			}
+			// Without a foreign edit in between, queued deletes still replay.
+			hcDel.win.sendSelectText(3, 3)
+			hcDel.win.pipeline.enqueuePostEvent(func() {})
+			hcDel.win.sendIMECommit(platform.IMECommitEvent{Session: del.Session, DeleteBefore: 1})
+			hcDel.win.sendIMECommit(platform.IMECommitEvent{Session: del.Session, DeleteAfter: 1})
+			hcDel.SettleSync()
+			if got := want[:2] + want[4:]; stDel.PeekText() != got {
+				t.Fatalf("queued consecutive deletes = %q, want %q", stDel.PeekText(), got)
+			}
+		}
+	}
 	// Verify pendingIMENeedsEditSeq classifies absolute-offset preedit/commit-in-batch accurately.
 	if !pendingIMENeedsEditSeq(&pendingIMEInput{
 		op:      imeOpPreedit,
@@ -1949,6 +1985,44 @@ func TestIMER3BatchRuntimeHaltNoopPurityAndGuardAssertions(t *testing.T) {
 			}
 			hc.win.sendPreedit("", 0)
 			hc.Frame()
+
+			// (d) [Preedit(HasReplaceRange [0, 999]), Commit("X")] halts at the Preedit, which reports
+			//     the bad range and neither moves the selection nor starts composing.
+			var reported []error
+			hc.app.OnError(func(err error) { reported = append(reported, err) })
+			sel := st.PeekSelection()
+			if queued {
+				hc.win.pipeline.enqueuePostEvent(func() {})
+			}
+			hc.win.sendIMEBatchEdit(platform.IMEBatchEditEvent{
+				Session: sess,
+				Ops: []platform.IMEBatchOp{
+					{Kind: platform.IMEBatchOpPreedit, Preedit: platform.PreeditEvent{
+						Session: sess, HasReplaceRange: true, ReplaceStart: 0, ReplaceEnd: 999, Text: "ni",
+					}},
+					{Kind: platform.IMEBatchOpCommit, Commit: platform.IMECommitEvent{Session: sess, Text: "X"}},
+				},
+			})
+			hc.SettleSync()
+			if len(reported) != 1 || !errors.Is(reported[0], errInvalidTextRange) ||
+				st.PeekText() != "hello" || st.PeekSelection() != sel || hc.win.ime.comp.active {
+				t.Fatalf("%s: [Preedit([0,999]), Commit(X)] did not halt: errors=%v text=%q sel=%+v active=%v",
+					mode, reported, st.PeekText(), st.PeekSelection(), hc.win.ime.comp.active)
+			}
+			for i, rng := range []TextRange{{Start: -1, End: 2}, {Start: 0, End: 6}, {Start: 3, End: 1}} {
+				if queued {
+					hc.win.pipeline.enqueuePostEvent(func() {})
+				}
+				hc.win.sendPreeditEvent(platform.PreeditEvent{
+					Session: sess, HasReplaceRange: true, ReplaceStart: rng.Start, ReplaceEnd: rng.End, Text: "ni",
+				})
+				hc.SettleSync()
+				if len(reported) != i+2 || !errors.Is(reported[i+1], errInvalidTextRange) ||
+					st.PeekSelection() != sel || hc.win.ime.comp.active {
+					t.Fatalf("%s: Preedit(%+v) was accepted: errors=%v sel=%+v active=%v",
+						mode, rng, reported, st.PeekSelection(), hc.win.ime.comp.active)
+				}
+			}
 		})
 	}
 

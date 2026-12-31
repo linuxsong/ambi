@@ -1005,7 +1005,7 @@ func TestTextLayoutEnvSigRichPrivateEditableAndOverlayDirty(t *testing.T) {
 		wantEnv := hc.win.pipeline.textLayoutEnv(clickNode.editableCold().textScaleFixed)
 		clickNode.editableCold().resolved = false
 		clickNode.editableCold().resolvedSig = editableResolvedSig{}
-		_, _, unresolvedLayout := hc.win.input.editableClickGeom(hc.win.pipeline.tree, clickNode, clickSt)
+		_, _, unresolvedLayout := hc.win.input.editableClickGeom(hc.win.pipeline.tree, clickNode, clickSt, 0, false)
 		if unresolvedLayout.env != wantEnv {
 			t.Fatalf("unresolved editableClickGeom env = %+v, want %+v", unresolvedLayout.env, wantEnv)
 		}

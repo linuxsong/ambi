@@ -505,15 +505,16 @@ func TestIMEPendingFocusLeavingGuardsDispatch(t *testing.T) {
 	}
 }
 
-// P1-5: visibility requested from a composition callback wins over the exit in
-// progress, and the native window follows the visibility the core settles on.
+// P1-5: visibility requested from a callback wins over the transition in
+// progress, and the native window is told exactly once, after the core settled.
 func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 	cases := map[string]struct {
-		exit       func(w *Window, native *imeSpyRealWindow)
-		reenter    func(w *Window)
-		wantHidden bool
-		wantHide   bool
-		wantRaise  int
+		exit        func(w *Window, native *imeSpyRealWindow)
+		reenter     func(w *Window)
+		reselect    func(w *Window)
+		wantHidden  bool
+		wantHideCnt int
+		wantRaise   int
 	}{
 		"hide_then_activate": {
 			exit:      func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
@@ -521,16 +522,61 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 			wantRaise: 1,
 		},
 		"hide_then_hide": {
-			exit:       func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
-			reenter:    func(w *Window) { w.Hide() },
-			wantHidden: true,
-			wantHide:   true,
+			exit:        func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
+			reenter:     func(w *Window) { w.Hide() },
+			wantHidden:  true,
+			wantHideCnt: 1,
+		},
+		"hide_reenter_then_activate": {
+			exit:      func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
+			reenter:   func(w *Window) { w.Hide() },
+			reselect:  func(w *Window) { w.Activate() },
+			wantRaise: 1,
 		},
 		"deactivate_then_hide": {
-			exit:       func(_ *Window, native *imeSpyRealWindow) { native.h.FocusChanged(false) },
-			reenter:    func(w *Window) { w.Hide() },
-			wantHidden: true,
-			wantHide:   true,
+			exit:        func(_ *Window, native *imeSpyRealWindow) { native.h.FocusChanged(false) },
+			reenter:     func(w *Window) { w.Hide() },
+			wantHidden:  true,
+			wantHideCnt: 1,
+		},
+		// The Hide that sets the case up and the one queued behind Activate.
+		"activate_then_hide": {
+			exit: func(w *Window, _ *imeSpyRealWindow) {
+				w.Hide()
+				w.pipeline.enqueuePostEvent(w.Hide)
+				w.Activate()
+			},
+			wantHidden:  true,
+			wantHideCnt: 2,
+		},
+		"hide_then_queued_activate": {
+			exit:      func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
+			reenter:   func(w *Window) { w.pipeline.enqueuePostEvent(w.Activate) },
+			wantRaise: 1,
+		},
+		// A visibility the core settles on without a request of its own still wins.
+		"hide_then_core_show": {
+			exit:    func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
+			reenter: func(w *Window) { w.show() },
+		},
+		"activate_then_core_hide": {
+			exit: func(w *Window, _ *imeSpyRealWindow) {
+				w.Hide()
+				w.pipeline.enqueuePostEvent(w.hide)
+				w.Activate()
+			},
+			wantHidden:  true,
+			wantHideCnt: 1,
+		},
+		"repeated_hide_and_activate": {
+			exit: func(w *Window, _ *imeSpyRealWindow) {
+				w.Hide()
+				w.Hide()
+				w.Activate()
+				w.Activate()
+			},
+			wantHideCnt: 2,
+			wantRaise:   2,
 		},
 	}
 	for name, tc := range cases {
@@ -540,22 +586,69 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 			field := EditableText(EditableTextSpec{
 				State:      st,
 				LineLimits: SingleLine(),
-				OnChange:   func(*Cx, string) { tc.reenter(win) },
+				OnChange: func(*Cx, string) {
+					if tc.reenter != nil {
+						tc.reenter(win)
+					}
+				},
+				OnSelectionChange: func(*Cx, TextSelection) {
+					if tc.reselect != nil {
+						tc.reselect(win)
+					}
+				},
 			}).ID("ed").Style(imeFieldStyle())
 			runIMERealWindow(t, WindowOptions{}, field, func(w *Window, native *imeSpyRealWindow) {
 				win = w
 				w.sendPreedit("ni", 2)
 				raised := native.activateCnt
+				native.onHide = func() {
+					if !w.hidden {
+						t.Error("native Hide ran before the core settled on hidden")
+					}
+				}
 				tc.exit(w, native)
 				if st.PeekText() != "ni" || w.hidden != tc.wantHidden || w.Visible() == tc.wantHidden {
 					t.Fatalf("text=%q hidden=%v, want hidden=%v", st.PeekText(), w.hidden, tc.wantHidden)
 				}
-				if (native.hideCnt > 0) != tc.wantHide || native.activateCnt-raised != tc.wantRaise {
-					t.Fatalf("native Hide x%d Activate x%d, want hide=%v activate=%d",
-						native.hideCnt, native.activateCnt-raised, tc.wantHide, tc.wantRaise)
+				if native.hideCnt != tc.wantHideCnt || native.activateCnt-raised != tc.wantRaise {
+					t.Fatalf("native Hide x%d Activate x%d, want hide=%d activate=%d",
+						native.hideCnt, native.activateCnt-raised, tc.wantHideCnt, tc.wantRaise)
 				}
 			})
 		})
+	}
+
+	// Without a native window Activate is core state, so from a composition
+	// callback it cancels the exit in progress instead of following it.
+	for _, exit := range []string{"hide", "deactivate"} {
+		t.Run("headless_"+exit+"_then_activate", func(t *testing.T) {
+			st := NewTextFieldState("")
+			var win *Window
+			hc := newIMEHeadless(t, EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+				OnChange:   func(*Cx, string) { win.Activate() },
+			}).ID("ed").Style(imeFieldStyle()), 260, 100)
+			win = hc.win
+			focusEditableByID(t, hc, "ed")
+			gen := win.deactivateGen
+			win.sendPreedit("ni", 2)
+			if exit == "hide" {
+				win.Hide()
+			} else {
+				win.setActive(false)
+			}
+			if st.PeekText() != "ni" || win.hidden || !win.active || win.deactivateGen != gen {
+				t.Fatalf("text=%q hidden=%v active=%v deactivations=%d", st.PeekText(), win.hidden, win.active, win.deactivateGen-gen)
+			}
+		})
+	}
+	hc := newIMEHeadless(t, Div(), 100, 100)
+	hc.win.setActive(false)
+	hc.win.Hide()
+	hc.win.Activate()
+	if hc.win.hidden || !hc.win.active {
+		t.Fatalf("headless Activate: hidden=%v active=%v", hc.win.hidden, hc.win.active)
 	}
 }
 
@@ -716,6 +809,57 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 		if after, _ := hc.win.imeAnchorRect(); after != before {
 			t.Fatalf("offset %d: query %+v and frame %+v disagree", offset, before, after)
 		}
+	}
+
+	// A cleared preedit leaves the scroll committed before its selection moved.
+	st.SetSelection(CollapsedSelection(60))
+	hc.Frame()
+	st.SetSelection(CollapsedSelection(0))
+	hc.win.sendPreedit("ni", 2)
+	hc.Frame()
+	hc.win.sendPreedit("", 0)
+	cleared, ok := hc.win.imeAnchorRect()
+	hc.Frame()
+	assertFrameOracle(t, hc, "cleared preedit frame")
+	if after, _ := hc.win.imeAnchorRect(); !ok || cleared != after || cleared.X < field.X {
+		t.Fatalf("cleared preedit: query %+v (ok=%v) and frame %+v disagree", cleared, ok, after)
+	}
+
+	// A query from a paint callback reads the scroll that same frame paints.
+	for _, preedit := range []string{"", "nihao"} {
+		t.Run(fmt.Sprintf("paint_callback/preedit=%q", preedit), func(t *testing.T) {
+			st := NewTextFieldState(strings.Repeat("w", 60))
+			var hc *headlessCore
+			var during []Rect
+			hc = newIMEHeadless(t, Column(
+				EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()),
+				Canvas(func(*Painter) {
+					if hc != nil {
+						anchor, _ := hc.win.imeAnchorRect()
+						during = append(during, anchor)
+					}
+				}).Style(NewStyle().Width(10).Height(10).Build()),
+			), 260, 100)
+			edID := focusEditableByID(t, hc, "ed")
+			if preedit == "" {
+				st.SetSelection(CollapsedSelection(0))
+			} else {
+				hc.win.sendPreedit(preedit, len(preedit))
+			}
+			during = nil
+			hc.Frame()
+			assertFrameOracle(t, hc, "paint callback frame")
+			after, ok := hc.win.imeAnchorRect()
+			caret, painted := findCaretQuadInBox(hc.win.pipeline.render.presentedScene(), imeFieldGeometryForTest(hc, edID))
+			if !ok || !painted || len(during) == 0 || caret.Bounds.X != after.X {
+				t.Fatalf("callbacks=%d caret=%+v (painted=%v) anchor=%+v (ok=%v)", len(during), caret.Bounds, painted, after, ok)
+			}
+			for _, anchor := range during {
+				if anchor != after {
+					t.Fatalf("paint callback read %+v, the frame painted %+v", anchor, after)
+				}
+			}
+		})
 	}
 
 	assertInside := func(where string, x float32) {
@@ -926,6 +1070,80 @@ func TestIMECommitClickHitsCommittedText(t *testing.T) {
 		if got.committing.Focus != got.onScreen || got.committing != plain.committing || got.later != plain.later {
 			t.Fatalf("filtered commit %+v, unfiltered commit %+v", got, plain)
 		}
+		if got.jittered != got.committing || got.jittered != plain.jittered {
+			t.Fatalf("filtered jitter %+v, unfiltered jitter %+v, commit %+v", got.jittered, plain.jittered, got.committing)
+		}
+	})
+
+	// The press that commits keeps the preedit scroll on screen for its whole
+	// gesture, so until a frame publishes another one a jitter stays on the
+	// pressed glyph and a second press counts only while the glyphs stayed put.
+	for _, tc := range []struct {
+		name, text, preedit string
+		filter              InputFilter
+		wantWord            bool
+	}{
+		{"wide_preedit_over_short_base", "a ", strings.Repeat("hello ", 12), reverse, false},
+		{"wide_preedit_over_short_base/unfiltered", "a ", strings.Repeat("hello ", 12), nil, false},
+		{"document_shrunk_under_scroll", strings.Repeat("w", 30) + strings.Repeat("1", 40), "hello", shrink, true},
+	} {
+		t.Run("single/press_scroll/"+tc.name, func(t *testing.T) {
+			st := NewTextFieldState(tc.text)
+			hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine(), InputFilter: tc.filter}).ID("ed").Style(imeFieldStyle()), 260, 100)
+			edID := focusEditableByID(t, hc, "ed")
+			ec := hc.win.pipeline.tree.arena.resolve(edID).cold.editable
+			field := imeFieldGeometryForTest(hc, edID)
+			hc.win.sendPreedit(tc.preedit, len(tc.preedit))
+			hc.Frame()
+			scroll := ec.committedScrollX
+			if (scroll == 0) != (len(tc.text) < 10) || ec.preedit.committedScrollX < 100 {
+				t.Fatalf("setup: committed scroll %v, preedit scroll %v", scroll, ec.preedit.committedScrollX)
+			}
+			pos := Point{X: field.X + 14, Y: field.Y + 6}
+			sendEditMouseDown(hc, pos, ModifierNone, 1)
+			pressed := st.PeekSelection()
+			sendEditMouseMove(hc, Point{X: pos.X + 1, Y: pos.Y})
+			if jittered := st.PeekSelection(); jittered != pressed || ec.committedScrollX != scroll {
+				t.Fatalf("press %+v, jitter %+v, committed scroll %v -> %v", pressed, jittered, scroll, ec.committedScrollX)
+			}
+			if clicks := hc.win.input.editable.lastClick.count; clicks != 1 || !hc.win.input.editable.drag.active {
+				t.Fatalf("jitter dropped the gesture: clicks=%d", clicks)
+			}
+			sendEditMouseUp(hc, pos)
+			sendEditMouseDown(hc, pos, ModifierNone, 2)
+			if word := !st.PeekSelection().Collapsed(); word != tc.wantWord {
+				t.Fatalf("second press selected %+v, want a word: %v", st.PeekSelection(), tc.wantWord)
+			}
+			sendEditMouseUp(hc, pos)
+			assertSettledOracle(t, hc, "after double click")
+		})
+	}
+
+	// Once a frame publishes the settled scroll, the gesture follows it.
+	t.Run("single/press_scroll/frame_ends_override", func(t *testing.T) {
+		st := NewTextFieldState("a ")
+		hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine(), InputFilter: reverse}).ID("ed").Style(imeFieldStyle()), 260, 100)
+		edID := focusEditableByID(t, hc, "ed")
+		field := imeFieldGeometryForTest(hc, edID)
+		preedit := strings.Repeat("hello ", 12)
+		hc.win.sendPreedit(preedit, len(preedit))
+		hc.Frame()
+		pos := Point{X: field.X + 14, Y: field.Y + 6}
+		sendEditMouseDown(hc, pos, ModifierNone, 1)
+		if !hc.win.input.editable.drag.hasScrollXOverride {
+			t.Fatal("press did not keep the preedit scroll")
+		}
+		hc.Frame()
+		if hc.win.input.editable.drag.hasScrollXOverride || !hc.win.input.editable.drag.active {
+			t.Fatalf("after a frame: %+v", hc.win.input.editable.drag)
+		}
+		sendEditMouseMove(hc, Point{X: pos.X + 1, Y: pos.Y})
+		want := hc.win.imeTextIndexAtFor(hc.win.ime.session.id, pos.X+1, pos.Y)
+		if got := st.PeekSelection().Focus; got != want {
+			t.Fatalf("drag after a frame reached %d, the glyph on screen is %d", got, want)
+		}
+		sendEditMouseUp(hc, pos)
+		assertSettledOracle(t, hc, "after drag")
 	})
 
 	// SetText discards the preedit, and with it the scroll that preedit was
@@ -960,4 +1178,53 @@ func TestIMECommitClickHitsCommittedText(t *testing.T) {
 			}
 		})
 	}
+}
+
+// P1-3: a press or wheel that arrives before the frame of a multi-line preedit
+// change acts on the scroll range of the document as it is now.
+func TestIMEDiscreteInputSettlesPreeditLayout(t *testing.T) {
+	lines := strings.TrimSuffix(strings.Repeat("ni\n", 8), "\n")
+	setup := func(t *testing.T, doc string) (*TextFieldState, *headlessCore, *scrollCold, Rect) {
+		t.Helper()
+		st := NewTextFieldState(doc)
+		hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: MultiLine(3, 3)}).ID("ed").
+			Style(NewStyle().Width(200).Build()), 260, 140)
+		edID := focusEditableByID(t, hc, "ed")
+		return st, hc, hc.win.pipeline.tree.arena.resolve(edID).scrollCold(), imeFieldGeometryForTest(hc, edID)
+	}
+
+	t.Run("press_after_cancel", func(t *testing.T) {
+		st, hc, sc, field := setup(t, "aaaa\nbbbb")
+		hc.win.sendPreedit(lines, len(lines))
+		hc.Frame()
+		hc.win.sendWheel(WheelEvent{Position: Point{X: field.X + 5, Y: field.Y + 5}, Delta: Point{Y: 100}})
+		hc.Frame()
+		if sc.offset.Y == 0 {
+			t.Fatal("setup: the wheel did not scroll the preedit")
+		}
+		hc.win.sendPreedit("", 0)
+		sendEditMouseDown(hc, Point{X: field.X + 2, Y: field.Y + 4}, ModifierNone, 1)
+		if got := st.PeekSelection(); got != CollapsedSelection(0) || sc.offset.Y != 0 {
+			t.Fatalf("press on the first line selected %+v at offset %v", got, sc.offset.Y)
+		}
+		sendEditMouseUp(hc, Point{X: field.X + 2, Y: field.Y + 4})
+		assertSettledOracle(t, hc, "after press")
+	})
+
+	t.Run("wheel_after_growth", func(t *testing.T) {
+		_, hc, sc, field := setup(t, "a")
+		hc.win.sendPreedit(lines, 0)
+		if sc.max.Y != 0 {
+			t.Fatalf("setup: scroll range %v before the preedit was laid out", sc.max.Y)
+		}
+		hc.win.sendWheel(WheelEvent{Position: Point{X: field.X + 5, Y: field.Y + 5}, Delta: Point{Y: 10}})
+		if sc.offset.Y <= 0 {
+			t.Fatalf("wheel over the grown preedit left offset %v (max %v)", sc.offset.Y, sc.max.Y)
+		}
+		if hc.win.pipeline.tree.imeNeedsResolve || !hc.win.pipeline.hasUnsettledFrameWork() {
+			t.Fatalf("after the logical flush: needsResolve=%v, paint pending=%v",
+				hc.win.pipeline.tree.imeNeedsResolve, hc.win.pipeline.hasUnsettledFrameWork())
+		}
+		assertSettledOracle(t, hc, "after wheel")
+	})
 }

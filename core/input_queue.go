@@ -10,6 +10,7 @@ import (
 const (
 	maxPendingInputsCap     = 1024
 	maxPendingInputsPerTurn = 64
+	maxFocusSettleFlushes   = 4
 )
 
 type discreteFlushPhase uint8
@@ -32,6 +33,7 @@ const (
 	inputKindWheel
 	inputKindPaste
 	inputKindAsyncPaste
+	inputKindIME
 )
 
 type pendingAsyncPaste struct {
@@ -49,6 +51,7 @@ type pendingInput struct {
 	wheel        WheelEvent
 	paste        platform.PasteData
 	asyncPaste   *pendingAsyncPaste
+	ime          *pendingIMEInput
 }
 
 type discreteFlushState struct {
@@ -146,22 +149,22 @@ func (w *Window) activeSatisfiesInputKind(kind pendingInputKind) bool {
 	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
 		return true
 	}
-	return w.active
+	return w.effectiveActive()
 }
 
 func (w *Window) isLiveActive() bool {
-	return w.isLiveBase() && w.active
+	return w.isLiveBase() && w.effectiveActive()
 }
 
 func (w *Window) isVisibleActive() bool {
-	return w.isLiveActive() && !w.hidden
+	return w.isLiveActive() && !w.effectiveHidden()
 }
 
 // canAcceptPointerOrWheelInput reports whether w may accept pointer, wheel, or
 // hover cursor updates (D4668 Q7=A): visible real windows accept pointer/wheel
 // while unfocused; headless windows keep requiring active for existing test contracts.
 func (w *Window) canAcceptPointerOrWheelInput() bool {
-	return w.isLiveBase() && !w.hidden && w.activeSatisfiesInputKind(inputKindPointer)
+	return w.canAcceptInputKind(inputKindPointer)
 }
 
 func (w *Window) canAcceptPointerRetainedRelease() bool {
@@ -169,7 +172,7 @@ func (w *Window) canAcceptPointerRetainedRelease() bool {
 }
 
 func (w *Window) canAcceptInputKind(kind pendingInputKind) bool {
-	return w.isLiveBase() && !w.hidden && w.activeSatisfiesInputKind(kind)
+	return w.isLiveBase() && !w.effectiveHidden() && w.activeSatisfiesInputKind(kind)
 }
 
 func (w *Window) isLiveForLogicalFlush(kind pendingInputKind, requireActive bool) bool {
@@ -198,19 +201,22 @@ func (r *inputRouter) canAcceptSyncInputFor(kind pendingInputKind) bool {
 	return r.win.canAcceptInputKind(kind) &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
 	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canDrainPendingInputs() bool {
 	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
+		!r.win.ime.sync.inPlatformSync &&
 		r.hasPendingWork()
 }
 
@@ -265,7 +271,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	}
 	r := &w.input
 	in := pendingInput{kind: inputKindPointer, pointer: canon}
-	if w.hidden {
+	if w.effectiveHidden() {
 		if !r.hasRetainedButtons() || (canon.Phase != PointerUp && canon.Phase != PointerCancel) {
 			return
 		}
@@ -293,10 +299,10 @@ func (w *Window) sendText(text string) {
 	if w.app != nil {
 		w.app.checkUIThread("Window.sendText")
 	}
-	r := &w.input
 	if !w.isVisibleActive() {
 		return
 	}
+	r := &w.input
 	if !r.canAcceptSyncInput() {
 		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
 		return
@@ -502,7 +508,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		ev := r.queue.events[r.queue.head]
 		r.queue.events[r.queue.head] = pendingInput{}
 		r.queue.head++
-		if w.hidden {
+		if w.effectiveHidden() {
 			if ev.kind == inputKindPointer && r.hasRetainedButtons() {
 				r.consumeRetainedRelease(ev.pointer)
 				drained++
@@ -528,6 +534,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPasteSync(ev.paste)
 		case inputKindAsyncPaste:
 			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
+		case inputKindIME:
+			deferred = w.dispatchPendingIMEInput(ev.ime)
 		default:
 			continue
 		}
@@ -535,7 +543,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 		drained++
-		if w.pipeline.lifecycle.hasPostEvents() || !w.canAcceptPointerRetainedRelease() {
+		if w.shouldDeferDiscreteInput() || !w.canAcceptPointerRetainedRelease() {
 			break
 		}
 	}
@@ -544,6 +552,13 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	return w.prepareLogicalFlush(in, true)
+}
+
+// shouldDeferDiscreteInput reports whether a prepared input must go back to the
+// queue head for the next frame: post-commit callbacks are still queued, or
+// focus is still moving after prepareLogicalFlush spent its settlement passes.
+func (w *Window) shouldDeferDiscreteInput() bool {
+	return w.pipeline.lifecycle.hasPostEvents() || w.hasPendingFocusSettlement()
 }
 
 func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
@@ -590,20 +605,32 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 		return true
 	}
 	flushed = true
-	w.app.Batch(func() {
-		r.flush.phase = flushRunning
-		defer func() {
-			r.flush.phase = flushDraining
-			w.scroll.preInterruptTarget = 0
-		}()
-		w.pipeline.executeFramePipeline(w.app, true)
-	})
-	_ = w.drainAppWork()
-	if w.app != nil {
-		w.app.flushOverflowStateWakes()
+	aborted := false
+	// Effects drained after a pass may move focus again; settle it before the
+	// input is admitted so it never reaches the node being left. Focus still
+	// moving after the last pass leaves the input to shouldDeferDiscreteInput.
+	for range maxFocusSettleFlushes {
+		w.app.Batch(func() {
+			r.flush.phase = flushRunning
+			defer func() {
+				r.flush.phase = flushDraining
+				w.scroll.preInterruptTarget = 0
+			}()
+			w.pipeline.executeFramePipeline(w.app, true)
+		})
+		_ = w.drainAppWork()
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
+		aborted = r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
+		if aborted || !w.hasPendingFocusSettlement() {
+			break
+		}
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
 	completed = true
+	if !aborted && w.hasPendingFocusSettlement() {
+		w.wakeIfNeedsNextFrame()
+	}
 	return !aborted
 }
 
@@ -616,6 +643,7 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		t.editableNeedsResolve ||
+		t.imeNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingLogicalScrollWork() ||

@@ -244,6 +244,33 @@ func (b *Blocks) editParagraphRange(start, oldEnd int, joinPrevCR bool) (i0, i1,
 	return i0, i1, rs, re
 }
 
+// Clone returns an independent shallow copy of b that shares existing shaped
+// and broken paragraphs without shaping or breaking lines again. Both b and
+// the clone mark shared paragraphs copy-on-write so subsequent Update calls on
+// either side cannot mutate the other's Paragraphs or slice backing.
+func (b *Blocks) Clone() *Blocks {
+	if b == nil {
+		return nil
+	}
+	b.fs.mu.Lock()
+	defer b.fs.mu.Unlock()
+	for i := range b.paras {
+		b.paras[i].sharedP = true
+	}
+	return &Blocks{
+		fs:     b.fs,
+		s:      b.s,
+		runs:   slices.Clone(b.runs),
+		st:     b.st,
+		opt:    b.opt,
+		gen:    b.gen,
+		paras:  slices.Clone(b.paras),
+		width:  b.width,
+		height: b.height,
+		lines:  b.lines,
+	}
+}
+
 // ExtractEditSpan extracts a standalone layout holding the paragraphs of b
 // overlapping [start, oldEnd), plus the counts of untouched prefix and suffix
 // paragraphs around them. It reuses b's shaped paragraphs without calling the

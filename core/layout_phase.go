@@ -630,12 +630,8 @@ func (p *framePipeline) placeNode(n *RenderNode, parentX, parentY, scale float32
 		p.markVirtualScrollPlaceDirty(n, scale)
 		return
 	}
-	if n.flags&flagScrollable != 0 && n.flags&flagHidden == 0 {
-		if n.kind == kindEditableText {
-			p.syncPlacedEditableScrollMetrics(n, scale)
-		} else {
-			p.syncPlacedScrollMetrics(n, l, scale)
-		}
+	if n.flags&flagScrollable != 0 && n.flags&flagHidden == 0 && n.kind != kindEditableText {
+		p.syncPlacedScrollMetrics(n, l, scale)
 	}
 	if n.kind == kindText {
 		if n.flags&flagHidden == 0 {
@@ -729,11 +725,16 @@ func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale flo
 	placedPx := editableWrapWidthPx(contentRect.Width, scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
+	docLen := len(ec.state.text)
+	if ec.preedit != nil && ec.preedit.blocks != nil {
+		blocks = ec.preedit.blocks
+		docLen = len(ec.preedit.doc)
+	}
 
 	var textHeightPx float32
 	if blocks != nil {
 		textHeightPx = blocks.Height()
-		if _, _, virtual := blocks.LineOf(len(ec.state.text), text.AffinityStrong); virtual {
+		if _, _, virtual := blocks.LineOf(docLen, text.AffinityStrong); virtual {
 			textHeightPx += blocks.LineHeight()
 		}
 	}

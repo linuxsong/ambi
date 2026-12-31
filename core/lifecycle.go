@@ -342,6 +342,7 @@ func (p *framePipeline) hasFrameWork() bool {
 	if p.tree.rootSub.needsRun(p.tree.app) ||
 		p.tree.ids.dirty ||
 		p.tree.editableNeedsResolve ||
+		p.tree.imeNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		len(p.tree.observers.pendingVisRemoved) > 0 ||
@@ -365,6 +366,7 @@ func (p *framePipeline) hasUnsettledFrameWork() bool {
 		p.tree.rootSub.state != computedClean ||
 		p.tree.ids.dirty ||
 		p.tree.editableNeedsResolve ||
+		p.tree.imeNeedsResolve ||
 		p.tree.sem.dirty ||
 		p.tree.hasDirtyOverlaySemantics() ||
 		len(p.tree.observers.pendingVisRemoved) > 0 ||
@@ -501,7 +503,8 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
-	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs {
+	hasPendingIME := p.win != nil && p.win.ime.sync.syncDirty
+	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs && !hasPendingIME {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
 		}
@@ -534,6 +537,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		app.flushOverflowStateWakes()
 	}
 	if !drained {
+		completed = true
+		return hitMask, limitNow
+	}
+	p.win.syncIMEAfterCommit()
+	if p.win.closed {
 		completed = true
 		return hitMask, limitNow
 	}
@@ -675,6 +683,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
 		p.commitEditableFrames()
+		p.commitIMEFrameState(skipPaint)
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)

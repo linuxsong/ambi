@@ -44,7 +44,7 @@ func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -105,7 +105,7 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -137,7 +137,7 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -154,10 +154,27 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	return false
 }
 
+// dispatchTextEvent inserts s into the focused text target. An event without an
+// eligible target has no side effects, not even a UTF-8 report.
 func (w *Window) dispatchTextEvent(s string) {
 	r := &w.input
 	t := r.tree()
 	if t == nil || r.dispatchRevoked() || s == "" {
+		return
+	}
+	fn := r.resolveLiveEditable(w.focus.nodeID)
+	editable := fn != nil
+	if editable {
+		if fn.cold.editable.spec.ReadOnly {
+			return
+		}
+	} else {
+		fn = r.resolveLiveKeyTarget(w.focus.nodeID)
+		if !hasTextInputHandler(fn) || isAllLineBreakOrControl(s) {
+			return
+		}
+	}
+	if w.hasPendingFocusLeaving(fn.id) {
 		return
 	}
 	r.clearEditableClickRecord()
@@ -165,22 +182,14 @@ func (w *Window) dispatchTextEvent(s string) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
 	}
-	if fn := r.resolveLiveEditable(w.focus.nodeID); fn != nil {
-		if fn.cold.editable.spec.ReadOnly {
-			return
-		}
+	if editable {
 		w.applyEditableInsert(t, fn.id, s, insertMergeKind(s))
 		return
 	}
-	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasTextInputHandler(divFn) {
-		if isAllLineBreakOrControl(s) {
-			return
-		}
-		cb := divFn.cold.interact.onTextInput
-		w.input.withNodeEventCx(t, divFn, func(cx *Cx) {
-			cb(cx, s)
-		})
-	}
+	cb := fn.cold.interact.onTextInput
+	r.withNodeEventCx(t, fn, func(cx *Cx) {
+		cb(cx, s)
+	})
 }
 
 func insertMergeKind(s string) editMergeKind {
@@ -236,6 +245,9 @@ func (w *Window) fireEditableCallbacksWithReveal(t *treeStore, targetID NodeID, 
 	})
 }
 
+// applyEditableEditResult is the shared editing entry point. An accepted edit
+// that does not come from the IME ends the composition on targetID first, so its
+// queued events cannot replay against the replaced document.
 func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng TextRange, inserted string, merge editMergeKind) (handled, accepted bool, err error) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
@@ -246,17 +258,24 @@ func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng Text
 		return true, false, nil
 	}
 	state := ec.state
-	oldSel := state.sel
 	multi := ec.spec.LineLimits.isMulti()
 	allowTab := multi || ec.spec.AcceptsTab
-	tChanged, sChanged, accepted, err := state.applyFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab, merge)
+	prep, err := state.prepareFilteredEdit(rng, inserted, ec.spec.InputFilter, multi, allowTab)
 	if err != nil {
 		return true, false, err
 	}
-	if !accepted {
+	if !prep.accepted {
 		return true, false, nil
 	}
-	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
+	if !w.ime.inIMEEdit && w.ime.comp.active && w.ime.comp.nodeID == targetID {
+		w.breakActiveCompositionExternal(t, targetID)
+		merge = editMergeNone
+	}
+	tChanged, sChanged := state.commitPreparedEdit(prep, merge)
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin(targetID, state)
+	}
+	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 	return true, true, nil
 }
 
@@ -290,6 +309,20 @@ func (w *Window) applyEditableSelectionMode(
 	preferredX float32,
 	revealCaret bool,
 ) {
+	w.applyEditableSelectionModeWithOldSel(t, targetID, nextSel, nextAff, keepPreferredX, preferredX, revealCaret, false, TextSelection{})
+}
+
+func (w *Window) applyEditableSelectionModeWithOldSel(
+	t *treeStore,
+	targetID NodeID,
+	nextSel TextSelection,
+	nextAff text.Affinity,
+	keepPreferredX bool,
+	preferredX float32,
+	revealCaret bool,
+	useOverrideOldSel bool,
+	overrideOldSel TextSelection,
+) {
 	fn := w.input.resolveLiveEditable(targetID)
 	if fn == nil {
 		return
@@ -298,6 +331,9 @@ func (w *Window) applyEditableSelectionMode(
 	state := ec.state
 	state.checkMutationAllowed("TextFieldState.applyEditableSelection")
 	oldSel := state.sel
+	if useOverrideOldSel {
+		oldSel = overrideOldSel
+	}
 	nextSel = clampAndSnapSelection(state.text, nextSel)
 	changed := state.setSelectionInternal(nextSel, nextAff)
 	if keepPreferredX {
@@ -309,7 +345,9 @@ func (w *Window) applyEditableSelectionMode(
 	} else {
 		ec.clearPreferredX()
 	}
-	if changed {
+	effectiveChanged := changed || (useOverrideOldSel && state.sel != oldSel)
+	if effectiveChanged {
+		w.recordEditableMutationOrigin(targetID, state)
 		w.fireEditableCallbacksWithReveal(t, targetID, state, oldSel, false, true, revealCaret)
 		return
 	}
@@ -405,6 +443,9 @@ func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCo
 	}
 	if !accepted {
 		return true
+	}
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 	return true
@@ -600,6 +641,9 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 		return
 	}
 	tChanged, sChanged := state.commitPreparedEdit(prep, editMergeNone)
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin(targetID, state)
+	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
@@ -819,7 +863,11 @@ func (w *Window) applyEditablePasteInsert(t *treeStore, targetID NodeID, clipTex
 	if !prep.accepted {
 		return
 	}
+	w.breakActiveCompositionExternal(t, targetID)
 	tChanged, sChanged := state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin(targetID, state)
+	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
@@ -827,14 +875,19 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *Tex
 	oldText, oldSel := state.text, state.sel
 	var ok bool
 	if redo {
-		ok = state.Redo()
+		ok = state.redoInternal()
 	} else {
-		ok = state.Undo()
+		ok = state.undoInternal()
 	}
 	if !ok {
 		return
 	}
-	w.fireEditableCallbacks(t, targetID, state, oldSel, state.text != oldText, state.sel != oldSel)
+	tChanged := state.text != oldText
+	sChanged := state.sel != oldSel
+	if tChanged || sChanged {
+		w.recordEditableMutationOrigin(targetID, state)
+	}
+	w.fireEditableCallbacks(t, targetID, state, oldSel, tChanged, sChanged)
 }
 
 func (w *Window) handleEditableNavOrEditKeyForOS(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, mod, word Modifiers, goos string) bool {

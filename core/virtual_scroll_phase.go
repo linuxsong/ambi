@@ -70,9 +70,10 @@ func (p *framePipeline) postLayoutScopeRoot(domainOverlayID NodeID) *RenderNode 
 }
 
 // runLayerPhase is the per-layer post-layout pipeline: walk the layer (claiming
-// handles and executing VirtualScroll containers in canonical order), sync
-// PinnedRow bindings, then drain scroll commands, repeating while commands make
-// progress. An open handle index is sealed for this layer before returning.
+// handles and executing VirtualScroll containers in canonical order), resolve
+// editables (including those in rows materialized by the walk), sync PinnedRow
+// bindings, then drain scroll commands, repeating while commands make progress.
+// An open handle index is sealed for this layer before returning.
 func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, syncPinned bool) (needMainRestart bool) {
 	if p == nil || p.tree == nil {
 		return false
@@ -89,6 +90,7 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 	idx := &p.handleIndex
 	walkLayer := idx.open || (hasContainers && (hasCmds || domainHasPostLayoutDirty(scopeRoot, layerID)))
 	if !walkLayer && !syncPinned && !hasCmds {
+		p.resolveEditableLayer(scopeRoot, layerID)
 		return false
 	}
 
@@ -123,6 +125,7 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 				return true
 			}
 		}
+		p.resolveEditableLayer(scopeRoot, layerID)
 		if (syncPinned || w.pass.stepProgressed) && len(p.tree.pinnedRowIDs) > 0 {
 			p.syncPinnedRowBindingsForDomain(layerID, scale)
 		}

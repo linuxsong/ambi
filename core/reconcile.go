@@ -2179,7 +2179,15 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	}
 	st.checkTextStateAvailable(elem.spec.State, node.id)
 	st.checkScrollControllerAvailable(elem.spec.ScrollController, node.id)
+	wasSecure := editableIsSecure(node)
 	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, true, elem.interact, migrated)
+	if wasSecure != editableIsSecure(node) {
+		t.imeNeedsResolve = true
+		t.markDirty(node, dirtyPaint)
+		if !t.arena.isVerifyArena && t.win != nil {
+			t.win.invalidateIMEForNodeConfigChange(t, node.id)
+		}
+	}
 	st.recordSeenTextState(elem.spec.State, node.id)
 	t.syncEditableScrollConfig(st, node, elem.spec)
 	c := node.ensureCold()
@@ -2190,6 +2198,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	} else {
 		ec := c.editable
 		stateSwapped := ec.state != elem.spec.State
+		prevMulti := ec.effectiveMultiLine()
 		limitsChanged := ec.spec.LineLimits != elem.spec.LineLimits
 		placeholderChanged := ec.spec.Placeholder != elem.spec.Placeholder
 		readOnlyChanged := ec.spec.ReadOnly != elem.spec.ReadOnly
@@ -2213,6 +2222,10 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+			if !t.arena.isVerifyArena && t.win != nil {
+				t.win.ime.queryCache.clear()
+				t.win.markIMESyncDirty()
+			}
 		} else if limitsChanged {
 			ec.clearPreferredX()
 			if elem.spec.LineLimits.isMulti() {
@@ -2226,6 +2239,9 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			}
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+			if !t.arena.isVerifyArena && t.win != nil && prevMulti != ec.effectiveMultiLine() {
+				t.win.invalidateIMEForNodeConfigChange(t, node.id)
+			}
 		} else if placeholderChanged {
 			ec.clearLayoutCache()
 			ec.resolved = false
@@ -2235,7 +2251,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		} else if readOnlyChanged {
-			t.markDirty(node, dirtySemantics)
+			t.imeNeedsResolve = true
+			t.markDirty(node, dirtyPaint|dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)

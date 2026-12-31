@@ -441,6 +441,27 @@ func (p *framePipeline) resolveStaticNodeStyle(n *RenderNode, ctx inheritedStyle
 	return nextCtx, childInh
 }
 
+// markEffectiveFlagDirty marks what a change of the effective (own or
+// inherited) state flags invalidates for static and dynamic styles alike. An
+// editable also repaints on focus exclusion, which gates its inline preedit.
+func (p *framePipeline) markEffectiveFlagDirty(n *RenderNode, prevFlags nodeFlags) {
+	changed := n.flags ^ prevFlags
+	if changed&summaryAffectingFlags != 0 {
+		p.tree.markDirty(n, dirtySummary)
+	}
+	if changed&(flagDisabled|flagPrivate) != 0 {
+		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
+	}
+	if changed&flagFocusExcluded == 0 {
+		return
+	}
+	p.tree.markDirty(n, dirtySemantics)
+	if n.kind == kindEditableText {
+		p.tree.imeNeedsResolve = true
+		p.tree.markDirty(n, dirtyPaint)
+	}
+}
+
 func (p *framePipeline) markStaticStyleDirty(
 	n *RenderNode,
 	rs *resolvedStyle,
@@ -462,15 +483,7 @@ func (p *framePipeline) markStaticStyleDirty(
 		p.tree.markDirty(n, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		return
 	}
-	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
-		p.tree.markDirty(n, dirtySummary)
-	}
-	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
-		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
-	}
-	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
-		p.tree.markDirty(n, dirtySemantics)
-	}
+	p.markEffectiveFlagDirty(n, prevFlags)
 	if prevOpacity != n.opacity || (effMask&inhTheme != 0 && (styleUsesThemeColor(rs) || n.flags&flagScrollable != 0)) {
 		p.tree.markDirty(n, dirtyPaint)
 	}
@@ -912,15 +925,7 @@ func (p *framePipeline) applyDynamicDiffDirty(
 	if prevRS.focusRingMode() != next.focusRingMode() && n.flags&(flagHasFocus|flagHasFocusWithin) != 0 {
 		p.tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
 	}
-	if n.flags&summaryAffectingFlags != prevFlags&summaryAffectingFlags {
-		p.tree.markDirty(n, dirtySummary)
-	}
-	if n.flags&flagDisabled != prevFlags&flagDisabled || n.flags&flagPrivate != prevFlags&flagPrivate {
-		p.tree.markDirty(n, dirtySemantics|dirtyPaint)
-	}
-	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
-		p.tree.markDirty(n, dirtySemantics)
-	}
+	p.markEffectiveFlagDirty(n, prevFlags)
 	if effMask&inhTheme != 0 && nodeNeedsThemeFocusRingRefresh(n) {
 		p.tree.markDirty(n, dirtyPaint|dirtySummary)
 	}

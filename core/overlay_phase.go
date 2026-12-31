@@ -732,6 +732,10 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 				st.mainPostLayoutChanged = false
 			}
 		}
+		if !needOverlay && len(p.tree.overlays) > 0 {
+			p.resolveEditableOverlays(st.scale)
+		}
+		p.resolveComposingEditable(root, st)
 		p.processEditableCaretReveals(root, st)
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}
@@ -740,13 +744,13 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
-		p.resolveEditableFrames(root, st.scale)
 		st.willFocusEditable = p.predictWillFocusEditable(root, st)
 		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
 		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
 			p.render.visualStale = true
 		}
 		if st.skipPaint {
+			p.render.visualStale = true
 			return p.tree.rootNode()
 		}
 		p.layoutResetInPaint = false
@@ -942,6 +946,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 				didLayout = true
 			}
 		}
+		p.resolveEditableOverlayChildren(ovNode, ctx.scale)
 		if len(p.tree.pinnedRowIDs) > 0 && (needStyle || didLayout || ctx.vpChanged || p.pendingBindingsSync) {
 			p.syncPinnedRowBindingsForDomain(ovNode.id, ctx.scale)
 		}

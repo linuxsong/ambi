@@ -524,7 +524,7 @@ func (a *App) abortAllExternalDragOutsOnAppClose() any {
 func (w *Window) isLiveForHeadlessExternalDragOut() bool {
 	return w != nil &&
 		!w.closed &&
-		!w.hidden &&
+		!w.effectiveHidden() &&
 		w.app != nil &&
 		w.app.canAcceptWindow() &&
 		w.pipeline != nil &&

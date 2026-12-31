@@ -139,12 +139,30 @@ func (h *dummyHeadless) PerformAction(string, string, string) bool {
 	h.performCalls++
 	return h.performOK
 }
-func (h *dummyHeadless) SetShareSupport(uint8)                            {}
-func (h *dummyHeadless) OpenedTargets() []OpenedTargetDTO                 { return nil }
-func (h *dummyHeadless) ClearOpenedTargets()                              {}
-func (h *dummyHeadless) Activate(ActivationEventDTO) bool                 { return false }
-func (h *dummyHeadless) Notifications() []NotificationDTO                 { return nil }
-func (h *dummyHeadless) ClearNotifications()                              {}
+func (h *dummyHeadless) SetShareSupport(uint8)            {}
+func (h *dummyHeadless) OpenedTargets() []OpenedTargetDTO { return nil }
+func (h *dummyHeadless) ClearOpenedTargets()              {}
+func (h *dummyHeadless) Activate(ActivationEventDTO) bool { return false }
+func (h *dummyHeadless) Notifications() []NotificationDTO { return nil }
+func (h *dummyHeadless) ClearNotifications()              {}
+func (h *dummyHeadless) SendPreedit(string, int)          {}
+func (h *dummyHeadless) SendPreeditWithClauses(string, int, int, []IMEClauseDTO) {
+}
+func (h *dummyHeadless) SendIMECommit(IMECommitDTO)                             {}
+func (h *dummyHeadless) ReplaceText(int, int, string)                           {}
+func (h *dummyHeadless) SelectText(int, int)                                    {}
+func (h *dummyHeadless) SetCommitCompositionOnBlur(bool)                        {}
+func (h *dummyHeadless) SetIMECaptureHook(func(*IMETextInputDTO), func(uint64)) {}
+func (h *dummyHeadless) IMEState() (IMEStateDTO, bool) {
+	return IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
+}
+func (h *dummyHeadless) QueryTextInputFocused(string) bool         { return false }
+func (h *dummyHeadless) QueryTextRect(int, int) (IMERectDTO, bool) { return IMERectDTO{}, false }
+func (h *dummyHeadless) QueryTextRectRange(int, int) (IMERectDTO, int, int, bool) {
+	return IMERectDTO{}, 0, 0, false
+}
+func (h *dummyHeadless) QueryTextIndexAt(float32, float32) int            { return -1 }
+func (h *dummyHeadless) IMEAnchorRect() (IMERectDTO, bool)                { return IMERectDTO{}, false }
 func (h *dummyHeadless) ClickNotification(string)                         {}
 func (h *dummyHeadless) TriggerNotificationAction(string, string, string) {}
 func (h *dummyHeadless) DismissNotificationEvent(string)                  {}

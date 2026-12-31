@@ -1,0 +1,295 @@
+package widgets_test
+
+import (
+	"math"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
+)
+
+func hoverNode(h *dev.Headless, id string) {
+	info, err := dev.Inspect(h, id)
+	if err != nil {
+		panic(err)
+	}
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerMove,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Position:  info.Bounds.Center(),
+	})
+	h.Frame()
+}
+
+func moveAway(h *dev.Headless, pt core.Point) {
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerMove,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Position:  pt,
+	})
+	h.Frame()
+}
+
+func TestTooltipHoverDelayShortcutAndNonFocusSteal(t *testing.T) {
+	t.Parallel()
+
+	clicks := 0
+	btnRef := core.NewRef()
+	tipRef := core.NewRef()
+	gk := core.NewGlobalKey()
+	customStrings := widgets.NewStrings(widgets.Strings{
+		TooltipShortcut: func(label, shortcut string) string {
+			return label + " [" + shortcut + "]"
+		},
+	})
+	useCustom := core.NewState(false)
+	disabled := core.NewState(false)
+	showChild := core.NewState(true)
+
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			var set widgets.StringSet
+			if useCustom.Get(cx) {
+				set = customStrings
+			}
+			var target core.Element
+			if showChild.Get(cx) {
+				btn := widgets.Button("Save").ID("save-btn").Ref(btnRef).OnClick(func(*core.Cx) {
+					clicks++
+				}).Element()
+				target = widgets.Tooltip("Save file", btn).
+					Shortcut("Cmd+S").
+					Placement(core.OverlayBelow).
+					Gap(8).
+					Disabled(disabled.Get(cx)).
+					ID("save-tip").
+					ScopeID("tips").
+					Key("tk").
+					GlobalKey(gk).
+					Ref(tipRef).
+					Private().
+					Paint(core.PaintBindings{}).
+					Style(core.NewStyle().PaddingX(10).Build()).
+					Element()
+			}
+			return widgets.WithStrings(set, core.Div(target).Style(
+				core.NewStyle().Column().Width(320).Height(220).Padding(20).Build(),
+			))
+		}),
+		dev.WithSize(320, 220),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	// Wrapper must never insert a focusable ancestor ahead of child.
+	order := h.FocusOrder()
+	if len(order) != 1 || order[0] != btnRef.NodeID() {
+		t.Fatalf("FocusOrder = %v, want [%d]", order, btnRef.NodeID())
+	}
+
+	// Hover enters child -> hidden before default 600ms delay, visible after.
+	hoverNode(h, "save-btn")
+	if _, ok := h.SemanticTree().Find("tips/save-tip"); ok {
+		t.Fatal("tooltip must not appear before delay elapses")
+	}
+	h.Advance(599 * time.Millisecond)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("tips/save-tip"); ok {
+		t.Fatal("tooltip must remain hidden at 599ms")
+	}
+	h.Advance(1 * time.Millisecond)
+	h.Settle()
+
+	sem, ok := h.SemanticTree().Find("tips/save-tip")
+	if !ok {
+		t.Fatal("tooltip must appear once 600ms delay elapses")
+	}
+	if sem.Role() != core.RoleTooltip {
+		t.Fatalf("tooltip role = %q, want %q", sem.Role(), core.RoleTooltip)
+	}
+	if sem.Label() != "Save file (Cmd+S)" {
+		t.Fatalf("tooltip label = %q, want %q", sem.Label(), "Save file (Cmd+S)")
+	}
+	if !sem.Private() {
+		t.Fatal("tooltip Private() must propagate to bubble node")
+	}
+	if !tipRef.NodeID().Valid() {
+		t.Fatal("tooltip Ref must bind to bubble node while open")
+	}
+	if sem.HasAction("focus") {
+		t.Fatal("pass-through tooltip must not expose focus action")
+	}
+
+	// Verify placement below child with 8px gap.
+	btnInfo, err := dev.Inspect(h, "save-btn")
+	if err != nil {
+		t.Fatalf("Inspect(save-btn): %v", err)
+	}
+	tipInfo, err := dev.InspectPath(h, "tips/save-tip")
+	if err != nil {
+		t.Fatalf("InspectPath(tips/save-tip): %v", err)
+	}
+	if tipInfo.Bounds.Y != btnInfo.Bounds.Y+btnInfo.Bounds.Height+8 {
+		t.Fatalf("tooltip Y = %v, want %v (below + gap 8)", tipInfo.Bounds.Y, btnInfo.Bounds.Y+btnInfo.Bounds.Height+8)
+	}
+
+	// Custom StringSet formatter updates TooltipShortcut output.
+	useCustom.Set(true)
+	h.Frame()
+	if customSem, ok := h.SemanticTree().Find("tips/save-tip"); !ok || customSem.Label() != "Save file [Cmd+S]" {
+		t.Fatalf("custom tooltip label = %q (ok=%v), want %q", customSem.Label(), ok, "Save file [Cmd+S]")
+	}
+
+	// Verify empty TooltipShortcut formatter return falls back to default formatting.
+	emptyFmt := widgets.NewStrings(widgets.Strings{
+		TooltipShortcut: func(string, string) string { return "" },
+	})
+	hFallback := dev.NewHeadless(
+		widgets.WithStrings(emptyFmt, widgets.Tooltip("Open", core.Text("O").ID("o-btn")).
+			Shortcut("Cmd+O").Delay(0).ID("o-tip").Element()),
+		dev.WithSize(160, 100),
+		dev.WithManualClock(),
+	)
+	defer hFallback.Close()
+	hoverNode(hFallback, "o-btn")
+	if fs, ok := hFallback.SemanticTree().Find("o-tip"); !ok || fs.Label() != "Open (Cmd+O)" {
+		t.Fatalf("empty formatter fallback = %q (ok=%v), want %q", fs.Label(), ok, "Open (Cmd+O)")
+	}
+
+	// PointerDown dismisses tooltip without swallowing child click.
+	if err := h.Click("save-btn"); err != nil {
+		t.Fatalf("Click(save-btn): %v", err)
+	}
+	if clicks != 1 {
+		t.Fatalf("child button clicks = %d, want 1", clicks)
+	}
+	if _, ok := h.SemanticTree().Find("tips/save-tip"); ok {
+		t.Fatal("tooltip must dismiss on PointerDown")
+	}
+
+	// Disabling tooltip while timer is pending cancels open cleanly.
+	hoverNode(h, "save-btn")
+	disabled.Set(true)
+	h.Frame()
+	h.Advance(1 * time.Second)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("tips/save-tip"); ok {
+		t.Fatal("disabled tooltip must not open after timer elapses")
+	}
+
+	// Re-enable, leave before delay elapses -> must not open.
+	disabled.Set(false)
+	h.Frame()
+	hoverNode(h, "save-btn")
+	moveAway(h, core.Point{X: 300, Y: 200})
+	h.Advance(1 * time.Second)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("tips/save-tip"); ok {
+		t.Fatal("tooltip must cancel when pointer leaves before delay")
+	}
+
+	// Unmounting while timer is pending must not panic or retain leaked errors.
+	hoverNode(h, "save-btn")
+	showChild.Set(false)
+	h.Frame()
+	h.Advance(2 * time.Second)
+	h.Settle()
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected errors: %v", h.Errors())
+	}
+}
+
+func TestTooltipImmediateDelayBoundariesAndNilSafety(t *testing.T) {
+	t.Parallel()
+
+	// Nil receiver chain safety and empty child handling.
+	var nilTip *widgets.TooltipElement
+	if nilTip.Shortcut("x").Placement(core.OverlayAbove).Gap(4).Delay(time.Second).
+		Disabled(false).Style().Paint(core.PaintBindings{}).Ref(nil).Private().
+		ID("x").ScopeID("s").Key("k").GlobalKey(core.GlobalKey{}).Element() != nil {
+		t.Fatal("nil TooltipElement chain must return nil")
+	}
+	if orphan := widgets.Tooltip("orphan", nil).Element(); orphan != nil {
+		ho := dev.NewHeadless(orphan, dev.WithSize(100, 60), dev.WithVerifyIncremental(true))
+		defer ho.Close()
+		if len(ho.Errors()) != 0 {
+			t.Fatalf("orphan Tooltip errors = %v", ho.Errors())
+		}
+		if len(ho.FocusOrder()) != 0 {
+			t.Fatalf("orphan Tooltip must render empty element, got focus order %v", ho.FocusOrder())
+		}
+	}
+
+	h := dev.NewHeadless(
+		core.Div(
+			widgets.Tooltip("Instant", core.Text("Hover").ID("txt-target")).
+				Delay(-10*time.Millisecond).
+				Gap(float32(math.NaN())).
+				Placement(core.OverlayPlacement(99)).
+				ID("instant-tip").
+				Element(),
+			widgets.Tooltip("", core.Text("Empty").ID("empty-target")).
+				Delay(0).
+				ID("empty-tip").
+				Element(),
+			widgets.Tooltip("NegativeGap", core.Text("Neg").ID("neg-target")).
+				Delay(50*time.Millisecond).
+				Gap(-5).
+				ID("neg-tip").
+				Element(),
+		).Style(core.NewStyle().Column().Gap(40).Padding(40).Width(300).Height(260).Build()),
+		dev.WithSize(300, 260),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	// Explicit Delay <= 0 opens immediately without waiting for timer advance.
+	hoverNode(h, "txt-target")
+	if sem, ok := h.SemanticTree().Find("instant-tip"); !ok || sem.Label() != "Instant" {
+		t.Fatalf("instant tooltip sem = ok=%v label=%q, want Instant", ok, sem.Label())
+	}
+
+	// Empty text + empty shortcut never opens a tooltip.
+	hoverNode(h, "empty-target")
+	h.Advance(time.Second)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("empty-tip"); ok {
+		t.Fatal("empty tooltip must not open")
+	}
+
+	// Custom positive delay with clamped negative gap opens cleanly.
+	hoverNode(h, "neg-target")
+	if _, ok := h.SemanticTree().Find("neg-tip"); ok {
+		t.Fatal("neg-tip must wait for 50ms delay")
+	}
+	h.Advance(50 * time.Millisecond)
+	h.Settle()
+	negInfo, err := dev.Inspect(h, "neg-target")
+	if err != nil {
+		t.Fatalf("Inspect(neg-target): %v", err)
+	}
+	tipInfo, err := dev.Inspect(h, "neg-tip")
+	if err != nil {
+		t.Fatalf("Inspect(neg-tip): %v", err)
+	}
+	// Placement defaults to Above; negative gap clamped to 0.
+	if tipInfo.Bounds.Y+tipInfo.Bounds.Height != negInfo.Bounds.Y {
+		t.Fatalf("neg-tip bottom=%v, want target top=%v (gap 0)", tipInfo.Bounds.Y+tipInfo.Bounds.Height, negInfo.Bounds.Y)
+	}
+
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected errors: %v", h.Errors())
+	}
+}

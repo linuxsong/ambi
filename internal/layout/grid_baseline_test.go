@@ -6,7 +6,7 @@ func TestGridBaselineArea(t *testing.T) {
 	for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
 		tree := NewTree()
 		s := DefaultStyle()
-		s.Size.Height = Percent(.5)
+		s.Size.Height = Percent(50)
 		a := tree.NewNode(s)
 		s.Size.Height = Length(30)
 		b := tree.NewNode(s)
@@ -17,7 +17,7 @@ func TestGridBaselineArea(t *testing.T) {
 		g.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(40)), GridTemplateSingle(TrackLength(80)))
 		root := tree.NewNode(g, a, b)
 		// Fixed rows have no intrinsic baseline contribution.
-		if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize); got.Height != 120 || tree.layoutWrites != 0 {
+		if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize); got.Height != 120 || tree.layoutWrites != 0 {
 			t.Fatalf("fixed size query: size %v, writes %d", got, tree.layoutWrites)
 		}
 		if tree.baselines != nil && len(tree.baselines.memo.entries) != 0 {
@@ -35,8 +35,8 @@ func TestGridBaselineArea(t *testing.T) {
 			t.Fatalf("percentage height in direction %v: a=%+v b=%+v", dir, la, lb)
 		}
 		// 20% of A's own 60-wide area adds 12 above its baseline.
-		s.Size.Height = Percent(.5)
-		s.Margin.Top = Percent(.2)
+		s.Size.Height = Percent(50)
+		s.Margin.Top = Percent(20)
 		tree.SetStyle(a, s)
 		compareFreshLayout(t, tree, root, maxContentSize, Options{})
 		la, lb = tree.Layout(a), tree.Layout(b)
@@ -125,9 +125,9 @@ func TestGridBaselineRerunsAutoRowAfterColumnResize(t *testing.T) {
 	b := tree.NewNode(s)
 	g := DefaultStyle()
 	g.Display, g.AlignItems = DisplayGrid, AlignItemsBaseline
-	g.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(.5)), GridTemplateSingle(TrackLength(40)))
+	g.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(50)), GridTemplateSingle(TrackLength(40)))
 	root := tree.NewNode(g, a, b)
-	if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize); got.Width != 120 || got.Height != 44 {
+	if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize); got.Width != 120 || got.Height != 44 {
 		t.Fatalf("size query after column resize: got %v, want 120x44", got)
 	}
 	sawInitialWidth = false
@@ -145,7 +145,7 @@ func TestGridBaselineNestedSiblings(t *testing.T) {
 	tree := NewTree()
 	// The left grid fits. The right grid must grow the slice while the
 	// left grid's box is still waiting for the outer row's baseline.
-	tree.gridPending = make([]nodeLayout, 0, 2)
+	tree.gridPending = make([]nodeLayout64, 0, 2)
 	g := DefaultStyle()
 	g.Display, g.AlignItems = DisplayGrid, AlignItemsBaseline
 	g.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(20)), GridTemplateSingle(TrackLength(20)))
@@ -186,7 +186,7 @@ func TestGridBaselineFixedRows(t *testing.T) {
 	for _, tc := range []struct{ height, sibling float32 }{{100, 20}, {120, 30}} {
 		tree := NewTree()
 		s := DefaultStyle()
-		s.Size.Height = Percent(.5)
+		s.Size.Height = Percent(50)
 		a := tree.NewNode(s)
 		s.Size.Height = Length(tc.sibling)
 		b := tree.NewNode(s)
@@ -215,7 +215,7 @@ func TestGridBaselineAutoRow(t *testing.T) {
 			var leaf Leaf
 			var siblingY float32
 			if kind == "percentage-margin" {
-				s.Margin.Top = Percent(.2)
+				s.Margin.Top = Percent(20)
 				siblingY = 10
 			} else {
 				leaf = &testBaselineLeaf{
@@ -271,15 +271,15 @@ func TestGridBaselineBlockDependency(t *testing.T) {
 				b.Size.Height = Length(30)
 				switch kind {
 				case "height":
-					a.Size.Height = Percent(.5)
+					a.Size.Height = Percent(50)
 				case "min":
-					a.Size.Height, a.MinSize.Height = Length(10), Percent(.5)
+					a.Size.Height, a.MinSize.Height = Length(10), Percent(50)
 				case "max":
-					a.Size.Height, a.MaxSize.Height = Length(25), Percent(.5)
+					a.Size.Height, a.MaxSize.Height = Length(25), Percent(50)
 				case "ratio":
 					a.Size.Width, a.AspectRatio = Length(20), 2
 				case "ratio-percent-height":
-					a.Size.Height, a.AspectRatio = Percent(.5), 2
+					a.Size.Height, a.AspectRatio = Percent(50), 2
 				}
 				child := tree.NewNode(a)
 				root := tree.NewNode(g, child, tree.NewNode(b))
@@ -326,7 +326,7 @@ func TestGridBaselineMarginsAndGutters(t *testing.T) {
 	grid.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(50)), GridTemplateSingle(TrackLength(50)), GridTemplateSingle(TrackLength(10)))
 	grid.Size.Width, grid.JustifyContent = Length(120), JustifyContentSpaceBetween
 	a.GridColumn.End = GridPlacementSpan(2)
-	a.Margin.Top, a.Size.Height = Percent(.2), Length(20)
+	a.Margin.Top, a.Size.Height = Percent(20), Length(20)
 	b.Inset.Top = Length(3)
 	tree.SetStyle(x, a)
 	tree.SetStyle(y, b)

@@ -3,6 +3,8 @@
 
 package layout
 
+import "math"
+
 // axisStaticEdge is the physical alignment of an out-of-flow box's margin
 // box within its static-position area.
 type axisStaticEdge uint8
@@ -30,18 +32,18 @@ func alignFromKeyword(k axisStaticEdge) axisStaticAlign {
 // axis: an alignment area (relative to the containing block's border box)
 // plus the alignment to apply within it.
 type axisStaticPosition struct {
-	area  line[float32]
+	area  line[float64]
 	align axisStaticAlign
 }
 
-func staticPositionFromEdge(anchor float32, edge axisStaticEdge) axisStaticPosition {
-	return axisStaticPosition{area: line[float32]{start: anchor, end: anchor}, align: alignFromKeyword(edge)}
+func staticPositionFromEdge(anchor float64, edge axisStaticEdge) axisStaticPosition {
+	return axisStaticPosition{area: line[float64]{start: anchor, end: anchor}, align: alignFromKeyword(edge)}
 }
 
 // staticPositionFromAlignment converts a resolved alignment keyword (with
 // self-start/self-end already resolved against container direction) and a
 // static-position rectangle in one axis into an axisStaticPosition.
-func staticPositionFromAlignment(alignment AlignItems, area line[float32], axisIsRTL bool) axisStaticPosition {
+func staticPositionFromAlignment(alignment AlignItems, area line[float64], axisIsRTL bool) axisStaticPosition {
 	edgeFor := func(kw AlignItems) axisStaticEdge {
 		startPos := (kw != AlignItemsEnd && kw != AlignItemsFlexEnd) != axisIsRTL
 		switch {
@@ -81,12 +83,12 @@ type oofCandidate struct {
 // boxes resolve: the container's border box minus borders and scrollbar
 // gutters, offset from the border box origin.
 type oofPositioningArea struct {
-	size   Size[float32]
-	offset Point[float32]
+	size   Size[float64]
+	offset Point[float64]
 }
 
 // alignInLine positions a box of size within container, aligned to edge.
-func alignInLine(container line[float32], size float32, edge axisStaticEdge) float32 {
+func alignInLine(container line[float64], size float64, edge axisStaticEdge) float64 {
 	switch edge {
 	case axisStaticEdgeEnd:
 		return container.end - size
@@ -142,9 +144,9 @@ func (a oofAlignment) physicalEdge(reversed bool) axisStaticEdge {
 // Coordinates are physical and relative to the start of the containing
 // block's inset-resolution area.
 type oofAxis struct {
-	cbSize         float32
-	inset          line[optF32]
-	margin         line[optF32]
+	cbSize         float64
+	inset          line[optF64]
+	margin         line[optF64]
 	staticPosition axisStaticPosition
 	alignment      oofAlignment
 	safety         AlignmentSafety
@@ -172,36 +174,36 @@ func (a *oofAxis) endEdge() axisStaticEdge {
 
 // insetModifiedContainingBlock returns the IMCB in this axis.
 // https://www.w3.org/TR/css-position-3/#resolving-insets
-func (a *oofAxis) insetModifiedContainingBlock() line[float32] {
-	var imcb line[float32]
+func (a *oofAxis) insetModifiedContainingBlock() line[float64] {
+	var imcb line[float64]
 	var weakerEdge axisStaticEdge
 	switch start, end := a.inset.start, a.inset.end; {
 	case start.isSome() && end.isSome():
-		imcb, weakerEdge = line[float32]{start: float32(start), end: a.cbSize - float32(end)}, a.endEdge()
+		imcb, weakerEdge = line[float64]{start: float64(start), end: a.cbSize - float64(end)}, a.endEdge()
 	case start.isSome():
 		// A lone auto inset resolves to zero and is the weaker inset.
-		imcb, weakerEdge = line[float32]{start: float32(start), end: a.cbSize}, axisStaticEdgeEnd
+		imcb, weakerEdge = line[float64]{start: float64(start), end: a.cbSize}, axisStaticEdgeEnd
 	case end.isSome():
-		imcb, weakerEdge = line[float32]{start: 0, end: a.cbSize - float32(end)}, axisStaticEdgeStart
+		imcb, weakerEdge = line[float64]{start: 0, end: a.cbSize - float64(end)}, axisStaticEdgeStart
 	default:
 		// Both insets are auto: resolve them from the static position
 		// rectangle and the alignment within it.
 		sp := a.staticPosition
 		switch sp.align.keyword {
 		case axisStaticEdgeStart:
-			imcb = line[float32]{start: sp.area.start, end: a.cbSize}
+			imcb = line[float64]{start: sp.area.start, end: a.cbSize}
 		case axisStaticEdgeEnd:
-			imcb = line[float32]{start: 0, end: sp.area.end}
+			imcb = line[float64]{start: 0, end: sp.area.end}
 		case axisStaticEdgeCenter:
 			// Center the IMCB on the static position rectangle's center,
 			// bounded by the nearer edge of the containing block.
 			center := (sp.area.start + sp.area.end) / 2
 			startDistance := center
 			endDistance := a.cbSize - center
-			if absf(startDistance) <= absf(endDistance) {
-				imcb = line[float32]{start: 0, end: 2 * startDistance}
+			if math.Abs(startDistance) <= math.Abs(endDistance) {
+				imcb = line[float64]{start: 0, end: 2 * startDistance}
 			} else {
-				imcb = line[float32]{start: a.cbSize - 2*endDistance, end: a.cbSize}
+				imcb = line[float64]{start: a.cbSize - 2*endDistance, end: a.cbSize}
 			}
 		}
 		weakerEdge = a.endEdge()
@@ -219,16 +221,16 @@ func (a *oofAxis) insetModifiedContainingBlock() line[float32] {
 	return imcb
 }
 
-func (a *oofAxis) insetModifiedContainingBlockSize() float32 {
+func (a *oofAxis) insetModifiedContainingBlockSize() float64 {
 	imcb := a.insetModifiedContainingBlock()
 	return imcb.end - imcb.start
 }
 
 // stretchFitSize is the IMCB minus the non-auto margins.
 // https://www.w3.org/TR/css-position-3/#abspos-auto-size
-func (a *oofAxis) stretchFitSize() float32 {
+func (a *oofAxis) stretchFitSize() float64 {
 	nonAutoMarginSum := a.margin.start.unwrapOr(0) + a.margin.end.unwrapOr(0)
-	return f32Max(a.insetModifiedContainingBlockSize()-nonAutoMarginSum, 0)
+	return f64Max(a.insetModifiedContainingBlockSize()-nonAutoMarginSum, 0)
 }
 
 // isStretchSized reports whether an auto size in this axis is the
@@ -249,36 +251,36 @@ func (a *oofAxis) isStretchSized(isReplaced, isTable bool) bool {
 
 // resolveMargins resolves the box's auto margins given its final size.
 // https://www.w3.org/TR/css-position-3/#abspos-margins
-func (a *oofAxis) resolveMargins(size float32) line[float32] {
+func (a *oofAxis) resolveMargins(size float64) line[float64] {
 	bothInsets := a.inset.start.isSome() && a.inset.end.isSome()
 	imcb := a.insetModifiedContainingBlock()
 	freeSpace := imcb.end - imcb.start - size
 	start, end := a.margin.start, a.margin.end
 	switch {
 	case start.isSome() && end.isSome():
-		return line[float32]{start: float32(start), end: float32(end)}
+		return line[float64]{start: float64(start), end: float64(end)}
 	case !bothInsets:
 		// If either inset is auto then auto margins resolve to zero.
-		return line[float32]{start: start.unwrapOr(0), end: end.unwrapOr(0)}
+		return line[float64]{start: start.unwrapOr(0), end: end.unwrapOr(0)}
 	case start.isSome():
-		return line[float32]{start: float32(start), end: freeSpace - float32(start)}
+		return line[float64]{start: float64(start), end: freeSpace - float64(start)}
 	case end.isSome():
-		return line[float32]{start: freeSpace - float32(end), end: float32(end)}
+		return line[float64]{start: freeSpace - float64(end), end: float64(end)}
 	}
 	// In the inline axis, negative free space is absorbed by the end margin.
 	if freeSpace < 0 && a.isInline {
 		if a.reversed {
-			return line[float32]{start: freeSpace, end: 0}
+			return line[float64]{start: freeSpace, end: 0}
 		}
-		return line[float32]{start: 0, end: freeSpace}
+		return line[float64]{start: 0, end: freeSpace}
 	}
-	return line[float32]{start: freeSpace / 2, end: freeSpace / 2}
+	return line[float64]{start: freeSpace / 2, end: freeSpace / 2}
 }
 
 // position returns the physical start of the box's border box given its
 // final size and margins.
 // https://www.w3.org/TR/css-position-3/#abspos-alignment
-func (a *oofAxis) position(size float32, margin line[float32]) float32 {
+func (a *oofAxis) position(size float64, margin line[float64]) float64 {
 	imcb := a.insetModifiedContainingBlock()
 	startSome, endSome := a.inset.start.isSome(), a.inset.end.isSome()
 	switch {
@@ -286,7 +288,7 @@ func (a *oofAxis) position(size float32, margin line[float32]) float32 {
 		// Static alignment, with safe overflow relative to the IMCB.
 		sp := a.staticPosition
 		marginBoxSize := size + margin.start + margin.end
-		var offset float32
+		var offset float64
 		if sp.align.safety == SafetySafe && marginBoxSize > imcb.end-imcb.start {
 			offset = alignInLine(imcb, marginBoxSize, a.startEdge())
 		} else {
@@ -308,7 +310,7 @@ func (a *oofAxis) position(size float32, margin line[float32]) float32 {
 	marginBoxSize := size + margin.start + margin.end
 	imcbSize := imcb.end - imcb.start
 	edge := a.alignment.physicalEdge(a.reversed)
-	var marginBoxStart float32
+	var marginBoxStart float64
 	switch a.safety {
 	case SafetyUnsafe:
 		marginBoxStart = alignInLine(imcb, marginBoxSize, edge)
@@ -327,19 +329,19 @@ func (a *oofAxis) position(size float32, margin line[float32]) float32 {
 			// The overflow limit rect is the bounding rect of the IMCB and
 			// the containing block, extended to infinity in the scrollable
 			// direction of a scroll container.
-			limit := line[float32]{start: f32Min(imcb.start, 0), end: f32Max(imcb.end, a.cbSize)}
+			limit := line[float64]{start: f64Min(imcb.start, 0), end: f64Max(imcb.end, a.cbSize)}
 			if a.isScrollAxis {
 				if a.reversed {
-					limit.start = negInf32
+					limit.start = negInf64
 				} else {
-					limit.end = posInf32
+					limit.end = posInf64
 				}
 			}
 			if marginBoxSize <= limit.end-limit.start {
 				// 2. Fits within the overflow limit rect: cover the IMCB and
 				// align as far as possible without overflowing the limit.
 				start := alignInLine(imcb, marginBoxSize, edge)
-				marginBoxStart = f32Max(f32Min(start, limit.end-marginBoxSize), limit.start)
+				marginBoxStart = f64Max(f64Min(start, limit.end-marginBoxSize), limit.start)
 			} else {
 				// 3. Start-align within the overflow limit rect.
 				marginBoxStart = alignInLine(limit, marginBoxSize, a.startEdge())
@@ -380,15 +382,15 @@ func (t *Tree) computeOOFLayout(id NodeID, out *layoutOutput) {
 
 // performOOFLayout lays out the given out-of-flow candidates against an
 // inset-resolution area and returns their scrollable overflow contribution.
-func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float32] {
-	var overflowRect Rect[float32]
+func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float64], areaOffset Point[float64], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float64] {
+	var overflowRect Rect[float64]
 	isScrollContainer := containerOverflow.X.isScrollContainer() || containerOverflow.Y.isScrollContainer()
 	for _, candidate := range candidates {
 		l := t.layoutOOFBox(candidate, areaSize, areaOffset, direction, containerOverflow, gridInfo)
 
 		// Location is measured from the scroll origin (the inline-start
 		// edge: right side in RTL).
-		relative := Point[float32]{X: l.location.X - areaOffset.X, Y: l.location.Y - areaOffset.Y}
+		relative := Point[float64]{X: l.location.X - areaOffset.X, Y: l.location.Y - areaOffset.Y}
 		if direction.isRTL() {
 			relative.X = areaSize.Width - (l.location.X - areaOffset.X) - l.size.Width
 		}
@@ -405,52 +407,53 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float32
 // areaSize/areaOffset describe the inset-resolution area of the containing
 // block (border box minus borders and scrollbar gutters), relative to the
 // containing block's border box.
-func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout {
+func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], areaOffset Point[float64], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout64 {
 	childStyle := &t.nodes[candidate.node].style
+	effScale := t.effScale()
 	if gridInfo != nil {
-		areaRect := Rect[float32]{
+		areaRect := Rect[float64]{
 			Left:   areaOffset.X,
 			Right:  areaOffset.X + areaSize.Width,
 			Top:    areaOffset.Y,
 			Bottom: areaOffset.Y + areaSize.Height,
 		}
 		gridArea := gridInfo.resolveAbsoluteGridArea(childStyle.GridRow, childStyle.GridColumn, direction, areaRect)
-		areaOffset = Point[float32]{X: gridArea.Left, Y: gridArea.Top}
-		areaSize = Size[float32]{
-			Width:  f32Max(0, gridArea.Right-gridArea.Left),
-			Height: f32Max(0, gridArea.Bottom-gridArea.Top),
+		areaOffset = Point[float64]{X: gridArea.Left, Y: gridArea.Top}
+		areaSize = Size[float64]{
+			Width:  f64Max(0, gridArea.Right-gridArea.Left),
+			Height: f64Max(0, gridArea.Bottom-gridArea.Top),
 		}
 	}
 	areaWidth, areaHeight := areaSize.Width, areaSize.Height
 	areaOpt := optSize(areaSize)
 
 	aspectRatio := childStyle.aspectRatioOpt()
-	margin := Rect[optF32]{
-		Left:   childStyle.Margin.Left.resolveToOption(areaWidth),
-		Right:  childStyle.Margin.Right.resolveToOption(areaWidth),
-		Top:    childStyle.Margin.Top.resolveToOption(areaWidth),
-		Bottom: childStyle.Margin.Bottom.resolveToOption(areaWidth),
+	margin := Rect[optF64]{
+		Left:   childStyle.Margin.Left.resolveToOption(areaWidth, effScale),
+		Right:  childStyle.Margin.Right.resolveToOption(areaWidth, effScale),
+		Top:    childStyle.Margin.Top.resolveToOption(areaWidth, effScale),
+		Bottom: childStyle.Margin.Bottom.resolveToOption(areaWidth, effScale),
 	}
-	padding := resolveRectOrZero(childStyle.Padding, some(areaWidth))
+	padding := resolveRectOrZero(childStyle.Padding, some(areaWidth), effScale)
 	border, physBorder := resolveBorder(childStyle.Border, some(areaWidth), t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if childStyle.BoxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSum
 	}
 
 	// Resolve inset.
-	left := childStyle.Inset.Left.maybeResolve(some(areaWidth))
-	right := childStyle.Inset.Right.maybeResolve(some(areaWidth))
-	top := childStyle.Inset.Top.maybeResolve(some(areaHeight))
-	bottom := childStyle.Inset.Bottom.maybeResolve(some(areaHeight))
+	left := childStyle.Inset.Left.maybeResolve(some(areaWidth), effScale)
+	right := childStyle.Inset.Right.maybeResolve(some(areaWidth), effScale)
+	top := childStyle.Inset.Top.maybeResolve(some(areaHeight), effScale)
+	bottom := childStyle.Inset.Bottom.maybeResolve(some(areaHeight), effScale)
 
 	// Compute known dimensions from min/max/inherent size styles.
-	styleSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.Size, areaOpt), aspectRatio), optSize(boxSizingAdjustment))
+	styleSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.Size, areaOpt, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 	minSize := sizeMaybeMax(
-		sizeOr(sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.MinSize, areaOpt), aspectRatio), optSize(boxSizingAdjustment)), optSize(paddingBorderSum)),
+		sizeOr(sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.MinSize, areaOpt, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)), optSize(paddingBorderSum)),
 		optSize(paddingBorderSum))
-	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.MaxSize, areaOpt), aspectRatio), optSize(boxSizingAdjustment))
+	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.MaxSize, areaOpt, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 	knownDimensions := sizeMaybeClamp(styleSize, minSize, maxSize)
 
 	// Replaced elements and tables are not modelled.
@@ -461,18 +464,18 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	justifySelf := childStyle.JustifySelf.resolve(AlignItemsNormal).resolveSelfRelative(itemDirection, direction, true)
 	alignSelf := childStyle.AlignSelf.resolve(AlignItemsNormal).resolveSelfRelative(itemDirection, direction, false)
 	overflow := childStyle.Overflow
-	scrollbarWidth := childStyle.ScrollbarWidth
+	scrollbarWidth := float64(childStyle.ScrollbarWidth) * effScale
 
 	// Static positions are relative to the containing block's border box:
 	// make them relative to the inset-resolution area.
 	sp := candidate.staticPosition
-	sp.X.area = line[float32]{start: sp.X.area.start - areaOffset.X, end: sp.X.area.end - areaOffset.X}
-	sp.Y.area = line[float32]{start: sp.Y.area.start - areaOffset.Y, end: sp.Y.area.end - areaOffset.Y}
+	sp.X.area = line[float64]{start: sp.X.area.start - areaOffset.X, end: sp.X.area.end - areaOffset.X}
+	sp.Y.area = line[float64]{start: sp.Y.area.start - areaOffset.Y, end: sp.Y.area.end - areaOffset.Y}
 
 	horizontal := oofAxis{
 		cbSize:         areaWidth,
-		inset:          line[optF32]{start: left, end: right},
-		margin:         line[optF32]{start: margin.Left, end: margin.Right},
+		inset:          line[optF64]{start: left, end: right},
+		margin:         line[optF64]{start: margin.Left, end: margin.Right},
 		staticPosition: sp.X,
 		alignment:      oofAlignmentFromResolved(justifySelf),
 		safety:         justifySelf.Safety(),
@@ -482,8 +485,8 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	}
 	vertical := oofAxis{
 		cbSize:         areaHeight,
-		inset:          line[optF32]{start: top, end: bottom},
-		margin:         line[optF32]{start: margin.Top, end: margin.Bottom},
+		inset:          line[optF64]{start: top, end: bottom},
+		margin:         line[optF64]{start: margin.Top, end: margin.Bottom},
 		staticPosition: sp.Y,
 		alignment:      oofAlignmentFromResolved(alignSelf),
 		safety:         alignSelf.Safety(),
@@ -491,10 +494,10 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		reversed:       false,
 		isScrollAxis:   containerOverflow.Y.isScrollContainer(),
 	}
-	stretchFitSize := Size[float32]{Width: horizontal.stretchFitSize(), Height: vertical.stretchFitSize()}
+	stretchFitSize := Size[float64]{Width: horizontal.stretchFitSize(), Height: vertical.stretchFitSize()}
 	// The space available to the box's border box is its stretch-fit size.
 	clampedAvailable := sizeMaybeClampF(stretchFitSize, minSize, maxSize)
-	availableSpace := Size[AvailableSpace]{Width: Definite(clampedAvailable.Width), Height: Definite(clampedAvailable.Height)}
+	availableSpace := Size[availableSpace64]{Width: definite64(clampedAvailable.Width), Height: definite64(clampedAvailable.Height)}
 
 	// Resolve automatic sizes: an auto size is the stretch-fit size if the
 	// self-alignment is stretch (or normal) and neither inset is auto;
@@ -510,16 +513,16 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	}
 	if stretchWidth {
 		knownDimensions.Width = some(stretchFitSize.Width)
-		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio), minSize, maxSize)
+		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio, effScale), minSize, maxSize)
 	}
 	if knownDimensions.Height.isNone() && stretchHeight {
 		knownDimensions.Height = some(stretchFitSize.Height)
-		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio), minSize, maxSize)
+		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio, effScale), minSize, maxSize)
 	}
 
-	var finalSize Size[float32]
+	var finalSize Size[float64]
 	if knownDimensions.Width.isSome() && knownDimensions.Height.isSome() {
-		finalSize = Size[float32]{Width: float32(knownDimensions.Width), Height: float32(knownDimensions.Height)}
+		finalSize = Size[float64]{Width: float64(knownDimensions.Width), Height: float64(knownDimensions.Height)}
 	} else {
 		measured := t.measureChildSizeBoth(candidate.node, knownDimensions, areaOpt, availableSpace, sizingModeContentSize)
 		finalSize = sizeUnwrapOr(knownDimensions, measured)
@@ -541,13 +544,13 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	verticalMargin := vertical.resolveMargins(finalSize.Height)
 
 	// Align the margin box within the IMCB.
-	location := Point[float32]{
+	location := Point[float64]{
 		X: horizontal.position(finalSize.Width, horizontalMargin) + areaOffset.X,
 		Y: vertical.position(finalSize.Height, verticalMargin) + areaOffset.Y,
 	}
 
 	// Scrollbars take up space in the axis opposite to the scrolling axis.
-	var scrollbarSize Size[float32]
+	var scrollbarSize Size[float64]
 	if overflow.Y == OverflowScroll {
 		scrollbarSize.Width = scrollbarWidth
 	}
@@ -555,7 +558,7 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		scrollbarSize.Height = scrollbarWidth
 	}
 
-	l := nodeLayout{
+	l := nodeLayout64{
 		order:                  candidate.order,
 		size:                   finalSize,
 		scrollableOverflowRect: layoutOutput.scrollableOverflowRect,
@@ -563,14 +566,14 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		location:               location,
 		padding:                padding,
 		border:                 border,
-		margin: Rect[float32]{
+		margin: Rect[float64]{
 			Left:   horizontalMargin.start,
 			Right:  horizontalMargin.end,
 			Top:    verticalMargin.start,
 			Bottom: verticalMargin.end,
 		},
 	}
-	t.setUnroundedLayout(candidate.node, l)
+	t.setUnroundedLayout(candidate.node, &l)
 	if childStyle.Display == DisplayNone {
 		physBorder = Rect[int32]{}
 	}

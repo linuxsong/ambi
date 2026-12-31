@@ -122,8 +122,8 @@ func TestPersistentTreeChanges(t *testing.T) {
 	b := tree.NewLeaf(DefaultStyle(), wrapMeasure(7, nil))
 	abs := DefaultStyle()
 	abs.Position = PositionAbsolute
-	abs.Size = Size[Dimension]{Width: Percent(0.4), Height: Length(13.3)}
-	abs.Inset = Rect[Dimension]{Left: Percent(0.2), Top: Length(1.3), Right: Auto(), Bottom: Auto()}
+	abs.Size = Size[Dimension]{Width: Percent(40), Height: Length(13.3)}
+	abs.Inset = Rect[Dimension]{Left: Percent(20), Top: Length(1.3), Right: Auto(), Bottom: Auto()}
 	c := tree.NewLeaf(abs, nil)
 	col := DefaultStyle()
 	col.FlexDirection = FlexDirectionColumn
@@ -369,7 +369,7 @@ func TestPersistentCacheBaselineMeasurement(t *testing.T) {
 	column := tree.NewNode(style(func(s *Style) {
 		s.FlexDirection = FlexDirectionColumn
 		s.JustifyContent = JustifyContentFlexEnd
-		s.Size = Size[Dimension]{Width: Length(20), Height: Percent(1)}
+		s.Size = Size[Dimension]{Width: Length(20), Height: Percent(100)}
 	}), inner)
 	other := tree.NewNode(style(func(s *Style) { s.Size = lengthSize(10, 30) }))
 	row := tree.NewNode(style(func(s *Style) { s.AlignItems = AlignItemsBaseline }), column, other)
@@ -397,7 +397,7 @@ func TestPersistentCacheBaselineMeasurement(t *testing.T) {
 		gCol := gt.NewNode(style(func(s *Style) {
 			s.FlexDirection = FlexDirectionColumn
 			s.JustifyContent = JustifyContentFlexEnd
-			s.Size = Size[Dimension]{Width: Length(20), Height: Percent(1)}
+			s.Size = Size[Dimension]{Width: Length(20), Height: Percent(100)}
 		}), gInner)
 		gOther := gt.NewNode(style(func(s *Style) { s.Size = lengthSize(10, 30) }))
 		gRow := gt.NewNode(style(func(s *Style) {
@@ -458,8 +458,8 @@ func TestCacheKeyIsExact(t *testing.T) {
 		axis:                       requestedAxisBoth,
 		knownDimensions:            sizeNone,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
-		parentSize:                 Size[optF32]{Width: some(100), Height: some(50)},
-		availableSpace:             definiteAvailable(100, 50),
+		parentSize:                 Size[optF64]{Width: some(100), Height: some(50)},
+		availableSpace:             availSizeFromPublic(definiteAvailable(100, 50), 1),
 	}
 	knownWidth := func(definite bool) func(*layoutInput) {
 		return func(in *layoutInput) {
@@ -477,10 +477,10 @@ func TestCacheKeyIsExact(t *testing.T) {
 		{"negative parent width", nil, func(in *layoutInput) { in.parentSize.Width = some(-100) }, false},
 		{"negative known width", nil, func(in *layoutInput) { in.knownDimensions.Width = some(-100) }, false},
 		{"available space of an indefinite known width", knownWidth(false), func(in *layoutInput) {
-			in.availableSpace.Width = MaxContent()
+			in.availableSpace.Width = maxContent64()
 		}, false},
 		{"available space of a definite known width", knownWidth(true), func(in *layoutInput) {
-			in.availableSpace.Width = MaxContent()
+			in.availableSpace.Width = maxContent64()
 		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -491,7 +491,7 @@ func TestCacheKeyIsExact(t *testing.T) {
 			asked := stored
 			tc.change(&asked)
 			var c cache
-			c.store(&stored, outputFromOuterSize(Size[float32]{Width: 1, Height: 2}))
+			c.store(&stored, outputFromOuterSize(Size[float64]{Width: 1, Height: 2}))
 			if _, hit := c.get(&asked); hit != tc.hit {
 				t.Fatalf("hit = %v, want %v", hit, tc.hit)
 			}
@@ -842,15 +842,16 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 			avail := definiteAvailable(100, 50)
 
 			compareFreshLayout(t, tree, root, avail, opts)
-			if got := math.Float32bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != posBits {
-				t.Fatalf("frame 1 unrounded overflow.Right bits = 0x%08x, want 0x%08x", got, posBits)
+			if got := math.Float64bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != math.Float64bits(0) {
+				t.Fatalf("frame 1 unrounded overflow.Right bits = 0x%016x, want +0.0", got)
 			}
 
 			measWidth = negZero
 			tree.MarkDirty(child)
 			compareFreshLayout(t, tree, root, avail, opts)
-			if got := math.Float32bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != negBits {
-				t.Fatalf("frame 2 unrounded overflow.Right bits = 0x%08x, want 0x%08x", got, negBits)
+			negBits64 := math.Float64bits(math.Copysign(0, -1))
+			if got := math.Float64bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != negBits64 {
+				t.Fatalf("frame 2 unrounded overflow.Right bits = 0x%016x, want 0x%016x", got, negBits64)
 			}
 			if opts.RoundingScale == 0 {
 				if got := math.Float32bits(tree.Layout(child).ContentSize.Width); got != negBits {
@@ -862,8 +863,8 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 			measWidth = posZero
 			tree.MarkDirty(child)
 			compareFreshLayout(t, tree, root, avail, opts)
-			if got := math.Float32bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != posBits {
-				t.Fatalf("frame 3 unrounded overflow.Right bits = 0x%08x, want 0x%08x", got, posBits)
+			if got := math.Float64bits(tree.nodes[child].unrounded.scrollableOverflowRect.Right); got != math.Float64bits(0) {
+				t.Fatalf("frame 3 unrounded overflow.Right bits = 0x%016x, want +0.0", got)
 			}
 		}
 	})
@@ -889,10 +890,11 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 			knownDimensions:            sizeNone,
 			knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
 			parentSize:                 sizeNone,
-			availableSpace:             maxContentSize,
+			availableSpace:             maxContentSize64,
 		}
-		if got := tree.computeChildLayout(child, in).size; math.Float32bits(got.Width) != negBits || math.Float32bits(got.Height) != negBits {
-			t.Fatalf("expected child size (-0,-0) bits [0x%08x,0x%08x], got [0x%08x,0x%08x]", negBits, negBits, math.Float32bits(got.Width), math.Float32bits(got.Height))
+		negBits64 := math.Float64bits(math.Copysign(0, -1))
+		if got := tree.computeChildLayout(child, in).size; math.Float64bits(got.Width) != negBits64 || math.Float64bits(got.Height) != negBits64 {
+			t.Fatalf("expected child size (-0,-0) bits [0x%016x,0x%016x], got [0x%016x,0x%016x]", negBits64, negBits64, math.Float64bits(got.Width), math.Float64bits(got.Height))
 		}
 
 		for _, ax := range []requestedAxis{requestedAxisHorizontal, requestedAxisVertical, requestedAxisBoth} {
@@ -903,7 +905,7 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 				measureEntries: [cacheSize]measureCacheEntry{
 					0: {
 						input:   packInput(&axIn),
-						content: Size[float32]{Width: posZero, Height: posZero},
+						content: Size[float64]{Width: 0, Height: 0},
 					},
 				},
 			}
@@ -913,20 +915,21 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 			}
 		}
 
+		avail64 := availSizeFromPublic(avail, 1)
 		finalIn := layoutInput{
 			runMode:                    runModePerformLayout,
 			sizingMode:                 sizingModeContentSize,
 			axis:                       requestedAxisBoth,
 			knownDimensions:            sizeNone,
 			knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
-			parentSize:                 availSizeIntoOptions(avail),
-			availableSpace:             avail,
+			parentSize:                 availSizeIntoOptions(avail64),
+			availableSpace:             avail64,
 		}
 		oldFinal := cache{
 			finalLayoutEntry: finalCacheEntry{
 				ok:    true,
 				input: packInput(&finalIn),
-				size:  Size[float32]{Width: posZero, Height: posZero},
+				size:  Size[float64]{Width: 0, Height: 0},
 			},
 		}
 		tree.clearCache(child)
@@ -966,8 +969,8 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 
 		compareFreshLayout(t, tree, root, avail, Options{})
 		rowGen1 := tree.nodes[row].cacheGen
-		if got := math.Float32bits(float32(tree.nodes[blChild].cache.finalLayoutEntry.firstBaseline)); got != posBits {
-			t.Fatalf("frame 1 firstBaseline bits = 0x%08x, want 0x%08x", got, posBits)
+		if got := math.Float64bits(float64(tree.nodes[blChild].cache.finalLayoutEntry.firstBaseline)); got != math.Float64bits(0) {
+			t.Fatalf("frame 1 firstBaseline bits = 0x%016x, want +0.0", got)
 		}
 
 		baseVal = negZero
@@ -976,8 +979,8 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 		if tree.nodes[row].cacheGen == rowGen1 {
 			t.Fatalf("expected row cacheGen to change when blChild firstBaseline flipped +0.0 -> -0.0")
 		}
-		if got := math.Float32bits(float32(tree.nodes[blChild].cache.finalLayoutEntry.firstBaseline)); got != negBits {
-			t.Fatalf("frame 2 firstBaseline bits = 0x%08x, want 0x%08x", got, negBits)
+		if got := math.Float64bits(float64(tree.nodes[blChild].cache.finalLayoutEntry.firstBaseline)); got != math.Float64bits(math.Copysign(0, -1)) {
+			t.Fatalf("frame 2 firstBaseline bits = 0x%016x, want -0.0", got)
 		}
 	})
 
@@ -989,7 +992,7 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 		tree := NewTree()
 		rootStyle := DefaultStyle()
 		rootStyle.Size = lengthSize(10, 10)
-		rootStyle.Margin.Left = Percent(1)
+		rootStyle.Margin.Left = Percent(100)
 		root := tree.NewNode(rootStyle)
 		mustCompute(t, tree, root, Size[AvailableSpace]{Width: Definite(posZero), Height: Definite(100)}, Options{})
 		if got := math.Float32bits(tree.Layout(root).Margin.Left); got != posBits {
@@ -1005,7 +1008,7 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 		rt := NewTree()
 		rs := DefaultStyle()
 		rs.Size = lengthSize(10, 10)
-		rs.Margin.Left = Percent(1)
+		rs.Margin.Left = Percent(100)
 		r := rt.NewNode(rs)
 		mustCompute(t, rt, r, Size[AvailableSpace]{Width: Definite(posZero), Height: Definite(100)}, Options{RoundingScale: 2})
 		gen1 := rt.Generation()
@@ -1022,8 +1025,8 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 		}
 
 		mustCompute(t, rt, r, Size[AvailableSpace]{Width: Definite(negZero), Height: Definite(100)}, Options{RoundingScale: 2, RoundingOrigin: Point[float32]{X: negZero}})
-		if got := math.Float32bits(rt.nodes[r].roundOrigin.X); got != negBits {
-			t.Fatalf("frame 3 roundOrigin.X bits = 0x%08x, want 0x%08x", got, negBits)
+		if got := math.Float64bits(rt.nodes[r].roundOrigin.X); got != math.Float64bits(math.Copysign(0, -1)) {
+			t.Fatalf("frame 3 roundOrigin.X bits = 0x%016x, want -0.0", got)
 		}
 
 		cs := DefaultStyle()

@@ -20,7 +20,7 @@ func BenchmarkBaselineRows(b *testing.B) {
 			tree := NewTree()
 			column := DefaultStyle()
 			column.FlexDirection = FlexDirectionColumn
-			column.Size.Width = Percent(1)
+			column.Size.Width = Percent(100)
 			row := DefaultStyle()
 			row.AlignItems = tc.align
 			row.Gap.Width = Length(8)

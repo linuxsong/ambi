@@ -130,9 +130,9 @@ func MinTrackLengthFunc(px float32) MinTrackSizingFunction {
 	return MinTrackSizingFunction{Kind: MinTrackLength, Value: px}
 }
 
-// MinTrackPercentFunc returns a percentage min track sizing function (0.5 means 50%).
-func MinTrackPercentFunc(fraction float32) MinTrackSizingFunction {
-	return MinTrackSizingFunction{Kind: MinTrackPercent, Value: fraction}
+// MinTrackPercentFunc returns a percentage min track sizing function (50 means 50%).
+func MinTrackPercentFunc(pct float32) MinTrackSizingFunction {
+	return MinTrackSizingFunction{Kind: MinTrackPercent, Value: pct}
 }
 
 func (m MinTrackSizingFunction) validate(name string) error {
@@ -162,16 +162,19 @@ func (m MinTrackSizingFunction) usesPercentage() bool { return m.Kind == MinTrac
 func (m MinTrackSizingFunction) isLengthOrPercent() bool {
 	return m.Kind == MinTrackLength || m.Kind == MinTrackPercent
 }
-func (m MinTrackSizingFunction) behavesAsAuto(parentSize optF32) bool {
+func (m MinTrackSizingFunction) behavesAsAuto(parentSize optF64) bool {
 	return m.Kind == MinTrackAuto || (parentSize.isNone() && m.Kind == MinTrackPercent)
 }
-func (m MinTrackSizingFunction) definiteValue(parentSize optF32) optF32 {
+func (m MinTrackSizingFunction) definiteValue(parentSize optF64, effScale float64) optF64 {
 	switch m.Kind {
 	case MinTrackLength:
-		return some(m.Value)
+		return some(float64(m.Value) * effScale)
 	case MinTrackPercent:
 		if parentSize.isSome() {
-			return some(m.Value * float32(parentSize))
+			if m.Value == 100 {
+				return parentSize
+			}
+			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}
 	return none
@@ -216,9 +219,9 @@ func MaxTrackLengthFunc(px float32) MaxTrackSizingFunction {
 	return MaxTrackSizingFunction{Kind: MaxTrackLength, Value: px}
 }
 
-// MaxTrackPercentFunc returns a percentage max track sizing function (0.5 means 50%).
-func MaxTrackPercentFunc(fraction float32) MaxTrackSizingFunction {
-	return MaxTrackSizingFunction{Kind: MaxTrackPercent, Value: fraction}
+// MaxTrackPercentFunc returns a percentage max track sizing function (50 means 50%).
+func MaxTrackPercentFunc(pct float32) MaxTrackSizingFunction {
+	return MaxTrackSizingFunction{Kind: MaxTrackPercent, Value: pct}
 }
 
 // MaxTrackFlexFunc returns a flexible (`fr`) max track sizing function.
@@ -231,9 +234,9 @@ func MaxTrackFitContentLengthFunc(px float32) MaxTrackSizingFunction {
 	return MaxTrackSizingFunction{Kind: MaxTrackFitContentLength, Value: px}
 }
 
-// MaxTrackFitContentPercentFunc returns a `fit-content(<percentage>)` max track sizing function.
-func MaxTrackFitContentPercentFunc(fraction float32) MaxTrackSizingFunction {
-	return MaxTrackSizingFunction{Kind: MaxTrackFitContentPercent, Value: fraction}
+// MaxTrackFitContentPercentFunc returns a `fit-content(<percentage>)` max track sizing function (50 means 50%).
+func MaxTrackFitContentPercentFunc(pct float32) MaxTrackSizingFunction {
+	return MaxTrackSizingFunction{Kind: MaxTrackFitContentPercent, Value: pct}
 }
 
 func (m MaxTrackSizingFunction) validate(name string) error {
@@ -272,36 +275,42 @@ func (m MaxTrackSizingFunction) usesPercentage() bool {
 func (m MaxTrackSizingFunction) isLengthOrPercent() bool {
 	return m.Kind == MaxTrackLength || m.Kind == MaxTrackPercent
 }
-func (m MaxTrackSizingFunction) hasDefiniteValue(parentSize optF32) bool {
+func (m MaxTrackSizingFunction) hasDefiniteValue(parentSize optF64) bool {
 	return m.Kind == MaxTrackLength || (m.Kind == MaxTrackPercent && parentSize.isSome())
 }
-func (m MaxTrackSizingFunction) definiteValue(parentSize optF32) optF32 {
+func (m MaxTrackSizingFunction) definiteValue(parentSize optF64, effScale float64) optF64 {
 	switch m.Kind {
 	case MaxTrackLength:
-		return some(m.Value)
+		return some(float64(m.Value) * effScale)
 	case MaxTrackPercent:
 		if parentSize.isSome() {
-			return some(m.Value * float32(parentSize))
+			if m.Value == 100 {
+				return parentSize
+			}
+			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}
 	return none
 }
-func (m MaxTrackSizingFunction) fitContentLimit(parentSize optF32) optF32 {
+func (m MaxTrackSizingFunction) fitContentLimit(parentSize optF64, effScale float64) optF64 {
 	switch m.Kind {
 	case MaxTrackFitContentLength:
-		return some(m.Value)
+		return some(float64(m.Value) * effScale)
 	case MaxTrackFitContentPercent:
 		if parentSize.isSome() {
-			return some(m.Value * float32(parentSize))
+			if m.Value == 100 {
+				return parentSize
+			}
+			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}
 	return none
 }
-func (m MaxTrackSizingFunction) definiteLimit(parentSize optF32) optF32 {
+func (m MaxTrackSizingFunction) definiteLimit(parentSize optF64, effScale float64) optF64 {
 	if m.Kind == MaxTrackFitContentLength || m.Kind == MaxTrackFitContentPercent {
-		return m.fitContentLimit(parentSize)
+		return m.fitContentLimit(parentSize, effScale)
 	}
-	return m.definiteValue(parentSize)
+	return m.definiteValue(parentSize, effScale)
 }
 
 // TrackSizingFunction is the min/max sizing function pair for a grid track.
@@ -329,9 +338,9 @@ func TrackLength(px float32) TrackSizingFunction {
 	return TrackSizingFunction{Min: MinTrackLengthFunc(px), Max: MaxTrackLengthFunc(px)}
 }
 
-// TrackPercent returns a percentage grid track sizing function (0.5 means 50%).
-func TrackPercent(fraction float32) TrackSizingFunction {
-	return TrackSizingFunction{Min: MinTrackPercentFunc(fraction), Max: MaxTrackPercentFunc(fraction)}
+// TrackPercent returns a percentage grid track sizing function (50 means 50%).
+func TrackPercent(pct float32) TrackSizingFunction {
+	return TrackSizingFunction{Min: MinTrackPercentFunc(pct), Max: MaxTrackPercentFunc(pct)}
 }
 
 // TrackFlex returns a flexible (`fr`) grid track sizing function (`minmax(auto, <fr>fr)`).
@@ -344,9 +353,9 @@ func TrackFitContentLength(px float32) TrackSizingFunction {
 	return TrackSizingFunction{Min: MinTrackAutoFunc(), Max: MaxTrackFitContentLengthFunc(px)}
 }
 
-// TrackFitContentPercent returns a `fit-content(<percentage>)` grid track sizing function.
-func TrackFitContentPercent(fraction float32) TrackSizingFunction {
-	return TrackSizingFunction{Min: MinTrackAutoFunc(), Max: MaxTrackFitContentPercentFunc(fraction)}
+// TrackFitContentPercent returns a `fit-content(<percentage>)` grid track sizing function (50 means 50%).
+func TrackFitContentPercent(pct float32) TrackSizingFunction {
+	return TrackSizingFunction{Min: MinTrackAutoFunc(), Max: MaxTrackFitContentPercentFunc(pct)}
 }
 
 // TrackMinMax returns a `minmax(min, max)` grid track sizing function.

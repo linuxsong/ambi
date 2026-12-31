@@ -66,7 +66,7 @@ func randomTreeStyle(rng *rand.Rand) Style {
 			}
 			return Length(0)
 		case 1:
-			return Percent(rng.Float32() * 1.2)
+			return Percent(rng.Float32() * 120)
 		default:
 			v := rng.Float32() * 120
 			if allowNegative && rng.IntN(4) == 0 {
@@ -144,7 +144,7 @@ func randomTreeStyle(rng *rand.Rand) Style {
 			case 3:
 				return TrackLength(float32(rng.IntN(80)))
 			case 4:
-				return TrackPercent(rng.Float32() * 0.6)
+				return TrackPercent(rng.Float32() * 60)
 			case 5:
 				return TrackFlex(0.5 + float32(rng.IntN(3)))
 			default:

@@ -719,13 +719,13 @@ func TestComputeChildSubtreeBackwardCompat(t *testing.T) {
 	})
 	rowStyle := DefaultStyle()
 	rowStyle.AlignItems = AlignItemsBaseline
-	rowStyle.Size = Size[Dimension]{Width: Percent(1), Height: Percent(1)}
+	rowStyle.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
 	sub := tree.NewNode(rowStyle, leaf, tree.NewLeaf(DefaultStyle(), &testBaselineLeaf{
 		measure:   fixedMeasure(20, 20),
 		baselines: func(Size[float32]) LeafBaselines { return LeafBaselines{First: 10, HasFirst: true} },
 	}))
 	pStyle := DefaultStyle()
-	pStyle.Size = Size[Dimension]{Width: Percent(1), Height: Percent(1)}
+	pStyle.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
 	p := tree.NewNode(pStyle, sub)
 
 	var m2 int

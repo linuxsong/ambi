@@ -52,7 +52,7 @@ const (
 	// DimLength is a length in logical pixels.
 	DimLength
 	// DimPercent is a percentage of the relevant containing size, stored as a
-	// fraction (0.5 means 50%).
+	// percentage value (50 means 50%).
 	DimPercent
 )
 
@@ -71,8 +71,8 @@ func Auto() Dimension { return Dimension{Kind: DimAuto} }
 // Length returns a length of v logical pixels.
 func Length(v float32) Dimension { return Dimension{Kind: DimLength, Value: v} }
 
-// Percent returns a percentage dimension; fraction 0.5 means 50%.
-func Percent(fraction float32) Dimension { return Dimension{Kind: DimPercent, Value: fraction} }
+// Percent returns a percentage dimension; pct 50 means 50%.
+func Percent(pct float32) Dimension { return Dimension{Kind: DimPercent, Value: pct} }
 
 // IsAuto reports whether d is auto.
 func (d Dimension) IsAuto() bool { return d.Kind == DimAuto }
@@ -289,11 +289,11 @@ func DefaultStyle() Style {
 }
 
 // aspectRatioOpt returns the style's aspect ratio as an option.
-func (s *Style) aspectRatioOpt() optF32 {
+func (s *Style) aspectRatioOpt() optF64 {
 	if s.AspectRatio == 0 {
 		return none
 	}
-	return some(s.AspectRatio)
+	return some(float64(s.AspectRatio))
 }
 
 // isScrollContainer reports whether the overflow mode makes a scroll container.
@@ -301,7 +301,7 @@ func (o Overflow) isScrollContainer() bool { return o == OverflowHidden || o == 
 
 // maybeIntoAutomaticMinSize returns 0 if the overflow mode makes the automatic
 // minimum size of a flex item zero, else none.
-func (o Overflow) maybeIntoAutomaticMinSize() optF32 {
+func (o Overflow) maybeIntoAutomaticMinSize() optF64 {
 	if o.isScrollContainer() {
 		return some(0)
 	}

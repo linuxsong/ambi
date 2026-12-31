@@ -299,7 +299,7 @@ func TestOverlayGeometryFlipRTLBesideAndMatchWidth(t *testing.T) {
 		panelStyle := Style{spec: &styleSpec{
 			core: resolvedStyle{
 				set:    [2]uint64{sMinW | sHeight},
-				minW:   length{kind: lenPercent, v: 0.5},
+				minW:   length{kind: lenPercent, v: 50},
 				height: px(24),
 			},
 		}}
@@ -366,6 +366,34 @@ func TestOverlayGeometryFlipRTLBesideAndMatchWidth(t *testing.T) {
 		}
 		if info.Bounds.X != 10.5 || info.Bounds.Y != 20.5 {
 			t.Fatalf("scaled bounds = %+v, want (10.5, 20.5)", info.Bounds)
+		}
+	})
+
+	t.Run("match_width_extreme_percent_no_inf_error", func(t *testing.T) {
+		t.Parallel()
+		triggerRef := NewRef()
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Root: Column(
+				Div().Ref(triggerRef).Style(NewStyle().Width(120).Height(20).Build()),
+				Overlay(OverlaySpec{
+					AnchorRef:  triggerRef,
+					Placement:  OverlayBelow,
+					MatchWidth: true,
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().MinWidthPercent(1e38).Height(20).Build()).ID("mw-extreme-panel")
+					},
+				}),
+			),
+		})
+		assertNoVerifyErr(t, hc)
+		info, err := hc.Inspect("mw-extreme-panel")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isFinite(info.Bounds.Width) || info.Bounds.Width <= 0 {
+			t.Fatalf("extreme match_width bounds.Width = %v, want finite positive width", info.Bounds.Width)
 		}
 	})
 }
@@ -2138,7 +2166,7 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 		panelStyle := Style{spec: &styleSpec{
 			core: resolvedStyle{
 				set:    [2]uint64{sMinW | sHeight},
-				minW:   length{kind: lenPercent, v: 0.5},
+				minW:   length{kind: lenPercent, v: 50},
 				height: px(20),
 			},
 		}}

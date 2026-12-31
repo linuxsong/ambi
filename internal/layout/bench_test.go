@@ -25,7 +25,7 @@ func BenchmarkRebuildAndCompute(b *testing.B) {
 	row.Padding = edges(Length(4))
 	root := DefaultStyle()
 	root.FlexDirection = FlexDirectionColumn
-	root.Size.Width = Percent(1)
+	root.Size.Width = Percent(100)
 	root.Overflow.Y = OverflowScroll
 	root.ScrollbarWidth = 12
 

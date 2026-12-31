@@ -115,6 +115,17 @@ type physBorderUndoEntry struct {
 	prev Rect[int32]
 }
 
+type unroundedUndoEntry struct {
+	id            NodeID
+	prev          nodeLayout64
+	prevCollapsed bool
+}
+
+type finalUndoEntry struct {
+	id   NodeID
+	prev nodeLayout
+}
+
 // PhysRect holds a node's snapped viewport-relative border-box edges in
 // integer physical pixels.
 type PhysRect struct {
@@ -157,7 +168,7 @@ func (l Layout) ScrollHeight() float32 {
 	return f32Max(0, l.ContentSize.Height+f32Min(l.Scrollbar.Height, l.Size.Height)-l.Size.Height+l.Border.Top+l.Border.Bottom)
 }
 
-// nodeLayout is Taffy's Layout: the unrounded or rounded layout of a node.
+// nodeLayout is the rounded float32 layout projection stored in node.final.
 type nodeLayout struct {
 	order                  uint32
 	location               Point[float32]
@@ -168,7 +179,20 @@ type nodeLayout struct {
 	margin                 Rect[float32]
 }
 
-func layoutWithOrder(order uint32) nodeLayout { return nodeLayout{order: order} }
+// nodeLayout64 is the continuous float64 layout stored in node.unrounded
+// (physical px when RoundingScale > 0, logical px when 0; D4681).
+type nodeLayout64 struct {
+	location               Point[float64]
+	size                   Size[float64]
+	scrollableOverflowRect Rect[float64]
+	scrollbarSize          Size[float64]
+	border, padding        Rect[float64]
+	margin                 Rect[float64]
+	order                  uint32
+}
+
+func layoutWithOrder(order uint32) nodeLayout     { return nodeLayout{order: order} }
+func layoutWithOrder64(order uint32) nodeLayout64 { return nodeLayout64{order: order} }
 
 // runMode distinguishes geometry commits from size and baseline queries.
 type runMode uint8
@@ -220,23 +244,24 @@ func (a absoluteAxis) otherAxis() absoluteAxis {
 }
 
 // layoutInput holds the constraints passed by a parent when laying out a
-// node. (Taffy's vertical_margins_are_collapsible is block-only and always
-// false here, so it is omitted.)
+// node in the solver's continuous float64 domain. (Taffy's
+// vertical_margins_are_collapsible is block-only and always false here, so it
+// is omitted.)
 type layoutInput struct {
 	runMode    runMode
 	sizingMode sizingMode
 	axis       requestedAxis
 	// knownDimensions are dimensions that must be taken as fixed.
-	knownDimensions Size[optF32]
+	knownDimensions Size[optF64]
 	// knownDimensionsAreDefinite says whether each known dimension is
 	// definite for percentage resolution and line breaking. Ignored for
 	// unknown dimensions.
 	knownDimensionsAreDefinite Size[bool]
 	// parentSize is used for percentage resolution.
-	parentSize Size[optF32]
+	parentSize Size[optF64]
 	// availableSpace is the space available to the node's border box (the
 	// parent has already subtracted the node's margins).
-	availableSpace Size[AvailableSpace]
+	availableSpace Size[availableSpace64]
 }
 
 var hiddenLayoutInput = layoutInput{
@@ -244,7 +269,7 @@ var hiddenLayoutInput = layoutInput{
 	knownDimensions:            sizeNone,
 	knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
 	parentSize:                 sizeNone,
-	availableSpace:             maxContentSize,
+	availableSpace:             maxContentSize64,
 	sizingMode:                 sizingModeInherentSize,
 	axis:                       requestedAxisBoth,
 }
@@ -253,9 +278,9 @@ var hiddenLayoutInput = layoutInput{
 // Always construct it with outputFromSizes or outputFromOuterSize, since a
 // zero firstBaseline would mean Some(0).
 type layoutOutput struct {
-	size                   Size[float32]
-	scrollableOverflowRect Rect[float32]
-	firstBaseline          optF32
+	size                   Size[float64]
+	scrollableOverflowRect Rect[float64]
+	firstBaseline          optF64
 	// oofCandidates are the out-of-flow children waiting for the
 	// out-of-flow positioning pass (only set by container PerformLayout runs).
 	oofCandidates []oofCandidate
@@ -268,15 +293,15 @@ type layoutOutput struct {
 	gridInfo *gridOOFInfo
 }
 
-func outputFromSizes(size Size[float32], overflow Rect[float32], firstBaseline optF32) layoutOutput {
+func outputFromSizes(size Size[float64], overflow Rect[float64], firstBaseline optF64) layoutOutput {
 	return layoutOutput{size: size, scrollableOverflowRect: overflow, firstBaseline: firstBaseline}
 }
 
-func outputFromOuterSize(size Size[float32]) layoutOutput {
-	return outputFromSizes(size, Rect[float32]{}, none)
+func outputFromOuterSize(size Size[float64]) layoutOutput {
+	return outputFromSizes(size, Rect[float64]{}, none)
 }
 
-var hiddenLayoutOutput = outputFromOuterSize(Size[float32]{})
+var hiddenLayoutOutput = outputFromOuterSize(Size[float64]{})
 
 type node struct {
 	style     Style
@@ -298,23 +323,24 @@ type node struct {
 	// A wrapped-around match only disables a cutoff.
 	cacheGen, evictedGen uint32
 	cache                cache
-	unrounded            nodeLayout
+	unrounded            nodeLayout64
 	final                nodeLayout
+	// roundScale is the RoundingScale used for final (> 0 when rounded; 0 means
+	// unrounded). Placed right after final (92 B + 4 B = 96 B, 8-aligned) so
+	// unsafe.Sizeof(node{}) stays at 1472 B on 64-bit platforms (D4681).
+	roundScale float32
 	// changed is the generation of the Compute in which the node's Layout or
 	// children, or a descendant's, last changed (see ChangedSince). A
 	// change between Computes counts toward the next one.
 	changed uint64
 	// Incremental rounding: layoutChanged marks a changed unrounded layout,
 	// subtreeChanged a changed descendant, unroundedCollapsed / collapsed hold
-	// toolbar overflow hiding before and after rounding, roundOrigin is the
-	// parent's cumulative position used when final was last computed, and
-	// roundScale is the RoundingScale used for final (> 0 when rounded; 0 means
-	// unrounded). Placing roundScale here fills the 4-byte tail padding after
-	// roundOrigin on 64-bit platforms, keeping unsafe.Sizeof(node{}) at 1024.
+	// toolbar overflow hiding before and after rounding, and roundOrigin is
+	// the parent's cumulative physical position used when final was last
+	// computed.
 	layoutChanged, subtreeChanged bool
 	unroundedCollapsed, collapsed bool
-	roundOrigin                   Point[float32]
-	roundScale                    float32
+	roundOrigin                   Point[float64]
 }
 
 type rootCacheState struct {
@@ -366,15 +392,20 @@ type Tree struct {
 	activeRoundingScale float32
 	// physRects holds each node's snapped viewport-relative border-box edges
 	// in integer physical pixels for the latest rounded Compute, indexed by
-	// NodeID. Stored out-of-line to keep unsafe.Sizeof(node{}) at 1024.
+	// NodeID. Stored out-of-line to keep unsafe.Sizeof(node{}) at 1472 B (D4681).
 	physRects []PhysRect
 	// physBorders holds each node's quantized integer physical border widths
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
 	physBorders []Rect[int32]
-	// physBorderUndo records modified physBorders entries for the current
-	// Compute so a panic rolls them back in O(dirty) without copying the table.
-	physBorderUndo []physBorderUndoEntry
+	// physBorderUndo, unroundedUndo, and finalUndo record modified entries for
+	// the current Compute so a panic rolls them back in O(dirty) without
+	// copying tables. unroundedUndoGen deduplicates snapshots via undoEpoch.
+	physBorderUndo   []physBorderUndoEntry
+	unroundedUndo    []unroundedUndoEntry
+	finalUndo        []finalUndoEntry
+	unroundedUndoGen []uint64
+	undoEpoch        uint64
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -413,7 +444,7 @@ type Tree struct {
 	linePool          [][]flexLine
 	oofPool           [][]oofCandidate
 	gridItemPool      [][]gridItem
-	gridPending       []nodeLayout // baseline-aligned boxes, scoped to a grid layout
+	gridPending       []nodeLayout64 // baseline-aligned boxes, scoped to a grid layout
 	gridPlacementPool [][]itemPlacement
 	gridTrackPool     [][]gridTrack
 	gridOccupancyPool []*cellOccupancyMatrix
@@ -453,6 +484,9 @@ func (t *Tree) Reset() {
 	t.physRects = t.physRects[:0]
 	t.physBorders = t.physBorders[:0]
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.unroundedUndo = t.unroundedUndo[:0]
+	t.finalUndo = t.finalUndo[:0]
+	t.unroundedUndoGen = t.unroundedUndoGen[:0]
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -729,6 +763,9 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	if int(id) < len(t.physBorders) {
 		t.physBorders[id] = Rect[int32]{}
+	}
+	if int(id) < len(t.unroundedUndoGen) {
+		t.unroundedUndoGen[id] = 0
 	}
 	t.free = append(t.free, id)
 	t.live--
@@ -1105,6 +1142,16 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 
 	t.activeRoundingScale = opts.RoundingScale
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.unroundedUndo = t.unroundedUndo[:0]
+	t.finalUndo = t.finalUndo[:0]
+	if !t.checkActive() {
+		t.undoEpoch++
+		if t.undoEpoch == 0 {
+			clear(t.unroundedUndoGen)
+			t.undoEpoch = 1
+		}
+		t.unroundedUndoGen = ensureSliceLen(t.unroundedUndoGen, len(t.nodes))
+	}
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
@@ -1117,6 +1164,8 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.activeRoundingScale = 0
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
+			t.unroundedUndo = t.unroundedUndo[:0]
+			t.finalUndo = t.finalUndo[:0]
 			return
 		}
 		for _, u := range slices.Backward(t.physBorderUndo) {
@@ -1125,6 +1174,22 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 			}
 		}
 		t.physBorderUndo = t.physBorderUndo[:0]
+		for i := len(t.unroundedUndo) - 1; i >= 0; i-- {
+			u := &t.unroundedUndo[i]
+			if int(u.id) < len(t.nodes) {
+				n := &t.nodes[u.id]
+				n.unrounded = u.prev
+				n.unroundedCollapsed = u.prevCollapsed
+			}
+		}
+		t.unroundedUndo = t.unroundedUndo[:0]
+		for i := len(t.finalUndo) - 1; i >= 0; i-- {
+			u := &t.finalUndo[i]
+			if int(u.id) < len(t.nodes) {
+				t.nodes[u.id].final = u.prev
+			}
+		}
+		t.finalUndo = t.finalUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1166,7 +1231,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.roundAll = true
 	}
 
-	t.computeRootLayout(root, available)
+	t.computeRootLayout(root, availSizeFromPublic(available, t.effScale()))
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
 		for _, u := range t.physBorderUndo {
@@ -1224,13 +1289,31 @@ func (t *Tree) markChanged(id NodeID) {
 	}
 }
 
+func (t *Tree) effScale() float64 {
+	if t.activeRoundingScale > 0 {
+		return float64(t.activeRoundingScale)
+	}
+	return 1
+}
+
 // UnroundedSize returns the border-box size before device-pixel rounding,
 // or the zero size for an unknown ID.
 func (t *Tree) UnroundedSize(id NodeID) Size[float32] {
 	if !t.valid(id) {
 		return Size[float32]{}
 	}
-	return t.nodes[id].unrounded.size
+	n := &t.nodes[id]
+	if n.roundScale > 0 {
+		s := float64(n.roundScale)
+		return Size[float32]{
+			Width:  float32(n.unrounded.size.Width / s),
+			Height: float32(n.unrounded.size.Height / s),
+		}
+	}
+	return Size[float32]{
+		Width:  float32(n.unrounded.size.Width),
+		Height: float32(n.unrounded.size.Height),
+	}
 }
 
 // UnroundedOrigin returns the viewport-relative origin used to round id's
@@ -1243,10 +1326,28 @@ func (t *Tree) UnroundedOrigin(id NodeID) (Point[float32], bool) {
 	if n.roundScale <= 0 {
 		return Point[float32]{}, false
 	}
+	s := float64(n.roundScale)
 	return Point[float32]{
+		X: float32((n.roundOrigin.X + n.unrounded.location.X) / s),
+		Y: float32((n.roundOrigin.Y + n.unrounded.location.Y) / s),
+	}, true
+}
+
+// UnroundedPhysicalBox returns id's cumulative viewport-relative origin and
+// unrounded border-box size in continuous physical float64 pixels. It returns
+// (zero, zero, false) when id is invalid or was not rounded.
+func (t *Tree) UnroundedPhysicalBox(id NodeID) (origin Point[float64], size Size[float64], ok bool) {
+	if !t.valid(id) {
+		return Point[float64]{}, Size[float64]{}, false
+	}
+	n := &t.nodes[id]
+	if n.roundScale <= 0 {
+		return Point[float64]{}, Size[float64]{}, false
+	}
+	return Point[float64]{
 		X: n.roundOrigin.X + n.unrounded.location.X,
 		Y: n.roundOrigin.Y + n.unrounded.location.Y,
-	}, true
+	}, n.unrounded.size, true
 }
 
 // PhysicalRect returns id's snapped viewport-relative border-box edges in
@@ -1301,21 +1402,49 @@ func (t *Tree) Layout(id NodeID) Layout {
 	if !t.valid(id) {
 		return Layout{}
 	}
-	l := &t.nodes[id].unrounded
-	if t.nodes[id].roundScale > 0 {
-		l = &t.nodes[id].final
+	n := &t.nodes[id]
+	if n.roundScale > 0 {
+		l := &n.final
+		return Layout{
+			Order:               l.order,
+			Location:            l.location,
+			Size:                l.size,
+			ContentSize:         Size[float32]{Width: l.scrollableOverflowRect.Right, Height: l.scrollableOverflowRect.Bottom},
+			OverflowInlineStart: l.scrollableOverflowRect.Left,
+			OverflowBlockStart:  l.scrollableOverflowRect.Top,
+			Border:              l.border,
+			Padding:             l.padding,
+			Margin:              l.margin,
+			Scrollbar:           l.scrollbarSize,
+		}
 	}
+	u := &n.unrounded
 	return Layout{
-		Order:               l.order,
-		Location:            l.location,
-		Size:                l.size,
-		ContentSize:         Size[float32]{Width: l.scrollableOverflowRect.Right, Height: l.scrollableOverflowRect.Bottom},
-		OverflowInlineStart: l.scrollableOverflowRect.Left,
-		OverflowBlockStart:  l.scrollableOverflowRect.Top,
-		Border:              l.border,
-		Padding:             l.padding,
-		Margin:              l.margin,
-		Scrollbar:           l.scrollbarSize,
+		Order:               u.order,
+		Location:            Point[float32]{X: float32(u.location.X), Y: float32(u.location.Y)},
+		Size:                Size[float32]{Width: float32(u.size.Width), Height: float32(u.size.Height)},
+		ContentSize:         Size[float32]{Width: float32(u.scrollableOverflowRect.Right), Height: float32(u.scrollableOverflowRect.Bottom)},
+		OverflowInlineStart: float32(u.scrollableOverflowRect.Left),
+		OverflowBlockStart:  float32(u.scrollableOverflowRect.Top),
+		Border: Rect[float32]{
+			Left:   float32(u.border.Left),
+			Right:  float32(u.border.Right),
+			Top:    float32(u.border.Top),
+			Bottom: float32(u.border.Bottom),
+		},
+		Padding: Rect[float32]{
+			Left:   float32(u.padding.Left),
+			Right:  float32(u.padding.Right),
+			Top:    float32(u.padding.Top),
+			Bottom: float32(u.padding.Bottom),
+		},
+		Margin: Rect[float32]{
+			Left:   float32(u.margin.Left),
+			Right:  float32(u.margin.Right),
+			Top:    float32(u.margin.Top),
+			Bottom: float32(u.margin.Bottom),
+		},
+		Scrollbar: Size[float32]{Width: float32(u.scrollbarSize.Width), Height: float32(u.scrollbarSize.Height)},
 	}
 }
 
@@ -1349,33 +1478,63 @@ func (t *Tree) childIDs(id NodeID) []NodeID {
 	return t.nodes[id].children
 }
 
-func (t *Tree) setUnroundedLayout(id NodeID, l nodeLayout) {
+func (t *Tree) recordUnroundedUndo(id NodeID, n *node) {
+	if t.checkActive() {
+		return
+	}
+	if int(id) >= len(t.unroundedUndoGen) {
+		t.unroundedUndoGen = ensureSliceLen(t.unroundedUndoGen, len(t.nodes))
+	}
+	if t.unroundedUndoGen[id] == t.undoEpoch {
+		return
+	}
+	t.unroundedUndoGen[id] = t.undoEpoch
+	t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{
+		id:            id,
+		prev:          n.unrounded,
+		prevCollapsed: n.unroundedCollapsed,
+	})
+}
+
+func (t *Tree) resetFinalToHidden(id NodeID, n *node) {
+	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
+		if !t.checkActive() {
+			t.finalUndo = append(t.finalUndo, finalUndoEntry{id: id, prev: n.final})
+		}
+		n.final = hidden
+		t.markChanged(id)
+	}
+}
+
+func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	if t.roundAll {
-		// The next rounding pass visits every node anyway.
-		n.unrounded = l
+		if !nodeLayout64BitEq(&n.unrounded, l) {
+			t.recordUnroundedUndo(id, n)
+			n.unrounded = *l
+		}
 		return
 	}
-	if nodeLayoutBitEq(n.unrounded, l) {
+	if nodeLayout64BitEq(&n.unrounded, l) {
 		return
 	}
-	n.unrounded = l
+	t.recordUnroundedUndo(id, n)
+	n.unrounded = *l
 	t.markLayoutChanged(id)
 }
 
 func (t *Tree) setUnroundedCollapsed(id NodeID, collapsed bool) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
-	if t.roundAll {
-		n.unroundedCollapsed = collapsed
-		return
-	}
 	if n.unroundedCollapsed == collapsed {
 		return
 	}
+	t.recordUnroundedUndo(id, n)
 	n.unroundedCollapsed = collapsed
-	t.markLayoutChanged(id)
+	if !t.roundAll {
+		t.markLayoutChanged(id)
+	}
 }
 
 // computeCollapsedChildLayout hides a child collapsed by a flex toolbar.
@@ -1385,10 +1544,7 @@ func (t *Tree) computeCollapsedChildLayout(id NodeID) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	t.layoutWrites++
-	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(n.final, hidden) {
-		n.final = hidden
-		t.markChanged(id)
-	}
+	t.resetFinalToHidden(id, n)
 	t.setUnroundedCollapsed(id, true)
 	t.computeHiddenLayout(id)
 }
@@ -1425,10 +1581,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 		t.checkGeometryWrite()
 		t.layoutWrites++
-		if hidden := layoutWithOrder(0); !nodeLayoutBitEq(n.final, hidden) {
-			n.final = hidden
-			t.markChanged(id)
-		}
+		t.resetFinalToHidden(id, n)
 		t.setUnroundedCollapsed(id, false)
 		return t.computeHiddenLayout(id)
 	}
@@ -1454,7 +1607,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 		if e := t.baselines.memo.find(id, &inputs); e != nil {
 			t.recordBaselineDependency(id, &inputs, e)
-			cached, hit = outputFromSizes(e.size, Rect[float32]{}, e.first), true
+			cached, hit = outputFromSizes(e.size, Rect[float64]{}, e.first), true
 		}
 	} else {
 		cached, hit = n.cache.get(&inputs)
@@ -1487,7 +1640,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 			t.baselines.memo.add(id, len(t.nodes), e)
 		}
 		t.recordBaselineDependency(id, &inputs, &e)
-		out = outputFromSizes(e.size, Rect[float32]{}, e.first)
+		out = outputFromSizes(e.size, Rect[float64]{}, e.first)
 	} else {
 		if inputs.runMode == runModePerformLayout {
 			t.computeOOFLayout(id, &out)
@@ -1545,50 +1698,61 @@ func computeParentSizeDeps(style *Style) uint8 {
 
 // measureLeaf calls the node's leaf Measure method, or returns the result of
 // an earlier call in this Compute matching either the canonical sizing query
-// (for SizingLeaf implementations) or exact arguments (see recallMeasure).
-func (t *Tree) measureLeaf(id NodeID, n *node, known Size[optF32], available Size[AvailableSpace]) Size[float32] {
+// (for SizingLeaf implementations) or exact logical float32 arguments (see
+// recallMeasure). High-precision float64 known overrides are re-applied after
+// cache lookup so two float64 values that project to the same float32 never
+// pollute each other.
+func (t *Tree) measureLeaf(id NodeID, n *node, known Size[optF64], available Size[availableSpace64]) Size[float64] {
 	if n.leaf == nil {
-		return Size[float32]{}
+		return Size[float64]{}
 	}
 	if known.Width.isSome() && known.Height.isSome() {
-		return Size[float32]{Width: float32(known.Width), Height: float32(known.Height)}
+		return Size[float64]{Width: float64(known.Width), Height: float64(known.Height)}
 	}
-	knownF := Size[float32]{Width: float32(known.Width), Height: float32(known.Height)}
+	effScale := t.effScale()
+	knownF := Size[float32]{
+		Width:  float32(float64(known.Width) / effScale),
+		Height: float32(float64(known.Height) / effScale),
+	}
+	availF := Size[AvailableSpace]{
+		Width:  availSpaceToPublic(available.Width, effScale),
+		Height: availSpaceToPublic(available.Height, effScale),
+	}
 	if t.checkActive() {
-		r := n.leaf.Measure(knownF, available)
-		t.verifyLeafMeasurePurity(n, knownF, available, r)
-		return applyLeafKnownAndSanitize(r, known)
+		r := n.leaf.Measure(knownF, availF)
+		t.verifyLeafMeasurePurity(n, knownF, availF, r)
+		return applyLeafKnownAndSanitize64(r, known, effScale)
 	}
 	sizing := leafSizingOf(n.leaf)
 	if sizing == LeafSizingGeneral {
-		key := newMeasureKey(knownF, available)
-		if r, ok := t.recallMeasure(id, key); ok {
-			t.verifyLeafMeasureHit(n, knownF, available, r, known, false)
-			return r
+		key := newMeasureKey(knownF, availF)
+		if raw, ok := t.recallMeasure(id, key); ok {
+			out := applyLeafKnownAndSanitize64(raw, known, effScale)
+			t.verifyLeafMeasureHit(n, knownF, availF, out, known, effScale, false)
+			return out
 		}
-		r := n.leaf.Measure(knownF, available)
-		t.verifyLeafMeasurePurity(n, knownF, available, r)
-		r = applyLeafKnownAndSanitize(r, known)
-		t.recordMeasure(id, key, r)
-		return r
+		raw := n.leaf.Measure(knownF, availF)
+		t.verifyLeafMeasurePurity(n, knownF, availF, raw)
+		t.recordMeasure(id, key, raw)
+		return applyLeafKnownAndSanitize64(raw, known, effScale)
 	}
-	key, normAvail := canonicalLeafQuery(sizing, known, available)
+	key, normAvail := canonicalLeafQuery(sizing, known, available, effScale)
 	if raw, ok := t.recallMeasure(id, key); ok {
-		out := applyLeafKnownAndSanitize(raw, known)
-		t.verifyLeafMeasureHit(n, knownF, available, out, known, true)
+		out := applyLeafKnownAndSanitize64(raw, known, effScale)
+		t.verifyLeafMeasureHit(n, knownF, availF, out, known, effScale, true)
 		return out
 	}
 	normKnown := Size[float32]{Width: nan32, Height: nan32}
 	raw := n.leaf.Measure(normKnown, normAvail)
 	t.verifyLeafMeasurePurity(n, normKnown, normAvail, raw)
-	out := applyLeafKnownAndSanitize(raw, known)
-	t.verifyCanonicalLeafMiss(n, knownF, available, normKnown, normAvail, out, known)
+	out := applyLeafKnownAndSanitize64(raw, known, effScale)
+	t.verifyCanonicalLeafMiss(n, knownF, availF, normKnown, normAvail, out, known, effScale)
 	t.recordMeasure(id, key, raw)
 	return out
 }
 
 // measureChildSize computes the size of a node in one axis.
-func (t *Tree) measureChildSize(id NodeID, known Size[optF32], parentSize Size[optF32], available Size[AvailableSpace], sizing sizingMode, axis absoluteAxis) float32 {
+func (t *Tree) measureChildSize(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode, axis absoluteAxis) float64 {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -1601,7 +1765,7 @@ func (t *Tree) measureChildSize(id NodeID, known Size[optF32], parentSize Size[o
 }
 
 // measureChildSizeBoth computes the size of a node in both axes.
-func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF32], parentSize Size[optF32], available Size[AvailableSpace], sizing sizingMode) Size[float32] {
+func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode) Size[float64] {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -1614,7 +1778,7 @@ func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF32], parentSize Si
 }
 
 // layoutChild requests both axes with definite known dimensions.
-func (t *Tree) layoutChild(mode runMode, id NodeID, known Size[optF32], parentSize Size[optF32], available Size[AvailableSpace], sizing sizingMode) layoutOutput {
+func (t *Tree) layoutChild(mode runMode, id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode) layoutOutput {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},

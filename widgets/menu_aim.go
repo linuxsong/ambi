@@ -204,10 +204,12 @@ func menuAimProtected(parent, child core.PlacedOverlay, origin, p, prevP core.Po
 type menuController struct {
 	rev *core.State[uint64]
 
-	open     bool
-	byKey    bool
-	hasKeyAt bool
-	keyAt    core.Point
+	open          bool
+	byKey         bool
+	hasKeyAt      bool
+	keyAt         core.Point
+	hasLastPtrPos bool
+	lastPtrPos    core.Point
 
 	triggerMode menuTriggerMode
 	anchorPos   core.Point
@@ -271,6 +273,8 @@ func (mc *menuController) clearTypeahead() {
 func (mc *menuController) dispose() {
 	mc.cancelTimer()
 	mc.clearTypeahead()
+	mc.hasLastPtrPos = false
+	mc.lastPtrPos = core.Point{}
 	mc.aim.reset()
 	mc.rootItems = nil
 }
@@ -289,9 +293,9 @@ func (mc *menuController) openRoot(
 	mc.aim.clear()
 	mc.open = true
 	mc.byKey = byKey
-	mc.hasKeyAt = byKey && mc.aim.hasLastPos
+	mc.hasKeyAt = byKey && mc.hasLastPtrPos
 	if mc.hasKeyAt {
-		mc.keyAt = mc.aim.lastPos
+		mc.keyAt = mc.lastPtrPos
 	} else {
 		mc.keyAt = core.Point{}
 	}
@@ -314,6 +318,8 @@ func (mc *menuController) openRoot(
 func (mc *menuController) closeAll() {
 	mc.cancelTimer()
 	mc.clearTypeahead()
+	mc.hasLastPtrPos = false
+	mc.lastPtrPos = core.Point{}
 	mc.aim.reset()
 	if !mc.open {
 		return
@@ -727,8 +733,8 @@ func (mc *menuController) handleRowPointer(
 	mc.aim.lastPtrDepth = depth
 }
 
-func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, depth int) {
-	if !mc.validDepth(depth) {
+func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, depth int, panelGen uint64) {
+	if !mc.validDepth(depth) || mc.levels[depth].levelGen != panelGen {
 		return
 	}
 	switch ev.Phase {
@@ -744,6 +750,8 @@ func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, 
 			mc.hasKeyAt = false
 			mc.keyAt = core.Point{}
 		}
+		mc.hasLastPtrPos = true
+		mc.lastPtrPos = ev.Position
 		if mc.aim.active && targetDepth != mc.aim.depth {
 			mc.aim.clear()
 			mc.cancelTimer()
@@ -751,11 +759,10 @@ func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, 
 		mc.aim.lastPtrDepth = targetDepth
 		mc.setFocusDepth(cx, targetDepth)
 	case core.PointerLeave:
-		targetDepth := mc.deepestPanelDepthAt(ev.Position)
-		if targetDepth < 0 || targetDepth == depth {
-			mc.aim.reset()
-			mc.cancelTimer()
-		}
+		mc.hasLastPtrPos = false
+		mc.lastPtrPos = core.Point{}
+		mc.aim.reset()
+		mc.cancelTimer()
 	case core.PointerDown, core.PointerUp, core.PointerCancel:
 	}
 }

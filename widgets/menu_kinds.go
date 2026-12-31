@@ -82,7 +82,7 @@ func MenuCheckboxItem(checked bool, item MenuItem) MenuItem {
 	case menuItemRadioGroup:
 		return item
 	case menuItemCheckbox:
-		item.checked = checked
+		item.kind, item.checked = menuItemNormal, false
 		return item
 	case menuItemNormal, menuItemRadio:
 	}
@@ -150,7 +150,12 @@ func (g *MenuRadioGroupBuilder[T]) Item(value T, item MenuItem) *MenuRadioGroupB
 	sanitizeRadioOption(&item)
 
 	checked := false
-	if core.IsComparable(value) && !g.uncomparable {
+	if !core.IsComparable(value) {
+		g.uncomparable = true
+		for i := range g.options {
+			g.options[i].checked = false
+		}
+	} else if !g.uncomparable {
 		if slices.Contains(g.seen, value) {
 			item.Keys = ""
 		} else {

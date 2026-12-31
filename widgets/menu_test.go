@@ -879,25 +879,31 @@ func TestMenuR3ActiveDescendantGuardAndButtonGap(t *testing.T) {
 		// Disable the active item and advance exactly one Frame (before Effect runs).
 		mode.Set(1)
 		h.Frame()
-		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
+		menuSem, ok = h.SemanticTree().Find("r3ad/menu")
+		if !ok {
+			t.Fatal("r3ad/menu must stay present after single Frame")
+		}
 		if ad := menuSem.ActiveDescendantID(); ad != "" {
 			t.Fatalf("same-frame Build must not export ActiveDescendant for disabled item, got %q", ad)
 		}
-		if tSem, _ := h.SemanticTree().Find("r3ad/menu/target"); tSem.Selected() {
-			t.Fatal("disabled item must not remain Selected")
+		if tSem, ok := h.SemanticTree().Find("r3ad/menu/target"); !ok || tSem.Selected() {
+			t.Fatalf("disabled item must exist and not remain Selected, got ok=%v sel=%v", ok, tSem.Selected())
 		}
 
 		// Reset to active normal item, then turn it into an empty submenu on a single Frame.
 		mode.Set(0)
 		h.Settle()
 		h.Press(core.KeyHome)
-		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
-		if menuSem.ActiveDescendantID() == "" {
-			t.Fatal("expected active descendant restored on mode 0")
+		menuSem, ok = h.SemanticTree().Find("r3ad/menu")
+		if !ok || menuSem.ActiveDescendantID() == "" {
+			t.Fatalf("expected active descendant restored on mode 0, got ok=%v ad=%q", ok, menuSem.ActiveDescendantID())
 		}
 		mode.Set(2)
 		h.Frame()
-		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
+		menuSem, ok = h.SemanticTree().Find("r3ad/menu")
+		if !ok {
+			t.Fatal("r3ad/menu must stay present after mode 2 single Frame")
+		}
 		if ad := menuSem.ActiveDescendantID(); ad != "" {
 			t.Fatalf("same-frame Build must not export ActiveDescendant for empty submenu, got %q", ad)
 		}
@@ -952,4 +958,51 @@ func TestMenuR3ActiveDescendantGuardAndButtonGap(t *testing.T) {
 				contentInfo.Style.GapX, iconOnlyInfo.Style.GapX)
 		}
 	})
+}
+
+func TestMenuR4KindsContracts(t *testing.T) {
+	t.Parallel()
+	h := dev.NewHeadless(
+		widgets.MenuButton("Kinds",
+			widgets.MenuRadioGroup[any]("a").ID("u-first").
+				Item([]int{1}, widgets.MenuItem{ID: "bad", Title: "Bad First"}).
+				Item("a", widgets.MenuItem{ID: "good", Title: "Match After"}).
+				OnSelect(nil),
+			widgets.MenuRadioGroup[any]("a").ID("u-last").
+				Item("a", widgets.MenuItem{ID: "good", Title: "Match First"}).
+				Item([]int{1}, widgets.MenuItem{ID: "bad", Title: "Bad Last"}).
+				OnSelect(nil),
+			widgets.MenuCheckboxItem(true, widgets.MenuCheckboxItem(false, widgets.MenuItem{ID: "dbl", Title: "Double Checkbox"})),
+		).ID("r4k").Element(),
+		dev.WithSize(400, 320),
+	)
+	defer h.Close()
+
+	if err := h.Click("r4k"); err != nil {
+		t.Fatalf("Click(r4k): %v", err)
+	}
+	h.Settle()
+
+	for _, path := range []string{
+		"r4k/menu/u-first/bad",
+		"r4k/menu/u-first/good",
+		"r4k/menu/u-last/good",
+		"r4k/menu/u-last/bad",
+	} {
+		sem, ok := h.SemanticTree().Find(path)
+		if !ok {
+			t.Fatalf("expected radio option %q", path)
+		}
+		if sem.Checked() != core.TriStateFalse {
+			t.Fatalf("uncomparable radio group option %q must be unchecked, got %v", path, sem.Checked())
+		}
+	}
+
+	dblSem, ok := h.SemanticTree().Find("r4k/menu/dbl")
+	if !ok {
+		t.Fatal("expected nested checkbox item r4k/menu/dbl")
+	}
+	if dblSem.Role() != core.RoleMenuItem || dblSem.Checked() != core.TriStateUnset {
+		t.Fatalf("nested MenuCheckboxItem must drop checkable flag: role=%q checked=%v", dblSem.Role(), dblSem.Checked())
+	}
 }

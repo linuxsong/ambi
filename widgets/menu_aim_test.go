@@ -481,8 +481,8 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 		h.ClickAt(core.Point{X: 550, Y: 350})
 		h.Settle()
 
-		// 2. ContextMenu anchored at (0,0): LeaveWindow sends PointerLeave at (0,0)
-		// (targetDepth == depth) and must reset aim and cancel pending grace.
+		// 2. ContextMenu anchored at (0,0): LeaveWindow unconditionally resets
+		// aim, lastPtrPos, and cancels pending grace on the hovered panel.
 		h.RightClickAt(core.Point{X: 0, Y: 0})
 		h.Settle()
 		ctxMenu, err := dev.InspectPath(h, "ctx0/menu")
@@ -516,7 +516,8 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 			t.Fatal("print must not be selected after LeaveWindow at (0,0) cancels grace")
 		}
 
-		// 3. PointerLeave carrying NaN coordinates (targetDepth < 0) also resets aim and cancels grace.
+		// 3. PointerLeave unconditionally resets aim and cancels grace regardless
+		// of the carried coordinates (including NaN from synthetic events).
 		movePointer(h, ctxExp.Bounds.X+40, ctxExp.Bounds.Y+ctxExp.Bounds.Height/2)
 		movePointer(h, ctxPrint.Bounds.X+ctxPrint.Bounds.Width-10, ctxPrint.Bounds.Y+ctxPrint.Bounds.Height/2)
 		nan := float32(math.NaN())
@@ -598,6 +599,281 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 		}
 		if h.FocusedNode() != rootMenuInfo.NodeID {
 			t.Fatalf("moving pointer off pos0 should return focus to parent menu %d, got %d", rootMenuInfo.NodeID, h.FocusedNode())
+		}
+	})
+
+	t.Run("r4_cross_disabled_and_empty_submenu_preserves_aim", func(t *testing.T) {
+		t.Parallel()
+		emptySub := widgets.MenuSubmenu("Empty Sub")
+		emptySub.ID = "empty-sub"
+		h := dev.NewHeadless(
+			widgets.MenuButton("File",
+				widgets.MenuItem{
+					ID:    "export",
+					Title: "Export",
+					Items: []widgets.MenuItem{
+						{ID: "pdf", Title: "PDF"},
+						{ID: "png", Title: "PNG"},
+						{ID: "svg", Title: "SVG"},
+						{ID: "webp", Title: "WebP"},
+					},
+				},
+				widgets.MenuItem{ID: "disabled", Title: "Disabled", Disabled: true},
+				emptySub,
+				widgets.MenuItem{ID: "print", Title: "Print"},
+			).ID("ign").Element(),
+			dev.WithSize(600, 400),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		if err := h.Click("ign"); err != nil {
+			t.Fatalf("Click(ign): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("ign/menu/export"); err != nil {
+			t.Fatalf("ClickPath(export): %v", err)
+		}
+		h.Settle()
+
+		expInfo, err := dev.InspectPath(h, "ign/menu/export")
+		if err != nil {
+			t.Fatalf("InspectPath(export): %v", err)
+		}
+		disInfo, err := dev.InspectPath(h, "ign/menu/disabled")
+		if err != nil {
+			t.Fatalf("InspectPath(disabled): %v", err)
+		}
+		emptyInfo, err := dev.InspectPath(h, "ign/menu/empty-sub")
+		if err != nil {
+			t.Fatalf("InspectPath(empty-sub): %v", err)
+		}
+		printInfo, err := dev.InspectPath(h, "ign/menu/print")
+		if err != nil {
+			t.Fatalf("InspectPath(print): %v", err)
+		}
+
+		// Disabled and empty submenu rows still export Disabled semantics.
+		if disSem, ok := h.SemanticTree().Find("ign/menu/disabled"); !ok || !disSem.Disabled() {
+			t.Fatalf("disabled row must remain in semantic tree with Disabled=true, got ok=%v dis=%v", ok, disSem.Disabled())
+		}
+		if emptySem, ok := h.SemanticTree().Find("ign/menu/empty-sub"); !ok || !emptySem.Disabled() {
+			t.Fatalf("empty submenu row must remain in semantic tree with Disabled=true, got ok=%v dis=%v", ok, emptySem.Disabled())
+		}
+
+		// Diagonal move Export -> Disabled -> Print keeps submenu open (IgnorePointer prevents hover hole).
+		movePointer(h, expInfo.Bounds.X+40, expInfo.Bounds.Y+expInfo.Bounds.Height/2)
+		movePointer(h, disInfo.Bounds.X+80, disInfo.Bounds.Y+disInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ign/menu/export/menu"); !ok {
+			t.Fatal("crossing disabled row must not break panel hoverChain or close submenu")
+		}
+		movePointer(h, printInfo.Bounds.X+printInfo.Bounds.Width-10, printInfo.Bounds.Y+printInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ign/menu/export/menu"); !ok {
+			t.Fatal("diagonal move across disabled row to Print must keep Export submenu open")
+		}
+		if printSem, ok := h.SemanticTree().Find("ign/menu/print"); !ok || printSem.Selected() {
+			t.Fatalf("Print must not be selected immediately inside safe triangle, got ok=%v sel=%v", ok, printSem.Selected())
+		}
+
+		// While aim.active == true, grazing EmptySub and Disabled must not reset aim.
+		movePointer(h, emptyInfo.Bounds.X+100, emptyInfo.Bounds.Y+emptyInfo.Bounds.Height/2)
+		movePointer(h, disInfo.Bounds.X+100, disInfo.Bounds.Y+disInfo.Bounds.Height/2)
+		movePointer(h, printInfo.Bounds.X+printInfo.Bounds.Width-10, printInfo.Bounds.Y+printInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ign/menu/export/menu"); !ok {
+			t.Fatal("grazing empty submenu and disabled rows while aim is active must preserve submenu")
+		}
+		if printSem, ok := h.SemanticTree().Find("ign/menu/print"); !ok || printSem.Selected() {
+			t.Fatalf("Print must remain unselected after grazing disabled/empty rows, got ok=%v sel=%v", ok, printSem.Selected())
+		}
+
+		// Clicking disabled or empty submenu row must not dismiss the root menu.
+		if err := h.ClickPath("ign/menu/disabled"); err != nil {
+			t.Fatalf("ClickPath(disabled): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("ign/menu/empty-sub"); err != nil {
+			t.Fatalf("ClickPath(empty-sub): %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ign/menu"); !ok {
+			t.Fatal("clicking disabled or empty submenu rows must not close root menu")
+		}
+	})
+
+	t.Run("r4_leave_window_at_origin_resets_aim_and_finite_leave_outside", func(t *testing.T) {
+		t.Parallel()
+		items := []widgets.MenuItem{
+			{
+				ID:    "export",
+				Title: "Export",
+				Items: []widgets.MenuItem{
+					{
+						ID:    "sub2",
+						Title: "Format",
+						Items: []widgets.MenuItem{
+							{ID: "f1", Title: "PDF"},
+							{ID: "f2", Title: "PNG"},
+							{ID: "f3", Title: "SVG"},
+							{ID: "f4", Title: "WebP"},
+						},
+					},
+					{ID: "alt1", Title: "Quick Save"},
+					{ID: "alt2", Title: "Copy Link"},
+				},
+			},
+		}
+		h := dev.NewHeadless(
+			widgets.ContextMenu(
+				items,
+				core.Div(core.Text("Origin")).ID("orig-zone").Style(core.NewStyle().Width(200).Height(80).Build()),
+			).ID("ctx-r4").Element(),
+			dev.WithSize(600, 400),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.RightClickAt(core.Point{X: 0, Y: 0})
+		h.Settle()
+		ctxMenu, err := dev.InspectPath(h, "ctx-r4/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(ctx-r4/menu): %v", err)
+		}
+		if ctxMenu.Bounds.X != 0 || ctxMenu.Bounds.Y != 0 {
+			t.Fatalf("expected context menu anchored at (0,0), got %+v", ctxMenu.Bounds)
+		}
+		if err := h.ClickPath("ctx-r4/menu/export"); err != nil {
+			t.Fatalf("ClickPath(export): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("ctx-r4/menu/export/menu/sub2"); err != nil {
+			t.Fatalf("ClickPath(sub2): %v", err)
+		}
+		h.Settle()
+
+		sub2Info, err := dev.InspectPath(h, "ctx-r4/menu/export/menu/sub2")
+		if err != nil {
+			t.Fatalf("InspectPath(sub2): %v", err)
+		}
+		alt1Info, err := dev.InspectPath(h, "ctx-r4/menu/export/menu/alt1")
+		if err != nil {
+			t.Fatalf("InspectPath(alt1): %v", err)
+		}
+
+		// 1. Activate aim on depth 1 (sub2 -> alt1), LeaveWindow at (0,0), wait 300ms,
+		// then re-enter depth 1 at alt1: old aim lock must already be cleared.
+		movePointer(h, sub2Info.Bounds.X+40, sub2Info.Bounds.Y+sub2Info.Bounds.Height/2)
+		movePointer(h, alt1Info.Bounds.X+alt1Info.Bounds.Width-10, alt1Info.Bounds.Y+alt1Info.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); !ok {
+			t.Fatal("diagonal move on depth 1 must hold depth-2 submenu open with aim")
+		}
+		h.LeaveWindow()
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); !ok {
+			t.Fatal("LeaveWindow must cancel depth-1 grace so depth-2 submenu stays open after 300ms")
+		}
+		movePointer(h, alt1Info.Bounds.X+alt1Info.Bounds.Width-10, alt1Info.Bounds.Y+alt1Info.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); ok {
+			t.Fatal("re-entering depth 1 after LeaveWindow at (0,0) must not inherit stale aim lock")
+		}
+
+		// 2. Repeat with finite PointerLeave outside all menu panels.
+		if err := h.ClickPath("ctx-r4/menu/export/menu/sub2"); err != nil {
+			t.Fatalf("ClickPath(sub2) reopen: %v", err)
+		}
+		h.Settle()
+		movePointer(h, sub2Info.Bounds.X+40, sub2Info.Bounds.Y+sub2Info.Bounds.Height/2)
+		movePointer(h, alt1Info.Bounds.X+alt1Info.Bounds.Width-10, alt1Info.Bounds.Y+alt1Info.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); !ok {
+			t.Fatal("expected depth-2 submenu open before finite PointerLeave")
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerLeave,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Position:  core.Point{X: 550, Y: 350},
+		})
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); !ok {
+			t.Fatal("finite PointerLeave must cancel pending grace timer")
+		}
+		movePointer(h, alt1Info.Bounds.X+alt1Info.Bounds.Width-10, alt1Info.Bounds.Y+alt1Info.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("ctx-r4/menu/export/menu/sub2/menu"); ok {
+			t.Fatal("re-entering depth 1 after finite PointerLeave must clear stale aim lock")
+		}
+	})
+
+	t.Run("r4_resting_pointer_on_separator_disabled_and_padding_after_key_right", func(t *testing.T) {
+		t.Parallel()
+		checkResting := func(t *testing.T, spot string) {
+			t.Helper()
+			h := dev.NewHeadless(
+				widgets.MenuButton("File",
+					widgets.MenuItem{
+						ID:    "export",
+						Title: "Export",
+						Items: []widgets.MenuItem{
+							{ID: "pdf", Title: "PDF"},
+							{ID: "png", Title: "PNG"},
+						},
+					},
+					widgets.MenuSeparator,
+					widgets.MenuItem{ID: "disabled", Title: "Disabled", Disabled: true},
+				).ID("rst").Element(),
+				dev.WithSize(600, 400),
+			)
+			defer h.Close()
+
+			if err := h.Click("rst"); err != nil {
+				t.Fatalf("Click(rst): %v", err)
+			}
+			h.Settle()
+			menuInfo, err := dev.InspectPath(h, "rst/menu")
+			if err != nil {
+				t.Fatalf("InspectPath(rst/menu): %v", err)
+			}
+			disInfo, err := dev.InspectPath(h, "rst/menu/disabled")
+			if err != nil {
+				t.Fatalf("InspectPath(rst/menu/disabled): %v", err)
+			}
+			var pos core.Point
+			switch spot {
+			case "separator":
+				pos = core.Point{X: disInfo.Bounds.X + 40, Y: disInfo.Bounds.Y - 4}
+			case "disabled":
+				pos = core.Point{X: disInfo.Bounds.X + 40, Y: disInfo.Bounds.Y + disInfo.Bounds.Height/2}
+			case "padding":
+				pos = core.Point{X: menuInfo.Bounds.X + 20, Y: menuInfo.Bounds.Y + 2}
+			}
+
+			// Park pointer on separator / disabled row / top padding, open & focus depth 1 via keyboard.
+			movePointer(h, pos.X, pos.Y)
+			h.Press(core.KeyDown)
+			h.Press(core.KeyRight)
+			subInfo, err := dev.InspectPath(h, "rst/menu/export/menu")
+			if err != nil {
+				t.Fatalf("InspectPath(export/menu): %v", err)
+			}
+			if h.FocusedNode() != subInfo.NodeID {
+				t.Fatalf("%s: KeyRight must focus depth 1 (%d), got %d", spot, subInfo.NodeID, h.FocusedNode())
+			}
+
+			// Re-sending resting PointerMove at pos must not steal focus back to depth 0.
+			movePointer(h, pos.X, pos.Y)
+			if h.FocusedNode() != subInfo.NodeID {
+				t.Fatalf("%s: resting PointerMove stole focus from depth 1 (%d) to %d", spot, subInfo.NodeID, h.FocusedNode())
+			}
+			h.Press(core.KeyDown)
+			if pngSem, ok := h.SemanticTree().Find("rst/menu/export/menu/png"); !ok || !pngSem.Selected() {
+				t.Fatalf("%s: ArrowDown must select second submenu item png, got ok=%v sel=%v", spot, ok, pngSem.Selected())
+			}
+		}
+		for _, spot := range []string{"separator", "disabled", "padding"} {
+			t.Run(spot, func(t *testing.T) {
+				t.Parallel()
+				checkResting(t, spot)
+			})
 		}
 	})
 }

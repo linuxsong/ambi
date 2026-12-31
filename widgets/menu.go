@@ -261,9 +261,9 @@ func (mc *menuController) handleMenuKey(cx *core.Cx, rootItems []MenuItem, ev co
 	mc.cancelTimer()
 	mc.aim.clear()
 	mc.byKey = true
-	if mc.aim.hasLastPos {
+	if mc.hasLastPtrPos {
 		mc.hasKeyAt = true
-		mc.keyAt = mc.aim.lastPos
+		mc.keyAt = mc.lastPtrPos
 	}
 	if ev.Key == core.KeyTab && (ev.Modifiers == core.ModifierNone || ev.Modifiers == core.ModifierShift) {
 		mc.closeAll()
@@ -483,10 +483,12 @@ func buildMenuRow(
 		row.Private()
 	}
 	row.Style(buildMenuRowStyle(m, it, enabled, highlighted))
-	row.OnPointer(func(pcx *core.Cx, ev core.PointerEvent) bool {
-		mc.handleRowPointer(pcx, ev, levelItems, depth, idx, rowGen, rowTok)
-		return false
-	})
+	if enabled {
+		row.OnPointer(func(pcx *core.Cx, ev core.PointerEvent) bool {
+			mc.handleRowPointer(pcx, ev, levelItems, depth, idx, rowGen, rowTok)
+			return false
+		})
+	}
 
 	sem := core.NewSemantics().Role(menuItemRole(it.kind)).Label(it.Title)
 	if it.Subtitle != "" {
@@ -553,7 +555,13 @@ func buildMenuRow(
 			}
 		}
 	}
-	return core.WithSemantics(sem.Build(), row)
+	el := core.WithSemantics(sem.Build(), row)
+	if !enabled {
+		// Skip pointer hit-testing on disabled/empty-submenu rows so crossing
+		// them does not break the panel's hover chain or reset menu aim.
+		return core.IgnorePointer(el)
+	}
+	return el
 }
 
 func renderMenuList(
@@ -595,8 +603,9 @@ func renderMenuList(
 	list.OnKeyDown(func(kcx *core.Cx, ev core.KeyEvent) bool {
 		return mc.handleMenuKey(kcx, rootItems, ev)
 	})
+	panelGen := lvl.levelGen
 	list.OnPointer(func(pcx *core.Cx, ev core.PointerEvent) bool {
-		mc.handlePanelPointer(pcx, ev, depth)
+		mc.handlePanelPointer(pcx, ev, depth, panelGen)
 		return false
 	})
 

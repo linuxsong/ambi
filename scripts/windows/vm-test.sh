@@ -54,6 +54,12 @@
 #                            AMBI_ACCESSKIT=1; explicit 1 stages accesskit.dll
 #                            and sets AMBI_ACCESSKIT=1; 0 omits accesskit.dll
 #                            and sets AMBI_WIN32_UIA=1 to test native UIA)
+#   AMBI_VM_WGPU             0 or 1 (unset defaults to 1 without forcing
+#                            AMBI_GPU_TEST_BACKEND=wgpu; explicit 1 stages
+#                            wgpu_native.dll and sets AMBI_GPU_TEST_BACKEND=wgpu;
+#                            0 omits wgpu_native.dll, asserts WGPU_ABSENT=1,
+#                            sets AMBI_GPU_TEST_BACKEND=native, and skips
+#                            wgpu-only tests)
 #   AMBI_VM_GO_TAGS          optional comma-separated Go build tags passed via -tags
 #   AMBI_VM_GO_BUILD_FLAGS   optional space-separated Go build flags for go test -c
 #   AMBI_VM_FORBID_SKIP=1    fail if any test reports --- SKIP:
@@ -131,6 +137,11 @@ if [[ -n ${AMBI_VM_ACCESSKIT:-} ]]; then
 	vm_accesskit_explicit=1
 fi
 vm_accesskit=${AMBI_VM_ACCESSKIT:-1}
+vm_wgpu_explicit=0
+if [[ -n ${AMBI_VM_WGPU:-} ]]; then
+	vm_wgpu_explicit=1
+fi
+vm_wgpu=${AMBI_VM_WGPU:-1}
 go_tags=()
 if [[ -n ${AMBI_VM_GO_TAGS:-} ]]; then
 	go_tags=(-tags "$AMBI_VM_GO_TAGS")
@@ -534,13 +545,23 @@ build_job() {
 		has_e2e=1
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		[[ $vm_accesskit == 1 ]] || die "AMBI_VM_ACCESSKIT=0 does not support e2e (packaged fixture currently requires accesskit.dll)"
+		[[ $vm_wgpu == 1 ]] || die "AMBI_VM_WGPU=0 does not support e2e (packaged fixture currently requires wgpu_native.dll)"
+	fi
+	if [[ $vm_wgpu == 0 ]] && grep -q "^$module/internal/gpu/wgpunative	" <<<"$list"; then
+		die "AMBI_VM_WGPU=0 does not support internal/gpu/wgpunative (requires wgpu_native.dll); run ./internal/gpu ./internal/gpu/d3d11native instead"
+	fi
+	if [[ $vm_wgpu == 0 ]] && grep -q "^$module/internal/swrender	" <<<"$list"; then
+		die "AMBI_VM_WGPU=0 does not support internal/swrender (requires wgpu_native.dll)"
 	fi
 	if [[ $vm_arch == amd64 ]]; then
-		stage_dep wgpu wgpu/windows-amd64/wgpu_native.dll dll
+		if [[ $vm_wgpu == 1 ]]; then
+			stage_dep wgpu wgpu/windows-amd64/wgpu_native.dll dll
+			wgpu_src=${dll%/*}
+			mkdir -p "$job/src/third_party/wgpu/windows-amd64"
+		fi
 		stage_dep webview2 webview2/windows-amd64/WebView2Loader.dll webview_dll
-		wgpu_src=${dll%/*}
 		webview_src=${webview_dll%/*}
-		mkdir -p "$job/bin" "$job/src/third_party/wgpu/windows-amd64" "$job/src/$webview_dir"
+		mkdir -p "$job/bin" "$job/src/$webview_dir"
 		if [[ $vm_accesskit == 1 ]]; then
 			stage_dep accesskit accesskit/windows-amd64/accesskit.dll accesskit_dll
 			accesskit_src=${accesskit_dll%/*}
@@ -561,7 +582,9 @@ build_job() {
 		COPYFILE_DISABLE=1 tar --no-xattrs --no-recursion --null -h -cf - -T "$work/src-files" | tar -xf - -C "$job/src"
 	fi
 	if [[ $vm_arch == amd64 ]]; then
-		cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
+		if [[ $vm_wgpu == 1 ]]; then
+			cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
+		fi
 		cp "$webview_dll" "$job/src/$webview_dir/"
 		if [[ $vm_accesskit == 1 ]]; then
 			cp "$accesskit_dll" "$job/src/$accesskit_dir/"
@@ -573,10 +596,13 @@ build_job() {
 			rm -rf "$job/src/$accesskit_dir" "$job/bin/accesskit.dll" "$job/bin/accesskit.dll.VERSION"
 		fi
 	fi
+	if [[ $vm_wgpu == 0 ]]; then
+		rm -rf "$job/src/third_party/wgpu" "$job/bin/wgpu_native.dll"
+	fi
 	# chcp 65001: cmd writes its own output (ver, its errors) in UTF-8 like
 	# the tests, not in the OEM code page of the guest's locale (GBK on a
 	# Chinese Windows).
-	printf '@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\nset rc=0\r\nver\r\necho PROCESSOR_ARCHITECTURE=%%PROCESSOR_ARCHITECTURE%%\r\necho AMBI_VM_ARCH=%s\r\necho AMBI_VM_ACCESSKIT=%s\r\n' "$vm_arch" "$vm_accesskit" >"$job/run.cmd"
+	printf '@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\nset rc=0\r\nver\r\necho PROCESSOR_ARCHITECTURE=%%PROCESSOR_ARCHITECTURE%%\r\necho AMBI_VM_ARCH=%s\r\necho AMBI_VM_ACCESSKIT=%s\r\necho AMBI_VM_WGPU=%s\r\n' "$vm_arch" "$vm_accesskit" "$vm_wgpu" >"$job/run.cmd"
 	# The job runs from a copy on the guest's system disk (D930); the job
 	# disk only brings the job in and takes result.log and exit-code.txt out.
 	printf 'set "work=%%SystemDrive%%\\ambi-job"\r\n' >>"$job/run.cmd"
@@ -590,6 +616,11 @@ build_job() {
 		printf 'set AMBI_VM_ACCESSKIT=0\r\nset AMBI_ACCESSKIT=\r\nset AMBI_ACCESSKIT_LIB=\r\nset AMBI_WIN32_UIA=1\r\n' >>"$job/run.cmd"
 	elif [[ $vm_accesskit_explicit == 1 ]]; then
 		printf 'set AMBI_VM_ACCESSKIT=1\r\nset AMBI_ACCESSKIT=1\r\nset AMBI_WIN32_UIA=\r\n' >>"$job/run.cmd"
+	fi
+	if [[ $vm_wgpu == 0 ]]; then
+		printf 'set AMBI_VM_WGPU=0\r\nset AMBI_WGPU_LIB=\r\nset AMBI_GPU_TEST_BACKEND=native\r\n' >>"$job/run.cmd"
+	elif [[ $vm_wgpu_explicit == 1 ]]; then
+		printf 'set AMBI_VM_WGPU=1\r\nset AMBI_GPU_TEST_BACKEND=wgpu\r\n' >>"$job/run.cmd"
 	fi
 	# Keep the probe credentials in sync with vm-setup.cmd. Leave them
 	# unset on older images that lack the standard local account.
@@ -693,6 +724,12 @@ build_job() {
 			printf 'echo ACCESSKIT_ABSENT=1\r\n' >>"$job/run.cmd"
 		fi
 	fi
+	if [[ $vm_wgpu == 0 ]]; then
+		printf 'if exist "%%work%%\\bin\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest bin & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'if exist "%%work%%\\src\\third_party\\wgpu\\windows-amd64\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'if exist "%%work%%\\src\\third_party\\wgpu\\windows-arm64\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'echo WGPU_ABSENT=1\r\n' >>"$job/run.cmd"
+	fi
 	# Group packages into basename-unique batches and compile batches in parallel
 	# while preserving `-c ${go_tags[@]}` argument order and original run.cmd ordering.
 	local batch_root="$work/test-batches"
@@ -752,9 +789,28 @@ build_job() {
 		# errorlevel 1 is false for the negative NTSTATUS codes of a crash.
 		# The start time matches the package to the times in foreground.log.
 		local test_args=${AMBI_VM_TEST_ARGS:-}
-		if [[ $vm_accesskit == 0 && $rel == internal/platform/win32 && $test_args != *-test.skip* && $test_args != *-skip* ]]; then
-			local no_ak_skip='"-test.skip=^(TestWin32AccessKitUIA3Subprocess|TestWin32UIAStage4AABDiff)$|^TestAccessibilityFlushTriStateAndQueryReschedule/real-accesskit-dll$"'
-			test_args="${test_args:+$test_args }$no_ak_skip"
+		if [[ $test_args != *-test.skip* && $test_args != *-skip* ]]; then
+			local auto_skip=
+			if [[ $vm_accesskit == 0 && $rel == internal/platform/win32 ]]; then
+				auto_skip='^(TestWin32AccessKitUIA3Subprocess|TestWin32UIAStage4AABDiff)$|^TestAccessibilityFlushTriStateAndQueryReschedule/real-accesskit-dll$'
+			fi
+			if [[ $vm_wgpu == 0 ]]; then
+				local wgpu_skip=
+				case "$rel" in
+				internal/gpu)
+					wgpu_skip='^(TestNativeDeviceLossProbe|TestConfigureAfterDeviceLoss|TestPresentAfterDeviceLoss|TestNativeAbandonedContextCloseAndRecreate|TestPresentAfterValidationError|TestSurfaceCurrentTextureDeviceLostBeforeNativeAcquire|TestReadbackDeterministicStressWGPU|TestSurfaceWin32|TestSurfaceWin32NilWindow|TestD3D11QuadOffscreenAndParityAgainstWGPU|TestD3D11MatchesWGPUOffscreenPixels|TestD3D11GradMaskAndCPUParity|TestD3D11AtlasGrowthEvictionAndMatchesWGPU|TestD3D11MultiSlotSceneParity)$|^TestGPUTiledImagePixelEquivalence$/^wgpunative_device_limit_matches_default_8192$|^TestOpenTestDeviceBackendSelection$/^wgpu_returns_surface_device$'
+					;;
+				internal/platform/win32)
+					wgpu_skip='^(TestWin32TrayPanel|TestGUIWebViewGeometryAndSnapshot|TestGUIWebViewFrameObservation)$'
+					;;
+				esac
+				if [[ -n $wgpu_skip ]]; then
+					auto_skip="${auto_skip:+$auto_skip|}$wgpu_skip"
+				fi
+			fi
+			if [[ -n $auto_skip ]]; then
+				test_args="${test_args:+$test_args }\"-test.skip=$auto_skip\""
+			fi
 		fi
 		printf 'echo.\r\necho ### %s\r\necho started at %%time%%\r\ncd /d "%%work%%\\src\\%s"\r\n"%%work%%\\bin\\%s" -test.v -test.timeout=20m %s\r\nif %%errorlevel%% neq 0 set rc=1\r\n' \
 			"$path" "${rel//\//\\}" "$exe" "$test_args" >>"$job/run.cmd"
@@ -905,6 +961,10 @@ main() {
 	case "$vm_accesskit" in
 	0 | 1) ;;
 	*) die "AMBI_VM_ACCESSKIT must be 0 or 1 (got $vm_accesskit)" ;;
+	esac
+	case "$vm_wgpu" in
+	0 | 1) ;;
+	*) die "AMBI_VM_WGPU must be 0 or 1 (got $vm_wgpu)" ;;
 	esac
 	# run.cmd hands the flags to cmd.exe, which pipes or redirects at | & < >
 	# and drops ^ outside double quotes: "-test.run A|B" would hang the run.

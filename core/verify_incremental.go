@@ -2788,7 +2788,7 @@ func compareNodeOverlayWithBarrier(
 	}
 	if mo.lastMatchSig.enabled != ro.lastMatchSig.enabled ||
 		!float32Equal(mo.lastMatchSig.triggerWidth, ro.lastMatchSig.triggerWidth) ||
-		!float32Equal(mo.lastMatchSig.viewWidth, ro.lastMatchSig.viewWidth) ||
+		!float32Equal(mo.lastMatchSig.safeWidth, ro.lastMatchSig.safeWidth) ||
 		mo.lastMatchSig.rawMinWidth != ro.lastMatchSig.rawMinWidth {
 		return mismatchf("%s overlayCold lastMatchSig mismatch: main=%+v ref=%+v", path, mo.lastMatchSig, ro.lastMatchSig)
 	}

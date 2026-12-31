@@ -160,27 +160,31 @@ func computeExplicitGridSizeInAxis(
 		if gapCount > 0 {
 			gapCount--
 		}
-		firstUsed := nonRepeatingUsed + perRepetitionUsed + float64(gapCount)*gapSize
+		remaining := innerSize - nonRepeatingUsed
+		firstRepUsed := perRepetitionUsed + float64(gapCount)*gapSize
 		perRepGapSpace := float64(repTrackCount) * gapSize
 		perRepTotalSpace := perRepetitionUsed + perRepGapSpace
-		if firstUsed > innerSize {
+		if firstRepUsed > remaining {
 			numRepetitions = 1
 		} else {
-			numFit := (innerSize - firstUsed) / perRepTotalSpace
+			numFit := (remaining - firstRepUsed) / perRepTotalSpace
 			if strategy == autoRepeatMaxDoNotOverflow {
 				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
 			} else {
 				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
 			}
+			if numRepetitions > maxReps {
+				numRepetitions = maxReps
+			}
+			if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
+				numRepetitions = refineAutoRepeatCount(
+					strategy, numRepetitions, maxReps, innerSize,
+					remaining, perRepetitionUsed, gapSize, nonAutoTrackCount, repTrackCount,
+				)
+			}
 		}
 		if numRepetitions > maxReps {
 			numRepetitions = maxReps
-		}
-		if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
-			numRepetitions = refineAutoRepeatCount(
-				strategy, numRepetitions, maxReps, innerSize,
-				nonRepeatingUsed, perRepetitionUsed, gapSize, nonAutoTrackCount, repTrackCount,
-			)
 		}
 	}
 
@@ -203,34 +207,35 @@ func computeExplicitGridSizeInAxis(
 func refineAutoRepeatCount(
 	strategy autoRepeatStrategy,
 	reps, maxReps uint32,
-	innerSize, nonRepeatingUsed, perRepetitionUsed, gapSize float64,
+	innerSize, remaining, perRepetitionUsed, gapSize float64,
 	nonAutoTrackCount, repTrackCount uint16,
 ) uint32 {
-	totalFor := func(r uint32) float64 {
+	repUsedFor := func(r uint32) float64 {
 		tracks := uint64(nonAutoTrackCount) + uint64(r)*uint64(repTrackCount)
 		var gaps uint64
 		if tracks > 0 {
 			gaps = tracks - 1
 		}
-		return nonRepeatingUsed + float64(r)*perRepetitionUsed + float64(gaps)*gapSize
+		return float64(r)*perRepetitionUsed + float64(gaps)*gapSize
 	}
+	perRepTotal := perRepetitionUsed + float64(repTrackCount)*gapSize
 	tolFor := func(r uint32) float64 {
 		tracks := max(uint64(1), uint64(nonAutoTrackCount)+uint64(r)*uint64(repTrackCount))
-		return float64(tracks) * 4e-15 * innerSize
+		return min(float64(tracks)*4e-15*innerSize, 0.25*perRepTotal)
 	}
 	if strategy == autoRepeatMaxDoNotOverflow {
-		if reps < maxReps && totalFor(reps+1) <= innerSize+tolFor(reps+1) {
+		if reps < maxReps && repUsedFor(reps+1) <= remaining+tolFor(reps+1) {
 			return reps + 1
 		}
-		if reps > 1 && totalFor(reps) > innerSize+tolFor(reps) {
+		if reps > 1 && repUsedFor(reps) > remaining+tolFor(reps) {
 			return reps - 1
 		}
 		return reps
 	}
-	if reps > 1 && totalFor(reps-1) >= innerSize-tolFor(reps-1) {
+	if reps > 1 && repUsedFor(reps-1) >= remaining-tolFor(reps-1) {
 		return reps - 1
 	}
-	if reps < maxReps && totalFor(reps) < innerSize-tolFor(reps) {
+	if reps < maxReps && repUsedFor(reps) < remaining-tolFor(reps) {
 		return reps + 1
 	}
 	return reps

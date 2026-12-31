@@ -608,9 +608,58 @@ func TestFloat64SolverLogicalEdgeDiffLargeOriginsAndScrollbar(t *testing.T) {
 	}
 
 	// Sub-1 scale where <2^23 physical span collapses when divided into float32
-	// must trigger logicalEdgeDiff's diff==0 fallback.
+	// must trigger logicalEdgeDiff's diff==0 fallback, and extremely small scales
+	// must never return +Inf or NaN.
 	if got := logicalEdgeDiff(1000, 1001, 5e-5, float32(5e-5)); got != float32(1.0/5e-5) {
 		t.Fatalf("logicalEdgeDiff(1000, 1001, 5e-5) = %v, want %v", got, float32(1.0/5e-5))
+	}
+	if got := logicalEdgeDiff(1000, 1001, 1e-38, float32(1e-38)); !isFinite(got) {
+		t.Fatalf("logicalEdgeDiff(1000, 1001, 1e-38) overflowed to %v", got)
+	}
+	if got := logicalEdgeDiff(681, 681, 2e-36, float32(2e-36)); got != 0 {
+		t.Fatalf("logicalEdgeDiff(681, 681, 2e-36) = %v, want 0", got)
+	}
+
+	// Counterexample 1: sub-1 scale=2e-36 with large RoundingOrigin + Inset must keep
+	// position finite and zero width strictly 0 (no NaN or +/-Inf).
+	tCE1 := NewTree()
+	sCE1 := DefaultStyle()
+	sCE1.Position = PositionAbsolute
+	sCE1.Inset.Left = Length(math.MaxFloat32)
+	sCE1.Size = lengthSize(0, 10)
+	rCE1 := tCE1.NewLeaf(sCE1, nil)
+	mustCompute(t, tCE1, rCE1, definiteAvailable(100, 100), Options{
+		RoundingScale:  2e-36,
+		RoundingOrigin: Point[float32]{X: math.MaxFloat32},
+	})
+	lCE1 := tCE1.Layout(rCE1)
+	if !isFinite(lCE1.Location.X) || lCE1.Size.Width != 0 {
+		t.Fatalf("counterexample 1 failed: Location.X=%v Size.Width=%v", lCE1.Location.X, lCE1.Size.Width)
+	}
+
+	// Counterexample 2: scale=1e-38 with MaxFloat32 and 1e38 FlexShrink=0 siblings
+	// plus ScrollbarWidth must keep the second child finite (1e38, not +Inf).
+	tCE2 := NewTree()
+	c1Style := DefaultStyle()
+	c1Style.Size = lengthSize(math.MaxFloat32, 10)
+	c1Style.FlexShrink = 0
+	c1 := tCE2.NewLeaf(c1Style, nil)
+	c2Style := DefaultStyle()
+	c2Style.Size = lengthSize(1e38, 10)
+	c2Style.FlexShrink = 0
+	c2 := tCE2.NewLeaf(c2Style, nil)
+	rCE2Style := DefaultStyle()
+	rCE2Style.Size = lengthSize(math.MaxFloat32, 20)
+	rCE2Style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	rCE2Style.ScrollbarWidth = 10
+	rCE2 := tCE2.NewNode(rCE2Style, c1, c2)
+	mustCompute(t, tCE2, rCE2, definiteAvailable(math.MaxFloat32, 20), Options{RoundingScale: 1e-38})
+	lC2 := tCE2.Layout(c2)
+	if !isFinite(lC2.Size.Width) || math.Abs(float64(lC2.Size.Width)-1e38) > 1e32 {
+		t.Fatalf("counterexample 2 child2 width = %v, want finite ~1e38", lC2.Size.Width)
+	}
+	if sb := tCE2.Layout(rCE2).Scrollbar; !isFinite(sb.Width) || !isFinite(sb.Height) {
+		t.Fatalf("counterexample 2 Scrollbar non-finite: %+v", sb)
 	}
 }
 
@@ -765,6 +814,57 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 	)
 	if minReps, _ := computeExplicitGridSizeInAxis(&minStyle, some(150), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1); minReps != 2 {
 		t.Fatalf("autoRepeatMinDoOverflow exact reps = %d, want 2", minReps)
+	}
+
+	// 6. R1-F3: overflow tolerance must stay capped at <= 0.25 * perRepTotal so large
+	// widths with 100% + auto-fill(tiny) never trigger spurious extra repetitions.
+	for _, tc := range []struct {
+		name   string
+		repLen float32
+	}{
+		{"1e15_100pct_plus_1px", 1},
+		{"1e15_100pct_plus_1e-5px", 1e-5},
+	} {
+		s := DefaultStyle()
+		s.Display = DisplayGrid
+		s.Size = lengthSize(1e15, 20)
+		s.GridTemplateColumns = NewGridTemplateTracks(
+			GridTemplateSingle(TrackPercent(100)),
+			GridTemplateRepeat(RepeatAutoFill(), TrackLength(tc.repLen)),
+		)
+		reps, totalCols := computeExplicitGridSizeInAxis(&s, some(1e15), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1)
+		if reps != 1 || totalCols != 2 {
+			t.Fatalf("%s: reps=%d totalCols=%d, want reps=1 totalCols=2", tc.name, reps, totalCols)
+		}
+	}
+
+	// 7. R1-F5: Neumaier compensated sum keeps -1e8 + 0.01 + 1e8 <= 0.01 without false wrap.
+	nTree := NewTree()
+	nRootStyle := DefaultStyle()
+	nRootStyle.FlexWrap = FlexWrapWrap
+	nRootStyle.Size = lengthSize(0.01, 30)
+
+	i1Style := DefaultStyle()
+	i1Style.Size = lengthSize(0, 10)
+	i1Style.Margin.Left = Length(-1e8)
+	i1Style.FlexShrink = 0
+
+	i2Style := DefaultStyle()
+	i2Style.Size = lengthSize(0.01, 10)
+	i2Style.FlexShrink = 0
+
+	i3Style := DefaultStyle()
+	i3Style.Size = lengthSize(0, 10)
+	i3Style.Margin.Right = Length(1e8)
+	i3Style.FlexShrink = 0
+
+	n1 := nTree.NewLeaf(i1Style, nil)
+	n2 := nTree.NewLeaf(i2Style, nil)
+	n3 := nTree.NewLeaf(i3Style, nil)
+	nRoot := nTree.NewNode(nRootStyle, n1, n2, n3)
+	mustCompute(t, nTree, nRoot, definiteAvailable(0.01, 30), Options{})
+	if y := nTree.Layout(n3).Location.Y; y != 0 {
+		t.Fatalf("Neumaier cancellation case wrapped item 3 to Y=%v, want Y=0", y)
 	}
 }
 

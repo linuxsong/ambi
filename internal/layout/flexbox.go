@@ -949,7 +949,7 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 	finiteLimit := limit > 0 && isFinite64(limit)
 	for len(flexItems) > 0 {
 		// Find the index of the first item in the next line (or the end).
-		var lineLength float64
+		var lineLength, comp float64
 		index := len(flexItems)
 		for idx := range flexItems {
 			// Gaps only occur between items.
@@ -957,12 +957,19 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 			if idx == 0 {
 				gapContribution = 0
 			}
-			lineLength += flexItems[idx].hypotheticalOuterSize.main(dir) + gapContribution
+			term := flexItems[idx].hypotheticalOuterSize.main(dir) + gapContribution
+			nextSum := lineLength + term
+			if math.Abs(lineLength) >= math.Abs(term) {
+				comp += (lineLength - nextSum) + term
+			} else {
+				comp += (term - nextSum) + lineLength
+			}
+			lineLength = nextSum
 			wrapLimit := limit
 			if finiteLimit {
 				wrapLimit = limit + float64(idx+1)*4e-15*limit
 			}
-			if lineLength > wrapLimit && idx != 0 {
+			if lineLength+comp > wrapLimit && idx != 0 {
 				index = idx
 				break
 			}

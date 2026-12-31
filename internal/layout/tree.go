@@ -121,6 +121,11 @@ type unroundedUndoEntry struct {
 	prevCollapsed bool
 }
 
+type finalUndoEntry struct {
+	id   NodeID
+	prev nodeLayout
+}
+
 // PhysRect holds a node's snapped viewport-relative border-box edges in
 // integer physical pixels.
 type PhysRect struct {
@@ -393,10 +398,14 @@ type Tree struct {
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
 	physBorders []Rect[int32]
-	// physBorderUndo and unroundedUndo record modified entries for the current
-	// Compute so a panic rolls them back in O(dirty) without copying tables.
-	physBorderUndo []physBorderUndoEntry
-	unroundedUndo  []unroundedUndoEntry
+	// physBorderUndo, unroundedUndo, and finalUndo record modified entries for
+	// the current Compute so a panic rolls them back in O(dirty) without
+	// copying tables. unroundedUndoGen deduplicates snapshots via undoEpoch.
+	physBorderUndo   []physBorderUndoEntry
+	unroundedUndo    []unroundedUndoEntry
+	finalUndo        []finalUndoEntry
+	unroundedUndoGen []uint64
+	undoEpoch        uint64
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -475,6 +484,9 @@ func (t *Tree) Reset() {
 	t.physRects = t.physRects[:0]
 	t.physBorders = t.physBorders[:0]
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.unroundedUndo = t.unroundedUndo[:0]
+	t.finalUndo = t.finalUndo[:0]
+	t.unroundedUndoGen = t.unroundedUndoGen[:0]
 }
 
 // Len returns the number of live nodes in the tree. IDs need not be dense
@@ -751,6 +763,9 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	if int(id) < len(t.physBorders) {
 		t.physBorders[id] = Rect[int32]{}
+	}
+	if int(id) < len(t.unroundedUndoGen) {
+		t.unroundedUndoGen[id] = 0
 	}
 	t.free = append(t.free, id)
 	t.live--
@@ -1128,6 +1143,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.activeRoundingScale = opts.RoundingScale
 	t.physBorderUndo = t.physBorderUndo[:0]
 	t.unroundedUndo = t.unroundedUndo[:0]
+	t.finalUndo = t.finalUndo[:0]
+	if !t.checkActive() {
+		t.undoEpoch++
+		if t.undoEpoch == 0 {
+			clear(t.unroundedUndoGen)
+			t.undoEpoch = 1
+		}
+		t.unroundedUndoGen = ensureSliceLen(t.unroundedUndoGen, len(t.nodes))
+	}
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
@@ -1141,6 +1165,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
 			t.unroundedUndo = t.unroundedUndo[:0]
+			t.finalUndo = t.finalUndo[:0]
 			return
 		}
 		for _, u := range slices.Backward(t.physBorderUndo) {
@@ -1158,6 +1183,13 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 			}
 		}
 		t.unroundedUndo = t.unroundedUndo[:0]
+		for i := len(t.finalUndo) - 1; i >= 0; i-- {
+			u := &t.finalUndo[i]
+			if int(u.id) < len(t.nodes) {
+				t.nodes[u.id].final = u.prev
+			}
+		}
+		t.finalUndo = t.finalUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1446,23 +1478,48 @@ func (t *Tree) childIDs(id NodeID) []NodeID {
 	return t.nodes[id].children
 }
 
+func (t *Tree) recordUnroundedUndo(id NodeID, n *node) {
+	if t.checkActive() {
+		return
+	}
+	if int(id) >= len(t.unroundedUndoGen) {
+		t.unroundedUndoGen = ensureSliceLen(t.unroundedUndoGen, len(t.nodes))
+	}
+	if t.unroundedUndoGen[id] == t.undoEpoch {
+		return
+	}
+	t.unroundedUndoGen[id] = t.undoEpoch
+	t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{
+		id:            id,
+		prev:          n.unrounded,
+		prevCollapsed: n.unroundedCollapsed,
+	})
+}
+
+func (t *Tree) resetFinalToHidden(id NodeID, n *node) {
+	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
+		if !t.checkActive() {
+			t.finalUndo = append(t.finalUndo, finalUndoEntry{id: id, prev: n.final})
+		}
+		n.final = hidden
+		t.markChanged(id)
+	}
+}
+
 func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	if t.roundAll {
-		if !t.checkActive() {
-			t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
+		if !nodeLayout64BitEq(&n.unrounded, l) {
+			t.recordUnroundedUndo(id, n)
+			n.unrounded = *l
 		}
-		// The next rounding pass visits every node anyway.
-		n.unrounded = *l
 		return
 	}
 	if nodeLayout64BitEq(&n.unrounded, l) {
 		return
 	}
-	if !t.checkActive() {
-		t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
-	}
+	t.recordUnroundedUndo(id, n)
 	n.unrounded = *l
 	t.markLayoutChanged(id)
 }
@@ -1470,21 +1527,14 @@ func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64) {
 func (t *Tree) setUnroundedCollapsed(id NodeID, collapsed bool) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
-	if t.roundAll {
-		if !t.checkActive() {
-			t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
-		}
-		n.unroundedCollapsed = collapsed
-		return
-	}
 	if n.unroundedCollapsed == collapsed {
 		return
 	}
-	if !t.checkActive() {
-		t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
-	}
+	t.recordUnroundedUndo(id, n)
 	n.unroundedCollapsed = collapsed
-	t.markLayoutChanged(id)
+	if !t.roundAll {
+		t.markLayoutChanged(id)
+	}
 }
 
 // computeCollapsedChildLayout hides a child collapsed by a flex toolbar.
@@ -1494,10 +1544,7 @@ func (t *Tree) computeCollapsedChildLayout(id NodeID) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	t.layoutWrites++
-	if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
-		n.final = hidden
-		t.markChanged(id)
-	}
+	t.resetFinalToHidden(id, n)
 	t.setUnroundedCollapsed(id, true)
 	t.computeHiddenLayout(id)
 }
@@ -1534,10 +1581,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 		t.checkGeometryWrite()
 		t.layoutWrites++
-		if hidden := layoutWithOrder(0); !nodeLayoutBitEq(&n.final, &hidden) {
-			n.final = hidden
-			t.markChanged(id)
-		}
+		t.resetFinalToHidden(id, n)
 		t.setUnroundedCollapsed(id, false)
 		return t.computeHiddenLayout(id)
 	}

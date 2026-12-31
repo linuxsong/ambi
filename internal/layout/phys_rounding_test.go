@@ -783,6 +783,13 @@ func TestCrossScalePanicRollbackRestoresUnroundedSnapshot(t *testing.T) {
 					// A has already been laid out into node.unrounded before B's
 					// PerformLayout baseline query runs on the second pass.
 					if shouldPanic && len(tree.unroundedUndo) > 0 {
+						seenIDs := make(map[NodeID]int, len(tree.unroundedUndo))
+						for _, u := range tree.unroundedUndo {
+							seenIDs[u.id]++
+							if seenIDs[u.id] > 1 {
+								t.Fatalf("duplicate unroundedUndo entry for node %d: count=%d", u.id, seenIDs[u.id])
+							}
+						}
 						sawUnroundedWrite = true
 						panic("cross-scale-boom")
 					}
@@ -852,8 +859,186 @@ func TestCrossScalePanicRollbackRestoresUnroundedSnapshot(t *testing.T) {
 			shouldPanic = false
 			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.toScale})
 			compareFreshLayout(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+
+			// Steady recompute without layout changes must record zero undo snapshots.
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+			if len(tree.unroundedUndo) != 0 || len(tree.finalUndo) != 0 {
+				t.Fatalf("unchanged steady Compute left undo entries: unrounded=%d final=%d",
+					len(tree.unroundedUndo), len(tree.finalUndo))
+			}
 		})
 	}
+}
+
+func TestHiddenAndToolbarCollapsedPanicRollback(t *testing.T) {
+	t.Parallel()
+	assertSnapshotPreserved := func(t *testing.T, tree *Tree, id NodeID,
+		prevLayout Layout, prevRect PhysRect, okRect bool, prevBorder Rect[int32], okBorder bool,
+		prevScale float32, okScale bool, prevUSize Size[float32], prevUOrig Point[float32], okUOrig bool,
+		prevPOrig Point[float64], prevPSize Size[float64], okPBox bool, prevCollapsed bool,
+	) {
+		t.Helper()
+		if got := tree.Layout(id); got != prevLayout {
+			t.Fatalf("Layout changed across panic: got %+v, want %+v", got, prevLayout)
+		}
+		if gotR, okR := tree.PhysicalRect(id); okR != okRect || gotR != prevRect {
+			t.Fatalf("PhysicalRect changed: got (%+v, %v), want (%+v, %v)", gotR, okR, prevRect, okRect)
+		}
+		if gotB, okB := tree.PhysicalBorder(id); okB != okBorder || gotB != prevBorder {
+			t.Fatalf("PhysicalBorder changed: got (%+v, %v), want (%+v, %v)", gotB, okB, prevBorder, okBorder)
+		}
+		if gotS, okS := tree.RoundingScale(id); okS != okScale || gotS != prevScale {
+			t.Fatalf("RoundingScale changed: got (%v, %v), want (%v, %v)", gotS, okS, prevScale, okScale)
+		}
+		if gotUS := tree.UnroundedSize(id); gotUS != prevUSize {
+			t.Fatalf("UnroundedSize changed: got %+v, want %+v", gotUS, prevUSize)
+		}
+		if gotUO, okUO := tree.UnroundedOrigin(id); okUO != okUOrig || gotUO != prevUOrig {
+			t.Fatalf("UnroundedOrigin changed: got (%+v, %v), want (%+v, %v)", gotUO, okUO, prevUOrig, okUOrig)
+		}
+		if gotPO, gotPS, okPB := tree.UnroundedPhysicalBox(id); okPB != okPBox || gotPO != prevPOrig || gotPS != prevPSize {
+			t.Fatalf("UnroundedPhysicalBox changed: got (%+v, %+v, %v), want (%+v, %+v, %v)",
+				gotPO, gotPS, okPB, prevPOrig, prevPSize, okPBox)
+		}
+		if gotC := tree.Collapsed(id); gotC != prevCollapsed {
+			t.Fatalf("Collapsed changed across panic: got %v, want %v", gotC, prevCollapsed)
+		}
+	}
+
+	t.Run("visible_to_DisplayNone", func(t *testing.T) {
+		t.Parallel()
+		tree := NewTree()
+		aStyle := DefaultStyle()
+		aStyle.Size = lengthSize(30, 20)
+		aStyle.Border = edges(Length(1))
+		a := tree.NewLeaf(aStyle, nil)
+		box := tree.NewNode(DefaultStyle(), a)
+
+		shouldPanic := false
+		sawFinalReset := false
+		b := tree.NewLeaf(DefaultStyle(), &testBaselineLeaf{
+			measure: fixedMeasure(20, 20),
+			baselines: func(Size[float32]) LeafBaselines {
+				if shouldPanic && len(tree.finalUndo) > 0 && tree.nodes[a].final == (nodeLayout{}) {
+					sawFinalReset = true
+					panic("hide-boom")
+				}
+				return LeafBaselines{}
+			},
+		})
+		rs := DefaultStyle()
+		rs.Size = lengthSize(120, 40)
+		root := tree.NewNode(rs, box, b)
+
+		avail := definiteAvailable(120, 40)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1})
+
+		prevLayoutA := tree.Layout(a)
+		prevRectA, okRectA := tree.PhysicalRect(a)
+		prevBorderA, okBorderA := tree.PhysicalBorder(a)
+		prevScaleA, okScaleA := tree.RoundingScale(a)
+		prevUSizeA := tree.UnroundedSize(a)
+		prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+		prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+		prevCollapsedA := tree.Collapsed(a)
+
+		aStyle.Display = DisplayNone
+		tree.SetStyle(a, aStyle)
+		tree.MarkDirty(b)
+		shouldPanic = true
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = tree.Compute(root, avail, Options{RoundingScale: 2})
+		}()
+		if recovered != "hide-boom" {
+			t.Fatalf("expected hide-boom panic, got %v", recovered)
+		}
+		if !sawFinalReset {
+			t.Fatal("panic fired before A's final layout was hidden")
+		}
+		assertSnapshotPreserved(t, tree, a,
+			prevLayoutA, prevRectA, okRectA, prevBorderA, okBorderA,
+			prevScaleA, okScaleA, prevUSizeA, prevUOrigA, okUOrigA,
+			prevPOrigA, prevPSizeA, okPBoxA, prevCollapsedA)
+
+		shouldPanic = false
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 2})
+		compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 2})
+	})
+
+	t.Run("visible_to_ToolbarCollapsed", func(t *testing.T) {
+		t.Parallel()
+		tree := NewTree()
+		aStyle := DefaultStyle()
+		aStyle.Size = lengthSize(30, 20)
+		aStyle.Border = edges(Length(1))
+		aStyle.FlexShrink = 0
+		aStyle.ToolbarItemKind = ToolbarItemCollapsible
+		a := tree.NewLeaf(aStyle, nil)
+
+		keepStyle := DefaultStyle()
+		keepStyle.Size = lengthSize(30, 20)
+		keepStyle.FlexShrink = 0
+		keep := tree.NewLeaf(keepStyle, nil)
+
+		barStyle := DefaultStyle()
+		barStyle.ToolbarOverflow = true
+		barStyle.Size = lengthSize(80, 24)
+		bar := tree.NewNode(barStyle, a, keep)
+
+		shouldPanic := false
+		sawCollapsedReset := false
+		b := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+			if shouldPanic && len(tree.finalUndo) > 0 && tree.nodes[a].unroundedCollapsed {
+				sawCollapsedReset = true
+				panic("collapse-boom")
+			}
+			return Size[float32]{Width: 20, Height: 20}
+		}))
+		rs := DefaultStyle()
+		rs.Size = lengthSize(150, 40)
+		root := tree.NewNode(rs, bar, b)
+
+		avail := definiteAvailable(150, 40)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1})
+		if tree.Collapsed(a) {
+			t.Fatal("expected A visible on frame 1")
+		}
+
+		prevLayoutA := tree.Layout(a)
+		prevRectA, okRectA := tree.PhysicalRect(a)
+		prevBorderA, okBorderA := tree.PhysicalBorder(a)
+		prevScaleA, okScaleA := tree.RoundingScale(a)
+		prevUSizeA := tree.UnroundedSize(a)
+		prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+		prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+		prevCollapsedA := tree.Collapsed(a)
+
+		barStyle.Size.Width = Length(40)
+		tree.SetStyle(bar, barStyle)
+		tree.MarkDirty(b)
+		shouldPanic = true
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = tree.Compute(root, avail, Options{RoundingScale: 2})
+		}()
+		if recovered != "collapse-boom" {
+			t.Fatalf("expected collapse-boom panic, got %v", recovered)
+		}
+		if !sawCollapsedReset {
+			t.Fatal("panic fired before A was collapsed by toolbar")
+		}
+		assertSnapshotPreserved(t, tree, a,
+			prevLayoutA, prevRectA, okRectA, prevBorderA, okBorderA,
+			prevScaleA, okScaleA, prevUSizeA, prevUOrigA, okUOrigA,
+			prevPOrigA, prevPSizeA, okPBoxA, prevCollapsedA)
+
+		shouldPanic = false
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 2})
+		compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 2})
+	})
 }
 
 func TestPhysRectFloat32SiblingEndEdgeRegression(t *testing.T) {

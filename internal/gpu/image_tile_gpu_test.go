@@ -378,6 +378,7 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 	// Verify wgpunative reports true created WGPUDevice limit (8192) instead of
 	// higher adapter limit (16384 on Apple Silicon) when requiredLimits is nil.
 	t.Run("wgpunative_device_limit_matches_default_8192", func(t *testing.T) {
+		requireWGPUBackend(t)
 		got := refCtx.Adapter().MaxTextureDimension2D
 		if got == 0 || got > 8192 {
 			t.Fatalf("wgpunative AdapterInfo().MaxTextureDimension2D = %d, want in (0, 8192]", got)

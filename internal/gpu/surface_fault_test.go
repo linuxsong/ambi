@@ -29,6 +29,7 @@ func newFaultSurface(t *testing.T, sc *scene.Scene) (*Context, *Surface) {
 
 func newFaultSurfaceWithQuota(t *testing.T, sc *scene.Scene, quota *AbandonedQuota) (*Context, *Surface) {
 	t.Helper()
+	requireWGPUBackend(t)
 	target := newTestTarget(t, 32, 32)
 	c := openTestContextWithQuota(t, quota)
 	s, err := c.NewSurface(target)

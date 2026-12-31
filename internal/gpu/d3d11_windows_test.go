@@ -649,6 +649,7 @@ func buildD3D11ComparisonScenes(t *testing.T) []struct {
 }
 
 func TestD3D11MatchesWGPUOffscreenPixels(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	d3dCtx := newD3D11TestContext(t)
 
@@ -683,6 +684,7 @@ func TestD3D11MatchesWGPUOffscreenPixels(t *testing.T) {
 }
 
 func TestD3D11GradMaskAndCPUParity(t *testing.T) {
+	requireWGPUBackend(t)
 	d3dCtx := newD3D11TestContext(t)
 	wgpuCtx := newTestContext(t)
 	for _, tc := range makeGradMaskSuite() {
@@ -840,6 +842,7 @@ func TestD3D11BatchMatchesUnbatched2x2Random(t *testing.T) {
 }
 
 func TestD3D11AtlasGrowthEvictionAndMatchesWGPU(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	d3dCtx := newD3D11TestContext(t)
 	raster := d3d11SynthRaster{w: 400, h: 400}

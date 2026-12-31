@@ -45,8 +45,102 @@ func skipOrRequireGPU(tb testing.TB, err error) {
 	tb.Skipf("gpu unavailable: %v", err)
 }
 
+const gpuTestBackendEnv = "AMBI_GPU_TEST_BACKEND"
+
+type gpuTestBackend uint8
+
+const (
+	gpuTestBackendWGPU gpuTestBackend = iota
+	gpuTestBackendMetal
+	gpuTestBackendD3D11
+	gpuTestBackendVulkan
+)
+
+func (b gpuTestBackend) String() string {
+	switch b {
+	case gpuTestBackendWGPU:
+		return "wgpu"
+	case gpuTestBackendMetal:
+		return "metal"
+	case gpuTestBackendD3D11:
+		return "d3d11"
+	case gpuTestBackendVulkan:
+		return "vulkan"
+	default:
+		return "unknown"
+	}
+}
+
+func resolveGPUTestBackend(raw, goos, goarch string) (gpuTestBackend, error) {
+	switch raw {
+	case "", "wgpu":
+		return gpuTestBackendWGPU, nil
+	case "native":
+		switch {
+		case goos == "darwin" && goarch == "arm64":
+			return gpuTestBackendMetal, nil
+		case goos == "windows" && (goarch == "amd64" || goarch == "arm64"):
+			return gpuTestBackendD3D11, nil
+		case goos == "linux" && (goarch == "amd64" || goarch == "arm64"):
+			return gpuTestBackendVulkan, nil
+		default:
+			return 0, fmt.Errorf("%s=native is unsupported on %s/%s", gpuTestBackendEnv, goos, goarch)
+		}
+	case "metal":
+		if goos == "darwin" && goarch == "arm64" {
+			return gpuTestBackendMetal, nil
+		}
+		return 0, fmt.Errorf("%s=metal is unsupported on %s/%s", gpuTestBackendEnv, goos, goarch)
+	case "d3d11":
+		if goos == "windows" && (goarch == "amd64" || goarch == "arm64") {
+			return gpuTestBackendD3D11, nil
+		}
+		return 0, fmt.Errorf("%s=d3d11 is unsupported on %s/%s", gpuTestBackendEnv, goos, goarch)
+	case "vulkan":
+		if goos == "linux" && (goarch == "amd64" || goarch == "arm64") {
+			return gpuTestBackendVulkan, nil
+		}
+		return 0, fmt.Errorf("%s=vulkan is unsupported on %s/%s", gpuTestBackendEnv, goos, goarch)
+	default:
+		return 0, fmt.Errorf("invalid %s=%q (want \"\", \"wgpu\", \"native\", \"metal\", \"d3d11\", or \"vulkan\")", gpuTestBackendEnv, raw)
+	}
+}
+
+func selectedGPUTestBackend(tb testing.TB) gpuTestBackend {
+	tb.Helper()
+	b, err := resolveGPUTestBackend(os.Getenv(gpuTestBackendEnv), runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		tb.Fatalf("%v", err)
+	}
+	return b
+}
+
+func requireWGPUBackend(tb testing.TB) {
+	tb.Helper()
+	if b := selectedGPUTestBackend(tb); b != gpuTestBackendWGPU {
+		tb.Skipf("requires wgpu backend (%s=%s)", gpuTestBackendEnv, b)
+	}
+}
+
+// openTestDevice returns the configured offscreen rendering and optional
+// surface devices. Native modes never call wgpunative.Load.
+func openTestDevice(tb testing.TB) (webgpu.RenderDevice, webgpu.SurfaceDevice) {
+	tb.Helper()
+	switch b := selectedGPUTestBackend(tb); b {
+	case gpuTestBackendWGPU:
+		dev := openWGPU(tb)
+		return dev, dev
+	case gpuTestBackendMetal, gpuTestBackendD3D11, gpuTestBackendVulkan:
+		return openNativeTestDevice(tb), nil
+	default:
+		tb.Fatalf("unsupported gpu test backend: %v", b)
+		return nil, nil
+	}
+}
+
 func loadWGPU(tb testing.TB) *wgpunative.Library {
 	tb.Helper()
+	requireWGPUBackend(tb)
 	lib, err := wgpunative.Load()
 	if errors.Is(err, wgpunative.ErrLibraryNotFound) {
 		skipOrRequireGPU(tb, fmt.Errorf("wgpu-native unavailable (run scripts/fetch-wgpu.sh): %w", err))
@@ -128,12 +222,138 @@ func TestSkipOrRequireGPU(t *testing.T) {
 	}
 }
 
+func TestResolveGPUTestBackend(t *testing.T) {
+	cases := []struct {
+		name    string
+		raw     string
+		goos    string
+		goarch  string
+		want    gpuTestBackend
+		wantErr bool
+	}{
+		{"empty_default_wgpu", "", "darwin", "arm64", gpuTestBackendWGPU, false},
+		{"explicit_wgpu", "wgpu", "linux", "amd64", gpuTestBackendWGPU, false},
+		{"native_darwin_arm64", "native", "darwin", "arm64", gpuTestBackendMetal, false},
+		{"native_windows_amd64", "native", "windows", "amd64", gpuTestBackendD3D11, false},
+		{"native_windows_arm64", "native", "windows", "arm64", gpuTestBackendD3D11, false},
+		{"native_linux_amd64", "native", "linux", "amd64", gpuTestBackendVulkan, false},
+		{"native_linux_arm64", "native", "linux", "arm64", gpuTestBackendVulkan, false},
+		{"native_darwin_amd64_err", "native", "darwin", "amd64", 0, true},
+		{"native_freebsd_amd64_err", "native", "freebsd", "amd64", 0, true},
+		{"metal_darwin_arm64", "metal", "darwin", "arm64", gpuTestBackendMetal, false},
+		{"metal_linux_err", "metal", "linux", "amd64", 0, true},
+		{"d3d11_windows_amd64", "d3d11", "windows", "amd64", gpuTestBackendD3D11, false},
+		{"d3d11_windows_arm64", "d3d11", "windows", "arm64", gpuTestBackendD3D11, false},
+		{"d3d11_darwin_err", "d3d11", "darwin", "arm64", 0, true},
+		{"vulkan_linux_amd64", "vulkan", "linux", "amd64", gpuTestBackendVulkan, false},
+		{"vulkan_linux_arm64", "vulkan", "linux", "arm64", gpuTestBackendVulkan, false},
+		{"vulkan_windows_err", "vulkan", "windows", "amd64", 0, true},
+		{"invalid_value", "bogus", "darwin", "arm64", 0, true},
+		{"invalid_whitespace", " ", "darwin", "arm64", 0, true},
+		{"invalid_case", "NATIVE", "darwin", "arm64", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveGPUTestBackend(tc.raw, tc.goos, tc.goarch)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveGPUTestBackend(%q, %q, %q) succeeded (%v), want error", tc.raw, tc.goos, tc.goarch, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveGPUTestBackend(%q, %q, %q) failed: %v", tc.raw, tc.goos, tc.goarch, err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+	for b, want := range map[gpuTestBackend]string{
+		gpuTestBackendWGPU:   "wgpu",
+		gpuTestBackendMetal:  "metal",
+		gpuTestBackendD3D11:  "d3d11",
+		gpuTestBackendVulkan: "vulkan",
+		gpuTestBackend(99):   "unknown",
+	} {
+		if got := b.String(); got != want {
+			t.Fatalf("gpuTestBackend(%d).String() = %q, want %q", b, got, want)
+		}
+	}
+}
+
+func TestOpenTestDeviceBackendSelection(t *testing.T) {
+	t.Run("invalid_env_fatals", func(t *testing.T) {
+		t.Setenv(gpuTestBackendEnv, "d3d12")
+		tb := &gpuFakeTB{}
+		defer func() {
+			r := recover()
+			if _, ok := r.(gpuFakeTBStop); !ok {
+				t.Fatalf("expected gpuFakeTBStop, got %v", r)
+			}
+			if !tb.fataled || tb.skipped {
+				t.Fatalf("fataled=%v skipped=%v msg=%q", tb.fataled, tb.skipped, tb.msg)
+			}
+		}()
+		selectedGPUTestBackend(tb)
+	})
+
+	t.Run("native_skips_wgpu_only", func(t *testing.T) {
+		if _, err := resolveGPUTestBackend("native", runtime.GOOS, runtime.GOARCH); err != nil {
+			t.Skipf("native backend unsupported on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
+		}
+		t.Setenv(gpuTestBackendEnv, "native")
+		t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu_native.lib")
+		tb := &gpuFakeTB{}
+		defer func() {
+			r := recover()
+			if _, ok := r.(gpuFakeTBStop); !ok {
+				t.Fatalf("expected gpuFakeTBStop, got %v", r)
+			}
+			if !tb.skipped || tb.fataled {
+				t.Fatalf("fataled=%v skipped=%v msg=%q", tb.fataled, tb.skipped, tb.msg)
+			}
+		}()
+		requireWGPUBackend(tb)
+	})
+
+	t.Run("native_opens_without_wgpu", func(t *testing.T) {
+		want, err := resolveGPUTestBackend("native", runtime.GOOS, runtime.GOARCH)
+		if err != nil {
+			t.Skipf("native backend unsupported on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
+		}
+		t.Setenv(gpuTestBackendEnv, "native")
+		t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu_native.lib")
+		draw, surface := openTestDevice(t)
+		if draw == nil {
+			t.Fatal("openTestDevice returned nil RenderDevice")
+		}
+		t.Cleanup(draw.Close)
+		if surface != nil {
+			t.Fatalf("native openTestDevice returned non-nil SurfaceDevice: %T", surface)
+		}
+		if got := selectedGPUTestBackend(t); got != want {
+			t.Fatalf("selectedGPUTestBackend = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("wgpu_returns_surface_device", func(t *testing.T) {
+		requireWGPUBackend(t)
+		t.Setenv(gpuTestBackendEnv, "wgpu")
+		draw, surface := openTestDevice(t)
+		if draw == nil || surface == nil {
+			t.Fatalf("wgpu openTestDevice returned (%v, %v), want non-nil draw and surface", draw, surface)
+		}
+		t.Cleanup(draw.Close)
+	})
+}
+
 func openTestContextWithQuota(tb testing.TB, quota *AbandonedQuota) *Context {
 	tb.Helper()
 	runtime.LockOSThread()
 	tb.Cleanup(runtime.UnlockOSThread)
-	device := openWGPU(tb)
-	c, err := NewContextWithQuota(device, quota)
+	draw, surface := openTestDevice(tb)
+	c, err := newContext(draw, surface, quota)
 	if err != nil {
 		tb.Fatal(err)
 	}

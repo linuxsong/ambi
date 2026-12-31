@@ -231,6 +231,7 @@ func TestMetalMultiSlotAtlasImagesAndGlyphsConsistency(t *testing.T) {
 
 	// Optional wgpu comparison check (skips gracefully when wgpu native lib is unavailable unless AMBI_REQUIRE_GPU=1).
 	t.Run("MatchesWGPU", func(t *testing.T) {
+		requireWGPUBackend(t)
 		wgpuCtx := newTestContext(t)
 		wgpuFrames := runAlternatingSequence(t, wgpuCtx, totalFrames)
 		for i := range totalFrames {

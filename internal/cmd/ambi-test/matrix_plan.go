@@ -48,6 +48,11 @@ var darwinArm64ExtraTags = []string{
 	"ambi_metrics,ambi_metal_native",
 }
 
+var windowsD3D11ExtraTags = []string{
+	"ambi_d3d11_native",
+	"ambi_metrics,ambi_d3d11_native",
+}
+
 // matrixPlan is the immutable cross-platform build/vet/test-compile plan built
 // once from an in-memory read-only repository snapshot (zero repository
 // `go list ./...` scans; per-target ToolTags resolved once in parallel via
@@ -555,6 +560,9 @@ func targetTagsFor(goos, goarch string) []string {
 	tags := slices.Clone(defaultSpecialTestTags)
 	if goos == "darwin" && goarch == "arm64" {
 		tags = append(tags, darwinArm64ExtraTags...)
+	}
+	if goos == "windows" && (goarch == "amd64" || goarch == "arm64") {
+		tags = append(tags, windowsD3D11ExtraTags...)
 	}
 	return tags
 }

@@ -306,6 +306,81 @@ func TestIMEEffectFocusMoveKeepsLeavingFieldText(t *testing.T) {
 			})
 		}
 	}
+
+	// A focus chain longer than one flush settles defers the input instead of
+	// dropping it or handing it to a node focus is only passing through.
+	chained := map[string]struct {
+		send func(hc *headlessCore)
+		want string
+	}{
+		"backspace_text": {func(hc *headlessCore) {
+			hc.win.sendKey(KeyEvent{Key: KeyBackspace})
+			hc.win.sendText("X")
+		}, "worlX"},
+		"text": {func(hc *headlessCore) { hc.win.sendText("X") }, "worldX"},
+		"paste": {func(hc *headlessCore) {
+			hc.win.deliverPaste(platform.PasteData{Text: "P", HasText: true})
+		}, "worldP"},
+		// A clipboard read started before focus moved is deferred like any input,
+		// then dropped with the context it was read for.
+		"async_paste": {func(hc *headlessCore) { hc.win.dispatchAsyncPasteSync(&pendingAsyncPaste{text: "P"}) }, "world"},
+		"set_value":   {func(hc *headlessCore) { hc.PerformAction("last", "set_value", "new") }, "new"},
+		"click": {func(hc *headlessCore) {
+			field := imeFieldGeometryForTest(hc, hc.win.pipeline.tree.ids.semNodeByID["last"])
+			sendEditMouseDown(hc, Point{X: field.X + 1, Y: field.Y + 6}, ModifierNone, 1)
+			sendEditMouseUp(hc, Point{X: field.X + 1, Y: field.Y + 6})
+			hc.win.sendText("X")
+		}, "Xworld"},
+		"wheel": {func(hc *headlessCore) {
+			hc.win.sendWheel(WheelEvent{Position: Point{X: 5, Y: 5}, Delta: Point{Y: 1}})
+			hc.win.sendText("X")
+		}, "worldX"},
+	}
+	for name, in := range chained {
+		for _, hops := range []int{maxFocusSettleFlushes + 1, 3*maxFocusSettleFlushes + 1} {
+			t.Run(fmt.Sprintf("chain/%s/hops=%d", name, hops), func(t *testing.T) {
+				stFirst, stLast := NewTextFieldState("hello"), NewTextFieldState("world")
+				var early []string
+				refs := make([]*Ref, hops)
+				children := []Element{EditableText(EditableTextSpec{State: stFirst, LineLimits: SingleLine()}).ID("first").Style(imeFieldStyle())}
+				for i := range refs {
+					refs[i] = NewRef()
+				}
+				for i, ref := range refs[:hops-1] {
+					children = append(children, Div().Ref(ref).Focusable(true).Style(NewStyle().Width(200).Height(4).Build()).
+						OnFocus(func(cx *Cx) { refs[i+1].Focus(cx) }).
+						OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+							early = append(early, fmt.Sprintf("%d:%s", i, ev.Key))
+							return false
+						}).
+						OnTextInput(func(_ *Cx, value string) { early = append(early, fmt.Sprintf("%d:%s", i, value)) }))
+				}
+				children = append(children, EditableText(EditableTextSpec{State: stLast, LineLimits: SingleLine()}).ID("last").Ref(refs[hops-1]).Style(imeFieldStyle()))
+				hc := newIMEHeadless(t, Column(children...), 260, 200)
+				focusEditableByID(t, hc, "first")
+				wakes := 0
+				hc.win.setOnNeedsFrame(func() { wakes++ })
+
+				refs[0].Focus(hc.win.pipeline.tree.baseCx())
+				in.send(hc)
+				if stLast.PeekText() != "world" || !hc.win.hasPendingFocusSettlement() || !hc.win.input.hasPendingInputs() {
+					t.Fatalf("before settling: last=%q focusPending=%v inputPending=%v", stLast.PeekText(),
+						hc.win.hasPendingFocusSettlement(), hc.win.input.hasPendingInputs())
+				}
+				for frames := 0; wakes > 0; frames++ {
+					if frames > hops {
+						t.Fatalf("host still woken after %d frames", frames)
+					}
+					wakes = 0
+					hc.Frame()
+				}
+				if stFirst.PeekText() != "hello" || stLast.PeekText() != in.want || len(early) != 0 {
+					t.Fatalf("first=%q last=%q early=%v, want last=%q", stFirst.PeekText(), stLast.PeekText(), early, in.want)
+				}
+				assertSettledOracle(t, hc, "after focus chain")
+			})
+		}
+	}
 }
 
 // P1-4: a focus intent still pending at dispatch time neither opens the L0 key
@@ -345,6 +420,88 @@ func TestIMEPendingFocusLeavingGuardsDispatch(t *testing.T) {
 	var nilWin *Window
 	if nilWin.isIMEComposingNode(aID) {
 		t.Fatal("nil window reports a composing node")
+	}
+
+	// The same guard covers a Div text target, whose own key handler may be what
+	// moves focus away before the fallback text of that key is dispatched.
+	stEd, stRO := NewTextFieldState("ed"), NewTextFieldState("ro")
+	refDiv, refEd, refRO := NewRef(), NewRef(), NewRef()
+	var got []string
+	reported := 0
+	var click editableClickRecord
+	var hcDiv *headlessCore
+	hcDiv = newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: stEd, LineLimits: SingleLine()}).ID("ed").Ref(refEd).Style(imeFieldStyle()),
+		EditableText(EditableTextSpec{State: stRO, LineLimits: SingleLine(), ReadOnly: true}).ID("ro").Ref(refRO).Style(imeFieldStyle()),
+		Div().Ref(refDiv).Focusable(true).Style(imeFieldStyle()).
+			OnKeyDown(func(cx *Cx, _ KeyEvent) bool {
+				hcDiv.win.input.editable.lastClick = click
+				refEd.Focus(cx)
+				return false
+			}).
+			OnTextInput(func(_ *Cx, value string) { got = append(got, value) }),
+	), 260, 140)
+	hcDiv.app.OnError(func(err error) {
+		if errors.Is(err, errInvalidUTF8Text) {
+			reported++
+		}
+	})
+	focusEditableByID(t, hcDiv, "ed")
+	sendEditMouseDown(hcDiv, Point{X: 10, Y: 10}, ModifierNone, 1)
+	sendEditMouseUp(hcDiv, Point{X: 10, Y: 10})
+	click = hcDiv.win.input.editable.lastClick
+	if click.count != 1 {
+		t.Fatalf("setup click = %+v", click)
+	}
+	dispatchText := func(value string) {
+		hcDiv.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+		hcDiv.win.dispatchTextEvent(value)
+		hcDiv.win.input.leaveInputDispatch()
+	}
+	assertUntouched := func(where string) {
+		t.Helper()
+		if len(got) != 0 || reported != 0 || hcDiv.win.input.editable.lastClick != click || stEd.PeekText() != "ed" || stRO.PeekText() != "ro" {
+			t.Fatalf("%s: got=%q reported=%d click=%+v ed=%q ro=%q", where, got, reported,
+				hcDiv.win.input.editable.lastClick, stEd.PeekText(), stRO.PeekText())
+		}
+	}
+	focus := func(ref *Ref) {
+		ref.Focus(hcDiv.win.pipeline.tree.baseCx())
+		hcDiv.SettleSync()
+		hcDiv.win.input.editable.lastClick = click
+	}
+
+	focus(refDiv)
+	dispatchText("\n")
+	assertUntouched("line break on a Div")
+	refEd.Focus(hcDiv.win.pipeline.tree.baseCx())
+	dispatchText("X")
+	dispatchText("\xff")
+	assertUntouched("text for a leaving Div")
+	focus(refRO)
+	dispatchText("\xff")
+	assertUntouched("text for a read-only field")
+	hcDiv.Blur()
+	hcDiv.SettleSync()
+	dispatchText("\xff")
+	assertUntouched("text without a target")
+
+	focus(refDiv)
+	hcDiv.win.pipeline.enqueuePostEvent(func() {})
+	if !hcDiv.win.sendKeyWithFallback(KeyEvent{Key: "x"}, "x", true) || !hcDiv.win.input.hasPendingInputs() {
+		t.Fatal("setup: key was not queued")
+	}
+	hcDiv.SettleSync()
+	assertUntouched("fallback text of a key that moved focus")
+
+	focus(refDiv)
+	dispatchText("\xff")
+	if reported != 1 || len(got) != 0 || hcDiv.win.input.editable.lastClick.count != 0 {
+		t.Fatalf("invalid text for a live Div: got=%q reported=%d click=%+v", got, reported, hcDiv.win.input.editable.lastClick)
+	}
+	dispatchText("Y")
+	if !slices.Equal(got, []string{"Y"}) {
+		t.Fatalf("text for a live Div = %q", got)
 	}
 }
 
@@ -488,9 +645,26 @@ func TestIMEIneligibleInputHasNoSideEffects(t *testing.T) {
 	if reported != 0 || secure.win.input.editable.lastClick != click {
 		t.Fatalf("ineligible input: reported=%d click=%+v, want %+v", reported, secure.win.input.editable.lastClick, click)
 	}
+	session := secure.win.ime.session.id
+	for _, ev := range []platform.IMECommitEvent{
+		{Session: session, FromComposition: true, Text: "ni"},
+		{Session: session, FromComposition: true, Text: invalid},
+		{Session: session, Text: "a", HasNextPreedit: true, NextPreedit: platform.PreeditEvent{Session: session, Text: invalid}},
+		{Session: session, Text: "a", DeleteBefore: 1},
+	} {
+		secure.win.sendIMECommit(ev)
+		if reported != 0 || secure.win.input.editable.lastClick != click {
+			t.Fatalf("refused commit %+v: reported=%d click=%+v, want %+v", ev, reported, secure.win.input.editable.lastClick, click)
+		}
+	}
 	if stSecure.PeekText() != "pw" || stSecure.PeekSelection() != selection || secure.win.ime.comp.active {
 		t.Fatalf("ineligible input was applied: text=%q sel=%+v", stSecure.PeekText(), stSecure.PeekSelection())
 	}
+	secure.win.sendIMECommit(platform.IMECommitEvent{Session: session, Text: invalid})
+	if reported != 1 || stSecure.PeekText() != "pw" || secure.win.input.editable.lastClick.count != 0 {
+		t.Fatalf("acceptable commit: reported=%d text=%q click=%+v", reported, stSecure.PeekText(), secure.win.input.editable.lastClick)
+	}
+	reported = 0
 
 	stOpen := NewTextFieldState("ab")
 	open := newIMEHeadless(t, EditableText(EditableTextSpec{State: stOpen, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
@@ -505,6 +679,23 @@ func TestIMEIneligibleInputHasNoSideEffects(t *testing.T) {
 	if reported != 2 || stOpen.PeekText() != "ab" || open.win.ime.comp.active {
 		t.Fatalf("eligible target: reported=%d text=%q", reported, stOpen.PeekText())
 	}
+
+	// A target that stopped publishing text drops its composition, nothing else.
+	sendEditMouseDown(open, pos, ModifierNone, 1)
+	sendEditMouseUp(open, pos)
+	open.win.sendPreedit("ni", 2)
+	open.Frame()
+	click = editableClickRecord{targetID: open.win.focus.nodeID, state: stOpen, count: 1}
+	open.win.input.editable.lastClick = click
+	spec := &open.win.pipeline.tree.arena.resolve(open.win.focus.nodeID).cold.editable.spec
+	spec.ReadOnly = true
+	open.win.sendIMECommit(platform.IMECommitEvent{Session: open.win.ime.session.id, FromComposition: true, Text: invalid})
+	spec.ReadOnly = false
+	if reported != 2 || stOpen.PeekText() != "ab" || open.win.ime.comp.active || open.win.input.editable.lastClick != click {
+		t.Fatalf("unpublishable target: reported=%d text=%q comp=%v click=%+v", reported, stOpen.PeekText(),
+			open.win.ime.comp.active, open.win.input.editable.lastClick)
+	}
+	assertSettledOracle(t, open, "after dropped composition")
 }
 
 // P2-2: a pure selection move is queryable at its new scroll offset before the
@@ -526,6 +717,73 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 			t.Fatalf("offset %d: query %+v and frame %+v disagree", offset, before, after)
 		}
 	}
+
+	assertInside := func(where string, x float32) {
+		t.Helper()
+		if x < field.X || x > field.X+field.Width {
+			t.Fatalf("%s: x=%v outside %+v", where, x, field)
+		}
+	}
+
+	// The frame that grants focus resolved the field before it was focused.
+	first := newIMEHeadless(t, EditableText(EditableTextSpec{State: NewTextFieldState(strings.Repeat("w", 60)), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+	sink := &spyIMESink{}
+	first.win.setIMECaptureHook(sink)
+	firstID, err := first.win.pipeline.tree.lookupByID("ed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Focus(uint64(firstID))
+	first.Frame()
+	if len(sink.sets) == 0 || sink.sets[len(sink.sets)-1] == nil {
+		t.Fatalf("focus frame published %v", sink.sets)
+	}
+	published := sink.sets[len(sink.sets)-1].CaretX
+	anchor, _ := first.win.imeAnchorRect()
+	assertInside("published caret", published)
+	if anchor.X != published {
+		t.Fatalf("anchor %v and published caret %v disagree", anchor.X, published)
+	}
+	first.Frame()
+	if next, _ := first.win.imeAnchorRect(); next != anchor {
+		t.Fatalf("focus frame anchor %+v, next frame %+v", anchor, next)
+	}
+
+	// A reactivated window has not framed its scrolled field yet.
+	first.win.setActive(false)
+	first.Frame()
+	first.win.setActive(true)
+	query := func() (anchor Rect, caretX float32) {
+		t.Helper()
+		anchor, ok := first.win.imeAnchorRect()
+		x, _, _, _, rectOK := first.win.imeTextRect(60, 60)
+		if !ok || !rectOK {
+			t.Fatalf("query failed: anchor=%v rect=%v", ok, rectOK)
+		}
+		return anchor, x
+	}
+	beforeAnchor, beforeX := query()
+	assertInside("reactivated anchor", beforeAnchor.X)
+	assertInside("reactivated text rect", beforeX)
+	first.Frame()
+	if afterAnchor, afterX := query(); afterAnchor != beforeAnchor || afterX != beforeX {
+		t.Fatalf("reactivated query %+v/%v, next frame %+v/%v", beforeAnchor, beforeX, afterAnchor, afterX)
+	}
+
+	// Without cache writes a query falls back to the layout of an older key.
+	tree := first.win.pipeline.tree
+	node := tree.arena.resolve(firstID)
+	first.app.SetTextScaleRange(2, 2)
+	node.cold.editable.state.SetSelection(CollapsedSelection(0))
+	geom, ok := imeFieldGeometryOf(tree, node)
+	if !ok || node.cold.editable.layoutKey.env == first.win.pipeline.textLayoutEnv(false) {
+		t.Fatalf("setup: geometry=%v, layout key is still current", ok)
+	}
+	stale, ok := first.win.computeCaretBox(tree, node, geom, false)
+	if !ok || first.win.ime.queryCache.valid {
+		t.Fatalf("fallback query: ok=%v cached=%v", ok, first.win.ime.queryCache.valid)
+	}
+	assertInside("fallback caret", stale.X)
 }
 
 // P2-3: resolving a composing single-line field without fonts is a no-op.
@@ -582,53 +840,124 @@ func TestIMEHostConfigRejectsReadOnlyPhases(t *testing.T) {
 }
 
 // P2-6: the click that commits a composition lands where the committed text is
-// drawn, even when the filter rewrote it or its preedit was never laid out.
+// drawn, even when the filter rewrote it or its preedit was never laid out, and
+// leaves the committed scroll to the frame that publishes it.
 func TestIMECommitClickHitsCommittedText(t *testing.T) {
 	reverse := func(change TextEditChange) (string, TextSelection, bool) {
 		return strings.Replace(change.NewText, "hello", "olleh", 1), change.NewSelection, true
 	}
+	shrink := func(change TextEditChange) (string, TextSelection, bool) {
+		if len(change.NewText) <= 31 {
+			return change.NewText, change.NewSelection, true
+		}
+		return change.NewText[:31], CollapsedSelection(31), true
+	}
 	long := strings.Repeat("w", 60)
-	cases := []struct {
+	type clickCase struct {
 		name   string
 		text   string
 		limits LineLimits
 		filter InputFilter
 		framed bool
 		want   string
-	}{
+	}
+	type clicks struct {
+		committing, jittered, later TextSelection
+		onScreen                    int
+	}
+	run := func(t *testing.T, tc clickCase) (got clicks) {
+		t.Helper()
+		st := NewTextFieldState(tc.text)
+		hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: tc.limits, InputFilter: tc.filter}).ID("ed").
+			Style(NewStyle().Width(200).Height(60).Build()), 260, 100)
+		edID := focusEditableByID(t, hc, "ed")
+		field := imeFieldGeometryForTest(hc, edID)
+		ec := hc.win.pipeline.tree.arena.resolve(edID).cold.editable
+		hc.win.sendPreedit("hello", 5)
+		if tc.framed {
+			hc.Frame()
+		}
+		pos := Point{X: field.X + 14, Y: field.Y + 6}
+		got.onScreen = hc.win.imeTextIndexAtFor(hc.win.ime.session.id, pos.X, pos.Y)
+		scroll := ec.committedScrollX
+		sendEditMouseDown(hc, pos, ModifierNone, 1)
+		got.committing = st.PeekSelection()
+		if ec.committedScrollX != scroll {
+			t.Fatalf("press published scroll %v over %v", ec.committedScrollX, scroll)
+		}
+		sendEditMouseMove(hc, Point{X: pos.X + 1, Y: pos.Y})
+		got.jittered = st.PeekSelection()
+		sendEditMouseUp(hc, pos)
+		hc.SettleSync()
+		hc.Advance(5 * time.Second)
+		sendEditMouseDown(hc, pos, ModifierNone, 1)
+		sendEditMouseUp(hc, pos)
+		got.later = st.PeekSelection()
+		if st.PeekText() != tc.want || got.committing.Focus == 0 || got.committing.Focus == len(tc.want) {
+			t.Fatalf("text=%q: committing click selected %+v", st.PeekText(), got.committing)
+		}
+		assertSettledOracle(t, hc, "after clicks")
+		return got
+	}
+	for _, tc := range []clickCase{
 		{"single/filter", "", SingleLine(), reverse, true, "olleh"},
-		{"single/filter_scrolled", long, SingleLine(), reverse, true, long + "olleh"},
+		{"single/filter_shrink_scrolled", strings.Repeat("w", 30) + strings.Repeat("1", 40), SingleLine(), shrink, true, strings.Repeat("w", 30) + "1"},
 		{"single/unframed", "", SingleLine(), nil, false, "hello"},
 		{"multi/filter", "", MultiLine(2, 3), reverse, true, "olleh"},
 		{"multi/unframed", "", MultiLine(2, 3), nil, false, "hello"},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			st := NewTextFieldState(tc.text)
-			hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: tc.limits, InputFilter: tc.filter}).ID("ed").
-				Style(NewStyle().Width(200).Height(60).Build()), 260, 100)
-			field := imeFieldGeometryForTest(hc, focusEditableByID(t, hc, "ed"))
-			hc.win.sendPreedit("hello", 5)
-			if tc.framed {
-				hc.Frame()
+			got := run(t, tc)
+			if got.later != got.committing || got.jittered != got.committing {
+				t.Fatalf("committing click selected %+v, a jitter %+v, a later click %+v", got.committing, got.jittered, got.later)
 			}
-			pos := Point{X: field.X + 14, Y: field.Y + 6}
-			// The rewrite keeps every advance, so a framed preedit already shows the target.
-			onScreen := hc.win.imeTextIndexAtFor(hc.win.ime.session.id, pos.X, pos.Y)
-			sendEditMouseDown(hc, pos, ModifierNone, 1)
-			sendEditMouseUp(hc, pos)
-			got := st.PeekSelection()
-			hc.SettleSync()
-			hc.Advance(5 * time.Second)
-			sendEditMouseDown(hc, pos, ModifierNone, 1)
-			sendEditMouseUp(hc, pos)
-			if want := st.PeekSelection(); st.PeekText() != tc.want || got != want || got.Focus == 0 || got.Focus == len(tc.want) {
-				t.Fatalf("text=%q: committing click selected %+v, a later click %+v", st.PeekText(), got, want)
+			if got.committing.Focus > 15 {
+				t.Fatalf("a click at the left edge selected %+v", got.committing)
 			}
-			if tc.text != "" && got.Focus != onScreen {
-				t.Fatalf("committing click selected %+v, screen showed %d", got, onScreen)
+		})
+	}
+
+	// A rewrite that keeps every advance is indistinguishable from no rewrite:
+	// the press hits the glyph on screen, and the next frame scrolls from the
+	// offset committed before the composition either way.
+	t.Run("single/filter_scrolled", func(t *testing.T) {
+		got := run(t, clickCase{"", long, SingleLine(), reverse, true, long + "olleh"})
+		plain := run(t, clickCase{"", long, SingleLine(), nil, true, long + "hello"})
+		if got.committing.Focus != got.onScreen || got.committing != plain.committing || got.later != plain.later {
+			t.Fatalf("filtered commit %+v, unfiltered commit %+v", got, plain)
+		}
+	})
+
+	// SetText discards the preedit, and with it the scroll that preedit was
+	// presented at, whether it runs before the press or from its own handler.
+	for _, during := range []bool{false, true} {
+		t.Run(fmt.Sprintf("single/set_text_drops_preedit/during_press=%v", during), func(t *testing.T) {
+			press := func(composing bool) TextSelection {
+				st := NewTextFieldState(long)
+				replace := func() { st.SetText(strings.Repeat("1", 80)) }
+				armed := false
+				hc := newIMEHeadless(t, Div(EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle())).
+					OnPointer(func(_ *Cx, ev PointerEvent) bool {
+						if armed && ev.Phase == PointerDown {
+							replace()
+						}
+						return false
+					}), 260, 100)
+				edID := focusEditableByID(t, hc, "ed")
+				if composing {
+					hc.win.sendPreedit("hello", 5)
+					hc.Frame()
+				}
+				if armed = during; !armed {
+					replace()
+				}
+				field := imeFieldGeometryForTest(hc, edID)
+				sendEditMouseDown(hc, Point{X: field.X + 14, Y: field.Y + 6}, ModifierNone, 1)
+				return st.PeekSelection()
 			}
-			assertSettledOracle(t, hc, "after clicks")
+			if got, want := press(true), press(false); got != want || got.Focus == 0 || got.Focus == 80 {
+				t.Fatalf("click after a discarded preedit selected %+v, without one %+v", got, want)
+			}
 		})
 	}
 }

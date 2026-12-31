@@ -182,7 +182,7 @@ func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCand
 	if !w.prepareDiscreteInput(in) {
 		return false, false, false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		ok := r.pushFrontPendingInput(in)
 		return false, true, ok
 	}

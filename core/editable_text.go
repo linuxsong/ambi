@@ -867,6 +867,13 @@ func computeSingleLineScrollX(
 	return contentRect.X - extentMin - scroll, scroll
 }
 
+// singleLineMaxScrollX returns the largest scroll computeSingleLineScrollX can
+// settle on for line in a field contentW logical pixels wide.
+func singleLineMaxScrollX(line *text.Line, contentW, scale float32) float32 {
+	textW := max(line.Width/scale, line.InkRight/scale) - min(0, line.InkLeft/scale)
+	return max(0, textW-max(0, contentW-1))
+}
+
 func singleLineOriginX(line *text.Line, contentRect Rect, scale float32, textAlign Align, focused bool, frameScrollX float32) float32 {
 	contentW := max(contentRect.Width, 0)
 	extentMin := min(0, line.InkLeft/scale)

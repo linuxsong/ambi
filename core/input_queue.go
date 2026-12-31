@@ -543,7 +543,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 		drained++
-		if w.pipeline.lifecycle.hasPostEvents() || !w.canAcceptPointerRetainedRelease() {
+		if w.shouldDeferDiscreteInput() || !w.canAcceptPointerRetainedRelease() {
 			break
 		}
 	}
@@ -552,6 +552,13 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	return w.prepareLogicalFlush(in, true)
+}
+
+// shouldDeferDiscreteInput reports whether a prepared input must go back to the
+// queue head for the next frame: post-commit callbacks are still queued, or
+// focus is still moving after prepareLogicalFlush spent its settlement passes.
+func (w *Window) shouldDeferDiscreteInput() bool {
+	return w.pipeline.lifecycle.hasPostEvents() || w.hasPendingFocusSettlement()
 }
 
 func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
@@ -600,7 +607,8 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	flushed = true
 	aborted := false
 	// Effects drained after a pass may move focus again; settle it before the
-	// input is admitted so it never reaches the node being left.
+	// input is admitted so it never reaches the node being left. Focus still
+	// moving after the last pass leaves the input to shouldDeferDiscreteInput.
 	for range maxFocusSettleFlushes {
 		w.app.Batch(func() {
 			r.flush.phase = flushRunning
@@ -620,6 +628,9 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 		}
 	}
 	completed = true
+	if !aborted && w.hasPendingFocusSettlement() {
+		w.wakeIfNeedsNextFrame()
+	}
 	return !aborted
 }
 

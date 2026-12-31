@@ -1189,7 +1189,7 @@ func (w *Window) dispatchPointerSync(ev PointerEvent) (deferred bool) {
 		if !w.prepareDiscreteInput(in) {
 			return false
 		}
-		if w.pipeline.lifecycle.hasPostEvents() {
+		if w.shouldDeferDiscreteInput() {
 			r.pushFrontPendingInput(in)
 			return true
 		}
@@ -1601,11 +1601,15 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	seqBefore := r.win.focus.pendingSeq
 	var pendingCommitSel deferredIMECommitSel
 	defer r.flushDeferredIMECommitSel(&pendingCommitSel)
-	if r.win.ime.comp.active {
+	var committedState *TextFieldState
+	var committedRev uint64
+	if comp := &r.win.ime.comp; comp.active {
+		committedState = comp.statePtr
 		pendingCommitSel = r.win.finishCompositionDeferSel(compEndByPolicy)
 		if r.dispatchRevoked() {
 			return
 		}
+		committedRev = committedState.textRev
 	}
 	consumedOutside, suppressTriggerClick := r.dismissOverlaysOnPointerDown(ev, capTargetID, epoch)
 	if consumedOutside {
@@ -1725,7 +1729,9 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	if isPrimaryROCandidate {
 		if editTarget != nil {
 			r.win.clearTextSelection()
-			r.beginEditablePointerGestureWithOldSel(editTarget, ev, rawClicks, &pendingCommitSel)
+			state := editTarget.editableCold().state
+			committedNow := state == committedState && state.textRev == committedRev
+			r.beginEditablePointerGestureWithOldSel(editTarget, ev, rawClicks, &pendingCommitSel, committedNow)
 			return
 		}
 		if r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget) {

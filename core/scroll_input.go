@@ -43,7 +43,7 @@ func (w *Window) dispatchWheelSync(ev WheelEvent) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}

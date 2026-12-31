@@ -169,18 +169,27 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 }
 
 func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev PointerEvent, rawClicks int) {
-	r.beginEditablePointerGestureWithOldSel(target, ev, rawClicks, nil)
+	r.beginEditablePointerGestureWithOldSel(target, ev, rawClicks, nil, false)
 }
 
-func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, ev PointerEvent, rawClicks int, deferred *deferredIMECommitSel) {
+// beginEditablePointerGestureWithOldSel starts the press gesture on target.
+// committedNow reports that this same press ended a composition on target's
+// document and nothing has rewritten the document since.
+func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, ev PointerEvent, rawClicks int, deferred *deferredIMECommitSel, committedNow bool) {
 	t := r.tree()
 	ec := target.editableCold()
 	state := ec.state
 	// Clear regular Div lastClick so alternating card <-> editable clicks never trigger outer OnDoubleClick.
 	r.lastClick = clickRecord{}
 
-	r.refreshEditableHitLayout(t, target)
-	idx, aff, ok := r.editableDragHitOffset(t, target, ev.Position)
+	var idx int
+	var aff text.Affinity
+	var ok bool
+	if overrideScrollX, override := r.refreshEditableHitLayout(t, target, committedNow); override {
+		idx, aff, ok = r.editableHitOffsetAt(t, target, ev.Position, overrideScrollX)
+	} else {
+		idx, aff, ok = r.editableDragHitOffset(t, target, ev.Position)
+	}
 	if !ok {
 		r.clearEditableClickRecord()
 		return
@@ -411,17 +420,20 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 		scale := normalizeScale(t.presentedScale)
 		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
 	}
-	return r.editableHitOffsetInSpace(t, n, hitPos, isLocal)
+	return r.editableHitOffsetInSpace(t, n, hitPos, isLocal, 0)
 }
 
 // refreshEditableHitLayout lays out the current document when the press that is
 // about to be hit-tested first committed a composition whose text no presented
 // layout shows: an InputFilter rewrote it, or its preedit never reached a frame.
-func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode) {
+// When that commit is this same press (committedNow), it also returns the preedit
+// scroll still on screen for this one single-line hit test; the committed scroll
+// itself stays owned by commitEditableFrames.
+func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode, committedNow bool) (overrideScrollX float32, override bool) {
 	ec := n.editableCold()
 	state, preedit, pipe := ec.state, ec.preedit, r.win.pipeline
 	if ec.layoutTextRev == state.textRev || (preedit != nil && preedit.doc == state.text) {
-		return
+		return 0, false
 	}
 	scale := normalizeScale(t.presentedScale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
@@ -429,23 +441,32 @@ func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode) {
 	if ec.effectiveMultiLine() {
 		_, contentRect, _ := editablePaddingAndContentRect(n)
 		ec.ensureMultiLineLayout(pipe.fonts, editableWrapWidthPx(contentRect.Width, scale), scale, rtl, env)
-		return
+		return 0, false
 	}
-	ec.ensureSingleLineLayout(pipe.fonts, scale, rtl, env)
-	if preedit != nil {
-		ec.committedScrollX = preedit.committedScrollX
+	if ec.ensureSingleLineLayout(pipe.fonts, scale, rtl, env) == nil || !committedNow || preedit == nil {
+		return 0, false
 	}
+	return preedit.committedScrollX, true
 }
 
 func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
+	ec := n.editableCold()
+	_, _, scrollX := ec.singleLineHitLayout(ec.state)
+	return r.editableHitOffsetAt(t, n, winPos, scrollX)
+}
+
+// editableHitOffsetAt hit-tests winPos with a single-line field scrolled to
+// scrollX, clamped to the line it hit-tests: a document that shrank since the
+// last frame must not push the whole line out of the field.
+func (r *inputRouter) editableHitOffsetAt(t *treeStore, n *RenderNode, winPos Point, scrollX float32) (int, text.Affinity, bool) {
 	pos, isLocal, ok := editablePointerPos(t, n, winPos)
 	if !ok {
 		return 0, text.AffinityStrong, false
 	}
-	return r.editableHitOffsetInSpace(t, n, pos, isLocal)
+	return r.editableHitOffsetInSpace(t, n, pos, isLocal, scrollX)
 }
 
-func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos Point, isLocal bool) (int, text.Affinity, bool) {
+func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos Point, isLocal bool, scrollX float32) (int, text.Affinity, bool) {
 	var dx, dy float32
 	if isLocal {
 		if n.flags&flagHidden != 0 {
@@ -487,7 +508,7 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 		idx, aff := blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
 		return idx, aff, true
 	}
-	para, breakMap, scrollX := ec.singleLineHitLayout(state)
+	para, breakMap, _ := ec.singleLineHitLayout(state)
 	if para == nil {
 		return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
 	}
@@ -499,6 +520,7 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 		Height: localContentRect.Height,
 	}
 	focused := n.flags&flagHasFocus != 0 && r.win.active
+	scrollX = clampF32(scrollX, 0, singleLineMaxScrollX(line, localContentRect.Width, scale))
 	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, scrollX)
 	projIdx, aff := line.IndexAtX((pos.X - originX) * scale)
 	return projToOrigOffset(projIdx, breakMap), aff, true

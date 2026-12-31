@@ -44,7 +44,7 @@ func (w *Window) dispatchPasteSync(pd platform.PasteData) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -105,7 +105,7 @@ func (w *Window) dispatchAsyncPasteSync(ap *pendingAsyncPaste) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -137,7 +137,7 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	if !w.prepareDiscreteInput(in) {
 		return false
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
+	if w.shouldDeferDiscreteInput() {
 		r.pushFrontPendingInput(in)
 		return true
 	}
@@ -154,10 +154,27 @@ func (w *Window) dispatchTextSync(s string) (deferred bool) {
 	return false
 }
 
+// dispatchTextEvent inserts s into the focused text target. An event without an
+// eligible target has no side effects, not even a UTF-8 report.
 func (w *Window) dispatchTextEvent(s string) {
 	r := &w.input
 	t := r.tree()
 	if t == nil || r.dispatchRevoked() || s == "" {
+		return
+	}
+	fn := r.resolveLiveEditable(w.focus.nodeID)
+	editable := fn != nil
+	if editable {
+		if fn.cold.editable.spec.ReadOnly {
+			return
+		}
+	} else {
+		fn = r.resolveLiveKeyTarget(w.focus.nodeID)
+		if !hasTextInputHandler(fn) || isAllLineBreakOrControl(s) {
+			return
+		}
+	}
+	if w.hasPendingFocusLeaving(fn.id) {
 		return
 	}
 	r.clearEditableClickRecord()
@@ -165,22 +182,14 @@ func (w *Window) dispatchTextEvent(s string) {
 		w.reportWindowError(errInvalidUTF8Text)
 		return
 	}
-	if fn := r.resolveLiveEditable(w.focus.nodeID); fn != nil {
-		if fn.cold.editable.spec.ReadOnly || w.hasPendingFocusLeaving(fn.id) {
-			return
-		}
+	if editable {
 		w.applyEditableInsert(t, fn.id, s, insertMergeKind(s))
 		return
 	}
-	if divFn := r.resolveLiveKeyTarget(w.focus.nodeID); hasTextInputHandler(divFn) {
-		if isAllLineBreakOrControl(s) {
-			return
-		}
-		cb := divFn.cold.interact.onTextInput
-		w.input.withNodeEventCx(t, divFn, func(cx *Cx) {
-			cb(cx, s)
-		})
-	}
+	cb := fn.cold.interact.onTextInput
+	r.withNodeEventCx(t, fn, func(cx *Cx) {
+		cb(cx, s)
+	})
 }
 
 func insertMergeKind(s string) editMergeKind {

@@ -1218,11 +1218,6 @@ func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) bool {
 	if ev.DeleteBefore < 0 || ev.DeleteAfter < 0 {
 		return false
 	}
-	r.clearEditableClickRecord()
-	if !utf8.ValidString(ev.Text) || (ev.HasNextPreedit && !utf8.ValidString(ev.NextPreedit.Text)) {
-		w.reportWindowError(errInvalidUTF8Text)
-		return false
-	}
 	fn := t.arena.resolve(w.focus.nodeID)
 	if !canPublishTextInput(t, fn) {
 		if w.ime.comp.active {
@@ -1232,6 +1227,11 @@ func (w *Window) dispatchIMECommitEvent(ev platform.IMECommitEvent) bool {
 		return false
 	}
 	if editableIsSecure(fn) && !isAllowedSecureIMECommit(ev) {
+		return false
+	}
+	r.clearEditableClickRecord()
+	if !utf8.ValidString(ev.Text) || (ev.HasNextPreedit && !utf8.ValidString(ev.NextPreedit.Text)) {
+		w.reportWindowError(errInvalidUTF8Text)
 		return false
 	}
 	state := fn.cold.editable.state
@@ -2119,6 +2119,7 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 	multi := ec.effectiveMultiLine()
 	comp := w.activeIMEForNode(t, fn)
 	env := w.pipeline.textLayoutEnv(ec.textScaleFixed)
+	activeFocus := fn.flags&flagHasFocus != 0 && w.active
 
 	maxWidthPx := float32(0)
 	if multi {
@@ -2128,10 +2129,7 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 
 	base := imeQueryLayout{multi: multi, scale: scale, rtl: rtl, env: env, comp: comp}
 	if ql, ok := mainTreeIMELayout(ec, state, base, &wantLayoutKey); ok {
-		if comp == nil && (ec.resolvedSig.sel != state.sel || ec.resolvedSig.aff != state.affinity) {
-			ql.scrollX = w.imeQueryScrollX(ec, state, ql, ec.committedScrollX, localContentRect)
-		}
-		return ql, true
+		return refreshIMEQueryScrollX(ec, state, ql, localContentRect, activeFocus), true
 	}
 
 	preeditRev := uint64(0)
@@ -2151,15 +2149,19 @@ func (w *Window) resolveIMEQueryLayout(t *treeStore, fn *RenderNode, localConten
 		textAlign:  ec.textAlign,
 	}
 	if w.ime.queryCache.valid && w.ime.queryCache.key == cacheKey {
-		return w.buildQueryLayoutFromCache(ec, state, base, localContentRect), true
+		return w.buildQueryLayoutFromCache(ec, state, base, localContentRect, activeFocus), true
 	}
 	if allowCacheWrite && w.canWriteIMEQueryCache() && w.imeFonts() != nil {
 		w.populateIMEQueryCache(ec, state, comp, cacheKey, maxWidthPx, scale, rtl, multi, env)
 		if w.ime.queryCache.valid {
-			return w.buildQueryLayoutFromCache(ec, state, base, localContentRect), true
+			return w.buildQueryLayoutFromCache(ec, state, base, localContentRect, activeFocus), true
 		}
 	}
-	return mainTreeIMELayout(ec, state, base, nil)
+	ql, ok := mainTreeIMELayout(ec, state, base, nil)
+	if !ok {
+		return ql, false
+	}
+	return refreshIMEQueryScrollX(ec, state, ql, localContentRect, activeFocus), true
 }
 
 func (w *Window) imeFonts() *text.FontSystem {
@@ -2191,21 +2193,42 @@ func mainTreeIMELayout(ec *editableCold, state *TextFieldState, ql imeQueryLayou
 	return ql, ql.para != nil
 }
 
-func (w *Window) buildQueryLayoutFromCache(ec *editableCold, state *TextFieldState, ql imeQueryLayout, localContentRect Rect) imeQueryLayout {
+// refreshIMEQueryScrollX replaces the committed scroll of a main-tree layout
+// with the one the next frame settles on when any input to the single-line
+// scroll changed since the frame that resolved ec.
+func refreshIMEQueryScrollX(ec *editableCold, state *TextFieldState, ql imeQueryLayout, localContentRect Rect, activeFocus bool) imeQueryLayout {
+	if ql.multi || ql.comp != nil {
+		return ql
+	}
+	sig := &ec.resolvedSig
+	if !ec.resolved ||
+		sig.activeFocus != activeFocus ||
+		sig.textRev != state.textRev ||
+		sig.sel != state.sel ||
+		sig.aff != state.affinity ||
+		sig.contentW != localContentRect.Width ||
+		sig.textAlign != ec.textAlign {
+		ql.scrollX = imeQueryScrollX(ec, state, ql, ec.committedScrollX, localContentRect, activeFocus)
+	}
+	return ql
+}
+
+func (w *Window) buildQueryLayoutFromCache(ec *editableCold, state *TextFieldState, ql imeQueryLayout, localContentRect Rect, activeFocus bool) imeQueryLayout {
 	qc := &w.ime.queryCache
 	ql.doc, ql.para, ql.breakMap, ql.blocks = qc.doc, qc.para, qc.breakMap, qc.blocks
 	baseScrollX := ec.committedScrollX
 	if ql.comp != nil && ec.preedit.matchesBase(state) {
 		baseScrollX = ec.preedit.committedScrollX
 	}
-	ql.scrollX = w.imeQueryScrollX(ec, state, ql, baseScrollX, localContentRect)
+	ql.scrollX = imeQueryScrollX(ec, state, ql, baseScrollX, localContentRect, activeFocus)
 	return ql
 }
 
 // imeQueryScrollX returns the horizontal scroll the next frame settles on for
 // the current caret of ql's single-line layout, starting from baseScrollX.
-// Admission reads effectiveActive; geometry reads w.active, the state on screen.
-func (w *Window) imeQueryScrollX(ec *editableCold, state *TextFieldState, ql imeQueryLayout, baseScrollX float32, localContentRect Rect) float32 {
+// Admission reads effectiveActive; geometry reads w.active, the state on screen,
+// so activeFocus must match the one caretRectForLayout anchors the line with.
+func imeQueryScrollX(ec *editableCold, state *TextFieldState, ql imeQueryLayout, baseScrollX float32, localContentRect Rect, activeFocus bool) float32 {
 	if ql.multi || ql.para == nil || len(ql.para.Lines) == 0 {
 		return 0
 	}
@@ -2218,7 +2241,7 @@ func (w *Window) imeQueryScrollX(ec *editableCold, state *TextFieldState, ql ime
 		localContentRect,
 		ql.scale,
 		ec.textAlign,
-		w.active,
+		activeFocus,
 		false,
 		ec.redacted,
 	)

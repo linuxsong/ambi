@@ -1055,6 +1055,61 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 	if nanMetrics.fits(1) || !nanMetrics.reachesOrOverflows(1) {
 		t.Fatalf("NaN fail-closed check failed: fits=%v reaches=%v", nanMetrics.fits(1), nanMetrics.reachesOrOverflows(1))
 	}
+
+	// 11. R3c regressions: Shewchuk expansion exact residual ordering & extreme-finite 1e308 percent refine.
+	// 11a. Road 1 counterexample: tiny low-limb difference below Neumaier precision.
+	if got := cmpExactProd(100, 1, 0x1.8000000000002p-54, 1, 0x1.8000000000003p-54, 100); got != -1 {
+		t.Fatalf("cmpExactProd R3c road1 counterexample = %d, want -1", got)
+	}
+	// Construct corresponding autoRepeatMinDoOverflow style with two single percent components differing at bit -54.
+	lowLimbStyle := DefaultStyle()
+	lowLimbStyle.Display = DisplayGrid
+	lowLimbStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(99)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(0.01)),
+	)
+	if llReps, _ := computeExplicitGridSizeInAxis(&lowLimbStyle, some(1+0x1.8000000000003p-54), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1); llReps != 2 {
+		t.Fatalf("autoRepeatMinDoOverflow low-limb exact boundary got %d, want 2", llReps)
+	}
+
+	// 11b. Road 2 counterexample: bLo > cLo by 1 ULP near 1e-16 and exact equality.
+	bLoR2 := math.Nextafter(math.Nextafter(1e-16, math.Inf(1)), math.Inf(1))
+	cLoR2 := math.Nextafter(1e-16, math.Inf(1))
+	if got := cmpExactProd(100, 1, bLoR2, 1, cLoR2, 100); got != 1 {
+		t.Fatalf("cmpExactProd R3c road2 counterexample = %d, want 1", got)
+	}
+	if got := cmpExactProd(100, 1, bLoR2, 1, bLoR2, 100); got != 0 {
+		t.Fatalf("cmpExactProd R3c exact equality = %d, want 0", got)
+	}
+	// Verify general factor, negative sign, and zero fast paths on cmpExactProd.
+	if got := cmpExactProd(3, 1, 0x1p-60, 1.5, 0, 2); got != 1 {
+		t.Fatalf("cmpExactProd general factor = %d, want 1", got)
+	}
+	if got := cmpExactProd(-100, 1, bLoR2, 1, cLoR2, 100); got != -1 || cmpExactProd(100, 0, 0, 1, 0, 2) != -1 {
+		t.Fatalf("cmpExactProd sign/zero checks failed")
+	}
+
+	// 11c. Finite large container (1e308) with 50% auto-fill must trigger fallback in resolvedParts and yield 2 reps.
+	bigPctStyle := DefaultStyle()
+	bigPctStyle.Display = DisplayGrid
+	bigPctStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateRepeat(RepeatAutoFill(), TrackPercent(50)),
+	)
+	for _, strat := range []autoRepeatStrategy{autoRepeatMaxDoNotOverflow, autoRepeatMinDoOverflow} {
+		if reps, cols := computeExplicitGridSizeInAxis(&bigPctStyle, some(1e308), strat, absoluteAxisHorizontal, 1); reps != 2 || cols != 2 {
+			t.Fatalf("1e308 50%% auto-fill strat=%v got reps=%d cols=%d, want 2/2", strat, reps, cols)
+		}
+	}
+	// Also cover non-finite perRepTotalSpace positive-step fallback in computeAutoRepeatRepetitions.
+	overflowStepStyle := DefaultStyle()
+	overflowStepStyle.Display = DisplayGrid
+	overflowStepStyle.Gap.Width = Length(1e8)
+	overflowStepStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(1e8)),
+	)
+	if osReps, _ := computeExplicitGridSizeInAxis(&overflowStepStyle, some(1.5e308), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e300); osReps != 1 {
+		t.Fatalf("overflow perRepTotalSpace positive step fallback: got reps=%d, want 1", osReps)
+	}
 }
 
 func verifyStructBitEqLeaves[T any](t *testing.T, name string, root, cur reflect.Value, path string, eq func(*T, *T) bool) int {

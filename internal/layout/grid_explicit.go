@@ -90,10 +90,36 @@ func gridTwoSum(a, b float64) (float64, float64) {
 }
 
 func resolvedParts(l, lc, p, pc, innerSize float64) float64 {
-	if p == 0 && pc == 0 {
+	pp := p + pc
+	if pp == 0 {
 		return l + lc
 	}
-	return (l + lc) + (innerSize*(p+pc))/100
+	pTerm := (innerSize * pp) / 100
+	if !isFinite64(pTerm) && isFinite64(innerSize) && isFinite64(pp) {
+		pTerm = (innerSize / 100) * pp
+	}
+	return (l + lc) + pTerm
+}
+
+func gridExpandAdd(e *[8]float64, n int, x float64) int {
+	if x == 0 {
+		return n
+	}
+	q := x
+	out := 0
+	for i := range n {
+		s, err := gridTwoSum(q, e[i])
+		if err != 0 {
+			e[out] = err
+			out++
+		}
+		q = s
+	}
+	if q != 0 {
+		e[out] = q
+		out++
+	}
+	return out
 }
 
 func cmpF64Ordered(a, b float64) int {
@@ -122,14 +148,26 @@ func cmpScaledSterbenz(a, bHi, bLo, c, cLo, d float64) int {
 	if 0.5*math.Abs(ab) > math.Abs(cd) || 0.5*math.Abs(cd) > math.Abs(ab) {
 		return cmpF64Ordered(ab, cd)
 	}
-	diff := ab - cd
 	e1 := math.FMA(a, bHi, -ab)
+	pLo1 := a * bLo
+	eLo1 := math.FMA(a, bLo, -pLo1)
 	e2 := math.FMA(c, d, -cd)
-	sum, comp := gridNeumaierAdd(diff, 0, e1)
-	sum, comp = gridNeumaierAdd(sum, comp, a*bLo)
-	sum, comp = gridNeumaierAdd(sum, comp, -e2)
-	sum, comp = gridNeumaierAdd(sum, comp, -(cLo * d))
-	return cmpF64Ordered(sum+comp, 0)
+	pLo2 := cLo * d
+	eLo2 := math.FMA(cLo, d, -pLo2)
+
+	var exp [8]float64
+	n := 0
+	n = gridExpandAdd(&exp, n, ab-cd)
+	n = gridExpandAdd(&exp, n, e1)
+	n = gridExpandAdd(&exp, n, pLo1)
+	n = gridExpandAdd(&exp, n, eLo1)
+	n = gridExpandAdd(&exp, n, -e2)
+	n = gridExpandAdd(&exp, n, -pLo2)
+	n = gridExpandAdd(&exp, n, -eLo2)
+	if n == 0 {
+		return 0
+	}
+	return cmpF64Ordered(exp[n-1], 0)
 }
 
 // cmpExactProd compares a*(bHi+bLo) against (c+cLo)*d for finite inputs without
@@ -147,7 +185,9 @@ func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
 	}
 	ab := a * bHi
 	cd := c * d
-	if isFinite64(ab) && isFinite64(cd) && math.Abs(ab) >= 0x1p-900 && math.Abs(cd) >= 0x1p-900 {
+	noSubnormal := isFinite64(ab) && isFinite64(cd) && math.Abs(ab) >= 0x1p-900 && math.Abs(cd) >= 0x1p-900 &&
+		(bLo == 0 || math.Abs(a*bLo) >= 0x1p-900) && (cLo == 0 || math.Abs(cLo*d) >= 0x1p-900)
+	if noSubnormal {
 		return cmpScaledSterbenz(a, bHi, bLo, c, cLo, d)
 	}
 	ma, ea := math.Frexp(a)
@@ -527,8 +567,16 @@ func computeAutoRepeatRepetitions(
 	perRepTotalSpace := perRepetitionUsed + float64(repTrackCount)*gapSize
 
 	numRepetitions := min(initialAutoRepeatEstimate(strategy, (remaining-firstRepUsed)/perRepTotalSpace), maxReps)
-	if innerSize > 0 && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
-		numRepetitions = refineAutoRepeatCount(strategy, numRepetitions, maxReps, metrics)
+	if innerSize > 0 {
+		if perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
+			numRepetitions = refineAutoRepeatCount(strategy, numRepetitions, maxReps, metrics)
+		} else {
+			hasPosStep := (metrics.perRepL+metrics.perRepLC)+float64(repTrackCount)*gapL > 0 ||
+				(metrics.perRepP+metrics.perRepPC)+float64(repTrackCount)*gapP > 0
+			if hasPosStep {
+				numRepetitions = refineAutoRepeatCount(strategy, 1, maxReps, metrics)
+			}
+		}
 	}
 	return min(numRepetitions, maxReps)
 }

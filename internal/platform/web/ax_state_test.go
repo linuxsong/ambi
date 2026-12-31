@@ -1488,10 +1488,24 @@ func TestAXSemanticDisabledFocusAndProxyMatrix(t *testing.T) {
 		t.Fatal("proxy phys-dis AXActionFocus must be rejected")
 	}
 	sTblDis, eTblDis, uTblDis := makeTable(true, true, []string{"focus"})
-	if uTblDis.focusable {
-		t.Fatalf("physically disabled table without own focus action must not become focusable via proxy: %+v", uTblDis)
+	if !uTblDis.focusable {
+		t.Fatalf("disabled table with semantically disabled focusable proxy must be focusable: %+v", uTblDis)
 	}
-	if _, _, ok := sTblDis.resolveAction(eTblDis.id, eTblDis.actionEpoch, AXActionFocus); ok {
-		t.Fatal("disabled table AXActionFocus must not delegate to proxy")
+	if id, act, ok := sTblDis.resolveAction(eTblDis.id, eTblDis.actionEpoch, AXActionFocus); !ok || id != "dl" || act != "focus" {
+		t.Fatalf("disabled table proxy AXActionFocus = (%q, %q, %v), want (dl, focus, true)", id, act, ok)
+	}
+	sProxyEnabled, eProxyEnabled, uProxyEnabled := makeTable(true, false, []string{"focus"})
+	if !uProxyEnabled.focusable {
+		t.Fatalf("disabled table with enabled focusable proxy must be focusable: %+v", uProxyEnabled)
+	}
+	if id, act, ok := sProxyEnabled.resolveAction(eProxyEnabled.id, eProxyEnabled.actionEpoch, AXActionFocus); !ok || id != "dl" || act != "focus" {
+		t.Fatalf("enabled proxy AXActionFocus = (%q, %q, %v), want (dl, focus, true)", id, act, ok)
+	}
+	sBothPhys, eBothPhys, uBothPhys := makeTable(true, true, nil)
+	if uBothPhys.focusable {
+		t.Fatalf("physically disabled table and proxy must not be focusable: %+v", uBothPhys)
+	}
+	if _, _, ok := sBothPhys.resolveAction(eBothPhys.id, eBothPhys.actionEpoch, AXActionFocus); ok {
+		t.Fatal("physically disabled table and proxy AXActionFocus must be rejected")
 	}
 }

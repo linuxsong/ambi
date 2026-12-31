@@ -1403,7 +1403,7 @@ func TestTimeFieldPerformActionSetValueReceipt(t *testing.T) {
 		dev.WithSize(320, 120),
 		dev.WithManualClock(),
 	)
-	defer h.Close()
+	t.Cleanup(h.Close)
 
 	h.Settle()
 	if h.PerformAction("tf", "set_value", "99:99") {
@@ -1427,4 +1427,76 @@ func TestTimeFieldPerformActionSetValueReceipt(t *testing.T) {
 	if got := val.Peek().String(); got != "09:30:00" {
 		t.Fatalf("committed time after hour set_value = %q, want 09:30:00", got)
 	}
+
+	t.Run("segment_respects_field_range", func(t *testing.T) {
+		t.Parallel()
+
+		constrainedVal := core.NewState(calendar.TimeOf(10, 0, 0))
+		changes := 0
+		constrained := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(constrainedVal.Get(cx)).
+					ID("tf").
+					HourCycle(core.HourCycle24).
+					Min(calendar.TimeOf(9, 0, 0)).
+					Max(calendar.TimeOf(17, 0, 0)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+						changes++
+						constrainedVal.Set(next)
+					}).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer constrained.Close()
+
+		constrained.Settle()
+		if constrained.PerformAction("tf/hour", "set_value", "08") {
+			t.Fatal("out-of-range segment set_value(08) must return false")
+		}
+		if got := constrainedVal.Peek().String(); got != "10:00:00" {
+			t.Fatalf("out-of-range segment set_value committed %q, want 10:00:00", got)
+		}
+		if changes != 0 {
+			t.Fatalf("out-of-range segment set_value triggered %d OnChange calls", changes)
+		}
+		if ax := constrained.AccessibilityTree().Find("tf"); ax == nil || ax.Invalid {
+			t.Fatalf("out-of-range segment set_value AX Invalid = %v, want false", ax != nil && ax.Invalid)
+		}
+		if !constrained.PerformAction("tf/hour", "set_value", "11") {
+			t.Fatal("in-range segment set_value(11) must return true")
+		}
+		if got := constrainedVal.Peek().String(); got != "11:00:00" {
+			t.Fatalf("in-range segment set_value committed %q, want 11:00:00", got)
+		}
+	})
+
+	t.Run("blank_partial_draft", func(t *testing.T) {
+		t.Parallel()
+
+		blankVal := core.NewState(calendar.TimeOfDay{})
+		blank := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(blankVal.Get(cx)).
+					ID("tf").
+					HourCycle(core.HourCycle24).
+					Min(calendar.TimeOf(9, 0, 0)).
+					Max(calendar.TimeOf(17, 0, 0)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { blankVal.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer blank.Close()
+
+		blank.Settle()
+		if !blank.PerformAction("tf/hour", "set_value", "08") {
+			t.Fatal("blank partial segment set_value(08) must return true")
+		}
+		if !blankVal.Peek().IsZero() {
+			t.Fatalf("blank partial segment set_value committed %q, want empty", blankVal.Peek().String())
+		}
+	})
 }

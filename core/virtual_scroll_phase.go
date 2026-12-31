@@ -83,7 +83,7 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 		return false
 	}
 	hasContainers := p.tree.virtualScrollCount > 0
-	if !hasContainers {
+	if !hasContainers && p.tree.layoutBuilderCount == 0 {
 		p.clearStalePostLayoutDirtyWhenEmpty(layerID)
 	}
 	hasCmds := st != nil && st.scrollBatch.hasUnconsumed()
@@ -251,6 +251,10 @@ func clearAllPostLayoutDirtyInScope(n *RenderNode, isOverlayRoot bool) {
 		if isStoppedLayerNode(ch) {
 			continue
 		}
+		if ch.kind == kindVirtualScroll {
+			ch.dirty &^= dirtyPostLayout | subDirtyPostLayout
+			continue
+		}
 		clearAllPostLayoutDirtyInScope(ch, false)
 	}
 }
@@ -348,6 +352,9 @@ func virtualScrollMountedRowsHaveLocalWork(t *treeStore, vc *virtualScrollCold) 
 			return true
 		}
 		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
+			return true
+		}
+		if rowSubtreeHasPendingLBWork(t, rowNode) {
 			return true
 		}
 	}

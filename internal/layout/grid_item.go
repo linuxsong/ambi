@@ -3,8 +3,8 @@
 package layout
 
 type knownDimensionsCacheEntry struct {
-	gridAreaSize    Size[optF32]
-	knownDimensions Size[optF32]
+	gridAreaSize    Size[optF64]
+	knownDimensions Size[optF64]
 }
 
 // gridItem represents a single in-flow grid child during layout.
@@ -20,7 +20,7 @@ type gridItem struct {
 	size        Size[Dimension]
 	minSize     Size[Dimension]
 	maxSize     Size[Dimension]
-	aspectRatio optF32
+	aspectRatio optF64
 	padding     Rect[Dimension]
 	border      Rect[Dimension]
 	margin      Rect[Dimension]
@@ -28,8 +28,8 @@ type gridItem struct {
 
 	alignSelf         AlignItems
 	justifySelf       AlignItems
-	marginBoxBaseline float32
-	baselineShim      float32
+	marginBoxBaseline float64
+	baselineShim      float64
 
 	rowIndexes             line[uint16]
 	columnIndexes          line[uint16]
@@ -39,12 +39,12 @@ type gridItem struct {
 	crossesIntrinsicColumn bool
 
 	hasGridAreaSizeCache        bool
-	gridAreaSizeCache           Size[optF32]
+	gridAreaSizeCache           Size[optF64]
 	hasKnownDimensionsCache     bool
 	knownDimensionsCache        knownDimensionsCacheEntry
-	minContentContributionCache Size[optF32]
-	minimumContributionCache    Size[optF32]
-	maxContentContributionCache Size[optF32]
+	minContentContributionCache Size[optF64]
+	minimumContributionCache    Size[optF64]
+	maxContentContributionCache Size[optF64]
 }
 
 func newGridItem(node NodeID, s *Style, parentAlignItems, parentJustifyItems AlignItems, sourceOrder uint16) gridItem {
@@ -140,37 +140,37 @@ func (it *gridItem) crossesIntrinsicTrack(axis abstractAxis) bool {
 	return it.crossesIntrinsicRow
 }
 
-func (it *gridItem) spannedTrackLimit(axis abstractAxis, axisTracks []gridTrack, axisParentSize optF32) optF32 {
+func (it *gridItem) spannedTrackLimit(axis abstractAxis, axisTracks []gridTrack, axisParentSize optF64, effScale float64) optF64 {
 	lo, hi := it.trackRangeExcludingLines(axis)
-	var sum float32
+	var sum float64
 	for i := lo; i < hi; i++ {
-		limit := axisTracks[i].maxTrackSizingFunction.definiteLimit(axisParentSize)
+		limit := axisTracks[i].maxTrackSizingFunction.definiteLimit(axisParentSize, effScale)
 		if limit.isNone() {
 			return none
 		}
-		sum += float32(limit)
+		sum += float64(limit)
 	}
 	return some(sum)
 }
 
-func (it *gridItem) spannedFixedTrackLimit(axis abstractAxis, axisTracks []gridTrack, axisParentSize optF32) optF32 {
+func (it *gridItem) spannedFixedTrackLimit(axis abstractAxis, axisTracks []gridTrack, axisParentSize optF64, effScale float64) optF64 {
 	lo, hi := it.trackRangeExcludingLines(axis)
-	var sum float32
+	var sum float64
 	for i := lo; i < hi; i++ {
-		val := axisTracks[i].maxTrackSizingFunction.definiteValue(axisParentSize)
+		val := axisTracks[i].maxTrackSizingFunction.definiteValue(axisParentSize, effScale)
 		if val.isNone() {
 			return none
 		}
-		sum += float32(val)
+		sum += float64(val)
 	}
 	return some(sum)
 }
 
-func (it *gridItem) knownDimensionsCached(gridAreaSize Size[optF32], scale float32) Size[optF32] {
+func (it *gridItem) knownDimensionsCached(gridAreaSize Size[optF64], effScale float64, roundScale float32) Size[optF64] {
 	if it.hasKnownDimensionsCache && optSizeEq(it.knownDimensionsCache.gridAreaSize, gridAreaSize) {
 		return it.knownDimensionsCache.knownDimensions
 	}
-	kd, _, _, _ := it.gridConstraints(gridAreaSize, scale, nil)
+	kd, _, _, _ := it.gridConstraints(gridAreaSize, effScale, roundScale, nil)
 	it.knownDimensionsCache = knownDimensionsCacheEntry{
 		gridAreaSize:    gridAreaSize,
 		knownDimensions: kd,
@@ -183,19 +183,20 @@ func (it *gridItem) gridAreaSize(
 	axis abstractAxis,
 	axisTracks []gridTrack,
 	otherAxisTracks []gridTrack,
-	availableSpace Size[optF32],
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
-) Size[optF32] {
-	var size Size[optF32] = sizeNone
+	availableSpace Size[optF64],
+	estimateMode trackEstimateMode,
+	effScale float64,
+) Size[optF64] {
+	size := sizeNone
 
 	lo, hi := it.trackRangeExcludingLines(axis)
-	var axisSum float32
+	var axisSum float64
 	axisKnown := true
 	parentAxisSpace := availableSpace.getAbstract(axis)
 	for i := lo; i < hi; i++ {
 		tr := &axisTracks[i]
-		minSz := tr.minTrackSizingFunction.definiteValue(parentAxisSpace)
-		maxSz := tr.maxTrackSizingFunction.definiteValue(parentAxisSpace)
+		minSz := tr.minTrackSizingFunction.definiteValue(parentAxisSpace, effScale)
+		maxSz := tr.maxTrackSizingFunction.definiteValue(parentAxisSpace, effScale)
 		if minSz.isNone() || maxSz.isNone() || minSz != maxSz {
 			axisKnown = false
 			break
@@ -208,17 +209,17 @@ func (it *gridItem) gridAreaSize(
 
 	other := axis.other()
 	olo, ohi := it.trackRangeExcludingLines(other)
-	var otherSum float32
+	var otherSum float64
 	otherKnown := true
 	parentOtherSpace := availableSpace.getAbstract(other)
 	for i := olo; i < ohi; i++ {
 		tr := &otherAxisTracks[i]
-		est := getTrackSizeEstimate(tr, parentOtherSpace)
+		est := estimateMode.estimate(tr, parentOtherSpace, effScale)
 		if est.isNone() {
 			otherKnown = false
 			break
 		}
-		otherSum += float32(est) + tr.contentAlignmentAdjustment
+		otherSum += float64(est) + tr.contentAlignmentAdjustment
 	}
 	if otherKnown {
 		size.setAbstract(other, some(otherSum))
@@ -231,113 +232,117 @@ func (it *gridItem) gridAreaSizeCached(
 	axis abstractAxis,
 	axisTracks []gridTrack,
 	otherAxisTracks []gridTrack,
-	availableSpace Size[optF32],
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
-) Size[optF32] {
+	availableSpace Size[optF64],
+	estimateMode trackEstimateMode,
+	effScale float64,
+) Size[optF64] {
 	if it.hasGridAreaSizeCache {
 		return it.gridAreaSizeCache
 	}
-	sz := it.gridAreaSize(axis, axisTracks, otherAxisTracks, availableSpace, getTrackSizeEstimate)
+	sz := it.gridAreaSize(axis, axisTracks, otherAxisTracks, availableSpace, estimateMode, effScale)
 	it.gridAreaSizeCache = sz
 	it.hasGridAreaSizeCache = true
 	return sz
 }
 
-func (it *gridItem) marginsAxisSumsWithBaselineShims(innerNodeWidth optF32) Size[float32] {
-	return sumAxes(Rect[float32]{
-		Left:   it.margin.Left.resolveOrZero(innerNodeWidth),
-		Right:  it.margin.Right.resolveOrZero(innerNodeWidth),
-		Top:    it.margin.Top.resolveOrZero(innerNodeWidth) + it.baselineShim,
-		Bottom: it.margin.Bottom.resolveOrZero(innerNodeWidth),
+func (it *gridItem) marginsAxisSumsWithBaselineShims(innerNodeWidth optF64, effScale float64) Size[float64] {
+	return sumAxes(Rect[float64]{
+		Left:   it.margin.Left.resolveOrZero(innerNodeWidth, effScale),
+		Right:  it.margin.Right.resolveOrZero(innerNodeWidth, effScale),
+		Top:    it.margin.Top.resolveOrZero(innerNodeWidth, effScale) + it.baselineShim,
+		Bottom: it.margin.Bottom.resolveOrZero(innerNodeWidth, effScale),
 	})
 }
 
-func (it *gridItem) availableSpaceMinusMargins(gridAreaSize, availableSpace Size[optF32]) Size[optF32] {
+func (it *gridItem) availableSpaceMinusMargins(gridAreaSize, availableSpace Size[optF64], effScale float64) Size[optF64] {
 	if availableSpace.Width.isNone() && availableSpace.Height.isNone() {
 		return availableSpace
 	}
-	margin := resolveRectOrZero(it.margin, gridAreaSize.Width)
-	return Size[optF32]{
+	margin := resolveRectOrZero(it.margin, gridAreaSize.Width, effScale)
+	return Size[optF64]{
 		Width:  availableSpace.Width.maybeSub(some(horizontalAxisSum(margin))).maybeMax(some(0)),
 		Height: availableSpace.Height.maybeSub(some(verticalAxisSum(margin) + it.baselineShim)).maybeMax(some(0)),
 	}
 }
 
-func (it *gridItem) minContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
-	known := it.knownDimensionsCached(gridAreaSize, tree.activeRoundingScale)
+func (it *gridItem) minContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {
+	effScale := tree.effScale()
+	known := it.knownDimensionsCached(gridAreaSize, effScale, tree.activeRoundingScale)
 	if sz := known.getAbstract(axis); sz.isSome() {
-		return float32(sz)
+		return float64(sz)
 	}
-	availMinusMargins := it.availableSpaceMinusMargins(gridAreaSize, availableSpace)
-	avail := Size[AvailableSpace]{
+	availMinusMargins := it.availableSpaceMinusMargins(gridAreaSize, availableSpace, effScale)
+	avail := Size[availableSpace64]{
 		Width:  optIntoAvailableMinContent(availMinusMargins.Width),
 		Height: optIntoAvailableMinContent(availMinusMargins.Height),
 	}
 	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive())
 }
 
-func (it *gridItem) minContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
+func (it *gridItem) minContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {
 	if cached := it.minContentContributionCache.getAbstract(axis); cached.isSome() {
-		return float32(cached)
+		return float64(cached)
 	}
 	sz := it.minContentContribution(axis, tree, gridAreaSize, availableSpace)
 	it.minContentContributionCache.setAbstract(axis, some(sz))
 	return sz
 }
 
-func (it *gridItem) maxContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
-	known := it.knownDimensionsCached(gridAreaSize, tree.activeRoundingScale)
+func (it *gridItem) maxContentContribution(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {
+	effScale := tree.effScale()
+	known := it.knownDimensionsCached(gridAreaSize, effScale, tree.activeRoundingScale)
 	if sz := known.getAbstract(axis); sz.isSome() {
-		return float32(sz)
+		return float64(sz)
 	}
-	availMinusMargins := it.availableSpaceMinusMargins(gridAreaSize, availableSpace)
-	avail := Size[AvailableSpace]{
+	availMinusMargins := it.availableSpaceMinusMargins(gridAreaSize, availableSpace, effScale)
+	avail := Size[availableSpace64]{
 		Width:  optIntoAvailableMaxContent(availMinusMargins.Width),
 		Height: optIntoAvailableMaxContent(availMinusMargins.Height),
 	}
 	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive())
 }
 
-func (it *gridItem) maxContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF32]) float32 {
+func (it *gridItem) maxContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {
 	if cached := it.maxContentContributionCache.getAbstract(axis); cached.isSome() {
-		return float32(cached)
+		return float64(cached)
 	}
 	sz := it.maxContentContribution(axis, tree, gridAreaSize, availableSpace)
 	it.maxContentContributionCache.setAbstract(axis, some(sz))
 	return sz
 }
 
-func (it *gridItem) minimumContribution(tree *Tree, axis abstractAxis, axisTracks []gridTrack, gridAreaSize, innerNodeSize Size[optF32]) float32 {
-	padding := resolveRectOrZero(it.padding, gridAreaSize.Width)
+func (it *gridItem) minimumContribution(tree *Tree, axis abstractAxis, axisTracks []gridTrack, gridAreaSize, innerNodeSize Size[optF64]) float64 {
+	effScale := tree.effScale()
+	padding := resolveRectOrZero(it.padding, gridAreaSize.Width, effScale)
 	border, _ := resolveBorder(it.border, gridAreaSize.Width, tree.activeRoundingScale)
 	paddingBorderSize := sumAxes(rectAdd(padding, border))
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if it.boxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSize
 	}
 
-	resolvedSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.size, gridAreaSize), it.aspectRatio), optSize(boxSizingAdjustment))
+	resolvedSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.size, gridAreaSize, effScale), it.aspectRatio, effScale), optSize(boxSizingAdjustment))
 	if sz := resolvedSize.getAbstract(axis); sz.isSome() {
 		minDim := it.minSize.getAbstract(axis)
 		maxDim := it.maxSize.getAbstract(axis)
 		if minDim.IsAuto() && maxDim.IsAuto() {
-			return float32(sz)
+			return float64(sz)
 		}
 		basis := gridAreaSize.getAbstract(axis)
 		adj := some(boxSizingAdjustment.getAbstract(axis))
-		minSz := minDim.maybeResolve(basis).maybeAdd(adj)
-		maxSz := maxDim.maybeResolve(basis).maybeAdd(adj)
-		return maybeClampF(float32(sz), minSz, maxSz)
+		minSz := minDim.maybeResolve(basis, effScale).maybeAdd(adj)
+		maxSz := maxDim.maybeResolve(basis, effScale).maybeAdd(adj)
+		return maybeClampF(float64(sz), minSz, maxSz)
 	}
 
-	zeroSize := Size[optF32]{Width: some(gridAreaSize.Width.unwrapOr(0)), Height: some(gridAreaSize.Height.unwrapOr(0))}
-	resolvedMin := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.minSize, zeroSize), it.aspectRatio), optSize(boxSizingAdjustment))
+	zeroSize := Size[optF64]{Width: some(gridAreaSize.Width.unwrapOr(0)), Height: some(gridAreaSize.Height.unwrapOr(0))}
+	resolvedMin := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.minSize, zeroSize, effScale), it.aspectRatio, effScale), optSize(boxSizingAdjustment))
 	if sz := resolvedMin.getAbstract(axis); sz.isSome() {
-		return float32(sz)
+		return float64(sz)
 	}
 
 	if autoMin := it.overflow.getAbs(axis.asAbsNaive()).maybeIntoAutomaticMinSize(); autoMin.isSome() {
-		return float32(autoMin)
+		return float64(autoMin)
 	}
 
 	// Automatic minimum size: https://www.w3.org/TR/css-grid-1/#min-size-auto
@@ -356,34 +361,34 @@ func (it *gridItem) minimumContribution(tree *Tree, axis abstractAxis, axisTrack
 	onlySpanOneTrack := hi-lo == 1
 	if spansAutoMinTrack && (onlySpanOneTrack || !spansFlexTrack) {
 		minContrib := it.minContentContributionCached(axis, tree, gridAreaSize, gridAreaSize)
-		limit := it.spannedFixedTrackLimit(axis, axisTracks, parentAxisSpace)
+		limit := it.spannedFixedTrackLimit(axis, axisTracks, parentAxisSpace, effScale)
 		if limit.isSome() {
-			return f32Min(minContrib, f32Max(float32(limit), paddingBorderSize.getAbstract(axis)))
+			return f64Min(minContrib, f64Max(float64(limit), paddingBorderSize.getAbstract(axis)))
 		}
 		return minContrib
 	}
 	return 0
 }
 
-func (it *gridItem) minimumContributionCached(tree *Tree, axis abstractAxis, axisTracks []gridTrack, gridAreaSize, innerNodeSize Size[optF32]) float32 {
+func (it *gridItem) minimumContributionCached(tree *Tree, axis abstractAxis, axisTracks []gridTrack, gridAreaSize, innerNodeSize Size[optF64]) float64 {
 	if cached := it.minimumContributionCache.getAbstract(axis); cached.isSome() {
-		return float32(cached)
+		return float64(cached)
 	}
 	sz := it.minimumContribution(tree, axis, axisTracks, gridAreaSize, innerNodeSize)
 	it.minimumContributionCache.setAbstract(axis, some(sz))
 	return sz
 }
 
-func optIntoAvailableMinContent(v optF32) AvailableSpace {
+func optIntoAvailableMinContent(v optF64) availableSpace64 {
 	if v.isSome() {
-		return Definite(float32(v))
+		return definite64(float64(v))
 	}
-	return MinContent()
+	return minContent64()
 }
 
-func optIntoAvailableMaxContent(v optF32) AvailableSpace {
+func optIntoAvailableMaxContent(v optF64) availableSpace64 {
 	if v.isSome() {
-		return Definite(float32(v))
+		return definite64(float64(v))
 	}
-	return MaxContent()
+	return maxContent64()
 }

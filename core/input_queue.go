@@ -796,6 +796,14 @@ func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool 
 				return true
 			}
 		}
+		if rowNode != nil && rowSubtreeHasPendingLBWork(t, rowNode) {
+			rowSubtreeEvaluateLBChecks(t, rowNode)
+			if !rowSubtreeHasPendingLBWork(t, rowNode) {
+				continue
+			}
+			t.markDirty(vsNode, dirtyPostLayout)
+			return true
+		}
 	}
 	return false
 }

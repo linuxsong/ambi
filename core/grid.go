@@ -116,11 +116,11 @@ func TrackPercent(percentValue float32) GridTrack {
 	if !isFinite(percentValue) || percentValue < 0 {
 		return invalidGridTrack(fmt.Sprintf("TrackPercent(%v): percentage must be finite and >= 0", percentValue))
 	}
-	frac := normFiniteZero(percentValue / 100)
+	pct := normFiniteZero(percentValue)
 	return GridTrack{
 		kind: gridTrackPercent,
-		min:  layout.MinTrackPercentFunc(frac),
-		max:  layout.MaxTrackPercentFunc(frac),
+		min:  layout.MinTrackPercentFunc(pct),
+		max:  layout.MaxTrackPercentFunc(pct),
 	}
 }
 
@@ -171,7 +171,7 @@ func TrackMinMax(minTrack, maxTrack GridTrack) GridTrack {
 		return invalidGridTrack(fmt.Sprintf("TrackMinMax: fixed min (%v) exceeds max (%v)", minFn.Value, maxFn.Value))
 	}
 	if minTrack.kind == gridTrackPercent && maxTrack.kind == gridTrackPercent && minFn.Value > maxFn.Value {
-		return invalidGridTrack(fmt.Sprintf("TrackMinMax: percent min (%v%%) exceeds max (%v%%)", minFn.Value*100, maxFn.Value*100))
+		return invalidGridTrack(fmt.Sprintf("TrackMinMax: percent min (%v%%) exceeds max (%v%%)", minFn.Value, maxFn.Value))
 	}
 	return GridTrack{kind: gridTrackMinMax, min: minFn, max: maxFn}
 }

@@ -162,6 +162,7 @@ func buildNextVirtualRowEntry(
 		entry.lastLayoutH = prevEntry.lastLayoutH
 		entry.lastPlacedX = prevEntry.lastPlacedX
 		entry.lastPlacedY = prevEntry.lastPlacedY
+		entry.lbLimitEpoch = prevEntry.lbLimitEpoch
 	}
 	return entry
 }
@@ -451,6 +452,12 @@ func (p *framePipeline) finalizeVirtualStep1LocalState(
 
 // --- Step 2: Standard Style / Layout / Place on Committed Rows (Zero outerSt) ---
 
+type virtualRowStep2Failure struct {
+	failedNodeID NodeID
+	caught       any
+	extraPurged  *purgedFaultMeta
+}
+
 func (p *framePipeline) runVirtualScrollStep2(
 	st *presentRestartState,
 	pass *vsDFSPassState,
@@ -476,13 +483,9 @@ func (p *framePipeline) runVirtualScrollStep2(
 			continue
 		}
 		item := &items[i]
-		rowChanged, rowPlaced, uncatchable, escapedErr := p.styleLayoutPlaceRowWithRecoveryStep2(st, ctx, item, rowNode, rowEntry)
-		if uncatchable != nil {
-			p.teardownCommittedContainer(st, pass, vsNode, vc, ctx.sc, uncatchable)
-			return false
-		}
-		if escapedErr != nil {
-			p.teardownCommittedContainer(st, pass, vsNode, vc, ctx.sc, escapedErr)
+		rowChanged, rowPlaced, failure := p.styleLayoutPlaceRowWithRecoveryStep2(st, ctx, item, rowNode, rowEntry)
+		if failure != nil {
+			p.teardownCommittedContainer(st, pass, vsNode, vc, ctx.sc, failure.caught, failure.extraPurged)
 			return false
 		}
 		if rowChanged {
@@ -518,24 +521,28 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 	item *virtualRowPlanItem,
 	rowNode *RenderNode,
 	dstEntry *virtualRowEntry,
-) (changed bool, placed bool, uncatchable any, escapedErr error) {
+) (changed bool, placed bool, failure *virtualRowStep2Failure) {
 	forceAfterRecovery := false
 	for {
 		var caught any
 		var iterChanged, iterPlaced bool
+		var iterFailure *virtualRowStep2Failure
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
 					caught = r
 				}
 			}()
-			iterChanged, iterPlaced = p.styleLayoutPlaceVirtualRow(st, ctx, item, rowNode, dstEntry, forceAfterRecovery)
+			iterChanged, iterPlaced, iterFailure = p.styleLayoutPlaceVirtualRow(st, ctx, item, rowNode, dstEntry, forceAfterRecovery)
 		}()
+		if iterFailure != nil {
+			return false, false, iterFailure
+		}
 		if caught == nil {
-			return changed || iterChanged, placed || iterPlaced, nil, nil
+			return changed || iterChanged, placed || iterPlaced, nil
 		}
 		if isUncatchablePanic(caught) {
-			return false, false, caught, nil
+			return false, false, &virtualRowStep2Failure{failedNodeID: rowNode.id, caught: caught}
 		}
 		failNode := rowNode
 		if pep, ok := caught.(phaseErrorPanic); ok {
@@ -543,9 +550,9 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 				failNode = resolved
 			}
 		}
-		recovered, esc := p.recoverInRowBoundaryStep2(st, ctx.vsNode, rowNode, failNode, recoveredToError(caught))
+		recovered, esc := p.recoverInRowBoundaryStep2(st, ctx.vsNode, rowNode, failNode, recoveredToError(caught), nil)
 		if !recovered {
-			return false, false, nil, esc
+			return false, false, &virtualRowStep2Failure{failedNodeID: failNode.id, caught: esc}
 		}
 		changed = true
 		forceAfterRecovery = true
@@ -559,6 +566,7 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 	rowNode *RenderNode,
 	startNode *RenderNode,
 	err error,
+	extraPurged *purgedFaultMeta,
 ) (recovered bool, escapedErr error) {
 	curNode := startNode
 	curErr := err
@@ -573,10 +581,11 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 			return false, p.collectFailedAncestors(bn.parentPtr, vsNode, routedErr)
 		}
 		p.frameRecoveryRounds++
-		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, st, nil)
+		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, st, extraPurged)
 		if fbErr == nil {
 			return true, nil
 		}
+		extraPurged = nil
 		curNode = bn.parentPtr
 		curErr = fbErr
 	}
@@ -608,7 +617,7 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 	rowNode *RenderNode,
 	dstEntry *virtualRowEntry,
 	forceAfterRecovery bool,
-) (changed bool, placed bool) {
+) (changed bool, placed bool, failure *virtualRowStep2Failure) {
 	needStyle := forceAfterRecovery ||
 		item.action != vBuildReuse ||
 		ctx.inhMask != 0 ||
@@ -635,6 +644,7 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 		ctx.placedChanged ||
 		ctx.originChanged ||
 		rowNode.dirty&(dirtyLayout|subDirtyLayout) != 0 ||
+		rowSubtreeHasPendingLBWork(p.tree, rowNode) ||
 		layoutBoxStale
 
 	rowLID := invalidLayoutID
@@ -642,18 +652,29 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 		rowLID = visRoot.layoutID
 	}
 	if needLayout {
-		rowLID = p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
-		if rowLID != invalidLayoutID {
-			avail := layout.Size[layout.AvailableSpace]{
-				Width:  layout.Definite(item.rowW),
-				Height: layout.Definite(item.rowH),
+		if rowSubtreeHasLB(rowNode) {
+			var compErr error
+			rowLID, failure, compErr = p.runVirtualRowLayoutWithBuilders(st, ctx, item, rowNode, dstEntry)
+			if failure != nil {
+				return false, false, failure
 			}
-			opts := layout.Options{
-				RoundingScale:  ctx.scale,
-				RoundingOrigin: layout.Point[float32]{X: item.rowX, Y: item.rowY},
+			if compErr != nil {
+				panic(compErr)
 			}
-			if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
-				panic(err)
+		} else {
+			rowLID = p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
+			if rowLID != invalidLayoutID {
+				avail := layout.Size[layout.AvailableSpace]{
+					Width:  layout.Definite(item.rowW),
+					Height: layout.Definite(item.rowH),
+				}
+				opts := layout.Options{
+					RoundingScale:  ctx.scale,
+					RoundingOrigin: layout.Point[float32]{X: item.rowX, Y: item.rowY},
+				}
+				if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
+					panic(err)
+				}
 			}
 		}
 		p.placeNode(rowNode, item.rowX, item.rowY, ctx.scale, false)
@@ -663,7 +684,57 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 	}
 
 	writeVirtualRowLayoutBox(dstEntry, visVisible, rowLID, needLayout, item)
-	return changed, placed
+	return changed, placed, nil
+}
+
+func (p *framePipeline) runVirtualRowLayoutWithBuilders(
+	st *presentRestartState,
+	ctx *virtualStep2Context,
+	item *virtualRowPlanItem,
+	rowNode *RenderNode,
+	dstEntry *virtualRowEntry,
+) (layout.NodeID, *virtualRowStep2Failure, error) {
+	var failure *virtualRowStep2Failure
+	var epoch uint64
+	limitEpoch := &epoch
+	if dstEntry != nil {
+		limitEpoch = &dstEntry.lbLimitEpoch
+	}
+	scope := lbScopeSpec{
+		kind:       lbScopeVirtualRow,
+		scopeID:    rowNode.id,
+		root:       rowNode,
+		limitEpoch: limitEpoch,
+		failure:    &failure,
+	}
+	res := p.runLayoutBuilderScopeLoop(scope, st, func() lbComputeOutcome {
+		rowLID := p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
+		if rowLID == invalidLayoutID {
+			return lbComputeOutcome{fbLID: invalidLayoutID}
+		}
+		avail := layout.Size[layout.AvailableSpace]{
+			Width:  layout.Definite(item.rowW),
+			Height: layout.Definite(item.rowH),
+		}
+		opts := layout.Options{
+			RoundingScale:  ctx.scale,
+			RoundingOrigin: layout.Point[float32]{X: item.rowX, Y: item.rowY},
+		}
+		if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
+			return lbComputeOutcome{fbLID: rowLID, compErr: err}
+		}
+		return lbComputeOutcome{fbLID: rowLID, computedVisible: true}
+	})
+	if failure != nil {
+		return invalidLayoutID, failure, nil
+	}
+	if res.needMainRestart {
+		return invalidLayoutID, &virtualRowStep2Failure{failedNodeID: rowNode.id, caught: errOverlayTopologyRestart}, nil
+	}
+	if res.fatalErr != nil {
+		return invalidLayoutID, nil, res.fatalErr
+	}
+	return res.fbLID, nil, res.compErr
 }
 
 func writeVirtualRowLayoutBox(
@@ -1034,6 +1105,7 @@ func (p *framePipeline) teardownCommittedContainer(
 	vc *virtualScrollCold,
 	sc *scrollCold,
 	caught any,
+	inheritedExtraPurged *purgedFaultMeta,
 ) {
 	t := p.tree
 	uncatchable := isUncatchablePanic(caught)
@@ -1050,6 +1122,7 @@ func (p *framePipeline) teardownCommittedContainer(
 	}
 	actuallyUnmounted := collectActuallyUnmountedOwned(vsNode, mountedRoots, vsNode.children)
 	extraPurged := p.consumeActuallyUnmountedForTeardown(st, vsNode, actuallyUnmounted, nil, uncatchable)
+	extraPurged = mergePurgedFaultMeta(extraPurged, inheritedExtraPurged)
 	p.resetFailedVirtualScrollContainer(st, vsNode, vc, sc, nil)
 	p.finalizeContainerEscapeRecovery(st, pass, vsNode, extraPurged, caught, uncatchable)
 }

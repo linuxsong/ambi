@@ -7,6 +7,8 @@
 
 package layout
 
+import "math"
+
 // flexItem holds the intermediate results of the flexbox algorithm for a
 // single item.
 type flexItem struct {
@@ -15,20 +17,20 @@ type flexItem struct {
 	order uint32
 
 	// size is the base size of the item.
-	size Size[optF32]
+	size Size[optF64]
 	// sizeStyle is the raw size style of the item.
 	sizeStyle Size[Dimension]
-	minSize   Size[optF32]
-	maxSize   Size[optF32]
+	minSize   Size[optF64]
+	maxSize   Size[optF64]
 	// aspectRatio is width / height (none if unset).
-	aspectRatio optF32
+	aspectRatio optF64
 	// alignSelf is the resolved cross-axis alignment of the item.
 	alignSelf AlignItems
 
 	overflow       Point[Overflow]
-	scrollbarWidth float32
-	flexShrink     float32
-	flexGrow       float32
+	scrollbarWidth float64
+	flexShrink     float64
+	flexGrow       float64
 	// flexBasisIsDefinite: the item's used flex basis is definite rather
 	// than derived from its content.
 	flexBasisIsDefinite bool
@@ -41,56 +43,57 @@ type flexItem struct {
 	ffFlags        uint8
 
 	// resolvedMinimumMainSize includes content-based automatic minimum sizes.
-	resolvedMinimumMainSize float32
-	autoMinUpperBound       float32
+	resolvedMinimumMainSize float64
+	autoMinUpperBound       float64
 	check                   flexItemCheck
 
 	// relativeInset is the position: relative offset, resolved in the
 	// container's coordinate space.
-	relativeInset Size[float32]
-	margin        Rect[float32]
+	relativeInset Size[float64]
+	margin        Rect[float64]
 	marginIsAuto  Rect[bool]
-	padding       Rect[float32]
-	border        Rect[float32]
+	padding       Rect[float64]
+	border        Rect[float64]
 	physBorder    Rect[int32]
 
-	flexBasis      float32
-	innerFlexBasis float32
-	violation      float32
+	flexBasis      float64
+	innerFlexBasis float64
+	violation      float64
 	frozen         bool
 
 	// contentFlexFraction is either the max- or min-content flex fraction.
 	// See https://www.w3.org/TR/css-flexbox-1/#intrinsic-main-sizes
-	contentFlexFraction float32
+	contentFlexFraction float64
 
-	hypotheticalInnerSize Size[float32]
-	hypotheticalOuterSize Size[float32]
-	targetSize            Size[float32]
-	outerTargetSize       Size[float32]
+	hypotheticalInnerSize Size[float64]
+	hypotheticalOuterSize Size[float64]
+	targetSize            Size[float64]
+	outerTargetSize       Size[float64]
 
 	// baseline is the position of the bottom edge of this item.
-	baseline float32
+	baseline float64
 
 	// offsetMain/offsetCross are the offsets from the item's natural flow
 	// position from relative positioning, alignment and justification.
-	offsetMain  float32
-	offsetCross float32
-
-	hasAutoMin         bool
-	basisFromContent   bool
-	hypRaisedByAutoMin bool
-	autoMinUsedInClamp bool
-	lineShrinking      bool
+	offsetMain  float64
+	offsetCross float64
 }
 
-const ffMainTargetDependsOnContent uint8 = 1 << 0
+const (
+	ffMainTargetDependsOnContent uint8 = 1 << 0
+	ffHasAutoMin                 uint8 = 1 << 1
+	ffBasisFromContent           uint8 = 1 << 2
+	ffHypRaisedByAutoMin         uint8 = 1 << 3
+	ffAutoMinUsedInClamp         uint8 = 1 << 4
+	ffLineShrinking              uint8 = 1 << 5
+)
 
 // boxSizingAdjustment is the size that the item's size styles exclude.
-func (it *flexItem) boxSizingAdjustment(style *Style) Size[float32] {
+func (it *flexItem) boxSizingAdjustment(style *Style) Size[float64] {
 	if style.BoxSizing == ContentBox {
 		return sumAxes(rectAdd(it.padding, it.border))
 	}
-	return Size[float32]{}
+	return Size[float64]{}
 }
 
 func (it *flexItem) isScrollContainer() bool {
@@ -115,8 +118,8 @@ func (it *flexItem) participatesInBaselineAlignment(dir FlexDirection) bool {
 // flexLine is a line of flex items.
 type flexLine struct {
 	items       []flexItem
-	crossSize   float32
-	offsetCross float32
+	crossSize   float64
+	offsetCross float64
 }
 
 // algoConstants holds values that are reused during the flexbox algorithm.
@@ -129,22 +132,22 @@ type algoConstants struct {
 	isWrapReverse   bool
 	toolbarOverflow bool
 
-	minSize Size[optF32]
-	maxSize Size[optF32]
-	border  Rect[float32]
+	minSize Size[optF64]
+	maxSize Size[optF64]
+	border  Rect[float64]
 	// contentBoxInset is padding + border + scrollbar gutter.
-	contentBoxInset   Rect[float32]
-	scrollbarGutter   Point[float32]
+	contentBoxInset   Rect[float64]
+	scrollbarGutter   Point[float64]
 	isScrollContainer bool
-	gap               Size[float32]
+	gap               Size[float64]
 	alignItems        AlignItems
 	alignContent      AlignContent
 	justifyContent    JustifyContent
 
 	// nodeOuterSize/nodeInnerSize are the border-box/content-box sizes of
 	// the node being laid out (if known).
-	nodeOuterSize Size[optF32]
-	nodeInnerSize Size[optF32]
+	nodeOuterSize Size[optF64]
+	nodeInnerSize Size[optF64]
 	// knownMainSizeIsDefinite is false when the parent imposes a main size
 	// that is derived from the node's own content.
 	// https://www.w3.org/TR/css-flexbox-1/#definite-sizes
@@ -155,8 +158,8 @@ type algoConstants struct {
 	// non-stretched items are fit-content sized into is definite.
 	crossAxisAvailableSpaceIsDefinite bool
 
-	containerSize      Size[float32]
-	innerContainerSize Size[float32]
+	containerSize      Size[float64]
+	innerContainerSize Size[float64]
 
 	innerFeedForward  feedForwardCtx
 	hasCollapsedItems bool
@@ -168,34 +171,35 @@ func (t *Tree) computeFlexboxLayout(node NodeID, inputs layoutInput) layoutOutpu
 	knownDimensions := inputs.knownDimensions
 	parentSize := inputs.parentSize
 	style := &t.nodes[node].style
+	effScale := t.effScale()
 
 	aspectRatio := style.aspectRatioOpt()
-	padding := resolveRectOrZero(style.Padding, parentSize.Width)
+	padding := resolveRectOrZero(style.Padding, parentSize.Width, effScale)
 	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if style.BoxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSum
 	}
 
-	minSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, parentSize), aspectRatio), optSize(boxSizingAdjustment))
-	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, parentSize), aspectRatio), optSize(boxSizingAdjustment))
+	minSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
+	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 	clampedStyleSize := sizeNone
 	if inputs.sizingMode == sizingModeInherentSize {
 		clampedStyleSize = sizeMaybeClamp(
-			sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.Size, parentSize), aspectRatio), optSize(boxSizingAdjustment)),
+			sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.Size, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
 			minSize, maxSize)
 	}
 
 	// If both min and max in an axis are set and max <= min then this
 	// determines the size in that axis.
-	minMaxDefinite := func(lo, hi optF32) optF32 {
+	minMaxDefinite := func(lo, hi optF64) optF64 {
 		if lo.isSome() && hi.isSome() && hi <= lo {
 			return lo
 		}
 		return none
 	}
-	minMaxDefiniteSize := Size[optF32]{
+	minMaxDefiniteSize := Size[optF64]{
 		Width:  minMaxDefinite(minSize.Width, maxSize.Width),
 		Height: minMaxDefinite(minSize.Height, maxSize.Height),
 	}
@@ -208,14 +212,14 @@ func (t *Tree) computeFlexboxLayout(node NodeID, inputs layoutInput) layoutOutpu
 	// size has been requested.
 	if inputs.runMode == runModeComputeSize {
 		if styledBasedKnownDimensions.Width.isSome() && styledBasedKnownDimensions.Height.isSome() {
-			return outputFromOuterSize(Size[float32]{
-				Width:  float32(styledBasedKnownDimensions.Width),
-				Height: float32(styledBasedKnownDimensions.Height),
+			return outputFromOuterSize(Size[float64]{
+				Width:  float64(styledBasedKnownDimensions.Width),
+				Height: float64(styledBasedKnownDimensions.Height),
 			})
 		}
 		// Also short-circuit if only the (known) width has been requested.
 		if inputs.axis == requestedAxisHorizontal && styledBasedKnownDimensions.Width.isSome() {
-			return outputFromOuterSize(Size[float32]{Width: float32(styledBasedKnownDimensions.Width)})
+			return outputFromOuterSize(Size[float64]{Width: float64(styledBasedKnownDimensions.Width)})
 		}
 	}
 
@@ -229,8 +233,8 @@ func (t *Tree) computeFlexboxLayout(node NodeID, inputs layoutInput) layoutOutpu
 
 	var innerFF feedForwardCtx
 	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && t.curFeedForward.valid {
-		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward)
-		innerFF = toInnerFeedForward(style, inputs, selfFF)
+		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward, t.effScale())
+		innerFF = toInnerFeedForward(style, inputs, selfFF, t.effScale())
 	}
 
 	inputs.knownDimensions = styledBasedKnownDimensions
@@ -289,8 +293,8 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 	// If the container size is undefined, determine the container's main
 	// size and then re-resolve gaps based on the newly determined size.
 	if innerMainSize := constants.nodeInnerSize.main(dir); innerMainSize.isSome() {
-		outerMainSize := float32(innerMainSize) + mainAxisSum(constants.contentBoxInset, dir)
-		constants.innerContainerSize.setMain(dir, float32(innerMainSize))
+		outerMainSize := float64(innerMainSize) + mainAxisSum(constants.contentBoxInset, dir)
+		constants.innerContainerSize.setMain(dir, float64(innerMainSize))
 		constants.containerSize.setMain(dir, outerMainSize)
 	} else {
 		// Sets constants.containerSize and constants.innerContainerSize.
@@ -301,7 +305,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 		// Re-resolve percentage gaps.
 		style := &t.nodes[node].style
 		innerContainerSize := constants.innerContainerSize.main(dir)
-		newGap := style.Gap.main(dir).maybeResolve(some(innerContainerSize)).unwrapOr(0)
+		newGap := style.Gap.main(dir).maybeResolve(some(innerContainerSize), t.effScale()).unwrapOr(0)
 		constants.gap.setMain(dir, newGap)
 	}
 
@@ -309,7 +313,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 	// done: nothing below changes it. This avoids measuring the cross size
 	// of every item.
 	if runMode == runModeComputeSize && dir.mainAxisIsRequestedAxis(inputs.axis) {
-		var size Size[float32]
+		var size Size[float64]
 		size.setMain(dir, constants.containerSize.main(dir))
 		return outputFromOuterSize(size)
 	}
@@ -369,7 +373,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 		firstVerticalBaseline = some(first.baseline)
 	}
 	if runMode == runModeBaseline {
-		return outputFromSizes(constants.containerSize, Rect[float32]{}, firstVerticalBaseline)
+		return outputFromSizes(constants.containerSize, Rect[float64]{}, firstVerticalBaseline)
 	}
 
 	// Collect the out-of-flow children; they are laid out by the
@@ -384,14 +388,15 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 	}
 	absolutePositionInset.Bottom += constants.scrollbarGutter.Y
 	absolutePositionArea := sizeSub(constants.containerSize, sumAxes(absolutePositionInset))
-	absolutePositionOffset := Point[float32]{X: absolutePositionInset.Left, Y: absolutePositionInset.Top}
+	absolutePositionOffset := Point[float64]{X: absolutePositionInset.Left, Y: absolutePositionInset.Top}
 
 	// Hidden layout for display:none children.
 	for order, child := range t.childIDs(node) {
 		if t.nodes[child].style.Display == DisplayNone {
-			t.setUnroundedLayout(child, layoutWithOrder(uint32(order)))
+			hiddenLayout := layoutWithOrder64(uint32(order))
+			t.setUnroundedLayout(child, &hiddenLayout)
 			t.setPhysBorder(child, Rect[int32]{})
-			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize, sizingModeContentSize)
+			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize)
 		}
 	}
 	for _, child := range collapsedNodes {
@@ -412,15 +417,15 @@ func (t *Tree) computeEmptyContainerLayout(inputs layoutInput, constants *algoCo
 	availableSpace := determineAvailableSpace(inputs.knownDimensions, inputs.availableSpace, constants)
 
 	if innerMainSize := constants.nodeInnerSize.main(dir); innerMainSize.isSome() {
-		outerMainSize := float32(innerMainSize) + mainAxisSum(constants.contentBoxInset, dir)
-		constants.innerContainerSize.setMain(dir, float32(innerMainSize))
+		outerMainSize := float64(innerMainSize) + mainAxisSum(constants.contentBoxInset, dir)
+		constants.innerContainerSize.setMain(dir, float64(innerMainSize))
 		constants.containerSize.setMain(dir, outerMainSize)
 	} else {
 		t.determineContainerMainSize(availableSpace, nil, constants)
 	}
 
 	if inputs.runMode == runModeComputeSize && dir.mainAxisIsRequestedAxis(inputs.axis) {
-		var size Size[float32]
+		var size Size[float64]
 		size.setMain(dir, constants.containerSize.main(dir))
 		return outputFromOuterSize(size)
 	}
@@ -443,7 +448,7 @@ func resolveNormalAlignment(a AlignItems) AlignItems {
 
 // computeConstants computes constants that are reused during the flexbox
 // algorithm.
-func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], knownDimensionsAreDefinite Size[bool], parentSize Size[optF32], availableSpace Size[AvailableSpace]) algoConstants {
+func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF64], knownDimensionsAreDefinite Size[bool], parentSize Size[optF64], availableSpace Size[availableSpace64]) algoConstants {
 	dir := style.FlexDirection
 	isRow := dir.isRow()
 	isColumn := dir.isColumn()
@@ -456,11 +461,12 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 		isWrapReverse = false
 	}
 
+	effScale := t.effScale()
 	aspectRatio := style.aspectRatioOpt()
-	padding := resolveRectOrZero(style.Padding, parentSize.Width)
+	padding := resolveRectOrZero(style.Padding, parentSize.Width, effScale)
 	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if style.BoxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSum
 	}
@@ -484,12 +490,12 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 
 	// Scrollbar gutters are reserved for Overflow::Scroll. The axes are
 	// transposed: a node that scrolls vertically needs horizontal space.
-	var scrollbarGutter Point[float32]
+	var scrollbarGutter Point[float64]
 	if style.Overflow.Y == OverflowScroll {
-		scrollbarGutter.X = style.ScrollbarWidth
+		scrollbarGutter.X = float64(style.ScrollbarWidth) * effScale
 	}
 	if style.Overflow.X == OverflowScroll {
-		scrollbarGutter.Y = style.ScrollbarWidth
+		scrollbarGutter.Y = float64(style.ScrollbarWidth) * effScale
 	}
 	isScrollContainer := style.Overflow.X.isScrollContainer() || style.Overflow.Y.isScrollContainer()
 	contentBoxInset := rectAdd(padding, border)
@@ -506,8 +512,8 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 	hasDefiniteMainSize := knownMainSizeIsDefinite && knownDimensions.main(dir).isSome()
 	hasDefiniteCrossSize := knownDimensionsAreDefinite.cross(dir) && knownDimensions.cross(dir).isSome()
 	crossAxisAvailableSpaceIsDefinite := hasDefiniteCrossSize || availableSpace.cross(dir).Kind == AvailableDefinite
-	gapContext := Size[optF32]{Width: some(nodeInnerSize.Width.unwrapOr(0)), Height: some(nodeInnerSize.Height.unwrapOr(0))}
-	gap := resolveSizeOrZero(style.Gap, gapContext)
+	gapContext := Size[optF64]{Width: some(nodeInnerSize.Width.unwrapOr(0)), Height: some(nodeInnerSize.Height.unwrapOr(0))}
+	gap := resolveSizeOrZero(style.Gap, gapContext, effScale)
 
 	return algoConstants{
 		dir:                               dir,
@@ -517,8 +523,8 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 		isWrap:                            isWrap,
 		isWrapReverse:                     isWrapReverse,
 		toolbarOverflow:                   style.ToolbarOverflow,
-		minSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, parentSize), aspectRatio), optSize(boxSizingAdjustment)),
-		maxSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, parentSize), aspectRatio), optSize(boxSizingAdjustment)),
+		minSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
+		maxSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
 		border:                            border,
 		gap:                               gap,
 		contentBoxInset:                   contentBoxInset,
@@ -538,11 +544,11 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 
 // resolveRelativeInset resolves a relative item's inset to a single offset
 // in the container's flex axes, accounting for flex and writing direction.
-func resolveRelativeInset(inset Rect[optF32], constants *algoConstants) Size[float32] {
+func resolveRelativeInset(inset Rect[optF64], constants *algoConstants) Size[float64] {
 	dir := constants.dir
 	isRTLRow := dir.isRow() && constants.layoutDirection.isRTL()
 	isRTLColumn := dir.isColumn() && constants.layoutDirection.isRTL()
-	var main, cross float32
+	var main, cross float64
 	if isRTLRow {
 		main = inset.mainEnd(dir).or(-inset.mainStart(dir)).unwrapOr(0)
 	} else {
@@ -553,7 +559,7 @@ func resolveRelativeInset(inset Rect[optF32], constants *algoConstants) Size[flo
 	} else {
 		cross = inset.crossStart(dir).or(-inset.crossEnd(dir)).unwrapOr(0)
 	}
-	var out Size[float32]
+	var out Size[float64]
 	out.setMain(dir, main)
 	out.setCross(dir, cross)
 	return out
@@ -569,6 +575,7 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 	if !constants.knownMainSizeIsDefinite {
 		percentResolutionSize.setMain(constants.dir, none)
 	}
+	effScale := t.effScale()
 
 	flexItems := t.getItems()
 	for index, child := range t.childIDs(node) {
@@ -577,19 +584,19 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 			continue
 		}
 		aspectRatio := childStyle.aspectRatioOpt()
-		padding := resolveRectOrZero(childStyle.Padding, constants.nodeInnerSize.Width)
+		padding := resolveRectOrZero(childStyle.Padding, constants.nodeInnerSize.Width, effScale)
 		border, physBorder := resolveBorder(childStyle.Border, constants.nodeInnerSize.Width, t.activeRoundingScale)
-		var boxSizingAdjustment Size[float32]
+		var boxSizingAdjustment Size[float64]
 		if childStyle.BoxSizing == ContentBox {
 			boxSizingAdjustment = sumAxes(rectAdd(padding, border))
 		}
 
 		// Every in-flow node is position: relative in this port.
-		inset := Rect[optF32]{
-			Left:   childStyle.Inset.Left.maybeResolve(constants.nodeInnerSize.Width),
-			Right:  childStyle.Inset.Right.maybeResolve(constants.nodeInnerSize.Width),
-			Top:    childStyle.Inset.Top.maybeResolve(constants.nodeInnerSize.Height),
-			Bottom: childStyle.Inset.Bottom.maybeResolve(constants.nodeInnerSize.Height),
+		inset := Rect[optF64]{
+			Left:   childStyle.Inset.Left.maybeResolve(constants.nodeInnerSize.Width, effScale),
+			Right:  childStyle.Inset.Right.maybeResolve(constants.nodeInnerSize.Width, effScale),
+			Top:    childStyle.Inset.Top.maybeResolve(constants.nodeInnerSize.Height, effScale),
+			Bottom: childStyle.Inset.Bottom.maybeResolve(constants.nodeInnerSize.Height, effScale),
 		}
 
 		flexItems = append(flexItems, flexItem{
@@ -597,13 +604,13 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 			order:         uint32(index),
 			tbKind:        childStyle.ToolbarItemKind,
 			tbPriority:    childStyle.ToolbarPriority,
-			size:          sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.Size, percentResolutionSize), aspectRatio), optSize(boxSizingAdjustment)),
+			size:          sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.Size, percentResolutionSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
 			sizeStyle:     childStyle.Size,
-			minSize:       sizeMaybeAdd(resolveSize(childStyle.MinSize, percentResolutionSize), optSize(boxSizingAdjustment)),
-			maxSize:       sizeMaybeAdd(resolveSize(childStyle.MaxSize, percentResolutionSize), optSize(boxSizingAdjustment)),
+			minSize:       sizeMaybeAdd(resolveSize(childStyle.MinSize, percentResolutionSize, effScale), optSize(boxSizingAdjustment)),
+			maxSize:       sizeMaybeAdd(resolveSize(childStyle.MaxSize, percentResolutionSize, effScale), optSize(boxSizingAdjustment)),
 			aspectRatio:   aspectRatio,
 			relativeInset: resolveRelativeInset(inset, constants),
-			margin:        resolveRectOrZero(childStyle.Margin, constants.nodeInnerSize.Width),
+			margin:        resolveRectOrZero(childStyle.Margin, constants.nodeInnerSize.Width, effScale),
 			marginIsAuto: Rect[bool]{
 				Left:   childStyle.Margin.Left.IsAuto(),
 				Right:  childStyle.Margin.Right.IsAuto(),
@@ -616,9 +623,9 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 			alignSelf: resolveNormalAlignment(childStyle.AlignSelf.resolve(constants.alignItems)).
 				resolveSelfRelative(childStyle.Direction, constants.layoutDirection, constants.isColumn),
 			overflow:       childStyle.Overflow,
-			scrollbarWidth: childStyle.ScrollbarWidth,
-			flexGrow:       childStyle.FlexGrow,
-			flexShrink:     childStyle.FlexShrink,
+			scrollbarWidth: float64(childStyle.ScrollbarWidth) * effScale,
+			flexGrow:       float64(childStyle.FlexGrow),
+			flexShrink:     float64(childStyle.FlexShrink),
 		})
 	}
 	return flexItems
@@ -634,21 +641,21 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 // max-content constraint, use that constraint; otherwise subtract the
 // container's border and padding from its available space (the margins have
 // already been subtracted by its parent). This might be infinite.
-func determineAvailableSpace(knownDimensions Size[optF32], outerAvailableSpace Size[AvailableSpace], constants *algoConstants) Size[AvailableSpace] {
+func determineAvailableSpace(knownDimensions Size[optF64], outerAvailableSpace Size[availableSpace64], constants *algoConstants) Size[availableSpace64] {
 	// Min/max/preferred size styles have already been applied to
 	// knownDimensions in computeFlexboxLayout.
-	var width, height AvailableSpace
+	var width, height availableSpace64
 	if knownDimensions.Width.isSome() {
-		width = Definite(f32Max(float32(knownDimensions.Width)-horizontalAxisSum(constants.contentBoxInset), 0))
+		width = definite64(f64Max(float64(knownDimensions.Width)-horizontalAxisSum(constants.contentBoxInset), 0))
 	} else {
 		width = outerAvailableSpace.Width.maybeSubF(horizontalAxisSum(constants.contentBoxInset)).maybeMaxF(0)
 	}
 	if knownDimensions.Height.isSome() {
-		height = Definite(f32Max(float32(knownDimensions.Height)-verticalAxisSum(constants.contentBoxInset), 0))
+		height = definite64(f64Max(float64(knownDimensions.Height)-verticalAxisSum(constants.contentBoxInset), 0))
 	} else {
 		height = outerAvailableSpace.Height.maybeSubF(verticalAxisSum(constants.contentBoxInset)).maybeMaxF(0)
 	}
-	return Size[AvailableSpace]{Width: width, Height: height}
+	return Size[availableSpace64]{Width: width, Height: height}
 }
 
 // determineFlexBaseSize determines the flex base size and hypothetical main
@@ -671,12 +678,12 @@ func determineAvailableSpace(knownDimensions Size[optF32], outerAvailableSpace S
 // computeFlexItemCrossSizing computes the cross-axis inputs and transferred
 // min/max sizes needed to measure a flex item during flex base size or deferred
 // automatic minimum size resolution.
-func computeFlexItemCrossSizing(child *flexItem, constants *algoConstants, availableSpace Size[AvailableSpace]) (
-	childParentSize Size[optF32],
-	crossAxisAvailableSpace AvailableSpace,
-	childKnownDimensions Size[optF32],
-	transferredMinSize Size[optF32],
-	transferredMaxSize Size[optF32],
+func computeFlexItemCrossSizing(child *flexItem, constants *algoConstants, availableSpace Size[availableSpace64], effScale float64) (
+	childParentSize Size[optF64],
+	crossAxisAvailableSpace availableSpace64,
+	childKnownDimensions Size[optF64],
+	transferredMinSize Size[optF64],
+	transferredMaxSize Size[optF64],
 	childCrossSizeIsDefinite bool,
 ) {
 	dir := constants.dir
@@ -688,28 +695,28 @@ func computeFlexItemCrossSizing(child *flexItem, constants *algoConstants, avail
 	// Available space for child sizing (excluding the child's margins).
 	// Min/max sizes transferred through the aspect ratio are taken into
 	// account here: https://github.com/w3c/csswg-drafts/issues/10997
-	transferredMinSize = maybeApplyAspectRatio(child.minSize, child.aspectRatio)
-	transferredMaxSize = maybeApplyAspectRatio(child.maxSize, child.aspectRatio)
+	transferredMinSize = maybeApplyAspectRatio(child.minSize, child.aspectRatio, effScale)
+	transferredMaxSize = maybeApplyAspectRatio(child.maxSize, child.aspectRatio, effScale)
 	childMinCross := transferredMinSize.cross(dir)
 	childMaxCross := transferredMaxSize.cross(dir)
 
 	// Clamp available space by min- and max- size.
 	switch cross := availableSpace.cross(dir); cross.Kind {
 	case AvailableDefinite:
-		crossAxisAvailableSpace = Definite(maybeClampF(
-			f32Max(crossAxisParentSize.unwrapOr(cross.Value)-crossAxisSum(child.margin, dir), 0),
+		crossAxisAvailableSpace = definite64(maybeClampF(
+			f64Max(crossAxisParentSize.unwrapOr(cross.Value)-crossAxisSum(child.margin, dir), 0),
 			childMinCross, childMaxCross))
 	case AvailableMinContent:
 		if childMinCross.isSome() {
-			crossAxisAvailableSpace = Definite(float32(childMinCross))
+			crossAxisAvailableSpace = definite64(float64(childMinCross))
 		} else {
-			crossAxisAvailableSpace = MinContent()
+			crossAxisAvailableSpace = minContent64()
 		}
 	default:
 		if childMaxCross.isSome() {
-			crossAxisAvailableSpace = Definite(float32(childMaxCross))
+			crossAxisAvailableSpace = definite64(float64(childMaxCross))
 		} else {
-			crossAxisAvailableSpace = MaxContent()
+			crossAxisAvailableSpace = maxContent64()
 		}
 	}
 
@@ -733,38 +740,39 @@ func computeFlexItemCrossSizing(child *flexItem, constants *algoConstants, avail
 }
 
 // geAutoMinBound reports whether v dominates any automatic minimum main
-// size bounded above by upper (R <= upper) in f32Max(v, R) with bit-identical
+// size bounded above by upper (R <= upper) in f64Max(v, R) with bit-identical
 // results, including signed-zero semantics.
-func geAutoMinBound(v, upper float32) bool {
+func geAutoMinBound(v, upper float64) bool {
 	return v > upper || (v == upper && v != 0)
 }
 
 // resolveAutoMinMainSize computes and caches a flex item's automatic minimum
 // main size on first demand when an upper bound alone was insufficient.
-func (t *Tree) resolveAutoMinMainSize(child *flexItem, constants *algoConstants, availableSpace Size[AvailableSpace]) float32 {
+func (t *Tree) resolveAutoMinMainSize(child *flexItem, constants *algoConstants, availableSpace Size[availableSpace64]) float64 {
 	if !child.autoMinPending {
 		return child.resolvedMinimumMainSize
 	}
 	dir := constants.dir
-	childParentSize, crossAxisAvailableSpace, childKnownDimensions, _, transferredMaxSize, _ := computeFlexItemCrossSizing(child, constants, availableSpace)
-	childAvailableSpace := minContentSize.withCross(dir, crossAxisAvailableSpace)
+	childParentSize, crossAxisAvailableSpace, childKnownDimensions, _, transferredMaxSize, _ := computeFlexItemCrossSizing(child, constants, availableSpace, t.effScale())
+	childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
 	minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
 	pbMain := sumAxes(rectAdd(child.padding, child.border)).main(dir)
 	clampedMinContentSize := maybeMinF(maybeMinF(minContentMainSize, child.size.main(dir)), transferredMaxSize.main(dir))
-	child.resolvedMinimumMainSize = f32Max(clampedMinContentSize, pbMain)
+	child.resolvedMinimumMainSize = f64Max(clampedMinContentSize, pbMain)
 	child.autoMinPending = false
 	t.verifyFlexAutoMinResolvedCheck(child)
 	return child.resolvedMinimumMainSize
 }
 
-func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Size[AvailableSpace], flexItems []flexItem) {
+func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Size[availableSpace64], flexItems []flexItem) {
 	dir := constants.dir
+	effScale := t.effScale()
 
 	for i := range flexItems {
 		child := &flexItems[i]
 		childStyle := &t.nodes[child.node].style
 
-		childParentSize, crossAxisAvailableSpace, childKnownDimensions, transferredMinSize, transferredMaxSize, childCrossSizeIsDefinite := computeFlexItemCrossSizing(child, constants, availableSpace)
+		childParentSize, crossAxisAvailableSpace, childKnownDimensions, transferredMinSize, transferredMaxSize, childCrossSizeIsDefinite := computeFlexItemCrossSizing(child, constants, availableSpace, effScale)
 
 		boxSizingAdjustment := child.boxSizingAdjustment(childStyle).main(dir)
 		// Percentage flex basis values resolve against the container's inner
@@ -774,9 +782,9 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 			percentResolutionMainSize = constants.nodeInnerSize.main(dir)
 		}
 		flexBasisStyle := childStyle.FlexBasis
-		flexBasis := flexBasisStyle.maybeResolve(percentResolutionMainSize).maybeAdd(some(boxSizingAdjustment))
+		flexBasis := flexBasisStyle.maybeResolve(percentResolutionMainSize, effScale).maybeAdd(some(boxSizingAdjustment))
 
-		child.flexBasis = func() float32 {
+		child.flexBasis = func() float64 {
 			// A. If the item has a definite used flex basis, that's the flex
 			// base size. An auto flex basis uses the item's main size.
 			definiteFlexBasis := flexBasis
@@ -785,19 +793,17 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 			}
 			if definiteFlexBasis.isSome() {
 				child.flexBasisIsDefinite = true
-				return float32(definiteFlexBasis)
+				return float64(definiteFlexBasis)
 			}
 
 			// B. If the item has an aspect ratio and a definite cross size,
 			// the flex base size is that cross size transferred through the
-			// aspect ratio (and is therefore definite).
+			// aspect ratio (and is therefore definite), provided it stays finite
+			// in logical float32 range.
 			if childCrossSizeIsDefinite {
-				if cross := childKnownDimensions.cross(dir); child.aspectRatio.isSome() && cross.isSome() {
+				if transferred := transferMainViaAspectRatio(childKnownDimensions.cross(dir), child.aspectRatio, dir.isRow(), effScale); transferred.isSome() {
 					child.flexBasisIsDefinite = true
-					if dir.isRow() {
-						return float32(cross) * float32(child.aspectRatio)
-					}
-					return float32(cross) / float32(child.aspectRatio)
+					return float64(transferred)
 				}
 			}
 
@@ -809,12 +815,12 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 			// used flex basis in place of its main size, treating content as
 			// max-content. A definite main available space is mapped to
 			// max-content.
-			mainAvailable := MaxContent()
+			mainAvailable := maxContent64()
 			if availableSpace.main(dir).Kind == AvailableMinContent && !constants.toolbarOverflow {
-				mainAvailable = MinContent()
+				mainAvailable = minContent64()
 			}
-			childAvailableSpace := maxContentSize.withMain(dir, mainAvailable).withCross(dir, crossAxisAvailableSpace)
-			child.basisFromContent = true
+			childAvailableSpace := maxContentSize64.withMain(dir, mainAvailable).withCross(dir, crossAxisAvailableSpace)
+			child.ffFlags |= ffBasisFromContent
 			return t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
 		}()
 
@@ -823,7 +829,7 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 		// box should not be floored at zero when calculating the flex basis,
 		// but it matches both Chrome and Firefox.
 		pbMain := mainAxisSum(rectAdd(child.padding, child.border), dir)
-		child.flexBasis = f32Max(child.flexBasis, pbMain)
+		child.flexBasis = f64Max(child.flexBasis, pbMain)
 
 		// The hypothetical main size is the item's flex base size clamped
 		// according to its used min and max main sizes (and flooring the
@@ -835,17 +841,21 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 		// contribution in that axis. The cross axis keeps its usual values so
 		// that wrapping content wraps correctly.
 		// See https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
-		styleMinMainSize := child.minSize.main(dir).or(Point[optF32]{
+		styleMinMainSize := child.minSize.main(dir).or(Point[optF64]{
 			X: child.overflow.X.maybeIntoAutomaticMinSize(),
 			Y: child.overflow.Y.maybeIntoAutomaticMinSize(),
 		}.main(dir))
 
 		transferredMaxMain := transferredMaxSize.main(dir)
-		child.hasAutoMin = styleMinMainSize.isNone()
+		if styleMinMainSize.isNone() {
+			child.ffFlags |= ffHasAutoMin
+		} else {
+			child.ffFlags &^= ffHasAutoMin
+		}
 		if styleMinMainSize.isSome() {
 			// Explicit and scroll-container minima can waive the content
 			// minimum, but the border box must still contain its insets.
-			child.resolvedMinimumMainSize = f32Max(float32(styleMinMainSize), pbMain)
+			child.resolvedMinimumMainSize = f64Max(float64(styleMinMainSize), pbMain)
 			child.autoMinPending = false
 		} else {
 			// When capMain = min(child.size.main, transferredMaxSize.main) is
@@ -853,8 +863,8 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 			// satisfies pbMain <= R <= capMain. Defer probing min-content until
 			// a consumer needs the exact value (ADR-097 L2).
 			capMain := child.size.main(dir).maybeMin(transferredMaxMain).or(transferredMaxMain)
-			if !t.forceEagerAutoMin() && capMain.isSome() && isFinite(float32(capMain)) && isFinite(pbMain) {
-				u := float32(capMain)
+			if !t.forceEagerAutoMin() && capMain.isSome() && isFinite64(float64(capMain)) && isFinite64(pbMain) {
+				u := float64(capMain)
 				if u <= pbMain {
 					child.resolvedMinimumMainSize = pbMain
 					child.autoMinPending = false
@@ -864,13 +874,13 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 				}
 				t.recordFlexAutoMinCheck(child, childParentSize, crossAxisAvailableSpace, childKnownDimensions, transferredMaxMain, pbMain, dir)
 			} else {
-				childAvailableSpace := minContentSize.withCross(dir, crossAxisAvailableSpace)
+				childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
 				minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
 
 				// 4.5. Automatic Minimum Size of Flex Items
 				// https://www.w3.org/TR/css-flexbox-1/#min-size-auto
 				clampedMinContentSize := maybeMinF(maybeMinF(minContentMainSize, child.size.main(dir)), transferredMaxMain)
-				child.resolvedMinimumMainSize = f32Max(clampedMinContentSize, pbMain)
+				child.resolvedMinimumMainSize = f64Max(clampedMinContentSize, pbMain)
 				child.autoMinPending = false
 			}
 		}
@@ -879,31 +889,31 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 		// main size, but do not participate in resolving flexible lengths or
 		// clamping the final size.
 		// https://github.com/w3c/csswg-drafts/issues/10997
-		var hypotheticalInnerSize float32
+		var hypotheticalInnerSize float64
 		if !child.autoMinPending {
-			baseHypMin := f32Max(transferredMinSize.main(dir).unwrapOr(0), pbMain)
-			hypotheticalInnerMinMain := f32Max(maybeMaxF(child.resolvedMinimumMainSize, transferredMinSize.main(dir)), pbMain)
-			if child.hasAutoMin && child.resolvedMinimumMainSize > baseHypMin && child.flexBasis < child.resolvedMinimumMainSize {
-				child.hypRaisedByAutoMin = true
+			hypotheticalInnerMinMain := f64Max(maybeMaxF(child.resolvedMinimumMainSize, transferredMinSize.main(dir)), pbMain)
+			baseHypMin := f64Max(transferredMinSize.main(dir).unwrapOr(0), pbMain)
+			if child.ffFlags&ffHasAutoMin != 0 && child.resolvedMinimumMainSize > baseHypMin && child.flexBasis < child.resolvedMinimumMainSize {
+				child.ffFlags |= ffHypRaisedByAutoMin
 			}
 			hypotheticalInnerSize = maybeClampF(child.flexBasis, some(hypotheticalInnerMinMain), transferredMaxMain)
 		} else {
 			tMin := transferredMinSize.main(dir)
 			v := maybeMinF(child.flexBasis, transferredMaxMain)
 			switch {
-			case tMin.isSome() && float32(tMin) >= child.autoMinUpperBound:
-				hypotheticalInnerMinMain := f32Max(float32(tMin), pbMain)
-				hypotheticalInnerSize = f32Max(v, hypotheticalInnerMinMain)
+			case tMin.isSome() && float64(tMin) >= child.autoMinUpperBound:
+				hypotheticalInnerMinMain := f64Max(float64(tMin), pbMain)
+				hypotheticalInnerSize = f64Max(v, hypotheticalInnerMinMain)
 				t.verifyFlexHypotheticalMainCheck(child, pbMain, tMin, transferredMaxMain, hypotheticalInnerSize)
 			case geAutoMinBound(v, child.autoMinUpperBound):
 				hypotheticalInnerSize = v
 				t.verifyFlexHypotheticalMainCheck(child, pbMain, tMin, transferredMaxMain, hypotheticalInnerSize)
 			default:
 				resolvedMin := t.resolveAutoMinMainSize(child, constants, availableSpace)
-				baseHypMin := f32Max(tMin.unwrapOr(0), pbMain)
-				hypotheticalInnerMinMain := f32Max(maybeMaxF(resolvedMin, tMin), pbMain)
-				if child.hasAutoMin && resolvedMin > baseHypMin && child.flexBasis < resolvedMin {
-					child.hypRaisedByAutoMin = true
+				hypotheticalInnerMinMain := f64Max(maybeMaxF(resolvedMin, tMin), pbMain)
+				baseHypMin := f64Max(tMin.unwrapOr(0), pbMain)
+				if child.ffFlags&ffHasAutoMin != 0 && resolvedMin > baseHypMin && child.flexBasis < resolvedMin {
+					child.ffFlags |= ffHypRaisedByAutoMin
 				}
 				hypotheticalInnerSize = maybeClampF(child.flexBasis, some(hypotheticalInnerMinMain), transferredMaxMain)
 			}
@@ -917,7 +927,7 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 
 // innerMainLimits converts the border-box bounds to the same content-box
 // coordinates used for line breaking and toolbar overflow.
-func (c *algoConstants) innerMainLimits() (optF32, optF32) {
+func (c *algoConstants) innerMainLimits() (optF64, optF64) {
 	inset := some(mainAxisSum(c.contentBoxInset, c.dir))
 	return c.minSize.main(c.dir).maybeSub(inset).maybeMax(some(0)),
 		c.maxSize.main(c.dir).maybeSub(inset).maybeMax(some(0))
@@ -933,7 +943,7 @@ func (c *algoConstants) innerMainLimits() (optF32, optF32) {
 // item that doesn't fit on its own gets its own line). The size of an item is
 // its outer hypothetical main size, which can be negative. Zero-sized items
 // are collected onto the end of the previous line even if it is full.
-func collectFlexLines(constants *algoConstants, availableSpace Size[AvailableSpace], flexItems []flexItem, lines []flexLine) []flexLine {
+func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpace64], flexItems []flexItem, lines []flexLine) []flexLine {
 	// Wrapping requires a definite main size. If the known main size is
 	// derived from the container's own content (indefinite) then all items
 	// form a single line, matching how the container was sized.
@@ -949,10 +959,10 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[AvailableSpa
 		switch {
 		case maxInner.isSome():
 			limit := mainAxisAvailableSpace.intoOption().or(maxInner)
-			mainAxisAvailableSpace = Definite(float32(limit.maybeClamp(minInner, maxInner)))
-		case !dir.isRow() && mainAxisAvailableSpace.IsDefinite():
+			mainAxisAvailableSpace = definite64(float64(limit.maybeClamp(minInner, maxInner)))
+		case !dir.isRow() && mainAxisAvailableSpace.isDefinite():
 			// An automatic column grows with its contents.
-			mainAxisAvailableSpace = MaxContent()
+			mainAxisAvailableSpace = maxContent64()
 		default:
 			mainAxisAvailableSpace = mainAxisAvailableSpace.maybeMax(minInner)
 		}
@@ -973,18 +983,22 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[AvailableSpa
 
 	limit := mainAxisAvailableSpace.Value
 	mainAxisGap := constants.gap.main(dir)
+	finiteLimit := limit > 0 && isFinite64(limit)
 	for len(flexItems) > 0 {
 		// Find the index of the first item in the next line (or the end).
-		var lineLength float32
+		var lineLength, comp float64
 		index := len(flexItems)
 		for idx := range flexItems {
-			// Gaps only occur between items.
-			gapContribution := mainAxisGap
-			if idx == 0 {
-				gapContribution = 0
+			// Gaps only occur between items; add outer size and gap separately so large margins do not swallow gap compensation.
+			lineLength, comp = flexNeumaierAdd(lineLength, comp, flexItems[idx].hypotheticalOuterSize.main(dir))
+			if idx > 0 && mainAxisGap != 0 {
+				lineLength, comp = flexNeumaierAdd(lineLength, comp, mainAxisGap)
 			}
-			lineLength += flexItems[idx].hypotheticalOuterSize.main(dir) + gapContribution
-			if lineLength > limit && idx != 0 {
+			wrapLimit := limit
+			if finiteLimit {
+				wrapLimit = limit + float64(idx+1)*4e-15*limit
+			}
+			if lineLength+comp > wrapLimit && idx != 0 {
 				index = idx
 				break
 			}
@@ -993,6 +1007,32 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[AvailableSpa
 		flexItems = flexItems[index:]
 	}
 	return lines
+}
+
+func flexNeumaierAdd(sum, comp, term float64) (float64, float64) {
+	nextSum := sum + term
+	if math.Abs(sum) >= math.Abs(term) {
+		comp += (sum - nextSum) + term
+	} else {
+		comp += (term - nextSum) + sum
+	}
+	return nextSum, comp
+}
+
+func transferMainViaAspectRatio(cross, ratio optF64, isRow bool, effScale float64) optF64 {
+	if cross.isNone() || ratio.isNone() {
+		return none
+	}
+	var transferred float64
+	if isRow {
+		transferred = float64(cross) * float64(ratio)
+	} else {
+		transferred = float64(cross) / float64(ratio)
+	}
+	if !isAspectRatioFinite(transferred, effScale) {
+		return none
+	}
+	return some(transferred)
 }
 
 // itemKnownDimensionDefiniteness computes whether each known dimension of an
@@ -1022,21 +1062,21 @@ func itemKnownDimensionDefiniteness(constants *algoConstants, item *flexItem) Si
 
 // determineContainerMainSize determines the container's main size (if not
 // already known).
-func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], lines []flexLine, constants *algoConstants) {
+func (t *Tree) determineContainerMainSize(availableSpace Size[availableSpace64], lines []flexLine, constants *algoConstants) {
 	dir := constants.dir
 	mainContentBoxInset := mainAxisSum(constants.contentBoxInset, dir)
 
-	itemMainLength := func(child *flexItem) float32 {
+	itemMainLength := func(child *flexItem) float64 {
 		paddingBorderSum := mainAxisSum(rectAdd(child.padding, child.border), dir)
-		return f32Max(maybeMaxF(child.flexBasis, child.minSize.main(dir)), paddingBorderSum) + mainAxisSum(child.margin, dir)
+		return f64Max(maybeMaxF(child.flexBasis, child.minSize.main(dir)), paddingBorderSum) + mainAxisSum(child.margin, dir)
 	}
-	longestLineLength := func() float32 {
-		var longest float32
+	longestLineLength := func() float64 {
+		var longest float64
 		found := false
 		for li := range lines {
 			line := &lines[li]
 			lineMainAxisGap := sumAxisGaps(constants.gap.main(dir), len(line.items))
-			var totalTargetSize float32
+			var totalTargetSize float64
 			for i := range line.items {
 				totalTargetSize += itemMainLength(&line.items[i])
 			}
@@ -1047,9 +1087,9 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 		return longest
 	}
 
-	var outerMainSize float32
+	var outerMainSize float64
 	if nodeMain := constants.nodeOuterSize.main(dir); nodeMain.isSome() {
-		outerMainSize = float32(nodeMain)
+		outerMainSize = float64(nodeMain)
 	} else {
 		switch mainAvailable := availableSpace.main(dir); {
 		case constants.toolbarOverflow:
@@ -1057,7 +1097,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 		case mainAvailable.Kind == AvailableDefinite:
 			size := longestLineLength()
 			if len(lines) > 1 {
-				size = f32Max(size, mainAvailable.Value)
+				size = f64Max(size, mainAvailable.Value)
 			}
 			outerMainSize = size + mainContentBoxInset
 		case mainAvailable.Kind == AvailableMinContent && constants.isWrap:
@@ -1065,7 +1105,8 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 		default:
 			// The flex container's max-content size is the largest sum of
 			// the (afore-calculated) sizes of all items within a single line.
-			var mainSize float32
+			var mainSize float64
+			effScale := t.effScale()
 			for li := range lines {
 				line := &lines[li]
 				for i := range line.items {
@@ -1093,24 +1134,24 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 					}
 
 					knownMin := styleMin.maybeMax(flexBasisMin).or(flexBasisMin)
-					maxMainSize := styleMax.maybeMin(flexBasisMax).or(flexBasisMax).unwrapOr(posInf32)
+					maxMainSize := styleMax.maybeMin(flexBasisMax).or(flexBasisMax).unwrapOr(posInf64)
 
-					var minMainSize float32
-					var contentContribution float32
+					var minMainSize float64
+					var contentContribution float64
 					handled := false
 					skipMinMaxBranches := false
 					if !item.autoMinPending {
-						minMainSize = f32Max(knownMin.unwrapOr(item.resolvedMinimumMainSize), item.resolvedMinimumMainSize)
+						minMainSize = f64Max(knownMin.unwrapOr(item.resolvedMinimumMainSize), item.resolvedMinimumMainSize)
 					} else {
 						hi := maybeMaxF(item.autoMinUpperBound, knownMin)
-						maxAtMostPreferred := stylePreferred.isSome() && maxMainSize <= float32(stylePreferred)
-						var preferredClamped float32
+						maxAtMostPreferred := stylePreferred.isSome() && maxMainSize <= float64(stylePreferred)
+						var preferredClamped float64
 						if maxAtMostPreferred {
-							preferredClamped = f32Min(float32(stylePreferred), maxMainSize)
+							preferredClamped = f64Min(float64(stylePreferred), maxMainSize)
 						}
 						switch {
-						case knownMin.isSome() && geAutoMinBound(float32(knownMin), item.autoMinUpperBound):
-							minMainSize = float32(knownMin)
+						case knownMin.isSome() && geAutoMinBound(float64(knownMin), item.autoMinUpperBound):
+							minMainSize = float64(knownMin)
 							t.verifyFlexContainerMinMainCheck(item, knownMin, minMainSize)
 						case maxAtMostPreferred && geAutoMinBound(preferredClamped, hi):
 							contentContribution = preferredClamped + marginSum
@@ -1121,7 +1162,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 							t.verifyFlexContainerSkipCheck(item, knownMin, stylePreferred, maxMainSize)
 						default:
 							resolvedMin := t.resolveAutoMinMainSize(item, constants, availableSpace)
-							minMainSize = f32Max(knownMin.unwrapOr(resolvedMin), resolvedMin)
+							minMainSize = f64Max(knownMin.unwrapOr(resolvedMin), resolvedMin)
 						}
 					}
 
@@ -1129,8 +1170,8 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 						switch {
 						// If the clamping values are such that max <= min, the
 						// expensive content size computation can be avoided.
-						case !skipMinMaxBranches && stylePreferred.isSome() && (maxMainSize <= minMainSize || maxMainSize <= float32(stylePreferred)):
-							contentContribution = f32Max(f32Min(float32(stylePreferred), maxMainSize), minMainSize) + marginSum
+						case !skipMinMaxBranches && stylePreferred.isSome() && (maxMainSize <= minMainSize || maxMainSize <= float64(stylePreferred)):
+							contentContribution = f64Max(f64Min(float64(stylePreferred), maxMainSize), minMainSize) + marginSum
 						case !skipMinMaxBranches && maxMainSize <= minMainSize:
 							contentContribution = minMainSize + marginSum
 						case item.isScrollContainer():
@@ -1140,11 +1181,11 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 							// contribution (floored by padding+border), so
 							// measuring the item can be skipped.
 							itemPBMain := mainAxisSum(rectAdd(item.padding, item.border), dir)
-							innerMainSize := f32Max(float32(stylePreferred), itemPBMain)
+							innerMainSize := f64Max(float64(stylePreferred), itemPBMain)
 							if constants.isRow {
 								contentContribution = maybeClampF(innerMainSize+marginSum, styleMin, styleMax)
 							} else {
-								contentContribution = maybeClampF(f32Max(innerMainSize, item.flexBasis)+marginSum, styleMin, styleMax)
+								contentContribution = maybeClampF(f64Max(innerMainSize, item.flexBasis)+marginSum, styleMin, styleMax)
 							}
 						default:
 							// Parent size for child sizing.
@@ -1153,8 +1194,8 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 							// Available space for child sizing (excluding margins).
 							childMinCross := item.minSize.cross(dir)
 							childMaxCross := item.maxSize.cross(dir)
-							crossAxisAvailableSpace := availableSpace.cross(dir).mapDefinite(func(val float32) float32 {
-								return f32Max(crossAxisParentSize.unwrapOr(val)-crossAxisSum(item.margin, dir), 0)
+							crossAxisAvailableSpace := availableSpace.cross(dir).mapDefinite(func(val float64) float64 {
+								return f64Max(crossAxisParentSize.unwrapOr(val)-crossAxisSum(item.margin, dir), 0)
 							}).maybeClamp(childMinCross, childMaxCross)
 
 							childAvailableSpace := availableSpace.withCross(dir, crossAxisAvailableSpace)
@@ -1163,8 +1204,8 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 							// size is clamped by the cross min/max sizes, as in
 							// determineFlexBaseSize.
 							childKnownDimensions := item.size.withMain(dir, none)
-							transferredMinSize := maybeApplyAspectRatio(item.minSize, item.aspectRatio)
-							transferredMaxSize := maybeApplyAspectRatio(item.maxSize, item.aspectRatio)
+							transferredMinSize := maybeApplyAspectRatio(item.minSize, item.aspectRatio, effScale)
+							transferredMaxSize := maybeApplyAspectRatio(item.maxSize, item.aspectRatio, effScale)
 							childKnownDimensions.setCross(dir, childKnownDimensions.cross(dir).maybeClamp(transferredMinSize.cross(dir), transferredMaxSize.cross(dir)))
 							if item.alignSelf == AlignItemsStretch && childKnownDimensions.cross(dir).isNone() {
 								childKnownDimensions.setCross(dir, crossAxisAvailableSpace.intoOption())
@@ -1176,14 +1217,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 
 							// A known cross size is transferred through the aspect
 							// ratio and floors the measured content size.
-							transferredMainSize := none
-							if cross := childKnownDimensions.cross(dir); item.aspectRatio.isSome() && cross.isSome() {
-								if constants.isRow {
-									transferredMainSize = some(float32(cross) * float32(item.aspectRatio))
-								} else {
-									transferredMainSize = some(float32(cross) / float32(item.aspectRatio))
-								}
-							}
+							transferredMainSize := transferMainViaAspectRatio(childKnownDimensions.cross(dir), item.aspectRatio, constants.isRow, effScale)
 							innerMainSize := maybeMaxF(measuredMainSize, transferredMainSize)
 
 							// This is asymmetrical between rows and columns. It was
@@ -1192,7 +1226,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 							if constants.isRow {
 								contentContribution = maybeClampF(innerMainSize+marginSum, styleMin, styleMax)
 							} else {
-								contentContribution = maybeClampF(f32Max(innerMainSize, item.flexBasis)+marginSum, styleMin, styleMax)
+								contentContribution = maybeClampF(f64Max(innerMainSize, item.flexBasis)+marginSum, styleMin, styleMax)
 							}
 						}
 					}
@@ -1200,9 +1234,9 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 					diff := contentContribution - marginSum - item.flexBasis
 					switch {
 					case diff > 0:
-						item.contentFlexFraction = diff / f32Max(1, item.flexGrow)
+						item.contentFlexFraction = diff / f64Max(1, item.flexGrow)
 					case diff < 0:
-						scaledShrinkFactor := f32Max(1, item.flexShrink) * item.innerFlexBasis
+						scaledShrinkFactor := f64Max(1, item.flexShrink) * item.innerFlexBasis
 						item.contentFlexFraction = diff / scaledShrinkFactor
 					default:
 						item.contentFlexFraction = 0
@@ -1219,39 +1253,39 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 				// row container is at least as large as its largest item
 				// (matching Chrome).
 				floorByLargestItem := constants.isWrap && constants.isRow
-				var largestItemSize, itemMainSizeSum float32
+				var largestItemSize, itemMainSizeSum float64
 				for i := range line.items {
 					item := &line.items[i]
 					flexFraction := item.contentFlexFraction
-					var flexContribution float32
+					var flexContribution float64
 					switch {
 					case item.contentFlexFraction > 0:
-						flexContribution = f32Max(1, item.flexGrow) * flexFraction
+						flexContribution = f64Max(1, item.flexGrow) * flexFraction
 					case item.contentFlexFraction < 0:
-						scaledShrinkFactor := f32Max(1, item.flexShrink) * item.innerFlexBasis
+						scaledShrinkFactor := f64Max(1, item.flexShrink) * item.innerFlexBasis
 						if scaledShrinkFactor != 0 {
 							flexContribution = scaledShrinkFactor * flexFraction
 						}
 					}
 					size := item.flexBasis + flexContribution + mainAxisSum(item.margin, dir)
 					if floorByLargestItem {
-						largestItemSize = f32Max(largestItemSize, size)
+						largestItemSize = f64Max(largestItemSize, size)
 					}
 					itemMainSizeSum += size
 				}
 
 				gapSum := sumAxisGaps(constants.gap.main(dir), len(line.items))
-				mainSize = f32Max(mainSize, f32Max(largestItemSize, itemMainSizeSum+gapSum))
+				mainSize = f64Max(mainSize, f64Max(largestItemSize, itemMainSizeSum+gapSum))
 			}
 			outerMainSize = mainSize + mainContentBoxInset
 		}
 	}
 
-	outerMainSize = f32Max(
+	outerMainSize = f64Max(
 		maybeClampF(outerMainSize, constants.minSize.main(dir), constants.maxSize.main(dir)),
 		mainContentBoxInset-constants.scrollbarGutter.main(dir))
 
-	innerMainSize := f32Max(outerMainSize-mainContentBoxInset, 0)
+	innerMainSize := f64Max(outerMainSize-mainContentBoxInset, 0)
 	constants.containerSize.setMain(dir, outerMainSize)
 	constants.innerContainerSize.setMain(dir, innerMainSize)
 	constants.nodeInnerSize.setMain(dir, some(innerMainSize))
@@ -1262,7 +1296,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[AvailableSpace], l
 // outerTargetSize.
 //
 // 9.7. Resolving Flexible Lengths: https://www.w3.org/TR/css-flexbox-1/#resolve-flexible-lengths
-func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, availableSpace Size[AvailableSpace]) {
+func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, availableSpace Size[availableSpace64]) {
 	dir := constants.dir
 	totalMainAxisGap := sumAxisGaps(constants.gap.main(dir), len(line.items))
 
@@ -1270,7 +1304,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 	// sizes of all items on the line. If the sum is less than the
 	// container's inner main size, use the flex grow factor; otherwise use
 	// the flex shrink factor.
-	var totalHypotheticalOuterMainSize float32
+	var totalHypotheticalOuterMainSize float64
 	for i := range line.items {
 		totalHypotheticalOuterMainSize += line.items[i].hypotheticalOuterSize.main(dir)
 	}
@@ -1287,7 +1321,11 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 	for i := range line.items {
 		child := &line.items[i]
 		innerTargetSize := child.hypotheticalInnerSize.main(dir)
-		child.lineShrinking = shrinking
+		if shrinking {
+			child.ffFlags |= ffLineShrinking
+		} else {
+			child.ffFlags &^= ffLineShrinking
+		}
 		child.targetSize.setMain(dir, innerTargetSize)
 
 		if exactlySized ||
@@ -1296,7 +1334,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 			child.frozen = true
 			child.outerTargetSize.setMain(dir, innerTargetSize+mainAxisSum(child.margin, dir))
 		} else {
-			child.hypRaisedByAutoMin = false
+			child.ffFlags &^= ffHypRaisedByAutoMin
 		}
 	}
 
@@ -1307,10 +1345,10 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 
 	// 3-4. The first iteration also establishes the initial free space.
 	// Both amounts include the gaps exactly once, even after items freeze.
-	var initialFreeSpace float32
+	var initialFreeSpace float64
 	for first := true; ; first = false {
 		usedSpace := totalMainAxisGap
-		var factorSum float32
+		var factorSum float64
 		for i := range line.items {
 			child := &line.items[i]
 			if child.frozen {
@@ -1333,14 +1371,14 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 			initialFreeSpace = freeSpace
 		}
 		if factorSum < 1 {
-			if partial := initialFreeSpace * factorSum; absf(partial) < absf(freeSpace) {
+			if partial := initialFreeSpace * factorSum; math.Abs(partial) < math.Abs(freeSpace) {
 				freeSpace = partial
 			}
 		}
 
 		// c. Growth uses raw factors. Shrinkage uses the inner basis
 		// for its weights, but the raw sum for partial distribution.
-		var scaledSum float32
+		var scaledSum float64
 		if shrinking {
 			for i := range line.items {
 				if child := &line.items[i]; !child.frozen {
@@ -1352,7 +1390,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 		// d. Start each iteration from the basis, even when there is
 		// no distributable space or all shrink weights are zero.
 		distribute := isNormal(freeSpace)
-		var totalViolation float32
+		var totalViolation float64
 		for i := range line.items {
 			child := &line.items[i]
 			if child.frozen {
@@ -1367,24 +1405,24 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 				}
 			}
 			maxMain := child.maxSize.main(dir)
-			var clamped float32
+			var clamped float64
 			if !child.autoMinPending {
 				resolvedMinMain := some(child.resolvedMinimumMainSize)
-				clamped = f32Max(maybeClampF(target, resolvedMinMain, maxMain), 0)
+				clamped = f64Max(maybeClampF(target, resolvedMinMain, maxMain), 0)
 			} else {
 				v := maybeMinF(target, maxMain)
 				if geAutoMinBound(v, child.autoMinUpperBound) || child.autoMinUpperBound <= 0 {
-					clamped = f32Max(v, 0)
+					clamped = f64Max(v, 0)
 					t.verifyFlexResolveClampCheck(child, target, maxMain, clamped)
 				} else {
 					resolvedMin := t.resolveAutoMinMainSize(child, constants, availableSpace)
-					clamped = f32Max(maybeClampF(target, some(resolvedMin), maxMain), 0)
+					clamped = f64Max(maybeClampF(target, some(resolvedMin), maxMain), 0)
 				}
 			}
-			if child.hasAutoMin {
+			if child.ffFlags&ffHasAutoMin != 0 {
 				pbMain := mainAxisSum(rectAdd(child.padding, child.border), dir)
-				if clamped > f32Max(maybeMinF(target, maxMain), pbMain) {
-					child.autoMinUsedInClamp = true
+				if clamped > f64Max(maybeMinF(target, maxMain), pbMain) {
+					child.ffFlags |= ffAutoMinUsedInClamp
 				}
 			}
 			child.violation = clamped - target
@@ -1416,11 +1454,11 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 	t.markFlexLineMainContentDependence(line, constants)
 }
 
-// isNormal reports whether v is a normal float (Rust's f32::is_normal):
+// isNormal reports whether v is a normal float (Rust's f64::is_normal):
 // neither zero, subnormal, infinite nor NaN.
-func isNormal(v float32) bool {
-	a := absf(v)
-	return a >= 1.1754943508222875e-38 && a <= 3.4028234663852886e+38
+func isNormal(v float64) bool {
+	a := math.Abs(v)
+	return a >= 2.2250738585072014e-308 && a <= math.MaxFloat64
 }
 
 // determineHypotheticalCrossSize determines the hypothetical cross size of
@@ -1428,8 +1466,9 @@ func isNormal(v float32) bool {
 // space, treating auto as fit-content.
 //
 // 9.4. Cross Size Determination: https://www.w3.org/TR/css-flexbox-1/#algo-cross-item
-func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoConstants, nodeSize Size[optF32], availableSpace Size[AvailableSpace]) {
+func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoConstants, nodeSize Size[optF64], availableSpace Size[availableSpace64]) {
 	dir := constants.dir
+	effScale := t.effScale()
 	// A single-line container with a definite cross size gives its line
 	// that cross size, whatever the items' hypothetical cross sizes are.
 	lineCrossSizeIsKnown := !constants.isWrap && nodeSize.cross(dir).isSome()
@@ -1445,32 +1484,32 @@ func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoCon
 		}
 
 		// The available space passed to the child excludes its margins.
-		childAvailableMain := Definite(f32Max(constants.containerSize.main(dir)-mainAxisSum(child.margin, dir), 0))
+		childAvailableMain := definite64(f64Max(constants.containerSize.main(dir)-mainAxisSum(child.margin, dir), 0))
 
 		// Sizes transferred through the aspect ratio clamp the
 		// hypothetical cross size.
 		// https://github.com/w3c/csswg-drafts/issues/10997
-		transferredMinCross := maybeApplyAspectRatio(child.minSize, child.aspectRatio).cross(dir)
-		transferredMaxCross := maybeApplyAspectRatio(child.maxSize, child.aspectRatio).cross(dir)
+		transferredMinCross := maybeApplyAspectRatio(child.minSize, child.aspectRatio, effScale).cross(dir)
+		transferredMaxCross := maybeApplyAspectRatio(child.maxSize, child.aspectRatio, effScale).cross(dir)
 
 		childCross := child.size.cross(dir).maybeClamp(transferredMinCross, transferredMaxCross).maybeMax(some(paddingBorderSum))
 
-		childAvailableCross := availableSpace.cross(dir).mapDefinite(func(val float32) float32 {
-			return f32Max(val-crossAxisSum(child.margin, dir), 0)
+		childAvailableCross := availableSpace.cross(dir).mapDefinite(func(val float64) float64 {
+			return f64Max(val-crossAxisSum(child.margin, dir), 0)
 		}).maybeClamp(transferredMinCross, transferredMaxCross).maybeMax(some(paddingBorderSum))
 
-		var childInnerCross float32
+		var childInnerCross float64
 		if childCross.isSome() {
-			childInnerCross = float32(childCross)
+			childInnerCross = float64(childCross)
 		} else {
-			var known Size[optF32]
-			var available Size[AvailableSpace]
+			var known Size[optF64]
+			var available Size[availableSpace64]
 			if constants.isRow {
-				known = Size[optF32]{Width: some(child.targetSize.Width), Height: childCross}
-				available = Size[AvailableSpace]{Width: childAvailableMain, Height: childAvailableCross}
+				known = Size[optF64]{Width: some(child.targetSize.Width), Height: childCross}
+				available = Size[availableSpace64]{Width: childAvailableMain, Height: childAvailableCross}
 			} else {
-				known = Size[optF32]{Width: childCross, Height: some(child.targetSize.Height)}
-				available = Size[AvailableSpace]{Width: childAvailableCross, Height: childAvailableMain}
+				known = Size[optF64]{Width: childCross, Height: some(child.targetSize.Height)}
+				available = Size[availableSpace64]{Width: childAvailableCross, Height: childAvailableMain}
 			}
 			out := t.computeChildLayout(child.node, layoutInput{
 				runMode:                    runModeComputeSize,
@@ -1481,7 +1520,7 @@ func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoCon
 				parentSize:                 constants.nodeInnerSize,
 				availableSpace:             available,
 			})
-			childInnerCross = f32Max(maybeClampF(out.size.getAbs(dir.crossAxis()), transferredMinCross, transferredMaxCross), paddingBorderSum)
+			childInnerCross = f64Max(maybeClampF(out.size.getAbs(dir.crossAxis()), transferredMinCross, transferredMaxCross), paddingBorderSum)
 		}
 		childOuterCross := childInnerCross + crossAxisSum(child.margin, dir)
 
@@ -1492,7 +1531,7 @@ func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoCon
 
 // calculateChildrenBaseLines calculates the baselines of the items that
 // take part in baseline alignment.
-func (t *Tree) calculateChildrenBaseLines(nodeSize Size[optF32], availableSpace Size[AvailableSpace], flexLines []flexLine, constants *algoConstants) {
+func (t *Tree) calculateChildrenBaseLines(nodeSize Size[optF64], availableSpace Size[availableSpace64], flexLines []flexLine, constants *algoConstants) {
 	// Only compute baselines for flex rows: baseline alignment is only
 	// supported in the cross axis where that axis is also the inline axis.
 	if !constants.isRow {
@@ -1519,19 +1558,19 @@ func (t *Tree) calculateChildrenBaseLines(nodeSize Size[optF32], availableSpace 
 				continue
 			}
 
-			var known Size[optF32]
-			var available Size[AvailableSpace]
+			var known Size[optF64]
+			var available Size[availableSpace64]
 			if constants.isRow {
-				known = Size[optF32]{Width: some(child.targetSize.Width), Height: some(child.hypotheticalInnerSize.Height)}
-				available = Size[AvailableSpace]{
-					Width:  Definite(constants.containerSize.Width),
+				known = Size[optF64]{Width: some(child.targetSize.Width), Height: some(child.hypotheticalInnerSize.Height)}
+				available = Size[availableSpace64]{
+					Width:  definite64(constants.containerSize.Width),
 					Height: availableSpace.Height.maybeSet(nodeSize.Height),
 				}
 			} else {
-				known = Size[optF32]{Width: some(child.hypotheticalInnerSize.Width), Height: some(child.targetSize.Height)}
-				available = Size[AvailableSpace]{
+				known = Size[optF64]{Width: some(child.hypotheticalInnerSize.Width), Height: some(child.targetSize.Height)}
+				available = Size[availableSpace64]{
 					Width:  availableSpace.Width.maybeSet(nodeSize.Width),
-					Height: Definite(constants.containerSize.Height),
+					Height: definite64(constants.containerSize.Height),
 				}
 			}
 			// The available space passed to the child excludes its margins.
@@ -1558,7 +1597,7 @@ func (t *Tree) calculateChildrenBaseLines(nodeSize Size[optF32], availableSpace 
 // calculateCrossSize calculates the cross size of each flex line.
 //
 // 9.4. Cross Size Determination: https://www.w3.org/TR/css-flexbox-1/#algo-cross-line
-func calculateCrossSize(flexLines []flexLine, nodeSize Size[optF32], constants *algoConstants) {
+func calculateCrossSize(flexLines []flexLine, nodeSize Size[optF64], constants *algoConstants) {
 	dir := constants.dir
 	// If the container is single-line and has a definite cross size, the
 	// cross size of the line is the container's inner cross size.
@@ -1580,20 +1619,20 @@ func calculateCrossSize(flexLines []flexLine, nodeSize Size[optF32], constants *
 	//  3. The used cross size of the line is the largest of these and zero.
 	for li := range flexLines {
 		line := &flexLines[li]
-		var maxBaseline float32
+		var maxBaseline float64
 		for i := range line.items {
-			maxBaseline = f32Max(maxBaseline, line.items[i].baseline)
+			maxBaseline = f64Max(maxBaseline, line.items[i].baseline)
 		}
-		var crossSize float32
+		var crossSize float64
 		for i := range line.items {
 			child := &line.items[i]
-			var v float32
+			var v float64
 			if child.participatesInBaselineAlignment(dir) {
 				v = maxBaseline - child.baseline + child.hypotheticalOuterSize.cross(dir)
 			} else {
 				v = child.hypotheticalOuterSize.cross(dir)
 			}
-			crossSize = f32Max(crossSize, v)
+			crossSize = f64Max(crossSize, v)
 		}
 		line.crossSize = crossSize
 	}
@@ -1614,7 +1653,7 @@ func calculateCrossSize(flexLines []flexLine, nodeSize Size[optF32], constants *
 // cross size and align-content: stretch so that they fill the container.
 //
 // 9.4. Cross Size Determination: https://www.w3.org/TR/css-flexbox-1/#algo-line-stretch
-func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF32], constants *algoConstants) {
+func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF64], constants *algoConstants) {
 	if constants.alignContent != AlignContentStretch {
 		return
 	}
@@ -1633,7 +1672,7 @@ func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF32], cons
 
 	if linesTotalCross < containerMinInnerCross {
 		remaining := containerMinInnerCross - linesTotalCross
-		addition := remaining / float32(len(flexLines))
+		addition := remaining / float64(len(flexLines))
 		for i := range flexLines {
 			flexLines[i].crossSize += addition
 		}
@@ -1648,6 +1687,7 @@ func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF32], cons
 // 9.4. Cross Size Determination: https://www.w3.org/TR/css-flexbox-1/#algo-stretch
 func (t *Tree) determineUsedCrossSize(flexLines []flexLine, constants *algoConstants) {
 	dir := constants.dir
+	effScale := t.effScale()
 	for li := range flexLines {
 		line := &flexLines[li]
 		lineCrossSize := line.crossSize
@@ -1660,11 +1700,11 @@ func (t *Tree) determineUsedCrossSize(flexLines []flexLine, constants *algoConst
 				// transfers through the aspect ratio; Chrome and Firefox
 				// agree on this.
 				boxSizingAdjustment := child.boxSizingAdjustment(childStyle)
-				maxSizeIgnoringAspectRatio := sizeMaybeAdd(resolveSize(childStyle.MaxSize, constants.nodeInnerSize), optSize(boxSizingAdjustment))
+				maxSizeIgnoringAspectRatio := sizeMaybeAdd(resolveSize(childStyle.MaxSize, constants.nodeInnerSize, effScale), optSize(boxSizingAdjustment))
 				target := maybeClampF(lineCrossSize-crossAxisSum(child.margin, dir),
 					child.minSize.cross(dir), maxSizeIgnoringAspectRatio.cross(dir))
 				pbCross := crossAxisSum(rectAdd(child.padding, child.border), dir)
-				child.targetSize.setCross(dir, f32Max(target, pbCross))
+				child.targetSize.setCross(dir, f64Max(target, pbCross))
 			} else {
 				child.targetSize.setCross(dir, child.hypotheticalInnerSize.cross(dir))
 			}
@@ -1701,7 +1741,7 @@ func distributeRemainingFreeSpace(flexLines []flexLine, constants *algoConstants
 		}
 
 		if freeSpace > 0 && numAutoMargins > 0 {
-			margin := freeSpace / float32(numAutoMargins)
+			margin := freeSpace / float64(numAutoMargins)
 			for i := range line.items {
 				child := &line.items[i]
 				if child.marginIsAuto.mainStart(dir) {
@@ -1749,12 +1789,12 @@ func resolveCrossAxisAutoMargins(flexLines []flexLine, constants *algoConstants)
 	for li := range flexLines {
 		line := &flexLines[li]
 		lineCrossSize := line.crossSize
-		var maxBaseline, maxBaselineToBottomDistance float32
+		var maxBaseline, maxBaselineToBottomDistance float64
 		for i := range line.items {
 			child := &line.items[i]
-			maxBaseline = f32Max(maxBaseline, child.baseline)
+			maxBaseline = f64Max(maxBaseline, child.baseline)
 			if child.participatesInBaselineAlignment(dir) {
-				maxBaselineToBottomDistance = f32Max(maxBaselineToBottomDistance, child.outerTargetSize.cross(dir)-child.baseline)
+				maxBaselineToBottomDistance = f64Max(maxBaselineToBottomDistance, child.outerTargetSize.cross(dir)-child.baseline)
 			}
 		}
 
@@ -1795,7 +1835,7 @@ func resolveCrossAxisAutoMargins(flexLines []flexLine, constants *algoConstants)
 // align-self (when neither cross margin is auto).
 //
 // 9.6. Cross-Axis Alignment: https://www.w3.org/TR/css-flexbox-1/#algo-cross-align
-func alignFlexItemsAlongCrossAxis(child *flexItem, freeSpace, maxBaseline, maxBaselineToBottomDistance float32, constants *algoConstants) float32 {
+func alignFlexItemsAlongCrossAxis(child *flexItem, freeSpace, maxBaseline, maxBaselineToBottomDistance float64, constants *algoConstants) float64 {
 	crossAxisShouldReverse := constants.isColumn && constants.layoutDirection.isRTL()
 
 	// A safe align-self falls back to Start if the item would overflow its
@@ -1857,10 +1897,10 @@ func alignFlexItemsAlongCrossAxis(child *flexItem, freeSpace, maxBaseline, maxBa
 // by its min and max cross sizes. It returns the total line cross size.
 //
 // 9.6. Cross-Axis Alignment: https://www.w3.org/TR/css-flexbox-1/#algo-cross-container
-func determineContainerCrossSize(flexLines []flexLine, nodeSize Size[optF32], constants *algoConstants) float32 {
+func determineContainerCrossSize(flexLines []flexLine, nodeSize Size[optF64], constants *algoConstants) float64 {
 	dir := constants.dir
 	totalCrossAxisGap := sumAxisGaps(constants.gap.cross(dir), len(flexLines))
-	var totalLineCrossSize float32
+	var totalLineCrossSize float64
 	for i := range flexLines {
 		totalLineCrossSize += flexLines[i].crossSize
 	}
@@ -1869,10 +1909,10 @@ func determineContainerCrossSize(flexLines []flexLine, nodeSize Size[optF32], co
 	crossScrollbarGutter := constants.scrollbarGutter.cross(dir)
 	minCrossSize := constants.minSize.cross(dir)
 	maxCrossSize := constants.maxSize.cross(dir)
-	outerContainerSize := f32Max(
+	outerContainerSize := f64Max(
 		maybeClampF(nodeSize.cross(dir).unwrapOr(totalLineCrossSize+totalCrossAxisGap+paddingBorderSum), minCrossSize, maxCrossSize),
 		paddingBorderSum-crossScrollbarGutter)
-	innerContainerSize := f32Max(outerContainerSize-paddingBorderSum, 0)
+	innerContainerSize := f64Max(outerContainerSize-paddingBorderSum, 0)
 
 	constants.containerSize.setCross(dir, outerContainerSize)
 	constants.innerContainerSize.setCross(dir, innerContainerSize)
@@ -1882,7 +1922,7 @@ func determineContainerCrossSize(flexLines []flexLine, nodeSize Size[optF32], co
 // alignFlexLinesPerAlignContent aligns the flex lines per align-content.
 //
 // 9.6. Cross-Axis Alignment: https://www.w3.org/TR/css-flexbox-1/#algo-line-align
-func alignFlexLinesPerAlignContent(flexLines []flexLine, constants *algoConstants, totalCrossSize float32) {
+func alignFlexLinesPerAlignContent(flexLines []flexLine, constants *algoConstants, totalCrossSize float64) {
 	numLines := len(flexLines)
 	gap := constants.gap.cross(constants.dir)
 	totalCrossAxisGap := sumAxisGaps(gap, numLines)
@@ -1928,7 +1968,7 @@ func flexBaselineItem(lines []flexLine, c *algoConstants) *flexItem {
 
 // calculateFlexItem computes an item's baseline before relative offsets.
 // Only a final layout also stores its geometry and accumulates overflow.
-func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, totalOffsetMain *float32, totalOffsetCross, lineOffsetCross float32, totalOverflowRect *Rect[float32], constants *algoConstants) {
+func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, totalOffsetMain *float64, totalOffsetCross, lineOffsetCross float64, totalOverflowRect *Rect[float64], constants *algoConstants) {
 	containerSize := constants.containerSize
 	dir := constants.dir
 	layoutDirection := constants.layoutDirection
@@ -1946,9 +1986,9 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 		knownDimensionsAreDefinite: itemKnownDimensionDefiniteness(constants, item),
 		parentSize:                 constants.nodeInnerSize,
 		// The available space passed to the child excludes its margins.
-		availableSpace: Size[AvailableSpace]{
-			Width:  Definite(f32Max(containerSize.Width-horizontalAxisSum(item.margin), 0)),
-			Height: Definite(f32Max(containerSize.Height-verticalAxisSum(item.margin), 0)),
+		availableSpace: Size[availableSpace64]{
+			Width:  definite64(f64Max(containerSize.Width-horizontalAxisSum(item.margin), 0)),
+			Height: definite64(f64Max(containerSize.Height-verticalAxisSum(item.margin), 0)),
 		},
 	})
 	if hasFF {
@@ -1965,7 +2005,7 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 		effectiveLineOffsetCross = 0
 	}
 
-	var offsetMain float32
+	var offsetMain float64
 	if isRTLRow {
 		offsetMain = *totalOffsetMain - item.offsetMain - item.margin.mainEnd(dir) - mainRelativeInset - size.Width
 	} else {
@@ -1986,11 +2026,11 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 	if mode == runModeBaseline {
 		return
 	}
-	location := Point[float32]{X: offsetMain, Y: offsetCross}
+	location := Point[float64]{X: offsetMain, Y: offsetCross}
 	if !dir.isRow() {
-		location = Point[float32]{X: offsetCross, Y: offsetMain}
+		location = Point[float64]{X: offsetCross, Y: offsetMain}
 	}
-	var scrollbarSize Size[float32]
+	var scrollbarSize Size[float64]
 	if item.overflow.Y == OverflowScroll {
 		scrollbarSize.Width = item.scrollbarWidth
 	}
@@ -1998,7 +2038,7 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 		scrollbarSize.Height = item.scrollbarWidth
 	}
 
-	t.setUnroundedLayout(item.node, nodeLayout{
+	itemLayout := nodeLayout64{
 		order:                  item.order,
 		size:                   size,
 		scrollableOverflowRect: output.scrollableOverflowRect,
@@ -2007,7 +2047,8 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 		padding:                item.padding,
 		border:                 item.border,
 		margin:                 item.margin,
-	})
+	}
+	t.setUnroundedLayout(item.node, &itemLayout)
 	t.setPhysBorder(item.node, item.physBorder)
 
 	if isRTLRow {
@@ -2017,7 +2058,7 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 	}
 
 	border := constants.border
-	contributionLocation := Point[float32]{X: location.X - border.Left, Y: location.Y - border.Top}
+	contributionLocation := Point[float64]{X: location.X - border.Left, Y: location.Y - border.Top}
 	if layoutDirection.isRTL() {
 		contributionLocation.X = containerSize.Width - (location.X + size.Width) - border.Right
 	}
@@ -2027,7 +2068,7 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 }
 
 // calculateLayoutLine performs the final layout of the items of a line.
-func (t *Tree) calculateLayoutLine(line *flexLine, totalOffsetCross *float32, overflowRect *Rect[float32], constants *algoConstants) {
+func (t *Tree) calculateLayoutLine(line *flexLine, totalOffsetCross *float64, overflowRect *Rect[float64], constants *algoConstants) {
 	containerSize := constants.containerSize
 	paddingBorder := constants.contentBoxInset
 	dir := constants.dir
@@ -2058,13 +2099,13 @@ func (t *Tree) calculateLayoutLine(line *flexLine, totalOffsetCross *float32, ov
 }
 
 // finalLayoutPass positions the baseline source or commits all in-flow items.
-func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, first *flexItem, mode runMode) Rect[float32] {
+func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, first *flexItem, mode runMode) Rect[float64] {
 	totalOffsetCross := constants.contentBoxInset.crossStart(constants.dir)
 	if constants.isColumn && constants.layoutDirection.isRTL() {
 		totalOffsetCross = constants.containerSize.Width - constants.contentBoxInset.crossEnd(constants.dir)
 	}
 
-	var overflowRect Rect[float32]
+	var overflowRect Rect[float64]
 	n := len(flexLines)
 	for i := range flexLines {
 		index := i
@@ -2076,7 +2117,7 @@ func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, f
 				main := constants.contentBoxInset.mainStart(constants.dir)
 				t.calculateFlexItem(mode, &flexLines[index], first, &main, totalOffsetCross, flexLines[index].offsetCross, &overflowRect, constants)
 			}
-			return Rect[float32]{}
+			return Rect[float64]{}
 		}
 		t.calculateLayoutLine(&flexLines[index], &totalOffsetCross, &overflowRect, constants)
 	}
@@ -2111,8 +2152,8 @@ func (t *Tree) collectOOFCandidates(node NodeID, constants *algoConstants, candi
 	crossAxisFlexStartReversed := constants.isWrapReverse != crossIsRTL
 
 	// The static-position area in each axis is the container's content box.
-	mainArea := line[float32]{start: contentBoxInset.mainStart(dir), end: containerSize.main(dir) - contentBoxInset.mainEnd(dir)}
-	crossArea := line[float32]{start: contentBoxInset.crossStart(dir), end: containerSize.cross(dir) - contentBoxInset.crossEnd(dir)}
+	mainArea := line[float64]{start: contentBoxInset.mainStart(dir), end: containerSize.main(dir) - contentBoxInset.mainEnd(dir)}
+	crossArea := line[float64]{start: contentBoxInset.crossStart(dir), end: containerSize.cross(dir) - contentBoxInset.crossEnd(dir)}
 
 	// Main-axis static position (justify-content).
 	//
@@ -2205,11 +2246,11 @@ func (t *Tree) collectOOFCandidates(node NodeID, constants *algoConstants, candi
 }
 
 // sumAxisGaps returns the total space taken by gaps between numItems items.
-func sumAxisGaps(gap float32, numItems int) float32 {
+func sumAxisGaps(gap float64, numItems int) float64 {
 	if numItems <= 1 {
 		return 0
 	}
-	return gap * float32(numItems-1)
+	return gap * float64(numItems-1)
 }
 
 func hasPercentEdgesAxis(style *Style, axis absoluteAxis) bool {
@@ -2262,7 +2303,7 @@ func flexAxisPercentUnknowns(style *Style, axis absoluteAxis, innerFF feedForwar
 	return unknownPB, unknownMargin, unknownPref, unknownMin, unknownMax
 }
 
-func flexItemAspectPolluted(style *Style, dir FlexDirection, aspectRatio optF32, innerFF feedForwardCtx) (pollutedMain, pollutedCross bool) {
+func flexItemAspectPolluted(style *Style, dir FlexDirection, aspectRatio optF64, innerFF feedForwardCtx) (pollutedMain, pollutedCross bool) {
 	if aspectRatio.isNone() {
 		return false, false
 	}
@@ -2296,8 +2337,8 @@ func flexItemMainDependsOnContent(child *flexItem, style *Style, line *flexLine,
 	unknownPB, unknownMargin, unknownPref, unknownMin, unknownMax := flexAxisPercentUnknowns(style, mainAxis, constants.innerFeedForward)
 	unknownFlexBasis := axisDimUnknown(style.FlexBasis, mainFF.basisKnown, unknownPB, style.BoxSizing)
 	if !child.aspectRatio.isSome() && !unknownPB && !unknownMargin && !unknownMin && !unknownMax && child.maxSize.main(dir).isSome() {
-		locked := f32Max(child.minSize.main(dir).unwrapOr(0), pbMain)
-		if float32(child.maxSize.main(dir)) <= locked {
+		locked := f64Max(child.minSize.main(dir).unwrapOr(0), pbMain)
+		if float64(child.maxSize.main(dir)) <= locked {
 			return false
 		}
 	}
@@ -2308,14 +2349,14 @@ func flexItemMainDependsOnContent(child *flexItem, style *Style, line *flexLine,
 	if pollutedMain {
 		return true
 	}
-	if child.hypRaisedByAutoMin || child.autoMinUsedInClamp || (child.hasAutoMin && child.lineShrinking && child.flexShrink > 0) {
+	if child.ffFlags&ffHypRaisedByAutoMin != 0 || child.ffFlags&ffAutoMinUsedInClamp != 0 || (child.ffFlags&ffHasAutoMin != 0 && child.ffFlags&ffLineShrinking != 0 && child.flexShrink > 0) {
 		return true
 	}
-	hypCanShift := child.basisFromContent || (child.hasAutoMin && child.flexBasis < child.targetSize.main(dir))
+	hypCanShift := child.ffFlags&ffBasisFromContent != 0 || (child.ffFlags&ffHasAutoMin != 0 && child.flexBasis < child.targetSize.main(dir))
 	if (constants.toolbarOverflow || multiWrap) && hypCanShift {
 		return true
 	}
-	if !child.basisFromContent {
+	if child.ffFlags&ffBasisFromContent == 0 {
 		if style.FlexBasis.IsAuto() && style.Size.main(dir).IsAuto() && child.aspectRatio.isSome() {
 			if style.Size.cross(dir).IsAuto() && !constants.innerFeedForward.cross(dir).tight {
 				return true
@@ -2375,7 +2416,7 @@ func (t *Tree) buildFlexItemFeedForward(constants *algoConstants, line *flexLine
 	pbCross := crossAxisSum(rectAdd(item.padding, item.border), dir)
 
 	mainOut := buildFlexItemMainFF(constants, line, item, mainFF, crossFF, pbMain, unkPBMain, unkMarginMain, unkPrefMain, unkMinMain, unkMaxMain, unkFlexBasis, aspectPollutedMain)
-	crossOut := buildFlexItemCrossFF(constants, item, style, crossFF, pbCross, unkPBCross, unkMarginCross, unkPrefCross, unkMinCross, unkMaxCross, aspectPollutedCross)
+	crossOut := buildFlexItemCrossFF(constants, item, style, crossFF, pbCross, unkPBCross, unkMarginCross, unkPrefCross, unkMinCross, unkMaxCross, aspectPollutedCross, t.effScale())
 
 	if dir.isRow() {
 		return newFeedForwardCtx(mainOut, crossOut)
@@ -2384,7 +2425,7 @@ func (t *Tree) buildFlexItemFeedForward(constants *algoConstants, line *flexLine
 }
 
 func buildFlexItemMainFF(
-	constants *algoConstants, line *flexLine, item *flexItem, mainFF, crossFF feedForwardAxis, pbMain float32,
+	constants *algoConstants, line *flexLine, item *flexItem, mainFF, crossFF feedForwardAxis, pbMain float64,
 	unkPB, unkMargin, unkPref, unkMin, unkMax, unkFlexBasis, aspectPolluted bool,
 ) feedForwardAxis {
 	dir := constants.dir
@@ -2393,8 +2434,8 @@ func buildFlexItemMainFF(
 	percentClean := !unkPB && !unkMin && !unkMax && !aspectPolluted
 
 	if !item.aspectRatio.isSome() && percentClean && maxMain.isSome() {
-		locked := f32Max(minMain.unwrapOr(0), pbMain)
-		if float32(maxMain) <= locked {
+		locked := f64Max(minMain.unwrapOr(0), pbMain)
+		if float64(maxMain) <= locked {
 			return tightFFAxis(locked, mainFF.basisKnown)
 		}
 	}
@@ -2402,32 +2443,33 @@ func buildFlexItemMainFF(
 	inflexible := item.flexGrow == 0 && item.flexShrink == 0
 	siblingsSafe := inflexible || crossFF.tight || allOtherSiblingsMainCrossIndependent(line, item)
 	mainStable := mainFF.tight || inflexible ||
-		(item.size.main(dir).isSome() && item.flexGrow == 0 && !item.lineShrinking && allOtherSiblingsMainCrossIndependent(line, item))
+		(item.size.main(dir).isSome() && item.flexGrow == 0 && item.ffFlags&ffLineShrinking == 0 && allOtherSiblingsMainCrossIndependent(line, item))
 	canInheritMainTight := item.ffFlags&ffMainTargetDependsOnContent == 0 && percentClean && !unkMargin && !unkPref && !unkFlexBasis && siblingsSafe && mainStable
 	if canInheritMainTight && !constants.hasCollapsedItems {
 		return tightFFAxis(item.targetSize.main(dir), mainFF.basisKnown)
 	}
-	if canInheritMainTight && constants.hasCollapsedItems && !item.basisFromContent && !item.hypRaisedByAutoMin && !item.autoMinUsedInClamp && !(item.hasAutoMin && item.flexBasis < item.targetSize.main(dir)) {
+	if canInheritMainTight && constants.hasCollapsedItems && item.ffFlags&ffBasisFromContent == 0 && item.ffFlags&ffHypRaisedByAutoMin == 0 && item.ffFlags&ffAutoMinUsedInClamp == 0 && !(item.ffFlags&ffHasAutoMin != 0 && item.flexBasis < item.targetSize.main(dir)) {
 		return tightFFAxis(item.targetSize.main(dir), mainFF.basisKnown)
 	}
 
-	var lo float32
+	var lo float64
 	if !unkPB {
-		lo = f32Max(lo, pbMain)
+		lo = f64Max(lo, pbMain)
 	}
 	if !unkMin && minMain.isSome() {
-		lo = f32Max(lo, float32(minMain))
+		lo = f64Max(lo, float64(minMain))
 	}
-	hi := posInf32
+	hi := posInf64
 	if percentClean && maxMain.isSome() {
-		hi = f32Min(hi, float32(maxMain))
+		hi = f64Min(hi, float64(maxMain))
 	}
 	return looseFFAxis(lo, hi, mainFF.basisKnown, mainFF.unboundedScroll)
 }
 
 func buildFlexItemCrossFF(
-	constants *algoConstants, item *flexItem, style *Style, crossFF feedForwardAxis, pbCross float32,
+	constants *algoConstants, item *flexItem, style *Style, crossFF feedForwardAxis, pbCross float64,
 	unkPB, unkMargin, unkPref, unkMin, unkMax, aspectPolluted bool,
+	effScale float64,
 ) feedForwardAxis {
 	dir := constants.dir
 	stretched := item.isStretched(dir)
@@ -2435,16 +2477,16 @@ func buildFlexItemCrossFF(
 	maxCross := item.maxSize.cross(dir)
 	if stretched {
 		boxAdj := item.boxSizingAdjustment(style)
-		maxCross = sizeMaybeAdd(resolveSize(style.MaxSize, constants.nodeInnerSize), optSize(boxAdj)).cross(dir)
+		maxCross = sizeMaybeAdd(resolveSize(style.MaxSize, constants.nodeInnerSize, effScale), optSize(boxAdj)).cross(dir)
 	} else if item.aspectRatio.isSome() {
-		minCross = maybeApplyAspectRatio(item.minSize, item.aspectRatio).cross(dir)
-		maxCross = maybeApplyAspectRatio(item.maxSize, item.aspectRatio).cross(dir)
+		minCross = maybeApplyAspectRatio(item.minSize, item.aspectRatio, effScale).cross(dir)
+		maxCross = maybeApplyAspectRatio(item.maxSize, item.aspectRatio, effScale).cross(dir)
 	}
 	percentClean := !unkPB && !unkMin && !unkMax && !aspectPolluted
 
 	if percentClean && maxCross.isSome() {
-		locked := f32Max(minCross.unwrapOr(0), pbCross)
-		if float32(maxCross) <= locked {
+		locked := f64Max(minCross.unwrapOr(0), pbCross)
+		if float64(maxCross) <= locked {
 			return tightFFAxis(locked, crossFF.basisKnown)
 		}
 	}
@@ -2455,19 +2497,19 @@ func buildFlexItemCrossFF(
 		return tightFFAxis(item.targetSize.cross(dir), crossFF.basisKnown)
 	}
 
-	var lo float32
+	var lo float64
 	if !unkPB {
-		lo = f32Max(lo, pbCross)
+		lo = f64Max(lo, pbCross)
 	}
 	if !unkMin && !aspectPolluted && minCross.isSome() {
-		lo = f32Max(lo, float32(minCross))
+		lo = f64Max(lo, float64(minCross))
 	}
-	hi := posInf32
+	hi := posInf64
 	if percentClean && maxCross.isSome() {
-		hi = f32Min(hi, float32(maxCross))
+		hi = f64Min(hi, float64(maxCross))
 	}
-	if stretched && !constants.isWrap && !unkMargin && !unkPB && !unkMin && !aspectPolluted && isFinite(crossFF.max) {
-		hi = f32Min(hi, f32Max(crossFF.max-crossAxisSum(item.margin, dir), 0))
+	if stretched && !constants.isWrap && !unkMargin && !unkPB && !unkMin && !aspectPolluted && isFinite64(crossFF.max) {
+		hi = f64Min(hi, f64Max(crossFF.max-crossAxisSum(item.margin, dir), 0))
 	}
 	return looseFFAxis(lo, hi, crossFF.basisKnown, crossFF.unboundedScroll)
 }

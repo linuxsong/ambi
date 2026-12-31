@@ -9,8 +9,8 @@ type baselineQueries struct {
 
 type baselineEntry struct {
 	input cachedInput
-	size  Size[float32]
-	first optF32
+	size  Size[float64]
+	first optF64
 	next  uint32
 }
 
@@ -128,7 +128,7 @@ func (t *Tree) baselinesUnchanged(id NodeID) bool {
 	for i := head; i != 0; {
 		old := d.entries[i-1]
 		got := t.computeChildLayout(id, old.input.unpack())
-		if !sizeBitEq(got.size, old.size) || !optBitEq(got.firstBaseline, old.first) {
+		if !size64BitEq(got.size, old.size) || !optBitEq(got.firstBaseline, old.first) {
 			return false
 		}
 		i = old.next

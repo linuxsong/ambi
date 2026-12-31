@@ -1,6 +1,10 @@
 package core
 
-import "github.com/linuxsong/ambi/internal/layout"
+import (
+	"slices"
+
+	"github.com/linuxsong/ambi/internal/layout"
+)
 
 type lbScopeKind uint8
 
@@ -8,6 +12,7 @@ const (
 	lbScopeMain lbScopeKind = iota
 	lbScopeOverlay
 	lbScopeFallback
+	lbScopeVirtualRow
 )
 
 type lbScopeSpec struct {
@@ -16,6 +21,7 @@ type lbScopeSpec struct {
 	root       *RenderNode
 	ovCtx      overlayRunCtx
 	limitEpoch *uint64
+	failure    **virtualRowStep2Failure
 }
 
 type lbWaveResult struct {
@@ -45,10 +51,100 @@ type lbLoopResult struct {
 	fatalErr                   error
 }
 
+func rowSubtreeHasLB(rowNode *RenderNode) bool {
+	if rowNode == nil {
+		return false
+	}
+	var walk func(n *RenderNode) bool
+	walk = func(n *RenderNode) bool {
+		if isNilDeadOrLayerBoundaryHost(n) {
+			return false
+		}
+		if n.isLayoutBuilder() {
+			return true
+		}
+		return slices.ContainsFunc(n.children, walk)
+	}
+	return walk(rowNode)
+}
+
+func rowSubtreeHasPendingLBWork(t *treeStore, rowNode *RenderNode) bool {
+	if t == nil || t.layoutBuilderCount == 0 {
+		return false
+	}
+	var walk func(n *RenderNode, allowPath1 bool) bool
+	walk = func(n *RenderNode, allowPath1 bool) bool {
+		if isNilDeadOrLayerBoundaryHost(n) {
+			return false
+		}
+		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
+		if effectiveAllow && n.layoutID != invalidLayoutID && t.layout.Collapsed(n.layoutID) {
+			effectiveAllow = false
+		}
+		if n.isLayoutBuilder() && layoutBuilderRowNodeHasWork(t, n, effectiveAllow) {
+			return true
+		}
+		for _, ch := range n.children {
+			if walk(ch, effectiveAllow) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(rowNode, true)
+}
+
+func layoutBuilderRowNodeHasWork(t *treeStore, n *RenderNode, effectiveAllow bool) bool {
+	lb := n.layoutBuilderCold()
+	if lb == nil {
+		return false
+	}
+	if lb.buildFn == nil && len(n.children) > 0 {
+		return true
+	}
+	if len(n.children) > 0 && lb.subReconcileDirty {
+		return true
+	}
+	if !effectiveAllow {
+		return false
+	}
+	if n.dirty&dirtyPostLayout != 0 || lb.needsBuild || lb.pendingParentMigrated || !lb.hasBuilt {
+		return true
+	}
+	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state != computedClean {
+		return true
+	}
+	if n.layoutID == invalidLayoutID {
+		return false
+	}
+	obs := t.layout.ObservedConstraints(n.layoutID)
+	return obs.Active && boxConstraintsFromObserved(obs) != lb.lastConstraints
+}
+
+func rowSubtreeEvaluateLBChecks(t *treeStore, rowNode *RenderNode) {
+	var walk func(n *RenderNode, allowPath1 bool)
+	walk = func(n *RenderNode, allowPath1 bool) {
+		if isNilDeadOrLayerBoundaryHost(n) {
+			return
+		}
+		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
+		if effectiveAllow && n.layoutID != invalidLayoutID && t.layout.Collapsed(n.layoutID) {
+			effectiveAllow = false
+		}
+		if effectiveAllow && n.isLayoutBuilder() && n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state == computedCheck {
+			n.cold.buildSub.needsRun(t.app)
+		}
+		for _, ch := range n.children {
+			walk(ch, effectiveAllow)
+		}
+	}
+	walk(rowNode, true)
+}
+
 func countAncestorLayoutBuildersInLayer(n *RenderNode) int {
 	depth := 0
 	for cur := n; cur != nil; cur = cur.parentPtr {
-		if cur.isOverlayHost() {
+		if cur.isLayerBoundaryHost() {
 			break
 		}
 		if cur.isLayoutBuilder() {
@@ -128,15 +224,13 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, nextDepth int, effectiveAl
 		return true
 	}
 	if !effectiveAllow {
-		if n.dirty&dirtyPostLayout != 0 || !lb.hasBuilt {
-			lb.needsBuild = true
-		}
+		lb.needsBuild = true
 		n.dirty &^= dirtyPostLayout
 		return p.tryQueueLBPath2(n, lb, nextDepth, false, s)
 	}
 	if obs.Active {
 		nextC := boxConstraintsFromObserved(obs)
-		if p.lbNeedsPath1(n, lb, nextC, nextDepth, scope.scopeID, tx) {
+		if p.lbNeedsPath1(n, lb, nextC, nextDepth, scope, tx) {
 			if p.blockLBPath1IfLimited(n, lb, nextC, nextDepth, scope, tx) {
 				return p.tryQueueLBPath2(n, lb, nextDepth, effectiveAllow, s)
 			}

@@ -438,10 +438,14 @@ func (t *treeStore) markAllAnimAndDelayConsumersDirty() {
 
 func (t *treeStore) markDelayWakeRecDirty(n *RenderNode, rec delayWakeRec) {
 	if !rec.reconcileAt.IsZero() {
+		dirty := dirtyReconcile
 		if n.cold != nil && n.cold.buildSub != nil {
 			n.cold.buildSub.state = computedDirty
+			if n.cold.buildSub.kind == subPostLayout {
+				dirty = dirtyPostLayout
+			}
 		}
-		t.markDirty(n, dirtyReconcile)
+		t.markDirty(n, dirty)
 	}
 	if !rec.paintAt.IsZero() {
 		if sub := n.paintSubscriber(); sub != nil {
@@ -559,10 +563,14 @@ func (t *treeStore) flushDueNodeDelayWake(n *RenderNode, rec delayWakeRec, now t
 	fired := false
 	if !rec.reconcileAt.IsZero() && !rec.reconcileAt.After(now) {
 		rec.reconcileAt = time.Time{}
+		dirty := dirtyReconcile
 		if n.cold != nil && n.cold.buildSub != nil {
 			n.cold.buildSub.state = computedDirty
+			if n.cold.buildSub.kind == subPostLayout {
+				dirty = dirtyPostLayout
+			}
 		}
-		t.markDirty(n, dirtyReconcile)
+		t.markDirty(n, dirty)
 		fired = true
 	}
 	if !rec.paintAt.IsZero() && !rec.paintAt.After(now) {

@@ -403,7 +403,40 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 	return cp
 }
 
+func lbTapeKeyInTruncatedVS(key oracleLBKey, truncatedVSIDs map[NodeID]struct{}, preTree *treeStore) bool {
+	if len(truncatedVSIDs) == 0 || preTree == nil {
+		return false
+	}
+	if key.hostID.Valid() && key.hostID != ^NodeID(0) {
+		for cur := preTree.arena.resolve(key.hostID); cur != nil; cur = cur.parentPtr {
+			if cur.kind == kindVirtualScroll {
+				if _, ok := truncatedVSIDs[cur.id]; ok {
+					return true
+				}
+			}
+			if cur.isOverlayHost() {
+				break
+			}
+		}
+	}
+	for id := range truncatedVSIDs {
+		vsNode := preTree.arena.resolve(id)
+		if vsNode == nil {
+			continue
+		}
+		path := canonicalPathOfNode(vsNode)
+		if key.path == path || strings.HasPrefix(key.path, path+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *verifyBuildTape) unconsumedSummary() string {
+	return t.unconsumedSummaryExcept(nil, nil)
+}
+
+func (t *verifyBuildTape) unconsumedSummaryExcept(truncatedVSIDs map[NodeID]struct{}, preTree *treeStore) string {
 	if t == nil {
 		return ""
 	}
@@ -433,22 +466,22 @@ func (t *verifyBuildTape) unconsumedSummary() string {
 		}
 	}
 	for key, bits := range t.unfrozenBlockedLB {
-		if bits != 0 {
+		if bits != 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
 			return fmt.Sprintf("unconsumed unfrozen blocked LayoutBuilder entry (globalKey=%v path=%q bits=%#x)", key.gk, key.path, bits)
 		}
 	}
 	for key, rem := range t.lbReconciledCount {
-		if rem > 0 {
+		if rem > 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder reconciled entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, rem)
 		}
 	}
 	for key, q := range t.lbSubNeedsRunLog {
-		if q.pos < len(q.items) {
+		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder subNeedsRun entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, len(q.items)-q.pos)
 		}
 	}
 	for key, q := range t.lbSubReconcileLog {
-		if q.pos < len(q.items) {
+		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder subReconcile entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, len(q.items)-q.pos)
 		}
 	}
@@ -1909,7 +1942,7 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 		if !skipPaint {
 			refPipe.runSemanticsExportPhaseWithSelection(refRoot, width, height, p.tree.sem.axEnabled, presentSt.resolvedTextSel)
 		}
-		if rem := replayTape.unconsumedSummary(); rem != "" {
+		if rem := replayTape.unconsumedSummaryExcept(presentSt.truncatedVSIDs, refTree.verifySourceTree); rem != "" {
 			err = mismatchf("%s", rem)
 			return
 		}

@@ -373,6 +373,27 @@ type purgedFaultMeta struct {
 	deadOverlayIDs []NodeID
 }
 
+func mergePurgedFaultMeta(dst, src *purgedFaultMeta) *purgedFaultMeta {
+	if src == nil {
+		return dst
+	}
+	if dst == nil {
+		dst = &purgedFaultMeta{}
+	}
+	for _, ref := range src.refs {
+		if ref != nil && !slices.Contains(dst.refs, ref) {
+			dst.refs = append(dst.refs, ref)
+		}
+	}
+	for _, id := range src.nodeIDs {
+		dst.nodeIDs = appendUniqueNodeID(dst.nodeIDs, id)
+	}
+	for _, id := range src.deadOverlayIDs {
+		dst.deadOverlayIDs = appendUniqueNodeID(dst.deadOverlayIDs, id)
+	}
+	return dst
+}
+
 func collectDirectOwnedPurgedFaultMeta(children []*RenderNode, owner *RenderNode, dst *purgedFaultMeta) {
 	for _, r := range children {
 		if r != nil && r.parentPtr == owner {

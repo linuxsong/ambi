@@ -23,7 +23,7 @@ func TestStyleBuilderMinMaxPercent(t *testing.T) {
 	}
 	rs := st.spec.core
 	ls := toLayoutStyle(&rs, LayoutDirectionLeftToRight, false)
-	if ls.MinSize.Width != layout.Percent(0.25) {
+	if ls.MinSize.Width != layout.Percent(25) {
 		t.Fatalf("MinWidthPercent = %+v, want 25%%", ls.MinSize.Width)
 	}
 	if ls.MinSize.Height != layout.Percent(0) {
@@ -32,7 +32,7 @@ func TestStyleBuilderMinMaxPercent(t *testing.T) {
 	if ls.MaxSize.Width != layout.Percent(0) {
 		t.Fatalf("MaxWidthPercent(NaN) = %+v, want 0%%", ls.MaxSize.Width)
 	}
-	if ls.MaxSize.Height != layout.Percent(0.8) {
+	if ls.MaxSize.Height != layout.Percent(80) {
 		t.Fatalf("MaxHeightPercent(80) = %+v, want 80%%", ls.MaxSize.Height)
 	}
 
@@ -47,7 +47,7 @@ func TestStyleBuilderMinMaxPercent(t *testing.T) {
 	if lsExt.MinSize.Width != layout.Percent(0) || lsExt.MinSize.Height != layout.Percent(0) {
 		t.Fatalf("Inf percents = (%+v, %+v), want 0%%", lsExt.MinSize.Width, lsExt.MinSize.Height)
 	}
-	if lsExt.MaxSize.Width != layout.Percent(1.5) {
+	if lsExt.MaxSize.Width != layout.Percent(150) {
 		t.Fatalf("MaxWidthPercent(150) = %+v, want 150%%", lsExt.MaxSize.Width)
 	}
 

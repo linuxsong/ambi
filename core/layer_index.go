@@ -359,7 +359,8 @@ func (w *layerWalk) roots(layerID NodeID) []*RenderNode {
 // claimLayer walks and seals one layer without executing its containers.
 func (p *framePipeline) claimLayer(layerID NodeID) (*RenderNode, error) {
 	idx := &p.handleIndex
-	w := layerWalk{p: p, idx: idx, visit: layerVisitClaim, layerID: layerID}
+	w := layerWalk{p: p, idx: idx, visit: layerVisitClaim, layerID: layerID, failed: idx.failed[:0]}
+	defer func() { idx.failed = shrinkOrClearSlice(w.failed) }()
 	if !w.layer(nil, w.roots(layerID)) {
 		idx.cur.clear()
 		return w.dupNode, w.dupErr
@@ -443,6 +444,7 @@ func (p *framePipeline) absorbPaintFallback(boundary *RenderNode) bool {
 // transaction.
 func (p *framePipeline) commitLiveHandles() error {
 	t, idx := p.tree, &p.handleIndex
+	oldRefs, oldScroll := t.refs, t.scrollControllers
 	if err := p.claimLiveLayers(); err != nil {
 		t.pruneDeadRefs()
 		t.pruneDeadTextFieldHosts()
@@ -455,6 +457,12 @@ func (p *framePipeline) commitLiveHandles() error {
 	t.commitScrollControllers(idx.sealed.scroll)
 	idx.sealed.refs, idx.sealed.scroll = nil, nil
 	idx.closeFrame()
+	if oldRefs != nil {
+		idx.cur.refs = shrinkOrClearMap(oldRefs)
+	}
+	if oldScroll != nil {
+		idx.cur.scroll = shrinkOrClearMap(oldScroll)
+	}
 	return nil
 }
 

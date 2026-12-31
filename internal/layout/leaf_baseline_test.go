@@ -176,7 +176,7 @@ func TestLeafBaseline(t *testing.T) {
 		}
 		leafID := tree2.NewLeaf(DefaultStyle(), probe)
 		// Call computeChildLayout in ComputeSize directly to verify Baselines is skipped.
-		_ = tree2.measureChildSizeBoth(leafID, sizeNone, sizeNone, definiteAvailable(100, 100), sizingModeInherentSize)
+		_ = tree2.measureChildSizeBoth(leafID, sizeNone, sizeNone, availSizeFromPublic(definiteAvailable(100, 100), 1), sizingModeInherentSize)
 		if probe.baselineCalls != 0 {
 			t.Fatalf("Baselines called %d times during runModeComputeSize, want 0", probe.baselineCalls)
 		}

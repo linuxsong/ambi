@@ -52,45 +52,60 @@ func (b *itemBatcher) next(itemIdxs []int, items []gridItem) ([]int, bool, bool)
 	return batch, b.currentIsFlex, true
 }
 
+type trackEstimateMode uint8
+
+const (
+	trackEstimateMaxDefinite trackEstimateMode = iota
+	trackEstimateBaseSize
+)
+
+func (m trackEstimateMode) estimate(tr *gridTrack, parentSize optF64, effScale float64) optF64 {
+	if m == trackEstimateBaseSize {
+		return some(tr.baseSize)
+	}
+	return tr.maxTrackSizingFunction.definiteValue(parentSize, effScale)
+}
+
 type intrinsicSizeMeasurer struct {
-	tree                 *Tree
-	otherAxisTracks      []gridTrack
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32
-	axis                 abstractAxis
-	innerNodeSize        Size[optF32]
+	tree            *Tree
+	otherAxisTracks []gridTrack
+	estimateMode    trackEstimateMode
+	axis            abstractAxis
+	innerNodeSize   Size[optF64]
 }
 
-func (m *intrinsicSizeMeasurer) gridAreaSize(item *gridItem, axisTracks []gridTrack) Size[optF32] {
-	return item.gridAreaSizeCached(m.axis, axisTracks, m.otherAxisTracks, m.innerNodeSize, m.getTrackSizeEstimate)
+func (m *intrinsicSizeMeasurer) gridAreaSize(item *gridItem, axisTracks []gridTrack) Size[optF64] {
+	return item.gridAreaSizeCached(m.axis, axisTracks, m.otherAxisTracks, m.innerNodeSize, m.estimateMode, m.tree.effScale())
 }
 
-func (m *intrinsicSizeMeasurer) minContentContribution(item *gridItem, axisTracks []gridTrack) float32 {
+func (m *intrinsicSizeMeasurer) minContentContribution(item *gridItem, axisTracks []gridTrack) float64 {
 	area := m.gridAreaSize(item, axisTracks)
 	avail := area.withAbstract(m.axis, none)
-	margins := item.marginsAxisSumsWithBaselineShims(avail.Width)
+	margins := item.marginsAxisSumsWithBaselineShims(avail.Width, m.tree.effScale())
 	return item.minContentContributionCached(m.axis, m.tree, area, avail) + margins.getAbstract(m.axis)
 }
 
-func (m *intrinsicSizeMeasurer) maxContentContribution(item *gridItem, axisTracks []gridTrack) float32 {
+func (m *intrinsicSizeMeasurer) maxContentContribution(item *gridItem, axisTracks []gridTrack) float64 {
 	area := m.gridAreaSize(item, axisTracks)
 	avail := area.withAbstract(m.axis, none)
-	margins := item.marginsAxisSumsWithBaselineShims(avail.Width)
+	margins := item.marginsAxisSumsWithBaselineShims(avail.Width, m.tree.effScale())
 	return item.maxContentContributionCached(m.axis, m.tree, area, avail) + margins.getAbstract(m.axis)
 }
 
-func (m *intrinsicSizeMeasurer) minimumContribution(item *gridItem, axisTracks []gridTrack) float32 {
+func (m *intrinsicSizeMeasurer) minimumContribution(item *gridItem, axisTracks []gridTrack) float64 {
 	area := m.gridAreaSize(item, axisTracks)
 	avail := area.withAbstract(m.axis, none)
-	margins := item.marginsAxisSumsWithBaselineShims(avail.Width)
+	margins := item.marginsAxisSumsWithBaselineShims(avail.Width, m.tree.effScale())
 	return item.minimumContributionCached(m.tree, m.axis, axisTracks, area, m.innerNodeSize) + margins.getAbstract(m.axis)
 }
 
 func computeAlignmentGutterAdjustment(
 	alignment AlignContent,
-	axisInnerNodeSize optF32,
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
+	axisInnerNodeSize optF64,
+	estimateMode trackEstimateMode,
+	effScale float64,
 	tracks []gridTrack,
-) float32 {
+) float64 {
 	if len(tracks) <= 1 {
 		return 0
 	}
@@ -113,30 +128,30 @@ func computeAlignmentGutterAdjustment(
 		return 0
 	}
 
-	innerSz := float32(axisInnerNodeSize)
-	var trackSizeSum float32
+	innerSz := float64(axisInnerNodeSize)
+	var trackSizeSum float64
 	count := 0
 	allDefinite := true
 	for i := range tracks {
 		if i%2 == 1 && !tracks[i].isCollapsed {
 			count++
 		}
-		est := getTrackSizeEstimate(&tracks[i], some(innerSz))
+		est := estimateMode.estimate(&tracks[i], some(innerSz), effScale)
 		if est.isNone() {
 			allDefinite = false
 			break
 		}
-		trackSizeSum += float32(est)
+		trackSizeSum += float64(est)
 	}
-	var freeSpace float32
+	var freeSpace float64
 	if allDefinite {
-		freeSpace = f32Max(0, innerSz-trackSizeSum)
+		freeSpace = f64Max(0, innerSz-trackSizeSum)
 	}
 	if count < 2 {
 		return 0
 	}
 	weightedTrackCount := (count-1)*innerWeight + 2*outerWeight
-	return (freeSpace / float32(weightedTrackCount)) * float32(innerWeight)
+	return (freeSpace / float64(weightedTrackCount)) * float64(innerWeight)
 }
 
 func resolveItemTrackIndexes(items []gridItem, columnCounts, rowCounts trackCounts) {
@@ -179,33 +194,34 @@ func determineIfItemCrossesFlexibleOrIntrinsicTracks(items []gridItem, columns, 
 
 func (t *Tree) trackSizingAlgorithm(
 	axis abstractAxis,
-	axisMinSize, axisMaxSize optF32,
+	axisMinSize, axisMaxSize optF64,
 	axisAlignment, otherAxisAlignment AlignContent,
-	availableGridSpace Size[AvailableSpace],
-	innerNodeSize Size[optF32],
+	availableGridSpace Size[availableSpace64],
+	innerNodeSize Size[optF64],
 	axisTracks, otherAxisTracks []gridTrack,
 	items []gridItem,
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
+	estimateMode trackEstimateMode,
 	hasBaselineAlignedItem bool,
 	axisDefinite bool,
 ) {
+	effScale := t.effScale()
 	for i := range axisTracks {
 		axisTracks[i].expandedFrFixed = false
 		axisTracks[i].stretchedSingleAuto = false
 	}
 
 	percentageBasis := innerNodeSize.getAbstract(axis).or(axisMinSize)
-	initializeTrackSizes(axisTracks, percentageBasis)
+	initializeTrackSizes(axisTracks, percentageBasis, effScale)
 
 	axisInnerNodeSize := innerNodeSize.getAbstract(axis)
 	for i := range axisTracks {
-		axisTracks[i].resolveFitContentLimit(axisInnerNodeSize)
+		axisTracks[i].resolveFitContentLimit(axisInnerNodeSize, effScale)
 	}
 
 	allFixedFinal := true
 	for i := range axisTracks {
 		tr := &axisTracks[i]
-		if tr.baseSize != tr.growthLimit || tr.minTrackSizingFunction.definiteValue(percentageBasis).isNone() {
+		if tr.baseSize != tr.growthLimit || tr.minTrackSizingFunction.definiteValue(percentageBasis, effScale).isNone() {
 			allFixedFinal = false
 			break
 		}
@@ -217,7 +233,8 @@ func (t *Tree) trackSizingAlgorithm(
 	gutterAdjustment := computeAlignmentGutterAdjustment(
 		otherAxisAlignment,
 		innerNodeSize.getAbstract(axis.other()),
-		getTrackSizeEstimate,
+		estimateMode,
+		effScale,
 		otherAxisTracks,
 	)
 	if len(otherAxisTracks) > 3 {
@@ -236,7 +253,7 @@ func (t *Tree) trackSizingAlgorithm(
 	// Only content-dependent rows need baseline contributions. Columns
 	// (including distributed gutters) are now available for wrapping.
 	if hasBaselineAlignedItem {
-		t.resolveItemBaselines(items, axisTracks, otherAxisTracks, innerNodeSize, getTrackSizeEstimate)
+		t.resolveItemBaselines(items, axisTracks, otherAxisTracks, innerNodeSize, estimateMode)
 	}
 
 	t.resolveIntrinsicTrackSizes(
@@ -246,20 +263,20 @@ func (t *Tree) trackSizingAlgorithm(
 		items,
 		availableGridSpace.getAbs(axis.asAbsNaive()),
 		innerNodeSize,
-		getTrackSizeEstimate,
+		estimateMode,
 	)
 
-	maximiseTracks(axisTracks, availableGridSpace.getAbs(axis.asAbsNaive()))
+	maximiseTracks(axisTracks, availableGridSpace.getAbs(axis.asAbsNaive()), effScale)
 
-	var availForExpansion AvailableSpace
+	var availForExpansion availableSpace64
 	if axisInnerNodeSize.isSome() {
-		availForExpansion = Definite(float32(axisInnerNodeSize))
+		availForExpansion = definite64(float64(axisInnerNodeSize))
 	} else {
 		av := availableGridSpace.getAbs(axis.asAbsNaive())
 		if av.Kind == AvailableMinContent && axis == abstractAxisInline {
-			availForExpansion = MinContent()
+			availForExpansion = minContent64()
 		} else {
-			availForExpansion = MaxContent()
+			availForExpansion = maxContent64()
 		}
 	}
 
@@ -272,7 +289,7 @@ func (t *Tree) trackSizingAlgorithm(
 		axisMaxSize,
 		availForExpansion,
 		innerNodeSize,
-		getTrackSizeEstimate,
+		estimateMode,
 		percentageBasis,
 		axisDefinite,
 	)
@@ -293,7 +310,7 @@ func flushPlannedGrowthLimitIncreases(tracks []gridTrack, setInfinitelyGrowable 
 	for i := range tracks {
 		tr := &tracks[i]
 		if tr.growthLimitPlannedIncrease > 0 {
-			if tr.growthLimit == posInf32 {
+			if tr.growthLimit == posInf64 {
 				tr.growthLimit = tr.baseSize + tr.growthLimitPlannedIncrease
 			} else {
 				tr.growthLimit += tr.growthLimitPlannedIncrease
@@ -306,21 +323,22 @@ func flushPlannedGrowthLimitIncreases(tracks []gridTrack, setInfinitelyGrowable 
 	}
 }
 
-func initializeTrackSizes(axisTracks []gridTrack, axisInnerNodeSize optF32) {
+func initializeTrackSizes(axisTracks []gridTrack, axisInnerNodeSize optF64, effScale float64) {
 	for i := range axisTracks {
 		tr := &axisTracks[i]
-		tr.baseSize = tr.minTrackSizingFunction.definiteValue(axisInnerNodeSize).unwrapOr(0)
-		tr.growthLimit = tr.maxTrackSizingFunction.definiteValue(axisInnerNodeSize).unwrapOr(posInf32)
+		tr.baseSize = tr.minTrackSizingFunction.definiteValue(axisInnerNodeSize, effScale).unwrapOr(0)
+		tr.growthLimit = tr.maxTrackSizingFunction.definiteValue(axisInnerNodeSize, effScale).unwrapOr(posInf64)
 		if tr.growthLimit < tr.baseSize {
 			tr.growthLimit = tr.baseSize
 		}
 	}
 }
 
-func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack, inner Size[optF32], estimate func(*gridTrack, optF32) optF32) {
+func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack, inner Size[optF64], estimateMode trackEstimateMode) {
 	counts := t.getGridItemIdxs(len(rows))
 	defer t.putGridItemIdxs(counts)
 	clear(counts)
+	effScale := t.effScale()
 	for i := range items {
 		it := &items[i]
 		if it.participatesInBaselineAlignment() {
@@ -332,7 +350,7 @@ func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack,
 		if counts[it.rowIndexes.start] < 2 || !it.participatesInBaselineAlignment() {
 			continue
 		}
-		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimate)
+		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimateMode, effScale)
 		var result gridItemLayout
 		t.layoutGridItem(runModeBaseline, it, area, &result, nil)
 		it.marginBoxBaseline = result.baseline + result.margin.Top.unwrapOr(0)
@@ -366,18 +384,20 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 	axis abstractAxis,
 	axisTracks, otherAxisTracks []gridTrack,
 	items []gridItem,
-	axisAvailableGridSpace AvailableSpace,
-	innerNodeSize Size[optF32],
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
+	axisAvailableGridSpace availableSpace64,
+	innerNodeSize Size[optF64],
+	estimateMode trackEstimateMode,
 ) {
 	if len(items) == 0 {
 		for i := range axisTracks {
-			if axisTracks[i].growthLimit == posInf32 {
+			if axisTracks[i].growthLimit == posInf64 {
 				axisTracks[i].growthLimit = axisTracks[i].baseSize
 			}
 		}
 		return
 	}
+
+	effScale := t.effScale()
 
 	// Partition non-flex items to the front (in source order) and flex items to
 	// the back, matching Taffy's FrontBackVecBuilder.
@@ -406,11 +426,11 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 
 	axisInnerNodeSize := innerNodeSize.getAbstract(axis)
 	sizer := intrinsicSizeMeasurer{
-		tree:                 t,
-		otherAxisTracks:      otherAxisTracks,
-		getTrackSizeEstimate: getTrackSizeEstimate,
-		axis:                 axis,
-		innerNodeSize:        innerNodeSize,
+		tree:            t,
+		otherAxisTracks: otherAxisTracks,
+		estimateMode:    estimateMode,
+		axis:            axis,
+		innerNodeSize:   innerNodeSize,
 	}
 
 	batcher := newItemBatcher(axis)
@@ -429,37 +449,37 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 				newBase := tr.baseSize
 				switch {
 				case tr.minTrackSizingFunction.Kind == MinTrackMinContent:
-					newBase = f32Max(tr.baseSize, sizer.minContentContribution(it, axisTracks))
+					newBase = f64Max(tr.baseSize, sizer.minContentContribution(it, axisTracks))
 				case tr.minTrackSizingFunction.Kind == MinTrackMaxContent:
-					newBase = f32Max(tr.baseSize, sizer.maxContentContribution(it, axisTracks))
+					newBase = f64Max(tr.baseSize, sizer.maxContentContribution(it, axisTracks))
 				case tr.minTrackSizingFunction.behavesAsAuto(axisInnerNodeSize):
-					var space float32
+					var space float64
 					if (axisAvailableGridSpace.Kind == AvailableMinContent || axisAvailableGridSpace.Kind == AvailableMaxContent) &&
 						!it.overflow.getAbs(axis.asAbsNaive()).isScrollContainer() {
 						axisMin := sizer.minimumContribution(it, axisTracks)
 						axisMinContent := sizer.minContentContribution(it, axisTracks)
-						limit := tr.maxTrackSizingFunction.definiteLimit(axisInnerNodeSize)
-						space = f32Max(float32(some(axisMinContent).maybeMin(limit)), axisMin)
+						limit := tr.maxTrackSizingFunction.definiteLimit(axisInnerNodeSize, effScale)
+						space = f64Max(float64(some(axisMinContent).maybeMin(limit)), axisMin)
 					} else {
 						space = sizer.minimumContribution(it, axisTracks)
 					}
-					newBase = f32Max(tr.baseSize, space)
+					newBase = f64Max(tr.baseSize, space)
 				}
 				axisTracks[trackIdx].baseSize = newBase
 
 				tr = &axisTracks[trackIdx]
 				maxFn := tr.maxTrackSizingFunction
 				fitLimit := tr.fitContentLimit()
-				var minContentContrib optF32 = none
+				minContentContrib := none
 				if tr.hasIntrinsicSizingFunction() {
 					minContentContrib = some(sizer.minContentContribution(it, axisTracks))
 				}
-				var plannedIncrease optF32 = none
+				plannedIncrease := none
 				switch {
 				case maxFn.isFitContent():
-					maxContentContrib := f32Min(sizer.maxContentContribution(it, axisTracks), fitLimit)
+					maxContentContrib := f64Min(sizer.maxContentContribution(it, axisTracks), fitLimit)
 					if minContentContrib.isSome() && !it.overflow.getAbs(axis.asAbsNaive()).isScrollContainer() {
-						plannedIncrease = some(f32Max(float32(minContentContrib), maxContentContrib))
+						plannedIncrease = some(f64Max(float64(minContentContrib), maxContentContrib))
 					} else {
 						plannedIncrease = some(maxContentContrib)
 					}
@@ -469,17 +489,17 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 					plannedIncrease = minContentContrib
 				}
 				if plannedIncrease.isSome() {
-					tr.growthLimitPlannedIncrease = f32Max(tr.growthLimitPlannedIncrease, float32(plannedIncrease))
+					tr.growthLimitPlannedIncrease = f64Max(tr.growthLimitPlannedIncrease, float64(plannedIncrease))
 				}
 			}
 
 			for i := range axisTracks {
 				tr := &axisTracks[i]
 				if tr.growthLimitPlannedIncrease > 0 {
-					if tr.growthLimit == posInf32 {
+					if tr.growthLimit == posInf64 {
 						tr.growthLimit = tr.growthLimitPlannedIncrease
 					} else {
-						tr.growthLimit = f32Max(tr.growthLimit, tr.growthLimitPlannedIncrease)
+						tr.growthLimit = f64Max(tr.growthLimit, tr.growthLimitPlannedIncrease)
 					}
 				}
 				tr.infinitelyGrowable = false
@@ -497,25 +517,25 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 			if !it.crossesIntrinsicTrack(axis) {
 				continue
 			}
-			var space float32
+			var space float64
 			if (axisAvailableGridSpace.Kind == AvailableMinContent || axisAvailableGridSpace.Kind == AvailableMaxContent) &&
 				!it.overflow.getAbs(axis.asAbsNaive()).isScrollContainer() {
 				axisMin := sizer.minimumContribution(it, axisTracks)
 				axisMinContent := sizer.minContentContribution(it, axisTracks)
-				limit := it.spannedTrackLimit(axis, axisTracks, axisInnerNodeSize)
-				limitedMinContent := f32Max(float32(some(axisMinContent).maybeMin(limit)), axisMin)
+				limit := it.spannedTrackLimit(axis, axisTracks, axisInnerNodeSize, effScale)
+				limitedMinContent := f64Max(float64(some(axisMinContent).maybeMin(limit)), axisMin)
 				if isFlex {
 					lo, hi := it.trackRangeExcludingLines(axis)
 					spanned := axisTracks[lo:hi]
-					var inflexibleSizes float32
+					var inflexibleSizes float64
 					for i := range spanned {
 						if !spanned[i].isFlexible() {
 							inflexibleSizes += spanned[i].baseSize
 						}
 					}
-					scale := f32Min(crossedFlexFactorSum(spanned), 1)
-					excess := f32Max(limitedMinContent-inflexibleSizes, 0)
-					space = f32Max(axisMin, inflexibleSizes+excess*scale)
+					scale := f64Min(crossedFlexFactorSum(spanned), 1)
+					excess := f64Max(limitedMinContent-inflexibleSizes, 0)
+					space = f64Max(axisMin, inflexibleSizes+excess*scale)
 				} else {
 					space = limitedMinContent
 				}
@@ -526,12 +546,12 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 			tracks := axisTracks[lo:hi]
 			if space > 0 {
 				isIntrinsicMin := func(tr *gridTrack) bool {
-					return tr.minTrackSizingFunction.definiteValue(axisInnerNodeSize).isNone()
+					return tr.minTrackSizingFunction.definiteValue(axisInnerNodeSize, effScale).isNone()
 				}
 				if it.overflow.getAbs(axis.asAbsNaive()).isScrollContainer() {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, isIntrinsicMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMinimum)
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, isIntrinsicMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMinimum, effScale)
 				} else {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, isIntrinsicMin, func(tr *gridTrack) float32 { return tr.growthLimit }, intrinsicContributionMinimum)
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, isIntrinsicMin, func(tr *gridTrack) float64 { return tr.growthLimit }, intrinsicContributionMinimum, effScale)
 				}
 			}
 		}
@@ -551,9 +571,9 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 			tracks := axisTracks[lo:hi]
 			if space > 0 {
 				if it.overflow.getAbs(axis.asAbsNaive()).isScrollContainer() {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, isMinOrMaxMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMinimum)
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, isMinOrMaxMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMinimum, effScale)
 				} else {
-					distributeItemSpaceToBaseSize(isFlex, space, tracks, isMinOrMaxMin, func(tr *gridTrack) float32 { return tr.growthLimit }, intrinsicContributionMinimum)
+					distributeItemSpaceToBaseSize(isFlex, space, tracks, isMinOrMaxMin, func(tr *gridTrack) float64 { return tr.growthLimit }, intrinsicContributionMinimum, effScale)
 				}
 			}
 		}
@@ -573,19 +593,19 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 					continue
 				}
 				axisMaxContent := sizer.maxContentContribution(it, axisTracks)
-				limit := it.spannedTrackLimit(axis, axisTracks, axisInnerNodeSize)
-				space := float32(some(axisMaxContent).maybeMin(limit))
+				limit := it.spannedTrackLimit(axis, axisTracks, axisInnerNodeSize, effScale)
+				space := float64(some(axisMaxContent).maybeMin(limit))
 				lo, hi := it.trackRangeExcludingLines(axis)
 				spanned := axisTracks[lo:hi]
 				if isFlex {
-					var inflexibleSizes float32
+					var inflexibleSizes float64
 					for i := range spanned {
 						if !spanned[i].isFlexible() {
 							inflexibleSizes += spanned[i].baseSize
 						}
 					}
-					scale := f32Min(crossedFlexFactorSum(spanned), 1)
-					space = inflexibleSizes + f32Max(space-inflexibleSizes, 0)*scale
+					scale := f64Min(crossedFlexFactorSum(spanned), 1)
+					space = inflexibleSizes + f64Max(space-inflexibleSizes, 0)*scale
 				}
 				if space > 0 {
 					hasAnyMaxContent := false
@@ -596,9 +616,9 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 						}
 					}
 					if hasAnyMaxContent {
-						distributeItemSpaceToBaseSize(isFlex, space, spanned, hasMaxContentMin, func(*gridTrack) float32 { return posInf32 }, intrinsicContributionMaximum)
+						distributeItemSpaceToBaseSize(isFlex, space, spanned, hasMaxContentMin, func(*gridTrack) float64 { return posInf64 }, intrinsicContributionMaximum, effScale)
 					} else {
-						distributeItemSpaceToBaseSize(isFlex, space, spanned, hasAutoMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMaximum)
+						distributeItemSpaceToBaseSize(isFlex, space, spanned, hasAutoMin, (*gridTrack).fitContentLimitedGrowthLimit, intrinsicContributionMaximum, effScale)
 					}
 				}
 			}
@@ -618,7 +638,7 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 			lo, hi := it.trackRangeExcludingLines(axis)
 			tracks := axisTracks[lo:hi]
 			if space > 0 {
-				distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMaxContentMin, func(tr *gridTrack) float32 { return tr.growthLimit }, intrinsicContributionMaximum)
+				distributeItemSpaceToBaseSize(isFlex, space, tracks, hasMaxContentMin, func(tr *gridTrack) float64 { return tr.growthLimit }, intrinsicContributionMaximum, effScale)
 			}
 		}
 		flushPlannedBaseSizeIncreases(axisTracks)
@@ -643,7 +663,7 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 				space := sizer.minContentContribution(it, axisTracks)
 				lo, hi := it.trackRangeExcludingLines(axis)
 				if space > 0 {
-					distributeItemSpaceToGrowthLimit(space, axisTracks[lo:hi], hasIntrinsicMax)
+					distributeItemSpaceToGrowthLimit(space, axisTracks[lo:hi], hasIntrinsicMax, effScale)
 				}
 			}
 			flushPlannedGrowthLimitIncreases(axisTracks, true)
@@ -661,7 +681,7 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 				space := sizer.maxContentContribution(it, axisTracks)
 				lo, hi := it.trackRangeExcludingLines(axis)
 				if space > 0 {
-					distributeItemSpaceToGrowthLimit(space, axisTracks[lo:hi], hasMaxContentMax)
+					distributeItemSpaceToGrowthLimit(space, axisTracks[lo:hi], hasMaxContentMax, effScale)
 				}
 			}
 			flushPlannedGrowthLimitIncreases(axisTracks, false)
@@ -670,14 +690,14 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 
 	// Step 5: Resolve remaining infinite growth limits to base_size.
 	for i := range axisTracks {
-		if axisTracks[i].growthLimit == posInf32 {
+		if axisTracks[i].growthLimit == posInf64 {
 			axisTracks[i].growthLimit = axisTracks[i].baseSize
 		}
 	}
 }
 
-func crossedFlexFactorSum(tracks []gridTrack) float32 {
-	var sum float32
+func crossedFlexFactorSum(tracks []gridTrack) float64 {
+	var sum float64
 	for i := range tracks {
 		if tracks[i].isFlexible() {
 			sum += tracks[i].flexFactor()
@@ -688,37 +708,39 @@ func crossedFlexFactorSum(tracks []gridTrack) float32 {
 
 func distributeItemSpaceToBaseSize(
 	isFlex bool,
-	space float32,
+	space float64,
 	tracks []gridTrack,
 	trackIsAffected func(*gridTrack) bool,
-	trackLimit func(*gridTrack) float32,
+	trackLimit func(*gridTrack) float64,
 	contribType intrinsicContributionType,
+	effScale float64,
 ) {
 	if isFlex {
 		filter := func(tr *gridTrack) bool { return tr.isFlexible() && trackIsAffected(tr) }
-		var flexFactorSum float32
+		var flexFactorSum float64
 		for i := range tracks {
 			if filter(&tracks[i]) {
 				flexFactorSum += tracks[i].flexFactor()
 			}
 		}
 		if flexFactorSum > 0 {
-			distributeItemSpaceToBaseSizeInner(space, tracks, filter, (*gridTrack).flexFactor, trackLimit, contribType)
+			distributeItemSpaceToBaseSizeInner(space, tracks, filter, (*gridTrack).flexFactor, trackLimit, contribType, effScale)
 		} else {
-			distributeItemSpaceToBaseSizeInner(space, tracks, filter, func(*gridTrack) float32 { return 1 }, trackLimit, contribType)
+			distributeItemSpaceToBaseSizeInner(space, tracks, filter, func(*gridTrack) float64 { return 1 }, trackLimit, contribType, effScale)
 		}
 		return
 	}
-	distributeItemSpaceToBaseSizeInner(space, tracks, trackIsAffected, func(*gridTrack) float32 { return 1 }, trackLimit, contribType)
+	distributeItemSpaceToBaseSizeInner(space, tracks, trackIsAffected, func(*gridTrack) float64 { return 1 }, trackLimit, contribType, effScale)
 }
 
 func distributeItemSpaceToBaseSizeInner(
-	space float32,
+	space float64,
 	tracks []gridTrack,
 	trackIsAffected func(*gridTrack) bool,
-	trackProportion func(*gridTrack) float32,
-	trackLimit func(*gridTrack) float32,
+	trackProportion func(*gridTrack) float64,
+	trackLimit func(*gridTrack) float64,
 	contribType intrinsicContributionType,
+	effScale float64,
 ) {
 	anyAffected := false
 	for i := range tracks {
@@ -731,15 +753,15 @@ func distributeItemSpaceToBaseSizeInner(
 		return
 	}
 
-	getBaseSize := func(tr *gridTrack) float32 { return tr.baseSize }
-	var trackSizes float32
+	getBaseSize := func(tr *gridTrack) float64 { return tr.baseSize }
+	var trackSizes float64
 	for i := range tracks {
 		trackSizes += tracks[i].baseSize
 	}
-	extraSpace := f32Max(0, space-trackSizes)
+	extraSpace := f64Max(0, space-trackSizes)
 
-	const threshold = 0.000001
-	extraSpace = distributeSpaceUpToLimits(extraSpace, tracks, trackIsAffected, trackProportion, getBaseSize, trackLimit)
+	threshold := 0.000001 * effScale
+	extraSpace = distributeSpaceUpToLimits(extraSpace, tracks, trackIsAffected, trackProportion, getBaseSize, trackLimit, effScale)
 
 	if extraSpace > threshold {
 		var filter func(*gridTrack) bool
@@ -764,6 +786,7 @@ func distributeItemSpaceToBaseSizeInner(
 			trackProportion,
 			getBaseSize,
 			(*gridTrack).fitContentLimit,
+			effScale,
 		)
 	}
 
@@ -777,9 +800,10 @@ func distributeItemSpaceToBaseSizeInner(
 }
 
 func distributeItemSpaceToGrowthLimit(
-	space float32,
+	space float64,
 	tracks []gridTrack,
 	trackIsAffected func(*gridTrack) bool,
+	effScale float64,
 ) {
 	anyAffected := false
 	for i := range tracks {
@@ -792,27 +816,28 @@ func distributeItemSpaceToGrowthLimit(
 		return
 	}
 
-	growthLimitOrBase := func(tr *gridTrack) float32 {
-		if tr.growthLimit == posInf32 {
+	growthLimitOrBase := func(tr *gridTrack) float64 {
+		if tr.growthLimit == posInf64 {
 			return tr.baseSize
 		}
 		return tr.growthLimit
 	}
-	var trackSizes float32
+	var trackSizes float64
 	for i := range tracks {
 		trackSizes += growthLimitOrBase(&tracks[i])
 	}
-	extraSpace := f32Max(0, space-trackSizes)
+	extraSpace := f64Max(0, space-trackSizes)
 
 	extraSpace = distributeSpaceUpToLimits(
 		extraSpace,
 		tracks,
 		func(tr *gridTrack) bool {
-			return trackIsAffected(tr) && (tr.infinitelyGrowable || tr.growthLimit == posInf32)
+			return trackIsAffected(tr) && (tr.infinitelyGrowable || tr.growthLimit == posInf64)
 		},
-		func(*gridTrack) float32 { return 1 },
+		func(*gridTrack) float64 { return 1 },
 		growthLimitOrBase,
 		(*gridTrack).fitContentLimit,
+		effScale,
 	)
 
 	if extraSpace > 0 {
@@ -820,9 +845,10 @@ func distributeItemSpaceToGrowthLimit(
 			extraSpace,
 			tracks,
 			trackIsAffected,
-			func(*gridTrack) float32 { return 1 },
+			func(*gridTrack) float64 { return 1 },
 			growthLimitOrBase,
 			(*gridTrack).fitContentLimit,
+			effScale,
 		)
 	}
 
@@ -835,13 +861,13 @@ func distributeItemSpaceToGrowthLimit(
 	}
 }
 
-func maximiseTracks(axisTracks []gridTrack, axisAvailableGridSpace AvailableSpace) {
-	var usedSpace float32
+func maximiseTracks(axisTracks []gridTrack, axisAvailableGridSpace availableSpace64, effScale float64) {
+	var usedSpace float64
 	for i := range axisTracks {
 		usedSpace += axisTracks[i].baseSize
 	}
 	freeSpace := axisAvailableGridSpace.computeFreeSpace(usedSpace)
-	if freeSpace == posInf32 {
+	if freeSpace == posInf64 {
 		for i := range axisTracks {
 			axisTracks[i].baseSize = axisTracks[i].growthLimit
 		}
@@ -850,9 +876,10 @@ func maximiseTracks(axisTracks []gridTrack, axisAvailableGridSpace AvailableSpac
 			freeSpace,
 			axisTracks,
 			func(*gridTrack) bool { return true },
-			func(*gridTrack) float32 { return 1 },
-			func(tr *gridTrack) float32 { return tr.baseSize },
+			func(*gridTrack) float64 { return 1 },
+			func(tr *gridTrack) float64 { return tr.baseSize },
 			(*gridTrack).fitContentLimitedGrowthLimit,
+			effScale,
 		)
 		for i := range axisTracks {
 			axisTracks[i].baseSize += axisTracks[i].itemIncurredIncrease
@@ -865,25 +892,25 @@ func (t *Tree) expandFlexibleTracks(
 	axis abstractAxis,
 	axisTracks, otherAxisTracks []gridTrack,
 	items []gridItem,
-	axisMinSize, axisMaxSize optF32,
-	availForExpansion AvailableSpace,
-	innerNodeSize Size[optF32],
-	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
-	percentageBasis optF32,
+	axisMinSize, axisMaxSize optF64,
+	availForExpansion availableSpace64,
+	innerNodeSize Size[optF64],
+	estimateMode trackEstimateMode,
+	percentageBasis optF64,
 	axisDefinite bool,
 ) {
 	sizer := intrinsicSizeMeasurer{
-		tree:                 t,
-		otherAxisTracks:      otherAxisTracks,
-		getTrackSizeEstimate: getTrackSizeEstimate,
-		axis:                 axis,
-		innerNodeSize:        innerNodeSize,
+		tree:            t,
+		otherAxisTracks: otherAxisTracks,
+		estimateMode:    estimateMode,
+		axis:            axis,
+		innerNodeSize:   innerNodeSize,
 	}
 
-	var flexFraction float32
+	var flexFraction float64
 	switch availForExpansion.Kind {
 	case AvailableDefinite:
-		var usedSpace float32
+		var usedSpace float64
 		for i := range axisTracks {
 			usedSpace += axisTracks[i].baseSize
 		}
@@ -895,7 +922,7 @@ func (t *Tree) expandFlexibleTracks(
 	case AvailableMinContent:
 		flexFraction = 0
 	case AvailableMaxContent:
-		var maxTrackRatio float32
+		var maxTrackRatio float64
 		hasTrackRatio := false
 		for i := range axisTracks {
 			tr := &axisTracks[i]
@@ -912,7 +939,7 @@ func (t *Tree) expandFlexibleTracks(
 			}
 		}
 
-		var maxItemRatio float32
+		var maxItemRatio float64
 		hasItemRatio := false
 		for i := range items {
 			it := &items[i]
@@ -928,19 +955,19 @@ func (t *Tree) expandFlexibleTracks(
 			}
 		}
 
-		flexFraction = f32Max(maxTrackRatio, maxItemRatio)
+		flexFraction = f64Max(maxTrackRatio, maxItemRatio)
 
-		var hypotheticalSize float32
+		var hypotheticalSize float64
 		for i := range axisTracks {
 			tr := &axisTracks[i]
 			if tr.maxTrackSizingFunction.isFr() {
-				hypotheticalSize += f32Max(tr.baseSize, tr.maxTrackSizingFunction.Value*flexFraction)
+				hypotheticalSize += f64Max(tr.baseSize, tr.flexFactor()*flexFraction)
 			} else {
 				hypotheticalSize += tr.baseSize
 			}
 		}
 		minSz := axisMinSize.unwrapOr(0)
-		maxSz := axisMaxSize.unwrapOr(posInf32)
+		maxSz := axisMaxSize.unwrapOr(posInf64)
 		if hypotheticalSize < minSz {
 			flexFraction = findSizeOfFr(axisTracks, minSz)
 		} else if hypotheticalSize > maxSz {
@@ -948,13 +975,13 @@ func (t *Tree) expandFlexibleTracks(
 		}
 	}
 
-	allFrClean := axisDefinite && availForExpansion.IsDefinite()
+	allFrClean := axisDefinite && availForExpansion.isDefinite()
 	if allFrClean {
 		for i := range axisTracks {
 			tr := &axisTracks[i]
 			if tr.maxTrackSizingFunction.isFr() {
-				defMin := tr.minTrackSizingFunction.definiteValue(percentageBasis).unwrapOr(0)
-				if tr.minTrackSizingFunction.isMaxContent() || (tr.baseSize > tr.maxTrackSizingFunction.Value*flexFraction && tr.baseSize > defMin) {
+				defMin := tr.minTrackSizingFunction.definiteValue(percentageBasis, t.effScale()).unwrapOr(0)
+				if tr.minTrackSizingFunction.isMaxContent() || (tr.baseSize > float64(tr.maxTrackSizingFunction.Value)*flexFraction && tr.baseSize > defMin) {
 					allFrClean = false
 					break
 				}
@@ -968,7 +995,7 @@ func (t *Tree) expandFlexibleTracks(
 	for i := range axisTracks {
 		tr := &axisTracks[i]
 		if tr.maxTrackSizingFunction.isFr() {
-			tr.baseSize = f32Max(tr.baseSize, tr.maxTrackSizingFunction.Value*flexFraction)
+			tr.baseSize = f64Max(tr.baseSize, tr.flexFactor()*flexFraction)
 			if allFrClean {
 				tr.expandedFrFixed = true
 			}
@@ -976,24 +1003,24 @@ func (t *Tree) expandFlexibleTracks(
 	}
 }
 
-func findSizeOfFr(tracks []gridTrack, spaceToFill float32) float32 {
+func findSizeOfFr(tracks []gridTrack, spaceToFill float64) float64 {
 	if spaceToFill == 0 {
 		return 0
 	}
-	hypotheticalFrSize := posInf32
+	hypotheticalFrSize := posInf64
 	maxIterations := len(tracks) + 1
 	for iter := 0; iter < maxIterations; iter++ {
-		var usedSpace, naiveFlexFactorSum float32
+		var usedSpace, naiveFlexFactorSum float64
 		for i := range tracks {
 			tr := &tracks[i]
-			if tr.maxTrackSizingFunction.isFr() && tr.maxTrackSizingFunction.Value*hypotheticalFrSize >= tr.baseSize {
-				naiveFlexFactorSum += tr.maxTrackSizingFunction.Value
+			if tr.maxTrackSizingFunction.isFr() && tr.flexFactor()*hypotheticalFrSize >= tr.baseSize {
+				naiveFlexFactorSum += tr.flexFactor()
 			} else {
 				usedSpace += tr.baseSize
 			}
 		}
 		leftoverSpace := spaceToFill - usedSpace
-		flexFactor := f32Max(naiveFlexFactorSum, 1)
+		flexFactor := f64Max(naiveFlexFactorSum, 1)
 		prevFrSize := hypotheticalFrSize
 		hypotheticalFrSize = leftoverSpace / flexFactor
 
@@ -1001,7 +1028,7 @@ func findSizeOfFr(tracks []gridTrack, spaceToFill float32) float32 {
 		for i := range tracks {
 			tr := &tracks[i]
 			if tr.maxTrackSizingFunction.isFr() {
-				ff := tr.maxTrackSizingFunction.Value
+				ff := tr.flexFactor()
 				if !(ff*hypotheticalFrSize >= tr.baseSize || ff*prevFrSize < tr.baseSize) {
 					valid = false
 					break
@@ -1015,10 +1042,10 @@ func findSizeOfFr(tracks []gridTrack, spaceToFill float32) float32 {
 	return hypotheticalFrSize
 }
 
-func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF32, availForExpansion AvailableSpace, axisDefinite bool) {
+func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF64, availForExpansion availableSpace64, axisDefinite bool) {
 	numAuto := 0
 	autoIdx := -1
-	var usedSpace float32
+	var usedSpace float64
 	for i := range axisTracks {
 		if axisTracks[i].maxTrackSizingFunction.isAuto() {
 			numAuto++
@@ -1029,21 +1056,21 @@ func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF32, availForExpan
 	if numAuto == 0 {
 		return
 	}
-	var freeSpace float32
-	if availForExpansion.IsDefinite() {
+	var freeSpace float64
+	if availForExpansion.isDefinite() {
 		freeSpace = availForExpansion.computeFreeSpace(usedSpace)
 	} else if axisMinSize.isSome() {
-		freeSpace = float32(axisMinSize) - usedSpace
+		freeSpace = float64(axisMinSize) - usedSpace
 	}
 	if freeSpace > 0 {
-		extra := freeSpace / float32(numAuto)
+		extra := freeSpace / float64(numAuto)
 		for i := range axisTracks {
 			if axisTracks[i].maxTrackSizingFunction.isAuto() {
 				axisTracks[i].baseSize += extra
 			}
 		}
 	}
-	if axisDefinite && availForExpansion.IsDefinite() && numAuto == 1 && freeSpace >= 0 && !axisTracks[autoIdx].minTrackSizingFunction.isMaxContent() {
+	if axisDefinite && availForExpansion.isDefinite() && numAuto == 1 && freeSpace >= 0 && !axisTracks[autoIdx].minTrackSizingFunction.isMaxContent() {
 		allOtherTracksPureFixed := true
 		for i := range axisTracks {
 			if i == autoIdx {
@@ -1077,21 +1104,22 @@ func gridTrackIsPureFixed(tr *gridTrack, axisDefinite bool) bool {
 }
 
 func distributeSpaceUpToLimits(
-	spaceToDistribute float32,
+	spaceToDistribute float64,
 	tracks []gridTrack,
 	trackIsAffected func(*gridTrack) bool,
-	trackProportion func(*gridTrack) float32,
-	trackAffectedProperty func(*gridTrack) float32,
-	trackLimit func(*gridTrack) float32,
-) float32 {
-	const threshold = 0.01
+	trackProportion func(*gridTrack) float64,
+	trackAffectedProperty func(*gridTrack) float64,
+	trackLimit func(*gridTrack) float64,
+	effScale float64,
+) float64 {
+	threshold := 0.01 * effScale
 	maxIterations := len(tracks) + 1
 	for iter := 0; iter < maxIterations; iter++ {
 		if spaceToDistribute <= threshold {
 			break
 		}
-		var propSum float32
-		var minIncreaseLimit float32
+		var propSum float64
+		var minIncreaseLimit float64
 		hasMin := false
 		for i := range tracks {
 			tr := &tracks[i]
@@ -1110,7 +1138,7 @@ func distributeSpaceUpToLimits(
 		if propSum == 0 || !hasMin {
 			break
 		}
-		iterationIncrease := f32Min(minIncreaseLimit, spaceToDistribute/propSum)
+		iterationIncrease := f64Min(minIncreaseLimit, spaceToDistribute/propSum)
 		for i := range tracks {
 			tr := &tracks[i]
 			if !trackIsAffected(tr) {
@@ -1126,10 +1154,10 @@ func distributeSpaceUpToLimits(
 	return spaceToDistribute
 }
 
-// totalCmpLess orders float32 values identically to Rust's f32::total_cmp
+// totalCmpLess orders float64 values identically to Rust's f64::total_cmp
 // (where NaN sorts last / greatest; here only non-NaN comparisons matter,
 // with -0.0 == +0.0 and +Inf > finite).
-func totalCmpLess(a, b float32) bool {
+func totalCmpLess(a, b float64) bool {
 	if a != a {
 		return false
 	}
@@ -1137,7 +1165,7 @@ func totalCmpLess(a, b float32) bool {
 		return true
 	}
 	if a == b {
-		return math.Signbit(float64(a)) && !math.Signbit(float64(b))
+		return math.Signbit(a) && !math.Signbit(b)
 	}
 	return a < b
 }

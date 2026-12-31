@@ -216,10 +216,25 @@ func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbSc
 		return p.routeLBFailureOverlay(lbNode, err, scope, tx, extraPurged)
 	case lbScopeFallback:
 		return p.routeLBFailureFallback(lbNode, err, scope, tx, extraPurged)
+	case lbScopeVirtualRow:
+		return p.routeLBFailureVirtualRow(lbNode, err, scope, tx, extraPurged)
 	default:
 		p.routeLBFailureMain(lbNode, err, tx, extraPurged)
 		return true, false, nil
 	}
+}
+
+func (p *framePipeline) routeLBFailureVirtualRow(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
+	rowNode := scope.root
+	recovered, escaped := p.recoverInRowBoundaryStep2(tx, rowNode.parentPtr, rowNode, lbNode.parentPtr, err, extraPurged)
+	if recovered {
+		return true, false, nil
+	}
+	if scope.failure != nil {
+		*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: escaped, extraPurged: extraPurged}
+		return false, true, nil
+	}
+	return false, false, escaped
 }
 
 func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {

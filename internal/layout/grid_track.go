@@ -15,15 +15,15 @@ type gridTrack struct {
 	isCollapsed                bool
 	minTrackSizingFunction     MinTrackSizingFunction
 	maxTrackSizingFunction     MaxTrackSizingFunction
-	offset                     float32
-	baseSize                   float32
-	growthLimit                float32
-	contentAlignmentAdjustment float32
-	itemIncurredIncrease       float32
-	baseSizePlannedIncrease    float32
-	growthLimitPlannedIncrease float32
+	offset                     float64
+	baseSize                   float64
+	growthLimit                float64
+	contentAlignmentAdjustment float64
+	itemIncurredIncrease       float64
+	baseSizePlannedIncrease    float64
+	growthLimitPlannedIncrease float64
 	infinitelyGrowable         bool
-	fitContentLimitValue       float32
+	fitContentLimitValue       float64
 	expandedFrFixed            bool
 	stretchedSingleAuto        bool
 }
@@ -33,7 +33,7 @@ func newGridTrack(minFn MinTrackSizingFunction, maxFn MaxTrackSizingFunction) gr
 		kind:                   gridTrackKindTrack,
 		minTrackSizingFunction: minFn,
 		maxTrackSizingFunction: maxFn,
-		fitContentLimitValue:   posInf32,
+		fitContentLimitValue:   posInf64,
 	}
 }
 
@@ -42,7 +42,7 @@ func newGridGutter(size Dimension) gridTrack {
 		kind:                   gridTrackKindGutter,
 		minTrackSizingFunction: minTrackFromDim(size),
 		maxTrackSizingFunction: maxTrackFromDim(size),
-		fitContentLimitValue:   posInf32,
+		fitContentLimitValue:   posInf64,
 	}
 }
 
@@ -50,7 +50,7 @@ func (tr *gridTrack) collapse() {
 	tr.isCollapsed = true
 	tr.minTrackSizingFunction = MinTrackLengthFunc(0)
 	tr.maxTrackSizingFunction = MaxTrackLengthFunc(0)
-	tr.fitContentLimitValue = posInf32
+	tr.fitContentLimitValue = posInf64
 }
 
 func (tr *gridTrack) isFlexible() bool {
@@ -65,21 +65,21 @@ func (tr *gridTrack) hasIntrinsicSizingFunction() bool {
 	return tr.minTrackSizingFunction.isIntrinsic() || tr.maxTrackSizingFunction.isIntrinsic()
 }
 
-func (tr *gridTrack) resolveFitContentLimit(axisInnerNodeSize optF32) {
-	tr.fitContentLimitValue = tr.maxTrackSizingFunction.fitContentLimit(axisInnerNodeSize).unwrapOr(posInf32)
+func (tr *gridTrack) resolveFitContentLimit(axisInnerNodeSize optF64, effScale float64) {
+	tr.fitContentLimitValue = tr.maxTrackSizingFunction.fitContentLimit(axisInnerNodeSize, effScale).unwrapOr(posInf64)
 }
 
-func (tr *gridTrack) fitContentLimit() float32 {
+func (tr *gridTrack) fitContentLimit() float64 {
 	return tr.fitContentLimitValue
 }
 
-func (tr *gridTrack) fitContentLimitedGrowthLimit() float32 {
-	return f32Min(tr.growthLimit, tr.fitContentLimitValue)
+func (tr *gridTrack) fitContentLimitedGrowthLimit() float64 {
+	return f64Min(tr.growthLimit, tr.fitContentLimitValue)
 }
 
-func (tr *gridTrack) flexFactor() float32 {
+func (tr *gridTrack) flexFactor() float64 {
 	if tr.maxTrackSizingFunction.isFr() {
-		return tr.maxTrackSizingFunction.Value
+		return float64(tr.maxTrackSizingFunction.Value)
 	}
 	return 0
 }

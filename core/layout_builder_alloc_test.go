@@ -3,6 +3,7 @@
 package core
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -21,6 +22,107 @@ func newLBAllocHeadless(tb testing.TB, root Element, width, height float32) *hea
 	})
 	tb.Cleanup(hc.Close)
 	return hc
+}
+
+func TestLayoutBuilderPureLayoutZeroAlloc(t *testing.T) {
+	t.Run("main and nil-tx", func(t *testing.T) {
+		for _, nilTx := range []bool{false, true} {
+			root := LayoutBuilder(func(*Cx, BoxConstraints) Element {
+				return Div().Style(NewStyle().Width(80).Height(30).Build())
+			}).Style(NewStyle().Width(100).Height(40).Build())
+			hc := newLBAllocHeadless(t, root, 100, 40)
+			pipe := hc.win.pipeline
+			var tx *presentRestartState
+			if !nilTx {
+				tx = &presentRestartState{width: 100, height: 40, scale: 1, baseTheme: pipe.tree.app.Theme(), baseDir: LayoutDirectionLeftToRight}
+			}
+			pipe.runMainLayoutWithBuildersTx(pipe.tree.rootNode(), 100, 40, 1, tx)
+			allocs := testing.AllocsPerRun(100, func() {
+				beforeLayouts := pipe.counters.Layouts
+				beforeGeneration := pipe.tree.layout.Generation()
+				pipe.runMainLayoutWithBuildersTx(pipe.tree.rootNode(), 100, 40, 1, tx)
+				if pipe.counters.Layouts == beforeLayouts || pipe.tree.layout.Generation() == beforeGeneration {
+					t.Fatal("main pure layout did not execute Layouts and Compute")
+				}
+			})
+			if allocs != 0 {
+				t.Fatalf("main pure layout nilTx=%v allocated %v allocs/op", nilTx, allocs)
+			}
+		}
+	})
+
+	t.Run("fallback nil-tx", func(t *testing.T) {
+		root := ErrorBoundary(func(*Cx) Element {
+			return Fail(errors.New("fallback-allocs"))
+		}, func(error, func()) Element {
+			return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+				return Div().Style(NewStyle().Width(50).Height(20).Build())
+			}).Style(NewStyle().Width(60).Height(30).Build())
+		})
+		hc := newLBAllocHeadless(t, root, 100, 60)
+		pipe := hc.win.pipeline
+		bn := findFirstKind(pipe.tree.rootNode(), kindErrorBoundary)
+		if bn == nil {
+			t.Fatal("missing fallback boundary")
+		}
+		target := Rect{Width: 60, Height: 30}
+		if _, _, err := pipe.computeFallbackLayoutWithBuilders(bn, target, 1, nil); err != nil {
+			t.Fatalf("warm fallback layout: %v", err)
+		}
+		allocs := testing.AllocsPerRun(100, func() {
+			beforeGeneration := pipe.tree.layout.Generation()
+			lid, _, err := pipe.computeFallbackLayoutWithBuilders(bn, target, 1, nil)
+			if err != nil || lid == invalidLayoutID || pipe.tree.layout.Generation() == beforeGeneration {
+				t.Fatalf("fallback pure layout did not execute Compute: lid=%d err=%v", lid, err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("fallback pure layout allocated %v allocs/op", allocs)
+		}
+	})
+
+	t.Run("overlay nil-tx", func(t *testing.T) {
+		anchorRef := NewRef()
+		root := Column(
+			Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
+			Overlay(OverlaySpec{
+				AnchorRef: anchorRef,
+				Placement: OverlayBelow,
+				Content: func(*Cx) Element {
+					return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+						return Div().Style(NewStyle().Width(70).Height(30).Build())
+					}).Style(NewStyle().Width(80).Height(40).Build())
+				},
+			}),
+		).Style(NewStyle().Width(200).Height(150).Build())
+		hc := newLBAllocHeadless(t, root, 200, 150)
+		pipe := hc.win.pipeline
+		ovNode := findFirstKind(pipe.tree.rootNode(), kindOverlay)
+		ov := ovNode.overlayCold()
+		anchor := pipe.resolveVisibleAnchorGeometry(ovNode, ov, nil, false, false)
+		ctx := overlayRunCtx{
+			baseTheme: pipe.tree.app.Theme(),
+			baseDir:   LayoutDirectionLeftToRight,
+			width:     200,
+			height:    150,
+			scale:     1,
+			physW:     200,
+			physH:     150,
+			viewport:  Rect{Width: 200, Height: 150},
+		}
+		pipe.layoutAndPlaceOverlayWithBuilders(ovNode, ov, anchor, ctx, nil)
+		allocs := testing.AllocsPerRun(100, func() {
+			beforeLayouts := pipe.counters.Layouts
+			beforeGeneration := pipe.tree.layout.Generation()
+			pipe.layoutAndPlaceOverlayWithBuilders(ovNode, ov, anchor, ctx, nil)
+			if pipe.counters.Layouts == beforeLayouts || pipe.tree.layout.Generation() == beforeGeneration {
+				t.Fatal("overlay pure layout did not execute Layouts and Compute")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("overlay pure layout allocated %v allocs/op", allocs)
+		}
+	})
 }
 
 func TestLayoutBuilderSteadyZeroAlloc(t *testing.T) {

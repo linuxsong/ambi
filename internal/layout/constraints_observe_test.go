@@ -71,7 +71,7 @@ func approxEqF32(a, b, tol float32) bool {
 	if math.IsInf(float64(a), 1) || math.IsInf(float64(b), 1) {
 		return false
 	}
-	return absf(a-b) <= tol
+	return math.Abs(float64(a-b)) <= float64(tol)
 }
 
 func assertObs(t *testing.T, name string, got ObservedConstraints, minW, maxW, minH, maxH float32, active bool) {
@@ -82,8 +82,8 @@ func assertObs(t *testing.T, name string, got ObservedConstraints, minW, maxW, m
 	if !active {
 		return
 	}
-	if !approxEqF32(got.MinWidth, minW, 1e-3) || !approxEqF32(got.MaxWidth, maxW, 1e-3) ||
-		!approxEqF32(got.MinHeight, minH, 1e-3) || !approxEqF32(got.MaxHeight, maxH, 1e-3) {
+	if !approxEqF32(float32(got.MinWidth), minW, 1e-3) || !approxEqF32(float32(got.MaxWidth), maxW, 1e-3) ||
+		!approxEqF32(float32(got.MinHeight), minH, 1e-3) || !approxEqF32(float32(got.MaxHeight), maxH, 1e-3) {
 		t.Fatalf("%s: got [%v..%v] x [%v..%v], want [%v..%v] x [%v..%v]",
 			name, got.MinWidth, got.MaxWidth, got.MinHeight, got.MaxHeight, minW, maxW, minH, maxH)
 	}
@@ -760,21 +760,21 @@ func TestObservedConstraintsRandomMixedTreeFixedPoint(t *testing.T) {
 
 		probeW := func(frac float32) float32 {
 			if tightX {
-				return obs.MinWidth * frac
+				return float32(obs.MinWidth) * frac
 			}
 			if !math.IsInf(float64(obs.MaxWidth), 1) {
-				return obs.MinWidth + (obs.MaxWidth-obs.MinWidth)*frac
+				return float32(obs.MinWidth) + float32(obs.MaxWidth-obs.MinWidth)*frac
 			}
-			return obs.MinWidth + 30*frac
+			return float32(obs.MinWidth) + 30*frac
 		}
 		probeH := func(frac float32) float32 {
 			if tightY {
-				return obs.MinHeight * frac
+				return float32(obs.MinHeight) * frac
 			}
 			if !math.IsInf(float64(obs.MaxHeight), 1) {
-				return obs.MinHeight + (obs.MaxHeight-obs.MinHeight)*frac
+				return float32(obs.MinHeight) + float32(obs.MaxHeight-obs.MinHeight)*frac
 			}
-			return obs.MinHeight + 25*frac
+			return float32(obs.MinHeight) + 25*frac
 		}
 
 		probes := []Leaf{
@@ -978,8 +978,8 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 				tree.nodes[mid].evictedGen, tree.nodes[root].cacheGen)
 		}
 		finalEntry := tree.nodes[mid].cache.finalLayoutEntry
-		if !finalEntry.ok || finalEntry.size != (Size[float32]{Width: 260, Height: 140}) ||
-			finalEntry.input.knownDimensions != (Size[optF32]{Width: some(260), Height: some(140)}) {
+		if !finalEntry.ok || finalEntry.size != (Size[float64]{Width: 260, Height: 140}) ||
+			finalEntry.input.knownDimensions != (Size[optF64]{Width: some(260), Height: some(140)}) {
 			t.Fatalf("unexpected mid finalLayoutEntry after context switch: %+v", finalEntry)
 		}
 
@@ -1217,14 +1217,14 @@ func TestLayoutFeedForwardLocalFixedPointProperty(t *testing.T) {
 		baseSize := tree.Layout(obsID).Size
 		wrapBaseH := float32(14)
 		if tightY {
-			wrapBaseH = obs.MinHeight * 0.1
+			wrapBaseH = float32(obs.MinHeight * 0.1)
 		} else if !math.IsInf(float64(obs.MaxHeight), 1) {
-			wrapBaseH = obs.MaxHeight * 0.1
+			wrapBaseH = float32(obs.MaxHeight * 0.1)
 		}
 		probes := []Leaf{
 			fixedLeaf{w: 0, h: 0},
-			fixedLeaf{w: obs.MinWidth * 0.5, h: obs.MinHeight * 0.5},
-			wrappingLeaf{minW: obs.MinWidth * 0.3, maxW: obs.MinWidth + 320, baseH: wrapBaseH},
+			fixedLeaf{w: float32(obs.MinWidth * 0.5), h: float32(obs.MinHeight * 0.5)},
+			wrappingLeaf{minW: float32(obs.MinWidth * 0.3), maxW: float32(obs.MinWidth + 320), baseH: wrapBaseH},
 		}
 		for probeIdx, probe := range probes {
 			tree.SetLeaf(obsChildID, probe)
@@ -1329,15 +1329,15 @@ func assertZeroToOneFixedPoint(
 	}
 	layout0 := tree.Layout(obsID)
 	inner0 := innerContentSize(layout0)
-	if inner0.Width+1e-3 < obs0.MinWidth || inner0.Height+1e-3 < obs0.MinHeight {
+	if inner0.Width+1e-3 < float32(obs0.MinWidth) || inner0.Height+1e-3 < float32(obs0.MinHeight) {
 		t.Fatalf("%s: 0-child inner size %+v violates min bounds %+v", name, inner0, obs0)
 	}
 	tightX := obs0.MinWidth == obs0.MaxWidth
 	tightY := obs0.MinHeight == obs0.MaxHeight
-	if tightX && !approxEqF32(inner0.Width, obs0.MinWidth, 1e-2) {
+	if tightX && !approxEqF32(inner0.Width, float32(obs0.MinWidth), 1e-2) {
 		t.Fatalf("%s: 0-child inner width %v != tight %v (obs=%+v)", name, inner0.Width, obs0.MinWidth, obs0)
 	}
-	if tightY && !approxEqF32(inner0.Height, obs0.MinHeight, 1e-2) {
+	if tightY && !approxEqF32(inner0.Height, float32(obs0.MinHeight), 1e-2) {
 		t.Fatalf("%s: 0-child inner height %v != tight %v (obs=%+v)", name, inner0.Height, obs0.MinHeight, obs0)
 	}
 
@@ -1353,7 +1353,7 @@ func assertZeroToOneFixedPoint(
 		}
 		layout1 := tree.Layout(obsID)
 		inner1 := innerContentSize(layout1)
-		if inner1.Width+1e-3 < obs0.MinWidth || inner1.Height+1e-3 < obs0.MinHeight {
+	if inner1.Width+1e-3 < float32(obs0.MinWidth) || inner1.Height+1e-3 < float32(obs0.MinHeight) {
 			t.Fatalf("%s probe %d: 1-child inner size %+v violates 0-child min bounds %+v", name, probeIdx, inner1, obs0)
 		}
 		if tightX {
@@ -1708,16 +1708,16 @@ func TestObservedConstraintsContainerLeafClampingAndParentTight(t *testing.T) {
 func TestObservedConstraintsRootFeedForwardBasisKnown(t *testing.T) {
 	inf := float32(math.Inf(1))
 
-	if got := rootAxisFeedForward(MaxContent()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+	if got := rootAxisFeedForward(maxContent64()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
 		t.Fatalf("rootAxisFeedForward(MaxContent) = %+v, want basisKnown=false loose +Inf", got)
 	}
-	if got := rootAxisFeedForward(MinContent()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+	if got := rootAxisFeedForward(minContent64()); got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
 		t.Fatalf("rootAxisFeedForward(MinContent) = %+v, want basisKnown=false loose +Inf", got)
 	}
-	if got := rootAxisFeedForward(Definite(0)); !got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
+	if got := rootAxisFeedForward(definite64(0)); !got.basisKnown || got.tight || !math.IsInf(float64(got.max), 1) {
 		t.Fatalf("rootAxisFeedForward(Definite(0)) = %+v, want basisKnown=true loose +Inf", got)
 	}
-	if got := rootAxisFeedForward(Definite(300)); !got.basisKnown || got.tight || got.max != 300 {
+	if got := rootAxisFeedForward(definite64(300)); !got.basisKnown || got.tight || got.max != 300 {
 		t.Fatalf("rootAxisFeedForward(Definite(300)) = %+v, want basisKnown=true loose max=300", got)
 	}
 
@@ -1936,21 +1936,21 @@ func TestObservedConstraintsZeroToOneChildRandomFixedPoint(t *testing.T) {
 
 		probeW := func(frac float32) float32 {
 			if tightX {
-				return obs0.MinWidth * frac
+				return float32(obs0.MinWidth) * frac
 			}
 			if !math.IsInf(float64(obs0.MaxWidth), 1) {
-				return obs0.MinWidth + (obs0.MaxWidth-obs0.MinWidth)*frac
+				return float32(obs0.MinWidth) + float32(obs0.MaxWidth-obs0.MinWidth)*frac
 			}
-			return obs0.MinWidth + 30*frac
+			return float32(obs0.MinWidth) + 30*frac
 		}
 		probeH := func(frac float32) float32 {
 			if tightY {
-				return obs0.MinHeight * frac
+				return float32(obs0.MinHeight) * frac
 			}
 			if !math.IsInf(float64(obs0.MaxHeight), 1) {
-				return obs0.MinHeight + (obs0.MaxHeight-obs0.MinHeight)*frac
+				return float32(obs0.MinHeight) + float32(obs0.MaxHeight-obs0.MinHeight)*frac
 			}
-			return obs0.MinHeight + 25*frac
+			return float32(obs0.MinHeight) + 25*frac
 		}
 		probes := []Leaf{
 			fixedLeaf{w: 0, h: 0},

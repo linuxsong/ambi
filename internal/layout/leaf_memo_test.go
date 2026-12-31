@@ -62,8 +62,8 @@ func TestMeasureRecallMatchesExactArguments(t *testing.T) {
 	// An unrecognized LeafSizing value must safely fall back to LeafSizingGeneral.
 	b := &memoSizingLeaf{memoLeaf: memoLeaf{width: 30, sizing: LeafSizing(99)}}
 	aID, bID := tree.NewLeaf(DefaultStyle(), a), tree.NewLeaf(DefaultStyle(), b)
-	measure := func(id NodeID, known Size[optF32], available Size[AvailableSpace]) Size[float32] {
-		return tree.measureLeaf(id, &tree.nodes[id], known, available)
+	measure := func(id NodeID, known Size[optF64], available Size[AvailableSpace]) Size[float64] {
+		return tree.measureLeaf(id, &tree.nodes[id], known, availSizeFromPublic(available, 1))
 	}
 	base := Size[AvailableSpace]{Width: MinContent(), Height: MaxContent()}
 	with := func(f func(*Size[AvailableSpace])) Size[AvailableSpace] {
@@ -75,14 +75,14 @@ func TestMeasureRecallMatchesExactArguments(t *testing.T) {
 	// another's result.
 	cases := []struct {
 		name      string
-		known     Size[optF32]
+		known     Size[optF64]
 		available Size[AvailableSpace]
 	}{
 		{"base", sizeNone, base},
-		{"known width", Size[optF32]{Width: some(5), Height: none}, base},
-		{"known height", Size[optF32]{Width: none, Height: some(5)}, base},
-		{"known width -0", Size[optF32]{Width: some(float32(math.Copysign(0, -1))), Height: none}, base},
-		{"known width +0", Size[optF32]{Width: some(0), Height: none}, base},
+		{"known width", Size[optF64]{Width: some(5), Height: none}, base},
+		{"known height", Size[optF64]{Width: none, Height: some(5)}, base},
+		{"known width -0", Size[optF64]{Width: some(math.Copysign(0, -1)), Height: none}, base},
+		{"known width +0", Size[optF64]{Width: some(0), Height: none}, base},
 		{"width kind max", sizeNone, with(func(s *Size[AvailableSpace]) { s.Width = MaxContent() })},
 		{"width kind definite", sizeNone, with(func(s *Size[AvailableSpace]) { s.Width = Definite(10) })},
 		{"width value", sizeNone, with(func(s *Size[AvailableSpace]) { s.Width = Definite(20) })},
@@ -97,7 +97,7 @@ func TestMeasureRecallMatchesExactArguments(t *testing.T) {
 	if len(cases) > measureRecallDepth {
 		t.Fatalf("%d cases exceed the recall depth %d", len(cases), measureRecallDepth)
 	}
-	first := make([]Size[float32], len(cases))
+	first := make([]Size[float64], len(cases))
 	for i, c := range cases {
 		first[i] = measure(aID, c.known, c.available)
 		if !layoutCheckEnabled && len(a.calls) != i+1 {
@@ -105,7 +105,7 @@ func TestMeasureRecallMatchesExactArguments(t *testing.T) {
 		}
 	}
 	for i, c := range cases {
-		if got := measure(aID, c.known, c.available); !sizeBitEq(got, first[i]) {
+		if got := measure(aID, c.known, c.available); !size64BitEq(got, first[i]) {
 			t.Errorf("%s: repeated call returned %v, want %v", c.name, got, first[i])
 		}
 	}
@@ -133,11 +133,12 @@ func TestMeasureRecallDepth(t *testing.T) {
 			return Size[AvailableSpace]{Width: Definite(float32(i)), Height: MaxContent()}
 		}
 		for i := range n {
-			tree.measureLeaf(id, &tree.nodes[id], sizeNone, args(i))
+			tree.measureLeaf(id, &tree.nodes[id], sizeNone, availSizeFromPublic(args(i), 1))
 		}
 		firstCalls := len(l.calls)
-		got := tree.measureLeaf(id, &tree.nodes[id], sizeNone, args(0))
-		if !sizeBitEq(got, l.Measure(Size[float32]{Width: nan32, Height: nan32}, args(0))) {
+		got := tree.measureLeaf(id, &tree.nodes[id], sizeNone, availSizeFromPublic(args(0), 1))
+		wantR := l.Measure(Size[float32]{Width: nan32, Height: nan32}, args(0))
+		if !size64BitEq(got, Size[float64]{Width: float64(wantR.Width), Height: float64(wantR.Height)}) {
 			t.Fatalf("repeated args(0) returned mismatched size %+v", got)
 		}
 		l.calls = l.calls[:len(l.calls)-1]
@@ -150,7 +151,7 @@ func TestMeasureRecallDepth(t *testing.T) {
 		}
 		// The repeated call is the node's latest record again.
 		beforeSecond := len(l.calls)
-		tree.measureLeaf(id, &tree.nodes[id], sizeNone, args(0))
+		tree.measureLeaf(id, &tree.nodes[id], sizeNone, availSizeFromPublic(args(0), 1))
 		if !layoutCheckEnabled && (len(l.calls) != want || beforeSecond != firstCalls && n <= measureRecallDepth) {
 			t.Errorf("after %d distinct calls, repeating the first twice made %d calls in all, want %d", n, len(l.calls), want)
 		}
@@ -220,8 +221,8 @@ func TestLeafSizingConstantCanonical(t *testing.T) {
 
 	// First query passes a known width; the engine must ask the leaf with
 	// known=NaN×NaN and MaxContent×MaxContent so 99 does not poison the cache.
-	got1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: some(99), Height: none}, definiteAvailable(10, 20))
-	if !sizeBitEq(got1, Size[float32]{Width: 99, Height: 0}) {
+	got1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(99), Height: none}, availSizeFromPublic(definiteAvailable(10, 20), 1))
+	if !size64BitEq(got1, Size[float64]{Width: 99, Height: 0}) {
 		t.Fatalf("first call got %+v, want {Width: 99, Height: 0}", got1)
 	}
 	if !layoutCheckEnabled && len(l.calls) != 1 {
@@ -250,14 +251,14 @@ func TestLeafSizingConstantCanonical(t *testing.T) {
 	// Subsequent queries with different available spaces and/or known overrides
 	// must hit the canonical cache (no extra Measure call), preserve raw 42,
 	// and sanitize NaN -> +0.0 on return unless overridden (including -0.0).
-	got2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: MinContent(), Height: Definite(5)})
-	if !sizeBitEq(got2, Size[float32]{Width: 42, Height: 0}) {
-		t.Fatalf("second call got %+v (0x%08x), want raw {Width: 42, Height: +0.0}", got2, math.Float32bits(got2.Height))
+	got2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, availSizeFromPublic(Size[AvailableSpace]{Width: MinContent(), Height: Definite(5)}, 1))
+	if !size64BitEq(got2, Size[float64]{Width: 42, Height: 0}) {
+		t.Fatalf("second call got %+v (0x%016x), want raw {Width: 42, Height: +0.0}", got2, math.Float64bits(got2.Height))
 	}
-	negZero := float32(math.Copysign(0, -1))
-	got3 := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: none, Height: some(negZero)}, maxContentAvailable())
-	if !sizeBitEq(got3, Size[float32]{Width: 42, Height: negZero}) {
-		t.Fatalf("third call got %+v (0x%08x), want -0.0 height", got3, math.Float32bits(got3.Height))
+	negZero := math.Copysign(0, -1)
+	got3 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: none, Height: some(negZero)}, maxContentSize64)
+	if !size64BitEq(got3, Size[float64]{Width: 42, Height: negZero}) {
+		t.Fatalf("third call got %+v (0x%016x), want -0.0 height", got3, math.Float64bits(got3.Height))
 	}
 	// Also verify NaN Width is retained raw in cache and sanitized to +0.0 on
 	// return for both canonical and LeafSizingGeneral leaves.
@@ -268,7 +269,7 @@ func TestLeafSizingConstantCanonical(t *testing.T) {
 		},
 	}
 	idNanW := tree.NewLeaf(DefaultStyle(), lNanW)
-	if got := tree.measureLeaf(idNanW, &tree.nodes[idNanW], sizeNone, maxContentAvailable()); !sizeBitEq(got, Size[float32]{Width: 0, Height: 18}) {
+	if got := tree.measureLeaf(idNanW, &tree.nodes[idNanW], sizeNone, maxContentSize64); !size64BitEq(got, Size[float64]{Width: 0, Height: 18}) {
 		t.Fatalf("canonical NaN width got %+v, want {0, 18}", got)
 	}
 	if rawW := tree.measured[tree.lastMeasured[idNanW]-1].result.Width; !math.IsNaN(float64(rawW)) {
@@ -278,7 +279,7 @@ func TestLeafSizingConstantCanonical(t *testing.T) {
 		return Size[float32]{Width: nan32, Height: nan32}
 	})
 	idGenNan := tree.NewLeaf(DefaultStyle(), lGenNan)
-	if got := tree.measureLeaf(idGenNan, &tree.nodes[idGenNan], sizeNone, maxContentAvailable()); !sizeBitEq(got, Size[float32]{Width: 0, Height: 0}) {
+	if got := tree.measureLeaf(idGenNan, &tree.nodes[idGenNan], sizeNone, maxContentSize64); !size64BitEq(got, Size[float64]{Width: 0, Height: 0}) {
 		t.Fatalf("general NaN size got %+v, want {0, 0}", got)
 	}
 	if !layoutCheckEnabled && len(l.calls) != 1 {
@@ -310,8 +311,8 @@ func TestLeafSizingHeightForWidthCanonical(t *testing.T) {
 
 	// 1) Definite width via known.Width shares the canonical entry with
 	//    known=NaN and available.Width=Definite(60), and never leaks 60 as width.
-	g1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: some(60), Height: none}, Size[AvailableSpace]{Width: MaxContent(), Height: MinContent()})
-	if !sizeBitEq(g1, Size[float32]{Width: 60, Height: 80}) {
+	g1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(60), Height: none}, Size[availableSpace64]{Width: maxContent64(), Height: minContent64()})
+	if !size64BitEq(g1, Size[float64]{Width: 60, Height: 80}) {
 		t.Fatalf("known width 60: got %+v, want {60, 80}", g1)
 	}
 	if len(l.calls) > 0 {
@@ -321,32 +322,32 @@ func TestLeafSizingHeightForWidthCanonical(t *testing.T) {
 			t.Fatalf("canonical miss passed (known=%+v, avail=%+v), want (NaN×NaN, 60×MaxContent)", c0.known, c0.available)
 		}
 	}
-	g2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: Definite(60), Height: Definite(12)})
-	if !sizeBitEq(g2, Size[float32]{Width: 120, Height: 80}) {
+	g2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: definite64(60), Height: definite64(12)})
+	if !size64BitEq(g2, Size[float64]{Width: 120, Height: 80}) {
 		t.Fatalf("definite avail 60: got %+v, want raw {120, 80}", g2)
 	}
-	g3 := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: none, Height: some(15)}, Size[AvailableSpace]{Width: Definite(60), Height: MinContent()})
-	if !sizeBitEq(g3, Size[float32]{Width: 120, Height: 15}) {
+	g3 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: none, Height: some(15)}, Size[availableSpace64]{Width: definite64(60), Height: minContent64()})
+	if !size64BitEq(g3, Size[float64]{Width: 120, Height: 15}) {
 		t.Fatalf("definite avail 60 with known height 15: got %+v, want {120, 15}", g3)
 	}
 
 	// 2) MinContent and MaxContent each form their own canonical query and ignore available.Height.
-	gMin1 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: MinContent(), Height: Definite(5)})
-	gMin2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: MinContent(), Height: MinContent()})
-	if !sizeBitEq(gMin1, Size[float32]{Width: 30, Height: 80}) || !sizeBitEq(gMin2, gMin1) {
+	gMin1 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: minContent64(), Height: definite64(5)})
+	gMin2 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: minContent64(), Height: minContent64()})
+	if !size64BitEq(gMin1, Size[float64]{Width: 30, Height: 80}) || !size64BitEq(gMin2, gMin1) {
 		t.Fatalf("min-content: got %+v and %+v, want {30, 80}", gMin1, gMin2)
 	}
-	gMax1 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: MaxContent(), Height: Definite(5)})
-	gMax2 := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: none, Height: some(9)}, maxContentAvailable())
-	if !sizeBitEq(gMax1, Size[float32]{Width: 120, Height: 0}) || !sizeBitEq(gMax2, Size[float32]{Width: 120, Height: 9}) {
+	gMax1 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: maxContent64(), Height: definite64(5)})
+	gMax2 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: none, Height: some(9)}, maxContentSize64)
+	if !size64BitEq(gMax1, Size[float64]{Width: 120, Height: 0}) || !size64BitEq(gMax2, Size[float64]{Width: 120, Height: 9}) {
 		t.Fatalf("max-content (with NaN->0): got %+v and %+v", gMax1, gMax2)
 	}
 
 	// 3) +0.0 vs -0.0 definite widths stay distinct in canonical keys.
-	negZero := float32(math.Copysign(0, -1))
-	gPos0 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: Definite(0), Height: MaxContent()})
-	gNeg0 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[AvailableSpace]{Width: Definite(negZero), Height: MaxContent()})
-	if !sizeBitEq(gPos0, Size[float32]{Width: 120, Height: 20}) || !sizeBitEq(gNeg0, Size[float32]{Width: 120, Height: 17}) {
+	negZero := math.Copysign(0, -1)
+	gPos0 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: definite64(0), Height: maxContent64()})
+	gNeg0 := tree.measureLeaf(id, &tree.nodes[id], sizeNone, Size[availableSpace64]{Width: definite64(negZero), Height: maxContent64()})
+	if !size64BitEq(gPos0, Size[float64]{Width: 120, Height: 20}) || !size64BitEq(gNeg0, Size[float64]{Width: 120, Height: 17}) {
 		t.Fatalf("signed zero width queries: +0=%+v, -0=%+v", gPos0, gNeg0)
 	}
 
@@ -422,7 +423,7 @@ func TestLeafCountAndLazyPreallocation(t *testing.T) {
 	hiddenStyle.Display = DisplayNone
 	tree.SetStyle(nHidden, hiddenStyle)
 	mustCompute(t, tree, nHidden, definiteAvailable(100, 100), Options{})
-	tree.measureLeaf(nHidden, &tree.nodes[nHidden], Size[optF32]{Width: some(30), Height: some(40)}, maxContentAvailable())
+	tree.measureLeaf(nHidden, &tree.nodes[nHidden], Size[optF64]{Width: some(30), Height: some(40)}, maxContentSize64)
 	if cap(tree.measured) != 0 || cap(tree.lastMeasured) != 0 {
 		t.Fatalf("unmeasured leaf allocated memo slices: cap(measured)=%d, cap(lastMeasured)=%d", cap(tree.measured), cap(tree.lastMeasured))
 	}
@@ -455,13 +456,13 @@ func TestLeafCountAndLazyPreallocation(t *testing.T) {
 	genLeaf := &memoLeaf{width: 5}
 	tree.SetLeaf(id0, genLeaf)
 	for i := range exactCap {
-		tree.measureLeaf(id0, &tree.nodes[id0], sizeNone, Size[AvailableSpace]{Width: Definite(float32(i + 1)), Height: MaxContent()})
+		tree.measureLeaf(id0, &tree.nodes[id0], sizeNone, Size[availableSpace64]{Width: definite64(float64(i + 1)), Height: maxContent64()})
 	}
 	if len(tree.measured) != exactCap || cap(tree.measured) != exactCap {
 		t.Fatalf("at cap=%d: len=%d cap=%d", exactCap, len(tree.measured), cap(tree.measured))
 	}
 	// Recording cap+1 triggers slice growth (slow path) within this Compute.
-	tree.measureLeaf(id0, &tree.nodes[id0], sizeNone, Size[AvailableSpace]{Width: Definite(float32(exactCap + 1)), Height: MaxContent()})
+	tree.measureLeaf(id0, &tree.nodes[id0], sizeNone, Size[availableSpace64]{Width: definite64(float64(exactCap + 1)), Height: maxContent64()})
 	if len(tree.measured) != exactCap+1 || cap(tree.measured) <= exactCap {
 		t.Fatalf("at cap+1=%d: len=%d cap=%d", exactCap+1, len(tree.measured), cap(tree.measured))
 	}
@@ -507,7 +508,7 @@ func TestMeasureRecallInCompute(t *testing.T) {
 	for i, l := range ct.leaves() {
 		seen := map[measureKey]bool{}
 		for _, c := range l.calls {
-			k, _ := canonicalLeafQuery(LeafSizingHeightForWidth, Size[optF32]{Width: optF32(c.known.Width), Height: optF32(c.known.Height)}, c.available)
+			k, _ := canonicalLeafQuery(LeafSizingHeightForWidth, Size[optF64]{Width: optF64(c.known.Width), Height: optF64(c.known.Height)}, availSizeFromPublic(c.available, 1), 1)
 			if seen[k] {
 				t.Fatalf("leaf %d measured twice for canonical query %+v (known %s, available %s)", i, k, fmtKnown(c.known), fmtAvailable(c.available))
 			}
@@ -522,13 +523,13 @@ func TestLeafSanitizeNonFiniteAndNegative(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		raw  Size[float32]
-		want Size[float32]
+		want Size[float64]
 	}{
-		{"nan", Size[float32]{Width: nan32, Height: nan32}, Size[float32]{Width: 0, Height: 0}},
-		{"pos inf", Size[float32]{Width: posInf, Height: posInf}, Size[float32]{Width: 0, Height: 0}},
-		{"neg inf", Size[float32]{Width: negInf, Height: negInf}, Size[float32]{Width: 0, Height: 0}},
-		{"negative", Size[float32]{Width: -12, Height: -0.5}, Size[float32]{Width: 0, Height: 0}},
-		{"mixed", Size[float32]{Width: posInf, Height: 18}, Size[float32]{Width: 0, Height: 18}},
+		{"nan", Size[float32]{Width: nan32, Height: nan32}, Size[float64]{Width: 0, Height: 0}},
+		{"pos inf", Size[float32]{Width: posInf, Height: posInf}, Size[float64]{Width: 0, Height: 0}},
+		{"neg inf", Size[float32]{Width: negInf, Height: negInf}, Size[float64]{Width: 0, Height: 0}},
+		{"negative", Size[float32]{Width: -12, Height: -0.5}, Size[float64]{Width: 0, Height: 0}},
+		{"mixed", Size[float32]{Width: posInf, Height: 18}, Size[float64]{Width: 0, Height: 18}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, constant := range []bool{false, true} {
@@ -543,8 +544,8 @@ func TestLeafSanitizeNonFiniteAndNegative(t *testing.T) {
 					leaf = MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] { return tc.raw })
 				}
 				id := tree.NewLeaf(DefaultStyle(), leaf)
-				got := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentAvailable())
-				if !sizeBitEq(got, tc.want) {
+				got := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentSize64)
+				if !size64BitEq(got, tc.want) {
 					t.Errorf("constant=%v got %+v, want %+v", constant, got, tc.want)
 				}
 			}
@@ -567,15 +568,15 @@ func TestLeafSanitizeNonFiniteAndNegative(t *testing.T) {
 			leaf = MeasureFunc(fn)
 		}
 		id := tree.NewLeaf(DefaultStyle(), leaf)
-		first := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentAvailable())
-		secondAvail := maxContentAvailable()
+		first := tree.measureLeaf(id, &tree.nodes[id], sizeNone, maxContentSize64)
+		secondAvail := maxContentSize64
 		if constant {
-			secondAvail = definiteAvailable(40, 20)
+			secondAvail = availSizeFromPublic(definiteAvailable(40, 20), 1)
 		}
 		second := tree.measureLeaf(id, &tree.nodes[id], sizeNone, secondAvail)
-		overridden := tree.measureLeaf(id, &tree.nodes[id], Size[optF32]{Width: some(15), Height: none}, secondAvail)
-		want := Size[float32]{Width: 0, Height: 0}
-		if !sizeBitEq(first, want) || !sizeBitEq(second, want) || !sizeBitEq(overridden, Size[float32]{Width: 15, Height: 0}) {
+		overridden := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(15), Height: none}, secondAvail)
+		want := Size[float64]{Width: 0, Height: 0}
+		if !size64BitEq(first, want) || !size64BitEq(second, want) || !size64BitEq(overridden, Size[float64]{Width: 15, Height: 0}) {
 			t.Errorf("constant=%v cached sanitize got (%+v, %+v, %+v)", constant, first, second, overridden)
 		}
 		if !layoutCheckEnabled && constant && calls != 1 {

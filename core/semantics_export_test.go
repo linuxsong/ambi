@@ -104,7 +104,7 @@ func TestSemNodeHandleIteratorsAndString(t *testing.T) {
 		RowCount(5).
 		ColumnCount(6).
 		OnActivate(func(*Cx) {}).
-		OnSetValue(func(*Cx, string) {}).
+		OnSetValue(func(*Cx, string) bool { return true }).
 		OnIncrement(func(*Cx) {}).
 		OnDecrement(func(*Cx) {}).
 		OnExpand(func(*Cx, bool) {}).
@@ -786,11 +786,11 @@ func TestPrivacyRedactedThreeTracksErrorBoundaryAndEnsureAX(t *testing.T) {
 				),
 				WithSemantics(NewSemantics().Role(RoleWebView).Value("https://secret.example/token").Build(), Div().ID("wv")),
 				WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).Value("hunter2").ValueText("•••••••").
-					OnSetValue(func(*Cx, string) {}).Build(),
+					OnSetValue(func(*Cx, string) bool { return true }).Build(),
 					Div().ID("pwd-edit"),
 				),
 				WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).ReadOnly(true).Value("hunter2").
-					OnSetValue(func(*Cx, string) {}).Build(),
+					OnSetValue(func(*Cx, string) bool { return true }).Build(),
 					Div().ID("pwd-ro"),
 				),
 				// ErrorBoundary fallback under Private ancestor marks flagRedacted & tc.redacted;
@@ -3202,4 +3202,97 @@ func TestSemanticsPresentationalDescendantsInvariants(t *testing.T) {
 			t.Fatalf("frame 2 VerifyIncremental: %v", err)
 		}
 	})
+}
+
+func TestSemanticsDisabledExportAndAXNodeContract(t *testing.T) {
+	t.Parallel()
+
+	sampleAct := NewAction("sem.dis.named", Read)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:  300,
+		Height: 200,
+		Root: Column(
+			WithSemantics(
+				NewSemantics().Role(RoleButton).Disabled(true).OnActivate(func(*Cx) {}).Build(),
+				Div().ID("sem-dis-focus").Focusable(true).Action(sampleAct).
+					On(sampleAct.Handle(func(*Cx) error { return nil })).
+					Style(NewStyle().Width(80).Height(24).Build()),
+			),
+			WithSemantics(
+				NewSemantics().Role(RoleButton).Disabled(true).OnActivate(func(*Cx) {}).Build(),
+				Div().ID("sem-dis-nofocus").Style(NewStyle().Width(80).Height(24).Build()),
+			),
+			WithSemantics(
+				NewSemantics().Role(RoleButton).Disabled(false).OnActivate(func(*Cx) {}).Build(),
+				Div().ID("phys-dis").Disabled(true).Focusable(true).
+					On(sampleAct.Handle(func(*Cx) error { return nil })).
+					Style(NewStyle().Width(80).Height(24).Build()),
+			),
+			WithSemantics(
+				NewSemantics().Role(RoleButton).Disabled(true).OnActivate(func(*Cx) {}).Build(),
+				Div().ID("both-dis").Disabled(true).Focusable(true).
+					Style(NewStyle().Width(80).Height(24).Build()),
+			),
+		),
+	})
+	defer hc.Close()
+
+	st := hc.win.pipeline.tree.sem.tree
+	axRoot := hc.win.pipeline.tree.ensureAXExported()
+	findAX := func(id string) *platform.AXNode {
+		var walk func(*platform.AXNode) *platform.AXNode
+		walk = func(n *platform.AXNode) *platform.AXNode {
+			if n == nil {
+				return nil
+			}
+			if n.ID == id {
+				return n
+			}
+			for _, ch := range n.Children {
+				if hit := walk(ch); hit != nil {
+					return hit
+				}
+			}
+			return nil
+		}
+		return walk(axRoot)
+	}
+
+	cases := []struct {
+		id       string
+		wantDis  bool
+		wantPhys bool
+		wantFoc  bool
+	}{
+		{"sem-dis-focus", true, false, true},
+		{"sem-dis-nofocus", true, false, false},
+		{"phys-dis", true, true, false},
+		{"both-dis", true, true, false},
+	}
+	for _, tc := range cases {
+		sn, ok := st.Find(tc.id)
+		if !ok {
+			t.Fatalf("missing SemNode %q", tc.id)
+		}
+		ax := findAX(tc.id)
+		if ax == nil {
+			t.Fatalf("missing AXNode %q", tc.id)
+		}
+		if sn.Disabled() != tc.wantDis || ax.Disabled != tc.wantDis {
+			t.Fatalf("%s disabled mismatch: sem=%v ax=%v want=%v", tc.id, sn.Disabled(), ax.Disabled, tc.wantDis)
+		}
+		if semNodePhysDisabled(sn) != tc.wantPhys {
+			t.Fatalf("%s physDisabled = %v, want %v", tc.id, semNodePhysDisabled(sn), tc.wantPhys)
+		}
+		if sn.HasAction("focus") != tc.wantFoc || slices.Contains(ax.Actions, "focus") != tc.wantFoc {
+			t.Fatalf("%s focus mismatch: sem=%v ax=%v want=%v", tc.id, sn.HasAction("focus"), slices.Contains(ax.Actions, "focus"), tc.wantFoc)
+		}
+		namedCount := 0
+		if sn.n != nil && sn.n.rare != nil {
+			namedCount = len(sn.n.rare.namedActions)
+		}
+		if sn.HasAction("activate") || slices.Contains(ax.Actions, "press") || namedCount != 0 {
+			t.Fatalf("%s leaked non-focus action: actions=%v named=%d", tc.id, ax.Actions, namedCount)
+		}
+	}
 }

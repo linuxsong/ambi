@@ -57,6 +57,7 @@ const (
 	semSetOnSelect
 	semSetOptions
 	semSetPresentationalDescendants
+	semSetDisabled
 )
 
 // invalidMask bits record rejected caller inputs on a SemanticsBuilder so
@@ -104,6 +105,7 @@ type semanticsSpec struct {
 	readOnly                  bool
 	secure                    bool
 	busy                      bool
+	disabled                  bool
 	modal                     bool
 	multiselectable           bool
 	hidden                    bool
@@ -113,13 +115,13 @@ type semanticsSpec struct {
 	highlightableSuggestion   bool
 	gridView                  bool
 
-	headingLevel uint8
-	level        int
+	level int
 
-	index    int
-	count    int
-	hasIndex bool
-	hasCount bool
+	index        int
+	count        int
+	hasIndex     bool
+	hasCount     bool
+	headingLevel uint8
 
 	rowIndex       int
 	columnIndex    int
@@ -138,7 +140,7 @@ type semanticsSpec struct {
 	onActivate  func(*Cx)
 	onIncrement func(*Cx)
 	onDecrement func(*Cx)
-	onSetValue  func(*Cx, string)
+	onSetValue  func(*Cx, string) bool
 	onExpand    func(*Cx, bool)
 	onSelect    func(*Cx, bool)
 }
@@ -588,6 +590,20 @@ func (b *SemanticsBuilder) Busy(busy bool) *SemanticsBuilder {
 	return b
 }
 
+// Disabled marks only this node as semantically disabled (never inherited by
+// descendants, never sets flagDisabled, and never prunes keyboard focus).
+// Exported semantics report the logical OR of physical and semantic disabled
+// state; focus eligibility continues to be signaled by HasAction("focus").
+func (b *SemanticsBuilder) Disabled(disabled bool) *SemanticsBuilder {
+	if b == nil {
+		return nil
+	}
+	s := b.mutate()
+	s.setMask |= semSetDisabled
+	s.disabled = disabled
+	return b
+}
+
 // Modal marks a dialog's modal scope.
 func (b *SemanticsBuilder) Modal(modal bool) *SemanticsBuilder {
 	if b == nil {
@@ -863,9 +879,10 @@ func (b *SemanticsBuilder) OnDecrement(fn func(*Cx)) *SemanticsBuilder {
 	return b
 }
 
-// OnSetValue attaches a semantic set_value handler. Passing nil clears any
-// inner OnSetValue handler when merged.
-func (b *SemanticsBuilder) OnSetValue(fn func(*Cx, string)) *SemanticsBuilder {
+// OnSetValue attaches a semantic set_value handler. Returning true accepts the
+// value; returning false rejects it with semActionInvalidValue (unless dispatch
+// was revoked). Passing nil clears any inner OnSetValue handler when merged.
+func (b *SemanticsBuilder) OnSetValue(fn func(cx *Cx, value string) bool) *SemanticsBuilder {
 	if b == nil {
 		return nil
 	}
@@ -1065,6 +1082,9 @@ func mergeSemanticsBoolFlags(out, outer *semanticsSpec, m uint64) {
 	if m&semSetBusy != 0 {
 		out.busy = outer.busy
 	}
+	if m&semSetDisabled != 0 {
+		out.disabled = outer.disabled
+	}
 	if m&semSetModal != 0 {
 		out.modal = outer.modal
 	}
@@ -1248,6 +1268,7 @@ func semanticsScalarsEqual(a, b *semanticsSpec) bool {
 		a.readOnly == b.readOnly &&
 		a.secure == b.secure &&
 		a.busy == b.busy &&
+		a.disabled == b.disabled &&
 		a.modal == b.modal &&
 		(a.setMask&semSetMultiselectable != 0) == (b.setMask&semSetMultiselectable != 0) &&
 		a.multiselectable == b.multiselectable &&

@@ -1165,7 +1165,7 @@ func TestDevAgentIdleSetValueOrdering(t *testing.T) {
 	editState := core.NewTextFieldState("hello")
 	h := dev.NewHeadless(core.Column(
 		core.EditableText(core.EditableTextSpec{State: editState}).ID("ed"),
-		core.WithSemantics(core.NewSemantics().Role(core.RoleTextField).OnSetValue(func(*core.Cx, string) {}).Build(),
+		core.WithSemantics(core.NewSemantics().Role(core.RoleTextField).OnSetValue(func(*core.Cx, string) bool { return true }).Build(),
 			core.Div().ID("dis-ed").Disabled(true),
 		),
 	))
@@ -1277,5 +1277,64 @@ func TestDevAgentActTwoFrameSettlementNoStale(t *testing.T) {
 	res2, err := c.Act(agent.ActParams{Rev: res1.Rev, Target: "follow", Op: agent.OpActivate})
 	if err != nil || !res2.OK || followHits != 1 {
 		t.Fatalf("follow-up Act(res1.Rev) = (%+v, %v) hits=%d, want OK/1", res2, err, followHits)
+	}
+}
+
+func TestDevAgentOnSetValueRejectNotCachedInReplay(t *testing.T) {
+	calls := 0
+	accept := false
+	h := dev.NewHeadless(
+		core.WithSemantics(
+			core.NewSemantics().
+				Role(core.RoleTextField).
+				OnSetValue(func(*core.Cx, string) bool {
+					calls++
+					return accept
+				}).
+				Build(),
+			core.Div().ID("field").Style(core.NewStyle().Width(100).Height(24).Build()),
+		),
+	)
+	defer h.Close()
+
+	c := h.Agent()
+	defer c.Close()
+	mustHello(t, c, agent.CapRead, agent.CapInteract, agent.CapMutate)
+
+	obs, err := c.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Observe failed: %v", err)
+	}
+
+	// First attempt rejected by OnSetValue returning false -> ErrBadRequest and NOT cached in replay.
+	_, err = c.Act(agent.ActParams{
+		Rev: obs.Rev, Target: "field", Op: agent.OpSetValue,
+		Value: []byte(`"bad"`), RequestID: "set-req-1",
+	})
+	assertAgentErrCode(t, err, agent.ErrBadRequest)
+	if calls != 1 {
+		t.Fatalf("calls after rejected set_value = %d, want 1", calls)
+	}
+
+	// Replaying the same RequestID after fixing acceptance MUST re-execute rather than replay cached error.
+	accept = true
+	res, err := c.Act(agent.ActParams{
+		Rev: obs.Rev, Target: "field", Op: agent.OpSetValue,
+		Value: []byte(`"good"`), RequestID: "set-req-1",
+	})
+	if err != nil || !res.OK {
+		t.Fatalf("replayed set_value after accept=true = (%+v, %v), want OK", res, err)
+	}
+	if calls != 2 {
+		t.Fatalf("calls after replayed accepted set_value = %d, want 2", calls)
+	}
+
+	// Subsequent replay of the accepted RequestID hits replay cache without executing again.
+	res2, err := c.Act(agent.ActParams{
+		Rev: obs.Rev, Target: "field", Op: agent.OpSetValue,
+		Value: []byte(`"good"`), RequestID: "set-req-1",
+	})
+	if err != nil || !res2.OK || calls != 2 {
+		t.Fatalf("cached replay = (%+v, %v) calls=%d, want OK/2", res2, err, calls)
 	}
 }

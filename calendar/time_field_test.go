@@ -1386,3 +1386,45 @@ func TestTimeFieldDayPeriodUnifiedStateMachine(t *testing.T) {
 		}
 	})
 }
+
+func TestTimeFieldPerformActionSetValueReceipt(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOf(8, 15, 0))
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+				HourCycle(core.HourCycle24).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				Element()
+		}),
+		dev.WithSize(320, 120),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	if h.PerformAction("tf", "set_value", "99:99") {
+		t.Fatal("root timefield set_value(99:99) must return false")
+	}
+	if !h.PerformAction("tf", "set_value", "14:30") {
+		t.Fatal("root timefield set_value(14:30) must return true")
+	}
+	if got := val.Peek().String(); got != "14:30:00" {
+		t.Fatalf("committed time after root set_value = %q, want 14:30:00", got)
+	}
+	if h.PerformAction("tf/hour", "set_value", "abc") {
+		t.Fatal("segment set_value(abc) must return false")
+	}
+	if h.PerformAction("tf/hour", "set_value", "99") {
+		t.Fatal("segment set_value(99) must return false")
+	}
+	if !h.PerformAction("tf/hour", "set_value", "09") {
+		t.Fatal("segment set_value(09) must return true")
+	}
+	if got := val.Peek().String(); got != "09:30:00" {
+		t.Fatalf("committed time after hour set_value = %q, want 09:30:00", got)
+	}
+}

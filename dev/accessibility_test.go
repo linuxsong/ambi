@@ -61,7 +61,7 @@ func TestHeadlessAccessibilityTreePrivacyAndAntiPollution(t *testing.T) {
 				ActiveDescendant(optRef).
 				Live(core.LivePolite).
 				LiveAtomic(true).
-				OnSetValue(func(*core.Cx, string) {}).
+				OnSetValue(func(*core.Cx, string) bool { return true }).
 				OnExpand(func(*core.Cx, bool) {}).
 				Build(),
 			core.Div().ID("priv-slider").Private().Focusable(true).Style(core.NewStyle().Width(100).Height(30).Build()),
@@ -72,7 +72,7 @@ func TestHeadlessAccessibilityTreePrivacyAndAntiPollution(t *testing.T) {
 		),
 		core.WithSemantics(
 			core.NewSemantics().Role(core.RoleTextField).Secure(true).Value("top-secret").ValueText("masked").
-				OnSetValue(func(*core.Cx, string) {}).Build(),
+				OnSetValue(func(*core.Cx, string) bool { return true }).Build(),
 			core.Div().ID("pwd").Style(core.NewStyle().Width(100).Height(24).Build()),
 		),
 		core.WithSemantics(

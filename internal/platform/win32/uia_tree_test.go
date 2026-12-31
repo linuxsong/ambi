@@ -418,10 +418,13 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		wantCtrl, wantCnt bool
 	}{
 		{"unnamed_group", platform.AXNode{Role: "group", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"semantic_disabled_focusable_unnamed_group", platform.AXNode{Role: "group", Disabled: true, Actions: []string{"focus"}, Checked: -1}, uiaCollectionContext{}, true, true},
 		{"named_group", platform.AXNode{Role: "group", Label: "Box", Checked: -1}, uiaCollectionContext{}, true, true},
 		{"counted_group", platform.AXNode{Role: "group", Count: &cnt8, Checked: -1}, uiaCollectionContext{}, true, true},
 		{"unnamed_region", platform.AXNode{Role: "region", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"focusable_unnamed_region", platform.AXNode{Role: "region", Actions: []string{"focus"}, Checked: -1}, uiaCollectionContext{}, true, true},
 		{"unnamed_form", platform.AXNode{Role: "form", Checked: -1}, uiaCollectionContext{}, false, false},
+		{"focusable_unnamed_form", platform.AXNode{Role: "form", Actions: []string{"focus"}, Checked: -1}, uiaCollectionContext{}, true, true},
 		{"table_passthrough_list", platform.AXNode{Role: "list", Checked: -1}, uiaCollectionContext{kind: uiaCollTable}, false, false},
 		{"separator", platform.AXNode{Role: "separator", Checked: -1}, uiaCollectionContext{}, true, false},
 		{"scrollarea", platform.AXNode{Role: "scrollarea", Checked: -1}, uiaCollectionContext{}, true, false},
@@ -1208,6 +1211,46 @@ func TestUIASetFocusSemanticDisabled(t *testing.T) {
 	}
 	if physProps.isEnabled || physProps.isFocusable {
 		t.Fatalf("physProps = (enabled=%v focusable=%v), want (false, false)", physProps.isEnabled, physProps.isFocusable)
+	}
+	semGroup := &platform.AXNode{ID: "sem-group", Role: "group", Disabled: true, Actions: []string{"focus"}, Checked: -1}
+	semGroupProps := uiaBuildNodeProps(semGroup, false, uiaCollectionContext{}, false)
+	pid := int32(os.Getpid())
+	for _, tc := range []struct {
+		id   int32
+		want uiaPropValue
+	}{
+		{uiaPropIsControlElement, uiaBoolProp(true)},
+		{uiaPropIsContentElement, uiaBoolProp(true)},
+		{uiaPropIsKeyboardFocusable, uiaBoolProp(true)},
+		{uiaPropIsEnabled, uiaBoolProp(false)},
+	} {
+		if got := semGroupProps.lookup(tc.id, pid, false, false, false); got != tc.want {
+			t.Errorf("semantic-disabled focusable group prop %d = %+v, want %+v", tc.id, got, tc.want)
+		}
+	}
+	for _, role := range []string{"region", "form"} {
+		props := uiaBuildNodeProps(&platform.AXNode{Role: role, Actions: []string{"focus"}, Checked: -1}, false, uiaCollectionContext{}, false)
+		if !props.isControl || !props.isContent {
+			t.Errorf("focusable unnamed %s = (control=%v content=%v), want (true, true)", role, props.isControl, props.isContent)
+		}
+	}
+
+	groupTree := newUIATree()
+	groupTree.apply(&platform.AXNode{ID: "w", Role: "window", Children: []*platform.AXNode{semGroup}}, 400, 300, false, true)
+	physGroup := &platform.AXNode{ID: "sem-group", Role: "group", Disabled: true, Checked: -1}
+	_, groupEvents := groupTree.apply(&platform.AXNode{ID: "w", Role: "window", Children: []*platform.AXNode{physGroup}}, 400, 300, false, false)
+	groupProps := groupTree.nodes[uiaNodeKey{id: "sem-group"}].props
+	if groupProps.isControl || groupProps.isContent {
+		t.Fatalf("physical-disabled group = (control=%v content=%v), want (false, false)", groupProps.isControl, groupProps.isContent)
+	}
+	sawChildrenInvalidated := false
+	for _, ev := range groupEvents {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildrenInvalidated && ev.sender == groupTree.root {
+			sawChildrenInvalidated = true
+		}
+	}
+	if !sawChildrenInvalidated {
+		t.Fatalf("missing ChildrenInvalidated after focusable group became physical-disabled: %+v", groupEvents)
 	}
 
 	if disp, noop, hr := uiaPlanSetFocus(&uiaPatternState{disabled: true, actions: uiaActFocus}, "sem", false, false); hr != 0 || !disp || noop {

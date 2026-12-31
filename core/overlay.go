@@ -522,6 +522,7 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	rc.meta.roving = RovingOptions{}
 	rc.meta.ignorePointer = false
 	rc.meta.rovingActive = false
+	rc.meta.rovingExcluded = false
 	rc.meta.selWrap = selWrapMeta{}
 	rc.meta.semantics = nil
 

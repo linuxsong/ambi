@@ -968,6 +968,9 @@ func (p *framePipeline) storeNodeSummary(n *RenderNode, ink, hit Rect, below sub
 	if n.flags&flagRovingActive != 0 {
 		sub |= subRovingActive
 	}
+	if n.flags&flagRovingExcluded != 0 {
+		sub |= subRovingExcluded
+	}
 	if n.flags&(flagSelectionScope|flagSelectableText) != 0 {
 		sub |= subHasSelectionScope
 	}

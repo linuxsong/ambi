@@ -469,7 +469,7 @@ func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int
 		return -1
 	}
 	for pos, stopID := range stops {
-		if isSameLayerDescendantOrSelf(t.arena.resolve(stopID), owner) {
+		if isStrictRovingDescendant(t.arena.resolve(stopID), owner) {
 			return pos
 		}
 	}

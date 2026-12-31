@@ -381,9 +381,31 @@ func (a *App) removeFilePanel(target *activeFilePanel) {
 	if a == nil || target == nil {
 		return
 	}
-	if idx := slices.Index(a.filePanels, target); idx >= 0 {
-		a.filePanels = slices.Delete(a.filePanels, idx, idx+1)
+	idx := slices.Index(a.filePanels, target)
+	if idx < 0 {
+		return
 	}
+	a.filePanels = slices.Delete(a.filePanels, idx, idx+1)
+	if !a.canAcceptWindow() {
+		return
+	}
+	if target.parentWin != nil {
+		target.parentWin.resumeAfterModalFilePanel()
+		return
+	}
+	for _, w := range a.windows {
+		w.resumeAfterModalFilePanel()
+	}
+}
+
+// resumeAfterModalFilePanel restores text input withdrawn by
+// settleIMEForModalBlock once no remaining panel blocks w.
+func (w *Window) resumeAfterModalFilePanel() {
+	if w == nil || w.closed || !w.isVisibleActive() {
+		return
+	}
+	w.restoreIMESessionIfNeeded()
+	w.wakeIfNeedsNextFrame()
 }
 
 // OpenFiles opens a native or headless file/directory selection dialog.
@@ -685,6 +707,9 @@ func (w *Window) interruptForModalFilePanel() {
 	}
 	w.bumpActiveEditPasteEpoch()
 	w.input.extOutPending = externalDragOutPending{}
+	if !w.settleIMEForModalBlock() {
+		return
+	}
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
 		w.wakeIfPendingDeferredWork()

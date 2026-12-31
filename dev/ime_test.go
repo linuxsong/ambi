@@ -214,3 +214,45 @@ func TestHeadlessIMEDriverAndRedactedState(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestIMECaptureObserverKeepsBlurCommitDefault(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		override bool
+		want     string
+	}{
+		{"default", false, "ni"},
+		{"explicit_discard", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := core.NewTextFieldState("")
+			h := dev.NewHeadless(
+				core.EditableText(core.EditableTextSpec{State: st, LineLimits: core.SingleLine()}).
+					ID("ed").Style(core.NewStyle().Width(220).Height(32).Build()),
+				dev.WithVerifyIncremental(true),
+			)
+			defer h.Close()
+			observed := 0
+			h.SetIMECaptureHook(func(*dev.IMETextInput) { observed++ }, nil)
+			if tc.override {
+				h.SetCommitCompositionOnBlur(false)
+			}
+			info, err := dev.Inspect(h, "ed")
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.Focus(info.NodeID)
+			h.Settle()
+			h.SendPreedit("ni", 2)
+			h.Frame()
+			h.SetWindowActive(false)
+			h.Settle()
+			if st.PeekText() != tc.want || observed == 0 {
+				t.Fatalf("text after blur = %q (observed %d updates), want %q", st.PeekText(), observed, tc.want)
+			}
+			if err := h.VerifyIncremental(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

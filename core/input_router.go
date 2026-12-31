@@ -366,7 +366,7 @@ func (r *inputRouter) dismissDispatchAborted() bool {
 	if r == nil || r.win == nil || r.win.closed {
 		return true
 	}
-	if !r.activeAllowHiddenInactive && (r.win.hidden || !r.win.activeSatisfiesInputKind(r.activeInputKind)) {
+	if !r.activeAllowHiddenInactive && (r.win.effectiveHidden() || !r.win.activeSatisfiesInputKind(r.activeInputKind)) {
 		return true
 	}
 	return r.win.hideGen != r.activeStartHideGen || r.activeAborted

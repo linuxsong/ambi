@@ -735,6 +735,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if !needOverlay && len(p.tree.overlays) > 0 {
 			p.resolveEditableOverlays(st.scale)
 		}
+		p.resolveComposingEditable(st.scale)
 		p.processEditableCaretReveals(root, st)
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}

@@ -119,9 +119,9 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		}
 		return bounds, scrollOff, layout
 	}
-	if ec.para != nil && len(ec.para.Lines) > 0 && ec.layoutTextRev == state.textRev {
+	if para, _, scrollX := ec.singleLineHitLayout(state); para != nil {
 		focused := target.flags&flagHasFocus != 0 && r.win.active
-		scrollOff.X = singleLineOriginX(&ec.para.Lines[0], bounds, scale, ec.textAlign, focused, ec.committedScrollX) - bounds.X
+		scrollOff.X = singleLineOriginX(&para.Lines[0], bounds, scale, ec.textAlign, focused, scrollX) - bounds.X
 	} else {
 		scrollOff.X = -ec.committedScrollX
 	}
@@ -463,16 +463,9 @@ func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos 
 		idx, aff := blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
 		return idx, aff, true
 	}
-	para := ec.para
-	breakMap := ec.breakMap
-	scrollX := ec.committedScrollX
-	if para == nil || len(para.Lines) == 0 || ec.layoutTextRev != state.textRev {
-		if ec.preedit == nil || ec.preedit.para == nil || len(ec.preedit.para.Lines) == 0 || ec.preedit.doc != state.text {
-			return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
-		}
-		para = ec.preedit.para
-		breakMap = ec.preedit.breakMap
-		scrollX = ec.preedit.committedScrollX
+	para, breakMap, scrollX := ec.singleLineHitLayout(state)
+	if para == nil {
+		return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
 	}
 	line := &para.Lines[0]
 	winContentRect := Rect{

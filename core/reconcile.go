@@ -2251,7 +2251,8 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			t.editableNeedsResolve = true
 			t.markDirty(node, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 		} else if readOnlyChanged {
-			t.markDirty(node, dirtySemantics)
+			t.imeNeedsResolve = true
+			t.markDirty(node, dirtyPaint|dirtySemantics)
 		}
 	}
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)

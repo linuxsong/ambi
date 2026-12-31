@@ -849,6 +849,20 @@ func TestEvalHostRelationsMultiTextAndOverflowSlowPaths(t *testing.T) {
 	}
 }
 
+// countingIMESink is an allocation-free imeHostSink that keeps only the latest
+// published selection.
+type countingIMESink struct {
+	calls    int
+	selStart int
+}
+
+func (s *countingIMESink) SetTextInput(ti *platform.TextInput) {
+	s.calls++
+	if ti != nil {
+		s.selStart = ti.SelStart
+	}
+}
+
 func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	st := NewTextFieldState("hello world")
 	hc := newHeadlessCore(corebridge.HeadlessConfig{
@@ -869,8 +883,24 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sink := &countingIMESink{}
+	hc.win.setIMECaptureHook(sink)
 	hc.Focus(uint64(nid))
 	hc.SettleSync()
+
+	// 0. A selection change published through the platform sink allocates 0 times.
+	carets := [2]TextSelection{CollapsedSelection(2), CollapsedSelection(7)}
+	next, calls := 0, sink.calls
+	if allocs := testing.AllocsPerRun(100, func() {
+		st.SetSelection(carets[next])
+		next ^= 1
+		hc.win.syncIMEAfterCommit()
+	}); allocs != 0 {
+		t.Fatalf("selection-change SetTextInput allocated %v allocs/op, want 0", allocs)
+	}
+	if got := sink.calls - calls; got != 101 || sink.selStart != st.PeekSelection().Focus {
+		t.Fatalf("selection changes published %d times (selStart=%d), want 101 at %d", got, sink.selStart, st.PeekSelection().Focus)
+	}
 
 	hc.win.sendPreeditWithClauses("nihao", 0, 2, []platform.PreeditClause{
 		{Start: 0, End: 2, Style: platform.PreeditClauseSelected},
@@ -887,10 +917,14 @@ func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
 	hc.Frame()
 
 	// 1. Steady-state syncIMEAfterCommit allocates 0 times.
+	calls = sink.calls
 	if allocs := testing.AllocsPerRun(100, func() {
 		hc.win.syncIMEAfterCommit()
 	}); allocs != 0 {
 		t.Fatalf("steady syncIMEAfterCommit allocated %v allocs/op, want 0", allocs)
+	}
+	if sink.calls != calls {
+		t.Fatalf("steady syncIMEAfterCommit published %d redundant updates", sink.calls-calls)
 	}
 
 	// 2. Steady-state single-line composing paint-only frame allocates 0 times.

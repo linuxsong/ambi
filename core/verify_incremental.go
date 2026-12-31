@@ -954,7 +954,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if preID := mainTree.win.scroll.preInterruptTarget; preID.Valid() {
 			refTree.verifyPreInterruptTarget = idMap[preID]
 		}
-		if c := &mainTree.win.ime.comp; c.active && !mainTree.win.hasPendingFocusLeaving(c.nodeID) {
+		if c := &mainTree.win.ime.comp; c.active {
 			if rid, ok := idMap[c.nodeID]; ok {
 				multi := false
 				if srcN := mainTree.arena.resolve(c.nodeID); srcN != nil && srcN.cold != nil && srcN.cold.editable != nil {
@@ -1175,6 +1175,8 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 			var preeditCopy *editablePreeditLayout
 			if sc.editable.preedit != nil {
 				preeditCopy = &editablePreeditLayout{
+					baseRev:          sc.editable.preedit.baseRev,
+					baseSel:          sc.editable.preedit.baseSel,
 					committedScrollX: sc.editable.preedit.committedScrollX,
 					frameScrollX:     sc.editable.preedit.committedScrollX,
 				}

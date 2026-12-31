@@ -264,11 +264,14 @@ type editablePreeditLayout struct {
 	frameScrollX     float32
 }
 
+// matchesBase reports whether pe was composed over state's current document and
+// selection, which is what keeps its scroll offset and glyph geometry reusable.
+func (pe *editablePreeditLayout) matchesBase(state *TextFieldState) bool {
+	return pe != nil && state != nil && pe.baseRev == state.textRev && pe.baseSel == state.sel
+}
+
 func (pe *editablePreeditLayout) matches(state *TextFieldState, comp imeCompView, wantKey editableLayoutKey, multi bool) bool {
-	if pe == nil || state == nil || !comp.active {
-		return false
-	}
-	if pe.baseRev != state.textRev || pe.baseSel != state.sel || pe.preeditRev != comp.rev || pe.layoutKey != wantKey {
+	if !comp.active || !pe.matchesBase(state) || pe.preeditRev != comp.rev || pe.layoutKey != wantKey {
 		return false
 	}
 	if multi {
@@ -324,6 +327,20 @@ type editableCold struct {
 	preferredX       editablePreferredX
 	resolved         bool
 	resolvedSig      editableResolvedSig
+}
+
+// singleLineHitLayout selects the presented single-line layout of state's
+// document: the resolved paragraph, or, between a composition commit and the
+// next frame, the preedit layout that already shows the same text. It returns a
+// nil paragraph when neither matches.
+func (ec *editableCold) singleLineHitLayout(state *TextFieldState) (para *text.Paragraph, breakMap []lineBreakEntry, scrollX float32) {
+	if ec.para != nil && len(ec.para.Lines) > 0 && ec.layoutTextRev == state.textRev {
+		return ec.para, ec.breakMap, ec.committedScrollX
+	}
+	if pe := ec.preedit; pe != nil && pe.para != nil && len(pe.para.Lines) > 0 && pe.doc == state.text {
+		return pe.para, pe.breakMap, pe.committedScrollX
+	}
+	return nil, nil, 0
 }
 
 func (ec *editableCold) effectiveMultiLine() bool {
@@ -924,6 +941,36 @@ func (p *framePipeline) resolveEditableInSubtree(n *RenderNode, scale float32) {
 	}
 }
 
+func (p *framePipeline) composingNodeID() NodeID {
+	if p.verifyOnly {
+		return p.tree.verifyIME.nodeID
+	}
+	if p.win == nil {
+		return 0
+	}
+	return p.win.ime.comp.nodeID
+}
+
+// resolveComposingEditable re-resolves the composing node when overlay
+// processing changed whether it may show its preedit: layers resolve their
+// editables before publishOverlayOrder settles activeModalID and ownership, so
+// a modal opened this frame is only visible to canReceiveFocus from here on.
+func (p *framePipeline) resolveComposingEditable(scale float32) {
+	if !p.hasEditableNodes() {
+		return
+	}
+	n := p.tree.arena.resolve(p.composingNodeID())
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	ec := n.editableCold()
+	if ec == nil || !ec.resolved || ec.resolvedSig.preeditActive == p.activeIMEView(n).active {
+		return
+	}
+	p.resolveSingleEditable(n, scale)
+	p.render.visualStale = true
+}
+
 func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	ec := n.editableCold()
 	if ec == nil {
@@ -991,6 +1038,9 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	if ec.resolved && ec.resolvedSig == sig && layoutFresh && placeholderFresh && preeditFresh && scrollFresh {
 		return
 	}
+	if ec.resolved && ec.resolvedSig.preeditActive != preeditActive {
+		p.tree.markDirty(n, dirtyPaint)
+	}
 	if multi {
 		ec.ensureMultiLineLayout(p.fonts, maxWidthPx, scale, rtl, env)
 		ec.frameScrollX = 0
@@ -1045,8 +1095,11 @@ func (p *framePipeline) resolveSingleLineEditable(
 	ec.frameScrollX = ec.committedScrollX
 	pe := ec.preedit
 	if pe == nil {
-		pe = &editablePreeditLayout{committedScrollX: ec.committedScrollX}
+		pe = &editablePreeditLayout{}
 		ec.preedit = pe
+	}
+	if !pe.matchesBase(ec.state) {
+		pe.committedScrollX = ec.committedScrollX
 	}
 	if !pe.matches(ec.state, comp, wantKey, false) {
 		doc := composeIMEText(ec.state.text, ec.state.sel, comp.text)
@@ -1101,7 +1154,7 @@ func (p *framePipeline) resolveMultiLinePreedit(
 	doc := composeIMEText(ec.state.text, ec.state.sel, comp.text)
 	rng := ec.state.sel.Range()
 	pe := ec.preedit
-	if pe != nil && pe.baseRev == ec.state.textRev && pe.baseSel == ec.state.sel && pe.layoutKey == wantKey && pe.blocks != nil {
+	if pe.matchesBase(ec.state) && pe.layoutKey == wantKey && pe.blocks != nil {
 		if pe.preeditRev == comp.rev {
 			return
 		}

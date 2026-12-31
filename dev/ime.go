@@ -193,7 +193,9 @@ func (h *Headless) SetCommitCompositionOnBlur(commit bool) {
 
 // SetIMECaptureHook registers headless platform callbacks observing outbound
 // SetTextInput updates and optional CompositionController.CommitComposition(session)
-// exit notifications. Passing both nil removes any installed hook.
+// exit notifications. An observer with a nil onCommit leaves the default
+// blur-commit policy unchanged; only SetCommitCompositionOnBlur overrides it.
+// Passing both nil removes any installed hook.
 func (h *Headless) SetIMECaptureHook(onSet func(input *IMETextInput), onCommit func(session uint64)) {
 	if h.isNil() {
 		return

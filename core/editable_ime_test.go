@@ -1163,6 +1163,12 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 	}
 }
 
+// fallbackIMELayout queries the key-agnostic main-tree layout projection used
+// when the query cache may not be written.
+func fallbackIMELayout(ec *editableCold, state *TextFieldState, comp *imeComposition, multi bool, env textLayoutEnvSig) (imeQueryLayout, bool) {
+	return mainTreeIMELayout(ec, state, imeQueryLayout{multi: multi, scale: 1, env: env, comp: comp}, nil)
+}
+
 func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	// 1. Single-line CRLF + clauses inline/heap cap (4/5/<=4) + P2-1 preedit committedScrollX in queryCache.
 	stSL := NewTextFieldState("a\r\nb")
@@ -1278,18 +1284,18 @@ func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	}
 	hcSL.Frame()
 
-	// P2-3: Hit fallbackMainTreeIMELayout for single-line (with & without preedit) and multi-line (with & without preedit).
+	// P2-3: Hit fallbackIMELayout for single-line (with & without preedit) and multi-line (with & without preedit).
 	ecSL := nSL.cold.editable
 	envSL := hcSL.win.pipeline.textLayoutEnv(ecSL.textScaleFixed)
-	if ql, ok := hcSL.win.fallbackMainTreeIMELayout(ecSL, stSL, &hcSL.win.ime.comp, 1, false, false, envSL); !ok || ql.para == nil {
-		t.Fatalf("fallbackMainTreeIMELayout(single+preedit) = (%+v, %v)", ql, ok)
+	if ql, ok := fallbackIMELayout(ecSL, stSL, &hcSL.win.ime.comp, false, envSL); !ok || ql.para == nil {
+		t.Fatalf("fallbackIMELayout(single+preedit) = (%+v, %v)", ql, ok)
 	}
-	if ql, ok := hcSL.win.fallbackMainTreeIMELayout(ecSL, stSL, nil, 1, false, false, envSL); !ok || ql.para == nil {
-		t.Fatalf("fallbackMainTreeIMELayout(single) = (%+v, %v)", ql, ok)
+	if ql, ok := fallbackIMELayout(ecSL, stSL, nil, false, envSL); !ok || ql.para == nil {
+		t.Fatalf("fallbackIMELayout(single) = (%+v, %v)", ql, ok)
 	}
 
 	// 2. Multi-line soft-wrapped + hard line breaks: hit nextMultiLineBreakEnd (soft line, next para, doc end)
-	//    and fallbackMainTreeIMELayout (multi + preedit / multi committed).
+	//    and fallbackIMELayout (multi + preedit / multi committed).
 	outerCtrl := NewScrollController()
 	stML := NewTextFieldState(strings.Repeat("wrap ", 10) + "\ncd\nef")
 	stML.SetSelection(CollapsedSelection(0))
@@ -1311,11 +1317,11 @@ func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 
 	ecML := nML.cold.editable
 	envML := hcML.win.pipeline.textLayoutEnv(ecML.textScaleFixed)
-	if ql, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, &hcML.win.ime.comp, 1, false, true, envML); !ok || ql.blocks == nil {
-		t.Fatalf("fallbackMainTreeIMELayout(multi+preedit) = (%+v, %v)", ql, ok)
+	if ql, ok := fallbackIMELayout(ecML, stML, &hcML.win.ime.comp, true, envML); !ok || ql.blocks == nil {
+		t.Fatalf("fallbackIMELayout(multi+preedit) = (%+v, %v)", ql, ok)
 	}
-	if ql, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, nil, 1, false, true, envML); !ok || ql.blocks == nil {
-		t.Fatalf("fallbackMainTreeIMELayout(multi) = (%+v, %v)", ql, ok)
+	if ql, ok := fallbackIMELayout(ecML, stML, nil, true, envML); !ok || ql.blocks == nil {
+		t.Fatalf("fallbackIMELayout(multi) = (%+v, %v)", ql, ok)
 	}
 	// Hit nextMultiLineBreakEnd soft-wrap branch directly as well as paragraph-break and doc-end branches.
 	p0, p0Start, _ := ecML.preedit.blocks.Paragraph(0)
@@ -1799,18 +1805,18 @@ func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
 		t.Fatalf("P2-3: math.MaxInt delete failed: got %q, want %q", st.PeekText(), "all_replaced")
 	}
 
-	// P2-4: fallbackMainTreeIMELayout fails closed on version/preedit mismatch (single-line & multi-line).
+	// P2-4: fallbackIMELayout fails closed on version/preedit mismatch (single-line & multi-line).
 	hc.Frame()
 	nSL := hc.win.pipeline.tree.arena.resolve(nid)
 	ecSL := nSL.cold.editable
 	envSL := hc.win.pipeline.textLayoutEnv(ecSL.textScaleFixed)
 	// Version match succeeds.
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, nil, 1, false, false, envSL); !ok {
+	if _, ok := fallbackIMELayout(ecSL, st, nil, false, envSL); !ok {
 		t.Fatal("P2-4: matching committed single-line fallback should succeed")
 	}
 	// Composing with nil preedit fails closed.
 	fakeComp := &imeComposition{active: true, text: "x", rev: 1}
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, fakeComp, 1, false, false, envSL); ok {
+	if _, ok := fallbackIMELayout(ecSL, st, fakeComp, false, envSL); ok {
 		t.Fatal("P2-4: composing single-line with nil ec.preedit must fail closed")
 	}
 	// R3/R4 strong assertion ④: matching ec.preedit succeeds, while stale ec.preedit
@@ -1820,24 +1826,24 @@ func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
 	if ecSL.preedit == nil {
 		t.Fatal("expected non-nil ec.preedit after composing frame")
 	}
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &hc.win.ime.comp, 1, false, false, envSL); !ok {
+	if _, ok := fallbackIMELayout(ecSL, st, &hc.win.ime.comp, false, envSL); !ok {
 		t.Fatal("P2-4/R4: matching non-nil ec.preedit fallback should succeed")
 	}
 	// (a) preeditRev mismatch
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &imeComposition{active: true, text: "newer", rev: hc.win.ime.comp.rev + 1}, 1, false, false, envSL); ok {
+	if _, ok := fallbackIMELayout(ecSL, st, &imeComposition{active: true, text: "newer", rev: hc.win.ime.comp.rev + 1}, false, envSL); ok {
 		t.Fatal("P2-4/R3: stale ec.preedit with mismatched preeditRev must fail closed")
 	}
 	// (b) baseSel mismatch
 	savedBaseSel := ecSL.preedit.baseSel
 	ecSL.preedit.baseSel = CollapsedSelection(0)
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &hc.win.ime.comp, 1, false, false, envSL); ok {
+	if _, ok := fallbackIMELayout(ecSL, st, &hc.win.ime.comp, false, envSL); ok {
 		t.Fatal("P2-4/R3: stale ec.preedit with mismatched baseSel must fail closed")
 	}
 	ecSL.preedit.baseSel = savedBaseSel
 	// (c) baseRev mismatch
 	savedBaseRev := ecSL.preedit.baseRev
 	ecSL.preedit.baseRev = st.textRev + 99
-	if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, &hc.win.ime.comp, 1, false, false, envSL); ok {
+	if _, ok := fallbackIMELayout(ecSL, st, &hc.win.ime.comp, false, envSL); ok {
 		t.Fatal("P2-4/R3: stale ec.preedit with mismatched baseRev must fail closed")
 	}
 	ecSL.preedit.baseRev = savedBaseRev
@@ -1846,7 +1852,7 @@ func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
 	// Shortening text in App.Batch without running layout makes layoutTextRev stale -> fails closed!
 	hc.app.Batch(func() {
 		st.SetText("hi")
-		if _, ok := hc.win.fallbackMainTreeIMELayout(ecSL, st, nil, 1, false, false, envSL); ok {
+		if _, ok := fallbackIMELayout(ecSL, st, nil, false, envSL); ok {
 			t.Fatal("P2-4: stale single-line layoutTextRev after Batch text shrink must fail closed")
 		}
 	})
@@ -1862,12 +1868,12 @@ func TestIMER2P2CommitRangeOverflowAndFallbackFailClosed(t *testing.T) {
 	nML := hcML.win.pipeline.tree.arena.resolve(nidML)
 	ecML := nML.cold.editable
 	envML := hcML.win.pipeline.textLayoutEnv(ecML.textScaleFixed)
-	if _, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, fakeComp, 1, false, true, envML); ok {
+	if _, ok := fallbackIMELayout(ecML, stML, fakeComp, true, envML); ok {
 		t.Fatal("P2-4: composing multi-line with nil ec.preedit must fail closed")
 	}
 	hcML.app.Batch(func() {
 		stML.SetText("a")
-		if _, ok := hcML.win.fallbackMainTreeIMELayout(ecML, stML, nil, 1, false, true, envML); ok {
+		if _, ok := fallbackIMELayout(ecML, stML, nil, true, envML); ok {
 			t.Fatal("P2-4: stale multi-line layoutTextRev after Batch text shrink must fail closed")
 		}
 	})

@@ -148,7 +148,7 @@ func (w *Window) activeSatisfiesInputKind(kind pendingInputKind) bool {
 	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
 		return true
 	}
-	return w.active
+	return w.effectiveActive()
 }
 
 func (w *Window) isLiveActive() bool {
@@ -171,13 +171,7 @@ func (w *Window) canAcceptPointerRetainedRelease() bool {
 }
 
 func (w *Window) canAcceptInputKind(kind pendingInputKind) bool {
-	if !w.isLiveBase() || w.effectiveHidden() {
-		return false
-	}
-	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
-		return true
-	}
-	return w.effectiveActive()
+	return w.isLiveBase() && !w.effectiveHidden() && w.activeSatisfiesInputKind(kind)
 }
 
 func (w *Window) isLiveForLogicalFlush(kind pendingInputKind, requireActive bool) bool {
@@ -276,7 +270,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	}
 	r := &w.input
 	in := pendingInput{kind: inputKindPointer, pointer: canon}
-	if w.hidden {
+	if w.effectiveHidden() {
 		if !r.hasRetainedButtons() || (canon.Phase != PointerUp && canon.Phase != PointerCancel) {
 			return
 		}
@@ -513,7 +507,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		ev := r.queue.events[r.queue.head]
 		r.queue.events[r.queue.head] = pendingInput{}
 		r.queue.head++
-		if w.hidden {
+		if w.effectiveHidden() {
 			if ev.kind == inputKindPointer && r.hasRetainedButtons() {
 				r.consumeRetainedRelease(ev.pointer)
 				drained++

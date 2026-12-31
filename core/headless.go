@@ -297,6 +297,12 @@ func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
 		return false
 	}
+	w.commitDeactivate()
+	return true
+}
+
+// commitDeactivate publishes the inactive state once composition has settled.
+func (w *Window) commitDeactivate() {
 	wasVisibleActive := !w.hidden
 	w.active = false
 	w.clearIMESession()
@@ -325,7 +331,6 @@ func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
 	envBatch.end(true)
-	return true
 }
 
 func (w *Window) applyActivateTransition() {

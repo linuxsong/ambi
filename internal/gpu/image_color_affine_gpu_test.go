@@ -700,5 +700,9 @@ func runColorSpaceAndAffineGPUSuite(t *testing.T, label string, newCtx func(test
 }
 
 func TestGPUColorSpaceAndAffineTiles(t *testing.T) {
-	runColorSpaceAndAffineGPUSuite(t, "wgpunative", newTestContext)
+	label := "wgpunative"
+	if b := selectedGPUTestBackend(t); b != gpuTestBackendWGPU {
+		label = b.String()
+	}
+	runColorSpaceAndAffineGPUSuite(t, label, newTestContext)
 }

@@ -32,6 +32,7 @@ func newMetalLayer(t *testing.T, w, h float64) objc.ID {
 }
 
 func TestSurfaceMetalLayer(t *testing.T) {
+	requireWGPUBackend(t)
 	c := newTestContext(t)
 	layer := newMetalLayer(t, 64, 48)
 	target := platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: uintptr(layer)}
@@ -103,6 +104,7 @@ func TestSurfaceMetalLayer(t *testing.T) {
 }
 
 func TestContextWithCompatibleSurface(t *testing.T) {
+	requireWGPUBackend(t)
 	loadWGPU(t)
 	layer := newMetalLayer(t, 16, 16)
 	target := platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: uintptr(layer)}
@@ -140,6 +142,7 @@ func newTestTarget(t *testing.T, w, h int) platform.SurfaceTarget {
 // chains, one growing the mask table and one with a segment layer, into two
 // Metal layer surfaces of one Context in turn.
 func TestSurfacesAlternateClips(t *testing.T) {
+	requireWGPUBackend(t)
 	c := newTestContext(t)
 	var surfaces [2]*Surface
 	for i := range surfaces {

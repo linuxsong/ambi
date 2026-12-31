@@ -327,6 +327,7 @@ func buildVulkanComparisonScenes(t *testing.T) []struct {
 }
 
 func TestVulkanMatchesWGPUOffscreenPixels(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	vkCtx := newVulkanTestContext(t)
 
@@ -353,6 +354,7 @@ func TestVulkanMatchesWGPUOffscreenPixels(t *testing.T) {
 }
 
 func TestVulkanMatchesWGPUMaxClipDepth32(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	vkCtx := newVulkanTestContext(t)
 
@@ -389,6 +391,7 @@ func TestVulkanMatchesWGPUMaxClipDepth32(t *testing.T) {
 }
 
 func TestVulkanMatchesWGPUBGRATargetFormat(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	vkCtx := newVulkanTestContext(t)
 
@@ -437,6 +440,7 @@ func TestVulkanBatchMatchesUnbatched2x2(t *testing.T) {
 }
 
 func TestVulkanAtlasGrowthEvictionAndMatchesWGPU(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	vkCtx := newVulkanTestContext(t)
 	raster := vkSynthRaster{w: 400, h: 400}

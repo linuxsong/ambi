@@ -3,7 +3,7 @@
 #
 #   scripts/linux/container-test.sh [--arch <amd64|arm64>] <group>...
 #                                               groups: x11 x11-wm wayland sway ime
-#                                               wayland-ime wpe gpu, or all
+#                                               wayland-ime wpe gpu vulkan-native, or all
 #   scripts/linux/container-test.sh [--arch <amd64|arm64>] prepare
 #                                               build the GUI and IME images and
 #                                               cache the native libraries once
@@ -26,6 +26,14 @@
 # On a native Linux Docker host (non-Colima), at least 3072 MiB of RAM and
 # 5632 MiB of RAM + swap are required (override via AMBI_MIN_DOCKER_MEMORY_MIB).
 #
+#   AMBI_LINUX_ACCESSKIT=0|1 (unset or empty defaults to 1 without forcing
+#                            AMBI_ACCESSKIT=1; explicit 1 sets AMBI_ACCESSKIT=1
+#                            and clears AMBI_ATSPI_NATIVE; 0 omits
+#                            libaccesskit.so, sets AMBI_ATSPI_NATIVE=1, clears
+#                            AMBI_ACCESSKIT/AMBI_ACCESSKIT_LIB, and runs
+#                            ./internal/platform/atspi/ with
+#                            AMBI_REQUIRE_ATSPI_CONSTANTS=1)
+#
 # Exit status: 0 pass, 1 failure, 2 needs a person (Docker unavailable, the
 # ambi-atspi instance stopped, too little memory, or an image or native
 # library missing in an unattended run, or no WPE image).
@@ -36,7 +44,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: scripts/linux/container-test.sh [--arch <amd64|arm64>] <prepare|x11|x11-wm|wayland|sway|ime|wayland-ime|wpe|gpu|loads|all>..." >&2
+  echo "Usage: scripts/linux/container-test.sh [--arch <amd64|arm64>] <prepare|x11|x11-wm|wayland|sway|ime|wayland-ime|wpe|gpu|vulkan-native|loads|all>..." >&2
 }
 
 cli_arch=
@@ -130,7 +138,7 @@ for arg in "${positional[@]}"; do
       fi
       prepare=1
       ;;
-    x11|x11-wm|wayland|sway|ime|wayland-ime|wpe|gpu|loads)
+    x11|x11-wm|wayland|sway|ime|wayland-ime|wpe|gpu|vulkan-native|loads)
       add_group "$arg"
       ;;
     all)
@@ -146,6 +154,18 @@ for arg in "${positional[@]}"; do
 done
 
 unattended=${AMBI_TEST_UNATTENDED:-0}
+linux_accesskit_explicit=0
+if [[ -n ${AMBI_LINUX_ACCESSKIT:-} ]]; then
+  linux_accesskit_explicit=1
+fi
+linux_accesskit=${AMBI_LINUX_ACCESSKIT:-1}
+case "$linux_accesskit" in
+  0|1) ;;
+  *)
+    echo "container-test: AMBI_LINUX_ACCESSKIT must be 0 or 1 (got '$linux_accesskit')" >&2
+    exit 1
+    ;;
+esac
 for group in ${groups[@]+"${groups[@]}"}; do
   if [[ $group == loads && -z ${AMBI_LOAD_OUT:-} ]]; then
     echo "container-test: the loads group needs AMBI_LOAD_OUT, the directory for the run directories" >&2
@@ -354,7 +374,7 @@ else
   for group in "${groups[@]}"; do
     case "$group" in
       ime|wayland-ime|x11-wm) need_ime=1 ;;
-      x11|wayland|sway|gpu|loads) need_gui=1 ;;
+      x11|wayland|sway|gpu|vulkan-native|loads) need_gui=1 ;;
       wpe) need_wpe=1 ;;
     esac
   done
@@ -451,7 +471,7 @@ fi
 
 group_state() {
   case "$1" in
-    x11|wayland|sway|gpu|loads) echo "$gui_state" ;;
+    x11|wayland|sway|gpu|vulkan-native|loads) echo "$gui_state" ;;
     ime|wayland-ime|x11-wm) echo "$ime_state" ;;
     wpe) echo "$wpe_state" ;;
   esac
@@ -496,9 +516,22 @@ stage_linux_native_dep() {
   return 2
 }
 
+need_wgpu=0
+need_accesskit=0
+for group in "${groups[@]}"; do
+  if [[ $group != vulkan-native ]]; then
+    need_wgpu=1
+    if [[ $linux_accesskit == 1 ]]; then
+      need_accesskit=1
+    fi
+  fi
+done
+
 stage_status=0
-stage_linux_native_dep wgpu "linux-$arch" "third_party/wgpu/linux-$arch" "wgpu/linux-$arch/libwgpu_native.so" || stage_status=$?
-if (( stage_status == 0 )); then
+if (( need_wgpu )); then
+  stage_linux_native_dep wgpu "linux-$arch" "third_party/wgpu/linux-$arch" "wgpu/linux-$arch/libwgpu_native.so" || stage_status=$?
+fi
+if (( stage_status == 0 && need_accesskit )); then
   stage_linux_native_dep accesskit "linux-$arch" "third_party/accesskit/linux-$arch" "accesskit/linux-$arch/libaccesskit.so" || stage_status=$?
 fi
 if (( stage_status != 0 )); then
@@ -507,15 +540,24 @@ fi
 
 # Use current file contents, including non-ignored untracked files. List
 # files explicitly so tar does not recurse into a nested checkout; the staged
-# native libraries are appended from $scratch/deps.
-git ls-files -z -co --exclude-standard -- . ":(exclude)third_party/wgpu/linux-$arch" ":(exclude)third_party/accesskit/linux-$arch" |
+# native libraries are appended from $scratch/deps when needed.
+ls_excludes=(":(exclude)third_party/wgpu/linux-$arch" ":(exclude)third_party/accesskit/linux-$arch")
+if (( ! need_wgpu )); then
+  ls_excludes+=(":(exclude)third_party/wgpu")
+fi
+if (( ! need_accesskit )); then
+  ls_excludes+=(":(exclude)third_party/accesskit")
+fi
+git ls-files -z -co --exclude-standard -- . "${ls_excludes[@]}" |
   while IFS= read -r -d '' file; do
     if [[ -f $file || -L $file ]]; then
       printf '%s\0' "$file"
     fi
   done >"$scratch/files" || exit 1
 COPYFILE_DISABLE=1 tar --no-xattrs --no-recursion --null -cf "$scratch/payload.tar" -T "$scratch/files" || exit 1
-COPYFILE_DISABLE=1 tar --no-xattrs -rf "$scratch/payload.tar" -C "$scratch/deps" third_party || exit 1
+if [[ -d "$scratch/deps/third_party" ]]; then
+  COPYFILE_DISABLE=1 tar --no-xattrs -rf "$scratch/payload.tar" -C "$scratch/deps" third_party || exit 1
+fi
 
 has_x11_group=0
 for group in ${groups[@]+"${groups[@]}"}; do
@@ -536,7 +578,7 @@ run_group() {
   case "$group" in
     x11|wayland|ime|wayland-ime|loads) limit=1500s ;;
     sway) limit=600s ;;
-    x11-wm|gpu|wpe) limit=1200s ;;
+    x11-wm|gpu|vulkan-native|wpe) limit=1200s ;;
   esac
   case "$group" in
     x11-wm|ime|wayland-ime) run_image=$ime_image ;;
@@ -552,8 +594,20 @@ run_group() {
   if [[ $group == gpu ]]; then
     docker_env+=(-e "AMBI_GPU_TEST_TIMEOUT=${AMBI_GPU_TEST_TIMEOUT:-18m}")
   fi
+  if [[ $group == vulkan-native ]]; then
+    docker_env+=(-e "AMBI_WGPU_LIB=")
+    if [[ -n ${MESA_VK_WSI_DEBUG+x} ]]; then
+      docker_env+=(-e "MESA_VK_WSI_DEBUG=$MESA_VK_WSI_DEBUG")
+    fi
+  fi
   if [[ $group == x11-wm && $has_x11_group == 1 ]]; then
     docker_env+=(-e "AMBI_X11_ONLY_WM=1")
+  fi
+  docker_env+=(-e "AMBI_LINUX_ACCESSKIT=$linux_accesskit" -e "AMBI_LINUX_ARCH=$arch")
+  if [[ $linux_accesskit == 0 ]]; then
+    docker_env+=(-e "AMBI_ATSPI_NATIVE=1" -e "AMBI_ACCESSKIT=" -e "AMBI_ACCESSKIT_LIB=")
+  elif (( linux_accesskit_explicit )); then
+    docker_env+=(-e "AMBI_ACCESSKIT=1" -e "AMBI_ATSPI_NATIVE=")
   fi
   local go_build_volume
   if [[ $arch == arm64 ]]; then
@@ -594,14 +648,39 @@ run_group() {
         tar -xf -
         export GOFLAGS="${GOFLAGS:-} -buildvcs=false"
         export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
+        __linux_accesskit=${AMBI_LINUX_ACCESSKIT:-1}
+        echo "AMBI_LINUX_ACCESSKIT=$__linux_accesskit"
+        if [[ $__linux_accesskit == 0 ]]; then
+          if [[ -e "third_party/accesskit/linux-${AMBI_LINUX_ARCH}/libaccesskit.so" || -L "third_party/accesskit/linux-${AMBI_LINUX_ARCH}/libaccesskit.so" ]]; then
+            echo "container-test: unexpected libaccesskit.so present under AMBI_LINUX_ACCESSKIT=0" >&2
+            exit 1
+          fi
+          echo "ACCESSKIT_ABSENT=1"
+          export AMBI_ATSPI_NATIVE=1
+          unset AMBI_ACCESSKIT AMBI_ACCESSKIT_LIB
+        fi
         case "$1" in
           x11)
-            scripts/linux/atspi-test.sh
+            if [[ $__linux_accesskit == 1 ]]; then
+              scripts/linux/atspi-test.sh
+            else
+              AMBI_REQUIRE_ATSPI_CONSTANTS=1 dbus-run-session -- \
+                go test -p 1 -count=1 -v -timeout 900s \
+                ./internal/platform/atspi/ ./internal/platform/linuxdesktop/ 2>&1 | tee /tmp/x11-atspi.log
+              if grep -qE "^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]" /tmp/x11-atspi.log; then
+                echo "native AT-SPI tests were skipped or did not run" >&2
+                exit 1
+              fi
+            fi
             # The container desktop is controlled, so an idle-check attention is a failure.
             export AMBI_WINDOW_BACKEND=x11 AMBI_X11_TESTS=1 AMBI_GUI_TESTS=1 AMBI_E2E_STRICT_IDLE=1
+            x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/)
+            if [[ -d e2e ]]; then
+              x11_pkgs+=(./e2e/)
+            fi
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
               go test -p 1 -count=1 -v -timeout 900s \
-              ./internal/platform/x11/ ./internal/platform/sni/ ./e2e/ 2>&1 | tee /tmp/x11.log
+              "${x11_pkgs[@]}" 2>&1 | tee /tmp/x11.log
             # TestX11TitleBarWithWM runs in x11-wm (with Openbox); TestGUIWebViewLinux{Composited,PopupsAndInput}
             # require WPEPlatform 2.54+ (routed explicitly to the wpe target); the TestLoad group
             # needs AMBI_LOAD_TESTS=1 (D1170).
@@ -627,7 +706,17 @@ run_group() {
             fi
             ;;
           wayland)
-            scripts/linux/wayland-atspi-test.sh
+            if [[ $__linux_accesskit == 1 ]]; then
+              scripts/linux/wayland-atspi-test.sh
+            else
+              AMBI_REQUIRE_ATSPI_CONSTANTS=1 dbus-run-session -- \
+                go test -p 1 -count=1 -v -timeout 900s \
+                ./internal/platform/atspi/ 2>&1 | tee /tmp/wayland-atspi.log
+              if grep -qE "^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]" /tmp/wayland-atspi.log; then
+                echo "native AT-SPI tests were skipped or did not run" >&2
+                exit 1
+              fi
+            fi
             dbus-run-session -- scripts/linux/wayland-test.sh
             ;;
           sway)
@@ -710,6 +799,132 @@ PY
             skip_rc=0
             bash scripts/check-no-gpu-skip.sh /tmp/gpu.log || skip_rc=$?
             (( py_rc == 0 && skip_rc == 0 )) || exit 1
+            ;;
+          vulkan-native)
+            rm -rf third_party/wgpu
+            unset AMBI_WGPU_LIB
+            wgpu_found=$(find . -name "libwgpu_native.so*" 2>/dev/null)
+            if [[ -n $wgpu_found ]]; then
+              echo "container-test: unexpected libwgpu_native.so present under vulkan-native" >&2
+              printf "%s\n" "$wgpu_found" >&2
+              exit 1
+            fi
+            echo "WGPU_ABSENT=1"
+            export AMBI_REQUIRE_GPU=1 AMBI_REQUIRE_VULKAN=1 AMBI_VK_VALIDATION=1
+            icds=(/usr/share/vulkan/icd.d/lvp*json)
+            [[ -f ${icds[0]} ]]
+            export VK_DRIVER_FILES=${icds[0]}
+            run_vk_step() {
+              local step_log=$1
+              shift
+              local req_res=()
+              while [[ $# -gt 0 && $1 != -- ]]; do
+                req_res+=("$1")
+                shift
+              done
+              if [[ $# -eq 0 ]]; then
+                echo "container-test: run_vk_step missing -- command separator" >&2
+                return 1
+              fi
+              shift
+              local pipe_status=() skip_rc=0 req_re
+              set +e
+              "$@" 2>&1 | tee "$step_log"
+              pipe_status=("${PIPESTATUS[@]}")
+              set -e
+              if (( ${pipe_status[0]:-1} != 0 || ${pipe_status[1]:-1} != 0 )); then
+                echo "container-test: vulkan-native command/tee failed (cmd=${pipe_status[0]:-1} tee=${pipe_status[1]:-1} log=$step_log)" >&2
+                skip_rc=1
+              fi
+              if grep -qE "^[[:space:]]*--- SKIP|warning: no tests to run|\[no tests to run\]" "$step_log"; then
+                echo "container-test: vulkan-native tests were skipped or did not run ($step_log)" >&2
+                skip_rc=1
+              fi
+              for req_re in ${req_res[@]+"${req_res[@]}"}; do
+                if ! grep -qE "$req_re" "$step_log"; then
+                  echo "container-test: vulkan-native required PASS pattern missing ($req_re in $step_log)" >&2
+                  skip_rc=1
+                fi
+              done
+              if ! bash scripts/check-no-gpu-skip.sh "$step_log"; then
+                skip_rc=1
+              fi
+              (( skip_rc == 0 ))
+            }
+            vk_step_offscreen() {
+              unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+              run_vk_step /tmp/vk-native-offscreen.log \
+                "^--- PASS: TestProbeRuntimeLavapipe \(" \
+                "^--- PASS: TestProbeRuntimeValidationLayer \(" \
+                "^--- PASS: TestLavapipeSevenPipelinesValidationClean \(" \
+                -- \
+                go test -p 1 -count=1 -v -timeout 600s \
+                -skip "^(TestSurfaceXlibLavapipeValidationAndPixels|TestSurfaceWaylandLavapipeValidationAndPixels)\$" \
+                ./internal/gpu/vulkannative/...
+            }
+            vk_step_x11() {
+              unset WAYLAND_DISPLAY WAYLAND_SOCKET
+              run_vk_step /tmp/vk-native-x11.log \
+                "^--- PASS: TestSurfaceXlibLavapipeValidationAndPixels \(" \
+                -- \
+                xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
+                go test -p 1 -count=1 -v -timeout 300s \
+                -run "^TestSurfaceXlibLavapipeValidationAndPixels\$" \
+                ./internal/gpu/vulkannative/
+            }
+            vk_step_wayland() {
+              if [[ -z ${MESA_VK_WSI_DEBUG+x} ]]; then
+                clock_drift_ms=$(python3 -c "import time; print(f\"{abs(time.clock_gettime(time.CLOCK_MONOTONIC) - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)) * 1000.0:.2f}\")")
+                echo "vulkan-native: |CLOCK_MONOTONIC - CLOCK_MONOTONIC_RAW| = ${clock_drift_ms} ms"
+                if awk -v d="$clock_drift_ms" "BEGIN { exit !(d > 50.0) }"; then
+                  echo "vulkan-native: large VM clock drift (${clock_drift_ms} ms > 50 ms); setting MESA_VK_WSI_DEBUG=nowlts"
+                  export MESA_VK_WSI_DEBUG=nowlts
+                fi
+              fi
+              vk_work=$(mktemp -d)
+              weston_pid=
+              stop_vk_weston() {
+                if [[ -n $weston_pid ]]; then
+                  kill "$weston_pid" 2>/dev/null || true
+                  wait "$weston_pid" 2>/dev/null || true
+                  weston_pid=
+                fi
+                rm -rf "$vk_work"
+              }
+              trap stop_vk_weston EXIT
+              export XDG_RUNTIME_DIR="$vk_work/runtime" WAYLAND_DISPLAY=ambi-vk-native
+              mkdir -m 700 "$XDG_RUNTIME_DIR"
+              unset DISPLAY WAYLAND_SOCKET
+              weston --backend=headless --renderer=pixman --width=1280 --height=800 --scale=1 --refresh-rate=60000 \
+                --no-config --idle-time=0 --socket="$WAYLAND_DISPLAY" \
+                --log="$vk_work/weston.log" &
+              weston_pid=$!
+              for _ in {1..200}; do
+                [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break
+                if ! kill -0 "$weston_pid" 2>/dev/null; then
+                  cat "$vk_work/weston.log" >&2 || true
+                  exit 1
+                fi
+                sleep .05
+              done
+              if [[ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]]; then
+                cat "$vk_work/weston.log" >&2 || true
+                echo "container-test: weston Wayland socket did not appear" >&2
+                exit 1
+              fi
+              run_vk_step /tmp/vk-native-wayland.log \
+                "^--- PASS: TestSurfaceWaylandLavapipeValidationAndPixels \(" \
+                -- \
+                go test -p 1 -count=1 -v -timeout 300s \
+                -run "^TestSurfaceWaylandLavapipeValidationAndPixels\$" \
+                ./internal/gpu/vulkannative/
+            }
+            export -f run_vk_step vk_step_offscreen vk_step_x11 vk_step_wayland
+            vk_rc=0
+            bash -euo pipefail -c vk_step_offscreen || vk_rc=1
+            bash -euo pipefail -c vk_step_x11 || vk_rc=1
+            bash -euo pipefail -c vk_step_wayland || vk_rc=1
+            (( vk_rc == 0 )) || exit 1
             ;;
         esac
       ' bash "$group" "$oom_marker_in" \

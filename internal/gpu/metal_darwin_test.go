@@ -285,6 +285,7 @@ func buildComparisonScenes(t *testing.T) []struct {
 }
 
 func TestMetalMatchesWGPUOffscreenPixels(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	metalCtx := newMetalTestContext(t)
 
@@ -315,6 +316,7 @@ func TestMetalMatchesWGPUOffscreenPixels(t *testing.T) {
 }
 
 func TestMetalMatchesWGPUMaxClipDepth32(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	metalCtx := newMetalTestContext(t)
 
@@ -418,6 +420,7 @@ func TestMetalAtlasGrowthEvictionAndReset(t *testing.T) {
 }
 
 func TestMetalMatchesWGPUAtlasEviction(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	metalCtx := newMetalTestContext(t)
 	raster := synthRaster{w: 400, h: 400}
@@ -453,6 +456,7 @@ func TestMetalMatchesWGPUAtlasEviction(t *testing.T) {
 }
 
 func TestMetalMatchesWGPUBGRATargetFormat(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	metalCtx := newMetalTestContext(t)
 

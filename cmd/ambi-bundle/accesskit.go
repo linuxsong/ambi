@@ -34,6 +34,9 @@ func defaultAccessKitBundlePolicy(target string) accessKitBundlePolicy {
 	case "darwin/arm64":
 		return accessKitOmitAndDisableByDefault
 	case "linux/amd64", "linux/arm64":
+		// Stage 2B-1 keeps Linux bundling AccessKit by default.
+		// ADR-135 Stage 2B-2 flips this single line to accessKitOmitAllowFallbackByDefault
+		// together with nativedeps manifest Optional: true.
 		return accessKitBundleByDefault
 	case "windows/amd64":
 		// Stage 4B-1 keeps Windows bundling AccessKit by default.

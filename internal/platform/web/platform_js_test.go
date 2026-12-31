@@ -1404,8 +1404,8 @@ func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
 	var order []string
 
 	err := p.Run(func() {
-		if p.LiveJSFuncs() != 5 {
-			t.Fatalf("LiveJSFuncs during Run = %d, want 5", p.LiveJSFuncs())
+		if p.LiveJSFuncs() != 6 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 6", p.LiveJSFuncs())
 		}
 		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
 			t.Fatal(err)

@@ -124,6 +124,7 @@ func (w *win32Window) resize(width, height int) {
 }
 
 func TestSurfaceWin32(t *testing.T) {
+	requireWGPUBackend(t)
 	win, target := newWin32Window(t, 64, 48)
 	device := openWGPU(t, &target)
 	c, err := NewContext(device)
@@ -185,6 +186,7 @@ func TestSurfaceWin32(t *testing.T) {
 }
 
 func TestSurfaceWin32NilWindow(t *testing.T) {
+	requireWGPUBackend(t)
 	c := newTestContext(t)
 	if _, err := c.NewSurface(platform.SurfaceTarget{Kind: platform.SurfaceWin32}); err == nil {
 		t.Fatal("NewSurface accepted a nil HWND")

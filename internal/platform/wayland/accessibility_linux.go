@@ -24,13 +24,37 @@ type windowAccessibility struct {
 	root    *platform.AXNode // Last semantic root staged while publishing.
 }
 
-var accessKitUnavailable sync.Once
+var (
+	accessKitUnavailable      sync.Once
+	accessKitDisabledByBundle = accesskit.DisabledByBundle
+	loadAccessKitLibrary      = accesskit.Load
+)
+
+func logAccessKitUnavailable(err error) {
+	accessKitUnavailable.Do(func() { log.Printf("wayland: AccessKit unavailable: %v", err) })
+}
+
+func loadWindowAccessKitForRequest(explicitAccessKit bool) *accesskit.Library {
+	if accessKitDisabledByBundle() {
+		if explicitAccessKit {
+			logAccessKitUnavailable(accesskit.ErrDisabled)
+		}
+		return nil
+	}
+	library, err := loadAccessKitLibrary()
+	if err != nil {
+		logAccessKitUnavailable(err)
+		return nil
+	}
+	return library
+}
 
 func (w *window) initAccessibility() {
-	if os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0" {
+	accessKit := os.Getenv("AMBI_ACCESSKIT")
+	switch linuxdesktop.SelectLinuxA11yBackend(os.Getenv("AMBI_A11Y"), accessKit, os.Getenv("AMBI_ATSPI_NATIVE")) {
+	case linuxdesktop.LinuxA11yDisabled:
 		return
-	}
-	if os.Getenv("AMBI_ATSPI_NATIVE") == "1" {
+	case linuxdesktop.LinuxA11yNativeATSPI:
 		// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
 		// coordinates in logical surface pixels and omits root screen bounds.
 		adapter := atspi.NewWindowAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged)
@@ -39,22 +63,19 @@ func (w *window) initAccessibility() {
 		}
 		w.accessibility = &windowAccessibility{adapter: adapter}
 		return
+	case linuxdesktop.LinuxA11yAccessKit:
+		library := loadWindowAccessKitForRequest(accessKit == "1")
+		if library == nil {
+			return
+		}
+		// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
+		// coordinates in logical surface pixels and omits root screen bounds.
+		adapter := library.NewUnixAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
+		if adapter == nil {
+			return
+		}
+		w.accessibility = &windowAccessibility{adapter: adapter}
 	}
-	if accesskit.DisabledByBundle() {
-		return
-	}
-	library, err := accesskit.Load()
-	if err != nil {
-		accessKitUnavailable.Do(func() { log.Printf("wayland: AccessKit unavailable: %v", err) })
-		return
-	}
-	// ADR-039 §6.4: Wayland exposes window- and parent-relative AT-SPI
-	// coordinates in logical surface pixels and omits root screen bounds.
-	adapter := library.NewUnixAdapter(w.handler, 1, w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
-	if adapter == nil {
-		return
-	}
-	w.accessibility = &windowAccessibility{adapter: adapter}
 }
 
 // PublishesAccessibility implements platform.Window.

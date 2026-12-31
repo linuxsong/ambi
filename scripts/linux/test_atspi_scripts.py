@@ -411,6 +411,23 @@ class TestAtspiScripts(unittest.TestCase):
         done, flags = self.wpe.evaluate_wpe_atspi_nodes(unnamed_target_root + wpe_nodes, 100, allowed, disable_a11y=True)
         self.assertFalse(done)
         self.assertEqual(flags, (False, False, False, True, True))
+        # Narrowed check only treats depth == 0 as an ambient target app root;
+        # a depth > 0 unnamed node owned by target_pid without ambi markers does not trip has_target_app.
+        unnamed_target_child = [(1, ":1.main", 100, "panel", "")]
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(unnamed_target_child + wpe_nodes, 100, allowed, disable_a11y=True)
+        self.assertTrue(done)
+        self.assertEqual(flags, (False, False, False, True, True))
+        # A depth > 0 node carrying an ambi marker still fails disable_a11y=True.
+        ambi_child = [(1, ":1.main", 100, "push button", "Ambi Host Button")]
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(ambi_child + wpe_nodes, 100, allowed, disable_a11y=True)
+        self.assertFalse(done)
+        self.assertEqual(flags, (False, True, False, True, True))
+        # Explicit target_app_present=True still fails even when nodes only have depth > 0 entries.
+        done, flags = self.wpe.evaluate_wpe_atspi_nodes(
+            unnamed_target_child + wpe_nodes, 100, allowed, disable_a11y=True, target_app_present=True
+        )
+        self.assertFalse(done)
+        self.assertEqual(flags, (False, False, False, True, True))
 
         # at-spi2-core version checks (including subprocess timeout handling).
         self.assertEqual(self.wpe.parse_atspi_version("2.52.0-1ubuntu1"), (2, 52, 0))

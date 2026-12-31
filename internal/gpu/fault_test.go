@@ -15,6 +15,7 @@ import (
 // TestNativeDeviceLossProbe verifies that a failed queue write and the
 // native encoder probe classify an actual destroyed device as lost.
 func TestNativeDeviceLossProbe(t *testing.T) {
+	requireWGPUBackend(t)
 	c := openTestContext(t)
 	if err := c.draw.(*wgpunative.Device).DestroyForTest(); err != nil {
 		t.Fatal(err)

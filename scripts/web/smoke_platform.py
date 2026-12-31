@@ -264,6 +264,30 @@ def wait_for_marker(page, logs: list[str], marker: str, timeout_ms: int = 20000,
     raise AssertionError(f"timed out waiting for marker {marker!r} (since={since}); logs={logs}")
 
 
+def wait_for_js_value(page, expr: str, expected, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if last == expected:
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: expected={expected!r}, last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
+def wait_for_js_predicate(page, expr: str, pred, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if pred(last):
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
 def wait_for_terminated(page, timeout_ms: int = 10000) -> tuple[list[dict], int]:
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
@@ -353,6 +377,27 @@ def install_routes(context, allowed_host: str, blocked_urls: list[str], inject_w
         if parsed.scheme in ("http", "https", "ws", "wss") and parsed.hostname != allowed_host:
             blocked_urls.append(url)
             route.abort()
+            return
+        if parsed.hostname == allowed_host and parsed.path == "/host-webview-child.html":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'></head>"
+                "<body style='margin:0;background:#eef'>"
+                "<input id='child-input' value='child-ready' />"
+                "<script>"
+                "window.addEventListener('message', (ev) => {"
+                "  if (ev.source === window.parent && ev.origin === window.location.origin) {"
+                "    if (ev.data === 'trigger-hide') { window.parent.postMessage('cmd:hide', window.location.origin); return; }"
+                "    if (ev.data === 'trigger-modal') { window.parent.postMessage('cmd:modal', window.location.origin); return; }"
+                "    window.parent.postMessage('echo:' + ev.data, window.location.origin);"
+                "  }"
+                "});"
+                "</script></body></html>"
+            )
+            route.fulfill(
+                status=200,
+                headers={"content-type": "text/html; charset=utf-8", "cache-control": "no-store"},
+                body=body,
+            )
             return
         if inject_worker_probe and parsed.path.endswith("/worker.mjs"):
             resp = route.fetch()
@@ -2727,7 +2772,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
 
                 # Clean exit verifies LiveJSFuncs() == 0.
                 page.set_viewport_size({"width": 664, "height": 480})
-                wait_for_marker(page, logs, "SMOKE_I_CLOSED live_js_funcs=5")
+                wait_for_marker(page, logs, "SMOKE_I_CLOSED live_js_funcs=6")
                 wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
                 term_events, term_calls = wait_for_terminated(page)
                 assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
@@ -2790,6 +2835,230 @@ def _launch_chromium(p, extra_args: list[str]):
         return p.chromium.launch(**launch_kwargs)
 
 
+def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
+    """Run ADR-084 stage 3C-1 controlled iframe HostWebView checks across engines."""
+    logs: list[str] = []
+    errors: list[str] = []
+    blocked_urls: list[str] = []
+    parsed_url = urlparse(url)
+    origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+    port = str(parsed_url.port)
+    context = browser.new_context(viewport={"width": 665, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    install_routes(context, parsed_url.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    page = context.new_page()
+    page.on("console", lambda msg: logs.append(msg.text))
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="load")
+    wait_for_marker(page, logs, "SMOKE_SESSION_J_READY")
+
+    page.mouse.click(520, 360)
+    page.keyboard.press("F1")
+    wait_for_marker(page, logs, "SMOKE_J_MOUNTED")
+
+    wait_for_js_value(
+        page,
+        """() => {
+      const layer = document.querySelector('div.ambi-host-layer');
+      const f = document.querySelector('iframe.ambi-host-webview');
+      if (!layer || !f) return null;
+      return {
+        left: f.style.left,
+        top: f.style.top,
+        width: f.style.width,
+        height: f.style.height,
+        clipPath: f.style.clipPath,
+        visibility: f.style.visibility,
+        pointerEvents: f.style.pointerEvents,
+        inert: Boolean(f.inert),
+      };
+    }""",
+        {
+            "left": "20px",
+            "top": "40px",
+            "width": "260px",
+            "height": "140px",
+            "clipPath": "inset(0px 40px 20px 0px)",
+            "visibility": "visible",
+            "pointerEvents": "auto",
+            "inert": False,
+        },
+        label,
+        "iframe geometry/style",
+    )
+
+    for ch in port:
+        page.keyboard.press(ch)
+    nav_mark = len(logs)
+    page.keyboard.press("F2")
+    wait_for_marker(page, logs, "SMOKE_J_NAVIGATED", since=nav_mark)
+    load_line = wait_for_marker(page, logs, "SMOKE_J_EVENT kind=load id=wv1", since=nav_mark)
+    assert "/host-webview-child.html" in load_line, f"[{label}] bad load line: {load_line}"
+
+    # Spoofed main-window message must be rejected (ev.source mismatch).
+    spoof_mark = len(logs)
+    page.evaluate("() => window.postMessage('spoof-msg', window.location.origin)")
+    page.wait_for_timeout(80)
+    assert not any("spoof-msg" in line for line in logs[spoof_mark:]), f"[{label}] spoof message leaked: {logs[spoof_mark:]}"
+
+    msg_mark = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_J_POSTED", since=msg_mark)
+    msg_line = wait_for_marker(page, logs, 'SMOKE_J_EVENT kind=msg id=wv1', since=msg_mark)
+    assert f'origin="{origin}"' in msg_line and 'data="echo:from-go"' in msg_line, f"[{label}] bad msg line: {msg_line}"
+
+    # Focus into iframe -> FocusArbiter must not steal focus back; click canvas -> keyboard recovers.
+    foc_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=foc_mark)
+    page.wait_for_timeout(150)
+    active_tag = page.evaluate("() => document.activeElement?.tagName || ''")
+    assert active_tag == "IFRAME", f"[{label}] expected focus to stay on IFRAME, got {active_tag!r}"
+
+    out_mark = len(logs)
+    page.mouse.click(520, 360)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=out_mark)
+    page.keyboard.press("k")
+    wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=out_mark)
+
+    # HostHidden preserves DOM node while hiding and making it inert.
+    page.keyboard.press("F4")
+    wait_for_marker(page, logs, "SMOKE_J_HIDDEN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True},
+        label,
+        "hidden state",
+    )
+
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "shown state",
+    )
+
+    # Modal coordination via aria-layer hides and marks out-of-modal iframe inert.
+    page.evaluate("() => document.querySelector('button.ambi-ax-sentinel')?.click()")
+    wait_for_js_value(
+        page,
+        "() => Boolean(window.__ambiHostController?.getState?.().ariaActive)",
+        True,
+        label,
+        "aria layer active after sentinel click",
+    )
+    page.mouse.click(520, 360)
+    page.keyboard.press("F6")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_OPEN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True, "ah": "true"},
+        label,
+        "modal inert state",
+    )
+
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False, "ah": None},
+        label,
+        "modal clear state",
+    )
+
+    # R1: Focus inside iframe, then hide WITHOUT clicking canvas -> focus must auto-return to canvas.
+    reclaim_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-hide', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_HIDE_DONE", since=reclaim_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mark)
+    wait_for_js_value(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        "CANVAS",
+        label,
+        "hide reclaim focus to CANVAS",
+    )
+    page.keyboard.press("k")
+    wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=reclaim_mark)
+
+    # Restore HostLive, focus iframe, then open modal WITHOUT clicking canvas -> focus leaves iframe.
+    reclaim_show_mark = len(logs)
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN", since=reclaim_show_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "restored shown state before modal reclaim",
+    )
+    reclaim_mod_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mod_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-modal', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_MODAL_DONE", since=reclaim_mod_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mod_mark)
+    wait_for_js_predicate(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        lambda tag: tag != "IFRAME",
+        label,
+        "modal reclaim focus off IFRAME",
+    )
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
+
+    page.keyboard.press("F8")
+    wait_for_marker(page, logs, "SMOKE_J_UNSUPPORTED_OK")
+
+    page.keyboard.press("F9")
+    wait_for_marker(page, logs, "SMOKE_J_REMOVED")
+    wait_for_js_value(
+        page,
+        """() => ({
+      iframes: document.querySelectorAll('iframe.ambi-host-webview').length,
+      layers: document.querySelectorAll('div.ambi-host-layer').length,
+    })""",
+        {"iframes": 0, "layers": 0},
+        label,
+        "host DOM cleanup after remove",
+    )
+
+    page.keyboard.press("F10")
+    wait_for_marker(page, logs, "SMOKE_J_CLOSED live_js_funcs=6")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, _ = wait_for_terminated(page)
+    assert term_events[0]["code"] == 0, term_events
+    assert not errors, f"[{label}] page errors: {errors}"
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"[{label}] Blocked aria-hidden warning found: {logs}"
+    assert not blocked_urls, f"[{label}] unexpected external urls: {blocked_urls}"
+    context.close()
+    print(f"SESSION_J_OK label={label}", flush=True)
+
+
 def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
     name, url, metrics_url, worker_tmp_str = task
     worker_tmp = Path(worker_tmp_str)
@@ -2811,6 +3080,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=worker_tmp)
                         run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                         run_session_g2_aria_bridge(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        run_session_j_3c1_hostwebview(chromium, "chromium-hostwebview", url)
                         meta = {
                             "bfcache_verified": bfcache_verified,
                             "unload_verified": unload_verified,
@@ -2840,6 +3110,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=worker_tmp)
                         run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_j_3c1_hostwebview(firefox, "firefox-hostwebview", url)
                     finally:
                         firefox.close()
                 elif name == "webkit":
@@ -2851,6 +3122,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=worker_tmp)
                         run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_j_3c1_hostwebview(webkit, "webkit-hostwebview", url)
                     finally:
                         webkit.close()
                 else:

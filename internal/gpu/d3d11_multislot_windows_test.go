@@ -273,6 +273,7 @@ func submitD3D11ContinuousFrame(t *testing.T, c *Context, view webgpu.TextureVie
 }
 
 func TestD3D11MultiSlotSceneParity(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	specs := buildD3D11ComparisonScenes(t)
 	k1Ctx, _ := newD3D11ContextWithInFlight(t, 1)
@@ -625,6 +626,7 @@ func BenchmarkD3D11RenderFrameMultiSlot(b *testing.B) {
 		})
 	}
 	b.Run("wgpu", func(b *testing.B) {
+		requireWGPUBackend(b)
 		c := openTestContext(b)
 		draw := benchmarkTarget(b, c, width, height)
 		for range 4 {

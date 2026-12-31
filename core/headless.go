@@ -59,6 +59,7 @@ type Window struct {
 	mountedActions        map[string]windowAction
 	announcements         []Announcement
 	scroll                scrollWindowState
+	ime                   windowIMEState
 	textSel               readOnlyTextSelectionState
 	lastSemRev            uint64
 	lastCommitSeq         uint64
@@ -114,6 +115,7 @@ func (w *Window) isQuiescentForAgent() bool {
 		w.input.canDrainPendingInputs() ||
 		w.hasDueOrPendingTimerWork() ||
 		w.pendingInsets != nil ||
+		w.ime.sync.syncDirty ||
 		w.cursor.phase == cursorFlushDeferred {
 		return false
 	}
@@ -154,7 +156,8 @@ func (w *Window) flushPostEventsIfSafe() {
 		return
 	}
 	p := w.pipeline
-	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || w.input.flush.phase == flushRunning ||
+		p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
 	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
@@ -168,11 +171,16 @@ func (w *Window) hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.hide")
-	if w.hidden {
-		return
+	w.setDesiredVisibility(true)
+}
+
+func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
+	if !w.settleIMEForExit(func() bool { return w.ime.desiredHidden }) {
+		return false, false
 	}
 	wasVisibleActive := w.active
 	w.hidden = true
+	w.clearIMESession()
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
@@ -185,13 +193,13 @@ func (w *Window) hide() {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		w.wakeIfPendingDeferredWork()
-		return
+		return false, true
 	}
 	w.input.retireAll(deliveryNotify)
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
-	w.flushPostAndPendingAtSafeExit()
+	return true, true
 }
 
 func (w *Window) show() {
@@ -199,9 +207,14 @@ func (w *Window) show() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.show")
-	if !w.hidden {
-		return
-	}
+	w.setDesiredVisibility(false)
+}
+
+func (w *Window) hasEditableNodes() bool {
+	return w != nil && w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0
+}
+
+func (w *Window) applyShowTransition() {
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
 	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.isLiveAnimTree() {
@@ -209,6 +222,10 @@ func (w *Window) show() {
 	}
 	w.syncDelayWakeTimer()
 	w.resumeScrollbars()
+	if w.hasEditableNodes() {
+		w.ensureIMESessionForFocused()
+		w.markIMESyncDirty()
+	}
 	w.wakeIfNeedsNextFrame()
 }
 
@@ -243,71 +260,110 @@ func (w *Window) setActive(active bool) {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.setActive")
-	if w.active == active {
+	w.setDesiredActive(active)
+}
+
+// windowActiveEnvBatch coalesces Cx.WindowActive subscriber notifications for
+// one active-state transition until the transition's core side effects are done.
+type windowActiveEnvBatch struct {
+	app  *App
+	tok  activeUIAppToken
+	open bool
+}
+
+func (b *windowActiveEnvBatch) begin(w *Window, active bool) {
+	if w.env == nil || w.env.active.value == active {
 		return
 	}
-	wasVisibleActive := !active && !w.hidden
-	w.active = active
-	var activeBatchTok activeUIAppToken
-	hasActiveBatch := false
-	if w.env != nil && w.env.active.value != active {
-		if w.app != nil && w.env.active.src.subs.len() > 0 {
-			activeBatchTok = w.app.beginBatch()
-			hasActiveBatch = true
-			defer func() {
-				if hasActiveBatch {
-					w.app.endBatch(false, activeBatchTok)
-				}
-			}()
-		}
-		w.syncWindowActiveEnvLocked(active)
+	if w.app != nil && w.env.active.src.subs.len() > 0 {
+		b.app = w.app
+		b.tok = w.app.beginBatch()
+		b.open = true
 	}
+	w.syncWindowActiveEnvLocked(active)
+}
+
+func (b *windowActiveEnvBatch) end(completed bool) {
+	if !b.open {
+		return
+	}
+	b.open = false
+	b.app.endBatch(completed, b.tok)
+	if completed {
+		b.app.flushOverflowStateWakes()
+	}
+}
+
+func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
+	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
+		return false
+	}
+	w.commitDeactivate()
+	return true
+}
+
+// commitDeactivate publishes the inactive state once composition has settled.
+func (w *Window) commitDeactivate() {
+	wasVisibleActive := !w.hidden
+	w.active = false
+	w.clearIMESession()
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, false)
 	if w.textSel.active && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
-		if !active {
-			w.wakeIfNeedsNextFrame()
-		}
+		w.wakeIfNeedsNextFrame()
 	}
-	if !active {
-		w.deactivateGen++
-		w.focus.pendingRovingActivate.invalidate()
-		w.bumpActiveEditPasteEpoch()
-		if w.focus.activeEdit.state != nil {
-			w.focus.activeEdit.state.breakUndoCoalescing()
-		}
+	w.deactivateGen++
+	w.focus.pendingRovingActivate.invalidate()
+	w.bumpActiveEditPasteEpoch()
+	if w.focus.activeEdit.state != nil {
+		w.focus.activeEdit.state.breakUndoCoalescing()
 	}
-	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+	if w.hasEditableNodes() {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
-		if !active {
-			w.wakeIfNeedsNextFrame()
-		}
+		w.wakeIfNeedsNextFrame()
 	}
-	if !active {
-		w.input.retireAll(deliveryNotify)
+	if w.input.flush.phase == flushRunning {
+		w.input.retireForFlushAbort()
 		if wasVisibleActive {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
-		if hasActiveBatch {
-			hasActiveBatch = false
-			w.app.endBatch(true, activeBatchTok)
-			w.app.flushOverflowStateWakes()
-		}
-		w.flushPostAndPendingAtSafeExit()
-	} else {
-		if !w.hidden {
-			w.resumeScrollbars()
-		}
-		w.wakeIfNeedsNextFrame()
-		if hasActiveBatch {
-			hasActiveBatch = false
-			w.app.endBatch(true, activeBatchTok)
-			w.app.flushOverflowStateWakes()
-		}
+		w.wakeIfPendingDeferredWork()
+		envBatch.end(true)
+		return
 	}
-	w.notifyOnActiveChange(active)
+	w.input.retireAll(deliveryNotify)
+	if wasVisibleActive {
+		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
+	envBatch.end(true)
+}
+
+func (w *Window) applyActivateTransition() {
+	w.active = true
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, true)
+	if w.textSel.active && w.pipeline != nil {
+		w.pipeline.render.visualStale = true
+	}
+	if w.hasEditableNodes() {
+		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
+			w.pipeline.tree.editableNeedsResolve = true
+			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
+		}
+		w.ensureIMESessionForFocused()
+		w.markIMESyncDirty()
+	}
+	if !w.hidden {
+		w.resumeScrollbars()
+	}
+	w.wakeIfNeedsNextFrame()
+	envBatch.end(true)
 }
 
 func (w *Window) notifyOnActiveChange(active bool) {
@@ -940,6 +996,8 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	pipe := win.pipeline
 	finalized := false
 	var unboundNotify []unboundOverflowState
+	var imeCloseSink imeHostSink
+	var imeCloseWasActive bool
 	finalizeClose := func(outerPanicking bool) any {
 		if finalized {
 			return nil
@@ -969,6 +1027,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 			if win.focus.activeEdit.state != nil {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
+			imeCloseSink, imeCloseWasActive = win.closeIMEStateMemoryOnly()
 			win.focus = focusState{}
 			win.textSel = readOnlyTextSelectionState{}
 			if win.pipeline != nil {
@@ -982,6 +1041,14 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 				merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
 			}
 		}()
+		if imeCloseWasActive && imeCloseSink != nil && (app == nil || app.batchDepth == 0) {
+			imeCloseWasActive = false
+			sink := imeCloseSink
+			imeCloseSink = nil
+			merged = mergePanic(merged, callRecover(func() {
+				sink.SetTextInput(nil)
+			}))
+		}
 		if app != nil {
 			if hooks.closeOwnedApp {
 				merged = mergePanic(merged, callRecover(app.closeApp))
@@ -1468,7 +1535,7 @@ func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor 
 		return "", 0, 0, false
 	}
 	ec := n.cold.editable
-	if ec.redacted || n.flags&flagRedacted != 0 || ec.state == nil {
+	if ec.redacted || n.flags&flagRedacted != 0 || editableIsSecure(n) || ec.state == nil {
 		return "", 0, 0, false
 	}
 	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true
@@ -2512,6 +2579,155 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 		out[i] = uint8(PermissionNotifications)
 	}
 	return out
+}
+
+func decodeBridgeIMEClauses(clauses []corebridge.IMEClauseDTO) []platform.PreeditClause {
+	if len(clauses) == 0 {
+		return nil
+	}
+	converted := make([]platform.PreeditClause, len(clauses))
+	for i, cl := range clauses {
+		converted[i] = platform.PreeditClause{
+			Start: cl.Start,
+			End:   cl.End,
+			Style: platform.PreeditClauseStyle(cl.Style),
+		}
+	}
+	return converted
+}
+
+func (hc *headlessCore) SendPreedit(preeditText string, caret int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPreedit(preeditText, caret)
+}
+
+func (hc *headlessCore) SendPreeditWithClauses(preeditText string, selStart, selEnd int, clauses []corebridge.IMEClauseDTO) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPreeditWithClauses(preeditText, selStart, selEnd, decodeBridgeIMEClauses(clauses))
+}
+
+func (hc *headlessCore) SendIMECommit(dto corebridge.IMECommitDTO) {
+	if hc.isClosed() {
+		return
+	}
+	ev := platform.IMECommitEvent{
+		Session:         dto.Session,
+		FromComposition: dto.FromComposition,
+		DeleteBefore:    dto.DeleteBefore,
+		DeleteAfter:     dto.DeleteAfter,
+		HasReplaceRange: dto.HasReplaceRange,
+		ReplaceStart:    dto.ReplaceStart,
+		ReplaceEnd:      dto.ReplaceEnd,
+		Text:            dto.Text,
+		HasNextPreedit:  dto.HasNextPreedit,
+	}
+	if dto.HasNextPreedit {
+		ev.NextPreedit = platform.PreeditEvent{
+			Session:      dto.NextPreedit.Session,
+			Text:         dto.NextPreedit.Text,
+			SelStart:     dto.NextPreedit.SelStart,
+			SelEnd:       dto.NextPreedit.SelEnd,
+			HasSelection: dto.NextPreedit.HasSelection,
+			Clauses:      decodeBridgeIMEClauses(dto.NextPreedit.Clauses),
+		}
+	}
+	hc.win.sendIMECommit(ev)
+}
+
+func (hc *headlessCore) ReplaceText(start, end int, replacement string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendReplaceText(start, end, replacement)
+}
+
+func (hc *headlessCore) SelectText(start, end int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendSelectText(start, end)
+}
+
+func (hc *headlessCore) SetCommitCompositionOnBlur(commit bool) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setCommitCompositionOnBlur(commit)
+}
+
+func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInputDTO), onCommit func(session uint64)) {
+	if hc.isClosed() {
+		return
+	}
+	if onSet == nil && onCommit == nil {
+		hc.win.setIMECaptureHook(nil)
+		return
+	}
+	if onCommit != nil {
+		sink := &bridgeIMECommitSink{onCommit: onCommit}
+		sink.onSet = onSet
+		hc.win.setIMECaptureHook(sink)
+		return
+	}
+	hc.win.setIMECaptureHook(&bridgeIMESink{onSet: onSet})
+}
+
+func (hc *headlessCore) IMEState() (corebridge.IMEStateDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
+	}
+	return hc.win.imeStateDTO()
+}
+
+func (hc *headlessCore) QueryTextInputFocused(id string) bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.imeTextInputFocused(id)
+}
+
+func (hc *headlessCore) QueryTextRect(start, end int) (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	x, y, w, h, ok := hc.win.imeTextRect(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: x, Y: y, Width: w, Height: h}, true
+}
+
+func (hc *headlessCore) QueryTextRectRange(start, end int) (corebridge.IMERectDTO, int, int, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	box, first, last, ok := hc.win.imeTextRectRange(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	return corebridge.IMERectDTO{X: box.X, Y: box.Y, Width: box.W, Height: box.H}, first, last, true
+}
+
+func (hc *headlessCore) QueryTextIndexAt(x, y float32) int {
+	if hc.isClosed() {
+		return -1
+	}
+	return hc.win.imeTextIndexAt(x, y)
+}
+
+func (hc *headlessCore) IMEAnchorRect() (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	r, ok := hc.win.imeAnchorRect()
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}, true
 }
 
 func decodeAppearanceFromBridge(v uint8) Appearance {

@@ -245,6 +245,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	if w := p.liveOpenWindow(); w != nil && p.tree != nil && p.tree.sem.publishSeq != semPubBefore {
 		w.app.notifyResolveWaitersIfIdle(w)
 	}
+	if w := p.liveOpenWindow(); w != nil {
+		w.syncIMEAfterCommit()
+	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
 		w.drainPendingInputsAtSafeExit()
@@ -403,6 +406,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
 		p.commitEditableFrames()
+		p.commitIMEFrameState(false)
 	}
 	if !p.verifyOnly && p.win != nil {
 		p.win.commitTextSelectionAfterOracle(presentSt.resolvedTextSel, presentSt.willFocusEditable)
@@ -1027,7 +1031,7 @@ func (p *framePipeline) runPaintPhaseTx(root *RenderNode, th *Theme, width, heig
 	p.overlayUnmountedInPaint = false
 	p.focusWithinClearedInPaint = false
 	p.pendingCheckPanic = nil
-	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve
+	hasDefinitePaint := root.dirty&(dirtyPaint|subDirtyPaint) != 0 || p.render.visualStale || p.tree.editableNeedsResolve || p.tree.imeNeedsResolve
 	hasCheckOnly := root.dirty&subDirtyCanvasCheck != 0 || p.hasOverlaySubPaintDirty()
 	if !hasDefinitePaint && !hasCheckOnly {
 		return false

@@ -257,8 +257,8 @@ func newToolbarComp(ic *core.InitContext, props core.ReadSource[toolbarProps]) *
 			c.mc.closeAll()
 			return nil
 		}
-		items, ok := usableMenuItems(c.buildOverflowItems(ecx, &p))
-		if !ok {
+		items := c.buildOverflowItems(ecx, &p)
+		if len(items) == 0 {
 			c.mc.syncItems(nil)
 			c.mc.closeAll()
 			return nil
@@ -300,7 +300,7 @@ func (c *toolbarComp) buildRowItems(p *toolbarProps) []core.OverflowItemSpec {
 				Child: core.Div().Style(spacerStyle),
 			})
 		default:
-			pinned := entry.pinned || p.overflowMode == ToolbarOverflowNone || len(entry.overflow) == 0
+			pinned := entry.pinned || p.overflowMode == ToolbarOverflowNone || !hasUsableMenuItems(entry.overflow)
 			items = append(items, core.OverflowItemSpec{
 				Kind:     core.OverflowItemNormal,
 				Priority: int(entry.priority),
@@ -420,11 +420,10 @@ func (c *toolbarComp) Build(cx *core.Cx) core.Element {
 	hasStaticOverflow := hasUsableMenuItems(p.overflowItems)
 	hasTrigger := p.overflowMode == ToolbarOverflowMenu || hasStaticOverflow
 	var menuItems []MenuItem
-	var usable bool
 	if hasTrigger && !p.disabled {
-		menuItems, usable = usableMenuItems(c.buildOverflowItems(cx, &p))
+		menuItems = c.buildOverflowItems(cx, &p)
 	}
-	isOpen := c.mc.open && !p.disabled && hasTrigger && usable
+	isOpen := c.mc.open && !p.disabled && hasTrigger && len(menuItems) > 0
 	validLevels := 0
 	if isOpen {
 		validLevels = c.mc.validLevelCount(menuItems)

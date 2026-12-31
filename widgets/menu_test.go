@@ -842,3 +842,114 @@ func TestMenuR2IdentityTokensViewEpochAndEmptyNormalization(t *testing.T) {
 		}
 	})
 }
+
+func TestMenuR3ActiveDescendantGuardAndButtonGap(t *testing.T) {
+	t.Parallel()
+
+	t.Run("same_frame_disabled_or_empty_active_item_clears_active_descendant", func(t *testing.T) {
+		t.Parallel()
+		mode := core.NewState(0)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				target := widgets.MenuItem{ID: "target", Title: "Target"}
+				switch mode.Get(cx) {
+				case 1:
+					target.Disabled = true
+				case 2:
+					target.Items = []widgets.MenuItem{}
+				}
+				return widgets.MenuButton("AD", target, widgets.MenuItem{ID: "other", Title: "Other"}).ID("r3ad").Element()
+			}),
+			dev.WithSize(400, 300),
+		)
+		defer h.Close()
+
+		btnInfo, err := dev.Inspect(h, "r3ad")
+		if err != nil {
+			t.Fatalf("Inspect(r3ad): %v", err)
+		}
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+		menuSem, ok := h.SemanticTree().Find("r3ad/menu")
+		if !ok || menuSem.ActiveDescendantID() == "" {
+			t.Fatalf("expected active descendant on initial open, got ok=%v ad=%q", ok, menuSem.ActiveDescendantID())
+		}
+
+		// Disable the active item and advance exactly one Frame (before Effect runs).
+		mode.Set(1)
+		h.Frame()
+		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
+		if ad := menuSem.ActiveDescendantID(); ad != "" {
+			t.Fatalf("same-frame Build must not export ActiveDescendant for disabled item, got %q", ad)
+		}
+		if tSem, _ := h.SemanticTree().Find("r3ad/menu/target"); tSem.Selected() {
+			t.Fatal("disabled item must not remain Selected")
+		}
+
+		// Reset to active normal item, then turn it into an empty submenu on a single Frame.
+		mode.Set(0)
+		h.Settle()
+		h.Press(core.KeyHome)
+		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
+		if menuSem.ActiveDescendantID() == "" {
+			t.Fatal("expected active descendant restored on mode 0")
+		}
+		mode.Set(2)
+		h.Frame()
+		menuSem, _ = h.SemanticTree().Find("r3ad/menu")
+		if ad := menuSem.ActiveDescendantID(); ad != "" {
+			t.Fatalf("same-frame Build must not export ActiveDescendant for empty submenu, got %q", ad)
+		}
+	})
+
+	t.Run("text_only_menu_button_adds_gap_between_label_and_chevron", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.MenuButton("File", widgets.MenuItem{ID: "open", Title: "Open"}).ID("gap-default").Element(),
+				widgets.MenuButton("File", widgets.MenuItem{ID: "open", Title: "Open"}).ID("gap-zero").
+					Style(core.NewStyle().Gap(0).Build()).Element(),
+				widgets.MenuButton("File", widgets.MenuItem{ID: "open", Title: "Open"}).ID("gap-content").
+					Content(core.Text("Custom")).Element(),
+				widgets.MenuButton("", widgets.MenuItem{ID: "open", Title: "Open"}).ID("gap-icon-only").
+					Icon(testIconDot(core.ColorAccent)).Label("Actions").Element(),
+			).Style(core.NewStyle().AlignItems(core.Start).Build()),
+			dev.WithSize(400, 300),
+		)
+		defer h.Close()
+
+		defInfo, err := dev.Inspect(h, "gap-default")
+		if err != nil {
+			t.Fatalf("Inspect(gap-default): %v", err)
+		}
+		zeroInfo, err := dev.Inspect(h, "gap-zero")
+		if err != nil {
+			t.Fatalf("Inspect(gap-zero): %v", err)
+		}
+		contentInfo, err := dev.Inspect(h, "gap-content")
+		if err != nil {
+			t.Fatalf("Inspect(gap-content): %v", err)
+		}
+		iconOnlyInfo, err := dev.Inspect(h, "gap-icon-only")
+		if err != nil {
+			t.Fatalf("Inspect(gap-icon-only): %v", err)
+		}
+		if defInfo.Style.GapX <= 0 {
+			t.Fatalf("text-only MenuButton must apply positive GapX, got %v", defInfo.Style.GapX)
+		}
+		if zeroInfo.Style.GapX != 0 {
+			t.Fatalf("user Style(Gap(0)) must override default GapX, got %v", zeroInfo.Style.GapX)
+		}
+		deltaW := defInfo.Bounds.Width - zeroInfo.Bounds.Width
+		diff := deltaW - defInfo.Style.GapX
+		if diff < -0.5 || diff > 0.5 {
+			t.Fatalf("MenuButton width delta (%v) must match GapX (%v) between label and chevron (defW=%v zeroW=%v)",
+				deltaW, defInfo.Style.GapX, defInfo.Bounds.Width, zeroInfo.Bounds.Width)
+		}
+		if contentInfo.Style.GapX != 0 || iconOnlyInfo.Style.GapX != 0 {
+			t.Fatalf("custom content and icon-only MenuButton must keep GapX=0, got content=%v iconOnly=%v",
+				contentInfo.Style.GapX, iconOnlyInfo.Style.GapX)
+		}
+	})
+}

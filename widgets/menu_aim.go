@@ -83,14 +83,17 @@ func (l *menuLevel) viewEpoch(desc []menuItemDesc) uint64 {
 }
 
 // rowRefForBuild returns the stable Ref bound to key during rendering.
-// On main builds it lazily allocates and caches missing keys; subsequent
-// VerifyReadOnly oracle passes hit the already-populated entry with zero writes.
-func (l *menuLevel) rowRefForBuild(key menuItemToken) *core.Ref {
+// On main builds it lazily allocates and caches missing keys; during
+// VerifyReadOnly oracle passes it returns nil on cache misses without mutating rowRefs.
+func (l *menuLevel) rowRefForBuild(cx *core.Cx, key menuItemToken) *core.Ref {
 	if key.fullID == "" {
 		return nil
 	}
 	if r, ok := l.rowRefs[key]; ok {
 		return r
+	}
+	if core.IsVerifyReadOnly(cx) {
+		return nil
 	}
 	if l.rowRefs == nil {
 		l.rowRefs = make(map[menuItemToken]*core.Ref)
@@ -673,7 +676,8 @@ func (mc *menuController) handleRowPointer(
 		return
 	}
 	if ev.Phase == core.PointerLeave {
-		if mc.timerKind == menuTimerOpen && mc.timerDepth == depth && mc.timerLevelGen == rowGen && mc.timerToken == itemTok {
+		if (mc.timerKind == menuTimerOpen || mc.timerKind == menuTimerAimGrace) &&
+			mc.timerDepth == depth && mc.timerLevelGen == rowGen && mc.timerToken == itemTok {
 			mc.cancelTimer()
 		}
 		return
@@ -687,7 +691,7 @@ func (mc *menuController) handleRowPointer(
 	if itemIdx < 0 || itemIdx >= len(items) || !menuItemChoosable(&items[itemIdx]) {
 		// Preserve lastPos across separators and section headers so crossing
 		// them from a submenu trigger row does not break the aiming cone.
-		if mc.timerKind == menuTimerOpen && mc.timerDepth == depth {
+		if (mc.timerKind == menuTimerOpen || mc.timerKind == menuTimerAimGrace) && mc.timerDepth == depth {
 			mc.cancelTimer()
 		}
 		return
@@ -733,6 +737,13 @@ func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, 
 		if targetDepth != depth {
 			return
 		}
+		if mc.hasKeyAt {
+			if ev.Position == mc.keyAt {
+				return
+			}
+			mc.hasKeyAt = false
+			mc.keyAt = core.Point{}
+		}
 		if mc.aim.active && targetDepth != mc.aim.depth {
 			mc.aim.clear()
 			mc.cancelTimer()
@@ -740,7 +751,8 @@ func (mc *menuController) handlePanelPointer(cx *core.Cx, ev core.PointerEvent, 
 		mc.aim.lastPtrDepth = targetDepth
 		mc.setFocusDepth(cx, targetDepth)
 	case core.PointerLeave:
-		if mc.deepestPanelDepthAt(ev.Position) < 0 {
+		targetDepth := mc.deepestPanelDepthAt(ev.Position)
+		if targetDepth < 0 || targetDepth == depth {
 			mc.aim.reset()
 			mc.cancelTimer()
 		}

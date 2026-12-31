@@ -324,4 +324,33 @@ func TestToolbarPriorityOverflowSeparatorAndRoving(t *testing.T) {
 			t.Fatalf("vertical toolbar overflow menu should place beside trigger: menu=%+v trigger=%+v", menuInfo.Bounds, moreInfo.Bounds)
 		}
 	})
+
+	t.Run("r3_unusable_overflow_entries_stay_pinned_without_dead_trigger", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			widgets.Toolbar().ID("tb-unusable").Style(core.NewStyle().Width(90).Build()).
+				Item(widgets.ToolbarItem(
+					widgets.Button("One").ID("u-one").Style(core.NewStyle().Width(70).Build()).Element(),
+				).Priority(widgets.ToolbarPriorityLow).Overflow(widgets.MenuSeparator)).
+				Item(widgets.ToolbarItem(
+					widgets.Button("Two").ID("u-two").Style(core.NewStyle().Width(70).Build()).Element(),
+				).Priority(widgets.ToolbarPriorityLow).Overflow(widgets.MenuRadioGroup("a").OnSelect(nil))).
+				Element(),
+			dev.WithSize(400, 200),
+		)
+		defer h.Close()
+
+		if _, err := dev.InspectPath(h, "tb-unusable/overflow"); err == nil {
+			t.Fatal("toolbar with only unusable per-item overflow entries must not display overflow trigger")
+		}
+		for _, id := range []string{"u-one", "u-two"} {
+			info, err := dev.Inspect(h, id)
+			if err != nil {
+				t.Fatalf("item %q with unusable overflow entry must remain pinned and visible: %v", id, err)
+			}
+			if info.Hidden || info.Bounds.Width <= 0 {
+				t.Fatalf("pinned item %q must remain visible with positive width, got hidden=%v bounds=%+v", id, info.Hidden, info.Bounds)
+			}
+		}
+	})
 }

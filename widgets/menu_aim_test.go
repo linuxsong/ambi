@@ -1,6 +1,7 @@
 package widgets_test
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -406,6 +407,197 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 		h.Settle()
 		if _, ok := h.SemanticTree().Find("tm/menu/sub/menu"); ok {
 			t.Fatal("panel geometry change must cancel pending submenu open timer")
+		}
+	})
+
+	t.Run("r3_row_leave_and_panel_leave_zero_and_nan_cancel_grace", func(t *testing.T) {
+		t.Parallel()
+		items := []widgets.MenuItem{
+			{
+				ID:    "export",
+				Title: "Export",
+				Items: []widgets.MenuItem{
+					{ID: "pdf", Title: "PDF"},
+					{ID: "png", Title: "PNG"},
+					{ID: "svg", Title: "SVG"},
+					{ID: "webp", Title: "WebP"},
+				},
+			},
+			widgets.MenuSeparator,
+			{ID: "disabled", Title: "Disabled", Disabled: true},
+			{ID: "print", Title: "Print"},
+		}
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.ContextMenu(
+					items,
+					core.Div(core.Text("Origin")).ID("ctx-origin").Style(core.NewStyle().Width(120).Height(40).Build()),
+				).ID("ctx0").Element(),
+				widgets.MenuButton("File", items...).ID("gbtn").Element(),
+			),
+			dev.WithSize(600, 400),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		// 1. Diagonal move Export -> Print arms aim grace; moving to separator/disabled
+		// cancels the pending grace timer so Print is not selected after 300ms.
+		if err := h.Click("gbtn"); err != nil {
+			t.Fatalf("Click(gbtn): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("gbtn/menu/export"); err != nil {
+			t.Fatalf("ClickPath(gbtn/export): %v", err)
+		}
+		h.Settle()
+		expInfo, err := dev.InspectPath(h, "gbtn/menu/export")
+		if err != nil {
+			t.Fatalf("InspectPath(gbtn/export): %v", err)
+		}
+		disInfo, err := dev.InspectPath(h, "gbtn/menu/disabled")
+		if err != nil {
+			t.Fatalf("InspectPath(gbtn/disabled): %v", err)
+		}
+		printInfo, err := dev.InspectPath(h, "gbtn/menu/print")
+		if err != nil {
+			t.Fatalf("InspectPath(gbtn/print): %v", err)
+		}
+		movePointer(h, expInfo.Bounds.X+40, expInfo.Bounds.Y+expInfo.Bounds.Height/2)
+		movePointer(h, printInfo.Bounds.X+printInfo.Bounds.Width-10, printInfo.Bounds.Y+printInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("gbtn/menu/export/menu"); !ok {
+			t.Fatal("diagonal move must hold submenu open with aim grace")
+		}
+		// Crossing onto separator (midpoint above disabled row) and disabled row cancels grace.
+		movePointer(h, disInfo.Bounds.X+40, disInfo.Bounds.Y-4)
+		movePointer(h, disInfo.Bounds.X+40, disInfo.Bounds.Y+disInfo.Bounds.Height/2)
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("gbtn/menu/export/menu"); !ok {
+			t.Fatal("submenu must remain open after grace canceled by leaving row to separator/disabled")
+		}
+		if printSem, _ := h.SemanticTree().Find("gbtn/menu/print"); printSem.Selected() {
+			t.Fatal("print must not be selected after grace canceled by row leave")
+		}
+		h.ClickAt(core.Point{X: 550, Y: 350})
+		h.Settle()
+
+		// 2. ContextMenu anchored at (0,0): LeaveWindow sends PointerLeave at (0,0)
+		// (targetDepth == depth) and must reset aim and cancel pending grace.
+		h.RightClickAt(core.Point{X: 0, Y: 0})
+		h.Settle()
+		ctxMenu, err := dev.InspectPath(h, "ctx0/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(ctx0/menu): %v", err)
+		}
+		if ctxMenu.Bounds.X != 0 || ctxMenu.Bounds.Y != 0 {
+			t.Fatalf("expected context menu anchored at (0,0), got %+v", ctxMenu.Bounds)
+		}
+		if err := h.ClickPath("ctx0/menu/export"); err != nil {
+			t.Fatalf("ClickPath(ctx0/export): %v", err)
+		}
+		h.Settle()
+		ctxExp, err := dev.InspectPath(h, "ctx0/menu/export")
+		if err != nil {
+			t.Fatalf("InspectPath(ctx0/export): %v", err)
+		}
+		ctxPrint, err := dev.InspectPath(h, "ctx0/menu/print")
+		if err != nil {
+			t.Fatalf("InspectPath(ctx0/print): %v", err)
+		}
+		movePointer(h, ctxExp.Bounds.X+40, ctxExp.Bounds.Y+ctxExp.Bounds.Height/2)
+		movePointer(h, ctxPrint.Bounds.X+ctxPrint.Bounds.Width-10, ctxPrint.Bounds.Y+ctxPrint.Bounds.Height/2)
+		h.LeaveWindow()
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ctx0/menu/export/menu"); !ok {
+			t.Fatal("context submenu at (0,0) must remain open after LeaveWindow cancels grace")
+		}
+		if printSem, _ := h.SemanticTree().Find("ctx0/menu/print"); printSem.Selected() {
+			t.Fatal("print must not be selected after LeaveWindow at (0,0) cancels grace")
+		}
+
+		// 3. PointerLeave carrying NaN coordinates (targetDepth < 0) also resets aim and cancels grace.
+		movePointer(h, ctxExp.Bounds.X+40, ctxExp.Bounds.Y+ctxExp.Bounds.Height/2)
+		movePointer(h, ctxPrint.Bounds.X+ctxPrint.Bounds.Width-10, ctxPrint.Bounds.Y+ctxPrint.Bounds.Height/2)
+		nan := float32(math.NaN())
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerLeave,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Position:  core.Point{X: nan, Y: nan},
+		})
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("ctx0/menu/export/menu"); !ok {
+			t.Fatal("context submenu must remain open after NaN PointerLeave cancels grace")
+		}
+		if printSem, _ := h.SemanticTree().Find("ctx0/menu/print"); printSem.Selected() {
+			t.Fatal("print must not be selected after NaN PointerLeave cancels grace")
+		}
+	})
+
+	t.Run("r3_panel_move_suppresses_resting_pointer_after_key_right", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			widgets.MenuButton("File",
+				widgets.MenuItem{
+					ID:    "export",
+					Title: "Export",
+					Items: []widgets.MenuItem{
+						{ID: "pdf", Title: "PDF"},
+						{ID: "png", Title: "PNG"},
+					},
+				},
+				widgets.MenuItem{ID: "print", Title: "Print"},
+			).ID("p12").Element(),
+			dev.WithSize(600, 400),
+		)
+		defer h.Close()
+
+		if err := h.Click("p12"); err != nil {
+			t.Fatalf("Click(p12): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("p12/menu/export"); err != nil {
+			t.Fatalf("ClickPath(export): %v", err)
+		}
+		h.Settle()
+		expInfo, err := dev.InspectPath(h, "p12/menu/export")
+		if err != nil {
+			t.Fatalf("InspectPath(export): %v", err)
+		}
+		pos0 := core.Point{X: expInfo.Bounds.X + 20, Y: expInfo.Bounds.Y + expInfo.Bounds.Height/2}
+		movePointer(h, pos0.X, pos0.Y)
+
+		subMenuInfo, err := dev.InspectPath(h, "p12/menu/export/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(export/menu): %v", err)
+		}
+		h.Press(core.KeyRight)
+		if h.FocusedNode() != subMenuInfo.NodeID {
+			t.Fatalf("ArrowRight must focus submenu list %d, got %d", subMenuInfo.NodeID, h.FocusedNode())
+		}
+
+		// Resending PointerMove at resting pos0 must not bubble into parent panel focus steal.
+		movePointer(h, pos0.X, pos0.Y)
+		if h.FocusedNode() != subMenuInfo.NodeID {
+			t.Fatalf("resting PointerMove on parent panel stole focus: got %d, want submenu %d", h.FocusedNode(), subMenuInfo.NodeID)
+		}
+		h.Press(core.KeyDown)
+		if _, ok := h.SemanticTree().Find("p12/menu/export/menu"); !ok {
+			t.Fatal("ArrowDown after suppressed resting PointerMove must stay inside submenu")
+		}
+		if pngSem, _ := h.SemanticTree().Find("p12/menu/export/menu/png"); !pngSem.Selected() {
+			t.Fatal("ArrowDown must select second submenu item png")
+		}
+		// Moving away from pos0 releases suppression and returns focus to parent panel.
+		movePointer(h, pos0.X+6, pos0.Y)
+		rootMenuInfo, err := dev.InspectPath(h, "p12/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(p12/menu): %v", err)
+		}
+		if h.FocusedNode() != rootMenuInfo.NodeID {
+			t.Fatalf("moving pointer off pos0 should return focus to parent menu %d, got %d", rootMenuInfo.NodeID, h.FocusedNode())
 		}
 	})
 }

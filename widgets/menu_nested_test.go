@@ -92,6 +92,7 @@ func TestMenuNestedDepth7SeparatorOnlySubmenuDisabled(t *testing.T) {
 	h := dev.NewHeadless(
 		widgets.MenuButton("DeepSep", cur).ID("ds").Element(),
 		dev.WithSize(1600, 600),
+		dev.WithVerifyIncremental(true),
 	)
 	defer h.Close()
 
@@ -110,8 +111,8 @@ func TestMenuNestedDepth7SeparatorOnlySubmenuDisabled(t *testing.T) {
 	h.Press(core.KeyRight)
 	sep7Path := path + "/menu/sep7"
 	sem, ok := h.SemanticTree().Find(sep7Path)
-	if !ok || !sem.Disabled() {
-		t.Fatalf("depth-7 separator-only submenu %q must be disabled, got ok=%v disabled=%v", sep7Path, ok, sem.Disabled())
+	if !ok || !sem.Disabled() || sem.HasPopup() != core.PopupNone {
+		t.Fatalf("depth-7 separator-only submenu %q must be disabled without HasPopup, got ok=%v disabled=%v popup=%v", sep7Path, ok, sem.Disabled(), sem.HasPopup())
 	}
 	if err := h.ClickPath(sep7Path); err != nil {
 		t.Fatalf("ClickPath(%s): %v", sep7Path, err)
@@ -119,6 +120,9 @@ func TestMenuNestedDepth7SeparatorOnlySubmenuDisabled(t *testing.T) {
 	h.Settle()
 	if _, ok := h.SemanticTree().Find(path + "/menu"); !ok {
 		t.Fatal("clicking disabled depth-7 separator-only submenu must not close its parent menu")
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
 	}
 }
 

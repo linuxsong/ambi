@@ -384,9 +384,9 @@ func appendExpandedRadioGroup(out []MenuItem, it *MenuItem, srcIdx int) []MenuIt
 func normalizeSubmenuItem(it *MenuItem, depth int) {
 	if depth+1 >= maxMenuDepth {
 		if !hasNormalizedVisibleContent(it.Items) {
-			// Preserve an empty submenu as a disabled popup trigger instead of
-			// degrading it into an activatable leaf item.
-			it.Items = []MenuItem{}
+			// At the depth ceiling, collapse an empty submenu to a disabled leaf
+			// so normalization is idempotent with menuNeedsNormalizeAt.
+			it.Items = nil
 			it.Disabled = true
 			return
 		}

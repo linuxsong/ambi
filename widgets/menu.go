@@ -646,8 +646,8 @@ func renderMenuList(
 			continue
 		}
 		tok := tokenFor(ids, i, viewEpoch)
-		rowRef := lvl.rowRefForBuild(tok)
-		if i == activeIdx {
+		rowRef := lvl.rowRefForBuild(cx, tok)
+		if i == activeIdx && menuItemChoosable(it) {
 			activeRef = rowRef
 		}
 		row := buildMenuRow(cx, mc, rootItems, levelItems, i, ids.rows[i], tok, rowRef, activeIdx, openSubIdx, validLevels, checks, icons, depth, m, opts)
@@ -1030,6 +1030,9 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 		anchorRef = p.common.ident.ref
 	}
 	btn := core.Div(body...).Disabled(effectiveDisabled).Focusable(!effectiveDisabled).Ref(anchorRef)
+	if !p.hasIcon && !p.hasContent && p.text != "" {
+		btn.Style(core.NewStyle().Gap(m.gap).Build())
+	}
 	cfg := p.common
 	cfg.ident.ref = nil
 	applyRootVisual(btn, buildButtonStyle(th, m, &bp), cfg)

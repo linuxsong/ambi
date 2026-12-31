@@ -270,7 +270,9 @@ func (e *PopoverElement) DismissOnHidden(dismiss bool) *PopoverElement {
 	return e
 }
 
-// FocusOnOpen moves focus into the popover when it first opens.
+// FocusOnOpen moves focus into the popover when it first opens. When true, it
+// focuses the first focusable descendant in the popover (leaving focus
+// unchanged if none exists).
 func (e *PopoverElement) FocusOnOpen(focus bool) *PopoverElement {
 	if e == nil {
 		return nil
@@ -384,7 +386,7 @@ func buildPopoverCardStyle(th *core.Theme) core.Style {
 	return core.NewStyle().
 		Column().
 		Padding(12).
-		Background(core.ColorSurface).
+		DefaultBackground(core.ColorSurface).
 		Border(1, core.ColorBorder).
 		Radius(th.Radius).
 		Elevation(core.ElevationFloating).

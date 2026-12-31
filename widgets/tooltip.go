@@ -287,7 +287,7 @@ func buildTooltipBubbleStyle(th *core.Theme) core.Style {
 		Row().AlignItems(core.Center).
 		PaddingX(8).PaddingY(4).
 		MaxWidth(320).
-		Background(core.ColorSurface).
+		DefaultBackground(core.ColorSurface).
 		Border(1, core.ColorBorder).
 		Radius(th.RadiusSmall).
 		Elevation(core.ElevationFloating).

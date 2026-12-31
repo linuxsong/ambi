@@ -3,6 +3,7 @@ package widgets_test
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1429,5 +1430,109 @@ func TestDialogFocusRingUserOverride(t *testing.T) {
 	}
 	if err := hAuto.VerifyIncremental(); err != nil {
 		t.Fatalf("hAuto VerifyIncremental: %v", err)
+	}
+}
+
+func TestDialogButtonActionDeclarationsLifecycleAndConflict(t *testing.T) {
+	t.Parallel()
+
+	hasAction := func(actions []dev.ActionInfo, name string) bool {
+		for _, a := range actions {
+			if a.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Actions attached via ConfirmAction/SecondaryAction/CancelAction are declared
+	// while open (even when Confirm is disabled or uses ActionOf[T].With) and unregistered
+	// when closed; empty-text SecondaryAction is never declared.
+	actConfirm := core.NewActionOf[int]("dlg.decl.confirm", core.Mutate)
+	actSecondary := core.NewAction("dlg.decl.secondary", core.Mutate)
+	actCancel := core.NewAction("dlg.decl.cancel", core.Mutate)
+	actEmptySec := core.NewAction("dlg.decl.empty_secondary", core.Mutate)
+	open := core.NewState(true)
+	showEmptySec := core.NewState(false)
+
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			dlg := widgets.Dialog().
+				Open(open.Get(cx)).
+				ID("decl-dlg").
+				ConfirmAction("Save", actConfirm.With(42)).
+				ConfirmDisabled(true).
+				CancelAction("Cancel", actCancel)
+			if showEmptySec.Get(cx) {
+				dlg.SecondaryAction("", actEmptySec)
+			} else {
+				dlg.SecondaryAction("Alt", actSecondary)
+			}
+			return dlg.Element()
+		}),
+		dev.WithSize(400, 240),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+	h.Settle()
+
+	actions := h.Actions()
+	for _, want := range []string{"dlg.decl.confirm", "dlg.decl.secondary", "dlg.decl.cancel"} {
+		if !hasAction(actions, want) {
+			t.Fatalf("h.Actions() missing %q: %+v", want, actions)
+		}
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("open VerifyIncremental: %v", err)
+	}
+
+	showEmptySec.Set(true)
+	h.Settle()
+	actions = h.Actions()
+	if hasAction(actions, "dlg.decl.empty_secondary") {
+		t.Fatalf(`empty-text SecondaryAction("", act) must not declare action: %+v`, actions)
+	}
+	if hasAction(actions, "dlg.decl.secondary") {
+		t.Fatalf("removed SecondaryAction must unregister: %+v", actions)
+	}
+
+	open.Set(false)
+	h.Settle()
+	actions = h.Actions()
+	for _, gone := range []string{"dlg.decl.confirm", "dlg.decl.secondary", "dlg.decl.cancel", "dlg.decl.empty_secondary"} {
+		if hasAction(actions, gone) {
+			t.Fatalf("closed dialog must unregister %q: %+v", gone, actions)
+		}
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("closed VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected non-conflict errors: %v", h.Errors())
+	}
+
+	// 2. Mounting a distinct *core.Action with the same name as an app-registered action
+	// reports a conflicting action definition error immediately.
+	actA := core.NewAction("dlg.conflict.save", core.Mutate)
+	actB := core.NewAction("dlg.conflict.save", core.Mutate)
+	app := core.NewApp()
+	app.On(actA.Handle(func(*core.Cx) error { return nil }))
+	hConflict := dev.NewHeadlessApp(
+		app,
+		dev.WithSize(400, 240),
+		dev.WithRoot(widgets.Dialog().ID("conflict-dlg").ConfirmAction("Save", actB).Element()),
+	)
+	defer hConflict.Close()
+	hConflict.Settle()
+
+	foundConflict := false
+	for _, err := range hConflict.Errors() {
+		if strings.Contains(err.Error(), "conflicting definitions for action") {
+			foundConflict = true
+			break
+		}
+	}
+	if !foundConflict {
+		t.Fatalf("expected conflicting definitions for action error, got %v", hConflict.Errors())
 	}
 }

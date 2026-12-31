@@ -448,7 +448,7 @@ func buildDialogCardStyle(th *core.Theme, cardFocusable bool) core.Style {
 		WidthFull().
 		MaxWidth(defaultDialogWidth).
 		MaxHeightPercent(100).
-		Background(core.ColorSurface).
+		DefaultBackground(core.ColorSurface).
 		Radius(th.RadiusExtraLarge).
 		Elevation(core.ElevationModal).
 		TextColor(core.ColorText).
@@ -581,8 +581,12 @@ func (c *dialogComp) buildBody(cx *core.Cx, p *dialogProps, gate bool) core.Elem
 	return wrapDialogScope(idScope, sv)
 }
 
-func (c *dialogComp) buttonSlot(el core.Element, kind dialogBtnKind, preferred dialogBtnKind, gate bool) core.Element {
-	return core.Div(el).Style(dialogBtnSlotStyle).ExcludeFocus(gate && kind != preferred)
+func (c *dialogComp) buttonSlot(el core.Element, call core.ActionCall, kind dialogBtnKind, preferred dialogBtnKind, gate bool) core.Element {
+	slot := core.Div(el).Style(dialogBtnSlotStyle).ExcludeFocus(gate && kind != preferred)
+	if hasActionCall(call) {
+		slot.DeclareAction(call)
+	}
+	return slot
 }
 
 func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices, gate bool) core.Element {
@@ -600,7 +604,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 		} else {
 			btn.Primary()
 		}
-		confirmEl = c.buttonSlot(btn.Element(), dialogBtnConfirm, choices.preferredSafe, gate)
+		confirmEl = c.buttonSlot(btn.Element(), ch.call, dialogBtnConfirm, choices.preferredSafe, gate)
 	}
 	if choices.showSecondary {
 		ch := p.secondary
@@ -612,7 +616,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 		if p.secondaryDestructive {
 			btn.Style(core.NewStyle().TextColor(core.ColorDanger).Build())
 		}
-		secondaryEl = c.buttonSlot(btn.Element(), dialogBtnSecondary, choices.preferredSafe, gate)
+		secondaryEl = c.buttonSlot(btn.Element(), ch.call, dialogBtnSecondary, choices.preferredSafe, gate)
 	}
 	if choices.showCancel {
 		ch := p.cancel
@@ -621,7 +625,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 		if idScope != "" {
 			btn.ID("cancel")
 		}
-		cancelEl = c.buttonSlot(btn.Element(), dialogBtnCancel, choices.preferredSafe, gate)
+		cancelEl = c.buttonSlot(btn.Element(), ch.call, dialogBtnCancel, choices.preferredSafe, gate)
 	}
 	if confirmEl == nil && secondaryEl == nil && cancelEl == nil {
 		return nil

@@ -203,11 +203,23 @@ func TestPopoverPositionAnchorRectConvenienceAndNilSafety(t *testing.T) {
 
 	h := dev.NewHeadless(
 		core.Div(
+			// 1. Position(pt) without explicit Gap defaults to gap=0 -> exact (120, 80).
 			widgets.Popover().
 				ID("pos-pop").
 				Position(core.Point{X: 120, Y: 80}).
-				Gap(float32(math.NaN())).
 				Placement(core.OverlayPlacement(99)).
+				Element(),
+			// 2. Position(pt) with explicit Gap(8) offsets Y by 8 -> (120, 88).
+			widgets.Popover().
+				ID("pos-gap-pop").
+				Position(core.Point{X: 120, Y: 80}).
+				Gap(8).
+				Element(),
+			// 3. Explicit Gap(NaN) normalizes to 0 -> (120, 80).
+			widgets.Popover().
+				ID("pos-nan-pop").
+				Position(core.Point{X: 120, Y: 80}).
+				Gap(float32(math.NaN())).
 				Element(),
 			widgets.Popover().
 				ID("rect-pop").
@@ -228,7 +240,21 @@ func TestPopoverPositionAnchorRectConvenienceAndNilSafety(t *testing.T) {
 		t.Fatalf("Inspect(pos-pop): %v", err)
 	}
 	if posInfo.Bounds.X != 120 || posInfo.Bounds.Y != 80 {
-		t.Fatalf("pos-pop bounds = %+v, want (120,80)", posInfo.Bounds)
+		t.Fatalf("pos-pop (no explicit Gap) bounds = %+v, want (120,80)", posInfo.Bounds)
+	}
+	posGapInfo, err := dev.Inspect(h, "pos-gap-pop")
+	if err != nil {
+		t.Fatalf("Inspect(pos-gap-pop): %v", err)
+	}
+	if posGapInfo.Bounds.X != 120 || posGapInfo.Bounds.Y != 88 {
+		t.Fatalf("pos-gap-pop (Gap(8)) bounds = %+v, want (120,88)", posGapInfo.Bounds)
+	}
+	posNaNInfo, err := dev.Inspect(h, "pos-nan-pop")
+	if err != nil {
+		t.Fatalf("Inspect(pos-nan-pop): %v", err)
+	}
+	if posNaNInfo.Bounds.X != 120 || posNaNInfo.Bounds.Y != 80 {
+		t.Fatalf("pos-nan-pop (Gap(NaN)) bounds = %+v, want (120,80)", posNaNInfo.Bounds)
 	}
 	rectInfo, err := dev.Inspect(h, "rect-pop")
 	if err != nil {

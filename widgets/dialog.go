@@ -462,20 +462,34 @@ func buildDialogCardStyle(th *core.Theme, cardFocusable bool) core.Style {
 type dialogComp struct {
 	props               core.ReadSource[dialogProps]
 	initialFocusSettled *core.State[bool]
+	bodyScrollable      *core.State[bool]
+	hasBody             *core.Computed[bool]
 	keepCardFocusable   bool
 	cardRef             *core.Ref
 	titleRef            *core.Ref
 	messageRef          *core.Ref
 }
 
-func newDialogComp(_ *core.InitContext, props core.ReadSource[dialogProps]) *dialogComp {
-	return &dialogComp{
+func newDialogComp(ic *core.InitContext, props core.ReadSource[dialogProps]) *dialogComp {
+	c := &dialogComp{
 		props:               props,
 		initialFocusSettled: core.NewState(false),
-		cardRef:             core.NewRef(),
-		titleRef:            core.NewRef(),
-		messageRef:          core.NewRef(),
+		bodyScrollable:      core.NewState(false),
+		hasBody: core.NewComputed(func(rc core.ReadContext) bool {
+			p := props.Get(rc)
+			return p.message != "" || p.hasContent
+		}),
+		cardRef:    core.NewRef(),
+		titleRef:   core.NewRef(),
+		messageRef: core.NewRef(),
 	}
+	core.Effect(ic, func(cx *core.Cx) func() {
+		if !c.hasBody.Get(cx) && c.bodyScrollable.Peek() {
+			c.bodyScrollable.Set(false)
+		}
+		return nil
+	})
+	return c
 }
 
 func (c *dialogComp) cardNodeID(p *dialogProps) core.NodeID {
@@ -530,7 +544,7 @@ func (c *dialogComp) buildHeader(p *dialogProps, choices dialogResolvedChoices, 
 	return wrapDialogScope(idScope, row)
 }
 
-func (c *dialogComp) buildBody(p *dialogProps) core.Element {
+func (c *dialogComp) buildBody(cx *core.Cx, p *dialogProps, gate bool) core.Element {
 	if p.message == "" && !p.hasContent {
 		return nil
 	}
@@ -551,7 +565,16 @@ func (c *dialogComp) buildBody(p *dialogProps) core.Element {
 	sv := core.ScrollView(core.ScrollViewSpec{
 		Axis:  core.ScrollAxisVertical,
 		Child: inner,
+		OnScroll: func(_ *core.Cx, info core.ScrollInfo) {
+			next := info.CanScrollY()
+			if c.bodyScrollable.Peek() != next {
+				c.bodyScrollable.Set(next)
+			}
+		},
 	}).Style(core.NewStyle().Shrink(1).MinHeight(0).Build())
+	if !gate && c.bodyScrollable.Get(cx) {
+		sv.Focusable(true)
+	}
 	if idScope != "" {
 		sv.ID("body")
 	}
@@ -649,7 +672,7 @@ func (c *dialogComp) Build(cx *core.Cx) core.Element {
 	if hdr := c.buildHeader(&p, choices, strs, gate); hdr != nil {
 		card.Child(hdr)
 	}
-	if body := c.buildBody(&p); body != nil {
+	if body := c.buildBody(cx, &p, gate); body != nil {
 		card.Child(body)
 	}
 	if btns := c.buildButtons(&p, choices, gate); btns != nil {

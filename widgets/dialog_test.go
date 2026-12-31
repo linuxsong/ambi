@@ -373,7 +373,7 @@ func TestAlertDialogDestructiveBackdropContentAndNilSafety(t *testing.T) {
 					ID("form-dlg").
 					Title("Edit").
 					ShowCloseButton(showClose.Get(cx)).
-					Content(widgets.Button("Pick").ID("inner-btn").Element()).
+					Content(core.Div().ID("inner-focus").Focusable(true).Style(core.NewStyle().Width(80).Height(24).Build())).
 					Confirm("Save", func(*core.Cx) { events = append(events, "save") }).
 					ConfirmDisabled(true).
 					Secondary("Reset", func(*core.Cx) { events = append(events, "reset") }).
@@ -388,9 +388,9 @@ func TestAlertDialogDestructiveBackdropContentAndNilSafety(t *testing.T) {
 		)
 		defer h.Close()
 
-		innerInfo, err := dev.InspectPath(h, "form-dlg/body/inner-btn")
+		innerInfo, err := dev.InspectPath(h, "form-dlg/body/inner-focus")
 		if err != nil {
-			t.Fatalf("InspectPath(form-dlg/body/inner-btn): %v", err)
+			t.Fatalf("InspectPath(form-dlg/body/inner-focus): %v", err)
 		}
 		if h.FocusedNode() != innerInfo.NodeID {
 			t.Fatalf("dialog with Content must focus first focusable child %d, got %d", innerInfo.NodeID, h.FocusedNode())
@@ -414,16 +414,19 @@ func TestAlertDialogDestructiveBackdropContentAndNilSafety(t *testing.T) {
 			t.Fatalf("close without Cancel mismatch: open=%v events=%v", open.Peek(), events)
 		}
 
+		// With non-button body focus active, disabled confirm must ignore KeyEnter bubbling to card.OnKeyDown.
 		showClose.Set(false)
 		open.Set(true)
 		h.Settle()
 		events = nil
-		cardInfo, err := dev.Inspect(h, "form-dlg")
-		if err != nil {
-			t.Fatalf("Inspect(form-dlg): %v", err)
+		if h.FocusedNode() != innerInfo.NodeID {
+			reopenedInner, err := dev.InspectPath(h, "form-dlg/body/inner-focus")
+			if err != nil {
+				t.Fatalf("InspectPath(reopened inner-focus): %v", err)
+			}
+			h.Focus(reopenedInner.NodeID)
+			h.Frame()
 		}
-		h.Focus(cardInfo.NodeID)
-		h.Frame()
 		h.Press(core.KeyEnter)
 		h.Settle()
 		if len(events) != 0 || !open.Peek() {
@@ -804,78 +807,241 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 	})
 }
 
+func sendRawClick(h *dev.Headless, pt core.Point) {
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerDown,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Button:    core.PointerButtonPrimary,
+		Buttons:   core.PointerButtonsPrimary,
+		Position:  pt,
+	})
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerUp,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Button:    core.PointerButtonPrimary,
+		Position:  pt,
+	})
+	h.Settle()
+}
+
 func TestDialogEmbeddedTooltipBackdropDismiss(t *testing.T) {
 	t.Parallel()
 
-	open := core.NewState(true)
-	dismissed := 0
-	h := dev.NewHeadless(
-		core.Func(func(cx *core.Cx) core.Element {
-			return widgets.Dialog().
-				Open(open.Get(cx)).
-				ID("tip-dlg").
-				Title("Tooltip inside dialog").
-				DismissOnBackdrop(true).
-				Content(
-					widgets.Tooltip("Helpful hint", widgets.Button("Hover me").ID("tip-target").Element()).
-						ID("inner-tip").
-						Delay(0).
-						Element(),
-				).
-				Confirm("OK", func(*core.Cx) {}).
-				OnDismiss(func(*core.Cx) {
-					dismissed++
-					open.Set(false)
-				}).
-				Element()
-		}),
-		dev.WithSize(440, 320),
-		dev.WithManualClock(),
-		dev.WithVerifyIncremental(true),
-	)
-	defer h.Close()
+	t.Run("dismiss_on_backdrop_true_closes_dialog_without_premove", func(t *testing.T) {
+		t.Parallel()
+		open := core.NewState(true)
+		dismissed := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.Dialog().
+					Open(open.Get(cx)).
+					ID("tip-dlg").
+					Title("Tooltip inside dialog").
+					DismissOnBackdrop(true).
+					Content(
+						widgets.Tooltip("Helpful hint", widgets.Button("Hover me").ID("tip-target").Element()).
+							ID("inner-tip").
+							Delay(0).
+							Element(),
+					).
+					Confirm("OK", func(*core.Cx) {}).
+					OnDismiss(func(*core.Cx) {
+						dismissed++
+						open.Set(false)
+					}).
+					Element()
+			}),
+			dev.WithSize(440, 320),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
 
-	// Hover the button inside the dialog to open its passive Tooltip overlay.
-	tipTargetInfo, err := dev.InspectPath(h, "tip-dlg/body/tip-target")
-	if err != nil {
-		t.Fatalf("InspectPath(tip-dlg/body/tip-target): %v", err)
-	}
-	h.SendPointer(core.PointerEvent{
-		Phase:     core.PointerMove,
-		Type:      core.PointerMouse,
-		PointerID: core.MousePointerID,
-		Position:  tipTargetInfo.Bounds.Center(),
+		tipTargetInfo, err := dev.InspectPath(h, "tip-dlg/body/tip-target")
+		if err != nil {
+			t.Fatalf("InspectPath(tip-dlg/body/tip-target): %v", err)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerMove,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Position:  tipTargetInfo.Bounds.Center(),
+		})
+		h.Frame()
+		h.Advance(time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); !ok {
+			t.Fatal("embedded tooltip must still be open immediately before backdrop PointerDown")
+		}
+
+		// Send raw PointerDown/Up without PointerMove so Tooltip does not close via PointerLeave first.
+		sendRawClick(h, core.Point{X: 4, Y: 4})
+		if dismissed != 1 || open.Peek() {
+			t.Fatalf("backdrop click with open embedded tooltip failed: dismissed=%d open=%v", dismissed, open.Peek())
+		}
+		if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
+			t.Fatal("embedded tooltip must not remain open after dialog dismiss")
+		}
+
+		open.Set(true)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
+			t.Fatal("reopened dialog must not show stale embedded tooltip")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+		if len(h.Errors()) != 0 {
+			t.Fatalf("unexpected errors: %v", h.Errors())
+		}
 	})
-	h.Frame()
-	h.Advance(time.Millisecond)
-	h.Settle()
-	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); !ok {
-		t.Fatal("embedded tooltip must open while hovering button inside dialog")
-	}
 
-	// Clicking the modal backdrop outside the dialog must dismiss the dialog (not be swallowed by Tooltip)
-	// and must not leave the tooltip open.
-	h.ClickAt(core.Point{X: 4, Y: 4})
-	h.Settle()
-	if dismissed != 1 || open.Peek() {
-		t.Fatalf("backdrop click with open embedded tooltip failed: dismissed=%d open=%v", dismissed, open.Peek())
-	}
-	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
-		t.Fatal("embedded tooltip must not remain open after dialog dismiss")
-	}
+	t.Run("dismiss_on_backdrop_false_closes_only_tooltip", func(t *testing.T) {
+		t.Parallel()
+		open := core.NewState(true)
+		dismissed := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.Dialog().
+					Open(open.Get(cx)).
+					ID("tip-keep-dlg").
+					Title("Keep open").
+					DismissOnBackdrop(false).
+					Content(
+						widgets.Tooltip("Hint", widgets.Button("Hover").ID("tip-target").Element()).
+							ID("keep-tip").
+							Delay(0).
+							Element(),
+					).
+					Confirm("OK", func(*core.Cx) {}).
+					OnDismiss(func(*core.Cx) {
+						dismissed++
+						open.Set(false)
+					}).
+					Element()
+			}),
+			dev.WithSize(440, 320),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
 
-	// Reopening the dialog must not resurrect a stale open tooltip.
-	open.Set(true)
-	h.Settle()
-	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
-		t.Fatal("reopened dialog must not show stale embedded tooltip")
-	}
-	if err := h.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental: %v", err)
-	}
-	if len(h.Errors()) != 0 {
-		t.Fatalf("unexpected errors: %v", h.Errors())
-	}
+		tipTargetInfo, err := dev.InspectPath(h, "tip-keep-dlg/body/tip-target")
+		if err != nil {
+			t.Fatalf("InspectPath(tip-keep-dlg/body/tip-target): %v", err)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerMove,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Position:  tipTargetInfo.Bounds.Center(),
+		})
+		h.Frame()
+		h.Advance(time.Millisecond)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("tip-keep-dlg/body/keep-tip"); !ok {
+			t.Fatal("tooltip must be open immediately before backdrop PointerDown")
+		}
+
+		sendRawClick(h, core.Point{X: 4, Y: 4})
+		if dismissed != 0 || !open.Peek() {
+			t.Fatalf("DismissOnBackdrop(false) dialog must stay open: dismissed=%d open=%v", dismissed, open.Peek())
+		}
+		if _, ok := h.SemanticTree().Find("tip-keep-dlg/body/keep-tip"); ok {
+			t.Fatal("tooltip must dismiss on outside PointerDown even when dialog stays open")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("raw_click_on_tooltip_bubble_outside_card_dismisses_dialog", func(t *testing.T) {
+		t.Parallel()
+		open := core.NewState(true)
+		dismissed := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.Dialog().
+					Open(open.Get(cx)).
+					ID("tip-out-dlg").
+					Title("Outer bubble").
+					DismissOnBackdrop(true).
+					Content(
+						widgets.Tooltip("A long passive tooltip extending cleanly beyond the modal card right edge",
+							widgets.Button("Hover").ID("tip-target").Element()).
+							ID("out-tip").
+							Placement(core.OverlayAbove).
+							Gap(36).
+							Delay(0).
+							Element(),
+					).
+					Confirm("OK", func(*core.Cx) {}).
+					OnDismiss(func(*core.Cx) {
+						dismissed++
+						open.Set(false)
+					}).
+					Element()
+			}),
+			dev.WithSize(440, 220),
+			dev.WithManualClock(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		tipTargetInfo, err := dev.InspectPath(h, "tip-out-dlg/body/tip-target")
+		if err != nil {
+			t.Fatalf("InspectPath(tip-out-dlg/body/tip-target): %v", err)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase:     core.PointerMove,
+			Type:      core.PointerMouse,
+			PointerID: core.MousePointerID,
+			Position:  tipTargetInfo.Bounds.Center(),
+		})
+		h.Frame()
+		h.Advance(time.Millisecond)
+		h.Settle()
+
+		cardInfo, err := dev.Inspect(h, "tip-out-dlg")
+		if err != nil {
+			t.Fatalf("Inspect(tip-out-dlg): %v", err)
+		}
+		tipInfo, err := dev.InspectPath(h, "tip-out-dlg/body/out-tip")
+		if err != nil {
+			t.Fatalf("InspectPath(tip-out-dlg/body/out-tip): %v", err)
+		}
+		// Pick a point inside the tooltip bubble strictly outside the dialog card bounds.
+		var hitPt core.Point
+		found := false
+		if tipInfo.Bounds.Y < cardInfo.Bounds.Y {
+			hitPt = core.Point{X: tipInfo.Bounds.X + tipInfo.Bounds.Width/2, Y: tipInfo.Bounds.Y + 4}
+			found = !cardInfo.Bounds.Contains(hitPt)
+		}
+		if !found && tipInfo.Bounds.Y+tipInfo.Bounds.Height > cardInfo.Bounds.Y+cardInfo.Bounds.Height {
+			hitPt = core.Point{X: tipInfo.Bounds.X + tipInfo.Bounds.Width/2, Y: tipInfo.Bounds.Y + tipInfo.Bounds.Height - 4}
+			found = !cardInfo.Bounds.Contains(hitPt)
+		}
+		if !found {
+			t.Fatalf("expected tooltip bubble %+v to extend outside dialog card %+v", tipInfo.Bounds, cardInfo.Bounds)
+		}
+		if !tipInfo.Bounds.Contains(hitPt) {
+			t.Fatalf("hit point %+v must lie inside tooltip bubble %+v", hitPt, tipInfo.Bounds)
+		}
+
+		sendRawClick(h, hitPt)
+		if dismissed != 1 || open.Peek() {
+			t.Fatalf("click on pass-through tooltip bubble outside dialog card must dismiss dialog: dismissed=%d open=%v",
+				dismissed, open.Peek())
+		}
+		if _, ok := h.SemanticTree().Find("tip-out-dlg/body/out-tip"); ok {
+			t.Fatal("tooltip must close with dialog")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
 }
 
 func TestDialogTallContentViewportInsetScrollAndMaxHeightOverride(t *testing.T) {
@@ -986,6 +1152,197 @@ func TestDialogTallContentViewportInsetScrollAndMaxHeightOverride(t *testing.T) 
 	if len(h.Errors()) != 0 {
 		t.Fatalf("unexpected errors: %v", h.Errors())
 	}
+}
+
+func TestDialogBodyConditionalKeyboardFocusAndLayoutBoundaries(t *testing.T) {
+	t.Parallel()
+
+	t.Run("overflow_keyboard_scroll_shrink_and_clear_reset", func(t *testing.T) {
+		t.Parallel()
+		mode := core.NewState(0) // 0=tall, 1=short, 2=empty body, 3=short again
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				dlg := widgets.Dialog().
+					ID("kb-dlg").
+					Title("Scrollable").
+					Confirm("OK", func(*core.Cx) {})
+				switch mode.Get(cx) {
+				case 0:
+					dlg.Content(core.Div(core.Text("Long body")).Style(core.NewStyle().Height(600).Build()))
+				case 1, 3:
+					dlg.Content(core.Text("Short body"))
+				case 2:
+				}
+				return dlg.Element()
+			}),
+			dev.WithSize(400, 300),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+
+		// 1. Overflow dialog: after settle, initial focus stays on Confirm (not body), Tab reaches body, Down/PageDown scrolls.
+		h.Settle()
+		conInfo, err := dev.InspectPath(h, "kb-dlg/confirm")
+		if err != nil {
+			t.Fatalf("InspectPath(kb-dlg/confirm): %v", err)
+		}
+		if h.FocusedNode() != conInfo.NodeID {
+			t.Fatalf("initial focus = %d, want confirm %d", h.FocusedNode(), conInfo.NodeID)
+		}
+		bodyInfo, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(kb-dlg/body): %v", err)
+		}
+		if !bodyInfo.Focusable {
+			t.Fatal("overflowing dialog body ScrollView must become focusable after layout")
+		}
+		h.Press(core.KeyTab)
+		h.Settle()
+		if h.FocusedNode() != bodyInfo.NodeID {
+			t.Fatalf("Tab from confirm focused %d, want body %d", h.FocusedNode(), bodyInfo.NodeID)
+		}
+		h.Press(core.KeyDown)
+		h.Settle()
+		afterDown, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(body after KeyDown): %v", err)
+		}
+		if afterDown.Scroll == nil || afterDown.Scroll.Offset.Y <= 0 {
+			t.Fatalf("KeyDown on focused dialog body did not scroll: %+v", afterDown.Scroll)
+		}
+		h.Press(core.KeyPageDown)
+		h.Settle()
+		afterPage, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(body after KeyPageDown): %v", err)
+		}
+		if afterPage.Scroll == nil || afterPage.Scroll.Offset.Y <= afterDown.Scroll.Offset.Y {
+			t.Fatalf("KeyPageDown did not advance Offset.Y: down=%+v page=%+v", afterDown.Scroll, afterPage.Scroll)
+		}
+
+		// 2. Dynamic shrink to short content makes body non-focusable again.
+		mode.Set(1)
+		h.Settle()
+		shortBody, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(short body): %v", err)
+		}
+		if shortBody.Focusable {
+			t.Fatal("shrunk non-overflowing dialog body must stop being focusable")
+		}
+		if sem, ok := h.SemanticTree().Find("kb-dlg/body"); ok && sem.HasAction("focus") {
+			t.Fatal("shrunk dialog body must not expose semantic focus action")
+		}
+
+		// 3. Re-overflow -> remove body completely -> re-add short body must reset bodyScrollable via Effect.
+		mode.Set(0)
+		h.Settle()
+		reTall, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil || !reTall.Focusable {
+			t.Fatalf("re-overflow body must be focusable: err=%v focusable=%v", err, reTall.Focusable)
+		}
+		mode.Set(2)
+		h.Settle()
+		mode.Set(3)
+		h.Settle()
+		afterClear, err := dev.InspectPath(h, "kb-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(body after clear): %v", err)
+		}
+		if afterClear.Focusable {
+			t.Fatal("dialog body after empty-body reset and short content must not remain focusable")
+		}
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("short_dialog_not_stretched_long_message_scrolls_and_tiny_viewport_safe", func(t *testing.T) {
+		t.Parallel()
+		// 1. Short message dialog is not stretched to full viewport height.
+		hShort := dev.NewHeadless(
+			widgets.Dialog().ID("short-dlg").Title("Done").Message("Saved.").
+				Cancel("Cancel", func(*core.Cx) {}).Confirm("OK", func(*core.Cx) {}).Element(),
+			dev.WithSize(400, 480),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hShort.Close()
+		shortCard, err := dev.Inspect(hShort, "short-dlg")
+		if err != nil {
+			t.Fatalf("Inspect(short-dlg): %v", err)
+		}
+		if shortCard.Bounds.Height >= 300 {
+			t.Fatalf("short dialog unexpectedly stretched to height %v on 480px viewport", shortCard.Bounds.Height)
+		}
+		shortBody, err := dev.InspectPath(hShort, "short-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(short-dlg/body): %v", err)
+		}
+		if shortBody.Focusable {
+			t.Fatal("short dialog body must not be focusable")
+		}
+		if sem, ok := hShort.SemanticTree().Find("short-dlg/body"); ok && sem.HasAction("focus") {
+			t.Fatal("short dialog body must not expose semantic focus action")
+		}
+		hShort.Settle()
+		// Tab cycles strictly between Cancel and Confirm.
+		conInfo, err := dev.InspectPath(hShort, "short-dlg/confirm")
+		if err != nil {
+			t.Fatalf("InspectPath(short-dlg/confirm): %v", err)
+		}
+		canInfo, err := dev.InspectPath(hShort, "short-dlg/cancel")
+		if err != nil {
+			t.Fatalf("InspectPath(short-dlg/cancel): %v", err)
+		}
+		if len(hShort.FocusOrder()) != 2 || hShort.FocusOrder()[0] != canInfo.NodeID || hShort.FocusOrder()[1] != conInfo.NodeID {
+			t.Fatalf("short dialog FocusOrder = %v, want [%d %d]", hShort.FocusOrder(), canInfo.NodeID, conInfo.NodeID)
+		}
+		if err := hShort.VerifyIncremental(); err != nil {
+			t.Fatalf("hShort VerifyIncremental: %v", err)
+		}
+
+		// 2. Long wrapped Message without custom Content overflows and becomes scrollable.
+		longMsg := ""
+		for range 40 {
+			longMsg += "This is a long wrapped confirmation message requiring vertical scrolling inside the modal dialog body. "
+		}
+		hMsg := dev.NewHeadless(
+			widgets.Dialog().ID("msg-dlg").Title("Notice").Message(longMsg).Confirm("OK", func(*core.Cx) {}).Element(),
+			dev.WithSize(400, 260),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hMsg.Close()
+		hMsg.Settle()
+		msgBody, err := dev.InspectPath(hMsg, "msg-dlg/body")
+		if err != nil {
+			t.Fatalf("InspectPath(msg-dlg/body): %v", err)
+		}
+		if msgBody.Scroll == nil || msgBody.Scroll.Max.Y <= 0 || !msgBody.Focusable {
+			t.Fatalf("long wrapped Message dialog body must overflow and be focusable: focusable=%v scroll=%+v",
+				msgBody.Focusable, msgBody.Scroll)
+		}
+		if err := hMsg.VerifyIncremental(); err != nil {
+			t.Fatalf("hMsg VerifyIncremental: %v", err)
+		}
+
+		// 3. Tiny viewport (< 2*24px inset) remains stable without panics and passes VerifyIncremental.
+		hTiny := dev.NewHeadless(
+			widgets.Dialog().ID("tiny-dlg").Title("Tiny").Message("Hello").Confirm("OK", func(*core.Cx) {}).Element(),
+			dev.WithSize(400, 40),
+			dev.WithVerifyIncremental(true),
+		)
+		defer hTiny.Close()
+		hTiny.Settle()
+		if _, err := dev.Inspect(hTiny, "tiny-dlg"); err != nil {
+			t.Fatalf("Inspect(tiny-dlg): %v", err)
+		}
+		if err := hTiny.VerifyIncremental(); err != nil {
+			t.Fatalf("hTiny VerifyIncremental: %v", err)
+		}
+		if len(hTiny.Errors()) != 0 {
+			t.Fatalf("tiny viewport errors: %v", hTiny.Errors())
+		}
+	})
 }
 
 func TestDialogFocusRingUserOverride(t *testing.T) {

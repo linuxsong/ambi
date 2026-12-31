@@ -396,7 +396,9 @@ func buildPopoverCardStyle(th *core.Theme) core.Style {
 func (e *PopoverElement) freezeProps() popoverProps {
 	content, hasContent := core.SingleSlot(e.content)
 	gap := defaultPopoverGap
-	if e.hasGap {
+	if e.hasPosition && !e.hasGap {
+		gap = 0
+	} else if e.hasGap {
 		gap = sanitizeFinite(e.gap)
 	}
 	dismissOutside := e.onDismiss != nil

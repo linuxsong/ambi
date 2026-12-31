@@ -651,7 +651,7 @@ func (c *tabsComp) tabRefFor(cx *core.Cx, refKey string) *core.Ref {
 }
 
 func (c *tabsComp) pruneTabRefs(tabs []tabProps) {
-	if len(c.tabRefs) <= len(tabs) && len(c.tabSizes) <= len(tabs) {
+	if len(c.tabRefs) == 0 && len(c.tabSizes) == 0 {
 		return
 	}
 	keep := make(map[string]struct{}, len(tabs))

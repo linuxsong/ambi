@@ -233,6 +233,16 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 		if wA.Peek() <= wB.Peek() || len(endsA) != 2 || len(endsB) != 2 {
 			t.Fatalf("flex End wA=%v wB=%v endsA=%v endsB=%v", wA.Peek(), wB.Peek(), endsA, endsB)
 		}
+		divider, _ := h.Find("pa-divider")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Clicks: 2, Position: divider.Bounds().Center(),
+		})
+		h.Settle()
+		if wA.Peek() != 1 || wB.Peek() != 1 || len(endsA) != 3 || len(endsB) != 3 {
+			t.Fatalf("flex double-click reset wA=%v wB=%v endsA=%v endsB=%v", wA.Peek(), wB.Peek(), endsA, endsB)
+		}
 
 		var nilPane *widgets.PaneElement
 		var nilSV *widgets.SplitViewElement
@@ -1342,6 +1352,120 @@ func TestSplitViewR6CollapsedReopenBudget(t *testing.T) {
 			})
 		}
 	}
+
+	for _, test := range []struct {
+		name         string
+		rightMinSize float32
+		feasible     bool
+	}{
+		{name: "double_click_over_budget", rightMinSize: 280, feasible: true},
+		{name: "double_click_infeasible", rightMinSize: 380},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			leftClosed := core.NewState(true)
+			leftSize := core.NewState(float32(400))
+			middleSize := core.NewState(float32(100))
+			var leftResizes []float32
+			var middleResizes []float32
+			var leftEnds []float32
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return widgets.SplitView(
+						widgets.Pane(core.Text("L")).ID("db-l").Key("db-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+							Collapsed(leftClosed.Get(cx)).
+							OnCollapse(func(_ *core.Cx, closed bool) { leftClosed.Set(closed) }).
+							OnResize(func(_ *core.Cx, value float32) {
+								leftResizes = append(leftResizes, value)
+								leftSize.Set(value)
+							}).
+							OnResizeEnd(func(_ *core.Cx, value float32) { leftEnds = append(leftEnds, value) }),
+						widgets.Pane(core.Text("M")).ID("db-m").Key("db-m").Size(middleSize.Get(cx)).MinSize(40).
+							OnResize(func(_ *core.Cx, value float32) {
+								middleResizes = append(middleResizes, value)
+								middleSize.Set(value)
+							}),
+						widgets.Pane(core.Text("R")).ID("db-r").Key("db-r").Flex(1).MinSize(test.rightMinSize),
+					).Style(core.NewStyle().Width(406).Height(100).Build()).Element()
+				}),
+				dev.WithSize(460, 140),
+			)
+			defer h.Close()
+			h.Settle()
+
+			divider, _ := h.Find("db-l-divider")
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+				Clicks: 2, Position: divider.Bounds().Center(),
+			})
+			h.Settle()
+			if !test.feasible {
+				if !leftClosed.Peek() || leftSize.Peek() != 400 || middleSize.Peek() != 100 ||
+					len(leftResizes) != 0 || len(middleResizes) != 0 || len(leftEnds) != 0 {
+					t.Fatalf("infeasible double-click mutated state: closed=%v sizes=%v/%v left=%v middle=%v ends=%v",
+						leftClosed.Peek(), leftSize.Peek(), middleSize.Peek(), leftResizes, middleResizes, leftEnds)
+				}
+				return
+			}
+			if leftClosed.Peek() || leftSize.Peek() != 74 || middleSize.Peek() != 40 ||
+				!slices.Equal(leftResizes, []float32{74}) || !slices.Equal(middleResizes, []float32{40}) ||
+				!slices.Equal(leftEnds, []float32{74}) {
+				t.Fatalf("clamped double-click: closed=%v sizes=%v/%v left=%v middle=%v ends=%v",
+					leftClosed.Peek(), leftSize.Peek(), middleSize.Peek(), leftResizes, middleResizes, leftEnds)
+			}
+		})
+	}
+
+	for _, action := range actions {
+		t.Run("pure_reopen/"+action.name, func(t *testing.T) {
+			t.Parallel()
+			leftClosed := core.NewState(true)
+			leftSize := core.NewState(float32(100))
+			middleSize := core.NewState(float32(100))
+			var leftResizes []float32
+			var middleResizes []float32
+			var leftEnds []float32
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return widgets.SplitView(
+						widgets.Pane(core.Text("L")).ID("pure-l").Key("pure-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+							Collapsed(leftClosed.Get(cx)).
+							OnCollapse(func(_ *core.Cx, closed bool) { leftClosed.Set(closed) }).
+							OnResize(func(_ *core.Cx, value float32) {
+								leftResizes = append(leftResizes, value)
+								leftSize.Set(value)
+							}).
+							OnResizeEnd(func(_ *core.Cx, value float32) { leftEnds = append(leftEnds, value) }),
+						widgets.Pane(core.Text("M")).ID("pure-m").Key("pure-m").Size(middleSize.Get(cx)).MinSize(40).
+							OnResize(func(_ *core.Cx, value float32) {
+								middleResizes = append(middleResizes, value)
+								middleSize.Set(value)
+							}),
+						widgets.Pane(core.Text("R")).ID("pure-r").Key("pure-r").Flex(1).MinSize(0),
+					).Style(core.NewStyle().Width(406).Height(100).Build()).Element()
+				}),
+				dev.WithSize(460, 140),
+			)
+			defer h.Close()
+			h.Settle()
+
+			divider, _ := h.Find("pure-l-divider")
+			h.Focus(divider.NodeID())
+			h.Settle()
+			if action.name == "increment" {
+				h.PerformAction("pure-l-divider", "increment", "")
+			} else {
+				action.run(t, h)
+			}
+			h.Settle()
+			if leftClosed.Peek() || leftSize.Peek() != 100 || middleSize.Peek() != 100 ||
+				len(leftResizes) != 0 || len(middleResizes) != 0 || len(leftEnds) != 0 {
+				t.Fatalf("pure reopen emitted resize events: closed=%v sizes=%v/%v left=%v middle=%v ends=%v",
+					leftClosed.Peek(), leftSize.Peek(), middleSize.Peek(), leftResizes, middleResizes, leftEnds)
+			}
+		})
+	}
 }
 
 func TestSplitViewR5ReopenDragInvalidation(t *testing.T) {
@@ -1504,6 +1628,49 @@ func TestSplitViewR5ReopenDragInvalidation(t *testing.T) {
 			!leftClosed.Peek() || middleClosed.Peek() || leftSize.Peek() != 100 || middleSize.Peek() != 120 {
 			t.Fatalf("neighbor drift wrote values: left=%v middle=%v ends=%v/%v closed=%v/%v sizes=%v/%v",
 				leftResizes, middleResizes, leftEnds, middleEnds, leftClosed.Peek(), middleClosed.Peek(), leftSize.Peek(), middleSize.Peek())
+		}
+	})
+
+	t.Run("primary_collapse_drift", func(t *testing.T) {
+		t.Parallel()
+		leftClosed := core.NewState(false)
+		leftSize := core.NewState(float32(120))
+		var leftResizes []float32
+		var leftEnds []float32
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("pc-l").Key("pc-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+						Collapsed(leftClosed.Get(cx)).
+						OnCollapse(func(_ *core.Cx, closed bool) { leftClosed.Set(closed) }).
+						OnResize(func(_ *core.Cx, value float32) {
+							leftResizes = append(leftResizes, value)
+							leftSize.Set(value)
+						}).
+						OnResizeEnd(func(_ *core.Cx, value float32) { leftEnds = append(leftEnds, value) }),
+					widgets.Pane(core.Text("M")).ID("pc-m").Key("pc-m").Size(100).MinSize(40),
+					widgets.Pane(core.Text("R")).ID("pc-r").Key("pc-r").Flex(1).MinSize(0),
+				).Style(core.NewStyle().Width(406).Height(100).Build()).Element()
+			}),
+			dev.WithSize(460, 140),
+		)
+		defer h.Close()
+		h.Settle()
+
+		divider, _ := h.Find("pc-l-divider")
+		point := divider.Bounds().Center()
+		h.SendPointer(splitDragEvent(core.PointerDown, point))
+		leftClosed.Set(true)
+		h.Settle()
+		if !slices.Equal(leftEnds, []float32{120}) {
+			t.Fatalf("primary drift snapshot ends=%v, want [120]", leftEnds)
+		}
+		h.SendPointer(splitDragEvent(core.PointerMove, core.Point{X: point.X + 80, Y: point.Y}))
+		h.SendPointer(splitDragEvent(core.PointerUp, core.Point{X: point.X + 80, Y: point.Y}))
+		h.Settle()
+		if len(leftResizes) != 0 || len(leftEnds) != 1 || !leftClosed.Peek() || leftSize.Peek() != 120 {
+			t.Fatalf("primary drift wrote values: resizes=%v ends=%v closed=%v size=%v",
+				leftResizes, leftEnds, leftClosed.Peek(), leftSize.Peek())
 		}
 	})
 }

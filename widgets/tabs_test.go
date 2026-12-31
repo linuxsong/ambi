@@ -1603,6 +1603,43 @@ func TestTabsR6RevealFingerprint(t *testing.T) {
 		}
 	})
 
+	t.Run("same_count_replacement", func(t *testing.T) {
+		t.Parallel()
+		replaced := core.NewState(false)
+		bWidth := core.NewState(float32(100))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				tb := widgets.Tabs("b").Overflow(widgets.TabOverflowScroll).Style(core.NewStyle().Width(200).Build())
+				tb.Add(widgets.Tab("a", "A").ID("replacement-a").Content(
+					core.Div().Style(core.NewStyle().Width(100).Height(20).Build()),
+				))
+				if replaced.Get(cx) {
+					tb.Add(widgets.Tab("c", "C").ID("replacement-c").Content(
+						core.Div().Style(core.NewStyle().Width(100).Height(20).Build()),
+					))
+				} else {
+					tb.Add(widgets.Tab("b", "B").ID("replacement-b").Content(
+						core.Div().Style(core.NewStyle().Width(bWidth.Get(cx)).Height(20).Build()),
+					))
+				}
+				return tb.Element()
+			}),
+			dev.WithSize(240, 120),
+		)
+		defer h.Close()
+		h.Settle()
+		replaced.Set(true)
+		h.Settle()
+		replaced.Set(false)
+		h.Settle()
+		bWidth.Set(150)
+		h.Settle()
+		tab, _ := h.Find("replacement-b")
+		if !hitTab(h, "replacement-b", 200) {
+			t.Fatalf("selected tab b was not revealed after same-count replacement and resize: bounds=%+v", tab.Bounds())
+		}
+	})
+
 	t.Run("runtime_direction_toggle", func(t *testing.T) {
 		t.Parallel()
 		h := dev.NewHeadless(

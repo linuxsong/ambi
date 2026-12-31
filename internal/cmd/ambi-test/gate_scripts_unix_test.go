@@ -279,6 +279,175 @@ esac
 	}
 }
 
+func TestContainerTestLinuxAccessKitModes(t *testing.T) {
+	t.Parallel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo := initTestGitRepo(t)
+	writeFile := func(rel, content string, mode os.FileMode) {
+		p := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"scripts/linux/container-test.sh", "scripts/lib/native-deps.sh", "scripts/lib/container-prune.sh"} {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(rel, string(data), 0o755)
+	}
+	writeFile("scripts/linux/gui.Dockerfile", "FROM ubuntu:26.10\n", 0o644)
+	writeFile("scripts/linux/ime.Dockerfile", "ARG BASE\nFROM ${BASE}\n", 0o644)
+	writeFile("third_party/wgpu/linux-amd64/libwgpu_native.so", "so", 0o644)
+	writeFile("third_party/accesskit/linux-amd64/libaccesskit.so", "so", 0o644)
+
+	mockBin := t.TempDir()
+	writeScript(t, mockBin, "go", `printf 'GO %s\n' "$*" >>"$MOCK_GO_LOG"
+case "$*" in
+  *"-components wgpu"*) echo "$PWD/third_party/wgpu/linux-amd64/libwgpu_native.so" ;;
+  *"-components accesskit"*) echo "$PWD/third_party/accesskit/linux-amd64/libaccesskit.so" ;;
+esac
+`)
+	writeScript(t, mockBin, "docker", `case "$1" in
+  info) echo 8589934592 ;;
+  image) exit 0 ;;
+  ps) exit 0 ;;
+  inspect) echo false ;;
+  cp) exit 1 ;;
+  rm) exit 0 ;;
+  run)
+    printf 'RUN %s\n' "$*" >>"$MOCK_DOCKER_LOG"
+    tar -tf - >>"$MOCK_TAR_LOG"
+    ;;
+esac
+`)
+	runCT := func(t *testing.T, extraEnv []string, groups ...string) (int, string, string, string, string) {
+		t.Helper()
+		logDir := t.TempDir()
+		dockerLog := filepath.Join(logDir, "docker.log")
+		goLog := filepath.Join(logDir, "go.log")
+		tarLog := filepath.Join(logDir, "tar.log")
+		args := append([]string{filepath.Join(repo, "scripts", "linux", "container-test.sh"), "--arch", "amd64"}, groups...)
+		cmd := exec.CommandContext(t.Context(), "bash", args...)
+		cmd.Env = append([]string{
+			"PATH=" + mockBin + ":" + os.Getenv("PATH"),
+			"DOCKER_HOST=unix:///tmp/mock.sock",
+			"AMBI_TEST_UNATTENDED=1",
+			"AMBI_AUTO_FETCH=0",
+			"MOCK_DOCKER_LOG=" + dockerLog,
+			"MOCK_GO_LOG=" + goLog,
+			"MOCK_TAR_LOG=" + tarLog,
+		}, extraEnv...)
+		out, err := cmd.CombinedOutput()
+		rc := 0
+		if err != nil {
+			if cmd.ProcessState == nil {
+				t.Fatalf("container-test.sh failed to start: %v", err)
+			}
+			rc = cmd.ProcessState.ExitCode()
+		}
+		dLog, _ := os.ReadFile(dockerLog)
+		gLog, _ := os.ReadFile(goLog)
+		tLog, _ := os.ReadFile(tarLog)
+		return rc, string(out), string(dLog), string(gLog), string(tLog)
+	}
+
+	// 1. Invalid values exit 1 before invoking docker.
+	for _, bad := range []string{"2", "yes"} {
+		rc, out, dLog, _, _ := runCT(t, []string{"AMBI_LINUX_ACCESSKIT=" + bad}, "x11")
+		if rc != 1 || !strings.Contains(out, "AMBI_LINUX_ACCESSKIT must be 0 or 1") || dLog != "" {
+			t.Fatalf("invalid AMBI_LINUX_ACCESSKIT=%q: rc=%d out=%s docker=%s", bad, rc, out, dLog)
+		}
+	}
+
+	// 2. Unset and empty both default to 1 without forcing AMBI_ACCESSKIT=1 or AMBI_ATSPI_NATIVE=.
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"unset_default", nil},
+		{"empty_default", []string{"AMBI_LINUX_ACCESSKIT="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rc, out, dLog, gLog, tLog := runCT(t, tc.env, "x11", "wayland")
+			if rc != 0 {
+				t.Fatalf("rc=%d want 0\n%s", rc, out)
+			}
+			if !strings.Contains(gLog, "-components accesskit") || !strings.Contains(tLog, "third_party/accesskit/linux-amd64/libaccesskit.so") {
+				t.Fatalf("default should stage accesskit: go=%s tar=%s", gLog, tLog)
+			}
+			if !strings.Contains(dLog, "-e AMBI_LINUX_ACCESSKIT=1") {
+				t.Fatalf("default missing AMBI_LINUX_ACCESSKIT=1:\n%s", dLog)
+			}
+			for _, forbidden := range []string{"-e AMBI_ACCESSKIT=", "-e AMBI_ATSPI_NATIVE="} {
+				if strings.Contains(dLog, forbidden) {
+					t.Fatalf("default unexpectedly forced %q:\n%s", forbidden, dLog)
+				}
+			}
+			if !strings.Contains(dLog, "if [[ -d e2e ]]; then") || strings.Contains(dLog, "./internal/platform/x11/ ./internal/platform/sni/ ./e2e/") {
+				t.Fatalf("container script did not guard ./e2e/ with [[ -d e2e ]]:\n%s", dLog)
+			}
+		})
+	}
+
+	// 3. Explicit AMBI_LINUX_ACCESSKIT=0 skips staging, omits libaccesskit.so from payload tar,
+	// forces AMBI_ATSPI_NATIVE=1, clears AMBI_ACCESSKIT/AMBI_ACCESSKIT_LIB, and runs atspi E2E.
+	t.Run("zero_no_so_native_atspi", func(t *testing.T) {
+		t.Parallel()
+		rc, out, dLog, gLog, tLog := runCT(t, []string{"AMBI_LINUX_ACCESSKIT=0"}, "x11", "wayland")
+		if rc != 0 {
+			t.Fatalf("rc=%d want 0\n%s", rc, out)
+		}
+		if strings.Contains(gLog, "-components accesskit") || strings.Contains(tLog, "libaccesskit.so") {
+			t.Fatalf("mode=0 unexpectedly staged accesskit: go=%s tar=%s", gLog, tLog)
+		}
+		for _, want := range []string{
+			"-e AMBI_LINUX_ACCESSKIT=0",
+			"-e AMBI_LINUX_ARCH=amd64",
+			"-e AMBI_ATSPI_NATIVE=1",
+			"-e AMBI_ACCESSKIT=",
+			"-e AMBI_ACCESSKIT_LIB=",
+			"ACCESSKIT_ABSENT=1",
+			"AMBI_REQUIRE_ATSPI_CONSTANTS=1",
+			"./internal/platform/atspi/",
+			"./internal/platform/linuxdesktop/",
+			"if [[ -d e2e ]]; then",
+		} {
+			if !strings.Contains(dLog, want) {
+				t.Fatalf("mode=0 missing %q:\n%s", want, dLog)
+			}
+		}
+	})
+
+	// 4. Explicit AMBI_LINUX_ACCESSKIT=1 forces AMBI_ACCESSKIT=1 and clears AMBI_ATSPI_NATIVE=.
+	t.Run("explicit_one_forces_accesskit", func(t *testing.T) {
+		t.Parallel()
+		rc, out, dLog, gLog, tLog := runCT(t, []string{"AMBI_LINUX_ACCESSKIT=1"}, "x11", "wayland")
+		if rc != 0 {
+			t.Fatalf("rc=%d want 0\n%s", rc, out)
+		}
+		if !strings.Contains(gLog, "-components accesskit") || !strings.Contains(tLog, "third_party/accesskit/linux-amd64/libaccesskit.so") {
+			t.Fatalf("mode=1 should stage accesskit: go=%s tar=%s", gLog, tLog)
+		}
+		for _, want := range []string{
+			"-e AMBI_LINUX_ACCESSKIT=1",
+			"-e AMBI_ACCESSKIT=1",
+			"-e AMBI_ATSPI_NATIVE=",
+		} {
+			if !strings.Contains(dLog, want) {
+				t.Fatalf("mode=1 missing %q:\n%s", want, dLog)
+			}
+		}
+	})
+}
+
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {
 	t.Parallel()
 	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))

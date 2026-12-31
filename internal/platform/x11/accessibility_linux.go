@@ -22,39 +22,58 @@ type windowAccessibility struct {
 }
 
 var (
-	_                    platform.Announcer                = (*window)(nil)
-	_                    linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
-	_                    linuxdesktop.BoundsAdapter        = (*accesskit.UnixAdapter)(nil)
-	_                    linuxdesktop.AccessibilityAdapter = (*atspi.WindowAdapter)(nil)
-	_                    linuxdesktop.BoundsAdapter        = (*atspi.WindowAdapter)(nil)
-	accessKitUnavailable sync.Once
+	_                         platform.Announcer                = (*window)(nil)
+	_                         linuxdesktop.AccessibilityAdapter = (*accesskit.UnixAdapter)(nil)
+	_                         linuxdesktop.BoundsAdapter        = (*accesskit.UnixAdapter)(nil)
+	_                         linuxdesktop.AccessibilityAdapter = (*atspi.WindowAdapter)(nil)
+	_                         linuxdesktop.BoundsAdapter        = (*atspi.WindowAdapter)(nil)
+	accessKitUnavailable      sync.Once
+	accessKitDisabledByBundle = accesskit.DisabledByBundle
+	loadAccessKitLibrary      = accesskit.Load
 )
 
-func (w *window) initAccessibility() {
-	if os.Getenv("AMBI_A11Y") == "0" || os.Getenv("AMBI_ACCESSKIT") == "0" {
-		return
+func logAccessKitUnavailable(err error) {
+	accessKitUnavailable.Do(func() { log.Printf("x11: AccessKit unavailable: %v", err) })
+}
+
+func loadWindowAccessKitForRequest(explicitAccessKit bool) *accesskit.Library {
+	if accessKitDisabledByBundle() {
+		if explicitAccessKit {
+			logAccessKitUnavailable(accesskit.ErrDisabled)
+		}
+		return nil
 	}
-	if os.Getenv("AMBI_ATSPI_NATIVE") == "1" {
+	library, err := loadAccessKitLibrary()
+	if err != nil {
+		logAccessKitUnavailable(err)
+		return nil
+	}
+	return library
+}
+
+func (w *window) initAccessibility() {
+	accessKit := os.Getenv("AMBI_ACCESSKIT")
+	switch linuxdesktop.SelectLinuxA11yBackend(os.Getenv("AMBI_A11Y"), accessKit, os.Getenv("AMBI_ATSPI_NATIVE")) {
+	case linuxdesktop.LinuxA11yDisabled:
+		return
+	case linuxdesktop.LinuxA11yNativeATSPI:
 		adapter := atspi.NewWindowAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged)
 		if adapter == nil {
 			return
 		}
 		w.accessibility = &windowAccessibility{adapter: adapter}
 		return
+	case linuxdesktop.LinuxA11yAccessKit:
+		library := loadWindowAccessKitForRequest(accessKit == "1")
+		if library == nil {
+			return
+		}
+		adapter := library.NewUnixAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
+		if adapter == nil {
+			return
+		}
+		w.accessibility = &windowAccessibility{adapter: adapter}
 	}
-	if accesskit.DisabledByBundle() {
-		return
-	}
-	library, err := accesskit.Load()
-	if err != nil {
-		accessKitUnavailable.Do(func() { log.Printf("x11: AccessKit unavailable: %v", err) })
-		return
-	}
-	adapter := library.NewUnixAdapter(w.h, float64(w.p.scale), w.p.Post, w.accessibilityPublicationChanged, linuxdesktop.ObserveATSPIListeners)
-	if adapter == nil {
-		return
-	}
-	w.accessibility = &windowAccessibility{adapter: adapter}
 }
 
 // PublishesAccessibility implements platform.Window.

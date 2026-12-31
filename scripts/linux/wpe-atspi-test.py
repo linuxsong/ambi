@@ -221,7 +221,9 @@ def evaluate_wpe_atspi_nodes(nodes, target_pid, allowed_wpe_pids, disable_a11y=F
         any(owner_pid in allowed_wpe_pids and marker in name for _, _, owner_pid, _, name in nodes)
         for marker in WPE_NODE_MARKERS
     )
-    has_target_app = bool(target_app_present) or any(owner_pid == target_pid for _, _, owner_pid, _, _ in nodes)
+    has_target_app = bool(target_app_present) or any(
+        depth == 0 and owner_pid == target_pid for depth, _, owner_pid, _, _ in nodes
+    )
     flags = ambi_flags + wpe_flags
     if disable_a11y:
         return (all(wpe_flags) and not any(ambi_flags) and not has_target_app), flags

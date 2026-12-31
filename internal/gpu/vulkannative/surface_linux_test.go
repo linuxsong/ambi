@@ -229,6 +229,34 @@ func TestOpenWithOptionsWSIAndMultiGPU(t *testing.T) {
 	})
 }
 
+func TestRGBA16FloatRejectionKeepsDeviceHealthy(t *testing.T) {
+	dev, _, err := openFakeWSIDevice(t, newDefaultFakeVulkan(), OpenOptions{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	if dev.supportsRGBA16Float {
+		t.Fatal("fake device unexpectedly supports RGBA16Float")
+	}
+	texture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA16Float,
+	})
+	if texture != 0 || dev.Fault() != nil {
+		t.Fatalf("RGBA16Float rejection=(%d,%v), want non-destructive rejection", texture, dev.Fault())
+	}
+	byteTexture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if byteTexture == 0 || dev.Fault() != nil {
+		t.Fatalf("8-bit texture after RGBA16Float rejection=(%d,%v)", byteTexture, dev.Fault())
+	}
+	dev.ReleaseTexture(byteTexture)
+}
+
 func TestSurfaceCreateCapsAndConfigure(t *testing.T) {
 	t.Run("create_surface_guards_and_support_check", func(t *testing.T) {
 		fakeNoWSI := newDefaultFakeVulkan()

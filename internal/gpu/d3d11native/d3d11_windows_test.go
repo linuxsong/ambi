@@ -76,6 +76,42 @@ func TestOpenFallbackFactory1AndMissingBlendableRejected(t *testing.T) {
 	}
 }
 
+func TestOpenAllowsMissingRGBA16Float(t *testing.T) {
+	dev, rep := openTestDevice(t, &testRuntimeHooks{
+		checkFormatSupport: func(d3dDev uintptr, format uint32, support *uint32) uint32 {
+			hr := devCheckFormatSupport(d3dDev, format, support)
+			if format == dxgiFormatR16G16B16A16Float {
+				*support = 0
+			}
+			return hr
+		},
+	})
+	if dev.supportsRGBA16Float || formatProbeSupported(rep.FormatProbes, dxgiFormatR16G16B16A16Float) {
+		t.Fatal("missing RGBA16Float was reported as supported")
+	}
+	format, bpp, ok := dxgiFormatFor(webgpu.TextureFormatRGBA16Float)
+	if !ok || format != 10 || bpp != 8 {
+		t.Fatalf("dxgiFormatFor=(%d,%d,%v), want (10,8,true)", format, bpp, ok)
+	}
+	texture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA16Float,
+	})
+	if texture != 0 || dev.Fault() != nil {
+		t.Fatalf("unsupported RGBA16Float CreateTexture=(%d,%v), want non-destructive rejection", texture, dev.Fault())
+	}
+	byteTexture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if byteTexture == 0 || dev.Fault() != nil {
+		t.Fatalf("8-bit texture after RGBA16Float rejection=(%d,%v)", byteTexture, dev.Fault())
+	}
+	dev.ReleaseTexture(byteTexture)
+}
+
 func TestCreateBufferThreeWayDispatchWriteBufferAndSubmitZero(t *testing.T) {
 	// Invalid usages, zero size, and > uint32 sizes must each fail cleanly on a fresh device.
 	for _, tc := range []webgpu.BufferDescriptor{

@@ -54,12 +54,14 @@ const FORMAT_R8UNORM = 1;
 const FORMAT_RGBA8UNORM = 2;
 const FORMAT_BGRA8UNORM = 3;
 const FORMAT_RGBA32FLOAT = 4;
+const FORMAT_RGBA16FLOAT = 5;
 
 const TEXTURE_FORMAT = {
   [FORMAT_R8UNORM]: "r8unorm",
   [FORMAT_RGBA8UNORM]: "rgba8unorm",
   [FORMAT_BGRA8UNORM]: "bgra8unorm",
   [FORMAT_RGBA32FLOAT]: "rgba32float",
+  [FORMAT_RGBA16FLOAT]: "rgba16float",
 };
 
 const ALPHA_MODE_OPAQUE = 1;

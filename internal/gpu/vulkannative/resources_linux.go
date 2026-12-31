@@ -368,6 +368,8 @@ func toVKTextureFormat(f webgpu.TextureFormat) (vkFmt uint32, bpp uint64, ok boo
 		return vkFormatR8G8B8A8Unorm, 4, true
 	case webgpu.TextureFormatBGRA8Unorm:
 		return vkFormatB8G8R8A8Unorm, 4, true
+	case webgpu.TextureFormatRGBA16Float:
+		return vkFormatR16G16B16A16Sfloat, 8, true
 	case webgpu.TextureFormatRGBA32Float:
 		return vkFormatR32G32B32A32Float, 16, true
 	default:
@@ -740,6 +742,9 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 				desc.Size.Width, desc.Size.Height, d.limits.maxFramebufferWidth, d.limits.maxFramebufferHeight)
 			return 0
 		}
+	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
+		return 0
 	}
 	vkFmt, bpp, ok := toVKTextureFormat(desc.Format)
 	if !ok {
@@ -1171,6 +1176,9 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 	}
 	if desc.Format == webgpu.TextureFormatRGBA32Float {
 		d.failValidation("CreateRenderPipeline RGBA32Float is not a supported render target format")
+		return 0
+	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
 		return 0
 	}
 	vkFmt, _, ok := toVKTextureFormat(desc.Format)

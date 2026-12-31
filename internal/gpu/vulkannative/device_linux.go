@@ -153,10 +153,11 @@ type Device struct {
 	descPools        []*descPoolChunk
 	descQuota        descPoolQuota
 
-	limits      deviceLimits
-	wsiCaps     deviceWSICaps
-	adapterInfo webgpu.AdapterInfo
-	report      *OpenReport
+	limits              deviceLimits
+	wsiCaps             deviceWSICaps
+	adapterInfo         webgpu.AdapterInfo
+	report              *OpenReport
+	supportsRGBA16Float bool
 }
 
 func newVulkanDevice(
@@ -205,26 +206,31 @@ func newVulkanDevice(
 	if wsiCaps.hasSwapchain {
 		rpCap = 8
 	}
+	supportsRGBA16Float := selected.snap.rgba16FloatSupported()
+	if supportsRGBA16Float {
+		rpCap += 2
+	}
 	d := &Device{
-		epoch:            nextDeviceEpoch.Add(1),
-		instance:         instance,
-		instFn:           instFn,
-		messenger:        messenger,
-		collectorToken:   collectorToken,
-		collector:        collector,
-		physDevice:       selected.phys,
-		device:           device,
-		devFn:            devFn,
-		scratch:          devScratch,
-		nextHandle:       1,
-		handles:          make(map[uint64]any, 64),
-		renderPasses:     make(map[renderPassKey]uint64, rpCap),
-		framebufferCache: make(map[fbKey]uint64, 16),
-		descQuota:        defaultDescPoolQuota,
-		limits:           limits,
-		wsiCaps:          wsiCaps,
-		adapterInfo:      selected.snap.adapterInfo,
-		report:           report,
+		epoch:               nextDeviceEpoch.Add(1),
+		instance:            instance,
+		instFn:              instFn,
+		messenger:           messenger,
+		collectorToken:      collectorToken,
+		collector:           collector,
+		physDevice:          selected.phys,
+		device:              device,
+		devFn:               devFn,
+		scratch:             devScratch,
+		nextHandle:          1,
+		handles:             make(map[uint64]any, 64),
+		renderPasses:        make(map[renderPassKey]uint64, rpCap),
+		framebufferCache:    make(map[fbKey]uint64, 16),
+		descQuota:           defaultDescPoolQuota,
+		limits:              limits,
+		wsiCaps:             wsiCaps,
+		adapterInfo:         selected.snap.adapterInfo,
+		report:              report,
+		supportsRGBA16Float: supportsRGBA16Float,
 	}
 	d.timeline.wakeupCh = make(chan struct{}, 1)
 	d.timeline.waitCond = sync.NewCond(&d.timeline.waitMu)
@@ -267,7 +273,10 @@ func (d *Device) initDeviceObjectsLocked() error {
 		return err
 	}
 
-	formats := [3]uint32{vkFormatR8Unorm, vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
+	formats := []uint32{vkFormatR8Unorm, vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
+	if d.supportsRGBA16Float {
+		formats = append(formats, vkFormatR16G16B16A16Sfloat)
+	}
 	layouts := [2]uint32{vkImageLayoutColorAttachmentOptimal, vkImageLayoutShaderReadOnlyOptimal}
 	for _, format := range formats {
 		for _, finalLayout := range layouts {

@@ -2189,3 +2189,33 @@ func TestProbeRuntimeValidationLayer(t *testing.T) {
 	}
 	t.Logf("negative validation self-test captured expected error: %v", negErr)
 }
+
+func TestRGBA16FloatCapabilityAndFormat(t *testing.T) {
+	const required = vkFormatFeatureSampledImageBit |
+		vkFormatFeatureSampledImageFilterLinearBit |
+		vkFormatFeatureColorAttachmentBit |
+		vkFormatFeatureColorAttachmentBlendBit |
+		vkFormatFeatureTransferSrcBit |
+		vkFormatFeatureTransferDstBit
+	for _, tc := range []struct {
+		name     string
+		features uint32
+		want     bool
+	}{
+		{"missing", 0, false},
+		{"sampled_only", vkFormatFeatureSampledImageBit, false},
+		{"without_transfer", required &^ (vkFormatFeatureTransferSrcBit | vkFormatFeatureTransferDstBit), false},
+		{"complete", required, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := probeSnapshot{channelBFormats: []formatProbeResult{{format: vkFormatR16G16B16A16Sfloat, optimalFeatures: tc.features}}}
+			if got := snapshot.rgba16FloatSupported(); got != tc.want {
+				t.Fatalf("rgba16FloatSupported=%v, want %v", got, tc.want)
+			}
+		})
+	}
+	format, bpp, ok := toVKTextureFormat(webgpu.TextureFormatRGBA16Float)
+	if !ok || format != vkFormatR16G16B16A16Sfloat || bpp != 8 {
+		t.Fatalf("toVKTextureFormat=(%d,%d,%v)", format, bpp, ok)
+	}
+}

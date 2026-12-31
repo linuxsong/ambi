@@ -330,8 +330,10 @@ function makeMockGL2(opts = {}) {
     RGBA8: 0x8058,
     RGBA: 0x1908,
     RGBA32F: 0x8814,
+    RGBA16F: 0x881d,
     UNSIGNED_BYTE: 0x1401,
     FLOAT: 0x1406,
+    HALF_FLOAT: 0x140b,
     FRAMEBUFFER: 0x8d40,
     READ_FRAMEBUFFER: 0x8ca8,
     DRAW_FRAMEBUFFER: 0x8ca9,
@@ -385,6 +387,11 @@ function makeMockGL2(opts = {}) {
       if (n === "KHR_parallel_shader_compile") {
         if (opts.getExtensionThrowsForParallel) throw new Error("ext boom");
         return opts.parallelCompile ? { COMPLETION_STATUS_KHR } : null;
+      }
+      if (n === "EXT_color_buffer_float" || n === "EXT_color_buffer_half_float") {
+        if (opts.getExtensionThrowsForFloat16) throw new Error("float16 ext boom");
+        if (n === "EXT_color_buffer_float" && opts.float16Extension === "float") return {};
+        if (n === "EXT_color_buffer_half_float" && opts.float16Extension === "half") return {};
       }
       return null;
     },
@@ -465,7 +472,7 @@ function makeMockGL2(opts = {}) {
     texSubImage2D(t, lvl, ox, oy, w, h, fmt, type, src) {
       stats.texSubImageCalls += 1;
       const tx = currentTex();
-      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteLen: src.byteLength });
+      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteLen: src.byteLength, arrayType: src.constructor.name, type });
       const u8 = src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
       const bpp = fmt === gl.RED ? 1 : (type === gl.FLOAT ? 16 : 4);
       const rowStride = unpackRowLength > 0 ? unpackRowLength * bpp : w * bpp;
@@ -527,7 +534,11 @@ function makeMockGL2(opts = {}) {
     deleteFramebuffer(o) { stats.deletedFBOs += 1; live.fbos.delete(o); },
     blitFramebuffer(...args) { stats.blitCalls.push(args); },
     readPixels(sx, sy, w, h, fmt, type, dst) {
-      stats.readPixelsCalls.push({ sx, sy, w, h, defaultFB: readFB === null });
+      stats.readPixelsCalls.push({ sx, sy, w, h, defaultFB: readFB === null, type });
+      if (type === gl.FLOAT && opts.floatPixels) {
+        dst.set(opts.floatPixels);
+        return;
+      }
       const tx = readFB ? fboTex.get(readFB.id) : null;
       for (let r = 0; r < h; r += 1) {
         for (let c = 0; c < w; c += 1) {
@@ -1791,11 +1802,11 @@ async function testWebGL2FullBranches(gpuExecMod, gl2ExecMod, shadersMod) {
   }
 }
 
-function encodeCreatePipeline(cmd, h, layoutH, modH, srcFactor, meta) {
+function encodeCreatePipeline(cmd, h, layoutH, modH, srcFactor, meta, format = 2) {
   const stride = meta.vertexAttribs[0].stride;
   cmd.u8(9);
   cmd.u64(h); cmd.u64(layoutH); cmd.u64(modH);
-  cmd.u32(2); cmd.u8(srcFactor); cmd.u64(15); cmd.u64(stride); cmd.u32(meta.vertexAttribs.length);
+  cmd.u32(format); cmd.u8(srcFactor); cmd.u64(15); cmd.u64(stride); cmd.u32(meta.vertexAttribs.length);
   cmd.str(meta.key); cmd.str(meta.vertexEntry); cmd.str(meta.fragmentEntry);
   for (const attr of meta.vertexAttribs) {
     cmd.u64(attr.offset); cmd.u32(attr.location);
@@ -3740,6 +3751,165 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
   }
 }
 
+async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
+  const mem = { buffer: new ArrayBuffer(131072) };
+  const cmd = makeCmdWriter(mem);
+  const stagingOff = 65536;
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  let createdFormat = "";
+  const webgpuDevice = {
+    limits: { maxTextureDimension2D: 8192 },
+    createTexture(desc) { createdFormat = desc.format; return { destroy() {} }; },
+    destroy() {},
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { gpu: { requestAdapter: async () => ({ info: {}, requestDevice: async () => webgpuDevice }) } },
+  });
+  try {
+    const fb = makeFakeCB();
+    const exec = gpuExecMod.createGPUExecutor({ getWasmMemory: () => mem, supportsDisplayP3: false });
+    exec.open(1, fb.cb);
+    await flushMicrotasks(10);
+    assert.equal(fb.events.async[0].ok, true);
+    cmd.reset();
+    cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x11); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("half");
+    cmd.u8(12); cmd.u64(1);
+    assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+    assert.equal(createdFormat, "rgba16float");
+    exec.dispose();
+  } finally {
+    if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+    else delete globalThis.navigator;
+  }
+
+  const bitVectors = [
+    [0x00000000, 0x80000000, 0x3f800000, 0xbf800000],
+    [0x00000001, 0x80000001, 0x007fffff, 0x00800000],
+    [0x33000000, 0x33000001, 0x34000000, 0x33800000],
+    [0x3f801000, 0x3f803000, 0x3f801001, 0x3f800fff],
+    [0x38800000, 0x387fc000, 0x477fe000, 0x477ff000],
+    [0x47800000, 0x40000000, 0xbf000000, 0x3f000000],
+    [0x7f800000, 0xff800000, 0x7fc00001, 0xff800001],
+    [0xb3800000, 0xb3000000, 0x28800000, 0xa8800000],
+  ];
+  const expected = [
+    [0x0000, 0x8000, 0x3c00, 0xbc00],
+    [0x0000, 0x8000, 0x0000, 0x0000],
+    [0x0000, 0x0001, 0x0002, 0x0001],
+    [0x3c00, 0x3c02, 0x3c01, 0x3c00],
+    [0x0400, 0x03ff, 0x7bff, 0x7c00],
+    [0x7c00, 0x4000, 0xb800, 0x3800],
+    [0x7c00, 0xfc00, 0x7e00, 0xfc01],
+    [0x8001, 0x8000, 0x0000, 0x8000],
+  ];
+  const floatPixels = new Float32Array(32);
+  const floatBits = new Uint32Array(floatPixels.buffer);
+  floatBits.set(bitVectors.flat());
+
+  const mock = makeMockGL2({ float16Extension: "float", floatPixels });
+  const fb = makeFakeCB();
+  const exec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, mock.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  exec.open(1, fb.cb);
+  await flushMicrotasks();
+  const wgslSrc = fs.readFileSync(path.join(REPO_ROOT, "internal/gpu/pipeline.go"), "utf8");
+  const startTok = "const shaderSource = `";
+  const shaderStart = wgslSrc.indexOf(startTok) + startTok.length;
+  const shaderCode = wgslSrc.slice(shaderStart, wgslSrc.indexOf("`", shaderStart));
+  cmd.reset();
+  cmd.u8(2); cmd.u64(10); cmd.u32(5); cmd.u64(0x13); cmd.u32(8); cmd.u32(2); cmd.u32(1); cmd.str("half");
+  new Uint16Array(mem.buffer, stagingOff, 4).set([0, 0x8000, 0x3c00, 0x4000]);
+  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(0); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(0); cmd.u32(8);
+  new Uint16Array(mem.buffer, stagingOff + 16, 4).set([1, 2, 3, 4]);
+  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(16); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(16); cmd.u32(24);
+  const unaligned = new DataView(mem.buffer, stagingOff + 65, 8);
+  unaligned.setUint16(0, 5, true); unaligned.setUint16(2, 6, true); unaligned.setUint16(4, 7, true); unaligned.setUint16(6, 8, true);
+  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(16); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(65); cmd.u32(24);
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 128), "");
+  assert.equal(mock.stats.texSubImageLog.length, 3);
+  assert.ok(mock.stats.texSubImageLog.every((entry) => entry.arrayType === "Uint16Array" && entry.type === mock.gl.HALF_FLOAT));
+  assert.ok(mock.stats.texSubImageLog.some((entry) => entry.unpackRowLength === 2));
+
+  cmd.reset();
+  cmd.u8(5); cmd.u64(20); cmd.str("wgsl"); cmd.str(shaderCode);
+  cmd.u8(6); cmd.u64(21); cmd.u32(2); cmd.str("g0");
+  cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(22); cmd.u32(1); cmd.str("l0"); cmd.u64(21);
+  encodeCreatePipeline(cmd, 23, 22, 20, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"], 5);
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+
+  cmd.reset();
+  cmd.u8(1); cmd.u64(30); cmd.u64(4096); cmd.u64(0x09); cmd.str("readback");
+  cmd.u8(10); cmd.u64(31);
+  cmd.u8(25); cmd.u64(31); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(30); cmd.u64(0); cmd.u32(32); cmd.u32(2); cmd.u32(4); cmd.u32(2); cmd.u32(1);
+  cmd.u8(33); cmd.u64(32); cmd.u64(31);
+  cmd.u8(34); cmd.u64(32); cmd.u64(1);
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+  exec.mapRead(7, 30, 0, 64);
+  await flushMicrotasks();
+  const readback = fb.events.maps.find((entry) => entry.id === 7);
+  assert.ok(readback && !readback.err);
+  const halfWords = new DataView(readback.data.buffer, readback.data.byteOffset, readback.data.byteLength);
+  for (let i = 0; i < 32; i += 1) {
+    assert.equal(halfWords.getUint16(i * 2, true), expected.flat()[i], `half conversion vector ${i}`);
+  }
+  assert.equal(mock.stats.readPixelsCalls.at(-1).type, mock.gl.FLOAT);
+  exec.dispose();
+  assertAllGLObjectsFreed(mock, "RGBA16Float");
+
+  for (const extension of ["half", null, "throw"]) {
+    const negative = makeMockGL2({
+      float16Extension: extension === "half" ? "half" : undefined,
+      getExtensionThrowsForFloat16: extension === "throw",
+    });
+    const negativeCB = makeFakeCB();
+    const negativeExec = gl2ExecMod.createWebGL2Executor({
+      canvases: new Map([[1, negative.canvas]]),
+      getWasmMemory: () => mem,
+      shaders: shadersMod,
+    });
+    negativeExec.open(1, negativeCB.cb);
+    await flushMicrotasks();
+    assert.equal(negativeCB.events.async[0].ok, true);
+    cmd.reset();
+    cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x11); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("half");
+    const createResult = negativeExec.flush(0, cmd.len, stagingOff, 0);
+    if (extension === "half") assert.equal(createResult, "");
+    else assert.match(createResult, /requires EXT_color_buffer_float/);
+    negativeExec.dispose();
+  }
+
+  const noExtension = makeMockGL2();
+  const noExtensionCB = makeFakeCB();
+  const noExtensionExec = gl2ExecMod.createWebGL2Executor({
+    canvases: new Map([[1, noExtension.canvas]]),
+    getWasmMemory: () => mem,
+    shaders: shadersMod,
+  });
+  noExtensionExec.open(1, noExtensionCB.cb);
+  await flushMicrotasks();
+  cmd.reset();
+  cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x01); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("sampled-half");
+  cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x09); cmd.str("readback");
+  cmd.u8(10); cmd.u64(3);
+  cmd.u8(25); cmd.u64(3); cmd.u64(1); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(2); cmd.u64(0); cmd.u32(0); cmd.u32(0); cmd.u32(1); cmd.u32(1); cmd.u32(1);
+  assert.match(noExtensionExec.flush(0, cmd.len, stagingOff, 0), /framebuffer requires/);
+  cmd.reset();
+  cmd.u8(5); cmd.u64(4); cmd.str("wgsl"); cmd.str(shaderCode);
+  cmd.u8(6); cmd.u64(5); cmd.u32(2); cmd.str("g0");
+  cmd.u32(0); cmd.u64(1); cmd.u8(1); cmd.u8(0); cmd.u8(0);
+  cmd.u32(1); cmd.u64(2); cmd.u8(0); cmd.u8(2); cmd.u8(0);
+  cmd.u8(7); cmd.u64(6); cmd.u32(1); cmd.str("l0"); cmd.u64(5);
+  encodeCreatePipeline(cmd, 7, 6, 4, 1, shadersMod.PROGRAMS["vs_quad:fs_quad"], 5);
+  assert.match(noExtensionExec.flush(0, cmd.len, stagingOff, 0), /pipeline requires/);
+  noExtensionExec.dispose();
+}
+
 async function main() {
   await testAssertHitNegativeSelfCheck();
 
@@ -3766,6 +3936,7 @@ async function main() {
   await testGLStateDedupAndInvalidation(gl2ExecMod, shadersMod);
   await testExtraByBindingSlowPaths(gl2ExecMod, shadersMod);
   await testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod);
+  await testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -3885,6 +4056,21 @@ async function main() {
     gl2_cs_recovery_failed: assertHit(gl2Cov, gl2Src, "gl2:cs_recovery_failed", "surf.configured = false;\n          return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED,", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gl2_cs_probe_p3: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_p3", "return [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3];", "function probeWebGL2ColorSpaces(glCtx) {"),
     gl2_cs_probe_fn: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_fn", 'if (typeof supportsDisplayP3 === "function") {', "function probeWebGL2ColorSpaces(glCtx) {"),
+    gpu_rgba16float_map: assertHit(gpuCov, gpuSrc, "gpu:rgba16float_map", "const fmt = TEXTURE_FORMAT[code];", "function mapTextureFormat(code) {"),
+    gl2_rgba16float_spec: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_spec", "return { internalFormat: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT, bpp: 8 };", "function glTextureFormatSpec(gl, format) {"),
+    gl2_rgba16float_open_capability: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_open_capability", 'hasColorBufferFloat16 = Boolean(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));', "function execOpen(reqID, cb) {"),
+    gl2_rgba16float_create_gate: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_create_gate", 'throw new Error("webgl2: rgba16float texture requires EXT_color_buffer_float or EXT_color_buffer_half_float");', "function execCreateOp(op, r) {"),
+    gl2_rgba16float_fbo_gate: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_fbo_gate", 'throw new Error("webgl2: rgba16float framebuffer requires a color-buffer-float extension");', "function ensureTextureFBO(tex) {"),
+    gl2_rgba16float_pipeline_gate: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_pipeline_gate", 'throw new Error("webgl2: rgba16float pipeline requires a color-buffer-float extension");', "function execCreateRenderPipeline(r) {"),
+    gl2_rgba16float_upload_direct: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_upload_direct", "uploadView = new Uint16Array(data.buffer, absOff, tightTotal / 2);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_rgba16float_upload_rows: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_upload_rows", "uploadView = new Uint16Array(data.buffer, absOff, needBytes / 2);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_rgba16float_upload_scratch: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_upload_scratch", "uploadView = new Uint16Array(scratch, 0, tightTotal / 2);", "function uploadTexture2D(tex, data, ox, oy, oz, lOff, bpr, w, h, d) {"),
+    gl2_rgba16float_read_float: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_read_float", "gl.readPixels(op.sx, srcY, op.w, op.h, gl.RGBA, gl.FLOAT, floatPixels);", "function execCopyTexToBufReplay(op) {"),
+    gl2_rgba16float_nan: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_nan", "return sign | 0x7c00 | (payload === 0 ? 1 : payload);", "function f32ToF16(bits) {"),
+    gl2_rgba16float_subnormal_round: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_subnormal_round", "if (remainder > halfway || (remainder === halfway && (half & 1) !== 0)) half += 1;", "function f32ToF16(bits) {"),
+    gl2_rgba16float_normal_round: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_normal_round", "if (remainder > 0x1000 || (remainder === 0x1000 && (halfMantissa & 1) !== 0)) {", "function f32ToF16(bits) {"),
+    gl2_rgba16float_round_carry: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_round_carry", "if (halfMantissa === 0x400) {", "function f32ToF16(bits) {"),
+    gl2_rgba16float_copy_bits: assertHit(gl2Cov, gl2Src, "gl2:rgba16float_copy_bits", "const half = f32ToF16(sourceBits[sourceOffset + i * 4 + channel]);", "function copyRGBA16FloatPixels(source, sourceOffset, destination, destinationOffset, pixelCount) {"),
   };
   console.log("V8_ASSERT_HIT_PASS", JSON.stringify(hitCounts));
   console.log("ALL NODE GPU/WEBGL2 EXECUTOR TESTS & V8 COVERAGE SELF-CHECKS PASSED");

@@ -18,6 +18,15 @@ func TestStorageBufferConstantsMatchNative(t *testing.T) {
 	}
 }
 
+func TestRGBA16FloatTextureFormatMapping(t *testing.T) {
+	if len(textureFormats) != int(webgpu.TextureFormatRGBA16Float)+1 || textureFormats[webgpu.TextureFormatRGBA16Float] != 0x28 {
+		t.Fatalf("RGBA16Float native mapping=%#x, len=%d", textureFormats[webgpu.TextureFormatRGBA16Float], len(textureFormats))
+	}
+	if got := formatTextureFormat(webgpu.TextureFormatRGBA16Float); got != "RGBA16Float" {
+		t.Fatalf("formatTextureFormat=%q", got)
+	}
+}
+
 func TestCreateBindGroupLayoutFourEntriesAndReadOnlyStorage(t *testing.T) {
 	var called int
 	var gotCount int

@@ -473,6 +473,7 @@ func nativeConstCases() []constCase {
 		{"WGPUTextureFormat_RGBA8Unorm", "formatRGBA8Unorm", uint64(formatRGBA8Unorm), 22},
 		{"WGPUTextureFormat_BGRA8Unorm", "formatBGRA8Unorm", uint64(formatBGRA8Unorm), 27},
 		{"WGPUTextureFormat_RGBA32Float", "formatRGBA32Float", uint64(formatRGBA32Float), 41},
+		{"WGPUTextureFormat_RGBA16Float", "formatRGBA16Float", uint64(formatRGBA16Float), 40},
 		{"WGPUTextureUsage_CopySrc", "textureUsageCopySrc", uint64(textureUsageCopySrc), 1},
 		{"WGPUTextureUsage_CopyDst", "textureUsageCopyDst", uint64(textureUsageCopyDst), 2},
 		{"WGPUTextureUsage_TextureBinding", "textureUsageTextureBinding", uint64(textureUsageTextureBinding), 4},

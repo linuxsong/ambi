@@ -14,6 +14,7 @@ var textureFormats = [...]uint32{
 	webgpu.TextureFormatR8Unorm:     formatR8Unorm,
 	webgpu.TextureFormatRGBA8Unorm:  formatRGBA8Unorm,
 	webgpu.TextureFormatBGRA8Unorm:  formatBGRA8Unorm,
+	webgpu.TextureFormatRGBA16Float: formatRGBA16Float,
 	webgpu.TextureFormatRGBA32Float: formatRGBA32Float,
 }
 

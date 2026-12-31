@@ -533,6 +533,7 @@ const (
 	formatR8Unorm     = 0x01
 	formatRGBA8Unorm  = 0x16
 	formatBGRA8Unorm  = 0x1B
+	formatRGBA16Float = 0x28
 	formatRGBA32Float = 0x29
 
 	textureUsageCopySrc          = 0x01

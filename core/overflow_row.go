@@ -261,7 +261,8 @@ func (d *overflowDepNode) depHasDrift(*map[depNode]struct{}, bool) bool { return
 
 func (d *overflowDepNode) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 	if vrc != nil {
-		checkOwnerMatch(d.depOwner(), requireVerifyReadApp(vrc), "OverflowState")
+		owner := d.depOwner()
+		checkOwnerMatch(owner, requireVerifyReadApp(vrc), "OverflowState")
 	}
 	return d.src.version
 }
@@ -596,20 +597,25 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 	if created {
 		node = st.allocNode(kindOverflowRow)
 	}
-	t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, false, nil, migrated)
+	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, false, nil, migrated)
+	childPrevText := prevNodeEffectiveRawTextColor(t, node, nodePrevText)
+	childPrevTheme := prevNodePresentedTheme(t, node, nodePrevTheme)
 
 	c := node.ensureCold()
 	if c.overflow == nil {
 		c.overflow = &overflowCold{}
 	}
 	oc := c.overflow
+	if oc.state != nil && oc.state != elem.state {
+		st.removeSeenOverflowStateIfMatch(oc.state, node.id)
+	}
 	oc.state = elem.state
 	st.recordSeenOverflowState(elem.state, node.id)
 
 	if created {
 		t.markDirty(node, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	}
-	t.syncNodeStyle(node, elem.style, elem.paint)
+	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 
 	slotBase := len(t.overflowSlotScratch)
 	defer func() {
@@ -621,7 +627,7 @@ func (t *treeStore) reconcileOverflowRow(st *phase1State, elem *OverflowRowEleme
 	}()
 
 	oldChildren := node.children
-	newChildren := t.reconcileOverflowRowChildren(st, node, elem, rc, migrated)
+	newChildren := t.reconcileOverflowRowChildren(st, node, elem, rc, migrated, childPrevText, childPrevTheme)
 	nextSlots := t.overflowSlotScratch[slotBase:]
 	metaChanged := oc.alwaysShow != elem.alwaysShowOverflow || !slices.Equal(oc.slots, nextSlots)
 	childrenChanged := !slices.Equal(oldChildren, newChildren)
@@ -645,6 +651,8 @@ func (t *treeStore) reconcileOverflowRowChildren(
 	elem *OverflowRowElement,
 	rc reconcileContext,
 	migrated bool,
+	prevText Color,
+	prevTheme *Theme,
 ) []*RenderNode {
 	oldChildren := node.children
 	hasTrigger := !isEmptyElement(elem.overflowTrigger)
@@ -673,15 +681,17 @@ func (t *treeStore) reconcileOverflowRowChildren(
 			continue
 		}
 		childRC := reconcileContext{
-			cx:             childCx,
-			parent:         node,
-			candidates:     oldChildren,
-			used:           used,
-			slotIndex:      int32(i),
-			childIndex:     len(newChildren),
-			parentMigrated: childMigrated,
-			parentPath:     rc.nodePath,
-			siblingCounts:  sibCounts,
+			cx:                     childCx,
+			parent:                 node,
+			candidates:             oldChildren,
+			used:                   used,
+			slotIndex:              int32(i),
+			childIndex:             len(newChildren),
+			parentMigrated:         childMigrated,
+			parentPath:             rc.nodePath,
+			siblingCounts:          sibCounts,
+			prevInheritedTextColor: prevText,
+			prevPresentedTheme:     prevTheme,
 		}
 		ch := t.reconcileSingleRoot(st, item.Child, childRC)
 		if ch == nil {
@@ -698,16 +708,18 @@ func (t *treeStore) reconcileOverflowRowChildren(
 	}
 	if hasTrigger {
 		trigRC := reconcileContext{
-			cx:             childCx,
-			parent:         node,
-			candidates:     oldChildren,
-			used:           used,
-			slotIndex:      overflowTriggerSlotIndex,
-			childIndex:     len(newChildren),
-			flowPath:       overflowTriggerFlowPath,
-			parentMigrated: childMigrated,
-			parentPath:     rc.nodePath,
-			siblingCounts:  sibCounts,
+			cx:                     childCx,
+			parent:                 node,
+			candidates:             oldChildren,
+			used:                   used,
+			slotIndex:              overflowTriggerSlotIndex,
+			childIndex:             len(newChildren),
+			flowPath:               overflowTriggerFlowPath,
+			parentMigrated:         childMigrated,
+			parentPath:             rc.nodePath,
+			siblingCounts:          sibCounts,
+			prevInheritedTextColor: prevText,
+			prevPresentedTheme:     prevTheme,
 		}
 		if ch := t.reconcileSingleRoot(st, elem.overflowTrigger, trigRC); ch != nil {
 			newChildren = append(newChildren, ch)

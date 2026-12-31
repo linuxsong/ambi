@@ -130,7 +130,7 @@ const (
 	webView2NoticeSize  = 3894
 )
 
-func wgpuPackage(target, archiveName, archiveSHA string, archiveSize int64, libArchivePath, libFileName, libSHA string, libSize int64, webgpuHSHA string, webgpuHSize int64, wgpuHSHA string, wgpuHSize int64) Package {
+func wgpuPackage(target, archiveName, archiveSHA string, archiveSize int64, libArchivePath, libFileName, libSHA string, libSize int64, webgpuHSHA string, webgpuHSize int64, wgpuHSHA string, wgpuHSize int64, optional bool) Package {
 	dir := strings.ReplaceAll(target, "/", "-")
 	return Package{
 		Component:     ComponentWGPU,
@@ -139,6 +139,7 @@ func wgpuPackage(target, archiveName, archiveSHA string, archiveSize int64, libA
 		InstallSubdir: filepath.ToSlash(filepath.Join(ComponentWGPU, dir)),
 		PrimaryFile:   libFileName,
 		PrimarySHA256: libSHA,
+		Optional:      optional,
 		Archive: Source{
 			URL:    "https://github.com/gfx-rs/wgpu-native/releases/download/" + wgpuVersion + "/" + archiveName,
 			SHA256: archiveSHA,
@@ -222,6 +223,7 @@ var catalog = []Package{
 		wgpuUnixWebgpuHSize,
 		wgpuUnixWgpuHSHA,
 		wgpuUnixWgpuHSize,
+		false,
 	),
 	wgpuPackage(
 		"linux/amd64",
@@ -236,6 +238,7 @@ var catalog = []Package{
 		wgpuUnixWebgpuHSize,
 		wgpuUnixWgpuHSHA,
 		wgpuUnixWgpuHSize,
+		false,
 	),
 	wgpuPackage(
 		"linux/arm64",
@@ -250,6 +253,7 @@ var catalog = []Package{
 		wgpuUnixWebgpuHSize,
 		wgpuUnixWgpuHSHA,
 		wgpuUnixWgpuHSize,
+		false,
 	),
 	wgpuPackage(
 		"windows/amd64",
@@ -264,6 +268,7 @@ var catalog = []Package{
 		wgpuWinWebgpuHSize,
 		wgpuWinWgpuHSHA,
 		wgpuWinWgpuHSize,
+		false,
 	),
 	accessKitUpstreamPackage(
 		"darwin/arm64",

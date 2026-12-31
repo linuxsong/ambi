@@ -29,7 +29,7 @@ var precompiledDXBCModules = []dxbcShaderEntry{
 	{stage: "fragment", entry: "fs_shadow", file: "dxbc/fragment_fs_shadow.dxbc", attrCount: 0},
 	{stage: "vertex", entry: "vs_glyph", file: "dxbc/vertex_vs_glyph.dxbc", attrCount: 3},
 	{stage: "vertex", entry: "vs_grad_mask", file: "dxbc/vertex_vs_grad_mask.dxbc", attrCount: 5},
-	{stage: "vertex", entry: "vs_image", file: "dxbc/vertex_vs_image.dxbc", attrCount: 6},
+	{stage: "vertex", entry: "vs_image", file: "dxbc/vertex_vs_image.dxbc", attrCount: 9},
 	{stage: "vertex", entry: "vs_layer", file: "dxbc/vertex_vs_layer.dxbc", attrCount: 5},
 	{stage: "vertex", entry: "vs_quad", file: "dxbc/vertex_vs_quad.dxbc", attrCount: 6},
 	{stage: "vertex", entry: "vs_shadow", file: "dxbc/vertex_vs_shadow.dxbc", attrCount: 4},

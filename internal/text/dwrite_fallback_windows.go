@@ -31,6 +31,7 @@ const (
 	dwHROK          uintptr = 0
 	dwHRNoInterface uintptr = 0x80004002
 	dwHRPointer     uintptr = 0x80004003
+	dwHRFail        uintptr = 0x80004005
 )
 
 var (
@@ -163,12 +164,23 @@ func newDWTextSourceNative(textUTF16, localeUTF16 []uint16, readingDir uint32) (
 	return mem, nil
 }
 
-func dwTextSourceQueryInterface(this, riid, out uintptr) uintptr {
+var dwTestCallbackHook func(slot int)
+
+func dwTextSourceQueryInterface(this, riid, out uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = dwHRFail
+			reportDWriteFFIPanic(r)
+		}
+	}()
 	if out == 0 {
 		return dwHRPointer
 	}
 	result := (*uintptr)(nativePtr(out))
 	*result = 0
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(0)
+	}
 	if this == 0 || riid == 0 {
 		return dwHRPointer
 	}
@@ -184,7 +196,16 @@ func dwTextSourceQueryInterface(this, riid, out uintptr) uintptr {
 	return dwHROK
 }
 
-func dwTextSourceAddRef(this uintptr) uintptr {
+func dwTextSourceAddRef(this uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 1
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(1)
+	}
 	if this == 0 {
 		return 0
 	}
@@ -192,7 +213,16 @@ func dwTextSourceAddRef(this uintptr) uintptr {
 	return uintptr(dwAtomicAddRef(&obj.refs))
 }
 
-func dwTextSourceRelease(this uintptr) uintptr {
+func dwTextSourceRelease(this uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = 1
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(2)
+	}
 	if this == 0 {
 		return 0
 	}
@@ -212,15 +242,28 @@ func dwTextSourceObj(this, outA, outB uintptr) *dwTextSourceNative {
 	return (*dwTextSourceNative)(nativePtr(this))
 }
 
-func dwTextSourceGetTextAtPosition(this, textPosition, outTextString, outTextLength uintptr) uintptr {
+func dwTextSourceGetTextAtPosition(this, textPosition, outTextString, outTextLength uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = dwHRFail
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if outTextString != 0 {
+		*(*uintptr)(nativePtr(outTextString)) = 0
+	}
+	if outTextLength != 0 {
+		*(*uint32)(nativePtr(outTextLength)) = 0
+	}
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(3)
+	}
 	obj := dwTextSourceObj(this, outTextString, outTextLength)
 	if obj == nil {
 		return dwHRPointer
 	}
 	off, n, ok := dwTextRangeAt(obj.textLen, uint32(textPosition))
 	if !ok {
-		*(*uintptr)(nativePtr(outTextString)) = 0
-		*(*uint32)(nativePtr(outTextLength)) = 0
 		return dwHROK
 	}
 	*(*uintptr)(nativePtr(outTextString)) = this + uintptr(obj.textOff) + uintptr(off)*2
@@ -228,15 +271,28 @@ func dwTextSourceGetTextAtPosition(this, textPosition, outTextString, outTextLen
 	return dwHROK
 }
 
-func dwTextSourceGetTextBeforePosition(this, textPosition, outTextString, outTextLength uintptr) uintptr {
+func dwTextSourceGetTextBeforePosition(this, textPosition, outTextString, outTextLength uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = dwHRFail
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if outTextString != 0 {
+		*(*uintptr)(nativePtr(outTextString)) = 0
+	}
+	if outTextLength != 0 {
+		*(*uint32)(nativePtr(outTextLength)) = 0
+	}
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(4)
+	}
 	obj := dwTextSourceObj(this, outTextString, outTextLength)
 	if obj == nil {
 		return dwHRPointer
 	}
 	n, ok := dwTextRangeBefore(obj.textLen, uint32(textPosition))
 	if !ok {
-		*(*uintptr)(nativePtr(outTextString)) = 0
-		*(*uint32)(nativePtr(outTextLength)) = 0
 		return dwHROK
 	}
 	*(*uintptr)(nativePtr(outTextString)) = this + uintptr(obj.textOff)
@@ -244,7 +300,16 @@ func dwTextSourceGetTextBeforePosition(this, textPosition, outTextString, outTex
 	return dwHROK
 }
 
-func dwTextSourceGetParagraphReadingDirection(this uintptr) uintptr {
+func dwTextSourceGetParagraphReadingDirection(this uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = uintptr(dwReadingDirectionLeftToRight)
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(5)
+	}
 	if this == 0 {
 		return uintptr(dwReadingDirectionLeftToRight)
 	}
@@ -252,7 +317,22 @@ func dwTextSourceGetParagraphReadingDirection(this uintptr) uintptr {
 	return uintptr(obj.readingDir)
 }
 
-func dwTextSourceGetLocaleName(this, textPosition, outTextLength, outLocaleName uintptr) uintptr {
+func dwTextSourceGetLocaleName(this, textPosition, outTextLength, outLocaleName uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = dwHRFail
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if outTextLength != 0 {
+		*(*uint32)(nativePtr(outTextLength)) = 0
+	}
+	if outLocaleName != 0 {
+		*(*uintptr)(nativePtr(outLocaleName)) = 0
+	}
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(6)
+	}
 	obj := dwTextSourceObj(this, outTextLength, outLocaleName)
 	if obj == nil {
 		return dwHRPointer
@@ -262,7 +342,22 @@ func dwTextSourceGetLocaleName(this, textPosition, outTextLength, outLocaleName 
 	return dwHROK
 }
 
-func dwTextSourceGetNumberSubstitution(this, textPosition, outTextLength, outNumberSub uintptr) uintptr {
+func dwTextSourceGetNumberSubstitution(this, textPosition, outTextLength, outNumberSub uintptr) (ret uintptr) {
+	defer func() {
+		if r := recover(); r != nil {
+			ret = dwHRFail
+			reportDWriteFFIPanic(r)
+		}
+	}()
+	if outTextLength != 0 {
+		*(*uint32)(nativePtr(outTextLength)) = 0
+	}
+	if outNumberSub != 0 {
+		*(*uintptr)(nativePtr(outNumberSub)) = 0
+	}
+	if dwTestCallbackHook != nil {
+		dwTestCallbackHook(7)
+	}
 	obj := dwTextSourceObj(this, outTextLength, outNumberSub)
 	if obj == nil {
 		return dwHRPointer

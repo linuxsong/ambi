@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,7 +27,7 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err := json.Unmarshal(metadata, &build); err != nil {
 		return fmt.Errorf("read Go build metadata for %s: %w", bin, err)
 	}
-	roots, err := moduleRoots(pkg, env)
+	roots, err := moduleRoots(pkg, env, s.buildTags)
 	if err != nil {
 		return err
 	}
@@ -48,8 +49,12 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err != nil {
 		return fmt.Errorf("read ambi third-party notices: %w", err)
 	}
+	includeWGPU := s.includeWGPU()
 	includeAccessKit := s.AccessKit != "" && !s.WithoutAccessKit
 	base := productionNotices(source)
+	if !includeWGPU {
+		base = omitNoticeSection(base, "wgpu-native")
+	}
 	if !includeAccessKit {
 		base = omitNoticeSection(base, "AccessKit")
 	}
@@ -97,12 +102,14 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 			return fmt.Errorf("linked Go module %s has no license file in %q", label, root)
 		}
 	}
-	wgpuNoticeDir := noticeSourceDir(s.wgpuDir, s.WGPU)
-	if err := appendNotice(&notices, "wgpu-native", wgpuNoticeDir, "LICENSE.MIT", "LICENSE.APACHE"); err != nil {
-		return err
+	if includeWGPU {
+		wgpuNoticeDir := noticeSourceDir(s.wgpuDir, s.WGPU)
+		if err := appendNotice(&notices, "wgpu-native", wgpuNoticeDir, "LICENSE.MIT", "LICENSE.APACHE"); err != nil {
+			return err
+		}
 	}
 	if s.Target == "windows/amd64" {
-		if !bytes.Contains(notices.Bytes(), []byte("GCC-exception-3.1")) {
+		if includeWGPU && !hasWindowsToolchainNotice(base, "wgpu_native.dll") {
 			notices.WriteString(windowsToolchainNotice)
 			notices.WriteString("\n")
 		}
@@ -118,12 +125,36 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 		if err := appendNotice(&notices, "AccessKit", accessKitNoticeDir, "LICENSE-MIT", "LICENSE-APACHE", "LICENSE.chromium"); err != nil {
 			return err
 		}
+		if s.Target == "windows/amd64" && !hasWindowsToolchainNotice(base, "accesskit.dll") {
+			notices.WriteString(windowsAccessKitToolchainNotice)
+			notices.WriteString("\n")
+		}
 	}
 	if s.WPE != "" {
 		return errWPEBundlingDisabled
 	}
 	s.notices = notices.Bytes()
 	return nil
+}
+
+func hasWindowsToolchainNotice(notices []byte, libName string) bool {
+	// Scope checks to individual "## " sections so a notice from another
+	// bundled DLL or an abbreviated attribution without full ZPL-2.1 terms
+	// and copyright cannot mask a missing notice for libName.
+	notices = bytes.ReplaceAll(notices, []byte("\r\n"), []byte("\n"))
+	if bytes.HasPrefix(notices, []byte("## ")) {
+		notices = notices[len("## "):]
+	}
+	for section := range bytes.SplitSeq(notices, []byte("\n## ")) {
+		if bytes.Contains(section, []byte(libName)) &&
+			bytes.Contains(section, []byte("GCC-exception-3.1")) &&
+			bytes.Contains(section, []byte("Zope Public License (ZPL) Version 2.1")) &&
+			bytes.Contains(section, []byte("Copyright (c) 2009 - 2013 by the mingw-w64 project")) &&
+			bytes.Contains(section, []byte("Disclaimer:")) {
+			return true
+		}
+	}
+	return false
 }
 
 func noticeSourceDir(preferred, filePath string) string {
@@ -213,8 +244,11 @@ func omitNoticeSection(source []byte, heading string) []byte {
 	return out
 }
 
-func moduleRoots(pkg string, env []string) (map[string]string, error) {
-	cmd := exec.Command("go", "list", "-deps", "-json=ImportPath,Dir,Module", pkg)
+func moduleRoots(pkg string, env, buildTags []string) (map[string]string, error) {
+	args := []string{"list", "-deps"}
+	args = appendBuildTagsArg(args, buildTags)
+	args = append(args, "-json=ImportPath,Dir,Module", pkg)
+	cmd := exec.CommandContext(context.Background(), "go", args...)
 	cmd.Env, cmd.Stderr = env, os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

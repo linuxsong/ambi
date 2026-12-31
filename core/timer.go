@@ -21,7 +21,15 @@ const (
 	internalTimerEdgeScroll
 	internalTimerCaretBlink
 	internalTimerTextSelect
+	internalTimerAnimSettle
 )
+
+const (
+	internalTimerMetaColorNonLoop  uint8 = 1 << 0
+	internalTimerMetaAnimDelayWake uint8 = 1 << 1
+)
+
+const animDelayWakeTimerKey uint64 = 1 << 63
 
 type timerLimitMask uint8
 
@@ -91,6 +99,10 @@ func (cx *Cx) After(d time.Duration, fn func(*Cx)) TimerHandle {
 		}
 		p = cx.win.pipeline
 	}
+	if cx.isExpired() {
+		checkTransientCtxAppSafe(app, "Cx.After")
+		return TimerHandle{}
+	}
 	checkWindowStateWriteAllowed(app, p, "Cx.After")
 	if cx.win == nil {
 		if app != nil {
@@ -113,6 +125,15 @@ func (cx *Cx) After(d time.Duration, fn func(*Cx)) TimerHandle {
 }
 
 func resolveTimerOwner(cx *Cx, w *Window) (NodeID, bool) {
+	if cx == nil {
+		return 0, false
+	}
+	if cx.liveness != nil {
+		if cx.isExpired() {
+			checkTransientCtxAppSafe(cx.effectiveApp(), "Cx.After")
+		}
+		return 0, false
+	}
 	if cx.scope == nil {
 		return 0, true
 	}
@@ -149,9 +170,14 @@ type internalTimerEntry struct {
 	gen         uint64
 	at          time.Time
 	kind        internalTimerKind
+	meta        uint8
 	key         uint64
 	ownerNodeID NodeID
 	fn          func(*Window)
+}
+
+func (e internalTimerEntry) isAnimDelayWake() bool {
+	return e.kind == internalTimerMotion && e.meta&internalTimerMetaAnimDelayWake != 0
 }
 
 func internalTimerEntryLess(a, b internalTimerEntry) bool {
@@ -175,9 +201,12 @@ const (
 type timerQueue struct {
 	win *Window
 
-	// UI-thread-exclusive min-heaps (user and internal) and drain guard.
+	// UI-thread-exclusive min-heaps (user and internal), deferred overflow queues, and drain guard.
 	entries              []timerEntry
 	internalEntries      []internalTimerEntry
+	pendingAnimSettles   []internalTimerEntry
+	pendingSettlesHead   int
+	pendingMotionWake    func(*Window)
 	nextID               uint64
 	draining             bool
 	drainNow             time.Time
@@ -236,38 +265,36 @@ func (q *timerQueue) schedule(w *Window, at time.Time, ownerNodeID NodeID, fn fu
 // scheduleInternalTimer schedules or re-arms in place the internal timer keyed
 // by (kind, key), returning the monotonically increasing generation token.
 func (q *timerQueue) scheduleInternalTimer(w *Window, kind internalTimerKind, key uint64, at time.Time, ownerNodeID NodeID, fn func(*Window)) uint64 {
+	return q.scheduleInternalTimerWithMeta(w, kind, key, at, ownerNodeID, 0, fn)
+}
+
+func (q *timerQueue) scheduleInternalTimerWithMeta(w *Window, kind internalTimerKind, key uint64, at time.Time, ownerNodeID NodeID, meta uint8, fn func(*Window)) uint64 {
 	q.win = w
 	prevAt, hadPrev := q.peekNextAt()
 	q.nextID++
 	id := q.nextID
+	entry := internalTimerEntry{
+		id:          id,
+		gen:         id,
+		at:          at,
+		kind:        kind,
+		meta:        meta,
+		key:         key,
+		ownerNodeID: ownerNodeID,
+		fn:          fn,
+	}
 	for i := range q.internalEntries {
 		if q.internalEntries[i].kind != kind || q.internalEntries[i].key != key {
 			continue
 		}
-		q.internalEntries[i] = internalTimerEntry{
-			id:          id,
-			gen:         id,
-			at:          at,
-			kind:        kind,
-			key:         key,
-			ownerNodeID: ownerNodeID,
-			fn:          fn,
-		}
+		q.internalEntries[i] = entry
 		if !q.siftDownInternal(i) {
 			q.siftUpInternal(i)
 		}
 		q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 		return id
 	}
-	q.internalEntries = append(q.internalEntries, internalTimerEntry{
-		id:          id,
-		gen:         id,
-		at:          at,
-		kind:        kind,
-		key:         key,
-		ownerNodeID: ownerNodeID,
-		fn:          fn,
-	})
+	q.internalEntries = append(q.internalEntries, entry)
 	q.siftUpInternal(len(q.internalEntries) - 1)
 	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 	return id
@@ -391,6 +418,24 @@ func (q *timerQueue) siftDownInternal(i int) bool {
 	return i > start
 }
 
+func (q *timerQueue) compactPendingAnimSettles() {
+	for q.pendingSettlesHead < len(q.pendingAnimSettles) && q.pendingAnimSettles[q.pendingSettlesHead].fn == nil {
+		q.pendingSettlesHead++
+	}
+	if q.pendingSettlesHead >= len(q.pendingAnimSettles) {
+		clear(q.pendingAnimSettles)
+		q.pendingAnimSettles = q.pendingAnimSettles[:0]
+		q.pendingSettlesHead = 0
+		return
+	}
+	if q.pendingSettlesHead > 0 && q.pendingSettlesHead*2 >= len(q.pendingAnimSettles) {
+		rem := copy(q.pendingAnimSettles, q.pendingAnimSettles[q.pendingSettlesHead:])
+		clear(q.pendingAnimSettles[rem:])
+		q.pendingAnimSettles = q.pendingAnimSettles[:rem]
+		q.pendingSettlesHead = 0
+	}
+}
+
 func (q *timerQueue) cancelByID(id uint64) {
 	for i := range q.entries {
 		if q.entries[i].id != id {
@@ -412,6 +457,17 @@ func (q *timerQueue) cancelInternalTimer(kind internalTimerKind, key uint64) boo
 		q.removeInternalAt(i)
 		q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 		return true
+	}
+	if kind != internalTimerAnimSettle {
+		return false
+	}
+	for i := q.pendingSettlesHead; i < len(q.pendingAnimSettles); i++ {
+		e := q.pendingAnimSettles[i]
+		if e.kind == kind && e.key == key && e.fn != nil {
+			q.pendingAnimSettles[i] = internalTimerEntry{}
+			q.compactPendingAnimSettles()
+			return true
+		}
 	}
 	return false
 }
@@ -461,23 +517,27 @@ func (q *timerQueue) cancelByOwner(owner NodeID) {
 	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
 }
 
-func (q *timerQueue) cancelInternalByOwner(owner NodeID) {
-	if owner == 0 || len(q.internalEntries) == 0 {
-		return
+func (q *timerQueue) cancelInternalByOwnerFromHeap(owner NodeID, cancelled []func(*Window)) []func(*Window) {
+	if len(q.internalEntries) == 0 {
+		return cancelled
 	}
 	prevAt, hadPrev := q.peekNextAt()
 	kept := 0
 	for i := range q.internalEntries {
-		if q.internalEntries[i].ownerNodeID == owner {
+		e := q.internalEntries[i]
+		if e.ownerNodeID == owner {
+			if e.kind == internalTimerAnimSettle && e.fn != nil {
+				cancelled = append(cancelled, e.fn)
+			}
 			continue
 		}
 		if kept != i {
-			q.internalEntries[kept] = q.internalEntries[i]
+			q.internalEntries[kept] = e
 		}
 		kept++
 	}
 	if kept == len(q.internalEntries) {
-		return
+		return cancelled
 	}
 	clear(q.internalEntries[kept:])
 	q.internalEntries = q.internalEntries[:kept]
@@ -485,6 +545,28 @@ func (q *timerQueue) cancelInternalByOwner(owner NodeID) {
 		q.siftDownInternal(i)
 	}
 	q.syncWallTimerIfHeadChanged(prevAt, hadPrev)
+	return cancelled
+}
+
+func (q *timerQueue) cancelInternalByOwner(owner NodeID) {
+	if owner == 0 {
+		return
+	}
+	cancelled := q.cancelInternalByOwnerFromHeap(owner, nil)
+	for i := q.pendingSettlesHead; i < len(q.pendingAnimSettles); i++ {
+		e := q.pendingAnimSettles[i]
+		if e.ownerNodeID != owner {
+			continue
+		}
+		if e.kind == internalTimerAnimSettle && e.fn != nil {
+			cancelled = append(cancelled, e.fn)
+		}
+		q.pendingAnimSettles[i] = internalTimerEntry{}
+	}
+	q.compactPendingAnimSettles()
+	for _, fn := range cancelled {
+		fn(nil)
+	}
 }
 
 func (q *timerQueue) discardDue(limitNow time.Time) {
@@ -501,20 +583,29 @@ func (q *timerQueue) discardDue(limitNow time.Time) {
 func (q *timerQueue) discardInternalDue(limitNow time.Time) {
 	dropped := false
 	for len(q.internalEntries) > 0 && !q.internalEntries[0].at.After(limitNow) {
-		q.popInternal()
+		e := q.popInternal()
 		dropped = true
+		if e.isAnimDelayWake() {
+			q.pendingMotionWake = e.fn
+		} else if e.kind == internalTimerAnimSettle && e.fn != nil {
+			q.pendingAnimSettles = append(q.pendingAnimSettles, e)
+		}
 	}
 	if dropped {
 		q.syncWallTimer()
 	}
 }
 
-func (q *timerQueue) discardDueByMask(limitNow time.Time, mask timerLimitMask) {
+func (w *Window) discardDueByMask(limitNow time.Time, mask timerLimitMask) {
 	if mask&timerLimitUser != 0 {
-		q.discardDue(limitNow)
+		w.timers.discardDue(limitNow)
 	}
 	if mask&timerLimitInternal != 0 {
-		q.discardInternalDue(limitNow)
+		w.recoverScrollbarIdleTimer(limitNow)
+		w.timers.discardInternalDue(limitNow)
+		if w.input.editable.drag.active {
+			w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
+		}
 	}
 }
 
@@ -543,6 +634,12 @@ func (q *timerQueue) syncWallTimer() {
 		return
 	}
 	nextAt, ok := q.peekNextAt()
+	if w.hasPendingDeferredTimerWork() {
+		now := w.currentNow()
+		if !ok || nextAt.After(now) {
+			nextAt, ok = now, true
+		}
+	}
 	if !ok {
 		q.mu.Lock()
 		if q.wallTimer != nil {
@@ -599,12 +696,34 @@ func (q *timerQueue) closeAll() {
 	q.wallEpoch++
 	q.mu.Unlock()
 
+	var cancelled []func(*Window)
+	for i := range q.internalEntries {
+		e := q.internalEntries[i]
+		if e.kind == internalTimerAnimSettle && e.fn != nil {
+			cancelled = append(cancelled, e.fn)
+		}
+	}
+	for i := q.pendingSettlesHead; i < len(q.pendingAnimSettles); i++ {
+		e := q.pendingAnimSettles[i]
+		if e.kind == internalTimerAnimSettle && e.fn != nil {
+			cancelled = append(cancelled, e.fn)
+		}
+	}
+
 	clear(q.entries)
 	q.entries = nil
 	clear(q.internalEntries)
 	q.internalEntries = nil
+	clear(q.pendingAnimSettles)
+	q.pendingAnimSettles = nil
+	q.pendingSettlesHead = 0
+	q.pendingMotionWake = nil
 	q.lastWallHitLimitAt = time.Time{}
 	q.lastWallHitLimitMask = 0
+
+	for _, fn := range cancelled {
+		fn(nil)
+	}
 }
 
 func (q *timerQueue) isCurrentWallEpoch(epoch uint64) bool {
@@ -655,6 +774,68 @@ func (w *Window) hasDueTimersNow() bool {
 	return ok && !nextAt.After(w.currentNow())
 }
 
+func (w *Window) hasPendingDeferredTimerWork() bool {
+	if w == nil || w.closed || w.pipeline == nil {
+		return false
+	}
+	if !w.hidden && w.timers.pendingMotionWake != nil {
+		return true
+	}
+	for i := w.timers.pendingSettlesHead; i < len(w.timers.pendingAnimSettles); i++ {
+		if w.timers.pendingAnimSettles[i].fn != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Window) hasDueOrPendingTimerWork() bool {
+	return w.hasDueTimersNow() || w.hasPendingDeferredTimerWork()
+}
+
+func (w *Window) cancelAnimDelayWake() {
+	if w == nil {
+		return
+	}
+	w.timers.pendingMotionWake = nil
+	w.timers.cancelInternalTimer(internalTimerMotion, animDelayWakeTimerKey)
+}
+
+func (w *Window) syncDelayWakeTimer() {
+	if w == nil {
+		return
+	}
+	if w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
+		w.cancelAnimDelayWake()
+		return
+	}
+	nextAt := w.pipeline.tree.earliestVisibleDelayWake()
+	if nextAt.IsZero() {
+		w.cancelAnimDelayWake()
+		return
+	}
+	w.timers.scheduleInternalTimerWithMeta(
+		w,
+		internalTimerMotion,
+		animDelayWakeTimerKey,
+		nextAt,
+		0,
+		internalTimerMetaAnimDelayWake,
+		onAnimDelayWakeFired,
+	)
+}
+
+func onAnimDelayWakeFired(w *Window) {
+	if w == nil || w.closed || w.hidden || w.pipeline == nil || w.pipeline.tree == nil {
+		return
+	}
+	fired := w.pipeline.tree.flushDueDelayWakes(w.currentNow(), false)
+	w.syncDelayWakeTimer()
+	if fired {
+		w.wakeIfNeedsNextFrame()
+	}
+}
+
 func (w *Window) runWallTimerCallback(epoch uint64) {
 	if w == nil || w.closed || w.app == nil || !w.app.isAlive() || w.pipeline == nil || w.pipeline.manualClock {
 		return
@@ -668,7 +849,11 @@ func (w *Window) runWallTimerCallback(epoch uint64) {
 
 	budgets := defaultTurnTimerBudgets()
 	limitNow := w.currentNow()
-	if hitMask := w.drainDueTimers(limitNow, &budgets); hitMask != 0 {
+	hitMask := w.drainPendingDeferredTimerWork(limitNow, &budgets)
+	if hitMask == 0 && !w.closed && w.app.isAlive() && w.hasDueTimersNow() {
+		hitMask = w.drainDueTimers(limitNow, &budgets)
+	}
+	if hitMask != 0 {
 		w.timers.lastWallHitLimitAt = limitNow
 		w.timers.lastWallHitLimitMask = hitMask
 	}
@@ -713,6 +898,66 @@ func (w *Window) buildTimerCallbackCx(entry timerEntry) (*Cx, bool) {
 	return &cbCx, true
 }
 
+func (w *Window) drainPendingDeferredTimerWork(limitNow time.Time, budgets *timerBudgets) (hitMask timerLimitMask) {
+	if w == nil || w.closed || w.pipeline == nil || w.timers.draining || !w.hasPendingDeferredTimerWork() {
+		return 0
+	}
+	if budgets == nil {
+		def := defaultTurnTimerBudgets()
+		budgets = &def
+	}
+	w.timers.draining = true
+	w.timers.drainNow = limitNow
+	completed := false
+	defer func() {
+		w.timers.compactPendingAnimSettles()
+		w.timers.draining = false
+		w.timers.drainNow = time.Time{}
+		w.timers.syncWallTimer()
+		if w.app != nil {
+			if completed {
+				w.app.flushDirtyCursors()
+			} else {
+				w.app.wakeWindowsWithPendingSideEffectsSafe()
+			}
+		}
+	}()
+	w.app.withPhase(phaseDraining, func() {
+		if !w.hidden && w.timers.pendingMotionWake != nil {
+			fn := w.timers.pendingMotionWake
+			w.timers.pendingMotionWake = nil
+			fn(w)
+		}
+		w.drainPendingAnimSettleLoop(budgets, &hitMask)
+	})
+	completed = true
+	return hitMask
+}
+
+func (w *Window) drainPendingAnimSettleLoop(budgets *timerBudgets, hitMask *timerLimitMask) {
+	for !w.closed && w.app.isAlive() && w.pipeline != nil && w.timers.pendingSettlesHead < len(w.timers.pendingAnimSettles) {
+		idx := w.timers.pendingSettlesHead
+		entry := w.timers.pendingAnimSettles[idx]
+		if entry.fn == nil {
+			w.timers.pendingSettlesHead++
+			continue
+		}
+		if budgets.internal <= 0 {
+			*hitMask |= timerLimitInternal
+			w.reportWindowError(errTimerLimitExceeded)
+			return
+		}
+		budgets.internal--
+		w.timers.pendingAnimSettles[idx] = internalTimerEntry{}
+		w.timers.pendingSettlesHead++
+		if !w.isInternalTimerOwnerLive(entry.ownerNodeID) {
+			continue
+		}
+		entry.fn(w)
+	}
+	w.timers.compactPendingAnimSettles()
+}
+
 func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitMask timerLimitMask) {
 	if w == nil || w.closed || w.pipeline == nil || w.timers.draining {
 		return 0
@@ -729,7 +974,7 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 	completed := false
 	defer func() {
 		if hitMask != 0 && !w.closed {
-			w.timers.discardDueByMask(limitNow, hitMask)
+			w.discardDueByMask(limitNow, hitMask)
 		}
 		w.timers.draining = false
 		w.timers.drainNow = time.Time{}
@@ -743,44 +988,65 @@ func (w *Window) drainDueTimers(limitNow time.Time, budgets *timerBudgets) (hitM
 		}
 	}()
 	w.app.withPhase(phaseDraining, func() {
+		dedicatedWakesRun := 0
 		for !w.closed && w.app.isAlive() && w.pipeline != nil {
 			switch w.timers.nextEligibleDue(limitNow, hitMask) {
 			case dueTimerNone:
 				return
 			case dueTimerUser:
-				if budgets.user <= 0 {
-					hitMask |= timerLimitUser
-					w.timers.discardDue(limitNow)
-					w.reportWindowError(errTimerLimitExceeded)
-					continue
-				}
-				budgets.user--
-				entry := w.timers.pop()
-				cbCx, ok := w.buildTimerCallbackCx(entry)
-				if !ok || entry.fn == nil {
-					continue
-				}
-				entry.fn(cbCx)
+				w.drainOneUserTimer(limitNow, budgets, &hitMask)
 			case dueTimerInternal:
-				if budgets.internal <= 0 {
-					hitMask |= timerLimitInternal
-					w.recoverScrollbarIdleTimer(limitNow)
-					w.timers.discardInternalDue(limitNow)
-					if w.input.editable.drag.active {
-						w.input.rearmEditableEdgeScrollAfterDiscard(limitNow)
-					}
-					w.reportWindowError(errTimerLimitExceeded)
-					continue
-				}
-				budgets.internal--
-				entry := w.timers.popInternal()
-				if entry.fn == nil || !w.isInternalTimerOwnerLive(entry.ownerNodeID) {
-					continue
-				}
-				entry.fn(w)
+				w.drainOneInternalTimer(limitNow, budgets, &hitMask, &dedicatedWakesRun)
 			}
 		}
 	})
 	completed = true
 	return hitMask
+}
+
+func (w *Window) drainOneUserTimer(limitNow time.Time, budgets *timerBudgets, hitMask *timerLimitMask) {
+	if budgets.user <= 0 {
+		*hitMask |= timerLimitUser
+		w.timers.discardDue(limitNow)
+		w.reportWindowError(errTimerLimitExceeded)
+		return
+	}
+	budgets.user--
+	entry := w.timers.pop()
+	cbCx, ok := w.buildTimerCallbackCx(entry)
+	if !ok || entry.fn == nil {
+		return
+	}
+	entry.fn(cbCx)
+}
+
+func (w *Window) drainOneInternalTimer(limitNow time.Time, budgets *timerBudgets, hitMask *timerLimitMask, dedicatedWakesRun *int) {
+	isDedicated := w.timers.internalEntries[0].isAnimDelayWake()
+	if isDedicated {
+		entry := w.timers.popInternal()
+		if w.hidden {
+			return
+		}
+		if *dedicatedWakesRun > 0 {
+			w.timers.pendingMotionWake = entry.fn
+			return
+		}
+		*dedicatedWakesRun++
+		if entry.fn != nil && w.isInternalTimerOwnerLive(entry.ownerNodeID) {
+			entry.fn(w)
+		}
+		return
+	}
+	if budgets.internal <= 0 {
+		*hitMask |= timerLimitInternal
+		w.discardDueByMask(limitNow, timerLimitInternal)
+		w.reportWindowError(errTimerLimitExceeded)
+		return
+	}
+	budgets.internal--
+	entry := w.timers.popInternal()
+	if entry.fn == nil || !w.isInternalTimerOwnerLive(entry.ownerNodeID) {
+		return
+	}
+	entry.fn(w)
 }

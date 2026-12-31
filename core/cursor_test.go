@@ -26,7 +26,6 @@ func (f *fakeCursorPlat) Size() (width, height, scale float32)   { return f.widt
 func (f *fakeCursorPlat) SetTitle(title string)                  { f.title = title }
 func (f *fakeCursorPlat) RequestFrame()                          {}
 func (f *fakeCursorPlat) SetTextInput(*platform.TextInput)       {}
-func (f *fakeCursorPlat) CommitsCompositionOnBlur() bool         { return false }
 func (f *fakeCursorPlat) SetKeyCapture(bool)                     {}
 func (f *fakeCursorPlat) PublishesAccessibility() bool           { return false }
 func (f *fakeCursorPlat) SetAccessibility(*platform.AXNode)      {}
@@ -634,7 +633,7 @@ func TestCursorFoldEquivalentDifferentialAndStackCap(t *testing.T) {
 			origFlags := target.flags
 			for _, cb := range combos {
 				target.flags = (origFlags &^ (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging | flagDisabled)) | cb.flags
-				desired := computeCursorDesiredFlags(target, cb.effDisabled, cb.ctxHidden, cb.assumeHover)
+				desired := computeCursorDesiredFlags(target, cb.effDisabled, cb.ctxHidden, 0, cb.assumeHover)
 				var ref resolvedStyle
 				foldNodeCoreAndStates(target, desired, &ref)
 				if desired&transientPointerStateFlags != 0 && ref.set[0]&sDisplay != 0 && ref.hidden {
@@ -652,7 +651,7 @@ func TestCursorFoldEquivalentDifferentialAndStackCap(t *testing.T) {
 				}
 				wantOwnHid := ref.set[0]&sDisplay != 0 && ref.hidden
 
-				gotC, gotHasC, gotOwnHid := foldNodeCursorOnly(target, cb.effDisabled, cb.ctxHidden, cb.assumeHover)
+				gotC, gotHasC, gotOwnHid := foldNodeCursorOnly(target, cb.effDisabled, cb.ctxHidden, 0, cb.assumeHover)
 				if gotC != wantC || gotHasC != wantHasC || gotOwnHid != wantOwnHid {
 					t.Fatalf("differential mismatch on node %d combo %+v: got=(%v,%v,%v) want=(%v,%v,%v)",
 						target.id, cb, gotC, gotHasC, gotOwnHid, wantC, wantHasC, wantOwnHid)
@@ -1815,18 +1814,18 @@ func TestCursorFSMReentryCrossWindowAndAllSafeExits(t *testing.T) {
 
 		// StyleChain length 0 (cold != nil, s0 == nil), 1 (s1 == nil), 2 (more == nil) and cold == nil.
 		nNoCold := &RenderNode{}
-		_, _, _ = foldNodeCursorOnly(nNoCold, false, false, true)
+		_, _, _ = foldNodeCursorOnly(nNoCold, false, false, 0, true)
 		nEmptyChain := &RenderNode{cold: &nodeCold{}}
-		_, _, _ = foldNodeCursorOnly(nEmptyChain, false, false, true)
+		_, _, _ = foldNodeCursorOnly(nEmptyChain, false, false, 0, true)
 		sOne := NewStyle().Hover(NewStyle().Cursor(CursorPointer).Build()).Build()
 		sTwo := NewStyle().Active(NewStyle().Cursor(CursorGrab).Build()).Build()
 		nChain1 := &RenderNode{cold: &nodeCold{}}
 		nChain1.cold.styleChain.appendStyle(sOne)
-		_, _, _ = foldNodeCursorOnly(nChain1, false, false, true)
+		_, _, _ = foldNodeCursorOnly(nChain1, false, false, 0, true)
 		nChain2 := &RenderNode{cold: &nodeCold{}}
 		nChain2.cold.styleChain.appendStyle(sOne)
 		nChain2.cold.styleChain.appendStyle(sTwo)
-		_, _, _ = foldNodeCursorOnly(nChain2, false, false, true)
+		_, _, _ = foldNodeCursorOnly(nChain2, false, false, 0, true)
 
 		// Exact 8-pass flush finishing clean on pass 8 (loop ends with !w.cursor.dirty).
 		hc8 := newHeadlessCore(corebridge.HeadlessConfig{
@@ -2537,5 +2536,173 @@ func TestCursorTextLinkHoverActiveDirtyAndCursorSync(t *testing.T) {
 		linkNode.flags &^= flagOwnDisabled | flagDisabled
 		w.input.syncInteractionFlags(linkNode.id)
 		w.app.flushDirtyCursors()
+	})
+}
+
+func TestCursorInteractionScopeInheritanceAndOverlayBoundary(t *testing.T) {
+	scopeRef := NewRef()
+	childRef := NewRef()
+	hideOnFocusRef := NewRef()
+	ovChildRef := NewRef()
+	hoverScopeRef := NewRef()
+	hoverChildRef := NewRef()
+
+	childStyle := NewStyle().Width(60).Height(20).
+		Focus(NewStyle().Cursor(CursorPointer).Build()).
+		Active(NewStyle().Cursor(CursorGrabbing).Build()).
+		Dragging(NewStyle().Cursor(CursorGrab).Build()).
+		Build()
+	hideOnFocusStyle := NewStyle().Width(60).Height(20).Cursor(CursorText).
+		Focus(NewStyle().Hidden(true).Build()).
+		Build()
+	hoverChildStyle := NewStyle().Width(60).Height(20).
+		Hover(NewStyle().Cursor(CursorResizeNS).Build()).
+		Build()
+
+	hc := newPointerTestHeadless(t, Column(
+		Div().Ref(scopeRef).Focusable(true).InteractionScope(true).Style(NewStyle().Width(100).Height(60).Build()).Children(
+			Div().Ref(childRef).InheritInteractionState(true).Style(childStyle),
+			Func(func(*Cx) Element {
+				return Div().Ref(hideOnFocusRef).InheritInteractionState(true).Style(hideOnFocusStyle)
+			}),
+			Overlay(OverlaySpec{
+				Position: &Point{X: 110, Y: 0},
+				Content: func(*Cx) Element {
+					return Div().Ref(ovChildRef).InheritInteractionState(true).Style(childStyle)
+				},
+			}),
+		),
+		Div().Ref(hoverScopeRef).InteractionScope(true).Style(NewStyle().Width(100).Height(30).Build()).Child(
+			Div().Ref(hoverChildRef).InheritInteractionState(true).Style(hoverChildStyle),
+		),
+	), 200, 120)
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	scopeNode := tree.arena.resolve(scopeRef.NodeID())
+	childNode := tree.arena.resolve(childRef.NodeID())
+	hideNode := tree.arena.resolve(hideOnFocusRef.NodeID())
+	ovChildNode := tree.arena.resolve(ovChildRef.NodeID())
+	hoverChildNode := tree.arena.resolve(hoverChildRef.NodeID())
+
+	// Baseline unfocused state.
+	if c, ok := resolveCursorFromNode(tree, childNode, false); !ok || c != CursorDefault {
+		t.Fatalf("unfocused child cursor=(%v,%v), want (Default,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, hideNode, false); !ok || c != CursorText {
+		t.Fatalf("unfocused hideOnFocus cursor=(%v,%v), want (Text,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, ovChildNode, false); !ok || c != CursorDefault {
+		t.Fatalf("unfocused overlay child cursor=(%v,%v), want (Default,true)", c, ok)
+	}
+
+	// Focus InteractionScope host synchronously (via pointer press before Frame) so scopeNode has flagHasFocus
+	// while descendants have not yet re-resolved dynStyle: exercises uncached foldNodeCursorOnly path.
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: Point{X: 80, Y: 5}})
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Button: PointerButtonPrimary, Position: Point{X: 80, Y: 5}})
+	if scopeNode.flags&flagHasFocus == 0 {
+		t.Fatal("expected pointer click to focus InteractionScope host synchronously")
+	}
+	if c, ok := resolveCursorFromNode(tree, childNode, false); !ok || c != CursorPointer {
+		t.Fatalf("pre-Frame focused InteractionScope child cursor=(%v,%v), want (Pointer,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, hideNode, false); !ok || c != CursorDefault {
+		t.Fatalf("pre-Frame focused InteractionScope Focus(Hidden(true)) child cursor=(%v,%v), want (Default,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, ovChildNode, false); !ok || c != CursorDefault {
+		t.Fatalf("overlay boundary leaked InteractionScope focus cursor: got (%v,%v), want (Default,true)", c, ok)
+	}
+
+	hc.Frame()
+	if c, ok := resolveCursorFromNode(tree, childNode, false); !ok || c != CursorPointer {
+		t.Fatalf("post-Frame focused InteractionScope child cursor=(%v,%v), want (Pointer,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, hideNode, false); !ok || c != CursorDefault {
+		t.Fatalf("post-Frame focused InteractionScope Focus(Hidden(true)) child cursor=(%v,%v), want (Default,true)", c, ok)
+	}
+	if c, ok := resolveCursorFromNode(tree, ovChildNode, false); !ok || c != CursorDefault {
+		t.Fatalf("post-Frame overlay boundary leaked InteractionScope focus cursor: got (%v,%v), want (Default,true)", c, ok)
+	}
+
+	// Active & Dragging states on InteractionScope host propagate into InheritInteractionState child.
+	scopeNode.flags |= flagHasActive
+	if c, ok := resolveCursorFromNode(tree, childNode, false); !ok || c != CursorGrabbing {
+		t.Fatalf("active InteractionScope child cursor=(%v,%v), want (Grabbing,true)", c, ok)
+	}
+	scopeNode.flags &^= flagHasActive
+	scopeNode.flags |= flagHasDragging
+	if c, ok := resolveCursorFromNode(tree, childNode, false); !ok || c != CursorGrab {
+		t.Fatalf("dragging InteractionScope child cursor=(%v,%v), want (Grab,true)", c, ok)
+	}
+	scopeNode.flags &^= flagHasDragging
+
+	// Live hover chain propagates assumeHover through InteractionScope even before flagHasHover commits.
+	if c, ok := resolveCursorFromNode(tree, hoverChildNode, true); !ok || c != CursorResizeNS {
+		t.Fatalf("liveHoverChain InteractionScope child cursor=(%v,%v), want (ResizeNS,true)", c, ok)
+	}
+
+	// Zero heap allocation guard for InteractionScope path.
+	allocs := testing.AllocsPerRun(50, func() {
+		_, _ = resolveCursorFromNode(tree, childNode, true)
+	})
+	if allocs != 0 {
+		t.Fatalf("resolveCursorFromNode with InteractionScope allocs=%v, want 0", allocs)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+
+	// D3612 slow-path boundary (depth = cursorPathStackCap + 1): heap fallback for inhInteract.
+	deepScopeRef := NewRef()
+	deepLeafRef := NewRef()
+	var deepEl Element = Div().Ref(deepLeafRef).InheritInteractionState(true).Style(childStyle)
+	for range cursorPathStackCap {
+		deepEl = Div().Style(NewStyle().Width(40).Height(40).Build()).Child(deepEl)
+	}
+	deepRoot := Div().Ref(deepScopeRef).Focusable(true).InteractionScope(true).Style(NewStyle().Width(40).Height(40).Build()).Child(deepEl)
+	hcDeep := newPointerTestHeadless(t, deepRoot, 60, 60)
+	defer hcDeep.Close()
+	hcDeep.win.requestFocusRef(deepScopeRef)
+	hcDeep.Frame()
+	deepLeaf := hcDeep.win.pipeline.tree.arena.resolve(deepLeafRef.NodeID())
+	if c, ok := resolveCursorFromNode(hcDeep.win.pipeline.tree, deepLeaf, false); !ok || c != CursorPointer {
+		t.Fatalf("deep (cap+1) InteractionScope cursor=(%v,%v), want (Pointer,true)", c, ok)
+	}
+
+	t.Run("root_interaction_scope_flushes_cursor_synchronously", func(t *testing.T) {
+		hoverStyle := NewStyle().Width(60).Height(20).
+			Hover(NewStyle().Cursor(CursorPointer).Build()).
+			Build()
+		hcRoot := newPointerTestHeadless(t,
+			Div().InteractionScope(true).Style(NewStyle().Width(80).Height(40).Build()).Child(
+				Div().InheritInteractionState(true).Style(hoverStyle),
+			),
+			120, 80,
+		)
+		defer hcRoot.Close()
+
+		w := hcRoot.win
+		root := w.pipeline.tree.rootNode()
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 10, Y: 10}})
+		if root.inhDirtyMask()&inhInteraction == 0 {
+			t.Fatalf("expected root inhInteraction dirty after hover, got %#x", root.inhDirtyMask())
+		}
+		if w.cursor.dirty || w.cursor.committed != CursorPointer {
+			t.Fatalf("root InteractionScope PointerMove in: dirty=%v committed=%v, want false/CursorPointer", w.cursor.dirty, w.cursor.committed)
+		}
+
+		w.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 100, Y: 60}})
+		if w.cursor.dirty || w.cursor.committed != CursorDefault {
+			t.Fatalf("root InteractionScope PointerMove out: dirty=%v committed=%v, want false/CursorDefault", w.cursor.dirty, w.cursor.committed)
+		}
+
+		root.addInhDirtyMask(inhTheme)
+		if !w.pipeline.hasUncommittedStructureOrThemeForCursor() {
+			t.Fatal("expected non-inhInteraction dirty bit on root to defer cursor flush")
+		}
+		hcRoot.Frame()
+		if err := hcRoot.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
 	})
 }

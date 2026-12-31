@@ -28,6 +28,7 @@ type surfaceTestHooks struct {
 	afterAcquireDrawable func()
 	beforePresentFinish  func()
 	beforeWaitScheduled  func()
+	createColorSpace     func(name uintptr) uintptr
 }
 
 var testSurfaceHooks atomic.Pointer[surfaceTestHooks]
@@ -54,6 +55,7 @@ type surfaceRes struct {
 	width      uint32
 	height     uint32
 	format     webgpu.TextureFormat
+	colorSpace webgpu.SurfaceColorSpace
 	usage      webgpu.TextureUsage
 	alphaMode  webgpu.AlphaMode
 	currentTex *textureRes // borrowed while currentTex.drawable != 0 && currentTex.surface == s
@@ -192,10 +194,50 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 	if _, ok := lookup[*surfaceRes](d, uint64(surface), "SurfaceCapabilities"); !ok {
 		return webgpu.SurfaceCapabilities{}
 	}
-	return webgpu.SurfaceCapabilities{
-		Formats:    []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
-		AlphaModes: []webgpu.AlphaMode{webgpu.AlphaModeAuto, webgpu.AlphaModeOpaque},
+	colorSpaces := []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	if d.rt.cgColorSpaceCreateWithName != nil && d.rt.cgColorSpaceRelease != nil && d.rt.cgColorSpaceDisplayP3 != 0 {
+		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceDisplayP3)
 	}
+	return webgpu.SurfaceCapabilities{
+		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
+		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeAuto, webgpu.AlphaModeOpaque},
+		ColorSpaces: colorSpaces,
+	}
+}
+
+var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
+
+func (d *Device) colorSpaceName(cs webgpu.SurfaceColorSpace) (uintptr, bool) {
+	switch cs {
+	case webgpu.SurfaceColorSpaceSRGB:
+		return d.rt.cgColorSpaceSRGB, d.rt.cgColorSpaceSRGB != 0
+	case webgpu.SurfaceColorSpaceDisplayP3:
+		return d.rt.cgColorSpaceDisplayP3, d.rt.cgColorSpaceDisplayP3 != 0
+	default:
+		return 0, false
+	}
+}
+
+// createLayerColorSpace creates an owned (+1) CGColorSpaceRef before touching
+// CAMetalLayer or surface state. Returning ErrSurfaceConfigRejected prevents
+// nil overwrites and avoids poisoning the shared Device.
+func (d *Device) createLayerColorSpace(cs webgpu.SurfaceColorSpace) (uintptr, error) {
+	name, ok := d.colorSpaceName(cs)
+	if !ok {
+		return 0, fmt.Errorf("%w: metalnative: unsupported or unavailable color space %v", webgpu.ErrSurfaceConfigRejected, cs)
+	}
+	if d.rt.cgColorSpaceCreateWithName == nil || d.rt.cgColorSpaceRelease == nil {
+		return 0, fmt.Errorf("%w: metalnative: CoreGraphics color space API unavailable", webgpu.ErrSurfaceConfigRejected)
+	}
+	createFn := d.rt.cgColorSpaceCreateWithName
+	if h := testSurfaceHooks.Load(); h != nil && h.createColorSpace != nil {
+		createFn = h.createColorSpace
+	}
+	csRef := createFn(name)
+	if csRef == 0 {
+		return 0, fmt.Errorf("%w: metalnative: CGColorSpaceCreateWithName(%v) returned nil", webgpu.ErrSurfaceConfigRejected, cs)
+	}
+	return csRef, nil
 }
 
 func toMetalSurfaceFormat(f webgpu.TextureFormat) (uint64, bool) {
@@ -209,27 +251,53 @@ func toMetalSurfaceFormat(f webgpu.TextureFormat) (uint64, bool) {
 	}
 }
 
+// ConfigureSurface applies cfg without poisoning the shared Device on
+// recoverable color-space rejection. Callers that need the rejection error
+// should use ConfigureSurfaceColor.
 func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
+	_ = d.ConfigureSurfaceColor(surface, cfg)
+}
+
+func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
 	if d == nil {
-		return
+		return webgpu.WrapStage(webgpu.StageSurface, errors.New("metal: nil device"))
 	}
 	d.mu.Lock()
 	if d.unusableLocked() {
+		err := d.unusableSurfaceErr()
 		d.mu.Unlock()
-		return
+		return webgpu.WrapStage(webgpu.StageSurface, err)
+	}
+	d.mu.Unlock()
+
+	csRef, csErr := d.createLayerColorSpace(cfg.ColorSpace)
+	if csErr != nil {
+		// Do not poison the shared Device or overwrite an existing CAMetalLayer colorspace.
+		return csErr
+	}
+	defer d.rt.cgColorSpaceRelease(csRef)
+
+	d.mu.Lock()
+	if d.unusableLocked() {
+		err := d.unusableSurfaceErr()
+		d.mu.Unlock()
+		return webgpu.WrapStage(webgpu.StageSurface, err)
 	}
 	s, ok := lookup[*surfaceRes](d, uint64(surface), "ConfigureSurface")
 	if !ok {
+		err := d.Fault()
 		d.mu.Unlock()
-		return
+		return webgpu.WrapStage(webgpu.StageSurface, err)
 	}
 	mtlFmt, valid := d.validateSurfaceConfigLocked(cfg)
 	if !valid {
+		err := d.Fault()
 		d.mu.Unlock()
-		return
+		return webgpu.WrapStage(webgpu.StageSurface, err)
 	}
 	detached := s.detachCurrentDrawableLocked(d)
 	s.format = cfg.Format
+	s.colorSpace = cfg.ColorSpace
 	s.usage = cfg.Usage
 	s.width = cfg.Width
 	s.height = cfg.Height
@@ -249,7 +317,8 @@ func (d *Device) ConfigureSurface(surface webgpu.Surface, cfg webgpu.SurfaceConf
 	}()
 	detached.release(d.rt)
 	detached = surfaceReleasePair{}
-	d.applyLayerConfig(layer, mtlDev, mtlFmt, cfg)
+	d.applyLayerConfig(layer, mtlDev, mtlFmt, csRef, cfg)
+	return nil
 }
 
 func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (uint64, bool) {
@@ -277,12 +346,13 @@ func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (u
 	return mtlFmt, true
 }
 
-// applyLayerConfig updates only the seven swapchain-owned CAMetalLayer
-// properties inside a CATransaction with implicit actions disabled.
+// applyLayerConfig updates only the eight swapchain-owned CAMetalLayer
+// properties (including colorspace, making this the sole runtime writer) inside
+// a CATransaction with implicit actions disabled.
 // Platform-owned properties (zPosition, cornerRadius, masksToBounds, frame,
-// contentsGravity, presentsWithTransaction, delegate, contentsScale, colorspace)
+// contentsGravity, presentsWithTransaction, delegate, contentsScale)
 // are never written, and AlphaModeAuto leaves opaque untouched.
-func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, cfg webgpu.SurfaceConfiguration) {
+func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, colorSpaceRef uintptr, cfg webgpu.SurfaceConfiguration) {
 	rt := d.rt
 	framebufferOnly := (cfg.Usage & ^webgpu.TextureUsageRenderAttachment) == 0
 	size := cgSize{Width: float64(cfg.Width), Height: float64(cfg.Height)}
@@ -314,6 +384,7 @@ func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, cfg webg
 
 		rt.msgVoidPtr(layer, rt.selSetDevice, mtlDev)
 		rt.msgVoidU64(layer, rt.selSetPixelFormat, mtlFmt)
+		rt.msgVoidPtr(layer, rt.selSetColorspace, colorSpaceRef)
 		rt.msgVoidCGSize(layer, rt.selSetDrawableSize, size)
 		rt.msgVoidU64(layer, rt.selSetMaximumDrawableCount, defaultMaximumDrawableCount)
 		rt.msgVoidBool(layer, rt.selSetDisplaySyncEnabled, true)
@@ -669,16 +740,37 @@ func (d *Device) ReleaseSurface(surface webgpu.Surface) {
 	detached.release(d.rt)
 }
 
+func (d *Device) finishPresentCompleting() {
+	d.present.mu.Lock()
+	d.present.completing--
+	if !d.present.busyLocked() {
+		d.present.cond.Broadcast()
+	}
+	d.present.mu.Unlock()
+}
+
 func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) {
+	var d *Device
+	var completing bool
+	defer func() {
+		if r := recover(); r != nil {
+			platform.FatalFFIPanic(r)
+		}
+		if d != nil {
+			if completing {
+				d.finishPresentCompleting()
+			}
+			d.activeHandlers.Done()
+		}
+	}()
 	if block == nil {
 		return
 	}
 	devID, epoch, seq := block.devID, block.epoch, block.seq
-	d := retainActiveDevice(devID)
+	d = retainActiveDevice(devID)
 	if d == nil {
 		return
 	}
-	defer d.activeHandlers.Done()
 
 	var status uint64
 	var errCode int64
@@ -689,10 +781,14 @@ func onPresentCmdBufCompleted(block *completionBlockLiteral, mtlCmdBuf uintptr) 
 			errCode, errDesc = d.rt.extractCmdBufferError(mtlCmdBuf)
 		}
 	}
-	d.handlePresentCompletion(epoch, seq, status, errCode, errDesc)
+	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, &completing)
 }
 
 func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int64, errDesc string) {
+	d.handlePresentCompletionCore(epoch, seq, status, errCode, errDesc, nil)
+}
+
+func (d *Device) handlePresentCompletionCore(epoch, seq, status uint64, errCode int64, errDesc string, deferCompleting *bool) {
 	d.present.mu.Lock()
 	if d.present.closed || epoch != d.epoch {
 		d.present.mu.Unlock()
@@ -706,18 +802,14 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 	// Keep presentTracker busy until fault latching and native releases finish
 	// so WaitIdle cannot return before completion effects become visible.
 	d.present.completing++
+	if deferCompleting != nil {
+		*deferCompleting = true
+	}
 	d.present.mu.Unlock()
 
-	defer func() {
-		d.rt.release(item.drawable)
-		d.rt.release(item.cb)
-		d.present.mu.Lock()
-		d.present.completing--
-		if !d.present.busyLocked() {
-			d.present.cond.Broadcast()
-		}
-		d.present.mu.Unlock()
-	}()
+	if deferCompleting == nil {
+		defer d.finishPresentCompleting()
+	}
 
 	if h := testSurfaceHooks.Load(); h != nil && h.beforePresentFinish != nil {
 		h.beforePresentFinish()
@@ -733,6 +825,8 @@ func (d *Device) handlePresentCompletion(epoch, seq, status uint64, errCode int6
 		}
 		d.recordCompletionFault(completionFault{stage: stage, errCode: errCode, errDesc: desc})
 	}
+	d.rt.release(item.drawable)
+	d.rt.release(item.cb)
 }
 
 func (d *Device) drainPresent(closing bool) {

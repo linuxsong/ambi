@@ -9,17 +9,18 @@ import (
 
 // TextElement describes a text leaf node produced by Text or Rich.
 type TextElement struct {
-	content   string
-	spans     []TextSpan
-	style     styleChain
-	paint     *PaintBindings
-	ref       *Ref
-	id        string
-	scopeID   string
-	key       string
-	globalKey GlobalKey
-	hasKey    bool
-	private   bool
+	content    string
+	spans      []TextSpan
+	style      styleChain
+	paint      *PaintBindings
+	ref        *Ref
+	id         string
+	scopeID    string
+	key        string
+	globalKey  GlobalKey
+	hasKey     bool
+	private    bool
+	selectable bool
 }
 
 func (*TextElement) isElement() {}
@@ -74,6 +75,17 @@ func (t *TextElement) Private() *TextElement {
 	return t
 }
 
+// Selectable enables standalone read-only text selection on this TextElement.
+// Inside an enclosing SelectionScope (without SelectionExcluded) it participates
+// in the enclosing scope. Nil-receiver safe.
+func (t *TextElement) Selectable() *TextElement {
+	if t == nil {
+		return nil
+	}
+	t.selectable = true
+	return t
+}
+
 // ID sets the explicit external node ID of this text element.
 func (t *TextElement) ID(id string) *TextElement {
 	if t == nil {
@@ -124,12 +136,42 @@ func normalizeScale(scale float32) float32 {
 	return scale
 }
 
-func (tc *textCold) buildTextStyle(scale float32, rtl bool) text.Style {
-	scale = normalizeScale(scale)
-	fontSize := tc.fontSize
+type textLayoutEnvSig struct {
+	effectiveTextScale float32
+	boldText           bool
+	fontLangGen        uint64
+}
+
+func (p *framePipeline) textLayoutEnv(fixed bool) textLayoutEnvSig {
+	scale := float32(1)
+	bold := false
+	if p != nil && p.tree != nil && p.tree.app != nil {
+		if !fixed {
+			scale = p.tree.app.layoutTextScale()
+		}
+		bold = p.tree.app.effectiveBoldText()
+	}
+	var langGen uint64
+	if p != nil && p.fonts != nil {
+		langGen = p.fonts.Generation()
+	}
+	return textLayoutEnvSig{
+		effectiveTextScale: scale,
+		boldText:           bold,
+		fontLangGen:        langGen,
+	}
+}
+
+func effectiveNodeFontSize(fontSize float32, env textLayoutEnvSig) float32 {
 	if !(fontSize > 0) || !isFinite(fontSize) {
 		fontSize = defaultFontSize
 	}
+	return fontSize * normalizeScale(env.effectiveTextScale)
+}
+
+func (tc *textCold) buildTextStyle(scale float32, rtl bool, env textLayoutEnvSig) text.Style {
+	scale = normalizeScale(scale)
+	fontSize := effectiveNodeFontSize(tc.fontSize, env)
 	var fam string
 	if tc.family != 0 {
 		fam = tc.family.String()
@@ -146,6 +188,7 @@ func (tc *textCold) buildTextStyle(scale float32, rtl bool) text.Style {
 		Size:                fontSize * scale,
 		Weight:              w,
 		Mono:                tc.family == monoGenericID && monoGenericID != 0,
+		BoldText:            env.boldText,
 		FallbackRightToLeft: rtl,
 		Scale:               scale,
 		Lang:                lang,
@@ -153,7 +196,7 @@ func (tc *textCold) buildTextStyle(scale float32, rtl bool) text.Style {
 	}
 }
 
-func (tc *textCold) layoutOptions(maxWidthPx float32, wrap, breakWords bool, scale float32) text.LayoutOptions {
+func (tc *textCold) layoutOptions(maxWidthPx float32, wrap, breakWords bool, scale float32, env textLayoutEnvSig) text.LayoutOptions {
 	scale = normalizeScale(scale)
 	opt := text.LayoutOptions{
 		MaxWidth:   maxWidthPx,
@@ -163,7 +206,7 @@ func (tc *textCold) layoutOptions(maxWidthPx float32, wrap, breakWords bool, sca
 		Ellipsis:   tc.truncate || tc.maxLines > 0,
 	}
 	if tc.lineHeight > 0 && isFinite(tc.lineHeight) {
-		opt.LineHeight = tc.fontSize * tc.lineHeight * scale
+		opt.LineHeight = effectiveNodeFontSize(tc.fontSize, env) * tc.lineHeight * scale
 	}
 	return opt
 }
@@ -179,10 +222,11 @@ func (tc *textCold) metricsChanged(other textCold) bool {
 		tc.overflowWrap != other.overflowWrap ||
 		tc.lang != other.lang ||
 		tc.family != other.family ||
-		tc.redacted != other.redacted
+		tc.redacted != other.redacted ||
+		tc.textScaleFixed != other.textScaleFixed
 }
 
-func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, layoutW, maxWidthPx, scale float32, wrap, breakWords, rtl bool) *text.Paragraph {
+func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, layoutW, maxWidthPx, scale float32, wrap, breakWords, rtl bool, env textLayoutEnvSig) *text.Paragraph {
 	if fonts == nil {
 		return nil
 	}
@@ -193,18 +237,19 @@ func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, lay
 		tc.lastMaxWidth == maxWidthPx &&
 		tc.lastWrap == wrap &&
 		tc.lastBreakWords == breakWords &&
-		tc.lastRTL == rtl {
+		tc.lastRTL == rtl &&
+		tc.lastEnv == env {
 		return tc.para
 	}
-	st := tc.buildTextStyle(scale, rtl)
-	opt := tc.layoutOptions(maxWidthPx, wrap, breakWords, scale)
+	st := tc.buildTextStyle(scale, rtl, env)
+	opt := tc.layoutOptions(maxWidthPx, wrap, breakWords, scale, env)
 	content := tc.content
 	if tc.redacted {
 		content = ""
 	}
 	var para *text.Paragraph
 	if tc.rich != nil && len(tc.rich.spans) > 0 && !tc.redacted {
-		tc.rich.runsScratch = buildTextRuns(tc.rich.spans, scale, tc.rich.runsScratch[:0])
+		tc.rich.runsScratch = buildTextRuns(tc.rich.spans, scale, env.effectiveTextScale, tc.rich.runsScratch[:0])
 		para = fonts.LayoutRuns(content, tc.rich.runsScratch, st, opt)
 	} else {
 		para = fonts.Layout(content, st, opt)
@@ -217,6 +262,7 @@ func (tc *textCold) layoutCached(fonts *text.FontSystem, mode textWidthMode, lay
 	tc.lastWrap = wrap
 	tc.lastBreakWords = breakWords
 	tc.lastRTL = rtl
+	tc.lastEnv = env
 	return para
 }
 
@@ -236,7 +282,8 @@ func (p *framePipeline) layoutTextForWidth(n *RenderNode, contentW, scale float3
 	if normW <= 0 {
 		maxWidthPx = 1
 	}
-	tc.layoutCached(p.fonts, textWidthDefinite, normW, maxWidthPx, scale, wrap, breakWords, rtl)
+	env := p.textLayoutEnv(tc.textScaleFixed)
+	tc.layoutCached(p.fonts, textWidthDefinite, normW, maxWidthPx, scale, wrap, breakWords, rtl, env)
 }
 
 type textLeaf struct {
@@ -291,7 +338,8 @@ func (l *textLeaf) Measure(known layout.Size[float32], available layout.Size[lay
 	if tc.truncate {
 		wrap = false
 	}
-	para := tc.layoutCached(l.pipeline.fonts, mode, layoutW, maxWidthPx, scale, wrap, breakWords, rtl)
+	env := l.pipeline.textLayoutEnv(tc.textScaleFixed)
+	para := tc.layoutCached(l.pipeline.fonts, mode, layoutW, maxWidthPx, scale, wrap, breakWords, rtl, env)
 	if para == nil {
 		return layout.Size[float32]{}
 	}
@@ -301,9 +349,9 @@ func (l *textLeaf) Measure(known layout.Size[float32], available layout.Size[lay
 		w = 0
 		if h == 0 {
 			if tc.lineHeight > 0 && isFinite(tc.lineHeight) {
-				h = float32(math.Ceil(float64(tc.fontSize * tc.lineHeight)))
+				h = float32(math.Ceil(float64(effectiveNodeFontSize(tc.fontSize, env) * tc.lineHeight)))
 			} else {
-				m := l.pipeline.fonts.Metrics(tc.buildTextStyle(scale, rtl))
+				m := l.pipeline.fonts.Metrics(tc.buildTextStyle(scale, rtl, env))
 				h = float32(math.Ceil(float64(m.LineHeight / scale)))
 			}
 		}

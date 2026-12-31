@@ -75,8 +75,8 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 		t.Skip("64-bit struct size assertions only")
 	}
 	size := unsafe.Sizeof(RenderNode{})
-	if size > 176 {
-		t.Fatalf("sizeof(RenderNode) = %d, want <= 176 (ADR-127 cap 256)", size)
+	if size != 168 {
+		t.Fatalf("sizeof(RenderNode) = %d, want 168 (ADR-127 cap 256)", size)
 	}
 	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
 	if ptrData != 32 {
@@ -117,6 +117,15 @@ func TestSemNodeSizeAndPtrData(t *testing.T) {
 	}
 }
 
+func TestLBPipelineStateSize(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if got := unsafe.Sizeof(lbPipelineState{}); got != 88 {
+			t.Fatalf("sizeof(lbPipelineState) = %d, want 88", got)
+		}
+	}
+}
+
 func TestTextSpanSizeAndPtrData(t *testing.T) {
 	t.Parallel()
 	if unsafe.Sizeof(uintptr(0)) != 8 {
@@ -128,8 +137,11 @@ func TestTextSpanSizeAndPtrData(t *testing.T) {
 	if got := typePtrData(reflect.TypeFor[TextSpan]()); got != 24 {
 		t.Fatalf("ptrdata(TextSpan) = %d, want 24", got)
 	}
-	if got := unsafe.Sizeof(TextElement{}); got > 144 {
-		t.Fatalf("sizeof(TextElement) = %d, want <= 144", got)
+	if got := unsafe.Sizeof(TextElement{}); got != 144 {
+		t.Fatalf("sizeof(TextElement) = %d, want 144", got)
+	}
+	if got := typePtrData(reflect.TypeFor[TextElement]()); got != 120 {
+		t.Fatalf("ptrdata(TextElement) = %d, want 120", got)
 	}
 
 	// Plain Text must stay on the zero-overhead path with nil richTextCold and no link children.
@@ -209,8 +221,11 @@ func TestStyleHotStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(resolvedStyle{}); got != 312 {
 		t.Fatalf("sizeof(resolvedStyle) = %d, want 312", got)
 	}
-	if got := unsafe.Sizeof(paintRareStyle{}); got > 64 {
-		t.Fatalf("sizeof(paintRareStyle) = %d, want <= 64", got)
+	if got := typePtrData(reflect.TypeFor[resolvedStyle]()); got != 312 {
+		t.Fatalf("ptrdata(resolvedStyle) = %d, want 312", got)
+	}
+	if got := unsafe.Sizeof(paintRareStyle{}); got != 56 {
+		t.Fatalf("sizeof(paintRareStyle) = %d, want 56", got)
 	}
 	if got := unsafe.Sizeof(Easing{}); got != 8 {
 		t.Fatalf("sizeof(Easing) = %d, want 8", got)
@@ -247,6 +262,19 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(DivElement{}); got != 144 {
 		t.Fatalf("sizeof(DivElement) = %d, want 144", got)
+	}
+	if got := typePtrData(reflect.TypeFor[DivElement]()); got != 144 {
+		t.Fatalf("ptrdata(DivElement) = %d, want 144", got)
+	}
+	if got := unsafe.Sizeof(PinnedRowSpec{}); got != 48 {
+		t.Fatalf("sizeof(PinnedRowSpec) = %d, want 48", got)
+	}
+	if got := typePtrData(reflect.TypeFor[PinnedRowSpec]()); got != 8 {
+		t.Fatalf("ptrdata(PinnedRowSpec) = %d, want 8", got)
+	}
+	assertComparable[PinnedRowSpec]()
+	if got := unsafe.Sizeof(PinnedRowElement{}); got != 184 {
+		t.Fatalf("sizeof(PinnedRowElement) = %d, want 184 (<= 192 cap)", got)
 	}
 	if got := unsafe.Sizeof(CanvasElement{}); got > 144 {
 		t.Fatalf("sizeof(CanvasElement) = %d, want <= 144", got)
@@ -317,6 +345,18 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if d := Div().OnSizeChange(nil).OnVisibilityChange(VisibilityOptions{Threshold: -1}, nil); d.interact != nil {
 		t.Fatalf("nil observer registrations must keep DivElement.interact == nil")
 	}
+	if d := Div().OnExternalDrop(DataFormatFiles, nil).OnExternalDragOver(nil).ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("nil external DnD registrations must keep DivElement.interact == nil")
+	}
+	if d := Div().
+		OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool { return true }).
+		OnExternalDragOver(func(*Cx, ExternalDropEvent) DropOperation { return DropCopy }).
+		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) { return DataPackage{}, DropCopy }, nil).
+		OnExternalDrop(0, nil).
+		OnExternalDragOver(nil).
+		ExternalDraggable(nil, nil); d.interact != nil {
+		t.Fatalf("clearing external DnD registrations must prune DivElement.interact to nil")
+	}
 	if typeContainsPointer(reflect.TypeFor[PointerEvent]()) {
 		t.Fatal("PointerEvent must be pointer-free")
 	}
@@ -346,10 +386,95 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(SemanticsBuilder{}); got != 16 {
 		t.Fatalf("sizeof(SemanticsBuilder) = %d, want 16", got)
 	}
+	if got := unsafe.Sizeof(semanticsSpec{}); got != 368 {
+		t.Fatalf("sizeof(semanticsSpec) = %d, want 368 (+0 B after D4664 #S7)", got)
+	}
+	if got := typePtrData(reflect.TypeFor[semanticsSpec]()); got != 368 {
+		t.Fatalf("ptrdata(semanticsSpec) = %d, want 368 (+0 B)", got)
+	}
+	if got := unsafe.Sizeof(ImageData{}); got != 24 {
+		t.Fatalf("sizeof(ImageData) = %d, want 24", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageData]()); got != 8 {
+		t.Fatalf("ptrdata(ImageData) = %d, want 8", got)
+	}
+	if got := unsafe.Sizeof(ImageBuffer{}); got != 32 {
+		t.Fatalf("sizeof(ImageBuffer) = %d, want 32", got)
+	}
+	if got := typePtrData(reflect.TypeFor[ImageBuffer]()); got != 16 {
+		t.Fatalf("ptrdata(ImageBuffer) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(RovingOptions{}); got != 16 {
+		t.Fatalf("sizeof(RovingOptions) = %d, want 16", got)
+	}
+	if got := unsafe.Sizeof(OverlaySpec{}); got != 120 {
+		t.Fatalf("sizeof(OverlaySpec) = %d, want 120", got)
+	}
+	if got := typePtrData(reflect.TypeFor[OverlaySpec]()); got != 96 {
+		t.Fatalf("ptrdata(OverlaySpec) = %d, want 96 (+0 B)", got)
+	}
+	// Cx packs its 128 B pointer prefix (including liveness) ahead of the
+	// pointer-free scalar tail (nodeID + layoutDir = 9 B, aligning to 144 B),
+	// preserving ptrdata(Cx) == 128 B (+0 B).
+	if got := unsafe.Sizeof(Cx{}); got != 144 {
+		t.Fatalf("sizeof(Cx) = %d, want 144", got)
+	}
+	if got := typePtrData(reflect.TypeFor[Cx]()); got != 128 {
+		t.Fatalf("ptrdata(Cx) = %d, want 128 (+0 B)", got)
+	}
+	appType := reflect.TypeFor[App]()
+	sysEnvField, ok := appType.FieldByName("sysEnv")
+	if !ok {
+		t.Fatal("App.sysEnv field not found")
+	}
+	phaseField, ok := appType.FieldByName("exclusivePhase")
+	if !ok {
+		t.Fatal("App.exclusivePhase field not found")
+	}
+	wantAppPtrData := sysEnvField.Offset + sysEnvField.Type.Size()
+	if got := typePtrData(appType); got != wantAppPtrData {
+		t.Fatalf("ptrdata(App) = %d, want %d (sysEnv end; scalar fields must remain in tail)", got, wantAppPtrData)
+	}
+	if phaseField.Offset < wantAppPtrData {
+		t.Fatalf("App.exclusivePhase offset %d < ptrdata %d; must remain in pointer-free tail", phaseField.Offset, wantAppPtrData)
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)
 	if root := tree.rootNode(); root == nil || root.cold != nil {
 		t.Fatalf("static Div().Disabled(true) must keep cold == nil, got %+v", root)
+	}
+	pipe.runSyncFrame(
+		Column(
+			IgnorePointer(Div()),
+			RovingActive(Div()),
+			Div().InteractionScope(true).InheritInteractionState(true).BlockActivation(true).ExcludeFocus(true),
+		),
+		200, 100, 1,
+	)
+	for i, ch := range tree.rootNode().children {
+		if ch.cold != nil {
+			t.Fatalf("static wrapper/flag child[%d] must keep cold == nil, got %+v", i, ch.cold)
+		}
+	}
+}
+
+func TestVirtualScrollStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(dirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(dirtyFlags) = %d, want 2", got)
+	}
+	if got := unsafe.Sizeof(overlayDirtyFlags(0)); got != 2 {
+		t.Fatalf("sizeof(overlayDirtyFlags) = %d, want 2", got)
+	}
+	// Lock scrollCold size at exact ec6e4b1c M1.4c baseline (+0 B invariant).
+	if got := unsafe.Sizeof(scrollCold{}); got != 512 {
+		t.Fatalf("sizeof(scrollCold) = %d, want 512 (+0 B)", got)
+	}
+	if got := unsafe.Sizeof(VirtualScrollElement{}); got > 240 {
+		t.Fatalf("sizeof(VirtualScrollElement) = %d, want <= 240", got)
 	}
 }

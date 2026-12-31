@@ -38,6 +38,7 @@ type flexItem struct {
 	// deferred; resolvedMinimumMainSize is unset and guaranteed to satisfy
 	// pbMain <= R <= autoMinUpperBound (ADR-097 L2).
 	autoMinPending bool
+	ffFlags        uint8
 
 	// resolvedMinimumMainSize includes content-based automatic minimum sizes.
 	resolvedMinimumMainSize float32
@@ -51,6 +52,7 @@ type flexItem struct {
 	marginIsAuto  Rect[bool]
 	padding       Rect[float32]
 	border        Rect[float32]
+	physBorder    Rect[int32]
 
 	flexBasis      float32
 	innerFlexBasis float32
@@ -74,13 +76,14 @@ type flexItem struct {
 	offsetMain  float32
 	offsetCross float32
 
-	hasAutoMin                 bool
-	basisFromContent           bool
-	hypRaisedByAutoMin         bool
-	autoMinUsedInClamp         bool
-	mainTargetDependsOnContent bool
-	lineShrinking              bool
+	hasAutoMin         bool
+	basisFromContent   bool
+	hypRaisedByAutoMin bool
+	autoMinUsedInClamp bool
+	lineShrinking      bool
 }
+
+const ffMainTargetDependsOnContent uint8 = 1 << 0
 
 // boxSizingAdjustment is the size that the item's size styles exclude.
 func (it *flexItem) boxSizingAdjustment(style *Style) Size[float32] {
@@ -168,7 +171,7 @@ func (t *Tree) computeFlexboxLayout(node NodeID, inputs layoutInput) layoutOutpu
 
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border := resolveRectOrZero(style.Border, parentSize.Width)
+	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if style.BoxSizing == ContentBox {
@@ -387,6 +390,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 	for order, child := range t.childIDs(node) {
 		if t.nodes[child].style.Display == DisplayNone {
 			t.setUnroundedLayout(child, layoutWithOrder(uint32(order)))
+			t.setPhysBorder(child, Rect[int32]{})
 			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize, sizingModeContentSize)
 		}
 	}
@@ -454,7 +458,7 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF32], know
 
 	aspectRatio := style.aspectRatioOpt()
 	padding := resolveRectOrZero(style.Padding, parentSize.Width)
-	border := resolveRectOrZero(style.Border, parentSize.Width)
+	border, _ := resolveBorder(style.Border, parentSize.Width, t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if style.BoxSizing == ContentBox {
@@ -574,7 +578,7 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 		}
 		aspectRatio := childStyle.aspectRatioOpt()
 		padding := resolveRectOrZero(childStyle.Padding, constants.nodeInnerSize.Width)
-		border := resolveRectOrZero(childStyle.Border, constants.nodeInnerSize.Width)
+		border, physBorder := resolveBorder(childStyle.Border, constants.nodeInnerSize.Width, t.activeRoundingScale)
 		var boxSizingAdjustment Size[float32]
 		if childStyle.BoxSizing == ContentBox {
 			boxSizingAdjustment = sumAxes(rectAdd(padding, border))
@@ -606,8 +610,9 @@ func (t *Tree) generateAnonymousFlexItems(node NodeID, constants *algoConstants)
 				Top:    childStyle.Margin.Top.IsAuto(),
 				Bottom: childStyle.Margin.Bottom.IsAuto(),
 			},
-			padding: padding,
-			border:  border,
+			padding:    padding,
+			border:     border,
+			physBorder: physBorder,
 			alignSelf: resolveNormalAlignment(childStyle.AlignSelf.resolve(constants.alignItems)).
 				resolveSelfRelative(childStyle.Direction, constants.layoutDirection, constants.isColumn),
 			overflow:       childStyle.Overflow,
@@ -2003,6 +2008,7 @@ func (t *Tree) calculateFlexItem(mode runMode, line *flexLine, item *flexItem, t
 		border:                 item.border,
 		margin:                 item.margin,
 	})
+	t.setPhysBorder(item.node, item.physBorder)
 
 	if isRTLRow {
 		*totalOffsetMain -= item.offsetMain + mainAxisSum(item.margin, dir) + size.main(dir)
@@ -2239,7 +2245,7 @@ func allOtherSiblingsMainCrossIndependent(line *flexLine, self *flexItem) bool {
 		if sib == self {
 			continue
 		}
-		if sib.mainTargetDependsOnContent {
+		if sib.ffFlags&ffMainTargetDependsOnContent != 0 {
 			return false
 		}
 	}
@@ -2342,7 +2348,10 @@ func (t *Tree) markFlexLineMainContentDependence(line *flexLine, constants *algo
 	multiWrap := constants.isWrap && constants.totalFlexItems > 1
 	for i := range line.items {
 		child := &line.items[i]
-		child.mainTargetDependsOnContent = flexItemMainDependsOnContent(child, &t.nodes[child.node].style, line, constants, mainFF, multiWrap)
+		child.ffFlags &^= ffMainTargetDependsOnContent
+		if flexItemMainDependsOnContent(child, &t.nodes[child.node].style, line, constants, mainFF, multiWrap) {
+			child.ffFlags |= ffMainTargetDependsOnContent
+		}
 	}
 }
 
@@ -2394,7 +2403,7 @@ func buildFlexItemMainFF(
 	siblingsSafe := inflexible || crossFF.tight || allOtherSiblingsMainCrossIndependent(line, item)
 	mainStable := mainFF.tight || inflexible ||
 		(item.size.main(dir).isSome() && item.flexGrow == 0 && !item.lineShrinking && allOtherSiblingsMainCrossIndependent(line, item))
-	canInheritMainTight := !item.mainTargetDependsOnContent && percentClean && !unkMargin && !unkPref && !unkFlexBasis && siblingsSafe && mainStable
+	canInheritMainTight := item.ffFlags&ffMainTargetDependsOnContent == 0 && percentClean && !unkMargin && !unkPref && !unkFlexBasis && siblingsSafe && mainStable
 	if canInheritMainTight && !constants.hasCollapsedItems {
 		return tightFFAxis(item.targetSize.main(dir), mainFF.basisKnown)
 	}

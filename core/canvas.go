@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/paint"
+	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -391,7 +392,8 @@ func RadialGradient(cx, cy, radius float32, stops ...GradientStop) Gradient {
 	return Gradient{cx: cx, cy: cy, radius: radius, radial: true, stops: stops}
 }
 
-// ImageFilter selects texel filtering when Painter.DrawImage samples pixels.
+// ImageFilter selects texel filtering when Painter.DrawImage or
+// Painter.DrawImageBuffer samples pixels.
 type ImageFilter uint8
 
 const (
@@ -401,7 +403,7 @@ const (
 	FilterNearest
 )
 
-// DrawImageOptions configures Painter.DrawImage.
+// DrawImageOptions configures Painter.DrawImage and Painter.DrawImageBuffer.
 type DrawImageOptions struct {
 	// Source selects a sub-rectangle in source image pixel coordinates; zero samples the whole image.
 	Source Rect
@@ -516,7 +518,7 @@ type canvasRecordedOp struct {
 }
 
 type recordedImageVer struct {
-	img *ImageData
+	buf *ImageBuffer
 	key uint64
 	ver uint64
 }
@@ -528,6 +530,9 @@ type canvasSceneRecording struct {
 	deps        []depRecord
 	images      []recordedImageVer
 	now         time.Time
+	delayWakeAt time.Time
+	motionMode  platform.MotionMode
+	motionEpoch motionEpochState
 	stillMoving bool
 	panicVal    any
 }
@@ -567,25 +572,27 @@ type canvasCold struct {
 // pixels with the origin at the element's top-left border-box corner.
 // Painter implements ReadContext and FrameClock only while its paint callback is active.
 type Painter struct {
-	pipe          *framePipeline
-	sc            *scene.Scene
-	win           *Window
-	tree          *treeStore
-	app           *App
-	node          *RenderNode
-	readTarget    *readRecorder
-	theme         *Theme
-	rec           *canvasSceneRecording
-	now           time.Time
-	opacity       float32
-	scale         float32
-	origX         float64
-	origY         float64
-	ctm           affine2D
-	stackInline   [inlineTransformDepth]affine2D
-	stackOverflow []affine2D
-	stackLen      int
-	clipPolys     [][]paint.Pt
+	pipe           *framePipeline
+	sc             *scene.Scene
+	win            *Window
+	tree           *treeStore
+	app            *App
+	node           *RenderNode
+	readTarget     *readRecorder
+	theme          *Theme
+	rec            *canvasSceneRecording
+	now            time.Time
+	motionModeVal  platform.MotionMode
+	motionEpochVal motionEpochState
+	opacity        float32
+	scale          float32
+	origX          float64
+	origY          float64
+	ctm            affine2D
+	stackInline    [inlineTransformDepth]affine2D
+	stackOverflow  []affine2D
+	stackLen       int
+	clipPolys      [][]paint.Pt
 }
 
 var (
@@ -610,24 +617,59 @@ func (p *Painter) recordRead(dep depNode) {
 	p.readTarget.record(dep)
 }
 
+func (p *Painter) hasAnimationClock() bool {
+	if !p.live() {
+		return false
+	}
+	return p.pipe.hasAnimationClock()
+}
+
 func (p *Painter) frameTime() time.Time {
 	if !p.live() {
 		return time.Time{}
 	}
-	if p.rec != nil {
+	if p.rec != nil && p.canRecordAnimClock() {
 		p.rec.now = p.now
 	}
 	return p.now
 }
 
+func (p *Painter) canRecordAnimClock() bool {
+	return p != nil && p.live() && p.readTarget != nil && p.app != nil && !p.app.isVerifyReadOnly()
+}
+
 func (p *Painter) stillMoving() {
-	if !p.live() || p.readTarget == nil || p.app.isVerifyReadOnly() {
+	if !p.canRecordAnimClock() {
 		return
 	}
 	p.readTarget.stillMoving = true
 	if p.rec != nil {
 		p.rec.now = p.now
 	}
+}
+
+func (p *Painter) wakeAt(at time.Time) {
+	if !p.canRecordAnimClock() || at.IsZero() {
+		return
+	}
+	p.readTarget.recordWakeAt(at)
+	if p.rec != nil {
+		p.rec.delayWakeAt = minNonZeroTime(p.rec.delayWakeAt, at)
+	}
+}
+
+func (p *Painter) motionMode() platform.MotionMode {
+	if !p.live() {
+		return platform.MotionFull
+	}
+	return p.motionModeVal
+}
+
+func (p *Painter) motionEpoch() motionEpochState {
+	if !p.live() {
+		return motionEpochState{}
+	}
+	return p.motionEpochVal
 }
 
 // Size returns the element's logical border-box size, or Size{} when p is not
@@ -655,6 +697,15 @@ func (p *Painter) TextColor() ResolvedColor {
 		return ResolvedColor{}
 	}
 	return p.canvasInheritedTextStyle().color
+}
+
+// LayoutDirection returns the canvas element's resolved inherited layout direction,
+// or LayoutDirectionLeftToRight when p is not live or its current transform is invalid.
+func (p *Painter) LayoutDirection() LayoutDirection {
+	if !p.ready() {
+		return LayoutDirectionLeftToRight
+	}
+	return p.canvasInheritedTextStyle().layoutDir
 }
 
 // PixelScale returns the rotation-invariant physical pixel scale factors along
@@ -2483,33 +2534,23 @@ func (p *Painter) appendAffineGlyphSprite(
 	})
 }
 
-// DrawImage draws img mapped into dst under the current transform and clip.
-func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) {
-	if !p.live() {
-		return
-	}
+func (p *Painter) parseDrawImageOptions(op string, opts []DrawImageOptions) (DrawImageOptions, bool) {
 	if len(opts) > 1 {
-		p.reportError(fmt.Errorf("core: DrawImage: at most one DrawImageOptions may be passed (got %d): %w", len(opts), ErrInvalidInput))
-		return
+		p.reportError(fmt.Errorf("core: %s: at most one DrawImageOptions may be passed (got %d): %w", op, len(opts), ErrInvalidInput))
+		return DrawImageOptions{}, false
 	}
 	var opt DrawImageOptions
 	if len(opts) == 1 {
 		opt = opts[0]
 	}
 	if opt.Filter > FilterNearest {
-		p.reportError(fmt.Errorf("core: DrawImage: invalid ImageFilter %d: %w", opt.Filter, ErrInvalidInput))
-		return
+		p.reportError(fmt.Errorf("core: %s: invalid ImageFilter %d: %w", op, opt.Filter, ErrInvalidInput))
+		return DrawImageOptions{}, false
 	}
-	if img == nil {
-		return
-	}
-	rgba, key, ver := img.snapshot()
-	if !p.pipe.verifyOnly {
-		p.pipe.canvasImages.record(p.node.id, img, ver)
-	}
-	if p.rec != nil {
-		p.rec.images = append(p.rec.images, recordedImageVer{img: img, key: key, ver: ver})
-	}
+	return opt, true
+}
+
+func (p *Painter) drawRGBA(rgba *image.RGBA, key, ver uint64, dst Rect, filter ImageFilter, srcOpt Rect) {
 	if p.ctm.invalid || rgba == nil || !(p.opacity > 0) {
 		return
 	}
@@ -2517,20 +2558,53 @@ func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) 
 	if imgW <= 0 || imgH <= 0 || !allFinite32(dst.X, dst.Y, dst.Width, dst.Height) || !(dst.Width > 0 && dst.Height > 0) {
 		return
 	}
-	cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, srcRect, ok := resolveImageDrawGeometry(imgW, imgH, dst, opt.Source)
+	cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, srcRect, ok := resolveImageDrawGeometry(imgW, imgH, dst, srcOpt)
 	if !ok {
 		return
 	}
 	if len(p.clipPolys) > 0 {
-		p.drawImageClipped(rgba, key, ver, cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, opt.Filter)
+		p.drawImageClipped(rgba, key, ver, cx0, cy0, cx1, cy1, dx0, dy0, dw, dh, filter)
 		return
 	}
 	m := p.ctm
 	if m.b == 0 && m.c == 0 && m.a > 0 && m.d > 0 {
-		p.drawImageAxisAligned(rgba, key, ver, dx0, dy0, dw, dh, srcRect, opt.Filter)
+		p.drawImageAxisAligned(rgba, key, ver, dx0, dy0, dw, dh, srcRect, filter)
 		return
 	}
-	p.drawImageAffine(rgba, key, ver, dx0, dy0, dw, dh, srcRect, opt.Filter)
+	p.drawImageAffine(rgba, key, ver, dx0, dy0, dw, dh, srcRect, filter)
+}
+
+// DrawImage draws an immutable ImageData mapped into dst under the current
+// transform and clip. It performs no locking and registers no subscriptions.
+func (p *Painter) DrawImage(img *ImageData, dst Rect, opts ...DrawImageOptions) {
+	if !p.live() {
+		return
+	}
+	opt, ok := p.parseDrawImageOptions("DrawImage", opts)
+	if !ok || img == nil {
+		return
+	}
+	p.drawRGBA(img.rgba, img.key, img.version, dst, opt.Filter, opt.Source)
+}
+
+// DrawImageBuffer draws a mutable ImageBuffer mapped into dst under the current
+// transform and clip, subscribing this Canvas node to subsequent Update calls.
+func (p *Painter) DrawImageBuffer(buf *ImageBuffer, dst Rect, opts ...DrawImageOptions) {
+	if !p.live() {
+		return
+	}
+	opt, ok := p.parseDrawImageOptions("DrawImageBuffer", opts)
+	if !ok || buf == nil {
+		return
+	}
+	rgba, key, ver := buf.snapshot()
+	if !p.pipe.verifyOnly {
+		p.pipe.canvasImages.record(p.node.id, buf, ver)
+	}
+	if p.rec != nil {
+		p.rec.images = append(p.rec.images, recordedImageVer{buf: buf, key: key, ver: ver})
+	}
+	p.drawRGBA(rgba, key, ver, dst, opt.Filter, opt.Source)
 }
 
 func resolveImageDrawGeometry(imgW, imgH int, dst, optSource Rect) (cx0, cy0, cx1, cy1, dx0, dy0, dw, dh float64, srcRect scene.Rect, ok bool) {
@@ -2725,7 +2799,11 @@ func canvasWouldPaint(n *RenderNode) bool {
 }
 
 func canvasVisibleInClip(n *RenderNode) bool {
-	return !n.bounds.Intersect(n.clipRect).Empty()
+	clip := n.clipRect
+	if es, er, active := nodeVisualEffect(n); active {
+		clip = unmapRectByEffect(n, es, er, clip)
+	}
+	return !n.bounds.Intersect(clip).Empty()
 }
 
 func (p *framePipeline) paintCanvasNode(sc *scene.Scene, n *RenderNode, th *Theme, _ Rect, scale float32) {
@@ -2813,9 +2891,16 @@ func (p *framePipeline) executeCanvasPaint(
 	rec := cc.sub.beginRecord()
 	var sceneRec *canvasSceneRecording
 	var nodePath string
+	curMode := p.effectiveMotionMode()
+	curEpoch := p.effectiveMotionEpoch()
 	if p.verifyIncremental && p.oracle != nil && p.oracle.tape != nil && !p.oracle.tape.replayOnly {
 		sig := makeCanvasPaintInputSig(n, sc.CurrentClip(), prevXF, cc.textStyle, effScale, th)
-		sceneRec = &canvasSceneRecording{inputSig: sig, now: p.now}
+		sceneRec = &canvasSceneRecording{
+			inputSig:    sig,
+			now:         p.now,
+			motionMode:  curMode,
+			motionEpoch: curEpoch,
+		}
 		nodePath = canonicalPathOfNode(n)
 	}
 
@@ -2830,6 +2915,8 @@ func (p *framePipeline) executeCanvasPaint(
 	painter.theme = th
 	painter.rec = sceneRec
 	painter.now = p.now
+	painter.motionModeVal = curMode
+	painter.motionEpochVal = curEpoch
 	painter.opacity = 1
 	painter.scale = effScale
 	painter.origX = float64(n.bounds.X)*float64(effScale) + float64(prevXF.X)
@@ -2863,11 +2950,15 @@ func (p *framePipeline) executeCanvasPaint(
 	if rec.stillMoving {
 		p.pendingCanvasAnimLog = append(p.pendingCanvasAnimLog, n.id)
 	}
+	if !rec.delayWakeAt.IsZero() {
+		p.pendingCanvasDelayLog = append(p.pendingCanvasDelayLog, canvasDelayEntry{id: n.id, at: rec.delayWakeAt})
+	}
 	if sceneRec != nil {
 		if len(rec.reads) > 0 {
 			sceneRec.deps = slices.Clone(rec.reads)
 		}
 		sceneRec.stillMoving = rec.stillMoving
+		sceneRec.delayWakeAt = rec.delayWakeAt
 		p.oracle.tape.recordCanvas(nodePath, sceneRec)
 		p.pendingCanvasRecordings = append(p.pendingCanvasRecordings, pendingCanvasRec{
 			path: nodePath,
@@ -2887,6 +2978,8 @@ func (p *Painter) resetAfterPaint() {
 	p.theme = nil
 	p.rec = nil
 	p.now = time.Time{}
+	p.motionModeVal = 0
+	p.motionEpochVal = motionEpochState{}
 	p.opacity = 0
 	p.scale = 0
 	p.origX = 0
@@ -2935,6 +3028,9 @@ func (p *framePipeline) replayCanvasRecording(sc *scene.Scene, n *RenderNode, pa
 	if rec.stillMoving {
 		p.pendingCanvasAnimLog = append(p.pendingCanvasAnimLog, n.id)
 	}
+	if !rec.delayWakeAt.IsZero() {
+		p.pendingCanvasDelayLog = append(p.pendingCanvasDelayLog, canvasDelayEntry{id: n.id, at: rec.delayWakeAt})
+	}
 }
 
 func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *canvasSceneRecording) {
@@ -2946,13 +3042,24 @@ func (p *framePipeline) verifyCommittedCanvasDynamicInputs(path string, rec *can
 		}
 	}
 	for _, imgRec := range rec.images {
-		deliveredVer, ok := p.oracle.deliveredImageVer(imgRec.img)
+		deliveredVer, ok := p.oracle.deliveredImageVer(imgRec.buf)
 		if (imgRec.key != 0 && !ok) || deliveredVer > imgRec.ver {
-			panic(mismatchf("committed canvas %q ImageData drifted: recorded=(%d,%d) delivered=%d present=%v", path, imgRec.key, imgRec.ver, deliveredVer, ok))
+			panic(mismatchf("committed canvas %q ImageBuffer drifted: recorded=(%d,%d) delivered=%d present=%v", path, imgRec.key, imgRec.ver, deliveredVer, ok))
 		}
 	}
 	if rec.stillMoving && !p.now.Equal(rec.now) {
 		panic(mismatchf("committed canvas %q frame clock drifted: recorded=%v current=%v", path, rec.now, p.now))
+	}
+	if !rec.delayWakeAt.IsZero() && !p.now.Before(rec.delayWakeAt) {
+		panic(mismatchf("committed canvas %q delay wake reached: wakeAt=%v current=%v", path, rec.delayWakeAt, p.now))
+	}
+	if rec.stillMoving || !rec.delayWakeAt.IsZero() {
+		if rec.motionMode != p.effectiveMotionMode() {
+			panic(mismatchf("committed canvas %q motion mode drifted: recorded=%v current=%v", path, rec.motionMode, p.effectiveMotionMode()))
+		}
+		if rec.motionEpoch != p.effectiveMotionEpoch() {
+			panic(mismatchf("committed canvas %q motion epoch drifted: recorded=%+v current=%+v", path, rec.motionEpoch, p.effectiveMotionEpoch()))
+		}
 	}
 }
 

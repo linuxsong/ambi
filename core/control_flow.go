@@ -199,6 +199,8 @@ func isNilReadContext(rc ReadContext) bool {
 		return true
 	case *Cx:
 		return ctx == nil
+	case *VirtualScrollContext:
+		return ctx == nil
 	case *computedContext:
 		return ctx == nil
 	case *verifyReadContext:
@@ -290,15 +292,46 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 			return nil, false
 		}
 		return v.child, true
-	case *singleSlotGuard:
-		if v == nil {
-			return nil, false
-		}
-		return v.child, true
 	case transparentWrapper:
 		return v.wrappedChild(), true
 	default:
 		return nil, false
+	}
+}
+
+type singleSlotInfo struct {
+	hasContent bool
+	seenGuard  bool
+	err        error
+}
+
+func inspectSingleSlot(el Element) singleSlotInfo {
+	cur := el
+	seenGuard := false
+	depth := 0
+	for {
+		if isEmptyElement(cur) {
+			return singleSlotInfo{seenGuard: seenGuard}
+		}
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
+			seenGuard = true
+			cur = g.child
+			continue
+		}
+		if next, ok := unwrapFlowStep(cur); ok {
+			if depth >= maxFlowDepth {
+				return singleSlotInfo{seenGuard: seenGuard, err: errMaxFlowDepthExceeded}
+			}
+			cur = next
+			depth++
+			continue
+		}
+		switch cur.(type) {
+		case *fragmentElement, eachReconcileTarget:
+			return singleSlotInfo{seenGuard: seenGuard, err: errMultiElementInSingleSlot}
+		default:
+			return singleSlotInfo{hasContent: true, seenGuard: seenGuard}
+		}
 	}
 }
 
@@ -307,25 +340,14 @@ func unwrapFlowStep(el Element) (child Element, ok bool) {
 // Multi-element control flow returns errMultiElementInSingleSlot, and nesting past
 // maxFlowDepth returns errMaxFlowDepthExceeded.
 func unwrapSingleSlot(el Element) (resolved Element, hasContent bool, err error) {
-	cur := el
-	for depth := 0; ; depth++ {
-		if isEmptyElement(cur) {
-			return nil, false, nil
-		}
-		if next, ok := unwrapFlowStep(cur); ok {
-			if depth >= maxFlowDepth {
-				return nil, false, errMaxFlowDepthExceeded
-			}
-			cur = next
-			continue
-		}
-		switch cur.(type) {
-		case *fragmentElement, eachReconcileTarget:
-			return nil, false, errMultiElementInSingleSlot
-		default:
-			return el, true, nil
-		}
+	info := inspectSingleSlot(el)
+	if info.err != nil {
+		return nil, false, info.err
 	}
+	if !info.hasContent {
+		return nil, false, nil
+	}
+	return el, true, nil
 }
 
 // hasNonEmptyChild reports whether children contains any effective non-empty element,
@@ -353,6 +375,10 @@ func elementHasContent(rc ReadContext, el Element, depth int) (bool, error) {
 	for {
 		if isEmptyElement(cur) {
 			return false, nil
+		}
+		if g, isGuard := cur.(*singleSlotGuard); isGuard {
+			cur = g.child
+			continue
 		}
 		if next, ok := unwrapFlowStep(cur); ok {
 			if depth >= maxFlowDepth {

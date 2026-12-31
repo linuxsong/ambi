@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -108,61 +109,104 @@ func (r *inputRouter) invokeNodeKeyDown(t *treeStore, n *RenderNode, ev KeyEvent
 }
 
 func keyActivatable(t *treeStore, n *RenderNode) bool {
-	if !canReceiveFocus(t, n) || n.cold == nil || n.cold.interact == nil {
+	if !isTabStop(t, n) || n.cold == nil || n.cold.interact == nil {
 		return false
 	}
 	ic := n.cold.interact
 	return ic.onClick != nil || !isEmptyActionCall(ic.actionCall)
 }
 
+func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible bool) bool {
+	if !nodeEligibleForKeyInput(t, n) || nodeActivationBlocked(n) {
+		return false
+	}
+	return !requireFocusEligible || n.flags&flagFocusExcluded == 0
+}
+
+func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
+	if r.inActiveDispatchRevoked() ||
+		!r.win.actionDispatchReady() ||
+		r.win.hideGen != startHideGen ||
+		r.commitGen != startCommitGen {
+		return false
+	}
+	if r.activeAllowHiddenInactive {
+		return true
+	}
+	return r.win.canAcceptInputKind(r.activeInputKind) && r.win.deactivateGen == startDeactivateGen
+}
+
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
-	if t == nil || !nodeEligibleForKeyInput(t, target) || target.cold == nil || target.cold.interact == nil {
-		return
+	r.activateNodeCore(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, requireFocusEligible bool) {
+	if err := r.activateNodeCoreWithError(t, target, requireFocusEligible); err != nil {
+		r.win.reportActionError(err)
+	}
+}
+
+func (r *inputRouter) activateNodeWithError(t *treeStore, target *RenderNode) error {
+	return r.activateNodeCoreWithError(t, target, false)
+}
+
+func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode, requireFocusEligible bool) error {
+	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
+		return nil
 	}
 	targetID := target.id
 	onClick := target.cold.interact.onClick
 	call := target.cold.interact.actionCall
+	startHideGen := r.win.hideGen
+	startDeactivateGen := r.win.deactivateGen
+	startCommitGen := r.commitGen
 	if onClick != nil {
 		r.withNodeEventCx(t, target, onClick)
 	}
-	if isEmptyActionCall(call) || r.inActiveDispatchRevoked() {
-		return
+	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startDeactivateGen, startCommitGen) {
+		return nil
 	}
-	if !nodeEligibleForKeyInput(t, t.arena.resolve(targetID)) {
-		return
+	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
+		return nil
 	}
-	if err := r.win.dispatchDirect(targetID, call); err != nil {
-		r.win.reportWindowError(err)
-	}
+	return r.win.dispatchDirect(targetID, call)
 }
 
-func (w *Window) dispatchKeySync(ev KeyEvent) (deferred bool) {
+func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCandidate, fromQueue bool) (consumed, deferred, enqueued bool) {
 	r := &w.input
-	in := pendingInput{kind: inputKindKey, key: ev}
-	if !w.prepareDiscreteInput(in) {
-		return false
+	fb := ""
+	if textInputCandidate {
+		fb = fallbackText
 	}
-	if w.pipeline.lifecycle.hasPostEvents() {
-		r.pushFrontPendingInput(in)
-		return true
+	in := pendingInput{kind: inputKindKey, key: ev, fallbackText: fb}
+	if !w.prepareDiscreteInput(in) {
+		return false, false, false
+	}
+	if w.shouldDeferDiscreteInput() {
+		ok := r.pushFrontPendingInput(in)
+		return false, true, ok
 	}
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindKey, 0, PointerMouse, 0, PointerButtonNone)
 	completed := false
 	defer func() {
 		w.finishInputDispatch(completed)
+		r.popInputKind(prevKind)
 	}()
-	w.dispatchKeyEvent(ev)
+	consumed = w.dispatchKeyEvent(ev)
+	if fromQueue && !consumed && fb != "" && !r.dispatchRevoked() {
+		w.dispatchTextEvent(fb)
+	}
 	completed = true
-	return false
+	return consumed, false, false
 }
 
-func (w *Window) dispatchKeyEvent(ev KeyEvent) {
+func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 	r := &w.input
 	t := r.tree()
 	if t == nil || r.dispatchRevoked() {
-		return
+		return false
 	}
 	r.clearEditableClickRecord()
 	w.focus.lastInputKeyboard = true
@@ -173,54 +217,96 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) {
 	prevEpoch := r.pushActionEpoch(epoch)
 	defer r.popActionEpoch(prevEpoch)
 
-	if w.dispatchFaultModalEscapePreempt(t, ev, epoch) || r.dispatchRevoked() {
-		return
+	if w.dispatchFaultModalEscapePreempt(t, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
 	}
 
 	focusSeqBefore := w.focus.pendingSeq
 	focusedID := w.focus.nodeID
-	// Reserved for L0 IME composition dispatch in a future stage.
+	if w.isIMEComposingNode(focusedID) {
+		return true
+	}
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
 	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {
 		chain = r.fillNodeChain(chainBuf[:0], fn)
-		if r.invokeNodeKeyDown(t, fn, ev) || r.dispatchRevoked() {
-			return
+		if r.invokeNodeKeyDown(t, fn, ev) {
+			return true
+		}
+		if r.dispatchRevoked() {
+			return false
 		}
 	}
-	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) || r.dispatchRevoked() {
-		return
+	if w.dispatchKeyL15Editable(t, focusedID, focusSeqBefore, ev) {
+		return true
 	}
-	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) || r.dispatchRevoked() {
-		return
+	if r.dispatchRevoked() {
+		return false
 	}
-	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) || r.dispatchRevoked() {
-		return
+	if w.dispatchKeyL16ReadOnlySelection(t, focusedID, focusSeqBefore, ev) {
+		return true
 	}
-	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) || r.dispatchRevoked() {
-		return
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL2Activate(t, focusedID, focusSeqBefore, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL3Bubble(t, focusedID, focusSeqBefore, chain, ev) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
+	}
+	if w.dispatchKeyL35OverlayEscape(t, ev, epoch) {
+		return true
+	}
+	if r.dispatchRevoked() {
+		return false
 	}
 	if !w.shouldProtectEditableTextKey(focusedID, focusSeqBefore, ev) {
-		if w.dispatchKeyL4Bindings(ev) || r.dispatchRevoked() {
-			return
+		if w.dispatchKeyL4Bindings(ev) {
+			return true
+		}
+		if r.dispatchRevoked() {
+			return false
 		}
 	}
-	w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
+	return w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
+}
+
+func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {
+	if key != KeyEnter && key != KeySpace {
+		return false
+	}
+	if key == KeySpace && isLinkSemanticNode(n) {
+		return false
+	}
+	if key == KeyEnter && isFormToggleSemanticRole(exportSemanticRole(n)) {
+		return false
+	}
+	return true
 }
 
 func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent, epoch uint64) bool {
 	if w.focus.pendingSeq != focusSeqBefore || ev.Modifiers != ModifierNone {
 		return false
 	}
-	if ev.Key != KeyEnter && ev.Key != KeySpace {
-		return false
-	}
 	fn := w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !activationKeyMatchesNode(fn, ev.Key) {
 		return false
 	}
-	if ev.Key == KeySpace && isLinkSemanticNode(fn) {
+	if !keyActivatable(t, fn) && fn.flags&flagBlockActivation == 0 {
 		return false
+	}
+	if nodeActivationBlocked(fn) {
+		return true
 	}
 	if ev.Repeat {
 		return true
@@ -230,10 +316,10 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 		return true
 	}
 	fn = w.input.resolveLiveKeyTarget(focusedID)
-	if fn == nil || !keyActivatable(t, fn) {
+	if fn == nil || !keyActivatable(t, fn) || nodeActivationBlocked(fn) {
 		return true
 	}
-	w.input.activateNode(t, fn)
+	w.input.activateNodeCore(t, fn, true)
 	return true
 }
 
@@ -306,10 +392,10 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 		}
 		fromID := w.keyActionOriginID()
 		handled, err := w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
+		if handled && err != nil {
+			w.reportActionError(err)
+		}
 		if handled {
-			if err != nil {
-				w.reportWindowError(err)
-			}
 			return true
 		}
 		if r.dispatchRevoked() {
@@ -329,64 +415,85 @@ func (w *Window) keyActionOriginID() NodeID {
 	return 0
 }
 
-func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) {
+func (w *Window) dispatchKeyL5Defaults(t *treeStore, focusedID NodeID, focusSeqBefore uint64, ev KeyEvent) bool {
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != focusSeqBefore {
-		return
+		return false
 	}
 	if ev.Key == KeyTab && (ev.Modifiers == ModifierNone || ev.Modifiers == ModifierShift) {
-		w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers == ModifierShift)
-		return
+		return w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers == ModifierShift)
 	}
 	if ev.Key == KeyTab && (ev.Modifiers == ModifierControl || ev.Modifiers == ModifierControl|ModifierShift) {
 		if fn := w.input.resolveLiveEditable(focusedID); fn != nil && !fn.cold.editable.spec.ReadOnly && fn.cold.editable.spec.AcceptsTab {
-			w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers&ModifierShift != 0)
-			return
+			return w.dispatchKeyL5Tab(t, focusedID, ev.Modifiers&ModifierShift != 0)
 		}
 	}
 	if (ev.Key == KeyMenu && ev.Modifiers == ModifierNone) || (ev.Key == KeyF10 && ev.Modifiers == ModifierShift) {
-		w.dispatchKeyL5ContextMenu(t, focusedID, ev)
-		return
+		return w.dispatchKeyL5ContextMenu(t, focusedID, ev)
 	}
 	if ev.Key == KeyEscape && ev.Modifiers == ModifierNone {
-		if w.input.resolveLiveKeyTarget(focusedID) == nil {
-			return
+		if !ev.Repeat && w.hasLiveReadOnlySelectionDrag() {
+			w.clearTextSelection()
+			return true
+		}
+		focused := w.input.resolveLiveKeyTarget(focusedID)
+		if focused == nil {
+			return false
 		}
 		if !ev.Repeat {
+			if scope := resolveSelectionScopeForFocus(t, focused); scope != nil && w.hasActiveSelectionOrDragForScope(scope.id) {
+				w.clearTextSelection()
+				return true
+			}
 			w.requestBlur()
 		}
-		return
+		return true
 	}
-	w.dispatchKeyL5Scroll(t, focusedID, ev)
+	return w.dispatchKeyL5Scroll(t, focusedID, ev)
 }
 
-func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) {
+func (w *Window) dispatchKeyL5Tab(t *treeStore, focusedID NodeID, reverse bool) bool {
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
-	if len(stops) == 0 {
-		return
+	eff := collectEffectiveTabStopsForAnchor(t, t.rootNode(), focusedID, buf[:0], nil)
+	if len(eff.stops) == 0 {
+		return false
 	}
+	w.requestFocusNode(pickNextTabStop(eff, reverse))
+	return true
+}
+
+func findFocusedTabStopIndex(t *treeStore, stops []NodeID, focusedID NodeID) int {
 	idx := indexOfNodeID(stops, focusedID)
-	if idx < 0 {
-		if owner := rovingTabOwner(t.arena.resolve(focusedID)); owner != nil {
-			for i, id := range stops {
-				if isSameLayerDescendantOrSelf(t.arena.resolve(id), owner) {
-					idx = i
-					break
-				}
-			}
+	if idx >= 0 {
+		return idx
+	}
+	owner := rovingTabOwner(t.arena.resolve(focusedID))
+	if owner == nil {
+		return -1
+	}
+	for pos, stopID := range stops {
+		if isStrictRovingDescendant(t.arena.resolve(stopID), owner) {
+			return pos
 		}
 	}
-	nextIdx := 0
-	if idx < 0 {
+	return -1
+}
+
+func pickNextTabStop(eff effectiveTabStops, reverse bool) NodeID {
+	count := len(eff.stops)
+	if eff.anchorIdx < 0 {
 		if reverse {
-			nextIdx = len(stops) - 1
+			return eff.stops[count-1]
 		}
-	} else if reverse {
-		nextIdx = (idx - 1 + len(stops)) % len(stops)
-	} else {
-		nextIdx = (idx + 1) % len(stops)
+		return eff.stops[0]
 	}
-	w.requestFocusNode(stops[nextIdx])
+	if reverse {
+		return eff.stops[(eff.anchorIdx-1+count)%count]
+	}
+	next := eff.anchorIdx
+	if eff.anchorExact {
+		next++
+	}
+	return eff.stops[next%count]
 }
 
 func (w *Window) dispatchKeyL5ContextMenu(t *treeStore, focusedID NodeID, ev KeyEvent) bool {
@@ -694,4 +801,80 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 		return true, err
 	}
 	return false, ErrNoHandler{Action: meta.name}
+}
+
+func (w *Window) reportActionError(err error) {
+	if w == nil || err == nil {
+		return
+	}
+	if !w.closed {
+		w.reportWindowError(err)
+		return
+	}
+	if w.app != nil {
+		w.app.recordAppError(err)
+	}
+}
+
+// Dispatch invokes call directly starting from cx's live bound node (falling
+// back to the window's active key-action origin when cx has no live eligible
+// node) up through ancestors and then the App handler, without modal truncation
+// (D033). Dispatch returns any error synchronously to the caller and does not
+// report it to App.OnError or Headless.Errors() (D4666).
+func (cx *Cx) Dispatch(call ActionCall) error {
+	if cx == nil {
+		return errInvalidActionCall
+	}
+	app := cx.app
+	var pipe *framePipeline
+	if cx.win != nil {
+		if app == nil {
+			app = cx.win.app
+		}
+		pipe = cx.win.pipeline
+	}
+	checkWindowStateWriteAllowed(app, pipe, "Cx.Dispatch")
+	if _, ok := validActionCallMeta(call); !ok {
+		return errInvalidActionCall
+	}
+	w := cx.win
+	if w == nil || w.closed || !w.actionDispatchReady() || w.input.inActiveDispatchRevoked() {
+		return context.Canceled
+	}
+	originID := cx.nodeID
+	if !originID.Valid() || !nodeEligibleForActionHandler(w.pipeline.tree.arena.resolve(originID)) {
+		originID = w.keyActionOriginID()
+	}
+	return w.dispatchDirect(originID, call)
+}
+
+// Activate programmatically activates the live node bound to r in cx's window
+// (aligned with (*Ref).Focus and D4475 #2). It enforces UI-thread and writable
+// lifecycle phase guards via checkWindowStateWriteAllowed and is a safe no-op
+// when r or cx is nil, the window is nil/closed/hidden/inactive/dead/revoked,
+// r is unbound or bound only to another window, or the resolved node is dead,
+// focus-excluded, or activation-blocked.
+func (r *Ref) Activate(cx *Cx) {
+	if r == nil || cx == nil {
+		return
+	}
+	w := cx.win
+	app := cx.app
+	var pipe *framePipeline
+	if w != nil {
+		if app == nil {
+			app = w.app
+		}
+		pipe = w.pipeline
+	}
+	checkWindowStateWriteAllowed(app, pipe, "Ref.Activate")
+	if w == nil || !w.isVisibleActive() || !w.actionDispatchReady() || w.input.inActiveDispatchRevoked() {
+		return
+	}
+	t := w.pipeline.tree
+	targetID := t.refs[r]
+	if !targetID.Valid() {
+		return
+	}
+	w.input.activateNodeCore(t, t.arena.resolve(targetID), true)
 }

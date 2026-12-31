@@ -55,18 +55,23 @@ func (h *dummyAppHandle) AttachAgentHook(hook AgentHook) (detach func(), err err
 }
 
 type dummyHeadless struct {
-	cfg        HeadlessConfig
-	closed     bool
-	pointers   []PointerInput
-	keys       []KeyInput
-	active     []bool
-	order      []uint64
-	advanced   []time.Duration
-	animating  bool
-	clip       ClipboardDataDTO
-	clipErr    error
-	asyncClip  bool
-	settleNext bool
+	cfg          HeadlessConfig
+	closed       bool
+	pointers     []PointerInput
+	keys         []KeyInput
+	active       []bool
+	order        []uint64
+	advanced     []time.Duration
+	animating    bool
+	clip         ClipboardDataDTO
+	clipErr      error
+	asyncClip    bool
+	settleNext   bool
+	sysPrefs     []SystemPreferencesDTO
+	sysLocales   []LocaleDTO
+	actions      []AgentActionInfo
+	performCalls int
+	performOK    bool
 }
 
 func (h *dummyHeadless) Close()                                  { h.closed = true }
@@ -124,23 +129,50 @@ func (h *dummyHeadless) SetClipboardData(d ClipboardDataDTO) error {
 	h.clip = d
 	return h.clipErr
 }
-func (h *dummyHeadless) ClipboardData() ClipboardDataDTO                  { return h.clip }
-func (h *dummyHeadless) ClearClipboardExternal()                          { h.clip = ClipboardDataDTO{} }
-func (h *dummyHeadless) SetClipboardWriteError(err error)                 { h.clipErr = err }
-func (h *dummyHeadless) EnableAsyncClipboardMode(on bool)                 { h.asyncClip = on }
-func (h *dummyHeadless) SettleAsyncClipboardWrite(error) bool             { return h.settleNext }
-func (h *dummyHeadless) SetShareSupport(uint8)                            {}
-func (h *dummyHeadless) OpenedTargets() []OpenedTargetDTO                 { return nil }
-func (h *dummyHeadless) ClearOpenedTargets()                              {}
-func (h *dummyHeadless) Activate(ActivationEventDTO) bool                 { return false }
-func (h *dummyHeadless) Notifications() []NotificationDTO                 { return nil }
-func (h *dummyHeadless) ClearNotifications()                              {}
+func (h *dummyHeadless) ClipboardData() ClipboardDataDTO      { return h.clip }
+func (h *dummyHeadless) ClearClipboardExternal()              { h.clip = ClipboardDataDTO{} }
+func (h *dummyHeadless) SetClipboardWriteError(err error)     { h.clipErr = err }
+func (h *dummyHeadless) EnableAsyncClipboardMode(on bool)     { h.asyncClip = on }
+func (h *dummyHeadless) SettleAsyncClipboardWrite(error) bool { return h.settleNext }
+func (h *dummyHeadless) Actions() []AgentActionInfo           { return h.actions }
+func (h *dummyHeadless) PerformAction(string, string, string) bool {
+	h.performCalls++
+	return h.performOK
+}
+func (h *dummyHeadless) SetShareSupport(uint8)            {}
+func (h *dummyHeadless) OpenedTargets() []OpenedTargetDTO { return nil }
+func (h *dummyHeadless) ClearOpenedTargets()              {}
+func (h *dummyHeadless) Activate(ActivationEventDTO) bool { return false }
+func (h *dummyHeadless) Notifications() []NotificationDTO { return nil }
+func (h *dummyHeadless) ClearNotifications()              {}
+func (h *dummyHeadless) SendPreedit(string, int)          {}
+func (h *dummyHeadless) SendPreeditWithClauses(string, int, int, []IMEClauseDTO) {
+}
+func (h *dummyHeadless) SendIMECommit(IMECommitDTO)                             {}
+func (h *dummyHeadless) ReplaceText(int, int, string)                           {}
+func (h *dummyHeadless) SelectText(int, int)                                    {}
+func (h *dummyHeadless) SetCommitCompositionOnBlur(bool)                        {}
+func (h *dummyHeadless) SetIMECaptureHook(func(*IMETextInputDTO), func(uint64)) {}
+func (h *dummyHeadless) IMEState() (IMEStateDTO, bool) {
+	return IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
+}
+func (h *dummyHeadless) QueryTextInputFocused(string) bool         { return false }
+func (h *dummyHeadless) QueryTextRect(int, int) (IMERectDTO, bool) { return IMERectDTO{}, false }
+func (h *dummyHeadless) QueryTextRectRange(int, int) (IMERectDTO, int, int, bool) {
+	return IMERectDTO{}, 0, 0, false
+}
+func (h *dummyHeadless) QueryTextIndexAt(float32, float32) int            { return -1 }
+func (h *dummyHeadless) IMEAnchorRect() (IMERectDTO, bool)                { return IMERectDTO{}, false }
 func (h *dummyHeadless) ClickNotification(string)                         {}
 func (h *dummyHeadless) TriggerNotificationAction(string, string, string) {}
 func (h *dummyHeadless) DismissNotificationEvent(string)                  {}
 func (h *dummyHeadless) SetPermissionStatus(uint8, uint8)                 {}
 func (h *dummyHeadless) SetPermissionRequestResult(uint8, uint8)          {}
 func (h *dummyHeadless) PermissionSettingsOpened() []uint8                { return nil }
+func (h *dummyHeadless) SetSystemPreferences(p SystemPreferencesDTO) {
+	h.sysPrefs = append(h.sysPrefs, p)
+}
+func (h *dummyHeadless) SetSystemLocale(l LocaleDTO) { h.sysLocales = append(h.sysLocales, l) }
 
 func dummyExtractor() Extractor {
 	return Extractor{
@@ -153,6 +185,12 @@ func dummyExtractor() Extractor {
 		},
 		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 			return &dummyHeadless{cfg: cfg}
+		},
+		EncodeLocale: func(locale any) LocaleDTO {
+			if dto, ok := locale.(LocaleDTO); ok {
+				return dto
+			}
+			return LocaleDTO{}
 		},
 	}
 }
@@ -182,6 +220,9 @@ func TestUnregisteredPanics(t *testing.T) {
 	})
 	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
 		_ = NewHeadless(HeadlessConfig{Width: 640, Height: 480})
+	})
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = EncodeLocale(nil)
 	})
 }
 
@@ -233,6 +274,7 @@ func TestNilAndTypedNilReturnNil(t *testing.T) {
 			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 				return &dummyHeadless{cfg: cfg}
 			},
+			EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 		})
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -264,6 +306,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 				NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 					return &dummyHeadless{cfg: cfg}
 				},
+				EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 			})
 		})
 	})
@@ -273,7 +316,21 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 		t.Cleanup(resetForTest)
 		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
 			Register(Extractor{
+				AppBridge:    func(app any) AppHandle { return nil },
+				EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
+			})
+		})
+	})
+
+	t.Run("missing_encode_locale", func(t *testing.T) {
+		resetForTest()
+		t.Cleanup(resetForTest)
+		assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+			Register(Extractor{
 				AppBridge: func(app any) AppHandle { return nil },
+				NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
+					return &dummyHeadless{cfg: cfg}
+				},
 			})
 		})
 	})
@@ -318,6 +375,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 				return &dummyHeadless{cfg: cfg}
 			},
+			EncodeLocale: func(any) LocaleDTO { return LocaleDTO{RegionalFormat: "orig"} },
 		}
 		Register(ext)
 		ext.AppBridge = func(any) AppHandle {
@@ -325,6 +383,7 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 			return nil
 		}
 		ext.NewHeadless = nil
+		ext.EncodeLocale = nil
 
 		app := &dummyApp{name: "copied"}
 		if ah := AppBridge(app); ah == nil {
@@ -335,6 +394,9 @@ func TestRegisterValidationAndDuplicatePanic(t *testing.T) {
 		}
 		if hh := NewHeadless(HeadlessConfig{App: app}); hh == nil {
 			t.Fatal("NewHeadless returned nil after clearing caller extractor copy")
+		}
+		if got := EncodeLocale(nil); got.RegionalFormat != "orig" {
+			t.Fatalf("EncodeLocale after clearing caller copy = %+v, want RegionalFormat=orig", got)
 		}
 	})
 
@@ -596,6 +658,14 @@ func TestM12DTOAndEncodingConstants(t *testing.T) {
 	if !dh.asyncClip || !dh.SettleAsyncClipboardWrite(nil) {
 		t.Fatal("unexpected dummyHeadless async clipboard state")
 	}
+	dh.actions = []AgentActionInfo{{Name: "save", Capability: AgentCapMutate, HasArg: true}}
+	dh.performOK = true
+	if got := dh.Actions(); len(got) != 1 || got[0].Name != "save" || got[0].Capability != AgentCapMutate || !got[0].HasArg {
+		t.Fatalf("unexpected dummyHeadless.Actions(): %+v", got)
+	}
+	if !dh.PerformAction("btn", "activate", "") || dh.performCalls != 1 {
+		t.Fatalf("unexpected dummyHeadless.PerformAction state: calls=%d", dh.performCalls)
+	}
 	if len(dh.pointers) != 1 || dh.pointers[0].Type != PointerTypeMouse || len(dh.keys) != 1 || dh.keys[0].Key != "a" || len(dh.FocusOrder()) != 2 || len(dh.active) != 1 || dh.active[0] || len(dh.advanced) != 1 || dh.advanced[0] != 16*time.Millisecond || !dh.Animating() {
 		t.Fatalf("unexpected dummyHeadless state: %+v %+v %+v %+v %+v %v", dh.pointers, dh.keys, dh.FocusOrder(), dh.active, dh.advanced, dh.Animating())
 	}
@@ -679,6 +749,7 @@ func TestDeliverSecondInstance(t *testing.T) {
 		NewHeadless: func(cfg HeadlessConfig) HeadlessHandle {
 			return &dummyHeadless{cfg: cfg}
 		},
+		EncodeLocale: func(any) LocaleDTO { return LocaleDTO{} },
 	})
 
 	payload := SecondInstancePayload{
@@ -719,5 +790,250 @@ func TestDeliverSecondInstance(t *testing.T) {
 	actReject := &dummyActivationApp{result: false}
 	if DeliverSecondInstance(actReject, payload) {
 		t.Fatal("DeliverSecondInstance(actReject) = true, want false")
+	}
+}
+
+func TestEncodeLocaleBridge(t *testing.T) {
+	resetForTest()
+	t.Cleanup(resetForTest)
+
+	// 1. Missing EncodeLocale must fail Register without poisoning the slot.
+	assertPanicsWith(t, "corebridge: incomplete extractor registration", func() {
+		Register(Extractor{
+			AppBridge:   func(any) AppHandle { return nil },
+			NewHeadless: func(cfg HeadlessConfig) HeadlessHandle { return &dummyHeadless{cfg: cfg} },
+		})
+	})
+	assertPanicsWith(t, "corebridge: core runtime not registered", func() {
+		_ = EncodeLocale(LocaleDTO{RegionalFormat: "en-US"})
+	})
+
+	// 2. Valid registration wires EncodeLocale and HeadlessSystemEnvBridge.
+	var encodedInputs []any
+	Register(Extractor{
+		AppBridge:   dummyExtractor().AppBridge,
+		NewHeadless: dummyExtractor().NewHeadless,
+		EncodeLocale: func(v any) LocaleDTO {
+			encodedInputs = append(encodedInputs, v)
+			if dto, ok := v.(LocaleDTO); ok {
+				return dto
+			}
+			return LocaleDTO{}
+		},
+	})
+
+	wed := time.Wednesday
+	validLocale := LocaleDTO{
+		Languages:            []string{"de-DE", "en-US"},
+		RegionalFormat:       "de-DE",
+		FirstWeekday:         &wed,
+		HourCycle:            HourCycle24,
+		DecimalSeparator:     ",",
+		GroupingSeparator:    ".",
+		SourceRegionalFormat: "de-DE",
+		NumberFormatRegion:   "C",
+		HasNumberSource:      true,
+		NumberGrouping: NumberGroupingDTO{
+			Kind:       NumberGroupingPattern,
+			Sizes:      [8]uint8{3, 2, 1, 2, 3, 2, 1, 9},
+			Count:      8,
+			RepeatLast: true,
+		},
+	}
+	if got := EncodeLocale(validLocale); got.RegionalFormat != "de-DE" ||
+		got.HourCycle != HourCycle24 ||
+		got.NumberFormatRegion != "C" ||
+		!got.HasNumberSource ||
+		got.FirstWeekday == nil || *got.FirstWeekday != time.Wednesday ||
+		got.NumberGrouping != validLocale.NumberGrouping {
+		t.Fatalf("EncodeLocale(validLocale) = %+v", got)
+	}
+	if got := EncodeLocale("unsupported"); got.RegionalFormat != "" || got.HasNumberSource {
+		t.Fatalf("EncodeLocale(unsupported) = %+v, want zero DTO", got)
+	}
+	if len(encodedInputs) != 2 {
+		t.Fatalf("EncodeLocale invocation count = %d, want 2", len(encodedInputs))
+	}
+
+	// 3. HeadlessHandle embeds HeadlessSystemEnvBridge and forwards valid & invalid enum DTOs.
+	hh := NewHeadless(HeadlessConfig{Width: 320, Height: 240})
+	var _ HeadlessSystemEnvBridge = hh
+	dh := hh.(*dummyHeadless)
+
+	validPrefs := SystemPreferencesDTO{
+		Appearance:          AppearanceDark,
+		AccentRGBA:          [4]float32{0.1, 0.4, 0.9, 1.0},
+		HasAccentColor:      true,
+		ReducedMotion:       true,
+		ReducedTransparency: true,
+		HighContrast:        true,
+		ForcedColors:        true,
+		BoldText:            true,
+		TextScale:           1.5,
+		DoubleClickInterval: 400 * time.Millisecond,
+		DragThreshold:       6,
+		CaretBlinkInterval:  600 * time.Millisecond,
+		FullKeyboardAccess:  false,
+		ScreenReaderActive:  true,
+	}
+	invalidPrefs := SystemPreferencesDTO{
+		Appearance: 99,
+	}
+	hh.SetSystemPreferences(validPrefs)
+	hh.SetSystemPreferences(invalidPrefs)
+
+	invalidLocales := []LocaleDTO{
+		{HourCycle: 99, NumberGrouping: NumberGroupingDTO{Kind: 99}},
+		{HourCycle: HourCycle12, NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingDisabled}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 8, Sizes: [8]uint8{3, 2, 1, 2, 3, 2, 1, 9}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 9, Sizes: [8]uint8{3, 3, 3, 3, 3, 3, 3, 3}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 2, Sizes: [8]uint8{3, 0}}},
+		{NumberGrouping: NumberGroupingDTO{Kind: NumberGroupingPattern, Count: 2, Sizes: [8]uint8{9, 10}}},
+	}
+	hh.SetSystemLocale(validLocale)
+	for _, loc := range invalidLocales {
+		hh.SetSystemLocale(loc)
+	}
+
+	if len(dh.sysPrefs) != 2 || dh.sysPrefs[0] != validPrefs || dh.sysPrefs[1].Appearance != 99 {
+		t.Fatalf("dummyHeadless sysPrefs = %+v", dh.sysPrefs)
+	}
+	if len(dh.sysLocales) != 1+len(invalidLocales) ||
+		dh.sysLocales[1].HourCycle != 99 ||
+		dh.sysLocales[1].NumberGrouping.Kind != 99 ||
+		dh.sysLocales[3].NumberGrouping.Count != 8 ||
+		dh.sysLocales[4].NumberGrouping.Count != 9 ||
+		dh.sysLocales[5].NumberGrouping.Sizes[1] != 0 ||
+		dh.sysLocales[6].NumberGrouping.Sizes[0] != 9 ||
+		dh.sysLocales[6].NumberGrouping.Sizes[1] != 10 {
+		t.Fatalf("dummyHeadless sysLocales = %+v", dh.sysLocales)
+	}
+}
+
+type dummyPendingFileDialog struct {
+	req      FileDialogRequestDTO
+	canceled bool
+	settled  bool
+	closed   bool
+}
+
+func (d *dummyPendingFileDialog) Request() FileDialogRequestDTO { return d.req }
+func (d *dummyPendingFileDialog) Canceled() bool                { return d.canceled }
+func (d *dummyPendingFileDialog) ResolveOpen([]any, error) bool {
+	if d.settled {
+		return false
+	}
+	d.settled = true
+	return true
+}
+func (d *dummyPendingFileDialog) ResolveSave(any, error) bool {
+	if d.settled {
+		return false
+	}
+	d.settled = true
+	return true
+}
+func (d *dummyPendingFileDialog) CompleteNativeClose() { d.closed = true }
+
+type dummyFileDialogAndCloseBridge struct {
+	hold     bool
+	pending  []PendingFileDialogHandle
+	requests []FileDialogRequestDTO
+	closed   bool
+}
+
+func (b *dummyFileDialogAndCloseBridge) StubOpenFiles([]any, error) {}
+func (b *dummyFileDialogAndCloseBridge) StubSaveFile(any, error)    {}
+func (b *dummyFileDialogAndCloseBridge) HoldFileDialogs(hold bool)  { b.hold = hold }
+func (b *dummyFileDialogAndCloseBridge) PendingFileDialogs() []PendingFileDialogHandle {
+	return b.pending
+}
+func (b *dummyFileDialogAndCloseBridge) FileDialogRequests() []FileDialogRequestDTO {
+	return b.requests
+}
+func (b *dummyFileDialogAndCloseBridge) ClearFileDialogRequests() { b.requests = nil }
+func (b *dummyFileDialogAndCloseBridge) RequestClose()            { b.closed = true }
+
+func TestFileDialogAndWindowCloseBridgeContracts(t *testing.T) {
+	t.Parallel()
+	req := FileDialogRequestDTO{
+		Kind:            "open",
+		Title:           "Pick",
+		Multiple:        true,
+		Directories:     false,
+		AllowedSuffixes: []string{".txt"},
+		ParentWindowID:  7,
+	}
+	pend := &dummyPendingFileDialog{req: req, canceled: true}
+	bridge := &dummyFileDialogAndCloseBridge{
+		pending:  []PendingFileDialogHandle{pend},
+		requests: []FileDialogRequestDTO{req},
+	}
+	var fd FileDialogBridge = bridge
+	var wc WindowCloseBridge = bridge
+	fd.HoldFileDialogs(true)
+	fd.StubOpenFiles(nil, nil)
+	fd.StubSaveFile(nil, nil)
+	if len(fd.PendingFileDialogs()) != 1 || !fd.PendingFileDialogs()[0].Canceled() || fd.PendingFileDialogs()[0].Request().ParentWindowID != 7 {
+		t.Fatalf("unexpected PendingFileDialogs state")
+	}
+	if !pend.ResolveOpen(nil, nil) || pend.ResolveOpen(nil, nil) {
+		t.Fatalf("ResolveOpen settled semantics mismatch")
+	}
+	pend.CompleteNativeClose()
+	if !pend.closed || len(fd.FileDialogRequests()) != 1 {
+		t.Fatalf("unexpected pending/requests state")
+	}
+	fd.ClearFileDialogRequests()
+	if len(fd.FileDialogRequests()) != 0 {
+		t.Fatalf("ClearFileDialogRequests did not clear")
+	}
+	wc.RequestClose()
+	if !bridge.closed {
+		t.Fatalf("RequestClose did not invoke close")
+	}
+}
+
+type dummyExternalDnDBridge struct {
+	lastDragOp  uint8
+	lastDropOp  uint8
+	leftCount   int
+	triggerNode uint64
+}
+
+func (d *dummyExternalDnDBridge) DragExternalAt(_, _ float32, _ uint16, allowed uint8, _ bool) uint8 {
+	d.lastDragOp = allowed
+	return allowed
+}
+
+func (d *dummyExternalDnDBridge) DropExternalAt(_, _ float32, _ any, allowed uint8, _ bool) uint8 {
+	d.lastDropOp = allowed
+	return allowed
+}
+
+func (d *dummyExternalDnDBridge) LeaveExternalDrag() {
+	d.leftCount++
+}
+
+func (d *dummyExternalDnDBridge) TriggerExternalDragNode(nodeID uint64, chosen uint8) (any, uint8, error) {
+	d.triggerNode = nodeID
+	return "payload", chosen, nil
+}
+
+func TestExternalDnDBridgeContract(t *testing.T) {
+	t.Parallel()
+	impl := &dummyExternalDnDBridge{}
+	var b ExternalDnDBridge = impl
+	if got := b.DragExternalAt(10, 20, 1, 2, true); got != 2 {
+		t.Fatalf("DragExternalAt = %d, want 2", got)
+	}
+	if got := b.DropExternalAt(10, 20, "x", 2, true); got != 2 {
+		t.Fatalf("DropExternalAt = %d, want 2", got)
+	}
+	b.LeaveExternalDrag()
+	pkg, allowed, err := b.TriggerExternalDragNode(42, 2)
+	if err != nil || pkg != "payload" || allowed != 2 || impl.triggerNode != 42 || impl.leftCount != 1 {
+		t.Fatalf("unexpected TriggerExternalDragNode/Leave result: pkg=%v allowed=%d err=%v node=%d left=%d",
+			pkg, allowed, err, impl.triggerNode, impl.leftCount)
 	}
 }

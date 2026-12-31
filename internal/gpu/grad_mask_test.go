@@ -340,7 +340,7 @@ func TestGradMaskPipelineStrictAndRetrySafety(t *testing.T) {
 	retryScene.Reset(64, 64, black)
 	retryScene.AddGradMask(scene.GradMask{X: 0, Y: 0, Src: dotA, Key: 9001, Opacity: 1, C0: scene.Color{R: 1, A: 1}})
 	retryScene.AddGradMask(scene.GradMask{X: 4, Y: 0, Src: dotA, Key: 9002, Opacity: 1, C0: scene.Color{B: 1, A: 1}})
-	if err := c.prepare(&retryScene, nil, 64, 64, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(&retryScene, nil, 64, 64, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("expected errMaskPagesFull retry to succeed, got %v", err)
 	}
 	if len(c.gradMaskData) != 2 || len(c.gradMaskRefs) != 2 {
@@ -354,7 +354,7 @@ func TestGradMaskPipelineStrictAndRetrySafety(t *testing.T) {
 		GradMasks: []scene.GradMask{{Key: 55555, Opacity: 1, C0: scene.Color{R: 1, A: 1}}},
 		Cmds:      []scene.Cmd{{Kind: scene.CmdGradMasks, End: 1}},
 	}
-	if err := c.prepare(missing, nil, 8, 8, webgpu.TextureFormatRGBA8Unorm); !errors.Is(err, ErrSceneContent) {
+	if err := c.prepare(missing, nil, 8, 8, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); !errors.Is(err, ErrSceneContent) {
 		t.Fatalf("uncached GradMask without pixels err = %v, want ErrSceneContent", err)
 	}
 }

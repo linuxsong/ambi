@@ -142,6 +142,11 @@ const (
 	KeyFlagTextBridgeActive uint8 = 1 << 5
 	keyFlagsValidMask       uint8 = KeyFlagDown | KeyFlagRepeat | KeyFlagAltGraph | KeyFlagIsMac | KeyFlagComposing | KeyFlagTextBridgeActive
 
+	// TextCommitFlagFromComposition marks a MsgTextCommit emitted by a browser
+	// compositionend event rather than plain non-composition typing (D4672).
+	TextCommitFlagFromComposition uint8 = 1 << 0
+	textCommitFlagsValidMask      uint8 = TextCommitFlagFromComposition
+
 	SystemPrefsFlagDark                uint8 = 1 << 0
 	SystemPrefsFlagReducedMotion       uint8 = 1 << 1
 	SystemPrefsFlagHighContrast        uint8 = 1 << 2
@@ -272,10 +277,11 @@ type ControlMessage struct {
 	Key                 string
 
 	// Text fields (MsgTextPreedit, MsgTextCommit).
-	TextSessionGen uint64
-	TextCaretU16   uint32
-	OriginKeySeq   uint16
-	TextData       string
+	TextSessionGen      uint64
+	TextCaretU16        uint32
+	OriginKeySeq        uint16
+	TextFromComposition bool
+	TextData            string
 
 	// Accessibility fields (MsgAXActivate, MsgAXAction, MsgAXSetValue).
 	AXActive      bool
@@ -585,13 +591,13 @@ func decodeTextCommit(data []byte) (ControlMessage, int, error) {
 	if len(data) < TextCommitHeaderSize {
 		return ControlMessage{}, 0, ErrTruncatedControlMsg
 	}
-	reserved := data[1]
+	flags := data[1]
 	textLen := binary.LittleEndian.Uint16(data[2:4])
 	originKeySeq := binary.LittleEndian.Uint16(data[4:6])
 	reserved2 := binary.LittleEndian.Uint16(data[6:8])
 	sessionGen := binary.LittleEndian.Uint64(data[8:16])
 	tsMs := math.Float64frombits(binary.LittleEndian.Uint64(data[16:24]))
-	if reserved != 0 || reserved2 != 0 ||
+	if flags&^textCommitFlagsValidMask != 0 || reserved2 != 0 ||
 		textLen < 1 || int(textLen) > MaxTextPayloadBytes ||
 		sessionGen < 1 || sessionGen > maxSafeJSInt ||
 		!validTimestampMs(tsMs) {
@@ -606,11 +612,12 @@ func decodeTextCommit(data []byte) (ControlMessage, int, error) {
 		return ControlMessage{}, 0, ErrInvalidControlValue
 	}
 	return ControlMessage{
-		Type:           MsgTextCommit,
-		TextSessionGen: sessionGen,
-		OriginKeySeq:   originKeySeq,
-		TimestampMs:    tsMs,
-		TextData:       string(textBytes),
+		Type:                MsgTextCommit,
+		TextSessionGen:      sessionGen,
+		OriginKeySeq:        originKeySeq,
+		TextFromComposition: flags&TextCommitFlagFromComposition != 0,
+		TimestampMs:         tsMs,
+		TextData:            string(textBytes),
 	}, total, nil
 }
 
@@ -1160,7 +1167,11 @@ func EncodeTextCommit(msg ControlMessage) []byte {
 	total := TextCommitHeaderSize + len(msg.TextData)
 	buf := make([]byte, total)
 	buf[0] = MsgTextCommit
-	buf[1] = 0
+	var flags uint8
+	if msg.TextFromComposition {
+		flags |= TextCommitFlagFromComposition
+	}
+	buf[1] = flags
 	binary.LittleEndian.PutUint16(buf[2:4], uint16(len(msg.TextData)))
 	binary.LittleEndian.PutUint16(buf[4:6], msg.OriginKeySeq)
 	binary.LittleEndian.PutUint16(buf[6:8], 0)

@@ -29,6 +29,29 @@ func (st *phase1State) recordSeenScrollController(c *ScrollController, id NodeID
 	st.seenScrollControllers[c] = id
 }
 
+func (st *phase1State) removeSeenScrollControllerIfMatch(c *ScrollController, id NodeID) {
+	if c == nil || !id.Valid() || st.seenScrollControllers == nil {
+		return
+	}
+	if st.seenScrollControllers[c] != id {
+		return
+	}
+	delete(st.seenScrollControllers, c)
+}
+
+func (st *phase1State) setNodeScrollController(sc *scrollCold, id NodeID, next *ScrollController) {
+	if sc == nil {
+		return
+	}
+	if sc.controller != nil && sc.controller != next {
+		st.removeSeenScrollControllerIfMatch(sc.controller, id)
+	}
+	sc.controller = next
+	if next != nil {
+		st.recordSeenScrollController(next, id)
+	}
+}
+
 func (t *treeStore) scrollControllerOwnerConflict(c *ScrollController) bool {
 	if c == nil || c.ownerTree == nil || c.ownerTree == t {
 		return false
@@ -61,7 +84,7 @@ func (t *treeStore) commitScrollControllers(next map[*ScrollController]NodeID) {
 }
 
 func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
-	if len(t.overlays) == 0 && t.layoutBuilderCount == 0 {
+	if len(t.overlays) == 0 && t.virtualScrollCount == 0 && t.layoutBuilderCount == 0 {
 		t.commitScrollControllers(st.seenScrollControllers)
 		return
 	}
@@ -75,47 +98,40 @@ func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
 		if n == nil {
 			continue
 		}
-		if outer := outermostDeferredBuildHost(n); outer != nil {
-			if _, active := st.activeNodes[outer.id]; active {
-				merged[c] = id
-			}
+		if isDeferredDescendantPreservedByPhase1(st, n) {
+			merged[c] = id
 		}
 	}
 	t.commitScrollControllers(merged)
 }
 
-func (t *treeStore) commitLiveScrollControllers(root *RenderNode) {
-	if t == nil {
+func (t *treeStore) commitStagedScrollControllers(staged *map[*ScrollController]NodeID) {
+	if t == nil || staged == nil || (len(t.scrollControllers) == 0 && len(*staged) == 0) {
 		return
 	}
-	if root == nil {
-		t.commitScrollControllers(nil)
+	writeExternal := !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly())
+	for c, oldID := range t.scrollControllers {
+		if _, stillHere := (*staged)[c]; !stillHere && writeExternal && c.ownerTree == t && c.boundNode == oldID {
+			c.unbind()
+		}
+	}
+	if writeExternal {
+		for c, newID := range *staged {
+			c.bindToTree(t, newID)
+		}
+	}
+	if len(*staged) == 0 {
+		if t.scrollControllers != nil {
+			clear(t.scrollControllers)
+			if *staged == nil {
+				*staged = t.scrollControllers
+			}
+			t.scrollControllers = nil
+		}
 		return
 	}
-	var live map[*ScrollController]NodeID
-	var walk func(n *RenderNode)
-	walk = func(n *RenderNode) {
-		if n == nil || n.flags&flagDead != 0 {
-			return
-		}
-		if c := nodeScrollController(n); c != nil {
-			if live == nil {
-				live = make(map[*ScrollController]NodeID)
-			}
-			live[c] = n.id
-		}
-		if n.isOverlayHost() {
-			ov := n.overlayCold()
-			if ov == nil || ov.state != overlayActive {
-				return
-			}
-		}
-		for _, ch := range n.children {
-			walk(ch)
-		}
-	}
-	walk(root)
-	t.commitScrollControllers(live)
+	t.scrollControllers, *staged = *staged, t.scrollControllers
+	clear(*staged)
 }
 
 func (t *treeStore) pruneDeadScrollControllers() {
@@ -136,112 +152,4 @@ func (t *treeStore) pruneDeadScrollControllers() {
 		return
 	}
 	t.commitScrollControllers(next)
-}
-
-func findLiveScrollControllerNode(root *RenderNode, c *ScrollController) *RenderNode {
-	if root == nil || c == nil || root.flags&flagDead != 0 {
-		return nil
-	}
-	if nodeScrollController(root) == c {
-		return root
-	}
-	if root.isOverlayHost() {
-		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
-			return nil
-		}
-	}
-	for _, ch := range root.children {
-		if found := findLiveScrollControllerNode(ch, c); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func findLiveRefNode(root *RenderNode, r *Ref) *RenderNode {
-	if root == nil || r == nil || root.flags&flagDead != 0 {
-		return nil
-	}
-	if nodeRef(root) == r {
-		return root
-	}
-	if root.isOverlayHost() {
-		if ov := root.overlayCold(); ov == nil || ov.state != overlayActive {
-			return nil
-		}
-	}
-	for _, ch := range root.children {
-		if found := findLiveRefNode(ch, r); found != nil {
-			return found
-		}
-	}
-	return nil
-}
-
-func (p *framePipeline) resolvePendingScrollController(c *ScrollController, st *presentRestartState, s *overlayScratch) NodeID {
-	if c == nil || p.tree == nil {
-		return 0
-	}
-	if s != nil {
-		if id, ok := s.ovPendingScrollControllers[c]; ok {
-			return id
-		}
-		if id, ok := s.frameScrollControllers[c]; ok {
-			return id
-		}
-	}
-	if s == nil && st != nil && st.needLiveScrollCtrlCommit {
-		if found := findLiveScrollControllerNode(p.tree.rootNode(), c); found != nil {
-			return found.id
-		}
-		return 0
-	}
-	if st != nil && st.phase1ScrollPending {
-		if id, ok := st.phase1ScrollControllers[c]; ok {
-			return id
-		}
-	}
-	if id, ok := p.tree.scrollControllers[c]; ok {
-		if n := p.tree.arena.resolve(id); n != nil && nodeScrollController(n) == c {
-			if st != nil && st.phase1ScrollPending && outermostDeferredBuildHost(n) == nil {
-				return 0
-			}
-			return id
-		}
-	}
-	return 0
-}
-
-func (p *framePipeline) resolvePendingRef(r *Ref, st *presentRestartState, s *overlayScratch) NodeID {
-	if r == nil || p.tree == nil {
-		return 0
-	}
-	if s != nil {
-		if id, ok := s.ovPendingRefs[r]; ok {
-			return id
-		}
-		if id, ok := s.frameRefs[r]; ok {
-			return id
-		}
-	}
-	if s == nil && st != nil && st.needLiveRefCommit {
-		if found := findLiveRefNode(p.tree.rootNode(), r); found != nil {
-			return found.id
-		}
-		return 0
-	}
-	if st != nil && st.phase1RefsPending {
-		if id, ok := st.phase1Refs[r]; ok {
-			return id
-		}
-	}
-	if id, ok := p.tree.refs[r]; ok {
-		if n := p.tree.arena.resolve(id); n != nil && nodeRef(n) == r {
-			if st != nil && st.phase1RefsPending && outermostDeferredBuildHost(n) == nil {
-				return 0
-			}
-			return id
-		}
-	}
-	return 0
 }

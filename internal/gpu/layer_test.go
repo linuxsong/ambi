@@ -604,7 +604,7 @@ func BenchmarkLayerComposite(b *testing.B) {
 				if layered {
 					sc.PopLayer()
 				}
-				if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm); err != nil {
+				if err := c.prepare(&sc, nil, w, h, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 					b.Fatal(err)
 				}
 				enc := c.draw.CreateCommandEncoder()

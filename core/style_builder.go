@@ -19,12 +19,12 @@ type styleSpec struct {
 }
 
 type stateStyleTable struct {
-	hover, focus, active, disabled, dragging, dragOver *resolvedStyle
+	hover, focusWithin, focus, active, disabled, dragging, dragOver *resolvedStyle
 }
 
 func (t *stateStyleTable) isEmpty() bool {
 	return t == nil ||
-		(t.hover == nil && t.focus == nil && t.active == nil &&
+		(t.hover == nil && t.focusWithin == nil && t.focus == nil && t.active == nil &&
 			t.disabled == nil && t.dragging == nil && t.dragOver == nil)
 }
 
@@ -41,6 +41,7 @@ func cloneStateTable(src *stateStyleTable) *stateStyleTable {
 		return &cp
 	}
 	dst.hover = cloneSlot(src.hover)
+	dst.focusWithin = cloneSlot(src.focusWithin)
 	dst.focus = cloneSlot(src.focus)
 	dst.active = cloneSlot(src.active)
 	dst.disabled = cloneSlot(src.disabled)
@@ -71,6 +72,12 @@ var (
 			direction: dirGrid,
 		},
 	}
+	pinnedRowSpec = &styleSpec{
+		core: resolvedStyle{
+			set:       [2]uint64{sDirection, 0},
+			direction: dirRow,
+		},
+	}
 )
 
 type builderFlags uint8
@@ -87,6 +94,7 @@ type stateSlotKind uint8
 
 const (
 	stateSlotHover stateSlotKind = iota
+	stateSlotFocusWithin
 	stateSlotFocus
 	stateSlotActive
 	stateSlotDisabled
@@ -98,6 +106,8 @@ func stateSlotPtr(t *stateStyleTable, kind stateSlotKind) **resolvedStyle {
 	switch kind {
 	case stateSlotHover:
 		return &t.hover
+	case stateSlotFocusWithin:
+		return &t.focusWithin
 	case stateSlotFocus:
 		return &t.focus
 	case stateSlotActive:
@@ -243,6 +253,7 @@ func (b *StyleBuilder) Apply(styles ...Style) *StyleBuilder {
 func (b *StyleBuilder) mergeStateTable(src *stateStyleTable) {
 	dst := b.ensureStates()
 	mergeStateSlot(&dst.hover, src.hover)
+	mergeStateSlot(&dst.focusWithin, src.focusWithin)
 	mergeStateSlot(&dst.focus, src.focus)
 	mergeStateSlot(&dst.active, src.active)
 	mergeStateSlot(&dst.disabled, src.disabled)
@@ -319,7 +330,7 @@ func (b *StyleBuilder) commitStateFunc(kind stateSlotKind, sub *StyleBuilder) *S
 }
 
 // Interaction state methods. Resolved precedence order:
-// Hover < Focus < Active < Disabled < Dragging < DragOver.
+// Hover < FocusWithin < Focus < Active < Disabled < Dragging < DragOver.
 
 // Hover merges style.core into the hover interaction state.
 func (b *StyleBuilder) Hover(style Style) *StyleBuilder {
@@ -329,6 +340,16 @@ func (b *StyleBuilder) Hover(style Style) *StyleBuilder {
 // HoverFunc edits the hover interaction state inline using a sealed sub-builder.
 func (b *StyleBuilder) HoverFunc(fn func(*StyleBuilder)) *StyleBuilder {
 	return b.applyStateFunc("HoverFunc", stateSlotHover, fn)
+}
+
+// FocusWithin merges style.core into the :focus-within interaction state.
+func (b *StyleBuilder) FocusWithin(style Style) *StyleBuilder {
+	return b.applyStateStyle("FocusWithin", stateSlotFocusWithin, style)
+}
+
+// FocusWithinFunc edits the :focus-within interaction state inline using a sealed sub-builder.
+func (b *StyleBuilder) FocusWithinFunc(fn func(*StyleBuilder)) *StyleBuilder {
+	return b.applyStateFunc("FocusWithinFunc", stateSlotFocusWithin, fn)
 }
 
 // Focus merges style.core into the focus interaction state.
@@ -864,6 +885,38 @@ func (b *StyleBuilder) MaxWidth(v float32) *StyleBuilder {
 func (b *StyleBuilder) MaxHeight(v float32) *StyleBuilder {
 	s := b.ensureWritable()
 	s.maxH = nonNegPx(v)
+	s.set[0] |= sMaxH
+	return b
+}
+
+// MinWidthPercent sets the minimum width as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MinWidthPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.minW = sanitizeNonNegPercent(p)
+	s.set[0] |= sMinW
+	return b
+}
+
+// MinHeightPercent sets the minimum height as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MinHeightPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.minH = sanitizeNonNegPercent(p)
+	s.set[0] |= sMinH
+	return b
+}
+
+// MaxWidthPercent sets the maximum width as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MaxWidthPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.maxW = sanitizeNonNegPercent(p)
+	s.set[0] |= sMaxW
+	return b
+}
+
+// MaxHeightPercent sets the maximum height as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MaxHeightPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.maxH = sanitizeNonNegPercent(p)
 	s.set[0] |= sMaxH
 	return b
 }
@@ -1404,6 +1457,10 @@ func (b *StyleBuilder) TextScaleFixed(fixed bool) *StyleBuilder {
 }
 
 // TextRole sets the semantic typographic role resolved from Theme (inherited).
+// Setting a non-inherit role acts like a CSS font shorthand and clears any
+// earlier FontSize, LineHeight, and FontWeight declarations on this builder
+// (and earlier merged style layers); subsequent FontSize/LineHeight/FontWeight
+// calls override individual properties.
 func (b *StyleBuilder) TextRole(r TextRole) *StyleBuilder {
 	if r > TextRoleCaption {
 		r = TextRoleInherit
@@ -1411,6 +1468,12 @@ func (b *StyleBuilder) TextRole(r TextRole) *StyleBuilder {
 	s := b.ensureWritable()
 	s.textRole = r
 	s.set[1] |= sTextRole
+	if r != TextRoleInherit {
+		s.set[0] &^= sFontSize | sLineHeight | sWeight
+		s.fontSize = 0
+		s.lineHeight = 0
+		s.weight = 0
+	}
 	return b
 }
 
@@ -1591,5 +1654,17 @@ func (b *StyleBuilder) Elevation(level Elevation) *StyleBuilder {
 	p.elevation = level
 	s.setPaintRare(p)
 	s.set[1] |= sElevation
+	return b
+}
+
+// FocusRing controls how the system focus ring is drawn when this element or a
+// descendant holds visible keyboard focus (D4726 #2). Unknown values normalize
+// to FocusRingAuto.
+func (b *StyleBuilder) FocusRing(mode FocusRingMode) *StyleBuilder {
+	s := b.ensureWritable()
+	p := s.paintRareValues()
+	p.focusRingMode = normalizeFocusRingMode(mode)
+	s.setPaintRare(p)
+	s.set[1] |= sFocusRing
 	return b
 }

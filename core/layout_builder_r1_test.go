@@ -55,6 +55,7 @@ func TestLayoutBuilderR1P1RetainedColdEditableAndLinkOracle(t *testing.T) {
 	}
 
 	// Direct assertion on clonePreFrameTree verifying editable spec/preferredX and textLink label/href survive.
+	edNode.cold.editable.preferredX = editablePreferredX{x: 42.5, valid: true}
 	cloned := clonePreFrameTree(tree)
 	refEdID, ok := cloned.verifyMainToRef[edNode.id]
 	if !ok {
@@ -144,7 +145,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 		sibScroll := findNodeByID(tree.rootNode(), "ov-sib-scroll")
 		if sibHolder == nil || sharedRef.NodeID() != sibHolder.id ||
 			sibScroll == nil || tree.scrollControllers[sharedSC] != sibScroll.id ||
-			tree.globalKeys[scopedGlobalKey{hostID: nodeGlobalKeyHostID(sibHolder), key: sharedGK}] != sibHolder.id {
+			tree.globalKeys[scopedGlobalKey{hostID: nodeDeferredHostID(sibHolder), key: sharedGK}] != sibHolder.id {
 			t.Fatalf("overlay handoff live bindings wrong: holder=%v ref=%v sc=%v", sibHolder, sharedRef.NodeID(), tree.scrollControllers[sharedSC])
 		}
 	})
@@ -272,7 +273,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 				sibScroll := findNodeByID(tree.rootNode(), "outer-sib-scroll")
 				if sibHolder == nil || sharedRef.NodeID() != sibHolder.id ||
 					sibScroll == nil || tree.scrollControllers[sharedSC] != sibScroll.id ||
-					tree.globalKeys[scopedGlobalKey{hostID: nodeGlobalKeyHostID(sibHolder), key: sharedGK}] != sibHolder.id {
+					tree.globalKeys[scopedGlobalKey{hostID: nodeDeferredHostID(sibHolder), key: sharedGK}] != sibHolder.id {
 					t.Fatalf("nested LB handoff (%s) bindings wrong: ref=%v sc=%v", name, sharedRef.NodeID(), tree.scrollControllers[sharedSC])
 				}
 			})
@@ -522,8 +523,8 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 	})
 	t.Run("paint_fallback_with_hidden_main_lb_cold_waveSet", func(t *testing.T) {
 		// Main tree has a hidden LayoutBuilder (layoutBuilderCount == 1) that never queues a wave,
-		// so lbScratch.waveSet stays nil when a sibling ErrorBoundary fails in Paint and enters
-		// computeFallbackLayoutWithBuilders -> findFallbackLBConflict.
+		// The wave set stays empty when a sibling ErrorBoundary fails in Paint and
+		// enters computeFallbackLayoutWithBuilders.
 		root := Column(
 			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
 				return Div().Style(NewStyle().Width(10).Height(10).Build())
@@ -1088,7 +1089,7 @@ func TestLayoutBuilderR1P2EnclosingOverlayExternalOwnership(t *testing.T) {
 		t.Fatalf("expected fallback LB inside Overlay to detect enclosing Overlay sibling Ref conflict, got %v", outerErr)
 	}
 
-	// Direct unit check on collectExternalScopeOwnership with scope.ovScratch == nil && seedMainOnly inside an Overlay.
+	// Recovery seeding must rank an enclosing Overlay sibling ahead of the fallback.
 	app := NewApp()
 	tree := newTreeStore(app)
 	pipe := &framePipeline{tree: tree}
@@ -1111,16 +1112,10 @@ func TestLayoutBuilderR1P2EnclosingOverlayExternalOwnership(t *testing.T) {
 	ovHost.children = []*RenderNode{sibNode, fbBN}
 	rootDiv.children = []*RenderNode{ovHost}
 
-	s := &lbFrameScratch{}
-	s.waveSet = map[NodeID]struct{}{fbBN.id: {}}
-	pipe.collectExternalScopeOwnership(lbScopeSpec{
-		kind:     lbScopeFallback,
-		scopeID:  fbBN.id,
-		root:     fbBN,
-		seedMode: seedMainOnly,
-	}, s, nil)
-	if s.extGKs[ovSibGK] != sibNode.id || s.extRefs[ovSibRef] != sibNode.id {
-		t.Fatalf("collectExternalScopeOwnership missed enclosing Overlay sibling: gk=%v ref=%v want=%v",
-			s.extGKs[ovSibGK], s.extRefs[ovSibRef], sibNode.id)
+	localSt := newPhase1State(tree)
+	pipe.seedRecovery(localSt, fbBN)
+	if localSt.seenGlobalKeys[ovSibGK] != sibNode.id || localSt.seenRefs[ovSibRef] != sibNode.id {
+		t.Fatalf("seedRecovery missed enclosing Overlay sibling: gk=%v ref=%v want=%v",
+			localSt.seenGlobalKeys[ovSibGK], localSt.seenRefs[ovSibRef], sibNode.id)
 	}
 }

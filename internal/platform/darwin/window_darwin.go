@@ -172,6 +172,7 @@ func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window
 
 func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions, parent *window, panel *trayPanel, h platform.Handler) (*window, error) {
 	viewClass := clsView
+	axDisabled := accessibilityDisabled()
 	accessKitLibrary := loadWindowAccessKit()
 	if accessKitLibrary != nil {
 		viewClass = clsAccessKitView
@@ -189,6 +190,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		resizable: opts.Resizable, kind: opts.Kind, modality: opts.Modal,
 		nativeSheet: isNativeSheetOptions(parent, opts.Kind, opts.Modal),
 		normalWidth: rect.Size.W, normalHeight: rect.Size.H,
+		ax: axState{disabled: axDisabled},
 	}
 	w.occlusionArgs = [2]uintptr{uintptr(nsWin), uintptr(selOcclusionState)}
 	viewWindows[view] = w
@@ -560,10 +562,6 @@ func (w *window) SetTitle(title string) {
 	w.scheduleTitleBarUpdate()
 }
 
-// CommitsCompositionOnBlur implements platform.Window: like NSTextView,
-// leaving a field commits its composition.
-func (w *window) CommitsCompositionOnBlur() bool { return true }
-
 // SetKeyCapture implements platform.Window: while on, the content view
 // takes key equivalents before the main menu (see performKeyEquivalent:).
 func (w *window) SetKeyCapture(on bool) {
@@ -711,22 +709,16 @@ func (w *window) Activate() {
 // VisibilityChanged(false) for detached sheets that become hidden.
 func (w *window) Close() {
 	assertMain("Window.Close")
-	if w.closed || w.app.ffiTripped() {
+	if w.closed {
 		return
 	}
 	withPool(func() {
 		if w.isNativeSheetClosingOrHeld() {
 			w.teardown()
-			if w.app.ffiTripped() {
-				return
-			}
 			if w.app == nil || !w.app.running || w.app.shuttingDown {
 				if !w.destroyed && w.nsWindow != 0 {
 					send(w.nsWindow, "orderOut:", objc.ID(0))
 					send(w.nsWindow, "close")
-				}
-				if w.app.ffiTripped() {
-					return
 				}
 				w.releaseSheetHold()
 			}
@@ -957,7 +949,7 @@ func (w *window) fullScreenExitFailed() {
 func (w *window) teardown() { w.teardownWithNativeClose(false) }
 
 func (w *window) teardownWithNativeClose(closeNative bool) {
-	if w.closed || w.app.ffiTripped() {
+	if w.closed {
 		return
 	}
 	w.pendingReveal = false
@@ -967,28 +959,13 @@ func (w *window) teardownWithNativeClose(closeNative bool) {
 	w.closed = true
 	if w.app != nil {
 		w.app.cancelFilePanelForWindow(w)
-		if w.app.ffiTripped() {
-			return
-		}
 	}
 	w.detachTreeOnClose()
-	if w.app.ffiTripped() {
-		return
-	}
 	if closeNative && !w.destroyed && w.nsWindow != 0 {
 		send(w.nsWindow, "close")
-		if w.app.ffiTripped() {
-			return
-		}
 	}
 	w.draggingExitedForClose()
-	if w.app.ffiTripped() {
-		return
-	}
 	w.app.cancelShareSessionsForWindow(w)
-	if w.app.ffiTripped() {
-		return
-	}
 	w.unregisterPresentation()
 	if w.panel != nil {
 		w.panel.detachOwner()
@@ -1000,9 +977,6 @@ func (w *window) teardownWithNativeClose(closeNative bool) {
 	for id, h := range w.webHosts {
 		delete(w.webHosts, id)
 		h.destroy()
-		if w.app.ffiTripped() {
-			return
-		}
 	}
 	w.webOrder, w.failedHosts = nil, nil
 	if w.accessKit != nil {
@@ -1010,9 +984,6 @@ func (w *window) teardownWithNativeClose(closeNative bool) {
 		w.accessKit = nil
 	} else {
 		w.clearAX()
-	}
-	if w.app.ffiTripped() {
-		return
 	}
 	// The handler releases its GPU surface here, while the layer and the
 	// window still exist.
@@ -1475,7 +1446,7 @@ func (w *window) location(event objc.ID) nsPoint {
 func (w *window) resetPointerState() {
 	w.buttons = 0
 	w.saveTitleBarMouseDown(0)
-	w.ime.mouse = false
+	w.ime.clearMouse()
 }
 
 // cancelPointerStream resets local pointer state before notifying the handler

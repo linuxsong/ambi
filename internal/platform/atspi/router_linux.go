@@ -268,6 +268,14 @@ func isQueuedWriteCall(msg *dbus.Message) (parsedPath, bool) {
 		if iface == selectionIface || iface == "" {
 			return parsed, true
 		}
+	case "SetCaretOffset", "AddSelection", "RemoveSelection", "SetSelection":
+		if iface == textIface || iface == "" {
+			return parsed, true
+		}
+	case "SetTextContents", "InsertText", "DeleteText":
+		if iface == editableTextIface || iface == "" {
+			return parsed, true
+		}
 	}
 	return parsedPath{}, false
 }
@@ -360,6 +368,8 @@ func (r *connRouter) LookupObject(path dbus.ObjectPath) (dbus.ServerObject, bool
 	switch parsed.kind {
 	case pathAppRoot:
 		return routedObject{router: r, path: path, kind: pathAppRoot}, true
+	case pathCache:
+		return routedObject{router: r, path: path, kind: pathCache}, true
 	case pathAccessibleBase:
 		return routedObject{router: r, path: path, kind: pathAccessibleBase}, true
 	case pathEpochDir:
@@ -420,6 +430,18 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 			err:    makeDBusError(errUnknownObject, fmt.Sprintf("No such object '%s'", string(o.path))),
 		}, true
 	}
+	if o.kind == pathCache {
+		if name == "" {
+			return routedInterface{obj: o, iface: ""}, true
+		}
+		if name == cacheIface || name == propsIface || name == introspectIface {
+			return routedInterface{obj: o, iface: name}, true
+		}
+		return errInterface{
+			router: o.router,
+			err:    makeDBusError(errUnknownInterface, fmt.Sprintf("Object does not implement the interface '%s'", name)),
+		}, true
+	}
 	if name == "" {
 		return routedInterface{obj: o, iface: ""}, true
 	}
@@ -452,6 +474,14 @@ func (o routedObject) LookupInterface(name string) (dbus.Interface, bool) {
 		}
 	case selectionIface:
 		if o.kind == pathWindowNode && o.ifaces.has(ifaceSelection) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case textIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceText) {
+			return routedInterface{obj: o, iface: name}, true
+		}
+	case editableTextIface:
+		if o.kind == pathWindowNode && o.ifaces.has(ifaceEditableText) {
 			return routedInterface{obj: o, iface: name}, true
 		}
 	}
@@ -493,8 +523,17 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 		}
 		return "", false
 	}
+	if kind == pathCache {
+		candidates := [3]string{cacheIface, propsIface, introspectIface}
+		for _, cand := range candidates {
+			if hasMethod(kind, ifaces, cand, member) {
+				return cand, true
+			}
+		}
+		return "", false
+	}
 	if kind == pathWindowNode {
-		candidates := [8]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, propsIface, introspectIface}
+		candidates := [10]string{accessibleIface, componentIface, actionIface, tableIface, tableCellIface, selectionIface, textIface, editableTextIface, propsIface, introspectIface}
 		for _, cand := range candidates {
 			if hasMethod(kind, ifaces, cand, member) {
 				return cand, true
@@ -514,12 +553,17 @@ func resolveMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) 
 func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool {
 	switch iface {
 	case accessibleIface:
+		if kind == pathCache {
+			return false
+		}
 		switch member {
 		case "GetChildAtIndex", "GetChildren", "GetIndexInParent", "GetRelationSet",
 			"GetRole", "GetRoleName", "GetLocalizedRoleName", "GetState",
 			"GetAttributes", "GetApplication", "GetInterfaces":
 			return true
 		}
+	case cacheIface:
+		return kind == pathCache && member == "GetItems"
 	case applicationIface:
 		if kind != pathAppRoot {
 			return false
@@ -574,6 +618,28 @@ func hasMethod(kind parsedPathKind, ifaces ifaceMask, iface, member string) bool
 		switch member {
 		case "GetSelectedChild", "IsChildSelected", "SelectChild", "DeselectChild",
 			"DeselectSelectedChild", "SelectAll", "ClearSelection":
+			return true
+		}
+	case textIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceText) {
+			return false
+		}
+		switch member {
+		case "GetText", "SetCaretOffset", "GetTextBeforeOffset", "GetTextAtOffset",
+			"GetTextAfterOffset", "GetStringAtOffset", "GetCharacterAtOffset",
+			"GetAttributeValue", "GetAttributes", "GetDefaultAttributes",
+			"GetDefaultAttributeSet", "GetCharacterExtents", "GetOffsetAtPoint",
+			"GetNSelections", "GetSelection", "AddSelection", "RemoveSelection",
+			"SetSelection", "GetRangeExtents", "GetBoundedRanges", "GetAttributeRun",
+			"ScrollSubstringTo", "ScrollSubstringToPoint":
+			return true
+		}
+	case editableTextIface:
+		if kind != pathWindowNode || !ifaces.has(ifaceEditableText) {
+			return false
+		}
+		switch member {
+		case "SetTextContents", "InsertText", "CopyText", "CutText", "DeleteText", "PasteText":
 			return true
 		}
 	case propsIface:
@@ -662,6 +728,12 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 	if m.iface == selectionIface && isSelectionWriteMethod(m.method) {
 		return r.handleSelectionWrite(m.obj, m.method, env)
 	}
+	if m.iface == textIface && isTextWriteMethod(m.method) {
+		return r.handleTextWrite(m.obj, m.method, env)
+	}
+	if m.iface == editableTextIface && isEditableTextWriteMethod(m.method) {
+		return r.handleEditableTextWrite(m.obj, m.method, env)
+	}
 	r.cancelPending(env.msg)
 	switch m.iface {
 	case introspectIface:
@@ -670,6 +742,8 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleProperties(m.obj, env.sender, m.method, env.body)
 	case accessibleIface:
 		return r.handleAccessible(m.obj, m.method, env.body)
+	case cacheIface:
+		return r.handleCache(m.method, env.body)
 	case applicationIface:
 		return r.handleApplication(m.method, env.body)
 	case componentIface:
@@ -682,6 +756,10 @@ func (m routedMethod) Call(args ...any) ([]any, error) {
 		return r.handleTableCell(m.obj, m.method, env.body)
 	case selectionIface:
 		return r.handleSelection(m.obj, m.method, env.body)
+	case textIface:
+		return r.handleText(m.obj, m.method, env.body)
+	case editableTextIface:
+		return r.handleEditableText(m.obj, m.method, env.body)
 	default:
 		return nil, makeDBusError(errUnknownInterface, m.iface)
 	}
@@ -737,6 +815,9 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 		b.WriteString(xmlAccessibleInterface)
 		b.WriteString(xmlApplicationInterface)
 		b.WriteString(xmlStandardInterfaces)
+	case pathCache:
+		b.WriteString(xmlCacheInterface)
+		b.WriteString(xmlStandardInterfaces)
 	case pathWindowNode:
 		_, _, node, err := r.resolveNode(obj)
 		if err != nil {
@@ -758,6 +839,12 @@ func (r *connRouter) handleIntrospect(obj routedObject, body []any) ([]any, erro
 		}
 		if node.ifaces.has(ifaceTableCell) {
 			b.WriteString(xmlTableCellInterface)
+		}
+		if node.ifaces.has(ifaceText) {
+			b.WriteString(xmlTextInterface)
+		}
+		if node.ifaces.has(ifaceEditableText) {
+			b.WriteString(xmlEditableTextInterface)
 		}
 		b.WriteString(xmlStandardInterfaces)
 	default:
@@ -807,6 +894,8 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 	switch iface {
 	case accessibleIface:
 		return kind == pathAppRoot || kind == pathWindowNode
+	case cacheIface:
+		return kind == pathCache
 	case applicationIface:
 		return kind == pathAppRoot
 	case componentIface:
@@ -821,12 +910,22 @@ func implementsInterface(kind parsedPathKind, ifaces ifaceMask, iface string) bo
 		return kind == pathWindowNode && ifaces.has(ifaceTableCell)
 	case selectionIface:
 		return kind == pathWindowNode && ifaces.has(ifaceSelection)
+	case textIface:
+		return kind == pathWindowNode && ifaces.has(ifaceText)
+	case editableTextIface:
+		return kind == pathWindowNode && ifaces.has(ifaceEditableText)
 	default:
 		return false
 	}
 }
 
 func (r *connRouter) resolvePropertyNode(obj routedObject, iface string) (*busSnapshot, *winSnapshot, *pubNode, error) {
+	if obj.kind == pathCache {
+		if !implementsInterface(obj.kind, 0, iface) {
+			return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
+		}
+		return r.currentSnapshot(), nil, nil, nil
+	}
 	if obj.kind != pathWindowNode {
 		if !implementsInterface(obj.kind, 0, iface) {
 			return nil, nil, nil, makeDBusError(errUnknownInterface, iface)
@@ -849,6 +948,8 @@ func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Var
 		return dbus.Variant{}, err
 	}
 	switch iface {
+	case cacheIface:
+		return getCacheProperty(prop)
 	case applicationIface:
 		return r.getApplicationProperty(prop)
 	case componentIface:
@@ -866,6 +967,10 @@ func (r *connRouter) getProperty(obj routedObject, iface, prop string) (dbus.Var
 		return getTableCellProperty(win, r.busNameString(), node, prop)
 	case selectionIface:
 		return getSelectionProperty(node, prop)
+	case textIface:
+		return getTextProperty(node, prop)
+	case editableTextIface:
+		return getEditableTextProperty(prop)
 	case accessibleIface:
 		return r.getAccessibleProperty(snap, win, node, prop)
 	default:
@@ -966,6 +1071,8 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 		return nil, err
 	}
 	switch iface {
+	case cacheIface:
+		return allCacheProperties(), nil
 	case applicationIface:
 		return map[string]dbus.Variant{
 			"ToolkitName":      dbus.MakeVariant(toolkitName),
@@ -999,6 +1106,10 @@ func (r *connRouter) getAllProperties(obj routedObject, iface string) (map[strin
 		return allTableCellProperties(win, r.busNameString(), node), nil
 	case selectionIface:
 		return allSelectionProperties(node), nil
+	case textIface:
+		return allTextProperties(node), nil
+	case editableTextIface:
+		return allEditableTextProperties(), nil
 	case accessibleIface:
 		return r.allAccessibleProperties(snap, win, node), nil
 	default:
@@ -1043,6 +1154,8 @@ func hasProperty(iface, prop string) bool {
 		case "version", "Name", "Description", "HelpText", "Parent", "ChildCount", "Locale", "AccessibleId":
 			return true
 		}
+	case cacheIface:
+		return prop == "version"
 	case applicationIface:
 		switch prop {
 		case "ToolkitName", "Version", "ToolkitVersion", "InterfaceVersion", "AtspiVersion", "Id":
@@ -1069,6 +1182,10 @@ func hasProperty(iface, prop string) bool {
 		}
 	case selectionIface:
 		return prop == "version" || prop == "NSelectedChildren"
+	case textIface:
+		return prop == "version" || prop == "CharacterCount" || prop == "CaretOffset"
+	case editableTextIface:
+		return prop == "version"
 	}
 	return false
 }
@@ -1245,7 +1362,7 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRelationSet takes no arguments")
 		}
-		return []any{[]relationEntry{}}, nil
+		return []any{buildRelationSet(busName, win, node)}, nil
 	case "GetRole":
 		if len(body) != 0 {
 			return nil, makeDBusError(errInvalidArgs, "GetRole takes no arguments")
@@ -1294,6 +1411,45 @@ func (r *connRouter) handleAccessible(obj routedObject, method string, body []an
 	default:
 		return nil, makeDBusError(errUnknownMethod, method)
 	}
+}
+
+func buildRelationSet(busName string, win *winSnapshot, node *pubNode) []relationEntry {
+	if node == nil || win == nil || node.relations == nil {
+		return []relationEntry{}
+	}
+	rel := node.relations
+	var out []relationEntry
+	appendRelationEntry(&out, busName, win, RelationLabelFor, rel.labelFor)
+	appendRelationEntry(&out, busName, win, RelationLabelledBy, rel.labelledBy)
+	appendRelationEntry(&out, busName, win, RelationDescriptionFor, rel.descriptionFor)
+	appendRelationEntry(&out, busName, win, RelationDescribedBy, rel.describedBy)
+	if len(out) == 0 {
+		return []relationEntry{}
+	}
+	return out
+}
+
+func appendRelationEntry(out *[]relationEntry, busName string, win *winSnapshot, kind Relation, targetIDs []uint64) {
+	if len(targetIDs) == 0 {
+		return
+	}
+	refs := make([]objectRef, 0, len(targetIDs))
+	for _, tid := range targetIDs {
+		if win.nodes[tid] == nil {
+			continue
+		}
+		refs = append(refs, objectRef{
+			Name: busName,
+			Path: formatNodePath(win.winEpoch, tid),
+		})
+	}
+	if len(refs) == 0 {
+		return
+	}
+	*out = append(*out, relationEntry{
+		Relation: uint32(kind),
+		Targets:  refs,
+	})
 }
 
 func handleGetChildAtIndex(snap *busSnapshot, win *winSnapshot, node *pubNode, busName string, body []any) ([]any, error) {

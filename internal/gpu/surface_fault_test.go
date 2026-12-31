@@ -29,6 +29,7 @@ func newFaultSurface(t *testing.T, sc *scene.Scene) (*Context, *Surface) {
 
 func newFaultSurfaceWithQuota(t *testing.T, sc *scene.Scene, quota *AbandonedQuota) (*Context, *Surface) {
 	t.Helper()
+	requireWGPUBackend(t)
 	target := newTestTarget(t, 32, 32)
 	c := openTestContextWithQuota(t, quota)
 	s, err := c.NewSurface(target)
@@ -108,7 +109,7 @@ func TestPresentAfterDeviceLoss(t *testing.T) {
 	for _, reported := range []bool{false, true} {
 		var sc scene.Scene
 		c, s := newFaultSurface(t, &sc)
-		if err := c.prepare(&sc, nil, 32, 32, s.format); err != nil {
+		if err := c.prepare(&sc, nil, 32, 32, s.format, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatal(err)
 		}
 		texture := acquire(t, s)
@@ -166,7 +167,7 @@ func TestNativeAbandonedContextCloseAndRecreate(t *testing.T) {
 func TestPresentAfterValidationError(t *testing.T) {
 	var sc scene.Scene
 	c, s := newFaultSurface(t, &sc)
-	if err := c.prepare(&sc, nil, 32, 32, s.format); err != nil {
+	if err := c.prepare(&sc, nil, 32, 32, s.format, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	texture := acquire(t, s)
@@ -202,7 +203,7 @@ func TestNativeEmptySubmitReleasesWrites(t *testing.T) {
 	const frames = 200
 	s0, r0 := c.Stats(), residentMiB()
 	for range frames {
-		if err := c.prepare(&sc, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(&sc, nil, 32, 32, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatal(err)
 		}
 		c.flushWrites()

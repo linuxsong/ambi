@@ -553,15 +553,16 @@ func projectRichSemanticOutput(content string, spans []TextSpan) (semLabel strin
 	return semLabel, inline, hasAlt
 }
 
-func buildTextRuns(spans []TextSpan, scale float32, dst []text.Run) []text.Run {
+func buildTextRuns(spans []TextSpan, scale, textScale float32, dst []text.Run) []text.Run {
 	scale = normalizeScale(scale)
+	textScale = normalizeScale(textScale)
 	off := 0
 	for i := range spans {
 		sp := spans[i]
 		off += len(sp.text)
 		var sizePx float32
 		if sp.size > 0 {
-			sizePx = sp.size * scale
+			sizePx = sp.size * textScale * scale
 		}
 		var lang string
 		if sp.lang != 0 {
@@ -830,7 +831,7 @@ func (t *treeStore) applyDerivedLinkCommon(
 			elemInteract.onClick = defaultHrefClick
 		}
 	}
-	actionsChanged, semChanged := syncNodeInteract(c, &elemInteract, nil, nil, nil, nil, nil)
+	actionsChanged, semChanged := syncNodeInteract(t, c, &elemInteract, nil, nil, nil, nil, nil)
 	if actionsChanged {
 		t.actionsDirty = true
 	}
@@ -1077,10 +1078,7 @@ func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
 	}
 	invScale := 1 / normalizeScale(tc.lastScale)
 	contentX, contentY, availW := textContentBox(n)
-	fontSize := tc.fontSize
-	if !(fontSize > 0) || !isFinite(fontSize) {
-		fontSize = defaultFontSize
-	}
+	fontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
 	underlineBottomOffset := max(1.5, fontSize*0.12) + max(1, fontSize/14)
 	boxExpand := float32(0)
 	if tc.rich.hasVisibleBox {
@@ -1107,11 +1105,11 @@ func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
 	return ink
 }
 
-func textLinkSummaryBounds(n *RenderNode, nodeTheme *Theme, focusVisible bool) (ink, hit Rect) {
+func textLinkSummaryBounds(t *treeStore, focusID NodeID, focusVisible bool, n *RenderNode, nodeTheme *Theme) (ink, hit Rect) {
 	if n.cold == nil || n.cold.textLink == nil {
 		return Rect{}, Rect{}
 	}
-	showFocus := focusRingVisibleFor(n, nodeTheme, focusVisible)
+	showFocus := focusRingVisibleFor(t, focusID, focusVisible, n, nodeTheme)
 	for _, r := range n.cold.textLink.hits {
 		hit = hit.Union(r)
 		if showFocus {
@@ -1168,7 +1166,7 @@ func linkNodeForSpan(n *RenderNode, sp TextSpan) *RenderNode {
 }
 
 func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, nodeTheme *Theme) {
-	if !focusRingVisibleFor(n, nodeTheme, p.focusVisible()) || n.cold == nil || n.cold.textLink == nil {
+	if !focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) || n.cold == nil || n.cold.textLink == nil {
 		return
 	}
 	focusCol := toSceneColor(nodeTheme.Focus.Resolve(nodeTheme))
@@ -1184,11 +1182,12 @@ func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, 
 func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, richPaintExtent Rect) {
 	redactLogical := n.bounds.Union(richPaintExtent)
 	focusVis := p.focusVisible()
+	focusID := p.focusNodeID()
 	for _, ch := range n.children {
 		if ch == nil || ch.kind != kindTextLink || ch.flags&(flagDead|flagHidden) != 0 {
 			continue
 		}
-		if !focusRingVisibleFor(ch, nodeTheme, focusVis) || ch.cold == nil || ch.cold.textLink == nil {
+		if !focusRingVisibleFor(p.tree, focusID, focusVis, ch, nodeTheme) || ch.cold == nil || ch.cold.textLink == nil {
 			continue
 		}
 		for _, r := range ch.cold.textLink.hits {
@@ -1213,6 +1212,18 @@ func (p *framePipeline) paintRichTextNode(
 	scale float32,
 	contentX, contentY, availW float32,
 ) Rect {
+	return p.paintRichTextNodeWithSelection(sc, n, tc, nil, scale, contentX, contentY, availW, nil)
+}
+
+func (p *framePipeline) paintRichTextNodeWithSelection(
+	sc *scene.Scene,
+	n *RenderNode,
+	tc *textCold,
+	nodeTheme *Theme,
+	scale float32,
+	contentX, contentY, availW float32,
+	tx *presentRestartState,
+) Rect {
 	invScale := 1 / scale
 	visClip := fromSceneRect(sc.CurrentClip())
 	if visClip.Empty() {
@@ -1220,6 +1231,10 @@ func (p *framePipeline) paintRichTextNode(
 	}
 	// Pass 1: paint inline decoration boxes across all lines before any glyphs.
 	extent := paintRichBoxes(sc, tc, contentX, contentY, availW, invScale, visClip)
+
+	// Paint read-only text selection highlight between Pass 1 and Pass 2
+	// without merging into extent so private mask geometry has zero side channel.
+	paintReadOnlyTextSelectionHighlight(sc, n, scale, nodeTheme, tx)
 
 	// Pass 2: paint glyphs (with per-size greeking) and decorations line by line.
 	focusVis := p.focusVisible()
@@ -1556,7 +1571,8 @@ func paintRichLine(
 		return Rect{}
 	}
 	originX, lineTop, lineH, baseY := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
-	margin := 2 * max(tc.fontSize, (line.Ascent+line.Descent)*invScale)
+	effFontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
+	margin := 2 * max(effFontSize, (line.Ascent+line.Descent)*invScale)
 	if lineTop+lineH+margin < visClip.Y || lineTop-margin > visClip.Y+visClip.Height {
 		return Rect{}
 	}
@@ -1565,11 +1581,11 @@ func paintRichLine(
 	glyphs := line.Glyphs
 	for i := 0; i < len(glyphs); {
 		g0 := glyphs[i]
-		sz0 := glyphLogicalSize(g0.Size, invScale, tc.fontSize)
+		sz0 := glyphLogicalSize(g0.Size, invScale, effFontSize)
 		greek0 := sz0*xfScale < 2
 		run0 := g0.Run
 		j := i + 1
-		for j < len(glyphs) && sameRichGlyphGroup(glyphs[j], run0, sz0, greek0, invScale, tc.fontSize, xfScale) {
+		for j < len(glyphs) && sameRichGlyphGroup(glyphs[j], run0, sz0, greek0, invScale, effFontSize, xfScale) {
 			j++
 		}
 		slice := glyphs[i:j]
@@ -1582,7 +1598,7 @@ func paintRichLine(
 		if greek0 {
 			extent = extent.Union(paintRichGreekSlice(sc, slice, originX, baseY, invScale, sz0, col))
 		} else {
-			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, tc.fontSize, visClip, col, ul, strike, privateFonts))
+			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, effFontSize, visClip, col, ul, strike, privateFonts))
 		}
 	}
 	return extent

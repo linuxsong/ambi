@@ -51,8 +51,9 @@ type spec struct {
 	BuildNumber     int // optional 0..65535 fourth version component (macOS CFBundleVersion / Windows FileVersion)
 	Description     string
 	Icon            string // optional PNG, ICNS (macOS) or SVG (Linux)
-	WGPU            string // libwgpu_native path
+	WGPU            string // libwgpu_native path or "auto"
 	wgpuDir         string // original library directory, for its notices
+	WithoutWGPU     bool   // omit libwgpu_native and inject the target's native GPU build tag when wgpu is bundled by default
 	WebView2        string // Windows WebView2Loader.dll path
 	webView2Dir     string // original library directory, for its notices
 	WithoutWebView2 bool   // Windows: the application does not use WebView
@@ -69,6 +70,7 @@ type spec struct {
 	WithoutAccessKit bool   // omit AccessKit (macOS: built-in NSAccessibility; Linux/Windows: disable AccessKit bridge)
 	WPE              string // optional Linux WPE WebKit 2.54.3+ runtime directory (lib/ and libexec/wpe-webkit-2.0/)
 
+	buildTags        []string // resolved Go build tags shared by go build and go list -deps
 	license, notices []byte
 }
 
@@ -83,7 +85,8 @@ func main() {
 	flag.IntVar(&s.BuildNumber, "build-number", 0, "optional build number (0..65535; macOS CFBundleVersion, Windows 4th FileVersion component)")
 	flag.StringVar(&s.Description, "description", "", "one-line description (Linux desktop entry/Debian package, Windows file description)")
 	flag.StringVar(&s.Icon, "icon", "", "icon: square PNG (Windows scales to 16-256 px), ICNS (macOS) or SVG (Linux)")
-	flag.StringVar(&s.WGPU, "wgpu", "", "libwgpu_native path (default: $AMBI_WGPU_LIB, else third_party/wgpu/<os>-<arch>/ in . or a parent)")
+	flag.StringVar(&s.WGPU, "wgpu", "", `libwgpu_native path or "auto" (default on targets that bundle wgpu: $AMBI_WGPU_LIB, else third_party/wgpu/<os>-<arch>/ in . or a parent)`)
+	flag.BoolVar(&s.WithoutWGPU, "without-wgpu", false, "omit libwgpu_native and build with the target's native GPU build tag when wgpu is bundled by default")
 	flag.StringVar(&s.AccessKit, "accesskit", "", "AccessKit library path (macOS: opt-in only; Linux/Windows default: $AMBI_ACCESSKIT_LIB, else third_party/accesskit/<os>-<arch>/ in . or a parent)")
 	flag.BoolVar(&s.WithoutAccessKit, "without-accesskit", false, "omit AccessKit (default on macOS; Linux/Windows: disable AccessKit bridge)")
 	flag.BoolVar(&s.WithoutWebView2, "without-webview2", false, "Windows: omit WebView2Loader.dll for an application without WebView")
@@ -128,9 +131,11 @@ func run(s spec, pkg, ldflags string) ([]string, error) {
 		return nil, err
 	}
 	defer os.RemoveAll(tmp)
-	s.WGPU, s.wgpuDir, err = stagePinnedBundleComponent(nativedeps.ComponentWGPU, s.Target, s.WGPU, tmp)
-	if err != nil {
-		return nil, err
+	if s.includeWGPU() {
+		s.WGPU, s.wgpuDir, err = stagePinnedBundleComponent(nativedeps.ComponentWGPU, s.Target, s.WGPU, tmp)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if s.AccessKit != "" {
 		s.AccessKit, s.accessKitDir, err = stagePinnedBundleComponent(nativedeps.ComponentAccessKit, s.Target, s.AccessKit, tmp)
@@ -177,7 +182,7 @@ func buildBundle(s spec, pkg, ldflags, tmp string) ([]string, error) {
 		if s.WithoutAccessKit {
 			extra = accessKitDisabledLDFlag
 		}
-		err = goBuild(context.Background(), pkg, bin, env, combineLDFlags(ldflags, extra)...)
+		err = goBuild(context.Background(), pkg, bin, env, s.buildTags, combineLDFlags(ldflags, extra)...)
 	}
 	if err != nil {
 		return nil, err
@@ -205,8 +210,10 @@ func buildBundle(s spec, pkg, ldflags, tmp string) ([]string, error) {
 	return packageLinux(s, bin)
 }
 
-func goBuild(ctx context.Context, pkg, bin string, env []string, linkerFlags ...string) error {
-	args := []string{"build", "-trimpath", "-o", bin}
+func goBuild(ctx context.Context, pkg, bin string, env, buildTags []string, linkerFlags ...string) error {
+	args := []string{"build", "-trimpath"}
+	args = appendBuildTagsArg(args, buildTags)
+	args = append(args, "-o", bin)
 	for _, flags := range linkerFlags {
 		args = append(args, "-ldflags", flags)
 	}
@@ -275,12 +282,11 @@ func (s *spec) complete() error {
 	if s.WPE != "" {
 		return errWPEBundlingDisabled
 	}
-	wgpuPkg, ok := nativedeps.Lookup(nativedeps.ComponentWGPU, s.Target)
+	target, ok := normalizeBundleTarget(s.Target)
 	if !ok {
 		return fmt.Errorf("unsupported target %q (want darwin/arm64, linux/amd64, linux/arm64 or windows/amd64)", s.Target)
 	}
-	s.Target = wgpuPkg.Target
-	libName := wgpuPkg.PrimaryFile
+	s.Target = target
 	if s.Target == "darwin/arm64" && s.ID == "" {
 		return errors.New("-id is required for macOS bundles (e.g. com.example.app)")
 	}
@@ -338,54 +344,10 @@ func (s *spec) complete() error {
 			}
 		}
 	}
-	if s.WithoutAccessKit && s.AccessKit != "" {
-		return errors.New("-without-accesskit conflicts with -accesskit")
-	}
-	if supportsAccessKitByDefault(s.Target) {
-		if !s.WithoutAccessKit {
-			var err error
-			s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
-			if err != nil {
-				return err
-			}
-		}
-	} else if s.AccessKit != "" {
-		if _, ok := nativedeps.Lookup(nativedeps.ComponentAccessKit, s.Target); !ok {
-			return fmt.Errorf("-accesskit is not supported on target %s", s.Target)
-		}
-		var err error
-		s.AccessKit, err = accessKitSource(s.Target, s.AccessKit)
-		if err != nil {
-			return err
-		}
-	} else {
-		s.WithoutAccessKit = true
-	}
-	if s.WGPU == "" {
-		s.WGPU = findWGPU(s.Target, libName)
-	}
-	if s.WGPU == "" {
-		return fmt.Errorf("%s not found: pass -wgpu, set AMBI_WGPU_LIB or run %s",
-			libName, nativedeps.CLIHint(s.Target, nativedeps.ComponentWGPU))
-	}
-	if _, err := os.Stat(s.WGPU); err != nil {
+	if err := applyAccessKitPolicy(s); err != nil {
 		return err
 	}
-	return nil
-}
-
-// findWGPU returns $AMBI_WGPU_LIB when its base name matches the target's library,
-// else third_party/wgpu/<os>-<arch>/<lib> in the working directory or a
-// parent ("" when there is none).
-func findWGPU(target, lib string) string {
-	if p := os.Getenv("AMBI_WGPU_LIB"); p != "" && filepath.Base(p) == lib {
-		return p
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return ""
-	}
-	return nativedeps.FindInstalled(cwd, nativedeps.ComponentWGPU, target, lib)
+	return applyWGPUPolicy(s)
 }
 
 // copyFile copies src to dst with mode perm.

@@ -298,7 +298,7 @@ func (p *Platform) WatchDisplays(changed func()) {
 }
 
 func (p *Platform) flushDisplayChanges() {
-	if p == nil || !p.displayDirty || p.isShuttingDown() || p.ffiTripped() {
+	if p == nil || !p.displayDirty || p.isShuttingDown() {
 		return
 	}
 	p.displayDirty = false
@@ -311,16 +311,7 @@ func (p *Platform) flushDisplayChanges() {
 	})
 	hasWatcher := p.watchDisplays != nil
 	for _, w := range wins {
-		if p.ffiTripped() {
-			return
-		}
 		w.refreshDisplayOwnership(!hasWatcher)
-		if p.ffiTripped() {
-			return
-		}
-	}
-	if p.ffiTripped() {
-		return
 	}
 	if hasWatcher {
 		p.watchDisplays()

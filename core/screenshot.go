@@ -67,8 +67,10 @@ func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 		target = sc.RedactHostPrivate()
 	}
 	var gr any
-	if w.fonts != nil {
-		gr = w.fonts
+	if w.pipeline != nil && w.pipeline.fonts != nil {
+		gr = w.pipeline.fonts
+	} else if w.app != nil && w.app.fonts.sys != nil {
+		gr = w.app.fonts.sys
 	}
 	return w.offscreenRaster.RenderImage(target, gr)
 }

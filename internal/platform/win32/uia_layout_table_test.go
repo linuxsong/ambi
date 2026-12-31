@@ -183,6 +183,9 @@ func TestUIALayoutTableMathAndWindowPlanners(t *testing.T) {
 	if _, hr := uiaPlanWindowSetVisualState(9, false, false, false, 0, true, true); hr != uiaEInvalidArg {
 		t.Fatalf("bad enum hr=%#x", hr)
 	}
+	if _, hr := uiaPlanWindowSetVisualState(9, true, true, true, 0, false, false); hr != uiaEInvalidArg {
+		t.Fatalf("bad enum must precede panel/hidden/modal L4: hr=%#x", hr)
+	}
 	if _, hr := uiaPlanWindowSetVisualState(1, true, false, false, 0, true, true); hr != uiaEInvalidOperation {
 		t.Fatalf("panel hr=%#x", hr)
 	}
@@ -451,5 +454,109 @@ func TestUIATreeHitTestTablePlanAndPersistentRootMask(t *testing.T) {
 			t.Fatalf("event %d mismatch: got sender=%q old=%+v new=%+v, want %+v",
 				pid, ev.sender.key.id, ev.oldVal, ev.newVal, want)
 		}
+	}
+}
+
+func TestUIAWebHostCutoutHitTesting(t *testing.T) {
+	// Rect cutout, rounded cutout corners vs arc interior, invisible/empty skip,
+	// and reverse Z-order fallback when the top host has a hole over a solid lower host.
+	r := rect{left: 10, top: 20, right: 110, bottom: 120}
+	if uiaPointInRoundedRect(rect{}, 0, 0, 0) {
+		t.Fatal("empty rect must return false")
+	}
+	if uiaPointInRoundedRect(r, 0, 9, 20) || uiaPointInRoundedRect(r, 0, 110, 20) ||
+		uiaPointInRoundedRect(r, 0, 10, 19) || uiaPointInRoundedRect(r, 0, 10, 120) {
+		t.Fatal("half-open boundary rejected incorrectly")
+	}
+	if !uiaPointInRoundedRect(r, 0, 10, 20) || !uiaPointInRoundedRect(r, 0, 109, 119) {
+		t.Fatal("rectangle interior missed")
+	}
+	// Rounded hole radius=20 on 100x100 rect at (10,20)-(110,120):
+	// extreme outer corners stay outside the rounded hole; arc interior is inside.
+	for _, tc := range []struct {
+		name string
+		x, y int32
+		want bool
+	}{
+		{"top-left-corner-out", 10, 20, false},
+		{"top-right-corner-out", 109, 20, false},
+		{"bottom-left-corner-out", 10, 119, false},
+		{"bottom-right-corner-out", 109, 119, false},
+		{"top-left-arc-in", 25, 35, true},
+		{"top-right-arc-in", 95, 35, true},
+		{"bottom-left-arc-in", 25, 105, true},
+		{"bottom-right-arc-in", 95, 105, true},
+		{"center-in", 60, 70, true},
+	} {
+		if got := uiaPointInRoundedRect(r, 20, tc.x, tc.y); got != tc.want {
+			t.Errorf("%s (%d,%d) = %v, want %v", tc.name, tc.x, tc.y, got, tc.want)
+		}
+	}
+	// Oversized radius clamps to half the smallest dimension.
+	if uiaPointInRoundedRect(rect{left: 0, top: 0, right: 20, bottom: 20}, 99, 0, 0) {
+		t.Fatal("clamped rounded circle should exclude pixel (0,0)")
+	}
+	if !uiaPointInRoundedRect(rect{left: 0, top: 0, right: 20, bottom: 20}, 99, 10, 10) {
+		t.Fatal("clamped rounded circle should include center (10,10)")
+	}
+	// Odd-diameter 15x15 hole (diameter=15, half-pixel center at 7.5,7.5).
+	odd := rect{left: 0, top: 0, right: 15, bottom: 15}
+	for _, tc := range []struct {
+		name string
+		x, y int32
+		want bool
+	}{
+		{"odd-corner-out", 0, 0, false},
+		{"odd-near-arc-out", 1, 2, false},
+		{"odd-left-mid-in", 0, 7, true},
+		{"odd-top-mid-in", 7, 0, true},
+		{"odd-right-mid-in", 14, 7, true},
+		{"odd-bottom-mid-in", 7, 14, true},
+		{"odd-center-in", 7, 7, true},
+	} {
+		if got := uiaPointInRoundedRect(odd, 10, tc.x, tc.y); got != tc.want {
+			t.Errorf("%s (%d,%d) = %v, want %v", tc.name, tc.x, tc.y, got, tc.want)
+		}
+	}
+
+	hidden := uiaWebHostSnapshot{id: "h", visible: false, boundsPx: rect{0, 0, 300, 300}}
+	empty := uiaWebHostSnapshot{id: "e", visible: true}
+	lower := uiaWebHostSnapshot{
+		id:       "low",
+		visible:  true,
+		boundsPx: rect{left: 50, top: 50, right: 150, bottom: 150},
+	}
+	upper := uiaWebHostSnapshot{
+		id:         "top",
+		visible:    true,
+		boundsPx:   rect{left: 0, top: 0, right: 200, bottom: 200},
+		holePx:     rect{left: 20, top: 20, right: 180, bottom: 180},
+		holeRadius: 10,
+	}
+	if uiaPointCoveredByWebHost(hidden, 10, 10) || uiaPointCoveredByWebHost(empty, 10, 10) {
+		t.Fatal("hidden/empty host must not cover points")
+	}
+	if uiaPointCoveredByWebHost(lower, 10, 10) {
+		t.Fatal("outside lower bounds must not cover")
+	}
+	// Outside upper hole: covered by upper.
+	if !uiaPointCoveredByWebHost(upper, 10, 10) {
+		t.Fatal("solid border of upper host must cover")
+	}
+	// Inside upper rounded corner pixel (outside arc, so solid border): covered by upper.
+	if !uiaPointCoveredByWebHost(upper, 20, 20) {
+		t.Fatal("pixel outside rounded cutout corner must stay covered")
+	}
+	// Inside upper hole, outside lower: penetrates to ambi overlay.
+	if uiaAnyWebHostCoversPoint([]uiaWebHostSnapshot{lower, upper}, 35, 35) {
+		t.Fatal("point inside upper hole outside lower must pass through")
+	}
+	// Inside upper hole, inside solid lower: falls back to lower host.
+	if !uiaAnyWebHostCoversPoint([]uiaWebHostSnapshot{lower, upper}, 100, 100) {
+		t.Fatal("point inside upper hole over solid lower must remain covered")
+	}
+	// Outside both hosts: penetrates.
+	if uiaAnyWebHostCoversPoint([]uiaWebHostSnapshot{hidden, empty, lower, upper}, 250, 250) {
+		t.Fatal("point outside all hosts must pass through")
 	}
 }

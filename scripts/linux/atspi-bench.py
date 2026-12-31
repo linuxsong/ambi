@@ -15,10 +15,17 @@ spec.loader.exec_module(tree_test)
 Atspi = tree_test.Atspi
 
 
+STRIPPED_ENV_KEYS = ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "AMBI_AGENT", "AT_SPI_BUS_ADDRESS")
+
+
 def variant_env(args, variant):
     env = dict(os.environ)
-    for key in ("AMBI_ACCESSKIT", "AMBI_AGENT", "AT_SPI_BUS_ADDRESS"):
+    for key in STRIPPED_ENV_KEYS:
         env.pop(key, None)
+    if getattr(args, "disable_a11y", False):
+        env["AMBI_A11Y"] = "0"
+    elif getattr(args, "native_atspi", False):
+        env["AMBI_ATSPI_NATIVE"] = "1"
     env.update(
         AMBI_ACCESSKIT_LIB=str(args.library if args.scenario != "A" else args.output / "missing/libaccesskit.so"),
         AMBI_ATSPI_BENCH_CASE=args.scenario,
@@ -82,6 +89,9 @@ def run(args, registry):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--disable-a11y", action="store_true", help="set AMBI_A11Y=0 explicitly")
+    mode.add_argument("--native-atspi", action="store_true", help="set AMBI_ATSPI_NATIVE=1 explicitly")
     parser.add_argument("scenario", choices=list("ABCD"))
     parser.add_argument("output", type=Path)
     parser.add_argument("library", type=Path)

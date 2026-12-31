@@ -189,7 +189,7 @@ func TestWindowScreenshotLifecycleAndErrorPaths(t *testing.T) {
 		return cap1
 	})
 	img1, err := hc.Screenshot(false)
-	if err != nil || img1.Bounds().Dx() != 64 || cap1 == nil || cap1.renderCnt != 1 || cap1.lastGlyphs != hc.win.fonts {
+	if err != nil || img1.Bounds().Dx() != 64 || cap1 == nil || cap1.renderCnt != 1 || cap1.lastGlyphs != hc.app.fonts.sys {
 		t.Fatalf("capture screenshot failed: img=%v err=%v cap=%+v", img1, err, cap1)
 	}
 	if cap1.lastScene == nil || cap1.lastScene.HasHostPrivate() || len(cap1.lastScene.Images) != 0 {
@@ -513,22 +513,24 @@ func TestPaintNodePrivateAccurateFootprints(t *testing.T) {
 	crashFault := NewState(false)
 	plainBox := NewStyle().Width(80).Height(30).Background(RGB(0xdd2222)).Build()
 	hcFault := newHeadlessCore(corebridge.HeadlessConfig{
-		Root: ErrorBoundary(
-			func(cx *Cx) Element {
-				if crashFault.Get(cx) {
-					panic("trigger-private-fault-modal")
-				}
-				return Overlay(OverlaySpec{
-					Modal: true,
-					Scrim: true,
-					Content: func(*Cx) Element {
-						return Div().Private().Style(plainBox)
-					},
-				})
-			},
-			func(error, func()) Element {
-				return Div().Style(NewStyle().Width(100).Height(40).Background(RGB(0xeeeeee)).Build())
-			},
+		Root: Div().Private().Child(
+			Overlay(OverlaySpec{
+				Modal: true,
+				Scrim: true,
+				Content: func(*Cx) Element {
+					return ErrorBoundary(
+						func(cx *Cx) Element {
+							if crashFault.Get(cx) {
+								panic("trigger-private-fault-modal")
+							}
+							return Div().Style(plainBox)
+						},
+						func(error, func()) Element {
+							return Div().Style(NewStyle().Width(100).Height(40).Background(RGB(0xeeeeee)).Build())
+						},
+					)
+				},
+			}),
 		),
 		Width:                240,
 		Height:               160,
@@ -540,7 +542,7 @@ func TestPaintNodePrivateAccurateFootprints(t *testing.T) {
 	crashFault.Set(true)
 	hcFault.Frame()
 	if !hcFault.ModalActive() {
-		t.Fatal("expected synthetic private fault modal active")
+		t.Fatal("expected private fault modal active")
 	}
 	_, closeBtn := activeFaultEscapeCloseNode(hcFault.win.pipeline.tree)
 	if closeBtn == nil || closeBtn.flags&flagPrivate == 0 || closeBtn.flags&flagRedacted != 0 {

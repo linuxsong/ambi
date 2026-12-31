@@ -4,6 +4,7 @@ package win32
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 
@@ -49,5 +50,32 @@ func TestDialogCanceledBeforeShow(t *testing.T) {
 	// A null COM object would report E_POINTER if Show were called.
 	if chosen, err := p.show(ctx, 0); chosen || err != platform.ErrCanceled {
 		t.Fatalf("show = (%v, %v), want cancellation", chosen, err)
+	}
+}
+
+func TestWin32BusyDialogWrapsErrUnavailable(t *testing.T) {
+	if !errors.Is(errDialogShown, platform.ErrUnavailable) {
+		t.Fatalf("errDialogShown = %v, want wrapping platform.ErrUnavailable", errDialogShown)
+	}
+	p := &plat{dialogBusy: true}
+	var openErr, saveErr error
+	var openCalls, saveCalls int
+	p.OpenFiles(context.Background(), platform.OpenOptions{}, func(_ []string, err error) {
+		openCalls++
+		openErr = err
+	})
+	p.SaveFile(context.Background(), platform.SaveOptions{}, func(_ string, err error) {
+		saveCalls++
+		saveErr = err
+	})
+	for _, fn := range p.queue {
+		fn()
+		fn()
+	}
+	if openCalls != 1 || !errors.Is(openErr, errDialogShown) || !errors.Is(openErr, platform.ErrUnavailable) {
+		t.Fatalf("OpenFiles busy = (calls=%d, err=%v), want (1, errDialogShown/ErrUnavailable)", openCalls, openErr)
+	}
+	if saveCalls != 1 || !errors.Is(saveErr, errDialogShown) || !errors.Is(saveErr, platform.ErrUnavailable) {
+		t.Fatalf("SaveFile busy = (calls=%d, err=%v), want (1, errDialogShown/ErrUnavailable)", saveCalls, saveErr)
 	}
 }

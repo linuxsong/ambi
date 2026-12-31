@@ -3,11 +3,14 @@
 package core
 
 import (
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestPaintBindingsSteadyFrameZeroAllocs(t *testing.T) {
@@ -843,5 +846,269 @@ func TestEvalHostRelationsMultiTextAndOverflowSlowPaths(t *testing.T) {
 	evalHostRelations(tStore, host, specDup, relTargetsDup, &dupIDOut)
 	if len(dupIDOut.labelledByIDs) != 1 || dupIDOut.derivedLabel != "One" {
 		t.Fatalf("dup axID skip wrong: %+v", dupIDOut)
+	}
+}
+
+// countingIMESink is an allocation-free imeHostSink that keeps only the latest
+// published selection.
+type countingIMESink struct {
+	calls    int
+	selStart int
+}
+
+func (s *countingIMESink) SetTextInput(ti *platform.TextInput) {
+	s.calls++
+	if ti != nil {
+		s.selStart = ti.SelStart
+	}
+}
+
+// assertPaintOnlyFrames fails unless every frame since before painted without
+// re-rendering or laying out, so a 0-alloc result cannot come from idle frames.
+func assertPaintOnlyFrames(t *testing.T, hc *headlessCore, before corebridge.FrameCounters, frames uint64) {
+	t.Helper()
+	after := hc.Counters()
+	if after.Paints-before.Paints != frames || after.Renders != before.Renders || after.Layouts != before.Layouts {
+		t.Fatalf("want %d paint-only frames, counters %+v -> %+v", frames, before, after)
+	}
+}
+
+func TestIMEZeroAllocsSteadySyncAndComposingRepaint(t *testing.T) {
+	st := NewTextFieldState("hello world")
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: EditableText(EditableTextSpec{
+			State:      st,
+			LineLimits: SingleLine(),
+		}).ID("alloc_ed").Style(NewStyle().Width(240).Height(32).Build()),
+		Width:                320,
+		Height:               120,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+
+	nid, err := hc.win.pipeline.tree.lookupByID("alloc_ed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink := &countingIMESink{}
+	hc.win.setIMECaptureHook(sink)
+	hc.Focus(uint64(nid))
+	hc.SettleSync()
+
+	// 0. A selection change published through the platform sink allocates 0 times.
+	carets := [2]TextSelection{CollapsedSelection(2), CollapsedSelection(7)}
+	next, calls := 0, sink.calls
+	if allocs := testing.AllocsPerRun(100, func() {
+		st.SetSelection(carets[next])
+		next ^= 1
+		hc.win.syncIMEAfterCommit()
+	}); allocs != 0 {
+		t.Fatalf("selection-change SetTextInput allocated %v allocs/op, want 0", allocs)
+	}
+	if got := sink.calls - calls; got != 101 || sink.selStart != st.PeekSelection().Focus {
+		t.Fatalf("selection changes published %d times (selStart=%d), want 101 at %d", got, sink.selStart, st.PeekSelection().Focus)
+	}
+
+	hc.win.sendPreeditWithClauses("nihao", 0, 2, []platform.PreeditClause{
+		{Start: 0, End: 2, Style: platform.PreeditClauseSelected},
+		{Start: 2, End: 5, Style: platform.PreeditClauseRaw},
+	})
+	// Warm both scene buffers and caches.
+	hc.Frame()
+	hc.Frame()
+
+	node := hc.win.pipeline.tree.arena.resolve(nid)
+	hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+	hc.Frame()
+	hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+	hc.Frame()
+
+	// 1. Steady-state syncIMEAfterCommit allocates 0 times.
+	calls = sink.calls
+	if allocs := testing.AllocsPerRun(100, func() {
+		hc.win.syncIMEAfterCommit()
+	}); allocs != 0 {
+		t.Fatalf("steady syncIMEAfterCommit allocated %v allocs/op, want 0", allocs)
+	}
+	if sink.calls != calls {
+		t.Fatalf("steady syncIMEAfterCommit published %d redundant updates", sink.calls-calls)
+	}
+
+	// 2. Steady-state single-line composing paint-only frame allocates 0 times.
+	counters := hc.Counters()
+	if allocs := testing.AllocsPerRun(50, func() {
+		hc.win.pipeline.tree.markDirty(node, dirtyPaint)
+		hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 320, 120, 1)
+	}); allocs != 0 {
+		t.Fatalf("steady composing repaint allocated %v allocs/op, want 0", allocs)
+	}
+	assertPaintOnlyFrames(t, hc, counters, 51)
+
+	// 3. Steady-state multi-line composing repaint allocates 0 times.
+	stML := NewTextFieldState("line one\nline two\nline three")
+	hcML := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: EditableText(EditableTextSpec{
+			State:      stML,
+			LineLimits: MultiLine(3, 5),
+		}).ID("alloc_ml").Style(NewStyle().Width(240).Height(120).Build()),
+		Width:                320,
+		Height:               180,
+		Scale:                1,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hcML.Close()
+	nidML, err := hcML.win.pipeline.tree.lookupByID("alloc_ml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hcML.Focus(uint64(nidML))
+	hcML.SettleSync()
+	hcML.win.sendPreeditWithClauses("composing", 0, 4, []platform.PreeditClause{
+		{Start: 0, End: 4, Style: platform.PreeditClauseSelected},
+		{Start: 4, End: 9, Style: platform.PreeditClauseConverted},
+	})
+	hcML.Frame()
+	nodeML := hcML.win.pipeline.tree.arena.resolve(nidML)
+	hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+	hcML.Frame()
+	hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+	hcML.Frame()
+	counters = hcML.Counters()
+	if allocs := testing.AllocsPerRun(50, func() {
+		hcML.win.pipeline.tree.markDirty(nodeML, dirtyPaint)
+		hcML.win.pipeline.runSyncFrame(hcML.win.pipeline.rootEl, 320, 180, 1)
+	}); allocs != 0 {
+		t.Fatalf("steady multi-line composing repaint allocated %v allocs/op, want 0", allocs)
+	}
+	assertPaintOnlyFrames(t, hcML, counters, 51)
+}
+
+// #27: TestM14fSteadyZeroAllocsAndStructLocks enforces steady-state 0 allocs/op for
+// transitions, semantics early-exit, active/settled Ref/TextField/Scroll bindings,
+// Animated.Value, Easing.eval, classifyStyleDiff, styleTx, publishScratch, stack
+// 2-stage unmap (windowToNodeLocal), static cold==nil, and hot struct size/ptrdata/flag locks.
+func TestM14fSteadyZeroAllocsAndStructLocks(t *testing.T) {
+	// 1. Hot struct & enum locks (64-bit).
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if got := unsafe.Sizeof(RenderNode{}); got > 176 {
+			t.Fatalf("sizeof(RenderNode) = %d, want <= 176", got)
+		}
+		if got := typePtrData(reflect.TypeFor[RenderNode]()); got != 32 {
+			t.Fatalf("ptrdata(RenderNode) = %d, want 32", got)
+		}
+		if got := unsafe.Sizeof(resolvedStyle{}); got != 312 {
+			t.Fatalf("sizeof(resolvedStyle) = %d, want 312", got)
+		}
+		if got := unsafe.Sizeof(internalTimerEntry{}); got != 72 {
+			t.Fatalf("sizeof(internalTimerEntry) = %d, want 72", got)
+		}
+	}
+	if flagStylePresented != 1<<20 {
+		t.Fatalf("flagStylePresented = %#x, want 1<<20", flagStylePresented)
+	}
+	if maxInternalTimersPerTurn != 512 || internalTimerAnimSettle != 5 {
+		t.Fatalf("timer constants drift: maxInternal=%d animSettle=%d", maxInternalTimersPerTurn, internalTimerAnimSettle)
+	}
+
+	// 2. Micro-primitive 0 allocs/op: Easing.eval, classifyStyleDiff, Animated.Value, windowToNodeLocal.
+	th := LightTheme()
+	sA := NewStyle().Width(40).Height(20).Background(RGB(0x112233)).ScaleEffect(1.2).Build().spec.core
+	sB := NewStyle().Width(40).Height(20).Background(RGB(0x445566)).ScaleEffect(1.5).Build().spec.core
+	bezier := CubicBezier(0.25, 0.1, 0.25, 1.0)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = bezier.eval64(0.42)
+		_ = EaseInOut.eval64(0.37)
+		_ = classifyStyleDiff(&sA, &sB, th)
+	}); allocs != 0 {
+		t.Fatalf("Easing.eval + classifyStyleDiff allocs = %v, want 0", allocs)
+	}
+
+	var anim Animated[float32]
+	anim.Set(10)
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                240,
+		Height:               160,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			Div().Style(NewStyle().Width(40).Height(20).Background(RGB(0x223344)).Build()), // pure static => cold == nil
+			Div().ID("scaled-target").Ref(NewRef()).Style(
+				NewStyle().Width(40).Height(20).Background(RGB(0x336699)).ScaleEffect(1.5).RotationEffect(0.2).Build(),
+			),
+			EditableText(EditableTextSpec{State: NewTextFieldState("hi")}).Style(NewStyle().Width(60).Height(20).Build()),
+			ScrollView(ScrollViewSpec{
+				Controller: NewScrollController(),
+				Child:      Div().Style(NewStyle().Width(60).Height(120).Build()),
+			}).Style(NewStyle().Width(60).Height(40).Build()),
+		),
+	})
+	defer hc.Close()
+	hc.Settle()
+
+	tree := hc.liveTree()
+	staticChild := tree.rootNode().children[0]
+	if staticChild.cold != nil {
+		t.Fatalf("pure static node must keep cold == nil")
+	}
+	scaledNode := tree.rootNode().children[1]
+	cx := tree.baseCx()
+	cx.now = hc.pipeline().now
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = anim.Value(cx)
+		_, _ = windowToNodeLocal(tree, scaledNode, Point{X: 20, Y: 30})
+	}); allocs != 0 {
+		t.Fatalf("Animated.Value + windowToNodeLocal allocs = %v, want 0", allocs)
+	}
+
+	// 3. Steady-state mid-flight transition + active Ref/TextField/Scroll + semantics early-exit => 0 allocs/op.
+	toggled := NewState(false)
+	ref := NewRef()
+	tf := NewTextFieldState("steady")
+	sc := NewScrollController()
+	hcTrans := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                240,
+		Height:               160,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			bg := RGB(0x1122aa)
+			if toggled.Get(cx) {
+				bg = RGB(0xaa2211)
+			}
+			return Column(
+				Div().Ref(ref).Style(
+					NewStyle().Width(50).Height(25).Background(bg).
+						Transition(500*time.Millisecond).Ease(Linear).Build(),
+				),
+				EditableText(EditableTextSpec{State: tf}).Style(NewStyle().Width(60).Height(20).Build()),
+				ScrollView(ScrollViewSpec{
+					Controller: sc,
+					Child:      Div().Style(NewStyle().Width(60).Height(120).Build()),
+				}).Style(NewStyle().Width(60).Height(40).Build()),
+			)
+		}),
+	})
+	defer hcTrans.Close()
+	hcTrans.Settle()
+	toggled.Set(true)
+	hcTrans.Frame()
+	// Warm up both double-buffered scenes + styleTx/publishScratch backing capacities.
+	pipe := hcTrans.pipeline()
+	for range 3 {
+		pipe.now = pipe.now.Add(16 * time.Millisecond)
+		hcTrans.Frame()
+	}
+	if allocs := testing.AllocsPerRun(20, func() {
+		pipe.now = pipe.now.Add(16 * time.Millisecond)
+		hcTrans.Frame()
+	}); allocs != 0 {
+		t.Fatalf("steady mid-transition frame with Ref/TextField/Scroll allocs = %v, want 0", allocs)
 	}
 }

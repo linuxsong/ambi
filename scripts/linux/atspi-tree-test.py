@@ -206,15 +206,38 @@ class ProxyAgent:
         return snapshot
 
 
-@contextmanager
-def gallery(binary, title, library, backend="x11", disable_accesskit=False):
-    env = {**os.environ, "AMBI_AGENT": "stdio", "AMBI_WINDOW_BACKEND": backend, "AMBI_ACCESSKIT_LIB": library}
-    if disable_accesskit:
+STRIPPED_ENV_KEYS = ("AMBI_A11Y", "AMBI_ACCESSKIT", "AMBI_ATSPI_NATIVE", "AT_SPI_BUS_ADDRESS")
+
+
+def build_gallery_env(base_env, library, backend="x11", disable_accesskit=False, disable_a11y=False, native_atspi=False):
+    env = dict(base_env)
+    for key in STRIPPED_ENV_KEYS:
+        env.pop(key, None)
+    env.update(
+        AMBI_AGENT="stdio",
+        AMBI_WINDOW_BACKEND=backend,
+        AMBI_ACCESSKIT_LIB=library,
+    )
+    if disable_a11y:
+        env["AMBI_A11Y"] = "0"
+    elif disable_accesskit:
         env["AMBI_ACCESSKIT"] = "0"
-    else:
-        env.pop("AMBI_ACCESSKIT", None)
+    if native_atspi:
+        env["AMBI_ATSPI_NATIVE"] = "1"
+    return env
+
+
+@contextmanager
+def gallery(binary, title, library, backend="x11", disable_accesskit=False, disable_a11y=False, native_atspi=False):
     # Let the application discover the bus itself through org.a11y.Bus.
-    env.pop("AT_SPI_BUS_ADDRESS", None)
+    env = build_gallery_env(
+        os.environ,
+        library,
+        backend=backend,
+        disable_accesskit=disable_accesskit,
+        disable_a11y=disable_a11y,
+        native_atspi=native_atspi,
+    )
     with tempfile.TemporaryFile() as stderr, subprocess.Popen(
         [binary, "-accessibility-title", title], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
@@ -763,8 +786,8 @@ def remains(description, check):
         time.sleep(0.025)
 
 
-def external_tree(registry, binary, title, library, backend):
-    with gallery(binary, title, library, backend) as (pid, agent):
+def external_tree(registry, binary, title, library, backend, native_atspi=False):
+    with gallery(binary, title, library, backend, native_atspi=native_atspi) as (pid, agent):
         origin = position_and_focus(title) if backend == "x11" else (0, 0)
         app = until("Pending application root", lambda: registry.app(pid))
         assert_pending(registry, app, "window published before any AT-SPI listener registered")
@@ -797,9 +820,17 @@ def external_tree(registry, binary, title, library, backend):
                         and registry.absent(old_branch))
 
 
-def available_without_tree(registry, binary, title, library, backend, scenario):
-    def check_unpublished(disable_accesskit=False):
-        with gallery(binary, title, library, backend, disable_accesskit=disable_accesskit) as (pid, agent):
+def available_without_tree(registry, binary, title, library, backend, scenario, native_atspi=False):
+    def check_unpublished(disable_accesskit=False, disable_a11y=False):
+        with gallery(
+            binary,
+            title,
+            library,
+            backend,
+            disable_accesskit=disable_accesskit,
+            disable_a11y=disable_a11y,
+            native_atspi=native_atspi,
+        ) as (pid, agent):
             if backend == "x11":
                 position_and_focus(title)
             agent_click(agent, 1)
@@ -820,16 +851,21 @@ def available_without_tree(registry, binary, title, library, backend, scenario):
         assert not registry.is_enabled(), "IsEnabled turned true during disabled-bus check"
         return
 
-    # A real listener is present. Missing AccessKit and AMBI_ACCESSKIT=0 must
-    # each independently prevent publication without breaking the UI.
+    # A real listener is present. Missing AccessKit, AMBI_A11Y=0, and compat
+    # AMBI_ACCESSKIT=0 must each independently prevent publication without
+    # breaking the UI.
     with listen(registry, EVENT_TYPES):
         assert registry.is_enabled(), f"IsEnabled was false during {scenario}"
-        check_unpublished(disable_accesskit=(scenario == "disabled-env"))
+        check_unpublished(
+            disable_accesskit=(scenario == "disabled-env"),
+            disable_a11y=(scenario == "disabled-a11y"),
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("x11", "wayland"), default="x11")
+    parser.add_argument("--native-atspi", action="store_true", help="set AMBI_ATSPI_NATIVE=1 explicitly")
     parser.add_argument("--hold-listener", nargs="+", metavar="EVENT")
     parser.add_argument("--client", action="store_true")
     parser.add_argument("--pid", type=int)
@@ -837,7 +873,7 @@ def main():
     parser.add_argument("--origin-x", type=int, default=0)
     parser.add_argument("--origin-y", type=int, default=0)
     parser.add_argument("--cycle", type=int, default=0)
-    parser.add_argument("scenario", nargs="?", choices=("external-tree", "missing-library", "disabled-bus", "disabled-env"))
+    parser.add_argument("scenario", nargs="?", choices=("external-tree", "missing-library", "disabled-bus", "disabled-env", "disabled-a11y"))
     parser.add_argument("gallery", nargs="?")
     parser.add_argument("library", nargs="?")
     args = parser.parse_args()
@@ -849,14 +885,16 @@ def main():
         return
     if not (args.scenario and args.gallery and args.library):
         parser.error("scenario, gallery, and library are required")
+    if args.native_atspi and args.scenario == "missing-library":
+        parser.error("--native-atspi cannot be combined with missing-library before Stage 2B")
     enabled = args.scenario != "disabled-bus"
     registry = Registry(enabled)
     assert not registry.events(), "private registry already has listeners"
     title = f"ambi AT-SPI {args.backend} {args.scenario} {os.getpid()}"
     if args.scenario == "external-tree":
-        external_tree(registry, args.gallery, title, args.library, args.backend)
+        external_tree(registry, args.gallery, title, args.library, args.backend, native_atspi=args.native_atspi)
     else:
-        available_without_tree(registry, args.gallery, title, args.library, args.backend, args.scenario)
+        available_without_tree(registry, args.gallery, title, args.library, args.backend, args.scenario, native_atspi=args.native_atspi)
     if args.scenario == "disabled-bus":
         assert not registry.is_enabled(), "IsEnabled changed during disabled-bus"
     print(f"PASS AT-SPI {args.backend} {args.scenario}")

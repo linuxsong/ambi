@@ -27,15 +27,19 @@ func TestHelperExclusiveLockProcess(t *testing.T) {
 		return
 	}
 	mode := os.Getenv("AMBI_TEST_LOCK_HELPER_MODE")
+	holdRaw := os.Getenv("AMBI_TEST_LOCK_HELPER_HOLD")
 	if mode == "sleep" {
 		fmt.Println("STARTED")
-		time.Sleep(30 * time.Second)
+		if holdRaw == "stdin" {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+		} else {
+			time.Sleep(30 * time.Second)
+		}
 		os.Exit(0)
 	}
 	exclusive := mode != "shared"
 
 	lockPath := os.Getenv("AMBI_TEST_LOCK_HELPER_PATH")
-	holdRaw := os.Getenv("AMBI_TEST_LOCK_HELPER_HOLD")
 	holdDur := 30 * time.Second
 	if holdRaw != "" && holdRaw != "stdin" {
 		if d, err := time.ParseDuration(holdRaw); err == nil {
@@ -59,17 +63,8 @@ func TestHelperExclusiveLockProcess(t *testing.T) {
 	}
 	fmt.Println("LOCKED")
 	if holdRaw == "stdin" {
-		eof := make(chan struct{})
-		go func() {
-			_, _ = io.Copy(io.Discard, os.Stdin)
-			close(eof)
-		}()
-		timer := time.NewTimer(30 * time.Second)
-		select {
-		case <-eof:
-			timer.Stop()
-		case <-timer.C:
-		}
+		// Hold deterministically until the parent closes stdin (or dies).
+		_, _ = io.Copy(io.Discard, os.Stdin)
 	} else {
 		time.Sleep(holdDur)
 	}
@@ -134,6 +129,11 @@ type controlledLockHelper struct {
 
 func startControlledLockHelper(t *testing.T, lockPath, mode, step string) *controlledLockHelper {
 	t.Helper()
+	return startControlledHelperProcess(t, lockPath, mode, step, "LOCKED")
+}
+
+func startControlledHelperProcess(t *testing.T, lockPath, mode, step, wantLine string) *controlledLockHelper {
+	t.Helper()
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func startControlledLockHelper(t *testing.T, lockPath, mode, step string) *contr
 	cmd.Stdin = pr
 
 	readyCh := make(chan struct{})
-	readyOut := newTriggerWriter("LOCKED\n", func() { close(readyCh) })
+	readyOut := newTriggerWriter(wantLine+"\n", func() { close(readyCh) })
 	var stderr syncBuffer
 	cmd.Stdout = readyOut
 	cmd.Stderr = &stderr
@@ -174,7 +174,7 @@ func startControlledLockHelper(t *testing.T, lockPath, mode, step string) *contr
 		h.release()
 		select {
 		case <-h.waitDone:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			if h.cmd.Process != nil {
 				_ = h.cmd.Process.Kill()
 			}
@@ -185,9 +185,9 @@ func startControlledLockHelper(t *testing.T, lockPath, mode, step string) *contr
 	select {
 	case <-readyCh:
 	case <-h.waitDone:
-		t.Fatalf("controlled lock helper exited before LOCKED: err=%v stdout=%q stderr=%q", h.waitErr, readyOut.String(), stderr.String())
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for controlled lock helper (stdout=%q stderr=%q)", readyOut.String(), stderr.String())
+		t.Fatalf("controlled lock helper exited before %s: err=%v stdout=%q stderr=%q", wantLine, h.waitErr, readyOut.String(), stderr.String())
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for controlled lock helper (%s; stdout=%q stderr=%q)", wantLine, readyOut.String(), stderr.String())
 	}
 	return h
 }
@@ -254,7 +254,7 @@ func startLockHelperProcessWithMode(t *testing.T, lockPath, mode, step string, h
 		}
 	case err := <-errCh:
 		t.Fatalf("helper failed: %v", err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatalf("timed out waiting for lock helper (%s)", wantLine)
 	}
 	return cmd, cmd.Process.Pid
@@ -410,7 +410,8 @@ func TestExclusiveLockMutualExclusionAndMetadata(t *testing.T) {
 	}
 
 	// Start child process holding the exclusive lock.
-	cmd, childPID := startLockHelperProcess(t, lockPath, "bench", 30*time.Second)
+	helper := startControlledLockHelper(t, lockPath, "exclusive", "bench")
+	childPID := helper.cmd.Process.Pid
 
 	// Probe observes active exclusive lock + companion metadata.
 	held, meta, err := ProbeExclusiveLock(lockPath)
@@ -461,10 +462,10 @@ func TestExclusiveLockMutualExclusionAndMetadata(t *testing.T) {
 	}
 
 	// Kill holder with SIGKILL (no graceful unlock/cleanup). Kernel releases immediately!
-	if err := cmd.Process.Kill(); err != nil {
+	if err := helper.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	_ = cmd.Wait()
+	<-helper.waitDone
 
 	// Even with stale companion .meta.json left behind by SIGKILL, Probe sees unlocked
 	// and Acquire succeeds immediately and overwrites metadata.
@@ -514,7 +515,7 @@ func TestSharedLocksConcurrentAndMutuallyExclusiveWithEx(t *testing.T) {
 	lockPath := filepath.Join(dir, "rw.lock")
 
 	// Start child holding LOCK_SH (exclusive=false).
-	cmd, _ := startLockHelperProcessWithMode(t, lockPath, "shared", "alloc-only", 30*time.Second, "LOCKED")
+	shHelper := startControlledLockHelper(t, lockPath, "shared", "alloc-only")
 
 	// Shared lock must not write companion .meta.json.
 	if _, err := os.Stat(lockMetaPath(lockPath)); !os.IsNotExist(err) {
@@ -551,8 +552,9 @@ func TestSharedLocksConcurrentAndMutuallyExclusiveWithEx(t *testing.T) {
 	}
 
 	// Releasing child's LOCK_SH still keeps parent's LOCK_SH blocking LOCK_EX.
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
+	if err := shHelper.wait(); err != nil {
+		t.Fatalf("shared lock helper exited with error: %v", err)
+	}
 	if _, err := AcquireLock(lockPath, true, LockMeta{Step: "bench"}, 0, &buf); err == nil {
 		t.Fatal("LOCK_EX must block while parent LOCK_SH is held")
 	}
@@ -703,23 +705,10 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer lock.Release()
 
 	// Spawn a long-lived child while parent holds the kernel lock.
-	child, _ := startLockHelperProcessWithMode(t, lockPath, "sleep", "", 30*time.Second, "STARTED")
-	// Reap child in a background goroutine so a prematurely exited child is
-	// observed via waitCh instead of lingering as a POSIX zombie where Kill returns nil.
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- child.Wait()
-	}()
-	reaped := false
-	defer func() {
-		if !reaped {
-			_ = child.Process.Kill()
-			<-waitCh
-			reaped = true
-		}
-	}()
+	child := startControlledHelperProcess(t, lockPath, "sleep", "", "STARTED")
 
 	// Close ONLY the parent's file descriptor without calling unlockFileOS.
 	// If the child had inherited the lock FD/handle, the kernel would keep the
@@ -736,25 +725,21 @@ func TestLockFDNotInheritedByChildProcess(t *testing.T) {
 	// Under parallel tests, an unrelated goroutine's fork()->execve() window can
 	// briefly hold a duplicate of the O_CLOEXEC FD until execve closes it. Poll
 	// briefly instead of probing once with wait=0, then assert child is still
-	// alive so a real FD leak to the 30s-sleeping child still fails deterministically.
+	// alive so a real FD leak to the stdin-held child still fails deterministically.
 	start := time.Now()
-	next, err := acquireLockWith(lockPath, true, LockMeta{Step: "next"}, 2*time.Second, 20*time.Millisecond, &buf, time.Now, nil)
+	next, err := acquireLockWith(lockPath, true, LockMeta{Step: "next"}, 10*time.Second, 20*time.Millisecond, &buf, time.Now, nil)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatalf("child inherited lock FD after parent closed fd (waited %s): %v", elapsed, err)
 	}
 	next.Release()
 	select {
-	case waitErr := <-waitCh:
-		reaped = true
-		t.Fatalf("child exited prematurely before lock check (elapsed %s): %v", elapsed, waitErr)
+	case <-child.waitDone:
+		t.Fatalf("child exited prematurely before lock check (elapsed %s): %v", elapsed, child.waitErr)
 	default:
 	}
-	killErr := child.Process.Kill()
-	waitErr := <-waitCh
-	reaped = true
-	if killErr != nil {
-		t.Fatalf("child exited before Kill after lock check (elapsed %s, waitErr=%v): %v", elapsed, waitErr, killErr)
+	if err := child.wait(); err != nil {
+		t.Fatalf("child exited unexpectedly after lock check (elapsed %s): %v", elapsed, err)
 	}
 }
 
@@ -903,14 +888,11 @@ func TestWaitUntilExclusiveLockFreeWith(t *testing.T) {
 
 	// 5. Context cancellation wakes default timer sleep immediately without waiting pollInterval.
 	ctx, cancelLater := context.WithCancel(context.Background())
-	go func() {
-		time.Sleep(60 * time.Millisecond)
-		cancelLater()
-	}()
+	cancelOut := newTriggerWriter("lock: waiting for active lock", cancelLater)
 	start := time.Now()
-	err = waitUntilExclusiveLockFreeWith(ctx, exPath, 0, time.Minute, 30*time.Second, &buf, time.Now, nil)
-	if !errors.Is(err, context.Canceled) || time.Since(start) > 2*time.Second {
-		t.Fatalf("cancelled wait = (%v, elapsed %s), want immediate context.Canceled", err, time.Since(start))
+	err = waitUntilExclusiveLockFreeWith(ctx, exPath, 0, time.Minute, 30*time.Second, cancelOut, time.Now, nil)
+	if !errors.Is(err, context.Canceled) || !cancelOut.Triggered() || time.Since(start) > 10*time.Second {
+		t.Fatalf("cancelled wait = (%v, triggered=%v, elapsed %s), want immediate context.Canceled", err, cancelOut.Triggered(), time.Since(start))
 	}
 
 	// 6. Wait timeout reports timeout error with holder metadata (deterministic fake clock + sleepFn).

@@ -64,7 +64,7 @@ func TestWin32IMEWebViewFocus(t *testing.T) {
 					got = append(got, entry)
 				}
 			}
-			if want := []string{`preedit "" 0`, `text "未定"`}; !slices.Equal(got, want) || w.composing() {
+			if want := []string{`imecommit "未定"`}; !slices.Equal(got, want) || w.composing() {
 				t.Errorf("composition on transfer = %q, want %q and no active composition", got, want)
 			}
 		})

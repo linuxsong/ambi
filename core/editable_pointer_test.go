@@ -870,7 +870,7 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		eID, _ := hcEmpty.win.pipeline.tree.lookupByID("empty_sl")
 		eNode := hcEmpty.win.pipeline.tree.arena.resolve(eID)
 		stEmpty.SetText("stale-unsettled")
-		if _, off, _ := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty); off.X != -eNode.editableCold().committedScrollX {
+		if _, off, _ := hcEmpty.win.input.editableClickGeom(hcEmpty.win.pipeline.tree, eNode, stEmpty, 0, false); off.X != -eNode.editableCold().committedScrollX {
 			t.Fatalf("stale single-line editableClickGeom scrollX=%v, want %v", off.X, -eNode.editableCold().committedScrollX)
 		}
 
@@ -2357,6 +2357,291 @@ func TestEditableEdgeAutoScrollAndTeardownReentrancy(t *testing.T) {
 			t.Fatal("canScrollY=false must fail editableScrollablePadBox")
 		}
 		edNode.scrollCold().canScrollY = true
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestEditablePointer25DUnmapClampEdgeScrollAndMultiClick(t *testing.T) {
+	t.Parallel()
+	longLines := "line 01 alpha\nline 02 bravo\nline 03 charlie\nline 04 delta\nline 05 echo\n" +
+		"line 06 foxtrot\nline 07 golf\nline 08 hotel\nline 09 india\nline 10 juliet\n" +
+		"line 11 kilo\nline 12 lima\nline 13 mike\nline 14 november\n"
+
+	t.Run("scale2_single_and_multiline_no_premature_clamp_or_edge_scroll", func(t *testing.T) {
+		t.Parallel()
+		stMulti := NewTextFieldState(longLines)
+		stSingle := NewTextFieldState("abcdefghijklmno")
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Div(
+				EditableText(EditableTextSpec{
+					State:            stMulti,
+					LineLimits:       MultiLine(3, 5),
+					ScrollController: ctrl,
+				}).ID("ed_multi").Style(
+					NewStyle().Absolute().Left(20).Top(20).Width(140).Height(70).Padding(4).
+						ScaleEffect(2).EffectOrigin(0, 0).Build(),
+				),
+				EditableText(EditableTextSpec{
+					State:      stSingle,
+					LineLimits: SingleLine(),
+				}).ID("ed_single").Style(
+					NewStyle().Absolute().Left(20).Top(190).Width(140).Height(28).Padding(4).
+						ScaleEffect(2).EffectOrigin(0, 0).Build(),
+				),
+			).Style(NewStyle().Width(360).Height(280).Build())
+		}), 360, 280, 1)
+		defer hc.Close()
+
+		// Single-line ScaleEffect(2): visual width is 280 starting at x=20.
+		// Clicking visual left (x=40 -> local 30) vs visual right (x=220 -> local 120).
+		sendEditMouseDown(hc, Point{X: 40, Y: 210}, ModifierNone, 0)
+		sendEditMouseUp(hc, Point{X: 40, Y: 210})
+		offLeft := stSingle.PeekSelection().Focus
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, Point{X: 220, Y: 210}, ModifierNone, 0)
+		sendEditMouseUp(hc, Point{X: 220, Y: 210})
+		offRight := stSingle.PeekSelection().Focus
+		if !(offRight > offLeft+2) {
+			t.Fatalf("ScaleEffect(2) single-line caret did not track visual right: left=%d right=%d", offLeft, offRight)
+		}
+
+		// Multi-line ScaleEffect(2): local padBox y=[20..90], visual y=[20..160].
+		// Dragging inside visual bottom at y=148 (local y=84 < 90) must NOT trigger edge scroll!
+		sendEditMouseDown(hc, Point{X: 50, Y: 36}, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: 50, Y: 148})
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("ScaleEffect(2) drag inside visual bottom (winY=148, localY=84) must NOT arm edge auto-scroll")
+		}
+		insideFocus := stMulti.PeekSelection().Focus
+		if insideFocus == 0 {
+			t.Fatal("ScaleEffect(2) drag to visual bottom should advance selection past start")
+		}
+
+		// Dragging past visual bottom at y=180 (local y=100 > 90) MUST arm edge scroll and scroll on tick.
+		sendEditMouseMove(hc, Point{X: 50, Y: 180})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("ScaleEffect(2) drag past visual bottom (winY=180, localY=100) must arm edge auto-scroll")
+		}
+		hc.Advance(48 * time.Millisecond)
+		if ctrl.Info().Offset.Y <= 0 {
+			t.Fatalf("ScaleEffect(2) edge auto-scroll tick failed to scroll down: %+v", ctrl.Info())
+		}
+		sendEditMouseUp(hc, Point{X: 50, Y: 180})
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("scale_half_drag_past_visual_bottom_triggers_edge_scroll", func(t *testing.T) {
+		t.Parallel()
+		st := NewTextFieldState(longLines)
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Div(
+				EditableText(EditableTextSpec{
+					State:            st,
+					LineLimits:       MultiLine(3, 5),
+					ScrollController: ctrl,
+				}).ID("ed_half").Style(
+					NewStyle().Absolute().Left(20).Top(20).Width(140).Height(80).Padding(4).
+						ScaleEffect(0.5).EffectOrigin(0, 0).Build(),
+				),
+			).Style(NewStyle().Width(240).Height(180).Build())
+		}), 240, 180, 1)
+		defer hc.Close()
+
+		// Local y=[20..100], visual y=[20..60]. Dragging to winY=75 (between 60 and 100) MUST trigger edge scroll!
+		sendEditMouseDown(hc, Point{X: 40, Y: 30}, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: 40, Y: 75})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("ScaleEffect(0.5) drag past visual bottom (winY=75, localY=130) must arm edge auto-scroll")
+		}
+		hc.Advance(48 * time.Millisecond)
+		if ctrl.Info().Offset.Y <= 0 {
+			t.Fatalf("ScaleEffect(0.5) edge auto-scroll tick failed to scroll down: %+v", ctrl.Info())
+		}
+		sendEditMouseUp(hc, Point{X: 40, Y: 75})
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("rotation_pi_over_2_click_direction_and_rotated_edge_scroll", func(t *testing.T) {
+		t.Parallel()
+		stSingle := NewTextFieldState("abcdefghijklmno")
+		stMulti := NewTextFieldState(longLines)
+		ctrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(*Cx) Element {
+			return Div(
+				EditableText(EditableTextSpec{
+					State:      stSingle,
+					LineLimits: SingleLine(),
+				}).ID("rot_single").Style(
+					NewStyle().Absolute().Left(20).Top(120).Width(160).Height(32).Padding(4).
+						RotationEffect(math.Pi/2).Build(),
+				),
+				EditableText(EditableTextSpec{
+					State:            stMulti,
+					LineLimits:       MultiLine(3, 5),
+					ScrollController: ctrl,
+				}).ID("rot_multi").Style(
+					NewStyle().Absolute().Left(190).Top(110).Width(120).Height(70).Padding(4).
+						RotationEffect(math.Pi/2).Build(),
+				),
+			).Style(NewStyle().Width(360).Height(280).Build())
+		}), 360, 280, 1)
+		defer hc.Close()
+
+		// rot_single bounds=[20,120,160,32], center=(100,136). +pi/2 rotates local +X to window +Y!
+		sendEditMouseDown(hc, Point{X: 100, Y: 90}, ModifierNone, 0)
+		sendEditMouseUp(hc, Point{X: 100, Y: 90})
+		offTop := stSingle.PeekSelection().Focus
+		hc.Advance(600 * time.Millisecond)
+		sendEditMouseDown(hc, Point{X: 100, Y: 185}, ModifierNone, 0)
+		sendEditMouseUp(hc, Point{X: 100, Y: 185})
+		offBottom := stSingle.PeekSelection().Focus
+		if !(offBottom > offTop+3) {
+			t.Fatalf("RotationEffect(pi/2) clicks along rotated text direction failed: top=%d bottom=%d", offTop, offBottom)
+		}
+
+		// rot_multi bounds=[190,110,120,70], center=(250,145). +pi/2 rotates local +Y to window -X!
+		// Dragging left to winX=195 (maps to local Y=145+55=200 > 180) must trigger downward edge scroll!
+		sendEditMouseDown(hc, Point{X: 250, Y: 145}, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: 195, Y: 145})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("RotationEffect(pi/2) drag past rotated bottom (winX=195) must arm edge auto-scroll")
+		}
+		hc.Advance(48 * time.Millisecond)
+		if ctrl.Info().Offset.Y <= 0 {
+			t.Fatalf("RotationEffect(pi/2) edge auto-scroll failed to scroll: %+v", ctrl.Info())
+		}
+		sendEditMouseUp(hc, Point{X: 195, Y: 145})
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("multiclick_invalidation_on_25d_change_with_scrollable_ancestor_and_fail_closed", func(t *testing.T) {
+		t.Parallel()
+		scaleVal := NewState[float32](1.0)
+		st := NewTextFieldState("hello world\nsecond line\nthird line\nfourth line\nfifth line\nsixth line\n")
+		ancCtrl := NewScrollController()
+		edCtrl := NewScrollController()
+		hc := newManualClockEditableHC(Func(func(cx *Cx) Element {
+			return ScrollView(ScrollViewSpec{
+				Axis:       ScrollAxisVertical,
+				Controller: ancCtrl,
+				Child: Div(
+					EditableText(EditableTextSpec{
+						State:            st,
+						LineLimits:       MultiLine(3, 5),
+						ScrollController: edCtrl,
+					}).ID("ed_anc").Style(
+						NewStyle().Absolute().Left(20).Top(30).Width(160).Height(70).Padding(4).Build(),
+					),
+				).Style(NewStyle().Width(240).Height(300).Build()),
+			}).Style(
+				NewStyle().Width(240).Height(180).
+					ScaleEffect(scaleVal.Get(cx)).EffectOrigin(0, 0).Build(),
+			)
+		}), 320, 240, 1)
+		defer hc.Close()
+
+		hc.Run(func(any) {
+			ancCtrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 10, ScrollOptions{})
+		})
+		hc.Settle()
+
+		pt := Point{X: 40, Y: 32}
+		sendEditMouseDown(hc, pt, ModifierNone, 0)
+		sendEditMouseUp(hc, pt)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("1st click must collapse selection, got %+v", st.PeekSelection())
+		}
+
+		// Change 2.5D transform between rapid clicks at identical window point -> must invalidate multi-click!
+		hc.Advance(80 * time.Millisecond)
+		scaleVal.Set(1.5)
+		hc.Frame()
+		sendEditMouseDown(hc, pt, ModifierNone, 0)
+		sendEditMouseUp(hc, pt)
+		if !st.PeekSelection().Collapsed() {
+			t.Fatalf("2.5D transform change between clicks must invalidate double-click, got %+v", st.PeekSelection())
+		}
+
+		// Rapid second click under stable 2.5D transform (1.5) DOES trigger double-click word selection.
+		hc.Advance(80 * time.Millisecond)
+		sendEditMouseDown(hc, pt, ModifierNone, 0)
+		sendEditMouseUp(hc, pt)
+		if st.PeekSelection().Collapsed() {
+			t.Fatalf("expected double-click word selection under stable 2.5D transform, got %+v", st.PeekSelection())
+		}
+
+		// Cover defensive fail-closed 2.5D branches (degenerate scale, hidden node, clipped-out node, tick fail).
+		edID, _ := hc.win.pipeline.tree.lookupByID("ed_anc")
+		edNode := hc.win.pipeline.tree.arena.resolve(edID)
+		tStore := hc.win.pipeline.tree
+
+		// 1) Hidden 2.5D node -> editableHitOffsetInSpace(isLocal=true) returns false.
+		edNode.flags |= flagHidden
+		if _, _, ok := hc.win.input.editableHitOffset(tStore, edNode, pt); ok {
+			t.Fatal("hidden 2.5D node must fail editableHitOffset")
+		}
+		edNode.flags &^= flagHidden
+
+		// 2) Clipped-out 2.5D node (scrolled completely outside clipping ancestor) -> editableVisiblePadBox vis.Empty().
+		hc.Run(func(any) {
+			ancCtrl.ScrollToY(tStore.baseCx(), 120, ScrollOptions{})
+		})
+		hc.Settle()
+		if _, _, _, ok := editableVisiblePadBox(tStore, edNode); ok {
+			t.Fatal("clipped-out 2.5D editable must fail editableVisiblePadBox")
+		}
+		if _, _, ok := hc.win.input.editableDragHitOffset(tStore, edNode, pt); ok {
+			t.Fatal("clipped-out 2.5D editable must fail editableDragHitOffset")
+		}
+		if _, _, _, ok := hc.win.input.editableEdgeScrollContext(tStore, edNode, pt); ok {
+			t.Fatal("clipped-out 2.5D editable must fail editableEdgeScrollContext")
+		}
+
+		// 3) Degenerate ScaleEffect(0) -> editablePointerPos returns ok=false across all callers + onEditableEdgeScrollTick disarms.
+		hc.Run(func(any) {
+			ancCtrl.ScrollToY(tStore.baseCx(), 10, ScrollOptions{})
+		})
+		hc.Settle()
+		sendEditMouseDown(hc, Point{X: 40, Y: 40}, ModifierNone, 0)
+		sendEditMouseMove(hc, Point{X: 40, Y: 200})
+		if !hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("expected edge scroll armed before degenerate transform")
+		}
+		scaleVal.Set(0)
+		hc.Frame()
+		if _, _, ok := hc.win.input.editableHitOffset(tStore, edNode, pt); ok {
+			t.Fatal("ScaleEffect(0) must fail editableHitOffset")
+		}
+		if _, _, ok := hc.win.input.editableDragHitOffset(tStore, edNode, pt); ok {
+			t.Fatal("ScaleEffect(0) must fail editableDragHitOffset")
+		}
+		if _, _, _, ok := editableVisiblePadBox(tStore, edNode); ok {
+			t.Fatal("ScaleEffect(0) must fail editableVisiblePadBox")
+		}
+		if _, _, _, ok := hc.win.input.editableEdgeScrollContext(tStore, edNode, pt); ok {
+			t.Fatal("ScaleEffect(0) must fail editableEdgeScrollContext")
+		}
+		// Tick disarms cleanly when editableEdgeScrollContext fails.
+		hc.win.onEditableEdgeScrollTick()
+		if hc.win.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) {
+			t.Fatal("onEditableEdgeScrollTick must disarm timer when editableEdgeScrollContext fails")
+		}
+		sendEditMouseUp(hc, pt)
+		scaleVal.Set(1)
+		hc.Settle()
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatal(err)
 		}

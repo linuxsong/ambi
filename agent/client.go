@@ -12,6 +12,18 @@ import (
 	"sync"
 )
 
+// preCallChecker may be implemented by a Client's writer to reject reentrant
+// calls before acquiring Client locks or writing to the stream.
+type preCallChecker interface {
+	CanCall() error
+}
+
+// responseWaiter may be implemented by a Client's writer to cooperatively pump
+// an in-process runtime while waiting for a response after releasing writing.
+type responseWaiter interface {
+	WaitResponse(ctx context.Context, ch <-chan Response) (Response, bool, error)
+}
+
 // Client speaks protocol v2 over a pair of streams. It is safe for
 // concurrent use; responses are matched to requests by ID.
 type Client struct {
@@ -172,7 +184,10 @@ func (c *Client) write(ctx context.Context, line []byte) error {
 			return c.err
 		default:
 		}
-		_, err := c.w.Write(line)
+		n, err := c.w.Write(line)
+		if err == nil && n != len(line) {
+			return io.ErrShortWrite
+		}
 		return err
 	}
 	if ctx.Done() == nil {
@@ -203,6 +218,11 @@ func (c *Client) CallContext(ctx context.Context, method string, params, out any
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if checker, ok := c.w.(preCallChecker); ok {
+		if err := checker.CanCall(); err != nil {
+			return err
+		}
+	}
 	var raw json.RawMessage
 	if params != nil {
 		var err error
@@ -223,46 +243,64 @@ func (c *Client) CallContext(ctx context.Context, method string, params, out any
 	c.pending[id] = ch
 	c.mu.Unlock()
 
+	settled := false
+	defer func() {
+		if !settled {
+			c.mu.Lock()
+			delete(c.pending, id)
+			c.mu.Unlock()
+		}
+	}()
+
 	line, err := json.Marshal(Request{ID: id, Method: method, Params: raw})
 	if err == nil {
 		err = c.write(ctx, append(line, '\n'))
 	}
 	if err != nil {
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
 		return err
 	}
 
-	select {
-	case resp, ok := <-ch:
-		if !ok {
-			c.mu.Lock()
-			err := c.err
-			c.mu.Unlock()
+	resp, ok, waitErr := c.waitResponse(ctx, ch)
+	if waitErr != nil {
+		return waitErr
+	}
+	if !ok {
+		c.mu.Lock()
+		err := c.err
+		c.mu.Unlock()
+		if err == nil {
+			err = errors.New("agent: connection closed")
+		}
+		return err
+	}
+	settled = true
+	if resp.Error != nil {
+		return resp.Error
+	}
+	if out != nil {
+		dst := reflect.ValueOf(out)
+		if dst.Kind() != reflect.Pointer || dst.IsNil() {
+			return &json.InvalidUnmarshalError{Type: dst.Type()}
+		}
+		// A response replaces the previous result, including omitted fields.
+		tmp := reflect.New(dst.Elem().Type())
+		if err := json.Unmarshal(resp.Result, tmp.Interface()); err != nil {
 			return err
 		}
-		if resp.Error != nil {
-			return resp.Error
-		}
-		if out != nil {
-			dst := reflect.ValueOf(out)
-			if dst.Kind() != reflect.Pointer || dst.IsNil() {
-				return &json.InvalidUnmarshalError{Type: dst.Type()}
-			}
-			// A response replaces the previous result, including omitted fields.
-			tmp := reflect.New(dst.Elem().Type())
-			if err := json.Unmarshal(resp.Result, tmp.Interface()); err != nil {
-				return err
-			}
-			dst.Elem().Set(tmp.Elem())
-		}
-		return nil
+		dst.Elem().Set(tmp.Elem())
+	}
+	return nil
+}
+
+func (c *Client) waitResponse(ctx context.Context, ch <-chan Response) (Response, bool, error) {
+	if waiter, ok := c.w.(responseWaiter); ok {
+		return waiter.WaitResponse(ctx, ch)
+	}
+	select {
+	case resp, ok := <-ch:
+		return resp, ok, nil
 	case <-ctx.Done():
-		c.mu.Lock()
-		delete(c.pending, id)
-		c.mu.Unlock()
-		return ctx.Err()
+		return Response{}, false, ctx.Err()
 	}
 }
 

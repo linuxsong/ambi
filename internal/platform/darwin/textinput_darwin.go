@@ -12,7 +12,10 @@ func (w *window) SetTextInput(ti *platform.TextInput) {
 		return
 	}
 	withPool(func() {
-		toggled := w.setDrawn(ti)
+		toggled, applied := w.setDrawn(ti)
+		if !applied || w.closed {
+			return
+		}
 		if w.ime.drawn && send(w.nsWindow, "firstResponder") != w.view {
 			send(w.nsWindow, "makeFirstResponder:", w.view)
 		}

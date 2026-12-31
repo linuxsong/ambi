@@ -109,36 +109,41 @@ func (r *inputRouter) findNonTouchDragOwner(matchVisual bool) (NodeID, bool) {
 	return 0, false
 }
 
-func (r *inputRouter) findNonTouchCaptureOwner(matchVisual bool) (NodeID, bool) {
+func (r *inputRouter) findNonTouchCaptureOwner(matchVisual bool) (targetID NodeID, isReadOnly bool, found bool) {
 	for i := range r.pointers {
 		s := &r.pointers[i]
-		if s.typ == PointerTouch || !s.capture.targetID.Valid() {
+		if s.typ == PointerTouch || !s.capture.isActive() {
 			continue
 		}
 		if matchVisual && !r.matchesCursorVisual(s) {
 			continue
 		}
-		return s.capture.targetID, true
+		return s.capture.targetID, s.capture.isReadOnlySelection(), true
 	}
-	return 0, false
+	return 0, false, false
+}
+
+func (r *inputRouter) activeCursorOwnerWithKind() (targetID NodeID, isReadOnly bool, ok bool) {
+	// L1: active non-touch drag, preferring cursorVisual identity match.
+	if id, found := r.findNonTouchDragOwner(true); found {
+		return id, false, true
+	}
+	if id, found := r.findNonTouchDragOwner(false); found {
+		return id, false, true
+	}
+	// L2: active non-touch capture, preferring cursorVisual identity match.
+	if id, ro, found := r.findNonTouchCaptureOwner(true); found {
+		return id, ro, true
+	}
+	if id, ro, found := r.findNonTouchCaptureOwner(false); found {
+		return id, ro, true
+	}
+	return 0, false, false
 }
 
 func (r *inputRouter) activeCursorOwner() (targetID NodeID, ok bool) {
-	// L1: active non-touch drag, preferring cursorVisual identity match.
-	if id, found := r.findNonTouchDragOwner(true); found {
-		return id, true
-	}
-	if id, found := r.findNonTouchDragOwner(false); found {
-		return id, true
-	}
-	// L2: active non-touch capture, preferring cursorVisual identity match.
-	if id, found := r.findNonTouchCaptureOwner(true); found {
-		return id, true
-	}
-	if id, found := r.findNonTouchCaptureOwner(false); found {
-		return id, true
-	}
-	return 0, false
+	id, _, found := r.activeCursorOwnerWithKind()
+	return id, found
 }
 
 func (r *inputRouter) hasNonTouchActiveCursorOwner() bool {
@@ -253,7 +258,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 		dirtyLayout | subDirtyLayout |
 		dirtySummary | subDirtySummary |
 		dirtyPostLayout | subDirtyPostLayout
-	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask() != 0 {
+	if root.dirty&cursorMainDirtyMask != 0 || root.inhDirtyMask()&^inhInteraction != 0 {
 		return true
 	}
 	// Only inspect active non-dead overlays when subDirtyOverlay is bubbled to root
@@ -266,7 +271,7 @@ func (p *framePipeline) hasUncommittedStructureOrThemeForCursor() bool {
 }
 
 func (p *framePipeline) hasActiveOverlayCursorDirty() bool {
-	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtyPostLayout | ovDirtySummary
+	const cursorOvDirtyMask = ovDirtySpec | ovDirtyContent | ovDirtySubReconcile | ovDirtyLayout | ovDirtySummary | ovDirtyPostLayout
 	for _, id := range p.tree.overlays {
 		ovNode := p.tree.arena.resolve(id)
 		if ovNode == nil || ovNode.flags&flagDead != 0 {
@@ -289,8 +294,14 @@ func canReuseDynCursorStyle(n *RenderNode, desired nodeFlags) bool {
 		n.cold.dynStyle.lastStateFlags == desired
 }
 
-func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden, assumeHover bool) nodeFlags {
-	desired := n.flags & (flagHasHover | flagHasFocus | flagHasActive | flagHasDragging)
+func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) nodeFlags {
+	if !n.hasInteractiveStates() {
+		return 0
+	}
+	desired := n.flags & interactionStateMask
+	if n.flags&flagInheritInteraction != 0 {
+		desired |= ctxInteractFlags
+	}
 	if assumeHover {
 		desired |= flagHasHover
 	}
@@ -298,7 +309,7 @@ func computeCursorDesiredFlags(n *RenderNode, effDisabled, ctxHidden, assumeHove
 		desired &^= transientPointerStateFlags
 	}
 	if effDisabled {
-		desired &^= flagHasHover | flagHasActive
+		desired &^= disabledStrippedStateFlags
 		desired |= flagDisabled
 	}
 	return desired
@@ -322,6 +333,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	if activeFlags&flagHasHover != 0 {
 		applyCursorAndDisplay(st.hover, cursor, hasCursor, hasDisp, hidden)
 	}
+	if activeFlags&flagHasFocusWithin != 0 {
+		applyCursorAndDisplay(st.focusWithin, cursor, hasCursor, hasDisp, hidden)
+	}
 	if activeFlags&flagHasFocus != 0 {
 		applyCursorAndDisplay(st.focus, cursor, hasCursor, hasDisp, hidden)
 	}
@@ -333,6 +347,9 @@ func applyActiveCursorStates(st *stateStyleTable, activeFlags nodeFlags, cursor 
 	}
 	if activeFlags&flagHasDragging != 0 {
 		applyCursorAndDisplay(st.dragging, cursor, hasCursor, hasDisp, hidden)
+	}
+	if activeFlags&flagHasDragOver != 0 {
+		applyCursorAndDisplay(st.dragOver, cursor, hasCursor, hasDisp, hidden)
 	}
 }
 
@@ -396,15 +413,17 @@ func foldCursorAndDisplay(n *RenderNode, activeFlags nodeFlags) (cursor Cursor, 
 		return cursor, hasCursor, hasDisp, hidden
 	}
 	applyChainCursorStateSlot(c, activeFlags, flagHasHover, stateSlotHover, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasFocusWithin, stateSlotFocusWithin, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasFocus, stateSlotFocus, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasActive, stateSlotActive, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagDisabled, stateSlotDisabled, &cursor, &hasCursor, &hasDisp, &hidden)
 	applyChainCursorStateSlot(c, activeFlags, flagHasDragging, stateSlotDragging, &cursor, &hasCursor, &hasDisp, &hidden)
+	applyChainCursorStateSlot(c, activeFlags, flagHasDragOver, stateSlotDragOver, &cursor, &hasCursor, &hasDisp, &hidden)
 	return cursor, hasCursor, hasDisp, hidden
 }
 
-func foldNodeCursorOnly(n *RenderNode, effDisabled, ctxHidden, assumeHover bool) (cursor Cursor, hasCursor bool, ownHidden bool) {
-	desired := computeCursorDesiredFlags(n, effDisabled, ctxHidden, assumeHover)
+func foldNodeCursorOnly(n *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) (cursor Cursor, hasCursor bool, ownHidden bool) {
+	desired := computeCursorDesiredFlags(n, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	c, hasC, hasDisp, hid := foldCursorAndDisplay(n, desired)
 	if desired&transientPointerStateFlags != 0 && hasDisp && hid {
 		base := desired &^ transientPointerStateFlags
@@ -434,19 +453,19 @@ func findOverlayStopIdx(path []*RenderNode) int {
 	return 0
 }
 
-func resolveNodeOwnHiddenForCursor(cur *RenderNode, effDisabled, ctxHidden, assumeHover bool) bool {
+func resolveNodeOwnHiddenForCursor(cur *RenderNode, effDisabled, ctxHidden bool, ctxInteractFlags nodeFlags, assumeHover bool) bool {
 	if cur.isOverlayHost() || cur.isTransparentHost() || cur.hasStaticStyleOnly() {
 		return cur.flags&flagOwnHidden != 0
 	}
-	desired := computeCursorDesiredFlags(cur, effDisabled, ctxHidden, assumeHover)
+	desired := computeCursorDesiredFlags(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	if canReuseDynCursorStyle(cur, desired) {
 		return cur.flags&flagOwnHidden != 0
 	}
-	_, _, ownHidden := foldNodeCursorOnly(cur, effDisabled, ctxHidden, assumeHover)
+	_, _, ownHidden := foldNodeCursorOnly(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 	return ownHidden
 }
 
-func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assumeHover bool) (Cursor, bool) {
+func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid bool, ctxInteractFlags nodeFlags, assumeHover bool) (Cursor, bool) {
 	if cur.isTransparentHost() {
 		return CursorDefault, false
 	}
@@ -456,7 +475,7 @@ func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assum
 		}
 		return CursorDefault, false
 	}
-	desired := computeCursorDesiredFlags(cur, effDisabled, parentCtxHid, assumeHover)
+	desired := computeCursorDesiredFlags(cur, effDisabled, parentCtxHid, ctxInteractFlags, assumeHover)
 	if canReuseDynCursorStyle(cur, desired) {
 		rs := &cur.cold.dynStyle.resolved
 		if rs.set[0]&sCursor != 0 {
@@ -464,8 +483,22 @@ func resolveNodeDeclaredCursor(cur *RenderNode, effDisabled, parentCtxHid, assum
 		}
 		return CursorDefault, false
 	}
-	c, hasC, _ := foldNodeCursorOnly(cur, effDisabled, parentCtxHid, assumeHover)
+	c, hasC, _ := foldNodeCursorOnly(cur, effDisabled, parentCtxHid, ctxInteractFlags, assumeHover)
 	return c, hasC
+}
+
+func nextCursorInteractionContext(cur *RenderNode, ctxInteractFlags nodeFlags, effDisabled, effStyleHidden, assumeHover bool) nodeFlags {
+	if cur.isOverlayHost() {
+		return 0
+	}
+	if cur.isTransparentHost() || cur.flags&flagInteractionScope == 0 {
+		return ctxInteractFlags
+	}
+	next := nodeScopeInteractionFlags(cur, ctxInteractFlags, effDisabled, effStyleHidden)
+	if assumeHover && !effStyleHidden && !effDisabled {
+		next |= flagHasHover
+	}
+	return next
 }
 
 func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool) (Cursor, bool) {
@@ -478,34 +511,42 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 
 	var effDisBuf [cursorPathStackCap]bool
 	var styleHidBuf [cursorPathStackCap]bool
+	var inhInteractBuf [cursorPathStackCap]nodeFlags
 	var effDis, styleHid []bool
+	var inhInteract []nodeFlags
 	if len(path) <= cursorPathStackCap {
 		effDis = effDisBuf[:len(path)]
 		styleHid = styleHidBuf[:len(path)]
+		inhInteract = inhInteractBuf[:len(path)]
 	} else {
 		effDis = make([]bool, len(path))
 		styleHid = make([]bool, len(path))
+		inhInteract = make([]nodeFlags, len(path))
 	}
 
-	// Pass A: top-down inherited disabled / style-hidden context (exact match
-	// with style_resolve.go and overlay_phase.go:2531).
+	// Pass A: top-down inherited disabled / style-hidden / InteractionScope context
+	// (exact match with style_resolve.go and overlay_phase.go).
 	ctxDisabled := false
 	ctxHidden := false
+	var ctxInteractFlags nodeFlags
 	for i, cur := range path {
 		var effDisabled bool
 		if cur.isOverlayHost() {
 			ov := cur.overlayCold()
 			effDisabled = cur.flags&flagOwnDisabled != 0 || (!(ov != nil && ov.spec.modal) && ctxDisabled)
+			ctxInteractFlags = 0
 		} else {
 			effDisabled = cur.flags&flagOwnDisabled != 0 || ctxDisabled
 		}
+		inhInteract[i] = ctxInteractFlags
 		assumeHover := liveHoverChain && i >= overlayStopIdx
-		ownHidden := resolveNodeOwnHiddenForCursor(cur, effDisabled, ctxHidden, assumeHover)
+		ownHidden := resolveNodeOwnHiddenForCursor(cur, effDisabled, ctxHidden, ctxInteractFlags, assumeHover)
 		effStyleHidden := ownHidden || ctxHidden
 		effDis[i] = effDisabled
 		styleHid[i] = effStyleHidden
 		ctxDisabled = effDisabled
 		ctxHidden = effStyleHidden
+		ctxInteractFlags = nextCursorInteractionContext(cur, ctxInteractFlags, effDisabled, effStyleHidden, assumeHover)
 	}
 
 	// Pass B: bottom-up cursor resolution.
@@ -518,7 +559,7 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 			break
 		}
 		assumeHover := liveHoverChain && i >= overlayStopIdx
-		c, hasCursor := resolveNodeDeclaredCursor(cur, effDis[i], parentCtxHid, assumeHover)
+		c, hasCursor := resolveNodeDeclaredCursor(cur, effDis[i], parentCtxHid, inhInteract[i], assumeHover)
 		if effDis[i] {
 			if hasCursor {
 				return c, true
@@ -528,33 +569,47 @@ func resolveCursorFromNode(t *treeStore, target *RenderNode, liveHoverChain bool
 		if hasCursor {
 			return c, true
 		}
-		if c, ok := implicitCursorForNode(cur.kind); ok {
+		if cur.kind == kindEditableText && cur.flags&flagFocusExcluded != 0 {
+			continue
+		}
+		if c, ok := implicitCursorForNode(t, cur); ok {
 			return c, true
 		}
 	}
 	return CursorDefault, true
 }
 
-func implicitCursorForNode(kind nodeKind) (Cursor, bool) {
-	switch kind {
+func implicitCursorForNode(t *treeStore, n *RenderNode) (Cursor, bool) {
+	if n == nil {
+		return CursorDefault, false
+	}
+	switch n.kind {
 	case kindEditableText:
 		return CursorText, true
 	case kindTextLink:
 		return CursorPointer, true
+	case kindText:
+		if nodeParticipatesInReadOnlySelection(t, n) {
+			return CursorText, true
+		}
+		return CursorDefault, false
 	default:
 		return CursorDefault, false
 	}
 }
 
 func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
-	// L0: closed / hidden / inactive windows always settle immediately to CursorDefault.
-	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.pipeline.tree == nil {
+	// L0: closed / hidden / non-pointer-eligible windows settle immediately to CursorDefault.
+	if w == nil || !w.canAcceptPointerOrWheelInput() || w.pipeline.tree == nil {
 		return CursorDefault, true
 	}
 	if w.scroll.drag.active() && w.scroll.drag.pointerType != PointerTouch {
 		return CursorDefault, true
 	}
-	ownerID, hasOwner := w.input.activeCursorOwner()
+	ownerID, isReadOnlyCap, hasOwner := w.input.activeCursorOwnerWithKind()
+	if hasOwner && isReadOnlyCap {
+		return CursorText, true
+	}
 	if !hasOwner && w.input.editable.drag.active && w.input.editable.drag.pointerType != PointerTouch {
 		return CursorText, true
 	}
@@ -568,10 +623,11 @@ func resolveWindowCursor(w *Window) (cursor Cursor, ready bool) {
 	if hasOwner {
 		return resolveCursorFromNode(t, t.arena.resolve(ownerID), false)
 	}
-	if _, ok := hitTestPresentedScrollbar(w.pipeline.render.presentedScrollbars(), w.input.cursorVisual.pos); ok {
+	pos := w.input.cursorVisual.pos
+	hit := hitTestTree(t, pos)
+	if _, _, _, ok := livePresentedScrollbarAxisAtPoint(t, pos, hit); ok {
 		return CursorDefault, true
 	}
-	hit := hitTestTree(t, w.input.cursorVisual.pos)
 	if hit == nil {
 		return CursorDefault, true
 	}
@@ -598,14 +654,13 @@ func (w *Window) isWindowOwnBusyForSideEffects() bool {
 	return false
 }
 
-func (a *App) isEngineBusyForSideEffects() bool {
+func (a *App) isEngineBusyIgnoringExtDraining() bool {
 	if a == nil {
 		return false
 	}
 	if a.batchDepth > 0 ||
 		a.flushingSelDepth > 0 ||
 		a.draining ||
-		a.isExtDraining() ||
 		a.inOnError ||
 		a.inPostHook ||
 		a.panicUnwindDepth > 0 ||
@@ -621,6 +676,29 @@ func (a *App) isEngineBusyForSideEffects() bool {
 		}
 	}
 	return false
+}
+
+func (a *App) isEngineBusyForSideEffects() bool {
+	return a != nil && (a.isExtDraining() || a.isEngineBusyIgnoringExtDraining())
+}
+
+func (a *App) isEngineOrPhaseBusyForAgent() bool {
+	if a == nil {
+		return false
+	}
+	if h := a.host.Load(); h != nil && h.isBusyForAgent() {
+		return true
+	}
+	return a.isVerifyReadOnly() ||
+		a.effectivePhase() != phaseIdle ||
+		a.isEngineBusyIgnoringExtDraining()
+}
+
+func (a *App) canPumpCooperativeInline() bool {
+	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle {
+		return false
+	}
+	return !a.isEngineBusyForSideEffects()
 }
 
 // isEngineBusyForSideEffects is the single source of truth shared by both
@@ -653,25 +731,41 @@ func (w *Window) hasPendingWindowSideEffects() bool {
 	if w == nil || w.closed {
 		return false
 	}
-	if w.pendingInsets != nil || w.cursor.phase == cursorFlushDeferred {
+	if w.pendingInsets != nil || w.cursor.phase == cursorFlushDeferred || w.ime.sync.syncDirty {
 		return true
 	}
 	return w.cursor.dirty && (w.app == nil || w.app.frameTurnDepth == 0)
 }
 
+func (a *App) wakeWindowsWithPendingSideEffectsCollectUncatchable() any {
+	return a.wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(nil)
+}
+
+func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Window) any {
+	if a == nil || !a.canAcceptWindow() {
+		return nil
+	}
+	var uncatchable any
+	for _, win := range slices.Clone(a.windows) {
+		if !a.canAcceptWindow() {
+			break
+		}
+		if win == nil || win == skip || win.closed || (!win.hasPendingWindowSideEffects() && !win.hasPendingDeferredTimerWork()) {
+			continue
+		}
+		if r := callRecover(win.wakeIfPendingDeferredWork); isUncatchablePanic(r) {
+			uncatchable = mergePanic(uncatchable, r)
+		}
+	}
+	return uncatchable
+}
+
 func (a *App) wakeWindowsWithPendingSideEffectsSafe() {
-	a.wakeOtherWindowsWithPendingSideEffectsSafe(nil)
+	_ = a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
 }
 
 func (a *App) wakeOtherWindowsWithPendingSideEffectsSafe(skip *Window) {
-	if a == nil || !a.isAlive() {
-		return
-	}
-	for _, win := range a.windows {
-		if win != nil && win != skip && !win.closed && win.hasPendingWindowSideEffects() {
-			_ = callRecover(func() { win.wakeIfPendingDeferredWork() })
-		}
-	}
+	_ = a.wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip)
 }
 
 func wakeOnUnwindSafe(w *Window, app *App, includeFrameWork bool) {
@@ -747,8 +841,14 @@ func (w *Window) flushCursorIfDirty() (progressed bool) {
 		if w.cursor.hasCommitted && w.cursor.committed == next {
 			continue
 		}
-		if w.plat != nil {
-			w.plat.SetCursor(toPlatformCursor(next))
+		switch pw, permit := w.admitWindowOutbound(); permit {
+		case outboundDenied:
+			w.cursor.phase = cursorFlushIdle
+			normalExit = true
+			return progressed
+		case outboundHeadless:
+		case outboundNative:
+			pw.SetCursor(toPlatformCursor(next))
 			if w.cursorEpochStale(startEpoch) {
 				normalExit = true
 				return true
@@ -776,9 +876,9 @@ func (a *App) snapshotWindowsForCursor(stack *[cursorWinStackCap]*Window) []*Win
 	return slices.Clone(a.windows)
 }
 
-func (a *App) flushDirtyCursors() {
+func (a *App) flushDirtyCursorsOnly() bool {
 	if a == nil || !a.canAcceptWindow() || a.isVerifyReadOnly() || a.effectivePhase() != phaseIdle || a.isEngineBusyForSideEffects() {
-		return
+		return false
 	}
 	completed := false
 	defer func() {
@@ -814,6 +914,17 @@ func (a *App) flushDirtyCursors() {
 		}
 	}
 	completed = true
+	if h := a.host.Load(); h != nil {
+		h.flushDeferredZeroWindowSettle()
+	}
+	return true
+}
+
+func (a *App) flushDirtyCursors() {
+	if !a.flushDirtyCursorsOnly() {
+		return
+	}
+	a.notifyAllResolveWaitersIfIdle()
 }
 
 func (w *Window) finishInputDispatch(completed bool) {

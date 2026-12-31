@@ -99,38 +99,65 @@ type nodeEntry struct {
 	incarnation uint64
 }
 
+// nodeRelations stores immutable, frame-local target node IDs derived once per
+// snapshot for AT-SPI2 Accessible.GetRelationSet.
+type nodeRelations struct {
+	labelFor       []uint64
+	labelledBy     []uint64
+	descriptionFor []uint64
+	describedBy    []uint64
+}
+
+type relationReq struct {
+	sourceID       uint64
+	labelledByIDs  []string
+	describedByIDs []string
+	labelDerived   bool
+	descDerived    bool
+}
+
 type pubNode struct {
-	id            uint64
-	incarnation   uint64
-	parentID      uint64
-	indexInParent int32
-	children      []uint64
-	ifaces        ifaceMask
-	role          Role
-	rawRole       string
-	actionNodeID  string
-	accessibleID  string
-	name          string
-	description   string
-	states        [2]uint32
-	attrs         []attrKV
-	actions       []actionEntry
-	value         pubValue
-	table         *pubTable
-	tableCell     *pubTableCell
-	selection     *pubSelection
-	fp            actionFingerprint
-	screenRect    rectI32
-	windowRect    rectI32
-	parentRect    rectI32
-	parentOriginX int64
-	parentOriginY int64
-	layer         ComponentLayer
-	mdiZOrder     int16
-	alpha         float64
-	focusable     bool
-	selected      bool
-	isHeaderRow   bool
+	id                 uint64
+	incarnation        uint64
+	parentID           uint64
+	indexInParent      int32
+	children           []uint64
+	ifaces             ifaceMask
+	role               Role
+	rawRole            string
+	actionNodeID       string
+	accessibleID       string
+	name               string
+	description        string
+	states             [2]uint32
+	attrs              []attrKV
+	actions            []actionEntry
+	value              pubValue
+	table              *pubTable
+	tableCell          *pubTableCell
+	selection          *pubSelection
+	text               *pubText
+	fp                 actionFingerprint
+	screenRect         rectI32
+	windowRect         rectI32
+	parentRect         rectI32
+	parentOriginX      int64
+	parentOriginY      int64
+	layer              ComponentLayer
+	mdiZOrder          int16
+	alpha              float64
+	focusable          bool
+	selected           bool
+	isHeaderRow        bool
+	activeDescendantID uint64
+	relations          *nodeRelations
+}
+
+func (n *pubNode) ensureRelations() *nodeRelations {
+	if n.relations == nil {
+		n.relations = &nodeRelations{}
+	}
+	return n.relations
 }
 
 func (n *pubNode) rectForCoord(coord uint32) rectI32 {
@@ -147,14 +174,16 @@ func (n *pubNode) rectForCoord(coord uint32) rectI32 {
 }
 
 type winSnapshot struct {
-	winID     uint64
-	winEpoch  uint64
-	pubEpoch  uint64
-	order     uint64
-	rootID    uint64
-	queue     *epochWriteQueue
-	nodes     map[uint64]*pubNode
-	sortedIDs []uint64
+	winID          uint64
+	winEpoch       uint64
+	pubEpoch       uint64
+	order          uint64
+	rootID         uint64
+	fallbackSlotID uint64
+	windowActive   bool
+	queue          *epochWriteQueue
+	nodes          map[uint64]*pubNode
+	sortedIDs      []uint64
 }
 
 type busSnapshot struct {
@@ -192,7 +221,10 @@ type buildContext struct {
 	nodes            map[uint64]*pubNode
 	visiting         map[*platform.AXNode]struct{}
 	activeRequests   []activeDescReq
+	relationRequests []relationReq
+	relDerivedName   map[uint64]struct{}
 	focusedFieldID   string
+	textTargets      []textTarget
 	nextID           *atomic.Uint64
 	nextIncarnate    *atomic.Uint64
 }
@@ -281,46 +313,24 @@ func buildWindowSnapshot(
 	prevKeys map[nodeKey]nodeEntry,
 	nextID, nextIncarnate *atomic.Uint64,
 ) (*winSnapshot, map[nodeKey]nodeEntry, string) {
-	if root == nil || root.Role == "webview" {
-		return &winSnapshot{
-			winID:    winID,
-			winEpoch: winEpoch,
-			pubEpoch: pubEpoch,
-			order:    order,
-		}, make(map[nodeKey]nodeEntry), ""
-	}
-	bc := &buildContext{
-		winEpoch:         winEpoch,
-		winFocused:       winFocused,
-		scale:            normalizeScale(scale),
-		hasBounds:        hasBounds,
-		inner:            inner,
-		prevKeys:         prevKeys,
-		nextKeys:         make(map[nodeKey]nodeEntry),
-		idCounts:         scanUniqueIDs(root),
-		uniquePubByRawID: make(map[string]uint64),
-		seenAnon:         make(map[anonKey]int),
-		nodes:            make(map[uint64]*pubNode),
-		visiting:         make(map[*platform.AXNode]struct{}),
-		nextID:           nextID,
-		nextIncarnate:    nextIncarnate,
-	}
-	rootNode := bc.buildNode(root, 0, 0, geoFrame{}, treeParentCtx{}, nil, 0)
-	bc.projectActiveDescendants()
-	sortedIDs := make([]uint64, 0, len(bc.nodes))
-	for id := range bc.nodes {
-		sortedIDs = append(sortedIDs, id)
-	}
-	slices.Sort(sortedIDs)
-	return &winSnapshot{
-		winID:     winID,
-		winEpoch:  winEpoch,
-		pubEpoch:  pubEpoch,
-		order:     order,
-		rootID:    rootNode.id,
-		nodes:     bc.nodes,
-		sortedIDs: sortedIDs,
-	}, bc.nextKeys, bc.focusedFieldID
+	ws, nextKeys, focusedFieldID, _, _ := buildWindowSnapshotWithText(
+		winID,
+		winEpoch,
+		pubEpoch,
+		order,
+		root,
+		winFocused,
+		scale,
+		hasBounds,
+		inner,
+		prevKeys,
+		nextID,
+		nextIncarnate,
+		nil,
+		nil,
+		nil,
+	)
+	return ws, nextKeys, focusedFieldID
 }
 
 func (bc *buildContext) isUniqueID(rawID string) bool {
@@ -513,13 +523,21 @@ func (bc *buildContext) buildNode(
 	if tableCell != nil {
 		ifaces |= ifaceTableCell
 	}
+	hasText := exposesTextInterface(n)
+	if hasText {
+		ifaces |= ifaceText
+	}
+	if exposesEditableTextInterface(n) {
+		ifaces |= ifaceEditableText
+	}
 	var fp actionFingerprint
 	if actionNodeID != "" && (focusable || len(actions) > 0 || val.writable ||
 		exposesSelectionInterface(role) ||
 		tp != nil ||
 		effectivePctx.inTable ||
 		isSelectableMember(n, effectivePctx) ||
-		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false)) {
+		isDirectSelectionMember(effectivePctx.rawRole, n.Role, false) ||
+		ifaces.has(ifaceText) || ifaces.has(ifaceEditableText)) {
 		fp = captureFingerprint(n)
 	}
 	layer := LayerWidget
@@ -560,6 +578,35 @@ func (bc *buildContext) buildNode(
 		focusable:     focusable,
 		selected:      n.Selected,
 		isHeaderRow:   isHeaderRow,
+	}
+	if hasText {
+		tIn := makeTextBuildInput(bc, n, entry.id, actionNodeID, gf, window, parentOriginX, parentOriginY)
+		if axplan.IsTextFieldLike(n) {
+			bc.textTargets = append(bc.textTargets, textTarget{
+				pubNode: pn,
+				input:   tIn,
+				focused: uniqueID && n.ID == bc.focusedFieldID,
+			})
+		} else {
+			pn.text = buildSimpleTextPub(n, tIn)
+		}
+	}
+	if n.LabelFromRelation {
+		if bc.relDerivedName == nil {
+			bc.relDerivedName = make(map[uint64]struct{})
+		}
+		bc.relDerivedName[entry.id] = struct{}{}
+	}
+	wantLabelRel := n.LabelFromRelation && len(n.LabelledByIDs) > 0
+	wantDescRel := n.DescFromRelation && len(n.DescribedByIDs) > 0
+	if wantLabelRel || wantDescRel {
+		bc.relationRequests = append(bc.relationRequests, relationReq{
+			sourceID:       entry.id,
+			labelledByIDs:  n.LabelledByIDs,
+			describedByIDs: n.DescribedByIDs,
+			labelDerived:   wantLabelRel,
+			descDerived:    wantDescRel,
+		})
 	}
 	bc.nodes[entry.id] = pn
 	childTP := tp
@@ -699,8 +746,76 @@ func (bc *buildContext) projectActiveDescendants() {
 		container.states[1] &^= focusedBit[1]
 		container.states[0] |= managesBit[0]
 		container.states[1] |= managesBit[1]
+		container.activeDescendantID = targetID
 		target.states[0] |= focusedBit[0]
 		target.states[1] |= focusedBit[1]
+	}
+	// Resolve relations after the full node graph and active-descendant states
+	// are built so forward and backward references resolve in a single pass.
+	bc.resolveRelations()
+}
+
+func (bc *buildContext) resolveRelations() {
+	if len(bc.relationRequests) == 0 {
+		return
+	}
+	lookup := func(rawID string) (axplan.RelationTarget, bool) {
+		pubID, ok := bc.uniquePubByRawID[rawID]
+		if !ok {
+			return axplan.RelationTarget{}, false
+		}
+		tn := bc.nodes[pubID]
+		_, derived := bc.relDerivedName[pubID]
+		return axplan.RelationTarget{
+			ID:                pubID,
+			Name:              tn.name,
+			LabelFromRelation: derived,
+		}, true
+	}
+	parentOf := func(nodeID uint64) (uint64, bool) {
+		return bc.nodes[nodeID].parentID, true
+	}
+	for _, req := range bc.relationRequests {
+		src := bc.nodes[req.sourceID]
+		bc.applyRelationKind(src, req.labelledByIDs, src.name, req.labelDerived, false, lookup, parentOf)
+		bc.applyRelationKind(src, req.describedByIDs, src.description, req.descDerived, true, lookup, parentOf)
+	}
+}
+
+func (bc *buildContext) applyRelationKind(
+	src *pubNode,
+	rawIDs []string,
+	expected string,
+	derived bool,
+	isDescription bool,
+	lookup func(string) (axplan.RelationTarget, bool),
+	parentOf func(uint64) (uint64, bool),
+) {
+	targets, ok := axplan.ResolveRelationTargets(axplan.RelationRequest{
+		SourceID: src.id,
+		RawIDs:   rawIDs,
+		Expected: expected,
+		Derived:  derived,
+		IDCounts: bc.idCounts,
+		Lookup:   lookup,
+		ParentOf: parentOf,
+	})
+	if !ok {
+		return
+	}
+	srcRel := src.ensureRelations()
+	if isDescription {
+		srcRel.describedBy = targets
+	} else {
+		srcRel.labelledBy = targets
+	}
+	for _, targetID := range targets {
+		tgtRel := bc.nodes[targetID].ensureRelations()
+		if isDescription {
+			tgtRel.descriptionFor = append(tgtRel.descriptionFor, src.id)
+		} else {
+			tgtRel.labelFor = append(tgtRel.labelFor, src.id)
+		}
 	}
 }
 

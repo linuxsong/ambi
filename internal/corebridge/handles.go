@@ -88,7 +88,11 @@ type HeadlessHandle interface {
 	SetClipboardWriteError(err error)
 	EnableAsyncClipboardMode(enabled bool)
 	SettleAsyncClipboardWrite(err error) bool
+	Actions() []AgentActionInfo
+	PerformAction(id, action, value string) bool
 	HeadlessAsyncBridge
+	HeadlessIMEBridge
+	HeadlessSystemEnvBridge
 }
 
 // HeadlessAsyncBridge exposes the 12 approved headless stubs for outbound shell,
@@ -106,6 +110,13 @@ type HeadlessAsyncBridge interface {
 	SetPermissionStatus(kind, status uint8)
 	SetPermissionRequestResult(kind, status uint8)
 	PermissionSettingsOpened() []uint8
+}
+
+// HeadlessSystemEnvBridge exposes the headless stubs for synchronous system
+// preferences and locale injection.
+type HeadlessSystemEnvBridge interface {
+	SetSystemPreferences(prefs SystemPreferencesDTO)
+	SetSystemLocale(locale LocaleDTO)
 }
 
 // ActivationBridge is an optional narrow interface implemented by core's
@@ -138,4 +149,15 @@ type AgentHook interface {
 	OnWindowRemoved(window any)
 	OnResolveWaiters(window any)
 	OnAppClosing()
+}
+
+// HeadlessAgentExt exposes narrow cooperative-pumping and close-ordering hooks
+// for dev.Headless.Agent without exporting internal runtime state.
+type HeadlessAgentExt interface {
+	IsUIThread() bool
+	AppCanAttach() bool
+	CanPumpInline() bool
+	PumpAppOnce() (progressed bool)
+	ExtWakeCh() <-chan struct{}
+	AfterCloseFinalize(fn func())
 }

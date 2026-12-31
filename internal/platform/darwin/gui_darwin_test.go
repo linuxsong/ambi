@@ -42,34 +42,132 @@ var (
 	guiTestScope    = os.Getenv(guiTestScopeEnv)
 	nonGUIMainQueue = make(chan func(), 64)
 	nonGUIMainStop  = make(chan struct{})
+	mainPumpDead    atomic.Bool
 )
+
+// mainAbort is the typed panic sentinel used by mainFail and mainFatalf so
+// dispatchMain can report an immediate test failure without calling
+// runtime.Goexit on the main thread.
+type mainAbort struct {
+	msg string
+}
+
+func (a mainAbort) String() string {
+	return a.msg
+}
+
+func newMainAbort(skip int, msg string) mainAbort {
+	if _, file, line, ok := runtime.Caller(skip); ok {
+		return mainAbort{msg: fmt.Sprintf("%s:%d: %s", filepath.Base(file), line, msg)}
+	}
+	return mainAbort{msg: msg}
+}
+
+// mainFail fails the enclosing dispatchMain test immediately without terminating
+// the main-thread event loop via runtime.Goexit. Only call inside onMain or
+// onAnyMain closures.
+func mainFail(args ...any) {
+	panic(newMainAbort(2, fmt.Sprint(args...)))
+}
+
+// mainFatalf formats and fails the enclosing dispatchMain test immediately
+// without terminating the main-thread event loop via runtime.Goexit. Only call
+// inside onMain or onAnyMain closures.
+func mainFatalf(format string, args ...any) {
+	panic(newMainAbort(2, fmt.Sprintf(format, args...)))
+}
+
+type dispatchOutcome struct {
+	abort    *mainAbort
+	panicked bool
+	panicVal any
+	goexit   bool
+	shown    string
+}
+
+func dispatchMain(tb testing.TB, dead *atomic.Bool, enqueue func(func()), timeout time.Duration, checkHidden bool, label string, fn func()) {
+	tb.Helper()
+	if dead.Load() {
+		tb.Fatalf("%s: main-thread pump already exited via runtime.Goexit", label)
+		return
+	}
+	done := make(chan dispatchOutcome, 1)
+	enqueue(func() {
+		completed := false
+		var out dispatchOutcome
+		defer func() {
+			r := recover()
+			switch {
+			case r != nil:
+				if a, ok := r.(mainAbort); ok {
+					out.abort = &a
+				} else {
+					out.panicked = true
+					out.panicVal = r
+				}
+			case !completed:
+				dead.Store(true)
+				fmt.Fprintf(os.Stderr, "darwin: %s exited via runtime.Goexit; marking main-thread pump dead\n", label)
+				out.goexit = true
+			}
+			done <- out
+		}()
+		fn()
+		if checkHidden && guiTestScope == guiTestScopeHidden {
+			out.shown = shownTestWindow()
+		}
+		completed = true
+	})
+
+	var out dispatchOutcome
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case out = <-done:
+		case <-timer.C:
+			tb.Fatalf("timed out waiting for the %s", label)
+			return
+		}
+	} else {
+		out = <-done
+	}
+
+	switch {
+	case out.abort != nil:
+		tb.Fatal(out.abort.msg)
+	case out.panicked:
+		tb.Fatalf("panic on %s: %v", label, out.panicVal)
+	case out.goexit:
+		tb.Fatalf("%s exited via runtime.Goexit", label)
+	case out.shown != "":
+		tb.Fatalf("%s=%s but window %q is on screen; open it Hidden or mark the test with requireVisibleGUI", guiTestScopeEnv, guiTestScopeHidden, out.shown)
+	}
+}
 
 func onAnyMain(t *testing.T, fn func()) {
 	t.Helper()
-	if gui != nil {
-		onMain(t, fn)
-		return
-	}
 	if isMainThread() {
 		fn()
 		return
 	}
-	done := make(chan any, 1)
-	nonGUIMainQueue <- func() {
-		defer func() { done <- recover() }()
-		fn()
+	if gui != nil {
+		onMain(t, fn)
+		return
 	}
-	if p := <-done; p != nil {
-		t.Fatalf("panic on non-GUI main thread: %v", p)
-	}
+	dispatchMain(t, &mainPumpDead, func(work func()) {
+		nonGUIMainQueue <- work
+	}, 0, false, "non-GUI main thread", fn)
 }
 
 func TestMain(m *testing.M) {
-	// Clear AMBI_ACCESSKIT up front so outer shells cannot leak opt-in state
-	// into unit tests, helper subprocesses, or the default GUI suite.
-	if err := os.Unsetenv("AMBI_ACCESSKIT"); err != nil {
-		fmt.Fprintln(os.Stderr, "darwin: clearing AMBI_ACCESSKIT for tests:", err)
-		os.Exit(1)
+	// Clear AMBI_A11Y and AMBI_ACCESSKIT up front so outer shells cannot leak
+	// override state into unit tests, helper subprocesses, or the default GUI suite.
+	for _, key := range []string{"AMBI_A11Y", "AMBI_ACCESSKIT"} {
+		if err := os.Unsetenv(key); err != nil {
+			fmt.Fprintf(os.Stderr, "darwin: clearing %s for tests: %v\n", key, err)
+			os.Exit(1)
+		}
 	}
 	if scenario := os.Getenv(ffiFailFastChildEnv); scenario != "" {
 		os.Exit(runFFIFailFastChild(scenario))
@@ -77,7 +175,14 @@ func TestMain(m *testing.M) {
 	if os.Getenv("AMBI_GUI_TESTS") != "1" {
 		codes := make(chan int, 1)
 		go func() {
-			codes <- m.Run()
+			code := m.Run()
+			if mainPumpDead.Load() {
+				if code == 0 {
+					code = 1
+				}
+				os.Exit(code)
+			}
+			codes <- code
 			close(nonGUIMainStop)
 		}()
 		for {
@@ -116,6 +221,12 @@ func TestMain(m *testing.M) {
 		}
 		go func() {
 			code := m.Run()
+			if mainPumpDead.Load() {
+				if code == 0 {
+					code = 1
+				}
+				os.Exit(code)
+			}
 			codes <- code
 			p.Quit() // Quit from a non-UI goroutine must stop Run
 		}()
@@ -165,26 +276,7 @@ func requireGUIScope(t *testing.T, visible bool) {
 // then fails the test if a window the tests made is on screen.
 func onMain(t *testing.T, fn func()) {
 	t.Helper()
-	done := make(chan any, 1)
-	var shown string
-	gui.Post(func() {
-		defer func() { done <- recover() }()
-		fn()
-		if guiTestScope == guiTestScopeHidden {
-			shown = shownTestWindow()
-		}
-	})
-	select {
-	case p := <-done:
-		if p != nil {
-			t.Fatalf("panic on UI thread: %v", p)
-		}
-		if shown != "" {
-			t.Fatalf("%s=%s but window %q is on screen; open it Hidden or mark the test with requireVisibleGUI", guiTestScopeEnv, guiTestScopeHidden, shown)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for the UI thread")
-	}
+	dispatchMain(t, &mainPumpDead, gui.Post, 10*time.Second, true, "UI thread", fn)
 }
 
 // shownTestWindow returns the title of a visible platform window, tray panel
@@ -301,8 +393,9 @@ type recorder struct {
 	// doc is the focused self-drawn field for input method tests (nil:
 	// none); log lists, in order, what the platform reported about it
 	// (preedits, texts, replacements, pointer presses, focus changes).
-	doc *fakeDoc
-	log []string
+	doc           *fakeDoc
+	activeSession uint64 // optional expected Session for TextInputSessionReader (0 accepts any non-zero)
+	log           []string
 
 	consumeKeys bool
 	allowClose  bool
@@ -375,11 +468,47 @@ func (r *recorder) Text(s string) {
 		}
 	})
 }
-func (r *recorder) Preedit(s string, caret int) {
+func (r *recorder) Preedit(e platform.PreeditEvent) {
 	r.note(func() {
-		r.log = append(r.log, fmt.Sprintf("preedit:%s@%d", s, caret))
+		prefix := "preedit:"
+		if e.HasReplaceRange {
+			prefix = fmt.Sprintf("preedit:%d-%d:", e.ReplaceStart, e.ReplaceEnd)
+		}
+		switch {
+		case e.Text == "":
+			r.log = append(r.log, prefix+"@0")
+		case !e.HasSelection:
+			r.log = append(r.log, fmt.Sprintf("%s%s@none", prefix, e.Text))
+		case e.SelStart != e.SelEnd:
+			r.log = append(r.log, fmt.Sprintf("%s%s@%d-%d", prefix, e.Text, e.SelStart, e.SelEnd))
+		default:
+			r.log = append(r.log, fmt.Sprintf("%s%s@%d", prefix, e.Text, e.SelEnd))
+		}
 		if r.doc != nil {
-			r.doc.preedit, r.doc.preeditCaret = s, caret
+			if e.HasReplaceRange {
+				r.doc.caret, r.doc.selected = e.ReplaceEnd, e.ReplaceEnd-e.ReplaceStart
+			}
+			r.doc.preedit, r.doc.preeditCaret = e.Text, e.SelEnd
+		}
+	})
+}
+func (r *recorder) IMECommit(e platform.IMECommitEvent) {
+	r.note(func() {
+		if e.HasReplaceRange {
+			r.log = append(r.log, fmt.Sprintf("imecommit:%d-%d:%s", e.ReplaceStart, e.ReplaceEnd, e.Text))
+		} else {
+			r.log = append(r.log, "imecommit:"+e.Text)
+		}
+		if r.doc != nil {
+			r.doc.preedit, r.doc.preeditCaret = "", 0
+			if e.HasReplaceRange {
+				r.doc.replace(e.ReplaceStart, e.ReplaceEnd, e.Text)
+			} else if e.Text != "" {
+				r.doc.insert(e.Text)
+			}
+			if e.HasNextPreedit {
+				r.doc.preedit, r.doc.preeditCaret = e.NextPreedit.Text, e.NextPreedit.SelEnd
+			}
 		}
 	})
 }
@@ -419,6 +548,36 @@ func (r *recorder) TextIndexAt(x, y float32) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.doc == nil {
+		return -1
+	}
+	return r.doc.indexAt(x, y)
+}
+func (r *recorder) sessionMatchesLocked(session uint64) bool {
+	if session == 0 || r.doc == nil {
+		return false
+	}
+	return r.activeSession == 0 || r.activeSession == session
+}
+func (r *recorder) TextStateFor(session uint64) (platform.TextState, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
+		return platform.TextState{}, false
+	}
+	return r.doc.state(), true
+}
+func (r *recorder) TextRectFor(session uint64, start, end int) (x, y, w, h float32, ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
+		return 0, 0, 0, 0, false
+	}
+	return r.doc.rect(start, end)
+}
+func (r *recorder) TextIndexAtFor(session uint64, x, y float32) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.sessionMatchesLocked(session) {
 		return -1
 	}
 	return r.doc.indexAt(x, y)
@@ -2120,4 +2279,183 @@ func TestGUIMainThreadAssertions(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	gui.ReadClipboard()
+}
+
+func TestMainThreadDispatchGuard(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+	liveEnqueue := func(work func()) {
+		if gui != nil {
+			gui.Post(work)
+			return
+		}
+		nonGUIMainQueue <- work
+	}
+	liveLabel := "non-GUI main thread"
+	if gui != nil {
+		liveLabel = "UI thread"
+	}
+
+	runCaptured := func(dead *atomic.Bool, enqueue func(func()), timeout time.Duration, label string, fn func()) *fakeTB {
+		t.Helper()
+		tb := &fakeTB{}
+		func() {
+			defer func() {
+				r := recover()
+				if r == nil {
+					return
+				}
+				if _, ok := r.(fakeTBStop); !ok {
+					panic(r)
+				}
+			}()
+			dispatchMain(tb, dead, enqueue, timeout, false, label, fn)
+		}()
+		return tb
+	}
+
+	assertPumpAlive := func(stage string) {
+		t.Helper()
+		var alive bool
+		onAnyMain(t, func() { alive = true })
+		if !alive {
+			t.Fatalf("%s: main-thread pump did not execute follow-up closure", stage)
+		}
+	}
+
+	// 1. Normal return branch.
+	var ran bool
+	tb := runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		ran = true
+	})
+	if !ran || tb.fataled {
+		t.Fatalf("normal branch: ran=%v fataled=%v msg=%q", ran, tb.fataled, tb.msg)
+	}
+
+	// 2. mainFatalf and mainFail sentinel branches keep the pump alive.
+	if got := (mainAbort{msg: "sentinel-msg"}).String(); got != "sentinel-msg" {
+		t.Fatalf("mainAbort.String() = %q, want %q", got, "sentinel-msg")
+	}
+	callerLine := func() int {
+		_, _, ln, _ := runtime.Caller(1)
+		return ln
+	}
+	var wantLine int
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		wantLine = callerLine() + 1
+		mainFatalf("formatted %s=%d", "x", 7)
+	})
+	wantMsg := fmt.Sprintf("gui_darwin_test.go:%d: formatted x=7", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") {
+		t.Fatalf("mainFatalf branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
+	}
+	assertPumpAlive("after mainFatalf")
+
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		wantLine = callerLine() + 1
+		mainFail("plain", "-", 42)
+	})
+	wantMsg = fmt.Sprintf("gui_darwin_test.go:%d: plain-42", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") {
+		t.Fatalf("mainFail branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
+	}
+	assertPumpAlive("after mainFail")
+
+	// 2b. Reentrant onAnyMain inside an outer main-thread closure executes inline
+	// without deadlocking and propagates mainAbort to the outermost dispatchMain.
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		onAnyMain(t, func() {
+			wantLine = callerLine() + 1
+			mainFatalf("reentrant %d", 99)
+		})
+	})
+	wantMsg = fmt.Sprintf("gui_darwin_test.go:%d: reentrant 99", wantLine)
+	if !tb.fataled || tb.msg != wantMsg || strings.Contains(tb.msg, "panic on") || strings.Contains(tb.msg, "timed out") {
+		t.Fatalf("reentrant onAnyMain branch: fataled=%v msg=%q, want %q", tb.fataled, tb.msg, wantMsg)
+	}
+	assertPumpAlive("after reentrant onAnyMain mainFatalf")
+
+	// 3. Unexpected panic branches (ordinary value and nil panic) keep the pump alive.
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		panic("unexpected-boom")
+	})
+	if !tb.fataled || !strings.Contains(tb.msg, "panic on "+liveLabel) || !strings.Contains(tb.msg, "unexpected-boom") {
+		t.Fatalf("panic branch: fataled=%v msg=%q", tb.fataled, tb.msg)
+	}
+	assertPumpAlive("after panic")
+
+	tb = runCaptured(&mainPumpDead, liveEnqueue, 5*time.Second, liveLabel, func() {
+		triggerPanic := func(v any) { panic(v) }
+		triggerPanic(nil)
+	})
+	if !tb.fataled || !strings.Contains(tb.msg, "panic on "+liveLabel) || !strings.Contains(tb.msg, "panic called with nil argument") {
+		t.Fatalf("panic(nil) branch: fataled=%v msg=%q", tb.fataled, tb.msg)
+	}
+	assertPumpAlive("after panic(nil)")
+
+	// 4. runtime.Goexit capture and dead-pump fail-fast fuse on an isolated worker.
+	var dead atomic.Bool
+	workerCh := make(chan func(), 1)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		work := <-workerCh
+		work()
+	}()
+	enqueued := 0
+	oneShotEnqueue := func(work func()) {
+		enqueued++
+		workerCh <- work
+	}
+	tb = &fakeTB{}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			if _, ok := r.(fakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		dispatchMain(tb, &dead, oneShotEnqueue, 5*time.Second, false, "isolated worker", func() {
+			runtime.Goexit()
+		})
+	}()
+	<-workerDone
+	if !tb.fataled || !dead.Load() || !strings.Contains(tb.msg, "runtime.Goexit") {
+		t.Fatalf("goexit branch: fataled=%v dead=%v msg=%q", tb.fataled, dead.Load(), tb.msg)
+	}
+	if enqueued != 1 {
+		t.Fatalf("goexit branch enqueued %d times, want 1", enqueued)
+	}
+
+	start := time.Now()
+	tb = runCaptured(&dead, oneShotEnqueue, 5*time.Second, "isolated worker", func() {
+		t.Error("unreachable closure ran after Goexit fuse tripped")
+	})
+	elapsed := time.Since(start)
+	if !tb.fataled || enqueued != 1 || elapsed >= 100*time.Millisecond || !strings.Contains(tb.msg, "already exited via runtime.Goexit") {
+		t.Fatalf("dead-fuse branch: fataled=%v enqueued=%d elapsed=%v msg=%q", tb.fataled, enqueued, elapsed, tb.msg)
+	}
+
+	// 5. Timeout branch with a dropping enqueue.
+	var timeoutDead atomic.Bool
+	tb = &fakeTB{}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			if _, ok := r.(fakeTBStop); !ok {
+				panic(r)
+			}
+		}()
+		dispatchMain(tb, &timeoutDead, func(func()) {}, 20*time.Millisecond, false, "drop worker", func() {})
+	}()
+	if !tb.fataled || timeoutDead.Load() || !strings.Contains(tb.msg, "timed out waiting for the drop worker") {
+		t.Fatalf("timeout branch: fataled=%v dead=%v msg=%q", tb.fataled, timeoutDead.Load(), tb.msg)
+	}
 }

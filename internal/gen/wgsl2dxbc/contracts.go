@@ -118,7 +118,7 @@ var expectedModuleContracts = map[string]moduleContract{
 		Resources: []expectedResource{resViewport},
 	},
 	"vertex:vs_image": {
-		Stage: stageVertex, Entry: "vs_image", AttrCount: 6,
+		Stage: stageVertex, Entry: "vs_image", AttrCount: 9,
 		Resources: []expectedResource{resViewport},
 	},
 	"vertex:vs_layer": {

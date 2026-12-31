@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 const maxEffectFlushDepth = 32
@@ -30,8 +32,28 @@ type EnvironmentContext interface {
 // *computedContext intentionally does not implement FrameClock.
 type FrameClock interface {
 	ReadContext
+	hasAnimationClock() bool
 	frameTime() time.Time
 	stillMoving()
+	wakeAt(time.Time)
+	motionMode() platform.MotionMode
+	motionEpoch() motionEpochState
+}
+
+// AnimationTime returns the current frame timestamp from fc and marks the
+// active consumer as animating so the pipeline continues scheduling frames.
+// Returns the zero time without marking animation active when fc is nil or
+// belongs to a headless window without a manual clock.
+func AnimationTime(fc FrameClock) time.Time {
+	if fc == nil {
+		return time.Time{}
+	}
+	checkReadAllowed(fc, "AnimationTime")
+	if !fc.hasAnimationClock() {
+		return time.Time{}
+	}
+	fc.stillMoving()
+	return fc.frameTime()
 }
 
 // Source represents a reactive value source consumed by paint bindings and controls.
@@ -146,40 +168,99 @@ func checkNotDisposing(app *App, op string) {
 }
 
 func checkReadAllowed(rc ReadContext, op string) {
-	app, _, _, isNil := inspectReadContext(rc)
+	app, _, _, isNil, expired := inspectReadContext(rc)
+	if expired || isTransientReadContext(rc) {
+		checkTransientCtxAppSafe(app, op)
+		return
+	}
 	if !isNil && app != nil {
 		checkNotDisposing(app, op)
 	}
+}
+
+func isTransientReadContext(rc ReadContext) bool {
+	switch ctx := rc.(type) {
+	case *VirtualScrollContext:
+		return ctx != nil
+	case *Cx:
+		return ctx != nil && ctx.liveness != nil
+	default:
+		return false
+	}
+}
+
+func isProducingFrame(app *App, p *framePipeline) bool {
+	return (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame)
 }
 
 func checkWindowRunAllowed(app *App, p *framePipeline, op string) {
 	if app != nil {
 		checkWriteAllowed(app, op)
 	}
-	if (app != nil && app.hasAnyWindowProducingFrame()) || (p != nil && p.producingFrame) {
+	if isProducingFrame(app, p) {
 		panic(lifecyclePhaseError{op: op, phase: "producingFrame"})
 	}
 }
 
-func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
-	checkWindowRunAllowed(app, p, op)
+// frameStartBlockedPhaseCore reports the blocking phase name when starting a
+// frame is forbidden by lifecycle/reentry invariants. Shared SSOT between
+// checkFrameStartAllowedCore and realWindowHost.canStartFrameNow.
+func frameStartBlockedPhaseCore(app *App, p *framePipeline) (string, bool) {
+	if app != nil {
+		if eff := app.effectivePhase(); eff == phaseDisposing || eff == phaseMutatingInPlace {
+			return eff.String(), true
+		}
+		if app.isVerifyReadOnly() {
+			return phaseVerifyReadOnly.String(), true
+		}
+		switch eff := app.effectivePhase(); eff {
+		case phaseBuild, phaseComputed, phaseStyle, phasePaint, phaseMeasure, phaseVerifyReadOnly, phaseDisposing, phaseMutatingInPlace:
+			return eff.String(), true
+		default:
+		}
+	}
+	if isProducingFrame(app, p) {
+		return "producingFrame", true
+	}
 	if app != nil {
 		if eff := app.effectivePhase(); eff != phaseIdle {
-			panic(lifecyclePhaseError{op: op, phase: eff.String()})
+			return eff.String(), true
 		}
 	}
 	if (app != nil && app.hasAnyWindowDrainingTimers()) || (p != nil && p.win != nil && p.win.timers.draining) {
-		panic(lifecyclePhaseError{op: op, phase: phaseDraining.String()})
+		return phaseDraining.String(), true
 	}
 	if (app != nil && app.hasAnyWindowInRun()) || (p != nil && p.win != nil && p.win.async.runDepth > 0) {
-		panic(lifecyclePhaseError{op: op, phase: "Window.Run"})
+		return "Window.Run", true
+	}
+	return "", false
+}
+
+func frameStartBlockedPhase(app *App, p *framePipeline) (string, bool) {
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		return phase, true
+	}
+	if app != nil && app.frameTurnDepth > 0 {
+		return "frameTurn", true
+	}
+	return "", false
+}
+
+func checkFrameStartAllowedCore(app *App, p *framePipeline, op string) {
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhaseCore(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 
 func checkFrameStartAllowed(app *App, p *framePipeline, op string) {
-	checkFrameStartAllowedCore(app, p, op)
-	if app != nil && app.frameTurnDepth > 0 {
-		panic(lifecyclePhaseError{op: op, phase: "frameTurn"})
+	if app != nil {
+		app.checkUIThread(op)
+	}
+	if phase, blocked := frameStartBlockedPhase(app, p); blocked {
+		panic(lifecyclePhaseError{op: op, phase: phase})
 	}
 }
 
@@ -323,16 +404,99 @@ type App struct {
 	postMu                 sync.Mutex
 	lifeState              appLifeState
 	closedCh               chan struct{}
+	stoppingCh             chan struct{}
 	extWakeCh              chan struct{}
 	drainableWinCount      int
 	extPosts               extPostState
+	agentCfg               appAgentConfig
 	agentHooks             []agentHookEntry
+	agentHookCount         atomic.Int32
+	frameCommitSeq         atomic.Uint64
 	plat                   platform.Platform
+	motion                 appMotionState
 	clipboard              appClipboardState
+	filePanels             []*activeFilePanel
+	fileDialogStub         *headlessFileDialogStub
+	extDragOuts            []*externalDragOutSession
+	extDragOutStarting     bool
+	host                   atomic.Pointer[realAppHost]
+	fonts                  appFontState
 	sysOps                 atomic.Pointer[appSystemOps]
+	sysEnv                 atomic.Pointer[appSystemEnv]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
+	quitOnLast             bool
+	closingFinalized       bool
+}
+
+type appFontState struct {
+	sys    *text.FontSystem
+	langs  []string
+	system bool
+}
+
+type fontLocaleRequest struct {
+	langs  []string
+	strict bool
+}
+
+var (
+	errMixedFontMode      = errors.New("core: cannot attach an embedded-font headless window to a system-font real-window App")
+	errFontLocaleConflict = errors.New("core: headless WithLocale conflicts with App's existing shared FontSystem languages")
+)
+
+func (a *App) ensureFonts(system bool, langs []string) (*text.FontSystem, error) {
+	return a.ensureFontsWithLocale(system, fontLocaleRequest{langs: langs})
+}
+
+func (a *App) ensureFontsWithLocale(system bool, req fontLocaleRequest) (*text.FontSystem, error) {
+	var reqLangs []string
+	if req.strict || len(req.langs) > 0 {
+		reqLangs = text.CanonicalLanguages(req.langs)
+	} else if a != nil {
+		reqLangs = text.CanonicalLanguages(a.effectiveLocale().Languages)
+	}
+	if a == nil {
+		return text.NewFontSystem(text.Options{
+			System:    system,
+			Languages: reqLangs,
+		})
+	}
+	if !system && a.host.Load() != nil {
+		return nil, errMixedFontMode
+	}
+	if a.fonts.sys != nil {
+		if a.fonts.system != system {
+			return nil, errMixedFontMode
+		}
+		if req.strict && !slices.Equal(a.fonts.langs, reqLangs) {
+			return nil, fmt.Errorf("%w: existing=%v requested=%v", errFontLocaleConflict, a.fonts.langs, reqLangs)
+		}
+		return a.fonts.sys, nil
+	}
+	fs, err := text.NewFontSystem(text.Options{
+		System:    system,
+		Languages: reqLangs,
+	})
+	if err != nil {
+		return nil, err
+	}
+	a.fonts = appFontState{
+		sys:    fs,
+		langs:  reqLangs,
+		system: system,
+	}
+	return fs, nil
+}
+
+func (a *App) closeFontsCollectPanic() any {
+	if a == nil || a.fonts.sys == nil {
+		return nil
+	}
+	fs := a.fonts.sys
+	a.fonts = appFontState{}
+	return callRecover(fs.Close)
 }
 
 func (a *App) effectivePhase() framePhase {
@@ -402,6 +566,10 @@ func (a *App) hasUnwindPostWork() bool {
 }
 
 func (a *App) finishPostWork(completed bool) {
+	a.finishPostWorkWithNotify(completed, true)
+}
+
+func (a *App) finishPostWorkWithNotify(completed, notifyWaiters bool) {
 	if a == nil {
 		return
 	}
@@ -413,7 +581,11 @@ func (a *App) finishPostWork(completed bool) {
 	a.flushPendingOnErrors()
 	a.schedulePostIfReady()
 	a.flushOverflowStateWakes()
-	a.flushDirtyCursors()
+	if notifyWaiters {
+		a.flushDirtyCursors()
+		return
+	}
+	a.flushDirtyCursorsOnly()
 }
 
 func (a *App) exitDeferralScope(completed bool) {
@@ -458,12 +630,52 @@ func (a *App) isBusyOrPending() bool {
 		a.hasPendingExternalPostOrDraining())
 }
 
+type appAgentConfig struct {
+	maxCap       Capability
+	hiddenMaxCap Capability
+}
+
+func clampCapability(c Capability) Capability {
+	if c > Sensitive {
+		return Sensitive
+	}
+	return c
+}
+
+// SetAgentCapability caps the maximum capability granted to Agent sessions
+// attached to a (default: Mutate). Downgrading takes immediate effect via
+// min(sess.granted, liveMax); raising later never escalates past negotiated cap.
+// Out-of-range values clamp into [Read, Sensitive]. Guarded by checkWriteAllowed.
+func (a *App) SetAgentCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentCapability")
+	a.agentCfg.maxCap = clampCapability(maxCap)
+}
+
+// SetAgentHiddenWindowCapability caps the maximum capability allowed for act
+// and invoke requests targeting hidden windows (default: Read). Clamps [Read, Sensitive].
+func (a *App) SetAgentHiddenWindowCapability(maxCap Capability) {
+	if a == nil {
+		return
+	}
+	checkWriteAllowed(a, "App.SetAgentHiddenWindowCapability")
+	a.agentCfg.hiddenMaxCap = clampCapability(maxCap)
+}
+
 func newApp() *App {
 	a := &App{
 		lifeState:   appAlive,
 		closedCh:    make(chan struct{}),
+		stoppingCh:  make(chan struct{}),
 		extWakeCh:   make(chan struct{}, 1),
 		controlSize: ControlSizeRegular,
+		quitOnLast:  true,
+		agentCfg: appAgentConfig{
+			maxCap:       Mutate,
+			hiddenMaxCap: Read,
+		},
 	}
 	a.controlSizeDep.ownerApp = a
 	a.componentStylesDep.ownerApp = a
@@ -472,12 +684,68 @@ func newApp() *App {
 	return a
 }
 
-// NewApp creates an isolated App initialized with LightTheme and left-to-right layout direction.
-func NewApp() *App {
+// closeStoppingChLocked idempotently closes a.stoppingCh without mutating
+// a.lifeState or a.closedCh. Callers must hold a.postMu.
+func (a *App) closeStoppingChLocked() {
+	select {
+	case <-a.stoppingCh:
+	default:
+		close(a.stoppingCh)
+	}
+}
+
+// enterAppClosingLocked is the sole transition point from appAlive to appClosing.
+// Callers must hold a.postMu.
+func (a *App) enterAppClosingLocked() {
+	if a.lifeState == appAlive {
+		a.lifeState = appClosing
+		a.closeStoppingChLocked()
+	}
+}
+
+// canAcceptExternalPostLockedWithHost reports whether a accepts external posts.
+// Callers must hold a.postMu and, when h != nil, must already hold h.pumpMu
+// (canonical lock order: postMu -> pumpMu).
+func (a *App) canAcceptExternalPostLockedWithHost(h *realAppHost) bool {
+	if a.lifeState != appAlive {
+		return false
+	}
+	select {
+	case <-a.stoppingCh:
+		return false
+	default:
+	}
+	if h != nil && !h.pumpOpen {
+		return false
+	}
+	return true
+}
+
+// canAcceptExternalPostLocked reports whether a accepts external posts under a.postMu.
+func (a *App) canAcceptExternalPostLocked() bool {
+	if h := a.host.Load(); h != nil {
+		h.pumpMu.Lock()
+		ok := a.canAcceptExternalPostLockedWithHost(h)
+		h.pumpMu.Unlock()
+		return ok
+	}
+	return a.canAcceptExternalPostLockedWithHost(nil)
+}
+
+func newInitializedApp() *App {
 	a := newApp()
 	a.theme = LightTheme()
-	a.layoutDir = LayoutDirectionLeftToRight
+	a.layoutDir = LayoutDirectionAutomatic
 	return a
+}
+
+// NewApp creates an isolated App initialized with LightTheme and
+// LayoutDirectionAutomatic (following the effective Locale's language direction,
+// defaulting to left-to-right).
+func NewApp() *App {
+	app := newInitializedApp()
+	app.maybeAutoAttachAgent()
+	return app
 }
 
 // attachPlatform binds or rebinds a native/mock Platform to a on the UI thread,
@@ -488,44 +756,37 @@ func (a *App) attachPlatform(p platform.Platform) {
 		return
 	}
 	a.checkUIThread("App.attachPlatform")
-	a.actBindGen.Add(1)
-	old := a.plat
-	a.clipboard.clearLast()
-	a.clipboard.watcherAttached = false
-	a.plat = p
-	if old != nil {
-		if w, ok := old.(platform.ClipboardWatcher); ok {
-			w.WatchClipboard(nil)
-		}
-		if ac, ok := old.(platform.AsyncClipboard); ok {
-			ac.SetClipboardWriteHandler(nil)
-		}
-		if ap, ok := old.(platform.ActivationPlatform); ok {
-			ap.SetActivationHandler(nil)
-		}
+	a.attachPlatformTx(p)
+}
+
+func (a *App) currentPlatform() platform.Platform {
+	if a == nil {
+		return nil
 	}
-	if a.plat != p || p == nil {
+	a.postMu.Lock()
+	p := a.plat
+	a.postMu.Unlock()
+	return p
+}
+
+func (a *App) setPlatformLocked(p platform.Platform) {
+	if a == nil {
 		return
 	}
-	if ac, ok := p.(platform.AsyncClipboard); ok {
-		ac.SetClipboardWriteHandler(a.onAsyncClipboardWriteResult)
+	a.postMu.Lock()
+	a.plat = p
+	a.postMu.Unlock()
+}
+
+func (a *App) clearPlatformIfMatches(p platform.Platform) {
+	if a == nil {
+		return
 	}
-	a.ensureClipboardWatcherAttached()
-	if ip, ok := p.(platform.IdentityPlatform); ok {
-		if id := a.Identity(); id != (AppIdentity{}) {
-			ip.SetIdentity(platform.AppIdentity{
-				ID:      id.ID,
-				Name:    id.Name,
-				Version: id.Version,
-			})
-		}
+	a.postMu.Lock()
+	if a.plat == p {
+		a.plat = nil
 	}
-	if ap, ok := p.(platform.ActivationPlatform); ok {
-		gen := a.actBindGen.Add(1)
-		ap.SetActivationHandler(func(payload platform.ActivationPayload) {
-			a.enqueuePlatformActivation(gen, payload)
-		})
-	}
+	a.postMu.Unlock()
 }
 
 // Theme returns the application default Theme, falling back to LightTheme when unset.
@@ -540,13 +801,31 @@ func (a *App) Theme() *Theme {
 }
 
 // SetTheme updates the application default Theme after normalizing t.
-// A nil t normalizes to LightTheme. Guarded by UI-thread and writable-phase checks.
+// Passing a non-nil t locks a custom theme override so host preference changes
+// stop auto-updating the default theme; passing nil clears the override and
+// restores ThemeForPreferences(a.SystemPreferences()).
+// Guarded by UI-thread and writable-phase checks.
 func (a *App) SetTheme(t *Theme) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.SetTheme")
-	next := normalizeTheme(t)
+	if !a.canAcceptWindow() {
+		return
+	}
+	env := a.ensureSysEnv()
+	var next *Theme
+	if t != nil {
+		if env != nil {
+			env.customTheme = true
+		}
+		next = normalizeTheme(t)
+	} else {
+		if env != nil {
+			env.customTheme = false
+		}
+		next = normalizeTheme(ThemeForPreferences(a.storedSystemPreferences()))
+	}
 	if a.theme != nil && *a.theme == *next {
 		return
 	}
@@ -559,6 +838,7 @@ func (a *App) SetTheme(t *Theme) {
 			w.onAppThemeChanged()
 		}
 	})
+	a.wakeVisibleLiveWindows()
 }
 
 // setScrollbarAutoHide updates the application-wide scrollbar auto-hide policy
@@ -595,34 +875,50 @@ func (a *App) setScrollbarAutoHide(on bool) { //nolint:unused // wired to platfo
 	}
 }
 
-// LayoutDirection returns the application default layout direction.
-// LayoutDirectionAutomatic resolves to LayoutDirectionLeftToRight.
+func (a *App) effectiveLayoutDir() LayoutDirection {
+	if a == nil {
+		return LayoutDirectionLeftToRight
+	}
+	if a.layoutDir == LayoutDirectionLeftToRight || a.layoutDir == LayoutDirectionRightToLeft {
+		return a.layoutDir
+	}
+	if env := a.sysEnv.Load(); env != nil && env.autoDir == LayoutDirectionRightToLeft {
+		return LayoutDirectionRightToLeft
+	}
+	return LayoutDirectionLeftToRight
+}
+
+// LayoutDirection returns the application's effective layout direction.
+// LayoutDirectionAutomatic resolves from the effective Locale's preferred
+// languages (defaulting to LayoutDirectionLeftToRight).
 func (a *App) LayoutDirection() LayoutDirection {
 	if a != nil {
 		checkNotDisposing(a, "App.LayoutDirection")
 	}
-	if a == nil || a.layoutDir == LayoutDirectionAutomatic {
-		return LayoutDirectionLeftToRight
-	}
-	return a.layoutDir
+	return a.effectiveLayoutDir()
 }
 
 // SetLayoutDirection updates the application default layout direction.
-// Out-of-range values normalize to LayoutDirectionAutomatic.
+// LayoutDirectionAutomatic (and out-of-range values) follow the effective
+// Locale's preferred language direction.
 // Guarded by UI-thread and writable-phase checks.
 func (a *App) SetLayoutDirection(dir LayoutDirection) {
 	if a == nil {
 		return
 	}
 	checkWriteAllowed(a, "App.SetLayoutDirection")
+	if !a.canAcceptWindow() {
+		return
+	}
 	if dir > LayoutDirectionRightToLeft {
 		dir = LayoutDirectionAutomatic
 	}
+	prevEff := a.effectiveLayoutDir()
 	if a.layoutDir == dir {
 		return
 	}
 	a.layoutDir = dir
-	if len(a.windows) == 0 {
+	if a.effectiveLayoutDir() == prevEff || len(a.windows) == 0 {
 		return
 	}
 	a.Batch(func() {
@@ -630,6 +926,7 @@ func (a *App) SetLayoutDirection(dir LayoutDirection) {
 			w.onAppLayoutDirectionChanged()
 		}
 	})
+	a.wakeVisibleLiveWindows()
 }
 
 func effectiveAppControlSize(size ControlSize) ControlSize {
@@ -919,8 +1216,12 @@ func (a *App) invokePostHook() {
 	defer func() {
 		a.inPostHook = false
 		if !completed {
+			orig := recover()
 			a.postScheduled = false
-			a.wakeWindowsWithPendingSideEffectsSafe()
+			wakePanic := a.wakeWindowsWithPendingSideEffectsCollectUncatchable()
+			if merged := mergePanic(orig, wakePanic); merged != nil {
+				panic(merged)
+			}
 		}
 	}()
 	a.postHook()
@@ -978,6 +1279,9 @@ func (a *App) schedulePost(unwinding bool) {
 	a.clearPendingEffectsAndSelectors()
 	clear(a.postQueue)
 	a.postQueue = a.postQueue[:0]
+	if env := a.sysEnv.Load(); env != nil {
+		env.outboxPostScheduled = false
+	}
 	termErr := fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth)
 	a.errLedger.record(termErr)
 	if !a.hasHeadlessWindow() {
@@ -1002,6 +1306,7 @@ func (a *App) drainPost() {
 	a.checkUIThread("drainPost")
 	tok := pushActiveUIApp(a)
 	defer popActiveUIApp(tok)
+	hadPostWork := a.hasPendingPostWork() || a.postScheduled
 	a.postScheduled = false
 	if a.panicUnwindDepth > 0 {
 		return
@@ -1024,7 +1329,7 @@ func (a *App) drainPost() {
 		completed = true
 	}
 	runDrain()
-	a.finishPostWork(true)
+	a.finishPostWorkWithNotify(true, hadPostWork)
 }
 
 func (a *App) runPostBatch(batch []func()) {
@@ -1148,16 +1453,35 @@ type Cx struct {
 	env            *envScope
 	theme          *Theme
 	themeDep       *sourceCore
-	layoutDir      LayoutDirection
 	layoutDirDep   *sourceCore
 	defaultEnvDeps map[uint32]*sourceCore
 	now            time.Time
 	scope          Scope
 	readTarget     *readRecorder
+	liveness       *ctxLiveness
+	nodeID         NodeID
+	layoutDir      LayoutDirection
 }
 
 func newCx(app *App) *Cx {
 	return &Cx{app: app}
+}
+
+func (cx *Cx) effectiveApp() *App {
+	if cx == nil {
+		return nil
+	}
+	if cx.app != nil {
+		return cx.app
+	}
+	if cx.win != nil {
+		return cx.win.app
+	}
+	return nil
+}
+
+func (cx *Cx) isExpired() bool {
+	return cx != nil && cx.liveness != nil && !cx.liveness.live.Load()
 }
 
 // Theme returns the active Theme for cx, subscribing to its scope theme dependency when tracked.
@@ -1221,14 +1545,17 @@ func (cx *Cx) withEnv(keyID uint32, val any, dep *sourceCore) *Cx {
 }
 
 func (cx *Cx) recordRead(dep depNode) {
-	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	cx.readTarget.record(dep)
 }
 
 func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
-	if cx == nil {
+	if cx == nil || cx.isExpired() {
 		return false
 	}
 	for s := cx.env; s != nil; s = s.parent {
@@ -1240,7 +1567,10 @@ func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
 }
 
 func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
-	if cx == nil || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if cx == nil || cx.isExpired() || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil {
+		return
+	}
+	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
 		return
 	}
 	dep := cx.defaultEnvDeps[keyID]
@@ -1346,6 +1676,16 @@ func (cx *Cx) readEnvironment(keyID uint32) (any, bool) {
 	return nil, false
 }
 
+func (cx *Cx) hasAnimationClock() bool {
+	if cx == nil {
+		return false
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return !cx.tree.verifyNoAnimClock
+	}
+	return windowHasAnimationClock(cx.win)
+}
+
 func (cx *Cx) frameTime() time.Time {
 	if cx == nil {
 		return time.Time{}
@@ -1353,11 +1693,51 @@ func (cx *Cx) frameTime() time.Time {
 	return cx.now
 }
 
+func (cx *Cx) canRecordAnimClock() bool {
+	if cx == nil || cx.isExpired() || cx.readTarget == nil {
+		return false
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return true
+	}
+	if cx.app != nil {
+		return !cx.app.isVerifyReadOnly()
+	}
+	return !isActiveUIAppVerifyReadOnly()
+}
+
 func (cx *Cx) stillMoving() {
-	if cx == nil || cx.readTarget == nil || cx.app.isVerifyReadOnly() {
+	if !cx.canRecordAnimClock() {
 		return
 	}
 	cx.readTarget.stillMoving = true
+}
+
+func (cx *Cx) wakeAt(at time.Time) {
+	if !cx.canRecordAnimClock() {
+		return
+	}
+	cx.readTarget.recordWakeAt(at)
+}
+
+func (cx *Cx) motionMode() platform.MotionMode {
+	if cx == nil {
+		return platform.MotionFull
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return cx.tree.verifyMotionMode
+	}
+	return effectiveMotionMode(cx.app, cx.win)
+}
+
+func (cx *Cx) motionEpoch() motionEpochState {
+	if cx == nil {
+		return motionEpochState{}
+	}
+	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		return cx.tree.verifyMotionEpoch
+	}
+	return effectiveMotionEpoch(cx.app)
 }
 
 func (cx *Cx) registerScopeResource(r scopedLifecycle) {
@@ -1435,7 +1815,10 @@ func (cx *Cx) NodeBounds(id NodeID) (Rect, bool) {
 // the request. Calling CapturePointer during forbidden frame phases or while
 // producing a frame panics with lifecyclePhaseError.
 func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx)) CaptureHandle {
-	if cx == nil || cx.app == nil {
+	if cx == nil {
+		return CaptureHandle{}
+	}
+	if cx.app == nil {
 		return CaptureHandle{}
 	}
 	var p *framePipeline
@@ -1454,7 +1837,10 @@ func (cx *Cx) CapturePointer(target NodeID, pointerID PointerID, onLost func(*Cx
 // ReleasePointer during forbidden frame phases or while producing a frame
 // panics with lifecyclePhaseError.
 func (cx *Cx) ReleasePointer(h CaptureHandle) {
-	if cx == nil || !h.Valid() {
+	if cx == nil {
+		return
+	}
+	if !h.Valid() {
 		return
 	}
 	app := cx.app
@@ -1474,16 +1860,44 @@ func (cx *Cx) ReleasePointer(h CaptureHandle) {
 
 // paintReadCtx is the read-only FrameClock passed to PaintBindings callbacks.
 type paintReadCtx struct {
-	app        *App
-	readTarget *readRecorder
-	now        time.Time
+	app            *App
+	theme          *Theme
+	readTarget     *readRecorder
+	now            time.Time
+	motionModeVal  platform.MotionMode
+	motionEpochVal motionEpochState
+	verifyArena    bool
+	noAnimClock    bool
+}
+
+func (c *paintReadCtx) canRecordAnimClock() bool {
+	if c == nil || c.readTarget == nil {
+		return false
+	}
+	if c.verifyArena {
+		return true
+	}
+	if c.app != nil {
+		return !c.app.isVerifyReadOnly()
+	}
+	return !isActiveUIAppVerifyReadOnly()
 }
 
 func (c *paintReadCtx) recordRead(dep depNode) {
-	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+	if c == nil || c.readTarget == nil || c.verifyArena {
+		return
+	}
+	if c.app != nil && c.app.isVerifyReadOnly() {
+		return
+	}
+	if c.app == nil && isActiveUIAppVerifyReadOnly() {
 		return
 	}
 	c.readTarget.record(dep)
+}
+
+func (c *paintReadCtx) hasAnimationClock() bool {
+	return c != nil && !c.noAnimClock
 }
 
 func (c *paintReadCtx) frameTime() time.Time {
@@ -1494,20 +1908,51 @@ func (c *paintReadCtx) frameTime() time.Time {
 }
 
 func (c *paintReadCtx) stillMoving() {
-	if c == nil || c.readTarget == nil || c.app.isVerifyReadOnly() {
+	if !c.canRecordAnimClock() {
 		return
 	}
 	c.readTarget.stillMoving = true
 }
 
+func (c *paintReadCtx) wakeAt(at time.Time) {
+	if !c.canRecordAnimClock() {
+		return
+	}
+	c.readTarget.recordWakeAt(at)
+}
+
+func (c *paintReadCtx) motionMode() platform.MotionMode {
+	if c == nil {
+		return platform.MotionFull
+	}
+	if c.verifyArena || c.motionModeVal != 0 {
+		return c.motionModeVal
+	}
+	return effectiveMotionMode(c.app, nil)
+}
+
+func (c *paintReadCtx) motionEpoch() motionEpochState {
+	if c == nil {
+		return motionEpochState{}
+	}
+	if c.verifyArena || c.motionEpochVal != (motionEpochState{}) {
+		return c.motionEpochVal
+	}
+	return effectiveMotionEpoch(c.app)
+}
+
 // verifyReadContext runs reactive reads strictly read-only without mutating caches
 // or registering subscriptions.
 type verifyReadContext struct {
-	app            *App
-	env            *envScope
-	now            time.Time
-	checks         map[depNode]any
-	propsOverrides map[any]any
+	app               *App
+	env               *envScope
+	now               time.Time
+	motionModeVal     platform.MotionMode
+	motionEpochVal    motionEpochState
+	hasMotionSnapshot bool
+	noAnimClock       bool
+	checks            map[depNode]any
+	propsOverrides    map[any]any
 }
 
 func (v *verifyReadContext) recordRead(depNode) {}
@@ -1524,6 +1969,10 @@ func (v *verifyReadContext) readEnvironment(keyID uint32) (any, bool) {
 	return nil, false
 }
 
+func (v *verifyReadContext) hasAnimationClock() bool {
+	return v != nil && !v.noAnimClock
+}
+
 func (v *verifyReadContext) frameTime() time.Time {
 	if v == nil {
 		return time.Time{}
@@ -1533,12 +1982,43 @@ func (v *verifyReadContext) frameTime() time.Time {
 
 func (v *verifyReadContext) stillMoving() {}
 
+func (v *verifyReadContext) wakeAt(time.Time) {}
+
+func (v *verifyReadContext) motionMode() platform.MotionMode {
+	if v == nil {
+		return platform.MotionFull
+	}
+	if v.hasMotionSnapshot {
+		return v.motionModeVal
+	}
+	return effectiveMotionMode(v.app, nil)
+}
+
+func (v *verifyReadContext) motionEpoch() motionEpochState {
+	if v == nil {
+		return motionEpochState{}
+	}
+	if v.hasMotionSnapshot {
+		return v.motionEpochVal
+	}
+	return effectiveMotionEpoch(v.app)
+}
+
 // readRecorder deduplicates reactive dependencies collected during one evaluation.
 type readRecorder struct {
-	reads       []depRecord
-	index       map[depNode]int
-	readScope   bool
-	stillMoving bool
+	reads        []depRecord
+	index        map[depNode]int
+	readScope    bool
+	stillMoving  bool
+	verifyShadow bool
+	delayWakeAt  time.Time
+}
+
+func (r *readRecorder) recordWakeAt(at time.Time) {
+	if r == nil || at.IsZero() {
+		return
+	}
+	r.delayWakeAt = minNonZeroTime(r.delayWakeAt, at)
 }
 
 type depRecord struct {
@@ -1552,12 +2032,19 @@ func (r *readRecorder) record(dep depNode) {
 	if dep == nil {
 		return
 	}
+	r.recordWithVersion(dep, dep.depVersion())
+}
+
+func (r *readRecorder) recordWithVersion(dep depNode, version uint64) {
+	if dep == nil {
+		return
+	}
 	if r.index != nil {
 		if _, ok := r.index[dep]; ok {
 			return
 		}
 		r.index[dep] = len(r.reads)
-		r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+		r.reads = append(r.reads, depRecord{dep: dep, version: version})
 		return
 	}
 	for i := range r.reads {
@@ -1572,7 +2059,23 @@ func (r *readRecorder) record(dep depNode) {
 		}
 		r.index[dep] = len(r.reads)
 	}
-	r.reads = append(r.reads, depRecord{dep: dep, version: dep.depVersion()})
+	r.reads = append(r.reads, depRecord{dep: dep, version: version})
+}
+
+func verifyShadowRecorder(rc ReadContext) *readRecorder {
+	var cx *Cx
+	switch ctx := rc.(type) {
+	case *Cx:
+		cx = ctx
+	case *VirtualScrollContext:
+		if ctx != nil && ctx.live() {
+			cx = ctx.cx
+		}
+	}
+	if cx == nil || cx.isExpired() || cx.readTarget == nil || !cx.readTarget.verifyShadow {
+		return nil
+	}
+	return cx.readTarget
 }
 
 // computedContext implements ONLY ReadContext so Computed and ReadTracker callbacks
@@ -1740,7 +2243,7 @@ func captureNodeApp(cc *computedContext, ownerApp *App, deps []depRecord, op str
 // verification scope. Because VerifyReadOnly is strictly entry-established, this value
 // remains constant throughout any Computed or ReadTracker callback.
 func IsVerifyReadOnly(rc ReadContext) bool {
-	_, vrc, _, _ := inspectReadContext(rc)
+	_, vrc, _, _, _ := inspectReadContext(rc)
 	return vrc != nil
 }
 
@@ -1761,13 +2264,20 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 	owner := dep.depOwner()
 	checkReadAllowed(rc, op)
 	checkNotDisposing(owner, op)
-	app, vrc, track, isNil := inspectReadContext(rc)
+	app, vrc, track, isNil, expired := inspectReadContext(rc)
 	if isNil {
 		checkPeekAllowed(owner, op)
 		return
 	}
+	if expired {
+		checkOwnerMatch(owner, app, op)
+		return
+	}
 	if vrc != nil {
-		checkGraphOwner(owner, nil, app, op)
+		_ = checkGraphOwner(owner, nil, app, op)
+		if rec := verifyShadowRecorder(rc); rec != nil {
+			rec.recordWithVersion(dep, dep.depPeekVersionReadOnly(vrc))
+		}
 		return
 	}
 	checkWritableComputedContext(rc, op)
@@ -1793,50 +2303,107 @@ func readSourceDep(rc ReadContext, dep depNode, op string) {
 	}
 }
 
-func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil bool) {
+func activeUIAppIfVerifyReadOnly() *App {
+	gid := currentGoroutineID()
+	if gid == 0 {
+		return nil
+	}
+	if act, found := currentActiveUIApp(gid); found && act != nil && act.isVerifyReadOnly() {
+		return act
+	}
+	return nil
+}
+
+func isActiveUIAppVerifyReadOnly() bool {
+	return activeUIAppIfVerifyReadOnly() != nil
+}
+
+func inspectBoundAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
+	if app == nil {
+		if act := activeUIAppIfVerifyReadOnly(); act != nil {
+			vrc := act.verifyCtxForReadOnly()
+			return act, vrc, false, false, false
+		}
+		return nil, nil, true, false, false
+	}
+	if app.isVerifyReadOnly() {
+		vrc := app.verifyCtxForReadOnly()
+		return app, vrc, false, false, false
+	}
+	return app, nil, true, false, false
+}
+
+func inspectExpiredAppReadContext(app *App) (*App, *verifyReadContext, bool, bool, bool) {
+	if app == nil {
+		if act := activeUIAppIfVerifyReadOnly(); act != nil {
+			vrc := act.verifyCtxForReadOnly()
+			return act, vrc, false, false, true
+		}
+		return nil, nil, false, false, true
+	}
+	if app.isVerifyReadOnly() {
+		vrc := app.verifyCtxForReadOnly()
+		return app, vrc, false, false, true
+	}
+	return app, nil, false, false, true
+}
+
+func resolveExpiredAppVRC(nodeApp *App) *verifyReadContext {
+	if nodeApp == nil {
+		return nil
+	}
+	if nodeApp.isVerifyReadOnly() {
+		return nodeApp.verifyCtxForReadOnly()
+	}
+	return &verifyReadContext{app: nodeApp}
+}
+
+func inspectReadContext(rc ReadContext) (app *App, vrc *verifyReadContext, track, isNil, expired bool) {
 	switch ctx := rc.(type) {
 	case nil:
-		return nil, nil, false, true
+		return nil, nil, false, true, false
 	case *verifyReadContext:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
-		return requireVerifyReadApp(ctx), ctx, false, false
+		return requireVerifyReadApp(ctx), ctx, false, false, false
 	case *computedContext:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
 		if ctx.isReadOnly() {
 			activeVRC := ctx.activeVerifyCtx()
-			return requireVerifyReadApp(activeVRC), activeVRC, false, false
+			return requireVerifyReadApp(activeVRC), activeVRC, false, false, false
 		}
-		return ctx.effectiveApp(), nil, true, false
+		return ctx.effectiveApp(), nil, true, false, false
 	case *Cx:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
-		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
+		if ctx.isExpired() {
+			return inspectExpiredAppReadContext(ctx.effectiveApp())
 		}
-		return ctx.app, nil, true, false
+		return inspectBoundAppReadContext(ctx.app)
+	case *VirtualScrollContext:
+		if ctx == nil {
+			return nil, nil, false, true, false
+		}
+		if !ctx.live() {
+			return inspectExpiredAppReadContext(ctx.app)
+		}
+		return inspectBoundAppReadContext(ctx.app)
 	case *paintReadCtx:
 		if ctx == nil {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
-		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
-		}
-		return ctx.app, nil, true, false
+		return inspectBoundAppReadContext(ctx.app)
 	case *Painter:
 		if ctx == nil || !ctx.live() {
-			return nil, nil, false, true
+			return nil, nil, false, true, false
 		}
-		if ctx.app.isVerifyReadOnly() {
-			return ctx.app, ctx.app.verifyCtxForReadOnly(), false, false
-		}
-		return ctx.app, nil, true, false
+		return inspectBoundAppReadContext(ctx.app)
 	default:
-		return nil, nil, true, false
+		return nil, nil, true, false, false
 	}
 }
 

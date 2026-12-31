@@ -377,7 +377,7 @@ func characterRange(s string, u uint64) nsRange {
 // focused Drawn field id moved. Like NSTextView's, the notification has no
 // user info: they compare the selection with the one they knew.
 func (w *window) axTextSelected(id string) {
-	if !w.ax.active {
+	if w.ax.disabled || !w.ax.active {
 		return
 	}
 	if info := w.ax.nodes[axKey{id: id}]; info != nil && info.classKind.hasText() {

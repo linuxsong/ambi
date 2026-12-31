@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "7f0acc09d9926d4d523c44ee2a547bb4a6f4f867ed240b48084a2d8174f964ea",
-  "expected_spirv_sha256": "4ebf0f1a1df8f6fa118f2dc7864eceb05922462e1f923f369af7de3525a31216",
+  "expected_wgsl_sha256": "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366",
+  "expected_spirv_sha256": "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "reflect_args": [
@@ -102,7 +102,7 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "b99b97ed6eb9559033cbe87d218a3d5bd216828b7cbbd51d98ec1469129105a7",
+      "sha256": "d9f01d1fc124248a3d61078e0b6c77c0da1aa3054c1233c8490171d2145c8bcc",
       "registers": [
         "s1",
         "t0",
@@ -116,7 +116,7 @@
           "kind": "sampler",
           "register": "s1",
           "bind_point": 1,
-          "reflect_name": "_17"
+          "reflect_name": "_19"
         },
         {
           "set": 1,
@@ -125,7 +125,7 @@
           "kind": "texture",
           "register": "t0",
           "bind_point": 0,
-          "reflect_name": "_16"
+          "reflect_name": "_18"
         },
         {
           "set": 0,
@@ -134,10 +134,10 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_14"
+          "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "a00309071fb1ad6f0ac2766025e003d9effe2354a769cd3bfb2070151c74c116"
+      "reflect_sha256": "32eee0fae29e19ac8c67cb269928894bb72b4508668813e6e70e0192f4d4a5e3"
     },
     {
       "stage": "fragment",
@@ -272,11 +272,11 @@
       "stage": "vertex",
       "entry": "vs_image",
       "file": "vertex_vs_image.hlsl",
-      "sha256": "0e16f6547410fa45487d839cd4903d0c36e026778a6ff090c83e959f00777a90",
+      "sha256": "b7a99c6bef3029a3b37265a2a768de6f35a8fe496cfab9d819b5693f92d2b6ca",
       "registers": [
         "b0"
       ],
-      "attr_count": 6,
+      "attr_count": 9,
       "bindings": [
         {
           "set": 0,
@@ -289,7 +289,7 @@
           "min_cb_bytes": 16
         }
       ],
-      "reflect_sha256": "8832e2427f2ea1822f5239f64314322ef5a99f0b4fbf9486670252d7de5535b5"
+      "reflect_sha256": "ccdd5721795059f01fc4ab97b4dab579dbe9ec8e7bcdf93fb9c972be0efe1e17"
     },
     {
       "stage": "vertex",

@@ -84,7 +84,10 @@ func (c probeCapture) window(id uint32, reuse **image.RGBA) *image.RGBA {
 		*reuse = image.NewRGBA(r)
 	}
 	dst := *reuse
-	space := webColorSpaceCreate()
+	space := createWebSRGBColorSpace()
+	if space == 0 {
+		return nil
+	}
 	defer webColorSpaceRelease(space)
 	ctx := webBitmapCreate(unsafe.Pointer(&dst.Pix[0]), w, h, 8, dst.Stride, space, 1)
 	if ctx == 0 {

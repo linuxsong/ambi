@@ -227,6 +227,19 @@ type ContextMenuEvent struct {
 // ContextMenuHandler handles a ContextMenuEvent and returns true to stop propagation.
 type ContextMenuHandler func(cx *Cx, ev ContextMenuEvent) bool
 
+type externalDnDSpec struct {
+	accept           DataFormat
+	onDrop           func(cx *Cx, e ExternalDropEvent) bool
+	onDragOver       func(cx *Cx, e ExternalDropEvent) DropOperation
+	dragProvider     func(cx *Cx) (DataPackage, DropOperation)
+	dragOnEnd        func(cx *Cx, chosen DropOperation)
+	conflictReported bool
+}
+
+func (s *externalDnDSpec) isEmpty() bool {
+	return s == nil || (s.onDrop == nil && s.onDragOver == nil && s.dragProvider == nil)
+}
+
 // divInteract stores optional interaction callbacks behind a single cold pointer
 // on DivElement so static layout containers pay zero extra per-callback slots.
 type divInteract struct {
@@ -237,10 +250,16 @@ type divInteract struct {
 	onContextMenu  ContextMenuHandler
 	onKeyDown      KeyHandler
 	onWheel        WheelHandler
+	onFocus        func(cx *Cx)
+	onBlur         func(cx *Cx)
+	onTextInput    func(cx *Cx, text string)
+	onPaste        func(cx *Cx, ev PasteEvent) bool
 	actionHandlers []ActionHandler
 	actionCall     ActionCall
+	declaredAction *actionMeta
 	scroll         *divScrollConfig
 	observer       *divObserverConfig
+	extDnd         *externalDnDSpec
 }
 
 func (di *divInteract) hasInteractCallbacks() bool {
@@ -252,8 +271,14 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onContextMenu != nil ||
 			di.onKeyDown != nil ||
 			di.onWheel != nil ||
+			di.onFocus != nil ||
+			di.onBlur != nil ||
+			di.onTextInput != nil ||
+			di.onPaste != nil ||
 			len(di.actionHandlers) > 0 ||
-			!isEmptyActionCall(di.actionCall))
+			!isEmptyActionCall(di.actionCall) ||
+			di.declaredAction != nil ||
+			(di.extDnd != nil && !di.extDnd.isEmpty()))
 }
 
 func (di *divInteract) hasScrollConfig() bool {
@@ -278,13 +303,19 @@ type interactCold struct {
 	onContextMenu      ContextMenuHandler
 	onKeyDown          KeyHandler
 	onWheel            WheelHandler
+	onFocus            func(cx *Cx)
+	onBlur             func(cx *Cx)
+	onTextInput        func(cx *Cx, text string)
+	onPaste            func(cx *Cx, ev PasteEvent) bool
 	actionHandlers     []ActionHandler
 	actionCall         ActionCall
+	declaredAction     *actionMeta
 	wrapPointers       []PointerHandler
 	wrapContextMenus   []ContextMenuHandler
 	wrapKeyDowns       []KeyHandler
 	wrapWheels         []WheelHandler
 	wrapActionHandlers []ActionHandler
+	extDnd             *externalDnDSpec
 }
 
 type pointerWrapperElement struct {
@@ -422,7 +453,36 @@ func OnAction(handler ActionHandler, child Element) Element {
 	}
 }
 
+type ignorePointerElement struct {
+	child Element
+}
+
+func (*ignorePointerElement) isElement() {}
+
+func (e *ignorePointerElement) isNilElem() bool { return e == nil }
+
+func (e *ignorePointerElement) wrappedChild() Element {
+	if e == nil {
+		return nil
+	}
+	return e.child
+}
+
+// IgnorePointer wraps child so pointer hit-testing skips child and its entire
+// subtree without creating an extra layout box or affecting layout, paint,
+// focus, or semantics. Empty single-slot subtrees return emptySlotSingleton.
+func IgnorePointer(child Element) Element {
+	if isEmptySingleSlot(child) {
+		return emptySlotSingleton
+	}
+	return &ignorePointerElement{child: child}
+}
+
 var (
+	_ Element            = (*ignorePointerElement)(nil)
+	_ nilCheckable       = (*ignorePointerElement)(nil)
+	_ transparentWrapper = (*ignorePointerElement)(nil)
+
 	_ Element            = (*pointerWrapperElement)(nil)
 	_ nilCheckable       = (*pointerWrapperElement)(nil)
 	_ transparentWrapper = (*pointerWrapperElement)(nil)

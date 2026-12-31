@@ -24,19 +24,27 @@ func isOverlayHostCandidate(t *treeStore, ovNode *RenderNode) bool {
 	return t != nil && ovNode != nil && ovNode.isOverlayHost()
 }
 
-func isOverlayFocusStackMember(t *treeStore, ovNode *RenderNode) bool {
+func isOverlayActiveHost(t *treeStore, ovNode *RenderNode, blockedFlags nodeFlags) bool {
 	if !isOverlayHostCandidate(t, ovNode) {
 		return false
 	}
-	if ovNode.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOwnOverlay(ovNode) {
+	if ovNode.flags&blockedFlags != 0 || nodeBlockedByOwnOverlay(ovNode) {
 		return false
 	}
 	ov := ovNode.overlayCold()
 	return ov != nil && ov.state == overlayActive
 }
 
-func isOverlayInteractive(t *treeStore, ovNode *RenderNode) bool {
+func isOverlayFocusStackMember(t *treeStore, ovNode *RenderNode) bool {
+	return isOverlayActiveHost(t, ovNode, flagDead|flagHidden|flagDisabled|flagFocusExcluded)
+}
+
+func isOverlayFocusInteractive(t *treeStore, ovNode *RenderNode) bool {
 	return isOverlayFocusStackMember(t, ovNode) && !nodeBlockedByModalOverlay(t, ovNode)
+}
+
+func isOverlayInteractive(t *treeStore, ovNode *RenderNode) bool {
+	return isOverlayActiveHost(t, ovNode, flagDead|flagHidden|flagDisabled) && !nodeBlockedByModalOverlay(t, ovNode)
 }
 
 func overlayCanReceiveDismiss(t *treeStore, ovNode *RenderNode) bool {
@@ -71,7 +79,7 @@ func overlayEligibleForOutsideClickDismiss(t *treeStore, ovNode *RenderNode, epo
 		return false
 	}
 	ov := ovNode.overlayCold()
-	if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+	if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 		return false
 	}
 	return ov.dismissedEpoch != epoch
@@ -81,22 +89,12 @@ func overlayEligibleForDeactivateDismiss(t *treeStore, ovNode *RenderNode, epoch
 	return overlayMatchesDeactivateDismiss(t, ovNode) && ovNode.overlayCold().dismissedEpoch != epoch
 }
 
-func faultDismissPhaseOf(t *treeStore, ovNode *RenderNode) faultDismissPhase {
-	if t == nil || ovNode == nil {
+func faultDismissPhaseOf(ovNode *RenderNode) faultDismissPhase {
+	if ovNode == nil {
 		return faultDismissIdle
 	}
 	ov := ovNode.overlayCold()
 	if ov == nil {
-		return faultDismissIdle
-	}
-	if ov.faultBoundaryID.Valid() {
-		bn := t.arena.resolve(ov.faultBoundaryID)
-		if bn == nil || bn.flags&flagDead != 0 {
-			return faultDismissIdle
-		}
-		if b := bn.boundaryCold(); b != nil && b.faultModal != nil {
-			return b.faultModal.dismissPhase
-		}
 		return faultDismissIdle
 	}
 	return ov.faultDismiss
@@ -114,29 +112,19 @@ func releaseReservedOverlay(n *RenderNode) {
 // descending, then declaration index descending.
 func overlayHigherPriority(a, b *RenderNode, idxA, idxB int) bool {
 	ovA, ovB := a.overlayCold(), b.overlayCold()
-	var rankA, rankB uint8
-	var attachedA, attachedB bool
-	var seqA, seqB uint64
+	keyA := overlayPriorityKey{declIdx: idxA}
+	keyB := overlayPriorityKey{declIdx: idxB}
 	if ovA != nil {
-		rankA = ovA.modalRank
-		attachedA = ovA.isAttachedChild()
-		seqA = ovA.openSeq
+		keyA.modalRank = ovA.modalRank
+		keyA.attached = ovA.isAttachedChild()
+		keyA.openSeq = ovA.openSeq
 	}
 	if ovB != nil {
-		rankB = ovB.modalRank
-		attachedB = ovB.isAttachedChild()
-		seqB = ovB.openSeq
+		keyB.modalRank = ovB.modalRank
+		keyB.attached = ovB.isAttachedChild()
+		keyB.openSeq = ovB.openSeq
 	}
-	if rankA != rankB {
-		return rankA > rankB
-	}
-	if attachedA != attachedB {
-		return attachedA
-	}
-	if seqA != seqB {
-		return seqA > seqB
-	}
-	return idxA > idxB
+	return overlayPriorityKeyHigher(keyA, keyB)
 }
 
 func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []NodeID {
@@ -174,14 +162,26 @@ func collectActiveOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []N
 	return dst[:n]
 }
 
-func resolveTriggerTargetNodeImpl(
+func normalizeTriggerNodeID(t *treeStore, triggerNode NodeID) (NodeID, bool) {
+	if !triggerNode.Valid() {
+		return 0, false
+	}
+	if t != nil && t.arena.isVerifyArena {
+		rid, ok := t.verifyMainToRef[triggerNode]
+		if !ok || !rid.Valid() {
+			return 0, false
+		}
+		return rid, true
+	}
+	return triggerNode, true
+}
+
+func resolveTriggerNodeForOverlay(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
 	excludeOverlay *RenderNode,
-	useFrameRefs bool,
-	frameRefs map[*Ref]NodeID,
-	ovPendingRefs map[*Ref]NodeID,
+	allowHidden bool,
 	resolveRef func(*Ref) NodeID,
 ) *RenderNode {
 	if t == nil {
@@ -189,32 +189,19 @@ func resolveTriggerTargetNodeImpl(
 	}
 	var targetID NodeID
 	if triggerRef != nil {
-		if resolveRef != nil {
-			targetID = resolveRef(triggerRef)
-		} else if useFrameRefs {
-			if id, ok := ovPendingRefs[triggerRef]; ok {
-				targetID = id
-			} else {
-				targetID = frameRefs[triggerRef]
-			}
-		} else {
-			targetID = t.refs[triggerRef]
-		}
-	} else if triggerNode != 0 {
-		targetID = triggerNode
-		if t.arena.isVerifyArena {
-			rid, ok := t.verifyMainToRef[triggerNode]
-			if !ok {
-				return nil
-			}
-			targetID = rid
-		}
+		targetID = lookupTreeRef(t, triggerRef, resolveRef)
+	} else if rid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
+		targetID = rid
 	}
 	if !targetID.Valid() {
 		return nil
 	}
 	trig := t.arena.resolve(targetID)
-	if trig == nil || trig.flags&(flagDead|flagHidden) != 0 || trig.isOverlayHost() {
+	blocked := flagDead | flagHidden
+	if allowHidden {
+		blocked = flagDead
+	}
+	if trig == nil || trig.flags&blocked != 0 || trig.isOverlayHost() {
 		return nil
 	}
 	if excludeOverlay != nil && isDescendantOrSelf(trig, excludeOverlay) {
@@ -223,33 +210,31 @@ func resolveTriggerTargetNodeImpl(
 	return trig
 }
 
-func resolveTriggerTargetNodeWithRefs(
+func resolveTriggerTargetNode(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
 	excludeOverlay *RenderNode,
-	useFrameRefs bool,
-	frameRefs map[*Ref]NodeID,
-	ovPendingRefs map[*Ref]NodeID,
-) *RenderNode {
-	return resolveTriggerTargetNodeImpl(t, triggerRef, triggerNode, excludeOverlay, useFrameRefs, frameRefs, ovPendingRefs, nil)
-}
-
-func resolveTriggerTargetNode(t *treeStore, triggerRef *Ref, triggerNode NodeID, excludeOverlay *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
-	if resolveRef == nil {
-		return resolveTriggerTargetNodeWithRefs(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil)
-	}
-	return resolveTriggerTargetNodeImpl(t, triggerRef, triggerNode, excludeOverlay, false, nil, nil, resolveRef)
-}
-
-func resolveOverlayTriggerNodeImpl(
-	t *treeStore,
-	ovNode *RenderNode,
-	useFrameRefs bool,
-	frameRefs map[*Ref]NodeID,
-	ovPendingRefs map[*Ref]NodeID,
 	resolveRef func(*Ref) NodeID,
 ) *RenderNode {
+	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, false, resolveRef)
+}
+
+func resolveOverlayTriggerOriginNode(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	resolveRef func(*Ref) NodeID,
+) *RenderNode {
+	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, true, resolveRef)
+}
+
+func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
+	return resolveOverlayTriggerNodeWithLookup(t, ovNode, nil)
+}
+
+func resolveOverlayTriggerNodeWithLookup(t *treeStore, ovNode *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
 	if t == nil || ovNode == nil {
 		return nil
 	}
@@ -257,28 +242,7 @@ func resolveOverlayTriggerNodeImpl(
 	if ov == nil {
 		return nil
 	}
-	return resolveTriggerTargetNodeImpl(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, useFrameRefs, frameRefs, ovPendingRefs, resolveRef)
-}
-
-func resolveOverlayTriggerNodeWithRefs(
-	t *treeStore,
-	ovNode *RenderNode,
-	useFrameRefs bool,
-	frameRefs map[*Ref]NodeID,
-	ovPendingRefs map[*Ref]NodeID,
-) *RenderNode {
-	return resolveOverlayTriggerNodeImpl(t, ovNode, useFrameRefs, frameRefs, ovPendingRefs, nil)
-}
-
-func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {
-	return resolveOverlayTriggerNodeWithRefs(t, ovNode, false, nil, nil)
-}
-
-func resolveOverlayTriggerNodeWithLookup(t *treeStore, ovNode *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
-	if resolveRef == nil {
-		return resolveOverlayTriggerNode(t, ovNode)
-	}
-	return resolveOverlayTriggerNodeImpl(t, ovNode, false, nil, nil, resolveRef)
+	return resolveTriggerTargetNode(t, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, resolveRef)
 }
 
 func appendUniqueLiveOverlay(t *treeStore, dst *[maxActiveOverlays]NodeID, n int, id NodeID) int {
@@ -378,7 +342,39 @@ func (r *inputRouter) invokeOverlayDismiss(t *treeStore, ovNode *RenderNode, fn 
 	fn(cx)
 }
 
+func (r *inputRouter) invokeDetachedOverlayDismiss(t *treeStore, fn func(*Cx), th *Theme, dir LayoutDirection) {
+	if fn == nil || t == nil {
+		return
+	}
+	prevPhase, prevBtn := r.activePhase, r.activeButton
+	r.activePhase = 0
+	r.activeButton = PointerButtonNone
+	cx, depth := r.pushEventCx(t, nil, r.eventNow())
+	cx.scope = nil
+	if th != nil {
+		cx.theme = th
+	}
+	cx.layoutDir = dir
+	defer func() {
+		r.popEventCx(depth)
+		r.activePhase = prevPhase
+		r.activeButton = prevBtn
+		if r.win != nil {
+			r.win.wakeIfNeedsNextFrame()
+		}
+	}()
+	fn(cx)
+}
+
 func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *RenderNode, epoch uint64) {
+	var fn func(*Cx)
+	if ov := ovNode.overlayCold(); ov != nil {
+		fn = ov.spec.onDismiss
+	}
+	r.invokeMarkedOverlayDismissFn(curTree, ovNode, epoch, fn)
+}
+
+func (r *inputRouter) invokeMarkedOverlayDismissFn(curTree *treeStore, ovNode *RenderNode, epoch uint64, fn func(*Cx)) {
 	ov := ovNode.overlayCold()
 	if curTree == nil || ov == nil || ov.dismissState != overlayDismissIdle {
 		return
@@ -386,6 +382,7 @@ func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *Ren
 	ovID := ovNode.id
 	ov.dismissedEpoch = epoch
 	ov.dismissState = overlayDismissInFlight
+	ov.dismissTicket.claimInteractive()
 	defer func() {
 		if t := r.tree(); t != nil {
 			if c := t.arena.resolve(ovID).overlayCold(); c != nil && c.dismissState == overlayDismissInFlight {
@@ -393,7 +390,7 @@ func (r *inputRouter) invokeMarkedOverlayDismiss(curTree *treeStore, ovNode *Ren
 			}
 		}
 	}()
-	r.invokeOverlayDismiss(curTree, ovNode, ov.spec.onDismiss)
+	r.invokeOverlayDismiss(curTree, ovNode, fn)
 }
 
 func (r *inputRouter) dismissFaultModal(t *treeStore, ovNode *RenderNode, epoch uint64) {
@@ -404,28 +401,15 @@ func (r *inputRouter) dismissFaultModal(t *treeStore, ovNode *RenderNode, epoch 
 	if ov == nil || !ov.faultActive {
 		return
 	}
-	if faultDismissPhaseOf(t, ovNode) != faultDismissIdle || ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
+	if faultDismissPhaseOf(ovNode) != faultDismissIdle || ov.dismissedEpoch == epoch || ov.dismissState != overlayDismissIdle {
 		return
 	}
-	if ov.faultBoundaryID.Valid() {
-		bn := t.arena.resolve(ov.faultBoundaryID)
-		if bn == nil || bn.flags&flagDead != 0 {
-			return
-		}
-		b := bn.boundaryCold()
-		if b == nil || b.faultModal == nil {
-			return
-		}
-		b.faultModal.dismissPhase = faultDismissPending
-		t.markDirty(bn, dirtyReconcile)
+	if !subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
+		ov.faultDismiss = faultDismissRetrying
 	} else {
-		if !subtreeHasAnyFailedBoundary(overlayContentChildren(ovNode)) {
-			ov.faultDismiss = faultDismissRetrying
-		} else {
-			ov.faultDismiss = faultDismissPending
-		}
-		t.markDirty(ovNode, dirtyReconcile)
+		ov.faultDismiss = faultDismissPending
 	}
+	t.markDirty(ovNode, dirtyReconcile)
 	if r.win != nil {
 		r.win.wakeIfNeedsNextFrame()
 	}
@@ -486,7 +470,7 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 		if topModal != nil && ovID == topModal.id && absorbedByModalChild {
 			continue
 		}
-		if topModal != nil && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
+		if topModal != nil && !nodeBlockedByOwnOverlay(ovNode) && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
 			absorbedByModalChild = true
 		}
 		if ov.spec.consumeOutsideClick {
@@ -497,7 +481,7 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 				plan.suppressTriggerClick = true
 			}
 		}
-		if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+		if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 			continue
 		}
 		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
@@ -584,7 +568,7 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 			suppress = true
 		}
 		ov := ovNode.overlayCold()
-		if ov.faultActive && faultDismissPhaseOf(t, ovNode) != faultDismissIdle {
+		if ov.faultActive && faultDismissPhaseOf(ovNode) != faultDismissIdle {
 			continue
 		}
 		if ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
@@ -644,7 +628,7 @@ func (w *Window) dispatchFaultModalEscapePreempt(t *treeStore, ev KeyEvent, epoc
 		return true
 	}
 	w.input.escapeConsumedByOverlay = true
-	if faultDismissPhaseOf(t, topModal) == faultDismissIdle && ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
+	if faultDismissPhaseOf(topModal) == faultDismissIdle && ov.dismissedEpoch != epoch && ov.dismissState == overlayDismissIdle {
 		w.input.dismissFaultModal(t, topModal, epoch)
 	}
 	return true

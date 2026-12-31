@@ -268,13 +268,17 @@ const (
 	sRadiusTopEnd
 	sRadiusBottomEnd
 	sRadiusBottomStart
-	sElevation uint64 = 1 << 47
+)
+
+const (
+	sFocusRing uint64 = 1 << 41 // bit 41: StyleBuilder.FocusRing(mode FocusRingMode) (D4726 #2)
+	sElevation uint64 = 1 << 47 // bit 47
 )
 
 const (
 	sRadiusPhys    = sRadiusTopLeft | sRadiusTopRight | sRadiusBottomRight | sRadiusBottomLeft
 	sRadiusLogical = sRadiusTopStart | sRadiusTopEnd | sRadiusBottomEnd | sRadiusBottomStart
-	paintRareBits  = sShadow | sRadiusLogical | sElevation
+	paintRareBits  = sShadow | sRadiusLogical | sFocusRing | sElevation
 )
 
 const (
@@ -388,11 +392,35 @@ type layoutRareStyle struct {
 	justifySelf     Align
 }
 
+// FocusRingMode controls focus ring visibility on an element and its subtree (D4726 #2).
+type FocusRingMode uint8
+
+const (
+	// FocusRingAuto draws the default keyboard focus ring when the element itself holds focus.
+	FocusRingAuto FocusRingMode = iota
+	// FocusRingNone disables the system focus ring for the element.
+	FocusRingNone
+	// FocusRingWithin draws a 2px outer focus ring on this container when a descendant
+	// with FocusRingNone holds visible keyboard focus (and this container is the innermost
+	// eligible FocusRingWithin ancestor).
+	FocusRingWithin
+)
+
+func normalizeFocusRingMode(mode FocusRingMode) FocusRingMode {
+	switch mode {
+	case FocusRingNone, FocusRingWithin:
+		return mode
+	default:
+		return FocusRingAuto
+	}
+}
+
 // paintRareStyle holds sparsely set paint declarations (56 B on 64-bit, within the 64 B span).
 type paintRareStyle struct {
-	shadow       BoxShadow
-	radiiLogical [4]float32
-	elevation    Elevation
+	shadow        BoxShadow
+	radiiLogical  [4]float32
+	elevation     Elevation
+	focusRingMode FocusRingMode
 }
 
 func (s *resolvedStyle) setBg(c Color) {
@@ -561,6 +589,13 @@ func (s *resolvedStyle) elevationValue() Elevation {
 	return s.paintRareValues().elevation
 }
 
+func (s *resolvedStyle) focusRingMode() FocusRingMode {
+	if s == nil || s.set[1]&sFocusRing == 0 {
+		return FocusRingAuto
+	}
+	return normalizeFocusRingMode(s.paintRareValues().focusRingMode)
+}
+
 func (s *resolvedStyle) apply(r *resolvedStyle) {
 	if r == nil {
 		return
@@ -685,6 +720,9 @@ func (s *resolvedStyle) applyPaintRare(r *resolvedStyle, m1 uint64) {
 	if m1&sElevation != 0 {
 		v.elevation = rv.elevation
 	}
+	if m1&sFocusRing != 0 {
+		v.focusRingMode = rv.focusRingMode
+	}
 	if m1&sRadiusLogical != 0 {
 		applyFourSides(&v.radiiLogical, &rv.radiiLogical, m1, sRadiusLogical, sRadiusTopStart)
 	}
@@ -703,6 +741,12 @@ func (s *resolvedStyle) applyTextRare(r *resolvedStyle, m1 uint64) {
 	}
 	if m1&sTextRole != 0 {
 		s.textRole = r.textRole
+		if r.textRole != TextRoleInherit {
+			s.set[0] &^= sFontSize | sLineHeight | sWeight
+			s.fontSize = 0
+			s.lineHeight = 0
+			s.weight = 0
+		}
 	}
 }
 
@@ -939,6 +983,122 @@ func paintCompatible(a, b *resolvedStyle, th *Theme) bool {
 		}
 	}
 	return true
+}
+
+type styleDiffLevel uint8
+
+const (
+	styleDiffNone styleDiffLevel = iota
+	styleDiffPaintOnly
+	styleDiffSummary
+	styleDiffLayout
+)
+
+func (s *resolvedStyle) resolvedEase() Easing {
+	if s == nil || s.set[0]&sEase == 0 {
+		return EaseOut
+	}
+	if s.ease == easeCustom {
+		return s.motionValues().ease
+	}
+	if int(s.ease) < len(easingPresets) {
+		return easingPresets[s.ease]
+	}
+	return EaseOut
+}
+
+func styleEffectiveOpacity(s *resolvedStyle) float32 {
+	if s != nil && s.set[0]&sOpacity != 0 {
+		return s.opacity
+	}
+	return 1
+}
+
+func styleEffectiveScaleRotation(s *resolvedStyle) (scale, rot float32) {
+	scale = 1
+	if s == nil || s.set[0]&(sScaleEffect|sRotationEffect) == 0 {
+		return 1, 0
+	}
+	eff := s.effects()
+	if s.set[0]&sScaleEffect != 0 {
+		scale = eff.scale
+	}
+	if s.set[0]&sRotationEffect != 0 {
+		rot = eff.rotation
+	}
+	return scale, rot
+}
+
+// classifyStyleDiff performs an allocation-free 4-level diff between a and b:
+// none < paint-only < summary (2.5D/shadow/radius/elevation) < layout.
+func classifyStyleDiff(a, b *resolvedStyle, th *Theme) styleDiffLevel {
+	if a == nil && b == nil {
+		return styleDiffNone
+	}
+	var zero resolvedStyle
+	if a == nil {
+		a = &zero
+	}
+	if b == nil {
+		b = &zero
+	}
+	if *a == *b {
+		return styleDiffNone
+	}
+	if (styleEffectiveOpacity(a) <= 0) != (styleEffectiveOpacity(b) <= 0) {
+		return styleDiffLayout
+	}
+	const paintAndTimingBits = sBg | sDefaultBg | sBorderC | sCursor | sTextColor | sUnderline | sOpacity | sTransition | sDelay | sEase | sScrollbarVisibility
+	ca, cb := *a, *b
+	ca.set[0] &^= paintAndTimingBits
+	cb.set[0] &^= paintAndTimingBits
+	ca.bg, cb.bg = ResolvedColor{}, ResolvedColor{}
+	ca.borderC, cb.borderC = ResolvedColor{}, ResolvedColor{}
+	ca.textColor, cb.textColor = ResolvedColor{}, ResolvedColor{}
+	ca.colorTokens, cb.colorTokens = 0, 0
+	ca.cursor, cb.cursor = 0, 0
+	ca.underline, cb.underline = UnderlineNone, UnderlineNone
+	ca.opacity, cb.opacity = 0, 0
+	ca.transition, cb.transition = 0, 0
+	ca.delay, cb.delay = 0, 0
+	ca.ease, cb.ease = 0, 0
+	ca.scrollbarVisibility, cb.scrollbarVisibility = 0, 0
+	if ca.motion != cb.motion && ca.effects() == cb.effects() {
+		ma, mb := ca.motionValues(), cb.motionValues()
+		ma.ease, mb.ease = Easing{}, Easing{}
+		if ma == mb {
+			cb.motion = ca.motion
+		}
+	}
+	if ca.paintRare != cb.paintRare && ca.set[1]&sShadow != 0 && cb.set[1]&sShadow != 0 {
+		pa, pb := ca.paintRareValues(), cb.paintRareValues()
+		if pa.shadow.Color.IsSemantic() || pb.shadow.Color.IsSemantic() {
+			pa.shadow.Color = pa.shadow.Color.Resolve(th).Color()
+			pb.shadow.Color = pb.shadow.Color.Resolve(th).Color()
+			if pa == pb {
+				cb.paintRare = ca.paintRare
+			}
+		}
+	}
+	if ca == cb {
+		if a.elevationValue() != ElevationNone && a.set[1]&sShadow == 0 {
+			if resolveElevation(a, th).shadow != resolveElevation(b, th).shadow {
+				return styleDiffSummary
+			}
+		}
+		return styleDiffPaintOnly
+	}
+	ca.set[0] &^= motionBits
+	cb.set[0] &^= motionBits
+	ca.motion, cb.motion = unique.Handle[motionStyle]{}, unique.Handle[motionStyle]{}
+	ca.set[1] &^= paintRareBits | sRadiusPhys
+	cb.set[1] &^= paintRareBits | sRadiusPhys
+	ca.paintRare, cb.paintRare = unique.Handle[paintRareStyle]{}, unique.Handle[paintRareStyle]{}
+	ca.radii, cb.radii = [4]float32{}, [4]float32{}
+	if ca == cb {
+		return styleDiffSummary
+	}
+	return styleDiffLayout
 }
 
 func sanitizeRadius(r float32) float32 {

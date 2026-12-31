@@ -3,8 +3,13 @@
 package x11
 
 import (
+	"bytes"
+	"errors"
 	"image"
+	"log"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -17,6 +22,7 @@ import (
 
 func TestX11AccessibilityBounds(t *testing.T) {
 	requireX11(t)
+	t.Setenv("AMBI_A11Y", "")
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	runHarness(t, func(h *harness) {
 		xlib, err := purego.Dlopen("libX11.so.6", purego.RTLD_NOW|purego.RTLD_LOCAL)
@@ -129,6 +135,7 @@ func TestX11AccessibilityBoundsAdapter(t *testing.T) {
 	(&window{closed: true, publishAccessibility: true, accessibility: &windowAccessibility{adapter: stubNoBoundsAdapter{}, boundsDirty: true}}).syncAccessibilityBounds()
 
 	// AMBI_ACCESSKIT=0 overrides AMBI_ATSPI_NATIVE=1; AMBI_ATSPI_NATIVE=1 needs no .so.
+	t.Setenv("AMBI_A11Y", "")
 	t.Setenv("AMBI_ACCESSKIT", "0")
 	t.Setenv("AMBI_ATSPI_NATIVE", "1")
 	wOptOut := &window{p: &plat{scale: 1}, h: &recorder{}}
@@ -189,5 +196,177 @@ func TestX11AccessibilityBoundsAdapter(t *testing.T) {
 				t.Errorf("SetWindowBounds inner=%v size=%+v", ba.inner, w.currentSize)
 			}
 		})
+	})
+}
+
+func TestX11AccessibilityEnvPrecedence(t *testing.T) {
+	missingLib := filepath.Join(t.TempDir(), "missing.so")
+	cases := []struct {
+		name      string
+		a11y      string
+		accessKit string
+		native    string
+		wantNil   bool
+	}{
+		{name: "a11y_0_alone", a11y: "0", wantNil: true},
+		{name: "a11y_0_overrides_native_1", a11y: "0", native: "1", wantNil: true},
+		{name: "a11y_0_overrides_accesskit_1", a11y: "0", accessKit: "1", wantNil: true},
+		{name: "a11y_0_overrides_native_and_accesskit_1", a11y: "0", accessKit: "1", native: "1", wantNil: true},
+		{name: "accesskit_0_compat_overrides_native_1", accessKit: "0", native: "1", wantNil: true},
+		{name: "a11y_1_keeps_accesskit_0_compat", a11y: "1", accessKit: "0", native: "1", wantNil: true},
+		{name: "a11y_1_allows_native_1", a11y: "1", native: "1", wantNil: false},
+		{name: "default_missing_lib_does_not_flip_to_native", wantNil: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_A11Y", tc.a11y)
+			t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+			t.Setenv("AMBI_ATSPI_NATIVE", tc.native)
+			t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+			w := &window{p: &plat{scale: 1}, h: &recorder{}}
+			w.initAccessibility()
+			if tc.wantNil {
+				if w.accessibility != nil || w.PublishesAccessibility() {
+					t.Fatalf("got adapter=%v publishes=%v, want nil/false", w.accessibility, w.PublishesAccessibility())
+				}
+				w.SetAccessibility(&platform.AXNode{Role: "window"})
+				if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
+					t.Fatalf("Announce = %v, want AnnounceUnsupported", got)
+				}
+				return
+			}
+			if w.accessibility == nil || w.accessibility.adapter == nil {
+				t.Fatal("expected *atspi.WindowAdapter, got nil")
+			}
+			if _, ok := w.accessibility.adapter.(*atspi.WindowAdapter); !ok {
+				t.Fatalf("adapter type = %T, want *atspi.WindowAdapter", w.accessibility.adapter)
+			}
+			w.accessibility.adapter.Close()
+			w.accessibility = nil
+		})
+	}
+
+	t.Run("native_1_overrides_accesskit_1_and_skips_bundle_load", func(t *testing.T) {
+		origDisabled := accessKitDisabledByBundle
+		origLoad := loadAccessKitLibrary
+		t.Cleanup(func() {
+			accessKitDisabledByBundle = origDisabled
+			loadAccessKitLibrary = origLoad
+		})
+		disabledCalls, loadCalls := 0, 0
+		accessKitDisabledByBundle = func() bool {
+			disabledCalls++
+			return true
+		}
+		loadAccessKitLibrary = func() (*accesskit.Library, error) {
+			loadCalls++
+			return nil, errors.New("should not be called")
+		}
+		t.Setenv("AMBI_A11Y", "")
+		t.Setenv("AMBI_ACCESSKIT", "1")
+		t.Setenv("AMBI_ATSPI_NATIVE", "1")
+		w := &window{p: &plat{scale: 1}, h: &recorder{}}
+		w.initAccessibility()
+		if w.accessibility == nil || w.accessibility.adapter == nil {
+			t.Fatal("AMBI_ATSPI_NATIVE=1 + AMBI_ACCESSKIT=1 did not initialize native adapter")
+		}
+		if _, ok := w.accessibility.adapter.(*atspi.WindowAdapter); !ok {
+			t.Fatalf("adapter type = %T, want *atspi.WindowAdapter", w.accessibility.adapter)
+		}
+		w.accessibility.adapter.Close()
+		w.accessibility = nil
+		if disabledCalls != 0 || loadCalls != 0 {
+			t.Fatalf("native AT-SPI path called AccessKit hooks: disabled=%d load=%d", disabledCalls, loadCalls)
+		}
+	})
+
+	t.Run("accesskit_1_fail_closed_and_logs_once", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			accessKit   string
+			nativeATSPI string
+			bundledOff  bool
+			loadErr     error
+			wantLogText string
+		}{
+			{
+				name:        "explicit_accesskit_disabled_by_bundle",
+				accessKit:   "1",
+				bundledOff:  true,
+				wantLogText: "x11: AccessKit unavailable: " + accesskit.ErrDisabled.Error(),
+			},
+			{
+				name:        "explicit_accesskit_overrides_native_0_disabled_by_bundle",
+				accessKit:   "1",
+				nativeATSPI: "0",
+				bundledOff:  true,
+				wantLogText: "x11: AccessKit unavailable: " + accesskit.ErrDisabled.Error(),
+			},
+			{
+				name:        "explicit_accesskit_load_error",
+				accessKit:   "1",
+				loadErr:     errors.New("synthetic missing so"),
+				wantLogText: "x11: AccessKit unavailable: synthetic missing so",
+			},
+			{
+				name:       "default_disabled_by_bundle_silent",
+				bundledOff: true,
+			},
+			{
+				name:        "default_load_error_logs_once",
+				loadErr:     errors.New("synthetic default missing so"),
+				wantLogText: "x11: AccessKit unavailable: synthetic default missing so",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origDisabled := accessKitDisabledByBundle
+				origLoad := loadAccessKitLibrary
+				origLogOut := log.Writer()
+				accessKitUnavailable = sync.Once{}
+				var logBuf bytes.Buffer
+				log.SetOutput(&logBuf)
+				t.Cleanup(func() {
+					accessKitDisabledByBundle = origDisabled
+					loadAccessKitLibrary = origLoad
+					log.SetOutput(origLogOut)
+					accessKitUnavailable = sync.Once{}
+				})
+				loadCalls := 0
+				accessKitDisabledByBundle = func() bool { return tc.bundledOff }
+				loadAccessKitLibrary = func() (*accesskit.Library, error) {
+					loadCalls++
+					return nil, tc.loadErr
+				}
+				t.Setenv("AMBI_A11Y", "")
+				t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+				t.Setenv("AMBI_ATSPI_NATIVE", tc.nativeATSPI)
+
+				for range 2 {
+					w := &window{p: &plat{scale: 1}, h: &recorder{}}
+					w.initAccessibility()
+					if w.accessibility != nil || w.PublishesAccessibility() {
+						t.Fatalf("expected fail-closed nil adapter, got adapter=%v publishes=%v", w.accessibility, w.PublishesAccessibility())
+					}
+				}
+				wantLoadCalls := 2
+				if tc.bundledOff {
+					wantLoadCalls = 0
+				}
+				if loadCalls != wantLoadCalls {
+					t.Fatalf("loadCalls = %d, want %d", loadCalls, wantLoadCalls)
+				}
+				logged := logBuf.String()
+				if tc.wantLogText == "" {
+					if logged != "" {
+						t.Fatalf("expected silent disabled-by-bundle default, got log %q", logged)
+					}
+					return
+				}
+				if count := strings.Count(logged, tc.wantLogText); count != 1 {
+					t.Fatalf("log count for %q = %d, want 1; full log=%q", tc.wantLogText, count, logged)
+				}
+			})
+		}
 	})
 }

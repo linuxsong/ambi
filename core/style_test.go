@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 func TestStyleBuilderStatesAndGuards(t *testing.T) {
@@ -1225,4 +1227,136 @@ func TestFontSizeZeroAndNegativeResetAcrossAllFourInheritancePaths(t *testing.T)
 		}
 		checkSizes("after-paintsub-shortcircuit")
 	}
+}
+
+func TestStyleFocusRingAndTextRoleShorthand(t *testing.T) {
+	t.Parallel()
+
+	t.Run("FocusRing_bits_merge_override_and_paintCompatible", func(t *testing.T) {
+		t.Parallel()
+		th := LightTheme()
+		base := NewStyle().Background(ColorSurface).Build()
+		hidden := NewStyle().FocusRing(FocusRingNone).Build()
+		shown := NewStyle().FocusRing(FocusRingAuto).Build()
+		within := NewStyle().FocusRing(FocusRingWithin).Build()
+		invalid := NewStyle().FocusRing(FocusRingMode(99)).Build()
+		withShadowHidden := NewStyle().Shadow(BoxShadow{Blur: 4, Color: ColorBorder}).FocusRing(FocusRingNone).Build()
+
+		if base.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("default style must resolve to FocusRingAuto")
+		}
+		if hidden.spec.core.focusRingMode() != FocusRingNone {
+			t.Fatal("FocusRing(FocusRingNone) must set FocusRingNone")
+		}
+		if shown.spec.core.focusRingMode() != FocusRingAuto || shown.spec.core.set[1]&sFocusRing == 0 {
+			t.Fatal("FocusRing(FocusRingAuto) must set sFocusRing with FocusRingAuto")
+		}
+		if within.spec.core.focusRingMode() != FocusRingWithin {
+			t.Fatal("FocusRing(FocusRingWithin) must set FocusRingWithin")
+		}
+		if invalid.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("out-of-range FocusRingMode must normalize to FocusRingAuto")
+		}
+		if paintCompatible(&base.spec.core, &hidden.spec.core, th) {
+			t.Fatal("FocusRing change must not be paintCompatible (must trigger dirtySummary for inkBounds)")
+		}
+		if paintCompatible(&hidden.spec.core, &shown.spec.core, th) {
+			t.Fatal("FocusRingNone->FocusRingAuto must not be paintCompatible")
+		}
+		if paintCompatible(&hidden.spec.core, &within.spec.core, th) {
+			t.Fatal("FocusRingNone->FocusRingWithin must not be paintCompatible")
+		}
+
+		// Layer override: FocusRingNone followed by FocusRingAuto restores ring while preserving shadow.
+		merged := NewStyle().Apply(withShadowHidden).Apply(shown).Build()
+		if merged.spec.core.focusRingMode() != FocusRingAuto {
+			t.Fatal("later FocusRingAuto must override earlier FocusRingNone")
+		}
+		if merged.spec.core.paintRareValues().shadow.Blur != 4 {
+			t.Fatalf("FocusRingAuto override clobbered shadow: %+v", merged.spec.core.paintRareValues().shadow)
+		}
+
+		// Static Div with FocusRingNone stays cold == nil.
+		tree := newTreeStore(NewApp())
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div().Style(hidden), 200, 100, 1)
+		if root := tree.rootNode(); root == nil || root.cold != nil {
+			t.Fatalf("static Div().Style(FocusRing(FocusRingNone)) must keep cold == nil, got %+v", root)
+		}
+	})
+
+	t.Run("TextRole_CSS_shorthand_merge_and_associativity", func(t *testing.T) {
+		t.Parallel()
+		// 1. Same builder: FontSize/LineHeight/FontWeight cleared by subsequent non-inherit TextRole.
+		s1 := NewStyle().FontSize(22).LineHeight(2.0).FontWeight(Bold).TextRole(TextRoleBody).Build()
+		c1 := &s1.spec.core
+		if c1.textRole != TextRoleBody || c1.set[0]&(sFontSize|sLineHeight|sWeight) != 0 || c1.fontSize != 0 || c1.lineHeight != 0 || c1.weight != 0 {
+			t.Fatalf("same-builder TextRole did not clear earlier font props: set0=%#x fs=%v lh=%v w=%v", c1.set[0], c1.fontSize, c1.lineHeight, c1.weight)
+		}
+
+		// 2. Subsequent explicit overrides after TextRole take effect.
+		s2 := NewStyle().FontSize(22).TextRole(TextRoleCaption).FontSize(11).FontWeight(Semibold).Build()
+		c2 := &s2.spec.core
+		if c2.textRole != TextRoleCaption || c2.set[0]&(sFontSize|sWeight) != (sFontSize|sWeight) || c2.set[0]&sLineHeight != 0 || c2.fontSize != 11 || c2.weight != Semibold {
+			t.Fatalf("post-TextRole overrides failed: set0=%#x fs=%v w=%v", c2.set[0], c2.fontSize, c2.weight)
+		}
+
+		// 3. Associativity: NewStyle().Apply(base).TextRole(r) == merging .Style(base) then .Style(roleLayer).
+		base := NewStyle().FontSize(24).LineHeight(1.8).FontWeight(Bold).Build()
+		roleLayer := NewStyle().TextRole(TextRoleTitle).LineHeight(1.3).Build()
+		viaApply := NewStyle().Apply(base).Apply(roleLayer).Build()
+		viaChain := NewStyle().Apply(base).TextRole(TextRoleTitle).LineHeight(1.3).Build()
+		if viaApply.spec.core != viaChain.spec.core {
+			t.Fatalf("TextRole merge associativity broken:\napply=%+v\nchain=%+v", viaApply.spec.core, viaChain.spec.core)
+		}
+		if viaApply.spec.core.set[0]&(sFontSize|sWeight) != 0 || viaApply.spec.core.set[0]&sLineHeight == 0 || viaApply.spec.core.lineHeight != 1.3 {
+			t.Fatalf("TextRole cross-layer clear + override mismatch: set0=%#x lh=%v", viaApply.spec.core.set[0], viaApply.spec.core.lineHeight)
+		}
+
+		// 4. TextRoleInherit and out-of-range TextRole do NOT clear earlier font props.
+		sInherit := NewStyle().FontSize(19).LineHeight(1.5).FontWeight(Medium).TextRole(TextRoleInherit).Build()
+		sOOB := NewStyle().FontSize(19).LineHeight(1.5).FontWeight(Medium).TextRole(TextRole(99)).Build()
+		for label, rs := range map[string]*resolvedStyle{"inherit": &sInherit.spec.core, "oob": &sOOB.spec.core} {
+			if rs.textRole != TextRoleInherit || rs.fontSize != 19 || rs.lineHeight != 1.5 || rs.weight != Medium {
+				t.Fatalf("%s unexpectedly cleared font props: role=%v fs=%v lh=%v w=%v", label, rs.textRole, rs.fontSize, rs.lineHeight, rs.weight)
+			}
+		}
+		// Cross-layer TextRoleInherit also preserves base font props.
+		inheritLayer := NewStyle().TextRole(TextRoleInherit).Build()
+		mergedInherit := NewStyle().Apply(base).Apply(inheritLayer).Build()
+		if mergedInherit.spec.core.fontSize != 24 || mergedInherit.spec.core.lineHeight != 1.8 || mergedInherit.spec.core.weight != Bold {
+			t.Fatalf("cross-layer TextRoleInherit cleared base font props: %+v", mergedInherit.spec.core)
+		}
+
+		// 5. End-to-end incremental Oracle verification on live TextRole override.
+		overrideRole := NewState(false)
+		app := NewApp()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                200,
+			Height:               80,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				if overrideRole.Get(cx) {
+					return Text("hello").Style(base, NewStyle().TextRole(TextRoleCaption).Build())
+				}
+				return Text("hello").Style(base)
+			}),
+		})
+		defer hc.Close()
+		txt := hc.win.pipeline.tree.rootNode().children[0]
+		if txt.cold.text.fontSize != 24 {
+			t.Fatalf("initial fontSize = %v, want 24", txt.cold.text.fontSize)
+		}
+		overrideRole.Set(true)
+		hc.Frame()
+		wantCaptionSize, _, _ := app.Theme().ResolveTextRole(TextRoleCaption)
+		if txt.cold.text.fontSize != wantCaptionSize {
+			t.Fatalf("TextRoleCaption fontSize = %v, want %v", txt.cold.text.fontSize, wantCaptionSize)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after TextRole shorthand switch failed: %v", err)
+		}
+	})
 }

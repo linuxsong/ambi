@@ -1684,7 +1684,7 @@ func TestReadbackZeroOverheadWhenDisabled(t *testing.T) {
 	sc, f := buildMotionLikeScene(true)
 	view := webgpu.TextureView(1)
 	draw := func() {
-		if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+		if err := c.prepare(sc, f, sc.Width, sc.Height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatal(err)
 		}
 		enc := c.draw.CreateCommandEncoder()
@@ -1878,7 +1878,7 @@ func TestReadbackAdditionalEdgePaths(t *testing.T) {
 		badImgScene.Reset(32, 32, black)
 		badImgScene.AddImage(scene.Image{
 			Bounds:  scene.Rect{W: 16, H: 16},
-			Src:     image.NewRGBA(image.Rect(0, 0, maxImageSize+1, 1)),
+			Src:     image.NewRGBA(image.Rect(0, 0, maxSourceImageDim+1, 1)),
 			Key:     99,
 			Opacity: 1,
 		})

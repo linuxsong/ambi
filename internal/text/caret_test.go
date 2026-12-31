@@ -668,3 +668,141 @@ func TestBlocksCaretVirtualAndZeroAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestLineFirstVisualSpan(t *testing.T) {
+	// Monotonic LTR line with multi-byte grapheme ("e\u0301").
+	ltrSrc := "ab" + "e\u0301" + "z"
+	ltr := Line{
+		src: ltrSrc,
+		End: len(ltrSrc),
+		Glyphs: []Glyph{
+			{Cluster: 0, Advance: 10},
+			{Cluster: 1, Advance: 10},
+			{Cluster: 2, Advance: 12},
+			{Cluster: 5, Advance: 8},
+		},
+	}
+	if x0, x1, first, last, ok := ltr.FirstVisualSpan(0, len(ltrSrc)); !ok || x0 != 0 || x1 != 40 || first != 0 || last != len(ltrSrc) {
+		t.Fatalf("LTR full = (%v,%v,%d,%d,%v), want (0,40,0,%d,true)", x0, x1, first, last, ok, len(ltrSrc))
+	}
+	if x0, x1, first, last, ok := ltr.FirstVisualSpan(1, 5); !ok || x0 != 10 || x1 != 32 || first != 1 || last != 5 {
+		t.Fatalf("LTR sub = (%v,%v,%d,%d,%v), want (10,32,1,5,true)", x0, x1, first, last, ok)
+	}
+	// Empty, reversed, out-of-range, and inside a single multi-byte grapheme.
+	if _, _, _, _, ok := ltr.FirstVisualSpan(2, 2); ok {
+		t.Fatal("empty range should return ok=false")
+	}
+	if _, _, _, _, ok := ltr.FirstVisualSpan(4, 2); ok {
+		t.Fatal("reversed range should return ok=false")
+	}
+	if _, _, _, _, ok := ltr.FirstVisualSpan(2, 3); ok {
+		t.Fatal("range inside single grapheme should return ok=false")
+	}
+
+	// BiDi line: LTR paragraph "abאבc" -> visual order a(0), b(1), ב(2), א(3), c(4).
+	bidiSrc := "abאבc"
+	offAlef := len("ab")
+	offBet := len("abא")
+	offC := len("abאב")
+	bidi := Line{
+		src: bidiSrc,
+		End: len(bidiSrc),
+		Glyphs: []Glyph{
+			{Cluster: 0, Advance: 10},
+			{Cluster: 1, Advance: 10},
+			{Cluster: offBet, Advance: 10, rtl: true},
+			{Cluster: offAlef, Advance: 10, rtl: true},
+			{Cluster: offC, Advance: 10},
+		},
+	}
+	// Full range "abאבc" has visual ranks [0,1,3,2,4], forming one visually contiguous span [0, 50].
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(0, len(bidiSrc)); !ok || x0 != 0 || x1 != 50 || first != 0 || last != len(bidiSrc) {
+		t.Fatalf("BiDi full contiguous span = (%v,%v,%d,%d,%v), want (0,50,0,%d,true)", x0, x1, first, last, ok, len(bidiSrc))
+	}
+	// Prefix "abא" has visual ranks [0,1,3] (gap at visual slot 2 = 'ב'), so longest contiguous prefix stops at "ab".
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(0, offBet); !ok || x0 != 0 || x1 != 20 || first != 0 || last != offAlef {
+		t.Fatalf("BiDi gapped prefix = (%v,%v,%d,%d,%v), want (0,20,0,%d,true)", x0, x1, first, last, ok, offAlef)
+	}
+	// Classic [0, 2, 1] rank pattern ("aאב"): full range is visually contiguous [0, 30], while "aא" stops at "a".
+	bidi021Src := "aאב"
+	off021Alef := 1
+	off021Bet := 1 + len("א")
+	bidi021 := Line{
+		src: bidi021Src,
+		End: len(bidi021Src),
+		Glyphs: []Glyph{
+			{Cluster: 0, Advance: 10},
+			{Cluster: off021Bet, Advance: 10, rtl: true},
+			{Cluster: off021Alef, Advance: 10, rtl: true},
+		},
+	}
+	if x0, x1, first, last, ok := bidi021.FirstVisualSpan(0, len(bidi021Src)); !ok || x0 != 0 || x1 != 30 || first != 0 || last != len(bidi021Src) {
+		t.Fatalf("BiDi [0,2,1] full = (%v,%v,%d,%d,%v), want (0,30,0,%d,true)", x0, x1, first, last, ok, len(bidi021Src))
+	}
+	if x0, x1, first, last, ok := bidi021.FirstVisualSpan(0, off021Bet); !ok || x0 != 0 || x1 != 10 || first != 0 || last != off021Alef {
+		t.Fatalf("BiDi [0,2,1] gapped = (%v,%v,%d,%d,%v), want (0,10,0,%d,true)", x0, x1, first, last, ok, off021Alef)
+	}
+	// Continuing from offAlef covers contiguous RTL run "אב" (ranks 3, 2) -> [20, 40].
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(offAlef, offC); !ok || x0 != 20 || x1 != 40 || first != offAlef || last != offC {
+		t.Fatalf("BiDi RTL run = (%v,%v,%d,%d,%v), want (20,40,%d,%d,true)", x0, x1, first, last, ok, offAlef, offC)
+	}
+	// Querying across RTL+LTR "אבc" has ranks {3, 2, 4} = visual [2..4], visually contiguous [20, 50].
+	if x0, x1, first, last, ok := bidi.FirstVisualSpan(offAlef, len(bidiSrc)); !ok || x0 != 20 || x1 != 50 || first != offAlef || last != len(bidiSrc) {
+		t.Fatalf("BiDi RTL+LTR contiguous = (%v,%v,%d,%d,%v), want (20,50,%d,%d,true)", x0, x1, first, last, ok, offAlef, len(bidiSrc))
+	}
+	// Inside multi-byte grapheme on non-monotonic line returns ok=false.
+	if _, _, _, _, ok := bidi.FirstVisualSpan(offAlef, offAlef+1); ok {
+		t.Fatal("BiDi range inside single grapheme should return ok=false")
+	}
+
+	// A physical gap between visually adjacent segments ends the span, as in RangeExtents.
+	gapped := Line{src: "ab", End: 2, Glyphs: []Glyph{{Cluster: 0, Advance: 10}, {Cluster: 2, Advance: 5}, {Cluster: 1, Advance: 10}}}
+	for _, rng := range [][2]int{{0, 2}, {0, 1}, {1, 2}} {
+		want := gapped.RangeExtents(rng[0], rng[1])[0]
+		x0, x1, first, last, ok := gapped.FirstVisualSpan(rng[0], rng[1])
+		if !ok || (Extent{x0, x1}) != want || first != rng[0] || last != first+1 {
+			t.Fatalf("gapped %v = (%v,%v,%d,%d,%v), want %+v over one byte", rng, x0, x1, first, last, ok, want)
+		}
+	}
+
+	// D3612 boundary: RTL lines at caretInlineCap (128, stack fast path) and 129 (heap slow path).
+	makeRTL := func(n int) Line {
+		var sb strings.Builder
+		glyphs := make([]Glyph, n)
+		for range n {
+			sb.WriteString("א")
+		}
+		s := sb.String()
+		for v := range n {
+			logical := n - 1 - v
+			glyphs[v] = Glyph{Cluster: logical * len("א"), Advance: 8, rtl: true}
+		}
+		return Line{src: s, End: len(s), RightToLeft: true, Glyphs: glyphs}
+	}
+	rtl128 := makeRTL(caretInlineCap)
+	if x0, x1, first, last, ok := rtl128.FirstVisualSpan(0, rtl128.End); !ok || x0 != 0 || x1 != float32(caretInlineCap*8) || first != 0 || last != rtl128.End {
+		t.Fatalf("RTL 128 = (%v,%v,%d,%d,%v)", x0, x1, first, last, ok)
+	}
+	rtl129 := makeRTL(caretInlineCap + 1)
+	if x0, x1, first, last, ok := rtl129.FirstVisualSpan(0, rtl129.End); !ok || x0 != 0 || x1 != float32((caretInlineCap+1)*8) || first != 0 || last != rtl129.End {
+		t.Fatalf("RTL 129 = (%v,%v,%d,%d,%v)", x0, x1, first, last, ok)
+	}
+
+	if runtime.GOOS != "js" {
+		if a := testing.AllocsPerRun(20, func() {
+			_, _, _, _, _ = ltr.FirstVisualSpan(0, len(ltrSrc))
+		}); a != 0 {
+			t.Errorf("LTR FirstVisualSpan allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			_, _, _, _, _ = bidi.FirstVisualSpan(0, len(bidiSrc))
+		}); a != 0 {
+			t.Errorf("BiDi FirstVisualSpan allocs = %v, want 0", a)
+		}
+		if a := testing.AllocsPerRun(20, func() {
+			_, _, _, _, _ = rtl128.FirstVisualSpan(0, rtl128.End)
+		}); a != 0 {
+			t.Errorf("RTL 128 FirstVisualSpan allocs = %v, want 0", a)
+		}
+	}
+}

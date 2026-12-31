@@ -32,8 +32,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/card_groupbox_test.go:TestCardFocusRoleButtonElevationAndGroupBox"
+      ],
       "notes": "Kept in ambi/widgets per ADR-128 §3.2 rule 2"
     },
     {
@@ -42,7 +44,7 @@
       "exported": true,
       "build_go_case": "contextLowerable",
       "target_package": "ambi/widgets",
-      "target_stage": "M2.2",
+      "target_stage": "M2.3",
       "disposition": "PORT",
       "status": "PLANNED",
       "verification_tests": [],
@@ -92,9 +94,11 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
-      "notes": "Radio option item consuming RovingGroup and WithSemantics"
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/radio_test.go:TestRadioGroupFreshClosureValueSafetyRovingAndActions"
+      ],
+      "notes": "Radio option item consuming RovingGroup and WithSemantics (stateless value == selected per D4673)"
     },
     {
       "legacy_type": "*RadioGroupElement[T]",
@@ -104,9 +108,11 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
-      "notes": "Radio group container consuming RovingGroup"
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/radio_test.go:TestRadioGroupFreshClosureValueSafetyRovingAndActions"
+      ],
+      "notes": "Radio group container consuming RovingGroup (no engine duplicate tracking per D4673)"
     },
     {
       "legacy_type": "*SliderElement",
@@ -272,8 +278,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/card_groupbox_test.go:TestCardFocusRoleButtonElevationAndGroupBox"
+      ],
       "notes": "Grouped box container kept in ambi/widgets per ADR-128 §3.2 rule 2"
     },
     {
@@ -373,8 +381,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/progress_spinner_test.go:TestProgressBarSameShellSpinnerColorAndAnimationTime"
+      ],
       "notes": "Indeterminate spinner driven by FrameClock"
     },
     {
@@ -385,8 +395,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/progress_spinner_test.go:TestProgressBarSameShellSpinnerColorAndAnimationTime"
+      ],
       "notes": "Linear progress bar driven by FrameClock"
     },
     {
@@ -577,8 +589,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/checkbox_switch_test.go:TestCheckboxCanonicalTriStateSwitchRTLAndFormEnter"
+      ],
       "notes": "Checkbox and Switch control; drops legacy mandatory id first argument"
     },
     {
@@ -589,8 +603,10 @@
       "target_package": "ambi/widgets",
       "target_stage": "M2.2",
       "disposition": "PORT",
-      "status": "PLANNED",
-      "verification_tests": [],
+      "status": "VERIFIED",
+      "verification_tests": [
+        "widgets/button_test.go:TestButtonVariantsOrderLoadingAndForegroundSpinner"
+      ],
       "notes": "Standard button widget; drops legacy mandatory id first argument"
     },
     {
@@ -827,7 +843,7 @@
       ],
       "target_package": "ambi/core",
       "target_stage": "M1.7",
-      "verification_requirements": "Cross-OS FFI controlled Fail-Fast (ADR-127 §6.3), inline/threaded render parity, 0 idle wakeups, macOS Metal + Linux lavapipe/X11/Wayland + Windows WARP smoke e2e, profile-selfcheck.sh symbols check",
+      "verification_requirements": "Cross-OS FFI direct Fail-Fast (ADR-127 §6.3, D4723), inline/threaded render parity, 0 idle wakeups, macOS Metal + Linux lavapipe/X11/Wayland + Windows WARP smoke e2e, profile-selfcheck.sh symbols check",
       "status": "PLANNED",
       "verification_tests": []
     },

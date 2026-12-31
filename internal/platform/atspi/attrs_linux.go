@@ -147,13 +147,18 @@ type nodeStateInput struct {
 	isHeaderRow     bool
 }
 
+func setStateBit(mask *[2]uint32, s State) {
+	if s == 0 || s >= 64 {
+		return
+	}
+	mask[s/32] |= 1 << (s % 32)
+}
+
 func buildStates(in nodeStateInput) [2]uint32 {
 	n := in.node
-	var states [24]State
-	count := 0
+	var mask [2]uint32
 	add := func(s State) {
-		states[count] = s
-		count++
+		setStateBit(&mask, s)
 	}
 	add(StateVisible)
 	if in.showing {
@@ -167,8 +172,11 @@ func buildStates(in nodeStateInput) [2]uint32 {
 	if readOnly {
 		add(StateReadOnly)
 	}
-	if axplan.IsTextFieldLike(n) && !n.Disabled && !readOnly {
-		add(StateEditable)
+	if axplan.IsTextFieldLike(n) {
+		add(StateSelectableText)
+		if !n.Disabled && !readOnly {
+			add(StateEditable)
+		}
 	}
 	if in.isRoot && in.winFocused {
 		add(StateActive)
@@ -222,33 +230,31 @@ func buildStates(in nodeStateInput) [2]uint32 {
 	if !in.isHeaderRow && n.Selected {
 		add(StateSelected)
 	}
-	buf := states[:count]
-	buf = appendCheckedStates(buf, n)
-	return StateBitmask(buf...)
+	addCheckedStates(&mask, n)
+	return mask
 }
 
-func appendCheckedStates(states []State, n *platform.AXNode) []State {
+func addCheckedStates(mask *[2]uint32, n *platform.AXNode) {
 	checked := axplan.NormalizeChecked(n.Role, n.Checked)
 	if checked < 0 {
-		return states
+		return
 	}
 	if n.Role == "button" {
 		switch checked {
 		case 1:
-			return append(states, StatePressed)
+			setStateBit(mask, StatePressed)
 		case 2:
-			return append(states, StateIndeterminate)
+			setStateBit(mask, StateIndeterminate)
 		}
-		return states
+		return
 	}
-	states = append(states, StateCheckable)
+	setStateBit(mask, StateCheckable)
 	if checked == 1 {
-		return append(states, StateChecked)
+		setStateBit(mask, StateChecked)
 	}
 	if checked == 2 && n.Role != "switch" && n.Role != "radio" && n.Role != "menuitemradio" {
-		return append(states, StateIndeterminate)
+		setStateBit(mask, StateIndeterminate)
 	}
-	return states
 }
 
 func buildAttrs(n *platform.AXNode, xmlRole string, pctx treeParentCtx, nodeLive liveContext) []attrKV {

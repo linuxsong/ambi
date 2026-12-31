@@ -128,6 +128,8 @@ func (n *effectNode) dispose() {
 	n.env = nil
 	if cleanup := n.cleanup; cleanup != nil {
 		n.cleanup = nil
+		tok := pushActiveUIApp(n.app)
+		defer popActiveUIApp(tok)
 		cleanup()
 	}
 }
@@ -356,12 +358,9 @@ func validateScopeRegistration(scope Scope, op string) *App {
 		return ic.app
 	}
 	if cx, ok := scope.(*Cx); ok {
-		app := cx.app
+		app := cx.effectiveApp()
 		var p *framePipeline
 		if cx.win != nil {
-			if app == nil {
-				app = cx.win.app
-			}
 			p = cx.win.pipeline
 		}
 		checkWindowStateWriteAllowed(app, p, op)
@@ -497,7 +496,7 @@ func (p *propsSlot[P]) Get(rc ReadContext) P {
 		return zero
 	}
 	readSourceDep(rc, p, "propsSlot.Get")
-	_, vrc, _, _ := inspectReadContext(rc)
+	_, vrc, _, _, _ := inspectReadContext(rc)
 	if vrc == nil && p.src.ownerApp != nil && p.src.ownerApp.isVerifyReadOnly() {
 		vrc = p.src.ownerApp.verifyCtx
 	}

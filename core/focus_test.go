@@ -892,3 +892,609 @@ func TestFocusRingGeometryAndThemeLinkage(t *testing.T) {
 		t.Fatalf("expected only child quad when Theme.Focus alpha=0, got %d", len(sc2.Quads))
 	}
 }
+
+func TestFocusRingStyleSuppressesRingInkAndPrivateRedaction(t *testing.T) {
+	t.Parallel()
+
+	hideRing := NewState(true)
+	overrideShow := NewState(false)
+	boxRef := NewRef()
+	edState := NewTextFieldState("secret")
+	edHide := NewState(false)
+	edRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                240,
+		Height:               160,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			styles := []Style{NewStyle().Width(100).Height(30).Background(ColorSurface).Build()}
+			if hideRing.Get(cx) {
+				styles = append(styles, NewStyle().FocusRing(FocusRingNone).Build())
+			}
+			if overrideShow.Get(cx) {
+				styles = append(styles, NewStyle().FocusRing(FocusRingAuto).Build())
+			}
+			edStyle := NewStyle().Width(100).Height(30).Build()
+			if edHide.Get(cx) {
+				edStyle = NewStyle().Width(100).Height(30).FocusRing(FocusRingNone).Build()
+			}
+			return Column(
+				Div().ID("box").Ref(boxRef).Focusable(true).Private().Style(styles...),
+				EditableText(EditableTextSpec{State: edState}).ID("ed").Ref(edRef).Style(edStyle),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	// Keyboard Tab focuses "box" and turns focusVisible=true.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
+	hc.Frame()
+	tree := hc.win.pipeline.tree
+	boxNode := tree.arena.resolve(boxRef.NodeID())
+	if boxNode == nil || boxNode.flags&flagHasFocus == 0 || !hc.win.focus.focusVisible {
+		t.Fatalf("box must stay focusable with FocusRing(false): node=%v focusVisible=%v", boxNode, hc.win.focus.focusVisible)
+	}
+	if boxNode.inkBounds != boxNode.bounds {
+		t.Fatalf("FocusRing(false) expanded inkBounds: ink=%+v bounds=%+v", boxNode.inkBounds, boxNode.bounds)
+	}
+	scHidden := hc.win.pipeline.render.presentedScene()
+	wantExpanded := toSceneRect(expandRect(boxNode.bounds, focusRingWidth))
+	for _, q := range scHidden.Quads {
+		if q.Bounds == wantExpanded {
+			t.Fatalf("FocusRing(false) emitted expanded focus-ring or private mask quad: %+v", q)
+		}
+	}
+
+	// Override with FocusRing(true): restores ring quad, expanded inkBounds, and private rounded mask quad.
+	overrideShow.Set(true)
+	hc.Frame()
+	if boxNode.inkBounds == boxNode.bounds {
+		t.Fatalf("FocusRing(true) override did not expand inkBounds: %+v", boxNode.inkBounds)
+	}
+	scShown := hc.win.pipeline.render.presentedScene()
+	foundRingQuad := false
+	foundPrivateMaskQuad := false
+	for _, q := range scShown.Quads {
+		if q.Bounds == wantExpanded && q.BorderWidth == focusRingWidth {
+			foundRingQuad = true
+		}
+		if q.Bounds == wantExpanded && q.BorderWidth == 0 && q.Fill == (scene.Color{}) {
+			foundPrivateMaskQuad = true
+		}
+	}
+	if !foundRingQuad || !foundPrivateMaskQuad {
+		t.Fatalf("FocusRing(true) override missing ring/private mask quads: ring=%v mask=%v", foundRingQuad, foundPrivateMaskQuad)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after FocusRing toggle failed: %v", err)
+	}
+
+	// Tab moves to EditableText: default has focus ring, explicit FocusRing(false) suppresses it.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
+	hc.Frame()
+	edNode := tree.arena.resolve(edRef.NodeID())
+	if edNode == nil || edNode.flags&flagHasFocus == 0 {
+		t.Fatal("Tab did not advance focus from FocusRing(false) node to EditableText")
+	}
+	if !focusRingVisibleFor(tree, hc.win.focus.nodeID, hc.win.focus.focusVisible, edNode, hc.app.Theme()) {
+		t.Fatal("EditableText must show focus ring by default")
+	}
+	edHide.Set(true)
+	hc.Frame()
+	if focusRingVisibleFor(tree, hc.win.focus.nodeID, hc.win.focus.focusVisible, edNode, hc.app.Theme()) {
+		t.Fatal("EditableText with FocusRing(FocusRingNone) must hide focus ring")
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after EditableText FocusRing(false) failed: %v", err)
+	}
+}
+
+func TestDivExcludeFocusSubtreeAndModalIsolation(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	exclude := NewState(false)
+	showModal := NewState(false)
+	showNonModal := NewState(true)
+	compTick := NewState(0)
+	compBg := NewComputed(func(rc ReadContext) Color {
+		_ = compTick.Get(rc)
+		return RGB(0x222222)
+	})
+	paintStyleCalls := 0
+
+	btnOuterRef := NewRef()
+	btnInnerRef := NewRef()
+	btnDeepRef := NewRef()
+	btnModalRef := NewRef()
+	btnNonModalRef := NewRef()
+	paintExHostRef := NewRef()
+	paintDeepRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                260,
+		Height:               240,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			ex := exclude.Get(cx)
+			var modalContent, nonModalContent func(*Cx) Element
+			if showModal.Get(cx) {
+				modalContent = func(*Cx) Element {
+					return Div().ID("modal-btn").Ref(btnModalRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+				}
+			}
+			if showNonModal.Get(cx) {
+				nonModalContent = func(*Cx) Element {
+					return Div().ID("nonmodal-btn").Ref(btnNonModalRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build())
+				}
+			}
+			return Column(
+				Div().ID("outer-btn").Ref(btnOuterRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+				Column(
+					Div().ID("inner-btn").Ref(btnInnerRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					Div().ID("deep-wrap").Style(NewStyle().Width(80).Height(40).Build()).Child(
+						Div().ID("deep-btn").Ref(btnDeepRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+					Overlay(OverlaySpec{
+						Position: &Point{X: 140, Y: 10},
+						Content:  nonModalContent,
+					}),
+					Overlay(OverlaySpec{
+						Modal:   true,
+						Content: modalContent,
+					}),
+				).ID("ex-host").ExcludeFocus(ex).Style(NewStyle().Width(120).Height(120).Build()),
+				// Independent paintSub host outside ex-host so inCtx.focusExcluded is false while
+				// outCtx.focusExcluded becomes true when ex==true (100% mutation-proof short-circuit test).
+				Div().ID("paint-ex-host").Ref(paintExHostRef).ExcludeFocus(ex).
+					Style(NewStyle().Width(80).Height(40).Build()).
+					Paint(PaintBindings{
+						Background: compBg,
+						Style: func(_ FrameClock, _ *PaintStyleBuilder) {
+							if !app.isVerifyReadOnly() {
+								paintStyleCalls++
+							}
+						},
+					}).
+					Child(
+						Div().ID("paint-deep-btn").Ref(paintDeepRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+			)
+		}),
+	})
+	defer hc.Close()
+	if paintStyleCalls < 1 {
+		t.Fatalf("expected initial frame to run PaintBindings.Style at least once, got %d", paintStyleCalls)
+	}
+
+	tree := hc.win.pipeline.tree
+	// Focus inner-btn first, then enable ExcludeFocus(true) -> focus migrates away,
+	// inner/deep/non-modal are excluded from tab stops, Ref.Focus, and semActFocus.
+	hc.win.requestFocusRef(btnInnerRef)
+	hc.Frame()
+	if hc.win.focus.nodeID != btnInnerRef.NodeID() {
+		t.Fatal("initial focus on inner-btn failed")
+	}
+
+	exclude.Set(true)
+	hc.Frame()
+	if hc.win.focus.nodeID == btnInnerRef.NodeID() {
+		t.Fatal("ExcludeFocus(true) must evict focus from excluded subtree")
+	}
+	stops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(stops) != 1 || stops[0] != btnOuterRef.NodeID() {
+		t.Fatalf("tab stops with ExcludeFocus(true) = %v, want only [outer=%d]", stops, btnOuterRef.NodeID())
+	}
+	if hc.win.performSemanticAction("deep-btn", "focus", "") {
+		t.Fatal("semActFocus must reject focus-excluded node")
+	}
+	hc.win.requestFocusRef(btnDeepRef)
+	hc.Frame()
+	if hc.win.focus.nodeID == btnDeepRef.NodeID() {
+		t.Fatal("programmatic Ref.Focus must reject focus-excluded node")
+	}
+
+	// Hit paintSub short-circuit (resolveDynamicNodeStyle -> inheritFromCleanNode) on paint-ex-host
+	// where inCtx.focusExcluded == false -> outCtx.focusExcluded == true, forcing paint-deep-btn
+	// to re-resolve and actively consume outCtx while proving evalPaintBindings did NOT re-run.
+	pNode := tree.arena.resolve(paintExHostRef.NodeID())
+	if pNode == nil || pNode.cold == nil || pNode.cold.dynStyle == nil || pNode.cold.dynStyle.paintSub == nil {
+		t.Fatalf("expected paint-ex-host paintSub node, got %+v", pNode)
+	}
+	paintDeepNode := tree.arena.resolve(paintDeepRef.NodeID())
+	if paintDeepNode == nil {
+		t.Fatal("expected paint-deep-btn node")
+	}
+	beforeCalls := paintStyleCalls
+	paintDeepNode.flags &^= flagFocusExcluded
+	tree.markDirty(paintDeepNode, dirtyStyle)
+	pNode.cold.dynStyle.paintSub.state = computedCheck
+	tree.markDirty(pNode, dirtyStyle)
+	hc.Frame()
+	if pNode.cold.dynStyle.paintSub.state != computedClean {
+		t.Fatalf("expected paintSub short-circuit to settle computedClean, got %v", pNode.cold.dynStyle.paintSub.state)
+	}
+	if paintStyleCalls != beforeCalls {
+		t.Fatalf("paintSub short-circuit unexpectedly fell back to full evalPaintBindings: calls %d -> %d", beforeCalls, paintStyleCalls)
+	}
+	if paintDeepNode.flags&flagFocusExcluded == 0 {
+		t.Fatal("paintSub short-circuit dropped inherited focusExcluded")
+	}
+	if hc.win.performSemanticAction("paint-deep-btn", "focus", "") {
+		t.Fatal("semActFocus must reject focus-excluded paint-deep-btn after paintSub short-circuit")
+	}
+
+	// Modal overlay inside ExcludeFocus(true) host is isolated and focusable!
+	showModal.Set(true)
+	hc.Frame()
+	modalStops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(modalStops) != 1 || modalStops[0] != btnModalRef.NodeID() {
+		t.Fatalf("modal inside ExcludeFocus host tab stops = %v, want [modal=%d]", modalStops, btnModalRef.NodeID())
+	}
+	hc.win.requestFocusRef(btnModalRef)
+	hc.Settle()
+	if hc.win.focus.nodeID != btnModalRef.NodeID() {
+		t.Fatal("modal button inside ExcludeFocus host must be focusable")
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental with ExcludeFocus + Modal failed: %v", err)
+	}
+
+	// Close modal, re-enable focus -> all buttons return to tab stops.
+	showModal.Set(false)
+	exclude.Set(false)
+	hc.Settle()
+	restoredStops := collectAllTabStops(tree, tree.rootNode(), nil)
+	if len(restoredStops) != 5 {
+		t.Fatalf("restored tab stops len = %d, want 5 (%v)", len(restoredStops), restoredStops)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after restoring ExcludeFocus failed: %v", err)
+	}
+}
+
+func TestDivExcludeFocusNonModalOverlayDoesNotHijackSameFrameFocusOnOpen(t *testing.T) {
+	t.Parallel()
+
+	showOverlays := NewState(false)
+	normalBtnRef := NewRef()
+	excludedBtnRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                260,
+		Height:               180,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			var normalContent, excludedContent func(*Cx) Element
+			if showOverlays.Get(cx) {
+				normalContent = func(*Cx) Element {
+					return Div().ID("normal-ov-btn").Ref(normalBtnRef).Focusable(true).Style(NewStyle().Width(50).Height(20).Build())
+				}
+				excludedContent = func(*Cx) Element {
+					return Div().ID("excluded-ov-btn").Ref(excludedBtnRef).Focusable(true).Style(NewStyle().Width(50).Height(20).Build())
+				}
+			}
+			return Column(
+				Overlay(OverlaySpec{
+					Position:    &Point{X: 10, Y: 10},
+					FocusOnOpen: true,
+					Content:     normalContent,
+				}),
+				Div(
+					Overlay(OverlaySpec{
+						Position:    &Point{X: 100, Y: 10},
+						FocusOnOpen: true,
+						Content:     excludedContent,
+					}),
+				).ExcludeFocus(true).Style(NewStyle().Width(80).Height(40).Build()),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	showOverlays.Set(true)
+	hc.Frame()
+	if len(hc.win.pipeline.tree.overlays) != 2 {
+		t.Fatalf("expected 2 active overlays, got %d", len(hc.win.pipeline.tree.overlays))
+	}
+	if len(hc.win.focus.overlayStack) != 1 {
+		t.Fatalf("overlayStack len = %d, want 1 (excluded non-modal must not enter stack)", len(hc.win.focus.overlayStack))
+	}
+	if hc.win.focus.nodeID != normalBtnRef.NodeID() {
+		t.Fatalf("focus nodeID = %d, want normal-ov-btn %d", hc.win.focus.nodeID, normalBtnRef.NodeID())
+	}
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestDivExcludeFocusNonModalOverlayClearTriggersFocusOnOpen(t *testing.T) {
+	t.Parallel()
+
+	exclude := NewState(true)
+	mountHost := NewState(true)
+	outerBtnRef := NewRef()
+	ovBtnRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                260,
+		Height:               180,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			var host Element
+			if mountHost.Get(cx) {
+				host = Div(
+					Overlay(OverlaySpec{
+						Position:    &Point{X: 100, Y: 10},
+						FocusOnOpen: true,
+						Content: func(*Cx) Element {
+							return Div().ID("ov-btn").Ref(ovBtnRef).Focusable(true).Style(NewStyle().Width(50).Height(20).Build())
+						},
+					}),
+				).ExcludeFocus(exclude.Get(cx)).Style(NewStyle().Width(80).Height(40).Build())
+			}
+			return Column(
+				Div().ID("outer-btn").Ref(outerBtnRef).Focusable(true).Style(NewStyle().Width(50).Height(20).Build()),
+				host,
+			)
+		}),
+	})
+	defer hc.Close()
+
+	if len(hc.win.pipeline.tree.overlays) != 1 || len(hc.win.focus.overlayStack) != 0 {
+		t.Fatalf("initial active=%d stack=%d, want 1/0", len(hc.win.pipeline.tree.overlays), len(hc.win.focus.overlayStack))
+	}
+	if hc.win.focus.nodeID == ovBtnRef.NodeID() {
+		t.Fatal("excluded non-modal overlay must not trigger FocusOnOpen while ExcludeFocus(true)")
+	}
+
+	exclude.Set(false)
+	hc.Frame()
+	if len(hc.win.focus.overlayStack) != 1 {
+		t.Fatalf("overlayStack len after clearing ExcludeFocus = %d, want 1", len(hc.win.focus.overlayStack))
+	}
+	if hc.win.focus.nodeID != ovBtnRef.NodeID() {
+		t.Fatalf("focus after clearing ExcludeFocus = %d, want ov-btn %d", hc.win.focus.nodeID, ovBtnRef.NodeID())
+	}
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after clearing ExcludeFocus failed: %v", err)
+	}
+
+	// Unmounting the host prunes the dead overlay ID cleanly from overlayStack.
+	mountHost.Set(false)
+	hc.Frame()
+	if len(hc.win.focus.overlayStack) != 0 {
+		t.Fatalf("overlayStack len after unmount = %d, want 0", len(hc.win.focus.overlayStack))
+	}
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after unmount failed: %v", err)
+	}
+}
+
+func TestDivExcludeFocusNonModalOverlaySetPrunesStackRespectingRestoreFocusAndVisibility(t *testing.T) {
+	t.Parallel()
+
+	t.Run("restore_focus_false_recovers_sequential_neighbor_not_trigger", func(t *testing.T) {
+		t.Parallel()
+		exclude := NewState(false)
+		trigRef := NewRef()
+		afterRef := NewRef()
+		ovBtnRef := NewRef()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               180,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				return Column(
+					Div().ID("trig-btn").Ref(trigRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+					Div(
+						Overlay(OverlaySpec{
+							Position:     &Point{X: 120, Y: 10},
+							TriggerRef:   trigRef,
+							FocusOnOpen:  false,
+							RestoreFocus: false,
+							Content: func(*Cx) Element {
+								return Div().ID("ov-btn").Ref(ovBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())
+							},
+						}),
+					).ExcludeFocus(exclude.Get(cx)).Style(NewStyle().Width(80).Height(30).Build()),
+					Div().ID("after-btn").Ref(afterRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		hc.win.requestFocusRef(ovBtnRef)
+		hc.Frame()
+		if hc.win.focus.nodeID != ovBtnRef.NodeID() || len(hc.win.focus.overlayStack) != 1 {
+			t.Fatalf("pre-exclude focus=%d stack=%d, want ovBtn=%d/1", hc.win.focus.nodeID, len(hc.win.focus.overlayStack), ovBtnRef.NodeID())
+		}
+
+		exclude.Set(true)
+		hc.Frame()
+		if len(hc.win.focus.overlayStack) != 0 {
+			t.Fatalf("overlayStack len after ExcludeFocus(true) = %d, want 0", len(hc.win.focus.overlayStack))
+		}
+		if hc.win.focus.nodeID != afterRef.NodeID() {
+			t.Fatalf("RestoreFocus=false fallback focus = %d, want sequential neighbor after-btn %d (not trigger %d)",
+				hc.win.focus.nodeID, afterRef.NodeID(), trigRef.NodeID())
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+
+	t.Run("restore_focus_true_preserves_return_visible_false_after_tab_inside_overlay", func(t *testing.T) {
+		t.Parallel()
+		exclude := NewState(false)
+		showOv := NewState(false)
+		trigRef := NewRef()
+		ovBtn1Ref := NewRef()
+		ovBtn2Ref := NewRef()
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               180,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var ovContent func(*Cx) Element
+				if showOv.Get(cx) {
+					ovContent = func(*Cx) Element {
+						return Column(
+							Div().ID("ov-btn-1").Ref(ovBtn1Ref).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+							Div().ID("ov-btn-2").Ref(ovBtn2Ref).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+						)
+					}
+				}
+				return Column(
+					Div().ID("trig-btn").Ref(trigRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+					Div(
+						Overlay(OverlaySpec{
+							Position:     &Point{X: 120, Y: 10},
+							TriggerRef:   trigRef,
+							FocusOnOpen:  true,
+							RestoreFocus: true,
+							Content:      ovContent,
+						}),
+					).ExcludeFocus(exclude.Get(cx)).Style(NewStyle().Width(80).Height(30).Build()),
+				)
+			}),
+		})
+		defer hc.Close()
+
+		mustMouseDown(hc, 10, 10, PointerButtonPrimary)
+		mustMouseUp(hc, 10, 10, PointerButtonPrimary)
+		hc.Frame()
+		if hc.win.focus.nodeID != trigRef.NodeID() || hc.win.focus.focusVisible {
+			t.Fatalf("pointer focus on trig-btn: node=%d visible=%v, want %d/false",
+				hc.win.focus.nodeID, hc.win.focus.focusVisible, trigRef.NodeID())
+		}
+
+		showOv.Set(true)
+		hc.Frame()
+		if hc.win.focus.nodeID != ovBtn1Ref.NodeID() || len(hc.win.focus.overlayStack) != 1 || hc.win.focus.overlayStack[0].returnVisible {
+			t.Fatalf("overlay open state: focus=%d stack=%+v", hc.win.focus.nodeID, hc.win.focus.overlayStack)
+		}
+
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Frame()
+		if hc.win.focus.nodeID != ovBtn2Ref.NodeID() || !hc.win.focus.focusVisible {
+			t.Fatalf("after Tab inside overlay: focus=%d visible=%v, want %d/true",
+				hc.win.focus.nodeID, hc.win.focus.focusVisible, ovBtn2Ref.NodeID())
+		}
+
+		exclude.Set(true)
+		hc.Frame()
+		if len(hc.win.focus.overlayStack) != 0 {
+			t.Fatalf("overlayStack len after ExcludeFocus(true) = %d, want 0", len(hc.win.focus.overlayStack))
+		}
+		if hc.win.focus.nodeID != trigRef.NodeID() || hc.win.focus.focusVisible {
+			t.Fatalf("RestoreFocus=true after ExcludeFocus(true): focus=%d visible=%v, want trig=%d/false",
+				hc.win.focus.nodeID, hc.win.focus.focusVisible, trigRef.NodeID())
+		}
+		hc.Settle()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental failed: %v", err)
+		}
+	})
+}
+
+func TestDivExcludeFocusModalAttachedOverlayRetainsL4ActionRouting(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	actAppBound := NewAction("ef.modal.attached.app", Mutate)
+	actChainHop := NewAction("ef.modal.attached.hop", Mutate)
+	appHits, hopHits := 0, 0
+	app.On(actAppBound.Handle(func(*Cx) error {
+		appHits++
+		return nil
+	}))
+	if err := app.BindKeys(Key("ctrl-k", actAppBound), Key("ctrl-h", actChainHop)); err != nil {
+		t.Fatalf("BindKeys: %v", err)
+	}
+
+	modalBtnRef := NewRef()
+	exAnchorRef := NewRef()
+	childOvBtnRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                260,
+		Height:               180,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Div(
+			Overlay(OverlaySpec{
+				Modal:       true,
+				FocusOnOpen: true,
+				Content: func(*Cx) Element {
+					return Column(
+						Div().ID("modal-btn").Ref(modalBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+						Div(
+							Overlay(OverlaySpec{
+								Position: &Point{X: 120, Y: 10},
+								Content: func(*Cx) Element {
+									return Div(
+										Div().ID("ex-anchor").Ref(exAnchorRef).Action(actAppBound).Style(NewStyle().Width(40).Height(20).Build()),
+									).On(actChainHop.Handle(func(*Cx) error {
+										hopHits++
+										return nil
+									})).Style(NewStyle().Width(60).Height(30).Build())
+								},
+							}),
+						).ExcludeFocus(true).Style(NewStyle().Width(80).Height(30).Build()),
+						Overlay(OverlaySpec{
+							AnchorRef: exAnchorRef,
+							Content: func(*Cx) Element {
+								return Div().ID("child-ov-btn").Ref(childOvBtnRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build())
+							},
+						}),
+					).Style(NewStyle().Width(100).Height(100).Build())
+				},
+			}),
+		).Style(NewStyle().Width(200).Height(140).Build()),
+	})
+	defer hc.Close()
+
+	if got := len(hc.win.pipeline.tree.overlays); got != 3 {
+		t.Fatalf("active overlays = %d, want 3", got)
+	}
+	if got := len(hc.win.focus.overlayStack); got != 2 {
+		t.Fatalf("overlayStack len = %d, want 2 (modal + non-excluded child, excluding focus-excluded attached overlay)", got)
+	}
+
+	// 1. Focus inside modal: modalScopeHasActionBinding must still see Action binding on focus-excluded attached overlay.
+	hc.win.requestFocusRef(modalBtnRef)
+	hc.Frame()
+	hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+	if appHits != 1 {
+		t.Fatalf("L4 app action via focus-excluded attached overlay binding hits = %d, want 1", appHits)
+	}
+
+	// 2. Focus inside non-excluded child overlay anchored to focus-excluded attached overlay:
+	// dispatchAttachedOverlayChain must still hop through the focus-excluded attached overlay's handler.
+	hc.win.requestFocusRef(childOvBtnRef)
+	hc.Frame()
+	hc.win.sendKey(KeyEvent{Key: "h", Modifiers: ModifierControl})
+	if hopHits != 1 {
+		t.Fatalf("L4 attached overlay chain hop through focus-excluded overlay hits = %d, want 1", hopHits)
+	}
+	hc.Settle()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}

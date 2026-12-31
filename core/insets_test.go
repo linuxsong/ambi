@@ -674,7 +674,7 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			hc.win.pipeline.tree.baseCx().After(0, func(*Cx) { timerRan = true })
 			resolveCalls := 0
 			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
-				if w == hc.win {
+				if w == hc.win.agentWindow() {
 					resolveCalls++
 				}
 			}})
@@ -718,7 +718,7 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 			})
 			resolveCalls := 0
 			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
-				if w == hc.win {
+				if w == hc.win.agentWindow() {
 					resolveCalls++
 				}
 			}})
@@ -769,7 +769,7 @@ func TestApplyInsetsRaceFreeGuardsMultiWinAndDrainCloseGuard(t *testing.T) {
 
 			resolveCalls := 0
 			unreg, err := (&appBridgeHandle{app: app}).AttachAgentHook(testResolveHook{onResolve: func(w any) {
-				if w == hc.win {
+				if w == hc.win.agentWindow() {
 					resolveCalls++
 				}
 			}})
@@ -1156,6 +1156,6 @@ func TestCloseWindowEnvEarlyZeroReadSourceAndBareWindowSilent(t *testing.T) {
 		}
 
 		// Direct guard check on notifyClosedWindowEnv nil/empty no-op.
-		notifyClosedWindowEnv(nil, nil, false, false, false)
+		notifyClosedWindowEnv(nil, nil, false, false, false, false, false)
 	})
 }

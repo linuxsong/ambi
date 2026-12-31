@@ -417,6 +417,11 @@ func (cx *Cx) Handle() *Handle {
 	if app == nil && cx.win != nil {
 		app = cx.win.app
 	}
+	if cx.liveness != nil {
+		checkTransientCtxAppSafe(app, "Cx.Handle")
+		checkNotDisposing(app, "Cx.Handle")
+		return &Handle{}
+	}
 	checkNotDisposing(app, "Cx.Handle")
 	if cx.offline != nil || (app != nil && app.isVerifyReadOnly()) {
 		return &Handle{}
@@ -568,6 +573,15 @@ func (t TaskContext) UpdateLatest(fn func(cx *Cx)) bool {
 }
 
 func resolveAsyncOwner(cx *Cx, w *Window) (NodeID, *componentSlot, bool) {
+	if cx == nil {
+		return 0, nil, false
+	}
+	if cx.liveness != nil {
+		if cx.isExpired() {
+			checkTransientCtxAppSafe(cx.effectiveApp(), "Cx.Async")
+		}
+		return 0, nil, false
+	}
 	if cx.scope == nil {
 		return 0, nil, true
 	}
@@ -640,6 +654,10 @@ func (cx *Cx) Task(key string, work func(ctx TaskContext) func(cx *Cx)) {
 			app = cx.win.app
 		}
 		p = cx.win.pipeline
+	}
+	if cx.isExpired() {
+		checkTransientCtxAppSafe(app, "Cx.Task")
+		return
 	}
 	checkWindowStateWriteAllowed(app, p, "Cx.Task")
 	if cx.offline != nil {

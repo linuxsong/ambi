@@ -107,7 +107,9 @@ type window struct {
 	panel         *trayPanel
 	options       platform.WindowOptions
 	title         string
-	textInput     *platform.TextInput
+	textInput     platform.TextInput
+	hasTextInput  bool
+	textWindowRev uint64 // monotonic revision for semantic text-input changes, hide, or close (never seat enter/leave)
 	accessibility *windowAccessibility
 	webHosts      *linuxwpe.WindowHosts
 
@@ -1311,6 +1313,7 @@ func (w *window) activateSurface() {
 		}
 		if w.acceptsVisibleInput() {
 			w.applyCursorForSeats()
+			w.syncTextInputForSeats()
 		}
 	}
 	w.requestActivation()
@@ -1523,13 +1526,10 @@ func (w *window) retire() {
 }
 
 func (w *window) Close() {
-	if w.closed || w.p.ffiTripped() {
+	if w.closed {
 		return
 	}
 	w.retire()
-	if w.p.ffiTripped() {
-		return
-	}
 	w.handler.Closed()
 	w.destroyPending = true
 	w.p.trackPendingDestroy(w)
@@ -1539,7 +1539,7 @@ func (w *window) Close() {
 // HoldDestroy implements platform.DeferredDestroy. Must be called on the UI
 // thread; the returned release function may be called from any goroutine.
 func (w *window) HoldDestroy() func() {
-	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() || w.p.ffiTripped() {
+	if w.destroyed || w.p.isShuttingDown() || w.p.renderAbandoned.Load() {
 		return nil
 	}
 	w.destroyHolds.Add(1)
@@ -1560,7 +1560,7 @@ func (w *window) finishDestroy() {
 	if w.destroyed || !w.destroyPending || w.destroyHolds.Load() != 0 {
 		return
 	}
-	if !w.p.renderAbandoned.Load() && !w.p.isAbandoning() && !w.p.ffiTripped() &&
+	if !w.p.renderAbandoned.Load() && !w.p.isAbandoning() &&
 		w.p.isShuttingDown() && w.p.activeDestroyHolds.Load() > 0 {
 		// Keep w queued in pendingDestroys while sibling holds are still active
 		// so shutdown's final FlushPendingDestroys can still destroy its native
@@ -1610,8 +1610,7 @@ func (w *window) destroyObjects() {
 		}
 	}
 }
-func (*window) CommitsCompositionOnBlur() bool { return false }
-func (*window) SetKeyCapture(bool)             {}
+func (*window) SetKeyCapture(bool) {}
 
 func (w *window) StandardTitleBarHeight() float32 {
 	if w.panel == nil && w.current.csd && !w.current.fullscreen {

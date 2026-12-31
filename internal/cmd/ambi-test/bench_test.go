@@ -897,6 +897,7 @@ func TestSummarizeBenchTiming(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			status, lines := summarizeBenchTiming(
 				tc.timingFails, tc.timingNoises, tc.timingNotes,
 				tc.allocNotes, tc.copyWarnings, tc.timingBlocked, tc.noisePct,
@@ -1785,7 +1786,8 @@ echo "mock benchstat"
 
 	// 1. Active LOCK_EX + HeavyWorkloads non-empty + AMBI_TEST_BENCH_WAIT=10m + AMBI_TEST_LOCK_WAIT=0
 	// must fail immediately with 0 sleeps (never stalling inside waitQuiet) and report holder details.
-	cmd, holderPID := startLockHelperProcess(t, lockPath, "profile-overhead", 30*time.Second)
+	exHelper := startControlledLockHelper(t, lockPath, "exclusive", "profile-overhead")
+	holderPID := exHelper.cmd.Process.Pid
 
 	for _, tc := range []struct {
 		name  string
@@ -1840,14 +1842,15 @@ echo "mock benchstat"
 			}
 		})
 	}
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
+	if err := exHelper.wait(); err != nil {
+		t.Fatalf("exclusive lock helper exited with error: %v", err)
+	}
 
 	// 2. Concurrent LOCK_SH: while another process holds LOCK_SH, an alloc-only run
 	// also takes LOCK_SH without blocking and succeeds (rc=2), while a timing run
 	// with HeavyWorkloads/OtherBenchmarks non-empty, AMBI_TEST_BENCH_WAIT=10m, and
 	// AMBI_TEST_LOCK_WAIT=0 must detect LOCK_SH before waitQuiet and fail fast with 0 sleeps (rc=1).
-	shCmd, _ := startLockHelperProcessWithMode(t, lockPath, "shared", "alloc-only", 30*time.Second, "LOCKED")
+	shHelper := startControlledLockHelper(t, lockPath, "shared", "alloc-only")
 	{
 		outDirAlloc := filepath.Join(tmp, "out-concurrent-sh")
 		cfg, err := LoadConfig(DefaultManifest(), []string{
@@ -1966,8 +1969,9 @@ echo "mock benchstat"
 			t.Fatalf("downgraded alloc-only PASS count = %d, want 1 (AllocRounds)\n%s", gotN, string(baseData))
 		}
 	}
-	_ = shCmd.Process.Kill()
-	_ = shCmd.Wait()
+	if err := shHelper.wait(); err != nil {
+		t.Fatalf("shared lock helper exited with error: %v", err)
+	}
 
 	// 4. Alloc-only run with AMBI_TEST_LOCK_WAIT=5s waits for active LOCK_EX release and succeeds (rc=2).
 	helper := startControlledLockHelper(t, lockPath, "exclusive", "bench")

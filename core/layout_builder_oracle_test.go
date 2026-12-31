@@ -844,13 +844,13 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		).ID("fatal-eb")
 		pipe.runSyncFrame(fatalRoot, 100, 80, 1)
 		bn := findNodeByID(tree.rootNode(), "fatal-eb")
-		if err := pipe.recoverBoundaryTx(bn, errors.New("orig-err"), app.Theme(), tree.effectiveLayoutDir(), seedMainOnly, nil, nil, faultModalCaptureCtx{}); err != nil {
+		if err := pipe.recoverBoundaryTx(bn, errors.New("orig-err"), app.Theme(), tree.effectiveLayoutDir(), nil, nil); err != nil {
 			t.Fatalf("recoverBoundaryTx: %v", err)
 		}
-		_ = pipe.runStylePhaseScoped(tree.rootNode(), bn, app.Theme(), tree.effectiveLayoutDir(), false, seedMainOnly, nil)
+		_ = pipe.runStylePhaseScoped(tree.rootNode(), bn, app.Theme(), tree.effectiveLayoutDir(), false, nil)
 		// Exceed layout depth or inject layout error via invalid scale/NaN-free tree error -> test via direct layout err.
 		tree.layout.SetStyle(layout.NodeID(999999), layout.DefaultStyle())
-		_, _, fbErr := pipe.computeFallbackLayoutScoped(bn, Rect{Width: 60, Height: 40}, 1, seedMainOnly, nil)
+		_, _, fbErr := pipe.computeFallbackLayoutScoped(bn, Rect{Width: 60, Height: 40}, 1, nil)
 		if fbErr == nil {
 			t.Fatal("expected fatal compErr wrapped as double error")
 		}
@@ -1689,7 +1689,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		hc := newLBHeadless(t, root, 240, 160, true)
 		tree := hc.win.pipeline.tree
 		healthyNode := findNodeByID(tree.rootNode(), "healthy-sib")
-		extHostID := nodeGlobalKeyHostID(healthyNode)
+		extHostID := nodeDeferredHostID(healthyNode)
 
 		hc.Run(func(any) {
 			boomStyle.Set(true)
@@ -2627,7 +2627,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		}
 	})
 
-	t.Run("lbScratch retains at cap=64 and drops at cap=65 slow path", func(t *testing.T) {
+	t.Run("LB wave scratch retains at cap=64 and drops at cap=65 slow path", func(t *testing.T) {
 		makeWaveAndOwnershipRoot := func(count int) Element {
 			items := make([]Element, 0, count*2)
 			for idx := range count {
@@ -2657,26 +2657,24 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		}
 
 		hc32 := newLBHeadless(t, makeWaveAndOwnershipRoot(32), 200, 2000, false)
-		sc32 := &hc32.win.pipeline.lbScratch
-		if sc32.wave == nil || cap(sc32.wave) > lbScratchRetainCap {
+		sc32 := &hc32.win.pipeline.lb
+		if sc32.wave == nil || cap(sc32.wave) > lbWaveScratchRetainCap {
 			t.Fatalf("count=32 should retain wave slice (non-nil, cap<=64): nil=%v cap=%d", sc32.wave == nil, cap(sc32.wave))
 		}
 
 		hc64 := newLBHeadless(t, makeWaveAndOwnershipRoot(64), 200, 2000, false)
-		sc64 := &hc64.win.pipeline.lbScratch
-		if sc64.extGKs == nil || sc64.extRefs == nil || sc64.extOverflowStates == nil ||
-			sc64.extTextStates == nil || sc64.extScrollControllers == nil || sc64.waveSet == nil {
-			t.Fatal("len=64 should retain all scratch maps")
+		sc64 := &hc64.win.pipeline.lb
+		if sc64.waveSet == nil {
+			t.Fatal("len=64 should retain the wave set")
 		}
 
 		hc65 := newLBHeadless(t, makeWaveAndOwnershipRoot(65), 200, 2000, false)
-		sc65 := &hc65.win.pipeline.lbScratch
+		sc65 := &hc65.win.pipeline.lb
 		if sc65.wave != nil {
 			t.Fatalf("cap=65 must drop wave slice to nil: cap=%d", cap(sc65.wave))
 		}
-		if sc65.waveSet != nil || sc65.extGKs != nil || sc65.extRefs != nil ||
-			sc65.extOverflowStates != nil || sc65.extTextStates != nil || sc65.extScrollControllers != nil {
-			t.Fatal("cap=65 slow path must drop all scratch maps to nil")
+		if sc65.waveSet != nil {
+			t.Fatal("cap=65 slow path must drop the wave set to nil")
 		}
 	})
 }

@@ -1,5 +1,14 @@
 package core
 
+type divFlag uint8
+
+const (
+	divFlagInteractionScope   divFlag = 1 << iota // bit 0 -> flagInteractionScope (bit 23)
+	divFlagInheritInteraction                     // bit 1 -> flagInheritInteraction (bit 24)
+	divFlagBlockActivation                        // bit 2 -> flagBlockActivation (bit 25)
+	divFlagExcludeFocus                           // bit 3 -> flagOwnFocusExcluded (bit 26)
+)
+
 // DivElement describes a flex or grid container node produced by Div, Row, Column, or Grid.
 type DivElement struct {
 	children  []Element
@@ -14,6 +23,7 @@ type DivElement struct {
 	private   bool
 	disabled  bool
 	focusable bool
+	flags     divFlag
 	interact  *divInteract
 }
 
@@ -109,6 +119,42 @@ func (d *DivElement) Focusable(v bool) *DivElement {
 	}
 	d.focusable = v
 	return d
+}
+
+func (d *DivElement) setDivFlag(bit divFlag, v bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if v {
+		d.flags |= bit
+	} else {
+		d.flags &^= bit
+	}
+	return d
+}
+
+// InteractionScope publishes this container's effective interaction flags
+// (hover/focus/active/dragging) to descendants opting in via InheritInteractionState.
+func (d *DivElement) InteractionScope(v bool) *DivElement {
+	return d.setDivFlag(divFlagInteractionScope, v)
+}
+
+// InheritInteractionState merges the enclosing InteractionScope's effective
+// interaction flags into this container's dynamic state style resolution.
+func (d *DivElement) InheritInteractionState(v bool) *DivElement {
+	return d.setDivFlag(divFlagInheritInteraction, v)
+}
+
+// BlockActivation stops click, keyboard L2, and semantic activate/toggle
+// triggers on this container without blocking focus, hover, or context menus.
+func (d *DivElement) BlockActivation(v bool) *DivElement {
+	return d.setDivFlag(divFlagBlockActivation, v)
+}
+
+// ExcludeFocus excludes this container and its descendants (except modal
+// overlays) from keyboard focus traversal, programmatic focus, and semActFocus.
+func (d *DivElement) ExcludeFocus(v bool) *DivElement {
+	return d.setDivFlag(divFlagExcludeFocus, v)
 }
 
 func (d *DivElement) ensureInteract() *divInteract {
@@ -214,6 +260,67 @@ func (d *DivElement) OnKeyDown(fn KeyHandler) *DivElement {
 	return d
 }
 
+// OnFocus sets the focus-gained callback for this container; passing nil clears it.
+func (d *DivElement) OnFocus(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onFocus = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnBlur sets the focus-lost callback for this container; passing nil clears it.
+// Disabling or unmounting the node while focused suppresses OnBlur.
+func (d *DivElement) OnBlur(fn func(cx *Cx)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onBlur = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnTextInput sets the committed text input callback for this container; passing nil clears it.
+func (d *DivElement) OnTextInput(fn func(cx *Cx, text string)) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onTextInput = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
+// OnPaste sets the paste event callback for this container; passing nil clears it.
+func (d *DivElement) OnPaste(fn func(cx *Cx, ev PasteEvent) bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().onPaste = fn
+	if fn == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
 // OnWheel sets the wheel event callback for this container; passing nil clears it.
 func (d *DivElement) OnWheel(fn WheelHandler) *DivElement {
 	if d == nil {
@@ -226,6 +333,85 @@ func (d *DivElement) OnWheel(fn WheelHandler) *DivElement {
 	if fn == nil {
 		d.pruneInteract()
 	}
+	return d
+}
+
+func (d *DivElement) ensureExtDnd() *externalDnDSpec {
+	di := d.ensureInteract()
+	if di.extDnd == nil {
+		di.extDnd = &externalDnDSpec{}
+	}
+	return di.extDnd
+}
+
+func (d *DivElement) pruneExtDnd() {
+	if d.interact != nil && d.interact.extDnd != nil && d.interact.extDnd.isEmpty() {
+		d.interact.extDnd = nil
+	}
+	d.pruneInteract()
+}
+
+// OnExternalDrop registers an inbound external drop handler for the accepted formats.
+// Returning true transfers ownership of e.Data.Files to the caller; returning false
+// or panicking closes e.Data.Files and reports DropNone back to the host OS.
+// Passing nil clears the handler and accepted formats.
+func (d *DivElement) OnExternalDrop(accept DataFormat, fn func(cx *Cx, e ExternalDropEvent) bool) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.accept = 0
+			d.interact.extDnd.onDrop = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	ext := d.ensureExtDnd()
+	ext.accept = accept
+	ext.onDrop = fn
+	return d
+}
+
+// OnExternalDragOver registers an inbound external hover negotiation and Leave callback.
+// Passing nil clears the callback.
+func (d *DivElement) OnExternalDragOver(fn func(cx *Cx, e ExternalDropEvent) DropOperation) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if fn == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.onDragOver = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	d.ensureExtDnd().onDragOver = fn
+	return d
+}
+
+// ExternalDraggable marks this container as an outbound OS drag source.
+// Returned DataPackage files are Framework-Owned until the OS drag session finishes
+// (or App closes), then closed before onEnd runs. Passing nil provider clears both
+// provider and onEnd. Cannot be combined with OnDrag on the same node.
+func (d *DivElement) ExternalDraggable(
+	provider func(cx *Cx) (DataPackage, DropOperation),
+	onEnd func(cx *Cx, chosen DropOperation),
+) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if provider == nil {
+		if d.interact != nil && d.interact.extDnd != nil {
+			d.interact.extDnd.dragProvider = nil
+			d.interact.extDnd.dragOnEnd = nil
+			d.pruneExtDnd()
+		}
+		return d
+	}
+	ext := d.ensureExtDnd()
+	ext.dragProvider = provider
+	ext.dragOnEnd = onEnd
 	return d
 }
 
@@ -454,3 +640,23 @@ var (
 	_ Element      = (*DivElement)(nil)
 	_ nilCheckable = (*DivElement)(nil)
 )
+
+// DeclareAction registers desc in the window/App action catalog while this
+// container is mounted and visible, without wiring click, keyboard, modal,
+// press, or semantic activate capabilities. Passing nil or an unnamed
+// descriptor clears any earlier DeclareAction on this builder.
+func (d *DivElement) DeclareAction(desc ActionDescriptor) *DivElement {
+	if d == nil {
+		return nil
+	}
+	meta := actionDescriptorMeta(desc)
+	if meta == nil {
+		if d.interact != nil {
+			d.interact.declaredAction = nil
+			d.pruneInteract()
+		}
+		return d
+	}
+	d.ensureInteract().declaredAction = meta
+	return d
+}

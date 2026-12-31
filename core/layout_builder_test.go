@@ -557,7 +557,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		if sibA == nil {
 			t.Fatal("sibling A must stay alive after sibling B rollback")
 		}
-		if gotID := hc1.win.pipeline.tree.globalKeys[scopedGlobalKey{hostID: nodeGlobalKeyHostID(sibA), key: gkSibling}]; gotID != sibA.id {
+		if gotID := hc1.win.pipeline.tree.globalKeys[scopedGlobalKey{hostID: nodeDeferredHostID(sibA), key: gkSibling}]; gotID != sibA.id {
 			t.Fatalf("sibling A GlobalKey mapping corrupted after rollback: got %v, want %v", gotID, sibA.id)
 		}
 
@@ -635,7 +635,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		if ovLBA == nil {
 			t.Fatal("ov-lb-a must stay alive after ov-lb-b rollback")
 		}
-		if got := hc3.win.pipeline.tree.globalKeys[scopedGlobalKey{hostID: nodeGlobalKeyHostID(ovLBA), key: gkOvDup}]; got != ovLBA.id {
+		if got := hc3.win.pipeline.tree.globalKeys[scopedGlobalKey{hostID: nodeDeferredHostID(ovLBA), key: gkOvDup}]; got != ovLBA.id {
 			t.Fatalf("ov-lb-a GlobalKey mapping corrupted after rollback: got %v, want %v", got, ovLBA.id)
 		}
 		if _, err := hc3.Inspect("ov2-owner"); err != nil {
@@ -643,7 +643,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("stagedGKDeletes masking when key-matched child drops GK and sibling claims it in same LB build", func(t *testing.T) {
+	t.Run("frame handle index drops a key-matched child when it loses its GK", func(t *testing.T) {
 		gk := NewGlobalKey()
 		root := LayoutBuilder(func(_ *Cx, c BoxConstraints) Element {
 			if c.MaxWidth >= 300 {
@@ -652,7 +652,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 					Div().Key("other").ID("other-box").Style(NewStyle().Width(40).Height(20).Build()),
 				).Style(NewStyle().Width(c.MaxWidth).Height(40).Build())
 			}
-			// Unmount GK node on resize so finalizeDetached -> stageOrDeleteGlobalKey -> commitStagedGlobalKeys runs end-to-end.
+			// Unmount the GK node on resize so the frame handle index drops it.
 			return Row(
 				Div().Key("holder").ID("dropped-holder").Style(NewStyle().Width(40).Height(20).Build()),
 			).Style(NewStyle().Width(c.MaxWidth).Height(40).Build())
@@ -664,47 +664,19 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		if first == nil {
 			t.Fatal("missing first-holder")
 		}
-		sgk := scopedGlobalKey{hostID: nodeGlobalKeyHostID(first), key: gk}
+		sgk := scopedGlobalKey{hostID: nodeDeferredHostID(first), key: gk}
 		if got := tree.globalKeys[sgk]; got != first.id {
 			t.Fatalf("initial globalKeys[%+v] = %v, want %v", sgk, got, first.id)
 		}
 
-		// Verify 3-step lookupGlobalKey precedence (stagedGKUpserts -> stagedGKDeletes mask -> t.globalKeys)
-		// and rollbackStagedGlobalKeys restoration without mutating t.globalKeys.
-		probeSt := newPhase1State(tree)
-		probeSt.deferGlobalKeyCommits = true
-		mark := len(probeSt.stagedGKLog)
-		tree.stageOrDeleteGlobalKey(probeSt, sgk, first.id)
-		if id, ok := tree.lookupGlobalKey(probeSt, sgk); ok || id != 0 {
-			t.Fatalf("stagedGKDeletes must mask t.globalKeys: got (%v, %v), want (0, false)", id, ok)
-		}
-		if got := tree.globalKeys[sgk]; got != first.id {
-			t.Fatalf("stageOrDeleteGlobalKey mutated live t.globalKeys before commit: got %v, want %v", got, first.id)
-		}
-		// Upsert overrides staged delete; rollback restores the delete mask and then original lookup.
-		fakeID := first.id + 100
-		mark2 := len(probeSt.stagedGKLog)
-		tree.stageOrWriteGlobalKey(probeSt, sgk, fakeID)
-		if id, ok := tree.lookupGlobalKey(probeSt, sgk); !ok || id != fakeID {
-			t.Fatalf("stagedGKUpserts must override stagedGKDeletes: got (%v, %v), want (%v, true)", id, ok, fakeID)
-		}
-		probeSt.rollbackStagedGlobalKeys(mark2)
-		if id, ok := tree.lookupGlobalKey(probeSt, sgk); ok || id != 0 {
-			t.Fatalf("rollback to mark2 must restore stagedGKDeletes mask: got (%v, %v), want (0, false)", id, ok)
-		}
-		probeSt.rollbackStagedGlobalKeys(mark)
-		if id, ok := tree.lookupGlobalKey(probeSt, sgk); !ok || id != first.id {
-			t.Fatalf("rollback to mark must restore live t.globalKeys visibility: got (%v, %v), want (%v, true)", id, ok, first.id)
-		}
-
-		// Resize unmounts first-holder end-to-end and commits the staged delete.
+		// Resize unmounts first-holder end-to-end and commits the sealed index.
 		hc.Resize(220, 100, 1)
 		if _, exists := tree.globalKeys[sgk]; exists {
 			t.Fatalf("expected globalKeys[%+v] deleted after LB unmount", sgk)
 		}
 	})
 
-	t.Run("InnerLB direct reuse into retainedChildLBs catches conflict against outer sibling", func(t *testing.T) {
+	t.Run("InnerLB direct reuse catches conflict against outer sibling", func(t *testing.T) {
 		gk := NewGlobalKey()
 		addDup := NewState(false)
 		var caughtErr error
@@ -718,7 +690,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 			if dup {
 				extra = Div().GlobalKey(gk).ID("outer-dup").Style(NewStyle().Width(30).Height(20).Build())
 			}
-			// Outer Component re-reconciles innerLB directly (no innerLB dirty!) -> innerLB enters retainedChildLBs.
+			// Outer Component re-reconciles innerLB directly without dirtying the inner LB.
 			return Column(innerLB, extra).Style(NewStyle().Width(200).Height(100).Build())
 		}, func(err error, _ func()) Element {
 			caughtErr = err
@@ -736,7 +708,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("3 boundaryRollbackMarks sites roll back staged GKs and retainedChildLBs cleanly", func(t *testing.T) {
+	t.Run("boundary rollback preserves deferred LB ownership invariants", func(t *testing.T) {
 		// Site 1: callInBoundary (panic inside ErrorBoundary build after reconciling child LB & GK)
 		gk1 := NewGlobalKey()
 		fail1 := NewState(false)

@@ -1971,7 +1971,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	if idx := linkSpanIndex(nil); idx != -1 {
 		t.Fatalf("linkSpanIndex(nil) = %d, want -1", idx)
 	}
-	if ink, hit := textLinkSummaryBounds(&RenderNode{kind: kindTextLink}, LightTheme(), true); !ink.Empty() || !hit.Empty() {
+	if ink, hit := textLinkSummaryBounds(nil, 0, true, &RenderNode{kind: kindTextLink}, LightTheme()); !ink.Empty() || !hit.Empty() {
 		t.Fatalf("nil cold textLinkSummaryBounds = (%+v,%+v), want empty", ink, hit)
 	}
 	markTextLinkVisualDirty(nil, nil, false)

@@ -168,7 +168,7 @@ func (w *window) Placement() string {
 var (
 	enumDisplaysTarget *[]win32Display
 	enumDisplaysCB     = windows.NewCallback(func(hmon, _, _, _ uintptr) uintptr {
-		return guardedUintptr(0, func() uintptr {
+		return guardedUintptr(func() uintptr {
 			if enumDisplaysTarget == nil || hmon == 0 {
 				return 1
 			}

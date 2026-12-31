@@ -36,6 +36,11 @@ var ErrOccluded = fmt.Errorf("%w: window occluded", ErrSkipped)
 // superseded the frame.
 var ErrRevoked = fmt.Errorf("%w: presentation revoked", ErrSkipped)
 
+// ErrUnsupportedSurfaceColor reports that the requested (format, colorSpace)
+// combination is not supported by the surface capabilities or violates color
+// encoding constraints (such as pairing an 8-bit format with linear HDR).
+var ErrUnsupportedSurfaceColor = errors.New("gpu: unsupported surface color space or format combination")
+
 // Surface presents scenes to one native window. Its Context must outlive it;
 // closing the Context closes the Surface. Rendering access is confined to the
 // owning Context's single serial thread, while UI Abandon() may race with
@@ -48,6 +53,7 @@ type Surface struct {
 	surfacePresentation
 	nextValid     func() bool
 	format        webgpu.TextureFormat
+	colorSpace    webgpu.SurfaceColorSpace
 	alphaMode     webgpu.AlphaMode
 	width, height int
 	configured    bool
@@ -115,6 +121,9 @@ func (s *Surface) chooseFormat() error {
 		if s.alphaMode != webgpu.AlphaModeAuto && !slices.Contains(caps.AlphaModes, s.alphaMode) {
 			return fmt.Errorf("gpu: replacement surface no longer supports alpha mode %v", s.alphaMode)
 		}
+		if !supportsSurfaceColorSpace(caps, s.colorSpace) {
+			return fmt.Errorf("gpu: replacement surface no longer supports color space %v", s.colorSpace)
+		}
 		return nil
 	}
 	for _, want := range []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm} {
@@ -135,6 +144,114 @@ func (s *Surface) chooseFormat() error {
 
 // Format returns the surface texture format (BGRA8Unorm or RGBA8Unorm).
 func (s *Surface) Format() webgpu.TextureFormat { return s.format }
+
+// ColorSpace returns the active or pending surface presentation color space.
+func (s *Surface) ColorSpace() webgpu.SurfaceColorSpace { return s.colorSpace }
+
+func supportsSurfaceColorSpace(caps webgpu.SurfaceCapabilities, cs webgpu.SurfaceColorSpace) bool {
+	if len(caps.ColorSpaces) == 0 {
+		return cs == webgpu.SurfaceColorSpaceSRGB
+	}
+	return slices.Contains(caps.ColorSpaces, cs)
+}
+
+func isValidSurfaceColorPair(format webgpu.TextureFormat, cs webgpu.SurfaceColorSpace) bool {
+	switch format {
+	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm:
+		return cs == webgpu.SurfaceColorSpaceSRGB || cs == webgpu.SurfaceColorSpaceDisplayP3
+	default:
+		return false
+	}
+}
+
+func (s *Surface) applySurfaceConfig(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+	c := s.c
+	if cc, ok := c.surface.(webgpu.SurfaceColorConfigurator); ok {
+		return cc.ConfigureSurfaceColor(h, cfg)
+	}
+	c.surface.ConfigureSurface(h, cfg)
+	return c.fault()
+}
+
+// ConfigureColor switches the surface format and presentation color space
+// without poisoning the shared device on unsupported or rejected transitions.
+// When the surface is not yet configured, it records the target pair and defers
+// backend application until Configure(width, height).
+func (s *Surface) ConfigureColor(format webgpu.TextureFormat, colorSpace webgpu.SurfaceColorSpace) error {
+	h, err := s.liveHandle()
+	if err != nil {
+		return err
+	}
+	c := s.c
+	if c.AbandonedExhausted() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, fmt.Errorf("gpu: abandoned surfaces (%d) exceeded process limit (%d)", c.AbandonedSurfaces(), MaxProcessAbandonedSurfaces))
+	}
+	if err := c.fault(); err != nil {
+		return c.stageSurfaceErr(err)
+	}
+	if c.draw.DeviceLost() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost before surface color configure"))
+	}
+	if s.format == format && s.colorSpace == colorSpace {
+		return nil
+	}
+	if h == 0 {
+		return c.stageSurfaceErr(c.faultOr("gpu: zero surface handle"))
+	}
+	// Defense 1: pure capability and combination pre-check with zero side effects.
+	caps := c.surface.SurfaceCapabilities(h)
+	if caps.Formats == nil {
+		return c.stageSurfaceErr(c.faultOr("gpu: surface capabilities unavailable"))
+	}
+	if !isValidSurfaceColorPair(format, colorSpace) ||
+		!slices.Contains(caps.Formats, format) ||
+		!supportsSurfaceColorSpace(caps, colorSpace) {
+		return webgpu.WrapStage(webgpu.StageSurface, fmt.Errorf("%w: format=%v colorSpace=%v", ErrUnsupportedSurfaceColor, format, colorSpace))
+	}
+	if format != s.format {
+		if _, err := c.pipelines(format); err != nil {
+			return c.stageSurfaceErr(err)
+		}
+	}
+	if !s.configured {
+		s.format = format
+		s.colorSpace = colorSpace
+		return nil
+	}
+	// Defense 2 & 3: commit or roll back while keeping recovery metadata clean.
+	oldFormat, oldColorSpace := s.format, s.colorSpace
+	cfg := webgpu.SurfaceConfiguration{
+		Format:     format,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      uint32(s.width),
+		Height:     uint32(s.height),
+		AlphaMode:  s.alphaMode,
+		ColorSpace: colorSpace,
+	}
+	cfgErr := s.applySurfaceConfig(h, cfg)
+	if err := c.fault(); err != nil {
+		return c.stageSurfaceErr(err)
+	}
+	if c.draw.DeviceLost() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost during surface color configure"))
+	}
+	if cfgErr == nil {
+		s.format = format
+		s.colorSpace = colorSpace
+		s.recovery.reconfigurePending = false
+		return nil
+	}
+	// Keep the prior safe configuration active. If the backend reported that
+	// restore also failed, keep configured=true alongside reconfigurePending=true
+	// so Render does not short-circuit at !s.configured before reconfiguring.
+	s.format = oldFormat
+	s.colorSpace = oldColorSpace
+	if errors.Is(cfgErr, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(cfgErr, webgpu.ErrSurfaceConfigRejected) {
+		s.configured = true
+		s.recovery.reconfigurePending = true
+	}
+	return webgpu.WrapStage(webgpu.StageSurface, cfgErr)
+}
 
 func (s *Surface) snapshot() (webgpu.Surface, uint8) {
 	if s == nil {
@@ -271,12 +388,25 @@ func (s *Surface) configure(width, height int, valid func() bool) error {
 		return webgpu.WrapStage(webgpu.StageSurface, errors.New("gpu: surface configure failed (injected fault)"))
 	}
 	cfg := webgpu.SurfaceConfiguration{
-		Format: s.format, Usage: webgpu.TextureUsageRenderAttachment, Width: uint32(width), Height: uint32(height), AlphaMode: s.alphaMode,
+		Format: s.format, Usage: webgpu.TextureUsageRenderAttachment, Width: uint32(width), Height: uint32(height), AlphaMode: s.alphaMode, ColorSpace: s.colorSpace,
 	}
-	c.surface.ConfigureSurface(h, cfg)
+	cfgErr := s.applySurfaceConfig(h, cfg)
+	if err := c.fault(); err != nil {
+		return c.stageSurfaceErr(err)
+	}
+	if c.draw.DeviceLost() {
+		return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost during surface configure"))
+	}
+	if cfgErr != nil {
+		if s.configured && (errors.Is(cfgErr, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(cfgErr, webgpu.ErrSurfaceConfigRejected)) {
+			s.recovery.reconfigurePending = true
+		}
+		return webgpu.WrapStage(webgpu.StageSurface, cfgErr)
+	}
 	s.width, s.height = width, height
 	s.configured = true
-	return c.stageSurfaceErr(c.fault())
+	s.recovery.reconfigurePending = false
+	return nil
 }
 
 // recreate replaces a lost native surface with a new one for the same target.
@@ -400,7 +530,7 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if c.draw.DeviceLost() {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, c.faultOr("gpu: device lost (injected fault)"))
 		}
-		if err := c.prepare(sc, raster, s.width, s.height, s.format); err != nil {
+		if err := c.prepare(sc, raster, s.width, s.height, s.format, s.colorSpace); err != nil {
 			return webgpu.ForceStage(webgpu.StageDeviceLost, err)
 		}
 		if err := c.fault(); err != nil {
@@ -412,10 +542,9 @@ func (s *Surface) render(sc *scene.Scene, raster scene.GlyphRasterizer, timing *
 		if err := s.configure(s.width, s.height, nextValid); err != nil {
 			return err
 		}
-		s.recovery.reconfigurePending = false
 	}
 	var prepareErr error
-	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format) })
+	traceRenderPhase(timing, "prepare", func() { prepareErr = c.prepare(sc, raster, s.width, s.height, s.format, s.colorSpace) })
 	if prepareErr != nil {
 		return c.stageSurfaceErr(prepareErr)
 	}

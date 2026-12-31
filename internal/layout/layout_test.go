@@ -749,6 +749,15 @@ func TestNodeStructSize(t *testing.T) {
 	}
 }
 
+func TestFlexItemStructSize(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("size guard targets 64-bit builds")
+	}
+	if got := unsafe.Sizeof(flexItem{}); got != 236 {
+		t.Fatalf("unsafe.Sizeof(flexItem{}) = %d, want 236", got)
+	}
+}
+
 func TestParentSizeDepsTracking(t *testing.T) {
 	cases := []struct {
 		name string

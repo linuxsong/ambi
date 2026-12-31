@@ -400,7 +400,7 @@ func openAXValueWindow(t *testing.T, title string, width, height float32, h plat
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: title, Width: width, Height: height, Hidden: true}, h)
 		if err != nil {
-			t.Fatalf("NewWindow: %v", err)
+			mainFatalf("NewWindow: %v", err)
 		}
 		w = pw.(*window)
 	})
@@ -532,7 +532,7 @@ func TestGUIAXWritableSubclassesAndNoSelfTrigger(t *testing.T) {
 					return
 				}
 			}
-			t.Fatalf("missing node %s", id)
+			mainFatalf("missing node %s", id)
 		}
 		replaceNode("ti", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
 		replaceNode("sel-exp", func(n *platform.AXNode) { n.Selected, n.Expanded = true, &open })
@@ -853,11 +853,11 @@ func TestGUIAXTableWriteWebViewCrossProcess(t *testing.T) {
 	onMain(t, func() {
 		pw, err := gui.NewWindow(platform.WindowOptions{Title: title, Width: 520, Height: 420}, rec)
 		if err != nil {
-			t.Fatalf("NewWindow: %v", err)
+			mainFatalf("NewWindow: %v", err)
 		}
 		w = pw.(*window)
 		if w.accessKit != nil {
-			t.Fatalf("expected native NSAccessibility backend")
+			mainFatalf("expected native NSAccessibility backend")
 		}
 		spec := platform.HostSpec{
 			ID: "web", Kind: platform.HostWebView, Mode: platform.HostLive,
@@ -871,7 +871,7 @@ func TestGUIAXTableWriteWebViewCrossProcess(t *testing.T) {
 		}
 		publishAXNow(w, makeTree(closed, false))
 		if webView == 0 {
-			t.Fatalf("WKWebView was not created")
+			mainFatalf("WKWebView was not created")
 		}
 		// Check in-process sibling slot order immediately.
 		kids := axArray(send(w.view, "accessibilityChildren"))
@@ -1155,9 +1155,23 @@ func (h *d4640BaseHandler) AXSetValue(id, value string) {
 	h.values = append(h.values, id+"="+value)
 }
 
-func (h *d4640BaseHandler) Preedit(text string, caret int) {
+func (h *d4640BaseHandler) Preedit(e platform.PreeditEvent) {
 	if h.doc != nil {
-		h.doc.preedit, h.doc.preeditCaret = text, caret
+		h.doc.preedit, h.doc.preeditCaret = e.Text, e.SelEnd
+	}
+}
+
+func (h *d4640BaseHandler) IMECommit(e platform.IMECommitEvent) {
+	if h.doc != nil {
+		h.doc.preedit, h.doc.preeditCaret = "", 0
+		if e.HasReplaceRange {
+			h.doc.replace(e.ReplaceStart, e.ReplaceEnd, e.Text)
+		} else if e.Text != "" {
+			h.doc.insert(e.Text)
+		}
+		if e.HasNextPreedit {
+			h.doc.preedit, h.doc.preeditCaret = e.NextPreedit.Text, e.NextPreedit.SelEnd
+		}
 	}
 }
 
@@ -1185,6 +1199,27 @@ func (h *d4640BaseHandler) TextState() (platform.TextState, bool) {
 		return platform.TextState{}, false
 	}
 	return h.doc.state(), true
+}
+
+func (h *d4640BaseHandler) TextStateFor(session uint64) (platform.TextState, bool) {
+	if session == 0 {
+		return platform.TextState{}, false
+	}
+	return h.TextState()
+}
+
+func (h *d4640BaseHandler) TextRectFor(session uint64, start, end int) (float32, float32, float32, float32, bool) {
+	if session == 0 || h.doc == nil {
+		return 0, 0, 0, 0, false
+	}
+	return h.doc.rect(start, end)
+}
+
+func (h *d4640BaseHandler) TextIndexAtFor(session uint64, x, y float32) int {
+	if session == 0 || h.doc == nil {
+		return -1
+	}
+	return h.doc.indexAt(x, y)
 }
 
 func (h *d4640BaseHandler) drain() (values, replaces []string) {
@@ -1380,7 +1415,7 @@ func TestAXSetValueD4640MatrixAndReentrancy(t *testing.T) {
 					{ID: "tf", Role: "textfield", Value: "ab", Focused: true, Checked: -1, Actions: []string{"focus", "set_value"}},
 				},
 			})
-			w.ime.drawn, w.ime.id = true, "tf"
+			w.ime.drawn, w.ime.id, w.ime.session = true, "tf", 1
 			w.imeSetMarkedText("ni", nsRange{Location: 2}, noRange)
 			if st, ok := h.TextState(); !ok || st.MarkStart < 0 {
 				t.Errorf("expected active composition, got %+v ok=%v", st, ok)

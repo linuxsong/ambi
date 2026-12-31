@@ -550,7 +550,7 @@ func TestOverlayFailClosedLimitsAndVerifyGuard(t *testing.T) {
 		ovNode := refTree.arena.alloc()
 		ovNode.kind = kindOverlay
 		ovNode.cold = &nodeCold{overlay: &overlayCold{spec: snapshotOverlaySpec(OverlaySpec{AnchorNode: extraID})}}
-		got := pipe.resolveVisibleAnchorGeometry(ovNode, ovNode.overlayCold(), nil, nil, nil, false, false)
+		got := pipe.resolveVisibleAnchorGeometry(ovNode, ovNode.overlayCold(), nil, false, false)
 		if got.kind != anchorInvalid {
 			t.Fatalf("verify tree unmapped AnchorNode %v resolved to %v, want anchorInvalid", extraID, got.kind)
 		}
@@ -1990,17 +1990,16 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 			pipe.stageUnmountNodes(stMain.pendingUnmount)
 			stMain.pendingUnmount = stMain.pendingUnmount[:0]
 		}
+		pipe.handleIndex.openFrame()
 		mainPresentSt := presentRestartState{
-			forceOverlays:     true,
-			phase1Ran:         true,
-			phase1Refs:        stMain.seenRefs,
-			phase1RefsPending: true,
-			width:             400,
-			height:            300,
-			scale:             1,
-			baseTheme:         mainBaseCx.theme,
-			baseDir:           mainBaseCx.layoutDir,
-			trackOracle:       true,
+			forceOverlays: true,
+			phase1Ran:     true,
+			width:         400,
+			height:        300,
+			scale:         1,
+			baseTheme:     mainBaseCx.theme,
+			baseDir:       mainBaseCx.layoutDir,
+			trackOracle:   true,
 		}
 		mainPresentSt.importPhase1Tombstones(stMain.seenGlobalKeys)
 		pipe.runPresentStagesWithRestart(&mainPresentSt)
@@ -2032,13 +2031,12 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 			refBaseCx := preTree.baseCx()
 			refBaseCx.now = pipe.now
 			stRef := preTree.runRootPhase1WithOracle(pipe.rootEl, refBaseCx, true, refPipe.enqueueBoundaryError, refPipe.oracle, false)
+			refPipe.handleIndex.openFrame()
 			st := presentRestartState{
 				forceStyleAndLayout: true,
 				forceSummary:        true,
 				forceOverlays:       true,
 				phase1Ran:           true,
-				phase1Refs:          stRef.seenRefs,
-				phase1RefsPending:   true,
 				width:               400,
 				height:              300,
 				scale:               1,
@@ -3204,7 +3202,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 			t.Fatalf("expected Ref unbound on root==nil, got (%d, %p)", r.NodeID(), r.ownerTree)
 		}
 
-		// 2. Phase 4a recovery passes seedAllActiveOverlays so main fallback collides with active overlay GlobalKey.
+		// 2. A main fallback mounted by Phase 4a collides with an active overlay GlobalKey.
 		ovGK := NewGlobalKey()
 		var p4Err error
 		tripped := false
@@ -3248,7 +3246,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 		hcP4Seed.win.pipeline.render.visualStale = true
 		hcP4Seed.Frame()
 		if !errors.Is(p4Err, errDuplicateGlobalKey) {
-			t.Fatalf("expected Phase 4a seedAllActiveOverlays to catch overlay GlobalKey collision, got %v", p4Err)
+			t.Fatalf("expected Phase 4a recovery to catch overlay GlobalKey collision, got %v", p4Err)
 		}
 
 		// 3. GlobalKeyed(gk, Overlay(spec)) seeds the overlay host's own key in main domain.
@@ -3294,7 +3292,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 			t.Fatalf("expected GlobalKeyed(Overlay) host key visible to main fallback, got %v", hostDupErr)
 		}
 
-		// 4. Phase 2 seedMainOnly ignores pending-rebuild overlay's old GlobalKey.
+		// 4. Phase 2 main recovery ignores a pending-rebuild overlay's old GlobalKey.
 		oldOvGK := NewGlobalKey()
 		p2Boom := NewState(false)
 		hcP2Seed := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
@@ -4107,7 +4105,7 @@ func TestOverlayR3Regressions(t *testing.T) {
 			t.Fatal("expected ov-paint-src panic to fire")
 		}
 		if !errors.Is(caughtErr, errDuplicateGlobalKey) {
-			t.Fatalf("expected paintOverlayLayerTx seedAllActiveOverlays to detect active overlay GlobalKey, got %v", caughtErr)
+			t.Fatalf("expected paintOverlayLayerTx recovery to detect active overlay GlobalKey, got %v", caughtErr)
 		}
 	})
 }
@@ -4539,7 +4537,7 @@ func TestOverlayR4FastPathPanicLifecycle(t *testing.T) {
 				pep:      phaseErrorPanic{nodeID: ovChild.id, err: sentinel},
 			},
 		}
-		if err := p.runOverlayStylePhaseScoped(ovNode, ovChild, overlayInheritedCtx(ovNode.overlayCold(), p.tree), seedAllActiveOverlays, txScoped, false); err != nil {
+		if err := p.runOverlayStylePhaseScoped(ovNode, ovChild, overlayInheritedCtx(ovNode.overlayCold(), p.tree), txScoped, false); err != nil {
 			t.Fatalf("unexpected scoped style error: %v", err)
 		}
 		if txScoped.fastPathPanic == nil {

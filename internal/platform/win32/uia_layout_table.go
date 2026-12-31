@@ -2,6 +2,7 @@ package win32
 
 import (
 	"math"
+	"slices"
 
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/platform/axplan"
@@ -153,16 +154,21 @@ func uiaScreenToClientPoint(screenX, screenY float64, originX, originY int32, sc
 	return cx, cy, true
 }
 
+func uiaNodeRawRect(src *platform.AXNode, isRoot bool, clientRect uiaRectF) (axplan.Rect, bool) {
+	rawRect, rawOK := axplan.CleanRect(src.X, src.Y, src.W, src.H)
+	if isRoot && !rawOK && !clientRect.empty() {
+		return axplan.CleanRect(float32(clientRect.x), float32(clientRect.y), float32(clientRect.w), float32(clientRect.h))
+	}
+	return rawRect, rawOK
+}
+
 // uiaComputeNodeGeom clips src against any active ancestor Scroller clip using
 // axplan geometry helpers, maps visible bounds back into client coordinates,
 // and only narrows childClip when src.Scroller is true. Invisible Scrollers
 // propagate active=true with an empty rect so nested child scrollers cannot
 // resurrect visibility.
 func uiaComputeNodeGeom(src *platform.AXNode, isRoot bool, clientRect uiaRectF, clip uiaClip, dx, dy float32) (clientBounds uiaRectF, offscreen bool, childClip uiaClip, childDX, childDY float32) {
-	rawRect, rawOK := axplan.CleanRect(src.X, src.Y, src.W, src.H)
-	if isRoot && !rawOK && !clientRect.empty() {
-		rawRect, rawOK = axplan.CleanRect(float32(clientRect.x), float32(clientRect.y), float32(clientRect.w), float32(clientRect.h))
-	}
+	rawRect, rawOK := uiaNodeRawRect(src, isRoot, clientRect)
 	var visRect axplan.Rect
 	visOK := false
 	switch {
@@ -259,4 +265,75 @@ func uiaPlanWindowWaitForInputIdle(ms int32, inFrame bool) (idle bool, hr uint32
 		return false, uiaEInvalidArg
 	}
 	return !inFrame, 0
+}
+
+// uiaWebHostSnapshot is a read-only point-in-time snapshot of a live, visible
+// WebView2 container HWND in window client physical pixels.
+type uiaWebHostSnapshot struct {
+	id         string
+	boundsPx   rect
+	holePx     rect
+	holeRadius int32
+	visible    bool
+}
+
+// uiaPointInRoundedRect reports whether physical pixel (px, py) lies inside
+// half-open rect r with corner diameter clamped like Win32 CreateRoundRectRgn.
+// Doubled integer coordinates match odd-diameter half-pixel centers exactly.
+func uiaPointInRoundedRect(r rect, radius, px, py int32) bool {
+	if r.empty() || px < r.left || px >= r.right || py < r.top || py >= r.bottom {
+		return false
+	}
+	w := int64(r.right) - int64(r.left)
+	h := int64(r.bottom) - int64(r.top)
+	diam := min(int64(radius)*2, w, h)
+	if diam <= 0 {
+		return true
+	}
+	left2, right2 := int64(r.left)*2, int64(r.right)*2
+	top2, bottom2 := int64(r.top)*2, int64(r.bottom)*2
+	px2, py2 := int64(px)*2+1, int64(py)*2+1
+	var cx2, cy2 int64
+	switch {
+	case px2 < left2+diam && py2 < top2+diam:
+		cx2, cy2 = left2+diam, top2+diam
+	case px2 > right2-diam && py2 < top2+diam:
+		cx2, cy2 = right2-diam, top2+diam
+	case px2 < left2+diam && py2 > bottom2-diam:
+		cx2, cy2 = left2+diam, bottom2-diam
+	case px2 > right2-diam && py2 > bottom2-diam:
+		cx2, cy2 = right2-diam, bottom2-diam
+	default:
+		return true
+	}
+	dx2 := float64(px2 - cx2)
+	dy2 := float64(py2 - cy2)
+	df := float64(diam)
+	return dx2*dx2+dy2*dy2 <= df*df
+}
+
+// uiaPointCoveredByWebHost reports whether client physical pixel (px, py) hits
+// the opaque region of host (inside boundsPx and outside any rounded holePx).
+func uiaPointCoveredByWebHost(host uiaWebHostSnapshot, px, py int32) bool {
+	if !host.visible || host.boundsPx.empty() {
+		return false
+	}
+	if px < host.boundsPx.left || px >= host.boundsPx.right || py < host.boundsPx.top || py >= host.boundsPx.bottom {
+		return false
+	}
+	if !host.holePx.empty() && uiaPointInRoundedRect(host.holePx, host.holeRadius, px-host.boundsPx.left, py-host.boundsPx.top) {
+		return false
+	}
+	return true
+}
+
+// uiaAnyWebHostCoversPoint walks hosts in reverse Z-order (topmost first) and
+// reports whether any live host solidly covers client physical pixel (px, py).
+func uiaAnyWebHostCoversPoint(hosts []uiaWebHostSnapshot, px, py int32) bool {
+	for _, host := range slices.Backward(hosts) {
+		if uiaPointCoveredByWebHost(host, px, py) {
+			return true
+		}
+	}
+	return false
 }

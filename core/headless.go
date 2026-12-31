@@ -32,32 +32,94 @@ var (
 
 // Window owns a retained node tree, four-stage frame pipeline, and exported scene.
 type Window struct {
-	id              uint64
-	app             *App
-	plat            platform.Window
-	pipeline        *framePipeline
-	fonts           *text.FontSystem
-	offscreenRaster corebridge.OffscreenRasterizer
-	active          bool
-	hidden          bool
-	closed          bool
-	headless        bool
-	hideGen         uint64
-	onNeedsFrame    atomic.Pointer[func()]
-	input           inputRouter
-	cursor          windowCursorState
-	meta            windowMeta
-	env             *windowEnvValues
-	pendingInsets   *WindowInsets
-	focus           focusState
-	timers          timerQueue
-	async           windowAsyncState
-	share           *windowShareState
-	closeSelf       func()
-	errLedger       errorLedger
-	mountedActions  map[string]windowAction
-	announcements   []Announcement
-	scroll          scrollWindowState
+	id                    uint64
+	app                   *App
+	plat                  platform.Window
+	host                  *realWindowHost
+	pipeline              *framePipeline
+	offscreenRaster       corebridge.OffscreenRasterizer
+	active                bool
+	hidden                bool
+	closed                bool
+	headless              bool
+	hideGen               uint64
+	deactivateGen         uint64
+	onNeedsFrame          atomic.Pointer[func()]
+	input                 inputRouter
+	cursor                windowCursorState
+	meta                  windowMeta
+	env                   *windowEnvValues
+	pendingInsets         *WindowInsets
+	focus                 focusState
+	timers                timerQueue
+	async                 windowAsyncState
+	share                 *windowShareState
+	closeSelf             func()
+	errLedger             errorLedger
+	mountedActions        map[string]windowAction
+	announcements         []Announcement
+	scroll                scrollWindowState
+	ime                   windowIMEState
+	textSel               readOnlyTextSelectionState
+	lastSemRev            uint64
+	lastCommitSeq         uint64
+	lastNotifiedCommitSeq uint64
+}
+
+func (w *Window) pendingAsyncTaskCount() int {
+	if w == nil {
+		return 0
+	}
+	n := int(w.async.pending.Load())
+	if w.app != nil {
+		n += int(w.app.clipboard.pendingReads.Load()) + len(w.app.clipboard.activeImages)
+		if s := w.app.sysOps.Load(); s != nil {
+			n += int(s.pendingOps.Load())
+		}
+	}
+	return n
+}
+
+func (w *Window) isBusyForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	if w.isWindowOwnBusyForSideEffects() {
+		return true
+	}
+	if w.host != nil && (w.host.surfaceOpDepth > 0 || w.host.state != realWinOpen) {
+		return true
+	}
+	return w.app != nil && w.app.isEngineOrPhaseBusyForAgent()
+}
+
+func (w *Window) isQuiescentForAgent() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	p := w.pipeline
+	if p == nil || w.isBusyForAgent() {
+		return false
+	}
+	if w.app != nil {
+		if !w.app.canAcceptWindow() ||
+			w.app.hasPendingPostWork() ||
+			w.app.hasPendingExternalPostsIgnoringCurrent() ||
+			len(w.app.pendingImageUpdates) > 0 {
+			return false
+		}
+	}
+	if p.hasPendingLifecycleWork() ||
+		p.hasUnsettledFrameWork() ||
+		(p.manualClock && p.needsAnimationFrame()) ||
+		w.input.canDrainPendingInputs() ||
+		w.hasDueOrPendingTimerWork() ||
+		w.pendingInsets != nil ||
+		w.ime.sync.syncDirty ||
+		w.cursor.phase == cursorFlushDeferred {
+		return false
+	}
+	return true
 }
 
 func (w *Window) setOnNeedsFrame(fn func()) {
@@ -80,12 +142,22 @@ func (w *Window) wakeOnNeedsFrame() {
 	}
 }
 
+// wakeHeadlessNeedsFrame wakes headless window runners from background
+// goroutines; real native windows are woken on the UI thread via pumpGate.
+func (w *Window) wakeHeadlessNeedsFrame() {
+	if w == nil || !w.headless {
+		return
+	}
+	w.wakeOnNeedsFrame()
+}
+
 func (w *Window) flushPostEventsIfSafe() {
 	if w == nil || w.closed || w.pipeline == nil || w.app == nil {
 		return
 	}
 	p := w.pipeline
-	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
+	if p.producingFrame || w.app.hasAnyWindowProducingFrame() || w.input.dispatchDepth > 0 || w.input.flush.phase == flushRunning ||
+		p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
 	}
 	if w.app.isVerifyReadOnly() || !phaseAllowsImmediateFlush(w.app.effectivePhase()) {
@@ -99,13 +171,21 @@ func (w *Window) hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.hide")
-	if w.hidden {
-		return
+	w.setDesiredVisibility(true)
+}
+
+func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
+	if !w.settleIMEForExit(func() bool { return w.ime.desiredHidden }) {
+		return false, false
 	}
 	wasVisibleActive := w.active
 	w.hidden = true
+	w.clearIMESession()
 	w.hideGen++
+	w.focus.pendingRovingActivate.invalidate()
 	w.bumpActiveEditPasteEpoch()
+	w.cancelAnimDelayWake()
+	w.input.retireExternalDragNoWake(deliveryNotify, true)
 	w.timers.cancelInternalTimer(internalTimerScrollbar, scrollbarIdleTimerKey)
 	if w.input.flush.phase == flushRunning {
 		w.input.retireForFlushAbort()
@@ -113,13 +193,13 @@ func (w *Window) hide() {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		w.wakeIfPendingDeferredWork()
-		return
+		return false, true
 	}
 	w.input.retireAll(deliveryNotify)
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 	}
-	w.flushPostAndPendingAtSafeExit()
+	return true, true
 }
 
 func (w *Window) show() {
@@ -127,12 +207,25 @@ func (w *Window) show() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.show")
-	if !w.hidden {
-		return
-	}
+	w.setDesiredVisibility(false)
+}
+
+func (w *Window) hasEditableNodes() bool {
+	return w != nil && w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0
+}
+
+func (w *Window) applyShowTransition() {
 	w.hidden = false
 	w.input.clearRetainedAndPendingOnShow()
+	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.isLiveAnimTree() {
+		w.pipeline.tree.flushDueDelayWakes(w.currentNow(), false)
+	}
+	w.syncDelayWakeTimer()
 	w.resumeScrollbars()
+	if w.hasEditableNodes() {
+		w.ensureIMESessionForFocused()
+		w.markIMESyncDirty()
+	}
 	w.wakeIfNeedsNextFrame()
 }
 
@@ -167,37 +260,139 @@ func (w *Window) setActive(active bool) {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.setActive")
-	if w.active == active {
+	w.setDesiredActive(active)
+}
+
+// windowActiveEnvBatch coalesces Cx.WindowActive subscriber notifications for
+// one active-state transition until the transition's core side effects are done.
+type windowActiveEnvBatch struct {
+	app  *App
+	tok  activeUIAppToken
+	open bool
+}
+
+func (b *windowActiveEnvBatch) begin(w *Window, active bool) {
+	if w.env == nil || w.env.active.value == active {
 		return
 	}
-	wasVisibleActive := !active && !w.hidden
-	w.active = active
-	if !active {
-		w.bumpActiveEditPasteEpoch()
-		if w.focus.activeEdit.state != nil {
-			w.focus.activeEdit.state.breakUndoCoalescing()
-		}
+	if w.app != nil && w.env.active.src.subs.len() > 0 {
+		b.app = w.app
+		b.tok = w.app.beginBatch()
+		b.open = true
 	}
-	if w.pipeline != nil && w.pipeline.tree != nil && w.pipeline.tree.editableNodeCount > 0 {
+	w.syncWindowActiveEnvLocked(active)
+}
+
+func (b *windowActiveEnvBatch) end(completed bool) {
+	if !b.open {
+		return
+	}
+	b.open = false
+	b.app.endBatch(completed, b.tok)
+	if completed {
+		b.app.flushOverflowStateWakes()
+	}
+}
+
+func (w *Window) applyDeactivateTransition() (needFlushPost bool) {
+	if !w.settleIMEForExit(func() bool { return !w.ime.desiredActive }) {
+		return false
+	}
+	w.commitDeactivate()
+	return true
+}
+
+// commitDeactivate publishes the inactive state once composition has settled.
+func (w *Window) commitDeactivate() {
+	wasVisibleActive := !w.hidden
+	w.active = false
+	w.clearIMESession()
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, false)
+	if w.textSel.active && w.pipeline != nil {
+		w.pipeline.render.visualStale = true
+		w.wakeIfNeedsNextFrame()
+	}
+	w.deactivateGen++
+	w.focus.pendingRovingActivate.invalidate()
+	w.bumpActiveEditPasteEpoch()
+	if w.focus.activeEdit.state != nil {
+		w.focus.activeEdit.state.breakUndoCoalescing()
+	}
+	if w.hasEditableNodes() {
 		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
 			w.pipeline.tree.editableNeedsResolve = true
 			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
-		if !active {
-			w.wakeIfNeedsNextFrame()
-		}
+		w.wakeIfNeedsNextFrame()
 	}
-	if !active {
-		w.input.retireAll(deliveryNotify)
+	if w.input.flush.phase == flushRunning {
+		w.input.retireForFlushAbort()
 		if wasVisibleActive {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
-		w.flushPostAndPendingAtSafeExit()
-	} else {
-		if !w.hidden {
-			w.resumeScrollbars()
+		w.wakeIfPendingDeferredWork()
+		envBatch.end(true)
+		return
+	}
+	w.input.retireAll(deliveryNotify)
+	if wasVisibleActive {
+		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
+	envBatch.end(true)
+}
+
+func (w *Window) applyActivateTransition() {
+	w.active = true
+	var envBatch windowActiveEnvBatch
+	defer envBatch.end(false)
+	envBatch.begin(w, true)
+	if w.textSel.active && w.pipeline != nil {
+		w.pipeline.render.visualStale = true
+	}
+	if w.hasEditableNodes() {
+		if fn := w.pipeline.tree.arena.resolve(w.focus.nodeID); fn != nil && fn.kind == kindEditableText {
+			w.pipeline.tree.editableNeedsResolve = true
+			w.pipeline.tree.markDirty(fn, dirtyStyle|dirtyPaint)
 		}
-		w.wakeIfNeedsNextFrame()
+		w.ensureIMESessionForFocused()
+		w.markIMESyncDirty()
+	}
+	if !w.hidden {
+		w.resumeScrollbars()
+	}
+	w.wakeIfNeedsNextFrame()
+	envBatch.end(true)
+}
+
+func (w *Window) notifyOnActiveChange(active bool) {
+	if w == nil || w.closed || w.meta.onActiveChange == nil {
+		return
+	}
+	if w.meta.lastReportedActive == active {
+		return
+	}
+	w.meta.lastReportedActive = active
+	fn := w.meta.onActiveChange
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
+	w.app.runHostCallbackScope(func() {
+		fn(w.windowEventCx(), active)
+	})
+}
+
+func (w *Window) windowEventCx() *Cx {
+	if w != nil && w.pipeline != nil && w.pipeline.tree != nil {
+		cx := w.pipeline.tree.baseCx()
+		cx.now = w.currentNow()
+		return cx
+	}
+	return &Cx{
+		app:   w.app,
+		win:   w,
+		theme: w.app.Theme(),
+		now:   w.currentNow(),
 	}
 }
 
@@ -288,9 +483,9 @@ func (w *Window) inspectNode(id NodeID) (corebridge.InspectInfo, error) {
 		}
 	}
 	if geomNode.kind == kindText && geomNode.cold != nil && geomNode.cold.text != nil {
-		info.Text = buildInspectText(geomNode.cold.text)
+		info.Text = buildInspectText(geomNode.cold.text, w.pipeline.textLayoutEnv(geomNode.cold.text.textScaleFixed))
 	} else if geomNode.kind == kindEditableText && geomNode.cold != nil && geomNode.cold.editable != nil {
-		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable)
+		info.Text = buildInspectEditableText(geomNode, geomNode.cold.editable, w.pipeline.textLayoutEnv(geomNode.cold.editable.textScaleFixed))
 	}
 	return info, nil
 }
@@ -357,7 +552,7 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 		out.Elevation = mapBridgeElevation(rs.elevationValue())
 		out.Cursor = mapBridgeCursor(rs.cursor)
 	}
-	if n.kind == kindScrollView {
+	if n.kind == kindScrollView || n.kind == kindVirtualScroll {
 		if sc := n.scrollCold(); sc != nil {
 			switch sc.axis {
 			case ScrollAxisHorizontal:
@@ -375,15 +570,23 @@ func buildInspectStyle(n *RenderNode, rs *resolvedStyle, isResolved bool, th *Th
 	return out
 }
 
-func buildInspectText(tc *textCold) *corebridge.InspectText {
+func buildInspectText(tc *textCold, fallbackEnv textLayoutEnvSig) *corebridge.InspectText {
 	content := tc.content
 	if tc.redacted {
 		content = ""
 	}
+	env := fallbackEnv
+	if tc.para != nil {
+		env = tc.lastEnv
+	}
+	fontSize := tc.fontSize
+	if fontSize > 0 && isFinite(fontSize) {
+		fontSize = effectiveNodeFontSize(fontSize, env)
+	}
 	out := &corebridge.InspectText{
 		Content:  content,
 		Redacted: tc.redacted,
-		FontSize: tc.fontSize,
+		FontSize: fontSize,
 	}
 	if tc.para != nil {
 		out.Lines = len(tc.para.Lines)
@@ -392,7 +595,7 @@ func buildInspectText(tc *textCold) *corebridge.InspectText {
 	if tc.para != nil && tc.lastScale > 0 {
 		out.LineHeight = tc.para.LineHeight / tc.lastScale
 	} else if tc.lineHeight > 0 && tc.fontSize > 0 {
-		out.LineHeight = tc.fontSize * tc.lineHeight
+		out.LineHeight = fontSize * tc.lineHeight
 	}
 	return out
 }
@@ -576,7 +779,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var app *App
 	ownsApp := false
 	if cfg.App == nil {
-		app = NewApp()
+		app = newInitializedApp()
 		ownsApp = true
 		if cfg.Identity != (corebridge.AppIdentityDTO{}) {
 			app.ensureSysOps().identity = AppIdentity{
@@ -596,6 +799,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		app = typed
 	}
 
+	app.ensureHeadlessSystemLocaleSeeded()
+	if !app.canAcceptWindow() {
+		panic(errAppClosed)
+	}
+
 	var rootEl Element
 	if cfg.Root != nil {
 		typed, ok := cfg.Root.(Element)
@@ -610,11 +818,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		verifyInc = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
 	}
 
-	var fontOpts text.Options
+	var fontReq fontLocaleRequest
 	if cfg.Locale != "" {
-		fontOpts.Languages = []string{cfg.Locale}
+		fontReq = fontLocaleRequest{langs: []string{cfg.Locale}, strict: true}
 	}
-	fonts, err := text.NewFontSystem(fontOpts)
+	fonts, err := app.ensureFontsWithLocale(false, fontReq)
 	if err != nil {
 		panic(fmt.Errorf("core: failed to initialize embedded font system: %w", err))
 	}
@@ -638,7 +846,6 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		id:       nextWindowID.Add(1),
 		app:      app,
 		pipeline: pipe,
-		fonts:    fonts,
 		active:   true,
 		headless: true,
 		meta: windowMeta{
@@ -647,7 +854,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			maxSize:       Size{Width: maxW, Height: maxH},
 			headlessState: initState,
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets)),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, true),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -688,6 +895,13 @@ func (hc *headlessCore) Close() {
 	hc.closeInternal(hc.ownsApp)
 }
 
+type windowDestroyHooks struct {
+	closeOwnedApp      bool
+	beforeCollectSlots func(tree *treeStore)
+	beforeRemoveWindow func()
+	afterFinalize      func(unwinding bool)
+}
+
 func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	if hc == nil || hc.closed {
 		return
@@ -704,28 +918,60 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		}
 		return
 	}
+	win.destroyCore(windowDestroyHooks{
+		closeOwnedApp: closeOwnedApp,
+		beforeCollectSlots: func(tree *treeStore) {
+			if tree.ids.dirty && tree.rootNode() != nil {
+				tree.rebuildIDIndex()
+			}
+			hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
+			hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
+		},
+		beforeRemoveWindow: func() {
+			hc.closeSettleTimer()
+			hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
+			hc.closedSnapshotReady = true
+			hc.closingDupErrors = nil
+			hc.closingOverlayErrors = nil
+		},
+	})
+}
+
+func (w *Window) destroyCore(hooks windowDestroyHooks) {
+	win := w
+	if win == nil || win.closed {
+		return
+	}
+	app := win.app
 	win.closed = true
 	if app == nil {
 		win.async.closedAtomic.Store(true)
 	}
 	win.pendingInsets = nil
 	win.cursor.resetOnClose()
-	envSafeChanged, envKBChanged := win.clearEnvValuesSilent()
+	envSafeChanged, envKBChanged, envScaleChanged, envActiveChanged := win.clearEnvValuesSilent()
 	envSafeNotify := envSafeChanged || win.envSafeHasSubscribers()
 	envKBNotify := envKBChanged || win.envKBHasSubscribers()
+	envScaleNotify := envScaleChanged || win.envScaleHasSubscribers()
+	envActiveNotify := envActiveChanged || win.envActiveHasSubscribers()
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {
-			app.cancelSystemOpsByWindow(win, closeOwnedApp || !app.canAcceptWindow())
+			app.cancelSystemOpsByWindow(win, hooks.closeOwnedApp || !app.canAcceptWindow())
 		}))
 	}
 	closePanic = mergePanic(closePanic, callRecover(win.async.cancelAllTasks))
+	closePanic = mergePanic(closePanic, callRecover(win.onCloseSystemIntegration))
 	win.scroll = scrollWindowState{}
-	if win.pipeline != nil && win.pipeline.tree != nil {
-		win.pipeline.tree.anim.reset()
+	if win.pipeline != nil {
+		if win.pipeline.tree != nil {
+			win.pipeline.tree.anim.reset()
+		}
+		clear(win.pipeline.lifecycle.pendingHiddenDismissals)
+		win.pipeline.lifecycle.pendingHiddenDismissals = nil
 	}
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {
@@ -750,6 +996,8 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	pipe := win.pipeline
 	finalized := false
 	var unboundNotify []unboundOverflowState
+	var imeCloseSink imeHostSink
+	var imeCloseWasActive bool
 	finalizeClose := func(outerPanicking bool) any {
 		if finalized {
 			return nil
@@ -772,22 +1020,16 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				dropped = app.closeWindowExternalPosts(win)
 			}
 			merged = mergePanic(merged, app.runDropCallbacksCollectPanic(dropped))
-			hc.closeSettleTimer()
-			hc.closedErrors = hc.collectLiveErrors(hc.closingDupErrors)
-			hc.closedSnapshotReady = true
-			hc.closingDupErrors = nil
-			hc.closingOverlayErrors = nil
+			if hooks.beforeRemoveWindow != nil {
+				hooks.beforeRemoveWindow()
+			}
 			win.errLedger.reset()
 			if win.focus.activeEdit.state != nil {
 				win.focus.activeEdit.state.breakUndoCoalescing()
 			}
+			imeCloseSink, imeCloseWasActive = win.closeIMEStateMemoryOnly()
 			win.focus = focusState{}
-			if win.fonts != nil {
-				merged = mergePanic(merged, callRecover(func() {
-					win.fonts.Close()
-				}))
-				win.fonts = nil
-			}
+			win.textSel = readOnlyTextSelectionState{}
 			if win.pipeline != nil {
 				win.pipeline.fonts = nil
 			}
@@ -799,8 +1041,16 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 				merged = mergePanic(merged, app.notifyWindowRemovedCollectPanic(win))
 			}
 		}()
+		if imeCloseWasActive && imeCloseSink != nil && (app == nil || app.batchDepth == 0) {
+			imeCloseWasActive = false
+			sink := imeCloseSink
+			imeCloseSink = nil
+			merged = mergePanic(merged, callRecover(func() {
+				sink.SetTextInput(nil)
+			}))
+		}
 		if app != nil {
-			if closeOwnedApp {
+			if hooks.closeOwnedApp {
 				merged = mergePanic(merged, callRecover(app.closeApp))
 			}
 			merged = mergePanic(merged, app.drainPendingCloseAppAfterFinalize())
@@ -810,10 +1060,10 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 					notifyUnboundOverflowStates(app, unboundNotify, unwinding)
 				}))
 			}
-			if (envSafeNotify || envKBNotify) && !closeOwnedApp && app.canAcceptWindow() {
+			if (envSafeNotify || envKBNotify || envScaleNotify || envActiveNotify) && !hooks.closeOwnedApp && app.canAcceptWindow() {
 				unwinding := outerPanicking || merged != nil
 				merged = mergePanic(merged, callRecover(func() {
-					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, unwinding)
+					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, envActiveNotify, unwinding)
 				}))
 			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {
@@ -821,6 +1071,12 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			} else {
 				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
+		}
+		if hooks.afterFinalize != nil {
+			unwinding := outerPanicking || merged != nil
+			merged = mergePanic(merged, callRecover(func() {
+				hooks.afterFinalize(unwinding)
+			}))
 		}
 		return merged
 	}
@@ -864,11 +1120,9 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		return
 	}
 	tree := pipe.tree
-	if tree.ids.dirty && tree.rootNode() != nil {
-		tree.rebuildIDIndex()
+	if hooks.beforeCollectSlots != nil {
+		hooks.beforeCollectSlots(tree)
 	}
-	hc.closingDupErrors = slices.Clone(tree.ids.duplicateErrors)
-	hc.closingOverlayErrors = collectOverlayLayoutErrors(tree)
 	unmountSlots := pipe.lifecycle.unmountSlots
 	discardSlots := pipe.lifecycle.discardSlots
 	collectNode := func(n *RenderNode) {
@@ -897,7 +1151,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	tree.commitScrollControllers(nil)
 	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
-	tree.arena.drainPendingFree(nil)
+	pipe.drainArenaPendingFree()
 	tree.rootSub.clearDeps()
 	tree.root = 0
 	tree.presentedScale = 0
@@ -907,6 +1161,9 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	clear(win.announcements)
 	win.announcements = nil
 	pipe.dirtyScrollPrev = nil
+	pipe.dirtyPinnedPrev = nil
+	tree.pinnedRowIDs = nil
+	tree.migratedPrevOps = nil
 	pipe.lifecycle = lifecycleHub{
 		drainingUnmounts:   pipe.lifecycle.drainingUnmounts,
 		onUnmountBatchDone: pipe.lifecycle.onUnmountBatchDone,
@@ -974,7 +1231,8 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	p := hc.win.pipeline
 	changed := updatePositiveDim(&p.viewWidth, width)
 	changed = updatePositiveDim(&p.viewHeight, height) || changed
-	changed = updatePositiveDim(&p.viewScale, scale) || changed
+	scaleChanged := updatePositiveDim(&p.viewScale, scale)
+	changed = scaleChanged || changed
 	if !changed {
 		return
 	}
@@ -984,6 +1242,12 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 	p.tree.sem.dirty = true
 	p.render.visualStale = true
 	hc.win.markCursorDirty()
+	if scaleChanged {
+		hc.win.commitWindowScale(p.viewScale)
+		if hc.isClosed() {
+			return
+		}
+	}
 	hc.Frame()
 }
 
@@ -1271,7 +1535,7 @@ func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor 
 		return "", 0, 0, false
 	}
 	ec := n.cold.editable
-	if ec.redacted || n.flags&flagRedacted != 0 || ec.state == nil {
+	if ec.redacted || n.flags&flagRedacted != 0 || editableIsSecure(n) || ec.state == nil {
 		return "", 0, 0, false
 	}
 	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true
@@ -1323,7 +1587,7 @@ func (hc *headlessCore) FocusOrder() []uint64 {
 		return nil
 	}
 	var buf [32]NodeID
-	stops := collectAllTabStops(t, t.rootNode(), buf[:0])
+	stops := collectEligibleTabStops(t, buf[:0])
 	if len(stops) == 0 {
 		return nil
 	}
@@ -1400,7 +1664,7 @@ func (hc *headlessCore) hasPendingSettleWork() bool {
 	if hc.isClosed() {
 		return false
 	}
-	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueTimersNow()
+	return hc.hasPendingWorkIgnoringTimers() || hc.win.hasDueOrPendingTimerWork()
 }
 
 func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimitMask, framesLeft *int) (aborted bool) {
@@ -1410,7 +1674,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		if !win.drainAppWork() {
 			return false
 		}
-		win.timers.discardDueByMask(limitNow, mask)
+		win.discardDueByMask(limitNow, mask)
 		if hc.isClosed() || !hc.hasPendingWorkIgnoringTimers() {
 			return false
 		}
@@ -1422,7 +1686,7 @@ func (hc *headlessCore) settleAfterTimerLimit(limitNow time.Time, mask timerLimi
 		var zero timerBudgets
 		_, _ = pipe.runFrameWithTimerBudget(&zero, true)
 		if !hc.isClosed() {
-			win.timers.discardDueByMask(limitNow, mask)
+			win.discardDueByMask(limitNow, mask)
 		}
 	}
 }
@@ -1492,11 +1756,7 @@ func (hc *headlessCore) settleAtCurrentNow(remaining *timerBudgets) (hitLimit, a
 }
 
 func (hc *headlessCore) hasPendingAsyncWork() bool {
-	if hc.isClosed() {
-		return false
-	}
-	s := hc.app.sysOps.Load()
-	return hc.win.async.pending.Load() > 0 || hc.app.clipboard.pendingReads.Load() > 0 || (s != nil && s.pendingOps.Load() > 0)
+	return !hc.isClosed() && hc.win.pendingAsyncTaskCount() > 0
 }
 
 func (hc *headlessCore) armSettleTimer(timeout time.Duration) *time.Timer {
@@ -1625,15 +1885,19 @@ func (hc *headlessCore) Advance(d time.Duration) {
 	completed = true
 }
 
+func (hc *headlessCore) shouldStopAdvance() bool {
+	return hc.isClosed() || !hc.app.isAlive()
+}
+
 func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Duration) {
 	if !win.drainAppWork() {
 		return
 	}
 	target := pipe.now.Add(d)
 	remaining := defaultAdvanceTimerBudgets()
-	if hc.hasPendingWorkIgnoringTimers() {
+	if hc.hasPendingWorkIgnoringTimers() || win.hasPendingDeferredTimerWork() {
 		hit, aborted := hc.settleAtCurrentNow(&remaining)
-		if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+		if hit || aborted || hc.shouldStopAdvance() {
 			return
 		}
 	}
@@ -1647,24 +1911,28 @@ func (hc *headlessCore) advanceBody(win *Window, pipe *framePipeline, d time.Dur
 			stepAt = pipe.now
 		}
 		pipe.now = stepAt
-		if hitMask := win.drainDueTimers(stepAt, &remaining); hitMask != 0 {
-			if !hc.isClosed() {
+		hitMask := win.drainPendingDeferredTimerWork(stepAt, &remaining)
+		if hitMask == 0 && !hc.shouldStopAdvance() && win.hasDueTimersNow() {
+			hitMask = win.drainDueTimers(stepAt, &remaining)
+		}
+		if hitMask != 0 {
+			if !hc.shouldStopAdvance() {
 				framesLeft := maxHeadlessSettleFrames
 				hc.settleAfterTimerLimit(stepAt, hitMask, &framesLeft)
 			}
 			return
 		}
-		if hc.isClosed() || !win.app.isAlive() {
+		if hc.shouldStopAdvance() {
 			return
 		}
 		if hc.hasPendingSettleWork() {
 			hit, aborted := hc.settleAtCurrentNow(&remaining)
-			if hit || aborted || hc.isClosed() || !win.app.isAlive() {
+			if hit || aborted || hc.shouldStopAdvance() {
 				return
 			}
 		}
 	}
-	if hc.isClosed() || !win.app.isAlive() {
+	if hc.shouldStopAdvance() {
 		return
 	}
 	if target.After(pipe.now) {
@@ -1712,7 +1980,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracle(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
 }
 
 func (hc *headlessCore) SemanticTree() any {
@@ -1951,6 +2219,32 @@ func (hc *headlessCore) SettleAsyncClipboardWrite(err error) bool {
 		return false
 	}
 	return hc.app.clipboard.mem.settleAsyncWrite(err)
+}
+
+func (hc *headlessCore) Actions() []corebridge.AgentActionInfo {
+	if hc == nil {
+		return nil
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.Actions")
+	}
+	if hc.isClosed() {
+		return nil
+	}
+	return collectActiveBridgeActions(hc.app, "Headless.Actions", corebridge.AgentCapSensitive)
+}
+
+func (hc *headlessCore) PerformAction(id, action, value string) bool {
+	if hc == nil {
+		return false
+	}
+	if hc.app != nil {
+		hc.app.checkUIThread("Headless.PerformAction")
+	}
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.performSemanticAction(id, action, value)
 }
 
 func fromBridgeCapabilitySupport(v uint8) CapabilitySupport {
@@ -2287,4 +2581,218 @@ func (hc *headlessCore) PermissionSettingsOpened() []uint8 {
 	return out
 }
 
-var _ corebridge.HeadlessHandle = (*headlessCore)(nil)
+func decodeBridgeIMEClauses(clauses []corebridge.IMEClauseDTO) []platform.PreeditClause {
+	if len(clauses) == 0 {
+		return nil
+	}
+	converted := make([]platform.PreeditClause, len(clauses))
+	for i, cl := range clauses {
+		converted[i] = platform.PreeditClause{
+			Start: cl.Start,
+			End:   cl.End,
+			Style: platform.PreeditClauseStyle(cl.Style),
+		}
+	}
+	return converted
+}
+
+func (hc *headlessCore) SendPreedit(preeditText string, caret int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPreedit(preeditText, caret)
+}
+
+func (hc *headlessCore) SendPreeditWithClauses(preeditText string, selStart, selEnd int, clauses []corebridge.IMEClauseDTO) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendPreeditWithClauses(preeditText, selStart, selEnd, decodeBridgeIMEClauses(clauses))
+}
+
+func (hc *headlessCore) SendIMECommit(dto corebridge.IMECommitDTO) {
+	if hc.isClosed() {
+		return
+	}
+	ev := platform.IMECommitEvent{
+		Session:         dto.Session,
+		FromComposition: dto.FromComposition,
+		DeleteBefore:    dto.DeleteBefore,
+		DeleteAfter:     dto.DeleteAfter,
+		HasReplaceRange: dto.HasReplaceRange,
+		ReplaceStart:    dto.ReplaceStart,
+		ReplaceEnd:      dto.ReplaceEnd,
+		Text:            dto.Text,
+		HasNextPreedit:  dto.HasNextPreedit,
+	}
+	if dto.HasNextPreedit {
+		ev.NextPreedit = platform.PreeditEvent{
+			Session:      dto.NextPreedit.Session,
+			Text:         dto.NextPreedit.Text,
+			SelStart:     dto.NextPreedit.SelStart,
+			SelEnd:       dto.NextPreedit.SelEnd,
+			HasSelection: dto.NextPreedit.HasSelection,
+			Clauses:      decodeBridgeIMEClauses(dto.NextPreedit.Clauses),
+		}
+	}
+	hc.win.sendIMECommit(ev)
+}
+
+func (hc *headlessCore) ReplaceText(start, end int, replacement string) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendReplaceText(start, end, replacement)
+}
+
+func (hc *headlessCore) SelectText(start, end int) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.sendSelectText(start, end)
+}
+
+func (hc *headlessCore) SetCommitCompositionOnBlur(commit bool) {
+	if hc.isClosed() {
+		return
+	}
+	hc.win.setCommitCompositionOnBlur(commit)
+}
+
+func (hc *headlessCore) SetIMECaptureHook(onSet func(ti *corebridge.IMETextInputDTO), onCommit func(session uint64)) {
+	if hc.isClosed() {
+		return
+	}
+	if onSet == nil && onCommit == nil {
+		hc.win.setIMECaptureHook(nil)
+		return
+	}
+	if onCommit != nil {
+		sink := &bridgeIMECommitSink{onCommit: onCommit}
+		sink.onSet = onSet
+		hc.win.setIMECaptureHook(sink)
+		return
+	}
+	hc.win.setIMECaptureHook(&bridgeIMESink{onSet: onSet})
+}
+
+func (hc *headlessCore) IMEState() (corebridge.IMEStateDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMEStateDTO{MarkStart: -1, MarkEnd: -1}, false
+	}
+	return hc.win.imeStateDTO()
+}
+
+func (hc *headlessCore) QueryTextInputFocused(id string) bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.imeTextInputFocused(id)
+}
+
+func (hc *headlessCore) QueryTextRect(start, end int) (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	x, y, w, h, ok := hc.win.imeTextRect(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: x, Y: y, Width: w, Height: h}, true
+}
+
+func (hc *headlessCore) QueryTextRectRange(start, end int) (corebridge.IMERectDTO, int, int, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	box, first, last, ok := hc.win.imeTextRectRange(start, end)
+	if !ok {
+		return corebridge.IMERectDTO{}, 0, 0, false
+	}
+	return corebridge.IMERectDTO{X: box.X, Y: box.Y, Width: box.W, Height: box.H}, first, last, true
+}
+
+func (hc *headlessCore) QueryTextIndexAt(x, y float32) int {
+	if hc.isClosed() {
+		return -1
+	}
+	return hc.win.imeTextIndexAt(x, y)
+}
+
+func (hc *headlessCore) IMEAnchorRect() (corebridge.IMERectDTO, bool) {
+	if hc.isClosed() {
+		return corebridge.IMERectDTO{}, false
+	}
+	r, ok := hc.win.imeAnchorRect()
+	if !ok {
+		return corebridge.IMERectDTO{}, false
+	}
+	return corebridge.IMERectDTO{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height}, true
+}
+
+func decodeAppearanceFromBridge(v uint8) Appearance {
+	switch v {
+	case corebridge.AppearanceDark:
+		return AppearanceDark
+	default:
+		return AppearanceLight
+	}
+}
+
+func decodeSystemPreferencesFromBridgeDTO(dto corebridge.SystemPreferencesDTO) SystemPreferences {
+	var accent Color
+	if dto.HasAccentColor {
+		accent = ResolvedColor{
+			R: dto.AccentRGBA[0],
+			G: dto.AccentRGBA[1],
+			B: dto.AccentRGBA[2],
+			A: dto.AccentRGBA[3],
+		}.Color()
+	}
+	return normalizeSystemPreferences(SystemPreferences{
+		Appearance:          decodeAppearanceFromBridge(dto.Appearance),
+		AccentColor:         accent,
+		HasAccentColor:      dto.HasAccentColor,
+		ReducedMotion:       dto.ReducedMotion,
+		ReducedTransparency: dto.ReducedTransparency,
+		HighContrast:        dto.HighContrast,
+		ForcedColors:        dto.ForcedColors,
+		BoldText:            dto.BoldText,
+		TextScale:           dto.TextScale,
+		DoubleClickInterval: dto.DoubleClickInterval,
+		DragThreshold:       dto.DragThreshold,
+		CaretBlinkInterval:  dto.CaretBlinkInterval,
+		FullKeyboardAccess:  dto.FullKeyboardAccess,
+		ScreenReaderActive:  dto.ScreenReaderActive,
+	})
+}
+
+func (hc *headlessCore) SetSystemPreferences(dto corebridge.SystemPreferencesDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemPreferences")
+	if hc.isClosed() {
+		return
+	}
+	hc.app.applySystemPreferences(decodeSystemPreferencesFromBridgeDTO(dto), true)
+}
+
+func (hc *headlessCore) SetSystemLocale(dto corebridge.LocaleDTO) {
+	if hc == nil {
+		return
+	}
+	checkWriteAllowed(hc.app, "Headless.SetSystemLocale")
+	if hc.isClosed() {
+		return
+	}
+	loc := normalizeLocale(decodeLocaleFromBridgeDTO(dto))
+	hc.app.applySystemLocale(loc)
+}
+
+var (
+	_ corebridge.HeadlessHandle    = (*headlessCore)(nil)
+	_ corebridge.FileDialogBridge  = (*headlessCore)(nil)
+	_ corebridge.WindowCloseBridge = (*headlessCore)(nil)
+	_ corebridge.ExternalDnDBridge = (*headlessCore)(nil)
+)

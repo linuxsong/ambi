@@ -22,6 +22,8 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,7 @@ sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ALLOW_SOFTWARE_GPU = os.environ.get("AMBI_WEB_ALLOW_SOFTWARE_GPU") == "1"
 
 WORKER_PROBE_PREAMBLE = """
 (() => {
@@ -261,6 +264,30 @@ def wait_for_marker(page, logs: list[str], marker: str, timeout_ms: int = 20000,
     raise AssertionError(f"timed out waiting for marker {marker!r} (since={since}); logs={logs}")
 
 
+def wait_for_js_value(page, expr: str, expected, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if last == expected:
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: expected={expected!r}, last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
+def wait_for_js_predicate(page, expr: str, pred, label: str, desc: str, timeout_ms: int = 5000, poll_ms: int = 25):
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while True:
+        last = page.evaluate(expr)
+        if pred(last):
+            return last
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"[{label}] timed out waiting for {desc}: last={last!r}")
+        page.wait_for_timeout(poll_ms)
+
+
 def wait_for_terminated(page, timeout_ms: int = 10000) -> tuple[list[dict], int]:
     deadline = time.monotonic() + timeout_ms / 1000.0
     while time.monotonic() < deadline:
@@ -350,6 +377,27 @@ def install_routes(context, allowed_host: str, blocked_urls: list[str], inject_w
         if parsed.scheme in ("http", "https", "ws", "wss") and parsed.hostname != allowed_host:
             blocked_urls.append(url)
             route.abort()
+            return
+        if parsed.hostname == allowed_host and parsed.path == "/host-webview-child.html":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'></head>"
+                "<body style='margin:0;background:#eef'>"
+                "<input id='child-input' value='child-ready' />"
+                "<script>"
+                "window.addEventListener('message', (ev) => {"
+                "  if (ev.source === window.parent && ev.origin === window.location.origin) {"
+                "    if (ev.data === 'trigger-hide') { window.parent.postMessage('cmd:hide', window.location.origin); return; }"
+                "    if (ev.data === 'trigger-modal') { window.parent.postMessage('cmd:modal', window.location.origin); return; }"
+                "    window.parent.postMessage('echo:' + ev.data, window.location.origin);"
+                "  }"
+                "});"
+                "</script></body></html>"
+            )
+            route.fulfill(
+                status=200,
+                headers={"content-type": "text/html; charset=utf-8", "cache-control": "no-store"},
+                body=body,
+            )
             return
         if inject_worker_probe and parsed.path.endswith("/worker.mjs"):
             resp = route.fetch()
@@ -533,7 +581,8 @@ def run_session_a(browser, url: str, expect_metrics: bool = False) -> tuple[str,
     probe_errors: list[str] = []
     tag = "AM" if expect_metrics else "A"
 
-    context = browser.new_context(viewport={"width": 640, "height": 480})
+    init_h = 481 if ALLOW_SOFTWARE_GPU else 480
+    context = browser.new_context(viewport={"width": 640, "height": init_h})
     context.add_init_script(MAIN_PROBE_INIT)
     install_routes(context, parsed.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=True)
     page = context.new_page()
@@ -565,7 +614,8 @@ def run_session_a(browser, url: str, expect_metrics: bool = False) -> tuple[str,
 
     wait_for_marker(page, logs, "SMOKE_PHASE hidden_created")
     adapter_line = wait_for_marker(page, logs, "SMOKE_ADAPTER ")
-    assert "software=false" in adapter_line, f"expected hardware adapter, got {adapter_line}"
+    if not ALLOW_SOFTWARE_GPU:
+        assert "software=false" in adapter_line, f"expected hardware adapter, got {adapter_line}"
     canvas_vis = page.evaluate("() => getComputedStyle(document.querySelector('canvas')).visibility")
     assert canvas_vis == "hidden", f"expected Hidden:true canvas hidden initially, got {canvas_vis}"
     assert page.title() == "Ambi Smoke Hidden", f"unexpected initial title: {page.title()!r}"
@@ -2403,9 +2453,13 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 for pth in core_paths:
                     assert counts.get(pth, 0) == 1, f"[5B2:{b_name}:prod] {pth} count={counts.get(pth, 0)}, want 1; counts={counts}"
                 if b_name == "chromium":
-                    assert "backend=webgpu" in gpu_line, f"[5B2:chromium] expected webgpu, got {gpu_line}"
-                    for pth in gl2_paths:
-                        assert counts.get(pth, 0) == 0, f"[5B2:chromium:webgpu] {pth} count={counts.get(pth, 0)}, want 0"
+                    if ALLOW_SOFTWARE_GPU and "backend=webgl2" in gpu_line:
+                        for pth in gl2_paths:
+                            assert counts.get(pth, 0) == 1, f"[5B2:chromium:sw-webgl2] {pth} count={counts.get(pth, 0)}, want 1"
+                    else:
+                        assert "backend=webgpu" in gpu_line, f"[5B2:chromium] expected webgpu, got {gpu_line}"
+                        for pth in gl2_paths:
+                            assert counts.get(pth, 0) == 0, f"[5B2:chromium:webgpu] {pth} count={counts.get(pth, 0)}, want 0"
                 else:
                     assert "backend=webgl2" in gpu_line, f"[5B2:{b_name}] expected webgl2 fallback, got {gpu_line}"
                     for pth in gl2_paths:
@@ -2474,14 +2528,7 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
                 if "chromium" in selected:
                     check_browser("chromium", lambda: _launch_chromium(p, []))
                 if "firefox" in selected:
-                    ff_app = ff_tmp / "firefox-app-data"
-                    ff_local = ff_tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    check_browser("firefox", lambda: p.firefox.launch(headless=True, env=ff_env))
+                    check_browser("firefox", lambda: _launch_firefox(p, ff_tmp))
                 if "webkit" in selected:
                     check_browser("webkit", lambda: p.webkit.launch(headless=True))
     finally:
@@ -2494,14 +2541,291 @@ def run_session_h_5b2_prod_startup(selected: set[str], bin_path: Path, prod_dir:
             prod_proc.kill()
 
 
+def start_server_with_agent(bin_path: Path, bundle_dir: Path, sock_path: Path) -> tuple[subprocess.Popen, str, str]:
+    proc = subprocess.Popen(
+        [
+            str(bin_path), "serve", "-mode", "dev", "-agent",
+            "-agent-socket", str(sock_path),
+            "-dir", str(bundle_dir), "-addr", "127.0.0.1:0",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=str(REPO_ROOT),
+    )
+    assert proc.stdout is not None
+    url_line = proc.stdout.readline().strip()
+    sock_line = proc.stdout.readline().strip()
+    if not url_line.startswith("AMBI_WEB_URL=") or not sock_line.startswith("AMBI_WEB_AGENT_SOCKET="):
+        stderr = proc.stderr.read() if proc.stderr else ""
+        proc.kill()
+        raise RuntimeError(f"ambi-web serve -agent failed: {url_line!r} {sock_line!r} stderr={stderr!r}")
+    raw_sock = sock_line.split("=", 1)[1]
+    parsed_sock = json.loads(raw_sock) if raw_sock.startswith('"') else raw_sock
+    if not isinstance(parsed_sock, str) or not parsed_sock or not Path(parsed_sock).exists():
+        proc.kill()
+        raise RuntimeError(f"ambi-web reported invalid agent socket path: {raw_sock!r}")
+    os.stat(parsed_sock)
+    return proc, url_line.split("=", 1)[1], parsed_sock
+
+
+def _http_post_raw(port: int, path: str, body: bytes = b"{}", headers: dict[str, str] | None = None) -> int:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        hdrs = {"Content-Type": "application/json"}
+        if headers:
+            hdrs.update(headers)
+        conn.request("POST", path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        resp.read()
+        return resp.status
+    finally:
+        conn.close()
+
+
+def _unix_json_roundtrip(sock_path: Path, reqs: list[dict], timeout_s: float = 10.0) -> list[dict]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout_s)
+        s.connect(str(sock_path))
+        for r in reqs:
+            s.sendall((json.dumps(r) + "\n").encode("utf-8"))
+        out: list[dict] = []
+        buf = b""
+        while len(out) < len(reqs):
+            chunk = s.recv(65536)
+            if not chunk:
+                raise AssertionError(f"unexpected EOF on unix socket after {len(out)}/{len(reqs)} responses")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                if line.strip():
+                    out.append(json.loads(line.decode("utf-8")))
+        return out
+
+
+def _wait_agent_phase(page, expected: str, timeout_ms: int = 10000) -> None:
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    last = None
+    while time.monotonic() < deadline:
+        last = page.evaluate("() => window.__ambiHostController.getState().agentPhase")
+        if last == expected:
+            return
+        page.wait_for_timeout(40)
+    raise AssertionError(f"timed out waiting for agentPhase={expected!r}, last={last!r}")
+
+
+def _dispatch_page_transition(page, event_name: str, persisted: bool) -> None:
+    page.evaluate(
+        """([name, persisted]) => {
+            let ev;
+            try {
+              ev = new PageTransitionEvent(name, { persisted });
+            } catch {
+              ev = new Event(name);
+              ev.persisted = persisted;
+            }
+            window.dispatchEvent(ev);
+        }""",
+        [event_name, persisted],
+    )
+
+
+def _stop_proc(proc: subprocess.Popen | None) -> None:
+    if proc is None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, prod_dir: Path) -> None:
+    """Verify ADR-084 stage 4B-1 (D2933) across browsers: prod 404/undefined, __ambiAgent, Unix+SSE+POST, BFCache."""
+    prod_proc: subprocess.Popen | None = None
+    dev_proc: subprocess.Popen | None = None
+    short_sock_dir: Path | None = None
+    try:
+        prod_proc, prod_url = start_server_with_mode(bin_path, prod_dir, "prod")
+        prod_port = urlparse(prod_url).port
+        assert prod_port is not None
+        short_sock_dir = Path(tempfile.mkdtemp(prefix="amb-ag-", dir="/tmp"))
+        sock_path = short_sock_dir / "a.sock"
+        dev_proc, dev_url, reported_sock = start_server_with_agent(bin_path, dev_dir, sock_path)
+        assert Path(reported_sock) == sock_path, (reported_sock, str(sock_path))
+
+        # ModeProd hard-rejects agent endpoints.
+        st_ev, _ = _http_get_raw(prod_port, "/__ambi/agent/events")
+        st_msg = _http_post_raw(prod_port, "/__ambi/agent/message")
+        assert st_ev == 404 and st_msg == 404, (st_ev, st_msg)
+        assert (os.stat(sock_path).st_mode & 0o777) == 0o600
+
+        def check_browser(b_name: str, launcher) -> None:
+            browser = launcher()
+            try:
+                # 1. ModeProd: window.__ambiAgent is undefined even with query params.
+                p_ctx = browser.new_context(viewport={"width": 663, "height": 480})
+                p_page = p_ctx.new_page()
+                p_page.goto(prod_url + "?agent=1&ambi_agent=1", wait_until="domcontentloaded")
+                p_page.wait_for_function("() => Boolean(window.__ambiHostController)", timeout=10000)
+                prod_type = p_page.evaluate("() => typeof window.__ambiAgent")
+                assert prod_type == "undefined", f"[4B1:{b_name}:prod] typeof __ambiAgent={prod_type}"
+                p_ctx.close()
+
+                # 2. ModeDev -agent -agent-socket end-to-end.
+                logs: list[str] = []
+                errors: list[str] = []
+                ctx = browser.new_context(viewport={"width": 663, "height": 480})
+                ctx.add_init_script(MAIN_PROBE_INIT)
+                page = ctx.new_page()
+                page.on("console", lambda m: logs.append(m.text))
+                page.on("pageerror", lambda e: errors.append(str(e)))
+                page.goto(dev_url, wait_until="domcontentloaded")
+                wait_for_marker(page, logs, "SMOKE_SESSION_I_READY ", timeout_ms=25000)
+                _wait_agent_phase(page, "open")
+
+                big_len = 600 * 1024
+                res = page.evaluate(
+                    """async (bigLen) => {
+                        const a = window.__ambiAgent;
+                        if (!a || !Object.isFrozen(a)) {
+                          throw new Error("missing or unfrozen window.__ambiAgent");
+                        }
+                        const ltBefore = window.__longTasks || 0;
+                        const h = await a.hello();
+                        const w = await a.windows();
+                        const act = await a.act({ echo: "act-ok" });
+                        const inv = await a.invoke({ echo: "inv-ok" });
+                        const wt = await a.wait({ echo: "wait-ok" });
+                        const sc = await a.screenshot({ echo: "shot-ok" });
+                        const order = [];
+                        const [slow, fast] = await Promise.all([
+                          a.call("echo", { delayMs: 80, echo: "slow" }).then((r) => { order.push("slow"); return r; }),
+                          a.call("echo", { delayMs: 0, echo: "fast" }).then((r) => { order.push("fast"); return r; }),
+                        ]);
+                        let badCode = "";
+                        let missingCode = "";
+                        try { await a.call("error"); } catch (e) { badCode = e && e.code || ""; }
+                        try { await a.call("no_such_method"); } catch (e) { missingCode = e && e.code || ""; }
+                        const big = "Q".repeat(bigLen);
+                        const bigRes = await a.observe({ echo: big });
+                        const ltAfter = window.__longTasks || 0;
+                        return {
+                          h, w, act, inv, wt, sc, slow, fast, order,
+                          badCode, missingCode,
+                          bigLen: bigRes.len,
+                          bigMatch: bigRes.echo === big,
+                          longTaskDelta: ltAfter - ltBefore,
+                          supportsLongTask: Boolean(window.__supportsLongTask),
+                        };
+                    }""",
+                    big_len,
+                )
+                assert res["h"]["protocol"] == "ambi.agent/2", res
+                assert res["w"]["windows"][0]["id"] == "w1", res
+                assert res["act"]["echo"] == "act-ok" and res["inv"]["echo"] == "inv-ok", res
+                assert res["wt"]["echo"] == "wait-ok" and res["sc"]["echo"] == "shot-ok", res
+                assert res["slow"]["echo"] == "slow" and res["fast"]["echo"] == "fast", res
+                assert res["order"][0] == "fast", f"[4B1:{b_name}] out-of-order pairing failed: {res['order']}"
+                assert res["badCode"] == "bad_request" and res["missingCode"] == "not_found", res
+                assert res["bigLen"] == big_len and res["bigMatch"] is True, res
+                if res["supportsLongTask"]:
+                    assert res["longTaskDelta"] == 0, f"[4B1:{b_name}] longTaskDelta={res['longTaskDelta']}"
+
+                # 3. Host Unix socket -> ambi-web SSE+POST relay -> real browser Worker/Wasm.
+                big_sock = "R" * big_len
+                sock_res = _unix_json_roundtrip(sock_path, [
+                    {"id": 1, "method": "hello"},
+                    {"id": 2, "method": "echo", "params": {"delayMs": 80, "echo": "sock-slow"}},
+                    {"id": 3, "method": "echo", "params": {"delayMs": 0, "echo": "sock-fast"}},
+                    {"id": 4, "method": "observe", "params": {"echo": big_sock}},
+                ])
+                by_id = {r["id"]: r for r in sock_res}
+                resp_ids = [r["id"] for r in sock_res]
+                assert by_id[1]["result"]["protocol"] == "ambi.agent/2", resp_ids
+                assert by_id[2]["result"]["echo"] == "sock-slow", resp_ids
+                assert by_id[3]["result"]["echo"] == "sock-fast", resp_ids
+                assert resp_ids.index(3) < resp_ids.index(2), f"[4B1:{b_name}] unexpected unix order: {resp_ids}"
+                assert by_id[4]["result"]["len"] == big_len and by_id[4]["result"]["echo"] == big_sock
+
+                # 4. Keep an active Unix session open across pagehide; confirm EOF on that live socket, then reconnect.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as live_sock:
+                    live_sock.settimeout(5.0)
+                    live_sock.connect(str(sock_path))
+                    live_sock.sendall((json.dumps({"id": 5, "method": "hello"}) + "\n").encode("utf-8"))
+                    buf = b""
+                    while b"\n" not in buf:
+                        chunk = live_sock.recv(4096)
+                        assert chunk, "live unix socket closed before hello reply"
+                        buf += chunk
+                    hello_reply = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+                    assert hello_reply["result"]["protocol"] == "ambi.agent/2", hello_reply
+                    _dispatch_page_transition(page, "pagehide", True)
+                    _wait_agent_phase(page, "suspended")
+                    eof_chunk = live_sock.recv(128)
+                    assert eof_chunk == b"", f"expected EOF on live unix socket after pagehide, got {eof_chunk!r}"
+                _dispatch_page_transition(page, "pageshow", True)
+                _wait_agent_phase(page, "open")
+                reconn = _unix_json_roundtrip(sock_path, [{"id": 6, "method": "hello"}])
+                assert reconn[0]["result"]["protocol"] == "ambi.agent/2", reconn
+
+                # Clean exit verifies LiveJSFuncs() == 0.
+                page.set_viewport_size({"width": 664, "height": 480})
+                wait_for_marker(page, logs, "SMOKE_I_CLOSED live_js_funcs=6")
+                wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+                term_events, term_calls = wait_for_terminated(page)
+                assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
+                assert not errors, f"[4B1:{b_name}] page errors: {errors}"
+                ctx.close()
+                print(
+                    f"SESSION_I_4B1_PASS browser={b_name} prod_undefined=true relay_big_bytes={big_len} "
+                    f"out_of_order=ok bfcache_reconnect=ok long_task_delta={res['longTaskDelta']} (supported={res['supportsLongTask']})",
+                    flush=True,
+                )
+            finally:
+                browser.close()
+
+        with tempfile.TemporaryDirectory(prefix="ambi-web-4b1-ff-") as ff_tmp_str:
+            ff_tmp = Path(ff_tmp_str)
+            with sync_playwright() as p:
+                if "chromium" in selected:
+                    check_browser("chromium", lambda: _launch_chromium(p, []))
+                if "firefox" in selected:
+                    check_browser("firefox", lambda: _launch_firefox(p, ff_tmp))
+                if "webkit" in selected:
+                    check_browser("webkit", lambda: p.webkit.launch(headless=True))
+    finally:
+        _stop_proc(prod_proc)
+        _stop_proc(dev_proc)
+        if short_sock_dir is not None:
+            shutil.rmtree(short_sock_dir, ignore_errors=True)
+
+
 def _default_workers(cap: int) -> int:
     return min(cap, max(1, (os.cpu_count() or 2) // 2))
+
+
+def _launch_firefox(p, base_tmp: Path):
+    ff_app = base_tmp / "firefox-app-data"
+    ff_local = base_tmp / "firefox-local-data"
+    ff_app.mkdir(parents=True, exist_ok=True)
+    ff_local.mkdir(parents=True, exist_ok=True)
+    ff_env = dict(os.environ)
+    ff_env["MOZ_APP_DATA"] = str(ff_app)
+    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
+    ff_kwargs: dict = {"headless": True, "env": ff_env}
+    if ALLOW_SOFTWARE_GPU and sys.platform != "darwin":
+        ff_kwargs["firefox_user_prefs"] = {"webgl.force-enabled": True}
+    return p.firefox.launch(**ff_kwargs)
 
 
 def _launch_chromium(p, extra_args: list[str]):
     launch_args = ["--enable-unsafe-webgpu"]
     if sys.platform == "darwin":
         launch_args.append("--use-angle=metal")
+    elif ALLOW_SOFTWARE_GPU:
+        launch_args.extend(["--use-gl=angle", "--use-angle=swiftshader-webgl", "--enable-unsafe-swiftshader"])
     launch_args.extend(extra_args)
     launch_kwargs = {"headless": True, "args": launch_args}
     try:
@@ -2509,6 +2833,230 @@ def _launch_chromium(p, extra_args: list[str]):
     except Exception as exc:
         print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
         return p.chromium.launch(**launch_kwargs)
+
+
+def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
+    """Run ADR-084 stage 3C-1 controlled iframe HostWebView checks across engines."""
+    logs: list[str] = []
+    errors: list[str] = []
+    blocked_urls: list[str] = []
+    parsed_url = urlparse(url)
+    origin = f"{parsed_url.scheme}://{parsed_url.netloc}"
+    port = str(parsed_url.port)
+    context = browser.new_context(viewport={"width": 665, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    install_routes(context, parsed_url.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    page = context.new_page()
+    page.on("console", lambda msg: logs.append(msg.text))
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="load")
+    wait_for_marker(page, logs, "SMOKE_SESSION_J_READY")
+
+    page.mouse.click(520, 360)
+    page.keyboard.press("F1")
+    wait_for_marker(page, logs, "SMOKE_J_MOUNTED")
+
+    wait_for_js_value(
+        page,
+        """() => {
+      const layer = document.querySelector('div.ambi-host-layer');
+      const f = document.querySelector('iframe.ambi-host-webview');
+      if (!layer || !f) return null;
+      return {
+        left: f.style.left,
+        top: f.style.top,
+        width: f.style.width,
+        height: f.style.height,
+        clipPath: f.style.clipPath,
+        visibility: f.style.visibility,
+        pointerEvents: f.style.pointerEvents,
+        inert: Boolean(f.inert),
+      };
+    }""",
+        {
+            "left": "20px",
+            "top": "40px",
+            "width": "260px",
+            "height": "140px",
+            "clipPath": "inset(0px 40px 20px 0px)",
+            "visibility": "visible",
+            "pointerEvents": "auto",
+            "inert": False,
+        },
+        label,
+        "iframe geometry/style",
+    )
+
+    for ch in port:
+        page.keyboard.press(ch)
+    nav_mark = len(logs)
+    page.keyboard.press("F2")
+    wait_for_marker(page, logs, "SMOKE_J_NAVIGATED", since=nav_mark)
+    load_line = wait_for_marker(page, logs, "SMOKE_J_EVENT kind=load id=wv1", since=nav_mark)
+    assert "/host-webview-child.html" in load_line, f"[{label}] bad load line: {load_line}"
+
+    # Spoofed main-window message must be rejected (ev.source mismatch).
+    spoof_mark = len(logs)
+    page.evaluate("() => window.postMessage('spoof-msg', window.location.origin)")
+    page.wait_for_timeout(80)
+    assert not any("spoof-msg" in line for line in logs[spoof_mark:]), f"[{label}] spoof message leaked: {logs[spoof_mark:]}"
+
+    msg_mark = len(logs)
+    page.keyboard.press("F3")
+    wait_for_marker(page, logs, "SMOKE_J_POSTED", since=msg_mark)
+    msg_line = wait_for_marker(page, logs, 'SMOKE_J_EVENT kind=msg id=wv1', since=msg_mark)
+    assert f'origin="{origin}"' in msg_line and 'data="echo:from-go"' in msg_line, f"[{label}] bad msg line: {msg_line}"
+
+    # Focus into iframe -> FocusArbiter must not steal focus back; click canvas -> keyboard recovers.
+    foc_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=foc_mark)
+    page.wait_for_timeout(150)
+    active_tag = page.evaluate("() => document.activeElement?.tagName || ''")
+    assert active_tag == "IFRAME", f"[{label}] expected focus to stay on IFRAME, got {active_tag!r}"
+
+    out_mark = len(logs)
+    page.mouse.click(520, 360)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=out_mark)
+    page.keyboard.press("k")
+    wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=out_mark)
+
+    # HostHidden preserves DOM node while hiding and making it inert.
+    page.keyboard.press("F4")
+    wait_for_marker(page, logs, "SMOKE_J_HIDDEN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True},
+        label,
+        "hidden state",
+    )
+
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "shown state",
+    )
+
+    # Modal coordination via aria-layer hides and marks out-of-modal iframe inert.
+    page.evaluate("() => document.querySelector('button.ambi-ax-sentinel')?.click()")
+    wait_for_js_value(
+        page,
+        "() => Boolean(window.__ambiHostController?.getState?.().ariaActive)",
+        True,
+        label,
+        "aria layer active after sentinel click",
+    )
+    page.mouse.click(520, 360)
+    page.keyboard.press("F6")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_OPEN")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+    }""",
+        {"vis": "hidden", "pe": "none", "inert": True, "ah": "true"},
+        label,
+        "modal inert state",
+    )
+
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED")
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert), ah: f.getAttribute('aria-hidden') } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False, "ah": None},
+        label,
+        "modal clear state",
+    )
+
+    # R1: Focus inside iframe, then hide WITHOUT clicking canvas -> focus must auto-return to canvas.
+    reclaim_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-hide', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_HIDE_DONE", since=reclaim_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mark)
+    wait_for_js_value(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        "CANVAS",
+        label,
+        "hide reclaim focus to CANVAS",
+    )
+    page.keyboard.press("k")
+    wait_for_marker(page, logs, "SMOKE_J_KEY key=k", since=reclaim_mark)
+
+    # Restore HostLive, focus iframe, then open modal WITHOUT clicking canvas -> focus leaves iframe.
+    reclaim_show_mark = len(logs)
+    page.keyboard.press("F5")
+    wait_for_marker(page, logs, "SMOKE_J_SHOWN", since=reclaim_show_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "restored shown state before modal reclaim",
+    )
+    reclaim_mod_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=reclaim_mod_mark)
+    page.evaluate("() => document.querySelector('iframe.ambi-host-webview').contentWindow.postMessage('trigger-modal', window.location.origin)")
+    wait_for_marker(page, logs, "SMOKE_J_CMD_MODAL_DONE", since=reclaim_mod_mark)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=reclaim_mod_mark)
+    wait_for_js_predicate(
+        page,
+        "() => document.activeElement?.tagName || ''",
+        lambda tag: tag != "IFRAME",
+        label,
+        "modal reclaim focus off IFRAME",
+    )
+    page.keyboard.press("F7")
+    wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
+
+    page.keyboard.press("F8")
+    wait_for_marker(page, logs, "SMOKE_J_UNSUPPORTED_OK")
+
+    page.keyboard.press("F9")
+    wait_for_marker(page, logs, "SMOKE_J_REMOVED")
+    wait_for_js_value(
+        page,
+        """() => ({
+      iframes: document.querySelectorAll('iframe.ambi-host-webview').length,
+      layers: document.querySelectorAll('div.ambi-host-layer').length,
+    })""",
+        {"iframes": 0, "layers": 0},
+        label,
+        "host DOM cleanup after remove",
+    )
+
+    page.keyboard.press("F10")
+    wait_for_marker(page, logs, "SMOKE_J_CLOSED live_js_funcs=6")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, _ = wait_for_terminated(page)
+    assert term_events[0]["code"] == 0, term_events
+    assert not errors, f"[{label}] page errors: {errors}"
+    assert not any("Blocked aria-hidden" in ln for ln in logs), f"[{label}] Blocked aria-hidden warning found: {logs}"
+    assert not blocked_urls, f"[{label}] unexpected external urls: {blocked_urls}"
+    context.close()
+    print(f"SESSION_J_OK label={label}", flush=True)
 
 
 def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
@@ -2532,6 +3080,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(chromium, "chromium-fsa", url, mode="chromium-fsa", tmp=worker_tmp)
                         run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                         run_session_g2_aria_bridge(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
+                        run_session_j_3c1_hostwebview(chromium, "chromium-hostwebview", url)
                         meta = {
                             "bfcache_verified": bfcache_verified,
                             "unload_verified": unload_verified,
@@ -2553,14 +3102,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                     finally:
                         chromium_ta.close()
                 elif name == "firefox":
-                    ff_app = worker_tmp / "firefox-app-data"
-                    ff_local = worker_tmp / "firefox-local-data"
-                    ff_app.mkdir(parents=True, exist_ok=True)
-                    ff_local.mkdir(parents=True, exist_ok=True)
-                    ff_env = dict(os.environ)
-                    ff_env["MOZ_APP_DATA"] = str(ff_app)
-                    ff_env["MOZ_LOCAL_APP_DATA"] = str(ff_local)
-                    firefox = p.firefox.launch(headless=True, env=ff_env)
+                    firefox = _launch_firefox(p, worker_tmp)
                     try:
                         run_session_c(firefox, "firefox", url)
                         run_session_d_ime(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
@@ -2568,6 +3110,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(firefox, "firefox", url, mode="firefox", tmp=worker_tmp)
                         run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_j_3c1_hostwebview(firefox, "firefox-hostwebview", url)
                     finally:
                         firefox.close()
                 elif name == "webkit":
@@ -2579,6 +3122,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_f_2a2b(webkit, "webkit", url, mode="webkit", tmp=worker_tmp)
                         run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
+                        run_session_j_3c1_hostwebview(webkit, "webkit-hostwebview", url)
                     finally:
                         webkit.close()
                 else:
@@ -2652,6 +3196,7 @@ def main() -> int:
             if failed:
                 raise SystemExit(1)
             run_session_h_5b2_prod_startup(selected, bin_path, prod_dir, url)
+            run_session_i_4b1_agent(selected, bin_path, bundle_dir, prod_dir)
         finally:
             for sp in (proc, metrics_proc):
                 sp.terminate()

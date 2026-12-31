@@ -11,9 +11,90 @@ import (
 	"github.com/linuxsong/ambi/internal/nativedeps"
 )
 
-func supportsAccessKitByDefault(target string) bool {
+// accessKitBundlePolicy decouples default library bundling from build-time
+// hard disabling so a target can omit AccessKit by default without injecting
+// accesskit.disabledByBundle=1.
+type accessKitBundlePolicy uint8
+
+const (
+	accessKitUnsupported accessKitBundlePolicy = iota
+	accessKitBundleByDefault
+	accessKitOmitAndDisableByDefault
+	accessKitOmitAllowFallbackByDefault
+)
+
+var accessKitBundlePolicyForTarget = defaultAccessKitBundlePolicy
+
+func defaultAccessKitBundlePolicy(target string) accessKitBundlePolicy {
 	pkg, ok := nativedeps.Lookup(nativedeps.ComponentAccessKit, target)
-	return ok && !pkg.Optional
+	if !ok {
+		return accessKitUnsupported
+	}
+	switch pkg.Target {
+	case "darwin/arm64":
+		return accessKitOmitAndDisableByDefault
+	case "linux/amd64", "linux/arm64":
+		// Stage 2B-1 keeps Linux bundling AccessKit by default.
+		// ADR-135 Stage 2B-2 flips this single line to accessKitOmitAllowFallbackByDefault
+		// together with nativedeps manifest Optional: true.
+		return accessKitBundleByDefault
+	case "windows/amd64":
+		// Stage 4B-1 keeps Windows bundling AccessKit by default.
+		// Stage 4B-2 flips this single line to accessKitOmitAllowFallbackByDefault
+		// together with nativedeps manifest Optional: true.
+		return accessKitBundleByDefault
+	default:
+		return accessKitUnsupported
+	}
+}
+
+func applyAccessKitPolicy(s *spec) error {
+	if s.WithoutAccessKit && s.AccessKit != "" {
+		return errors.New("-without-accesskit conflicts with -accesskit")
+	}
+	switch accessKitBundlePolicyForTarget(s.Target) {
+	case accessKitBundleByDefault:
+		if s.WithoutAccessKit {
+			return nil
+		}
+		libPath, err := accessKitSource(s.Target, s.AccessKit)
+		if err != nil {
+			return err
+		}
+		s.AccessKit = libPath
+		return nil
+	case accessKitOmitAndDisableByDefault:
+		if s.AccessKit != "" {
+			libPath, err := accessKitSource(s.Target, s.AccessKit)
+			if err != nil {
+				return err
+			}
+			s.AccessKit = libPath
+			return nil
+		}
+		s.WithoutAccessKit = true
+		return nil
+	case accessKitOmitAllowFallbackByDefault:
+		if s.AccessKit != "" {
+			libPath, err := accessKitSource(s.Target, s.AccessKit)
+			if err != nil {
+				return err
+			}
+			s.AccessKit = libPath
+			return nil
+		}
+		// Leave s.AccessKit empty and s.WithoutAccessKit false so archives and
+		// notices omit AccessKit, ambient AMBI_ACCESSKIT_LIB / third_party are
+		// ignored, and disabledByBundle=1 is NOT injected unless explicitly
+		// requested via -without-accesskit.
+		return nil
+	default:
+		if s.AccessKit != "" {
+			return fmt.Errorf("-accesskit is not supported on target %s", s.Target)
+		}
+		s.WithoutAccessKit = true
+		return nil
+	}
 }
 
 func validateAccessKitEnvPath(target, libPath string) error {

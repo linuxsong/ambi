@@ -31,7 +31,7 @@ func (p *panicRasterizer) Close() {
 }
 
 type asyncTestPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	onOpenURL    func(ctx context.Context, rawURL string, from platform.Window, done func(error))
 	onOpenFile   func(ctx context.Context, path string, from platform.Window, done func(error))
 	onRevealFile func(ctx context.Context, path string, from platform.Window, done func(error))
@@ -90,11 +90,11 @@ func (p *asyncTestPlatform) SupportsShareStreams() bool {
 }
 
 type bareNoCapPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 }
 
 type shareOnlyNoStreamPlatform struct {
-	platform.Platform
+	stubPlainPlatform
 	support platform.CapabilitySupport
 	onShare func(ctx context.Context, w platform.Window, data platform.ShareData, anchor platform.Rect, done func(error))
 }

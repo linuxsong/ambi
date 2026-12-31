@@ -85,15 +85,11 @@ func deliverTouchBatch(b xiTouchBatch) {
 }
 
 func canAcceptTouch(w *window) bool {
-	return w != nil && !w.closed && !w.hidden && w.h != nil && !windowFFITripped(w)
+	return w != nil && !w.closed && !w.hidden && w.h != nil
 }
 
 func canDeliverTouch(w *window) bool {
-	return w != nil && !w.closed && w.h != nil && !windowFFITripped(w)
-}
-
-func windowFFITripped(w *window) bool {
-	return w != nil && w.p != nil && w.p.ffiTripped()
+	return w != nil && !w.closed && w.h != nil
 }
 
 func windowDoubleClickInterval(w *window) time.Duration {
@@ -522,13 +518,10 @@ func (xi *xInput) cancelWindowTouches(w *window) {
 	}
 	for i := range removed {
 		deliverTouchBatch(touchCancelBatch(removed[i], time.Time{}))
-		if windowFFITripped(w) {
-			return
-		}
 	}
 }
 
-func (xi *xInput) cancelRemovedDeviceTouches(p *plat) {
+func (xi *xInput) cancelRemovedDeviceTouches() {
 	var stack [inlineTouchCancelCap]xiTouchContact
 	removed := xi.touch.drainContacts(stack[:0], func(c xiTouchContact) bool {
 		d := xi.devices[c.source]
@@ -536,8 +529,5 @@ func (xi *xInput) cancelRemovedDeviceTouches(p *plat) {
 	})
 	for i := range removed {
 		deliverTouchBatch(touchCancelBatch(removed[i], time.Time{}))
-		if p != nil && p.ffiTripped() {
-			return
-		}
 	}
 }

@@ -30,6 +30,8 @@ type editableClickLayoutIdentity struct {
 	weight     Weight
 	lang       langID
 	family     familyID
+	effXF      scrollbarAffine2D
+	env        textLayoutEnvSig
 }
 
 type editableClickRecord struct {
@@ -60,6 +62,10 @@ type editableDragSession struct {
 	lastPos      Point
 	lastMods     Modifiers
 	edgeLastTick time.Time
+	// The press that ended a composition keeps the preedit scroll on screen until
+	// a frame publishes the next committed one.
+	hasScrollXOverride bool
+	scrollXOverride    float32
 	// No shadow timer boolean: w.timers.hasInternalTimer(internalTimerEdgeScroll, editableEdgeScrollTimerKey) is the sole SSOT.
 }
 
@@ -70,7 +76,7 @@ type editableInputState struct {
 }
 
 func isLiveEditablePointerNode(t *treeStore, n *RenderNode) bool {
-	if !nodeEligibleForPointer(t, n) || n.kind != kindEditableText || n.flags&flagRedacted != 0 {
+	if !nodeEligibleForPointer(t, n) || n.kind != kindEditableText || n.flags&(flagRedacted|flagFocusExcluded) != 0 {
 		return false
 	}
 	ec := n.editableCold()
@@ -88,12 +94,16 @@ func (r *inputRouter) findEditablePointerTarget(chain []NodeID) *RenderNode {
 	return nil
 }
 
-func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState) (bounds Rect, scrollOff Point, layout editableClickLayoutIdentity) {
+func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state *TextFieldState, overrideScrollX float32, override bool) (bounds Rect, scrollOff Point, layout editableClickLayoutIdentity) {
 	_, localContentRect, _ := editablePaddingAndContentRect(target)
 	bounds = shiftRectToWindowCoords(t, target, localContentRect)
 	ec := target.editableCold()
 	scale := normalizeScale(t.presentedScale)
 	multi := ec.effectiveMultiLine()
+	env := ec.resolvedSig.env
+	if !ec.resolved && r.win != nil {
+		env = r.win.pipeline.textLayoutEnv(ec.textScaleFixed)
+	}
 	layout = editableClickLayoutIdentity{
 		scale:      scale,
 		multiLine:  multi,
@@ -104,6 +114,8 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		weight:     ec.weight,
 		lang:       ec.lang,
 		family:     ec.family,
+		effXF:      nodeSameLayerAffine2D(t, target),
+		env:        env,
 	}
 	if multi {
 		if sc := target.scrollCold(); sc != nil {
@@ -111,17 +123,20 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		}
 		return bounds, scrollOff, layout
 	}
-	if ec.para != nil && len(ec.para.Lines) > 0 && ec.layoutTextRev == state.textRev {
+	if para, _, scrollX := ec.singleLineHitLayout(state); para != nil {
+		if override {
+			scrollX = clampF32(overrideScrollX, 0, singleLineMaxScrollX(&para.Lines[0], bounds.Width, scale))
+		}
 		focused := target.flags&flagHasFocus != 0 && r.win.active
-		scrollOff.X = singleLineOriginX(&ec.para.Lines[0], bounds, scale, ec.textAlign, focused, ec.committedScrollX) - bounds.X
+		scrollOff.X = singleLineOriginX(&para.Lines[0], bounds, scale, ec.textAlign, focused, scrollX) - bounds.X
 	} else {
 		scrollOff.X = -ec.committedScrollX
 	}
 	return bounds, scrollOff, layout
 }
 
-func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int) int {
-	bounds, scrollOff, layout := r.editableClickGeom(t, target, state)
+func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode, state *TextFieldState, ev PointerEvent, rawClicks int, overrideScrollX float32, override bool) int {
+	bounds, scrollOff, layout := r.editableClickGeom(t, target, state, overrideScrollX, override)
 	now := r.eventNow()
 	prev := r.editable.lastClick
 	sameTarget := prev.count > 0 &&
@@ -140,7 +155,7 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 		}
 	} else if rawClicks <= 0 {
 		dt := now.Sub(prev.at)
-		if sameTarget && dt >= 0 && dt <= doubleClickMaxInterval && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
+		if sameTarget && dt >= 0 && dt <= r.win.doubleClickInterval() && distSq(ev.Position, prev.pos) <= doubleClickMaxDistSq {
 			clicks = prev.count + 1
 		}
 	}
@@ -161,16 +176,38 @@ func (r *inputRouter) resolveEditableDownClicks(t *treeStore, target *RenderNode
 }
 
 func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev PointerEvent, rawClicks int) {
+	r.beginEditablePointerGestureWithOldSel(target, ev, rawClicks, nil, false)
+}
+
+// beginEditablePointerGestureWithOldSel starts the press gesture on target.
+// committedNow reports that this same press ended a composition on target's
+// document and nothing has rewritten the document since.
+func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, ev PointerEvent, rawClicks int, deferred *deferredIMECommitSel, committedNow bool) {
 	t := r.tree()
 	ec := target.editableCold()
 	state := ec.state
 	// Clear regular Div lastClick so alternating card <-> editable clicks never trigger outer OnDoubleClick.
 	r.lastClick = clickRecord{}
 
-	idx, aff, ok := r.editableDragHitOffset(t, target, ev.Position)
+	var idx int
+	var aff text.Affinity
+	var ok bool
+	overrideScrollX, override := r.refreshEditableHitLayout(t, target, committedNow)
+	if override {
+		idx, aff, ok = r.editableHitOffsetAt(t, target, ev.Position, overrideScrollX)
+	} else {
+		idx, aff, ok = r.editableDragHitOffset(t, target, ev.Position)
+	}
 	if !ok {
 		r.clearEditableClickRecord()
 		return
+	}
+	useOverrideOldSel := false
+	var overrideOldSel TextSelection
+	if deferred != nil && deferred.active && deferred.nodeID == target.id && deferred.state == state {
+		useOverrideOldSel = true
+		overrideOldSel = deferred.oldSel
+		deferred.active = false
 	}
 	multi := ec.effectiveMultiLine()
 	var mode editableSelectMode
@@ -184,7 +221,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 		anchorEnd = state.sel.Anchor
 		nextSel = TextSelection{Anchor: anchorStart, Focus: idx}
 	} else {
-		clicks := r.resolveEditableDownClicks(t, target, state, ev, rawClicks)
+		clicks := r.resolveEditableDownClicks(t, target, state, ev, rawClicks, overrideScrollX, override)
 		mode = editableSelectMode((clicks - 1) % 3)
 		if mode == editableSelectChar {
 			anchorStart, anchorEnd = idx, idx
@@ -213,9 +250,16 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 		anchorEnd:   anchorEnd,
 		lastPos:     ev.Position,
 		lastMods:    ev.Modifiers,
+
+		hasScrollXOverride: override,
+		scrollXOverride:    overrideScrollX,
 	}
 	if ev.Type != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
+	}
+	if mode == editableSelectChar && r.win != nil && !r.win.ime.sync.lastSynced.selecting {
+		r.win.markIMESyncDirty()
+		r.win.wakeIfPendingDeferredWork()
 	}
 	completed := false
 	defer func() {
@@ -223,7 +267,7 @@ func (r *inputRouter) beginEditablePointerGesture(target *RenderNode, ev Pointer
 			r.resetEditableInteraction()
 		}
 	}()
-	r.win.applyEditableSelectionMode(t, target.id, nextSel, nextAff, false, 0, true)
+	r.win.applyEditableSelectionModeWithOldSel(t, target.id, nextSel, nextAff, false, 0, true, useOverrideOldSel, overrideOldSel)
 	completed = true
 	_ = r.validateEditableDragAfterCallback(gen, target.id, state, textRev, false)
 }
@@ -241,7 +285,7 @@ func (r *inputRouter) validateEditableDragAfterCallback(
 		return nil // already stopped or replaced by a newer drag session; never kill replacement
 	}
 	live := r.resolveLiveEditableForDrag(r.tree(), d)
-	if live == nil || (requireVisibleActive && !r.win.isVisibleActive()) || r.dispatchRevoked() ||
+	if live == nil || (requireVisibleActive && !r.win.canAcceptPointerOrWheelInput()) || r.dispatchRevoked() ||
 		d.targetID != targetID || d.state != state || state.textRev != textRev {
 		r.stopEditableDrag()
 		return nil
@@ -290,10 +334,15 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 func (r *inputRouter) stopEditableDrag() {
 	wasActive := r.editable.drag.active
 	prevType := r.editable.drag.pointerType
+	wasCharDrag := wasActive && r.editable.drag.mode == editableSelectChar
 	r.disarmEditableEdgeScrollTimer()
 	r.editable.drag = editableDragSession{}
 	if wasActive && prevType != PointerTouch && r.win != nil {
 		r.win.markCursorDirty()
+	}
+	if wasCharDrag && r.win != nil && r.win.ime.sync.lastSynced.selecting {
+		r.win.markIMESyncDirty()
+		r.win.wakeIfPendingDeferredWork()
 	}
 }
 
@@ -331,6 +380,7 @@ func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
 		r.stopEditableDrag()
 		return
 	}
+	r.editable.drag.hasScrollXOverride = false
 	// If the live editable switched to single-line, lost scrollability, or was
 	// clipped completely out of view, keep drag selection alive while immediately
 	// disarming edge auto-scroll.
@@ -365,13 +415,19 @@ func (r *inputRouter) resolveLiveEditableForDrag(t *treeStore, d *editableDragSe
 func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
 	ec := n.editableCold()
 	if !ec.effectiveMultiLine() {
+		if d := &r.editable.drag; d.hasScrollXOverride && d.targetID == n.id {
+			return r.editableHitOffsetAt(t, n, winPos, d.scrollXOverride)
+		}
 		return r.editableHitOffset(t, n, winPos)
+	}
+	hitPos, isLocal, ok := editablePointerPos(t, n, winPos)
+	if !ok {
+		return 0, text.AffinityStrong, false
 	}
 	visPadBox, topClipped, bottomClipped, ok := editableVisiblePadBox(t, n)
 	if !ok {
 		return 0, text.AffinityStrong, false
 	}
-	hitPos := winPos
 	sc := n.scrollCold()
 	if hitPos.Y < visPadBox.Y && (editableEdgeCanScrollFurther(sc, -1) || topClipped) {
 		hitPos.Y = visPadBox.Y
@@ -379,13 +435,65 @@ func (r *inputRouter) editableDragHitOffset(t *treeStore, n *RenderNode, winPos 
 		scale := normalizeScale(t.presentedScale)
 		hitPos.Y = visBottom - min(1/scale, visPadBox.Height/2)
 	}
-	return r.editableHitOffset(t, n, hitPos)
+	return r.editableHitOffsetInSpace(t, n, hitPos, isLocal, 0)
+}
+
+// refreshEditableHitLayout lays out the current document when the press that is
+// about to be hit-tested first committed a composition whose text no presented
+// layout shows: an InputFilter rewrote it, or its preedit never reached a frame.
+// When that commit is this same press (committedNow), it also returns the preedit
+// scroll still on screen, which the single-line gesture keeps hit-testing with;
+// the committed scroll itself stays owned by commitEditableFrames.
+func (r *inputRouter) refreshEditableHitLayout(t *treeStore, n *RenderNode, committedNow bool) (overrideScrollX float32, override bool) {
+	ec := n.editableCold()
+	state, preedit, pipe := ec.state, ec.preedit, r.win.pipeline
+	if ec.layoutTextRev == state.textRev || (preedit != nil && preedit.doc == state.text) {
+		return 0, false
+	}
+	scale := normalizeScale(t.presentedScale)
+	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
+	env := pipe.textLayoutEnv(ec.textScaleFixed)
+	if ec.effectiveMultiLine() {
+		_, contentRect, _ := editablePaddingAndContentRect(n)
+		ec.ensureMultiLineLayout(pipe.fonts, editableWrapWidthPx(contentRect.Width, scale), scale, rtl, env)
+		return 0, false
+	}
+	if ec.ensureSingleLineLayout(pipe.fonts, scale, rtl, env) == nil || !committedNow || preedit == nil {
+		return 0, false
+	}
+	return preedit.committedScrollX, true
 }
 
 func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Point) (int, text.Affinity, bool) {
-	winBounds, ok := nodeWindowBounds(t, n)
+	ec := n.editableCold()
+	_, _, scrollX := ec.singleLineHitLayout(ec.state)
+	return r.editableHitOffsetAt(t, n, winPos, scrollX)
+}
+
+// editableHitOffsetAt hit-tests winPos with a single-line field scrolled to
+// scrollX, clamped to the line it hit-tests: a document that shrank since the
+// last frame must not push the whole line out of the field.
+func (r *inputRouter) editableHitOffsetAt(t *treeStore, n *RenderNode, winPos Point, scrollX float32) (int, text.Affinity, bool) {
+	pos, isLocal, ok := editablePointerPos(t, n, winPos)
 	if !ok {
 		return 0, text.AffinityStrong, false
+	}
+	return r.editableHitOffsetInSpace(t, n, pos, isLocal, scrollX)
+}
+
+func (r *inputRouter) editableHitOffsetInSpace(t *treeStore, n *RenderNode, pos Point, isLocal bool, scrollX float32) (int, text.Affinity, bool) {
+	var dx, dy float32
+	if isLocal {
+		if n.flags&flagHidden != 0 {
+			return 0, text.AffinityStrong, false
+		}
+	} else {
+		winBounds, ok := nodeWindowBounds(t, n)
+		if !ok {
+			return 0, text.AffinityStrong, false
+		}
+		dx = winBounds.X - n.bounds.X
+		dy = winBounds.Y - n.bounds.Y
 	}
 	ec := n.editableCold()
 	state := ec.state
@@ -393,16 +501,18 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 		return 0, text.AffinityStrong, true
 	}
 	localPadBox, localContentRect, pad := editablePaddingAndContentRect(n)
-	dx := winBounds.X - n.bounds.X
-	dy := winBounds.Y - n.bounds.Y
 	contentX := localContentRect.X + dx
 	contentY := localContentRect.Y + dy
 	padBoxY := localPadBox.Y + dy
 	scale := normalizeScale(t.presentedScale)
 
 	if ec.effectiveMultiLine() {
+		blocks := ec.blocks
 		if !ec.hasFreshBlocks() {
-			return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+			if ec.preedit == nil || ec.preedit.blocks == nil || ec.preedit.doc != state.text {
+				return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
+			}
+			blocks = ec.preedit.blocks
 		}
 		var scrollY float32
 		if sc := n.scrollCold(); sc != nil {
@@ -410,13 +520,14 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 		}
 		textOriginY := padBoxY + pad[0] - scrollY
 		shiftFn := ec.lineShiftFunc(max(localContentRect.Width, 0), scale)
-		idx, aff := ec.blocks.IndexAt((winPos.X-contentX)*scale, (winPos.Y-textOriginY)*scale, shiftFn)
+		idx, aff := blocks.IndexAt((pos.X-contentX)*scale, (pos.Y-textOriginY)*scale, shiftFn)
 		return idx, aff, true
 	}
-	if ec.para == nil || len(ec.para.Lines) == 0 || ec.layoutTextRev != state.textRev {
+	para, breakMap, _ := ec.singleLineHitLayout(state)
+	if para == nil {
 		return snapToGraphemeBoundary(state.text, state.sel.Focus), state.affinity, true
 	}
-	line := &ec.para.Lines[0]
+	line := &para.Lines[0]
 	winContentRect := Rect{
 		X:      contentX,
 		Y:      contentY,
@@ -424,9 +535,10 @@ func (r *inputRouter) editableHitOffset(t *treeStore, n *RenderNode, winPos Poin
 		Height: localContentRect.Height,
 	}
 	focused := n.flags&flagHasFocus != 0 && r.win.active
-	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, ec.committedScrollX)
-	projIdx, aff := line.IndexAtX((winPos.X - originX) * scale)
-	return projToOrigOffset(projIdx, ec.breakMap), aff, true
+	scrollX = clampF32(scrollX, 0, singleLineMaxScrollX(line, localContentRect.Width, scale))
+	originX := singleLineOriginX(line, winContentRect, scale, ec.textAlign, focused, scrollX)
+	projIdx, aff := line.IndexAtX((pos.X - originX) * scale)
+	return projToOrigOffset(projIdx, breakMap), aff, true
 }
 
 func editableWordRangeAt(s string, idx int) (start, end int) {
@@ -505,9 +617,70 @@ func editableEdgeScrollVelocity(dist float32) float32 {
 	return 120 + t*(900-120)
 }
 
-// editableVisiblePadBox returns the editable node's window-space padding box
-// intersected with all ancestor/root/overlay clips, along with whether the
-// top or bottom edge is strictly clipped by that clip rect.
+func nodeChainHas25D(n *RenderNode) bool {
+	for cur := n; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if _, _, effActive := nodeVisualEffect(cur); effActive {
+			return true
+		}
+	}
+	return false
+}
+
+func computeNodeSameLayerAffine2D(t *treeStore, chain []*RenderNode, scale float32) scrollbarAffine2D {
+	s := normalizeScale(scale)
+	var baseXFX float32
+	xf := identityScrollbarAffine2D()
+	for i, cur := range slices.Backward(chain) {
+		if es, er, effActive := nodeVisualEffect(cur); effActive {
+			xf = xf.concatEffect(effectOriginPoint(cur), es, er)
+		}
+		if i == 0 {
+			continue
+		}
+		if isPinnedRowActive(cur) {
+			if m := computePinnedRowMetricsWithBaseX(t, cur, s, baseXFX); m.active {
+				zone := pinnedChildZone(cur, chain[i-1])
+				xf = xf.translate(m.zoneLogicalDx(zone), 0)
+				baseXFX = m.zoneNextXF(zone)
+			}
+			continue
+		}
+		if cur.flags&flagScrollable != 0 {
+			if sc := cur.scrollCold(); sc != nil {
+				sh := sc.presentedScrollShift(s)
+				xf = xf.translate(-sh.X, -sh.Y)
+				snapX, _ := sc.snappedPhysicalShift(s)
+				baseXFX -= snapX
+			}
+		}
+	}
+	return xf
+}
+
+func nodeSameLayerAffine2D(t *treeStore, target *RenderNode) scrollbarAffine2D {
+	var chainBuf [nodeChainStackCap]*RenderNode
+	chain, has25D := appendSameLayerChain(chainBuf[:0], target)
+	if !has25D {
+		return scrollbarAffine2D{}
+	}
+	return computeNodeSameLayerAffine2D(t, chain, t.presentedScale)
+}
+
+func editablePointerPos(t *treeStore, n *RenderNode, winPos Point) (Point, bool, bool) {
+	if nodeChainHas25D(n) {
+		localPos, ok := windowToNodeHitPoint(t, n, winPos)
+		if !ok {
+			return Point{}, true, false
+		}
+		return localPos, true, true
+	}
+	return winPos, false, true
+}
+
+// editableVisiblePadBox returns the editable node's visible padding box
+// intersected with all ancestor/root/overlay clips (in node-local hit space
+// under active 2.5D transforms, or window space otherwise), along with whether
+// the top or bottom edge is strictly clipped by that clip rect.
 func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClipped, bottomClipped, ok bool) {
 	if t == nil || n == nil || n.flags&flagHidden != 0 {
 		return Rect{}, false, false, false
@@ -515,6 +688,20 @@ func editableVisiblePadBox(t *treeStore, n *RenderNode) (visPadBox Rect, topClip
 	localPadBox, _, _ := editablePaddingAndContentRect(n)
 	if localPadBox.Empty() {
 		return Rect{}, false, false, false
+	}
+	var chainBuf [nodeChainStackCap]*RenderNode
+	if chain, has25D := appendSameLayerChain(chainBuf[:0], n); has25D {
+		clip, okClip := computeNodeLocalClip25D(t, chain, normalizeScale(t.presentedScale), nodeHasLiveMovingScale)
+		if !okClip {
+			return Rect{}, false, false, false
+		}
+		vis := localPadBox.Intersect(clip)
+		if vis.Empty() {
+			return Rect{}, false, false, false
+		}
+		topClipped = clip.Y > localPadBox.Y
+		bottomClipped = clip.Y+clip.Height < localPadBox.Y+localPadBox.Height
+		return vis, topClipped, bottomClipped, true
 	}
 	winPadBox := shiftRectToWindowCoords(t, n, localPadBox)
 	clip := nodeWindowClipRect(t, n)
@@ -546,14 +733,24 @@ func (r *inputRouter) syncEditableEdgeScrollTimer(n *RenderNode, winPos Point) {
 	r.syncEditableEdgeScrollTimerAt(n, winPos, r.eventNow())
 }
 
-func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
-	winPadBox, sc, ok := r.editableScrollablePadBox(r.tree(), n)
+func (r *inputRouter) editableEdgeScrollContext(t *treeStore, n *RenderNode, winPos Point) (*scrollCold, int, float32, bool) {
+	pos, _, ok := editablePointerPos(t, n, winPos)
 	if !ok {
-		r.disarmEditableEdgeScrollTimer()
-		return
+		return nil, 0, 0, false
 	}
-	dir, _ := editableEdgeScrollDirection(winPadBox, winPos.Y)
+	padBox, sc, ok := r.editableScrollablePadBox(t, n)
+	if !ok {
+		return nil, 0, 0, false
+	}
+	dir, dist := editableEdgeScrollDirection(padBox, pos.Y)
 	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
+		return nil, 0, 0, false
+	}
+	return sc, dir, dist, true
+}
+
+func (r *inputRouter) syncEditableEdgeScrollTimerAt(n *RenderNode, winPos Point, now time.Time) {
+	if _, _, _, ok := r.editableEdgeScrollContext(r.tree(), n, winPos); !ok {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}
@@ -586,7 +783,7 @@ func (r *inputRouter) armEditableEdgeScrollTimer(targetID NodeID, now time.Time)
 
 func (w *Window) onEditableEdgeScrollTick() {
 	r := &w.input
-	if !w.isVisibleActive() {
+	if !w.canAcceptPointerOrWheelInput() {
 		r.stopEditableDrag()
 		return
 	}
@@ -597,13 +794,8 @@ func (w *Window) onEditableEdgeScrollTick() {
 		r.stopEditableDrag()
 		return
 	}
-	winPadBox, sc, ok := r.editableScrollablePadBox(t, n)
+	sc, dir, dist, ok := r.editableEdgeScrollContext(t, n, d.lastPos)
 	if !ok {
-		r.disarmEditableEdgeScrollTimer()
-		return
-	}
-	dir, dist := editableEdgeScrollDirection(winPadBox, d.lastPos.Y)
-	if dir == 0 || !editableEdgeCanScrollFurther(sc, dir) {
 		r.disarmEditableEdgeScrollTimer()
 		return
 	}
@@ -633,10 +825,11 @@ func (w *Window) onEditableEdgeScrollTick() {
 
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
-	r.enterInputDispatch(d.pointerID, d.pointerType, PointerMove, PointerButtonNone)
+	prevKind := r.enterInputDispatchWithKind(inputKindPointer, d.pointerID, d.pointerType, PointerMove, PointerButtonNone)
 	completed := false
 	defer func() {
 		r.leaveInputDispatch()
+		r.popInputKind(prevKind)
 		if !completed {
 			r.resetEditableInteraction()
 		}

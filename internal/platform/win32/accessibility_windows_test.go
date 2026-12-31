@@ -3,12 +3,18 @@
 package win32
 
 import (
+	"bytes"
+	"errors"
+	"log"
 	"os"
 	"runtime"
+	"strings"
+	"sync"
 	"testing"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/accesskit"
 	"golang.org/x/sys/windows"
 )
 
@@ -534,11 +540,13 @@ func TestAccessibilityFlushTriStateAndQueryReschedule(t *testing.T) {
 		}
 	})
 
-	if loadWindowAccessKit() == nil && os.Getenv("AMBI_GUI_TESTS") != "1" {
+	if os.Getenv("AMBI_GUI_TESTS") != "1" && loadWindowAccessKit() == nil {
 		return
 	}
 
 	t.Run("real-accesskit-dll", func(t *testing.T) {
+		t.Setenv("AMBI_WIN32_UIA", "")
+		t.Setenv("AMBI_ACCESSKIT", "1")
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
@@ -586,6 +594,10 @@ func TestAccessibilityFlushTriStateAndQueryReschedule(t *testing.T) {
 			if w.ax == nil {
 				p.shutdown()
 				t.Fatal("loadWindowAccessKit failed; real accesskit.dll is required under AMBI_GUI_TESTS=1")
+			}
+			if _, isUIA := w.ax.adapter.(*uiaBridge); isUIA {
+				p.shutdown()
+				t.Fatal("real-accesskit-dll unexpectedly initialized native *uiaBridge")
 			}
 			return w, hwnd
 		}
@@ -879,4 +891,182 @@ func TestAccessibilityAnnounceUiaGatingAndSafePoint(t *testing.T) {
 	if len(bridge.roots) != 1 || bridge.roots[0] != step2Root {
 		t.Fatalf("hidden step 2 skipped normal root update: roots=%+v", bridge.roots)
 	}
+}
+
+func TestAccessibilityEnvPrecedence(t *testing.T) {
+	origListening := uiaClientsListening
+	defer func() { uiaClientsListening = origListening }()
+	uiaClientsListening = func() bool { return true }
+
+	missingLib := t.TempDir() + `\missing-accesskit.dll`
+	cases := []struct {
+		name      string
+		a11y      string
+		accessKit string
+		uia       string
+	}{
+		{name: "a11y_0_alone", a11y: "0"},
+		{name: "a11y_0_overrides_uia_1", a11y: "0", uia: "1"},
+		{name: "a11y_0_overrides_accesskit_1", a11y: "0", accessKit: "1"},
+		{name: "a11y_0_overrides_uia_and_accesskit_1", a11y: "0", accessKit: "1", uia: "1"},
+		{name: "accesskit_0_compat_overrides_uia_1", accessKit: "0", uia: "1"},
+		{name: "a11y_1_keeps_accesskit_0_compat", a11y: "1", accessKit: "0", uia: "1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AMBI_A11Y", tc.a11y)
+			t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+			t.Setenv("AMBI_WIN32_UIA", tc.uia)
+			t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+			if lib := loadWindowAccessKit(); lib != nil {
+				t.Fatalf("loadWindowAccessKit() = %v, want nil", lib)
+			}
+			w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+			w.initAccessibility()
+			if w.ax != nil || w.PublishesAccessibility() {
+				t.Fatalf("initAccessibility created ax=%v publishes=%v, want nil/false", w.ax, w.PublishesAccessibility())
+			}
+			w.SetAccessibility(&platform.AXNode{Role: "window"})
+			if got := w.Announce("Muted", false); got != platform.AnnounceUnsupported {
+				t.Fatalf("Announce = %v, want AnnounceUnsupported", got)
+			}
+		})
+	}
+
+	t.Run("a11y_1_allows_uia_1", func(t *testing.T) {
+		t.Setenv("AMBI_A11Y", "1")
+		t.Setenv("AMBI_ACCESSKIT", "")
+		t.Setenv("AMBI_WIN32_UIA", "1")
+		t.Setenv("AMBI_ACCESSKIT_LIB", missingLib)
+		w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+		w.initAccessibility()
+		if w.ax == nil || w.ax.adapter == nil {
+			t.Fatal("AMBI_A11Y=1 + AMBI_WIN32_UIA=1 did not initialize UIA bridge")
+		}
+		if _, ok := w.ax.adapter.(*uiaBridge); !ok {
+			t.Fatalf("adapter type = %T, want *uiaBridge", w.ax.adapter)
+		}
+	})
+
+	t.Run("uia_1_overrides_accesskit_1_and_skips_bundle_load", func(t *testing.T) {
+		origDisabled := accessKitDisabledByBundle
+		origLoad := loadAccessKitLibrary
+		t.Cleanup(func() {
+			accessKitDisabledByBundle = origDisabled
+			loadAccessKitLibrary = origLoad
+		})
+		disabledCalls, loadCalls := 0, 0
+		accessKitDisabledByBundle = func() bool {
+			disabledCalls++
+			return true
+		}
+		loadAccessKitLibrary = func() (*accesskit.Library, error) {
+			loadCalls++
+			return nil, errors.New("should not be called")
+		}
+		t.Setenv("AMBI_A11Y", "")
+		t.Setenv("AMBI_ACCESSKIT", "1")
+		t.Setenv("AMBI_WIN32_UIA", "1")
+		w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+		w.initAccessibility()
+		if w.ax == nil || w.ax.adapter == nil {
+			t.Fatal("AMBI_WIN32_UIA=1 + AMBI_ACCESSKIT=1 did not initialize UIA bridge")
+		}
+		if _, ok := w.ax.adapter.(*uiaBridge); !ok {
+			t.Fatalf("adapter type = %T, want *uiaBridge", w.ax.adapter)
+		}
+		if disabledCalls != 0 || loadCalls != 0 {
+			t.Fatalf("native UIA path called AccessKit hooks: disabled=%d load=%d", disabledCalls, loadCalls)
+		}
+	})
+
+	t.Run("accesskit_1_fail_closed_and_logs_once", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			accessKit   string
+			win32UIA    string
+			bundledOff  bool
+			loadErr     error
+			wantLogText string
+		}{
+			{
+				name:        "explicit_accesskit_disabled_by_bundle",
+				accessKit:   "1",
+				bundledOff:  true,
+				wantLogText: "win32: AccessKit unavailable: " + accesskit.ErrDisabled.Error(),
+			},
+			{
+				name:        "explicit_accesskit_overrides_uia_0_disabled_by_bundle",
+				accessKit:   "1",
+				win32UIA:    "0",
+				bundledOff:  true,
+				wantLogText: "win32: AccessKit unavailable: " + accesskit.ErrDisabled.Error(),
+			},
+			{
+				name:        "explicit_accesskit_load_error",
+				accessKit:   "1",
+				loadErr:     errors.New("synthetic missing dll"),
+				wantLogText: "win32: AccessKit unavailable: synthetic missing dll",
+			},
+			{
+				name:       "default_disabled_by_bundle_silent",
+				bundledOff: true,
+			},
+			{
+				name:        "default_load_error_logs_once",
+				loadErr:     errors.New("synthetic default missing dll"),
+				wantLogText: "win32: AccessKit unavailable: synthetic default missing dll",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				origDisabled := accessKitDisabledByBundle
+				origLoad := loadAccessKitLibrary
+				origLogOut := log.Writer()
+				accessKitUnavailableOnce = sync.Once{}
+				var logBuf bytes.Buffer
+				log.SetOutput(&logBuf)
+				t.Cleanup(func() {
+					accessKitDisabledByBundle = origDisabled
+					loadAccessKitLibrary = origLoad
+					log.SetOutput(origLogOut)
+					accessKitUnavailableOnce = sync.Once{}
+				})
+				loadCalls := 0
+				accessKitDisabledByBundle = func() bool { return tc.bundledOff }
+				loadAccessKitLibrary = func() (*accesskit.Library, error) {
+					loadCalls++
+					return nil, tc.loadErr
+				}
+				t.Setenv("AMBI_A11Y", "")
+				t.Setenv("AMBI_ACCESSKIT", tc.accessKit)
+				t.Setenv("AMBI_WIN32_UIA", tc.win32UIA)
+
+				for range 2 {
+					w := &window{p: &plat{windows: make(map[uintptr]*window)}, hwnd: 1, dpi: 96, ready: true}
+					w.initAccessibility()
+					if w.ax != nil || w.PublishesAccessibility() {
+						t.Fatalf("expected fail-closed nil adapter, got ax=%v publishes=%v", w.ax, w.PublishesAccessibility())
+					}
+				}
+				wantLoadCalls := 2
+				if tc.bundledOff {
+					wantLoadCalls = 0
+				}
+				if loadCalls != wantLoadCalls {
+					t.Fatalf("loadCalls = %d, want %d", loadCalls, wantLoadCalls)
+				}
+				logged := logBuf.String()
+				if tc.wantLogText == "" {
+					if logged != "" {
+						t.Fatalf("expected silent disabled-by-bundle default, got log %q", logged)
+					}
+					return
+				}
+				if count := strings.Count(logged, tc.wantLogText); count != 1 {
+					t.Fatalf("log count for %q = %d, want 1; full log=%q", tc.wantLogText, count, logged)
+				}
+			})
+		}
+	})
 }

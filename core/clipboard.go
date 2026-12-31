@@ -833,17 +833,10 @@ func (c *appClipboardState) ensureMem(a *App) *memClipboard {
 	return c.mem
 }
 
-func (c *appClipboardState) closeAll(a *App) {
-	if a != nil && a.plat != nil {
-		if c.watcherAttached {
-			if w, ok := a.plat.(platform.ClipboardWatcher); ok {
-				w.WatchClipboard(nil)
-			}
-			c.watcherAttached = false
-		}
-		if ac, ok := a.plat.(platform.AsyncClipboard); ok {
-			ac.SetClipboardWriteHandler(nil)
-		}
+func (c *appClipboardState) closeAll(a *App) any {
+	var merged any
+	if a != nil {
+		merged = a.detachNativeClipboardOnClose()
 	}
 	for ci := range c.activeImages {
 		ci.Cancel()
@@ -862,6 +855,7 @@ func (c *appClipboardState) closeAll(a *App) {
 	if c.mem != nil {
 		c.mem.reset()
 	}
+	return merged
 }
 
 func (a *App) isAsyncClipboardBackend() bool {
@@ -909,17 +903,21 @@ func (a *App) notifyClipboardChange() {
 	if a == nil || !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
 		return
 	}
+	tok := pushActiveUIApp(a)
+	defer popActiveUIApp(tok)
 	formats := a.queryClipboardFormatsRaw()
 	snapshot := slices.Clone(a.clipboard.changeSubs)
-	for _, sub := range snapshot {
-		if !a.canAcceptWindow() {
-			return
+	a.runHostCallbackScope(func() {
+		for _, sub := range snapshot {
+			if !a.canAcceptWindow() {
+				return
+			}
+			if !a.hasActiveChangeSub(sub.id) {
+				continue
+			}
+			sub.fn(formats)
 		}
-		if !a.hasActiveChangeSub(sub.id) {
-			continue
-		}
-		sub.fn(formats)
-	}
+	})
 }
 
 func (a *App) queryClipboardFormatsRaw() DataFormat {
@@ -964,8 +962,11 @@ func (a *App) writeClipboardInternal(pkg DataPackage) error {
 	if cb, ok := a.plat.(platform.Clipboard); ok {
 		return a.writeNativeRichClipboard(cb, prep)
 	}
-	// 3. Plain-text fallback platform: reject non-text formats, never write last.
+	// 3. Plain-text fallback platform: reject non-text formats and sensitive payloads, never write last.
 	if prep.formats != DataFormatText {
+		return ErrUnsupported
+	}
+	if prep.sensitive {
 		return ErrUnsupported
 	}
 	a.plat.WriteClipboard(prep.text)
@@ -1240,24 +1241,7 @@ func (a *App) ReadClipboard(ctx context.Context, want DataFormat, done func(Data
 }
 
 func (a *App) ensureClipboardWatcherAttached() {
-	if a.plat == nil || a.clipboard.watcherAttached || len(a.clipboard.changeSubs) == 0 {
-		return
-	}
-	plat := a.plat
-	w, ok := plat.(platform.ClipboardWatcher)
-	if !ok {
-		return
-	}
-	a.clipboard.watcherAttached = true
-	w.WatchClipboard(a.onPlatformClipboardChanged)
-	if a.plat != plat {
-		w.WatchClipboard(nil)
-		return
-	}
-	if !a.canAcceptWindow() || len(a.clipboard.changeSubs) == 0 {
-		a.clipboard.watcherAttached = false
-		w.WatchClipboard(nil)
-	}
+	a.attachNativeClipboardWatcher()
 }
 
 // OnClipboardChange subscribes to clipboard format-change notifications on the
@@ -1288,10 +1272,7 @@ func (a *App) OnClipboardChange(fn func(DataFormat)) (unsubscribe func()) {
 				}
 			}
 			if len(a.clipboard.changeSubs) == 0 && a.clipboard.watcherAttached {
-				a.clipboard.watcherAttached = false
-				if w, ok := a.plat.(platform.ClipboardWatcher); ok {
-					w.WatchClipboard(nil)
-				}
+				a.detachNativeClipboardWatcher()
 			}
 		})
 	}

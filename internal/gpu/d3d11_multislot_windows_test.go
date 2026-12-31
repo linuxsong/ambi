@@ -191,7 +191,7 @@ func d3d11VerifyAtlasPixelGrid(t *testing.T, img *image.RGBA, ids []uint32) {
 
 func renderD3D11TargetReadback(t *testing.T, c *Context, width, height int, sc *scene.Scene, raster scene.GlyphRasterizer) *image.RGBA {
 	t.Helper()
-	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	size := webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1}
@@ -256,7 +256,7 @@ func renderD3D11TargetReadback(t *testing.T, c *Context, width, height int, sc *
 
 func submitD3D11ContinuousFrame(t *testing.T, c *Context, view webgpu.TextureView, width, height int, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	t.Helper()
-	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("prepare: %v", err)
 	}
 	enc := c.draw.CreateCommandEncoder()
@@ -273,6 +273,7 @@ func submitD3D11ContinuousFrame(t *testing.T, c *Context, view webgpu.TextureVie
 }
 
 func TestD3D11MultiSlotSceneParity(t *testing.T) {
+	requireWGPUBackend(t)
 	wgpuCtx := openTestContext(t)
 	specs := buildD3D11ComparisonScenes(t)
 	k1Ctx, _ := newD3D11ContextWithInFlight(t, 1)
@@ -367,7 +368,7 @@ func TestD3D11UploadSlotsContinuousRenderParity(t *testing.T) {
 
 		for i := range frames {
 			sc := d3d11BuildDynamicAlternatingFrame(imgs, i, width, height)
-			if err := c.prepare(sc, f, width, height, webgpu.TextureFormatRGBA8Unorm); err != nil {
+			if err := c.prepare(sc, f, width, height, webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
 				t.Fatalf("frame %d prepare: %v", i, err)
 			}
 			enc := c.draw.CreateCommandEncoder()
@@ -625,6 +626,7 @@ func BenchmarkD3D11RenderFrameMultiSlot(b *testing.B) {
 		})
 	}
 	b.Run("wgpu", func(b *testing.B) {
+		requireWGPUBackend(b)
 		c := openTestContext(b)
 		draw := benchmarkTarget(b, c, width, height)
 		for range 4 {

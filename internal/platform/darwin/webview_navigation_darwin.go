@@ -84,8 +84,8 @@ func registerWebDelegate() error {
 		return err
 	}
 	// The decision handlers are Objective-C blocks (@?), not object pointers.
-	webDelegateClass.AddMethod(action, objc.NewIMP(wrapWebDecisionMethod(webDecideAction)), "v40@0:8@16@24@?32")
-	webDelegateClass.AddMethod(response, objc.NewIMP(wrapWebDecisionMethod(webDecideResponse)), "v40@0:8@16@24@?32")
+	addMethodGuarded(webDelegateClass, action, webDecideAction, "v40@0:8@16@24@?32")
+	addMethodGuarded(webDelegateClass, response, webDecideResponse, "v40@0:8@16@24@?32")
 	addWebUIMethods(webDelegateClass)
 	return nil
 }
@@ -105,7 +105,7 @@ func webProtocol(name string, methods map[objc.SEL]string, required bool) *objc.
 	return p
 }
 
-func webDecideAction(self objc.ID, _ objc.SEL, _ objc.ID, action objc.ID, decision objc.Block, called *bool) {
+func webDecideAction(self objc.ID, _ objc.SEL, _ objc.ID, action objc.ID, decision objc.Block) {
 	assertMain("WKWebView navigation policy")
 	if a := webHostApp(self); a != nil {
 		a.enterCallback()
@@ -118,16 +118,14 @@ func webDecideAction(self objc.ID, _ objc.SEL, _ objc.ID, action objc.ID, decisi
 		if h != nil {
 			h.newWindow(address)
 		}
-		*called = true
 		webDecision(decision, false)
 		return
 	}
 	allow := h != nil && h.allows(address)
-	*called = true
 	webDecision(decision, allow)
 }
 
-func webDecideResponse(self objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, decision objc.Block, called *bool) {
+func webDecideResponse(self objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, decision objc.Block) {
 	assertMain("WKWebView navigation response policy")
 	if a := webHostApp(self); a != nil {
 		a.enterCallback()
@@ -136,7 +134,6 @@ func webDecideResponse(self objc.ID, _ objc.SEL, _ objc.ID, response objc.ID, de
 	address := send(send(response, "response"), "URL")
 	h := webDelegates[self]
 	allow := h != nil && h.allows(address)
-	*called = true
 	webDecision(decision, allow)
 }
 

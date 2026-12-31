@@ -164,30 +164,37 @@ func TestWebTextStateTransitions(t *testing.T) {
 	var st webTextState
 
 	// Clearing undeclared state is a no-op with zero wire emission.
-	metaChanged, fieldSwitch, prevID := st.setDeclared(nil)
-	if metaChanged || fieldSwitch || prevID != "" {
-		t.Fatalf("undeclared nil setDeclared changed=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	res := st.setDeclared(nil)
+	if res.metaChanged || res.prevSession != 0 {
+		t.Fatalf("undeclared nil setDeclared res=%+v", res)
 	}
 	if _, _, _, shouldSend := st.applyTransition(true, false); shouldSend {
 		t.Fatal("undeclared applyTransition must not send")
 	}
 
-	// CaretH <= 0 falls back to field rect (X, Y, W, H) with caretH=0.
-	metaChanged, fieldSwitch, prevID = st.setDeclared(&platform.TextInput{
-		ID:     "f1",
-		X:      -10,
-		Y:      20,
-		W:      120,
-		H:      30,
-		CaretX: 99,
-		CaretY: 88,
-		CaretH: 0,
-		Text:   "secret-not-retained",
-	})
-	if metaChanged || fieldSwitch || prevID != "" {
-		t.Fatalf("initial declare unexpected flags: meta=%t switch=%t prev=%q", metaChanged, fieldSwitch, prevID)
+	// Non-secure TextInput with Session == 0 never falls back to ID (D4676).
+	res = st.setDeclared(&platform.TextInput{ID: "named-no-session", X: 1, Y: 2, W: 100, H: 24})
+	if res.metaChanged || st.declared || st.session != 0 {
+		t.Fatalf("Session==0 non-secure input wrongly activated: res=%+v decl=%t sess=%d", res, st.declared, st.session)
 	}
-	changed, _, snap, shouldSend := st.applyTransition(true, metaChanged)
+
+	// CaretH <= 0 falls back to field rect (X, Y, W, H) with caretH=0.
+	res = st.setDeclared(&platform.TextInput{
+		Session: 1,
+		ID:      "f1",
+		X:       -10,
+		Y:       20,
+		W:       120,
+		H:       30,
+		CaretX:  99,
+		CaretY:  88,
+		CaretH:  0,
+		Text:    "secret-not-retained",
+	})
+	if res.metaChanged || res.prevSession != 0 {
+		t.Fatalf("initial declare unexpected res=%+v", res)
+	}
+	changed, _, snap, shouldSend := st.applyTransition(true, res.metaChanged)
 	if !changed || !shouldSend || !snap.active || snap.sessionGen != 1 ||
 		snap.caretX != -10 || snap.caretY != 20 || snap.caretH != 0 || snap.w != 120 || snap.h != 30 {
 		t.Fatalf("unexpected initial snap: changed=%t send=%t snap=%+v", changed, shouldSend, snap)
@@ -206,53 +213,61 @@ func TestWebTextStateTransitions(t *testing.T) {
 	}
 
 	// Identical update suppresses duplicate send and does not change sessionGen.
-	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30})
-	changed, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{Session: 1, ID: "f1", X: -10, Y: 20, W: 120, H: 30})
+	changed, _, _, shouldSend = st.applyTransition(true, res.metaChanged)
 	if changed || shouldSend {
 		t.Fatalf("identical update should not change or send: changed=%t send=%t", changed, shouldSend)
 	}
 
-	// Multiline change bumps sessionGen and clears composing + ring.
+	// Defensive fallback for an unlawful in-place Multiline flip under the same
+	// Session (Multiline is immutable per non-zero Session per D4679): Web
+	// silently rotates sessionGen and clears composing + ring.
 	st.composing = true
 	st.recordSuppressedKey(5)
-	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
-	changed, prevComp, snap, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{Session: 1, ID: "f1", X: -10, Y: 20, W: 120, H: 30, Multiline: true})
+	changed, prevComp, snap, shouldSend = st.applyTransition(true, res.metaChanged)
 	if !changed || !prevComp || !shouldSend || snap.sessionGen != 4 || !snap.multiline || st.composing || st.consumeSuppressedKey(5) {
-		t.Fatalf("multiline switch failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
+		t.Fatalf("defensive in-place Multiline fallback failed: changed=%t prevComp=%t send=%t snap=%+v", changed, prevComp, shouldSend, snap)
 	}
 
-	// Switching to Secure returns prevFieldID, sends a single deactivate packet, and never emits coordinates.
-	metaChanged, fieldSwitch, prevID = st.setDeclared(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true})
-	if !fieldSwitch || prevID != "f1" {
-		t.Fatalf("fieldSwitch=%t prevID=%q, want true \"f1\"", fieldSwitch, prevID)
+	// Switching to Secure returns prevSession, sends a single deactivate packet, and never emits coordinates.
+	res = st.setDeclared(&platform.TextInput{ID: "pw", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	if !res.metaChanged || res.prevSession != 1 || st.session != 0 {
+		t.Fatalf("secure switch unexpected res=%+v sess=%d", res, st.session)
 	}
-	changed, _, snap, shouldSend = st.applyTransition(true, metaChanged)
+	changed, _, snap, shouldSend = st.applyTransition(true, res.metaChanged)
 	if !changed || !shouldSend || snap.active || st.mode != textModeSecure || snap.sessionGen != 5 || snap.w != 0 {
 		t.Fatalf("secure transition failed: changed=%t send=%t mode=%d snap=%+v", changed, shouldSend, st.mode, snap)
 	}
 	// Updating coordinates on Secure emits zero wire packets.
-	metaChanged, _, _ = st.setDeclared(&platform.TextInput{ID: "pw", X: 50, Y: 60, W: 70, H: 80, Secure: true})
-	_, _, _, shouldSend = st.applyTransition(true, metaChanged)
+	res = st.setDeclared(&platform.TextInput{ID: "pw", X: 50, Y: 60, W: 70, H: 80, Secure: true})
+	_, _, _, shouldSend = st.applyTransition(true, res.metaChanged)
 	if shouldSend {
 		t.Fatal("Secure coordinate update must emit zero wire packets")
 	}
 
 	// Direct Secure declaration from Off emits zero wire packets; clearing it resets declared state cleanly.
 	var sec webTextState
-	metaChanged, _, _ = sec.setDeclared(&platform.TextInput{ID: "pw0", X: 1, Y: 2, W: 3, H: 4, Secure: true})
-	_, _, _, shouldSend = sec.applyTransition(true, metaChanged)
+	res = sec.setDeclared(&platform.TextInput{ID: "pw0", X: 1, Y: 2, W: 3, H: 4, Secure: true})
+	_, _, _, shouldSend = sec.applyTransition(true, res.metaChanged)
 	if shouldSend || sec.mode != textModeSecure {
 		t.Fatalf("fresh Secure field must emit zero packets: send=%t mode=%d", shouldSend, sec.mode)
 	}
-	metaChanged, _, prevID = sec.setDeclared(nil)
-	if metaChanged || prevID != "pw0" || sec.declared || sec.fieldID != "" || sec.secure {
-		t.Fatalf("clearing declared Secure field failed: meta=%t prev=%q decl=%t sec=%t", metaChanged, prevID, sec.declared, sec.secure)
+	res = sec.setDeclared(nil)
+	if res.metaChanged || res.prevSession != 0 || sec.declared || sec.fieldID != "" || sec.secure {
+		t.Fatalf("clearing declared Secure field failed: res=%+v decl=%t sec=%t", res, sec.declared, sec.secure)
+	}
+
+	// Direct fail-closed guard in desiredMode when declared without a non-zero Session.
+	zeroSess := webTextState{declared: true, fieldID: "ax-only", session: 0}
+	if got := zeroSess.desiredMode(true); got != textModeOff {
+		t.Fatalf("desiredMode with declared=true session=0 = %d, want textModeOff", got)
 	}
 
 	// Overflow guard at maxSafeJSInt fails closed to textModeOff.
 	var ov webTextState
 	ov.sessionGen = maxSafeJSInt
-	ov.setDeclared(&platform.TextInput{ID: "ov", X: 0, Y: 0, W: 10, H: 10})
+	ov.setDeclared(&platform.TextInput{Session: 2, ID: "ov", X: 0, Y: 0, W: 10, H: 10})
 	changed, _, snap, shouldSend = ov.applyTransition(true, false)
 	if !changed || ov.mode != textModeOff || snap.active || shouldSend {
 		t.Fatalf("maxSafeJSInt overflow did not fail closed: changed=%t mode=%d send=%t snap=%+v", changed, ov.mode, shouldSend, snap)
@@ -261,7 +276,7 @@ func TestWebTextStateTransitions(t *testing.T) {
 	// Pure planning: identical base snapshot suppresses send without calling peekLink;
 	// linkOverflow populates (0, maxSafeJSInt) and returns linkOverflow=true.
 	var lp webTextState
-	lp.setDeclared(&platform.TextInput{ID: "f1", X: 1, Y: 2, W: 30, H: 20})
+	lp.setDeclared(&platform.TextInput{Session: 3, ID: "f1", X: 1, Y: 2, W: 30, H: 20})
 	peekCalls := 0
 	_, _, snap, shouldSend, linkOv := lp.applyTransitionWithLink(true, false, func(wantMode webTextMode) (uint32, uint64, bool) {
 		peekCalls++
@@ -280,7 +295,7 @@ func TestWebTextStateTransitions(t *testing.T) {
 	if shouldSend || peekCalls != 1 {
 		t.Fatalf("sameBaseTextWireSnap must short-circuit without peeking link: send=%t calls=%d", shouldSend, peekCalls)
 	}
-	lp.setDeclared(&platform.TextInput{ID: "f1", X: 5, Y: 6, W: 30, H: 20})
+	lp.setDeclared(&platform.TextInput{Session: 3, ID: "f1", X: 5, Y: 6, W: 30, H: 20})
 	_, _, snap, shouldSend, linkOv = lp.applyTransitionWithLink(true, false, func(webTextMode) (uint32, uint64, bool) {
 		return 9, maxSafeJSInt, true
 	}, false)
@@ -303,7 +318,7 @@ func TestWebTextStateForceSend(t *testing.T) {
 	}{
 		{
 			name:          "ime_resends_without_gen_bump",
-			input:         &platform.TextInput{ID: "tf", X: 1, Y: 2, W: 100, H: 24, CaretX: 3, CaretY: 4, CaretH: 18},
+			input:         &platform.TextInput{Session: 1, ID: "tf", X: 1, Y: 2, W: 100, H: 24, CaretX: 3, CaretY: 4, CaretH: 18},
 			active:        true,
 			wantMode:      textModeIME,
 			wantSend:      true,
@@ -314,7 +329,7 @@ func TestWebTextStateForceSend(t *testing.T) {
 		},
 		{
 			name:          "off_stays_silent",
-			input:         &platform.TextInput{ID: "tf", X: 1, Y: 2, W: 100, H: 24},
+			input:         &platform.TextInput{Session: 1, ID: "tf", X: 1, Y: 2, W: 100, H: 24},
 			active:        false,
 			wantMode:      textModeOff,
 			wantSend:      false,
@@ -357,5 +372,96 @@ func TestWebTextStateForceSend(t *testing.T) {
 					tc.wantMode, tc.wantSend, tc.wantGen, tc.wantPeekCalls, tc.wantNodeID, tc.wantLinkSeq)
 			}
 		})
+	}
+}
+
+func TestWebTextStateSessionAndAXLinkSemantics(t *testing.T) {
+	var st webTextState
+
+	// 1. Activate anonymous field (Session=10, ID="").
+	res := st.setDeclared(&platform.TextInput{Session: 10, ID: "", X: 1, Y: 2, W: 100, H: 24})
+	changed, _, snap, shouldSend := st.applyTransition(true, res.metaChanged)
+	if res.metaChanged || res.axLinkDirty || !changed || !shouldSend || snap.sessionGen != 1 {
+		t.Fatalf("initial anonymous session failed: res=%+v chg=%t send=%t snap=%+v", res, changed, shouldSend, snap)
+	}
+
+	// 2. Selection/text-only update (SelStart/SelEnd/TextRev/Text change, same Session)
+	//    must NOT bump sessionGen or rebuild the soft keyboard session.
+	st.composing = true
+	res = st.setDeclared(&platform.TextInput{
+		Session: 10, ID: "", X: 1, Y: 2, W: 100, H: 24,
+		Text: "abc", TextRev: 2, SelStart: 1, SelEnd: 3, ChangeCause: platform.TextChangeExternal,
+	})
+	changed, _, snap, shouldSend = st.applyTransition(true, res.metaChanged)
+	if res.metaChanged || res.axLinkDirty || changed || shouldSend || snap.sessionGen != 1 || !st.composing {
+		t.Fatalf("selection-only update disturbed session: res=%+v chg=%t send=%t gen=%d comp=%t",
+			res, changed, shouldSend, snap.sessionGen, st.composing)
+	}
+
+	// 3. Attaching or changing AX ID within the same Session sets axLinkDirty (forceSend)
+	//    without rotating sessionGen or dropping composition (D4676).
+	res = st.setDeclared(&platform.TextInput{
+		Session: 10, ID: "ax-10", X: 1, Y: 2, W: 100, H: 24,
+	})
+	changed, _, snap, shouldSend, _ = st.applyTransitionWithLink(true, res.metaChanged, func(webTextMode) (uint32, uint64, bool) {
+		return 42, 3, false
+	}, res.axLinkDirty)
+	if res.metaChanged || !res.axLinkDirty ||
+		changed || !shouldSend || snap.sessionGen != 1 || snap.textBridgeNodeID != 42 || !st.composing {
+		t.Fatalf("AX ID attach within same Session failed: res=%+v chg=%t send=%t snap=%+v comp=%t",
+			res, changed, shouldSend, snap, st.composing)
+	}
+
+	// 4. Switching Session (10 -> 11) rotates sessionGen and clears composing silently.
+	res = st.setDeclared(&platform.TextInput{
+		Session: 11, ID: "", X: 1, Y: 2, W: 100, H: 24,
+	})
+	changed, prevComp, snap, shouldSend := st.applyTransition(true, res.metaChanged)
+	if !res.metaChanged || res.prevSession != 10 ||
+		!changed || !prevComp || !shouldSend || snap.sessionGen != 2 || st.composing {
+		t.Fatalf("Session switch failed: res=%+v chg=%t prevComp=%t send=%t snap=%+v",
+			res, changed, prevComp, shouldSend, snap)
+	}
+
+	// 5. Explicitly zeroing Session (Session == 0, non-empty ID) retires IME mode.
+	st.composing = true
+	res = st.setDeclared(&platform.TextInput{Session: 0, ID: "ax-still-named", X: 1, Y: 2, W: 100, H: 24})
+	changed, prevComp, snap, shouldSend = st.applyTransition(true, res.metaChanged)
+	if !res.metaChanged || res.prevSession != 11 || !changed || !prevComp || !shouldSend || snap.active || st.mode != textModeOff {
+		t.Fatalf("Session==0 retirement failed: res=%+v chg=%t prevComp=%t send=%t mode=%d snap=%+v",
+			res, changed, prevComp, shouldSend, st.mode, snap)
+	}
+}
+
+func TestWebTextPlanTransitionInvalidatedLastSent(t *testing.T) {
+	var st webTextState
+	s0 := &platform.TextInput{Session: 1, X: 10, Y: 20, W: 100, H: 24}
+	res := st.setDeclared(s0)
+	_, _, snap0, shouldSend, _ := st.planTransitionWithLink(true, res.metaChanged, nil, false)
+	if !shouldSend || !snap0.active || st.lastSentValid {
+		t.Fatalf("planTransitionWithLink must not commit lastSentValid: send=%v snap=%+v valid=%v", shouldSend, snap0, st.lastSentValid)
+	}
+	st.commitLastSent(snap0)
+
+	// Identical update deduplicates when lastSentValid is true.
+	res = st.setDeclared(s0)
+	_, _, _, shouldSend, _ = st.planTransitionWithLink(true, res.metaChanged, nil, false)
+	if shouldSend {
+		t.Fatal("valid lastSentSnap should deduplicate identical S0")
+	}
+
+	// Invalidating before host side effect removes dedup blindspot for both IME restore and Off deactivate.
+	st.invalidateLastSent()
+	_, _, snapRestore, shouldSend, _ := st.planTransitionWithLink(true, false, nil, false)
+	if !shouldSend || !snapRestore.active || snapRestore.x != 10 {
+		t.Fatalf("invalidated lastSent must resend S0: send=%v snap=%+v", shouldSend, snapRestore)
+	}
+
+	// When hostEverSent is true and lastSentValid is false, Off transition must not early-return false.
+	st.commitLastSent(webTextWireSnap{active: false, sessionGen: 1})
+	st.invalidateLastSent()
+	_, _, snapOff, shouldSend, _ := st.planTransitionWithLink(false, false, nil, false)
+	if !shouldSend || snapOff.active {
+		t.Fatalf("invalidated non-IME transition must send deactivate: send=%v snap=%+v", shouldSend, snapOff)
 	}
 }

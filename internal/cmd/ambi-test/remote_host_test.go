@@ -2130,41 +2130,82 @@ func TestRemoteR1StepDeadlineLogFetchPreservesOutcomeAndPrestartAbort(t *testing
 	}
 
 	// 1. AMBI_TEST_STEP_TIMEOUT cancels waitContext promptly and stops an active remote unit.
+	// Decouple waiting for the prestarted unit from starting the step timeout timer.
 	envStepTO := newFakeRemoteEnv(t)
 	envStepTO.commitFile("internal/platform/x11/win_linux.go", "package x11\n")
 	if err := os.WriteFile(envStepTO.behavior, []byte("hold_until_stopped"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	const stepTimeout = 500 * time.Millisecond
 	rTO, outTO := envStepTO.newRunner(
-		"AMBI_TEST_STEPS=notify gui-if-touched",
-		"AMBI_TEST_STEP_TIMEOUT=6s",
+		"AMBI_TEST_STEPS=gui-if-touched",
+		"AMBI_TEST_STEP_TIMEOUT=500ms",
 	)
+	rTO.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
 	rTO.remoteHooks.pollInterval = 20 * time.Millisecond
 	rTO.remoteHooks.reconnectGrace = 10 * time.Second
-	rTO.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
-		if strings.HasSuffix(argv[0], "verify-notify.sh") {
-			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				if data, err := os.ReadFile(envStepTO.startedLog); err == nil && len(strings.TrimSpace(string(data))) > 0 {
-					return 0
-				}
-				time.Sleep(10 * time.Millisecond)
-			}
-			t.Error("prestart never started remote hold_until_stopped unit within step budget")
-			return 1
-		}
-		return 0
+	rTO.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int { return 0 }
+
+	logDirTO := filepath.Join(envStepTO.stateDir, "logs", "step-timeout")
+	if err := os.MkdirAll(logDirTO, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	if rc := rTO.RunTier("stage"); rc != 1 {
-		t.Fatalf("step timeout rc=%d, want 1\n%s", rc, outTO.String())
+	if err := os.WriteFile(filepath.Join(logDirTO, "env.txt"), []byte("# env\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(outTO.String(), "timed out after") {
-		t.Fatalf("step timeout message missing:\n%s", outTO.String())
+	var cleanupsTO cleanupStack
+	defer cleanupsTO.runAll()
+	runEnvTO := stepRunEnv{
+		tier:      TierStage,
+		workDir:   envStepTO.repo,
+		logDir:    logDirTO,
+		hasBase:   true,
+		mergeBase: gitRev(t, envStepTO.repo, "base"),
+		changed:   []string{"internal/platform/x11/win_linux.go"},
+		headRev:   gitRev(t, envStepTO.repo, "HEAD"),
+		cleanups:  &cleanupsTO,
+		hostMem:   rTO.hostMem(),
 	}
-	if stopped, _ := os.ReadFile(envStepTO.stoppedLog); len(strings.TrimSpace(string(stopped))) == 0 {
+	sched, err := rTO.newDAGScheduler(t.Context(), stepTimeout, []string{"gui-if-touched"}, runEnvTO, false, 2)
+	if err != nil {
+		t.Fatalf("newDAGScheduler: %v", err)
+	}
+	linuxSlot := guiSlotIndex("linux")
+	if linuxSlot < 0 || sched.graph.guiStates[0] == nil {
+		t.Fatalf("unexpected DAG graph for gui-if-touched: linuxSlot=%d guiState=%v", linuxSlot, sched.graph.guiStates[0])
+	}
+	groups := sched.graph.guiStates[0].targetSlots[linuxSlot].spec.remotePlan.groups
+	if len(groups) == 0 {
+		t.Fatal("expected non-empty remote linux groups for gui-if-touched")
+	}
+	preTask, err := rTO.newRemoteTask("step-to-prestart", envStepTO.repo, envStepTO.repo, "", logDirTO, stepTimeout, groups, true)
+	if err != nil {
+		t.Fatalf("newRemoteTask: %v", err)
+	}
+	preTask.start(sched.schedCtx, &cleanupsTO)
+	waitForRemoteUnitStarted(t, preTask, envStepTO.startedLog, preTask.unit)
+	sched.graph.guiStates[0].remote = preTask
+	sched.run()
+	cleanupsTO.runAll()
+
+	if !sched.ran[0] || sched.results[0].Code != 1 {
+		t.Fatalf("step timeout ran=%v code=%d, want ran=true code=1\n%s", sched.ran[0], sched.results[0].Code, outTO.String())
+	}
+	const wantTimeoutMsg = "test.sh: gui-if-touched timed out after 500ms (AMBI_TEST_STEP_TIMEOUT)"
+	if !strings.Contains(outTO.String(), wantTimeoutMsg) {
+		t.Fatalf("step timeout message missing %q:\n%s", wantTimeoutMsg, outTO.String())
+	}
+	if stopped, _ := os.ReadFile(envStepTO.stoppedLog); !strings.Contains(string(stopped), preTask.unit) {
 		started, _ := os.ReadFile(envStepTO.startedLog)
 		sshLog, _ := os.ReadFile(envStepTO.sshCallsLog)
-		t.Fatalf("remote unit not stopped on step deadline\nstarted=%q\nstopped=%q\nssh=%s\nout=%s", started, stopped, sshLog, outTO.String())
+		t.Fatalf("remote unit %s not stopped on step deadline\nstarted=%q\nstopped=%q\nssh=%s\nout=%s", preTask.unit, started, stopped, sshLog, outTO.String())
+	}
+	stepTOEnvBytes, err := os.ReadFile(filepath.Join(logDirTO, "env.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(stepTOEnvBytes), "remote_linux_class=cancelled") || strings.Contains(string(stepTOEnvBytes), "gui-if-touched-prestarted") {
+		t.Fatalf("step timeout env.txt unexpected:\n%s", stepTOEnvBytes)
 	}
 
 	// 2. Permanent log fetch failure when tests PASSED preserves class=pass, returns exit 2 (attention), NO fallback.
@@ -2744,17 +2785,72 @@ func TestRemoteR2LockDeadlineClampNativeCacheChunkFailAndMiscP2(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rLock, outLock := NewRunner(DefaultManifest(), cfgLock, repoLock, &bytes.Buffer{}, &bytes.Buffer{})
+	var lockOut, lockErr bytes.Buffer
+	rLock, err := NewRunner(DefaultManifest(), cfgLock, repoLock, &lockOut, &lockErr)
+	if err != nil {
+		t.Fatal(err)
+	}
 	rLock.OS = "darwin"
 	rLock.ProbeHost = func(h Host) (bool, string) { return h != HostLinux, "" }
-	rLock.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int { return 0 }
-	rLock.lockPollInterval = 20 * time.Millisecond
-	start := time.Now()
-	rcLock := rLock.RunTier("stage")
-	elapsed := time.Since(start)
-	if rcLock != 1 || elapsed > 2*time.Second {
-		t.Fatalf("locked gui rc=%d elapsed=%v (want rc=1, elapsed < 2s)\n%v", rcLock, elapsed, outLock)
+	execCalled := false
+	rLock.ExecStep = func(_ string, _ []string, _ io.Writer, _ []string) int {
+		execCalled = true
+		return 0
 	}
+	rLock.lockPollInterval = 20 * time.Millisecond
+
+	// Assert the clamped wait budget directly at acquireGUISharedLockRaw without
+	// relying on whole-RunTier wall-clock timing. Use a 30s budget distinct from
+	// 10m and cancel immediately once the first waiting line records the clamped
+	// remaining duration.
+	const clampBudget = 30 * time.Second
+	assertClampedRemaining := func(label, log string, minDur, maxDur time.Duration, requireLine bool) {
+		t.Helper()
+		const prefix = "remaining "
+		found := false
+		rest := log
+		for {
+			_, after, ok := strings.Cut(rest, prefix)
+			if !ok {
+				break
+			}
+			raw, tail, ok := strings.Cut(after, ")")
+			if !ok {
+				break
+			}
+			found = true
+			d, parseErr := time.ParseDuration(strings.TrimSpace(raw))
+			if parseErr != nil || d < minDur || d > maxDur {
+				t.Fatalf("%s logged unexpected remaining %q (parseErr=%v, want [%s, %s])\n%s", label, raw, parseErr, minDur, maxDur, log)
+			}
+			rest = tail
+		}
+		if requireLine && !found {
+			t.Fatalf("%s missing clamped remaining log line:\n%s", label, log)
+		}
+	}
+
+	clampCtx, cancelClamp := context.WithTimeout(context.Background(), clampBudget)
+	defer cancelClamp()
+	clampOut := newTriggerWriter("lock: waiting for", cancelClamp)
+	if rel, ok := rLock.acquireGUISharedLockRaw(clampCtx, clampOut); ok {
+		rel()
+		t.Fatal("acquireGUISharedLockRaw succeeded while exclusive lock was held")
+	}
+	assertClampedRemaining("acquireGUISharedLockRaw", clampOut.String(), clampBudget-5*time.Second, clampBudget, true)
+
+	rcLock := rLock.RunTier("stage")
+	tierLog := lockOut.String() + lockErr.String()
+	if rcLock != 1 || execCalled {
+		t.Fatalf("locked gui rc=%d execCalled=%v (want rc=1, execCalled=false)\n%s", rcLock, execCalled, tierLog)
+	}
+	if !strings.Contains(tierLog, "gui: ") {
+		t.Fatalf("locked gui output missing gui failure reason:\n%s", tierLog)
+	}
+	if !strings.Contains(tierLog, "timed out") && !strings.Contains(tierLog, context.DeadlineExceeded.Error()) && !strings.Contains(tierLog, "step deadline expired") {
+		t.Fatalf("locked gui output missing lock-wait timeout reason:\n%s", tierLog)
+	}
+	assertClampedRemaining("RunTier", tierLog, 0, 0, false)
 
 	// 2. Native deps manifest mismatch disables fastpath even when cache file matches current binary SHA.
 	envCache := newFakeRemoteEnv(t)
@@ -3377,6 +3473,30 @@ func waitForStartedUnit(t *testing.T, startedLog string, timeout time.Duration) 
 		time.Sleep(15 * time.Millisecond)
 	}
 	return false
+}
+
+func waitForRemoteUnitStarted(t *testing.T, task *remoteTask, startedLog, unit string) {
+	t.Helper()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if data, err := os.ReadFile(startedLog); err == nil && strings.Contains(string(data), unit) {
+			return
+		}
+		select {
+		case <-task.doneCh:
+			if data, err := os.ReadFile(startedLog); err == nil && strings.Contains(string(data), unit) {
+				return
+			}
+			task.mu.Lock()
+			out := task.outcome
+			task.mu.Unlock()
+			t.Fatalf("remote task %s exited before unit %s started: class=%s rc=%d note=%q", task.session, unit, out.class, out.rc, out.note)
+		case <-t.Context().Done():
+			t.Fatalf("test context ended before unit %s started: %v", unit, t.Context().Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func TestRemotePrestartAfterIndex(t *testing.T) {

@@ -14,6 +14,7 @@ const (
 	dxbcHeaderSize = 32
 	rd11Magic      = "RD11"
 
+	rdefHeaderSizeSM50 = 60
 	rdefBindSizeSM50   = 32
 	rdefBufferSizeSM50 = 24
 	rdefProgramVS      = 0xFFFE
@@ -26,6 +27,17 @@ const (
 	d3dSITBuffer  uint32 = 0 // D3D_SIT_CBUFFER
 	d3dSITTexture uint32 = 2 // D3D_SIT_TEXTURE
 	d3dSITSampler uint32 = 3 // D3D_SIT_SAMPLER
+
+	// SM 5.0 RDEF texture return type, SRV dimension, and input binding flags.
+	d3dReturnTypeFloat      uint32 = 5   // D3D_RETURN_TYPE_FLOAT
+	d3dSRVDimTexture2D      uint32 = 4   // D3D_SRV_DIMENSION_TEXTURE2D
+	d3dSIFComparisonSampler uint32 = 0x2 // D3D_SIF_COMPARISON_SAMPLER
+
+	// SM 5.0 SHEX declaration field encodings.
+	d3d10SBResourceDimTexture2D uint32 = 3
+	d3d10SBSamplerModeDefault   uint32 = 0
+	// Four channels of D3D10_SB_RETURN_TYPE_FLOAT (5) packed in 4-bit nibbles.
+	d3d10SBReturnTypeFloat4 uint32 = 0x5555
 
 	// D3D_NAME system value types.
 	d3dNameUndefined  uint32 = 0
@@ -216,8 +228,9 @@ func validateVertexISGN(key string, isgn []sigElement, attrCount int) error {
 			return fmt.Errorf("%s: disallowed SV_InstanceID input in ISGN", key)
 		}
 		if el.SystemValueType == d3dNameVertexID && upper == "SV_VERTEXID" {
-			if el.ComponentType != d3dComponentUint32 {
-				return fmt.Errorf("%s: SV_VertexID component type=%d, want uint32(%d)", key, el.ComponentType, d3dComponentUint32)
+			if el.SemanticIndex != 0 || el.ComponentType != d3dComponentUint32 || el.Mask != 0x1 {
+				return fmt.Errorf("%s: SV_VertexID = (idx=%d comp=%d mask=%#x), want (idx=0 uint32(%d) mask=0x1)",
+					key, el.SemanticIndex, el.ComponentType, el.Mask, d3dComponentUint32)
 			}
 			vertexIDCount++
 			continue
@@ -225,6 +238,9 @@ func validateVertexISGN(key string, isgn []sigElement, attrCount int) error {
 		if upper != "TEXCOORD" || el.SystemValueType != d3dNameUndefined || el.ComponentType != d3dComponentFloat32 {
 			return fmt.Errorf("%s: unexpected VS ISGN element %s%d (sv=%d comp=%d)",
 				key, el.SemanticName, el.SemanticIndex, el.SystemValueType, el.ComponentType)
+		}
+		if el.Mask != 0xF {
+			return fmt.Errorf("%s: VS ISGN TEXCOORD%d mask=%#x, want 0xf", key, el.SemanticIndex, el.Mask)
 		}
 		if seenTex[el.SemanticIndex] {
 			return fmt.Errorf("%s: duplicate TEXCOORD%d in VS ISGN", key, el.SemanticIndex)
@@ -241,6 +257,23 @@ func validateVertexISGN(key string, isgn []sigElement, attrCount int) error {
 		if !seenTex[i] {
 			return fmt.Errorf("%s: VS ISGN missing TEXCOORD%d", key, i)
 		}
+	}
+	return nil
+}
+
+func validateFragmentOSGN(key string, osgn []sigElement) error {
+	if len(osgn) != 1 {
+		return fmt.Errorf("%s: PS OSGN len=%d, want 1", key, len(osgn))
+	}
+	el := osgn[0]
+	if !strings.EqualFold(el.SemanticName, "SV_Target") ||
+		el.SemanticIndex != 0 ||
+		el.SystemValueType != d3dNameUndefined ||
+		el.ComponentType != d3dComponentFloat32 ||
+		el.Register != 0 ||
+		el.Mask != 0xF {
+		return fmt.Errorf("%s: unexpected PS OSGN element %s%d (sv=%d comp=%d reg=%d mask=%#x), want SV_Target0 (sv=0 comp=3 reg=0 mask=0xf)",
+			key, el.SemanticName, el.SemanticIndex, el.SystemValueType, el.ComponentType, el.Register, el.Mask)
 	}
 	return nil
 }
@@ -318,8 +351,8 @@ func checkRDEFHeader(contract moduleContract, rdef []byte) error {
 	headerSize := binary.LittleEndian.Uint32(rdef[32:36])
 	cbSize := binary.LittleEndian.Uint32(rdef[36:40])
 	bindSize := binary.LittleEndian.Uint32(rdef[40:44])
-	if headerSize != 60 {
-		return fmt.Errorf("%s: RDEF headerSize=%d, want 60", key, headerSize)
+	if headerSize != rdefHeaderSizeSM50 {
+		return fmt.Errorf("%s: RDEF headerSize=%d, want %d", key, headerSize, rdefHeaderSizeSM50)
 	}
 	if cbSize != rdefBufferSizeSM50 {
 		return fmt.Errorf("%s: RDEF cbStructSize=%d, want %d", key, cbSize, rdefBufferSizeSM50)
@@ -333,6 +366,9 @@ func checkRDEFHeader(contract moduleContract, rdef []byte) error {
 func parseRDEFCBMap(key string, rdef []byte) (map[string]uint32, error) {
 	cbCount := binary.LittleEndian.Uint32(rdef[0:4])
 	cbOff := binary.LittleEndian.Uint32(rdef[4:8])
+	if cbCount != 0 && cbOff < rdefHeaderSizeSM50 {
+		return nil, fmt.Errorf("%s: RDEF CB table offset=%d overlaps header (< %d)", key, cbOff, rdefHeaderSizeSM50)
+	}
 	tableEnd := uint64(cbOff) + uint64(cbCount)*rdefBufferSizeSM50
 	if tableEnd > uint64(len(rdef)) {
 		return nil, fmt.Errorf("%s: RDEF CB table overflows chunk", key)
@@ -345,6 +381,9 @@ func parseRDEFCBMap(key string, rdef []byte) (map[string]uint32, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%s: RDEF CB[%d] name: %w", key, i, err)
 		}
+		if _, dup := sizes[name]; dup {
+			return nil, fmt.Errorf("%s: RDEF duplicate constant buffer name %q", key, name)
+		}
 		sz := binary.LittleEndian.Uint32(rdef[base+12 : base+16])
 		sizes[name] = sz
 	}
@@ -355,6 +394,9 @@ func matchRDEFBindings(contract moduleContract, bindings []reflectedBinding, rde
 	key := contract.canonicalKey()
 	bindCount := binary.LittleEndian.Uint32(rdef[8:12])
 	bindOff := binary.LittleEndian.Uint32(rdef[12:16])
+	if bindCount != 0 && bindOff < rdefHeaderSizeSM50 {
+		return fmt.Errorf("%s: RDEF bind table offset=%d overlaps header (< %d)", key, bindOff, rdefHeaderSizeSM50)
+	}
 	tableEnd := uint64(bindOff) + uint64(bindCount)*rdefBindSizeSM50
 	if tableEnd > uint64(len(rdef)) {
 		return fmt.Errorf("%s: RDEF bind table overflows chunk", key)
@@ -363,8 +405,15 @@ func matchRDEFBindings(contract moduleContract, bindings []reflectedBinding, rde
 		return fmt.Errorf("%s: RDEF binding count=%d, want %d", key, bindCount, len(bindings))
 	}
 	byName := make(map[string]reflectedBinding, len(bindings))
+	expectedCBCount := 0
 	for _, b := range bindings {
 		byName[b.ReflectName] = b
+		if b.Kind == resKindCBuffer {
+			expectedCBCount++
+		}
+	}
+	if len(cbSizes) != expectedCBCount {
+		return fmt.Errorf("%s: RDEF constant buffer count=%d, want %d (cbMap=%v)", key, len(cbSizes), expectedCBCount, cbSizes)
 	}
 	matched := make(map[string]bool, len(bindings))
 	for i := range bindCount {
@@ -374,25 +423,46 @@ func matchRDEFBindings(contract moduleContract, bindings []reflectedBinding, rde
 		if err != nil {
 			return fmt.Errorf("%s: RDEF bind[%d] name: %w", key, i, err)
 		}
-		inType := binary.LittleEndian.Uint32(rdef[base+4 : base+8])
-		bindPoint := binary.LittleEndian.Uint32(rdef[base+20 : base+24])
-		bindNum := binary.LittleEndian.Uint32(rdef[base+24 : base+28])
-		exp, ok := byName[name]
-		if !ok {
-			return fmt.Errorf("%s: RDEF unexpected binding name %q (type=%d slot=%d)", key, name, inType, bindPoint)
+		if matched[name] {
+			return fmt.Errorf("%s: RDEF duplicate binding name %q", key, name)
 		}
-		wantType := d3dInputTypeForKind(exp.Kind)
-		if inType != wantType || bindPoint != exp.BindPoint || bindNum != 1 {
-			return fmt.Errorf("%s: RDEF binding %q = (type=%d point=%d count=%d), want (type=%d point=%d count=1)",
-				key, name, inType, bindPoint, bindNum, wantType, exp.BindPoint)
-		}
-		if exp.Kind == resKindCBuffer && cbSizes[name] < exp.MinCBBytes {
-			return fmt.Errorf("%s: RDEF cbuffer %q size=%d < min %d (cbMap=%v)", key, name, cbSizes[name], exp.MinCBBytes, cbSizes)
+		if err := checkRDEFBindingEntry(key, rdef[base:base+rdefBindSizeSM50], name, byName, cbSizes); err != nil {
+			return err
 		}
 		matched[name] = true
 	}
-	if len(matched) != len(bindings) {
-		return fmt.Errorf("%s: RDEF matched %d/%d bindings", key, len(matched), len(bindings))
+	return nil
+}
+
+func checkRDEFBindingEntry(key string, entry []byte, name string, byName map[string]reflectedBinding, cbSizes map[string]uint32) error {
+	inType := binary.LittleEndian.Uint32(entry[4:8])
+	retType := binary.LittleEndian.Uint32(entry[8:12])
+	dim := binary.LittleEndian.Uint32(entry[12:16])
+	bindPoint := binary.LittleEndian.Uint32(entry[20:24])
+	bindNum := binary.LittleEndian.Uint32(entry[24:28])
+	flags := binary.LittleEndian.Uint32(entry[28:32])
+	exp, ok := byName[name]
+	if !ok {
+		return fmt.Errorf("%s: RDEF unexpected binding name %q (type=%d slot=%d)", key, name, inType, bindPoint)
+	}
+	wantType := d3dInputTypeForKind(exp.Kind)
+	if inType != wantType || bindPoint != exp.BindPoint || bindNum != 1 {
+		return fmt.Errorf("%s: RDEF binding %q = (type=%d point=%d count=%d), want (type=%d point=%d count=1)",
+			key, name, inType, bindPoint, bindNum, wantType, exp.BindPoint)
+	}
+	if exp.Kind == resKindCBuffer {
+		cbSz, hasCB := cbSizes[name]
+		if !hasCB || cbSz < exp.MinCBBytes {
+			return fmt.Errorf("%s: RDEF cbuffer %q size=%d (present=%t) < min %d (cbMap=%v)",
+				key, name, cbSz, hasCB, exp.MinCBBytes, cbSizes)
+		}
+	}
+	if exp.Kind == resKindTexture && (retType != d3dReturnTypeFloat || dim != d3dSRVDimTexture2D) {
+		return fmt.Errorf("%s: RDEF texture %q = (retType=%d dim=%d), want (FLOAT(%d) TEXTURE2D(%d))",
+			key, name, retType, dim, d3dReturnTypeFloat, d3dSRVDimTexture2D)
+	}
+	if exp.Kind == resKindSampler && (flags&d3dSIFComparisonSampler) != 0 {
+		return fmt.Errorf("%s: RDEF sampler %q must not set D3D_SIF_COMPARISON_SAMPLER (flags=%#x)", key, name, flags)
 	}
 	return nil
 }
@@ -450,6 +520,8 @@ func validateStrippedDXBC(contract moduleContract, raw []byte) (isgn, osgn []sig
 		if err := validateVertexISGN(key, isgn, contract.AttrCount); err != nil {
 			return nil, nil, nil, err
 		}
+	} else if err := validateFragmentOSGN(key, osgn); err != nil {
+		return nil, nil, nil, err
 	}
 	regs, err = decodeSHEXRegisters(contract, shexRaw)
 	if err != nil {
@@ -489,40 +561,64 @@ func decodeSHEXRegisters(contract moduleContract, data []byte) ([]string, error)
 	if int(words[1]) != len(words) {
 		return nil, fmt.Errorf("%s: SHEX declared length=%d words != actual %d words", key, words[1], len(words))
 	}
-	return walkSHEXInstructions(key, words)
+	regs, cbSizes, err := walkSHEXInstructions(key, words)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkSHEXMinCBBytes(contract, cbSizes); err != nil {
+		return nil, err
+	}
+	return regs, nil
 }
 
-func walkSHEXInstructions(key string, words []uint32) ([]string, error) {
+func checkSHEXMinCBBytes(contract moduleContract, cbSizes map[string]uint64) error {
+	key := contract.canonicalKey()
+	for _, exp := range contract.Resources {
+		if exp.Kind != resKindCBuffer {
+			continue
+		}
+		if got, ok := cbSizes[exp.Register]; ok && got < uint64(exp.MinCBBytes) {
+			return fmt.Errorf("%s: SHEX cbuffer %s size=%d bytes < min %d", key, exp.Register, got, exp.MinCBBytes)
+		}
+	}
+	return nil
+}
+
+func walkSHEXInstructions(key string, words []uint32) ([]string, map[string]uint64, error) {
 	seen := make(map[string]bool)
+	cbSizes := make(map[string]uint64)
 	regs := make([]string, 0, 4)
 	for pc := 2; pc < len(words); {
 		tok0 := words[pc]
 		op := tok0 & 0x7FF
 		instLen, err := shexInstructionLen(words, pc, op)
 		if err != nil {
-			return nil, fmt.Errorf("%s at pc=%d: %w", key, pc, err)
+			return nil, nil, fmt.Errorf("%s at pc=%d: %w", key, pc, err)
 		}
 		if isForbiddenSHEXDecl(op) {
-			return nil, fmt.Errorf("%s: forbidden SHEX resource declaration opcode %d at pc=%d", key, op, pc)
+			return nil, nil, fmt.Errorf("%s: forbidden SHEX resource declaration opcode %d at pc=%d", key, op, pc)
 		}
 		if op > maxValidSM50Opcode {
-			return nil, fmt.Errorf("%s: unknown SM 5.0 opcode %d at pc=%d", key, op, pc)
+			return nil, nil, fmt.Errorf("%s: unknown SM 5.0 opcode %d at pc=%d", key, op, pc)
 		}
 		if op == d3d10OpcodeDclResource || op == d3d10OpcodeDclConstantBuffer || op == d3d10OpcodeDclSampler {
-			reg, err := parseSHEXDeclRegister(op, words[pc:pc+int(instLen)])
+			reg, cbBytes, err := parseSHEXDeclRegister(op, words[pc:pc+int(instLen)])
 			if err != nil {
-				return nil, fmt.Errorf("%s at pc=%d: %w", key, pc, err)
+				return nil, nil, fmt.Errorf("%s at pc=%d: %w", key, pc, err)
 			}
 			if seen[reg] {
-				return nil, fmt.Errorf("%s: duplicate SHEX declaration for register %s at pc=%d", key, reg, pc)
+				return nil, nil, fmt.Errorf("%s: duplicate SHEX declaration for register %s at pc=%d", key, reg, pc)
 			}
 			seen[reg] = true
+			if cbBytes > 0 {
+				cbSizes[reg] = cbBytes
+			}
 			regs = append(regs, reg)
 		}
 		pc += int(instLen)
 	}
 	slices.Sort(regs)
-	return regs, nil
+	return regs, cbSizes, nil
 }
 
 func shexInstructionLen(words []uint32, pc int, op uint32) (uint32, error) {
@@ -547,9 +643,9 @@ func shexInstructionLen(words []uint32, pc int, op uint32) (uint32, error) {
 	return instLen, nil
 }
 
-func parseSHEXDeclRegister(op uint32, inst []uint32) (string, error) {
+func parseSHEXDeclRegister(op uint32, inst []uint32) (string, uint64, error) {
 	if len(inst) < 3 {
-		return "", fmt.Errorf("declaration opcode %d too short (%d words)", op, len(inst))
+		return "", 0, fmt.Errorf("declaration opcode %d too short (%d words)", op, len(inst))
 	}
 	idx := 1
 	// Skip extended opcode tokens (bit 31 set on tok0, though declarations normally lack them).
@@ -563,7 +659,7 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, error) {
 		}
 	}
 	if idx >= len(inst) {
-		return "", fmt.Errorf("declaration opcode %d missing operand token", op)
+		return "", 0, fmt.Errorf("declaration opcode %d missing operand token", op)
 	}
 	opTok := inst[idx]
 	idx++
@@ -581,31 +677,45 @@ func parseSHEXDeclRegister(op uint32, inst []uint32) (string, error) {
 	indexDim := (opTok >> 20) & 0x3
 	idx0Rep := (opTok >> 22) & 0x7
 	if idx0Rep != d3d10OperandIndexImm32 || idx >= len(inst) {
-		return "", fmt.Errorf("declaration opcode %d unsupported index encoding (dim=%d rep=%d)", op, indexDim, idx0Rep)
+		return "", 0, fmt.Errorf("declaration opcode %d unsupported index encoding (dim=%d rep=%d)", op, indexDim, idx0Rep)
 	}
 	regNum := inst[idx]
 	switch op {
 	case d3d10OpcodeDclConstantBuffer:
 		idx1Rep := (opTok >> 25) & 0x7
 		if opType != d3d10OperandTypeCBuffer || indexDim != 2 {
-			return "", fmt.Errorf("dcl_constantbuffer invalid operand (type=%d dim=%d)", opType, indexDim)
+			return "", 0, fmt.Errorf("dcl_constantbuffer invalid operand (type=%d dim=%d)", opType, indexDim)
 		}
-		if idx1Rep != d3d10OperandIndexImm32 || idx+1 >= len(inst) || inst[idx+1] == 0 {
-			return "", fmt.Errorf("dcl_constantbuffer invalid size encoding (idx1Rep=%d words=%d)", idx1Rep, len(inst)-idx-1)
+		if idx1Rep != d3d10OperandIndexImm32 || idx+2 != len(inst) || inst[idx+1] == 0 {
+			return "", 0, fmt.Errorf("dcl_constantbuffer invalid size encoding (idx1Rep=%d words=%d)", idx1Rep, len(inst)-idx-1)
 		}
-		return fmt.Sprintf("b%d", regNum), nil
+		return fmt.Sprintf("b%d", regNum), uint64(inst[idx+1]) * 16, nil
 	case d3d10OpcodeDclResource:
+		resDim := (inst[0] >> 11) & 0x1F
 		if opType != d3d10OperandTypeResource || indexDim != 1 {
-			return "", fmt.Errorf("dcl_resource invalid operand (type=%d dim=%d)", opType, indexDim)
+			return "", 0, fmt.Errorf("dcl_resource invalid operand (type=%d dim=%d)", opType, indexDim)
 		}
-		return fmt.Sprintf("t%d", regNum), nil
+		if resDim != d3d10SBResourceDimTexture2D {
+			return "", 0, fmt.Errorf("dcl_resource invalid dimension %d, want TEXTURE2D(%d)", resDim, d3d10SBResourceDimTexture2D)
+		}
+		if idx+2 != len(inst) || inst[idx+1] != d3d10SBReturnTypeFloat4 {
+			return "", 0, fmt.Errorf("dcl_resource invalid return type encoding (words=%d)", len(inst)-idx-1)
+		}
+		return fmt.Sprintf("t%d", regNum), 0, nil
 	case d3d10OpcodeDclSampler:
+		sampMode := (inst[0] >> 11) & 0xF
 		if opType != d3d10OperandTypeSampler || indexDim != 1 {
-			return "", fmt.Errorf("dcl_sampler invalid operand (type=%d dim=%d)", opType, indexDim)
+			return "", 0, fmt.Errorf("dcl_sampler invalid operand (type=%d dim=%d)", opType, indexDim)
 		}
-		return fmt.Sprintf("s%d", regNum), nil
+		if sampMode != d3d10SBSamplerModeDefault {
+			return "", 0, fmt.Errorf("dcl_sampler invalid mode %d, want DEFAULT(%d)", sampMode, d3d10SBSamplerModeDefault)
+		}
+		if idx+1 != len(inst) {
+			return "", 0, fmt.Errorf("dcl_sampler unexpected trailing words (words=%d)", len(inst)-idx-1)
+		}
+		return fmt.Sprintf("s%d", regNum), 0, nil
 	default:
-		return "", fmt.Errorf("unexpected declaration opcode %d", op)
+		return "", 0, fmt.Errorf("unexpected declaration opcode %d", op)
 	}
 }
 

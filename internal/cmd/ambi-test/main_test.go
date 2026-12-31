@@ -2402,6 +2402,42 @@ if ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dy
   echo "UNEXPECTED_OK"
   exit 1
 fi
+if bad_out=$(ambi_resolve_file); then
+  echo "NO_ARG_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "NO_ARG_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if bad_out=$(ambi_resolve_file ""); then
+  echo "EMPTY_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "EMPTY_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if bad_out=$(ambi_resolve_file "$WT/missing-dir/foo.dylib" 2>/dev/null); then
+  echo "MISSING_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "MISSING_STDOUT=$bad_out" >&2
+  exit 1
+fi
+if [[ $(ambi_resolve_file "/foo.dylib") != "/foo.dylib" ]]; then
+  echo "ROOT_SLASH_MISMATCH" >&2
+  exit 1
+fi
+go() {
+  printf '%s\n' "$WT/bad-dir/libwgpu_native.dylib"
+  return 0
+}
+if bad_out=$(ambi_verify_third_party wgpu darwin-arm64 wgpu/darwin-arm64/libwgpu_native.dylib "$WT" "$WT"); then
+  echo "VERIFY_BAD_DIR_OK" >&2
+  exit 1
+elif [[ -n $bad_out ]]; then
+  echo "VERIFY_BAD_DIR_STDOUT=$bad_out" >&2
+  exit 1
+fi
 `
 	var outNative, errNative bytes.Buffer
 	cmdNative := exec.Command("bash", "-c", scriptNative)
@@ -5050,6 +5086,9 @@ esac
 		writeMock, run := h.writeMock, h.run
 		// vm-test.sh: no install in an unattended run.
 		writeMock("qemu-system-aarch64", `set -euo pipefail
+	if [[ ${MOCK_QEMU_EXIT:-0} != 0 ]]; then
+	  exit "$MOCK_QEMU_EXIT"
+	fi
 	printf 'VM status: paused (shutdown)\n'
 	while IFS= read -r cmd; do [[ $cmd == quit ]] && break; done
 	exit 0
@@ -5068,10 +5107,20 @@ esac
 	    cp -R "$a" "$MOCK_JOB_DIR_OUT"
 	  fi
 	  if [[ $a == ::/ambi-job/result.log ]]; then
+	    if [[ ${MOCK_VM_NO_RESULT_LOG:-0} == 1 ]]; then
+	      exit 1
+	    fi
 	    if [[ -n ${MOCK_VM_RESULT:-} ]]; then
 	      printf '%s' "$MOCK_VM_RESULT" >"$last"
 	    else
 	      printf '### pkg\nPASS\n' >"$last"
+	    fi
+	  fi
+	  if [[ $a == ::/ambi-job/foreground.log ]]; then
+	    if [[ -n ${MOCK_VM_FOREGROUND:-} ]]; then
+	      printf '%s' "$MOCK_VM_FOREGROUND" >"$last"
+	    else
+	      exit 1
 	    fi
 	  fi
 	done
@@ -5102,9 +5151,38 @@ esac
 			}
 		}
 		runCmdOut := filepath.Join(st.TempDir(), "run.cmd")
-		vmPassEnv := append([]string{"MOCK_RUN_CMD_OUT=" + runCmdOut}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmPassEnv); rc != 0 || !strings.Contains(out, "passed") {
-			st.Fatalf("vm-test rc=%d, want 0 from its own result\n%s", rc, out)
+		vmPassEnv := append([]string{
+			"MOCK_RUN_CMD_OUT=" + runCmdOut,
+			"MOCK_VM_FOREGROUND=12:00:00 TestWin\r\n",
+		}, vmEnv...)
+		rcPass, outPass := run("scripts/windows/vm-test.sh", nil, vmPassEnv)
+		if rcPass != 0 || !strings.Contains(outPass, "passed (log: ") {
+			st.Fatalf("vm-test rc=%d, want 0 with per-run log path\n%s", rcPass, outPass)
+		}
+		logPathRe := regexp.MustCompile(`passed \(log: ([^)\n]+)\)`)
+		logMatch := logPathRe.FindStringSubmatch(outPass)
+		if logMatch == nil {
+			st.Fatalf("vm-test output missing per-run log path:\n%s", outPass)
+		}
+		runLogPath := logMatch[1]
+		if filepath.Dir(runLogPath) != vmDir || !strings.HasPrefix(filepath.Base(runLogPath), "result-") || strings.HasSuffix(runLogPath, "last-result.log") {
+			st.Fatalf("unexpected per-run log path %q (vmDir=%q)", runLogPath, vmDir)
+		}
+		runLogData, err := os.ReadFile(runLogPath)
+		if err != nil || string(runLogData) != "### pkg\nPASS\n" {
+			st.Fatalf("per-run log corrupted by concurrent last-result.log overwrite: err=%v data=%q", err, runLogData)
+		}
+		fgMatches, err := filepath.Glob(filepath.Join(vmDir, "foreground-*"))
+		if err != nil || len(fgMatches) != 1 {
+			st.Fatalf("expected 1 per-run foreground log, got %v (err=%v)", fgMatches, err)
+		}
+		fgData, err := os.ReadFile(fgMatches[0])
+		if err != nil || string(fgData) != "12:00:00 TestWin\n" {
+			st.Fatalf("per-run foreground log = %q, err=%v", fgData, err)
+		}
+		lastFgData, err := os.ReadFile(filepath.Join(vmDir, "last-foreground.log"))
+		if err != nil || string(lastFgData) != "12:00:00 TestWin\n" {
+			st.Fatalf("last-foreground.log = %q, err=%v", lastFgData, err)
 		}
 		runCmdData, err := os.ReadFile(runCmdOut)
 		if err != nil || !strings.Contains(string(runCmdData), "set AMBI_REQUIRE_GPU=1\r\n") {
@@ -5115,6 +5193,74 @@ esac
 		}
 		if !strings.Contains(string(runCmdData), "missing accesskit.dll") {
 			st.Fatalf("default amd64 run.cmd missing accesskit.dll check:\n%s", runCmdData)
+		}
+		if strings.Contains(string(runCmdData), "set AMBI_ACCESSKIT=1\r\n") || strings.Contains(string(runCmdData), "set AMBI_WIN32_UIA=1\r\n") {
+			st.Fatalf("default amd64 run.cmd unexpectedly forced backend env:\n%s", runCmdData)
+		}
+
+		// Verify missing result.log with exit-code.txt fails explicitly.
+		vmNoResultEnv := append([]string{"MOCK_VM_NO_RESULT_LOG=1"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoResultEnv); rc != 1 || !strings.Contains(out, "the agent recorded no result.log; the guest screen is in "+vmDir+"/screen.png") {
+			st.Fatalf("vm-test missing result.log rc=%d, want 1 with explicit message\n%s", rc, out)
+		}
+
+		// Verify incomplete VM run with a captured result.log reports the per-run log path.
+		vmCrashEnv := append([]string{"MOCK_QEMU_EXIT=1"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmCrashEnv); rc != 1 || !strings.Contains(out, "the VM did not finish the run (log: "+vmDir+"/result-") {
+			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
+		}
+
+		// Verify relative AMBI_VM_DIR and AMBI_WINDOWS_ISO resolve against caller cwd,
+		// while absolute AMBI_WINDOWS_ISO is preserved verbatim.
+		callerDir := st.TempDir()
+		runFromCaller := func(extraEnv []string) (int, string) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join(wtDir, "scripts", "windows", "vm-test.sh"))
+			cmd.WaitDelay = 5 * time.Second
+			cmd.Dir = callerDir
+			cmd.Env = append([]string{
+				"PATH=" + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + st.TempDir(),
+				"TMPDIR=" + st.TempDir(),
+				"GOCACHE=" + testGoCache,
+				"GOFLAGS=-mod=mod",
+				"AMBI_VM_ACCEL=hvf",
+				"AMBI_VM_TIMEOUT=60",
+			}, extraEnv...)
+			out, err := cmd.CombinedOutput()
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+				return exitErr.ExitCode(), string(out)
+			}
+			if err != nil {
+				st.Fatalf("run vm-test from callerDir: %v", err)
+			}
+			return 0, string(out)
+		}
+		realCallerDir, err := filepath.EvalSymlinks(callerDir)
+		if err != nil {
+			st.Fatalf("EvalSymlinks(%s): %v", callerDir, err)
+		}
+		relVMDir := filepath.Join("rel", "windows-vm")
+		wantRelVMDir := filepath.Join(realCallerDir, relVMDir)
+		relEnv := append([]string{"AMBI_VM_DIR=" + relVMDir}, unattended...)
+		if rc, out := runFromCaller(relEnv); rc != 2 || !strings.Contains(out, "the Windows base image "+wantRelVMDir+"/windows.qcow2 is missing") {
+			st.Fatalf("relative AMBI_VM_DIR rc=%d, want 2 at %s\n%s", rc, wantRelVMDir, out)
+		}
+		if _, err := os.Stat(wantRelVMDir); err != nil {
+			st.Fatalf("relative AMBI_VM_DIR was not created under callerDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(wtDir, relVMDir)); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("relative AMBI_VM_DIR leaked into repo root: %v", err)
+		}
+		relISO := filepath.Join("isos", "missing.iso")
+		wantRelISO := filepath.Join(realCallerDir, relISO)
+		if rc, out := runFromCaller([]string{"AMBI_VM_DIR=" + relVMDir, "AMBI_WINDOWS_ISO=" + relISO}); rc != 1 || !strings.Contains(out, "AMBI_WINDOWS_ISO="+wantRelISO+" does not exist") {
+			st.Fatalf("relative AMBI_WINDOWS_ISO rc=%d, want 1 at %s\n%s", rc, wantRelISO, out)
+		}
+		absISO := filepath.Join(st.TempDir(), "abs-missing.iso")
+		if rc, out := runFromCaller([]string{"AMBI_VM_DIR=" + relVMDir, "AMBI_WINDOWS_ISO=" + absISO}); rc != 1 || !strings.Contains(out, "AMBI_WINDOWS_ISO="+absISO+" does not exist") {
+			st.Fatalf("absolute AMBI_WINDOWS_ISO rc=%d, want 1 at %s\n%s", rc, absISO, out)
 		}
 
 		// Verify AMBI_VM_ARCH rejects unsupported architectures.
@@ -5221,12 +5367,415 @@ esac
 			st.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
 		}
 
+		// Verify AMBI_VM_ACCESSKIT rejects invalid values, supports explicit
+		// no-DLL native UIA mode (AMBI_VM_ACCESSKIT=0), and explicit fallback
+		// mode (AMBI_VM_ACCESSKIT=1).
+		vmBadAKEnv := append([]string{"AMBI_VM_ACCESSKIT=2"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadAKEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ACCESSKIT must be 0 or 1") {
+			st.Fatalf("vm-test invalid AMBI_VM_ACCESSKIT rc=%d, want 1\n%s", rc, out)
+		}
+		emptyAKRunCmdOut := filepath.Join(st.TempDir(), "run-empty-ak.cmd")
+		vmEmptyAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=",
+			"MOCK_RUN_CMD_OUT=" + emptyAKRunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test empty AMBI_VM_ACCESSKIT rc=%d, want 0\n%s", rc, out)
+		}
+		emptyAKRunCmd, err := os.ReadFile(emptyAKRunCmdOut)
+		if err != nil {
+			st.Fatalf("read empty-ak run.cmd: %v", err)
+		}
+		emptyAKText := string(emptyAKRunCmd)
+		if !strings.Contains(emptyAKText, "echo AMBI_VM_ACCESSKIT=1\r\n") || !strings.Contains(emptyAKText, "missing accesskit.dll") {
+			st.Fatalf("empty AMBI_VM_ACCESSKIT did not behave as default=1:\n%s", emptyAKText)
+		}
+		for _, forbidden := range []string{
+			"set AMBI_ACCESSKIT=1\r\n",
+			"set AMBI_WIN32_UIA=1\r\n",
+			"set AMBI_WIN32_UIA=\r\n",
+			"-test.skip=",
+		} {
+			if strings.Contains(emptyAKText, forbidden) {
+				st.Fatalf("empty AMBI_VM_ACCESSKIT run.cmd unexpectedly contains %q:\n%s", forbidden, emptyAKText)
+			}
+		}
+		noAKJobDir := filepath.Join(st.TempDir(), "no-ak-job")
+		noAKRunCmdOut := filepath.Join(st.TempDir(), "run-no-ak.cmd")
+		vmNoAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			"MOCK_JOB_DIR_OUT=" + noAKJobDir,
+			"MOCK_RUN_CMD_OUT=" + noAKRunCmdOut,
+			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: expected unit test log\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 rc=%d, want 0\n%s", rc, out)
+		}
+		noAKRunCmd, err := os.ReadFile(noAKRunCmdOut)
+		if err != nil {
+			st.Fatalf("read no-ak run.cmd: %v", err)
+		}
+		noAKText := string(noAKRunCmd)
+		for _, want := range []string{
+			"echo AMBI_VM_ACCESSKIT=0\r\n",
+			"set AMBI_VM_ACCESSKIT=0\r\n",
+			"set AMBI_ACCESSKIT=\r\n",
+			"set AMBI_ACCESSKIT_LIB=\r\n",
+			"set AMBI_WIN32_UIA=1\r\n",
+			"unexpected accesskit.dll in guest bin",
+			"unexpected accesskit.dll in guest workspace",
+			"echo ACCESSKIT_ABSENT=1\r\n",
+		} {
+			if !strings.Contains(noAKText, want) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=0 run.cmd missing %q:\n%s", want, noAKText)
+			}
+		}
+		if strings.Contains(noAKText, "missing accesskit.dll") {
+			st.Fatalf("AMBI_VM_ACCESSKIT=0 run.cmd unexpectedly checks missing accesskit.dll:\n%s", noAKText)
+		}
+		for _, forbidden := range []string{
+			filepath.Join(noAKJobDir, "bin", "accesskit.dll"),
+			filepath.Join(noAKJobDir, "bin", "accesskit.dll.VERSION"),
+			filepath.Join(noAKJobDir, "src", "third_party", "accesskit"),
+		} {
+			if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=0 job staged unexpected AccessKit artifact %s: %v", forbidden, err)
+			}
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmNoAKEnv); rc != 1 || !strings.Contains(out, "does not support e2e") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e rc=%d, want 1\n%s", rc, out)
+		}
+		win32Repo := filepath.Join(st.TempDir(), "win32-repo")
+		if out, err := exec.Command("git", "clone", "-q", mainRepo, win32Repo).CombinedOutput(); err != nil {
+			st.Fatalf("git clone mainRepo for win32: %v\n%s", err, out)
+		}
+		win32Dir := filepath.Join(win32Repo, "internal", "platform", "win32")
+		if err := os.MkdirAll(win32Dir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(win32Dir, "stub_test.go"), []byte("package win32\nimport \"testing\"\nfunc TestWin32Stub(t *testing.T) {}\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "wgpu", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "webview2", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(win32Repo, "third_party", "accesskit", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		for rel, content := range map[string]string{
+			"third_party/wgpu/windows-amd64/wgpu_native.dll":        "wgpu",
+			"third_party/webview2/windows-amd64/WebView2Loader.dll": "wv2",
+			"third_party/accesskit/windows-amd64/accesskit.dll":     "ak",
+			"third_party/accesskit/windows-amd64/VERSION":           "0.23.2\n",
+		} {
+			if err := os.WriteFile(filepath.Join(win32Repo, rel), []byte(content), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		const wantAutoSkip = `"-test.skip=^(TestWin32AccessKitUIA3Subprocess|TestWin32UIAStage4AABDiff)$|^TestAccessibilityFlushTriStateAndQueryReschedule/real-accesskit-dll$"`
+		w32NoAKOut := filepath.Join(st.TempDir(), "run-w32-no-ak.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			"MOCK_RUN_CMD_OUT=" + w32NoAKOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=0 rc=%d, want 0\n%s", rc, out)
+		}
+		w32NoAKData, err := os.ReadFile(w32NoAKOut)
+		if err != nil || !strings.Contains(string(w32NoAKData), wantAutoSkip) {
+			st.Fatalf("win32 AMBI_VM_ACCESSKIT=0 run.cmd missing auto -test.skip %s: err=%v\n%s", wantAutoSkip, err, w32NoAKData)
+		}
+		w32CustomSkipOut := filepath.Join(st.TempDir(), "run-w32-custom-skip.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			`AMBI_VM_TEST_ARGS=-test.skip "^TestCustom"`,
+			"MOCK_RUN_CMD_OUT=" + w32CustomSkipOut,
+			"MOCK_VM_RESULT=### pkg\n=== RUN   TestWin32Stub\n--- PASS: TestWin32Stub (0.00s)\nPASS\n",
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=0 custom skip rc=%d, want 0\n%s", rc, out)
+		}
+		w32CustomSkipData, err := os.ReadFile(w32CustomSkipOut)
+		if err != nil || strings.Contains(string(w32CustomSkipData), wantAutoSkip) || !strings.Contains(string(w32CustomSkipData), `-test.skip "^TestCustom"`) {
+			st.Fatalf("win32 custom -test.skip unexpectedly overridden: err=%v\n%s", err, w32CustomSkipData)
+		}
+		w32AKOut := filepath.Join(st.TempDir(), "run-w32-ak.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_RUN_CMD_OUT=" + w32AKOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 AMBI_VM_ACCESSKIT=1 rc=%d, want 0\n%s", rc, out)
+		}
+		w32AKData, err := os.ReadFile(w32AKOut)
+		if err != nil || strings.Contains(string(w32AKData), "-test.skip=") {
+			st.Fatalf("win32 AMBI_VM_ACCESSKIT=1 run.cmd unexpectedly injected -test.skip: err=%v\n%s", err, w32AKData)
+		}
+		akRunCmdOut := filepath.Join(st.TempDir(), "run-ak.cmd")
+		vmAKEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_RUN_CMD_OUT=" + akRunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 rc=%d, want 0\n%s", rc, out)
+		}
+		akRunCmd, err := os.ReadFile(akRunCmdOut)
+		if err != nil {
+			st.Fatalf("read ak run.cmd: %v", err)
+		}
+		akText := string(akRunCmd)
+		for _, want := range []string{
+			"echo AMBI_VM_ACCESSKIT=1\r\n",
+			"set AMBI_VM_ACCESSKIT=1\r\n",
+			"set AMBI_ACCESSKIT=1\r\n",
+			"set AMBI_WIN32_UIA=\r\n",
+			"missing accesskit.dll",
+		} {
+			if !strings.Contains(akText, want) {
+				st.Fatalf("AMBI_VM_ACCESSKIT=1 run.cmd missing %q:\n%s", want, akText)
+			}
+		}
+		vmAKDegradeEnv := append([]string{
+			"AMBI_VM_ACCESSKIT=1",
+			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: missing dll\nPASS\n",
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKDegradeEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without AccessKit") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 degrade rc=%d, want 1\n%s", rc, out)
+		}
+
 		vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
 		if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
 			st.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)
 		}
 		if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
 			st.Fatalf("vm-test wrote to the worktree's third_party: %v", err)
+		}
+
+		// Verify AMBI_VM_WGPU rejects invalid values, defaults empty to 1,
+		// supports explicit no-DLL native backend mode (AMBI_VM_WGPU=0),
+		// merges auto-skip filters with AMBI_VM_ACCESSKIT=0 without duplicate
+		// flags, and preserves explicit AMBI_VM_WGPU=1 behavior.
+		vmBadWGPUEnv := append([]string{"AMBI_VM_WGPU=2"}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadWGPUEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_WGPU must be 0 or 1") {
+			st.Fatalf("vm-test invalid AMBI_VM_WGPU rc=%d, want 1\n%s", rc, out)
+		}
+		emptyWGPURunCmdOut := filepath.Join(st.TempDir(), "run-empty-wgpu.cmd")
+		vmEmptyWGPUEnv := append([]string{
+			"AMBI_VM_WGPU=",
+			"MOCK_RUN_CMD_OUT=" + emptyWGPURunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test empty AMBI_VM_WGPU rc=%d, want 0\n%s", rc, out)
+		}
+		emptyWGPURunCmd, err := os.ReadFile(emptyWGPURunCmdOut)
+		if err != nil {
+			st.Fatalf("read empty-wgpu run.cmd: %v", err)
+		}
+		emptyWGPUText := string(emptyWGPURunCmd)
+		if !strings.Contains(emptyWGPUText, "echo AMBI_VM_WGPU=1\r\n") {
+			st.Fatalf("empty AMBI_VM_WGPU did not behave as default=1:\n%s", emptyWGPUText)
+		}
+		for _, forbidden := range []string{
+			"set AMBI_GPU_TEST_BACKEND=native\r\n",
+			"set AMBI_GPU_TEST_BACKEND=wgpu\r\n",
+			"echo WGPU_ABSENT=1\r\n",
+			"-test.skip=",
+		} {
+			if strings.Contains(emptyWGPUText, forbidden) {
+				st.Fatalf("empty AMBI_VM_WGPU run.cmd unexpectedly contains %q:\n%s", forbidden, emptyWGPUText)
+			}
+		}
+		noWGPUJobDir := filepath.Join(st.TempDir(), "no-wgpu-job")
+		noWGPURunCmdOut := filepath.Join(st.TempDir(), "run-no-wgpu.cmd")
+		vmNoWGPUEnv := append([]string{
+			"AMBI_VM_WGPU=0",
+			"MOCK_JOB_DIR_OUT=" + noWGPUJobDir,
+			"MOCK_RUN_CMD_OUT=" + noWGPURunCmdOut,
+		}, vmEnv...)
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=0 rc=%d, want 0\n%s", rc, out)
+		}
+		noWGPURunCmd, err := os.ReadFile(noWGPURunCmdOut)
+		if err != nil {
+			st.Fatalf("read no-wgpu run.cmd: %v", err)
+		}
+		noWGPUText := string(noWGPURunCmd)
+		for _, want := range []string{
+			"echo AMBI_VM_WGPU=0\r\n",
+			"set AMBI_VM_WGPU=0\r\n",
+			"set AMBI_WGPU_LIB=\r\n",
+			"set AMBI_GPU_TEST_BACKEND=native\r\n",
+			"unexpected wgpu_native.dll in guest bin",
+			"unexpected wgpu_native.dll in guest workspace",
+			"echo WGPU_ABSENT=1\r\n",
+		} {
+			if !strings.Contains(noWGPUText, want) {
+				st.Fatalf("AMBI_VM_WGPU=0 run.cmd missing %q:\n%s", want, noWGPUText)
+			}
+		}
+		for _, forbidden := range []string{
+			filepath.Join(noWGPUJobDir, "bin", "wgpu_native.dll"),
+			filepath.Join(noWGPUJobDir, "src", "third_party", "wgpu"),
+		} {
+			if _, err := os.Stat(forbidden); !errors.Is(err, os.ErrNotExist) {
+				st.Fatalf("AMBI_VM_WGPU=0 job staged unexpected wgpu artifact %s: %v", forbidden, err)
+			}
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmNoWGPUEnv); rc != 1 || !strings.Contains(out, "does not support e2e") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=0 ./e2e rc=%d, want 1\n%s", rc, out)
+		}
+		gpuRepo := filepath.Join(st.TempDir(), "gpu-repo")
+		if out, err := exec.Command("git", "clone", "-q", mainRepo, gpuRepo).CombinedOutput(); err != nil {
+			st.Fatalf("git clone mainRepo for gpu: %v\n%s", err, out)
+		}
+		for _, rel := range []string{"internal/gpu", "internal/gpu/wgpunative", "internal/swrender"} {
+			dir := filepath.Join(gpuRepo, rel)
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				st.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "stub_test.go"), []byte("package stub\nimport \"testing\"\nfunc TestStub(t *testing.T) {}\n"), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		if err := os.MkdirAll(filepath.Join(gpuRepo, "third_party", "wgpu", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(gpuRepo, "third_party", "webview2", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(gpuRepo, "third_party", "accesskit", "windows-amd64"), 0o755); err != nil {
+			st.Fatal(err)
+		}
+		for rel, content := range map[string]string{
+			"third_party/wgpu/windows-amd64/wgpu_native.dll":        "wgpu",
+			"third_party/webview2/windows-amd64/WebView2Loader.dll": "wv2",
+			"third_party/accesskit/windows-amd64/accesskit.dll":     "ak",
+			"third_party/accesskit/windows-amd64/VERSION":           "0.23.2\n",
+		} {
+			if err := os.WriteFile(filepath.Join(gpuRepo, rel), []byte(content), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu/wgpunative"}, vmNoWGPUEnv); rc != 1 || !strings.Contains(out, "does not support internal/gpu/wgpunative") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=0 ./internal/gpu/wgpunative rc=%d, want 1\n%s", rc, out)
+		}
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/swrender"}, vmNoWGPUEnv); rc != 1 || !strings.Contains(out, "does not support internal/swrender") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=0 ./internal/swrender rc=%d, want 1\n%s", rc, out)
+		}
+		arm64NoWGPUJob := filepath.Join(st.TempDir(), "arm64-no-wgpu-job")
+		arm64NoWGPURunCmdOut := filepath.Join(st.TempDir(), "run-arm64-no-wgpu.cmd")
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu"}, append([]string{
+			"AMBI_VM_ARCH=arm64",
+			"AMBI_VM_WGPU=0",
+			"MOCK_JOB_DIR_OUT=" + arm64NoWGPUJob,
+			"MOCK_RUN_CMD_OUT=" + arm64NoWGPURunCmdOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test arm64 AMBI_VM_WGPU=0 rc=%d, want 0\n%s", rc, out)
+		}
+		arm64NoWGPUData, err := os.ReadFile(arm64NoWGPURunCmdOut)
+		if err != nil {
+			st.Fatal(err)
+		}
+		for _, want := range []string{
+			"echo AMBI_VM_ARCH=arm64\r\n",
+			"echo AMBI_VM_WGPU=0\r\n",
+			"set AMBI_GPU_TEST_BACKEND=native\r\n",
+			"unexpected wgpu_native.dll in guest bin",
+			"windows-amd64\\wgpu_native.dll",
+			"windows-arm64\\wgpu_native.dll",
+			"echo WGPU_ABSENT=1\r\n",
+		} {
+			if !strings.Contains(string(arm64NoWGPUData), want) {
+				st.Fatalf("arm64 AMBI_VM_WGPU=0 run.cmd missing %q:\n%s", want, arm64NoWGPUData)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(arm64NoWGPUJob, "src", "third_party", "wgpu")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("arm64 AMBI_VM_WGPU=0 job retained third_party/wgpu: %v", err)
+		}
+		gpuNoWGPUOut := filepath.Join(st.TempDir(), "run-gpu-no-wgpu.cmd")
+		gpuNoWGPUJob := filepath.Join(st.TempDir(), "gpu-no-wgpu-job")
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu"}, append([]string{
+			"AMBI_VM_WGPU=0",
+			"MOCK_JOB_DIR_OUT=" + gpuNoWGPUJob,
+			"MOCK_RUN_CMD_OUT=" + gpuNoWGPUOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test gpu AMBI_VM_WGPU=0 rc=%d, want 0\n%s", rc, out)
+		}
+		gpuNoWGPUData, err := os.ReadFile(gpuNoWGPUOut)
+		if err != nil {
+			st.Fatal(err)
+		}
+		for _, want := range []string{
+			"TestNativeDeviceLossProbe",
+			"TestD3D11MultiSlotSceneParity",
+			"TestGPUTiledImagePixelEquivalence$/^wgpunative_device_limit_matches_default_8192$",
+			"TestOpenTestDeviceBackendSelection$/^wgpu_returns_surface_device$",
+		} {
+			if !strings.Contains(string(gpuNoWGPUData), want) {
+				st.Fatalf("gpu AMBI_VM_WGPU=0 run.cmd missing skip entry %q:\n%s", want, gpuNoWGPUData)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(gpuNoWGPUJob, "src", "third_party", "wgpu")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("gpu AMBI_VM_WGPU=0 job retained tracked/untracked third_party/wgpu: %v", err)
+		}
+		gpuCustomSkipOut := filepath.Join(st.TempDir(), "run-gpu-custom-skip.cmd")
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu"}, append([]string{
+			"AMBI_VM_WGPU=0",
+			`AMBI_VM_TEST_ARGS=-test.skip "^TestCustom"`,
+			"MOCK_RUN_CMD_OUT=" + gpuCustomSkipOut,
+			"MOCK_VM_RESULT=### pkg\n=== RUN   TestStub\n--- PASS: TestStub (0.00s)\nPASS\n",
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test gpu AMBI_VM_WGPU=0 custom skip rc=%d, want 0\n%s", rc, out)
+		}
+		gpuCustomSkipData, err := os.ReadFile(gpuCustomSkipOut)
+		if err != nil || strings.Contains(string(gpuCustomSkipData), "TestNativeDeviceLossProbe") || !strings.Contains(string(gpuCustomSkipData), `-test.skip "^TestCustom"`) {
+			st.Fatalf("gpu custom -test.skip unexpectedly overridden: err=%v\n%s", err, gpuCustomSkipData)
+		}
+		w32BothZeroOut := filepath.Join(st.TempDir(), "run-w32-both-zero.cmd")
+		if rc, out := h.runInRepo(win32Repo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/platform/win32"}, append([]string{
+			"AMBI_VM_ACCESSKIT=0",
+			"AMBI_VM_WGPU=0",
+			"MOCK_RUN_CMD_OUT=" + w32BothZeroOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test win32 both zero rc=%d, want 0\n%s", rc, out)
+		}
+		w32BothZeroData, err := os.ReadFile(w32BothZeroOut)
+		if err != nil {
+			st.Fatal(err)
+		}
+		w32BothZeroText := string(w32BothZeroData)
+		if got := strings.Count(w32BothZeroText, `"-test.skip=`); got != 1 {
+			st.Fatalf("win32 both-zero run.cmd emitted %d -test.skip flags, want 1 merged flag:\n%s", got, w32BothZeroText)
+		}
+		for _, want := range []string{
+			"TestWin32AccessKitUIA3Subprocess",
+			"TestWin32TrayPanel",
+			"TestGUIWebViewGeometryAndSnapshot",
+			"TestGUIWebViewFrameObservation",
+		} {
+			if !strings.Contains(w32BothZeroText, want) {
+				st.Fatalf("win32 both-zero run.cmd missing %q:\n%s", want, w32BothZeroText)
+			}
+		}
+		wgpuOneRunCmdOut := filepath.Join(st.TempDir(), "run-wgpu-one.cmd")
+		if rc, out := run("scripts/windows/vm-test.sh", nil, append([]string{
+			"AMBI_VM_WGPU=1",
+			"MOCK_RUN_CMD_OUT=" + wgpuOneRunCmdOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=1 rc=%d, want 0\n%s", rc, out)
+		}
+		wgpuOneData, err := os.ReadFile(wgpuOneRunCmdOut)
+		if err != nil {
+			st.Fatal(err)
+		}
+		for _, want := range []string{
+			"echo AMBI_VM_WGPU=1\r\n",
+			"set AMBI_VM_WGPU=1\r\n",
+			"set AMBI_GPU_TEST_BACKEND=wgpu\r\n",
+		} {
+			if !strings.Contains(string(wgpuOneData), want) {
+				st.Fatalf("AMBI_VM_WGPU=1 run.cmd missing %q:\n%s", want, wgpuOneData)
+			}
 		}
 
 	})

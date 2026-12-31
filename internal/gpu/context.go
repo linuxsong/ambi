@@ -161,6 +161,7 @@ type Context struct {
 	sets                   map[webgpu.TextureFormat]*pipelineSet
 	atlasCopy              webgpu.RenderPipeline // R8 pipeline that copies glyphs into a new atlas on eviction
 	viewportData           [4]float32            // reused for queue writes
+	mainClear              scene.Color           // clear color converted into the frame's working space
 	uploadSlots            [maxUploadSlots]frameUploadSlot
 	slotCount              int
 	slotIdx                int
@@ -280,6 +281,10 @@ func newContext(draw webgpu.RenderDevice, surface webgpu.SurfaceDevice, quota *A
 	c.atlas.initial, c.atlas.max = atlasInitialSize, atlasMaxSize
 	c.atlas.entries = map[scene.GlyphKey]atlasEntry{}
 	c.cache.budget, c.cache.maxIdle = imageCacheBudget, imageMaxIdleFrames
+	c.cache.maxTexDim = int(draw.AdapterInfo().MaxTextureDimension2D)
+	if c.cache.maxTexDim <= 0 {
+		c.cache.maxTexDim = maxImageSize
+	}
 	c.cache.entries = map[uint64]*imageEntry{}
 	c.maskCache.budget, c.maskCache.max, c.maskCache.maxIdle = maskPageBudget, maskMaxPages, maskMaxIdleFrames
 	c.maskCache.entries = map[uint64]*maskEntry{}

@@ -51,12 +51,14 @@ type inboundKind uint8
 const (
 	inboundControl inboundKind = iota + 1
 	inboundPaste
+	inboundHostEvent
 )
 
 type inboundItem struct {
 	kind     inboundKind
 	batch    []byte
 	paste    webPasteMsg
+	hostEv   webHostWireEvent
 	estBytes int
 }
 
@@ -81,23 +83,27 @@ type Platform struct {
 	u8Clamped   js.Value
 
 	// Queues and wakeup channel (SSOT rows 5 & 6).
-	mu         sync.Mutex
-	postQueue  []func()
-	inQueue    []inboundItem
-	pendingRAF pendingRAFEvent
-	wakeup     chan struct{}
+	mu             sync.Mutex
+	postQueue      []func()
+	inQueue        []inboundItem
+	hostQueueCount int
+	hostQueueBytes int
+	pendingRAF     pendingRAFEvent
+	wakeup         chan struct{}
 
 	// Single-window state and latest host geometry (UI thread only).
 	win        *Window
 	winCreated bool
 	latestGeom geomState
 
-	// Preferences, locale, clipboard, file dialogs, and application handler.
-	prefs      webPrefsState
-	locale     webLocaleState
-	clip       webClipboardState
-	files      webFileState
-	appHandler platform.AppHandler
+	// Preferences, locale, clipboard, file dialogs, agent sessions, and application handler.
+	prefs             webPrefsState
+	locale            webLocaleState
+	clip              webClipboardState
+	files             webFileState
+	agent             webAgentState
+	agentHandlerBound bool
+	appHandler        platform.AppHandler
 }
 
 var (
@@ -137,6 +143,7 @@ func newWithHost(host js.Value) *Platform {
 		clip:  newWebClipboardState(),
 	}
 	p.initFileBridge()
+	p.initAgentBridge()
 	return p
 }
 
@@ -191,20 +198,16 @@ func (p *Platform) Run(ready func()) error {
 		return errAlreadyRunning
 	}
 
-	var firstPanic any
-	hasPanic := false
+	normalExit := false
 	defer func() {
-		if r := recover(); r != nil {
-			firstPanic = r
-			hasPanic = true
-		}
-		p.teardown(&firstPanic, &hasPanic)
-		if hasPanic {
-			panic(firstPanic)
+		if !normalExit {
+			p.minimalTeardownOnFatal()
 		}
 	}()
 
 	if !isHostObject(p.host) || p.host.Get("attach").Type() != js.TypeFunction {
+		p.teardown()
+		normalExit = true
 		return fmt.Errorf("platform/web: %s is not registered", hostGlobalName)
 	}
 
@@ -212,6 +215,10 @@ func (p *Platform) Run(ready func()) error {
 	p.installJSFuncs()
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
+	p.callHostSafe("setHostHandler", p.jsFuncs[5])
+	if p.hasAgentHandler() {
+		p.bindAgentHandlerIfRunning()
+	}
 	p.host.Call("attach", p.jsFuncs[0], p.jsFuncs[1])
 
 	if !p.fatalShown.Load() && !p.quitRequested.Load() && ready != nil {
@@ -224,50 +231,57 @@ func (p *Platform) Run(ready func()) error {
 		}
 		<-p.wakeup
 	}
+	p.teardown()
+	normalExit = true
 	return nil
 }
 
-func (p *Platform) teardown(firstPanic *any, hasPanic *bool) {
+func (p *Platform) teardown() {
 	p.state.Store(platClosing)
+	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 
 	if w := p.win; w != nil && !w.closed {
-		runRecover(w.Close, firstPanic, hasPanic)
+		w.Close()
 	}
 	p.prefs.clearWatchers()
 	p.locale.clearWatchers()
 	canceledReads := p.clip.beginTeardown()
 	for _, done := range canceledReads {
-		cb := done
-		runRecover(func() { cb(platform.ClipboardData{}, platform.ErrCanceled) }, firstPanic, hasPanic)
+		done(platform.ClipboardData{}, platform.ErrCanceled)
 	}
 	fileDeliveries, remoteResults, openHandles := p.files.drainForTeardown()
-	for _, res := range remoteResults {
-		p.files.releaseRemoteDialogFiles(res)
-	}
+	p.files.releaseTeardownRemoteDialogs(remoteResults)
 	for _, h := range openHandles {
-		hh := h
-		runRecover(func() { _ = hh.Close() }, firstPanic, hasPanic)
+		_ = h.Close()
 	}
 	for _, d := range fileDeliveries {
-		dd := d
-		runRecover(func() { p.invokeFileDelivery(dd, true) }, firstPanic, hasPanic)
+		p.invokeFileDelivery(d, true)
 	}
 	p.clearQueues()
-	runRecover(func() { p.callHostSafe("dispose") }, firstPanic, hasPanic)
-	runRecover(p.releaseJSFuncs, firstPanic, hasPanic)
+	p.callHostSafe("dispose")
+	p.releaseJSFuncs()
 
 	p.state.Store(platClosed)
 }
 
-func runRecover(fn func(), firstPanic *any, hasPanic *bool) {
-	defer func() {
-		if r := recover(); r != nil && !*hasPanic {
-			*firstPanic = r
-			*hasPanic = true
-		}
-	}()
-	fn()
+func (p *Platform) minimalTeardownOnFatal() {
+	p.state.Store(platClosing)
+	p.quitRequested.Store(true)
+	p.agent.closeAll()
+	p.files.abortAllIO(platform.ErrCanceled)
+	p.prefs.clearWatchers()
+	p.locale.clearWatchers()
+	p.clip.abortOnFatal()
+	_, remoteResults, openHandles := p.files.drainForTeardown()
+	p.files.releaseTeardownRemoteDialogs(remoteResults)
+	for _, h := range openHandles {
+		_ = h.Close()
+	}
+	p.clearQueues()
+	p.callHostSafe("dispose")
+	p.releaseJSFuncs()
+	p.state.Store(platClosed)
 }
 
 func isHostObject(v js.Value) bool {
@@ -278,6 +292,8 @@ func (p *Platform) clearQueues() {
 	p.mu.Lock()
 	p.postQueue = nil
 	p.inQueue = nil
+	p.hostQueueCount = 0
+	p.hostQueueBytes = 0
 	p.pendingRAF = pendingRAFEvent{}
 	p.clip.clearQueuesLocked()
 	p.mu.Unlock()
@@ -296,7 +312,15 @@ func (p *Platform) installJSFuncs() {
 	onFile := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSFile(args)
 	})
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile}
+	onAgent := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSAgent(args)
+	})
+	onHost := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSHost(args)
+	})
+	p.mu.Lock()
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent, onHost}
+	p.mu.Unlock()
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
 
@@ -304,6 +328,7 @@ func (p *Platform) releaseJSFuncs() {
 	p.mu.Lock()
 	funcs := p.jsFuncs
 	p.jsFuncs = nil
+	p.agentHandlerBound = false
 	p.mu.Unlock()
 	for _, fn := range funcs {
 		fn.Release()
@@ -471,11 +496,16 @@ func (p *Platform) dispatchOnce() bool {
 	}
 	if item, ok := p.popInbound(); ok {
 		p.resetClipResultBurst()
-		if item.kind == inboundPaste {
+		switch item.kind {
+		case inboundPaste:
 			if w := p.win; w != nil && !w.closed {
 				w.handlePaste(item.paste)
 			}
-		} else {
+		case inboundHostEvent:
+			if w := p.win; w != nil && !w.closed {
+				w.handleHostEvent(item.hostEv)
+			}
+		default:
 			p.handleInboundBatch(item.batch)
 		}
 		return true
@@ -536,8 +566,19 @@ func (p *Platform) popInbound() (inboundItem, bool) {
 	if len(p.inQueue) == 0 {
 		p.inQueue = nil
 	}
-	if item.kind == inboundPaste {
+	switch item.kind {
+	case inboundPaste:
 		p.clip.notePasteDequeuedLocked(item.estBytes)
+	case inboundHostEvent:
+		p.hostQueueCount--
+		p.hostQueueBytes -= item.estBytes
+		if p.hostQueueCount < 0 {
+			p.hostQueueCount = 0
+		}
+		if p.hostQueueBytes < 0 {
+			p.hostQueueBytes = 0
+		}
+	default:
 	}
 	return item, true
 }
@@ -622,7 +663,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 			if w.closed || p.quitRequested.Load() {
 				return
 			}
@@ -633,7 +674,7 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		if w.closed || p.quitRequested.Load() {
 			return
 		}
-		w.reconcileTextInput(false, false, false, w.text.fieldID)
+		w.reconcileTextInput(false, false, w.text.session)
 	case MsgVisibility:
 		p.setDocVisible(msg.DocVisible)
 	case MsgAppearance:
@@ -741,9 +782,10 @@ func (p *Platform) setDocVisible(visible bool) {
 			w.frameState = frameDeferredHidden
 			p.callHostSafe("cancelRAF")
 		}
+		w.syncHostsWindowVisibility()
 		w.cancelActiveInput()
 		if !w.closed && !p.quitRequested.Load() {
-			w.reconcileTextInput(true, false, false, w.text.fieldID)
+			w.reconcileTextInput(true, false, w.text.session)
 		}
 		if !w.closed && w.ax.active {
 			w.ax.stageReset()
@@ -752,10 +794,11 @@ func (p *Platform) setDocVisible(visible bool) {
 		return
 	}
 	w.pendingResumeFrame = true
+	w.syncHostsWindowVisibility()
 	if w.shown && w.frameState != frameScheduled {
 		w.scheduleRAF()
 	}
-	w.reconcileTextInput(false, false, false, w.text.fieldID)
+	w.reconcileTextInput(false, false, w.text.session)
 	w.flushAXResetIfPresentable()
 }
 

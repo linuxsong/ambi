@@ -432,7 +432,7 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		Bottom: childStyle.Margin.Bottom.resolveToOption(areaWidth),
 	}
 	padding := resolveRectOrZero(childStyle.Padding, some(areaWidth))
-	border := resolveRectOrZero(childStyle.Border, some(areaWidth))
+	border, physBorder := resolveBorder(childStyle.Border, some(areaWidth), t.activeRoundingScale)
 	paddingBorderSum := sumAxes(rectAdd(padding, border))
 	var boxSizingAdjustment Size[float32]
 	if childStyle.BoxSizing == ContentBox {
@@ -576,6 +576,10 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		},
 	}
 	t.setUnroundedLayout(candidate.node, l)
+	if childStyle.Display == DisplayNone {
+		physBorder = Rect[int32]{}
+	}
+	t.setPhysBorder(candidate.node, physBorder)
 	return l
 }
 

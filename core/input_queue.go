@@ -10,6 +10,7 @@ import (
 const (
 	maxPendingInputsCap     = 1024
 	maxPendingInputsPerTurn = 64
+	maxFocusSettleFlushes   = 4
 )
 
 type discreteFlushPhase uint8
@@ -22,6 +23,8 @@ const (
 
 type pendingInputKind uint8
 
+const inputKindNone pendingInputKind = 0
+
 const (
 	inputKindPointer pendingInputKind = iota + 1
 	inputKindKey
@@ -30,6 +33,7 @@ const (
 	inputKindWheel
 	inputKindPaste
 	inputKindAsyncPaste
+	inputKindIME
 )
 
 type pendingAsyncPaste struct {
@@ -38,14 +42,16 @@ type pendingAsyncPaste struct {
 }
 
 type pendingInput struct {
-	kind       pendingInputKind
-	pointer    PointerEvent
-	key        KeyEvent
-	text       string
-	semantic   semanticInput
-	wheel      WheelEvent
-	paste      platform.PasteData
-	asyncPaste *pendingAsyncPaste
+	kind         pendingInputKind
+	pointer      PointerEvent
+	key          KeyEvent
+	fallbackText string
+	text         string
+	semantic     semanticInput
+	wheel        WheelEvent
+	paste        platform.PasteData
+	asyncPaste   *pendingAsyncPaste
+	ime          *pendingIMEInput
 }
 
 type discreteFlushState struct {
@@ -81,7 +87,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -96,7 +102,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 		w.pipeline.lifecycle.hasPostEvents() ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
-		w.hasDueTimersNow() ||
+		w.hasDueOrPendingTimerWork() ||
 		w.pipeline.needsAnimationFrame() ||
 		w.hasPendingWindowSideEffects() {
 		w.input.wakeIfNeeded(true)
@@ -132,12 +138,48 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 	r.lastFlushedFullDirtySeq = seq
 }
 
+func (w *Window) isLiveBase() bool {
+	return w != nil && !w.closed && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
+}
+
+func (w *Window) activeSatisfiesInputKind(kind pendingInputKind) bool {
+	if w == nil {
+		return false
+	}
+	if !w.headless && (kind == inputKindPointer || kind == inputKindWheel) {
+		return true
+	}
+	return w.effectiveActive()
+}
+
 func (w *Window) isLiveActive() bool {
-	return w != nil && !w.closed && w.active && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+	return w.isLiveBase() && w.effectiveActive()
 }
 
 func (w *Window) isVisibleActive() bool {
-	return w.isLiveActive() && !w.hidden
+	return w.isLiveActive() && !w.effectiveHidden()
+}
+
+// canAcceptPointerOrWheelInput reports whether w may accept pointer, wheel, or
+// hover cursor updates (D4668 Q7=A): visible real windows accept pointer/wheel
+// while unfocused; headless windows keep requiring active for existing test contracts.
+func (w *Window) canAcceptPointerOrWheelInput() bool {
+	return w.canAcceptInputKind(inputKindPointer)
+}
+
+func (w *Window) canAcceptPointerRetainedRelease() bool {
+	return w.isLiveBase() && w.activeSatisfiesInputKind(inputKindPointer)
+}
+
+func (w *Window) canAcceptInputKind(kind pendingInputKind) bool {
+	return w.isLiveBase() && !w.effectiveHidden() && w.activeSatisfiesInputKind(kind)
+}
+
+func (w *Window) isLiveForLogicalFlush(kind pendingInputKind, requireActive bool) bool {
+	if !requireActive {
+		return w.isLiveVisibleForExternalDrag()
+	}
+	return w.canAcceptInputKind(kind)
 }
 
 func (r *inputRouter) isEngineIdleForInput() bool {
@@ -152,22 +194,29 @@ func (r *inputRouter) isEngineIdleForInput() bool {
 }
 
 func (r *inputRouter) canAcceptSyncInput() bool {
-	return r.win.isVisibleActive() &&
+	return r.canAcceptSyncInputFor(inputKindNone)
+}
+
+func (r *inputRouter) canAcceptSyncInputFor(kind pendingInputKind) bool {
+	return r.win.canAcceptInputKind(kind) &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canAcceptSyncInputIgnoringHidden() bool {
-	return r.win.isLiveActive() &&
+	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
 		!r.hasPendingWork() &&
-		!r.win.pipeline.lifecycle.hasPostEvents()
+		!r.win.pipeline.lifecycle.hasPostEvents() &&
+		!r.win.ime.sync.inPlatformSync
 }
 
 func (r *inputRouter) canDrainPendingInputs() bool {
-	return r.win.isLiveActive() &&
+	return r.win.canAcceptPointerRetainedRelease() &&
 		r.isEngineIdleForInput() &&
+		!r.win.ime.sync.inPlatformSync &&
 		r.hasPendingWork()
 }
 
@@ -213,7 +262,7 @@ func canonicalizeKeyInput(ev KeyEvent) (KeyEvent, bool) {
 }
 
 func (w *Window) sendPointer(ev PointerEvent) {
-	if !w.isLiveActive() {
+	if !w.canAcceptPointerRetainedRelease() {
 		return
 	}
 	canon, ok := canonicalizePointerInput(ev)
@@ -222,7 +271,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 	}
 	r := &w.input
 	in := pendingInput{kind: inputKindPointer, pointer: canon}
-	if w.hidden {
+	if w.effectiveHidden() {
 		if !r.hasRetainedButtons() || (canon.Phase != PointerUp && canon.Phase != PointerCancel) {
 			return
 		}
@@ -233,7 +282,7 @@ func (w *Window) sendPointer(ev PointerEvent) {
 		r.consumeRetainedRelease(canon)
 		return
 	}
-	if !r.canAcceptSyncInput() {
+	if !r.canAcceptSyncInputFor(inputKindPointer) {
 		r.enqueuePendingInput(in)
 		return
 	}
@@ -247,11 +296,13 @@ func (w *Window) sendText(text string) {
 	if w == nil || w.closed || text == "" {
 		return
 	}
-	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.sendText")
-	r := &w.input
+	if w.app != nil {
+		w.app.checkUIThread("Window.sendText")
+	}
 	if !w.isVisibleActive() {
 		return
 	}
+	r := &w.input
 	if !r.canAcceptSyncInput() {
 		r.enqueuePendingInput(pendingInput{kind: inputKindText, text: text})
 		return
@@ -289,23 +340,38 @@ func (w *Window) deliverPaste(pd platform.PasteData) {
 	w.drainPendingInputsAtSafeExit()
 }
 
-func (w *Window) sendKey(ev KeyEvent) {
+func (w *Window) sendKey(ev KeyEvent) bool {
+	return w.sendKeyWithFallback(ev, "", false)
+}
+
+func (w *Window) sendKeyWithFallback(ev KeyEvent, fallbackText string, textInputCandidate bool) bool {
 	if !w.isVisibleActive() {
-		return
+		return false
 	}
 	canon, ok := canonicalizeKeyInput(ev)
 	if !ok {
-		return
+		return false
 	}
 	r := &w.input
 	if !r.canAcceptSyncInput() {
-		r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: canon})
-		return
+		fb := ""
+		if textInputCandidate {
+			fb = fallbackText
+		}
+		if !r.enqueuePendingInput(pendingInput{kind: inputKindKey, key: canon, fallbackText: fb}) {
+			return false
+		}
+		return textInputCandidate
 	}
-	if deferred := w.dispatchKeySync(canon); deferred {
-		return
+	consumed, deferred, enqueued := w.dispatchKeySync(canon, fallbackText, textInputCandidate, false)
+	if deferred {
+		if !enqueued {
+			return false
+		}
+		return textInputCandidate
 	}
 	w.drainPendingInputsAtSafeExit()
+	return consumed
 }
 
 func (r *inputRouter) clearPendingInputsSlice() {
@@ -319,9 +385,7 @@ func (r *inputRouter) clearPendingInputsSlice() {
 func (r *inputRouter) triggerPendingOverflow() {
 	r.clearPendingInputsSlice()
 	r.queue.overflow = true
-	if r.dispatchDepth > 0 {
-		r.activeAborted = true
-	}
+	r.markDispatchAborted()
 	r.wakeIfNeeded(true)
 }
 
@@ -344,25 +408,29 @@ func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
 	return true
 }
 
-func (r *inputRouter) enqueuePendingInput(ev pendingInput) {
+func (r *inputRouter) enqueuePendingInput(ev pendingInput) bool {
 	if r.queue.overflow {
-		return
+		return false
 	}
 	if r.tryCoalesceTrailingPointerMove(ev) {
-		return
+		return true
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
-		return
+		return false
 	}
 	r.queue.events = append(r.queue.events, ev)
 	r.wakeIfNeeded(true)
+	return true
 }
 
-func (r *inputRouter) pushFrontPendingInput(ev pendingInput) {
+func (r *inputRouter) pushFrontPendingInput(ev pendingInput) bool {
+	if r.queue.overflow {
+		return false
+	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
-		return
+		return false
 	}
 	if r.queue.head > 0 {
 		r.queue.head--
@@ -371,6 +439,7 @@ func (r *inputRouter) pushFrontPendingInput(ev pendingInput) {
 		r.queue.events = slices.Insert(r.queue.events, 0, ev)
 	}
 	r.wakeIfNeeded(true)
+	return true
 }
 
 func (r *inputRouter) discardPendingInputsOnExit() {
@@ -389,6 +458,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		w.input.wakeIfNeeded(true)
 		return
 	}
+	tok := pushActiveUIApp(w.app)
+	defer popActiveUIApp(tok)
 	r := &w.input
 	r.queue.draining = true
 	completed := false
@@ -426,6 +497,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			r.queue.diagnostics = append(r.queue.diagnostics, errPendingInputQueueOverflow)
 			r.clearPendingInputsSlice()
 			r.retireAll(deliveryNotify)
+			r.retireExternalDrag(w.externalDragRetireDelivery())
 			w.flushPostEventsIfSafe()
 			completed = true
 			return
@@ -436,11 +508,14 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		ev := r.queue.events[r.queue.head]
 		r.queue.events[r.queue.head] = pendingInput{}
 		r.queue.head++
-		if w.hidden {
+		if w.effectiveHidden() {
 			if ev.kind == inputKindPointer && r.hasRetainedButtons() {
 				r.consumeRetainedRelease(ev.pointer)
 				drained++
 			}
+			continue
+		}
+		if !w.canAcceptInputKind(ev.kind) {
 			continue
 		}
 		var deferred bool
@@ -448,7 +523,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 		case inputKindPointer:
 			deferred = w.dispatchPointerSync(ev.pointer)
 		case inputKindKey:
-			deferred = w.dispatchKeySync(ev.key)
+			_, deferred, _ = w.dispatchKeySync(ev.key, ev.fallbackText, ev.fallbackText != "", true)
 		case inputKindText:
 			deferred = w.dispatchTextSync(ev.text)
 		case inputKindSemantic:
@@ -459,6 +534,8 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			deferred = w.dispatchPasteSync(ev.paste)
 		case inputKindAsyncPaste:
 			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
+		case inputKindIME:
+			deferred = w.dispatchPendingIMEInput(ev.ime)
 		default:
 			continue
 		}
@@ -466,7 +543,7 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 			break
 		}
 		drained++
-		if w.pipeline.lifecycle.hasPostEvents() || !w.isLiveActive() {
+		if w.shouldDeferDiscreteInput() || !w.canAcceptPointerRetainedRelease() {
 			break
 		}
 	}
@@ -474,6 +551,17 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 }
 
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
+	return w.prepareLogicalFlush(in, true)
+}
+
+// shouldDeferDiscreteInput reports whether a prepared input must go back to the
+// queue head for the next frame: post-commit callbacks are still queued, or
+// focus is still moving after prepareLogicalFlush spent its settlement passes.
+func (w *Window) shouldDeferDiscreteInput() bool {
+	return w.pipeline.lifecycle.hasPostEvents() || w.hasPendingFocusSettlement()
+}
+
+func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	r := &w.input
 	r.flush = discreteFlushState{
 		phase:       flushDraining,
@@ -505,7 +593,7 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	if w.app != nil {
 		w.app.flushOverflowStateWakes()
 	}
-	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isVisibleActive() {
+	if !drainedPre || r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive) {
 		completed = true
 		return false
 	}
@@ -517,20 +605,32 @@ func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 		return true
 	}
 	flushed = true
-	w.app.Batch(func() {
-		r.flush.phase = flushRunning
-		defer func() {
-			r.flush.phase = flushDraining
-			w.scroll.preInterruptTarget = 0
-		}()
-		w.pipeline.executeFramePipeline(w.app, true)
-	})
-	_ = w.drainAppWork()
-	if w.app != nil {
-		w.app.flushOverflowStateWakes()
+	aborted := false
+	// Effects drained after a pass may move focus again; settle it before the
+	// input is admitted so it never reaches the node being left. Focus still
+	// moving after the last pass leaves the input to shouldDeferDiscreteInput.
+	for range maxFocusSettleFlushes {
+		w.app.Batch(func() {
+			r.flush.phase = flushRunning
+			defer func() {
+				r.flush.phase = flushDraining
+				w.scroll.preInterruptTarget = 0
+			}()
+			w.pipeline.executeFramePipeline(w.app, true)
+		})
+		_ = w.drainAppWork()
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
+		aborted = r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
+		if aborted || !w.hasPendingFocusSettlement() {
+			break
+		}
 	}
-	aborted := r.flush.aborted || r.queue.overflow || !w.isVisibleActive()
 	completed = true
+	if !aborted && w.hasPendingFocusSettlement() {
+		w.wakeIfNeedsNextFrame()
+	}
 	return !aborted
 }
 
@@ -539,10 +639,11 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 	t := p.tree
 	r := &w.input
 	root := t.rootNode()
-	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary
+	const fastLogicalDirty = dirtyReconcile | dirtyLayout | subDirtyLayout | dirtySummary | subDirtySummary | dirtyPostLayout
 	if r.lastFlushedFullDirtySeq != t.fullDirtySeq ||
 		t.ids.dirty ||
 		t.editableNeedsResolve ||
+		t.imeNeedsResolve ||
 		p.viewportChanged() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingLogicalScrollWork() ||
@@ -558,8 +659,8 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 			return true
 		}
 	}
-	if root != nil && root.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
-		if resolvePostLayoutLogicalWork(t, root, true) {
+	if root != nil && root.dirty&subDirtyPostLayout != 0 {
+		if resolvePostLayoutLogicalWork(t, root) {
 			return true
 		}
 	}
@@ -570,18 +671,25 @@ func (w *Window) hasLogicalWorkForDiscreteFlush() bool {
 }
 
 func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	return resolveOverlayLogicalWorkScoped(t, n, false)
+}
+
+func resolveOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBoundary bool) bool {
 	if n == nil || n.flags&flagDead != 0 {
 		return false
 	}
+	if n.kind == kindErrorBoundary {
+		underBoundary = true
+	}
 	if n.isOverlayHost() {
-		return resolveSingleOverlayLogicalWork(t, n)
+		return resolveSingleOverlayLogicalWorkScoped(t, n, underBoundary)
 	}
 	anyChildHasOverlayDirty := false
 	for _, ch := range n.children {
 		if ch == nil || ch.dirty&subDirtyOverlay == 0 {
 			continue
 		}
-		if resolveOverlayLogicalWork(t, ch) {
+		if resolveOverlayLogicalWorkScoped(t, ch, underBoundary) {
 			return true
 		}
 		if ch.dirty&subDirtyOverlay != 0 {
@@ -594,22 +702,37 @@ func resolveOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 	return false
 }
 
+func overlayHasUnverifiedCheckWork(n *RenderNode, ov *overlayCold) bool {
+	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state != computedClean {
+		return true
+	}
+	if ov.ovDirty&(ovDirtySubReconcile|ovDirtyPostLayout) != 0 {
+		return true
+	}
+	for _, ch := range overlayContentChildren(n) {
+		if ch != nil && ch.dirty&(dirtyReconcile|subDirtyReconcile|dirtyPostLayout|subDirtyPostLayout) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
+	return resolveSingleOverlayLogicalWorkScoped(t, n, false)
+}
+
+func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBoundary bool) bool {
 	ov := n.overlayCold()
 	if ov == nil {
 		n.dirty &^= subDirtyOverlay
 		return false
 	}
-	phase := faultDismissPhaseOf(t, n)
+	phase := faultDismissPhaseOf(n)
 	if phase.isPendingOrRetrying() {
 		return true
 	}
 	if phase == faultDismissForced {
-		if ov.faultBoundaryID.Valid() {
-			if ov.ovDirty&ovDirtySpec != 0 || ov.state != overlayInactive || len(n.children) > 0 {
-				return true
-			}
-		} else if ov.ovDirty&ovDirtyFaultProbeMask != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
+		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile|ovDirtyPostLayout) != 0 || nodeBuildSubNeedsRunSafe(n, t.app) {
 			return true
 		}
 		ov.ovDirty = 0
@@ -620,11 +743,13 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 	if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtyLayout|ovDirtySummary) != 0 {
 		return true
 	}
+	if underBoundary && overlayHasUnverifiedCheckWork(n, ov) {
+		return true
+	}
 	if nodeBuildSubNeedsRun(n, t.app) {
 		return true
 	}
 	childHasOverlayDirty := false
-	ovVisibleActive := ov.state == overlayActive && n.flags&flagHidden == 0
 	for _, ch := range overlayContentChildren(n) {
 		if ch == nil {
 			continue
@@ -632,11 +757,11 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 && resolveCheckOnlyDirtySubtree(t, ch) {
 			return true
 		}
-		if ov.ovDirty&ovDirtyPostLayout != 0 && ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWork(t, ch, ovVisibleActive) {
+		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWork(t, ch) {
 			return true
 		}
 		if ch.dirty&subDirtyOverlay != 0 {
-			if resolveOverlayLogicalWork(t, ch) {
+			if resolveOverlayLogicalWorkScoped(t, ch, underBoundary) {
 				return true
 			}
 			childHasOverlayDirty = childHasOverlayDirty || ch.dirty&subDirtyOverlay != 0
@@ -649,14 +774,37 @@ func resolveSingleOverlayLogicalWork(t *treeStore, n *RenderNode) bool {
 	return false
 }
 
-func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
-	if n == nil || n.isOverlayHost() || n.isLayoutBuilder() {
+func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
+	return resolvePostLayoutLogicalWorkScoped(t, n, true)
+}
+
+func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool {
+	vc := vsNode.virtualCold()
+	if vc == nil {
 		return false
 	}
-	if n.kind == kindErrorBoundary {
-		return true
+	for i := range vc.mountedRows {
+		entry := vc.mountedRows[i]
+		if entry.rowSub != nil && entry.rowSub.needsRun(t.app) {
+			t.markDirty(vsNode, dirtyPostLayout)
+			return true
+		}
+		rowNode := t.arena.resolve(entry.nodeID)
+		if rowNode != nil && rowNode.flags&flagDead == 0 && rowNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+			if resolveCheckOnlyDirtySubtree(t, rowNode) {
+				t.markDirty(vsNode, dirtyPostLayout)
+				return true
+			}
+		}
 	}
-	if n.dirty&dirtyReconcile != 0 {
+	return false
+}
+
+func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
+	if n == nil || n.isDeferredReconcileHost() {
+		return false
+	}
+	if n.kind == kindErrorBoundary || n.dirty&dirtyReconcile != 0 {
 		return true
 	}
 	if nodeBuildSubNeedsRun(n, t.app) {
@@ -664,7 +812,7 @@ func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
 		return true
 	}
 	for _, ch := range n.children {
-		if ch == nil || ch.isOverlayHost() || ch.dirty&(dirtyReconcile|subDirtyReconcile) == 0 {
+		if ch == nil || ch.isDeferredReconcileHost() || ch.dirty&(dirtyReconcile|subDirtyReconcile) == 0 {
 			continue
 		}
 		if resolveCheckOnlyDirtySubtree(t, ch) {
@@ -678,6 +826,8 @@ func resolveCheckOnlyDirtySubtree(t *treeStore, n *RenderNode) bool {
 func (r *inputRouter) retireForFlushAbort() {
 	r.flush.aborted = true
 	r.discardPendingInputsOnExit()
+	r.extOutPending = externalDragOutPending{}
+	extNeedWake := r.retireExternalDragNoWake(deliveryNotify, true)
 	r.clearPreFrameSnapshots()
 
 	var hBuf [nodeChainStackCap]NodeID
@@ -686,13 +836,17 @@ func (r *inputRouter) retireForFlushAbort() {
 	flags := flagTargets[:0]
 	for i := range r.pointers {
 		s := &r.pointers[i]
-		flags = appendUniqueID(flags, s.capture.targetID)
+		if s.capture.isExplicit() {
+			flags = appendUniqueID(flags, s.capture.targetID)
+		}
 		if s.drag.state == dragActive {
 			flags = appendUniqueID(flags, s.drag.targetID)
 		}
 		for b := range s.presses {
 			flags = appendUniqueID(flags, s.presses[b].targetID)
 		}
+		r.clearSessionCapture(s, captureClearFlushAbort)
+		clearSessionPendingReadOnlyLinkForButton(s, PointerButtonNone)
 	}
 
 	r.hoverChain = r.hoverChain[:0]
@@ -715,10 +869,12 @@ func (r *inputRouter) retireForFlushAbort() {
 		if keep == 0 {
 			continue
 		}
+		r.nextPointerSessionGen++
 		r.pointers[kept] = pointerSession{
 			id:              s.id,
 			typ:             s.typ,
 			primary:         s.primary,
+			gen:             r.nextPointerSessionGen,
 			retainedButtons: keep,
 		}
 		kept++
@@ -727,7 +883,7 @@ func (r *inputRouter) retireForFlushAbort() {
 	r.pointers = r.pointers[:kept]
 	r.recomputePrimaryTouchActive()
 
-	needWake := false
+	needWake := extNeedWake
 	t := r.tree()
 	if r.retireScrollbarStateSilently(t) && !r.win.hidden {
 		needWake = true

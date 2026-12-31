@@ -25,7 +25,8 @@ func (h *stubHandler) Pointer(e platform.PointerEvent)         {}
 func (h *stubHandler) Scroll(e platform.ScrollEvent)           {}
 func (h *stubHandler) Key(e platform.KeyEvent) bool            { return false }
 func (h *stubHandler) Text(text string)                        {}
-func (h *stubHandler) Preedit(text string, caret int)          {}
+func (h *stubHandler) Preedit(e platform.PreeditEvent)         {}
+func (h *stubHandler) IMECommit(e platform.IMECommitEvent)     {}
 func (h *stubHandler) ReplaceText(start, end int, text string) {}
 func (h *stubHandler) SelectText(start, end int)               {}
 func (h *stubHandler) TextState() (platform.TextState, bool)   { return h.state, h.ok }

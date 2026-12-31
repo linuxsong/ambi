@@ -1103,19 +1103,19 @@ func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
 			Width:  400,
 			Height: 300,
 			Root: Column(
-				ErrorBoundary(
-					func(*Cx) Element {
-						return Overlay(OverlaySpec{
-							Modal:   true,
-							Scrim:   true,
-							Content: func(*Cx) Element { panic("sem-fault-boom") },
-						})
+				Overlay(OverlaySpec{
+					Modal: true,
+					Scrim: true,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { panic("sem-fault-boom") },
+							func(error, func()) Element {
+								// Unfocusable fallback mounts shell-managed Close button AND anchors a ConsumeOutsideClick child popover.
+								return Div().Ref(fbAnchor).Style(plain).ID("fault-fb-body")
+							},
+						)
 					},
-					func(error, func()) Element {
-						// Unfocusable fallback mounts shell-managed Close button AND anchors a ConsumeOutsideClick child popover.
-						return Div().Ref(fbAnchor).Style(plain).ID("fault-fb-body")
-					},
-				),
+				}),
 				Overlay(OverlaySpec{
 					AnchorRef:             fbAnchor,
 					DismissOnOutsideClick: true,
@@ -1127,7 +1127,7 @@ func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
 		})
 		assertNoVerifyErr(t, hc)
 		if !hc.ModalActive() {
-			t.Fatal("expected active Topology B fault modal")
+			t.Fatal("expected active Topology A fault modal")
 		}
 		tree := hc.win.pipeline.tree
 		_, closeBtn := activeFaultEscapeCloseNode(tree)
@@ -1266,4 +1266,82 @@ func TestSemanticActionAndCrossLineModalConvergence(t *testing.T) {
 			t.Fatalf("background ScrollView must scroll after modal closes, got offset=%+v", off)
 		}
 	})
+}
+
+func TestNodeActivationBlockedSemanticAndOverlayParity(t *testing.T) {
+	t.Parallel()
+
+	onActCalls := 0
+	onClickCalls := 0
+	onExpandCalls := 0
+	ovDismissed := 0
+	blkRef := NewRef()
+	expNoCbRef := NewRef()
+	expWithCbRef := NewRef()
+	radioRef := NewRef()
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  240,
+		Height: 200,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) { onActCalls++ }).Build(),
+				Div().ID("blk-btn").Ref(blkRef).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build()).
+					OnClick(func(*Cx) { onClickCalls++ })),
+			WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).Build(),
+				Div().ID("exp-no-cb").Ref(expNoCbRef).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build()).
+					OnClick(func(*Cx) { onClickCalls++ })),
+			WithSemantics(NewSemantics().Role(RoleButton).Expanded(false).OnExpand(func(*Cx, bool) { onExpandCalls++ }).Build(),
+				Div().ID("exp-with-cb").Ref(expWithCbRef).BlockActivation(true).Style(NewStyle().Width(60).Height(30).Build())),
+			WithSemantics(NewSemantics().Role(RoleRadio).Checked(TriStateTrue).Build(),
+				Div().ID("checked-rad").Ref(radioRef).Style(NewStyle().Width(60).Height(30).Build()).
+					OnClick(func(*Cx) { onClickCalls++ })),
+			Overlay(OverlaySpec{
+				Position:              &Point{X: 140, Y: 10},
+				DismissOnOutsideClick: true,
+				OnDismiss:             func(*Cx) { ovDismissed++ },
+				Content:               func(*Cx) Element { return Div().ID("ov").Style(NewStyle().Width(40).Height(40).Build()) },
+			}),
+		),
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	blkNode := tree.arena.resolve(blkRef.NodeID())
+	expNoCbNode := tree.arena.resolve(expNoCbRef.NodeID())
+	expWithCbNode := tree.arena.resolve(expWithCbRef.NodeID())
+	radioNode := tree.arena.resolve(radioRef.NodeID())
+
+	// semanticActionAllowed reuses nodeActivationBlocked for activate/toggle and respects BlockActivation on expand.
+	if semanticActionAllowed(tree, blkNode, semActActivate) || semanticActionAllowed(tree, blkNode, semActToggle) {
+		t.Fatal("semanticActionAllowed must reject activate/toggle on BlockActivation node")
+	}
+	if semanticActionAllowed(tree, radioNode, semActActivate) || semanticActionAllowed(tree, radioNode, semActToggle) {
+		t.Fatal("semanticActionAllowed must reject activate/toggle on checked RoleRadio")
+	}
+	if semanticActionAllowed(tree, expNoCbNode, semActExpand) || semanticActionAllowed(tree, expNoCbNode, semActCollapse) {
+		t.Fatal("BlockActivation without explicit OnExpand must reject expand/collapse")
+	}
+	if !semanticActionAllowed(tree, expWithCbNode, semActExpand) {
+		t.Fatal("BlockActivation with explicit OnExpand must allow expand")
+	}
+
+	// performSemanticAction on blocked node returns false and does NOT dismiss external overlay.
+	if hc.win.performSemanticAction("blk-btn", "activate", "") {
+		t.Fatal("performSemanticAction(activate) on blocked node must return false")
+	}
+	if hc.win.performSemanticAction("checked-rad", "toggle", "") {
+		t.Fatal("performSemanticAction(toggle) on checked radio must return false")
+	}
+	if ovDismissed != 0 {
+		t.Fatalf("rejected semantic action unexpectedly dismissed external overlay: %d", ovDismissed)
+	}
+	if !hc.win.performSemanticAction("exp-with-cb", "expand", "") || onExpandCalls != 1 {
+		t.Fatalf("explicit OnExpand on BlockActivation node failed: calls=%d", onExpandCalls)
+	}
+
+	// Defense-in-depth D3612 direct white-box call to invokeSemanticActivate on blocked node.
+	hc.win.invokeSemanticActivate(tree, blkNode)
+	if onActCalls != 0 || onClickCalls != 0 {
+		t.Fatalf("invokeSemanticActivate defense-in-depth leaked callbacks: onAct=%d onClick=%d", onActCalls, onClickCalls)
+	}
 }

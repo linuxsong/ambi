@@ -80,6 +80,9 @@ func (w *window) viewFocused() bool {
 // directly: the view's inputContext answers nil while no Drawn field is
 // focused.
 func (w *window) restrictInputSources(on bool) {
+	if w.view == 0 {
+		return
+	}
 	loadSecureInput()
 	ctx := msgSuperRetID(&objcSuper{receiver: w.view, class: clsView}, sel("inputContext"))
 	if ctx == 0 || on && romanLocale == 0 {

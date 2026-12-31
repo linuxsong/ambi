@@ -3,81 +3,21 @@
 package x11
 
 import (
+	"context"
 	"errors"
+	"os"
+	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func TestFFIFailFastAbortSetsQuitAndWakesPipe(t *testing.T) {
-	var fds [2]int
-	if err := syscall.Pipe2(fds[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
-		t.Fatalf("Pipe2: %v", err)
-	}
-	defer syscall.Close(fds[0])
-	defer syscall.Close(fds[1])
-
-	p := &plat{pipeR: fds[0], pipeW: fds[1]}
-	p.abortFromFFI()
-	if !p.isQuitting() {
-		t.Fatal("abortFromFFI did not set quit")
-	}
-	var buf [1]byte
-	if n, err := syscall.Read(fds[0], buf[:]); err != nil || n != 1 {
-		t.Fatalf("wake pipe read n=%d err=%v, want 1/nil", n, err)
-	}
-}
-
-func TestFFIFailFastShutdownSkipsCloseAndLoopSteps(t *testing.T) {
-	var closed, secondPosted bool
-	p := &plat{
-		running: true,
-		pipeR:   -1,
-		pipeW:   -1,
-		order: []*window{
-			{h: &ffiTestHandler{onClosed: func() { closed = true }}},
-		},
-	}
-	g := platform.NewFFIGuard(p.abortFromFFI)
-	defer g.DisarmWatchdog()
-	p.ffi = g
-	platform.BeginActiveFFIGuard(g)
-	defer platform.EndActiveFFIGuard(g)
-
-	p.queue = []func(){
-		func() { g.Catch("x11-fatal") },
-		func() { secondPosted = true },
-	}
-	p.runPosted()
-	if secondPosted {
-		t.Fatal("runPosted continued executing callbacks after guard tripped")
-	}
-
-	p.shutdown()
-	if closed {
-		t.Fatal("window Closed() ran during fatal teardown")
-	}
-	if !p.isDead() {
-		t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
-	}
-	if platform.ActiveFFIGuard() != g {
-		t.Fatal("expected ActiveFFIGuard to remain set until process exit")
-	}
-	p.abortFromFFI()
-	p.order[0].p = p
-	p.order[0].Close()
-	if closed {
-		t.Fatal("window.Close called Handler.Closed() after guard tripped")
-	}
-}
-
-func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
+func TestFFIFailFastWakeWriteSkipsZeroAndClosedFDs(t *testing.T) {
 	var zero plat
-	zero.abortFromFFI()
-	if !zero.isQuitting() {
-		t.Fatal("expected zero plat abortFromFFI to set quit")
-	}
+	zero.wakeWrite()
 
 	var fds [2]int
 	if err := syscall.Pipe2(fds[:], syscall.O_NONBLOCK|syscall.O_CLOEXEC); err != nil {
@@ -90,10 +30,85 @@ func TestFFIFailFastAbortSkipsZeroAndClosedFDs(t *testing.T) {
 	if p.pipeR != -1 || p.pipeW != -1 {
 		t.Fatalf("pipe fds after shutdown = (%d, %d), want (-1, -1)", p.pipeR, p.pipeW)
 	}
-	p.abortFromFFI()
+	p.wakeWrite()
 	var buf [1]byte
 	if n, err := syscall.Read(fds[0], buf[:]); n > 0 || !errors.Is(err, syscall.EBADF) {
 		t.Fatalf("expected closed wake pipe after shutdown (EBADF, n<=0), got n=%d err=%v", n, err)
+	}
+}
+
+func TestFFIFailFastX11CallbacksDirectExit(t *testing.T) {
+	const envKey = "AMBI_TEST_X11_CALLBACK_FFI_EXIT"
+	if mode := os.Getenv(envKey); mode != "" {
+		switch mode {
+		case "error-handler":
+			_ = errorHandler(0, nil)
+		case "im-destroyed":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{im: 0x1234, order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onIMDestroyedCallback(0x1234)
+		case "im-instantiate":
+			imPlatsMu.Lock()
+			imPlats[1] = nil
+			imPlatsMu.Unlock()
+			onIMInstantiateCallback(1)
+		case "preedit-start":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			_ = onPreeditStartCallback(0x1)
+		case "preedit-done":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onPreeditDoneCallback(0x1)
+		case "preedit-draw":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onPreeditDrawCallback(0x1, &ximPreeditDraw{})
+		case "preedit-caret":
+			imPlatsMu.Lock()
+			imPlats[1] = &plat{order: []*window{nil}}
+			imPlatsMu.Unlock()
+			onPreeditCaretCallback(0x1, &ximPreeditCaret{})
+		}
+		os.Exit(0)
+	}
+
+	for _, tc := range []struct {
+		mode      string
+		wantFrame string
+	}{
+		{"error-handler", "errorHandler"},
+		{"im-destroyed", "onIMDestroyedCallback"},
+		{"im-instantiate", "onIMInstantiateCallback"},
+		{"preedit-start", "onPreeditStartCallback"},
+		{"preedit-done", "onPreeditDoneCallback"},
+		{"preedit-draw", "onPreeditDrawCallback"},
+		{"preedit-caret", "onPreeditCaretCallback"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestFFIFailFastX11CallbacksDirectExit$")
+			cmd.Env = append(os.Environ(), envKey+"="+tc.mode)
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("mode %s timed out: %v\noutput:\n%s", tc.mode, ctx.Err(), out)
+			}
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Fatalf("mode %s: err=%v (want exit code 2)\noutput:\n%s", tc.mode, err, out)
+			}
+			s := string(out)
+			for _, want := range []string{"ambi: fatal panic in FFI callback", "invalid memory address", tc.wantFrame} {
+				if !strings.Contains(s, want) {
+					t.Fatalf("mode %s: stderr missing %q:\n%s", tc.mode, want, s)
+				}
+			}
+		})
 	}
 }
 
@@ -106,4 +121,63 @@ func (h *ffiTestHandler) Closed() {
 	if h.onClosed != nil {
 		h.onClosed()
 	}
+}
+
+func TestFFIFailFastPureGoPanicSkipsShutdown(t *testing.T) {
+	t.Run("ReadyPanic", func(t *testing.T) {
+		var closed bool
+		p := &plat{
+			pipeR: -1,
+			pipeW: -1,
+			order: []*window{
+				{h: &ffiTestHandler{onClosed: func() { closed = true }}},
+			},
+		}
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				panic("x11-ready-go-panic")
+			})
+		}()
+		if got != "x11-ready-go-panic" {
+			t.Fatalf("recovered = %#v, want x11-ready-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on pure Go panic unwind")
+		}
+		if !p.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
+		}
+	})
+
+	t.Run("ShutdownHookPanic", func(t *testing.T) {
+		var closed bool
+		p := &plat{
+			pipeR: -1,
+			pipeW: -1,
+			order: []*window{
+				{h: &ffiTestHandler{onClosed: func() { closed = true }}},
+			},
+		}
+		p.SetShutdownHook(func() {
+			panic("x11-hook-go-panic")
+		})
+		var got any
+		func() {
+			defer func() { got = recover() }()
+			_ = p.Run(func() {
+				p.Quit()
+			})
+		}()
+		if got != "x11-hook-go-panic" {
+			t.Fatalf("recovered = %#v, want x11-hook-go-panic", got)
+		}
+		if closed {
+			t.Fatal("Handler.Closed() ran on shutdownHook pure Go panic unwind")
+		}
+		if !p.isDead() {
+			t.Fatal("expected minimalTeardownOnFatal to mark plat dead")
+		}
+	})
 }

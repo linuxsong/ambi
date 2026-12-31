@@ -1197,3 +1197,39 @@ func TestUIAWebViewRulesAndResync(t *testing.T) {
 		t.Fatal("empty-ID webview should never trigger mismatch")
 	}
 }
+
+func TestUIASetFocusSemanticDisabled(t *testing.T) {
+	semBtn := &platform.AXNode{ID: "sem", Role: "button", Label: "Sem", Disabled: true, Actions: []string{"focus"}, Checked: -1}
+	physBtn := &platform.AXNode{ID: "phys", Role: "button", Label: "Phys", Disabled: true, Checked: -1}
+	semProps := uiaBuildNodeProps(semBtn, false, uiaCollectionContext{}, false)
+	physProps := uiaBuildNodeProps(physBtn, false, uiaCollectionContext{}, false)
+	if semProps.isEnabled || !semProps.isFocusable {
+		t.Fatalf("semProps = (enabled=%v focusable=%v), want (false, true)", semProps.isEnabled, semProps.isFocusable)
+	}
+	if physProps.isEnabled || physProps.isFocusable {
+		t.Fatalf("physProps = (enabled=%v focusable=%v), want (false, false)", physProps.isEnabled, physProps.isFocusable)
+	}
+
+	if disp, noop, hr := uiaPlanSetFocus(&uiaPatternState{disabled: true, actions: uiaActFocus}, "sem", false, false); hr != 0 || !disp || noop {
+		t.Fatalf("sem uiaPlanSetFocus = (%v, %v, %#x), want (true, false, 0)", disp, noop, hr)
+	}
+	if disp, noop, hr := uiaPlanSetFocus(&uiaPatternState{disabled: true, actions: uiaActFocus}, "sem", true, true); hr != 0 || disp || !noop {
+		t.Fatalf("sem already-focused uiaPlanSetFocus = (%v, %v, %#x), want (false, true, 0)", disp, noop, hr)
+	}
+	if _, _, hr := uiaPlanSetFocus(&uiaPatternState{disabled: true}, "phys", false, false); hr != hrUIAElementNotEnabled {
+		t.Fatalf("phys uiaPlanSetFocus hr = %#x, want %#x", hr, hrUIAElementNotEnabled)
+	}
+
+	rootSem := &platform.AXNode{ID: "w", Role: "window", Children: []*platform.AXNode{semBtn}}
+	if got, ok := uiaResolvePendingSourceForIntent(uiaIntentFocus, "sem", semBtn, semBtn, true, rootSem, false, nil); !ok || got != semBtn {
+		t.Fatalf("focus intent resolve sem-dis = (%v, %v), want (semBtn, true)", got, ok)
+	}
+	if _, ok := uiaResolvePendingSourceForIntent(uiaIntentInvoke, "sem", semBtn, semBtn, true, rootSem, false, nil); ok {
+		t.Fatal("invoke intent must reject semantically disabled target")
+	}
+	physClone := &platform.AXNode{ID: "sem", Role: "button", Label: "Sem", Disabled: true, Checked: -1}
+	rootPhys := &platform.AXNode{ID: "w", Role: "window", Children: []*platform.AXNode{physClone}}
+	if _, ok := uiaResolvePendingSourceForIntent(uiaIntentFocus, "sem", semBtn, semBtn, true, rootPhys, false, nil); ok {
+		t.Fatal("focus intent must reject target that lost focus action")
+	}
+}

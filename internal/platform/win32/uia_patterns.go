@@ -583,7 +583,7 @@ func uiaPlanRangeSetValue(pat *uiaPatternState, keyID string, val float64, hasHa
 }
 
 func uiaPlanSetFocus(pat *uiaPatternState, keyID string, windowFocused, isFocusTarget bool) (dispatchFocus, noop bool, hr uint32) {
-	if pat.disabled {
+	if pat.disabled && !pat.hasAction(uiaActFocus) {
 		return false, false, hrUIAElementNotEnabled
 	}
 	if pat.busy {
@@ -650,6 +650,30 @@ func uiaResolvePendingSource(
 	bridgeRootDirty bool,
 	bridgeStagedRoot *platform.AXNode,
 ) (*platform.AXNode, bool) {
+	return uiaResolvePendingSourceForIntent(
+		0,
+		id,
+		captured,
+		materialized,
+		winRootChanged,
+		winRoot,
+		bridgeRootDirty,
+		bridgeStagedRoot,
+	)
+}
+
+// uiaResolvePendingSourceForIntent validates an async action target using
+// axplan.SameFocusTarget for uiaIntentFocus and axplan.SameActionTarget otherwise.
+func uiaResolvePendingSourceForIntent(
+	intent uiaPendingIntent,
+	id string,
+	captured *platform.AXNode,
+	materialized *platform.AXNode,
+	winRootChanged bool,
+	winRoot *platform.AXNode,
+	bridgeRootDirty bool,
+	bridgeStagedRoot *platform.AXNode,
+) (*platform.AXNode, bool) {
 	var live *platform.AXNode
 	switch {
 	case winRootChanged:
@@ -659,7 +683,11 @@ func uiaResolvePendingSource(
 	default:
 		live = materialized
 	}
-	if !axplan.SameActionTarget(captured, live) {
+	matched := axplan.SameActionTarget(captured, live)
+	if intent == uiaIntentFocus {
+		matched = axplan.SameFocusTarget(captured, live)
+	}
+	if !matched {
 		return nil, false
 	}
 	return live, true

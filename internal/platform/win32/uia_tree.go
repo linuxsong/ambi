@@ -745,7 +745,7 @@ func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectio
 		isControl:       isControl,
 		isContent:       isContent,
 		isEnabled:       !src.Disabled,
-		isFocusable:     !src.Disabled && (axplan.HasAction(src, "focus") || src.Focused),
+		isFocusable:     axplan.HasAction(src, "focus") || (!src.Disabled && src.Focused),
 		isPassword:      src.Secure,
 		isRequired:      src.Required,
 		isDataValid:     !src.Invalid,

@@ -868,7 +868,7 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 		spec.rangeMax = rMax
 		spec.rangeValue = rVal
 	}
-	if !n.Disabled && (spec.isFocused || axplan.HasAction(n, "focus") || nc.proxyCanFocus || isFocusableARIARole(role)) {
+	if axplan.HasAction(n, "focus") || (!n.Disabled && (spec.isFocused || nc.proxyCanFocus || isFocusableARIARole(role))) {
 		spec.focusable = true
 	}
 	return spec
@@ -2087,22 +2087,22 @@ func (s *webAXState) isAllowedByModal(targetID uint32) bool {
 
 func (s *webAXState) resolveAction(nodeID, epoch uint32, code uint8) (targetID, action string, ok bool) {
 	e := s.byID[nodeID]
-	if e == nil || e.actionEpoch != epoch || e.disabled || !s.isAllowedByModal(nodeID) {
+	if e == nil || e.actionEpoch != epoch || !s.isAllowedByModal(nodeID) {
 		return "", "", false
 	}
 	if code == AXActionFocus {
 		if e.semanticID != "" && slices.Contains(e.actions, "focus") {
 			return e.semanticID, "focus", true
 		}
-		if e.focusProxyID != "" {
+		if !e.disabled && e.focusProxyID != "" {
 			proxy := s.bySemanticID[e.focusProxyID]
-			if proxy != nil && !proxy.disabled && slices.Contains(proxy.actions, "focus") {
+			if proxy != nil && slices.Contains(proxy.actions, "focus") {
 				return proxy.semanticID, "focus", true
 			}
 		}
 		return "", "", false
 	}
-	if e.semanticID == "" {
+	if e.disabled || e.semanticID == "" {
 		return "", "", false
 	}
 	switch code {

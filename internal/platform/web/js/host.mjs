@@ -2137,6 +2137,7 @@ function createFocusArbiter(deps) {
     onStrictPasteTargetChange,
     onPublishHostFocus,
     onPublishWindowFocus,
+    onDOMFocusObserved,
   } = deps;
 
   // Single SSOT for focus ownership across canvas, ARIA, TextBridge, HostWebView, and external DOM.
@@ -2209,13 +2210,19 @@ function createFocusArbiter(deps) {
     }
   }
 
+  function observeDOMEvidence(el, ctx) {
+    const ev = classifyFocusEvidence(el, ctx);
+    onDOMFocusObserved?.(el, ev);
+    return ev;
+  }
+
   function blurActiveHostAndReconcile(activeEl, ctx) {
     let movedToOwner = false;
     withInternalFocusTransfer(() => {
       blurStaleHost(activeEl);
       const afterBlurEl = doc ? doc.activeElement : null;
       if (afterBlurEl === activeEl) return;
-      const afterEv = classifyFocusEvidence(afterBlurEl, ctx);
+      const afterEv = observeDOMEvidence(afterBlurEl, ctx);
       if (afterEv.kind === "EXTERNAL" || afterEv.kind === "LIVE_HOST") {
         focusClaim = reduceDOMEvidence(focusClaim, afterEv, ctx);
         movedToOwner = true;
@@ -2230,10 +2237,12 @@ function createFocusArbiter(deps) {
     const activeEl = doc ? doc.activeElement : null;
     const shouldBlurActiveHost = Boolean(txn.blurActiveHost && activeEl && hostNodes.has(activeEl));
     if (txn.observeOnly) {
-      if (shouldBlurActiveHost && blurActiveHostAndReconcile(activeEl, ctx)) {
+      const blurred = shouldBlurActiveHost && blurActiveHostAndReconcile(activeEl, ctx);
+      const hadDeferred = txn.afterBarrier.length > 0;
+      flushDeferred(txn);
+      if (blurred || hadDeferred) {
         plan = planFocusCommit(focusClaim, buildCtx(txn.allowTakeover));
       }
-      flushDeferred(txn);
       return plan;
     }
     const target = plan.domTarget;
@@ -2295,7 +2304,7 @@ function createFocusArbiter(deps) {
     return {
       observeDOM(el) {
         const ctx = buildCtx();
-        const evidence = classifyFocusEvidence(el, ctx);
+        const evidence = observeDOMEvidence(el, ctx);
         focusClaim = reduceFocusClaim(focusClaim, { type: "dom_evidence", evidence }, ctx);
       },
       observePageshow() {
@@ -2387,7 +2396,7 @@ function createFocusArbiter(deps) {
 
   function initFromDOM() {
     const ctx = buildCtx();
-    const ev = classifyFocusEvidence(doc ? doc.activeElement : null, ctx);
+    const ev = observeDOMEvidence(doc ? doc.activeElement : null, ctx);
     if (ev.kind === "EXTERNAL") {
       focusClaim = makeFocusClaim("EXTERNAL");
     } else if (ev.kind === "LIVE_HOST") {
@@ -5335,14 +5344,18 @@ export function createHostController(env = {}) {
     postWorkerStructured({ type, opID, errCode });
   }
 
+  function shouldReclaimRelayFocus(barState, activeEl) {
+    if (!barState) return false;
+    if (isNodeWithin(activeEl, barState.el)) return true;
+    const onNeutralOrDetached = !doc || isNeutralFocusNode(activeEl, doc) || activeEl.isConnected === false;
+    return Boolean(barState.hadFocus && onNeutralOrDetached && focusArbiter?.getClaimState() === "EXTERNAL");
+  }
+
   function unmountRelayBar(restoreFocus, reclaimIfInside = false) {
     if (!relayBar) return;
     const old = relayBar;
     relayBar = null;
-    const active = doc ? doc.activeElement : null;
-    const wasInsideRemoved = isNodeWithin(active, old.el);
-    const onNeutralOrDetached = !doc || isNeutralFocusNode(active, doc) || active.isConnected === false;
-    const shouldReclaim = wasInsideRemoved || (old.hadFocus && onNeutralOrDetached);
+    const shouldReclaim = shouldReclaimRelayFocus(old, doc ? doc.activeElement : null);
     if (old.abortCtrl) old.abortCtrl.abort();
     removeElementSafe(old.el);
     if (restoreFocus) {
@@ -5393,11 +5406,6 @@ export function createHostController(env = {}) {
     bar.setAttribute("role", "dialog");
     bar.setAttribute("aria-label", labelText);
     bar.setAttribute("tabindex", "-1");
-    if (typeof bar.addEventListener === "function") {
-      bar.addEventListener("focusin", () => {
-        state.hadFocus = true;
-      }, { signal });
-    }
     bar.style.position = "fixed";
     bar.style.bottom = "16px";
     bar.style.right = "16px";
@@ -5414,7 +5422,7 @@ export function createHostController(env = {}) {
     retryBtn.textContent = labelText;
     retryBtn.addEventListener("click", () => {
       if (signal.aborted || isFileHostStopped()) return;
-      if (isNodeWithin(doc?.activeElement, bar)) {
+      if (shouldReclaimRelayFocus(state, doc ? doc.activeElement : null)) {
         rec.restoreFocusOnFinish = true;
       }
       unmountRelayBar(false);
@@ -7338,9 +7346,6 @@ export function createHostController(env = {}) {
             });
             return;
           }
-          if (relayBar && isNodeWithin(targetEl, relayBar.el)) {
-            relayBar.hadFocus = true;
-          }
           focusArbiter?.runFocusTxn("focusin", (txn) => {
             txn.observeDOM(targetEl);
           }, { observeOnly: true });
@@ -7404,6 +7409,7 @@ export function createHostController(env = {}) {
   function applyVisible(visible) {
     if (fatalShown || !canvas) return;
     if (!visible) {
+      canvasVisible = false;
       bumpForegroundEpoch();
       bumpPasteTargetEpoch();
       clearSuppressedTransientKeys();
@@ -7414,7 +7420,6 @@ export function createHostController(env = {}) {
         osWindowFocused = doc.hasFocus();
       }
       const commitHide = () => {
-        canvasVisible = false;
         textBridge?.deactivate(false);
         canvas.style.visibility = "hidden";
         canvas.style.pointerEvents = "none";
@@ -7624,6 +7629,14 @@ export function createHostController(env = {}) {
       onStrictPasteTargetChange: (activeEl) => updateStrictPasteTarget(activeEl),
       onPublishHostFocus: (prev, next) => hostBridge?.emitHostFocusTransition(prev, next),
       onPublishWindowFocus: (focused) => sendControl(encodeFocus(focused)),
+      onDOMFocusObserved: (el, ev) => {
+        if (!relayBar) return;
+        if (isNodeWithin(el, relayBar.el)) {
+          relayBar.hadFocus = true;
+        } else if (ev.kind !== "NEUTRAL") {
+          relayBar.hadFocus = false;
+        }
+      },
     });
     textBridge = createTextBridge({
       win,

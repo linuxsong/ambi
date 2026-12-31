@@ -59,6 +59,9 @@ func dimDefiniteParts(d Dimension, effScale float64) (lenPhys, pct float64) {
 
 func gridNeumaierAdd(sum, comp, x float64) (float64, float64) {
 	nextSum := sum + x
+	if !isFinite64(nextSum) {
+		return nextSum, 0
+	}
 	if math.Abs(sum) >= math.Abs(x) {
 		comp += (sum - nextSum) + x
 	} else {
@@ -67,7 +70,33 @@ func gridNeumaierAdd(sum, comp, x float64) (float64, float64) {
 	return nextSum, comp
 }
 
-func cmpF64Pair(a, b float64) int {
+func gridNeumaierAddProd(sum, comp, a, b float64) (float64, float64) {
+	p := a * b
+	if !isFinite64(p) {
+		return gridNeumaierAdd(sum, comp, p)
+	}
+	err := math.FMA(a, b, -p)
+	sum, comp = gridNeumaierAdd(sum, comp, p)
+	return gridNeumaierAdd(sum, comp, err)
+}
+
+func gridTwoSum(a, b float64) (float64, float64) {
+	s := a + b
+	if !isFinite64(s) {
+		return s, 0
+	}
+	v := s - a
+	return s, (a - (s - v)) + (b - v)
+}
+
+func resolvedParts(l, lc, p, pc, innerSize float64) float64 {
+	if p == 0 && pc == 0 {
+		return l + lc
+	}
+	return (l + lc) + (innerSize*(p+pc))/100
+}
+
+func cmpF64Ordered(a, b float64) int {
 	if a < b {
 		return -1
 	}
@@ -75,6 +104,70 @@ func cmpF64Pair(a, b float64) int {
 		return 1
 	}
 	return 0
+}
+
+func prodSignF64(x, y float64) int {
+	if x == 0 || y == 0 {
+		return 0
+	}
+	if (x < 0) != (y < 0) {
+		return -1
+	}
+	return 1
+}
+
+func cmpScaledSterbenz(a, bHi, bLo, c, cLo, d float64) int {
+	ab := a * bHi
+	cd := c * d
+	if 0.5*math.Abs(ab) > math.Abs(cd) || 0.5*math.Abs(cd) > math.Abs(ab) {
+		return cmpF64Ordered(ab, cd)
+	}
+	diff := ab - cd
+	e1 := math.FMA(a, bHi, -ab)
+	e2 := math.FMA(c, d, -cd)
+	sum, comp := gridNeumaierAdd(diff, 0, e1)
+	sum, comp = gridNeumaierAdd(sum, comp, a*bLo)
+	sum, comp = gridNeumaierAdd(sum, comp, -e2)
+	sum, comp = gridNeumaierAdd(sum, comp, -(cLo * d))
+	return cmpF64Ordered(sum+comp, 0)
+}
+
+// cmpExactProd compares a*(bHi+bLo) against (c+cLo)*d for finite inputs without
+// intermediate overflow, underflow, or rounding error across the full finite IEEE-754 range.
+func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
+	bHi, bLo = gridTwoSum(bHi, bLo)
+	c, cLo = gridTwoSum(c, cLo)
+	ls := prodSignF64(a, bHi)
+	rs := prodSignF64(c, d)
+	if ls != rs {
+		return cmpF64Ordered(float64(ls), float64(rs))
+	}
+	if ls == 0 {
+		return 0
+	}
+	ab := a * bHi
+	cd := c * d
+	if isFinite64(ab) && isFinite64(cd) && math.Abs(ab) >= 0x1p-900 && math.Abs(cd) >= 0x1p-900 {
+		return cmpScaledSterbenz(a, bHi, bLo, c, cLo, d)
+	}
+	ma, ea := math.Frexp(a)
+	mb, eb := math.Frexp(bHi)
+	mc, ec := math.Frexp(c)
+	md, ed := math.Frexp(d)
+	bLoScaled := math.Ldexp(bLo, -eb)
+	cLoScaled := math.Ldexp(cLo, -ec)
+	e1 := ea + eb
+	e2 := ec + ed
+	if e1 >= e2+3 {
+		return ls
+	}
+	if e2 >= e1+3 {
+		return -ls
+	}
+	if e1 >= e2 {
+		return cmpScaledSterbenz(math.Ldexp(ma, e1-e2), mb, bLoScaled, mc, cLoScaled, md)
+	}
+	return cmpScaledSterbenz(ma, mb, bLoScaled, mc, cLoScaled, math.Ldexp(md, e2-e1))
 }
 
 type explicitGridAutoFitMetrics struct {
@@ -88,54 +181,152 @@ type explicitGridAutoFitMetrics struct {
 	repTrackCount     uint16
 }
 
-func (m explicitGridAutoFitMetrics) compareToContainer(r uint32) int {
+func (m explicitGridAutoFitMetrics) comparePureLength(repL, repLC float64) (int, bool) {
+	totalL, totalLC := gridNeumaierAdd(m.nonRepL, m.nonRepLC, repL)
+	totalL, totalLC = gridNeumaierAdd(totalL, totalLC, repLC)
+	totL := totalL + totalLC
+	if math.IsNaN(totL) {
+		return 0, false
+	}
+	if !isFinite64(m.innerSize) {
+		if math.IsInf(m.innerSize, 1) && !math.IsInf(totL, 1) {
+			return -1, true
+		}
+		if math.IsInf(m.innerSize, -1) && !math.IsInf(totL, -1) {
+			return 1, true
+		}
+		return 0, false
+	}
+	if !isFinite64(totL) {
+		if totL > 0 {
+			return 1, true
+		}
+		return -1, true
+	}
+	diff, diffC := gridNeumaierAdd(m.innerSize, 0, -m.nonRepL)
+	diff, diffC = gridNeumaierAdd(diff, diffC, -m.nonRepLC)
+	diff, diffC = gridNeumaierAdd(diff, diffC, -repL)
+	diff, diffC = gridNeumaierAdd(diff, diffC, -repLC)
+	rem := diff + diffC
+	if math.IsNaN(rem) {
+		return 0, false
+	}
+	return cmpF64Ordered(0, rem), true
+}
+
+func (m explicitGridAutoFitMetrics) compareMixed(totalL, totalLC, remPSum, remPComp float64) (int, bool) {
+	totL := totalL + totalLC
+	remP := remPSum + remPComp
+	if math.IsNaN(totL) || math.IsNaN(remP) {
+		return 0, false
+	}
+	if math.IsInf(m.innerSize, 1) {
+		if remP == 0 {
+			return cmpF64Ordered(totL, 0), true
+		}
+		if remP > 0 && !math.IsInf(totL, 1) {
+			return -1, true
+		}
+		if remP < 0 && !math.IsInf(totL, -1) {
+			return 1, true
+		}
+		return 0, false
+	}
+	if math.IsInf(m.innerSize, -1) {
+		if remP == 0 {
+			return cmpF64Ordered(totL, 0), true
+		}
+		if remP > 0 && !math.IsInf(totL, -1) {
+			return 1, true
+		}
+		if remP < 0 && !math.IsInf(totL, 1) {
+			return -1, true
+		}
+		return 0, false
+	}
+	if !isFinite64(totL) || !isFinite64(remP) {
+		if isFinite64(totL) && m.innerSize != 0 {
+			if (remP > 0) == (m.innerSize > 0) {
+				return -1, true
+			}
+			return 1, true
+		}
+		if !isFinite64(totL) && isFinite64(remP) {
+			if totL > 0 {
+				return 1, true
+			}
+			return -1, true
+		}
+		if m.innerSize != 0 && (totL > 0) != ((remP > 0) == (m.innerSize > 0)) {
+			if totL > 0 {
+				return 1, true
+			}
+			return -1, true
+		}
+		return 0, false
+	}
+	return cmpExactProd(100, totalL, totalLC, remPSum, remPComp, m.innerSize), true
+}
+
+func (m explicitGridAutoFitMetrics) compareToContainer(r uint32) (int, bool) {
+	if math.IsNaN(m.innerSize) {
+		return 0, false
+	}
 	tracks := uint64(m.nonAutoTrackCount) + uint64(r)*uint64(m.repTrackCount)
 	var gaps uint64
 	if tracks > 0 {
 		gaps = tracks - 1
 	}
-	repL, repLC := gridNeumaierAdd(float64(r)*m.perRepL, 0, float64(r)*m.perRepLC)
-	repL, repLC = gridNeumaierAdd(repL, repLC, float64(gaps)*m.gapL)
+	repL, repLC := gridNeumaierAddProd(0, 0, float64(r), m.perRepL)
+	repL, repLC = gridNeumaierAddProd(repL, repLC, float64(r), m.perRepLC)
+	repL, repLC = gridNeumaierAddProd(repL, repLC, float64(gaps), m.gapL)
 
-	totalP, totalPC := gridNeumaierAdd(m.nonRepP, m.nonRepPC, float64(r)*m.perRepP)
-	totalP, totalPC = gridNeumaierAdd(totalP, totalPC, float64(r)*m.perRepPC)
-	totalP, totalPC = gridNeumaierAdd(totalP, totalPC, float64(gaps)*m.gapP)
+	totalP, totalPC := gridNeumaierAddProd(m.nonRepP, m.nonRepPC, float64(r), m.perRepP)
+	totalP, totalPC = gridNeumaierAddProd(totalP, totalPC, float64(r), m.perRepPC)
+	totalP, totalPC = gridNeumaierAddProd(totalP, totalPC, float64(gaps), m.gapP)
+	if math.IsNaN(repL) || math.IsNaN(repLC) || math.IsNaN(totalP) || math.IsNaN(totalPC) {
+		return 0, false
+	}
 	exactP := totalP + totalPC
+	if math.IsNaN(exactP) {
+		return 0, false
+	}
 
 	if exactP == 0 {
-		// Pure length tracks and gaps: subtract nonRepL from innerSize first so large tracks cancel cleanly.
-		diff, diffC := gridNeumaierAdd(m.innerSize, 0, -m.nonRepL)
-		diff, diffC = gridNeumaierAdd(diff, diffC, -m.nonRepLC)
-		diff, diffC = gridNeumaierAdd(diff, diffC, -repL)
-		diff, diffC = gridNeumaierAdd(diff, diffC, -repLC)
-		return cmpF64Pair(0, diff+diffC)
+		return m.comparePureLength(repL, repLC)
 	}
 
 	remPSum, remPComp := gridNeumaierAdd(100, 0, -totalP)
 	remPSum, remPComp = gridNeumaierAdd(remPSum, remPComp, -totalPC)
 	remP := remPSum + remPComp
+	if math.IsNaN(remP) {
+		return 0, false
+	}
 
 	if m.nonRepL == 0 && m.nonRepLC == 0 && repL == 0 && repLC == 0 {
-		// Pure percentage tracks and gaps: comparison against 100% is scale- and size-invariant.
-		return cmpF64Pair(0, remP)
+		// Pure percentage tracks and gaps: negate sign when innerSize < 0.
+		if m.innerSize == 0 {
+			return 0, true
+		}
+		if m.innerSize < 0 {
+			return cmpF64Ordered(remP, 0), true
+		}
+		return cmpF64Ordered(0, remP), true
 	}
 
 	totalL, totalLC := gridNeumaierAdd(m.nonRepL, m.nonRepLC, repL)
 	totalL, totalLC = gridNeumaierAdd(totalL, totalLC, repLC)
-	totL := totalL + totalLC
-
-	if math.Abs(totL) < 1e305 && math.Abs(remP)*math.Abs(m.innerSize) < 1e305 {
-		return cmpF64Pair(100*totL, remP*m.innerSize)
-	}
-	return cmpF64Pair(totL, (remP/100)*m.innerSize)
+	return m.compareMixed(totalL, totalLC, remPSum, remPComp)
 }
 
 func (m explicitGridAutoFitMetrics) fits(r uint32) bool {
-	return m.compareToContainer(r) <= 0
+	c, ok := m.compareToContainer(r)
+	return ok && c <= 0
 }
 
 func (m explicitGridAutoFitMetrics) reachesOrOverflows(r uint32) bool {
-	return m.compareToContainer(r) >= 0
+	c, ok := m.compareToContainer(r)
+	return !ok || c >= 0
 }
 
 // computeExplicitGridSizeInAxis computes the number of auto repetitions and
@@ -292,10 +483,10 @@ func computeAutoRepeatRepetitions(
 				sumP, sumPC = gridNeumaierAdd(sumP, sumPC, pp)
 			}
 			c := float64(rep.Count)
-			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAdd(metrics.nonRepL, metrics.nonRepLC, sumL*c)
-			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAdd(metrics.nonRepL, metrics.nonRepLC, sumLC*c)
-			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAdd(metrics.nonRepP, metrics.nonRepPC, sumP*c)
-			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAdd(metrics.nonRepP, metrics.nonRepPC, sumPC*c)
+			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAddProd(metrics.nonRepL, metrics.nonRepLC, sumL, c)
+			metrics.nonRepL, metrics.nonRepLC = gridNeumaierAddProd(metrics.nonRepL, metrics.nonRepLC, sumLC, c)
+			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAddProd(metrics.nonRepP, metrics.nonRepPC, sumP, c)
+			metrics.nonRepP, metrics.nonRepPC = gridNeumaierAddProd(metrics.nonRepP, metrics.nonRepPC, sumPC, c)
 			continue
 		}
 		for j := range trackCount {
@@ -309,31 +500,44 @@ func computeAutoRepeatRepetitions(
 		return 1
 	}
 
-	nonRepeatingUsed := (metrics.nonRepL + metrics.nonRepLC) + (innerSize*(metrics.nonRepP+metrics.nonRepPC))/100
-	perRepetitionUsed := (metrics.perRepL + metrics.perRepLC) + (innerSize*(metrics.perRepP+metrics.perRepPC))/100
-	gapSize := gapDim.resolveOrZero(parentSize, effScale)
 	gapCount := uint32(nonAutoTrackCount) + uint32(repTrackCount)
 	if gapCount > 0 {
 		gapCount--
 	}
+
+	if !isFinite64(innerSize) {
+		stepP := (metrics.perRepP + metrics.perRepPC) + float64(repTrackCount)*gapP
+		if stepP > 0 {
+			firstRepP := (metrics.perRepP + metrics.perRepPC) + float64(gapCount)*gapP
+			remP := 100 - (metrics.nonRepP + metrics.nonRepPC) - firstRepP
+			est := min(initialAutoRepeatEstimate(strategy, remP/stepP), maxReps)
+			return refineAutoRepeatCount(strategy, est, maxReps, metrics)
+		}
+		if strategy == autoRepeatMaxDoNotOverflow && metrics.fits(maxReps) {
+			return maxReps
+		}
+		return refineAutoRepeatCount(strategy, 1, maxReps, metrics)
+	}
+
+	nonRepeatingUsed := resolvedParts(metrics.nonRepL, metrics.nonRepLC, metrics.nonRepP, metrics.nonRepPC, innerSize)
+	perRepetitionUsed := resolvedParts(metrics.perRepL, metrics.perRepLC, metrics.perRepP, metrics.perRepPC, innerSize)
+	gapSize := resolvedParts(gapL, 0, gapP, 0, innerSize)
 	remaining := innerSize - nonRepeatingUsed
 	firstRepUsed := perRepetitionUsed + float64(gapCount)*gapSize
 	perRepTotalSpace := perRepetitionUsed + float64(repTrackCount)*gapSize
 
-	numFit := (remaining - firstRepUsed) / perRepTotalSpace
-	var numRepetitions uint32
-	if strategy == autoRepeatMaxDoNotOverflow {
-		numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
-	} else {
-		numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
-	}
-	if numRepetitions > maxReps {
-		numRepetitions = maxReps
-	}
-	if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
+	numRepetitions := min(initialAutoRepeatEstimate(strategy, (remaining-firstRepUsed)/perRepTotalSpace), maxReps)
+	if innerSize > 0 && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
 		numRepetitions = refineAutoRepeatCount(strategy, numRepetitions, maxReps, metrics)
 	}
 	return min(numRepetitions, maxReps)
+}
+
+func initialAutoRepeatEstimate(strategy autoRepeatStrategy, numFit float64) uint32 {
+	if strategy == autoRepeatMaxDoNotOverflow {
+		return satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
+	}
+	return satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
 }
 
 func refineAutoRepeatCount(

@@ -910,9 +910,9 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 		GridTemplateSingle(TrackPercent(50)),
 		GridTemplateRepeat(RepeatAutoFill(), TrackLength(100)),
 	)
-	// Trigger mixed large-magnitude fallback path in compareToContainer safely without overflow.
-	if bigReps, _ := computeExplicitGridSizeInAxis(&bigMixStyle, some(1e305), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e301); bigReps != 50 {
-		t.Fatalf("mixed large-float fallback: reps=%d, want 50", bigReps)
+	// Trigger mixed large-magnitude compare path without overflow; exact rational product shows 50 overflows by ~3e290, so 49 fits.
+	if bigReps, _ := computeExplicitGridSizeInAxis(&bigMixStyle, some(1e305), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e301); bigReps != 49 {
+		t.Fatalf("mixed large-float exact comparison: reps=%d, want 49", bigReps)
 	}
 
 	// 9. R2-P2: Stepwise Neumaier sum (outerSize then gap) preserves gap precision across large +-1e16 margins.
@@ -943,6 +943,117 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 	mustCompute(t, gTree, gRoot, definiteAvailable(3.25, 30), Options{})
 	if y := gTree.Layout(g3).Location.Y; y != 0 {
 		t.Fatalf("R2-P2 FlexWrap+Gap stepwise Neumaier wrapped item 3 to Y=%v, want Y=0", y)
+	}
+
+	// 10. R3b regressions: negative/zero/infinite innerSize, TwoProd FMA precision, large mixed non-binary ratio, overflow fail-closed.
+	// 10a. Real reachable negative autoFitSize via OverflowScroll + ScrollbarWidth on zero-width grid.
+	negGrid := NewTree()
+	negStyle := DefaultStyle()
+	negStyle.Display = DisplayGrid
+	negStyle.Size = lengthSize(0, 40)
+	negStyle.Overflow.Y = OverflowScroll
+	negStyle.ScrollbarWidth = 10
+	negStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateRepeat(RepeatAutoFill(), TrackPercent(30)),
+	)
+	negChildStyle := DefaultStyle()
+	negChildStyle.Size = lengthSize(0, 10)
+	negC1 := negGrid.NewLeaf(negChildStyle, nil)
+	negC2 := negGrid.NewLeaf(negChildStyle, nil)
+	negRoot := negGrid.NewNode(negStyle, negC1, negC2)
+	mustCompute(t, negGrid, negRoot, definiteAvailable(0, 40), Options{})
+	if negGrid.Layout(negC2).Location.Y <= 0 {
+		t.Fatalf("negative autoFitSize layout placed second item on first row Y=%v, want wrapped to next row", negGrid.Layout(negC2).Location.Y)
+	}
+	for _, strat := range []autoRepeatStrategy{autoRepeatMaxDoNotOverflow, autoRepeatMinDoOverflow} {
+		repsNeg, colsNeg := computeExplicitGridSizeInAxis(&negStyle, some(-100), strat, absoluteAxisHorizontal, 1)
+		if repsNeg != 1 || colsNeg != 1 {
+			t.Fatalf("negative innerSize(-100) strat=%v got reps=%d cols=%d, want 1/1", strat, repsNeg, colsNeg)
+		}
+	}
+	// 10b. Zero innerSize with pure percent auto-fill returns 1.
+	if repsZero, _ := computeExplicitGridSizeInAxis(&negStyle, some(0), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1); repsZero != 1 {
+		t.Fatalf("zero innerSize pure percent got reps=%d, want 1", repsZero)
+	}
+
+	// 10c. TwoProd FMA precision under effScale = float32(math.Pi).
+	piStyle := DefaultStyle()
+	piStyle.Display = DisplayGrid
+	piStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackLength(0.0013841582695022225)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(0.007112250663340092)),
+	)
+	piScale := float64(float32(math.Pi))
+	if piReps, _ := computeExplicitGridSizeInAxis(&piStyle, some(137.195250106708), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, piScale); piReps != 6140 {
+		t.Fatalf("TwoProd Pi scale auto-fill: got reps=%d, want 6140", piReps)
+	}
+
+	// 10d. Mixed large-magnitude non-binary ratio (1e305 / 1e301 / 67% + 165px) exact boundary 19 / 20.
+	nonBinMix := DefaultStyle()
+	nonBinMix.Display = DisplayGrid
+	nonBinMix.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(67)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(165)),
+	)
+	if nbReps, _ := computeExplicitGridSizeInAxis(&nonBinMix, some(1e305), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e301); nbReps != 19 {
+		t.Fatalf("mixed non-binary large ratio (max): got reps=%d, want 19", nbReps)
+	}
+	if nbMinReps, _ := computeExplicitGridSizeInAxis(&nonBinMix, some(1e305), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1e301); nbMinReps != 20 {
+		t.Fatalf("mixed non-binary large ratio (min): got reps=%d, want 20", nbMinReps)
+	}
+	// Also exercise cmpExactProd Frexp overflow/underflow fallback paths cleanly.
+	frexpMix := DefaultStyle()
+	frexpMix.Display = DisplayGrid
+	frexpMix.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(99)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(100)),
+	)
+	if fxReps, _ := computeExplicitGridSizeInAxis(&frexpMix, some(1e308), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e305); fxReps != 1 {
+		t.Fatalf("Frexp overflow fallback: got reps=%d, want 1", fxReps)
+	}
+
+	// 10e. Finite overflow fail-closed + 10f. +Inf innerSize pure length -> maxReps (10000).
+	ovStyle := DefaultStyle()
+	ovStyle.Display = DisplayGrid
+	ovStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(1e7)),
+	)
+	if ovReps, _ := computeExplicitGridSizeInAxis(&ovStyle, some(1.7e308), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e301); ovReps != 1 {
+		t.Fatalf("finite overflow fail-closed: got reps=%d, want 1", ovReps)
+	}
+	infStyle := DefaultStyle()
+	infStyle.Display = DisplayGrid
+	infStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(10)),
+	)
+	if infReps, _ := computeExplicitGridSizeInAxis(&infStyle, some(math.Inf(1)), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1); infReps != maxGridTracks {
+		t.Fatalf("+Inf innerSize pure length: got reps=%d, want %d", infReps, maxGridTracks)
+	}
+	// 10g. Mixed +Inf / finite overflow / NaN fail-closed / subnormal Frexp alignment.
+	mixInfStyle := DefaultStyle()
+	mixInfStyle.Display = DisplayGrid
+	mixInfStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(60)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(10)),
+	)
+	if mixInfReps, _ := computeExplicitGridSizeInAxis(&mixInfStyle, some(math.Inf(1)), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1); mixInfReps != maxGridTracks-1 {
+		t.Fatalf("+Inf innerSize mixed L+P (<100%%): got reps=%d, want %d", mixInfReps, maxGridTracks-1)
+	}
+	if mixOvReps, _ := computeExplicitGridSizeInAxis(&mixInfStyle, some(1.7e308), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1e307); mixOvReps != 1 {
+		t.Fatalf("finite overflow mixed L+P: got reps=%d, want 1", mixOvReps)
+	}
+	subMix := DefaultStyle()
+	subMix.Display = DisplayGrid
+	subMix.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(50)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackLength(1)),
+	)
+	if subReps, _ := computeExplicitGridSizeInAxis(&subMix, some(0x1p-950), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 0x1p-953); subReps != 4 {
+		t.Fatalf("subnormal Frexp mixed compare: got reps=%d, want 4", subReps)
+	}
+	nanMetrics := explicitGridAutoFitMetrics{innerSize: math.NaN()}
+	if nanMetrics.fits(1) || !nanMetrics.reachesOrOverflows(1) {
+		t.Fatalf("NaN fail-closed check failed: fits=%v reaches=%v", nanMetrics.fits(1), nanMetrics.reachesOrOverflows(1))
 	}
 }
 

@@ -442,7 +442,7 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 		if topModal != nil && ovID == topModal.id && absorbedByModalChild {
 			continue
 		}
-		if topModal != nil && !ov.spec.passThrough && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
+		if topModal != nil && !nodeBlockedByOwnOverlay(ovNode) && ov.isAttachedChild() && ov.ownerModalID == topModal.id {
 			absorbedByModalChild = true
 		}
 		if ov.spec.consumeOutsideClick {

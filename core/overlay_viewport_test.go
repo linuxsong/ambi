@@ -519,9 +519,27 @@ func TestOverlaySafeAxisAndMonotonicSnapEdgeCases(t *testing.T) {
 		if gotStep.safeMin != 10 || gotStep.safeMax != 10.5 || !(gotStep.safeMin+roundLayoutExtent(gotStep.layoutAvail, 1) <= gotStep.safeMax) {
 			t.Fatalf("0.5px rounding step-down got %+v, want safe [10, 10.5] with rounded extent <= 10.5", gotStep)
 		}
-		exhaustFull := overlaySafeAxis{safeMin: 0, safeMax: 10.9, layoutAvail: 10.9, viewLimit: 10.9}
+		exhaustFull := overlaySafeAxis{safeMin: 0, safeMax: 10.9, layoutAvail: 10, viewLimit: 10.9}
 		if gotEx := safeAxisRange(10.9, 10, 0, 11, 1); gotEx != exhaustFull {
 			t.Fatalf("exhausted rounding step-down got %+v, want full %+v", gotEx, exhaustFull)
+		}
+		// R2 P2-1/P2-3: px/s step preserves maximal fit and px==1 does not drop valid inset.
+		if got800 := safeAxisRange(800, 10, 10, 1000, 1.25); got800.layoutAvail != float32(778.4) {
+			t.Fatalf("800@1.25 (10,10) layoutAvail = %v, want 778.4", got800.layoutAvail)
+		}
+		if got116 := safeAxisRange(11.6, 10, 0, 12, 1); got116.safeMin != 10 || got116.layoutAvail != 1 {
+			t.Fatalf("11.6@1 (10,0) got %+v, want safeMin=10 layoutAvail=1", got116)
+		}
+		if got200 := safeAxisRange(200, 198, 0, 260, 1.3); !(got200.safeMin > 198 && got200.safeMax == 200) {
+			t.Fatalf("200@1.3 (198,0) dropped inset: got %+v", got200)
+		}
+		// Exact 2^23+1 hits fitLayoutAvail's px>=2 (px-1)/s branch because f32(8388609+0.5) rounds to even 8388610.
+		if gotOdd := safeAxisRange(8388609, 0, 0, 8388609, 1); gotOdd.layoutAvail != 8388608 {
+			t.Fatalf("8388609@1 layoutAvail = %v, want 8388608", gotOdd.layoutAvail)
+		}
+		// Sub-pixel full view (0.9@1) exhausts fitLayoutAvail and keeps fallback view.
+		if gotSub := safeAxisRange(0.9, 0, 0, 1, 1); gotSub.layoutAvail != 0.9 {
+			t.Fatalf("0.9@1 layoutAvail = %v, want 0.9", gotSub.layoutAvail)
 		}
 		// Non-finite and negative inputs on resolveBoundSpan / snapAxisInBounds.
 		if _, _, ok := resolveBoundSpan(0, 10, -1); ok {
@@ -988,11 +1006,53 @@ func TestOverlayRoundingScaleSafeBoxEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("zero_inset_rounding_bounds_and_exact_800", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			width     float32
+			scale     float32
+			modal     bool
+			align     OverlayViewportAlign
+			wantExact float32
+		}{
+			{"802_at_1_25_align", 802, 1.25, false, OverlayViewportTopStart, 801.6},
+			{"802_at_1_25_modal", 802, 1.25, true, OverlayViewportUnset, 801.6},
+			{"200_5_at_1_0_align", 200.5, 1, false, OverlayViewportTopEnd, 200},
+			{"200_5_at_1_0_modal", 200.5, 1, true, OverlayViewportUnset, 200},
+			{"800_at_1_25_exact", 800, 1.25, false, OverlayViewportTopStart, 800},
+		} {
+			var placed PlacedOverlay
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Width:  tc.width,
+				Height: 300,
+				Scale:  tc.scale,
+				Root: Overlay(OverlaySpec{
+					Modal:         tc.modal,
+					ViewportAlign: tc.align,
+					OnPlaced:      func(_ *Cx, pl PlacedOverlay) { placed = pl },
+					Content: func(*Cx) Element {
+						return Div().Style(NewStyle().WidthPercent(100).Height(40).Build())
+					},
+				}),
+			})
+			assertNoVerifyErr(t, hc)
+			pr := placed.PanelRect
+			if pr.X < 0 || pr.X+pr.Width > tc.width {
+				t.Fatalf("%s: PanelRect=%+v escaped [0, %v]", tc.name, pr, tc.width)
+			}
+			if pr.Width != tc.wantExact {
+				t.Fatalf("%s: PanelRect.Width=%v, want %v", tc.name, pr.Width, tc.wantExact)
+			}
+		}
+	})
+
 	t.Run("fractional_dpi_matrix", func(t *testing.T) {
 		t.Parallel()
 		scales := []float32{1.25, 1.3, 1.5, 1.75, 2.25, 2.625}
 		widths := []float32{320, 480, 640, 800, 1024}
 		insets := []EdgeInsets{
+			{},
 			{Left: 10, Right: 10},
 			{Left: 16, Right: 40},
 			{Left: 1, Right: 0},
@@ -1019,8 +1079,14 @@ func TestOverlayRoundingScaleSafeBoxEndToEnd(t *testing.T) {
 					})
 					assertNoVerifyErr(t, hc)
 					pr := placed.PanelRect
-					if pr.X < safeX.safeMin || pr.X+pr.Width > safeX.safeMax {
+					if !(inset.Left == 0 && inset.Right == 0) && safeX.safeMin == 0 && safeX.safeMax == w {
+						t.Fatalf("scale=%v w=%v inset=%+v unexpectedly dropped inset to full", scale, w, inset)
+					}
+					if pr.Width <= 0 || pr.X < safeX.safeMin || pr.X+pr.Width > safeX.safeMax {
 						t.Fatalf("scale=%v w=%v inset=%+v PanelRect=%+v escaped safeX=[%v, %v]", scale, w, inset, pr, safeX.safeMin, safeX.safeMax)
+					}
+					if gap := (safeX.safeMax - safeX.safeMin) - pr.Width; gap > 1/scale+1e-4 {
+						t.Fatalf("scale=%v w=%v inset=%+v lost too much width: gap=%v > %v", scale, w, inset, gap, 1/scale+1e-4)
 					}
 				}
 			}
@@ -1123,4 +1189,106 @@ func TestOverlayPassThroughChildDoesNotAbsorbModalOutsideDismiss(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("nested_under_passthrough_does_not_absorb_outer_modal_dismiss", func(t *testing.T) {
+		t.Parallel()
+		modalHits := 0
+		ptHits := 0
+		nestedHits := 0
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Scale:  1,
+			Root: Overlay(OverlaySpec{
+				Modal:                 true,
+				Scrim:                 true,
+				DismissOnOutsideClick: true,
+				ConsumeOutsideClick:   true,
+				OnDismiss:             func(*Cx) { modalHits++ },
+				Content: func(*Cx) Element {
+					return Column(
+						Div().Style(NewStyle().Width(120).Height(80).Build()),
+						Overlay(OverlaySpec{
+							PassThrough:           true,
+							DismissOnOutsideClick: true,
+							OnDismiss:             func(*Cx) { ptHits++ },
+							Content: func(*Cx) Element {
+								return Column(
+									Div().Style(NewStyle().Width(80).Height(30).Build()),
+									Overlay(OverlaySpec{
+										PassThrough:           false,
+										DismissOnOutsideClick: true,
+										OnDismiss:             func(*Cx) { nestedHits++ },
+										Content: func(*Cx) Element {
+											return Div().Style(NewStyle().Width(40).Height(20).Build())
+										},
+									}),
+								)
+							},
+						}),
+					)
+				},
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+		tree := hc.win.pipeline.tree
+		if len(tree.overlays) != 3 {
+			t.Fatalf("overlays len = %d, want 3", len(tree.overlays))
+		}
+		backdrop := Point{X: 5, Y: 5}
+		sendMouseDown(hc.win, PointerButtonPrimary, backdrop)
+		sendMouseUp(hc.win, PointerButtonPrimary, backdrop)
+		if modalHits != 1 || ptHits != 1 || nestedHits != 1 {
+			t.Fatalf("dismiss hits: modal=%d pt=%d nested=%d, want 1/1/1", modalHits, ptHits, nestedHits)
+		}
+	})
+
+	t.Run("independent_modal_under_passthrough_still_isolated", func(t *testing.T) {
+		t.Parallel()
+		outerHits := 0
+		ptHits := 0
+		innerModalHits := 0
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			Scale:  1,
+			Root: Overlay(OverlaySpec{
+				PassThrough:           true,
+				DismissOnOutsideClick: true,
+				OnDismiss:             func(*Cx) { outerHits++ },
+				Content: func(*Cx) Element {
+					return Column(
+						Div().Style(NewStyle().Width(80).Height(30).Build()),
+						Overlay(OverlaySpec{
+							Modal:                 true,
+							Scrim:                 true,
+							DismissOnOutsideClick: true,
+							ConsumeOutsideClick:   true,
+							OnDismiss:             func(*Cx) { innerModalHits++ },
+							Content: func(*Cx) Element {
+								return Column(
+									Div().Style(NewStyle().Width(100).Height(60).Build()),
+									Overlay(OverlaySpec{
+										PassThrough:           false,
+										DismissOnOutsideClick: true,
+										OnDismiss:             func(*Cx) { ptHits++ },
+										Content: func(*Cx) Element {
+											return Div().Style(NewStyle().Width(40).Height(20).Build())
+										},
+									}),
+								)
+							},
+						}),
+					)
+				},
+			}),
+		})
+		assertNoVerifyErr(t, hc)
+		backdrop := Point{X: 5, Y: 5}
+		sendMouseDown(hc.win, PointerButtonPrimary, backdrop)
+		sendMouseUp(hc.win, PointerButtonPrimary, backdrop)
+		if innerModalHits != 0 || ptHits != 1 {
+			t.Fatalf("independent modal under PassThrough: innerModal=%d child=%d outer=%d, want innerModal=0 child=1", innerModalHits, ptHits, outerHits)
+		}
+	})
 }

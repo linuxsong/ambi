@@ -551,21 +551,60 @@ func roundLayoutExtent(v, scale float32) float32 {
 	return float32(math.Floor(float64(v*scale+0.5))) / scale
 }
 
+func fitLayoutAvail(safeMin, safeMax, avail, sf float32) (float32, bool) {
+	// IEEE-754 round-to-nearest-even bounds subtraction error to <= 0.5 ULP;
+	// when safeMin <= safeMax/2, avail >= safeMin so one Nextafter32 step ensures
+	// safeMin+avail <= safeMax (and for safeMin > safeMax/2, safeMax-safeMin is exact).
+	if safeMin+avail > safeMax {
+		avail = math.Nextafter32(avail, 0)
+	}
+	s := float64(sf)
+	// Ensure a root panel sized to 100% of avail still fits inside [safeMin, safeMax]
+	// after layout.Compute applies RoundingScale quantization.
+	for range 4 {
+		if !(avail > 0) {
+			return 0, false
+		}
+		if safeMin+avail <= safeMax && safeMin+roundLayoutExtent(avail, sf) <= safeMax {
+			return avail, true
+		}
+		next := math.Nextafter32(avail, 0)
+		if px := math.Floor(float64(avail) * s); px >= 1 && px < float64(1<<24) {
+			if cand := float32(px / s); cand < next {
+				next = cand
+			} else if px >= 2 {
+				if cand := float32((px - 1) / s); cand < next {
+					next = cand
+				}
+			}
+		}
+		avail = next
+	}
+	if avail > 0 && safeMin+avail <= safeMax && safeMin+roundLayoutExtent(avail, sf) <= safeMax {
+		return avail, true
+	}
+	return 0, false
+}
+
 func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale float32) overlaySafeAxis {
 	view := clampNonNegFloat32(viewDim)
 	if view == 0 {
 		return overlaySafeAxis{}
 	}
+	sf := normalizeScale(scale)
+	fullAvail, ok := fitLayoutAvail(0, view, view, sf)
+	if !ok {
+		fullAvail = view
+	}
+	full := overlaySafeAxis{safeMin: 0, safeMax: view, layoutAvail: fullAvail, viewLimit: view}
 	low := clampNonNegFloat32(lowInset)
 	high := clampNonNegFloat32(highInset)
-	full := overlaySafeAxis{safeMin: 0, safeMax: view, layoutAvail: view, viewLimit: view}
 	if low == 0 && high == 0 {
 		return full
 	}
 	if physDim <= 0 {
 		return full
 	}
-	sf := normalizeScale(scale)
 	s := float64(sf)
 	lowNeed := math.Ceil(float64(low) * s)
 	highNeed := math.Ceil(float64(high) * s)
@@ -579,31 +618,8 @@ func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale floa
 	hiPx := physDim - int(highNeed)
 	safeMin := max(float32(0), float32(float64(loPx)/s))
 	safeMax := min(view, float32(float64(hiPx)/s))
-	avail := safeMax - safeMin
-	// IEEE-754 round-to-nearest-even bounds subtraction error to <= 0.5 ULP;
-	// when safeMin <= safeMax/2, avail >= safeMin so one Nextafter32 step ensures
-	// safeMin+avail <= safeMax (and for safeMin > safeMax/2, safeMax-safeMin is exact).
-	if safeMin+avail > safeMax {
-		avail = math.Nextafter32(avail, 0)
-	}
-	// Ensure a root panel sized to 100% of avail still fits inside [safeMin, safeMax]
-	// after layout.Compute applies RoundingScale quantization.
-	for range 4 {
-		if !(avail > 0) {
-			return full
-		}
-		if safeMin+avail <= safeMax && safeMin+roundLayoutExtent(avail, sf) <= safeMax {
-			break
-		}
-		next := math.Nextafter32(avail, 0)
-		if px := math.Floor(float64(avail) * s); px >= 1 && px < float64(1<<24) {
-			if cand := float32((px - 1) / s); cand < next {
-				next = cand
-			}
-		}
-		avail = next
-	}
-	if !(avail > 0) || !(safeMin+avail <= safeMax) || !(safeMin+roundLayoutExtent(avail, sf) <= safeMax) {
+	avail, ok := fitLayoutAvail(safeMin, safeMax, safeMax-safeMin, sf)
+	if !ok {
 		return full
 	}
 	return overlaySafeAxis{safeMin: safeMin, safeMax: safeMax, layoutAvail: avail, viewLimit: view}

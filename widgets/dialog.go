@@ -4,6 +4,8 @@ import "github.com/linuxsong/ambi/core"
 
 const defaultDialogWidth float32 = 400
 
+var defaultDialogViewportInset = core.EdgeInsets{Top: 24, Right: 24, Bottom: 24, Left: 24}
+
 type dialogBtnKind uint8
 
 const (
@@ -437,20 +439,24 @@ func wrapDialogScope(scope string, el core.Element) core.Element {
 	return core.WithScopeID(scope, el)
 }
 
-func buildDialogCardStyle(th *core.Theme) core.Style {
-	return core.NewStyle().
+func buildDialogCardStyle(th *core.Theme, cardFocusable bool) core.Style {
+	sb := core.NewStyle().
 		Column().
 		Gap(16).
 		Padding(20).
 		Shrink(0).
 		WidthFull().
 		MaxWidth(defaultDialogWidth).
+		MaxHeightPercent(100).
 		Background(core.ColorSurface).
 		Radius(th.RadiusExtraLarge).
 		Elevation(core.ElevationModal).
 		TextColor(core.ColorText).
-		FontSize(th.FontSize).
-		Build()
+		FontSize(th.FontSize)
+	if cardFocusable {
+		sb.FocusRing(core.FocusRingNone)
+	}
+	return sb.Build()
 }
 
 type dialogComp struct {
@@ -460,10 +466,6 @@ type dialogComp struct {
 	cardRef             *core.Ref
 	titleRef            *core.Ref
 	messageRef          *core.Ref
-	confirmRef          *core.Ref
-	secondaryRef        *core.Ref
-	cancelRef           *core.Ref
-	closeRef            *core.Ref
 }
 
 func newDialogComp(_ *core.InitContext, props core.ReadSource[dialogProps]) *dialogComp {
@@ -473,10 +475,6 @@ func newDialogComp(_ *core.InitContext, props core.ReadSource[dialogProps]) *dia
 		cardRef:             core.NewRef(),
 		titleRef:            core.NewRef(),
 		messageRef:          core.NewRef(),
-		confirmRef:          core.NewRef(),
-		secondaryRef:        core.NewRef(),
-		cancelRef:           core.NewRef(),
-		closeRef:            core.NewRef(),
 	}
 }
 
@@ -514,7 +512,6 @@ func (c *dialogComp) buildHeader(p *dialogProps, choices dialogResolvedChoices, 
 	}
 	if choices.showClose {
 		closeBtn := IconButton(closeGlyphCanvas(14), strs.close).
-			Ref(c.closeRef).
 			Subtle().
 			OnClick(func(ecx *core.Cx) {
 				if p.cancel.configured {
@@ -538,25 +535,27 @@ func (c *dialogComp) buildBody(p *dialogProps) core.Element {
 		return nil
 	}
 	idScope := p.common.ident.id
-	body := core.Div().Style(
-		core.NewStyle().Column().Gap(12).OverflowYScroll().Shrink(1).MinHeight(0).Build(),
-	)
-	if idScope != "" {
-		body.ID("body")
-	}
+	inner := core.Div().Style(core.NewStyle().Column().Gap(12).Build())
 	if p.message != "" {
-		body.Child(core.Text(p.message).Ref(c.messageRef).Style(
+		inner.Child(core.Text(p.message).Ref(c.messageRef).Style(
 			core.NewStyle().TextColor(core.ColorTextMuted).Build(),
 		))
 	}
 	if p.hasContent {
 		if idScope != "" {
-			body.Child(core.WithScopeID("body", p.content))
+			inner.Child(core.WithScopeID("body", p.content))
 		} else {
-			body.Child(p.content)
+			inner.Child(p.content)
 		}
 	}
-	return wrapDialogScope(idScope, body)
+	sv := core.ScrollView(core.ScrollViewSpec{
+		Axis:  core.ScrollAxisVertical,
+		Child: inner,
+	}).Style(core.NewStyle().Shrink(1).MinHeight(0).Build())
+	if idScope != "" {
+		sv.ID("body")
+	}
+	return wrapDialogScope(idScope, sv)
 }
 
 func (c *dialogComp) buttonSlot(el core.Element, kind dialogBtnKind, preferred dialogBtnKind, gate bool) core.Element {
@@ -568,7 +567,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 	var confirmEl, secondaryEl, cancelEl core.Element
 	if choices.showConfirm {
 		ch := p.confirm
-		btn := Button(choices.confirmText).Ref(c.confirmRef).Disabled(ch.disabled).
+		btn := Button(choices.confirmText).Disabled(ch.disabled).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
 		if idScope != "" {
 			btn.ID("confirm")
@@ -582,7 +581,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 	}
 	if choices.showSecondary {
 		ch := p.secondary
-		btn := Button(ch.text).Ref(c.secondaryRef).Disabled(ch.disabled).
+		btn := Button(ch.text).Disabled(ch.disabled).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
 		if idScope != "" {
 			btn.ID("secondary")
@@ -594,7 +593,7 @@ func (c *dialogComp) buildButtons(p *dialogProps, choices dialogResolvedChoices,
 	}
 	if choices.showCancel {
 		ch := p.cancel
-		btn := Button(choices.cancelText).Ref(c.cancelRef).
+		btn := Button(choices.cancelText).
 			OnClick(func(ecx *core.Cx) { invokeDialogChoice(ecx, ch, p.onDismiss) })
 		if idScope != "" {
 			btn.ID("cancel")
@@ -671,10 +670,7 @@ func (c *dialogComp) Build(cx *core.Cx) core.Element {
 	if cardFocusable {
 		card.Focusable(true)
 	}
-	applyRootVisual(card, buildDialogCardStyle(cx.Theme()), p.common)
-	if cardFocusable {
-		card.Style(core.NewStyle().FocusRing(core.FocusRingNone).Build())
-	}
+	applyRootVisual(card, buildDialogCardStyle(cx.Theme(), cardFocusable), p.common)
 	if p.common.ident.ref == nil {
 		card.Ref(c.cardRef)
 	}
@@ -734,6 +730,7 @@ func (e *DialogElement) Element() core.Element {
 	spec := core.OverlaySpec{
 		Modal:                 true,
 		Scrim:                 true,
+		ViewportInset:         defaultDialogViewportInset,
 		FocusOnOpen:           true,
 		RestoreFocus:          true,
 		DismissOnEscape:       dismissEsc,

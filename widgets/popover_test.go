@@ -105,27 +105,48 @@ func TestPopoverTriggerDismissFocusRestoreAndPlacement(t *testing.T) {
 	}
 
 	// Below placement uses Gap(6).
-	trigInfo, _ := dev.Inspect(h, "pop-trigger")
+	trigInfo, err := dev.Inspect(h, "pop-trigger")
+	if err != nil {
+		t.Fatalf("Inspect(pop-trigger): %v", err)
+	}
 	if lastPlaced.PanelRect.Y != trigInfo.Bounds.Y+trigInfo.Bounds.Height+6 {
 		t.Fatalf("below PanelRect.Y = %v, want %v", lastPlaced.PanelRect.Y, trigInfo.Bounds.Y+trigInfo.Bounds.Height+6)
 	}
 
-	// MatchWidth enforces panel width >= trigger width.
+	// MatchWidth(true) enforces panel width >= trigger width; MatchWidth(false) restores natural width.
+	naturalWidth := lastPlaced.PanelRect.Width
+	if naturalWidth >= trigInfo.Bounds.Width {
+		t.Fatalf("expected natural panel width %v < trigger width %v for MatchWidth regression", naturalWidth, trigInfo.Bounds.Width)
+	}
 	matchWidth.Set(true)
 	h.Settle()
 	if lastPlaced.PanelRect.Width < trigInfo.Bounds.Width {
-		t.Fatalf("MatchWidth panel width %v < trigger width %v", lastPlaced.PanelRect.Width, trigInfo.Bounds.Width)
+		t.Fatalf("MatchWidth(true) panel width %v < trigger width %v", lastPlaced.PanelRect.Width, trigInfo.Bounds.Width)
+	}
+	matchWidth.Set(false)
+	h.Settle()
+	if lastPlaced.PanelRect.Width != naturalWidth {
+		t.Fatalf("MatchWidth(false) panel width %v != natural width %v", lastPlaced.PanelRect.Width, naturalWidth)
 	}
 
-	// Beside flips horizontally in RTL.
+	// Beside places at exact Gap(6) on the trailing side in LTR and mirrors cleanly in RTL.
 	placement.Set(core.OverlayBeside)
 	h.Settle()
-	ltrX := lastPlaced.PanelRect.X
+	ltrRect := lastPlaced.PanelRect
+	wantLTRX := trigInfo.Bounds.X + trigInfo.Bounds.Width + 6
+	if ltrRect.X != wantLTRX {
+		t.Fatalf("Beside LTR PanelRect.X = %v, want %v (trig right + gap 6)", ltrRect.X, wantLTRX)
+	}
 	dir.Set(core.LayoutDirectionRightToLeft)
 	h.Settle()
-	rtlX := lastPlaced.PanelRect.X
-	if ltrX <= trigInfo.Bounds.X || rtlX >= trigInfo.Bounds.X+trigInfo.Bounds.Width {
-		t.Fatalf("Beside RTL flip mismatch: ltrX=%v rtlX=%v trig=%+v", ltrX, rtlX, trigInfo.Bounds)
+	rtlTrigInfo, err := dev.Inspect(h, "pop-trigger")
+	if err != nil {
+		t.Fatalf("Inspect(pop-trigger RTL): %v", err)
+	}
+	rtlRect := lastPlaced.PanelRect
+	wantRTLRight := rtlTrigInfo.Bounds.X - 6
+	if rtlRect.X+rtlRect.Width != wantRTLRight {
+		t.Fatalf("Beside RTL PanelRect right = %v, want %v (trig left - gap 6)", rtlRect.X+rtlRect.Width, wantRTLRight)
 	}
 
 	// Escape dismisses and restores focus to trigger.
@@ -326,6 +347,9 @@ func TestPopoverLastAnchorWinsSanitizationAndNilOnDismissClamp(t *testing.T) {
 	popInfo, err := dev.Inspect(h, "last-wins-pop")
 	if err != nil {
 		t.Fatalf("Inspect(last-wins-pop): %v", err)
+	}
+	if popInfo.Bounds.X != anchorInfo.Bounds.X {
+		t.Fatalf("Position->AnchorRef X = %v, want %v", popInfo.Bounds.X, anchorInfo.Bounds.X)
 	}
 	if popInfo.Bounds.Y != anchorInfo.Bounds.Y+anchorInfo.Bounds.Height+5 {
 		t.Fatalf("Position->AnchorRef Y = %v, want %v", popInfo.Bounds.Y, anchorInfo.Bounds.Y+anchorInfo.Bounds.Height+5)

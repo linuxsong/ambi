@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
@@ -117,9 +118,18 @@ func TestDialogModalSemanticsButtonsActionsAndFocus(t *testing.T) {
 	}
 
 	// SecondaryDestructive sits at the start edge left of Cancel and Confirm.
-	secInfo, _ := dev.InspectPath(h, "dlg/rename-dlg/secondary")
-	canInfo, _ := dev.InspectPath(h, "dlg/rename-dlg/cancel")
-	conInfo, _ := dev.InspectPath(h, "dlg/rename-dlg/confirm")
+	secInfo, err := dev.InspectPath(h, "dlg/rename-dlg/secondary")
+	if err != nil {
+		t.Fatalf("InspectPath(dlg/rename-dlg/secondary): %v", err)
+	}
+	canInfo, err := dev.InspectPath(h, "dlg/rename-dlg/cancel")
+	if err != nil {
+		t.Fatalf("InspectPath(dlg/rename-dlg/cancel): %v", err)
+	}
+	conInfo, err := dev.InspectPath(h, "dlg/rename-dlg/confirm")
+	if err != nil {
+		t.Fatalf("InspectPath(dlg/rename-dlg/confirm): %v", err)
+	}
 	if !(secInfo.Bounds.X < canInfo.Bounds.X && canInfo.Bounds.X < conInfo.Bounds.X) {
 		t.Fatalf("button order mismatch: sec=%v can=%v con=%v", secInfo.Bounds.X, canInfo.Bounds.X, conInfo.Bounds.X)
 	}
@@ -227,9 +237,18 @@ func TestDialogEnterOnNonButtonPlainSecondaryAndTitlelessClose(t *testing.T) {
 	defer h.Close()
 
 	// Plain (non-destructive) secondary sits adjacent to cancel/confirm without Spacer gap.
-	secInfo, _ := dev.InspectPath(h, "enter-dlg/secondary")
-	canInfo, _ := dev.InspectPath(h, "enter-dlg/cancel")
-	conInfo, _ := dev.InspectPath(h, "enter-dlg/confirm")
+	secInfo, err := dev.InspectPath(h, "enter-dlg/secondary")
+	if err != nil {
+		t.Fatalf("InspectPath(enter-dlg/secondary): %v", err)
+	}
+	canInfo, err := dev.InspectPath(h, "enter-dlg/cancel")
+	if err != nil {
+		t.Fatalf("InspectPath(enter-dlg/cancel): %v", err)
+	}
+	conInfo, err := dev.InspectPath(h, "enter-dlg/confirm")
+	if err != nil {
+		t.Fatalf("InspectPath(enter-dlg/confirm): %v", err)
+	}
 	if canInfo.Bounds.X-(secInfo.Bounds.X+secInfo.Bounds.Width) != 8 {
 		t.Fatalf("plain Secondary gap = %v, want 8", canInfo.Bounds.X-(secInfo.Bounds.X+secInfo.Bounds.Width))
 	}
@@ -569,7 +588,10 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 		defer hCan.Close()
 		open2.Set(true)
 		hCan.Frame()
-		canInfo, _ := dev.InspectPath(hCan, "d2/cancel")
+		canInfo, err := dev.InspectPath(hCan, "d2/cancel")
+		if err != nil {
+			t.Fatalf("InspectPath(d2/cancel): %v", err)
+		}
 		if hCan.FocusedNode() != canInfo.NodeID {
 			t.Fatalf("destructive+text+cancel first frame focused %d, want cancel %d", hCan.FocusedNode(), canInfo.NodeID)
 		}
@@ -591,7 +613,10 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 		defer hCon.Close()
 		open3.Set(true)
 		hCon.Frame()
-		conInfo, _ := dev.InspectPath(hCon, "d3/confirm")
+		conInfo, err := dev.InspectPath(hCon, "d3/confirm")
+		if err != nil {
+			t.Fatalf("InspectPath(d3/confirm): %v", err)
+		}
 		if hCon.FocusedNode() != conInfo.NodeID {
 			t.Fatalf("text+cancel+confirm first frame focused %d, want confirm %d", hCon.FocusedNode(), conInfo.NodeID)
 		}
@@ -628,7 +653,10 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 		defer hSecSafe.Close()
 		open5.Set(true)
 		hSecSafe.Frame()
-		secInfo, _ := dev.InspectPath(hSecSafe, "d5/secondary")
+		secInfo, err := dev.InspectPath(hSecSafe, "d5/secondary")
+		if err != nil {
+			t.Fatalf("InspectPath(d5/secondary): %v", err)
+		}
 		if hSecSafe.FocusedNode() != secInfo.NodeID {
 			t.Fatalf("secondary-safe fallback focused %d, want %d", hSecSafe.FocusedNode(), secInfo.NodeID)
 		}
@@ -643,7 +671,10 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 		defer hCloseSafe.Close()
 		open6.Set(true)
 		hCloseSafe.Frame()
-		closeInfo, _ := dev.InspectPath(hCloseSafe, "d6/close")
+		closeInfo, err := dev.InspectPath(hCloseSafe, "d6/close")
+		if err != nil {
+			t.Fatalf("InspectPath(d6/close): %v", err)
+		}
 		if hCloseSafe.FocusedNode() != closeInfo.NodeID {
 			t.Fatalf("close-safe fallback focused %d, want %d", hCloseSafe.FocusedNode(), closeInfo.NodeID)
 		}
@@ -771,4 +802,275 @@ func TestDialogFirstFrameFocusNodeIDContinuityAndNamespaces(t *testing.T) {
 			t.Fatalf("hAnon VerifyIncremental: %v", err)
 		}
 	})
+}
+
+func TestDialogEmbeddedTooltipBackdropDismiss(t *testing.T) {
+	t.Parallel()
+
+	open := core.NewState(true)
+	dismissed := 0
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return widgets.Dialog().
+				Open(open.Get(cx)).
+				ID("tip-dlg").
+				Title("Tooltip inside dialog").
+				DismissOnBackdrop(true).
+				Content(
+					widgets.Tooltip("Helpful hint", widgets.Button("Hover me").ID("tip-target").Element()).
+						ID("inner-tip").
+						Delay(0).
+						Element(),
+				).
+				Confirm("OK", func(*core.Cx) {}).
+				OnDismiss(func(*core.Cx) {
+					dismissed++
+					open.Set(false)
+				}).
+				Element()
+		}),
+		dev.WithSize(440, 320),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	// Hover the button inside the dialog to open its passive Tooltip overlay.
+	tipTargetInfo, err := dev.InspectPath(h, "tip-dlg/body/tip-target")
+	if err != nil {
+		t.Fatalf("InspectPath(tip-dlg/body/tip-target): %v", err)
+	}
+	h.SendPointer(core.PointerEvent{
+		Phase:     core.PointerMove,
+		Type:      core.PointerMouse,
+		PointerID: core.MousePointerID,
+		Position:  tipTargetInfo.Bounds.Center(),
+	})
+	h.Frame()
+	h.Advance(time.Millisecond)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); !ok {
+		t.Fatal("embedded tooltip must open while hovering button inside dialog")
+	}
+
+	// Clicking the modal backdrop outside the dialog must dismiss the dialog (not be swallowed by Tooltip)
+	// and must not leave the tooltip open.
+	h.ClickAt(core.Point{X: 4, Y: 4})
+	h.Settle()
+	if dismissed != 1 || open.Peek() {
+		t.Fatalf("backdrop click with open embedded tooltip failed: dismissed=%d open=%v", dismissed, open.Peek())
+	}
+	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
+		t.Fatal("embedded tooltip must not remain open after dialog dismiss")
+	}
+
+	// Reopening the dialog must not resurrect a stale open tooltip.
+	open.Set(true)
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("tip-dlg/body/inner-tip"); ok {
+		t.Fatal("reopened dialog must not show stale embedded tooltip")
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected errors: %v", h.Errors())
+	}
+}
+
+func TestDialogTallContentViewportInsetScrollAndMaxHeightOverride(t *testing.T) {
+	t.Parallel()
+
+	const (
+		viewW  float32 = 400
+		viewH  float32 = 300
+		inset  float32 = 24
+		tallH  float32 = 600
+		userMH float32 = 160
+	)
+	overrideMaxH := core.NewState(false)
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			dlg := widgets.Dialog().
+				ID("tall-dlg").
+				Title("Terms of Service").
+				ShowCloseButton(true).
+				Content(
+					core.Div(
+						core.Text("Top marker").ID("top-marker"),
+					).ID("tall-block").Style(core.NewStyle().Column().Width(200).Height(tallH).Build()),
+				).
+				Cancel("Cancel", func(*core.Cx) {}).
+				Confirm("Accept", func(*core.Cx) {})
+			if overrideMaxH.Get(cx) {
+				dlg.Style(core.NewStyle().MaxHeight(userMH).Build())
+			}
+			return dlg.Element()
+		}),
+		dev.WithSize(viewW, viewH),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+
+	cardInfo, err := dev.Inspect(h, "tall-dlg")
+	if err != nil {
+		t.Fatalf("Inspect(tall-dlg): %v", err)
+	}
+	maxSafeH := viewH - 2*inset
+	if cardInfo.Bounds.Height > maxSafeH {
+		t.Fatalf("tall dialog height %v exceeded safe viewport height %v", cardInfo.Bounds.Height, maxSafeH)
+	}
+	if cardInfo.Bounds.Y < inset || cardInfo.Bounds.Y+cardInfo.Bounds.Height > viewH-inset {
+		t.Fatalf("tall dialog Y range [%v, %v] violated %vpx viewport inset on %vpx viewport",
+			cardInfo.Bounds.Y, cardInfo.Bounds.Y+cardInfo.Bounds.Height, inset, viewH)
+	}
+
+	closeInfo, err := dev.InspectPath(h, "tall-dlg/close")
+	if err != nil {
+		t.Fatalf("InspectPath(tall-dlg/close): %v", err)
+	}
+	conInfo, err := dev.InspectPath(h, "tall-dlg/confirm")
+	if err != nil {
+		t.Fatalf("InspectPath(tall-dlg/confirm): %v", err)
+	}
+	cardBottom := cardInfo.Bounds.Y + cardInfo.Bounds.Height
+	if closeInfo.Bounds.Y < cardInfo.Bounds.Y || closeInfo.Bounds.Y+closeInfo.Bounds.Height > cardBottom {
+		t.Fatalf("header close button %+v clipped outside card %+v", closeInfo.Bounds, cardInfo.Bounds)
+	}
+	if conInfo.Bounds.Y < cardInfo.Bounds.Y || conInfo.Bounds.Y+conInfo.Bounds.Height > cardBottom {
+		t.Fatalf("footer confirm button %+v clipped outside card %+v", conInfo.Bounds, cardInfo.Bounds)
+	}
+
+	bodyInfo, err := dev.InspectPath(h, "tall-dlg/body")
+	if err != nil {
+		t.Fatalf("InspectPath(tall-dlg/body): %v", err)
+	}
+	if bodyInfo.Scroll == nil {
+		t.Fatal("dialog body must expose Scroll state")
+	}
+	if bodyInfo.Style.OverflowY != dev.OverflowScroll {
+		t.Fatalf("dialog body OverflowY = %v, want OverflowScroll", bodyInfo.Style.OverflowY)
+	}
+	if bodyInfo.Scroll.ContentSize.Height <= bodyInfo.Scroll.Viewport.Height || bodyInfo.Scroll.Max.Y <= 0 {
+		t.Fatalf("dialog body must vertically overflow: scroll=%+v", *bodyInfo.Scroll)
+	}
+	if bodyInfo.Bounds.Height >= tallH {
+		t.Fatalf("body height %v did not constrain %vpx tall content for scrolling", bodyInfo.Bounds.Height, tallH)
+	}
+	center := bodyInfo.Bounds.Center()
+	h.Scroll(center.X, center.Y, 0, 120)
+	h.Settle()
+
+	bodyAfter, err := dev.InspectPath(h, "tall-dlg/body")
+	if err != nil {
+		t.Fatalf("InspectPath(tall-dlg/body after scroll): %v", err)
+	}
+	if bodyAfter.Scroll == nil || bodyAfter.Scroll.Offset.Y <= bodyInfo.Scroll.Offset.Y {
+		t.Fatalf("wheel scroll inside dialog body did not advance Offset.Y: before=%+v after=%+v",
+			bodyInfo.Scroll, bodyAfter.Scroll)
+	}
+
+	// User .Style(MaxHeight(160)) must override the default MaxHeightPercent(100).
+	overrideMaxH.Set(true)
+	h.Settle()
+	ovCardInfo, err := dev.Inspect(h, "tall-dlg")
+	if err != nil {
+		t.Fatalf("Inspect(tall-dlg overridden): %v", err)
+	}
+	if ovCardInfo.Bounds.Height > userMH {
+		t.Fatalf("user MaxHeight(%v) override failed: card height=%v", userMH, ovCardInfo.Bounds.Height)
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+	if len(h.Errors()) != 0 {
+		t.Fatalf("unexpected errors: %v", h.Errors())
+	}
+}
+
+func TestDialogFocusRingUserOverride(t *testing.T) {
+	t.Parallel()
+
+	render := func(withAutoRing bool) (*dev.Headless, core.Rect) {
+		userRef := core.NewRef()
+		open := core.NewState(false)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				dlg := widgets.Dialog().
+					Open(open.Get(cx)).
+					ID("ring-dlg").
+					Ref(userRef).
+					Destructive().
+					Confirm("Delete", func(*core.Cx) {})
+				if withAutoRing {
+					dlg.Style(core.NewStyle().FocusRing(core.FocusRingAuto).Build())
+				}
+				return dlg.Element()
+			}),
+			dev.WithSize(460, 260),
+			dev.WithVerifyIncremental(true),
+		)
+		open.Set(true)
+		h.Settle()
+		if !userRef.NodeID().Valid() || h.FocusedNode() != userRef.NodeID() {
+			h.Close()
+			t.Fatalf("withAutoRing=%v: expected card focus %d, got %d", withAutoRing, userRef.NodeID(), h.FocusedNode())
+		}
+		// Trigger keyboard focus-visible state on the card via Tab cycling within the dialog.
+		h.Press(core.KeyTab)
+		h.Settle()
+		for i := 0; i < 4 && h.FocusedNode() != userRef.NodeID(); i++ {
+			h.Press(core.KeyTab)
+			h.Settle()
+		}
+		if h.FocusedNode() != userRef.NodeID() || !h.FocusVisible() {
+			h.Close()
+			t.Fatalf("withAutoRing=%v: failed to restore keyboard FocusVisible on card (focused=%d card=%d visible=%v)",
+				withAutoRing, h.FocusedNode(), userRef.NodeID(), h.FocusVisible())
+		}
+		info, err := dev.Inspect(h, "ring-dlg")
+		if err != nil {
+			h.Close()
+			t.Fatalf("withAutoRing=%v Inspect(ring-dlg): %v", withAutoRing, err)
+		}
+		return h, info.Bounds
+	}
+
+	hDef, defBounds := render(false)
+	defer hDef.Close()
+	imgDef, err := hDef.Screenshot()
+	if err != nil {
+		t.Fatalf("default Screenshot: %v", err)
+	}
+
+	hAuto, autoBounds := render(true)
+	defer hAuto.Close()
+	imgAuto, err := hAuto.Screenshot()
+	if err != nil {
+		t.Fatalf("FocusRingAuto Screenshot: %v", err)
+	}
+
+	// Sample the 2px exterior band immediately above the card top edge where FocusRing draws.
+	if defBounds != autoBounds {
+		t.Fatalf("card bounds differed between default and FocusRingAuto: %+v vs %+v", defBounds, autoBounds)
+	}
+	y := int(defBounds.Y) - 1
+	xStart := int(defBounds.X) + 16
+	xEnd := int(defBounds.X+defBounds.Width) - 16
+	diffPixels := 0
+	for x := xStart; x < xEnd; x++ {
+		if imgDef.RGBAAt(x, y) != imgAuto.RGBAAt(x, y) {
+			diffPixels++
+		}
+	}
+	if diffPixels == 0 {
+		t.Fatalf("FocusRing(FocusRingAuto) user .Style override produced 0 differing pixels along exterior top band y=%d x=[%d,%d)",
+			y, xStart, xEnd)
+	}
+	if err := hDef.VerifyIncremental(); err != nil {
+		t.Fatalf("hDef VerifyIncremental: %v", err)
+	}
+	if err := hAuto.VerifyIncremental(); err != nil {
+		t.Fatalf("hAuto VerifyIncremental: %v", err)
+	}
 }

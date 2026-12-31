@@ -827,6 +827,288 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 			t.Fatal("menuOpen leaked across overflow mode switch")
 		}
 	})
+
+	t.Run("r3_roving_exclude_close_opacity_cursor_leave_modes_and_scroll_return", func(t *testing.T) {
+		t.Parallel()
+		t.Run("more_button_excluded_from_roving_group", func(t *testing.T) {
+			t.Parallel()
+			sel := core.NewState("t1")
+			strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More"})
+			h := dev.NewHeadless(
+				widgets.WithStrings(strs, core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs(sel.Get(cx)).
+						Overflow(widgets.TabOverflowMenu).
+						OnSelect(func(_ *core.Cx, k string) { sel.Set(k) }).
+						Style(core.NewStyle().Width(200).Build())
+					for _, k := range []string{"t1", "t2", "t3", "t4"} {
+						tb.Add(widgets.Tab(k, "LongTab-"+k).ID("re-" + k))
+					}
+					return tb.Element()
+				})),
+				dev.WithSize(220, 200),
+			)
+			defer h.Close()
+			h.Settle()
+
+			var trig core.SemNode
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleButton && n.Label() == "More" {
+					trig = n
+				}
+			}
+			if !trig.Valid() {
+				t.Fatal("More trigger not found")
+			}
+
+			// Arrow/Home/End roving must never focus More or auto-open the menu.
+			h.Press(core.KeyTab)
+			for range 5 {
+				h.Press(core.KeyRight)
+				h.Frame()
+				if h.FocusedNode() == trig.NodeID() {
+					t.Fatal("ArrowRight entered More button inside TabOverflowMenu")
+				}
+			}
+			h.Press(core.KeyEnd)
+			h.Frame()
+			h.Press(core.KeyHome)
+			h.Frame()
+			if h.FocusedNode() == trig.NodeID() {
+				t.Fatal("Home/End entered More button")
+			}
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleMenu {
+					t.Fatal("roving auto-opened overflow menu")
+				}
+			}
+
+			// Tab lands on More button independently; Enter/Space toggles menu; Shift+Tab returns.
+			h.Press(core.KeyTab)
+			h.Frame()
+			if h.FocusedNode() != trig.NodeID() {
+				t.Fatalf("Tab did not land on More button: focused=%v want=%v", h.FocusedNode(), trig.NodeID())
+			}
+			h.Press(core.KeyEnter)
+			h.Settle()
+			var sawMenu bool
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleMenu {
+					sawMenu = true
+				}
+			}
+			if !sawMenu {
+				t.Fatal("Enter on More button did not open menu")
+			}
+			h.Press(core.KeyEscape)
+			h.Settle()
+			h.Press(core.KeySpace)
+			h.Settle()
+			sawMenu = false
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleMenu {
+					sawMenu = true
+				}
+			}
+			if !sawMenu {
+				t.Fatal("Space on More button did not open menu")
+			}
+			h.Press(core.KeyEscape)
+			h.Settle()
+			h.Press(core.KeyTab, core.ModifierShift)
+			h.Frame()
+			if h.FocusedNode() == trig.NodeID() {
+				t.Fatal("Shift+Tab failed to leave More button")
+			}
+		})
+
+		t.Run("single_disabled_close_button_no_opacity_stack_and_default_cursor", func(t *testing.T) {
+			t.Parallel()
+			strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More", CloseTab: func(s string) string { return "Close " + s }})
+			h := dev.NewHeadless(
+				widgets.WithStrings(strs, core.Func(func(_ *core.Cx) core.Element {
+					return widgets.Tabs("a").
+						Overflow(widgets.TabOverflowMenu).
+						OnClose(func(*core.Cx, string) {}).
+						TabCloseStyle(core.PartStyle{
+							Base: core.NewStyle().
+								Cursor(core.CursorPointer).
+								DisabledFunc(func(s *core.StyleBuilder) {
+									s.Background(core.RGB(0xFF0000)).Opacity(0.2)
+								}).Build(),
+						}).
+						Add(
+							widgets.Tab("a", "Alpha").ID("cl-a").Disabled(true),
+							widgets.Tab("b", "Beta").ID("cl-b").Icon(widgets.Button("Icon").ID("tab-ico-btn").Element()),
+						).
+						Style(core.NewStyle().Width(240).Build()).
+						Element()
+				})),
+				dev.WithSize(280, 120),
+			)
+			defer h.Close()
+			h.Settle()
+
+			// Decorative Tab.Icon must not leak into semantic tree.
+			if _, ok := h.Find("tab-ico-btn"); ok {
+				t.Fatal("Tab.Icon leaked into semantic tree")
+			}
+
+			tabAInfo, err := dev.Inspect(h, "cl-a")
+			if err != nil {
+				t.Fatalf("Inspect cl-a: %v", err)
+			}
+			if math.Abs(float64(tabAInfo.Style.EffectiveOpacity-0.5)) > 0.01 {
+				t.Fatalf("single disabled tab EffectiveOpacity=%v, want 0.5", tabAInfo.Style.EffectiveOpacity)
+			}
+
+			// Hovering disabled close button must keep CursorDefault and skip DisabledFunc red background/opacity.
+			var closeA core.SemNode
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleButton && n.Label() == "Close Alpha" {
+					closeA = n
+				}
+			}
+			if !closeA.Valid() {
+				t.Fatal("Close Alpha button not found")
+			}
+			pt := closeA.Bounds().Center()
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt,
+			})
+			h.Frame()
+			if h.Cursor() != core.CursorDefault {
+				t.Fatalf("disabled close button leaked cursor %v, want CursorDefault", h.Cursor())
+			}
+			img, err := h.Screenshot()
+			if err != nil {
+				t.Fatalf("Screenshot: %v", err)
+			}
+			px := img.RGBAAt(int(pt.X), int(pt.Y))
+			if int(px.R)-int(px.G) > 30 && int(px.R)-int(px.B) > 30 {
+				t.Fatalf("disabled close button applied skipped DisabledFunc red background: %+v", px)
+			}
+		})
+
+		t.Run("middle_leave_absent_cleanup_direct_overflow_switch_and_scroll_return", func(t *testing.T) {
+			t.Parallel()
+			mode := core.NewState(widgets.TabOverflowMenu)
+			showA := core.NewState(true)
+			var closed []string
+			strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More", AllTabs: "All"})
+			h := dev.NewHeadless(
+				widgets.WithStrings(strs, core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t1").
+						Overflow(mode.Get(cx)).
+						OnClose(func(_ *core.Cx, k string) { closed = append(closed, k) }).
+						Style(core.NewStyle().Width(180).Build())
+					if showA.Get(cx) {
+						tb.Add(widgets.Tab("t1", "LongTab-t1").ID("ml-t1"))
+					}
+					for _, k := range []string{"t2", "t3", "t4"} {
+						tb.Add(widgets.Tab(k, "LongTab-"+k).ID("ml-" + k))
+					}
+					return tb.Element()
+				})),
+				dev.WithSize(200, 200),
+			)
+			defer h.Close()
+			h.Settle()
+
+			// 1. Middle PointerDown -> PointerLeave (ButtonNone) -> PointerUp must NOT close tab.
+			t1, _ := h.Find("ml-t1")
+			pt := t1.Bounds().Center()
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt,
+			})
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerLeave, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonNone, Position: pt,
+			})
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsNone, Position: pt,
+			})
+			h.Frame()
+			if len(closed) != 0 {
+				t.Fatalf("middle PointerLeave did not clear middleDownKey: closed=%v", closed)
+			}
+
+			// 2. Middle PointerDown -> remove tab (Effect cleans dangling middleDownKey) -> re-add -> PointerUp.
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt,
+			})
+			showA.Set(false)
+			h.Settle()
+			showA.Set(true)
+			h.Settle()
+			h.SendPointer(core.PointerEvent{
+				Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsNone, Position: pt,
+			})
+			h.Frame()
+			if len(closed) != 0 {
+				t.Fatalf("removed tab leaked dangling middleDownKey: closed=%v", closed)
+			}
+
+			// 3. Direct TabOverflowMenu -> TabOverflowScrollMenu switch closes stale menu immediately.
+			var trig core.SemNode
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleButton && n.Label() == "More" {
+					trig = n
+				}
+			}
+			if !trig.Valid() {
+				t.Fatal("More trigger not found")
+			}
+			h.ClickAt(trig.Bounds().Center())
+			h.Settle()
+			mode.Set(widgets.TabOverflowScrollMenu)
+			h.Settle()
+			for n := range h.SemanticTree().Root().Descendants() {
+				if n.Role() == core.RoleMenu {
+					t.Fatal("menu stayed open after direct TabOverflowMenu -> TabOverflowScrollMenu switch")
+				}
+			}
+
+			// 4. Scroll -> Menu -> Scroll round-trip re-reveals the selected trailing tab.
+			rtMode := core.NewState(widgets.TabOverflowScroll)
+			hRT := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t14").
+						Overflow(rtMode.Get(cx)).
+						Style(core.NewStyle().Width(200).Build())
+					for i := range 15 {
+						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("Tab-%02d", i)).ID(fmt.Sprintf("rt-t%d", i)))
+					}
+					return tb.Element()
+				}),
+				dev.WithSize(220, 120),
+			)
+			defer hRT.Close()
+			hRT.Settle()
+			rtMode.Set(widgets.TabOverflowMenu)
+			hRT.Settle()
+			rtMode.Set(widgets.TabOverflowScroll)
+			hRT.Settle()
+			// Verify trailing tab t14 is visible in the tab bar viewport via HitTest.
+			var hitT14 bool
+			t14, ok := hRT.Find("rt-t14")
+			if !ok {
+				t.Fatal("rt-t14 not found")
+			}
+			for x := float32(10); x < 195; x += 6 {
+				if id, ok := hRT.HitTest(core.Point{X: x, Y: 16}); ok && id == t14.NodeID() {
+					hitT14 = true
+					break
+				}
+			}
+			if !hitT14 {
+				t.Fatal("selected tab rt-t14 was not re-revealed after Scroll -> Menu -> Scroll round-trip")
+			}
+		})
+	})
 }
 
 type panelCounterComp struct {

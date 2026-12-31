@@ -52,7 +52,7 @@ func (e *SliderElement) Step(step float32) *SliderElement {
 	if e == nil {
 		return nil
 	}
-	e.step = finiteOrFloat32(step, e.step)
+	e.step = sanitizeFinite(step)
 	return e
 }
 
@@ -198,12 +198,31 @@ func (e *SliderElement) GlobalKey(key core.GlobalKey) *SliderElement {
 
 type sliderComp struct {
 	props     core.ReadSource[sliderProps]
+	rootRef   *core.Ref
 	drag      pointerDragSession
 	dragValue float32
 }
 
-func newSliderComp(_ *core.InitContext, props core.ReadSource[sliderProps]) *sliderComp {
-	return &sliderComp{props: props}
+func newSliderComp(ic *core.InitContext, props core.ReadSource[sliderProps]) *sliderComp {
+	c := &sliderComp{
+		props:   props,
+		rootRef: core.NewRef(),
+	}
+	core.Effect(ic, func(cx *core.Cx) func() {
+		p := c.props.Get(cx)
+		if (p.disabled || p.readOnly) && c.drag.active {
+			c.finishDrag(cx, &p, c.dragValue)
+		}
+		return nil
+	})
+	return c
+}
+
+func (c *sliderComp) rootRefFor(p *sliderProps) *core.Ref {
+	if p.common.ident.ref != nil {
+		return p.common.ident.ref
+	}
+	return c.rootRef
 }
 
 func resolveSliderState(p *sliderProps) (val, lo, hi, step float32) {
@@ -212,13 +231,7 @@ func resolveSliderState(p *sliderProps) (val, lo, hi, step float32) {
 	return clampSliderValue(p.value, lo, hi), lo, hi, step
 }
 
-func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
-	p := c.props.Peek()
-	if p.disabled || p.readOnly {
-		return
-	}
-	cur, lo, hi, step := resolveSliderState(&p)
-	next := snapSliderValue(raw, lo, lo, hi, step)
+func (c *sliderComp) commitValue(cx *core.Cx, p *sliderProps, cur, next float32) {
 	if next != cur && p.onChange != nil {
 		p.onChange(cx, next)
 	}
@@ -227,8 +240,26 @@ func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
 	}
 }
 
+func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
+	p := c.props.Peek()
+	if p.disabled || p.readOnly {
+		return
+	}
+	cur, lo, hi, step := resolveSliderState(&p)
+	c.commitValue(cx, &p, cur, snapSliderValue(raw, lo, lo, hi, step))
+}
+
+func (c *sliderComp) commitStep(cx *core.Cx, dir int, page bool) {
+	p := c.props.Peek()
+	if p.disabled || p.readOnly {
+		return
+	}
+	cur, lo, hi, step := resolveSliderState(&p)
+	c.commitValue(cx, &p, cur, sliderStepAdjust(cur, lo, hi, step, dir, page))
+}
+
 func (c *sliderComp) finishDrag(cx *core.Cx, p *sliderProps, final float32) {
-	c.drag.finish()
+	c.drag.release(cx)
 	if p.onChangeEnd != nil {
 		p.onChangeEnd(cx, final)
 	}
@@ -272,7 +303,7 @@ func (c *sliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p *sli
 	if !c.drag.begin(cx, ev, c.handleLost) {
 		return false
 	}
-	cx.Focus(ev.Target)
+	c.rootRefFor(p).Focus(cx)
 	cur, lo, hi, step := resolveSliderState(p)
 	next := cur
 	if at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob); span > 0 {
@@ -316,7 +347,7 @@ func (c *sliderComp) handlePointerUp(cx *core.Cx, ev core.PointerEvent, p *slide
 		final = snapSliderValue(sliderPointerValueWithKnob(at, span, lo, hi, knob), lo, lo, hi, step)
 	}
 	c.dragValue = final
-	c.drag.finish()
+	c.drag.release(cx)
 	if final != prev && p.onChange != nil {
 		p.onChange(cx, final)
 	}
@@ -344,13 +375,13 @@ func (c *sliderComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	if !ok {
 		return false
 	}
-	c.commitDiscrete(cx, next)
+	c.commitValue(cx, &p, cur, next)
 	return true
 }
 
 func (c *sliderComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
-	value, lo, hi, step := resolveSliderState(&p)
+	value, lo, hi, _ := resolveSliderState(&p)
 	knobSize, crossSize := sliderMetrics(cx.ControlSize())
 	frac := sliderFraction(value, lo, hi)
 
@@ -359,16 +390,29 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 		trackColor, knobBorder = core.ColorDanger, core.ColorDanger
 	}
 	knob := core.IgnorePointer(core.Div().Style(buildSliderThumbStyle(knobSize, knobBorder)))
-	d := core.Div(
+	trackDiv := core.Div(
 		buildSliderTrackPart(frac, trackColor, p.vertical, true),
 		knob,
 		buildSliderTrackPart(1-frac, core.ColorBorder, p.vertical, true),
-	).Disabled(p.disabled).Focusable(!p.disabled)
-
+	).Style(buildSliderTrackBoxStyle(p.vertical, crossSize))
 	if !p.disabled && !p.readOnly {
-		d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
+		trackDiv.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
 			return c.handlePointer(ecx, ev, knobSize)
 		})
+	}
+
+	d := core.Div(trackDiv).
+		Ref(c.rootRef).
+		Disabled(p.disabled).
+		Focusable(!p.disabled)
+	if !p.disabled && p.readOnly {
+		d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
+			if ev.Phase == core.PointerDown && ev.Primary && ev.Button == core.PointerButtonPrimary {
+				ecx.Focus(ev.Target)
+			}
+			return false
+		})
+	} else if !p.disabled {
 		d.OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
 			return c.handleKeyDown(ecx, ev)
 		})
@@ -386,16 +430,11 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 		sem.Label(p.label)
 	}
 	if !p.disabled && !p.readOnly {
-		stepSz := sliderStepSize64(lo, hi, step)
 		sem.OnIncrement(func(ecx *core.Cx) {
-			curP := c.props.Peek()
-			cur, curLo, curHi, _ := resolveSliderState(&curP)
-			c.commitDiscrete(ecx, clampFloat64ToRange(float64(cur)+stepSz, curLo, curHi))
+			c.commitStep(ecx, 1, false)
 		})
 		sem.OnDecrement(func(ecx *core.Cx) {
-			curP := c.props.Peek()
-			cur, curLo, curHi, _ := resolveSliderState(&curP)
-			c.commitDiscrete(ecx, clampFloat64ToRange(float64(cur)-stepSz, curLo, curHi))
+			c.commitStep(ecx, -1, false)
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) {
 			if v, ok := parseSemanticFloat32(raw); ok {

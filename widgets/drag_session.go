@@ -15,13 +15,22 @@ const (
 	sliderPillRadius       float32 = 9999
 )
 
-// pointerDragSession tracks one active primary-pointer capture without caching
-// stale CaptureHandles or allowing a second primary pointer to hijack the drag.
+var defaultCursorStyle = core.NewStyle().Cursor(core.CursorDefault).Build()
+
+func buildDecorativeIcon(icon core.Element) core.Element {
+	return core.IgnorePointer(core.WithSemantics(hiddenSem, core.Div(icon).ExcludeFocus(true).Style(
+		core.NewStyle().Row().AlignItems(core.Center).Shrink(0).Build(),
+	)))
+}
+
+// pointerDragSession tracks one active primary-pointer capture and releases its
+// handle deterministically when mode changes or the dragged pair drifts.
 type pointerDragSession struct {
 	active      bool
 	seq         uint64
 	pointerID   core.PointerID
 	pointerType core.PointerType
+	handle      core.CaptureHandle
 }
 
 func (d *pointerDragSession) begin(
@@ -43,6 +52,7 @@ func (d *pointerDragSession) begin(
 	d.seq = nextSeq
 	d.pointerID = ev.PointerID
 	d.pointerType = ev.Type
+	d.handle = h
 	return true
 }
 
@@ -56,6 +66,15 @@ func (d *pointerDragSession) matchesToken(tok uint64) bool {
 
 func (d *pointerDragSession) finish() {
 	d.active = false
+	d.handle = core.CaptureHandle{}
+}
+
+func (d *pointerDragSession) release(cx *core.Cx) {
+	h := d.handle
+	d.finish()
+	if h.Valid() {
+		cx.ReleasePointer(h)
+	}
 }
 
 // disambiguateKeyUnique picks a key absent from used, appending "\x00#<n>" suffixes
@@ -121,16 +140,6 @@ func isFiniteFloat32(v float32) bool {
 	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
 }
 
-func finiteOrFloat32(v, fallback float32) float32 {
-	if !isFiniteFloat32(v) {
-		return fallback
-	}
-	if v == 0 {
-		return 0
-	}
-	return v
-}
-
 func normalizeSliderBounds(lo, hi float32) (float32, float32) {
 	lo = sanitizeFinite(lo)
 	hi = sanitizeFinite(hi)
@@ -149,13 +158,11 @@ func normalizeSliderStep(step float32) float32 {
 }
 
 func clampSliderValue(v, lo, hi float32) float32 {
-	if !isFiniteFloat32(v) {
+	v64 := float64(v)
+	if math.IsNaN(v64) || math.IsInf(v64, -1) || v <= lo {
 		return lo
 	}
-	if v < lo {
-		return lo
-	}
-	if v > hi {
+	if math.IsInf(v64, 1) || v >= hi {
 		return hi
 	}
 	if v == 0 {
@@ -177,6 +184,46 @@ func clampFloat64ToRange(v float64, lo, hi float32) float32 {
 	return float32(v)
 }
 
+func clampFloat64ToRangeFloor(v float64, lo, hi float32) float32 {
+	if math.IsNaN(v) || v <= float64(lo) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	res := float32(v)
+	if float64(res) > v {
+		res = math.Nextafter32(res, lo)
+	}
+	if res < lo {
+		return lo
+	}
+	if res == 0 {
+		return 0
+	}
+	return res
+}
+
+func clampFloat64ToRangeCeil(v float64, lo, hi float32) float32 {
+	if math.IsNaN(v) || v <= float64(lo) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	res := float32(v)
+	if float64(res) < v {
+		res = math.Nextafter32(res, hi)
+	}
+	if res > hi {
+		return hi
+	}
+	if res == 0 {
+		return 0
+	}
+	return res
+}
+
 func sliderSpan(lo, hi float32) float64 {
 	return float64(hi) - float64(lo)
 }
@@ -194,6 +241,44 @@ func sliderStepSize64(lo, hi, step float32) float64 {
 		return float64(step)
 	}
 	return sliderSpan(lo, hi) / 100
+}
+
+func sliderStepAdjust(cur, lo, hi, step float32, dir int, page bool) float32 {
+	if dir == 0 || hi <= lo {
+		return cur
+	}
+	var cand float64
+	if step > 0 && !page {
+		o, s := float64(lo), float64(step)
+		cur64 := float64(cur)
+		if dir < 0 {
+			cand = o + math.Floor((cur64-o)/s)*s
+			if cand >= cur64 {
+				cand -= s
+			}
+		} else {
+			cand = o + math.Ceil((cur64-o)/s)*s
+			if cand <= cur64 {
+				cand += s
+			}
+		}
+	} else {
+		delta := sliderStepSize64(lo, hi, step)
+		if page {
+			delta = max(delta, sliderSpan(lo, hi)/10)
+		}
+		cand = float64(cur) + float64(dir)*delta
+	}
+	res := clampFloat64ToRange(cand, lo, hi)
+	// Guarantee single-ULP progress when the stepped delta rounds back to cur.
+	if res == cur {
+		if dir < 0 && cur > lo {
+			res = math.Nextafter32(cur, lo)
+		} else if dir > 0 && cur < hi {
+			res = math.Nextafter32(cur, hi)
+		}
+	}
+	return res
 }
 
 func snapSliderValue(v, origin, lo, hi, step float32) float32 {
@@ -233,9 +318,9 @@ func snapRangeGridClamped(v, origin, lo, hi, boundLo, boundHi, step float32, rou
 	o, s := float64(origin), float64(step)
 	cand := o + math.Round((v64-o)/s)*s
 	lo64, hi64 := float64(lo), float64(hi)
-	if !roundUpOnLo && cand > hi64 {
+	if !roundUpOnLo && cand > hi64 && hi64 < float64(boundHi) {
 		cand = o + math.Floor((hi64-o)/s)*s
-	} else if roundUpOnLo && cand < lo64 {
+	} else if roundUpOnLo && cand < lo64 && lo64 > float64(boundLo) {
 		cand = o + math.Ceil((lo64-o)/s)*s
 	}
 	return clampFloat64ToRange(cand, lo, hi)
@@ -283,21 +368,19 @@ func sliderKeyValue(
 	if ev.Modifiers != core.ModifierNone {
 		return v, false
 	}
-	stepSz := sliderStepSize64(lo, hi, step)
-	page := max(stepSz, sliderSpan(lo, hi)/10)
 	key := ev.Key
 	if !vertical {
 		key = logicalHorizontalKey(key, dir)
 	}
 	switch key {
 	case core.KeyLeft, core.KeyDown:
-		return clampFloat64ToRange(float64(v)-stepSz, lo, hi), true
+		return sliderStepAdjust(v, lo, hi, step, -1, false), true
 	case core.KeyRight, core.KeyUp:
-		return clampFloat64ToRange(float64(v)+stepSz, lo, hi), true
+		return sliderStepAdjust(v, lo, hi, step, 1, false), true
 	case core.KeyPageDown:
-		return clampFloat64ToRange(float64(v)-page, lo, hi), true
+		return sliderStepAdjust(v, lo, hi, step, -1, true), true
 	case core.KeyPageUp:
-		return clampFloat64ToRange(float64(v)+page, lo, hi), true
+		return sliderStepAdjust(v, lo, hi, step, 1, true), true
 	case core.KeyHome:
 		return lo, true
 	case core.KeyEnd:
@@ -338,11 +421,11 @@ func sliderMetrics(sz core.ControlSize) (knob, cross float32) {
 }
 
 func buildSliderAxisStyle(vertical bool, cross float32, disabled, readOnly bool) core.Style {
-	sb := core.NewStyle().AlignItems(core.Center).FocusRing(core.FocusRingAuto)
+	sb := core.NewStyle().AlignItems(core.Stretch).FocusRing(core.FocusRingAuto)
 	if vertical {
-		sb.ColumnReverse().Width(cross).MinHeight(defaultSliderMinLength)
+		sb.ColumnReverse().MinWidth(cross).MinHeight(defaultSliderMinLength)
 	} else {
-		sb.Row().Height(cross).MinWidth(defaultSliderMinLength)
+		sb.Row().MinHeight(cross).MinWidth(defaultSliderMinLength)
 	}
 	if disabled || readOnly {
 		sb.Cursor(core.CursorDefault)
@@ -353,6 +436,14 @@ func buildSliderAxisStyle(vertical bool, cross float32, disabled, readOnly bool)
 		s.Opacity(0.5).Cursor(core.CursorDefault)
 	})
 	return sb.Build()
+}
+
+func buildSliderTrackBoxStyle(vertical bool, cross float32) core.Style {
+	sb := core.NewStyle().Grow(1).Shrink(1).AlignItems(core.Center)
+	if vertical {
+		return sb.ColumnReverse().MinWidth(cross).MinHeight(0).Build()
+	}
+	return sb.Row().MinHeight(cross).MinWidth(0).Build()
 }
 
 func buildSliderTrackPart(grow float32, color core.Color, vertical bool, rounded bool) core.Element {

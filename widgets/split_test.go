@@ -845,4 +845,127 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 			t.Fatalf("all-fixed split did not prefer collapsible right pane: sr width=%v", sr.Bounds().Width)
 		}
 	})
+
+	t.Run("r3_2d_observed_reinsert_collapsible_overconstraint_and_drag_drift", func(t *testing.T) {
+		t.Parallel()
+		// 1. Collapsible over-constrained pane (MinSize 80 > MaxSize 60) must omit Range.
+		hOver := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("ov-l").Size(80).MinSize(80).MaxSize(60).Collapsible(),
+				widgets.Pane(core.Text("R")).ID("ov-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element(),
+			dev.WithSize(340, 120),
+		)
+		defer hOver.Close()
+		hOver.Settle()
+		ovDiv, _ := hOver.Find("ov-l-divider")
+		if _, _, hasRange := ovDiv.Range(); hasRange {
+			t.Fatal("over-constrained collapsible pane must omit Range")
+		}
+
+		// 2. 2D observedSize switches axis cleanly when vertical toggles.
+		vertical := core.NewState(false)
+		hAxis := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				sv := widgets.SplitView(
+					widgets.Pane(core.Text("A")).ID("ax-a").Size(120),
+					widgets.Pane(core.Text("B")).ID("ax-b").Flex(1),
+				)
+				if vertical.Get(cx) {
+					sv.Vertical()
+				}
+				return sv.Style(core.NewStyle().Width(306).Height(206).Build()).Element()
+			}),
+			dev.WithSize(360, 260),
+		)
+		defer hAxis.Close()
+		hAxis.Settle()
+		axDiv, _ := hAxis.Find("ax-a-divider")
+		if axDiv.Value() != "120" {
+			t.Fatalf("horizontal divider Value=%q, want '120'", axDiv.Value())
+		}
+		vertical.Set(true)
+		hAxis.Settle()
+		axDiv, _ = hAxis.Find("ax-a-divider")
+		if axDiv.Value() != "120" {
+			t.Fatalf("vertical divider Value=%q, want '120'", axDiv.Value())
+		}
+
+		// 3. Temporarily absent pane clears stale hasObserved so re-insert omits Value until new size arrives.
+		showA := core.NewState(true)
+		hAbs := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				var panes []*widgets.PaneElement
+				if showA.Get(cx) {
+					panes = append(panes, widgets.Pane(core.Text("A")).ID("re-a").Key("re-a").Size(100))
+				}
+				panes = append(panes,
+					widgets.Pane(core.Text("B")).ID("re-b").Key("re-b").Flex(1),
+					widgets.Pane(core.Text("C")).ID("re-c").Key("re-c").Flex(1),
+				)
+				return widgets.SplitView(panes...).Style(core.NewStyle().Width(312).Height(100).Build()).Element()
+			}),
+			dev.WithSize(360, 140),
+		)
+		defer hAbs.Close()
+		hAbs.Settle()
+		if d, _ := hAbs.Find("re-a-divider"); d.Value() != "100" {
+			t.Fatalf("initial re-a-divider Value=%q, want '100'", d.Value())
+		}
+		showA.Set(false)
+		hAbs.Settle()
+		showA.Set(true)
+		hAbs.Frame()
+		if d, _ := hAbs.Find("re-a-divider"); d.Value() != "" {
+			t.Fatalf("re-inserted pane leaked stale Value=%q before new OnSizeChange", d.Value())
+		}
+		hAbs.Settle()
+		if d, _ := hAbs.Find("re-a-divider"); d.Value() != "100" {
+			t.Fatalf("re-inserted settled Value=%q, want '100'", d.Value())
+		}
+
+		// 4. Mid-drag kind drift (Fixed -> Flex) aborts drag cleanly and emits snapshot OnResizeEnd once.
+		isFlex := core.NewState(false)
+		var driftEnds []float32
+		hDrift := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				left := widgets.Pane(core.Text("L")).ID("dr-l").Key("dr-l").
+					OnResizeEnd(func(_ *core.Cx, v float32) { driftEnds = append(driftEnds, v) })
+				if isFlex.Get(cx) {
+					left.Flex(1)
+				} else {
+					left.Size(120)
+				}
+				return widgets.SplitView(
+					left,
+					widgets.Pane(core.Text("R")).ID("dr-r").Key("dr-r").Flex(1),
+				).Style(core.NewStyle().Width(306).Height(100).Build()).Element()
+			}),
+			dev.WithSize(340, 140),
+		)
+		defer hDrift.Close()
+		hDrift.Settle()
+		drDiv, _ := hDrift.Find("dr-l-divider")
+		pt := drDiv.Bounds().Center()
+		hDrift.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		isFlex.Set(true)
+		hDrift.Frame()
+		hDrift.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X + 40, Y: pt.Y},
+		})
+		hDrift.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: pt.X + 40, Y: pt.Y},
+		})
+		hDrift.Frame()
+		if len(driftEnds) != 1 {
+			t.Fatalf("mid-drag kind drift emitted %d OnResizeEnd calls, want 1", len(driftEnds))
+		}
+	})
 }

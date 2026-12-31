@@ -334,4 +334,140 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 			t.Fatalf("sl-big became non-finite: %v", bigVal.Peek())
 		}
 	})
+
+	t.Run("r3_padding_border_readonly_parent_step_adjust_and_exact_inf", func(t *testing.T) {
+		t.Parallel()
+		val := core.NewState(float32(0))
+		stepVal := core.NewState(float32(10))
+		stepSize := core.NewState(float32(7))
+		readOnly := core.NewState(false)
+		ulpLo := float32(1.0)
+		ulpHi := math.Nextafter32(ulpLo, 2.0)
+		ulpVal := core.NewState(ulpLo)
+		var ends []float32
+		parentConsumed := 0
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.Slider(val.Get(cx), 0, 100).
+						ID("sl-pad").
+						Step(10).
+						Step(float32(math.NaN())). // NaN overrides prior step to 0.
+						ReadOnly(readOnly.Get(cx)).
+						Style(core.NewStyle().Width(240).Padding(10).Border(2, core.ColorBorder).Build()).
+						OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
+						OnChangeEnd(func(_ *core.Cx, v float32) { ends = append(ends, v) }).
+						Element(),
+					core.Div(
+						widgets.Slider(25, 0, 100).
+							ID("sl-ro-in-consumer").
+							ReadOnly(true).
+							Style(core.NewStyle().Width(200).Build()).
+							Element(),
+					).OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+						if ev.Phase == core.PointerDown {
+							parentConsumed++
+							return true
+						}
+						return false
+					}),
+					widgets.Slider(stepVal.Get(cx), 0, 10).
+						ID("sl-step7").
+						Step(stepSize.Get(cx)).
+						OnChange(func(_ *core.Cx, v float32) { stepVal.Set(v) }).
+						Element(),
+					widgets.Slider(ulpVal.Get(cx), ulpLo, ulpHi).
+						ID("sl-ulp").
+						OnChange(func(_ *core.Cx, v float32) { ulpVal.Set(v) }).
+						Element(),
+					widgets.Slider(float32(math.Inf(1)), -10, 10).ID("sl-pinf").Element(),
+					widgets.Slider(float32(math.Inf(-1)), -10, 10).ID("sl-ninf").Element(),
+					widgets.Slider(float32(math.NaN()), -10, 10).ID("sl-nan").Element(),
+				)
+			}),
+			dev.WithSize(320, 320),
+		)
+		defer h.Close()
+		h.Settle()
+
+		// 1. Padding + border keeps cross-axis content box uncrushed and aligns track coordinates.
+		padInfo, err := dev.Inspect(h, "sl-pad")
+		if err != nil {
+			t.Fatalf("Inspect sl-pad: %v", err)
+		}
+		if padInfo.Bounds.Height < 44 {
+			t.Fatalf("padded bordered slider crushed cross axis: height=%v", padInfo.Bounds.Height)
+		}
+		// Content box width = 240 - 24 = 216; track span = 216 - 16 = 200; midpoint X = rect.X + 12 + 8 + 100.
+		r := padInfo.Bounds
+		cy := r.Y + r.Height/2
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 12 + 8 + 100, Y: cy},
+		})
+		h.Frame()
+		if math.Abs(float64(val.Peek()-50)) > 0.5 {
+			t.Fatalf("padded bordered slider midpoint val=%v, want 50", val.Peek())
+		}
+
+		// 2. Switching to ReadOnly mid-drag releases capture and emits OnChangeEnd once.
+		readOnly.Set(true)
+		h.Frame()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 12 + 8 + 180, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: r.X + 12 + 8 + 180, Y: cy},
+		})
+		h.Frame()
+		if len(ends) != 1 || math.Abs(float64(val.Peek()-50)) > 0.5 {
+			t.Fatalf("mid-drag ReadOnly leak: ends=%v val=%v, want len=1 val=50", ends, val.Peek())
+		}
+
+		// 3. Read-only slider inside a parent consuming PointerDown still focuses on click.
+		roInfo, _ := h.Find("sl-ro-in-consumer")
+		h.ClickAt(roInfo.Bounds().Center())
+		h.Frame()
+		if parentConsumed != 1 {
+			t.Fatalf("readonly slider swallowed parent PointerDown: parentConsumed=%d", parentConsumed)
+		}
+		if h.FocusedNode() != roInfo.NodeID() {
+			t.Fatalf("readonly slider failed to focus inside PointerDown-consuming parent: focused=%v want=%v", h.FocusedNode(), roInfo.NodeID())
+		}
+
+		// 4. Non-divisible Step(7) decrement from 10 lands on highest grid point 7, and updates dynamically.
+		if !h.PerformAction("sl-step7", "decrement", "") || stepVal.Peek() != 7 {
+			t.Fatalf("Slider(10,0,10).Step(7) decrement = %v, want 7", stepVal.Peek())
+		}
+		stepSize.Set(2)
+		h.Frame()
+		if !h.PerformAction("sl-step7", "decrement", "") || stepVal.Peek() != 6 {
+			t.Fatalf("dynamic Step(2) decrement from 7 = %v, want 6", stepVal.Peek())
+		}
+
+		// 5. Single-ULP range makes progress on increment and decrement.
+		if !h.PerformAction("sl-ulp", "increment", "") || ulpVal.Peek() != ulpHi {
+			t.Fatalf("single-ULP increment = %v, want %v", ulpVal.Peek(), ulpHi)
+		}
+		if !h.PerformAction("sl-ulp", "decrement", "") || ulpVal.Peek() != ulpLo {
+			t.Fatalf("single-ULP decrement = %v, want %v", ulpVal.Peek(), ulpLo)
+		}
+
+		// 6. Exact +Inf / -Inf / NaN clamping.
+		if n, _ := h.Find("sl-pinf"); n.Value() != "10" {
+			t.Fatalf("+Inf value = %q, want '10'", n.Value())
+		}
+		if n, _ := h.Find("sl-ninf"); n.Value() != "-10" {
+			t.Fatalf("-Inf value = %q, want '-10'", n.Value())
+		}
+		if n, _ := h.Find("sl-nan"); n.Value() != "-10" {
+			t.Fatalf("NaN value = %q, want '-10'", n.Value())
+		}
+	})
 }

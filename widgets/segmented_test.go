@@ -340,4 +340,42 @@ func TestSegmentedControlRTLAndMultiSelect(t *testing.T) {
 			t.Fatalf("selected segment leaked Base.Hover danger background: %+v", info.Style.Background)
 		}
 	})
+
+	t.Run("r3_readonly_cursor_and_decorative_icon", func(t *testing.T) {
+		t.Parallel()
+		cs := core.NewComponentStyles(core.ComponentStylesOptions{
+			Segment: core.PartStyle{
+				Base: core.NewStyle().Cursor(core.CursorPointer).Build(),
+			},
+		})
+		h := dev.NewHeadless(
+			core.WithComponentStyles(cs, widgets.SegmentedControl("a").
+				ID("seg-ro").
+				ReadOnly(true).
+				Add(
+					widgets.Segment("a", "Alpha").ID("ro-a").Icon(widgets.Button("IconBtn").ID("seg-icon-btn").Element()),
+					widgets.Segment("b", "Beta").ID("ro-b"),
+				).Element()),
+			dev.WithSize(300, 100),
+		)
+		defer h.Close()
+
+		info, err := dev.Inspect(h, "ro-a")
+		if err != nil {
+			t.Fatalf("Inspect ro-a: %v", err)
+		}
+		if info.Style.Cursor != core.CursorDefault {
+			t.Fatalf("readonly segment leaked cursor %v, want CursorDefault", info.Style.Cursor)
+		}
+		if _, ok := h.Find("seg-icon-btn"); ok {
+			t.Fatal("decorative segment icon leaked into semantic tree")
+		}
+		roA, ok := h.Find("ro-a")
+		if !ok {
+			t.Fatal("ro-a not found")
+		}
+		if order := h.FocusOrder(); len(order) != 1 || order[0] != roA.NodeID() {
+			t.Fatalf("expected single roving focus stop on ro-a %v (icon excluded), got %v", roA.NodeID(), order)
+		}
+	})
 }

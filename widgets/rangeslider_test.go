@@ -1,6 +1,7 @@
 package widgets_test
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
@@ -404,19 +405,15 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 			t.Fatalf("MaxFloat32 MinGap overflowed end thumb value to %q", endVal)
 		}
 
-		// Non-divisible step hard endpoint: ep-end reaches 10 via set_value("10").
-		epEnd := findSliderByLabel("ep-end")
-		if !epEnd.Valid() {
-			t.Fatal("ep-end not found")
+		// Non-divisible step hard endpoint: assert derived IDs directly without silent fallback.
+		if !h.PerformAction("rs-ep-end", "set_value", "10") || epHi.Peek() != 10 {
+			t.Fatalf("rs-ep-end set_value(10) got %v, want 10", epHi.Peek())
 		}
-		if !h.PerformAction(epEnd.ID(), "set_value", "10") {
-			// Anonymous thumb ID is empty; focus and press End.
-			h.Focus(epEnd.NodeID())
-			h.Press(core.KeyEnd)
+		if !h.PerformAction("rs-ep-start", "increment", "") || epLo.Peek() != 6 {
+			t.Fatalf("rs-ep-start increment got %v, want 6", epLo.Peek())
 		}
-		h.Frame()
-		if epHi.Peek() != 10 {
-			t.Fatalf("hard endpoint with Step(3) on [0,10] got %v, want 10", epHi.Peek())
+		if !h.PerformAction("rs-ep-end", "decrement", "") || epHi.Peek() != 9 {
+			t.Fatalf("rs-ep-end decrement got %v, want 9", epHi.Peek())
 		}
 
 		// Read-only RangeSlider focuses end thumb on PointerDown without swallowing parent OnClick.
@@ -502,6 +499,183 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 		h.Frame()
 		if hiEdgeLo.Peek() != 70 || hiEdgeHi.Peek() != 100 {
 			t.Fatalf("coincident at hi drag got [%v, %v], want [70, 100]", hiEdgeLo.Peek(), hiEdgeHi.Peek())
+		}
+	})
+
+	t.Run("r3_directed_rounding_hard_right_bound_undecided_focus_and_layers", func(t *testing.T) {
+		t.Parallel()
+		hrLo := core.NewState(float32(0))
+		hrHi := core.NewState(float32(11))
+		roConsumed := 0
+		dragRO := core.NewState(false)
+		dragLo := core.NewState(float32(20))
+		dragHi := core.NewState(float32(80))
+		var dragEnds [][2]float32
+		step7Lo := core.NewState(float32(0))
+		step7Hi := core.NewState(float32(10))
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					// 1. Large-magnitude MinGap must hold float64(end)-float64(start) >= float64(gap) via directed rounding.
+					widgets.RangeSlider(1e34, 1e34, 0, 1e35).
+						ID("rs-prec").
+						MinGap(4e24).
+						Element(),
+					// 2. Non-divisible step hard right bound: dragging start near 10.5 reaches 11 (not 8).
+					widgets.RangeSlider(hrLo.Get(cx), hrHi.Get(cx), 0, 11).
+						ID("rs-hard").
+						Step(4).
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, s, e float32) { hrLo.Set(s); hrHi.Set(e) }).
+						Element(),
+					// 3. Coincident mid-range tap focuses start (or keeps end if already focused).
+					widgets.RangeSlider(50, 50, 0, 100).
+						ID("rs-mid").
+						Style(core.NewStyle().Width(216).Build()).
+						Element(),
+					// 4. Read-only padded RangeSlider inside a PointerDown-consuming parent still focuses end thumb.
+					core.Div(
+						widgets.RangeSlider(20, 80, 0, 100).
+							ID("rs-ro-pad").
+							ReadOnly(true).
+							Style(core.NewStyle().Width(240).Padding(10).Border(2, core.ColorBorder).Build()).
+							Element(),
+					).OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+						if ev.Phase == core.PointerDown {
+							roConsumed++
+							return true
+						}
+						return false
+					}),
+					// 5. Switching to ReadOnly mid-drag releases capture and emits OnChangeEnd once.
+					widgets.RangeSlider(dragLo.Get(cx), dragHi.Get(cx), 0, 100).
+						ID("rs-drag-ro").
+						ReadOnly(dragRO.Get(cx)).
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, s, e float32) { dragLo.Set(s); dragHi.Set(e) }).
+						OnChangeEnd(func(_ *core.Cx, s, e float32) { dragEnds = append(dragEnds, [2]float32{s, e}) }).
+						Element(),
+					// 6. Step(7) decrement from 10 lands on highest grid point 7.
+					widgets.RangeSlider(step7Lo.Get(cx), step7Hi.Get(cx), 0, 10).
+						ID("rs-step7").
+						Step(7).
+						OnChange(func(_ *core.Cx, s, e float32) { step7Lo.Set(s); step7Hi.Set(e) }).
+						Element(),
+					// 7. Exact +Inf / -Inf clamping on RangeSlider.
+					widgets.RangeSlider(float32(math.Inf(-1)), float32(math.Inf(1)), -10, 10).
+						ID("rs-inf").
+						Element(),
+				)
+			}),
+			dev.WithSize(320, 360),
+		)
+		defer h.Close()
+		h.Settle()
+
+		// 1. Check directed rounding preserves MinGap.
+		ps, ok := h.Find("rs-prec-start")
+		pe, ok2 := h.Find("rs-prec-end")
+		if !ok || !ok2 {
+			t.Fatal("derived rs-prec-start/end IDs missing")
+		}
+		var startF, endF float64
+		if _, err := fmt.Sscanf(ps.Value(), "%f", &startF); err != nil {
+			t.Fatalf("parse ps %q: %v", ps.Value(), err)
+		}
+		if _, err := fmt.Sscanf(pe.Value(), "%f", &endF); err != nil {
+			t.Fatalf("parse pe %q: %v", pe.Value(), err)
+		}
+		if endF-startF < float64(float32(4e24)) {
+			t.Fatalf("directed rounding lost MinGap: start=%g end=%g diff=%g", startF, endF, endF-startF)
+		}
+
+		// 2. Drag start to ~10.5 on [0, 11] with Step(4) -> lands at hard bound 11 (not 8).
+		hr, _ := h.Find("rs-hard")
+		hrr := hr.Bounds()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: hrr.X + 8, Y: hrr.Y + hrr.Height/2},
+		})
+		targetX := hrr.X + 8 + 200*(10.5/11.0)
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: targetX, Y: hrr.Y + hrr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: targetX, Y: hrr.Y + hrr.Height/2},
+		})
+		h.Frame()
+		if hrLo.Peek() != 11 {
+			t.Fatalf("start dragged to 10.5 on [0,11] Step(4) got %v, want 11", hrLo.Peek())
+		}
+
+		// 3. Coincident tap at 50 immediately focuses start, or preserves end if end is focused.
+		mid, _ := h.Find("rs-mid")
+		midStart, _ := h.Find("rs-mid-start")
+		midEnd, _ := h.Find("rs-mid-end")
+		h.ClickAt(mid.Bounds().Center())
+		h.Frame()
+		if h.FocusedNode() != midStart.NodeID() {
+			t.Fatalf("coincident mid tap focused %v, want rs-mid-start %v", h.FocusedNode(), midStart.NodeID())
+		}
+		h.Focus(midEnd.NodeID())
+		h.Frame()
+		h.ClickAt(mid.Bounds().Center())
+		h.Frame()
+		if h.FocusedNode() != midEnd.NodeID() {
+			t.Fatalf("coincident mid tap with end focused shifted focus to %v, want rs-mid-end %v", h.FocusedNode(), midEnd.NodeID())
+		}
+
+		// 4. Read-only padded RangeSlider inside PointerDown-consuming parent focuses end thumb.
+		roPad, _ := h.Find("rs-ro-pad")
+		roPadEnd, _ := h.Find("rs-ro-pad-end")
+		rr := roPad.Bounds()
+		h.ClickAt(core.Point{X: rr.X + 12 + 8 + 160, Y: rr.Y + rr.Height/2})
+		h.Frame()
+		if roConsumed != 1 || h.FocusedNode() != roPadEnd.NodeID() {
+			t.Fatalf("readonly padded RangeSlider focus failed: consumed=%d focused=%v want=%v", roConsumed, h.FocusedNode(), roPadEnd.NodeID())
+		}
+
+		// 5. Switching to ReadOnly mid-drag releases capture and emits OnChangeEnd once.
+		dr, _ := h.Find("rs-drag-ro")
+		drr := dr.Bounds()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: drr.X + 8 + 40, Y: drr.Y + drr.Height/2},
+		})
+		dragRO.Set(true)
+		h.Frame()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: drr.X + 8 + 100, Y: drr.Y + drr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: drr.X + 8 + 100, Y: drr.Y + drr.Height/2},
+		})
+		h.Frame()
+		if len(dragEnds) != 1 {
+			t.Fatalf("mid-drag ReadOnly emitted %d OnChangeEnd calls, want 1", len(dragEnds))
+		}
+
+		// 6. Step(7) decrement from 10 lands on 7.
+		if !h.PerformAction("rs-step7-end", "decrement", "") || step7Hi.Peek() != 7 {
+			t.Fatalf("rs-step7-end decrement = %v, want 7", step7Hi.Peek())
+		}
+
+		// 7. Exact -Inf / +Inf clamping.
+		infS, _ := h.Find("rs-inf-start")
+		infE, _ := h.Find("rs-inf-end")
+		if infS.Value() != "-10" || infE.Value() != "10" {
+			t.Fatalf("RangeSlider(-Inf, +Inf, -10, 10) got [%q, %q], want ['-10', '10']", infS.Value(), infE.Value())
 		}
 	})
 }

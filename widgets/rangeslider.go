@@ -61,7 +61,7 @@ func (e *RangeSliderElement) Step(step float32) *RangeSliderElement {
 	if e == nil {
 		return nil
 	}
-	e.step = finiteOrFloat32(step, e.step)
+	e.step = sanitizeFinite(step)
 	return e
 }
 
@@ -236,17 +236,35 @@ const (
 
 type rangeSliderComp struct {
 	props      core.ReadSource[rangeSliderProps]
+	trackRef   *core.Ref
 	thumbRefs  [2]*core.Ref
 	drag       pointerDragSession
 	dragPicked rangeThumbPick
 	dragValues [2]float32
 }
 
-func newRangeSliderComp(_ *core.InitContext, props core.ReadSource[rangeSliderProps]) *rangeSliderComp {
-	return &rangeSliderComp{
+func newRangeSliderComp(ic *core.InitContext, props core.ReadSource[rangeSliderProps]) *rangeSliderComp {
+	c := &rangeSliderComp{
 		props:     props,
+		trackRef:  core.NewRef(),
 		thumbRefs: [2]*core.Ref{core.NewRef(), core.NewRef()},
 	}
+	core.Effect(ic, func(cx *core.Cx) func() {
+		p := c.props.Get(cx)
+		if (p.disabled || p.readOnly) && c.drag.active {
+			c.finishDrag(cx, &p, c.dragValues)
+		}
+		return nil
+	})
+	return c
+}
+
+func rangeThumbBounds(idx int, vals [2]float32, lo, hi, gap float32) (thumbLo, thumbHi float32) {
+	lo64, hi64, gap64 := float64(lo), float64(hi), float64(gap)
+	if idx == 0 {
+		return lo, clampFloat64ToRangeFloor(max(lo64, float64(vals[1])-gap64), lo, hi)
+	}
+	return clampFloat64ToRangeCeil(min(hi64, float64(vals[0])+gap64), lo, hi), hi
 }
 
 func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, gap float32) {
@@ -263,28 +281,25 @@ func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, ga
 		gap64 = span64
 		gap = float32(gap64)
 	}
-	s64 := float64(clampSliderValue(p.start, lo, hi))
-	e64 := float64(clampSliderValue(p.end, lo, hi))
-	if s64 > e64 {
-		s64, e64 = e64, s64
+	s := clampSliderValue(p.start, lo, hi)
+	e := clampSliderValue(p.end, lo, hi)
+	if s > e {
+		s, e = e, s
 	}
+	s64, e64 := float64(s), float64(e)
 	if e64-s64 < gap64 {
-		e64 = min(hi64, s64+gap64)
+		e = clampFloat64ToRangeCeil(min(hi64, s64+gap64), lo, hi)
+		e64 = float64(e)
 		if e64-s64 < gap64 {
-			s64 = max(lo64, e64-gap64)
+			s = clampFloat64ToRangeFloor(max(lo64, e64-gap64), lo, hi)
 		}
 	}
-	return [2]float32{clampFloat64ToRange(s64, lo, hi), clampFloat64ToRange(e64, lo, hi)}, lo, hi, step, gap
+	return [2]float32{s, e}, lo, hi, step, gap
 }
 
 func snapRangeThumbValue(v float32, idx int, cur [2]float32, lo, hi, step, gap float32) float32 {
-	lo64, hi64, gap64 := float64(lo), float64(hi), float64(gap)
-	if idx == 0 {
-		limit := clampFloat64ToRange(max(lo64, float64(cur[1])-gap64), lo, hi)
-		return snapRangeGridClamped(v, lo, lo, limit, lo, hi, step, false)
-	}
-	limit := clampFloat64ToRange(min(hi64, float64(cur[0])+gap64), lo, hi)
-	return snapRangeGridClamped(v, lo, limit, hi, lo, hi, step, true)
+	thumbLo, thumbHi := rangeThumbBounds(idx, cur, lo, hi, gap)
+	return snapRangeGridClamped(v, lo, thumbLo, thumbHi, lo, hi, step, idx == 1)
 }
 
 func (c *rangeSliderComp) endThumbFocused(cx *core.Cx) bool {
@@ -367,14 +382,9 @@ func (c *rangeSliderComp) syncOppositeFromProps(cur [2]float32) {
 	}
 }
 
-func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32) {
-	p := c.props.Peek()
-	if p.disabled || p.readOnly {
-		return
-	}
-	cur, lo, hi, step, gap := normalizeRangeState(&p)
+func (c *rangeSliderComp) emitThumbResult(cx *core.Cx, p *rangeSliderProps, cur [2]float32, idx int, val float32) {
 	next := cur
-	next[idx] = snapRangeThumbValue(raw, idx, cur, lo, hi, step, gap)
+	next[idx] = val
 	if next[idx] != cur[idx] && p.onChange != nil {
 		p.onChange(cx, next[0], next[1])
 	}
@@ -383,8 +393,33 @@ func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32)
 	}
 }
 
+func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32) {
+	p := c.props.Peek()
+	if p.disabled || p.readOnly {
+		return
+	}
+	cur, lo, hi, step, gap := normalizeRangeState(&p)
+	c.emitThumbResult(cx, &p, cur, idx, snapRangeThumbValue(raw, idx, cur, lo, hi, step, gap))
+}
+
+func (c *rangeSliderComp) commitThumbStep(cx *core.Cx, idx, dir int, page bool) {
+	p := c.props.Peek()
+	if p.disabled || p.readOnly {
+		return
+	}
+	cur, lo, hi, step, gap := normalizeRangeState(&p)
+	next := sliderStepAdjust(cur[idx], lo, hi, step, dir, page)
+	thumbLo, thumbHi := rangeThumbBounds(idx, cur, lo, hi, gap)
+	if step > 0 && ((idx == 0 && next > thumbHi && thumbHi < hi) || (idx == 1 && next < thumbLo && thumbLo > lo)) {
+		next = snapRangeGridClamped(next, lo, thumbLo, thumbHi, lo, hi, step, idx == 1)
+	} else {
+		next = clampSliderValue(next, thumbLo, thumbHi)
+	}
+	c.emitThumbResult(cx, &p, cur, idx, next)
+}
+
 func (c *rangeSliderComp) finishDrag(cx *core.Cx, p *rangeSliderProps, final [2]float32) {
-	c.drag.finish()
+	c.drag.release(cx)
 	c.dragPicked = rangeThumbNone
 	if p.onChangeEnd != nil {
 		p.onChangeEnd(cx, final[0], final[1])
@@ -399,12 +434,23 @@ func (c *rangeSliderComp) handleLost(cx *core.Cx, tok uint64) {
 	c.finishDrag(cx, &p, c.dragValues)
 }
 
+func (c *rangeSliderComp) trackLocalAxis(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) (at, span, axisDelta float32) {
+	local, size := ev.LocalPosition, ev.TargetSize
+	if c.trackRef != nil && c.trackRef.NodeID().Valid() {
+		if rb, ok := cx.NodeBounds(c.trackRef.NodeID()); ok {
+			local = core.Point{X: ev.Position.X - rb.X, Y: ev.Position.Y - rb.Y}
+			size = core.Size{Width: rb.Width, Height: rb.Height}
+		}
+	}
+	return sliderAxisWithKnob(local, size, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
+}
+
 func (c *rangeSliderComp) focusThumbForReadOnlyPointer(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) {
 	if !ev.Primary || ev.Button != core.PointerButtonPrimary || ev.Phase != core.PointerDown {
 		return
 	}
 	cur, lo, hi, _, _ := normalizeRangeState(p)
-	at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
+	at, span, _ := c.trackLocalAxis(cx, ev, p, knob)
 	picked := c.pickThumbAtPointer(cx, cur, at, span, lo, hi, knob)
 	if picked == rangeThumbUndecided {
 		if c.endThumbFocused(cx) {
@@ -488,9 +534,17 @@ func (c *rangeSliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p
 	picked := c.pickThumbAtPointer(cx, cur, at, span, lo, hi, knob)
 	c.dragPicked = picked
 	c.dragValues = cur
-	if picked == rangeThumbStart || picked == rangeThumbEnd {
+	switch picked {
+	case rangeThumbStart, rangeThumbEnd:
 		c.focusThumb(cx, picked)
 		c.applyDragPosition(cx, p, cur, at, span, axisDelta, lo, hi, step, gap, knob)
+	case rangeThumbUndecided:
+		if c.endThumbFocused(cx) {
+			c.focusThumb(cx, rangeThumbEnd)
+		} else {
+			c.focusThumb(cx, rangeThumbStart)
+		}
+	case rangeThumbNone:
 	}
 	return true
 }
@@ -528,15 +582,11 @@ func (c *rangeSliderComp) buildThumb(
 	idx int,
 	p *rangeSliderProps,
 	vals [2]float32,
-	lo, hi, step, gap, knobSize float32,
+	lo, hi, gap, knobSize float32,
 	thumbLabel string,
 	knobBorder core.Color,
 ) core.Element {
-	lo64, hi64, gap64 := float64(lo), float64(hi), float64(gap)
-	thumbLo, thumbHi := lo, clampFloat64ToRange(max(lo64, float64(vals[1])-gap64), lo, hi)
-	if idx == 1 {
-		thumbLo, thumbHi = clampFloat64ToRange(min(hi64, float64(vals[0])+gap64), lo, hi), hi
-	}
+	thumbLo, thumbHi := rangeThumbBounds(idx, vals, lo, hi, gap)
 	sb := core.NewStyle().
 		Width(knobSize).Height(knobSize).Shrink(0).
 		Radius(sliderPillRadius).
@@ -556,15 +606,28 @@ func (c *rangeSliderComp) buildThumb(
 		Disabled(p.disabled).
 		Focusable(!p.disabled).
 		Style(sb.Build())
+	if rootID := p.common.ident.id; rootID != "" {
+		suffix := "-start"
+		if idx == 1 {
+			suffix = "-end"
+		}
+		thumb.ID(rootID + suffix)
+	}
 	if !p.disabled && !p.readOnly {
 		thumb.OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
 			cur := c.props.Peek()
-			curVals, curLo, curHi, curStep, _ := normalizeRangeState(&cur)
+			curVals, curLo, curHi, curStep, curGap := normalizeRangeState(&cur)
 			next, ok := sliderKeyValue(ev, curVals[idx], curLo, curHi, curStep, cur.vertical, ecx.LayoutDirection())
 			if !ok {
 				return false
 			}
-			c.commitThumbDiscrete(ecx, idx, next)
+			curLoBound, curHiBound := rangeThumbBounds(idx, curVals, curLo, curHi, curGap)
+			if curStep > 0 && ((idx == 0 && next > curHiBound && curHiBound < curHi) || (idx == 1 && next < curLoBound && curLoBound > curLo)) {
+				next = snapRangeGridClamped(next, curLo, curLoBound, curHiBound, curLo, curHi, curStep, idx == 1)
+			} else {
+				next = clampSliderValue(next, curLoBound, curHiBound)
+			}
+			c.emitThumbResult(ecx, &cur, curVals, idx, next)
 			return true
 		})
 	}
@@ -577,16 +640,11 @@ func (c *rangeSliderComp) buildThumb(
 		ReadOnly(p.readOnly).
 		Invalid(p.invalid)
 	if !p.disabled && !p.readOnly {
-		stepSz := sliderStepSize64(lo, hi, step)
 		sem.OnIncrement(func(ecx *core.Cx) {
-			cur := c.props.Peek()
-			curVals, curLo, curHi, _, _ := normalizeRangeState(&cur)
-			c.commitThumbDiscrete(ecx, idx, clampFloat64ToRange(float64(curVals[idx])+stepSz, curLo, curHi))
+			c.commitThumbStep(ecx, idx, 1, false)
 		})
 		sem.OnDecrement(func(ecx *core.Cx) {
-			cur := c.props.Peek()
-			curVals, curLo, curHi, _, _ := normalizeRangeState(&cur)
-			c.commitThumbDiscrete(ecx, idx, clampFloat64ToRange(float64(curVals[idx])-stepSz, curLo, curHi))
+			c.commitThumbStep(ecx, idx, -1, false)
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) {
 			if v, ok := parseSemanticFloat32(raw); ok {
@@ -599,7 +657,7 @@ func (c *rangeSliderComp) buildThumb(
 
 func (c *rangeSliderComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
-	vals, lo, hi, step, gap := normalizeRangeState(&p)
+	vals, lo, hi, _, gap := normalizeRangeState(&p)
 	knobSize, crossSize := sliderMetrics(cx.ControlSize())
 	fs := sliderFraction(vals[0], lo, hi)
 	fe := sliderFraction(vals[1], lo, hi)
@@ -616,17 +674,24 @@ func (c *rangeSliderComp) Build(cx *core.Cx) core.Element {
 	if p.invalid {
 		fillColor, knobBorder = core.ColorDanger, core.ColorDanger
 	}
-	startThumb := c.buildThumb(0, &p, vals, lo, hi, step, gap, knobSize, startLabel, knobBorder)
-	endThumb := c.buildThumb(1, &p, vals, lo, hi, step, gap, knobSize, endLabel, knobBorder)
+	startThumb := c.buildThumb(0, &p, vals, lo, hi, gap, knobSize, startLabel, knobBorder)
+	endThumb := c.buildThumb(1, &p, vals, lo, hi, gap, knobSize, endLabel, knobBorder)
 
-	d := core.Div(
+	trackDiv := core.Div(
 		buildSliderTrackPart(fs, core.ColorBorder, p.vertical, true),
 		startThumb,
 		buildSliderTrackPart(fe-fs, fillColor, p.vertical, false),
 		endThumb,
 		buildSliderTrackPart(1-fe, core.ColorBorder, p.vertical, true),
-	).Disabled(p.disabled)
-	if !p.disabled {
+	).Ref(c.trackRef).Style(buildSliderTrackBoxStyle(p.vertical, crossSize))
+	if !p.disabled && !p.readOnly {
+		trackDiv.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
+			return c.handlePointer(ecx, ev, knobSize)
+		})
+	}
+
+	d := core.Div(trackDiv).Disabled(p.disabled)
+	if !p.disabled && p.readOnly {
 		d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
 			return c.handlePointer(ecx, ev, knobSize)
 		})

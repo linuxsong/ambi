@@ -376,7 +376,7 @@ func buildSegmentItem(
 
 	var body []core.Element
 	if opt.hasIcon {
-		body = append(body, core.IgnorePointer(core.WithSemantics(hiddenSem, opt.icon)))
+		body = append(body, buildDecorativeIcon(opt.icon))
 	}
 	if !iconOnly {
 		body = append(body, core.Text(opt.title).Style(btnTextTruncateStyle))
@@ -385,8 +385,12 @@ func buildSegmentItem(
 	d := core.Div(body...).
 		Disabled(segDisabled).
 		Focusable(!segDisabled).
-		BlockActivation(p.readOnly).
-		Style(sb.Build(), partStyle)
+		BlockActivation(p.readOnly)
+	if p.readOnly || segDisabled {
+		d.Style(sb.Build(), partStyle, defaultCursorStyle)
+	} else {
+		d.Style(sb.Build(), partStyle)
+	}
 	if opt.id != "" {
 		d.ID(opt.id)
 	}

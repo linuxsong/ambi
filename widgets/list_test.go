@@ -258,6 +258,83 @@ func TestListSemanticActions(t *testing.T) {
 	}
 }
 
+func TestListDisabledRowPreservesControlledSelection(t *testing.T) {
+	t.Parallel()
+	changes := 0
+	h := listHost(t, widgets.List([]string{"a", "b", "c"}, listKey, listRow).ID("list").
+		SelectionMode(widgets.SelectionModeMultiple).Selection(widgets.SelectionOf("b")).
+		ItemDisabled(func(i int) bool { return i == 1 }).
+		OnSelectionChange(func(*core.Cx, widgets.Selection) { changes++ }).Element(), 180)
+	row := listNode(t, h).Child(1)
+	if !row.Selected() || !row.Disabled() {
+		t.Fatalf("disabled controlled row selected=%v disabled=%v", row.Selected(), row.Disabled())
+	}
+	for _, action := range []string{"select", "deselect", "activate"} {
+		if row.HasAction(action) {
+			t.Errorf("disabled row unexpectedly has %q action", action)
+		}
+	}
+	info, err := dev.Inspect(h, "list-row-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := core.ColorSelection.Resolve(core.LightTheme()); info.Style.Background != want {
+		t.Fatalf("disabled selected row background=%+v want %+v", info.Style.Background, want)
+	}
+	listClick(t, h, "b", 0)
+	if changes != 0 {
+		t.Fatalf("disabled row proposed %d selection changes", changes)
+	}
+}
+
+func TestListCanceledPointerThenSemanticActivateIgnoresModifiers(t *testing.T) {
+	t.Parallel()
+	var got widgets.Selection
+	h := listHost(t, widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").
+		SelectionMode(widgets.SelectionModeMultiple).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).Element(), 120)
+	info, err := dev.Inspect(h, "cell-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := core.PointerEvent{
+		Type: core.PointerMouse, PointerID: core.MousePointerID, Position: info.Bounds.Center(),
+		Button: core.PointerButtonPrimary, Modifiers: core.ModifierShift,
+	}
+	ev.Phase = core.PointerDown
+	h.SendPointer(ev)
+	ev.Phase = core.PointerMove
+	ev.Button = core.PointerButtonNone
+	ev.Position = core.Point{X: -10, Y: -10}
+	h.SendPointer(ev)
+	ev.Phase = core.PointerUp
+	ev.Button = core.PointerButtonPrimary
+	h.SendPointer(ev)
+	h.Settle()
+	if !got.IsEmpty() {
+		t.Fatalf("canceled click changed selection to %v", got)
+	}
+	rowB := listNode(t, h).Child(1).ID()
+	if !h.PerformAction(rowB, "activate", "") {
+		t.Fatal("semantic activate unavailable")
+	}
+	h.Settle()
+	if !got.Equal(widgets.SelectionOf("b")) {
+		t.Fatalf("semantic activate after canceled click selected %v, want only b", got)
+	}
+
+	ev.Phase = core.PointerDown
+	ev.Button = core.PointerButtonPrimary
+	ev.Position = info.Bounds.Center()
+	h.SendPointer(ev)
+	ev.Phase = core.PointerCancel
+	h.SendPointer(ev)
+	h.Settle()
+	if !got.Equal(widgets.SelectionOf("b")) {
+		t.Fatalf("explicit pointer cancel changed selection to %v", got)
+	}
+}
+
 func TestListControlledAndMenus(t *testing.T) {
 	t.Parallel()
 	selected := core.NewState(widgets.SelectionOf("b"))

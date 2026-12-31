@@ -142,6 +142,9 @@ func (e *ListElement[T]) OnScroll(fn func(cx *core.Cx, info core.ScrollInfo)) *L
 }
 
 // SelectionMode enables single or multiple selection. Unknown modes disable selection.
+// In multiple mode, Mod+A returns SelectionAll in O(1) without scanning keys
+// when neither SectionHeaders nor ItemDisabled is set. Row filters require an
+// explicit selection over current items to exclude headers and disabled rows.
 func (e *ListElement[T]) SelectionMode(mode SelectionMode) *ListElement[T] {
 	if e != nil {
 		e.mode = mode
@@ -325,7 +328,8 @@ func (e *ListElement[T]) Private() *ListElement[T] {
 	return e
 }
 
-// ID sets the explicit external node ID on the list root.
+// ID sets the explicit external node ID on the list root. Row wrappers derive
+// the fixed ID id + "-row-<index>" for accessibility and Agent PerformAction.
 func (e *ListElement[T]) ID(id string) *ListElement[T] {
 	if e == nil {
 		return nil
@@ -569,7 +573,7 @@ func (f *listFrame[T]) buildItem(vc *core.VirtualScrollContext, i int) core.Elem
 	content := f.row(vc.Cx(), i, item)
 	before, header := slices.BinarySearch(f.headers, i)
 	disabled := !header && f.itemDisabled != nil && f.itemDisabled(i)
-	selected := !header && !disabled && f.selected.Contains(f.key(item))
+	selected := !header && f.selected.Contains(f.key(item))
 	style := core.NewStyle().PaddingBottom(f.gap)
 	if f.dividers && i+1 < f.count {
 		style.BorderBottomWidth(1).BorderColor(core.ColorBorder)
@@ -619,6 +623,8 @@ func (f *listFrame[T]) bindRow(d *core.DivElement, sem *core.SemanticsBuilder, i
 		activate := func(cx *core.Cx) { f.activate(cx, i, f.item(nil, i)) }
 		d.OnDoubleClick(activate)
 		sem.OnActivate(activate)
+	} else if f.navigable() {
+		sem.OnActivate(func(cx *core.Cx) { f.pick(cx, f.interaction(), i, core.ModifierNone) })
 	}
 	if f.itemMenu != nil {
 		d.OnContextMenu(func(cx *core.Cx, ev core.ContextMenuEvent) bool {
@@ -630,6 +636,9 @@ func (f *listFrame[T]) bindRow(d *core.DivElement, sem *core.SemanticsBuilder, i
 func (f *listFrame[T]) pointer(_ *core.Cx, ev core.PointerEvent) bool {
 	if ev.Phase == core.PointerUp && ev.Button == core.PointerButtonPrimary {
 		f.component.lastPointerMods = ev.Modifiers
+	}
+	if ev.Phase == core.PointerCancel {
+		f.component.lastPointerMods = 0
 	}
 	return false
 }

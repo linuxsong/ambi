@@ -86,8 +86,8 @@ func TestPhysEdgesZeroGrowRTLFixedWidthRow(t *testing.T) {
 			if tc.root == row {
 				ga := mustPhysGeom(t, tree, a)
 				gb := mustPhysGeom(t, tree, b)
-				if ga.BorderBox.X1 != rg.ContentBox.X1 {
-					t.Fatalf("RTL first item right %d != ContentBox.X1 %d", ga.BorderBox.X1, rg.ContentBox.X1)
+				if ga.BorderBox.X1 != rg.Scrollport.X1 {
+					t.Fatalf("RTL first item right %d != Scrollport.X1 %d", ga.BorderBox.X1, rg.Scrollport.X1)
 				}
 				if gb.BorderBox.X1 != ga.BorderBox.X0 {
 					t.Fatalf("RTL sibling seam: b.X1=%d != a.X0=%d", gb.BorderBox.X1, ga.BorderBox.X0)
@@ -98,9 +98,9 @@ func TestPhysEdgesZeroGrowRTLFixedWidthRow(t *testing.T) {
 				}
 			} else {
 				gf := mustPhysGeom(t, tree, fullChild)
-				if gf.BorderBox.X0 != rg.ContentBox.X0 || gf.BorderBox.X1 != rg.ContentBox.X1 {
-					t.Fatalf("RTL 100%% child X=[%d,%d] != ContentBox X=[%d,%d]",
-						gf.BorderBox.X0, gf.BorderBox.X1, rg.ContentBox.X0, rg.ContentBox.X1)
+				if gf.BorderBox.X0 != rg.Scrollport.X0 || gf.BorderBox.X1 != rg.Scrollport.X1 {
+					t.Fatalf("RTL 100%% child X=[%d,%d] != Scrollport X=[%d,%d]",
+						gf.BorderBox.X0, gf.BorderBox.X1, rg.Scrollport.X0, rg.Scrollport.X1)
 				}
 				assertNoHorizOverflow(t, "percent_100_rtl", rg)
 			}
@@ -272,21 +272,25 @@ func TestPhysEdgesScrollViewAndContentBoxSeparation(t *testing.T) {
 	mustCompute(t, tree, sv, definiteAvailable(300, 120), Options{RoundingScale: scale})
 
 	svg := mustPhysGeom(t, tree, sv)
-	// ContentBox excludes border + padding ONLY; Scrollport additionally excludes scrollbar gutter (12*1.75=21).
+	// DE2: ContentBox excludes border + padding ONLY; Scrollport excludes border + scrollbar gutter (12*1.75=21).
 	if svg.PaddingBox.X0 != svg.BorderBox.X0+1 || svg.PaddingBox.X1 != svg.BorderBox.X1-1 {
 		t.Fatalf("PaddingBox=%+v vs BorderBox=%+v", svg.PaddingBox, svg.BorderBox)
 	}
-	if svg.ContentBox.X1-svg.Scrollport.X1 != 21 {
-		t.Fatalf("ContentBox.X1 (%d) - Scrollport.X1 (%d) = %d, want 21 (12*1.75)",
-			svg.ContentBox.X1, svg.Scrollport.X1, svg.ContentBox.X1-svg.Scrollport.X1)
+	if svg.PaddingBox.X1-svg.Scrollport.X1 != 21 || svg.Scrollport.X0 != svg.PaddingBox.X0 {
+		t.Fatalf("Scrollport=%+v vs PaddingBox=%+v, want right gutter 21", svg.Scrollport, svg.PaddingBox)
+	}
+	// ContentBox is PaddingBox inset by padding 10*1.75 = 17.5 on each side (1+17.5->19, 524-17.5->507).
+	if svg.ContentBox.X0 != 19 || svg.ContentBox.X1 != 507 {
+		t.Fatalf("ContentBox X=[%d,%d], want [19,507]", svg.ContentBox.X0, svg.ContentBox.X1)
 	}
 	rowG := mustPhysGeom(t, tree, row)
-	if rowG.BorderBox.X1 != svg.Scrollport.X1 {
-		t.Fatalf("row X1=%d != Scrollport.X1=%d", rowG.BorderBox.X1, svg.Scrollport.X1)
+	// Internal FlowBox is Scrollport inset by padding (503 - 17.5 = 485.5 -> 486).
+	if rowG.BorderBox.X1 != 486 {
+		t.Fatalf("row X1=%d != FlowBox.X1=486 (Scrollport.X1=%d)", rowG.BorderBox.X1, svg.Scrollport.X1)
 	}
 	bgG := mustPhysGeom(t, tree, bg)
-	if bgG.BorderBox.X1 != svg.PaddingBox.X1-21 {
-		t.Fatalf("OOF backdrop X1=%d != scrollInner.X1=%d", bgG.BorderBox.X1, svg.PaddingBox.X1-21)
+	if bgG.BorderBox.X1 != svg.Scrollport.X1 || bgG.BorderBox.X0 != svg.Scrollport.X0 {
+		t.Fatalf("OOF backdrop X=[%d,%d] != Scrollport X=[%d,%d]", bgG.BorderBox.X0, bgG.BorderBox.X1, svg.Scrollport.X0, svg.Scrollport.X1)
 	}
 	assertNoHorizOverflow(t, "ScrollView_flush_with_OOF", svg)
 	if svg.Overflow.HasRealOverflow {
@@ -298,8 +302,8 @@ func TestPhysEdgesScrollViewAndContentBoxSeparation(t *testing.T) {
 	tree.SetStyle(sv, svS)
 	mustCompute(t, tree, sv, definiteAvailable(300, 120), Options{RoundingScale: scale})
 	rtlG := mustPhysGeom(t, tree, sv)
-	if rtlG.Scrollport.X0-rtlG.ContentBox.X0 != 21 || rtlG.Scrollport.X1 != rtlG.ContentBox.X1 {
-		t.Fatalf("RTL Scrollport=%+v vs ContentBox=%+v, want left gutter 21", rtlG.Scrollport, rtlG.ContentBox)
+	if rtlG.Scrollport.X0-rtlG.PaddingBox.X0 != 21 || rtlG.Scrollport.X1 != rtlG.PaddingBox.X1 {
+		t.Fatalf("RTL Scrollport=%+v vs PaddingBox=%+v, want left gutter 21", rtlG.Scrollport, rtlG.PaddingBox)
 	}
 	assertNoHorizOverflow(t, "RTL_ScrollView_flush", rtlG)
 }
@@ -1041,53 +1045,475 @@ func TestPhysEdgesFlexBranchesOOFAndAbsRoot(t *testing.T) {
 		}
 	})
 
-	t.Run("bridge_limit_rejection_and_grid_collapsed_oof", func(t *testing.T) {
-		itMin := &physFlexItem{hasMinMain: true, minMain: 100}
-		if flexBridgeWithinLimits(1.0, itMin, FlexDirectionRow, 99.4) {
-			t.Fatal("expected bridge below minMain to be rejected")
+	t.Run("r1_p0_p1_regressions_and_boundaries", func(t *testing.T) {
+		testR1All14Regressions(t)
+		testR1SpecialBoundaries(t)
+	})
+}
+
+func testR1All14Regressions(t *testing.T) {
+	t.Helper()
+	// P1-1: OOF ContentBox sizing includes exact quantized physBorder.
+	t.Run("P1_1_oof_content_box_phys_border", func(t *testing.T) {
+		tree := NewTree()
+		rootS := DefaultStyle()
+		rootS.Size = lengthSize(200, 100)
+		oofS := DefaultStyle()
+		oofS.Position = PositionAbsolute
+		oofS.BoxSizing = ContentBox
+		oofS.Inset = Rect[Dimension]{Left: Length(10), Top: Length(10), Right: Auto(), Bottom: Auto()}
+		oofS.Size = lengthSize(40, 20)
+		oofS.Padding = edges(Length(4))
+		oofS.Border = edges(Length(1.5)) // Q(1.5*1.5) = Q(2.25) = 2 phys px
+		oof := tree.NewLeaf(oofS, nil)
+		root := tree.NewNode(rootS, oof)
+		mustCompute(t, tree, root, definiteAvailable(200, 100), Options{RoundingScale: 1.5})
+		g := mustPhysGeom(t, tree, oof)
+		// (40 + 8) * 1.5 + (2 + 2) = 76 px wide, (20 + 8) * 1.5 + 4 = 46 px tall.
+		if g.BorderWidths.Left != 2 || g.BorderBox.X1-g.BorderBox.X0 != 76 || g.BorderBox.Y1-g.BorderBox.Y0 != 46 {
+			t.Fatalf("OOF ContentBox=%+v widths=%+v, want 76x46 border=2", g.BorderBox, g.BorderWidths)
 		}
-		if !flexBridgeWithinLimits(1.0, itMin, FlexDirectionRow, 100.0) {
-			t.Fatal("expected bridge equal to minMain to pass")
+	})
+
+	// P1-2: Flex RTL Row asymmetric margins and single-side auto margin.
+	t.Run("P1_2_flex_rtl_row_margins_and_auto", func(t *testing.T) {
+		tree := NewTree()
+		rowS := DefaultStyle()
+		rowS.Direction = DirectionRTL
+		rowS.Size = lengthSize(200, 30)
+		aS := DefaultStyle()
+		aS.Size = lengthSize(40, 20)
+		aS.FlexShrink = 0
+		aS.Margin = Rect[Dimension]{Left: Length(6), Right: Length(16), Top: Length(0), Bottom: Length(0)}
+		bS := DefaultStyle()
+		bS.Size = lengthSize(50, 20)
+		bS.FlexShrink = 0
+		bS.Margin = Rect[Dimension]{Left: Auto(), Right: Length(10), Top: Length(0), Bottom: Length(0)}
+		a := tree.NewLeaf(aS, nil)
+		b := tree.NewLeaf(bS, nil)
+		row := tree.NewNode(rowS, a, b)
+		mustCompute(t, tree, row, definiteAvailable(200, 30), Options{RoundingScale: 1})
+		ga := mustPhysGeom(t, tree, a)
+		gb := mustPhysGeom(t, tree, b)
+		// RTL: a starts at 200 - marginRight(16) - 40 = 144 -> [144, 184].
+		// b has auto left margin absorbing free space, so b ends at a.X0 - a.marginLeft(6) - b.marginRight(10) = 128 -> [78, 128].
+		if ga.BorderBox.X0 != 144 || ga.BorderBox.X1 != 184 {
+			t.Fatalf("RTL item a X=[%d,%d], want [144,184]", ga.BorderBox.X0, ga.BorderBox.X1)
 		}
-		itPB := &physFlexItem{hasMinMain: true, minMainIsPB: true, padding: Rect[float32]{Left: 4, Right: 4}, physBorder: Rect[int32]{Left: 1, Right: 1}}
-		if flexBridgeWithinLimits(1.5, itPB, FlexDirectionRow, 13.0) {
-			t.Fatal("expected bridge below pbMin (14) to be rejected")
+		if gb.BorderBox.X0 != 78 || gb.BorderBox.X1 != 128 {
+			t.Fatalf("RTL item b X=[%d,%d], want [78,128]", gb.BorderBox.X0, gb.BorderBox.X1)
 		}
-		itMax := &physFlexItem{hasMaxMain: true, maxMain: 100}
-		if flexBridgeWithinLimits(1.0, itMax, FlexDirectionRow, 100.6) {
-			t.Fatal("expected bridge above maxMain to be rejected")
-		}
-		if flexBridgeWithinLimits(1.0, itMax, FlexDirectionRow, -1) {
-			t.Fatal("expected negative bridge to be rejected")
+	})
+
+	// P1-3: Flex and Grid stretch hitting padding+border floor preserves real overflow.
+	t.Run("P1_3_flex_and_grid_stretch_pb_floor_overflow", func(t *testing.T) {
+		tree := NewTree()
+		itemS := DefaultStyle()
+		itemS.Padding = edges(Length(10))
+		itemS.Border = edges(Length(2))
+		flexItem := tree.NewLeaf(itemS, nil)
+		flexS := DefaultStyle()
+		flexS.FlexDirection = FlexDirectionRow
+		flexS.AlignItems = AlignItemsStretch
+		flexS.Size = lengthSize(50, 10) // cross=10 < item pb=24
+		flex := tree.NewNode(flexS, flexItem)
+		mustCompute(t, tree, flex, definiteAvailable(50, 10), Options{RoundingScale: 1})
+		fg := mustPhysGeom(t, tree, flex)
+		if fg.Overflow.Extent.Bottom != 14 || !fg.Overflow.HasRealOverflow {
+			t.Fatalf("flex stretch PB floor lost overflow: %+v", fg.Overflow)
 		}
 
-		// Collapsed/auto grid OOF lines resolve cleanly without panic or gap.
+		gridItem := tree.NewLeaf(itemS, nil)
+		gridS := DefaultStyle()
+		gridS.Display = DisplayGrid
+		gridS.Size = lengthSize(10, 10)
+		gridS.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(10)))
+		gridS.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(10)))
+		grid := tree.NewNode(gridS, gridItem)
+		mustCompute(t, tree, grid, definiteAvailable(10, 10), Options{RoundingScale: 1})
+		gg := mustPhysGeom(t, tree, grid)
+		if gg.Overflow.Extent.Right != 14 || gg.Overflow.Extent.Bottom != 14 {
+			t.Fatalf("grid stretch PB floor lost overflow: %+v", gg.Overflow)
+		}
+	})
+
+	// P1-4: Grid OOF non-start alignment and trailing collapsed track gap.
+	t.Run("P1_4_grid_oof_align_and_collapsed_track", func(t *testing.T) {
+		tree := NewTree()
+		gs := DefaultStyle()
+		gs.Display = DisplayGrid
+		gs.Size = lengthSize(200, 80)
+		gs.Gap = Size[Dimension]{Width: Length(10), Height: Length(0)}
+		gs.GridTemplateColumns = NewGridTemplateTracks(
+			GridTemplateSingle(TrackLength(40)),
+			GridTemplateSingle(TrackLength(40)),
+			GridTemplateSingle(TrackLength(40)),
+		)
+		oofS := DefaultStyle()
+		oofS.Position = PositionAbsolute
+		oofS.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(4)}
+		oofS.GridRow = Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(2)}
+		oofS.Inset = Rect[Dimension]{Left: Length(0), Right: Length(0), Top: Length(0), Bottom: Length(0)}
+		oofS.JustifySelf = AlignSelfEnd
+		oofS.Size = lengthSize(20, 20)
+		oof := tree.NewLeaf(oofS, nil)
+		c1 := tree.NewLeaf(DefaultStyle(), nil)
+		grid := tree.NewNode(gs, c1, oof)
+		mustCompute(t, tree, grid, definiteAvailable(200, 80), Options{RoundingScale: 1})
+		goof := mustPhysGeom(t, tree, oof)
+		// Columns: [0,40], gap [40,50], [50,90], gap [90,100], [100,140]. Line 2..4 = [50,140]. End-aligned 20px => [120,140].
+		if goof.BorderBox.X0 != 120 || goof.BorderBox.X1 != 140 {
+			t.Fatalf("grid OOF end-aligned X=[%d,%d], want [120,140]", goof.BorderBox.X0, goof.BorderBox.X1)
+		}
+
+		// Collapsed track reference check via gridTracksOOFInfo directly.
+		var info gridTracksOOFInfo
+		tracks := []gridTrack{
+			{kind: gridTrackKindGutter, offset: 0, baseSize: 0},
+			{kind: gridTrackKindTrack, offset: 0, baseSize: 40, isCollapsed: false},
+			{kind: gridTrackKindGutter, offset: 40, baseSize: 10},
+			{kind: gridTrackKindTrack, offset: 50, baseSize: 0, isCollapsed: true},
+			{kind: gridTrackKindGutter, offset: 50, baseSize: 0},
+		}
+		info.populate(trackCounts{explicit: 2}, tracks)
+		refs := info.resolveAbsoluteGridAxisRefs(Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(3)}, false)
+		if !refs[0].fromTrack || !refs[1].fromTrack || refs[1].trackIdx != 1 || !refs[1].useEnd {
+			t.Fatalf("collapsed trailing track refs = %+v, want track 1 end", refs)
+		}
+	})
+
+	// P1-5: RTL narrow Scrollport stays inside PaddingBox/BorderBox; g > Pspan compatibility boundary.
+	t.Run("P1_5_rtl_narrow_scrollport_and_g_gt_pspan", func(t *testing.T) {
+		tree := NewTree()
+		svS := DefaultStyle()
+		svS.Direction = DirectionRTL
+		svS.Overflow.Y = OverflowScroll
+		svS.ScrollbarWidth = 30
+		svS.Size = lengthSize(20, 40)
+		svS.Border = edges(Length(2))
+		svS.Padding = edges(Length(3))
+		child := tree.NewLeaf(DefaultStyle(), fixedMeasure(5, 5))
+		sv := tree.NewNode(svS, child)
+		mustCompute(t, tree, sv, definiteAvailable(20, 40), Options{RoundingScale: 1})
+		g := mustPhysGeom(t, tree, sv)
+		// B=[0,20], P=[2,18] (Pspan=16 < g=30) => S clamped to zero-width inside P.
+		if g.Scrollport.X0 < g.PaddingBox.X0 || g.Scrollport.X1 > g.PaddingBox.X1 || g.Scrollport.X0 != g.Scrollport.X1 {
+			t.Fatalf("narrow RTL Scrollport escaped PaddingBox: P=%+v S=%+v", g.PaddingBox, g.Scrollport)
+		}
+		// Explicitly document compatibility domain difference vs legacy Layout.ScrollWidth().
+		if sw := tree.Layout(sv).ScrollWidth(); sw < 0 {
+			t.Fatalf("legacy ScrollWidth unexpectedly negative: %v", sw)
+		}
+	})
+
+	// P1-6: SetStyle(child)/SetToolbarItem(child) invalidation before Compute, and partial Compute(sub) preservation.
+	t.Run("P1_6_pending_invalidation_and_partial_compute", func(t *testing.T) {
+		tree := NewTree()
+		cS := DefaultStyle()
+		cS.Size = lengthSize(30, 20)
+		child := tree.NewLeaf(cS, nil)
+		sub := tree.NewNode(DefaultStyle(), child)
+		p := tree.NewNode(DefaultStyle(), sub)
+		mustCompute(t, tree, p, definiteAvailable(100, 50), Options{RoundingScale: 1})
+		gen1 := tree.Generation()
+
+		cS.Size = lengthSize(50, 20)
+		tree.SetStyle(child, cS)
+		if _, ok := tree.PhysicalGeometry(child); ok {
+			t.Fatal("SetStyle(child) left PhysicalGeometry(child) valid before Compute")
+		}
+		if !tree.ChangedSince(child, gen1) {
+			t.Fatal("SetStyle(child) left ChangedSince(child, gen1)=false before Compute")
+		}
+
+		// Toolbar mutation invalidates similarly.
+		mustCompute(t, tree, p, definiteAvailable(100, 50), Options{RoundingScale: 1})
+		gen2 := tree.Generation()
+		tree.SetToolbarItem(child, ToolbarItemCollapsible, 1)
+		if _, ok := tree.PhysicalGeometry(child); ok {
+			t.Fatal("SetToolbarItem(child) left PhysicalGeometry(child) valid before Compute")
+		}
+		if !tree.ChangedSince(child, gen2) {
+			t.Fatal("SetToolbarItem(child) left ChangedSince(child, gen2)=false before Compute")
+		}
+
+		// SetStyle(p) -> partial Compute(sub) must not falsely invalidate freshly computed sub.
+		mustCompute(t, tree, p, definiteAvailable(100, 50), Options{RoundingScale: 1})
+		ps := DefaultStyle()
+		ps.Padding.Left = Length(5)
+		tree.SetStyle(p, ps)
+		mustCompute(t, tree, sub, definiteAvailable(80, 40), Options{RoundingScale: 1})
+		subGen := tree.Generation()
+		if _, ok := tree.PhysicalGeometry(sub); !ok {
+			t.Fatal("partial Compute(sub) falsely invalidated sub after ancestor SetStyle(p)")
+		}
+		if tree.ChangedSince(sub, subGen) {
+			t.Fatal("ChangedSince(sub, subGen) should be false right after partial Compute(sub)")
+		}
+		// Second SetStyle(p) while p.pending is already true must refresh physPendingGen and invalidate sub.
+		ps.Padding.Left = Length(12)
+		tree.SetStyle(p, ps)
+		if _, ok := tree.PhysicalGeometry(sub); ok {
+			t.Fatal("second SetStyle(p) after partial Compute(sub) failed to invalidate sub")
+		}
+		if !tree.ChangedSince(sub, subGen) {
+			t.Fatal("second SetStyle(p) after partial Compute(sub) left ChangedSince(sub, subGen)=false")
+		}
+	})
+
+	// P1-7: Flex percentage cross size resolves against container inner cross size, not line cross size.
+	t.Run("P1_7_flex_percent_cross_inner_container", func(t *testing.T) {
+		tree := NewTree()
+		cS := DefaultStyle()
+		cS.FlexWrap = FlexWrapWrap
+		cS.Size = lengthSize(100, 120)
+		aS := DefaultStyle()
+		aS.Size = Size[Dimension]{Width: Length(60), Height: Percent(0.5)}
+		aS.FlexShrink = 0
+		bS := DefaultStyle()
+		bS.Size = lengthSize(60, 20)
+		bS.FlexShrink = 0
+		a := tree.NewLeaf(aS, nil)
+		b := tree.NewLeaf(bS, nil)
+		root := tree.NewNode(cS, a, b)
+		mustCompute(t, tree, root, definiteAvailable(100, 120), Options{RoundingScale: 1})
+		ga := mustPhysGeom(t, tree, a)
+		if ga.BorderBox.Y1-ga.BorderBox.Y0 != 60 {
+			t.Fatalf("flex percent cross height=%d, want 60 (50%% of 120 container inner height)", ga.BorderBox.Y1-ga.BorderBox.Y0)
+		}
+	})
+
+	// P1-8: OOF overconstrained insets in RTL collapse the weaker left (end) edge.
+	t.Run("P1_8_oof_overconstrained_rtl", func(t *testing.T) {
+		tree := NewTree()
+		rootS := DefaultStyle()
+		rootS.Direction = DirectionRTL
+		rootS.Size = lengthSize(100, 40)
+		oofS := DefaultStyle()
+		oofS.Position = PositionAbsolute
+		oofS.Inset = Rect[Dimension]{Left: Length(80), Right: Length(50), Top: Length(0), Bottom: Length(0)}
+		oofS.Size = lengthSize(20, 10)
+		oof := tree.NewLeaf(oofS, nil)
+		root := tree.NewNode(rootS, oof)
+		mustCompute(t, tree, root, definiteAvailable(100, 40), Options{RoundingScale: 1})
+		g := mustPhysGeom(t, tree, oof)
+		// Strong edge in RTL is right=50 (x=50); weak left edge collapses to x=50; 20px box aligns right at 50 => [30, 50].
+		if g.BorderBox.X0 != 30 || g.BorderBox.X1 != 50 {
+			t.Fatalf("RTL overconstrained OOF X=[%d,%d], want [30,50]", g.BorderBox.X0, g.BorderBox.X1)
+		}
+	})
+
+	// P1-9: OOF default overflow alignment step 3 aligns to overflow limit rect, not IMCB.
+	t.Run("P1_9_oof_default_overflow_limit_step3", func(t *testing.T) {
+		tree := NewTree()
+		rootS := DefaultStyle()
+		rootS.Size = lengthSize(100, 40)
+		oofS := DefaultStyle()
+		oofS.Position = PositionAbsolute
+		oofS.Inset = Rect[Dimension]{Left: Length(20), Right: Length(20), Top: Length(0), Bottom: Length(0)}
+		oofS.JustifySelf = AlignSelfEnd
+		oofS.Size = lengthSize(140, 10) // > cbSize=100, so step 3 start-aligns to limit.start=0 (not imcb.start=20)
+		oof := tree.NewLeaf(oofS, nil)
+		root := tree.NewNode(rootS, oof)
+		mustCompute(t, tree, root, definiteAvailable(100, 40), Options{RoundingScale: 1})
+		g := mustPhysGeom(t, tree, oof)
+		if g.BorderBox.X0 != 0 || g.BorderBox.X1 != 140 {
+			t.Fatalf("OOF step 3 X=[%d,%d], want [0,140]", g.BorderBox.X0, g.BorderBox.X1)
+		}
+	})
+
+	// P1-10: Leaf MaxSize clamp preserves measuredSize overflow; auto-sized bordered leaf at fractional DPI has zero fake overflow.
+	t.Run("P1_10_leaf_maxsize_overflow_and_fractional_dpi", func(t *testing.T) {
+		tree := NewTree()
+		ls := DefaultStyle()
+		ls.MaxSize.Width = Length(40)
+		leaf := tree.NewLeaf(ls, fixedMeasure(80, 20))
+		mustCompute(t, tree, leaf, definiteAvailable(100, 40), Options{RoundingScale: 1})
+		lg := mustPhysGeom(t, tree, leaf)
+		if !lg.Overflow.HasRealOverflow || lg.Overflow.Extent.Right != 40 {
+			t.Fatalf("MaxSize-clamped leaf lost overflow: %+v", lg.Overflow)
+		}
+
+		t2 := NewTree()
+		ls2 := DefaultStyle()
+		ls2.Border = edges(Length(1))
+		ls2.Padding = edges(Length(4))
+		leaf2 := t2.NewLeaf(ls2, fixedMeasure(30, 16))
+		mustCompute(t, t2, leaf2, definiteAvailable(100, 100), Options{RoundingScale: 1.75})
+		lg2 := mustPhysGeom(t, t2, leaf2)
+		if lg2.Overflow.HasRealOverflow {
+			t.Fatalf("auto-sized bordered leaf fake overflow at 1.75x: %+v", lg2.Overflow)
+		}
+	})
+
+	// P1-11: borderSumH/borderSumV use int64 without int32 wraparound.
+	t.Run("P1_11_border_sum_int64_no_wrap", func(t *testing.T) {
+		b := Rect[int32]{Left: math.MaxInt32, Right: math.MaxInt32, Top: math.MaxInt32, Bottom: 10}
+		if got := borderSumH(b); got != int64(math.MaxInt32)*2 {
+			t.Fatalf("borderSumH wrapped: got %d", got)
+		}
+		if got := borderSumV(b); got != int64(math.MaxInt32)+10 {
+			t.Fatalf("borderSumV wrapped: got %d", got)
+		}
+	})
+
+	// P1-12: ChangedSince ignores internal lastOrigin key on subpixel origin shifts with identical observable geometry.
+	t.Run("P1_12_changed_since_ignores_last_origin", func(t *testing.T) {
+		tree := NewTree()
+		s := DefaultStyle()
+		s.Size = lengthSize(40, 20)
+		n := tree.NewLeaf(s, nil)
+		mustCompute(t, tree, n, definiteAvailable(40, 20), Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 0.01}})
+		gen1 := tree.Generation()
+		mustCompute(t, tree, n, definiteAvailable(40, 20), Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 0.05}})
+		if tree.ChangedSince(n, gen1) {
+			t.Fatalf("subpixel origin shift with identical observable geometry triggered ChangedSince=true")
+		}
+	})
+
+	// P1-13: Grid buildGridAxisClosedFr rejects closure when free share falls below preFlexBase.
+	t.Run("P1_13_grid_preflex_base_rejects_closure", func(t *testing.T) {
 		var ep physEdgePlan
 		ep.reset(nil, Point[float32]{}, 1.0)
 		s0 := ep.newX(physCoord{logic: 0})
-		s1 := ep.newX(physCoord{logic: 40})
-		s2 := ep.newX(physCoord{logic: 80})
+		s1 := ep.newX(physCoord{logic: 100})
 		tracks := []physTrackPlan{
 			{isGutter: true},
-			{baseSize: 40, isCollapsed: true},
+			{baseSize: 60, preFlexBase: 60, flexFactor: 1, isFree: true},
 			{isGutter: true},
-			{baseSize: 40},
+			{baseSize: 40, preFlexBase: 40, flexFactor: 1, isFree: true},
 			{isGutter: true},
 		}
-		edges := []edgeID{s0, s0, s0, s1, s1, s1, s1, s2, s2, s2}
-		counts := trackCounts{explicit: 2}
-		p := Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(2)}
-		l, r := resolveAbsoluteGridAxisEdges(&ep, p, counts, tracks, edges, s0, s2, false)
-		if l == invalidEdgeID || r == invalidEdgeID {
-			t.Fatalf("invalid resolved collapsed grid OOF edges: %d %d", l, r)
-		}
-		rl, rr := resolveAbsoluteGridAxisEdges(&ep, p, counts, tracks, edges, s0, s2, true)
-		if rl == invalidEdgeID || rr == invalidEdgeID {
-			t.Fatalf("invalid resolved RTL collapsed grid OOF edges: %d %d", rl, rr)
-		}
-		al, ar := resolveAbsoluteGridAxisEdges(&ep, Line[GridPlacement]{Start: GridPlacementAuto(), End: GridPlacementAuto()}, counts, tracks, edges, s0, s2, false)
-		if al != s0 || ar != s2 {
-			t.Fatalf("auto grid OOF edges = (%d,%d), want (%d,%d)", al, ar, s0, s2)
+		out := make([]edgeID, len(tracks)*2)
+		if buildGridAxisClosedFr(&ep, s0, s1, absoluteAxisHorizontal, tracks, 2.0, 100.0, false, out) {
+			t.Fatal("expected buildGridAxisClosedFr to reject share=50 < preFlexBase=60")
 		}
 	})
+
+	// P1-14: Explicit BorderBox Length == pbSum must NOT be misclassified as CertifiedPaddingBorder.
+	t.Run("P1_14_explicit_length_eq_pb_not_certified_pb", func(t *testing.T) {
+		dec := makePhysSizeDecision(Length(20), BorderBox, 20, 16, none, false, false)
+		if dec.kind != physSizeExactBorderBox || dec.value != 20 {
+			t.Fatalf("expected ExactBorderBox(20), got %+v", dec)
+		}
+		pbDec := makePhysSizeDecision(Length(10), BorderBox, 20, 16, none, true, true)
+		if pbDec.kind != physSizeCertifiedPaddingBorder {
+			t.Fatalf("expected CertifiedPaddingBorder, got %+v", pbDec)
+		}
+		// Flex end-aligned item under fractional DPI stays flush with Scrollport/ContentBox.
+		tree := NewTree()
+		rowS := DefaultStyle()
+		rowS.Size = lengthSize(200, 24)
+		rowS.JustifyContent = JustifyContentFlexEnd
+		itemS := DefaultStyle()
+		itemS.Size = lengthSize(50, 20)
+		itemS.FlexShrink = 0
+		it := tree.NewLeaf(itemS, nil)
+		row := tree.NewNode(rowS, it)
+		mustCompute(t, tree, row, definiteAvailable(200, 24), Options{RoundingScale: 1.75})
+		if mustPhysGeom(t, tree, it).BorderBox.X1 != mustPhysGeom(t, tree, row).ContentBox.X1 {
+			t.Fatal("flex-end item drifted from ContentBox.X1 at 1.75x")
+		}
+	})
+}
+
+func testR1SpecialBoundaries(t *testing.T) {
+	t.Helper()
+	// Negative half-pixel rounding: Q(-1.5) = floor(-1.0) = -1.
+	t.Run("negative_half_pixel_tie", func(t *testing.T) {
+		px, ovf := quantizePhysEdge(physCoord{logic: -1.5}, 0, 1)
+		if ovf || px != -1 {
+			t.Fatalf("Q(-1.5) = (%d, %v), want (-1, false)", px, ovf)
+		}
+	})
+
+	// g = 0.5 at scale=1 yields identical 1 px gutter thickness for LTR and RTL.
+	t.Run("gutter_half_pixel_ltr_rtl_symmetry", func(t *testing.T) {
+		for _, rtl := range []bool{false, true} {
+			tree := NewTree()
+			svS := DefaultStyle()
+			svS.Overflow.Y = OverflowScroll
+			svS.ScrollbarWidth = 0.5
+			svS.Size = lengthSize(100, 40)
+			if rtl {
+				svS.Direction = DirectionRTL
+			}
+			sv := tree.NewNode(svS, tree.NewLeaf(DefaultStyle(), nil))
+			mustCompute(t, tree, sv, definiteAvailable(100, 40), Options{RoundingScale: 1})
+			g := mustPhysGeom(t, tree, sv)
+			if w := g.Scrollport.X1 - g.Scrollport.X0; w != 99 {
+				t.Fatalf("rtl=%v g=0.5 Scrollport width=%d, want 99", rtl, w)
+			}
+		}
+	})
+
+	// DE3: SourceFlexViolation stays local to direct flex container, never propagated to ancestor or set without overflow.
+	t.Run("de3_flex_violation_no_ancestor_propagation", func(t *testing.T) {
+		tree := NewTree()
+		aS := DefaultStyle()
+		aS.FlexBasis = Length(200)
+		aS.FlexShrink = 1
+		aS.MinSize.Width = Length(120)
+		bS := aS
+		bS.MinSize.Width = Length(100)
+		innerS := DefaultStyle()
+		innerS.Size = lengthSize(200, 24)
+		innerS.FlexShrink = 0
+		inner := tree.NewNode(innerS, tree.NewLeaf(aS, nil), tree.NewLeaf(bS, nil))
+		outerS := DefaultStyle()
+		outerS.Size = lengthSize(150, 40)
+		outer := tree.NewNode(outerS, inner)
+		mustCompute(t, tree, outer, definiteAvailable(150, 40), Options{RoundingScale: 1})
+		ig := mustPhysGeom(t, tree, inner)
+		og := mustPhysGeom(t, tree, outer)
+		if ig.Overflow.Flags&PhysicalOverflowSourceFlexViolation == 0 {
+			t.Fatalf("inner direct flex container missing SourceFlexViolation: %+v", ig.Overflow)
+		}
+		if og.Overflow.Flags&PhysicalOverflowSourceContent == 0 {
+			t.Fatalf("outer container missing SourceContent: %+v", og.Overflow)
+		}
+		if og.Overflow.Flags&PhysicalOverflowSourceFlexViolation != 0 {
+			t.Fatalf("SourceFlexViolation illegally propagated to ancestor: %+v", og.Overflow)
+		}
+	})
+
+	// Overconstrained TailPadClosesScrollport == false preserves real offset and overflow.
+	t.Run("tail_pad_overconstrained_false", func(t *testing.T) {
+		tree := NewTree()
+		svS := DefaultStyle()
+		svS.Overflow.Y = OverflowScroll
+		svS.ScrollbarWidth = 10
+		svS.Padding = edges(Length(12))
+		svS.Size = lengthSize(20, 20)
+		sv := tree.NewNode(svS, tree.NewLeaf(lengthStyle(10, 10), nil))
+		mustCompute(t, tree, sv, definiteAvailable(20, 20), Options{RoundingScale: 1})
+		if tree.physPlans[sv].tailPadClosesX {
+			t.Fatal("expected tailPadClosesX=false for overconstrained scroll container")
+		}
+		g := mustPhysGeom(t, tree, sv)
+		if !g.Overflow.HasRealOverflow {
+			t.Fatalf("expected real overflow on overconstrained scroll container, got %+v", g.Overflow)
+		}
+	})
+
+	// Cache hit with mismatched physAnswerRev falls back to miss and recomputes valid plan.
+	t.Run("cache_hit_answer_rev_mismatch_recomputes", func(t *testing.T) {
+		tree := NewTree()
+		child := tree.NewLeaf(lengthStyle(30, 20), nil)
+		root := tree.NewNode(lengthStyle(60, 40), child)
+		mustCompute(t, tree, root, definiteAvailable(60, 40), Options{RoundingScale: 1})
+		tree.physAnswerRev[child] = 0
+		tree.MarkDirty(root)
+		mustCompute(t, tree, root, definiteAvailable(60, 40), Options{RoundingScale: 1})
+		if !tree.hasValidPhysPlan(child, 1) {
+			t.Fatal("expected mismatched answerRev to recompute and restore valid plan")
+		}
+	})
+}
+
+func lengthStyle(w, h float32) Style {
+	s := DefaultStyle()
+	s.Size = lengthSize(w, h)
+	s.FlexShrink = 0
+	return s
 }

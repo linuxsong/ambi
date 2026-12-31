@@ -71,15 +71,15 @@ func (t *Tree) verifyLeafMeasurePurity(n *node, known Size[float32], available S
 	}
 }
 
-func (t *Tree) prepareCheckScratch() *Tree {
+func (t *Tree) prepareCheckScratch(forceEagerAutoMin bool) *Tree {
 	s := t.check.scratch
 	if s == nil {
-		s = &Tree{check: treeCheck{active: true, forceEagerAutoMin: true}}
+		s = &Tree{check: treeCheck{active: true, forceEagerAutoMin: forceEagerAutoMin}}
 		t.check.scratch = s
 	}
 	s.check.active = true
 	s.check.recordPhysPlan = false
-	s.check.forceEagerAutoMin = true
+	s.check.forceEagerAutoMin = forceEagerAutoMin
 	s.check.forceRawParentSize = false
 	s.nodes = s.nodes[:0]
 	s.live = 0
@@ -94,16 +94,23 @@ func (t *Tree) prepareCheckScratch() *Tree {
 	s.physBorders = s.physBorders[:0]
 	s.physGeoms = s.physGeoms[:0]
 	s.physGeomUndo = s.physGeomUndo[:0]
+	s.physAnswerRev = s.physAnswerRev[:0]
+	s.physPendingGen = s.physPendingGen[:0]
 	for i := range s.physPlans {
 		s.physPlans[i].valid = false
 		s.physPlans[i].dirty = false
 		s.physPlans[i].subtreeDirty = false
+		s.physPlans[i].answerRev = 0
 		s.physPlans[i].containerIdx = -1
 	}
 	s.physPlans = s.physPlans[:0]
 	s.physContainers = s.physContainers[:0]
 	s.physEdgeScratch = s.physEdgeScratch[:0]
+	s.physGridItemScratch = s.physGridItemScratch[:0]
+	s.physStageFrames = s.physStageFrames[:0]
+	s.physStageBufs.reset()
 	s.physRoot = physRootSpec{}
+	s.lastRootOOF = physOOFPlan{}
 	s.err = nil
 	t.check.pairs = t.check.pairs[:0]
 	t.check.childScratch = t.check.childScratch[:0]
@@ -172,7 +179,7 @@ func (t *Tree) verifyCacheHit(id NodeID, inputs *layoutInput, cached layoutOutpu
 	func() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
-		s = t.prepareCheckScratch()
+		s = t.prepareCheckScratch(true)
 		copyRoot := t.cloneSubtreeForCheck(s, id)
 		got = s.computeChildLayout(copyRoot, *inputs)
 	}()
@@ -219,7 +226,7 @@ func (t *Tree) verifyParentSizeNorm(id NodeID, inputs *layoutInput, rawParentSiz
 	func() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
-		s = t.prepareCheckScratch()
+		s = t.prepareCheckScratch(true)
 		s.check.forceRawParentSize = true
 		defer func() { s.check.forceRawParentSize = false }()
 		copyRoot := t.cloneSubtreeForCheck(s, id)
@@ -396,7 +403,7 @@ func (t *Tree) measureChildSizeNoSideEffects(
 	func() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
-		s := t.prepareCheckScratch()
+		s := t.prepareCheckScratch(true)
 		copyRoot := t.cloneSubtreeForCheck(s, id)
 		out = s.measureChildSize(copyRoot, known, parentSize, available, sizingModeContentSize, axis)
 	}()
@@ -542,16 +549,14 @@ func (t *Tree) verifyPhysicalGeometry(root NodeID, available Size[AvailableSpace
 	func() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
-		s = t.prepareCheckScratch()
+		// Cold replay uses the same auto-min evaluation profile as the real Compute.
+		s = t.prepareCheckScratch(false)
 		s.check.recordPhysPlan = true
-		s.physRects = ensureSliceLen(s.physRects, len(t.nodes))
-		s.physBorders = ensureSliceLen(s.physBorders, len(t.nodes))
-		s.physGeoms = ensureSliceLen(s.physGeoms, len(t.nodes))
-		s.ensurePhysPlansLen(len(t.nodes))
+		s.ensurePhysTablesLen(len(t.nodes))
 		copyRoot := t.cloneSubtreeForCheck(s, root)
 		s.computeRootLayout(copyRoot, available)
 		s.roundLayout(copyRoot, opts.RoundingScale, opts.RoundingOrigin)
-		s.commitPhysicalGeometry(copyRoot, opts.RoundingScale, opts.RoundingOrigin)
+		s.commitPhysicalGeometry(copyRoot, opts.RoundingScale, opts.RoundingOrigin, true)
 		s.activeRoundingScale = 0
 	}()
 	for _, p := range t.check.pairs {
@@ -569,5 +574,20 @@ func (t *Tree) verifyPhysicalGeometry(root NodeID, available Size[AvailableSpace
 				origE.valid, origE.geom, copyE.valid, copyE.geom,
 			))
 		}
+		if origE.valid {
+			assertPhysGeomContainment(p.orig, origE.geom)
+		}
+	}
+}
+
+func assertPhysGeomContainment(id NodeID, g PhysicalGeometry) {
+	contains := func(inner, outer PhysRect) bool {
+		return inner.X0 >= outer.X0 && inner.Y0 >= outer.Y0 &&
+			inner.X1 <= outer.X1 && inner.Y1 <= outer.Y1 &&
+			inner.X0 <= inner.X1 && inner.Y0 <= inner.Y1
+	}
+	if !contains(g.PaddingBox, g.BorderBox) || !contains(g.ContentBox, g.PaddingBox) || !contains(g.Scrollport, g.PaddingBox) {
+		panic(fmt.Sprintf("layoutcheck: PhysicalGeometry containment violated on node %d: B=%+v P=%+v C=%+v S=%+v",
+			id, g.BorderBox, g.PaddingBox, g.ContentBox, g.Scrollport))
 	}
 }

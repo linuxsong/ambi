@@ -134,15 +134,21 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 	t.setPhysBorder(root, physBorder)
 	if t.shouldRecordPhysPlan() {
 		icbSize := availSizeIntoOptions(available)
-		wHasClamp := style.MinSize.Width.Kind != DimAuto || style.MaxSize.Width.Kind != DimAuto
-		hHasClamp := style.MinSize.Height.Kind != DimAuto || style.MaxSize.Height.Kind != DimAuto
-		wSpec := resolvePhysSizeSpec(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding), icbSize.Width, wHasClamp || !rootSizeMatchesStyle(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding)+horizontalAxisSum(border), icbSize.Width))
-		hSpec := resolvePhysSizeSpec(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding), icbSize.Height, hHasClamp || !rootSizeMatchesStyle(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding)+verticalAxisSum(border), icbSize.Height))
+		var pbFloorW, pbFloorH bool
+		if int(root) < len(t.physPlans) && t.physPlans[root].valid {
+			pbFloorW = t.physPlans[root].pbFloorW
+			pbFloorH = t.physPlans[root].pbFloorH
+		}
+		hasAR := style.aspectRatioOpt().isSome()
+		wHasClamp := style.MinSize.Width.Kind != DimAuto || style.MaxSize.Width.Kind != DimAuto || hasAR
+		hHasClamp := style.MinSize.Height.Kind != DimAuto || style.MaxSize.Height.Kind != DimAuto || hasAR
+		wMod := wHasClamp || !rootSizeMatchesStyle(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding)+horizontalAxisSum(border), icbSize.Width)
+		hMod := hHasClamp || !rootSizeMatchesStyle(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding)+verticalAxisSum(border), icbSize.Height)
 		t.physRoot = physRootSpec{
 			root:        root,
 			location:    location,
-			widthSpec:   wSpec,
-			heightSpec:  hSpec,
+			width:       makePhysSizeDecision(style.Size.Width, style.BoxSizing, output.size.Width, horizontalAxisSum(padding), icbSize.Width, pbFloorW, wMod),
+			height:      makePhysSizeDecision(style.Size.Height, style.BoxSizing, output.size.Height, verticalAxisSum(padding), icbSize.Height, pbFloorH, hMod),
 			padding:     padding,
 			physBorder:  physBorder,
 			isRTL:       isRTL,
@@ -150,7 +156,7 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[AvailableSpac
 			hasAvailW:   icbSize.Width.isSome(),
 			availHeight: icbSize.Height,
 			hasAvailH:   icbSize.Height.isSome(),
-			relInset:    relInset,
+			relInsetX:   relInset.X,
 		}
 	}
 }
@@ -170,12 +176,15 @@ func rootSizeMatchesStyle(dim Dimension, boxSizing BoxSizing, actual, pbSum floa
 // computeHiddenLayout gives a node and its descendants a zero layout while
 // dropping any cached final layout and retaining valid size measurements.
 func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
-	if n := &t.nodes[id]; n.cache.dropFinalLayout() && n.hasParent {
-		n.evictedGen = t.nodes[n.parent].cacheGen
+	if n := &t.nodes[id]; n.cache.dropFinalLayout() {
+		t.invalidatePhysAnswer(id)
+		if n.hasParent {
+			n.evictedGen = t.nodes[n.parent].cacheGen
+		}
 	}
 	t.setUnroundedLayout(id, layoutWithOrder(0))
 	t.setPhysBorder(id, Rect[int32]{})
-	t.recordHiddenPhysPlan(id)
+	t.stageHiddenPhysPlan(id)
 	for _, child := range t.childIDs(id) {
 		t.computeChildLayout(child, hiddenLayoutInput)
 	}

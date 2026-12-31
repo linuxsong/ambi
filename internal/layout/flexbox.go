@@ -53,15 +53,16 @@ type flexItem struct {
 	border        Rect[float32]
 	physBorder    Rect[int32]
 
-	flexBasis       float32
-	innerFlexBasis  float32
-	violation       float32
-	frozen          bool
-	finalPassFree   bool
-	hadMinViolation bool
-	hadMaxViolation bool
-	physMainSpec    physSizeSpec
-	physCrossSpec   physSizeSpec
+	flexBasis          float32
+	innerFlexBasis     float32
+	violation          float32
+	frozen             bool
+	finalPassFree      bool
+	physMainPBFloor    bool
+	physCrossPBFloor   bool
+	physStretchApplied bool
+	physMainDec        physSizeDecision
+	physCrossDec       physSizeDecision
 
 	// contentFlexFraction is either the max- or min-content flex fraction.
 	// See https://www.w3.org/TR/css-flexbox-1/#intrinsic-main-sizes
@@ -115,12 +116,10 @@ type flexLine struct {
 	offsetCross     float32
 	freeSpace       float32
 	autoMarginCount int
-	autoMarginValue float32
 	closedFree      bool
 	isGrowing       bool
 	isShrinking     bool
 	hadMinViolation bool
-	hadMaxViolation bool
 	factorSum       float64
 	scaledShrinkSum float64
 }
@@ -369,7 +368,15 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	if runMode == runModePerformLayout && t.shouldRecordPhysPlan() {
 		populateFlexItemPhysSpecs(t, flexLines, &constants)
 		nodeCrossDefinite := !constants.isWrap && knownDimensions.cross(dir).isSome()
-		t.recordFlexPhysPlan(node, &constants, constants.padding, constants.physBorder, flexLines, nodeCrossDefinite)
+		pbMain := mainAxisSum(rectAdd(constants.padding, constants.border), dir)
+		pbCross := crossAxisSum(rectAdd(constants.padding, constants.border), dir)
+		pbFloorMain := f32BitEq(constants.containerSize.main(dir), pbMain) && constants.nodeOuterSize.main(dir).unwrapOr(pbMain) < pbMain
+		pbFloorCross := f32BitEq(constants.containerSize.cross(dir), pbCross) && constants.nodeOuterSize.cross(dir).unwrapOr(pbCross) < pbCross
+		pbFloorW, pbFloorH := pbFloorMain, pbFloorCross
+		if !constants.isRow {
+			pbFloorW, pbFloorH = pbFloorCross, pbFloorMain
+		}
+		t.stageFlexPhysPlan(node, &constants, constants.padding, constants.physBorder, flexLines, nodeCrossDefinite, pbFloorW, pbFloorH)
 	}
 
 	// Collect the out-of-flow children; they are laid out by the
@@ -428,8 +435,16 @@ func (t *Tree) computeEmptyContainerLayout(node NodeID, inputs layoutInput, cons
 	_ = determineContainerCrossSize(nil, inputs.knownDimensions, constants)
 
 	if inputs.runMode == runModePerformLayout && t.shouldRecordPhysPlan() {
+		pbMain := mainAxisSum(rectAdd(constants.padding, constants.border), dir)
+		pbCross := crossAxisSum(rectAdd(constants.padding, constants.border), dir)
+		pbFloorMain := f32BitEq(constants.containerSize.main(dir), pbMain) && constants.nodeOuterSize.main(dir).unwrapOr(pbMain) < pbMain
+		pbFloorCross := f32BitEq(constants.containerSize.cross(dir), pbCross) && constants.nodeOuterSize.cross(dir).unwrapOr(pbCross) < pbCross
+		pbFloorW, pbFloorH := pbFloorMain, pbFloorCross
+		if !constants.isRow {
+			pbFloorW, pbFloorH = pbFloorCross, pbFloorMain
+		}
 		// Empty flex container has no lines or items.
-		t.recordFlexPhysPlan(node, constants, constants.padding, constants.physBorder, nil, false)
+		t.stageFlexPhysPlan(node, constants, constants.padding, constants.physBorder, nil, false, pbFloorW, pbFloorH)
 	}
 	output := outputFromOuterSize(constants.containerSize)
 	output.hasOOFPositioningArea = true
@@ -1279,7 +1294,6 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 	line.isShrinking = shrinking
 	line.closedFree = false
 	line.hadMinViolation = false
-	line.hadMaxViolation = false
 	line.factorSum = 0
 	line.scaledShrinkSum = 0
 
@@ -1292,8 +1306,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 		innerTargetSize := child.hypotheticalInnerSize.main(dir)
 		child.targetSize.setMain(dir, innerTargetSize)
 		child.finalPassFree = false
-		child.hadMinViolation = false
-		child.hadMaxViolation = false
+		child.physMainPBFloor = false
 
 		if exactlySized ||
 			(growing && (child.flexGrow == 0 || child.flexBasis > innerTargetSize)) ||
@@ -1401,8 +1414,6 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 		canCloseFree := totalViolation == 0 && factorSum >= 1 && distribute && (!shrinking || scaledSum > 0)
 		if totalViolation > 0 {
 			line.hadMinViolation = true
-		} else if totalViolation < 0 {
-			line.hadMaxViolation = true
 		}
 		for i := range line.items {
 			child := &line.items[i]
@@ -1412,12 +1423,11 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 			switch {
 			case totalViolation > 0:
 				if child.violation > 0 {
-					child.hadMinViolation = true
 					child.frozen = true
+					child.physMainPBFloor = flexItemHitPBMainFloor(child, dir)
 				}
 			case totalViolation < 0:
 				if child.violation < 0 {
-					child.hadMaxViolation = true
 					child.frozen = true
 				}
 			default:
@@ -1682,11 +1692,17 @@ func (t *Tree) determineUsedCrossSize(flexLines []flexLine, constants *algoConst
 				// agree on this.
 				boxSizingAdjustment := child.boxSizingAdjustment(childStyle)
 				maxSizeIgnoringAspectRatio := sizeMaybeAdd(resolveSize(childStyle.MaxSize, constants.nodeInnerSize), optSize(boxSizingAdjustment))
-				target := maybeClampF(lineCrossSize-crossAxisSum(child.margin, dir),
+				rawStretch := lineCrossSize - crossAxisSum(child.margin, dir)
+				target := maybeClampF(rawStretch,
 					child.minSize.cross(dir), maxSizeIgnoringAspectRatio.cross(dir))
 				pbCross := crossAxisSum(rectAdd(child.padding, child.border), dir)
-				child.targetSize.setCross(dir, f32Max(target, pbCross))
+				used := f32Max(target, pbCross)
+				child.targetSize.setCross(dir, used)
+				child.physStretchApplied = f32BitEq(used, rawStretch) && rawStretch >= pbCross
+				child.physCrossPBFloor = !child.physStretchApplied && f32BitEq(used, pbCross) && target < pbCross
 			} else {
+				child.physStretchApplied = false
+				child.physCrossPBFloor = false
 				child.targetSize.setCross(dir, child.hypotheticalInnerSize.cross(dir))
 			}
 			child.outerTargetSize.setCross(dir, child.targetSize.cross(dir)+crossAxisSum(child.margin, dir))
@@ -1724,7 +1740,6 @@ func distributeRemainingFreeSpace(flexLines []flexLine, constants *algoConstants
 		if freeSpace > 0 && numAutoMargins > 0 {
 			margin := freeSpace / float32(numAutoMargins)
 			line.autoMarginCount = numAutoMargins
-			line.autoMarginValue = margin
 			line.freeSpace = freeSpace
 			for i := range line.items {
 				child := &line.items[i]
@@ -1747,7 +1762,6 @@ func distributeRemainingFreeSpace(flexLines []flexLine, constants *algoConstants
 			freeSpace = 0
 		} else {
 			line.autoMarginCount = 0
-			line.autoMarginValue = 0
 			line.freeSpace = freeSpace
 		}
 
@@ -2231,12 +2245,19 @@ func sumAxisGaps(gap float32, numItems int) float32 {
 	return gap * float32(numItems-1)
 }
 
+func flexItemHitPBMainFloor(child *flexItem, dir FlexDirection) bool {
+	pbMain := mainAxisSum(rectAdd(child.padding, child.border), dir)
+	return f32BitEq(child.targetSize.main(dir), pbMain) && child.resolvedMinimumMainSize == pbMain
+}
+
 func populateFlexItemPhysSpecs(t *Tree, lines []flexLine, c *algoConstants) {
 	dir := c.dir
 	pctMainCtx := none
 	if c.knownMainSizeIsDefinite {
 		pctMainCtx = c.nodeInnerSize.main(dir)
 	}
+	// Cross-axis percentage sizes resolve against the container's inner cross
+	// size, never the flex line's cross size (P1-7).
 	pctCrossCtx := c.nodeInnerSize.cross(dir)
 	for li := range lines {
 		ln := &lines[li]
@@ -2249,18 +2270,11 @@ func populateFlexItemPhysSpecs(t *Tree, lines []flexLine, c *algoConstants) {
 			pbCross := crossAxisSum(rectAdd(it.padding, it.border), dir)
 			tMain := it.targetSize.main(dir)
 			tCross := it.targetSize.cross(dir)
+			hasAR := it.aspectRatio.isSome()
 			mainMatchesStyle := rootSizeMatchesStyle(it.sizeStyle.main(dir), st.BoxSizing, tMain, pbMain, pctMainCtx)
 			crossMatchesStyle := rootSizeMatchesStyle(it.sizeStyle.cross(dir), st.BoxSizing, tCross, pbCross, pctCrossCtx)
-			if !it.finalPassFree && f32BitEq(tMain, pbMain) && pbMain > 0 && !mainMatchesStyle {
-				it.physMainSpec = physSizeSpec{kind: physSizePaddingBorder, value: tMain}
-			} else {
-				it.physMainSpec = resolvePhysSizeSpec(it.sizeStyle.main(dir), st.BoxSizing, tMain, padMain, pctMainCtx, it.finalPassFree || !mainMatchesStyle)
-			}
-			if f32BitEq(tCross, pbCross) && pbCross > 0 && !crossMatchesStyle {
-				it.physCrossSpec = physSizeSpec{kind: physSizePaddingBorder, value: tCross}
-			} else {
-				it.physCrossSpec = resolvePhysSizeSpec(it.sizeStyle.cross(dir), st.BoxSizing, tCross, padCross, pctCrossCtx, !crossMatchesStyle)
-			}
+			it.physMainDec = makePhysSizeDecision(it.sizeStyle.main(dir), st.BoxSizing, tMain, padMain, pctMainCtx, it.physMainPBFloor && !it.finalPassFree, it.finalPassFree || hasAR || !mainMatchesStyle)
+			it.physCrossDec = makePhysSizeDecision(it.sizeStyle.cross(dir), st.BoxSizing, tCross, padCross, pctCrossCtx, it.physCrossPBFloor, hasAR || !crossMatchesStyle)
 		}
 	}
 }

@@ -380,11 +380,16 @@ type Tree struct {
 	// stays 1024 and scale == 0 performs zero allocations.
 	physGeoms           []physGeomEntry
 	physGeomUndo        []physGeomUndoEntry
+	physAnswerRev       []uint64
+	nextAnswerRev       uint64
+	physPendingGen      []uint64
 	physPlans           []physNodePlan
 	physContainers      []physContainerPlan
 	physEdgeScratch     []edgeRecord
 	physGridLinePool    [][]edgeID
 	physGridItemScratch []physGridItemPlan
+	physStageFrames     []physStageFrame
+	physStageBufs       physStageBuffers
 	physRoot            physRootSpec
 	lastRootOOF         physOOFPlan
 
@@ -467,16 +472,21 @@ func (t *Tree) Reset() {
 	t.physBorderUndo = t.physBorderUndo[:0]
 	t.physGeoms = t.physGeoms[:0]
 	t.physGeomUndo = t.physGeomUndo[:0]
+	t.physAnswerRev = t.physAnswerRev[:0]
+	t.physPendingGen = t.physPendingGen[:0]
 	for i := range t.physPlans {
 		t.physPlans[i].valid = false
 		t.physPlans[i].dirty = false
 		t.physPlans[i].subtreeDirty = false
+		t.physPlans[i].answerRev = 0
 		t.physPlans[i].containerIdx = -1
 	}
 	t.physPlans = t.physPlans[:0]
 	t.physContainers = t.physContainers[:0]
 	t.physEdgeScratch = t.physEdgeScratch[:0]
 	t.physGridItemScratch = t.physGridItemScratch[:0]
+	t.physStageFrames = t.physStageFrames[:0]
+	t.physStageBufs.reset()
 	t.physRoot = physRootSpec{}
 	t.lastRootOOF = physOOFPlan{}
 }
@@ -689,6 +699,10 @@ func (t *Tree) MarkDirty(id NodeID) {
 }
 
 func (t *Tree) markPending(id NodeID) {
+	if len(t.physGeoms) > 0 {
+		t.physPendingGen = ensureSliceLen(t.physPendingGen, len(t.nodes))
+		t.physPendingGen[id] = t.generation + 1
+	}
 	if n := &t.nodes[id]; !n.pending {
 		n.pending = true
 		t.pending = append(t.pending, id)
@@ -702,6 +716,7 @@ func (t *Tree) clearCache(id NodeID) {
 		t.dropBaselineChildren(id, false)
 	}
 	n.cache.clear()
+	t.invalidatePhysAnswer(id)
 	t.cacheSeq++
 	n.cacheGen = t.cacheSeq
 }
@@ -729,6 +744,9 @@ func (t *Tree) InvalidateAll() {
 	for i := range t.physGeoms {
 		t.physGeoms[i].valid = false
 		t.physGeoms[i].committed = false
+	}
+	for i := range t.physAnswerRev {
+		t.physAnswerRev[i] = 0
 	}
 	for i := range t.physPlans {
 		t.physPlans[i].valid = false
@@ -769,10 +787,17 @@ func (t *Tree) Remove(id NodeID) {
 	if int(id) < len(t.physGeoms) {
 		t.physGeoms[id] = physGeomEntry{}
 	}
+	if int(id) < len(t.physAnswerRev) {
+		t.physAnswerRev[id] = 0
+	}
+	if int(id) < len(t.physPendingGen) {
+		t.physPendingGen[id] = 0
+	}
 	if int(id) < len(t.physPlans) {
 		t.physPlans[id].valid = false
 		t.physPlans[id].dirty = false
 		t.physPlans[id].subtreeDirty = false
+		t.physPlans[id].answerRev = 0
 	}
 	t.free = append(t.free, id)
 	t.live--
@@ -1020,16 +1045,6 @@ func (t *Tree) invalidateSubtree(root NodeID) {
 	t.compactPending()
 }
 
-func (t *Tree) invalidatePhysPlanSubtree(id NodeID) {
-	if int(id) < len(t.physPlans) {
-		t.physPlans[id].valid = false
-		t.physPlans[id].dirty = true
-	}
-	for _, c := range t.nodes[id].children {
-		t.invalidatePhysPlanSubtree(c)
-	}
-}
-
 func (t *Tree) clearSubtreeCaches(id NodeID) {
 	t.clearCache(id)
 	t.nodes[id].pending = false
@@ -1065,6 +1080,9 @@ func (t *Tree) markSubtreeUnrounded(id NodeID, all bool) {
 	if len(t.physGeoms) > 0 && int(id) < len(t.physGeoms) {
 		t.physGeoms[id].valid = false
 		t.physGeoms[id].committed = false
+	}
+	if len(t.physAnswerRev) > 0 && int(id) < len(t.physAnswerRev) {
+		t.physAnswerRev[id] = 0
 	}
 	if !all && n.roundScale == 0 && !n.layoutChanged && !n.subtreeChanged {
 		return
@@ -1168,10 +1186,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.physBorderUndo = t.physBorderUndo[:0]
 	t.physGeomUndo = t.physGeomUndo[:0]
 	if opts.RoundingScale > 0 {
-		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
-		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
-		t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
-		t.ensurePhysPlansLen(len(t.nodes))
+		t.ensurePhysTablesLen(len(t.nodes))
 	}
 
 	completed := false
@@ -1180,6 +1195,8 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.roundAll = false
 		t.activeRoundingScale = 0
 		t.physEdgeScratch = t.physEdgeScratch[:0]
+		t.physStageFrames = t.physStageFrames[:0]
+		t.physStageBufs.reset()
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
 			t.physGeomUndo = t.physGeomUndo[:0]
@@ -1242,7 +1259,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	t.computeRootLayout(root, available)
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
-		t.commitPhysicalGeometry(root, opts.RoundingScale, opts.RoundingOrigin)
+		t.commitPhysicalGeometry(root, opts.RoundingScale, opts.RoundingOrigin, all)
 		for _, u := range t.physBorderUndo {
 			if t.valid(u.id) && int(u.id) < len(t.physBorders) && t.physBorders[u.id] != u.prev {
 				t.markChanged(u.id)
@@ -1250,7 +1267,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		}
 		for i := range t.physGeomUndo {
 			u := &t.physGeomUndo[i]
-			if t.valid(u.id) && int(u.id) < len(t.physGeoms) && !physGeomEntryEq(t.physGeoms[u.id], u.prev) {
+			if t.valid(u.id) && int(u.id) < len(t.physGeoms) && !physGeomObservableEq(t.physGeoms[u.id], u.prev) {
 				t.markChanged(u.id)
 			}
 		}
@@ -1285,7 +1302,7 @@ func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
 		return true
 	}
 	n := &t.nodes[id]
-	return n.roundScale <= 0 || n.changed > gen
+	return n.roundScale <= 0 || n.changed > gen || t.hasPendingSince(id, gen)
 }
 
 // markChanged records that id's Layout or children changed in the Compute in
@@ -1541,6 +1558,9 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 	} else {
 		cached, hit = n.cache.get(&inputs)
+		if hit && inputs.runMode == runModePerformLayout && t.shouldRecordPhysPlan() && !t.hasValidPhysPlan(id, t.activeRoundingScale) {
+			hit = false
+		}
 		if hit {
 			t.verifyCacheHit(id, &inputs, cached)
 		}
@@ -1551,6 +1571,12 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		return cached
 	}
 	t.noteLayout(id, inputs.runMode, false)
+
+	stageIdx := -1
+	if inputs.runMode == runModePerformLayout && t.shouldRecordPhysPlan() {
+		stageIdx = t.beginPhysStage()
+		defer t.endPhysStage(stageIdx)
+	}
 
 	writes := t.layoutWrites
 	var out layoutOutput
@@ -1577,10 +1603,14 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 			t.layoutWrites++
 		}
 		evicted = n.cache.store(&inputs, out)
+		if stageIdx >= 0 {
+			t.publishPhysPlan(id, t.activeRoundingScale, stageIdx)
+		}
 	}
 	// D114: keep the final-entry guard for both kinds of query even
 	// though layoutcheck rejects a stray write at its source.
 	if inputs.runMode.query() && t.layoutWrites != writes && n.cache.dropFinalLayout() {
+		t.invalidatePhysAnswer(id)
 		evicted = true
 	}
 	if evicted {

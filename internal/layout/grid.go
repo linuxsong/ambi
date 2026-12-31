@@ -202,7 +202,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
-	t.trackSizingAlgorithm(
+	colClosedFr, colFreeFactorSum := t.trackSizingAlgorithm(
 		abstractAxisInline,
 		c.innerMinSize.Width,
 		c.innerMaxSize.Width,
@@ -240,7 +240,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		items[i].hasGridAreaSizeCache = false
 	}
 
-	t.trackSizingAlgorithm(
+	rowClosedFr, rowFreeFactorSum := t.trackSizingAlgorithm(
 		abstractAxisBlock,
 		c.innerMinSize.Height,
 		c.innerMaxSize.Height,
@@ -312,7 +312,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisInline)
 		}
-		t.trackSizingAlgorithm(
+		colClosedFr, colFreeFactorSum = t.trackSizingAlgorithm(
 			abstractAxisInline,
 			c.innerMinSize.Width,
 			c.innerMaxSize.Width,
@@ -363,7 +363,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisBlock)
 		}
-		t.trackSizingAlgorithm(
+		rowClosedFr, rowFreeFactorSum = t.trackSizingAlgorithm(
 			abstractAxisBlock,
 			c.innerMinSize.Height,
 			c.innerMaxSize.Height,
@@ -431,50 +431,36 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	defer func() {
 		t.physGridItemScratch = t.physGridItemScratch[:physItemStart]
 	}()
-	recordGridItem := func(it *gridItem, box nodeLayout, gridArea Rect[float32], shim float32) {
+	recordGridItem := func(it *gridItem, gridArea Rect[float32], shim float32) {
 		if !t.shouldRecordPhysPlan() {
 			return
 		}
 		st := &t.nodes[it.node].style
-		areaW := optF32(gridArea.Right - gridArea.Left)
-		areaH := optF32(gridArea.Bottom - gridArea.Top)
-		padH := horizontalAxisSum(it.physPadding)
-		padV := verticalAxisSum(it.physPadding)
-		pbH := horizontalAxisSum(rectAdd(it.physPadding, box.border))
-		pbV := verticalAxisSum(rectAdd(it.physPadding, box.border))
-		wMatch := rootSizeMatchesStyle(it.size.Width, it.boxSizing, box.size.Width, pbH, areaW)
-		hMatch := rootSizeMatchesStyle(it.size.Height, it.boxSizing, box.size.Height, pbV, areaH)
-		wSpec := resolvePhysSizeSpec(it.size.Width, it.boxSizing, box.size.Width, padH, areaW, !wMatch || it.minSize.Width.Kind != DimAuto || it.maxSize.Width.Kind != DimAuto)
-		hSpec := resolvePhysSizeSpec(it.size.Height, it.boxSizing, box.size.Height, padV, areaH, !hMatch || it.minSize.Height.Kind != DimAuto || it.maxSize.Height.Kind != DimAuto)
+		areaW := gridArea.Right - gridArea.Left
+		areaH := gridArea.Bottom - gridArea.Top
 		relH := relativeOffset(st.Position, line[optF32]{
-			start: st.Inset.Left.resolveToOption(float32(areaW)),
-			end:   st.Inset.Right.resolveToOption(float32(areaW)),
+			start: st.Inset.Left.resolveToOption(areaW),
+			end:   st.Inset.Right.resolveToOption(areaW),
 		}, c.direction)
 		relV := relativeOffset(st.Position, line[optF32]{
-			start: st.Inset.Top.resolveToOption(float32(areaH)),
-			end:   st.Inset.Bottom.resolveToOption(float32(areaH)),
+			start: st.Inset.Top.resolveToOption(areaH),
+			end:   st.Inset.Bottom.resolveToOption(areaH),
 		}, DirectionLTR)
-		stretchX := it.physHorizAlign.keyword() == AlignItemsStretch && it.size.Width.IsAuto() && it.minSize.Width.IsAuto() && it.maxSize.Width.IsAuto() && it.aspectRatio.isNone()
-		stretchY := it.physVertAlign.keyword() == AlignItemsStretch && it.size.Height.IsAuto() && it.minSize.Height.IsAuto() && it.maxSize.Height.IsAuto() && it.aspectRatio.isNone()
 		t.physGridItemScratch = append(t.physGridItemScratch, physGridItemPlan{
-			node:           it.node,
-			padding:        it.physPadding,
-			physBorder:     it.physBorder,
-			margin:         it.physMarginOpt,
-			colIndexes:     it.columnIndexes,
-			rowIndexes:     it.rowIndexes,
-			horizAlign:     it.physHorizAlign,
-			vertAlign:      it.physVertAlign,
-			widthSpec:      wSpec,
-			heightSpec:     hSpec,
-			stretchX:       stretchX,
-			stretchY:       stretchY,
-			targetSize:     box.size,
-			baselineShim:   shim,
-			relInset:       Point[float32]{X: relH, Y: relV},
-			overflow:       it.overflow,
-			reverseInline:  st.Direction != c.direction,
-			isBaselineItem: it.participatesInBaselineAlignment(),
+			node:         it.node,
+			padding:      it.physPadding,
+			physBorder:   it.physBorder,
+			margin:       it.physMarginOpt,
+			colIndexes:   it.columnIndexes,
+			rowIndexes:   it.rowIndexes,
+			horizAlign:   it.physHorizAlign,
+			vertAlign:    it.physVertAlign,
+			widthDec:     it.physWidthDec,
+			heightDec:    it.physHeightDec,
+			stretchX:     it.physStretchX,
+			stretchY:     it.physStretchY,
+			baselineShim: shim,
+			relInset:     Point[float32]{X: relH, Y: relV},
 		})
 	}
 	for idx := range items {
@@ -508,7 +494,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			}
 		} else if inputs.runMode == runModePerformLayout {
 			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
-			recordGridItem(it, box, gridArea, 0)
+			recordGridItem(it, gridArea, 0)
 		}
 	}
 	// The final shim moves each box once, without reducing the area used
@@ -537,7 +523,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				Left:   left,
 				Right:  right,
 			}
-			recordGridItem(it, box, gridArea, it.baselineShim)
+			recordGridItem(it, gridArea, it.baselineShim)
 		}
 	}
 	gridContainerBaseline := none
@@ -548,7 +534,43 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		return outputFromSizes(containerBorderBox, Rect[float32]{}, gridContainerBaseline)
 	}
 	if t.shouldRecordPhysPlan() {
-		t.recordGridPhysPlan(node, &c, c.physBorder, finalColCounts, finalRowCounts, columns, rows, colFree, rowFree, colEmptyOff, rowEmptyOff, colNumTracks, rowNumTracks, colEffAlign, rowEffAlign, t.physGridItemScratch[physItemStart:])
+		colAxis := physGridAxisPlan{
+			align:           colEffAlign,
+			freeSpace:       colFree,
+			emptyOffset:     colEmptyOff,
+			numNonCollapsed: colNumTracks,
+			closedFr:        colClosedFr,
+			freeFactorSum:   colFreeFactorSum,
+		}
+		rowAxis := physGridAxisPlan{
+			align:           rowEffAlign,
+			freeSpace:       rowFree,
+			emptyOffset:     rowEmptyOff,
+			numNonCollapsed: rowNumTracks,
+			closedFr:        rowClosedFr,
+			freeFactorSum:   rowFreeFactorSum,
+		}
+		pbFloorW := f32BitEq(containerBorderBox.Width, c.paddingBorderSize.Width) &&
+			maybeClampF(resolvedStyleSize.Width.unwrapOr(initialColumnSum+horizontalAxisSum(c.contentBoxInset)), c.minSize.Width, c.maxSize.Width) < c.paddingBorderSize.Width
+		pbFloorH := f32BitEq(containerBorderBox.Height, c.paddingBorderSize.Height) &&
+			maybeClampF(resolvedStyleSize.Height.unwrapOr(initialRowSum+verticalAxisSum(c.contentBoxInset)), c.minSize.Height, c.maxSize.Height) < c.paddingBorderSize.Height
+		if intrinsicColChanged && !flags.hasPercentageCol {
+			var finalColSum float32
+			for i := range columns {
+				finalColSum += columns[i].baseSize
+			}
+			pbFloorW = f32BitEq(containerBorderBox.Width, c.paddingBorderSize.Width) &&
+				maybeClampF(resolvedStyleSize.Width.unwrapOr(finalColSum+horizontalAxisSum(c.contentBoxInset)), c.minSize.Width, c.maxSize.Width) < c.paddingBorderSize.Width
+		}
+		if intrinsicRowChanged && !flags.hasPercentageRow {
+			var finalRowSum float32
+			for i := range rows {
+				finalRowSum += rows[i].baseSize
+			}
+			pbFloorH = f32BitEq(containerBorderBox.Height, c.paddingBorderSize.Height) &&
+				maybeClampF(resolvedStyleSize.Height.unwrapOr(finalRowSum+verticalAxisSum(c.contentBoxInset)), c.minSize.Height, c.maxSize.Height) < c.paddingBorderSize.Height
+		}
+		t.stageGridPhysPlan(node, &c, containerBorderBox, columns, rows, colAxis, rowAxis, t.physGridItemScratch[physItemStart:], pbFloorW, pbFloorH)
 	}
 
 	// Position hidden children and collect out-of-flow candidates.
@@ -857,8 +879,7 @@ func (g *gridTracksOOFInfo) populate(counts trackCounts, tracks []gridTrack) {
 	}
 }
 
-func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed bool) float32 {
-	// Find collapsed range containing index (collapsedTracks is sorted and disjoint).
+func (g *gridTracksOOFInfo) resolveTrackEdgeRef(index int, isStart, isReversed bool) (int, bool) {
 	lo, hi := 0, len(g.collapsedTracks)
 	for lo < hi {
 		mid := lo + (hi-lo)/2
@@ -868,23 +889,89 @@ func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed boo
 			hi = mid
 		}
 	}
-	tr := g.positions[index]
+	resolved := index
 	if lo < len(g.collapsedTracks) {
 		r := g.collapsedTracks[lo]
 		if index >= r.start && index < r.end {
 			if isStart {
 				if r.end < len(g.positions) {
-					tr = g.positions[r.end]
+					resolved = r.end
 				}
 			} else if r.start > 0 {
-				tr = g.positions[r.start-1]
+				resolved = r.start - 1
 			}
 		}
 	}
-	if isStart != isReversed {
-		return tr.start
+	useEnd := !(isStart != isReversed)
+	return resolved, useEnd
+}
+
+func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed bool) float32 {
+	resolved, useEnd := g.resolveTrackEdgeRef(index, isStart, isReversed)
+	tr := g.positions[resolved]
+	if useEnd {
+		return tr.end
 	}
-	return tr.end
+	return tr.start
+}
+
+func (g *gridTracksOOFInfo) mapAbsoluteLineIndex(l optOZLine) (int, bool) {
+	minLine := -int16(g.counts.negativeImplicit)
+	maxLine := int16(g.counts.explicit + g.counts.positiveImplicit)
+	if !l.ok || int16(l.val) < minLine || int16(l.val) > maxLine {
+		return 0, false
+	}
+	idx, ok := l.val.tryIntoTrackVecIndex(g.counts)
+	if !ok {
+		return 0, false
+	}
+	return idx / 2, true
+}
+
+func (g *gridTracksOOFInfo) resolveAbsoluteGridAxisRefs(placement Line[GridPlacement], isReversed bool) [2]gridOOFLineRef {
+	oz := resolveAbsolutelyPositionedGridTracks(lineIntoOriginZero(placement, g.counts.explicit))
+
+	var startRef gridOOFLineRef
+	if idx, ok := g.mapAbsoluteLineIndex(oz.start); ok {
+		switch {
+		case idx < len(g.positions):
+			res, useEnd := g.resolveTrackEdgeRef(idx, true, isReversed)
+			startRef = gridOOFLineRef{fromTrack: true, trackIdx: int32(2*res + 1), useEnd: useEnd}
+		case len(g.positions) > 0:
+			last := len(g.positions) - 1
+			startRef = gridOOFLineRef{fromTrack: true, trackIdx: int32(2*last + 1), useEnd: !isReversed}
+		case g.emptyAxisLine.isSome():
+			startRef = gridOOFLineRef{fromTrack: true, trackIdx: 0, useEnd: false}
+		default:
+			startRef = gridOOFLineRef{fbEnd: isReversed}
+		}
+	} else {
+		startRef = gridOOFLineRef{fbEnd: isReversed}
+	}
+
+	var endRef gridOOFLineRef
+	if rawIdx, ok := g.mapAbsoluteLineIndex(oz.end); ok {
+		switch {
+		case rawIdx > 0 && rawIdx-1 < len(g.positions):
+			res, useEnd := g.resolveTrackEdgeRef(rawIdx-1, false, isReversed)
+			endRef = gridOOFLineRef{fromTrack: true, trackIdx: int32(2*res + 1), useEnd: useEnd}
+		case len(g.positions) > 0:
+			endRef = gridOOFLineRef{fromTrack: true, trackIdx: 1, useEnd: isReversed}
+		case g.emptyAxisLine.isSome():
+			endRef = gridOOFLineRef{fromTrack: true, trackIdx: 0, useEnd: false}
+		default:
+			endRef = gridOOFLineRef{fbEnd: !isReversed}
+		}
+	} else {
+		endRef = gridOOFLineRef{fbEnd: !isReversed}
+	}
+
+	if isReversed {
+		// In RTL, logical start is the physical right edge (startRef);
+		// physical left edge is min(startRef, endRef).
+		return [2]gridOOFLineRef{endRef, startRef}
+	}
+	return [2]gridOOFLineRef{startRef, endRef}
 }
 
 func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
@@ -892,23 +979,10 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 	paddingStart, paddingEnd float32,
 	isReversed bool,
 ) line[float32] {
-	minLine := -int16(g.counts.negativeImplicit)
-	maxLine := int16(g.counts.explicit + g.counts.positiveImplicit)
-
 	oz := resolveAbsolutelyPositionedGridTracks(lineIntoOriginZero(placement, g.counts.explicit))
-	mapIndex := func(l optOZLine) (int, bool) {
-		if !l.ok || int16(l.val) < minLine || int16(l.val) > maxLine {
-			return 0, false
-		}
-		idx, ok := l.val.tryIntoTrackVecIndex(g.counts)
-		if !ok {
-			return 0, false
-		}
-		return idx / 2, true
-	}
 
 	var startPos float32
-	if idx, ok := mapIndex(oz.start); ok {
+	if idx, ok := g.mapAbsoluteLineIndex(oz.start); ok {
 		switch {
 		case idx < len(g.positions):
 			startPos = g.absoluteTrackEdge(idx, true, isReversed)
@@ -937,7 +1011,7 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 	}
 
 	var endPos float32
-	if rawIdx, ok := mapIndex(oz.end); ok {
+	if rawIdx, ok := g.mapAbsoluteLineIndex(oz.end); ok {
 		switch {
 		case rawIdx > 0 && rawIdx-1 < len(g.positions):
 			endPos = g.absoluteTrackEdge(rawIdx-1, false, isReversed)

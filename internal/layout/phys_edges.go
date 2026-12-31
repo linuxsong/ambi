@@ -1,54 +1,74 @@
 package layout
 
-import (
-	"math"
-)
+import "math"
 
 // PhysicalOverflowFlags reports which edges overflow a node's canonical
 // Scrollport and what produced the overflow.
 type PhysicalOverflowFlags uint16
 
 const (
+	// PhysicalOverflowLeft marks continuous overflow past Scrollport.X0.
 	PhysicalOverflowLeft PhysicalOverflowFlags = 1 << iota
+	// PhysicalOverflowRight marks continuous overflow past Scrollport.X1.
 	PhysicalOverflowRight
+	// PhysicalOverflowTop marks continuous overflow past Scrollport.Y0.
 	PhysicalOverflowTop
+	// PhysicalOverflowBottom marks continuous overflow past Scrollport.Y1.
 	PhysicalOverflowBottom
+	// PhysicalOverflowSourceContent marks that the node has real overflow past
+	// its canonical Scrollport.
 	PhysicalOverflowSourceContent
+	// PhysicalOverflowSourceFlexViolation is a node-level orthogonal diagnostic
+	// flag set only when a direct flex item of this node experienced a minimum
+	// constraint violation and contributed to this node's final overflow. It is
+	// never set without final overflow, never propagated to ancestors (which
+	// only receive subtree extent with PhysicalOverflowSourceContent), and
+	// does not affect clipping or scrolling behavior.
 	PhysicalOverflowSourceFlexViolation
 )
 
 // PhysicalOverflow describes a node's scrollable overflow relative to its
-// canonical Scrollport in physical pixels.
+// canonical Scrollport (PaddingBox inset by reserved scrollbar gutters) in
+// physical pixels.
 type PhysicalOverflow struct {
 	// Extent stores non-negative continuous float64 overflow past each
-	// Scrollport edge in physical pixels. Aliased canonical edges yield 0.
+	// Scrollport edge in physical pixels. Certified aliased edges yield 0.
 	Extent Rect[float64]
-	// Bounds stores the snapped viewport-relative union of the Scrollport and
-	// overflowing content in integer physical pixels.
+	// Bounds stores the snapped viewport-relative union of Scrollport and
+	// adjusted overflowing contributions in integer physical pixels.
 	Bounds PhysRect
 	// PixelExtent stores non-negative quantized overflow past each snapped
-	// Scrollport edge in integer physical pixels (saturating at math.MaxInt32).
+	// Scrollport edge in integer physical pixels (derived via int64 diff and
+	// saturated at math.MaxInt32).
 	PixelExtent Rect[int32]
-	// Flags reports the overflowing sides and their source classification.
+	// Flags reports overflowing sides and their source classification.
 	Flags PhysicalOverflowFlags
 	// HasRealOverflow reports whether continuous overflow exceeds zero on any
 	// side.
 	HasRealOverflow bool
 }
 
-// PhysicalGeometry is the authoritative single-edge physical geometry of a
-// node committed by the canonical float64 physical edge plan on rounded
-// Computes (RoundingScale > 0).
+// PhysicalGeometry is the authoritative single-edge physical layout of a node
+// committed by the canonical float64 physical edge plan on rounded Computes
+// (RoundingScale > 0).
+//
+// Containment invariants guaranteed on every valid geometry:
+//
+//	ContentBox ⊆ PaddingBox ⊆ BorderBox
+//	Scrollport ⊆ PaddingBox ⊆ BorderBox
+//
+// ContentBox and Scrollport are derived independently from PaddingBox.
 type PhysicalGeometry struct {
 	// BorderBox is the snapped outer border box in viewport-relative integer
 	// physical pixels.
 	BorderBox PhysRect
-	// PaddingBox is BorderBox inset by BorderWidths (borders only).
+	// PaddingBox is BorderBox boundedly inset by BorderWidths (Q5=A).
 	PaddingBox PhysRect
-	// ContentBox is PaddingBox inset by resolved padding (borders and padding
-	// only; scrollbar gutters are excluded separately in Scrollport).
+	// ContentBox is PaddingBox boundedly inset by resolved padding (borders
+	// and padding only; scrollbar gutters are excluded separately in
+	// Scrollport).
 	ContentBox PhysRect
-	// Scrollport is ContentBox inset by any reserved scrollbar gutter
+	// Scrollport is PaddingBox boundedly inset by any reserved scrollbar gutter
 	// (inline-end for vertical scrolling, bottom for horizontal scrolling).
 	Scrollport PhysRect
 	// BorderWidths holds the quantized integer physical border widths
@@ -58,20 +78,21 @@ type PhysicalGeometry struct {
 	Overflow PhysicalOverflow
 	// RoundingScale is the scale factor used to commit this geometry.
 	RoundingScale float32
-	// Generation is the per-node revision incremented whenever any committed
-	// physical geometry field of this node changes.
+	// Generation is the per-node revision incremented whenever any observable
+	// field of this node's committed geometry changes.
 	Generation uint64
 }
 
 // PhysicalGeometry returns id's committed canonical physical geometry.
-// It returns (zero, false) for invalid, removed, hidden/collapsed, dirty
-// (pending), unrounded (RoundingScale == 0), or coordinate-overflowed nodes.
+// It returns (zero, false) for invalid, removed, hidden/collapsed, unrounded
+// (RoundingScale == 0), coordinate-overflowed nodes, or nodes invalidated by a
+// newer pending mutation on id or any ancestor.
 func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
-	if !t.valid(id) || t.nodes[id].roundScale <= 0 || t.nodes[id].pending || int(id) >= len(t.physGeoms) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physGeoms) {
 		return PhysicalGeometry{}, false
 	}
 	e := &t.physGeoms[id]
-	if !e.valid {
+	if !e.valid || t.hasPendingSince(id, e.commitGen) {
 		return PhysicalGeometry{}, false
 	}
 	return e.geom, true
@@ -87,6 +108,21 @@ func (t *Tree) PhysicalContentBox(id NodeID) (PhysRect, uint64, bool) {
 	return g.ContentBox, g.Generation, true
 }
 
+// hasPendingSince reports whether id or any ancestor has an uncomputed pending
+// mark recorded strictly after refGen.
+func (t *Tree) hasPendingSince(id NodeID, refGen uint64) bool {
+	for p := id; ; {
+		n := &t.nodes[p]
+		if n.pending && (int(p) >= len(t.physPendingGen) || t.physPendingGen[p] > refGen) {
+			return true
+		}
+		if !n.hasParent {
+			return false
+		}
+		p = n.parent
+	}
+}
+
 // edgeID identifies a canonical edge within a single physical commit pass.
 // Zero is reserved as the invalid sentinel.
 type edgeID uint32
@@ -97,10 +133,6 @@ const invalidEdgeID edgeID = 0
 // RoundingOrigin. Its exact physical pixel position is:
 //
 //	(origin + logic) * scale + phys
-//
-// Keeping logic (logical pixels) and phys (physical pixels, notably exact Q5=A
-// integer border widths and fractional residuals) separate avoids
-// phys -> phys/scale -> *scale round-trip drift at fractional DPIs.
 type physCoord struct {
 	logic float64
 	phys  float64
@@ -154,9 +186,7 @@ func (p *physEdgePlan) reset(buf []edgeRecord, origin Point[float32], scale floa
 	p.scale = float64(scale)
 }
 
-func (p *physEdgePlan) alias(id edgeID) edgeID {
-	return id
-}
+func (p *physEdgePlan) alias(id edgeID) edgeID { return id }
 
 func quantizePhysEdge(c physCoord, origin, scale float64) (int32, bool) {
 	intPhys := math.Trunc(c.phys)
@@ -169,6 +199,22 @@ func quantizePhysEdge(c physCoord, origin, scale float64) (int32, bool) {
 	return int32(r), false
 }
 
+// quantizeGutterThickness snaps a positive scrollbar gutter width to an integer
+// physical pixel thickness symmetrically for LTR and RTL scrollports.
+func quantizeGutterThickness(g float32, scale float64) int64 {
+	if !(g > 0) {
+		return 0
+	}
+	r := math.Floor(float64(g)*scale + 0.5)
+	if math.IsNaN(r) || math.IsInf(r, 0) || r <= 0 {
+		return 0
+	}
+	if r > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int64(r)
+}
+
 func (p *physEdgePlan) newEdge(c physCoord, origin float64) edgeID {
 	px, ovf := quantizePhysEdge(c, origin, p.scale)
 	id := edgeID(len(p.edges))
@@ -179,27 +225,16 @@ func (p *physEdgePlan) newEdge(c physCoord, origin float64) edgeID {
 func (p *physEdgePlan) newX(c physCoord) edgeID { return p.newEdge(c, p.originX) }
 func (p *physEdgePlan) newY(c physCoord) edgeID { return p.newEdge(c, p.originY) }
 
-func (p *physEdgePlan) addX(base edgeID, dLogic, dPhys float64) edgeID {
-	if dLogic == 0 && dPhys == 0 {
-		return p.alias(base)
-	}
-	bc := p.edges[base].coord
-	return p.newX(physCoord{logic: bc.logic + dLogic, phys: bc.phys + dPhys})
-}
-
-func (p *physEdgePlan) addY(base edgeID, dLogic, dPhys float64) edgeID {
-	if dLogic == 0 && dPhys == 0 {
-		return p.alias(base)
-	}
-	bc := p.edges[base].coord
-	return p.newY(physCoord{logic: bc.logic + dLogic, phys: bc.phys + dPhys})
-}
-
 func (p *physEdgePlan) addAxis(base edgeID, axis absoluteAxis, dLogic, dPhys float64) edgeID {
-	if axis == absoluteAxisHorizontal {
-		return p.addX(base, dLogic, dPhys)
+	if dLogic == 0 && dPhys == 0 {
+		return p.alias(base)
 	}
-	return p.addY(base, dLogic, dPhys)
+	bc := p.edges[base].coord
+	c := physCoord{logic: bc.logic + dLogic, phys: bc.phys + dPhys}
+	if axis == absoluteAxisHorizontal {
+		return p.newX(c)
+	}
+	return p.newY(c)
 }
 
 func (p *physEdgePlan) spanBetween(lo, hi edgeID) physSpan {
@@ -217,11 +252,50 @@ func (p *physEdgePlan) diffPhys(hi, lo edgeID) float64 {
 	return (b.logic-a.logic)*p.scale + (b.phys - a.phys)
 }
 
-func (p *physEdgePlan) coordLess(a, b edgeID) bool {
-	if a == b {
-		return false
+// insetAxis implements bounded inner-box derivation:
+//
+//	L  = max(0, hi - lo)
+//	s' = clamp(s, 0, L)
+//	e' = clamp(e, 0, L - s')
+//	return [lo + s', lo + L - e']
+//
+// Preserves exact alias edgeIDs for zero insets and guarantees result ⊆ [lo, hi].
+func (p *physEdgePlan) insetAxis(lo, hi edgeID, axis absoluteAxis, sLogic, sPhys, eLogic, ePhys float64) (edgeID, edgeID) {
+	if p.edges[lo].overflow || p.edges[hi].overflow {
+		return lo, hi
 	}
-	return p.diffPhys(a, b) < 0
+	lPhys := max(0.0, p.diffPhys(hi, lo))
+	sRaw := sLogic*p.scale + sPhys
+	eRaw := eLogic*p.scale + ePhys
+
+	var outLo edgeID
+	var sClamped float64
+	switch {
+	case sRaw <= 0:
+		outLo = p.alias(lo)
+	case sRaw >= lPhys:
+		outLo = p.addAxis(lo, axis, 0, lPhys)
+		sClamped = lPhys
+	default:
+		outLo = p.addAxis(lo, axis, sLogic, sPhys)
+		sClamped = sRaw
+	}
+
+	rem := max(0.0, lPhys-sClamped)
+	var outHi edgeID
+	switch {
+	case eRaw <= 0:
+		if p.diffPhys(hi, lo) <= 0 {
+			outHi = p.alias(outLo)
+		} else {
+			outHi = p.alias(hi)
+		}
+	case eRaw >= rem:
+		outHi = p.alias(outLo)
+	default:
+		outHi = p.addAxis(hi, axis, -eLogic, -ePhys)
+	}
+	return outLo, outHi
 }
 
 func (p *physEdgePlan) boxRect(b physBox) (PhysRect, bool) {
@@ -237,29 +311,27 @@ func (p *physEdgePlan) boxRect(b physBox) (PhysRect, bool) {
 	return PhysRect{X0: ex0.pixel, Y0: ey0.pixel, X1: ex1.pixel, Y1: ey1.pixel}, true
 }
 
-func (p *physEdgePlan) clampAxisPair(lo, hi edgeID, axis absoluteAxis) edgeID {
-	_ = axis
-	if p.edges[lo].overflow || p.edges[hi].overflow {
-		return hi
-	}
-	if p.coordLess(hi, lo) || p.edges[hi].pixel < p.edges[lo].pixel {
-		return p.alias(lo)
-	}
-	return hi
+// clampPhysRectInside enforces pixel-level containment inner ⊆ outer after
+// rounding when fractional-DPI ties produce a 1-px inversion on tiny boxes.
+func clampPhysRectInside(inner, outer PhysRect) PhysRect {
+	x0 := min(max(inner.X0, outer.X0), outer.X1)
+	y0 := min(max(inner.Y0, outer.Y0), outer.Y1)
+	x1 := max(min(inner.X1, outer.X1), x0)
+	y1 := max(min(inner.Y1, outer.Y1), y0)
+	return PhysRect{X0: x0, Y0: y0, X1: x1, Y1: y1}
 }
 
 type physAxisExtents struct {
-	hasX, hasY bool
-	minX, maxX physCoord
-	minY, maxY physCoord
-	// When an extent equals the owning node's border-box edge, track it so
-	// clean fits compare as exact zero even when a subtree commit is skipped.
+	hasX, hasY               bool
+	minX, maxX               physCoord
+	minY, maxY               physCoord
 	minXFromBox, maxXFromBox bool
 	minYFromBox, maxYFromBox bool
 }
 
 type physGeomEntry struct {
 	geom         PhysicalGeometry
+	commitGen    uint64
 	valid        bool
 	committed    bool
 	lastBox      [4]physCoord
@@ -285,6 +357,18 @@ func physGeomPayloadEq(a, b PhysicalGeometry) bool {
 		math.Float64bits(a.Overflow.Extent.Bottom) == math.Float64bits(b.Overflow.Extent.Bottom)
 }
 
+// physGeomObservableEq compares only caller-visible geometry fields (excluding
+// internal replay cache keys such as lastOrigin).
+func physGeomObservableEq(a, b physGeomEntry) bool {
+	if a.valid != b.valid {
+		return false
+	}
+	if !a.valid {
+		return true
+	}
+	return physGeomPayloadEq(a.geom, b.geom)
+}
+
 func physExtentsBitEq(a, b physAxisExtents) bool {
 	return a.hasX == b.hasX && a.hasY == b.hasY &&
 		a.minXFromBox == b.minXFromBox && a.maxXFromBox == b.maxXFromBox &&
@@ -293,7 +377,9 @@ func physExtentsBitEq(a, b physAxisExtents) bool {
 		a.minY.bitEq(b.minY) && a.maxY.bitEq(b.maxY)
 }
 
-func physGeomEntryEq(a, b physGeomEntry) bool {
+// physGeomCacheKeyEq compares both observable geometry and subtree-skip replay
+// keys (including lastOrigin and lastOverflow).
+func physGeomCacheKeyEq(a, b physGeomEntry) bool {
 	return a.valid == b.valid &&
 		a.committed == b.committed &&
 		a.lastScale == b.lastScale &&
@@ -322,20 +408,114 @@ const (
 	physPlanGrid
 )
 
+// physSizeKind is emitted directly by the solver branch that produced a size
+// (never inferred retroactively from the final float32 value).
 type physSizeKind uint8
 
 const (
-	physSizeTarget physSizeKind = iota
+	physSizeTargetLiteral physSizeKind = iota
 	physSizeExactBorderBox
 	physSizeExactContentBox
-	physSizePercent
-	physSizePaddingBorder
+	physSizeFrozenPercent
+	physSizeCertifiedPaddingBorder
 )
 
-type physSizeSpec struct {
+type physSizeDecision struct {
 	kind    physSizeKind
-	value   float32 // target size, exact logical length, or percentage factor
+	value   float32
 	percent float32
+}
+
+func evalPhysSizeDecision(d physSizeDecision, parentInner physSpan, padSum float64, physBorderSum int64) physSpan {
+	switch d.kind {
+	case physSizeExactBorderBox:
+		return physSpan{logic: float64(d.value)}
+	case physSizeExactContentBox:
+		return physSpan{logic: float64(d.value), phys: float64(physBorderSum)}
+	case physSizeFrozenPercent:
+		return parentInner.scaleBy(float64(d.percent))
+	case physSizeCertifiedPaddingBorder:
+		return physSpan{logic: padSum, phys: float64(physBorderSum)}
+	default:
+		return physSpan{logic: float64(d.value)}
+	}
+}
+
+func makePhysSizeDecision(dim Dimension, boxSizing BoxSizing, actual, padSum float32, ctx optF32, pbFloor, modified bool) physSizeDecision {
+	if pbFloor {
+		return physSizeDecision{kind: physSizeCertifiedPaddingBorder, value: actual}
+	}
+	if modified {
+		return physSizeDecision{kind: physSizeTargetLiteral, value: actual}
+	}
+	switch dim.Kind {
+	case DimLength:
+		if boxSizing == ContentBox {
+			return physSizeDecision{kind: physSizeExactContentBox, value: dim.Value + padSum}
+		}
+		return physSizeDecision{kind: physSizeExactBorderBox, value: dim.Value}
+	case DimPercent:
+		if boxSizing == BorderBox && ctx.isSome() {
+			return physSizeDecision{kind: physSizeFrozenPercent, value: actual, percent: dim.Value}
+		}
+	default:
+	}
+	return physSizeDecision{kind: physSizeTargetLiteral, value: actual}
+}
+
+func borderSumH(b Rect[int32]) int64 { return int64(b.Left) + int64(b.Right) }
+func borderSumV(b Rect[int32]) int64 { return int64(b.Top) + int64(b.Bottom) }
+
+// gridOOFLineRef freezes a Grid OOF positioning-area edge to either a resolved
+// track edge or a container Scrollport fallback edge.
+type gridOOFLineRef struct {
+	fromTrack bool
+	useEnd    bool
+	trackIdx  int32
+	fbEnd     bool
+}
+
+type oofAxisMode uint8
+
+const (
+	oofModeStatic oofAxisMode = iota
+	oofModeStartOnly
+	oofModeEndOnly
+	oofModeBothStretch
+	oofModeBothAutoMargin
+	oofModeBothAlignIMCB
+	oofModeBothAlignLimit
+)
+
+// oofAxisDecision records the exact solver branch chosen for one axis of an
+// out-of-flow box so physical projection never re-evaluates CSS rules.
+type oofAxisDecision struct {
+	mode          oofAxisMode
+	imcbCollapsed bool
+	collapseStart bool
+	alignEdge     axisStaticEdge
+	clampLimit    bool
+	staticOffset  float32
+	insetStart    optF32
+	insetEnd      optF32
+	marginStart   optF32
+	marginEnd     optF32
+	size          physSizeDecision
+	limitUnbStart bool
+	limitUnbEnd   bool
+	isInline      bool
+	reversed      bool
+}
+
+type physOOFPlan struct {
+	node       NodeID
+	isGrid     bool
+	colRefs    [2]gridOOFLineRef
+	rowRefs    [2]gridOOFLineRef
+	x          oofAxisDecision
+	y          oofAxisDecision
+	padding    Rect[float32]
+	physBorder Rect[int32]
 }
 
 type physRootSpec struct {
@@ -344,8 +524,8 @@ type physRootSpec struct {
 	icbSize     Size[float32]
 	oof         physOOFPlan
 	location    Point[float32]
-	widthSpec   physSizeSpec
-	heightSpec  physSizeSpec
+	width       physSizeDecision
+	height      physSizeDecision
 	padding     Rect[float32]
 	physBorder  Rect[int32]
 	isRTL       bool
@@ -353,7 +533,7 @@ type physRootSpec struct {
 	hasAvailW   bool
 	availHeight optF32
 	hasAvailH   bool
-	relInset    Point[float32]
+	relInsetX   float32
 }
 
 type physNodePlan struct {
@@ -361,45 +541,39 @@ type physNodePlan struct {
 	valid           bool
 	dirty           bool
 	subtreeDirty    bool
+	answerRev       uint64
+	roundScale      float32
 	padding         Rect[float32]
 	physBorder      Rect[int32]
 	scrollbarGutter Point[float32]
 	overflow        Point[Overflow]
 	isRTL           bool
+	tailPadClosesX  bool
+	tailPadClosesY  bool
+	pbFloorW        bool
+	pbFloorH        bool
 	// Leaf payload.
-	measuredSize   Size[float32]
-	widthFitsKnown bool
-	heightFitsKwn  bool
+	measuredSize     Size[float32]
+	contentFitsFlowX bool
+	contentFitsFlowY bool
 	// Container index into Tree.physContainers (-1 when unused).
 	containerIdx int32
 }
 
 type physContainerPlan struct {
 	// Flex payload.
-	dir               FlexDirection
-	isWrap            bool
-	isWrapReverse     bool
-	justifyContent    AlignContent
-	alignContent      AlignContent
-	gap               Size[float32]
-	crossDefinite     bool
-	isScrollContainer bool
-	flexLines         []physFlexLine
-	flexItems         []physFlexItem
+	dir           FlexDirection
+	isWrapReverse bool
+	justify       AlignContent
+	crossDefinite bool
+	flexLines     []physFlexLine
+	flexItems     []physFlexItem
 	// Grid payload.
-	gridColCounts      trackCounts
-	gridRowCounts      trackCounts
-	gridJustifyContent AlignContent
-	gridAlignContent   AlignContent
-	gridColFreeSpace   float32
-	gridRowFreeSpace   float32
-	gridColEmptyOffset float32
-	gridRowEmptyOffset float32
-	gridColNumTracks   int
-	gridRowNumTracks   int
-	gridCols           []physTrackPlan
-	gridRows           []physTrackPlan
-	gridItems          []physGridItemPlan
+	gridColAxis physGridAxisPlan
+	gridRowAxis physGridAxisPlan
+	gridCols    []physTrackPlan
+	gridRows    []physTrackPlan
+	gridItems   []physGridItemPlan
 	// Shared out-of-flow payload.
 	oofItems []physOOFPlan
 }
@@ -412,44 +586,40 @@ type physFlexLine struct {
 	gapMain         float32
 	freeSpace       float32
 	autoMarginCount int
-	autoMarginValue float32
 	closedFree      bool
 	isGrowing       bool
 	isShrinking     bool
 	hadMinViolation bool
-	hadMaxViolation bool
 	factorSum       float64
 	scaledShrinkSum float64
 }
 
 type physFlexItem struct {
-	node            NodeID
-	padding         Rect[float32]
-	physBorder      Rect[int32]
-	margin          Rect[float32]
-	marginIsAuto    Rect[bool]
-	relInset        Size[float32]
-	flexBasis       float32
-	innerFlexBasis  float32
-	flexGrow        float32
-	flexShrink      float32
-	targetMain      float32
-	targetCross     float32
-	minMain         float32
-	maxMain         float32
-	hasMinMain      bool
-	hasMaxMain      bool
-	minMainIsPB     bool
-	mainSpec        physSizeSpec
-	crossSpec       physSizeSpec
-	offsetMain      float32
-	offsetCross     float32
-	isStretched     bool
-	finalPassFree   bool
-	hadMinViolation bool
-	hadMaxViolation bool
-	overflow        Point[Overflow]
-	reverseInline   bool
+	node           NodeID
+	padding        Rect[float32]
+	physBorder     Rect[int32]
+	margin         Rect[float32]
+	marginIsAuto   Rect[bool]
+	relInset       Size[float32]
+	flexBasis      float32
+	innerFlexBasis float32
+	flexGrow       float32
+	flexShrink     float32
+	mainDec        physSizeDecision
+	crossDec       physSizeDecision
+	offsetMain     float32
+	offsetCross    float32
+	stretchCross   bool
+	finalPassFree  bool
+}
+
+type physGridAxisPlan struct {
+	align           AlignContent
+	freeSpace       float32
+	emptyOffset     float32
+	numNonCollapsed int
+	closedFr        bool
+	freeFactorSum   float64
 }
 
 type physTrackPlan struct {
@@ -463,53 +633,81 @@ type physTrackPlan struct {
 }
 
 type physGridItemPlan struct {
-	node           NodeID
-	padding        Rect[float32]
-	physBorder     Rect[int32]
-	margin         Rect[optF32]
-	colIndexes     line[uint16]
-	rowIndexes     line[uint16]
-	horizAlign     AlignItems
-	vertAlign      AlignItems
-	widthSpec      physSizeSpec
-	heightSpec     physSizeSpec
-	stretchX       bool
-	stretchY       bool
-	targetSize     Size[float32]
-	baselineShim   float32
-	relInset       Point[float32]
-	overflow       Point[Overflow]
-	reverseInline  bool
-	isBaselineItem bool
+	node         NodeID
+	padding      Rect[float32]
+	physBorder   Rect[int32]
+	margin       Rect[optF32]
+	colIndexes   line[uint16]
+	rowIndexes   line[uint16]
+	horizAlign   AlignItems
+	vertAlign    AlignItems
+	widthDec     physSizeDecision
+	heightDec    physSizeDecision
+	stretchX     bool
+	stretchY     bool
+	baselineShim float32
+	relInset     Point[float32]
 }
 
-type physOOFPlan struct {
-	node           NodeID
-	isGrid         bool
-	gridRow        Line[GridPlacement]
-	gridColumn     Line[GridPlacement]
-	inset          Rect[optF32]
-	margin         Rect[optF32]
-	size           Size[float32]
-	widthSpec      physSizeSpec
-	heightSpec     physSizeSpec
-	stretchX       bool
-	stretchY       bool
-	staticPosition Point[axisStaticPosition]
-	justifySelf    AlignItems
-	alignSelf      AlignItems
-	isScrollX      bool
-	isScrollY      bool
-	isRTL          bool
-	overflow       Point[Overflow]
-	reverseInline  bool
+// physStageFrame tracks staged recipe state written during one PerformLayout
+// invocation before atomic publication at cache.store.
+type physStageFrame struct {
+	kind             physPlanKind
+	hasPlan          bool
+	padding          Rect[float32]
+	physBorder       Rect[int32]
+	scrollbarGutter  Point[float32]
+	overflow         Point[Overflow]
+	isRTL            bool
+	tailPadClosesX   bool
+	tailPadClosesY   bool
+	pbFloorW         bool
+	pbFloorH         bool
+	measuredSize     Size[float32]
+	contentFitsFlowX bool
+	contentFitsFlowY bool
+	dir              FlexDirection
+	isWrapReverse    bool
+	justify          AlignContent
+	crossDefinite    bool
+	gridColAxis      physGridAxisPlan
+	gridRowAxis      physGridAxisPlan
+	flexLineStart    int
+	flexItemStart    int
+	gridColStart     int
+	gridRowStart     int
+	gridItemStart    int
+	oofStart         int
 }
 
-// physOverflowAcc accumulates continuous physical extents against a node's
-// Scrollport (and inner padding-box scrollport for OOF children).
+type physStageBuffers struct {
+	flexLines []physFlexLine
+	flexItems []physFlexItem
+	gridCols  []physTrackPlan
+	gridRows  []physTrackPlan
+	gridItems []physGridItemPlan
+	oofItems  []physOOFPlan
+}
+
+func (s *physStageBuffers) reset() {
+	s.flexLines = s.flexLines[:0]
+	s.flexItems = s.flexItems[:0]
+	s.gridCols = s.gridCols[:0]
+	s.gridRows = s.gridRows[:0]
+	s.gridItems = s.gridItems[:0]
+	s.oofItems = s.oofItems[:0]
+}
+
+// physOverflowAcc accumulates unique adjusted contributions against Scrollport.
 type physOverflowAcc struct {
 	scrollport    physBox
-	scrollInner   physBox
+	flowBox       physBox
+	isScroll      bool
+	isRTL         bool
+	tailPadX      float32
+	tailPadBottom float32
+	tailClosesX   bool
+	tailClosesY   bool
 	minX          physCoord
 	maxX          physCoord
 	minY          physCoord
@@ -526,13 +724,8 @@ type physOverflowAcc struct {
 	childMaxX     physCoord
 	childMinY     physCoord
 	childMaxY     physCoord
-	childMinXEdge edgeID
-	childMaxXEdge edgeID
-	childMinYEdge edgeID
-	childMaxYEdge edgeID
 	childHasX     bool
 	childHasY     bool
-	// Track child overflow relative to scrollport (in-flow) vs scrollInner (OOF).
 	leftOvf       float64
 	rightOvf      float64
 	topOvf        float64
@@ -540,10 +733,21 @@ type physOverflowAcc struct {
 	flexViolation bool
 }
 
-func (a *physOverflowAcc) init(p *physEdgePlan, sp, scrollInner physBox) {
+func (a *physOverflowAcc) init(p *physEdgePlan, plan *physNodePlan, sp, flowBox physBox) {
+	isScroll := plan.overflow.X.isScrollContainer() || plan.overflow.Y.isScrollContainer()
+	tailPadX := plan.padding.Right
+	if plan.isRTL {
+		tailPadX = plan.padding.Left
+	}
 	*a = physOverflowAcc{
 		scrollport:    sp,
-		scrollInner:   scrollInner,
+		flowBox:       flowBox,
+		isScroll:      isScroll,
+		isRTL:         plan.isRTL,
+		tailPadX:      tailPadX,
+		tailPadBottom: plan.padding.Bottom,
+		tailClosesX:   plan.tailPadClosesX,
+		tailClosesY:   plan.tailPadClosesY,
 		minX:          p.edges[sp.x0].coord,
 		maxX:          p.edges[sp.x1].coord,
 		minY:          p.edges[sp.y0].coord,
@@ -556,14 +760,6 @@ func (a *physOverflowAcc) init(p *physEdgePlan, sp, scrollInner physBox) {
 		maxXFromSP:    true,
 		minYFromSP:    true,
 		maxYFromSP:    true,
-		childMinX:     p.edges[sp.x0].coord,
-		childMaxX:     p.edges[sp.x1].coord,
-		childMinY:     p.edges[sp.y0].coord,
-		childMaxY:     p.edges[sp.y1].coord,
-		childMinXEdge: sp.x0,
-		childMaxXEdge: sp.x1,
-		childMinYEdge: sp.y0,
-		childMaxYEdge: sp.y1,
 	}
 }
 
@@ -572,19 +768,19 @@ func (a *physOverflowAcc) foldEdgeMin(p *physEdgePlan, refEdge edgeID, refCoord 
 		return
 	}
 	diff := (refCoord.logic-candCoord.logic)*p.scale + (refCoord.phys - candCoord.phys)
-	if diff > 0 {
-		if diff > *cur {
-			*cur = diff
-		}
-		if candEdge != invalidEdgeID && candEdge == *boxMinEdge {
-			return
-		}
-		bDiff := (boxMin.logic-candCoord.logic)*p.scale + (boxMin.phys - candCoord.phys)
-		if bDiff > 0 {
-			*boxMin = candCoord
-			*boxMinEdge = candEdge
-			*fromSP = false
-		}
+	if diff <= 0 {
+		return
+	}
+	if diff > *cur {
+		*cur = diff
+	}
+	if candEdge != invalidEdgeID && candEdge == *boxMinEdge {
+		return
+	}
+	if (boxMin.logic-candCoord.logic)*p.scale+(boxMin.phys-candCoord.phys) > 0 {
+		*boxMin = candCoord
+		*boxMinEdge = candEdge
+		*fromSP = false
 	}
 }
 
@@ -593,27 +789,27 @@ func (a *physOverflowAcc) foldEdgeMax(p *physEdgePlan, refEdge edgeID, refCoord 
 		return
 	}
 	diff := (candCoord.logic-refCoord.logic)*p.scale + (candCoord.phys - refCoord.phys)
-	if diff > 0 {
-		if diff > *cur {
-			*cur = diff
-		}
-		if candEdge != invalidEdgeID && candEdge == *boxMaxEdge {
-			return
-		}
-		bDiff := (candCoord.logic-boxMax.logic)*p.scale + (candCoord.phys - boxMax.phys)
-		if bDiff > 0 {
-			*boxMax = candCoord
-			*boxMaxEdge = candEdge
-			*fromSP = false
-		}
+	if diff <= 0 {
+		return
+	}
+	if diff > *cur {
+		*cur = diff
+	}
+	if candEdge != invalidEdgeID && candEdge == *boxMaxEdge {
+		return
+	}
+	if (candCoord.logic-boxMax.logic)*p.scale+(candCoord.phys-boxMax.phys) > 0 {
+		*boxMax = candCoord
+		*boxMaxEdge = candEdge
+		*fromSP = false
 	}
 }
 
+// foldChild computes one adjusted contribution (adding the writing-direction
+// end padding once for in-flow children of scroll containers, and using the
+// solver TailPadClosesScrollport certificate to alias full-span ends to
+// Scrollport) and updates Extent, Bounds, and propagated child extents from it.
 func (a *physOverflowAcc) foldChild(p *physEdgePlan, childBox physBox, childExt physAxisExtents, isOOF bool) {
-	ref := a.scrollport
-	if isOOF {
-		ref = a.scrollInner
-	}
 	if childExt.hasX {
 		minC, maxC := childExt.minX, childExt.maxX
 		minE, maxE := invalidEdgeID, invalidEdgeID
@@ -625,20 +821,15 @@ func (a *physOverflowAcc) foldChild(p *physEdgePlan, childBox physBox, childExt 
 			maxE = childBox.x1
 			maxC = p.edges[childBox.x1].coord
 		}
-		a.foldEdgeMin(p, ref.x0, p.edges[ref.x0].coord, minE, minC, &a.leftOvf, &a.minX, &a.minXEdge, &a.minXFromSP)
-		a.foldEdgeMax(p, ref.x1, p.edges[ref.x1].coord, maxE, maxC, &a.rightOvf, &a.maxX, &a.maxXEdge, &a.maxXFromSP)
-		if !a.childHasX {
-			a.childHasX = true
-			a.childMinX, a.childMinXEdge = minC, minE
-			a.childMaxX, a.childMaxXEdge = maxC, maxE
-		} else {
-			if (a.childMinX.logic-minC.logic)*p.scale+(a.childMinX.phys-minC.phys) > 0 {
-				a.childMinX, a.childMinXEdge = minC, minE
-			}
-			if (maxC.logic-a.childMaxX.logic)*p.scale+(maxC.phys-a.childMaxX.phys) > 0 {
-				a.childMaxX, a.childMaxXEdge = maxC, maxE
-			}
+		a.updatePropagatedX(p.scale, minC, maxC)
+
+		adjMinE, adjMinC := minE, minC
+		adjMaxE, adjMaxC := maxE, maxC
+		if a.isScroll && !isOOF {
+			adjMinE, adjMinC, adjMaxE, adjMaxC = a.adjustScrollEndX(p, minE, minC, maxE, maxC)
 		}
+		a.foldEdgeMin(p, a.scrollport.x0, p.edges[a.scrollport.x0].coord, adjMinE, adjMinC, &a.leftOvf, &a.minX, &a.minXEdge, &a.minXFromSP)
+		a.foldEdgeMax(p, a.scrollport.x1, p.edges[a.scrollport.x1].coord, adjMaxE, adjMaxC, &a.rightOvf, &a.maxX, &a.maxXEdge, &a.maxXFromSP)
 	}
 	if childExt.hasY {
 		minC, maxC := childExt.minY, childExt.maxY
@@ -651,30 +842,108 @@ func (a *physOverflowAcc) foldChild(p *physEdgePlan, childBox physBox, childExt 
 			maxE = childBox.y1
 			maxC = p.edges[childBox.y1].coord
 		}
-		a.foldEdgeMin(p, ref.y0, p.edges[ref.y0].coord, minE, minC, &a.topOvf, &a.minY, &a.minYEdge, &a.minYFromSP)
-		a.foldEdgeMax(p, ref.y1, p.edges[ref.y1].coord, maxE, maxC, &a.bottomOvf, &a.maxY, &a.maxYEdge, &a.maxYFromSP)
-		if !a.childHasY {
-			a.childHasY = true
-			a.childMinY, a.childMinYEdge = minC, minE
-			a.childMaxY, a.childMaxYEdge = maxC, maxE
-		} else {
-			if (a.childMinY.logic-minC.logic)*p.scale+(a.childMinY.phys-minC.phys) > 0 {
-				a.childMinY, a.childMinYEdge = minC, minE
-			}
-			if (maxC.logic-a.childMaxY.logic)*p.scale+(maxC.phys-a.childMaxY.phys) > 0 {
-				a.childMaxY, a.childMaxYEdge = maxC, maxE
-			}
+		a.updatePropagatedY(p.scale, minC, maxC)
+
+		adjMaxE, adjMaxC := maxE, maxC
+		if a.isScroll && !isOOF {
+			adjMaxE, adjMaxC = a.adjustScrollEndY(p, maxE, maxC)
 		}
+		a.foldEdgeMin(p, a.scrollport.y0, p.edges[a.scrollport.y0].coord, minE, minC, &a.topOvf, &a.minY, &a.minYEdge, &a.minYFromSP)
+		a.foldEdgeMax(p, a.scrollport.y1, p.edges[a.scrollport.y1].coord, adjMaxE, adjMaxC, &a.bottomOvf, &a.maxY, &a.maxYEdge, &a.maxYFromSP)
 	}
 }
 
+func (a *physOverflowAcc) adjustScrollEndX(p *physEdgePlan, minE edgeID, minC physCoord, maxE edgeID, maxC physCoord) (edgeID, physCoord, edgeID, physCoord) {
+	if a.isRTL {
+		if a.tailClosesX && minE != invalidEdgeID && minE == a.flowBox.x0 {
+			return p.alias(a.scrollport.x0), p.edges[a.scrollport.x0].coord, maxE, maxC
+		}
+		if a.tailPadX != 0 {
+			return invalidEdgeID, physCoord{logic: minC.logic - float64(a.tailPadX), phys: minC.phys}, maxE, maxC
+		}
+		return minE, minC, maxE, maxC
+	}
+	if a.tailClosesX && maxE != invalidEdgeID && maxE == a.flowBox.x1 {
+		return minE, minC, p.alias(a.scrollport.x1), p.edges[a.scrollport.x1].coord
+	}
+	if a.tailPadX != 0 {
+		return minE, minC, invalidEdgeID, physCoord{logic: maxC.logic + float64(a.tailPadX), phys: maxC.phys}
+	}
+	return minE, minC, maxE, maxC
+}
+
+func (a *physOverflowAcc) adjustScrollEndY(p *physEdgePlan, maxE edgeID, maxC physCoord) (edgeID, physCoord) {
+	if a.tailClosesY && maxE != invalidEdgeID && maxE == a.flowBox.y1 {
+		return p.alias(a.scrollport.y1), p.edges[a.scrollport.y1].coord
+	}
+	if a.tailPadBottom != 0 {
+		return invalidEdgeID, physCoord{logic: maxC.logic + float64(a.tailPadBottom), phys: maxC.phys}
+	}
+	return maxE, maxC
+}
+
+func (a *physOverflowAcc) updatePropagatedX(scale float64, minC, maxC physCoord) {
+	if !a.childHasX {
+		a.childHasX = true
+		a.childMinX, a.childMaxX = minC, maxC
+		return
+	}
+	if (a.childMinX.logic-minC.logic)*scale+(a.childMinX.phys-minC.phys) > 0 {
+		a.childMinX = minC
+	}
+	if (maxC.logic-a.childMaxX.logic)*scale+(maxC.phys-a.childMaxX.phys) > 0 {
+		a.childMaxX = maxC
+	}
+}
+
+func (a *physOverflowAcc) updatePropagatedY(scale float64, minC, maxC physCoord) {
+	if !a.childHasY {
+		a.childHasY = true
+		a.childMinY, a.childMaxY = minC, maxC
+		return
+	}
+	if (a.childMinY.logic-minC.logic)*scale+(a.childMinY.phys-minC.phys) > 0 {
+		a.childMinY = minC
+	}
+	if (maxC.logic-a.childMaxY.logic)*scale+(maxC.phys-a.childMaxY.phys) > 0 {
+		a.childMaxY = maxC
+	}
+}
+
+func expandBoundEdge(base int32, fromSP bool, coord physCoord, origin, scale float64, isMax bool) int32 {
+	if fromSP {
+		return base
+	}
+	px, over := quantizePhysEdge(coord, origin, scale)
+	if over {
+		if isMax && coord.toPhys(origin, scale) > 0 {
+			return math.MaxInt32
+		}
+		if !isMax && coord.toPhys(origin, scale) < 0 {
+			return math.MinInt32
+		}
+		return base
+	}
+	if (isMax && px > base) || (!isMax && px < base) {
+		return px
+	}
+	return base
+}
+
+func satNonNegDiff(hi, lo int32) int32 {
+	d := int64(hi) - int64(lo)
+	if d <= 0 {
+		return 0
+	}
+	if d > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(d)
+}
+
 func (a *physOverflowAcc) build(p *physEdgePlan, borderBox physBox, overflow Point[Overflow], spRect PhysRect, spValid bool) (PhysicalOverflow, physAxisExtents) {
-	var ovf PhysicalOverflow
-	ovf.Extent = Rect[float64]{
-		Left:   a.leftOvf,
-		Right:  a.rightOvf,
-		Top:    a.topOvf,
-		Bottom: a.bottomOvf,
+	ovf := PhysicalOverflow{
+		Extent: Rect[float64]{Left: a.leftOvf, Right: a.rightOvf, Top: a.topOvf, Bottom: a.bottomOvf},
 	}
 	if a.leftOvf > 0 {
 		ovf.Flags |= PhysicalOverflowLeft
@@ -697,51 +966,10 @@ func (a *physOverflowAcc) build(p *physEdgePlan, borderBox physBox, overflow Poi
 	}
 
 	if spValid {
-		// Compute snapped bounds and non-negative integer pixel extents.
-		bx0 := spRect.X0
-		if !a.minXFromSP {
-			px, over := quantizePhysEdge(a.minX, p.originX, p.scale)
-			if over {
-				if a.minX.toPhys(p.originX, p.scale) < 0 {
-					bx0 = math.MinInt32
-				}
-			} else if px < bx0 {
-				bx0 = px
-			}
-		}
-		bx1 := spRect.X1
-		if !a.maxXFromSP {
-			px, over := quantizePhysEdge(a.maxX, p.originX, p.scale)
-			if over {
-				if a.maxX.toPhys(p.originX, p.scale) > 0 {
-					bx1 = math.MaxInt32
-				}
-			} else if px > bx1 {
-				bx1 = px
-			}
-		}
-		by0 := spRect.Y0
-		if !a.minYFromSP {
-			px, over := quantizePhysEdge(a.minY, p.originY, p.scale)
-			if over {
-				if a.minY.toPhys(p.originY, p.scale) < 0 {
-					by0 = math.MinInt32
-				}
-			} else if px < by0 {
-				by0 = px
-			}
-		}
-		by1 := spRect.Y1
-		if !a.maxYFromSP {
-			px, over := quantizePhysEdge(a.maxY, p.originY, p.scale)
-			if over {
-				if a.maxY.toPhys(p.originY, p.scale) > 0 {
-					by1 = math.MaxInt32
-				}
-			} else if px > by1 {
-				by1 = px
-			}
-		}
+		bx0 := expandBoundEdge(spRect.X0, a.minXFromSP, a.minX, p.originX, p.scale, false)
+		bx1 := expandBoundEdge(spRect.X1, a.maxXFromSP, a.maxX, p.originX, p.scale, true)
+		by0 := expandBoundEdge(spRect.Y0, a.minYFromSP, a.minY, p.originY, p.scale, false)
+		by1 := expandBoundEdge(spRect.Y1, a.maxYFromSP, a.maxY, p.originY, p.scale, true)
 		ovf.Bounds = PhysRect{X0: bx0, Y0: by0, X1: bx1, Y1: by1}
 		ovf.PixelExtent = Rect[int32]{
 			Left:   satNonNegDiff(spRect.X0, bx0),
@@ -751,59 +979,46 @@ func (a *physOverflowAcc) build(p *physEdgePlan, borderBox physBox, overflow Poi
 		}
 	}
 
-	// Build the propagated extent in root-relative physical coordinates.
 	bX0 := p.edges[borderBox.x0].coord
 	bX1 := p.edges[borderBox.x1].coord
 	bY0 := p.edges[borderBox.y0].coord
 	bY1 := p.edges[borderBox.y1].coord
 
-	isScrollContainer := overflow.X.isScrollContainer() || overflow.Y.isScrollContainer()
-	propX := !isScrollContainer && overflow.X == OverflowVisible
-	propY := !isScrollContainer && overflow.Y == OverflowVisible
-
-	var ext physAxisExtents
-	ext.hasX = (bX1.logic-bX0.logic)*p.scale+(bX1.phys-bX0.phys) > 0
-	ext.hasY = (bY1.logic-bY0.logic)*p.scale+(bY1.phys-bY0.phys) > 0
-	ext.minX, ext.maxX = bX0, bX1
-	ext.minY, ext.maxY = bY0, bY1
-	ext.minXFromBox, ext.maxXFromBox = true, true
-	ext.minYFromBox, ext.maxYFromBox = true, true
-
-	if propX && a.childHasX {
+	isScroll := overflow.X.isScrollContainer() || overflow.Y.isScrollContainer()
+	ext := physAxisExtents{
+		hasX:        (bX1.logic-bX0.logic)*p.scale+(bX1.phys-bX0.phys) > 0,
+		hasY:        (bY1.logic-bY0.logic)*p.scale+(bY1.phys-bY0.phys) > 0,
+		minX:        bX0,
+		maxX:        bX1,
+		minY:        bY0,
+		maxY:        bY1,
+		minXFromBox: true,
+		maxXFromBox: true,
+		minYFromBox: true,
+		maxYFromBox: true,
+	}
+	if !isScroll && overflow.X == OverflowVisible && a.childHasX {
 		ext.hasX = true
 		if (ext.minX.logic-a.childMinX.logic)*p.scale+(ext.minX.phys-a.childMinX.phys) > 0 {
-			ext.minX = a.childMinX
-			ext.minXFromBox = false
+			ext.minX, ext.minXFromBox = a.childMinX, false
 		}
 		if (a.childMaxX.logic-ext.maxX.logic)*p.scale+(a.childMaxX.phys-ext.maxX.phys) > 0 {
-			ext.maxX = a.childMaxX
-			ext.maxXFromBox = false
+			ext.maxX, ext.maxXFromBox = a.childMaxX, false
 		}
 	}
-	if propY && a.childHasY {
+	if !isScroll && overflow.Y == OverflowVisible && a.childHasY {
 		ext.hasY = true
 		if (ext.minY.logic-a.childMinY.logic)*p.scale+(ext.minY.phys-a.childMinY.phys) > 0 {
-			ext.minY = a.childMinY
-			ext.minYFromBox = false
+			ext.minY, ext.minYFromBox = a.childMinY, false
 		}
 		if (a.childMaxY.logic-ext.maxY.logic)*p.scale+(a.childMaxY.phys-ext.maxY.phys) > 0 {
-			ext.maxY = a.childMaxY
-			ext.maxYFromBox = false
+			ext.maxY, ext.maxYFromBox = a.childMaxY, false
 		}
 	}
 	return ovf, ext
 }
 
-func satNonNegDiff(hi, lo int32) int32 {
-	d := int64(hi) - int64(lo)
-	if d <= 0 {
-		return 0
-	}
-	if d > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(d)
-}
+// --- Side-table lifecycle and Answer-Bound publication ---
 
 func (t *Tree) ensurePhysPlansLen(n int) {
 	if len(t.physPlans) >= n {
@@ -816,32 +1031,54 @@ func (t *Tree) ensurePhysPlansLen(n int) {
 	}
 }
 
-func (t *Tree) ensurePhysPlan(id NodeID) *physNodePlan {
-	if int(id) >= len(t.physPlans) {
-		t.ensurePhysPlansLen(len(t.nodes))
-	}
-	return &t.physPlans[id]
+func (t *Tree) ensurePhysTablesLen(n int) {
+	t.physRects = ensureSliceLen(t.physRects, n)
+	t.physBorders = ensureSliceLen(t.physBorders, n)
+	t.physGeoms = ensureSliceLen(t.physGeoms, n)
+	t.physAnswerRev = ensureSliceLen(t.physAnswerRev, n)
+	t.physPendingGen = ensureSliceLen(t.physPendingGen, n)
+	t.ensurePhysPlansLen(n)
 }
 
 func (t *Tree) ensurePhysContainer(plan *physNodePlan) *physContainerPlan {
-	if plan.containerIdx < 0 || int(plan.containerIdx) >= len(t.physContainers) {
-		if len(t.physContainers) < cap(t.physContainers) {
-			idx := len(t.physContainers)
-			t.physContainers = t.physContainers[:idx+1]
-			c := &t.physContainers[idx]
-			c.flexLines = c.flexLines[:0]
-			c.flexItems = c.flexItems[:0]
-			c.gridCols = c.gridCols[:0]
-			c.gridRows = c.gridRows[:0]
-			c.gridItems = c.gridItems[:0]
-			c.oofItems = c.oofItems[:0]
-			plan.containerIdx = int32(idx)
-		} else {
-			plan.containerIdx = int32(len(t.physContainers))
-			t.physContainers = append(t.physContainers, physContainerPlan{})
-		}
+	if plan.containerIdx >= 0 && int(plan.containerIdx) < len(t.physContainers) {
+		return &t.physContainers[plan.containerIdx]
 	}
+	if len(t.physContainers) < cap(t.physContainers) {
+		idx := len(t.physContainers)
+		t.physContainers = t.physContainers[:idx+1]
+		c := &t.physContainers[idx]
+		c.flexLines = c.flexLines[:0]
+		c.flexItems = c.flexItems[:0]
+		c.gridCols = c.gridCols[:0]
+		c.gridRows = c.gridRows[:0]
+		c.gridItems = c.gridItems[:0]
+		c.oofItems = c.oofItems[:0]
+		plan.containerIdx = int32(idx)
+		return c
+	}
+	plan.containerIdx = int32(len(t.physContainers))
+	t.physContainers = append(t.physContainers, physContainerPlan{})
 	return &t.physContainers[plan.containerIdx]
+}
+
+func (t *Tree) hasValidPhysPlan(id NodeID, scale float32) bool {
+	if int(id) >= len(t.physAnswerRev) || int(id) >= len(t.physPlans) {
+		return false
+	}
+	rev := t.physAnswerRev[id]
+	p := &t.physPlans[id]
+	return rev != 0 && p.valid && p.answerRev == rev && f32BitEq(p.roundScale, scale)
+}
+
+func (t *Tree) invalidatePhysAnswer(id NodeID) {
+	if int(id) < len(t.physAnswerRev) {
+		t.physAnswerRev[id] = 0
+	}
+	if int(id) < len(t.physPlans) {
+		t.physPlans[id].valid = false
+		t.physPlans[id].dirty = true
+	}
 }
 
 func (t *Tree) markPhysPlanDirty(id NodeID) {
@@ -860,16 +1097,20 @@ func (t *Tree) markPhysPlanDirty(id NodeID) {
 }
 
 func (t *Tree) invalidatePhysSubtree(id NodeID) {
-	if len(t.physGeoms) > 0 && int(id) < len(t.physGeoms) {
+	if int(id) < len(t.physGeoms) {
 		t.physGeoms[id].valid = false
 		t.physGeoms[id].committed = false
 	}
-	if len(t.physPlans) > 0 && int(id) < len(t.physPlans) {
-		t.physPlans[id].valid = false
-		t.physPlans[id].dirty = true
-	}
+	t.invalidatePhysAnswer(id)
 	for _, c := range t.nodes[id].children {
 		t.invalidatePhysSubtree(c)
+	}
+}
+
+func (t *Tree) invalidatePhysPlanSubtree(id NodeID) {
+	t.invalidatePhysAnswer(id)
+	for _, c := range t.nodes[id].children {
+		t.invalidatePhysPlanSubtree(c)
 	}
 }
 
@@ -896,11 +1137,40 @@ func (t *Tree) shouldRecordPhysPlan() bool {
 	return t.activeRoundingScale > 0 && (!t.checkActive() || t.allowCheckPhysPlan())
 }
 
-func (t *Tree) recordHiddenPhysPlan(id NodeID) {
+// --- Staged recipe builder (published atomically with n.cache.store) ---
+
+func (t *Tree) beginPhysStage() int {
+	idx := len(t.physStageFrames)
+	t.physStageFrames = append(t.physStageFrames, physStageFrame{
+		flexLineStart: len(t.physStageBufs.flexLines),
+		flexItemStart: len(t.physStageBufs.flexItems),
+		gridColStart:  len(t.physStageBufs.gridCols),
+		gridRowStart:  len(t.physStageBufs.gridRows),
+		gridItemStart: len(t.physStageBufs.gridItems),
+		oofStart:      len(t.physStageBufs.oofItems),
+	})
+	return idx
+}
+
+func (t *Tree) endPhysStage(idx int) {
+	f := &t.physStageFrames[idx]
+	t.physStageBufs.flexLines = t.physStageBufs.flexLines[:f.flexLineStart]
+	t.physStageBufs.flexItems = t.physStageBufs.flexItems[:f.flexItemStart]
+	t.physStageBufs.gridCols = t.physStageBufs.gridCols[:f.gridColStart]
+	t.physStageBufs.gridRows = t.physStageBufs.gridRows[:f.gridRowStart]
+	t.physStageBufs.gridItems = t.physStageBufs.gridItems[:f.gridItemStart]
+	t.physStageBufs.oofItems = t.physStageBufs.oofItems[:f.oofStart]
+	t.physStageFrames = t.physStageFrames[:idx]
+}
+
+func (t *Tree) stageHiddenPhysPlan(id NodeID) {
 	if !t.shouldRecordPhysPlan() {
 		return
 	}
-	p := t.ensurePhysPlan(id)
+	t.ensurePhysPlansLen(len(t.nodes))
+	t.physAnswerRev = ensureSliceLen(t.physAnswerRev, len(t.nodes))
+	t.physAnswerRev[id] = 0
+	p := &t.physPlans[id]
 	cIdx := p.containerIdx
 	*p = physNodePlan{
 		kind:         physPlanHidden,
@@ -911,165 +1181,144 @@ func (t *Tree) recordHiddenPhysPlan(id NodeID) {
 	t.markPhysPlanDirty(id)
 }
 
-func (t *Tree) recordLeafPhysPlan(
-	id NodeID,
+func (t *Tree) stageLeafPhysPlan(
 	padding Rect[float32],
 	physBorder Rect[int32],
 	scrollbarGutter Point[float32],
 	overflow Point[Overflow],
 	isRTL bool,
+	tailClosesX, tailClosesY bool,
+	pbFloorW, pbFloorH bool,
 	measuredSize Size[float32],
-	knownContent Size[optF32],
+	contentFitsX, contentFitsY bool,
 ) {
-	if !t.shouldRecordPhysPlan() {
+	if len(t.physStageFrames) == 0 {
 		return
 	}
-	p := t.ensurePhysPlan(id)
-	cIdx := p.containerIdx
-	*p = physNodePlan{
-		kind:            physPlanLeaf,
-		valid:           true,
-		dirty:           true,
-		padding:         padding,
-		physBorder:      physBorder,
-		scrollbarGutter: scrollbarGutter,
-		overflow:        overflow,
-		isRTL:           isRTL,
-		measuredSize:    measuredSize,
-		widthFitsKnown:  knownContent.Width.isSome() && f32BitEq(measuredSize.Width, float32(knownContent.Width)),
-		heightFitsKwn:   knownContent.Height.isSome() && f32BitEq(measuredSize.Height, float32(knownContent.Height)),
-		containerIdx:    cIdx,
-	}
-	t.markPhysPlanDirty(id)
+	f := &t.physStageFrames[len(t.physStageFrames)-1]
+	f.kind = physPlanLeaf
+	f.hasPlan = true
+	f.padding = padding
+	f.physBorder = physBorder
+	f.scrollbarGutter = scrollbarGutter
+	f.overflow = overflow
+	f.isRTL = isRTL
+	f.tailPadClosesX = tailClosesX
+	f.tailPadClosesY = tailClosesY
+	f.pbFloorW = pbFloorW
+	f.pbFloorH = pbFloorH
+	f.measuredSize = measuredSize
+	f.contentFitsFlowX = contentFitsX
+	f.contentFitsFlowY = contentFitsY
 }
 
-func (t *Tree) recordOOFPhysPlan(container NodeID, oof physOOFPlan) {
-	if !t.shouldRecordPhysPlan() {
+func (t *Tree) stageFlexPhysPlan(
+	node NodeID,
+	constants *algoConstants,
+	padding Rect[float32],
+	physBorder Rect[int32],
+	lines []flexLine,
+	crossDefinite bool,
+	pbFloorW, pbFloorH bool,
+) {
+	if len(t.physStageFrames) == 0 {
 		return
 	}
-	p := t.ensurePhysPlan(container)
-	c := t.ensurePhysContainer(p)
-	c.oofItems = append(c.oofItems, oof)
-	t.markPhysPlanDirty(container)
-}
-
-func (t *Tree) recordFlexPhysPlan(node NodeID, constants *algoConstants, padding Rect[float32], physBorder Rect[int32], lines []flexLine, nodeCrossDefinite bool) {
-	if !t.shouldRecordPhysPlan() {
-		return
-	}
-	p := t.ensurePhysPlan(node)
-	c := t.ensurePhysContainer(p)
-	c.dir = constants.dir
-	c.isWrap = constants.isWrap
-	c.isWrapReverse = constants.isWrapReverse
-	c.justifyContent = constants.justifyContent
-	c.alignContent = constants.alignContent
-	c.gap = constants.gap
-	c.crossDefinite = nodeCrossDefinite
-	c.isScrollContainer = constants.isScrollContainer
-	c.flexLines = c.flexLines[:0]
-	c.flexItems = c.flexItems[:0]
-	c.oofItems = c.oofItems[:0]
+	f := &t.physStageFrames[len(t.physStageFrames)-1]
+	f.kind = physPlanFlex
+	f.hasPlan = true
+	f.padding = padding
+	f.physBorder = physBorder
+	f.scrollbarGutter = constants.scrollbarGutter
+	f.overflow = t.nodes[node].style.Overflow
+	f.isRTL = constants.layoutDirection.isRTL()
+	f.tailPadClosesX = constants.containerSize.Width-horizontalAxisSum(constants.contentBoxInset) >= 0
+	f.tailPadClosesY = constants.containerSize.Height-verticalAxisSum(constants.contentBoxInset) >= 0
+	f.pbFloorW = pbFloorW
+	f.pbFloorH = pbFloorH
+	f.dir = constants.dir
+	f.isWrapReverse = constants.isWrapReverse
+	f.justify = constants.justifyContent
+	f.crossDefinite = crossDefinite
+	f.flexLineStart = len(t.physStageBufs.flexLines)
+	f.flexItemStart = len(t.physStageBufs.flexItems)
 
 	dir := constants.dir
 	for li := range lines {
 		ln := &lines[li]
-		itemStart := len(c.flexItems)
+		itemOff := len(t.physStageBufs.flexItems) - f.flexItemStart
 		for ii := range ln.items {
 			it := &ln.items[ii]
-			c.flexItems = append(c.flexItems, physFlexItem{
-				node:            it.node,
-				padding:         it.padding,
-				physBorder:      it.physBorder,
-				margin:          it.margin,
-				marginIsAuto:    it.marginIsAuto,
-				relInset:        it.relativeInset,
-				flexBasis:       it.flexBasis,
-				innerFlexBasis:  it.innerFlexBasis,
-				flexGrow:        it.flexGrow,
-				flexShrink:      it.flexShrink,
-				targetMain:      it.targetSize.main(dir),
-				targetCross:     it.targetSize.cross(dir),
-				minMain:         it.resolvedMinimumMainSize,
-				maxMain:         it.maxSize.main(dir).unwrapOr(0),
-				hasMinMain:      !it.autoMinPending,
-				hasMaxMain:      it.maxSize.main(dir).isSome(),
-				minMainIsPB:     !it.autoMinPending && f32BitEq(it.resolvedMinimumMainSize, mainAxisSum(rectAdd(it.padding, it.border), dir)),
-				mainSpec:        it.physMainSpec,
-				crossSpec:       it.physCrossSpec,
-				offsetMain:      it.offsetMain,
-				offsetCross:     it.offsetCross,
-				isStretched:     it.isStretched(dir) && !it.minSize.cross(dir).isSome() && !it.maxSize.cross(dir).isSome(),
-				finalPassFree:   it.finalPassFree,
-				hadMinViolation: it.hadMinViolation,
-				hadMaxViolation: it.hadMaxViolation,
-				overflow:        it.overflow,
-				reverseInline:   t.nodes[it.node].style.Direction != constants.layoutDirection,
+			t.physStageBufs.flexItems = append(t.physStageBufs.flexItems, physFlexItem{
+				node:           it.node,
+				padding:        it.padding,
+				physBorder:     it.physBorder,
+				margin:         it.margin,
+				marginIsAuto:   it.marginIsAuto,
+				relInset:       it.relativeInset,
+				flexBasis:      it.flexBasis,
+				innerFlexBasis: it.innerFlexBasis,
+				flexGrow:       it.flexGrow,
+				flexShrink:     it.flexShrink,
+				mainDec:        it.physMainDec,
+				crossDec:       it.physCrossDec,
+				offsetMain:     it.offsetMain,
+				offsetCross:    it.offsetCross,
+				stretchCross:   it.physStretchApplied,
+				finalPassFree:  it.finalPassFree,
 			})
 		}
-		c.flexLines = append(c.flexLines, physFlexLine{
-			itemStart:       itemStart,
+		t.physStageBufs.flexLines = append(t.physStageBufs.flexLines, physFlexLine{
+			itemStart:       itemOff,
 			itemCount:       len(ln.items),
 			crossSize:       ln.crossSize,
 			offsetCross:     ln.offsetCross,
 			gapMain:         constants.gap.main(dir),
 			freeSpace:       ln.freeSpace,
 			autoMarginCount: ln.autoMarginCount,
-			autoMarginValue: ln.autoMarginValue,
 			closedFree:      ln.closedFree,
 			isGrowing:       ln.isGrowing,
 			isShrinking:     ln.isShrinking,
 			hadMinViolation: ln.hadMinViolation,
-			hadMaxViolation: ln.hadMaxViolation,
 			factorSum:       ln.factorSum,
 			scaledShrinkSum: ln.scaledShrinkSum,
 		})
 	}
-
-	p.kind = physPlanFlex
-	p.valid = true
-	p.dirty = true
-	p.padding = padding
-	p.physBorder = physBorder
-	p.scrollbarGutter = constants.scrollbarGutter
-	p.overflow = t.nodes[node].style.Overflow
-	p.isRTL = constants.layoutDirection.isRTL()
-	t.markPhysPlanDirty(node)
 }
 
-func (t *Tree) recordGridPhysPlan(
+func (t *Tree) stageGridPhysPlan(
 	node NodeID,
 	c *gridContainerConstants,
-	physBorder Rect[int32],
-	finalColCounts, finalRowCounts trackCounts,
+	containerBorderBox Size[float32],
 	columns, rows []gridTrack,
-	colFree, rowFree float32,
-	colEmptyOff, rowEmptyOff float32,
-	colNumTracks, rowNumTracks int,
-	colAlign, rowAlign AlignContent,
+	colAxis, rowAxis physGridAxisPlan,
 	boxes []physGridItemPlan,
+	pbFloorW, pbFloorH bool,
 ) {
-	if !t.shouldRecordPhysPlan() {
+	if len(t.physStageFrames) == 0 {
 		return
 	}
-	p := t.ensurePhysPlan(node)
-	cp := t.ensurePhysContainer(p)
-	cp.gridColCounts = finalColCounts
-	cp.gridRowCounts = finalRowCounts
-	cp.gridJustifyContent = colAlign
-	cp.gridAlignContent = rowAlign
-	cp.gridColFreeSpace = colFree
-	cp.gridRowFreeSpace = rowFree
-	cp.gridColEmptyOffset = colEmptyOff
-	cp.gridRowEmptyOffset = rowEmptyOff
-	cp.gridColNumTracks = colNumTracks
-	cp.gridRowNumTracks = rowNumTracks
-	cp.oofItems = cp.oofItems[:0]
+	f := &t.physStageFrames[len(t.physStageFrames)-1]
+	f.kind = physPlanGrid
+	f.hasPlan = true
+	f.padding = c.padding
+	f.physBorder = c.physBorder
+	f.scrollbarGutter = c.scrollbarGutter
+	f.overflow = t.nodes[node].style.Overflow
+	f.isRTL = c.direction.isRTL()
+	f.tailPadClosesX = containerBorderBox.Width-horizontalAxisSum(c.contentBoxInset) >= 0
+	f.tailPadClosesY = containerBorderBox.Height-verticalAxisSum(c.contentBoxInset) >= 0
+	f.pbFloorW = pbFloorW
+	f.pbFloorH = pbFloorH
+	f.gridColAxis = colAxis
+	f.gridRowAxis = rowAxis
+	f.gridColStart = len(t.physStageBufs.gridCols)
+	f.gridRowStart = len(t.physStageBufs.gridRows)
+	f.gridItemStart = len(t.physStageBufs.gridItems)
 
-	cp.gridCols = cp.gridCols[:0]
 	for i := range columns {
 		tr := &columns[i]
-		cp.gridCols = append(cp.gridCols, physTrackPlan{
+		t.physStageBufs.gridCols = append(t.physStageBufs.gridCols, physTrackPlan{
 			baseSize:    tr.baseSize,
 			preFlexBase: tr.preFlexBaseSize,
 			alignOffset: tr.alignOffset,
@@ -1079,10 +1328,9 @@ func (t *Tree) recordGridPhysPlan(
 			isFree:      tr.isFree,
 		})
 	}
-	cp.gridRows = cp.gridRows[:0]
 	for i := range rows {
 		tr := &rows[i]
-		cp.gridRows = append(cp.gridRows, physTrackPlan{
+		t.physStageBufs.gridRows = append(t.physStageBufs.gridRows, physTrackPlan{
 			baseSize:    tr.baseSize,
 			preFlexBase: tr.preFlexBaseSize,
 			alignOffset: tr.alignOffset,
@@ -1092,63 +1340,91 @@ func (t *Tree) recordGridPhysPlan(
 			isFree:      tr.isFree,
 		})
 	}
-	cp.gridItems = append(cp.gridItems[:0], boxes...)
-
-	p.kind = physPlanGrid
-	p.valid = true
-	p.dirty = true
-	p.padding = c.padding
-	p.physBorder = physBorder
-	p.scrollbarGutter = c.scrollbarGutter
-	p.overflow = t.nodes[node].style.Overflow
-	p.isRTL = c.direction.isRTL()
-	t.markPhysPlanDirty(node)
+	t.physStageBufs.gridItems = append(t.physStageBufs.gridItems, boxes...)
 }
 
-func resolvePhysSizeSpec(styleSize Dimension, boxSizing BoxSizing, target float32, paddingSum float32, parentInner optF32, hasClamp bool) physSizeSpec {
-	if hasClamp {
-		return physSizeSpec{kind: physSizeTarget, value: target}
+func (t *Tree) stageOOFPhysPlan(oof physOOFPlan) {
+	if len(t.physStageFrames) == 0 {
+		return
 	}
-	switch styleSize.Kind {
-	case DimAuto:
-		return physSizeSpec{kind: physSizeTarget, value: target}
-	case DimLength:
-		if boxSizing == ContentBox {
-			return physSizeSpec{kind: physSizeExactContentBox, value: styleSize.Value + paddingSum}
+	t.physStageBufs.oofItems = append(t.physStageBufs.oofItems, oof)
+}
+
+func (t *Tree) publishPhysPlan(id NodeID, scale float32, stageIdx int) {
+	f := &t.physStageFrames[stageIdx]
+	if !f.hasPlan {
+		t.invalidatePhysAnswer(id)
+		return
+	}
+	t.ensurePhysPlansLen(len(t.nodes))
+	t.physAnswerRev = ensureSliceLen(t.physAnswerRev, len(t.nodes))
+	t.nextAnswerRev++
+	rev := t.nextAnswerRev
+
+	p := &t.physPlans[id]
+	cIdx := p.containerIdx
+	*p = physNodePlan{
+		kind:             f.kind,
+		valid:            true,
+		dirty:            true,
+		answerRev:        rev,
+		roundScale:       scale,
+		padding:          f.padding,
+		physBorder:       f.physBorder,
+		scrollbarGutter:  f.scrollbarGutter,
+		overflow:         f.overflow,
+		isRTL:            f.isRTL,
+		tailPadClosesX:   f.tailPadClosesX,
+		tailPadClosesY:   f.tailPadClosesY,
+		pbFloorW:         f.pbFloorW,
+		pbFloorH:         f.pbFloorH,
+		measuredSize:     f.measuredSize,
+		contentFitsFlowX: f.contentFitsFlowX,
+		contentFitsFlowY: f.contentFitsFlowY,
+		containerIdx:     cIdx,
+	}
+
+	if f.kind == physPlanFlex || f.kind == physPlanGrid {
+		c := t.ensurePhysContainer(p)
+		c.oofItems = append(c.oofItems[:0], t.physStageBufs.oofItems[f.oofStart:]...)
+		if f.kind == physPlanFlex {
+			c.dir = f.dir
+			c.isWrapReverse = f.isWrapReverse
+			c.justify = f.justify
+			c.crossDefinite = f.crossDefinite
+			c.flexLines = append(c.flexLines[:0], t.physStageBufs.flexLines[f.flexLineStart:]...)
+			c.flexItems = append(c.flexItems[:0], t.physStageBufs.flexItems[f.flexItemStart:]...)
+			c.gridCols = c.gridCols[:0]
+			c.gridRows = c.gridRows[:0]
+			c.gridItems = c.gridItems[:0]
+		} else {
+			c.gridColAxis = f.gridColAxis
+			c.gridRowAxis = f.gridRowAxis
+			c.gridCols = append(c.gridCols[:0], t.physStageBufs.gridCols[f.gridColStart:]...)
+			c.gridRows = append(c.gridRows[:0], t.physStageBufs.gridRows[f.gridRowStart:]...)
+			c.gridItems = append(c.gridItems[:0], t.physStageBufs.gridItems[f.gridItemStart:]...)
+			c.flexLines = c.flexLines[:0]
+			c.flexItems = c.flexItems[:0]
 		}
-		return physSizeSpec{kind: physSizeExactBorderBox, value: styleSize.Value}
-	case DimPercent:
-		if parentInner.isSome() {
-			if boxSizing == ContentBox {
-				return physSizeSpec{kind: physSizeTarget, value: target}
-			}
-			return physSizeSpec{kind: physSizePercent, value: target, percent: styleSize.Value}
-		}
 	}
-	return physSizeSpec{kind: physSizeTarget, value: target}
+	t.physAnswerRev[id] = rev
+	t.markPhysPlanDirty(id)
 }
 
-func evalPhysSizeSpec(spec physSizeSpec, parentInner physSpan, paddingSum float64, physBorderSum int32) physSpan {
-	switch spec.kind {
-	case physSizeExactBorderBox:
-		return physSpan{logic: float64(spec.value)}
-	case physSizeExactContentBox:
-		return physSpan{logic: float64(spec.value), phys: float64(physBorderSum)}
-	case physSizePercent:
-		return parentInner.scaleBy(float64(spec.percent))
-	case physSizePaddingBorder:
-		return physSpan{logic: paddingSum, phys: float64(physBorderSum)}
-	default:
-		return physSpan{logic: float64(spec.value)}
-	}
-}
+// --- Physical commit engine ---
 
 func (t *Tree) setPhysGeomEntry(id NodeID, next physGeomEntry) {
 	if int(id) >= len(t.physGeoms) {
 		t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
 	}
 	prev := t.physGeoms[id]
-	if physGeomEntryEq(prev, next) {
+	if physGeomCacheKeyEq(prev, next) {
+		if prev.commitGen != next.commitGen {
+			if !t.checkActive() {
+				t.physGeomUndo = append(t.physGeomUndo, physGeomUndoEntry{id: id, prev: prev})
+			}
+			t.physGeoms[id].commitGen = next.commitGen
+		}
 		return
 	}
 	if !t.checkActive() {
@@ -1157,9 +1433,9 @@ func (t *Tree) setPhysGeomEntry(id NodeID, next physGeomEntry) {
 	t.physGeoms[id] = next
 }
 
-// commitPhysicalGeometry executes the canonical float64 physical edge plan
-// top-down from root after the float32 solver completes.
-func (t *Tree) commitPhysicalGeometry(root NodeID, scale float32, origin Point[float32]) {
+// commitPhysicalGeometry projects the frozen solver recipes into the canonical
+// float64 edge graph top-down from root.
+func (t *Tree) commitPhysicalGeometry(root NodeID, scale float32, origin Point[float32], fullPass bool) {
 	t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
 	t.ensurePhysPlansLen(len(t.nodes))
 	var ep physEdgePlan
@@ -1169,32 +1445,37 @@ func (t *Tree) commitPhysicalGeometry(root NodeID, scale float32, origin Point[f
 	}()
 
 	rootBox := t.resolveRootPhysBox(&ep, root)
-	t.commitPhysNode(&ep, root, rootBox, scale, origin)
+	t.commitPhysNode(&ep, root, rootBox, scale, origin, fullPass)
 }
 
 func (t *Tree) resolveRootPhysBox(ep *physEdgePlan, root NodeID) physBox {
 	rs := &t.physRoot
 	if rs.root != root {
-		// Fallback for defensive safety (should never occur on valid Compute).
 		u := &t.nodes[root].unrounded
 		x0 := ep.newX(physCoord{logic: float64(u.location.X)})
 		y0 := ep.newY(physCoord{logic: float64(u.location.Y)})
-		x1 := ep.addX(x0, float64(u.size.Width), 0)
-		y1 := ep.addY(y0, float64(u.size.Height), 0)
-		return physBox{x0: x0, y0: y0, x1: x1, y1: y1}
+		return physBox{
+			x0: x0,
+			y0: y0,
+			x1: ep.addAxis(x0, absoluteAxisHorizontal, float64(u.size.Width), 0),
+			y1: ep.addAxis(y0, absoluteAxisVertical, float64(u.size.Height), 0),
+		}
 	}
 	if rs.isOOF {
 		icbX0 := ep.newX(physCoord{})
 		icbY0 := ep.newY(physCoord{})
-		icbX1 := ep.addX(icbX0, float64(rs.icbSize.Width), 0)
-		icbY1 := ep.addY(icbY0, float64(rs.icbSize.Height), 0)
-		icb := physBox{x0: icbX0, y0: icbY0, x1: icbX1, y1: icbY1}
-		return resolveOOFPhysBox(ep, &rs.oof, icb, icb)
+		icb := physBox{
+			x0: icbX0,
+			y0: icbY0,
+			x1: ep.addAxis(icbX0, absoluteAxisHorizontal, float64(rs.icbSize.Width), 0),
+			y1: ep.addAxis(icbY0, absoluteAxisVertical, float64(rs.icbSize.Height), 0),
+		}
+		return resolveOOFPhysBox(ep, &rs.oof, icb)
 	}
 	padH := float64(rs.padding.Left) + float64(rs.padding.Right)
 	padV := float64(rs.padding.Top) + float64(rs.padding.Bottom)
-	bH := rs.physBorder.Left + rs.physBorder.Right
-	bV := rs.physBorder.Top + rs.physBorder.Bottom
+	bH := borderSumH(rs.physBorder)
+	bV := borderSumV(rs.physBorder)
 	var availW, availH physSpan
 	if rs.hasAvailW {
 		availW = physSpan{logic: float64(rs.availWidth)}
@@ -1202,19 +1483,19 @@ func (t *Tree) resolveRootPhysBox(ep *physEdgePlan, root NodeID) physBox {
 	if rs.hasAvailH {
 		availH = physSpan{logic: float64(rs.availHeight)}
 	}
-	wSpan := evalPhysSizeSpec(rs.widthSpec, availW, padH, bH)
-	hSpan := evalPhysSizeSpec(rs.heightSpec, availH, padV, bV)
+	wSpan := evalPhysSizeDecision(rs.width, availW, padH, bH)
+	hSpan := evalPhysSizeDecision(rs.height, availH, padV, bV)
 
 	var x0, x1 edgeID
 	if rs.isRTL && rs.hasAvailW {
-		x1 = ep.newX(physCoord{logic: float64(rs.availWidth) - float64(t.nodes[root].unrounded.margin.Right) + float64(rs.relInset.X)})
-		x0 = ep.addX(x1, -wSpan.logic, -wSpan.phys)
+		x1 = ep.newX(physCoord{logic: float64(rs.availWidth) - float64(t.nodes[root].unrounded.margin.Right) + float64(rs.relInsetX)})
+		x0 = ep.addAxis(x1, absoluteAxisHorizontal, -wSpan.logic, -wSpan.phys)
 	} else {
 		x0 = ep.newX(physCoord{logic: float64(rs.location.X)})
-		x1 = ep.addX(x0, wSpan.logic, wSpan.phys)
+		x1 = ep.addAxis(x0, absoluteAxisHorizontal, wSpan.logic, wSpan.phys)
 	}
 	y0 := ep.newY(physCoord{logic: float64(rs.location.Y)})
-	y1 := ep.addY(y0, hSpan.logic, hSpan.phys)
+	y1 := ep.addAxis(y0, absoluteAxisVertical, hSpan.logic, hSpan.phys)
 	return physBox{x0: x0, y0: y0, x1: x1, y1: y1}
 }
 
@@ -1227,6 +1508,7 @@ func (t *Tree) invalidateHiddenPhysSubtree(id NodeID, scale float32, origin Poin
 		next := physGeomEntry{
 			valid:      false,
 			committed:  true,
+			commitGen:  t.generation + 1,
 			lastScale:  scale,
 			lastOrigin: Point[float64]{X: float64(origin.X), Y: float64(origin.Y)},
 			geom:       PhysicalGeometry{Generation: prev.geom.Generation},
@@ -1241,7 +1523,53 @@ func (t *Tree) invalidateHiddenPhysSubtree(id NodeID, scale float32, origin Poin
 	}
 }
 
-func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale float32, origin Point[float32]) physAxisExtents {
+func (t *Tree) deriveInnerBoxes(ep *physEdgePlan, plan *physNodePlan, box physBox) (padBox, contentBox, scrollport, flowBox physBox) {
+	px0, px1 := ep.insetAxis(box.x0, box.x1, absoluteAxisHorizontal, 0, float64(plan.physBorder.Left), 0, float64(plan.physBorder.Right))
+	py0, py1 := ep.insetAxis(box.y0, box.y1, absoluteAxisVertical, 0, float64(plan.physBorder.Top), 0, float64(plan.physBorder.Bottom))
+	padBox = physBox{x0: px0, y0: py0, x1: px1, y1: py1}
+
+	cx0, cx1 := ep.insetAxis(px0, px1, absoluteAxisHorizontal, float64(plan.padding.Left), 0, float64(plan.padding.Right), 0)
+	cy0, cy1 := ep.insetAxis(py0, py1, absoluteAxisVertical, float64(plan.padding.Top), 0, float64(plan.padding.Bottom), 0)
+	contentBox = physBox{x0: cx0, y0: cy0, x1: cx1, y1: cy1}
+
+	gX := quantizeGutterThickness(plan.scrollbarGutter.X, ep.scale)
+	gY := quantizeGutterThickness(plan.scrollbarGutter.Y, ep.scale)
+	var gL, gR float64
+	if plan.isRTL {
+		gL = float64(gX)
+	} else {
+		gR = float64(gX)
+	}
+	sx0, sx1 := ep.insetAxis(px0, px1, absoluteAxisHorizontal, 0, gL, 0, gR)
+	sy0, sy1 := ep.insetAxis(py0, py1, absoluteAxisVertical, 0, 0, 0, float64(gY))
+	scrollport = physBox{x0: sx0, y0: sy0, x1: sx1, y1: sy1}
+
+	var fx0, fx1, fy0, fy1 edgeID
+	if plan.tailPadClosesX {
+		fx0 = ep.addAxis(sx0, absoluteAxisHorizontal, float64(plan.padding.Left), 0)
+		fx1 = ep.addAxis(sx1, absoluteAxisHorizontal, -float64(plan.padding.Right), 0)
+	} else {
+		pSpanX := ep.diffPhys(px1, px0)
+		fSpanX := max(0.0, pSpanX-float64(gX)-(float64(plan.padding.Left)+float64(plan.padding.Right))*ep.scale)
+		// Anchor at Scrollport start so an oversized gutter (g > Pspan) is
+		// clamped identically to PaddingBox (matching flexbox.go and grid.go).
+		fx0 = ep.addAxis(sx0, absoluteAxisHorizontal, float64(plan.padding.Left), 0)
+		fx1 = ep.addAxis(fx0, absoluteAxisHorizontal, 0, fSpanX)
+	}
+	if plan.tailPadClosesY {
+		fy0 = ep.addAxis(sy0, absoluteAxisVertical, float64(plan.padding.Top), 0)
+		fy1 = ep.addAxis(sy1, absoluteAxisVertical, -float64(plan.padding.Bottom), 0)
+	} else {
+		pSpanY := ep.diffPhys(py1, py0)
+		fSpanY := max(0.0, pSpanY-float64(gY)-(float64(plan.padding.Top)+float64(plan.padding.Bottom))*ep.scale)
+		fy0 = ep.addAxis(sy0, absoluteAxisVertical, float64(plan.padding.Top), 0)
+		fy1 = ep.addAxis(fy0, absoluteAxisVertical, 0, fSpanY)
+	}
+	flowBox = physBox{x0: fx0, y0: fy0, x1: fx1, y1: fy1}
+	return padBox, contentBox, scrollport, flowBox
+}
+
+func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale float32, origin Point[float32], fullPass bool) physAxisExtents {
 	plan := &t.physPlans[id]
 	if !plan.valid || plan.kind == physPlanHidden || t.nodes[id].style.Display == DisplayNone {
 		t.invalidateHiddenPhysSubtree(id, scale, origin)
@@ -1256,7 +1584,7 @@ func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale fl
 		ep.edges[box.y1].coord,
 	}
 	prev := t.physGeoms[id]
-	if !t.roundAll &&
+	if !fullPass &&
 		!plan.dirty &&
 		!plan.subtreeDirty &&
 		prev.committed &&
@@ -1272,54 +1600,17 @@ func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale fl
 	plan.dirty = false
 	plan.subtreeDirty = false
 
-	// Derive PaddingBox -> ContentBox -> Scrollport using exact Q5=A integer
-	// border widths and resolved logical padding / scrollbar gutters.
-	px0 := ep.addX(box.x0, 0, float64(plan.physBorder.Left))
-	px1 := ep.addX(box.x1, 0, -float64(plan.physBorder.Right))
-	py0 := ep.addY(box.y0, 0, float64(plan.physBorder.Top))
-	py1 := ep.addY(box.y1, 0, -float64(plan.physBorder.Bottom))
-	px1 = ep.clampAxisPair(px0, px1, absoluteAxisHorizontal)
-	py1 = ep.clampAxisPair(py0, py1, absoluteAxisVertical)
-	padBox := physBox{x0: px0, y0: py0, x1: px1, y1: py1}
-
-	cx0 := ep.addX(px0, float64(plan.padding.Left), 0)
-	cx1 := ep.addX(px1, -float64(plan.padding.Right), 0)
-	cy0 := ep.addY(py0, float64(plan.padding.Top), 0)
-	cy1 := ep.addY(py1, -float64(plan.padding.Bottom), 0)
-	cx1 = ep.clampAxisPair(cx0, cx1, absoluteAxisHorizontal)
-	cy1 = ep.clampAxisPair(cy0, cy1, absoluteAxisVertical)
-	contentBox := physBox{x0: cx0, y0: cy0, x1: cx1, y1: cy1}
-
-	sx0, sx1 := cx0, cx1
-	inX0, inX1 := px0, px1
-	if plan.isRTL {
-		sx0 = ep.addX(cx0, float64(plan.scrollbarGutter.X), 0)
-		inX0 = ep.addX(px0, float64(plan.scrollbarGutter.X), 0)
-	} else {
-		sx1 = ep.addX(cx1, -float64(plan.scrollbarGutter.X), 0)
-		inX1 = ep.addX(px1, -float64(plan.scrollbarGutter.X), 0)
-	}
-	sy0 := cy0
-	sy1 := ep.addY(cy1, -float64(plan.scrollbarGutter.Y), 0)
-	inY0 := py0
-	inY1 := ep.addY(py1, -float64(plan.scrollbarGutter.Y), 0)
-	sx1 = ep.clampAxisPair(sx0, sx1, absoluteAxisHorizontal)
-	sy1 = ep.clampAxisPair(sy0, sy1, absoluteAxisVertical)
-	inX1 = ep.clampAxisPair(inX0, inX1, absoluteAxisHorizontal)
-	inY1 = ep.clampAxisPair(inY0, inY1, absoluteAxisVertical)
-	scrollport := physBox{x0: sx0, y0: sy0, x1: sx1, y1: sy1}
-	scrollInner := physBox{x0: inX0, y0: inY0, x1: inX1, y1: inY1}
-
+	padBox, contentBox, scrollport, flowBox := t.deriveInnerBoxes(ep, plan, box)
 	var acc physOverflowAcc
-	acc.init(ep, scrollport, scrollInner)
+	acc.init(ep, plan, scrollport, flowBox)
 
 	switch plan.kind {
 	case physPlanLeaf:
-		t.commitPhysLeafOverflow(ep, plan, contentBox, scrollport, &acc)
+		t.commitPhysLeafOverflow(ep, plan, flowBox, &acc)
 	case physPlanFlex:
-		t.commitPhysFlex(ep, id, plan, contentBox, scrollport, scrollInner, scale, origin, &acc)
+		t.commitPhysFlex(ep, id, plan, flowBox, scrollport, scale, origin, fullPass, &acc)
 	case physPlanGrid:
-		t.commitPhysGrid(ep, id, plan, contentBox, scrollport, scrollInner, scale, origin, &acc)
+		t.commitPhysGrid(ep, id, plan, flowBox, scrollport, scale, origin, fullPass, &acc)
 	case physPlanNone, physPlanHidden:
 	}
 
@@ -1328,21 +1619,26 @@ func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale fl
 	cRect, cOK := ep.boxRect(contentBox)
 	sRect, sOK := ep.boxRect(scrollport)
 	allOK := bOK && pOK && cOK && sOK
+	if allOK {
+		pRect = clampPhysRectInside(pRect, bRect)
+		cRect = clampPhysRectInside(cRect, pRect)
+		sRect = clampPhysRectInside(sRect, pRect)
+	}
 
 	ovf, ext := acc.build(ep, box, plan.overflow, sRect, sOK)
 	if !allOK {
 		next := physGeomEntry{
 			valid:        false,
 			committed:    true,
+			commitGen:    t.generation + 1,
 			lastBox:      boxCoords,
 			lastOrigin:   origin64,
 			lastScale:    scale,
 			lastOverflow: ext,
+			geom:         PhysicalGeometry{Generation: prev.geom.Generation},
 		}
 		if prev.valid {
 			next.geom.Generation = t.generation + 1
-		} else {
-			next.geom.Generation = prev.geom.Generation
 		}
 		t.setPhysGeomEntry(id, next)
 		return ext
@@ -1363,6 +1659,7 @@ func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale fl
 	}
 	t.setPhysGeomEntry(id, physGeomEntry{
 		geom:         geom,
+		commitGen:    t.generation + 1,
 		valid:        true,
 		committed:    true,
 		lastBox:      boxCoords,
@@ -1373,27 +1670,27 @@ func (t *Tree) commitPhysNode(ep *physEdgePlan, id NodeID, box physBox, scale fl
 	return ext
 }
 
-func (t *Tree) commitPhysLeafOverflow(ep *physEdgePlan, plan *physNodePlan, contentBox, scrollport physBox, acc *physOverflowAcc) {
+func (t *Tree) commitPhysLeafOverflow(ep *physEdgePlan, plan *physNodePlan, flowBox physBox, acc *physOverflowAcc) {
 	if plan.measuredSize.Width <= 0 && plan.measuredSize.Height <= 0 {
 		return
 	}
 	var cx0, cx1 edgeID
-	if plan.widthFitsKnown {
-		cx0 = ep.alias(scrollport.x0)
-		cx1 = ep.alias(scrollport.x1)
+	if plan.contentFitsFlowX {
+		cx0 = ep.alias(flowBox.x0)
+		cx1 = ep.alias(flowBox.x1)
 	} else if plan.isRTL {
-		cx1 = ep.alias(contentBox.x1)
-		cx0 = ep.addX(cx1, -float64(plan.measuredSize.Width), 0)
+		cx1 = ep.alias(flowBox.x1)
+		cx0 = ep.addAxis(cx1, absoluteAxisHorizontal, -float64(plan.measuredSize.Width), 0)
 	} else {
-		cx0 = ep.alias(contentBox.x0)
-		cx1 = ep.addX(cx0, float64(plan.measuredSize.Width), 0)
+		cx0 = ep.alias(flowBox.x0)
+		cx1 = ep.addAxis(cx0, absoluteAxisHorizontal, float64(plan.measuredSize.Width), 0)
 	}
-	cy0 := ep.alias(contentBox.y0)
+	cy0 := ep.alias(flowBox.y0)
 	var cy1 edgeID
-	if plan.heightFitsKwn {
-		cy1 = ep.alias(scrollport.y1)
+	if plan.contentFitsFlowY {
+		cy1 = ep.alias(flowBox.y1)
 	} else {
-		cy1 = ep.addY(cy0, float64(plan.measuredSize.Height), 0)
+		cy1 = ep.addAxis(cy0, absoluteAxisVertical, float64(plan.measuredSize.Height), 0)
 	}
 	mBox := physBox{x0: cx0, y0: cy0, x1: cx1, y1: cy1}
 	ext := physAxisExtents{
@@ -1424,13 +1721,57 @@ func (t *Tree) invalidateHiddenChildren(id NodeID, placedCount int, scale float3
 	}
 }
 
+// --- Flexbox physical projection ---
+
+func flexVisualMainMargins(m Rect[float32], isRTLRow bool, dir FlexDirection) (lead, trail float64) {
+	if isRTLRow {
+		return float64(m.Right), float64(m.Left)
+	}
+	if dir.isRow() {
+		return float64(m.Left), float64(m.Right)
+	}
+	return float64(m.Top), float64(m.Bottom)
+}
+
+func flexVisualMainAuto(m Rect[bool], isRTLRow bool, dir FlexDirection) (lead, trail bool) {
+	if isRTLRow {
+		return m.Right, m.Left
+	}
+	if dir.isRow() {
+		return m.Left, m.Right
+	}
+	return m.Top, m.Bottom
+}
+
+func flexCrossMargins(m Rect[float32], dir FlexDirection) (start, end float64) {
+	if dir.isRow() {
+		return float64(m.Top), float64(m.Bottom)
+	}
+	return float64(m.Left), float64(m.Right)
+}
+
+func flexItemMainPadBorder(it *physFlexItem, dir FlexDirection) (float64, int64) {
+	if dir.isRow() {
+		return float64(it.padding.Left) + float64(it.padding.Right), borderSumH(it.physBorder)
+	}
+	return float64(it.padding.Top) + float64(it.padding.Bottom), borderSumV(it.physBorder)
+}
+
+func flexItemCrossPadBorder(it *physFlexItem, dir FlexDirection) (float64, int64) {
+	if dir.isRow() {
+		return float64(it.padding.Top) + float64(it.padding.Bottom), borderSumV(it.physBorder)
+	}
+	return float64(it.padding.Left) + float64(it.padding.Right), borderSumH(it.physBorder)
+}
+
 func (t *Tree) commitPhysFlex(
 	ep *physEdgePlan,
 	id NodeID,
 	plan *physNodePlan,
-	contentBox, scrollport, scrollInner physBox,
+	flowBox, scrollport physBox,
 	scale float32,
 	origin Point[float32],
+	fullPass bool,
 	acc *physOverflowAcc,
 ) {
 	if plan.containerIdx < 0 || int(plan.containerIdx) >= len(t.physContainers) {
@@ -1442,23 +1783,21 @@ func (t *Tree) commitPhysFlex(
 	isRTLRow := isRow && plan.isRTL
 	isRTLCol := !isRow && plan.isRTL
 
-	mainStart, mainEnd := scrollport.x0, scrollport.x1
-	crossStart, crossEnd := scrollport.y0, scrollport.y1
+	mainStart, mainEnd := flowBox.x0, flowBox.x1
+	crossStart, crossEnd := flowBox.y0, flowBox.y1
 	mainAxis, crossAxis := absoluteAxisHorizontal, absoluteAxisVertical
 	if !isRow {
-		mainStart, mainEnd = scrollport.y0, scrollport.y1
-		crossStart, crossEnd = scrollport.x0, scrollport.x1
+		mainStart, mainEnd = flowBox.y0, flowBox.y1
+		crossStart, crossEnd = flowBox.x0, flowBox.x1
 		mainAxis, crossAxis = absoluteAxisVertical, absoluteAxisHorizontal
 	}
 	innerMainSpan := ep.spanBetween(mainStart, mainEnd)
 	innerCrossSpan := ep.spanBetween(crossStart, crossEnd)
 
-	crossOrigin := crossStart
+	lineCursor := crossStart
 	if isRTLCol {
-		crossOrigin = crossEnd
+		lineCursor = crossEnd
 	}
-
-	lineCursor := crossOrigin
 	numLines := len(cp.flexLines)
 	for li := range numLines {
 		lnIdx := li
@@ -1466,70 +1805,297 @@ func (t *Tree) commitPhysFlex(
 			lnIdx = numLines - 1 - li
 		}
 		ln := &cp.flexLines[lnIdx]
-		var lineStart, lineEnd edgeID
 		lineCrossSpan := physSpan{logic: float64(ln.crossSize)}
+		var lineStart, lineEnd edgeID
 		if numLines == 1 && cp.crossDefinite {
 			lineStart = ep.alias(crossStart)
 			lineEnd = ep.alias(crossEnd)
-			lineCrossSpan = innerCrossSpan
+		} else if isRTLCol {
+			lineEnd = ep.addAxis(lineCursor, crossAxis, -float64(ln.offsetCross), 0)
+			lineStart = ep.addAxis(lineEnd, crossAxis, -lineCrossSpan.logic, -lineCrossSpan.phys)
+			lineCursor = lineStart
 		} else {
-			off := float64(ln.offsetCross)
-			if isRTLCol {
-				lineEnd = ep.addAxis(lineCursor, crossAxis, -off, 0)
-				lineStart = ep.addAxis(lineEnd, crossAxis, -lineCrossSpan.logic, -lineCrossSpan.phys)
-				lineCursor = lineStart
-			} else {
-				lineStart = ep.addAxis(lineCursor, crossAxis, off, 0)
-				lineEnd = ep.addAxis(lineStart, crossAxis, lineCrossSpan.logic, lineCrossSpan.phys)
-				lineCursor = lineEnd
-			}
+			lineStart = ep.addAxis(lineCursor, crossAxis, float64(ln.offsetCross), 0)
+			lineEnd = ep.addAxis(lineStart, crossAxis, lineCrossSpan.logic, lineCrossSpan.phys)
+			lineCursor = lineEnd
 		}
-		beforeLeft, beforeRight, beforeTop, beforeBottom := acc.leftOvf, acc.rightOvf, acc.topOvf, acc.bottomOvf
-		t.commitPhysFlexLine(ep, cp, ln, mainStart, mainEnd, lineStart, lineEnd, mainAxis, crossAxis, innerMainSpan, lineCrossSpan, isRTLRow, scale, origin, acc)
-		if ln.hadMinViolation {
-			if (isRow && (acc.leftOvf > beforeLeft || acc.rightOvf > beforeRight)) ||
-				(!isRow && (acc.topOvf > beforeTop || acc.bottomOvf > beforeBottom)) {
-				acc.flexViolation = true
-			}
+		beforeL, beforeR, beforeT, beforeB := acc.leftOvf, acc.rightOvf, acc.topOvf, acc.bottomOvf
+		t.commitPhysFlexLine(ep, cp, ln, mainStart, mainEnd, lineStart, lineEnd, mainAxis, crossAxis, innerMainSpan, innerCrossSpan, isRTLRow, scale, origin, fullPass, acc)
+		// DE3: direct flex item min violation flag only when this line caused final main-axis overflow.
+		if ln.hadMinViolation && flexMainOverflowIncreased(isRow, beforeL, beforeR, beforeT, beforeB, acc) {
+			acc.flexViolation = true
 		}
 	}
 
-	// Commit out-of-flow children.
 	for i := range cp.oofItems {
-		oof := &cp.oofItems[i]
-		childBox := resolveOOFPhysBox(ep, oof, scrollInner, contentBox)
-		ext := t.commitPhysNode(ep, oof.node, childBox, scale, origin)
+		childBox := resolveOOFPhysBox(ep, &cp.oofItems[i], scrollport)
+		ext := t.commitPhysNode(ep, cp.oofItems[i].node, childBox, scale, origin, fullPass)
 		acc.foldChild(ep, childBox, ext, true)
 	}
 	t.invalidateHiddenChildren(id, len(cp.flexItems)+len(cp.oofItems), scale, origin)
 }
 
-func flexItemMarginSpan(m Rect[float32], dir FlexDirection) (start, end float64) {
-	if dir.isRow() {
-		return float64(m.Left), float64(m.Right)
+func flexMainOverflowIncreased(isRow bool, bl, br, bt, bb float64, acc *physOverflowAcc) bool {
+	if isRow {
+		return acc.leftOvf > bl || acc.rightOvf > br
 	}
-	return float64(m.Top), float64(m.Bottom)
+	return acc.topOvf > bt || acc.bottomOvf > bb
 }
 
-func flexItemCrossMarginSpan(m Rect[float32], dir FlexDirection) (start, end float64) {
-	if dir.isRow() {
-		return float64(m.Top), float64(m.Bottom)
-	}
-	return float64(m.Left), float64(m.Right)
+type flexLineEmitter struct {
+	tree           *Tree
+	ep             *physEdgePlan
+	dir            FlexDirection
+	isRow          bool
+	isRTLRow       bool
+	mainAxis       absoluteAxis
+	crossAxis      absoluteAxis
+	startEdge      edgeID
+	endEdge        edgeID
+	lineStart      edgeID
+	lineEnd        edgeID
+	sign           float64
+	innerMainSpan  physSpan
+	innerCrossSpan physSpan
+	items          []physFlexItem
+	isReverse      bool
+	scale          float32
+	origin         Point[float32]
+	fullPass       bool
+	acc            *physOverflowAcc
+	freePhysSpace  float64
+	ln             *physFlexLine
+	hasClosedFree  bool
 }
 
-func flexItemMainPaddingBorder(it *physFlexItem, dir FlexDirection) (float64, int32) {
-	if dir.isRow() {
-		return float64(it.padding.Left) + float64(it.padding.Right), it.physBorder.Left + it.physBorder.Right
+func (em *flexLineEmitter) visual(k int) *physFlexItem {
+	if em.isReverse {
+		return &em.items[len(em.items)-1-k]
 	}
-	return float64(it.padding.Top) + float64(it.padding.Bottom), it.physBorder.Top + it.physBorder.Bottom
+	return &em.items[k]
 }
 
-func flexItemCrossPaddingBorder(it *physFlexItem, dir FlexDirection) (float64, int32) {
-	if dir.isRow() {
-		return float64(it.padding.Top) + float64(it.padding.Bottom), it.physBorder.Top + it.physBorder.Bottom
+func (em *flexLineEmitter) mainSpan(it *physFlexItem) physSpan {
+	padSum, bSum := flexItemMainPadBorder(it, em.dir)
+	return evalPhysSizeDecision(it.mainDec, em.innerMainSpan, padSum, bSum)
+}
+
+func (em *flexLineEmitter) crossSpan(it *physFlexItem) physSpan {
+	padSum, bSum := flexItemCrossPadBorder(it, em.dir)
+	return evalPhysSizeDecision(it.crossDec, em.innerCrossSpan, padSum, bSum)
+}
+
+func (em *flexLineEmitter) freeSpan(it *physFlexItem) physSpan {
+	if !it.finalPassFree || !em.hasClosedFree {
+		return em.mainSpan(it)
 	}
-	return float64(it.padding.Left) + float64(it.padding.Right), it.physBorder.Left + it.physBorder.Right
+	basisPhys := float64(it.flexBasis) * em.ep.scale
+	var delta float64
+	if em.ln.isGrowing && em.ln.factorSum > 0 {
+		delta = em.freePhysSpace * (float64(it.flexGrow) / em.ln.factorSum)
+	} else if em.ln.isShrinking && em.ln.scaledShrinkSum > 0 {
+		delta = em.freePhysSpace * (float64(it.innerFlexBasis) * float64(it.flexShrink) / em.ln.scaledShrinkSum)
+	}
+	return physSpan{phys: basisPhys + delta}
+}
+
+func (em *flexLineEmitter) place(it *physFlexItem, boxStart, boxEnd edgeID) {
+	relMain := float64(it.relInset.main(em.dir))
+	relCross := float64(it.relInset.cross(em.dir))
+	bxMain0, bxMain1 := boxStart, boxEnd
+	if em.isRTLRow {
+		bxMain0, bxMain1 = boxEnd, boxStart
+		if relMain != 0 {
+			bxMain0 = em.ep.addAxis(bxMain0, em.mainAxis, -relMain, 0)
+			bxMain1 = em.ep.addAxis(bxMain1, em.mainAxis, -relMain, 0)
+		}
+	} else if relMain != 0 {
+		bxMain0 = em.ep.addAxis(bxMain0, em.mainAxis, relMain, 0)
+		bxMain1 = em.ep.addAxis(bxMain1, em.mainAxis, relMain, 0)
+	}
+
+	cmStart, cmEnd := flexCrossMargins(it.margin, em.dir)
+	var bxCross0, bxCross1 edgeID
+	if it.stretchCross {
+		bxCross0, bxCross1 = em.ep.insetAxis(em.lineStart, em.lineEnd, em.crossAxis, cmStart, 0, cmEnd, 0)
+	} else {
+		cSpan := em.crossSpan(it)
+		bxCross0 = em.ep.addAxis(em.lineStart, em.crossAxis, float64(it.offsetCross)+cmStart, 0)
+		bxCross1 = em.ep.addAxis(bxCross0, em.crossAxis, cSpan.logic, cSpan.phys)
+	}
+	if relCross != 0 {
+		bxCross0 = em.ep.addAxis(bxCross0, em.crossAxis, relCross, 0)
+		bxCross1 = em.ep.addAxis(bxCross1, em.crossAxis, relCross, 0)
+	}
+
+	childBox := physBox{x0: bxCross0, x1: bxCross1, y0: bxMain0, y1: bxMain1}
+	if em.isRow {
+		childBox = physBox{x0: bxMain0, x1: bxMain1, y0: bxCross0, y1: bxCross1}
+	}
+	ext := em.tree.commitPhysNode(em.ep, it.node, childBox, em.scale, em.origin, em.fullPass)
+	em.acc.foldChild(em.ep, childBox, ext, false)
+}
+
+func (em *flexLineEmitter) emitClosedFree(lastFree int) {
+	n := len(em.items)
+	ep, sign, ax := em.ep, em.sign, em.mainAxis
+	cursor := em.startEdge
+	for k := range lastFree {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		mStart := ep.addAxis(cursor, ax, sign*float64(it.offsetMain), 0)
+		boxStart := ep.addAxis(mStart, ax, sign*lead, 0)
+		sp := em.freeSpan(it)
+		boxEnd := ep.addAxis(boxStart, ax, sign*sp.logic, sign*sp.phys)
+		em.place(it, boxStart, boxEnd)
+		cursor = ep.addAxis(boxEnd, ax, sign*trail, 0)
+	}
+
+	tail := em.endEdge
+	for k := n - 1; k > lastFree; k-- {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		boxEnd := ep.addAxis(tail, ax, -sign*trail, 0)
+		sp := em.freeSpan(it)
+		boxStart := ep.addAxis(boxEnd, ax, -sign*sp.logic, -sign*sp.phys)
+		mStart := ep.addAxis(boxStart, ax, -sign*lead, 0)
+		tail = ep.addAxis(mStart, ax, -sign*float64(it.offsetMain), 0)
+	}
+
+	bridge := em.visual(lastFree)
+	bLead, bTrail := flexVisualMainMargins(bridge.margin, em.isRTLRow, em.dir)
+	bMStart := ep.addAxis(cursor, ax, sign*float64(bridge.offsetMain), 0)
+	bStart := ep.addAxis(bMStart, ax, sign*bLead, 0)
+	bEnd := ep.addAxis(tail, ax, -sign*bTrail, 0)
+	em.place(bridge, bStart, bEnd)
+
+	tail = em.endEdge
+	for k := n - 1; k > lastFree; k-- {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		boxEnd := ep.addAxis(tail, ax, -sign*trail, 0)
+		sp := em.freeSpan(it)
+		boxStart := ep.addAxis(boxEnd, ax, -sign*sp.logic, -sign*sp.phys)
+		em.place(it, boxStart, boxEnd)
+		mStart := ep.addAxis(boxStart, ax, -sign*lead, 0)
+		tail = ep.addAxis(mStart, ax, -sign*float64(it.offsetMain), 0)
+	}
+}
+
+func (em *flexLineEmitter) emitReverse() {
+	n := len(em.items)
+	ep, sign, ax := em.ep, em.sign, em.mainAxis
+	tail := em.endEdge
+	for k := n - 1; k >= 0; k-- {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		sp := em.mainSpan(it)
+		boxEnd := ep.addAxis(tail, ax, -sign*trail, 0)
+		boxStart := ep.addAxis(boxEnd, ax, -sign*sp.logic, -sign*sp.phys)
+		em.place(it, boxStart, boxEnd)
+		mStart := ep.addAxis(boxStart, ax, -sign*lead, 0)
+		if k > 0 {
+			tail = ep.addAxis(mStart, ax, -sign*float64(em.ln.gapMain), 0)
+		} else {
+			tail = mStart
+		}
+	}
+}
+
+func (em *flexLineEmitter) emitJustified(justify AlignContent, totalGapPhys, innerMainPhys, gapPhys float64) bool {
+	n := len(em.items)
+	flushEnd := justify == AlignContentEnd ||
+		(justify == AlignContentFlexEnd && !em.isReverse) ||
+		(justify == AlignContentFlexStart && em.isReverse)
+	if flushEnd {
+		em.emitReverse()
+		return true
+	}
+	if justify != AlignContentSpaceBetween && justify != AlignContentCenter && justify != AlignContentSpaceAround && justify != AlignContentSpaceEvenly {
+		return false
+	}
+	used := totalGapPhys
+	for k := range n {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		used += em.mainSpan(it).toPhys(em.ep.scale) + (lead+trail)*em.ep.scale
+	}
+	freePhys := innerMainPhys - used
+	if freePhys < 0 {
+		return false
+	}
+	var startOffPhys, stepPhys float64
+	switch justify {
+	case AlignContentSpaceBetween:
+		if n < 2 {
+			return false
+		}
+		stepPhys = gapPhys + freePhys/float64(n-1)
+	case AlignContentCenter:
+		startOffPhys = freePhys / 2
+		stepPhys = gapPhys
+	case AlignContentSpaceAround:
+		unit := freePhys / float64(n)
+		startOffPhys = unit / 2
+		stepPhys = gapPhys + unit
+	case AlignContentSpaceEvenly:
+		unit := freePhys / float64(n+1)
+		startOffPhys = unit
+		stepPhys = gapPhys + unit
+	default:
+		return false
+	}
+	ep, sign, ax := em.ep, em.sign, em.mainAxis
+	cursor := ep.addAxis(em.startEdge, ax, 0, sign*startOffPhys)
+	for k := range n {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		sp := em.mainSpan(it)
+		var boxStart, boxEnd edgeID
+		if justify == AlignContentSpaceBetween && k == n-1 {
+			boxEnd = ep.addAxis(em.endEdge, ax, -sign*trail, 0)
+			boxStart = ep.addAxis(boxEnd, ax, -sign*sp.logic, -sign*sp.phys)
+		} else {
+			boxStart = ep.addAxis(cursor, ax, sign*lead, 0)
+			boxEnd = ep.addAxis(boxStart, ax, sign*sp.logic, sign*sp.phys)
+		}
+		em.place(it, boxStart, boxEnd)
+		cursor = ep.addAxis(boxEnd, ax, sign*trail, sign*stepPhys)
+	}
+	return true
+}
+
+func (em *flexLineEmitter) emitForward(useAutoMargin bool, autoMarginPhys float64) {
+	n := len(em.items)
+	ep, sign, ax := em.ep, em.sign, em.mainAxis
+	cursor := em.startEdge
+	seenAuto := 0
+	for k := range n {
+		it := em.visual(k)
+		lead, trail := flexVisualMainMargins(it.margin, em.isRTLRow, em.dir)
+		leadAuto, trailAuto := flexVisualMainAuto(it.marginIsAuto, em.isRTLRow, em.dir)
+		leadPhys, trailPhys := 0.0, 0.0
+		if useAutoMargin && leadAuto {
+			seenAuto++
+			lead, leadPhys = 0, autoMarginPhys
+		}
+		if useAutoMargin && trailAuto {
+			seenAuto++
+			trail, trailPhys = 0, autoMarginPhys
+		}
+		mStart := ep.addAxis(cursor, ax, sign*float64(it.offsetMain), 0)
+		boxStart := ep.addAxis(mStart, ax, sign*lead, sign*leadPhys)
+		sp := em.mainSpan(it)
+		var boxEnd edgeID
+		if useAutoMargin && k == n-1 && trailAuto && seenAuto == em.ln.autoMarginCount {
+			boxEnd = ep.addAxis(em.endEdge, ax, 0, -sign*autoMarginPhys)
+			boxStart = ep.addAxis(boxEnd, ax, -sign*sp.logic, -sign*sp.phys)
+		} else {
+			boxEnd = ep.addAxis(boxStart, ax, sign*sp.logic, sign*sp.phys)
+		}
+		em.place(it, boxStart, boxEnd)
+		cursor = ep.addAxis(boxEnd, ax, sign*trail, sign*trailPhys)
+	}
 }
 
 func (t *Tree) commitPhysFlexLine(
@@ -1538,10 +2104,11 @@ func (t *Tree) commitPhysFlexLine(
 	ln *physFlexLine,
 	mainStart, mainEnd, lineStart, lineEnd edgeID,
 	mainAxis, crossAxis absoluteAxis,
-	innerMainSpan, lineCrossSpan physSpan,
+	innerMainSpan, innerCrossSpan physSpan,
 	isRTLRow bool,
 	scale float32,
 	origin Point[float32],
+	fullPass bool,
 	acc *physOverflowAcc,
 ) {
 	n := ln.itemCount
@@ -1549,92 +2116,44 @@ func (t *Tree) commitPhysFlexLine(
 		return
 	}
 	dir := cp.dir
-	isRow := dir.isRow()
-	isReverse := dir.isReverse()
-	items := cp.flexItems[ln.itemStart : ln.itemStart+n]
-
-	visualItem := func(k int) *physFlexItem {
-		if isReverse {
-			return &items[n-1-k]
-		}
-		return &items[k]
-	}
-
-	itemMainSpan := func(it *physFlexItem) physSpan {
-		padSum, bSum := flexItemMainPaddingBorder(it, dir)
-		return evalPhysSizeSpec(it.mainSpec, innerMainSpan, padSum, bSum)
-	}
-	itemCrossSpan := func(it *physFlexItem) physSpan {
-		padSum, bSum := flexItemCrossPaddingBorder(it, dir)
-		return evalPhysSizeSpec(it.crossSpec, lineCrossSpan, padSum, bSum)
-	}
-
-	// Main-axis visual direction: LTR/column advance +1 from mainStart to mainEnd;
-	// RTL rows advance -1 from mainEnd to mainStart.
-	startEdge, endEdge := mainStart, mainEnd
-	sign := 1.0
+	startEdge, endEdge, sign := mainStart, mainEnd, 1.0
 	if isRTLRow {
-		startEdge, endEdge = mainEnd, mainStart
-		sign = -1.0
+		startEdge, endEdge, sign = mainEnd, mainStart, -1.0
+	}
+	em := flexLineEmitter{
+		tree:           t,
+		ep:             ep,
+		dir:            dir,
+		isRow:          dir.isRow(),
+		isRTLRow:       isRTLRow,
+		mainAxis:       mainAxis,
+		crossAxis:      crossAxis,
+		startEdge:      startEdge,
+		endEdge:        endEdge,
+		lineStart:      lineStart,
+		lineEnd:        lineEnd,
+		sign:           sign,
+		innerMainSpan:  innerMainSpan,
+		innerCrossSpan: innerCrossSpan,
+		items:          cp.flexItems[ln.itemStart : ln.itemStart+n],
+		isReverse:      dir.isReverse(),
+		scale:          scale,
+		origin:         origin,
+		fullPass:       fullPass,
+		acc:            acc,
+		ln:             ln,
 	}
 
-	// Determine whether we can bridge the last unconstrained flexible item
-	// directly between the forward prefix and the reverse-anchored suffix.
-	lastFreeVisual := -1
+	lastFree := -1
 	if ln.closedFree && ln.autoMarginCount == 0 {
 		for k := n - 1; k >= 0; k-- {
-			if visualItem(k).finalPassFree {
-				lastFreeVisual = k
+			if em.visual(k).finalPassFree {
+				lastFree = k
 				break
 			}
 		}
 	}
 
-	placeItem := func(it *physFlexItem, boxStart, boxEnd edgeID) {
-		relMain := float64(it.relInset.main(dir))
-		relCross := float64(it.relInset.cross(dir))
-		// Apply relative main offset without disturbing sibling cursor.
-		bxMain0, bxMain1 := boxStart, boxEnd
-		if isRTLRow {
-			bxMain0, bxMain1 = boxEnd, boxStart
-			if relMain != 0 {
-				bxMain0 = ep.addAxis(bxMain0, mainAxis, -relMain, 0)
-				bxMain1 = ep.addAxis(bxMain1, mainAxis, -relMain, 0)
-			}
-		} else if relMain != 0 {
-			bxMain0 = ep.addAxis(bxMain0, mainAxis, relMain, 0)
-			bxMain1 = ep.addAxis(bxMain1, mainAxis, relMain, 0)
-		}
-
-		// Compute cross-axis edges from the line's canonical edges.
-		cmStart, cmEnd := flexItemCrossMarginSpan(it.margin, dir)
-		var bxCross0, bxCross1 edgeID
-		if it.isStretched {
-			bxCross0 = ep.addAxis(lineStart, crossAxis, cmStart, 0)
-			bxCross1 = ep.addAxis(lineEnd, crossAxis, -cmEnd, 0)
-			bxCross1 = ep.clampAxisPair(bxCross0, bxCross1, crossAxis)
-		} else {
-			cSpan := itemCrossSpan(it)
-			bxCross0 = ep.addAxis(lineStart, crossAxis, float64(it.offsetCross)+cmStart, 0)
-			bxCross1 = ep.addAxis(bxCross0, crossAxis, cSpan.logic, cSpan.phys)
-		}
-		if relCross != 0 {
-			bxCross0 = ep.addAxis(bxCross0, crossAxis, relCross, 0)
-			bxCross1 = ep.addAxis(bxCross1, crossAxis, relCross, 0)
-		}
-
-		var childBox physBox
-		if isRow {
-			childBox = physBox{x0: bxMain0, x1: bxMain1, y0: bxCross0, y1: bxCross1}
-		} else {
-			childBox = physBox{x0: bxCross0, x1: bxCross1, y0: bxMain0, y1: bxMain1}
-		}
-		ext := t.commitPhysNode(ep, it.node, childBox, scale, origin)
-		acc.foldChild(ep, childBox, ext, false)
-	}
-
-	// Recompute continuous main-axis free space for exact auto-margin and
-	// flexible-length distribution when closing against endEdge.
 	innerMainPhys := innerMainSpan.toPhys(ep.scale)
 	gapPhys := float64(ln.gapMain) * ep.scale
 	totalGapPhys := 0.0
@@ -1642,319 +2161,66 @@ func (t *Tree) commitPhysFlexLine(
 		totalGapPhys = gapPhys * float64(n-1)
 	}
 
-	// Handle positive auto-margin distribution in float64.
-	autoMarginPhys := 0.0
+	if lastFree >= 0 {
+		usedBase := totalGapPhys
+		for k := range n {
+			it := em.visual(k)
+			lead, trail := flexVisualMainMargins(it.margin, isRTLRow, dir)
+			usedBase += (lead + trail) * ep.scale
+			if it.finalPassFree {
+				usedBase += float64(it.flexBasis) * ep.scale
+			} else {
+				usedBase += em.mainSpan(it).toPhys(ep.scale)
+			}
+		}
+		em.hasClosedFree = true
+		em.freePhysSpace = innerMainPhys - usedBase
+		em.emitClosedFree(lastFree)
+		return
+	}
+
 	useAutoMargin := ln.autoMarginCount > 0 && ln.freeSpace > 0
+	autoMarginPhys := 0.0
 	if useAutoMargin {
 		usedNonAuto := totalGapPhys
 		for k := range n {
-			it := visualItem(k)
-			usedNonAuto += itemMainSpan(it).toPhys(ep.scale)
-			ms, me := flexItemMarginSpan(it.margin, dir)
-			if !it.marginIsAuto.mainStart(dir) {
-				usedNonAuto += ms * ep.scale
+			it := em.visual(k)
+			lead, trail := flexVisualMainMargins(it.margin, isRTLRow, dir)
+			leadAuto, trailAuto := flexVisualMainAuto(it.marginIsAuto, isRTLRow, dir)
+			usedNonAuto += em.mainSpan(it).toPhys(ep.scale)
+			if !leadAuto {
+				usedNonAuto += lead * ep.scale
 			}
-			if !it.marginIsAuto.mainEnd(dir) {
-				usedNonAuto += me * ep.scale
+			if !trailAuto {
+				usedNonAuto += trail * ep.scale
 			}
 		}
-		rem := innerMainPhys - usedNonAuto
-		if rem > 0 {
+		if rem := innerMainPhys - usedNonAuto; rem > 0 {
 			autoMarginPhys = rem / float64(ln.autoMarginCount)
 		} else {
 			useAutoMargin = false
 		}
 	}
 
-	// Compute free-item continuous delta in float64 when closedFree is active.
-	freePhysSpace := 0.0
-	if lastFreeVisual >= 0 {
-		usedBase := totalGapPhys
-		for k := range n {
-			it := visualItem(k)
-			ms, me := flexItemMarginSpan(it.margin, dir)
-			usedBase += (ms + me) * ep.scale
-			if it.finalPassFree {
-				usedBase += float64(it.flexBasis) * ep.scale
-			} else {
-				usedBase += itemMainSpan(it).toPhys(ep.scale)
-			}
-		}
-		freePhysSpace = innerMainPhys - usedBase
-	}
-
-	freeItemSpan := func(it *physFlexItem) physSpan {
-		if !it.finalPassFree || lastFreeVisual < 0 {
-			return itemMainSpan(it)
-		}
-		basisPhys := float64(it.flexBasis) * ep.scale
-		var delta float64
-		if ln.isGrowing && ln.factorSum > 0 {
-			delta = freePhysSpace * (float64(it.flexGrow) / ln.factorSum)
-		} else if ln.isShrinking && ln.scaledShrinkSum > 0 {
-			delta = freePhysSpace * (float64(it.innerFlexBasis) * float64(it.flexShrink) / ln.scaledShrinkSum)
-		}
-		return physSpan{phys: basisPhys + delta}
-	}
-
-	if lastFreeVisual >= 0 {
-		commitPhysFlexLineClosedFree(ep, ln, lastFreeVisual, startEdge, endEdge, mainAxis, dir, sign, visualItem, itemMainSpan, freeItemSpan, placeItem)
-		return
-	}
-
-	// Non-bridged justification: alias endEdge for exact flush-end/space-between
-	// when there is non-negative free space and no auto margins.
 	if ln.freeSpace > 0 && !useAutoMargin {
-		justify := applyAlignmentFallback(ln.freeSpace, n, cp.justifyContent)
-		if commitPhysFlexLineJustified(ep, justify, n, ln.gapMain, totalGapPhys, innerMainPhys, gapPhys, startEdge, endEdge, mainAxis, dir, sign, isReverse, isRTLRow, visualItem, itemMainSpan, placeItem) {
+		justify := applyAlignmentFallback(ln.freeSpace, n, cp.justify)
+		if em.emitJustified(justify, totalGapPhys, innerMainPhys, gapPhys) {
 			return
 		}
 	}
-
-	// Standard forward flow (handles overflow, underflow, auto margins, and gaps).
-	commitPhysFlexLineForward(ep, ln, n, startEdge, endEdge, mainAxis, dir, sign, useAutoMargin, autoMarginPhys, visualItem, itemMainSpan, placeItem)
+	em.emitForward(useAutoMargin, autoMarginPhys)
 }
 
-func commitPhysFlexLineClosedFree(
-	ep *physEdgePlan,
-	ln *physFlexLine,
-	lastFreeVisual int,
-	startEdge, endEdge edgeID,
-	mainAxis absoluteAxis,
-	dir FlexDirection,
-	sign float64,
-	visualItem func(int) *physFlexItem,
-	itemMainSpan func(*physFlexItem) physSpan,
-	freeItemSpan func(*physFlexItem) physSpan,
-	placeItem func(*physFlexItem, edgeID, edgeID),
-) {
-	n := ln.itemCount
-	cursor := startEdge
-	for k := range lastFreeVisual {
-		it := visualItem(k)
-		ms, me := flexItemMarginSpan(it.margin, dir)
-		mStartEdge := ep.addAxis(cursor, mainAxis, sign*float64(it.offsetMain), 0)
-		boxStart := ep.addAxis(mStartEdge, mainAxis, sign*ms, 0)
-		sp := freeItemSpan(it)
-		boxEnd := ep.addAxis(boxStart, mainAxis, sign*sp.logic, sign*sp.phys)
-		placeItem(it, boxStart, boxEnd)
-		cursor = ep.addAxis(boxEnd, mainAxis, sign*me, 0)
-	}
-
-	tailCursor := endEdge
-	for k := n - 1; k > lastFreeVisual; k-- {
-		it := visualItem(k)
-		ms, me := flexItemMarginSpan(it.margin, dir)
-		boxEnd := ep.addAxis(tailCursor, mainAxis, -sign*me, 0)
-		sp := freeItemSpan(it)
-		boxStart := ep.addAxis(boxEnd, mainAxis, -sign*sp.logic, -sign*sp.phys)
-		mStartEdge := ep.addAxis(boxStart, mainAxis, -sign*ms, 0)
-		tailCursor = ep.addAxis(mStartEdge, mainAxis, -sign*float64(it.offsetMain), 0)
-	}
-
-	bridge := visualItem(lastFreeVisual)
-	bms, bme := flexItemMarginSpan(bridge.margin, dir)
-	bMStart := ep.addAxis(cursor, mainAxis, sign*float64(bridge.offsetMain), 0)
-	bStart := ep.addAxis(bMStart, mainAxis, sign*bms, 0)
-	bEnd := ep.addAxis(tailCursor, mainAxis, -sign*bme, 0)
-	if flexBridgeWithinLimits(ep.scale, bridge, dir, sign*ep.diffPhys(bEnd, bStart)) {
-		placeItem(bridge, bStart, bEnd)
-		tail := endEdge
-		for k := n - 1; k > lastFreeVisual; k-- {
-			it := visualItem(k)
-			ms, me := flexItemMarginSpan(it.margin, dir)
-			boxEnd := ep.addAxis(tail, mainAxis, -sign*me, 0)
-			sp := freeItemSpan(it)
-			boxStart := ep.addAxis(boxEnd, mainAxis, -sign*sp.logic, -sign*sp.phys)
-			placeItem(it, boxStart, boxEnd)
-			mStartEdge := ep.addAxis(boxStart, mainAxis, -sign*ms, 0)
-			tail = ep.addAxis(mStartEdge, mainAxis, -sign*float64(it.offsetMain), 0)
-		}
-		return
-	}
-
-	// Bridge failed float64 min/max verification: continue forward from cursor.
-	for k := lastFreeVisual; k < n; k++ {
-		it := visualItem(k)
-		ms, me := flexItemMarginSpan(it.margin, dir)
-		mStartEdge := ep.addAxis(cursor, mainAxis, sign*float64(it.offsetMain), 0)
-		boxStart := ep.addAxis(mStartEdge, mainAxis, sign*ms, 0)
-		sp := itemMainSpan(it)
-		boxEnd := ep.addAxis(boxStart, mainAxis, sign*sp.logic, sign*sp.phys)
-		placeItem(it, boxStart, boxEnd)
-		cursor = ep.addAxis(boxEnd, mainAxis, sign*me, 0)
-	}
-}
-
-func flexBridgeWithinLimits(scale float64, bridge *physFlexItem, dir FlexDirection, bridgePhys float64) bool {
-	if bridgePhys < 0 {
-		return false
-	}
-	if bridge.hasMinMain {
-		minPhys := float64(bridge.minMain) * scale
-		if bridge.minMainIsPB {
-			padSum, bSum := flexItemMainPaddingBorder(bridge, dir)
-			minPhys = padSum*scale + float64(bSum)
-		}
-		eps := 1e-6 * max(1.0, math.Abs(minPhys), math.Abs(bridgePhys))
-		if bridgePhys < minPhys-eps {
-			return false
-		}
-	}
-	if bridge.hasMaxMain {
-		maxPhys := float64(bridge.maxMain) * scale
-		eps := 1e-6 * max(1.0, math.Abs(maxPhys), math.Abs(bridgePhys))
-		if bridgePhys > maxPhys+eps {
-			return false
-		}
-	}
-	return true
-}
-
-func commitPhysFlexLineJustified(
-	ep *physEdgePlan,
-	justify AlignContent,
-	n int,
-	gapMain float32,
-	totalGapPhys, innerMainPhys, gapPhys float64,
-	startEdge, endEdge edgeID,
-	mainAxis absoluteAxis,
-	dir FlexDirection,
-	sign float64,
-	isReverse, isRTLRow bool,
-	visualItem func(int) *physFlexItem,
-	itemMainSpan func(*physFlexItem) physSpan,
-	placeItem func(*physFlexItem, edgeID, edgeID),
-) bool {
-	switch justify {
-	case AlignContentEnd:
-		if isRTLRow {
-			return false
-		}
-		placePhysFlexLineReverse(ep, n, gapMain, endEdge, mainAxis, dir, sign, visualItem, itemMainSpan, placeItem)
-		return true
-	case AlignContentFlexEnd:
-		if isReverse || isRTLRow {
-			return false
-		}
-		placePhysFlexLineReverse(ep, n, gapMain, endEdge, mainAxis, dir, sign, visualItem, itemMainSpan, placeItem)
-		return true
-	case AlignContentSpaceBetween:
-		if n < 2 {
-			return false
-		}
-		used := totalGapPhys
-		for k := range n {
-			it := visualItem(k)
-			ms, me := flexItemMarginSpan(it.margin, dir)
-			used += itemMainSpan(it).toPhys(ep.scale) + (ms+me)*ep.scale
-		}
-		freePhys := innerMainPhys - used
-		if freePhys < 0 {
-			return false
-		}
-		stepPhys := gapPhys + freePhys/float64(n-1)
-		cursor := startEdge
-		for k := range n {
-			it := visualItem(k)
-			ms, me := flexItemMarginSpan(it.margin, dir)
-			sp := itemMainSpan(it)
-			var boxStart, boxEnd edgeID
-			if k == n-1 {
-				boxEnd = ep.addAxis(endEdge, mainAxis, -sign*me, 0)
-				boxStart = ep.addAxis(boxEnd, mainAxis, -sign*sp.logic, -sign*sp.phys)
-			} else {
-				boxStart = ep.addAxis(cursor, mainAxis, sign*ms, 0)
-				boxEnd = ep.addAxis(boxStart, mainAxis, sign*sp.logic, sign*sp.phys)
-			}
-			placeItem(it, boxStart, boxEnd)
-			cursor = ep.addAxis(boxEnd, mainAxis, sign*me, sign*stepPhys)
-		}
-		return true
-	default:
-		return false
-	}
-}
-
-func placePhysFlexLineReverse(
-	ep *physEdgePlan,
-	n int,
-	gapMain float32,
-	endEdge edgeID,
-	mainAxis absoluteAxis,
-	dir FlexDirection,
-	sign float64,
-	visualItem func(int) *physFlexItem,
-	itemMainSpan func(*physFlexItem) physSpan,
-	placeItem func(*physFlexItem, edgeID, edgeID),
-) {
-	tail := endEdge
-	for k := n - 1; k >= 0; k-- {
-		it := visualItem(k)
-		ms, me := flexItemMarginSpan(it.margin, dir)
-		sp := itemMainSpan(it)
-		boxEnd := ep.addAxis(tail, mainAxis, -sign*me, 0)
-		boxStart := ep.addAxis(boxEnd, mainAxis, -sign*sp.logic, -sign*sp.phys)
-		placeItem(it, boxStart, boxEnd)
-		mStart := ep.addAxis(boxStart, mainAxis, -sign*ms, 0)
-		if k > 0 {
-			tail = ep.addAxis(mStart, mainAxis, -sign*float64(gapMain), 0)
-		} else {
-			tail = mStart
-		}
-	}
-}
-
-func commitPhysFlexLineForward(
-	ep *physEdgePlan,
-	ln *physFlexLine,
-	n int,
-	startEdge, endEdge edgeID,
-	mainAxis absoluteAxis,
-	dir FlexDirection,
-	sign float64,
-	useAutoMargin bool,
-	autoMarginPhys float64,
-	visualItem func(int) *physFlexItem,
-	itemMainSpan func(*physFlexItem) physSpan,
-	placeItem func(*physFlexItem, edgeID, edgeID),
-) {
-	cursor := startEdge
-	seenAuto := 0
-	for k := range n {
-		it := visualItem(k)
-		ms, me := flexItemMarginSpan(it.margin, dir)
-		msPhys, mePhys := 0.0, 0.0
-		if useAutoMargin && it.marginIsAuto.mainStart(dir) {
-			seenAuto++
-			ms, msPhys = 0, autoMarginPhys
-		}
-		if useAutoMargin && it.marginIsAuto.mainEnd(dir) {
-			seenAuto++
-			me, mePhys = 0, autoMarginPhys
-		}
-		mStartEdge := ep.addAxis(cursor, mainAxis, sign*float64(it.offsetMain), 0)
-		boxStart := ep.addAxis(mStartEdge, mainAxis, sign*ms, sign*msPhys)
-		sp := itemMainSpan(it)
-		var boxEnd edgeID
-		if useAutoMargin && k == n-1 && it.marginIsAuto.mainEnd(dir) && seenAuto == ln.autoMarginCount {
-			boxEnd = ep.addAxis(endEdge, mainAxis, 0, -sign*autoMarginPhys)
-			boxStart = ep.addAxis(boxEnd, mainAxis, -sign*sp.logic, -sign*sp.phys)
-		} else {
-			boxEnd = ep.addAxis(boxStart, mainAxis, sign*sp.logic, sign*sp.phys)
-		}
-		placeItem(it, boxStart, boxEnd)
-		cursor = ep.addAxis(boxEnd, mainAxis, sign*me, sign*mePhys)
-	}
-}
+// --- Grid physical projection ---
 
 func (t *Tree) commitPhysGrid(
 	ep *physEdgePlan,
 	id NodeID,
 	plan *physNodePlan,
-	contentBox, scrollport, scrollInner physBox,
+	flowBox, scrollport physBox,
 	scale float32,
 	origin Point[float32],
+	fullPass bool,
 	acc *physOverflowAcc,
 ) {
 	if plan.containerIdx < 0 || int(plan.containerIdx) >= len(t.physContainers) {
@@ -1969,113 +2235,82 @@ func (t *Tree) commitPhysGrid(
 		t.putPhysGridLines(rowLines)
 	}()
 
-	buildGridAxisEdges(ep, scrollport.x0, scrollport.x1, absoluteAxisHorizontal, cp.gridCols, cp.gridJustifyContent, cp.gridColFreeSpace, cp.gridColEmptyOffset, cp.gridColNumTracks, plan.isRTL, colLines)
-	buildGridAxisEdges(ep, scrollport.y0, scrollport.y1, absoluteAxisVertical, cp.gridRows, cp.gridAlignContent, cp.gridRowFreeSpace, cp.gridRowEmptyOffset, cp.gridRowNumTracks, false, rowLines)
+	// Grid tracks always originate at the internal FlowBox F (after padding and gutter).
+	buildGridAxisEdges(ep, flowBox.x0, flowBox.x1, absoluteAxisHorizontal, cp.gridCols, &cp.gridColAxis, plan.isRTL, colLines)
+	buildGridAxisEdges(ep, flowBox.y0, flowBox.y1, absoluteAxisVertical, cp.gridRows, &cp.gridRowAxis, false, rowLines)
 
-	// Commit in-flow items (baseline shims are already resolved in cp.gridItems).
 	for i := range cp.gridItems {
 		it := &cp.gridItems[i]
-		var areaLeft, areaRight edgeID
+		areaLeft := colLines[2*(int(it.colIndexes.start)+1)]
+		areaRight := colLines[2*int(it.colIndexes.end)]
 		if plan.isRTL {
 			areaLeft = colLines[2*(int(it.colIndexes.end)-1)]
 			areaRight = colLines[2*int(it.colIndexes.start)]
-		} else {
-			areaLeft = colLines[2*(int(it.colIndexes.start)+1)]
-			areaRight = colLines[2*int(it.colIndexes.end)]
 		}
 		areaTop := rowLines[2*(int(it.rowIndexes.start)+1)]
 		areaBottom := rowLines[2*int(it.rowIndexes.end)]
 
-		x0, x1 := alignGridItemPhysAxis(ep, areaLeft, areaRight, absoluteAxisHorizontal, it.horizAlign, it.widthSpec, it.stretchX, it.margin.Left, it.margin.Right, float64(it.padding.Left)+float64(it.padding.Right), it.physBorder.Left+it.physBorder.Right, plan.isRTL)
-		y0, y1 := alignGridItemPhysAxis(ep, areaTop, areaBottom, absoluteAxisVertical, it.vertAlign, it.heightSpec, it.stretchY, it.margin.Top, it.margin.Bottom, float64(it.padding.Top)+float64(it.padding.Bottom), it.physBorder.Top+it.physBorder.Bottom, false)
+		x0, x1 := alignGridItemPhysAxis(ep, areaLeft, areaRight, absoluteAxisHorizontal, it.horizAlign, it.widthDec, it.stretchX, it.margin.Left, it.margin.Right, float64(it.padding.Left)+float64(it.padding.Right), borderSumH(it.physBorder), plan.isRTL)
+		y0, y1 := alignGridItemPhysAxis(ep, areaTop, areaBottom, absoluteAxisVertical, it.vertAlign, it.heightDec, it.stretchY, it.margin.Top, it.margin.Bottom, float64(it.padding.Top)+float64(it.padding.Bottom), borderSumV(it.physBorder), false)
 		if it.baselineShim != 0 {
-			y0 = ep.addY(y0, float64(it.baselineShim), 0)
-			y1 = ep.addY(y1, float64(it.baselineShim), 0)
+			y0 = ep.addAxis(y0, absoluteAxisVertical, float64(it.baselineShim), 0)
+			y1 = ep.addAxis(y1, absoluteAxisVertical, float64(it.baselineShim), 0)
 		}
 		if it.relInset.X != 0 {
-			x0 = ep.addX(x0, float64(it.relInset.X), 0)
-			x1 = ep.addX(x1, float64(it.relInset.X), 0)
+			x0 = ep.addAxis(x0, absoluteAxisHorizontal, float64(it.relInset.X), 0)
+			x1 = ep.addAxis(x1, absoluteAxisHorizontal, float64(it.relInset.X), 0)
 		}
 		if it.relInset.Y != 0 {
-			y0 = ep.addY(y0, float64(it.relInset.Y), 0)
-			y1 = ep.addY(y1, float64(it.relInset.Y), 0)
+			y0 = ep.addAxis(y0, absoluteAxisVertical, float64(it.relInset.Y), 0)
+			y1 = ep.addAxis(y1, absoluteAxisVertical, float64(it.relInset.Y), 0)
 		}
 		childBox := physBox{x0: x0, y0: y0, x1: x1, y1: y1}
-		ext := t.commitPhysNode(ep, it.node, childBox, scale, origin)
+		ext := t.commitPhysNode(ep, it.node, childBox, scale, origin, fullPass)
 		acc.foldChild(ep, childBox, ext, false)
 	}
 
-	// Commit Grid out-of-flow items against canonical grid-line edges.
 	for i := range cp.oofItems {
 		oof := &cp.oofItems[i]
-		area := scrollInner
+		area := scrollport
 		if oof.isGrid {
-			cStart, cEnd := resolveAbsoluteGridAxisEdges(ep, oof.gridColumn, cp.gridColCounts, cp.gridCols, colLines, scrollInner.x0, scrollInner.x1, plan.isRTL)
-			rStart, rEnd := resolveAbsoluteGridAxisEdges(ep, oof.gridRow, cp.gridRowCounts, cp.gridRows, rowLines, scrollInner.y0, scrollInner.y1, false)
-			area = physBox{x0: cStart, y0: rStart, x1: cEnd, y1: rEnd}
+			area = physBox{
+				x0: resolveGridOOFLineEdge(oof.colRefs[0], colLines, scrollport.x0, scrollport.x1),
+				x1: resolveGridOOFLineEdge(oof.colRefs[1], colLines, scrollport.x0, scrollport.x1),
+				y0: resolveGridOOFLineEdge(oof.rowRefs[0], rowLines, scrollport.y0, scrollport.y1),
+				y1: resolveGridOOFLineEdge(oof.rowRefs[1], rowLines, scrollport.y0, scrollport.y1),
+			}
+			// Match grid.go resolveAbsoluteGridAxis: spanning a collapsed track
+			// with adjacent gutters may invert start/end; clamp to zero span.
+			if ep.diffPhys(area.x1, area.x0) < 0 {
+				if plan.isRTL {
+					area.x0 = ep.alias(area.x1)
+				} else {
+					area.x1 = ep.alias(area.x0)
+				}
+			}
+			if ep.diffPhys(area.y1, area.y0) < 0 {
+				area.y1 = ep.alias(area.y0)
+			}
 		}
-		childBox := resolveOOFPhysBox(ep, oof, area, contentBox)
-		ext := t.commitPhysNode(ep, oof.node, childBox, scale, origin)
+		childBox := resolveOOFPhysBox(ep, oof, area)
+		ext := t.commitPhysNode(ep, oof.node, childBox, scale, origin, fullPass)
 		acc.foldChild(ep, childBox, ext, true)
 	}
 	t.invalidateHiddenChildren(id, len(cp.gridItems)+len(cp.oofItems), scale, origin)
 }
 
-func buildGridAxisEdges(
-	ep *physEdgePlan,
-	startEdge, endEdge edgeID,
-	axis absoluteAxis,
-	tracks []physTrackPlan,
-	align AlignContent,
-	freeSpace, emptyOffset float32,
-	numNonCollapsed int,
-	reversed bool,
-	out []edgeID,
-) {
-	n := len(tracks)
-	if n == 0 {
-		return
-	}
-	axisSpan := ep.spanBetween(startEdge, endEdge)
-	axisPhys := axisSpan.toPhys(ep.scale)
-
-	// Find the last unconstrained flexible track (if any) when free space was
-	// consumed exactly without real track overflow.
-	lastFreeVis := -1
-	freeFactorSum := 0.0
-	usedNonFree := 0.0
-	hasFree := false
-	for vis := range n {
-		idx := vis
-		if reversed {
-			idx = n - 1 - vis
+func resolveGridOOFLineEdge(ref gridOOFLineRef, edges []edgeID, fbStart, fbEnd edgeID) edgeID {
+	if !ref.fromTrack {
+		if ref.fbEnd {
+			return fbEnd
 		}
-		tr := &tracks[idx]
-		if tr.isFree && tr.flexFactor > 0 {
-			hasFree = true
-			lastFreeVis = vis
-			freeFactorSum += float64(tr.flexFactor)
-		} else {
-			usedNonFree += float64(tr.baseSize) * ep.scale
-		}
+		return fbStart
 	}
-	// Close free fr tracks when remaining space fits without dropping below
-	// any free track's pre-flex base size. Ignore tiny float32 residual
-	// alignOffset (e.g. RTL stretch->end reversing a 1e-5 rounding leftover).
-	closeFr := hasFree && freeFactorSum >= 1.0 && axisPhys >= usedNonFree-1e-6*max(1.0, axisPhys)
-	freeAvail := axisPhys - usedNonFree
-	if closeFr {
-		buildGridAxisClosedFr(ep, startEdge, endEdge, axis, tracks, lastFreeVis, freeAvail, freeFactorSum, reversed, out)
-		return
+	idx := int(ref.trackIdx) * 2
+	if ref.useEnd {
+		idx++
 	}
-
-	// Non-fr alignment closure for space-between / end when freeSpace > 0.
-	if freeSpace > 0 && numNonCollapsed > 0 && buildGridAxisAligned(ep, startEdge, endEdge, axis, tracks, align, axisPhys, numNonCollapsed, reversed, out) {
-		return
-	}
-
-	// General forward emission sharing adjacent line edgeIDs.
-	buildGridAxisForward(ep, startEdge, axis, tracks, emptyOffset, reversed, out)
+	return edges[idx]
 }
 
 func gridTrackVisualIdx(vis, n int, reversed bool) int {
@@ -2085,17 +2320,70 @@ func gridTrackVisualIdx(vis, n int, reversed bool) int {
 	return vis
 }
 
+func buildGridAxisEdges(
+	ep *physEdgePlan,
+	startEdge, endEdge edgeID,
+	axis absoluteAxis,
+	tracks []physTrackPlan,
+	axPlan *physGridAxisPlan,
+	reversed bool,
+	out []edgeID,
+) {
+	n := len(tracks)
+	if n == 0 {
+		return
+	}
+	axisPhys := ep.spanBetween(startEdge, endEdge).toPhys(ep.scale)
+	if axPlan.closedFr && axPlan.freeFactorSum >= 1.0 {
+		if buildGridAxisClosedFr(ep, startEdge, endEdge, axis, tracks, axPlan.freeFactorSum, axisPhys, reversed, out) {
+			return
+		}
+	}
+	if axPlan.freeSpace > 0 && axPlan.numNonCollapsed > 0 &&
+		buildGridAxisAligned(ep, startEdge, endEdge, axis, tracks, axPlan.align, axisPhys, axPlan.numNonCollapsed, reversed, out) {
+		return
+	}
+	buildGridAxisForward(ep, startEdge, axis, tracks, axPlan.emptyOffset, reversed, out)
+}
+
 func buildGridAxisClosedFr(
 	ep *physEdgePlan,
 	startEdge, endEdge edgeID,
 	axis absoluteAxis,
 	tracks []physTrackPlan,
-	lastFreeVis int,
-	freeAvail, freeFactorSum float64,
+	freeFactorSum, axisPhys float64,
 	reversed bool,
 	out []edgeID,
-) {
+) bool {
 	n := len(tracks)
+	lastFreeVis := -1
+	usedNonFree := 0.0
+	for vis := range n {
+		idx := gridTrackVisualIdx(vis, n, reversed)
+		tr := &tracks[idx]
+		if tr.isFree && tr.flexFactor > 0 {
+			lastFreeVis = vis
+		} else {
+			usedNonFree += float64(tr.baseSize) * ep.scale
+		}
+	}
+	freeAvail := axisPhys - usedNonFree
+	if lastFreeVis < 0 || freeAvail < -1e-6*max(1.0, axisPhys) {
+		return false
+	}
+	// Verify solver-frozen pre-flex lower bounds before closing free tracks.
+	for vis := range n {
+		tr := &tracks[gridTrackVisualIdx(vis, n, reversed)]
+		if !tr.isFree {
+			continue
+		}
+		share := freeAvail * (float64(tr.flexFactor) / freeFactorSum)
+		minPhys := float64(tr.preFlexBase) * ep.scale
+		if share < minPhys-1e-6*max(1.0, minPhys, math.Abs(share)) {
+			return false
+		}
+	}
+
 	cursor := startEdge
 	for vis := range lastFreeVis {
 		idx := gridTrackVisualIdx(vis, n, reversed)
@@ -2105,8 +2393,7 @@ func buildGridAxisClosedFr(
 		if tr.isFree {
 			e = ep.addAxis(s, axis, 0, freeAvail*(float64(tr.flexFactor)/freeFactorSum))
 		}
-		out[2*idx] = s
-		out[2*idx+1] = e
+		out[2*idx], out[2*idx+1] = s, e
 		cursor = e
 	}
 	tail := endEdge
@@ -2118,13 +2405,12 @@ func buildGridAxisClosedFr(
 		if tr.isFree {
 			s = ep.addAxis(e, axis, 0, -freeAvail*(float64(tr.flexFactor)/freeFactorSum))
 		}
-		out[2*idx] = s
-		out[2*idx+1] = e
+		out[2*idx], out[2*idx+1] = s, e
 		tail = s
 	}
 	idx := gridTrackVisualIdx(lastFreeVis, n, reversed)
-	out[2*idx] = ep.alias(cursor)
-	out[2*idx+1] = ep.alias(tail)
+	out[2*idx], out[2*idx+1] = ep.alias(cursor), ep.alias(tail)
+	return true
 }
 
 func buildGridAxisAligned(
@@ -2139,59 +2425,51 @@ func buildGridAxisAligned(
 	out []edgeID,
 ) bool {
 	n := len(tracks)
-	switch align {
-	case AlignContentEnd, AlignContentFlexEnd:
+	if align == AlignContentEnd || align == AlignContentFlexEnd {
 		tail := endEdge
 		for vis := n - 1; vis >= 0; vis-- {
 			idx := gridTrackVisualIdx(vis, n, reversed)
 			e := tail
 			s := ep.addAxis(e, axis, -float64(tracks[idx].baseSize), 0)
-			out[2*idx] = s
-			out[2*idx+1] = e
+			out[2*idx], out[2*idx+1] = s, e
 			tail = s
 		}
 		return true
-	case AlignContentSpaceBetween:
-		if numNonCollapsed < 2 {
-			return false
-		}
-		used := 0.0
-		for i := range n {
-			used += float64(tracks[i].baseSize) * ep.scale
-		}
-		rem := axisPhys - used
-		if rem < 0 {
-			return false
-		}
-		step := rem / float64(numNonCollapsed-1)
-		cursor := startEdge
-		seen := 0
-		for vis := range n {
-			idx := gridTrackVisualIdx(vis, n, reversed)
-			tr := &tracks[idx]
-			isActive := !tr.isGutter && !tr.isCollapsed
-			s := cursor
-			if isActive && seen > 0 {
-				s = ep.addAxis(cursor, axis, 0, step)
-			}
-			var e edgeID
-			if isActive && seen == numNonCollapsed-1 {
-				e = ep.alias(endEdge)
-				s = ep.addAxis(e, axis, -float64(tr.baseSize), 0)
-			} else {
-				e = ep.addAxis(s, axis, float64(tr.baseSize), 0)
-			}
-			out[2*idx] = s
-			out[2*idx+1] = e
-			cursor = e
-			if isActive {
-				seen++
-			}
-		}
-		return true
-	default:
+	}
+	if align != AlignContentSpaceBetween || numNonCollapsed < 2 {
 		return false
 	}
+	used := 0.0
+	for i := range n {
+		used += float64(tracks[i].baseSize) * ep.scale
+	}
+	rem := axisPhys - used
+	if rem < 0 {
+		return false
+	}
+	step := rem / float64(numNonCollapsed-1)
+	cursor := startEdge
+	seen := 0
+	for vis := range n {
+		idx := gridTrackVisualIdx(vis, n, reversed)
+		tr := &tracks[idx]
+		isActive := !tr.isGutter && !tr.isCollapsed
+		s := cursor
+		if isActive && seen > 0 {
+			s = ep.addAxis(cursor, axis, 0, step)
+		}
+		e := ep.addAxis(s, axis, float64(tr.baseSize), 0)
+		if isActive && seen == numNonCollapsed-1 {
+			e = ep.alias(endEdge)
+			s = ep.addAxis(e, axis, -float64(tr.baseSize), 0)
+		}
+		out[2*idx], out[2*idx+1] = s, e
+		cursor = e
+		if isActive {
+			seen++
+		}
+	}
+	return true
 }
 
 func buildGridAxisForward(
@@ -2210,8 +2488,7 @@ func buildGridAxisForward(
 		tr := &tracks[idx]
 		s := ep.addAxis(cursor, axis, float64(tr.alignOffset), 0)
 		e := ep.addAxis(s, axis, float64(tr.baseSize), 0)
-		out[2*idx] = s
-		out[2*idx+1] = e
+		out[2*idx], out[2*idx+1] = s, e
 		cursor = e
 	}
 }
@@ -2221,11 +2498,11 @@ func alignGridItemPhysAxis(
 	areaStart, areaEnd edgeID,
 	axis absoluteAxis,
 	align AlignItems,
-	sizeSpec physSizeSpec,
-	allowStretch bool,
+	sizeDec physSizeDecision,
+	stretchApplied bool,
 	marginStart, marginEnd optF32,
 	padSum float64,
-	bSum int32,
+	bSum int64,
 	isRTL bool,
 ) (edgeID, edgeID) {
 	areaSpan := ep.spanBetween(areaStart, areaEnd)
@@ -2233,18 +2510,14 @@ func alignGridItemPhysAxis(
 
 	mStart := marginStart.unwrapOr(0)
 	mEnd := marginEnd.unwrapOr(0)
-	itemSpan := evalPhysSizeSpec(sizeSpec, areaSpan, padSum, bSum)
+	if stretchApplied {
+		return ep.insetAxis(areaStart, areaEnd, axis, float64(mStart), 0, float64(mEnd), 0)
+	}
+
+	itemSpan := evalPhysSizeDecision(sizeDec, areaSpan, padSum, bSum)
 	itemPhys := itemSpan.toPhys(ep.scale)
 	nonAutoSum := (float64(mStart) + float64(mEnd)) * ep.scale
-
-	// Stretch with no auto margins or clamps bridges directly between canonical grid lines.
 	keyword := resolveSelfAlignmentSafety(align, itemPhys+nonAutoSum > areaPhys)
-	if allowStretch && keyword == AlignItemsStretch && marginStart.isSome() && marginEnd.isSome() {
-		s := ep.addAxis(areaStart, axis, float64(mStart), 0)
-		e := ep.addAxis(areaEnd, axis, -float64(mEnd), 0)
-		e = ep.clampAxisPair(s, e, axis)
-		return s, e
-	}
 
 	autoCount := 0
 	if marginStart.isNone() {
@@ -2266,265 +2539,147 @@ func alignGridItemPhysAxis(
 		rmEndPhys = autoPhys
 	}
 
-	// Anchor end-aligned items directly to areaEnd so zero gap/overflow occurs.
-	endAligned := (keyword == AlignItemsEnd || keyword == AlignItemsFlexEnd) != isRTL
-	switch keyword {
-	case AlignItemsCenter:
-		offsetPhys := (areaPhys - itemPhys + rmStartPhys - rmEndPhys) / 2
-		s := ep.addAxis(areaStart, axis, 0, offsetPhys)
-		e := ep.addAxis(s, axis, itemSpan.logic, itemSpan.phys)
-		return s, e
-	default:
-		if endAligned {
-			e := ep.addAxis(areaEnd, axis, 0, -rmEndPhys)
-			s := ep.addAxis(e, axis, -itemSpan.logic, -itemSpan.phys)
-			return s, e
-		}
-		s := ep.addAxis(areaStart, axis, 0, rmStartPhys)
-		e := ep.addAxis(s, axis, itemSpan.logic, itemSpan.phys)
-		return s, e
+	if keyword == AlignItemsCenter {
+		s := ep.addAxis(areaStart, axis, 0, (areaPhys-itemPhys+rmStartPhys-rmEndPhys)/2)
+		return s, ep.addAxis(s, axis, itemSpan.logic, itemSpan.phys)
 	}
+	if (keyword == AlignItemsEnd || keyword == AlignItemsFlexEnd) != isRTL {
+		e := ep.addAxis(areaEnd, axis, 0, -rmEndPhys)
+		return ep.addAxis(e, axis, -itemSpan.logic, -itemSpan.phys), e
+	}
+	s := ep.addAxis(areaStart, axis, 0, rmStartPhys)
+	return s, ep.addAxis(s, axis, itemSpan.logic, itemSpan.phys)
 }
 
-func resolveAbsoluteGridAxisEdges(
-	ep *physEdgePlan,
-	placement Line[GridPlacement],
-	counts trackCounts,
-	tracks []physTrackPlan,
-	trackEdges []edgeID,
-	fallbackStart, fallbackEnd edgeID,
-	isReversed bool,
-) (edgeID, edgeID) {
-	minLine := -int16(counts.negativeImplicit)
-	maxLine := int16(counts.explicit + counts.positiveImplicit)
-	oz := resolveAbsolutelyPositionedGridTracks(lineIntoOriginZero(placement, counts.explicit))
+// --- Out-of-flow physical projection (strictly follows solver oofAxisDecision) ---
 
-	mapTrackIdx := func(l optOZLine) (int, bool) {
-		if !l.ok || int16(l.val) < minLine || int16(l.val) > maxLine {
-			return 0, false
-		}
-		idx, ok := l.val.tryIntoTrackVecIndex(counts)
-		if !ok {
-			return 0, false
-		}
-		return idx, true
-	}
-
-	collapsedEdge := func(trackVecIdx int, wantStart bool) edgeID {
-		// trackVecIdx points to a gutter line (even index). Map to neighboring
-		// non-collapsed track edge when possible.
-		if wantStart {
-			for i := trackVecIdx + 1; i < len(tracks); i += 2 {
-				if !tracks[i].isCollapsed {
-					if isReversed {
-						return trackEdges[2*i+1]
-					}
-					return trackEdges[2*i]
-				}
-			}
-		} else {
-			for i := trackVecIdx - 1; i >= 0; i -= 2 {
-				if !tracks[i].isCollapsed {
-					if isReversed {
-						return trackEdges[2*i]
-					}
-					return trackEdges[2*i+1]
-				}
-			}
-		}
-		if len(tracks) == 0 {
-			if wantStart != isReversed {
-				return fallbackStart
-			}
-			return fallbackEnd
-		}
-		if trackVecIdx < len(tracks) {
-			return trackEdges[2*trackVecIdx]
-		}
-		return trackEdges[2*(len(tracks)-1)+1]
-	}
-
-	var startEdge, endEdge edgeID
-	if idx, ok := mapTrackIdx(oz.start); ok {
-		startEdge = collapsedEdge(idx, true)
-	} else if isReversed {
-		startEdge = fallbackEnd
-	} else {
-		startEdge = fallbackStart
-	}
-	if idx, ok := mapTrackIdx(oz.end); ok {
-		endEdge = collapsedEdge(idx, false)
-	} else if isReversed {
-		endEdge = fallbackStart
-	} else {
-		endEdge = fallbackEnd
-	}
-
-	if isReversed {
-		if ep.coordLess(startEdge, endEdge) {
-			return startEdge, startEdge
-		}
-		return endEdge, startEdge
-	}
-	if ep.coordLess(endEdge, startEdge) {
-		return startEdge, startEdge
-	}
-	return startEdge, endEdge
-}
-
-func resolveOOFPhysBox(ep *physEdgePlan, oof *physOOFPlan, area, contentBox physBox) physBox {
-	x0, x1 := resolveOOFPhysAxis(ep, area.x0, area.x1, contentBox.x0, contentBox.x1, absoluteAxisHorizontal,
-		oof.inset.Left, oof.inset.Right, oof.margin.Left, oof.margin.Right,
-		oof.widthSpec, oof.stretchX, oof.size.Width, oof.staticPosition.X, oof.justifySelf, true, oof.isRTL, oof.isScrollX)
-	y0, y1 := resolveOOFPhysAxis(ep, area.y0, area.y1, contentBox.y0, contentBox.y1, absoluteAxisVertical,
-		oof.inset.Top, oof.inset.Bottom, oof.margin.Top, oof.margin.Bottom,
-		oof.heightSpec, oof.stretchY, oof.size.Height, oof.staticPosition.Y, oof.alignSelf, false, false, oof.isScrollY)
+func resolveOOFPhysBox(ep *physEdgePlan, oof *physOOFPlan, area physBox) physBox {
+	padH := float64(oof.padding.Left) + float64(oof.padding.Right)
+	padV := float64(oof.padding.Top) + float64(oof.padding.Bottom)
+	bH := borderSumH(oof.physBorder)
+	bV := borderSumV(oof.physBorder)
+	x0, x1 := resolveOOFPhysAxis(ep, area.x0, area.x1, absoluteAxisHorizontal, &oof.x, padH, bH)
+	y0, y1 := resolveOOFPhysAxis(ep, area.y0, area.y1, absoluteAxisVertical, &oof.y, padV, bV)
 	return physBox{x0: x0, y0: y0, x1: x1, y1: y1}
 }
 
-func resolveOOFPhysAxis(
-	ep *physEdgePlan,
-	areaStart, areaEnd, cbContentStart, cbContentEnd edgeID,
-	axis absoluteAxis,
-	insetStart, insetEnd optF32,
-	marginStart, marginEnd optF32,
-	sizeSpec physSizeSpec,
-	allowStretch bool,
-	finalSize float32,
-	sp axisStaticPosition,
-	align AlignItems,
-	isInline, reversed, isScrollAxis bool,
-) (edgeID, edgeID) {
+func resolveOOFPhysAxis(ep *physEdgePlan, areaStart, areaEnd edgeID, axis absoluteAxis, dec *oofAxisDecision, padSum float64, bSum int64) (edgeID, edgeID) {
 	areaSpan := ep.spanBetween(areaStart, areaEnd)
-	cbSize := areaSpan.toPhys(ep.scale)
-	startSome, endSome := insetStart.isSome(), insetEnd.isSome()
-	inS := float64(insetStart.unwrapOr(0))
-	inE := float64(insetEnd.unwrapOr(0))
-	mS := float64(marginStart.unwrapOr(0))
-	mE := float64(marginEnd.unwrapOr(0))
-	szSpan := evalPhysSizeSpec(sizeSpec, areaSpan, 0, 0)
-	szPhys := szSpan.toPhys(ep.scale)
-	if sizeSpec.kind == physSizeTarget {
-		szSpan = physSpan{logic: float64(finalSize)}
-		szPhys = float64(finalSize) * ep.scale
+	szSpan := evalPhysSizeDecision(dec.size, areaSpan, padSum, bSum)
+	inS := float64(dec.insetStart.unwrapOr(0))
+	inE := float64(dec.insetEnd.unwrapOr(0))
+	mS := float64(dec.marginStart.unwrapOr(0))
+	mE := float64(dec.marginEnd.unwrapOr(0))
+
+	if dec.mode == oofModeStatic {
+		s := ep.addAxis(areaStart, axis, float64(dec.staticOffset), 0)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+	}
+	if dec.mode == oofModeStartOnly {
+		s := ep.addAxis(areaStart, axis, inS+mS, 0)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+	}
+	if dec.mode == oofModeEndOnly {
+		e := ep.addAxis(areaEnd, axis, -(inE + mE), 0)
+		return ep.addAxis(e, axis, -szSpan.logic, -szSpan.phys), e
 	}
 
+	// Both insets are definite: collapse the solver-selected weaker edge when overconstrained.
+	imcbStart := ep.addAxis(areaStart, axis, inS, 0)
+	imcbEnd := ep.addAxis(areaEnd, axis, -inE, 0)
+	if dec.imcbCollapsed {
+		if dec.collapseStart {
+			imcbStart = ep.alias(imcbEnd)
+		} else {
+			imcbEnd = ep.alias(imcbStart)
+		}
+	}
+
+	switch dec.mode {
+	case oofModeBothStretch:
+		s := ep.addAxis(imcbStart, axis, mS, 0)
+		e := ep.addAxis(imcbEnd, axis, -mE, 0)
+		return s, e
+	case oofModeBothAutoMargin:
+		return resolveOOFAutoMargin(ep, imcbStart, imcbEnd, axis, dec, szSpan, mS, mE)
+	case oofModeBothAlignLimit:
+		return resolveOOFAlignLimit(ep, areaStart, areaEnd, imcbStart, imcbEnd, axis, dec, szSpan, mS, mE)
+	case oofModeBothAlignIMCB:
+		return alignOOFWithinEdges(ep, imcbStart, imcbEnd, axis, dec.alignEdge, szSpan, mS*ep.scale, mE*ep.scale)
+	default:
+		s := ep.addAxis(imcbStart, axis, mS, 0)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+	}
+}
+
+func resolveOOFAutoMargin(ep *physEdgePlan, imcbStart, imcbEnd edgeID, axis absoluteAxis, dec *oofAxisDecision, szSpan physSpan, mS, mE float64) (edgeID, edgeID) {
+	freePhys := ep.diffPhys(imcbEnd, imcbStart) - szSpan.toPhys(ep.scale)
+	var rmS float64
 	switch {
-	case startSome && !endSome:
-		s := ep.addAxis(areaStart, axis, inS+mS, 0)
-		e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-		return s, e
-	case !startSome && endSome:
-		e := ep.addAxis(areaEnd, axis, -(inE + mE), 0)
-		s := ep.addAxis(e, axis, -szSpan.logic, -szSpan.phys)
-		return s, e
-	case startSome && endSome:
-		imcbStart := ep.addAxis(areaStart, axis, inS, 0)
-		imcbEnd := ep.addAxis(areaEnd, axis, -inE, 0)
-		imcbEnd = ep.clampAxisPair(imcbStart, imcbEnd, axis)
-		// Exact stretch bridging when both insets are set, stretch alignment, no auto margins or clamps.
-		oofAlign := oofAlignmentFromResolved(align)
-		if allowStretch && marginStart.isSome() && marginEnd.isSome() && (oofAlign == oofAlignmentStretch || oofAlign == oofAlignmentNormal) {
-			s := ep.addAxis(imcbStart, axis, mS, 0)
-			e := ep.addAxis(imcbEnd, axis, -mE, 0)
-			return s, ep.clampAxisPair(s, e, axis)
-		}
-		imcbSize := max(ep.diffPhys(imcbEnd, imcbStart), 0)
-		freePhys := imcbSize - szPhys
-		var rmS, rmE float64
-		switch {
-		case marginStart.isSome() && marginEnd.isSome():
-			rmS, rmE = mS*ep.scale, mE*ep.scale
-		case marginStart.isSome():
-			rmS = mS * ep.scale
-			rmE = freePhys - rmS
-		case marginEnd.isSome():
-			rmE = mE * ep.scale
-			rmS = freePhys - rmE
-		default:
-			if freePhys < 0 && isInline {
-				if reversed {
-					rmS, rmE = freePhys, 0
-				} else {
-					rmS, rmE = 0, freePhys
-				}
-			} else {
-				rmS, rmE = freePhys/2, freePhys/2
-			}
-		}
-		if marginStart.isNone() || marginEnd.isNone() {
-			s := ep.addAxis(imcbStart, axis, 0, rmS)
-			e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-			return s, e
-		}
-		marginBoxSize := szPhys + rmS + rmE
-		edge := oofAlign.physicalEdge(reversed)
-		startEdgeKind := axisStaticEdgeStart
-		if reversed {
-			startEdgeKind = axisStaticEdgeEnd
-		}
-		if align.Safety() == SafetySafe && marginBoxSize > imcbSize {
-			edge = startEdgeKind
-		} else if align.Safety() == SafetyDefault && marginBoxSize > imcbSize && oofAlign != oofAlignmentNormal {
-			inSPhys := inS * ep.scale
-			inEPhys := cbSize - inE*ep.scale
-			limS := min(inSPhys, 0)
-			limE := max(inEPhys, cbSize)
-			if isScrollAxis {
-				if reversed {
-					limS = math.Inf(-1)
-				} else {
-					limE = math.Inf(1)
-				}
-			}
-			if marginBoxSize <= limE-limS {
-				var startPos float64
-				switch edge {
-				case axisStaticEdgeEnd:
-					startPos = inEPhys - marginBoxSize
-				case axisStaticEdgeCenter:
-					startPos = (inSPhys + inEPhys - marginBoxSize) / 2
-				default:
-					startPos = inSPhys
-				}
-				clamped := max(min(startPos, limE-marginBoxSize), limS)
-				s := ep.addAxis(areaStart, axis, 0, clamped+rmS)
-				e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-				return s, e
-			}
-			edge = startEdgeKind
-		}
-		switch edge {
-		case axisStaticEdgeEnd:
-			e := ep.addAxis(imcbEnd, axis, 0, -rmE)
-			s := ep.addAxis(e, axis, -szSpan.logic, -szSpan.phys)
-			return s, e
-		case axisStaticEdgeCenter:
-			offset := (imcbSize-marginBoxSize)/2 + rmS
-			s := ep.addAxis(imcbStart, axis, 0, offset)
-			e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-			return s, e
-		default:
-			s := ep.addAxis(imcbStart, axis, 0, rmS)
-			e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-			return s, e
+	case dec.marginStart.isSome():
+		rmS = mS * ep.scale
+	case dec.marginEnd.isSome():
+		rmS = freePhys - mE*ep.scale
+	case freePhys < 0 && dec.isInline:
+		if dec.reversed {
+			rmS = freePhys
 		}
 	default:
-		// Both insets are auto: position via static position relative to the container's border box.
-		_ = cbContentStart
-		_ = cbContentEnd
-		oa := oofAxis{
-			cbSize:         float32(cbSize / ep.scale),
-			staticPosition: sp,
-			alignment:      oofAlignmentFromResolved(align),
-			safety:         align.Safety(),
-			isInline:       isInline,
-			reversed:       reversed,
-			isScrollAxis:   isScrollAxis,
+		rmS = freePhys / 2
+	}
+	s := ep.addAxis(imcbStart, axis, 0, rmS)
+	return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+}
+
+func resolveOOFAlignLimit(ep *physEdgePlan, areaStart, areaEnd, imcbStart, imcbEnd edgeID, axis absoluteAxis, dec *oofAxisDecision, szSpan physSpan, mS, mE float64) (edgeID, edgeID) {
+	cbPhys := ep.diffPhys(areaEnd, areaStart)
+	imcbS := ep.diffPhys(imcbStart, areaStart)
+	imcbE := ep.diffPhys(imcbEnd, areaStart)
+	limS := min(imcbS, 0)
+	limE := max(imcbE, cbPhys)
+	if dec.limitUnbStart {
+		limS = math.Inf(-1)
+	}
+	if dec.limitUnbEnd {
+		limE = math.Inf(1)
+	}
+	rmS, rmE := mS*ep.scale, mE*ep.scale
+	marginBoxSize := szSpan.toPhys(ep.scale) + rmS + rmE
+	if dec.clampLimit {
+		var pos float64
+		switch dec.alignEdge {
+		case axisStaticEdgeEnd:
+			pos = imcbE - marginBoxSize
+		case axisStaticEdgeCenter:
+			pos = (imcbS + imcbE - marginBoxSize) / 2
+		default:
+			pos = imcbS
 		}
-		pos := oa.position(finalSize, line[float32]{start: float32(mS), end: float32(mE)})
-		s := ep.addAxis(areaStart, axis, float64(pos), 0)
-		e := ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
-		return s, e
+		clamped := max(min(pos, limE-marginBoxSize), limS)
+		s := ep.addAxis(areaStart, axis, 0, clamped+rmS)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+	}
+	// Step 3: align directly to the overflow limit rect (not imcb).
+	if dec.alignEdge == axisStaticEdgeEnd {
+		e := ep.addAxis(areaStart, axis, 0, limE-rmE)
+		return ep.addAxis(e, axis, -szSpan.logic, -szSpan.phys), e
+	}
+	s := ep.addAxis(areaStart, axis, 0, limS+rmS)
+	return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+}
+
+func alignOOFWithinEdges(ep *physEdgePlan, lo, hi edgeID, axis absoluteAxis, edge axisStaticEdge, szSpan physSpan, rmS, rmE float64) (edgeID, edgeID) {
+	switch edge {
+	case axisStaticEdgeEnd:
+		e := ep.addAxis(hi, axis, 0, -rmE)
+		return ep.addAxis(e, axis, -szSpan.logic, -szSpan.phys), e
+	case axisStaticEdgeCenter:
+		spanPhys := ep.diffPhys(hi, lo)
+		marginBoxSize := szSpan.toPhys(ep.scale) + rmS + rmE
+		s := ep.addAxis(lo, axis, 0, (spanPhys-marginBoxSize)/2+rmS)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
+	default:
+		s := ep.addAxis(lo, axis, 0, rmS)
+		return s, ep.addAxis(s, axis, szSpan.logic, szSpan.phys)
 	}
 }

@@ -29,6 +29,10 @@ type gridItem struct {
 	physMarginOpt  Rect[optF32]
 	physHorizAlign AlignItems
 	physVertAlign  AlignItems
+	physWidthDec   physSizeDecision
+	physHeightDec  physSizeDecision
+	physStretchX   bool
+	physStretchY   bool
 
 	alignSelf         AlignItems
 	justifySelf       AlignItems

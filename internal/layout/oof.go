@@ -170,9 +170,11 @@ func (a *oofAxis) endEdge() axisStaticEdge {
 	return axisStaticEdgeEnd
 }
 
-// insetModifiedContainingBlock returns the IMCB in this axis.
+// insetModifiedContainingBlock returns the IMCB in this axis along with
+// flags indicating whether overconstrained insets collapsed an edge and which
+// edge (start vs end) was collapsed.
 // https://www.w3.org/TR/css-position-3/#resolving-insets
-func (a *oofAxis) insetModifiedContainingBlock() line[float32] {
+func (a *oofAxis) insetModifiedContainingBlock() (line[float32], bool, bool) {
 	var imcb line[float32]
 	var weakerEdge axisStaticEdge
 	switch start, end := a.inset.start, a.inset.end; {
@@ -209,18 +211,22 @@ func (a *oofAxis) insetModifiedContainingBlock() line[float32] {
 
 	// Overconstrained insets: the weaker inset is reduced to bring the IMCB
 	// size up to zero.
+	collapsed := false
+	collapseStart := false
 	if imcb.end < imcb.start {
+		collapsed = true
 		if weakerEdge == axisStaticEdgeStart {
 			imcb.start = imcb.end
+			collapseStart = true
 		} else {
 			imcb.end = imcb.start
 		}
 	}
-	return imcb
+	return imcb, collapsed, collapseStart
 }
 
 func (a *oofAxis) insetModifiedContainingBlockSize() float32 {
-	imcb := a.insetModifiedContainingBlock()
+	imcb, _, _ := a.insetModifiedContainingBlock()
 	return imcb.end - imcb.start
 }
 
@@ -251,7 +257,7 @@ func (a *oofAxis) isStretchSized(isReplaced, isTable bool) bool {
 // https://www.w3.org/TR/css-position-3/#abspos-margins
 func (a *oofAxis) resolveMargins(size float32) line[float32] {
 	bothInsets := a.inset.start.isSome() && a.inset.end.isSome()
-	imcb := a.insetModifiedContainingBlock()
+	imcb, _, _ := a.insetModifiedContainingBlock()
 	freeSpace := imcb.end - imcb.start - size
 	start, end := a.margin.start, a.margin.end
 	switch {
@@ -279,7 +285,7 @@ func (a *oofAxis) resolveMargins(size float32) line[float32] {
 // final size and margins.
 // https://www.w3.org/TR/css-position-3/#abspos-alignment
 func (a *oofAxis) position(size float32, margin line[float32]) float32 {
-	imcb := a.insetModifiedContainingBlock()
+	imcb, _, _ := a.insetModifiedContainingBlock()
 	startSome, endSome := a.inset.start.isSome(), a.inset.end.isSome()
 	switch {
 	case !startSome && !endSome:
@@ -349,6 +355,91 @@ func (a *oofAxis) position(size float32, margin line[float32]) float32 {
 	return marginBoxStart + margin.start
 }
 
+// buildDecision freezes the exact positioning branch taken for this axis so
+// physical projection performs pure algebra without re-evaluating CSS rules.
+func (a *oofAxis) buildDecision(size float32, sizeDec physSizeDecision, margin line[float32], stretchApplied bool) oofAxisDecision {
+	imcb, collapsed, collapseStart := a.insetModifiedContainingBlock()
+	dec := oofAxisDecision{
+		imcbCollapsed: collapsed,
+		collapseStart: collapseStart,
+		insetStart:    a.inset.start,
+		insetEnd:      a.inset.end,
+		marginStart:   a.margin.start,
+		marginEnd:     a.margin.end,
+		size:          sizeDec,
+		limitUnbStart: a.isScrollAxis && a.reversed,
+		limitUnbEnd:   a.isScrollAxis && !a.reversed,
+		isInline:      a.isInline,
+		reversed:      a.reversed,
+	}
+	startSome, endSome := a.inset.start.isSome(), a.inset.end.isSome()
+	switch {
+	case !startSome && !endSome:
+		dec.mode = oofModeStatic
+		sp := a.staticPosition
+		marginBoxSize := size + margin.start + margin.end
+		var offset float32
+		if sp.align.safety == SafetySafe && marginBoxSize > imcb.end-imcb.start {
+			offset = alignInLine(imcb, marginBoxSize, a.startEdge())
+		} else {
+			offset = alignInLine(sp.area, marginBoxSize, sp.align.keyword)
+		}
+		dec.staticOffset = offset + margin.start
+		return dec
+	case startSome && !endSome:
+		dec.mode = oofModeStartOnly
+		return dec
+	case !startSome && endSome:
+		dec.mode = oofModeEndOnly
+		return dec
+	}
+	if stretchApplied {
+		dec.mode = oofModeBothStretch
+		return dec
+	}
+	if a.margin.start.isNone() || a.margin.end.isNone() {
+		dec.mode = oofModeBothAutoMargin
+		return dec
+	}
+	marginBoxSize := size + margin.start + margin.end
+	imcbSize := imcb.end - imcb.start
+	edge := a.alignment.physicalEdge(a.reversed)
+	switch a.safety {
+	case SafetyUnsafe:
+		dec.mode = oofModeBothAlignIMCB
+		dec.alignEdge = edge
+	case SafetySafe:
+		if marginBoxSize > imcbSize {
+			edge = a.startEdge()
+		}
+		dec.mode = oofModeBothAlignIMCB
+		dec.alignEdge = edge
+	default:
+		if marginBoxSize <= imcbSize || a.alignment == oofAlignmentNormal {
+			dec.mode = oofModeBothAlignIMCB
+			dec.alignEdge = edge
+			return dec
+		}
+		limit := line[float32]{start: f32Min(imcb.start, 0), end: f32Max(imcb.end, a.cbSize)}
+		if a.isScrollAxis {
+			if a.reversed {
+				limit.start = negInf32
+			} else {
+				limit.end = posInf32
+			}
+		}
+		dec.mode = oofModeBothAlignLimit
+		if marginBoxSize <= limit.end-limit.start {
+			dec.clampLimit = true
+			dec.alignEdge = edge
+		} else {
+			dec.clampLimit = false
+			dec.alignEdge = a.startEdge()
+		}
+	}
+	return dec
+}
+
 // computeOOFLayout runs the out-of-flow positioning pass for a container
 // after its layout algorithm produced out: it lays out the candidates and
 // merges their scrollable overflow into out.
@@ -373,14 +464,14 @@ func (t *Tree) computeOOFLayout(id NodeID, out *layoutOutput) {
 	}
 	style := &t.nodes[id].style
 	area := out.oofPositioningArea
-	overflowRect := t.performOOFLayout(id, candidates, area.size, area.offset, style.Direction, style.Overflow, gridInfo)
+	overflowRect := t.performOOFLayout(candidates, area.size, area.offset, style.Direction, style.Overflow, gridInfo)
 	t.putCandidates(candidates)
 	out.scrollableOverflowRect = rectUnion(out.scrollableOverflowRect, overflowRect)
 }
 
 // performOOFLayout lays out the given out-of-flow candidates against an
 // inset-resolution area and returns their scrollable overflow contribution.
-func (t *Tree) performOOFLayout(container NodeID, candidates []oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float32] {
+func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float32] {
 	var overflowRect Rect[float32]
 	isScrollContainer := containerOverflow.X.isScrollContainer() || containerOverflow.Y.isScrollContainer()
 	for _, candidate := range candidates {
@@ -391,7 +482,7 @@ func (t *Tree) performOOFLayout(container NodeID, candidates []oofCandidate, are
 		}
 		l := t.layoutOOFBox(candidate, areaSize, areaOffset, direction, containerOverflow, gridInfo, planPtr)
 		if planPtr != nil {
-			t.recordOOFPhysPlan(container, oofPlan)
+			t.stageOOFPhysPlan(oofPlan)
 		}
 
 		// Location is measured from the scroll origin (the inline-start
@@ -415,6 +506,7 @@ func (t *Tree) performOOFLayout(container NodeID, candidates []oofCandidate, are
 // containing block's border box.
 func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], areaOffset Point[float32], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo, outPlan *physOOFPlan) nodeLayout {
 	childStyle := &t.nodes[candidate.node].style
+	var colRefs, rowRefs [2]gridOOFLineRef
 	if gridInfo != nil {
 		areaRect := Rect[float32]{
 			Left:   areaOffset.X,
@@ -423,6 +515,10 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 			Bottom: areaOffset.Y + areaSize.Height,
 		}
 		gridArea := gridInfo.resolveAbsoluteGridArea(childStyle.GridRow, childStyle.GridColumn, direction, areaRect)
+		if t.shouldRecordPhysPlan() {
+			colRefs = gridInfo.columns.resolveAbsoluteGridAxisRefs(childStyle.GridColumn, direction.isRTL())
+			rowRefs = gridInfo.rows.resolveAbsoluteGridAxisRefs(childStyle.GridRow, false)
+		}
 		areaOffset = Point[float32]{X: gridArea.Left, Y: gridArea.Top}
 		areaSize = Size[float32]{
 			Width:  f32Max(0, gridArea.Right-gridArea.Left),
@@ -525,14 +621,14 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio), minSize, maxSize)
 	}
 
-	var finalSize Size[float32]
+	var finalSize, preFloorSize Size[float32]
 	if knownDimensions.Width.isSome() && knownDimensions.Height.isSome() {
-		finalSize = Size[float32]{Width: float32(knownDimensions.Width), Height: float32(knownDimensions.Height)}
+		preFloorSize = Size[float32]{Width: float32(knownDimensions.Width), Height: float32(knownDimensions.Height)}
 	} else {
 		measured := t.measureChildSizeBoth(candidate.node, knownDimensions, areaOpt, availableSpace, sizingModeContentSize)
-		finalSize = sizeUnwrapOr(knownDimensions, measured)
+		preFloorSize = sizeUnwrapOr(knownDimensions, measured)
 	}
-	finalSize = sizeMaybeClampF(finalSize, minSize, maxSize)
+	finalSize = sizeMaybeClampF(preFloorSize, minSize, maxSize)
 
 	layoutOutput := t.computeChildLayout(candidate.node, layoutInput{
 		knownDimensions:            optSize(finalSize),
@@ -584,30 +680,30 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float32], area
 	}
 	t.setPhysBorder(candidate.node, physBorder)
 	if t.shouldRecordPhysPlan() {
-		wSpec := resolvePhysSizeSpec(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, horizontalAxisSum(padding), areaOpt.Width, childStyle.MinSize.Width.Kind != DimAuto || childStyle.MaxSize.Width.Kind != DimAuto || !rootSizeMatchesStyle(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, paddingBorderSum.Width, areaOpt.Width))
-		hSpec := resolvePhysSizeSpec(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, verticalAxisSum(padding), areaOpt.Height, childStyle.MinSize.Height.Kind != DimAuto || childStyle.MaxSize.Height.Kind != DimAuto || !rootSizeMatchesStyle(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, paddingBorderSum.Height, areaOpt.Height))
-		stretchXOK := stretchWidth && f32BitEq(finalSize.Width, stretchFitSize.Width)
-		stretchYOK := stretchHeight && f32BitEq(finalSize.Height, stretchFitSize.Height)
+		rawStyleMin := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(childStyle.MinSize, areaOpt), aspectRatio), optSize(boxSizingAdjustment))
+		pbFloorW := f32BitEq(finalSize.Width, paddingBorderSum.Width) && maybeClampF(preFloorSize.Width, rawStyleMin.Width, maxSize.Width) < paddingBorderSum.Width
+		pbFloorH := f32BitEq(finalSize.Height, paddingBorderSum.Height) && maybeClampF(preFloorSize.Height, rawStyleMin.Height, maxSize.Height) < paddingBorderSum.Height
+		nonAutoMW := margin.Left.unwrapOr(0) + margin.Right.unwrapOr(0)
+		nonAutoMH := margin.Top.unwrapOr(0) + margin.Bottom.unwrapOr(0)
+		stretchXOK := stretchWidth && aspectRatio.isNone() &&
+			f32BitEq(finalSize.Width, stretchFitSize.Width) &&
+			horizontal.insetModifiedContainingBlockSize()-nonAutoMW >= 0
+		stretchYOK := stretchHeight && aspectRatio.isNone() &&
+			f32BitEq(finalSize.Height, stretchFitSize.Height) &&
+			vertical.insetModifiedContainingBlockSize()-nonAutoMH >= 0
+		wMod := stretchWidth || aspectRatio.isSome() || !rootSizeMatchesStyle(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, paddingBorderSum.Width, areaOpt.Width)
+		hMod := stretchHeight || aspectRatio.isSome() || !rootSizeMatchesStyle(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, paddingBorderSum.Height, areaOpt.Height)
+		wDec := makePhysSizeDecision(childStyle.Size.Width, childStyle.BoxSizing, finalSize.Width, horizontalAxisSum(padding), areaOpt.Width, pbFloorW, wMod)
+		hDec := makePhysSizeDecision(childStyle.Size.Height, childStyle.BoxSizing, finalSize.Height, verticalAxisSum(padding), areaOpt.Height, pbFloorH, hMod)
 		p := physOOFPlan{
-			node:           candidate.node,
-			isGrid:         gridInfo != nil,
-			gridRow:        childStyle.GridRow,
-			gridColumn:     childStyle.GridColumn,
-			inset:          Rect[optF32]{Left: left, Right: right, Top: top, Bottom: bottom},
-			margin:         margin,
-			size:           finalSize,
-			widthSpec:      wSpec,
-			heightSpec:     hSpec,
-			stretchX:       stretchXOK,
-			stretchY:       stretchYOK,
-			staticPosition: sp,
-			justifySelf:    justifySelf,
-			alignSelf:      alignSelf,
-			isScrollX:      containerOverflow.X.isScrollContainer(),
-			isScrollY:      containerOverflow.Y.isScrollContainer(),
-			isRTL:          direction.isRTL(),
-			overflow:       overflow,
-			reverseInline:  itemDirection != direction,
+			node:       candidate.node,
+			isGrid:     gridInfo != nil,
+			colRefs:    colRefs,
+			rowRefs:    rowRefs,
+			x:          horizontal.buildDecision(finalSize.Width, wDec, horizontalMargin, stretchXOK),
+			y:          vertical.buildDecision(finalSize.Height, hDec, verticalMargin, stretchYOK),
+			padding:    padding,
+			physBorder: physBorder,
 		}
 		if outPlan != nil {
 			*outPlan = p

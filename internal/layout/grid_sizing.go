@@ -187,7 +187,7 @@ func (t *Tree) trackSizingAlgorithm(
 	items []gridItem,
 	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
 	hasBaselineAlignedItem bool,
-) {
+) (closedFr bool, freeFactorSum float64) {
 	percentageBasis := innerNodeSize.getAbstract(axis).or(axisMinSize)
 	initializeTrackSizes(axisTracks, percentageBasis)
 
@@ -199,13 +199,13 @@ func (t *Tree) trackSizingAlgorithm(
 	allFixedFinal := true
 	for i := range axisTracks {
 		tr := &axisTracks[i]
+		tr.isFree = false
 		if tr.baseSize != tr.growthLimit || tr.minTrackSizingFunction.definiteValue(percentageBasis).isNone() {
 			allFixedFinal = false
-			break
 		}
 	}
 	if allFixedFinal {
-		return
+		return false, 0
 	}
 
 	gutterAdjustment := computeAlignmentGutterAdjustment(
@@ -257,7 +257,7 @@ func (t *Tree) trackSizingAlgorithm(
 		}
 	}
 
-	t.expandFlexibleTracks(
+	closedFr, freeFactorSum = t.expandFlexibleTracks(
 		axis,
 		axisTracks,
 		otherAxisTracks,
@@ -272,6 +272,7 @@ func (t *Tree) trackSizingAlgorithm(
 	if axisAlignment == AlignContentStretch {
 		stretchAutoTracks(axisTracks, axisMinSize, availForExpansion)
 	}
+	return closedFr, freeFactorSum
 }
 
 func flushPlannedBaseSizeIncreases(tracks []gridTrack) {
@@ -861,7 +862,7 @@ func (t *Tree) expandFlexibleTracks(
 	availForExpansion AvailableSpace,
 	innerNodeSize Size[optF32],
 	getTrackSizeEstimate func(*gridTrack, optF32) optF32,
-) {
+) (closedFr bool, freeFactorSum float64) {
 	sizer := intrinsicSizeMeasurer{
 		tree:                 t,
 		otherAxisTracks:      otherAxisTracks,
@@ -948,16 +949,21 @@ func (t *Tree) expandFlexibleTracks(
 		}
 	}
 
+	freeCount := 0
 	for i := range axisTracks {
 		tr := &axisTracks[i]
 		if tr.maxTrackSizingFunction.isFr() {
 			scaled := tr.maxTrackSizingFunction.Value * flexFraction
 			if canCloseFree && scaled >= tr.baseSize {
 				tr.isFree = true
+				freeCount++
+				freeFactorSum += float64(tr.maxTrackSizingFunction.Value)
 			}
 			tr.baseSize = f32Max(tr.baseSize, scaled)
 		}
 	}
+	closedFr = canCloseFree && freeCount > 0 && freeFactorSum >= 1.0
+	return closedFr, freeFactorSum
 }
 
 func findSizeOfFr(tracks []gridTrack, spaceToFill float32) float32 {

@@ -137,11 +137,24 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 
 	firstBaseline := none
 	if inputs.runMode == runModePerformLayout {
-		knownContent := Size[optF32]{
-			Width:  sizeOr(known, nodeSize).Width.maybeSub(some(horizontalAxisSum(contentBoxInset))).maybeMax(some(0)),
-			Height: sizeOr(known, nodeSize).Height.maybeSub(some(verticalAxisSum(contentBoxInset))).maybeMax(some(0)),
+		if t.shouldRecordPhysPlan() {
+			insetX := horizontalAxisSum(contentBoxInset)
+			insetY := verticalAxisSum(contentBoxInset)
+			tailClosesX := size.Width-insetX >= 0
+			tailClosesY := size.Height-insetY >= 0
+			pbFloorW := f32BitEq(size.Width, pbSum.Width) && clampedSize.Width < pbSum.Width
+			pbFloorH := f32BitEq(size.Height, pbSum.Height) && f32Max(clampedSize.Height, ratioHeight) < pbSum.Height
+			// Only certify contentFitsFlow when the final border-box size still
+			// equals known and measuredSize matches the exact known content box
+			// without clamping or rounding drift (root cause of P1-10).
+			contentFitsX := tailClosesX && known.Width.isSome() &&
+				f32BitEq(size.Width, float32(known.Width)) &&
+				f32BitEq(measuredSize.Width, float32(known.Width)-insetX)
+			contentFitsY := tailClosesY && known.Height.isSome() &&
+				f32BitEq(size.Height, float32(known.Height)) &&
+				f32BitEq(measuredSize.Height, float32(known.Height)-insetY)
+			t.stageLeafPhysPlan(padding, physBorder, scrollbarGutter, style.Overflow, style.Direction.isRTL(), tailClosesX, tailClosesY, pbFloorW, pbFloorH, measuredSize, contentFitsX, contentFitsY)
 		}
-		t.recordLeafPhysPlan(id, padding, physBorder, scrollbarGutter, style.Overflow, style.Direction.isRTL(), measuredSize, knownContent)
 		if n.leaf != nil {
 			// A summary never proves overflow or final geometry valid. Only the
 			// scalar for this exact leaf question is reusable within the Compute.

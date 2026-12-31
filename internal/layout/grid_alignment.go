@@ -67,6 +67,14 @@ type gridItemLayout struct {
 	margin               Rect[optF32]
 	horizontal, vertical AlignItems
 	baseline             float32
+	paddingBorderSize    Size[float32]
+	rawMinSize           Size[optF32]
+	didStretchW          bool
+	didStretchH          bool
+	widthDec             physSizeDecision
+	heightDec            physSizeDecision
+	stretchX             bool
+	stretchY             bool
 }
 
 // gridConstraints resolves the same area for track contributions, baseline
@@ -122,15 +130,19 @@ func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *g
 	}
 
 	w := inherentSize.Width
+	didStretchW := false
 	if w.isNone() && margin.Left.isSome() && margin.Right.isSome() && horizAlign.keyword() == AlignItemsStretch {
 		w = available.Width
+		didStretchW = true
 	}
 
 	ar := maybeApplyAspectRatio(Size[optF32]{Width: w, Height: inherentSize.Height}, aspectRatio)
 	w, h := ar.Width, ar.Height
 
+	didStretchH := false
 	if h.isNone() && margin.Top.isSome() && margin.Bottom.isSome() && vertAlign.keyword() == AlignItemsStretch {
 		h = available.Height
+		didStretchH = true
 	}
 
 	known = sizeMaybeClamp(maybeApplyAspectRatio(Size[optF32]{Width: w, Height: h}, aspectRatio), minSize, maxSize)
@@ -139,6 +151,10 @@ func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *g
 		details.physBorder = physBorder
 		details.margin = margin
 		details.horizontal, details.vertical = horizAlign, vertAlign
+		details.paddingBorderSize = paddingBorderSize
+		details.rawMinSize = sizeMaybeAdd(minimum, optSize(boxSizingAdjustment))
+		details.didStretchW = didStretchW
+		details.didStretchH = didStretchH
 	}
 	return
 }
@@ -151,7 +167,21 @@ func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF32], res
 	}
 	layoutOutput := t.layoutChild(mode, it.node, clamped, area, avail, sizingModeInherentSize)
 
-	finalSize := sizeMaybeClampF(sizeUnwrapOr(clamped, layoutOutput.size), minSize, maxSize)
+	preFloor := sizeUnwrapOr(clamped, layoutOutput.size)
+	finalSize := sizeMaybeClampF(preFloor, minSize, maxSize)
+	if mode == runModePerformLayout {
+		pb := result.paddingBorderSize
+		pbFloorX := f32BitEq(finalSize.Width, pb.Width) && maybeClampF(preFloor.Width, result.rawMinSize.Width, maxSize.Width) < pb.Width
+		pbFloorY := f32BitEq(finalSize.Height, pb.Height) && maybeClampF(preFloor.Height, result.rawMinSize.Height, maxSize.Height) < pb.Height
+		result.stretchX = result.didStretchW && it.aspectRatio.isNone() &&
+			f32BitEq(finalSize.Width, float32(available.Width)) && float32(available.Width) >= pb.Width
+		result.stretchY = result.didStretchH && it.aspectRatio.isNone() &&
+			f32BitEq(finalSize.Height, float32(available.Height)) && float32(available.Height) >= pb.Height
+		wMod := result.didStretchW || it.aspectRatio.isSome() || !rootSizeMatchesStyle(it.size.Width, it.boxSizing, finalSize.Width, pb.Width, area.Width)
+		hMod := result.didStretchH || it.aspectRatio.isSome() || !rootSizeMatchesStyle(it.size.Height, it.boxSizing, finalSize.Height, pb.Height, area.Height)
+		result.widthDec = makePhysSizeDecision(it.size.Width, it.boxSizing, finalSize.Width, horizontalAxisSum(result.box.padding), area.Width, pbFloorX, wMod)
+		result.heightDec = makePhysSizeDecision(it.size.Height, it.boxSizing, finalSize.Height, verticalAxisSum(result.box.padding), area.Height, pbFloorY, hMod)
+	}
 
 	result.baseline = childFirstBaseline(layoutOutput.firstBaseline, finalSize.Height, it.overflow.Y).unwrapOr(finalSize.Height)
 	result.box.size, result.box.scrollableOverflowRect = finalSize, layoutOutput.scrollableOverflowRect
@@ -187,6 +217,10 @@ func (t *Tree) alignAndPositionItem(
 		it.physMarginOpt = margin
 		it.physHorizAlign = result.horizontal.resolveSelfRelative(itemDirection, direction, true)
 		it.physVertAlign = result.vertical.resolveSelfRelative(itemDirection, direction, false)
+		it.physWidthDec = result.widthDec
+		it.physHeightDec = result.heightDec
+		it.physStretchX = result.stretchX
+		it.physStretchY = result.stretchY
 	}
 	horizAlign := result.horizontal.resolveSelfRelative(itemDirection, direction, true)
 	vertAlign := result.vertical.resolveSelfRelative(itemDirection, direction, false)

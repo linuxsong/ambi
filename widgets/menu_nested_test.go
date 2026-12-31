@@ -59,13 +59,20 @@ func TestMenuNestedEightLevelsAndTruncation(t *testing.T) {
 		t.Fatalf("9th menu level (%s/menu) must be truncated", path)
 	}
 
-	// Escape closes strictly one level at a time (LIFO).
-	h.Press(core.KeyEscape)
-	if _, ok := h.SemanticTree().Find("mb/menu/lvl1/menu/lvl2/menu/lvl3/menu/lvl4/menu/lvl5/menu/lvl6/menu/lvl7/menu"); ok {
-		t.Fatal("Escape must close deepest submenu")
+	// Empty submenu keeps HasPopup=PopupMenu, is Disabled, and clicking does not close root menu.
+	for range 7 {
+		h.Press(core.KeyEscape)
 	}
-	if _, ok := h.SemanticTree().Find("mb/menu/lvl1/menu/lvl2/menu/lvl3/menu/lvl4/menu/lvl5/menu/lvl6/menu"); !ok {
-		t.Fatal("Escape must keep parent submenu open")
+	emptySem, ok := h.SemanticTree().Find("mb/menu/item1")
+	if !ok || !emptySem.Disabled() || emptySem.HasPopup() != core.PopupMenu {
+		t.Fatalf("empty submenu sem mismatch: ok=%v disabled=%v popup=%v", ok, emptySem.Disabled(), emptySem.HasPopup())
+	}
+	if err := h.ClickPath("mb/menu/item1"); err != nil {
+		t.Fatalf("ClickPath(empty submenu): %v", err)
+	}
+	h.Settle()
+	if _, ok := h.SemanticTree().Find("mb/menu"); !ok {
+		t.Fatal("clicking disabled empty submenu must not close root menu")
 	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)

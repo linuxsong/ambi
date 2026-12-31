@@ -38,10 +38,10 @@ func TestMenuButtonOpenCloseVariantsAndFocusRestore(t *testing.T) {
 				return core.Column(
 					widgets.MenuButton("Primary",
 						widgets.MenuItem{ID: "p1", Title: "One"},
-					).ID("mb-pri").Variant(widgets.MenuButtonPrimary).Element(),
+					).ID("mb-pri").Subtle().Primary().Element(),
 					widgets.MenuButton("Subtle",
 						widgets.MenuItem{ID: "s1", Title: "Two"},
-					).ID("mb-sub").Variant(widgets.MenuButtonSubtle).Element(),
+					).ID("mb-sub").Primary().Subtle().Element(),
 					widgets.MenuButton("",
 						widgets.MenuItem{ID: "i1", Title: "Icon Action"},
 					).ID("mb-icon").Icon(testIconDot(core.ColorAccent)).Label("Actions").Element(),
@@ -286,31 +286,38 @@ func TestMenuRichKindsTypeaheadAndNormalization(t *testing.T) {
 						OnSelect: func(*core.Cx) { pinned.Set(!p) },
 					}),
 					widgets.MenuSeparator,
-					widgets.MenuRadioGroup("sort", s).
+					widgets.MenuRadioGroup(s).ID("sort").
 						Item("name", widgets.MenuItem{ID: "name", Title: "Name"}).
 						Item("date", widgets.MenuItem{ID: "date", Title: "Date Modified"}).
 						Item("size", widgets.MenuItem{ID: "size", Title: "Size"}).
 						Action(sortAct),
-					widgets.MenuRadioGroup("align", "left").
+					widgets.MenuRadioGroup("left").ID("align").
 						Item("left", widgets.MenuItem{Title: "Left"}).
 						Item("right", widgets.MenuItem{Title: "Right"}).
 						OnSelect(func(_ *core.Cx, v string) { onSelectSort = v }),
-					// Duplicate explicit IDs must be deduplicated cleanly.
+					// Duplicate explicit IDs, colliding radio group IDs, and duplicate option IDs deduplicate cleanly.
 					widgets.MenuItem{ID: "dup", Title: "Delta One"},
 					widgets.MenuItem{ID: "dup", Title: "Delta Two"},
 					widgets.MenuItem{ID: "dup", Title: "Bad Key", Keys: "not-a-valid-keystroke"},
+					widgets.MenuRadioGroup("x").ID("dup").
+						Item("x", widgets.MenuItem{ID: "opt", Title: "DupGrp X"}).
+						Item("y", widgets.MenuItem{ID: "opt", Title: "DupGrp Y"}).
+						OnSelect(nil),
+					widgets.MenuRadioGroup("x").ID("dup").
+						Item("x", widgets.MenuItem{ID: "opt", Title: "DupGrp2 X"}).
+						OnSelect(nil),
 					// Invalid combinations normalize gracefully without panicking.
 					widgets.MenuCheckboxItem(true, widgets.MenuSeparator),
 					widgets.MenuCheckboxItem(true, widgets.MenuSection("Ignored Check")),
 					widgets.MenuCheckboxItem(true, widgets.MenuSubmenu("SubWrap", widgets.MenuItem{Title: "Child"})),
-					widgets.MenuCheckboxItem(true, widgets.MenuRadioGroup("gwrap", 1).Item(1, widgets.MenuItem{Title: "One"}).OnSelect(nil)),
+					widgets.MenuCheckboxItem(true, widgets.MenuRadioGroup(1).ID("gwrap").Item(1, widgets.MenuItem{Title: "One"}).OnSelect(nil)),
 					widgets.MenuCheckboxItem(true, widgets.MenuCheckboxItem(false, widgets.MenuItem{ID: "doublechk", Title: "Double Check"})),
 					// RadioGroup sanitization: nested group/checkbox/radio/action/onselect/submenu/sep/section/dup/uncomparable.
-					widgets.MenuRadioGroup[any]("mixed", []int{1}).
+					widgets.MenuRadioGroup[any]([]int{1}).ID("mixed").
 						Item(1, widgets.MenuItem{Title: "Valid Any"}).
 						Item([]int{2}, widgets.MenuItem{Title: "Uncomparable"}).
 						OnSelect(nil),
-					widgets.MenuRadioGroup("badgrp", "a").
+					widgets.MenuRadioGroup("a").ID("badgrp").
 						Item("a", widgets.MenuCheckboxItem(true, widgets.MenuItem{Title: "Opt A"})).
 						Item("a", widgets.MenuItem{Title: "Dup A"}).
 						Item("b", widgets.MenuItem{
@@ -415,7 +422,7 @@ func TestMenuRichKindsTypeaheadAndNormalization(t *testing.T) {
 	t.Run("nil_builders_and_empty_items_are_safe", func(t *testing.T) {
 		t.Parallel()
 		var nilMB *widgets.MenuButtonElement
-		if nilMB.Variant(widgets.MenuButtonPrimary).Icon(nil).Content(nil).Label("x").Disabled(true).
+		if nilMB.Primary().Subtle().Icon(nil).Content(nil).Label("x").Disabled(true).
 			Style().Paint(core.PaintBindings{}).Ref(nil).Private().ID("x").ScopeID("s").Key("k").
 			GlobalKey(core.GlobalKey{}).Element() != nil {
 			t.Fatal("nil MenuButtonElement chain must return nil")
@@ -426,7 +433,7 @@ func TestMenuRichKindsTypeaheadAndNormalization(t *testing.T) {
 			t.Fatal("nil ContextMenuElement chain must return nil")
 		}
 		var nilRG *widgets.MenuRadioGroupBuilder[int]
-		if nilRG.Item(1, widgets.MenuItem{}).Disabled(true) != nil {
+		if nilRG.ID("g").Item(1, widgets.MenuItem{}).Disabled(true) != nil {
 			t.Fatal("nil MenuRadioGroupBuilder chain must return nil")
 		}
 		if (nilRG.Action(nil)).Title != "" || (nilRG.OnSelect(nil)).Title != "" {
@@ -550,4 +557,98 @@ func TestContextMenuPointerKeyboardDismissAndDisabled(t *testing.T) {
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
+}
+
+func TestMenuR1ActionErrorsAnonymousSiblingsEmptyContextBlockAndGroupDedup(t *testing.T) {
+	t.Parallel()
+
+	t.Run("action_error_reported_and_cataloged_for_click_and_keyboard", func(t *testing.T) {
+		t.Parallel()
+		unhandled := core.NewAction("menu.unhandled", core.Mutate)
+		failing := core.NewAction("menu.failing", core.Mutate)
+		app := core.NewApp()
+		app.On(failing.Handle(func(*core.Cx) error {
+			return core.ErrInvalidInput
+		}))
+		h := dev.NewHeadlessApp(
+			app,
+			dev.WithSize(400, 300),
+			dev.WithRoot(widgets.MenuButton("Acts",
+				widgets.MenuItem{ID: "u", Title: "Unhandled", Action: unhandled},
+				widgets.MenuItem{ID: "f", Title: "Failing", Action: failing},
+			).ID("acts").Element()),
+		)
+		defer h.Close()
+
+		if err := h.Click("acts"); err != nil {
+			t.Fatalf("Click(acts): %v", err)
+		}
+		h.Settle()
+		found := false
+		for _, a := range h.Actions() {
+			if a.Name == "menu.unhandled" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatal("Window.Actions() must register open menu item Action")
+		}
+		if err := h.ClickPath("acts/menu/u"); err != nil {
+			t.Fatalf("ClickPath(u): %v", err)
+		}
+		h.Settle()
+		if len(h.Errors()) != 1 {
+			t.Fatalf("expected 1 error for unhandled click action, got %v", h.Errors())
+		}
+
+		btnInfo, _ := dev.Inspect(h, "acts")
+		h.Focus(btnInfo.NodeID)
+		h.Settle()
+		h.Press(core.KeyDown)
+		h.Press(core.KeyDown)
+		h.Press(core.KeyEnter)
+		if len(h.Errors()) != 2 {
+			t.Fatalf("expected 2 errors after keyboard failing action, got %v", h.Errors())
+		}
+	})
+
+	t.Run("anonymous_siblings_empty_context_blocks_outer_and_label_empty", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.MenuButton("M1", widgets.MenuItem{Title: "A"}).Element(),
+				widgets.MenuButton("M2", widgets.MenuItem{Title: "B"}).Element(),
+				widgets.MenuButton("FallbackText", widgets.MenuItem{Title: "C"}).ID("empty-lbl").Label("").Element(),
+				widgets.ContextMenu(
+					[]widgets.MenuItem{{ID: "outer", Title: "Outer"}},
+					widgets.ContextMenu(
+						nil,
+						core.Div(core.Text("Inner")).ID("inner").Style(core.NewStyle().Width(120).Height(50).Build()),
+					).Element(),
+				).ID("outer-ctx").Element(),
+				widgets.ContextMenu(
+					[]widgets.MenuItem{{Title: "Sibling"}},
+					core.Div(core.Text("Other")).Style(core.NewStyle().Width(120).Height(50).Build()),
+				).Element(),
+			),
+			dev.WithSize(400, 320),
+		)
+		defer h.Close()
+
+		if errs := h.Errors(); len(errs) > 0 {
+			t.Fatalf("anonymous sibling menus must produce 0 errors, got %v", errs)
+		}
+		// Label("") must suppress visible text fallback on MenuButton.
+		if sem, ok := h.SemanticTree().Find("empty-lbl"); !ok || sem.Label() != "" {
+			t.Fatalf("MenuButton.Label(\"\") must suppress text fallback, got ok=%v label=%q", ok, sem.Label())
+		}
+		if err := h.RightClick("inner"); err != nil {
+			t.Fatalf("RightClick(inner): %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("outer-ctx/menu"); ok {
+			t.Fatal("empty inner ContextMenu must consume event and block outer ContextMenu")
+		}
+	})
 }

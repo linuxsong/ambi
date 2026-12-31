@@ -224,4 +224,96 @@ func TestMenuAimSafeTriangleGraceAndEscape(t *testing.T) {
 			t.Fatal("moving pointer must reclaim highlight")
 		}
 	})
+
+	t.Run("r1_cross_separator_preserves_aim_and_leave_clears_grace_and_dynamic_id", func(t *testing.T) {
+		t.Parallel()
+		prepend := core.NewState(false)
+		var picked string
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				items := []widgets.MenuItem{
+					{
+						ID:    "export",
+						Title: "Export",
+						Items: []widgets.MenuItem{
+							{ID: "pdf", Title: "PDF", OnSelect: func(*core.Cx) { picked = "pdf" }},
+							{ID: "png", Title: "PNG"},
+							{ID: "svg", Title: "SVG"},
+							{ID: "webp", Title: "WebP"},
+						},
+					},
+					widgets.MenuSeparator,
+					widgets.MenuSection("Other"),
+					{ID: "print", Title: "Print", OnSelect: func(*core.Cx) { picked = "print" }},
+				}
+				if prepend.Get(cx) {
+					items = append([]widgets.MenuItem{
+						{ID: "new-top", Title: "New Top", OnSelect: func(*core.Cx) { picked = "new-top" }},
+					}, items...)
+				}
+				return widgets.MenuButton("File", items...).ID("aimsep").Element()
+			}),
+			dev.WithSize(600, 400),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		if err := h.Click("aimsep"); err != nil {
+			t.Fatalf("Click(aimsep): %v", err)
+		}
+		h.Settle()
+		if err := h.ClickPath("aimsep/menu/export"); err != nil {
+			t.Fatalf("ClickPath(export): %v", err)
+		}
+		h.Settle()
+
+		expInfo, err := dev.InspectPath(h, "aimsep/menu/export")
+		if err != nil {
+			t.Fatalf("InspectPath(export): %v", err)
+		}
+		secInfo, err := dev.InspectPath(h, "aimsep/menu/item2")
+		if err != nil {
+			t.Fatalf("InspectPath(section): %v", err)
+		}
+		printInfo, err := dev.InspectPath(h, "aimsep/menu/print")
+		if err != nil {
+			t.Fatalf("InspectPath(print): %v", err)
+		}
+
+		// Crossing separator and section header must keep Export's aimOrigin intact.
+		movePointer(h, expInfo.Bounds.X+40, expInfo.Bounds.Y+expInfo.Bounds.Height/2)
+		movePointer(h, secInfo.Bounds.X+40, secInfo.Bounds.Y+secInfo.Bounds.Height/2)
+		movePointer(h, printInfo.Bounds.X+printInfo.Bounds.Width-10, printInfo.Bounds.Y+printInfo.Bounds.Height/2)
+		if _, ok := h.SemanticTree().Find("aimsep/menu/export/menu"); !ok {
+			t.Fatal("crossing separator/section must preserve safe triangle aimOrigin")
+		}
+
+		// Leaving the menu panel cancels aim grace so advancing past 250ms does not switch highlight.
+		h.LeaveWindow()
+		h.Advance(300 * time.Millisecond)
+		h.Settle()
+		if printSem, _ := h.SemanticTree().Find("aimsep/menu/print"); printSem.Selected() {
+			t.Fatal("panel leave must cancel aim grace timer so sibling is not selected later")
+		}
+
+		// Clicking already-open submenu then pressing ArrowRight must focus submenu list.
+		subMenuInfo, err := dev.InspectPath(h, "aimsep/menu/export/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(export/menu): %v", err)
+		}
+		h.Press(core.KeyRight)
+		if h.FocusedNode() != subMenuInfo.NodeID {
+			t.Fatalf("ArrowRight on open submenu must focus submenu list %d, got %d", subMenuInfo.NodeID, h.FocusedNode())
+		}
+
+		// Close submenu, select Print by ArrowDown, prepend a new row dynamically, then press Enter.
+		h.Press(core.KeyLeft)
+		h.Press(core.KeyDown)
+		prepend.Set(true)
+		h.Settle()
+		h.Press(core.KeyEnter)
+		if picked != "print" {
+			t.Fatalf("stable item ID tracking after prepend picked %q, want print", picked)
+		}
+	})
 }

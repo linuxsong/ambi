@@ -1,24 +1,11 @@
 package widgets
 
 import (
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/core"
-)
-
-// MenuButtonVariant selects the visual emphasis of a MenuButton trigger.
-type MenuButtonVariant uint8
-
-const (
-	// MenuButtonDefault renders a bordered surface trigger (default).
-	MenuButtonDefault MenuButtonVariant = iota
-	// MenuButtonPrimary renders a high-emphasis accent-filled trigger.
-	MenuButtonPrimary
-	// MenuButtonSubtle renders a borderless low-emphasis trigger.
-	MenuButtonSubtle
 )
 
 var (
@@ -32,15 +19,23 @@ var (
 	contextMenuHostBase = core.NewStyle().Column().Build()
 )
 
-func menuButtonEmphasis(v MenuButtonVariant) buttonEmphasis {
-	switch v {
-	case MenuButtonPrimary:
-		return buttonEmphasisPrimary
-	case MenuButtonSubtle:
-		return buttonEmphasisSubtle
-	default:
-		return buttonEmphasisDefault
-	}
+var namedKeyLabels = map[string]string{
+	"backspace": "Backspace",
+	"delete":    "Delete",
+	"enter":     "Enter",
+	"escape":    "Esc",
+	"tab":       "Tab",
+	"space":     "Space",
+	"left":      "Left",
+	"right":     "Right",
+	"up":        "Up",
+	"down":      "Down",
+	"home":      "Home",
+	"end":       "End",
+	"pageup":    "PageUp",
+	"pagedown":  "PageDown",
+	"insert":    "Insert",
+	"menu":      "Menu",
 }
 
 func formatMenuShortcut(keys string) string {
@@ -71,25 +66,6 @@ func formatMenuShortcut(keys string) string {
 		b.WriteString(formatNamedKey(keyText))
 	}
 	return b.String()
-}
-
-var namedKeyLabels = map[string]string{
-	"backspace": "Backspace",
-	"delete":    "Delete",
-	"enter":     "Enter",
-	"escape":    "Esc",
-	"tab":       "Tab",
-	"space":     "Space",
-	"left":      "Left",
-	"right":     "Right",
-	"up":        "Up",
-	"down":      "Down",
-	"home":      "Home",
-	"end":       "End",
-	"pageup":    "PageUp",
-	"pagedown":  "PageDown",
-	"insert":    "Insert",
-	"menu":      "Menu",
 }
 
 func formatNamedKey(name string) string {
@@ -213,7 +189,7 @@ func (mc *menuController) focusedLevelSlice(rootItems []MenuItem) (depth int, it
 	items = rootItems
 	for d := range depth {
 		idx := mc.levels[d].openSub
-		if idx < 0 || idx >= len(items) || items[idx].Items == nil {
+		if !validSubmenuTarget(d, idx, items) {
 			mc.truncate(d + 1)
 			return d, items
 		}
@@ -222,28 +198,23 @@ func (mc *menuController) focusedLevelSlice(rootItems []MenuItem) (depth int, it
 	return depth, items
 }
 
-func (mc *menuController) openSubmenuAt(depth, cur int, list []MenuItem) bool {
-	if depth+1 >= maxMenuDepth || cur < 0 || cur >= len(list) {
-		return false
-	}
-	if list[cur].Items == nil || !menuItemChoosable(&list[cur]) {
+func (mc *menuController) openSubmenuAt(cx *core.Cx, depth, cur int, list []MenuItem) bool {
+	if !validSubmenuTarget(depth, cur, list) {
 		return false
 	}
 	ids := resolveUniqueMenuIDs(list)
-	first := menuStep(list[cur].Items, -1, 1)
-	return mc.openChild(depth, cur, ids[cur], true, first)
-}
-
-func (mc *menuController) activateMenuItem(cx *core.Cx, item MenuItem) {
-	onSelect := item.OnSelect
-	action := item.Action
-	mc.closeAll()
-	if onSelect != nil {
-		onSelect(cx)
+	subItems := list[cur].Items
+	firstIdx := menuStep(subItems, -1, 1)
+	firstID := ""
+	if firstIdx >= 0 {
+		firstID = resolveUniqueMenuIDs(subItems).full[firstIdx]
 	}
-	if hasActionCall(action) {
-		_ = cx.Dispatch(action)
+	alreadyOpen := len(mc.levels) > depth+1 && mc.levels[depth].openSub == cur && mc.levels[depth].openSubID == ids.full[cur]
+	changed := mc.openChild(depth, cur, ids.full[cur], true, firstIdx, firstID)
+	if alreadyOpen && mc.validDepth(depth+1) && mc.levels[depth+1].listRef.NodeID().Valid() {
+		mc.levels[depth+1].listRef.Focus(cx)
 	}
+	return changed
 }
 
 func (mc *menuController) handleTypeahead(cx *core.Cx, ev core.KeyEvent, list []MenuItem, cur int) (int, bool) {
@@ -282,11 +253,11 @@ func (mc *menuController) handleMenuKey(cx *core.Cx, rootItems []MenuItem, ev co
 		return false
 	}
 	mc.cancelTimer()
-	mc.clearAim()
+	mc.aim.clear()
 	mc.byKey = true
-	if mc.hasLastPos {
+	if mc.aim.hasLastPos {
 		mc.hasKeyAt = true
-		mc.keyAt = mc.lastPos
+		mc.keyAt = mc.aim.lastPos
 	}
 	if ev.Key == core.KeyTab && (ev.Modifiers == core.ModifierNone || ev.Modifiers == core.ModifierShift) {
 		mc.closeAll()
@@ -300,13 +271,17 @@ func (mc *menuController) handleMenuKey(cx *core.Cx, rootItems []MenuItem, ev co
 	cur := mc.effectiveActive(depth, list)
 	mc.pick = menuPickNone
 	changed, moved, nextCur := mc.dispatchMenuNavKey(cx, key, ev, depth, cur, list)
-	if moved && depth < len(mc.levels) {
+	if moved && mc.validDepth(depth) {
+		ids := resolveUniqueMenuIDs(list)
 		mc.levels[depth].active = nextCur
+		if nextCur >= 0 && nextCur < len(ids.full) {
+			mc.levels[depth].activeID = ids.full[nextCur]
+			mc.levels[depth].ensureRowRef(nextCur).ScrollIntoView(cx, core.ScrollOptions{})
+		} else {
+			mc.levels[depth].activeID = ""
+		}
 		if mc.levels[depth].openSub != nextCur {
 			mc.truncate(depth + 1)
-		}
-		if nextCur >= 0 {
-			mc.levels[depth].ensureRowRef(nextCur).ScrollIntoView(cx, core.ScrollOptions{})
 		}
 		changed = true
 	}
@@ -337,7 +312,7 @@ func (mc *menuController) dispatchMenuNavKey(
 	case core.KeyEnd:
 		return false, true, menuStep(list, len(list), -1)
 	case core.KeyRight:
-		return mc.openSubmenuAt(depth, cur, list), false, cur
+		return mc.openSubmenuAt(cx, depth, cur, list), false, cur
 	case core.KeyLeft:
 		if depth > 0 {
 			return mc.truncate(depth), false, cur
@@ -348,9 +323,9 @@ func (mc *menuController) dispatchMenuNavKey(
 			return false, false, cur
 		}
 		if list[cur].Items != nil {
-			return mc.openSubmenuAt(depth, cur, list), false, cur
+			return mc.openSubmenuAt(cx, depth, cur, list), false, cur
 		}
-		mc.activateMenuItem(cx, list[cur])
+		mc.levels[depth].ensureRowRef(cur).Activate(cx)
 		return false, false, cur
 	default:
 		if idx, ok := mc.handleTypeahead(cx, ev, list, cur); ok {
@@ -361,9 +336,11 @@ func (mc *menuController) dispatchMenuNavKey(
 }
 
 type menuRenderOpts struct {
+	emitIDs   bool
 	scopeID   string
 	menuLabel string
 	private   bool
+	placement core.OverlayPlacement
 }
 
 func buildMenuRowStyle(m controlMetrics, it *MenuItem, enabled, highlighted bool) core.Style {
@@ -389,9 +366,7 @@ func buildMenuRowStyle(m controlMetrics, it *MenuItem, enabled, highlighted bool
 	if it.Destructive {
 		return sb.TextColor(core.ColorDanger).Build()
 	}
-	return sb.TextColor(core.ColorText).HoverFunc(func(s *core.StyleBuilder) {
-		s.Background(core.ColorSurfaceHover)
-	}).Build()
+	return sb.TextColor(core.ColorText).Build()
 }
 
 func buildMenuCheckMark(it *MenuItem) core.Element {
@@ -432,7 +407,7 @@ func buildMenuRowTitle(title, subtitle string, fontSize float32, destructiveHigh
 	).Style(menuTextColStyle)
 }
 
-func buildMenuSectionRow(it *MenuItem, relID string, first, private bool, fontSize float32) core.Element {
+func buildMenuSectionRow(it *MenuItem, rowID string, emitID, first, private bool, fontSize float32) core.Element {
 	sb := core.NewStyle().PaddingX(10).Shrink(0)
 	if first {
 		sb.PaddingY(2)
@@ -441,7 +416,10 @@ func buildMenuSectionRow(it *MenuItem, relID string, first, private bool, fontSi
 	}
 	row := core.Div(
 		core.Text(it.Title).Style(core.NewStyle().FontSize(max(float32(10), fontSize-2)).TextColor(core.ColorTextMuted).Bold().Truncate().Build()),
-	).ID(relID).Style(sb.Build())
+	).Style(sb.Build())
+	if emitID {
+		row.ID(rowID)
+	}
 	if private {
 		row.Private()
 	}
@@ -455,7 +433,8 @@ func buildMenuRow(
 	rootItems []MenuItem,
 	levelItems []MenuItem,
 	idx int,
-	uniqueID string,
+	rowID string,
+	fullID string,
 	activeIdx int,
 	validLevels int,
 	checks, icons bool,
@@ -467,7 +446,6 @@ func buildMenuRow(
 	lvl := &mc.levels[depth]
 	enabled := menuItemChoosable(it)
 	highlighted := enabled && idx == activeIdx
-	rowID := menuRadioOptionNodeID(it, uniqueID)
 	rowRef := lvl.ensureRowRef(idx)
 
 	var children []core.Element
@@ -481,22 +459,22 @@ func buildMenuRow(
 
 	hasSub := it.Items != nil && depth+1 < maxMenuDepth
 	isSubOpen := hasSub && lvl.openSub == idx && validLevels > depth+1
-	row := core.Div(children...).ID(rowID).Ref(rowRef).Disabled(!enabled)
-	if opts.private || it.private {
+	row := core.Div(children...).Ref(rowRef).Disabled(!enabled)
+	if opts.emitIDs {
+		row.ID(rowID)
+	}
+	if opts.private {
 		row.Private()
 	}
 	row.Style(buildMenuRowStyle(m, it, enabled, highlighted))
 	row.OnPointer(func(pcx *core.Cx, ev core.PointerEvent) bool {
-		mc.handleRowPointer(pcx, ev, levelItems, depth, idx, uniqueID)
+		mc.handleRowPointer(pcx, ev, levelItems, depth, idx, fullID)
 		return false
 	})
 
 	sem := core.NewSemantics().Role(menuItemRole(it.kind)).Label(it.Title)
 	if it.Subtitle != "" {
 		sem.Description(it.Subtitle)
-	}
-	if it.busy {
-		sem.Busy(true)
 	}
 	if it.radioGroup != nil {
 		sem.Index(it.radioIndex)
@@ -517,22 +495,23 @@ func buildMenuRow(
 		if enabled {
 			row.OnClick(func(*core.Cx) {
 				mc.cancelTimer()
-				mc.clearAim()
+				mc.aim.clear()
 				mc.hasKeyAt = false
-				if depth >= len(mc.levels) {
+				if !mc.validDepth(depth) {
 					return
 				}
 				if mc.levels[depth].openSub == idx && len(mc.levels) > depth+1 {
 					mc.truncate(depth + 1)
 				} else {
 					mc.levels[depth].active = idx
-					mc.openChild(depth, idx, uniqueID, false, -1)
+					mc.levels[depth].activeID = fullID
+					mc.openChild(depth, idx, fullID, false, -1, "")
 				}
 				mc.bump()
 			})
 		}
 		if isSubOpen {
-			row.Child(renderSubmenuOverlay(cx, mc, rootItems, it.Items, uniqueID, rowRef, depth, validLevels, opts))
+			row.Child(renderSubmenuOverlay(cx, mc, rootItems, it.Items, rowID, rowRef, depth, validLevels, opts))
 		}
 	} else {
 		if it.Keys != "" {
@@ -547,10 +526,16 @@ func buildMenuRow(
 			))
 		}
 		if enabled {
-			itemCopy := *it
+			onSelect := it.OnSelect
 			row.OnClick(func(ccx *core.Cx) {
-				mc.activateMenuItem(ccx, itemCopy)
+				mc.closeAll()
+				if onSelect != nil {
+					onSelect(ccx)
+				}
 			})
+			if hasActionCall(it.Action) {
+				row.Action(it.Action)
+			}
 		}
 	}
 	return core.WithSemantics(sem.Build(), row)
@@ -583,7 +568,10 @@ func renderMenuList(
 		Build()
 
 	lvl := &mc.levels[depth]
-	list := core.Div().ID("menu").Ref(lvl.listRef).Focusable(true).Style(listStyle)
+	list := core.Div().Ref(lvl.listRef).Focusable(true).Style(listStyle)
+	if opts.emitIDs {
+		list.ID("menu")
+	}
 	if opts.private {
 		list.Private()
 	}
@@ -596,16 +584,21 @@ func renderMenuList(
 	})
 
 	addListChild := func(el core.Element) {
-		list.Child(core.WithScopeID("menu", el))
+		if opts.emitIDs {
+			list.Child(core.WithScopeID("menu", el))
+			return
+		}
+		list.Child(el)
 	}
 
 	var curGroup *menuRadioGroup
+	var curGroupID string
 	var groupDiv *core.DivElement
 	var groupSem core.Semantics
 	flushGroup := func() {
 		if groupDiv != nil {
 			addListChild(core.WithSemantics(groupSem, groupDiv))
-			curGroup, groupDiv = nil, nil
+			curGroup, curGroupID, groupDiv = nil, "", nil
 			groupSem = core.Semantics{}
 		}
 	}
@@ -616,7 +609,11 @@ func renderMenuList(
 			flushGroup()
 			if it.radioGroup != nil {
 				curGroup = it.radioGroup
-				groupDiv = core.Div().ID(it.radioGroupID).Style(menuGroupColStyle)
+				curGroupID = ids.groups[i]
+				groupDiv = core.Div().Style(menuGroupColStyle)
+				if opts.emitIDs {
+					groupDiv.ID(curGroupID)
+				}
 				groupSem = core.NewSemantics().Role(core.RoleGroup).Count(it.radioCount).Build()
 			}
 		}
@@ -627,12 +624,16 @@ func renderMenuList(
 		}
 		if it.section {
 			flushGroup()
-			addListChild(buildMenuSectionRow(it, ids[i], i == 0, opts.private || it.private, m.fontSize))
+			addListChild(buildMenuSectionRow(it, ids.rows[i], opts.emitIDs, i == 0, opts.private, m.fontSize))
 			continue
 		}
-		row := buildMenuRow(cx, mc, rootItems, levelItems, i, ids[i], activeIdx, validLevels, checks, icons, depth, m, opts)
+		row := buildMenuRow(cx, mc, rootItems, levelItems, i, ids.rows[i], ids.full[i], activeIdx, validLevels, checks, icons, depth, m, opts)
 		if groupDiv != nil {
-			groupDiv.Child(core.WithScopeID(it.radioGroupID, row))
+			if opts.emitIDs {
+				groupDiv.Child(core.WithScopeID(curGroupID, row))
+			} else {
+				groupDiv.Child(row)
+			}
 		} else {
 			addListChild(row)
 		}
@@ -642,6 +643,9 @@ func renderMenuList(
 	sem := core.NewSemantics().Role(core.RoleMenu)
 	if opts.menuLabel != "" {
 		sem.Label(opts.menuLabel)
+	}
+	if activeIdx >= 0 && activeIdx < len(levelItems) {
+		sem.ActiveDescendant(lvl.ensureRowRef(activeIdx))
 	}
 	return core.WithSemantics(sem.Build(), list)
 }
@@ -661,7 +665,10 @@ func renderSubmenuOverlay(
 	childGen := mc.levels[childDepth].levelGen
 	parentListRef := mc.levels[parentDepth].listRef
 	subOpts := opts
-	subOpts.scopeID = subRelID
+	subOpts.scopeID = ""
+	if opts.emitIDs {
+		subOpts.scopeID = subRelID
+	}
 	subOpts.menuLabel = ""
 	return core.Overlay(core.OverlaySpec{
 		AnchorRef:       subRowRef,
@@ -677,7 +684,7 @@ func renderSubmenuOverlay(
 		},
 		OnDismiss: func(*core.Cx) {
 			mc.cancelTimer()
-			mc.clearAim()
+			mc.aim.clear()
 			if mc.truncate(childDepth) {
 				mc.bump()
 			}
@@ -705,7 +712,7 @@ func renderRootMenuOverlay(
 ) core.Element {
 	rootGen := mc.levels[0].levelGen
 	spec := core.OverlaySpec{
-		Placement:             core.OverlayBelow,
+		Placement:             opts.placement,
 		Gap:                   4,
 		MatchWidth:            matchWidth,
 		DismissOnOutsideClick: true,
@@ -724,7 +731,7 @@ func renderRootMenuOverlay(
 				return nil
 			}
 			el := renderMenuList(ocx, mc, rootItems, rootItems, 0, validLevels, opts)
-			if opts.scopeID != "" {
+			if opts.emitIDs && opts.scopeID != "" {
 				return core.WithScopeID(opts.scopeID, el)
 			}
 			return el
@@ -751,13 +758,43 @@ func renderRootMenuOverlay(
 	return core.Overlay(spec)
 }
 
+func attachMenuLifecycleEffects(ic *core.InitContext, mc *menuController, getState func(*core.Cx) (disabled bool, items []MenuItem)) {
+	core.Effect(ic, func(ecx *core.Cx) func() {
+		disabled, items := getState(ecx)
+		if disabled || len(items) == 0 {
+			mc.syncItems(nil)
+			mc.closeAll()
+			return nil
+		}
+		mc.syncItems(items)
+		return nil
+	})
+	core.Effect(ic, func(*core.Cx) func() {
+		return mc.dispose
+	})
+}
+
+func openMenuByKey(mc *menuController, items []MenuItem, pick menuPickMode) {
+	var firstIdx int
+	if pick == menuPickLast {
+		firstIdx = menuStep(items, len(items), -1)
+	} else {
+		firstIdx = menuStep(items, -1, 1)
+	}
+	firstID := ""
+	if firstIdx >= 0 {
+		firstID = resolveUniqueMenuIDs(items).full[firstIdx]
+	}
+	mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, pick, firstIdx, firstID)
+}
+
 // MenuButtonElement configures a button that opens an anchored popup menu.
 type MenuButtonElement struct {
 	common   commonConfig
 	text     string
 	icon     core.Element
 	content  core.Element
-	variant  MenuButtonVariant
+	emphasis buttonEmphasis
 	disabled bool
 	label    string
 	hasLabel bool
@@ -771,7 +808,7 @@ type menuButtonProps struct {
 	hasIcon    bool
 	content    core.Element
 	hasContent bool
-	variant    MenuButtonVariant
+	emphasis   buttonEmphasis
 	disabled   bool
 	label      string
 	hasLabel   bool
@@ -782,16 +819,25 @@ type menuButtonProps struct {
 func MenuButton(label string, items ...MenuItem) *MenuButtonElement {
 	return &MenuButtonElement{
 		text:  label,
-		items: slices.Clone(items),
+		items: cloneMenuItems(items),
 	}
 }
 
-// Variant selects the visual emphasis of the menu button trigger.
-func (e *MenuButtonElement) Variant(v MenuButtonVariant) *MenuButtonElement {
+// Primary selects high-emphasis primary styling (last-wins with Subtle).
+func (e *MenuButtonElement) Primary() *MenuButtonElement {
 	if e == nil {
 		return nil
 	}
-	e.variant = v
+	e.emphasis = buttonEmphasisPrimary
+	return e
+}
+
+// Subtle selects borderless low-emphasis styling (last-wins with Primary).
+func (e *MenuButtonElement) Subtle() *MenuButtonElement {
+	if e == nil {
+		return nil
+	}
+	e.emphasis = buttonEmphasisSubtle
 	return e
 }
 
@@ -813,7 +859,8 @@ func (e *MenuButtonElement) Content(el core.Element) *MenuButtonElement {
 	return e
 }
 
-// Label sets the explicit accessible label of the trigger button.
+// Label sets the explicit accessible label of the trigger button, suppressing
+// visible text fallback even when empty.
 func (e *MenuButtonElement) Label(label string) *MenuButtonElement {
 	if e == nil {
 		return nil
@@ -916,22 +963,9 @@ func newMenuButtonComp(ic *core.InitContext, props core.ReadSource[menuButtonPro
 		mc:            newMenuController(),
 		ownTriggerRef: core.NewRef(),
 	}
-	core.Effect(ic, func(ecx *core.Cx) func() {
+	attachMenuLifecycleEffects(ic, c.mc, func(ecx *core.Cx) (bool, []MenuItem) {
 		p := c.props.Get(ecx)
-		items := expandMenuItems(cloneMenuItems(p.items))
-		if p.disabled || len(items) == 0 {
-			c.mc.closeAll()
-			return nil
-		}
-		if c.mc.open && c.mc.validatePath(items) {
-			c.mc.cancelTimer()
-			c.mc.clearAim()
-			c.mc.bump()
-		}
-		return nil
-	})
-	core.Effect(ic, func(*core.Cx) func() {
-		return c.mc.dispose
+		return p.disabled, expandMenuItems(p.items)
 	})
 	return c
 }
@@ -940,7 +974,7 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
 	_ = c.mc.rev.Get(cx)
 
-	items := expandMenuItems(cloneMenuItems(p.items))
+	items := expandMenuItems(p.items)
 	isOpen := c.mc.open && !p.disabled && len(items) > 0
 	validLevels := 0
 	if isOpen {
@@ -952,7 +986,7 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 	iconOnly := p.hasIcon && !p.hasContent && p.text == ""
 	bp := buttonProps{
 		iconOnly:   iconOnly,
-		emphasis:   menuButtonEmphasis(p.variant),
+		emphasis:   p.emphasis,
 		disabled:   p.disabled,
 		hasLeading: p.hasIcon,
 		hasContent: p.hasContent,
@@ -985,7 +1019,7 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 				c.mc.closeAll()
 				return
 			}
-			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuPickNone, -1)
+			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuPickNone, -1, "")
 		})
 		btn.OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
 			if c.mc.open || ev.Modifiers != core.ModifierNone {
@@ -993,10 +1027,10 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 			}
 			switch ev.Key {
 			case core.KeyDown, core.KeyEnter, core.KeySpace:
-				c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, menuPickFirst, menuStep(items, -1, 1))
+				openMenuByKey(c.mc, items, menuPickFirst)
 				return true
 			case core.KeyUp:
-				c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, menuPickLast, menuStep(items, len(items), -1))
+				openMenuByKey(c.mc, items, menuPickLast)
 				return true
 			default:
 				return false
@@ -1010,9 +1044,11 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 	}
 	if isOpen {
 		opts := menuRenderOpts{
+			emitIDs:   p.common.ident.id != "",
 			scopeID:   p.common.ident.id,
 			menuLabel: semLabel,
 			private:   p.common.ident.private,
+			placement: core.OverlayBelow,
 		}
 		btn.Child(renderRootMenuOverlay(c.mc, items, anchorRef, true, validLevels, opts))
 	}
@@ -1020,7 +1056,7 @@ func (c *menuButtonComp) Build(cx *core.Cx) core.Element {
 		Role(core.RoleButton).
 		HasPopup(core.PopupMenu).
 		Expanded(isOpen)
-	if semLabel != "" {
+	if p.hasLabel || semLabel != "" {
 		sem.Label(semLabel)
 	}
 	return core.WithSemantics(sem.Build(), btn)
@@ -1040,7 +1076,7 @@ func (e *MenuButtonElement) Element() core.Element {
 		hasIcon:    hasIcon,
 		content:    content,
 		hasContent: hasContent,
-		variant:    e.variant,
+		emphasis:   e.emphasis,
 		disabled:   e.disabled,
 		label:      e.label,
 		hasLabel:   e.hasLabel,
@@ -1068,7 +1104,7 @@ type contextMenuProps struct {
 // ContextMenu returns a context-menu wrapper around child displaying items.
 func ContextMenu(items []MenuItem, child core.Element) *ContextMenuElement {
 	return &ContextMenuElement{
-		items: slices.Clone(items),
+		items: cloneMenuItems(items),
 		child: child,
 	}
 }
@@ -1164,22 +1200,9 @@ func newContextMenuComp(ic *core.InitContext, props core.ReadSource[contextMenuP
 		props: props,
 		mc:    newMenuController(),
 	}
-	core.Effect(ic, func(ecx *core.Cx) func() {
+	attachMenuLifecycleEffects(ic, c.mc, func(ecx *core.Cx) (bool, []MenuItem) {
 		p := c.props.Get(ecx)
-		items := expandMenuItems(cloneMenuItems(p.items))
-		if p.disabled || len(items) == 0 {
-			c.mc.closeAll()
-			return nil
-		}
-		if c.mc.open && c.mc.validatePath(items) {
-			c.mc.cancelTimer()
-			c.mc.clearAim()
-			c.mc.bump()
-		}
-		return nil
-	})
-	core.Effect(ic, func(*core.Cx) func() {
-		return c.mc.dispose
+		return p.disabled, expandMenuItems(p.items)
 	})
 	return c
 }
@@ -1188,7 +1211,7 @@ func (c *contextMenuComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
 	_ = c.mc.rev.Get(cx)
 
-	items := expandMenuItems(cloneMenuItems(p.items))
+	items := expandMenuItems(p.items)
 	isOpen := c.mc.open && !p.disabled && len(items) > 0
 	validLevels := 0
 	if isOpen {
@@ -1197,27 +1220,37 @@ func (c *contextMenuComp) Build(cx *core.Cx) core.Element {
 
 	host := core.Div(p.child)
 	applyRootVisual(host, contextMenuHostBase, p.common)
-	if !p.disabled && len(items) > 0 {
+	if !p.disabled {
 		host.OnContextMenu(func(_ *core.Cx, ev core.ContextMenuEvent) bool {
+			if len(items) == 0 {
+				c.mc.closeAll()
+				return true
+			}
 			byKey := ev.Source == core.ContextMenuKeyboard
 			pick := menuPickNone
-			firstActive := -1
+			firstIdx := -1
+			firstID := ""
 			if byKey {
 				pick = menuPickFirst
-				firstActive = menuStep(items, -1, 1)
+				firstIdx = menuStep(items, -1, 1)
+				if firstIdx >= 0 {
+					firstID = resolveUniqueMenuIDs(items).full[firstIdx]
+				}
 			}
 			if ev.Source == core.ContextMenuPointer || rectEmpty(ev.AnchorRect) {
-				c.mc.openRoot(menuTriggerPoint, ev.Position, core.Rect{}, ev.AnchorNode, byKey, pick, firstActive)
+				c.mc.openRoot(menuTriggerPoint, ev.Position, core.Rect{}, ev.AnchorNode, byKey, pick, firstIdx, firstID)
 			} else {
-				c.mc.openRoot(menuTriggerRect, ev.Position, ev.AnchorRect, ev.AnchorNode, byKey, pick, firstActive)
+				c.mc.openRoot(menuTriggerRect, ev.Position, ev.AnchorRect, ev.AnchorNode, byKey, pick, firstIdx, firstID)
 			}
 			return true
 		})
 	}
 	if isOpen {
 		opts := menuRenderOpts{
-			scopeID: p.common.ident.id,
-			private: p.common.ident.private,
+			emitIDs:   p.common.ident.id != "",
+			scopeID:   p.common.ident.id,
+			private:   p.common.ident.private,
+			placement: core.OverlayBelow,
 		}
 		host.Child(renderRootMenuOverlay(c.mc, items, nil, false, validLevels, opts))
 	}

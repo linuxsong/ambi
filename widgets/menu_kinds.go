@@ -38,8 +38,6 @@ type MenuItem struct {
 	section      bool
 	kind         menuItemKind
 	checked      bool
-	private      bool
-	busy         bool
 	group        *menuRadioGroup
 	radioGroup   *menuRadioGroup
 	radioGroupID string
@@ -105,8 +103,8 @@ func MenuCheckboxItem(checked bool, item MenuItem) MenuItem {
 }
 
 // MenuRadioGroupBuilder constructs a controlled mutually exclusive group of
-// radio menu items. Add choices with Item, optionally call Disabled, and
-// finish with Action or OnSelect.
+// radio menu items. Add choices with Item, optionally call ID and Disabled,
+// and finish with Action or OnSelect.
 type MenuRadioGroupBuilder[T comparable] struct {
 	id           string
 	selected     T
@@ -120,13 +118,22 @@ type MenuRadioGroupBuilder[T comparable] struct {
 // MenuRadioGroup starts a controlled mutually exclusive group of menu items.
 // The choice whose value equals selected is checked; if none matches (or if
 // selected or a choice value is dynamically uncomparable at runtime), no choice
-// is checked. Finish the group with Action or OnSelect.
-func MenuRadioGroup[T comparable](id string, selected T) *MenuRadioGroupBuilder[T] {
+// is checked. Call ID to assign an explicit group identifier and finish the
+// group with Action or OnSelect.
+func MenuRadioGroup[T comparable](selected T) *MenuRadioGroupBuilder[T] {
 	return &MenuRadioGroupBuilder[T]{
-		id:           id,
 		selected:     selected,
 		uncomparable: !core.IsComparable(selected),
 	}
+}
+
+// ID sets the explicit identifier for the radio group container.
+func (g *MenuRadioGroupBuilder[T]) ID(id string) *MenuRadioGroupBuilder[T] {
+	if g == nil {
+		return nil
+	}
+	g.id = id
+	return g
 }
 
 func sanitizeRadioOption(item *MenuItem) {
@@ -219,9 +226,14 @@ func (g *MenuRadioGroupBuilder[T]) OnSelect(fn func(cx *core.Cx, value T)) MenuI
 	}
 }
 
+// cloneMenuItems deep-copies items while preserving nil vs non-nil empty slices
+// so empty submenus ([]MenuItem{}) remain distinguishable from leaf items (nil).
 func cloneMenuItems(items []MenuItem) []MenuItem {
-	if len(items) == 0 {
+	if items == nil {
 		return nil
+	}
+	if len(items) == 0 {
+		return []MenuItem{}
 	}
 	out := make([]MenuItem, len(items))
 	copy(out, items)
@@ -231,6 +243,15 @@ func cloneMenuItems(items []MenuItem) []MenuItem {
 		}
 	}
 	return out
+}
+
+func hasNonSeparatorMenuItem(items []MenuItem) bool {
+	for i := range items {
+		if !items[i].Separator {
+			return true
+		}
+	}
+	return false
 }
 
 func menuItemHasInvalidCheckbox(it *MenuItem) bool {
@@ -257,7 +278,8 @@ func menuNeedsExpandAt(items []MenuItem, depth int) bool {
 }
 
 // expandMenuItems flattens MenuRadioGroup entries into individual radio items,
-// normalizes invalid combinations, and enforces maxMenuDepth.
+// normalizes invalid combinations, and enforces maxMenuDepth without mutating
+// the caller's slice when expansion is unnecessary.
 func expandMenuItems(items []MenuItem) []MenuItem {
 	return expandMenuItemsAt(items, 0)
 }
@@ -299,7 +321,7 @@ func appendExpandedRadioGroup(out []MenuItem, it *MenuItem, srcIdx int) []MenuIt
 	}
 	grpID := grp.id
 	if grpID == "" {
-		grpID = "item" + strconv.Itoa(srcIdx)
+		grpID = "group" + strconv.Itoa(srcIdx)
 	}
 	// Allocate a distinct identity per expansion so reusing the same group
 	// value twice in one menu level produces separate RoleGroup containers.
@@ -307,7 +329,6 @@ func appendExpandedRadioGroup(out []MenuItem, it *MenuItem, srcIdx int) []MenuIt
 	for optIdx := range grp.options {
 		o := grp.options[optIdx].item
 		o.Disabled = o.Disabled || it.Disabled
-		o.private = o.private || it.private
 		o.kind = menuItemRadio
 		o.checked = grp.options[optIdx].checked
 		o.radioGroup = groupID
@@ -340,8 +361,7 @@ func menuStep(items []MenuItem, from, dir int) int {
 		return -1
 	}
 	for k := 1; k <= n; k++ {
-		j := from + dir*k
-		j = ((j % n) + n) % n
+		j := ((from+dir*k)%n + n) % n
 		if menuItemChoosable(&items[j]) {
 			return j
 		}
@@ -349,52 +369,83 @@ func menuStep(items []MenuItem, from, dir int) int {
 	return -1
 }
 
-func menuItemRawID(items []MenuItem, i int) string {
-	it := &items[i]
-	if it.radioGroup != nil {
-		return it.radioGroupID + "/" + it.radioOptionID()
-	}
-	if it.ID != "" {
-		return it.ID
-	}
-	if it.srcIndex > 0 {
-		return "item" + strconv.Itoa(it.srcIndex-1)
-	}
-	return "item" + strconv.Itoa(i)
+type resolvedMenuIDs struct {
+	rows   []string // unique node ID within the direct parent (menu list or radio group)
+	full   []string // unique logical key within the menu level ("<group>/<opt>" for radio options)
+	groups []string // unique group container ID for radio option items
 }
 
-// resolveUniqueMenuIDs guarantees sibling menu items never collide under
-// core's strict duplicate-ID check while preserving valid explicit IDs.
-func resolveUniqueMenuIDs(items []MenuItem) []string {
-	ids := make([]string, len(items))
-	seen := make(map[string]struct{}, len(items))
+func claimUniqueID(seen map[string]struct{}, preferred, fallbackPrefix string, index int) string {
+	candidate := preferred
+	if candidate == "" {
+		candidate = fallbackPrefix + strconv.Itoa(index)
+	}
+	if _, dup := seen[candidate]; dup {
+		base := fallbackPrefix + strconv.Itoa(index)
+		candidate = base
+		for suffix := 1; ; suffix++ {
+			if _, exists := seen[candidate]; !exists {
+				break
+			}
+			candidate = base + "_" + strconv.Itoa(suffix)
+		}
+	}
+	seen[candidate] = struct{}{}
+	return candidate
+}
+
+// resolveUniqueMenuIDs assigns collision-free IDs across regular rows, radio
+// group containers, and radio options in a single pass so rendering never
+// computes or re-deduplicates IDs.
+func resolveUniqueMenuIDs(items []MenuItem) resolvedMenuIDs {
+	res := resolvedMenuIDs{
+		rows:   make([]string, len(items)),
+		full:   make([]string, len(items)),
+		groups: make([]string, len(items)),
+	}
+	seenTop := make(map[string]struct{}, len(items))
+	groupIDs := make(map[*menuRadioGroup]string)
+	groupOpts := make(map[*menuRadioGroup]map[string]struct{})
 	for i := range items {
 		it := &items[i]
 		if it.Separator {
 			continue
 		}
-		base := menuItemRawID(items, i)
-		candidate := base
-		if _, dup := seen[candidate]; dup {
-			candidate = "item" + strconv.Itoa(i)
-			for suffix := 1; ; suffix++ {
-				if _, exists := seen[candidate]; !exists {
-					break
-				}
-				candidate = "item" + strconv.Itoa(i) + "_" + strconv.Itoa(suffix)
+		if it.radioGroup != nil {
+			gid, ok := groupIDs[it.radioGroup]
+			if !ok {
+				gid = claimUniqueID(seenTop, it.radioGroupID, "group", i)
+				groupIDs[it.radioGroup] = gid
+				groupOpts[it.radioGroup] = make(map[string]struct{}, it.radioCount)
 			}
+			optID := claimUniqueID(groupOpts[it.radioGroup], it.radioOptionID(), "item", it.radioIndex)
+			res.groups[i] = gid
+			res.rows[i] = optID
+			res.full[i] = gid + "/" + optID
+			continue
 		}
-		seen[candidate] = struct{}{}
-		ids[i] = candidate
+		preferred := it.ID
+		if preferred == "" && it.srcIndex > 0 {
+			preferred = "item" + strconv.Itoa(it.srcIndex-1)
+		}
+		id := claimUniqueID(seenTop, preferred, "item", i)
+		res.rows[i] = id
+		res.full[i] = id
 	}
-	return ids
+	return res
 }
 
-func menuRadioOptionNodeID(it *MenuItem, uniqueFull string) string {
-	if it.radioGroup != nil {
-		return it.radioOptionID()
+func resolveItemIndexByID(items []MenuItem, id string) int {
+	if id == "" || len(items) == 0 {
+		return -1
 	}
-	return uniqueFull
+	ids := resolveUniqueMenuIDs(items)
+	for i := range ids.full {
+		if ids.full[i] == id {
+			return i
+		}
+	}
+	return -1
 }
 
 func menuColumns(items []MenuItem) (checks, icons bool) {

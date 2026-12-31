@@ -37,24 +37,39 @@ const (
 	menuPickLast
 )
 
+type menuAimState struct {
+	active       bool
+	depth        int
+	origin       core.Point
+	hasLastPos   bool
+	lastPos      core.Point
+	lastPtrDepth int
+}
+
+func (a *menuAimState) clear() {
+	a.active = false
+	a.depth = 0
+	a.origin = core.Point{}
+}
+
 type menuLevel struct {
 	active    int
+	activeID  string
 	openSub   int
 	openSubID string
 	listRef   *core.Ref
-	subRef    *core.Ref
 	rowRefs   []*core.Ref
 	placed    core.PlacedOverlay
 	hasPlaced bool
 	levelGen  uint64
 }
 
-func newMenuLevel() menuLevel {
+func newMenuLevel(gen uint64) menuLevel {
 	return menuLevel{
-		active:  -1,
-		openSub: -1,
-		listRef: core.NewRef(),
-		subRef:  core.NewRef(),
+		active:   -1,
+		openSub:  -1,
+		listRef:  core.NewRef(),
+		levelGen: gen,
 	}
 }
 
@@ -136,50 +151,51 @@ func menuAimProtected(parent, child core.PlacedOverlay, origin, p, prevP core.Po
 type menuController struct {
 	rev *core.State[uint64]
 
-	open         bool
-	byKey        bool
-	pick         menuPickMode
-	hasKeyAt     bool
-	keyAt        core.Point
-	hasLastPos   bool
-	lastPos      core.Point
-	lastPtrDepth int
-	lastHoverIdx int
+	open     bool
+	byKey    bool
+	pick     menuPickMode
+	hasKeyAt bool
+	keyAt    core.Point
 
 	triggerMode menuTriggerMode
 	anchorPos   core.Point
 	anchorRect  core.Rect
 	triggerNode core.NodeID
 
-	levels     []menuLevel
-	focusDepth int
-
-	aimActive bool
-	aimDepth  int
-	aimOrigin core.Point
+	rootItems    []MenuItem
+	levels       []menuLevel
+	focusDepth   int
+	nextLevelGen uint64
+	aim          menuAimState
 
 	timer          core.TimerHandle
 	timerKind      menuTimerKind
 	timerSeq       uint64
 	timerDepth     int
-	timerItemIdx   int
 	timerItemID    string
 	typeaheadBuf   string
 	typeaheadTimer core.TimerHandle
 	typeaheadSeq   uint64
-
-	pendingGraceItems []MenuItem
-	pendingGraceDepth int
-	pendingGraceIdx   int
-	pendingGraceID    string
 }
 
 func newMenuController() *menuController {
 	return &menuController{
-		rev:          core.NewState[uint64](0),
-		lastPtrDepth: -1,
-		lastHoverIdx: -1,
+		rev: core.NewState[uint64](0),
+		aim: menuAimState{lastPtrDepth: -1},
 	}
+}
+
+func (mc *menuController) allocLevelGen() uint64 {
+	mc.nextLevelGen++
+	return mc.nextLevelGen
+}
+
+func (mc *menuController) validDepth(depth int) bool {
+	return mc.open && depth >= 0 && depth < len(mc.levels)
+}
+
+func (mc *menuController) validLevelItem(depth, idx int, items []MenuItem) bool {
+	return mc.validDepth(depth) && idx >= 0 && idx < len(items)
 }
 
 func (mc *menuController) bump() {
@@ -192,12 +208,7 @@ func (mc *menuController) cancelTimer() {
 	mc.timerKind = menuTimerNone
 	mc.timerSeq++
 	mc.timerDepth = 0
-	mc.timerItemIdx = -1
 	mc.timerItemID = ""
-	mc.pendingGraceItems = nil
-	mc.pendingGraceDepth = 0
-	mc.pendingGraceIdx = -1
-	mc.pendingGraceID = ""
 }
 
 func (mc *menuController) clearTypeahead() {
@@ -210,35 +221,30 @@ func (mc *menuController) clearTypeahead() {
 func (mc *menuController) dispose() {
 	mc.cancelTimer()
 	mc.clearTypeahead()
+	mc.rootItems = nil
 }
 
-func (mc *menuController) clearAim() {
-	mc.aimActive = false
-	mc.aimDepth = 0
-	mc.aimOrigin = core.Point{}
-}
-
-func (mc *menuController) openRoot(mode menuTriggerMode, pos core.Point, rect core.Rect, triggerNode core.NodeID, byKey bool, pick menuPickMode, firstActive int) {
+func (mc *menuController) openRoot(mode menuTriggerMode, pos core.Point, rect core.Rect, triggerNode core.NodeID, byKey bool, pick menuPickMode, firstIdx int, firstID string) {
 	mc.cancelTimer()
 	mc.clearTypeahead()
-	mc.clearAim()
+	mc.aim.clear()
 	mc.open = true
 	mc.byKey = byKey
 	mc.pick = pick
-	mc.hasKeyAt = byKey && mc.hasLastPos
+	mc.hasKeyAt = byKey && mc.aim.hasLastPos
 	if mc.hasKeyAt {
-		mc.keyAt = mc.lastPos
+		mc.keyAt = mc.aim.lastPos
 	} else {
 		mc.keyAt = core.Point{}
 	}
-	mc.lastPtrDepth = -1
-	mc.lastHoverIdx = -1
+	mc.aim.lastPtrDepth = -1
 	mc.triggerMode = mode
 	mc.anchorPos = pos
 	mc.anchorRect = rect
 	mc.triggerNode = triggerNode
-	root := newMenuLevel()
-	root.active = firstActive
+	root := newMenuLevel(mc.allocLevelGen())
+	root.active = firstIdx
+	root.activeID = firstID
 	mc.levels = []menuLevel{root}
 	mc.focusDepth = 0
 	mc.bump()
@@ -247,7 +253,7 @@ func (mc *menuController) openRoot(mode menuTriggerMode, pos core.Point, rect co
 func (mc *menuController) closeAll() {
 	mc.cancelTimer()
 	mc.clearTypeahead()
-	mc.clearAim()
+	mc.aim.clear()
 	if !mc.open {
 		return
 	}
@@ -256,8 +262,7 @@ func (mc *menuController) closeAll() {
 	mc.pick = menuPickNone
 	mc.hasKeyAt = false
 	mc.keyAt = core.Point{}
-	mc.lastPtrDepth = -1
-	mc.lastHoverIdx = -1
+	mc.aim.lastPtrDepth = -1
 	mc.triggerMode = menuTriggerAnchor
 	mc.anchorPos = core.Point{}
 	mc.anchorRect = core.Rect{}
@@ -290,14 +295,14 @@ func (mc *menuController) truncate(keepLevels int) bool {
 		mc.focusDepth = keepLevels - 1
 		changed = true
 	}
-	if mc.aimActive && mc.aimDepth >= keepLevels-1 {
-		mc.clearAim()
+	if mc.aim.active && mc.aim.depth >= keepLevels-1 {
+		mc.aim.clear()
 	}
 	return changed
 }
 
-func (mc *menuController) openChild(depth, itemIdx int, itemID string, focusChild bool, firstActive int) bool {
-	if !mc.open || depth < 0 || depth >= len(mc.levels) || depth+1 >= maxMenuDepth {
+func (mc *menuController) openChild(depth, itemIdx int, itemID string, focusChild bool, firstActive int, firstID string) bool {
+	if !mc.validDepth(depth) || depth+1 >= maxMenuDepth {
 		return false
 	}
 	if len(mc.levels) > depth+1 && mc.levels[depth].openSub == itemIdx && mc.levels[depth].openSubID == itemID {
@@ -309,6 +314,7 @@ func (mc *menuController) openChild(depth, itemIdx int, itemID string, focusChil
 			}
 			if mc.levels[depth+1].active < 0 && firstActive >= 0 {
 				mc.levels[depth+1].active = firstActive
+				mc.levels[depth+1].activeID = firstID
 				changed = true
 			}
 		}
@@ -317,9 +323,9 @@ func (mc *menuController) openChild(depth, itemIdx int, itemID string, focusChil
 	mc.truncate(depth + 1)
 	mc.levels[depth].openSub = itemIdx
 	mc.levels[depth].openSubID = itemID
-	child := newMenuLevel()
+	child := newMenuLevel(mc.allocLevelGen())
 	child.active = firstActive
-	child.levelGen = mc.levels[depth].levelGen + 1
+	child.activeID = firstID
 	mc.levels = append(mc.levels, child)
 	if focusChild {
 		mc.focusDepth = depth + 1
@@ -328,7 +334,7 @@ func (mc *menuController) openChild(depth, itemIdx int, itemID string, focusChil
 }
 
 func (mc *menuController) recordPlaced(depth int, gen uint64, placed core.PlacedOverlay) {
-	if !mc.open || depth < 0 || depth >= len(mc.levels) {
+	if !mc.validDepth(depth) {
 		return
 	}
 	lvl := &mc.levels[depth]
@@ -339,23 +345,9 @@ func (mc *menuController) recordPlaced(depth int, gen uint64, placed core.Placed
 	lvl.hasPlaced = true
 }
 
-func (mc *menuController) validatePath(rootItems []MenuItem) bool {
-	if !mc.open || len(mc.levels) <= 1 {
-		return false
-	}
-	cur := rootItems
-	for d := 0; d < len(mc.levels)-1; d++ {
-		i := mc.levels[d].openSub
-		if d+1 >= maxMenuDepth || i < 0 || i >= len(cur) || !menuItemChoosable(&cur[i]) || cur[i].Items == nil {
-			return mc.truncate(d + 1)
-		}
-		ids := resolveUniqueMenuIDs(cur)
-		if mc.levels[d].openSubID != "" && mc.levels[d].openSubID != ids[i] {
-			return mc.truncate(d + 1)
-		}
-		cur = cur[i].Items
-	}
-	return false
+func validSubmenuTarget(depth, idx int, items []MenuItem) bool {
+	return depth+1 < maxMenuDepth && idx >= 0 && idx < len(items) &&
+		menuItemChoosable(&items[idx]) && items[idx].Items != nil
 }
 
 // validLevelCount computes the valid open submenu prefix without mutating mc,
@@ -368,11 +360,11 @@ func (mc *menuController) validLevelCount(rootItems []MenuItem) int {
 	cur := rootItems
 	for d := 0; d < len(mc.levels)-1; d++ {
 		i := mc.levels[d].openSub
-		if d+1 >= maxMenuDepth || i < 0 || i >= len(cur) || !menuItemChoosable(&cur[i]) || cur[i].Items == nil {
+		if !validSubmenuTarget(d, i, cur) {
 			break
 		}
 		ids := resolveUniqueMenuIDs(cur)
-		if mc.levels[d].openSubID != "" && mc.levels[d].openSubID != ids[i] {
+		if mc.levels[d].openSubID != "" && mc.levels[d].openSubID != ids.full[i] {
 			break
 		}
 		cur = cur[i].Items
@@ -381,8 +373,117 @@ func (mc *menuController) validLevelCount(rootItems []MenuItem) int {
 	return count
 }
 
+func (mc *menuController) validatePath(rootItems []MenuItem) bool {
+	if !mc.open || len(mc.levels) <= 1 {
+		return false
+	}
+	if keep := mc.validLevelCount(rootItems); keep < len(mc.levels) {
+		return mc.truncate(keep)
+	}
+	return false
+}
+
+func (mc *menuController) levelItems(depth int) []MenuItem {
+	if depth < 0 {
+		return nil
+	}
+	cur := mc.rootItems
+	for d := range depth {
+		if d >= len(mc.levels) {
+			return nil
+		}
+		idx := mc.levels[d].openSub
+		if !validSubmenuTarget(d, idx, cur) {
+			return nil
+		}
+		cur = cur[idx].Items
+	}
+	return cur
+}
+
+func (mc *menuController) syncLevelActiveAndTimers(depth int, items []MenuItem) bool {
+	lvl := &mc.levels[depth]
+	changed := false
+	if lvl.activeID != "" {
+		idx := resolveItemIndexByID(items, lvl.activeID)
+		if idx < 0 || !menuItemChoosable(&items[idx]) {
+			lvl.active = -1
+			lvl.activeID = ""
+			changed = true
+		} else if lvl.active != idx {
+			lvl.active = idx
+			changed = true
+		}
+	} else if lvl.active >= len(items) || (lvl.active >= 0 && !menuItemChoosable(&items[lvl.active])) {
+		lvl.active = -1
+		changed = true
+	}
+	if mc.timerKind != menuTimerNone && mc.timerDepth == depth {
+		idx := resolveItemIndexByID(items, mc.timerItemID)
+		invalidOpen := mc.timerKind == menuTimerOpen && !validSubmenuTarget(depth, idx, items)
+		invalidGrace := mc.timerKind == menuTimerAimGrace && (idx < 0 || !menuItemChoosable(&items[idx]))
+		if invalidOpen || invalidGrace {
+			mc.cancelTimer()
+		}
+	}
+	return changed
+}
+
+// syncItems updates the committed item snapshot for event and timer callbacks,
+// reconciling stable openSubID/activeID bindings against dynamic item edits.
+// Must only be called from Effect or event callbacks, never from Build.
+func (mc *menuController) syncItems(items []MenuItem) {
+	mc.rootItems = items
+	if !mc.open || len(mc.levels) == 0 {
+		return
+	}
+	changed := false
+	cur := items
+	for d := 0; d < len(mc.levels); d++ {
+		if d > 0 {
+			parentIdx := mc.levels[d-1].openSub
+			if !validSubmenuTarget(d-1, parentIdx, cur) {
+				if mc.truncate(d) {
+					changed = true
+				}
+				break
+			}
+			cur = cur[parentIdx].Items
+		}
+		if d < len(mc.levels)-1 && mc.levels[d].openSubID != "" {
+			nextIdx := resolveItemIndexByID(cur, mc.levels[d].openSubID)
+			if !validSubmenuTarget(d, nextIdx, cur) {
+				if mc.truncate(d + 1) {
+					changed = true
+				}
+			} else if mc.levels[d].openSub != nextIdx {
+				mc.levels[d].openSub = nextIdx
+				changed = true
+			}
+		}
+		if mc.syncLevelActiveAndTimers(d, cur) {
+			changed = true
+		}
+	}
+	if mc.validatePath(items) {
+		changed = true
+	}
+	if changed {
+		mc.cancelTimer()
+		mc.aim.clear()
+		mc.bump()
+	}
+}
+
 func (mc *menuController) effectiveActive(depth int, items []MenuItem) int {
-	if depth < 0 || depth >= len(mc.levels) {
+	if !mc.validDepth(depth) {
+		return -1
+	}
+	lvl := &mc.levels[depth]
+	if lvl.activeID != "" {
+		if idx := resolveItemIndexByID(items, lvl.activeID); idx >= 0 && menuItemChoosable(&items[idx]) {
+			return idx
+		}
 		return -1
 	}
 	if depth == 0 && mc.pick != menuPickNone {
@@ -391,59 +492,61 @@ func (mc *menuController) effectiveActive(depth int, items []MenuItem) int {
 		}
 		return menuStep(items, -1, 1)
 	}
-	return mc.levels[depth].active
+	if lvl.active >= 0 && lvl.active < len(items) && menuItemChoosable(&items[lvl.active]) {
+		return lvl.active
+	}
+	return -1
 }
 
 func (mc *menuController) shouldHoldAimCone(depth, itemIdx int, pos, prevPos core.Point, rtl bool) bool {
 	if depth >= len(mc.levels)-1 {
 		return false
 	}
-	if mc.lastPtrDepth > depth {
-		mc.clearAim()
+	if mc.aim.lastPtrDepth > depth {
+		mc.aim.clear()
 		mc.cancelTimer()
 		return false
 	}
 	parent := &mc.levels[depth]
 	child := &mc.levels[depth+1]
 	if itemIdx == parent.openSub {
-		mc.clearAim()
+		mc.aim.clear()
 		mc.cancelTimer()
-		mc.aimOrigin = pos
+		mc.aim.origin = pos
 		return false
 	}
 	if !parent.hasPlaced || !child.hasPlaced {
 		return false
 	}
-	if mc.aimActive && mc.aimDepth == depth {
-		if menuAimProtected(parent.placed, child.placed, mc.aimOrigin, pos, prevPos, rtl) {
+	if mc.aim.active && mc.aim.depth == depth {
+		if menuAimProtected(parent.placed, child.placed, mc.aim.origin, pos, prevPos, rtl) {
 			return true
 		}
-		mc.clearAim()
+		mc.aim.clear()
 		mc.cancelTimer()
 		return false
 	}
 	if rectContains(child.placed.TriggerRect, prevPos) &&
 		menuAimProtected(parent.placed, child.placed, prevPos, pos, prevPos, rtl) {
-		mc.aimActive = true
-		mc.aimDepth = depth
-		mc.aimOrigin = prevPos
+		mc.aim.active = true
+		mc.aim.depth = depth
+		mc.aim.origin = prevPos
 		return true
 	}
 	return false
 }
 
-func (mc *menuController) scheduleOpen(cx *core.Cx, depth, itemIdx int, itemID string) {
+func (mc *menuController) scheduleOpen(cx *core.Cx, depth int, itemID string) {
 	if !mc.open || depth+1 >= maxMenuDepth {
 		return
 	}
-	if mc.timerKind == menuTimerOpen && mc.timerDepth == depth && mc.timerItemIdx == itemIdx && mc.timerItemID == itemID {
+	if mc.timerKind == menuTimerOpen && mc.timerDepth == depth && mc.timerItemID == itemID {
 		return
 	}
 	mc.cancelTimer()
 	seq := mc.timerSeq
 	mc.timerKind = menuTimerOpen
 	mc.timerDepth = depth
-	mc.timerItemIdx = itemIdx
 	mc.timerItemID = itemID
 	mc.timer = cx.After(menuSubOpenDelay, func(*core.Cx) {
 		if !mc.open || mc.timerSeq != seq || mc.timerKind != menuTimerOpen {
@@ -451,67 +554,71 @@ func (mc *menuController) scheduleOpen(cx *core.Cx, depth, itemIdx int, itemID s
 		}
 		mc.timer = core.TimerHandle{}
 		mc.timerKind = menuTimerNone
-		if mc.hasKeyAt || mc.aimActive || depth >= len(mc.levels) {
+		if mc.hasKeyAt || mc.aim.active || !mc.validDepth(depth) {
 			return
 		}
-		if mc.levels[depth].active != itemIdx {
+		items := mc.levelItems(depth)
+		idx := resolveItemIndexByID(items, itemID)
+		if !validSubmenuTarget(depth, idx, items) || mc.levels[depth].activeID != itemID {
 			return
 		}
-		if mc.openChild(depth, itemIdx, itemID, false, -1) {
+		if mc.openChild(depth, idx, itemID, false, -1, "") {
 			mc.bump()
 		}
 	})
 }
 
-func (mc *menuController) scheduleAimGrace(cx *core.Cx, items []MenuItem, depth, itemIdx int, itemID string) {
-	if !mc.open || !mc.aimActive {
+func (mc *menuController) scheduleAimGrace(cx *core.Cx, depth int, itemID string) {
+	if !mc.open || !mc.aim.active {
 		return
 	}
-	if mc.timerKind != menuTimerAimGrace || mc.timerDepth != mc.aimDepth {
-		mc.cancelTimer()
-		seq := mc.timerSeq
-		mc.timerKind = menuTimerAimGrace
-		mc.timerDepth = mc.aimDepth
-		mc.timer = cx.After(menuAimGrace, func(tcx *core.Cx) {
-			if !mc.open || mc.timerSeq != seq || mc.timerKind != menuTimerAimGrace {
-				return
-			}
-			gItems := mc.pendingGraceItems
-			gDepth := mc.pendingGraceDepth
-			gIdx := mc.pendingGraceIdx
-			gID := mc.pendingGraceID
-			mc.timer = core.TimerHandle{}
-			mc.timerKind = menuTimerNone
-			mc.pendingGraceItems = nil
-			mc.pendingGraceDepth = 0
-			mc.pendingGraceIdx = -1
-			mc.pendingGraceID = ""
-			mc.clearAim()
-			if gDepth >= 0 && gDepth < len(mc.levels) && gIdx >= 0 && gIdx < len(gItems) {
-				mc.applyHoverTarget(tcx, gItems, gDepth, gIdx, gID, mc.lastPos)
-			}
-		})
-	}
-	mc.pendingGraceItems = items
-	mc.pendingGraceDepth = depth
-	mc.pendingGraceIdx = itemIdx
-	mc.pendingGraceID = itemID
+	// Always renew the grace timer on each protected pointer move.
+	mc.cancelTimer()
+	seq := mc.timerSeq
+	mc.timerKind = menuTimerAimGrace
+	mc.timerDepth = depth
+	mc.timerItemID = itemID
+	mc.timer = cx.After(menuAimGrace, func(tcx *core.Cx) {
+		if !mc.open || mc.timerSeq != seq || mc.timerKind != menuTimerAimGrace {
+			return
+		}
+		mc.timer = core.TimerHandle{}
+		mc.timerKind = menuTimerNone
+		mc.timerItemID = ""
+		mc.aim.clear()
+		if !mc.validDepth(depth) {
+			return
+		}
+		items := mc.levelItems(depth)
+		idx := resolveItemIndexByID(items, itemID)
+		if idx >= 0 {
+			mc.applyHoverTarget(tcx, items, depth, idx, itemID, mc.aim.lastPos)
+		}
+	})
 }
 
 func (mc *menuController) handleRowPointer(cx *core.Cx, ev core.PointerEvent, items []MenuItem, depth, itemIdx int, itemID string) {
-	if !mc.open || depth < 0 || depth >= len(mc.levels) || itemIdx < 0 || itemIdx >= len(items) {
+	if !mc.validLevelItem(depth, itemIdx, items) {
 		return
 	}
 	if ev.Phase != core.PointerEnter && ev.Phase != core.PointerMove {
 		return
 	}
-	prevPos := ev.Position
-	hadPrev := mc.hasLastPos
-	if hadPrev {
-		prevPos = mc.lastPos
+	if !menuItemChoosable(&items[itemIdx]) {
+		// Preserve lastPos across separators and section headers so crossing
+		// them from a submenu trigger row does not break the aiming cone.
+		if mc.timerKind == menuTimerOpen && mc.timerDepth == depth {
+			mc.cancelTimer()
+		}
+		return
 	}
-	mc.hasLastPos = true
-	mc.lastPos = ev.Position
+	prevPos := ev.Position
+	hadPrev := mc.aim.hasLastPos
+	if hadPrev {
+		prevPos = mc.aim.lastPos
+	}
+	mc.aim.hasLastPos = true
+	mc.aim.lastPos = ev.Position
 
 	if mc.hasKeyAt {
 		if ev.Position == mc.keyAt {
@@ -521,46 +628,48 @@ func (mc *menuController) handleRowPointer(cx *core.Cx, ev core.PointerEvent, it
 		mc.keyAt = core.Point{}
 	}
 
-	if mc.aimActive && depth != mc.aimDepth {
-		mc.clearAim()
+	if mc.aim.active && depth != mc.aim.depth {
+		mc.aim.clear()
 		mc.cancelTimer()
 	}
 
 	rtl := cx.LayoutDirection() == core.LayoutDirectionRightToLeft
 	if hadPrev && mc.shouldHoldAimCone(depth, itemIdx, ev.Position, prevPos, rtl) {
-		mc.scheduleAimGrace(cx, items, depth, itemIdx, itemID)
-		mc.lastPtrDepth = depth
-		mc.lastHoverIdx = itemIdx
+		mc.scheduleAimGrace(cx, depth, itemID)
+		mc.aim.lastPtrDepth = depth
 		return
 	}
 	mc.applyHoverTarget(cx, items, depth, itemIdx, itemID, ev.Position)
-	mc.lastPtrDepth = depth
-	mc.lastHoverIdx = itemIdx
+	mc.aim.lastPtrDepth = depth
 }
 
 func (mc *menuController) handlePanelPointer(ev core.PointerEvent, depth int) {
-	if !mc.open || depth < 0 || depth >= len(mc.levels) {
+	if !mc.validDepth(depth) {
 		return
 	}
 	switch ev.Phase {
 	case core.PointerEnter, core.PointerMove:
-		mc.hasLastPos = true
-		mc.lastPos = ev.Position
-		if mc.aimActive && depth != mc.aimDepth {
-			mc.clearAim()
+		if mc.aim.active && depth != mc.aim.depth {
+			mc.aim.clear()
 			mc.cancelTimer()
 		}
-		mc.lastPtrDepth = depth
+		mc.aim.lastPtrDepth = depth
 	case core.PointerLeave:
 		if mc.timerKind == menuTimerOpen && mc.timerDepth == depth {
 			mc.cancelTimer()
+		}
+		if mc.aim.active && mc.aim.depth == depth {
+			mc.aim.clear()
+			if mc.timerKind == menuTimerAimGrace && mc.timerDepth == depth {
+				mc.cancelTimer()
+			}
 		}
 	case core.PointerDown, core.PointerUp, core.PointerCancel:
 	}
 }
 
 func (mc *menuController) applyHoverTarget(cx *core.Cx, items []MenuItem, depth, itemIdx int, itemID string, pos core.Point) {
-	if depth < 0 || depth >= len(mc.levels) || itemIdx < 0 || itemIdx >= len(items) {
+	if !mc.validLevelItem(depth, itemIdx, items) {
 		return
 	}
 	it := &items[itemIdx]
@@ -571,19 +680,21 @@ func (mc *menuController) applyHoverTarget(cx *core.Cx, items []MenuItem, depth,
 		return
 	}
 	lvl := &mc.levels[depth]
-	changed := lvl.active != itemIdx || mc.focusDepth != depth
+	changed := lvl.active != itemIdx || lvl.activeID != itemID || mc.focusDepth != depth
 	lvl.active = itemIdx
+	lvl.activeID = itemID
 	mc.focusDepth = depth
+	mc.pick = menuPickNone
 	if it.Items != nil && depth+1 < maxMenuDepth {
 		if lvl.openSub == itemIdx {
 			mc.cancelTimer()
-			mc.aimOrigin = pos
+			mc.aim.origin = pos
 		} else {
 			if len(mc.levels) > depth+1 {
 				mc.truncate(depth + 1)
 				changed = true
 			}
-			mc.scheduleOpen(cx, depth, itemIdx, itemID)
+			mc.scheduleOpen(cx, depth, itemID)
 		}
 	} else {
 		mc.cancelTimer()

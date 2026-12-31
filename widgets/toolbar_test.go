@@ -247,4 +247,81 @@ func TestToolbarPriorityOverflowSeparatorAndRoving(t *testing.T) {
 			t.Fatalf("Home moved to %d, want a %d", h.FocusedNode(), aInfo.NodeID)
 		}
 	})
+
+	t.Run("r1_shrink_entries_while_overflow_open_and_separator_only_static", func(t *testing.T) {
+		t.Parallel()
+		itemCount := core.NewState(5)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				n := itemCount.Get(cx)
+				tb := widgets.Toolbar().ID("shrink").Style(core.NewStyle().Width(180).Build())
+				for i := range n {
+					id := "it" + string(rune('0'+i))
+					tb.Item(widgets.ToolbarItem(
+						widgets.Button(id).ID(id).Style(core.NewStyle().Width(70).Build()).Element(),
+					).Priority(widgets.ToolbarPriority(10 - i)).Overflow(
+						widgets.MenuItem{ID: "ov-" + id, Title: id},
+					))
+				}
+				return core.Column(
+					tb.Element(),
+					widgets.Toolbar().ID("sep-only").OverflowItems(widgets.MenuSeparator).Element(),
+				)
+			}),
+			dev.WithSize(400, 300),
+		)
+		defer h.Close()
+
+		// Separator-only static OverflowItems must not show overflow trigger.
+		if _, err := dev.InspectPath(h, "sep-only/overflow"); err == nil {
+			t.Fatal("separator-only OverflowItems must not keep overflow trigger visible")
+		}
+		if err := h.ClickPath("shrink/overflow"); err != nil {
+			t.Fatalf("ClickPath(shrink/overflow): %v", err)
+		}
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("shrink/overflow/menu"); !ok {
+			t.Fatal("expected overflow menu open before shrinking entries")
+		}
+		// Shrinking entries from 5 to 1 while overflow menu is open must not panic
+		// on stale OverflowState.Collapsed indexes.
+		itemCount.Set(1)
+		h.Settle()
+		if _, ok := h.SemanticTree().Find("shrink/overflow/menu"); ok {
+			t.Fatal("overflow menu must close once narrowed entry list has no overflow")
+		}
+	})
+
+	t.Run("r1_anonymous_sibling_toolbars_no_duplicate_id_and_vertical_beside", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			core.Column(
+				widgets.Toolbar(widgets.Button("A").Element()).OverflowItems(widgets.MenuItem{Title: "S1"}).Element(),
+				widgets.Toolbar(widgets.Button("B").Element()).OverflowItems(widgets.MenuItem{Title: "S2"}).Element(),
+				widgets.Toolbar(widgets.Button("V").Element()).ID("vert-tb").Vertical().
+					OverflowItems(widgets.MenuItem{ID: "vs", Title: "Vert Item"}).Element(),
+			),
+			dev.WithSize(400, 400),
+		)
+		defer h.Close()
+
+		if errs := h.Errors(); len(errs) > 0 {
+			t.Fatalf("anonymous sibling toolbars must produce 0 errors, got %v", errs)
+		}
+		if err := h.ClickPath("vert-tb/overflow"); err != nil {
+			t.Fatalf("ClickPath(vert-tb/overflow): %v", err)
+		}
+		h.Settle()
+		moreInfo, err := dev.InspectPath(h, "vert-tb/overflow")
+		if err != nil {
+			t.Fatalf("InspectPath(vert-tb/overflow): %v", err)
+		}
+		menuInfo, err := dev.InspectPath(h, "vert-tb/overflow/menu")
+		if err != nil {
+			t.Fatalf("InspectPath(vert-tb/overflow/menu): %v", err)
+		}
+		if menuInfo.Bounds.X < moreInfo.Bounds.X+moreInfo.Bounds.Width-1 {
+			t.Fatalf("vertical toolbar overflow menu should place beside trigger: menu=%+v trigger=%+v", menuInfo.Bounds, moreInfo.Bounds)
+		}
+	})
 }

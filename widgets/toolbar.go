@@ -247,24 +247,23 @@ func newToolbarComp(ic *core.InitContext, props core.ReadSource[toolbarProps]) *
 		moreRef: core.NewRef(),
 	}
 	core.Effect(ic, func(ecx *core.Cx) func() {
+		_ = c.mc.rev.Get(ecx)
 		p := c.props.Get(ecx)
-		hasTrigger := p.overflowMode == ToolbarOverflowMenu || len(p.overflowItems) > 0
+		_ = c.ovState.Collapsed(ecx)
+		hasStaticOverflow := hasNonSeparatorMenuItem(p.overflowItems)
+		hasTrigger := p.overflowMode == ToolbarOverflowMenu || hasStaticOverflow
 		if p.disabled || !hasTrigger {
+			c.mc.syncItems(nil)
 			c.mc.closeAll()
 			return nil
 		}
-		if len(p.overflowItems) == 0 || c.mc.open {
-			items := c.buildOverflowItems(ecx, &p)
-			if len(items) == 0 {
-				c.mc.closeAll()
-				return nil
-			}
-			if c.mc.open && c.mc.validatePath(items) {
-				c.mc.cancelTimer()
-				c.mc.clearAim()
-				c.mc.bump()
-			}
+		items := c.buildOverflowItems(ecx, &p)
+		if !hasNonSeparatorMenuItem(items) {
+			c.mc.syncItems(nil)
+			c.mc.closeAll()
+			return nil
 		}
+		c.mc.syncItems(items)
 		return nil
 	})
 	core.Effect(ic, func(*core.Cx) func() {
@@ -335,19 +334,22 @@ func (c *toolbarComp) buildOverflowTrigger(
 			ActiveFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceActive) }).
 			FocusFunc(func(s *core.StyleBuilder) { s.Border(1, core.ColorFocus) })
 	}
+	emitIDs := p.common.ident.id != ""
 	more := core.Div(overflowMoreCanvas(16, p.vertical)).
-		ID("overflow").
 		Ref(c.moreRef).
 		Disabled(p.disabled).
 		Focusable(!p.disabled).
 		Style(trigSB.Build())
+	if emitIDs {
+		more.ID("overflow")
+	}
 	if !p.disabled {
 		more.OnClick(func(*core.Cx) {
 			if c.mc.open {
 				c.mc.closeAll()
 				return
 			}
-			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuPickNone, -1)
+			c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, false, menuPickNone, -1, "")
 		})
 		more.OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
 			if c.mc.open || ev.Modifiers != core.ModifierNone {
@@ -355,19 +357,19 @@ func (c *toolbarComp) buildOverflowTrigger(
 			}
 			switch ev.Key {
 			case core.KeyEnter, core.KeySpace:
-				c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, menuPickFirst, -1)
+				openMenuByKey(c.mc, menuItems, menuPickFirst)
 				return true
 			case core.KeyDown:
 				if p.vertical {
 					return false
 				}
-				c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, menuPickFirst, -1)
+				openMenuByKey(c.mc, menuItems, menuPickFirst)
 				return true
 			case core.KeyUp:
 				if p.vertical {
 					return false
 				}
-				c.mc.openRoot(menuTriggerAnchor, core.Point{}, core.Rect{}, 0, true, menuPickLast, -1)
+				openMenuByKey(c.mc, menuItems, menuPickLast)
 				return true
 			default:
 				return false
@@ -375,10 +377,16 @@ func (c *toolbarComp) buildOverflowTrigger(
 		})
 	}
 	if isOpen {
+		placement := core.OverlayBelow
+		if p.vertical {
+			placement = core.OverlayBeside
+		}
 		opts := menuRenderOpts{
+			emitIDs:   emitIDs,
 			scopeID:   "overflow",
 			menuLabel: moreLabel,
 			private:   p.common.ident.private,
+			placement: placement,
 		}
 		more.Child(renderRootMenuOverlay(c.mc, menuItems, c.moreRef, false, validLevels, opts))
 	}
@@ -389,7 +397,7 @@ func (c *toolbarComp) buildOverflowTrigger(
 		Expanded(isOpen).
 		Build()
 	el := core.WithSemantics(sem, more)
-	if p.common.ident.id != "" {
+	if emitIDs {
 		return core.WithScopeID(p.common.ident.id, el)
 	}
 	return el
@@ -403,13 +411,14 @@ func (c *toolbarComp) Build(cx *core.Cx) core.Element {
 	m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 	moreLabel := readStrings(cx).moreOptions
 
-	hasTrigger := p.overflowMode == ToolbarOverflowMenu || len(p.overflowItems) > 0
+	hasStaticOverflow := hasNonSeparatorMenuItem(p.overflowItems)
+	hasTrigger := p.overflowMode == ToolbarOverflowMenu || hasStaticOverflow
 	var menuItems []MenuItem
 	isOpen := c.mc.open && !p.disabled && hasTrigger
 	validLevels := 0
 	if isOpen {
 		menuItems = c.buildOverflowItems(cx, &p)
-		if len(menuItems) == 0 {
+		if !hasNonSeparatorMenuItem(menuItems) {
 			isOpen = false
 		} else {
 			validLevels = c.mc.validLevelCount(menuItems)
@@ -424,7 +433,7 @@ func (c *toolbarComp) Build(cx *core.Cx) core.Element {
 		Items:              c.buildRowItems(&p),
 		OverflowTrigger:    trigger,
 		State:              c.ovState,
-		AlwaysShowOverflow: len(p.overflowItems) > 0,
+		AlwaysShowOverflow: hasStaticOverflow,
 	}).Disabled(p.disabled)
 
 	defSB := core.NewStyle().AlignItems(core.Center).Gap(4).TextColor(core.ColorText)

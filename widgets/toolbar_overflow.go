@@ -159,11 +159,21 @@ func buildToolbarOverflowItems(
 		}
 	}
 
-	if len(collapsed) > 0 {
-		first := collapsed[0]
-		last := collapsed[len(collapsed)-1]
+	valid := make([]int, 0, len(collapsed))
+	for _, idx := range collapsed {
+		if idx < 0 || idx >= len(entries) {
+			continue
+		}
+		e := entries[idx]
+		if e.kind == toolbarEntryItem && !e.pinned {
+			valid = append(valid, idx)
+		}
+	}
+	if len(valid) > 0 {
+		first := valid[0]
+		last := valid[len(valid)-1]
 		collapsedPos := 0
-		for i := first; i <= last && collapsedPos < len(collapsed); i++ {
+		for i := first; i <= last && collapsedPos < len(valid); i++ {
 			e := entries[i]
 			if e.kind == toolbarEntrySeparator {
 				if seenItem {
@@ -171,7 +181,7 @@ func buildToolbarOverflowItems(
 				}
 				continue
 			}
-			if i != collapsed[collapsedPos] {
+			if i != valid[collapsedPos] {
 				continue
 			}
 			collapsedPos++

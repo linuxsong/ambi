@@ -1094,13 +1094,13 @@ func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
 		t.Fatalf("subnormal bLo == cLo = %d, want 0", got)
 	}
 	// Coupled tiny low-limb stripping (both stripped below 2^-450 vs opposite >= 2^-450 kept).
-	if got := cmpExactProd(1.5, 1, 1.8*math.Ldexp(1, -900), 3, 4*math.Ldexp(1, -900), 0.5); got != 1 {
+	if got := cmpExactProd(0.375, 1, 1.8*math.Ldexp(1, -900), 3, 4*math.Ldexp(1, -900), 0.125); got != 1 {
 		t.Fatalf("coupled strip positive counterexample = %d, want 1", got)
 	}
-	if got := cmpExactProd(1.5, 1, -1.8*math.Ldexp(1, -900), 3, -4*math.Ldexp(1, -900), 0.5); got != -1 {
+	if got := cmpExactProd(0.375, 1, -1.8*math.Ldexp(1, -900), 3, -4*math.Ldexp(1, -900), 0.125); got != -1 {
 		t.Fatalf("coupled strip negative counterexample = %d, want -1", got)
 	}
-	if got := cmpExactProd(0.5, 3, 4*math.Ldexp(1, -900), 1, 1.8*math.Ldexp(1, -900), 1.5); got != -1 {
+	if got := cmpExactProd(0.125, 3, 4*math.Ldexp(1, -900), 1, 1.8*math.Ldexp(1, -900), 0.375); got != -1 {
 		t.Fatalf("coupled strip swapped counterexample = %d, want -1", got)
 	}
 	if got := cmpExactProd(1.5, 1, math.Ldexp(1, -901), 3, math.Ldexp(1, -449), 0.5); got != -1 {

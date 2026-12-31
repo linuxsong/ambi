@@ -170,8 +170,9 @@ func cmpScaledSterbenz(a, bHi, bLo, c, cLo, d float64) int {
 	return cmpF64Ordered(exp[n-1], 0)
 }
 
-// cmpExactProd compares a*(bHi+bLo) against (c+cLo)*d for finite inputs without
-// intermediate overflow, underflow, or rounding error across the full finite IEEE-754 range.
+// cmpExactProd compares a*(bHi+bLo) against (c+cLo)*d for finite inputs whose
+// compensated sums (bHi+bLo) and (c+cLo) are finite, without intermediate
+// overflow, underflow, or rounding error.
 func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
 	bHi, bLo = gridTwoSum(bHi, bLo)
 	c, cLo = gridTwoSum(c, cLo)

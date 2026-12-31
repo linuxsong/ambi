@@ -273,10 +273,7 @@ func (d *Device) initDeviceObjectsLocked() error {
 		return err
 	}
 
-	formats := []uint32{vkFormatR8Unorm, vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
-	if d.supportsRGBA16Float {
-		formats = append(formats, vkFormatR16G16B16A16Sfloat)
-	}
+	formats := [3]uint32{vkFormatR8Unorm, vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
 	layouts := [2]uint32{vkImageLayoutColorAttachmentOptimal, vkImageLayoutShaderReadOnlyOptimal}
 	for _, format := range formats {
 		for _, finalLayout := range layouts {
@@ -297,7 +294,33 @@ func (d *Device) initDeviceObjectsLocked() error {
 			d.renderPasses[renderPassKey{format: format, finalLayout: vkImageLayoutPresentSrcKHR}] = rp
 		}
 	}
+	if d.supportsRGBA16Float {
+		d.initOptionalRGBA16FloatRenderPassesLocked(layouts)
+	}
 	return nil
+}
+
+func (d *Device) initOptionalRGBA16FloatRenderPassesLocked(layouts [2]uint32) {
+	for _, finalLayout := range layouts {
+		rp, err := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, finalLayout)
+		if err == nil {
+			d.renderPasses[renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: finalLayout}] = rp
+			continue
+		}
+		for _, createdLayout := range layouts {
+			key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: createdLayout}
+			created, ok := d.renderPasses[key]
+			if !ok {
+				continue
+			}
+			delete(d.renderPasses, key)
+			if created != 0 {
+				d.devFn.destroyRenderPass(d.device, created)
+			}
+		}
+		d.supportsRGBA16Float = false
+		return
+	}
 }
 
 func (d *Device) destroyInitObjectsLocked() {

@@ -255,6 +255,154 @@ func TestRGBA16FloatRejectionKeepsDeviceHealthy(t *testing.T) {
 		t.Fatalf("8-bit texture after RGBA16Float rejection=(%d,%v)", byteTexture, dev.Fault())
 	}
 	dev.ReleaseTexture(byteTexture)
+
+	const code = "rgba16float_rejection_test_shader"
+	registerTestShader(t, code, shaderModuleSpec{
+		maxVertexEnd: 3,
+		resolveSPIRV: func(stage webgpu.ShaderStage, entry string) ([]uint32, bool) {
+			if stage == webgpu.ShaderStageVertex && entry == "vs_main" {
+				return testStorageVS, true
+			}
+			if stage == webgpu.ShaderStageFragment && entry == "fs_main" {
+				return testStorageFS, true
+			}
+			return nil, false
+		},
+	})
+	shader := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: code})
+	layout := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+	if shader == 0 || layout == 0 || dev.Fault() != nil {
+		t.Fatalf("pipeline prerequisites=(%d,%d,%v)", shader, layout, dev.Fault())
+	}
+	defer dev.ReleaseShaderModule(shader)
+	defer dev.ReleasePipelineLayout(layout)
+	desc := webgpu.RenderPipelineDescriptor{
+		Layout: layout, Module: shader, VertexEntry: "vs_main", FragmentEntry: "fs_main",
+		Format: webgpu.TextureFormatRGBA16Float, SourceFactor: webgpu.BlendFactorOne, WriteMask: webgpu.ColorWriteAll,
+	}
+	if pipeline := dev.CreateRenderPipeline(desc); pipeline != 0 || dev.Fault() != nil {
+		t.Fatalf("RGBA16Float pipeline rejection=(%d,%v), want non-destructive rejection", pipeline, dev.Fault())
+	}
+	desc.Format = webgpu.TextureFormatRGBA8Unorm
+	pipeline8 := dev.CreateRenderPipeline(desc)
+	if pipeline8 == 0 || dev.Fault() != nil {
+		t.Fatalf("8-bit pipeline after RGBA16Float rejection=(%d,%v)", pipeline8, dev.Fault())
+	}
+	dev.ReleaseRenderPipeline(pipeline8)
+}
+
+func TestOptionalRGBA16FloatRenderPassInitialization(t *testing.T) {
+	const required = vkFormatFeatureSampledImageBit |
+		vkFormatFeatureSampledImageFilterLinearBit |
+		vkFormatFeatureColorAttachmentBit |
+		vkFormatFeatureColorAttachmentBlendBit |
+		vkFormatFeatureTransferSrcBit |
+		vkFormatFeatureTransferDstBit
+	newFake := func() *fakeVulkanState {
+		fake := newDefaultFakeVulkan()
+		fake.formatFeaturesHook = func(format uint32) uint32 {
+			if format == vkFormatR16G16B16A16Sfloat {
+				return required
+			}
+			return vkFormatFeatureSampledImageBit
+		}
+		return fake
+	}
+	layouts := [2]uint32{vkImageLayoutColorAttachmentOptimal, vkImageLayoutShaderReadOnlyOptimal}
+	countDestroys := func(fake *fakeVulkanState, handle uint64) int {
+		count := 0
+		for _, destroyed := range fake.destroyedRenderPasses {
+			if destroyed == handle {
+				count++
+			}
+		}
+		return count
+	}
+
+	t.Run("success", func(t *testing.T) {
+		fake := newFake()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dev.supportsRGBA16Float || len(dev.renderPasses) != 8 {
+			t.Fatalf("RGBA16Float initialization=(%v,%d), want (true,8)", dev.supportsRGBA16Float, len(dev.renderPasses))
+		}
+		for _, layout := range layouts {
+			key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: layout}
+			if _, ok := dev.renderPasses[key]; !ok {
+				t.Fatalf("missing render pass %+v", key)
+			}
+		}
+		dev.Close()
+		for _, layout := range layouts {
+			key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: layout}
+			handle := fake.createdRenderPasses[key]
+			if handle == 0 || countDestroys(fake, handle) != 1 {
+				t.Fatalf("render pass %+v handle=%d destroys=%d, want exactly one", key, handle, countDestroys(fake, handle))
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name         string
+		failedLayout uint32
+		result       int32
+	}{
+		{"first_format_not_supported", vkImageLayoutColorAttachmentOptimal, vkErrorFormatNotSupported},
+		{"first_out_of_device_memory", vkImageLayoutColorAttachmentOptimal, vkErrorOutOfDeviceMemory},
+		{"second_format_not_supported", vkImageLayoutShaderReadOnlyOptimal, vkErrorFormatNotSupported},
+		{"second_out_of_device_memory", vkImageLayoutShaderReadOnlyOptimal, vkErrorOutOfDeviceMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFake()
+			fake.createRenderPassHook = func(format, finalLayout uint32) int32 {
+				if format == vkFormatR16G16B16A16Sfloat && finalLayout == tc.failedLayout {
+					return tc.result
+				}
+				return vkSuccess
+			}
+			dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+			if err != nil {
+				t.Fatalf("optional RGBA16Float initialization blocked 8-bit Open: %v", err)
+			}
+			if dev.supportsRGBA16Float || len(dev.renderPasses) != 6 || dev.Fault() != nil {
+				t.Fatalf("degraded device=(%v,%d,%v), want (false,6,nil)", dev.supportsRGBA16Float, len(dev.renderPasses), dev.Fault())
+			}
+			for _, layout := range layouts {
+				key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: layout}
+				if _, ok := dev.renderPasses[key]; ok {
+					t.Fatalf("failed initialization left render pass %+v", key)
+				}
+			}
+			created16 := 0
+			for key, handle := range fake.createdRenderPasses {
+				if key.format != vkFormatR16G16B16A16Sfloat {
+					continue
+				}
+				created16++
+				if got := countDestroys(fake, handle); got != 1 {
+					t.Fatalf("partially created render pass %+v destroys=%d, want 1", key, got)
+				}
+			}
+			wantCreated := 0
+			if tc.failedLayout == vkImageLayoutShaderReadOnlyOptimal {
+				wantCreated = 1
+			}
+			if created16 != wantCreated {
+				t.Fatalf("created RGBA16Float render passes=%d, want %d", created16, wantCreated)
+			}
+			texture8 := dev.CreateTexture(webgpu.TextureDescriptor{
+				Usage: webgpu.TextureUsageRenderAttachment, Format: webgpu.TextureFormatRGBA8Unorm,
+				Size: webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+			})
+			if texture8 == 0 || dev.Fault() != nil {
+				t.Fatalf("8-bit texture after optional failure=(%d,%v)", texture8, dev.Fault())
+			}
+			dev.ReleaseTexture(texture8)
+			dev.Close()
+		})
+	}
 }
 
 func TestSurfaceCreateCapsAndConfigure(t *testing.T) {

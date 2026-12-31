@@ -2805,6 +2805,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         software,
         preferredFormat: "rgba8unorm",
         backend: "webgl2",
+        rgba16FloatSupported: hasColorBufferFloat16,
       });
     });
   }

@@ -1363,6 +1363,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
         adapterType: isFallback ? ADAPTER_TYPE_SOFTWARE : ADAPTER_TYPE_OTHER,
         software: isFallback,
         preferredFormat,
+        rgba16FloatSupported: true,
       });
     }).catch((err) => {
       settle(false, { stage: "device", noAdapter: false, message: errMessage(err) });

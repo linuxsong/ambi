@@ -634,6 +634,9 @@ func probeRequiredFormats(d3dDev uintptr, hooks *testRuntimeHooks) ([]FormatSupp
 		out = append(out, FormatSupportDiagnostic{
 			Format: sp.format, Support: sup, HRESULT: hr, Required: sp.req, OK: ok,
 		})
+		if sp.optional && isDeviceLostHRESULT(hr) {
+			return out, hrErr("CheckFormatSupport("+sp.name+")", hr)
+		}
 		if !ok && !sp.optional {
 			return out, fmt.Errorf("d3d11native: format %s missing required support (hr=%#x sup=%#x req=%#x)", sp.name, hr, sup, sp.req)
 		}

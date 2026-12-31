@@ -424,10 +424,13 @@ function makeMockGL2(opts = {}) {
     },
     bufferSubData(t, off, data) {
       stats.bufferSubData += 1;
-      stats.bufferSubDataLog.push({ t, off, len: data.byteLength });
+      const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      const entry = { t, off, len: data.byteLength };
+      if (opts.captureBufferSubData) entry.data = Uint8Array.from(bytes);
+      stats.bufferSubDataLog.push(entry);
       const b = t === gl.ARRAY_BUFFER ? curArrayBuf : curUniformBuf;
       if (b && b.data.byteLength >= off + data.byteLength) {
-        b.data.set(data instanceof Uint8Array ? data : new Uint8Array(data.buffer, data.byteOffset, data.byteLength), off);
+        b.data.set(bytes, off);
       }
       if (loseOnBufferSubData) {
         loseOnBufferSubData = false;
@@ -457,7 +460,7 @@ function makeMockGL2(opts = {}) {
       const tx = currentTex();
       stats.texStorageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null });
       tx.w = w; tx.h = h; tx.fmt = ifmt;
-      tx.pixels = new Uint8Array(w * h * 4);
+      tx.pixels = new Uint8Array(w * h * (ifmt === gl.RGBA16F ? 8 : 4));
     },
     texParameteri() {},
     pixelStorei(p, v) {
@@ -472,20 +475,28 @@ function makeMockGL2(opts = {}) {
     texSubImage2D(t, lvl, ox, oy, w, h, fmt, type, src) {
       stats.texSubImageCalls += 1;
       const tx = currentTex();
-      stats.texSubImageLog.push({ unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteLen: src.byteLength, arrayType: src.constructor.name, type });
+      const entry = { unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteOffset: src.byteOffset, byteLen: src.byteLength, arrayType: src.constructor.name, type };
+      stats.texSubImageLog.push(entry);
       const u8 = src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
-      const bpp = fmt === gl.RED ? 1 : (type === gl.FLOAT ? 16 : 4);
+      const isRGBA16Float = tx.fmt === gl.RGBA16F && type === gl.HALF_FLOAT;
+      const bpp = fmt === gl.RED ? 1 : (isRGBA16Float ? 8 : (type === gl.FLOAT ? 16 : 4));
+      const dstBPP = tx.fmt === gl.RGBA16F ? 8 : 4;
       const rowStride = unpackRowLength > 0 ? unpackRowLength * bpp : w * bpp;
       for (let r = 0; r < h; r += 1) {
         for (let c = 0; c < w; c += 1) {
-          const d = ((oy + r) * tx.w + (ox + c)) * 4;
+          const d = ((oy + r) * tx.w + (ox + c)) * dstBPP;
           const s = r * rowStride + c * bpp;
-          tx.pixels[d] = u8[s];
-          tx.pixels[d + 1] = bpp >= 4 ? u8[s + 1] : 0;
-          tx.pixels[d + 2] = bpp >= 4 ? u8[s + 2] : 0;
-          tx.pixels[d + 3] = bpp >= 4 ? u8[s + 3] : 255;
+          if (isRGBA16Float) {
+            for (let b = 0; b < 8; b += 1) tx.pixels[d + b] = u8[s + b];
+          } else {
+            tx.pixels[d] = u8[s];
+            tx.pixels[d + 1] = bpp >= 4 ? u8[s + 1] : 0;
+            tx.pixels[d + 2] = bpp >= 4 ? u8[s + 2] : 0;
+            tx.pixels[d + 3] = bpp >= 4 ? u8[s + 3] : 255;
+          }
         }
       }
+      if (opts.captureTexturePixels) entry.pixels = Uint8Array.from(tx.pixels);
       if (loseOnTexSubImage) {
         loseOnTexSubImage = false;
         lost = true;
@@ -536,7 +547,7 @@ function makeMockGL2(opts = {}) {
     readPixels(sx, sy, w, h, fmt, type, dst) {
       stats.readPixelsCalls.push({ sx, sy, w, h, defaultFB: readFB === null, type });
       if (type === gl.FLOAT && opts.floatPixels) {
-        dst.set(opts.floatPixels);
+        dst.set(opts.floatPixels.subarray(0, dst.length));
         return;
       }
       const tx = readFB ? fboTex.get(readFB.id) : null;
@@ -3772,6 +3783,7 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     exec.open(1, fb.cb);
     await flushMicrotasks(10);
     assert.equal(fb.events.async[0].ok, true);
+    assert.equal(fb.events.async[0].payload.rgba16FloatSupported, true);
     cmd.reset();
     cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x11); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("half");
     cmd.u8(12); cmd.u64(1);
@@ -3807,7 +3819,7 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
   const floatBits = new Uint32Array(floatPixels.buffer);
   floatBits.set(bitVectors.flat());
 
-  const mock = makeMockGL2({ float16Extension: "float", floatPixels });
+  const mock = makeMockGL2({ float16Extension: "float", floatPixels, captureTexturePixels: true, captureBufferSubData: true });
   const fb = makeFakeCB();
   const exec = gl2ExecMod.createWebGL2Executor({
     canvases: new Map([[1, mock.canvas]]),
@@ -3816,23 +3828,38 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
   });
   exec.open(1, fb.cb);
   await flushMicrotasks();
+  assert.equal(fb.events.async[0].payload.rgba16FloatSupported, true);
   const wgslSrc = fs.readFileSync(path.join(REPO_ROOT, "internal/gpu/pipeline.go"), "utf8");
   const startTok = "const shaderSource = `";
   const shaderStart = wgslSrc.indexOf(startTok) + startTok.length;
   const shaderCode = wgslSrc.slice(shaderStart, wgslSrc.indexOf("`", shaderStart));
   cmd.reset();
   cmd.u8(2); cmd.u64(10); cmd.u32(5); cmd.u64(0x13); cmd.u32(8); cmd.u32(2); cmd.u32(1); cmd.str("half");
-  new Uint16Array(mem.buffer, stagingOff, 4).set([0, 0x8000, 0x3c00, 0x4000]);
-  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(0); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(0); cmd.u32(8);
-  new Uint16Array(mem.buffer, stagingOff + 16, 4).set([1, 2, 3, 4]);
-  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(16); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(16); cmd.u32(24);
+  new Uint16Array(mem.buffer, stagingOff + 2, 4).set([0, 0x8000, 0x3c00, 0x4000]);
+  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(2); cmd.u32(0); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.u32(0); cmd.u32(10);
+  new Uint16Array(mem.buffer, stagingOff + 16, 14).set([0xa0a0, 0xa1a1, 1, 2, 3, 4, 0xb0b0, 0xb1b1, 0xb2b2, 0xb3b3, 5, 6, 7, 8]);
+  cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(4); cmd.u32(16); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(16); cmd.u32(28);
   const unaligned = new DataView(mem.buffer, stagingOff + 65, 8);
-  unaligned.setUint16(0, 5, true); unaligned.setUint16(2, 6, true); unaligned.setUint16(4, 7, true); unaligned.setUint16(6, 8, true);
+  unaligned.setUint16(0, 9, true); unaligned.setUint16(2, 10, true); unaligned.setUint16(4, 11, true); unaligned.setUint16(6, 12, true);
+  const unalignedRow2 = new DataView(mem.buffer, stagingOff + 81, 8);
+  unalignedRow2.setUint16(0, 13, true); unalignedRow2.setUint16(2, 14, true); unalignedRow2.setUint16(4, 15, true); unalignedRow2.setUint16(6, 16, true);
   cmd.u8(23); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(0); cmd.u32(16); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1); cmd.u32(65); cmd.u32(24);
   assert.equal(exec.flush(0, cmd.len, stagingOff, 128), "");
   assert.equal(mock.stats.texSubImageLog.length, 3);
   assert.ok(mock.stats.texSubImageLog.every((entry) => entry.arrayType === "Uint16Array" && entry.type === mock.gl.HALF_FLOAT));
   assert.ok(mock.stats.texSubImageLog.some((entry) => entry.unpackRowLength === 2));
+  assert.deepEqual(mock.stats.texSubImageLog.map((entry) => entry.byteOffset), [stagingOff + 2, stagingOff + 20, 0]);
+  assert.deepEqual(mock.stats.texSubImageLog.map((entry) => entry.byteLen), [8, 24, 16]);
+  assert.equal(mock.findTexture(mock.stats.texSubImageLog[0].id).pixels.byteLength, 8 * 2 * 8);
+  const uploadedPixel = (entry, row) => {
+    const pixels = new DataView(entry.pixels.buffer, entry.pixels.byteOffset, entry.pixels.byteLength);
+    return [0, 1, 2, 3].map((channel) => pixels.getUint16(row * 8 * 8 + channel * 2, true));
+  };
+  assert.deepEqual(uploadedPixel(mock.stats.texSubImageLog[0], 0), [0, 0x8000, 0x3c00, 0x4000]);
+  assert.deepEqual(uploadedPixel(mock.stats.texSubImageLog[1], 0), [1, 2, 3, 4]);
+  assert.deepEqual(uploadedPixel(mock.stats.texSubImageLog[1], 1), [5, 6, 7, 8]);
+  assert.deepEqual(uploadedPixel(mock.stats.texSubImageLog[2], 0), [9, 10, 11, 12]);
+  assert.deepEqual(uploadedPixel(mock.stats.texSubImageLog[2], 1), [13, 14, 15, 16]);
 
   cmd.reset();
   cmd.u8(5); cmd.u64(20); cmd.str("wgsl"); cmd.str(shaderCode);
@@ -3859,6 +3886,53 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(halfWords.getUint16(i * 2, true), expected.flat()[i], `half conversion vector ${i}`);
   }
   assert.equal(mock.stats.readPixelsCalls.at(-1).type, mock.gl.FLOAT);
+
+  floatBits.set([...bitVectors[3], ...bitVectors[4]], 0);
+  const sentinel = 0xa5;
+  new Uint8Array(mem.buffer, stagingOff, 64).fill(sentinel);
+  cmd.reset();
+  cmd.u8(1); cmd.u64(40); cmd.u64(64); cmd.u64(0x09); cmd.str("strided-readback");
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(exec.writeDirect(0, 40, 0, stagingOff, 64, 0, 0), "");
+  cmd.reset();
+  cmd.u8(10); cmd.u64(41);
+  cmd.u8(25); cmd.u64(41); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(40); cmd.u64(8); cmd.u32(24); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1);
+  cmd.u8(33); cmd.u64(42); cmd.u64(41);
+  cmd.u8(34); cmd.u64(42); cmd.u64(2);
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+  exec.mapRead(8, 40, 0, 40);
+  await flushMicrotasks();
+  const stridedReadback = fb.events.maps.find((entry) => entry.id === 8);
+  assert.ok(stridedReadback && !stridedReadback.err);
+  assert.deepEqual([...stridedReadback.data.subarray(0, 8)], new Array(8).fill(sentinel));
+  assert.deepEqual([...stridedReadback.data.subarray(16, 32)], new Array(16).fill(sentinel));
+  const stridedHalfWords = new DataView(stridedReadback.data.buffer, stridedReadback.data.byteOffset, stridedReadback.data.byteLength);
+  for (let channel = 0; channel < 4; channel += 1) {
+    assert.equal(stridedHalfWords.getUint16(8 + channel * 2, true), expected[3][channel], `readback row 0 channel ${channel}`);
+    assert.equal(stridedHalfWords.getUint16(32 + channel * 2, true), expected[4][channel], `readback row 1 channel ${channel}`);
+  }
+
+  cmd.reset();
+  cmd.u8(1); cmd.u64(43); cmd.u64(64); cmd.u64(0x48); cmd.str("uniform-readback");
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+  assert.equal(exec.writeDirect(0, 43, 0, stagingOff, 64, 0, 0), "");
+  cmd.reset();
+  cmd.u8(10); cmd.u64(44);
+  cmd.u8(25); cmd.u64(44); cmd.u64(10); cmd.u32(0); cmd.u32(0); cmd.u32(0); cmd.u64(43); cmd.u64(8); cmd.u32(24); cmd.u32(2); cmd.u32(1); cmd.u32(2); cmd.u32(1);
+  cmd.u8(33); cmd.u64(45); cmd.u64(44);
+  cmd.u8(34); cmd.u64(45); cmd.u64(3);
+  assert.equal(exec.flush(0, cmd.len, stagingOff, 0), "");
+  const uniformWrite = mock.stats.bufferSubDataLog.at(-1);
+  assert.equal(uniformWrite.t, mock.gl.UNIFORM_BUFFER);
+  assert.equal(uniformWrite.off, 8);
+  assert.equal(uniformWrite.len, 32);
+  const expectedUniformWrite = new Uint8Array(32).fill(sentinel);
+  const expectedUniformView = new DataView(expectedUniformWrite.buffer);
+  for (let channel = 0; channel < 4; channel += 1) {
+    expectedUniformView.setUint16(channel * 2, expected[3][channel], true);
+    expectedUniformView.setUint16(24 + channel * 2, expected[4][channel], true);
+  }
+  assert.deepEqual(uniformWrite.data, expectedUniformWrite);
   exec.dispose();
   assertAllGLObjectsFreed(mock, "RGBA16Float");
 
@@ -3876,6 +3950,7 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     negativeExec.open(1, negativeCB.cb);
     await flushMicrotasks();
     assert.equal(negativeCB.events.async[0].ok, true);
+    assert.equal(negativeCB.events.async[0].payload.rgba16FloatSupported, extension === "half");
     cmd.reset();
     cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x11); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("half");
     const createResult = negativeExec.flush(0, cmd.len, stagingOff, 0);
@@ -3893,6 +3968,7 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
   });
   noExtensionExec.open(1, noExtensionCB.cb);
   await flushMicrotasks();
+  assert.equal(noExtensionCB.events.async[0].payload.rgba16FloatSupported, false);
   cmd.reset();
   cmd.u8(2); cmd.u64(1); cmd.u32(5); cmd.u64(0x01); cmd.u32(1); cmd.u32(1); cmd.u32(1); cmd.str("sampled-half");
   cmd.u8(1); cmd.u64(2); cmd.u64(256); cmd.u64(0x09); cmd.str("readback");

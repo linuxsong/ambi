@@ -290,9 +290,11 @@ func TestListDisabledRowPreservesControlledSelection(t *testing.T) {
 func TestListCanceledPointerThenSemanticActivateIgnoresModifiers(t *testing.T) {
 	t.Parallel()
 	var got widgets.Selection
-	h := listHost(t, widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").
+	h := listHost(t, core.Div(widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").
 		SelectionMode(widgets.SelectionModeMultiple).
-		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).Element(), 120)
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).Element()).
+		OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool { return ev.Phase == core.PointerUp }).
+		Style(core.NewStyle().Width(240).Height(120).Build()), 120)
 	info, err := dev.Inspect(h, "cell-a")
 	if err != nil {
 		t.Fatal(err)
@@ -303,12 +305,7 @@ func TestListCanceledPointerThenSemanticActivateIgnoresModifiers(t *testing.T) {
 	}
 	ev.Phase = core.PointerDown
 	h.SendPointer(ev)
-	ev.Phase = core.PointerMove
-	ev.Button = core.PointerButtonNone
-	ev.Position = core.Point{X: -10, Y: -10}
-	h.SendPointer(ev)
 	ev.Phase = core.PointerUp
-	ev.Button = core.PointerButtonPrimary
 	h.SendPointer(ev)
 	h.Settle()
 	if !got.IsEmpty() {
@@ -564,6 +561,37 @@ func TestListFocusAndPinnedChild(t *testing.T) {
 	h.Press(core.KeyEnd)
 	if changes != 1 || h.FocusedNode() != id || child.NodeID() != id || listNode(t, h).ActiveDescendantID() == "" {
 		t.Fatal("focused child not pinned or unconsumed End failed to scroll")
+	}
+}
+
+func TestListSelectAllHonorsFocusedChild(t *testing.T) {
+	t.Parallel()
+	var got widgets.Selection
+	changes, bubbled := 0, 0
+	el := core.Div(widgets.List([]string{"a", "b"}, listKey, func(_ *core.Cx, i int, s string) core.Element {
+		if i == 0 {
+			return core.Div(core.Text(s)).ID("select-all-child").Focusable(true)
+		}
+		return core.Text(s)
+	}).ID("list").SelectionMode(widgets.SelectionModeMultiple).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { changes++; got = s }).Element()).
+		OnKeyDown(func(_ *core.Cx, _ core.KeyEvent) bool { bubbled++; return false }).
+		Style(core.NewStyle().Width(240).Height(120).Build())
+	h := listHost(t, el, 120)
+	child, err := dev.Inspect(h, "select-all-child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Focus(child.NodeID)
+	h.Settle()
+	h.Press("a", listPrimary(t))
+	if changes != 0 || bubbled != 1 || h.FocusedNode() != child.NodeID {
+		t.Fatalf("child select-all: changes=%d bubbled=%d focus=%d want %d", changes, bubbled, h.FocusedNode(), child.NodeID)
+	}
+	focusList(t, h)
+	h.Press("a", listPrimary(t))
+	if changes != 1 || !got.Equal(widgets.SelectionAll()) || bubbled != 1 {
+		t.Fatalf("root select-all: changes=%d selection=%v bubbled=%d", changes, got, bubbled)
 	}
 }
 

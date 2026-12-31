@@ -736,6 +736,9 @@ func (f *listFrame[T]) keyDown(cx *core.Cx, ev core.KeyEvent) bool {
 		return false
 	}
 	if ev.Key == "a" && ev.Modifiers == primaryMod && f.mode == SelectionModeMultiple {
+		if ev.Target != f.controller.NodeID() || cx.FocusedNode() != ev.Target {
+			return false
+		}
 		if !ev.Repeat {
 			a := f.interaction()
 			f.commit(cx, a, a.view.selectAll(), -1)

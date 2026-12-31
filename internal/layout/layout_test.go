@@ -277,7 +277,7 @@ func TestMeasureWrappingText(t *testing.T) {
 		tree := NewTree()
 		text := tree.NewLeaf(DefaultStyle(), wrapMeasure(10, nil))
 		rs := DefaultStyle()
-		rs.Size.Width = Percent(1)
+		rs.Size.Width = Percent(100)
 		root := tree.NewNode(rs, text)
 		mustCompute(t, tree, root, definiteAvailable(60, 500), Options{})
 		expectSize(t, tree, text, 60, 40)
@@ -319,19 +319,19 @@ func TestMeasureWrappingText(t *testing.T) {
 func TestPercentSizes(t *testing.T) {
 	tree := NewTree()
 	sa := DefaultStyle()
-	sa.Size = Size[Dimension]{Width: Percent(0.5), Height: Percent(0.5)}
+	sa.Size = Size[Dimension]{Width: Percent(50), Height: Percent(50)}
 	a := tree.NewLeaf(sa, nil)
 
 	sb := DefaultStyle()
-	sb.Size.Width = Percent(0.25)
-	sb.Margin.Left = Percent(0.1)
-	sb.Padding.Top = Percent(0.1) // vertical padding percentages resolve against the width
+	sb.Size.Width = Percent(25)
+	sb.Margin.Left = Percent(10)
+	sb.Padding.Top = Percent(10) // vertical padding percentages resolve against the width
 	b := tree.NewLeaf(sb, nil)
 
 	sc := DefaultStyle()
 	sc.Position = PositionAbsolute
-	sc.Inset = Rect[Dimension]{Left: Percent(0.5), Top: Percent(0.1), Right: Auto(), Bottom: Auto()}
-	sc.Size = Size[Dimension]{Width: Percent(0.25), Height: Percent(0.5)}
+	sc.Inset = Rect[Dimension]{Left: Percent(50), Top: Percent(10), Right: Auto(), Bottom: Auto()}
+	sc.Size = Size[Dimension]{Width: Percent(25), Height: Percent(50)}
 	c := tree.NewLeaf(sc, nil)
 
 	sr := DefaultStyle()
@@ -358,7 +358,7 @@ func TestPercentSizes(t *testing.T) {
 	t.Run("indefinite percentage basis behaves as auto", func(t *testing.T) {
 		tree := NewTree()
 		sp := DefaultStyle()
-		sp.Size.Height = Percent(0.5)
+		sp.Size.Height = Percent(50)
 		pct := tree.NewLeaf(sp, nil)
 		sf := DefaultStyle()
 		sf.Size.Height = Length(30)
@@ -376,7 +376,7 @@ func TestPercentSizes(t *testing.T) {
 		// Ported from Taffy's root_constraints.rs.
 		tree := NewTree()
 		s := DefaultStyle()
-		s.Size = Size[Dimension]{Width: Percent(1), Height: Percent(1)}
+		s.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
 		node := tree.NewLeaf(s, nil)
 		mustCompute(t, tree, node, definiteAvailable(100, 200), Options{RoundingScale: 1})
 		expectSize(t, tree, node, 100, 200)
@@ -744,8 +744,8 @@ func TestNodeStructSize(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("size guard targets 64-bit builds")
 	}
-	if got := unsafe.Sizeof(node{}); got != 1024 {
-		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1024", got)
+	if got := unsafe.Sizeof(node{}); got != 1472 {
+		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1472 (D4681)", got)
 	}
 }
 
@@ -756,29 +756,29 @@ func TestParentSizeDepsTracking(t *testing.T) {
 		want uint8
 	}{
 		{"default", func(*Style) {}, 0},
-		{"size width percent", func(s *Style) { s.Size.Width = Percent(0.5) }, parentSizeDepWidth},
-		{"min width percent", func(s *Style) { s.MinSize.Width = Percent(0.2) }, parentSizeDepWidth},
-		{"max width percent", func(s *Style) { s.MaxSize.Width = Percent(0.8) }, parentSizeDepWidth},
-		{"padding left percent", func(s *Style) { s.Padding.Left = Percent(0.1) }, parentSizeDepWidth},
-		{"padding right percent", func(s *Style) { s.Padding.Right = Percent(0.1) }, parentSizeDepWidth},
-		{"padding top percent", func(s *Style) { s.Padding.Top = Percent(0.1) }, parentSizeDepWidth},
-		{"padding bottom percent", func(s *Style) { s.Padding.Bottom = Percent(0.1) }, parentSizeDepWidth},
-		{"border left percent", func(s *Style) { s.Border.Left = Percent(0.1) }, parentSizeDepWidth},
-		{"border right percent", func(s *Style) { s.Border.Right = Percent(0.1) }, parentSizeDepWidth},
-		{"border top percent", func(s *Style) { s.Border.Top = Percent(0.1) }, parentSizeDepWidth},
-		{"border bottom percent", func(s *Style) { s.Border.Bottom = Percent(0.1) }, parentSizeDepWidth},
-		{"size height percent", func(s *Style) { s.Size.Height = Percent(0.5) }, parentSizeDepHeight},
-		{"min height percent", func(s *Style) { s.MinSize.Height = Percent(0.2) }, parentSizeDepHeight},
-		{"max height percent", func(s *Style) { s.MaxSize.Height = Percent(0.8) }, parentSizeDepHeight},
+		{"size width percent", func(s *Style) { s.Size.Width = Percent(50) }, parentSizeDepWidth},
+		{"min width percent", func(s *Style) { s.MinSize.Width = Percent(20) }, parentSizeDepWidth},
+		{"max width percent", func(s *Style) { s.MaxSize.Width = Percent(80) }, parentSizeDepWidth},
+		{"padding left percent", func(s *Style) { s.Padding.Left = Percent(10) }, parentSizeDepWidth},
+		{"padding right percent", func(s *Style) { s.Padding.Right = Percent(10) }, parentSizeDepWidth},
+		{"padding top percent", func(s *Style) { s.Padding.Top = Percent(10) }, parentSizeDepWidth},
+		{"padding bottom percent", func(s *Style) { s.Padding.Bottom = Percent(10) }, parentSizeDepWidth},
+		{"border left percent", func(s *Style) { s.Border.Left = Percent(10) }, parentSizeDepWidth},
+		{"border right percent", func(s *Style) { s.Border.Right = Percent(10) }, parentSizeDepWidth},
+		{"border top percent", func(s *Style) { s.Border.Top = Percent(10) }, parentSizeDepWidth},
+		{"border bottom percent", func(s *Style) { s.Border.Bottom = Percent(10) }, parentSizeDepWidth},
+		{"size height percent", func(s *Style) { s.Size.Height = Percent(50) }, parentSizeDepHeight},
+		{"min height percent", func(s *Style) { s.MinSize.Height = Percent(20) }, parentSizeDepHeight},
+		{"max height percent", func(s *Style) { s.MaxSize.Height = Percent(80) }, parentSizeDepHeight},
 		{"margin/inset/gap/flexbasis percent do not set deps", func(s *Style) {
-			s.Margin = edges(Percent(0.1))
-			s.Inset = edges(Percent(0.1))
-			s.Gap = Size[Dimension]{Width: Percent(0.1), Height: Percent(0.1)}
-			s.FlexBasis = Percent(0.5)
+			s.Margin = edges(Percent(10))
+			s.Inset = edges(Percent(10))
+			s.Gap = Size[Dimension]{Width: Percent(10), Height: Percent(10)}
+			s.FlexBasis = Percent(50)
 		}, 0},
 		{"both axes", func(s *Style) {
-			s.Padding.Bottom = Percent(0.1)
-			s.MaxSize.Height = Percent(0.9)
+			s.Padding.Bottom = Percent(10)
+			s.MaxSize.Height = Percent(90)
 		}, parentSizeDepWidth | parentSizeDepHeight},
 	}
 
@@ -793,7 +793,7 @@ func TestParentSizeDepsTracking(t *testing.T) {
 			}
 			// Toggling via SetStyle updates parentSizeDeps both ways.
 			percentBoth := DefaultStyle()
-			percentBoth.Size = Size[Dimension]{Width: Percent(0.5), Height: Percent(0.5)}
+			percentBoth.Size = Size[Dimension]{Width: Percent(50), Height: Percent(50)}
 			tree.SetStyle(id, percentBoth)
 			if got := tree.nodes[id].parentSizeDeps; got != (parentSizeDepWidth | parentSizeDepHeight) {
 				t.Fatalf("SetStyle(both) parentSizeDeps = %#x, want %#x", got, parentSizeDepWidth|parentSizeDepHeight)

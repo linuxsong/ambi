@@ -64,7 +64,7 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 		}
 		rawBorder := Rect[Dimension]{Left: Length(2), Right: Length(2), Top: Length(2), Bottom: Length(2)}
 		logR, physR := resolveBorder(rawBorder, none, badScale)
-		if logR != (Rect[float32]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
+		if logR != (Rect[float64]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
 			t.Fatalf("resolveBorder(badScale=%v) = (%+v, %+v), want unquantized raw + zero phys", badScale, logR, physR)
 		}
 	}
@@ -124,7 +124,7 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 	// resolveBorder with scale <= 0 must return raw values and zero phys border.
 	rawRect := Rect[Dimension]{Left: Length(0.5), Right: Length(1.5), Top: Length(2), Bottom: Length(0)}
 	gotLog, gotPhys := resolveBorder(rawRect, none, 0)
-	if gotLog != (Rect[float32]{Left: 0.5, Right: 1.5, Top: 2, Bottom: 0}) || gotPhys != (Rect[int32]{}) {
+	if gotLog != (Rect[float64]{Left: 0.5, Right: 1.5, Top: 2, Bottom: 0}) || gotPhys != (Rect[int32]{}) {
 		t.Fatalf("resolveBorder(scale=0) = (%+v, %+v), unexpected", gotLog, gotPhys)
 	}
 }
@@ -232,7 +232,7 @@ func TestPhysBorderGridMinimumContributionAndIncrementalCheck(t *testing.T) {
 		itemStyle := DefaultStyle()
 		itemStyle.Border = Rect[Dimension]{
 			Left:   Length(1.54),
-			Right:  Percent(0.02),
+			Right:  Percent(2),
 			Top:    Length(0.5),
 			Bottom: Length(1.0),
 		}
@@ -518,7 +518,7 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 	if !ok {
 		t.Fatal("PhysicalRect(grandchild) !ok before")
 	}
-	originBefore := tree.nodes[grandchild].roundOrigin
+	originBefore, _ := tree.UnroundedOrigin(grandchild)
 	gen1 := tree.Generation()
 
 	parentStyle.Padding.Left = Length(0.3334)
@@ -528,9 +528,9 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 	if !ok {
 		t.Fatal("PhysicalRect(grandchild) !ok after")
 	}
-	originAfter := tree.nodes[grandchild].roundOrigin
+	originAfter, _ := tree.UnroundedOrigin(grandchild)
 	if !pointBitEq(originBefore, originAfter) {
-		t.Fatalf("expected float32 origin to absorb delta: before=%+v after=%+v", originBefore, originAfter)
+		t.Fatalf("expected float32 UnroundedOrigin to absorb delta: before=%+v after=%+v", originBefore, originAfter)
 	}
 	if before.X0 != 24576 || after.X0 != 24577 {
 		t.Fatalf("grandchild PhysRect.X0 = %d->%d, want 24576->24577", before.X0, after.X0)
@@ -541,8 +541,8 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 }
 
 func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
-	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(node{}) != 1024 {
-		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1024", unsafe.Sizeof(node{}))
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(node{}) != 1472 {
+		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1472 (D4681)", unsafe.Sizeof(node{}))
 	}
 
 	tree := NewTree()
@@ -996,10 +996,25 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		nodeID := tree.NewNode(nodeStyle)
 		root := tree.NewNode(DefaultStyle(), nodeID)
 
-		// At origin 40_000_000, float32 ULP is 4.0, so roundInto sees no change
-		// in final.Border.Left when Border.Left changes from 1 to 2.
-		opts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}}
+		// Above 2^24 physical pixels (e.g. origin 40_000_000), float64 diff
+		// preserves 1->2 logical border updates cleanly; at origin 4e16
+		// (ULP = 8 in float64), both roundInto and saturated PhysicalRect stay
+		// identical while PhysicalBorder changes 1 -> 2, so ChangedSince must still report true.
 		avail := definiteAvailable(100, 100)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}})
+		if got := tree.Layout(nodeID).Border.Left; got != 1 {
+			t.Fatalf("at origin 40_000_000 Layout.Border.Left = %v, want 1", got)
+		}
+		nodeStyle.Border.Left = Length(2)
+		tree.SetStyle(nodeID, nodeStyle)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}})
+		if got := tree.Layout(nodeID).Border.Left; got != 2 {
+			t.Fatalf("at origin 40_000_000 updated Layout.Border.Left = %v, want 2", got)
+		}
+
+		nodeStyle.Border.Left = Length(1)
+		tree.SetStyle(nodeID, nodeStyle)
+		opts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 4e16}}
 		mustCompute(t, tree, root, avail, opts)
 		gen1 := tree.Generation()
 		beforeFinal := tree.nodes[nodeID].final
@@ -1018,7 +1033,7 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 			t.Fatalf("updated PhysicalBorder=(%+v, %v), want Left=2", afterBorder, ok)
 		}
 		if !nodeLayoutBitEq(tree.nodes[nodeID].final, beforeFinal) {
-			t.Fatalf("expected float32 roundInto to absorb 1->2 border change at origin 40_000_000 (test precondition)")
+			t.Fatalf("expected float64 roundInto to absorb 1->2 border change at origin 4e16 (test precondition)")
 		}
 		if afterRect, _ := tree.PhysicalRect(nodeID); afterRect != beforeRect {
 			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)

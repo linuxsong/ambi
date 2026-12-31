@@ -97,7 +97,7 @@ func TestLayoutParentSizeReadGuardRejectsComplexLHSAndMapKeys(t *testing.T) {
 	const extraName = "guard_bypass_probe.go"
 	const extraSrc = `package layout
 
-func probeMapIndexAssign(m map[optF32]bool, in layoutInput) {
+func probeMapIndexAssign(m map[optF64]bool, in layoutInput) {
 	m[in.parentSize.Width] = true
 }
 
@@ -105,16 +105,16 @@ func probeSliceFieldAssign(s []Point[float32], in layoutInput) {
 	s[int(in.parentSize.Width)].X = 0
 }
 
-func probeDerefCallAssign(ptr func(optF32) *float32, in layoutInput) {
+func probeDerefCallAssign(ptr func(optF64) *float32, in layoutInput) {
 	*ptr(in.parentSize.Width) = 0
 }
 
-func probeMapLiteralKey(in layoutInput) map[optF32]bool {
-	return map[optF32]bool{in.parentSize.Width: true}
+func probeMapLiteralKey(in layoutInput) map[optF64]bool {
+	return map[optF64]bool{in.parentSize.Width: true}
 }
 
-func probeSliceLiteralElem(in layoutInput) []optF32 {
-	return []optF32{in.parentSize.Width}
+func probeSliceLiteralElem(in layoutInput) []optF64 {
+	return []optF64{in.parentSize.Width}
 }
 `
 	fs, files, info, pkg := typeCheckLayoutPackageWithExtra(t, extraName, extraSrc)
@@ -141,17 +141,17 @@ func TestLayoutParentSizeReadGuardRejectsNestedReceivers(t *testing.T) {
 	const extraName = "guard_nested_probe.go"
 	const extraSrc = `package layout
 
-func probeAliasNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF32 {
+func probeAliasNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF64 {
 	parentSize := candidates[inputs.parentSize.Width.isSome()].parentSize
 	return parentSize.Width
 }
 
-func probeParenAliasNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF32 {
+func probeParenAliasNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF64 {
 	parentSize := (candidates[inputs.parentSize.Width.isSome()].parentSize)
 	return parentSize.Width
 }
 
-func probeSelectorNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF32 {
+func probeSelectorNestedReceiver(candidates map[bool]layoutInput, inputs layoutInput) optF64 {
 	return candidates[inputs.parentSize.Width.isSome()].parentSize.Width
 }
 `

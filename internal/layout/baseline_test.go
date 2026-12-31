@@ -25,7 +25,7 @@ func TestBaselineReplayTrackOnlyChange(t *testing.T) {
 	})
 	grid := DefaultStyle()
 	grid.Display, grid.AlignItems = DisplayGrid, AlignItemsBaseline
-	grid.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(.5)), GridTemplateSingle(TrackLength(40)))
+	grid.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(50)), GridTemplateSingle(TrackLength(40)))
 	style.Size.Width = Length(40)
 	root := tree.NewNode(grid, child, tree.NewNode(style))
 	for _, value := range []LeafBaselines{{First: 10, HasFirst: true}, {First: 15, HasFirst: true}, {}, {First: 20, HasFirst: true}, {First: 10, HasFirst: true}, {First: 10, HasFirst: true}} {
@@ -44,12 +44,12 @@ func TestBaselineReplayTrackOnlyChange(t *testing.T) {
 		if (tree.nodes[root].cacheGen != gen) != changed {
 			t.Fatalf("wrong parent invalidation for A=%+v (changed=%v)", a, changed)
 		}
-		if b := tree.nodes[child].cache.finalLayoutEntry; !b.ok || b.firstBaseline != some(12) || b.size.Width != 60 {
+		if b := tree.nodes[child].cache.finalLayoutEntry; !b.ok || b.firstBaseline != some(15) || b.size.Width != 75 {
 			t.Fatalf("B changed: %+v", b)
 		}
 		// Only B determines final positioning, even when the first
 		// contribution changes which invalidations reach the parent.
-		wantY := float32(8)
+		wantY := float64(10)
 		if got := tree.nodes[child].unrounded.location.Y; got != wantY {
 			t.Fatalf("A=%+v: y=%v, want %v", a, got, wantY)
 		}
@@ -85,10 +85,10 @@ func TestBaselineQueryIsolation(t *testing.T) {
 	before := slices.Clone(tree.nodes)
 	writes := tree.layoutWrites
 	for _, mode := range []runMode{runModeComputeSize, runModeBaseline} {
-		tree.layoutChild(mode, root, sizeNone, sizeNone, definiteAvailable(70, 50), sizingModeInherentSize)
-		tree.layoutChild(mode, bar, optSize(Size[float32]{Width: 60, Height: 20}), sizeNone, maxContentSize, sizingModeInherentSize)
-		out := tree.layoutChild(mode, hidden, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize)
-		if out.size != (Size[float32]{}) || out.firstBaseline.isSome() {
+		tree.layoutChild(mode, root, sizeNone, sizeNone, availSizeFromPublic(definiteAvailable(70, 50), 1), sizingModeInherentSize)
+		tree.layoutChild(mode, bar, optSize(Size[float64]{Width: 60, Height: 20}), sizeNone, maxContentSize64, sizingModeInherentSize)
+		out := tree.layoutChild(mode, hidden, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
+		if out.size != (Size[float64]{}) || out.firstBaseline.isSome() {
 			t.Fatalf("hidden query returned %+v", out)
 		}
 	}
@@ -97,7 +97,7 @@ func TestBaselineQueryIsolation(t *testing.T) {
 	}
 	for i, old := range before {
 		n := &tree.nodes[i]
-		if !nodeLayoutBitEq(n.unrounded, old.unrounded) || !nodeLayoutBitEq(n.final, old.final) ||
+		if !nodeLayout64BitEq(&n.unrounded, &old.unrounded) || !nodeLayoutBitEq(n.final, old.final) ||
 			n.unroundedCollapsed != old.unroundedCollapsed || n.collapsed != old.collapsed ||
 			n.layoutChanged != old.layoutChanged || n.subtreeChanged != old.subtreeChanged || n.changed != old.changed {
 			t.Fatalf("query changed node %d", i)
@@ -113,8 +113,8 @@ func TestBaselineKeysAndLifetime(t *testing.T) {
 	leaf := tree.NewLeaf(DefaultStyle(), fixedMeasure(10, 20))
 	parent := tree.NewNode(DefaultStyle(), leaf)
 	in := layoutInput{runMode: runModeBaseline, sizingMode: sizingModeContentSize, axis: requestedAxisBoth,
-		knownDimensions: sizeNone, parentSize: sizeNone, availableSpace: maxContentSize}
-	for _, av := range []AvailableSpace{MaxContent(), MinContent(), Definite(0), Definite(math.Float32frombits(1 << 31))} {
+		knownDimensions: sizeNone, parentSize: sizeNone, availableSpace: maxContentSize64}
+	for _, av := range []availableSpace64{maxContent64(), minContent64(), definite64(0), definite64(math.Float64frombits(1 << 63))} {
 		in.availableSpace.Width = av
 		for _, sizing := range []sizingMode{sizingModeContentSize, sizingModeInherentSize} {
 			in.sizingMode = sizing
@@ -171,7 +171,7 @@ func TestBaselineDependencyEviction(t *testing.T) {
 		t.Fatal("expected a baseline dependency")
 	}
 	// A sizing mode change clears the ordinary slots inside cache.store.
-	tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize, sizingModeContentSize)
+	tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize)
 	if tree.nodes[a].evictedGen != gen || tree.baselines.deps.heads[a] != 0 {
 		t.Fatal("lost dependency did not force propagation")
 	}
@@ -209,8 +209,8 @@ func TestBaselineRetireNestedDependencies(t *testing.T) {
 	fixed := DefaultStyle()
 	fixed.Size = lengthSize(20, 20)
 	pct, inner, outer := fixed, grid(50, 50), grid(200, 20)
-	pct.Size.Width, inner.Size.Width = Percent(.5), Percent(.5)
-	inner.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(.5)), GridTemplateSingle(TrackLength(50)))
+	pct.Size.Width, inner.Size.Width = Percent(50), Percent(50)
+	inner.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(50)), GridTemplateSingle(TrackLength(50)))
 	child := tree.NewLeaf(pct, fixedMeasure(25, 20))
 	parent := tree.NewNode(inner, child, tree.NewNode(fixed))
 	root := tree.NewNode(outer, parent, tree.NewNode(fixed))
@@ -222,7 +222,7 @@ func TestBaselineRetireNestedDependencies(t *testing.T) {
 		mustCompute(t, tree, root, definiteAvailable(500, 30), Options{})
 		// Fixed tracks do not ask provisional questions themselves. Model
 		// an additional parent query at a different percentage basis.
-		tree.layoutChild(runModeBaseline, parent, sizeNone, optSize(Size[float32]{Width: float32(400 + i), Height: 20}), maxContentSize, sizingModeInherentSize)
+		tree.layoutChild(runModeBaseline, parent, sizeNone, optSize(Size[float64]{Width: float64(400 + i), Height: 20}), maxContentSize64, sizingModeInherentSize)
 		d := &tree.baselines.deps
 		if d.heads[child] == 0 {
 			t.Fatal("expected a percentage baseline question")
@@ -255,7 +255,7 @@ func TestBaselineLeafReuse(t *testing.T) {
 		style := DefaultStyle()
 		style.Size = lengthSize(40, 20)
 		id := tree.NewLeaf(style, probe)
-		in := layoutInput{runMode: runModeBaseline, sizingMode: sizingModeContentSize, axis: requestedAxisBoth, knownDimensions: optSize(Size[float32]{Width: 40, Height: 20}), parentSize: sizeNone, availableSpace: maxContentSize}
+		in := layoutInput{runMode: runModeBaseline, sizingMode: sizingModeContentSize, axis: requestedAxisBoth, knownDimensions: optSize(Size[float64]{Width: 40, Height: 20}), parentSize: sizeNone, availableSpace: maxContentSize64}
 		summary := tree.computeChildLayout(id, in)
 		calls := probe.baselineCalls
 		in.runMode = runModePerformLayout
@@ -267,7 +267,7 @@ func TestBaselineLeafReuse(t *testing.T) {
 			t.Fatalf("summary %+v, final %+v", summary, final)
 		}
 		// Same border box, different exact input.
-		in.availableSpace.Width = MinContent()
+		in.availableSpace.Width = minContent64()
 		calls = probe.baselineCalls
 		tree.computeChildLayout(id, in)
 		if probe.baselineCalls == calls {
@@ -280,7 +280,7 @@ func TestBaselineLeafReuse(t *testing.T) {
 		if len(tree.baselines.memo.entries) != 0 {
 			t.Fatal("memo survived Compute")
 		}
-		if got := tree.nodes[id].cache.finalLayoutEntry.firstBaseline; got.isSome() != hasFirst || hasFirst && got != some(first) {
+		if got := tree.nodes[id].cache.finalLayoutEntry.firstBaseline; got.isSome() != hasFirst || hasFirst && got != some(float64(first)) {
 			t.Fatalf("stale baseline %v", got)
 		}
 	}
@@ -291,13 +291,13 @@ func TestBaselineLeafReuse(t *testing.T) {
 func TestBaselineLeafNegativeParentSize(t *testing.T) {
 	tree := NewTree()
 	style := DefaultStyle()
-	style.Size.Width, style.Size.Height = Length(1), Percent(1)
-	style.Padding.Top = Percent(1)
+	style.Size.Width, style.Size.Height = Length(1), Percent(100)
+	style.Padding.Top = Percent(100)
 	id := tree.NewLeaf(style, &coldText{natural: 10, lineHeight: 20})
-	parent := optSize(Size[float32]{Width: -10, Height: -10})
-	summary := tree.layoutChild(runModeBaseline, id, sizeNone, parent, maxContentSize, sizingModeInherentSize)
-	final := tree.layoutChild(runModePerformLayout, id, sizeNone, parent, maxContentSize, sizingModeInherentSize)
-	if !sizeBitEq(summary.size, final.size) || !optBitEq(summary.firstBaseline, final.firstBaseline) || !f32BitEq(final.size.Height, 0) {
+	parent := optSize(Size[float64]{Width: -10, Height: -10})
+	summary := tree.layoutChild(runModeBaseline, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize)
+	final := tree.layoutChild(runModePerformLayout, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize)
+	if !size64BitEq(summary.size, final.size) || !optBitEq(summary.firstBaseline, final.firstBaseline) || !f64BitEq(final.size.Height, 0) {
 		t.Fatalf("summary %+v, final %+v", summary, final)
 	}
 }
@@ -307,10 +307,10 @@ func TestBaselineLeafNegativeParentSize(t *testing.T) {
 func TestBaselineAvailableSpaceKeys(t *testing.T) {
 	for _, width := range []bool{true, false} {
 		var cases []layoutInput
-		for _, known := range []optF32{none, some(20)} {
+		for _, known := range []optF64{none, some(20)} {
 			for _, definite := range []bool{false, true} {
-				for _, space := range []AvailableSpace{MaxContent(), MinContent(), Definite(20), Definite(21)} {
-					in := layoutInput{runMode: runModeBaseline, axis: requestedAxisBoth, knownDimensions: sizeNone, parentSize: sizeNone, availableSpace: maxContentSize}
+				for _, space := range []availableSpace64{maxContent64(), minContent64(), definite64(20), definite64(21)} {
+					in := layoutInput{runMode: runModeBaseline, axis: requestedAxisBoth, knownDimensions: sizeNone, parentSize: sizeNone, availableSpace: maxContentSize64}
 					if width {
 						in.knownDimensions.Width, in.knownDimensionsAreDefinite.Width, in.availableSpace.Width = known, definite, space
 					} else {

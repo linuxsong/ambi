@@ -299,7 +299,7 @@ func TestOverlayGeometryFlipRTLBesideAndMatchWidth(t *testing.T) {
 		panelStyle := Style{spec: &styleSpec{
 			core: resolvedStyle{
 				set:    [2]uint64{sMinW | sHeight},
-				minW:   length{kind: lenPercent, v: 0.5},
+				minW:   length{kind: lenPercent, v: 50},
 				height: px(24),
 			},
 		}}
@@ -2138,7 +2138,7 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 		panelStyle := Style{spec: &styleSpec{
 			core: resolvedStyle{
 				set:    [2]uint64{sMinW | sHeight},
-				minW:   length{kind: lenPercent, v: 0.5},
+				minW:   length{kind: lenPercent, v: 50},
 				height: px(20),
 			},
 		}}

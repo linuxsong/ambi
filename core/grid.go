@@ -116,11 +116,11 @@ func TrackPercent(percentValue float32) GridTrack {
 	if !isFinite(percentValue) || percentValue < 0 {
 		return invalidGridTrack(fmt.Sprintf("TrackPercent(%v): percentage must be finite and >= 0", percentValue))
 	}
-	frac := normFiniteZero(percentValue / 100)
+	pct := normFiniteZero(percentValue)
 	return GridTrack{
 		kind: gridTrackPercent,
-		min:  layout.MinTrackPercentFunc(frac),
-		max:  layout.MaxTrackPercentFunc(frac),
+		min:  layout.MinTrackPercentFunc(pct),
+		max:  layout.MaxTrackPercentFunc(pct),
 	}
 }
 

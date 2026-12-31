@@ -27,7 +27,8 @@ const initialMeasureCapacityFactor = 3
 
 // measureKey holds the bits of either a canonical sizing query (for
 // LeafSizingConstant or LeafSizingHeightForWidth) or exact Measure arguments
-// (for LeafSizingGeneral). Floats are compared bit-for-bit so NaN matches NaN
+// (for LeafSizingGeneral), keyed by the logical float32 arguments actually
+// passed to Leaf.Measure. Floats are compared bit-for-bit so NaN matches NaN
 // and -0 differs from +0.
 type measureKey struct {
 	knownWidth, knownHeight         uint32
@@ -60,7 +61,7 @@ func leafSizingOf(leaf Leaf) LeafSizing {
 	return LeafSizingGeneral
 }
 
-func canonicalLeafQuery(sizing LeafSizing, known Size[optF32], available Size[AvailableSpace]) (measureKey, Size[AvailableSpace]) {
+func canonicalLeafQuery(sizing LeafSizing, known Size[optF64], available Size[availableSpace64], effScale float64) (measureKey, Size[AvailableSpace]) {
 	if sizing == LeafSizingConstant {
 		return measureKey{sizing: LeafSizingConstant}, maxContentSize
 	}
@@ -68,12 +69,13 @@ func canonicalLeafQuery(sizing LeafSizing, known Size[optF32], available Size[Av
 	var availWidthBits uint32
 	switch {
 	case known.Width.isSome():
-		w := float32(known.Width)
+		w := float32(float64(known.Width) / effScale)
 		availW = Definite(w)
 		availWidthBits = math.Float32bits(w)
 	case available.Width.Kind == AvailableDefinite:
-		availW = Definite(available.Width.Value)
-		availWidthBits = math.Float32bits(available.Width.Value)
+		w := float32(available.Width.Value / effScale)
+		availW = Definite(w)
+		availWidthBits = math.Float32bits(w)
 	case available.Width.Kind == AvailableMinContent:
 		availW = MinContent()
 	default:
@@ -94,21 +96,25 @@ func sanitizeNonNegFinite(v float32) float32 {
 	return v
 }
 
-func applyLeafKnownAndSanitize(r Size[float32], known Size[optF32]) Size[float32] {
+// applyLeafKnownAndSanitize64 applies high-precision float64 known dimensions
+// over a cached raw logical float32 Leaf.Measure result and scales unoverridden
+// measured axes by effScale into the solver's continuous domain.
+func applyLeafKnownAndSanitize64(r Size[float32], known Size[optF64], effScale float64) Size[float64] {
+	var out Size[float64]
 	if known.Width.isSome() {
-		r.Width = float32(known.Width)
+		out.Width = float64(known.Width)
 	} else {
-		r.Width = sanitizeNonNegFinite(r.Width)
+		out.Width = float64(sanitizeNonNegFinite(r.Width)) * effScale
 	}
 	if known.Height.isSome() {
-		r.Height = float32(known.Height)
+		out.Height = float64(known.Height)
 	} else {
-		r.Height = sanitizeNonNegFinite(r.Height)
+		out.Height = float64(sanitizeNonNegFinite(r.Height)) * effScale
 	}
-	return r
+	return out
 }
 
-// leafMeasure is a Measure result recorded during the current Compute.
+// leafMeasure is a raw logical Measure result recorded during the current Compute.
 type leafMeasure struct {
 	key    measureKey
 	result Size[float32]
@@ -155,7 +161,7 @@ func (t *Tree) ensureMeasureStorage(id NodeID) {
 	}
 }
 
-// recordMeasure records the result of a Measure call on node id.
+// recordMeasure records the raw logical result of a Measure call on node id.
 func (t *Tree) recordMeasure(id NodeID, key measureKey, result Size[float32]) {
 	t.ensureMeasureStorage(id)
 	t.measured = append(t.measured, leafMeasure{key: key, result: result, node: id, prev: t.lastMeasured[id]})

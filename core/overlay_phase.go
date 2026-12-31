@@ -2732,7 +2732,7 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		case layout.DimLength:
 			rawMinW = rawStyle.MinSize.Width.Value
 		case layout.DimPercent:
-			rawMinW = rawStyle.MinSize.Width.Value * ctx.width
+			rawMinW = float32((float64(rawStyle.MinSize.Width.Value) * float64(ctx.width)) / 100)
 		default:
 		}
 		matchMinW = max(clampNonNegFloat32(trigger.Width), rawMinW)

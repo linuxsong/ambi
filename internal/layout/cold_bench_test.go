@@ -155,7 +155,7 @@ func (ct *coldTable) build(tree *Tree) NodeID {
 	ct.ids.main = tree.NewNode(main, tree.NewLeaf(DefaultStyle(), &ct.title), ct.ids.body)
 
 	root := DefaultStyle()
-	root.Size = Size[Dimension]{Width: Percent(1), Height: Percent(1)}
+	root.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
 	ct.ids.root = tree.NewNode(root, ct.ids.nav, ct.ids.main)
 	window := DefaultStyle()
 	window.Size = lengthSize(1280, 800)
@@ -421,7 +421,7 @@ func TestColdLayoutTableResizeMeasures(t *testing.T) {
 	}
 	for id := range NodeID(k.nodes) {
 		if !nodeLayoutBitEq(tree.nodes[id].final, freshTree.nodes[id].final) ||
-			!nodeLayoutBitEq(tree.nodes[id].unrounded, freshTree.nodes[id].unrounded) {
+			!nodeLayout64BitEq(&tree.nodes[id].unrounded, &freshTree.nodes[id].unrounded) {
 			t.Fatalf("node %d layout after resize differs from fresh 1360x800 layout", id)
 		}
 	}

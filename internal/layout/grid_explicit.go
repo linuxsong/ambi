@@ -28,22 +28,23 @@ func satAddUint32(a, b uint32) uint32 {
 	return a + b
 }
 
-func trackDefiniteValue(fn TrackSizingFunction, parentSize optF32) float32 {
-	maxSz := fn.Max.definiteValue(parentSize)
-	minSz := fn.Min.definiteValue(parentSize)
+func trackDefiniteValue(fn TrackSizingFunction, parentSize optF64, effScale float64) float64 {
+	maxSz := fn.Max.definiteValue(parentSize, effScale)
+	minSz := fn.Min.definiteValue(parentSize, effScale)
 	if maxSz.isSome() {
-		return float32(maxSz.maybeMax(minSz))
+		return float64(maxSz.maybeMax(minSz))
 	}
-	return float32(minSz)
+	return float64(minSz)
 }
 
 // computeExplicitGridSizeInAxis computes the number of auto repetitions and
 // explicit tracks along axis.
 func computeExplicitGridSizeInAxis(
 	style *Style,
-	autoFitContainerSize optF32,
+	autoFitContainerSize optF64,
 	strategy autoRepeatStrategy,
 	axis absoluteAxis,
+	effScale float64,
 ) (uint16, uint16) {
 	template := style.GridTemplateColumns
 	if axis == absoluteAxisVertical {
@@ -122,11 +123,11 @@ func computeExplicitGridSizeInAxis(
 	var numRepetitions uint32 = 1
 
 	if autoFitContainerSize.isSome() {
-		innerSize := float32(autoFitContainerSize)
+		innerSize := float64(autoFitContainerSize)
 		parentSize := some(innerSize)
 
-		var nonRepeatingUsed float32
-		var perRepetitionUsed float32
+		var nonRepeatingUsed float64
+		var perRepetitionUsed float64
 		it2 := template.iter()
 		for {
 			isRepeat, single, rep, trackOff, trackCount, ok := it2.next()
@@ -134,37 +135,41 @@ func computeExplicitGridSizeInAxis(
 				break
 			}
 			if !isRepeat {
-				nonRepeatingUsed += trackDefiniteValue(single, parentSize)
+				nonRepeatingUsed += trackDefiniteValue(single, parentSize, effScale)
 			} else if !rep.isAuto() {
-				var sum float32
+				var sum float64
 				for j := 0; j < trackCount; j++ {
-					sum += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize)
+					sum += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize, effScale)
 				}
-				nonRepeatingUsed += sum * float32(rep.Count)
+				nonRepeatingUsed += sum * float64(rep.Count)
 			} else {
 				for j := 0; j < trackCount; j++ {
-					perRepetitionUsed += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize)
+					perRepetitionUsed += trackDefiniteValue(it2.trackAt(trackOff, j), parentSize, effScale)
 				}
 			}
 		}
 		_ = autoRepeatTrackOff
 
-		gapSize := style.Gap.getAbs(axis).resolveOrZero(parentSize)
+		gapSize := style.Gap.getAbs(axis).resolveOrZero(parentSize, effScale)
 		gapCount := uint32(nonAutoTrackCount) + uint32(repTrackCount)
 		if gapCount > 0 {
 			gapCount--
 		}
-		firstUsed := nonRepeatingUsed + perRepetitionUsed + float32(gapCount)*gapSize
+		firstUsed := nonRepeatingUsed + perRepetitionUsed + float64(gapCount)*gapSize
 		if firstUsed > innerSize {
 			numRepetitions = 1
 		} else {
-			perRepGapSpace := float32(repTrackCount) * gapSize
+			perRepGapSpace := float64(repTrackCount) * gapSize
 			perRepTotalSpace := perRepetitionUsed + perRepGapSpace
-			numFit := float64(innerSize-firstUsed) / float64(perRepTotalSpace)
+			numFit := (innerSize - firstUsed) / perRepTotalSpace
+			// Guard against 1-2 ULP float64 rounding artifacts (e.g. 153 * 10/100
+			// yielding numFit = 8.9999999999999982) so auto-repeat counts stay
+			// invariant across DPI scales without masking real subpixel overflow.
+			const repeatULPEpsilon = 1e-12
 			if strategy == autoRepeatMaxDoNotOverflow {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
+				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit+repeatULPEpsilon)), 1)
 			} else {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
+				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit-repeatULPEpsilon)), 1)
 			}
 		}
 	}

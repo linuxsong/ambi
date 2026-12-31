@@ -65,11 +65,11 @@ func TestLayoutCheckDetectsContainerCacheMismatches(t *testing.T) {
 	axes := []struct {
 		name   string
 		axis   requestedAxis
-		tamper func(*Size[float32])
+		tamper func(*Size[float64])
 	}{
-		{"horizontal", requestedAxisHorizontal, func(s *Size[float32]) { s.Width += 2 }},
-		{"vertical", requestedAxisVertical, func(s *Size[float32]) { s.Height += 2 }},
-		{"both", requestedAxisBoth, func(s *Size[float32]) { s.Height += 2 }},
+		{"horizontal", requestedAxisHorizontal, func(s *Size[float64]) { s.Width += 2 }},
+		{"vertical", requestedAxisVertical, func(s *Size[float64]) { s.Height += 2 }},
+		{"both", requestedAxisBoth, func(s *Size[float64]) { s.Height += 2 }},
 	}
 	for _, tc := range axes {
 		t.Run(tc.name, func(t *testing.T) {
@@ -82,7 +82,7 @@ func TestLayoutCheckDetectsContainerCacheMismatches(t *testing.T) {
 				axis:                       tc.axis,
 				knownDimensions:            sizeNone,
 				knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
-				availableSpace:             definiteAvailable(100, 100),
+				availableSpace:             availSizeFromPublic(definiteAvailable(100, 100), 1),
 			}
 			_ = tree.computeChildLayout(box, in)
 			tree.nodes[box].cache.measureEntries[0].content.Width = tree.nodes[box].cache.measureEntries[0].content.Width
@@ -215,7 +215,7 @@ func TestLayoutCheckFlexAutoMinDetectsMismatches(t *testing.T) {
 			autoMinPending:          false,
 		}
 		expectLayoutCheckPanic(t, "eager shortcut mismatch", func() {
-			tree.recordFlexAutoMinCheck(&item, sizeNone, Definite(100), sizeNone, none, 0, FlexDirectionRow)
+			tree.recordFlexAutoMinCheck(&item, sizeNone, definite64(100), sizeNone, none, 0, FlexDirectionRow)
 		})
 	})
 
@@ -226,12 +226,12 @@ func TestLayoutCheckFlexAutoMinDetectsMismatches(t *testing.T) {
 		child := tree.NewLeaf(s, fixedMeasure(20, 10))
 		item := flexItem{
 			node:              child,
-			size:              Size[optF32]{Width: some(50)},
+			size:              Size[optF64]{Width: some(50)},
 			autoMinPending:    true,
 			autoMinUpperBound: 10, // violated because eager=20 > 10
 		}
 		expectLayoutCheckPanic(t, "upper bound violation", func() {
-			tree.recordFlexAutoMinCheck(&item, sizeNone, Definite(100), sizeNone, none, 0, FlexDirectionRow)
+			tree.recordFlexAutoMinCheck(&item, sizeNone, definite64(100), sizeNone, none, 0, FlexDirectionRow)
 		})
 	})
 
@@ -436,7 +436,7 @@ func TestLayoutCheckLeafCacheHitPurityPanicResetsActive(t *testing.T) {
 
 		// Verify verifyParentSizeNorm still runs and detects mismatches on the same tree.
 		s := DefaultStyle()
-		s.Size.Width = Percent(0.5)
+		s.Size.Width = Percent(50)
 		badLeaf := normTree.NewLeaf(s, fixedMeasure(40, 40))
 		normTree.nodes[badLeaf].parentSizeDeps &^= parentSizeDepWidth
 		expectLayoutCheckPanic(t, "subsequent norm mismatch still detected", func() {
@@ -451,20 +451,20 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 			name string
 			edit func(*Style)
 		}{
-			{"size width", func(s *Style) { s.Size.Width = Percent(0.5) }},
-			{"min width", func(s *Style) { s.MinSize.Width = Percent(0.8) }},
-			{"max width", func(s *Style) { s.MaxSize.Width = Percent(0.25) }},
-			{"padding left", func(s *Style) { s.Padding.Left = Percent(0.1) }},
-			{"padding right", func(s *Style) { s.Padding.Right = Percent(0.1) }},
-			{"padding top", func(s *Style) { s.Padding.Top = Percent(0.1) }},
-			{"padding bottom", func(s *Style) { s.Padding.Bottom = Percent(0.1) }},
-			{"border left", func(s *Style) { s.Border.Left = Percent(0.1) }},
-			{"border right", func(s *Style) { s.Border.Right = Percent(0.1) }},
-			{"border top", func(s *Style) { s.Border.Top = Percent(0.1) }},
-			{"border bottom", func(s *Style) { s.Border.Bottom = Percent(0.1) }},
-			{"size height", func(s *Style) { s.Size.Height = Percent(0.5) }},
-			{"min height", func(s *Style) { s.MinSize.Height = Percent(0.8) }},
-			{"max height", func(s *Style) { s.MaxSize.Height = Percent(0.25) }},
+			{"size width", func(s *Style) { s.Size.Width = Percent(50) }},
+			{"min width", func(s *Style) { s.MinSize.Width = Percent(80) }},
+			{"max width", func(s *Style) { s.MaxSize.Width = Percent(25) }},
+			{"padding left", func(s *Style) { s.Padding.Left = Percent(10) }},
+			{"padding right", func(s *Style) { s.Padding.Right = Percent(10) }},
+			{"padding top", func(s *Style) { s.Padding.Top = Percent(10) }},
+			{"padding bottom", func(s *Style) { s.Padding.Bottom = Percent(10) }},
+			{"border left", func(s *Style) { s.Border.Left = Percent(10) }},
+			{"border right", func(s *Style) { s.Border.Right = Percent(10) }},
+			{"border top", func(s *Style) { s.Border.Top = Percent(10) }},
+			{"border bottom", func(s *Style) { s.Border.Bottom = Percent(10) }},
+			{"size height", func(s *Style) { s.Size.Height = Percent(50) }},
+			{"min height", func(s *Style) { s.MinSize.Height = Percent(80) }},
+			{"max height", func(s *Style) { s.MaxSize.Height = Percent(25) }},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -480,8 +480,8 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 					axis:                       requestedAxisBoth,
 					knownDimensions:            sizeNone,
 					knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
-					parentSize:                 Size[optF32]{Width: some(100), Height: some(100)},
-					availableSpace:             definiteAvailable(100, 100),
+					parentSize:                 Size[optF64]{Width: some(100), Height: some(100)},
+					availableSpace:             availSizeFromPublic(definiteAvailable(100, 100), 1),
 				}
 				expectLayoutCheckPanic(t, "leaf "+tc.name, func() {
 					_ = tree.computeChildLayout(leaf, in)
@@ -503,7 +503,7 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 				child := tree.NewLeaf(DefaultStyle(), fixedMeasure(10, 10))
 				boxStyle := DefaultStyle()
 				boxStyle.Display = display.mode
-				boxStyle.Size.Width = Percent(0.5)
+				boxStyle.Size.Width = Percent(50)
 				box := tree.NewNode(boxStyle, child)
 				tree.nodes[box].parentSizeDeps &^= parentSizeDepWidth
 
@@ -528,7 +528,7 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 		// bit-identical while shifting child.unrounded.location.X, so only
 		// verifyDescendantLayouts catches the mismatch.
 		boxStyle.Size = lengthSize(100, 50)
-		boxStyle.Border.Left = Percent(0.1)
+		boxStyle.Border.Left = Percent(10)
 		box := tree.NewNode(boxStyle, child)
 		tree.nodes[box].parentSizeDeps &^= parentSizeDepWidth
 
@@ -538,8 +538,8 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 			axis:                       requestedAxisBoth,
 			knownDimensions:            sizeNone,
 			knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
-			parentSize:                 Size[optF32]{Width: some(200), Height: some(100)},
-			availableSpace:             definiteAvailable(200, 100),
+			parentSize:                 Size[optF64]{Width: some(200), Height: some(100)},
+			availableSpace:             availSizeFromPublic(definiteAvailable(200, 100), 1),
 		}
 		expectLayoutCheckPanicContaining(t, "container descendant unrounded", "descendant", func() {
 			_ = tree.computeChildLayout(box, in)
@@ -552,7 +552,7 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 	t.Run("cache hit path catches underflagged dep", func(t *testing.T) {
 		tree := NewTree()
 		s := DefaultStyle()
-		s.Size.Height = Percent(0.5)
+		s.Size.Height = Percent(50)
 		leaf := tree.NewLeaf(s, fixedMeasure(20, 10))
 		tree.nodes[leaf].parentSizeDeps &^= parentSizeDepHeight
 
@@ -564,7 +564,7 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 			knownDimensions:            sizeNone,
 			knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
 			parentSize:                 sizeNone,
-			availableSpace:             definiteAvailable(100, 100),
+			availableSpace:             availSizeFromPublic(definiteAvailable(100, 100), 1),
 		}
 		_ = tree.computeChildLayout(leaf, in)
 
@@ -580,7 +580,7 @@ func TestLayoutCheckParentSizeNormDetectsUnderflaggedDeps(t *testing.T) {
 		tree := NewTree()
 		innerLeaf := tree.NewLeaf(DefaultStyle(), wrapMeasure(6, nil))
 		pctStyle := DefaultStyle()
-		pctStyle.Size = Size[Dimension]{Width: Percent(0.5), Height: Length(40)}
+		pctStyle.Size = Size[Dimension]{Width: Percent(50), Height: Length(40)}
 		pctChild := tree.NewNode(pctStyle, innerLeaf)
 		fixedBox := tree.NewNode(DefaultStyle(), pctChild)
 		rootStyle := DefaultStyle()
@@ -686,7 +686,7 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 			},
 		})
 		expectLayoutCheckPanic(t, "constant reads available width on miss", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, definiteAvailable(30, 20))
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, availSizeFromPublic(definiteAvailable(30, 20), 1))
 		})
 		if tree.check.active || tree.check.purityActive {
 			t.Fatalf("check flags leaked after panic")
@@ -705,10 +705,10 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 			},
 		})
 		// First call happens to match canonical MaxContent×MaxContent.
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		// Second call hits canonical cache with MinContent width, triggering mismatch.
 		expectLayoutCheckPanic(t, "constant reads available width on hit", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{Width: MinContent(), Height: MinContent()})
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{Width: minContent64(), Height: minContent64()})
 		})
 		if tree.check.active || tree.check.purityActive {
 			t.Fatalf("check flags leaked after panic")
@@ -726,9 +726,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 20, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		expectLayoutCheckPanic(t, "constant reads available height", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{Width: MaxContent(), Height: Definite(99)})
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{Width: maxContent64(), Height: definite64(99)})
 		})
 	})
 
@@ -743,9 +743,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 20, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		expectLayoutCheckPanic(t, "constant alters height on known width", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF32]{Width: some(20), Height: none}, maxContentAvailable())
+			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF64]{Width: some(20), Height: none}, maxContentSize64)
 		})
 	})
 
@@ -760,9 +760,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 40, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{Width: Definite(40), Height: MaxContent()})
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{Width: definite64(40), Height: maxContent64()})
 		expectLayoutCheckPanic(t, "height-for-width reads available height", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{Width: Definite(40), Height: MinContent()})
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{Width: definite64(40), Height: minContent64()})
 		})
 	})
 
@@ -778,9 +778,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 			},
 		})
 		expectLayoutCheckPanic(t, "height-for-width reads non-definite available value on miss", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{
-				Width:  AvailableSpace{Kind: AvailableMinContent, Value: 19},
-				Height: MaxContent(),
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{
+				Width:  availableSpace64{Kind: AvailableMinContent, Value: 19},
+				Height: maxContent64(),
 			})
 		})
 	})
@@ -796,9 +796,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 40, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[AvailableSpace]{Width: Definite(40), Height: MaxContent()})
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, Size[availableSpace64]{Width: definite64(40), Height: maxContent64()})
 		expectLayoutCheckPanic(t, "height-for-width disagrees on known width", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF32]{Width: some(40), Height: none}, maxContentAvailable())
+			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF64]{Width: some(40), Height: none}, maxContentSize64)
 		})
 	})
 
@@ -813,9 +813,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 40, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		expectLayoutCheckPanic(t, "height-for-width alters width on known height", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF32]{Width: none, Height: some(10)}, maxContentAvailable())
+			tree.measureLeaf(leaf, &tree.nodes[leaf], Size[optF64]{Width: none, Height: some(10)}, maxContentSize64)
 		})
 	})
 
@@ -834,9 +834,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 				return Size[float32]{Width: 10, Height: 10}
 			},
 		})
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		expectLayoutCheckPanic(t, "canonical hit impure", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, definiteAvailable(50, 50))
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, availSizeFromPublic(definiteAvailable(50, 50), 1))
 		})
 		if tree.check.active || tree.check.purityActive {
 			t.Fatalf("check flags leaked after canonical hit purity panic: active=%v purity=%v", tree.check.active, tree.check.purityActive)
@@ -853,9 +853,9 @@ func TestLayoutCheckLeafSizingCanonical(t *testing.T) {
 			}
 			return Size[float32]{Width: 20, Height: 10}
 		}))
-		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+		tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		expectLayoutCheckPanic(t, "general leaf memo hit mismatch", func() {
-			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentAvailable())
+			tree.measureLeaf(leaf, &tree.nodes[leaf], sizeNone, maxContentSize64)
 		})
 		if tree.check.active || tree.check.purityActive {
 			t.Fatalf("check flags leaked after general hit panic: active=%v purity=%v", tree.check.active, tree.check.purityActive)
@@ -867,7 +867,7 @@ func TestLayoutCheckBaselineQuery(t *testing.T) {
 	tree := NewTree()
 	box := tree.NewNode(DefaultStyle(), tree.NewLeaf(DefaultStyle(), fixedMeasure(30, 15)))
 	query := func() {
-		tree.layoutChild(runModeBaseline, box, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize)
+		tree.layoutChild(runModeBaseline, box, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
 	}
 	query()
 	m := &tree.baselines.memo
@@ -879,7 +879,7 @@ func TestLayoutCheckBaselineQuery(t *testing.T) {
 	tree.beginQuery()
 	defer tree.endQuery()
 	expectLayoutCheckPanicContaining(t, "write even if identical", "geometry write", func() {
-		tree.setUnroundedLayout(box, tree.nodes[box].unrounded)
+		tree.setUnroundedLayout(box, &tree.nodes[box].unrounded)
 	})
 }
 
@@ -892,7 +892,7 @@ func TestLayoutCheckBaselineWithoutMemo(t *testing.T) {
 			s.FlexDirection, s.FlexWrap, s.Direction = dir, FlexWrapReverse, DirectionRTL
 			s.AlignItems = AlignItemsBaseline
 			s.Size = lengthSize(55, 27)
-			s.Padding.Top = Percent(.05)
+			s.Padding.Top = Percent(5)
 			var kids []NodeID
 			for i := range 4 {
 				kids = append(kids, tree.NewLeaf(DefaultStyle(), &coldText{natural: 30, lineHeight: float32(11 + i)}))
@@ -911,7 +911,7 @@ func TestLayoutCheckBaselineWithoutMemo(t *testing.T) {
 		}
 		for i := range cached.nodes {
 			a, b := &cached.nodes[i], &ref.nodes[i]
-			if !nodeLayoutBitEq(a.unrounded, b.unrounded) || !nodeLayoutBitEq(a.final, b.final) ||
+			if !nodeLayout64BitEq(&a.unrounded, &b.unrounded) || !nodeLayoutBitEq(a.final, b.final) ||
 				!optBitEq(a.cache.finalLayoutEntry.firstBaseline, b.cache.finalLayoutEntry.firstBaseline) {
 				t.Fatalf("baseline memo changed node %d in direction %v", i, dir)
 			}

@@ -1029,8 +1029,8 @@ func TestStyleBuilderNonNegativeSanitizationAndSignedPreservation(t *testing.T) 
 	signedPct := &NewStyle().TopPercent(-10).RightPercent(-20).BottomPercent(-30).LeftPercent(-40).
 		InsetStartPercent(-50).InsetEndPercent(-60).Build().spec.core
 	plr := signedPct.layoutRareValues()
-	if signedPct.inset[0].v != -0.1 || signedPct.inset[1].v != -0.2 || signedPct.inset[2].v != -0.3 || signedPct.inset[3].v != -0.4 ||
-		plr.insetLogical[0].v != -0.5 || plr.insetLogical[1].v != -0.6 {
+	if signedPct.inset[0].v != -10 || signedPct.inset[1].v != -20 || signedPct.inset[2].v != -30 || signedPct.inset[3].v != -40 ||
+		plr.insetLogical[0].v != -50 || plr.insetLogical[1].v != -60 {
 		t.Fatalf("signed percent insets altered: %+v %+v", signedPct.inset, plr.insetLogical)
 	}
 

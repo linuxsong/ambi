@@ -24,8 +24,8 @@ func toolbarItemStyle(kind ToolbarItemKind, priority int32, w, h Dimension) Styl
 }
 
 func TestToolbarStyleAndStructSizes(t *testing.T) {
-	if got := unsafe.Sizeof(node{}); got != 1024 {
-		t.Fatalf("sizeof(node) = %d, want 1024", got)
+	if got := unsafe.Sizeof(node{}); got != 1472 {
+		t.Fatalf("sizeof(node) = %d, want 1472 (D4681)", got)
 	}
 	if got := unsafe.Sizeof(Style{}); got > 296 {
 		t.Fatalf("sizeof(Style) = %d, want <= 296", got)
@@ -1404,7 +1404,7 @@ func TestToolbarOverflowCollapsedBaselineDescendantMarkDirty(t *testing.T) {
 		t.Fatal("expected box collapsed at height 60")
 	}
 	for _, id := range []NodeID{box, childA, leaf, childB} {
-		if l := tree.Layout(id); l != (Layout{}) || tree.nodes[id].cache.finalLayoutEntry.ok || tree.nodes[id].unrounded != (nodeLayout{}) {
+		if l := tree.Layout(id); l != (Layout{}) || tree.nodes[id].cache.finalLayoutEntry.ok || tree.nodes[id].unrounded != (nodeLayout64{}) {
 			t.Fatalf("node %d must keep zero layout without final cache while collapsed: layout=%+v unrounded=%+v finalOK=%v",
 				id, l, tree.nodes[id].unrounded, tree.nodes[id].cache.finalLayoutEntry.ok)
 		}
@@ -1435,7 +1435,7 @@ func TestToolbarOverflowCollapsedBaselineDescendantMarkDirty(t *testing.T) {
 		t.Fatal("expected box still collapsed after descendant MarkDirty")
 	}
 	for _, id := range []NodeID{box, childA, leaf, childB} {
-		if l := tree.Layout(id); l != (Layout{}) || tree.nodes[id].cache.finalLayoutEntry.ok || tree.nodes[id].unrounded != (nodeLayout{}) {
+		if l := tree.Layout(id); l != (Layout{}) || tree.nodes[id].cache.finalLayoutEntry.ok || tree.nodes[id].unrounded != (nodeLayout64{}) {
 			t.Fatalf("collapsed baseline node %d polluted after MarkDirty: layout=%+v unrounded=%+v finalOK=%v",
 				id, l, tree.nodes[id].unrounded, tree.nodes[id].cache.finalLayoutEntry.ok)
 		}

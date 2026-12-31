@@ -929,13 +929,6 @@ func rowContentBox(tree *treeStore, row *RenderNode, scale float32) Rect {
 	return nodeLayoutInsetBox(tree, row, true, scale)
 }
 
-func physBorderToLogical(pb int32, scale float32) float32 {
-	if pb == 0 {
-		return 0
-	}
-	return float32(float64(pb) / float64(scale))
-}
-
 func spanCovering(lo, hi float32) float32 {
 	w := max(float32(0), hi-lo)
 	if lo+w < hi {
@@ -982,37 +975,50 @@ func tryLayoutAnchoredInsetBox(tree *treeStore, n *RenderNode, includePadding bo
 	if !includePadding && pb == (layout.Rect[int32]{}) {
 		return n.bounds, true
 	}
-	orig, okOrig := tree.layout.UnroundedOrigin(n.layoutID)
-	if !okOrig || !isSafePinnedScale(s) || !isSafePinnedLogicalBox(n.bounds) {
+	pOrig, pSize, okBox := tree.layout.UnroundedPhysicalBox(n.layoutID)
+	if !okBox || !isSafePinnedScale(s) || !isSafePinnedLogicalBox(n.bounds) {
 		return Rect{}, false
 	}
-	return layoutAnchoredInsetBox(n, orig, tree.layout.UnroundedSize(n.layoutID), pb, includePadding, s)
+	return layoutAnchoredInsetBoxPhys(n, pOrig, pSize, pb, includePadding, s)
 }
 
 func insetEndpointsInSafePhysDomain(
-	orig layout.Point[float32],
-	uSize layout.Size[float32],
-	inT, inR, inB, inL, s float32,
+	pOrig layout.Point[float64],
+	pSize layout.Size[float64],
+	inPhysT, inPhysR, inPhysB, inPhysL float64,
 ) bool {
-	s64 := float64(s)
-	return isSafePinnedPhys64(float64(inT)*s64) &&
-		isSafePinnedPhys64(float64(inR)*s64) &&
-		isSafePinnedPhys64(float64(inB)*s64) &&
-		isSafePinnedPhys64(float64(inL)*s64) &&
-		isSafePinnedPhys64(float64(orig.X)*s64) &&
-		isSafePinnedPhys64(float64(orig.X+uSize.Width)*s64) &&
-		isSafePinnedPhys64(float64(orig.Y)*s64) &&
-		isSafePinnedPhys64(float64(orig.Y+uSize.Height)*s64) &&
-		isSafePinnedPhys64(float64(orig.X+inL)*s64) &&
-		isSafePinnedPhys64(float64(orig.X+uSize.Width-inR)*s64) &&
-		isSafePinnedPhys64(float64(orig.Y+inT)*s64) &&
-		isSafePinnedPhys64(float64(orig.Y+uSize.Height-inB)*s64)
+	return isSafePinnedPhys64(inPhysT) &&
+		isSafePinnedPhys64(inPhysR) &&
+		isSafePinnedPhys64(inPhysB) &&
+		isSafePinnedPhys64(inPhysL) &&
+		isSafePinnedPhys64(pOrig.X) &&
+		isSafePinnedPhys64(pOrig.X+pSize.Width) &&
+		isSafePinnedPhys64(pOrig.Y) &&
+		isSafePinnedPhys64(pOrig.Y+pSize.Height) &&
+		isSafePinnedPhys64(pOrig.X+inPhysL) &&
+		isSafePinnedPhys64(pOrig.X+pSize.Width-inPhysR) &&
+		isSafePinnedPhys64(pOrig.Y+inPhysT) &&
+		isSafePinnedPhys64(pOrig.Y+pSize.Height-inPhysB)
 }
 
 func layoutAnchoredInsetBox(
 	n *RenderNode,
 	orig layout.Point[float32],
 	uSize layout.Size[float32],
+	pb layout.Rect[int32],
+	includePadding bool,
+	s float32,
+) (Rect, bool) {
+	s64 := float64(s)
+	pOrig := layout.Point[float64]{X: float64(orig.X) * s64, Y: float64(orig.Y) * s64}
+	pSize := layout.Size[float64]{Width: float64(uSize.Width) * s64, Height: float64(uSize.Height) * s64}
+	return layoutAnchoredInsetBoxPhys(n, pOrig, pSize, pb, includePadding, s)
+}
+
+func layoutAnchoredInsetBoxPhys(
+	n *RenderNode,
+	pOrig layout.Point[float64],
+	pSize layout.Size[float64],
 	pb layout.Rect[int32],
 	includePadding bool,
 	s float32,
@@ -1025,22 +1031,26 @@ func layoutAnchoredInsetBox(
 	if pb == (layout.Rect[int32]{}) && pad == ([4]float32{}) {
 		return n.bounds, true
 	}
-	inT := pad[0] + physBorderToLogical(pb.Top, s)
-	inR := pad[1] + physBorderToLogical(pb.Right, s)
-	inB := pad[2] + physBorderToLogical(pb.Bottom, s)
-	inL := pad[3] + physBorderToLogical(pb.Left, s)
-	if !insetEndpointsInSafePhysDomain(orig, uSize, inT, inR, inB, inL, s) {
+	s64 := float64(s)
+	inPhysT := float64(pb.Top) + float64(pad[0])*s64
+	inPhysR := float64(pb.Right) + float64(pad[1])*s64
+	inPhysB := float64(pb.Bottom) + float64(pad[2])*s64
+	inPhysL := float64(pb.Left) + float64(pad[3])*s64
+	if !insetEndpointsInSafePhysDomain(pOrig, pSize, inPhysT, inPhysR, inPhysB, inPhysL) {
 		return Rect{}, false
 	}
-	round := func(v float32) float32 {
-		return float32(math.Floor(float64(v*s+0.5))) / s
+	// Match internal/layout roundInto (float32(floor(vPhys + 0.5)) / scale)
+	// directly in continuous physical float64 coordinates so fractional DPI
+	// Q5=A borders + padding agree bit-for-bit on .5 thresholds.
+	roundPhys := func(vPhys float64) float32 {
+		return float32(math.Floor(vPhys+0.5)) / s
 	}
-	rOrigX := round(orig.X)
-	rOrigY := round(orig.Y)
-	rXL := round(orig.X + inL)
-	rXR := round(orig.X + uSize.Width - inR)
-	rYT := round(orig.Y + inT)
-	rYB := round(orig.Y + uSize.Height - inB)
+	rOrigX := roundPhys(pOrig.X)
+	rOrigY := roundPhys(pOrig.Y)
+	rXL := roundPhys(pOrig.X + inPhysL)
+	rXR := roundPhys(pOrig.X + pSize.Width - inPhysR)
+	rYT := roundPhys(pOrig.Y + inPhysT)
+	rYB := roundPhys(pOrig.Y + pSize.Height - inPhysB)
 	dx := float64(n.bounds.X) - float64(rOrigX)
 	dy := float64(n.bounds.Y) - float64(rOrigY)
 	// Cover both float32 parent-relative accumulation (matching placeNode's

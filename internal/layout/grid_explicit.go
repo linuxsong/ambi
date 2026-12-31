@@ -196,12 +196,14 @@ func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
 	md, ed := math.Frexp(d)
 	bLoScaled := math.Ldexp(bLo, -eb)
 	cLoScaled := math.Ldexp(cLo, -ec)
-	bUnder := bLo != 0 && math.Abs(bLoScaled) < 0x1p-900
-	cUnder := cLo != 0 && math.Abs(cLoScaled) < 0x1p-900
-	if bUnder {
+	bTiny := bLo != 0 && math.Abs(bLoScaled) < 0x1p-900
+	cTiny := cLo != 0 && math.Abs(cLoScaled) < 0x1p-900
+	bStrip := bTiny || (cTiny && bLo != 0 && math.Abs(bLoScaled) < 0x1p-450)
+	cStrip := cTiny || (bTiny && cLo != 0 && math.Abs(cLoScaled) < 0x1p-450)
+	if bStrip {
 		bLoScaled = 0
 	}
-	if cUnder {
+	if cStrip {
 		cLoScaled = 0
 	}
 	e1 := ea + eb
@@ -217,14 +219,14 @@ func cmpExactProd(a, bHi, bLo, c, cLo, d float64) int {
 	default:
 		hi = cmpScaledSterbenz(ma, mb, bLoScaled, mc, cLoScaled, math.Ldexp(md, e2-e1))
 	}
-	if hi != 0 || (!bUnder && !cUnder) {
+	if hi != 0 || (!bStrip && !cStrip) {
 		return hi
 	}
 	var remB, remC float64
-	if bUnder {
+	if bStrip {
 		remB = bLo
 	}
-	if cUnder {
+	if cStrip {
 		remC = cLo
 	}
 	return cmpExactProd(a, remB, 0, remC, 0, d)

@@ -528,6 +528,8 @@ func TestWin32AccessKitUIA3Subprocess(t *testing.T) {
 	if os.Getenv("AMBI_GUI_TESTS") != "1" {
 		t.Skip("set AMBI_GUI_TESTS=1 to open real windows")
 	}
+	t.Setenv("AMBI_WIN32_UIA", "")
+	t.Setenv("AMBI_ACCESSKIT", "1")
 
 	h := &win32AccessKitTestHandler{
 		text:      "initial",
@@ -612,6 +614,11 @@ func TestWin32AccessKitUIA3Subprocess(t *testing.T) {
 			h.mu.Unlock()
 			if mainWin.ax == nil {
 				errCh <- fmt.Errorf("AccessKit library not available for main window")
+				p.Quit()
+				return
+			}
+			if _, isUIA := mainWin.ax.adapter.(*uiaBridge); isUIA {
+				errCh <- fmt.Errorf("AMBI_ACCESSKIT=1 unexpectedly initialized native *uiaBridge")
 				p.Quit()
 				return
 			}

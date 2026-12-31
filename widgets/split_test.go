@@ -559,4 +559,290 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 			t.Fatalf("unmount onLost ends = %d, want %d", len(ends), endsBefore+1)
 		}
 	})
+
+	t.Run("r2_observed_px_value_and_valid_range_semantics", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(false)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.SplitView(
+						widgets.Pane(core.Text("L")).ID("ol").Size(120).MinSize(60).MaxSize(240).
+							Collapsible().Collapsed(closed.Get(cx)),
+						widgets.Pane(core.Text("R")).ID("or").Flex(1).MinSize(80),
+					).Style(core.NewStyle().Width(306).Height(80).Build()).Element(),
+					widgets.SplitView(
+						widgets.Pane(core.Text("A")).ID("oa").Size(80).MinSize(80),
+						widgets.Pane(core.Text("B")).ID("ob").Size(80).MinSize(80),
+					).Style(core.NewStyle().Width(100).Height(80).Build()).Element(),
+				)
+			}),
+			dev.WithSize(360, 220),
+		)
+		defer h.Close()
+
+		// Before Settle (initial commit before OnSizeChange fires), expanded divider omits Value and Range.
+		div1, ok := h.Find("ol-divider")
+		if !ok {
+			t.Fatal("ol-divider not found")
+		}
+		if div1.Value() != "" {
+			t.Fatalf("first-frame unobserved expanded divider leaked Value=%q", div1.Value())
+		}
+		if _, _, hasRange := div1.Range(); hasRange {
+			t.Fatal("first-frame unobserved divider leaked Range")
+		}
+
+		// After Settle, observed pixels and valid range [0, min(240, 300-80)=220] are published.
+		h.Settle()
+		div1, _ = h.Find("ol-divider")
+		if div1.Value() != "120" {
+			t.Fatalf("settled divider Value=%q, want '120'", div1.Value())
+		}
+		lo, hi, hasRange := div1.Range()
+		if !hasRange || lo != 0 || math.Abs(hi-220) > 1 {
+			t.Fatalf("settled collapsible Range=(%v, %v, %v), want (0, 220, true)", lo, hi, hasRange)
+		}
+
+		// Over-constrained non-collapsible split (lo > hi) omits Range completely.
+		div2, _ := h.Find("oa-divider")
+		if _, _, hasRange := div2.Range(); hasRange {
+			t.Fatal("over-constrained non-collapsible split must omit Range")
+		}
+
+		// Collapsed state exports Value="0" and Range(0, hi).
+		closed.Set(true)
+		h.Settle()
+		div1, _ = h.Find("ol-divider")
+		if div1.Value() != "0" {
+			t.Fatalf("collapsed divider Value=%q, want '0'", div1.Value())
+		}
+		lo, hi, hasRange = div1.Range()
+		if !hasRange || lo != 0 || hi < 0 {
+			t.Fatalf("collapsed Range=(%v, %v, %v), want valid [0, hi>=0]", lo, hi, hasRange)
+		}
+	})
+
+	t.Run("r2_atomic_set_value_bidirectional_collapse", func(t *testing.T) {
+		t.Parallel()
+		size := core.NewState(float32(120))
+		closed := core.NewState(false)
+		var events []string
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("al").Size(size.Get(cx)).MinSize(60).MaxSize(240).
+						Collapsible().Collapsed(closed.Get(cx)).
+						OnCollapse(func(_ *core.Cx, c bool) {
+							if c {
+								events = append(events, "collapse:true")
+							} else {
+								events = append(events, "collapse:false")
+							}
+							closed.Set(c)
+						}).
+						OnResize(func(_ *core.Cx, v float32) {
+							events = append(events, "resize")
+							size.Set(v)
+						}).
+						OnResizeEnd(func(_ *core.Cx, v float32) {
+							events = append(events, "end")
+						}),
+					widgets.Pane(core.Text("R")).ID("ar").Flex(1),
+				).Style(core.NewStyle().Width(306).Height(100).Build()).Element()
+			}),
+			dev.WithSize(360, 140),
+		)
+		defer h.Close()
+		h.Settle()
+
+		// Expanded -> below minSize/2 (30) collapses atomically and keeps remembered size 120.
+		if !h.PerformAction("al-divider", "set_value", "10") {
+			t.Fatal("set_value 10 failed")
+		}
+		h.Settle()
+		if !closed.Peek() || size.Peek() != 120 {
+			t.Fatalf("after set_value(10): closed=%v size=%v events=%v", closed.Peek(), size.Peek(), events)
+		}
+
+		// Collapsed -> above minSize/2 atomically opens AND applies target 150 in one call.
+		events = nil
+		if !h.PerformAction("al-divider", "set_value", "150") {
+			t.Fatal("set_value 150 failed")
+		}
+		h.Settle()
+		if closed.Peek() || size.Peek() != 150 {
+			t.Fatalf("after set_value(150): closed=%v size=%v events=%v, want (false, 150)", closed.Peek(), size.Peek(), events)
+		}
+		if len(events) < 3 || events[0] != "collapse:false" || events[1] != "resize" || events[2] != "end" {
+			t.Fatalf("atomic reopen events = %v, want [collapse:false resize end]", events)
+		}
+	})
+
+	t.Run("r2_drag_disable_snapshot_and_same_gesture_collapse", func(t *testing.T) {
+		t.Parallel()
+		disabled := core.NewState(false)
+		var ends []float32
+		var collapses []bool
+		// Intentionally do NOT commit OnCollapse back to props to prove drag tracks local c.drag.collapsed.
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("gl").Size(100).MinSize(60).MaxSize(240).
+						Collapsible().Collapsed(false).
+						OnCollapse(func(_ *core.Cx, c bool) { collapses = append(collapses, c) }).
+						OnResizeEnd(func(_ *core.Cx, v float32) { ends = append(ends, v) }),
+					widgets.Pane(core.Text("R")).ID("gr").Flex(1),
+				).Disabled(disabled.Get(cx)).Style(core.NewStyle().Width(306).Height(100).Build()).Element()
+			}),
+			dev.WithSize(360, 140),
+		)
+		defer h.Close()
+		h.Settle()
+
+		div, _ := h.Find("gl-divider")
+		pt := div.Bounds().Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		// Drag below threshold twice: OnCollapse(true) emitted only once.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X - 85, Y: pt.Y},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X - 95, Y: pt.Y},
+		})
+		// Drag back above threshold in same gesture: OnCollapse(false).
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X + 20, Y: pt.Y},
+		})
+		// Disable mid-drag, then send move/cancel -> snapshot OnResizeEnd emitted exactly once.
+		disabled.Set(true)
+		h.Frame()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X + 40, Y: pt.Y},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerCancel, Type: core.PointerMouse, Primary: true,
+			Position: core.Point{X: pt.X + 40, Y: pt.Y},
+		})
+		h.Frame()
+		if len(collapses) != 2 || !collapses[0] || collapses[1] {
+			t.Fatalf("same-gesture collapses = %v, want [true false]", collapses)
+		}
+		if len(ends) != 1 {
+			t.Fatalf("mid-drag disable snapshot OnResizeEnd count = %d, want 1", len(ends))
+		}
+	})
+
+	t.Run("r2_all_fixed_collapsible_double_click_ids_scope_and_enter_repeat", func(t *testing.T) {
+		t.Parallel()
+		var parentEnter int
+		h := dev.NewHeadless(
+			core.Div(
+				widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("fl").Size(100).Collapsible().Collapsed(true),
+					widgets.Pane(core.Text("R")).ID("fr").Size(100).Collapsible().Collapsed(true),
+				).Style(core.NewStyle().Width(206).Height(60).Build()).Element(),
+				widgets.SplitView(
+					widgets.Pane(core.Text("A")).ID("a").Size(100),
+					widgets.Pane(core.Text("B")).ID("a-divider").Size(100),
+				).Style(core.NewStyle().Width(206).Height(60).Build()).Element(),
+				widgets.SplitView(
+					widgets.Pane(widgets.Button("Inner").ID("left-divider").Element()).ID("left").Size(100),
+					widgets.Pane(core.Text("Right")).ID("right").Flex(1),
+				).Style(core.NewStyle().Width(240).Height(60).Build()).Element(),
+				widgets.SplitView(
+					widgets.Pane(core.Text("K1")).Key("a").Size(80),
+					widgets.Pane(core.Text("K2")).Key("b").Size(80),
+					widgets.Pane(core.Text("K3")).Key("a\x00b").Size(80),
+				).Style(core.NewStyle().Width(252).Height(60).Build()).Element(),
+			).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+				if ev.Key == core.KeyEnter {
+					parentEnter++
+					return true
+				}
+				return false
+			}),
+			dev.WithSize(300, 300),
+		)
+		defer h.Close()
+		h.Settle()
+
+		// Double-clicking divider between two collapsed collapsible panes expands both.
+		flDiv, _ := h.Find("fl-divider")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Clicks: 2, Position: flDiv.Bounds().Center(),
+		})
+		h.Settle()
+		fl, _ := h.Find("fl")
+		fr, _ := h.Find("fr")
+		if fl.Bounds().Width < 50 || fr.Bounds().Width < 50 {
+			t.Fatalf("double-click failed to expand both collapsed panes: fl=%v fr=%v", fl.Bounds().Width, fr.Bounds().Width)
+		}
+
+		// Repeat Enter on collapsible divider must be swallowed (no double toggle).
+		h.Focus(flDiv.NodeID())
+		h.Frame()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		fl, _ = h.Find("fl")
+		if fl.Bounds().Width < 50 {
+			t.Fatalf("repeat Enter unexpectedly collapsed fl: width=%v", fl.Bounds().Width)
+		}
+
+		// Pane content ID("left-divider") is scoped under "left/left-divider" and does not clash with sibling divider.
+		if _, ok := h.Find("left/left-divider"); !ok {
+			t.Fatal("expected scoped inner button at path left/left-divider")
+		}
+		leftDiv, ok := h.Find("left-divider")
+		if !ok || leftDiv.Role() != core.RoleSeparator {
+			t.Fatalf("expected separator at left-divider, got ok=%v role=%v", ok, leftDiv.Role())
+		}
+
+		// Non-collapsible divider must NOT swallow Enter (normal or repeat).
+		h.Focus(leftDiv.NodeID())
+		h.Frame()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: false})
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Frame()
+		if parentEnter != 2 {
+			t.Fatalf("non-collapsible divider swallowed Enter: parentEnter=%d, want 2", parentEnter)
+		}
+
+		// Pane ID("a-divider") remains intact as a group/div, while conflicting divider omitted its external ID.
+		if bPane, ok := h.Find("a-divider"); !ok || bPane.Role() == core.RoleSeparator {
+			t.Fatalf("sibling pane a-divider clobbered by divider: ok=%v role=%v", ok, bPane.Role())
+		}
+
+		// All fixed symmetric collapsible check: right pane is collapsible while left is not -> Enter toggles right.
+		hSym := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("sl").Size(100),
+				widgets.Pane(core.Text("R")).ID("sr").Size(100).Collapsible(),
+			).Style(core.NewStyle().Width(206).Height(60).Build()).Element(),
+			dev.WithSize(240, 100),
+		)
+		defer hSym.Close()
+		hSym.Settle()
+		symDiv, _ := hSym.Find("sl-divider")
+		hSym.Focus(symDiv.NodeID())
+		hSym.Press(core.KeyEnter)
+		hSym.Settle()
+		sr, _ := hSym.Find("sr")
+		if sr.Bounds().Width > 1 {
+			t.Fatalf("all-fixed split did not prefer collapsible right pane: sr width=%v", sr.Bounds().Width)
+		}
+	})
 }

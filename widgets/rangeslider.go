@@ -54,8 +54,9 @@ func RangeSlider(start, end, minVal, maxVal float32) *RangeSliderElement {
 	}
 }
 
-// Step snaps each thumb to multiples of step above min. Zero keeps dragging
-// continuous while arrow keys move 1% of the range.
+// Step snaps each thumb to multiples of step above min. Hard feasible
+// endpoints take precedence over non-divisible grid steps (matching Slider).
+// Zero keeps dragging continuous while arrow keys move 1% of the range.
 func (e *RangeSliderElement) Step(step float32) *RangeSliderElement {
 	if e == nil {
 		return nil
@@ -71,7 +72,7 @@ func (e *RangeSliderElement) MinGap(gap float32) *RangeSliderElement {
 	if e == nil {
 		return nil
 	}
-	e.minGap = finiteOrFloat32(gap, e.minGap)
+	e.minGap = sanitizeFinite(gap)
 	return e
 }
 
@@ -255,30 +256,71 @@ func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, ga
 	if gap < 0 {
 		gap = 0
 	}
-	if span := float32(sliderSpan(lo, hi)); gap > span {
-		gap = span
+	lo64, hi64 := float64(lo), float64(hi)
+	span64 := hi64 - lo64
+	gap64 := float64(gap)
+	if gap64 > span64 {
+		gap64 = span64
+		gap = float32(gap64)
 	}
-	s := clampSliderValue(p.start, lo, hi)
-	e := clampSliderValue(p.end, lo, hi)
-	if s > e {
-		s, e = e, s
+	s64 := float64(clampSliderValue(p.start, lo, hi))
+	e64 := float64(clampSliderValue(p.end, lo, hi))
+	if s64 > e64 {
+		s64, e64 = e64, s64
 	}
-	if e-s < gap {
-		e = clampSliderValue(s+gap, lo, hi)
-		if e-s < gap {
-			s = clampSliderValue(e-gap, lo, hi)
+	if e64-s64 < gap64 {
+		e64 = min(hi64, s64+gap64)
+		if e64-s64 < gap64 {
+			s64 = max(lo64, e64-gap64)
 		}
 	}
-	return [2]float32{s, e}, lo, hi, step, gap
+	return [2]float32{clampFloat64ToRange(s64, lo, hi), clampFloat64ToRange(e64, lo, hi)}, lo, hi, step, gap
 }
 
 func snapRangeThumbValue(v float32, idx int, cur [2]float32, lo, hi, step, gap float32) float32 {
+	lo64, hi64, gap64 := float64(lo), float64(hi), float64(gap)
 	if idx == 0 {
-		limit := max(lo, cur[1]-gap)
-		return snapRangeGridClamped(v, lo, lo, limit, step, false)
+		limit := clampFloat64ToRange(max(lo64, float64(cur[1])-gap64), lo, hi)
+		return snapRangeGridClamped(v, lo, lo, limit, lo, hi, step, false)
 	}
-	limit := min(hi, cur[0]+gap)
-	return snapRangeGridClamped(v, lo, limit, hi, step, true)
+	limit := clampFloat64ToRange(min(hi64, float64(cur[0])+gap64), lo, hi)
+	return snapRangeGridClamped(v, lo, limit, hi, lo, hi, step, true)
+}
+
+func (c *rangeSliderComp) endThumbFocused(cx *core.Cx) bool {
+	endRef := c.thumbRefs[1]
+	if endRef == nil {
+		return false
+	}
+	focused := cx.FocusedNode()
+	return focused.Valid() && endRef.NodeID() == focused
+}
+
+func (c *rangeSliderComp) pickThumbAtPointer(
+	cx *core.Cx,
+	cur [2]float32,
+	at, span, lo, hi, knob float32,
+) rangeThumbPick {
+	if lo == hi {
+		if c.endThumbFocused(cx) {
+			return rangeThumbEnd
+		}
+		return rangeThumbStart
+	}
+	if cur[0] == cur[1] {
+		if cur[0] == lo {
+			return rangeThumbEnd
+		}
+		if cur[1] == hi {
+			return rangeThumbStart
+		}
+	}
+	if span <= 0 {
+		return rangeThumbNone
+	}
+	fs := sliderFraction(cur[0], lo, hi)
+	fe := sliderFraction(cur[1], lo, hi)
+	return pickRangeThumbWithKnob(at, knob/2+fs*span, knob/2+fe*span, knob)
 }
 
 func pickRangeThumbWithKnob(at, startCenter, endCenter, knob float32) rangeThumbPick {
@@ -357,12 +399,32 @@ func (c *rangeSliderComp) handleLost(cx *core.Cx, tok uint64) {
 	c.finishDrag(cx, &p, c.dragValues)
 }
 
+func (c *rangeSliderComp) focusThumbForReadOnlyPointer(cx *core.Cx, ev core.PointerEvent, p *rangeSliderProps, knob float32) {
+	if !ev.Primary || ev.Button != core.PointerButtonPrimary || ev.Phase != core.PointerDown {
+		return
+	}
+	cur, lo, hi, _, _ := normalizeRangeState(p)
+	at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
+	picked := c.pickThumbAtPointer(cx, cur, at, span, lo, hi, knob)
+	if picked == rangeThumbUndecided {
+		if c.endThumbFocused(cx) {
+			picked = rangeThumbEnd
+		} else {
+			picked = rangeThumbStart
+		}
+	}
+	c.focusThumb(cx, picked)
+}
+
 func (c *rangeSliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float32) bool {
 	p := c.props.Peek()
 	if p.disabled || p.readOnly {
 		if c.drag.matchesPointer(ev) {
 			c.finishDrag(cx, &p, c.dragValues)
 			return true
+		}
+		if !p.disabled && p.readOnly {
+			c.focusThumbForReadOnlyPointer(cx, ev, &p, knob)
 		}
 		return false
 	}
@@ -423,12 +485,7 @@ func (c *rangeSliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p
 	}
 	cur, lo, hi, step, gap := normalizeRangeState(p)
 	at, span, axisDelta := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob)
-	picked := rangeThumbNone
-	if span > 0 && hi > lo {
-		fs := sliderFraction(cur[0], lo, hi)
-		fe := sliderFraction(cur[1], lo, hi)
-		picked = pickRangeThumbWithKnob(at, knob/2+fs*span, knob/2+fe*span, knob)
-	}
+	picked := c.pickThumbAtPointer(cx, cur, at, span, lo, hi, knob)
 	c.dragPicked = picked
 	c.dragValues = cur
 	if picked == rangeThumbStart || picked == rangeThumbEnd {
@@ -475,9 +532,10 @@ func (c *rangeSliderComp) buildThumb(
 	thumbLabel string,
 	knobBorder core.Color,
 ) core.Element {
-	thumbLo, thumbHi := lo, max(lo, vals[1]-gap)
+	lo64, hi64, gap64 := float64(lo), float64(hi), float64(gap)
+	thumbLo, thumbHi := lo, clampFloat64ToRange(max(lo64, float64(vals[1])-gap64), lo, hi)
 	if idx == 1 {
-		thumbLo, thumbHi = min(hi, vals[0]+gap), hi
+		thumbLo, thumbHi = clampFloat64ToRange(min(hi64, float64(vals[0])+gap64), lo, hi), hi
 	}
 	sb := core.NewStyle().
 		Width(knobSize).Height(knobSize).Shrink(0).
@@ -519,16 +577,16 @@ func (c *rangeSliderComp) buildThumb(
 		ReadOnly(p.readOnly).
 		Invalid(p.invalid)
 	if !p.disabled && !p.readOnly {
-		stepSz := sliderStepSize(lo, hi, step)
+		stepSz := sliderStepSize64(lo, hi, step)
 		sem.OnIncrement(func(ecx *core.Cx) {
 			cur := c.props.Peek()
-			curVals, _, _, _, _ := normalizeRangeState(&cur)
-			c.commitThumbDiscrete(ecx, idx, curVals[idx]+stepSz)
+			curVals, curLo, curHi, _, _ := normalizeRangeState(&cur)
+			c.commitThumbDiscrete(ecx, idx, clampFloat64ToRange(float64(curVals[idx])+stepSz, curLo, curHi))
 		})
 		sem.OnDecrement(func(ecx *core.Cx) {
 			cur := c.props.Peek()
-			curVals, _, _, _, _ := normalizeRangeState(&cur)
-			c.commitThumbDiscrete(ecx, idx, curVals[idx]-stepSz)
+			curVals, curLo, curHi, _, _ := normalizeRangeState(&cur)
+			c.commitThumbDiscrete(ecx, idx, clampFloat64ToRange(float64(curVals[idx])-stepSz, curLo, curHi))
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) {
 			if v, ok := parseSemanticFloat32(raw); ok {
@@ -568,7 +626,7 @@ func (c *rangeSliderComp) Build(cx *core.Cx) core.Element {
 		endThumb,
 		buildSliderTrackPart(1-fe, core.ColorBorder, p.vertical, true),
 	).Disabled(p.disabled)
-	if !p.disabled && !p.readOnly {
+	if !p.disabled {
 		d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
 			return c.handlePointer(ecx, ev, knobSize)
 		})

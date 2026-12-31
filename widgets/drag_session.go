@@ -18,9 +18,10 @@ const (
 // pointerDragSession tracks one active primary-pointer capture without caching
 // stale CaptureHandles or allowing a second primary pointer to hijack the drag.
 type pointerDragSession struct {
-	active    bool
-	seq       uint64
-	pointerID core.PointerID
+	active      bool
+	seq         uint64
+	pointerID   core.PointerID
+	pointerType core.PointerType
 }
 
 func (d *pointerDragSession) begin(
@@ -41,11 +42,12 @@ func (d *pointerDragSession) begin(
 	d.active = true
 	d.seq = nextSeq
 	d.pointerID = ev.PointerID
+	d.pointerType = ev.Type
 	return true
 }
 
 func (d *pointerDragSession) matchesPointer(ev core.PointerEvent) bool {
-	return d.active && ev.PointerID == d.pointerID
+	return d.active && ev.PointerID == d.pointerID && ev.Type == d.pointerType
 }
 
 func (d *pointerDragSession) matchesToken(tok uint64) bool {
@@ -56,13 +58,49 @@ func (d *pointerDragSession) finish() {
 	d.active = false
 }
 
-func disambiguateKey(base string, seen map[string]int) string {
-	n := seen[base]
-	seen[base] = n + 1
-	if n == 0 {
+// disambiguateKeyUnique picks a key absent from used, appending "\x00#<n>" suffixes
+// until an unused candidate is found, and records it in used.
+func disambiguateKeyUnique(base string, used map[string]struct{}, seen map[string]int) string {
+	if _, exists := used[base]; !exists {
+		used[base] = struct{}{}
 		return base
 	}
-	return base + "\x00#" + strconv.Itoa(n)
+	n := seen[base]
+	if n == 0 {
+		n = 1
+	}
+	for {
+		cand := base + "\x00#" + strconv.Itoa(n)
+		n++
+		if _, exists := used[cand]; !exists {
+			seen[base] = n
+			used[cand] = struct{}{}
+			return cand
+		}
+	}
+}
+
+// disambiguateKeys returns an injective slice preserving the first occurrence of
+// every original key before resolving duplicates against the full used set.
+func disambiguateKeys(bases []string) []string {
+	out := make([]string, len(bases))
+	used := make(map[string]struct{}, len(bases))
+	isDup := make([]bool, len(bases))
+	for i, base := range bases {
+		if _, exists := used[base]; exists {
+			isDup[i] = true
+			continue
+		}
+		used[base] = struct{}{}
+		out[i] = base
+	}
+	seen := make(map[string]int)
+	for i, base := range bases {
+		if isDup[i] {
+			out[i] = disambiguateKeyUnique(base, used, seen)
+		}
+	}
+	return out
 }
 
 func logicalHorizontalKey(key core.KeyName, dir core.LayoutDirection) core.KeyName {
@@ -126,6 +164,19 @@ func clampSliderValue(v, lo, hi float32) float32 {
 	return v
 }
 
+func clampFloat64ToRange(v float64, lo, hi float32) float32 {
+	if math.IsNaN(v) || v <= float64(lo) {
+		return lo
+	}
+	if v >= float64(hi) {
+		return hi
+	}
+	if v == 0 {
+		return 0
+	}
+	return float32(v)
+}
+
 func sliderSpan(lo, hi float32) float64 {
 	return float64(hi) - float64(lo)
 }
@@ -138,39 +189,56 @@ func sliderFraction(v, lo, hi float32) float32 {
 	return clamp01(float32(sliderSpan(lo, v) / span))
 }
 
-func sliderStepSize(lo, hi, step float32) float32 {
+func sliderStepSize64(lo, hi, step float32) float64 {
 	if step > 0 {
-		return step
+		return float64(step)
 	}
-	return float32(sliderSpan(lo, hi) / 100)
+	return sliderSpan(lo, hi) / 100
 }
 
 func snapSliderValue(v, origin, lo, hi, step float32) float32 {
-	if !isFiniteFloat32(v) {
+	v64 := float64(v)
+	if math.IsNaN(v64) {
 		return lo
 	}
-	if step > 0 && v > lo && v < hi {
-		o, s := float64(origin), float64(step)
-		v = float32(o + math.Round((float64(v)-o)/s)*s)
+	if math.IsInf(v64, -1) || v <= lo {
+		return lo
 	}
-	return clampSliderValue(v, lo, hi)
+	if math.IsInf(v64, 1) || v >= hi {
+		return hi
+	}
+	if step > 0 {
+		o, s := float64(origin), float64(step)
+		v64 = o + math.Round((v64-o)/s)*s
+	}
+	return clampFloat64ToRange(v64, lo, hi)
 }
 
-func snapRangeGridClamped(v, origin, lo, hi, step float32, roundUpOnLo bool) float32 {
-	if !isFiniteFloat32(v) {
+func snapRangeGridClamped(v, origin, lo, hi, boundLo, boundHi, step float32, roundUpOnLo bool) float32 {
+	v64 := float64(v)
+	if math.IsNaN(v64) {
 		return lo
 	}
+	// Hard physical slider endpoints take precedence over non-divisible grid steps;
+	// dynamic MinGap limits must still snap to the step grid.
+	if v <= boundLo && lo <= boundLo {
+		return lo
+	}
+	if v >= boundHi && hi >= boundHi {
+		return hi
+	}
 	if step <= 0 || hi <= lo {
-		return clampSliderValue(v, lo, hi)
+		return clampFloat64ToRange(v64, lo, hi)
 	}
 	o, s := float64(origin), float64(step)
-	cand := float32(o + math.Round((float64(v)-o)/s)*s)
-	if !roundUpOnLo && cand > hi {
-		cand = float32(o + math.Floor((float64(hi)-o)/s)*s)
-	} else if roundUpOnLo && cand < lo {
-		cand = float32(o + math.Ceil((float64(lo)-o)/s)*s)
+	cand := o + math.Round((v64-o)/s)*s
+	lo64, hi64 := float64(lo), float64(hi)
+	if !roundUpOnLo && cand > hi64 {
+		cand = o + math.Floor((hi64-o)/s)*s
+	} else if roundUpOnLo && cand < lo64 {
+		cand = o + math.Ceil((lo64-o)/s)*s
 	}
-	return clampSliderValue(cand, lo, hi)
+	return clampFloat64ToRange(cand, lo, hi)
 }
 
 func sliderPointerValueWithKnob(at, span, lo, hi, knob float32) float32 {
@@ -178,7 +246,15 @@ func sliderPointerValueWithKnob(at, span, lo, hi, knob float32) float32 {
 		return lo
 	}
 	frac := (float64(at) - float64(knob)/2) / float64(span)
-	return float32(float64(lo) + frac*sliderSpan(lo, hi))
+	if math.IsNaN(frac) {
+		return lo
+	}
+	if frac < 0 {
+		frac = 0
+	} else if frac > 1 {
+		frac = 1
+	}
+	return clampFloat64ToRange(float64(lo)+frac*sliderSpan(lo, hi), lo, hi)
 }
 
 func sliderAxisWithKnob(
@@ -207,21 +283,21 @@ func sliderKeyValue(
 	if ev.Modifiers != core.ModifierNone {
 		return v, false
 	}
-	stepSz := sliderStepSize(lo, hi, step)
-	page := max(stepSz, float32(sliderSpan(lo, hi)/10))
+	stepSz := sliderStepSize64(lo, hi, step)
+	page := max(stepSz, sliderSpan(lo, hi)/10)
 	key := ev.Key
 	if !vertical {
 		key = logicalHorizontalKey(key, dir)
 	}
 	switch key {
 	case core.KeyLeft, core.KeyDown:
-		return v - stepSz, true
+		return clampFloat64ToRange(float64(v)-stepSz, lo, hi), true
 	case core.KeyRight, core.KeyUp:
-		return v + stepSz, true
+		return clampFloat64ToRange(float64(v)+stepSz, lo, hi), true
 	case core.KeyPageDown:
-		return v - page, true
+		return clampFloat64ToRange(float64(v)-page, lo, hi), true
 	case core.KeyPageUp:
-		return v + page, true
+		return clampFloat64ToRange(float64(v)+page, lo, hi), true
 	case core.KeyHome:
 		return lo, true
 	case core.KeyEnd:
@@ -305,7 +381,7 @@ func buildSliderThumbStyle(knob float32, border core.Color) core.Style {
 		Build()
 }
 
-func chevronDownCanvas(size float32) core.Element {
+func tabsChevronDownCanvas(size float32) core.Element {
 	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
 	c := core.Canvas(func(p *core.Painter) {
 		sz := p.Size()

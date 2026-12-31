@@ -258,4 +258,80 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 			t.Fatal("nil SliderElement must stay nil")
 		}
 	})
+
+	t.Run("r2_pointer_down_focus_pointer_type_and_extreme_bounds", func(t *testing.T) {
+		t.Parallel()
+		val := core.NewState(float32(50))
+		bigVal := core.NewState(float32(math.MaxFloat32))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.Slider(val.Get(cx), 0, 100).
+						ID("sl-focus").
+						Step(10).
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
+						Element(),
+					widgets.Slider(bigVal.Get(cx), -math.MaxFloat32, math.MaxFloat32).
+						ID("sl-big").
+						OnChange(func(_ *core.Cx, v float32) { bigVal.Set(v) }).
+						Element(),
+				)
+			}),
+			dev.WithSize(300, 160),
+		)
+		defer h.Close()
+
+		sl, ok := h.Find("sl-focus")
+		if !ok {
+			t.Fatal("sl-focus not found")
+		}
+		r := sl.Bounds()
+		cy := r.Y + r.Height/2
+		// Clicking track at 40% focuses the slider immediately so ArrowRight advances it to 50.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 80, Y: cy},
+		})
+		// A different pointer type sharing the same PointerID must not hijack the drag.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerTouch, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 8 + 200, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: r.X + 8 + 80, Y: cy},
+		})
+		h.Frame()
+		if val.Peek() != 40 {
+			t.Fatalf("different PointerType hijacked drag: val=%v, want 40", val.Peek())
+		}
+		if h.FocusedNode() != sl.NodeID() {
+			t.Fatalf("slider not focused on PointerDown: focused=%v want=%v", h.FocusedNode(), sl.NodeID())
+		}
+		h.Press(core.KeyRight)
+		h.Frame()
+		if val.Peek() != 50 {
+			t.Fatalf("ArrowRight after PointerDown got %v, want 50", val.Peek())
+		}
+
+		// Extreme float32 bounds saturate in float64 without overflowing to NaN or jumping to min.
+		if !h.PerformAction("sl-big", "increment", "") {
+			t.Fatal("sl-big increment failed")
+		}
+		h.Frame()
+		if bigVal.Peek() != math.MaxFloat32 {
+			t.Fatalf("sl-big increment overflowed to %v, want MaxFloat32", bigVal.Peek())
+		}
+		if !h.PerformAction("sl-big", "set_value", "-Inf") {
+			_ = h.PerformAction("sl-big", "decrement", "")
+		}
+		h.Frame()
+		if math.IsNaN(float64(bigVal.Peek())) || math.IsInf(float64(bigVal.Peek()), 0) {
+			t.Fatalf("sl-big became non-finite: %v", bigVal.Peek())
+		}
+	})
 }

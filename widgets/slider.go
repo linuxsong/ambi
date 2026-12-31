@@ -45,8 +45,9 @@ func Slider(value, minVal, maxVal float32) *SliderElement {
 	}
 }
 
-// Step snaps slider values to multiples of step above min. Zero keeps the
-// slider continuous (arrow keys move 1% of the range).
+// Step snaps slider values to multiples of step above min. Hard min/max
+// endpoints take precedence when (max-min) is not divisible by step. Zero keeps
+// the slider continuous (arrow keys move 1% of the range).
 func (e *SliderElement) Step(step float32) *SliderElement {
 	if e == nil {
 		return nil
@@ -271,6 +272,7 @@ func (c *sliderComp) handlePointerDown(cx *core.Cx, ev core.PointerEvent, p *sli
 	if !c.drag.begin(cx, ev, c.handleLost) {
 		return false
 	}
+	cx.Focus(ev.Target)
 	cur, lo, hi, step := resolveSliderState(p)
 	next := cur
 	if at, span, _ := sliderAxisWithKnob(ev.LocalPosition, ev.TargetSize, ev.Delta, p.vertical, cx.LayoutDirection(), knob); span > 0 {
@@ -384,16 +386,16 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 		sem.Label(p.label)
 	}
 	if !p.disabled && !p.readOnly {
-		stepSz := sliderStepSize(lo, hi, step)
+		stepSz := sliderStepSize64(lo, hi, step)
 		sem.OnIncrement(func(ecx *core.Cx) {
 			curP := c.props.Peek()
-			cur, _, _, _ := resolveSliderState(&curP)
-			c.commitDiscrete(ecx, cur+stepSz)
+			cur, curLo, curHi, _ := resolveSliderState(&curP)
+			c.commitDiscrete(ecx, clampFloat64ToRange(float64(cur)+stepSz, curLo, curHi))
 		})
 		sem.OnDecrement(func(ecx *core.Cx) {
 			curP := c.props.Peek()
-			cur, _, _, _ := resolveSliderState(&curP)
-			c.commitDiscrete(ecx, cur-stepSz)
+			cur, curLo, curHi, _ := resolveSliderState(&curP)
+			c.commitDiscrete(ecx, clampFloat64ToRange(float64(cur)-stepSz, curLo, curHi))
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) {
 			if v, ok := parseSemanticFloat32(raw); ok {

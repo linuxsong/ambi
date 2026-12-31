@@ -12,7 +12,6 @@ type SegmentElement struct {
 	title    string
 	id       string
 	icon     core.Element
-	tooltip  string
 	label    string
 	hasLabel bool
 	disabled bool
@@ -20,11 +19,11 @@ type SegmentElement struct {
 
 type segmentProps struct {
 	key      string
+	refKey   string
 	title    string
 	id       string
 	icon     core.Element
 	hasIcon  bool
-	tooltip  string
 	label    string
 	hasLabel bool
 	disabled bool
@@ -54,18 +53,8 @@ func (s *SegmentElement) Icon(icon core.Element) *SegmentElement {
 	return s
 }
 
-// Tooltip records tooltip text for the segment. When title is empty and Label
-// is unset, tooltip also serves as the fallback accessible label.
-func (s *SegmentElement) Tooltip(text string) *SegmentElement {
-	if s == nil {
-		return nil
-	}
-	s.tooltip = text
-	return s
-}
-
-// Label sets the explicit accessible label for the segment, suppressing title
-// and tooltip fallbacks even when empty.
+// Label sets the explicit accessible label for the segment, suppressing the
+// title fallback even when empty.
 func (s *SegmentElement) Label(label string) *SegmentElement {
 	if s == nil {
 		return nil
@@ -93,7 +82,6 @@ func (s *SegmentElement) freeze() segmentProps {
 		id:       s.id,
 		icon:     icon,
 		hasIcon:  hasIcon,
-		tooltip:  s.tooltip,
 		label:    s.label,
 		hasLabel: s.hasLabel,
 		disabled: s.disabled,
@@ -314,8 +302,14 @@ func resolveMultiSelection(p *segmentedControlProps) (active map[string]struct{}
 	for _, k := range p.selectedKeys {
 		active[k] = struct{}{}
 	}
-	for _, opt := range p.options {
-		if _, ok := active[opt.key]; ok {
+	counted := make(map[string]struct{}, len(active))
+	for i := range p.options {
+		k := p.options[i].key
+		if _, ok := active[k]; !ok {
+			continue
+		}
+		if _, dup := counted[k]; !dup {
+			counted[k] = struct{}{}
 			count++
 		}
 	}
@@ -326,10 +320,7 @@ func segmentAccessibleLabel(opt segmentProps) string {
 	if opt.hasLabel {
 		return opt.label
 	}
-	if opt.title != "" {
-		return opt.title
-	}
-	return opt.tooltip
+	return opt.title
 }
 
 func buildSegmentItem(
@@ -373,7 +364,7 @@ func buildSegmentItem(
 
 	var partFlags core.PartStyleFlags
 	if isSelected {
-		partFlags |= core.PartSelected | core.PartChecked
+		partFlags |= core.PartSelected | core.PartChecked | core.PartNoSelectedBaseHover
 	}
 	if p.readOnly || segDisabled {
 		partFlags |= core.PartSkipHoverActive
@@ -399,7 +390,7 @@ func buildSegmentItem(
 	if opt.id != "" {
 		d.ID(opt.id)
 	}
-	wireSegmentActivation(d, p, opt.key, isSelected, activeCount, allowEmpty)
+	wireSegmentActivation(d, p, opt.key, segDisabled, isSelected, activeCount, allowEmpty)
 
 	role := core.RoleRadio
 	if p.multi {
@@ -424,18 +415,19 @@ func buildSegmentItem(
 	if !p.multi && isSelected {
 		out = core.RovingActive(out)
 	}
-	return core.Keyed(opt.key, out)
+	return core.Keyed(opt.refKey, out)
 }
 
 func wireSegmentActivation(
 	d *core.DivElement,
 	p *segmentedControlProps,
 	key string,
+	segDisabled bool,
 	isSelected bool,
 	activeCount int,
 	allowEmpty bool,
 ) {
-	if p.disabled || p.readOnly {
+	if segDisabled || p.readOnly {
 		return
 	}
 	if p.multi {
@@ -469,11 +461,20 @@ func (e *SegmentedControlElement) Element() core.Element {
 	if e == nil {
 		return nil
 	}
+	opts := slices.Clone(e.options)
+	rawKeys := make([]string, len(opts))
+	for i := range opts {
+		rawKeys[i] = opts[i].key
+	}
+	refKeys := disambiguateKeys(rawKeys)
+	for i := range opts {
+		opts[i].refKey = refKeys[i]
+	}
 	p := segmentedControlProps{
 		common:        e.common.freeze(),
 		selected:      e.selected,
 		selectedKeys:  slices.Clone(e.selectedKeys),
-		options:       slices.Clone(e.options),
+		options:       opts,
 		onSelect:      e.onSelect,
 		onToggle:      e.onToggle,
 		multi:         e.multi,

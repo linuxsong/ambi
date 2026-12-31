@@ -60,7 +60,6 @@ type TabElement struct {
 	icon     core.Element
 	content  core.Element
 	panel    core.Element
-	tooltip  string
 	disabled bool
 	fixed    bool
 	pinned   bool
@@ -77,7 +76,6 @@ type tabProps struct {
 	hasContent bool
 	panel      core.Element
 	hasPanel   bool
-	tooltip    string
 	disabled   bool
 	closable   bool
 	pinned     bool
@@ -156,15 +154,6 @@ func (t *TabElement) Pinned(pinned bool) *TabElement {
 	return t
 }
 
-// Tooltip stores optional tooltip metadata for this tab.
-func (t *TabElement) Tooltip(text string) *TabElement {
-	if t == nil {
-		return nil
-	}
-	t.tooltip = text
-	return t
-}
-
 func (t *TabElement) freeze() tabProps {
 	icon, hasIcon := core.SingleSlot(t.icon)
 	content, hasContent := core.SingleSlot(t.content)
@@ -179,7 +168,6 @@ func (t *TabElement) freeze() tabProps {
 		hasContent: hasContent,
 		panel:      panel,
 		hasPanel:   hasPanel,
-		tooltip:    t.tooltip,
 		disabled:   t.disabled,
 		closable:   !t.fixed,
 		pinned:     t.pinned,
@@ -512,9 +500,9 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		p := c.props.Get(cx)
 		c.pruneTabRefs(p.tabs)
 		if p.overflow == TabOverflowScrollMenu {
-			c.updateScrollOverflow(c.scrollCtrl.Info(), p.vertical)
+			c.updateScrollOverflow(c.scrollCtrl.Info(), p.vertical, p.overflow)
 		}
-		if p.overflow == TabOverflowMenu && c.menuOpen.Peek() && !c.overflowState.HasOverflow(cx) {
+		if !c.tabsOverflowReady(cx, &p) && c.menuOpen.Peek() {
 			c.menuOpen.Set(false)
 		}
 		if p.overflow == TabOverflowMenu || p.selected == "" || p.selected == c.lastRevealed {
@@ -526,6 +514,20 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		return nil
 	})
 	return c
+}
+
+func (c *tabsComp) tabsOverflowReady(rc core.ReadContext, p *tabsProps) bool {
+	if p.disabled {
+		return false
+	}
+	switch p.overflow {
+	case TabOverflowMenu:
+		return c.overflowState.HasOverflow(rc)
+	case TabOverflowScrollMenu:
+		return c.scrollOverflow.Get(rc)
+	default:
+		return false
+	}
 }
 
 func (c *tabsComp) revealTabByRefKey(cx *core.Cx, key, refKey string) {
@@ -575,6 +577,15 @@ func tabIndexByKey(tabs []tabProps, key string) int {
 	return -1
 }
 
+func tabIndexByRefKey(tabs []tabProps, refKey string) int {
+	for i := range tabs {
+		if tabs[i].refKey == refKey {
+			return i
+		}
+	}
+	return -1
+}
+
 func (c *tabsComp) targetTabIndex(cx *core.Cx, p *tabsProps) int {
 	focused := cx.FocusedNode()
 	if focused.Valid() {
@@ -583,19 +594,21 @@ func (c *tabsComp) targetTabIndex(cx *core.Cx, p *tabsProps) int {
 				return i
 			}
 		}
+		return -1
 	}
 	return tabIndexByKey(p.tabs, p.selected)
 }
 
-func (c *tabsComp) selectTab(cx *core.Cx, key, refKey string, revealCurrent bool) {
+func (c *tabsComp) selectTab(cx *core.Cx, refKey string, revealCurrent bool) {
 	p := c.props.Peek()
 	if p.disabled {
 		return
 	}
-	idx := tabIndexByKey(p.tabs, key)
+	idx := tabIndexByRefKey(p.tabs, refKey)
 	if idx < 0 || p.tabs[idx].disabled {
 		return
 	}
+	key := p.tabs[idx].key
 	if key == p.selected {
 		if revealCurrent && p.overflow != TabOverflowMenu {
 			c.lastRevealed = ""
@@ -633,6 +646,9 @@ func (c *tabsComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	if ev.Modifiers != core.ModifierNone || ev.Key != core.KeyDelete {
 		return false
 	}
+	if ev.Repeat {
+		return idx >= 0 && p.onClose != nil && !p.tabs[idx].disabled && p.tabs[idx].closable
+	}
 	return c.closeTabByIndex(cx, &p, idx)
 }
 
@@ -657,6 +673,9 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 	default:
 		return false
 	}
+	if ev.Repeat {
+		return true
+	}
 	to := idx + delta
 	if to < 0 || to >= len(p.tabs) || p.tabs[to].pinned != p.tabs[idx].pinned {
 		return true
@@ -668,7 +687,7 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 	return true
 }
 
-func (c *tabsComp) updateScrollOverflow(info core.ScrollInfo, vertical bool) {
+func (c *tabsComp) updateScrollOverflow(info core.ScrollInfo, vertical bool, mode TabOverflowMode) {
 	// Compare content size against the outer wrapper span (not the viewport
 	// shrunk by the overflow button) so showing the button never oscillates.
 	contentMain := info.ContentSize.Width
@@ -684,6 +703,9 @@ func (c *tabsComp) updateScrollOverflow(info core.ScrollInfo, vertical bool) {
 	can := contentMain > avail+0.5
 	if c.scrollOverflow.Peek() != can {
 		c.scrollOverflow.Set(can)
+	}
+	if !can && mode == TabOverflowScrollMenu && c.menuOpen.Peek() {
+		c.menuOpen.Set(false)
 	}
 }
 
@@ -781,7 +803,7 @@ func (c *tabsComp) buildTabElement(
 
 	var partFlags core.PartStyleFlags
 	if isSelected {
-		partFlags |= core.PartSelected
+		partFlags |= core.PartSelected | core.PartNoSelectedBaseHover
 	}
 	if tabDisabled {
 		partFlags |= core.PartSkipHoverActive
@@ -796,7 +818,10 @@ func (c *tabsComp) buildTabElement(
 		contentChildren = append(contentChildren, core.IgnorePointer(core.WithSemantics(hiddenSem, tab.icon)))
 	}
 	if tab.hasContent {
-		contentChildren = append(contentChildren, core.IgnorePointer(tab.content))
+		contentWrap := core.Div(tab.content).ExcludeFocus(true).Style(
+			core.NewStyle().Row().AlignItems(core.Center).Shrink(1).MinWidth(0).Build(),
+		)
+		contentChildren = append(contentChildren, core.IgnorePointer(core.WithSemantics(hiddenSem, contentWrap)))
 	} else {
 		contentChildren = append(contentChildren, core.Text(tab.title).Style(btnTextTruncateStyle))
 	}
@@ -832,12 +857,12 @@ func (c *tabsComp) buildTabElement(
 	if tab.id != "" {
 		d.ID(tab.id)
 	}
-	key, refKey := tab.key, tab.refKey
+	refKey := tab.refKey
 	if !tabDisabled {
-		d.OnClick(func(ecx *core.Cx) { c.selectTab(ecx, key, refKey, false) })
+		d.OnClick(func(ecx *core.Cx) { c.selectTab(ecx, refKey, false) })
 		if closable && !p.disableMiddleClickClose {
 			d.OnPointer(func(ecx *core.Cx, ev core.PointerEvent) bool {
-				return c.handleTabMiddleClick(ecx, ev, key, refKey)
+				return c.handleTabMiddleClick(ecx, ev, refKey)
 			})
 		}
 	}
@@ -853,7 +878,11 @@ func (c *tabsComp) buildTabElement(
 	return core.Keyed(refKey, out)
 }
 
-func (c *tabsComp) handleTabMiddleClick(cx *core.Cx, ev core.PointerEvent, key, refKey string) bool {
+func (c *tabsComp) handleTabMiddleClick(cx *core.Cx, ev core.PointerEvent, refKey string) bool {
+	if ev.Phase == core.PointerCancel && c.middleDownKey == refKey {
+		c.middleDownKey = ""
+		return true
+	}
 	if ev.Button != core.PointerButtonMiddle {
 		return false
 	}
@@ -864,7 +893,7 @@ func (c *tabsComp) handleTabMiddleClick(cx *core.Cx, ev core.PointerEvent, key, 
 	if ev.Phase == core.PointerUp && c.middleDownKey == refKey {
 		c.middleDownKey = ""
 		p := c.props.Peek()
-		c.closeTabByIndex(cx, &p, tabIndexByKey(p.tabs, key))
+		c.closeTabByIndex(cx, &p, tabIndexByRefKey(p.tabs, refKey))
 		return true
 	}
 	return false
@@ -886,8 +915,11 @@ func (c *tabsComp) buildCloseButton(
 	if tabDisabled {
 		closeFlags |= core.PartSkipHoverActive
 	}
+	if p.disabled {
+		closeFlags |= core.PartSkipDisabled
+	}
 	closePart := core.PreparePartStyle(cx.ComponentStyles().Options().TabClose, p.closeStyle, closeFlags)
-	key := tab.key
+	refKey := tab.refKey
 	btn := core.Div(closeCrossCanvas(12)).
 		Disabled(tabDisabled).
 		Focusable(false).
@@ -896,7 +928,7 @@ func (c *tabsComp) buildCloseButton(
 	if !tabDisabled {
 		btn.OnClick(func(ecx *core.Cx) {
 			curP := c.props.Peek()
-			c.closeTabByIndex(ecx, &curP, tabIndexByKey(curP.tabs, key))
+			c.closeTabByIndex(ecx, &curP, tabIndexByRefKey(curP.tabs, refKey))
 		})
 	}
 	sem := core.NewSemantics().
@@ -918,13 +950,13 @@ func (c *tabsComp) buildOverflowButton(cx *core.Cx, m controlMetrics, p *tabsPro
 		Row().AlignItems(core.Center).JustifyContent(core.Center).
 		TextColor(core.ColorText).
 		HoverFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSurfaceHover) }).
-		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5).Cursor(core.CursorDefault) })
+		DisabledFunc(func(s *core.StyleBuilder) { s.Cursor(core.CursorDefault) })
 	if p.disabled {
 		btnSB.Cursor(core.CursorDefault)
 	} else {
 		btnSB.Cursor(core.CursorPointer)
 	}
-	btn := core.Div(chevronDownCanvas(14)).
+	btn := core.Div(tabsChevronDownCanvas(14)).
 		Ref(c.triggerRef).
 		Disabled(p.disabled).
 		Focusable(!p.disabled).
@@ -934,7 +966,7 @@ func (c *tabsComp) buildOverflowButton(cx *core.Cx, m controlMetrics, p *tabsPro
 			c.menuOpen.Set(!c.menuOpen.Peek())
 		})
 	}
-	open := c.menuOpen.Get(cx) && !p.disabled
+	open := c.menuOpen.Get(cx) && c.tabsOverflowReady(cx, p)
 	sem := core.NewSemantics().
 		Role(core.RoleButton).
 		Label(label).
@@ -943,8 +975,147 @@ func (c *tabsComp) buildOverflowButton(cx *core.Cx, m controlMetrics, p *tabsPro
 	return core.WithSemantics(sem.Build(), btn)
 }
 
+type tabsOverflowMenuProps struct {
+	tabs      []tabProps
+	selIdx    int
+	mode      TabOverflowMode
+	indices   []int
+	menuLabel string
+	onPick    func(*core.Cx, string)
+}
+
+type tabsOverflowMenuComp struct {
+	props      core.ReadSource[tabsOverflowMenuProps]
+	scrollCtrl *core.ScrollController
+	itemRefs   map[string]*core.Ref
+	scrolled   bool
+}
+
+func newTabsOverflowMenuComp(_ *core.InitContext, props core.ReadSource[tabsOverflowMenuProps]) *tabsOverflowMenuComp {
+	return &tabsOverflowMenuComp{
+		props:      props,
+		scrollCtrl: core.NewScrollController(),
+		itemRefs:   make(map[string]*core.Ref),
+	}
+}
+
+func (m *tabsOverflowMenuComp) itemRefFor(cx *core.Cx, refKey string) *core.Ref {
+	if ref := m.itemRefs[refKey]; ref != nil {
+		return ref
+	}
+	if core.IsVerifyReadOnly(cx) {
+		return nil
+	}
+	ref := core.NewRef()
+	m.itemRefs[refKey] = ref
+	return ref
+}
+
+func (m *tabsOverflowMenuComp) OnMount(cx *core.Cx) {
+	if m.scrolled {
+		return
+	}
+	p := m.props.Peek()
+	if p.mode != TabOverflowScrollMenu || p.selIdx < 0 || p.selIdx >= len(p.tabs) {
+		return
+	}
+	selRef := m.itemRefs[p.tabs[p.selIdx].refKey]
+	if selRef == nil {
+		return
+	}
+	if id := selRef.NodeID(); id.Valid() {
+		m.scrollCtrl.ScrollToNode(cx, id, core.ScrollOptions{})
+		m.scrolled = true
+	}
+}
+
+func (m *tabsOverflowMenuComp) Build(cx *core.Cx) core.Element {
+	p := m.props.Get(cx)
+	th := cx.Theme()
+	cm := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
+	items := make([]core.Element, 0, len(p.indices))
+	for _, idx := range p.indices {
+		if idx < 0 || idx >= len(p.tabs) {
+			continue
+		}
+		tab := &p.tabs[idx]
+		items = append(items, m.buildMenuItem(cx, cm, p.mode, tab, idx == p.selIdx, p.onPick))
+	}
+	cardSB := core.NewStyle().
+		Column().MinWidth(160).Padding(4).Gap(2).
+		Radius(th.Radius).
+		Border(1, core.ColorBorder).
+		Background(core.ColorSurface).
+		Elevation(core.ElevationFloating)
+	sv := core.ScrollView(core.ScrollViewSpec{
+		Axis:       core.ScrollAxisVertical,
+		Controller: m.scrollCtrl,
+		Child:      core.Div(items...).Style(core.NewStyle().Column().Gap(2).Build()),
+	}).Style(core.NewStyle().MaxHeight(320).Build())
+	card := core.Div(sv).Style(cardSB.Build())
+	return core.RovingGroup(core.RovingOptions{
+		Orientation:    core.RovingVertical,
+		Boundary:       core.RovingWrap,
+		HomeEnd:        core.RovingHomeEndEnabled,
+		ActivateOnMove: false,
+	}, core.WithSemantics(core.NewSemantics().Role(core.RoleMenu).Label(p.menuLabel).Build(), card))
+}
+
+func (m *tabsOverflowMenuComp) buildMenuItem(
+	cx *core.Cx,
+	cm controlMetrics,
+	mode TabOverflowMode,
+	tab *tabProps,
+	isSelected bool,
+	onPick func(*core.Cx, string),
+) core.Element {
+	sb := core.NewStyle().
+		Row().AlignItems(core.Center).Gap(cm.gap).
+		MinHeight(max(cm.minHeight-4, 24)).PaddingX(8).Radius(4).
+		TextColor(core.ColorText).FontSize(cm.fontSize).
+		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5).Cursor(core.CursorDefault) })
+	if tab.disabled {
+		sb.Cursor(core.CursorDefault)
+	} else {
+		sb.Cursor(core.CursorPointer).HoverFunc(func(s *core.StyleBuilder) {
+			s.Background(core.ColorSurfaceHover)
+		})
+	}
+	var body []core.Element
+	if mode == TabOverflowScrollMenu {
+		mark := core.Div().Style(core.NewStyle().Width(14).Height(14).Shrink(0).Build())
+		if isSelected {
+			mark = core.Div(checkmarkCanvas(14)).Style(core.NewStyle().Width(14).Height(14).Shrink(0).Build())
+		}
+		body = append(body, core.IgnorePointer(mark))
+	}
+	body = append(body, core.Text(tab.title).Style(btnTextTruncateStyle))
+	refKey := tab.refKey
+	item := core.Div(body...).
+		Ref(m.itemRefFor(cx, refKey)).
+		Disabled(tab.disabled).
+		Focusable(!tab.disabled).
+		Style(sb.Build())
+	if !tab.disabled && onPick != nil {
+		item.OnClick(func(ecx *core.Cx) { onPick(ecx, refKey) })
+	}
+	sem := core.NewSemantics().Role(core.RoleMenuItem).Label(tab.title)
+	if mode == TabOverflowScrollMenu {
+		tri := core.TriStateFalse
+		if isSelected {
+			tri = core.TriStateTrue
+		}
+		sem = core.NewSemantics().Role(core.RoleMenuItemCheckbox).Label(tab.title).Checked(tri)
+	}
+	out := core.WithSemantics(sem.Build(), item)
+	if mode == TabOverflowScrollMenu && isSelected && !tab.disabled {
+		out = core.RovingActive(out)
+	}
+	return core.Keyed(refKey, out)
+}
+
 func (c *tabsComp) buildOverflowOverlay(cx *core.Cx, p *tabsProps, selIdx int) core.Element {
-	if !c.menuOpen.Get(cx) || p.disabled || p.overflow == TabOverflowScroll {
+	if !c.menuOpen.Get(cx) || !c.tabsOverflowReady(cx, p) {
 		return nil
 	}
 	return core.Overlay(core.OverlaySpec{
@@ -968,8 +1139,6 @@ func (c *tabsComp) buildOverflowOverlay(cx *core.Cx, p *tabsProps, selIdx int) c
 
 func (c *tabsComp) buildOverflowMenuContent(cx *core.Cx, selIdx int) core.Element {
 	p := c.props.Get(cx)
-	th := cx.Theme()
-	m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 	var indices []int
 	menuLabel := readStrings(cx).allTabs
 	if p.overflow == TabOverflowMenu {
@@ -981,82 +1150,23 @@ func (c *tabsComp) buildOverflowMenuContent(cx *core.Cx, selIdx int) core.Elemen
 			indices[i] = i
 		}
 	}
-	items := make([]core.Element, 0, len(indices))
-	for _, idx := range indices {
-		if idx < 0 || idx >= len(p.tabs) {
-			continue
-		}
-		tab := &p.tabs[idx]
-		items = append(items, c.buildOverflowMenuItem(m, p.overflow, tab, idx == selIdx))
-	}
-	cardSB := core.NewStyle().
-		Column().MinWidth(160).Padding(4).Gap(2).
-		Radius(th.Radius).
-		Border(1, core.ColorBorder).
-		Background(core.ColorSurface).
-		Elevation(core.ElevationFloating)
-	sv := core.ScrollView(core.ScrollViewSpec{
-		Axis:  core.ScrollAxisVertical,
-		Child: core.Div(items...).Style(core.NewStyle().Column().Gap(2).Build()),
-	}).Style(core.NewStyle().MaxHeight(320).Build())
-	card := core.Div(sv).Style(cardSB.Build())
-	roving := core.RovingGroup(core.RovingOptions{
-		Orientation:    core.RovingVertical,
-		Boundary:       core.RovingWrap,
-		HomeEnd:        core.RovingHomeEndEnabled,
-		ActivateOnMove: false,
-	}, core.WithSemantics(core.NewSemantics().Role(core.RoleMenu).Label(menuLabel).Build(), card))
-	return roving
-}
-
-func (c *tabsComp) buildOverflowMenuItem(
-	m controlMetrics,
-	mode TabOverflowMode,
-	tab *tabProps,
-	isSelected bool,
-) core.Element {
-	sb := core.NewStyle().
-		Row().AlignItems(core.Center).Gap(m.gap).
-		MinHeight(max(m.minHeight-4, 24)).PaddingX(8).Radius(4).
-		TextColor(core.ColorText).FontSize(m.fontSize).
-		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5).Cursor(core.CursorDefault) })
-	if tab.disabled {
-		sb.Cursor(core.CursorDefault)
-	} else {
-		sb.Cursor(core.CursorPointer).HoverFunc(func(s *core.StyleBuilder) {
-			s.Background(core.ColorSurfaceHover)
-		})
-	}
-	var body []core.Element
-	if mode == TabOverflowScrollMenu {
-		mark := core.Div().Style(core.NewStyle().Width(14).Height(14).Shrink(0).Build())
-		if isSelected {
-			mark = core.Div(checkmarkCanvas(14)).Style(core.NewStyle().Width(14).Height(14).Shrink(0).Build())
-		}
-		body = append(body, core.IgnorePointer(mark))
-	}
-	body = append(body, core.Text(tab.title).Style(btnTextTruncateStyle))
-	key, refKey := tab.key, tab.refKey
-	item := core.Div(body...).Disabled(tab.disabled).Focusable(!tab.disabled).Style(sb.Build())
-	if !tab.disabled {
-		item.OnClick(func(ecx *core.Cx) {
+	mode := p.overflow
+	return core.MountWith(tabsOverflowMenuProps{
+		tabs:      p.tabs,
+		selIdx:    selIdx,
+		mode:      mode,
+		indices:   indices,
+		menuLabel: menuLabel,
+		onPick: func(ecx *core.Cx, refKey string) {
 			c.menuOpen.Set(false)
-			c.selectTab(ecx, key, refKey, mode == TabOverflowScrollMenu)
-		})
-	}
-	sem := core.NewSemantics().Role(core.RoleMenuItem).Label(tab.title)
-	if mode == TabOverflowScrollMenu {
-		tri := core.TriStateFalse
-		if isSelected {
-			tri = core.TriStateTrue
-		}
-		sem = core.NewSemantics().Role(core.RoleMenuItemCheckbox).Label(tab.title).Checked(tri)
-	}
-	return core.Keyed(refKey, core.WithSemantics(sem.Build(), item))
+			c.selectTab(ecx, refKey, mode == TabOverflowScrollMenu)
+		},
+	}, newTabsOverflowMenuComp)
 }
 
 func barWrapStyle(vertical, hasAnyPanel bool) core.Style {
-	sb := core.NewStyle().AlignItems(core.Center).Gap(2)
+	sb := core.NewStyle().AlignItems(core.Center).Gap(2).
+		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) })
 	if hasAnyPanel {
 		sb.Shrink(0)
 	} else {
@@ -1124,8 +1234,7 @@ func (c *tabsComp) buildOverflowRowBar(
 			Child:  el,
 		}
 	}
-	rowSB := core.NewStyle().Gap(2).Grow(1).Shrink(1).TextColor(core.ColorTextMuted).FontSize(m.fontSize).
-		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) })
+	rowSB := core.NewStyle().Gap(2).Grow(1).Shrink(1).TextColor(core.ColorTextMuted).FontSize(m.fontSize)
 	if p.vertical {
 		rowSB.Column().AlignItems(core.Stretch).MinHeight(0)
 	} else {
@@ -1141,7 +1250,7 @@ func (c *tabsComp) buildOverflowRowBar(
 	bar := core.RovingGroup(rovingOpts, core.OnKeyDown(c.handleKeyDown, core.WithSemantics(listSem, row)))
 	ov := c.buildOverflowOverlay(cx, p, selIdx)
 	// Always keep the same wrapper shape so toggling the overflow menu preserves focus and tab state.
-	return core.Div(bar, ov).Style(barWrapStyle(p.vertical, hasAnyPanel))
+	return core.Div(bar, ov).Disabled(p.disabled).Style(barWrapStyle(p.vertical, hasAnyPanel))
 }
 
 func (c *tabsComp) buildScrollBar(
@@ -1178,19 +1287,20 @@ func (c *tabsComp) buildScrollBar(
 		scrollSB.MinWidth(0)
 	}
 	vertical := p.vertical
+	mode := p.overflow
 	sv := core.ScrollView(core.ScrollViewSpec{
 		Axis:       axis,
 		Controller: c.scrollCtrl,
 		ScrollbarX: core.ScrollbarVisibilityHidden,
 		ScrollbarY: core.ScrollbarVisibilityHidden,
 		OnScroll: func(_ *core.Cx, info core.ScrollInfo) {
-			c.updateScrollOverflow(info, vertical)
+			c.updateScrollOverflow(info, vertical, mode)
 		},
 		Child: listEl,
 	}).Disabled(p.disabled).Style(scrollSB.Build())
 
 	if p.overflow != TabOverflowScrollMenu {
-		return core.Div(sv).Style(barWrapStyle(p.vertical, hasAnyPanel))
+		return core.Div(sv).Disabled(p.disabled).Style(barWrapStyle(p.vertical, hasAnyPanel))
 	}
 	var btn core.Element
 	if c.scrollOverflow.Get(cx) {
@@ -1204,7 +1314,7 @@ func (c *tabsComp) buildScrollBar(
 			} else {
 				c.lastWrapMain = sz.Width
 			}
-			c.updateScrollOverflow(c.scrollCtrl.Info(), vertical)
+			c.updateScrollOverflow(c.scrollCtrl.Info(), vertical, mode)
 		})
 }
 
@@ -1224,13 +1334,13 @@ func (c *tabsComp) Build(cx *core.Cx) core.Element {
 
 	bar := c.buildTabBar(cx, th, m, &p, hasAnyPanel)
 	if !hasAnyPanel {
-		rootSB := core.NewStyle().Shrink(0).DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) })
+		rootSB := core.NewStyle().Shrink(0)
 		if p.vertical {
 			rootSB.Column().AlignItems(core.Stretch)
 		} else {
 			rootSB.Row().AlignItems(core.Stretch)
 		}
-		root := core.Div(bar).Disabled(p.disabled)
+		root := core.Div(bar)
 		return applyRootVisual(root, rootSB.Build(), p.common)
 	}
 
@@ -1241,19 +1351,19 @@ func (c *tabsComp) Build(cx *core.Cx) core.Element {
 		if selTab.hasPanel {
 			panelBody = core.Keyed(selTab.refKey, selTab.panel)
 		}
-		panelSem.Label(selTab.title).LabelledBy(c.tabRefFor(cx, selTab.refKey))
+		panelSem.LabelledBy(c.tabRefFor(cx, selTab.refKey))
 	}
 	panelEl := core.WithSemantics(panelSem.Build(), core.Div(panelBody).Style(
 		core.NewStyle().Grow(1).Shrink(1).MinWidth(0).MinHeight(0).Build(),
 	))
 
-	rootSB := core.NewStyle().AlignItems(core.Stretch).DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) })
+	rootSB := core.NewStyle().AlignItems(core.Stretch)
 	if p.vertical {
 		rootSB.Row()
 	} else {
 		rootSB.Column()
 	}
-	root := core.Div(bar, panelEl).Disabled(p.disabled)
+	root := core.Div(bar, panelEl)
 	return applyRootVisual(root, rootSB.Build(), p.common)
 }
 
@@ -1263,10 +1373,14 @@ func (e *TabsElement) Element() core.Element {
 		return nil
 	}
 	tabs := make([]tabProps, len(e.tabs))
-	seen := make(map[string]int, len(e.tabs))
+	rawKeys := make([]string, len(e.tabs))
 	for i := range e.tabs {
 		tabs[i] = e.tabs[i]
-		tabs[i].refKey = disambiguateKey(tabs[i].key, seen)
+		rawKeys[i] = tabs[i].key
+	}
+	refKeys := disambiguateKeys(rawKeys)
+	for i := range tabs {
+		tabs[i].refKey = refKeys[i]
 	}
 	p := tabsProps{
 		common:                  e.common.freeze(),

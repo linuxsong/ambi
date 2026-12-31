@@ -41,7 +41,7 @@ func TestSegmentedControlSingleSelectRovingRTLAndSemantics(t *testing.T) {
 						widgets.Segment("day", "Day").ID("seg-day").Icon(icon),
 						widgets.Segment("skip", "Skip").ID("seg-skip").Disabled(true),
 						widgets.Segment("week", "Week").ID("seg-week"),
-						widgets.Segment("grid", "").ID("seg-grid").Icon(core.Div().Style(core.NewStyle().Width(10).Height(10).Build())).Tooltip("Grid view"),
+						widgets.Segment("grid", "").ID("seg-grid").Icon(core.Div().Style(core.NewStyle().Width(10).Height(10).Build())).Label("Grid view"),
 						widgets.Segment("suppressed", "HiddenLabel").ID("seg-sup").Label(""),
 					).
 					Option("month", "Month").
@@ -68,7 +68,7 @@ func TestSegmentedControlSingleSelectRovingRTLAndSemantics(t *testing.T) {
 	}
 	gridNode, ok := h.Find("ss/seg-grid")
 	if !ok || gridNode.Label() != "Grid view" {
-		t.Fatalf("gridNode tooltip fallback label = (%v, %q), want 'Grid view'", ok, gridNode.Label())
+		t.Fatalf("gridNode label = (%v, %q), want 'Grid view'", ok, gridNode.Label())
 	}
 	supNode, ok := h.Find("ss/seg-sup")
 	if !ok || supNode.Label() != "" {
@@ -119,7 +119,7 @@ func TestSegmentedControlSingleSelectRovingRTLAndSemantics(t *testing.T) {
 	// Verify nil receiver chain safety.
 	var nilSeg *widgets.SegmentElement
 	var nilCtrl *widgets.SegmentedControlElement
-	if nilSeg.ID("x").Icon(nil).Tooltip("t").Label("l").Disabled(true) != nil {
+	if nilSeg.ID("x").Icon(nil).Label("l").Disabled(true) != nil {
 		t.Fatal("nil SegmentElement must stay nil")
 	}
 	if nilCtrl.Option("a", "A").Add(nil).OnSelect(nil).SelectedKeys(nil).OnToggle(nil).AllowEmpty(true).
@@ -275,6 +275,69 @@ func TestSegmentedControlRTLAndMultiSelect(t *testing.T) {
 		}
 		if len(h.FocusOrder()) != 0 {
 			t.Fatalf("Disabled segmented control still had focus stops: %v", h.FocusOrder())
+		}
+	})
+
+	t.Run("r2_duplicate_keys_allow_empty_part_style_and_injective_keys", func(t *testing.T) {
+		t.Parallel()
+		var toggles []string
+		cs := core.NewComponentStyles(core.ComponentStylesOptions{
+			Segment: core.PartStyle{
+				Base: core.NewStyle().HoverFunc(func(s *core.StyleBuilder) {
+					s.Background(core.ColorDanger)
+				}).Build(),
+			},
+		})
+		h := dev.NewHeadless(
+			core.WithComponentStyles(cs, core.Func(func(_ *core.Cx) core.Element {
+				return widgets.SegmentedControl("").
+					ID("seg-dup").
+					SelectedKeys([]string{"a"}).
+					AllowEmpty(false).
+					Add(
+						widgets.Segment("a", "A1").ID("a1"),
+						widgets.Segment("a", "A2").ID("a2"),
+						widgets.Segment("a\x00#1", "AHash1").ID("ah1"),
+					).
+					OnToggle(func(_ *core.Cx, key string, next bool) {
+						toggles = append(toggles, key+":"+map[bool]string{true: "on", false: "off"}[next])
+					}).
+					Element()
+			})),
+			dev.WithSize(320, 100),
+		)
+		defer h.Close()
+
+		// Duplicate key "a" must still count as 1 unique selected key so AllowEmpty(false) blocks turning it off.
+		if err := h.Click("a1"); err != nil {
+			t.Fatalf("click a1: %v", err)
+		}
+		if len(toggles) != 0 {
+			t.Fatalf("duplicate selected key bypassed AllowEmpty(false): %v", toggles)
+		}
+		// Clicking distinct key "a\x00#1" toggles it on without colliding with disambiguated duplicate "a".
+		if err := h.Click("ah1"); err != nil {
+			t.Fatalf("click ah1: %v", err)
+		}
+		if !slices.Equal(toggles, []string{"a\x00#1:on"}) {
+			t.Fatalf("toggles = %v, want [a\\x00#1:on]", toggles)
+		}
+		// Hovering selected segment must not apply Base.Hover danger background (PartNoSelectedBaseHover).
+		a1, ok := h.Find("a1")
+		if !ok {
+			t.Fatal("a1 not found")
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Position: a1.Bounds().Center(),
+		})
+		h.Frame()
+		info, err := dev.Inspect(h, "a1")
+		if err != nil {
+			t.Fatalf("Inspect a1: %v", err)
+		}
+		if info.Style.Background.R > 200 && info.Style.Background.G < 100 {
+			t.Fatalf("selected segment leaked Base.Hover danger background: %+v", info.Style.Background)
 		}
 	})
 }

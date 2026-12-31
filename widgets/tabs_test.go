@@ -1,6 +1,8 @@
 package widgets_test
 
 import (
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -88,7 +90,7 @@ func TestTabsSelectionPanelCloseRovingAndReorder(t *testing.T) {
 		case core.RoleTabList:
 			sawList = true
 		case core.RoleTabPanel:
-			sawPanel = n.Label() == "A"
+			sawPanel = n.Label() == "A" && n.LabelledByIDCount() == 1 && n.LabelledByID(0) == "tm/tab-a"
 		case core.RoleButton:
 			if n.Label() == "Shut A" {
 				sawClose = true
@@ -164,7 +166,7 @@ func TestTabsSelectionPanelCloseRovingAndReorder(t *testing.T) {
 
 	var nilTab *widgets.TabElement
 	var nilTabs *widgets.TabsElement
-	if nilTab.ID("x").Icon(nil).Content(nil).Panel(nil).Disabled(true).Closable(false).Pinned(true).Tooltip("t") != nil {
+	if nilTab.ID("x").Icon(nil).Content(nil).Panel(nil).Disabled(true).Closable(false).Pinned(true) != nil {
 		t.Fatal("nil TabElement must stay nil")
 	}
 	if nilTabs.Tab("a", "A").Add(nil).OnSelect(nil).OnClose(nil).OnReorder(nil).MiddleClickClose(false).
@@ -508,6 +510,321 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 		h.Frame()
 		if !slices.Equal(closed, []string{"b"}) {
 			t.Fatalf("Delete on focused tab closed %v, want [b]", closed)
+		}
+	})
+
+	t.Run("r2_scroll_menu_auto_scrolls_selected_and_disabled_selected", func(t *testing.T) {
+		t.Parallel()
+		for _, disSelected := range []bool{false, true} {
+			name := "enabled"
+			if disSelected {
+				name = "disabled"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				strs := widgets.NewStrings(widgets.Strings{AllTabs: "All"})
+				h := dev.NewHeadless(
+					widgets.WithStrings(strs, core.Func(func(_ *core.Cx) core.Element {
+						tb := widgets.Tabs("t18").
+							Overflow(widgets.TabOverflowScrollMenu).
+							Style(core.NewStyle().Width(200).Build())
+						for i := range 20 {
+							key := fmt.Sprintf("t%d", i)
+							tab := widgets.Tab(key, fmt.Sprintf("TabItem-%02d", i))
+							if i == 18 && disSelected {
+								tab.Disabled(true)
+							}
+							tb.Add(tab)
+						}
+						return tb.Element()
+					})),
+					dev.WithSize(240, 420),
+					dev.WithVerifyIncremental(true),
+				)
+				defer h.Close()
+				h.Settle()
+
+				var trig core.SemNode
+				var findTrig func(n core.SemNode)
+				findTrig = func(n core.SemNode) {
+					if n.Role() == core.RoleButton && n.Label() == "All" {
+						trig = n
+					}
+					for i := range n.ChildCount() {
+						findTrig(n.Child(i))
+					}
+				}
+				findTrig(h.SemanticTree().Root())
+				if !trig.Valid() {
+					t.Fatal("All trigger button not found")
+				}
+				h.ClickAt(trig.Bounds().Center())
+				h.Settle()
+
+				var menuNode, targetNode core.SemNode
+				var findMenu func(n core.SemNode)
+				findMenu = func(n core.SemNode) {
+					if n.Role() == core.RoleMenu {
+						menuNode = n
+					}
+					if n.Role() == core.RoleMenuItemCheckbox && n.Label() == "TabItem-18" {
+						targetNode = n
+					}
+					for i := range n.ChildCount() {
+						findMenu(n.Child(i))
+					}
+				}
+				findMenu(h.SemanticTree().Root())
+				if !menuNode.Valid() || !targetNode.Valid() {
+					t.Fatalf("menu/target missing: menu=%v target=%v", menuNode.Valid(), targetNode.Valid())
+				}
+				mb := menuNode.Bounds()
+				var topLabel string
+				var sawTargetInViewport bool
+				nodeByID := make(map[core.NodeID]core.SemNode)
+				parentByID := make(map[core.NodeID]core.NodeID)
+				var indexTree func(n core.SemNode)
+				indexTree = func(n core.SemNode) {
+					nodeByID[n.NodeID()] = n
+					for i := range n.ChildCount() {
+						c := n.Child(i)
+						parentByID[c.NodeID()] = n.NodeID()
+						indexTree(c)
+					}
+				}
+				indexTree(h.SemanticTree().Root())
+				isInTarget := func(id core.NodeID) bool {
+					for cur := id; cur.Valid(); cur = parentByID[cur] {
+						if cur == targetNode.NodeID() {
+							return true
+						}
+					}
+					return false
+				}
+				if id, ok := h.HitTest(core.Point{X: mb.X + mb.Width/2, Y: mb.Y + 16}); ok {
+					topLabel = nodeByID[id].Label()
+				}
+				// SemNode.Bounds reports unscrolled content coordinates, so verify scroll via HitTest across the menu viewport.
+				var seenLabels []string
+				for y := mb.Y + 4; y < mb.Y+mb.Height-2; y += 2 {
+					id, ok := h.HitTest(core.Point{X: mb.X + mb.Width/2, Y: y})
+					if !ok {
+						continue
+					}
+					if isInTarget(id) {
+						sawTargetInViewport = true
+						break
+					}
+					if lbl := nodeByID[id].Label(); lbl != "" && (len(seenLabels) == 0 || seenLabels[len(seenLabels)-1] != lbl) {
+						seenLabels = append(seenLabels, lbl)
+					}
+				}
+				if topLabel == "TabItem-00" || !sawTargetInViewport {
+					t.Fatalf("selected item TabItem-18 not scrolled into menu viewport: topLabel=%q sawTarget=%v seen=%v menu=%+v", topLabel, sawTargetInViewport, seenLabels, mb)
+				}
+			})
+		}
+	})
+
+	t.Run("r2_disabled_bar_opacity_single_pass_and_panel_interactive", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []widgets.TabOverflowMode{widgets.TabOverflowMenu, widgets.TabOverflowScrollMenu} {
+			name := "menu"
+			if mode == widgets.TabOverflowScrollMenu {
+				name = "scroll_menu"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				panelClicks := 0
+				strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More", AllTabs: "All"})
+				h := dev.NewHeadless(
+					widgets.WithStrings(strs, core.Func(func(_ *core.Cx) core.Element {
+						tb := widgets.Tabs("t1").
+							ID("tabs-dis").
+							Overflow(mode).
+							Disabled(true).
+							TabCloseStyle(core.PartStyle{Base: core.NewStyle().DisabledFunc(func(s *core.StyleBuilder) {
+								s.Opacity(0.2)
+							}).Build()}).
+							OnClose(func(*core.Cx, string) {}).
+							Style(core.NewStyle().Width(180).Height(160).Build())
+						for _, k := range []string{"t1", "t2", "t3", "t4"} {
+							tab := widgets.Tab(k, "LongTab-"+k).ID("dt-" + k)
+							if k == "t1" {
+								tab.Panel(widgets.Button("PanelAction").ID("panel-btn").OnClick(func(*core.Cx) {
+									panelClicks++
+								}).Element())
+							}
+							tb.Add(tab)
+						}
+						return tb.Element()
+					})),
+					dev.WithSize(220, 220),
+				)
+				defer h.Close()
+				h.Settle()
+
+				tabInfo, err := dev.Inspect(h, "dt-t1")
+				if err != nil {
+					t.Fatalf("Inspect dt-t1: %v", err)
+				}
+				if math.Abs(float64(tabInfo.Style.EffectiveOpacity-0.5)) > 0.01 {
+					t.Fatalf("disabled tab EffectiveOpacity = %v, want 0.5", tabInfo.Style.EffectiveOpacity)
+				}
+				panelInfo, err := dev.Inspect(h, "panel-btn")
+				if err != nil {
+					t.Fatalf("Inspect panel-btn: %v", err)
+				}
+				if math.Abs(float64(panelInfo.Style.EffectiveOpacity-1.0)) > 0.01 {
+					t.Fatalf("panel-btn EffectiveOpacity = %v, want 1.0", panelInfo.Style.EffectiveOpacity)
+				}
+				if err := h.Click("panel-btn"); err != nil {
+					t.Fatalf("click panel-btn while tab bar disabled: %v", err)
+				}
+				if panelClicks != 1 {
+					t.Fatalf("panelClicks = %d, want 1", panelClicks)
+				}
+			})
+		}
+	})
+
+	t.Run("r2_mode_switch_content_isolation_more_key_cancel_and_repeat", func(t *testing.T) {
+		t.Parallel()
+		mode := core.NewState(widgets.TabOverflowScrollMenu)
+		var closed []string
+		var reordered []string
+		contentClicks := 0
+		strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More", AllTabs: "All"})
+		cs := core.NewComponentStyles(core.ComponentStylesOptions{
+			Tab: core.PartStyle{
+				Base: core.NewStyle().HoverFunc(func(s *core.StyleBuilder) {
+					s.Background(core.ColorDanger)
+				}).Build(),
+			},
+		})
+		h := dev.NewHeadless(
+			core.WithComponentStyles(cs, widgets.WithStrings(strs, core.Func(func(cx *core.Cx) core.Element {
+				tb := widgets.Tabs("t1").
+					Overflow(mode.Get(cx)).
+					OnClose(func(_ *core.Cx, k string) { closed = append(closed, k) }).
+					OnReorder(func(_ *core.Cx, k string, to int) { reordered = append(reordered, fmt.Sprintf("%s:%d", k, to)) }).
+					Style(core.NewStyle().Width(180).Build())
+				tb.Add(
+					widgets.Tab("t1", "LongTab-t1").ID("mt-t1").
+						Content(widgets.Button("Inner").ID("inner-tab-btn").OnClick(func(*core.Cx) { contentClicks++ }).Element()).
+						Panel(core.Text("Narrow panel")),
+					widgets.Tab("t2", "LongTab-t2").ID("mt-t2"),
+					widgets.Tab("t3", "LongTab-t3").ID("mt-t3"),
+					widgets.Tab("t4", "LongTab-t4").ID("mt-t4"),
+				)
+				return tb.Element()
+			}))),
+			dev.WithSize(200, 220),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		h.Settle()
+
+		// Tab.Content inner button must be hidden from semantics, focus, and pointer hits.
+		if _, ok := h.Find("inner-tab-btn"); ok {
+			t.Fatal("Tab.Content inner button leaked into semantic tree")
+		}
+		t1, ok := h.Find("mt-t1")
+		if !ok {
+			t.Fatal("mt-t1 not found")
+		}
+		h.ClickAt(t1.Bounds().Center())
+		h.Frame()
+		if contentClicks != 0 {
+			t.Fatalf("Tab.Content inner button received %d clicks", contentClicks)
+		}
+		// Hovering selected tab must not leak Base.Hover danger background.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Position: t1.Bounds().Center(),
+		})
+		h.Frame()
+		t1Info, err := dev.Inspect(h, "mt-t1")
+		if err != nil {
+			t.Fatalf("Inspect mt-t1: %v", err)
+		}
+		if t1Info.Style.Background.R > 200 && t1Info.Style.Background.G < 100 {
+			t.Fatalf("selected tab leaked Base.Hover danger background: %+v", t1Info.Style.Background)
+		}
+
+		// Middle-click PointerCancel clears middleDownKey so a following PointerUp does not close.
+		pt := t1.Bounds().Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt,
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerCancel, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonNone, Position: pt,
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsNone, Position: pt,
+		})
+		h.Frame()
+		if len(closed) != 0 {
+			t.Fatalf("middle-click cancel still closed tab: %v", closed)
+		}
+
+		// Repeat Delete and Repeat Alt+Right are ignored.
+		h.Focus(t1.NodeID())
+		h.Frame()
+		h.SendKey(core.KeyEvent{Key: core.KeyDelete, Repeat: true})
+		h.SendKey(core.KeyEvent{Key: core.KeyRight, Modifiers: core.ModifierAlt, Repeat: true})
+		h.Frame()
+		if len(closed) != 0 || len(reordered) != 0 {
+			t.Fatalf("repeat Delete/Alt+Right acted: closed=%v reordered=%v", closed, reordered)
+		}
+
+		// Focus on "All" overflow button: Delete/Alt+Right must not close or reorder selected tab.
+		var trig core.SemNode
+		var findTrig func(n core.SemNode)
+		findTrig = func(n core.SemNode) {
+			if n.Role() == core.RoleButton && (n.Label() == "All" || n.Label() == "More") {
+				trig = n
+			}
+			for i := range n.ChildCount() {
+				findTrig(n.Child(i))
+			}
+		}
+		findTrig(h.SemanticTree().Root())
+		if !trig.Valid() {
+			t.Fatal("All trigger button not found")
+		}
+		h.Focus(trig.NodeID())
+		h.Frame()
+		h.Press(core.KeyDelete)
+		h.Press(core.KeyRight, core.ModifierAlt)
+		h.Frame()
+		if len(closed) != 0 || len(reordered) != 0 {
+			t.Fatalf("keys on overflow trigger redirected to selected tab: closed=%v reordered=%v", closed, reordered)
+		}
+
+		// Open ScrollMenu, switch to TabOverflowScroll, then back -> menu must stay closed.
+		h.ClickAt(trig.Bounds().Center())
+		h.Settle()
+		mode.Set(widgets.TabOverflowScroll)
+		h.Settle()
+		mode.Set(widgets.TabOverflowScrollMenu)
+		h.Settle()
+		var sawMenu bool
+		var walkMenu func(n core.SemNode)
+		walkMenu = func(n core.SemNode) {
+			if n.Role() == core.RoleMenu {
+				sawMenu = true
+			}
+			for i := range n.ChildCount() {
+				walkMenu(n.Child(i))
+			}
+		}
+		walkMenu(h.SemanticTree().Root())
+		if sawMenu {
+			t.Fatal("menuOpen leaked across overflow mode switch")
 		}
 	})
 }

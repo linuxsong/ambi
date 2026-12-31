@@ -317,4 +317,191 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 			t.Fatal("nil RangeSliderElement must stay nil")
 		}
 	})
+
+	t.Run("r2_mingap_maxfloat32_hard_endpoints_readonly_focus_and_coincident", func(t *testing.T) {
+		t.Parallel()
+		// 1. MaxFloat32 MinGap & range must not overflow intermediate float32 arithmetic.
+		bigLo := core.NewState(float32(0))
+		bigHi := core.NewState(float32(0))
+		// 2. Non-divisible step hard endpoints: Step(3) on [0, 10] allows reaching 10.
+		epLo := core.NewState(float32(3))
+		epHi := core.NewState(float32(6))
+		// 3. Read-only passive OnPointer focuses thumb and returns false so parent OnClick fires.
+		parentClicks := 0
+		// 4. Coincident edge/zero-span pickup priorities.
+		zeroLo := core.NewState(float32(5))
+		zeroHi := core.NewState(float32(5))
+		edgeLo := core.NewState(float32(0))
+		edgeHi := core.NewState(float32(0))
+		hiEdgeLo := core.NewState(float32(100))
+		hiEdgeHi := core.NewState(float32(100))
+
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.RangeSlider(bigLo.Get(cx), bigHi.Get(cx), -math.MaxFloat32, math.MaxFloat32).
+						ID("rs-big").
+						MinGap(math.MaxFloat32).
+						OnChange(func(_ *core.Cx, s, e float32) { bigLo.Set(s); bigHi.Set(e) }).
+						Element(),
+					widgets.RangeSlider(epLo.Get(cx), epHi.Get(cx), 0, 10).
+						ID("rs-ep").
+						Step(3).
+						MinGap(20).MinGap(float32(math.NaN())). // NaN overrides prior MinGap to 0.
+						ThumbLabels("ep-start", "ep-end").
+						OnChange(func(_ *core.Cx, s, e float32) { epLo.Set(s); epHi.Set(e) }).
+						Element(),
+					core.Div(
+						widgets.RangeSlider(20, 80, 0, 100).
+							ID("rs-ro-click").
+							ReadOnly(true).
+							ThumbLabels("ro-start", "ro-end").
+							Style(core.NewStyle().Width(216).Build()).
+							Element(),
+					).ID("ro-parent").OnClick(func(*core.Cx) { parentClicks++ }),
+					widgets.RangeSlider(zeroLo.Get(cx), zeroHi.Get(cx), 5, 5).
+						ID("rs-zero").
+						ThumbLabels("z-start", "z-end").
+						Style(core.NewStyle().Width(216).Build()).
+						Element(),
+					widgets.RangeSlider(edgeLo.Get(cx), edgeHi.Get(cx), 0, 100).
+						ID("rs-lo").
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, s, e float32) { edgeLo.Set(s); edgeHi.Set(e) }).
+						Element(),
+					widgets.RangeSlider(hiEdgeLo.Get(cx), hiEdgeHi.Get(cx), 0, 100).
+						ID("rs-hi").
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, s, e float32) { hiEdgeLo.Set(s); hiEdgeHi.Set(e) }).
+						Element(),
+				)
+			}),
+			dev.WithSize(300, 320),
+		)
+		defer h.Close()
+
+		findSliderByLabel := func(label string) core.SemNode {
+			var found core.SemNode
+			var walk func(n core.SemNode)
+			walk = func(n core.SemNode) {
+				if n.Role() == core.RoleSlider && n.Label() == label {
+					found = n
+				}
+				for i := range n.ChildCount() {
+					walk(n.Child(i))
+				}
+			}
+			walk(h.SemanticTree().Root())
+			return found
+		}
+
+		// MaxFloat32 range normalizes with start=0, end=MaxFloat32 (never +Inf->0).
+		bigSem, ok := h.Find("rs-big")
+		if !ok || bigSem.ChildCount() < 2 {
+			t.Fatal("rs-big missing thumbs")
+		}
+		if endVal := bigSem.Child(1).Value(); endVal == "0" || endVal == "" {
+			t.Fatalf("MaxFloat32 MinGap overflowed end thumb value to %q", endVal)
+		}
+
+		// Non-divisible step hard endpoint: ep-end reaches 10 via set_value("10").
+		epEnd := findSliderByLabel("ep-end")
+		if !epEnd.Valid() {
+			t.Fatal("ep-end not found")
+		}
+		if !h.PerformAction(epEnd.ID(), "set_value", "10") {
+			// Anonymous thumb ID is empty; focus and press End.
+			h.Focus(epEnd.NodeID())
+			h.Press(core.KeyEnd)
+		}
+		h.Frame()
+		if epHi.Peek() != 10 {
+			t.Fatalf("hard endpoint with Step(3) on [0,10] got %v, want 10", epHi.Peek())
+		}
+
+		// Read-only RangeSlider focuses end thumb on PointerDown without swallowing parent OnClick.
+		roRS, ok := h.Find("rs-ro-click")
+		if !ok {
+			t.Fatal("rs-ro-click not found")
+		}
+		rr := roRS.Bounds()
+		h.ClickAt(core.Point{X: rr.X + 8 + 160, Y: rr.Y + rr.Height/2})
+		h.Frame()
+		roEnd := findSliderByLabel("ro-end")
+		if parentClicks != 1 {
+			t.Fatalf("read-only RangeSlider swallowed parent click: parentClicks=%d, want 1", parentClicks)
+		}
+		if !roEnd.Valid() || h.FocusedNode() != roEnd.NodeID() {
+			t.Fatalf("read-only RangeSlider did not focus end thumb: focused=%v want=%v", h.FocusedNode(), roEnd.NodeID())
+		}
+
+		// Zero-span lo==hi picks start by default, or preserves end if end is already focused.
+		zRS, _ := h.Find("rs-zero")
+		zr := zRS.Bounds()
+		zStart := findSliderByLabel("z-start")
+		zEnd := findSliderByLabel("z-end")
+		h.ClickAt(zr.Center())
+		h.Frame()
+		if h.FocusedNode() != zStart.NodeID() {
+			t.Fatalf("zero-span default pick focused %v, want z-start %v", h.FocusedNode(), zStart.NodeID())
+		}
+		h.Focus(zEnd.NodeID())
+		h.Frame()
+		h.ClickAt(zr.Center())
+		h.Frame()
+		if h.FocusedNode() != zEnd.NodeID() {
+			t.Fatalf("zero-span with end focused changed focus to %v, want z-end %v", h.FocusedNode(), zEnd.NodeID())
+		}
+
+		// Coincident at lo picks end even when dragging left; coincident at hi picks start even when dragging right.
+		loRS, _ := h.Find("rs-lo")
+		lr := loRS.Bounds()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: lr.X + 8, Y: lr.Y + lr.Height/2},
+		})
+		// Different pointer type sharing the same PointerID must not interfere.
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerTouch, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: lr.X + 8 + 100, Y: lr.Y + lr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: lr.X + 8 + 60, Y: lr.Y + lr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: lr.X + 8 + 60, Y: lr.Y + lr.Height/2},
+		})
+		h.Frame()
+		if edgeLo.Peek() != 0 || edgeHi.Peek() != 30 {
+			t.Fatalf("coincident at lo drag got [%v, %v], want [0, 30]", edgeLo.Peek(), edgeHi.Peek())
+		}
+
+		hiRS, _ := h.Find("rs-hi")
+		hr := hiRS.Bounds()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: hr.X + 8 + 200, Y: hr.Y + hr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: hr.X + 8 + 140, Y: hr.Y + hr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: hr.X + 8 + 140, Y: hr.Y + hr.Height/2},
+		})
+		h.Frame()
+		if hiEdgeLo.Peek() != 70 || hiEdgeHi.Peek() != 100 {
+			t.Fatalf("coincident at hi drag got [%v, %v], want [70, 100]", hiEdgeLo.Peek(), hiEdgeHi.Peek())
+		}
+	})
 }

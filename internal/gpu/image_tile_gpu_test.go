@@ -3,43 +3,111 @@
 package gpu
 
 import (
+	"fmt"
 	"image"
 	"image/color"
 	"math"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func imageDiffMetrics(a, b *image.RGBA) (rmse float64, maxDiff uint8, worstX, worstY int) {
+// D3D11 allows 8-bit (1/256 texel) sub-texel linear filtering precision; on
+// the WARP software rasterizer, combining that quantization with the sawtooth
+// wrap-around in makeRichGradientImage and translucent blending can produce
+// isolated 2 LSB blue-channel deltas between full-image and tiled UVs.
+// Mirror Chromium's cc::FuzzyPixelComparator three-axis gate (maxDiff, RMSE,
+// and outlier pixel fraction) strictly for D3D11 WARP + FilterLinear.
+const d3d11WARPLinearMaxGT1Ratio = 0.001
+
+type imageDiffStats struct {
+	rmse        float64
+	maxDiff     uint8
+	worstX      int
+	worstY      int
+	gt1Pixels   int
+	totalPixels int
+}
+
+func (s imageDiffStats) gt1Ratio() float64 {
+	if s.totalPixels == 0 {
+		return 0
+	}
+	return float64(s.gt1Pixels) / float64(s.totalPixels)
+}
+
+type tilePixelTolerance struct {
+	maxRMSE     float64
+	maxDiff     uint8
+	maxGT1Ratio float64
+}
+
+func resolveTilePixelTolerance(adapter webgpu.AdapterInfo, filter scene.ImageFilter, maxRMSE float64, maxDiff uint8) tilePixelTolerance {
+	tol := tilePixelTolerance{maxRMSE: maxRMSE, maxDiff: maxDiff, maxGT1Ratio: 0}
+	if adapter.Backend == webgpu.BackendD3D11 && adapter.Software && filter == scene.FilterLinear {
+		tol.maxDiff = max(tol.maxDiff, 2)
+		tol.maxGT1Ratio = d3d11WARPLinearMaxGT1Ratio
+	}
+	return tol
+}
+
+func checkTilePixelTolerance(stats imageDiffStats, tol tilePixelTolerance) error {
+	if stats.rmse > tol.maxRMSE || stats.maxDiff > tol.maxDiff || stats.gt1Ratio() > tol.maxGT1Ratio {
+		return fmt.Errorf(
+			"rmse=%.4f (limit %.2f) maxDiff=%d (limit %d) gt1=%d/%d (%.4f%%, limit %.4f%%) at (%d,%d)",
+			stats.rmse, tol.maxRMSE, stats.maxDiff, tol.maxDiff,
+			stats.gt1Pixels, stats.totalPixels, stats.gt1Ratio()*100, tol.maxGT1Ratio*100,
+			stats.worstX, stats.worstY,
+		)
+	}
+	return nil
+}
+
+func measureImageDiff(a, b *image.RGBA) imageDiffStats {
 	bounds := a.Bounds()
 	if bounds != b.Bounds() {
-		return math.Inf(1), 255, -1, -1
+		return imageDiffStats{rmse: math.Inf(1), maxDiff: 255, worstX: -1, worstY: -1}
 	}
 	var sumSq float64
 	var samples float64
+	stats := imageDiffStats{worstX: -1, worstY: -1}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
+			stats.totalPixels++
 			pa := a.RGBAAt(x, y)
 			pb := b.RGBAAt(x, y)
+			pixelGT1 := false
 			for _, pair := range [4][2]uint8{{pa.R, pb.R}, {pa.G, pb.G}, {pa.B, pb.B}, {pa.A, pb.A}} {
 				d := int(pair[0]) - int(pair[1])
 				if d < 0 {
 					d = -d
 				}
-				if uint8(d) > maxDiff {
-					maxDiff = uint8(d)
-					worstX, worstY = x, y
+				if d > 1 {
+					pixelGT1 = true
+				}
+				if uint8(d) > stats.maxDiff {
+					stats.maxDiff = uint8(d)
+					stats.worstX, stats.worstY = x, y
 				}
 				sumSq += float64(d * d)
 				samples++
 			}
+			if pixelGT1 {
+				stats.gt1Pixels++
+			}
 		}
 	}
 	if samples == 0 {
-		return 0, 0, -1, -1
+		return stats
 	}
-	return math.Sqrt(sumSq / samples), maxDiff, worstX, worstY
+	stats.rmse = math.Sqrt(sumSq / samples)
+	return stats
+}
+
+func imageDiffMetrics(a, b *image.RGBA) (rmse float64, maxDiff uint8, worstX, worstY int) {
+	s := measureImageDiff(a, b)
+	return s.rmse, s.maxDiff, s.worstX, s.worstY
 }
 
 func makeRichGradientImage(w, h int, translucent bool) *image.RGBA {
@@ -241,13 +309,14 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 			if after.ImageUploads-before.ImageUploads < wantMinTiles {
 				t.Fatalf("expected >= %d tile uploads, got %d", wantMinTiles, after.ImageUploads-before.ImageUploads)
 			}
-			rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
-			t.Logf("%s: tiles=%d rmse=%.4f maxDiff=%d at (%d,%d) ref=%v got=%v",
-				tc.name, after.ImageUploads-before.ImageUploads, rmse, maxDiff, wx, wy,
-				refOut.RGBAAt(max(wx, 0), max(wy, 0)), tiledOut.RGBAAt(max(wx, 0), max(wy, 0)))
-			if rmse > tc.maxRMSE || maxDiff > tc.maxPixelDiff {
-				t.Fatalf("%s mismatch: rmse=%.4f (limit %.2f) maxDiff=%d (limit %d) at (%d,%d)",
-					tc.name, rmse, tc.maxRMSE, maxDiff, tc.maxPixelDiff, wx, wy)
+			stats := measureImageDiff(refOut, tiledOut)
+			tol := resolveTilePixelTolerance(refCtx.Adapter(), tc.img.Filter, tc.maxRMSE, tc.maxPixelDiff)
+			t.Logf("%s: tiles=%d rmse=%.4f maxDiff=%d gt1=%d/%d (%.4f%%) at (%d,%d) ref=%v got=%v",
+				tc.name, after.ImageUploads-before.ImageUploads, stats.rmse, stats.maxDiff,
+				stats.gt1Pixels, stats.totalPixels, stats.gt1Ratio()*100, stats.worstX, stats.worstY,
+				refOut.RGBAAt(max(stats.worstX, 0), max(stats.worstY, 0)), tiledOut.RGBAAt(max(stats.worstX, 0), max(stats.worstY, 0)))
+			if err := checkTilePixelTolerance(stats, tol); err != nil {
+				t.Fatalf("%s mismatch: %v", tc.name, err)
 			}
 		})
 	}
@@ -284,10 +353,12 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 		if len(tiledCtx.clipMasks) != scene.MaxClipMaskDepth {
 			t.Fatalf("clipMasks=%d, want %d", len(tiledCtx.clipMasks), scene.MaxClipMaskDepth)
 		}
-		rmse, maxDiff, wx, wy := imageDiffMetrics(refOut, tiledOut)
-		t.Logf("max_clip_depth_32_with_cross_tile_radii: rmse=%.4f maxDiff=%d at (%d,%d)", rmse, maxDiff, wx, wy)
-		if rmse > 0.5 || maxDiff > 1 {
-			t.Fatalf("mismatch: rmse=%.4f maxDiff=%d at (%d,%d)", rmse, maxDiff, wx, wy)
+		stats := measureImageDiff(refOut, tiledOut)
+		tol := resolveTilePixelTolerance(refCtx.Adapter(), scene.FilterLinear, 0.5, 1)
+		t.Logf("max_clip_depth_32_with_cross_tile_radii: rmse=%.4f maxDiff=%d gt1=%d/%d (%.4f%%) at (%d,%d)",
+			stats.rmse, stats.maxDiff, stats.gt1Pixels, stats.totalPixels, stats.gt1Ratio()*100, stats.worstX, stats.worstY)
+		if err := checkTilePixelTolerance(stats, tol); err != nil {
+			t.Fatalf("mismatch: %v", err)
 		}
 	})
 
@@ -385,4 +456,110 @@ func TestGPUTiledImagePixelEquivalence(t *testing.T) {
 		}
 		t.Logf("wgpunative true device MaxTextureDimension2D = %d", got)
 	})
+}
+
+func TestTilePixelTolerance(t *testing.T) {
+	warpD3D11 := webgpu.AdapterInfo{Backend: webgpu.BackendD3D11, Software: true}
+	hwD3D11 := webgpu.AdapterInfo{Backend: webgpu.BackendD3D11, Software: false}
+	hwMetal := webgpu.AdapterInfo{Backend: webgpu.BackendMetal, Software: false}
+	swVulkan := webgpu.AdapterInfo{Backend: webgpu.BackendVulkan, Software: true}
+
+	cases := []struct {
+		name    string
+		adapter webgpu.AdapterInfo
+		filter  scene.ImageFilter
+		stats   imageDiffStats
+		wantErr bool
+	}{
+		{
+			name:    "warp_linear_allows_isolated_2lsb",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.0521, maxDiff: 2, gt1Pixels: 10, totalPixels: 100000},
+		},
+		{
+			name:    "warp_linear_exact_ratio_cap_passes",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.05, maxDiff: 2, gt1Pixels: 1, totalPixels: 1000},
+		},
+		{
+			name:    "warp_linear_rejects_gt1_ratio_over_cap",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.05, maxDiff: 2, gt1Pixels: 101, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "warp_linear_rejects_maxdiff_3",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.01, maxDiff: 3, gt1Pixels: 1, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "warp_linear_rejects_rmse_over_limit",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.51, maxDiff: 1, gt1Pixels: 0, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "warp_nearest_rejects_maxdiff_2",
+			adapter: warpD3D11,
+			filter:  scene.FilterNearest,
+			stats:   imageDiffStats{rmse: 0.01, maxDiff: 2, gt1Pixels: 1, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "d3d11_hardware_linear_rejects_maxdiff_2",
+			adapter: hwD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.01, maxDiff: 2, gt1Pixels: 1, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "metal_hardware_linear_rejects_maxdiff_2",
+			adapter: hwMetal,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.01, maxDiff: 2, gt1Pixels: 1, totalPixels: 100000},
+			wantErr: true,
+		},
+		{
+			name:    "vulkan_software_linear_rejects_maxdiff_2",
+			adapter: swVulkan,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0.01, maxDiff: 2, gt1Pixels: 1, totalPixels: 100000},
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tol := resolveTilePixelTolerance(tc.adapter, tc.filter, 0.5, 1)
+			err := checkTilePixelTolerance(tc.stats, tol)
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected tolerance error for stats=%+v tol=%+v, got nil", tc.stats, tol)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("unexpected tolerance error for stats=%+v tol=%+v: %v", tc.stats, tol, err)
+			}
+		})
+	}
+
+	// Verify measureImageDiff counts pixels with any channel diff > 1 and handles
+	// empty and mismatched bounds.
+	a := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	b := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	b.SetRGBA(0, 0, color.RGBA{B: 1})
+	b.SetRGBA(1, 0, color.RGBA{R: 2, B: 2}) // single pixel with two channels > 1 counts once
+	got := measureImageDiff(a, b)
+	if got.totalPixels != 4 || got.gt1Pixels != 1 || got.maxDiff != 2 || got.worstX != 1 || got.worstY != 0 {
+		t.Fatalf("measureImageDiff = %+v, want total=4 gt1=1 maxDiff=2 at (1,0)", got)
+	}
+	if empty := measureImageDiff(image.NewRGBA(image.Rect(0, 0, 0, 0)), image.NewRGBA(image.Rect(0, 0, 0, 0))); empty.gt1Ratio() != 0 || empty.totalPixels != 0 {
+		t.Fatalf("empty measureImageDiff = %+v, want total=0 gt1Ratio=0", empty)
+	}
+	if mismatch := measureImageDiff(a, image.NewRGBA(image.Rect(0, 0, 1, 1))); !math.IsInf(mismatch.rmse, 1) || mismatch.maxDiff != 255 {
+		t.Fatalf("mismatch measureImageDiff = %+v, want +Inf rmse and maxDiff=255", mismatch)
+	}
 }

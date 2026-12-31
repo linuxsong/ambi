@@ -825,7 +825,7 @@ func (p *framePipeline) overlayNeedsLayoutAndPlace(
 ) bool {
 	if needBuild || !prevActive || ctx.forceAll || ctx.vpChanged ||
 		ov.ovDirty&(ovDirtySpec|ovDirtyLayout) != 0 ||
-		p.overlayNeedsMatchResync(ov, visRoot, overlaySafeBoxForCtx(ctx, ov.spec.viewportInset).x.layoutAvail) ||
+		p.overlayNeedsMatchResync(ov, visRoot, ctx) ||
 		(st != nil && st.fastPathPanic != nil && st.fastPathPanic.isLayout && st.fastPathPanic.ovID == ovNode.id) {
 		return true
 	}
@@ -876,8 +876,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 		}
 		if multiOverlay {
 			visRoot := firstLayoutVisualChildNode(ovNode)
-			safeWidth := overlaySafeBoxForCtx(ctx, ov.spec.viewportInset).x.layoutAvail
-			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, safeWidth) {
+			if ov.ovDirty&ovDirtyLayout != 0 || ov.pendingInhMask != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx) {
 				return false
 			}
 		}
@@ -937,11 +936,8 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 			ov.ovDirty &^= ovDirtyStyle
 		}
 		visRoot := firstLayoutVisualChildNode(ovNode)
-		if multiOverlay {
-			safeWidth := overlaySafeBoxForCtx(ctx, ov.spec.viewportInset).x.layoutAvail
-			if ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, safeWidth) {
-				return false, overlayPhaseResult{}, nil
-			}
+		if multiOverlay && (ov.ovDirty&ovDirtyLayout != 0 || p.overlayNeedsMatchResync(ov, visRoot, ctx)) {
+			return false, overlayPhaseResult{}, nil
 		}
 		anchor := p.resolveVisibleAnchorGeometry(ovNode, ov, nil, false, false)
 		if !anchor.kind.isResolved() {
@@ -978,7 +974,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 	return true, ctx.res, nil
 }
 
-func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *RenderNode, safeWidth float32) bool {
+func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *RenderNode, ctx *overlayRunCtx) bool {
 	if visRoot == nil {
 		return ov.lastMatchSig.visualRootID != 0
 	}
@@ -988,6 +984,7 @@ func (p *framePipeline) overlayNeedsMatchResync(ov *overlayCold, visRoot *Render
 	if !ov.spec.matchWidth && !ov.lastMatchSig.enabled {
 		return ov.lastMatchSig.visualRootID != visRoot.id
 	}
+	safeWidth := safeAxisRange(ctx.width, ov.spec.viewportInset.Left, ov.spec.viewportInset.Right, ctx.physW, ctx.scale).layoutAvail
 	rs, _ := visRoot.effectiveResolvedStyle()
 	raw := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagStyleHidden != 0)
 	return ov.lastMatchSig.enabled != ov.spec.matchWidth ||

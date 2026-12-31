@@ -125,9 +125,14 @@ func hasUsableOverlayContent(ovNode *RenderNode, ov *overlayCold) bool {
 	return visRoot != nil && visRoot.layoutID != invalidLayoutID && !ov.placed.PanelRect.Empty()
 }
 
-func snapFaultSafeAxis(pos, size, lo, hi, scale float32, bias snapBias) (float32, bool) {
-	if !fitsAxisInBounds(pos, size, lo, hi) {
+func snapFaultSafeAxis(size, lo, hi, scale float32, bias snapBias) (float32, bool) {
+	minP, maxP, ok := resolveBoundSpan(lo, hi, size)
+	if !ok {
 		return 0, false
+	}
+	pos := maxP
+	if bias == snapStart {
+		pos = minP
 	}
 	sub := overlaySafeAxis{
 		safeMin:     lo,
@@ -135,27 +140,23 @@ func snapFaultSafeAxis(pos, size, lo, hi, scale float32, bias snapBias) (float32
 		layoutAvail: hi - lo,
 		viewLimit:   hi,
 	}
-	cand := snapAxisInBounds(pos, size, sub, scale, bias)
-	if !fitsAxisInBounds(cand, size, lo, hi) {
-		return 0, false
-	}
-	return cand, true
+	return snapAxisInBounds(pos, size, sub, scale, bias), true
 }
 
 func placeFaultCloseY(panel Rect, btnH float32, safeY overlaySafeAxis, scale float32) float32 {
 	belowY := panel.Y + panel.Height + faultCloseGap
 	aboveY := panel.Y - faultCloseGap - btnH
 	belowLo := max(belowY, safeY.safeMin)
-	if cand, ok := snapFaultSafeAxis(belowLo, btnH, belowLo, safeY.safeMax, scale, snapStart); ok {
+	if cand, ok := snapFaultSafeAxis(btnH, belowLo, safeY.safeMax, scale, snapStart); ok {
 		return cand
 	}
-	aboveHi := min(aboveY+btnH, safeY.safeMax)
-	if cand, ok := snapFaultSafeAxis(aboveHi-btnH, btnH, safeY.safeMin, aboveHi, scale, snapEnd); ok {
+	aboveHi := min(panel.Y-faultCloseGap, safeY.safeMax)
+	if cand, ok := snapFaultSafeAxis(btnH, safeY.safeMin, aboveHi, scale, snapEnd); ok {
 		return cand
 	}
 	interLo := max(panel.Y, safeY.safeMin)
 	interHi := min(panel.Y+panel.Height, safeY.safeMax)
-	if cand, ok := snapFaultSafeAxis(interHi-btnH, btnH, interLo, interHi, scale, snapEnd); ok {
+	if cand, ok := snapFaultSafeAxis(btnH, interLo, interHi, scale, snapEnd); ok {
 		return cand
 	}
 	fullY := overlaySafeAxis{safeMin: 0, safeMax: safeY.viewLimit, layoutAvail: safeY.viewLimit, viewLimit: safeY.viewLimit}

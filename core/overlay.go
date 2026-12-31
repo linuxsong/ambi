@@ -546,6 +546,11 @@ type overlaySafeBox struct {
 	y overlaySafeAxis
 }
 
+func roundLayoutExtent(v, scale float32) float32 {
+	// Matches internal/layout's roundInto/roundf for a root node at origin 0.
+	return float32(math.Floor(float64(v*scale+0.5))) / scale
+}
+
 func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale float32) overlaySafeAxis {
 	view := clampNonNegFloat32(viewDim)
 	if view == 0 {
@@ -560,7 +565,8 @@ func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale floa
 	if physDim <= 0 {
 		return full
 	}
-	s := float64(normalizeScale(scale))
+	sf := normalizeScale(scale)
+	s := float64(sf)
 	lowNeed := math.Ceil(float64(low) * s)
 	highNeed := math.Ceil(float64(high) * s)
 	if math.IsNaN(lowNeed) || math.IsInf(lowNeed, 0) ||
@@ -574,11 +580,30 @@ func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale floa
 	safeMin := max(float32(0), float32(float64(loPx)/s))
 	safeMax := min(view, float32(float64(hiPx)/s))
 	avail := safeMax - safeMin
-	// Sterbenz guarantees at most one Nextafter32 step makes safeMin+avail <= safeMax.
+	// IEEE-754 round-to-nearest-even bounds subtraction error to <= 0.5 ULP;
+	// when safeMin <= safeMax/2, avail >= safeMin so one Nextafter32 step ensures
+	// safeMin+avail <= safeMax (and for safeMin > safeMax/2, safeMax-safeMin is exact).
 	if safeMin+avail > safeMax {
 		avail = math.Nextafter32(avail, 0)
 	}
-	if !(avail > 0) {
+	// Ensure a root panel sized to 100% of avail still fits inside [safeMin, safeMax]
+	// after layout.Compute applies RoundingScale quantization.
+	for range 4 {
+		if !(avail > 0) {
+			return full
+		}
+		if safeMin+avail <= safeMax && safeMin+roundLayoutExtent(avail, sf) <= safeMax {
+			break
+		}
+		next := math.Nextafter32(avail, 0)
+		if px := math.Floor(float64(avail) * s); px >= 1 && px < float64(1<<24) {
+			if cand := float32((px - 1) / s); cand < next {
+				next = cand
+			}
+		}
+		avail = next
+	}
+	if !(avail > 0) || !(safeMin+avail <= safeMax) || !(safeMin+roundLayoutExtent(avail, sf) <= safeMax) {
 		return full
 	}
 	return overlaySafeAxis{safeMin: safeMin, safeMax: safeMax, layoutAvail: avail, viewLimit: view}
@@ -668,6 +693,9 @@ func snapAxisInBounds(pos, size float32, axis overlaySafeAxis, scale float32, bi
 		clamped = minPos
 	} else if clamped > maxPos {
 		clamped = maxPos
+	}
+	if clamped == 0 {
+		clamped = 0
 	}
 	s := float64(normalizeScale(scale))
 	const maxSafeGrid = float64(1 << 52)

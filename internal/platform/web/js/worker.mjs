@@ -36,6 +36,18 @@ const MAX_AGENT_SESSION_QUEUE_BYTES = 16 * 1024 * 1024;
 const MAX_AGENT_QUEUE_BYTES = 64 * 1024 * 1024;
 const MAX_AGENT_OUTBOUND_BYTES = 64 * 1024 * 1024;
 
+const MAX_HOST_QUEUE_LEN = 256;
+const MAX_HOST_QUEUE_BYTES = 256 * 1024;
+const MAX_HOST_ID_BYTES = 256;
+const MAX_HOST_URL_BYTES = 8192;
+const MAX_HOST_MESSAGE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
+const HOST_EVENT_LOAD = 1;
+const HOST_EVENT_MESSAGE = 4;
+const HOST_EVENT_FOCUS_IN = 5;
+const HOST_EVENT_FOCUS_OUT = 6;
+const VALID_HOST_COMMANDS = new Set(["navigate", "postMessage", "close"]);
+const VALID_HOST_EVENT_KINDS = new Set([HOST_EVENT_LOAD, HOST_EVENT_MESSAGE, HOST_EVENT_FOCUS_IN, HOST_EVENT_FOCUS_OUT]);
+
 function utf8ByteLength(str) {
   let bytes = 0;
   for (let i = 0; i < str.length; i += 1) {
@@ -63,6 +75,29 @@ function utf8ByteLength(str) {
 
 function isUTF8WithinLimit(str, limit) {
   if (typeof str !== "string" || str.length > limit) return false;
+  if (str.length * 3 <= limit) return true;
+  return utf8ByteLength(str) <= limit;
+}
+
+function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= str.length) return true;
+      const next = str.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function isWellFormedUTF8WithinLimit(str, limit) {
+  if (typeof str !== "string" || str.length > limit) return false;
+  const wellFormed = typeof str.isWellFormed === "function" ? str.isWellFormed() : !hasLoneSurrogate(str);
+  if (!wellFormed) return false;
   if (str.length * 3 <= limit) return true;
   return utf8ByteLength(str) <= limit;
 }
@@ -693,6 +728,7 @@ export function createWorkerRuntime(deps = {}) {
   let clipboardHandler = null;
   let fileHandler = null;
   let agentHandler = null;
+  let hostHandler = null;
   let fileAbortAllSent = false;
   let activeRafID = null;
   let initState = {};
@@ -726,6 +762,8 @@ export function createWorkerRuntime(deps = {}) {
   let agentQueueBytes = 0;
   const agentSessionBytes = new Map();
   const agentCloseSet = new Set();
+  let hostEventQueueCount = 0;
+  let hostEventQueueBytes = 0;
   let draining = false;
   let drainScheduled = false;
 
@@ -756,6 +794,8 @@ export function createWorkerRuntime(deps = {}) {
     agentQueueBytes = 0;
     agentSessionBytes.clear();
     agentCloseSet.clear();
+    hostEventQueueCount = 0;
+    hostEventQueueBytes = 0;
   }
 
   function localStop() {
@@ -769,6 +809,7 @@ export function createWorkerRuntime(deps = {}) {
     clipboardHandler = null;
     fileHandler = null;
     agentHandler = null;
+    hostHandler = null;
     workerFiles.clear();
     clearInbox();
     if (activeRafID !== null) {
@@ -818,7 +859,11 @@ export function createWorkerRuntime(deps = {}) {
       pendingAppearance !== null ||
       pendingLocale !== null ||
       (agentQueue.length > 0 && agentHandler !== null) ||
-      (edgeQueue.length > 0 && (edgeQueue[0].kind === "ctrl" || clipboardHandler !== null))
+      (edgeQueue.length > 0 && (
+        edgeQueue[0].kind === "ctrl" ||
+        (edgeQueue[0].kind === "paste" && clipboardHandler !== null) ||
+        (edgeQueue[0].kind === "hostEvent" && hostHandler !== null)
+      ))
     );
   }
 
@@ -898,6 +943,9 @@ export function createWorkerRuntime(deps = {}) {
         if (edgeQueue[0].kind === "paste" && clipboardHandler === null) {
           break;
         }
+        if (edgeQueue[0].kind === "hostEvent" && hostHandler === null) {
+          break;
+        }
         const item = edgeQueue.shift();
         clipResultBurst = 0;
         if (item.kind === "paste") {
@@ -905,6 +953,11 @@ export function createWorkerRuntime(deps = {}) {
           pasteQueueBytes -= item.bytes;
           if (pasteQueueBytes < 0) pasteQueueBytes = 0;
           clipboardHandler(item.msg);
+        } else if (item.kind === "hostEvent") {
+          hostEventQueueCount -= 1;
+          hostEventQueueBytes -= item.bytes;
+          if (hostEventQueueBytes < 0) hostEventQueueBytes = 0;
+          hostHandler(item.msg);
         } else {
           edgeQueueBytes -= item.u8.byteLength;
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(item.u8);
@@ -1178,7 +1231,48 @@ export function createWorkerRuntime(deps = {}) {
     }
     if (data.type === "agentOpen" || data.type === "agentLine" || data.type === "agentClose") {
       enqueueAgentMessage(data);
+      return;
     }
+    if (data.type === "hostEvent") {
+      enqueueHostEvent(data);
+    }
+  }
+
+  function enqueueHostEvent(data) {
+    if (
+      typeof data.hostID !== "string" ||
+      data.hostID === "" ||
+      !isWellFormedUTF8WithinLimit(data.hostID, MAX_HOST_ID_BYTES) ||
+      !isPositiveSafeInt(data.gen) ||
+      typeof data.kind !== "number" ||
+      !VALID_HOST_EVENT_KINDS.has(data.kind)
+    ) {
+      return;
+    }
+    const url = typeof data.url === "string" ? data.url : "";
+    const msgData = typeof data.data === "string" ? data.data : "";
+    const origin = typeof data.origin === "string" ? data.origin : "";
+    const delta = data.delta === undefined ? 0 : data.delta;
+    if (
+      !isWellFormedUTF8WithinLimit(url, MAX_HOST_URL_BYTES) ||
+      !isWellFormedUTF8WithinLimit(msgData, MAX_HOST_MESSAGE_BYTES) ||
+      !isWellFormedUTF8WithinLimit(origin, MAX_HOST_URL_BYTES) ||
+      (delta !== -1 && delta !== 0 && delta !== 1)
+    ) {
+      return;
+    }
+    const bytes = utf8ByteLength(data.hostID) + utf8ByteLength(url) + utf8ByteLength(msgData) + utf8ByteLength(origin) + 32;
+    if (hostEventQueueCount >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {
+      return;
+    }
+    edgeQueue.push({
+      kind: "hostEvent",
+      msg: { type: "hostEvent", hostID: data.hostID, gen: data.gen, kind: data.kind, url, data: msgData, origin, delta },
+      bytes,
+    });
+    hostEventQueueCount += 1;
+    hostEventQueueBytes += bytes;
+    scheduleDrain();
   }
 
   function subAgentSessionBytes(connID, bytes) {
@@ -1602,6 +1696,54 @@ export function createWorkerRuntime(deps = {}) {
       dropQueuedAgentSession(connID);
       post({ type: "agentClose", connID });
     },
+    setHostHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      hostHandler = typeof fn === "function" ? fn : null;
+      scheduleDrain();
+    },
+    syncHosts(patch) {
+      if (hostDisposed || terminalSent || !patch || typeof patch !== "object") return;
+      if (!isPositiveSafeInt(patch.syncSeq)) return;
+      post({
+        type: "syncHosts",
+        syncSeq: patch.syncSeq,
+        clearAll: Boolean(patch.clearAll),
+        ...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),
+        upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
+        removes: Array.isArray(patch.removes) ? patch.removes : [],
+      });
+    },
+    hostCommand(cmd) {
+      if (hostDisposed || terminalSent || !cmd || typeof cmd !== "object") return;
+      if (
+        typeof cmd.hostID !== "string" ||
+        cmd.hostID === "" ||
+        !isWellFormedUTF8WithinLimit(cmd.hostID, MAX_HOST_ID_BYTES) ||
+        !isPositiveSafeInt(cmd.gen) ||
+        !VALID_HOST_COMMANDS.has(cmd.cmd)
+      ) {
+        return;
+      }
+      const cmdURL = typeof cmd.url === "string" ? cmd.url : "";
+      const cmdOrigin = typeof cmd.targetOrigin === "string" ? cmd.targetOrigin : "";
+      const cmdData = typeof cmd.data === "string" ? cmd.data : "";
+      if (
+        !isWellFormedUTF8WithinLimit(cmdURL, MAX_HOST_URL_BYTES) ||
+        !isWellFormedUTF8WithinLimit(cmdOrigin, MAX_HOST_URL_BYTES) ||
+        !isWellFormedUTF8WithinLimit(cmdData, MAX_HOST_MESSAGE_BYTES)
+      ) {
+        return;
+      }
+      post({
+        type: "hostCommand",
+        hostID: cmd.hostID,
+        gen: cmd.gen,
+        cmd: cmd.cmd,
+        url: cmdURL,
+        targetOrigin: cmdOrigin,
+        data: cmdData,
+      });
+    },
     showFatal(title, message) {
       if (terminalSent) return;
       post({
@@ -1713,6 +1855,7 @@ export function createWorkerRuntime(deps = {}) {
         workerFilesCount: workerFiles.size,
         workerFilesBeforeStop,
         agentQueueLen: agentQueue.length,
+        hostEventQueueLen: hostEventQueueCount,
       };
     },
   };
@@ -1940,7 +2083,8 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           data.type === "fileWriteCommitResult" ||
           data.type === "agentOpen" ||
           data.type === "agentLine" ||
-          data.type === "agentClose"
+          data.type === "agentClose" ||
+          data.type === "hostEvent"
         )
       ) {
         runtime.enqueueStructuredMessage(data);

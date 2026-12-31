@@ -1,6 +1,10 @@
 package widgets
 
-import "github.com/linuxsong/ambi/core"
+import (
+	"math"
+
+	"github.com/linuxsong/ambi/core"
+)
 
 // RangeSliderElement configures a controlled dual-thumb numeric range slider in [min, max].
 type RangeSliderElement struct {
@@ -278,8 +282,8 @@ func normalizeRangeState(p *rangeSliderProps) (vals [2]float32, lo, hi, step, ga
 	span64 := hi64 - lo64
 	gap64 := float64(gap)
 	if gap64 > span64 {
-		gap64 = span64
-		gap = float32(gap64)
+		gap = clampFloat64ToRangeFloor(span64, 0, math.MaxFloat32)
+		gap64 = float64(gap)
 	}
 	s := clampSliderValue(p.start, lo, hi)
 	e := clampSliderValue(p.end, lo, hi)
@@ -402,20 +406,31 @@ func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32)
 	c.emitThumbResult(cx, &p, cur, idx, snapRangeThumbValue(raw, idx, cur, lo, hi, step, gap))
 }
 
+func stepRangeThumbValue(cur [2]float32, idx int, lo, hi, step, gap float32, dir int, page bool) float32 {
+	thumbLo, thumbHi := rangeThumbBounds(idx, cur, lo, hi, gap)
+	v := cur[idx]
+	if (dir < 0 && v <= thumbLo) || (dir > 0 && v >= thumbHi) {
+		return v
+	}
+	next := sliderStepAdjust(v, lo, hi, step, dir, page)
+	if step > 0 && ((idx == 0 && next > thumbHi && thumbHi < hi) || (idx == 1 && next < thumbLo && thumbLo > lo)) {
+		next = snapRangeGridClamped(next, lo, thumbLo, thumbHi, lo, hi, step, idx == 1)
+	} else {
+		next = clampSliderValue(next, thumbLo, thumbHi)
+	}
+	if (dir < 0 && next > v) || (dir > 0 && next < v) {
+		return v
+	}
+	return next
+}
+
 func (c *rangeSliderComp) commitThumbStep(cx *core.Cx, idx, dir int, page bool) {
 	p := c.props.Peek()
 	if p.disabled || p.readOnly {
 		return
 	}
 	cur, lo, hi, step, gap := normalizeRangeState(&p)
-	next := sliderStepAdjust(cur[idx], lo, hi, step, dir, page)
-	thumbLo, thumbHi := rangeThumbBounds(idx, cur, lo, hi, gap)
-	if step > 0 && ((idx == 0 && next > thumbHi && thumbHi < hi) || (idx == 1 && next < thumbLo && thumbLo > lo)) {
-		next = snapRangeGridClamped(next, lo, thumbLo, thumbHi, lo, hi, step, idx == 1)
-	} else {
-		next = clampSliderValue(next, thumbLo, thumbHi)
-	}
-	c.emitThumbResult(cx, &p, cur, idx, next)
+	c.emitThumbResult(cx, &p, cur, idx, stepRangeThumbValue(cur, idx, lo, hi, step, gap, dir, page))
 }
 
 func (c *rangeSliderComp) finishDrag(cx *core.Cx, p *rangeSliderProps, final [2]float32) {
@@ -615,17 +630,36 @@ func (c *rangeSliderComp) buildThumb(
 	}
 	if !p.disabled && !p.readOnly {
 		thumb.OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
-			cur := c.props.Peek()
-			curVals, curLo, curHi, curStep, curGap := normalizeRangeState(&cur)
-			next, ok := sliderKeyValue(ev, curVals[idx], curLo, curHi, curStep, cur.vertical, ecx.LayoutDirection())
-			if !ok {
+			if ev.Modifiers != core.ModifierNone {
 				return false
 			}
-			curLoBound, curHiBound := rangeThumbBounds(idx, curVals, curLo, curHi, curGap)
-			if curStep > 0 && ((idx == 0 && next > curHiBound && curHiBound < curHi) || (idx == 1 && next < curLoBound && curLoBound > curLo)) {
-				next = snapRangeGridClamped(next, curLo, curLoBound, curHiBound, curLo, curHi, curStep, idx == 1)
-			} else {
-				next = clampSliderValue(next, curLoBound, curHiBound)
+			cur := c.props.Peek()
+			if cur.disabled || cur.readOnly {
+				return false
+			}
+			curVals, curLo, curHi, curStep, curGap := normalizeRangeState(&cur)
+			key := ev.Key
+			if !cur.vertical {
+				key = logicalHorizontalKey(ecx.LayoutDirection(), key)
+			}
+			var next float32
+			switch key {
+			case core.KeyLeft, core.KeyDown:
+				next = stepRangeThumbValue(curVals, idx, curLo, curHi, curStep, curGap, -1, false)
+			case core.KeyRight, core.KeyUp:
+				next = stepRangeThumbValue(curVals, idx, curLo, curHi, curStep, curGap, 1, false)
+			case core.KeyPageDown:
+				next = stepRangeThumbValue(curVals, idx, curLo, curHi, curStep, curGap, -1, true)
+			case core.KeyPageUp:
+				next = stepRangeThumbValue(curVals, idx, curLo, curHi, curStep, curGap, 1, true)
+			case core.KeyHome:
+				bLo, _ := rangeThumbBounds(idx, curVals, curLo, curHi, curGap)
+				next = snapRangeThumbValue(bLo, idx, curVals, curLo, curHi, curStep, curGap)
+			case core.KeyEnd:
+				_, bHi := rangeThumbBounds(idx, curVals, curLo, curHi, curGap)
+				next = snapRangeThumbValue(bHi, idx, curVals, curLo, curHi, curStep, curGap)
+			default:
+				return false
 			}
 			c.emitThumbResult(ecx, &cur, curVals, idx, next)
 			return true

@@ -497,10 +497,19 @@ func (e *SegmentedControlElement) Element() core.Element {
 			allowEmpty = p.allowEmpty
 		}
 		activeSet, activeCount := resolveMultiSelection(&p)
+		selectedIdx := -1
+		if !p.multi {
+			for i := range p.options {
+				if p.options[i].key == p.selected {
+					selectedIdx = i
+					break
+				}
+			}
+		}
 
 		children := make([]core.Element, len(p.options))
 		for i, opt := range p.options {
-			isSelected := opt.key == p.selected
+			isSelected := i == selectedIdx
 			if p.multi {
 				_, isSelected = activeSet[opt.key]
 			}

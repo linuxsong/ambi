@@ -479,6 +479,15 @@ type tabsMenuState struct {
 	mode TabOverflowMode
 }
 
+type tabsRevealKey struct {
+	selected       string
+	scrollNode     core.NodeID
+	overflow       TabOverflowMode
+	vertical       bool
+	scrollOverflow bool
+	viewportMain   float32
+}
+
 type tabsComp struct {
 	props          core.ReadSource[tabsProps]
 	scrollCtrl     *core.ScrollController
@@ -488,9 +497,9 @@ type tabsComp struct {
 	triggerRef     *core.Ref
 	tabRefs        map[string]*core.Ref
 	middleDownKey  string
-	lastRevealed   string
-	lastScrollNode core.NodeID
-	lastWrapMain   float32
+	lastReveal     tabsRevealKey
+	lastWrapSize   core.Size
+	hasWrapSize    bool
 }
 
 func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsComp {
@@ -506,30 +515,48 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
 		c.pruneTabRefs(p.tabs)
-		if c.middleDownKey != "" && tabIndexByRefKey(p.tabs, c.middleDownKey) < 0 {
-			c.middleDownKey = ""
+		if c.middleDownKey != "" {
+			idx := tabIndexByRefKey(p.tabs, c.middleDownKey)
+			validMiddle := idx >= 0 && !p.disabled && !p.disableMiddleClickClose &&
+				p.onClose != nil && !p.tabs[idx].disabled && p.tabs[idx].closable
+			if !validMiddle {
+				c.middleDownKey = ""
+			}
 		}
-		if p.overflow == TabOverflowScrollMenu {
+		if p.overflow != TabOverflowScrollMenu {
+			c.hasWrapSize = false
+		} else {
 			c.updateScrollOverflow(c.scrollCtrl.Info(), p.vertical, p.overflow)
 		}
-		if st := c.menuState.Peek(); st.open && (st.mode != p.overflow || !c.tabsOverflowReady(cx, &p)) {
+		if st := c.menuState.Get(cx); st.open && (st.mode != p.overflow || !c.tabsOverflowReady(cx, &p)) {
 			c.setMenuOpen(false, 0)
 		}
-		if p.overflow == TabOverflowMenu {
-			c.lastRevealed = ""
-			c.lastScrollNode = 0
+		if p.overflow == TabOverflowMenu || p.selected == "" {
+			c.lastReveal = tabsRevealKey{}
 			return nil
 		}
-		if curScroll := c.scrollCtrl.NodeID(); curScroll != c.lastScrollNode {
-			c.lastRevealed = ""
-			c.lastScrollNode = curScroll
-		}
-		if p.selected == "" || p.selected == c.lastRevealed {
+		idx := tabIndexByKey(p.tabs, p.selected)
+		if idx < 0 {
+			c.lastReveal = tabsRevealKey{}
 			return nil
 		}
-		if idx := tabIndexByKey(p.tabs, p.selected); idx >= 0 {
-			c.revealTabByRefKey(cx, p.selected, p.tabs[idx].refKey)
+		info := c.scrollCtrl.Info()
+		vpMain := info.Viewport.Width
+		if p.vertical {
+			vpMain = info.Viewport.Height
 		}
+		key := tabsRevealKey{
+			selected:       p.selected,
+			scrollNode:     c.scrollCtrl.NodeID(),
+			overflow:       p.overflow,
+			vertical:       p.vertical,
+			scrollOverflow: c.scrollOverflow.Get(cx),
+			viewportMain:   vpMain,
+		}
+		if key == c.lastReveal {
+			return nil
+		}
+		c.revealTabByRefKey(cx, key, p.tabs[idx].refKey)
 		return nil
 	})
 	return c
@@ -569,7 +596,7 @@ func (c *tabsComp) tabsOverflowReady(rc core.ReadContext, p *tabsProps) bool {
 	}
 }
 
-func (c *tabsComp) revealTabByRefKey(cx *core.Cx, key, refKey string) {
+func (c *tabsComp) revealTabByRefKey(cx *core.Cx, key tabsRevealKey, refKey string) {
 	ref := c.tabRefs[refKey]
 	if ref == nil {
 		return
@@ -578,13 +605,11 @@ func (c *tabsComp) revealTabByRefKey(cx *core.Cx, key, refKey string) {
 	if !id.Valid() {
 		return
 	}
-	scrollID := c.scrollCtrl.NodeID()
-	c.lastRevealed = key
-	c.lastScrollNode = scrollID
+	c.lastReveal = key
 	c.scrollCtrl.ScrollToNode(cx, id, core.ScrollOptions{
 		OnSettled: func(_ *core.Cx, completed bool) {
-			if !completed && c.lastRevealed == key && c.lastScrollNode == scrollID {
-				c.lastRevealed = ""
+			if !completed && c.lastReveal == key {
+				c.lastReveal = tabsRevealKey{}
 			}
 		},
 	})
@@ -660,12 +685,25 @@ func (c *tabsComp) selectTab(cx *core.Cx, refKey string, revealCurrent bool) {
 	key := p.tabs[idx].key
 	if key == p.selected {
 		if revealCurrent && p.overflow != TabOverflowMenu {
-			c.lastRevealed = ""
-			c.revealTabByRefKey(cx, key, refKey)
+			c.lastReveal = tabsRevealKey{}
+			info := c.scrollCtrl.Info()
+			vpMain := info.Viewport.Width
+			if p.vertical {
+				vpMain = info.Viewport.Height
+			}
+			revealKey := tabsRevealKey{
+				selected:       key,
+				scrollNode:     c.scrollCtrl.NodeID(),
+				overflow:       p.overflow,
+				vertical:       p.vertical,
+				scrollOverflow: c.scrollOverflow.Peek(),
+				viewportMain:   vpMain,
+			}
+			c.revealTabByRefKey(cx, revealKey, refKey)
 		}
 		return
 	}
-	c.lastRevealed = ""
+	c.lastReveal = tabsRevealKey{}
 	if p.onSelect != nil {
 		p.onSelect(cx, key)
 	}
@@ -707,7 +745,7 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 	}
 	key := ev.Key
 	if !p.vertical {
-		key = logicalHorizontalKey(key, cx.LayoutDirection())
+		key = logicalHorizontalKey(cx.LayoutDirection(), key)
 	}
 	prevKey, nextKey := core.KeyLeft, core.KeyRight
 	if p.vertical {
@@ -729,7 +767,7 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 	if to < 0 || to >= len(p.tabs) || p.tabs[to].pinned != p.tabs[idx].pinned {
 		return true
 	}
-	c.lastRevealed = ""
+	c.lastReveal = tabsRevealKey{}
 	moved := &p.tabs[idx]
 	p.onReorder(cx, moved.key, to)
 	cx.Announce(readStrings(cx).movedItemAnnouncement(moved.title, to+1, len(p.tabs)), core.LivePolite)
@@ -746,8 +784,14 @@ func (c *tabsComp) updateScrollOverflow(info core.ScrollInfo, vertical bool, mod
 		viewMain = info.Viewport.Height
 	}
 	avail := viewMain
-	if c.lastWrapMain > 0 {
-		avail = c.lastWrapMain
+	if c.hasWrapSize {
+		wrapMain := c.lastWrapSize.Width
+		if vertical {
+			wrapMain = c.lastWrapSize.Height
+		}
+		if wrapMain > 0 {
+			avail = wrapMain
+		}
 	}
 	can := contentMain > avail+0.5
 	if c.scrollOverflow.Peek() != can {
@@ -1364,11 +1408,8 @@ func (c *tabsComp) buildScrollBar(
 	ov := c.buildOverflowOverlay(cx, p, selIdx)
 	return core.Div(sv, btn, ov).Disabled(p.disabled).Style(barWrapStyle(p.vertical, hasAnyPanel)).
 		OnSizeChange(func(_ *core.Cx, sz core.Size) {
-			if vertical {
-				c.lastWrapMain = sz.Height
-			} else {
-				c.lastWrapMain = sz.Width
-			}
+			c.lastWrapSize = sz
+			c.hasWrapSize = true
 			c.updateScrollOverflow(c.scrollCtrl.Info(), vertical, mode)
 		})
 }

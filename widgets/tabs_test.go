@@ -738,18 +738,63 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 		if contentClicks != 0 {
 			t.Fatalf("Tab.Content inner button received %d clicks", contentClicks)
 		}
-		// Hovering selected tab must not leak Base.Hover danger background.
-		h.SendPointer(core.PointerEvent{
-			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
-			Position: t1.Bounds().Center(),
+		// Hovering selected tab must not leak Base.Hover danger background; verify paired with an unclipped unselected positive control.
+		hHover := dev.NewHeadless(
+			core.WithComponentStyles(cs, widgets.Tabs("t1").
+				Style(core.NewStyle().Width(360).Build()).
+				Add(
+					widgets.Tab("t1", "Alpha").ID("hv-t1"),
+					widgets.Tab("t2", "Beta").ID("hv-t2"),
+				).Element()),
+			dev.WithSize(400, 120),
+		)
+		defer hHover.Close()
+		hHover.Settle()
+		var wantDanger core.ResolvedColor
+		hHover.Run(func(a *core.App) {
+			wantDanger = core.ColorDanger.Resolve(a.Theme())
 		})
-		h.Frame()
-		t1Info, err := dev.Inspect(h, "mt-t1")
+		hv1, _ := hHover.Find("hv-t1")
+		hv1Base, err := dev.Inspect(hHover, "hv-t1")
 		if err != nil {
-			t.Fatalf("Inspect mt-t1: %v", err)
+			t.Fatalf("Inspect hv-t1 baseline: %v", err)
 		}
-		if t1Info.Style.Background.R > 200 && t1Info.Style.Background.G < 100 {
-			t.Fatalf("selected tab leaked Base.Hover danger background: %+v", t1Info.Style.Background)
+		if r1 := hv1.Bounds(); r1.X+r1.Width > 360 {
+			t.Fatalf("hv-t1 unexpectedly clipped/overflowed: %+v", r1)
+		}
+		if _, hitOK := hHover.HitTest(hv1.Bounds().Center()); !hitOK {
+			t.Fatal("hv-t1 center hit missed")
+		}
+		hHover.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Position: hv1.Bounds().Center(),
+		})
+		hHover.Frame()
+		hv1Info, err := dev.Inspect(hHover, "hv-t1")
+		if err != nil {
+			t.Fatalf("Inspect hv-t1 hover: %v", err)
+		}
+		if hv1Info.Style.Background == wantDanger || hv1Info.Style.Background != hv1Base.Style.Background {
+			t.Fatalf("selected tab leaked Base.Hover: hover=%+v base=%+v danger=%+v", hv1Info.Style.Background, hv1Base.Style.Background, wantDanger)
+		}
+		hv2, _ := hHover.Find("hv-t2")
+		if r2 := hv2.Bounds(); r2.X+r2.Width > 360 {
+			t.Fatalf("hv-t2 unexpectedly clipped/overflowed: %+v", r2)
+		}
+		if _, hitOK := hHover.HitTest(hv2.Bounds().Center()); !hitOK {
+			t.Fatal("hv-t2 center hit missed")
+		}
+		hHover.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Position: hv2.Bounds().Center(),
+		})
+		hHover.Frame()
+		hv2Info, err := dev.Inspect(hHover, "hv-t2")
+		if err != nil {
+			t.Fatalf("Inspect hv-t2 hover: %v", err)
+		}
+		if hv2Info.Style.Background != wantDanger {
+			t.Fatalf("unselected tab hover positive control got %+v, want danger %+v", hv2Info.Style.Background, wantDanger)
 		}
 
 		// Middle-click PointerCancel clears middleDownKey so a following PointerUp does not close.
@@ -860,6 +905,12 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 				t.Fatal("More trigger not found")
 			}
 
+			// FocusOrder must expose the roving tab bar plus More as a separate Tab stop.
+			order := h.FocusOrder()
+			if len(order) != 2 || order[1] != trig.NodeID() {
+				t.Fatalf("FocusOrder = %v, want [activeTab, More(%v)]", order, trig.NodeID())
+			}
+
 			// Arrow/Home/End roving must never focus More or auto-open the menu.
 			h.Press(core.KeyTab)
 			for range 5 {
@@ -948,9 +999,13 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 			defer h.Close()
 			h.Settle()
 
-			// Decorative Tab.Icon must not leak into semantic tree.
+			// Decorative Tab.Icon must not leak into semantic tree or FocusOrder.
 			if _, ok := h.Find("tab-ico-btn"); ok {
 				t.Fatal("Tab.Icon leaked into semantic tree")
+			}
+			clB, _ := h.Find("cl-b")
+			if order := h.FocusOrder(); len(order) != 1 || order[0] != clB.NodeID() {
+				t.Fatalf("expected only enabled tab cl-b %v in FocusOrder (decorative icon excluded), got %v", clB.NodeID(), order)
 			}
 
 			tabAInfo, err := dev.Inspect(h, "cl-a")
@@ -1106,6 +1161,156 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 			}
 			if !hitT14 {
 				t.Fatal("selected tab rt-t14 was not re-revealed after Scroll -> Menu -> Scroll round-trip")
+			}
+		})
+
+		t.Run("r4_ghost_menu_clear_2d_wrap_reveal_viewport_and_middle_disable", func(t *testing.T) {
+			t.Parallel()
+			// 1. Open overflow menu, widen container so overflow disappears, narrow again -> no ghost menu.
+			for _, mode := range []widgets.TabOverflowMode{widgets.TabOverflowMenu, widgets.TabOverflowScrollMenu} {
+				name := "menu"
+				if mode == widgets.TabOverflowScrollMenu {
+					name = "scroll_menu"
+				}
+				t.Run(name, func(t *testing.T) {
+					t.Parallel()
+					width := core.NewState(float32(180))
+					strs := widgets.NewStrings(widgets.Strings{MoreTabs: "More", AllTabs: "All"})
+					h := dev.NewHeadless(
+						widgets.WithStrings(strs, core.Func(func(cx *core.Cx) core.Element {
+							tb := widgets.Tabs("t1").
+								Overflow(mode).
+								Style(core.NewStyle().Width(width.Get(cx)).Build())
+							for _, k := range []string{"t1", "t2", "t3", "t4"} {
+								tb.Tab(k, "LongTab-"+k)
+							}
+							return tb.Element()
+						})),
+						dev.WithSize(640, 200),
+					)
+					defer h.Close()
+					h.Settle()
+
+					var trig core.SemNode
+					for n := range h.SemanticTree().Root().Descendants() {
+						if n.Role() == core.RoleButton && (n.Label() == "More" || n.Label() == "All") {
+							trig = n
+						}
+					}
+					if !trig.Valid() {
+						t.Fatalf("expected overflow trigger in mode %v", mode)
+					}
+					h.ClickAt(trig.Bounds().Center())
+					h.Settle()
+					// Widen so overflow disappears -> menuState must clear reactively.
+					width.Set(600)
+					h.Settle()
+					// Narrow again -> menu must NOT reappear as a ghost overlay.
+					width.Set(180)
+					h.Settle()
+					for n := range h.SemanticTree().Root().Descendants() {
+						if n.Role() == core.RoleMenu {
+							t.Fatalf("ghost menu reappeared after widen+narrow in mode %v", mode)
+						}
+					}
+				})
+			}
+
+			// 2. Disabling middle-click close mid-press clears pending middleDownKey.
+			midClose := core.NewState(true)
+			var closed []string
+			hMid := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return widgets.Tabs("a").
+						MiddleClickClose(midClose.Get(cx)).
+						OnClose(func(_ *core.Cx, k string) { closed = append(closed, k) }).
+						Add(widgets.Tab("a", "Alpha").ID("mc-a")).
+						Element()
+				}),
+				dev.WithSize(200, 100),
+			)
+			defer hMid.Close()
+			hMid.Settle()
+			mcA, _ := hMid.Find("mc-a")
+			pt := mcA.Bounds().Center()
+			hMid.SendPointer(core.PointerEvent{
+				Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt,
+			})
+			midClose.Set(false)
+			hMid.Settle()
+			midClose.Set(true)
+			hMid.Settle()
+			hMid.SendPointer(core.PointerEvent{
+				Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+				Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsNone, Position: pt,
+			})
+			hMid.Frame()
+			if len(closed) != 0 {
+				t.Fatalf("middle-click disable/re-enable did not clear middleDownKey: %v", closed)
+			}
+
+			// 3. Viewport narrowing re-reveals the selected tab (tabsRevealKey.viewportMain).
+			vpW := core.NewState(float32(500))
+			hVP := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t9").
+						Overflow(widgets.TabOverflowScrollMenu).
+						Style(core.NewStyle().Width(vpW.Get(cx)).Build())
+					for i := range 10 {
+						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("Tab-%02d", i)).ID(fmt.Sprintf("vp-t%d", i)))
+					}
+					return tb.Element()
+				}),
+				dev.WithSize(560, 160),
+			)
+			defer hVP.Close()
+			hVP.Settle()
+			vpW.Set(200)
+			hVP.Settle()
+			t9, _ := hVP.Find("vp-t9")
+			var hitT9 bool
+			for x := float32(10); x < 170; x += 6 {
+				if id, ok := hVP.HitTest(core.Point{X: x, Y: 16}); ok && id == t9.NodeID() {
+					hitT9 = true
+					break
+				}
+			}
+			if !hitT9 {
+				t.Fatal("selected tab vp-t9 not re-revealed after viewport narrowed")
+			}
+
+			// 4. TabOverflowScrollMenu axis toggle preserves 2D lastWrapSize without cross-axis pollution.
+			vert := core.NewState(false)
+			hVert := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t9").
+						Overflow(widgets.TabOverflowScrollMenu).
+						Style(core.NewStyle().Width(240).Height(160).Build())
+					if vert.Get(cx) {
+						tb.Vertical()
+					}
+					for i := range 10 {
+						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("Tab-%02d", i)).ID(fmt.Sprintf("vw-t%d", i)))
+					}
+					return tb.Element()
+				}),
+				dev.WithSize(320, 240),
+			)
+			defer hVert.Close()
+			hVert.Settle()
+			vert.Set(true)
+			hVert.Settle()
+			vt9, _ := hVert.Find("vw-t9")
+			var hitVT9 bool
+			for y := float32(10); y < 140; y += 6 {
+				if id, ok := hVert.HitTest(core.Point{X: 30, Y: y}); ok && id == vt9.NodeID() {
+					hitVT9 = true
+					break
+				}
+			}
+			if !hitVT9 {
+				t.Fatal("selected tab vw-t9 not revealed after switching TabOverflowScrollMenu to Vertical")
 			}
 		})
 	})

@@ -122,20 +122,6 @@ func disambiguateKeys(bases []string) []string {
 	return out
 }
 
-func logicalHorizontalKey(key core.KeyName, dir core.LayoutDirection) core.KeyName {
-	if dir != core.LayoutDirectionRightToLeft {
-		return key
-	}
-	switch key {
-	case core.KeyLeft:
-		return core.KeyRight
-	case core.KeyRight:
-		return core.KeyLeft
-	default:
-		return key
-	}
-}
-
 func isFiniteFloat32(v float32) bool {
 	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
 }
@@ -236,40 +222,87 @@ func sliderFraction(v, lo, hi float32) float32 {
 	return clamp01(float32(sliderSpan(lo, v) / span))
 }
 
-func sliderStepSize64(lo, hi, step float32) float64 {
-	if step > 0 {
-		return float64(step)
+// gridPointLE32 returns the largest float32 grid point origin+k*step <= limit, clamped to [lo, hi].
+func gridPointLE32(origin, s float64, limit, lo, hi float32) float32 {
+	k := math.Floor((float64(limit) - origin) / s)
+	if float32(origin+(k+1)*s) <= limit {
+		k++
+	} else if float32(origin+k*s) > limit {
+		k--
 	}
-	return sliderSpan(lo, hi) / 100
+	return clampFloat64ToRange(origin+k*s, lo, hi)
+}
+
+// gridPointGE32 returns the smallest float32 grid point origin+k*step >= limit, clamped to [lo, hi].
+func gridPointGE32(origin, s float64, limit, lo, hi float32) float32 {
+	k := math.Ceil((float64(limit) - origin) / s)
+	if float32(origin+(k-1)*s) >= limit {
+		k--
+	} else if float32(origin+k*s) < limit {
+		k++
+	}
+	return clampFloat64ToRange(origin+k*s, lo, hi)
+}
+
+func stepGridAdjust(cur, lo, hi, step float32, dir int, page bool) float32 {
+	o, s := float64(lo), float64(step)
+	cur64 := float64(cur)
+	stepsPerPage := float64(1)
+	if page {
+		stepsPerPage = max(1, math.Round((sliderSpan(lo, hi)/10)/s))
+	}
+	if dir < 0 {
+		k := math.Floor((cur64 - o) / s)
+		if float32(o+(k+1)*s) < cur {
+			k++
+		}
+		if page {
+			if float32(o+k*s) >= cur {
+				k -= stepsPerPage
+			} else {
+				k -= stepsPerPage - 1
+			}
+			return clampFloat64ToRange(o+k*s, lo, hi)
+		}
+		res := clampFloat64ToRange(o+k*s, lo, hi)
+		if res >= cur {
+			res = clampFloat64ToRange(o+(k-1)*s, lo, hi)
+		}
+		return res
+	}
+	k := math.Ceil((cur64 - o) / s)
+	if float32(o+(k-1)*s) > cur {
+		k--
+	}
+	if page {
+		if float32(o+k*s) <= cur {
+			k += stepsPerPage
+		} else {
+			k += stepsPerPage - 1
+		}
+		return clampFloat64ToRange(o+k*s, lo, hi)
+	}
+	res := clampFloat64ToRange(o+k*s, lo, hi)
+	if res <= cur {
+		res = clampFloat64ToRange(o+(k+1)*s, lo, hi)
+	}
+	return res
 }
 
 func sliderStepAdjust(cur, lo, hi, step float32, dir int, page bool) float32 {
 	if dir == 0 || hi <= lo {
 		return cur
 	}
-	var cand float64
-	if step > 0 && !page {
-		o, s := float64(lo), float64(step)
-		cur64 := float64(cur)
-		if dir < 0 {
-			cand = o + math.Floor((cur64-o)/s)*s
-			if cand >= cur64 {
-				cand -= s
-			}
-		} else {
-			cand = o + math.Ceil((cur64-o)/s)*s
-			if cand <= cur64 {
-				cand += s
-			}
-		}
+	var res float32
+	if step > 0 {
+		res = stepGridAdjust(cur, lo, hi, step, dir, page)
 	} else {
-		delta := sliderStepSize64(lo, hi, step)
+		delta := sliderSpan(lo, hi) / 100
 		if page {
-			delta = max(delta, sliderSpan(lo, hi)/10)
+			delta = sliderSpan(lo, hi) / 10
 		}
-		cand = float64(cur) + float64(dir)*delta
+		res = clampFloat64ToRange(float64(cur)+float64(dir)*delta, lo, hi)
 	}
-	res := clampFloat64ToRange(cand, lo, hi)
 	// Guarantee single-ULP progress when the stepped delta rounds back to cur.
 	if res == cur {
 		if dir < 0 && cur > lo {
@@ -317,11 +350,12 @@ func snapRangeGridClamped(v, origin, lo, hi, boundLo, boundHi, step float32, rou
 	}
 	o, s := float64(origin), float64(step)
 	cand := o + math.Round((v64-o)/s)*s
-	lo64, hi64 := float64(lo), float64(hi)
-	if !roundUpOnLo && cand > hi64 && hi64 < float64(boundHi) {
-		cand = o + math.Floor((hi64-o)/s)*s
-	} else if roundUpOnLo && cand < lo64 && lo64 > float64(boundLo) {
-		cand = o + math.Ceil((lo64-o)/s)*s
+	cand32 := float32(cand)
+	if !roundUpOnLo && cand32 > hi && hi < boundHi {
+		return gridPointLE32(o, s, hi, lo, hi)
+	}
+	if roundUpOnLo && cand32 < lo && lo > boundLo {
+		return gridPointGE32(o, s, lo, lo, hi)
 	}
 	return clampFloat64ToRange(cand, lo, hi)
 }
@@ -370,7 +404,7 @@ func sliderKeyValue(
 	}
 	key := ev.Key
 	if !vertical {
-		key = logicalHorizontalKey(key, dir)
+		key = logicalHorizontalKey(dir, key)
 	}
 	switch key {
 	case core.KeyLeft, core.KeyDown:

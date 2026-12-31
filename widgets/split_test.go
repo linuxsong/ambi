@@ -2,6 +2,7 @@ package widgets_test
 
 import (
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -618,8 +619,8 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 			t.Fatalf("collapsed divider Value=%q, want '0'", div1.Value())
 		}
 		lo, hi, hasRange = div1.Range()
-		if !hasRange || lo != 0 || hi < 0 {
-			t.Fatalf("collapsed Range=(%v, %v, %v), want valid [0, hi>=0]", lo, hi, hasRange)
+		if !hasRange || lo != 0 || math.Abs(hi-220) > 1 {
+			t.Fatalf("collapsed Range=(%v, %v, %v), want (0, 220, true)", lo, hi, hasRange)
 		}
 	})
 
@@ -674,7 +675,7 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 		if closed.Peek() || size.Peek() != 150 {
 			t.Fatalf("after set_value(150): closed=%v size=%v events=%v, want (false, 150)", closed.Peek(), size.Peek(), events)
 		}
-		if len(events) < 3 || events[0] != "collapse:false" || events[1] != "resize" || events[2] != "end" {
+		if !slices.Equal(events, []string{"collapse:false", "resize", "end"}) {
 			t.Fatalf("atomic reopen events = %v, want [collapse:false resize end]", events)
 		}
 	})
@@ -863,12 +864,12 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 			t.Fatal("over-constrained collapsible pane must omit Range")
 		}
 
-		// 2. 2D observedSize switches axis cleanly when vertical toggles.
+		// 2. 2D observedSize switches axis cleanly when vertical toggles with distinct width/height.
 		vertical := core.NewState(false)
 		hAxis := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
 				sv := widgets.SplitView(
-					widgets.Pane(core.Text("A")).ID("ax-a").Size(120),
+					widgets.Pane(core.Text("A")).ID("ax-a").Flex(1),
 					widgets.Pane(core.Text("B")).ID("ax-b").Flex(1),
 				)
 				if vertical.Get(cx) {
@@ -881,14 +882,20 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 		defer hAxis.Close()
 		hAxis.Settle()
 		axDiv, _ := hAxis.Find("ax-a-divider")
-		if axDiv.Value() != "120" {
-			t.Fatalf("horizontal divider Value=%q, want '120'", axDiv.Value())
+		if axDiv.Value() != "150" {
+			t.Fatalf("horizontal divider Value=%q, want '150'", axDiv.Value())
+		}
+		if lo, hi, ok := axDiv.Range(); !ok || lo != 0 || math.Abs(hi-300) > 1 {
+			t.Fatalf("horizontal Range=(%v, %v, %v), want (0, 300, true)", lo, hi, ok)
 		}
 		vertical.Set(true)
 		hAxis.Settle()
 		axDiv, _ = hAxis.Find("ax-a-divider")
-		if axDiv.Value() != "120" {
-			t.Fatalf("vertical divider Value=%q, want '120'", axDiv.Value())
+		if axDiv.Value() != "100" {
+			t.Fatalf("vertical divider Value=%q, want '100'", axDiv.Value())
+		}
+		if lo, hi, ok := axDiv.Range(); !ok || lo != 0 || math.Abs(hi-200) > 1 {
+			t.Fatalf("vertical Range=(%v, %v, %v), want (0, 200, true)", lo, hi, ok)
 		}
 
 		// 3. Temporarily absent pane clears stale hasObserved so re-insert omits Value until new size arrives.
@@ -953,6 +960,11 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 		})
 		isFlex.Set(true)
 		hDrift.Frame()
+		if len(driftEnds) != 1 || driftEnds[0] != 120 {
+			t.Fatalf("drift frame OnResizeEnd = %v, want [120]", driftEnds)
+		}
+		drLAfterDrift, _ := hDrift.Find("dr-l")
+		widthAfterDrift := drLAfterDrift.Bounds().Width
 		hDrift.SendPointer(core.PointerEvent{
 			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
 			Buttons:  core.PointerButtonsPrimary,
@@ -964,8 +976,173 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 			Position: core.Point{X: pt.X + 40, Y: pt.Y},
 		})
 		hDrift.Frame()
-		if len(driftEnds) != 1 {
-			t.Fatalf("mid-drag kind drift emitted %d OnResizeEnd calls, want 1", len(driftEnds))
+		drLAfterUp, _ := hDrift.Find("dr-l")
+		if len(driftEnds) != 1 || drLAfterUp.Bounds().Width != widthAfterDrift {
+			t.Fatalf("post-drift move/up mutated state: ends=%v width=%v->%v", driftEnds, widthAfterDrift, drLAfterUp.Bounds().Width)
+		}
+	})
+
+	t.Run("r4_fixed_fixed_flex_collapsed_budget_nil_panes_and_flexcount_drift", func(t *testing.T) {
+		t.Parallel()
+		// 1. [Fixed L Collapsible, Fixed M, Flex R]: collapsed budget lets L reopen cleanly while M stays 100.
+		lSize := core.NewState(float32(100))
+		lClosed := core.NewState(true)
+		mSize := core.NewState(float32(100))
+		hBud := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("bl").Key("bl").Size(lSize.Get(cx)).MinSize(60).Collapsible().
+						Collapsed(lClosed.Get(cx)).
+						OnCollapse(func(_ *core.Cx, c bool) { lClosed.Set(c) }).
+						OnResize(func(_ *core.Cx, v float32) { lSize.Set(v) }),
+					widgets.Pane(core.Text("M")).ID("bm").Key("bm").Size(mSize.Get(cx)).MinSize(40).
+						OnResize(func(_ *core.Cx, v float32) { mSize.Set(v) }),
+					widgets.Pane(core.Text("R")).ID("br").Key("br").Flex(1).MinSize(0),
+				).Style(core.NewStyle().Width(406).Height(100).Build()).Element()
+			}),
+			dev.WithSize(460, 140),
+		)
+		defer hBud.Close()
+		hBud.Settle()
+
+		blDiv, _ := hBud.Find("bl-divider")
+		if lo, hi, ok := blDiv.Range(); !ok || lo != 0 || math.Abs(hi-354) > 1 {
+			t.Fatalf("collapsed [Fixed, Fixed, Flex] Range=(%v, %v, %v), want (0, 354, true)", lo, hi, ok)
+		}
+		// Continuous drag from collapsed 0 -> 80 reopens L and leaves M at 100 (Flex R absorbs 80).
+		pt := blDiv.Bounds().Center()
+		hBud.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		hBud.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X + 80, Y: pt.Y},
+		})
+		if lClosed.Peek() || math.Abs(float64(lSize.Peek()-80)) > 1 || math.Abs(float64(mSize.Peek()-100)) > 1 {
+			t.Fatalf("continuous reopen to 80 failed: closed=%v L=%v M=%v, want (false, 80, 100)", lClosed.Peek(), lSize.Peek(), mSize.Peek())
+		}
+		// Continue same gesture to 320 -> M yields only the overflow (394 - 320 = 74).
+		hBud.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: pt.X + 320, Y: pt.Y},
+		})
+		hBud.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: pt.X + 320, Y: pt.Y},
+		})
+		hBud.Settle()
+		if math.Abs(float64(lSize.Peek()-320)) > 1 || math.Abs(float64(mSize.Peek()-74)) > 1 {
+			t.Fatalf("continued drag to 320 failed: L=%v M=%v, want (320, 74)", lSize.Peek(), mSize.Peek())
+		}
+		// Collapse again and reopen via set_value("120") -> M stays 100.
+		lClosed.Set(true)
+		mSize.Set(100)
+		hBud.Settle()
+		if !hBud.PerformAction("bl-divider", "set_value", "120") {
+			t.Fatal("set_value(120) failed")
+		}
+		hBud.Settle()
+		if lClosed.Peek() || math.Abs(float64(lSize.Peek()-120)) > 1 || math.Abs(float64(mSize.Peek()-100)) > 1 {
+			t.Fatalf("set_value(120) reopen failed: closed=%v L=%v M=%v, want (false, 120, 100)", lClosed.Peek(), lSize.Peek(), mSize.Peek())
+		}
+
+		// 2. Inserting/removing nil panes must not shift auto-key split-idx:* memory.
+		withNil := core.NewState(false)
+		var nilEnds []float32
+		hNil := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				p0 := widgets.Pane(core.Text("L")).ID("np-l").Size(100).OnResizeEnd(func(_ *core.Cx, v float32) {
+					nilEnds = append(nilEnds, v)
+				})
+				p1 := widgets.Pane(core.Text("R")).ID("np-r").Flex(1)
+				if withNil.Get(cx) {
+					return widgets.SplitView(nil, p0, nil, p1).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+				}
+				return widgets.SplitView(p0, p1).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+			}),
+			dev.WithSize(340, 120),
+		)
+		defer hNil.Close()
+		hNil.Settle()
+		hNil.Press(core.KeyTab)
+		hNil.Press(core.KeyRight)
+		hNil.Settle()
+		if len(nilEnds) != 1 || math.Abs(float64(nilEnds[0]-110)) > 1 {
+			t.Fatalf("nil-pane initial resize ends=%v, want ~[110]", nilEnds)
+		}
+		withNil.Set(true)
+		hNil.Settle()
+		npL, _ := hNil.Find("np-l")
+		if math.Abs(float64(npL.Bounds().Width-110)) > 1 {
+			t.Fatalf("nil insertion drifted auto-key memory: width=%v, want ~110", npL.Bounds().Width)
+		}
+
+		// 3. Adding a second Flex pane mid-drag changes flexCount and cleanly aborts the active drag.
+		addFlex := core.NewState(false)
+		var fcEnds []float32
+		hFC := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				panes := []*widgets.PaneElement{
+					widgets.Pane(core.Text("L")).ID("fc-l").Key("fc-l").Size(120).OnResizeEnd(func(_ *core.Cx, v float32) {
+						fcEnds = append(fcEnds, v)
+					}),
+					widgets.Pane(core.Text("F1")).ID("fc-f1").Key("fc-f1").Flex(1),
+				}
+				if addFlex.Get(cx) {
+					panes = append(panes, widgets.Pane(core.Text("F2")).ID("fc-f2").Key("fc-f2").Flex(1))
+				}
+				return widgets.SplitView(panes...).Style(core.NewStyle().Width(312).Height(80).Build()).Element()
+			}),
+			dev.WithSize(360, 120),
+		)
+		defer hFC.Close()
+		hFC.Settle()
+		fcDiv, _ := hFC.Find("fc-l-divider")
+		fpt := fcDiv.Bounds().Center()
+		hFC.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: fpt,
+		})
+		addFlex.Set(true)
+		hFC.Frame()
+		// Note: L is Fixed and F1 is Flex; adding F2 changes flexCount (1->2) so dragPairShapeMatches aborts!
+		if len(fcEnds) != 1 || fcEnds[0] != 120 {
+			t.Fatalf("flexCount drift did not abort drag cleanly: fcEnds=%v, want [120]", fcEnds)
+		}
+
+		// 4. Square panes (106x106) switching horizontal <-> vertical keep accurate Value/Range and flip divider orientation.
+		sqVert := core.NewState(false)
+		hSq := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				sv := widgets.SplitView(
+					widgets.Pane(core.Text("A")).ID("sq-a").Flex(1),
+					widgets.Pane(core.Text("B")).ID("sq-b").Flex(1),
+				)
+				if sqVert.Get(cx) {
+					sv.Vertical()
+				}
+				return sv.Style(core.NewStyle().Width(106).Height(106).Build()).Element()
+			}),
+			dev.WithSize(160, 160),
+		)
+		defer hSq.Close()
+		hSq.Settle()
+		sqDiv, _ := hSq.Find("sq-a-divider")
+		if sqDiv.Value() != "50" || sqDiv.Bounds().Height <= sqDiv.Bounds().Width {
+			t.Fatalf("horizontal square divider Value=%q bounds=%+v, want Value=50 tall divider", sqDiv.Value(), sqDiv.Bounds())
+		}
+		sqVert.Set(true)
+		hSq.Settle()
+		sqDiv, _ = hSq.Find("sq-a-divider")
+		if sqDiv.Value() != "50" || sqDiv.Bounds().Width <= sqDiv.Bounds().Height {
+			t.Fatalf("vertical square divider Value=%q bounds=%+v, want Value=50 wide divider", sqDiv.Value(), sqDiv.Bounds())
+		}
+		if lo, hi, ok := sqDiv.Range(); !ok || lo != 0 || math.Abs(hi-100) > 1 {
+			t.Fatalf("vertical square Range=(%v, %v, %v), want (0, 100, true)", lo, hi, ok)
 		}
 	})
 }

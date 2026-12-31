@@ -322,7 +322,16 @@ func TestSegmentedControlRTLAndMultiSelect(t *testing.T) {
 		if !slices.Equal(toggles, []string{"a\x00#1:on"}) {
 			t.Fatalf("toggles = %v, want [a\\x00#1:on]", toggles)
 		}
-		// Hovering selected segment must not apply Base.Hover danger background (PartNoSelectedBaseHover).
+		// Hovering selected segment must not apply Base.Hover danger background (PartNoSelectedBaseHover);
+		// hovering unselected segment confirms Base.Hover danger is active as a positive control.
+		var wantDanger core.ResolvedColor
+		h.Run(func(a *core.App) {
+			wantDanger = core.ColorDanger.Resolve(a.Theme())
+		})
+		baseInfo, err := dev.Inspect(h, "a1")
+		if err != nil {
+			t.Fatalf("Inspect a1 baseline: %v", err)
+		}
 		a1, ok := h.Find("a1")
 		if !ok {
 			t.Fatal("a1 not found")
@@ -334,10 +343,60 @@ func TestSegmentedControlRTLAndMultiSelect(t *testing.T) {
 		h.Frame()
 		info, err := dev.Inspect(h, "a1")
 		if err != nil {
-			t.Fatalf("Inspect a1: %v", err)
+			t.Fatalf("Inspect a1 hover: %v", err)
 		}
-		if info.Style.Background.R > 200 && info.Style.Background.G < 100 {
-			t.Fatalf("selected segment leaked Base.Hover danger background: %+v", info.Style.Background)
+		if info.Style.Background == wantDanger || info.Style.Background != baseInfo.Style.Background {
+			t.Fatalf("selected segment leaked Base.Hover: hover=%+v base=%+v danger=%+v", info.Style.Background, baseInfo.Style.Background, wantDanger)
+		}
+	})
+
+	t.Run("r4_unselected_hover_control_and_single_select_duplicate_key", func(t *testing.T) {
+		t.Parallel()
+		var wantDanger core.ResolvedColor
+		cs := core.NewComponentStyles(core.ComponentStylesOptions{
+			Segment: core.PartStyle{
+				Base: core.NewStyle().HoverFunc(func(s *core.StyleBuilder) {
+					s.Background(core.ColorDanger)
+				}).Build(),
+			},
+		})
+		h := dev.NewHeadless(
+			core.WithComponentStyles(cs, core.Func(func(cx *core.Cx) core.Element {
+				wantDanger = core.ColorDanger.Resolve(cx.Theme())
+				return widgets.SegmentedControl("a").
+					ID("seg-single-dup").
+					Add(
+						widgets.Segment("a", "A1").ID("sd-a1"),
+						widgets.Segment("a", "A2").ID("sd-a2"),
+						widgets.Segment("b", "B").ID("sd-b"),
+					).Element()
+			})),
+			dev.WithSize(300, 100),
+		)
+		defer h.Close()
+
+		// Only the first matching option for duplicate key "a" may be selected/checked.
+		a1, _ := h.Find("sd-a1")
+		a2, _ := h.Find("sd-a2")
+		if !a1.Selected() || a1.Checked() != core.TriStateTrue {
+			t.Fatalf("first duplicate option not selected: sel=%v checked=%v", a1.Selected(), a1.Checked())
+		}
+		if a2.Selected() || a2.Checked() == core.TriStateTrue {
+			t.Fatalf("second duplicate option also selected: sel=%v checked=%v", a2.Selected(), a2.Checked())
+		}
+		// Hovering unselected option confirms Base.Hover danger background resolves properly.
+		bNode, _ := h.Find("sd-b")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Position: bNode.Bounds().Center(),
+		})
+		h.Frame()
+		bInfo, err := dev.Inspect(h, "sd-b")
+		if err != nil {
+			t.Fatalf("Inspect sd-b: %v", err)
+		}
+		if bInfo.Style.Background != wantDanger {
+			t.Fatalf("unselected hover positive control got %+v, want danger %+v", bInfo.Style.Background, wantDanger)
 		}
 	})
 

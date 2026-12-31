@@ -242,13 +242,30 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 			t.Fatalf("mid-drag disable ends = %d, want %d", len(ends), endsBefore+1)
 		}
 
-		// NaN / inverted range clamps cleanly to lo=10, hi=10.
+		// NaN / inverted range clamps cleanly to lo=10, hi=10: increment emits OnChangeEnd(10) per contract but zero OnChange.
 		bad, ok := h.Find("sl-bad")
 		if !ok || bad.Value() != "10" || !bad.Invalid() {
 			t.Fatalf("bad slider = (%v, val=%q, invalid=%v)", ok, bad.Value(), bad.Invalid())
 		}
 		if len(ends) == 0 {
-			t.Fatal("expected OnChangeEnd calls")
+			t.Fatal("expected OnChangeEnd calls on sl-ctrl")
+		}
+		var badChanges, badEnds []float32
+		hBad := dev.NewHeadless(
+			widgets.Slider(float32(math.NaN()), 10, 5).
+				ID("sl-bad-iso").
+				Step(-3).
+				Invalid(true).
+				OnChange(func(_ *core.Cx, v float32) { badChanges = append(badChanges, v) }).
+				OnChangeEnd(func(_ *core.Cx, v float32) { badEnds = append(badEnds, v) }).
+				Element(),
+			dev.WithSize(200, 80),
+		)
+		defer hBad.Close()
+		_ = hBad.PerformAction("sl-bad-iso", "increment", "")
+		hBad.Frame()
+		if len(badChanges) != 0 || len(badEnds) != 1 || badEnds[0] != 10 {
+			t.Fatalf("isolated sl-bad got changes=%v ends=%v, want changes=[] ends=[10]", badChanges, badEnds)
 		}
 
 		var nilSlider *widgets.SliderElement
@@ -262,21 +279,14 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 	t.Run("r2_pointer_down_focus_pointer_type_and_extreme_bounds", func(t *testing.T) {
 		t.Parallel()
 		val := core.NewState(float32(50))
-		bigVal := core.NewState(float32(math.MaxFloat32))
 		h := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
-				return core.Column(
-					widgets.Slider(val.Get(cx), 0, 100).
-						ID("sl-focus").
-						Step(10).
-						Style(core.NewStyle().Width(216).Build()).
-						OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
-						Element(),
-					widgets.Slider(bigVal.Get(cx), -math.MaxFloat32, math.MaxFloat32).
-						ID("sl-big").
-						OnChange(func(_ *core.Cx, v float32) { bigVal.Set(v) }).
-						Element(),
-				)
+				return widgets.Slider(val.Get(cx), 0, 100).
+					ID("sl-focus").
+					Step(10).
+					Style(core.NewStyle().Width(216).Build()).
+					OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
+					Element()
 			}),
 			dev.WithSize(300, 160),
 		)
@@ -318,20 +328,34 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 			t.Fatalf("ArrowRight after PointerDown got %v, want 50", val.Peek())
 		}
 
-		// Extreme float32 bounds saturate in float64 without overflowing to NaN or jumping to min.
-		if !h.PerformAction("sl-big", "increment", "") {
-			t.Fatal("sl-big increment failed")
+		bigVal := core.NewState(float32(math.MaxFloat32))
+		var bigChanges, bigEnds []float32
+		hBig := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.Slider(bigVal.Get(cx), -math.MaxFloat32, math.MaxFloat32).
+					ID("sl-big-iso").
+					OnChange(func(_ *core.Cx, v float32) { bigChanges = append(bigChanges, v); bigVal.Set(v) }).
+					OnChangeEnd(func(_ *core.Cx, v float32) { bigEnds = append(bigEnds, v) }).
+					Element()
+			}),
+			dev.WithSize(200, 80),
+		)
+		defer hBig.Close()
+		if !hBig.PerformAction("sl-big-iso", "increment", "") {
+			t.Fatal("sl-big-iso increment failed")
 		}
-		h.Frame()
+		hBig.Frame()
 		if bigVal.Peek() != math.MaxFloat32 {
-			t.Fatalf("sl-big increment overflowed to %v, want MaxFloat32", bigVal.Peek())
+			t.Fatalf("sl-big-iso increment overflowed to %v, want MaxFloat32", bigVal.Peek())
 		}
-		if !h.PerformAction("sl-big", "set_value", "-Inf") {
-			_ = h.PerformAction("sl-big", "decrement", "")
-		}
-		h.Frame()
-		if math.IsNaN(float64(bigVal.Peek())) || math.IsInf(float64(bigVal.Peek()), 0) {
-			t.Fatalf("sl-big became non-finite: %v", bigVal.Peek())
+		endsBeforeInvalid := len(bigEnds)
+		changesBeforeInvalid := len(bigChanges)
+		// Invalid non-finite set_value("-Inf") must be rejected with no new OnChange/OnChangeEnd.
+		hBig.PerformAction("sl-big-iso", "set_value", "-Inf")
+		hBig.Frame()
+		if bigVal.Peek() != math.MaxFloat32 || len(bigChanges) != changesBeforeInvalid || len(bigEnds) != endsBeforeInvalid {
+			t.Fatalf("invalid set_value(-Inf) mutated sl-big-iso: val=%v changes=%d->%d ends=%d->%d",
+				bigVal.Peek(), changesBeforeInvalid, len(bigChanges), endsBeforeInvalid, len(bigEnds))
 		}
 	})
 
@@ -399,17 +423,18 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		if padInfo.Bounds.Height < 44 {
 			t.Fatalf("padded bordered slider crushed cross axis: height=%v", padInfo.Bounds.Height)
 		}
-		// Content box width = 240 - 24 = 216; track span = 216 - 16 = 200; midpoint X = rect.X + 12 + 8 + 100.
+		// Content box width = 240 - 24 = 216; track span = 216 - 16 = 200; sample off-grid 56% X = rect.X + 12 + 8 + 112.
+		// Because Step(NaN) overwrote Step(10) back to continuous mode (0), val must be 56 (not snapped to 60).
 		r := padInfo.Bounds
 		cy := r.Y + r.Height/2
 		h.SendPointer(core.PointerEvent{
 			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
 			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
-			Position: core.Point{X: r.X + 12 + 8 + 100, Y: cy},
+			Position: core.Point{X: r.X + 12 + 8 + 112, Y: cy},
 		})
 		h.Frame()
-		if math.Abs(float64(val.Peek()-50)) > 0.5 {
-			t.Fatalf("padded bordered slider midpoint val=%v, want 50", val.Peek())
+		if math.Abs(float64(val.Peek()-56)) > 0.5 {
+			t.Fatalf("padded bordered slider off-grid val=%v, want 56 (Step(NaN) must clear prior Step(10))", val.Peek())
 		}
 
 		// 2. Switching to ReadOnly mid-drag releases capture and emits OnChangeEnd once.
@@ -426,8 +451,25 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 			Position: core.Point{X: r.X + 12 + 8 + 180, Y: cy},
 		})
 		h.Frame()
-		if len(ends) != 1 || math.Abs(float64(val.Peek()-50)) > 0.5 {
-			t.Fatalf("mid-drag ReadOnly leak: ends=%v val=%v, want len=1 val=50", ends, val.Peek())
+		if len(ends) != 1 || math.Abs(float64(val.Peek()-56)) > 0.5 {
+			t.Fatalf("mid-drag ReadOnly leak: ends=%v val=%v, want len=1 val=56", ends, val.Peek())
+		}
+		// Restore editable and start a new drag with a new pointer to prove prior capture was truly released.
+		readOnly.Set(false)
+		h.Frame()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, Primary: true, PointerID: 9,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: r.X + 12 + 8 + 160, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerTouch, Primary: true, PointerID: 9,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: r.X + 12 + 8 + 160, Y: cy},
+		})
+		h.Frame()
+		if len(ends) != 2 || math.Abs(float64(val.Peek()-80)) > 0.5 {
+			t.Fatalf("re-drag after ReadOnly release failed: ends=%v val=%v, want len=2 val=80", ends, val.Peek())
 		}
 
 		// 3. Read-only slider inside a parent consuming PointerDown still focuses on click.
@@ -468,6 +510,75 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		}
 		if n, _ := h.Find("sl-nan"); n.Value() != "-10" {
 			t.Fatalf("NaN value = %q, want '-10'", n.Value())
+		}
+	})
+
+	t.Run("r4_decimal_step_grid_monotonic_and_page_steps", func(t *testing.T) {
+		t.Parallel()
+		val := core.NewState(float32(0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return widgets.Slider(val.Get(cx), 0, 1).
+					ID("sl-dec").
+					Step(0.1).
+					OnChange(func(_ *core.Cx, v float32) { val.Set(v) }).
+					Element()
+			}),
+			dev.WithSize(200, 80),
+		)
+		defer h.Close()
+
+		// 10 increments from 0 with Step(0.1) must strictly advance every step to 1.0 (no 1-ULP stall or bounce).
+		prev := val.Peek()
+		for i := 1; i <= 10; i++ {
+			if !h.PerformAction("sl-dec", "increment", "") {
+				t.Fatalf("increment %d failed", i)
+			}
+			h.Frame()
+			cur := val.Peek()
+			if cur <= prev {
+				t.Fatalf("step %d stalled/rebounded: prev=%v cur=%v", i, prev, cur)
+			}
+			prev = cur
+		}
+		if math.Abs(float64(val.Peek()-1.0)) > 1e-6 {
+			t.Fatalf("after 10 increments got %v, want 1.0", val.Peek())
+		}
+		for i := 1; i <= 10; i++ {
+			if !h.PerformAction("sl-dec", "decrement", "") {
+				t.Fatalf("decrement %d failed", i)
+			}
+			h.Frame()
+			cur := val.Peek()
+			if cur >= prev {
+				t.Fatalf("dec step %d stalled/rebounded: prev=%v cur=%v", i, prev, cur)
+			}
+			prev = cur
+		}
+		if val.Peek() != 0 {
+			t.Fatalf("after 10 decrements got %v, want 0", val.Peek())
+		}
+
+		// PageUp/PageDown on off-grid value (0.05) snap onto integer grid multiples of Step(0.1).
+		val.Set(0.05)
+		h.Frame()
+		sl, _ := h.Find("sl-dec")
+		h.Focus(sl.NodeID())
+		h.Frame()
+		h.Press(core.KeyPageUp)
+		h.Frame()
+		if math.Abs(float64(val.Peek()-0.1)) > 1e-6 {
+			t.Fatalf("PageUp from 0.05 got %v, want grid 0.1", val.Peek())
+		}
+		h.Press(core.KeyPageUp)
+		h.Frame()
+		if math.Abs(float64(val.Peek()-0.2)) > 1e-6 {
+			t.Fatalf("PageUp from 0.1 got %v, want grid 0.2", val.Peek())
+		}
+		h.Press(core.KeyPageDown)
+		h.Frame()
+		if math.Abs(float64(val.Peek()-0.1)) > 1e-6 {
+			t.Fatalf("PageDown from 0.2 got %v, want grid 0.1", val.Peek())
 		}
 	})
 }

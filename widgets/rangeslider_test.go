@@ -396,13 +396,24 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 			return found
 		}
 
-		// MaxFloat32 range normalizes with start=0, end=MaxFloat32 (never +Inf->0).
-		bigSem, ok := h.Find("rs-big")
-		if !ok || bigSem.ChildCount() < 2 {
-			t.Fatal("rs-big missing thumbs")
+		// MaxFloat32 range normalizes with exact values, ordering, and bounds.
+		bigS, okS := h.Find("rs-big-start")
+		bigE, okE := h.Find("rs-big-end")
+		if !okS || !okE {
+			t.Fatal("rs-big derived thumb IDs missing")
 		}
-		if endVal := bigSem.Child(1).Value(); endVal == "0" || endVal == "" {
-			t.Fatalf("MaxFloat32 MinGap overflowed end thumb value to %q", endVal)
+		var bsVal, beVal float64
+		if _, err := fmt.Sscanf(bigS.Value(), "%f", &bsVal); err != nil {
+			t.Fatalf("parse rs-big-start %q: %v", bigS.Value(), err)
+		}
+		if _, err := fmt.Sscanf(bigE.Value(), "%f", &beVal); err != nil {
+			t.Fatalf("parse rs-big-end %q: %v", bigE.Value(), err)
+		}
+		if bsVal != 0 || float32(beVal) != math.MaxFloat32 {
+			t.Fatalf("MaxFloat32 RangeSlider got [%v, %v], want [0, MaxFloat32]", bsVal, beVal)
+		}
+		if loR, hiR, ok := bigE.Range(); !ok || float32(loR) != math.MaxFloat32 || float32(hiR) != math.MaxFloat32 {
+			t.Fatalf("rs-big-end Range=(%v, %v, %v), want (MaxFloat32, MaxFloat32, true)", loR, hiR, ok)
 		}
 
 		// Non-divisible step hard endpoint: assert derived IDs directly without silent fallback.
@@ -641,7 +652,8 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 			t.Fatalf("readonly padded RangeSlider focus failed: consumed=%d focused=%v want=%v", roConsumed, h.FocusedNode(), roPadEnd.NodeID())
 		}
 
-		// 5. Switching to ReadOnly mid-drag releases capture and emits OnChangeEnd once.
+		// 5. Switching to ReadOnly mid-drag releases capture, freezes value, emits OnChangeEnd once,
+		// and allows a fresh drag with a new pointer after returning to editable mode.
 		dr, _ := h.Find("rs-drag-ro")
 		drr := dr.Bounds()
 		h.SendPointer(core.PointerEvent{
@@ -651,6 +663,7 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 		})
 		dragRO.Set(true)
 		h.Frame()
+		frozenLo, frozenHi := dragLo.Peek(), dragHi.Peek()
 		h.SendPointer(core.PointerEvent{
 			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
 			Buttons:  core.PointerButtonsPrimary,
@@ -662,8 +675,24 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 			Position: core.Point{X: drr.X + 8 + 100, Y: drr.Y + drr.Height/2},
 		})
 		h.Frame()
-		if len(dragEnds) != 1 {
-			t.Fatalf("mid-drag ReadOnly emitted %d OnChangeEnd calls, want 1", len(dragEnds))
+		if len(dragEnds) != 1 || dragLo.Peek() != frozenLo || dragHi.Peek() != frozenHi {
+			t.Fatalf("mid-drag ReadOnly leak: ends=%v got=[%v,%v] frozen=[%v,%v]", dragEnds, dragLo.Peek(), dragHi.Peek(), frozenLo, frozenHi)
+		}
+		dragRO.Set(false)
+		h.Frame()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, Primary: true, PointerID: 8,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: drr.X + 8 + 80, Y: drr.Y + drr.Height/2},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerTouch, Primary: true, PointerID: 8,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: drr.X + 8 + 80, Y: drr.Y + drr.Height/2},
+		})
+		h.Frame()
+		if len(dragEnds) != 2 || math.Abs(float64(dragLo.Peek()-40)) > 0.5 {
+			t.Fatalf("re-drag after ReadOnly release failed: ends=%v lo=%v, want len=2 lo=40", dragEnds, dragLo.Peek())
 		}
 
 		// 6. Step(7) decrement from 10 lands on 7.
@@ -676,6 +705,102 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 		infE, _ := h.Find("rs-inf-end")
 		if infS.Value() != "-10" || infE.Value() != "10" {
 			t.Fatalf("RangeSlider(-Inf, +Inf, -10, 10) got [%q, %q], want ['-10', '10']", infS.Value(), infE.Value())
+		}
+	})
+
+	t.Run("r4_decimal_step_monotonic_vertical_and_dynamic_grid_snap", func(t *testing.T) {
+		t.Parallel()
+		lo := core.NewState(float32(0))
+		hi := core.NewState(float32(1))
+		vLo := core.NewState(float32(20))
+		vHi := core.NewState(float32(80))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Row(
+					widgets.RangeSlider(lo.Get(cx), hi.Get(cx), 0, 1).
+						ID("rs-dec").
+						Step(0.1).
+						MinGap(0.25).
+						OnChange(func(_ *core.Cx, s, e float32) { lo.Set(s); hi.Set(e) }).
+						Element(),
+					widgets.RangeSlider(vLo.Get(cx), vHi.Get(cx), 0, 100).
+						ID("rs-v").
+						Vertical().
+						Step(10).
+						MinGap(20).
+						Style(core.NewStyle().Height(216).Build()).
+						OnChange(func(_ *core.Cx, s, e float32) { vLo.Set(s); vHi.Set(e) }).
+						Element(),
+				)
+			}),
+			dev.WithSize(320, 260),
+		)
+		defer h.Close()
+
+		// Start thumb increments monotonically to grid point 0.7 (clamped <= 1.0 - 0.25 = 0.75).
+		prev := lo.Peek()
+		for i := 1; i <= 7; i++ {
+			if !h.PerformAction("rs-dec-start", "increment", "") {
+				t.Fatalf("rs-dec-start increment %d failed", i)
+			}
+			h.Frame()
+			cur := lo.Peek()
+			if cur <= prev {
+				t.Fatalf("rs-dec-start step %d stalled/rebounded: prev=%v cur=%v", i, prev, cur)
+			}
+			prev = cur
+		}
+		if math.Abs(float64(lo.Peek()-0.7)) > 1e-6 {
+			t.Fatalf("rs-dec-start at 0.75 dynamic bound got %v, want 0.7", lo.Peek())
+		}
+		// One more increment must stay at 0.7 (gridPointLE32 prevents jumping to 0.75 or bouncing).
+		h.PerformAction("rs-dec-start", "increment", "")
+		h.Frame()
+		if math.Abs(float64(lo.Peek()-0.7)) > 1e-6 {
+			t.Fatalf("rs-dec-start beyond dynamic bound got %v, want 0.7", lo.Peek())
+		}
+		// Off-grid dynamic snap for end thumb with MinGap(0.25): set start=0, end=0.5, PageDown decrements monotonically.
+		lo.Set(0)
+		hi.Set(0.25)
+		h.Frame()
+		h.PerformAction("rs-dec-end", "set_value", "0.2")
+		h.Frame()
+		if math.Abs(float64(hi.Peek()-0.3)) > 1e-6 {
+			t.Fatalf("rs-dec-end dynamic lower bound 0.25 snap got %v, want 0.3", hi.Peek())
+		}
+		// Hard-boundary early exit when start is already at 0.
+		h.PerformAction("rs-dec-start", "decrement", "")
+		h.Frame()
+		if lo.Peek() != 0 {
+			t.Fatalf("rs-dec-start at min changed to %v", lo.Peek())
+		}
+
+		// Vertical orientation and Up/Down/PageUp/PageDown keys.
+		vs, ok := h.Find("rs-v-start")
+		if !ok || vs.Orientation() != core.OrientationVertical {
+			t.Fatalf("rs-v-start orientation = (%v, %v), want OrientationVertical", ok, vs.Orientation())
+		}
+		h.Focus(vs.NodeID())
+		h.Frame()
+		h.Press(core.KeyUp)
+		h.Frame()
+		if vLo.Peek() != 30 {
+			t.Fatalf("vertical KeyUp got vLo=%v, want 30", vLo.Peek())
+		}
+		h.Press(core.KeyPageUp)
+		h.Frame()
+		if vLo.Peek() != 40 {
+			t.Fatalf("vertical KeyPageUp got vLo=%v, want 40", vLo.Peek())
+		}
+		h.Press(core.KeyDown)
+		h.Frame()
+		if vLo.Peek() != 30 {
+			t.Fatalf("vertical KeyDown got vLo=%v, want 30", vLo.Peek())
+		}
+		h.Press(core.KeyPageDown)
+		h.Frame()
+		if vLo.Peek() != 20 {
+			t.Fatalf("vertical KeyPageDown got vLo=%v, want 20", vLo.Peek())
 		}
 	})
 }

@@ -1,0 +1,285 @@
+package widgets
+
+import (
+	"math"
+	"strconv"
+
+	"github.com/linuxsong/ambi/core"
+)
+
+const (
+	defaultSliderKnobSize  float32 = 16
+	defaultSliderCrossSize float32 = 20
+	defaultSliderMinLength float32 = 60
+	defaultSliderTrackSize float32 = 4
+	sliderPillRadius       float32 = 9999
+)
+
+func logicalHorizontalKey(key core.KeyName, dir core.LayoutDirection) core.KeyName {
+	if dir != core.LayoutDirectionRightToLeft {
+		return key
+	}
+	switch key {
+	case core.KeyLeft:
+		return core.KeyRight
+	case core.KeyRight:
+		return core.KeyLeft
+	default:
+		return key
+	}
+}
+
+func isFiniteFloat32(v float32) bool {
+	return !math.IsNaN(float64(v)) && !math.IsInf(float64(v), 0)
+}
+
+func finiteOrFloat32(v, fallback float32) float32 {
+	if !isFiniteFloat32(v) {
+		return fallback
+	}
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func normalizeSliderBounds(lo, hi float32) (float32, float32) {
+	lo = sanitizeFinite(lo)
+	hi = sanitizeFinite(hi)
+	if hi < lo {
+		hi = lo
+	}
+	return lo, hi
+}
+
+func normalizeSliderStep(step float32) float32 {
+	step = sanitizeFinite(step)
+	if step < 0 {
+		return 0
+	}
+	return step
+}
+
+func clampSliderValue(v, lo, hi float32) float32 {
+	if !isFiniteFloat32(v) {
+		return lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func sliderSpan(lo, hi float32) float64 {
+	return float64(hi) - float64(lo)
+}
+
+func sliderFraction(v, lo, hi float32) float32 {
+	span := sliderSpan(lo, hi)
+	if span <= 0 {
+		return 0
+	}
+	return clamp01(float32(sliderSpan(lo, v) / span))
+}
+
+func sliderStepSize(lo, hi, step float32) float32 {
+	if step > 0 {
+		return step
+	}
+	return float32(sliderSpan(lo, hi) / 100)
+}
+
+func snapSliderValue(v, origin, lo, hi, step float32) float32 {
+	if !isFiniteFloat32(v) {
+		return lo
+	}
+	if step > 0 && v > lo && v < hi {
+		o, s := float64(origin), float64(step)
+		v = float32(o + math.Round((float64(v)-o)/s)*s)
+	}
+	return clampSliderValue(v, lo, hi)
+}
+
+func sliderPointerValueWithKnob(at, span, lo, hi, knob float32) float32 {
+	if span <= 0 {
+		return lo
+	}
+	frac := (float64(at) - float64(knob)/2) / float64(span)
+	return float32(float64(lo) + frac*sliderSpan(lo, hi))
+}
+
+func sliderAxisWithKnob(
+	local core.Point,
+	size core.Size,
+	delta core.Point,
+	vertical bool,
+	dir core.LayoutDirection,
+	knob float32,
+) (at, span, axisDelta float32) {
+	if vertical {
+		return size.Height - local.Y, size.Height - knob, -delta.Y
+	}
+	if dir == core.LayoutDirectionRightToLeft {
+		return size.Width - local.X, size.Width - knob, -delta.X
+	}
+	return local.X, size.Width - knob, delta.X
+}
+
+func sliderKeyValue(
+	ev core.KeyEvent,
+	v, lo, hi, step float32,
+	vertical bool,
+	dir core.LayoutDirection,
+) (float32, bool) {
+	if ev.Modifiers != core.ModifierNone {
+		return v, false
+	}
+	stepSz := sliderStepSize(lo, hi, step)
+	page := max(stepSz, float32(sliderSpan(lo, hi)/10))
+	key := ev.Key
+	if !vertical {
+		key = logicalHorizontalKey(key, dir)
+	}
+	switch key {
+	case core.KeyLeft, core.KeyDown:
+		return v - stepSz, true
+	case core.KeyRight, core.KeyUp:
+		return v + stepSz, true
+	case core.KeyPageDown:
+		return v - page, true
+	case core.KeyPageUp:
+		return v + page, true
+	case core.KeyHome:
+		return lo, true
+	case core.KeyEnd:
+		return hi, true
+	default:
+		return v, false
+	}
+}
+
+func parseSemanticFloat32(raw string) (float32, bool) {
+	parsed, err := strconv.ParseFloat(raw, 32)
+	if err != nil {
+		return 0, false
+	}
+	v := float32(parsed)
+	if !isFiniteFloat32(v) {
+		return 0, false
+	}
+	if v == 0 {
+		return 0, true
+	}
+	return v, true
+}
+
+func formatFloat32(v float32) string {
+	return strconv.FormatFloat(float64(sanitizeFinite(v)), 'f', -1, 32)
+}
+
+func sliderMetrics(sz core.ControlSize) (knob, cross float32) {
+	switch sz {
+	case core.ControlSizeCompact:
+		return 14, 18
+	case core.ControlSizeLarge:
+		return 18, 24
+	default:
+		return defaultSliderKnobSize, defaultSliderCrossSize
+	}
+}
+
+func buildSliderAxisStyle(vertical bool, cross float32, disabled, readOnly bool) core.Style {
+	sb := core.NewStyle().AlignItems(core.Center).FocusRing(core.FocusRingAuto)
+	if vertical {
+		sb.ColumnReverse().Width(cross).MinHeight(defaultSliderMinLength)
+	} else {
+		sb.Row().Height(cross).MinWidth(defaultSliderMinLength)
+	}
+	if disabled || readOnly {
+		sb.Cursor(core.CursorDefault)
+	} else {
+		sb.Cursor(core.CursorPointer)
+	}
+	sb.DisabledFunc(func(s *core.StyleBuilder) {
+		s.Opacity(0.5).Cursor(core.CursorDefault)
+	})
+	return sb.Build()
+}
+
+func buildSliderTrackPart(grow float32, color core.Color, vertical bool, rounded bool) core.Element {
+	if grow < 0 || !isFiniteFloat32(grow) {
+		grow = 0
+	}
+	sb := core.NewStyle().Grow(grow).Basis(0).Background(color)
+	if vertical {
+		sb.Width(defaultSliderTrackSize)
+	} else {
+		sb.Height(defaultSliderTrackSize)
+	}
+	if rounded {
+		sb.Radius(sliderPillRadius)
+	}
+	return core.IgnorePointer(core.Div().Style(sb.Build()))
+}
+
+func buildSliderThumbStyle(knob float32, border core.Color) core.Style {
+	return core.NewStyle().
+		Width(knob).Height(knob).Shrink(0).
+		Radius(sliderPillRadius).
+		Background(core.ColorKnob).
+		Border(1, border).
+		Elevation(core.ElevationRaised).
+		Build()
+}
+
+func chevronDownCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		path := core.NewPath().
+			MoveTo(w*0.24, h*0.36).
+			LineTo(w*0.50, h*0.64).
+			LineTo(w*0.76, h*0.36)
+		stroke := core.Stroke{
+			Width: max(float32(1.4), w*0.12),
+			Cap:   core.CapRound,
+			Join:  core.JoinRound,
+		}
+		p.StrokePath(path, stroke, p.TextColor().Color())
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func closeCrossCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		stroke := core.Stroke{
+			Width: max(float32(1.3), min(w, h)*0.12),
+			Cap:   core.CapRound,
+		}
+		col := p.TextColor().Color()
+		p.StrokeLine(w*0.28, h*0.28, w*0.72, h*0.72, stroke, col)
+		p.StrokeLine(w*0.72, h*0.28, w*0.28, h*0.72, stroke, col)
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func sliderOrientation(vertical bool) core.SemanticOrientation {
+	if vertical {
+		return core.OrientationVertical
+	}
+	return core.OrientationHorizontal
+}
+
+func shouldStartPrimaryDrag(ev core.PointerEvent, disabled, readOnly bool) bool {
+	return !disabled && !readOnly && ev.Primary && ev.Button == core.PointerButtonPrimary
+}

@@ -29,6 +29,33 @@ const (
 	OverlayNativeIfAvailable
 )
 
+// OverlayViewportAlign selects how an overlay is aligned inside the viewport
+// safe area instead of anchoring to a trigger element.
+type OverlayViewportAlign uint8
+
+const (
+	// OverlayViewportUnset keeps standard anchor or modal-center placement.
+	OverlayViewportUnset OverlayViewportAlign = iota
+	// OverlayViewportCenter centers the overlay in the safe viewport area.
+	OverlayViewportCenter
+	// OverlayViewportTopStart aligns to the top-start corner (top-left in LTR, top-right in RTL).
+	OverlayViewportTopStart
+	// OverlayViewportTopCenter aligns to the top edge, horizontally centered.
+	OverlayViewportTopCenter
+	// OverlayViewportTopEnd aligns to the top-end corner (top-right in LTR, top-left in RTL).
+	OverlayViewportTopEnd
+	// OverlayViewportCenterStart aligns to the start edge, vertically centered.
+	OverlayViewportCenterStart
+	// OverlayViewportCenterEnd aligns to the end edge, vertically centered.
+	OverlayViewportCenterEnd
+	// OverlayViewportBottomStart aligns to the bottom-start corner.
+	OverlayViewportBottomStart
+	// OverlayViewportBottomCenter aligns to the bottom edge, horizontally centered.
+	OverlayViewportBottomCenter
+	// OverlayViewportBottomEnd aligns to the bottom-end corner.
+	OverlayViewportBottomEnd
+)
+
 // PlacedOverlay reports the resolved placement geometry of an active overlay.
 type PlacedOverlay struct {
 	PanelRect   Rect
@@ -65,6 +92,8 @@ type OverlaySpec struct {
 	Modal         bool
 	Scrim         bool
 	SurfacePolicy OverlaySurfacePolicy
+	ViewportAlign OverlayViewportAlign
+	ViewportInset EdgeInsets
 }
 
 type overlayElement struct {
@@ -144,6 +173,10 @@ const (
 	ovRejectPassThroughConflict
 	ovRejectInvalidConsumeOutsideClick
 	ovRejectScrimRequiresModal
+	ovRejectInvalidViewportAlign
+	ovRejectInvalidViewportInset
+	ovRejectViewportAnchorConflict
+	ovRejectViewportPlacementConflict
 )
 
 type overlayDiagSig struct {
@@ -180,6 +213,8 @@ type overlaySnapshot struct {
 	modal                 bool
 	scrim                 bool
 	surfacePolicy         OverlaySurfacePolicy
+	viewportAlign         OverlayViewportAlign
+	viewportInset         EdgeInsets
 }
 
 func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
@@ -204,6 +239,8 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 		modal:                 spec.Modal,
 		scrim:                 spec.Scrim,
 		surfacePolicy:         spec.SurfacePolicy,
+		viewportAlign:         spec.ViewportAlign,
+		viewportInset:         spec.ViewportInset,
 	}
 	if spec.AnchorRect != nil {
 		snap.anchorRect = *spec.AnchorRect
@@ -248,7 +285,16 @@ func overlaySpecEqual(a, b overlaySnapshot) bool {
 		(a.onDismiss != nil) == (b.onDismiss != nil) &&
 		a.modal == b.modal &&
 		a.scrim == b.scrim &&
-		a.surfacePolicy == b.surfacePolicy
+		a.surfacePolicy == b.surfacePolicy &&
+		a.viewportAlign == b.viewportAlign &&
+		edgeInsetsBitsEqual(a.viewportInset, b.viewportInset)
+}
+
+func edgeInsetsBitsEqual(a, b EdgeInsets) bool {
+	return float32Equal(a.Top, b.Top) &&
+		float32Equal(a.Right, b.Right) &&
+		float32Equal(a.Bottom, b.Bottom) &&
+		float32Equal(a.Left, b.Left)
 }
 
 func pointBitsEqual(a, b Point) bool {
@@ -277,6 +323,10 @@ var (
 	errOverlayPassThroughConflict        = errors.New("core: pass-through overlay cannot enable Modal, FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
 	errOverlayInvalidConsumeOutsideClick = errors.New("core: ConsumeOutsideClick requires DismissOnOutsideClick or Modal")
 	errOverlayScrimRequiresModal         = errors.New("core: overlay Scrim requires Modal")
+	errOverlayInvalidViewportAlign       = errors.New("core: overlay viewport align is out of range")
+	errOverlayInvalidViewportInset       = errors.New("core: overlay viewport inset edges must be finite and non-negative")
+	errOverlayViewportAnchorConflict     = errors.New("core: overlay ViewportAlign cannot be combined with explicit anchor or position")
+	errOverlayViewportPlacementConflict  = errors.New("core: overlay ViewportAlign cannot be combined with MatchWidth, Placement, or Gap")
 	errOverlayTopologyRestart            = errors.New("core: overlay topology restart")
 )
 
@@ -322,6 +372,44 @@ func (s overlaySnapshot) passThroughConflictMask() uint64 {
 	return mask
 }
 
+func (s overlaySnapshot) viewportAnchorConflictMask() uint64 {
+	var mask uint64
+	if s.anchorNode != 0 {
+		mask |= 1 << 0
+	}
+	if s.anchorRef != nil {
+		mask |= 1 << 1
+	}
+	if s.hasAnchorRect {
+		mask |= 1 << 2
+	}
+	if s.hasPosition {
+		mask |= 1 << 3
+	}
+	return mask
+}
+
+func (s overlaySnapshot) viewportPlacementConflictMask() uint64 {
+	var mask uint64
+	if s.matchWidth {
+		mask |= 1 << 0
+	}
+	if s.placement != OverlayBelow {
+		mask |= 1 << 1
+	}
+	if s.gap != 0 {
+		mask |= 1 << 2
+	}
+	return mask
+}
+
+func isValidViewportInset(in EdgeInsets) bool {
+	return isFinite(in.Top) && in.Top >= 0 &&
+		isFinite(in.Right) && in.Right >= 0 &&
+		isFinite(in.Bottom) && in.Bottom >= 0 &&
+		isFinite(in.Left) && in.Left >= 0
+}
+
 func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 	if s.placement > OverlayBeside {
 		return overlayDiagSig{code: ovRejectInvalidPlacement, detail: uint64(s.placement)},
@@ -330,6 +418,13 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 	if s.surfacePolicy > OverlayNativeIfAvailable {
 		return overlayDiagSig{code: ovRejectInvalidSurfacePolicy, detail: uint64(s.surfacePolicy)},
 			fmt.Errorf("%w: %d", errOverlayInvalidSurfacePolicy, s.surfacePolicy)
+	}
+	if s.viewportAlign > OverlayViewportBottomEnd {
+		return overlayDiagSig{code: ovRejectInvalidViewportAlign, detail: uint64(s.viewportAlign)},
+			fmt.Errorf("%w: %d", errOverlayInvalidViewportAlign, s.viewportAlign)
+	}
+	if !isValidViewportInset(s.viewportInset) {
+		return overlayDiagSig{code: ovRejectInvalidViewportInset}, errOverlayInvalidViewportInset
 	}
 	if mask := s.deferredFieldMask(); mask != 0 {
 		return overlayDiagSig{code: ovRejectDeferredField, detail: mask},
@@ -346,6 +441,16 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 	}
 	if s.triggerRef != nil && s.triggerNode != 0 {
 		return overlayDiagSig{code: ovRejectConflictingTrigger}, errOverlayConflictingTrigger
+	}
+	if s.viewportAlign != OverlayViewportUnset {
+		if mask := s.viewportAnchorConflictMask(); mask != 0 {
+			return overlayDiagSig{code: ovRejectViewportAnchorConflict, detail: mask},
+				fmt.Errorf("%w: mask=0x%x", errOverlayViewportAnchorConflict, mask)
+		}
+		if mask := s.viewportPlacementConflictMask(); mask != 0 {
+			return overlayDiagSig{code: ovRejectViewportPlacementConflict, detail: mask},
+				fmt.Errorf("%w: mask=0x%x", errOverlayViewportPlacementConflict, mask)
+		}
 	}
 	if s.onDismiss == nil {
 		if mask := s.missingOnDismissMask(); mask != 0 {
@@ -389,13 +494,14 @@ const (
 	anchorResolved
 	anchorRootFallback
 	anchorModalViewportCenter
+	anchorViewportAlign
 	anchorDeferKnown
 	anchorDeferUnbound
 	anchorSelfRejected
 )
 
 func (k anchorKind) isResolved() bool {
-	return k == anchorResolved || k == anchorRootFallback || k == anchorModalViewportCenter
+	return k == anchorResolved || k == anchorRootFallback || k == anchorModalViewportCenter || k == anchorViewportAlign
 }
 
 type anchorGeometry struct {
@@ -420,9 +526,227 @@ func firstVisibleVisualChild(n *RenderNode) *RenderNode {
 	return nil
 }
 
-func snapOverlayCoord(v, scale float32) float32 {
+type snapBias uint8
+
+const (
+	snapStart snapBias = iota
+	snapCenter
+	snapEnd
+)
+
+type overlaySafeAxis struct {
+	safeMin     float32
+	safeMax     float32
+	layoutAvail float32
+	viewLimit   float32
+}
+
+type overlaySafeBox struct {
+	x overlaySafeAxis
+	y overlaySafeAxis
+}
+
+func safeAxisRange(viewDim, lowInset, highInset float32, physDim int, scale float32) overlaySafeAxis {
+	view := clampNonNegFloat32(viewDim)
+	if view == 0 {
+		return overlaySafeAxis{}
+	}
+	low := clampNonNegFloat32(lowInset)
+	high := clampNonNegFloat32(highInset)
+	full := overlaySafeAxis{safeMin: 0, safeMax: view, layoutAvail: view, viewLimit: view}
+	if low == 0 && high == 0 {
+		return full
+	}
+	if physDim <= 0 {
+		return full
+	}
 	s := float64(normalizeScale(scale))
-	return float32(math.Round(float64(v)*s) / s)
+	lowNeed := math.Ceil(float64(low) * s)
+	highNeed := math.Ceil(float64(high) * s)
+	if math.IsNaN(lowNeed) || math.IsInf(lowNeed, 0) ||
+		math.IsNaN(highNeed) || math.IsInf(highNeed, 0) ||
+		math.IsInf(lowNeed+highNeed, 0) ||
+		lowNeed+highNeed >= float64(physDim) {
+		return full
+	}
+	loPx := int(lowNeed)
+	hiPx := physDim - int(highNeed)
+	safeMin := max(float32(0), float32(float64(loPx)/s))
+	safeMax := min(view, float32(float64(hiPx)/s))
+	avail := safeMax - safeMin
+	// Sterbenz guarantees at most one Nextafter32 step makes safeMin+avail <= safeMax.
+	if safeMin+avail > safeMax {
+		avail = math.Nextafter32(avail, 0)
+	}
+	if !(avail > 0) {
+		return full
+	}
+	return overlaySafeAxis{safeMin: safeMin, safeMax: safeMax, layoutAvail: avail, viewLimit: view}
+}
+
+func resolveBoundSpan(lo, hi, size float32) (minP, maxP float32, ok bool) {
+	if !isFinite(lo) || !isFinite(hi) || !isFinite(size) || size < 0 || lo >= hi {
+		return 0, 0, false
+	}
+	if lo+size > hi {
+		return 0, 0, false
+	}
+	maxP = hi - size
+	if maxP+size > hi {
+		maxP = math.Nextafter32(maxP, lo)
+	}
+	if maxP < lo {
+		maxP = lo
+	}
+	return lo, maxP, true
+}
+
+func resolveTargetAxisBounds(axis overlaySafeAxis, size float32) (lo, hi float32) {
+	if _, _, ok := resolveBoundSpan(axis.safeMin, axis.safeMax, size); ok {
+		return axis.safeMin, axis.safeMax
+	}
+	return 0, axis.viewLimit
+}
+
+func targetSnapGrid(v float32, s float64, bias snapBias) int64 {
+	scaled := float64(v) * s
+	switch bias {
+	case snapStart:
+		return int64(math.Ceil(scaled))
+	case snapEnd:
+		return int64(math.Floor(scaled))
+	default:
+		return int64(math.Round(scaled))
+	}
+}
+
+func findMinValidGrid(lo, hi int64, minPos float32, s float64) (int64, bool) {
+	if lo > hi || float32(float64(hi)/s) < minPos {
+		return 0, false
+	}
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if float32(float64(mid)/s) >= minPos {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return lo, true
+}
+
+func findMaxValidGrid(lo, hi int64, maxPos, size, hiLimit float32, s float64) (int64, bool) {
+	if lo > hi {
+		return 0, false
+	}
+	if x := float32(float64(lo) / s); x > maxPos || x+size > hiLimit {
+		return 0, false
+	}
+	for lo < hi {
+		mid := lo + (hi-lo+1)/2
+		if x := float32(float64(mid) / s); x <= maxPos && x+size <= hiLimit {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	return lo, true
+}
+
+func snapAxisInBounds(pos, size float32, axis overlaySafeAxis, scale float32, bias snapBias) float32 {
+	minPos, maxPos, ok := resolveBoundSpan(axis.safeMin, axis.safeMax, size)
+	hiLimit := axis.safeMax
+	if !ok {
+		minPos, maxPos, ok = resolveBoundSpan(0, axis.viewLimit, size)
+		hiLimit = axis.viewLimit
+		if !ok {
+			return 0
+		}
+	}
+	clamped := pos
+	if !isFinite(clamped) || clamped < minPos {
+		clamped = minPos
+	} else if clamped > maxPos {
+		clamped = maxPos
+	}
+	s := float64(normalizeScale(scale))
+	const maxSafeGrid = float64(1 << 52)
+	maxScaled := float64(maxPos) * s
+	if maxScaled > maxSafeGrid || math.IsInf(maxScaled, 0) || math.IsNaN(maxScaled) {
+		return clamped
+	}
+	loRaw := int64(math.Floor(float64(minPos) * s))
+	hiRaw := int64(math.Ceil(float64(maxPos) * s))
+	loG, okLo := findMinValidGrid(loRaw, hiRaw, minPos, s)
+	hiG, okHi := findMaxValidGrid(loRaw, hiRaw, maxPos, size, hiLimit, s)
+	if !okLo || !okHi || loG > hiG {
+		return clamped
+	}
+	g0 := targetSnapGrid(clamped, s, bias)
+	if g0 < loG {
+		g0 = loG
+	} else if g0 > hiG {
+		g0 = hiG
+	}
+	return float32(float64(g0) / s)
+}
+
+func alignAxisPos(lo, hi, size float32, slot int8) (pos float32, bias snapBias) {
+	switch slot {
+	case -1:
+		return lo, snapStart
+	case 1:
+		return hi - size, snapEnd
+	default:
+		return lo + (hi-lo-size)/2, snapCenter
+	}
+}
+
+func viewportAlignSlots(align OverlayViewportAlign, rtl bool) (hSlot, vSlot int8) {
+	switch align {
+	case OverlayViewportTopStart:
+		hSlot, vSlot = -1, -1
+	case OverlayViewportTopCenter:
+		hSlot, vSlot = 0, -1
+	case OverlayViewportTopEnd:
+		hSlot, vSlot = 1, -1
+	case OverlayViewportCenterStart:
+		hSlot, vSlot = -1, 0
+	case OverlayViewportCenterEnd:
+		hSlot, vSlot = 1, 0
+	case OverlayViewportBottomStart:
+		hSlot, vSlot = -1, 1
+	case OverlayViewportBottomCenter:
+		hSlot, vSlot = 0, 1
+	case OverlayViewportBottomEnd:
+		hSlot, vSlot = 1, 1
+	default:
+		hSlot, vSlot = 0, 0
+	}
+	if rtl {
+		hSlot = -hSlot
+	}
+	return hSlot, vSlot
+}
+
+func computeViewportAlignedPlacement(
+	align OverlayViewportAlign,
+	panel Size,
+	box overlaySafeBox,
+	dir LayoutDirection,
+	scale float32,
+) Rect {
+	xLo, xHi := resolveTargetAxisBounds(box.x, panel.Width)
+	yLo, yHi := resolveTargetAxisBounds(box.y, panel.Height)
+	hSlot, vSlot := viewportAlignSlots(align, dir == LayoutDirectionRightToLeft)
+	rawX, biasX := alignAxisPos(xLo, xHi, panel.Width, hSlot)
+	rawY, biasY := alignAxisPos(yLo, yHi, panel.Height, vSlot)
+	return Rect{
+		X:      snapAxisInBounds(rawX, panel.Width, box.x, scale, biasX),
+		Y:      snapAxisInBounds(rawY, panel.Height, box.y, scale, biasY),
+		Width:  panel.Width,
+		Height: panel.Height,
+	}
 }
 
 func computeOverlayPlacement(
@@ -431,82 +755,87 @@ func computeOverlayPlacement(
 	panel Size,
 	gap float32,
 	dir LayoutDirection,
-	viewW, viewH float32,
+	box overlaySafeBox,
 	inheritBesideFlip bool,
 	scale float32,
 ) (panelRect Rect, flippedH, flippedV bool) {
 	gap = clampOverlayGap(gap)
 	rtl := dir == LayoutDirectionRightToLeft
+	xLo, xHi := resolveTargetAxisBounds(box.x, panel.Width)
+	yLo, yHi := resolveTargetAxisBounds(box.y, panel.Height)
 	var x, y float32
 	switch placement {
 	case OverlayBelow:
-		x = alignHorizontalForDir(trigger, panel.Width, viewW, rtl)
-		y, flippedV = placeVerticalWithFlip(trigger.Y+trigger.Height+gap, trigger.Y-gap-panel.Height, panel.Height, viewH, true)
+		x = alignHorizontalForDir(trigger, panel.Width, xLo, xHi, rtl)
+		y, flippedV = placeVerticalWithFlip(trigger.Y+trigger.Height+gap, trigger.Y-gap-panel.Height, panel.Height, yLo, yHi)
 	case OverlayAbove:
-		x = alignHorizontalForDir(trigger, panel.Width, viewW, rtl)
-		y, flippedV = placeVerticalWithFlip(trigger.Y-gap-panel.Height, trigger.Y+trigger.Height+gap, panel.Height, viewH, false)
+		x = alignHorizontalForDir(trigger, panel.Width, xLo, xHi, rtl)
+		y, flippedV = placeVerticalWithFlip(trigger.Y-gap-panel.Height, trigger.Y+trigger.Height+gap, panel.Height, yLo, yHi)
 	case OverlayBeside:
-		x, flippedH = placeBesideWithFlip(trigger, panel.Width, gap, viewW, rtl, inheritBesideFlip)
-		y = clampAxis(trigger.Y, panel.Height, viewH)
+		x, flippedH = placeBesideWithFlip(trigger, panel.Width, gap, xLo, xHi, rtl, inheritBesideFlip)
+		y = clampAxisInBounds(trigger.Y, panel.Height, yLo, yHi)
 	default:
-		x = alignHorizontalForDir(trigger, panel.Width, viewW, rtl)
-		y = clampAxis(trigger.Y+trigger.Height+gap, panel.Height, viewH)
+		x = alignHorizontalForDir(trigger, panel.Width, xLo, xHi, rtl)
+		y = clampAxisInBounds(trigger.Y+trigger.Height+gap, panel.Height, yLo, yHi)
 	}
-	x = snapOverlayCoord(x, scale)
-	y = snapOverlayCoord(y, scale)
+	x = snapAxisInBounds(x, panel.Width, box.x, scale, snapCenter)
+	y = snapAxisInBounds(y, panel.Height, box.y, scale, snapCenter)
 	panelRect = Rect{X: x, Y: y, Width: panel.Width, Height: panel.Height}
 	return panelRect, flippedH, flippedV
 }
 
-func alignHorizontalForDir(trigger Rect, panelW, viewW float32, rtl bool) float32 {
+func alignHorizontalForDir(trigger Rect, panelW, lo, hi float32, rtl bool) float32 {
 	x := trigger.X
 	if rtl {
 		x = trigger.X + trigger.Width - panelW
 	}
-	return clampAxis(x, panelW, viewW)
+	return clampAxisInBounds(x, panelW, lo, hi)
 }
 
-func placeVerticalWithFlip(primaryY, flipY, panelH, viewH float32, _ bool) (y float32, flipped bool) {
-	primaryFits := fitsAxis(primaryY, panelH, viewH)
-	flipFits := fitsAxis(flipY, panelH, viewH)
+func placeVerticalWithFlip(primaryY, flipY, panelH, lo, hi float32) (y float32, flipped bool) {
+	primaryFits := fitsAxisInBounds(primaryY, panelH, lo, hi)
+	flipFits := fitsAxisInBounds(flipY, panelH, lo, hi)
 	if !primaryFits && flipFits {
 		return flipY, true
 	}
-	return clampAxis(primaryY, panelH, viewH), false
+	return clampAxisInBounds(primaryY, panelH, lo, hi), false
 }
 
-func placeBesideWithFlip(trigger Rect, panelW, gap, viewW float32, rtl, inheritFlip bool) (x float32, flipped bool) {
+func placeBesideWithFlip(trigger Rect, panelW, gap, lo, hi float32, rtl, inheritFlip bool) (x float32, flipped bool) {
 	rightX := trigger.X + trigger.Width + gap
 	leftX := trigger.X - gap - panelW
 	normalX, flipX := rightX, leftX
 	if rtl {
 		normalX, flipX = leftX, rightX
 	}
-	normalFits := fitsAxis(normalX, panelW, viewW)
-	flipFits := fitsAxis(flipX, panelW, viewW)
-	if inheritFlip {
-		if flipFits {
-			return flipX, true
-		}
-		return clampAxis(normalX, panelW, viewW), false
-	}
-	if !normalFits && flipFits {
+	normalFits := fitsAxisInBounds(normalX, panelW, lo, hi)
+	flipFits := fitsAxisInBounds(flipX, panelW, lo, hi)
+	if inheritFlip && flipFits {
 		return flipX, true
 	}
-	return clampAxis(normalX, panelW, viewW), false
+	if normalFits {
+		return normalX, false
+	}
+	if flipFits {
+		return flipX, true
+	}
+	return clampAxisInBounds(normalX, panelW, lo, hi), false
 }
 
-func fitsAxis(pos, size, limit float32) bool {
-	return pos >= 0 && pos+size <= limit
+func fitsAxisInBounds(pos, size, lo, hi float32) bool {
+	return isFinite(pos) && isFinite(size) && size >= 0 && pos >= lo && pos+size <= hi
 }
 
-func clampAxis(pos, size, limit float32) float32 {
-	maxPos := max(float32(0), limit-size)
-	if pos < 0 {
+func clampAxisInBounds(pos, size, lo, hi float32) float32 {
+	minP, maxP, ok := resolveBoundSpan(lo, hi, size)
+	if !ok {
 		return 0
 	}
-	if pos > maxPos {
-		return maxPos
+	if !isFinite(pos) || pos < minP {
+		return minP
+	}
+	if pos > maxP {
+		return maxP
 	}
 	return pos
 }

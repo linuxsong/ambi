@@ -889,6 +889,38 @@ func (b *StyleBuilder) MaxHeight(v float32) *StyleBuilder {
 	return b
 }
 
+// MinWidthPercent sets the minimum width as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MinWidthPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.minW = sanitizeNonNegPercent(p)
+	s.set[0] |= sMinW
+	return b
+}
+
+// MinHeightPercent sets the minimum height as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MinHeightPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.minH = sanitizeNonNegPercent(p)
+	s.set[0] |= sMinH
+	return b
+}
+
+// MaxWidthPercent sets the maximum width as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MaxWidthPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.maxW = sanitizeNonNegPercent(p)
+	s.set[0] |= sMaxW
+	return b
+}
+
+// MaxHeightPercent sets the maximum height as a percentage (0..100) of the parent.
+func (b *StyleBuilder) MaxHeightPercent(p float32) *StyleBuilder {
+	s := b.ensureWritable()
+	s.maxH = sanitizeNonNegPercent(p)
+	s.set[0] |= sMaxH
+	return b
+}
+
 // MaxWidthNone removes any maximum width limit.
 func (b *StyleBuilder) MaxWidthNone() *StyleBuilder {
 	s := b.ensureWritable()

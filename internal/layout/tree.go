@@ -115,6 +115,12 @@ type physBorderUndoEntry struct {
 	prev Rect[int32]
 }
 
+type unroundedUndoEntry struct {
+	id            NodeID
+	prev          nodeLayout64
+	prevCollapsed bool
+}
+
 // PhysRect holds a node's snapped viewport-relative border-box edges in
 // integer physical pixels.
 type PhysRect struct {
@@ -387,9 +393,10 @@ type Tree struct {
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
 	physBorders []Rect[int32]
-	// physBorderUndo records modified physBorders entries for the current
-	// Compute so a panic rolls them back in O(dirty) without copying the table.
+	// physBorderUndo and unroundedUndo record modified entries for the current
+	// Compute so a panic rolls them back in O(dirty) without copying tables.
 	physBorderUndo []physBorderUndoEntry
+	unroundedUndo  []unroundedUndoEntry
 
 	// Changed nodes awaiting revalidation, and per-depth work lists.
 	pending []NodeID
@@ -1120,6 +1127,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 
 	t.activeRoundingScale = opts.RoundingScale
 	t.physBorderUndo = t.physBorderUndo[:0]
+	t.unroundedUndo = t.unroundedUndo[:0]
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
@@ -1132,6 +1140,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.activeRoundingScale = 0
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
+			t.unroundedUndo = t.unroundedUndo[:0]
 			return
 		}
 		for _, u := range slices.Backward(t.physBorderUndo) {
@@ -1140,6 +1149,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 			}
 		}
 		t.physBorderUndo = t.physBorderUndo[:0]
+		for i := len(t.unroundedUndo) - 1; i >= 0; i-- {
+			u := &t.unroundedUndo[i]
+			if int(u.id) < len(t.nodes) {
+				n := &t.nodes[u.id]
+				n.unrounded = u.prev
+				n.unroundedCollapsed = u.prevCollapsed
+			}
+		}
+		t.unroundedUndo = t.unroundedUndo[:0]
 		t.dropRootState(root)
 		for d := range t.byDepth {
 			for _, id := range t.byDepth[d] {
@@ -1432,12 +1450,18 @@ func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	if t.roundAll {
+		if !t.checkActive() {
+			t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
+		}
 		// The next rounding pass visits every node anyway.
 		n.unrounded = *l
 		return
 	}
 	if nodeLayout64BitEq(&n.unrounded, l) {
 		return
+	}
+	if !t.checkActive() {
+		t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
 	}
 	n.unrounded = *l
 	t.markLayoutChanged(id)
@@ -1447,11 +1471,17 @@ func (t *Tree) setUnroundedCollapsed(id NodeID, collapsed bool) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
 	if t.roundAll {
+		if !t.checkActive() {
+			t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
+		}
 		n.unroundedCollapsed = collapsed
 		return
 	}
 	if n.unroundedCollapsed == collapsed {
 		return
+	}
+	if !t.checkActive() {
+		t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{id: id, prev: n.unrounded, prevCollapsed: n.unroundedCollapsed})
 	}
 	n.unroundedCollapsed = collapsed
 	t.markLayoutChanged(id)

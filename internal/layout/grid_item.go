@@ -184,7 +184,7 @@ func (it *gridItem) gridAreaSize(
 	axisTracks []gridTrack,
 	otherAxisTracks []gridTrack,
 	availableSpace Size[optF64],
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
 	effScale float64,
 ) Size[optF64] {
 	size := sizeNone
@@ -214,7 +214,7 @@ func (it *gridItem) gridAreaSize(
 	parentOtherSpace := availableSpace.getAbstract(other)
 	for i := olo; i < ohi; i++ {
 		tr := &otherAxisTracks[i]
-		est := getTrackSizeEstimate(tr, parentOtherSpace)
+		est := estimateMode.estimate(tr, parentOtherSpace, effScale)
 		if est.isNone() {
 			otherKnown = false
 			break
@@ -233,13 +233,13 @@ func (it *gridItem) gridAreaSizeCached(
 	axisTracks []gridTrack,
 	otherAxisTracks []gridTrack,
 	availableSpace Size[optF64],
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
 	effScale float64,
 ) Size[optF64] {
 	if it.hasGridAreaSizeCache {
 		return it.gridAreaSizeCache
 	}
-	sz := it.gridAreaSize(axis, axisTracks, otherAxisTracks, availableSpace, getTrackSizeEstimate, effScale)
+	sz := it.gridAreaSize(axis, axisTracks, otherAxisTracks, availableSpace, estimateMode, effScale)
 	it.gridAreaSizeCache = sz
 	it.hasGridAreaSizeCache = true
 	return sz

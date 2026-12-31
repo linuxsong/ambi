@@ -242,8 +242,8 @@ func TestGridSteadyStateAllocs(t *testing.T) {
 	allocs100 := measure(100)
 	allocs500 := measure(500)
 	t.Logf("steady-state grid allocs/op: 100 rows = %.1f, 500 rows = %.1f", allocs100, allocs500)
-	if allocs500 > allocs100+2 {
-		t.Fatalf("steady-state grid allocs grew with row count: 100 rows=%.1f, 500 rows=%.1f", allocs100, allocs500)
+	if allocs100 != 0 || allocs500 != 0 {
+		t.Fatalf("steady-state grid Compute allocated: 100 rows=%.1f, 500 rows=%.1f, want 0", allocs100, allocs500)
 	}
 }
 

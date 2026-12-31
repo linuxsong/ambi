@@ -209,25 +209,88 @@ func TestFloat64SolverLarge20MSizesNoOverflow(t *testing.T) {
 
 func TestFloat64SolverExtremeAspectRatioNoInfNaN(t *testing.T) {
 	t.Parallel()
-	for _, scale := range []float32{0, 1.5, 2.0} {
+	checkNodeFinite := func(t *testing.T, label string, tree *Tree, id NodeID) {
+		t.Helper()
+		l := tree.Layout(id)
+		u := tree.nodes[id].unrounded.size
+		if !isFinite(l.Size.Width) || !isFinite(l.Size.Height) || l.Size.Width < 0 || l.Size.Height < 0 ||
+			!isFinite64(u.Width) || !isFinite64(u.Height) || u.Width < 0 || u.Height < 0 {
+			t.Fatalf("%s invalid size layout=%+v unrounded=%+v", label, l.Size, u)
+		}
+	}
+
+	for _, scale := range []float32{0, 1e-7, 0.25, 0.5, 1.5, 2.0} {
 		for _, tc := range []struct {
 			name string
 			edit func(*Style)
 		}{
 			{"1e20_div_1e-25", func(s *Style) { s.Size.Width = Length(1e20); s.AspectRatio = 1e-25 }},
 			{"1e20_mul_1e25", func(s *Style) { s.Size.Height = Length(1e20); s.AspectRatio = 1e25 }},
+			{"1e20_ratio_2e-19", func(s *Style) { s.Size.Width = Length(1e20); s.AspectRatio = 2e-19 }},
+			{"2e38_ratio_0.5", func(s *Style) { s.Size.Width = Length(2e38); s.AspectRatio = 0.5 }},
+			{"1e20_ratio_5e18", func(s *Style) { s.Size.Height = Length(1e20); s.AspectRatio = 5e18 }},
+		} {
+			for _, display := range []Display{DisplayFlex, DisplayGrid} {
+				tree := NewTree()
+				s := DefaultStyle()
+				tc.edit(&s)
+				leaf := tree.NewLeaf(s, MeasureFunc(func(known Size[float32], avail Size[AvailableSpace]) Size[float32] {
+					if !isFinite(known.Width) && !math.IsNaN(float64(known.Width)) {
+						t.Fatalf("%s scale=%v display=%v non-finite Measure known.Width=%v", tc.name, scale, display, known.Width)
+					}
+					if !isFinite(known.Height) && !math.IsNaN(float64(known.Height)) {
+						t.Fatalf("%s scale=%v display=%v non-finite Measure known.Height=%v", tc.name, scale, display, known.Height)
+					}
+					if avail.Width.Kind == AvailableDefinite && !isFinite(avail.Width.Value) {
+						t.Fatalf("%s scale=%v display=%v non-finite Measure avail.Width=%v", tc.name, scale, display, avail.Width.Value)
+					}
+					if avail.Height.Kind == AvailableDefinite && !isFinite(avail.Height.Value) {
+						t.Fatalf("%s scale=%v display=%v non-finite Measure avail.Height=%v", tc.name, scale, display, avail.Height.Value)
+					}
+					return Size[float32]{Width: 10, Height: 10}
+				}))
+				rootStyle := DefaultStyle()
+				rootStyle.Display = display
+				root := tree.NewNode(rootStyle, leaf)
+				mustCompute(t, tree, root, maxContentAvailable(), Options{RoundingScale: scale})
+				checkNodeFinite(t, tc.name+"/leaf", tree, leaf)
+				checkNodeFinite(t, tc.name+"/root", tree, root)
+			}
+		}
+
+		// Flex Row, Flex Column, and FlexWrapWrap + AlignSelfStretch direct aspect-ratio transfer.
+		for _, fc := range []struct {
+			name string
+			dir  FlexDirection
+			wrap FlexWrap
+			edit func(*Style)
+		}{
+			{"row_height_ratio", FlexDirectionRow, FlexNoWrap, func(s *Style) {
+				s.Size.Height = Length(1e20)
+				s.AspectRatio = 5e18
+			}},
+			{"col_width_ratio", FlexDirectionColumn, FlexNoWrap, func(s *Style) {
+				s.Size.Width = Length(1e20)
+				s.AspectRatio = 2e-19
+			}},
+			{"wrap_stretch_ratio", FlexDirectionRow, FlexWrapWrap, func(s *Style) {
+				s.AlignSelf = AlignSelfStretch
+				s.AspectRatio = 5e18
+			}},
 		} {
 			tree := NewTree()
-			s := DefaultStyle()
-			tc.edit(&s)
-			leaf := tree.NewLeaf(s, nil)
-			mustCompute(t, tree, leaf, maxContentAvailable(), Options{RoundingScale: scale})
-			l := tree.Layout(leaf)
-			u := tree.nodes[leaf].unrounded.size
-			if !isFinite(l.Size.Width) || !isFinite(l.Size.Height) || l.Size.Width < 0 || l.Size.Height < 0 ||
-				!isFinite64(u.Width) || !isFinite64(u.Height) || u.Width < 0 || u.Height < 0 {
-				t.Fatalf("%s scale=%v invalid size layout=%+v unrounded=%+v", tc.name, scale, l.Size, u)
+			cs := DefaultStyle()
+			fc.edit(&cs)
+			child := tree.NewLeaf(cs, nil)
+			rs := DefaultStyle()
+			rs.FlexDirection = fc.dir
+			rs.FlexWrap = fc.wrap
+			if fc.wrap == FlexWrapWrap {
+				rs.Size = lengthSize(1e20, 1e20)
 			}
+			root := tree.NewNode(rs, child)
+			mustCompute(t, tree, root, definiteAvailable(1e20, 1e20), Options{RoundingScale: scale})
+			checkNodeFinite(t, fc.name, tree, child)
 		}
 	}
 }
@@ -241,30 +304,38 @@ func TestFloat64LeafMemoHighPrecisionKnownIsolation(t *testing.T) {
 		t.Fatalf("test precondition failed: w1=%v w2=%v f32=(%v,%v)", w1, w2, float32(w1), float32(w2))
 	}
 
-	for _, sizing := range []LeafSizing{LeafSizingGeneral, LeafSizingConstant, LeafSizingHeightForWidth} {
-		tree := NewTree()
-		calls := 0
-		leaf := &canonicalRecordLeaf{
-			sizing: sizing,
-			fn: func(Size[float32], Size[AvailableSpace]) Size[float32] {
-				calls++
-				return Size[float32]{Width: 40, Height: 25}
-			},
-		}
-		id := tree.NewLeaf(DefaultStyle(), leaf)
-		avail := Size[availableSpace64]{Width: maxContent64(), Height: maxContent64()}
+	for _, scale := range []float32{0, 1.25, 1.5, 1.75} {
+		for _, sizing := range []LeafSizing{LeafSizingGeneral, LeafSizingConstant, LeafSizingHeightForWidth} {
+			tree := NewTree()
+			tree.activeRoundingScale = scale
+			calls := 0
+			leaf := &canonicalRecordLeaf{
+				sizing: sizing,
+				fn: func(Size[float32], Size[AvailableSpace]) Size[float32] {
+					calls++
+					return Size[float32]{Width: 40, Height: 25}
+				},
+			}
+			id := tree.NewLeaf(DefaultStyle(), leaf)
+			avail := Size[availableSpace64]{Width: maxContent64(), Height: maxContent64()}
 
-		got1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(w1), Height: none}, avail)
-		got2 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(w2), Height: none}, avail)
-		if !f64BitEq(got1.Width, w1) || !f64BitEq(got2.Width, w2) {
-			t.Fatalf("sizing=%v high-precision known polluted: got1=%.17g (want %.17g), got2=%.17g (want %.17g)",
-				sizing, got1.Width, w1, got2.Width, w2)
-		}
-		if got1.Height != 25 || got2.Height != 25 {
-			t.Fatalf("sizing=%v heights=(%v, %v), want (25, 25)", sizing, got1.Height, got2.Height)
-		}
-		if !layoutCheckEnabled && calls != 1 {
-			t.Fatalf("sizing=%v expected 1 Measure call on cache hit, got %d", sizing, calls)
+			got1 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(w1), Height: none}, avail)
+			got2 := tree.measureLeaf(id, &tree.nodes[id], Size[optF64]{Width: some(w2), Height: none}, avail)
+			tree.activeRoundingScale = 0
+			wantH := float64(25)
+			if scale > 0 {
+				wantH *= float64(scale)
+			}
+			if !f64BitEq(got1.Width, w1) || !f64BitEq(got2.Width, w2) {
+				t.Fatalf("scale=%v sizing=%v high-precision known polluted: got1=%.17g (want %.17g), got2=%.17g (want %.17g)",
+					scale, sizing, got1.Width, w1, got2.Width, w2)
+			}
+			if got1.Height != wantH || got2.Height != wantH {
+				t.Fatalf("scale=%v sizing=%v heights=(%v, %v), want %v", scale, sizing, got1.Height, got2.Height, wantH)
+			}
+			if !layoutCheckEnabled && calls != 1 {
+				t.Fatalf("scale=%v sizing=%v expected 1 Measure call on cache hit, got %d", scale, sizing, calls)
+			}
 		}
 	}
 }
@@ -359,6 +430,33 @@ func TestFloat64PercentResolutionBranches(t *testing.T) {
 	if got := MaxTrackFitContentPercentFunc(15).fitContentLimit(some(200), 1); got != some(30) {
 		t.Fatalf("MaxTrackFitContentPercentFunc(15).fitContentLimit(200) = %v, want 30", got)
 	}
+	if got := Percent(100).maybeResolve(some(10.0/3.0), 1.5); got != some(10.0/3.0) {
+		t.Fatalf("Percent(100).maybeResolve(10/3) = %.17g, want %.17g", got, 10.0/3.0)
+	}
+	if got := Percent(-25).maybeResolve(some(80), 1.5); got != some(-20) {
+		t.Fatalf("Percent(-25).maybeResolve(80, 1.5) = %v, want -20", got)
+	}
+	if got := Percent(50).maybeResolve(some(100), 1.5); got != some(50) {
+		t.Fatalf("Percent(50).maybeResolve(100, 1.5) must not re-multiply effScale: got %v, want 50", got)
+	}
+	if got := MinTrackPercentFunc(100).definiteValue(some(10.0/3.0), 1.5); got != some(10.0/3.0) {
+		t.Fatalf("MinTrackPercentFunc(100) = %.17g, want %.17g", got, 10.0/3.0)
+	}
+	if got := MaxTrackPercentFunc(100).definiteValue(some(10.0/3.0), 1.5); got != some(10.0/3.0) {
+		t.Fatalf("MaxTrackPercentFunc(100) = %.17g, want %.17g", got, 10.0/3.0)
+	}
+	if got := MaxTrackFitContentPercentFunc(100).fitContentLimit(some(10.0/3.0), 1.5); got != some(10.0/3.0) {
+		t.Fatalf("MaxTrackFitContentPercentFunc(100) = %.17g, want %.17g", got, 10.0/3.0)
+	}
+	if got := MinTrackPercentFunc(25).definiteValue(none, 1); !got.isNone() {
+		t.Fatalf("MinTrackPercentFunc(25)(none) = %v, want none", got)
+	}
+	if got := MaxTrackPercentFunc(40).definiteValue(none, 1); !got.isNone() {
+		t.Fatalf("MaxTrackPercentFunc(40)(none) = %v, want none", got)
+	}
+	if got := MaxTrackFitContentPercentFunc(15).fitContentLimit(none, 1); !got.isNone() {
+		t.Fatalf("MaxTrackFitContentPercentFunc(15)(none) = %v, want none", got)
+	}
 	if got := Percent(20).maybeResolve(none, 1); !got.isNone() {
 		t.Fatalf("Percent(20).maybeResolve(none) = %v, want none", got)
 	}
@@ -409,6 +507,264 @@ func TestFloat64SolverZeroAllocsSteadyState(t *testing.T) {
 		}
 	}); allocs != 0 {
 		t.Fatalf("scale=1.5 steady Compute allocated %v/op, want 0", allocs)
+	}
+
+	// Grid alternating widths (miss cache & run first-pass track sizing) = 0 allocs.
+	for _, scale := range []float32{0, 1.5} {
+		gt := NewTree()
+		gs := DefaultStyle()
+		gs.Display = DisplayGrid
+		gs.GridTemplateColumns = NewGridTemplateTracks(
+			GridTemplateSingle(TrackLength(120)),
+			GridTemplateSingle(TrackFlex(1)),
+		)
+		gs.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
+		var gChildren []NodeID
+		for i := range 20 {
+			lbl := gt.NewLeaf(DefaultStyle(), fixedMeasure(40, 20))
+			fld := gt.NewLeaf(DefaultStyle(), fixedMeasure(80, 20))
+			_ = i
+			gChildren = append(gChildren, lbl, fld)
+		}
+		gRoot := gt.NewNode(gs, gChildren...)
+		for i := range 4 {
+			mustCompute(t, gt, gRoot, definiteAvailable(600+float32(i&1)*20, 400), Options{RoundingScale: scale})
+		}
+		step := 0
+		if allocs := testing.AllocsPerRun(40, func() {
+			step++
+			if err := gt.Compute(gRoot, definiteAvailable(600+float32(step&1)*20, 400), Options{RoundingScale: scale}); err != nil {
+				t.Fatal(err)
+			}
+		}); allocs != 0 {
+			t.Fatalf("grid scale=%v steady alternating Compute allocated %v/op, want 0", scale, allocs)
+		}
+	}
+}
+
+func TestFloat64SolverLogicalEdgeDiffLargeOriginsAndScrollbar(t *testing.T) {
+	t.Parallel()
+	for _, origin := range []float32{8_500_007, -8_500_007} {
+		tree := NewTree()
+		s := DefaultStyle()
+		s.BoxSizing = BorderBox
+		s.Border.Left = Length(0.25) // Q5=A yields 1 phys px at both 1.5x and 3.0x
+		s.Size = lengthSize(0, 10)
+		root := tree.NewLeaf(s, nil)
+		mustCompute(t, tree, root, definiteAvailable(100, 100), Options{
+			RoundingScale:  1.75,
+			RoundingOrigin: Point[float32]{X: origin},
+		})
+		l := tree.Layout(root)
+		want := float32(1.0 / 1.75)
+		if l.Size.Width != want || l.Border.Left != want {
+			t.Fatalf("origin=%v scale=1.75: Size.Width=%v Border.Left=%v, want %v", origin, l.Size.Width, l.Border.Left, want)
+		}
+	}
+	for _, tc := range []struct {
+		scale  float32
+		origin float32
+	}{
+		{1.5, 10_000_000}, // cumX=15_000_000 -> end=15_000_001
+		{3.0, 4_194_304},  // cumX=12_582_912 -> end=12_582_913
+	} {
+		tree := NewTree()
+		s := DefaultStyle()
+		s.BoxSizing = BorderBox
+		s.Border.Left = Length(0.25) // Q5=A yields 1 phys px at both 1.5x and 3.0x
+		s.Size = lengthSize(0, 10)
+		root := tree.NewLeaf(s, nil)
+		mustCompute(t, tree, root, definiteAvailable(100, 100), Options{
+			RoundingScale:  tc.scale,
+			RoundingOrigin: Point[float32]{X: tc.origin},
+		})
+		want := float32(1.0 / float64(tc.scale))
+		if got := tree.Layout(root).Border.Left; got != want {
+			t.Fatalf("scale=%v origin=%v Border.Left=%v, want %v", tc.scale, tc.origin, got, want)
+		}
+	}
+
+	// Large ScrollbarWidth must not overflow +Inf or lose precision past 2^23.
+	tInf := NewTree()
+	sInf := DefaultStyle()
+	sInf.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	sInf.ScrollbarWidth = 2e38
+	sInf.Size = lengthSize(100, 100)
+	rInf := tInf.NewLeaf(sInf, nil)
+	mustCompute(t, tInf, rInf, definiteAvailable(200, 200), Options{RoundingScale: 2})
+	if sb := tInf.Layout(rInf).Scrollbar; !isFinite(sb.Width) || !isFinite(sb.Height) {
+		t.Fatalf("overflowed Scrollbar=%+v", sb)
+	}
+
+	tPrec := NewTree()
+	sPrec := DefaultStyle()
+	sPrec.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	sPrec.ScrollbarWidth = 2e7
+	sPrec.Size = lengthSize(100, 100)
+	rPrec := tPrec.NewLeaf(sPrec, nil)
+	mustCompute(t, tPrec, rPrec, definiteAvailable(200, 200), Options{RoundingScale: 1.5})
+	if sb := tPrec.Layout(rPrec).Scrollbar; sb.Width != 2e7 || sb.Height != 2e7 {
+		t.Fatalf("scale=1.5 ScrollbarWidth=2e7 got %+v, want 2e7", sb)
+	}
+
+	// Sub-1 scale where <2^23 physical span collapses when divided into float32
+	// must trigger logicalEdgeDiff's diff==0 fallback.
+	if got := logicalEdgeDiff(1000, 1001, 5e-5, float32(5e-5)); got != float32(1.0/5e-5) {
+		t.Fatalf("logicalEdgeDiff(1000, 1001, 5e-5) = %v, want %v", got, float32(1.0/5e-5))
+	}
+}
+
+func TestFloat64SolverExactPercentFitAndToleranceBoundaries(t *testing.T) {
+	t.Parallel()
+
+	// 1. Percent(100) + Length(0) in 3-column wrapped container (width=10): single line.
+	for _, scale := range []float32{0, 1, 1.5} {
+		tree := NewTree()
+		rs := DefaultStyle()
+		rs.FlexWrap = FlexWrapWrap
+		rs.Size = lengthSize(10, 40)
+		var outerItems []NodeID
+		for range 3 {
+			col := DefaultStyle()
+			col.FlexGrow = 1
+			col.FlexBasis = Length(0)
+			inner1 := DefaultStyle()
+			inner1.Size = Size[Dimension]{Width: Percent(100), Height: Length(10)}
+			inner1.FlexShrink = 0
+			inner2 := DefaultStyle()
+			inner2.Size = Size[Dimension]{Width: Length(0), Height: Length(10)}
+			inner2.FlexShrink = 0
+			row := DefaultStyle()
+			row.FlexWrap = FlexWrapWrap
+			outerItems = append(outerItems, tree.NewNode(col,
+				tree.NewNode(row, tree.NewLeaf(inner1, nil), tree.NewLeaf(inner2, nil)),
+			))
+		}
+		root := tree.NewNode(rs, outerItems...)
+		mustCompute(t, tree, root, definiteAvailable(10, 40), Options{RoundingScale: scale})
+		for _, colID := range outerItems {
+			rowID := tree.nodes[colID].children[0]
+			for _, leafID := range tree.nodes[rowID].children {
+				if y := tree.Layout(leafID).Location.Y; y != 0 {
+					t.Fatalf("scale=%v Percent(100)+Length(0) wrapped to Y=%v", scale, y)
+				}
+			}
+		}
+	}
+
+	// 2. Flex exact fit vs +1 ULP on last item: 81px 10*10% and 7px 25*4%.
+	for _, tc := range []struct {
+		name  string
+		width float32
+		count int
+		pct   float32
+	}{
+		{"81_10x10pct", 81, 10, 10},
+		{"7_25x4pct", 7, 25, 4},
+	} {
+		for _, scale := range []float32{0, 1, 1.5} {
+			runFlex := func(bumpLastULP bool) float32 {
+				tree := NewTree()
+				rs := DefaultStyle()
+				rs.FlexWrap = FlexWrapWrap
+				rs.Size = lengthSize(tc.width, 40)
+				items := make([]NodeID, tc.count)
+				for i := range items {
+					s := DefaultStyle()
+					wPct := tc.pct
+					if bumpLastULP && i == tc.count-1 {
+						wPct = math.Nextafter32(wPct, posInf32)
+					}
+					s.Size = Size[Dimension]{Width: Percent(wPct), Height: Length(10)}
+					s.FlexShrink = 0
+					items[i] = tree.NewLeaf(s, nil)
+				}
+				root := tree.NewNode(rs, items...)
+				mustCompute(t, tree, root, definiteAvailable(tc.width, 40), Options{RoundingScale: scale})
+				return tree.Layout(items[tc.count-1]).Location.Y
+			}
+			if y := runFlex(false); y != 0 {
+				t.Fatalf("%s scale=%v exact fit wrapped to Y=%v", tc.name, scale, y)
+			}
+			if y := runFlex(true); y == 0 {
+				t.Fatalf("%s scale=%v +1 ULP overflow failed to wrap", tc.name, scale)
+			}
+		}
+	}
+
+	// 3. Grid 13012 (99.984375% + auto-fill(0.0078125%)) exact 3 cols; +1 ULP -> 2 cols.
+	for _, scale := range []float32{0, 1, 1.5, 1.75} {
+		runGrid13012 := func(bumpULP bool) int {
+			tree := NewTree()
+			repPct := float32(0.0078125)
+			if bumpULP {
+				repPct = math.Nextafter32(repPct, posInf32)
+			}
+			gs := DefaultStyle()
+			gs.Display = DisplayGrid
+			gs.Size = lengthSize(13012, 40)
+			gs.GridTemplateColumns = NewGridTemplateTracks(
+				GridTemplateSingle(TrackPercent(99.984375)),
+				GridTemplateRepeat(RepeatAutoFill(), TrackPercent(repPct)),
+			)
+			gs.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(10)), GridTemplateSingle(TrackLength(10)))
+			kids := make([]NodeID, 3)
+			for i := range kids {
+				s := DefaultStyle()
+				s.Size.Height = Length(10)
+				kids[i] = tree.NewLeaf(s, nil)
+			}
+			root := tree.NewNode(gs, kids...)
+			mustCompute(t, tree, root, definiteAvailable(13012, 40), Options{RoundingScale: scale})
+			cols := 0
+			for _, id := range kids {
+				if tree.Layout(id).Location.Y == 0 {
+					cols++
+				}
+			}
+			return cols
+		}
+		if got := runGrid13012(false); got != 3 {
+			t.Fatalf("grid 13012 scale=%v got %d cols, want 3", scale, got)
+		}
+		if got := runGrid13012(true); got != 2 {
+			t.Fatalf("grid 13012 +1 ULP scale=%v got %d cols, want 2", scale, got)
+		}
+	}
+
+	// 4. Grid 90010 (90 * 1% + auto-fill(1px)) exact 9001 auto-fill repetitions; +1 ULP -> 9000.
+	runGrid90010 := func(bumpULP bool) uint16 {
+		gs := DefaultStyle()
+		gs.Display = DisplayGrid
+		tracks := make([]GridTemplateComponent, 0, 91)
+		for range 90 {
+			tracks = append(tracks, GridTemplateSingle(TrackPercent(1)))
+		}
+		repLen := float32(1)
+		if bumpULP {
+			repLen = math.Nextafter32(repLen, posInf32)
+		}
+		tracks = append(tracks, GridTemplateRepeat(RepeatAutoFill(), TrackLength(repLen)))
+		gs.GridTemplateColumns = NewGridTemplateTracks(tracks...)
+		reps, _ := computeExplicitGridSizeInAxis(&gs, some(90010), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1)
+		return reps
+	}
+	if got := runGrid90010(false); got != 9001 {
+		t.Fatalf("grid 90010 exact reps = %d, want 9001", got)
+	}
+	if got := runGrid90010(true); got != 9000 {
+		t.Fatalf("grid 90010 +1 ULP reps = %d, want 9000", got)
+	}
+
+	// 5. Exercise autoRepeatMinDoOverflow under refineAutoRepeatCount.
+	minStyle := DefaultStyle()
+	minStyle.Display = DisplayGrid
+	minStyle.GridTemplateColumns = NewGridTemplateTracks(
+		GridTemplateSingle(TrackPercent(60)),
+		GridTemplateRepeat(RepeatAutoFill(), TrackPercent(20)),
+	)
+	if minReps, _ := computeExplicitGridSizeInAxis(&minStyle, some(150), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1); minReps != 2 {
+		t.Fatalf("autoRepeatMinDoOverflow exact reps = %d, want 2", minReps)
 	}
 }
 

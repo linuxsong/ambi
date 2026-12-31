@@ -120,9 +120,14 @@ func computeExplicitGridSizeInAxis(
 	}
 
 	repTrackCount := uint16(min(autoRepeatTrackCount, math.MaxUint16))
+	var remainingTracks uint32
+	if uint32(maxGridTracks) > autoRepeatInsertionPoint {
+		remainingTracks = uint32(maxGridTracks) - autoRepeatInsertionPoint
+	}
+	maxReps := (remainingTracks + uint32(repTrackCount) - 1) / uint32(repTrackCount)
 	var numRepetitions uint32 = 1
 
-	if autoFitContainerSize.isSome() {
+	if autoFitContainerSize.isSome() && remainingTracks > 0 {
 		innerSize := float64(autoFitContainerSize)
 		parentSize := some(innerSize)
 
@@ -156,33 +161,33 @@ func computeExplicitGridSizeInAxis(
 			gapCount--
 		}
 		firstUsed := nonRepeatingUsed + perRepetitionUsed + float64(gapCount)*gapSize
+		perRepGapSpace := float64(repTrackCount) * gapSize
+		perRepTotalSpace := perRepetitionUsed + perRepGapSpace
 		if firstUsed > innerSize {
 			numRepetitions = 1
 		} else {
-			perRepGapSpace := float64(repTrackCount) * gapSize
-			perRepTotalSpace := perRepetitionUsed + perRepGapSpace
 			numFit := (innerSize - firstUsed) / perRepTotalSpace
-			// Guard against 1-2 ULP float64 rounding artifacts (e.g. 153 * 10/100
-			// yielding numFit = 8.9999999999999982) so auto-repeat counts stay
-			// invariant across DPI scales without masking real subpixel overflow.
-			const repeatULPEpsilon = 1e-12
 			if strategy == autoRepeatMaxDoNotOverflow {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit+repeatULPEpsilon)), 1)
+				numRepetitions = satAddUint32(satFloatToUint32(math.Floor(numFit)), 1)
 			} else {
-				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit-repeatULPEpsilon)), 1)
+				numRepetitions = satAddUint32(satFloatToUint32(math.Ceil(numFit)), 1)
 			}
+		}
+		if numRepetitions > maxReps {
+			numRepetitions = maxReps
+		}
+		if innerSize > 0 && isFinite64(innerSize) && perRepTotalSpace > 0 && isFinite64(perRepTotalSpace) {
+			numRepetitions = refineAutoRepeatCount(
+				strategy, numRepetitions, maxReps, innerSize,
+				nonRepeatingUsed, perRepetitionUsed, gapSize, nonAutoTrackCount, repTrackCount,
+			)
 		}
 	}
 
-	var remainingTracks uint32
-	if uint32(maxGridTracks) > autoRepeatInsertionPoint {
-		remainingTracks = uint32(maxGridTracks) - autoRepeatInsertionPoint
-	}
 	var clampedReps uint16
 	if remainingTracks == 0 {
 		clampedReps = 0
 	} else {
-		maxReps := (remainingTracks + uint32(repTrackCount) - 1) / uint32(repTrackCount)
 		if numRepetitions < 1 {
 			numRepetitions = 1
 		} else if numRepetitions > maxReps {
@@ -193,6 +198,42 @@ func computeExplicitGridSizeInAxis(
 
 	totalExplicit := min(uint32(nonAutoTrackCount)+uint32(repTrackCount)*uint32(clampedReps), uint32(maxGridTracks))
 	return clampedReps, uint16(totalExplicit)
+}
+
+func refineAutoRepeatCount(
+	strategy autoRepeatStrategy,
+	reps, maxReps uint32,
+	innerSize, nonRepeatingUsed, perRepetitionUsed, gapSize float64,
+	nonAutoTrackCount, repTrackCount uint16,
+) uint32 {
+	totalFor := func(r uint32) float64 {
+		tracks := uint64(nonAutoTrackCount) + uint64(r)*uint64(repTrackCount)
+		var gaps uint64
+		if tracks > 0 {
+			gaps = tracks - 1
+		}
+		return nonRepeatingUsed + float64(r)*perRepetitionUsed + float64(gaps)*gapSize
+	}
+	tolFor := func(r uint32) float64 {
+		tracks := max(uint64(1), uint64(nonAutoTrackCount)+uint64(r)*uint64(repTrackCount))
+		return float64(tracks) * 4e-15 * innerSize
+	}
+	if strategy == autoRepeatMaxDoNotOverflow {
+		if reps < maxReps && totalFor(reps+1) <= innerSize+tolFor(reps+1) {
+			return reps + 1
+		}
+		if reps > 1 && totalFor(reps) > innerSize+tolFor(reps) {
+			return reps - 1
+		}
+		return reps
+	}
+	if reps > 1 && totalFor(reps-1) >= innerSize-tolFor(reps-1) {
+		return reps - 1
+	}
+	if reps < maxReps && totalFor(reps) < innerSize-tolFor(reps) {
+		return reps + 1
+	}
+	return reps
 }
 
 func initializeGridTracks(

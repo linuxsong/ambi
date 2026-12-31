@@ -775,14 +775,12 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 
 			// B. If the item has an aspect ratio and a definite cross size,
 			// the flex base size is that cross size transferred through the
-			// aspect ratio (and is therefore definite).
+			// aspect ratio (and is therefore definite), provided it stays finite
+			// in logical float32 range.
 			if childCrossSizeIsDefinite {
-				if cross := childKnownDimensions.cross(dir); child.aspectRatio.isSome() && cross.isSome() {
+				if transferred := transferMainViaAspectRatio(childKnownDimensions.cross(dir), child.aspectRatio, dir.isRow(), effScale); transferred.isSome() {
 					child.flexBasisIsDefinite = true
-					if dir.isRow() {
-						return float64(cross) * float64(child.aspectRatio)
-					}
-					return float64(cross) / float64(child.aspectRatio)
+					return float64(transferred)
 				}
 			}
 
@@ -948,6 +946,7 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 
 	limit := mainAxisAvailableSpace.Value
 	mainAxisGap := constants.gap.main(dir)
+	finiteLimit := limit > 0 && isFinite64(limit)
 	for len(flexItems) > 0 {
 		// Find the index of the first item in the next line (or the end).
 		var lineLength float64
@@ -959,7 +958,11 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 				gapContribution = 0
 			}
 			lineLength += flexItems[idx].hypotheticalOuterSize.main(dir) + gapContribution
-			if lineLength > limit && idx != 0 {
+			wrapLimit := limit
+			if finiteLimit {
+				wrapLimit = limit + float64(idx+1)*4e-15*limit
+			}
+			if lineLength > wrapLimit && idx != 0 {
 				index = idx
 				break
 			}
@@ -968,6 +971,22 @@ func collectFlexLines(constants *algoConstants, availableSpace Size[availableSpa
 		flexItems = flexItems[index:]
 	}
 	return lines
+}
+
+func transferMainViaAspectRatio(cross, ratio optF64, isRow bool, effScale float64) optF64 {
+	if cross.isNone() || ratio.isNone() {
+		return none
+	}
+	var transferred float64
+	if isRow {
+		transferred = float64(cross) * float64(ratio)
+	} else {
+		transferred = float64(cross) / float64(ratio)
+	}
+	if !isAspectRatioFinite(transferred, effScale) {
+		return none
+	}
+	return some(transferred)
 }
 
 // itemKnownDimensionDefiniteness computes whether each known dimension of an
@@ -1152,14 +1171,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[availableSpace64],
 
 							// A known cross size is transferred through the aspect
 							// ratio and floors the measured content size.
-							transferredMainSize := none
-							if cross := childKnownDimensions.cross(dir); item.aspectRatio.isSome() && cross.isSome() {
-								if constants.isRow {
-									transferredMainSize = some(float64(cross) * float64(item.aspectRatio))
-								} else {
-									transferredMainSize = some(float64(cross) / float64(item.aspectRatio))
-								}
-							}
+							transferredMainSize := transferMainViaAspectRatio(childKnownDimensions.cross(dir), item.aspectRatio, constants.isRow, effScale)
 							innerMainSize := maybeMaxF(measuredMainSize, transferredMainSize)
 
 							// This is asymmetrical between rows and columns. It was

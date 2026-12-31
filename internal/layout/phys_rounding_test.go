@@ -755,6 +755,107 @@ func TestActiveRoundingScaleClearedOnNormalAndPanicExit(t *testing.T) {
 	}
 }
 
+func TestCrossScalePanicRollbackRestoresUnroundedSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		fromScale float32
+		toScale   float32
+	}{
+		{"0_to_2", 0, 2},
+		{"1_to_2", 1, 2},
+		{"2_to_0", 2, 0},
+		{"2_to_1", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tree := NewTree()
+			aStyle := DefaultStyle()
+			aStyle.Size = lengthSize(20, 20)
+			aStyle.Border = edges(Length(1))
+			a := tree.NewLeaf(aStyle, nil)
+
+			shouldPanic := false
+			sawUnroundedWrite := false
+			b := tree.NewLeaf(DefaultStyle(), &testBaselineLeaf{
+				measure: fixedMeasure(10, 10),
+				baselines: func(Size[float32]) LeafBaselines {
+					// A has already been laid out into node.unrounded before B's
+					// PerformLayout baseline query runs on the second pass.
+					if shouldPanic && len(tree.unroundedUndo) > 0 {
+						sawUnroundedWrite = true
+						panic("cross-scale-boom")
+					}
+					return LeafBaselines{}
+				},
+			})
+			rootStyle := DefaultStyle()
+			rootStyle.Size = lengthSize(100, 40)
+			root := tree.NewNode(rootStyle, a, b)
+
+			avail := definiteAvailable(100, 40)
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.fromScale})
+
+			prevLayoutA := tree.Layout(a)
+			prevRectA, okRectA := tree.PhysicalRect(a)
+			prevBorderA, okBorderA := tree.PhysicalBorder(a)
+			prevScaleA, okScaleA := tree.RoundingScale(a)
+			prevUSizeA := tree.UnroundedSize(a)
+			prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+			prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+			prevUnroundedA := tree.nodes[a].unrounded
+
+			shouldPanic = true
+			tree.MarkDirty(b)
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_ = tree.Compute(root, avail, Options{RoundingScale: tc.toScale})
+			}()
+			if recovered != "cross-scale-boom" {
+				t.Fatalf("expected panic cross-scale-boom, got %v", recovered)
+			}
+			if !sawUnroundedWrite {
+				t.Fatal("panic fired before A's unrounded layout was recorded in unroundedUndo")
+			}
+			if len(tree.unroundedUndo) != 0 || len(tree.physBorderUndo) != 0 || tree.activeRoundingScale != 0 {
+				t.Fatalf("leaked Compute state after panic: unroundedUndo=%d physBorderUndo=%d activeRoundingScale=%v",
+					len(tree.unroundedUndo), len(tree.physBorderUndo), tree.activeRoundingScale)
+			}
+			if got := tree.Layout(a); got != prevLayoutA {
+				t.Fatalf("Layout(a) changed across panic: got %+v, want %+v", got, prevLayoutA)
+			}
+			if gotR, okR := tree.PhysicalRect(a); okR != okRectA || gotR != prevRectA {
+				t.Fatalf("PhysicalRect(a) changed: got (%+v, %v), want (%+v, %v)", gotR, okR, prevRectA, okRectA)
+			}
+			if gotB, okB := tree.PhysicalBorder(a); okB != okBorderA || gotB != prevBorderA {
+				t.Fatalf("PhysicalBorder(a) changed: got (%+v, %v), want (%+v, %v)", gotB, okB, prevBorderA, okBorderA)
+			}
+			if gotS, okS := tree.RoundingScale(a); okS != okScaleA || gotS != prevScaleA {
+				t.Fatalf("RoundingScale(a) changed: got (%v, %v), want (%v, %v)", gotS, okS, prevScaleA, okScaleA)
+			}
+			if gotUS := tree.UnroundedSize(a); gotUS != prevUSizeA {
+				t.Fatalf("UnroundedSize(a) changed: got %+v, want %+v", gotUS, prevUSizeA)
+			}
+			if gotUO, okUO := tree.UnroundedOrigin(a); okUO != okUOrigA || gotUO != prevUOrigA {
+				t.Fatalf("UnroundedOrigin(a) changed: got (%+v, %v), want (%+v, %v)", gotUO, okUO, prevUOrigA, okUOrigA)
+			}
+			if gotPO, gotPS, okPB := tree.UnroundedPhysicalBox(a); okPB != okPBoxA || gotPO != prevPOrigA || gotPS != prevPSizeA {
+				t.Fatalf("UnroundedPhysicalBox(a) changed: got (%+v, %+v, %v), want (%+v, %+v, %v)",
+					gotPO, gotPS, okPB, prevPOrigA, prevPSizeA, okPBoxA)
+			}
+			if !nodeLayout64BitEq(&tree.nodes[a].unrounded, &prevUnroundedA) {
+				t.Fatalf("raw node.unrounded(a) changed across panic")
+			}
+
+			// Next successful Compute at toScale must match a fresh cold Compute.
+			shouldPanic = false
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+			compareFreshLayout(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+		})
+	}
+}
+
 func TestPhysRectFloat32SiblingEndEdgeRegression(t *testing.T) {
 	// At 1.5x, A.loc = 1018.9999389648438 and A.width = 10 yield solver
 	// B.loc = float32(A.loc + A.width) = 1029.0 (round -> 1544). Computing A.X1
@@ -798,6 +899,7 @@ func TestPhysReparentAcrossRoundingScales(t *testing.T) {
 		{"1.5_to_2.0", 1.5, 2.0, 1.0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tree := NewTree()
 			childStyle := DefaultStyle()
 			childStyle.Size = lengthSize(30, 20)

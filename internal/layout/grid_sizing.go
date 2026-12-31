@@ -52,16 +52,30 @@ func (b *itemBatcher) next(itemIdxs []int, items []gridItem) ([]int, bool, bool)
 	return batch, b.currentIsFlex, true
 }
 
+type trackEstimateMode uint8
+
+const (
+	trackEstimateMaxDefinite trackEstimateMode = iota
+	trackEstimateBaseSize
+)
+
+func (m trackEstimateMode) estimate(tr *gridTrack, parentSize optF64, effScale float64) optF64 {
+	if m == trackEstimateBaseSize {
+		return some(tr.baseSize)
+	}
+	return tr.maxTrackSizingFunction.definiteValue(parentSize, effScale)
+}
+
 type intrinsicSizeMeasurer struct {
-	tree                 *Tree
-	otherAxisTracks      []gridTrack
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64
-	axis                 abstractAxis
-	innerNodeSize        Size[optF64]
+	tree            *Tree
+	otherAxisTracks []gridTrack
+	estimateMode    trackEstimateMode
+	axis            abstractAxis
+	innerNodeSize   Size[optF64]
 }
 
 func (m *intrinsicSizeMeasurer) gridAreaSize(item *gridItem, axisTracks []gridTrack) Size[optF64] {
-	return item.gridAreaSizeCached(m.axis, axisTracks, m.otherAxisTracks, m.innerNodeSize, m.getTrackSizeEstimate, m.tree.effScale())
+	return item.gridAreaSizeCached(m.axis, axisTracks, m.otherAxisTracks, m.innerNodeSize, m.estimateMode, m.tree.effScale())
 }
 
 func (m *intrinsicSizeMeasurer) minContentContribution(item *gridItem, axisTracks []gridTrack) float64 {
@@ -88,7 +102,8 @@ func (m *intrinsicSizeMeasurer) minimumContribution(item *gridItem, axisTracks [
 func computeAlignmentGutterAdjustment(
 	alignment AlignContent,
 	axisInnerNodeSize optF64,
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
+	effScale float64,
 	tracks []gridTrack,
 ) float64 {
 	if len(tracks) <= 1 {
@@ -121,7 +136,7 @@ func computeAlignmentGutterAdjustment(
 		if i%2 == 1 && !tracks[i].isCollapsed {
 			count++
 		}
-		est := getTrackSizeEstimate(&tracks[i], some(innerSz))
+		est := estimateMode.estimate(&tracks[i], some(innerSz), effScale)
 		if est.isNone() {
 			allDefinite = false
 			break
@@ -185,7 +200,7 @@ func (t *Tree) trackSizingAlgorithm(
 	innerNodeSize Size[optF64],
 	axisTracks, otherAxisTracks []gridTrack,
 	items []gridItem,
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
 	hasBaselineAlignedItem bool,
 ) {
 	effScale := t.effScale()
@@ -212,7 +227,8 @@ func (t *Tree) trackSizingAlgorithm(
 	gutterAdjustment := computeAlignmentGutterAdjustment(
 		otherAxisAlignment,
 		innerNodeSize.getAbstract(axis.other()),
-		getTrackSizeEstimate,
+		estimateMode,
+		effScale,
 		otherAxisTracks,
 	)
 	if len(otherAxisTracks) > 3 {
@@ -231,7 +247,7 @@ func (t *Tree) trackSizingAlgorithm(
 	// Only content-dependent rows need baseline contributions. Columns
 	// (including distributed gutters) are now available for wrapping.
 	if hasBaselineAlignedItem {
-		t.resolveItemBaselines(items, axisTracks, otherAxisTracks, innerNodeSize, getTrackSizeEstimate)
+		t.resolveItemBaselines(items, axisTracks, otherAxisTracks, innerNodeSize, estimateMode)
 	}
 
 	t.resolveIntrinsicTrackSizes(
@@ -241,7 +257,7 @@ func (t *Tree) trackSizingAlgorithm(
 		items,
 		availableGridSpace.getAbs(axis.asAbsNaive()),
 		innerNodeSize,
-		getTrackSizeEstimate,
+		estimateMode,
 	)
 
 	maximiseTracks(axisTracks, availableGridSpace.getAbs(axis.asAbsNaive()), effScale)
@@ -267,7 +283,7 @@ func (t *Tree) trackSizingAlgorithm(
 		axisMaxSize,
 		availForExpansion,
 		innerNodeSize,
-		getTrackSizeEstimate,
+		estimateMode,
 	)
 
 	if axisAlignment == AlignContentStretch {
@@ -310,7 +326,7 @@ func initializeTrackSizes(axisTracks []gridTrack, axisInnerNodeSize optF64, effS
 	}
 }
 
-func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack, inner Size[optF64], estimate func(*gridTrack, optF64) optF64) {
+func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack, inner Size[optF64], estimateMode trackEstimateMode) {
 	counts := t.getGridItemIdxs(len(rows))
 	defer t.putGridItemIdxs(counts)
 	clear(counts)
@@ -326,7 +342,7 @@ func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack,
 		if counts[it.rowIndexes.start] < 2 || !it.participatesInBaselineAlignment() {
 			continue
 		}
-		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimate, effScale)
+		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimateMode, effScale)
 		var result gridItemLayout
 		t.layoutGridItem(runModeBaseline, it, area, &result)
 		it.marginBoxBaseline = result.baseline + result.margin.Top.unwrapOr(0)
@@ -362,7 +378,7 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 	items []gridItem,
 	axisAvailableGridSpace availableSpace64,
 	innerNodeSize Size[optF64],
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
 ) {
 	if len(items) == 0 {
 		for i := range axisTracks {
@@ -402,11 +418,11 @@ func (t *Tree) resolveIntrinsicTrackSizes(
 
 	axisInnerNodeSize := innerNodeSize.getAbstract(axis)
 	sizer := intrinsicSizeMeasurer{
-		tree:                 t,
-		otherAxisTracks:      otherAxisTracks,
-		getTrackSizeEstimate: getTrackSizeEstimate,
-		axis:                 axis,
-		innerNodeSize:        innerNodeSize,
+		tree:            t,
+		otherAxisTracks: otherAxisTracks,
+		estimateMode:    estimateMode,
+		axis:            axis,
+		innerNodeSize:   innerNodeSize,
 	}
 
 	batcher := newItemBatcher(axis)
@@ -871,14 +887,14 @@ func (t *Tree) expandFlexibleTracks(
 	axisMinSize, axisMaxSize optF64,
 	availForExpansion availableSpace64,
 	innerNodeSize Size[optF64],
-	getTrackSizeEstimate func(*gridTrack, optF64) optF64,
+	estimateMode trackEstimateMode,
 ) {
 	sizer := intrinsicSizeMeasurer{
-		tree:                 t,
-		otherAxisTracks:      otherAxisTracks,
-		getTrackSizeEstimate: getTrackSizeEstimate,
-		axis:                 axis,
-		innerNodeSize:        innerNodeSize,
+		tree:            t,
+		otherAxisTracks: otherAxisTracks,
+		estimateMode:    estimateMode,
+		axis:            axis,
+		innerNodeSize:   innerNodeSize,
 	}
 
 	var flexFraction float64

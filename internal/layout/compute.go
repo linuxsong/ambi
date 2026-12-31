@@ -216,14 +216,18 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX64, cumulativeY64 float64,
 }
 
 // logicalEdgeDiff projects a snapped physical integer span [startPhys, endPhys]
-// into logical float32 pixels. Within float32's exact integer range (<= 2^24),
-// subtracting endpoint-divided float32 values keeps cumulative parent+delta
-// boundaries consistent with endpoint rounding; beyond 2^24, subtracting first
-// in float64 preserves 1-px borders and offsets from vanishing.
+// into logical float32 pixels. Strictly below 2^23, ULP(|v|/s) < 1/s for all
+// positive scales, so subtracting endpoint-divided float32 values keeps
+// cumulative parent+delta boundaries consistent without collapsing 1-px edges;
+// at >= 2^23 (or if endpoint subtraction unexpectedly yields 0 on distinct
+// physical endpoints), subtracting first in float64 preserves the span.
 func logicalEdgeDiff(startPhys, endPhys, scale float64, scale32 float32) float32 {
-	const f32ExactIntMax = 1 << 24
-	if math.Abs(startPhys) <= f32ExactIntMax && math.Abs(endPhys) <= f32ExactIntMax {
-		return float32(endPhys)/scale32 - float32(startPhys)/scale32
+	const f32HalfExactIntMax = 1 << 23
+	if math.Abs(startPhys) < f32HalfExactIntMax && math.Abs(endPhys) < f32HalfExactIntMax {
+		diff := float32(endPhys)/scale32 - float32(startPhys)/scale32
+		if diff != 0 || startPhys == endPhys {
+			return diff
+		}
 	}
 	return float32((endPhys - startPhys) / scale)
 }
@@ -245,8 +249,8 @@ func roundInto(l *nodeLayout, u *nodeLayout64, parentX, parentY, scale float64) 
 	l.location.Y = logicalEdgeDiff(rParentY, rCumY, scale, scale32)
 	l.size.Width = logicalEdgeDiff(rCumX, rRight, scale, scale32)
 	l.size.Height = logicalEdgeDiff(rCumY, rBottom, scale, scale32)
-	l.scrollbarSize.Width = float32(r(u.scrollbarSize.Width)) / scale32
-	l.scrollbarSize.Height = float32(r(u.scrollbarSize.Height)) / scale32
+	l.scrollbarSize.Width = logicalEdgeDiff(0, r(u.scrollbarSize.Width), scale, scale32)
+	l.scrollbarSize.Height = logicalEdgeDiff(0, r(u.scrollbarSize.Height), scale, scale32)
 	l.border.Left = logicalEdgeDiff(rCumX, r(cumX+u.border.Left), scale, scale32)
 	l.border.Right = logicalEdgeDiff(r(cumX+u.size.Width-u.border.Right), rRight, scale, scale32)
 	l.border.Top = logicalEdgeDiff(rCumY, r(cumY+u.border.Top), scale, scale32)

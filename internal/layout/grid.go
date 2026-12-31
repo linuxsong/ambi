@@ -212,9 +212,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		columns,
 		rows,
 		items,
-		func(tr *gridTrack, parentSize optF64) optF64 {
-			return tr.maxTrackSizingFunction.definiteValue(parentSize, effScale)
-		},
+		trackEstimateMaxDefinite,
 		false,
 	)
 
@@ -250,7 +248,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		rows,
 		columns,
 		items,
-		func(tr *gridTrack, _ optF64) optF64 { return some(tr.baseSize) },
+		trackEstimateBaseSize,
 		needsBaselineContributions,
 	)
 
@@ -293,7 +291,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			if !it.crossesIntrinsicColumn {
 				continue
 			}
-			area := it.gridAreaSize(abstractAxisInline, columns, rows, innerNodeSize, func(tr *gridTrack, _ optF64) optF64 { return some(tr.baseSize) }, effScale)
+			area := it.gridAreaSize(abstractAxisInline, columns, rows, innerNodeSize, trackEstimateBaseSize, effScale)
 			avail := Size[optF64]{Width: none, Height: area.Height}
 			newMinContent := it.minContentContribution(abstractAxisInline, t, area, avail)
 			if !optEq(some(newMinContent), it.minContentContributionCache.Width) {
@@ -322,7 +320,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			columns,
 			rows,
 			items,
-			func(tr *gridTrack, _ optF64) optF64 { return some(tr.baseSize) },
+			trackEstimateBaseSize,
 			false,
 		)
 		// Account for the new distributed gutter as well as the column
@@ -347,7 +345,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				if !it.crossesIntrinsicRow {
 					continue
 				}
-				area := it.gridAreaSize(abstractAxisBlock, rows, columns, innerNodeSize, func(tr *gridTrack, _ optF64) optF64 { return some(tr.baseSize) }, effScale)
+				area := it.gridAreaSize(abstractAxisBlock, rows, columns, innerNodeSize, trackEstimateBaseSize, effScale)
 				avail := Size[optF64]{Width: area.Width, Height: none}
 				newMinContent := it.minContentContribution(abstractAxisBlock, t, area, avail)
 				if !optEq(some(newMinContent), it.minContentContributionCache.Height) {
@@ -373,7 +371,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			rows,
 			columns,
 			items,
-			func(tr *gridTrack, _ optF64) optF64 { return some(tr.baseSize) },
+			trackEstimateBaseSize,
 			needsBaselineContributions,
 		)
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/linuxsong/ambi/internal/layout"
@@ -2750,7 +2751,8 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		case layout.DimLength:
 			rawMinW = rawStyle.MinSize.Width.Value
 		case layout.DimPercent:
-			rawMinW = float32((float64(rawStyle.MinSize.Width.Value) * float64(safeBox.x.layoutAvail)) / 100)
+			v64 := (float64(rawStyle.MinSize.Width.Value) * float64(safeBox.x.layoutAvail)) / 100
+			rawMinW = float32(min(v64, math.MaxFloat32))
 		default:
 		}
 		matchMinW = max(clampNonNegFloat32(trigger.Width), rawMinW)

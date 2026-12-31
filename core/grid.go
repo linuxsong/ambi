@@ -171,7 +171,7 @@ func TrackMinMax(minTrack, maxTrack GridTrack) GridTrack {
 		return invalidGridTrack(fmt.Sprintf("TrackMinMax: fixed min (%v) exceeds max (%v)", minFn.Value, maxFn.Value))
 	}
 	if minTrack.kind == gridTrackPercent && maxTrack.kind == gridTrackPercent && minFn.Value > maxFn.Value {
-		return invalidGridTrack(fmt.Sprintf("TrackMinMax: percent min (%v%%) exceeds max (%v%%)", minFn.Value*100, maxFn.Value*100))
+		return invalidGridTrack(fmt.Sprintf("TrackMinMax: percent min (%v%%) exceeds max (%v%%)", minFn.Value, maxFn.Value))
 	}
 	return GridTrack{kind: gridTrackMinMax, min: minFn, max: maxFn}
 }

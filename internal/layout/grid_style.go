@@ -171,6 +171,9 @@ func (m MinTrackSizingFunction) definiteValue(parentSize optF64, effScale float6
 		return some(float64(m.Value) * effScale)
 	case MinTrackPercent:
 		if parentSize.isSome() {
+			if m.Value == 100 {
+				return parentSize
+			}
 			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}
@@ -281,6 +284,9 @@ func (m MaxTrackSizingFunction) definiteValue(parentSize optF64, effScale float6
 		return some(float64(m.Value) * effScale)
 	case MaxTrackPercent:
 		if parentSize.isSome() {
+			if m.Value == 100 {
+				return parentSize
+			}
 			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}
@@ -292,6 +298,9 @@ func (m MaxTrackSizingFunction) fitContentLimit(parentSize optF64, effScale floa
 		return some(float64(m.Value) * effScale)
 	case MaxTrackFitContentPercent:
 		if parentSize.isSome() {
+			if m.Value == 100 {
+				return parentSize
+			}
 			return some((float64(parentSize) * float64(m.Value)) / 100)
 		}
 	}

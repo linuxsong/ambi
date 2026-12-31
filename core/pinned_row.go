@@ -1001,6 +1001,8 @@ func insetEndpointsInSafePhysDomain(
 		isSafePinnedPhys64(pOrig.Y+pSize.Height-inPhysB)
 }
 
+// layoutAnchoredInsetBox is kept for legacy core/pinned_row_test.go unit coverage;
+// remove once Stage B migrates pinned_row_test callers to layoutAnchoredInsetBoxPhys.
 func layoutAnchoredInsetBox(
 	n *RenderNode,
 	orig layout.Point[float32],

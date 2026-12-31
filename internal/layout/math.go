@@ -188,13 +188,14 @@ func sizeMaybeClampF(a Size[float64], lo, hi Size[optF64]) Size[float64] {
 }
 
 // isAspectRatioFinite reports whether an aspect-ratio-transferred dimension v
-// stays finite in both float64 and logical float32 (scaled by effScale >= 1).
+// stays finite in both float64 and logical float32 (for any valid effScale > 0,
+// including 0 < effScale < 1 where dividing by effScale amplifies logical output).
 func isAspectRatioFinite(v, effScale float64) bool {
 	if !isFinite64(v) {
 		return false
 	}
 	limit := float64(math.MaxFloat32)
-	if effScale > 1 {
+	if effScale > 0 {
 		limit *= effScale
 	}
 	return math.Abs(v) <= limit
@@ -517,6 +518,9 @@ func (d Dimension) maybeResolve(ctx optF64, effScale float64) optF64 {
 	case DimPercent:
 		if ctx.isNone() {
 			return none
+		}
+		if d.Value == 100 {
+			return ctx
 		}
 		return some((float64(ctx) * float64(d.Value)) / 100)
 	}

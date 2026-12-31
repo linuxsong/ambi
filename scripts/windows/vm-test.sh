@@ -550,6 +550,9 @@ build_job() {
 	if [[ $vm_wgpu == 0 ]] && grep -q "^$module/internal/gpu/wgpunative	" <<<"$list"; then
 		die "AMBI_VM_WGPU=0 does not support internal/gpu/wgpunative (requires wgpu_native.dll); run ./internal/gpu ./internal/gpu/d3d11native instead"
 	fi
+	if [[ $vm_wgpu == 0 ]] && grep -q "^$module/internal/swrender	" <<<"$list"; then
+		die "AMBI_VM_WGPU=0 does not support internal/swrender (requires wgpu_native.dll)"
+	fi
 	if [[ $vm_arch == amd64 ]]; then
 		if [[ $vm_wgpu == 1 ]]; then
 			stage_dep wgpu wgpu/windows-amd64/wgpu_native.dll dll
@@ -581,8 +584,6 @@ build_job() {
 	if [[ $vm_arch == amd64 ]]; then
 		if [[ $vm_wgpu == 1 ]]; then
 			cp "$dll" "$job/src/third_party/wgpu/windows-amd64/"
-		else
-			rm -rf "$job/src/third_party/wgpu" "$job/bin/wgpu_native.dll"
 		fi
 		cp "$webview_dll" "$job/src/$webview_dir/"
 		if [[ $vm_accesskit == 1 ]]; then
@@ -594,6 +595,9 @@ build_job() {
 		else
 			rm -rf "$job/src/$accesskit_dir" "$job/bin/accesskit.dll" "$job/bin/accesskit.dll.VERSION"
 		fi
+	fi
+	if [[ $vm_wgpu == 0 ]]; then
+		rm -rf "$job/src/third_party/wgpu" "$job/bin/wgpu_native.dll"
 	fi
 	# chcp 65001: cmd writes its own output (ver, its errors) in UTF-8 like
 	# the tests, not in the OEM code page of the guest's locale (GBK on a
@@ -719,11 +723,12 @@ build_job() {
 			printf 'if exist "%%work%%\\src\\third_party\\accesskit\\windows-amd64\\accesskit.dll" (echo vm-test: unexpected accesskit.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
 			printf 'echo ACCESSKIT_ABSENT=1\r\n' >>"$job/run.cmd"
 		fi
-		if [[ $vm_wgpu == 0 ]]; then
-			printf 'if exist "%%work%%\\bin\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest bin & exit /b 1)\r\n' >>"$job/run.cmd"
-			printf 'if exist "%%work%%\\src\\third_party\\wgpu\\windows-amd64\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
-			printf 'echo WGPU_ABSENT=1\r\n' >>"$job/run.cmd"
-		fi
+	fi
+	if [[ $vm_wgpu == 0 ]]; then
+		printf 'if exist "%%work%%\\bin\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest bin & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'if exist "%%work%%\\src\\third_party\\wgpu\\windows-amd64\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'if exist "%%work%%\\src\\third_party\\wgpu\\windows-arm64\\wgpu_native.dll" (echo vm-test: unexpected wgpu_native.dll in guest workspace & exit /b 1)\r\n' >>"$job/run.cmd"
+		printf 'echo WGPU_ABSENT=1\r\n' >>"$job/run.cmd"
 	fi
 	# Group packages into basename-unique batches and compile batches in parallel
 	# while preserving `-c ${go_tags[@]}` argument order and original run.cmd ordering.

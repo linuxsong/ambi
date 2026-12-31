@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -191,6 +192,11 @@ func (f *gpuFakeTB) Fatalf(format string, args ...any) {
 	f.msg = fmt.Sprintf(format, args...)
 	panic(gpuFakeTBStop{})
 }
+func (f *gpuFakeTB) Fatal(args ...any) {
+	f.fataled = true
+	f.msg = fmt.Sprint(args...)
+	panic(gpuFakeTBStop{})
+}
 
 func TestSkipOrRequireGPU(t *testing.T) {
 	call := func(tb testing.TB, err error) {
@@ -282,6 +288,126 @@ func TestResolveGPUTestBackend(t *testing.T) {
 	}
 }
 
+func shouldClearRequireGPUForNativeProbe(rawBackend string) bool {
+	return rawBackend == "" || rawBackend == "wgpu"
+}
+
+func isVulkanUnavailableError(err error) bool {
+	if errors.Is(err, webgpu.ErrNoAdapter) {
+		return true
+	}
+	st, ok := webgpu.StageOf(err)
+	return ok && st == webgpu.StageLibrary && strings.Contains(err.Error(), "dlopen libvulkan.so.1:")
+}
+
+func openVulkanTestDeviceWith(
+	tb testing.TB,
+	available func() bool,
+	open func() (webgpu.RenderDevice, error),
+	isUnavailable func(error) bool,
+) webgpu.RenderDevice {
+	tb.Helper()
+	if available != nil && !available() {
+		skipOrRequireGPU(tb, errors.New("no Vulkan adapter: libvulkan.so.1 unavailable"))
+	}
+	dev, err := open()
+	if err != nil {
+		if isUnavailable != nil && isUnavailable(err) {
+			skipOrRequireGPU(tb, fmt.Errorf("no Vulkan adapter: %w", err))
+		}
+		tb.Fatal(err)
+	}
+	return dev
+}
+
+func TestOpenNativeDeviceFallbackAndRequireGPUIsolation(t *testing.T) {
+	runFake := func(fn func(tb testing.TB)) (res *gpuFakeTB) {
+		t.Helper()
+		res = &gpuFakeTB{}
+		defer func() {
+			r := recover()
+			if _, ok := r.(gpuFakeTBStop); !ok {
+				t.Fatalf("expected gpuFakeTBStop, got %v", r)
+			}
+		}()
+		fn(res)
+		return res
+	}
+
+	t.Run("missing_loader_skips_when_optional", func(t *testing.T) {
+		t.Setenv("AMBI_REQUIRE_GPU", "")
+		calledOpen := false
+		tb := runFake(func(tb testing.TB) {
+			tb.Helper()
+			openVulkanTestDeviceWith(tb, func() bool { return false }, func() (webgpu.RenderDevice, error) {
+				calledOpen = true
+				return nil, nil
+			}, isVulkanUnavailableError)
+		})
+		if calledOpen {
+			t.Fatal("open should not run when loader is unavailable")
+		}
+		if !tb.skipped || tb.fataled || !strings.Contains(tb.msg, "gpu unavailable:") || !strings.Contains(tb.msg, "libvulkan.so.1 unavailable") {
+			t.Fatalf("unexpected result: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+		}
+	})
+
+	t.Run("missing_loader_fatals_when_required", func(t *testing.T) {
+		t.Setenv("AMBI_REQUIRE_GPU", "1")
+		tb := runFake(func(tb testing.TB) {
+			tb.Helper()
+			openVulkanTestDeviceWith(tb, func() bool { return false }, nil, isVulkanUnavailableError)
+		})
+		if tb.skipped || !tb.fataled || !strings.Contains(tb.msg, "AMBI_REQUIRE_GPU=1") || !strings.Contains(tb.msg, "libvulkan.so.1 unavailable") {
+			t.Fatalf("unexpected result: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+		}
+	})
+
+	t.Run("stage_library_dlopen_skips_when_optional", func(t *testing.T) {
+		t.Setenv("AMBI_REQUIRE_GPU", "")
+		dlopenErr := webgpu.ForceStage(webgpu.StageLibrary, errors.New("vulkannative: dlopen libvulkan.so.1: not found"))
+		tb := runFake(func(tb testing.TB) {
+			tb.Helper()
+			openVulkanTestDeviceWith(tb, func() bool { return true }, func() (webgpu.RenderDevice, error) {
+				return nil, dlopenErr
+			}, isVulkanUnavailableError)
+		})
+		if !tb.skipped || tb.fataled || !strings.Contains(tb.msg, "gpu unavailable:") {
+			t.Fatalf("unexpected result: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+		}
+	})
+
+	t.Run("non_adapter_error_fatals_even_when_optional", func(t *testing.T) {
+		t.Setenv("AMBI_REQUIRE_GPU", "")
+		boom := errors.New("boom: unexpected Vulkan error")
+		tb := runFake(func(tb testing.TB) {
+			tb.Helper()
+			openVulkanTestDeviceWith(tb, func() bool { return true }, func() (webgpu.RenderDevice, error) {
+				return nil, boom
+			}, isVulkanUnavailableError)
+		})
+		if tb.skipped || !tb.fataled || !strings.Contains(tb.msg, "boom: unexpected Vulkan error") {
+			t.Fatalf("unexpected result: skipped=%v fataled=%v msg=%q", tb.skipped, tb.fataled, tb.msg)
+		}
+	})
+
+	t.Run("require_gpu_isolation_policy", func(t *testing.T) {
+		cases := map[string]bool{
+			"":       true,
+			"wgpu":   true,
+			"native": false,
+			"metal":  false,
+			"d3d11":  false,
+			"vulkan": false,
+		}
+		for raw, want := range cases {
+			if got := shouldClearRequireGPUForNativeProbe(raw); got != want {
+				t.Errorf("shouldClearRequireGPUForNativeProbe(%q) = %v, want %v", raw, got, want)
+			}
+		}
+	})
+}
+
 func TestOpenTestDeviceBackendSelection(t *testing.T) {
 	t.Run("invalid_env_fatals", func(t *testing.T) {
 		t.Setenv(gpuTestBackendEnv, "d3d12")
@@ -302,6 +428,7 @@ func TestOpenTestDeviceBackendSelection(t *testing.T) {
 		if _, err := resolveGPUTestBackend("native", runtime.GOOS, runtime.GOARCH); err != nil {
 			t.Skipf("native backend unsupported on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
 		}
+		t.Setenv("AMBI_REQUIRE_GPU", "1")
 		t.Setenv(gpuTestBackendEnv, "native")
 		t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu_native.lib")
 		tb := &gpuFakeTB{}
@@ -310,17 +437,20 @@ func TestOpenTestDeviceBackendSelection(t *testing.T) {
 			if _, ok := r.(gpuFakeTBStop); !ok {
 				t.Fatalf("expected gpuFakeTBStop, got %v", r)
 			}
-			if !tb.skipped || tb.fataled {
+			if !tb.skipped || tb.fataled || !strings.Contains(tb.msg, "requires wgpu backend") {
 				t.Fatalf("fataled=%v skipped=%v msg=%q", tb.fataled, tb.skipped, tb.msg)
 			}
 		}()
-		requireWGPUBackend(tb)
+		loadWGPU(tb)
 	})
 
 	t.Run("native_opens_without_wgpu", func(t *testing.T) {
 		want, err := resolveGPUTestBackend("native", runtime.GOOS, runtime.GOARCH)
 		if err != nil {
 			t.Skipf("native backend unsupported on %s/%s: %v", runtime.GOOS, runtime.GOARCH, err)
+		}
+		if shouldClearRequireGPUForNativeProbe(os.Getenv(gpuTestBackendEnv)) {
+			t.Setenv("AMBI_REQUIRE_GPU", "")
 		}
 		t.Setenv(gpuTestBackendEnv, "native")
 		t.Setenv("AMBI_WGPU_LIB", "/nonexistent/wgpu_native.lib")

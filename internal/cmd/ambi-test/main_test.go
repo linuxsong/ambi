@@ -5628,7 +5628,7 @@ esac
 		if out, err := exec.Command("git", "clone", "-q", mainRepo, gpuRepo).CombinedOutput(); err != nil {
 			st.Fatalf("git clone mainRepo for gpu: %v\n%s", err, out)
 		}
-		for _, rel := range []string{"internal/gpu", "internal/gpu/wgpunative"} {
+		for _, rel := range []string{"internal/gpu", "internal/gpu/wgpunative", "internal/swrender"} {
 			dir := filepath.Join(gpuRepo, rel)
 			if err := os.MkdirAll(dir, 0o755); err != nil {
 				st.Fatal(err)
@@ -5658,6 +5658,39 @@ esac
 		}
 		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu/wgpunative"}, vmNoWGPUEnv); rc != 1 || !strings.Contains(out, "does not support internal/gpu/wgpunative") {
 			st.Fatalf("vm-test AMBI_VM_WGPU=0 ./internal/gpu/wgpunative rc=%d, want 1\n%s", rc, out)
+		}
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/swrender"}, vmNoWGPUEnv); rc != 1 || !strings.Contains(out, "does not support internal/swrender") {
+			st.Fatalf("vm-test AMBI_VM_WGPU=0 ./internal/swrender rc=%d, want 1\n%s", rc, out)
+		}
+		arm64NoWGPUJob := filepath.Join(st.TempDir(), "arm64-no-wgpu-job")
+		arm64NoWGPURunCmdOut := filepath.Join(st.TempDir(), "run-arm64-no-wgpu.cmd")
+		if rc, out := h.runInRepo(gpuRepo, "bash", "scripts/windows/vm-test.sh", []string{"./internal/gpu"}, append([]string{
+			"AMBI_VM_ARCH=arm64",
+			"AMBI_VM_WGPU=0",
+			"MOCK_JOB_DIR_OUT=" + arm64NoWGPUJob,
+			"MOCK_RUN_CMD_OUT=" + arm64NoWGPURunCmdOut,
+		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test arm64 AMBI_VM_WGPU=0 rc=%d, want 0\n%s", rc, out)
+		}
+		arm64NoWGPUData, err := os.ReadFile(arm64NoWGPURunCmdOut)
+		if err != nil {
+			st.Fatal(err)
+		}
+		for _, want := range []string{
+			"echo AMBI_VM_ARCH=arm64\r\n",
+			"echo AMBI_VM_WGPU=0\r\n",
+			"set AMBI_GPU_TEST_BACKEND=native\r\n",
+			"unexpected wgpu_native.dll in guest bin",
+			"windows-amd64\\wgpu_native.dll",
+			"windows-arm64\\wgpu_native.dll",
+			"echo WGPU_ABSENT=1\r\n",
+		} {
+			if !strings.Contains(string(arm64NoWGPUData), want) {
+				st.Fatalf("arm64 AMBI_VM_WGPU=0 run.cmd missing %q:\n%s", want, arm64NoWGPUData)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(arm64NoWGPUJob, "src", "third_party", "wgpu")); !errors.Is(err, os.ErrNotExist) {
+			st.Fatalf("arm64 AMBI_VM_WGPU=0 job retained third_party/wgpu: %v", err)
 		}
 		gpuNoWGPUOut := filepath.Join(st.TempDir(), "run-gpu-no-wgpu.cmd")
 		gpuNoWGPUJob := filepath.Join(st.TempDir(), "gpu-no-wgpu-job")

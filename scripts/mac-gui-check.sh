@@ -27,6 +27,11 @@ case "$mac_wgpu" in
   ;;
 esac
 
+# Reserve 2 for explicit attention below. In particular, a native Go test
+# binary exits with 2 on an uncaught panic, including during -test.list.
+tmp_bin_dir=$(mktemp -d)
+trap 'rm -rf "$tmp_bin_dir"' EXIT
+
 if [[ $mac_wgpu == 1 ]]; then
   unset AMBI_GPU_TEST_BACKEND
   if [[ -n ${AMBI_WGPU_LIB:-} ]]; then
@@ -43,7 +48,7 @@ if [[ $mac_wgpu == 1 ]]; then
     exit 2
   fi
 else
-  unset AMBI_WGPU_LIB
+  export AMBI_WGPU_LIB="$tmp_bin_dir/wgpu-disabled.dylib"
   export AMBI_GPU_TEST_BACKEND=native
 fi
 
@@ -62,10 +67,6 @@ elif accesskit_library=$(ambi_find_third_party accesskit darwin-arm64 accesskit/
 fi
 
 export AMBI_GUI_TESTS=1 AMBI_REQUIRE_GPU=1 AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}" AMBI_E2E_SHOTS=${AMBI_E2E_SHOTS:-/tmp/ambi-e2e}
-# Reserve 2 for explicit attention below. In particular, a native Go test
-# binary exits with 2 on an uncaught panic, including during -test.list.
-tmp_bin_dir=$(mktemp -d)
-trap 'rm -rf "$tmp_bin_dir"' EXIT
 gpu_log="$tmp_bin_dir/gpu.log"
 if [[ $mac_wgpu == 1 ]]; then
   go test -count=1 -v ./internal/gpu/... 2>&1 | tee "$gpu_log" || exit 1
@@ -102,7 +103,7 @@ test -n "$accesskit_list"
 accesskit_tests="^($accesskit_list)$"
 darwin_skip="$accesskit_tests"
 if [[ $mac_wgpu == 0 ]]; then
-  darwin_skip="$darwin_skip|^(TestGUIGPUSmoke|TestGUIRenderThreadMetalProbe)$|^TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends$/^wgpunative$|^TestGUITrayPanel$/^GPURenderAndReopenLatencyAndHiddenZeroFrames$"
+  darwin_skip="$darwin_skip|^(TestGUIGPUSmoke|TestGUIRenderThreadMetalProbe|TestWebViewSyncProbe)$|^TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends$/^wgpunative$|^TestGUITrayPanel$/^GPURenderAndReopenLatencyAndHiddenZeroFrames$"
 fi
 darwin_log="$tmp_bin_dir/darwin.log"
 (cd internal/platform/darwin && "$bin" -test.v -test.skip "$darwin_skip") 2>&1 | tee "$darwin_log" || exit 1

@@ -157,13 +157,14 @@ fi
 			t.Fatalf("AMBI_MAC_WGPU=0 unexpectedly looked up wgpu:\n%s", calls)
 		}
 		for _, want := range []string{
-			"wgpu=<unset> backend=native args=test -tags ambi_metal_native -count=1 -v -skip ",
+			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -count=1 -v -skip ",
 			"./internal/gpu ./internal/gpu/metalnative",
-			"wgpu=<unset> backend=native args=test -tags ambi_metal_native -c -o ",
+			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -c -o ",
+			"TestWebViewSyncProbe",
 			"TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends$/^wgpunative$",
 			"TestGUITrayPanel$/^GPURenderAndReopenLatencyAndHiddenZeroFrames$",
-			"wgpu=<unset> backend=native args=test -tags ambi_metrics,ambi_metal_native -count=1 ./internal/platform/darwin",
-			"wgpu=<unset> backend=native args=test -tags ambi_metal_native -count=1 -v ./e2e/",
+			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metrics,ambi_metal_native -count=1 ./internal/platform/darwin",
+			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -count=1 -v ./e2e/",
 		} {
 			if !strings.Contains(calls, want) {
 				t.Fatalf("AMBI_MAC_WGPU=0 calls missing %q:\n%s", want, calls)

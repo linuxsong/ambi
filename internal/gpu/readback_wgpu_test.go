@@ -34,6 +34,7 @@ func openCountingWGPURenderContext(t *testing.T) (*Context, *countingRenderDevic
 }
 
 func TestReadbackDeterministicStressWGPU(t *testing.T) {
+	requireWGPUBackend(t)
 	for _, tc := range []struct {
 		name   string
 		format webgpu.TextureFormat

@@ -104,6 +104,7 @@ func TestSurfaceMetalLayer(t *testing.T) {
 }
 
 func TestContextWithCompatibleSurface(t *testing.T) {
+	requireWGPUBackend(t)
 	loadWGPU(t)
 	layer := newMetalLayer(t, 16, 16)
 	target := platform.SurfaceTarget{Kind: platform.SurfaceMetalLayer, MetalLayer: uintptr(layer)}

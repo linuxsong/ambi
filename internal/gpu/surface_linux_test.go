@@ -61,6 +61,7 @@ func newXWindow(t *testing.T, w, h uint32) (*xlib, platform.SurfaceTarget) {
 }
 
 func TestSurfaceXlib(t *testing.T) {
+	requireWGPUBackend(t)
 	x, target := newXWindow(t, 64, 48)
 	device := openWGPU(t, &target)
 	c, err := NewContext(device)

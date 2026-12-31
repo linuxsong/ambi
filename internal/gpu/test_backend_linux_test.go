@@ -4,7 +4,6 @@ package gpu
 
 import (
 	"errors"
-	"fmt"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/gpu/vulkannative"
@@ -13,12 +12,12 @@ import (
 
 func openNativeTestDevice(tb testing.TB) webgpu.RenderDevice {
 	tb.Helper()
-	dev, err := vulkannative.Open()
-	if errors.Is(err, webgpu.ErrNoAdapter) || errors.Is(err, vulkannative.ErrUnsupported) {
-		skipOrRequireGPU(tb, fmt.Errorf("no Vulkan adapter: %w", err))
-	}
-	if err != nil {
-		tb.Fatal(err)
-	}
-	return dev
+	return openVulkanTestDeviceWith(
+		tb,
+		vulkannative.Available,
+		func() (webgpu.RenderDevice, error) { return vulkannative.Open() },
+		func(err error) bool {
+			return errors.Is(err, vulkannative.ErrUnsupported) || isVulkanUnavailableError(err)
+		},
+	)
 }

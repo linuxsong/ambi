@@ -53,7 +53,9 @@ func resolveTilePixelTolerance(adapter webgpu.AdapterInfo, filter scene.ImageFil
 }
 
 func checkTilePixelTolerance(stats imageDiffStats, tol tilePixelTolerance) error {
-	if stats.rmse > tol.maxRMSE || stats.maxDiff > tol.maxDiff || stats.gt1Ratio() > tol.maxGT1Ratio {
+	if stats.totalPixels <= 0 || stats.gt1Pixels < 0 || stats.gt1Pixels > stats.totalPixels ||
+		stats.rmse < 0 || tol.maxRMSE < 0 || tol.maxGT1Ratio < 0 ||
+		!(stats.rmse <= tol.maxRMSE) || stats.maxDiff > tol.maxDiff || !(stats.gt1Ratio() <= tol.maxGT1Ratio) {
 		return fmt.Errorf(
 			"rmse=%.4f (limit %.2f) maxDiff=%d (limit %d) gt1=%d/%d (%.4f%%, limit %.4f%%) at (%d,%d)",
 			stats.rmse, tol.maxRMSE, stats.maxDiff, tol.maxDiff,
@@ -465,11 +467,13 @@ func TestTilePixelTolerance(t *testing.T) {
 	swVulkan := webgpu.AdapterInfo{Backend: webgpu.BackendVulkan, Software: true}
 
 	cases := []struct {
-		name    string
-		adapter webgpu.AdapterInfo
-		filter  scene.ImageFilter
-		stats   imageDiffStats
-		wantErr bool
+		name      string
+		adapter   webgpu.AdapterInfo
+		filter    scene.ImageFilter
+		stats     imageDiffStats
+		maxRMSE   float64
+		hasCustom bool
+		wantErr   bool
 	}{
 		{
 			name:    "warp_linear_allows_isolated_2lsb",
@@ -532,10 +536,44 @@ func TestTilePixelTolerance(t *testing.T) {
 			stats:   imageDiffStats{rmse: 0.01, maxDiff: 2, gt1Pixels: 1, totalPixels: 100000},
 			wantErr: true,
 		},
+		{
+			name:    "nan_rmse_rejected",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: math.NaN(), maxDiff: 0, gt1Pixels: 0, totalPixels: 1000},
+			wantErr: true,
+		},
+		{
+			name:      "nan_tolerance_rejected",
+			adapter:   warpD3D11,
+			filter:    scene.FilterLinear,
+			stats:     imageDiffStats{rmse: 0.01, maxDiff: 0, gt1Pixels: 0, totalPixels: 1000},
+			maxRMSE:   math.NaN(),
+			hasCustom: true,
+			wantErr:   true,
+		},
+		{
+			name:    "empty_image_rejected",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0, maxDiff: 0, gt1Pixels: 0, totalPixels: 0},
+			wantErr: true,
+		},
+		{
+			name:    "inconsistent_gt1_without_pixels_rejected",
+			adapter: warpD3D11,
+			filter:  scene.FilterLinear,
+			stats:   imageDiffStats{rmse: 0, maxDiff: 2, gt1Pixels: 1, totalPixels: 0},
+			wantErr: true,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tol := resolveTilePixelTolerance(tc.adapter, tc.filter, 0.5, 1)
+			maxRMSE := 0.5
+			if tc.hasCustom {
+				maxRMSE = tc.maxRMSE
+			}
+			tol := resolveTilePixelTolerance(tc.adapter, tc.filter, maxRMSE, 1)
 			err := checkTilePixelTolerance(tc.stats, tol)
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected tolerance error for stats=%+v tol=%+v, got nil", tc.stats, tol)

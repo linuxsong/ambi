@@ -201,6 +201,7 @@ func renderSingleQuadScene(t *testing.T, dev webgpu.RenderDevice, w, h uint32, f
 }
 
 func TestD3D11QuadOffscreenAndParityAgainstWGPU(t *testing.T) {
+	requireWGPUBackend(t)
 	d3d := openD3D11TestDevice(t)
 	wgpuDev := openWGPU(t)
 	defer wgpuDev.Close()

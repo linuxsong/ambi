@@ -179,6 +179,47 @@ func TestTabsSelectionPanelCloseRovingAndReorder(t *testing.T) {
 	}
 }
 
+func TestTabsR6AltReorderDisabledNeighbor(t *testing.T) {
+	t.Parallel()
+
+	order := core.NewState("a,b,c")
+	var reorders []string
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			tb := widgets.Tabs("a").OnReorder(func(_ *core.Cx, key string, to int) {
+				reorders = append(reorders, fmt.Sprintf("%s:%d", key, to))
+				keys := strings.Split(order.Peek(), ",")
+				from := slices.Index(keys, key)
+				keys = slices.Delete(keys, from, from+1)
+				keys = slices.Insert(keys, to, key)
+				order.Set(strings.Join(keys, ","))
+			})
+			for key := range strings.SplitSeq(order.Get(cx), ",") {
+				tab := widgets.Tab(key, strings.ToUpper(key)).ID("disabled-reorder-" + key)
+				if key == "b" {
+					tab.Disabled(true)
+				}
+				tb.Add(tab)
+			}
+			return tb.Element()
+		}),
+		dev.WithSize(400, 120),
+	)
+	defer h.Close()
+	h.Settle()
+
+	h.Press(core.KeyTab)
+	h.Press(core.KeyRight, core.ModifierAlt)
+	h.Settle()
+	tabC, _ := h.Find("disabled-reorder-c")
+	h.Focus(tabC.NodeID())
+	h.Press(core.KeyLeft, core.ModifierAlt)
+	h.Settle()
+	if order.Peek() != "a,b,c" || len(reorders) != 0 {
+		t.Fatalf("disabled neighbor reorder escaped: order=%q events=%v", order.Peek(), reorders)
+	}
+}
+
 func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 	t.Parallel()
 
@@ -1485,6 +1526,120 @@ func TestTabsR5RevealAfterPureResizeAndExternalReorder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTabsR6RevealFingerprint(t *testing.T) {
+	t.Parallel()
+
+	hitTab := func(h *dev.Headless, id string, width float32) bool {
+		tab, ok := h.Find(id)
+		if !ok {
+			t.Fatalf("tab %q not found", id)
+		}
+		minHit, maxHit := width, float32(0)
+		for x := float32(2); x < width; x += 2 {
+			if hit, ok := h.HitTest(core.Point{X: x, Y: 16}); ok && hit == tab.NodeID() {
+				minHit = min(minHit, x)
+				maxHit = max(maxHit, x)
+			}
+		}
+		return maxHit >= minHit && maxHit-minHit+2 >= tab.Bounds().Width-3
+	}
+	type tabSpec struct {
+		key   string
+		width float32
+	}
+	buildFixedTabs := func(cx *core.Cx, changed *core.State[bool], initial, updated []tabSpec, idPrefix string) core.Element {
+		specs := initial
+		if changed.Get(cx) {
+			specs = updated
+		}
+		tb := widgets.Tabs("b").Overflow(widgets.TabOverflowScroll).Style(core.NewStyle().Width(200).Build())
+		for _, spec := range specs {
+			tb.Add(widgets.Tab(spec.key, strings.ToUpper(spec.key)).ID(idPrefix + spec.key).Content(
+				core.Div().Style(core.NewStyle().Width(spec.width).Height(20).Build()),
+			))
+		}
+		return tb.Element()
+	}
+
+	t.Run("same_index_preceding_reorder", func(t *testing.T) {
+		t.Parallel()
+		changed := core.NewState(false)
+		initial := []tabSpec{{key: "a", width: 100}, {key: "b", width: 100}, {key: "c", width: 200}}
+		updated := []tabSpec{{key: "c", width: 200}, {key: "b", width: 100}, {key: "a", width: 100}}
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return buildFixedTabs(cx, changed, initial, updated, "preceding-")
+			}),
+			dev.WithSize(240, 120),
+		)
+		defer h.Close()
+		h.Settle()
+		changed.Set(true)
+		h.Settle()
+		if !hitTab(h, "preceding-b", 200) {
+			t.Fatal("selected tab b was not revealed after preceding tabs reordered")
+		}
+	})
+
+	t.Run("equal_total_width_redistribution", func(t *testing.T) {
+		t.Parallel()
+		changed := core.NewState(false)
+		initial := []tabSpec{{key: "a", width: 100}, {key: "b", width: 100}, {key: "c", width: 100}}
+		updated := []tabSpec{{key: "a", width: 150}, {key: "b", width: 100}, {key: "c", width: 50}}
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return buildFixedTabs(cx, changed, initial, updated, "redistribution-")
+			}),
+			dev.WithSize(240, 120),
+		)
+		defer h.Close()
+		h.Settle()
+		changed.Set(true)
+		h.Settle()
+		if !hitTab(h, "redistribution-b", 200) {
+			t.Fatal("selected tab b was not revealed after equal-total-width redistribution")
+		}
+	})
+
+	t.Run("runtime_direction_toggle", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				tb := widgets.Tabs("t9").Overflow(widgets.TabOverflowScroll).Style(core.NewStyle().Width(200).Build())
+				for i := range 10 {
+					key := fmt.Sprintf("t%d", i)
+					tb.Add(widgets.Tab(key, "Tab-"+key).ID("direction-" + key))
+				}
+				return tb.Element()
+			}),
+			dev.WithSize(240, 120),
+		)
+		defer h.Close()
+		h.Settle()
+		if !hitTab(h, "direction-t9", 200) {
+			t.Fatal("selected tab t9 was not revealed initially")
+		}
+		scrollAway := func() {
+			h.SendWheel(core.WheelEvent{Position: core.Point{X: 20, Y: 16}, Delta: core.Point{X: -1000}})
+			h.Settle()
+			if hitTab(h, "direction-t9", 200) {
+				t.Fatal("test setup did not scroll selected tab t9 out of view")
+			}
+		}
+		scrollAway()
+		h.Run(func(app *core.App) { app.SetLayoutDirection(core.LayoutDirectionRightToLeft) })
+		h.Settle()
+		if !hitTab(h, "direction-t9", 200) {
+			t.Fatal("selected tab t9 was not revealed after switching to RTL")
+		}
+		h.Run(func(app *core.App) { app.SetLayoutDirection(core.LayoutDirectionLeftToRight) })
+		h.Settle()
+		if !hitTab(h, "direction-t9", 200) {
+			t.Fatal("selected tab t9 was not revealed after switching back to LTR")
+		}
+	})
 }
 
 type panelCounterComp struct {

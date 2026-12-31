@@ -364,25 +364,26 @@ type splitPaneMemory struct {
 }
 
 type splitDragState struct {
-	session         pointerDragSession
-	dividerKey      string
-	primaryKey      string
-	neighborKey     string
-	vertical        bool
-	reverse         bool
-	collapsed       bool
-	reopenFixedPair bool
-	reopenBudget    float32
-	flexCount       int
-	kinds           [2]paneSizeKind
-	collapsible     [2]bool
-	startPos        float32
-	startPx         [2]float32
-	startVal        [2]float32
-	lastVal         [2]float32
-	weightPerPx     float64
-	reportMask      [2]bool
-	endCallbacks    [2]func(*core.Cx, float32)
+	session           pointerDragSession
+	dividerKey        string
+	primaryKey        string
+	neighborKey       string
+	vertical          bool
+	reverse           bool
+	collapsed         bool
+	neighborCollapsed bool
+	reopenFixedPair   bool
+	reopenBudget      float32
+	flexCount         int
+	kinds             [2]paneSizeKind
+	collapsible       [2]bool
+	startPos          float32
+	startPx           [2]float32
+	startVal          [2]float32
+	lastVal           [2]float32
+	weightPerPx       float64
+	reportMask        [2]bool
+	endCallbacks      [2]func(*core.Cx, float32)
 }
 
 type splitComp struct {
@@ -897,6 +898,9 @@ func (c *splitComp) dragPairShapeMatches(p *splitViewProps, primaryIdx, neighbor
 		p.panes[neighborIdx].collapsible != c.drag.collapsible[1] {
 		return false
 	}
+	if c.isCollapsed(&p.panes[neighborIdx]) != c.drag.neighborCollapsed {
+		return false
+	}
 	curFlexCount := countFlexPanes(p)
 	if c.drag.reopenFixedPair {
 		if curFlexCount != c.drag.flexCount {
@@ -1024,6 +1028,7 @@ func (c *splitComp) handlePointerDown(
 	c.drag.vertical = p.vertical
 	c.drag.reverse = reverse
 	c.drag.collapsed = collapsed
+	c.drag.neighborCollapsed = c.isCollapsed(neighbor)
 	c.drag.reopenFixedPair = reopenFixed
 	c.drag.reopenBudget = reopenBudget
 	c.drag.flexCount = flexCount
@@ -1142,6 +1147,38 @@ func (c *splitComp) adjustDiscreteTarget(
 	c.emitPairResizeEnd(cx, &p, primaryKey, neighborKey, next)
 }
 
+func (c *splitComp) reopenCollapsedPrimary(cx *core.Cx, p *splitViewProps, primaryIdx, neighborIdx int) {
+	primary := &p.panes[primaryIdx]
+	neighbor := &p.panes[neighborIdx]
+	startPx, ok := c.samplePairPx(cx, primary, neighbor, p.vertical)
+	if ok {
+		startVal := [2]float32{c.effectiveValue(primary), c.effectiveValue(neighbor)}
+		total := startPx[0] + startPx[1]
+		reopenFixed := primary.kind == paneKindFixed && neighbor.kind == paneKindFixed
+		if reopenFixed {
+			total = c.collapsedFixedPairBudget(p, primaryIdx, neighborIdx, total)
+		} else if c.hasContainerSize && len(p.panes) >= 2 {
+			avail := max(float32(0), splitAxisDim(c.containerSize, p.vertical)-float32(len(p.panes)-1)*splitDividerSize)
+			total = min(total, avail)
+		}
+		neighborClosed := c.isCollapsed(neighbor)
+		lo, hi := splitPairBounds(primary, neighbor, total, neighborClosed, reopenFixed)
+		if lo > hi {
+			return
+		}
+		target := clampSliderValue(c.effectiveValue(primary), lo, hi)
+		weightPerPx := c.sampleWeightPerPx(cx, p, primaryIdx, neighborIdx, startPx, startVal)
+		flexCount := countFlexPanes(p)
+		c.setCollapse(cx, primary, false)
+		next := c.computeNextPairValues(p, primary, neighbor, startPx, startVal, target, lo, hi, weightPerPx, flexCount, reopenFixed, total)
+		c.reportPaneValue(cx, primary, flexCount, startVal[0], next[0])
+		if !reopenFixed || !neighborClosed {
+			c.reportPaneValue(cx, neighbor, flexCount, startVal[1], next[1])
+		}
+		c.emitPairResizeEnd(cx, p, primary.key, neighbor.key, next)
+	}
+}
+
 func (c *splitComp) handleDividerKeyDown(
 	cx *core.Cx,
 	ev core.KeyEvent,
@@ -1152,7 +1189,7 @@ func (c *splitComp) handleDividerKeyDown(
 		return false
 	}
 	p := c.props.Peek()
-	primaryIdx, _, ok := resolveActivePair(&p, primaryKey, neighborKey)
+	primaryIdx, neighborIdx, ok := resolveActivePair(&p, primaryKey, neighborKey)
 	if !ok {
 		return false
 	}
@@ -1172,7 +1209,11 @@ func (c *splitComp) handleDividerKeyDown(
 		if ev.Key == core.KeyEnter && ev.Repeat {
 			return true
 		}
-		c.setCollapse(cx, primary, !closed)
+		if closed {
+			c.reopenCollapsedPrimary(cx, &p, primaryIdx, neighborIdx)
+			return true
+		}
+		c.setCollapse(cx, primary, true)
 		return true
 	}
 	if closed {
@@ -1374,12 +1415,12 @@ func (c *splitComp) applyDividerSemanticValueAndRange(
 func (c *splitComp) wireDividerSemantics(sem *core.SemanticsBuilder, primaryKey, neighborKey string) {
 	sem.OnIncrement(func(ecx *core.Cx) {
 		curP := c.props.Peek()
-		primaryIdx, _, ok := resolveActivePair(&curP, primaryKey, neighborKey)
+		primaryIdx, neighborIdx, ok := resolveActivePair(&curP, primaryKey, neighborKey)
 		if !ok {
 			return
 		}
-		if curPrimary := &curP.panes[primaryIdx]; c.isCollapsed(curPrimary) {
-			c.setCollapse(ecx, curPrimary, false)
+		if c.isCollapsed(&curP.panes[primaryIdx]) {
+			c.reopenCollapsedPrimary(ecx, &curP, primaryIdx, neighborIdx)
 			return
 		}
 		c.adjustDiscreteTarget(ecx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur + splitKeyStep }, false)

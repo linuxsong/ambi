@@ -482,6 +482,9 @@ type tabsMenuState struct {
 type tabsRevealKey struct {
 	selected       string
 	selectedIndex  int
+	precedingHash  uint64
+	tabLayoutRev   uint64
+	direction      core.LayoutDirection
 	scrollNode     core.NodeID
 	overflow       TabOverflowMode
 	vertical       bool
@@ -498,8 +501,10 @@ type tabsComp struct {
 	scrollOverflow *core.State[bool]
 	scrollViewport *core.State[core.Size]
 	scrollContent  *core.State[core.Size]
+	tabLayoutRev   *core.State[uint64]
 	triggerRef     *core.Ref
 	tabRefs        map[string]*core.Ref
+	tabSizes       map[string]core.Size
 	middleDownKey  string
 	lastReveal     tabsRevealKey
 	lastWrapSize   core.Size
@@ -515,10 +520,14 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		scrollOverflow: core.NewState(false),
 		scrollViewport: core.NewState(core.Size{}),
 		scrollContent:  core.NewState(core.Size{}),
+		tabLayoutRev:   core.NewState(uint64(0)),
 		triggerRef:     core.NewRef(),
 		tabRefs:        make(map[string]*core.Ref),
+		tabSizes:       make(map[string]core.Size),
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
+		dir := cx.LayoutDirection()
+		layoutRev := c.tabLayoutRev.Get(cx)
 		p := c.props.Get(cx)
 		viewport := c.scrollViewport.Get(cx)
 		content := c.scrollContent.Get(cx)
@@ -557,6 +566,9 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		key := tabsRevealKey{
 			selected:       p.selected,
 			selectedIndex:  idx,
+			precedingHash:  tabsPrecedingHash(p.tabs, idx),
+			tabLayoutRev:   layoutRev,
+			direction:      dir,
 			scrollNode:     c.scrollCtrl.NodeID(),
 			overflow:       p.overflow,
 			vertical:       p.vertical,
@@ -639,7 +651,7 @@ func (c *tabsComp) tabRefFor(cx *core.Cx, refKey string) *core.Ref {
 }
 
 func (c *tabsComp) pruneTabRefs(tabs []tabProps) {
-	if len(c.tabRefs) <= len(tabs) {
+	if len(c.tabRefs) <= len(tabs) && len(c.tabSizes) <= len(tabs) {
 		return
 	}
 	keep := make(map[string]struct{}, len(tabs))
@@ -651,6 +663,29 @@ func (c *tabsComp) pruneTabRefs(tabs []tabProps) {
 			delete(c.tabRefs, k)
 		}
 	}
+	for k := range c.tabSizes {
+		if _, ok := keep[k]; !ok {
+			delete(c.tabSizes, k)
+		}
+	}
+}
+
+func tabsPrecedingHash(tabs []tabProps, idx int) uint64 {
+	const offset64 = uint64(14695981039346656037)
+	const prime64 = uint64(1099511628211)
+	hash := offset64
+	for i := range idx {
+		key := tabs[i].refKey
+		for j := range len(key) {
+			hash ^= uint64(key[j])
+			hash *= prime64
+		}
+		for shift := uint(0); shift < 64; shift += 8 {
+			hash ^= uint64(byte(uint64(len(key)) >> shift))
+			hash *= prime64
+		}
+	}
+	return hash
 }
 
 func tabIndexByKey(tabs []tabProps, key string) int {
@@ -707,6 +742,9 @@ func (c *tabsComp) selectTab(cx *core.Cx, refKey string, revealCurrent bool) {
 			revealKey := tabsRevealKey{
 				selected:       key,
 				selectedIndex:  idx,
+				precedingHash:  tabsPrecedingHash(p.tabs, idx),
+				tabLayoutRev:   c.tabLayoutRev.Peek(),
+				direction:      cx.LayoutDirection(),
 				scrollNode:     c.scrollCtrl.NodeID(),
 				overflow:       p.overflow,
 				vertical:       p.vertical,
@@ -779,7 +817,7 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 		return true
 	}
 	to := idx + delta
-	if to < 0 || to >= len(p.tabs) || p.tabs[to].pinned != p.tabs[idx].pinned {
+	if to < 0 || to >= len(p.tabs) || p.tabs[to].pinned != p.tabs[idx].pinned || p.tabs[to].disabled {
 		return true
 	}
 	c.lastReveal = tabsRevealKey{}
@@ -963,15 +1001,26 @@ func (c *tabsComp) buildTabElement(
 		tabChildren = append(tabChildren, indicatorEl)
 	}
 
+	refKey := tab.refKey
 	d := core.Div(tabChildren...).
 		Ref(c.tabRefFor(cx, tab.refKey)).
 		Disabled(tabDisabled).
 		Focusable(!tabDisabled).
-		Style(sb.Build(), tabPart)
+		Style(sb.Build(), tabPart).
+		OnSizeChange(func(_ *core.Cx, sz core.Size) {
+			prev, ok := c.tabSizes[refKey]
+			if !ok {
+				c.tabSizes[refKey] = sz
+				return
+			}
+			if prev != sz {
+				c.tabSizes[refKey] = sz
+				c.tabLayoutRev.Set(c.tabLayoutRev.Peek() + 1)
+			}
+		})
 	if tab.id != "" {
 		d.ID(tab.id)
 	}
-	refKey := tab.refKey
 	if !tabDisabled {
 		d.OnClick(func(ecx *core.Cx) { c.selectTab(ecx, refKey, false) })
 		if closable && !p.disableMiddleClickClose {

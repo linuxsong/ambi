@@ -593,7 +593,7 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 			t.Fatalf("windows zip unexpectedly contains wgpu_native.dll")
 		}
 		assertNoWGPUNotices(t, "Windows", files["demo/THIRD-PARTY-NOTICES.txt"])
-		for _, forbidden := range []string{"wgpu_native.dll", "accesskit.dll", "AccessKit — LICENSE-MIT", "Zope Public License (ZPL) Version 2.1", "Disclaimer:"} {
+		for _, forbidden := range []string{"wgpu_native.dll", "accesskit.dll", "AccessKit — LICENSE-MIT", "Zope Public License (ZPL) Version 2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:"} {
 			if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte(forbidden)) {
 				t.Errorf("windows dual-zero notices unexpectedly contain %q:\n%s", forbidden, files["demo/THIRD-PARTY-NOTICES.txt"])
 			}
@@ -628,7 +628,7 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 			t.Fatalf("windows accesskit-only zip missing accesskit.dll")
 		}
 		akNotices := akFiles["demo/THIRD-PARTY-NOTICES.txt"]
-		for _, want := range []string{"accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Disclaimer:", "AccessKit — LICENSE-MIT"} {
+		for _, want := range []string{"accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:", "AccessKit — LICENSE-MIT"} {
 			if !bytes.Contains(akNotices, []byte(want)) {
 				t.Errorf("windows accesskit-only notices missing %q:\n%s", want, akNotices)
 			}
@@ -675,9 +675,32 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 		if _, ok := legacyFiles["demo/wgpu_native.dll"]; !ok {
 			t.Fatalf("windows legacy zip missing wgpu_native.dll")
 		}
-		for _, want := range []string{"wgpu_native.dll", "winpthreads", "accesskit.dll", "GCC-exception-3.1"} {
+		for _, want := range []string{"wgpu_native.dll", "winpthreads", "accesskit.dll", "GCC-exception-3.1", "Zope Public License (ZPL) Version 2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:"} {
 			if !bytes.Contains(legacyFiles["demo/THIRD-PARTY-NOTICES.txt"], []byte(want)) {
 				t.Fatalf("windows legacy notices missing %q:\n%s", want, legacyFiles["demo/THIRD-PARTY-NOTICES.txt"])
+			}
+		}
+
+		// Incomplete ## AccessKit (has accesskit.dll + GCC-exception-3.1 but lacks ZPL-2.1 text/copyright)
+		// must NOT suppress windowsAccessKitToolchainNotice fallback.
+		sIncomplete := sAK
+		sIncomplete.WithoutWGPU = true
+		sIncomplete.WGPU = ""
+		sIncomplete.Out = t.TempDir()
+		incOut, err := buildBundle(sIncomplete, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("windows incomplete accesskit buildBundle failed: %v", err)
+		}
+		incNotices := readZip(incOut[0])["demo/THIRD-PARTY-NOTICES.txt"]
+		for _, want := range []string{
+			"Zope Public License (ZPL) Version 2.1",
+			"Copyright (c) 2009 - 2013 by the mingw-w64 project",
+			"1. Redistributions in source code",
+			"5. If any files are modified",
+			"Disclaimer:",
+		} {
+			if !bytes.Contains(incNotices, []byte(want)) {
+				t.Fatalf("windows incomplete accesskit notices missing %q:\n%s", want, incNotices)
 			}
 		}
 
@@ -701,6 +724,7 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 			"winpthreads",
 			"Mingw-w64 runtime failure",
 			"Zope Public License (ZPL) Version 2.1",
+			"Copyright (c) 2009 - 2013 by the mingw-w64 project",
 			"Disclaimer:",
 		} {
 			if !bytes.Contains(tailNotices, []byte(want)) {
@@ -810,7 +834,7 @@ func TestOmitNoticeSectionRealRootNotices(t *testing.T) {
 	}
 
 	withoutWGPU := omitNoticeSection(prod, "wgpu-native")
-	for _, want := range []string{"## AccessKit", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Disclaimer:"} {
+	for _, want := range []string{"## AccessKit", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:"} {
 		if !bytes.Contains(withoutWGPU, []byte(want)) {
 			t.Errorf("without wgpu-native missing %q", want)
 		}
@@ -825,7 +849,7 @@ func TestOmitNoticeSectionRealRootNotices(t *testing.T) {
 	}
 
 	withoutAK := omitNoticeSection(prod, "AccessKit")
-	for _, want := range []string{"## wgpu-native", "wgpu_native.dll", "GCC-exception-3.1", "ZPL-2.1"} {
+	for _, want := range []string{"## wgpu-native", "wgpu_native.dll", "GCC-exception-3.1", "ZPL-2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:"} {
 		if !bytes.Contains(withoutAK, []byte(want)) {
 			t.Errorf("without AccessKit missing %q", want)
 		}
@@ -840,7 +864,7 @@ func TestOmitNoticeSectionRealRootNotices(t *testing.T) {
 	}
 
 	withoutBoth := omitNoticeSection(withoutWGPU, "AccessKit")
-	for _, forbidden := range []string{"## wgpu-native", "## AccessKit", "wgpu_native.dll", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Disclaimer:"} {
+	for _, forbidden := range []string{"## wgpu-native", "## AccessKit", "wgpu_native.dll", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "Zope Public License (ZPL) Version 2.1", "Copyright (c) 2009 - 2013 by the mingw-w64 project", "Disclaimer:"} {
 		if bytes.Contains(withoutBoth, []byte(forbidden)) {
 			t.Errorf("without both unexpectedly retained %q", forbidden)
 		}
@@ -848,14 +872,20 @@ func TestOmitNoticeSectionRealRootNotices(t *testing.T) {
 	if hasWindowsToolchainNotice(withoutBoth, "wgpu_native.dll") || hasWindowsToolchainNotice(withoutBoth, "accesskit.dll") {
 		t.Errorf("unexpected toolchain detection after omitting both")
 	}
-	// Cross-section masking guard: unrelated mention of wgpu_native.dll without GCC-exception-3.1
-	// alongside AccessKit's GCC-exception-3.1 must return false for wgpu_native.dll.
-	masked := []byte("# Notices\n\n## App\n\nmentions wgpu_native.dll\n\n## AccessKit\n\naccesskit.dll GCC-exception-3.1\n")
+	// Cross-section masking guard: unrelated mention of wgpu_native.dll without full terms
+	// alongside AccessKit's complete notice must return false for wgpu_native.dll.
+	const fullZPL = "Zope Public License (ZPL) Version 2.1\nCopyright (c) 2009 - 2013 by the mingw-w64 project\nDisclaimer:"
+	masked := []byte("# Notices\n\n## App\n\nmentions wgpu_native.dll\n\n## AccessKit\n\naccesskit.dll GCC-exception-3.1\n" + fullZPL + "\n")
 	if hasWindowsToolchainNotice(masked, "wgpu_native.dll") {
 		t.Fatal("hasWindowsToolchainNotice allowed GCC-exception-3.1 from AccessKit section to mask wgpu_native.dll")
 	}
+	// Incomplete same-section notice lacking ZPL-2.1 copyright/disclaimer must return false.
+	incomplete := []byte("## AccessKit\r\naccesskit.dll GCC-exception-3.1\r\n")
+	if hasWindowsToolchainNotice(incomplete, "accesskit.dll") {
+		t.Fatal("hasWindowsToolchainNotice accepted abbreviated AccessKit notice without ZPL-2.1 terms and copyright")
+	}
 	// Leading "## " heading and CRLF line endings must parse cleanly without cross-section leakage.
-	leadingCRLF := []byte("## AccessKit\r\naccesskit.dll GCC-exception-3.1\r\n## wgpu-native\r\nwgpu_native.dll only\r\n")
+	leadingCRLF := []byte("## AccessKit\r\naccesskit.dll GCC-exception-3.1\r\n" + strings.ReplaceAll(fullZPL, "\n", "\r\n") + "\r\n## wgpu-native\r\nwgpu_native.dll only\r\n")
 	if !hasWindowsToolchainNotice(leadingCRLF, "accesskit.dll") {
 		t.Fatal("hasWindowsToolchainNotice failed to match leading ## section with CRLF")
 	}

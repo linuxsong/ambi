@@ -225,6 +225,8 @@ const windowsAccessKitToolchainNotice = `accesskit.dll (0.23.2, x86_64-pc-window
 MinGW-w64 runtime (ZPL-2.1 — https://opensource.org/license/zpl-2-1):
 Zope Public License (ZPL) Version 2.1
 
+Copyright (c) 2009 - 2013 by the mingw-w64 project
+
 A copyright notice accompanies this license document that identifies the
 copyright holders.
 

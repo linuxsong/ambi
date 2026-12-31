@@ -138,14 +138,19 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 }
 
 func hasWindowsToolchainNotice(notices []byte, libName string) bool {
-	// Scope checks to individual "## " sections so a GCC-exception-3.1 notice
-	// from another bundled DLL cannot mask a missing notice for libName.
+	// Scope checks to individual "## " sections so a notice from another
+	// bundled DLL or an abbreviated attribution without full ZPL-2.1 terms
+	// and copyright cannot mask a missing notice for libName.
 	notices = bytes.ReplaceAll(notices, []byte("\r\n"), []byte("\n"))
 	if bytes.HasPrefix(notices, []byte("## ")) {
 		notices = notices[len("## "):]
 	}
 	for section := range bytes.SplitSeq(notices, []byte("\n## ")) {
-		if bytes.Contains(section, []byte(libName)) && bytes.Contains(section, []byte("GCC-exception-3.1")) {
+		if bytes.Contains(section, []byte(libName)) &&
+			bytes.Contains(section, []byte("GCC-exception-3.1")) &&
+			bytes.Contains(section, []byte("Zope Public License (ZPL) Version 2.1")) &&
+			bytes.Contains(section, []byte("Copyright (c) 2009 - 2013 by the mingw-w64 project")) &&
+			bytes.Contains(section, []byte("Disclaimer:")) {
 			return true
 		}
 	}

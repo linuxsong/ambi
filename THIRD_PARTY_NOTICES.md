@@ -67,6 +67,8 @@ The pinned upstream Windows GNU build (`accesskit.dll`, `0.23.2`, `5,231,809` by
 MinGW-w64 runtime (ZPL-2.1 — https://opensource.org/license/zpl-2-1):
 Zope Public License (ZPL) Version 2.1
 
+Copyright (c) 2009 - 2013 by the mingw-w64 project
+
 A copyright notice accompanies this license document that identifies the
 copyright holders.
 
@@ -420,6 +422,8 @@ terms compatible with the MIT license:
 ```
 MinGW-w64 runtime (ZPL-2.1 — https://opensource.org/license/zpl-2-1):
 Zope Public License (ZPL) Version 2.1
+
+Copyright (c) 2009 - 2013 by the mingw-w64 project
 
 A copyright notice accompanies this license document that identifies the
 copyright holders.

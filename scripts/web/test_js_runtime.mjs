@@ -7860,6 +7860,13 @@ function makeFakeGlyphCanvas(options = {}) {
       this.direction = "";
       this.fillStyle = "";
       this.globalAlpha = 0;
+      this.globalCompositeOperation = "destination-over";
+      this.shadowColor = "#ff0000";
+      this.shadowBlur = 9;
+      this.shadowOffsetX = 7;
+      this.shadowOffsetY = -7;
+      this.filter = "blur(2px)";
+      this.imageSmoothingEnabled = true;
       this.transforms = [];
     }
 
@@ -7868,6 +7875,7 @@ function makeFakeGlyphCanvas(options = {}) {
     }
 
     measureText(text) {
+      if (options.probeThrow && text === "") throw new Error("probe failed");
       if (options.measureThrow && text !== "") throw new Error("measure failed");
       this.measurements.push(text);
       const custom = options.metrics?.(text, this) ?? {};
@@ -7896,6 +7904,13 @@ function makeFakeGlyphCanvas(options = {}) {
         direction: this.direction,
         fillStyle: this.fillStyle,
         globalAlpha: this.globalAlpha,
+        globalCompositeOperation: this.globalCompositeOperation,
+        shadowColor: this.shadowColor,
+        shadowBlur: this.shadowBlur,
+        shadowOffsetX: this.shadowOffsetX,
+        shadowOffsetY: this.shadowOffsetY,
+        filter: this.filter,
+        imageSmoothingEnabled: this.imageSmoothingEnabled,
         transforms: this.transforms.map((args) => [...args]),
       });
     }
@@ -7969,11 +7984,15 @@ function testWorkerGlyph(mod) {
     engine.dispose();
     assert.equal(engine.capability(), "closed");
   }
-  for (const options of [{ invalidProbe: true }, { nullContext: true }, { contextThrow: true }, { constructorThrow: true }]) {
+  for (const options of [{ invalidProbe: true }, { nullContext: true }, { contextThrow: true }, { probeThrow: true }, { constructorThrow: true }]) {
     const fixture = makeFakeGlyphCanvas(options);
     const engine = createGlyphEngine({ OffscreenCanvas: fixture.Canvas });
     assert.equal(engine.capability(), "unavailable");
     assert.equal(engine.rasterize(makeGlyphTestRequest()).status, 4);
+    if (options.contextThrow || options.probeThrow) {
+      assert.equal(fixture.instances[0].width, 0);
+      assert.equal(fixture.instances[0].height, 0);
+    }
     engine.dispose();
   }
 
@@ -7995,6 +8014,14 @@ function testWorkerGlyph(mod) {
   assert.equal(mono.advance, 10);
   assert.deepEqual(mono.clusterPrefixes, [0, 10]);
   assert.equal(mono.color, false);
+  const initialFill = monoFixture.instances[0].context.fillCalls[0];
+  assert.equal(initialFill.globalCompositeOperation, "source-over");
+  assert.equal(initialFill.shadowColor, "rgba(0,0,0,0)");
+  assert.equal(initialFill.shadowBlur, 0);
+  assert.equal(initialFill.shadowOffsetX, 0);
+  assert.equal(initialFill.shadowOffsetY, 0);
+  assert.equal(initialFill.filter, "none");
+  assert.equal(initialFill.imageSmoothingEnabled, false);
   let fill = monoFixture.instances[0].context.fillCalls.at(-1);
   assert.equal(fill.textBaseline, "alphabetic");
   assert.equal(fill.textAlign, "left");
@@ -8016,6 +8043,12 @@ function testWorkerGlyph(mod) {
   assert.equal(prefixed.status, 0);
   assert.deepEqual(prefixed.clusterPrefixes, [0, 5, 40, 40, 40]);
   assert.deepEqual(prefixFixture.instances[0].context.measurements, ["", "ABCD", "A", "AB", "ABC"]);
+  const proxyFixture = makeFakeGlyphCanvas();
+  const proxyEngine = createGlyphEngine({ OffscreenCanvas: proxyFixture.Canvas });
+  const proxyClusters = proxyEngine.rasterize(makeGlyphTestRequest({ text: "😀A", clusterStarts: [0, 4] }));
+  assert.equal(proxyClusters.status, 0);
+  assert.deepEqual(proxyClusters.clusterPrefixes, [0, 20, 30]);
+  assert.deepEqual(proxyFixture.instances[0].context.measurements, ["", "😀A", "😀"]);
   const badPrefixFixture = makeFakeGlyphCanvas({
     metrics(text) { return text === "A" ? { width: NaN } : {}; },
   });
@@ -8069,6 +8102,14 @@ function testWorkerGlyph(mod) {
   assert.equal(retryEngine.rasterize(makeGlyphTestRequest()).status, 0);
   assert.equal(retryFixture.instances[0].context.fillCalls.length, 2);
   assert.equal(retryEngine.getState().redraws, 1);
+  const retriedFill = retryFixture.instances[0].context.fillCalls[1];
+  assert.equal(retriedFill.globalCompositeOperation, "source-over");
+  assert.equal(retriedFill.shadowColor, "rgba(0,0,0,0)");
+  assert.equal(retriedFill.shadowBlur, 0);
+  assert.equal(retriedFill.shadowOffsetX, 0);
+  assert.equal(retriedFill.shadowOffsetY, 0);
+  assert.equal(retriedFill.filter, "none");
+  assert.equal(retriedFill.imageSmoothingEnabled, false);
   retryEngine.rasterize(makeGlyphTestRequest());
   assert.equal(retryFixture.instances.length, 1);
   assert.equal(retryEngine.getState().redraws, 2);
@@ -8144,6 +8185,13 @@ function testWorkerGlyph(mod) {
   assert.ok(fill.font.includes(", serif, BlinkMacSystemFont,"));
   assert.ok(fill.font.includes("PingFang TC"));
   assert.equal(fill.lang, "zh-Hant");
+  assert.equal(monoEngine.rasterize(makeGlyphTestRequest({
+    style: {
+      fontStack: ["SERIF", "serif", "blinkmacsystemfont", "BlinkMacSystemFont", "inherit", "initial", "unset", "revert", "revert-layer", "default"],
+    },
+  })).status, 0);
+  fill = monoFixture.instances[0].context.fillCalls.at(-1);
+  assert.equal(fill.font, '400 16px serif, BlinkMacSystemFont, "inherit", "initial", "unset", "revert", "revert-layer", "default", sans-serif');
   const clampedFont = colorEngine.rasterize(makeGlyphTestRequest({ style: { weight: 2000 } }));
   assert.equal(clampedFont.status, 0);
   assert.ok(colorFixture.instances[0].context.fillCalls.at(-1).font.startsWith("1000 16px "));
@@ -8205,6 +8253,7 @@ function testWorkerGlyph(mod) {
   monoEngine.dispose();
   colorEngine.dispose();
   prefixEngine.dispose();
+  proxyEngine.dispose();
   badPrefixEngine.dispose();
   noInkEngine.dispose();
   retryEngine.dispose();
@@ -8621,7 +8670,7 @@ async function main() {
     ["worker:3c1_host_sync_post", workerCov, workerSource, 'type: "syncHosts",', "syncHosts(patch) {"],
     ["worker:r6_sync_window_visible", workerCov, workerSource, '...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),', "syncHosts(patch) {"],
     ["worker:3c1_host_cmd_post", workerCov, workerSource, 'type: "hostCommand",', "hostCommand(cmd) {"],
-    ["worker:glyph_css_generic", workerCov, workerSource, "if (GLYPH_GENERIC_FAMILIES.has(family)) return family;", "function glyphCSSFamily(family) {"],
+    ["worker:glyph_css_generic", workerCov, workerSource, "if (canonical) return canonical;", "function glyphCSSFamily(family) {"],
     ["worker:glyph_css_nul", workerCov, workerSource, 'escaped += "\\ufffd";', "function glyphCSSFamily(family) {"],
     ["worker:glyph_css_control", workerCov, workerSource, 'escaped += `\\\\${code.toString(16)} `;', "function glyphCSSFamily(family) {"],
     ["worker:glyph_css_escape", workerCov, workerSource, 'escaped += `\\\\${ch}`;', "function glyphCSSFamily(family) {"],
@@ -8632,7 +8681,8 @@ async function main() {
     ["worker:glyph_lang_ko", workerCov, workerSource, 'return "ko";', "function glyphLanguageKey(lang) {"],
     ["worker:glyph_lang_hans", workerCov, workerSource, 'return "hans";', "function glyphLanguageKey(lang) {"],
     ["worker:glyph_decimal_exponent", workerCov, workerSource, 'return `0.${"0".repeat(-Number(exponentText) - 1)}${digits}`;', "function glyphDecimal(value) {"],
-    ["worker:glyph_font_skip_family", workerCov, workerSource, "if (typeof family !== \"string\" || family.length === 0 || seen.has(family)) return;", "function glyphFont(request) {"],
+    ["worker:glyph_font_skip_family", workerCov, workerSource, "if (typeof family !== \"string\" || family.length === 0) return;", "function glyphFont(request) {"],
+    ["worker:glyph_font_dedup", workerCov, workerSource, "if (seen.has(cssFamily)) return;", "function glyphFont(request) {"],
     ["worker:glyph_font_emoji", workerCov, workerSource, "for (const family of GLYPH_EMOJI_FAMILIES) append(family);", "function glyphFont(request) {"],
     ["worker:glyph_offsets_initial_invalid", workerCov, workerSource, "if (!Array.isArray(clusterStarts) || clusterStarts.length === 0 || clusterStarts[0] !== 0) return null;", "function glyphStringOffsets(text, clusterStarts) {"],
     ["worker:glyph_offsets_invalid", workerCov, workerSource, "if (!Number.isSafeInteger(start) || start <= clusterStarts[i - 1] || start >= byteOffset || !byteToString.has(start)) return null;", "function glyphStringOffsets(text, clusterStarts) {"],
@@ -8649,7 +8699,9 @@ async function main() {
     ["worker:glyph_pack_color", workerCov, workerSource, "pixels[target + channel] = alpha === 0 ? 0 : Math.floor((image.data[source + channel] * alpha + 127) / 255);", "function packGlyphPixels(image, ink, colorMode) {"],
     ["worker:glyph_probe_options", workerCov, workerSource, 'context = canvas.getContext("2d", { willReadFrequently: true, colorSpace: "srgb" });', "export function createGlyphEngine(deps = {}) {"],
     ["worker:glyph_probe_ready", workerCov, workerSource, 'capability = "ready";', "export function createGlyphEngine(deps = {}) {"],
-    ["worker:glyph_probe_catch", workerCov, workerSource, "} catch {\n      canvas = null;\n      context = null;\n    }", "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_probe_catch", workerCov, workerSource, "} catch {\n      if (canvas) {", "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_probe_zero_width", workerCov, workerSource, "safeCall(() => { canvas.width = 0; });", "export function createGlyphEngine(deps = {}) {"],
+    ["worker:glyph_probe_zero_height", workerCov, workerSource, "safeCall(() => { canvas.height = 0; });", "export function createGlyphEngine(deps = {}) {"],
     ["worker:glyph_closed_rejected", workerCov, workerSource, 'if (capability !== "ready") return glyphRejectedResult();', "function rasterize(request) {"],
     ["worker:glyph_request_rejected", workerCov, workerSource, "if (!normalized) return glyphRejectedResult();", "function rasterize(request) {"],
     ["worker:glyph_metrics_rejected", workerCov, workerSource, "if (!metrics) return glyphRejectedResult();", "function rasterize(request) {"],

@@ -146,7 +146,7 @@ func newWithHost(host js.Value) *Platform {
 	}
 	p.initFileBridge()
 	p.initAgentBridge()
-	p.glyphProvider = newJSWebGlyphProvider(host)
+	p.glyphProvider = newJSWebGlyphProvider(host, &p.state)
 	return p
 }
 

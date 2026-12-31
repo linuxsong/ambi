@@ -56,10 +56,22 @@ const GLYPH_MAX_DIMENSION = 1024;
 const GLYPH_MAX_COORD = 1 << 20;
 const GLYPH_INITIAL_PAD = 8;
 const GLYPH_RETRY_PAD = 32;
-const GLYPH_GENERIC_FAMILIES = new Set([
-  "serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui",
-  "ui-serif", "ui-sans-serif", "ui-monospace", "ui-rounded", "emoji", "math",
-  "fangsong", "-apple-system", "BlinkMacSystemFont",
+const GLYPH_GENERIC_FAMILIES = new Map([
+  ["serif", "serif"],
+  ["sans-serif", "sans-serif"],
+  ["monospace", "monospace"],
+  ["cursive", "cursive"],
+  ["fantasy", "fantasy"],
+  ["system-ui", "system-ui"],
+  ["ui-serif", "ui-serif"],
+  ["ui-sans-serif", "ui-sans-serif"],
+  ["ui-monospace", "ui-monospace"],
+  ["ui-rounded", "ui-rounded"],
+  ["emoji", "emoji"],
+  ["math", "math"],
+  ["fangsong", "fangsong"],
+  ["-apple-system", "-apple-system"],
+  ["blinkmacsystemfont", "BlinkMacSystemFont"],
 ]);
 const GLYPH_LANG_FAMILIES = {
   hans: ["PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Noto Sans CJK SC"],
@@ -742,7 +754,8 @@ function glyphFiniteNumber(value) {
 }
 
 function glyphCSSFamily(family) {
-  if (GLYPH_GENERIC_FAMILIES.has(family)) return family;
+  const canonical = GLYPH_GENERIC_FAMILIES.get(family.toLowerCase());
+  if (canonical) return canonical;
   let escaped = "";
   for (let i = 0; i < family.length; i += 1) {
     const code = family.charCodeAt(i);
@@ -783,9 +796,11 @@ function glyphFont(request) {
   const families = [];
   const seen = new Set();
   const append = (family) => {
-    if (typeof family !== "string" || family.length === 0 || seen.has(family)) return;
-    seen.add(family);
-    families.push(family);
+    if (typeof family !== "string" || family.length === 0) return;
+    const cssFamily = glyphCSSFamily(family);
+    if (seen.has(cssFamily)) return;
+    seen.add(cssFamily);
+    families.push(cssFamily);
   };
   for (const family of style.fontStack) append(family);
   for (const family of GLYPH_LANG_FAMILIES[glyphLanguageKey(style.lang)] ?? []) append(family);
@@ -795,7 +810,7 @@ function glyphFont(request) {
   append("sans-serif");
   const weight = style.weight === 0 ? 400 : Math.min(1000, Math.max(1, Math.round(style.weight)));
   const size = glyphDecimal(style.sizePx);
-  return `${style.italic ? "italic " : ""}${weight} ${size}px ${families.map(glyphCSSFamily).join(", ")}`;
+  return `${style.italic ? "italic " : ""}${weight} ${size}px ${families.join(", ")}`;
 }
 
 function glyphStringOffsets(text, clusterStarts) {
@@ -972,6 +987,10 @@ export function createGlyphEngine(deps = {}) {
         }
       }
     } catch {
+      if (canvas) {
+        safeCall(() => { canvas.width = 0; });
+        safeCall(() => { canvas.height = 0; });
+      }
       canvas = null;
       context = null;
     }

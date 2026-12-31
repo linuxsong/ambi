@@ -93,6 +93,7 @@ type webGlyphNegEntry struct {
 	descent         float32
 	advance         float32
 	clusterPrefixes []float32
+	color           bool
 }
 
 type webGlyphDesc struct {
@@ -429,6 +430,7 @@ func (s *webGlyphStore) recordNegative(pGen uint64, key string, ent webGlyphNegE
 		descent:         ent.descent,
 		advance:         ent.advance,
 		clusterPrefixes: slices.Clone(ent.clusterPrefixes),
+		color:           ent.color,
 	}
 	s.negBytes += charge
 }
@@ -555,6 +557,7 @@ func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webg
 			Descent:         ent.descent,
 			Advance:         ent.advance,
 			ClusterPrefixes: slices.Clone(ent.clusterPrefixes),
+			Color:           ent.color,
 		}
 		s.mu.Unlock()
 		return WebGlyphEntry{}, res
@@ -574,6 +577,7 @@ func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webg
 			neg.descent = res.Descent
 			neg.advance = res.Advance
 			neg.clusterPrefixes = slices.Clone(res.ClusterPrefixes)
+			neg.color = res.Color
 		}
 		s.recordNegative(pGen, key, neg)
 		return WebGlyphEntry{}, webglyph.Result{
@@ -582,6 +586,7 @@ func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webg
 			Descent:         neg.descent,
 			Advance:         neg.advance,
 			ClusterPrefixes: slices.Clone(neg.clusterPrefixes),
+			Color:           neg.color,
 		}
 	}
 
@@ -732,7 +737,7 @@ func classifyWebResponse(req webglyph.Request, res webglyph.Result) webglyph.Sta
 }
 
 func validNoInkResult(req webglyph.Request, res webglyph.Result) bool {
-	if res.Width != 0 || res.Height != 0 || len(res.Pixels) != 0 {
+	if res.Width != 0 || res.Height != 0 || len(res.Pixels) != 0 || res.Color != (req.ColorMode == webglyph.ColorModeColor) {
 		return false
 	}
 	if !isSafeWebCoord(res.BearingX) || !isSafeWebCoord(res.BearingY) || !isSafeWebCoord(res.Advance) || res.Advance < 0 {

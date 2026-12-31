@@ -764,6 +764,48 @@ func TestWebGlyphPendingAndNegativeCache(t *testing.T) {
 	}
 }
 
+func TestWebGlyphNoInkColorChannelAndCache(t *testing.T) {
+	tests := []struct {
+		name          string
+		mode          webglyph.ColorMode
+		providerColor bool
+		wantStatus    webglyph.Status
+		wantColor     bool
+	}{
+		{name: "mono_rejects_color", mode: webglyph.ColorModeMono, providerColor: true, wantStatus: webglyph.StatusRejected},
+		{name: "color_rejects_mono", mode: webglyph.ColorModeColor, providerColor: false, wantStatus: webglyph.StatusRejected},
+		{name: "color_replays_color", mode: webglyph.ColorModeColor, providerColor: true, wantStatus: webglyph.StatusNoInk, wantColor: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := NewFontSystem(Options{})
+			if err != nil {
+				t.Fatalf("NewFontSystem: %v", err)
+			}
+			defer fs.Close()
+			prov := &fakeWebGlyphProvider{fn: func(req webglyph.Request) webglyph.Result {
+				return webglyph.Result{
+					Status:          webglyph.StatusNoInk,
+					Advance:         4,
+					ClusterPrefixes: []float32{0, 4},
+					Color:           tc.providerColor,
+				}
+			}}
+			fs.SetWebGlyphProvider(prov)
+			req := makeWebRequest("A", 16)
+			req.ColorMode = tc.mode
+			_, first := fs.ResolveWebGlyph(req)
+			if first.Status != tc.wantStatus || first.Color != tc.wantColor {
+				t.Fatalf("first ResolveWebGlyph() = %+v", first)
+			}
+			_, cached := fs.ResolveWebGlyph(req)
+			if cached.Status != tc.wantStatus || cached.Color != tc.wantColor || prov.calls.Load() != 1 {
+				t.Fatalf("cached ResolveWebGlyph() = %+v, calls=%d", cached, prov.calls.Load())
+			}
+		})
+	}
+}
+
 func TestWebGlyphProviderSwitchingLimitsAndReentrancy(t *testing.T) {
 	fs, err := NewFontSystem(Options{})
 	if err != nil {

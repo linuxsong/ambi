@@ -29,10 +29,42 @@ INDEX_HTML = """<!doctype html>
 
 GLYPH_WORKER_MJS = """import { createWorkerRuntime } from "/worker.mjs";
 
+const fontAssignments = [];
+const capturedContexts = new WeakSet();
+const nativeGetContext = OffscreenCanvas.prototype.getContext;
+OffscreenCanvas.prototype.getContext = function(type, ...args) {
+  const context = nativeGetContext.call(this, type, ...args);
+  if (type !== "2d" || !context || capturedContexts.has(context)) return context;
+  let owner = context;
+  let descriptor = null;
+  while (owner && !descriptor) {
+    descriptor = Object.getOwnPropertyDescriptor(owner, "font");
+    owner = Object.getPrototypeOf(owner);
+  }
+  if (!descriptor?.get || !descriptor?.set) throw new Error("Canvas font accessor unavailable");
+  Object.defineProperty(context, "font", {
+    configurable: true,
+    enumerable: descriptor.enumerable,
+    get() { return descriptor.get.call(this); },
+    set(value) {
+      fontAssignments.push(String(value));
+      descriptor.set.call(this, value);
+    },
+  });
+  capturedContexts.add(context);
+  return context;
+};
+
 const runtime = createWorkerRuntime({ globalObj: self });
 self.onmessage = (event) => {
   try {
-    const results = event.data.requests.map((request) => runtime.host.webGlyphRasterize(request));
+    const fontsByRequest = [];
+    const results = event.data.requests.map((request) => {
+      const firstFont = fontAssignments.length;
+      const result = runtime.host.webGlyphRasterize(request);
+      fontsByRequest.push(fontAssignments.slice(firstFont));
+      return result;
+    });
     const before = runtime.getState().glyph;
     const capability = runtime.host.webGlyphCapability();
     runtime.host.dispose();
@@ -40,14 +72,15 @@ self.onmessage = (event) => {
     const lateStatus = runtime.host.webGlyphRasterize(event.data.requests[0]).status;
     runtime.host.dispose();
     const afterSecondDispose = runtime.getState().glyph;
-    postMessage({ results, before, after, afterSecondDispose, capability, lateStatus });
+    postMessage({ results, fontsByRequest, before, after, afterSecondDispose, capability, lateStatus });
   } catch (error) {
     postMessage({ fatal: String(error?.stack || error) });
   }
 };
 """
 
-SMOKE_MJS = r"""
+SMOKE_MJS = r"""import { packGlyphPixels } from "/worker.mjs";
+
 const MAX_DIMENSION = 1024;
 const PAD = 8;
 const RETRY_PAD = 32;
@@ -70,6 +103,28 @@ globalThis.__webGlyphReport = null;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function assertPremultiplicationVectors() {
+  const image = {
+    width: 4,
+    height: 1,
+    data: new Uint8Array([
+      200, 100, 50, 0,
+      255, 128, 64, 255,
+      200, 100, 50, 128,
+      1, 2, 3, 128,
+    ]),
+  };
+  const expected = [
+    0, 0, 0, 0,
+    255, 128, 64, 255,
+    100, 50, 25, 128,
+    1, 1, 2, 128,
+  ];
+  const actual = packGlyphPixels(image, { minX: 0, minY: 0, maxX: 3, maxY: 0 }, 1);
+  assert(actual.width === 4 && actual.height === 1, "premultiplication vector dimensions");
+  assert(JSON.stringify(Array.from(actual.pixels)) === JSON.stringify(expected), `premultiplication vectors: ${actual.pixels} !== ${expected}`);
 }
 
 function utf8Length(text) {
@@ -327,27 +382,30 @@ function inkSummary(result) {
 
 function makeRequests() {
   const base = { fontStack: ["system-ui"], sizePx: 64, weight: 400, italic: false, lang: "zh-Hans", dpr: 2 };
-  const request = (name, text, colorMode, overrides = {}) => ({
+  const request = (name, text, colorMode, expectedStatus, overrides = {}) => ({
     name,
     text,
     colorMode,
+    expectedStatus,
     clusterStarts: [0],
     rightToLeft: false,
     ...overrides,
     style: { ...base, ...(overrides.style || {}) },
   });
   return [
-    request("cjk", "中", 0),
-    request("cjk-run", "中A", 0, { clusterStarts: [0, 3] }),
-    request("zwj", "👨‍👩‍👧‍👦", 1),
-    request("skin-tone", "👋🏽", 1),
-    request("vs15", "☝︎", 1),
-    request("vs16", "☝️", 1),
-    request("keycap", "1️⃣", 1),
-    request("flag", "🇨🇳", 1),
-    request("rtl", "אב", 0, { clusterStarts: [0, 2], rightToLeft: true, style: { lang: "he" } }),
-    request("no-ink", " ", 0),
-    request("too-large", "中", 0, { style: { sizePx: 2000 } }),
+    request("cjk", "中", 0, 0),
+    request("cjk-run", "中A", 0, 0, { clusterStarts: [0, 3] }),
+    request("zwj", "👨‍👩‍👧‍👦", 1, 0),
+    request("skin-tone", "👋🏽", 1, 0),
+    request("vs15", "☝︎", 1, 0),
+    request("vs16", "☝️", 1, 0),
+    request("keycap", "1️⃣", 1, 0),
+    request("flag", "🇨🇳", 1, 0),
+    request("rtl", "אב", 0, 0, { clusterStarts: [0, 2], rightToLeft: true, style: { lang: "he" } }),
+    request("font-case", "中", 0, 0, { style: { fontStack: ["blinkmacsystemfont", "SERIF"], lang: "" } }),
+    request("font-case-canonical", "中", 0, 0, { style: { fontStack: ["BlinkMacSystemFont", "serif"], lang: "" } }),
+    request("no-ink", " ", 0, 2),
+    request("too-large", "中", 0, 3, { style: { sizePx: 2000 } }),
   ];
 }
 
@@ -367,7 +425,26 @@ function runWorker(requests) {
   });
 }
 
+function assertRequestContract(request, actual) {
+  assert(actual.status === request.expectedStatus, `${request.name} normative status: ${actual.status} !== ${request.expectedStatus}`);
+  if (request.expectedStatus === 3) return;
+  if (request.expectedStatus === 2) {
+    assert(actual.width === 0 && actual.height === 0, `${request.name} NoInk dimensions`);
+    assert(actual.pixels.byteLength === 0, `${request.name} NoInk pixel length`);
+    return;
+  }
+  assert(actual.width > 0 && actual.height > 0, `${request.name} Ready dimensions`);
+  assert(inkSummary(actual).nonZero > 0, `${request.name} Ready has no nonzero alpha`);
+  assert(actual.clusterPrefixes.length === request.clusterStarts.length + 1, `${request.name} Ready prefix count`);
+  assert(actual.clusterPrefixes[0] === 0, `${request.name} Ready prefix origin`);
+  for (let index = 1; index < actual.clusterPrefixes.length; index += 1) {
+    assert(actual.clusterPrefixes[index] >= actual.clusterPrefixes[index - 1], `${request.name} Ready prefix ${index} decreased`);
+  }
+  assert(actual.clusterPrefixes[actual.clusterPrefixes.length - 1] === actual.advance, `${request.name} Ready prefix endpoint`);
+}
+
 async function main() {
+  assertPremultiplicationVectors();
   const requests = makeRequests();
   await document.fonts.ready;
   requests.forEach((request) => referenceRasterize(request));
@@ -383,9 +460,19 @@ async function main() {
   const summaries = [];
   for (let index = 0; index < requests.length; index += 1) {
     const request = requests[index];
-    const expected = referenceRasterize(request);
     const actual = workerResult.results[index];
+    assertRequestContract(request, actual);
+    const expected = request.name === "font-case"
+      ? workerResult.results[requests.findIndex((item) => item.name === "font-case-canonical")]
+      : referenceRasterize(request);
     compareResult(actual, expected, request.name);
+    if (request.name === "font-case" || request.name === "font-case-canonical") {
+      const fonts = workerResult.fontsByRequest[index];
+      assert(fonts.length >= 2, `${request.name} did not configure Worker Canvas font`);
+      for (const font of fonts) {
+        assert(font === "400 64px BlinkMacSystemFont, serif, sans-serif", `${request.name} serialized font: ${font}`);
+      }
+    }
     if (request.colorMode === 1 && actual.status === 0) {
       for (let pixel = 0; pixel < actual.pixels.length; pixel += 4) {
         const alpha = actual.pixels[pixel + 3];
@@ -401,6 +488,7 @@ async function main() {
     const request = requests.find((item) => item.name === name);
     const black = inkSummary(referenceRasterize(request, "#000000"));
     const white = inkSummary(referenceRasterize(request, "#ffffff"));
+    assert(black.nonZero > 0 && white.nonZero > 0, `${name} black/white contrast has no ink`);
     const contrast = { name, black, white };
     contrasts.push(contrast);
     console.log(`WEBGLYPH_CONTRAST ${JSON.stringify(contrast)}`);
@@ -419,10 +507,15 @@ main().catch((error) => {
 
 class SmokeServer:
     def __init__(self) -> None:
+        worker_source = WORKER_SOURCE.read_text()
+        pack_marker = "function packGlyphPixels(image, ink, colorMode) {"
+        if worker_source.count(pack_marker) != 1:
+            raise RuntimeError("Web glyph pack function export marker missing")
+        worker_source = worker_source.replace(pack_marker, f"export {pack_marker}", 1)
         routes = {
             "/": ("text/html; charset=utf-8", INDEX_HTML.encode()),
             "/index.html": ("text/html; charset=utf-8", INDEX_HTML.encode()),
-            "/worker.mjs": ("text/javascript; charset=utf-8", WORKER_SOURCE.read_bytes()),
+            "/worker.mjs": ("text/javascript; charset=utf-8", worker_source.encode()),
             "/glyph-worker.mjs": ("text/javascript; charset=utf-8", GLYPH_WORKER_MJS.encode()),
             "/smoke.mjs": ("text/javascript; charset=utf-8", SMOKE_MJS.encode()),
         }

@@ -102,7 +102,7 @@ func TestJSWebGlyphProviderRoundTripAndPixelOwnership(t *testing.T) {
 			})
 			defer fn.Release()
 
-			provider := newJSWebGlyphProvider(host)
+			provider := newJSWebGlyphProvider(host, nil)
 			got := provider.Rasterize(testJSWebGlyphRequest(mode))
 			if got.Status != webglyph.StatusReady || !webglyph.ValidateResult(testJSWebGlyphRequest(mode), got) {
 				t.Fatalf("Rasterize() = %+v", got)
@@ -139,6 +139,9 @@ func TestJSWebGlyphProviderStatusesAndMalformedPayloads(t *testing.T) {
 			*res = testJSWebGlyphResult(webglyph.StatusNoInk, webglyph.ColorModeMono)
 			res.ClusterPrefixes = []float32{0, 21, 20}
 		}, want: webglyph.StatusRejected},
+		{name: "no_ink_wrong_channel", mutate: func(res *webglyph.Result) {
+			*res = testJSWebGlyphResult(webglyph.StatusNoInk, webglyph.ColorModeColor)
+		}, want: webglyph.StatusRejected},
 		{name: "too_large", mutate: func(res *webglyph.Result) { *res = webglyph.Result{Status: webglyph.StatusTooLarge} }, want: webglyph.StatusTooLarge},
 		{name: "rejected", mutate: func(res *webglyph.Result) { *res = webglyph.Result{Status: webglyph.StatusRejected} }, want: webglyph.StatusRejected},
 		{name: "unknown", mutate: func(res *webglyph.Result) { res.Status = webglyph.Status(99) }, want: webglyph.StatusRejected},
@@ -157,7 +160,7 @@ func TestJSWebGlyphProviderStatusesAndMalformedPayloads(t *testing.T) {
 				return jsValueFromWebGlyphResult(res)
 			})
 			defer fn.Release()
-			got := newJSWebGlyphProvider(host).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono))
+			got := newJSWebGlyphProvider(host, nil).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono))
 			if got.Status != tc.want {
 				t.Fatalf("status = %d, want %d (%+v)", got.Status, tc.want, got)
 			}
@@ -166,8 +169,38 @@ func TestJSWebGlyphProviderStatusesAndMalformedPayloads(t *testing.T) {
 
 	host, fn := newTestJSWebGlyphHost(func(js.Value) any { return nil })
 	defer fn.Release()
-	if got := newJSWebGlyphProvider(host).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected {
+	if got := newJSWebGlyphProvider(host, nil).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected {
 		t.Fatalf("non-object JS result = %+v", got)
+	}
+}
+
+func TestJSWebGlyphProviderRejectsMalformedJSFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		mode   webglyph.ColorMode
+		status webglyph.Status
+		mutate func(js.Value)
+	}{
+		{name: "status_overflow", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("status", 256) }},
+		{name: "status_fraction", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("status", 1.9) }},
+		{name: "status_string", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("status", "0") }},
+		{name: "width_fraction", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("width", 1.9) }},
+		{name: "ready_missing_bearing_x", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("bearingX", js.Undefined()) }},
+		{name: "ready_string_bearing_x", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("bearingX", "0") }},
+		{name: "prefixes_missing", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Set("clusterPrefixes", js.Undefined()) }},
+		{name: "prefix_string", status: webglyph.StatusReady, mutate: func(raw js.Value) { raw.Get("clusterPrefixes").SetIndex(0, "0") }},
+		{name: "mono_no_ink_color", mode: webglyph.ColorModeMono, status: webglyph.StatusNoInk, mutate: func(raw js.Value) { raw.Set("color", true) }},
+		{name: "color_no_ink_mono", mode: webglyph.ColorModeColor, status: webglyph.StatusNoInk, mutate: func(raw js.Value) { raw.Set("color", false) }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := testJSWebGlyphRequest(tc.mode)
+			raw := jsValueFromWebGlyphResult(testJSWebGlyphResult(tc.status, tc.mode))
+			tc.mutate(raw)
+			if got := decodeJSWebGlyphResult(req, raw); got.Status != webglyph.StatusRejected {
+				t.Fatalf("decodeJSWebGlyphResult() = %+v", got)
+			}
+		})
 	}
 }
 
@@ -178,7 +211,7 @@ func TestJSWebGlyphProviderRejectsExceptionsAndClosedHost(t *testing.T) {
 		return jsValueFromWebGlyphResult(testJSWebGlyphResult(webglyph.StatusReady, webglyph.ColorModeMono))
 	})
 	defer fn.Release()
-	provider := newJSWebGlyphProvider(host)
+	provider := newJSWebGlyphProvider(host, nil)
 	invalid := testJSWebGlyphRequest(webglyph.ColorModeMono)
 	invalid.Text = ""
 	if got := provider.Rasterize(invalid); got.Status != webglyph.StatusRejected || called {
@@ -187,7 +220,7 @@ func TestJSWebGlyphProviderRejectsExceptionsAndClosedHost(t *testing.T) {
 
 	throwing := js.Global().Get("Object").New()
 	throwing.Set("webGlyphRasterize", js.Global().Get("Function").New("throw new Error('glyph failure')"))
-	if got := newJSWebGlyphProvider(throwing).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected {
+	if got := newJSWebGlyphProvider(throwing, nil).Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected {
 		t.Fatalf("JS exception status = %d", got.Status)
 	}
 
@@ -199,8 +232,14 @@ func TestJSWebGlyphProviderRejectsExceptionsAndClosedHost(t *testing.T) {
 	if got := first.Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusReady {
 		t.Fatalf("stable provider before dispose = %+v", got)
 	}
-	host.Set("webGlyphRasterize", js.Undefined())
-	if got := first.Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected {
-		t.Fatalf("stable provider after host disposal = %+v", got)
+	called = false
+	if err := platform.Run(nil); err == nil {
+		t.Fatal("Run() without attach unexpectedly succeeded")
+	}
+	if platform.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs() = %d after teardown", platform.LiveJSFuncs())
+	}
+	if got := first.Rasterize(testJSWebGlyphRequest(webglyph.ColorModeMono)); got.Status != webglyph.StatusRejected || called {
+		t.Fatalf("closed provider reached host: %+v, called=%v", got, called)
 	}
 }

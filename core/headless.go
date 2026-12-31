@@ -1980,7 +1980,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
 }
 
 func (hc *headlessCore) SemanticTree() any {

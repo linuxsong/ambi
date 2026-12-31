@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -292,6 +293,9 @@ type TextFieldState struct {
 	lastCanUndo bool
 	lastCanRedo bool
 	inMutation  bool
+
+	historyClearRev  uint64 // Public clears survive a rejected strict edit.
+	coalesceBreakRev uint64 // Explicit merge barriers survive rollback.
 }
 
 // NewTextFieldState constructs an unbound TextFieldState initialized with initial.
@@ -587,7 +591,7 @@ func (s *TextFieldState) undoInternal() bool {
 	s.undoBytes -= entry.cost
 	s.redo = append(s.redo, entry)
 	s.redoBytes += entry.cost
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 
 	newLen := entry.newBytes.Len()
 	oldStr := entry.oldBytes.String()
@@ -622,7 +626,7 @@ func (s *TextFieldState) redoInternal() bool {
 	s.redoBytes -= entry.cost
 	s.undo = append(s.undo, entry)
 	s.undoBytes += entry.cost
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 
 	oldLen := entry.oldBytes.Len()
 	newStr := entry.newBytes.String()
@@ -637,6 +641,7 @@ func (s *TextFieldState) ClearHistory() {
 		panic(errNilTextFieldState)
 	}
 	s.checkMutationAllowed("TextFieldState.ClearHistory")
+	s.historyClearRev++
 	s.clearHistoryStacks()
 	if s.syncHistoryFlip() {
 		s.notifyDeps(false, false, true)
@@ -650,12 +655,13 @@ func (s *TextFieldState) clearHistoryStacks() {
 	s.redo = nil
 	s.undoBytes = 0
 	s.redoBytes = 0
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 }
 
 func (s *TextFieldState) breakUndoCoalescing() {
 	if s != nil {
 		s.lastMerge = editMergeNone
+		s.coalesceBreakRev++
 	}
 }
 
@@ -731,7 +737,7 @@ func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextS
 		s.recordDiff(start, oldEnd, newEnd)
 		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, text.AffinityStrong, merge)
 	} else {
-		s.lastMerge = editMergeNone
+		s.breakUndoCoalescing()
 	}
 	if bumpPasteRev && (textChanged || selChanged) {
 		s.bumpPasteEditRev()
@@ -739,6 +745,45 @@ func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextS
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged || affChanged, histFlipped)
 	return textChanged, selChanged
+}
+
+// commitControlledProjection publishes a verified frame without running input
+// filters or edit callbacks. History tracks visible edits, while the diff ring
+// tracks every actual change to the backing document.
+func (s *TextFieldState) commitControlledProjection(proj editableFrameProjection, base *strictFrameBaseline, textSub, selSub *nodeSubscriber) (textMutated, selMutated bool) {
+	textMutated, selMutated = proj.changesText(), proj.changesSel()
+	oldSel := s.sel
+	var start, oldEnd, newEnd int
+	if textMutated {
+		start, oldEnd, newEnd = computeTextDiff(s.text, proj.text)
+		s.recordDiff(start, oldEnd, newEnd)
+	}
+	switch proj.kind {
+	case controlledProjStrictClear:
+		s.clearHistoryStacks()
+	case controlledProjStrictRevert:
+		s.undo, s.redo = slices.Clone(base.baseUndo), slices.Clone(base.baseRedo)
+		s.undoBytes, s.redoBytes = base.baseUndoBytes, base.baseRedoBytes
+		if s.coalesceBreakRev == base.postCoalesceBreakRev && base.baseLastMerge != editMergeNone {
+			s.lastMerge = base.baseLastMerge
+		} else {
+			s.breakUndoCoalescing()
+		}
+	case controlledProjStrictRewrite:
+		s.undo, s.undoBytes = slices.Clone(base.baseUndo), base.baseUndoBytes
+		start, oldEnd, newEnd = computeTextDiff(base.baseText, proj.text)
+		s.pushUndo(start, base.baseText[start:oldEnd], proj.text[start:newEnd], base.baseSel, proj.sel, base.baseAff, proj.aff, editMergeNone)
+	case controlledProjSync:
+		s.pushUndo(start, s.text[start:oldEnd], proj.text[start:newEnd], oldSel, proj.sel, s.affinity, proj.aff, editMergeNone)
+	default:
+		// Initial text has no user-visible predecessor.
+	}
+	s.text, s.sel, s.affinity = proj.text, proj.sel, proj.aff
+	if textMutated || proj.sel != oldSel {
+		s.bumpPasteEditRev()
+	}
+	s.notifyDepsExcluding(textMutated, selMutated, s.syncHistoryFlip(), textSub, selSub)
+	return textMutated, selMutated
 }
 
 func (s *TextFieldState) pushUndo(start int, oldSeg, newSeg string, oldSel, newSel TextSelection, oldAff, newAff text.Affinity, merge editMergeKind) {
@@ -769,7 +814,11 @@ func (s *TextFieldState) pushUndo(start int, oldSeg, newSeg string, oldSel, newS
 	}
 	s.undo = append(s.undo, entry)
 	s.undoBytes += cost
-	s.lastMerge = merge
+	if merge == editMergeNone {
+		s.breakUndoCoalescing()
+	} else {
+		s.lastMerge = merge
+	}
 	s.evictUndoBudget()
 }
 
@@ -836,6 +885,12 @@ func (s *TextFieldState) evictUndoBudget() {
 }
 
 func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
+	s.notifyDepsExcluding(textChanged, selChanged, histFlipped, nil, nil)
+}
+
+// The host has already rendered its projection. Other readers still need
+// invalidation, including those observing changes to undo availability.
+func (s *TextFieldState) notifyDepsExcluding(textChanged, selChanged, histFlipped bool, textSub, selSub *nodeSubscriber) {
 	if textChanged {
 		s.textDep.src.version++
 	}
@@ -861,8 +916,8 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 		return
 	}
 	// Fast zero-allocation path when only inline nodeSubscribers are attached.
-	tFast := tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnly()
-	sFast := sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnly()
+	tFast := tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnlyExcluding(textSub)
+	sFast := sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnlyExcluding(selSub)
 	if hLen == 0 && tFast && sFast {
 		return
 	}
@@ -874,10 +929,10 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 		}
 	}()
 	if !tFast {
-		s.textDep.src.subs.notify(&pass, true)
+		s.textDep.src.subs.notifyExcluding(&pass, true, textSub)
 	}
 	if !sFast {
-		s.selDep.src.subs.notify(&pass, true)
+		s.selDep.src.subs.notifyExcluding(&pass, true, selSub)
 	}
 	if hLen > 0 {
 		s.historyDep.src.subs.notify(&pass, true)

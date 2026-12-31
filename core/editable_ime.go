@@ -458,18 +458,18 @@ type imeCompView struct {
 	clauses      []platform.PreeditClause
 }
 
-func imeCaretAnchorView(state *TextFieldState, comp imeCompView) (int, text.Affinity) {
-	if state == nil {
-		return 0, text.AffinityStrong
-	}
+func imeCaretAnchorView(v editableDocView, comp imeCompView) (int, text.Affinity) {
 	if comp.active {
-		return state.sel.Range().Start + comp.selEnd, text.AffinityStrong
+		return v.sel.Range().Start + comp.selEnd, text.AffinityStrong
 	}
-	return state.sel.Focus, state.affinity
+	return v.sel.Focus, v.aff
 }
 
 func (p *framePipeline) activeIMEView(n *RenderNode) imeCompView {
 	if p == nil || p.tree == nil || n == nil {
+		return imeCompView{}
+	}
+	if ec := n.editableCold(); ec == nil || ec.proj.breaksIME() {
 		return imeCompView{}
 	}
 	if p.verifyOnly {
@@ -811,6 +811,36 @@ func (s *TextFieldState) onProgrammaticMutationKind(textMutated, selMutated bool
 			w.wakeIfNeedsNextFrame()
 		}
 	}
+}
+
+// syncIMEAfterControlledCommit publishes the invalidation in memory. The frame
+// already hid preedit, and platform sync and any wake belong to the frame exit.
+func (w *Window) syncIMEAfterControlledCommit(t *treeStore, nodeID NodeID, state *TextFieldState, textMutated, selMutated, epochChanged, skipPaint bool) {
+	brokeComp := w.ime.comp.active && w.ime.comp.statePtr == state
+	if brokeComp {
+		prevID := w.ime.comp.nodeID
+		w.ime.comp.clear()
+		if skipPaint || prevID != nodeID {
+			t.markDirty(t.arena.resolve(prevID), dirtyPaint)
+		}
+	}
+	if (brokeComp || epochChanged) && w.ime.session.id != 0 && w.ime.session.statePtr == state {
+		w.rotateActiveIMESession()
+	}
+	invalidate := textMutated || brokeComp || epochChanged
+	if !invalidate && !selMutated {
+		return
+	}
+	if !brokeComp && !w.isStateFocusedEditable(state) {
+		return
+	}
+	w.ime.editSeq++
+	if invalidate {
+		w.ime.externalInvalidation++
+	}
+	w.noteIMEPendingChangeCause(platform.TextChangeExternal)
+	w.ime.queryCache.clear()
+	w.markIMESyncDirty()
 }
 
 func (w *Window) discardCompositionInFrame(t *treeStore) {
@@ -1528,9 +1558,14 @@ func (w *Window) commitIMECompositionCore(
 		oldSel := expectedState.sel
 		multi := ec.spec.LineLimits.isMulti()
 		allowTab := multi || ec.spec.AcceptsTab
-		tChanged, sChanged, accepted, err := expectedState.applyFilteredEdit(
-			oldSel.Range(), compText, ec.spec.InputFilter, multi, allowTab, editMergeNone,
-		)
+		var tChanged, sChanged, accepted bool
+		var err error
+		ec.withStrictEditMutation(w, targetID, expectedState, func() bool {
+			tChanged, sChanged, accepted, err = expectedState.applyFilteredEdit(
+				oldSel.Range(), compText, ec.spec.InputFilter, multi, allowTab, editMergeNone,
+			)
+			return tChanged
+		})
 		if err != nil {
 			w.reportWindowError(err)
 		} else if accepted {

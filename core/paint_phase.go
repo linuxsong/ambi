@@ -247,6 +247,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	}
 	if w := p.liveOpenWindow(); w != nil {
 		w.syncIMEAfterCommit()
+		if w.ime.sync.syncDirty {
+			w.wakeIfNeedsNextFrame()
+		}
 	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
@@ -319,6 +322,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale || p.physWidth != p.lastPhysW || p.physHeight != p.lastPhysH
+	hadPendingBindingsSync := p.pendingBindingsSync
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -352,6 +356,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if batched {
 			onErr = p.enqueueBoundaryError
 		}
+		presentSt.phase1Started = true
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
@@ -386,7 +391,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
 		if p.lastVerifyErr == nil {
 			p.lastVerifyErr = p.verifyCommittedAlias()
 		}
@@ -405,7 +410,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
-		p.commitEditableFrames()
+		p.commitEditableFrames(false)
 		p.commitIMEFrameState(false)
 	}
 	if !p.verifyOnly && p.win != nil {

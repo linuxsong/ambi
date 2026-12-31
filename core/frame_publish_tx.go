@@ -715,7 +715,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	if p.canvasPaintTxActive {
 		p.rollbackCanvasPaintTx()
 	}
-	if p.handleIndex.open || (st != nil && st.hadPhase1) {
+	if p.handleIndex.open || (st != nil && (st.hadPhase1 || st.phase1Started)) {
 		p.pendingBindingsSync = true
 	}
 	p.publishScratch.reset()
@@ -727,7 +727,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	if p.tree != nil {
 		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlays...)
 		p.tree.pruneDeadRefs()
-		p.tree.pruneDeadTextFieldHosts()
+		p.clearEditableProjectionsOnUnwind()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true

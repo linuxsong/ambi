@@ -1184,21 +1184,27 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				}
 			}
 			dc.editable = &editableCold{
-				state:            sc.editable.state,
-				spec:             EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder},
-				fontSize:         sc.editable.fontSize,
-				lineHeight:       sc.editable.lineHeight,
-				weight:           sc.editable.weight,
-				textAlign:        sc.editable.textAlign,
-				lang:             sc.editable.lang,
-				family:           sc.editable.family,
-				redacted:         sc.editable.redacted,
-				textScaleFixed:   sc.editable.textScaleFixed,
-				preedit:          preeditCopy,
-				committedScrollX: sc.editable.committedScrollX,
-				frameScrollX:     sc.editable.committedScrollX,
-				preferredX:       sc.editable.preferredX,
+				state:             sc.editable.state,
+				spec:              EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder, Controlled: sc.editable.spec.Controlled},
+				controlledTracked: sc.editable.controlledTracked,
+				lastControlled:    sc.editable.lastControlled,
+				proj:              sc.editable.proj,
+				strictBase:        sc.editable.strictBase,
+				fontSize:          sc.editable.fontSize,
+				lineHeight:        sc.editable.lineHeight,
+				weight:            sc.editable.weight,
+				textAlign:         sc.editable.textAlign,
+				lang:              sc.editable.lang,
+				family:            sc.editable.family,
+				redacted:          sc.editable.redacted,
+				textScaleFixed:    sc.editable.textScaleFixed,
+				preedit:           preeditCopy,
+				committedScrollX:  sc.editable.committedScrollX,
+				frameScrollX:      sc.editable.committedScrollX,
+				preferredX:        sc.editable.preferredX,
 			}
+			dc.editable.strictBase.baseUndo = slices.Clone(sc.editable.strictBase.baseUndo)
+			dc.editable.strictBase.baseRedo = slices.Clone(sc.editable.strictBase.baseRedo)
 		}
 		if sc.textLink != nil {
 			dc.textLink = &textLinkCold{
@@ -1480,7 +1486,7 @@ func (p *framePipeline) verifyFrameAgainstOracleWithScroll(
 	skipPaint bool,
 	scrollBatch *scrollCmdBatch,
 ) (err error) {
-	return p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, now, scrollbarNow, refTree, tape, skipPaint, scrollBatch, nil, nil, false)
+	return p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, now, scrollbarNow, refTree, tape, skipPaint, scrollBatch, nil, nil, false, p.pendingBindingsSync)
 }
 
 func (p *framePipeline) verifyFrameAgainstOracleFull(
@@ -1493,7 +1499,7 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 	scrollBatch *scrollCmdBatch,
 	mainTruncatedIDs map[NodeID]struct{},
 	mainResolvedSel *resolvedFrameTextSelection,
-	idleVerify bool,
+	idleVerify, hadPendingBindingsSync bool,
 ) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
@@ -1502,6 +1508,7 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 	scale = normalizeScale(scale)
 	refTree.verifyScale = scale
 	refPipe := newVerifyFramePipeline(refTree, p.fonts)
+	refPipe.pendingBindingsSync = hadPendingBindingsSync
 	seedVerifyScrollbarState(refPipe, scrollbarNow)
 	refPipe.now = now
 	refPipe.viewWidth = width
@@ -4617,6 +4624,16 @@ func compareNodeTextLink(path string, mn, rn *RenderNode) error {
 	return nil
 }
 
+func strictFrameBaselineEqual(a, b *strictFrameBaseline) bool {
+	return a.active == b.active && a.state == b.state && a.baseText == b.baseText &&
+		a.baseSel == b.baseSel && a.baseAff == b.baseAff &&
+		slices.Equal(a.baseUndo, b.baseUndo) && slices.Equal(a.baseRedo, b.baseRedo) &&
+		a.baseUndoBytes == b.baseUndoBytes && a.baseRedoBytes == b.baseRedoBytes &&
+		a.baseLastMerge == b.baseLastMerge && a.prevEditedSinceFocus == b.prevEditedSinceFocus &&
+		a.baseHistoryClearRev == b.baseHistoryClearRev && a.postEditSel == b.postEditSel &&
+		a.postEditAff == b.postEditAff && a.postCoalesceBreakRev == b.postCoalesceBreakRev
+}
+
 func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	var me, re *editableCold
 	if mn.cold != nil {
@@ -4630,6 +4647,10 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	}
 	if me == nil {
 		return nil
+	}
+	if me.spec.Controlled != re.spec.Controlled || me.controlledTracked != re.controlledTracked ||
+		me.lastControlled != re.lastControlled || me.proj != re.proj || !strictFrameBaselineEqual(&me.strictBase, &re.strictBase) {
+		return mismatchf("%s controlled editable mismatch", path)
 	}
 	if me.state != re.state ||
 		me.spec.LineLimits != re.spec.LineLimits ||

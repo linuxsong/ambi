@@ -271,7 +271,11 @@ func (w *Window) applyEditableEditResult(t *treeStore, targetID NodeID, rng Text
 		w.breakActiveCompositionExternal(t, targetID)
 		merge = editMergeNone
 	}
-	tChanged, sChanged := state.commitPreparedEdit(prep, merge)
+	var tChanged, sChanged bool
+	ec.withStrictEditMutation(w, targetID, state, func() bool {
+		tChanged, sChanged = state.commitPreparedEdit(prep, merge)
+		return tChanged
+	})
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
 	}
@@ -436,7 +440,12 @@ func (w *Window) handleEditableTab(t *treeStore, targetID NodeID, ec *editableCo
 		return w.applyEditableInsert(t, targetID, "\t", editMergeNone)
 	}
 	oldSel := state.sel
-	tChanged, sChanged, accepted, err := state.applyBlockIndent(oldSel, outdent, true, ec.spec.InputFilter)
+	var tChanged, sChanged, accepted bool
+	var err error
+	ec.withStrictEditMutation(w, targetID, state, func() bool {
+		tChanged, sChanged, accepted, err = state.applyBlockIndent(oldSel, outdent, true, ec.spec.InputFilter)
+		return tChanged
+	})
 	if err != nil {
 		w.reportWindowError(err)
 		return true
@@ -478,13 +487,13 @@ func (w *Window) dispatchKeyL15EditableForOS(t *treeStore, focusedID NodeID, foc
 		return w.handleEditableTab(t, fn.id, ec, ev.Modifiers == ModifierShift)
 	}
 	if ev.Modifiers == mod {
-		if consumed := w.handleEditableModKeyForOS(t, fn, ec, ev.Key, goos); consumed {
+		if consumed := w.handleEditableModKeyEventForOS(t, fn, ec, ev, goos); consumed {
 			return true
 		}
 	}
 	if ev.Modifiers == mod|ModifierShift && ev.Key == "z" {
 		if !ec.spec.ReadOnly {
-			w.applyEditableUndoRedo(t, fn.id, ec.state, true)
+			w.applyEditableUndoRedo(t, fn, ec, true)
 		}
 		return true
 	}
@@ -546,12 +555,22 @@ func (w *Window) handleEditableModKey(t *treeStore, fn *RenderNode, ec *editable
 }
 
 func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *editableCold, key KeyName, goos string) bool {
+	return w.handleEditableModKeyEventForOS(t, fn, ec, KeyEvent{Key: key}, goos)
+}
+
+func (w *Window) handleEditableModKeyEventForOS(t *treeStore, fn *RenderNode, ec *editableCold, ev KeyEvent, goos string) bool {
 	state := ec.state
-	switch key {
+	switch ev.Key {
 	case "a":
+		if ev.Repeat {
+			return true
+		}
 		w.applyEditableSelection(t, fn.id, TextSelection{Anchor: 0, Focus: len(state.text)}, text.AffinityStrong)
 		return true
 	case "c":
+		if ev.Repeat {
+			return true
+		}
 		if !state.sel.Collapsed() && w.app != nil {
 			r := state.sel.Range()
 			if err := w.app.writeClipboardTextInternal(state.text[r.Start:r.End]); err != nil {
@@ -560,6 +579,9 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 		}
 		return true
 	case "x":
+		if ev.Repeat {
+			return true
+		}
 		if ec.spec.ReadOnly || state.sel.Collapsed() {
 			return true
 		}
@@ -573,13 +595,13 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 		return true
 	case "z":
 		if !ec.spec.ReadOnly {
-			w.applyEditableUndoRedo(t, fn.id, state, false)
+			w.applyEditableUndoRedo(t, fn, ec, false)
 		}
 		return true
 	case "y":
 		if redoYKeyAllowed(goos) {
 			if !ec.spec.ReadOnly {
-				w.applyEditableUndoRedo(t, fn.id, state, true)
+				w.applyEditableUndoRedo(t, fn, ec, true)
 			}
 			return true
 		}
@@ -587,6 +609,9 @@ func (w *Window) handleEditableModKeyForOS(t *treeStore, fn *RenderNode, ec *edi
 	case KeyEnter:
 		if !ec.spec.LineLimits.isMulti() {
 			return false
+		}
+		if ev.Repeat {
+			return true
 		}
 		if ec.spec.OnSubmit != nil {
 			cb := ec.spec.OnSubmit
@@ -640,7 +665,11 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 	if !w.isCutCommitStillValid(targetID, state, prep, prepFocusSeq) {
 		return
 	}
-	tChanged, sChanged := state.commitPreparedEdit(prep, editMergeNone)
+	var tChanged, sChanged bool
+	ec.withStrictEditMutation(w, targetID, state, func() bool {
+		tChanged, sChanged = state.commitPreparedEdit(prep, editMergeNone)
+		return tChanged
+	})
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
 	}
@@ -864,25 +893,33 @@ func (w *Window) applyEditablePasteInsert(t *treeStore, targetID NodeID, clipTex
 		return
 	}
 	w.breakActiveCompositionExternal(t, targetID)
-	tChanged, sChanged := state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
+	var tChanged, sChanged bool
+	ec.withStrictEditMutation(w, targetID, state, func() bool {
+		tChanged, sChanged = state.commitPreparedEditKeepPasteRev(prep, editMergeNone)
+		return tChanged
+	})
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
 	}
 	w.fireEditableCallbacks(t, targetID, state, prep.oldSel, tChanged, sChanged)
 }
 
-func (w *Window) applyEditableUndoRedo(t *treeStore, targetID NodeID, state *TextFieldState, redo bool) {
+func (w *Window) applyEditableUndoRedo(t *treeStore, fn *RenderNode, ec *editableCold, redo bool) {
+	targetID, state := fn.id, ec.state
 	oldText, oldSel := state.text, state.sel
-	var ok bool
-	if redo {
-		ok = state.redoInternal()
-	} else {
-		ok = state.undoInternal()
-	}
+	var ok, tChanged bool
+	ec.withStrictEditMutation(w, targetID, state, func() bool {
+		if redo {
+			ok = state.redoInternal()
+		} else {
+			ok = state.undoInternal()
+		}
+		tChanged = state.text != oldText
+		return tChanged
+	})
 	if !ok {
 		return
 	}
-	tChanged := state.text != oldText
 	sChanged := state.sel != oldSel
 	if tChanged || sChanged {
 		w.recordEditableMutationOrigin(targetID, state)
@@ -904,6 +941,9 @@ func (w *Window) handleEditableNavOrEditKeyForOS(t *treeStore, fn *RenderNode, e
 			if !ec.spec.ReadOnly {
 				w.applyEditableInsert(t, fn.id, "\n", editMergeNone)
 			}
+			return true
+		}
+		if ev.Repeat {
 			return true
 		}
 		if ec.spec.OnSubmit != nil {

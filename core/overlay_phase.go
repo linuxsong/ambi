@@ -315,6 +315,7 @@ type presentRestartState struct {
 	forceSummary           bool
 	forceOverlays          bool
 	phase1Ran              bool
+	phase1Started          bool
 	hadPhase1              bool
 	mainRecovered          bool
 	hadOverlayReconcile    bool
@@ -660,6 +661,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			}
 			return nil
 		}
+		p.refreshEditableProjections()
 		if st.vpChanged {
 			p.render.visualStale = true
 		}

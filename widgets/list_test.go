@@ -1,0 +1,609 @@
+package widgets_test
+
+import (
+	"math"
+	"slices"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
+)
+
+func listKey(s string) string                          { return s }
+func listRow(_ *core.Cx, _ int, s string) core.Element { return core.Text(s).ID("cell-" + s) }
+
+func listHost(t *testing.T, el core.Element, height float32) *dev.Headless {
+	t.Helper()
+	h := dev.NewHeadless(el, dev.WithSize(240, height), dev.WithVerifyIncremental(true), dev.WithManualClock())
+	t.Cleanup(h.Close)
+	t.Cleanup(func() {
+		if err := h.VerifyIncremental(); err != nil {
+			t.Errorf("incremental verification: %v", err)
+		}
+		if errs := h.Errors(); len(errs) > 0 {
+			t.Errorf("headless errors: %v", errs)
+		}
+	})
+	return h
+}
+
+func listNode(t *testing.T, h *dev.Headless) core.SemNode {
+	t.Helper()
+	n, ok := h.Find("list")
+	if !ok {
+		t.Fatal("list missing from semantic tree")
+	}
+	return n
+}
+
+func focusList(t *testing.T, h *dev.Headless) {
+	t.Helper()
+	id := listNode(t, h).NodeID()
+	h.Focus(id)
+	h.Settle()
+	if h.FocusedNode() != id {
+		t.Fatal("list root did not take focus")
+	}
+}
+
+func listClick(t *testing.T, h *dev.Headless, s string, mods core.Modifiers) {
+	t.Helper()
+	info, err := dev.Inspect(h, "cell-"+s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := core.PointerEvent{Type: core.PointerMouse, PointerID: core.MousePointerID, Position: info.Bounds.Center(), Button: core.PointerButtonPrimary, Modifiers: mods}
+	ev.Phase = core.PointerDown
+	h.SendPointer(ev)
+	ev.Phase = core.PointerUp
+	h.SendPointer(ev)
+	h.Settle()
+}
+
+func listPrimary(t *testing.T) core.Modifiers {
+	t.Helper()
+	key, err := core.ParseKeystroke("mod-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key.Modifiers
+}
+
+func TestListSelectionAndSemantics(t *testing.T) {
+	t.Parallel()
+	items := []string{"header", "a", "b", "off", "c", "d"}
+	var changes []widgets.Selection
+	var activated []string
+	el := widgets.List(items, listKey, listRow).ID("list").Label("Labels").RowHeight(30).Gap(2).Dividers(true).
+		SectionHeaders(func(i int) bool { return i == 0 }).ItemDisabled(func(i int) bool { return i == 3 }).
+		SelectionMode(widgets.SelectionModeMultiple).DefaultSelection(widgets.SelectionOf("b")).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { changes = append(changes, s) }).
+		OnActivate(func(_ *core.Cx, _ int, item string) { activated = append(activated, item) }).Element()
+	items[1] = "changed"
+	h := listHost(t, el, 240)
+	n := listNode(t, h)
+	if count, ok := n.Count(); !ok || count != 5 || n.Role() != core.RoleList || !n.Multiselectable() || n.Label() != "Labels" || n.ActiveDescendantID() == "" {
+		t.Fatalf("list count=%d, role=%q, multi=%v, label=%q, active=%q", count, n.Role(), n.Multiselectable(), n.Label(), n.ActiveDescendantID())
+	}
+	if _, ok := n.Child(0).Index(); ok || n.Child(0).Role() != core.RoleHeading {
+		t.Fatal("header must be an unnumbered heading")
+	}
+	for i := 1; i < len(items); i++ {
+		r := n.Child(i)
+		if index, ok := r.Index(); !ok || index != i-1 || r.Role() != core.RoleRow || r.Selected() != (i == 2) || r.Disabled() != (i == 3) {
+			t.Fatalf("row %d: index=%d role=%s selected=%v disabled=%v", i, index, r.Role(), r.Selected(), r.Disabled())
+		}
+		for _, action := range []string{"select", "deselect", "activate"} {
+			if r.HasAction(action) != (i != 3) {
+				t.Errorf("row %d actions=%v", i, slices.Collect(r.Actions()))
+			}
+		}
+	}
+	check := func(keys ...string) {
+		t.Helper()
+		if len(changes) == 0 || !changes[len(changes)-1].Equal(widgets.SelectionOf(keys...)) {
+			t.Fatalf("changes=%v want %v", changes, keys)
+		}
+	}
+	listClick(t, h, "header", 0)
+	listClick(t, h, "off", 0)
+	if len(changes) > 0 {
+		t.Fatal("header or disabled row selected")
+	}
+	listClick(t, h, "a", 0)
+	check("a")
+	listClick(t, h, "c", listPrimary(t))
+	check("a", "c")
+	listClick(t, h, "a", core.ModifierShift)
+	check("a", "b", "c")
+	focusList(t, h)
+	h.Press(core.KeyDown)
+	check("b")
+	h.Press(core.KeyDown, core.ModifierShift)
+	check("b", "c")
+	h.Press(core.KeySpace)
+	check("b")
+	h.Press("a", listPrimary(t))
+	check("a", "b", "c", "d")
+	h.Press(core.KeyEnter)
+	for _, item := range []string{"header", "off", "d"} {
+		if err := h.DoubleClick("cell-" + item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !slices.Equal(activated, []string{"c", "d"}) {
+		t.Fatalf("activated=%v", activated)
+	}
+}
+
+func TestListSourceRangeAndReorder(t *testing.T) {
+	t.Parallel()
+	source := core.NewList("a", "b", "c", "d", "e")
+	var got widgets.Selection
+	var active string
+	el := widgets.ListFrom(source, listKey, listRow).ID("list").SelectionMode(widgets.SelectionModeMultiple).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).
+		OnActivate(func(_ *core.Cx, _ int, s string) { active = s }).Element()
+	h := listHost(t, el, 300)
+	focusList(t, h)
+	h.Press(core.KeyDown)
+	h.Press(core.KeyDown, core.ModifierShift)
+	if !got.Equal(widgets.SelectionOf("b", "c")) {
+		t.Fatalf("initial range=%v", got)
+	}
+	source.Replace([]string{"e", "c", "d", "b", "a"})
+	h.Settle()
+	h.Press(core.KeyEnter)
+	if active != "c" {
+		t.Fatalf("active after reorder=%q", active)
+	}
+	h.Press(core.KeyUp, core.ModifierShift)
+	if !got.Equal(widgets.SelectionOf("e", "c", "d", "b")) {
+		t.Fatal("anchor did not follow its key")
+	}
+	source.Splice(3, 1)
+	h.Settle()
+	h.Press(core.KeyDown, core.ModifierShift)
+	if !got.Equal(widgets.SelectionOf("e", "c")) {
+		t.Fatal("lost anchor must fall back to previous active row")
+	}
+	h.Press(core.KeyEnd, core.ModifierShift)
+	if got.IsInverted() || got.Count(4) != 4 {
+		t.Fatal("a full range must still be an explicit inclusion")
+	}
+	h.Press("a", listPrimary(t))
+	if !got.IsAll() {
+		t.Fatal("unfiltered select all must be inverted")
+	}
+	source.Splice(4, 0, "new")
+	h.Settle()
+	if !listNode(t, h).Child(4).Selected() {
+		t.Fatal("new row missing from all selection")
+	}
+}
+
+func TestListTypeahead(t *testing.T) {
+	t.Parallel()
+	var active string
+	el := widgets.List([]string{"start", "bad header", "bad disabled", "blue", "b red", "b rose", "青"}, listKey, listRow).
+		ID("list").SectionHeaders(func(i int) bool { return i == 1 }).ItemDisabled(func(i int) bool { return i == 2 }).
+		Typeahead(listKey).OnActivate(func(_ *core.Cx, _ int, s string) { active = s }).Element()
+	h := listHost(t, el, 360)
+	focusList(t, h)
+	check := func(want string) {
+		t.Helper()
+		h.Press(core.KeyEnter)
+		if active != want {
+			t.Fatalf("active=%q want %q", active, want)
+		}
+	}
+	h.Press("b", core.ModifierAlt)
+	h.Press(core.KeySpace)
+	check("start")
+	h.Press("b", core.ModifierShift)
+	check("blue")
+	h.Press("b")
+	check("b red")
+	h.Press(core.KeySpace)
+	h.Advance(900 * time.Millisecond)
+	h.Press("r")
+	h.Advance(200 * time.Millisecond)
+	h.Press("o")
+	check("b rose")
+	h.Advance(time.Second)
+	h.SendKey(core.KeyEvent{Key: "q", Text: "青"})
+	h.Settle()
+	check("青")
+	h.Press("z")
+	check("青")
+}
+
+func TestListSemanticActions(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []widgets.SelectionMode{widgets.SelectionModeSingle, widgets.SelectionModeMultiple} {
+		var got widgets.Selection
+		var activated string
+		el := widgets.List([]string{"a", "b", "c"}, listKey, listRow).ID("list").SelectionMode(mode).
+			DefaultSelection(widgets.SelectionOf("b", "a")).
+			OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).
+			OnActivate(func(_ *core.Cx, _ int, s string) { activated = s }).Element()
+		h := listHost(t, el, 180)
+		n := listNode(t, h)
+		multi := mode == widgets.SelectionModeMultiple
+		if !n.Child(0).Selected() || n.Child(1).Selected() != multi {
+			t.Fatal("initial selection not normalized")
+		}
+		target := n.Child(2).ID()
+		if !h.PerformAction(target, "select", "") {
+			t.Fatal("semantic select unavailable")
+		}
+		h.Settle()
+		if multi {
+			if !got.Equal(widgets.SelectionOf("a", "b", "c")) || !h.PerformAction(n.Child(0).ID(), "deselect", "") {
+				t.Fatal("multi select or deselect failed")
+			}
+			h.Settle()
+			if !got.Equal(widgets.SelectionOf("b", "c")) {
+				t.Fatal("deselect lost other selections")
+			}
+		} else if !got.Equal(widgets.SelectionOf("c")) || h.PerformAction(target, "deselect", "") {
+			t.Fatal("single select must replace and disallow deselect")
+		}
+		if !h.PerformAction(target, "activate", "") || activated != "c" {
+			t.Fatal("semantic activation failed")
+		}
+	}
+}
+
+func TestListControlledAndMenus(t *testing.T) {
+	t.Parallel()
+	selected := core.NewState(widgets.SelectionOf("b"))
+	disabled := core.NewState(false)
+	var proposed []widgets.Selection
+	var menus []string
+	activations := 0
+	h := listHost(t, core.Func(func(cx *core.Cx) core.Element {
+		return widgets.List([]string{"a", "b", "c"}, listKey, listRow).ID("list").SelectionMode(widgets.SelectionModeSingle).
+			DefaultSelection(widgets.SelectionOf("c")).Selection(selected.Get(cx)).Disabled(disabled.Get(cx)).
+			OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { proposed = append(proposed, s) }).
+			OnActivate(func(*core.Cx, int, string) { activations++ }).
+			OnItemContextMenu(func(_ *core.Cx, _ int, s string, ev core.ContextMenuEvent) bool {
+				menus = append(menus, s)
+				return ev.Source == core.ContextMenuKeyboard
+			}).OnContextMenu(func(*core.Cx, core.ContextMenuEvent) bool { menus = append(menus, "container"); return true }).Element()
+	}), 180)
+	focusList(t, h)
+	if err := h.RightClick("cell-c"); err != nil {
+		t.Fatal(err)
+	}
+	h.Press(core.KeyF10, core.ModifierShift)
+	h.Press(core.KeyMenu)
+	if !slices.Equal(menus, []string{"c", "container", "b", "b"}) || len(proposed) != 0 {
+		t.Fatalf("menu order=%v changes=%v", menus, proposed)
+	}
+	listClick(t, h, "a", 0)
+	if len(proposed) != 1 || !proposed[0].Equal(widgets.SelectionOf("a")) || !listNode(t, h).Child(1).Selected() {
+		t.Fatal("selection changed before owner accepted")
+	}
+	selected.Set(proposed[0])
+	h.Settle()
+	if !listNode(t, h).Child(0).Selected() {
+		t.Fatal("accepted selection not reflected")
+	}
+	h.Advance(time.Second)
+	listClick(t, h, "a", 0)
+	disabled.Set(true)
+	h.Settle()
+	if !listNode(t, h).Disabled() {
+		t.Fatal("list not disabled")
+	}
+	if err := h.DoubleClick("cell-b"); err != nil {
+		t.Fatal(err)
+	}
+	h.Press(core.KeyDown)
+	h.Press(core.KeyEnter)
+	if len(proposed) != 1 || activations != 0 {
+		t.Fatalf("disabled input: %d props, %d acts", len(proposed), activations)
+	}
+}
+
+func TestListVirtualNavigation(t *testing.T) {
+	t.Parallel()
+	items := make([]string, 10000)
+	for i := range items {
+		items[i] = strconv.Itoa(i)
+	}
+	ctrl := core.NewScrollController()
+	ref := core.NewRef()
+	var changes []widgets.Selection
+	var activated, scrolls int
+	block := true
+	el := widgets.List(items, listKey, listRow).ID("list").Ref(ref).RowHeight(18).Gap(2).Overscan(1).
+		Controller(ctrl).ScrollbarVisibility(core.ScrollbarVisibilityHidden).ScrollChain(core.ScrollChainContain).
+		StickToBottom(false).OnScroll(func(*core.Cx, core.ScrollInfo) { scrolls++ }).
+		SelectionMode(widgets.SelectionModeMultiple).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { changes = append(changes, s) }).
+		OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool { return block && ev.Key == core.KeyDown }).
+		OnActivate(func(*core.Cx, int, string) { activated++ }).Element()
+	h := listHost(t, el, 100)
+	n := listNode(t, h)
+	if ctrl.NodeID() != ref.NodeID() || ctrl.NodeID() != n.NodeID() || ctrl.Info().ContentSize.Height != 200000 || n.ChildCount() > 8 {
+		t.Fatalf("unexpected virtual host: %+v children=%d", ctrl.Info(), n.ChildCount())
+	}
+	focusList(t, h)
+	h.Press(core.KeyDown)
+	for _, key := range []core.KeyName{core.KeyHome, core.KeyEnd, core.KeyEnter, core.KeySpace, "a"} {
+		ev := core.KeyEvent{Key: key, Repeat: true}
+		if key == "a" {
+			ev.Modifiers = listPrimary(t)
+		}
+		h.SendKey(ev)
+		h.Settle()
+	}
+	if len(changes) != 0 || activated != 0 {
+		t.Fatal("consumed or repeated discrete key dispatched")
+	}
+	block = false
+	step := func(key core.KeyName, repeat bool, want string) {
+		t.Helper()
+		h.SendKey(core.KeyEvent{Key: key, Repeat: repeat})
+		h.Settle()
+		if len(changes) == 0 || !changes[len(changes)-1].Equal(widgets.SelectionOf(want)) {
+			t.Fatalf("key %s want %s, changes=%v", key, want, changes)
+		}
+	}
+	step(core.KeyDown, true, "1")
+	step(core.KeyPageDown, true, "6")
+	step(core.KeyPageUp, true, "1")
+	step(core.KeyEnd, false, "9999")
+	if !ctrl.Info().AtBottom() || scrolls == 0 || listNode(t, h).ActiveDescendantID() == "" {
+		t.Fatalf("end did not scroll into view: %+v", ctrl.Info())
+	}
+	step(core.KeyUp, true, "9998")
+	step(core.KeyHome, false, "0")
+	if !ctrl.Info().AtTop() {
+		t.Fatal("home did not scroll to top")
+	}
+	if listPrimary(t) != core.ModifierCommand {
+		count := len(changes)
+		before := listNode(t, h).ActiveDescendantID()
+		h.Press(core.KeyDown, core.ModifierControl)
+		if len(changes) != count || listNode(t, h).ActiveDescendantID() == before {
+			t.Fatal("Ctrl+Down must move only focus")
+		}
+	}
+}
+
+func TestListSourceExtentAndEmpty(t *testing.T) {
+	t.Parallel()
+	source := core.NewList[string]()
+	ctrl := core.NewScrollController()
+	ref := core.NewRef()
+	height := float32(24)
+	el := widgets.ListFrom(source, listKey, listRow).ID("list").Ref(ref).Controller(ctrl).
+		RowHeight(10).RowHeightAt(func(i int) float32 {
+		if i == 0 {
+			return height
+		}
+		return 20
+	}).Gap(3).DataVersion(0).
+		Empty(core.Text("No items").ID("empty")).Focusable(true).Role(core.RoleGroup).
+		Private().Paint(core.PaintBindings{}).Style(core.NewStyle().Height(80).Build()).Key("k").GlobalKey(core.NewGlobalKey()).Element()
+	h := listHost(t, el, 180)
+	focusList(t, h)
+	n := listNode(t, h)
+	if _, ok := h.Find("empty"); !ok || n.NodeID() != ref.NodeID() || !n.Private() || n.Role() != core.RoleGroup || ctrl.Attached() {
+		t.Fatal("empty identity or content lost")
+	}
+	source.Replace([]string{"a", "b", "c", "d", "e"})
+	h.Settle()
+	if ctrl.Info().ContentSize.Height != 119 || ctrl.NodeID() != ref.NodeID() || !listNode(t, h).Private() {
+		t.Fatalf("wrong initial extent or host: %+v", ctrl.Info())
+	}
+	height = 36
+	source.Set(0, "z")
+	h.Settle()
+	if _, err := dev.Inspect(h, "cell-z"); err != nil || ctrl.Info().ContentSize.Height != 131 {
+		t.Fatalf("content set failed to refresh extent: %+v", ctrl.Info())
+	}
+	focusList(t, h)
+	h.Press(core.KeyDown)
+	if ctrl.Offset().Y <= 0 {
+		t.Fatal("static focusable list swallowed native scrolling")
+	}
+	source.Replace(nil)
+	h.Settle()
+	if _, ok := h.Find("empty"); !ok || ctrl.Attached() {
+		t.Fatal("empty slot not restored")
+	}
+}
+
+func TestListStaticAndFocus(t *testing.T) {
+	t.Parallel()
+	ctrl := core.NewScrollController()
+	el := widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").ScopeID("scope").Controller(ctrl).
+		SelectionMode(99).RowHeight(float32(math.NaN())).Gap(float32(math.Inf(1))).Element()
+	h := listHost(t, el, 150)
+	n, ok := h.Find("scope/list")
+	if !ok || n.Child(0).Role() != core.RoleListItem || n.HasAction("focus") || ctrl.Info().ContentSize.Height <= 0 {
+		t.Fatal("static role, default height or focus mismatch")
+	}
+}
+
+func TestListNilBuilder(t *testing.T) {
+	t.Parallel()
+	var e *widgets.ListElement[string]
+	if e.RowHeight(1).RowHeightAt(nil).DataVersion(1).Overscan(1).StickToBottom(true).
+		Controller(nil).ScrollbarVisibility(core.ScrollbarVisibilityHidden).ScrollChain(core.ScrollChainContain).
+		OnScroll(nil).SelectionMode(widgets.SelectionModeSingle).Selection(widgets.SelectionAll()).
+		DefaultSelection(widgets.SelectionNone()).OnSelectionChange(nil).SectionHeaders(nil).ItemDisabled(nil).
+		Dividers(true).Gap(1).Empty(nil).Focusable(true).Typeahead(nil).OnActivate(nil).OnKeyDown(nil).
+		OnContextMenu(nil).OnItemContextMenu(nil).Role(core.RoleList).Label("").Disabled(true).
+		Style().Paint(core.PaintBindings{}).Ref(nil).Private().ID("").ScopeID("").Key("").GlobalKey(core.GlobalKey{}).Element() != nil {
+		t.Fatal("nil builder must stay nil")
+	}
+}
+
+func TestListFocusAndPinnedChild(t *testing.T) {
+	t.Parallel()
+	child := core.NewRef()
+	presses, activations, changes := 0, 0, 0
+	items := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	el := widgets.List(items, listKey, func(_ *core.Cx, i int, s string) core.Element {
+		switch i {
+		case 0:
+			return core.Div(core.Text(s)).Ref(child).Focusable(true).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool { return ev.Key == core.KeyDown })
+		case 1:
+			return widgets.Button(s).ID("button").OnClick(func(*core.Cx) { presses++ }).Element()
+		default:
+			return core.Text(s)
+		}
+	}).ID("list").RowHeight(30).SelectionMode(widgets.SelectionModeSingle).Typeahead(listKey).
+		OnActivate(func(*core.Cx, int, string) { activations++ }).
+		OnSelectionChange(func(*core.Cx, widgets.Selection) { changes++ }).Element()
+	h := listHost(t, el, 90)
+	button, err := dev.Inspect(h, "button")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Focus(button.NodeID)
+	h.Settle()
+	h.Press(core.KeyEnter)
+	if presses != 1 {
+		t.Fatal("button did not receive enter")
+	}
+	id := child.NodeID()
+	h.Focus(id)
+	h.Settle()
+	for _, key := range []core.KeyName{core.KeyDown, core.KeyEnter, core.KeySpace, "b"} {
+		h.Press(key)
+	}
+	if activations != 0 || changes != 0 || h.FocusedNode() != id {
+		t.Fatal("list intercepted child input")
+	}
+	h.Press(core.KeyEnd)
+	if changes != 1 || h.FocusedNode() != id || child.NodeID() != id || listNode(t, h).ActiveDescendantID() == "" {
+		t.Fatal("focused child not pinned or unconsumed End failed to scroll")
+	}
+}
+
+func TestListBoundaries(t *testing.T) {
+	t.Parallel()
+	items := []string{"head", "a", "b", "off"}
+	var got widgets.Selection
+	h := listHost(t, widgets.List(items, listKey, listRow).ID("list").RowHeight(25).
+		SectionHeaders(func(i int) bool { return i == 0 }).ItemDisabled(func(i int) bool { return i == 3 }).
+		SelectionMode(widgets.SelectionModeMultiple).DefaultSelection(widgets.SelectionOf("gone")).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).Element(), 150)
+	focusList(t, h)
+	h.Press(core.KeyUp)
+	h.Press(core.KeyPageDown, core.ModifierShift)
+	if !got.Equal(widgets.SelectionOf("a", "b")) {
+		t.Fatal("missing active key must fall back to the first selectable row")
+	}
+	h.Press(core.KeyDown)
+	h.Press(core.KeyPageUp)
+	if !got.Equal(widgets.SelectionOf("a")) {
+		t.Fatal("page up did not clamp to first selectable row")
+	}
+	empty := listHost(t, widgets.List(items, listKey, listRow).ID("list").SelectionMode(widgets.SelectionModeSingle).
+		DefaultSelection(widgets.SelectionAll()).ItemDisabled(func(int) bool { return true }).
+		OnSelectionChange(func(*core.Cx, widgets.Selection) { t.Fatal("selected disabled item") }).Element(), 160)
+	focusList(t, empty)
+	empty.Press(core.KeyDown)
+	empty.Press(core.KeySpace)
+	if listNode(t, empty).ActiveDescendantID() != "" {
+		t.Fatal("disabled rows should not become active")
+	}
+}
+
+func TestListDuplicateKeys(t *testing.T) {
+	t.Parallel()
+	var active int
+	el := widgets.List([]string{"a", "b", "c"}, func(string) string { return "same" }, listRow).
+		ID("list").OnActivate(func(_ *core.Cx, i int, _ string) { active = i }).Element()
+	// VirtualScroll reports duplicate keys and assigns temporary row identities.
+	h := dev.NewHeadless(el, dev.WithVerifyIncremental(true), dev.WithSize(200, 160))
+	defer h.Close()
+	focusList(t, h)
+	h.Press(core.KeyDown)
+	h.Press(core.KeyEnter)
+	n := listNode(t, h)
+	if active != 1 || n.Child(1).Role() != core.RoleRow || n.ActiveDescendantID() != n.Child(1).ID() {
+		t.Fatal("duplicate key lost active index")
+	}
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListDefaultAndUnmount(t *testing.T) {
+	t.Parallel()
+	show := core.NewState(true)
+	initial := core.NewState(widgets.SelectionOf("a"))
+	h := listHost(t, core.Func(func(cx *core.Cx) core.Element {
+		if !show.Get(cx) {
+			return core.Text("done")
+		}
+		return widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").
+			SelectionMode(widgets.SelectionModeSingle).DefaultSelection(initial.Get(cx)).
+			Typeahead(listKey).Focusable(false).Element()
+	}), 120)
+	initial.Set(widgets.SelectionOf("b"))
+	h.Settle()
+	if n := listNode(t, h); !n.Child(0).Selected() || n.HasAction("focus") {
+		t.Fatal("default was reapplied or focus override ignored")
+	}
+	listClick(t, h, "b", 0)
+	if !listNode(t, h).Child(1).Selected() {
+		t.Fatal("pointer selection requires no keyboard focus")
+	}
+	show.Set(false)
+	h.Settle()
+}
+
+func TestListTypeaheadUnmount(t *testing.T) {
+	t.Parallel()
+	show := core.NewState(true)
+	h := listHost(t, core.Func(func(cx *core.Cx) core.Element {
+		if !show.Get(cx) {
+			return core.Text("done")
+		}
+		return widgets.List([]string{"a", "b"}, listKey, listRow).ID("list").Typeahead(listKey).Element()
+	}), 120)
+	focusList(t, h)
+	h.SendKey(core.KeyEvent{Key: "a", Text: "ab"})
+	h.Settle()
+	h.Press("b")
+	if n := listNode(t, h); n.ActiveDescendantID() != n.Child(1).ID() {
+		t.Fatal("multi-character input should not start a prefix")
+	}
+	show.Set(false)
+	h.Settle()
+	h.Advance(time.Second)
+}
+
+func TestListSelectAllSkipsKeyScan(t *testing.T) {
+	t.Parallel()
+	items := make([]string, 2000)
+	for i := range items {
+		items[i] = strconv.Itoa(i)
+	}
+	reads := 0
+	var got widgets.Selection
+	atChange := -1
+	el := widgets.List(items, func(s string) string { reads++; return s }, listRow).
+		ID("list").SelectionMode(widgets.SelectionModeMultiple).
+		DefaultSelection(widgets.SelectionOf("missing")).
+		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { atChange = reads; got = s }).Element()
+	h := listHost(t, el, 90)
+	focusList(t, h)
+	reads = 0
+	h.Press("a", listPrimary(t))
+	if !got.IsAll() || atChange != 0 {
+		t.Fatalf("select all read %d keys before notification", atChange)
+	}
+}

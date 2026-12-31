@@ -109,7 +109,7 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 		}
 	}
 	if s.Target == "windows/amd64" {
-		if includeWGPU && !bytes.Contains(notices.Bytes(), []byte("GCC-exception-3.1")) {
+		if includeWGPU && !hasWindowsToolchainNotice(notices.Bytes(), "wgpu_native.dll") {
 			notices.WriteString(windowsToolchainNotice)
 			notices.WriteString("\n")
 		}
@@ -125,12 +125,27 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 		if err := appendNotice(&notices, "AccessKit", accessKitNoticeDir, "LICENSE-MIT", "LICENSE-APACHE", "LICENSE.chromium"); err != nil {
 			return err
 		}
+		if s.Target == "windows/amd64" && !hasWindowsToolchainNotice(notices.Bytes(), "accesskit.dll") {
+			notices.WriteString(windowsAccessKitToolchainNotice)
+			notices.WriteString("\n")
+		}
 	}
 	if s.WPE != "" {
 		return errWPEBundlingDisabled
 	}
 	s.notices = notices.Bytes()
 	return nil
+}
+
+func hasWindowsToolchainNotice(notices []byte, libName string) bool {
+	// Scope checks to individual "## " sections so a GCC-exception-3.1 notice
+	// from another bundled DLL cannot mask a missing notice for libName.
+	for section := range bytes.SplitSeq(notices, []byte("\n## ")) {
+		if bytes.Contains(section, []byte(libName)) && bytes.Contains(section, []byte("GCC-exception-3.1")) {
+			return true
+		}
+	}
+	return false
 }
 
 func noticeSourceDir(preferred, filePath string) string {

@@ -596,6 +596,9 @@ run_group() {
   fi
   if [[ $group == vulkan-native ]]; then
     docker_env+=(-e "AMBI_WGPU_LIB=")
+    if [[ -n ${MESA_VK_WSI_DEBUG+x} ]]; then
+      docker_env+=(-e "MESA_VK_WSI_DEBUG=$MESA_VK_WSI_DEBUG")
+    fi
   fi
   if [[ $group == x11-wm && $has_x11_group == 1 ]]; then
     docker_env+=(-e "AMBI_X11_ONLY_WM=1")
@@ -812,43 +815,64 @@ PY
             [[ -f ${icds[0]} ]]
             export VK_DRIVER_FILES=${icds[0]}
             run_vk_step() {
-              local step_log=$1 required_re=$2
-              shift 2
-              local test_rc=0 skip_rc=0
+              local step_log=$1
+              shift
+              local req_res=()
+              while [[ $# -gt 0 && $1 != -- ]]; do
+                req_res+=("$1")
+                shift
+              done
+              if [[ $# -eq 0 ]]; then
+                echo "container-test: run_vk_step missing -- command separator" >&2
+                return 1
+              fi
+              shift
+              local pipe_status=() skip_rc=0 req_re
               set +e
               "$@" 2>&1 | tee "$step_log"
-              test_rc=${PIPESTATUS[0]}
+              pipe_status=("${PIPESTATUS[@]}")
               set -e
-              if grep -qE "^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]" "$step_log"; then
+              if (( ${pipe_status[0]:-1} != 0 || ${pipe_status[1]:-1} != 0 )); then
+                echo "container-test: vulkan-native command/tee failed (cmd=${pipe_status[0]:-1} tee=${pipe_status[1]:-1} log=$step_log)" >&2
+                skip_rc=1
+              fi
+              if grep -qE "^[[:space:]]*--- SKIP|warning: no tests to run|\[no tests to run\]" "$step_log"; then
                 echo "container-test: vulkan-native tests were skipped or did not run ($step_log)" >&2
                 skip_rc=1
               fi
-              if ! grep -qE "$required_re" "$step_log"; then
-                echo "container-test: vulkan-native required PASS pattern missing ($required_re in $step_log)" >&2
-                skip_rc=1
-              fi
+              for req_re in ${req_res[@]+"${req_res[@]}"}; do
+                if ! grep -qE "$req_re" "$step_log"; then
+                  echo "container-test: vulkan-native required PASS pattern missing ($req_re in $step_log)" >&2
+                  skip_rc=1
+                fi
+              done
               if ! bash scripts/check-no-gpu-skip.sh "$step_log"; then
                 skip_rc=1
               fi
-              (( test_rc == 0 && skip_rc == 0 ))
+              (( skip_rc == 0 ))
             }
-            vk_rc=0
-            (
+            vk_step_offscreen() {
               unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
-              run_vk_step /tmp/vk-native-offscreen.log "^--- PASS: " \
+              run_vk_step /tmp/vk-native-offscreen.log \
+                "^--- PASS: TestProbeRuntimeLavapipe \(" \
+                "^--- PASS: TestProbeRuntimeValidationLayer \(" \
+                "^--- PASS: TestLavapipeSevenPipelinesValidationClean \(" \
+                -- \
                 go test -p 1 -count=1 -v -timeout 600s \
                 -skip "^(TestSurfaceXlibLavapipeValidationAndPixels|TestSurfaceWaylandLavapipeValidationAndPixels)\$" \
                 ./internal/gpu/vulkannative/...
-            ) || vk_rc=1
-            (
+            }
+            vk_step_x11() {
               unset WAYLAND_DISPLAY WAYLAND_SOCKET
-              run_vk_step /tmp/vk-native-x11.log "^--- PASS: TestSurfaceXlibLavapipeValidationAndPixels \(" \
+              run_vk_step /tmp/vk-native-x11.log \
+                "^--- PASS: TestSurfaceXlibLavapipeValidationAndPixels \(" \
+                -- \
                 xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
                 go test -p 1 -count=1 -v -timeout 300s \
                 -run "^TestSurfaceXlibLavapipeValidationAndPixels\$" \
                 ./internal/gpu/vulkannative/
-            ) || vk_rc=1
-            (
+            }
+            vk_step_wayland() {
               if [[ -z ${MESA_VK_WSI_DEBUG:-} ]]; then
                 clock_drift_ms=$(python3 -c "import time; print(f\"{abs(time.clock_gettime(time.CLOCK_MONOTONIC) - time.clock_gettime(time.CLOCK_MONOTONIC_RAW)) * 1000.0:.2f}\")")
                 echo "vulkan-native: |CLOCK_MONOTONIC - CLOCK_MONOTONIC_RAW| = ${clock_drift_ms} ms"
@@ -888,11 +912,18 @@ PY
                 echo "container-test: weston Wayland socket did not appear" >&2
                 exit 1
               fi
-              run_vk_step /tmp/vk-native-wayland.log "^--- PASS: TestSurfaceWaylandLavapipeValidationAndPixels \(" \
+              run_vk_step /tmp/vk-native-wayland.log \
+                "^--- PASS: TestSurfaceWaylandLavapipeValidationAndPixels \(" \
+                -- \
                 go test -p 1 -count=1 -v -timeout 300s \
                 -run "^TestSurfaceWaylandLavapipeValidationAndPixels\$" \
                 ./internal/gpu/vulkannative/
-            ) || vk_rc=1
+            }
+            export -f run_vk_step vk_step_offscreen vk_step_x11 vk_step_wayland
+            vk_rc=0
+            bash -euo pipefail -c vk_step_offscreen || vk_rc=1
+            bash -euo pipefail -c vk_step_x11 || vk_rc=1
+            bash -euo pipefail -c vk_step_wayland || vk_rc=1
             (( vk_rc == 0 )) || exit 1
             ;;
         esac

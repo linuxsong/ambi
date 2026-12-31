@@ -191,6 +191,18 @@ func TestWGPUBundlePolicyMatrix(t *testing.T) {
 			t.Fatalf("auto third_party: got (WGPU=%q, tags=%v, err=%v)", sTP.WGPU, sTP.buildTags, err)
 		}
 
+		// Mismatched AMBI_WGPU_LIB basename falls back to third_party/wgpu.
+		mismatchEnv := filepath.Join(t.TempDir(), "libwgpu_native.so")
+		if err := os.WriteFile(mismatchEnv, []byte("wrong-os"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("AMBI_WGPU_LIB", mismatchEnv)
+		sMismatch := spec{Target: "darwin/arm64", WGPU: "auto"}
+		if err := applyWGPUPolicy(&sMismatch); err != nil || sMismatch.WGPU != tpLib || len(sMismatch.buildTags) != 0 {
+			t.Fatalf("mismatched env fallback: got (WGPU=%q, tags=%v, err=%v), want %q", sMismatch.WGPU, sMismatch.buildTags, err, tpLib)
+		}
+		t.Setenv("AMBI_WGPU_LIB", "")
+
 		// Explicit path skips env/third_party.
 		sExp := spec{Target: "darwin/arm64", WGPU: explicitLib}
 		if err := applyWGPUPolicy(&sExp); err != nil || sExp.WGPU != explicitLib || len(sExp.buildTags) != 0 {
@@ -495,6 +507,44 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 		if !bytes.Contains(legacyNotices, []byte("extdep tag-gated license fixture")) || !bytes.Contains(legacyNotices, []byte("wgpu-native — LICENSE.MIT")) {
 			t.Fatalf("legacy notices missing expected sections:\n%s", legacyNotices)
 		}
+
+		// Without wgpu but WITH explicit AccessKit: Frameworks/ exists with signed libaccesskit.dylib and no libwgpu_native.dylib.
+		akLib := filepath.Join(dir, "libaccesskit.dylib")
+		if err := copyFile(akLib, os.Args[0], 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sAK := s
+		sAK.AccessKit = akLib
+		sAK.accessKitDir = dir
+		sAK.Out = t.TempDir()
+		if err := sAK.complete(); err != nil {
+			t.Fatalf("macOS accesskit-only complete failed: %v", err)
+		}
+		akOut, err := buildBundle(sAK, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("macOS accesskit-only buildBundle failed: %v", err)
+		}
+		akApp := akOut[0]
+		if _, err := os.Stat(filepath.Join(akApp, "Contents", "Frameworks", "libaccesskit.dylib")); err != nil {
+			t.Fatalf("macOS accesskit-only missing libaccesskit.dylib: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(akApp, "Contents", "Frameworks", "libwgpu_native.dylib")); !os.IsNotExist(err) {
+			t.Fatalf("macOS accesskit-only unexpectedly bundled libwgpu_native.dylib: %v", err)
+		}
+		akNotices, err := os.ReadFile(filepath.Join(akApp, "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertNoWGPUNotices(t, "macOS accesskit-only", akNotices)
+		if !bytes.Contains(akNotices, []byte("AccessKit — LICENSE-MIT")) {
+			t.Fatalf("macOS accesskit-only notices missing AccessKit — LICENSE-MIT:\n%s", akNotices)
+		}
+		if runtime.GOOS == "darwin" {
+			verify := exec.Command("codesign", codesignVerifyArgs(akApp)...)
+			if vOut, vErr := verify.CombinedOutput(); vErr != nil {
+				t.Fatalf("macOS accesskit-only codesign --verify failed: %v\n%s", vErr, vOut)
+			}
+		}
 	})
 
 	t.Run("windows_without_wgpu_and_omit_legacy", func(t *testing.T) {
@@ -543,11 +593,54 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 			t.Fatalf("windows zip unexpectedly contains wgpu_native.dll")
 		}
 		assertNoWGPUNotices(t, "Windows", files["demo/THIRD-PARTY-NOTICES.txt"])
+		for _, forbidden := range []string{"wgpu_native.dll", "accesskit.dll", "AccessKit — LICENSE-MIT"} {
+			if bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte(forbidden)) {
+				t.Errorf("windows dual-zero notices unexpectedly contain %q:\n%s", forbidden, files["demo/THIRD-PARTY-NOTICES.txt"])
+			}
+		}
 		if !bytes.Contains(files["demo/THIRD-PARTY-NOTICES.txt"], []byte("extdep tag-gated license fixture")) {
 			t.Fatalf("windows moduleRoots missed build-tag-gated extdep license:\n%s", files["demo/THIRD-PARTY-NOTICES.txt"])
 		}
 
-		// With explicit wgpu under wgpuOmitByDefault, DLL and fallback toolchain notice return.
+		// Without wgpu but WITH AccessKit: keeps accesskit.dll and emits AccessKit MinGW/GCC-exception-3.1 notice
+		// with zero wgpu-native / wgpu_native.dll / winpthreads / pp-rs remnants.
+		akDLL := filepath.Join(dir, "accesskit.dll")
+		if err := os.WriteFile(akDLL, []byte("fake accesskit dll"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sAK := s
+		sAK.WithoutAccessKit = false
+		sAK.AccessKit = akDLL
+		sAK.accessKitDir = dir
+		sAK.Out = t.TempDir()
+		if err := sAK.complete(); err != nil {
+			t.Fatalf("windows accesskit-only complete failed: %v", err)
+		}
+		akOut, err := buildBundle(sAK, ".", "-s -w", t.TempDir())
+		if err != nil {
+			t.Fatalf("windows accesskit-only buildBundle failed: %v", err)
+		}
+		akFiles := readZip(akOut[0])
+		if _, ok := akFiles["demo/wgpu_native.dll"]; ok {
+			t.Fatalf("windows accesskit-only zip unexpectedly contains wgpu_native.dll")
+		}
+		if _, ok := akFiles["demo/accesskit.dll"]; !ok {
+			t.Fatalf("windows accesskit-only zip missing accesskit.dll")
+		}
+		akNotices := akFiles["demo/THIRD-PARTY-NOTICES.txt"]
+		for _, want := range []string{"accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1", "AccessKit — LICENSE-MIT"} {
+			if !bytes.Contains(akNotices, []byte(want)) {
+				t.Errorf("windows accesskit-only notices missing %q:\n%s", want, akNotices)
+			}
+		}
+		for _, forbidden := range []string{"## wgpu-native", "wgpu_native.dll", "wgpu-native — LICENSE.MIT", "winpthreads", "pp-rs"} {
+			if bytes.Contains(akNotices, []byte(forbidden)) {
+				t.Errorf("windows accesskit-only notices unexpectedly contain %q:\n%s", forbidden, akNotices)
+			}
+		}
+
+		// With explicit wgpu under wgpuOmitByDefault (and AccessKit containing GCC-exception-3.1),
+		// BOTH windowsToolchainNotice and accesskit.dll attribution must be present without cross-masking.
 		orig := wgpuBundlePolicyForTarget
 		wgpuBundlePolicyForTarget = func(target string) wgpuBundlePolicy {
 			if target == "windows/amd64" {
@@ -560,11 +653,14 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 		if err := os.WriteFile(fakeDLL, []byte("fake dll"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// Remove ## wgpu-native from fixture notices to confirm windowsToolchainNotice fallback still triggers when includeWGPU=true.
-		if err := os.WriteFile("THIRD_PARTY_NOTICES.md", []byte("# Third-party notices\n\n## Taffy\n\ntaffy fixture\n"), 0o644); err != nil {
+		// Keep ## AccessKit with accesskit.dll + GCC-exception-3.1 while dropping ## wgpu-native
+		// to verify hasWindowsToolchainNotice scopes checks per section and still appends windowsToolchainNotice.
+		if err := os.WriteFile("THIRD_PARTY_NOTICES.md", []byte(
+			"# Third-party notices\n\n## Taffy\n\ntaffy fixture\n\n## AccessKit\n\naccesskit.dll GPL-3.0-or-later WITH GCC-exception-3.1 MinGW-w64 ZPL-2.1\n",
+		), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		sLegacy := s
+		sLegacy := sAK
 		sLegacy.WithoutWGPU = false
 		sLegacy.WGPU = fakeDLL
 		sLegacy.Out = t.TempDir()
@@ -579,8 +675,10 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 		if _, ok := legacyFiles["demo/wgpu_native.dll"]; !ok {
 			t.Fatalf("windows legacy zip missing wgpu_native.dll")
 		}
-		if !bytes.Contains(legacyFiles["demo/THIRD-PARTY-NOTICES.txt"], []byte("GCC-exception-3.1")) {
-			t.Fatalf("windows legacy notices missing GCC-exception-3.1:\n%s", legacyFiles["demo/THIRD-PARTY-NOTICES.txt"])
+		for _, want := range []string{"wgpu_native.dll", "winpthreads", "accesskit.dll", "GCC-exception-3.1"} {
+			if !bytes.Contains(legacyFiles["demo/THIRD-PARTY-NOTICES.txt"], []byte(want)) {
+				t.Fatalf("windows legacy notices missing %q:\n%s", want, legacyFiles["demo/THIRD-PARTY-NOTICES.txt"])
+			}
 		}
 	})
 
@@ -672,4 +770,61 @@ func TestBundleZeroWGPUEndToEndAndTagConsistency(t *testing.T) {
 			t.Fatalf("accesskit-only .deb control mismatch:\n%s", controlAK)
 		}
 	})
+}
+
+func TestOmitNoticeSectionRealRootNotices(t *testing.T) {
+	raw, err := os.ReadFile("../../THIRD_PARTY_NOTICES.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prod := productionNotices(raw)
+	if !hasWindowsToolchainNotice(prod, "wgpu_native.dll") || !hasWindowsToolchainNotice(prod, "accesskit.dll") {
+		t.Fatal("real THIRD_PARTY_NOTICES.md must carry independent GCC-exception-3.1 toolchain notices for both wgpu_native.dll and accesskit.dll")
+	}
+
+	withoutWGPU := omitNoticeSection(prod, "wgpu-native")
+	for _, want := range []string{"## AccessKit", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1"} {
+		if !bytes.Contains(withoutWGPU, []byte(want)) {
+			t.Errorf("without wgpu-native missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"## wgpu-native", "wgpu_native.dll", "winpthreads", "pp-rs"} {
+		if bytes.Contains(withoutWGPU, []byte(forbidden)) {
+			t.Errorf("without wgpu-native unexpectedly retained %q", forbidden)
+		}
+	}
+	if hasWindowsToolchainNotice(withoutWGPU, "wgpu_native.dll") || !hasWindowsToolchainNotice(withoutWGPU, "accesskit.dll") {
+		t.Errorf("unexpected toolchain detection after omitting wgpu-native")
+	}
+
+	withoutAK := omitNoticeSection(prod, "AccessKit")
+	for _, want := range []string{"## wgpu-native", "wgpu_native.dll", "GCC-exception-3.1", "ZPL-2.1"} {
+		if !bytes.Contains(withoutAK, []byte(want)) {
+			t.Errorf("without AccessKit missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"## AccessKit", "accesskit.dll"} {
+		if bytes.Contains(withoutAK, []byte(forbidden)) {
+			t.Errorf("without AccessKit unexpectedly retained %q", forbidden)
+		}
+	}
+	if !hasWindowsToolchainNotice(withoutAK, "wgpu_native.dll") || hasWindowsToolchainNotice(withoutAK, "accesskit.dll") {
+		t.Errorf("unexpected toolchain detection after omitting AccessKit")
+	}
+
+	withoutBoth := omitNoticeSection(withoutWGPU, "AccessKit")
+	for _, forbidden := range []string{"## wgpu-native", "## AccessKit", "wgpu_native.dll", "accesskit.dll", "GCC-exception-3.1", "MinGW-w64", "ZPL-2.1"} {
+		if bytes.Contains(withoutBoth, []byte(forbidden)) {
+			t.Errorf("without both unexpectedly retained %q", forbidden)
+		}
+	}
+	if hasWindowsToolchainNotice(withoutBoth, "wgpu_native.dll") || hasWindowsToolchainNotice(withoutBoth, "accesskit.dll") {
+		t.Errorf("unexpected toolchain detection after omitting both")
+	}
+	// Cross-section masking guard: unrelated mention of wgpu_native.dll without GCC-exception-3.1
+	// alongside AccessKit's GCC-exception-3.1 must return false for wgpu_native.dll.
+	masked := []byte("# Notices\n\n## App\n\nmentions wgpu_native.dll\n\n## AccessKit\n\naccesskit.dll GCC-exception-3.1\n")
+	if hasWindowsToolchainNotice(masked, "wgpu_native.dll") {
+		t.Fatal("hasWindowsToolchainNotice allowed GCC-exception-3.1 from AccessKit section to mask wgpu_native.dll")
+	}
 }

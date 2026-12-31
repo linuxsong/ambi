@@ -650,6 +650,122 @@ esac
 			t.Fatalf("usage output = %q (err=%v), want vulkan-native", out, err)
 		}
 	})
+
+	// 7. Standalone vulkan-native with pre-existing third_party/{wgpu,accesskit} exercises ls_excludes
+	// and also passes with AMBI_LINUX_ACCESSKIT=0.
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"with_existing_deps_default_ak", nil},
+		{"with_existing_deps_ak_zero", []string{"AMBI_LINUX_ACCESSKIT=0"}},
+		{"passthrough_mesa_vk_wsi_debug", []string{"MESA_VK_WSI_DEBUG=sync"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			repo := setupRepo(t, true)
+			rc, out, dLog, gLog, tLog := runCT(t, repo, "amd64", tc.env, "vulkan-native")
+			if rc != 0 {
+				t.Fatalf("rc=%d want 0\n%s", rc, out)
+			}
+			if gLog != "" {
+				t.Fatalf("standalone vulkan-native unexpectedly invoked go: %s", gLog)
+			}
+			if strings.Contains(tLog, "libwgpu_native.so") || strings.Contains(tLog, "libaccesskit.so") {
+				t.Fatalf("ls_excludes failed to strip native .so from payload.tar:\n%s", tLog)
+			}
+			if tc.name == "passthrough_mesa_vk_wsi_debug" {
+				if !strings.Contains(dLog, "-e MESA_VK_WSI_DEBUG=sync") {
+					t.Fatalf("explicit MESA_VK_WSI_DEBUG was not passed through:\n%s", dLog)
+				}
+			} else if strings.Contains(dLog, "-e MESA_VK_WSI_DEBUG=") {
+				t.Fatalf("unset MESA_VK_WSI_DEBUG should be left for container drift probe:\n%s", dLog)
+			}
+		})
+	}
+
+	// 8. Exercise run_vk_step and vk_step_wayland directly to prove no silent errexit,
+	// full PIPESTATUS checking (tee failure), nested multi-space SKIP detection, and named PASS checks.
+	t.Run("run_vk_step_and_wayland_errexit_contracts", func(t *testing.T) {
+		t.Parallel()
+		vkStart := strings.Index(innerScript, "            run_vk_step() {")
+		vkEnd := strings.Index(innerScript, "            export -f run_vk_step")
+		if vkStart < 0 || vkEnd <= vkStart {
+			t.Fatal("could not locate run_vk_step..export block in container-test.sh")
+		}
+		vkFuncs := innerScript[vkStart:vkEnd]
+		stubRepo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(stubRepo, "scripts"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		skipCheck, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "check-no-gpu-skip.sh"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stubRepo, "scripts", "check-no-gpu-skip.sh"), skipCheck, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		runVKHarness := func(t *testing.T, extraBin, scriptBody string) (int, string) {
+			t.Helper()
+			src := "set -euo pipefail\n" + vkFuncs + "\n" + scriptBody
+			cmd := exec.CommandContext(t.Context(), "bash", "-c", src)
+			cmd.Dir = stubRepo
+			pathVal := os.Getenv("PATH")
+			if extraBin != "" {
+				pathVal = extraBin + ":" + pathVal
+			}
+			cmd.Env = []string{"PATH=" + pathVal}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				if cmd.ProcessState == nil {
+					t.Fatalf("harness failed to start: %v", err)
+				}
+				return cmd.ProcessState.ExitCode(), string(out)
+			}
+			return 0, string(out)
+		}
+
+		// Clean pass with all three named offscreen Lavapipe tests succeeds.
+		passLog := filepath.Join(t.TempDir(), "pass.log")
+		goodBody := `run_vk_step ` + passLog + ` "^--- PASS: TestProbeRuntimeLavapipe \(" "^--- PASS: TestProbeRuntimeValidationLayer \(" "^--- PASS: TestLavapipeSevenPipelinesValidationClean \(" -- bash -c 'printf "%s\n" "--- PASS: TestProbeRuntimeLavapipe (0.01s)" "--- PASS: TestProbeRuntimeValidationLayer (0.01s)" "--- PASS: TestLavapipeSevenPipelinesValidationClean (0.02s)"'`
+		if rc, out := runVKHarness(t, "", goodBody); rc != 0 {
+			t.Fatalf("clean run_vk_step rc=%d want 0:\n%s", rc, out)
+		}
+
+		// 8-space indented nested subtest SKIP must fail.
+		skipLog := filepath.Join(t.TempDir(), "skip.log")
+		nestedSkipBody := `run_vk_step ` + skipLog + ` "^--- PASS: TestProbeRuntimeLavapipe \(" -- bash -c 'printf "%s\n" "--- PASS: TestProbeRuntimeLavapipe (0.01s)" "        --- SKIP: TestOuter/mid/leaf (0.00s)"'`
+		if rc, out := runVKHarness(t, "", nestedSkipBody); rc == 0 || !strings.Contains(out, "skipped or did not run") {
+			t.Fatalf("8-space nested SKIP rc=%d want non-zero:\n%s", rc, out)
+		}
+
+		// Missing one named Lavapipe PASS must fail.
+		missLog := filepath.Join(t.TempDir(), "miss.log")
+		missPassBody := `run_vk_step ` + missLog + ` "^--- PASS: TestProbeRuntimeLavapipe \(" "^--- PASS: TestLavapipeSevenPipelinesValidationClean \(" -- bash -c 'printf "%s\n" "--- PASS: TestProbeRuntimeLavapipe (0.01s)"'`
+		if rc, out := runVKHarness(t, "", missPassBody); rc == 0 || !strings.Contains(out, "TestLavapipeSevenPipelinesValidationClean") {
+			t.Fatalf("missing named PASS rc=%d want non-zero:\n%s", rc, out)
+		}
+
+		// Failing tee must fail even when the test command exits 0.
+		badTeeDir := t.TempDir()
+		writeScript(t, badTeeDir, "tee", "exit 1\n")
+		teeLog := filepath.Join(t.TempDir(), "tee.log")
+		if err := os.WriteFile(teeLog, []byte("--- PASS: TestProbeRuntimeLavapipe (0.01s)\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		teeBody := `run_vk_step ` + teeLog + ` "^--- PASS: TestProbeRuntimeLavapipe \(" -- true`
+		if rc, out := runVKHarness(t, badTeeDir, teeBody); rc == 0 || !strings.Contains(out, "tee=1") {
+			t.Fatalf("failing tee rc=%d want non-zero with tee=1:\n%s", rc, out)
+		}
+
+		// Prep command failure inside vk_step_wayland must abort via errexit under bash -euo pipefail -c.
+		badPyDir := t.TempDir()
+		writeScript(t, badPyDir, "python3", "echo boom >&2; exit 42\n")
+		errexitBody := "export -f run_vk_step vk_step_wayland\nvk_rc=0\nbash -euo pipefail -c vk_step_wayland || vk_rc=1\nexit \"$vk_rc\"\n"
+		if rc, out := runVKHarness(t, badPyDir, errexitBody); rc != 1 || !strings.Contains(out, "boom") {
+			t.Fatalf("vk_step_wayland prep failure rc=%d want 1:\n%s", rc, out)
+		}
+	})
 }
 
 func TestVMTestMultiBatchDuplicateBasenamesAndTar(t *testing.T) {

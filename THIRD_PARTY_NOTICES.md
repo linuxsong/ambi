@@ -56,6 +56,13 @@ Linux distributions ship binaries built from `linuxsong/accesskit-c` (`0.23.2+am
 
 The underlying Unix AT-SPI teardown defect is tracked upstream at `https://github.com/AccessKit/accesskit/issues/877` (`AccessKit/accesskit#877`). Once upstream releases an official `accesskit-c` artifact incorporating the AT-SPI object subtree teardown fix, ambi will switch Linux targets back to upstream `AccessKit/accesskit-c` by updating `internal/nativedeps` (release URLs, per-file SHA-256 digests, and pinned version metadata) and `internal/platform/accesskit/loader.go` (`pinnedVersion`), retiring the `linuxsong/accesskit-c` fork without changing public Go APIs.
 
+### Windows MinGW Runtime Toolchain (`accesskit.dll`, `D4741`)
+
+The pinned upstream Windows GNU build (`accesskit.dll`, `0.23.2`, `5,231,809` bytes, `lib/windows/x86_64/mingw/shared/accesskit.dll`) dynamically links `msvcrt.dll` and statically links:
+
+- **GCC `libgcc` / `libgcc_eh` runtime support (`___chkstk_ms`, `_GCC_specific_handler`, `_Unwind_RaiseException`)**: Redistributed under **GPL-3.0-or-later WITH GCC-exception-3.1** (https://www.gnu.org/licenses/gcc-exception-3.1.html), permitting static linking and redistribution in binaries compiled with an Eligible Compilation Process without applying GPL copyleft to ambi or downstream applications.
+- **MinGW-w64 CRT & TLS startup runtime (`Mingw-w64 runtime failure`)**: Licensed under **ZPL-2.1** and MinGW-w64 public-domain / permissive terms (https://opensource.org/license/zpl-2-1; https://sourceforge.net/p/mingw-w64/mingw-w64/ci/master/tree/COPYING).
+
 ## d3
 
 - Project: https://github.com/d3

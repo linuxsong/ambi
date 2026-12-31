@@ -213,6 +213,16 @@ const windowsToolchainNotice = `wgpu_native.dll (v29.0.1.1, x86_64-pc-windows-gn
 - winpthreads audit: wgpu_native.dll v29.0.1.1 neither imports libwinpthread-1.dll nor links winpthreads symbols.
 `
 
+// windowsAccessKitToolchainNotice provides fallback MinGW/GCC runtime
+// attribution for Windows accesskit.dll bundles when a caller supplies an
+// abbreviated THIRD_PARTY_NOTICES.md.
+const windowsAccessKitToolchainNotice = `accesskit.dll (0.23.2, x86_64-pc-windows-gnu / MinGW) dynamically links msvcrt.dll and statically links:
+- GCC libgcc/libgcc_eh runtime support (___chkstk_ms, _GCC_specific_handler, _Unwind_RaiseException;
+  GPL-3.0-or-later WITH GCC-exception-3.1, https://www.gnu.org/licenses/gcc-exception-3.1.html).
+- MinGW-w64 CRT/TLS startup runtime (Mingw-w64 runtime failure; ZPL-2.1 / public-domain,
+  https://opensource.org/license/zpl-2-1, https://sourceforge.net/p/mingw-w64/mingw-w64/ci/master/tree/COPYING).
+`
+
 // packageWindows publishes the zip only after all executable, DLL, license,
 // third-party static/runtime notice, and optional AUMID installer entries and
 // the central directory have been written.

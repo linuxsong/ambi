@@ -603,32 +603,51 @@ func (f *listFrame[T]) buildItem(vc *core.VirtualScrollContext, i int) core.Elem
 		sem.Selected(selected)
 	}
 	if !disabled && !f.disabled {
-		f.bindRow(d, sem, i)
+		f.bindRow(d, sem, i, f.key(item))
 	}
 	return core.WithSemantics(sem.Build(), d)
 }
 
-func (f *listFrame[T]) bindRow(d *core.DivElement, sem *core.SemanticsBuilder, i int) {
+func (f *listFrame[T]) bindRow(d *core.DivElement, sem *core.SemanticsBuilder, i int, key string) {
 	if f.navigable() {
 		d.OnPointer(f.pointer).OnClick(func(cx *core.Cx) {
 			mods := f.component.lastPointerMods
 			f.component.lastPointerMods = 0
-			f.pick(cx, f.interaction(), i, mods)
+			a := f.interaction()
+			if idx := a.view.resolveKeyIndex(key, i); idx >= 0 {
+				f.pick(cx, a, idx, mods)
+			}
 		})
 	}
 	if f.mode != SelectionModeNone {
-		sem.OnSelect(func(cx *core.Cx, want bool) { f.selectItem(cx, i, want) })
+		sem.OnSelect(func(cx *core.Cx, want bool) { f.selectItem(cx, i, key, want) })
 	}
 	if f.activate != nil {
-		activate := func(cx *core.Cx) { f.activate(cx, i, f.item(nil, i)) }
+		activate := func(cx *core.Cx) {
+			if idx := f.view(nil).resolveKeyIndex(key, i); idx >= 0 {
+				f.activate(cx, idx, f.item(nil, idx))
+			}
+		}
 		d.OnDoubleClick(activate)
 		sem.OnActivate(activate)
 	} else if f.navigable() {
-		sem.OnActivate(func(cx *core.Cx) { f.pick(cx, f.interaction(), i, core.ModifierNone) })
+		sem.OnActivate(func(cx *core.Cx) {
+			a := f.interaction()
+			if idx := a.view.resolveKeyIndex(key, i); idx >= 0 {
+				f.pick(cx, a, idx, core.ModifierNone)
+			}
+		})
 	}
 	if f.itemMenu != nil {
 		d.OnContextMenu(func(cx *core.Cx, ev core.ContextMenuEvent) bool {
-			return ev.Source != core.ContextMenuKeyboard && f.itemMenu(cx, i, f.item(nil, i), ev)
+			if ev.Source == core.ContextMenuKeyboard {
+				return false
+			}
+			idx := f.view(nil).resolveKeyIndex(key, i)
+			if idx < 0 {
+				return false
+			}
+			return f.itemMenu(cx, idx, f.item(nil, idx), ev)
 		})
 	}
 }
@@ -690,23 +709,27 @@ func (f *listFrame[T]) commit(cx *core.Cx, a listInteraction, next Selection, in
 	}
 }
 
-func (f *listFrame[T]) selectItem(cx *core.Cx, i int, want bool) {
+func (f *listFrame[T]) selectItem(cx *core.Cx, i int, key string, want bool) {
 	a := f.interaction()
+	idx := a.view.resolveKeyIndex(key, i)
+	if idx < 0 {
+		return
+	}
 	if f.mode == SelectionModeSingle {
 		if want {
-			next := a.pickOnly(a.view, i)
-			f.commit(cx, a, next, i)
+			next := a.pickOnly(a.view, idx)
+			f.commit(cx, a, next, idx)
 		}
 		return
 	}
-	a.move(a.view, i)
+	a.move(a.view, idx)
 	next := a.current
 	if want {
 		next = next.With(a.activeKey)
 	} else {
 		next = next.Without(a.activeKey)
 	}
-	f.commit(cx, a, next, i)
+	f.commit(cx, a, next, idx)
 }
 
 func (f *listFrame[T]) pick(cx *core.Cx, a listInteraction, i int, mods core.Modifiers) {
@@ -736,7 +759,7 @@ func (f *listFrame[T]) keyDown(cx *core.Cx, ev core.KeyEvent) bool {
 		return false
 	}
 	if ev.Key == "a" && ev.Modifiers == primaryMod && f.mode == SelectionModeMultiple {
-		if ev.Target != f.controller.NodeID() || cx.FocusedNode() != ev.Target {
+		if cx.FocusedNode() != ev.Target {
 			return false
 		}
 		if !ev.Repeat {
@@ -754,7 +777,7 @@ func (f *listFrame[T]) keyDown(cx *core.Cx, ev core.KeyEvent) bool {
 		return true
 	}
 	// Core retargets ev.Target at each bubble step. Check committed focus too.
-	if ev.Target != f.controller.NodeID() || cx.FocusedNode() != ev.Target {
+	if cx.FocusedNode() != ev.Target {
 		return false
 	}
 	if ev.Key == core.KeyEnter && f.activate != nil {

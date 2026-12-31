@@ -72,6 +72,20 @@ func listPrimary(t *testing.T) core.Modifiers {
 	return key.Modifiers
 }
 
+type listMutatingSource struct {
+	*core.List[string]
+	beforePeekLen func()
+}
+
+func (s *listMutatingSource) PeekLen() int {
+	if s.beforePeekLen != nil {
+		mutate := s.beforePeekLen
+		s.beforePeekLen = nil
+		mutate()
+	}
+	return s.List.PeekLen()
+}
+
 func TestListSelectionAndSemantics(t *testing.T) {
 	t.Parallel()
 	items := []string{"header", "a", "b", "off", "c", "d"}
@@ -182,6 +196,152 @@ func TestListSourceRangeAndReorder(t *testing.T) {
 	h.Settle()
 	if !listNode(t, h).Child(4).Selected() {
 		t.Fatal("new row missing from all selection")
+	}
+}
+
+func TestListSourceClickResolvesKeyAfterMutation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		replacement []string
+		want        widgets.Selection
+	}{
+		{name: "removed", replacement: []string{"a"}, want: widgets.SelectionNone()},
+		{name: "reordered", replacement: []string{"b", "a"}, want: widgets.SelectionOf("b")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := core.NewList("a", "b")
+			var got widgets.Selection
+			el := widgets.ListFrom(source, listKey, func(_ *core.Cx, _ int, s string) core.Element {
+				return core.Div(core.Text(s)).ID("cell-" + s).OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+					if s == "b" && ev.Phase == core.PointerUp {
+						source.Replace(tc.replacement)
+					}
+					return false
+				})
+			}).ID("list").SelectionMode(widgets.SelectionModeMultiple).
+				OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s }).Element()
+			h := listHost(t, el, 120)
+			listClick(t, h, "b", 0)
+			if !got.Equal(tc.want) {
+				t.Fatalf("selection=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestListSourceSemanticActionsResolveKeyAfterMutation(t *testing.T) {
+	t.Parallel()
+	for _, action := range []string{"select", "select-multiple", "activate", "activate-callback"} {
+		for _, tc := range []struct {
+			name        string
+			replacement []string
+			removed     bool
+		}{
+			{name: "removed", replacement: []string{"a"}, removed: true},
+			{name: "reordered", replacement: []string{"b", "a"}},
+		} {
+			t.Run(action+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				source := &listMutatingSource{List: core.NewList("a", "b")}
+				var got widgets.Selection
+				var activated []string
+				builder := widgets.ListFrom(source, listKey, listRow).ID("list").SelectionMode(widgets.SelectionModeSingle).
+					OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { got = s })
+				switch action {
+				case "select-multiple":
+					builder.SelectionMode(widgets.SelectionModeMultiple)
+				case "activate-callback":
+					builder.OnActivate(func(_ *core.Cx, i int, s string) { activated = append(activated, strconv.Itoa(i)+":"+s) })
+				}
+				h := listHost(t, builder.Element(), 120)
+				row := listNode(t, h).Child(1).ID()
+				source.beforePeekLen = func() { source.Replace(tc.replacement) }
+				op := action
+				switch action {
+				case "select-multiple":
+					op = "select"
+				case "activate-callback":
+					op = "activate"
+				}
+				if !h.PerformAction(row, op, "") {
+					t.Fatalf("%s action was not dispatched", op)
+				}
+				h.Settle()
+				switch action {
+				case "activate-callback":
+					want := []string{"0:b"}
+					if tc.removed {
+						want = nil
+					}
+					if !slices.Equal(activated, want) {
+						t.Fatalf("activated=%v want %v", activated, want)
+					}
+				default:
+					want := widgets.SelectionOf("b")
+					if tc.removed {
+						want = widgets.SelectionNone()
+					}
+					if !got.Equal(want) {
+						t.Fatalf("selection=%v want %v", got, want)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestListSourceContextMenuResolvesKeyAfterMutation(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		replacement []string
+		removed     bool
+	}{
+		{name: "removed", replacement: []string{"a"}, removed: true},
+		{name: "reordered", replacement: []string{"b", "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := &listMutatingSource{List: core.NewList("a", "b")}
+			var menus []string
+			el := widgets.ListFrom(source, listKey, func(_ *core.Cx, _ int, s string) core.Element {
+				return core.Div(core.Text(s)).ID("cell-" + s).Focusable(true)
+			}).ID("list").OnItemContextMenu(func(_ *core.Cx, i int, s string, _ core.ContextMenuEvent) bool {
+				menus = append(menus, strconv.Itoa(i)+":"+s)
+				return true
+			}).Element()
+			h := listHost(t, el, 120)
+			row := listNode(t, h).Child(1).ID()
+			source.beforePeekLen = func() { source.Replace(tc.replacement) }
+			handled := h.PerformAction(row, "context_menu", "")
+			h.Settle()
+			if handled == tc.removed {
+				t.Fatalf("handled=%v removed=%v", handled, tc.removed)
+			}
+			want := []string{"0:b"}
+			if tc.removed {
+				want = nil
+			}
+			if !slices.Equal(menus, want) {
+				t.Fatalf("menus=%v want %v", menus, want)
+			}
+			if !tc.removed {
+				cell, err := dev.Inspect(h, "cell-a")
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.Focus(cell.NodeID)
+				h.Settle()
+				h.Press(core.KeyMenu)
+				h.Settle()
+				want = append(want, "0:b")
+				if !slices.Equal(menus, want) {
+					t.Fatalf("keyboard row menu did not bubble to the list: %v", menus)
+				}
+			}
+		})
 	}
 }
 
@@ -566,14 +726,16 @@ func TestListFocusAndPinnedChild(t *testing.T) {
 
 func TestListSelectAllHonorsFocusedChild(t *testing.T) {
 	t.Parallel()
+	source := core.NewList("a", "b")
 	var got widgets.Selection
 	changes, bubbled := 0, 0
-	el := core.Div(widgets.List([]string{"a", "b"}, listKey, func(_ *core.Cx, i int, s string) core.Element {
+	el := core.Div(widgets.ListFrom(source, listKey, func(_ *core.Cx, i int, s string) core.Element {
 		if i == 0 {
 			return core.Div(core.Text(s)).ID("select-all-child").Focusable(true)
 		}
 		return core.Text(s)
 	}).ID("list").SelectionMode(widgets.SelectionModeMultiple).
+		Empty(core.Div(core.Text("empty")).ID("empty-select-all-child").Focusable(true)).
 		OnSelectionChange(func(_ *core.Cx, s widgets.Selection) { changes++; got = s }).Element()).
 		OnKeyDown(func(_ *core.Cx, _ core.KeyEvent) bool { bubbled++; return false }).
 		Style(core.NewStyle().Width(240).Height(120).Build())
@@ -592,6 +754,35 @@ func TestListSelectAllHonorsFocusedChild(t *testing.T) {
 	h.Press("a", listPrimary(t))
 	if changes != 1 || !got.Equal(widgets.SelectionAll()) || bubbled != 1 {
 		t.Fatalf("root select-all: changes=%d selection=%v bubbled=%d", changes, got, bubbled)
+	}
+	if err := h.Click("select-all-child"); err != nil {
+		t.Fatal(err)
+	}
+	h.Settle()
+	if changes != 2 || !got.Equal(widgets.SelectionOf("a")) {
+		t.Fatalf("reset selection: changes=%d selection=%v", changes, got)
+	}
+	source.Replace(nil)
+	h.Settle()
+	emptyChild, err := dev.Inspect(h, "empty-select-all-child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Focus(emptyChild.NodeID)
+	h.Settle()
+	h.Press("a", listPrimary(t))
+	if changes != 2 || bubbled != 2 || h.FocusedNode() != emptyChild.NodeID {
+		t.Fatalf("empty child select-all: changes=%d bubbled=%d focus=%d", changes, bubbled, h.FocusedNode())
+	}
+	focusList(t, h)
+	h.Press("a", listPrimary(t))
+	if changes != 3 || !got.Equal(widgets.SelectionAll()) || bubbled != 2 {
+		t.Fatalf("empty root select-all: changes=%d selection=%v bubbled=%d", changes, got, bubbled)
+	}
+	source.Replace([]string{"a"})
+	h.Settle()
+	if !listNode(t, h).Child(0).Selected() {
+		t.Fatal("new item was not selected by the empty-state select-all")
 	}
 }
 

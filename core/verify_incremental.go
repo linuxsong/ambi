@@ -733,7 +733,6 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			for i, e := range w.focus.overlayStack {
 				e.overlayID = mapOptionalNodeID(e.overlayID, idMap)
 				e.returnFocus = mapOptionalNodeID(e.returnFocus, idMap)
-				e.triggerNode = mapOptionalNodeID(e.triggerNode, idMap)
 				e.triggerRovingGroup = mapOptionalNodeID(e.triggerRovingGroup, idMap)
 				stack[i] = e
 			}
@@ -745,12 +744,15 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			srcSnap = &tmpSnap
 		}
 		snap := preFrameFocusSnapshot{
-			hasSnapshot:        srcSnap.hasSnapshot,
-			tabOrder:           mapNodeIDSlice(srcSnap.tabOrder, idMap),
-			prevFocusOverlays:  mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
-			tabAnchor:          mapOptionalNodeID(srcSnap.tabAnchor, idMap),
-			tabAnchorInsertIdx: srcSnap.tabAnchorInsertIdx,
-			prevActiveModalID:  mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+			hasSnapshot:         srcSnap.hasSnapshot,
+			tabOrder:            mapNodeIDSlice(srcSnap.tabOrder, idMap),
+			prevFocusOverlays:   mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
+			tabAnchor:           mapOptionalNodeID(srcSnap.tabAnchor, idMap),
+			tabAnchorInsertIdx:  srcSnap.tabAnchorInsertIdx,
+			prevActiveModalID:   mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
+			prevFocusedID:       mapOptionalNodeID(srcSnap.prevFocusedID, idMap),
+			prevFocusedRef:      srcSnap.prevFocusedRef,
+			focusedRestoreGroup: mapOptionalNodeID(srcSnap.focusedRestoreGroup, idMap),
 		}
 		if len(srcSnap.rovingScopes) > 0 {
 			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))

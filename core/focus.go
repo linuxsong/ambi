@@ -62,13 +62,16 @@ type prevRovingScope struct {
 }
 
 type preFrameFocusSnapshot struct {
-	hasSnapshot        bool
-	tabOrder           []NodeID
-	rovingScopes       []prevRovingScope
-	prevFocusOverlays  []NodeID
-	tabAnchor          NodeID
-	tabAnchorInsertIdx int
-	prevActiveModalID  NodeID
+	hasSnapshot         bool
+	tabOrder            []NodeID
+	rovingScopes        []prevRovingScope
+	prevFocusOverlays   []NodeID
+	tabAnchor           NodeID
+	tabAnchorInsertIdx  int
+	prevActiveModalID   NodeID
+	prevFocusedID       NodeID
+	prevFocusedRef      *Ref
+	focusedRestoreGroup NodeID
 }
 
 type activeEditSession struct {
@@ -203,54 +206,17 @@ type effectiveTabStops struct {
 	anchorExact bool
 }
 
-func filterTabStopsForFKAWithAnchor(
-	t *treeStore,
-	stops []NodeID,
-	matchedIdx int,
-	insertIdx int,
-	resolveRef func(*Ref) NodeID,
-) effectiveTabStops {
+func buildEffectiveTabStops(stops []NodeID, matchedIdx, insertIdx int) effectiveTabStops {
 	if len(stops) == 0 {
 		return effectiveTabStops{stops: stops, anchorIdx: -1}
 	}
-	if isFullKeyboardAccessEnabled(t) {
-		if matchedIdx >= 0 {
-			return effectiveTabStops{stops: stops, anchorIdx: matchedIdx, anchorExact: true}
-		}
-		if insertIdx >= 0 {
-			return effectiveTabStops{stops: stops, anchorIdx: insertIdx, anchorExact: false}
-		}
-		return effectiveTabStops{stops: stops, anchorIdx: -1}
+	if matchedIdx >= 0 {
+		return effectiveTabStops{stops: stops, anchorIdx: matchedIdx, anchorExact: true}
 	}
-	outLen := 0
-	anchorIdx := -1
-	anchorExact := false
-	for i, stopID := range stops {
-		if matchedIdx < 0 && i == insertIdx {
-			anchorIdx = outLen
-		}
-		resolved := resolveTabStopForFKAWithLookup(t, stopID, resolveRef)
-		if !resolved.Valid() {
-			if i == matchedIdx {
-				anchorIdx = outLen
-			}
-			continue
-		}
-		if i == matchedIdx {
-			anchorIdx = outLen
-			anchorExact = true
-		}
-		stops[outLen] = resolved
-		outLen++
+	if insertIdx >= 0 {
+		return effectiveTabStops{stops: stops, anchorIdx: insertIdx, anchorExact: false}
 	}
-	if matchedIdx < 0 && insertIdx == len(stops) {
-		anchorIdx = outLen
-	}
-	return effectiveTabStops{
-		stops:       stops[:outLen],
-		anchorIdx:   anchorIdx,
-		anchorExact: anchorExact,
-	}
+	return effectiveTabStops{stops: stops, anchorIdx: -1}
 }
 
 func collectEffectiveTabStopsForAnchor(
@@ -260,8 +226,12 @@ func collectEffectiveTabStopsForAnchor(
 	dst []NodeID,
 	resolveRef func(*Ref) NodeID,
 ) effectiveTabStops {
-	raw, matchedIdx, insertIdx := collectAllTabStopsWithCursorLookup(t, root, anchorID, dst, resolveRef)
-	return filterTabStopsForFKAWithAnchor(t, raw, matchedIdx, insertIdx, resolveRef)
+	if t == nil {
+		return effectiveTabStops{stops: dst, anchorIdx: -1}
+	}
+	filterFKA := !isFullKeyboardAccessEnabled(t)
+	stops, matchedIdx, insertIdx := collectTabStopsWithCursorMode(t, root, anchorID, dst, resolveRef, filterFKA)
+	return buildEffectiveTabStops(stops, matchedIdx, insertIdx)
 }
 
 func collectEffectiveTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
@@ -273,8 +243,10 @@ func collectEligibleTabStops(t *treeStore, dst []NodeID) []NodeID {
 }
 
 func collectEffectiveOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
-	raw := collectOverlayOwnTabStops(t, ovNode, dst, resolveRef)
-	return filterTabStopsForFKAWithAnchor(t, raw, -1, -1, resolveRef).stops
+	if t == nil || ovNode == nil {
+		return dst
+	}
+	return collectOverlayOwnTabStopsWithMode(t, ovNode, dst, resolveRef, !isFullKeyboardAccessEnabled(t))
 }
 
 type overlayTabPlanEntry struct {
@@ -436,10 +408,18 @@ type tabStopCursorCollector struct {
 	cursorNode *RenderNode
 	matchedIdx int
 	insertIdx  int
+	filterFKA  bool
+}
+
+func (c *tabStopCursorCollector) rovingStop(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	if c.filterFKA {
+		return rovingStopForFKAWithLookup(t, n, resolveRef)
+	}
+	return rovingStopWithLookup(t, n, resolveRef)
 }
 
 func (c *tabStopCursorCollector) visitRoving(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) {
-	stop := rovingStopWithLookup(t, n, resolveRef)
+	stop := c.rovingStop(t, n, resolveRef)
 	if stop != nil {
 		if c.cursorID.Valid() && c.matchedIdx < 0 &&
 			(stop.id == c.cursorID || (c.cursorNode != nil && isSameLayerDescendantOrSelf(c.cursorNode, n))) {
@@ -455,7 +435,7 @@ func (c *tabStopCursorCollector) visitRoving(t *treeStore, n *RenderNode, resolv
 }
 
 func (c *tabStopCursorCollector) visitNode(t *treeStore, n *RenderNode) {
-	if isTabStop(t, n) {
+	if isTabStop(t, n) && (!c.filterFKA || isNodeFKAExempt(n)) {
 		if c.cursorID.Valid() && n.id == c.cursorID && c.matchedIdx < 0 {
 			c.matchedIdx = len(c.stops)
 		}
@@ -477,6 +457,17 @@ func collectAllTabStopsWithLookup(t *treeStore, root *RenderNode, dst []NodeID, 
 }
 
 func collectAllTabStopsWithCursorLookup(t *treeStore, root *RenderNode, cursorID NodeID, dst []NodeID, resolveRef func(*Ref) NodeID) (stops []NodeID, matchedIdx, insertIdx int) {
+	return collectTabStopsWithCursorMode(t, root, cursorID, dst, resolveRef, false)
+}
+
+func collectTabStopsWithCursorMode(
+	t *treeStore,
+	root *RenderNode,
+	cursorID NodeID,
+	dst []NodeID,
+	resolveRef func(*Ref) NodeID,
+	filterFKA bool,
+) (stops []NodeID, matchedIdx, insertIdx int) {
 	if t == nil {
 		return dst, -1, -1
 	}
@@ -485,6 +476,7 @@ func collectAllTabStopsWithCursorLookup(t *treeStore, root *RenderNode, cursorID
 		cursorID:   cursorID,
 		matchedIdx: -1,
 		insertIdx:  -1,
+		filterFKA:  filterFKA,
 	}
 	if cursorID.Valid() {
 		c.cursorNode = t.arena.resolve(cursorID)
@@ -555,11 +547,77 @@ func skipFocusTraversalNode(n *RenderNode) bool {
 	return nodeFocusPruned(n) || n.isOverlayHost()
 }
 
+func collectRovingGroupWithExcludesCursor(
+	t *treeStore,
+	g *RenderNode,
+	plan *overlayTabPlan,
+	c *tabStopCursorCollector,
+	resolveRef func(*Ref) NodeID,
+) {
+	stop := c.rovingStop(t, g, resolveRef)
+	cursorInStrictGroup := c.cursorID.Valid() &&
+		c.matchedIdx < 0 &&
+		c.cursorNode != nil &&
+		isStrictRovingDescendant(c.cursorNode, g)
+	stopEmitted := false
+	emitStop := func() {
+		if stop == nil || stopEmitted {
+			return
+		}
+		stopEmitted = true
+		if cursorInStrictGroup {
+			c.matchedIdx = len(c.stops)
+		}
+		c.stops = append(c.stops, stop.id)
+	}
+	var walk func(cur *RenderNode)
+	walk = func(cur *RenderNode) {
+		if skipFocusTraversalNode(cur) {
+			return
+		}
+		if cur != g && cur.flags&flagRovingExcluded != 0 {
+			if plan != nil {
+				collectTabStopsWithPlanNodeCursor(t, cur, plan, c, resolveRef)
+			} else {
+				collectTabStopsCursor(t, cur, c, resolveRef)
+			}
+			return
+		}
+		if cur != g && isActiveRovingGroup(cur) {
+			// Preserve subgroup encapsulation: never descend into an ordinary active subgroup.
+			if stop != nil && isStrictRovingDescendant(stop, cur) {
+				emitStop()
+			}
+			if c.cursorID.Valid() && c.matchedIdx < 0 && c.insertIdx < 0 &&
+				c.cursorNode != nil && isSameLayerDescendantOrSelf(c.cursorNode, cur) {
+				c.insertIdx = len(c.stops)
+			}
+			return
+		}
+		if stop != nil && cur == stop {
+			emitStop()
+		} else if stop == nil && cursorInStrictGroup && c.insertIdx < 0 && cur == c.cursorNode {
+			c.insertIdx = len(c.stops)
+		}
+		for _, ch := range cur.children {
+			walk(ch)
+		}
+	}
+	walk(g)
+	if plan != nil {
+		emitPlanOverlaysAfterCursor(t, g.id, plan, c, resolveRef)
+	}
+}
+
 func collectTabStopsWithPlanNodeCursor(t *treeStore, n *RenderNode, plan *overlayTabPlan, c *tabStopCursorCollector, resolveRef func(*Ref) NodeID) {
 	if skipFocusTraversalNode(n) {
 		return
 	}
 	if isActiveRovingGroup(n) {
+		if rovingHasExcludedDescendant(n) {
+			collectRovingGroupWithExcludesCursor(t, n, plan, c, resolveRef)
+			return
+		}
 		c.visitRoving(t, n, resolveRef)
 		emitPlanOverlaysAfterCursor(t, n.id, plan, c, resolveRef)
 		return
@@ -591,6 +649,10 @@ func emitPlanOverlayCursor(t *treeStore, idx int, plan *overlayTabPlan, c *tabSt
 }
 
 func collectOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID) []NodeID {
+	return collectOverlayOwnTabStopsWithMode(t, ovNode, dst, resolveRef, false)
+}
+
+func collectOverlayOwnTabStopsWithMode(t *treeStore, ovNode *RenderNode, dst []NodeID, resolveRef func(*Ref) NodeID, filterFKA bool) []NodeID {
 	if t == nil || ovNode == nil {
 		return dst
 	}
@@ -598,6 +660,7 @@ func collectOverlayOwnTabStops(t *treeStore, ovNode *RenderNode, dst []NodeID, r
 		stops:      dst,
 		matchedIdx: -1,
 		insertIdx:  -1,
+		filterFKA:  filterFKA,
 	}
 	for _, ch := range ovNode.children {
 		collectTabStopsCursor(t, ch, &c, resolveRef)
@@ -610,6 +673,10 @@ func collectTabStopsCursor(t *treeStore, n *RenderNode, c *tabStopCursorCollecto
 		return
 	}
 	if isActiveRovingGroup(n) {
+		if rovingHasExcludedDescendant(n) {
+			collectRovingGroupWithExcludesCursor(t, n, nil, c, resolveRef)
+			return
+		}
 		c.visitRoving(t, n, resolveRef)
 		return
 	}
@@ -645,8 +712,18 @@ func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSna
 	}
 	dst.prevActiveModalID = tree.activeModalID
 	dst.tabAnchorInsertIdx = -1
+	dst.prevFocusedID = 0
+	dst.prevFocusedRef = nil
+	dst.focusedRestoreGroup = 0
 	if w.focus.nodeID != 0 {
 		focused := tree.arena.resolve(w.focus.nodeID)
+		dst.prevFocusedID = w.focus.nodeID
+		if focused != nil && focused.cold != nil {
+			dst.prevFocusedRef = focused.cold.ref
+		}
+		if owner := rovingRestoreOwner(focused); owner != nil {
+			dst.focusedRestoreGroup = owner.id
+		}
 		dst.tabAnchor = w.focus.nodeID
 		if owner := rovingTabOwner(focused); owner != nil {
 			if stop := effectiveRovingStopWithLookup(tree, owner, nil); stop != nil {
@@ -681,6 +758,9 @@ func (w *Window) releasePreFrameFocusSnapshot() {
 	s.tabAnchor = 0
 	s.tabAnchorInsertIdx = -1
 	s.prevActiveModalID = 0
+	s.prevFocusedID = 0
+	s.prevFocusedRef = nil
+	s.focusedRestoreGroup = 0
 	if cap(s.tabOrder) > maxPrevTabOrderRetain {
 		s.tabOrder = nil
 	} else {
@@ -854,13 +934,32 @@ func resolveFocusIntentPlan(
 	}
 }
 
-func resolveTriggerRovingGroupID(t *treeStore, triggerRef *Ref, triggerNode NodeID, ovNode *RenderNode, resolveRef func(*Ref) NodeID) NodeID {
-	trig := resolveTriggerTargetNode(t, triggerRef, triggerNode, ovNode, resolveRef)
-	if trig == nil {
+func resolveTriggerRovingGroupID(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	ovNode *RenderNode,
+	snap *preFrameFocusSnapshot,
+	resolveRef func(*Ref) NodeID,
+) NodeID {
+	if trig := resolveOverlayTriggerOriginNode(t, triggerRef, triggerNode, ovNode, resolveRef); trig != nil {
+		if owner := rovingRestoreOwner(trig); owner != nil {
+			return owner.id
+		}
 		return 0
 	}
-	if owner := rovingTabOwner(trig); owner != nil {
-		return owner.id
+	if snap != nil && snap.hasSnapshot && snap.focusedRestoreGroup.Valid() {
+		var matched bool
+		if triggerRef != nil {
+			matched = triggerRef == snap.prevFocusedRef
+		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
+			matched = tid == snap.prevFocusedID
+		}
+		if matched {
+			if g := t.arena.resolve(snap.focusedRestoreGroup); isActiveRovingGroup(g) {
+				return g.id
+			}
+		}
 	}
 	return 0
 }
@@ -875,7 +974,7 @@ func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRe
 			return trig.id, e.returnVisible
 		}
 		if trig != nil {
-			if owner := rovingTabOwner(trig); owner != nil {
+			if owner := rovingRestoreOwner(trig); owner != nil {
 				if stop := rovingStopWithLookup(t, owner, resolveRef); canReceiveFocus(t, stop) {
 					return stop.id, e.returnVisible
 				}
@@ -902,15 +1001,48 @@ func overlayFocusCandidateMatches(t *treeStore, n *RenderNode, tabStopOnly bool)
 	return canReceiveFocus(t, n)
 }
 
+func firstOverlayFocusInRovingGroup(t *treeStore, g *RenderNode, resolveRef func(*Ref) NodeID, tabStopOnly bool) NodeID {
+	stop := rovingStopWithLookup(t, g, resolveRef)
+	if !rovingHasExcludedDescendant(g) {
+		if stop != nil && overlayFocusCandidateMatches(t, stop, tabStopOnly) {
+			return stop.id
+		}
+		return 0
+	}
+	var walk func(cur *RenderNode) NodeID
+	walk = func(cur *RenderNode) NodeID {
+		if skipFocusTraversalNode(cur) {
+			return 0
+		}
+		if cur != g && cur.flags&flagRovingExcluded != 0 {
+			return firstOverlayDescendantFocusTarget(t, cur, resolveRef, tabStopOnly)
+		}
+		if cur != g && isActiveRovingGroup(cur) {
+			// Preserve subgroup encapsulation: never descend into an ordinary active subgroup.
+			if stop != nil && isStrictRovingDescendant(stop, cur) && overlayFocusCandidateMatches(t, stop, tabStopOnly) {
+				return stop.id
+			}
+			return 0
+		}
+		if stop != nil && cur == stop && overlayFocusCandidateMatches(t, stop, tabStopOnly) {
+			return stop.id
+		}
+		for _, ch := range cur.children {
+			if id := walk(ch); id != 0 {
+				return id
+			}
+		}
+		return 0
+	}
+	return walk(g)
+}
+
 func firstOverlayDescendantFocusTarget(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID, tabStopOnly bool) NodeID {
 	if skipFocusTraversalNode(n) {
 		return 0
 	}
 	if isActiveRovingGroup(n) {
-		if stop := rovingStopWithLookup(t, n, resolveRef); stop != nil {
-			return stop.id
-		}
-		return 0
+		return firstOverlayFocusInRovingGroup(t, n, resolveRef, tabStopOnly)
 	}
 	if overlayFocusCandidateMatches(t, n, tabStopOnly) {
 		return n.id
@@ -923,11 +1055,24 @@ func firstOverlayDescendantFocusTarget(t *treeStore, n *RenderNode, resolveRef f
 	return 0
 }
 
+func isOverlayRootRovingExcluded(visRoot *RenderNode) bool {
+	for cur := visRoot; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if cur.flags&flagRovingExcluded != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func firstOverlayFocusTargetWithMode(t *treeStore, ovNode *RenderNode, resolveRef func(*Ref) NodeID, tabStopOnly bool) NodeID {
 	if visRoot := firstVisibleOverlayContentNode(ovNode); visRoot != nil {
 		if owner := rovingTabOwner(visRoot); owner != nil {
-			if stop := rovingStopWithLookup(t, owner, resolveRef); stop != nil {
-				return stop.id
+			if id := firstOverlayFocusInRovingGroup(t, owner, resolveRef, tabStopOnly); id != 0 {
+				return id
+			}
+		} else if isOverlayRootRovingExcluded(visRoot) {
+			if id := firstOverlayDescendantFocusTarget(t, visRoot, resolveRef, tabStopOnly); id != 0 {
+				return id
 			}
 		} else {
 			for _, ch := range visRoot.children {
@@ -1077,9 +1222,9 @@ func syncAndPruneOverlayStackPlan(tree *treeStore, snap *preFrameFocusSnapshot, 
 		e.triggerRef = ov.spec.triggerRef
 		e.triggerNode = ov.spec.triggerNode
 		if specChanged {
-			e.triggerRovingGroup = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef)
-		} else if trig := resolveTriggerTargetNode(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef); trig != nil {
-			if owner := rovingTabOwner(trig); owner != nil {
+			e.triggerRovingGroup = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, nil, resolveRef)
+		} else if trig := resolveOverlayTriggerOriginNode(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef); trig != nil {
+			if owner := rovingRestoreOwner(trig); owner != nil {
 				e.triggerRovingGroup = owner.id
 			} else {
 				e.triggerRovingGroup = 0
@@ -1157,6 +1302,7 @@ func sortOverlayFocusStack(tree *treeStore, stack []overlayFocusEntry) {
 func enterNewOverlaysOnCommitPlan(
 	tree *treeStore,
 	lastInputKeyboard bool,
+	snap *preFrameFocusSnapshot,
 	stack []overlayFocusEntry,
 	prune *overlayStackPruneResult,
 	programmaticHandled bool,
@@ -1206,7 +1352,7 @@ func enterNewOverlaysOnCommitPlan(
 			isModal:            ov.isIndependentModal(),
 			triggerRef:         ov.spec.triggerRef,
 			triggerNode:        ov.spec.triggerNode,
-			triggerRovingGroup: resolveTriggerRovingGroupID(tree, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, resolveRef),
+			triggerRovingGroup: resolveTriggerRovingGroupID(tree, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, snap, resolveRef),
 		})
 		newIDs[newCount] = ovID
 		newCount++
@@ -1259,7 +1405,7 @@ func computeFocusSettlementPlan(
 
 	// Step 4: admit newly active interactive overlays and run stack-top FocusOnOpen.
 	nextStack, curFocus, curVisible = enterNewOverlaysOnCommitPlan(
-		tree, in.lastInputKeyboard, nextStack, &prune, programmaticHandled, pointerHandled, curFocus, curVisible, startFocus, startVisible, resolveRef,
+		tree, in.lastInputKeyboard, &in.snap, nextStack, &prune, programmaticHandled, pointerHandled, curFocus, curVisible, startFocus, startVisible, resolveRef,
 	)
 
 	// Step 5: lost-focus recovery when startFocus disappeared without an explicit focus winner.

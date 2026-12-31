@@ -582,3 +582,52 @@ func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 		}
 	})
 }
+
+func TestSliderExtremeStepGridStaysMonotonic(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name   string
+		value  float32
+		lo     float32
+		hi     float32
+		action string
+		atEnd  bool
+	}{
+		{name: "increment_at_upper_endpoint", value: 0, lo: -1e10, hi: 0, action: "increment", atEnd: true},
+		{name: "increment_from_near_upper_endpoint", value: -1, lo: -1e10, hi: 0, action: "increment"},
+		{name: "decrement_at_lower_endpoint", value: 0, lo: 0, hi: 1e10, action: "decrement", atEnd: true},
+		{name: "decrement_from_near_lower_endpoint", value: 1, lo: 0, hi: 1e10, action: "decrement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			value := core.NewState(tc.value)
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					return widgets.Slider(value.Get(cx), tc.lo, tc.hi).
+						ID("slider").
+						Step(1e-6).
+						OnChange(func(_ *core.Cx, next float32) { value.Set(next) }).
+						Element()
+				}),
+				dev.WithSize(200, 80),
+			)
+			defer h.Close()
+
+			if !h.PerformAction("slider", tc.action, "") {
+				t.Fatalf("PerformAction(%q) failed", tc.action)
+			}
+			h.Frame()
+			got := value.Peek()
+			if tc.atEnd && got != tc.value {
+				t.Fatalf("%s at hard endpoint changed value from %v to %v", tc.action, tc.value, got)
+			}
+			if !tc.atEnd && tc.action == "increment" && got <= tc.value {
+				t.Fatalf("increment reversed or stalled: before=%v after=%v", tc.value, got)
+			}
+			if !tc.atEnd && tc.action == "decrement" && got >= tc.value {
+				t.Fatalf("decrement reversed or stalled: before=%v after=%v", tc.value, got)
+			}
+		})
+	}
+}

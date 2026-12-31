@@ -481,11 +481,13 @@ type tabsMenuState struct {
 
 type tabsRevealKey struct {
 	selected       string
+	selectedIndex  int
 	scrollNode     core.NodeID
 	overflow       TabOverflowMode
 	vertical       bool
 	scrollOverflow bool
 	viewportMain   float32
+	contentMain    float32
 }
 
 type tabsComp struct {
@@ -494,6 +496,8 @@ type tabsComp struct {
 	overflowState  *core.OverflowState
 	menuState      *core.State[tabsMenuState]
 	scrollOverflow *core.State[bool]
+	scrollViewport *core.State[core.Size]
+	scrollContent  *core.State[core.Size]
 	triggerRef     *core.Ref
 	tabRefs        map[string]*core.Ref
 	middleDownKey  string
@@ -509,11 +513,15 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		overflowState:  core.NewOverflowState(),
 		menuState:      core.NewState(tabsMenuState{}),
 		scrollOverflow: core.NewState(false),
+		scrollViewport: core.NewState(core.Size{}),
+		scrollContent:  core.NewState(core.Size{}),
 		triggerRef:     core.NewRef(),
 		tabRefs:        make(map[string]*core.Ref),
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
+		viewport := c.scrollViewport.Get(cx)
+		content := c.scrollContent.Get(cx)
 		c.pruneTabRefs(p.tabs)
 		if c.middleDownKey != "" {
 			idx := tabIndexByRefKey(p.tabs, c.middleDownKey)
@@ -540,18 +548,21 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 			c.lastReveal = tabsRevealKey{}
 			return nil
 		}
-		info := c.scrollCtrl.Info()
-		vpMain := info.Viewport.Width
+		vpMain := viewport.Width
+		contentMain := content.Width
 		if p.vertical {
-			vpMain = info.Viewport.Height
+			vpMain = viewport.Height
+			contentMain = content.Height
 		}
 		key := tabsRevealKey{
 			selected:       p.selected,
+			selectedIndex:  idx,
 			scrollNode:     c.scrollCtrl.NodeID(),
 			overflow:       p.overflow,
 			vertical:       p.vertical,
 			scrollOverflow: c.scrollOverflow.Get(cx),
 			viewportMain:   vpMain,
+			contentMain:    contentMain,
 		}
 		if key == c.lastReveal {
 			return nil
@@ -688,16 +699,20 @@ func (c *tabsComp) selectTab(cx *core.Cx, refKey string, revealCurrent bool) {
 			c.lastReveal = tabsRevealKey{}
 			info := c.scrollCtrl.Info()
 			vpMain := info.Viewport.Width
+			contentMain := info.ContentSize.Width
 			if p.vertical {
 				vpMain = info.Viewport.Height
+				contentMain = info.ContentSize.Height
 			}
 			revealKey := tabsRevealKey{
 				selected:       key,
+				selectedIndex:  idx,
 				scrollNode:     c.scrollCtrl.NodeID(),
 				overflow:       p.overflow,
 				vertical:       p.vertical,
 				scrollOverflow: c.scrollOverflow.Peek(),
 				viewportMain:   vpMain,
+				contentMain:    contentMain,
 			}
 			c.revealTabByRefKey(cx, revealKey, refKey)
 		}
@@ -775,6 +790,12 @@ func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, id
 }
 
 func (c *tabsComp) updateScrollOverflow(info core.ScrollInfo, vertical bool, mode TabOverflowMode) {
+	if c.scrollViewport.Peek() != info.Viewport {
+		c.scrollViewport.Set(info.Viewport)
+	}
+	if c.scrollContent.Peek() != info.ContentSize {
+		c.scrollContent.Set(info.ContentSize)
+	}
 	// Compare content size against the outer wrapper span (not the viewport
 	// shrunk by the overflow button) so showing the button never oscillates.
 	contentMain := info.ContentSize.Width

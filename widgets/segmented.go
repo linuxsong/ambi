@@ -538,8 +538,12 @@ func (e *SegmentedControlElement) Element() core.Element {
 		if p.hasLabel {
 			sem.Label(p.label)
 		}
+		orientation := core.RovingHorizontal
+		if !p.multi {
+			orientation = core.RovingBoth
+		}
 		rovingOpts := core.RovingOptions{
-			Orientation:    core.RovingHorizontal,
+			Orientation:    orientation,
 			Boundary:       core.RovingWrap,
 			HomeEnd:        core.RovingHomeEndEnabled,
 			ActivateOnMove: !p.multi,

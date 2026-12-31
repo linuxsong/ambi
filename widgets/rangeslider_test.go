@@ -513,6 +513,103 @@ func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 		}
 	})
 
+	t.Run("r5_modified_keys_and_disabled_instance", func(t *testing.T) {
+		t.Parallel()
+		modifiedChanges := 0
+		disabledLo := core.NewState(float32(20))
+		disabledHi := core.NewState(float32(80))
+		disabledChanges := 0
+		disabledEnds := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					widgets.RangeSlider(20, 80, 0, 100).
+						ID("rs-modified").
+						OnChange(func(_ *core.Cx, _, _ float32) { modifiedChanges++ }).
+						Element(),
+					widgets.RangeSlider(disabledLo.Get(cx), disabledHi.Get(cx), 0, 100).
+						ID("rs-disabled").
+						Disabled(true).
+						Style(core.NewStyle().Width(216).Build()).
+						OnChange(func(_ *core.Cx, lo, hi float32) {
+							disabledChanges++
+							disabledLo.Set(lo)
+							disabledHi.Set(hi)
+						}).
+						OnChangeEnd(func(_ *core.Cx, _, _ float32) { disabledEnds++ }).
+						Element(),
+				)
+			}),
+			dev.WithSize(300, 140),
+		)
+		defer h.Close()
+
+		modifiedStart, ok := h.Find("rs-modified-start")
+		if !ok {
+			t.Fatal("rs-modified-start not found")
+		}
+		h.Focus(modifiedStart.NodeID())
+		h.Frame()
+		h.Press(core.KeyRight, core.ModifierShift)
+		h.Frame()
+		if modifiedStart.Value() != "20" || modifiedChanges != 0 {
+			t.Fatalf("Shift+Right changed start to %q and triggered %d OnChange calls, want value 20 and zero calls", modifiedStart.Value(), modifiedChanges)
+		}
+
+		disabledStart, startErr := dev.Inspect(h, "rs-disabled-start")
+		disabledEnd, endErr := dev.Inspect(h, "rs-disabled-end")
+		if startErr != nil || endErr != nil {
+			t.Fatal("disabled RangeSlider thumbs not found")
+		}
+		if disabledStart.Focusable || disabledEnd.Focusable {
+			t.Fatalf("disabled thumb focusability = [%v, %v], want [false, false]", disabledStart.Focusable, disabledEnd.Focusable)
+		}
+		h.Focus(disabledStart.NodeID)
+		h.Frame()
+		if h.FocusedNode() == disabledStart.NodeID {
+			t.Fatal("disabled start thumb accepted focus")
+		}
+		h.Focus(disabledEnd.NodeID)
+		h.Frame()
+		if h.FocusedNode() == disabledEnd.NodeID {
+			t.Fatal("disabled end thumb accepted focus")
+		}
+		h.Blur()
+		h.Frame()
+		h.Press(core.KeyRight)
+		h.Press(core.KeyEnd)
+		h.Frame()
+
+		disabled, ok := h.Find("rs-disabled")
+		if !ok {
+			t.Fatal("rs-disabled not found")
+		}
+		rect := disabled.Bounds()
+		cy := rect.Y + rect.Height/2
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: core.Point{X: rect.X + 8 + 40, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true,
+			Buttons:  core.PointerButtonsPrimary,
+			Position: core.Point{X: rect.X + 8 + 120, Y: cy},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone,
+			Position: core.Point{X: rect.X + 8 + 120, Y: cy},
+		})
+		h.Frame()
+		if disabledLo.Peek() != 20 || disabledHi.Peek() != 80 {
+			t.Fatalf("disabled RangeSlider values = [%v, %v], want [20, 80]", disabledLo.Peek(), disabledHi.Peek())
+		}
+		if disabledChanges != 0 || disabledEnds != 0 {
+			t.Fatalf("disabled RangeSlider callbacks = {change:%d end:%d}, want zero", disabledChanges, disabledEnds)
+		}
+	})
+
 	t.Run("r3_directed_rounding_hard_right_bound_undecided_focus_and_layers", func(t *testing.T) {
 		t.Parallel()
 		hrLo := core.NewState(float32(0))

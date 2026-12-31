@@ -116,6 +116,28 @@ func TestSegmentedControlSingleSelectRovingRTLAndSemantics(t *testing.T) {
 		t.Fatalf("picks = %v, want [week month day]", picks)
 	}
 
+	h.Focus(dayNode.NodeID())
+	h.Frame()
+	for _, tc := range []struct {
+		key  core.KeyName
+		want string
+	}{
+		{key: core.KeyDown, want: "week"},
+		{key: core.KeyUp, want: "day"},
+		{key: core.KeyRight, want: "week"},
+		{key: core.KeyLeft, want: "day"},
+	} {
+		h.Press(tc.key)
+		h.Frame()
+		if selected.Peek() != tc.want {
+			t.Fatalf("after %v selected = %q, want %q", tc.key, selected.Peek(), tc.want)
+		}
+		focused, ok := h.Find("ss/seg-" + tc.want)
+		if !ok || h.FocusedNode() != focused.NodeID() {
+			t.Fatalf("after %v focused = %v, want %q", tc.key, h.FocusedNode(), tc.want)
+		}
+	}
+
 	// Verify nil receiver chain safety.
 	var nilSeg *widgets.SegmentElement
 	var nilCtrl *widgets.SegmentedControlElement

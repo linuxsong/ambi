@@ -1202,6 +1202,15 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 					}
 					h.ClickAt(trig.Bounds().Center())
 					h.Settle()
+					menuCount := 0
+					for n := range h.SemanticTree().Root().Descendants() {
+						if n.Role() == core.RoleMenu {
+							menuCount++
+						}
+					}
+					if menuCount != 1 {
+						t.Fatalf("overflow trigger opened %d menus, want exactly 1", menuCount)
+					}
 					// Widen so overflow disappears -> menuState must clear reactively.
 					width.Set(600)
 					h.Settle()
@@ -1280,40 +1289,202 @@ func TestTabsOverflowMenusBindVerticalAndRTL(t *testing.T) {
 				t.Fatal("selected tab vp-t9 not re-revealed after viewport narrowed")
 			}
 
-			// 4. TabOverflowScrollMenu axis toggle preserves 2D lastWrapSize without cross-axis pollution.
+			// 4. A wide, short container must overflow only after switching to Vertical.
 			vert := core.NewState(false)
 			hVert := dev.NewHeadless(
 				core.Func(func(cx *core.Cx) core.Element {
-					tb := widgets.Tabs("t9").
+					tb := widgets.Tabs("t0").
 						Overflow(widgets.TabOverflowScrollMenu).
-						Style(core.NewStyle().Width(240).Height(160).Build())
+						Style(core.NewStyle().Width(2000).Height(80).Build())
 					if vert.Get(cx) {
 						tb.Vertical()
 					}
-					for i := range 10 {
-						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("Tab-%02d", i)).ID(fmt.Sprintf("vw-t%d", i)))
+					for i := range 5 {
+						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("T%d", i)))
 					}
 					return tb.Element()
 				}),
-				dev.WithSize(320, 240),
+				dev.WithSize(2100, 160),
 			)
 			defer hVert.Close()
 			hVert.Settle()
+			countMore := func() int {
+				count := 0
+				for n := range hVert.SemanticTree().Root().Descendants() {
+					if n.Role() == core.RoleButton && (n.Label() == "More" || n.Label() == "All tabs") {
+						count++
+					}
+				}
+				return count
+			}
+			if got := countMore(); got != 0 {
+				t.Fatalf("horizontal tabs produced %d overflow triggers, want 0", got)
+			}
 			vert.Set(true)
 			hVert.Settle()
-			vt9, _ := hVert.Find("vw-t9")
-			var hitVT9 bool
-			for y := float32(10); y < 140; y += 6 {
-				if id, ok := hVert.HitTest(core.Point{X: 30, Y: y}); ok && id == vt9.NodeID() {
-					hitVT9 = true
-					break
-				}
-			}
-			if !hitVT9 {
-				t.Fatal("selected tab vw-t9 not revealed after switching TabOverflowScrollMenu to Vertical")
+			if got := countMore(); got != 1 {
+				t.Fatalf("vertical tabs produced %d overflow triggers, want 1; tree=%s", got, hVert.SemanticTree().Root().String())
 			}
 		})
 	})
+}
+
+func TestTabsR5RevealAfterPureResizeAndExternalReorder(t *testing.T) {
+	t.Parallel()
+
+	hitTab := func(h *dev.Headless, id string, width float32) bool {
+		tab, ok := h.Find(id)
+		if !ok {
+			t.Fatalf("tab %q not found", id)
+		}
+		for x := float32(4); x < width; x += 4 {
+			if hit, ok := h.HitTest(core.Point{X: x, Y: 16}); ok && hit == tab.NodeID() {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, mode := range []widgets.TabOverflowMode{widgets.TabOverflowScroll, widgets.TabOverflowScrollMenu} {
+		name := "scroll"
+		if mode == widgets.TabOverflowScrollMenu {
+			name = "scroll_menu"
+		}
+		t.Run("pure_resize_"+name, func(t *testing.T) {
+			t.Parallel()
+			h := dev.NewHeadless(
+				core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t9").
+						Overflow(mode).
+						Style(core.NewStyle().WidthFull().Build())
+					for i := range 10 {
+						tb.Add(widgets.Tab(fmt.Sprintf("t%d", i), fmt.Sprintf("Tab-%02d", i)).ID(fmt.Sprintf("resize-%s-t%d", name, i)))
+					}
+					return tb.Element()
+				}),
+				dev.WithSize(500, 120),
+			)
+			defer h.Close()
+			h.Settle()
+			id := fmt.Sprintf("resize-%s-t9", name)
+			if !hitTab(h, id, 500) {
+				t.Fatal("selected tab was not revealed at initial width")
+			}
+			h.Resize(200, 120, 1)
+			h.Settle()
+			if !hitTab(h, id, 200) {
+				t.Fatal("selected tab was not re-revealed after pure window resize with persistent overflow")
+			}
+		})
+	}
+
+	t.Run("external_reorder", func(t *testing.T) {
+		t.Parallel()
+		order := core.NewState("t0,t1,t2,t3,t4,t5,t6,t7,t8,t9")
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				tb := widgets.Tabs("t9").
+					Overflow(widgets.TabOverflowScroll).
+					Style(core.NewStyle().Width(200).Build())
+				for key := range strings.SplitSeq(order.Get(cx), ",") {
+					tb.Add(widgets.Tab(key, "Tab-"+key).ID("reorder-" + key))
+				}
+				return tb.Element()
+			}),
+			dev.WithSize(240, 120),
+		)
+		defer h.Close()
+		h.Settle()
+		if !hitTab(h, "reorder-t9", 200) {
+			t.Fatal("selected tab was not revealed before external reorder")
+		}
+		order.Set("t9,t0,t1,t2,t3,t4,t5,t6,t7,t8")
+		h.Settle()
+		if !hitTab(h, "reorder-t9", 200) {
+			t.Fatal("selected tab was not revealed at its new position after external reorder")
+		}
+	})
+
+	for _, vertical := range []bool{false, true} {
+		name := "horizontal"
+		if vertical {
+			name = "vertical"
+		}
+		t.Run("scroll_menu_current_reveal_"+name, func(t *testing.T) {
+			t.Parallel()
+			h := dev.NewHeadless(
+				widgets.WithStrings(widgets.NewStrings(widgets.Strings{AllTabs: "All"}), core.Func(func(cx *core.Cx) core.Element {
+					tb := widgets.Tabs("t4").
+						Overflow(widgets.TabOverflowScrollMenu).
+						Style(core.NewStyle().Width(180).Height(80).Build())
+					if vertical {
+						tb.Vertical()
+					}
+					for i := range 5 {
+						key := fmt.Sprintf("t%d", i)
+						tb.Add(widgets.Tab(key, "TabLongName-"+key).ID(name + "-current-" + key))
+					}
+					return tb.Element()
+				})),
+				dev.WithSize(240, 160),
+			)
+			defer h.Close()
+			h.Settle()
+
+			hitSelected := func() bool {
+				tab, ok := h.Find(name + "-current-t4")
+				if !ok {
+					t.Fatal("selected tab not found")
+				}
+				for step := float32(4); step < 180; step += 4 {
+					point := core.Point{X: step, Y: 40}
+					if vertical {
+						point = core.Point{X: 16, Y: step / 2}
+					}
+					if hit, ok := h.HitTest(point); ok && hit == tab.NodeID() {
+						return true
+					}
+				}
+				return false
+			}
+			h.SendWheel(core.WheelEvent{Position: core.Point{X: 20, Y: 40}, Delta: core.Point{X: -1000, Y: -1000}})
+			h.Settle()
+			if hitSelected() {
+				t.Fatal("test setup did not scroll selected tab out of view")
+			}
+
+			findNode := func(role core.SemanticRole, label string) core.SemNode {
+				var found core.SemNode
+				var walk func(core.SemNode)
+				walk = func(node core.SemNode) {
+					if node.Role() == role && node.Label() == label {
+						found = node
+					}
+					for i := range node.ChildCount() {
+						walk(node.Child(i))
+					}
+				}
+				walk(h.SemanticTree().Root())
+				return found
+			}
+			trigger := findNode(core.RoleButton, "All")
+			if !trigger.Valid() {
+				t.Fatal("ScrollMenu trigger not found")
+			}
+			h.ClickAt(trigger.Bounds().Center())
+			h.Settle()
+			item := findNode(core.RoleMenuItemCheckbox, "TabLongName-t4")
+			if !item.Valid() {
+				t.Fatal("selected ScrollMenu item not found")
+			}
+			h.ClickAt(item.Bounds().Center())
+			h.Settle()
+			if !hitSelected() {
+				selected, _ := h.Find(name + "-current-t4")
+				t.Fatalf("picking the current ScrollMenu item did not reveal the selected tab: bounds=%+v menuOpen=%v", selected.Bounds(), findNode(core.RoleMenuItemCheckbox, "TabLongName-t4").Valid())
+			}
+		})
+	}
 }
 
 type panelCounterComp struct {

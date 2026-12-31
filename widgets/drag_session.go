@@ -293,6 +293,12 @@ func sliderStepAdjust(cur, lo, hi, step float32, dir int, page bool) float32 {
 	if dir == 0 || hi <= lo {
 		return cur
 	}
+	if dir < 0 && cur <= lo {
+		return lo
+	}
+	if dir > 0 && cur >= hi {
+		return hi
+	}
 	var res float32
 	if step > 0 {
 		res = stepGridAdjust(cur, lo, hi, step, dir, page)
@@ -303,11 +309,14 @@ func sliderStepAdjust(cur, lo, hi, step float32, dir int, page bool) float32 {
 		}
 		res = clampFloat64ToRange(float64(cur)+float64(dir)*delta, lo, hi)
 	}
-	// Guarantee single-ULP progress when the stepped delta rounds back to cur.
-	if res == cur {
-		if dir < 0 && cur > lo {
+	// Guarantee directed single-ULP progress when grid rounding stalls or reverses.
+	if dir < 0 && res >= cur {
+		if cur > lo {
 			res = math.Nextafter32(cur, lo)
-		} else if dir > 0 && cur < hi {
+		}
+	}
+	if dir > 0 && res <= cur {
+		if cur < hi {
 			res = math.Nextafter32(cur, hi)
 		}
 	}

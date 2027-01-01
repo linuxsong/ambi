@@ -24,9 +24,20 @@ type strictFrameBaseline struct {
 	postEditSel          TextSelection
 	postEditAff          text.Affinity
 	postCoalesceBreakRev uint64
+	historyOnly          bool
+	historyPostRev       uint64
+	postSelMutationRev   uint64
 }
 
 func (ec *editableCold) withStrictEditMutation(w *Window, nodeID NodeID, state *TextFieldState, commit func() (textChanged bool)) {
+	ec.withStrictMutation(w, nodeID, state, false, commit)
+}
+
+func (ec *editableCold) withStrictHistoryMutation(w *Window, nodeID NodeID, state *TextFieldState, commit func() (textChanged bool)) {
+	ec.withStrictMutation(w, nodeID, state, true, commit)
+}
+
+func (ec *editableCold) withStrictMutation(w *Window, nodeID NodeID, state *TextFieldState, isHistoryOp bool, commit func() (textChanged bool)) {
 	if ec.spec.Controlled.Mode != ControlledTextStrict {
 		commit()
 		return
@@ -40,6 +51,7 @@ func (ec *editableCold) withStrictEditMutation(w *Window, nodeID NodeID, state *
 			baseUndoBytes: state.undoBytes, baseRedoBytes: state.redoBytes, baseLastMerge: state.lastMerge,
 			prevEditedSinceFocus: edit.nodeID == nodeID && edit.state == state && edit.editedSinceFocus,
 			baseHistoryClearRev:  state.historyClearRev,
+			historyOnly:          isHistoryOp,
 		}
 	}
 	barrier := ec.strictBase.active && ec.strictBase.state == state &&
@@ -52,6 +64,13 @@ func (ec *editableCold) withStrictEditMutation(w *Window, nodeID NodeID, state *
 		ec.strictBase = snap
 	}
 	b := &ec.strictBase
+	if !isHistoryOp {
+		b.historyOnly = false
+	}
+	if b.historyOnly {
+		b.historyPostRev = state.textRev
+	}
+	b.postSelMutationRev = state.selMutationRev
 	b.postEditSel, b.postEditAff = state.sel, state.affinity
 	if !barrier {
 		b.postCoalesceBreakRev = state.coalesceBreakRev
@@ -134,6 +153,12 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 			p.kind = controlledProjStrictClear
 		case c.Text == b.baseText:
 			p.kind = controlledProjStrictRevert
+		case b.historyOnly && s.textRev == b.historyPostRev && c.Text == s.text:
+			// Parent accepted the pure Undo/Redo result verbatim: preserve its undo/redo stacks.
+			if p.epochChanged {
+				p.kind = controlledProjEpochReset
+			}
+			return p
 		default:
 			// Even an identical live value may have unpublished intermediate undo steps.
 			p.kind = controlledProjStrictRewrite
@@ -152,7 +177,7 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 	switch {
 	case p.kind == controlledProjInit:
 		p.sel, p.aff = CollapsedSelection(len(c.Text)), text.AffinityStrong
-	case rejected && s.sel == b.postEditSel && s.affinity == b.postEditAff:
+	case rejected && s.sel == b.postEditSel && s.affinity == b.postEditAff && s.selMutationRev == b.postSelMutationRev:
 		p.sel, p.aff = b.baseSel, b.baseAff
 	default:
 		p.sel, p.aff = clampAndSnapSelection(c.Text, s.sel), s.affinity
@@ -166,14 +191,20 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 }
 
 func (ec *editableCold) refreshControlledProjection(t *treeStore, n *RenderNode) {
+	prevText := ec.frameDocView().text
 	ec.proj = ec.computeControlledProjection()
 	// An idle Oracle replay must see the same empty projection as a committed frame.
 	if ec.proj.kind == controlledProjNone {
 		ec.proj = editableFrameProjection{}
-		return
+	}
+	viewChanged := prevText != ec.frameDocView().text
+	if viewChanged || (ec.proj.changesText() && ec.layoutTextRev == ec.proj.textRev) {
+		ec.clearLayoutCache()
+		ec.resolved = false
+		ec.resolvedSig = editableResolvedSig{}
 	}
 	switch {
-	case ec.proj.changesText():
+	case ec.proj.changesText() || viewChanged:
 		t.markEditableTextDirty(n)
 	case ec.proj.changesSel():
 		t.editableNeedsResolve = true

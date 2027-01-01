@@ -908,7 +908,7 @@ func (w *Window) applyEditableUndoRedo(t *treeStore, fn *RenderNode, ec *editabl
 	targetID, state := fn.id, ec.state
 	oldText, oldSel := state.text, state.sel
 	var ok, tChanged bool
-	ec.withStrictEditMutation(w, targetID, state, func() bool {
+	ec.withStrictHistoryMutation(w, targetID, state, func() bool {
 		if redo {
 			ok = state.redoInternal()
 		} else {

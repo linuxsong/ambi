@@ -1471,6 +1471,14 @@ func (w *Window) computeFocusSettlement(
 	return plan.nextStack, plan.nextFocus, plan.nextVisible, plan.intentFocus, plan.intentHandled
 }
 
+func (w *Window) willLeaveFocusedNode(tree *treeStore, root *RenderNode) bool {
+	f := &w.focus
+	var stackBuf [maxActiveOverlays]overlayFocusEntry
+	workStack := append(stackBuf[:0], f.overlayStack...)
+	_, nextFocus, _, _, _ := w.computeFocusSettlement(tree, root, f.pending, workStack, nil, true)
+	return nextFocus != f.nodeID
+}
+
 func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) bool {
 	f, tree := &w.focus, w.pipeline.tree
 	comp, edit := &w.ime.comp, &f.activeEdit
@@ -1480,13 +1488,7 @@ func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScr
 	node := tree.arena.resolve(f.nodeID)
 	if !canAcceptIMEForCommit(node, edit.state) ||
 		node.cold.editable.spec.Controlled.Mode != ControlledTextStrict ||
-		!w.commitsCompositionOnBlur() {
-		return false
-	}
-	var stackBuf [maxActiveOverlays]overlayFocusEntry
-	workStack := append(stackBuf[:0], f.overlayStack...)
-	_, nextFocus, _, _, _ := w.computeFocusSettlement(tree, root, f.pending, workStack, nil, true)
-	if nextFocus == f.nodeID {
+		!w.commitsCompositionOnBlur() || !w.willLeaveFocusedNode(tree, root) {
 		return false
 	}
 	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
@@ -1494,9 +1496,17 @@ func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScr
 	if !f.deferred.active {
 		gen++
 		w.pipeline.enqueuePostEvent(func() {
-			if !w.closed && w.focus.deferred.active && w.focus.deferred.gen == gen {
-				w.finishComposition(compEndByPolicy)
+			if w.closed || !w.focus.deferred.active || w.focus.deferred.gen != gen {
+				return
 			}
+			if w.pipeline != nil && w.pipeline.tree != nil {
+				if root := w.pipeline.tree.rootNode(); root != nil && !w.willLeaveFocusedNode(w.pipeline.tree, root) {
+					w.focus.deferred = deferredFocusSettlement{gen: w.focus.deferred.gen}
+					w.wakeIfNeedsNextFrame()
+					return
+				}
+			}
+			w.finishComposition(compEndByPolicy)
 		})
 	}
 	f.deferred = deferredFocusSettlement{

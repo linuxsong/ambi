@@ -296,6 +296,7 @@ type TextFieldState struct {
 
 	historyClearRev  uint64 // Public clears survive a rejected strict edit.
 	coalesceBreakRev uint64 // Explicit merge barriers survive rollback.
+	selMutationRev   uint64
 }
 
 // NewTextFieldState constructs an unbound TextFieldState initialized with initial.
@@ -341,18 +342,65 @@ func (s *TextFieldState) checkMutationAllowed(op string) {
 }
 
 func (s *TextFieldState) findHostWindow() *Window {
+	w, _, _ := s.findLiveHost()
+	return w
+}
+
+func (s *TextFieldState) findLiveHost() (*Window, NodeID, *RenderNode) {
 	if s == nil || s.ownerApp == nil {
-		return nil
+		return nil, 0, nil
 	}
 	for _, w := range s.ownerApp.windows {
 		if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 			continue
 		}
-		if _, ok := w.pipeline.tree.textFieldHosts[s]; ok {
-			return w
+		if nodeID, n, ok := w.pipeline.tree.hostsLiveTextFieldState(s); ok {
+			return w, nodeID, n
 		}
 	}
-	return nil
+	return nil, 0, nil
+}
+
+func (s *TextFieldState) withStrictPublicMutation(isHistoryOp bool, commit func() bool) bool {
+	w, nodeID, n := s.findLiveHost()
+	if n == nil {
+		return commit()
+	}
+	ec := n.editableCold()
+	if ec == nil || ec.spec.Controlled.Mode != ControlledTextStrict {
+		return commit()
+	}
+	prevRev := s.textRev
+	if b := &ec.strictBase; b.active && b.state == s {
+		committed := commit()
+		if s.textRev != prevRev {
+			b.historyOnly = b.historyOnly && isHistoryOp
+			b.historyPostRev = s.textRev
+		}
+		return committed
+	}
+	edit := &w.focus.activeEdit
+	snap := strictFrameBaseline{
+		state: s, baseText: s.text, baseSel: s.sel, baseAff: s.affinity,
+		baseUndo: slices.Clone(s.undo), baseRedo: slices.Clone(s.redo),
+		baseUndoBytes: s.undoBytes, baseRedoBytes: s.redoBytes, baseLastMerge: s.lastMerge,
+		prevEditedSinceFocus: edit.nodeID == nodeID && edit.state == s && edit.editedSinceFocus,
+		baseHistoryClearRev:  s.historyClearRev,
+		postCoalesceBreakRev: s.coalesceBreakRev,
+		historyOnly:          isHistoryOp,
+	}
+	committed := commit()
+	if !committed || s.textRev == prevRev {
+		return committed
+	}
+	snap.active = true
+	snap.postEditSel, snap.postEditAff = s.sel, s.affinity
+	snap.postSelMutationRev = s.selMutationRev
+	if isHistoryOp {
+		snap.historyPostRev = s.textRev
+	}
+	ec.strictBase = snap
+	return true
 }
 
 func (s *TextFieldState) reportTextError(err error) {
@@ -452,7 +500,10 @@ func (s *TextFieldState) SetText(value string) {
 	}
 	prevRev, prevSel := s.textRev, s.sel
 	nextSel := clampAndSnapSelection(value, s.sel)
-	s.commitChange(value, nextSel, editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(value, nextSel, editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -492,6 +543,7 @@ func (s *TextFieldState) bumpPasteEditRev() {
 // updates (shared by SetSelection and Window.applyEditableSelection), ensuring
 // any selection change increments pasteEditRev to invalidate in-flight pastes.
 func (s *TextFieldState) setSelectionInternal(nextSel TextSelection, nextAff text.Affinity) (selChanged bool) {
+	s.selMutationRev++
 	s.breakUndoCoalescing()
 	selChanged = nextSel != s.sel
 	affChanged := nextAff != s.affinity
@@ -525,7 +577,10 @@ func (s *TextFieldState) Replace(r TextRange, replacement string) {
 	prevRev, prevSel := s.textRev, s.sel
 	next := s.text[:r.Start] + replacement + s.text[r.End:]
 	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
-	s.commitChange(next, CollapsedSelection(caret), editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(next, CollapsedSelection(caret), editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -561,7 +616,10 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 		return
 	}
 	prevRev, prevSel := s.textRev, s.sel
-	s.commitChange(buf.text, buf.sel, editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(buf.text, buf.sel, editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -572,7 +630,7 @@ func (s *TextFieldState) Undo() bool {
 	}
 	s.checkMutationAllowed("TextFieldState.Undo")
 	prevRev, prevSel := s.textRev, s.sel
-	ok := s.undoInternal()
+	ok := s.withStrictPublicMutation(true, s.undoInternal)
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 	return ok
 }
@@ -607,7 +665,7 @@ func (s *TextFieldState) Redo() bool {
 	}
 	s.checkMutationAllowed("TextFieldState.Redo")
 	prevRev, prevSel := s.textRev, s.sel
-	ok := s.redoInternal()
+	ok := s.withStrictPublicMutation(true, s.redoInternal)
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 	return ok
 }

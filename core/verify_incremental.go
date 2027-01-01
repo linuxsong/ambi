@@ -4632,7 +4632,9 @@ func strictFrameBaselineEqual(a, b *strictFrameBaseline) bool {
 		a.baseUndoBytes == b.baseUndoBytes && a.baseRedoBytes == b.baseRedoBytes &&
 		a.baseLastMerge == b.baseLastMerge && a.prevEditedSinceFocus == b.prevEditedSinceFocus &&
 		a.baseHistoryClearRev == b.baseHistoryClearRev && a.postEditSel == b.postEditSel &&
-		a.postEditAff == b.postEditAff && a.postCoalesceBreakRev == b.postCoalesceBreakRev
+		a.postEditAff == b.postEditAff && a.postCoalesceBreakRev == b.postCoalesceBreakRev &&
+		a.historyOnly == b.historyOnly && a.historyPostRev == b.historyPostRev &&
+		a.postSelMutationRev == b.postSelMutationRev
 }
 
 func compareNodeEditable(path string, mn, rn *RenderNode) error {

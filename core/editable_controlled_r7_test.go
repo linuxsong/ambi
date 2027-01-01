@@ -580,3 +580,82 @@ func TestControlledStrictAcceptedUndoWithEpochChangeKeepsRedo(t *testing.T) {
 	}
 	assertFrameOracle(t, hc, "accepted undo with epoch change")
 }
+
+func TestControlledStrictRejectedPublicUndosRestoreBaseSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		explicit bool
+		setText  bool
+		want     TextSelection
+	}{
+		{name: "consecutive_undos", want: CollapsedSelection(3)},
+		{name: "explicit_selection_then_undo", explicit: true, want: CollapsedSelection(1)},
+		{name: "explicit_selection_then_set_text", explicit: true, setText: true, want: CollapsedSelection(0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := NewTextFieldState("a")
+			state.SetSelection(CollapsedSelection(1))
+			state.commitChange("ab", CollapsedSelection(2), editMergeNone)
+			state.commitChange("abc", CollapsedSelection(3), editMergeNone)
+			baseUndo := slices.Clone(state.undo)
+			hc := newLayerCore(t, EditableText(EditableTextSpec{
+				State: state, Controlled: ControlledText{Mode: ControlledTextStrict, Text: "abc"},
+			}).ID("rejected-public-undos"))
+			b := &mustLayerNode(t, hc, "rejected-public-undos").editableCold().strictBase
+			state.Undo()
+			postRev := b.postSelMutationRev
+			if tc.explicit {
+				state.SetSelection(CollapsedSelection(0))
+			}
+			if tc.setText {
+				state.SetText("zz")
+			} else {
+				state.Undo()
+			}
+			// Undo itself moves the caret to its history entry; SetText keeps the explicit one.
+			if !b.active || b.baseSel != CollapsedSelection(3) || b.postSelMutationRev != postRev ||
+				(tc.explicit && state.sel != tc.want) {
+				t.Fatalf("before rejection: selection=%+v strict=%+v", state.sel, b)
+			}
+			hc.Frame()
+			if state.text != "abc" || state.sel != tc.want || !slices.Equal(state.undo, baseUndo) || len(state.redo) != 0 {
+				t.Fatalf("rejected: text=%q selection=%+v want=%+v undo=%d redo=%d",
+					state.text, state.sel, tc.want, len(state.undo), len(state.redo))
+			}
+			assertFrameOracle(t, hc, tc.name)
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestControlledOracleComparesStrictHistoryFields(t *testing.T) {
+	state := NewTextFieldState("a")
+	src := &RenderNode{cold: &nodeCold{editable: &editableCold{
+		state: state,
+		strictBase: strictFrameBaseline{
+			active: true, state: state, historyOnly: true, historyPostRev: 7, postSelMutationRev: 9,
+		},
+	}}}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*strictFrameBaseline)
+	}{
+		{"historyOnly", func(b *strictFrameBaseline) { b.historyOnly = false }},
+		{"historyPostRev", func(b *strictFrameBaseline) { b.historyPostRev++ }},
+		{"postSelMutationRev", func(b *strictFrameBaseline) { b.postSelMutationRev++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := &RenderNode{}
+			clonePreFrameCold(&treeStore{}, src, ref)
+			if err := compareNodeEditable("strict", src, ref); err != nil {
+				t.Fatalf("cloned baseline differs: %v", err)
+			}
+			tc.mutate(&ref.cold.editable.strictBase)
+			if err := compareNodeEditable("strict", src, ref); err == nil {
+				t.Fatal("oracle missed a strict baseline mismatch")
+			}
+		})
+	}
+}

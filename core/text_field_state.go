@@ -376,6 +376,9 @@ func (s *TextFieldState) withStrictPublicMutation(isHistoryOp bool, commit func(
 		if s.textRev != prevRev {
 			b.historyOnly = b.historyOnly && isHistoryOp
 			b.historyPostRev = s.textRev
+			if s.selMutationRev == b.postSelMutationRev {
+				b.postEditSel, b.postEditAff = s.sel, s.affinity
+			}
 		}
 		return committed
 	}

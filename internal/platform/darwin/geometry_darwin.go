@@ -18,6 +18,7 @@ var _ platform.WindowDisplay = (*window)(nil)
 const (
 	collectionFullScreenPrimary = uint64(1 << 7) // NSWindowCollectionBehaviorFullScreenPrimary
 	collectionFullScreenNone    = uint64(1 << 9) // NSWindowCollectionBehaviorFullScreenNone
+	nsDisplayGamutP3            = uint64(2)
 )
 
 func (w *window) canMaximize() bool {
@@ -444,6 +445,18 @@ func macScreenDisplayID(s objc.ID) string {
 	return macScreenUUID(cgID)
 }
 
+func resolveMacDisplayColorCapabilities(canP3 bool, potentialHeadroom, currentHeadroom float64) (gamut platform.ColorGamut, hdr bool, headroom float32) {
+	gamut = platform.ColorGamutSRGB
+	if canP3 {
+		gamut = platform.ColorGamutDisplayP3
+	}
+	hdr = potentialHeadroom > 1 || currentHeadroom > 1
+	if math.IsNaN(currentHeadroom) || math.IsInf(currentHeadroom, 0) || currentHeadroom < 1 {
+		currentHeadroom = 1
+	}
+	return gamut, hdr, float32(currentHeadroom)
+}
+
 func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bool) platform.DisplayInfo {
 	bounds := appKitRectToTopLeft(msgRect(s, sel("frame")), primaryH)
 	work := appKitRectToTopLeft(msgRect(s, sel("visibleFrame")), primaryH)
@@ -457,8 +470,15 @@ func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bo
 			hz = float32(fps)
 		}
 	}
-	// AppKit exposes headroom rather than a stable HDR-enabled mode toggle,
-	// so HDR stays conservatively false.
+	canP3 := sendBool(s, "canRepresentDisplayGamut:", nsDisplayGamutP3)
+	var potentialHeadroom, currentHeadroom float64
+	if sendBool(s, "respondsToSelector:", sel("maximumPotentialExtendedDynamicRangeColorComponentValue")) {
+		potentialHeadroom = msgF64(s, sel("maximumPotentialExtendedDynamicRangeColorComponentValue"))
+	}
+	if sendBool(s, "respondsToSelector:", sel("maximumExtendedDynamicRangeColorComponentValue")) {
+		currentHeadroom = msgF64(s, sel("maximumExtendedDynamicRangeColorComponentValue"))
+	}
+	gamut, hdr, headroom := resolveMacDisplayColorCapabilities(canP3, potentialHeadroom, currentHeadroom)
 	return platform.DisplayInfo{
 		ID:            id,
 		Name:          goString(send(s, "localizedName")),
@@ -469,7 +489,10 @@ func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bo
 		HasWorkArea:   !work.Empty(),
 		Scale:         scale,
 		RefreshRateHz: hz,
-		HDR:           false,
+		HDR:           hdr,
+		ColorGamut:    gamut,
+		HDRHeadroom:   headroom,
+		SDRWhiteNits:  0,
 	}
 }
 
@@ -560,6 +583,24 @@ func (a *app) observeDisplayChanges() {
 		if nc != 0 {
 			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
 				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
+			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
+				nsString("NSScreenColorSpaceDidChangeNotification"), objc.ID(0))
+		}
+	})
+}
+
+func (a *app) unobserveDisplayChanges() {
+	if !a.screenObserverActive {
+		return
+	}
+	a.screenObserverActive = false
+	withPool(func() {
+		nc := send(class("NSNotificationCenter"), "defaultCenter")
+		if nc != 0 {
+			send(nc, "removeObserver:name:object:", a.delegate,
+				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
+			send(nc, "removeObserver:name:object:", a.delegate,
+				nsString("NSScreenColorSpaceDidChangeNotification"), objc.ID(0))
 		}
 	})
 }
@@ -567,6 +608,9 @@ func (a *app) observeDisplayChanges() {
 func (a *app) invalidateDisplayCache() {
 	if a == nil {
 		return
+	}
+	if a.shuttingDown || a.dead.Load() {
+		a.unobserveDisplayChanges()
 	}
 	a.displayCache = displaySnapshot{}
 }

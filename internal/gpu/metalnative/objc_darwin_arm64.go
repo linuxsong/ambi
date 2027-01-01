@@ -203,18 +203,20 @@ type mtlRuntime struct {
 	selSetVertexSamplerAt, selSetFragmentSamplerAt                                       uintptr
 	selDrawPrimitivesInstanced, selCopyFromTexToTex, selCopyFromTexToBuf, selEndEncoding uintptr
 
-	selBegin, selCurrentState, selSetDisableActions, selFlush             uintptr
-	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount          uintptr
-	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque         uintptr
-	selSetColorspace                                                      uintptr
-	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState uintptr
-	selNextDrawable, selTexture, selWidth, selHeight, selPixelFormat      uintptr
-	selPresentDrawable, selWaitUntilScheduled, selPresent                 uintptr
-	cgColorSpaceCreateWithName                                            func(name uintptr) uintptr
-	cgColorSpaceRelease                                                   func(cs uintptr)
-	cgColorSpaceSRGB                                                      uintptr
-	cgColorSpaceDisplayP3                                                 uintptr
-	hasCurrentState                                                       bool
+	selBegin, selCurrentState, selSetDisableActions, selFlush                   uintptr
+	selSetDevice, selSetDrawableSize, selSetMaximumDrawableCount                uintptr
+	selSetDisplaySyncEnabled, selSetFramebufferOnly, selSetOpaque               uintptr
+	selSetColorspace                                                            uintptr
+	selSetWantsExtendedDynamicRangeContent, selWantsExtendedDynamicRangeContent uintptr
+	selPresentsWithTransaction, selDelegate, selWindow, selOcclusionState       uintptr
+	selNextDrawable, selTexture, selWidth, selHeight, selPixelFormat            uintptr
+	selPresentDrawable, selWaitUntilScheduled, selPresent                       uintptr
+	cgColorSpaceCreateWithName                                                  func(name uintptr) uintptr
+	cgColorSpaceRelease                                                         func(cs uintptr)
+	cgColorSpaceSRGB                                                            uintptr
+	cgColorSpaceDisplayP3                                                       uintptr
+	cgColorSpaceExtendedLinearSRGB                                              uintptr
+	hasCurrentState                                                             bool
 }
 
 var (
@@ -283,6 +285,9 @@ func initMetalRuntime() {
 	}
 	if sym, serr := purego.Dlsym(libCG, "kCGColorSpaceDisplayP3"); serr == nil && sym != 0 {
 		memcpyFn(unsafe.Pointer(&mtlRT.cgColorSpaceDisplayP3), sym, unsafe.Sizeof(mtlRT.cgColorSpaceDisplayP3))
+	}
+	if sym, serr := purego.Dlsym(libCG, "kCGColorSpaceExtendedLinearSRGB"); serr == nil && sym != 0 {
+		memcpyFn(unsafe.Pointer(&mtlRT.cgColorSpaceExtendedLinearSRGB), sym, unsafe.Sizeof(mtlRT.cgColorSpaceExtendedLinearSRGB))
 	}
 	msgSendSym, err := purego.Dlsym(libObjc, "objc_msgSend")
 	if err != nil {
@@ -473,6 +478,8 @@ func initMetalRuntime() {
 		{&mtlRT.selSetFramebufferOnly, "setFramebufferOnly:"},
 		{&mtlRT.selSetOpaque, "setOpaque:"},
 		{&mtlRT.selSetColorspace, "setColorspace:"},
+		{&mtlRT.selSetWantsExtendedDynamicRangeContent, "setWantsExtendedDynamicRangeContent:"},
+		{&mtlRT.selWantsExtendedDynamicRangeContent, "wantsExtendedDynamicRangeContent"},
 		{&mtlRT.selPresentsWithTransaction, "presentsWithTransaction"},
 		{&mtlRT.selDelegate, "delegate"},
 		{&mtlRT.selWindow, "window"},

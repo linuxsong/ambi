@@ -3,6 +3,7 @@
 package metalnative
 
 import (
+	"encoding/binary"
 	"errors"
 	"runtime"
 	"structs"
@@ -318,8 +319,8 @@ func TestSurfaceValidationAndCapabilities(t *testing.T) {
 	defer dev.ReleaseSurface(surf)
 
 	caps := dev.SurfaceCapabilities(surf)
-	if len(caps.Formats) != 2 || caps.Formats[0] != webgpu.TextureFormatBGRA8Unorm || caps.Formats[1] != webgpu.TextureFormatRGBA8Unorm {
-		t.Fatalf("SurfaceCapabilities.Formats = %v, want [BGRA8Unorm RGBA8Unorm]", caps.Formats)
+	if len(caps.Formats) != 3 || caps.Formats[0] != webgpu.TextureFormatBGRA8Unorm || caps.Formats[1] != webgpu.TextureFormatRGBA8Unorm || caps.Formats[2] != webgpu.TextureFormatRGBA16Float {
+		t.Fatalf("SurfaceCapabilities.Formats = %v, want [BGRA8Unorm RGBA8Unorm RGBA16Float]", caps.Formats)
 	}
 	if len(caps.AlphaModes) != 2 || caps.AlphaModes[0] != webgpu.AlphaModeAuto || caps.AlphaModes[1] != webgpu.AlphaModeOpaque {
 		t.Fatalf("SurfaceCapabilities.AlphaModes = %v, want [Auto Opaque]", caps.AlphaModes)
@@ -1289,6 +1290,59 @@ func TestSurfaceTestCGRectLayout(t *testing.T) {
 	}
 }
 
+func TestSurfaceEDRMappingFallbacks(t *testing.T) {
+	dev := &Device{rt: &mtlRuntime{
+		cgColorSpaceSRGB:               1,
+		cgColorSpaceDisplayP3:          2,
+		cgColorSpaceExtendedLinearSRGB: 3,
+		cgColorSpaceCreateWithName:     func(name uintptr) uintptr { return name },
+		cgColorSpaceRelease:            func(uintptr) {},
+	}}
+	for _, tc := range []struct {
+		colorSpace webgpu.SurfaceColorSpace
+		wantName   uintptr
+	}{
+		{webgpu.SurfaceColorSpaceSRGB, 1},
+		{webgpu.SurfaceColorSpaceDisplayP3, 2},
+		{webgpu.SurfaceColorSpaceExtendedLinearSRGB, 3},
+	} {
+		name, ok := dev.colorSpaceName(tc.colorSpace)
+		if !ok || name != tc.wantName {
+			t.Errorf("colorSpaceName(%v) = (%d, %v), want (%d, true)", tc.colorSpace, name, ok, tc.wantName)
+		}
+	}
+	if name, ok := dev.colorSpaceName(webgpu.SurfaceColorSpace(99)); ok || name != 0 {
+		t.Fatalf("unknown colorSpaceName = (%d, %v), want (0, false)", name, ok)
+	}
+	if !dev.colorSpaceAvailable(3) || dev.colorSpaceAvailable(0) {
+		t.Fatal("colorSpaceAvailable did not preserve nil-name fallback")
+	}
+	dev.rt.cgColorSpaceRelease = nil
+	if dev.colorSpaceAvailable(3) {
+		t.Fatal("colorSpaceAvailable succeeded without CGColorSpaceRelease")
+	}
+
+	for _, tc := range []struct {
+		format    webgpu.TextureFormat
+		wantMtl   uint64
+		wantBPP   uint64
+		wantValid bool
+	}{
+		{webgpu.TextureFormatBGRA8Unorm, mtlPixelFormatBGRA8Unorm, 4, true},
+		{webgpu.TextureFormatRGBA8Unorm, mtlPixelFormatRGBA8Unorm, 4, true},
+		{webgpu.TextureFormatRGBA16Float, mtlPixelFormatRGBA16Float, 8, true},
+		{webgpu.TextureFormatRGBA32Float, mtlPixelFormatInvalid, 0, false},
+	} {
+		mtlFmt, bpp, ok := toMetalSurfaceFormat(tc.format)
+		if mtlFmt != tc.wantMtl || bpp != tc.wantBPP || ok != tc.wantValid {
+			t.Errorf("toMetalSurfaceFormat(%v) = (%d, %d, %v), want (%d, %d, %v)", tc.format, mtlFmt, bpp, ok, tc.wantMtl, tc.wantBPP, tc.wantValid)
+		}
+	}
+	if isValidMetalSurfaceColorPair(webgpu.TextureFormatRGBA32Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+		t.Fatal("RGBA32Float was accepted as a surface format")
+	}
+}
+
 func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 	dev := openSurfaceDevice(t, 1)
 	defer dev.Close()
@@ -1331,8 +1385,8 @@ func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 	defer dev.ReleaseSurface(surf)
 
 	caps := dev.SurfaceCapabilities(surf)
-	if len(caps.ColorSpaces) != 2 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB || caps.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 {
-		t.Fatalf("SurfaceCapabilities.ColorSpaces = %v, want [srgb display-p3]", caps.ColorSpaces)
+	if len(caps.ColorSpaces) != 3 || caps.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB || caps.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 || caps.ColorSpaces[2] != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		t.Fatalf("SurfaceCapabilities.ColorSpaces = %v, want [srgb display-p3 extended-linear-srgb]", caps.ColorSpaces)
 	}
 
 	baseCfg := webgpu.SurfaceConfiguration{
@@ -1347,6 +1401,12 @@ func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 		t.Fatalf("initial SRGB ConfigureSurfaceColor failed: %v", err)
 	}
 	assertLayerColorSpace("initial SRGB", rt.cgColorSpaceSRGB)
+	if got := rt.msgU64(layer, uintptr(surfObjC.selPixFmt)); got != mtlPixelFormatBGRA8Unorm {
+		t.Fatalf("initial pixelFormat = %d, want BGRA8Unorm", got)
+	}
+	if rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("initial SRGB wantsExtendedDynamicRangeContent = true")
+	}
 
 	// Switch SRGB -> DisplayP3 and confirm real CAMetalLayer.colorspace update.
 	p3Cfg := baseCfg
@@ -1355,20 +1415,51 @@ func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 		t.Fatalf("DisplayP3 ConfigureSurfaceColor failed: %v", err)
 	}
 	assertLayerColorSpace("switched DisplayP3", rt.cgColorSpaceDisplayP3)
+	if got := rt.msgU64(layer, uintptr(surfObjC.selPixFmt)); got != mtlPixelFormatBGRA8Unorm {
+		t.Fatalf("DisplayP3 pixelFormat = %d, want BGRA8Unorm", got)
+	}
+	if rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("DisplayP3 wantsExtendedDynamicRangeContent = true")
+	}
 
 	// Render a frame under DisplayP3 configuration.
 	if st := renderOneSurfaceFrame(t, dev, surf, webgpu.Color{Red: 1, Alpha: 1}, true); st != webgpu.SurfaceStatusOptimal {
 		t.Fatalf("Present under DisplayP3 = %v, want Optimal", st)
 	}
 
-	// Switch back DisplayP3 -> SRGB.
+	// Switch DisplayP3 -> RGBA16Float ExtendedLinearSRGB and enable EDR.
+	hdrCfg := baseCfg
+	hdrCfg.Format = webgpu.TextureFormatRGBA16Float
+	hdrCfg.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil {
+		t.Fatalf("ExtendedLinearSRGB ConfigureSurfaceColor failed: %v", err)
+	}
+	assertLayerColorSpace("switched ExtendedLinearSRGB", rt.cgColorSpaceExtendedLinearSRGB)
+	if got := rt.msgU64(layer, uintptr(surfObjC.selPixFmt)); got != mtlPixelFormatRGBA16Float {
+		t.Fatalf("ExtendedLinearSRGB pixelFormat = %d, want RGBA16Float", got)
+	}
+	if !rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("ExtendedLinearSRGB wantsExtendedDynamicRangeContent = false")
+	}
+
+	// Switch back ExtendedLinearSRGB -> SRGB and explicitly disable EDR.
 	if err := dev.ConfigureSurfaceColor(surf, baseCfg); err != nil {
 		t.Fatalf("restore SRGB ConfigureSurfaceColor failed: %v", err)
 	}
 	assertLayerColorSpace("restored SRGB", rt.cgColorSpaceSRGB)
+	if got := rt.msgU64(layer, uintptr(surfObjC.selPixFmt)); got != mtlPixelFormatBGRA8Unorm {
+		t.Fatalf("restored SRGB pixelFormat = %d, want BGRA8Unorm", got)
+	}
+	if rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("restored SRGB wantsExtendedDynamicRangeContent = true")
+	}
 
 	// Simulated CGColorSpaceCreateWithName returning nil must reject without
 	// clearing existing kCGColorSpaceSRGB or poisoning the shared Device.
+	dev.mu.Lock()
+	surfaceState := dev.handles[uint64(surf)].(*surfaceRes)
+	beforeFormat, beforeColorSpace, beforeGen := surfaceState.format, surfaceState.colorSpace, surfaceState.configGen
+	dev.mu.Unlock()
 	setSurfaceHooksForTest(t, &surfaceTestHooks{
 		createColorSpace: func(uintptr) uintptr { return 0 },
 	})
@@ -1379,17 +1470,45 @@ func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 	if dev.Fault() != nil || dev.DeviceLost() {
 		t.Fatalf("nil CGColorSpace poisoned shared device: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 	}
+	dev.mu.Lock()
+	afterFormat, afterColorSpace, afterGen := surfaceState.format, surfaceState.colorSpace, surfaceState.configGen
+	dev.mu.Unlock()
+	if afterFormat != beforeFormat || afterColorSpace != beforeColorSpace || afterGen != beforeGen {
+		t.Fatalf("nil CGColorSpace mutated surface: before=%v/%v/%d after=%v/%v/%d", beforeFormat, beforeColorSpace, beforeGen, afterFormat, afterColorSpace, afterGen)
+	}
+	if rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("nil CGColorSpace rejection changed wantsExtendedDynamicRangeContent")
+	}
 	testSurfaceHooks.Store(nil)
 
-	// Unsupported colorSpace enum (ExtendedLinearSRGB) must also reject cleanly without poisoning.
-	hdrCfg := baseCfg
-	hdrCfg.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
-	if err := dev.ConfigureSurfaceColor(surf, hdrCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
-		t.Fatalf("ExtendedLinearSRGB error = %v, want ErrSurfaceConfigRejected", err)
-	}
-	assertLayerColorSpace("after ExtendedLinearSRGB rejection", rt.cgColorSpaceSRGB)
-	if dev.Fault() != nil {
-		t.Fatalf("ExtendedLinearSRGB poisoned shared device: %v", dev.Fault())
+	// Every illegal pair must reject before validation and preserve both native
+	// and Go surface state without poisoning the shared device.
+	rgba16SRGB := hdrCfg
+	rgba16SRGB.ColorSpace = webgpu.SurfaceColorSpaceSRGB
+	rgba16P3 := hdrCfg
+	rgba16P3.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+	bgra8HDR := baseCfg
+	bgra8HDR.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	rgba8HDR := bgra8HDR
+	rgba8HDR.Format = webgpu.TextureFormatRGBA8Unorm
+	for _, invalidCfg := range []webgpu.SurfaceConfiguration{rgba16SRGB, rgba16P3, bgra8HDR, rgba8HDR} {
+		dev.mu.Lock()
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+		beforeFormat, beforeColorSpace, beforeGen := s.format, s.colorSpace, s.configGen
+		dev.mu.Unlock()
+		if err := dev.ConfigureSurfaceColor(surf, invalidCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("invalid pair %v/%v error = %v, want ErrSurfaceConfigRejected", invalidCfg.Format, invalidCfg.ColorSpace, err)
+		}
+		dev.mu.Lock()
+		afterFormat, afterColorSpace, afterGen := s.format, s.colorSpace, s.configGen
+		dev.mu.Unlock()
+		if afterFormat != beforeFormat || afterColorSpace != beforeColorSpace || afterGen != beforeGen {
+			t.Fatalf("invalid pair mutated surface: before=%v/%v/%d after=%v/%v/%d", beforeFormat, beforeColorSpace, beforeGen, afterFormat, afterColorSpace, afterGen)
+		}
+		assertLayerColorSpace("after invalid pair rejection", rt.cgColorSpaceSRGB)
+		if dev.Fault() != nil || dev.DeviceLost() {
+			t.Fatalf("invalid pair poisoned shared device: fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
+		}
 	}
 
 	// Direct ConfigureSurface with DisplayP3 still works cleanly after rejections.
@@ -1400,5 +1519,113 @@ func TestSurfaceColorSpaceSwitchingAndRejection(t *testing.T) {
 	dev.Close()
 	if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err == nil || errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
 		t.Fatalf("closed device ConfigureSurfaceColor = %v, want non-rejection error", err)
+	}
+}
+
+func TestSurfaceRGBA16FloatSignedHDRReadback(t *testing.T) {
+	dev := openSurfaceDevice(t, 1)
+	defer dev.Close()
+	rt := dev.rt
+	layer := newBareMetalLayer(t, rt)
+	surf, err := dev.CreateSurface(metalLayerTarget(layer))
+	if err != nil {
+		t.Fatalf("CreateSurface failed: %v", err)
+	}
+	defer dev.ReleaseSurface(surf)
+
+	const width, height = uint32(4), uint32(1)
+	cfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatRGBA16Float,
+		Usage:      webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Width:      width,
+		Height:     height,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+	}
+	if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+		t.Fatalf("RGBA16Float ConfigureSurfaceColor failed: %v", err)
+	}
+	if got := rt.msgU64(layer, uintptr(surfObjC.selPixFmt)); got != mtlPixelFormatRGBA16Float {
+		t.Fatalf("layer.pixelFormat = %d, want RGBA16Float", got)
+	}
+	if !rt.msgBool(layer, rt.selWantsExtendedDynamicRangeContent) {
+		t.Fatal("RGBA16Float EDR surface did not enable wantsExtendedDynamicRangeContent")
+	}
+
+	tex, status := dev.CurrentTexture(surf)
+	if status != webgpu.SurfaceStatusOptimal || tex == 0 {
+		t.Fatalf("CurrentTexture = (%d, %v), want non-zero + Optimal", tex, status)
+	}
+	dev.mu.Lock()
+	texRes := dev.handles[uint64(tex)].(*textureRes)
+	gotBPP := texRes.bpp
+	dev.mu.Unlock()
+	if gotBPP != 8 {
+		t.Fatalf("RGBA16Float surface texture bpp = %d, want 8", gotBPP)
+	}
+	view := dev.CreateTextureView(tex)
+	if view == 0 {
+		t.Fatalf("CreateTextureView failed: %v", dev.Fault())
+	}
+	buf := dev.CreateBuffer(webgpu.BufferDescriptor{
+		Label: "rgba16float_surface_readback",
+		Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+		Size:  256,
+	})
+	if buf == 0 {
+		t.Fatalf("CreateBuffer failed: %v", dev.Fault())
+	}
+	defer dev.ReleaseBuffer(buf)
+
+	clearColor := webgpu.Color{Red: -0.5, Green: 2, Blue: 1.25, Alpha: 1}
+	enc := dev.CreateCommandEncoder()
+	pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View:           view,
+			LoadOperation:  webgpu.LoadOperationClear,
+			StoreOperation: webgpu.StoreOperationStore,
+			ClearValue:     clearColor,
+		},
+	})
+	dev.EndRenderPass(pass)
+	dev.CopyTextureToBuffer(enc,
+		webgpu.TextureCopy{Texture: tex},
+		webgpu.BufferCopy{Buffer: buf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: height}},
+		webgpu.Extent3D{Width: width, Height: height, DepthOrArrayLayers: 1},
+	)
+	cmd := dev.Finish(enc)
+	dev.ReleaseCommandEncoder(enc)
+	dev.Submit(cmd)
+	dev.ReleaseCommandBuffer(cmd)
+	if status := dev.Present(surf); status != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("Present = %v, want Optimal", status)
+	}
+	dev.ReleaseTextureView(view)
+	dev.ReleaseTexture(tex)
+
+	pixels := make([]byte, width*8)
+	mapped := false
+	dev.MapRead(buf, 0, 256, func(data []byte, mapErr error) {
+		mapped = true
+		if mapErr != nil {
+			t.Fatalf("MapRead failed: %v", mapErr)
+		}
+		copy(pixels, data[:len(pixels)])
+	})
+	if !mapped {
+		t.Fatal("MapRead callback not invoked")
+	}
+	want := [4]uint16{0xb800, 0x4000, 0x3d00, 0x3c00}
+	for pixel := range int(width) {
+		for channel := range 4 {
+			offset := (pixel*4 + channel) * 2
+			bits := binary.LittleEndian.Uint16(pixels[offset : offset+2])
+			if bits != want[channel] {
+				t.Fatalf("pixel %d channel %d bits = %#04x, want %#04x", pixel, channel, bits, want[channel])
+			}
+		}
+	}
+	if dev.Fault() != nil || dev.DeviceLost() {
+		t.Fatalf("unexpected fault=%v lost=%v", dev.Fault(), dev.DeviceLost())
 	}
 }

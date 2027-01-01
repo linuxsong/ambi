@@ -12,6 +12,8 @@ import (
 )
 
 func TestDisplayCacheLifecycleAndSelfHeal(t *testing.T) {
+	var nilApp *app
+	nilApp.invalidateDisplayCache()
 	if err := loadRuntime(); err != nil {
 		t.Fatal(err)
 	}

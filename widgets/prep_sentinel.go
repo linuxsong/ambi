@@ -35,3 +35,10 @@ var (
 	_ func(*core.Ref, *core.Cx)                                            = (*core.Ref).Activate
 	_ func(error) core.Element                                             = core.Fail
 )
+
+var (
+	_                                                                                  = core.ControlledText{Mode: core.ControlledTextStrict}
+	_                                                                                  = core.ControlledText{Mode: core.ControlledTextExternal}
+	_ func(*core.SemanticsBuilder, bool) *core.SemanticsBuilder                        = (*core.SemanticsBuilder).Disabled
+	_ func(*core.SemanticsBuilder, func(*core.Cx, string) bool) *core.SemanticsBuilder = (*core.SemanticsBuilder).OnSetValue
+)

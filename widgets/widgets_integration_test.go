@@ -3,6 +3,7 @@ package widgets_test
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -150,6 +151,239 @@ func TestControlSizeMetricsTextRoleAndCSSMinHeight(t *testing.T) {
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
+}
+
+func TestWidgetsIntegrationTextInputNativeSetValueReceipts(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"field", "search", "area"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			value := core.NewState("abc")
+			readOnly := core.NewState(false)
+			disabled := core.NewState(false)
+			reject := core.NewState(false)
+			var changes []string
+			filter := func(change core.TextEditChange) (string, core.TextSelection, bool) {
+				if reject.Peek() || change.NewText == "bad" || change.NewText == "" {
+					return "", core.TextSelection{}, false
+				}
+				return change.NewText, change.NewSelection, true
+			}
+			h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+				current := value.Get(cx)
+				ro := readOnly.Get(cx)
+				dis := disabled.Get(cx)
+				onChange := func(_ *core.Cx, next string) {
+					changes = append(changes, next)
+					value.Set(next)
+				}
+				switch kind {
+				case "field":
+					return widgets.TextField(current).ID("host").ReadOnly(ro).Disabled(dis).
+						InputFilter(filter).OnChange(onChange).Element()
+				case "search":
+					return widgets.SearchField(current).ID("host").ReadOnly(ro).Disabled(dis).
+						InputFilter(filter).OnChange(onChange).Element()
+				default:
+					return widgets.TextArea(current).ID("host").ReadOnly(ro).Disabled(dis).
+						InputFilter(filter).OnChange(onChange).Element()
+				}
+			}))
+			h.Settle()
+			if !h.PerformAction("host/input", "set_value", "next") {
+				t.Fatal("native set_value normal write was rejected")
+			}
+			h.Settle()
+			requireTextInputValue(t, h, "host/input", "next")
+			if !slices.Equal(changes, []string{"next"}) {
+				t.Fatalf("set_value changes = %v", changes)
+			}
+			if h.PerformAction("host/input", "set_value", "bad") {
+				t.Fatal("InputFilter rejection returned true")
+			}
+			h.Settle()
+			requireTextInputValue(t, h, "host/input", "next")
+			if h.PerformAction("host/input", "set_value", "") {
+				t.Fatal("set_value(empty) bypassed InputFilter")
+			}
+			h.Settle()
+			requireTextInputValue(t, h, "host/input", "next")
+			readOnly.Set(true)
+			h.Settle()
+			if h.PerformAction("host/input", "set_value", "readonly") {
+				t.Fatal("ReadOnly set_value returned true")
+			}
+			readOnly.Set(false)
+			disabled.Set(true)
+			h.Settle()
+			if h.PerformAction("host/input", "set_value", "disabled") {
+				t.Fatal("Disabled set_value returned true")
+			}
+			disabled.Set(false)
+			h.Settle()
+			focusTextInput(t, h, "host/input")
+			sendTextInputKey(t, h, "mod-z")
+			requireTextInputValue(t, h, "host/input", "abc")
+			sendTextInputKey(t, h, "mod-shift-z")
+			requireTextInputValue(t, h, "host/input", "next")
+			requireTextInputHealthy(t, h)
+		})
+	}
+}
+
+func TestWidgetsIntegrationTextInputStrictReceiptAndExternalState(t *testing.T) {
+	t.Parallel()
+	t.Run("strict_reject_and_rewrite", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("base")
+		rewrite := core.NewState(false)
+		var changes []string
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextField(value.Get(cx)).ID("host").OnChange(func(_ *core.Cx, next string) {
+				changes = append(changes, next)
+				if rewrite.Peek() {
+					value.Set("rewritten")
+				}
+			}).Element()
+		}))
+		h.Settle()
+		if !h.PerformAction("host/input", "set_value", "proposal") {
+			t.Fatal("strict immediate edit receipt must be true even when parent rejects")
+		}
+		h.Settle()
+		requireTextInputValue(t, h, "host/input", "base")
+		rewrite.Set(true)
+		h.Settle()
+		if !h.PerformAction("host/input", "set_value", "proposal") {
+			t.Fatal("strict rewrite immediate edit was rejected")
+		}
+		h.Settle()
+		requireTextInputValue(t, h, "host/input", "rewritten")
+		if !slices.Equal(changes, []string{"proposal", "proposal"}) {
+			t.Fatalf("strict set_value changes = %v", changes)
+		}
+		requireTextInputHealthy(t, h)
+	})
+
+	t.Run("external", func(t *testing.T) {
+		t.Parallel()
+		external := core.NewTextFieldState("")
+		var changes []string
+		h := newTextInputHeadless(t, widgets.TextArea("abc").ID("host").State(external).
+			OnChange(func(_ *core.Cx, next string) { changes = append(changes, next) }).Element())
+		h.Settle()
+		if !h.PerformAction("host/input", "set_value", "external") {
+			t.Fatal("external native set_value was rejected")
+		}
+		h.Settle()
+		if external.PeekText() != "external" || !slices.Equal(changes, []string{"external"}) {
+			t.Fatalf("external set_value text=%q changes=%v", external.PeekText(), changes)
+		}
+		if !external.Undo() || !external.Redo() {
+			t.Fatal("external native set_value history unavailable")
+		}
+		h.Settle()
+		if !slices.Equal(changes, []string{"external"}) {
+			t.Fatalf("external programmatic history emitted OnChange: %v", changes)
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestWidgetsIntegrationTextInputDynamicStateAndIdentity(t *testing.T) {
+	t.Parallel()
+	invalid := core.NewState(true)
+	readOnly := core.NewState(false)
+	disabled := core.NewState(false)
+	value := core.NewState("abc")
+	rootRef := core.NewRef()
+	globalKey := core.NewGlobalKey()
+	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+		return widgets.TextField(value.Get(cx)).ID("dynamic").Ref(rootRef).Private().
+			Key("field-key").GlobalKey(globalKey).
+			Invalid(invalid.Get(cx)).ReadOnly(readOnly.Get(cx)).Disabled(disabled.Get(cx)).
+			OnChange(func(_ *core.Cx, next string) { value.Set(next) }).Element()
+	}))
+	root, err := dev.Inspect(h, "dynamic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !root.Private || rootRef.NodeID() != root.NodeID || root.Style.BorderColor != core.ColorDanger.Resolve(core.LightTheme()) {
+		t.Fatalf("dynamic root identity/invalid = %+v", root)
+	}
+	semantic, ok := h.Find("dynamic/input")
+	if !ok || !semantic.Invalid() || semantic.ReadOnly() || semantic.Disabled() {
+		t.Fatalf("initial semantics = %+v ok=%v", semantic, ok)
+	}
+	readOnly.Set(true)
+	h.Settle()
+	semantic, _ = h.Find("dynamic/input")
+	if !semantic.ReadOnly() {
+		t.Fatal("ReadOnly semantic was not applied")
+	}
+	if _, err := dev.InspectPath(h, "dynamic/clear"); err == nil {
+		t.Fatal("non-clearable field unexpectedly has a clear button")
+	}
+	disabled.Set(true)
+	h.Settle()
+	root, _ = dev.Inspect(h, "dynamic")
+	semantic, _ = h.Find("dynamic/input")
+	if !root.Disabled || root.Style.Opacity != 0.5 || !semantic.Disabled() {
+		t.Fatalf("disabled root=%+v semantic=%+v", root, semantic)
+	}
+	invalid.Set(false)
+	readOnly.Set(false)
+	disabled.Set(false)
+	h.Settle()
+	root, _ = dev.Inspect(h, "dynamic")
+	if root.Style.BorderColor != core.ColorBorder.Resolve(core.LightTheme()) {
+		t.Fatalf("valid border = %+v", root.Style.BorderColor)
+	}
+	requireTextInputHealthy(t, h)
+}
+
+func TestWidgetsIntegrationTextInputCommonBuilderChains(t *testing.T) {
+	t.Parallel()
+	newRef := core.NewRef
+	onChange := func(*core.Cx, string) {}
+	onSelection := func(*core.Cx, core.TextSelection) {}
+	onEditEnd := func(*core.Cx, core.EditEndEvent) {}
+	onPaste := func(*core.Cx, core.PasteEvent) bool { return false }
+	onSubmit := func(*core.Cx) {}
+	onScroll := func(*core.Cx, core.ScrollInfo) {}
+	style := core.NewStyle().Margin(1).Build()
+	h := newTextInputHeadless(t, core.Column(
+		widgets.TextField("").State(core.NewTextFieldState("")).Placeholder("Field").Label("Field").
+			Disabled(false).ReadOnly(false).Invalid(true).InputFilter(nil).
+			OnChange(onChange).OnSelectionChange(onSelection).OnEditEnd(onEditEnd).OnPaste(onPaste).
+			OnSubmit(onSubmit).Action(core.NewAction("field.submit", core.Mutate)).
+			ScrollController(core.NewScrollController()).OnScroll(onScroll).ScrollChain(core.ScrollChainPropagate).
+			Leading(core.Text("L")).Trailing(core.Text("T")).Clearable(true).
+			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-field").
+			ScopeID("field-scope").Key("field").GlobalKey(core.NewGlobalKey()).Element(),
+		widgets.SearchField("").State(core.NewTextFieldState("")).Placeholder("Search").Label("Search").
+			Disabled(false).ReadOnly(false).Invalid(true).InputFilter(nil).
+			OnChange(onChange).OnSelectionChange(onSelection).OnEditEnd(onEditEnd).OnPaste(onPaste).
+			OnSubmit(onSubmit).Action(core.NewAction("search.submit", core.Mutate)).
+			ScrollController(core.NewScrollController()).OnScroll(onScroll).ScrollChain(core.ScrollChainPropagate).
+			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-search").
+			ScopeID("search-scope").Key("search").GlobalKey(core.NewGlobalKey()).Element(),
+		widgets.TextArea("").State(core.NewTextFieldState("")).Placeholder("Area").Label("Area").
+			Disabled(false).ReadOnly(false).Invalid(true).InputFilter(nil).
+			OnChange(onChange).OnSelectionChange(onSelection).OnEditEnd(onEditEnd).OnPaste(onPaste).
+			OnSubmit(onSubmit).Action(core.NewAction("area.submit", core.Mutate)).
+			ScrollController(core.NewScrollController()).OnScroll(onScroll).ScrollChain(core.ScrollChainPropagate).
+			Rows(2).MaxRows(3).AcceptsTab(true).
+			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-area").
+			ScopeID("area-scope").Key("area").GlobalKey(core.NewGlobalKey()).Element(),
+	))
+	for _, path := range []string{"field-scope/chain-field/input", "search-scope/chain-search/input", "area-scope/chain-area/input"} {
+		semantic, ok := h.Find(path)
+		if !ok || !semantic.Invalid() || !semantic.Private() {
+			t.Fatalf("common chain semantic %q = %+v ok=%v", path, semantic, ok)
+		}
+	}
+	requireTextInputHealthy(t, h)
 }
 
 type slotIdentityComp struct {

@@ -87,6 +87,7 @@ type Device struct {
 	Creations, Submissions       int
 	Acquisitions                 []Acquisition
 	PresentStatus                webgpu.SurfaceStatus // zero defaults to optimal
+	SurfaceFormats               []webgpu.TextureFormat
 	SurfaceColorSpaces           []webgpu.SurfaceColorSpace
 	ConfigureSurfaceColorHook    func(webgpu.Surface, webgpu.SurfaceConfiguration) error
 	DeferredReads                bool // complete mapped reads on Flush, loss or close

@@ -195,11 +195,16 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 		return webgpu.SurfaceCapabilities{}
 	}
 	colorSpaces := []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
-	if d.rt.cgColorSpaceCreateWithName != nil && d.rt.cgColorSpaceRelease != nil && d.rt.cgColorSpaceDisplayP3 != 0 {
+	formats := []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm}
+	if d.colorSpaceAvailable(d.rt.cgColorSpaceDisplayP3) {
 		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceDisplayP3)
 	}
+	if d.colorSpaceAvailable(d.rt.cgColorSpaceExtendedLinearSRGB) {
+		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+		formats = append(formats, webgpu.TextureFormatRGBA16Float)
+	}
 	return webgpu.SurfaceCapabilities{
-		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
+		Formats:     formats,
 		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeAuto, webgpu.AlphaModeOpaque},
 		ColorSpaces: colorSpaces,
 	}
@@ -207,12 +212,18 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 
 var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
 
+func (d *Device) colorSpaceAvailable(name uintptr) bool {
+	return d.rt.cgColorSpaceCreateWithName != nil && d.rt.cgColorSpaceRelease != nil && name != 0
+}
+
 func (d *Device) colorSpaceName(cs webgpu.SurfaceColorSpace) (uintptr, bool) {
 	switch cs {
 	case webgpu.SurfaceColorSpaceSRGB:
 		return d.rt.cgColorSpaceSRGB, d.rt.cgColorSpaceSRGB != 0
 	case webgpu.SurfaceColorSpaceDisplayP3:
 		return d.rt.cgColorSpaceDisplayP3, d.rt.cgColorSpaceDisplayP3 != 0
+	case webgpu.SurfaceColorSpaceExtendedLinearSRGB:
+		return d.rt.cgColorSpaceExtendedLinearSRGB, d.rt.cgColorSpaceExtendedLinearSRGB != 0
 	default:
 		return 0, false
 	}
@@ -240,14 +251,23 @@ func (d *Device) createLayerColorSpace(cs webgpu.SurfaceColorSpace) (uintptr, er
 	return csRef, nil
 }
 
-func toMetalSurfaceFormat(f webgpu.TextureFormat) (uint64, bool) {
+func toMetalSurfaceFormat(f webgpu.TextureFormat) (mtlFmt, bpp uint64, ok bool) {
 	switch f {
-	case webgpu.TextureFormatBGRA8Unorm:
-		return mtlPixelFormatBGRA8Unorm, true
-	case webgpu.TextureFormatRGBA8Unorm:
-		return mtlPixelFormatRGBA8Unorm, true
+	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm, webgpu.TextureFormatRGBA16Float:
+		return toMetalPixelFormat(f)
 	default:
-		return mtlPixelFormatInvalid, false
+		return mtlPixelFormatInvalid, 0, false
+	}
+}
+
+func isValidMetalSurfaceColorPair(format webgpu.TextureFormat, colorSpace webgpu.SurfaceColorSpace) bool {
+	switch format {
+	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm:
+		return colorSpace == webgpu.SurfaceColorSpaceSRGB || colorSpace == webgpu.SurfaceColorSpaceDisplayP3
+	case webgpu.TextureFormatRGBA16Float:
+		return colorSpace == webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	default:
+		return false
 	}
 }
 
@@ -270,6 +290,9 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 	}
 	d.mu.Unlock()
 
+	if !isValidMetalSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
+		return fmt.Errorf("%w: metalnative: invalid surface format/color space pair %v/%v", webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
+	}
 	csRef, csErr := d.createLayerColorSpace(cfg.ColorSpace)
 	if csErr != nil {
 		// Do not poison the shared Device or overwrite an existing CAMetalLayer colorspace.
@@ -322,7 +345,7 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 }
 
 func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (uint64, bool) {
-	mtlFmt, ok := toMetalSurfaceFormat(cfg.Format)
+	mtlFmt, _, ok := toMetalSurfaceFormat(cfg.Format)
 	if !ok {
 		d.failValidation("ConfigureSurface unsupported format %d", cfg.Format)
 		return 0, false
@@ -346,7 +369,7 @@ func (d *Device) validateSurfaceConfigLocked(cfg webgpu.SurfaceConfiguration) (u
 	return mtlFmt, true
 }
 
-// applyLayerConfig updates only the eight swapchain-owned CAMetalLayer
+// applyLayerConfig updates only the nine swapchain-owned CAMetalLayer
 // properties (including colorspace, making this the sole runtime writer) inside
 // a CATransaction with implicit actions disabled.
 // Platform-owned properties (zPosition, cornerRadius, masksToBounds, frame,
@@ -385,6 +408,7 @@ func (d *Device) applyLayerConfig(layer, mtlDev uintptr, mtlFmt uint64, colorSpa
 		rt.msgVoidPtr(layer, rt.selSetDevice, mtlDev)
 		rt.msgVoidU64(layer, rt.selSetPixelFormat, mtlFmt)
 		rt.msgVoidPtr(layer, rt.selSetColorspace, colorSpaceRef)
+		rt.msgVoidBool(layer, rt.selSetWantsExtendedDynamicRangeContent, cfg.ColorSpace == webgpu.SurfaceColorSpaceExtendedLinearSRGB)
 		rt.msgVoidCGSize(layer, rt.selSetDrawableSize, size)
 		rt.msgVoidU64(layer, rt.selSetMaximumDrawableCount, defaultMaximumDrawableCount)
 		rt.msgVoidBool(layer, rt.selSetDisplaySyncEnabled, true)
@@ -495,7 +519,7 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusError
 	}
-	wantMtlFmt, fmtOK := toMetalSurfaceFormat(s.format)
+	wantMtlFmt, bpp, fmtOK := toMetalSurfaceFormat(s.format)
 	if !fmtOK {
 		d.mu.Unlock()
 		return 0, webgpu.SurfaceStatusError
@@ -550,7 +574,7 @@ func (d *Device) CurrentTexture(surface webgpu.Surface) (webgpu.Texture, webgpu.
 		width:    cfgW,
 		height:   cfgH,
 		format:   cfgFmt,
-		bpp:      4,
+		bpp:      bpp,
 		usage:    cfgUsage,
 	}
 	s.currentTex = tex

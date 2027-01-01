@@ -521,14 +521,14 @@ func boolToInt(b bool) int {
 func TestTextFieldStateSingleLineProjection(t *testing.T) {
 	// Zero-allocation fast path when no line breaks exist.
 	plain := "hello\x1fworld"
-	proj, bm := projectSingleLine(plain)
+	proj, bm := projectSingleLine(plain, false)
 	if proj != plain || len(bm) != 0 {
 		t.Fatalf("plain string with literal 0x1f must not allocate breakMap: proj=%q bm=%v", proj, bm)
 	}
 
 	// Mixed literal 0x1f + CRLF + U+2028 + VT stays orthogonal.
 	src := "a\x1f\r\nb\u2028c\vd"
-	proj, bm = projectSingleLine(src)
+	proj, bm = projectSingleLine(src, false)
 	wantProj := "a\x1f\x1fb\x1fc\x1fd"
 	if proj != wantProj || len(bm) != 3 {
 		t.Fatalf("proj=%q (want %q), bm=%+v", proj, wantProj, bm)

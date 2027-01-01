@@ -2202,6 +2202,9 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	if elem.spec.Controlled.Mode != ControlledTextNone && !utf8.ValidString(elem.spec.Controlled.Text) {
 		panic(errInvalidUTF8Text)
 	}
+	if elem.spec.LineLimits.isMulti() && (elem.spec.Secure || (rc.meta.semantics != nil && rc.meta.semantics.secure)) {
+		panic(errSecureMultiLine)
+	}
 	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
 	if node == nil {
 		st.checkTextStateAvailable(elem.spec.State, 0)
@@ -2209,15 +2212,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	}
 	st.checkTextStateAvailable(elem.spec.State, node.id)
 	st.checkScrollControllerAvailable(elem.spec.ScrollController, node.id)
-	wasSecure := editableIsSecure(node)
 	nodePrevText, nodePrevTheme := t.applyNodeCommon(st, node, rc, elem.ref, elem.private, elem.disabled, true, elem.interact, migrated)
-	if wasSecure != editableIsSecure(node) {
-		t.imeNeedsResolve = true
-		t.markDirty(node, dirtyPaint)
-		if !t.arena.isVerifyArena && t.win != nil {
-			t.win.invalidateIMEForNodeConfigChange(t, node.id)
-		}
-	}
 	st.recordSeenTextState(elem.spec.State, node.id)
 	t.syncEditableScrollConfig(st, node, elem.spec)
 	c := node.ensureCold()
@@ -2286,6 +2281,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			t.markDirty(node, dirtyPaint|dirtySemantics)
 		}
 	}
+	c.editable.syncSecureDeclaration(t, node)
 	c.editable.refreshControlledProjection(t, node)
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile

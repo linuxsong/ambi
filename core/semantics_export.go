@@ -2753,6 +2753,9 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 	if ec := editableColdOf(n); ec != nil && ec.state != nil {
 		sn.flags |= semFlagEditable
 	}
+	if editableDeclaredSecure(n) {
+		sn.flags |= semFlagSecure
+	}
 	if spec == nil {
 		return
 	}
@@ -2764,9 +2767,6 @@ func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
 	}
 	if spec.selected {
 		sn.flags |= semFlagSelected
-	}
-	if spec.secure {
-		sn.flags |= semFlagSecure
 	}
 	if spec.modal {
 		sn.flags |= semFlagModal

@@ -91,6 +91,8 @@ type EditableTextSpec struct {
 	ScrollController  *ScrollController
 	OnScroll          func(cx *Cx, info ScrollInfo)
 	ScrollChain       ScrollChainBehavior
+	Secure            bool // Durable secret identity: gates Copy/Cut, IME, AX, Agent, Inspect.
+	RevealText        bool // Visual-only plaintext echo while the field is effectively secure (via Spec.Secure or Semantics.Secure); ignored otherwise. Use Private() for remote screenshot masking.
 	OnChange          func(cx *Cx, text string)
 	OnSelectionChange func(cx *Cx, sel TextSelection)
 	OnSubmit          func(cx *Cx)
@@ -242,6 +244,7 @@ type editableLayoutKey struct {
 	maxWidthPx float32
 	rtl        bool
 	multiLine  bool
+	obscured   bool
 	fontSize   float32
 	lineHeight float32
 	weight     Weight
@@ -267,6 +270,7 @@ type editableResolvedSig struct {
 	hidden              bool
 	redacted            bool
 	multiLine           bool
+	obscured            bool
 	hasPlaceholder      bool
 	preeditActive       bool
 	preeditRev          uint64
@@ -324,6 +328,11 @@ type editableCold struct {
 	lastControlled    ControlledText
 	strictBase        strictFrameBaseline
 	proj              editableFrameProjection
+
+	declaredSecure  bool
+	publishedSecure bool // released only by commitEditableProjection
+	obscured        bool
+	secureGen       uint64 // advances on every declaredSecure change
 
 	fontSize         float32
 	lineHeight       float32
@@ -416,6 +425,61 @@ func (ec *editableCold) setPreferredX(logicalX float32, env textLayoutEnvSig) {
 	}
 }
 
+// candidateObscured is the obscured state of the frame being built.
+func (ec *editableCold) candidateObscured() bool {
+	return ec.declaredSecure && !ec.spec.RevealText
+}
+
+// protectedObscured is the obscured state after a frame failed before publish.
+// A reveal declared without a secure declaration must not expose the field that
+// is still on screen.
+func (ec *editableCold) protectedObscured() bool {
+	return (ec.declaredSecure || ec.publishedSecure) && !(ec.declaredSecure && ec.spec.RevealText)
+}
+
+func (ec *editableCold) setObscured(t *treeStore, n *RenderNode, want bool) {
+	if ec.obscured == want {
+		return
+	}
+	ec.obscured = want
+	ec.invalidateObscuredVisualState(t, n)
+}
+
+func (ec *editableCold) invalidateObscuredVisualState(t *treeStore, n *RenderNode) {
+	ec.clearLayoutCache()
+	ec.resolved = false
+	ec.resolvedSig = editableResolvedSig{}
+	ec.clearPreferredX()
+	t.editableNeedsResolve = true
+	t.markDirty(n, dirtyLayout|dirtyPaint)
+	if t.layout != nil && n.layoutID != invalidLayoutID {
+		t.layout.MarkDirty(n.layoutID)
+	}
+	if !t.arena.isVerifyArena && t.win != nil {
+		t.win.input.invalidateEditablePointerForNode(n.id)
+	}
+}
+
+// syncSecureDeclaration settles the secure and obscured state of a reconciled
+// node once its semantics and spec are current.
+func (ec *editableCold) syncSecureDeclaration(t *treeStore, n *RenderNode) {
+	nowDeclared := editableDeclaredSecure(n)
+	if ec.declaredSecure == nowDeclared {
+		ec.setObscured(t, n, ec.candidateObscured())
+		return
+	}
+	ec.declaredSecure = nowDeclared
+	ec.obscured = ec.candidateObscured()
+	ec.secureGen++
+	ec.invalidateObscuredVisualState(t, n)
+	t.imeNeedsResolve = true
+	t.markDirty(n, dirtyStyle|dirtySemantics|dirtySummary)
+	if !t.arena.isVerifyArena && t.win != nil {
+		t.win.invalidateIMEForNodeConfigChange(t, n.id)
+		t.win.invalidateActiveEditPasteForNode(n.id)
+	}
+}
+
 func (ec *editableCold) clearLayoutCache() {
 	ec.para = nil
 	ec.placeholderPara = nil
@@ -500,6 +564,7 @@ func (ec *editableCold) makeLayoutKey(scale, maxWidthPx float32, rtl, multi bool
 		maxWidthPx: maxWidthPx,
 		rtl:        rtl,
 		multiLine:  multi,
+		obscured:   ec.obscured,
 		fontSize:   ec.fontSize,
 		lineHeight: ec.lineHeight,
 		weight:     ec.weight,
@@ -519,7 +584,7 @@ func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale flo
 	if ec.para != nil && ec.layoutTextRev == v.textRev && ec.layoutKey == key {
 		return ec.para
 	}
-	proj, breakMap := projectSingleLine(v.text)
+	proj, breakMap := projectSingleLine(v.text, ec.obscured)
 	st := ec.buildTextStyle(scale, rtl, env)
 	opt := text.LayoutOptions{
 		MaxWidth:            0,
@@ -1065,6 +1130,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		hidden:              hidden,
 		redacted:            ec.redacted,
 		multiLine:           multi,
+		obscured:            ec.obscured,
 		hasPlaceholder:      hasPlaceholder,
 		preeditActive:       preeditActive,
 		preeditRev:          comp.rev,
@@ -1153,7 +1219,7 @@ func (p *framePipeline) resolveSingleLineEditable(
 	}
 	if !pe.matches(ec.state, comp, wantKey, false) {
 		doc := composeIMEText(v.text, v.sel, comp.text)
-		proj, bm := projectSingleLine(doc)
+		proj, bm := projectSingleLine(doc, ec.obscured)
 		st := ec.buildTextStyle(scale, rtl, env)
 		opt := text.LayoutOptions{
 			MaxWidth:            0,

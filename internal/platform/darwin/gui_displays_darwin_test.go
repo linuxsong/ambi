@@ -3,6 +3,7 @@
 package darwin
 
 import (
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -47,8 +48,14 @@ func TestGUIDisplayDarwin(t *testing.T) {
 		if d.Scale <= 0 {
 			t.Fatalf("display[%d] invalid scale: %+v", i, d)
 		}
-		if d.HDR {
-			t.Fatalf("display[%d] reported HDR=true despite conservative policy: %+v", i, d)
+		if d.HDRHeadroom < 1 || math.IsNaN(float64(d.HDRHeadroom)) || math.IsInf(float64(d.HDRHeadroom), 0) {
+			t.Fatalf("display[%d] invalid HDR headroom: %+v", i, d)
+		}
+		if d.ColorGamut > platform.ColorGamutRec2020 {
+			t.Fatalf("display[%d] invalid color gamut: %+v", i, d)
+		}
+		if d.SDRWhiteNits != 0 {
+			t.Fatalf("display[%d] reported SDR white nits without a platform source: %+v", i, d)
 		}
 		if legacy[i].frame != d.Bounds || legacy[i].visible != d.WorkArea {
 			t.Fatalf("queryAppKitScreens[%d] diverged from Displays(): %+v vs %+v", i, legacy[i], d)
@@ -58,9 +65,15 @@ func TestGUIDisplayDarwin(t *testing.T) {
 		t.Fatalf("primaryCount = %d, want 1 in %+v", primaryCount, displays)
 	}
 
-	// Verify WatchDisplays delivers NSApplicationDidChangeScreenParametersNotification
-	// on the main thread and WatchDisplays(nil) is idempotent.
+	// Verify both display notifications invalidate the cache and deliver
+	// WatchDisplays on the main thread; WatchDisplays(nil) is idempotent.
 	var calls atomic.Int32
+	t.Cleanup(func() {
+		onMain(t, func() {
+			gui.WatchDisplays(nil)
+			gui.WatchDisplays(nil)
+		})
+	})
 	onMain(t, func() {
 		gui.WatchDisplays(func() {
 			if !isMainThread() {
@@ -68,18 +81,24 @@ func TestGUIDisplayDarwin(t *testing.T) {
 			}
 			calls.Add(1)
 		})
-		nc := send(class("NSNotificationCenter"), "defaultCenter")
-		send(nc, "postNotificationName:object:", nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
 	})
-	t.Cleanup(func() {
+	for i, name := range []string{
+		"NSApplicationDidChangeScreenParametersNotification",
+		"NSScreenColorSpaceDidChangeNotification",
+	} {
 		onMain(t, func() {
-			gui.WatchDisplays(nil)
-			gui.WatchDisplays(nil)
+			gui.displayCache = displaySnapshot{valid: true}
+			nc := send(class("NSNotificationCenter"), "defaultCenter")
+			send(nc, "postNotificationName:object:", nsString(name), objc.ID(0))
+			if gui.displayCache.valid {
+				mainFatalf("%s did not invalidate display cache", name)
+			}
 		})
-	})
-	waitFor(t, "WatchDisplays notification", 5*time.Second, func() bool {
-		return calls.Load() >= 1
-	})
+		wantCalls := int32(i + 1)
+		waitFor(t, "WatchDisplays "+name, 5*time.Second, func() bool {
+			return calls.Load() >= wantCalls
+		})
+	}
 
 	// Hidden window creation and close ownership checks (never uses visible-only assertions).
 	var win platform.Window

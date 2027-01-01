@@ -1650,6 +1650,17 @@ func (w *Window) bumpActiveEditPasteEpoch() {
 	}
 }
 
+// invalidateActiveEditPasteForNode drops in-flight paste reads owned by nodeID
+// while leaving every other field's reads alone.
+func (w *Window) invalidateActiveEditPasteForNode(nodeID NodeID) {
+	if w == nil || !nodeID.Valid() || w.focus.activeEdit.nodeID != nodeID {
+		return
+	}
+	w.focus.nextPasteEpoch++
+	w.focus.activeEdit.pasteEpoch = w.focus.nextPasteEpoch
+	w.pruneInvalidPasteQueue()
+}
+
 func liveDivFocusCallback(tree *treeStore, id NodeID, isFocus bool) func(cx *Cx) {
 	if tree == nil || !id.Valid() {
 		return nil

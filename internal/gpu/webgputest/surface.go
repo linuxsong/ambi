@@ -20,8 +20,12 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 	if len(colorSpaces) == 0 {
 		colorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
 	}
+	formats := d.SurfaceFormats
+	if len(formats) == 0 {
+		formats = []webgpu.TextureFormat{webgpu.TextureFormatUndefined, webgpu.TextureFormatBGRA8Unorm}
+	}
 	return webgpu.SurfaceCapabilities{
-		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatUndefined, webgpu.TextureFormatBGRA8Unorm},
+		Formats:     formats,
 		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
 		ColorSpaces: colorSpaces,
 	}

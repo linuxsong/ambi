@@ -571,6 +571,9 @@ func (w *Window) handleEditableModKeyEventForOS(t *treeStore, fn *RenderNode, ec
 		if ev.Repeat {
 			return true
 		}
+		if editableIsSecure(fn) {
+			return true
+		}
 		if !state.sel.Collapsed() && w.app != nil {
 			r := state.sel.Range()
 			if err := w.app.writeClipboardTextInternal(state.text[r.Start:r.End]); err != nil {
@@ -582,7 +585,7 @@ func (w *Window) handleEditableModKeyEventForOS(t *treeStore, fn *RenderNode, ec
 		if ev.Repeat {
 			return true
 		}
-		if ec.spec.ReadOnly || state.sel.Collapsed() {
+		if ec.spec.ReadOnly || state.sel.Collapsed() || editableIsSecure(fn) {
 			return true
 		}
 		w.cutEditableSelection(t, fn.id, ec)
@@ -627,12 +630,17 @@ func isWritableEditableForState(fn *RenderNode, origState *TextFieldState) bool 
 	return fn != nil && fn.cold.editable.state == origState && !fn.cold.editable.spec.ReadOnly
 }
 
-func (w *Window) isCutCommitStillValid(targetID NodeID, state *TextFieldState, prep preparedFilteredEdit, prepFocusSeq uint64) bool {
+// isCutCommitStillValid compares secureGen because a callback can turn the
+// field secure and back before the recheck runs.
+func (w *Window) isCutCommitStillValid(targetID NodeID, state *TextFieldState, prep preparedFilteredEdit, prepFocusSeq, prepSecureGen uint64) bool {
 	if w.input.dispatchRevoked() || w.focus.pendingSeq != prepFocusSeq || w.focus.pending.kind != focusIntentNone || w.focus.nodeID != targetID {
 		return false
 	}
 	fn := w.input.resolveLiveEditable(targetID)
 	if !isWritableEditableForState(fn, state) {
+		return false
+	}
+	if editableIsSecure(fn) || fn.editableCold().secureGen != prepSecureGen {
 		return false
 	}
 	return state.textRev == prep.oldTextRev &&
@@ -644,6 +652,7 @@ func (w *Window) isCutCommitStillValid(targetID NodeID, state *TextFieldState, p
 func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editableCold) {
 	state := ec.state
 	prepFocusSeq := w.focus.pendingSeq
+	prepSecureGen := ec.secureGen
 	r := state.sel.Range()
 	cut := state.text[r.Start:r.End]
 	multi := ec.spec.LineLimits.isMulti()
@@ -656,13 +665,16 @@ func (w *Window) cutEditableSelection(t *treeStore, targetID NodeID, ec *editabl
 	if !prep.accepted {
 		return
 	}
+	if !w.isCutCommitStillValid(targetID, state, prep, prepFocusSeq, prepSecureGen) {
+		return
+	}
 	if w.app != nil {
 		if err := w.app.writeClipboardTextInternal(cut); err != nil {
 			w.reportWindowError(err)
 			return
 		}
 	}
-	if !w.isCutCommitStillValid(targetID, state, prep, prepFocusSeq) {
+	if !w.isCutCommitStillValid(targetID, state, prep, prepFocusSeq, prepSecureGen) {
 		return
 	}
 	var tChanged, sChanged bool
@@ -986,7 +998,7 @@ func (w *Window) handleEditableDeleteForOS(t *treeStore, targetID NodeID, ec *ed
 		var end int
 		switch mods {
 		case word:
-			end = nextWordBoundary(state.text, pos)
+			end = editableNextWordBoundary(state.text, pos, ec.obscured)
 		case ModifierCommand:
 			_, end = editableLineBounds(ec, pos, state.affinity)
 		default:
@@ -998,7 +1010,7 @@ func (w *Window) handleEditableDeleteForOS(t *treeStore, targetID NodeID, ec *ed
 		var start int
 		switch mods {
 		case word:
-			start = prevWordBoundary(state.text, pos)
+			start = editablePrevWordBoundary(state.text, pos, ec.obscured)
 		case ModifierCommand:
 			start, _ = editableLineBounds(ec, pos, state.affinity)
 		default:
@@ -1037,9 +1049,9 @@ func (w *Window) handleEditableHorizMoveForOS(t *treeStore, targetID NodeID, ec 
 		next, nextAff = editableLineEdge(ec, pos, state.affinity, right)
 	case base == word:
 		if right {
-			next = nextWordBoundary(state.text, pos)
+			next = editableNextWordBoundary(state.text, pos, ec.obscured)
 		} else {
-			next = prevWordBoundary(state.text, pos)
+			next = editablePrevWordBoundary(state.text, pos, ec.obscured)
 		}
 	case right:
 		next = text.NextGrapheme(state.text, pos)
@@ -1356,4 +1368,20 @@ func prevWordBoundary(s string, pos int) int {
 
 func nextWordBoundary(s string, pos int) int {
 	return text.NextWordEnd(s, snapToGraphemeBoundary(s, pos))
+}
+
+// An obscured document counts as one word so that word operations cannot reveal
+// where its spaces are.
+func editablePrevWordBoundary(s string, pos int, obscured bool) int {
+	if obscured {
+		return 0
+	}
+	return prevWordBoundary(s, pos)
+}
+
+func editableNextWordBoundary(s string, pos int, obscured bool) int {
+	if obscured {
+		return len(s)
+	}
+	return nextWordBoundary(s, pos)
 }

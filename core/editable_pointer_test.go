@@ -249,7 +249,7 @@ func TestEditablePointerHitMultiClickAndDragSelection(t *testing.T) {
 		if a, z := editableWordRangeAt("hi!", 3); a != 2 || z != 3 {
 			t.Fatalf("trailing punct word range = (%d,%d), want (2,3)", a, z)
 		}
-		if a, z := editableUnitRange("abc def", 2, false, editableSelectParagraph); a != 0 || z != 7 {
+		if a, z := editableUnitRange("abc def", 2, false, false, editableSelectParagraph); a != 0 || z != 7 {
 			t.Fatalf("single-line paragraph range = (%d,%d), want (0,7)", a, z)
 		}
 		hc.Settle()

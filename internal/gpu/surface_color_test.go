@@ -51,6 +51,11 @@ func configureCallCount(calls []webgputest.Call) int {
 func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	c, d := recordingContext(t)
 	d.Strict = true
+	d.SurfaceFormats = []webgpu.TextureFormat{
+		webgpu.TextureFormatUndefined,
+		webgpu.TextureFormatBGRA8Unorm,
+		webgpu.TextureFormatRGBA16Float,
+	}
 	d.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{
 		webgpu.SurfaceColorSpaceSRGB,
 		webgpu.SurfaceColorSpaceDisplayP3,
@@ -84,6 +89,8 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 		caps []webgpu.SurfaceColorSpace
 	}{
 		{"8bit_with_linear_hdr", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
+		{"rgba16_with_srgb", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
+		{"rgba16_with_display_p3", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
 		{"undefined_format", webgpu.TextureFormatUndefined, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
 		{"unsupported_format", webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}},
 		{"unsupported_colorspace", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
@@ -180,6 +187,29 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	}
 	if !sawP3 {
 		t.Fatalf("Configure did not send deferred DisplayP3 colorSpace: %+v", d.Calls)
+	}
+}
+
+func TestIsValidSurfaceColorPair(t *testing.T) {
+	for _, tc := range []struct {
+		format webgpu.TextureFormat
+		cs     webgpu.SurfaceColorSpace
+		want   bool
+	}{
+		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB, true},
+		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, true},
+		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB, true},
+		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, true},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB, true},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB, false},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3, false},
+		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
+		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
+		{webgpu.TextureFormatRGBA32Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
+	} {
+		if got := isValidSurfaceColorPair(tc.format, tc.cs); got != tc.want {
+			t.Errorf("isValidSurfaceColorPair(%v, %v) = %v, want %v", tc.format, tc.cs, got, tc.want)
+		}
 	}
 }
 

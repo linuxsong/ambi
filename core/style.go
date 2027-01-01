@@ -397,11 +397,18 @@ const (
 	// with FocusRingNone holds visible keyboard focus (and this container is the innermost
 	// eligible FocusRingWithin ancestor).
 	FocusRingWithin
+	// FocusRingActiveDescendant draws one inset ring on the active descendant declared
+	// by semantics, or on this container when no active descendant is declared. An
+	// unresolved, dead, hidden, zero-opacity, empty-bounds, or FocusRingNone target
+	// suppresses the ring without fallback. A physically disabled target or a target
+	// outside this container's strict same-layer descendants falls back to the container.
+	// Scrolling clips a descendant ring without selecting the container ring instead.
+	FocusRingActiveDescendant
 )
 
 func normalizeFocusRingMode(mode FocusRingMode) FocusRingMode {
 	switch mode {
-	case FocusRingNone, FocusRingWithin:
+	case FocusRingNone, FocusRingWithin, FocusRingActiveDescendant:
 		return mode
 	default:
 		return FocusRingAuto
@@ -1120,9 +1127,9 @@ func finiteOr(v, fallback float32) float32 {
 }
 
 func sanitizePercent(p float32) length {
-	return percent(normFiniteZero(p) / 100)
+	return percent(normFiniteZero(p))
 }
 
 func sanitizeNonNegPercent(p float32) length {
-	return percent(sanitizeNonNegative(p) / 100)
+	return percent(sanitizeNonNegative(p))
 }

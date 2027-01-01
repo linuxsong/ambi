@@ -694,8 +694,8 @@ func TestRovingNestingAndNegativePathMatrix(t *testing.T) {
 		rendersBefore := hc.win.pipeline.counters.Renders
 		sendKeyAndSettle(hc, KeyEvent{Key: KeyDown})
 		expectFocusNode(t, hc, b2, "Outer Stop edge must not pull b2 back to b1")
-		if hc.FocusVisible() {
-			t.Fatal("in-place Stop consume must preserve focusVisible=false")
+		if !hc.FocusVisible() {
+			t.Fatal("in-place Stop consume must restore focusVisible=true")
 		}
 		if hc.win.focus.pendingSeq != seqBefore || hc.win.pipeline.counters.Renders != rendersBefore {
 			t.Fatalf("in-place Stop consume must queue no focus intent/frame: seq %d->%d renders %d->%d",

@@ -199,6 +199,14 @@ func nodeDisabledOrBlockedForAgent(tree *treeStore, target *RenderNode) bool {
 		nodeBlockedByOverlay(tree, target)
 }
 
+func semNodePhysDisabled(sn SemNode) bool {
+	return sn.n != nil && sn.n.agentMeta&semAgentMetaPhysDisabled != 0
+}
+
+func agentActDisabled(op agentActOp, physDisabled, semDisabled bool) bool {
+	return physDisabled || (op != agentOpFocus && semDisabled)
+}
+
 func (w *Window) presentedSemTree(tree *treeStore) *SemanticTree {
 	if w.pipeline.producingFrame && tree.sem.preCommitTree != nil {
 		return tree.sem.preCommitTree
@@ -247,7 +255,7 @@ func (w *Window) busyActRequiredCap(rev uint64, target, opName string) uint8 {
 		return needCap
 	}
 	sn, found := semTree.Find(target)
-	if !found || !sn.NodeID().Valid() || sn.Disabled() || semNodeBlockedByOverlay(sn) {
+	if !found || !sn.NodeID().Valid() || agentActDisabled(op, semNodePhysDisabled(sn), sn.Disabled()) || semNodeBlockedByOverlay(sn) {
 		return needCap
 	}
 	return max(needCap, semNodeActCap(sn, op))
@@ -279,7 +287,7 @@ func (w *Window) preflightAgentActSemOnly(
 			Message: w.noElementMessage(req.Target),
 		}
 	}
-	if sn.Disabled() || semNodeBlockedByOverlay(sn) {
+	if agentActDisabled(op, semNodePhysDisabled(sn), sn.Disabled()) || semNodeBlockedByOverlay(sn) {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrDisabled,
 			Message: "element " + req.Target + " is disabled or blocked",
@@ -339,7 +347,7 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 	if aerr != nil {
 		return nil, aerr
 	}
-	if nodeDisabledOrBlockedForAgent(tree, target) {
+	if agentActDisabled(op, target.flags&(flagHidden|flagDisabled) != 0, nodeSemDisabled(target)) || nodeBlockedByOverlay(tree, target) {
 		return nil, &corebridge.AgentError{
 			Code:    corebridge.AgentErrDisabled,
 			Message: "element " + req.Target + " is disabled or blocked",
@@ -676,7 +684,7 @@ func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.Ag
 		if targetErr != nil {
 			return corebridge.AgentExecResult{Err: targetErr}
 		}
-		if nodeDisabledOrBlockedForAgent(tree, target) {
+		if nodeDisabledOrBlockedForAgent(tree, target) || nodeSemDisabled(target) {
 			return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 				Code:    corebridge.AgentErrDisabled,
 				Message: "element " + req.Target + " is disabled or blocked",
@@ -699,7 +707,7 @@ func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.Ag
 		if !fromID.Valid() {
 			fromID = w.keyActionOriginID()
 		}
-		handled, dispatchErr = w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
+		handled, dispatchErr = w.dispatchIndirectInScopeMode(fromID, call, activeModalNode(w.input.tree()), true)
 	})
 	return w.mapInvokeDispatchResult(handled, dispatchErr, prevGen, prevExtQueueLen)
 }
@@ -722,7 +730,7 @@ func (w *Window) mapInvokeDispatchResult(
 			Err:      mapActionHandlerError(dispatchErr),
 		}
 	}
-	if errors.Is(dispatchErr, errModalBlockedAction) {
+	if errors.Is(dispatchErr, errModalBlockedAction) || errors.Is(dispatchErr, errSemDisabledAction) {
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrDisabled,
 			Message: dispatchErr.Error(),

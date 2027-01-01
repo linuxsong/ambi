@@ -1136,7 +1136,8 @@ func (b *uiaBridge) executePostedAction(act uiaPendingAction) {
 	if rec == nil || rec.retired || rec.runtimeID != act.runtimeID || rec.comGen != act.comGen {
 		return
 	}
-	liveSrc, ok := uiaResolvePendingSource(
+	liveSrc, ok := uiaResolvePendingSourceForIntent(
+		act.intent,
 		act.key.id,
 		act.source,
 		rec.source,

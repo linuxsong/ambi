@@ -1614,11 +1614,15 @@ type AXNode struct {
 	ShiftX, ShiftY float32
 	Scroller       bool
 	Checked        int8 // -1 not checkable, 0 unchecked, 1 checked, 2 mixed
-	Disabled       bool
-	ReadOnly       bool
-	Focused        bool
-	Selected       bool
-	Secure         bool // password field (role textfield); Value and ValueText are empty
+	// Disabled reports the combined physical OR semantic disabled state.
+	// Focus eligibility is signaled solely by Actions containing "focus";
+	// semantically disabled nodes may remain focusable while physical
+	// disabled nodes omit "focus".
+	Disabled bool
+	ReadOnly bool
+	Focused  bool
+	Selected bool
+	Secure   bool // password field (role textfield); Value and ValueText are empty
 	// Description is help text (macOS AXHelp); Modal marks a dialog's
 	// modal scope.
 	Description string

@@ -2003,7 +2003,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	manyNode.layoutID = origLID
 	hcMany.win.pipeline.clearTextLinkVisibility(nil)
 	hcMany.win.pipeline.placeTextLinks(nil, 1, false)
-	hcMany.win.pipeline.paintTextLinkFocusRings(&scTmp, &RenderNode{kind: kindTextLink}, LightTheme())
+	hcMany.win.pipeline.paintTextLinkFocusRings(&scTmp, &RenderNode{kind: kindTextLink}, LightTheme(), nil)
 
 	// Cover clearOverlaySubtreeBounds on a failed/empty overlay containing a Rich link.
 	ovEmpty := newTestHeadlessRich(t,

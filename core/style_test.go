@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -632,6 +633,12 @@ func TestEasingAndGridErrorBranches(t *testing.T) {
 	if bad := TrackMinMax(TrackFixed(20), TrackFixed(10)); bad.errMsg() == "" {
 		t.Fatal("TrackMinMax with min > max should be invalid")
 	}
+	if bad := TrackMinMax(TrackPercent(60), TrackPercent(20)); bad.errMsg() == "" || !strings.Contains(bad.errMsg(), "60%") || !strings.Contains(bad.errMsg(), "20%") || strings.Contains(bad.errMsg(), "6000%") {
+		t.Fatalf("TrackMinMax(60%%, 20%%) err = %q, want 60%% and 20%% without 6000%%", bad.errMsg())
+	}
+	if bad := TrackMinMax(TrackPercent(1e37), TrackPercent(5e36)); bad.errMsg() == "" || strings.Contains(bad.errMsg(), "+Inf%") {
+		t.Fatalf("TrackMinMax(1e37%%, 5e36%%) err = %q, must not overflow to +Inf%%", bad.errMsg())
+	}
 	if bad := TrackRepeat(0, TrackFixed(10)); bad.errMsg() == "" {
 		t.Fatal("TrackRepeat(0) should be invalid")
 	}
@@ -1029,8 +1036,8 @@ func TestStyleBuilderNonNegativeSanitizationAndSignedPreservation(t *testing.T) 
 	signedPct := &NewStyle().TopPercent(-10).RightPercent(-20).BottomPercent(-30).LeftPercent(-40).
 		InsetStartPercent(-50).InsetEndPercent(-60).Build().spec.core
 	plr := signedPct.layoutRareValues()
-	if signedPct.inset[0].v != -0.1 || signedPct.inset[1].v != -0.2 || signedPct.inset[2].v != -0.3 || signedPct.inset[3].v != -0.4 ||
-		plr.insetLogical[0].v != -0.5 || plr.insetLogical[1].v != -0.6 {
+	if signedPct.inset[0].v != -10 || signedPct.inset[1].v != -20 || signedPct.inset[2].v != -30 || signedPct.inset[3].v != -40 ||
+		plr.insetLogical[0].v != -50 || plr.insetLogical[1].v != -60 {
 		t.Fatalf("signed percent insets altered: %+v %+v", signedPct.inset, plr.insetLogical)
 	}
 

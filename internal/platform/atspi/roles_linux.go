@@ -46,7 +46,7 @@ func shouldFlattenGroup(n *platform.AXNode, isRoot bool) bool {
 	if n.Scroller || n.Description != "" {
 		return false
 	}
-	if !n.Disabled && len(n.Actions) > 0 {
+	if (!n.Disabled && len(n.Actions) > 0) || axplan.HasAction(n, "focus") {
 		return false
 	}
 	if n.Modal || n.Busy || n.Invalid {

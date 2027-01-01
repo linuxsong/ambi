@@ -441,7 +441,7 @@ func (p *framePipeline) syncScrollViewLayoutTree(n *RenderNode, rs *resolvedStyl
 	inner.FlexShrink = 0
 	inner.Overflow = layout.Point[layout.Overflow]{X: layout.OverflowVisible, Y: layout.OverflowVisible}
 	if sc.axis == ScrollAxisBoth {
-		inner.MinSize.Width = layout.Percent(1)
+		inner.MinSize.Width = layout.Percent(100)
 	}
 	if sc.contentLayoutID == invalidLayoutID {
 		sc.contentLayoutID = p.tree.layout.NewNode(inner)
@@ -725,7 +725,7 @@ func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale flo
 	placedPx := editableWrapWidthPx(contentRect.Width, scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
-	docLen := len(ec.state.text)
+	docLen := len(ec.frameDocView().text)
 	if ec.preedit != nil && ec.preedit.blocks != nil {
 		blocks = ec.preedit.blocks
 		docLen = len(ec.preedit.doc)

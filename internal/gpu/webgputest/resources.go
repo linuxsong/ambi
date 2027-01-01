@@ -12,6 +12,8 @@ func bppOf(format webgpu.TextureFormat) uint64 {
 		return 1
 	case webgpu.TextureFormatRGBA8Unorm, webgpu.TextureFormatBGRA8Unorm:
 		return 4
+	case webgpu.TextureFormatRGBA16Float:
+		return 8
 	case webgpu.TextureFormatRGBA32Float:
 		return 16
 	default:

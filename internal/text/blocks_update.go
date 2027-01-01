@@ -20,7 +20,7 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 		return
 	}
 	old := b.s
-	if b.gen != b.fs.gen.Load() || start < 0 || start > oldEnd || oldEnd > len(old) || start > newEnd || newEnd > len(s) ||
+	if b.unshaped || b.gen != b.fs.gen.Load() || start < 0 || start > oldEnd || oldEnd > len(old) || start > newEnd || newEnd > len(s) ||
 		len(old)-oldEnd != len(s)-newEnd || old == "" || s == "" {
 		b.rebuildLocked(s, runs)
 		return
@@ -117,7 +117,7 @@ func (b *Blocks) Update(s string, runs []Run, start, oldEnd, newEnd int) {
 // keeps would keep every edited text alive; as copies, only the text of
 // the last full build stays alive with them.
 func (b *Blocks) reshapeLocked(blk *block, end int) bool {
-	return b.shapeLocked(blk, strings.Clone(b.s[blk.start:end]))
+	return b.shapeOrKeepLocked(blk, strings.Clone(b.s[blk.start:end]))
 }
 
 // endsWithSeparator reports whether s ends with a paragraph separator.
@@ -167,7 +167,7 @@ func (b *Blocks) SetOptions(opt LayoutOptions) {
 	if b.fs.closed {
 		return
 	}
-	if b.gen != b.fs.gen.Load() {
+	if b.unshaped || b.gen != b.fs.gen.Load() {
 		b.opt = opt
 		b.rebuildLocked(b.s, b.runs)
 		return
@@ -194,7 +194,7 @@ func (b *Blocks) SetStyle(st Style) {
 	if b.fs.closed {
 		return
 	}
-	if st == b.st && b.gen == b.fs.gen.Load() {
+	if st == b.st && !b.unshaped && b.gen == b.fs.gen.Load() {
 		return
 	}
 	b.st = st
@@ -268,6 +268,8 @@ func (b *Blocks) Clone() *Blocks {
 		width:  b.width,
 		height: b.height,
 		lines:  b.lines,
+
+		unshaped: b.unshaped,
 	}
 }
 
@@ -312,8 +314,10 @@ func (b *Blocks) sliceSpanLocked(i0, i1, rs, re int) *Blocks {
 		}
 	}
 	paras := make([]block, i1-i0)
+	unshaped := false
 	for k := range paras {
 		src := b.paras[i0+k]
+		unshaped = unshaped || src.sh == nil
 		remap := src.sh.needsRunRemap(r0 != 0, len(spanRuns) != len(b.runs))
 		p := cloneParagraph(src.p, remap, r0, len(b.runs), 0, len(spanRuns))
 		paras[k] = block{
@@ -333,6 +337,8 @@ func (b *Blocks) sliceSpanLocked(i0, i1, rs, re int) *Blocks {
 		opt:   b.opt,
 		gen:   b.gen,
 		paras: paras,
+
+		unshaped: unshaped,
 	}
 	span.aggregate(0)
 	return span

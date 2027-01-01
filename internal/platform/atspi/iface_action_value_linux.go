@@ -108,8 +108,8 @@ func captureFingerprint(n *platform.AXNode) actionFingerprint {
 	}
 }
 
-func (fp actionFingerprint) matchesIdentity(n *platform.AXNode) bool {
-	if n == nil || fp.disabled || n.Disabled {
+func (fp actionFingerprint) matchesIdentityFields(n *platform.AXNode) bool {
+	if n == nil || fp.disabled != n.Disabled {
 		return false
 	}
 	return fp.id == n.ID &&
@@ -123,8 +123,16 @@ func (fp actionFingerprint) matchesIdentity(n *platform.AXNode) bool {
 		fp.highlightableSuggestion == n.HighlightableSuggestion
 }
 
+func (fp actionFingerprint) matchesIdentity(n *platform.AXNode) bool {
+	return !fp.disabled && fp.matchesIdentityFields(n)
+}
+
 func (fp actionFingerprint) matches(n *platform.AXNode) bool {
 	return fp.matchesIdentity(n) && slices.Equal(fp.actions, n.Actions)
+}
+
+func (fp actionFingerprint) matchesFocus(n *platform.AXNode) bool {
+	return fp.matchesIdentityFields(n) && slices.Equal(fp.actions, n.Actions) && axplan.HasAction(n, "focus")
 }
 
 func buildActions(n *platform.AXNode) []actionEntry {

@@ -9,6 +9,17 @@ import (
 
 const focusRingWidth float32 = 2
 
+type paintedFocusRingTarget struct {
+	nodeID NodeID
+	isRoot bool
+}
+
+type frameFocusRing struct {
+	target         paintedFocusRingTarget
+	handoff        bool
+	watchesHandles bool
+}
+
 const (
 	maxPrevTabOrderRetain   = 256
 	focusTabOrderMapCutover = 16
@@ -83,6 +94,13 @@ type activeEditSession struct {
 	pasteEpoch       uint64
 }
 
+type deferredFocusSettlement struct {
+	active             bool
+	gen                uint64
+	hadExplicitScroll  bool
+	suppressedFocusSeq uint64
+}
+
 type pendingRovingActivateState struct {
 	gen         uint64 // monotonic invalidation epoch bumped on setPendingFocus/hide/setActive(false)
 	active      bool
@@ -114,6 +132,7 @@ type focusState struct {
 	overlayStack          []overlayFocusEntry
 	snap                  preFrameFocusSnapshot
 	activeEdit            activeEditSession
+	deferred              deferredFocusSettlement
 	nextPasteEpoch        uint64
 }
 
@@ -830,7 +849,7 @@ func (w *Window) hasPendingFocusSettlement() bool {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return false
 	}
-	if w.focus.pending.kind != focusIntentNone {
+	if w.focus.pending.kind != focusIntentNone || w.focus.deferred.active {
 		return true
 	}
 	if w.focus.nodeID == 0 {
@@ -1463,12 +1482,65 @@ func (w *Window) computeFocusSettlement(
 	return plan.nextStack, plan.nextFocus, plan.nextVisible, plan.intentFocus, plan.intentHandled
 }
 
+func (w *Window) willLeaveFocusedNode(tree *treeStore, root *RenderNode) bool {
+	f := &w.focus
+	var stackBuf [maxActiveOverlays]overlayFocusEntry
+	workStack := append(stackBuf[:0], f.overlayStack...)
+	_, nextFocus, _, _, _ := w.computeFocusSettlement(tree, root, f.pending, workStack, nil, true)
+	return nextFocus != f.nodeID
+}
+
+func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) bool {
+	f, tree := &w.focus, w.pipeline.tree
+	comp, edit := &w.ime.comp, &f.activeEdit
+	if !comp.active || comp.nodeID != f.nodeID || edit.nodeID != f.nodeID || comp.statePtr != edit.state {
+		return false
+	}
+	node := tree.arena.resolve(f.nodeID)
+	if !canAcceptIMEForCommit(node, edit.state) ||
+		node.cold.editable.spec.Controlled.Mode != ControlledTextStrict ||
+		!w.commitsCompositionOnBlur() || !w.willLeaveFocusedNode(tree, root) {
+		return false
+	}
+	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
+	gen := f.deferred.gen
+	if !f.deferred.active {
+		gen++
+		w.pipeline.enqueuePostEvent(func() {
+			if w.closed || !w.focus.deferred.active || w.focus.deferred.gen != gen {
+				return
+			}
+			if w.pipeline != nil && w.pipeline.tree != nil {
+				if root := w.pipeline.tree.rootNode(); root != nil && !w.willLeaveFocusedNode(w.pipeline.tree, root) {
+					w.focus.deferred = deferredFocusSettlement{gen: w.focus.deferred.gen}
+					w.wakeIfNeedsNextFrame()
+					return
+				}
+			}
+			w.finishComposition(compEndByPolicy)
+		})
+	}
+	f.deferred = deferredFocusSettlement{
+		active:             true,
+		gen:                gen,
+		hadExplicitScroll:  hadExplicitScroll,
+		suppressedFocusSeq: suppressedFocusSeq,
+	}
+	return true
+}
+
 func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
 	tree := w.pipeline.tree
 	f := &w.focus
+	hadExplicitScroll = hadExplicitScroll || f.deferred.hadExplicitScroll
+	suppressedFocusSeq = max(suppressedFocusSeq, f.deferred.suppressedFocusSeq)
+	if w.deferFocusForStrictComposition(root, hadExplicitScroll, suppressedFocusSeq) {
+		return
+	}
+	f.deferred = deferredFocusSettlement{gen: f.deferred.gen}
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending
@@ -1493,17 +1565,13 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 			w.pipeline.render.visualStale = true
 		}
 
-		const focusDirty = dirtyStyle | dirtyPaint | dirtySummary | dirtySemantics
 		oldNode := tree.arena.resolve(startFocus)
 		if oldNode != nil && oldNode.id != curFocus {
 			oldNode.flags &^= flagHasFocus
 			if oldNode.flags&flagInteractionScope != 0 {
 				oldNode.addInhDirtyMask(inhInteraction)
 			}
-			tree.markDirty(oldNode, focusDirty)
-			if oldNode.kind == kindTextLink {
-				markTextLinkVisualDirty(tree, oldNode, true)
-			}
+			markFocusVisualDirty(tree, oldNode)
 		}
 		if startFocus != 0 && curFocus != startFocus {
 			markFocusVirtualScrollAncestorsDirty(tree, startFocus)
@@ -1514,20 +1582,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 			if curFocus != startFocus && newNode.flags&flagInteractionScope != 0 {
 				newNode.addInhDirtyMask(inhInteraction)
 			}
-			tree.markDirty(newNode, focusDirty)
-			if newNode.kind == kindTextLink {
-				markTextLinkVisualDirty(tree, newNode, true)
-			}
-		}
-		if curFocus != startFocus {
-			if oldNode != nil {
-				tree.markFocusWithinAncestorsRingDirty(oldNode.parentPtr)
-			}
-			if newNode != nil {
-				tree.markFocusWithinAncestorsRingDirty(newNode.parentPtr)
-			}
-		} else if curVisible != startVisible && newNode != nil {
-			tree.markFocusWithinAncestorsRingDirty(newNode.parentPtr)
+			markFocusVisualDirty(tree, newNode)
 		}
 	}
 	tree.syncFocusWithinChain(curFocus)
@@ -1567,6 +1622,17 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 			w.runPendingRovingActivate(groupID, targetID, expectedSeq, expectedGen)
 		})
 	}
+}
+
+func markFocusVisualDirty(tree *treeStore, n *RenderNode) {
+	if tree == nil || n == nil {
+		return
+	}
+	tree.markDirty(n, dirtyStyle|dirtyPaint|dirtySummary|dirtySemantics)
+	if n.kind == kindTextLink {
+		markTextLinkVisualDirty(tree, n, true)
+	}
+	tree.markFocusWithinAncestorsRingDirty(n.parentPtr)
 }
 
 // bumpActiveEditPasteEpoch advances nextPasteEpoch (and activeEdit.pasteEpoch
@@ -1728,6 +1794,9 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 
 	oldID := old.nodeID
 	oldTarget := tree.arena.resolve(oldID)
+	if oldTarget != nil && oldTarget.flags&flagDead == 0 && oldTarget.kind == kindEditableText && oldTarget.cold != nil && oldTarget.cold.editable != nil && oldTarget.cold.editable.state == old.state {
+		old.onEditEnd = oldTarget.cold.editable.spec.OnEditEnd
+	}
 	if hasActiveComp {
 		compText := w.ime.comp.text
 		w.discardCompositionInFrame(tree)
@@ -1879,12 +1948,70 @@ func focusRingActiveFor(t *treeStore, focusID NodeID, focusVisible bool, n *Rend
 		return false
 	}
 	if n.flags&flagHasFocus != 0 {
-		return nodeFocusRingMode(n) != FocusRingNone
+		mode := nodeFocusRingMode(n)
+		return mode != FocusRingNone && mode != FocusRingActiveDescendant
 	}
 	if !n.isTransparentHost() && nodeFocusRingMode(n) == FocusRingWithin {
 		return resolveFocusRingOwner(t, focusID) == n.id
 	}
 	return false
+}
+
+func (p *framePipeline) committedRingVisible(tx *presentRestartState) bool {
+	return p.windowActive() && p.focusVisible() && (tx == nil || !tx.resolvedFocusRing.handoff)
+}
+
+func isStrictSameLayerDescendant(target, host *RenderNode) bool {
+	return isSameLayerScrollDescendant(host, target)
+}
+
+func activeDescendantChainVisible(target, host *RenderNode) bool {
+	for cur := target; cur != nil && cur != host; cur = cur.parentPtr {
+		if cur.flags&flagHidden != 0 || cur.opacity <= 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func rootFrameFocusRing(host *RenderNode, handoff bool) frameFocusRing {
+	return frameFocusRing{
+		target:  paintedFocusRingTarget{nodeID: host.id, isRoot: true},
+		handoff: handoff,
+	}
+}
+
+func (p *framePipeline) resolveFrameFocusRing(root *RenderNode) frameFocusRing {
+	predFocus, predVisible := p.predictSettledFocusState(root)
+	host := p.tree.arena.resolve(predFocus)
+	if !predVisible || !p.windowActive() || host == nil || host.flags&(flagDead|flagHidden) != 0 ||
+		nodeFocusRingMode(host) != FocusRingActiveDescendant {
+		return frameFocusRing{}
+	}
+	handoff := predFocus != p.focusNodeID()
+	spec := nodeSemSpec(host)
+	if spec == nil || spec.activeDescendant == nil {
+		return rootFrameFocusRing(host, handoff)
+	}
+	target := p.frameRefNode(spec.activeDescendant)
+	if target == nil || target.flags&(flagDead|flagHidden) != 0 || target.bounds.Empty() {
+		return frameFocusRing{handoff: handoff, watchesHandles: true}
+	}
+	if target.flags&flagDisabled != 0 || !isStrictSameLayerDescendant(target, host) {
+		return frameFocusRing{
+			target:         paintedFocusRingTarget{nodeID: host.id, isRoot: true},
+			handoff:        handoff,
+			watchesHandles: true,
+		}
+	}
+	if !activeDescendantChainVisible(target, host) || nodeFocusRingMode(target) == FocusRingNone {
+		return frameFocusRing{handoff: handoff, watchesHandles: true}
+	}
+	return frameFocusRing{
+		target:         paintedFocusRingTarget{nodeID: target.id},
+		handoff:        handoff,
+		watchesHandles: true,
+	}
 }
 
 func focusRingVisibleFor(t *treeStore, focusID NodeID, focusVisible bool, n *RenderNode, th *Theme) bool {
@@ -1923,6 +2050,15 @@ func expandRect(r Rect, delta float32) Rect {
 		Y:      r.Y - delta,
 		Width:  r.Width + 2*delta,
 		Height: r.Height + 2*delta,
+	}
+}
+
+func insetRect(r Rect, delta float32) Rect {
+	return Rect{
+		X:      r.X + delta,
+		Y:      r.Y + delta,
+		Width:  max(0, r.Width-2*delta),
+		Height: max(0, r.Height-2*delta),
 	}
 }
 

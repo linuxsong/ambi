@@ -34,24 +34,24 @@ const cacheSize = 9
 // so a lossy key also made a tree that kept its caches across changes
 // disagree with a fresh layout of the same tree.
 
-// nanBits encodes every NaN, that is every none optF32.
-const nanBits uint32 = 0x7fc00000
+// nanBits encodes every NaN, that is every none optF64.
+const nanBits uint64 = 0x7ff8000000000000
 
-func optionCacheKey(v optF32) uint32 {
+func optionCacheKey(v optF64) uint64 {
 	if v.isNone() {
 		return nanBits
 	}
-	return math.Float32bits(float32(v))
+	return math.Float64bits(float64(v))
 }
 
 // cacheKey identifies the question a cached result answers. Floats are
 // compared by their bits.
 type cacheKey struct {
-	knownDimensions Size[uint32] // optionCacheKey of each axis
-	parentSize      Size[uint32] // optionCacheKey of each axis
+	knownDimensions Size[uint64] // optionCacheKey of each axis
+	parentSize      Size[uint64] // optionCacheKey of each axis
 	// The available space of each axis: the zero value if the axis has a
 	// definite known dimension, and a zero Value unless it is definite.
-	availableValue Size[uint32]
+	availableValue Size[uint64]
 	availableKind  Size[AvailableKind]
 	// Normalized such that an axis without a known dimension is true.
 	knownDimensionsAreDefinite Size[bool]
@@ -62,24 +62,30 @@ type cacheKey struct {
 // A size computed for a single axis may hold garbage in the other one, so
 // only a measurement of both axes answers a question about another axis.
 func (k cacheKey) answers(q cacheKey) bool {
-	if k.axis == requestedAxisBoth {
-		k.axis = q.axis
+	axis := k.axis
+	if axis == requestedAxisBoth {
+		axis = q.axis
 	}
-	return k == q
+	return k.knownDimensions == q.knownDimensions &&
+		k.parentSize == q.parentSize &&
+		k.availableValue == q.availableValue &&
+		k.availableKind == q.availableKind &&
+		k.knownDimensionsAreDefinite == q.knownDimensionsAreDefinite &&
+		axis == q.axis
 }
 
 func cacheKeyFrom(input *layoutInput) cacheKey {
 	return makeCacheKey(input.knownDimensions, input.knownDimensionsAreDefinite, input.parentSize, input.availableSpace, input.axis)
 }
 
-func makeCacheKey(kd Size[optF32], definite Size[bool], parentSize Size[optF32], avs Size[AvailableSpace], axis requestedAxis) cacheKey {
+func makeCacheKey(kd Size[optF64], definite Size[bool], parentSize Size[optF64], avs Size[availableSpace64], axis requestedAxis) cacheKey {
 	definite.Width = definite.Width || kd.Width.isNone()
 	definite.Height = definite.Height || kd.Height.isNone()
 	if definite.Width && kd.Width.isSome() {
-		avs.Width = AvailableSpace{}
+		avs.Width = availableSpace64{}
 	}
 	if definite.Height && kd.Height.isSome() {
-		avs.Height = AvailableSpace{}
+		avs.Height = availableSpace64{}
 	}
 	if avs.Width.Kind != AvailableDefinite {
 		avs.Width.Value = 0
@@ -88,9 +94,9 @@ func makeCacheKey(kd Size[optF32], definite Size[bool], parentSize Size[optF32],
 		avs.Height.Value = 0
 	}
 	return cacheKey{
-		knownDimensions:            Size[uint32]{Width: optionCacheKey(kd.Width), Height: optionCacheKey(kd.Height)},
-		parentSize:                 Size[uint32]{Width: optionCacheKey(parentSize.Width), Height: optionCacheKey(parentSize.Height)},
-		availableValue:             Size[uint32]{Width: math.Float32bits(avs.Width.Value), Height: math.Float32bits(avs.Height.Value)},
+		knownDimensions:            Size[uint64]{Width: optionCacheKey(kd.Width), Height: optionCacheKey(kd.Height)},
+		parentSize:                 Size[uint64]{Width: optionCacheKey(parentSize.Width), Height: optionCacheKey(parentSize.Height)},
+		availableValue:             Size[uint64]{Width: math.Float64bits(avs.Width.Value), Height: math.Float64bits(avs.Height.Value)},
 		availableKind:              Size[AvailableKind]{Width: avs.Width.Kind, Height: avs.Height.Kind},
 		knownDimensionsAreDefinite: definite,
 		axis:                       axis,
@@ -115,12 +121,12 @@ func cacheModeFrom(input *layoutInput) cacheMode {
 // lookup, so that a node can answer its parent's questions again after its
 // content changed (Tree.revalidate).
 
-// cachedInput is a layoutInput packed into 32 bytes instead of 40: the
-// available-space kinds sit with the other byte-sized fields.
+// cachedInput is a compact float64 layoutInput (56 bytes) with the
+// available-space kinds packed alongside the byte-sized flags.
 type cachedInput struct {
-	knownDimensions            Size[optF32]
-	parentSize                 Size[optF32]
-	availableValue             Size[float32]
+	knownDimensions            Size[optF64]
+	parentSize                 Size[optF64]
+	availableValue             Size[float64]
 	availableKind              Size[AvailableKind]
 	knownDimensionsAreDefinite Size[bool]
 	runMode                    runMode
@@ -132,7 +138,7 @@ func packInput(in *layoutInput) cachedInput {
 	return cachedInput{
 		knownDimensions:            in.knownDimensions,
 		parentSize:                 in.parentSize,
-		availableValue:             Size[float32]{Width: in.availableSpace.Width.Value, Height: in.availableSpace.Height.Value},
+		availableValue:             Size[float64]{Width: in.availableSpace.Width.Value, Height: in.availableSpace.Height.Value},
 		availableKind:              Size[AvailableKind]{Width: in.availableSpace.Width.Kind, Height: in.availableSpace.Height.Kind},
 		knownDimensionsAreDefinite: in.knownDimensionsAreDefinite,
 		runMode:                    in.runMode,
@@ -145,10 +151,10 @@ func (c *cachedInput) key() cacheKey {
 	return makeCacheKey(c.knownDimensions, c.knownDimensionsAreDefinite, c.parentSize, c.availableSpace(), c.axis)
 }
 
-func (c *cachedInput) availableSpace() Size[AvailableSpace] {
-	return Size[AvailableSpace]{
-		Width:  AvailableSpace{Kind: c.availableKind.Width, Value: c.availableValue.Width},
-		Height: AvailableSpace{Kind: c.availableKind.Height, Value: c.availableValue.Height},
+func (c *cachedInput) availableSpace() Size[availableSpace64] {
+	return Size[availableSpace64]{
+		Width:  availableSpace64{Kind: c.availableKind.Width, Value: c.availableValue.Width},
+		Height: availableSpace64{Kind: c.availableKind.Height, Value: c.availableValue.Height},
 	}
 }
 
@@ -168,15 +174,15 @@ type finalCacheEntry struct {
 	input cachedInput
 	// Parents read only these parts of a final layout; the out-of-flow
 	// parts are consumed by the node itself before the result is stored.
-	size                   Size[float32]
-	scrollableOverflowRect Rect[float32]
-	firstBaseline          optF32
+	size                   Size[float64]
+	scrollableOverflowRect Rect[float64]
+	firstBaseline          optF64
 	ok                     bool
 }
 
 type measureCacheEntry struct {
 	input   cachedInput
-	content Size[float32]
+	content Size[float64]
 }
 
 // keyTag hashes the part of a key that a measure entry must match exactly
@@ -184,9 +190,9 @@ type measureCacheEntry struct {
 // their keys.
 func keyTag(key cacheKey) uint16 {
 	const m = 0x9e3779b97f4a7c15
-	h := (uint64(key.knownDimensions.Width)<<32 | uint64(key.knownDimensions.Height)) * m
-	h = (h ^ uint64(key.parentSize.Width)<<32 ^ uint64(key.parentSize.Height)) * m
-	h = (h ^ uint64(key.availableValue.Width)<<32 ^ uint64(key.availableValue.Height) ^
+	h := (key.knownDimensions.Width ^ (key.knownDimensions.Height * m)) * m
+	h = (h ^ key.parentSize.Width ^ (key.parentSize.Height * m)) * m
+	h = (h ^ key.availableValue.Width ^ (key.availableValue.Height * m) ^
 		uint64(key.availableKind.Width)<<8 ^ uint64(key.availableKind.Height)) * m
 	return uint16(h >> 48)
 }

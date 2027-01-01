@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 )
 
 var (
 	errInvalidActionCall  = fmt.Errorf("core: invalid action call: %w", ErrInvalidInput)
 	errModalBlockedAction = errors.New("core: action is not available while a modal dialog is shown")
+	errSemDisabledAction  = errors.New("core: action target is semantically disabled")
 )
 
 func (r *inputRouter) inActiveDispatchRevoked() bool {
@@ -229,9 +231,11 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 	if w.isIMEComposingNode(focusedID) {
 		return true
 	}
+	fn := r.resolveLiveKeyTarget(focusedID)
+	w.maybeRevealFocusVisibleOnKey(ev, fn)
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
-	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {
+	if fn != nil {
 		chain = r.fillNodeChain(chainBuf[:0], fn)
 		if r.invokeNodeKeyDown(t, fn, ev) {
 			return true
@@ -279,6 +283,48 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 		}
 	}
 	return w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
+}
+
+func focusRevealNavigationKey(key KeyName) bool {
+	switch key {
+	case KeyLeft, KeyRight, KeyUp, KeyDown, KeyHome, KeyEnd, KeyPageUp, KeyPageDown, KeySpace:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldRevealFocusVisibleOnKey(ev KeyEvent, fn *RenderNode) bool {
+	if ev.Key == "" || !validKey(ev.Key) || ev.Key == KeyEscape {
+		return false
+	}
+	if fn == nil || fn.kind == kindEditableText {
+		return false
+	}
+	if ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) != 0 {
+		return focusRevealNavigationKey(ev.Key)
+	}
+	if hasTextInputHandler(fn) && (ev.Key == KeySpace || isSinglePrintableKey(ev.Key)) &&
+		textInputModifiersAllowed(ev.Modifiers, runtime.GOOS) {
+		return false
+	}
+	return true
+}
+
+func (w *Window) maybeRevealFocusVisibleOnKey(ev KeyEvent, fn *RenderNode) {
+	if !shouldRevealFocusVisibleOnKey(ev, fn) {
+		return
+	}
+	pending := &w.focus.pending
+	if pending.kind != focusIntentNone && pending.kind != focusIntentBlur && !pending.visible {
+		pending.visible = true
+	}
+	if w.focus.focusVisible {
+		return
+	}
+	w.focus.focusVisible = true
+	markFocusVisualDirty(w.pipeline.tree, fn)
+	w.wakeIfNeedsNextFrame()
 }
 
 func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {
@@ -547,14 +593,18 @@ func matchNodeActionHandler(n *RenderNode, meta *actionMeta) (ActionHandler, boo
 }
 
 func modalHasActionBinding(modal *RenderNode, meta *actionMeta) bool {
+	return modalHasActionBindingMode(modal, meta, false)
+}
+
+func modalHasActionBindingMode(modal *RenderNode, meta *actionMeta, skipSemDisabled bool) bool {
 	if !nodeEligibleForActionHandler(modal) || meta == nil {
 		return false
 	}
-	if modal.cold != nil && modal.cold.interact != nil && actionCallMeta(modal.cold.interact.actionCall) == meta {
+	if modal.cold != nil && modal.cold.interact != nil && actionCallMeta(modal.cold.interact.actionCall) == meta && !(skipSemDisabled && nodeSemDisabled(modal)) {
 		return true
 	}
 	for _, ch := range modal.children {
-		if modalHasActionBinding(ch, meta) {
+		if modalHasActionBindingMode(ch, meta, skipSemDisabled) {
 			return true
 		}
 	}
@@ -562,17 +612,21 @@ func modalHasActionBinding(modal *RenderNode, meta *actionMeta) bool {
 }
 
 func overlaySubtreeHasActionBinding(n *RenderNode, meta *actionMeta, allowHostRoot bool) bool {
+	return overlaySubtreeHasActionBindingMode(n, meta, allowHostRoot, false)
+}
+
+func overlaySubtreeHasActionBindingMode(n *RenderNode, meta *actionMeta, allowHostRoot, skipSemDisabled bool) bool {
 	if !nodeEligibleForActionHandler(n) || meta == nil {
 		return false
 	}
 	if !allowHostRoot && n.isOverlayHost() {
 		return false
 	}
-	if n.cold != nil && n.cold.interact != nil && actionCallMeta(n.cold.interact.actionCall) == meta {
+	if n.cold != nil && n.cold.interact != nil && actionCallMeta(n.cold.interact.actionCall) == meta && !(skipSemDisabled && nodeSemDisabled(n)) {
 		return true
 	}
 	for _, ch := range n.children {
-		if overlaySubtreeHasActionBinding(ch, meta, false) {
+		if overlaySubtreeHasActionBindingMode(ch, meta, false, skipSemDisabled) {
 			return true
 		}
 	}
@@ -584,10 +638,14 @@ func isAttachedToModal(ov *overlayCold, modalID NodeID) bool {
 }
 
 func modalScopeHasActionBinding(t *treeStore, modal *RenderNode, meta *actionMeta) bool {
+	return modalScopeHasActionBindingMode(t, modal, meta, false)
+}
+
+func modalScopeHasActionBindingMode(t *treeStore, modal *RenderNode, meta *actionMeta, skipSemDisabled bool) bool {
 	if t == nil || modal == nil || meta == nil {
 		return false
 	}
-	if overlaySubtreeHasActionBinding(modal, meta, true) {
+	if overlaySubtreeHasActionBindingMode(modal, meta, true, skipSemDisabled) {
 		return true
 	}
 	for _, ovID := range t.overlays {
@@ -595,7 +653,7 @@ func modalScopeHasActionBinding(t *treeStore, modal *RenderNode, meta *actionMet
 		if !isOverlayInteractive(t, ovNode) {
 			continue
 		}
-		if isAttachedToModal(ovNode.overlayCold(), modal.id) && overlaySubtreeHasActionBinding(ovNode, meta, true) {
+		if isAttachedToModal(ovNode.overlayCold(), modal.id) && overlaySubtreeHasActionBindingMode(ovNode, meta, true, skipSemDisabled) {
 			return true
 		}
 	}
@@ -618,21 +676,31 @@ func resolveOverlayHopOrigin(t *treeStore, childOv, targetOv *RenderNode) *Rende
 }
 
 func (w *Window) dispatchModalOverlayScope(t *treeStore, from *RenderNode, call ActionCall, modal *RenderNode) (handled bool, err error) {
+	handled, _, err = w.dispatchModalOverlayScopeMode(t, from, call, modal, false)
+	return handled, err
+}
+
+func (w *Window) dispatchModalOverlayScopeMode(t *treeStore, from *RenderNode, call ActionCall, modal *RenderNode, skipSemDisabled bool) (handled, blockedBySemDisabled bool, err error) {
 	enc := enclosingOverlay(from)
 	if enc == modal {
-		return w.dispatchNodeChainOnly(from, call, modal)
+		return w.dispatchNodeChainOnlyMode(from, call, modal, skipSemDisabled)
 	}
 	if enc != nil && isOverlayInteractive(t, enc) && isAttachedToModal(enc.overlayCold(), modal.id) {
-		return w.dispatchAttachedOverlayChain(t, from, enc, call, modal)
+		return w.dispatchAttachedOverlayChainMode(t, from, enc, call, modal, skipSemDisabled)
 	}
 	origin := unfocusedOverlayOrigin(t, modal)
 	if origin == nil {
-		return false, nil
+		return false, false, nil
 	}
-	return w.dispatchNodeChainOnly(origin, call, modal)
+	return w.dispatchNodeChainOnlyMode(origin, call, modal, skipSemDisabled)
 }
 
 func (w *Window) dispatchAttachedOverlayChain(t *treeStore, from, firstOv *RenderNode, call ActionCall, modal *RenderNode) (handled bool, err error) {
+	handled, _, err = w.dispatchAttachedOverlayChainMode(t, from, firstOv, call, modal, false)
+	return handled, err
+}
+
+func (w *Window) dispatchAttachedOverlayChainMode(t *treeStore, from, firstOv *RenderNode, call ActionCall, modal *RenderNode, skipSemDisabled bool) (handled, blockedBySemDisabled bool, err error) {
 	var ancBuf [maxActiveOverlays]NodeID
 	rawAnc := walkOverlayAncestors(t, from, &ancBuf)
 	var attachedBuf [maxActiveOverlays]NodeID
@@ -663,45 +731,56 @@ func (w *Window) dispatchAttachedOverlayChain(t *treeStore, from, firstOv *Rende
 		if i > 0 {
 			curOrigin = resolveOverlayHopOrigin(t, prevOv, curOv)
 		}
-		if handled, err := w.dispatchNodeChainOnly(curOrigin, call, curOv); handled || w.input.inActiveDispatchRevoked() {
-			return handled, err
+		h, blocked, herr := w.dispatchNodeChainOnlyMode(curOrigin, call, curOv, skipSemDisabled)
+		blockedBySemDisabled = blockedBySemDisabled || blocked
+		if h || w.input.inActiveDispatchRevoked() {
+			return h, blockedBySemDisabled, herr
 		}
 		prevOv = curOv
 	}
 	modalOrigin := resolveOverlayHopOrigin(t, prevOv, modal)
 	if modalOrigin == nil {
-		return false, nil
+		return false, blockedBySemDisabled, nil
 	}
-	return w.dispatchNodeChainOnly(modalOrigin, call, modal)
+	h, blocked, herr := w.dispatchNodeChainOnlyMode(modalOrigin, call, modal, skipSemDisabled)
+	return h, blockedBySemDisabled || blocked, herr
 }
 
 func (w *Window) dispatchNodeChainOnly(from *RenderNode, call ActionCall, stopAt *RenderNode) (handled bool, err error) {
+	handled, _, err = w.dispatchNodeChainOnlyMode(from, call, stopAt, false)
+	return handled, err
+}
+
+func (w *Window) dispatchNodeChainOnlyMode(from *RenderNode, call ActionCall, stopAt *RenderNode, skipSemDisabled bool) (handled, blockedBySemDisabled bool, err error) {
 	callMeta, ok := validActionCallMeta(call)
 	if !ok || !w.actionDispatchReady() || from == nil {
-		return false, nil
+		return false, false, nil
 	}
 	if stopAt != nil && !isDescendantOrSelf(from, stopAt) {
-		return false, nil
+		return false, false, nil
 	}
 	r := &w.input
 	t := w.pipeline.tree
 	arg := call.actionArg()
 	for cur := from; cur != nil; {
 		if r.inActiveDispatchRevoked() {
-			return false, nil
+			return false, blockedBySemDisabled, nil
 		}
 		if h, found := matchNodeActionHandler(cur, callMeta); found {
-			r.withNodeEventCx(t, cur, func(cx *Cx) {
-				err = h.run(cx, arg)
-			})
-			return true, err
+			if !(skipSemDisabled && nodeSemDisabled(cur)) {
+				r.withNodeEventCx(t, cur, func(cx *Cx) {
+					err = h.run(cx, arg)
+				})
+				return true, false, err
+			}
+			blockedBySemDisabled = true
 		}
 		if cur == stopAt {
 			break
 		}
 		cur = cur.parentPtr
 	}
-	return false, nil
+	return false, blockedBySemDisabled, nil
 }
 
 func (w *Window) dispatchAppActionHandler(call ActionCall) (handled bool, err error) {
@@ -745,6 +824,10 @@ func (w *Window) dispatchDirect(fromID NodeID, call ActionCall) error {
 }
 
 func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *RenderNode) (bool, error) {
+	return w.dispatchIndirectInScopeMode(fromID, call, modal, false)
+}
+
+func (w *Window) dispatchIndirectInScopeMode(fromID NodeID, call ActionCall, modal *RenderNode, skipSemDisabled bool) (bool, error) {
 	meta, ok := validActionCallMeta(call)
 	if !ok {
 		return false, errInvalidActionCall
@@ -755,50 +838,70 @@ func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *
 	t := w.pipeline.tree
 	from := t.arena.resolve(fromID)
 	if modal == nil {
-		if handled, err := w.dispatchNodeChainOnly(from, call, nil); handled {
+		handled, blocked, err := w.dispatchNodeChainOnlyMode(from, call, nil, skipSemDisabled)
+		if handled {
 			return true, err
+		}
+		if w.input.inActiveDispatchRevoked() {
+			return false, nil
 		}
 		if handled, err := w.dispatchAppActionHandler(call); handled {
 			return true, err
+		}
+		if blocked {
+			return false, errSemDisabledAction
 		}
 		return false, ErrNoHandler{Action: meta.name}
 	}
 	if !nodeEligibleForActionHandler(modal) || t.arena.resolve(modal.id) != modal {
 		return false, errModalBlockedAction
 	}
+	var blockedBySemDisabled bool
 	if modal.isOverlayHost() {
 		ov := modal.overlayCold()
 		if ov == nil || !ov.isIndependentModal() {
 			return false, errModalBlockedAction
 		}
-		if handled, err := w.dispatchModalOverlayScope(t, from, call, modal); handled {
+		handled, blocked, err := w.dispatchModalOverlayScopeMode(t, from, call, modal, skipSemDisabled)
+		if handled {
 			return true, err
 		}
+		blockedBySemDisabled = blocked
 		if w.input.inActiveDispatchRevoked() {
 			return false, nil
 		}
-		if !modalScopeHasActionBinding(t, modal, meta) {
+		if !modalScopeHasActionBindingMode(t, modal, meta, skipSemDisabled) {
 			return false, errModalBlockedAction
 		}
 	} else {
 		if from == nil || !isDescendantOrSelf(from, modal) {
 			from = modal
 		}
-		if handled, err := w.dispatchNodeChainOnly(from, call, modal); handled {
+		handled, blocked, err := w.dispatchNodeChainOnlyMode(from, call, modal, skipSemDisabled)
+		if handled {
 			return true, err
 		}
+		blockedBySemDisabled = blocked
 		if w.input.inActiveDispatchRevoked() {
 			return false, nil
 		}
-		if !modalHasActionBinding(modal, meta) {
+		if !modalHasActionBindingMode(modal, meta, skipSemDisabled) {
 			return false, errModalBlockedAction
 		}
 	}
-	if handled, err := w.dispatchNodeChainOnly(modal.parentPtr, call, nil); handled {
+	handled, penBlocked, err := w.dispatchNodeChainOnlyMode(modal.parentPtr, call, nil, skipSemDisabled)
+	if handled {
 		return true, err
+	}
+	blockedBySemDisabled = blockedBySemDisabled || penBlocked
+	if w.input.inActiveDispatchRevoked() {
+		return false, nil
 	}
 	if handled, err := w.dispatchAppActionHandler(call); handled {
 		return true, err
+	}
+	if blockedBySemDisabled {
+		return false, errSemDisabledAction
 	}
 	return false, ErrNoHandler{Action: meta.name}
 }

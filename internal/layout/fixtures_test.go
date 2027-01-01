@@ -334,7 +334,7 @@ func parseDimension(prop, v string, allowAuto bool) (Dimension, error) {
 		return Auto(), nil
 	case strings.HasSuffix(v, "%"):
 		f, err := parseNumber(strings.TrimSuffix(v, "%"))
-		return Percent(f / 100), err
+		return Percent(f), err
 	case strings.HasSuffix(v, "px"):
 		f, err := parseNumber(strings.TrimSuffix(v, "px"))
 		return Length(f), err
@@ -722,7 +722,7 @@ func parseMinTrack(prop, v string) (MinTrackSizingFunction, error) {
 		return MinTrackLengthFunc(f), err
 	case strings.HasSuffix(v, "%"):
 		f, err := parseNumber(strings.TrimSuffix(v, "%"))
-		return MinTrackPercentFunc(f / 100), err
+		return MinTrackPercentFunc(f), err
 	}
 	return MinTrackSizingFunction{}, fmt.Errorf("%s: unsupported min track %q", prop, v)
 }
@@ -743,7 +743,7 @@ func parseMaxTrack(prop, v string) (MaxTrackSizingFunction, error) {
 		return MaxTrackLengthFunc(f), err
 	case strings.HasSuffix(v, "%"):
 		f, err := parseNumber(strings.TrimSuffix(v, "%"))
-		return MaxTrackPercentFunc(f / 100), err
+		return MaxTrackPercentFunc(f), err
 	case strings.HasSuffix(v, "fr"):
 		f, err := parseNumber(strings.TrimSuffix(v, "fr"))
 		return MaxTrackFlexFunc(f), err
@@ -757,7 +757,7 @@ func parseMaxTrack(prop, v string) (MaxTrackSizingFunction, error) {
 			return MaxTrackFitContentLengthFunc(f), err
 		case strings.HasSuffix(arg, "%"):
 			f, err := parseNumber(strings.TrimSuffix(arg, "%"))
-			return MaxTrackFitContentPercentFunc(f / 100), err
+			return MaxTrackFitContentPercentFunc(f), err
 		}
 	}
 	return MaxTrackSizingFunction{}, fmt.Errorf("%s: unsupported max track %q", prop, v)
@@ -779,7 +779,7 @@ func parseTrackSizingFunction(prop, v string) (TrackSizingFunction, error) {
 		return TrackLength(f), err
 	case strings.HasSuffix(v, "%") && !strings.HasPrefix(v, "fit-content(") && !strings.HasPrefix(v, "minmax("):
 		f, err := parseNumber(strings.TrimSuffix(v, "%"))
-		return TrackPercent(f / 100), err
+		return TrackPercent(f), err
 	case strings.HasSuffix(v, "fr") && !strings.HasPrefix(v, "minmax("):
 		f, err := parseNumber(strings.TrimSuffix(v, "fr"))
 		return TrackFlex(f), err

@@ -29,6 +29,14 @@ type Style struct {
 	DPR       float32
 }
 
+// ColorMode selects the pixel representation required from a Provider.
+type ColorMode uint8
+
+const (
+	ColorModeMono ColorMode = iota
+	ColorModeColor
+)
+
 // Request describes one text cluster run to rasterize via a web platform glyph
 // provider. ClusterStarts holds Go's authoritative UAX #29 grapheme cluster
 // byte offsets within Text (strictly increasing, starting at 0, and strictly
@@ -38,6 +46,7 @@ type Request struct {
 	Text          string
 	ClusterStarts []uint32
 	RightToLeft   bool
+	ColorMode     ColorMode
 }
 
 // Status reports the explicit five-state outcome of a Rasterize call.
@@ -59,6 +68,8 @@ const (
 // (Width * Height * 4 bytes). BearingX is the horizontal offset from the pen
 // position to the bitmap left edge (+x right, physical px). BearingY is the
 // vertical offset from the baseline to the bitmap top edge (+y up, physical px).
+// Ascent and Descent are font metrics in physical px, positive above and below
+// the alphabetic baseline respectively.
 // ClusterPrefixes accumulates in reading order, has length len(ClusterStarts)+1,
 // starts at 0, is monotonically non-decreasing, and ends at Advance.
 type Result struct {
@@ -67,6 +78,8 @@ type Result struct {
 	Height          int
 	BearingX        float32
 	BearingY        float32
+	Ascent          float32
+	Descent         float32
 	Advance         float32
 	ClusterPrefixes []float32
 	Color           bool
@@ -89,6 +102,9 @@ func ValidRequest(req Request) bool {
 		return false
 	}
 	if !isFinite(req.Style.DPR) || req.Style.DPR < 0 {
+		return false
+	}
+	if req.ColorMode > ColorModeColor {
 		return false
 	}
 	if len(req.ClusterStarts) == 0 || req.ClusterStarts[0] != 0 {
@@ -126,6 +142,12 @@ func ValidateResult(req Request, res Result) bool {
 		return false
 	}
 	if !isSafeCoord(res.BearingX) || !isSafeCoord(res.BearingY) || !isSafeCoord(res.Advance) || res.Advance < 0 {
+		return false
+	}
+	if !isSafeCoord(res.Ascent) || !isSafeCoord(res.Descent) || res.Ascent < 0 || res.Descent < 0 || (res.Ascent == 0 && res.Descent == 0) {
+		return false
+	}
+	if (req.ColorMode == ColorModeMono) == res.Color {
 		return false
 	}
 	return validClusterPrefixes(res.ClusterPrefixes, len(req.ClusterStarts), res.Advance)

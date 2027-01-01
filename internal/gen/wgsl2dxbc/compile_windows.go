@@ -158,6 +158,15 @@ func d3dCompile(stage, entry string, hlsl []byte) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("D3DCompile(%s:%s): %w (%#x): %s", stage, entry, syscall.Errno(uint32(r)), uint32(r), msg)
 	}
+	if errBlob != 0 {
+		raw, err := blobBytes(errBlob)
+		if err != nil {
+			return nil, fmt.Errorf("D3DCompile(%s:%s) diagnostics: %w", stage, entry, err)
+		}
+		if err := d3dCompileWarningError(stage, entry, raw); err != nil {
+			return nil, err
+		}
+	}
 	if codeBlob == 0 {
 		return nil, errors.New("D3DCompile returned non-negative HRESULT with NULL blob")
 	}

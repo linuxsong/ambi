@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestCanonicalizeKeyAndUnifiedFIFOQueue(t *testing.T) {
@@ -1913,4 +1915,355 @@ func TestSemanticsReadOnlyDoesNotBlockPhysicalInput(t *testing.T) {
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental failed: %v", err)
 	}
+}
+
+func TestSemanticsDisabledDoesNotBlockPhysicalActivation(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	defer app.closeApp()
+	shortcutAct := NewAction("sem.dis.shortcut", Interact)
+	if err := app.BindKeys(Key("ctrl-k", shortcutAct)); err != nil {
+		t.Fatalf("BindKeys: %v", err)
+	}
+
+	semOnlyClicks, physBlockedClicks, shortcutHits := 0, 0, 0
+	semOnlyRef, physBlockedRef := NewRef(), NewRef()
+	boxStyle := NewStyle().Width(60).Height(30).Build()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  200,
+		Height: 120,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+				Div().ID("sem-dis-btn").Ref(semOnlyRef).Focusable(true).Style(boxStyle).
+					On(shortcutAct.Handle(func(*Cx) error { shortcutHits++; return nil })).
+					OnClick(func(*Cx) { semOnlyClicks++ })),
+			WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+				Div().ID("phys-dis-btn").Ref(physBlockedRef).Focusable(true).BlockActivation(true).Style(boxStyle).
+					OnClick(func(*Cx) { physBlockedClicks++ })),
+		),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	for _, tc := range []struct {
+		id         string
+		ref        *Ref
+		clicks     *int
+		wantClicks int
+	}{
+		{id: "sem-dis-btn", ref: semOnlyRef, clicks: &semOnlyClicks, wantClicks: 3},
+		{id: "phys-dis-btn", ref: physBlockedRef, clicks: &physBlockedClicks},
+	} {
+		sendMouseClickNode(t, hc, tc.ref)
+		hc.Blur()
+		hc.Settle()
+		if !hc.PerformAction(tc.id, "focus", "") {
+			t.Fatalf("%s: semantic focus must stay allowed", tc.id)
+		}
+		hc.Settle()
+		expectFocusNode(t, hc, tc.ref, tc.id+" semantic focus")
+		hc.win.sendKey(KeyEvent{Key: KeySpace})
+		hc.win.sendKey(KeyEvent{Key: KeyEnter})
+		hc.Settle()
+		if *tc.clicks != tc.wantClicks {
+			t.Fatalf("%s: click+Space+Enter fired %d times, want %d", tc.id, *tc.clicks, tc.wantClicks)
+		}
+
+		for _, op := range []string{"activate", "press"} {
+			if hc.PerformAction(tc.id, op, "") {
+				t.Fatalf("%s: PerformAction(%q) must be rejected", tc.id, op)
+			}
+		}
+		res := aw.Act(corebridge.AgentActRequest{
+			Rev: aw.WaitState().SemRev, Target: tc.id, Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+		})
+		if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+			t.Fatalf("%s: Act(activate) = %+v, want disabled/Executed=false", tc.id, res)
+		}
+		if *tc.clicks != tc.wantClicks {
+			t.Fatalf("%s: rejected semantic actions fired click: got %d, want %d", tc.id, *tc.clicks, tc.wantClicks)
+		}
+	}
+
+	hc.win.requestFocusRef(semOnlyRef)
+	hc.Settle()
+	hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+	hc.Settle()
+	if shortcutHits != 1 {
+		t.Fatalf("physical shortcut hits = %d, want 1", shortcutHits)
+	}
+	res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "sem.dis.shortcut", GrantedCap: corebridge.AgentCapInteract})
+	if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed || shortcutHits != 1 {
+		t.Fatalf("Invoke from semantic-disabled focus = %+v hits=%d, want disabled/Executed=false/hits=1", res, shortcutHits)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestSemanticsDisabledEditableTextPhysicalBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "semantic_disabled_only"},
+		{name: "semantic_disabled_physical_read_only", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := NewTextFieldState("base")
+			hc := newIMEHeadless(t, WithSemantics(NewSemantics().Disabled(true).Build(),
+				EditableText(EditableTextSpec{State: st, LineLimits: SingleLine(), ReadOnly: tc.readOnly}).
+					ID("ed").Style(imeFieldStyle())), 260, 100)
+			hc.win.setIMECaptureHook(&spyIMECommitSink{})
+			if !hc.PerformAction("ed", "focus", "") {
+				t.Fatal("semantic focus must stay allowed")
+			}
+			hc.SettleSync()
+			nid, err := hc.win.pipeline.tree.lookupByID("ed")
+			if err != nil || hc.FocusedNode() != uint64(nid) {
+				t.Fatalf("semantic focus: focused=%d node=%d err=%v", hc.FocusedNode(), nid, err)
+			}
+
+			mod := modKeyForOS(runtime.GOOS)
+			for _, step := range []struct {
+				name string
+				run  func()
+				want string
+			}{
+				{name: "text input", run: func() { hc.win.sendText("A") }, want: "baseA"},
+				{name: "printable key", run: func() { hc.win.sendKey(KeyEvent{Key: "b", Text: "b"}) }, want: "baseAb"},
+				{name: "Backspace", run: func() { hc.win.sendKey(KeyEvent{Key: KeyBackspace}) }, want: "baseA"},
+				{name: "platform paste", run: func() { hc.win.deliverPaste(platform.PasteData{Text: "P", HasText: true}) }, want: "baseAP"},
+				{name: "Mod+V", run: func() {
+					if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "V", HasText: true}); err != nil {
+						t.Fatalf("SetClipboardData: %v", err)
+					}
+					hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+				}, want: "baseAPV"},
+				{name: "IME composition", run: func() {
+					hc.win.sendPreedit("ni", 2)
+					hc.Frame()
+					if hc.win.ime.comp.active == tc.readOnly {
+						t.Fatalf("composition active = %t, want %t", hc.win.ime.comp.active, !tc.readOnly)
+					}
+					hc.win.sendIMECommit(platform.IMECommitEvent{Session: hc.win.ime.session.id, FromComposition: true, Text: "你"})
+				}, want: "baseAPV你"},
+			} {
+				step.run()
+				hc.Settle()
+				want := step.want
+				if tc.readOnly {
+					want = "base"
+				}
+				if got := st.PeekText(); got != want {
+					t.Fatalf("%s: text = %q, want %q", step.name, got, want)
+				}
+			}
+			if live := hc.win.ime.session.id != 0; live == tc.readOnly {
+				t.Fatalf("live IME session = %t, want %t", live, !tc.readOnly)
+			}
+
+			before := st.PeekText()
+			if hc.PerformAction("ed", "set_value", "rejected") {
+				t.Fatal("PerformAction(set_value) must be rejected")
+			}
+			aw := hc.win.agentWindow()
+			res := aw.Act(corebridge.AgentActRequest{
+				Rev: aw.WaitState().SemRev, Target: "ed", Op: "set_value",
+				ValueString: "rejected", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+			})
+			if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+				t.Fatalf("Act(set_value) = %+v, want disabled/Executed=false", res)
+			}
+			if got := st.PeekText(); got != before {
+				t.Fatalf("rejected semantic writes changed text: %q -> %q", before, got)
+			}
+			assertSettledOracle(t, hc, "semantic disabled editing")
+		})
+	}
+}
+
+func TestKeyDispatchSemDisabledModalActionAndStopAt(t *testing.T) {
+	t.Parallel()
+
+	// 1. Plain modal:
+	//    - L1 P1.1: sem-disabled .Action inside modal is pruned for skipSemDisabled=true
+	//      (agent Invoke returns AgentErrDisabled and outer/App handler never runs),
+	//      while physical dispatch (skipSemDisabled=false) is unchanged and enabled child
+	//      inside sem-disabled container still penetrates.
+	//    - L2 P1.1: sem-disabled modal root with local .On handler MUST NOT cross stopAt
+	//      to hit outer ancestor .On handler.
+	t.Run("plain_modal_prune_and_stopAt", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		prunedAct := NewAction("sd.pruned", Read)
+		childAct := NewAction("sd.child", Read)
+		stopAct := NewAction("sd.stop", Read)
+
+		var trace []string
+		app.On(prunedAct.Handle(func(*Cx) error { trace = append(trace, "app-pruned"); return nil }))
+		modalRef, fromRef := NewRef(), NewRef()
+		root := Div(
+			Div(
+				WithSemantics(
+					NewSemantics().Role(RoleDialog).Disabled(true).Build(),
+					Div(
+						Div().Ref(fromRef).Style(NewStyle().Width(20).Height(20).Build()),
+						WithSemantics(
+							NewSemantics().Role(RoleButton).Disabled(true).Build(),
+							Div().Action(prunedAct),
+						),
+						Div().Action(childAct),
+					).Ref(modalRef).
+						On(stopAct.Handle(func(*Cx) error { trace = append(trace, "modal-stop"); return nil })).
+						Style(NewStyle().Width(80).Height(80).Build()),
+				),
+			).On(prunedAct.Handle(func(*Cx) error { trace = append(trace, "outer-pruned"); return nil })).
+				On(childAct.Handle(func(*Cx) error { trace = append(trace, "outer-child"); return nil })).
+				On(stopAct.Handle(func(*Cx) error { trace = append(trace, "outer-stop"); return nil })),
+		).Style(NewStyle().Width(100).Height(100).Build())
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: root, Width: 100, Height: 100})
+		defer hc.Close()
+		modal := hc.win.pipeline.tree.arena.resolve(modalRef.NodeID())
+		fromID := fromRef.NodeID()
+
+		// L1 P1.1: skipSemDisabled=true prunes sem-disabled .Action binding -> errModalBlockedAction.
+		trace = nil
+		if handled, err := hc.win.dispatchIndirectInScopeMode(fromID, prunedAct, modal, true); handled || !errors.Is(err, errModalBlockedAction) || len(trace) != 0 {
+			t.Fatalf("prunedAct(skipSem=true) = (%v, %v, %v), want (false, errModalBlockedAction, [])", handled, err, trace)
+		}
+		// Physical dispatch (skipSemDisabled=false) unchanged.
+		trace = nil
+		if handled, err := hc.win.dispatchIndirectInScope(fromID, prunedAct, modal); !handled || err != nil || !slices.Equal(trace, []string{"outer-pruned"}) {
+			t.Fatalf("prunedAct(physical) = (%v, %v, %v), want (true, nil, [outer-pruned])", handled, err, trace)
+		}
+		// Enabled child inside sem-disabled container still penetrates.
+		trace = nil
+		if handled, err := hc.win.dispatchIndirectInScopeMode(fromID, childAct, modal, true); !handled || err != nil || !slices.Equal(trace, []string{"outer-child"}) {
+			t.Fatalf("childAct(skipSem=true) = (%v, %v, %v), want (true, nil, [outer-child])", handled, err, trace)
+		}
+		// L2 P1.1: modal root itself is sem-disabled with local .On(stopAct), no .Action(stopAct);
+		// skipping modal root MUST still break at stopAt and never invoke outer-stop.
+		trace = nil
+		if handled, err := hc.win.dispatchIndirectInScopeMode(fromID, stopAct, modal, true); handled || !errors.Is(err, errModalBlockedAction) || len(trace) != 0 {
+			t.Fatalf("stopAct(skipSem=true) = (%v, %v, %v), want (false, errModalBlockedAction, [])", handled, err, trace)
+		}
+		// Direct map check: errSemDisabledAction maps to AgentErrDisabled.
+		if res := hc.win.mapInvokeDispatchResult(false, errSemDisabledAction, 0, 0); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+			t.Fatalf("mapInvokeDispatchResult(errSemDisabledAction) = %+v, want disabled/Executed=false", res)
+		}
+	})
+
+	// 2. Overlay modal + attached overlay:
+	//    - L1 P1.1: modalScopeHasActionBindingMode prunes sem-disabled .Action binding in attached overlay.
+	//    - L2 P1.1 + dual-review P2: attached overlay hop root sem-disabled with local .On skips cleanly,
+	//      breaks at curOv stopAt, and preserves blockedBySemDisabled when modalOrigin == nil.
+	t.Run("overlay_modal_prune_stopAt_and_nil_origin", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		ovAct := NewAction("sd.ovAct", Read)
+		var outerHits int
+		app.On(ovAct.Handle(func(*Cx) error { outerHits++; return nil }))
+
+		modalBoxRef, attTrigRef, attInnerRef := NewRef(), NewRef(), NewRef()
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 160,
+			Root: Div(
+				Overlay(OverlaySpec{
+					Modal: true,
+					Content: func(*Cx) Element {
+						return Div(
+							Div().Ref(attTrigRef).Style(NewStyle().Width(20).Height(20).Build()),
+							Overlay(OverlaySpec{
+								AnchorRef: attTrigRef,
+								Content: func(*Cx) Element {
+									return WithSemantics(
+										NewSemantics().Role(RoleGroup).Disabled(true).Build(),
+										Div(
+											Div().Ref(attInnerRef).Style(NewStyle().Width(20).Height(20).Build()),
+											WithSemantics(
+												NewSemantics().Role(RoleButton).Disabled(true).Build(),
+												Div().Action(ovAct),
+											),
+										).On(ovAct.Handle(func(*Cx) error { outerHits++; return nil })).
+											Style(NewStyle().Width(60).Height(40).Build()),
+									)
+								},
+							}),
+						).Ref(modalBoxRef).
+							On(ovAct.Handle(func(*Cx) error { outerHits++; return nil })).
+							Style(NewStyle().Width(100).Height(80).Build())
+					},
+				}),
+			).On(ovAct.Handle(func(*Cx) error { outerHits++; return nil })),
+		})
+		defer hc.Close()
+
+		tree := hc.win.pipeline.tree
+		modal := activeModalNode(tree)
+		if modal == nil || !modal.isOverlayHost() {
+			t.Fatalf("expected active independent overlay modal, got %v", modal)
+		}
+		attInner := tree.arena.resolve(attInnerRef.NodeID())
+		if attInner == nil {
+			t.Fatal("missing attached overlay inner node")
+		}
+		enc := enclosingOverlay(attInner)
+		if enc == nil || !isAttachedToModal(enc.overlayCold(), modal.id) {
+			t.Fatalf("expected attached overlay child of modal, got %v", enc)
+		}
+		meta, _ := validActionCallMeta(ovAct)
+		if modalScopeHasActionBindingMode(tree, modal, meta, true) {
+			t.Fatal("modalScopeHasActionBindingMode(skipSem=true) must prune sem-disabled .Action")
+		}
+		if !modalScopeHasActionBindingMode(tree, modal, meta, false) {
+			t.Fatal("modalScopeHasActionBindingMode(skipSem=false) must preserve physical binding")
+		}
+		// Dual-review P2: disable modal and its origin candidates so modalOrigin == nil after attached hop skipped sem-disabled handler.
+		modalBox := tree.arena.resolve(modalBoxRef.NodeID())
+		attTrig := tree.arena.resolve(attTrigRef.NodeID())
+		modal.flags |= flagDisabled
+		modalBox.flags |= flagDisabled
+		attTrig.flags |= flagDisabled
+		handled, blocked, err := hc.win.dispatchAttachedOverlayChainMode(tree, attInner, enc, ovAct, modal, true)
+		modal.flags &^= flagDisabled
+		modalBox.flags &^= flagDisabled
+		attTrig.flags &^= flagDisabled
+		if handled || !blocked || err != nil || outerHits != 0 {
+			t.Fatalf("attached hop with nil modalOrigin = (handled=%v blocked=%v err=%v hits=%d), want (false, true, nil, 0)",
+				handled, blocked, err, outerHits)
+		}
+		// Attached hop stopAt boundary check.
+		outerHits = 0
+		if h, b, e := hc.win.dispatchNodeChainOnlyMode(attInner, ovAct, enc, true); h || !b || e != nil || outerHits != 0 {
+			t.Fatalf("attached hop stopAt = (%v, %v, %v, hits=%d), want (false, true, nil, 0)", h, b, e, outerHits)
+		}
+		// Plain nil-modal chain with no outer/app handler returns errSemDisabledAction.
+		onlyAct := NewAction("sd.onlySem", Read)
+		onlyRef := NewRef()
+		hcOnly := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  100,
+			Height: 100,
+			Root: WithSemantics(
+				NewSemantics().Role(RoleButton).Disabled(true).Build(),
+				Div().Ref(onlyRef).On(onlyAct.Handle(func(*Cx) error { t.Fatal("sem-disabled handler ran"); return nil })),
+			),
+		})
+		defer hcOnly.Close()
+		if h, err := hcOnly.win.dispatchIndirectInScopeMode(onlyRef.NodeID(), onlyAct, nil, true); h || !errors.Is(err, errSemDisabledAction) {
+			t.Fatalf("nil-modal skipped sem-disabled = (%v, %v), want (false, errSemDisabledAction)", h, err)
+		}
+	})
 }

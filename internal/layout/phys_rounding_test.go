@@ -64,7 +64,7 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 		}
 		rawBorder := Rect[Dimension]{Left: Length(2), Right: Length(2), Top: Length(2), Bottom: Length(2)}
 		logR, physR := resolveBorder(rawBorder, none, badScale)
-		if logR != (Rect[float32]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
+		if logR != (Rect[float64]{Left: 2, Right: 2, Top: 2, Bottom: 2}) || physR != (Rect[int32]{}) {
 			t.Fatalf("resolveBorder(badScale=%v) = (%+v, %+v), want unquantized raw + zero phys", badScale, logR, physR)
 		}
 	}
@@ -124,7 +124,7 @@ func TestPhysQuantizeBorderQ5A(t *testing.T) {
 	// resolveBorder with scale <= 0 must return raw values and zero phys border.
 	rawRect := Rect[Dimension]{Left: Length(0.5), Right: Length(1.5), Top: Length(2), Bottom: Length(0)}
 	gotLog, gotPhys := resolveBorder(rawRect, none, 0)
-	if gotLog != (Rect[float32]{Left: 0.5, Right: 1.5, Top: 2, Bottom: 0}) || gotPhys != (Rect[int32]{}) {
+	if gotLog != (Rect[float64]{Left: 0.5, Right: 1.5, Top: 2, Bottom: 0}) || gotPhys != (Rect[int32]{}) {
 		t.Fatalf("resolveBorder(scale=0) = (%+v, %+v), unexpected", gotLog, gotPhys)
 	}
 }
@@ -232,7 +232,7 @@ func TestPhysBorderGridMinimumContributionAndIncrementalCheck(t *testing.T) {
 		itemStyle := DefaultStyle()
 		itemStyle.Border = Rect[Dimension]{
 			Left:   Length(1.54),
-			Right:  Percent(0.02),
+			Right:  Percent(2),
 			Top:    Length(0.5),
 			Bottom: Length(1.0),
 		}
@@ -518,7 +518,7 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 	if !ok {
 		t.Fatal("PhysicalRect(grandchild) !ok before")
 	}
-	originBefore := tree.nodes[grandchild].roundOrigin
+	originBefore, _ := tree.UnroundedOrigin(grandchild)
 	gen1 := tree.Generation()
 
 	parentStyle.Padding.Left = Length(0.3334)
@@ -528,9 +528,9 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 	if !ok {
 		t.Fatal("PhysicalRect(grandchild) !ok after")
 	}
-	originAfter := tree.nodes[grandchild].roundOrigin
+	originAfter, _ := tree.UnroundedOrigin(grandchild)
 	if !pointBitEq(originBefore, originAfter) {
-		t.Fatalf("expected float32 origin to absorb delta: before=%+v after=%+v", originBefore, originAfter)
+		t.Fatalf("expected float32 UnroundedOrigin to absorb delta: before=%+v after=%+v", originBefore, originAfter)
 	}
 	if before.X0 != 24576 || after.X0 != 24577 {
 		t.Fatalf("grandchild PhysRect.X0 = %d->%d, want 24576->24577", before.X0, after.X0)
@@ -541,8 +541,8 @@ func TestPhysRectForcePhysWhenFloat32OriginAbsorbsDelta(t *testing.T) {
 }
 
 func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
-	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(node{}) != 1024 {
-		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1024", unsafe.Sizeof(node{}))
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(node{}) != 1472 {
+		t.Fatalf("unsafe.Sizeof(node{}) = %d, want 1472 (D4681)", unsafe.Sizeof(node{}))
 	}
 
 	tree := NewTree()
@@ -552,11 +552,14 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	n := tree.NewLeaf(s, nil)
 	r1 := tree.NewNode(DefaultStyle(), n)
 
-	// Unrounded Compute allocates neither physRects nor physBorders.
+	// Unrounded Compute allocates no physical side table.
 	mustCompute(t, tree, r1, definiteAvailable(100, 100), Options{RoundingScale: 0})
 	if len(tree.physRects) != 0 || cap(tree.physRects) != 0 || len(tree.physBorders) != 0 || cap(tree.physBorders) != 0 {
 		t.Fatalf("scale=0 allocated phys side tables: rects=%d/%d borders=%d/%d",
 			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
+	}
+	if len(tree.physEnds) != 0 || cap(tree.physEnds) != 0 {
+		t.Fatalf("scale=0 allocated physEnds: %d/%d", len(tree.physEnds), cap(tree.physEnds))
 	}
 	if _, ok := tree.PhysicalRect(n); ok {
 		t.Fatal("scale=0 PhysicalRect should return !ok")
@@ -589,7 +592,12 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	extra := tree.NewLeaf(s, nil)
 	tree.activeRoundingScale = 1.5
 	tree.setPhysBorder(extra, Rect[int32]{Left: 2})
+	layout := tree.nodes[extra].unrounded
+	tree.setUnroundedLayout(extra, &layout, Point[float64]{X: 2})
 	tree.activeRoundingScale = 0
+	if got := tree.physEnd(extra); got.X != 2 {
+		t.Fatalf("lazy setUnroundedLayout stored end %+v, want X=2", got)
+	}
 	if got := tree.physBorders[extra]; got.Left != 2 {
 		t.Fatalf("lazy setPhysBorder wrote %+v, want Left=2", got)
 	}
@@ -609,6 +617,9 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	if tree.physRects[n] != (PhysRect{}) || tree.physBorders[n] != (Rect[int32]{}) {
 		t.Fatalf("Remove did not clear phys slots: rect=%+v border=%+v", tree.physRects[n], tree.physBorders[n])
 	}
+	if tree.physEnds[n] != (Point[float64]{}) {
+		t.Fatalf("Remove did not clear physEnds: %+v", tree.physEnds[n])
+	}
 	if _, ok := tree.PhysicalRect(n); ok {
 		t.Fatal("PhysicalRect ok after Remove")
 	}
@@ -622,12 +633,19 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 		t.Fatalf("Reset did not clear len while preserving cap: rects=%d/%d borders=%d/%d",
 			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
 	}
-	rectCap, borderCap := cap(tree.physRects), cap(tree.physBorders)
+	if len(tree.physEnds) != 0 || cap(tree.physEnds) == 0 {
+		t.Fatalf("Reset left physEnds at %d/%d", len(tree.physEnds), cap(tree.physEnds))
+	}
+	rectCap, borderCap, endCap := cap(tree.physRects), cap(tree.physBorders), cap(tree.physEnds)
 	rebuilt := tree.NewLeaf(s, nil)
 	mustCompute(t, tree, rebuilt, definiteAvailable(100, 100), Options{RoundingScale: 2})
 	if cap(tree.physRects) != rectCap || cap(tree.physBorders) != borderCap {
 		t.Fatalf("rebuild after Reset reallocated side tables: rects cap %d->%d, borders cap %d->%d",
 			rectCap, cap(tree.physRects), borderCap, cap(tree.physBorders))
+	}
+
+	if cap(tree.physEnds) != endCap {
+		t.Fatalf("rebuild after Reset reallocated physEnds: cap %d->%d", endCap, cap(tree.physEnds))
 	}
 
 	// Out-of-bounds NodeID returns !ok cleanly.
@@ -755,6 +773,292 @@ func TestActiveRoundingScaleClearedOnNormalAndPanicExit(t *testing.T) {
 	}
 }
 
+func TestCrossScalePanicRollbackRestoresUnroundedSnapshot(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		fromScale float32
+		toScale   float32
+	}{
+		{"0_to_2", 0, 2},
+		{"1_to_2", 1, 2},
+		{"2_to_0", 2, 0},
+		{"2_to_1", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tree := NewTree()
+			aStyle := DefaultStyle()
+			aStyle.Size = lengthSize(20, 20)
+			aStyle.Border = edges(Length(1))
+			a := tree.NewLeaf(aStyle, nil)
+
+			shouldPanic := false
+			sawUnroundedWrite := false
+			b := tree.NewLeaf(DefaultStyle(), &testBaselineLeaf{
+				measure: fixedMeasure(10, 10),
+				baselines: func(Size[float32]) LeafBaselines {
+					// A has already been laid out into node.unrounded before B's
+					// PerformLayout baseline query runs on the second pass.
+					if shouldPanic && len(tree.unroundedUndo) > 0 {
+						seenIDs := make(map[NodeID]int, len(tree.unroundedUndo))
+						for _, u := range tree.unroundedUndo {
+							seenIDs[u.id]++
+							if seenIDs[u.id] > 1 {
+								t.Fatalf("duplicate unroundedUndo entry for node %d: count=%d", u.id, seenIDs[u.id])
+							}
+						}
+						sawUnroundedWrite = true
+						panic("cross-scale-boom")
+					}
+					return LeafBaselines{}
+				},
+			})
+			rootStyle := DefaultStyle()
+			rootStyle.Size = lengthSize(100, 40)
+			root := tree.NewNode(rootStyle, a, b)
+
+			avail := definiteAvailable(100, 40)
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.fromScale})
+
+			prevLayoutA := tree.Layout(a)
+			prevRectA, okRectA := tree.PhysicalRect(a)
+			prevBorderA, okBorderA := tree.PhysicalBorder(a)
+			prevScaleA, okScaleA := tree.RoundingScale(a)
+			prevUSizeA := tree.UnroundedSize(a)
+			prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+			prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+			prevUnroundedA := tree.nodes[a].unrounded
+
+			shouldPanic = true
+			tree.MarkDirty(b)
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_ = tree.Compute(root, avail, Options{RoundingScale: tc.toScale})
+			}()
+			if recovered != "cross-scale-boom" {
+				t.Fatalf("expected panic cross-scale-boom, got %v", recovered)
+			}
+			if !sawUnroundedWrite {
+				t.Fatal("panic fired before A's unrounded layout was recorded in unroundedUndo")
+			}
+			if len(tree.unroundedUndo) != 0 || len(tree.physBorderUndo) != 0 || tree.activeRoundingScale != 0 {
+				t.Fatalf("leaked Compute state after panic: unroundedUndo=%d physBorderUndo=%d activeRoundingScale=%v",
+					len(tree.unroundedUndo), len(tree.physBorderUndo), tree.activeRoundingScale)
+			}
+			if got := tree.Layout(a); got != prevLayoutA {
+				t.Fatalf("Layout(a) changed across panic: got %+v, want %+v", got, prevLayoutA)
+			}
+			if gotR, okR := tree.PhysicalRect(a); okR != okRectA || gotR != prevRectA {
+				t.Fatalf("PhysicalRect(a) changed: got (%+v, %v), want (%+v, %v)", gotR, okR, prevRectA, okRectA)
+			}
+			if gotB, okB := tree.PhysicalBorder(a); okB != okBorderA || gotB != prevBorderA {
+				t.Fatalf("PhysicalBorder(a) changed: got (%+v, %v), want (%+v, %v)", gotB, okB, prevBorderA, okBorderA)
+			}
+			if gotS, okS := tree.RoundingScale(a); okS != okScaleA || gotS != prevScaleA {
+				t.Fatalf("RoundingScale(a) changed: got (%v, %v), want (%v, %v)", gotS, okS, prevScaleA, okScaleA)
+			}
+			if gotUS := tree.UnroundedSize(a); gotUS != prevUSizeA {
+				t.Fatalf("UnroundedSize(a) changed: got %+v, want %+v", gotUS, prevUSizeA)
+			}
+			if gotUO, okUO := tree.UnroundedOrigin(a); okUO != okUOrigA || gotUO != prevUOrigA {
+				t.Fatalf("UnroundedOrigin(a) changed: got (%+v, %v), want (%+v, %v)", gotUO, okUO, prevUOrigA, okUOrigA)
+			}
+			if gotPO, gotPS, okPB := tree.UnroundedPhysicalBox(a); okPB != okPBoxA || gotPO != prevPOrigA || gotPS != prevPSizeA {
+				t.Fatalf("UnroundedPhysicalBox(a) changed: got (%+v, %+v, %v), want (%+v, %+v, %v)",
+					gotPO, gotPS, okPB, prevPOrigA, prevPSizeA, okPBoxA)
+			}
+			if !nodeLayout64BitEq(&tree.nodes[a].unrounded, &prevUnroundedA) {
+				t.Fatalf("raw node.unrounded(a) changed across panic")
+			}
+
+			// Next successful Compute at toScale must match a fresh cold Compute.
+			shouldPanic = false
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+			compareFreshLayout(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+
+			// Steady recompute without layout changes must record zero undo snapshots.
+			mustCompute(t, tree, root, avail, Options{RoundingScale: tc.toScale})
+			if len(tree.unroundedUndo) != 0 || len(tree.finalUndo) != 0 {
+				t.Fatalf("unchanged steady Compute left undo entries: unrounded=%d final=%d",
+					len(tree.unroundedUndo), len(tree.finalUndo))
+			}
+		})
+	}
+}
+
+func TestHiddenAndToolbarCollapsedPanicRollback(t *testing.T) {
+	t.Parallel()
+	assertSnapshotPreserved := func(t *testing.T, tree *Tree, id NodeID,
+		prevLayout Layout, prevRect PhysRect, okRect bool, prevBorder Rect[int32], okBorder bool,
+		prevScale float32, okScale bool, prevUSize Size[float32], prevUOrig Point[float32], okUOrig bool,
+		prevPOrig Point[float64], prevPSize Size[float64], okPBox bool, prevCollapsed bool,
+	) {
+		t.Helper()
+		if got := tree.Layout(id); got != prevLayout {
+			t.Fatalf("Layout changed across panic: got %+v, want %+v", got, prevLayout)
+		}
+		if gotR, okR := tree.PhysicalRect(id); okR != okRect || gotR != prevRect {
+			t.Fatalf("PhysicalRect changed: got (%+v, %v), want (%+v, %v)", gotR, okR, prevRect, okRect)
+		}
+		if gotB, okB := tree.PhysicalBorder(id); okB != okBorder || gotB != prevBorder {
+			t.Fatalf("PhysicalBorder changed: got (%+v, %v), want (%+v, %v)", gotB, okB, prevBorder, okBorder)
+		}
+		if gotS, okS := tree.RoundingScale(id); okS != okScale || gotS != prevScale {
+			t.Fatalf("RoundingScale changed: got (%v, %v), want (%v, %v)", gotS, okS, prevScale, okScale)
+		}
+		if gotUS := tree.UnroundedSize(id); gotUS != prevUSize {
+			t.Fatalf("UnroundedSize changed: got %+v, want %+v", gotUS, prevUSize)
+		}
+		if gotUO, okUO := tree.UnroundedOrigin(id); okUO != okUOrig || gotUO != prevUOrig {
+			t.Fatalf("UnroundedOrigin changed: got (%+v, %v), want (%+v, %v)", gotUO, okUO, prevUOrig, okUOrig)
+		}
+		if gotPO, gotPS, okPB := tree.UnroundedPhysicalBox(id); okPB != okPBox || gotPO != prevPOrig || gotPS != prevPSize {
+			t.Fatalf("UnroundedPhysicalBox changed: got (%+v, %+v, %v), want (%+v, %+v, %v)",
+				gotPO, gotPS, okPB, prevPOrig, prevPSize, okPBox)
+		}
+		if gotC := tree.Collapsed(id); gotC != prevCollapsed {
+			t.Fatalf("Collapsed changed across panic: got %v, want %v", gotC, prevCollapsed)
+		}
+	}
+
+	t.Run("visible_to_DisplayNone", func(t *testing.T) {
+		t.Parallel()
+		tree := NewTree()
+		aStyle := DefaultStyle()
+		aStyle.Size = lengthSize(30, 20)
+		aStyle.Border = edges(Length(1))
+		a := tree.NewLeaf(aStyle, nil)
+		box := tree.NewNode(DefaultStyle(), a)
+
+		shouldPanic := false
+		sawFinalReset := false
+		b := tree.NewLeaf(DefaultStyle(), &testBaselineLeaf{
+			measure: fixedMeasure(20, 20),
+			baselines: func(Size[float32]) LeafBaselines {
+				if shouldPanic && len(tree.finalUndo) > 0 && tree.nodes[a].final == (nodeLayout{}) {
+					sawFinalReset = true
+					panic("hide-boom")
+				}
+				return LeafBaselines{}
+			},
+		})
+		rs := DefaultStyle()
+		rs.Size = lengthSize(120, 40)
+		root := tree.NewNode(rs, box, b)
+
+		avail := definiteAvailable(120, 40)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1})
+
+		prevLayoutA := tree.Layout(a)
+		prevRectA, okRectA := tree.PhysicalRect(a)
+		prevBorderA, okBorderA := tree.PhysicalBorder(a)
+		prevScaleA, okScaleA := tree.RoundingScale(a)
+		prevUSizeA := tree.UnroundedSize(a)
+		prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+		prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+		prevCollapsedA := tree.Collapsed(a)
+
+		aStyle.Display = DisplayNone
+		tree.SetStyle(a, aStyle)
+		tree.MarkDirty(b)
+		shouldPanic = true
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = tree.Compute(root, avail, Options{RoundingScale: 2})
+		}()
+		if recovered != "hide-boom" {
+			t.Fatalf("expected hide-boom panic, got %v", recovered)
+		}
+		if !sawFinalReset {
+			t.Fatal("panic fired before A's final layout was hidden")
+		}
+		assertSnapshotPreserved(t, tree, a,
+			prevLayoutA, prevRectA, okRectA, prevBorderA, okBorderA,
+			prevScaleA, okScaleA, prevUSizeA, prevUOrigA, okUOrigA,
+			prevPOrigA, prevPSizeA, okPBoxA, prevCollapsedA)
+
+		shouldPanic = false
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 2})
+		compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 2})
+	})
+
+	t.Run("visible_to_ToolbarCollapsed", func(t *testing.T) {
+		t.Parallel()
+		tree := NewTree()
+		aStyle := DefaultStyle()
+		aStyle.Size = lengthSize(30, 20)
+		aStyle.Border = edges(Length(1))
+		aStyle.FlexShrink = 0
+		aStyle.ToolbarItemKind = ToolbarItemCollapsible
+		a := tree.NewLeaf(aStyle, nil)
+
+		keepStyle := DefaultStyle()
+		keepStyle.Size = lengthSize(30, 20)
+		keepStyle.FlexShrink = 0
+		keep := tree.NewLeaf(keepStyle, nil)
+
+		barStyle := DefaultStyle()
+		barStyle.ToolbarOverflow = true
+		barStyle.Size = lengthSize(80, 24)
+		bar := tree.NewNode(barStyle, a, keep)
+
+		shouldPanic := false
+		sawCollapsedReset := false
+		b := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+			if shouldPanic && len(tree.finalUndo) > 0 && tree.nodes[a].unroundedCollapsed {
+				sawCollapsedReset = true
+				panic("collapse-boom")
+			}
+			return Size[float32]{Width: 20, Height: 20}
+		}))
+		rs := DefaultStyle()
+		rs.Size = lengthSize(150, 40)
+		root := tree.NewNode(rs, bar, b)
+
+		avail := definiteAvailable(150, 40)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1})
+		if tree.Collapsed(a) {
+			t.Fatal("expected A visible on frame 1")
+		}
+
+		prevLayoutA := tree.Layout(a)
+		prevRectA, okRectA := tree.PhysicalRect(a)
+		prevBorderA, okBorderA := tree.PhysicalBorder(a)
+		prevScaleA, okScaleA := tree.RoundingScale(a)
+		prevUSizeA := tree.UnroundedSize(a)
+		prevUOrigA, okUOrigA := tree.UnroundedOrigin(a)
+		prevPOrigA, prevPSizeA, okPBoxA := tree.UnroundedPhysicalBox(a)
+		prevCollapsedA := tree.Collapsed(a)
+
+		barStyle.Size.Width = Length(40)
+		tree.SetStyle(bar, barStyle)
+		tree.MarkDirty(b)
+		shouldPanic = true
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = tree.Compute(root, avail, Options{RoundingScale: 2})
+		}()
+		if recovered != "collapse-boom" {
+			t.Fatalf("expected collapse-boom panic, got %v", recovered)
+		}
+		if !sawCollapsedReset {
+			t.Fatal("panic fired before A was collapsed by toolbar")
+		}
+		assertSnapshotPreserved(t, tree, a,
+			prevLayoutA, prevRectA, okRectA, prevBorderA, okBorderA,
+			prevScaleA, okScaleA, prevUSizeA, prevUOrigA, okUOrigA,
+			prevPOrigA, prevPSizeA, okPBoxA, prevCollapsedA)
+
+		shouldPanic = false
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 2})
+		compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 2})
+	})
+}
+
 func TestPhysRectFloat32SiblingEndEdgeRegression(t *testing.T) {
 	// At 1.5x, A.loc = 1018.9999389648438 and A.width = 10 yield solver
 	// B.loc = float32(A.loc + A.width) = 1029.0 (round -> 1544). Computing A.X1
@@ -798,6 +1102,7 @@ func TestPhysReparentAcrossRoundingScales(t *testing.T) {
 		{"1.5_to_2.0", 1.5, 2.0, 1.0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			tree := NewTree()
 			childStyle := DefaultStyle()
 			childStyle.Size = lengthSize(30, 20)
@@ -976,7 +1281,7 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if got, ok := tree.PhysicalBorder(root); !ok || got != want {
 			t.Fatalf("DisplayFlex abs root PhysicalBorder=(%+v, %v), want %+v", got, ok, want)
 		}
-		if !nodeLayoutBitEq(tree.nodes[root].final, beforeFinal) {
+		if !nodeLayoutBitEq(&tree.nodes[root].final, &beforeFinal) {
 			t.Fatalf("expected identical rounded Layout on abs root border-only reveal (test precondition)")
 		}
 		if afterRect, _ := tree.PhysicalRect(root); afterRect != beforeRect {
@@ -996,10 +1301,25 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		nodeID := tree.NewNode(nodeStyle)
 		root := tree.NewNode(DefaultStyle(), nodeID)
 
-		// At origin 40_000_000, float32 ULP is 4.0, so roundInto sees no change
-		// in final.Border.Left when Border.Left changes from 1 to 2.
-		opts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}}
+		// Above 2^24 physical pixels (e.g. origin 40_000_000), float64 diff
+		// preserves 1->2 logical border updates cleanly; at origin 4e16
+		// (ULP = 8 in float64), both roundInto and saturated PhysicalRect stay
+		// identical while PhysicalBorder changes 1 -> 2, so ChangedSince must still report true.
 		avail := definiteAvailable(100, 100)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}})
+		if got := tree.Layout(nodeID).Border.Left; got != 1 {
+			t.Fatalf("at origin 40_000_000 Layout.Border.Left = %v, want 1", got)
+		}
+		nodeStyle.Border.Left = Length(2)
+		tree.SetStyle(nodeID, nodeStyle)
+		mustCompute(t, tree, root, avail, Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 40_000_000}})
+		if got := tree.Layout(nodeID).Border.Left; got != 2 {
+			t.Fatalf("at origin 40_000_000 updated Layout.Border.Left = %v, want 2", got)
+		}
+
+		nodeStyle.Border.Left = Length(1)
+		tree.SetStyle(nodeID, nodeStyle)
+		opts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 4e16}}
 		mustCompute(t, tree, root, avail, opts)
 		gen1 := tree.Generation()
 		beforeFinal := tree.nodes[nodeID].final
@@ -1017,8 +1337,8 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if !ok || afterBorder.Left != 2 {
 			t.Fatalf("updated PhysicalBorder=(%+v, %v), want Left=2", afterBorder, ok)
 		}
-		if !nodeLayoutBitEq(tree.nodes[nodeID].final, beforeFinal) {
-			t.Fatalf("expected float32 roundInto to absorb 1->2 border change at origin 40_000_000 (test precondition)")
+		if !nodeLayoutBitEq(&tree.nodes[nodeID].final, &beforeFinal) {
+			t.Fatalf("expected float64 roundInto to absorb 1->2 border change at origin 4e16 (test precondition)")
 		}
 		if afterRect, _ := tree.PhysicalRect(nodeID); afterRect != beforeRect {
 			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)

@@ -2,7 +2,10 @@
 
 package text
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNoGoFontsEmptyTextSafe(t *testing.T) {
 	fs, err := NewFontSystem(Options{})
@@ -39,6 +42,16 @@ func TestNoGoFontsEmptyTextSafe(t *testing.T) {
 		if _, _, _, ok := b.ExtractEditSpan(0, 0); !ok {
 			t.Fatalf("ExtractEditSpan(0, 0) for %q returned ok=false", s)
 		}
+	}
+
+	// Text that no font can shape keeps its bytes in Blocks.
+	for _, s := range []string{"hello", "a\n中\r\nb"} {
+		if b := fs.NewBlocks(s, nil, st, LayoutOptions{}); b.Text() != s || b.Paragraphs() != strings.Count(s, "\n")+1 {
+			t.Fatalf("Blocks(%q) has text %q in %d paragraphs", s, b.Text(), b.Paragraphs())
+		}
+	}
+	if m := fs.Metrics(st); m != (Metrics{}) {
+		t.Fatalf("Metrics without fonts = %+v, want zero", m)
 	}
 
 	// White-box check hitting shape's primary==nil guard and breakLocked's empty-Lines guard directly.

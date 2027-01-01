@@ -70,8 +70,9 @@ func TestEditableTextSemanticsExportDirtyAndOpSetValue(t *testing.T) {
 			builder.Secure(true)
 		}
 		if useCustomSet.Get(cx) {
-			builder.OnSetValue(func(_ *Cx, val string) {
+			builder.OnSetValue(func(_ *Cx, val string) bool {
 				customSetVal = val
+				return true
 			})
 		}
 		if withOpts.Get(cx) {

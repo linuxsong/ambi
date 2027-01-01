@@ -2,6 +2,7 @@ package core
 
 import (
 	"maps"
+	"math"
 	"slices"
 
 	"github.com/linuxsong/ambi/internal/layout"
@@ -315,6 +316,7 @@ type presentRestartState struct {
 	forceSummary           bool
 	forceOverlays          bool
 	phase1Ran              bool
+	phase1Started          bool
 	hadPhase1              bool
 	mainRecovered          bool
 	hadOverlayReconcile    bool
@@ -371,6 +373,7 @@ type presentRestartState struct {
 	attemptScopeCache      map[NodeID][]*RenderNode
 	willFocusEditable      bool
 	resolvedTextSel        *resolvedFrameTextSelection
+	resolvedFocusRing      frameFocusRing
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -645,6 +648,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		clear(st.attemptScopeCache)
 		st.publishStage = publishStageNone
 		st.emptyRootStaged = false
+		st.resolvedFocusRing = frameFocusRing{}
 		if len(st.truncatedVSIDs) > 0 {
 			clear(st.truncatedVSIDs)
 		}
@@ -660,6 +664,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			}
 			return nil
 		}
+		p.refreshEditableProjections()
 		if st.vpChanged {
 			p.render.visualStale = true
 		}
@@ -753,7 +758,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
-		st.willFocusEditable = p.predictWillFocusEditable(root, st)
+		st.willFocusEditable = p.predictWillFocusEditable(root)
 		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
 		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
 			p.render.visualStale = true
@@ -761,6 +766,10 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if st.skipPaint {
 			p.render.visualStale = true
 			return p.tree.rootNode()
+		}
+		st.resolvedFocusRing = p.resolveFrameFocusRing(root)
+		if !p.verifyOnly && st.resolvedFocusRing.target != p.lastPaintedFocusRing {
+			p.render.visualStale = true
 		}
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false
@@ -2750,7 +2759,8 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 		case layout.DimLength:
 			rawMinW = rawStyle.MinSize.Width.Value
 		case layout.DimPercent:
-			rawMinW = rawStyle.MinSize.Width.Value * safeBox.x.layoutAvail
+			v64 := (float64(rawStyle.MinSize.Width.Value) * float64(safeBox.x.layoutAvail)) / 100
+			rawMinW = float32(min(v64, math.MaxFloat32))
 		default:
 		}
 		matchMinW = max(clampNonNegFloat32(trigger.Width), rawMinW)

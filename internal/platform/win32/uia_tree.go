@@ -401,7 +401,7 @@ func uiaResolveControlType(src *platform.AXNode, isRoot bool, parentCtx uiaColle
 	return spec.controlType, true
 }
 
-func uiaIsControlAndContent(src *platform.AXNode, isRoot, known, passthroughList bool) (isControl, isContent bool) {
+func uiaIsControlAndContent(src *platform.AXNode, isRoot, known, passthroughList, focusable bool) (isControl, isContent bool) {
 	if isRoot {
 		return true, true
 	}
@@ -410,9 +410,9 @@ func uiaIsControlAndContent(src *platform.AXNode, isRoot, known, passthroughList
 	}
 	switch src.Role {
 	case "group":
-		isControl = src.Label != "" || src.Count != nil
+		isControl = focusable || src.Label != "" || src.Count != nil
 	case "region", "form":
-		isControl = src.Label != ""
+		isControl = focusable || src.Label != ""
 	default:
 		isControl = true
 	}
@@ -731,7 +731,8 @@ func uiaResolveName(n *platform.AXNode) string {
 
 func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectionContext, offscreen bool) uiaNodeProps {
 	ct, known := uiaResolveControlType(src, isRoot, parentCtx)
-	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, uiaIsPassthroughList(src, parentCtx))
+	isFocusable := axplan.HasAction(src, "focus") || (!src.Disabled && src.Focused)
+	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, uiaIsPassthroughList(src, parentCtx), isFocusable)
 
 	props := uiaNodeProps{
 		role:            src.Role,
@@ -745,7 +746,7 @@ func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectio
 		isControl:       isControl,
 		isContent:       isContent,
 		isEnabled:       !src.Disabled,
-		isFocusable:     !src.Disabled && (axplan.HasAction(src, "focus") || src.Focused),
+		isFocusable:     isFocusable,
 		isPassword:      src.Secure,
 		isRequired:      src.Required,
 		isDataValid:     !src.Invalid,

@@ -448,8 +448,8 @@ func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 		rootSem.ValueText(formatSegmentDraft(cfg.dates, cfg.tokens, timeFromISO(state.committed, cfg.twelve)))
 	}
 	if !p.readOnly && !p.disabled {
-		rootSem.OnSetValue(func(ecx *core.Cx, val string) {
-			c.setWireValue(ecx, cfg, val)
+		rootSem.OnSetValue(func(ecx *core.Cx, val string) bool {
+			return c.setWireValue(ecx, cfg, val)
 		})
 	}
 	return core.WithSemantics(rootSem.Build(), root)
@@ -533,10 +533,12 @@ func (c *timeFieldComp) buildSegment(
 		sem.ValueText(str.emptyDate)
 	}
 	if !p.readOnly && !p.disabled {
-		sem.OnSetValue(func(ecx *core.Cx, raw string) {
-			if number, err := strconv.Atoi(raw); err == nil {
-				c.engine.setPart(ecx, cfg, part, number)
+		sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
+			number, err := strconv.Atoi(raw)
+			if err != nil {
+				return false
 			}
+			return c.engine.setPart(ecx, cfg, part, number)
 		}).OnIncrement(func(ecx *core.Cx) {
 			c.engine.step(ecx, cfg, part, 1)
 		}).OnDecrement(func(ecx *core.Cx) {

@@ -272,6 +272,13 @@ func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
 		ID: "disFlat", Role: "group", Disabled: true, Actions: []string{"press"}, Checked: -1,
 		Children: []*platform.AXNode{child("c", 80)},
 	}
+	// Semantically disabled group advertising "focus" must NOT be flattened.
+	disabledWithFocus := &platform.AXNode{
+		ID: "disFocus", Role: "group", Disabled: true, Actions: []string{"focus"}, Checked: -1,
+	}
+	if shouldFlattenGroup(disabledWithFocus, false) {
+		t.Fatal("disabled group with focus action must not flatten")
+	}
 	container := &platform.AXNode{
 		ID: "box", Role: "group", Label: "Box", X: 10, Y: 10, W: 150, H: 60, Checked: -1,
 		Children: []*platform.AXNode{flattenable, disabledWithActions},

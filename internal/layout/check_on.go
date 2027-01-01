@@ -47,7 +47,7 @@ func (t *Tree) checkGeometryWrite() {
 
 type flexItemCheck struct {
 	hasEagerAutoMin bool
-	eagerAutoMin    float32
+	eagerAutoMin    float64
 }
 
 // verifyLeafMeasurePurity checks that calling Leaf.Measure a second time with
@@ -89,13 +89,14 @@ func (t *Tree) prepareCheckScratch() *Tree {
 	s.activeRoundingScale = t.activeRoundingScale
 	s.physRects = s.physRects[:0]
 	s.physBorders = s.physBorders[:0]
+	s.physEnds = s.physEnds[:0]
 	s.err = nil
 	t.check.pairs = t.check.pairs[:0]
 	t.check.childScratch = t.check.childScratch[:0]
 	return s
 }
 
-func (t *Tree) verifyLeafMeasureFreshMatch(n *node, knownF Size[float32], available Size[AvailableSpace], want Size[float32], known Size[optF32], label string) {
+func (t *Tree) verifyLeafMeasureFreshMatch(n *node, knownF Size[float32], available Size[AvailableSpace], want Size[float64], known Size[optF64], effScale float64, label string) {
 	if t.check.active {
 		return
 	}
@@ -103,36 +104,36 @@ func (t *Tree) verifyLeafMeasureFreshMatch(n *node, knownF Size[float32], availa
 	defer func() { t.check.active = false }()
 	raw := n.leaf.Measure(knownF, available)
 	t.verifyLeafMeasurePurity(n, knownF, available, raw)
-	got := applyLeafKnownAndSanitize(raw, known)
-	if !sizeBitEq(want, got) {
+	got := applyLeafKnownAndSanitize64(raw, known, effScale)
+	if !size64BitEq(want, got) {
 		panic(fmt.Sprintf(
-			"layoutcheck: %s (known=%+v [0x%08x,0x%08x], avail=%+v): cached=%+v [0x%08x,0x%08x], fresh=%+v [0x%08x,0x%08x]",
+			"layoutcheck: %s (known=%+v [0x%08x,0x%08x], avail=%+v): cached=%+v [0x%016x,0x%016x], fresh=%+v [0x%016x,0x%016x]",
 			label,
 			knownF, math.Float32bits(knownF.Width), math.Float32bits(knownF.Height), available,
-			want, math.Float32bits(want.Width), math.Float32bits(want.Height),
-			got, math.Float32bits(got.Width), math.Float32bits(got.Height),
+			want, math.Float64bits(want.Width), math.Float64bits(want.Height),
+			got, math.Float64bits(got.Width), math.Float64bits(got.Height),
 		))
 	}
 }
 
 // verifyLeafMeasureHit verifies that a cached leaf measurement (canonical or
 // exact) matches a fresh non-cached Measure call with the original arguments.
-func (t *Tree) verifyLeafMeasureHit(n *node, knownF Size[float32], available Size[AvailableSpace], cachedOut Size[float32], known Size[optF32], canonical bool) {
+func (t *Tree) verifyLeafMeasureHit(n *node, knownF Size[float32], available Size[AvailableSpace], cachedOut Size[float64], known Size[optF64], effScale float64, canonical bool) {
 	label := "general leaf memo hit mismatch"
 	if canonical {
 		label = "canonical leaf memo hit mismatch"
 	}
-	t.verifyLeafMeasureFreshMatch(n, knownF, available, cachedOut, known, label)
+	t.verifyLeafMeasureFreshMatch(n, knownF, available, cachedOut, known, effScale, label)
 }
 
 // verifyCanonicalLeafMiss verifies that a canonical leaf query whose original
 // arguments differed from the canonical call produces the same output after
 // known-dimension overrides.
-func (t *Tree) verifyCanonicalLeafMiss(n *node, knownF Size[float32], available Size[AvailableSpace], normKnown Size[float32], normAvail Size[AvailableSpace], cachedOut Size[float32], known Size[optF32]) {
+func (t *Tree) verifyCanonicalLeafMiss(n *node, knownF Size[float32], available Size[AvailableSpace], normKnown Size[float32], normAvail Size[AvailableSpace], cachedOut Size[float64], known Size[optF64], effScale float64) {
 	if newMeasureKey(knownF, available) == newMeasureKey(normKnown, normAvail) {
 		return
 	}
-	t.verifyLeafMeasureFreshMatch(n, knownF, available, cachedOut, known, "canonical leaf miss mismatch")
+	t.verifyLeafMeasureFreshMatch(n, knownF, available, cachedOut, known, effScale, "canonical leaf miss mismatch")
 }
 
 // verifyCacheHit recomputes a cache hit from empty caches without mutating t's
@@ -170,7 +171,7 @@ func (t *Tree) verifyCacheHit(id NodeID, inputs *layoutInput, cached layoutOutpu
 // verifyParentSizeNorm recomputes a node whose parentSize was normalized by
 // L3a using the raw unnormalized parentSize in an isolated scratch state
 // and panics if any output bit or PerformLayout descendant layout differs.
-func (t *Tree) verifyParentSizeNorm(id NodeID, inputs *layoutInput, rawParentSize Size[optF32], got layoutOutput) {
+func (t *Tree) verifyParentSizeNorm(id NodeID, inputs *layoutInput, rawParentSize Size[optF64], got layoutOutput) {
 	if t.check.active {
 		return
 	}
@@ -222,13 +223,19 @@ func (t *Tree) verifyDescendantLayouts(checkName, actualLabel, expectedLabel str
 		copyL := s.nodes[p.copy].unrounded
 		origC := t.nodes[p.orig].unroundedCollapsed
 		copyC := s.nodes[p.copy].unroundedCollapsed
-		if !nodeLayoutBitEq(origL, copyL) || origC != copyC {
+		if !nodeLayout64BitEq(&origL, &copyL) || origC != copyC {
 			panic(fmt.Sprintf(
 				"layoutcheck: %s descendant %d (under %d) layout differs (inputs=%+v):\n  %s: collapsed=%v %+v\n  %s:  collapsed=%v %+v",
 				checkName, p.orig, rootID, *inputs, actualLabel, origC, origL, expectedLabel, copyC, copyL,
 			))
 		}
 		if t.activeRoundingScale > 0 {
+			if origEnd, copyEnd := t.physEnd(p.orig), s.physEnd(p.copy); !point64BitEq(origEnd, copyEnd) {
+				panic(fmt.Sprintf(
+					"layoutcheck: %s descendant %d (under %d) physEnd differs (inputs=%+v):\n  %s: %+v\n  %s:  %+v",
+					checkName, p.orig, rootID, *inputs, actualLabel, origEnd, expectedLabel, copyEnd,
+				))
+			}
 			var origB, copyB Rect[int32]
 			if int(p.orig) < len(t.physBorders) {
 				origB = t.physBorders[p.orig]
@@ -273,14 +280,14 @@ func (t *Tree) cloneSubtreeForCheck(s *Tree, orig NodeID) NodeID {
 	cn.cacheGen = s.cacheSeq
 	cn.evictedGen = 0
 	cn.cache.clear()
-	cn.unrounded = nodeLayout{}
+	cn.unrounded = nodeLayout64{}
 	cn.final = nodeLayout{}
 	cn.changed = 0
 	cn.layoutChanged = false
 	cn.subtreeChanged = false
 	cn.unroundedCollapsed = false
 	cn.collapsed = false
-	cn.roundOrigin = Point[float32]{}
+	cn.roundOrigin = Point[float64]{}
 	cn.roundScale = 0
 
 	t.check.pairs = append(t.check.pairs, checkNodePair{orig: orig, copy: copyID})
@@ -308,41 +315,41 @@ func compareVerifiedOutput(checkName, actualLabel, expectedLabel string, id Node
 	case runModeComputeSize:
 		switch inputs.axis {
 		case requestedAxisHorizontal:
-			if !f32BitEq(actual.size.Width, expected.size.Width) {
+			if !f64BitEq(actual.size.Width, expected.size.Width) {
 				panic(fmt.Sprintf(
-					"layoutcheck: %s width mismatch on node %d (inputs=%+v): %s=%v (0x%08x), %s=%v (0x%08x)",
+					"layoutcheck: %s width mismatch on node %d (inputs=%+v): %s=%v (0x%016x), %s=%v (0x%016x)",
 					checkName, id, *inputs,
-					actualLabel, actual.size.Width, math.Float32bits(actual.size.Width),
-					expectedLabel, expected.size.Width, math.Float32bits(expected.size.Width),
+					actualLabel, actual.size.Width, math.Float64bits(actual.size.Width),
+					expectedLabel, expected.size.Width, math.Float64bits(expected.size.Width),
 				))
 			}
 		case requestedAxisVertical:
-			if !f32BitEq(actual.size.Height, expected.size.Height) {
+			if !f64BitEq(actual.size.Height, expected.size.Height) {
 				panic(fmt.Sprintf(
-					"layoutcheck: %s height mismatch on node %d (inputs=%+v): %s=%v (0x%08x), %s=%v (0x%08x)",
+					"layoutcheck: %s height mismatch on node %d (inputs=%+v): %s=%v (0x%016x), %s=%v (0x%016x)",
 					checkName, id, *inputs,
-					actualLabel, actual.size.Height, math.Float32bits(actual.size.Height),
-					expectedLabel, expected.size.Height, math.Float32bits(expected.size.Height),
+					actualLabel, actual.size.Height, math.Float64bits(actual.size.Height),
+					expectedLabel, expected.size.Height, math.Float64bits(expected.size.Height),
 				))
 			}
 		default:
-			if !sizeBitEq(actual.size, expected.size) {
+			if !size64BitEq(actual.size, expected.size) {
 				panic(fmt.Sprintf(
-					"layoutcheck: %s size mismatch on node %d (inputs=%+v): %s=%+v [0x%08x,0x%08x], %s=%+v [0x%08x,0x%08x]",
+					"layoutcheck: %s size mismatch on node %d (inputs=%+v): %s=%+v [0x%016x,0x%016x], %s=%+v [0x%016x,0x%016x]",
 					checkName, id, *inputs,
-					actualLabel, actual.size, math.Float32bits(actual.size.Width), math.Float32bits(actual.size.Height),
-					expectedLabel, expected.size, math.Float32bits(expected.size.Width), math.Float32bits(expected.size.Height),
+					actualLabel, actual.size, math.Float64bits(actual.size.Width), math.Float64bits(actual.size.Height),
+					expectedLabel, expected.size, math.Float64bits(expected.size.Width), math.Float64bits(expected.size.Height),
 				))
 			}
 		}
 	case runModeBaseline:
-		if !sizeBitEq(actual.size, expected.size) || !optBitEq(actual.firstBaseline, expected.firstBaseline) {
+		if !size64BitEq(actual.size, expected.size) || !optBitEq(actual.firstBaseline, expected.firstBaseline) {
 			panic(fmt.Sprintf("layoutcheck: baseline projection mismatch on node %d (inputs=%+v): size=%+v baseline=%v, full size=%+v baseline=%v",
 				id, *inputs, actual.size, actual.firstBaseline, expected.size, expected.firstBaseline))
 		}
 	case runModePerformLayout:
-		if !sizeBitEq(actual.size, expected.size) ||
-			!rectBitEq(actual.scrollableOverflowRect, expected.scrollableOverflowRect) ||
+		if !size64BitEq(actual.size, expected.size) ||
+			!rect64BitEq(actual.scrollableOverflowRect, expected.scrollableOverflowRect) ||
 			!optBitEq(actual.firstBaseline, expected.firstBaseline) {
 			panic(fmt.Sprintf(
 				"layoutcheck: %s final layout mismatch on node %d (inputs=%+v):\n  %s: size=%+v overflow=%+v baseline=%v\n  %s:  size=%+v overflow=%+v baseline=%v",
@@ -356,11 +363,11 @@ func compareVerifiedOutput(checkName, actualLabel, expectedLabel string, id Node
 
 func (t *Tree) measureChildSizeNoSideEffects(
 	id NodeID,
-	known Size[optF32],
-	parentSize Size[optF32],
-	available Size[AvailableSpace],
+	known Size[optF64],
+	parentSize Size[optF64],
+	available Size[availableSpace64],
 	axis absoluteAxis,
-) float32 {
+) float64 {
 	in := layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -377,7 +384,7 @@ func (t *Tree) measureChildSizeNoSideEffects(
 		return out.size.getAbs(axis)
 	}
 
-	var out float32
+	var out float64
 	func() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
@@ -390,28 +397,28 @@ func (t *Tree) measureChildSizeNoSideEffects(
 
 func (t *Tree) recordFlexAutoMinCheck(
 	child *flexItem,
-	childParentSize Size[optF32],
-	crossAxisAvailableSpace AvailableSpace,
-	childKnownDimensions Size[optF32],
-	transferredMaxMain optF32,
-	pbMain float32,
+	childParentSize Size[optF64],
+	crossAxisAvailableSpace availableSpace64,
+	childKnownDimensions Size[optF64],
+	transferredMaxMain optF64,
+	pbMain float64,
 	dir FlexDirection,
 ) {
 	if t.check.active {
 		return
 	}
-	childAvailableSpace := minContentSize.withCross(dir, crossAxisAvailableSpace)
+	childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
 	minContent := t.measureChildSizeNoSideEffects(child.node, childKnownDimensions, childParentSize, childAvailableSpace, dir.mainAxis())
 	clamped := maybeMinF(maybeMinF(minContent, child.size.main(dir)), transferredMaxMain)
-	eagerR := f32Max(clamped, pbMain)
+	eagerR := f64Max(clamped, pbMain)
 
 	if !child.autoMinPending {
-		if !f32BitEq(child.resolvedMinimumMainSize, eagerR) {
+		if !f64BitEq(child.resolvedMinimumMainSize, eagerR) {
 			panic(fmt.Sprintf(
-				"layoutcheck: flex L2 eager auto-min shortcut mismatch on node %d: got=%v (0x%08x), eager=%v (0x%08x)",
+				"layoutcheck: flex L2 eager auto-min shortcut mismatch on node %d: got=%v (0x%016x), eager=%v (0x%016x)",
 				child.node,
-				child.resolvedMinimumMainSize, math.Float32bits(child.resolvedMinimumMainSize),
-				eagerR, math.Float32bits(eagerR),
+				child.resolvedMinimumMainSize, math.Float64bits(child.resolvedMinimumMainSize),
+				eagerR, math.Float64bits(eagerR),
 			))
 		}
 		return
@@ -430,72 +437,72 @@ func (t *Tree) verifyFlexAutoMinResolvedCheck(child *flexItem) {
 	if t.check.active || !child.check.hasEagerAutoMin {
 		return
 	}
-	if !f32BitEq(child.resolvedMinimumMainSize, child.check.eagerAutoMin) {
+	if !f64BitEq(child.resolvedMinimumMainSize, child.check.eagerAutoMin) {
 		panic(fmt.Sprintf(
-			"layoutcheck: flex L2 deferred auto-min mismatch on node %d: deferred=%v (0x%08x), eager=%v (0x%08x)",
+			"layoutcheck: flex L2 deferred auto-min mismatch on node %d: deferred=%v (0x%016x), eager=%v (0x%016x)",
 			child.node,
-			child.resolvedMinimumMainSize, math.Float32bits(child.resolvedMinimumMainSize),
-			child.check.eagerAutoMin, math.Float32bits(child.check.eagerAutoMin),
+			child.resolvedMinimumMainSize, math.Float64bits(child.resolvedMinimumMainSize),
+			child.check.eagerAutoMin, math.Float64bits(child.check.eagerAutoMin),
 		))
 	}
 }
 
-func (t *Tree) verifyFlexHypotheticalMainCheck(child *flexItem, pbMain float32, tMin, transferredMaxMain optF32, got float32) {
+func (t *Tree) verifyFlexHypotheticalMainCheck(child *flexItem, pbMain float64, tMin, transferredMaxMain optF64, got float64) {
 	if t.check.active || !child.check.hasEagerAutoMin {
 		return
 	}
-	eagerMinMain := f32Max(maybeMaxF(child.check.eagerAutoMin, tMin), pbMain)
+	eagerMinMain := f64Max(maybeMaxF(child.check.eagerAutoMin, tMin), pbMain)
 	want := maybeClampF(child.flexBasis, some(eagerMinMain), transferredMaxMain)
-	if !f32BitEq(got, want) {
+	if !f64BitEq(got, want) {
 		panic(fmt.Sprintf(
-			"layoutcheck: flex L2 hypothetical main mismatch on node %d: lazy=%v (0x%08x), eager=%v (0x%08x)",
-			child.node, got, math.Float32bits(got), want, math.Float32bits(want),
+			"layoutcheck: flex L2 hypothetical main mismatch on node %d: lazy=%v (0x%016x), eager=%v (0x%016x)",
+			child.node, got, math.Float64bits(got), want, math.Float64bits(want),
 		))
 	}
 }
 
-func (t *Tree) verifyFlexContainerMinMainCheck(item *flexItem, knownMin optF32, got float32) {
+func (t *Tree) verifyFlexContainerMinMainCheck(item *flexItem, knownMin optF64, got float64) {
 	if t.check.active || !item.check.hasEagerAutoMin {
 		return
 	}
 	eagerR := item.check.eagerAutoMin
-	want := f32Max(knownMin.unwrapOr(eagerR), eagerR)
-	if !f32BitEq(got, want) {
+	want := f64Max(knownMin.unwrapOr(eagerR), eagerR)
+	if !f64BitEq(got, want) {
 		panic(fmt.Sprintf(
-			"layoutcheck: flex L2 container minMainSize mismatch on node %d: lazy=%v (0x%08x), eager=%v (0x%08x)",
-			item.node, got, math.Float32bits(got), want, math.Float32bits(want),
+			"layoutcheck: flex L2 container minMainSize mismatch on node %d: lazy=%v (0x%016x), eager=%v (0x%016x)",
+			item.node, got, math.Float64bits(got), want, math.Float64bits(want),
 		))
 	}
 }
 
-func (t *Tree) verifyFlexContainerBranch1Check(item *flexItem, knownMin, stylePreferred optF32, maxMainSize, marginSum, got float32) {
+func (t *Tree) verifyFlexContainerBranch1Check(item *flexItem, knownMin, stylePreferred optF64, maxMainSize, marginSum, got float64) {
 	if t.check.active || !item.check.hasEagerAutoMin {
 		return
 	}
 	eagerR := item.check.eagerAutoMin
-	eagerMinMain := f32Max(knownMin.unwrapOr(eagerR), eagerR)
-	if !(stylePreferred.isSome() && (maxMainSize <= eagerMinMain || maxMainSize <= float32(stylePreferred))) {
+	eagerMinMain := f64Max(knownMin.unwrapOr(eagerR), eagerR)
+	if !(stylePreferred.isSome() && (maxMainSize <= eagerMinMain || maxMainSize <= float64(stylePreferred))) {
 		panic(fmt.Sprintf(
 			"layoutcheck: flex L2 container branch1 condition mismatch on node %d: maxMain=%v eagerMin=%v preferred=%v",
 			item.node, maxMainSize, eagerMinMain, stylePreferred,
 		))
 	}
-	want := f32Max(f32Min(float32(stylePreferred), maxMainSize), eagerMinMain) + marginSum
-	if !f32BitEq(got, want) {
+	want := f64Max(f64Min(float64(stylePreferred), maxMainSize), eagerMinMain) + marginSum
+	if !f64BitEq(got, want) {
 		panic(fmt.Sprintf(
-			"layoutcheck: flex L2 container branch1 contribution mismatch on node %d: lazy=%v (0x%08x), eager=%v (0x%08x)",
-			item.node, got, math.Float32bits(got), want, math.Float32bits(want),
+			"layoutcheck: flex L2 container branch1 contribution mismatch on node %d: lazy=%v (0x%016x), eager=%v (0x%016x)",
+			item.node, got, math.Float64bits(got), want, math.Float64bits(want),
 		))
 	}
 }
 
-func (t *Tree) verifyFlexContainerSkipCheck(item *flexItem, knownMin, stylePreferred optF32, maxMainSize float32) {
+func (t *Tree) verifyFlexContainerSkipCheck(item *flexItem, knownMin, stylePreferred optF64, maxMainSize float64) {
 	if t.check.active || !item.check.hasEagerAutoMin {
 		return
 	}
 	eagerR := item.check.eagerAutoMin
-	eagerMinMain := f32Max(knownMin.unwrapOr(eagerR), eagerR)
-	if (stylePreferred.isSome() && (maxMainSize <= eagerMinMain || maxMainSize <= float32(stylePreferred))) ||
+	eagerMinMain := f64Max(knownMin.unwrapOr(eagerR), eagerR)
+	if (stylePreferred.isSome() && (maxMainSize <= eagerMinMain || maxMainSize <= float64(stylePreferred))) ||
 		maxMainSize <= eagerMinMain {
 		panic(fmt.Sprintf(
 			"layoutcheck: flex L2 container skip check mismatch on node %d: maxMain=%v eagerMin=%v preferred=%v",
@@ -504,15 +511,15 @@ func (t *Tree) verifyFlexContainerSkipCheck(item *flexItem, knownMin, stylePrefe
 	}
 }
 
-func (t *Tree) verifyFlexResolveClampCheck(child *flexItem, target float32, maxMain optF32, got float32) {
+func (t *Tree) verifyFlexResolveClampCheck(child *flexItem, target float64, maxMain optF64, got float64) {
 	if t.check.active || !child.check.hasEagerAutoMin {
 		return
 	}
-	want := f32Max(maybeClampF(target, some(child.check.eagerAutoMin), maxMain), 0)
-	if !f32BitEq(got, want) {
+	want := f64Max(maybeClampF(target, some(child.check.eagerAutoMin), maxMain), 0)
+	if !f64BitEq(got, want) {
 		panic(fmt.Sprintf(
-			"layoutcheck: flex L2 resolve clamp mismatch on node %d: lazy=%v (0x%08x), eager=%v (0x%08x)",
-			child.node, got, math.Float32bits(got), want, math.Float32bits(want),
+			"layoutcheck: flex L2 resolve clamp mismatch on node %d: lazy=%v (0x%016x), eager=%v (0x%016x)",
+			child.node, got, math.Float64bits(got), want, math.Float64bits(want),
 		))
 	}
 }

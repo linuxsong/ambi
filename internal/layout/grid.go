@@ -4,59 +4,56 @@ package layout
 
 type gridContainerConstants struct {
 	direction          Direction
-	padding, border    Rect[float32]
-	paddingBorderSize  Size[float32]
-	minSize, maxSize   Size[optF32]
-	preferredSize      Size[optF32]
-	scrollbarGutter    Point[float32]
+	padding, border    Rect[float64]
+	paddingBorderSize  Size[float64]
+	minSize, maxSize   Size[optF64]
+	preferredSize      Size[optF64]
+	scrollbarGutter    Point[float64]
 	isScrollContainer  bool
-	contentBoxInset    Rect[float32]
+	contentBoxInset    Rect[float64]
 	alignContent       AlignContent
 	justifyContent     AlignContent
 	alignItems         AlignItems
 	justifyItems       AlignItems
-	availableGridSpace Size[AvailableSpace]
-	outerNodeSize      Size[optF32]
-	innerMinSize       Size[optF32]
-	innerMaxSize       Size[optF32]
-	innerNodeSize      Size[optF32]
+	availableGridSpace Size[availableSpace64]
+	outerNodeSize      Size[optF64]
+	innerMinSize       Size[optF64]
+	innerMaxSize       Size[optF64]
+	innerNodeSize      Size[optF64]
+	// frame holds the edges of the container's border box. It is set once the
+	// container's size is final, before the tracks are aligned.
+	frame boxFrame
 }
 
-func computeGridContainerConstants(style *Style, inputs layoutInput, scale float32) gridContainerConstants {
+func computeGridContainerConstants(style *Style, inputs layoutInput, roundScale float32, effScale float64) gridContainerConstants {
 	direction := style.Direction
 	aspectRatio := style.aspectRatioOpt()
-	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width)
-	border, _ := resolveBorder(style.Border, inputs.parentSize.Width, scale)
+	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width, effScale)
+	border, _ := resolveBorder(style.Border, inputs.parentSize.Width, roundScale)
 	paddingBorder := rectAdd(padding, border)
 	paddingBorderSize := sumAxes(paddingBorder)
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if style.BoxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSize
 	}
 
-	minSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, inputs.parentSize), aspectRatio), optSize(boxSizingAdjustment))
-	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, inputs.parentSize), aspectRatio), optSize(boxSizingAdjustment))
+	minSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, inputs.parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
+	maxSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, inputs.parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 	preferredSize := sizeNone
 	if inputs.sizingMode == sizingModeInherentSize {
-		preferredSize = sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.Size, inputs.parentSize), aspectRatio), optSize(boxSizingAdjustment))
+		preferredSize = sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.Size, inputs.parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 	}
 
-	var scrollbarGutter Point[float32]
+	var scrollbarGutter Point[float64]
 	if style.Overflow.Y == OverflowScroll {
-		scrollbarGutter.X = style.ScrollbarWidth
+		scrollbarGutter.X = float64(style.ScrollbarWidth) * effScale
 	}
 	if style.Overflow.X == OverflowScroll {
-		scrollbarGutter.Y = style.ScrollbarWidth
+		scrollbarGutter.Y = float64(style.ScrollbarWidth) * effScale
 	}
 	isScrollContainer := style.Overflow.X.isScrollContainer() || style.Overflow.Y.isScrollContainer()
 
-	contentBoxInset := paddingBorder
-	contentBoxInset.Bottom += scrollbarGutter.Y
-	if direction.isRTL() {
-		contentBoxInset.Left += scrollbarGutter.X
-	} else {
-		contentBoxInset.Right += scrollbarGutter.X
-	}
+	contentBoxInset := addScrollbars(paddingBorder, scrollbarGutter, direction)
 
 	alignContent := style.AlignContent
 	if alignContent.keyword() == AlignContentNormal {
@@ -68,20 +65,20 @@ func computeGridContainerConstants(style *Style, inputs layoutInput, scale float
 	}
 
 	resolved := sizeOr(inputs.knownDimensions, preferredSize)
-	constrainedAvail := Size[AvailableSpace]{
+	constrainedAvail := Size[availableSpace64]{
 		Width:  inputs.availableSpace.Width.maybeSet(resolved.Width).maybeClamp(minSize.Width, maxSize.Width).maybeMaxF(paddingBorderSize.Width),
 		Height: inputs.availableSpace.Height.maybeSet(resolved.Height).maybeClamp(minSize.Height, maxSize.Height).maybeMaxF(paddingBorderSize.Height),
 	}
-	availGridSpace := Size[AvailableSpace]{
-		Width:  constrainedAvail.Width.mapDefinite(func(v float32) float32 { return v - horizontalAxisSum(contentBoxInset) }),
-		Height: constrainedAvail.Height.mapDefinite(func(v float32) float32 { return v - verticalAxisSum(contentBoxInset) }),
+	availGridSpace := Size[availableSpace64]{
+		Width:  constrainedAvail.Width.mapDefinite(func(v float64) float64 { return v - horizontalAxisSum(contentBoxInset) }),
+		Height: constrainedAvail.Height.mapDefinite(func(v float64) float64 { return v - verticalAxisSum(contentBoxInset) }),
 	}
 
 	outerNodeSize := sizeMaybeMax(sizeMaybeClamp(resolved, minSize, maxSize), optSize(paddingBorderSize))
 	contentInsetSum := sumAxes(contentBoxInset)
 	innerMinSize := sizeMaybeSub(minSize, optSize(contentInsetSum))
 	innerMaxSize := sizeMaybeSub(maxSize, optSize(contentInsetSum))
-	innerNodeSize := Size[optF32]{
+	innerNodeSize := Size[optF64]{
 		Width:  outerNodeSize.Width.maybeSub(some(contentInsetSum.Width)),
 		Height: outerNodeSize.Height.maybeSub(some(contentInsetSum.Height)),
 	}
@@ -111,17 +108,18 @@ func computeGridContainerConstants(style *Style, inputs layoutInput, scale float
 
 func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	style := &t.nodes[node].style
-	c := computeGridContainerConstants(style, inputs, t.activeRoundingScale)
+	effScale := t.effScale()
+	c := computeGridContainerConstants(style, inputs, t.activeRoundingScale, effScale)
 
 	if inputs.runMode == runModeComputeSize {
 		if c.outerNodeSize.Width.isSome() && c.outerNodeSize.Height.isSome() {
-			return outputFromOuterSize(Size[float32]{
-				Width:  float32(c.outerNodeSize.Width),
-				Height: float32(c.outerNodeSize.Height),
+			return outputFromOuterSize(Size[float64]{
+				Width:  float64(c.outerNodeSize.Width),
+				Height: float64(c.outerNodeSize.Height),
 			})
 		}
 		if inputs.axis == requestedAxisHorizontal && c.outerNodeSize.Width.isSome() {
-			return outputFromOuterSize(Size[float32]{Width: float32(c.outerNodeSize.Width)})
+			return outputFromOuterSize(Size[float64]{Width: float64(c.outerNodeSize.Width)})
 		}
 	}
 
@@ -134,14 +132,14 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		optSize(sumAxes(c.contentBoxInset)),
 	)
 
-	strategyFor := func(sz optF32) autoRepeatStrategy {
+	strategyFor := func(sz optF64) autoRepeatStrategy {
 		if sz.isSome() {
 			return autoRepeatMaxDoNotOverflow
 		}
 		return autoRepeatMinDoOverflow
 	}
-	colAutoReps, explicitColCount := computeExplicitGridSizeInAxis(style, autoFitSize.Width, strategyFor(c.outerNodeSize.Width.or(c.maxSize.Width)), absoluteAxisHorizontal)
-	rowAutoReps, explicitRowCount := computeExplicitGridSizeInAxis(style, autoFitSize.Height, strategyFor(c.outerNodeSize.Height.or(c.maxSize.Height)), absoluteAxisVertical)
+	colAutoReps, explicitColCount := computeExplicitGridSizeInAxis(style, autoFitSize.Width, strategyFor(c.outerNodeSize.Width.or(c.maxSize.Width)), absoluteAxisHorizontal, effScale)
+	rowAutoReps, explicitRowCount := computeExplicitGridSizeInAxis(style, autoFitSize.Height, strategyFor(c.outerNodeSize.Height.or(c.maxSize.Height)), absoluteAxisVertical, effScale)
 
 	// 3. Create in-flow grid items and placements.
 	children := t.nodes[node].children
@@ -200,7 +198,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
-	t.trackSizingAlgorithm(
+	columnFill := t.trackSizingAlgorithm(
 		abstractAxisInline,
 		c.innerMinSize.Width,
 		c.innerMaxSize.Width,
@@ -211,34 +209,32 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		columns,
 		rows,
 		items,
-		func(tr *gridTrack, parentSize optF32) optF32 {
-			return tr.maxTrackSizingFunction.definiteValue(parentSize)
-		},
+		trackEstimateMaxDefinite,
 		false,
 	)
 
-	var initialColumnSum float32
+	var initialColumnSum float64
 	for i := range columns {
 		initialColumnSum += columns[i].baseSize
 	}
 	resolvedStyleSize := sizeOr(inputs.knownDimensions, c.preferredSize)
-	borderWidth := func(sum float32) float32 {
-		return f32Max(maybeClampF(resolvedStyleSize.Width.unwrapOr(sum+horizontalAxisSum(c.contentBoxInset)), c.minSize.Width, c.maxSize.Width), c.paddingBorderSize.Width)
+	borderWidth := func(sum float64) float64 {
+		return f64Max(maybeClampF(resolvedStyleSize.Width.unwrapOr(sum+horizontalAxisSum(c.contentBoxInset)), c.minSize.Width, c.maxSize.Width), c.paddingBorderSize.Width)
 	}
 	width := borderWidth(initialColumnSum)
 	if canEarlyReturnGridComputeSize(inputs, c.outerNodeSize, flags, needsBaselineContributions, false) {
-		return outputFromOuterSize(Size[float32]{Width: width})
+		return outputFromOuterSize(Size[float64]{Width: width})
 	}
 
 	// Distributed gaps use the clamped inner width, including a minimum
 	// wider than the sum of the tracks, even on the first row pass.
 	innerNodeSize := c.innerNodeSize
-	innerNodeSize.Width = some(f32Max(0, width-horizontalAxisSum(c.contentBoxInset)))
+	innerNodeSize.Width = some(f64Max(0, width-horizontalAxisSum(c.contentBoxInset)))
 	for i := range items {
 		items[i].hasGridAreaSizeCache = false
 	}
 
-	t.trackSizingAlgorithm(
+	rowFill := t.trackSizingAlgorithm(
 		abstractAxisBlock,
 		c.innerMinSize.Height,
 		c.innerMaxSize.Height,
@@ -249,25 +245,25 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		rows,
 		columns,
 		items,
-		func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
+		trackEstimateBaseSize,
 		needsBaselineContributions,
 	)
 
-	var initialRowSum float32
+	var initialRowSum float64
 	for i := range rows {
 		initialRowSum += rows[i].baseSize
 	}
 
-	containerBorderBox := Size[float32]{
+	containerBorderBox := Size[float64]{
 		Width: width,
-		Height: f32Max(
+		Height: f64Max(
 			maybeClampF(resolvedStyleSize.Height.unwrapOr(initialRowSum+verticalAxisSum(c.contentBoxInset)), c.minSize.Height, c.maxSize.Height),
 			c.paddingBorderSize.Height,
 		),
 	}
-	containerContentBox := Size[float32]{
-		Width:  float32(innerNodeSize.Width),
-		Height: f32Max(0, containerBorderBox.Height-verticalAxisSum(c.contentBoxInset)),
+	containerContentBox := Size[float64]{
+		Width:  float64(innerNodeSize.Width),
+		Height: f64Max(0, containerBorderBox.Height-verticalAxisSum(c.contentBoxInset)),
 	}
 
 	if canEarlyReturnGridComputeSize(inputs, c.outerNodeSize, flags, needsBaselineContributions, true) {
@@ -292,8 +288,8 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			if !it.crossesIntrinsicColumn {
 				continue
 			}
-			area := it.gridAreaSize(abstractAxisInline, columns, rows, innerNodeSize, func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) })
-			avail := Size[optF32]{Width: none, Height: area.Height}
+			area := it.gridAreaSize(abstractAxisInline, columns, rows, innerNodeSize, trackEstimateBaseSize, effScale)
+			avail := Size[optF64]{Width: none, Height: area.Height}
 			newMinContent := it.minContentContribution(abstractAxisInline, t, area, avail)
 			if !optEq(some(newMinContent), it.minContentContributionCache.Width) {
 				intrinsicColChanged = true
@@ -310,7 +306,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisInline)
 		}
-		t.trackSizingAlgorithm(
+		columnFill = t.trackSizingAlgorithm(
 			abstractAxisInline,
 			c.innerMinSize.Width,
 			c.innerMaxSize.Width,
@@ -321,18 +317,18 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			columns,
 			rows,
 			items,
-			func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
+			trackEstimateBaseSize,
 			false,
 		)
 		// Account for the new distributed gutter as well as the column
 		// widths before asking for intrinsic baseline contributions again.
 		if intrinsicColChanged && !flags.hasPercentageCol {
-			var finalColSum float32
+			var finalColSum float64
 			for i := range columns {
 				finalColSum += columns[i].baseSize
 			}
 			containerBorderBox.Width = borderWidth(finalColSum)
-			containerContentBox.Width = f32Max(0, containerBorderBox.Width-horizontalAxisSum(c.contentBoxInset))
+			containerContentBox.Width = f64Max(0, containerBorderBox.Width-horizontalAxisSum(c.contentBoxInset))
 			innerNodeSize.Width = some(containerContentBox.Width)
 		}
 		// A different first baseline can change the row contribution
@@ -346,8 +342,8 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				if !it.crossesIntrinsicRow {
 					continue
 				}
-				area := it.gridAreaSize(abstractAxisBlock, rows, columns, innerNodeSize, func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) })
-				avail := Size[optF32]{Width: area.Width, Height: none}
+				area := it.gridAreaSize(abstractAxisBlock, rows, columns, innerNodeSize, trackEstimateBaseSize, effScale)
+				avail := Size[optF64]{Width: area.Width, Height: none}
 				newMinContent := it.minContentContribution(abstractAxisBlock, t, area, avail)
 				if !optEq(some(newMinContent), it.minContentContributionCache.Height) {
 					intrinsicRowChanged = true
@@ -361,7 +357,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisBlock)
 		}
-		t.trackSizingAlgorithm(
+		rowFill = t.trackSizingAlgorithm(
 			abstractAxisBlock,
 			c.innerMinSize.Height,
 			c.innerMaxSize.Height,
@@ -372,21 +368,21 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			rows,
 			columns,
 			items,
-			func(tr *gridTrack, _ optF32) optF32 { return some(tr.baseSize) },
+			trackEstimateBaseSize,
 			needsBaselineContributions,
 		)
 	}
 
 	if intrinsicRowChanged && !flags.hasPercentageRow {
-		var finalRowSum float32
+		var finalRowSum float64
 		for i := range rows {
 			finalRowSum += rows[i].baseSize
 		}
-		containerBorderBox.Height = f32Max(
+		containerBorderBox.Height = f64Max(
 			maybeClampF(resolvedStyleSize.Height.unwrapOr(finalRowSum+verticalAxisSum(c.contentBoxInset)), c.minSize.Height, c.maxSize.Height),
 			c.paddingBorderSize.Height,
 		)
-		containerContentBox.Height = f32Max(0, containerBorderBox.Height-verticalAxisSum(c.contentBoxInset))
+		containerContentBox.Height = f64Max(0, containerBorderBox.Height-verticalAxisSum(c.contentBoxInset))
 	}
 
 	if inputs.runMode == runModeComputeSize {
@@ -394,26 +390,21 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	}
 
 	// 8. Track Alignment.
-	inlineWithoutScrollbar := f32Max(containerBorderBox.Width-c.paddingBorderSize.Width, 0)
-	inlineScrollbarForAlign := f32Min(c.scrollbarGutter.X, inlineWithoutScrollbar)
-	colPadding := line[float32]{start: c.padding.Left, end: c.padding.Right}
-	if c.direction.isRTL() {
-		colPadding.start += inlineScrollbarForAlign
-	} else {
-		colPadding.end += inlineScrollbarForAlign
-	}
+	c.frame = newBoxFrame(containerBorderBox, c.border, scrollbarInset(c.scrollbarGutter, c.direction), c.padding)
 	alignTracks(
 		containerContentBox.Width,
-		colPadding,
-		line[float32]{start: c.border.Left, end: c.border.Right},
+		horizontalAxisSum(c.contentBoxInset),
+		columnFill,
+		&c.frame.x,
 		columns,
 		c.justifyContent,
 		c.direction.isRTL(),
 	)
 	alignTracks(
 		containerContentBox.Height,
-		line[float32]{start: c.padding.Top, end: c.padding.Bottom},
-		line[float32]{start: c.border.Top, end: c.border.Bottom},
+		verticalAxisSum(c.contentBoxInset),
+		rowFill,
+		&c.frame.y,
 		rows,
 		c.alignContent,
 		false,
@@ -423,15 +414,15 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	// Only the first row's baseline group can affect a summary. Use the
 	// actual areas for those queries as well as for final child layouts.
 	baselineItem := gridBaselineItem(items)
-	var baselineY, baseline float32
-	var itemOverflowRect Rect[float32]
+	var baselineY, baseline float64
+	var itemOverflowRect Rect[float64]
 	for idx := range items {
 		it := &items[idx]
 		if inputs.runMode == runModeBaseline && it != baselineItem &&
 			(it.rowIndexes.start != baselineItem.rowIndexes.start || !it.participatesInBaselineAlignment()) {
 			continue
 		}
-		var left, right float32
+		var left, right float64
 		if c.direction.isRTL() {
 			left = columns[int(it.columnIndexes.end)-1].offset
 			right = columns[int(it.columnIndexes.start)].offset
@@ -439,13 +430,13 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			left = columns[int(it.columnIndexes.start)+1].offset
 			right = columns[int(it.columnIndexes.end)].offset
 		}
-		gridArea := Rect[float32]{
+		gridArea := Rect[float64]{
 			Top:    rows[int(it.rowIndexes.start)+1].offset,
 			Bottom: rows[int(it.rowIndexes.end)].offset,
 			Left:   left,
 			Right:  right,
 		}
-		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, c.direction)
+		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, &c)
 		if it == baselineItem {
 			baselineY, baseline = box.location.Y, base
 		}
@@ -455,7 +446,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				t.gridPending = append(t.gridPending, box)
 			}
 		} else if inputs.runMode == runModePerformLayout {
-			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
+			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, &box, &c, containerBorderBox.Width, rows))
 		}
 	}
 	// The final shim moves each box once, without reducing the area used
@@ -465,9 +456,12 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		leaders := t.getGridItemIdxs(len(rows))
 		resolveGridShims(items, leaders)
 		t.putGridItemIdxs(leaders)
-		for _, box := range t.gridPending[pendingStart:] {
+		pending := t.gridPending[pendingStart:]
+		for i := range pending {
+			box := &pending[i]
 			it := &items[box.order]
 			box.location.Y += it.baselineShim
+			it.end.Y += it.baselineShim
 			box.margin.Top += it.baselineShim
 			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
 		}
@@ -477,7 +471,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		gridContainerBaseline = some(baselineY + baselineItem.baselineShim + baseline)
 	}
 	if inputs.runMode == runModeBaseline {
-		return outputFromSizes(containerBorderBox, Rect[float32]{}, gridContainerBaseline)
+		return outputFromSizes(containerBorderBox, Rect[float64]{}, gridContainerBaseline)
 	}
 
 	// Position hidden children and collect out-of-flow candidates.
@@ -491,9 +485,10 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		}
 		cs := &t.nodes[child].style
 		if cs.Display == DisplayNone {
-			t.setUnroundedLayout(child, layoutWithOrder(order))
+			hiddenLayout := layoutWithOrder64(order)
+			t.setUnroundedLayout(child, &hiddenLayout, Point[float64]{})
 			t.setPhysBorder(child, Rect[int32]{})
-			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize, sizingModeInherentSize)
+			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
 			order++
 			continue
 		}
@@ -508,16 +503,14 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				rows,
 				columns,
 				c.direction,
-				c.border,
-				c.scrollbarGutter,
-				containerBorderBox,
+				&c.frame,
 			)
 			oofCandidates = append(oofCandidates, oofCandidate{
 				node:  child,
 				order: order,
 				staticPosition: Point[axisStaticPosition]{
-					X: staticPositionFromAlignment(justifySelf, line[float32]{start: area.Left, end: area.Right}, c.direction.isRTL()),
-					Y: staticPositionFromAlignment(alignSelf, line[float32]{start: area.Top, end: area.Bottom}, false),
+					X: staticPositionFromAlignment(justifySelf, line[float64]{start: area.Left, end: area.Right}, c.direction.isRTL()),
+					Y: staticPositionFromAlignment(alignSelf, line[float64]{start: area.Top, end: area.Bottom}, false),
 				},
 			})
 			order++
@@ -531,15 +524,12 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		absInset.Right += c.scrollbarGutter.X
 	}
 	absInset.Bottom += c.scrollbarGutter.Y
-	oofArea := oofPositioningArea{
-		size:   sizeSub(containerBorderBox, sumAxes(absInset)),
-		offset: Point[float32]{X: absInset.Left, Y: absInset.Top},
-	}
+	oofArea := newOOFPositioningArea(sizeSub(containerBorderBox, sumAxes(absInset)), &c.frame)
 
 	var gridInfo *gridOOFInfo
 	if len(oofCandidates) > 0 {
 		gridInfo = t.getGridOOFInfo()
-		gridInfo.populate(finalRowCounts, rows, finalColCounts, columns)
+		gridInfo.populate(finalRowCounts, rows, finalColCounts, columns, c.direction)
 	}
 
 	overflowRect := itemOverflowRect
@@ -600,7 +590,7 @@ func inspectGridPassFlags(columns, rows []gridTrack, items []gridItem) gridPassF
 // PerformLayout on the requested axis.
 func canEarlyReturnGridComputeSize(
 	inputs layoutInput,
-	outerNodeSize Size[optF32],
+	outerNodeSize Size[optF64],
 	flags gridPassFlags,
 	needsBaselineContributions bool,
 	afterRows bool,
@@ -659,10 +649,10 @@ func resolveStaticPositionGridArea(
 	finalRowCounts, finalColCounts trackCounts,
 	rows, columns []gridTrack,
 	direction Direction,
-	border Rect[float32],
-	scrollbarGutter Point[float32],
-	containerBorderBox Size[float32],
-) Rect[float32] {
+	frame *boxFrame,
+) Rect[float64] {
+	// Auto lines are the edges of the padding box without its scrollbars.
+	edgesX, edgesY := frame.x.scrollport(), frame.y.scrollport()
 	colIdx := func(l optOZLine) (int, bool) {
 		if !l.ok {
 			return 0, false
@@ -679,13 +669,13 @@ func resolveStaticPositionGridArea(
 	cols := resolveAbsolutelyPositionedGridTracks(lineIntoOriginZero(childStyle.GridColumn, finalColCounts.explicit))
 	rowLines := resolveAbsolutelyPositionedGridTracks(lineIntoOriginZero(childStyle.GridRow, finalRowCounts.explicit))
 
-	lineAsStartEdge := func(tracks []gridTrack, index int) float32 {
+	lineAsStartEdge := func(tracks []gridTrack, index int) float64 {
 		if index+1 < len(tracks) {
 			return tracks[index+1].offset
 		}
 		return tracks[index].offset
 	}
-	lineAsEndEdge := func(tracks []gridTrack, index int) float32 {
+	lineAsEndEdge := func(tracks []gridTrack, index int) float64 {
 		if index == 0 {
 			if len(tracks) > 1 {
 				return tracks[1].offset
@@ -694,7 +684,7 @@ func resolveStaticPositionGridArea(
 		}
 		return tracks[index].offset
 	}
-	rtlLineAsStartEdge := func(tracks []gridTrack, index int) float32 {
+	rtlLineAsStartEdge := func(tracks []gridTrack, index int) float64 {
 		if len(tracks) > index+1 {
 			return tracks[index].offset
 		}
@@ -703,51 +693,51 @@ func resolveStaticPositionGridArea(
 		}
 		return tracks[index-1].offset
 	}
-	rtlLineAsEndEdge := func(tracks []gridTrack, index int) float32 {
+	rtlLineAsEndEdge := func(tracks []gridTrack, index int) float64 {
 		if index == 0 {
 			return tracks[0].offset
 		}
 		return tracks[index-1].offset
 	}
 
-	var left, right float32
+	var left, right float64
 	if direction.isRTL() {
 		if i, ok := colIdx(cols.end); ok {
 			left = rtlLineAsEndEdge(columns, i)
 		} else {
-			left = border.Left + scrollbarGutter.X
+			left = edgesX.start
 		}
 		if i, ok := colIdx(cols.start); ok {
 			right = rtlLineAsStartEdge(columns, i)
 		} else {
-			right = containerBorderBox.Width - border.Right
+			right = edgesX.end
 		}
 	} else {
 		if i, ok := colIdx(cols.start); ok {
 			left = lineAsStartEdge(columns, i)
 		} else {
-			left = border.Left
+			left = edgesX.start
 		}
 		if i, ok := colIdx(cols.end); ok {
 			right = lineAsEndEdge(columns, i)
 		} else {
-			right = containerBorderBox.Width - border.Right - scrollbarGutter.X
+			right = edgesX.end
 		}
 	}
 
-	var top, bottom float32
+	var top, bottom float64
 	if i, ok := rowIdx(rowLines.start); ok {
 		top = lineAsStartEdge(rows, i)
 	} else {
-		top = border.Top
+		top = edgesY.start
 	}
 	if i, ok := rowIdx(rowLines.end); ok {
 		bottom = lineAsEndEdge(rows, i)
 	} else {
-		bottom = containerBorderBox.Height - border.Bottom - scrollbarGutter.Y
+		bottom = edgesY.end
 	}
 
-	return Rect[float32]{Left: left, Right: right, Top: top, Bottom: bottom}
+	return Rect[float64]{Left: left, Right: right, Top: top, Bottom: bottom}
 }
 
 type trackRange struct {
@@ -756,12 +746,19 @@ type trackRange struct {
 
 type gridTracksOOFInfo struct {
 	counts          trackCounts
-	positions       []line[float32]
+	positions       []line[float64]
 	collapsedTracks []trackRange
-	emptyAxisLine   optF32
+	emptyAxisLine   optF64
 }
 
-func (g *gridTracksOOFInfo) populate(counts trackCounts, tracks []gridTrack) {
+// populate records the tracks' edges. A track ends where the gutter after it
+// starts, which is the line in-flow items use; the gutters are on both sides
+// of every track, and the physically next one comes first if isReversed.
+func (g *gridTracksOOFInfo) populate(counts trackCounts, tracks []gridTrack, isReversed bool) {
+	next := 1
+	if isReversed {
+		next = -1
+	}
 	g.counts = counts
 	g.positions = g.positions[:0]
 	g.collapsedTracks = g.collapsedTracks[:0]
@@ -778,7 +775,7 @@ func (g *gridTracksOOFInfo) populate(counts trackCounts, tracks []gridTrack) {
 				g.collapsedTracks = append(g.collapsedTracks, trackRange{start: idx, end: idx + 1})
 			}
 		}
-		g.positions = append(g.positions, line[float32]{start: tr.offset, end: tr.offset + tr.baseSize})
+		g.positions = append(g.positions, line[float64]{start: tr.offset, end: tracks[i+next].offset})
 	}
 	g.emptyAxisLine = none
 	if len(g.positions) == 0 && len(tracks) > 0 {
@@ -786,7 +783,7 @@ func (g *gridTracksOOFInfo) populate(counts trackCounts, tracks []gridTrack) {
 	}
 }
 
-func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed bool) float32 {
+func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed bool) float64 {
 	// Find collapsed range containing index (collapsedTracks is sorted and disjoint).
 	lo, hi := 0, len(g.collapsedTracks)
 	for lo < hi {
@@ -818,9 +815,9 @@ func (g *gridTracksOOFInfo) absoluteTrackEdge(index int, isStart, isReversed boo
 
 func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 	placement Line[GridPlacement],
-	paddingStart, paddingEnd float32,
+	paddingStart, paddingEnd float64,
 	isReversed bool,
-) line[float32] {
+) line[float64] {
 	minLine := -int16(g.counts.negativeImplicit)
 	maxLine := int16(g.counts.explicit + g.counts.positiveImplicit)
 
@@ -836,7 +833,7 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 		return idx / 2, true
 	}
 
-	var startPos float32
+	var startPos float64
 	if idx, ok := mapIndex(oz.start); ok {
 		switch {
 		case idx < len(g.positions):
@@ -849,7 +846,7 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 				startPos = last.end
 			}
 		case g.emptyAxisLine.isSome():
-			startPos = float32(g.emptyAxisLine)
+			startPos = float64(g.emptyAxisLine)
 		default:
 			if isReversed {
 				startPos = paddingEnd
@@ -865,7 +862,7 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 		}
 	}
 
-	var endPos float32
+	var endPos float64
 	if rawIdx, ok := mapIndex(oz.end); ok {
 		switch {
 		case rawIdx > 0 && rawIdx-1 < len(g.positions):
@@ -878,7 +875,7 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 				endPos = first.start
 			}
 		case g.emptyAxisLine.isSome():
-			endPos = float32(g.emptyAxisLine)
+			endPos = float64(g.emptyAxisLine)
 		default:
 			if isReversed {
 				endPos = paddingStart
@@ -895,9 +892,9 @@ func (g *gridTracksOOFInfo) resolveAbsoluteGridAxis(
 	}
 
 	if isReversed {
-		return line[float32]{start: f32Min(startPos, endPos), end: startPos}
+		return line[float64]{start: f64Min(startPos, endPos), end: startPos}
 	}
-	return line[float32]{start: startPos, end: f32Max(startPos, endPos)}
+	return line[float64]{start: startPos, end: f64Max(startPos, endPos)}
 }
 
 // gridOOFInfo holds transient resolved track coordinates used by the OOF pass
@@ -906,17 +903,17 @@ type gridOOFInfo struct {
 	rows, columns gridTracksOOFInfo
 }
 
-func (g *gridOOFInfo) populate(rowCounts trackCounts, rows []gridTrack, colCounts trackCounts, columns []gridTrack) {
-	g.rows.populate(rowCounts, rows)
-	g.columns.populate(colCounts, columns)
+func (g *gridOOFInfo) populate(rowCounts trackCounts, rows []gridTrack, colCounts trackCounts, columns []gridTrack, direction Direction) {
+	g.rows.populate(rowCounts, rows, false)
+	g.columns.populate(colCounts, columns, direction.isRTL())
 }
 
 func (g *gridOOFInfo) resolveAbsoluteGridArea(
 	gridRow, gridColumn Line[GridPlacement],
 	direction Direction,
-	paddingBox Rect[float32],
-) Rect[float32] {
+	paddingBox Rect[float64],
+) Rect[float64] {
 	cols := g.columns.resolveAbsoluteGridAxis(gridColumn, paddingBox.Left, paddingBox.Right, direction.isRTL())
 	rowLines := g.rows.resolveAbsoluteGridAxis(gridRow, paddingBox.Top, paddingBox.Bottom, false)
-	return Rect[float32]{Left: cols.start, Right: cols.end, Top: rowLines.start, Bottom: rowLines.end}
+	return Rect[float64]{Left: cols.start, Right: cols.end, Top: rowLines.start, Bottom: rowLines.end}
 }

@@ -56,6 +56,30 @@ type EditEndEvent struct {
 	Changed bool
 }
 
+// ControlledTextMode selects how EditableText synchronizes EditableTextSpec.Controlled
+// into EditableTextSpec.State.
+type ControlledTextMode uint8
+
+const (
+	// ControlledTextNone disables controlled synchronization (default zero value).
+	ControlledTextNone ControlledTextMode = iota
+	// ControlledTextStrict converges State to Controlled.Text on every frame whenever
+	// State's text or strict-edit baseline diverges from Controlled.Text.
+	ControlledTextStrict
+	// ControlledTextExternal synchronizes Controlled.Text on initial controlled mount
+	// (or state swap) and whenever Controlled.Text or Controlled.Epoch changes from
+	// the last committed controlled snapshot, preserving intermediate user edits.
+	ControlledTextExternal
+)
+
+// ControlledText declares controlled text synchronization for an EditableText.
+// Its zero value leaves the field uncontrolled with zero overhead.
+type ControlledText struct {
+	Mode  ControlledTextMode
+	Text  string
+	Epoch uint64
+}
+
 // EditableTextSpec configures an EditableText element.
 type EditableTextSpec struct {
 	State             *TextFieldState
@@ -72,6 +96,7 @@ type EditableTextSpec struct {
 	OnSubmit          func(cx *Cx)
 	OnEditEnd         func(cx *Cx, ev EditEndEvent)
 	OnPaste           func(cx *Cx, ev PasteEvent) bool
+	Controlled        ControlledText
 }
 
 // EditableTextElement describes an editable text leaf node backed by *TextFieldState.
@@ -289,12 +314,16 @@ type editablePreferredX struct {
 	env      textLayoutEnvSig
 }
 
-// editableCold stores layout caches and scroll projection for a kindEditableText
-// node without duplicating text or selection values from TextFieldState.
+// editableCold stores editable layout caches and unpublished frame state.
 type editableCold struct {
-	state          *TextFieldState
-	committedState *TextFieldState
-	spec           EditableTextSpec
+	state             *TextFieldState
+	committedState    *TextFieldState
+	spec              EditableTextSpec
+	controlledTracked bool
+	controlledState   *TextFieldState
+	lastControlled    ControlledText
+	strictBase        strictFrameBaseline
+	proj              editableFrameProjection
 
 	fontSize         float32
 	lineHeight       float32
@@ -484,12 +513,13 @@ func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale flo
 	if fonts == nil || ec.state == nil {
 		return nil
 	}
+	v := ec.frameDocView()
 	scale = normalizeScale(scale)
 	key := ec.makeLayoutKey(scale, 0, rtl, false, env)
-	if ec.para != nil && ec.layoutTextRev == ec.state.textRev && ec.layoutKey == key {
+	if ec.para != nil && ec.layoutTextRev == v.textRev && ec.layoutKey == key {
 		return ec.para
 	}
-	proj, breakMap := projectSingleLine(ec.state.text)
+	proj, breakMap := projectSingleLine(v.text)
 	st := ec.buildTextStyle(scale, rtl, env)
 	opt := text.LayoutOptions{
 		MaxWidth:            0,
@@ -500,7 +530,7 @@ func (ec *editableCold) ensureSingleLineLayout(fonts *text.FontSystem, scale flo
 	ec.para = fonts.Layout(proj, st, opt)
 	ec.blocks = nil
 	ec.breakMap = breakMap
-	ec.layoutTextRev = ec.state.textRev
+	ec.layoutTextRev = v.textRev
 	ec.layoutKey = key
 	ec.resolved = false
 	return ec.para
@@ -526,21 +556,24 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 	if fonts == nil || ec.state == nil {
 		return nil
 	}
+	v := ec.frameDocView()
 	scale = normalizeScale(scale)
 	if !(maxWidthPx > 0) || !isFinite(maxWidthPx) {
 		maxWidthPx = 0
 	}
 	key := ec.makeLayoutKey(scale, maxWidthPx, rtl, true, env)
 	if ec.blocks != nil && ec.layoutKey == key {
-		if ec.layoutTextRev == ec.state.textRev {
+		if ec.layoutTextRev == v.textRev {
 			return ec.blocks
 		}
-		if diffs, count, ok := ec.state.diffsSince(ec.layoutTextRev); ok && count > 0 {
-			start, oldEnd, newEnd := foldEditDiffs(diffs[:count])
-			ec.blocks.Update(ec.state.text, nil, start, oldEnd, newEnd)
-			ec.layoutTextRev = ec.state.textRev
-			ec.resolved = false
-			return ec.blocks
+		if !v.projected {
+			if diffs, count, ok := ec.state.diffsSince(ec.layoutTextRev); ok && count > 0 {
+				start, oldEnd, newEnd := foldEditDiffs(diffs[:count])
+				ec.blocks.Update(v.text, nil, start, oldEnd, newEnd)
+				ec.layoutTextRev = v.textRev
+				ec.resolved = false
+				return ec.blocks
+			}
 		}
 	}
 	st := ec.buildTextStyle(scale, rtl, env)
@@ -550,20 +583,20 @@ func (ec *editableCold) ensureMultiLineLayout(fonts *text.FontSystem, maxWidthPx
 		LineHeight: ec.lineHeightPx(scale, env),
 	}
 	if ec.blocks != nil {
-		ec.blocks.Reset(ec.state.text, nil, st, opt)
+		ec.blocks.Reset(v.text, nil, st, opt)
 	} else {
-		ec.blocks = fonts.NewBlocks(ec.state.text, nil, st, opt)
+		ec.blocks = fonts.NewBlocks(v.text, nil, st, opt)
 	}
 	ec.para = nil
 	ec.breakMap = nil
-	ec.layoutTextRev = ec.state.textRev
+	ec.layoutTextRev = v.textRev
 	ec.layoutKey = key
 	ec.resolved = false
 	return ec.blocks
 }
 
 func (ec *editableCold) ensurePlaceholderLayout(fonts *text.FontSystem, maxWidthPx, scale float32, rtl, preeditActive bool, env textLayoutEnvSig) *text.Paragraph {
-	if fonts == nil || ec.state == nil || ec.state.text != "" || preeditActive || ec.spec.Placeholder == "" {
+	if fonts == nil || ec.state == nil || ec.frameDocView().text != "" || preeditActive || ec.spec.Placeholder == "" {
 		ec.placeholderPara = nil
 		ec.placeholderText = ""
 		ec.placeholderKey = editableLayoutKey{}
@@ -673,7 +706,7 @@ func (l *editableLeaf) measureSingleLine(ec *editableCold, known layout.Size[flo
 		w = float32(math.Ceil(float64(para.Width / scale)))
 		h = float32(math.Ceil(float64(para.Height / scale)))
 	}
-	if ec.state.text == "" {
+	if ec.frameDocView().text == "" {
 		w = 0
 		if h == 0 {
 			h = float32(math.Ceil(float64(lineH)))
@@ -714,7 +747,7 @@ func (l *editableLeaf) measureMultiLine(ec *editableCold, known layout.Size[floa
 	if blocks != nil {
 		w = float32(math.Ceil(float64(blocks.Width() / scale)))
 		rows = blocks.LineCount()
-		if _, _, virtual := blocks.LineOf(len(ec.state.text), text.AffinityStrong); virtual {
+		if _, _, virtual := blocks.LineOf(len(ec.frameDocView().text), text.AffinityStrong); virtual {
 			rows++
 		}
 		if blh := blocks.LineHeight(); blh > 0 {
@@ -996,6 +1029,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		ec.resolvedSig = editableResolvedSig{}
 		return
 	}
+	v := ec.frameDocView()
 	scale = normalizeScale(scale)
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
@@ -1004,7 +1038,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	multi := ec.effectiveMultiLine()
 	comp := p.activeIMEView(n)
 	preeditActive := comp.active
-	hasPlaceholder := ec.state.text == "" && !preeditActive && ec.spec.Placeholder != ""
+	hasPlaceholder := v.text == "" && !preeditActive && ec.spec.Placeholder != ""
 	maxWidthPx := float32(0)
 	if multi {
 		maxWidthPx = editableWrapWidthPx(contentRect.Width, scale)
@@ -1016,9 +1050,9 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 	wantKey := ec.makeLayoutKey(scale, maxWidthPx, rtl, multi, env)
 	sig := editableResolvedSig{
 		state:               ec.state,
-		textRev:             ec.state.textRev,
-		sel:                 ec.state.sel,
-		aff:                 ec.state.affinity,
+		textRev:             v.textRev,
+		sel:                 v.sel,
+		aff:                 v.aff,
 		activeFocus:         activeFocus,
 		contentW:            contentRect.Width,
 		contentH:            contentRect.Height,
@@ -1039,7 +1073,7 @@ func (p *framePipeline) resolveSingleEditable(n *RenderNode, scale float32) {
 		preeditHasSelection: comp.hasSelection,
 		env:                 env,
 	}
-	layoutFresh := ec.layoutTextRev == ec.state.textRev && ec.layoutKey == wantKey &&
+	layoutFresh := ec.layoutTextRev == v.textRev && ec.layoutKey == wantKey &&
 		((multi && ec.blocks != nil) || (!multi && ec.para != nil))
 	placeholderFresh := (!hasPlaceholder && ec.placeholderPara == nil) ||
 		(hasPlaceholder && ec.placeholderPara != nil && ec.placeholderText == ec.spec.Placeholder && ec.placeholderKey == wantKey)
@@ -1081,15 +1115,16 @@ func (p *framePipeline) resolveSingleLineEditable(
 	rtl, activeFocus, hidden bool,
 	env textLayoutEnvSig,
 ) {
+	v := ec.frameDocView()
 	para := ec.ensureSingleLineLayout(p.fonts, scale, rtl, env)
 	if !comp.active {
 		ec.preedit = nil
 		if para != nil && len(para.Lines) > 0 {
-			projFocus := origToProjOffset(ec.state.sel.Focus, ec.breakMap)
+			projFocus := origToProjOffset(v.sel.Focus, ec.breakMap)
 			_, ec.frameScrollX = computeSingleLineScrollX(
 				&para.Lines[0],
 				projFocus,
-				ec.state.affinity,
+				v.aff,
 				ec.committedScrollX,
 				contentRect,
 				scale,
@@ -1117,7 +1152,7 @@ func (p *framePipeline) resolveSingleLineEditable(
 		pe.committedScrollX = ec.committedScrollX
 	}
 	if !pe.matches(ec.state, comp, wantKey, false) {
-		doc := composeIMEText(ec.state.text, ec.state.sel, comp.text)
+		doc := composeIMEText(v.text, v.sel, comp.text)
 		proj, bm := projectSingleLine(doc)
 		st := ec.buildTextStyle(scale, rtl, env)
 		opt := text.LayoutOptions{
@@ -1127,8 +1162,8 @@ func (p *framePipeline) resolveSingleLineEditable(
 			LineHeight:          ec.lineHeightPx(scale, env),
 		}
 		pe.doc = doc
-		pe.baseRev = ec.state.textRev
-		pe.baseSel = ec.state.sel
+		pe.baseRev = v.textRev
+		pe.baseSel = v.sel
 		pe.preeditRev = comp.rev
 		pe.layoutKey = wantKey
 		pe.para = p.fonts.Layout(proj, st, opt)
@@ -1136,7 +1171,7 @@ func (p *framePipeline) resolveSingleLineEditable(
 		pe.blocks = nil
 	}
 	if pe.para != nil && len(pe.para.Lines) > 0 {
-		caretOff := ec.state.sel.Range().Start + comp.selEnd
+		caretOff := v.sel.Range().Start + comp.selEnd
 		projFocus := origToProjOffset(caretOff, pe.breakMap)
 		_, pe.frameScrollX = computeSingleLineScrollX(
 			&pe.para.Lines[0],
@@ -1206,7 +1241,7 @@ func (p *framePipeline) resolveMultiLinePreedit(
 
 // commitEditableFrames is the sole publisher of editableCold.committedScrollX
 // and clears treeStore.editableNeedsResolve unconditionally on non-verify frames.
-func (p *framePipeline) commitEditableFrames() {
+func (p *framePipeline) commitEditableFrames(skipPaint bool) {
 	if p == nil || p.verifyOnly || p.tree == nil {
 		return
 	}
@@ -1220,6 +1255,7 @@ func (p *framePipeline) commitEditableFrames() {
 			continue
 		}
 		ec := n.cold.editable
+		p.commitEditableProjection(ec, entry, skipPaint)
 		ec.committedScrollX = ec.frameScrollX
 		if ec.preedit != nil {
 			ec.preedit.committedScrollX = ec.preedit.frameScrollX
@@ -1321,8 +1357,9 @@ func emptyEditableCaretX(contentRect Rect, align Align, para *text.Paragraph, fa
 }
 
 func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCold, comp imeCompView, contentRect Rect, scale, invScale float32, focused bool) {
+	v := ec.frameDocView()
 	preeditActive := comp.active && ec.preedit != nil && ec.preedit.para != nil && len(ec.preedit.para.Lines) > 0
-	if ec.state.text == "" && !preeditActive {
+	if v.text == "" && !preeditActive {
 		if ec.placeholderPara != nil {
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, contentRect.Y, max(0, contentRect.Width-1), ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
@@ -1356,8 +1393,8 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 	lineH := line.Height * invScale
 	if preeditActive {
 		paintSingleLinePreeditHighlights(sc, ec, comp, line, breakMap, originX, topY, lineH, invScale)
-	} else if !ec.state.sel.Collapsed() && ec.selectionColor.A > 0 {
-		rng := ec.state.sel.Range()
+	} else if !v.sel.Collapsed() && ec.selectionColor.A > 0 {
+		rng := v.sel.Range()
 		ps := origToProjOffset(rng.Start, breakMap)
 		pe := origToProjOffset(rng.End, breakMap)
 		paintLineRangeQuads(sc, line, ps, pe, originX, topY, lineH, invScale, toSceneColor(ec.selectionColor))
@@ -1367,7 +1404,7 @@ func (p *framePipeline) paintEditableSingleLine(sc *scene.Scene, ec *editableCol
 		paintSingleLinePreeditUnderlines(sc, ec, comp, line, breakMap, originX, topY, lineH, invScale)
 	}
 	if focused && ec.caretColor.A > 0 && (!preeditActive || comp.hasSelection) {
-		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
+		caretOff, caretAff := imeCaretAnchorView(v, comp)
 		projFocus := origToProjOffset(caretOff, breakMap)
 		caretX := originX + line.CaretXAffinity(projFocus, caretAff)*invScale
 		sc.AddQuad(scene.Quad{
@@ -1450,11 +1487,12 @@ func paintSingleLinePreeditUnderlines(sc *scene.Scene, ec *editableCold, comp im
 }
 
 func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold, comp imeCompView, padBox, contentRect Rect, pad [4]float32, scrollY, scale, invScale float32, focused bool) {
+	v := ec.frameDocView()
 	textOriginY := padBox.Y + pad[0] - scrollY
 	viewTopY := padBox.Y
 	viewBottomY := padBox.Y + padBox.Height
 	preeditActive := comp.active && ec.preedit != nil && ec.preedit.blocks != nil
-	if ec.state.text == "" && !preeditActive {
+	if v.text == "" && !preeditActive {
 		if ec.placeholderPara != nil {
 			paintParagraphLines(sc, ec.placeholderPara, contentRect.X, textOriginY, contentRect.Width, ec.textAlign, invScale, toSceneColor(ec.placeholderColor))
 		}
@@ -1477,8 +1515,8 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 	if blocks == nil {
 		return
 	}
-	selRng := ec.state.sel.Range()
-	hasSel := !preeditActive && !ec.state.sel.Collapsed() && ec.selectionColor.A > 0
+	selRng := v.sel.Range()
+	hasSel := !preeditActive && !v.sel.Collapsed() && ec.selectionColor.A > 0
 	selCol := toSceneColor(ec.selectionColor)
 	fgCol := toSceneColor(ec.color)
 	availW := max(contentRect.Width, 0)
@@ -1507,7 +1545,7 @@ func (p *framePipeline) paintEditableMultiLine(sc *scene.Scene, ec *editableCold
 		}
 	}
 	if focused && ec.caretColor.A > 0 && (!preeditActive || comp.hasSelection) {
-		caretOff, caretAff := imeCaretAnchorView(ec.state, comp)
+		caretOff, caretAff := imeCaretAnchorView(v, comp)
 		paintEditableMultiLineCaret(sc, ec, blocks, caretOff, caretAff, contentRect.X, availW, textOriginY, viewTopY, viewBottomY, scale, invScale)
 	}
 }
@@ -1630,7 +1668,7 @@ func buildInspectEditableText(n *RenderNode, ec *editableCold, fallbackEnv textL
 		FontSize: fontSize,
 	}
 	if !redacted && ec.state != nil {
-		out.Content = ec.state.text
+		out.Content = ec.frameDocView().text
 	}
 	if ec.effectiveMultiLine() && ec.blocks != nil {
 		out.Lines = ec.blocks.LineCount()

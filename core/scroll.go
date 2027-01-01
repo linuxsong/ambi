@@ -2103,11 +2103,8 @@ func (p *framePipeline) hasLaterPendingEditableReveal(b *scrollCmdBatch, afterId
 	return false
 }
 
-func (p *framePipeline) predictSettledFocus(root *RenderNode, st *presentRestartState) NodeID {
-	w := p.win
-	var stackBuf [maxActiveOverlays]overlayFocusEntry
-	workStack := append(stackBuf[:0], w.focus.overlayStack...)
-	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, p.frameRefID, true)
+func (p *framePipeline) predictSettledFocus(root *RenderNode) NodeID {
+	curFocus, _ := p.predictSettledFocusState(root)
 	return curFocus
 }
 
@@ -2181,7 +2178,7 @@ func (p *framePipeline) processEditableCaretReveals(root *RenderNode, st *presen
 			if !computedFocus {
 				computedFocus = true
 				if !p.win.closed {
-					settledFocusID = p.predictSettledFocus(root, st)
+					settledFocusID = p.predictSettledFocus(root)
 				}
 			}
 			if settledFocusID != n.id {
@@ -2239,10 +2236,11 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 	sc := n.scrollCold()
 	scale := normalizeScale(p.tree.presentedScale)
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
+	v := ec.frameDocView()
 	comp := p.activeIMEView(n)
 	preeditActive := comp.active && ec.preedit != nil && ec.preedit.blocks != nil
 	var caretTop, caretBottom float32
-	if ec.state.text == "" && !preeditActive {
+	if v.text == "" && !preeditActive {
 		caretTop = 0
 		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft, p.textLayoutEnv(ec.textScaleFixed))
 	} else {
@@ -2251,12 +2249,12 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 		var caretAff text.Affinity
 		if preeditActive {
 			blocks = ec.preedit.blocks
-			caretOff, caretAff = imeCaretAnchorView(ec.state, comp)
+			caretOff, caretAff = imeCaretAnchorView(v, comp)
 		} else {
 			placedPx := editableWrapWidthPx(contentRect.Width, scale)
 			rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 			blocks = ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
-			caretOff, caretAff = ec.state.sel.Focus, ec.state.affinity
+			caretOff, caretAff = v.sel.Focus, v.aff
 		}
 		if blocks == nil {
 			return false

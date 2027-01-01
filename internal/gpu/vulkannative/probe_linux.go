@@ -79,6 +79,21 @@ type probeSnapshot struct {
 	validationWarnings                 int
 }
 
+func (s *probeSnapshot) rgba16FloatSupported() bool {
+	const required = vkFormatFeatureSampledImageBit |
+		vkFormatFeatureSampledImageFilterLinearBit |
+		vkFormatFeatureColorAttachmentBit |
+		vkFormatFeatureColorAttachmentBlendBit |
+		vkFormatFeatureTransferSrcBit |
+		vkFormatFeatureTransferDstBit
+	for _, format := range s.channelBFormats {
+		if format.format == vkFormatR16G16B16A16Sfloat {
+			return format.imageSupported && format.optimalFeatures&required == required
+		}
+	}
+	return false
+}
+
 func (s *probeSnapshot) channelBFeatures() *ChannelBFeatures {
 	formats := make([]FormatFeatureDiagnostic, len(s.channelBFormats))
 	for i, f := range s.channelBFormats {
@@ -935,6 +950,9 @@ func probeSingleFormat(instAPI vkInstanceAPI, phys uintptr, format uint32, hasDR
 		imageType: vkImageType2D,
 		tiling:    vkImageTilingOptimal,
 		usage:     vkImageUsageSampledBit,
+	}
+	if format == vkFormatR16G16B16A16Sfloat {
+		imgInfo.usage |= vkImageUsageColorAttachmentBit | vkImageUsageTransferSrcBit | vkImageUsageTransferDstBit
 	}
 	imgProps2, imgProps2Addr, err := allocStruct[vkImageFormatProperties2](s)
 	if err != nil {

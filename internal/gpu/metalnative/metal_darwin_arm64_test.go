@@ -2423,3 +2423,13 @@ func diffInt(a, b uint8) int {
 	}
 	return int(b - a)
 }
+
+func TestRGBA16FloatPixelFormatMapping(t *testing.T) {
+	if mtlPixelFormatRGBA16Float != 115 {
+		t.Fatalf("mtlPixelFormatRGBA16Float=%d, want 115", mtlPixelFormatRGBA16Float)
+	}
+	format, bpp, ok := toMetalPixelFormat(webgpu.TextureFormatRGBA16Float)
+	if !ok || format != mtlPixelFormatRGBA16Float || bpp != 8 {
+		t.Fatalf("RGBA16Float mapping=(%d,%d,%v), want (115,8,true)", format, bpp, ok)
+	}
+}

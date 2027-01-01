@@ -10,9 +10,10 @@ import (
 	"github.com/linuxsong/ambi/internal/webglyph"
 )
 
-// bmpEmojiPresentation lists the BMP code points with the UTS #51
-// Emoji_Presentation property: they are drawn in color without U+FE0F.
-var bmpEmojiPresentation = &unicode.RangeTable{
+// emojiPresentation lists the code points with the UTS #51 Emoji_Presentation
+// property (Unicode 18.0.0 emoji-data.txt): they are drawn in color without
+// U+FE0F.
+var emojiPresentation = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{0x231A, 0x231B, 1},
 		{0x23E9, 0x23EC, 1},
@@ -48,6 +49,55 @@ var bmpEmojiPresentation = &unicode.RangeTable{
 		{0x2B50, 0x2B50, 1},
 		{0x2B55, 0x2B55, 1},
 	},
+	R32: []unicode.Range32{
+		{0x1F004, 0x1F004, 1},
+		{0x1F0CF, 0x1F0CF, 1},
+		{0x1F18E, 0x1F18E, 1},
+		{0x1F191, 0x1F19A, 1},
+		{0x1F1E6, 0x1F1FF, 1},
+		{0x1F201, 0x1F201, 1},
+		{0x1F21A, 0x1F21A, 1},
+		{0x1F22F, 0x1F22F, 1},
+		{0x1F232, 0x1F236, 1},
+		{0x1F238, 0x1F23A, 1},
+		{0x1F250, 0x1F251, 1},
+		{0x1F300, 0x1F320, 1},
+		{0x1F32D, 0x1F335, 1},
+		{0x1F337, 0x1F37C, 1},
+		{0x1F37E, 0x1F393, 1},
+		{0x1F3A0, 0x1F3CA, 1},
+		{0x1F3CF, 0x1F3D3, 1},
+		{0x1F3E0, 0x1F3F0, 1},
+		{0x1F3F4, 0x1F3F4, 1},
+		{0x1F3F8, 0x1F43E, 1},
+		{0x1F440, 0x1F440, 1},
+		{0x1F442, 0x1F4FC, 1},
+		{0x1F4FF, 0x1F53D, 1},
+		{0x1F54B, 0x1F54E, 1},
+		{0x1F550, 0x1F567, 1},
+		{0x1F57A, 0x1F57A, 1},
+		{0x1F595, 0x1F596, 1},
+		{0x1F5A4, 0x1F5A4, 1},
+		{0x1F5FB, 0x1F64F, 1},
+		{0x1F680, 0x1F6C5, 1},
+		{0x1F6CC, 0x1F6CC, 1},
+		{0x1F6D0, 0x1F6D2, 1},
+		{0x1F6D5, 0x1F6D9, 1},
+		{0x1F6DC, 0x1F6DF, 1},
+		{0x1F6EB, 0x1F6EC, 1},
+		{0x1F6F4, 0x1F6FC, 1},
+		{0x1F7E0, 0x1F7EB, 1},
+		{0x1F7F0, 0x1F7F0, 1},
+		{0x1F90C, 0x1F93A, 1},
+		{0x1F93C, 0x1F945, 1},
+		{0x1F947, 0x1F9FF, 1},
+		{0x1FA70, 0x1FA7C, 1},
+		{0x1FA80, 0x1FAC6, 1},
+		{0x1FAC8, 0x1FAC8, 1},
+		{0x1FACC, 0x1FADD, 1},
+		{0x1FADF, 0x1FAEB, 1},
+		{0x1FAEF, 0x1FAFA, 1},
+	},
 }
 
 // webClass tells how a grapheme may use the web glyph provider.
@@ -64,12 +114,6 @@ const (
 // grapheme must be a non-joining CJK script, so complex scripts never reach
 // the provider, whatever they are combined with.
 func classifyWeb(g []rune) webClass {
-	if color, ok := webEmoji(g); ok {
-		if color {
-			return webColor
-		}
-		return webMono
-	}
 	base, cjk := g[0], false
 	for _, r := range g {
 		if ignorable(base) {
@@ -79,15 +123,22 @@ func classifyWeb(g []rune) webClass {
 		case isCJKScript(s) || isCJKForm(r):
 			cjk = true
 		case strong(s):
-			return webNone
+			return webNone // before emoji, which marks of any script can follow
 		}
+	}
+	if color, ok := webEmoji(g); ok {
+		if color {
+			return webColor
+		}
+		return webMono
 	}
 	if cjk {
 		return webMono
 	}
-	if base >= 0x0590 && base < 0x2000 {
-		// Common characters of these blocks, such as the Arabic comma and
-		// tatweel or the Devanagari danda, belong to complex scripts.
+	if base >= 0x0590 && base < 0x2000 || base >= 0xFB50 && base <= 0xFDFF {
+		// Common characters of these blocks, such as the Arabic comma,
+		// tatweel and ornate parentheses or the Devanagari danda, belong to
+		// complex scripts.
 		return webNone
 	}
 	return webNeutral
@@ -113,8 +164,9 @@ func isCJKForm(r rune) bool {
 }
 
 // webEmoji reports whether g is an emoji sequence, and whether it is drawn in
-// color: U+FE0E forces text presentation; otherwise U+FE0F, a keycap, or a
-// character presented as emoji by default selects color.
+// color: U+FE0E forces text presentation; otherwise U+FE0F, a keycap, a skin
+// tone, a ZWJ sequence, or a character presented as emoji by default selects
+// color.
 func webEmoji(g []rune) (color, ok bool) {
 	base := rune(0)
 	text, keycap := false, false
@@ -122,10 +174,12 @@ func webEmoji(g []rune) (color, ok bool) {
 		switch {
 		case r == 0xFE0E:
 			text = true
-		case r == 0xFE0F || r >= 0x1F000 && r <= 0x1FAFF:
-			color = true // includes skin tones and ZWJ sequences on a BMP base
+		case r == 0xFE0F || r >= 0x1F3FB && r <= 0x1F3FF:
+			color = true
 		case r == 0x20E3:
 			keycap = true
+		case base != 0 && lookupGraphemeProp(r) == gpExtPic:
+			color = true // only a ZWJ joins it to the base (GB11)
 		}
 		if base == 0 && !ignorable(r) {
 			base = r
@@ -136,9 +190,10 @@ func webEmoji(g []rune) (color, ok bool) {
 		color, ok = true, keycap
 	case base >= 0x1F000 && base <= 0x1FAFF:
 		p := lookupGraphemeProp(base)
+		color = color || unicode.Is(emojiPresentation, base)
 		ok = p == gpExtPic || p == gpRI || base >= 0x1F3FB && base <= 0x1F3FF
 	case unicode.Is(nonASCIIBMPEmoji, base):
-		color, ok = color || unicode.Is(bmpEmojiPresentation, base), true
+		color, ok = color || unicode.Is(emojiPresentation, base), true
 	}
 	return color && !text, ok
 }

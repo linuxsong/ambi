@@ -154,6 +154,13 @@ func TestWebShapeClassify(t *testing.T) {
 		{"a", webNone}, {"é", webNone}, {"Ж", webNone}, {"ب", webNone}, {"क्षि", webNone}, {"ไ", webNone},
 		{"،", webNone}, {"ـ", webNone}, {"।", webNone},
 		{"中\u0651", webMono}, {"ا\u3099", webNone}, {"\u2060\u3099", webMono},
+		// Marks of complex scripts keep emoji from the provider too.
+		{"😀\u093E", webNone}, {"1\u20E3\u093E", webNone}, {"©\u093E", webNone}, {"😀\u3099", webColor},
+		{"\uFD3E", webNone}, {"\uFD3F", webNone},
+		// Supplementary characters with text presentation by default.
+		{"🌡", webMono}, {"🌡\uFE0F", webColor}, {"🌡\uFE0E", webMono}, {"🕵", webMono}, {"🕵🏽", webColor},
+		{"🕵\u200D♂", webColor}, {"👁\u200D🗨", webColor}, {"🏳\uFE0F\u200D🌈", webColor}, {"🏴", webColor},
+		{"🀄", webColor}, {"🈁", webColor}, {"🏽", webColor}, {"🇨", webColor}, {"🫩", webColor},
 	} {
 		if got := classifyWeb([]rune(tc.g)); got != tc.want {
 			t.Errorf("classifyWeb(%+q) = %d, want %d", tc.g, got, tc.want)
@@ -167,7 +174,7 @@ func TestWebShapeVectors(t *testing.T) {
 	st := Style{Size: 16, Lang: "zh-CN"}
 	for _, tc := range []struct {
 		s     string
-		want  []string // distinct requests in order
+		want  []string // distinct requests in order; none: the Go font has it
 		color bool
 	}{
 		{"你好世界", []string{"你", "好", "世", "界"}, false},
@@ -180,7 +187,9 @@ func TestWebShapeVectors(t *testing.T) {
 		{"😀👍🏽👨‍👩‍👧‍👦🇨🇳", []string{"😀", "👍🏽", "👨‍👩‍👧‍👦", "🇨🇳"}, true},
 		{"1️⃣2️⃣3️⃣", []string{"1️⃣", "2️⃣", "3️⃣"}, true},
 		{"©️™️☺️", []string{"©️", "™️", "☺️"}, true},
-		{"☺︎", []string{"☺︎"}, false},
+		{"☺︎", nil, false},
+		{"🌡", []string{"🌡"}, false},
+		{"🌡️", []string{"🌡️"}, true},
 	} {
 		fs, p := newWebFS(t)
 		para := fs.Layout(tc.s, st, LayoutOptions{})
@@ -192,9 +201,6 @@ func TestWebShapeVectors(t *testing.T) {
 				t.Errorf("%q: request %+v", tc.s, r)
 			}
 		}
-		if tc.s == "☺︎" && len(reqs) == 0 {
-			continue // the Go font has it
-		}
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%q: requests %q, want %q", tc.s, got, tc.want)
 		}
@@ -203,7 +209,10 @@ func TestWebShapeVectors(t *testing.T) {
 		}
 		l, x := &para.Lines[0], float32(0)
 		for _, g := range l.Glyphs {
-			if !isWebFace(fs, g.Face) || fs.IsColorFace(g.Face) != tc.color || g.ID == 0 || g.X != x {
+			if web := isWebFace(fs, g.Face); web != (tc.want != nil) || !web && g.Face != fs.goSans[0].id {
+				t.Errorf("%q: face %d, from the provider %v", tc.s, g.Face, web)
+			}
+			if fs.IsColorFace(g.Face) != tc.color || g.ID == 0 || g.X != x {
 				t.Errorf("%q: glyph %+v at %v", tc.s, g, x)
 			}
 			x += g.Advance
@@ -238,6 +247,10 @@ func TestWebShapeRouting(t *testing.T) {
 		{"中, 1文", []string{"中", "文"}},
 		{"© ©️", []string{"©️"}},
 		{"™️™", []string{"™️"}},
+		{"😀\u093E", nil},
+		{"1\u20E3\u093E", nil},
+		{"\uFD3E\uFD3F", nil},
+		{"中\uFD3E\uFD3F", []string{"中"}}, // the parentheses do not follow it
 	} {
 		fs, p := newWebFS(t)
 		para := fs.Layout(tc.s, st, LayoutOptions{})
@@ -648,6 +661,148 @@ func TestWebShapeBlocksKeepText(t *testing.T) {
 	checkKeptBlocks(t, b, "ab\n中文\ncd")
 }
 
+// Paragraphs that cannot be shaped have the lines, offsets and, with a font,
+// the line boxes they get once they can be.
+func TestWebShapeBlocksKeepLines(t *testing.T) {
+	for _, s := range []string{
+		"文", "文\n中文\r\n文", "ab\n中文\r\ncd", "文\n\n文\n",
+		"文\v中\f字\u2028天\r\n文", "文\v", "\v\f文\u2028\n", "ab\v文\f\ncd\vef",
+		"文\u2029中\u0085文\x1c文", "א文\vב\n文א\f", "文。\vא",
+	} {
+		for _, rtl := range []bool{false, true} {
+			for _, lh := range []float32{0, 30} {
+				st, opt := Style{Size: 16, FallbackRightToLeft: rtl}, LayoutOptions{LineHeight: lh}
+				name := fmt.Sprintf("%q, right to left %v, line height %v", s, rtl, lh)
+				ready, _ := newWebFS(t)
+				want := ready.NewBlocks(s, nil, st, opt)
+				fs, p := newWebFS(t)
+				p.setStatus("文", webglyph.StatusPending)
+				b := fs.NewBlocks(s, nil, st, opt)
+				if want.unshaped || !b.unshaped {
+					t.Fatalf("%s: unshaped %v, want %v", name, b.unshaped, want.unshaped)
+				}
+				compareBlockLines(t, name, b, want, true)
+				p.setStatus("文", webglyph.StatusReady)
+				b.SetOptions(opt)
+				if b.unshaped || b.Width() != want.Width() {
+					t.Errorf("%s: width %v after a retry, want %v", name, b.Width(), want.Width())
+				}
+				compareBlockLines(t, name+", retried", b, want, true)
+			}
+		}
+	}
+}
+
+// Without a font the line boxes of kept paragraphs are estimates.
+func TestWebShapeBlocksKeepLinesFontless(t *testing.T) {
+	for _, tc := range []struct {
+		size, lh, height float32
+	}{{16, 0, 16}, {16, 30, 30}, {0.25, 0, 1}, {0, 0, 1}} {
+		const s = "文\v中\r\n文\n\n中文\f"
+		st, opt := Style{Size: tc.size}, LayoutOptions{LineHeight: tc.lh}
+		name := fmt.Sprintf("size %v, line height %v", tc.size, tc.lh)
+		fs, p := newFontlessFS(t), &webRecorder{}
+		p.setStatus("文", webglyph.StatusPending)
+		p.setStatus(" ", webglyph.StatusPending)
+		fs.SetWebGlyphProvider(p)
+		b := fs.NewBlocks(s, nil, st, opt)
+		if !b.unshaped || b.LineCount() != 5 || b.Height() != 5*tc.height || b.LineHeight() != tc.height || b.Baseline() != 0.8*tc.height {
+			t.Errorf("%s: unshaped %v, %d lines, height %v, line height %v, baseline %v",
+				name, b.unshaped, b.LineCount(), b.Height(), b.LineHeight(), b.Baseline())
+		}
+		gofont, _ := newWebFS(t)
+		compareBlockLines(t, name, b, gofont.NewBlocks(s, nil, Style{Size: 16}, opt), false)
+
+		p.take()
+		fs.mu.Lock()
+		b.keepLocked(&block{}, s)
+		fs.mu.Unlock()
+		if got := p.takeTexts(t); len(got) != 0 {
+			t.Errorf("%s: requests %q for a kept paragraph", name, got)
+		}
+	}
+}
+
+// compareBlockLines checks that b has the lines of want at the same offsets,
+// and with boxes that they are equally tall, and that hit tests and vertical
+// moves reach them.
+func compareBlockLines(t *testing.T, name string, b, want *Blocks, boxes bool) {
+	t.Helper()
+	if b.Text() != want.Text() || b.Paragraphs() != want.Paragraphs() || b.LineCount() != want.LineCount() || !(b.Height() > 0) {
+		t.Fatalf("%s: text %q, %d paragraphs, %d lines, height %v; want %q, %d, %d", name,
+			b.Text(), b.Paragraphs(), b.LineCount(), b.Height(), want.Text(), want.Paragraphs(), want.LineCount())
+	}
+	if boxes && (b.Height() != want.Height() || b.LineHeight() != want.LineHeight() || b.Baseline() != want.Baseline()) {
+		t.Errorf("%s: height %v, line height %v, baseline %v; want %v, %v, %v", name,
+			b.Height(), b.LineHeight(), b.Baseline(), want.Height(), want.LineHeight(), want.Baseline())
+	}
+	if b.EmptyRightToLeft() != want.EmptyRightToLeft() {
+		t.Errorf("%s: empty line right to left %v", name, b.EmptyRightToLeft())
+	}
+	compareLineBoxes(t, name, b, want, boxes)
+	for i := 0; i <= len(b.Text()); i++ {
+		for _, a := range []Affinity{AffinityStrong, AffinityBefore, AffinityAfter} {
+			compareCaretLines(t, fmt.Sprintf("%s, caret %d, %v", name, i, a), b, want, i, a, boxes)
+		}
+	}
+}
+
+func compareLineBoxes(t *testing.T, name string, b, want *Blocks, boxes bool) {
+	t.Helper()
+	prev := float32(-1)
+	for k := range b.Paragraphs() {
+		p, start, top := b.Paragraph(k)
+		q, wantStart, wantTop := want.Paragraph(k)
+		if start != wantStart || boxes && top != wantTop || len(p.Lines) != len(q.Lines) || boxes && p.Height != q.Height {
+			t.Fatalf("%s: paragraph %d at byte %d, y %v, height %v with %d lines; want %d, %v, %v, %d", name, k,
+				start, top, p.Height, len(p.Lines), wantStart, wantTop, q.Height, len(q.Lines))
+		}
+		if got := b.ParagraphAtY(top); got != k {
+			t.Errorf("%s: paragraph %d at its top %v, want %d", name, got, top, k)
+		}
+		for li := range p.Lines {
+			l, m := &p.Lines[li], &q.Lines[li]
+			if l.Start != m.Start || l.End != m.End || l.RightToLeft != m.RightToLeft ||
+				boxes && (l.top != m.top || l.Height != m.Height || l.Baseline != m.Baseline || l.above != m.above) {
+				t.Errorf("%s: paragraph %d, line %d is %+v, want %+v", name, k, li, *l, *m)
+			}
+			y := b.paras[k].lineTop(li)
+			if y <= prev {
+				t.Errorf("%s: paragraph %d, line %d at %v, not below %v", name, k, li, y, prev)
+			}
+			prev = y
+			i, a := b.IndexAt(0, y+l.Height/2, nil)
+			if gk, gl, _ := b.LineOf(i, a); gk != k || gl != li {
+				t.Errorf("%s: index %d in the middle of paragraph %d, line %d is on %d, %d", name, i, k, li, gk, gl)
+			}
+		}
+	}
+}
+
+func compareCaretLines(t *testing.T, name string, b, want *Blocks, i int, a Affinity, boxes bool) {
+	t.Helper()
+	k, li, virtual := b.LineOf(i, a)
+	if wk, wl, wv := want.LineOf(i, a); k != wk || li != wl || virtual != wv {
+		t.Errorf("%s: line %d, %d, %v, want %d, %d, %v", name, k, li, virtual, wk, wl, wv)
+	}
+	start, end := b.LineBounds(i, a)
+	if ws, we := want.LineBounds(i, a); start != ws || end != we {
+		t.Errorf("%s: bounds [%d, %d), want [%d, %d)", name, start, end, ws, we)
+	}
+	top, height := b.CaretLine(i, a)
+	if wt, wh := want.CaretLine(i, a); !(height > 0) || boxes && (top != wt || height != wh) {
+		t.Errorf("%s: y %v, height %v, want %v, %v", name, top, height, wt, wh)
+	}
+	for _, dir := range []int{-1, 1} {
+		j, ja := b.Vertical(i, a, dir, nil)
+		w, wa := want.Vertical(i, a, dir, nil)
+		k, li, virtual := b.LineOf(j, ja)
+		if wk, wl, wv := want.LineOf(w, wa); k != wk || li != wl || virtual != wv {
+			t.Errorf("%s: moving by %d reaches line %d, %d, %v, want %d, %d, %v", name, dir, k, li, virtual, wk, wl, wv)
+		}
+	}
+}
+
 func checkKeptBlocks(t *testing.T, b *Blocks, s string) {
 	t.Helper()
 	if b.Text() != s || b.Paragraphs() != 3 || !b.unshaped {
@@ -660,11 +815,11 @@ func checkKeptBlocks(t *testing.T, b *Blocks, s string) {
 	if p0, _, _ := b.Paragraph(0); len(p0.Lines[0].Glyphs) != 2 {
 		t.Errorf("the paragraph before has glyphs %+v", p0.Lines[0].Glyphs)
 	}
+	if h := b.LineHeight(); !(h > 0) || b.LineCount() != 3 || b.Height() != 3*h {
+		t.Errorf("%d kept lines of height %v, %v in all", b.LineCount(), h, b.Height())
+	}
 	for i := 0; i <= len(s); i++ {
 		b.Caret(i, AffinityStrong, nil)
-		b.CaretLine(i, AffinityAfter)
-		b.LineBounds(i, AffinityStrong)
-		b.Vertical(i, AffinityStrong, 1, nil)
 	}
 	for y := float32(-5); y < b.Height()+5; y += 3 {
 		if i, _ := b.IndexAt(4, y, nil); i < 0 || i > len(s) {

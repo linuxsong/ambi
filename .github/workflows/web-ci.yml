@@ -58,8 +58,11 @@ jobs:
           changed="$(git diff --name-only "$PR_BASE_SHA...HEAD" -- \
             internal/platform/ \
             internal/gpu/browser/ \
+            internal/text/ \
+            internal/webglyph/ \
             internal/cmd/ambi-web/ \
             internal/cmd/web-platform-smoke/ \
+            internal/cmd/web-glyph-smoke/ \
             scripts/web/ \
             .github/workflows/web-ci.yml)"
           if [[ -n "$changed" ]]; then
@@ -89,6 +92,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 libgl1-mesa-dri
           python3 -m pip install playwright==1.60.0
           python3 -m playwright install --with-deps chromium firefox webkit
+      - name: Run Web js/wasm platform and no-gofont text tests
+        if: steps.filter.outputs.run == 'true'
+        run: bash scripts/web/ci_web_gate.sh wasm
       - name: Run Playwright cross-browser smoke matrix
         if: steps.filter.outputs.run == 'true'
         env:

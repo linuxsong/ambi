@@ -85,6 +85,11 @@ func TestWebGlyphNoGoFontLayout(t *testing.T) {
 	if b.Text() != s || b.Paragraphs() != 2 || b.LineCount() < 3 || b.Height() <= 0 {
 		t.Fatalf("Blocks: text %q, %d paragraphs, %d lines, height %v", b.Text(), b.Paragraphs(), b.LineCount(), b.Height())
 	}
+	// Text without a font or glyphs for it keeps its lines.
+	b = fs.NewBlocks("hello\vworld\nabc", nil, st, LayoutOptions{})
+	if b.LineCount() != 3 || b.Height() != 3*16 || b.ParagraphAtY(40) != 1 {
+		t.Fatalf("kept Blocks: %d lines, height %v, paragraph %d at 40", b.LineCount(), b.Height(), b.ParagraphAtY(40))
+	}
 	if fs.sfntFaceCount != 0 {
 		t.Fatalf("sfntFaceCount = %d, want 0", fs.sfntFaceCount)
 	}

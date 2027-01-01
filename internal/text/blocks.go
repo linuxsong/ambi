@@ -4,6 +4,8 @@ import (
 	"iter"
 	"math/bits"
 	"unicode/utf8"
+
+	"github.com/go-text/typesetting/bidi"
 )
 
 // Blocks is a multi-line text laid out one paragraph at a time
@@ -44,8 +46,8 @@ type Blocks struct {
 	width  float32
 	height float64
 	lines  int
-	// unshaped is set while some paragraph could not be shaped and has an
-	// empty line in place of its text (see keepLocked). The next update,
+	// unshaped is set while some paragraph could not be shaped and has lines
+	// without glyphs in place of its text (see keepLocked). The next update,
 	// option or style change lays out everything again.
 	unshaped bool
 
@@ -287,27 +289,80 @@ func (b *Blocks) shapeOrKeepLocked(blk *block, src string) bool {
 		return false
 	}
 	b.keepLocked(blk, src)
-	return true
+	return !b.fs.closed
 }
 
-// keepLocked gives blk, which cannot be shaped, one line without glyphs that
-// still covers the bytes of its text src, so that Text and the offsets of
-// carets and lines stay valid until it can be.
+// keepLocked gives blk, which cannot be shaped, the lines between the hard
+// line breaks of its text src, without glyphs. They cover the bytes of src
+// and have a height, so that Text, the offsets of carets and lines, and hit
+// tests stay valid until it can be shaped. It never calls the web glyph
+// provider, but may load a font, which can close the font system.
 func (b *Blocks) keepLocked(blk *block, src string) {
 	b.unshaped = true
-	end := len(src)
-	if r, size := utf8.DecodeLastRuneInString(src); IsLineBreak(r) {
-		end -= size
-		if r == '\n' && end > 0 && src[end-1] == '\r' {
-			end--
+	h, above := b.keptStrutLocked()
+	emptyRTL := b.st.FallbackRightToLeft
+	rtl := emptyRTL
+	if src != "" {
+		_, paras := b.fs.bidiLevels([]rune(src), bidi.Neutral, emptyRTL)
+		rtl = len(paras) > 0 && paras[0].level&1 != 0
+		if r, _ := utf8.DecodeLastRuneInString(src); IsLineBreak(r) && !paragraphSeparator(r) {
+			emptyRTL = rtl
 		}
 	}
-	h, rtl := b.opt.LineHeight, b.st.FallbackRightToLeft
-	blk.sh, blk.sharedP, blk.height = nil, false, float64(h)
-	blk.p = &Paragraph{
-		Lines:  []Line{{End: end, src: src, Height: h, RightToLeft: rtl}},
-		Height: h, LineHeight: h, EmptyRightToLeft: rtl,
+	p := &Paragraph{LineHeight: h, Baseline: above, EmptyRightToLeft: emptyRTL}
+	y := 0.0
+	for start := 0; len(p.Lines) == 0 || start < len(src); {
+		end, next := hardLineEnd(src, start)
+		p.Lines = append(p.Lines, Line{
+			Start: start, End: end, src: src, RightToLeft: rtl,
+			top: y, Height: h, Baseline: float32(y) + above, above: above,
+		})
+		y += float64(h)
+		start = next
 	}
+	p.Height = float32(y)
+	blk.sh, blk.p, blk.sharedP, blk.height = nil, p, false, y
+}
+
+// keptStrutLocked returns the height of the lines of a kept paragraph and
+// their baseline below the line top: those of the base style when a font is
+// registered, as the shaped lines will have, or else estimates.
+func (b *Blocks) keptStrutLocked() (h, above float32) {
+	fs, st := b.fs, b.st
+	size := normSize(st.Size)
+	if fs.sfntFaceCount > 0 {
+		logical := float64(st.Size) / float64(st.Scale)
+		ch := fs.chainForSize(effectiveWeight(st.Weight, st.BoldText), effectiveFamily(st), st.Italic, st.Lang, logical)
+		if primary := fs.instance(ch.primary, logical); primary != nil {
+			h, above = (&shaped{primary: primary, size: float64(size)}).strut(b.opt.LineHeight)
+		}
+	}
+	if h > 0 {
+		return h, above
+	}
+	h = b.opt.LineHeight
+	if h <= 0 {
+		h = max(size, 1)
+	}
+	return h, 0.8 * h
+}
+
+// hardLineEnd returns the end of the text before the first hard line break of
+// s at or after start, and the end of that break (CR LF counts as one): both
+// len(s) without one.
+func hardLineEnd(s string, start int) (end, next int) {
+	for i, r := range s[start:] {
+		if !IsLineBreak(r) {
+			continue
+		}
+		end = start + i
+		next = end + utf8.RuneLen(r)
+		if r == '\r' && next < len(s) && s[next] == '\n' {
+			next++
+		}
+		return end, next
+	}
+	return len(s), len(s)
 }
 
 // breakLocked breaks the shaped paragraph blk into lines.

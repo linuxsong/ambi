@@ -920,7 +920,10 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	sub.commitRecord()
 	subCommitted = true
 	p.setLBReconcileAnimation(lbNode.id, rec.stillMoving, rec.delayWakeAt)
-	extraPurged := collectLBPostCommitPurgedFaultMeta(lbNode, pendingInner)
+	var extraPurged *purgedFaultMeta
+	if len(pendingInner) > 0 {
+		extraPurged = collectLBBuildPurgedFaultMeta(localSt, lbNode, oldChildren, true)
+	}
 
 	p.commitLayoutBuilderLocalState(localSt, lbNode, tx)
 
@@ -1026,7 +1029,10 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 		return false, recRetry, restart, fErr
 	}
 
-	extraPurged := collectLBPostCommitPurgedFaultMeta(lbNode, pendingInner)
+	var extraPurged *purgedFaultMeta
+	if len(pendingInner) > 0 {
+		extraPurged = collectLBBuildPurgedFaultMeta(localSt, lbNode, oldChildren, true)
+	}
 	p.commitLayoutBuilderLocalState(localSt, lbNode, tx)
 	lb.subReconcileDirty = false
 	if scope.kind == lbScopeMain {
@@ -1055,15 +1061,6 @@ func (p *framePipeline) setLBReconcileAnimation(id NodeID, moving bool, delayWak
 	}
 	p.tree.anim.setReconcileMoving(id, moving)
 	p.tree.anim.setDelayWake(id, delaySlotReconcile, delayWakeAt)
-}
-
-func collectLBPostCommitPurgedFaultMeta(lbNode *RenderNode, pending []pendingLBStyleRecovery) *purgedFaultMeta {
-	if len(pending) == 0 {
-		return nil
-	}
-	var meta purgedFaultMeta
-	collectDirectOwnedPurgedFaultMeta(lbNode.children, lbNode, &meta)
-	return &meta
 }
 
 func nodeChildrenHaveStyleDirty(n *RenderNode) bool {

@@ -381,13 +381,13 @@ func lbTapeKeyInTruncatedVS(key oracleLBKey, truncatedVSIDs map[NodeID]struct{},
 		return false
 	}
 	if key.hostID.Valid() && key.hostID != ^NodeID(0) {
-		refID := key.hostID
-		if mapped, ok := mainToRef[key.hostID]; ok {
-			refID = mapped
+		refID, ok := key.hostID, true
+		if mainToRef != nil {
+			refID, ok = mainToRef[key.hostID]
 		}
-		for cur := refTree.arena.resolve(refID); cur != nil; cur = cur.parentPtr {
-			if cur.kind == kindVirtualScroll {
-				if _, ok := truncatedVSIDs[cur.id]; ok {
+		if ok {
+			for cur := refTree.arena.resolve(refID); cur != nil; cur = cur.parentPtr {
+				if _, truncated := truncatedVSIDs[cur.id]; truncated && cur.kind == kindVirtualScroll {
 					return true
 				}
 			}

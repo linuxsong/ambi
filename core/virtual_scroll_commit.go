@@ -553,7 +553,7 @@ func (p *framePipeline) styleLayoutPlaceRowWithRecoveryStep2(
 				failNode = resolved
 			}
 		}
-		recovered, esc := p.recoverInRowBoundaryStep2(st, ctx.vsNode, rowNode, failNode, recoveredToError(caught), nil)
+		recovered, _, esc := p.recoverInRowBoundaryStep2(st, ctx.vsNode, rowNode, failNode, recoveredToError(caught), nil)
 		if !recovered {
 			return false, false, false, &virtualRowStep2Failure{failedNodeID: failNode.id, caught: esc}
 		}
@@ -570,7 +570,7 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 	startNode *RenderNode,
 	err error,
 	extraPurged *purgedFaultMeta,
-) (recovered bool, escapedErr error) {
+) (recovered bool, remainingExtraPurged *purgedFaultMeta, escapedErr error) {
 	curNode := startNode
 	curErr := err
 	appTheme := p.tree.app.Theme()
@@ -578,17 +578,17 @@ func (p *framePipeline) recoverInRowBoundaryStep2(
 	for {
 		bn, routedErr := p.findEnclosingBoundaryWithin(curNode, rowNode, vsNode, curErr)
 		if bn == nil {
-			return false, routedErr
+			return false, extraPurged, routedErr
 		}
 		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			return false, p.collectFailedAncestors(bn.parentPtr, vsNode, routedErr)
+			return false, extraPurged, p.collectFailedAncestors(bn.parentPtr, vsNode, routedErr)
 		}
 		p.frameRecoveryRounds++
 		fbErr := p.recoverBoundaryTx(bn, routedErr, appTheme, dir, st, extraPurged)
-		if fbErr == nil {
-			return true, nil
-		}
 		extraPurged = nil
+		if fbErr == nil {
+			return true, nil, nil
+		}
 		curNode = bn.parentPtr
 		curErr = fbErr
 	}

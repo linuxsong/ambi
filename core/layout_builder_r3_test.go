@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -31,14 +32,57 @@ func TestLBReconcileAnimationAndFaultMetaHelpers(t *testing.T) {
 
 	lbNode := tree.arena.alloc()
 	lbNode.kind = kindLayoutBuilder
+	oldRef := NewRef()
+	oldChild := tree.arena.alloc()
+	oldChild.cold = &nodeCold{ref: oldRef}
+	claimedRef := NewRef()
+	claimedChild := tree.arena.alloc()
+	claimedChild.cold = &nodeCold{ref: claimedRef}
+	inactiveRef := NewRef()
+	inactiveChild := tree.arena.alloc()
+	inactiveChild.cold = &nodeCold{ref: inactiveRef}
+	activeRef := NewRef()
+	activeChild := tree.arena.alloc()
+	activeChild.cold = &nodeCold{ref: activeRef}
 	child := tree.arena.alloc()
 	child.parentPtr = lbNode
 	ref := NewRef()
 	child.cold = &nodeCold{ref: ref}
+	nestedOverlay := tree.arena.alloc()
+	nestedOverlay.kind = kindOverlay
+	nestedOverlay.parentPtr = child
+	nestedOverlay.cold = &nodeCold{overlay: &overlayCold{}}
+	child.children = []*RenderNode{nestedOverlay}
 	lbNode.children = []*RenderNode{child}
-	meta := collectLBPostCommitPurgedFaultMeta(lbNode, make([]pendingLBStyleRecovery, 1))
-	if meta == nil || len(meta.refs) != 1 || meta.refs[0] != ref || len(meta.nodeIDs) != 1 || meta.nodeIDs[0] != child.id {
-		t.Fatalf("post-commit metadata = %+v, want child ref and ID", meta)
+	localSt := newPhase1State(tree)
+	localSt.claimedOrder = []*RenderNode{claimedChild}
+	localSt.detachedRoots = []*RenderNode{inactiveChild, activeChild}
+	localSt.activeNodes[activeChild.id] = struct{}{}
+	purgedRef := NewRef()
+	purgedNode := tree.arena.alloc()
+	purgedHost := tree.arena.alloc()
+	localSt.purgedRefHosts = map[*Ref]NodeID{purgedRef: purgedHost.id}
+	localSt.purgedNodeHosts = map[NodeID]NodeID{purgedNode.id: purgedHost.id}
+	meta := collectLBBuildPurgedFaultMeta(localSt, lbNode, []*RenderNode{oldChild}, true)
+	for name, want := range map[string]*Ref{"old": oldRef, "claimed": claimedRef, "inactive": inactiveRef, "current": ref, "purged": purgedRef} {
+		if !slices.Contains(meta.refs, want) {
+			t.Fatalf("post-commit metadata missing %s ref: %+v", name, meta)
+		}
+	}
+	if slices.Contains(meta.refs, activeRef) {
+		t.Fatal("active detached root must not be collected")
+	}
+	for _, id := range []NodeID{oldChild.id, claimedChild.id, inactiveChild.id, child.id, purgedNode.id} {
+		if !slices.Contains(meta.nodeIDs, id) {
+			t.Fatalf("post-commit metadata missing node %d: %+v", id, meta)
+		}
+	}
+	if !slices.Contains(meta.deadOverlayIDs, nestedOverlay.id) || !slices.Contains(meta.deadOverlayIDs, purgedHost.id) {
+		t.Fatalf("post-commit dead overlays = %v, want nested and purged hosts", meta.deadOverlayIDs)
+	}
+	withoutCurrent := collectLBBuildPurgedFaultMeta(localSt, lbNode, []*RenderNode{oldChild}, false)
+	if slices.Contains(withoutCurrent.refs, ref) || slices.Contains(withoutCurrent.deadOverlayIDs, nestedOverlay.id) {
+		t.Fatal("rollback metadata must not include current children")
 	}
 }
 
@@ -97,6 +141,92 @@ func TestLBPostCommitRecoveryPath1AndPath2(t *testing.T) {
 			}
 			if _, err := hc.Inspect("r3-outer-fallback"); err != nil {
 				t.Fatalf("missing outer fallback: %v", err)
+			}
+		})
+	}
+}
+
+func TestLBPostCommitEscapeKeepsReplacedSubtreePurgedMeta(t *testing.T) {
+	for _, path2 := range []bool{false, true} {
+		name := "path1"
+		if path2 {
+			name = "path2"
+		}
+		t.Run(name, func(t *testing.T) {
+			mode := NewState(0)
+			anchorRef, oldRef := NewRef(), NewRef()
+			content := func(cx *Cx) Element {
+				if mode.Get(cx) == 0 {
+					return Column(
+						Div().Ref(oldRef).ID("r4-old").Style(NewStyle().Width(20).Height(20).Build()),
+						Overlay(OverlaySpec{
+							AnchorRef: oldRef,
+							Placement: OverlayBelow,
+							Content:   func(*Cx) Element { return Div().Style(NewStyle().Width(10).Height(10).Build()) },
+						}),
+					)
+				}
+				return ErrorBoundary(func(*Cx) Element {
+					return Div().Paint(PaintBindings{Style: func(FrameClock, *PaintStyleBuilder) { panic("r4-body-style") }})
+				}, func(error, func()) Element {
+					panic("r4-inner-fallback")
+				})
+			}
+			var outerErr error
+			root := Column(
+				Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
+				Overlay(OverlaySpec{
+					AnchorRef: anchorRef,
+					Placement: OverlayBelow,
+					Content: func(*Cx) Element {
+						return ErrorBoundary(func(*Cx) Element {
+							return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+								if path2 {
+									return Func(content)
+								}
+								return content(cx)
+							}).ID("r4-replace-lb").Style(NewStyle().Width(60).Height(30).Build())
+						}, func(err error, _ func()) Element {
+							outerErr = err
+							return Div().ID("r4-replace-outer-fallback")
+						})
+					},
+				}),
+			).Style(NewStyle().Width(160).Height(100).Build())
+			hc := newLBHeadless(t, root, 160, 100, false)
+			pipe := hc.win.pipeline
+			lbNode := findNodeByID(pipe.tree.rootNode(), "r4-replace-lb")
+			hostOverlay := enclosingOverlay(lbNode)
+			nestedOverlay := findFirstKind(lbNode, kindOverlay)
+			oldNode := findNodeByID(lbNode, "r4-old")
+			if nestedOverlay == nil || oldNode == nil {
+				t.Fatal("warm-up did not build the replaced subtree")
+			}
+			priorRef := NewRef()
+			ctx := overlayRunCtx{baseTheme: pipe.tree.app.Theme(), baseDir: pipe.tree.effectiveLayoutDir(), width: 160, height: 100, scale: 1}
+			tx := &presentRestartState{
+				width: 160, height: 100, scale: 1, baseTheme: ctx.baseTheme, baseDir: ctx.baseDir,
+				purgedRefHosts: map[*Ref]NodeID{priorRef: nestedOverlay.id},
+			}
+			scope := lbScopeSpec{kind: lbScopeOverlay, scopeID: hostOverlay.id, root: hostOverlay, ovCtx: ctx}
+			item := lbWaveItem{node: lbNode, constraints: lbNode.layoutBuilderCold().lastConstraints, depth: 1, allowPath1: true}
+			mode.Set(1)
+			build := pipe.buildSingleScopeLB
+			if path2 {
+				build = pipe.buildPath2ScopeLB
+			}
+			built, recovered, restart, fatalErr := build(item, scope, tx)
+			if built || !recovered || restart || fatalErr != nil || outerErr == nil {
+				t.Fatalf("build = (%v, %v, %v, %v), outerErr=%v; want recovery at the outer boundary", built, recovered, restart, fatalErr, outerErr)
+			}
+			if got := tx.purgedRefHosts[oldRef]; got != hostOverlay.id {
+				t.Fatalf("replaced ref host = %d, want %d", got, hostOverlay.id)
+			}
+			if got := tx.purgedNodeHosts[oldNode.id]; got != hostOverlay.id {
+				t.Fatalf("replaced node host = %d, want %d", got, hostOverlay.id)
+			}
+			if got := tx.purgedRefHosts[priorRef]; got != hostOverlay.id {
+				t.Fatalf("host under replaced overlay = %d, want remap to %d", got, hostOverlay.id)
 			}
 		})
 	}
@@ -208,6 +338,96 @@ func TestVirtualRowLayoutOutcome(t *testing.T) {
 	}
 }
 
+func TestLBVirtualRowFailureDoesNotReuseConsumedPurgedMeta(t *testing.T) {
+	anchorRef := NewRef()
+	root := Column(
+		Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
+		Overlay(OverlaySpec{
+			AnchorRef: anchorRef,
+			Placement: OverlayBelow,
+			Content: func(*Cx) Element {
+				return VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 30,
+					BuildItem: func(*VirtualScrollContext, int) Element {
+						return ErrorBoundary(func(*Cx) Element {
+							return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+								return Div().Style(NewStyle().Width(20).Height(20).Build())
+							}).ID("r4-row-lb")
+						}, func(error, func()) Element {
+							panic("r4-row-fallback-second-failure")
+						})
+					},
+				}).Style(NewStyle().Width(100).Height(40).Build())
+			},
+		}),
+	).Style(NewStyle().Width(160).Height(100).Build())
+	hc := newLBHeadless(t, root, 160, 100, false)
+	pipe := hc.win.pipeline
+	vsNode := findFirstKind(pipe.tree.rootNode(), kindVirtualScroll)
+	rowNode := pipe.tree.arena.resolve(vsNode.virtualCold().mountedRows[0].nodeID)
+	lbNode := findNodeByID(rowNode, "r4-row-lb")
+	ovNode := enclosingOverlay(vsNode)
+	extraRef := NewRef()
+	tx := &presentRestartState{
+		width:     160,
+		height:    100,
+		scale:     1,
+		baseTheme: pipe.tree.app.Theme(),
+		baseDir:   pipe.tree.effectiveLayoutDir(),
+	}
+	var failure *virtualRowStep2Failure
+	scope := lbScopeSpec{kind: lbScopeVirtualRow, scopeID: vsNode.id, root: rowNode, failure: &failure}
+	recovered, restart, fatalErr := pipe.routeLBFailureVirtualRow(
+		lbNode, errors.New("r4-row-first-failure"), scope, tx,
+		&purgedFaultMeta{refs: []*Ref{extraRef}},
+	)
+	if recovered || !restart || fatalErr != nil || failure == nil {
+		t.Fatalf("route result = (%v, %v, %v), failure=%+v", recovered, restart, fatalErr, failure)
+	}
+	if pipe.frameRecoveryRounds != 1 {
+		t.Fatalf("recovery rounds = %d, want only the first in-row boundary", pipe.frameRecoveryRounds)
+	}
+	if got := tx.purgedRefHosts[extraRef]; got != ovNode.id {
+		t.Fatalf("first recovery did not consume extraPurged: host=%d want=%d", got, ovNode.id)
+	}
+	if failure.extraPurged != nil {
+		t.Fatalf("consumed extraPurged escaped to outer teardown: %+v", failure.extraPurged)
+	}
+}
+
+func buildOverlayScopeLimitRoot(epoch *State[int]) Element {
+	slotStyle := NewStyle().MinWidth(20).Height(20).Shrink(0).Build()
+	return Row(
+		Div(LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			if epoch.Get(cx) == 0 {
+				return Div()
+			}
+			return makeWaveChain(2, 7, 30)
+		}).Style(NewStyle().Height(20).Shrink(0).Build())).Style(slotStyle),
+		LayoutBuilder(func(_ *Cx, outer BoxConstraints) Element {
+			chainSlot := Div().Style(slotStyle)
+			if outer.MaxWidth < 375 {
+				chainSlot = Div(makeWaveChain(2, 7, 30)).Style(slotStyle)
+			}
+			return Row(
+				chainSlot,
+				LayoutBuilder(func(_ *Cx, inner BoxConstraints) Element {
+					return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+						if inner.MaxWidth < 335 {
+							return LayoutBuilder(nil).ID("r4-cap-tail").Style(NewStyle().Width(60).Height(20).Build())
+						}
+						return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+							return Div().Style(NewStyle().Width(20).Height(20).Build())
+						}).ID("r4-cap-tail").Style(NewStyle().Width(60).Height(20).Build())
+					}).Style(NewStyle().Width(80).Height(20).Build())
+				}).Style(NewStyle().Flex1().Height(20).Build()),
+			).Style(NewStyle().Width(360).Height(20).Build())
+		}).Style(NewStyle().Flex1().Height(20).Build()),
+	).Style(NewStyle().Width(400).Height(40).Build())
+}
+
 func TestLBUnsettledVirtualRowAndOverlayConvergeNextFrame(t *testing.T) {
 	t.Run("virtual row", func(t *testing.T) {
 		root := VirtualScroll(VirtualScrollSpec{
@@ -264,24 +484,98 @@ func TestLBUnsettledVirtualRowAndOverlayConvergeNextFrame(t *testing.T) {
 	})
 
 	t.Run("overlay", func(t *testing.T) {
-		anchorRef := NewRef()
-		root := Column(
-			Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
-			Overlay(OverlaySpec{
-				AnchorRef: anchorRef,
-				Placement: OverlayBelow,
-				Content:   func(*Cx) Element { return Div().Style(NewStyle().Width(20).Height(20).Build()) },
-			}),
-		).Style(NewStyle().Width(440).Height(120).Build())
-		hc := newLBHeadless(t, root, 440, 120, true)
-		ovNode := findFirstKind(hc.win.pipeline.tree.rootNode(), kindOverlay)
-		ovNode.overlayCold().ovDirty |= ovDirtyLayout
-		hc.win.pipeline.restorePendingOverlayPostLayoutSubDirty()
-		if hc.win.pipeline.tree.rootNode().dirty&subDirtyOverlay == 0 {
-			t.Fatal("ovDirtyLayout did not restore subDirtyOverlay on ancestors")
+		assertConverges := func(t *testing.T, hc *headlessCore) {
+			t.Helper()
+			pipe := hc.win.pipeline
+			root := pipe.tree.rootNode()
+			ov := findFirstKind(root, kindOverlay).overlayCold()
+			if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+				t.Fatalf("errors = %v, want exactly one iteration-limit error", hc.Errors())
+			}
+			if tail := findNodeByID(root, "r4-cap-tail"); tail == nil || len(tail.children) != 0 {
+				t.Fatalf("wave 17 did not unmount the tail builder's child: %+v", tail)
+			}
+			if ov.ovDirty&ovDirtyLayout == 0 || root.dirty&subDirtyOverlay == 0 {
+				t.Fatalf("capped frame lost overlay layout dirt: ovDirty=%#x rootDirty=%#x", ov.ovDirty, root.dirty)
+			}
+			layoutsBefore := pipe.counters.Layouts
+			hc.Frame()
+			if pipe.counters.Layouts == layoutsBefore {
+				t.Fatal("pending overlay layout dirt did not drive layout in the second frame")
+			}
+			if ov.ovDirty&ovDirtyLayout != 0 || root.dirty&subDirtyOverlay != 0 {
+				t.Fatalf("second frame did not converge: ovDirty=%#x rootDirty=%#x", ov.ovDirty, root.dirty)
+			}
+			layoutsBefore = pipe.counters.Layouts
+			hc.Frame()
+			if pipe.counters.Layouts != layoutsBefore {
+				t.Fatal("steady frame reran overlay layout slow path")
+			}
+			if len(hc.Errors()) != 1 {
+				t.Fatalf("convergence reported further errors: %v", hc.Errors())
+			}
 		}
-		if errors.Is(hc.win.pipeline.lastVerifyErr, errLayoutBuilderCycle) {
-			t.Fatalf("unexpected cycle after convergence: %v", hc.win.pipeline.lastVerifyErr)
+		assertWarm := func(t *testing.T, hc *headlessCore) {
+			t.Helper()
+			if len(hc.Errors()) != 0 {
+				t.Fatalf("warm-up errors: %v", hc.Errors())
+			}
+			if tail := findNodeByID(hc.win.pipeline.tree.rootNode(), "r4-cap-tail"); tail == nil || len(tail.children) != 1 {
+				t.Fatalf("warm-up did not build the tail builder: %+v", tail)
+			}
 		}
+		mount := func(t *testing.T, content func() Element) *headlessCore {
+			t.Helper()
+			anchorRef := NewRef()
+			root := Column(
+				Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
+				Overlay(OverlaySpec{
+					AnchorRef: anchorRef,
+					Placement: OverlayBelow,
+					Content:   func(*Cx) Element { return content() },
+				}),
+			).Style(NewStyle().Width(440).Height(240).Build())
+			return newLBHeadless(t, root, 440, 240, false)
+		}
+
+		t.Run("plain", func(t *testing.T) {
+			epoch := NewState(0)
+			hc := mount(t, func() Element { return buildOverlayScopeLimitRoot(epoch) })
+			assertWarm(t, hc)
+			hc.Run(func(any) { epoch.Set(1) })
+			assertConverges(t, hc)
+		})
+
+		t.Run("editable reveal", func(t *testing.T) {
+			epoch := NewState(0)
+			edState := NewTextFieldState(makeNumberedLines(40))
+			hc := mount(t, func() Element {
+				return Column(
+					EditableText(EditableTextSpec{State: edState, LineLimits: MultiLine(2, 3)}).
+						ID("r4-overlay-editable").Style(NewStyle().Width(180).Height(60).Build()),
+					buildOverlayScopeLimitRoot(epoch),
+				).Style(NewStyle().Width(400).Height(120).Build())
+			})
+			tree := hc.win.pipeline.tree
+			edID, err := tree.lookupByID("r4-overlay-editable")
+			if err != nil {
+				t.Fatalf("missing overlay editable: %v", err)
+			}
+			hc.Focus(uint64(edID))
+			hc.Frame()
+			edState.SetSelection(CollapsedSelection(len(edState.text)))
+			hc.Frame()
+			assertWarm(t, hc)
+			edNode := tree.arena.resolve(edID)
+			if edNode.scrollCold().offset.Y != 0 {
+				t.Fatalf("offset before typing = %v, want 0", edNode.scrollCold().offset)
+			}
+			hc.SendText("!")
+			hc.Run(func(any) { epoch.Set(1) })
+			if edNode.scrollCold().offset.Y <= 0 {
+				t.Fatalf("editable caret reveal did not run: offset=%v", edNode.scrollCold().offset)
+			}
+			assertConverges(t, hc)
+		})
 	})
 }

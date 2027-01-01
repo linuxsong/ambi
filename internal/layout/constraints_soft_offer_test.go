@@ -138,6 +138,41 @@ func TestSoftMaxSelfContentIndependence(t *testing.T) {
 			tree.ObserveConstraints(observed, true)
 			return root, observed, leaf
 		}},
+		{name: "grid bounded span after growth", minW: 0, maxW: 300, factory: func(tree *Tree) (NodeID, NodeID, NodeID) {
+			root := tree.NewNode(mkStyle(func(style *Style) {
+				style.Display = DisplayGrid
+				style.Size = Size[Dimension]{Width: Length(300), Height: Length(120)}
+				style.JustifyContent = AlignContentStart
+				style.GridTemplateColumns = NewGridTemplateTracks(
+					GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(50), MaxTrackLengthFunc(200))),
+					GridTemplateSingle(TrackAuto()),
+				)
+			}))
+			observed, leaf := softOfferObservedGrid(tree, func(style *Style) {
+				style.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(3)}
+			})
+			tree.SetChildren(root, observed)
+			tree.ObserveConstraints(observed, true)
+			return root, observed, leaf
+		}},
+		{name: "grid auto after fractional track", minW: 0, maxW: 150, factory: func(tree *Tree) (NodeID, NodeID, NodeID) {
+			root := tree.NewNode(mkStyle(func(style *Style) {
+				style.Display = DisplayGrid
+				style.Size = Size[Dimension]{Width: Length(300), Height: Length(120)}
+				style.JustifyContent = AlignContentStart
+				style.GridTemplateColumns = NewGridTemplateTracks(
+					GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(0), MaxTrackFlexFunc(0.5))),
+					GridTemplateSingle(TrackAuto()),
+				)
+			}))
+			observed, leaf := softOfferObservedGrid(tree, func(style *Style) {
+				style.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(3)}
+			})
+			sibling := tree.NewNode(DefaultStyle())
+			tree.SetChildren(root, sibling, observed)
+			tree.ObserveConstraints(observed, true)
+			return root, observed, leaf
+		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -164,25 +199,29 @@ func TestSoftMaxRandomIndependence(t *testing.T) {
 		if !base.Active {
 			continue
 		}
+		baseSize := tree.Layout(observed).Size
 		for _, content := range []float32{0, float32(base.MinWidth*1.5) + 40, 500} {
 			tree.SetLeaf(child, fixedLeaf{w: content, h: content / 2})
 			tree.MarkDirty(child)
 			mustComputeObs(t, tree, root, spec.rootAvail, Options{})
 			got := tree.ObservedConstraints(observed)
-			if !got.Active {
-				continue
+			if got != base {
+				t.Fatalf("tree %d content %v changed constraints: base=%+v got=%+v", iter, content, base, got)
 			}
-			if base.MinWidth != base.MaxWidth {
-				looseChecks++
-				if got.MinWidth != base.MinWidth || got.MaxWidth != base.MaxWidth {
-					t.Fatalf("tree %d content %v changed loose width: base=%+v got=%+v", iter, content, base, got)
+			gotSize := tree.Layout(observed).Size
+			if base.MinWidth == base.MaxWidth {
+				if !f32BitEq(gotSize.Width, baseSize.Width) {
+					t.Fatalf("tree %d content %v changed tight width: base=%v got=%v", iter, content, baseSize.Width, gotSize.Width)
 				}
+			} else {
+				looseChecks++
 			}
-			if base.MinHeight != base.MaxHeight {
-				looseChecks++
-				if got.MinHeight != base.MinHeight || got.MaxHeight != base.MaxHeight {
-					t.Fatalf("tree %d content %v changed loose height: base=%+v got=%+v", iter, content, base, got)
+			if base.MinHeight == base.MaxHeight {
+				if !f32BitEq(gotSize.Height, baseSize.Height) {
+					t.Fatalf("tree %d content %v changed tight height: base=%v got=%v", iter, content, baseSize.Height, gotSize.Height)
 				}
+			} else {
+				looseChecks++
 			}
 		}
 	}

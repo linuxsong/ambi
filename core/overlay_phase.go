@@ -1447,11 +1447,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if needBuild || !prevActive {
 		ov.ovDirty |= ovDirtySemantics
 	}
-	keepDirty := ovDirtySemantics | ovDirtySubPaint | ovDirtyLayout
-	if overlayHasPendingPostLayout(ovNode) {
-		keepDirty |= ovDirtyPostLayout
-	}
-	ov.ovDirty &= keepDirty
+	clearSettledOverlayDirty(ovNode, ov)
 	s.ovProcessed[ovNode.id] = struct{}{}
 	s.placedReady[ovNode.id] = struct{}{}
 	s.placedOrder = append(s.placedOrder, ovNode.id)
@@ -1461,6 +1457,14 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 		p.discoverDirectNestedOverlays(ch, s)
 	}
 	return ovStepProgressed
+}
+
+func clearSettledOverlayDirty(ovNode *RenderNode, ov *overlayCold) {
+	keepDirty := ovDirtySemantics | ovDirtySubPaint | ovDirtyLayout
+	if overlayHasPendingPostLayout(ovNode) {
+		keepDirty |= ovDirtyPostLayout
+	}
+	ov.ovDirty &= keepDirty
 }
 
 func shouldForceDismissTopologyARetry(ovNode *RenderNode, ov *overlayCold) bool {

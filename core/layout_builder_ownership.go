@@ -75,6 +75,28 @@ func (p *framePipeline) stageLBUnmountRoots(roots []*RenderNode, excludeID NodeI
 	return focusChanged
 }
 
+func collectLBBuildPurgedFaultMeta(localSt *phase1State, lbNode *RenderNode, oldChildren []*RenderNode, includeCurrentChildren bool) *purgedFaultMeta {
+	var inactiveDetached []*RenderNode
+	for _, r := range localSt.detachedRoots {
+		if r == nil || r == lbNode || r.flags&flagDead != 0 {
+			continue
+		}
+		if _, live := localSt.activeNodes[r.id]; !live {
+			inactiveDetached = append(inactiveDetached, r)
+		}
+	}
+	var meta purgedFaultMeta
+	collectPurgedFaultMeta(oldChildren, lbNode.id, nil, &meta)
+	collectPurgedFaultMeta(localSt.claimedOrder, lbNode.id, nil, &meta)
+	collectPurgedFaultMeta(inactiveDetached, lbNode.id, nil, &meta)
+	collectPurgedFaultMeta(localSt.detachedRoots, lbNode.id, localSt.activeNodes, &meta)
+	mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
+	if includeCurrentChildren {
+		collectDirectOwnedPurgedFaultMeta(lbNode.children, lbNode, &meta)
+	}
+	return &meta
+}
+
 func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode *RenderNode, oldChildren []*RenderNode, scope lbScopeSpec, tx *presentRestartState) *purgedFaultMeta {
 	var inactiveDetached []*RenderNode
 	for _, r := range localSt.detachedRoots {
@@ -89,12 +111,7 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 		clear(localSt.pendingMount)
 		localSt.pendingMount = localSt.pendingMount[:0]
 	}
-	var meta purgedFaultMeta
-	collectPurgedFaultMeta(oldChildren, lbNode.id, nil, &meta)
-	collectPurgedFaultMeta(localSt.claimedOrder, lbNode.id, nil, &meta)
-	collectPurgedFaultMeta(inactiveDetached, lbNode.id, nil, &meta)
-	collectPurgedFaultMeta(localSt.detachedRoots, lbNode.id, localSt.activeNodes, &meta)
-	mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
+	meta := collectLBBuildPurgedFaultMeta(localSt, lbNode, oldChildren, false)
 
 	p.handleIndex.openFrame()
 	lbNode.children = nil
@@ -128,7 +145,7 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 	if focusChanged {
 		p.syncFocusWithinChainIfNeeded()
 	}
-	return &meta
+	return meta
 }
 
 func (p *framePipeline) routeLBFailureMain(lbNode *RenderNode, err error, tx *presentRestartState, extraPurged *purgedFaultMeta) {
@@ -179,12 +196,12 @@ func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbSc
 
 func (p *framePipeline) routeLBFailureVirtualRow(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
 	rowNode := scope.root
-	recovered, escaped := p.recoverInRowBoundaryStep2(tx, rowNode.parentPtr, rowNode, lbNode.parentPtr, err, extraPurged)
+	recovered, remaining, escaped := p.recoverInRowBoundaryStep2(tx, rowNode.parentPtr, rowNode, lbNode.parentPtr, err, extraPurged)
 	if recovered {
 		return true, false, nil
 	}
 	if scope.failure != nil {
-		*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: escaped, extraPurged: extraPurged}
+		*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: escaped, extraPurged: remaining}
 		return false, true, nil
 	}
 	return false, false, escaped

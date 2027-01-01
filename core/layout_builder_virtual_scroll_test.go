@@ -247,6 +247,10 @@ func TestLBTapeTruncationScopeFilter(t *testing.T) {
 	if !lbTapeKeyInTruncatedVS(key, refTruncated, mainToRef, refTree) {
 		t.Fatal("mapped LB inside Overlay inside truncated VS must be exempt")
 	}
+	collisionKey := oracleLBKey{hostID: refVS.id, path: "main/unmapped"}
+	if lbTapeKeyInTruncatedVS(collisionKey, refTruncated, mainToRef, refTree) {
+		t.Fatal("unmapped main hostID colliding with a truncated reference VS must not be exempt")
+	}
 	tape := newVerifyBuildTape()
 	tape.recordUnfrozenBlockedLBBit(key, lbUnfreezeReconciled)
 	tape.recordLBReconciled(key, false)

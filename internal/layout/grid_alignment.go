@@ -478,6 +478,12 @@ func newGridSoftAxis(tracks []gridTrack, axisFF feedForwardAxis, align AlignCont
 	} else if autoCount > 0 && align == AlignContentStretch && (axisFF.tight || axisFF.fills) {
 		soft.share, soft.stretches = f64Max(free, 0)/float64(autoCount), true
 	}
+	var used float64
+	for i := range tracks {
+		size, _ := soft.trackSize(&tracks[i], effScale)
+		used += size
+	}
+	soft.rest = f64Max(soft.space-used, 0)
 	return soft
 }
 

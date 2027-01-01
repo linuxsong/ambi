@@ -2121,11 +2121,7 @@ func (p *framePipeline) settleOverlayEditableReveal(st *presentRestartState, n *
 	if ov.ovDirty&ovDirtyPaint != 0 {
 		p.render.visualStale = true
 	}
-	keepDirty := ovDirtySemantics | ovDirtySubPaint
-	if overlayHasPendingPostLayout(ovNode) {
-		keepDirty |= ovDirtyPostLayout
-	}
-	ov.ovDirty &= keepDirty
+	clearSettledOverlayDirty(ovNode, ov)
 	return true
 }
 

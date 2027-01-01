@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -1524,20 +1525,23 @@ func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
 			wantEligible: true,
 		},
 		{
-			name: "semantic_disabled_without_focus",
-			node: platform.AXNode{Role: "textfield", Disabled: true},
+			name:         "semantic_disabled_without_focus",
+			node:         platform.AXNode{Role: "textfield", Disabled: true},
+			wantEligible: true,
 		},
 		{
 			name: "semantic_disabled_explicit_read_only",
 			node: platform.AXNode{
 				Role: "textfield", Disabled: true, ReadOnly: true, Actions: []string{"focus"},
 			},
+			wantEligible: true,
 		},
 		{
 			name: "semantic_disabled_busy",
 			node: platform.AXNode{
 				Role: "textfield", Disabled: true, Busy: true, Actions: []string{"focus"},
 			},
+			wantEligible: true,
 		},
 		{
 			name: "semantic_disabled_secure",
@@ -1546,8 +1550,17 @@ func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
 			},
 		},
 		{
-			name: "enabled_derived_read_only",
-			node: platform.AXNode{Role: "textfield", Actions: []string{"focus"}},
+			name:         "enabled_derived_read_only",
+			node:         platform.AXNode{Role: "textfield", Actions: []string{"focus"}},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_button",
+			node: platform.AXNode{Role: "button", Disabled: true, Actions: []string{"focus"}},
+		},
+		{
+			name: "semantic_disabled_select_only_combobox",
+			node: platform.AXNode{Role: "combobox", Disabled: true, Actions: []string{"focus"}},
 		},
 	}
 
@@ -1568,10 +1581,12 @@ func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
 			if entry.textBridgeEligible != tc.wantEligible {
 				t.Fatalf("textBridgeEligible = %t, want %t", entry.textBridgeEligible, tc.wantEligible)
 			}
-			if tc.wantEligible {
-				if u.attrs["aria-disabled"] != "true" || !u.focusable || entry.canSetValue {
-					t.Fatalf("semantic-disabled focusable field lost state: %+v", u)
-				}
+			if entry.canSetValue || u.focusable != slices.Contains(tc.node.Actions, "focus") ||
+				(u.attrs["aria-disabled"] == "true") != tc.node.Disabled {
+				t.Fatalf("node lost disabled/focus state: canSetValue=%t %+v", entry.canSetValue, u)
+			}
+			if tc.wantEligible && u.attrs["aria-readonly"] != "true" {
+				t.Fatalf("eligible field without set_value must mirror aria-readonly: %+v", u)
 			}
 		})
 	}

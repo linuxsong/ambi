@@ -594,6 +594,11 @@ func (b *SemanticsBuilder) Busy(busy bool) *SemanticsBuilder {
 // descendants, never sets flagDisabled, and never prunes keyboard focus).
 // Exported semantics report the logical OR of physical and semantic disabled
 // state; focus eligibility continues to be signaled by HasAction("focus").
+//
+// It affects only exported semantics and non-focus accessibility/agent actions;
+// pointer, keyboard, shortcut, paste, and IME input keep their physical behavior.
+// To also block physical activation or text editing while staying focusable,
+// pair it with BlockActivation(true) or EditableTextSpec.ReadOnly respectively.
 func (b *SemanticsBuilder) Disabled(disabled bool) *SemanticsBuilder {
 	if b == nil {
 		return nil

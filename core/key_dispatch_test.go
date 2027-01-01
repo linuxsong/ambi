@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestCanonicalizeKeyAndUnifiedFIFOQueue(t *testing.T) {
@@ -1912,6 +1914,177 @@ func TestSemanticsReadOnlyDoesNotBlockPhysicalInput(t *testing.T) {
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestSemanticsDisabledDoesNotBlockPhysicalActivation(t *testing.T) {
+	t.Parallel()
+
+	app := NewApp()
+	defer app.closeApp()
+	shortcutAct := NewAction("sem.dis.shortcut", Interact)
+	if err := app.BindKeys(Key("ctrl-k", shortcutAct)); err != nil {
+		t.Fatalf("BindKeys: %v", err)
+	}
+
+	semOnlyClicks, physBlockedClicks, shortcutHits := 0, 0, 0
+	semOnlyRef, physBlockedRef := NewRef(), NewRef()
+	boxStyle := NewStyle().Width(60).Height(30).Build()
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		App:    app,
+		Width:  200,
+		Height: 120,
+		Root: Column(
+			WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+				Div().ID("sem-dis-btn").Ref(semOnlyRef).Focusable(true).Style(boxStyle).
+					On(shortcutAct.Handle(func(*Cx) error { shortcutHits++; return nil })).
+					OnClick(func(*Cx) { semOnlyClicks++ })),
+			WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+				Div().ID("phys-dis-btn").Ref(physBlockedRef).Focusable(true).BlockActivation(true).Style(boxStyle).
+					OnClick(func(*Cx) { physBlockedClicks++ })),
+		),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	for _, tc := range []struct {
+		id         string
+		ref        *Ref
+		clicks     *int
+		wantClicks int
+	}{
+		{id: "sem-dis-btn", ref: semOnlyRef, clicks: &semOnlyClicks, wantClicks: 3},
+		{id: "phys-dis-btn", ref: physBlockedRef, clicks: &physBlockedClicks},
+	} {
+		sendMouseClickNode(t, hc, tc.ref)
+		hc.Blur()
+		hc.Settle()
+		if !hc.PerformAction(tc.id, "focus", "") {
+			t.Fatalf("%s: semantic focus must stay allowed", tc.id)
+		}
+		hc.Settle()
+		expectFocusNode(t, hc, tc.ref, tc.id+" semantic focus")
+		hc.win.sendKey(KeyEvent{Key: KeySpace})
+		hc.win.sendKey(KeyEvent{Key: KeyEnter})
+		hc.Settle()
+		if *tc.clicks != tc.wantClicks {
+			t.Fatalf("%s: click+Space+Enter fired %d times, want %d", tc.id, *tc.clicks, tc.wantClicks)
+		}
+
+		for _, op := range []string{"activate", "press"} {
+			if hc.PerformAction(tc.id, op, "") {
+				t.Fatalf("%s: PerformAction(%q) must be rejected", tc.id, op)
+			}
+		}
+		res := aw.Act(corebridge.AgentActRequest{
+			Rev: aw.WaitState().SemRev, Target: tc.id, Op: "activate", GrantedCap: corebridge.AgentCapMutate,
+		})
+		if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+			t.Fatalf("%s: Act(activate) = %+v, want disabled/Executed=false", tc.id, res)
+		}
+		if *tc.clicks != tc.wantClicks {
+			t.Fatalf("%s: rejected semantic actions fired click: got %d, want %d", tc.id, *tc.clicks, tc.wantClicks)
+		}
+	}
+
+	hc.win.requestFocusRef(semOnlyRef)
+	hc.Settle()
+	hc.win.sendKey(KeyEvent{Key: "k", Modifiers: ModifierControl})
+	hc.Settle()
+	if shortcutHits != 1 {
+		t.Fatalf("physical shortcut hits = %d, want 1", shortcutHits)
+	}
+	res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "sem.dis.shortcut", GrantedCap: corebridge.AgentCapInteract})
+	if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed || shortcutHits != 1 {
+		t.Fatalf("Invoke from semantic-disabled focus = %+v hits=%d, want disabled/Executed=false/hits=1", res, shortcutHits)
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestSemanticsDisabledEditableTextPhysicalBoundary(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		readOnly bool
+	}{
+		{name: "semantic_disabled_only"},
+		{name: "semantic_disabled_physical_read_only", readOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := NewTextFieldState("base")
+			hc := newIMEHeadless(t, WithSemantics(NewSemantics().Disabled(true).Build(),
+				EditableText(EditableTextSpec{State: st, LineLimits: SingleLine(), ReadOnly: tc.readOnly}).
+					ID("ed").Style(imeFieldStyle())), 260, 100)
+			hc.win.setIMECaptureHook(&spyIMECommitSink{})
+			if !hc.PerformAction("ed", "focus", "") {
+				t.Fatal("semantic focus must stay allowed")
+			}
+			hc.SettleSync()
+			nid, err := hc.win.pipeline.tree.lookupByID("ed")
+			if err != nil || hc.FocusedNode() != uint64(nid) {
+				t.Fatalf("semantic focus: focused=%d node=%d err=%v", hc.FocusedNode(), nid, err)
+			}
+
+			mod := modKeyForOS(runtime.GOOS)
+			for _, step := range []struct {
+				name string
+				run  func()
+				want string
+			}{
+				{name: "text input", run: func() { hc.win.sendText("A") }, want: "baseA"},
+				{name: "printable key", run: func() { hc.win.sendKey(KeyEvent{Key: "b", Text: "b"}) }, want: "baseAb"},
+				{name: "Backspace", run: func() { hc.win.sendKey(KeyEvent{Key: KeyBackspace}) }, want: "baseA"},
+				{name: "platform paste", run: func() { hc.win.deliverPaste(platform.PasteData{Text: "P", HasText: true}) }, want: "baseAP"},
+				{name: "Mod+V", run: func() {
+					if err := hc.SetClipboardData(corebridge.ClipboardDataDTO{Text: "V", HasText: true}); err != nil {
+						t.Fatalf("SetClipboardData: %v", err)
+					}
+					hc.win.sendKey(KeyEvent{Key: "v", Modifiers: mod})
+				}, want: "baseAPV"},
+				{name: "IME composition", run: func() {
+					hc.win.sendPreedit("ni", 2)
+					hc.Frame()
+					if hc.win.ime.comp.active == tc.readOnly {
+						t.Fatalf("composition active = %t, want %t", hc.win.ime.comp.active, !tc.readOnly)
+					}
+					hc.win.sendIMECommit(platform.IMECommitEvent{Session: hc.win.ime.session.id, FromComposition: true, Text: "你"})
+				}, want: "baseAPV你"},
+			} {
+				step.run()
+				hc.Settle()
+				want := step.want
+				if tc.readOnly {
+					want = "base"
+				}
+				if got := st.PeekText(); got != want {
+					t.Fatalf("%s: text = %q, want %q", step.name, got, want)
+				}
+			}
+			if live := hc.win.ime.session.id != 0; live == tc.readOnly {
+				t.Fatalf("live IME session = %t, want %t", live, !tc.readOnly)
+			}
+
+			before := st.PeekText()
+			if hc.PerformAction("ed", "set_value", "rejected") {
+				t.Fatal("PerformAction(set_value) must be rejected")
+			}
+			aw := hc.win.agentWindow()
+			res := aw.Act(corebridge.AgentActRequest{
+				Rev: aw.WaitState().SemRev, Target: "ed", Op: "set_value",
+				ValueString: "rejected", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate,
+			})
+			if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+				t.Fatalf("Act(set_value) = %+v, want disabled/Executed=false", res)
+			}
+			if got := st.PeekText(); got != before {
+				t.Fatalf("rejected semantic writes changed text: %q -> %q", before, got)
+			}
+			assertSettledOracle(t, hc, "semantic disabled editing")
+		})
 	}
 }
 

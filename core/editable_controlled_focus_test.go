@@ -288,6 +288,8 @@ func TestControlledCompositionFocusDoesNotDeferOutsideStrictCommitOnBlur(t *test
 			stateA := NewTextFieldState("a")
 			stateB := NewTextFieldState("b")
 			refB := NewRef()
+			readOnly := NewState(false)
+			secure := NewState(false)
 			spec := EditableTextSpec{State: stateA}
 			switch mode {
 			case "none":
@@ -298,10 +300,14 @@ func TestControlledCompositionFocusDoesNotDeferOutsideStrictCommitOnBlur(t *test
 				spec.Controlled = ControlledText{Mode: ControlledTextStrict, Text: "a"}
 				spec.ReadOnly = mode == "read_only"
 			}
-			hc := newIMEHeadless(t, Func(func(*Cx) Element {
-				var field Element = EditableText(spec).ID("mode-a").Style(imeFieldStyle())
+			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+				currentSpec := spec
+				if mode == "read_only" {
+					currentSpec.ReadOnly = readOnly.Get(cx)
+				}
+				var field Element = EditableText(currentSpec).ID("mode-a").Style(imeFieldStyle())
 				if mode == "secure" {
-					field = WithSemantics(NewSemantics().Secure(true).Build(), field)
+					field = WithSemantics(NewSemantics().Secure(secure.Get(cx)).Build(), field)
 				}
 				return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
 			}), 320, 120)
@@ -310,6 +316,15 @@ func TestControlledCompositionFocusDoesNotDeferOutsideStrictCommitOnBlur(t *test
 			}
 			focusEditableByID(t, hc, "mode-a")
 			hc.win.sendPreedit("x", 1)
+			if (mode == "read_only" || mode == "secure") && !hc.win.ime.comp.active {
+				t.Fatalf("%s did not establish an active composition before its same-frame transition", mode)
+			}
+			switch mode {
+			case "read_only":
+				readOnly.Set(true)
+			case "secure":
+				secure.Set(true)
+			}
 			hc.Focus(uint64(refB.NodeID()))
 			hc.Frame()
 			if hc.win.focus.deferred.active || hc.FocusedNode() != uint64(refB.NodeID()) {
@@ -323,6 +338,76 @@ func TestControlledCompositionFocusDoesNotDeferOutsideStrictCommitOnBlur(t *test
 				t.Fatalf("%s settled text to %q, want %q", mode, stateA.PeekText(), wantA)
 			}
 			assertFrameOracle(t, hc, "non-deferred focus mode")
+		})
+	}
+}
+
+func TestControlledStrictDeferredFocusOnChangeUpdatesOnEditEnd(t *testing.T) {
+	for _, action := range []string{"replace", "clear", "state_swap"} {
+		t.Run(action, func(t *testing.T) {
+			stateA := NewTextFieldState("a")
+			nextState := NewTextFieldState("next")
+			stateB := NewTextFieldState("b")
+			refB := NewRef()
+			changedCallback := NewState(false)
+			swapped := NewState(false)
+			var oldEnds, newEnds []EditEndEvent
+			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+				current := stateA
+				if action == "state_swap" && swapped.Get(cx) {
+					current = nextState
+				}
+				onEditEnd := func(_ *Cx, ev EditEndEvent) { oldEnds = append(oldEnds, ev) }
+				if action == "replace" && changedCallback.Get(cx) {
+					onEditEnd = func(_ *Cx, ev EditEndEvent) { newEnds = append(newEnds, ev) }
+				}
+				if action == "clear" && changedCallback.Get(cx) {
+					onEditEnd = nil
+				}
+				if action == "state_swap" && swapped.Get(cx) {
+					onEditEnd = func(_ *Cx, ev EditEndEvent) { newEnds = append(newEnds, ev) }
+				}
+				return Column(
+					EditableText(EditableTextSpec{
+						State:      current,
+						Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+						OnChange: func(*Cx, string) {
+							switch action {
+							case "replace", "clear":
+								changedCallback.Set(true)
+							case "state_swap":
+								swapped.Set(true)
+							}
+						},
+						OnEditEnd: onEditEnd,
+					}).ID("callback-change-a").Style(imeFieldStyle()),
+					EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
+				)
+			}), 320, 120)
+			focusEditableByID(t, hc, "callback-change-a")
+			hc.win.sendPreedit("x", 1)
+			hc.Focus(uint64(refB.NodeID()))
+			hc.Frame()
+			assertFrameOracle(t, hc, "OnChange callback update frame N")
+			hc.Frame()
+			if hc.FocusedNode() != uint64(refB.NodeID()) || hc.win.focus.deferred.active {
+				t.Fatalf("callback update focus=%d deferred=%v", hc.FocusedNode(), hc.win.focus.deferred.active)
+			}
+			switch action {
+			case "replace":
+				if len(oldEnds) != 0 || len(newEnds) != 1 || newEnds[0].Changed {
+					t.Fatalf("replacement OnEditEnd old=%v new=%v, want old=0/new=1 unchanged", oldEnds, newEnds)
+				}
+			case "clear":
+				if len(oldEnds) != 0 || len(newEnds) != 0 {
+					t.Fatalf("cleared OnEditEnd old=%v new=%v, want no callbacks", oldEnds, newEnds)
+				}
+			case "state_swap":
+				if len(oldEnds) != 1 || !oldEnds[0].Changed || len(newEnds) != 0 {
+					t.Fatalf("state swap must retain old callback: old=%v new=%v", oldEnds, newEnds)
+				}
+			}
+			assertFrameOracle(t, hc, "OnChange callback update settled")
 		})
 	}
 }
@@ -385,6 +470,46 @@ func TestControlledStrictDeferredFocusOnChangeReentrancy(t *testing.T) {
 			assertFrameOracle(t, hc, "reentrant OnChange settled")
 		})
 	}
+}
+
+func TestControlledStrictDeferredFocusSecondRoundAfterFocusRestore(t *testing.T) {
+	stateA := NewTextFieldState("a")
+	stateB := NewTextFieldState("b")
+	refB := NewRef()
+	var changes []string
+	var editEnds []EditEndEvent
+	hc := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{
+			State:      stateA,
+			Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+			OnChange:   func(_ *Cx, value string) { changes = append(changes, value) },
+			OnEditEnd:  func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
+		}).ID("second-round-a").Style(imeFieldStyle()),
+		EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
+	), 320, 120)
+	idA := focusEditableByID(t, hc, "second-round-a")
+	hc.win.sendPreedit("x", 1)
+	hc.Focus(uint64(refB.NodeID()))
+	root := hc.win.pipeline.tree.rootNode()
+	if !hc.win.deferFocusForStrictComposition(root, false, 0) {
+		t.Fatal("first strict focus round did not defer")
+	}
+	hc.Focus(uint64(idA))
+	hc.win.settleFocusOnCommit(root, false, 0)
+	if hc.FocusedNode() != uint64(idA) || hc.win.focus.deferred.active || hc.win.pipeline.lifecycle.pendingStrictBlurCommit || !hc.win.ime.comp.active {
+		t.Fatalf("focus restore did not preserve the live composition: focus=%d deferred=%v pending=%v comp=%v",
+			hc.FocusedNode(), hc.win.focus.deferred.active, hc.win.pipeline.lifecycle.pendingStrictBlurCommit, hc.win.ime.comp.active)
+	}
+	hc.Focus(uint64(refB.NodeID()))
+	hc.Frame()
+	if len(changes) != 1 || changes[0] != "ax" || !hc.win.focus.deferred.active || hc.win.ime.comp.active {
+		t.Fatalf("second strict focus round did not commit exactly once: changes=%v deferred=%v comp=%v", changes, hc.win.focus.deferred.active, hc.win.ime.comp.active)
+	}
+	hc.Frame()
+	if hc.FocusedNode() != uint64(refB.NodeID()) || len(editEnds) != 1 || editEnds[0].Changed || len(changes) != 1 {
+		t.Fatalf("second strict focus round settlement: focus=%d editEnds=%v changes=%v", hc.FocusedNode(), editEnds, changes)
+	}
+	assertFrameOracle(t, hc, "second strict focus round")
 }
 
 func TestControlledStrictDeferredFocusOnChangeIdentityTransitions(t *testing.T) {
@@ -608,6 +733,9 @@ func TestControlledStrictDeferredFocusPreservesNestedOverlayRestore(t *testing.T
 	if hc.FocusedNode() != uint64(idA) || !hc.win.focus.deferred.active {
 		t.Fatalf("O1 close settled too early: focus=%d deferred=%v", hc.FocusedNode(), hc.win.focus.deferred.active)
 	}
+	if len(hc.win.focus.overlayStack) == 0 {
+		t.Fatal("deferred nested overlay restore lost the entire overlay stack")
+	}
 	for i, entry := range hc.win.focus.overlayStack {
 		if entry.overlayID == 0 {
 			t.Fatalf("deferred overlay stack entry %d was cleared: %+v", i, hc.win.focus.overlayStack)
@@ -628,50 +756,93 @@ func TestControlledStrictDeferredFocusPostEventBudgetEnqueuesOnce(t *testing.T) 
 	stateA := NewTextFieldState("a")
 	stateB := NewTextFieldState("b")
 	refB := NewRef()
+	mounted := NewState(true)
 	var changes []string
 	var editEnds []EditEndEvent
-	hc := newIMEHeadless(t, Column(
-		EditableText(EditableTextSpec{
-			State:      stateA,
-			Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
-			OnChange:   func(_ *Cx, value string) { changes = append(changes, value) },
-			OnEditEnd:  func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
-		}).ID("budget-a").Style(imeFieldStyle()),
-		EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
-	), 320, 120)
+	hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+		var field Element
+		if mounted.Get(cx) {
+			field = EditableText(EditableTextSpec{
+				State:      stateA,
+				Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+				OnChange:   func(_ *Cx, value string) { changes = append(changes, value) },
+				OnEditEnd:  func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
+			}).ID("budget-a").Style(imeFieldStyle())
+		}
+		return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
+	}), 320, 120)
 	focusEditableByID(t, hc, "budget-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
-	for range maxPostCommitEventsPerBatch {
-		hc.win.pipeline.lifecycle.postEvents = append(hc.win.pipeline.lifecycle.postEvents, func() {})
+	for i := range maxPostCommitEventsPerBatch {
+		if i == 0 {
+			hc.win.pipeline.enqueuePostEvent(func() { mounted.Set(false) })
+			continue
+		}
+		hc.win.pipeline.enqueuePostEvent(func() {})
 	}
-	root := hc.win.pipeline.tree.rootNode()
-	if !hc.win.deferFocusForStrictComposition(root, false, 0) {
-		t.Fatal("strict composition did not defer focus")
+	hc.Frame()
+	l := &hc.win.pipeline.lifecycle
+	if len(l.postEvents) != 0 || l.postHead != 0 || l.pendingStrictBlurCommit {
+		t.Fatalf("strict completion injected a queued closure: posts=%d head=%d pending=%v", len(l.postEvents), l.postHead, l.pendingStrictBlurCommit)
 	}
-	if !hc.win.deferFocusForStrictComposition(root, false, 0) {
-		t.Fatal("strict composition did not keep focus deferred")
+	if len(changes) != 1 || changes[0] != "ax" || len(editEnds) != 0 || hc.win.ime.comp.active {
+		t.Fatalf("budget commit before unmount: changes=%v editEnds=%v comp=%v", changes, editEnds, hc.win.ime.comp.active)
 	}
-	if got := len(hc.win.pipeline.lifecycle.postEvents); got != maxPostCommitEventsPerBatch+1 {
-		t.Fatalf("deferred completion was enqueued more than once: len=%d", got)
+	assertFrameOracle(t, hc, "post budget commit before unmount")
+	hc.Frame()
+	if len(changes) != 1 || len(editEnds) != 0 || hc.FocusedNode() != uint64(refB.NodeID()) || hc.win.focus.deferred.active {
+		t.Fatalf("post budget unmount settlement: changes=%v editEnds=%v focus=%d deferred=%v", changes, editEnds, hc.FocusedNode(), hc.win.focus.deferred.active)
 	}
-	hc.win.pipeline.drainPostEvents()
-	if len(changes) != 0 || !hc.win.focus.deferred.active || !hc.win.pipeline.lifecycle.hasPostEvents() {
-		t.Fatalf("post budget did not leave completion queued: changes=%v deferred=%v posts=%v",
-			changes, hc.win.focus.deferred.active, hc.win.pipeline.lifecycle.hasPostEvents())
+	assertFrameOracle(t, hc, "post budget deferred unmount settlement")
+}
+
+func TestControlledStrictDeferredFocusCrossFrameDrainBeforeUnmount(t *testing.T) {
+	stateA := NewTextFieldState("a")
+	stateB := NewTextFieldState("b")
+	refB := NewRef()
+	mounted := NewState(true)
+	var changes []string
+	var editEnds []EditEndEvent
+	changeSawLiveNode := false
+	var idA NodeID
+	var hc *headlessCore
+	hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+		var field Element
+		if mounted.Get(cx) {
+			field = EditableText(EditableTextSpec{
+				State:      stateA,
+				Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+				OnChange: func(_ *Cx, value string) {
+					changes = append(changes, value)
+					n := hc.win.pipeline.tree.arena.resolve(idA)
+					changeSawLiveNode = n != nil && n.flags&flagDead == 0
+				},
+				OnEditEnd: func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
+			}).ID("cross-frame-a").Style(imeFieldStyle())
+		}
+		return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
+	}), 320, 120)
+	idA = focusEditableByID(t, hc, "cross-frame-a")
+	hc.win.sendPreedit("x", 1)
+	hc.Focus(uint64(refB.NodeID()))
+	hc.win.input.dispatchDepth++
+	hc.Frame()
+	hc.win.input.dispatchDepth--
+	if !hc.win.focus.deferred.active || !hc.win.ime.comp.active || !hc.win.pipeline.lifecycle.pendingStrictBlurCommit || len(changes) != 0 {
+		t.Fatalf("dispatchDepth frame N drained too early: deferred=%v comp=%v pending=%v changes=%v",
+			hc.win.focus.deferred.active, hc.win.ime.comp.active, hc.win.pipeline.lifecycle.pendingStrictBlurCommit, changes)
 	}
-	if !hc.win.deferFocusForStrictComposition(root, false, 0) {
-		t.Fatal("pending strict composition stopped deferring focus")
+	mounted.Set(false)
+	budgets := defaultTurnTimerBudgets()
+	hc.win.pipeline.runFrameWithTimerBudget(&budgets, false)
+	if len(changes) != 1 || changes[0] != "ax" || !changeSawLiveNode || len(editEnds) != 0 {
+		t.Fatalf("cross-frame drain did not commit before unmount: changes=%v live=%v editEnds=%v", changes, changeSawLiveNode, editEnds)
 	}
-	hc.win.pipeline.drainPostEvents()
-	if len(changes) != 1 || changes[0] != "ax" {
-		t.Fatalf("deferred completion ran %v, want one ax callback", changes)
+	if hc.FocusedNode() != uint64(refB.NodeID()) || hc.win.focus.deferred.active || hc.win.ime.comp.active {
+		t.Fatalf("cross-frame unmount did not settle focus: focus=%d deferred=%v comp=%v", hc.FocusedNode(), hc.win.focus.deferred.active, hc.win.ime.comp.active)
 	}
-	hc.SettleSync()
-	if len(changes) != 1 || len(editEnds) != 1 || editEnds[0].Changed || hc.FocusedNode() != uint64(refB.NodeID()) {
-		t.Fatalf("post budget duplicated settlement: changes=%v editEnds=%v focus=%d", changes, editEnds, hc.FocusedNode())
-	}
-	assertFrameOracle(t, hc, "post budget deferred settlement")
+	assertFrameOracle(t, hc, "cross-frame drain before unmount")
 }
 
 func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
@@ -917,7 +1088,7 @@ func TestControlledStrictDeferredFocusEarlierExitPostEvent(t *testing.T) {
 				}).ID("exit-a").Style(imeFieldStyle()),
 				EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 			), 320, 120)
-			focusEditableByID(t, hc, "exit-a")
+			idA := focusEditableByID(t, hc, "exit-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Focus(uint64(refB.NodeID()))
 			hc.win.pipeline.enqueuePostEvent(func() {
@@ -934,29 +1105,75 @@ func TestControlledStrictDeferredFocusEarlierExitPostEvent(t *testing.T) {
 				t.Fatal("strict composition did not defer before exit")
 			}
 			hc.win.pipeline.drainPostEvents()
-			changesAfterExit := changes
-			endsAfterExit := len(editEnds)
 			for range 4 {
 				hc.win.pipeline.drainPostEvents()
-			}
-			if changes != changesAfterExit || len(editEnds) != endsAfterExit || changes > 1 || len(editEnds) > 1 {
-				t.Fatalf("exit duplicated callbacks: changes=%d->%d editEnds=%v", changesAfterExit, changes, editEnds)
 			}
 			switch exit {
 			case "hide":
 				if !hc.win.effectiveHidden() {
 					t.Fatal("hide did not take effect")
 				}
+				hc.Focus(uint64(idA))
+				assertSettledOracle(t, hc, "earlier hide postEvent")
 			case "deactivate":
 				if hc.win.active {
 					t.Fatal("deactivate did not take effect")
 				}
+				hc.Focus(uint64(idA))
+				assertSettledOracle(t, hc, "earlier deactivate postEvent")
 			case "close":
-				if !hc.win.closed {
-					t.Fatal("close did not take effect")
+				if !hc.win.closed || hc.win.focus.nodeID != 0 || hc.win.focus.activeEdit.state != nil ||
+					hc.win.focus.activeEdit.onEditEnd != nil || hc.win.focus.overlayStack != nil || hc.win.pipeline.lifecycle.hasPostEvents() {
+					t.Fatalf("close did not clear focus and lifecycle memory: closed=%v focus=%+v postEvents=%v",
+						hc.win.closed, hc.win.focus, hc.win.pipeline.lifecycle.hasPostEvents())
 				}
 			}
-			assertFrameOracle(t, hc, "earlier exit postEvent")
+			if changes != 0 || len(editEnds) != 0 || hc.win.ime.comp.active || hc.win.focus.deferred.active || hc.win.pipeline.lifecycle.pendingStrictBlurCommit {
+				t.Fatalf("exit left strict composition work: changes=%d editEnds=%v comp=%v deferred=%v pending=%v",
+					changes, editEnds, hc.win.ime.comp.active, hc.win.focus.deferred.active, hc.win.pipeline.lifecycle.pendingStrictBlurCommit)
+			}
 		})
 	}
+}
+
+func TestControlledEditableHeadlessInspectionUsesPendingFrameProjection(t *testing.T) {
+	state := NewTextFieldState("abc")
+	state.SetSelection(CollapsedSelection(3))
+	control := NewState(ControlledText{Mode: ControlledTextExternal, Text: "abc"})
+	checking := false
+	captured := false
+	var inspectText, fieldText string
+	var caret, anchor int
+	var fieldOK bool
+	var hc *headlessCore
+	hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+		return Column(
+			EditableText(EditableTextSpec{State: state, Controlled: control.Get(cx)}).ID("inspect-projection").Style(imeFieldStyle()),
+			Canvas(func(*Painter) {
+				if !checking || captured {
+					return
+				}
+				captured = true
+				info, err := hc.Inspect("inspect-projection")
+				if err != nil {
+					t.Errorf("Inspect during projected paint: %v", err)
+					return
+				}
+				if info.Text != nil {
+					inspectText = info.Text.Content
+				}
+				fieldText, caret, anchor, fieldOK = hc.FieldText("inspect-projection")
+			}).Style(NewStyle().Width(10).Height(10).Build()),
+		)
+	}), 260, 100)
+	focusEditableByID(t, hc, "inspect-projection")
+	checking = true
+	control.Set(ControlledText{Mode: ControlledTextExternal, Text: "controlled"})
+	hc.Frame()
+	checking = false
+	if !captured || inspectText != "controlled" || !fieldOK || fieldText != "controlled" || caret != 3 || anchor != 3 {
+		t.Fatalf("frame projection inspection: captured=%v inspect=%q field=%q caret=%d anchor=%d ok=%v",
+			captured, inspectText, fieldText, caret, anchor, fieldOK)
+	}
+	assertFrameOracle(t, hc, "Headless inspection frame projection")
 }

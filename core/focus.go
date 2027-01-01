@@ -1489,13 +1489,7 @@ func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScr
 		return false
 	}
 	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
-	if !f.deferred.active {
-		w.pipeline.enqueuePostEvent(func() {
-			if w.focus.deferred.active {
-				w.finishComposition(compEndByPolicy)
-			}
-		})
-	}
+	w.pipeline.lifecycle.pendingStrictBlurCommit = true
 	f.deferred = deferredFocusSettlement{
 		active:             true,
 		hadExplicitScroll:  hadExplicitScroll,
@@ -1516,6 +1510,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		return
 	}
 	f.deferred = deferredFocusSettlement{}
+	w.pipeline.lifecycle.pendingStrictBlurCommit = false
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending
@@ -1775,6 +1770,9 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 
 	oldID := old.nodeID
 	oldTarget := tree.arena.resolve(oldID)
+	if oldTarget != nil && oldTarget.flags&flagDead == 0 && oldTarget.kind == kindEditableText && oldTarget.cold != nil && oldTarget.cold.editable != nil && oldTarget.cold.editable.state == old.state {
+		old.onEditEnd = oldTarget.cold.editable.spec.OnEditEnd
+	}
 	if hasActiveComp {
 		compText := w.ime.comp.text
 		w.discardCompositionInFrame(tree)

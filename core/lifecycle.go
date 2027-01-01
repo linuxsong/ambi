@@ -32,13 +32,15 @@ type lifecycleHub struct {
 	hiddenDismissFrameGen   uint64
 	drainingPostEvents      bool
 	drainingUnmounts        bool
+	pendingStrictBlurCommit bool
 	onUnmountBatchDone      []func(outerPanicking bool)
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
 	return l != nil && (l.scrollHead < len(l.pendingScrollEvents) ||
 		l.observerEvents.hasPending() ||
-		l.postHead < len(l.postEvents))
+		l.postHead < len(l.postEvents) ||
+		l.pendingStrictBlurCommit)
 }
 
 func (p *framePipeline) enqueueBoundaryError(fn func(error), err error) {
@@ -496,6 +498,22 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
+	if p.win != nil && p.win.input.dispatchDepth == 0 && p.lifecycle.pendingStrictBlurCommit && !p.lifecycle.drainingPostEvents {
+		didWork = true
+		p.runBatchedFrameWork(app, false)
+		if p.win.closed {
+			completed = true
+			return hitMask, limitNow
+		}
+		drained := p.win.drainAppWork()
+		if app != nil {
+			app.flushOverflowStateWakes()
+		}
+		if !drained || p.win.closed {
+			completed = true
+			return hitMask, limitNow
+		}
+	}
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
 	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
 		didWork = true
@@ -902,6 +920,7 @@ func (p *framePipeline) drainPostEvents() {
 			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
+			l.pendingStrictBlurCommit = false
 			clear(l.pendingHiddenDismissals)
 			l.pendingHiddenDismissals = nil
 			return
@@ -933,6 +952,12 @@ func (p *framePipeline) drainPostEvents() {
 		l.postHead++
 		if fn != nil {
 			fn()
+		}
+	}
+	if l.pendingStrictBlurCommit {
+		l.pendingStrictBlurCommit = false
+		if p.win != nil && !p.win.closed && p.win.focus.deferred.active {
+			p.win.finishComposition(compEndByPolicy)
 		}
 	}
 }

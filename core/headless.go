@@ -1538,7 +1538,8 @@ func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor 
 	if ec.redacted || n.flags&flagRedacted != 0 || editableIsSecure(n) || ec.state == nil {
 		return "", 0, 0, false
 	}
-	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true
+	doc := ec.frameDocView()
+	return doc.text, doc.sel.Focus, doc.sel.Anchor, true
 }
 
 func (hc *headlessCore) FieldText(id string) (text string, caret, anchor int, ok bool) {

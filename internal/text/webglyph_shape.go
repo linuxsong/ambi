@@ -266,17 +266,21 @@ type webPlan struct {
 	faces []*faceRec
 }
 
+// hasWebGlyphProviderLocked reports whether a web glyph provider is set.
+func (fs *FontSystem) hasWebGlyphProviderLocked() bool {
+	s := fs.webGlyph
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed && s.provider != nil
+}
+
 // webPlanLocked returns a plan for text in the given styles, or nil without a
 // provider.
 func (fs *FontSystem) webPlanLocked(chains []*chain, styles []styleInfo, dpr float32) *webPlan {
-	s := fs.webGlyph
-	if s == nil {
-		return nil
-	}
-	s.mu.Lock()
-	active := !s.closed && s.provider != nil
-	s.mu.Unlock()
-	if !active {
+	if !fs.hasWebGlyphProviderLocked() {
 		return nil
 	}
 	// Without a provider short chains and graph (see itemize) live on the
@@ -428,7 +432,19 @@ func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 		for i, n := range struts {
 			w.styles[i].primary = w.metricsFace(n)
 		}
+		// A space may have no metrics: take those of the glyphs of the style,
+		// monochrome ones first, and for the base style those of any other.
+		for _, mode := range []webglyph.ColorMode{webglyph.ColorModeMono, webglyph.ColorModeColor} {
+			for _, r := range runs {
+				if st := &w.styles[r.style]; st.primary == nil && r.web != 0 && w.reqs[r.web-1].ColorMode == mode {
+					st.primary = w.metricsFace(r.web)
+				}
+			}
+		}
 		sh.primary = w.styles[sh.base].primary
+		for i := 0; i < len(w.styles) && sh.primary == nil; i++ {
+			sh.primary = w.styles[i].primary
+		}
 	}
 	return sh.primary != nil
 }

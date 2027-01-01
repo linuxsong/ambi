@@ -101,6 +101,23 @@ func newWebFS(tb testing.TB) (*FontSystem, *webRecorder) {
 	return fs, p
 }
 
+// flatSpaceProvider is a webRecorder whose space has an advance but no
+// metrics, as browsers may report for a glyph without ink, and whose color
+// glyphs are taller than the monochrome ones.
+type flatSpaceProvider struct{ webRecorder }
+
+func (p *flatSpaceProvider) Rasterize(req webglyph.Request) webglyph.Result {
+	res := p.webRecorder.Rasterize(req)
+	em := req.Style.SizePx
+	switch {
+	case req.Text == " ":
+		return webglyph.Result{Status: webglyph.StatusNoInk, Advance: em, ClusterPrefixes: []float32{0, em}}
+	case req.ColorMode == webglyph.ColorModeColor:
+		res.Ascent, res.Descent = em, em*0.5
+	}
+	return res
+}
+
 // newFontlessFS returns a font system without any font, as a js build with
 // the ambi_web_no_gofont tag has it.
 func newFontlessFS(tb testing.TB) *FontSystem {
@@ -659,6 +676,35 @@ func TestWebShapeBlocksKeepText(t *testing.T) {
 	}
 	b.Update("ab\n中文\ncd", nil, 6, 6, 9)
 	checkKeptBlocks(t, b, "ab\n中文\ncd")
+
+	// Kept lines have the box of the base style, whatever the size of their
+	// runs, and the offsets of the shaped ones.
+	fs, p = newWebFS(t)
+	p.setStatus("文", webglyph.StatusPending)
+	runs := []Run{{End: 3}, {End: 9, Size: 32}, {End: len(s)}}
+	b = fs.NewBlocks(s, runs, st, opt)
+	checkKeptBlocks(t, b, s)
+	p.setStatus("文", webglyph.StatusReady)
+	want := fs.NewBlocks(s, runs, st, opt)
+	compareBlockLines(t, "kept runs", b, want, false)
+	if want.unshaped || want.Height() <= b.Height() {
+		t.Errorf("height %v of shaped runs, unshaped %v; want more than the %v of kept ones", want.Height(), want.unshaped, b.Height())
+	}
+
+	// A span of shaped paragraphs is updated one by one, even when others
+	// outside it are not shaped.
+	fs, p = newWebFS(t)
+	p.setStatus("文", webglyph.StatusPending)
+	b = fs.NewBlocks("ab\ncd\n中文", nil, st, opt)
+	span, head, tail, ok := b.ExtractEditSpan(0, 4)
+	if !ok || !b.unshaped || span.unshaped || span.Text() != "ab\ncd\n" || head != 0 || tail != 1 {
+		t.Fatalf("span %+v of unshaped %v, %d paragraphs before and %d after", span, b.unshaped, head, tail)
+	}
+	kept := span.paras[1].sh
+	span.Update("xab\ncd\n", nil, 0, 0, 1)
+	if span.reshaped != 1 || span.paras[1].sh != kept || span.Text() != "xab\ncd\n" {
+		t.Errorf("the update of span %q shaped %d paragraphs, want 1", span.Text(), span.reshaped)
+	}
 }
 
 // Paragraphs that cannot be shaped have the lines, offsets and, with a font,
@@ -885,7 +931,9 @@ func TestWebShapeFontless(t *testing.T) {
 		t.Errorf("lines %+v after clearing the provider", got.Lines)
 	}
 
-	// Line boxes need the metrics of the space.
+	// Line boxes wait for the metrics of a pending space. Without a space
+	// they come from the other glyphs, but text with the space has no glyph
+	// for it.
 	for _, status := range []webglyph.Status{webglyph.StatusPending, webglyph.StatusRejected} {
 		fs, p := newFontlessFS(t), &webRecorder{}
 		p.setStatus(" ", status)
@@ -893,9 +941,117 @@ func TestWebShapeFontless(t *testing.T) {
 		if m := fs.Metrics(st); m != (Metrics{}) {
 			t.Errorf("status %v: metrics %+v", status, m)
 		}
-		if got := fs.Layout("中", st, LayoutOptions{}); len(got.Lines) != 0 {
-			t.Errorf("status %v: lines %+v", status, got.Lines)
+		want := 0
+		if status == webglyph.StatusRejected {
+			want = 1
 		}
+		if got := fs.Layout("中", st, LayoutOptions{}); len(got.Lines) != want {
+			t.Errorf("status %v: lines %+v, want %d", status, got.Lines, want)
+		}
+		if got := fs.Layout("中 文", st, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("status %v: lines %+v with a space", status, got.Lines)
+		}
+	}
+}
+
+// Without a font, a space without metrics leaves the line boxes to the other
+// glyphs: those of the same style, monochrome ones first, then other styles.
+func TestWebShapeFlatSpace(t *testing.T) {
+	st := Style{Size: 16}
+	for _, tc := range []struct {
+		name, s string
+		runs    []Run
+		strut   float32 // of the base style: 18 from "中", 24 from an emoji
+		height  float32 // of the line
+	}{
+		{"monochrome", "中", nil, 18, 18},
+		{"after a space", " 中", nil, 18, 18},
+		{"monochrome before color", "中😀", nil, 18, 18},
+		{"color before monochrome", "😀中", nil, 18, 18},
+		{"color only", "😀", nil, 24, 24},
+		{"run without base text", "😀中", []Run{{End: 7, Size: 32}}, 18, 36},
+		{"color run without base text", "😀", []Run{{End: 4, Size: 32}}, 24, 48},
+		{"base text after a color run", "😀中", []Run{{End: 4}}, 18, 18},
+		{"second run", " 中", []Run{{End: 1}, {End: 4, Size: 32}}, 18, 36},
+	} {
+		fs := newFontlessFS(t)
+		fs.SetWebGlyphProvider(&flatSpaceProvider{})
+		got := fs.LayoutRuns(tc.s, tc.runs, st, LayoutOptions{})
+		if len(got.Lines) != 1 {
+			t.Errorf("%s: %d lines, want 1", tc.name, len(got.Lines))
+			continue
+		}
+		l := &got.Lines[0]
+		if got.LineHeight != tc.strut || l.Height != tc.height || l.End != len(tc.s) || len(l.Glyphs) != utf8.RuneCountInString(tc.s) {
+			t.Errorf("%s: line height %v, height %v, end %d, %d glyphs; want %v, %v, %d, %d", tc.name,
+				got.LineHeight, l.Height, l.End, len(l.Glyphs), tc.strut, tc.height, len(tc.s), utf8.RuneCountInString(tc.s))
+		}
+		if g := l.Glyphs[len(l.Glyphs)-1]; !isWebFace(fs, g.Face) || g.ID == 0 {
+			t.Errorf("%s: last glyph %+v is not from the provider", tc.name, g)
+		}
+	}
+
+	fs, p := newFontlessFS(t), &flatSpaceProvider{}
+	p.setStatus("中", webglyph.StatusPending)
+	fs.SetWebGlyphProvider(p)
+	b := fs.NewBlocks(" 中", nil, st, LayoutOptions{})
+	if !b.unshaped || b.Text() != " 中" || !(b.Height() > 0) {
+		t.Errorf("pending: text %q, unshaped %v, height %v", b.Text(), b.unshaped, b.Height())
+	}
+	p.setStatus("中", webglyph.StatusReady)
+	b.SetOptions(LayoutOptions{})
+	if p0, _, _ := b.Paragraph(0); b.unshaped || len(p0.Lines) != 1 || len(p0.Lines[0].Glyphs) != 2 || b.Height() != 18 {
+		t.Errorf("ready: unshaped %v, lines %+v, height %v", b.unshaped, p0.Lines, b.Height())
+	}
+
+	// Nothing has metrics.
+	if got := fs.Layout(" ", st, LayoutOptions{}); len(got.Lines) != 0 {
+		t.Errorf("a space alone: lines %+v", got.Lines)
+	}
+	b = fs.NewBlocks(" ", nil, st, LayoutOptions{})
+	if !b.unshaped || b.Text() != " " || b.LineCount() != 1 || b.Height() != 16 || b.LineHeight() != 16 {
+		t.Errorf("a space alone: text %q, unshaped %v, %d lines, height %v, line height %v",
+			b.Text(), b.unshaped, b.LineCount(), b.Height(), b.LineHeight())
+	}
+}
+
+// Without a font, clearing the provider makes layout return before shaping,
+// as if there never was one.
+func TestWebShapeClearedProvider(t *testing.T) {
+	never, cleared := newFontlessFS(t), newFontlessFS(t)
+	cleared.SetWebGlyphProvider(&webRecorder{})
+	st, opt := Style{Size: 16}, LayoutOptions{}
+	if got := cleared.Layout("中", st, opt); len(got.Lines) != 1 || cleared.ShapeCalls() == 0 {
+		t.Fatalf("lines %+v with the provider", got.Lines)
+	}
+	cleared.SetWebGlyphProvider(nil)
+	calls := cleared.ShapeCalls()
+	for _, s := range []string{"中", "文", " ", "a"} {
+		if got := cleared.Layout(s, st, opt); len(got.Lines) != 0 {
+			t.Errorf("%q: lines %+v", s, got.Lines)
+		}
+	}
+	if got := cleared.ShapeCalls(); got != calls {
+		t.Errorf("%d shape calls without a provider", got-calls)
+	}
+	if b := cleared.NewBlocks("中", nil, st, opt); b.Text() != "中" || !b.unshaped || !(b.Height() > 0) {
+		t.Errorf("blocks with text %q, unshaped %v, height %v", b.Text(), b.unshaped, b.Height())
+	}
+	if runtime.GOOS == "js" {
+		return // testing.AllocsPerRun is not representative there
+	}
+	cleared.mu.Lock()
+	got := testing.AllocsPerRun(100, func() { cleared.shapeCached("中", st) })
+	cleared.mu.Unlock()
+	if got != 0 {
+		t.Errorf("shaping without a provider: %v allocs, want 0", got)
+	}
+	// Layout itself only allocates the empty paragraph it returns.
+	layout := func(fs *FontSystem) float64 {
+		return testing.AllocsPerRun(100, func() { fs.Layout("中", st, opt) })
+	}
+	if got, want := layout(cleared), layout(never); got != want || got > 1 {
+		t.Errorf("layout after clearing the provider: %v allocs, want the %v of never having one", got, want)
 	}
 }
 

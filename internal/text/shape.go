@@ -109,7 +109,7 @@ func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
 }
 
 func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style) *shaped {
-	if fs.closed || (fs.sfntFaceCount == 0 && !fs.system && fs.webGlyph == nil) {
+	if fs.closed || (fs.sfntFaceCount == 0 && !fs.system && !fs.hasWebGlyphProviderLocked()) {
 		return nil
 	}
 	k := shapeKey{s, st.Size, st.Scale, st.Weight, st.Mono, st.Italic, st.BoldText, st.FallbackRightToLeft, st.Lang, st.Family, enc}

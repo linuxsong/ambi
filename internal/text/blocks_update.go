@@ -314,8 +314,10 @@ func (b *Blocks) sliceSpanLocked(i0, i1, rs, re int) *Blocks {
 		}
 	}
 	paras := make([]block, i1-i0)
+	unshaped := false
 	for k := range paras {
 		src := b.paras[i0+k]
+		unshaped = unshaped || src.sh == nil
 		remap := src.sh.needsRunRemap(r0 != 0, len(spanRuns) != len(b.runs))
 		p := cloneParagraph(src.p, remap, r0, len(b.runs), 0, len(spanRuns))
 		paras[k] = block{
@@ -336,7 +338,7 @@ func (b *Blocks) sliceSpanLocked(i0, i1, rs, re int) *Blocks {
 		gen:   b.gen,
 		paras: paras,
 
-		unshaped: b.unshaped,
+		unshaped: unshaped,
 	}
 	span.aggregate(0)
 	return span

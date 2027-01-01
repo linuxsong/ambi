@@ -326,7 +326,9 @@ func (b *Blocks) keepLocked(blk *block, src string) {
 
 // keptStrutLocked returns the height of the lines of a kept paragraph and
 // their baseline below the line top: those of the base style when a font is
-// registered, as the shaped lines will have, or else estimates.
+// registered, as the shaped lines will have, or else estimates. It only
+// promises a positive height without calling the web glyph provider: runs of
+// another size do not grow the lines as lineBox does once they are shaped.
 func (b *Blocks) keptStrutLocked() (h, above float32) {
 	fs, st := b.fs, b.st
 	size := normSize(st.Size)

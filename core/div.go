@@ -157,6 +157,26 @@ func (d *DivElement) ExcludeFocus(v bool) *DivElement {
 	return d.setDivFlag(divFlagExcludeFocus, v)
 }
 
+// FocusDelegate forwards focus requests for this container to target when the
+// container itself cannot receive focus. target must be bound to a strict
+// descendant in the same overlay layer; otherwise the request fails and the
+// current focus is kept. Delegation applies to programmatic focus, overlay
+// focus restoration, agent focus, and primary pointer presses on non-focusable
+// content. It does not add a Tab stop. Passing nil clears the delegate.
+func (d *DivElement) FocusDelegate(target *Ref) *DivElement {
+	if d == nil {
+		return nil
+	}
+	if target == nil && d.interact == nil {
+		return d
+	}
+	d.ensureInteract().focusDelegate = target
+	if target == nil {
+		d.pruneInteract()
+	}
+	return d
+}
+
 func (d *DivElement) ensureInteract() *divInteract {
 	if d.interact == nil {
 		d.interact = &divInteract{}

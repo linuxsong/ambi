@@ -754,6 +754,12 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			prevFocusedRef:      srcSnap.prevFocusedRef,
 			focusedRestoreGroup: mapOptionalNodeID(srcSnap.focusedRestoreGroup, idMap),
 		}
+		if len(srcSnap.prevFocusedDelegates) > 0 {
+			snap.prevFocusedDelegates = make([]prevFocusDelegateHost, len(srcSnap.prevFocusedDelegates))
+			for i, d := range srcSnap.prevFocusedDelegates {
+				snap.prevFocusedDelegates[i] = prevFocusDelegateHost{id: mapOptionalNodeID(d.id, idMap), ref: d.ref}
+			}
+		}
 		if len(srcSnap.rovingScopes) > 0 {
 			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))
 			for i, rs := range srcSnap.rovingScopes {
@@ -3846,6 +3852,7 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onWheel == nil) != (ri.onWheel == nil) ||
 		(mi.onFocus == nil) != (ri.onFocus == nil) ||
 		(mi.onBlur == nil) != (ri.onBlur == nil) ||
+		mi.focusDelegate != ri.focusDelegate ||
 		(mi.onTextInput == nil) != (ri.onTextInput == nil) ||
 		(mi.onPaste == nil) != (ri.onPaste == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)

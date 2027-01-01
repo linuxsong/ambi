@@ -72,17 +72,26 @@ type prevRovingScope struct {
 	lostInsertIdx int
 }
 
+// prevFocusDelegateHost records a same-layer ancestor of the pre-frame focused
+// node whose focusDelegate chain ended at that node, so an overlay trigger that
+// is unmounted in the same frame can still inherit the focused roving group.
+type prevFocusDelegateHost struct {
+	id  NodeID
+	ref *Ref
+}
+
 type preFrameFocusSnapshot struct {
-	hasSnapshot         bool
-	tabOrder            []NodeID
-	rovingScopes        []prevRovingScope
-	prevFocusOverlays   []NodeID
-	tabAnchor           NodeID
-	tabAnchorInsertIdx  int
-	prevActiveModalID   NodeID
-	prevFocusedID       NodeID
-	prevFocusedRef      *Ref
-	focusedRestoreGroup NodeID
+	hasSnapshot          bool
+	tabOrder             []NodeID
+	rovingScopes         []prevRovingScope
+	prevFocusOverlays    []NodeID
+	prevFocusedDelegates []prevFocusDelegateHost
+	tabAnchor            NodeID
+	tabAnchorInsertIdx   int
+	prevActiveModalID    NodeID
+	prevFocusedID        NodeID
+	prevFocusedRef       *Ref
+	focusedRestoreGroup  NodeID
 }
 
 type activeEditSession struct {
@@ -158,6 +167,85 @@ func canReceiveFocusUnblockedByModal(n *RenderNode) bool {
 
 func canReceiveFocus(t *treeStore, n *RenderNode) bool {
 	return canReceiveFocusUnblockedByModal(n) && !nodeBlockedByModalOverlay(t, n)
+}
+
+type focusDelegateTrace struct {
+	// terminal is the deepest live same-layer node reached along focusDelegate
+	// links (starting at the input node). It is preserved even when the node or
+	// an intermediate host is pruned/blocked so roving-group fallback can still
+	// locate the logical owner.
+	terminal *RenderNode
+	// focusable is the final node eligible to receive focus under the caller's
+	// modal check policy, or nil when delegation fails or any node on the path
+	// is pruned/blocked.
+	focusable *RenderNode
+}
+
+func nodeFocusDelegate(n *RenderNode) *Ref {
+	if n == nil || n.cold == nil || n.cold.interact == nil {
+		return nil
+	}
+	return n.cold.interact.focusDelegate
+}
+
+// traceFocusDelegate follows focusDelegate links from n. A node that can itself
+// receive focus always wins over its delegate. Once any node on the path is
+// pruned or blocked, the trace keeps walking to locate terminal but can no
+// longer produce a focusable result.
+func traceFocusDelegate(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID, checkModal bool) focusDelegateTrace {
+	if t == nil || n == nil || n.flags&flagDead != 0 {
+		return focusDelegateTrace{}
+	}
+	blocked := false
+	terminal := n
+	for cur := n; cur != nil; {
+		terminal = cur
+		if !blocked {
+			ok := canReceiveFocusUnblockedByModal(cur)
+			if ok && checkModal {
+				ok = !nodeBlockedByModalOverlay(t, cur)
+			}
+			if ok {
+				return focusDelegateTrace{terminal: cur, focusable: cur}
+			}
+			if nodeFocusPruned(cur) || nodeBlockedByOwnOverlay(cur) || (checkModal && nodeBlockedByModalOverlay(t, cur)) {
+				blocked = true
+			}
+		}
+		delegate := nodeFocusDelegate(cur)
+		if delegate == nil {
+			break
+		}
+		next := t.arena.resolve(lookupTreeRef(t, delegate, resolveRef))
+		if next == nil || next.flags&flagDead != 0 || !isStrictSameLayerDescendant(next, cur) {
+			break
+		}
+		cur = next
+	}
+	return focusDelegateTrace{terminal: terminal}
+}
+
+func resolveFocusTarget(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	return traceFocusDelegate(t, n, resolveRef, true).focusable
+}
+
+func resolveFocusTargetUnblockedByModal(t *treeStore, n *RenderNode, resolveRef func(*Ref) NodeID) *RenderNode {
+	return traceFocusDelegate(t, n, resolveRef, false).focusable
+}
+
+// resolveTriggerRovingOwner resolves the roving-group restore owner for an overlay
+// trigger node (following focusDelegate links). When owner is nil, dangling reports
+// whether traversal stopped on an unfocusable node whose focusDelegate target is
+// currently missing/invalid (e.g., unmounted while the host survived).
+func resolveTriggerRovingOwner(t *treeStore, trig *RenderNode, resolveRef func(*Ref) NodeID) (owner *RenderNode, dangling bool) {
+	tr := traceFocusDelegate(t, trig, resolveRef, false)
+	if tr.terminal == nil {
+		return nil, false
+	}
+	if owner := rovingRestoreOwner(tr.terminal); owner != nil {
+		return owner, false
+	}
+	return nil, tr.focusable == nil && nodeFocusDelegate(tr.terminal) != nil
 }
 
 func isFullKeyboardAccessEnabled(t *treeStore) bool {
@@ -725,6 +813,20 @@ func sortOverlayIDsByPriority(tree *treeStore, ids []NodeID) {
 	}
 }
 
+// appendFocusDelegateHosts appends every same-layer ancestor of focused whose
+// focusDelegate chain terminates at focused.
+func appendFocusDelegateHosts(tree *treeStore, focused *RenderNode, dst []prevFocusDelegateHost) []prevFocusDelegateHost {
+	for cur := focused.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		if nodeFocusDelegate(cur) == nil {
+			continue
+		}
+		if tr := traceFocusDelegate(tree, cur, nil, false); tr.terminal == focused {
+			dst = append(dst, prevFocusDelegateHost{id: cur.id, ref: cur.cold.ref})
+		}
+	}
+	return dst
+}
+
 func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSnapshot) {
 	if w == nil || tree == nil || dst == nil || (w.focus.nodeID == 0 && !tree.activeModalID.Valid()) {
 		return
@@ -734,6 +836,8 @@ func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSna
 	dst.prevFocusedID = 0
 	dst.prevFocusedRef = nil
 	dst.focusedRestoreGroup = 0
+	clear(dst.prevFocusedDelegates)
+	dst.prevFocusedDelegates = dst.prevFocusedDelegates[:0]
 	if w.focus.nodeID != 0 {
 		focused := tree.arena.resolve(w.focus.nodeID)
 		dst.prevFocusedID = w.focus.nodeID
@@ -742,6 +846,7 @@ func fillPreFrameFocusSnapshot(w *Window, tree *treeStore, dst *preFrameFocusSna
 		}
 		if owner := rovingRestoreOwner(focused); owner != nil {
 			dst.focusedRestoreGroup = owner.id
+			dst.prevFocusedDelegates = appendFocusDelegateHosts(tree, focused, dst.prevFocusedDelegates)
 		}
 		dst.tabAnchor = w.focus.nodeID
 		if owner := rovingTabOwner(focused); owner != nil {
@@ -793,6 +898,12 @@ func (w *Window) releasePreFrameFocusSnapshot() {
 	}
 	clear(s.prevFocusOverlays)
 	s.prevFocusOverlays = s.prevFocusOverlays[:0]
+	clear(s.prevFocusedDelegates)
+	if cap(s.prevFocusedDelegates) > maxPrevTabOrderRetain {
+		s.prevFocusedDelegates = nil
+	} else {
+		s.prevFocusedDelegates = s.prevFocusedDelegates[:0]
+	}
 }
 
 func findOverlayFocusEntryIn(stack []overlayFocusEntry, ovID NodeID) (overlayFocusEntry, bool) {
@@ -929,8 +1040,8 @@ func resolveFocusIntentPlan(
 	case focusIntentBlur:
 		return 0, false, true
 	case focusIntentNode:
-		if canReceiveFocus(tree, tree.arena.resolve(intent.nodeID)) {
-			return intent.nodeID, intent.visible, true
+		if target := resolveFocusTarget(tree, tree.arena.resolve(intent.nodeID), resolveRef); target != nil {
+			return target.id, intent.visible, true
 		}
 		if reportInvalid != nil && intent.source == focusSourceProgrammatic {
 			reportInvalid(fmt.Errorf("%w: node %d", errInvalidFocusTarget, intent.nodeID))
@@ -941,8 +1052,8 @@ func resolveFocusIntentPlan(
 		if intent.ref != nil {
 			targetID = lookupTreeRef(tree, intent.ref, resolveRef)
 		}
-		if canReceiveFocus(tree, tree.arena.resolve(targetID)) {
-			return targetID, intent.visible, true
+		if target := resolveFocusTarget(tree, tree.arena.resolve(targetID), resolveRef); target != nil {
+			return target.id, intent.visible, true
 		}
 		if reportInvalid != nil && intent.source == focusSourceProgrammatic {
 			reportInvalid(fmt.Errorf("%w: ref resolved to node %d", errInvalidFocusTarget, targetID))
@@ -951,6 +1062,32 @@ func resolveFocusIntentPlan(
 	default:
 		return startFocus, startVisible, false
 	}
+}
+
+// matchesFocusDelegateHost reports whether the trigger identifies a captured
+// ancestor whose focusDelegate chain led to the pre-frame focused node.
+func (s *preFrameFocusSnapshot) matchesFocusDelegateHost(t *treeStore, triggerRef *Ref, triggerNode NodeID) bool {
+	if len(s.prevFocusedDelegates) == 0 {
+		return false
+	}
+	if triggerRef != nil {
+		for _, d := range s.prevFocusedDelegates {
+			if d.ref != nil && triggerRef == d.ref {
+				return true
+			}
+		}
+		return false
+	}
+	tid, ok := normalizeTriggerNodeID(t, triggerNode)
+	if !ok {
+		return false
+	}
+	for _, d := range s.prevFocusedDelegates {
+		if tid == d.id {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveTriggerRovingGroupID(
@@ -962,10 +1099,13 @@ func resolveTriggerRovingGroupID(
 	resolveRef func(*Ref) NodeID,
 ) NodeID {
 	if trig := resolveOverlayTriggerOriginNode(t, triggerRef, triggerNode, ovNode, resolveRef); trig != nil {
-		if owner := rovingRestoreOwner(trig); owner != nil {
+		owner, dangling := resolveTriggerRovingOwner(t, trig, resolveRef)
+		if owner != nil {
 			return owner.id
 		}
-		return 0
+		if !dangling {
+			return 0
+		}
 	}
 	if snap != nil && snap.hasSnapshot && snap.focusedRestoreGroup.Valid() {
 		var matched bool
@@ -973,6 +1113,9 @@ func resolveTriggerRovingGroupID(
 			matched = triggerRef == snap.prevFocusedRef
 		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
 			matched = tid == snap.prevFocusedID
+		}
+		if !matched {
+			matched = snap.matchesFocusDelegateHost(t, triggerRef, triggerNode)
 		}
 		if matched {
 			if g := t.arena.resolve(snap.focusedRestoreGroup); isActiveRovingGroup(g) {
@@ -989,11 +1132,12 @@ func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRe
 	}
 	if e.triggerRef != nil || e.triggerNode != 0 {
 		trig := resolveTriggerTargetNode(t, e.triggerRef, e.triggerNode, t.arena.resolve(e.overlayID), resolveRef)
-		if canReceiveFocus(t, trig) {
-			return trig.id, e.returnVisible
+		tr := traceFocusDelegate(t, trig, resolveRef, true)
+		if tr.focusable != nil {
+			return tr.focusable.id, e.returnVisible
 		}
-		if trig != nil {
-			if owner := rovingRestoreOwner(trig); owner != nil {
+		if tr.terminal != nil {
+			if owner := rovingRestoreOwner(tr.terminal); owner != nil {
 				if stop := rovingStopWithLookup(t, owner, resolveRef); canReceiveFocus(t, stop) {
 					return stop.id, e.returnVisible
 				}
@@ -1007,8 +1151,10 @@ func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRe
 			}
 		}
 	}
-	if e.returnFocus.Valid() && canReceiveFocus(t, t.arena.resolve(e.returnFocus)) {
-		return e.returnFocus, e.returnVisible
+	if e.returnFocus.Valid() {
+		if target := resolveFocusTarget(t, t.arena.resolve(e.returnFocus), resolveRef); target != nil {
+			return target.id, e.returnVisible
+		}
 	}
 	return 0, false
 }
@@ -1117,25 +1263,27 @@ func firstOverlayFocusTarget(t *treeStore, ovNode *RenderNode, resolveRef func(*
 	return firstOverlayFocusTargetWithMode(t, ovNode, resolveRef, false)
 }
 
-func validReturnFocusCandidate(t *treeStore, candID, newOvID NodeID, closedIDs []NodeID, resolveRef func(*Ref) NodeID) bool {
+// validReturnFocusCandidate resolves candID (following focusDelegate links) and
+// returns the final focus target ID when it is a valid overlay return target.
+func validReturnFocusCandidate(t *treeStore, candID, newOvID NodeID, closedIDs []NodeID, resolveRef func(*Ref) NodeID) (NodeID, bool) {
 	if !candID.Valid() {
-		return false
+		return 0, false
 	}
-	n := t.arena.resolve(candID)
-	if !canReceiveFocusUnblockedByModal(n) {
-		return false
+	n := resolveFocusTargetUnblockedByModal(t, t.arena.resolve(candID), resolveRef)
+	if n == nil {
+		return 0, false
 	}
 	var ovBuf [maxActiveOverlays]NodeID
 	anc := walkOverlayAncestorsWithLookup(t, n, &ovBuf, resolveRef)
 	if indexOfNodeID(anc, newOvID) >= 0 {
-		return false
+		return 0, false
 	}
 	for _, cid := range closedIDs {
 		if indexOfNodeID(anc, cid) >= 0 {
-			return false
+			return 0, false
 		}
 	}
-	return true
+	return n.id, true
 }
 
 func selectOverlayReturnFocus(
@@ -1153,22 +1301,22 @@ func selectOverlayReturnFocus(
 	resolveRef func(*Ref) NodeID,
 ) (NodeID, bool) {
 	if pointerHandled {
-		if validReturnFocusCandidate(t, curFocus, newOvID, closedIDs, resolveRef) {
-			return curFocus, false
+		if id, ok := validReturnFocusCandidate(t, curFocus, newOvID, closedIDs, resolveRef); ok {
+			return id, false
 		}
-		if validReturnFocusCandidate(t, inheritedFallback, newOvID, closedIDs, resolveRef) {
-			return inheritedFallback, inheritedVisible
+		if id, ok := validReturnFocusCandidate(t, inheritedFallback, newOvID, closedIDs, resolveRef); ok {
+			return id, inheritedVisible
 		}
 		return 0, false
 	}
-	if validReturnFocusCandidate(t, startFocus, newOvID, closedIDs, resolveRef) {
-		return startFocus, startVisible
+	if id, ok := validReturnFocusCandidate(t, startFocus, newOvID, closedIDs, resolveRef); ok {
+		return id, startVisible
 	}
-	if validReturnFocusCandidate(t, restoreTarget, newOvID, closedIDs, resolveRef) {
-		return restoreTarget, restoreVisible
+	if id, ok := validReturnFocusCandidate(t, restoreTarget, newOvID, closedIDs, resolveRef); ok {
+		return id, restoreVisible
 	}
-	if validReturnFocusCandidate(t, inheritedFallback, newOvID, closedIDs, resolveRef) {
-		return inheritedFallback, inheritedVisible
+	if id, ok := validReturnFocusCandidate(t, inheritedFallback, newOvID, closedIDs, resolveRef); ok {
+		return id, inheritedVisible
 	}
 	return 0, false
 }
@@ -1183,9 +1331,11 @@ type overlayStackPruneResult struct {
 }
 
 func collectRestoreFromEntry(tree *treeStore, e overlayFocusEntry, res *overlayStackPruneResult, anyRestoreWanted *bool, resolveRef func(*Ref) NodeID) {
-	if res.inheritedFallback == 0 && e.returnFocus.Valid() && canReceiveFocusUnblockedByModal(tree.arena.resolve(e.returnFocus)) {
-		res.inheritedFallback = e.returnFocus
-		res.inheritedVisible = e.returnVisible
+	if res.inheritedFallback == 0 && e.returnFocus.Valid() {
+		if target := resolveFocusTargetUnblockedByModal(tree, tree.arena.resolve(e.returnFocus), resolveRef); target != nil {
+			res.inheritedFallback = target.id
+			res.inheritedVisible = e.returnVisible
+		}
 	}
 	if !e.restoreFocus {
 		return
@@ -1243,9 +1393,10 @@ func syncAndPruneOverlayStackPlan(tree *treeStore, snap *preFrameFocusSnapshot, 
 		if specChanged {
 			e.triggerRovingGroup = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, nil, resolveRef)
 		} else if trig := resolveOverlayTriggerOriginNode(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef); trig != nil {
-			if owner := rovingRestoreOwner(trig); owner != nil {
+			owner, dangling := resolveTriggerRovingOwner(tree, trig, resolveRef)
+			if owner != nil {
 				e.triggerRovingGroup = owner.id
-			} else {
+			} else if !dangling {
 				e.triggerRovingGroup = 0
 			}
 		}
@@ -1271,10 +1422,11 @@ func syncAndPruneOverlayStackPlan(tree *treeStore, snap *preFrameFocusSnapshot, 
 	} else if snap.prevActiveModalID.Valid() {
 		collectClosedModalChainRestore(tree, closedEntries[:res.closedCount], res.closedIDs[:res.closedCount], snap.prevActiveModalID, nil, &res, &anyRestoreWanted, resolveRef)
 	}
-	if res.restoreTarget == 0 && anyRestoreWanted && res.inheritedFallback != 0 &&
-		canReceiveFocus(tree, tree.arena.resolve(res.inheritedFallback)) {
-		res.restoreTarget = res.inheritedFallback
-		res.restoreVisible = res.inheritedVisible
+	if res.restoreTarget == 0 && anyRestoreWanted && res.inheritedFallback != 0 {
+		if target := resolveFocusTarget(tree, tree.arena.resolve(res.inheritedFallback), resolveRef); target != nil {
+			res.restoreTarget = target.id
+			res.restoreVisible = res.inheritedVisible
+		}
 	}
 	return stack, res
 }
@@ -1484,6 +1636,11 @@ func (w *Window) computeFocusSettlement(
 
 func (w *Window) willLeaveFocusedNode(tree *treeStore, root *RenderNode) bool {
 	f := &w.focus
+	// A focused node that can no longer receive focus always leaves, whatever
+	// the pending intent resolves to; skip the full settlement dry run.
+	if f.nodeID.Valid() && !canReceiveFocus(tree, tree.arena.resolve(f.nodeID)) {
+		return true
+	}
 	var stackBuf [maxActiveOverlays]overlayFocusEntry
 	workStack := append(stackBuf[:0], f.overlayStack...)
 	_, nextFocus, _, _, _ := w.computeFocusSettlement(tree, root, f.pending, workStack, nil, true)

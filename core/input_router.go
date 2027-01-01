@@ -1810,8 +1810,37 @@ func (r *inputRouter) findFocusableTarget(chain []NodeID) NodeID {
 	}
 	// chain is ordered root-to-leaf; scan from innermost hit node outward.
 	for _, id := range slices.Backward(chain) {
-		if canReceiveFocus(t, t.arena.resolve(id)) {
-			return id
+		if target := resolveFocusTarget(t, t.arena.resolve(id), nil); target != nil {
+			return target.id
+		}
+	}
+	return 0
+}
+
+// findDisabledHitDelegate resolves the focus target for a press that landed on a
+// disabled node (so the dispatch chain is empty) inside a container whose
+// focusDelegate points at an enabled descendant.
+func (r *inputRouter) findDisabledHitDelegate(pt Point) NodeID {
+	t := r.tree()
+	if t == nil {
+		return 0
+	}
+	hit := hitTestTree(t, pt)
+	if hit == nil || hit.flags&flagDisabled == 0 {
+		return 0
+	}
+	for cur := hit.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		// Never skip over an intermediate focusable ancestor (clicking a disabled
+		// child inside a focusable container must keep Blur semantics), and never
+		// let a focusable host with a dead delegate self-focus here.
+		if canReceiveFocus(t, cur) {
+			return 0
+		}
+		if nodeFocusDelegate(cur) == nil {
+			continue
+		}
+		if target := resolveFocusTarget(t, cur, nil); target != nil {
+			return target.id
 		}
 	}
 	return 0
@@ -1823,6 +1852,9 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 	}
 	f := &r.win.focus
 	target := r.findFocusableTarget(chain)
+	if !target.Valid() && len(chain) == 0 {
+		target = r.findDisabledHitDelegate(ev.Position)
+	}
 	if target.Valid() {
 		if f.nodeID == target && !f.focusVisible && f.pending.kind == focusIntentNone {
 			return

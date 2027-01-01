@@ -341,7 +341,7 @@ func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode,
 	case semActActivate, semActToggle:
 		return semActionOK, w.invokeSemanticActivate(t, target)
 	case semActFocus:
-		if !canReceiveFocus(t, target) {
+		if resolveFocusTarget(t, target, nil) == nil {
 			return semActionDisabled, nil
 		}
 		w.requestFocusNode(target.id)

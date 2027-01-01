@@ -354,7 +354,7 @@ func computeNodeSemanticActionsWithCtx(t *treeStore, n *RenderNode, role Semanti
 	}
 	if n.flags&flagFocusable != 0 {
 		raw |= semActFocus
-	} else if isFocusEligibleNode(n) {
+	} else if isFocusEligibleNode(n) || nodeFocusDelegate(n) != nil {
 		raw |= semActFocusEligible
 	}
 	if (spec != nil && spec.onSetValue != nil) || nodeEditableWritable(n) {

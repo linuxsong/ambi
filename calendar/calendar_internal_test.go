@@ -11,7 +11,6 @@ import (
 )
 
 func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
-	component := &calendarComp{}
 	minimum := DateOf(2025, time.January, 10)
 	maximum := DateOf(2025, time.February, 20)
 	requested := DateOf(2025, time.January, 15)
@@ -20,7 +19,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		unavailableCalls++
 		return true
 	}}
-	if got := component.entryDay(props, requested); got != requested || unavailableCalls != 0 {
+	if got := calendarEntryDay(props, requested); got != requested || unavailableCalls != 0 {
 		t.Fatalf("in-range entry = %v calls=%d, want %v and zero calls", got, unavailableCalls, requested)
 	}
 	below := DateOf(2025, time.January, 1)
@@ -28,7 +27,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		unavailableCalls++
 		return day == minimum || day == minimum.AddDays(1)
 	}
-	if got, want := component.entryDay(props, below), minimum.AddDays(2); got != want || unavailableCalls != 3 {
+	if got, want := calendarEntryDay(props, below), minimum.AddDays(2); got != want || unavailableCalls != 3 {
 		t.Fatalf("lower clamped entry = %v calls=%d, want %v and 3 calls", got, unavailableCalls, want)
 	}
 	unavailableCalls = 0
@@ -37,7 +36,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		return day == maximum
 	}
 	above := DateOf(2025, time.March, 1)
-	if got, want := component.entryDay(props, above), maximum.AddDays(-1); got != want || unavailableCalls != 2 {
+	if got, want := calendarEntryDay(props, above), maximum.AddDays(-1); got != want || unavailableCalls != 2 {
 		t.Fatalf("upper clamped entry = %v calls=%d, want %v and 2 calls", got, unavailableCalls, want)
 	}
 	unavailableCalls = 0
@@ -46,7 +45,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		unavailableCalls++
 		return true
 	}
-	if got := component.entryDay(props, below); got != minimum || unavailableCalls != 400 {
+	if got := calendarEntryDay(props, below); got != minimum || unavailableCalls != 400 {
 		t.Fatalf("failed scan entry = %v calls=%d, want boundary %v and 400 calls", got, unavailableCalls, minimum)
 	}
 	for _, inverted := range []calendarProps{
@@ -57,7 +56,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 			t.Fatal("inverted bounds must not call Unavailable during entry")
 			return false
 		}
-		if got := component.entryDay(inverted, requested); got != requested {
+		if got := calendarEntryDay(inverted, requested); got != requested {
 			t.Fatalf("inverted entry moved anchor to %v", got)
 		}
 		bounds := calendarYearBounds(inverted, requested)
@@ -85,6 +84,19 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 				t.Fatalf("year bounds = %+v, want %d..%d", bounds, test.minimum, test.maximum)
 			}
 		})
+	}
+}
+
+func TestCalendarPrivateYearKeyAndRTLGlyphs(t *testing.T) {
+	first := privateYearKey(2025)
+	if first != privateYearKey(2025) || first == privateYearKey(2026) || strings.Contains(first, "2025") || len(first) == 0 {
+		t.Fatalf("private year keys are not stable opaque identifiers: %q", first)
+	}
+	if previous, next := calendarMonthNavigationGlyphs(false); previous != "‹" || next != "›" {
+		t.Fatalf("LTR glyphs = %q %q", previous, next)
+	}
+	if previous, next := calendarMonthNavigationGlyphs(true); previous != "›" || next != "‹" {
+		t.Fatalf("RTL glyphs = %q %q", previous, next)
 	}
 }
 

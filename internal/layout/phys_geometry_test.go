@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -276,16 +277,17 @@ func TestPhysGeometryWideScrollbarClampsBoxes(t *testing.T) {
 }
 
 func TestPhysCommitAxisOverflowBranches(t *testing.T) {
-	newFrame := func(size float64) physicalAxisFrame {
-		f := physicalAxisFrame{local: newAxisFrame(size, line[float64]{}, line[float64]{}, line[float64]{})}
+	newFrame := func(size, phase float64) physicalAxisFrame {
+		f := physicalAxisFrame{origin: phase, local: newAxisFrame(size, line[float64]{}, line[float64]{}, line[float64]{})}
 		for i, value := range f.local {
-			f.snapped[i] = snapPhys(value)
+			f.snapped[i] = snapPhys(phase + value)
 		}
 		return f
 	}
 	for _, tc := range []struct {
 		name               string
 		rtl                bool
+		size, phase        float64
 		start, end         float64
 		wantStart, wantEnd int32
 		wantMin, wantMax   int32
@@ -300,14 +302,86 @@ func TestPhysCommitAxisOverflowBranches(t *testing.T) {
 		{name: "positive start", start: 2.2, end: 100, wantStart: 2, wantEnd: 100},
 		{name: "rtl flush", rtl: true, end: 100, wantEnd: 100},
 		{name: "rtl overflow", rtl: true, end: 100.6, wantEnd: 101, wantMax: 1},
+		{name: "rtl inside", rtl: true, end: 99.2, wantEnd: 99},
+		{name: "rtl negative", rtl: true, start: -0.6, end: 100, wantStart: -1, wantEnd: 100, wantMin: -1},
+		{name: "rtl snapped overflow dominates", rtl: true, size: 90.002, phase: 0.498, end: 92, wantEnd: 93, wantMax: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			frame := newFrame(100)
+			size := tc.size
+			if size == 0 {
+				size = 100
+			}
+			frame := newFrame(size, tc.phase)
 			start, end, minOffset, maxOffset := commitAxisOverflow(&frame, tc.start, tc.end, tc.rtl)
 			if start != tc.wantStart || end != tc.wantEnd || minOffset != tc.wantMin || maxOffset != tc.wantMax {
 				t.Fatalf("commit = (%d,%d,%d,%d), want (%d,%d,%d,%d)", start, end, minOffset, maxOffset, tc.wantStart, tc.wantEnd, tc.wantMin, tc.wantMax)
 			}
 		})
+	}
+}
+
+func TestPhysGeometryRTLInternalAndNegativeOverflow(t *testing.T) {
+	t.Run("internal content size", func(t *testing.T) {
+		tree := NewTree()
+		rootStyle := DefaultStyle()
+		rootStyle.Direction = DirectionRTL
+		rootStyle.Size = lengthSize(100, 40)
+		rootStyle.Overflow = Point[Overflow]{X: OverflowHidden, Y: OverflowHidden}
+		root := tree.NewLeaf(rootStyle, fixedMeasure(80, 20))
+		mustCompute(t, tree, root, definiteAvailable(100, 40), Options{RoundingScale: 1})
+		geom := mustPhysicalGeometry(t, tree, root)
+		if geom.ContentSize.Width != 80 || geom.ScrollMax.X != 0 {
+			t.Fatalf("RTL internal content = %+v, ScrollMax = %+v, want width 80 and zero scroll", geom.ContentSize, geom.ScrollMax)
+		}
+	})
+	for _, delta := range []float32{0.6, 1.2} {
+		t.Run(fmt.Sprintf("negative overflow=%v", delta), func(t *testing.T) {
+			tree := NewTree()
+			childStyle := DefaultStyle()
+			childStyle.Position = PositionAbsolute
+			childStyle.Inset.Right = Length(-delta)
+			childStyle.Size = lengthSize(20, 20)
+			child := tree.NewLeaf(childStyle, nil)
+			rootStyle := DefaultStyle()
+			rootStyle.Direction = DirectionRTL
+			rootStyle.Size = lengthSize(100, 40)
+			rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			root := tree.NewNode(rootStyle, child)
+			mustCompute(t, tree, root, definiteAvailable(100, 40), Options{RoundingScale: 1})
+			geom := mustPhysicalGeometry(t, tree, root)
+			want := -int32(math.Ceil(float64(delta)))
+			if geom.ScrollMin.X != want || geom.OverflowStart.X != want {
+				t.Fatalf("RTL negative overflow: ScrollMin=%d start=%d, want %d; geometry=%+v", geom.ScrollMin.X, geom.OverflowStart.X, want, geom)
+			}
+		})
+	}
+}
+
+func TestPhysGeometryUpstreamShrinkHiddenExactScroll(t *testing.T) {
+	file := loadFixturesFile(t, "testdata/flex_fixtures.json")
+	seen := 0
+	for i := range file.Fixtures {
+		fixture := file.Fixtures[i]
+		if !strings.HasPrefix(fixture.Name, "measure_child_with_flex_shrink_hidden__") {
+			continue
+		}
+		seen++
+		t.Run(fixture.Name, func(t *testing.T) {
+			tree := NewTree()
+			root, available, err := buildFixture(tree, fixture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustCompute(t, tree, root.id, available, Options{RoundingScale: 1})
+			id := root.Children[1].id
+			geom := mustPhysicalGeometry(t, tree, id)
+			if geom.ContentSize.Width != 100 || geom.ScrollMax.X != 9 || tree.Layout(id).ScrollWidth() != 9 {
+				t.Fatalf("content=%+v ScrollMax=%+v ScrollWidth=%v, want 100, 9, 9", geom.ContentSize, geom.ScrollMax, tree.Layout(id).ScrollWidth())
+			}
+		})
+	}
+	if seen != 4 {
+		t.Fatalf("found %d upstream shrink-hidden fixtures, want 4", seen)
 	}
 }
 

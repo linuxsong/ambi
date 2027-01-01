@@ -386,10 +386,17 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 
 	rawPos := ovEnd - effScrollportSpan
 	localEnd := origin + ovEnd
+	localStart := origin + ovStart
+	if rtl {
+		localEnd = origin - ovEnd
+		localStart = origin - ovStart
+	}
 	switch {
 	case rawPos > tol:
 		snappedOver := signedPhysicalDelta(f.snap(localEnd), f.snapped[farIndex], rtl)
-		physScrollMax = max(roundPhysCoord(math.Ceil(rawPos), 1), snappedOver)
+		physOver := ovEnd - float64(qScrollportSpan)
+		ceilOver := roundPhysCoord(math.Ceil(max(physOver-tol, 0)), 1)
+		physScrollMax = max(int32(1), max(ceilOver, snappedOver))
 		qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(physScrollMax))
 	case math.Abs(rawPos) <= tol && scrollportSpan >= 0:
 		qContentEnd = qScrollportSpan
@@ -397,11 +404,11 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 		qContentEnd = min(qScrollportSpan, signedPhysicalDelta(f.snap(localEnd), f.snapped[originIndex], rtl))
 	}
 
-	localStart := origin + ovStart
 	switch {
 	case ovStart < -tol:
 		snappedNeg := signedPhysicalDelta(f.snapped[originIndex], f.snap(localStart), rtl)
-		qStart = -max(roundPhysCoord(math.Ceil(-ovStart), 1), snappedNeg)
+		ceilNeg := roundPhysCoord(math.Ceil(max(-ovStart-tol, 0)), 1)
+		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
 		physScrollMin = qStart
 	case ovStart > tol:
 		qStart = signedPhysicalDelta(f.snap(localStart), f.snapped[originIndex], rtl)

@@ -325,6 +325,18 @@ func TestSurfaceValidationAndCapabilities(t *testing.T) {
 	if len(caps.AlphaModes) != 2 || caps.AlphaModes[0] != webgpu.AlphaModeAuto || caps.AlphaModes[1] != webgpu.AlphaModeOpaque {
 		t.Fatalf("SurfaceCapabilities.AlphaModes = %v, want [Auto Opaque]", caps.AlphaModes)
 	}
+	t.Run("ExtendedLinearSRGBUnavailableOmitsRGBA16Float", func(t *testing.T) {
+		extendedName := dev.rt.cgColorSpaceExtendedLinearSRGB
+		dev.rt.cgColorSpaceExtendedLinearSRGB = 0
+		defer func() { dev.rt.cgColorSpaceExtendedLinearSRGB = extendedName }()
+		fallback := dev.SurfaceCapabilities(surf)
+		if len(fallback.Formats) != 2 || fallback.Formats[0] != webgpu.TextureFormatBGRA8Unorm || fallback.Formats[1] != webgpu.TextureFormatRGBA8Unorm {
+			t.Fatalf("fallback Formats = %v, want [BGRA8Unorm RGBA8Unorm]", fallback.Formats)
+		}
+		if len(fallback.ColorSpaces) != 2 || fallback.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB || fallback.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 {
+			t.Fatalf("fallback ColorSpaces = %v, want [srgb display-p3]", fallback.ColorSpaces)
+		}
+	})
 
 	// Detached surface texture handles must reject further CreateTextureView calls.
 	t.Run("DetachedTextureRejectsUse", func(t *testing.T) {

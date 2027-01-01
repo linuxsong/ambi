@@ -195,14 +195,16 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 		return webgpu.SurfaceCapabilities{}
 	}
 	colorSpaces := []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	formats := []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm}
 	if d.colorSpaceAvailable(d.rt.cgColorSpaceDisplayP3) {
 		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceDisplayP3)
 	}
 	if d.colorSpaceAvailable(d.rt.cgColorSpaceExtendedLinearSRGB) {
 		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+		formats = append(formats, webgpu.TextureFormatRGBA16Float)
 	}
 	return webgpu.SurfaceCapabilities{
-		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm, webgpu.TextureFormatRGBA16Float},
+		Formats:     formats,
 		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeAuto, webgpu.AlphaModeOpaque},
 		ColorSpaces: colorSpaces,
 	}

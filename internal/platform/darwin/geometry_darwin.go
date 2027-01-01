@@ -446,15 +446,21 @@ func macScreenDisplayID(s objc.ID) string {
 }
 
 func resolveMacDisplayColorCapabilities(canP3 bool, potentialHeadroom, currentHeadroom float64) (gamut platform.ColorGamut, hdr bool, headroom float32) {
+	potentialHeadroom = sanitizeMacDisplayHeadroom(potentialHeadroom)
+	currentHeadroom = sanitizeMacDisplayHeadroom(currentHeadroom)
 	gamut = platform.ColorGamutSRGB
 	if canP3 {
 		gamut = platform.ColorGamutDisplayP3
 	}
 	hdr = potentialHeadroom > 1 || currentHeadroom > 1
-	if math.IsNaN(currentHeadroom) || math.IsInf(currentHeadroom, 0) || currentHeadroom < 1 {
-		currentHeadroom = 1
-	}
 	return gamut, hdr, float32(currentHeadroom)
+}
+
+func sanitizeMacDisplayHeadroom(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) || value < 1 || value > math.MaxFloat32 {
+		return 1
+	}
+	return value
 }
 
 func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bool) platform.DisplayInfo {
@@ -574,10 +580,12 @@ func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, pri
 }
 
 func (a *app) observeDisplayChanges() {
+	if a.delegate == 0 {
+		return
+	}
 	if a.screenObserverActive {
 		return
 	}
-	a.screenObserverActive = true
 	withPool(func() {
 		nc := send(class("NSNotificationCenter"), "defaultCenter")
 		if nc != 0 {
@@ -585,11 +593,15 @@ func (a *app) observeDisplayChanges() {
 				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
 			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
 				nsString("NSScreenColorSpaceDidChangeNotification"), objc.ID(0))
+			a.screenObserverActive = true
 		}
 	})
 }
 
 func (a *app) unobserveDisplayChanges() {
+	if a.delegate == 0 {
+		return
+	}
 	if !a.screenObserverActive {
 		return
 	}
@@ -608,9 +620,6 @@ func (a *app) unobserveDisplayChanges() {
 func (a *app) invalidateDisplayCache() {
 	if a == nil {
 		return
-	}
-	if a.shuttingDown || a.dead.Load() {
-		a.unobserveDisplayChanges()
 	}
 	a.displayCache = displaySnapshot{}
 }

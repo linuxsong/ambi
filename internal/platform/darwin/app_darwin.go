@@ -227,6 +227,7 @@ func (a *app) Run(ready func()) error {
 	a.shuttingDown = false
 	a.invalidateDisplayCache()
 	a.prepareOutboundForRun()
+	a.observeDisplayChanges()
 	a.running = true
 	normalExit := false
 	defer func() {
@@ -471,6 +472,7 @@ func (a *app) shutdown() {
 			}
 		})
 	}
+	a.unobserveDisplayChanges()
 	a.invalidateDisplayCache()
 }
 

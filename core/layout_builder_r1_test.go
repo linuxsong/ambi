@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/layout"
@@ -1098,5 +1099,329 @@ func TestLayoutBuilderR1P2EnclosingOverlayExternalOwnership(t *testing.T) {
 	if localSt.seenGlobalKeys[ovSibGK] != sibNode.id || localSt.seenRefs[ovSibRef] != sibNode.id {
 		t.Fatalf("seedRecovery missed enclosing Overlay sibling: gk=%v ref=%v want=%v",
 			localSt.seenGlobalKeys[ovSibGK], localSt.seenRefs[ovSibRef], sibNode.id)
+	}
+}
+
+// runVerifiedFrame checks the mutation frame before a later idle frame can
+// replace its verification result.
+func runVerifiedFrame(t *testing.T, hc *headlessCore, stage string, mutate func()) {
+	t.Helper()
+	hc.Run(func(any) { mutate() })
+	if errs := hc.Errors(); len(errs) != 0 {
+		t.Fatalf("%s: unexpected errors after mutation frame: %v", stage, errs)
+	}
+	hc.Frame()
+	if errs := hc.Errors(); len(errs) != 0 {
+		t.Fatalf("%s: unexpected errors after idle frame: %v", stage, errs)
+	}
+}
+
+func TestLayoutBuilderR8NonRootVirtualScrollCheckToDirtyLogicalWork(t *testing.T) {
+	base := NewState(0)
+	parity := NewComputed(func(rc ReadContext) int { return base.Get(rc) % 2 })
+	builds := 0
+	lastParity := -1
+	root := Column(
+		Overlay(OverlaySpec{
+			Position: &Point{X: 10, Y: 10},
+			Content: func(*Cx) Element {
+				return Div().Style(NewStyle().Width(10).Height(10).Build())
+			},
+		}),
+		VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  1,
+			ItemExtent: 30,
+			BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+				val := parity.Get(vc)
+				if !IsVerifyReadOnly(vc) {
+					builds++
+					lastParity = val
+				}
+				return Div().ID("r8-vs-row").Style(NewStyle().Width(40).Height(20).Build())
+			},
+		}).ID("r8-vs").Style(NewStyle().Width(100).Height(40).Build()),
+	).Style(NewStyle().Width(120).Height(60).Build())
+
+	hc := newLBHeadless(t, root, 120, 60, true)
+	tree := hc.win.pipeline.tree
+	if tree.rootNode().kind == kindVirtualScroll || findFirstVirtualScrollNode(tree.rootNode()) == nil {
+		t.Fatal("expected a non-root VirtualScroll")
+	}
+	if builds != 1 || hc.win.hasLogicalWorkForDiscreteFlush() {
+		t.Fatalf("unexpected initial state: builds=%d", builds)
+	}
+
+	base.Set(2)
+	if tree.rootNode().dirty&subDirtyPostLayout == 0 {
+		t.Fatal("expected Check notification to bubble subDirtyPostLayout to root")
+	}
+	if hc.win.hasLogicalWorkForDiscreteFlush() {
+		t.Fatal("same-parity Check->Clean must not report logical work")
+	}
+	base.Set(3)
+	if !hc.win.hasLogicalWorkForDiscreteFlush() {
+		t.Fatal("changed parity below a non-root VirtualScroll must report logical work")
+	}
+	hc.Frame()
+	if builds != 2 || lastParity != 1 {
+		t.Fatalf("row was not rebuilt: builds=%d lastParity=%d", builds, lastParity)
+	}
+	if errs := hc.Errors(); len(errs) != 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+}
+
+func TestLayoutBuilderR8RetainedEnvironmentIsolation(t *testing.T) {
+	outerKey := NewEnvironmentKey("outer-default")
+	midKey := NewEnvironmentKey("mid-default")
+	innerKey := NewEnvironmentKey("inner-default")
+	innerVal := NewState("i1")
+	hasInner := NewState(true)
+	sibW := NewState(float32(20))
+	lbBuilds := 0
+	lastSeen := ""
+	root := WithEnvironment(outerKey, "o1", Column(
+		LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			if !IsVerifyReadOnly(cx) {
+				lbBuilds++
+			}
+			leaf := Element(Div(Func(func(cx *Cx) Element {
+				seen := ReadEnvironment(cx, outerKey) + "/" + ReadEnvironment(cx, midKey) + "/" + ReadEnvironment(cx, innerKey)
+				if !IsVerifyReadOnly(cx) {
+					lastSeen = seen
+				}
+				return Div().Style(NewStyle().Width(20).Height(10).Build())
+			})).ID("r8-env-inner"))
+			val := innerVal.Get(cx)
+			if hasInner.Get(cx) {
+				leaf = WithEnvironment(innerKey, val, leaf)
+			}
+			return WithEnvironment(midKey, "m1", Div(leaf).ID("r8-env-mid"))
+		}).Style(NewStyle().Width(100).Height(40).Build()),
+		Func(func(cx *Cx) Element {
+			return Div().Style(NewStyle().Width(sibW.Get(cx)).Height(10).Build())
+		}),
+	).ID("r8-env-outer"))
+
+	hc := newLBHeadless(t, root, 120, 60, true)
+	tree := hc.win.pipeline.tree
+	scopeOf := func(id string) *envScope {
+		t.Helper()
+		node := findNodeByID(tree.rootNode(), id)
+		if node == nil || node.cold == nil || len(node.cold.envScopes) != 1 {
+			t.Fatalf("missing env scope on %s", id)
+		}
+		return node.cold.envScopes[0].scope
+	}
+	outer, mid, inner := scopeOf("r8-env-outer"), scopeOf("r8-env-mid"), scopeOf("r8-env-inner")
+	assertMainChain := func(stage string) {
+		t.Helper()
+		if inner.parent != mid || mid.parent != outer || outer.parent != nil {
+			t.Fatalf("%s: oracle polluted main env parent chain", stage)
+		}
+	}
+	assertMainChain("initial")
+
+	cloned := clonePreFrameTree(tree)
+	refScopeOf := func(id string) *envScope {
+		t.Helper()
+		mainNode := findNodeByID(tree.rootNode(), id)
+		return cloned.arena.resolve(cloned.verifyMainToRef[mainNode.id]).cold.envScopes[0].scope
+	}
+	refMid, refInner := refScopeOf("r8-env-mid"), refScopeOf("r8-env-inner")
+	if refMid == mid || refInner == inner || refInner.parent != refMid || refMid.parent == nil || refMid.parent == outer {
+		t.Fatal("cloned env scopes must form an isolated parent chain")
+	}
+	if refMid.dep == nil || refInner.dep == nil || refMid.dep == mid.dep || refInner.dep == inner.dep || refMid.parent.dep == outer.dep {
+		t.Fatal("cloned env scopes must own isolated deps")
+	}
+
+	runVerifiedFrame(t, hc, "sibling only", func() { sibW.Set(50) })
+	assertMainChain("sibling only")
+	if lbBuilds != 1 || inner.dep.version != 0 || mid.dep.version != 0 || outer.dep.version != 0 {
+		t.Fatalf("sibling-only frame touched retained env: builds=%d inner=%d mid=%d outer=%d", lbBuilds, inner.dep.version, mid.dep.version, outer.dep.version)
+	}
+
+	runVerifiedFrame(t, hc, "value change", func() { innerVal.Set("i2") })
+	assertMainChain("value change")
+	if inner.dep.version != 1 || mid.dep.version != 0 || outer.dep.version != 0 {
+		t.Fatalf("value change dep versions: inner=%d mid=%d outer=%d, want 1/0/0", inner.dep.version, mid.dep.version, outer.dep.version)
+	}
+	if lastSeen != "o1/m1/i2" {
+		t.Fatalf("value change observed %q", lastSeen)
+	}
+
+	removedDep := inner.dep
+	runVerifiedFrame(t, hc, "scope removal", func() { hasInner.Set(false) })
+	if removedDep.version != 2 {
+		t.Fatalf("removed scope dep version = %d, want 2", removedDep.version)
+	}
+	if mid.parent != outer || lastSeen != "o1/m1/inner-default" {
+		t.Fatalf("scope removal: parent intact=%v observed=%q", mid.parent == outer, lastSeen)
+	}
+}
+
+func TestLayoutBuilderR8RetainedThemeAndTextIsolation(t *testing.T) {
+	sibW := NewState(float32(20))
+	dark := NewState(false)
+	lbBuilds := 0
+	root := Column(
+		LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			if !IsVerifyReadOnly(cx) {
+				lbBuilds++
+			}
+			th := LightTheme()
+			if dark.Get(cx) {
+				th = DarkTheme()
+			}
+			return WithTheme(th, Column(
+				Text("styled text that is long enough to be truncated").ID("r8-text").Style(
+					NewStyle().Width(120).FontSize(18).LineHeight(1.5).FontWeight(Bold).TextColor(RGB(0x3366cc)).
+						Underline(UnderlineSolid).TextAlign(Center).MaxLines(1).Truncate().Build()),
+				Rich(
+					Span("plain "),
+					Span("bold").FontWeight(Bold).TextColor(RGB(0xcc3366)).SemanticRole(SpanRoleStrong),
+					Span(" link").Link(func(*Cx) {}),
+				).ID("r8-rich").Style(NewStyle().Width(180).Height(24).Build()),
+			).ID("r8-theme"))
+		}).Style(NewStyle().Width(200).Height(100).Build()),
+		Func(func(cx *Cx) Element {
+			return Div().Style(NewStyle().Width(sibW.Get(cx)).Height(10).Build())
+		}),
+	).Style(NewStyle().Width(220).Height(140).Build())
+
+	hc := newLBHeadless(t, root, 220, 140, true)
+	tree := hc.win.pipeline.tree
+	themeCold := findNodeByID(tree.rootNode(), "r8-theme").cold.theme
+	if themeCold == nil || themeCold.presentedOverride == nil || themeCold.dep == nil {
+		t.Fatalf("expected presented theme scope, got %+v", themeCold)
+	}
+	dep := themeCold.dep
+
+	runVerifiedFrame(t, hc, "sibling only", func() { sibW.Set(50) })
+	if lbBuilds != 1 || dep.version != 0 {
+		t.Fatalf("sibling-only frame touched retained theme: builds=%d version=%d", lbBuilds, dep.version)
+	}
+
+	cloned := clonePreFrameTree(tree)
+	refColdOf := func(id string) (*nodeCold, *nodeCold) {
+		t.Helper()
+		mainNode := findNodeByID(tree.rootNode(), id)
+		return mainNode.cold, cloned.arena.resolve(cloned.verifyMainToRef[mainNode.id]).cold
+	}
+	mainTheme, refTheme := refColdOf("r8-theme")
+	if refTheme.theme.presentedOverride != mainTheme.theme.presentedOverride || refTheme.theme.dep == nil || refTheme.theme.dep == dep {
+		t.Fatalf("cloned theme scope lost presentedOverride or shares dep: %+v", refTheme.theme)
+	}
+	mainText, refText := refColdOf("r8-text")
+	if mainText.text.para == nil || mainText.text.fontSize != 18 || mainText.text.maxLines != 1 || !mainText.text.truncate {
+		t.Fatalf("main text style precondition failed: %+v", mainText.text)
+	}
+	want := *mainText.text
+	want.para, want.leaf = nil, nil
+	want.lastWidthMode, want.layoutW, want.lastScale, want.lastMaxWidth = 0, 0, 0, 0
+	want.lastWrap, want.lastBreakWords, want.lastRTL = false, false, false
+	want.lastEnv = textLayoutEnvSig{}
+	if *refText.text != want {
+		t.Fatalf("cloned text semantics = %+v, want %+v", *refText.text, want)
+	}
+	mainRich, refRich := refColdOf("r8-rich")
+	mr, rr := mainRich.text.rich, refRich.text.rich
+	if mr == nil || rr == nil || mr == rr || len(mr.spans) != 3 || len(mr.resolved) != 3 || !richTextColdEqual(mr, rr) {
+		t.Fatalf("cloned rich text must be an equal isolated copy: main=%+v ref=%+v", mr, rr)
+	}
+	if &mr.spans[0] == &rr.spans[0] || &mr.resolved[0] == &rr.resolved[0] || rr.runsScratch != nil {
+		t.Fatal("cloned rich text shares mutable backing arrays")
+	}
+	if len(mr.inlineSemantics) == 0 || &mr.inlineSemantics[0] == &rr.inlineSemantics[0] {
+		t.Fatal("cloned rich text must isolate inlineSemantics")
+	}
+
+	runVerifiedFrame(t, hc, "theme switch", func() { dark.Set(true) })
+	if dep.version != 1 {
+		t.Fatalf("theme dep version = %d after one switch, want 1", dep.version)
+	}
+}
+
+func TestLayoutBuilderR8RetainedReconcileFlags(t *testing.T) {
+	sibW := NewState(float32(20))
+	lbBuilds := 0
+	boxStyle := NewStyle().Width(30).Height(10).Build()
+	root := Column(
+		LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			if !IsVerifyReadOnly(cx) {
+				lbBuilds++
+			}
+			return Column(
+				IgnorePointer(Div().ID("r8-ignore").Style(boxStyle)),
+				Div().BlockActivation(true).ID("r8-block").Style(boxStyle),
+				Div(
+					Div().InheritInteractionState(true).ID("r8-inherit").Style(boxStyle),
+				).InteractionScope(true).ID("r8-scope"),
+				Div(Div().ID("r8-private-child").Style(boxStyle)).Private().ID("r8-private"),
+				Div().Disabled(true).ID("r8-disabled").Style(boxStyle),
+				Div().ExcludeFocus(true).ID("r8-exclude").Style(boxStyle),
+				Div().ID("r8-hidden").Style(boxStyle, NewStyle().Hidden(true).Build()),
+				RovingGroup(RovingOptions{}, Row(
+					RovingActive(Div().Focusable(true).ID("r8-roving-active").Style(boxStyle)),
+					RovingExclude(Div().Focusable(true).ID("r8-roving-exclude").Style(boxStyle)),
+				)),
+				SelectionScope(Column(
+					Text("scoped"),
+					SelectionExcluded(Div(Text("excluded")).ID("r8-sel-excluded")),
+				).ID("r8-sel-scope")),
+				Text("selectable").Selectable().ID("r8-selectable"),
+			)
+		}).Style(NewStyle().Width(200).Height(200).Build()),
+		Func(func(cx *Cx) Element {
+			return Div().Style(NewStyle().Width(sibW.Get(cx)).Height(10).Build())
+		}),
+	).Style(NewStyle().Width(220).Height(240).Build())
+
+	hc := newLBHeadless(t, root, 220, 240, true)
+	tree := hc.win.pipeline.tree
+	cloned := clonePreFrameTree(tree)
+	for _, tc := range []struct {
+		id   string
+		flag nodeFlags
+	}{
+		{"r8-ignore", flagIgnorePointer},
+		{"r8-block", flagBlockActivation},
+		{"r8-scope", flagInteractionScope},
+		{"r8-inherit", flagInheritInteraction},
+		{"r8-private", flagOwnPrivate},
+		{"r8-disabled", flagOwnDisabled},
+		{"r8-exclude", flagOwnFocusExcluded},
+		{"r8-hidden", flagOwnHidden},
+		{"r8-roving-active", flagFocusable | flagRovingActive},
+		{"r8-roving-exclude", flagFocusable | flagRovingExcluded},
+		{"r8-sel-scope", flagSelectionScope},
+		{"r8-sel-excluded", flagSelectionExcluded},
+		{"r8-selectable", flagSelectableText},
+	} {
+		node := findNodeByID(tree.rootNode(), tc.id)
+		if node == nil || node.flags&tc.flag != tc.flag {
+			t.Fatalf("%s: main node missing flag %#x: %+v", tc.id, tc.flag, node)
+		}
+		if ref := cloned.arena.resolve(cloned.verifyMainToRef[node.id]); ref.flags&tc.flag != tc.flag {
+			t.Fatalf("%s: clone dropped flag %#x: got %#x", tc.id, tc.flag, ref.flags)
+		}
+	}
+	privateChild := findNodeByID(tree.rootNode(), "r8-private-child")
+	if privateChild.flags&flagPrivate == 0 || privateChild.flags&flagOwnPrivate != 0 {
+		t.Fatalf("expected inherited-only private flag, got %#x", privateChild.flags)
+	}
+
+	runVerifiedFrame(t, hc, "sibling only", func() { sibW.Set(50) })
+	if lbBuilds != 1 {
+		t.Fatalf("LayoutBuilder must stay retained: builds=%d", lbBuilds)
+	}
+
+	privateChild.flags &^= flagPrivate
+	hc.Run(func(any) { sibW.Set(60) })
+	errs := hc.Errors()
+	if len(errs) != 1 || !strings.Contains(errs[0].Error(), "flags main=") {
+		t.Fatalf("oracle must detect a corrupted effective flag on a retained descendant, got %v", errs)
 	}
 }

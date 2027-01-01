@@ -23,6 +23,14 @@ import (
 // into the fresh Oracle reference tree.
 const oraclePreservedFlags = flagHasHover | flagHasFocusWithin | flagHasFocus | flagHasActive | flagHasDragging | flagHasDragOver | flagStylePresented
 
+// oracleRetainedLBReconcileFlags carries own flags that LayoutBuilder descendants
+// keep when their builder is not re-run. Effective flags are excluded because the
+// reference tree always re-derives them in a forced Phase 2 pass.
+const oracleRetainedLBReconcileFlags = flagOwnPrivate | flagOwnHidden | flagOwnDisabled | flagInErrorFallback | flagFocusable |
+	flagIgnorePointer | flagRovingActive | flagRovingExcluded |
+	flagInteractionScope | flagInheritInteraction | flagBlockActivation | flagOwnFocusExcluded |
+	flagSelectableText | flagSelectionScope | flagSelectionExcluded
+
 type oracleMismatchError struct {
 	msg string
 }
@@ -1059,6 +1067,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst *RenderNode
 	}
 	var cloneNode func(src, parent *RenderNode, insideLB bool) *RenderNode
+	envMap := make(map[*envScope]*envScope)
 	cloneNode = func(src, parent *RenderNode, insideLB bool) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
 			return nil
@@ -1090,7 +1099,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.prevBounds = src.prevBounds
 		dst.declaredStyle = src.declaredStyle
 		if insideLB {
-			dst.flags = src.flags & (flagMounted | oraclePreservedFlags | flagOwnHidden | flagOwnDisabled | flagPrivate | flagFocusable | flagInErrorFallback)
+			dst.flags = src.flags & (flagMounted | oraclePreservedFlags | oracleRetainedLBReconcileFlags)
 		} else {
 			dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
 		}
@@ -1099,7 +1108,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if needsPreFrameCold(src) || (insideLB && src.cold != nil) {
 			clonePreFrameCold(refTree, src, dst)
 			if insideLB && src.cold != nil {
-				cloneRetainedLBDescendantCold(src.cold, dst.ensureCold())
+				cloneRetainedLBDescendantCold(refTree, src.cold, dst.ensureCold(), envMap)
 			}
 			if src.cold != nil && src.cold.globalKey.Valid() {
 				gkPairs = append(gkPairs, gkPair{
@@ -1351,7 +1360,59 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 	}
 }
 
-func cloneRetainedLBDescendantCold(sc, dc *nodeCold) {
+// cloneOracleEnvScope returns the isolated copy of src memoized in envMap, cloning
+// ancestors first. Scopes owned by non-retained ancestors become detached snapshots
+// until childCxForNode re-links them to the reference tree.
+func cloneOracleEnvScope(refTree *treeStore, src *envScope, envMap map[*envScope]*envScope) *envScope {
+	if src == nil {
+		return nil
+	}
+	if cloned, ok := envMap[src]; ok {
+		return cloned
+	}
+	cloned := &envScope{
+		parent: cloneOracleEnvScope(refTree, src.parent, envMap),
+		keyID:  src.keyID,
+		val:    src.val,
+	}
+	if src.dep != nil {
+		cloned.dep = &sourceCore{ownerApp: refTree.app}
+	}
+	envMap[src] = cloned
+	return cloned
+}
+
+// cloneRetainedTextCold copies text semantics without layout caches or mutable
+// backing arrays shared with the main tree.
+func cloneRetainedTextCold(src *textCold) *textCold {
+	dst := &textCold{
+		content:        src.content,
+		fontSize:       src.fontSize,
+		lineHeight:     src.lineHeight,
+		weight:         src.weight,
+		color:          src.color,
+		underline:      src.underline,
+		textAlign:      src.textAlign,
+		maxLines:       src.maxLines,
+		truncate:       src.truncate,
+		overflowWrap:   src.overflowWrap,
+		lang:           src.lang,
+		family:         src.family,
+		redacted:       src.redacted,
+		textScaleFixed: src.textScaleFixed,
+	}
+	if src.rich != nil {
+		rich := *src.rich
+		rich.spans = slices.Clone(src.rich.spans)
+		rich.resolved = slices.Clone(src.rich.resolved)
+		rich.inlineSemantics = slices.Clone(src.rich.inlineSemantics)
+		rich.runsScratch = nil
+		dst.rich = &rich
+	}
+	return dst
+}
+
+func cloneRetainedLBDescendantCold(refTree *treeStore, sc, dc *nodeCold, envMap map[*envScope]*envScope) {
 	dc.explicitID = sc.explicitID
 	dc.scopeIDs = slices.Clone(sc.scopeIDs)
 	dc.styleChain = styleChain{s0: sc.styleChain.s0, s1: sc.styleChain.s1}
@@ -1365,11 +1426,11 @@ func cloneRetainedLBDescendantCold(sc, dc *nodeCold) {
 	}
 	dc.buildFn = sc.buildFn
 	dc.envScopes = slices.Clone(sc.envScopes)
-	if sc.theme != nil {
-		dc.theme = &themeScopeCold{override: sc.theme.override, dep: sc.theme.dep}
+	for i := range dc.envScopes {
+		dc.envScopes[i].scope = cloneOracleEnvScope(refTree, sc.envScopes[i].scope, envMap)
 	}
 	if sc.text != nil {
-		dc.text = &textCold{content: sc.text.content, rich: sc.text.rich}
+		dc.text = cloneRetainedTextCold(sc.text)
 	}
 	if sc.interact != nil {
 		cp := *sc.interact

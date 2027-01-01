@@ -454,7 +454,7 @@ func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, allowPath1 
 		return false
 	}
 	for _, ch := range n.children {
-		if isNilDeadOrLayerBoundaryHost(ch) {
+		if ch.skipMainLayer() {
 			continue
 		}
 		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWorkScoped(t, ch, effectiveAllow) {

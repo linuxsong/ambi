@@ -253,7 +253,7 @@ func (t *Tree) alignAndPositionItem(
 	return box, result.baseline
 }
 
-func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerConstants, containerWidth float64, rows []gridTrack) Rect[float64] {
+func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerConstants, rows []gridTrack) Rect[float64] {
 	// Relative positioning must not affect the group's shared baseline.
 	style := &t.nodes[it.node].style
 	area := line[float64]{start: rows[int(it.rowIndexes.start)+1].offset, end: rows[it.rowIndexes.end].offset}
@@ -266,12 +266,10 @@ func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerCo
 	box.location.Y = y.start
 	t.setUnroundedLayout(it.node, box, Point[float64]{X: it.end.X, Y: y.end})
 	t.setPhysBorder(it.node, it.physBorder)
-	loc := Point[float64]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
-	if c.direction.isRTL() {
-		loc.X = containerWidth - (box.location.X + box.size.Width) - c.border.Right
-	}
-	return computeScrollableOverflowContribution(loc, box.size, box.scrollableOverflowRect,
-		it.overflow, c.isScrollContainer, t.nodes[it.node].style.Direction != c.direction)
+	return computeScrollableOverflowContribution(
+		line[float64]{start: box.location.X, end: it.end.X}, line[float64]{start: box.location.Y, end: y.end},
+		box.scrollableOverflowRect, it.overflow, c.isScrollContainer, c.direction,
+		t.nodes[it.node].style.Direction != c.direction, &c.frame)
 }
 
 // alignItemWithinArea returns the edges of an item's border box and its used

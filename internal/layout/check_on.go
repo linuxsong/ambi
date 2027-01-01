@@ -87,7 +87,7 @@ func (t *Tree) prepareCheckScratch() *Tree {
 	}
 	s.roundAll = true
 	s.activeRoundingScale = t.activeRoundingScale
-	s.physRects = s.physRects[:0]
+	s.physGeoms = s.physGeoms[:0]
 	s.physBorders = s.physBorders[:0]
 	s.physEnds = s.physEnds[:0]
 	s.err = nil

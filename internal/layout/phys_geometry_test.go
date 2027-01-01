@@ -1,0 +1,477 @@
+package layout
+
+import (
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"testing"
+	"unsafe"
+)
+
+func mustPhysicalGeometry(t *testing.T, tree *Tree, id NodeID) PhysicalGeometry {
+	t.Helper()
+	geom, ok := tree.PhysicalGeometry(id)
+	if !ok {
+		t.Fatalf("node %d has no PhysicalGeometry", id)
+	}
+	return geom
+}
+
+func assertZeroPhysicalScroll(t *testing.T, tree *Tree, id NodeID) {
+	t.Helper()
+	geom := mustPhysicalGeometry(t, tree, id)
+	if geom.ScrollMin != (Point[int32]{}) || geom.ScrollMax != (Point[int32]{}) {
+		t.Fatalf("node %d scroll range = %+v..%+v, want zero; geometry=%+v unrounded=%+v", id, geom.ScrollMin, geom.ScrollMax, geom, tree.nodes[id].unrounded)
+	}
+	layout := tree.Layout(id)
+	if layout.ScrollWidth() != 0 || layout.ScrollHeight() != 0 {
+		t.Fatalf("node %d logical scroll = %v x %v, want zero; layout=%+v", id, layout.ScrollWidth(), layout.ScrollHeight(), layout)
+	}
+}
+
+func TestPhysGeometryZeroGrowRTLExactFlush(t *testing.T) {
+	tree := NewTree()
+	childStyle := DefaultStyle()
+	childStyle.FlexGrow, childStyle.FlexBasis = 0, Percent(100)
+	child := tree.NewLeaf(childStyle, nil)
+	rowStyle := DefaultStyle()
+	rowStyle.Size.Width = Percent(100)
+	row := tree.NewNode(rowStyle, child)
+	rootStyle := DefaultStyle()
+	rootStyle.Direction = DirectionRTL
+	rootStyle.Size = lengthSize(500, 40)
+	rootStyle.Border = edges(Length(1))
+	rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	root := tree.NewNode(rootStyle, row)
+	mustCompute(t, tree, root, definiteAvailable(500, 40), Options{RoundingScale: 1.75, RoundingOrigin: Point[float32]{X: 14}})
+
+	rowGeom := mustPhysicalGeometry(t, tree, row)
+	childGeom := mustPhysicalGeometry(t, tree, child)
+	if childGeom.BorderBox != rowGeom.ContentBox {
+		t.Fatalf("child border box %+v, row content box %+v", childGeom.BorderBox, rowGeom.ContentBox)
+	}
+	assertZeroPhysicalScroll(t, tree, root)
+	assertZeroPhysicalScroll(t, tree, row)
+}
+
+func TestPhysGeometrySingleGrowLTRExactFlush(t *testing.T) {
+	tree := NewTree()
+	styles := []Style{DefaultStyle(), DefaultStyle(), DefaultStyle()}
+	styles[0].Size.Width = Length(80)
+	styles[1].FlexGrow, styles[1].FlexBasis = 1, Length(0)
+	styles[2].Size.Width = Length(80)
+	children := []NodeID{tree.NewLeaf(styles[0], nil), tree.NewLeaf(styles[1], nil), tree.NewLeaf(styles[2], nil)}
+	rootStyle := DefaultStyle()
+	rootStyle.Size = lengthSize(300, 40)
+	rootStyle.Padding = edges(Length(10))
+	rootStyle.Border = edges(Length(0.5))
+	rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	root := tree.NewNode(rootStyle, children...)
+	mustCompute(t, tree, root, definiteAvailable(300, 40), Options{RoundingScale: 1.75})
+
+	rootGeom := mustPhysicalGeometry(t, tree, root)
+	lastGeom := mustPhysicalGeometry(t, tree, children[2])
+	if lastGeom.BorderBox.X1 != rootGeom.ContentBox.X1 {
+		t.Fatalf("last child ends at %d, content ends at %d", lastGeom.BorderBox.X1, rootGeom.ContentBox.X1)
+	}
+	assertZeroPhysicalScroll(t, tree, root)
+}
+
+func TestPhysGeometryMultiGrowExactFlush(t *testing.T) {
+	for _, columns := range []int{3, 7, 12} {
+		t.Run(fmt.Sprintf("columns=%d", columns), func(t *testing.T) {
+			tree := NewTree()
+			children := make([]NodeID, columns)
+			for i := range children {
+				children[i] = tree.NewLeaf(DefaultStyle(), nil)
+			}
+			rootStyle := DefaultStyle()
+			rootStyle.Display = DisplayGrid
+			rootStyle.Size = lengthSize(710, 40)
+			rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateRepeat(RepeatCount(uint16(columns)), TrackFlex(1)))
+			rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			root := tree.NewNode(rootStyle, children...)
+			mustCompute(t, tree, root, definiteAvailable(710, 40), Options{RoundingScale: 1.25, RoundingOrigin: Point[float32]{X: 10}})
+			rootGeom := mustPhysicalGeometry(t, tree, root)
+			lastGeom := mustPhysicalGeometry(t, tree, children[columns-1])
+			if lastGeom.BorderBox.X1 != rootGeom.ContentBox.X1 {
+				t.Fatalf("last child ends at %d, content ends at %d", lastGeom.BorderBox.X1, rootGeom.ContentBox.X1)
+			}
+			assertZeroPhysicalScroll(t, tree, root)
+		})
+	}
+}
+
+func TestPhysGeometryAbsoluteRootRTLUsesICBOrigin(t *testing.T) {
+	tree := NewTree()
+	childStyle := DefaultStyle()
+	childStyle.Position = PositionAbsolute
+	childStyle.Inset.Left = Length(0)
+	childStyle.Size = lengthSize(20, 20)
+	child := tree.NewLeaf(childStyle, nil)
+	rootStyle := DefaultStyle()
+	rootStyle.Direction = DirectionRTL
+	rootStyle.Position = PositionAbsolute
+	rootStyle.Size = lengthSize(100, 40)
+	rootStyle.Overflow = Point[Overflow]{X: OverflowHidden, Y: OverflowHidden}
+	root := tree.NewNode(rootStyle, child)
+	available := Size[AvailableSpace]{Width: Definite(100), Height: Definite(40)}
+	mustCompute(t, tree, root, available, Options{RoundingScale: 1})
+	geom := mustPhysicalGeometry(t, tree, root)
+	if geom.ContentSize.Width != 100 || geom.ScrollMax.X != 0 {
+		t.Fatalf("absolute RTL root content = %+v, scroll = %+v, want width 100 and zero scroll", geom.ContentSize, geom.ScrollMax)
+	}
+}
+
+func TestPhysGeometryZeroRightMarginMatrix(t *testing.T) {
+	scales := []float32{1, 1.1, 1.25, 1.3, 1.5, 1.75, 2, 2.25, 3}
+	phases := []float32{-0.45, -0.2, 0, 0.2, 0.45}
+	kinds := []string{"flex", "grid", "oof", "leaf", "nested-row"}
+	insets := []int{0, 1, 2, 4, 7}
+	directions := []Direction{DirectionLTR, DirectionRTL}
+	total := len(scales) * len(directions) * len(kinds) * len(insets) * len(phases)
+	for index := range total {
+		remaining := index
+		scale := scales[remaining%len(scales)]
+		remaining /= len(scales)
+		direction := directions[remaining%len(directions)]
+		remaining /= len(directions)
+		kind := kinds[remaining%len(kinds)]
+		remaining /= len(kinds)
+		inset := insets[remaining%len(insets)]
+		remaining /= len(insets)
+		phase := phases[remaining%len(phases)]
+		name := fmt.Sprintf("scale=%v/dir=%v/kind=%s/inset=%d/phase=%v", scale, direction, kind, inset, phase)
+		t.Run(name, func(t *testing.T) {
+			tree := NewTree()
+			rootStyle := DefaultStyle()
+			rootStyle.Direction = direction
+			rootStyle.Size = lengthSize(100.3, 40.2)
+			rootStyle.Overflow = Point[Overflow]{X: OverflowHidden, Y: OverflowHidden}
+			if inset&1 != 0 {
+				rootStyle.Border = edges(Length(1.1))
+			}
+			if inset&2 != 0 {
+				rootStyle.Padding = edges(Length(3.2))
+			}
+			if inset&4 != 0 {
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = 15
+			}
+			var root NodeID
+			if kind == "leaf" {
+				root = tree.NewLeaf(rootStyle, fixedMeasure(1, 1))
+			} else {
+				childStyle := DefaultStyle()
+				childStyle.FlexGrow, childStyle.FlexBasis = 1, Length(0)
+				var child NodeID
+				switch kind {
+				case "oof":
+					childStyle.Position = PositionAbsolute
+					childStyle.Inset = Rect[Dimension]{
+						Left: rootStyle.Padding.Left, Right: rootStyle.Padding.Right,
+						Top: rootStyle.Padding.Top, Bottom: rootStyle.Padding.Bottom,
+					}
+					child = tree.NewLeaf(childStyle, nil)
+				case "nested-row":
+					grandchild := tree.NewLeaf(childStyle, nil)
+					child = tree.NewNode(childStyle, grandchild)
+				default:
+					child = tree.NewLeaf(childStyle, nil)
+				}
+				if kind == "grid" {
+					rootStyle.Display = DisplayGrid
+					rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackFlex(1)))
+					rootStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackFlex(1)))
+				}
+				root = tree.NewNode(rootStyle, child)
+			}
+			opts := Options{RoundingScale: scale, RoundingOrigin: Point[float32]{X: 10.5 + phase, Y: 6.5 + phase}}
+			mustCompute(t, tree, root, definiteAvailable(100.3, 40.2), opts)
+			assertZeroPhysicalScroll(t, tree, root)
+		})
+	}
+}
+
+func TestPhysGeometryRealOverflowPreserved(t *testing.T) {
+	phases := []float32{-0.45, -0.2, 0, 0.2, 0.45}
+	for _, delta := range []float32{0.4, 0.6, 1, 1.2} {
+		for _, phase := range phases {
+			t.Run(fmt.Sprintf("positive=%v/phase=%v", delta, phase), func(t *testing.T) {
+				tree := NewTree()
+				childStyle := DefaultStyle()
+				childStyle.Size = lengthSize(100+delta, 20)
+				childStyle.FlexShrink = 0
+				child := tree.NewLeaf(childStyle, nil)
+				rootStyle := DefaultStyle()
+				rootStyle.Size = lengthSize(100, 20)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				root := tree.NewNode(rootStyle, child)
+				mustCompute(t, tree, root, definiteAvailable(100, 20), Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: phase}})
+				geom := mustPhysicalGeometry(t, tree, root)
+				want := int32(math.Ceil(float64(delta)))
+				if geom.ScrollMax.X != want || tree.Layout(root).ScrollWidth() != float32(want) {
+					t.Fatalf("ScrollMax = %d / %v, want %d; geometry=%+v", geom.ScrollMax.X, tree.Layout(root).ScrollWidth(), want, geom)
+				}
+				childBox := mustPhysRect(t, tree, child)
+				if childBox.X1-geom.ScrollMax.X > geom.ScrollportBox.X1 {
+					t.Fatalf("ScrollMax %d does not reach child edge %d with scrollport %+v", geom.ScrollMax.X, childBox.X1, geom.ScrollportBox)
+				}
+			})
+			t.Run(fmt.Sprintf("negative=%v/phase=%v", delta, phase), func(t *testing.T) {
+				tree := NewTree()
+				childStyle := DefaultStyle()
+				childStyle.Position = PositionAbsolute
+				childStyle.Inset.Left = Length(-delta)
+				childStyle.Size = lengthSize(20, 20)
+				child := tree.NewLeaf(childStyle, nil)
+				rootStyle := DefaultStyle()
+				rootStyle.Size = lengthSize(100, 20)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				root := tree.NewNode(rootStyle, child)
+				mustCompute(t, tree, root, definiteAvailable(100, 20), Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: phase}})
+				geom := mustPhysicalGeometry(t, tree, root)
+				if geom.ScrollMin.X > -1 || geom.ScrollMin.X < -int32(math.Ceil(float64(delta))) {
+					t.Fatalf("ScrollMin = %d for -%v overflow; geometry=%+v", geom.ScrollMin.X, delta, geom)
+				}
+			})
+		}
+	}
+}
+
+func TestPhysGeometryWideScrollbarClampsBoxes(t *testing.T) {
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		for _, nonempty := range []bool{false, true} {
+			t.Run(fmt.Sprintf("dir=%v/nonempty=%v", direction, nonempty), func(t *testing.T) {
+				tree := NewTree()
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = direction
+				rootStyle.Size = lengthSize(10, 10)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = 15
+				var root NodeID
+				if nonempty {
+					childStyle := DefaultStyle()
+					childStyle.Size = lengthSize(20, 20)
+					childStyle.FlexShrink = 0
+					root = tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+				} else {
+					root = tree.NewLeaf(rootStyle, nil)
+				}
+				mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+				geom := mustPhysicalGeometry(t, tree, root)
+				for name, box := range map[string]PhysRect{"padding": geom.PaddingBox, "scrollport": geom.ScrollportBox, "content": geom.ContentBox} {
+					if box.X0 > box.X1 || box.Y0 > box.Y1 {
+						t.Errorf("%s box is reversed: %+v", name, box)
+					}
+				}
+				if !nonempty {
+					assertZeroPhysicalScroll(t, tree, root)
+				} else if geom.ScrollMax.X != geom.ContentSize.Width || geom.ScrollMax.Y != geom.ContentSize.Height {
+					t.Fatalf("nonempty wide-scrollbar range %+v, content %+v", geom.ScrollMax, geom.ContentSize)
+				}
+			})
+		}
+	}
+}
+
+func TestPhysCommitAxisOverflowBranches(t *testing.T) {
+	newFrame := func(size float64) physicalAxisFrame {
+		f := physicalAxisFrame{local: newAxisFrame(size, line[float64]{}, line[float64]{}, line[float64]{})}
+		for i, value := range f.local {
+			f.snapped[i] = snapPhys(value)
+		}
+		return f
+	}
+	for _, tc := range []struct {
+		name               string
+		rtl                bool
+		start, end         float64
+		wantStart, wantEnd int32
+		wantMin, wantMax   int32
+	}{
+		{name: "empty", wantStart: 0, wantEnd: 0},
+		{name: "flush", end: 100, wantEnd: 100},
+		{name: "inside", end: 99.2, wantEnd: 99},
+		{name: "subpixel", end: 100.6, wantEnd: 101, wantMax: 1},
+		{name: "one pixel", end: 101, wantEnd: 101, wantMax: 1},
+		{name: "fractional pixel", end: 101.2, wantEnd: 102, wantMax: 2},
+		{name: "negative", start: -0.6, end: 100, wantStart: -1, wantEnd: 100, wantMin: -1},
+		{name: "positive start", start: 2.2, end: 100, wantStart: 2, wantEnd: 100},
+		{name: "rtl flush", rtl: true, end: 100, wantEnd: 100},
+		{name: "rtl overflow", rtl: true, end: 100.6, wantEnd: 101, wantMax: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := newFrame(100)
+			start, end, minOffset, maxOffset := commitAxisOverflow(&frame, tc.start, tc.end, tc.rtl)
+			if start != tc.wantStart || end != tc.wantEnd || minOffset != tc.wantMin || maxOffset != tc.wantMax {
+				t.Fatalf("commit = (%d,%d,%d,%d), want (%d,%d,%d,%d)", start, end, minOffset, maxOffset, tc.wantStart, tc.wantEnd, tc.wantMin, tc.wantMax)
+			}
+		})
+	}
+}
+
+func TestPhysGeometryLifecyclePanicAndScaleTransitions(t *testing.T) {
+	if unsafe.Sizeof(node{}) != 1472 || unsafe.Sizeof(physNodeGeom{}) != 56 {
+		t.Fatalf("sizes: node=%d physNodeGeom=%d, want 1472 and 56", unsafe.Sizeof(node{}), unsafe.Sizeof(physNodeGeom{}))
+	}
+	tree := NewTree()
+	shouldPanic := false
+	childStyle := DefaultStyle()
+	childStyle.Size = lengthSize(20, 20)
+	child := tree.NewLeaf(childStyle, MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+		if shouldPanic {
+			panic("solver boom")
+		}
+		return Size[float32]{Width: 20, Height: 20}
+	}))
+	rootStyle := DefaultStyle()
+	rootStyle.Size = lengthSize(100, 40)
+	rootStyle.Padding = edges(Length(2))
+	root := tree.NewNode(rootStyle, child)
+	opts := Options{RoundingScale: 1.75}
+	mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+	beforeRoot := mustPhysicalGeometry(t, tree, root)
+	beforeChild := mustPhysicalGeometry(t, tree, child)
+
+	shouldPanic = true
+	tree.MarkDirty(child)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("Compute did not propagate solver panic")
+			}
+		}()
+		_ = tree.Compute(root, definiteAvailable(100, 40), opts)
+	}()
+	shouldPanic = false
+	if got := mustPhysicalGeometry(t, tree, root); got != beforeRoot {
+		t.Fatalf("root geometry mutated by panic: %+v -> %+v", beforeRoot, got)
+	}
+	if got := mustPhysicalGeometry(t, tree, child); got != beforeChild {
+		t.Fatalf("child geometry mutated by panic: %+v -> %+v", beforeChild, got)
+	}
+
+	mustCompute(t, tree, root, definiteAvailable(100, 40), Options{RoundingScale: 0})
+	if _, ok := tree.PhysicalGeometry(root); ok {
+		t.Fatal("PhysicalGeometry survived scale=0")
+	}
+	if got := tree.Layout(root); got.ScrollWidth() != 0 || got.ScrollHeight() != 0 {
+		t.Fatalf("unrounded scroll is nonzero: %+v", got)
+	}
+	mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+	if got := mustPhysicalGeometry(t, tree, root); got != beforeRoot {
+		t.Fatalf("scale 1->0->1 geometry mismatch: %+v -> %+v", beforeRoot, got)
+	}
+	hiddenStyle := rootStyle
+	hiddenStyle.Display = DisplayNone
+	tree.SetStyle(root, hiddenStyle)
+	mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+	if got := tree.Layout(root); got != (Layout{}) {
+		t.Fatalf("DisplayNone Layout = %+v, want zero", got)
+	}
+	rootStyle.Display = DisplayFlex
+	tree.SetStyle(root, rootStyle)
+	mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+	tree.Remove(child)
+	if _, ok := tree.PhysicalGeometry(child); ok {
+		t.Fatal("PhysicalGeometry survived Remove")
+	}
+	if got := tree.Layout(child); got != (Layout{}) {
+		t.Fatalf("removed Layout = %+v, want zero", got)
+	}
+}
+
+func TestPhysGeometryChangedSinceNonBorderChanges(t *testing.T) {
+	for _, change := range []string{"padding", "overflow", "scrollbar"} {
+		t.Run(change, func(t *testing.T) {
+			tree := NewTree()
+			childStyle := DefaultStyle()
+			childStyle.Size = lengthSize(20, 20)
+			child := tree.NewLeaf(childStyle, nil)
+			rootStyle := DefaultStyle()
+			rootStyle.Size = lengthSize(100, 40)
+			root := tree.NewNode(rootStyle, child)
+			opts := Options{RoundingScale: 1.75}
+			mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+			generation := tree.Generation()
+			before := mustPhysRect(t, tree, root)
+			switch change {
+			case "padding":
+				rootStyle.Padding.Left = Length(2)
+			case "overflow":
+				childStyle.Size.Width = Length(120)
+				childStyle.FlexShrink = 0
+				tree.SetStyle(child, childStyle)
+			case "scrollbar":
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = 15
+			}
+			tree.SetStyle(root, rootStyle)
+			mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+			if after := mustPhysRect(t, tree, root); after != before {
+				t.Fatalf("BorderBox changed: %+v -> %+v", before, after)
+			}
+			if !tree.ChangedSince(root, generation) {
+				t.Fatal("ChangedSince missed a non-border physical change")
+			}
+		})
+	}
+}
+
+func TestPhysGeometryIncrementalMatchesColdStart(t *testing.T) {
+	rng := rand.New(rand.NewPCG(19, 23))
+	tree := NewTree()
+	childStyle := DefaultStyle()
+	childStyle.FlexShrink = 0
+	childStyle.Size = lengthSize(60, 20)
+	child := tree.NewLeaf(childStyle, nil)
+	rootStyle := DefaultStyle()
+	rootStyle.Size = lengthSize(100, 40)
+	rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	root := tree.NewNode(rootStyle, child)
+	for i := range 100 {
+		childStyle.Size.Width = Length(50 + rng.Float32()*100)
+		rootStyle.Padding.Left = Length(rng.Float32() * 5)
+		rootStyle.Direction = Direction(rng.IntN(2))
+		tree.SetStyle(child, childStyle)
+		tree.SetStyle(root, rootStyle)
+		opts := Options{RoundingScale: 1.75, RoundingOrigin: Point[float32]{X: rng.Float32() - 0.5}}
+		mustCompute(t, tree, root, definiteAvailable(100, 40), opts)
+
+		cold := NewTree()
+		coldChild := cold.NewLeaf(childStyle, nil)
+		coldRoot := cold.NewNode(rootStyle, coldChild)
+		mustCompute(t, cold, coldRoot, definiteAvailable(100, 40), opts)
+		if got, want := tree.Layout(root), cold.Layout(coldRoot); got != want {
+			t.Fatalf("iteration %d root Layout mismatch:\nincremental=%+v\ncold=%+v", i, got, want)
+		}
+		if got, want := mustPhysicalGeometry(t, tree, root), mustPhysicalGeometry(t, cold, coldRoot); got != want {
+			t.Fatalf("iteration %d root geometry mismatch:\nincremental=%+v\ncold=%+v", i, got, want)
+		}
+		if got, want := mustPhysicalGeometry(t, tree, child), mustPhysicalGeometry(t, cold, coldChild); got != want {
+			t.Fatalf("iteration %d child geometry mismatch:\nincremental=%+v\ncold=%+v", i, got, want)
+		}
+		if got, want := tree.Layout(child), cold.Layout(coldChild); got != want {
+			t.Fatalf("iteration %d child Layout mismatch:\nincremental=%+v\ncold=%+v", i, got, want)
+		}
+	}
+}
+
+func TestPhysGeometryScrollMaxInt64Difference(t *testing.T) {
+	tree := NewTree()
+	id := tree.NewLeaf(DefaultStyle(), nil)
+	tree.nodes[id].roundScale = 1
+	tree.physGeoms = ensureSliceLen(tree.physGeoms, len(tree.nodes))
+	tree.physBorders = ensureSliceLen(tree.physBorders, len(tree.nodes))
+	tree.physGeoms[id].borderBox = PhysRect{X0: math.MinInt32, X1: math.MaxInt32, Y0: math.MinInt32, Y1: math.MaxInt32}
+	tree.physGeoms[id].overflow.Right = math.MaxInt32
+	tree.physGeoms[id].overflow.Bottom = math.MaxInt32
+	geom := mustPhysicalGeometry(t, tree, id)
+	if geom.ScrollMax != (Point[int32]{}) {
+		t.Fatalf("extreme scrollport wrapped ScrollMax to %+v", geom.ScrollMax)
+	}
+	if clampPhysicalInt64(math.MaxInt64) != math.MaxInt32 || clampPhysicalInt64(math.MinInt64) != math.MinInt32 {
+		t.Fatal("physical int64 clamp does not preserve both int32 bounds")
+	}
+}

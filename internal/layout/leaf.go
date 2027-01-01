@@ -131,8 +131,8 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		Bottom: padding.Top + measuredSize.Height,
 	}
 	if isScrollContainer {
-		overflow.Right += endPadding
-		overflow.Bottom += padding.Bottom
+		frame := newBoxFrame(size, border, scrollbarInset(scrollbarGutter, style.Direction), padding)
+		addScrollContainerEndPadding(&overflow, &frame, style.Direction.isRTL(), endPadding, padding.Bottom)
 	}
 
 	firstBaseline := none

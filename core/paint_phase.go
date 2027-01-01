@@ -286,6 +286,10 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	batched := p.shouldTrackPhase()
 	completed := false
 	if batched {
+		if _, ok := p.drainPendingStrictBlurBeforeFrame(app); !ok {
+			p.clearPinnedFrameStateOnClose()
+			return
+		}
 		tok := app.beginBatch()
 		defer func() {
 			app.endBatch(completed, tok)

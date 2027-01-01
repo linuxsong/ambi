@@ -33,7 +33,24 @@ type lifecycleHub struct {
 	drainingPostEvents      bool
 	drainingUnmounts        bool
 	pendingStrictBlurCommit bool
+	strictBlurCommitAt      int
 	onUnmountBatchDone      []func(outerPanicking bool)
+}
+
+func (l *lifecycleHub) markPendingStrictBlur() {
+	if l == nil || l.pendingStrictBlurCommit {
+		return
+	}
+	l.pendingStrictBlurCommit = true
+	l.strictBlurCommitAt = len(l.postEvents)
+}
+
+func (l *lifecycleHub) clearPendingStrictBlur() {
+	if l == nil {
+		return
+	}
+	l.pendingStrictBlurCommit = false
+	l.strictBlurCommitAt = 0
 }
 
 func (l *lifecycleHub) hasPostEvents() bool {
@@ -399,7 +416,34 @@ func (p *framePipeline) runIdleOracleCheck() {
 	}
 }
 
+func (p *framePipeline) drainPendingStrictBlurBeforeFrame(app *App) (didWork, keepGoing bool) {
+	if p == nil || p.verifyOnly || p.win == nil || p.win.closed ||
+		(app != nil && app.batchDepth != 0) ||
+		p.win.input.dispatchDepth != 0 ||
+		!p.lifecycle.pendingStrictBlurCommit ||
+		p.lifecycle.drainingPostEvents {
+		return false, p == nil || p.win == nil || !p.win.closed
+	}
+	p.runBatchedFrameWork(app, false)
+	if p.win.closed {
+		return true, false
+	}
+	drained := p.win.drainAppWork()
+	if app != nil {
+		app.flushOverflowStateWakes()
+	}
+	if !drained || p.win.closed {
+		return true, false
+	}
+	return true, true
+}
+
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
+	if needFrame {
+		if _, ok := p.drainPendingStrictBlurBeforeFrame(app); !ok {
+			return
+		}
+	}
 	tok := app.beginBatch()
 	completed := false
 	defer func() {
@@ -498,22 +542,6 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		}
 	}
 	wasRootCheck := p.tree.rootSub != nil && p.tree.rootSub.state == computedCheck
-	if p.win != nil && p.win.input.dispatchDepth == 0 && p.lifecycle.pendingStrictBlurCommit && !p.lifecycle.drainingPostEvents {
-		didWork = true
-		p.runBatchedFrameWork(app, false)
-		if p.win.closed {
-			completed = true
-			return hitMask, limitNow
-		}
-		drained := p.win.drainAppWork()
-		if app != nil {
-			app.flushOverflowStateWakes()
-		}
-		if !drained || p.win.closed {
-			completed = true
-			return hitMask, limitNow
-		}
-	}
 	needFrame := p.hasFrameWork() || p.needsAnimationFrame()
 	if !needFrame && wasRootCheck && p.tree.rootSub != nil && p.tree.rootSub.state == computedClean {
 		didWork = true
@@ -920,7 +948,7 @@ func (p *framePipeline) drainPostEvents() {
 			l.observerEvents.clearAll()
 			l.postEvents = nil
 			l.postHead = 0
-			l.pendingStrictBlurCommit = false
+			l.clearPendingStrictBlur()
 			clear(l.pendingHiddenDismissals)
 			l.pendingHiddenDismissals = nil
 			return
@@ -933,6 +961,9 @@ func (p *framePipeline) drainPostEvents() {
 		}
 		l.observerEvents.compact()
 		if l.postHead > 0 {
+			if l.pendingStrictBlurCommit {
+				l.strictBlurCommitAt = max(0, l.strictBlurCommitAt-l.postHead)
+			}
 			rem := copy(l.postEvents, l.postEvents[l.postHead:])
 			clear(l.postEvents[rem:])
 			l.postEvents = l.postEvents[:rem]
@@ -940,10 +971,22 @@ func (p *framePipeline) drainPostEvents() {
 		}
 		p.win.wakeIfNeedsNextFrame()
 	}()
+	consumeStrictBlur := func() {
+		l.clearPendingStrictBlur()
+		if p.win != nil && !p.win.closed && p.win.focus.deferred.active {
+			p.win.finishComposition(compEndByPolicy)
+		}
+	}
 	drained := 0
 	p.drainPendingScrollEvents(&drained)
 	p.drainObserverEvents(&drained)
 	for ; drained < maxPostCommitEventsPerBatch && l.postHead < len(l.postEvents); drained++ {
+		if l.pendingStrictBlurCommit && l.postHead >= l.strictBlurCommitAt {
+			consumeStrictBlur()
+			if p.win != nil && p.win.closed {
+				return
+			}
+		}
 		if p.win != nil && p.win.closed {
 			return
 		}
@@ -955,10 +998,7 @@ func (p *framePipeline) drainPostEvents() {
 		}
 	}
 	if l.pendingStrictBlurCommit {
-		l.pendingStrictBlurCommit = false
-		if p.win != nil && !p.win.closed && p.win.focus.deferred.active {
-			p.win.finishComposition(compEndByPolicy)
-		}
+		consumeStrictBlur()
 	}
 }
 

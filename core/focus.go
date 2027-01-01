@@ -1489,7 +1489,7 @@ func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScr
 		return false
 	}
 	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
-	w.pipeline.lifecycle.pendingStrictBlurCommit = true
+	w.pipeline.lifecycle.markPendingStrictBlur()
 	f.deferred = deferredFocusSettlement{
 		active:             true,
 		hadExplicitScroll:  hadExplicitScroll,
@@ -1510,7 +1510,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 		return
 	}
 	f.deferred = deferredFocusSettlement{}
-	w.pipeline.lifecycle.pendingStrictBlurCommit = false
+	w.pipeline.lifecycle.clearPendingStrictBlur()
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending

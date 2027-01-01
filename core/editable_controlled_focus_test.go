@@ -845,6 +845,162 @@ func TestControlledStrictDeferredFocusCrossFrameDrainBeforeUnmount(t *testing.T)
 	assertFrameOracle(t, hc, "cross-frame drain before unmount")
 }
 
+func TestControlledStrictDeferredFocusOnPlacedExitCommitsFirst(t *testing.T) {
+	for _, exit := range []string{"hide", "deactivate", "close"} {
+		t.Run(exit, func(t *testing.T) {
+			stateA := NewTextFieldState("a")
+			stateB := NewTextFieldState("b")
+			refB := NewRef()
+			open := NewState(false)
+			var events []string
+			var editEnds []EditEndEvent
+			var hc *headlessCore
+			hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+				var overlay Element
+				if open.Get(cx) {
+					overlay = Overlay(OverlaySpec{
+						Position: &Point{X: 220, Y: 10},
+						OnPlaced: func(*Cx, PlacedOverlay) {
+							events = append(events, "OnPlaced")
+							switch exit {
+							case "hide":
+								hc.win.Hide()
+							case "deactivate":
+								hc.win.setActive(false)
+							case "close":
+								hc.win.Close()
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(30).Height(20).Build())
+						},
+					})
+				}
+				return Column(
+					EditableText(EditableTextSpec{
+						State:      stateA,
+						Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+						OnChange:   func(_ *Cx, value string) { events = append(events, "OnChange:"+value) },
+						OnEditEnd:  func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
+					}).ID("placed-exit-a").Style(imeFieldStyle()),
+					EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
+					overlay,
+				)
+			}), 320, 120)
+			focusEditableByID(t, hc, "placed-exit-a")
+			hc.win.sendPreedit("x", 1)
+			hc.Run(func(any) {
+				hc.Focus(uint64(refB.NodeID()))
+				open.Set(true)
+			})
+			if len(events) != 2 || events[0] != "OnChange:ax" || events[1] != "OnPlaced" {
+				t.Fatalf("same-frame exit order = %v, want [OnChange:ax OnPlaced]", events)
+			}
+			if len(editEnds) != 0 || hc.win.ime.comp.active || hc.win.pipeline.lifecycle.pendingStrictBlurCommit {
+				t.Fatalf("OnPlaced exit left composition work: editEnds=%v comp=%v pending=%v",
+					editEnds, hc.win.ime.comp.active, hc.win.pipeline.lifecycle.pendingStrictBlurCommit)
+			}
+			if exit == "close" {
+				l := &hc.win.pipeline.lifecycle
+				if !hc.win.closed || hc.win.focus.nodeID != 0 || hc.win.focus.activeEdit.state != nil ||
+					hc.win.focus.activeEdit.onEditEnd != nil || hc.win.focus.overlayStack != nil ||
+					l.hasPostEvents() || l.strictBlurCommitAt != 0 {
+					t.Fatalf("OnPlaced close did not clear memory: closed=%v focus=%+v lifecycle=%+v",
+						hc.win.closed, hc.win.focus, l)
+				}
+				return
+			}
+			assertSettledOracle(t, hc, "OnPlaced "+exit)
+			if len(events) != 2 || events[0] != "OnChange:ax" || events[1] != "OnPlaced" {
+				t.Fatalf("settled exit order = %v, want [OnChange:ax OnPlaced]", events)
+			}
+		})
+	}
+}
+
+func TestControlledStrictDeferredFocusPhysicalEntriesCommitBeforeUnmount(t *testing.T) {
+	for _, entry := range []string{"agent_pump", "external_drag", "sync_frame"} {
+		t.Run(entry, func(t *testing.T) {
+			stateA := NewTextFieldState("a")
+			stateB := NewTextFieldState("b")
+			refB := NewRef()
+			mounted := NewState(true)
+			var changes []string
+			var editEnds []EditEndEvent
+			changeSawLiveNode := false
+			var idA NodeID
+			var hc *headlessCore
+			hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+				var field Element
+				if mounted.Get(cx) {
+					field = EditableText(EditableTextSpec{
+						State:      stateA,
+						Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+						OnChange: func(_ *Cx, value string) {
+							changes = append(changes, value)
+							n := hc.win.pipeline.tree.arena.resolve(idA)
+							changeSawLiveNode = n != nil && n.flags&flagDead == 0
+						},
+						OnEditEnd: func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
+					}).ID("physical-entry-a").Style(imeFieldStyle())
+				}
+				return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
+			}), 320, 120)
+			idA = focusEditableByID(t, hc, "physical-entry-a")
+			hc.win.sendPreedit("x", 1)
+			hc.Focus(uint64(refB.NodeID()))
+			hc.win.input.dispatchDepth++
+			hc.Frame()
+			hc.win.input.dispatchDepth--
+			if !hc.win.focus.deferred.active || !hc.win.ime.comp.active ||
+				!hc.win.pipeline.lifecycle.pendingStrictBlurCommit || len(changes) != 0 {
+				t.Fatalf("frame N drained too early: deferred=%v comp=%v pending=%v changes=%v",
+					hc.win.focus.deferred.active, hc.win.ime.comp.active,
+					hc.win.pipeline.lifecycle.pendingStrictBlurCommit, changes)
+			}
+			l := &hc.win.pipeline.lifecycle
+			commitAt := l.strictBlurCommitAt
+			l.markPendingStrictBlur()
+			if !l.pendingStrictBlurCommit || l.strictBlurCommitAt != commitAt {
+				t.Fatalf("duplicate strict registration moved FIFO position: before=%d after=%d pending=%v",
+					commitAt, l.strictBlurCommitAt, l.pendingStrictBlurCommit)
+			}
+			mounted.Set(false)
+			switch entry {
+			case "agent_pump":
+				if !hc.PumpAppOnce() {
+					t.Fatal("Agent pump made no progress")
+				}
+			case "external_drag":
+				if !hc.win.beginExternalDragDispatch() {
+					t.Fatal("external drag dispatch did not start")
+				}
+				hc.win.finishInputDispatch(true)
+			case "sync_frame":
+				hc.win.pipeline.runSyncFrame(hc.win.pipeline.rootEl, 320, 120, 1)
+			}
+			if len(changes) != 1 || changes[0] != "ax" || !changeSawLiveNode || len(editEnds) != 0 {
+				t.Fatalf("%s commit before unmount: changes=%v live=%v editEnds=%v",
+					entry, changes, changeSawLiveNode, editEnds)
+			}
+			n := hc.win.pipeline.tree.arena.resolve(idA)
+			if n != nil && n.flags&flagDead == 0 {
+				t.Fatal("source node survived Phase 1 unmount")
+			}
+			if hc.FocusedNode() != uint64(refB.NodeID()) || hc.win.focus.deferred.active ||
+				hc.win.ime.comp.active || hc.win.pipeline.lifecycle.pendingStrictBlurCommit {
+				t.Fatalf("%s settlement: focus=%d deferred=%v comp=%v pending=%v", entry,
+					hc.FocusedNode(), hc.win.focus.deferred.active, hc.win.ime.comp.active,
+					hc.win.pipeline.lifecycle.pendingStrictBlurCommit)
+			}
+			assertSettledOracle(t, hc, entry+" commit before unmount")
+			if len(changes) != 1 || len(editEnds) != 0 {
+				t.Fatalf("%s repeated strict completion: changes=%v editEnds=%v", entry, changes, editEnds)
+			}
+		})
+	}
+}
+
 func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 	stateA := NewTextFieldState("a")
 	ctrl := NewScrollController()

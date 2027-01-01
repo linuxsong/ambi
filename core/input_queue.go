@@ -610,6 +610,15 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 	// input is admitted so it never reaches the node being left. Focus still
 	// moving after the last pass leaves the input to shouldDeferDiscreteInput.
 	for range maxFocusSettleFlushes {
+		if did, ok := w.pipeline.drainPendingStrictBlurBeforeFrame(w.app); !ok {
+			aborted = true
+			break
+		} else if did {
+			aborted = r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive)
+			if aborted {
+				break
+			}
+		}
 		w.app.Batch(func() {
 			r.flush.phase = flushRunning
 			defer func() {

@@ -1190,32 +1190,39 @@ type tabsOverflowMenuProps struct {
 }
 
 type tabsOverflowMenuComp struct {
-	props       core.ReadSource[tabsOverflowMenuProps]
-	scrollCtrl  *core.ScrollController
-	selectedRef *core.Ref
-	scrolled    bool
+	props              core.ReadSource[tabsOverflowMenuProps]
+	scrollCtrl         *core.ScrollController
+	selectedRef        *core.Ref
+	lastRevealedRefKey string
+	hasRevealed        bool
 }
 
-func newTabsOverflowMenuComp(_ *core.InitContext, props core.ReadSource[tabsOverflowMenuProps]) *tabsOverflowMenuComp {
-	return &tabsOverflowMenuComp{
+func newTabsOverflowMenuComp(ic *core.InitContext, props core.ReadSource[tabsOverflowMenuProps]) *tabsOverflowMenuComp {
+	m := &tabsOverflowMenuComp{
 		props:       props,
 		scrollCtrl:  core.NewScrollController(),
 		selectedRef: core.NewRef(),
 	}
-}
-
-func (m *tabsOverflowMenuComp) OnMount(cx *core.Cx) {
-	if m.scrolled {
-		return
-	}
-	p := m.props.Peek()
-	if p.mode != TabOverflowScrollMenu || p.selIdx < 0 || p.selIdx >= len(p.tabs) {
-		return
-	}
-	if id := m.selectedRef.NodeID(); id.Valid() {
-		m.scrollCtrl.ScrollToNode(cx, id, core.ScrollOptions{})
-		m.scrolled = true
-	}
+	core.Effect(ic, func(cx *core.Cx) func() {
+		p := m.props.Get(cx)
+		if p.mode != TabOverflowScrollMenu || p.selIdx < 0 || p.selIdx >= len(p.tabs) {
+			m.hasRevealed = false
+			m.lastRevealedRefKey = ""
+			return nil
+		}
+		refKey := p.tabs[p.selIdx].refKey
+		if m.hasRevealed && m.lastRevealedRefKey == refKey {
+			return nil
+		}
+		id := m.selectedRef.NodeID()
+		if id.Valid() {
+			m.scrollCtrl.ScrollToNode(cx, id, core.ScrollOptions{})
+			m.hasRevealed = true
+			m.lastRevealedRefKey = refKey
+		}
+		return nil
+	})
+	return m
 }
 
 func (m *tabsOverflowMenuComp) Build(cx *core.Cx) core.Element {

@@ -1982,6 +1982,87 @@ func TestTabsR8ScrollMenuSelectedRefTracksDynamicItems(t *testing.T) {
 	assertSelectedVisible("DynamicItem-t1")
 }
 
+func TestTabsR8ScrollMenuOpenSelectionChanges(t *testing.T) {
+	t.Parallel()
+
+	selected := core.NewState("t18")
+	firstTitle := core.NewState("OpenItem-t0")
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		tb := widgets.Tabs(selected.Get(cx)).Overflow(widgets.TabOverflowScrollMenu).
+			Style(core.NewStyle().Width(180).Build())
+		for i := range 20 {
+			key := fmt.Sprintf("t%d", i)
+			title := "OpenItem-" + key
+			if i == 0 {
+				title = firstTitle.Get(cx)
+			}
+			tb.Add(widgets.Tab(key, title).ID("open-" + key))
+		}
+		return tb.Element()
+	}), dev.WithSize(220, 420), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	tabsR8Settle(t, h)
+
+	findMenu := func() core.SemNode {
+		return tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool { return n.Role() == core.RoleMenu })
+	}
+	findItem := func(label string) core.SemNode {
+		return tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool {
+			return n.Role() == core.RoleMenuItemCheckbox && n.Label() == label
+		})
+	}
+	assertVisible := func(label string) {
+		t.Helper()
+		menu := findMenu()
+		target := findItem(label)
+		if !menu.Valid() || !target.Valid() || !tabsR8SemNodeVisible(h, menu, target) {
+			t.Fatalf("open menu item %q not visible: menu=%v target=%v", label, menu.Valid(), target.Valid())
+		}
+	}
+
+	trigger := tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool {
+		return n.Role() == core.RoleButton && n.Label() == "All tabs"
+	})
+	if !trigger.Valid() {
+		t.Fatal("All tabs trigger not found")
+	}
+	h.ClickAt(trigger.Bounds().Center())
+	tabsR8Settle(t, h)
+	assertVisible("OpenItem-t18")
+
+	selected.Set("t1")
+	tabsR8Settle(t, h)
+	assertVisible("OpenItem-t1")
+
+	selected.Set("missing")
+	tabsR8Settle(t, h)
+	if !findMenu().Valid() {
+		t.Fatal("menu closed after selection became missing")
+	}
+	selected.Set("t18")
+	tabsR8Settle(t, h)
+	assertVisible("OpenItem-t18")
+
+	menu := findMenu()
+	h.SendWheel(core.WheelEvent{Position: menu.Bounds().Center(), Delta: core.Point{Y: -1000}})
+	tabsR8Settle(t, h)
+	if tabsR8SemNodeVisible(h, findMenu(), findItem("OpenItem-t18")) {
+		t.Fatal("test setup did not scroll selected item out of view")
+	}
+	firstTitle.Set("RenamedItem-t0")
+	tabsR8Settle(t, h)
+	if !findMenu().Valid() {
+		t.Fatal("menu closed after unrelated title change")
+	}
+	if tabsR8SemNodeVisible(h, findMenu(), findItem("OpenItem-t18")) {
+		t.Fatal("unrelated title change hijacked manual menu scrolling")
+	}
+
+	selected.Set("t2")
+	tabsR8Settle(t, h)
+	assertVisible("OpenItem-t2")
+}
+
 func tabsR8Settle(t *testing.T, h *dev.Headless) {
 	t.Helper()
 	h.Settle()

@@ -52,6 +52,7 @@ type toggleOptions struct {
 	label    *string
 	invalid  bool
 	readOnly bool
+	scope    bool
 }
 
 var toggleFixtures = []toggleFixture{
@@ -61,6 +62,9 @@ var toggleFixtures = []toggleFixture{
 		if o.label != nil {
 			b.Label(*o.label)
 		}
+		if o.scope {
+			b.ScopeID("s")
+		}
 		return b.Element()
 	}},
 	{"Switch", func(ref *core.Ref, id string, o toggleOptions, count *int) core.Element {
@@ -68,6 +72,9 @@ var toggleFixtures = []toggleFixture{
 			OnToggle(func(*core.Cx, bool) { *count++ })
 		if o.label != nil {
 			b.Label(*o.label)
+		}
+		if o.scope {
+			b.ScopeID("s")
 		}
 		return b.Element()
 	}},
@@ -82,12 +89,13 @@ func TestCheckboxSwitchFieldIntegration(t *testing.T) {
 			st := newFieldStates()
 			var toggles int
 			ref := core.NewRef()
+			control := fx.build(ref, "ctl", toggleOptions{scope: true}, &toggles)
 			h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
-				return st.field(cx, "Lbl", fx.build(ref, "ctl", toggleOptions{}, &toggles)).Element()
+				return st.field(cx, "Lbl", control).Element()
 			}))
 			defer h.Close()
 
-			n := fieldAX(t, h, "ctl")
+			n := fieldAX(t, h, "s/ctl")
 			fieldAssertRelations(t, n, 1, 1, "initial")
 			if n.Invalid || n.Required || n.ReadOnly || n.Disabled {
 				t.Fatalf("initial flags: %+v", n)
@@ -100,9 +108,19 @@ func TestCheckboxSwitchFieldIntegration(t *testing.T) {
 			st.required.Set(true)
 			st.errText.Set("bad")
 			h.Settle()
-			n = fieldAX(t, h, "ctl")
+			n = fieldAX(t, h, "s/ctl")
 			if !n.ReadOnly || !n.Required || !n.Invalid {
 				t.Fatalf("field state not published: %+v", n)
+			}
+			h.Blur()
+			h.Settle()
+			wantDanger := core.ColorDanger.Resolve(core.LightTheme())
+			box, err := dev.InspectPath(h, "s/~div[0]")
+			if err != nil {
+				t.Fatalf("InspectPath(s/~div[0]): %v", err)
+			}
+			if box.Style.BorderColor != wantDanger {
+				t.Fatalf("Field.Error border = %+v, want danger %+v", box.Style.BorderColor, wantDanger)
 			}
 			if err := h.Click("ctl"); err != nil || toggles != 1 {
 				t.Fatalf("read-only click err=%v toggles=%d, want unchanged 1", err, toggles)
@@ -120,14 +138,18 @@ func TestCheckboxSwitchFieldIntegration(t *testing.T) {
 			st.readOnly.Set(false)
 			st.errText.Set("")
 			h.Settle()
-			if n = fieldAX(t, h, "ctl"); n.ReadOnly || n.Invalid {
+			if n = fieldAX(t, h, "s/ctl"); n.ReadOnly || n.Invalid {
 				t.Fatalf("inherited state stuck after clearing: %+v", n)
 			}
 			if err := h.Click("ctl"); err != nil || toggles != 2 {
 				t.Fatalf("click after RO true->false err=%v toggles=%d, want 2", err, toggles)
 			}
 			st.readOnly.Set(true)
+			st.errText.Set("bad")
 			h.Settle()
+			if n = fieldAX(t, h, "s/ctl"); !n.ReadOnly || !n.Invalid {
+				t.Fatalf("second RO/error state not published: %+v", n)
+			}
 			if err := h.Click("ctl"); err != nil || toggles != 2 {
 				t.Fatalf("second RO click err=%v toggles=%d, want 2", err, toggles)
 			}
@@ -196,6 +218,7 @@ func TestSliderFieldInheritedReadOnlyAllInputChannels(t *testing.T) {
 	t.Parallel()
 
 	ro := core.NewState(true)
+	errText := core.NewState("bad")
 	val := core.NewState(float32(50))
 	ref := core.NewRef()
 	var changes, ends int
@@ -203,12 +226,12 @@ func TestSliderFieldInheritedReadOnlyAllInputChannels(t *testing.T) {
 		return widgets.Field("Volume", widgets.Slider(val.Get(cx), 0, 100).Step(1).Ref(ref).ID("sl").
 			OnChange(func(_ *core.Cx, v float32) { changes++; val.Set(v) }).
 			OnChangeEnd(func(*core.Cx, float32) { ends++ }).Element()).
-			ReadOnly(ro.Get(cx)).Required(true).Element()
+			ReadOnly(ro.Get(cx)).Required(true).Error(errText.Get(cx)).Element()
 	}))
 	defer h.Close()
 
 	n := fieldAX(t, h, "sl")
-	if !n.ReadOnly || !n.Required || len(n.LabelledBy) != 1 {
+	if !n.ReadOnly || !n.Required || !n.Invalid || len(n.LabelledBy) != 1 {
 		t.Fatalf("slider field state: %+v", n)
 	}
 	// Read-only: focusable, but no channel may change the value.
@@ -232,9 +255,10 @@ func TestSliderFieldInheritedReadOnlyAllInputChannels(t *testing.T) {
 
 	// Writable again: every channel works.
 	ro.Set(false)
+	errText.Set("")
 	h.Settle()
-	if n = fieldAX(t, h, "sl"); n.ReadOnly {
-		t.Fatal("read-only state stuck")
+	if n = fieldAX(t, h, "sl"); n.ReadOnly || n.Invalid {
+		t.Fatalf("read-only/invalid state stuck: %+v", n)
 	}
 	h.Press(core.KeyRight)
 	if val.Peek() != 51 {
@@ -353,26 +377,27 @@ func TestRangeSliderFieldInheritedReadOnlyMidDrag(t *testing.T) {
 	t.Parallel()
 
 	ro := core.NewState(true)
+	errText := core.NewState("bad")
 	lo, hi := core.NewState(float32(20)), core.NewState(float32(80))
 	var changes, ends int
 	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
 		return widgets.Field("Range", widgets.RangeSlider(lo.Get(cx), hi.Get(cx), 0, 100).Step(1).ID("rs").
 			OnChange(func(_ *core.Cx, s, e float32) { changes++; lo.Set(s); hi.Set(e) }).
 			OnChangeEnd(func(*core.Cx, float32, float32) { ends++ }).Element()).
-			Note("n").ReadOnly(ro.Get(cx)).Required(true).Element()
+			Note("n").ReadOnly(ro.Get(cx)).Required(true).Error(errText.Get(cx)).Element()
 	}))
 	defer h.Close()
 
 	root := fieldAX(t, h, "rs")
 	fieldAssertRelations(t, root, 1, 1, "root")
-	if !root.Required || !root.ReadOnly {
+	if !root.Required || !root.ReadOnly || !root.Invalid {
 		t.Fatalf("root state: %+v", root)
 	}
 	for _, id := range []string{"rs-start", "rs-end"} {
 		n := fieldAX(t, h, id)
 		fieldAssertRelations(t, n, 0, 0, id)
-		if n.Required || n.Label == "" || !n.ReadOnly {
-			t.Fatalf("%s: required=%v label=%q readOnly=%v", id, n.Required, n.Label, n.ReadOnly)
+		if n.Required || n.Label == "" || !n.ReadOnly || !n.Invalid {
+			t.Fatalf("%s: required=%v label=%q readOnly=%v invalid=%v", id, n.Required, n.Label, n.ReadOnly, n.Invalid)
 		}
 	}
 
@@ -392,7 +417,17 @@ func TestRangeSliderFieldInheritedReadOnlyMidDrag(t *testing.T) {
 	}
 
 	ro.Set(false)
+	errText.Set("")
 	h.Settle()
+	root = fieldAX(t, h, "rs")
+	if root.ReadOnly || root.Invalid {
+		t.Fatalf("range root state stuck after clearing: %+v", root)
+	}
+	for _, id := range []string{"rs-start", "rs-end"} {
+		if n := fieldAX(t, h, id); n.ReadOnly || n.Invalid {
+			t.Fatalf("%s state stuck after clearing: %+v", id, n)
+		}
+	}
 	h.Press(core.KeyTab)
 	h.Press(core.KeyRight)
 	if changes == 0 {
@@ -448,20 +483,21 @@ func TestSegmentedFieldIntegration(t *testing.T) {
 				iconRec.buildRO = widgets.InheritedReadOnly(cx)
 				return core.Div().Style(core.NewStyle().Width(10).Height(10).Build())
 			})
-			h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
-				seg := widgets.SegmentedControl(picked.Get(cx)).ID("seg").Add(
+			seg := widgets.SegmentedControl(picked.Peek()).ID("seg").Add(
+				widgets.Segment("a", "A").ID("seg-a").Icon(icon),
+				widgets.Segment("b", "B").ID("seg-b"),
+			)
+			if multi {
+				seg = widgets.SegmentedControl("").ID("seg").SelectedKeys([]string{"a"}).Add(
 					widgets.Segment("a", "A").ID("seg-a").Icon(icon),
 					widgets.Segment("b", "B").ID("seg-b"),
-				)
-				if multi {
-					seg = widgets.SegmentedControl("").ID("seg").SelectedKeys([]string{"a"}).Add(
-						widgets.Segment("a", "A").ID("seg-a").Icon(icon),
-						widgets.Segment("b", "B").ID("seg-b"),
-					).OnToggle(func(*core.Cx, string, bool) { selects++; active.Set(",b,") })
-				} else {
-					seg.OnSelect(func(_ *core.Cx, k string) { selects++; picked.Set(k) })
-				}
-				return st.field(cx, "View", seg.Element()).Element()
+				).OnToggle(func(*core.Cx, string, bool) { selects++; active.Set(",b,") })
+			} else {
+				seg.OnSelect(func(_ *core.Cx, k string) { selects++; picked.Set(k) })
+			}
+			control := seg.Element()
+			h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+				return st.field(cx, "View", control).Element()
 			}))
 			defer h.Close()
 
@@ -507,13 +543,27 @@ func TestSegmentedFieldIntegration(t *testing.T) {
 				t.Fatalf("read-only segmented control selected %d times", selects)
 			}
 			st.readOnly.Set(false)
+			st.errText.Set("")
 			h.Settle()
 			if n := fieldAX(t, h, "seg-b"); n.ReadOnly {
 				t.Fatal("inherited read-only stuck on segment")
 			}
+			if n := fieldAX(t, h, "seg"); n.ReadOnly || n.Invalid {
+				t.Fatalf("inherited state stuck after clearing: %+v", n)
+			}
 			_ = h.Click("seg-b")
 			if selects != 1 {
 				t.Fatalf("writable segmented control selects = %d, want 1 (no RO stickiness)", selects)
+			}
+			st.readOnly.Set(true)
+			st.errText.Set("bad")
+			h.Settle()
+			if n := fieldAX(t, h, "seg"); !n.ReadOnly || !n.Invalid {
+				t.Fatalf("second RO/error root state: %+v", n)
+			}
+			_ = h.Click("seg-b")
+			if selects != 1 {
+				t.Fatalf("second RO segmented control selected %d times, want 1", selects)
 			}
 
 			st.disabled.Set(true)

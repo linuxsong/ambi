@@ -281,6 +281,11 @@ func (c *fieldComp) context(p *fieldProps) FieldContext {
 
 func (c *fieldComp) buildLabel(p *fieldProps, m controlMetrics) core.Element {
 	if p.label == "" {
+		if p.horizontal {
+			return core.Row().Style(core.NewStyle().
+				Width(fieldLabelWidth(p.labelWidth, p.hasLabelWidth)).Shrink(0).
+				DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) }).Build())
+		}
 		return nil
 	}
 	text := core.Text(p.label).Ref(c.labelRef).Style(
@@ -290,7 +295,11 @@ func (c *fieldComp) buildLabel(p *fieldProps, m controlMetrics) core.Element {
 		mark = core.WithSemantics(hiddenSem, core.Text(fieldRequiredMarkStr).Style(
 			core.NewStyle().TextColor(core.ColorDanger).FontSize(m.fontSize).Build()))
 	}
-	return core.Row(text, mark)
+	labelStyle := core.NewStyle().DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) })
+	if p.horizontal {
+		labelStyle.Width(fieldLabelWidth(p.labelWidth, p.hasLabelWidth)).Shrink(0)
+	}
+	return core.Row(text, mark).Style(labelStyle.Build())
 }
 
 func (c *fieldComp) buildNote(p *fieldProps) core.Element {
@@ -321,9 +330,6 @@ func (c *fieldComp) Build(cx *core.Cx) core.Element {
 	if p.horizontal {
 		rootSB.Row().AlignItems(core.Start).Gap(fieldHorizontalGap)
 		bodySB.Grow(1).MinWidth(0)
-		label = core.Row(label).Style(core.NewStyle().
-			Width(fieldLabelWidth(p.labelWidth, p.hasLabelWidth)).Shrink(0).
-			DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) }).Build())
 	} else {
 		rootSB.Column().Gap(fieldGap)
 	}

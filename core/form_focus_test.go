@@ -10,6 +10,8 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
+var _ func(*Ref, *Cx) bool = (*Ref).FocusFirstInvalid
+
 // --- fixtures ---------------------------------------------------------------
 
 func ffBox(ref *Ref, id string) *DivElement {
@@ -492,6 +494,23 @@ func TestFormFocusUsesCurrentRovingStopAndExcludeBoundary(t *testing.T) {
 		ffExpectHit(t, hc, cx, scope, c1, "stop behind form")
 	})
 
+	t.Run("stop behind nested overlay is structurally ignored", func(t *testing.T) {
+		t.Parallel()
+		scope, c1, inOverlay := NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s", RovingGroup(
+			RovingOptions{Orientation: RovingBoth, ActiveRef: inOverlay},
+			ffInvalidGroup(NewRef(), "radios",
+				ffRadio(c1, "c1"),
+				Overlay(OverlaySpec{Position: &Point{X: 5, Y: 5}, Content: func(*Cx) Element {
+					return ffRadio(inOverlay, "in-overlay")
+				}})))))
+		// isStrictRovingDescendant rejects a stop beyond an overlay host before
+		// normalizeFormFocusTarget can reach formFocusReachable. The latter's
+		// nested-overlay rejection is therefore a defensive helper branch that
+		// this single-factor case cannot reach through the public API.
+		ffExpectHit(t, hc, cx, scope, c1, "stop behind nested overlay")
+	})
+
 	t.Run("reachability helper rejects each single factor", func(t *testing.T) {
 		t.Parallel()
 		scope, inside, outside, inOverlay, inForm := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
@@ -561,7 +580,7 @@ func TestFormFocusPrunesHiddenDisabledAndBlocked(t *testing.T) {
 		})
 	}
 
-	t.Run("dead", func(t *testing.T) {
+	t.Run("unmounted", func(t *testing.T) {
 		t.Parallel()
 		scope, gone := NewRef(), NewRef()
 		show := NewState(true)
@@ -571,6 +590,59 @@ func TestFormFocusPrunesHiddenDisabledAndBlocked(t *testing.T) {
 		show.Set(false)
 		hc.Settle()
 		ffExpectMiss(t, hc, cx, scope, "unmounted leaf")
+	})
+
+	t.Run("dead node on search path skips to sibling", func(t *testing.T) {
+		t.Parallel()
+		scope, dead, want := NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s", ffInvalidLeaf(dead, "dead"), ffInvalidLeaf(want, "want")))
+		deadNode := hc.liveTree().arena.resolve(dead.NodeID())
+		if deadNode == nil {
+			t.Fatal("dead candidate node not found")
+		}
+		before := ffTake(hc)
+		deadNode.flags |= flagDead
+		hit := scope.FocusFirstInvalid(cx)
+		deadNode.flags &^= flagDead
+		if !hit {
+			t.Fatal("FocusFirstInvalid = false, want legal sibling after dead candidate")
+		}
+		if got := hc.win.focus.pendingSeq; got != before.seq+1 {
+			t.Fatalf("pendingSeq = %d, want %d", got, before.seq+1)
+		}
+		if got := hc.win.focus.pending.nodeID; got != want.NodeID() {
+			t.Fatalf("pending node = %d, want sibling %d", got, want.NodeID())
+		}
+		hc.Settle()
+		if got := hc.FocusedNode(); got != uint64(want.NodeID()) {
+			t.Fatalf("focused = %d, want sibling %d", got, want.NodeID())
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("inactive overlay", func(t *testing.T) {
+		t.Parallel()
+		scope := NewRef()
+		hc, cx := ffSetup(t, Overlay(OverlaySpec{AnchorRef: NewRef(), Content: func(*Cx) Element {
+			return ffInvalidLeaf(NewRef(), "inactive-leaf")
+		}}))
+		tree := hc.liveTree()
+		host := findOverlayHost(tree.rootNode())
+		if host == nil || host.overlayCold().state != overlayInactive {
+			t.Fatalf("overlay host = %v, want overlayInactive", host)
+		}
+		scope.bindToTree(tree, host.id)
+		if tree.refs == nil {
+			tree.refs = make(map[*Ref]NodeID)
+		}
+		tree.refs[scope] = host.id
+		t.Cleanup(func() {
+			delete(tree.refs, scope)
+			scope.unbind()
+		})
+		ffExpectMiss(t, hc, cx, scope, "inactive overlay host")
 	})
 
 	t.Run("pass-through overlay is blocked", func(t *testing.T) {
@@ -676,6 +748,7 @@ func TestFormFocusTrueMeansQueuedNotSettled(t *testing.T) {
 	t.Parallel()
 
 	scope, target, other, later := NewRef(), NewRef(), NewRef(), NewRef()
+	innerScope := NewRef()
 	disabled := NewState(false)
 	asForm := NewState(false)
 	reorder := NewState(false)
@@ -687,11 +760,11 @@ func TestFormFocusTrueMeansQueuedNotSettled(t *testing.T) {
 		} else {
 			kids = []Element{Keyed("t", leaf), ffFocusable(later, "later")}
 		}
-		inner := ffColumn(scope, "s", kids...)
+		inner := ffColumn(innerScope, "inner", kids...)
 		if asForm.Get(c) {
-			inner = ffForm(scope, "s", kids...)
+			inner = ffForm(innerScope, "inner", kids...)
 		}
-		return ffColumn(other, "other", inner)
+		return ffColumn(other, "other", ffColumn(scope, "s", inner))
 	}))
 
 	// true means queued: committed focus is untouched until the next frame.
@@ -731,6 +804,10 @@ func TestFormFocusTrueMeansQueuedNotSettled(t *testing.T) {
 			t.Fatalf("focus after migration = %d, want %d", hc.FocusedNode(), target.NodeID())
 		}
 	}
+
+	asForm.Set(false)
+	reorder.Set(false)
+	hc.Settle()
 
 	// A target that becomes unfocusable before settlement keeps the previous focus.
 	focusRefAndSettle(hc, later)

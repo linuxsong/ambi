@@ -20,7 +20,6 @@ var (
 	_ func(string, core.Element) *widgets.FieldElement           = widgets.Field
 	_ func(*widgets.FieldElement, float32) *widgets.FieldElement = (*widgets.FieldElement).LabelWidth
 	_ func(*widgets.FieldElement) core.Element                   = (*widgets.FieldElement).Element
-	_ func(*core.Ref, *core.Cx) bool                             = (*core.Ref).FocusFirstInvalid
 )
 
 // fieldProbeRec records what a probe component observed through the Field

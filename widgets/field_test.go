@@ -152,13 +152,19 @@ func TestFieldLayoutAndLabelWidth(t *testing.T) {
 
 	const gap = 12
 	horizontal := core.NewState(false)
+	disabled := core.NewState(false)
 	labelWidth := core.NewState(float32(0))
 	setWidth := core.NewState(false)
 	label := core.NewState("Name")
 	ctlRef := core.NewRef()
+	var labelRef *core.Ref
+	control := core.Func(func(cx *core.Cx) core.Element {
+		labelRef = widgets.ReadFieldContext(cx).LabelRef
+		return widgets.Checkbox(false).Ref(ctlRef).ID("ctl").Element()
+	})
 	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
-		f := widgets.Field(label.Get(cx), widgets.Checkbox(false).Ref(ctlRef).ID("ctl").Element()).
-			ID("field").Horizontal(horizontal.Get(cx))
+		f := widgets.Field(label.Get(cx), control).
+			ID("field").Horizontal(horizontal.Get(cx)).Disabled(disabled.Get(cx))
 		if setWidth.Get(cx) {
 			f.LabelWidth(labelWidth.Get(cx))
 		}
@@ -176,6 +182,26 @@ func TestFieldLayoutAndLabelWidth(t *testing.T) {
 	if ctl.Bounds.Y < lab.Bounds.Y+lab.Bounds.Height || ctl.Bounds.X != root.Bounds.X {
 		t.Fatalf("vertical layout: label %+v control %+v root %+v", lab.Bounds, ctl.Bounds, root.Bounds)
 	}
+	labelInfo := func() dev.InspectInfo {
+		t.Helper()
+		ctl := fieldAX(t, h, "ctl")
+		if len(ctl.LabelledBy) != 1 {
+			t.Fatalf("label relations = %v, want one", ctl.LabelledBy)
+		}
+		target := fieldTargets(t, h, ctl.LabelledBy)[0]
+		if target.Label != label.Get(nil) || labelRef == nil {
+			t.Fatalf("label target = %+v, labelRef = %p", target, labelRef)
+		}
+		info, err := dev.InspectPath(h, "~text[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(label): %v", err)
+		}
+		if info.NodeID != labelRef.NodeID() {
+			t.Fatalf("label NodeID = %v, FieldContext LabelRef = %v", info.NodeID, labelRef.NodeID())
+		}
+		return info
+	}
+	labelNodeID := labelInfo().NodeID
 
 	// Focus and node identity survive every orientation switch.
 	h.Focus(ctlNode)
@@ -187,6 +213,9 @@ func TestFieldLayoutAndLabelWidth(t *testing.T) {
 	}
 	if ctlRef.NodeID() != ctlNode || h.FocusedNode() != ctlNode {
 		t.Fatalf("control remounted or lost focus: node %v->%v focus %v", ctlNode, ctlRef.NodeID(), h.FocusedNode())
+	}
+	if got := labelInfo().NodeID; got != labelNodeID {
+		t.Fatalf("label remounted after vertical->horizontal: %v -> %v", labelNodeID, got)
 	}
 
 	setWidth.Set(true)
@@ -206,6 +235,26 @@ func TestFieldLayoutAndLabelWidth(t *testing.T) {
 		if got := offset(); got != tc.want+gap {
 			t.Fatalf("LabelWidth(%v): offset = %v, want %v", tc.px, got, tc.want+gap)
 		}
+	}
+
+	// Disabled opacity belongs to the single label Row in both orientations.
+	disabled.Set(true)
+	h.Settle()
+	if got := labelInfo().Style.EffectiveOpacity; got != 0.5 {
+		t.Fatalf("disabled horizontal label opacity = %v, want 0.5", got)
+	}
+	horizontal.Set(false)
+	h.Settle()
+	if info := labelInfo(); info.NodeID != labelNodeID || info.Style.EffectiveOpacity != 0.5 {
+		t.Fatalf("disabled vertical label = NodeID %v opacity %v, want %v / 0.5", info.NodeID, info.Style.EffectiveOpacity, labelNodeID)
+	}
+	disabled.Set(false)
+	horizontal.Set(true)
+	h.Settle()
+	h.Focus(ctlNode)
+	h.Settle()
+	if got := labelInfo().NodeID; got != labelNodeID {
+		t.Fatalf("label remounted after horizontal->vertical->horizontal: %v -> %v", labelNodeID, got)
 	}
 
 	// An empty label keeps the empty left slot when horizontal and collapses when vertical.
@@ -271,6 +320,155 @@ func TestFieldLayoutAndLabelWidth(t *testing.T) {
 			h.Close()
 		}
 	})
+}
+
+func TestFieldTextScaleLayout(t *testing.T) {
+	t.Parallel()
+
+	horizontal := core.NewState(false)
+	ctlRef := core.NewRef()
+	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Field("Name", widgets.Checkbox(false).Ref(ctlRef).ID("ctl").Element()).
+			ID("field").Horizontal(horizontal.Get(cx)).Element()
+	}))
+	defer h.Close()
+
+	ctlNode := ctlRef.NodeID()
+	beforeField := fieldAX(t, h, "field")
+	beforeCtl := fieldAX(t, h, "ctl")
+	beforeLabel := fieldTargets(t, h, beforeCtl.LabelledBy)[0]
+	h.SetSystemPreferences(core.SystemPreferences{TextScale: 1.5})
+	h.Settle()
+
+	scaledField := fieldAX(t, h, "field")
+	scaledCtl := fieldAX(t, h, "ctl")
+	scaledLabel := fieldTargets(t, h, scaledCtl.LabelledBy)[0]
+	if scaledLabel.Bounds.Height <= beforeLabel.Bounds.Height || scaledCtl.Bounds.Y <= beforeCtl.Bounds.Y || scaledField.Bounds.Height <= beforeField.Bounds.Height {
+		t.Fatalf("TextScale did not expand vertical layout: before field=%+v label=%+v control=%+v, after field=%+v label=%+v control=%+v",
+			beforeField.Bounds, beforeLabel.Bounds, beforeCtl.Bounds, scaledField.Bounds, scaledLabel.Bounds, scaledCtl.Bounds)
+	}
+	horizontal.Set(true)
+	h.Settle()
+	scaledField = fieldAX(t, h, "field")
+	scaledCtl = fieldAX(t, h, "ctl")
+	if got := scaledCtl.Bounds.X - scaledField.Bounds.X; got != 120+12 {
+		t.Fatalf("TextScale horizontal offset = %v, want %v", got, 120+12)
+	}
+	if ctlRef.NodeID() != ctlNode {
+		t.Fatalf("TextScale/orientation switch remounted control: %v -> %v", ctlNode, ctlRef.NodeID())
+	}
+	fieldAssertOracle(t, h)
+}
+
+func TestFieldOrientationSwitchDuringSliderDrag(t *testing.T) {
+	t.Parallel()
+
+	horizontal := core.NewState(false)
+	value := core.NewState(float32(20))
+	ref := core.NewRef()
+	var ends int
+	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Field("Volume", widgets.Slider(value.Get(cx), 0, 100).Step(1).Ref(ref).ID("slider").
+			OnChange(func(_ *core.Cx, v float32) { value.Set(v) }).
+			OnChangeEnd(func(*core.Cx, float32) { ends++ }).Element()).
+			Horizontal(horizontal.Get(cx)).Element()
+	}))
+	defer h.Close()
+
+	nodeID := ref.NodeID()
+	pointAt := func(fraction float32) core.Point {
+		bounds := fieldAX(t, h, "slider").Bounds
+		return core.Point{X: bounds.X + 8 + (bounds.Width-16)*fraction, Y: bounds.Y + bounds.Height/2}
+	}
+	send := func(phase core.PointerPhase, at core.Point) {
+		t.Helper()
+		h.SendPointer(core.PointerEvent{
+			Phase: phase, Type: core.PointerMouse, PointerID: core.MousePointerID, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: at,
+		})
+		h.Settle()
+	}
+
+	send(core.PointerDown, pointAt(0.3))
+	if value.Peek() != 30 {
+		t.Fatalf("initial drag value = %v, want 30", value.Peek())
+	}
+	horizontal.Set(true)
+	h.Settle()
+	if ends != 0 || ref.NodeID() != nodeID {
+		t.Fatalf("horizontal switch interrupted drag: ends=%d node %v -> %v", ends, nodeID, ref.NodeID())
+	}
+	send(core.PointerMove, pointAt(0.55))
+	if value.Peek() != 55 {
+		t.Fatalf("move after horizontal switch = %v, want 55", value.Peek())
+	}
+	horizontal.Set(false)
+	h.Settle()
+	if ends != 0 || ref.NodeID() != nodeID {
+		t.Fatalf("vertical switch interrupted drag: ends=%d node %v -> %v", ends, nodeID, ref.NodeID())
+	}
+	send(core.PointerMove, pointAt(0.75))
+	send(core.PointerUp, pointAt(0.75))
+	if value.Peek() != 75 || ends != 1 {
+		t.Fatalf("drag completion value=%v ends=%d, want 75/1", value.Peek(), ends)
+	}
+	fieldAssertOracle(t, h)
+}
+
+func TestFieldOrientationSwitchDuringRangeSliderDrag(t *testing.T) {
+	t.Parallel()
+
+	horizontal := core.NewState(false)
+	low, high := core.NewState(float32(20)), core.NewState(float32(80))
+	ref := core.NewRef()
+	var ends int
+	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Field("Range", widgets.RangeSlider(low.Get(cx), high.Get(cx), 0, 100).Step(1).Ref(ref).ID("range").
+			OnChange(func(_ *core.Cx, lo, hi float32) { low.Set(lo); high.Set(hi) }).
+			OnChangeEnd(func(*core.Cx, float32, float32) { ends++ }).Element()).
+			Horizontal(horizontal.Get(cx)).Element()
+	}))
+	defer h.Close()
+
+	nodeID := ref.NodeID()
+	pointAt := func(fraction float32) core.Point {
+		bounds := fieldAX(t, h, "range").Bounds
+		return core.Point{X: bounds.X + 8 + (bounds.Width-16)*fraction, Y: bounds.Y + bounds.Height/2}
+	}
+	send := func(phase core.PointerPhase, at core.Point) {
+		t.Helper()
+		h.SendPointer(core.PointerEvent{
+			Phase: phase, Type: core.PointerMouse, PointerID: core.MousePointerID, Primary: true,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: at,
+		})
+		h.Settle()
+	}
+
+	send(core.PointerDown, pointAt(0.2))
+	send(core.PointerMove, pointAt(0.35))
+	if low.Peek() != 35 || high.Peek() != 80 {
+		t.Fatalf("initial drag range = [%v,%v], want [35,80]", low.Peek(), high.Peek())
+	}
+	horizontal.Set(true)
+	h.Settle()
+	if ends != 0 || ref.NodeID() != nodeID {
+		t.Fatalf("horizontal switch interrupted range drag: ends=%d node %v -> %v", ends, nodeID, ref.NodeID())
+	}
+	send(core.PointerMove, pointAt(0.5))
+	if low.Peek() != 50 || high.Peek() != 80 {
+		t.Fatalf("move after horizontal switch = [%v,%v], want [50,80]", low.Peek(), high.Peek())
+	}
+	horizontal.Set(false)
+	h.Settle()
+	if ends != 0 || ref.NodeID() != nodeID {
+		t.Fatalf("vertical switch interrupted range drag: ends=%d node %v -> %v", ends, nodeID, ref.NodeID())
+	}
+	send(core.PointerMove, pointAt(0.65))
+	send(core.PointerUp, pointAt(0.65))
+	if low.Peek() != 65 || high.Peek() != 80 || ends != 1 {
+		t.Fatalf("range drag completion = [%v,%v] ends=%d, want [65,80]/1", low.Peek(), high.Peek(), ends)
+	}
+	fieldAssertOracle(t, h)
 }
 
 // --- overlay and clear -------------------------------------------------------

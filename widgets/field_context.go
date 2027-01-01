@@ -45,9 +45,10 @@ func InheritedReadOnly(ec core.EnvironmentContext) bool {
 // ApplyTo publishes the field association on a control's root semantics. Call it
 // after the control has written its own semantics.
 //
-// LabelledBy is written only when the control has no name of its own
-// (hasOwnLabel is false, including an explicit empty label) and a label exists;
-// it replaces any earlier LabelledBy. DescribedBy is always written when a note
+// LabelledBy is written only when hasOwnLabel is false and a label exists. A
+// true hasOwnLabel includes an explicit empty own label, which blocks the Field
+// label from overriding it. LabelledBy replaces any earlier relation.
+// DescribedBy is always written when a note
 // exists and replaces any earlier DescribedBy; a control that keeps its own
 // descriptions should call ApplyTo first and then b.DescribedBy(own, f.NoteRef).
 // Invalid and Required are written only when true, so a false value never

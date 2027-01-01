@@ -67,14 +67,22 @@ const (
 	imageFlagEdgeActiveShift = 10
 	imageFlagDegenerateShift = 14
 
-	imageColorPassthrough uint8 = 0
-	imageColorSRGBToP3    uint8 = 1
-	imageColorP3ToSRGB    uint8 = 2
+	imageColorPassthrough  uint8 = 0
+	imageColorSRGBToP3     uint8 = 1
+	imageColorP3ToSRGB     uint8 = 2
+	imageColorSRGBToLinear uint8 = 3
+	imageColorP3ToLinear   uint8 = 4
 )
 
 func resolveImageColorXform(src scene.ColorSpace, dst webgpu.SurfaceColorSpace) uint8 {
 	if src != scene.ColorSpaceDisplayP3 {
 		src = scene.ColorSpaceSRGB
+	}
+	if dst == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		if src == scene.ColorSpaceDisplayP3 {
+			return imageColorP3ToLinear
+		}
+		return imageColorSRGBToLinear
 	}
 	if dst == webgpu.SurfaceColorSpaceDisplayP3 {
 		if src == scene.ColorSpaceSRGB {
@@ -128,6 +136,15 @@ func linearChannelToSRGB(c float64) float32 {
 	return float32(1.055*math.Pow(x, 1.0/2.4) - 0.055)
 }
 
+func extendedSRGBChannelToLinear(c float32) float64 {
+	x := float64(c)
+	a := math.Abs(x)
+	if a <= 0.04045 {
+		return math.Copysign(a/12.92, x)
+	}
+	return math.Copysign(math.Pow((a+0.055)/1.055, 2.4), x)
+}
+
 // srgbRGBToDisplayP3 matches apply_image_color_xform (color_xform == 1u) in
 // shaderSource: no input upper clamp, D65 matrix, [0, 1] clamp before OETF.
 func srgbRGBToDisplayP3(r, g, b float32) (float32, float32, float32) {
@@ -143,17 +160,36 @@ func srgbRGBToDisplayP3(r, g, b float32) (float32, float32, float32) {
 // colorForWorkingSpace converts a straight-alpha sRGB color into ws.
 // sRGB targets pass through unchanged.
 func colorForWorkingSpace(col scene.Color, ws webgpu.SurfaceColorSpace) scene.Color {
-	if ws != webgpu.SurfaceColorSpaceDisplayP3 {
-		return col
+	if ws == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		return scene.Color{
+			R: float32(extendedSRGBChannelToLinear(col.R)),
+			G: float32(extendedSRGBChannelToLinear(col.G)),
+			B: float32(extendedSRGBChannelToLinear(col.B)),
+			A: col.A,
+		}
 	}
-	r, g, b := srgbRGBToDisplayP3(col.R, col.G, col.B)
-	return scene.Color{R: r, G: g, B: b, A: col.A}
+	if ws == webgpu.SurfaceColorSpaceDisplayP3 {
+		r, g, b := srgbRGBToDisplayP3(col.R, col.G, col.B)
+		return scene.Color{R: r, G: g, B: b, A: col.A}
+	}
+	return col
 }
 
 // premulColorForWorkingSpace converts a premultiplied-alpha sRGB color into ws
 // while preserving alpha; non-positive alpha values are returned unchanged.
 func premulColorForWorkingSpace(col scene.Color, ws webgpu.SurfaceColorSpace) scene.Color {
-	if ws != webgpu.SurfaceColorSpaceDisplayP3 || !(col.A > 0) {
+	if !(col.A > 0) {
+		return col
+	}
+	if ws == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		return scene.Color{
+			R: float32(extendedSRGBChannelToLinear(col.R/col.A)) * col.A,
+			G: float32(extendedSRGBChannelToLinear(col.G/col.A)) * col.A,
+			B: float32(extendedSRGBChannelToLinear(col.B/col.A)) * col.A,
+			A: col.A,
+		}
+	}
+	if ws != webgpu.SurfaceColorSpaceDisplayP3 {
 		return col
 	}
 	r, g, b := srgbRGBToDisplayP3(col.R/col.A, col.G/col.A, col.B/col.A)
@@ -368,10 +404,10 @@ fn clip_mask_chain(p: vec2<f32>, head_idx: f32) -> f32 {
 		return 1.0;
 	}
 	var acc = vec4<f32>(1.0);
-	var idx = i32(head_idx + 0.5);
+	var idx = u32(head_idx + 0.5);
 	for (var step: i32 = 0; step < MAX_CLIP_MASK_DEPTH; step += 1) {
-		let row = idx / 64;
-		let base_x = (idx % 64) * 4;
+		let row = i32(idx >> 6u);
+		let base_x = i32((idx & 63u) << 2u);
 		let rect = textureLoad(mask_tex, vec2<i32>(base_x, row), 0);
 		let radii = textureLoad(mask_tex, vec2<i32>(base_x + 1, row), 0);
 		let insets = textureLoad(mask_tex, vec2<i32>(base_x + 2, row), 0);
@@ -383,7 +419,7 @@ fn clip_mask_chain(p: vec2<f32>, head_idx: f32) -> f32 {
 		if (mask_meta.x < -0.5) {
 			break;
 		}
-		idx = i32(mask_meta.x + 0.5);
+		idx = u32(mask_meta.x + 0.5);
 	}
 	return dot(acc, vec4<f32>(0.25));
 }
@@ -675,12 +711,38 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
 	return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
 }
 
+fn extended_srgb_eotf_ch(c: f32) -> f32 {
+	let a = abs(c);
+	if (a <= 0.04045) {
+		return sign(c) * (a / 12.92);
+	}
+	return sign(c) * pow((a + 0.055) / 1.055, 2.4);
+}
+
 fn apply_image_color_xform(texel: vec4<f32>, color_xform: u32) -> vec4<f32> {
 	if (color_xform == 0u) {
 		return texel;
 	}
 	if (!(texel.a > 0.0)) {
 		return vec4<f32>(0.0);
+	}
+	if (color_xform == 3u || color_xform == 4u) {
+		let extended_straight = texel.rgb / texel.a;
+		let extended_lin = vec3<f32>(
+			extended_srgb_eotf_ch(extended_straight.r),
+			extended_srgb_eotf_ch(extended_straight.g),
+			extended_srgb_eotf_ch(extended_straight.b),
+		);
+		var extended_mapped = extended_lin;
+		if (color_xform == 4u) {
+			// Display P3 -> Linear sRGB (D65)
+			extended_mapped = vec3<f32>(
+				1.22494018 * extended_lin.r - 0.22494018 * extended_lin.g,
+				-0.04205695 * extended_lin.r + 1.04205695 * extended_lin.g,
+				-0.01963755 * extended_lin.r - 0.07863605 * extended_lin.g + 1.09827360 * extended_lin.b,
+			);
+		}
+		return vec4<f32>(extended_mapped * texel.a, texel.a);
 	}
 	let straight = texel.rgb / texel.a;
 	let lin = vec3<f32>(

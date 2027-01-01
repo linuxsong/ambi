@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366",
-  "expected_spirv_sha256": "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a",
+  "expected_wgsl_sha256": "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba",
+  "expected_spirv_sha256": "f3b09224ce1583fe7ca7c48ee2f89451a12e236174409a73647098a378655499",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "reflect_args": [
@@ -40,7 +40,7 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.hlsl",
-      "sha256": "3241ff1d515dda9c4786e2b8b34f31363147c969d053c901bd76383d7a38fa63",
+      "sha256": "7ba661a4a58f7503c16c22f17a33f636a9f2f7509b5323e7349f46d87f478aa4",
       "registers": [
         "t0",
         "t1"
@@ -53,7 +53,7 @@
           "kind": "texture",
           "register": "t0",
           "bind_point": 0,
-          "reflect_name": "_15"
+          "reflect_name": "_16"
         },
         {
           "set": 0,
@@ -62,16 +62,16 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_13"
+          "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "a693a6d1e637db170861273b02348bfdd0264a25e54cc1d2cde333aea13ee3a7"
+      "reflect_sha256": "519a4753f6a50317429dfe50d68b0bf84a903b9c80ec2bac37ccd9e3d3ff7a8e"
     },
     {
       "stage": "fragment",
       "entry": "fs_grad_mask",
       "file": "fragment_fs_grad_mask.hlsl",
-      "sha256": "b9b11a0d87dae7591ed3741b865f40f9f4bf1fe5e00b89d4dec19564dc51ea60",
+      "sha256": "5c4145b8ce978134a3e42dd2ba91989f0356604a1481b6f48351c396450316b6",
       "registers": [
         "t0",
         "t1"
@@ -84,7 +84,7 @@
           "kind": "texture",
           "register": "t0",
           "bind_point": 0,
-          "reflect_name": "_15"
+          "reflect_name": "_16"
         },
         {
           "set": 0,
@@ -93,16 +93,16 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_13"
+          "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "e4e7ef6c651818df0b33a422165e84a809dd6202065f5245f3f9845849f64c64"
+      "reflect_sha256": "e9d08a63acfc02f4659ca9fb415332eda7547dfe225029549947f9ee02a88c95"
     },
     {
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "d9f01d1fc124248a3d61078e0b6c77c0da1aa3054c1233c8490171d2145c8bcc",
+      "sha256": "9dc067824b01384da7f0a712c774baff4ff7151964885c4212044e05592ef160",
       "registers": [
         "s1",
         "t0",
@@ -137,13 +137,13 @@
           "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "32eee0fae29e19ac8c67cb269928894bb72b4508668813e6e70e0192f4d4a5e3"
+      "reflect_sha256": "54b56d5db63924aca2e0732f9b3c02dcbf518abb980bf1ce17c720a84ce1533a"
     },
     {
       "stage": "fragment",
       "entry": "fs_layer",
       "file": "fragment_fs_layer.hlsl",
-      "sha256": "e8f0ea4c4ebdce122ecae73549ace7f64e84df79554c7d038fd9a668e3a9b4fe",
+      "sha256": "4ba0d77b4002046862d51a9285c6d13ece8072f566e2a176b0e8acb9e1b4feae",
       "registers": [
         "s1",
         "t0",
@@ -157,7 +157,7 @@
           "kind": "sampler",
           "register": "s1",
           "bind_point": 1,
-          "reflect_name": "_18"
+          "reflect_name": "_19"
         },
         {
           "set": 1,
@@ -166,7 +166,7 @@
           "kind": "texture",
           "register": "t0",
           "bind_point": 0,
-          "reflect_name": "_17"
+          "reflect_name": "_18"
         },
         {
           "set": 0,
@@ -175,16 +175,16 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_15"
+          "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "b18652f8e65a81b7bbd64228b44dfd4e1cd62a815900f0c66fb36e1116bc637e"
+      "reflect_sha256": "fb12e645e7ff801f88def66d9dc96189f0060b8128577ffde9be68fdc8d58cf7"
     },
     {
       "stage": "fragment",
       "entry": "fs_quad",
       "file": "fragment_fs_quad.hlsl",
-      "sha256": "a2759df2bb955cba7fc6824249f89b9c123f48c7d51e31d33ab698684a15a895",
+      "sha256": "af22e3209a46e8b72d9e1f8d668fd657983e752e632ace7bf4a4c916e83d6533",
       "registers": [
         "t1"
       ],
@@ -196,16 +196,16 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_13"
+          "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "3bd5611d39738fc30e6820896e64d43e599ddc6492eb63db6d0c8b8287b057ad"
+      "reflect_sha256": "4a413fc54cbb515c0248efb8c7ba311516fa6a712a5c6ac44bb02d21f71fb2c3"
     },
     {
       "stage": "fragment",
       "entry": "fs_shadow",
       "file": "fragment_fs_shadow.hlsl",
-      "sha256": "cdb70a30b73e0b8dca0d461d9d35544127c19c7d9fdbabefd0b4ca4b436c900b",
+      "sha256": "fcbd1d5d9e590e065f8cb560f299fe1d14fc580faa42465dff96ae45ea7b25ac",
       "registers": [
         "t1"
       ],
@@ -217,10 +217,10 @@
           "kind": "texture",
           "register": "t1",
           "bind_point": 1,
-          "reflect_name": "_13"
+          "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "6cb5c6c5d24ef5b42a978b7058a7a369cf1fa3e5fa5f2390c05e4e8e1ab09716"
+      "reflect_sha256": "7380f4ca339ba1415ca9eda92bb4342ca55b9216e518d8f046da0287ed708a08"
     },
     {
       "stage": "vertex",

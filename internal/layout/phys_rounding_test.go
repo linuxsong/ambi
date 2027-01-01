@@ -552,11 +552,14 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	n := tree.NewLeaf(s, nil)
 	r1 := tree.NewNode(DefaultStyle(), n)
 
-	// Unrounded Compute allocates neither physRects nor physBorders.
+	// Unrounded Compute allocates no physical side table.
 	mustCompute(t, tree, r1, definiteAvailable(100, 100), Options{RoundingScale: 0})
 	if len(tree.physRects) != 0 || cap(tree.physRects) != 0 || len(tree.physBorders) != 0 || cap(tree.physBorders) != 0 {
 		t.Fatalf("scale=0 allocated phys side tables: rects=%d/%d borders=%d/%d",
 			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
+	}
+	if len(tree.physEnds) != 0 || cap(tree.physEnds) != 0 {
+		t.Fatalf("scale=0 allocated physEnds: %d/%d", len(tree.physEnds), cap(tree.physEnds))
 	}
 	if _, ok := tree.PhysicalRect(n); ok {
 		t.Fatal("scale=0 PhysicalRect should return !ok")
@@ -589,7 +592,12 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	extra := tree.NewLeaf(s, nil)
 	tree.activeRoundingScale = 1.5
 	tree.setPhysBorder(extra, Rect[int32]{Left: 2})
+	layout := tree.nodes[extra].unrounded
+	tree.setUnroundedLayout(extra, &layout, Point[float64]{X: 2})
 	tree.activeRoundingScale = 0
+	if got := tree.physEnd(extra); got.X != 2 {
+		t.Fatalf("lazy setUnroundedLayout stored end %+v, want X=2", got)
+	}
 	if got := tree.physBorders[extra]; got.Left != 2 {
 		t.Fatalf("lazy setPhysBorder wrote %+v, want Left=2", got)
 	}
@@ -609,6 +617,9 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	if tree.physRects[n] != (PhysRect{}) || tree.physBorders[n] != (Rect[int32]{}) {
 		t.Fatalf("Remove did not clear phys slots: rect=%+v border=%+v", tree.physRects[n], tree.physBorders[n])
 	}
+	if tree.physEnds[n] != (Point[float64]{}) {
+		t.Fatalf("Remove did not clear physEnds: %+v", tree.physEnds[n])
+	}
 	if _, ok := tree.PhysicalRect(n); ok {
 		t.Fatal("PhysicalRect ok after Remove")
 	}
@@ -622,12 +633,19 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 		t.Fatalf("Reset did not clear len while preserving cap: rects=%d/%d borders=%d/%d",
 			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
 	}
-	rectCap, borderCap := cap(tree.physRects), cap(tree.physBorders)
+	if len(tree.physEnds) != 0 || cap(tree.physEnds) == 0 {
+		t.Fatalf("Reset left physEnds at %d/%d", len(tree.physEnds), cap(tree.physEnds))
+	}
+	rectCap, borderCap, endCap := cap(tree.physRects), cap(tree.physBorders), cap(tree.physEnds)
 	rebuilt := tree.NewLeaf(s, nil)
 	mustCompute(t, tree, rebuilt, definiteAvailable(100, 100), Options{RoundingScale: 2})
 	if cap(tree.physRects) != rectCap || cap(tree.physBorders) != borderCap {
 		t.Fatalf("rebuild after Reset reallocated side tables: rects cap %d->%d, borders cap %d->%d",
 			rectCap, cap(tree.physRects), borderCap, cap(tree.physBorders))
+	}
+
+	if cap(tree.physEnds) != endCap {
+		t.Fatalf("rebuild after Reset reallocated physEnds: cap %d->%d", endCap, cap(tree.physEnds))
 	}
 
 	// Out-of-bounds NodeID returns !ok cleanly.

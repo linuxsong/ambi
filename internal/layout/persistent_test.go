@@ -15,6 +15,28 @@ import (
 // results, and compares every field of every reachable node exactly.
 func compareFreshLayout(t *testing.T, tree *Tree, root NodeID, available Size[AvailableSpace], opts Options) {
 	t.Helper()
+	fresh, ids := freshCopy(tree, root)
+	mustCompute(t, tree, root, available, opts)
+	mustCompute(t, fresh, ids[root], available, opts)
+	for id, other := range ids {
+		diff := nodeResultDiff(tree, fresh, id, other, opts.RoundingScale > 0)
+		if diff == "" {
+			continue
+		}
+		for p := id; ; p = tree.nodes[p].parent {
+			n := &tree.nodes[p]
+			t.Logf("ancestor %d display=%v parent=%d hasParent=%v children=%v", p, n.style.Display, n.parent, n.hasParent, n.children)
+			if !n.hasParent {
+				break
+			}
+		}
+		t.Fatalf("node %d incremental %s", id, diff)
+	}
+}
+
+// freshCopy copies the styles and leaves of root's subtree to a new tree and
+// returns it with the copy of each node.
+func freshCopy(tree *Tree, root NodeID) (*Tree, map[NodeID]NodeID) {
 	fresh := NewTree()
 	ids := map[NodeID]NodeID{}
 	var copyNode func(NodeID) NodeID
@@ -24,26 +46,89 @@ func compareFreshLayout(t *testing.T, tree *Tree, root NodeID, available Size[Av
 		for i, c := range n.children {
 			children[i] = copyNode(c)
 		}
-		copy := fresh.NewNode(n.style, children...)
-		fresh.SetLeaf(copy, n.leaf)
-		ids[id] = copy
-		return copy
+		copied := fresh.NewNode(n.style, children...)
+		fresh.SetLeaf(copied, n.leaf)
+		ids[id] = copied
+		return copied
 	}
-	copy := copyNode(root)
+	copyNode(root)
+	return fresh, ids
+}
+
+// nodeResultDiff describes the first difference between the results of id in
+// tree and other in fresh, or returns "". The solver's end edges and the
+// commit's inputs only exist if rounded.
+func nodeResultDiff(tree, fresh *Tree, id, other NodeID, rounded bool) string {
+	if got, want := tree.Layout(id), fresh.Layout(other); !layoutBitEq(got, want) {
+		return fmt.Sprintf("layout differs\n got: %+v\nwant: %+v", got, want)
+	}
+	gotRect, gotOK := tree.PhysicalRect(id)
+	wantRect, wantOK := fresh.PhysicalRect(other)
+	if gotRect != wantRect || gotOK != wantOK {
+		return fmt.Sprintf("PhysicalRect = %+v, %v, want %+v, %v", gotRect, gotOK, wantRect, wantOK)
+	}
+	gotBorder, gotOK := tree.PhysicalBorder(id)
+	wantBorder, wantOK := fresh.PhysicalBorder(other)
+	if gotBorder != wantBorder || gotOK != wantOK {
+		return fmt.Sprintf("PhysicalBorder = %+v, %v, want %+v, %v", gotBorder, gotOK, wantBorder, wantOK)
+	}
+	if !rounded {
+		return ""
+	}
+	if got, want := tree.physEnd(id), fresh.physEnd(other); !point64BitEq(got, want) {
+		return fmt.Sprintf("physEnd = %v, want %v", got, want)
+	}
+	n, o := &tree.nodes[id], &fresh.nodes[other]
+	if !f32BitEq(n.roundScale, o.roundScale) || !point64BitEq(n.roundOrigin, o.roundOrigin) {
+		return fmt.Sprintf("commit input = %v at %v, want %v at %v", n.roundScale, n.roundOrigin, o.roundScale, o.roundOrigin)
+	}
+	return ""
+}
+
+// TestNodeResultDiffSeesSubpixelState changes stored float64 state without
+// moving any pixel. Such a difference surfaces only at another origin, so the
+// comparison has to look at the state itself.
+func TestNodeResultDiffSeesSubpixelState(t *testing.T) {
+	tree := NewTree()
+	grow := DefaultStyle()
+	grow.FlexGrow = 1
+	leaf := tree.NewLeaf(grow, nil)
+	rootStyle := DefaultStyle()
+	rootStyle.Size = lengthSize(101.3, 20.2)
+	root := tree.NewNode(rootStyle, leaf)
+	available, opts := definiteAvailable(200, 200), Options{RoundingScale: 1.75}
+	fresh, ids := freshCopy(tree, root)
 	mustCompute(t, tree, root, available, opts)
-	mustCompute(t, fresh, copy, available, opts)
-	for id, other := range ids {
-		got, want := tree.Layout(id), fresh.Layout(other)
-		if !layoutBitEq(got, want) {
-			for p := id; ; p = tree.nodes[p].parent {
-				n := &tree.nodes[p]
-				t.Logf("ancestor %d display=%v parent=%d hasParent=%v children=%v", p, n.style.Display, n.parent, n.hasParent, n.children)
-				if !n.hasParent {
-					break
-				}
-			}
-			t.Fatalf("node %d incremental layout differs\n got: %+v\nwant: %+v", id, got, want)
+	mustCompute(t, fresh, ids[root], available, opts)
+	diff := func(rounded bool) string { return nodeResultDiff(tree, fresh, leaf, ids[leaf], rounded) }
+	if got := diff(true); got != "" {
+		t.Fatalf("equal trees differ: %s", got)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		state *float64
+	}{
+		{"physEnd = ", &tree.physEnds[leaf].X},
+		{"physEnd = ", &tree.physEnds[leaf].Y},
+		{"commit input = ", &tree.nodes[leaf].roundOrigin.X},
+	} {
+		old, rect := *tc.state, mustPhysRect(t, tree, leaf)
+		*tc.state = math.Nextafter(old, math.Inf(1))
+		commitAt(tree, root, 0, 0)
+		if tc.name == "commit input = " {
+			*tc.state = math.Nextafter(old, math.Inf(1)) // The commit restored it.
 		}
+		if got := mustPhysRect(t, tree, leaf); got != rect {
+			t.Fatalf("one ulp moved a pixel: %+v, want %+v", got, rect)
+		}
+		if got := diff(true); !strings.HasPrefix(got, tc.name) {
+			t.Errorf("diff = %q, want one in %q", got, tc.name)
+		}
+		if got := diff(false); got != "" {
+			t.Errorf("the public results differ too: %s", got)
+		}
+		*tc.state = old
 	}
 }
 

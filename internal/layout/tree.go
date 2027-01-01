@@ -118,6 +118,7 @@ type physBorderUndoEntry struct {
 type unroundedUndoEntry struct {
 	id            NodeID
 	prev          nodeLayout64
+	prevEnd       Point[float64]
 	prevCollapsed bool
 }
 
@@ -398,6 +399,12 @@ type Tree struct {
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
 	physBorders []Rect[int32]
+	// physEnds holds each node's border-box end edges (right, bottom) relative
+	// to its parent's border box, indexed by NodeID. Like the start edges in
+	// unrounded.location they are canonical values: location + size may differ
+	// in the last bits from an edge shared with a sibling or the parent.
+	// Written only with unrounded, and only when RoundingScale > 0.
+	physEnds []Point[float64]
 	// physBorderUndo, unroundedUndo, and finalUndo record modified entries for
 	// the current Compute so a panic rolls them back in O(dirty) without
 	// copying tables. unroundedUndoGen deduplicates snapshots via undoEpoch.
@@ -483,6 +490,7 @@ func (t *Tree) Reset() {
 	t.activeRoundingScale = 0
 	t.physRects = t.physRects[:0]
 	t.physBorders = t.physBorders[:0]
+	t.physEnds = t.physEnds[:0]
 	t.physBorderUndo = t.physBorderUndo[:0]
 	t.unroundedUndo = t.unroundedUndo[:0]
 	t.finalUndo = t.finalUndo[:0]
@@ -763,6 +771,9 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	if int(id) < len(t.physBorders) {
 		t.physBorders[id] = Rect[int32]{}
+	}
+	if int(id) < len(t.physEnds) {
+		t.physEnds[id] = Point[float64]{}
 	}
 	if int(id) < len(t.unroundedUndoGen) {
 		t.unroundedUndoGen[id] = 0
@@ -1155,6 +1166,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	if opts.RoundingScale > 0 {
 		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
+		t.physEnds = ensureSliceLen(t.physEnds, len(t.nodes))
 	}
 
 	completed := false
@@ -1180,6 +1192,9 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 				n := &t.nodes[u.id]
 				n.unrounded = u.prev
 				n.unroundedCollapsed = u.prevCollapsed
+			}
+			if int(u.id) < len(t.physEnds) {
+				t.physEnds[u.id] = u.prevEnd
 			}
 		}
 		t.unroundedUndo = t.unroundedUndo[:0]
@@ -1492,6 +1507,7 @@ func (t *Tree) recordUnroundedUndo(id NodeID, n *node) {
 	t.unroundedUndo = append(t.unroundedUndo, unroundedUndoEntry{
 		id:            id,
 		prev:          n.unrounded,
+		prevEnd:       t.physEnd(id),
 		prevCollapsed: n.unroundedCollapsed,
 	})
 }
@@ -1506,22 +1522,34 @@ func (t *Tree) resetFinalToHidden(id NodeID, n *node) {
 	}
 }
 
-func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64) {
+// physEnd returns id's stored end edges, or zero if it has none.
+func (t *Tree) physEnd(id NodeID) Point[float64] {
+	if int(id) >= len(t.physEnds) {
+		return Point[float64]{}
+	}
+	return t.physEnds[id]
+}
+
+// setUnroundedLayout is the only writer of a node's unrounded layout and end
+// edges, so a commit or rollback never sees one without the other.
+func (t *Tree) setUnroundedLayout(id NodeID, l *nodeLayout64, end Point[float64]) {
 	t.checkGeometryWrite()
 	n := &t.nodes[id]
-	if t.roundAll {
-		if !nodeLayout64BitEq(&n.unrounded, l) {
-			t.recordUnroundedUndo(id, n)
-			n.unrounded = *l
-		}
-		return
+	rounded := t.activeRoundingScale > 0
+	if rounded && int(id) >= len(t.physEnds) {
+		t.physEnds = ensureSliceLen(t.physEnds, len(t.nodes))
 	}
-	if nodeLayout64BitEq(&n.unrounded, l) {
+	if nodeLayout64BitEq(&n.unrounded, l) && (!rounded || point64BitEq(t.physEnds[id], end)) {
 		return
 	}
 	t.recordUnroundedUndo(id, n)
 	n.unrounded = *l
-	t.markLayoutChanged(id)
+	if rounded {
+		t.physEnds[id] = end
+	}
+	if !t.roundAll {
+		t.markLayoutChanged(id)
+	}
 }
 
 func (t *Tree) setUnroundedCollapsed(id NodeID, collapsed bool) {

@@ -30,6 +30,9 @@ type gridItem struct {
 	justifySelf       AlignItems
 	marginBoxBaseline float64
 	baselineShim      float64
+	// end holds the end edges of the placed border box, before the relative
+	// offset and baseline shim of its block axis.
+	end Point[float64]
 
 	rowIndexes             line[uint16]
 	columnIndexes          line[uint16]

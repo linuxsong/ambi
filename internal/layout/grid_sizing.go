@@ -192,6 +192,9 @@ func determineIfItemCrossesFlexibleOrIntrinsicTracks(items []gridItem, columns, 
 	}
 }
 
+// trackSizingAlgorithm sizes the tracks of one axis. It returns the size that
+// flexible or stretched tracks were made to fill, or none if there are none or
+// they could not.
 func (t *Tree) trackSizingAlgorithm(
 	axis abstractAxis,
 	axisMinSize, axisMaxSize optF64,
@@ -202,7 +205,7 @@ func (t *Tree) trackSizingAlgorithm(
 	items []gridItem,
 	estimateMode trackEstimateMode,
 	hasBaselineAlignedItem bool,
-) {
+) optF64 {
 	effScale := t.effScale()
 	percentageBasis := innerNodeSize.getAbstract(axis).or(axisMinSize)
 	initializeTrackSizes(axisTracks, percentageBasis, effScale)
@@ -221,7 +224,7 @@ func (t *Tree) trackSizingAlgorithm(
 		}
 	}
 	if allFixedFinal {
-		return
+		return none
 	}
 
 	gutterAdjustment := computeAlignmentGutterAdjustment(
@@ -274,7 +277,7 @@ func (t *Tree) trackSizingAlgorithm(
 		}
 	}
 
-	t.expandFlexibleTracks(
+	fill := t.expandFlexibleTracks(
 		axis,
 		axisTracks,
 		otherAxisTracks,
@@ -287,8 +290,9 @@ func (t *Tree) trackSizingAlgorithm(
 	)
 
 	if axisAlignment == AlignContentStretch {
-		stretchAutoTracks(axisTracks, axisMinSize, availForExpansion)
+		fill = stretchAutoTracks(axisTracks, axisMinSize, availForExpansion).or(fill)
 	}
+	return fill
 }
 
 func flushPlannedBaseSizeIncreases(tracks []gridTrack) {
@@ -880,6 +884,8 @@ func maximiseTracks(axisTracks []gridTrack, axisAvailableGridSpace availableSpac
 	}
 }
 
+// expandFlexibleTracks grows the flexible tracks and returns the size that all
+// tracks fill as a result, or none.
 func (t *Tree) expandFlexibleTracks(
 	axis abstractAxis,
 	axisTracks, otherAxisTracks []gridTrack,
@@ -888,7 +894,7 @@ func (t *Tree) expandFlexibleTracks(
 	availForExpansion availableSpace64,
 	innerNodeSize Size[optF64],
 	estimateMode trackEstimateMode,
-) {
+) optF64 {
 	sizer := intrinsicSizeMeasurer{
 		tree:            t,
 		otherAxisTracks: otherAxisTracks,
@@ -898,6 +904,7 @@ func (t *Tree) expandFlexibleTracks(
 	}
 
 	var flexFraction float64
+	target := none
 	switch availForExpansion.Kind {
 	case AvailableDefinite:
 		var usedSpace float64
@@ -907,6 +914,7 @@ func (t *Tree) expandFlexibleTracks(
 		if availForExpansion.Value-usedSpace <= 0 {
 			flexFraction = 0
 		} else {
+			target = some(availForExpansion.Value)
 			flexFraction = findSizeOfFr(axisTracks, availForExpansion.Value)
 		}
 	case AvailableMinContent:
@@ -959,18 +967,32 @@ func (t *Tree) expandFlexibleTracks(
 		minSz := axisMinSize.unwrapOr(0)
 		maxSz := axisMaxSize.unwrapOr(posInf64)
 		if hypotheticalSize < minSz {
+			target = some(minSz)
 			flexFraction = findSizeOfFr(axisTracks, minSz)
 		} else if hypotheticalSize > maxSz {
+			target = some(maxSz)
 			flexFraction = findSizeOfFr(axisTracks, maxSz)
 		}
 	}
 
+	var sharingFactorSum float64
 	for i := range axisTracks {
 		tr := &axisTracks[i]
-		if tr.maxTrackSizingFunction.isFr() {
-			tr.baseSize = f64Max(tr.baseSize, tr.flexFactor()*flexFraction)
+		if !tr.maxTrackSizingFunction.isFr() {
+			continue
 		}
+		share := tr.flexFactor() * flexFraction
+		if share >= tr.baseSize {
+			sharingFactorSum += tr.flexFactor()
+		}
+		tr.baseSize = f64Max(tr.baseSize, share)
 	}
+	// Factors that sum to less than 1 only take that part of the space. A
+	// fraction of zero leaves the base sizes, whatever they sum to.
+	if flexFraction > 0 && sharingFactorSum >= 1 {
+		return target
+	}
+	return none
 }
 
 func findSizeOfFr(tracks []gridTrack, spaceToFill float64) float64 {
@@ -1012,7 +1034,9 @@ func findSizeOfFr(tracks []gridTrack, spaceToFill float64) float64 {
 	return hypotheticalFrSize
 }
 
-func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF64, availForExpansion availableSpace64) {
+// stretchAutoTracks grows the auto tracks and returns the size that all tracks
+// fill as a result, or none.
+func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF64, availForExpansion availableSpace64) optF64 {
 	numAuto := 0
 	var usedSpace float64
 	for i := range axisTracks {
@@ -1022,22 +1046,23 @@ func stretchAutoTracks(axisTracks []gridTrack, axisMinSize optF64, availForExpan
 		usedSpace += axisTracks[i].baseSize
 	}
 	if numAuto == 0 {
-		return
+		return none
 	}
-	var freeSpace float64
+	target := axisMinSize
 	if availForExpansion.isDefinite() {
-		freeSpace = availForExpansion.computeFreeSpace(usedSpace)
-	} else if axisMinSize.isSome() {
-		freeSpace = float64(axisMinSize) - usedSpace
+		target = some(availForExpansion.Value)
 	}
-	if freeSpace > 0 {
-		extra := freeSpace / float64(numAuto)
-		for i := range axisTracks {
-			if axisTracks[i].maxTrackSizingFunction.isAuto() {
-				axisTracks[i].baseSize += extra
-			}
+	freeSpace := target.unwrapOr(usedSpace) - usedSpace
+	if freeSpace <= 0 {
+		return none
+	}
+	extra := freeSpace / float64(numAuto)
+	for i := range axisTracks {
+		if axisTracks[i].maxTrackSizingFunction.isAuto() {
+			axisTracks[i].baseSize += extra
 		}
 	}
+	return target
 }
 
 func distributeSpaceUpToLimits(

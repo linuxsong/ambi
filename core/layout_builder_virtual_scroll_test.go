@@ -207,20 +207,51 @@ func TestLBTapeTruncationScopeFilter(t *testing.T) {
 	lbNode.parentPtr = vsNode
 	vsNode.children = []*RenderNode{lbNode}
 	truncated := map[NodeID]struct{}{vsNode.id: {}}
-	if !lbTapeKeyInTruncatedVS(oracleLBKey{hostID: lbNode.id}, truncated, tree) {
+	if !lbTapeKeyInTruncatedVS(oracleLBKey{hostID: lbNode.id}, truncated, nil, tree) {
 		t.Fatal("hostID inside truncated VS must be exempt")
 	}
-	if lbTapeKeyInTruncatedVS(oracleLBKey{hostID: lbNode.id}, nil, tree) {
+	if lbTapeKeyInTruncatedVS(oracleLBKey{hostID: lbNode.id}, nil, nil, tree) {
 		t.Fatal("empty truncation set must not exempt")
 	}
 	vsPath := canonicalPathOfNode(vsNode)
 	pathKey := oracleLBKey{hostID: ^NodeID(0), path: vsPath + "/layout-builder@0"}
-	if !lbTapeKeyInTruncatedVS(pathKey, truncated, tree) {
+	if !lbTapeKeyInTruncatedVS(pathKey, truncated, nil, tree) {
 		t.Fatal("canonical path inside truncated VS must be exempt")
 	}
 	pathKey.path = "div@0/layout-builder@0"
-	if lbTapeKeyInTruncatedVS(pathKey, truncated, tree) {
+	if lbTapeKeyInTruncatedVS(pathKey, truncated, nil, tree) {
 		t.Fatal("unrelated path must not be exempt")
+	}
+
+	mainTree := newTreeStore(app)
+	var mainLB *RenderNode
+	for range 4 {
+		mainLB = mainTree.arena.alloc()
+	}
+	refTree := newTreeStore(app)
+	refVS := refTree.arena.alloc()
+	refVS.kind = kindVirtualScroll
+	refOverlay := refTree.arena.alloc()
+	refOverlay.kind = kindOverlay
+	refOverlay.parentPtr = refVS
+	refLB := refTree.arena.alloc()
+	refLB.kind = kindLayoutBuilder
+	refLB.parentPtr = refOverlay
+	refTree.arena.alloc()
+	mainToRef := map[NodeID]NodeID{mainLB.id: refLB.id}
+	refTruncated := map[NodeID]struct{}{refVS.id: {}}
+	key := oracleLBKey{hostID: mainLB.id}
+	if lbTapeKeyInTruncatedVS(key, refTruncated, nil, refTree) {
+		t.Fatal("unmapped ID must not accidentally exempt an unrelated reference node")
+	}
+	if !lbTapeKeyInTruncatedVS(key, refTruncated, mainToRef, refTree) {
+		t.Fatal("mapped LB inside Overlay inside truncated VS must be exempt")
+	}
+	tape := newVerifyBuildTape()
+	tape.recordUnfrozenBlockedLBBit(key, lbUnfreezeReconciled)
+	tape.recordLBReconciled(key, false)
+	if summary := tape.unconsumedSummaryExcept(refTruncated, mainToRef, refTree); summary != "" {
+		t.Fatalf("mapped truncated tape entries were not exempt: %s", summary)
 	}
 }
 

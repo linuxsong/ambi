@@ -175,9 +175,8 @@ type layerWalk struct {
 	failed  []*RenderNode
 	rootBuf [1]*RenderNode
 
-	pass          vsDFSPassState
-	resumeAt      *RenderNode
-	skipPendingLB bool
+	pass     vsDFSPassState
+	resumeAt *RenderNode
 
 	tombstones map[GlobalKey]struct{}
 	dupNode    *RenderNode
@@ -230,12 +229,6 @@ func (w *layerWalk) shells(nodes []*RenderNode) bool {
 		if isFailedBoundary(n) {
 			w.failed = append(w.failed, n)
 			continue
-		}
-		if w.skipPendingLB && n.isLayoutBuilder() {
-			lb := n.layoutBuilderCold()
-			if lb != nil && (lb.needsBuild || n.dirty&dirtyPostLayout != 0) {
-				continue
-			}
 		}
 		if !n.isLayerBoundaryHost() && !w.shells(n.children) {
 			return false

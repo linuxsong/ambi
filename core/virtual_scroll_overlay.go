@@ -220,7 +220,7 @@ func (p *framePipeline) restorePendingOverlayPostLayoutSubDirty() {
 			continue
 		}
 		ov := ovNode.overlayCold()
-		if ov == nil || ov.ovDirty&ovDirtyPostLayout == 0 {
+		if ov == nil || ov.ovDirty&(ovDirtyPostLayout|ovDirtyLayout) == 0 {
 			continue
 		}
 		for cur := ovNode; cur != nil; cur = cur.parentPtr {

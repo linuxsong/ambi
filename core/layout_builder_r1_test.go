@@ -965,25 +965,6 @@ func TestLayoutBuilderR1P1OracleTapeAndHostScopedKey(t *testing.T) {
 			t.Fatalf("unexpected unconsumed tape summary: %s", summary)
 		}
 
-		// Verify host-scoped lbVerifyPending isolation and clearing on replay.
-		pendingTape := newVerifyBuildTape()
-		pendingTape.recordLBVerifyPending(ovKey)
-		if pendingTape.isLBVerifyPending(mainKey) || !pendingTape.isLBVerifyPending(ovKey) {
-			t.Fatalf("lbVerifyPending host-scoped isolation failed: main=%v ov=%v",
-				pendingTape.isLBVerifyPending(mainKey), pendingTape.isLBVerifyPending(ovKey))
-		}
-		pendingReplay := pendingTape.cloneForReplay()
-		if !pendingReplay.isLBVerifyPending(ovKey) {
-			t.Fatal("cloneForReplay lost lbVerifyPending entry")
-		}
-		pendingReplay.clearLBVerifyPending(ovKey)
-		if pendingReplay.isLBVerifyPending(ovKey) {
-			t.Fatal("clearLBVerifyPending did not clear entry")
-		}
-		pendingReplay.recordLBVerifyPending(mainKey)
-		if pendingReplay.isLBVerifyPending(mainKey) {
-			t.Fatal("replayOnly tape should ignore recordLBVerifyPending")
-		}
 	})
 }
 

@@ -2,6 +2,7 @@ package core
 
 import (
 	"slices"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 )
@@ -272,9 +273,7 @@ func (p *framePipeline) blockLBPath1IfLimited(n *RenderNode, lb *layoutBuilderCo
 	}
 	if tx.lbScopeIterCount(scope.scopeID) >= maxLayoutBuilderScopeIters {
 		tx.setLBBlocked(n.id, scope.scopeID, lbBlockedRecord{code: lbDiagScopeLimit, constraints: nextC})
-		if p.tree.canRecordAnimState() {
-			p.tree.anim.setReconcileMoving(n.id, false)
-		}
+		p.setLBReconcileAnimation(n.id, false, time.Time{})
 		p.reportLBScopeLimitDiagnostic(scope)
 		clearBlockedLBStaleTriggers(n, lb)
 		return true

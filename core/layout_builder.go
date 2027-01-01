@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/layout"
 )
@@ -746,9 +747,6 @@ func (p *framePipeline) lbSubNeedsRun(n *RenderNode) bool {
 	}
 	needs := nodeBuildSubNeedsRunSafe(n, p.tree.app)
 	p.oracle.tape.recordLBSubNeedsRun(key, needs)
-	if needs {
-		p.oracle.tape.recordLBVerifyPending(key)
-	}
 	return needs
 }
 
@@ -780,19 +778,7 @@ func (p *framePipeline) lbNeedsPath1(n *RenderNode, lb *layoutBuilderCold, nextC
 	if lb == nil {
 		return false
 	}
-	subNeeds := false
-	if scope.kind == lbScopeVirtualRow && n.cold != nil && n.cold.buildSub != nil {
-		switch n.cold.buildSub.state {
-		case computedDirty:
-			subNeeds = true
-		case computedCheck:
-			subNeeds = p.lbSubNeedsRun(n)
-		case computedClean:
-			subNeeds = false
-		}
-	} else if scope.kind != lbScopeVirtualRow {
-		subNeeds = p.lbSubNeedsRun(n)
-	}
+	subNeeds := p.lbSubNeedsRun(n)
 	if rec, blockedThisFrame := tx.getLBBlocked(n.id, scope.scopeID); blockedThisFrame {
 		if rec.inheritedFreeze {
 			subRec := p.lbHasSubReconcileDirty(n, lb, true)
@@ -933,12 +919,8 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	}
 	sub.commitRecord()
 	subCommitted = true
-	if p.verifyOnly && p.oracle != nil && p.oracle.tape != nil {
-		p.oracle.tape.clearLBVerifyPending(t.makeNodeOracleLBKey(p.oracle, lbNode, ""))
-	}
-	if t.canRecordAnimState() {
-		t.anim.setReconcileMoving(lbNode.id, rec.stillMoving)
-	}
+	p.setLBReconcileAnimation(lbNode.id, rec.stillMoving, rec.delayWakeAt)
+	extraPurged := collectLBPostCommitPurgedFaultMeta(lbNode, pendingInner)
 
 	p.commitLayoutBuilderLocalState(localSt, lbNode, tx)
 
@@ -956,15 +938,11 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	lbNode.dirty &^= dirtyPostLayout | dirtyReconcile | subDirtyReconcile
 	if len(pendingInner) > 0 {
 		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, tx, pendingInner); postErr != nil {
-			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, nil)
+			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
 			return false, recRetry, restart, fErr
 		}
 	}
 	clearSubDirtyStyleUpward(lbNode)
-	if badNode, badErr := p.claimLayoutBuilderHandles(lbNode, tx); badErr != nil {
-		recRetry, restart, fErr := p.routeLBFailure(badNode, badErr, scope, tx, nil)
-		return false, recRetry, restart, fErr
-	}
 	return true, false, false, nil
 }
 
@@ -1048,6 +1026,7 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 		return false, recRetry, restart, fErr
 	}
 
+	extraPurged := collectLBPostCommitPurgedFaultMeta(lbNode, pendingInner)
 	p.commitLayoutBuilderLocalState(localSt, lbNode, tx)
 	lb.subReconcileDirty = false
 	if scope.kind == lbScopeMain {
@@ -1062,16 +1041,29 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 	lbNode.dirty &^= dirtyReconcile | subDirtyReconcile
 	if len(pendingInner) > 0 {
 		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, tx, pendingInner); postErr != nil {
-			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, nil)
+			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
 			return false, recRetry, restart, fErr
 		}
 	}
 	clearSubDirtyStyleUpward(lbNode)
-	if badNode, badErr := p.claimLayoutBuilderHandles(lbNode, tx); badErr != nil {
-		recRetry, restart, fErr := p.routeLBFailure(badNode, badErr, scope, tx, nil)
-		return false, recRetry, restart, fErr
-	}
 	return item.allowPath1 || lbNode.dirty&subDirtyPostLayout != 0, false, false, nil
+}
+
+func (p *framePipeline) setLBReconcileAnimation(id NodeID, moving bool, delayWakeAt time.Time) {
+	if !p.tree.canRecordAnimState() {
+		return
+	}
+	p.tree.anim.setReconcileMoving(id, moving)
+	p.tree.anim.setDelayWake(id, delaySlotReconcile, delayWakeAt)
+}
+
+func collectLBPostCommitPurgedFaultMeta(lbNode *RenderNode, pending []pendingLBStyleRecovery) *purgedFaultMeta {
+	if len(pending) == 0 {
+		return nil
+	}
+	var meta purgedFaultMeta
+	collectDirectOwnedPurgedFaultMeta(lbNode.children, lbNode, &meta)
+	return &meta
 }
 
 func nodeChildrenHaveStyleDirty(n *RenderNode) bool {
@@ -1116,9 +1108,7 @@ func (p *framePipeline) unmountNilLBChildren(item lbWaveItem, scope lbScopeSpec,
 		lbNode.cold.buildSub.clearDeps()
 		lbNode.cold.buildSub.state = computedClean
 	}
-	if t.canRecordAnimState() {
-		t.anim.setReconcileMoving(lbNode.id, false)
-	}
+	p.setLBReconcileAnimation(lbNode.id, false, time.Time{})
 	p.commitLayoutBuilderLocalState(localSt, lbNode, tx)
 	if item.allowPath1 {
 		lb.lastConstraints = item.constraints

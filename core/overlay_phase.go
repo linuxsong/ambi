@@ -1447,7 +1447,7 @@ func (p *framePipeline) processSingleOverlay(ovNode *RenderNode, s *overlayScrat
 	if needBuild || !prevActive {
 		ov.ovDirty |= ovDirtySemantics
 	}
-	keepDirty := ovDirtySemantics | ovDirtySubPaint
+	keepDirty := ovDirtySemantics | ovDirtySubPaint | ovDirtyLayout
 	if overlayHasPendingPostLayout(ovNode) {
 		keepDirty |= ovDirtyPostLayout
 	}
@@ -1589,9 +1589,9 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	return true, false
 }
 
-// recordSubtreeOverlayTombstones tombstones the keys of a rolled back overlay,
-// except those an earlier sealed layer took over in this frame.
-func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, excludeID NodeID, visited map[NodeID]struct{}, tx *presentRestartState) {
+// recordSubtreeOverlayTombstones skips keys owned by an earlier sealed layer
+// or by a surviving node in the current layer.
+func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, excludeID NodeID, visited map[NodeID]struct{}, live map[GlobalKey]NodeID, tx *presentRestartState) {
 	var walk func(n *RenderNode)
 	walk = func(n *RenderNode) {
 		if n == nil || n.flags&flagDead != 0 || n.id == excludeID {
@@ -1601,7 +1601,8 @@ func (p *framePipeline) recordSubtreeOverlayTombstones(roots []*RenderNode, excl
 			return
 		}
 		visited[n.id] = struct{}{}
-		if gk := n.globalKey(); liveHandleOwner(p.tree, p.handleIndex.sealed.globalKeys, gk, (*RenderNode).globalKey) == nil {
+		if gk := n.globalKey(); liveHandleOwner(p.tree, p.handleIndex.sealed.globalKeys, gk, (*RenderNode).globalKey) == nil &&
+			liveHandleOwner(p.tree, live, gk, (*RenderNode).globalKey) == nil {
 			tx.recordTombstone(gk)
 		}
 		if n.kind == kindVirtualScroll {
@@ -1645,9 +1646,9 @@ func (p *framePipeline) rollbackOverlayBuild(localSt *phase1State, ovNode *Rende
 	// Preserve tombstones before staging unmounts so sibling layers/fallbacks still detect collisions.
 	tx.importPhase1Tombstones(localSt.seenGlobalKeys)
 	visited := make(map[NodeID]struct{}, len(oldChildren)+len(inactiveDetached)+len(localSt.claimedOrder))
-	p.recordSubtreeOverlayTombstones(oldChildren, ovNode.id, visited, tx)
-	p.recordSubtreeOverlayTombstones(inactiveDetached, ovNode.id, visited, tx)
-	p.recordSubtreeOverlayTombstones(localSt.claimedOrder, ovNode.id, visited, tx)
+	p.recordSubtreeOverlayTombstones(oldChildren, ovNode.id, visited, nil, tx)
+	p.recordSubtreeOverlayTombstones(inactiveDetached, ovNode.id, visited, nil, tx)
+	p.recordSubtreeOverlayTombstones(localSt.claimedOrder, ovNode.id, visited, nil, tx)
 	for _, u := range slices.Backward(localSt.claimedOrder) {
 		if u == nil || u == ovNode {
 			continue

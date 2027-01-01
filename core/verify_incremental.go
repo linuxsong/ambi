@@ -71,7 +71,6 @@ type verifyBuildTape struct {
 	canvasByPath       map[string]*oracleCanvasQueue
 	lbSubNeedsRunLog   map[oracleLBKey]*oracleBoolQueue
 	lbSubReconcileLog  map[oracleLBKey]*oracleBoolQueue
-	lbVerifyPending    map[oracleLBKey]struct{}
 	lbReconciledCount  map[oracleLBKey]int
 	unfrozenBlockedLB  map[oracleLBKey]uint8
 	canvasDidPaint     bool
@@ -285,31 +284,6 @@ func (t *verifyBuildTape) consumeLBSubReconcile(key oracleLBKey) bool {
 	return consumeOracleBool(t.lbSubReconcileLog, key)
 }
 
-func (t *verifyBuildTape) recordLBVerifyPending(key oracleLBKey) {
-	if t == nil || t.replayOnly {
-		return
-	}
-	if t.lbVerifyPending == nil {
-		t.lbVerifyPending = make(map[oracleLBKey]struct{})
-	}
-	t.lbVerifyPending[key] = struct{}{}
-}
-
-func (t *verifyBuildTape) isLBVerifyPending(key oracleLBKey) bool {
-	if t == nil || len(t.lbVerifyPending) == 0 {
-		return false
-	}
-	_, ok := t.lbVerifyPending[key]
-	return ok
-}
-
-func (t *verifyBuildTape) clearLBVerifyPending(key oracleLBKey) {
-	if t == nil || len(t.lbVerifyPending) == 0 {
-		return
-	}
-	delete(t.lbVerifyPending, key)
-}
-
 func (t *verifyBuildTape) recordLBReconciled(key oracleLBKey, wasBlocked bool) {
 	if t == nil || t.replayOnly {
 		return
@@ -378,7 +352,6 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 		forcedResetsByGK:   maps.Clone(t.forcedResetsByGK),
 		lbSubNeedsRunLog:   cloneOracleBoolMap(t.lbSubNeedsRunLog),
 		lbSubReconcileLog:  cloneOracleBoolMap(t.lbSubReconcileLog),
-		lbVerifyPending:    maps.Clone(t.lbVerifyPending),
 		lbReconciledCount:  maps.Clone(t.lbReconciledCount),
 		unfrozenBlockedLB:  maps.Clone(t.unfrozenBlockedLB),
 	}
@@ -403,24 +376,25 @@ func (t *verifyBuildTape) cloneForReplay() *verifyBuildTape {
 	return cp
 }
 
-func lbTapeKeyInTruncatedVS(key oracleLBKey, truncatedVSIDs map[NodeID]struct{}, preTree *treeStore) bool {
-	if len(truncatedVSIDs) == 0 || preTree == nil {
+func lbTapeKeyInTruncatedVS(key oracleLBKey, truncatedVSIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID, refTree *treeStore) bool {
+	if len(truncatedVSIDs) == 0 || refTree == nil {
 		return false
 	}
 	if key.hostID.Valid() && key.hostID != ^NodeID(0) {
-		for cur := preTree.arena.resolve(key.hostID); cur != nil; cur = cur.parentPtr {
+		refID := key.hostID
+		if mapped, ok := mainToRef[key.hostID]; ok {
+			refID = mapped
+		}
+		for cur := refTree.arena.resolve(refID); cur != nil; cur = cur.parentPtr {
 			if cur.kind == kindVirtualScroll {
 				if _, ok := truncatedVSIDs[cur.id]; ok {
 					return true
 				}
 			}
-			if cur.isOverlayHost() {
-				break
-			}
 		}
 	}
 	for id := range truncatedVSIDs {
-		vsNode := preTree.arena.resolve(id)
+		vsNode := refTree.arena.resolve(id)
 		if vsNode == nil {
 			continue
 		}
@@ -433,10 +407,10 @@ func lbTapeKeyInTruncatedVS(key oracleLBKey, truncatedVSIDs map[NodeID]struct{},
 }
 
 func (t *verifyBuildTape) unconsumedSummary() string {
-	return t.unconsumedSummaryExcept(nil, nil)
+	return t.unconsumedSummaryExcept(nil, nil, nil)
 }
 
-func (t *verifyBuildTape) unconsumedSummaryExcept(truncatedVSIDs map[NodeID]struct{}, preTree *treeStore) string {
+func (t *verifyBuildTape) unconsumedSummaryExcept(truncatedVSIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID, refTree *treeStore) string {
 	if t == nil {
 		return ""
 	}
@@ -466,22 +440,22 @@ func (t *verifyBuildTape) unconsumedSummaryExcept(truncatedVSIDs map[NodeID]stru
 		}
 	}
 	for key, bits := range t.unfrozenBlockedLB {
-		if bits != 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
+		if bits != 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, mainToRef, refTree) {
 			return fmt.Sprintf("unconsumed unfrozen blocked LayoutBuilder entry (globalKey=%v path=%q bits=%#x)", key.gk, key.path, bits)
 		}
 	}
 	for key, rem := range t.lbReconciledCount {
-		if rem > 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
+		if rem > 0 && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, mainToRef, refTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder reconciled entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, rem)
 		}
 	}
 	for key, q := range t.lbSubNeedsRunLog {
-		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
+		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, mainToRef, refTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder subNeedsRun entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, len(q.items)-q.pos)
 		}
 	}
 	for key, q := range t.lbSubReconcileLog {
-		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, preTree) {
+		if q.pos < len(q.items) && !lbTapeKeyInTruncatedVS(key, truncatedVSIDs, mainToRef, refTree) {
 			return fmt.Sprintf("unconsumed LayoutBuilder subReconcile entry (globalKey=%v path=%q rem=%d)", key.gk, key.path, len(q.items)-q.pos)
 		}
 	}
@@ -1942,7 +1916,7 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 		if !skipPaint {
 			refPipe.runSemanticsExportPhaseWithSelection(refRoot, width, height, p.tree.sem.axEnabled, presentSt.resolvedTextSel)
 		}
-		if rem := replayTape.unconsumedSummaryExcept(presentSt.truncatedVSIDs, refTree.verifySourceTree); rem != "" {
+		if rem := replayTape.unconsumedSummaryExcept(presentSt.truncatedVSIDs, refTree.verifyMainToRef, refTree); rem != "" {
 			err = mismatchf("%s", rem)
 			return
 		}

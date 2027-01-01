@@ -1909,7 +1909,8 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 					tree.globalKeys[scopedGlobalKey{hostID: lb1Node.id, key: kFB}], refFB.NodeID(), tree.scrollControllers[scFB])
 			}
 
-			// Mode 2, 3, 4: LB2 colliding with LB1 fallback's kFB / refFB / scFB in the same wave must fail.
+			// Mode 2, 3, 4: the healthy LB2 subtree wins the canonical layer walk.
+			// Rebuilding LB1's already-failed fallback repeats the collision and escalates.
 			for _, tc := range []struct {
 				modeVal int
 				wantErr error
@@ -1969,13 +1970,22 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 					}),
 				).Style(NewStyle().Width(160).Height(40).Build())
 
-				hcCase := newLBHeadless(t, caseRoot, 160, 40, true)
-				hcCase.Run(func(any) { caseMode.Set(tc.modeVal) })
-				hcCase.Frame()
-				if !errors.Is(caseErr, tc.wantErr) {
-					t.Fatalf("mode %d: caseErr = %v, want %v", tc.modeVal, caseErr, tc.wantErr)
+				var recovered any
+				func() {
+					hcCase := newLBHeadless(t, caseRoot, 160, 40, true)
+					recovered = assertPanics(t, "healthy LB2 wins before failed fallback content", func() {
+						hcCase.Run(func(any) { caseMode.Set(tc.modeVal) })
+						hcCase.Frame()
+					})
+				}()
+				if caseErr != nil {
+					t.Fatalf("mode %d: healthy LB2 unexpectedly lost: %v", tc.modeVal, caseErr)
 				}
-				assertNoDeadLiveNodes(t, hcCase.win.pipeline.tree.rootNode())
+				recoveredErr, ok := recovered.(error)
+				var doubleErr boundaryDoubleError
+				if !ok || !errors.As(recoveredErr, &doubleErr) || !errors.Is(doubleErr.fallback, tc.wantErr) {
+					t.Fatalf("mode %d: recovered = %T %v, want boundaryDoubleError wrapping %v", tc.modeVal, recovered, recovered, tc.wantErr)
+				}
 			}
 		})
 

@@ -1,6 +1,9 @@
 package core
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
 
 func (p *framePipeline) commitLayoutBuilderLocalState(localSt *phase1State, lbNode *RenderNode, tx *presentRestartState) {
 	t := p.tree
@@ -22,62 +25,8 @@ func (p *framePipeline) commitLayoutBuilderLocalState(localSt *phase1State, lbNo
 
 func (p *framePipeline) seedLBPhase1State(localSt *phase1State, lbNode *RenderNode, tx *presentRestartState) {
 	p.handleIndex.seedSealed(p.tree, localSt)
-	t := p.tree
-	cur := &p.handleIndex.cur
-	stageLiveHandles(t, &localSt.seenGlobalKeys, cur.globalKeys, (*RenderNode).globalKey)
-	stageLiveHandles(t, &localSt.seenRefs, cur.refs, nodeRef)
-	stageLiveHandles(t, &localSt.seenOverflowStates, cur.overflow, nodeOverflowState)
-	stageLiveHandles(t, &localSt.seenTextStates, cur.text, nodeTextFieldState)
-	stageLiveHandles(t, &localSt.seenScrollControllers, cur.scroll, nodeScrollController)
-	maskLBLocalSeed(t, &localSt.seenGlobalKeys, lbNode)
-	maskLBLocalSeed(t, &localSt.seenRefs, lbNode)
-	maskLBLocalSeed(t, &localSt.seenOverflowStates, lbNode)
-	maskLBLocalSeed(t, &localSt.seenTextStates, lbNode)
-	maskLBLocalSeed(t, &localSt.seenScrollControllers, lbNode)
 	if !isInsideOwnLayerVirtualScroll(lbNode, enclosingOverlayID(lbNode)) {
 		seedBoundaryTombstones(localSt, tx)
-	}
-}
-
-func maskLBLocalSeed[K comparable](t *treeStore, seed *map[K]NodeID, lbNode *RenderNode) {
-	for key, id := range *seed {
-		owner := t.arena.resolve(id)
-		if owner != nil && owner != lbNode && isDescendantOrSelf(owner, lbNode) {
-			delete(*seed, key)
-		}
-	}
-}
-
-func (p *framePipeline) claimLayoutBuilderHandles(lbNode *RenderNode, tx *presentRestartState) (*RenderNode, error) {
-	idx := &p.handleIndex
-	purgeLBLocalHandleMap(p.tree, &idx.cur.globalKeys, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.cur.refs, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.cur.overflow, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.cur.text, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.cur.scroll, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.sealed.globalKeys, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.sealed.refs, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.sealed.overflow, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.sealed.text, lbNode)
-	purgeLBLocalHandleMap(p.tree, &idx.sealed.scroll, lbNode)
-	w := layerWalk{p: p, idx: idx, visit: layerVisitClaim, skipPendingLB: true}
-	if tx != nil && !isInsideOwnLayerVirtualScroll(lbNode, enclosingOverlayID(lbNode)) {
-		w.tombstones = tx.tombstoneGKs
-	}
-	if !w.layer(nil, lbNode.children) {
-		idx.cur.clear()
-		return w.dupNode, w.dupErr
-	}
-	idx.publish(p.tree)
-	return nil, nil
-}
-
-func purgeLBLocalHandleMap[K comparable](t *treeStore, handles *map[K]NodeID, lbNode *RenderNode) {
-	for key, id := range *handles {
-		owner := t.arena.resolve(id)
-		if owner != nil && owner != lbNode && isDescendantOrSelf(owner, lbNode) {
-			delete(*handles, key)
-		}
 	}
 }
 
@@ -148,12 +97,17 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 	mergePurgedHostMapsIntoMeta(localSt.purgedRefHosts, localSt.purgedNodeHosts, &meta)
 
 	p.handleIndex.openFrame()
+	lbNode.children = nil
 	if !isInsideOwnLayerVirtualScroll(lbNode, enclosingOverlayID(lbNode)) {
 		tx.importPhase1Tombstones(localSt.seenGlobalKeys)
+		live := newPhase1State(p.tree)
+		layerID := enclosingOverlayID(lbNode)
+		w := layerWalk{p: p, visit: layerVisitSeed, seeds: live, layerID: layerID}
+		w.layer(nil, w.roots(layerID))
 		visited := make(map[NodeID]struct{}, len(oldChildren)+len(inactiveDetached)+len(localSt.claimedOrder))
-		p.recordSubtreeOverlayTombstones(oldChildren, lbNode.id, visited, tx)
-		p.recordSubtreeOverlayTombstones(inactiveDetached, lbNode.id, visited, tx)
-		p.recordSubtreeOverlayTombstones(localSt.claimedOrder, lbNode.id, visited, tx)
+		p.recordSubtreeOverlayTombstones(oldChildren, lbNode.id, visited, live.seenGlobalKeys, tx)
+		p.recordSubtreeOverlayTombstones(inactiveDetached, lbNode.id, visited, live.seenGlobalKeys, tx)
+		p.recordSubtreeOverlayTombstones(localSt.claimedOrder, lbNode.id, visited, live.seenGlobalKeys, tx)
 	}
 	sets := [5][]*RenderNode{oldChildren, localSt.claimedOrder, inactiveDetached, localSt.pendingUnmount, localSt.detachedRoots}
 	focusChanged := false
@@ -169,11 +123,8 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 		}
 	}
 	localSt.pendingUnmount = localSt.pendingUnmount[:0]
-	lbNode.children = nil
 	clearSubDirtyStyleUpward(lbNode)
-	if p.tree.canRecordAnimState() {
-		p.tree.anim.setReconcileMoving(lbNode.id, false)
-	}
+	p.setLBReconcileAnimation(lbNode.id, false, time.Time{})
 	if focusChanged {
 		p.syncFocusWithinChainIfNeeded()
 	}
@@ -198,7 +149,9 @@ func (p *framePipeline) routeLBFailureMain(lbNode *RenderNode, err error, tx *pr
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, extraPurged); fbErr != nil {
+		fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, extraPurged)
+		extraPurged = nil
+		if fbErr != nil {
 			curNode = bn.parentPtr
 			curErr = fbErr
 			continue
@@ -251,7 +204,9 @@ func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, sco
 			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, ctx.baseTheme, ctx.baseDir, tx, extraPurged); fbErr != nil {
+		fbErr := p.recoverBoundaryTx(bn, routedErr, ctx.baseTheme, ctx.baseDir, tx, extraPurged)
+		extraPurged = nil
+		if fbErr != nil {
 			curNode = bn.parentPtr
 			curErr = fbErr
 			continue
@@ -290,7 +245,9 @@ func (p *framePipeline) routeLBFailureFallback(lbNode *RenderNode, err error, sc
 			return false, false, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
 		}
 		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(innerBN, routedErr, baseTheme, baseDir, tx, extraPurged); fbErr != nil {
+		fbErr := p.recoverBoundaryTx(innerBN, routedErr, baseTheme, baseDir, tx, extraPurged)
+		extraPurged = nil
+		if fbErr != nil {
 			curNode = innerBN.parentPtr
 			curErr = fbErr
 			continue

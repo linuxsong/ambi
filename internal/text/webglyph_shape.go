@@ -396,23 +396,23 @@ func (w *webPlan) callProvider(misses []int32, gen uint64) (ready bool) {
 	return ready
 }
 
-// resolveRuns resolves the planned runs and, when the base style has no font,
-// the metrics of every style without one. Runs the provider refuses go back
-// to their face. It returns false when the text cannot be shaped now: see
-// resolveLocked, or a run has neither a glyph nor a face.
+// resolveRuns resolves the planned runs and the metrics of every style
+// without a font. Runs the provider refuses go back to their face. It returns
+// false when the text cannot be shaped now: see resolveLocked, or a run has
+// neither a glyph nor a face.
 func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 	for _, r := range runs {
 		if r.web == 0 && r.face == nil {
 			return false // before any provider call
 		}
 	}
-	var struts []int32 // request of the space of every style; 0: it has a font
-	if sh.primary == nil {
-		struts = make([]int32, len(w.styles))
-		for i := range w.styles {
-			if w.styles[i].primary == nil {
-				struts[i] = w.add(uint32(i), []rune{' '}, false, false)
+	var struts []int32 // request of the space of every style, 0: it has a font; nil when all have one
+	for i := range w.styles {
+		if w.styles[i].primary == nil {
+			if struts == nil {
+				struts = make([]int32, len(w.styles))
 			}
+			struts[i] = w.add(uint32(i), []rune{' '}, false, false)
 		}
 	}
 	if len(w.reqs) > 0 && !w.resolveLocked() {
@@ -428,7 +428,7 @@ func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 		}
 		r.web = 0
 	}
-	if sh.primary == nil {
+	if len(struts) > 0 {
 		w.setPrimaries(sh, runs, struts)
 	}
 	return sh.primary != nil
@@ -452,7 +452,9 @@ func (w *webPlan) setPrimaries(sh *shaped, runs []run, struts []int32) {
 			}
 		}
 	}
-	sh.primary = w.styles[sh.base].primary
+	if sh.primary == nil {
+		sh.primary = w.styles[sh.base].primary
+	}
 	for i := 0; i < len(w.styles) && sh.primary == nil; i++ {
 		sh.primary = w.styles[i].primary
 	}

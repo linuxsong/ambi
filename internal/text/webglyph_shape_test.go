@@ -1101,6 +1101,89 @@ func TestWebShapeFlatSpaceRegisteredFont(t *testing.T) {
 			t.Errorf("%s: no space requested for the base style", tc.name)
 		}
 	}
+
+	// The base style has the registered font and a larger run has none.
+	base := Style{Size: 16, Family: family}
+	small := newFS().Layout("ABC", base, LayoutOptions{})
+	if len(small.Lines) != 1 || len(small.Lines[0].Glyphs) != 3 {
+		t.Fatalf("lines %+v of the registered font at 16 px", small.Lines)
+	}
+	check := func(name, s string, fs *FontSystem, p recorder, got *Paragraph, height, baseline float32) {
+		t.Helper()
+		if len(got.Lines) != 1 || len(got.Lines[0].Glyphs) != utf8.RuneCountInString(s) {
+			t.Errorf("%s: lines %+v", name, got.Lines)
+			return
+		}
+		l := &got.Lines[0]
+		if l.Height != height || l.Baseline != baseline || l.Height <= small.LineHeight || got.LineHeight != small.LineHeight {
+			t.Errorf("%s: height %v, baseline %v, line height %v; want %v, %v, %v", name,
+				l.Height, l.Baseline, got.LineHeight, height, baseline, small.LineHeight)
+		}
+		if g := l.Glyphs[:3]; !slices.Equal(g, small.Lines[0].Glyphs) {
+			t.Errorf("%s: glyphs %+v, want %+v of the registered font", name, g, small.Lines[0].Glyphs)
+		}
+		for _, g := range l.Glyphs[3:] {
+			if !isWebFace(fs, g.Face) || g.Size != 32 {
+				t.Errorf("%s: glyph %+v, want one of the provider at 32 px", name, g)
+			}
+		}
+		spaces := 0
+		for _, r := range p.take() {
+			if r.Style.SizePx != 32 {
+				t.Errorf("%s: request %q at %v px for the base style", name, r.Text, r.Style.SizePx)
+			}
+			if r.Text == " " {
+				spaces++
+			}
+		}
+		if spaces != 1 {
+			t.Errorf("%s: %d spaces requested for the run without a font, want 1", name, spaces)
+		}
+	}
+	for _, run := range []Run{{Mono: true, Size: 32}, {Family: "Missing", Size: 32}} {
+		kind := fmt.Sprintf("mono %v, family %q", run.Mono, run.Family)
+		for _, tc := range []struct {
+			name, web        string
+			p                recorder
+			height, baseline float32
+		}{
+			{"space", "中", &webRecorder{}, 36, 28},
+			{"space, color", "😀", &webRecorder{}, 36, 28},
+			{"flat space", "中", &flatSpaceProvider{}, 36, 28},
+			{"flat space, color", "😀", &flatSpaceProvider{}, 48, 32},
+			{"flat space, color before monochrome", "😀中", &flatSpaceProvider{}, 36, 28},
+		} {
+			fs, s := newFS(), "ABC"+tc.web
+			fs.SetWebGlyphProvider(tc.p)
+			run.End = len(s)
+			got := fs.LayoutRuns(s, []Run{{End: 3}, run}, base, LayoutOptions{})
+			check(kind+", "+tc.name, s, fs, tc.p, got, tc.height, tc.baseline)
+		}
+
+		fs, p, s := newFS(), &webRecorder{}, "ABC中"
+		p.setStatus(" ", webglyph.StatusPending)
+		fs.SetWebGlyphProvider(p)
+		run.End = len(s)
+		runs := []Run{{End: 3}, run}
+		if got := fs.LayoutRuns(s, runs, base, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("%s, pending space: lines %+v", kind, got.Lines)
+		}
+		p.take()
+		p.setStatus(" ", webglyph.StatusNoInk)
+		check(kind+", space after pending", s, fs, p, fs.LayoutRuns(s, runs, base, LayoutOptions{}), 36, 28)
+
+		// With the default fonts every style has one.
+		fs, p = newWebFS(t)
+		if _, err := fs.RegisterFont(font); err != nil {
+			t.Fatal(err)
+		}
+		if got := fs.LayoutRuns(s, runs, base, LayoutOptions{}); len(got.Lines) != 1 {
+			t.Errorf("%s, default fonts: lines %+v", kind, got.Lines)
+		}
+		if got := p.takeTexts(t); !slices.Equal(got, []string{"中"}) {
+			t.Errorf("%s, default fonts: requests %q, want only the glyph", kind, got)
+		}
+	}
 }
 
 // Without a font, clearing the provider makes layout return before shaping,

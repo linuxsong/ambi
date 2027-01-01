@@ -84,6 +84,34 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 	}
 }
 
+func TestOverlayCorePre2BSizeLocks(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	cases := []struct {
+		name    string
+		typ     reflect.Type
+		size    uintptr
+		ptrData uintptr
+	}{
+		{name: "OverlaySpec", typ: reflect.TypeFor[OverlaySpec](), size: 120, ptrData: 96},
+		{name: "overlaySnapshot", typ: reflect.TypeFor[overlaySnapshot](), size: 128, ptrData: 104},
+		{name: "overlayCold", typ: reflect.TypeFor[overlayCold](), size: 528, ptrData: 432},
+		{name: "overlayPriorityKey", typ: reflect.TypeFor[overlayPriorityKey](), size: 24, ptrData: 0},
+		{name: "overlayFocusEntry", typ: reflect.TypeFor[overlayFocusEntry](), size: 48, ptrData: 32},
+		{name: "pendingReadOnlyLink", typ: reflect.TypeFor[pendingReadOnlyLink](), size: 48, ptrData: 0},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d", tc.name, got, tc.size)
+		}
+		if got := typePtrData(tc.typ); got != tc.ptrData {
+			t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+		}
+	}
+}
+
 func TestSemNodeSizeAndPtrData(t *testing.T) {
 	t.Parallel()
 	if unsafe.Sizeof(uintptr(0)) != 8 {

@@ -541,6 +541,7 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	}
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	p.tree.clearOverlays()
+	p.handleIndex.layers = p.handleIndex.layers[:0]
 	if p.stageEmptyFrameClear(th, width, height, scale) {
 		p.publishEmptyFrameClear(th, width, height, scale)
 	}

@@ -692,6 +692,7 @@ func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 	p.lastPaintedFocusRing = paintedFocusRingTarget{}
 	p.clearEmptyCanvasState()
 	p.tree.clearOverlays()
+	p.handleIndex.layers = p.handleIndex.layers[:0]
 	if p.tree.canRecordAnimState() {
 		p.tree.anim.reset()
 	}
@@ -727,7 +728,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	p.rollbackOverlayPublishTx()
 	p.handleIndex.closeFrame()
 	if p.tree != nil {
-		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlays...)
+		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlayPlacedOrder...)
 		p.tree.pruneDeadRefs()
 		p.clearEditableProjectionsOnUnwind()
 		p.tree.pruneDeadScrollControllers()

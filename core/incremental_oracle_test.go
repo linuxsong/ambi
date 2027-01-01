@@ -2269,3 +2269,299 @@ func TestIncrementalRandomChanges(t *testing.T) {
 			retryHits, resizeHits, migrateHits, eachListHits, deepLocalHits)
 	}
 }
+
+func TestOverlayFocusPlanOracleFieldMismatch(t *testing.T) {
+	focusRef, overlayRef := NewRef(), NewRef()
+	hc := newCorePre2BHeadless(t, nil, Column(
+		Div().Ref(focusRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()),
+		Overlay(OverlaySpec{Content: func(*Cx) Element {
+			return Div().Ref(overlayRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build())
+		}}),
+	))
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	idMap := refTree.verifyMainToRef
+	mainOverlay := enclosingOverlay(mainTree.arena.resolve(overlayRef.NodeID()))
+	triggerRef := NewRef()
+	mainPlan := focusSettlementPlan{
+		nextFocus: focusRef.NodeID(), nextVisible: true, intentFocus: focusRef.NodeID(), intentHandled: true,
+		nextStack: []overlayFocusEntry{{
+			overlayID: mainOverlay.id, returnFocus: focusRef.NodeID(), returnVisible: true,
+			restoreFocus: true, isModal: true, triggerRef: triggerRef,
+			triggerNode: focusRef.NodeID(), triggerRovingGroup: focusRef.NodeID(),
+		}},
+	}
+	refPlan := focusSettlementPlan{
+		nextFocus: idMap[focusRef.NodeID()], nextVisible: true, intentFocus: idMap[focusRef.NodeID()], intentHandled: true,
+		nextStack: []overlayFocusEntry{{
+			overlayID: idMap[mainOverlay.id], returnFocus: idMap[focusRef.NodeID()], returnVisible: true,
+			restoreFocus: true, isModal: true, triggerRef: triggerRef,
+			triggerNode: focusRef.NodeID(), triggerRovingGroup: idMap[focusRef.NodeID()],
+		}},
+	}
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainPlan, refPlan); err != nil {
+		t.Fatalf("equal plans mismatch: %v", err)
+	}
+	tests := []struct {
+		name   string
+		mutate func(main, ref *focusSettlementPlan)
+	}{
+		{name: "nextFocus", mutate: func(_, ref *focusSettlementPlan) { ref.nextFocus = 0 }},
+		{name: "nextVisible", mutate: func(_, ref *focusSettlementPlan) { ref.nextVisible = false }},
+		{name: "intentHandled", mutate: func(_, ref *focusSettlementPlan) { ref.intentHandled = false }},
+		{name: "intentFocus", mutate: func(_, ref *focusSettlementPlan) { ref.intentFocus = 0 }},
+		{name: "nextStack length", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack = nil }},
+		{name: "overlayID", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].overlayID = 0 }},
+		{name: "returnFocus", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].returnFocus = 0 }},
+		{name: "returnVisible", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].returnVisible = false }},
+		{name: "restoreFocus", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].restoreFocus = false }},
+		{name: "isModal", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].isModal = false }},
+		{name: "triggerRef", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].triggerRef = NewRef() }},
+		{name: "triggerNode", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].triggerNode = 0 }},
+		{name: "triggerRovingGroup", mutate: func(_, ref *focusSettlementPlan) { ref.nextStack[0].triggerRovingGroup = 0 }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mainCopy := mainPlan
+			refCopy := refPlan
+			mainCopy.nextStack = slices.Clone(mainPlan.nextStack)
+			refCopy.nextStack = slices.Clone(refPlan.nextStack)
+			tc.mutate(&mainCopy, &refCopy)
+			if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainCopy, refCopy); err == nil {
+				t.Fatal("tampered plan field did not produce mismatch")
+			}
+		})
+	}
+
+	dead := mainTree.arena.alloc()
+	dead.flags = flagDead
+	mainDead := mainPlan
+	refDead := refPlan
+	mainDead.nextStack = slices.Clone(mainPlan.nextStack)
+	refDead.nextStack = slices.Clone(refPlan.nextStack)
+	mainDead.nextStack[0].returnFocus = dead.id
+	refDead.nextStack[0].returnFocus = idMap[focusRef.NodeID()]
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainDead, refDead); err == nil {
+		t.Fatal("dead main optional target mapped to a live reference target")
+	}
+	refDead.nextStack[0].returnFocus = 0
+	mainDead.intentFocus = dead.id
+	refDead.intentFocus = 0
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainDead, refDead); err != nil {
+		t.Fatalf("dead optional targets did not normalize: %v", err)
+	}
+	mainDead.nextFocus = dead.id
+	refDead.nextFocus = idMap[focusRef.NodeID()]
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainDead, refDead); err == nil {
+		t.Fatal("strict nextFocus accepted a dead target")
+	}
+	refDead.nextFocus = idMap[mainOverlay.id]
+	mainDead.nextFocus = focusRef.NodeID()
+	mainDead.intentFocus = focusRef.NodeID()
+	refDead.intentFocus = idMap[focusRef.NodeID()]
+	mainDead.nextStack[0].returnFocus = focusRef.NodeID()
+	refDead.nextStack[0].returnFocus = idMap[focusRef.NodeID()]
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainDead, refDead); err == nil {
+		t.Fatal("live but unmapped nextFocus was accepted")
+	}
+	mainDead.nextFocus = 0
+	refDead.nextFocus = 0
+	refDeadNode := refTree.arena.alloc()
+	refDeadNode.flags = flagDead
+	mainDead.nextStack[0].returnFocus = 0
+	refDead.nextStack[0].returnFocus = refDeadNode.id
+	if err := compareFocusSettlementPlanValues(mainTree, refTree, idMap, mainDead, refDead); err != nil {
+		t.Fatalf("zero/dead optional targets did not normalize: %v", err)
+	}
+}
+
+func TestOverlayFocusPlanOracleFrozenInputsAndLiveIsolation(t *testing.T) {
+	source := focusSettlementInput{
+		overlayStack: []overlayFocusEntry{{overlayID: 1, returnFocus: 2}},
+		snap: preFrameFocusSnapshot{
+			hasSnapshot: true, tabOrder: []NodeID{3}, prevFocusOverlays: []NodeID{4},
+			rovingScopes: []prevRovingScope{{groupID: 5, items: []NodeID{6}, lostSlot: 7}},
+		},
+	}
+	frozen := cloneFocusSettlementInput(source)
+	mapped := mapFocusSettlementInput(source, map[NodeID]NodeID{1: 11, 2: 12, 3: 13, 4: 14, 5: 15, 6: 16, 7: 17})
+	source.overlayStack[0].returnFocus = 99
+	source.snap.tabOrder[0] = 99
+	source.snap.prevFocusOverlays[0] = 99
+	source.snap.rovingScopes[0].items[0] = 99
+	if frozen.overlayStack[0].returnFocus != 2 || frozen.snap.tabOrder[0] != 3 ||
+		frozen.snap.prevFocusOverlays[0] != 4 || frozen.snap.rovingScopes[0].items[0] != 6 {
+		t.Fatal("frozen focus input aliases live slices")
+	}
+	if mapped.overlayStack[0].overlayID != 11 || mapped.overlayStack[0].returnFocus != 12 ||
+		mapped.snap.tabOrder[0] != 13 || mapped.snap.prevFocusOverlays[0] != 14 ||
+		mapped.snap.rovingScopes[0].groupID != 15 || mapped.snap.rovingScopes[0].items[0] != 16 ||
+		mapped.snap.rovingScopes[0].lostSlot != 17 {
+		t.Fatalf("mapped focus input = %+v", mapped)
+	}
+
+	focusRef := NewRef()
+	hc := newCorePre2BHeadless(t, nil, Div().Ref(focusRef).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()))
+	mainTree := hc.win.pipeline.tree
+	refTree := clonePreFrameTree(mainTree)
+	liveStack := slices.Clone(hc.win.focus.overlayStack)
+	liveSnap := clonePreFrameFocusSnapshot(hc.win.focus.snap)
+	livePending := hc.win.focus.pending
+	sameSnapshot := func(a, b preFrameFocusSnapshot) bool {
+		if a.hasSnapshot != b.hasSnapshot || a.tabAnchor != b.tabAnchor ||
+			a.tabAnchorInsertIdx != b.tabAnchorInsertIdx || a.prevActiveModalID != b.prevActiveModalID ||
+			a.prevFocusedID != b.prevFocusedID || a.prevFocusedRef != b.prevFocusedRef ||
+			a.focusedRestoreGroup != b.focusedRestoreGroup ||
+			!slices.Equal(a.tabOrder, b.tabOrder) || !slices.Equal(a.prevFocusOverlays, b.prevFocusOverlays) ||
+			len(a.rovingScopes) != len(b.rovingScopes) {
+			return false
+		}
+		for i := range a.rovingScopes {
+			as, bs := a.rovingScopes[i], b.rovingScopes[i]
+			if as.groupID != bs.groupID || as.lostSlot != bs.lostSlot ||
+				as.lostInsertIdx != bs.lostInsertIdx || !slices.Equal(as.items, bs.items) {
+				return false
+			}
+		}
+		return true
+	}
+	if mainTree.verifyHasFocusInput || !refTree.verifyHasFocusInput {
+		t.Fatal("window focus input was not frozen exclusively on the reference tree")
+	}
+	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err != nil {
+		t.Fatalf("equal frozen plans mismatch: %v", err)
+	}
+	refTree.verifyFocusInput.startVisible = !refTree.verifyMainFocusInput.startVisible
+	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err == nil {
+		t.Fatal("tampered frozen reference input did not produce mismatch")
+	}
+	if !slices.Equal(hc.win.focus.overlayStack, liveStack) || !sameSnapshot(hc.win.focus.snap, liveSnap) || hc.win.focus.pending != livePending {
+		t.Fatal("Oracle focus plan comparison mutated live focus state")
+	}
+
+	mainTree.verifyHasFocusInput = true
+	refTree.verifyHasFocusInput = false
+	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err != nil {
+		t.Fatalf("missing reference focus baseline should skip comparison: %v", err)
+	}
+}
+
+func TestOverlayFocusPlanOracleCloneEmptyRovingScopesIsolation(t *testing.T) {
+	for _, sourceFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "destination first", true: "source first"}[sourceFirst], func(t *testing.T) {
+			source := preFrameFocusSnapshot{rovingScopes: make([]prevRovingScope, 0, 1)}
+			cloned := clonePreFrameFocusSnapshot(source)
+			appendSource := func() {
+				source.rovingScopes = append(source.rovingScopes, prevRovingScope{groupID: 1})
+			}
+			appendCloned := func() {
+				cloned.rovingScopes = append(cloned.rovingScopes, prevRovingScope{groupID: 2})
+			}
+			if sourceFirst {
+				appendSource()
+				appendCloned()
+			} else {
+				appendCloned()
+				appendSource()
+			}
+			if len(source.rovingScopes) != 1 || source.rovingScopes[0].groupID != 1 ||
+				len(cloned.rovingScopes) != 1 || cloned.rovingScopes[0].groupID != 2 {
+				t.Fatalf("empty roving scopes share backing storage: source=%+v cloned=%+v", source.rovingScopes, cloned.rovingScopes)
+			}
+		})
+	}
+}
+
+func TestOverlayFocusPlanOraclePlacedOrderValidation(t *testing.T) {
+	if err := validateOverlayPlacedOrder(nil); err != nil {
+		t.Fatalf("nil tree validation: %v", err)
+	}
+	mainTree := newTreeStore(NewApp())
+	parent := mainTree.arena.alloc()
+	parent.kind = kindOverlay
+	parent.ensureCold().overlay = &overlayCold{state: overlayActive}
+	child := mainTree.arena.alloc()
+	child.kind = kindOverlay
+	child.ensureCold().overlay = &overlayCold{state: overlayActive}
+	child.parentPtr = parent
+	parent.children = []*RenderNode{child}
+	mainTree.root = parent.id
+	mainTree.overlayHostCount = 2
+	mainTree.overlays = []NodeID{parent.id, child.id}
+	mainTree.overlayPlacedOrder = []NodeID{parent.id, child.id}
+	refTree := clonePreFrameTree(mainTree)
+	if mainTree.verifyHasFocusInput || refTree.verifyHasFocusInput {
+		t.Fatal("nil-window tree unexpectedly has focus input")
+	}
+	idMap := refTree.verifyMainToRef
+	if err := compareOverlayPlacedOrders(mainTree, refTree, idMap); err != nil {
+		t.Fatalf("valid placed orders mismatch: %v", err)
+	}
+	if err := compareFocusSettlementPlans(mainTree, refTree, idMap); err != nil {
+		t.Fatalf("nil-window focus comparison should skip: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(main, ref *treeStore)
+	}{
+		{name: "missing", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder = main.overlayPlacedOrder[:1] }},
+		{name: "duplicate", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder[1] = main.overlayPlacedOrder[0] }},
+		{name: "duplicate visual", mutate: func(main, _ *treeStore) { main.overlays[1] = main.overlays[0] }},
+		{name: "parent after child", mutate: func(main, _ *treeStore) { slices.Reverse(main.overlayPlacedOrder) }},
+		{name: "main ref order mismatch", mutate: func(_, ref *treeStore) { slices.Reverse(ref.overlayPlacedOrder) }},
+		{name: "placed member missing from visual", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder[0] = NodeID(^uint64(0)) }},
+		{name: "visual member missing from placed", mutate: func(main, _ *treeStore) { main.overlays[0] = NodeID(^uint64(0) - 1) }},
+		{name: "dead placed member", mutate: func(main, _ *treeStore) { main.arena = nodeArena{} }},
+		{name: "main ref length mismatch", mutate: func(_, ref *treeStore) {
+			ref.overlays = ref.overlays[:1]
+			ref.overlayPlacedOrder = ref.overlayPlacedOrder[:1]
+		}},
+		{name: "anchor host after child", mutate: func(main, _ *treeStore) {
+			child.parentPtr = nil
+			child.overlayCold().anchorHostOverlay = parent.id
+			slices.Reverse(main.overlayPlacedOrder)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mainCopy := newTreeStore(NewApp())
+			mainCopy.root = parent.id
+			mainCopy.arena = mainTree.arena
+			mainCopy.overlays = slices.Clone(mainTree.overlays)
+			mainCopy.overlayPlacedOrder = slices.Clone(mainTree.overlayPlacedOrder)
+			refCopy := newTreeStore(NewApp())
+			refCopy.root = refTree.root
+			refCopy.arena = refTree.arena
+			refCopy.overlays = slices.Clone(refTree.overlays)
+			refCopy.overlayPlacedOrder = slices.Clone(refTree.overlayPlacedOrder)
+			tc.mutate(mainCopy, refCopy)
+			if err := compareOverlayPlacedOrders(mainCopy, refCopy, idMap); err == nil {
+				t.Fatal("invalid placed order was accepted")
+			}
+		})
+	}
+	badMap := map[NodeID]NodeID{parent.id: idMap[child.id], child.id: idMap[parent.id]}
+	if err := compareOverlayPlacedOrders(mainTree, refTree, badMap); err == nil {
+		t.Fatal("mapped placed-order drift was accepted")
+	}
+
+	t.Run("full comparison error propagation", func(t *testing.T) {
+		main := newTreeStore(NewApp())
+		ref := newTreeStore(NewApp())
+		main.ids.dirty = false
+		ref.ids.dirty = false
+		main.overlayPlacedOrder = []NodeID{1}
+		err := compareTreesAndScenesFull(newFramePipeline(main, nil), newFramePipeline(ref, nil), nil, false, nil, nil, nil, nil, false)
+		if err == nil || !strings.Contains(err.Error(), "overlayPlacedOrder") {
+			t.Fatalf("full placed-order error = %v", err)
+		}
+		main.overlayPlacedOrder = nil
+		ref.verifyHasFocusInput = true
+		ref.verifyFocusInput.startVisible = true
+		err = compareTreesAndScenesFull(newFramePipeline(main, nil), newFramePipeline(ref, nil), nil, false, nil, nil, nil, nil, false)
+		if err == nil || !strings.Contains(err.Error(), "focus plan nextVisible") {
+			t.Fatalf("full focus-plan error = %v", err)
+		}
+	})
+}

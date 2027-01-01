@@ -74,6 +74,55 @@ func TestOverlayActiveHoverZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestOverlayTopPreserveFocusZeroAllocs(t *testing.T) {
+	backgroundRef, preserveRef := NewRef(), NewRef()
+	topPosition, preservePosition := Point{X: 20, Y: 80}, Point{X: 180, Y: 80}
+	clicks := 0
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root: Column(
+			Div().Ref(backgroundRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
+			Overlay(OverlaySpec{Position: &topPosition, Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return Div().Style(NewStyle().Width(80).Height(30).Build())
+			}}),
+			Overlay(OverlaySpec{Position: &preservePosition, PreserveFocus: true, Content: func(*Cx) Element {
+				return Div().Ref(preserveRef).Focusable(true).OnClick(func(*Cx) { clicks++ }).
+					Style(NewStyle().Width(80).Height(30).Build())
+			}}),
+		),
+		Width: 400, Height: 300, Scale: 1, ManualClock: true,
+		VerifyIncremental: false, VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	w := hc.win
+	w.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
+	hc.Frame()
+	tree := w.pipeline.tree
+	preserveNode := tree.arena.resolve(preserveRef.NodeID())
+	at := corePre2BCenter(preserveNode)
+	corePre2BClick(hc, at)
+	if w.focus.nodeID != backgroundRef.NodeID() || clicks != 1 {
+		t.Fatalf("warm preserve click focus=%d clicks=%d", w.focus.nodeID, clicks)
+	}
+	var lifoBuf [maxActiveOverlays]NodeID
+	_ = collectActiveOverlaysLIFO(tree, &lifoBuf)
+	_ = w.input.planOutsideClickDismiss(tree, PointerEvent{Button: PointerButtonPrimary, Position: at}, 0, 1)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		corePre2BClick(hc, at)
+		_ = collectActiveOverlaysLIFO(tree, &lifoBuf)
+		_ = w.input.planOutsideClickDismiss(tree, PointerEvent{Button: PointerButtonPrimary, Position: at}, 0, 1)
+		_ = enclosingActiveTopOverlay(preserveNode)
+		_, _ = focusExclusionSources(preserveNode)
+		_ = nodeEligibleForActivation(tree, preserveNode, activationFocusRef)
+	})
+	if allocs != 0 {
+		t.Fatalf("top/preserve steady paths allocated %v allocs/op, want 0", allocs)
+	}
+	if w.focus.nodeID != backgroundRef.NodeID() {
+		t.Fatalf("preserve steady clicks moved focus to %d", w.focus.nodeID)
+	}
+}
+
 func TestOverlayInteractZeroAllocs(t *testing.T) {
 	itemStyle := NewStyle().Width(100).Height(36).Background(RGB(0x222222)).Build()
 	trigRef, itemRef := NewRef(), NewRef()

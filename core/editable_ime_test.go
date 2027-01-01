@@ -1171,10 +1171,10 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 // fallbackIMELayout queries the key-agnostic main-tree layout projection used
 // when the query cache may not be written.
 func fallbackIMELayout(ec *editableCold, state *TextFieldState, comp *imeComposition, multi bool, env textLayoutEnvSig) (imeQueryLayout, bool) {
-	return mainTreeIMELayout(ec, state, imeQueryLayout{multi: multi, scale: 1, env: env, comp: comp}, nil)
+	return mainTreeIMELayout(ec, ec.frameDocView(), imeQueryLayout{multi: multi, scale: 1, env: env, comp: comp}, nil)
 }
 
-func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
+func TestEditableIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	// 1. Single-line CRLF + clauses inline/heap cap (4/5/<=4) + P2-1 preedit committedScrollX in queryCache.
 	stSL := NewTextFieldState("a\r\nb")
 	stSL.SetSelection(CollapsedSelection(len("a\r\nb")))
@@ -1216,6 +1216,10 @@ func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	hcSL.win.sendPreedit(longP+"!", len(longP)+1)
 	if box, _, _, ok := hcSL.win.imeTextRectRange(len("a\r\nb")+len(longP), len("a\r\nb")+len(longP)+1); !ok || box.W <= 0 {
 		t.Fatalf("P2-1 preedit queryCache rect failed: (%+v, %v)", box, ok)
+	}
+	box, _, _, _ := hcSL.win.imeTextRectRange(len("a\r\nb")+len(longP), len("a\r\nb")+len(longP)+1)
+	if cached, _, _, ok := hcSL.win.imeTextRectRange(len("a\r\nb")+len(longP), len("a\r\nb")+len(longP)+1); !ok || cached != box {
+		t.Fatalf("second preedit query did not reuse queryCache: (%+v, %+v, %v)", box, cached, ok)
 	}
 
 	// P2-4 & P2-5: Table-driven canWriteIMEQueryCache guard matrix covering all forbidden states!
@@ -1298,6 +1302,21 @@ func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	if ql, ok := fallbackIMELayout(ecSL, stSL, nil, false, envSL); !ok || ql.para == nil {
 		t.Fatalf("fallbackIMELayout(single) = (%+v, %v)", ql, ok)
 	}
+	hcSL.win.sendPreedit("", 0)
+	hcSL.Frame()
+	if _, _, _, ok := hcSL.win.imeTextRectRange(stSL.sel.Focus, stSL.sel.Focus); !ok {
+		t.Fatal("collapsed query at the caret failed")
+	}
+	layoutKey := ecSL.layoutKey
+	ecSL.layoutKey.maxWidthPx++
+	hcSL.win.ime.queryCache.clear()
+	hcSL.win.pipeline.producingFrame = true
+	_, _, _, fallbackOK := hcSL.win.imeTextRectRange(0, 1)
+	hcSL.win.pipeline.producingFrame = false
+	ecSL.layoutKey = layoutKey
+	if !fallbackOK || hcSL.win.ime.queryCache.valid {
+		t.Fatalf("key-agnostic fallback failed or wrote cache: ok=%v cached=%v", fallbackOK, hcSL.win.ime.queryCache.valid)
+	}
 
 	// 2. Multi-line soft-wrapped + hard line breaks: hit nextMultiLineBreakEnd (soft line, next para, doc end)
 	//    and fallbackIMELayout (multi + preedit / multi committed).
@@ -1368,6 +1387,14 @@ func TestIMEQueryCacheGuardsScrollFallbackAndD3612Branches(t *testing.T) {
 	}
 	if hit := hcML.win.imeTextIndexAt(-10, -10); hit != -1 {
 		t.Fatalf("TextIndexAt outside = %d, want -1", hit)
+	}
+	hcML.win.sendPreeditWithClauses("XYZ", 0, 3, nil)
+	if _, _, _, ok := hcML.win.imeTextRectRange(0, 1); !ok || !hcML.win.ime.queryCache.valid {
+		t.Fatalf("multi-line preedit did not populate its cloned cache: ok=%v cached=%v", ok, hcML.win.ime.queryCache.valid)
+	}
+	stML.SetText(stML.text + "!")
+	if _, _, _, ok := hcML.win.imeTextRectRange(0, 1); !ok || !hcML.win.ime.queryCache.valid || hcML.win.ime.queryCache.doc != stML.text {
+		t.Fatalf("multi-line document did not populate a fresh cache: ok=%v cache=%+v", ok, hcML.win.ime.queryCache)
 	}
 }
 

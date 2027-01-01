@@ -725,7 +725,7 @@ func (p *framePipeline) syncPlacedEditableScrollMetrics(n *RenderNode, scale flo
 	placedPx := editableWrapWidthPx(contentRect.Width, scale)
 	rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 	blocks := ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
-	docLen := len(ec.state.text)
+	docLen := len(ec.frameDocView().text)
 	if ec.preedit != nil && ec.preedit.blocks != nil {
 		blocks = ec.preedit.blocks
 		docLen = len(ec.preedit.doc)

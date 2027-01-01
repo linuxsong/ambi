@@ -2236,10 +2236,11 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 	sc := n.scrollCold()
 	scale := normalizeScale(p.tree.presentedScale)
 	padBox, contentRect, pad := editablePaddingAndContentRect(n)
+	v := ec.frameDocView()
 	comp := p.activeIMEView(n)
 	preeditActive := comp.active && ec.preedit != nil && ec.preedit.blocks != nil
 	var caretTop, caretBottom float32
-	if ec.state.text == "" && !preeditActive {
+	if v.text == "" && !preeditActive {
 		caretTop = 0
 		caretBottom = ec.logicalLineHeight(p.fonts, scale, n.effectiveLayoutDir() == LayoutDirectionRightToLeft, p.textLayoutEnv(ec.textScaleFixed))
 	} else {
@@ -2248,12 +2249,12 @@ func (p *framePipeline) executeEditableCaretReveal(st *presentRestartState, n *R
 		var caretAff text.Affinity
 		if preeditActive {
 			blocks = ec.preedit.blocks
-			caretOff, caretAff = imeCaretAnchorView(ec.state, comp)
+			caretOff, caretAff = imeCaretAnchorView(v, comp)
 		} else {
 			placedPx := editableWrapWidthPx(contentRect.Width, scale)
 			rtl := n.effectiveLayoutDir() == LayoutDirectionRightToLeft
 			blocks = ec.ensureMultiLineLayout(p.fonts, placedPx, scale, rtl, p.textLayoutEnv(ec.textScaleFixed))
-			caretOff, caretAff = ec.state.sel.Focus, ec.state.affinity
+			caretOff, caretAff = v.sel.Focus, v.aff
 		}
 		if blocks == nil {
 			return false

@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -292,6 +293,10 @@ type TextFieldState struct {
 	lastCanUndo bool
 	lastCanRedo bool
 	inMutation  bool
+
+	historyClearRev  uint64 // Public clears survive a rejected strict edit.
+	coalesceBreakRev uint64 // Explicit merge barriers survive rollback.
+	selMutationRev   uint64
 }
 
 // NewTextFieldState constructs an unbound TextFieldState initialized with initial.
@@ -337,18 +342,68 @@ func (s *TextFieldState) checkMutationAllowed(op string) {
 }
 
 func (s *TextFieldState) findHostWindow() *Window {
+	w, _, _ := s.findLiveHost()
+	return w
+}
+
+func (s *TextFieldState) findLiveHost() (*Window, NodeID, *RenderNode) {
 	if s == nil || s.ownerApp == nil {
-		return nil
+		return nil, 0, nil
 	}
 	for _, w := range s.ownerApp.windows {
 		if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 			continue
 		}
-		if _, ok := w.pipeline.tree.textFieldHosts[s]; ok {
-			return w
+		if nodeID, n, ok := w.pipeline.tree.hostsLiveTextFieldState(s); ok {
+			return w, nodeID, n
 		}
 	}
-	return nil
+	return nil, 0, nil
+}
+
+func (s *TextFieldState) withStrictPublicMutation(isHistoryOp bool, commit func() bool) bool {
+	w, nodeID, n := s.findLiveHost()
+	if n == nil {
+		return commit()
+	}
+	ec := n.editableCold()
+	if ec == nil || ec.spec.Controlled.Mode != ControlledTextStrict {
+		return commit()
+	}
+	prevRev := s.textRev
+	if b := &ec.strictBase; b.active && b.state == s {
+		committed := commit()
+		if s.textRev != prevRev {
+			b.historyOnly = b.historyOnly && isHistoryOp
+			b.historyPostRev = s.textRev
+			if s.selMutationRev == b.postSelMutationRev {
+				b.postEditSel, b.postEditAff = s.sel, s.affinity
+			}
+		}
+		return committed
+	}
+	edit := &w.focus.activeEdit
+	snap := strictFrameBaseline{
+		state: s, baseText: s.text, baseSel: s.sel, baseAff: s.affinity,
+		baseUndo: slices.Clone(s.undo), baseRedo: slices.Clone(s.redo),
+		baseUndoBytes: s.undoBytes, baseRedoBytes: s.redoBytes, baseLastMerge: s.lastMerge,
+		prevEditedSinceFocus: edit.nodeID == nodeID && edit.state == s && edit.editedSinceFocus,
+		baseHistoryClearRev:  s.historyClearRev,
+		postCoalesceBreakRev: s.coalesceBreakRev,
+		historyOnly:          isHistoryOp,
+	}
+	committed := commit()
+	if !committed || s.textRev == prevRev {
+		return committed
+	}
+	snap.active = true
+	snap.postEditSel, snap.postEditAff = s.sel, s.affinity
+	snap.postSelMutationRev = s.selMutationRev
+	if isHistoryOp {
+		snap.historyPostRev = s.textRev
+	}
+	ec.strictBase = snap
+	return true
 }
 
 func (s *TextFieldState) reportTextError(err error) {
@@ -448,7 +503,10 @@ func (s *TextFieldState) SetText(value string) {
 	}
 	prevRev, prevSel := s.textRev, s.sel
 	nextSel := clampAndSnapSelection(value, s.sel)
-	s.commitChange(value, nextSel, editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(value, nextSel, editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -488,6 +546,7 @@ func (s *TextFieldState) bumpPasteEditRev() {
 // updates (shared by SetSelection and Window.applyEditableSelection), ensuring
 // any selection change increments pasteEditRev to invalidate in-flight pastes.
 func (s *TextFieldState) setSelectionInternal(nextSel TextSelection, nextAff text.Affinity) (selChanged bool) {
+	s.selMutationRev++
 	s.breakUndoCoalescing()
 	selChanged = nextSel != s.sel
 	affChanged := nextAff != s.affinity
@@ -521,7 +580,10 @@ func (s *TextFieldState) Replace(r TextRange, replacement string) {
 	prevRev, prevSel := s.textRev, s.sel
 	next := s.text[:r.Start] + replacement + s.text[r.End:]
 	caret := snapToGraphemeBoundary(next, r.Start+len(replacement))
-	s.commitChange(next, CollapsedSelection(caret), editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(next, CollapsedSelection(caret), editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -557,7 +619,10 @@ func (s *TextFieldState) Edit(fn func(b *TextEditBuffer)) {
 		return
 	}
 	prevRev, prevSel := s.textRev, s.sel
-	s.commitChange(buf.text, buf.sel, editMergeNone)
+	s.withStrictPublicMutation(false, func() bool {
+		changed, _ := s.commitChange(buf.text, buf.sel, editMergeNone)
+		return changed
+	})
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 }
 
@@ -568,7 +633,7 @@ func (s *TextFieldState) Undo() bool {
 	}
 	s.checkMutationAllowed("TextFieldState.Undo")
 	prevRev, prevSel := s.textRev, s.sel
-	ok := s.undoInternal()
+	ok := s.withStrictPublicMutation(true, s.undoInternal)
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 	return ok
 }
@@ -587,7 +652,7 @@ func (s *TextFieldState) undoInternal() bool {
 	s.undoBytes -= entry.cost
 	s.redo = append(s.redo, entry)
 	s.redoBytes += entry.cost
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 
 	newLen := entry.newBytes.Len()
 	oldStr := entry.oldBytes.String()
@@ -603,7 +668,7 @@ func (s *TextFieldState) Redo() bool {
 	}
 	s.checkMutationAllowed("TextFieldState.Redo")
 	prevRev, prevSel := s.textRev, s.sel
-	ok := s.redoInternal()
+	ok := s.withStrictPublicMutation(true, s.redoInternal)
 	s.onProgrammaticMutationKind(s.textRev != prevRev, s.sel != prevSel)
 	return ok
 }
@@ -622,7 +687,7 @@ func (s *TextFieldState) redoInternal() bool {
 	s.redoBytes -= entry.cost
 	s.undo = append(s.undo, entry)
 	s.undoBytes += entry.cost
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 
 	oldLen := entry.oldBytes.Len()
 	newStr := entry.newBytes.String()
@@ -637,6 +702,7 @@ func (s *TextFieldState) ClearHistory() {
 		panic(errNilTextFieldState)
 	}
 	s.checkMutationAllowed("TextFieldState.ClearHistory")
+	s.historyClearRev++
 	s.clearHistoryStacks()
 	if s.syncHistoryFlip() {
 		s.notifyDeps(false, false, true)
@@ -650,12 +716,13 @@ func (s *TextFieldState) clearHistoryStacks() {
 	s.redo = nil
 	s.undoBytes = 0
 	s.redoBytes = 0
-	s.lastMerge = editMergeNone
+	s.breakUndoCoalescing()
 }
 
 func (s *TextFieldState) breakUndoCoalescing() {
 	if s != nil {
 		s.lastMerge = editMergeNone
+		s.coalesceBreakRev++
 	}
 }
 
@@ -731,7 +798,7 @@ func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextS
 		s.recordDiff(start, oldEnd, newEnd)
 		s.pushUndo(start, oldText[start:oldEnd], nextText[start:newEnd], oldSel, nextSel, oldAff, text.AffinityStrong, merge)
 	} else {
-		s.lastMerge = editMergeNone
+		s.breakUndoCoalescing()
 	}
 	if bumpPasteRev && (textChanged || selChanged) {
 		s.bumpPasteEditRev()
@@ -739,6 +806,45 @@ func (s *TextFieldState) commitChangeWithPasteRev(nextText string, nextSel TextS
 	histFlipped := s.syncHistoryFlip()
 	s.notifyDeps(textChanged, selChanged || affChanged, histFlipped)
 	return textChanged, selChanged
+}
+
+// commitControlledProjection publishes a verified frame without running input
+// filters or edit callbacks. History tracks visible edits, while the diff ring
+// tracks every actual change to the backing document.
+func (s *TextFieldState) commitControlledProjection(proj editableFrameProjection, base *strictFrameBaseline, textSub, selSub *nodeSubscriber) (textMutated, selMutated bool) {
+	textMutated, selMutated = proj.changesText(), proj.changesSel()
+	oldSel := s.sel
+	var start, oldEnd, newEnd int
+	if textMutated {
+		start, oldEnd, newEnd = computeTextDiff(s.text, proj.text)
+		s.recordDiff(start, oldEnd, newEnd)
+	}
+	switch proj.kind {
+	case controlledProjStrictClear:
+		s.clearHistoryStacks()
+	case controlledProjStrictRevert:
+		s.undo, s.redo = slices.Clone(base.baseUndo), slices.Clone(base.baseRedo)
+		s.undoBytes, s.redoBytes = base.baseUndoBytes, base.baseRedoBytes
+		if s.coalesceBreakRev == base.postCoalesceBreakRev && base.baseLastMerge != editMergeNone {
+			s.lastMerge = base.baseLastMerge
+		} else {
+			s.breakUndoCoalescing()
+		}
+	case controlledProjStrictRewrite:
+		s.undo, s.undoBytes = slices.Clone(base.baseUndo), base.baseUndoBytes
+		start, oldEnd, newEnd = computeTextDiff(base.baseText, proj.text)
+		s.pushUndo(start, base.baseText[start:oldEnd], proj.text[start:newEnd], base.baseSel, proj.sel, base.baseAff, proj.aff, editMergeNone)
+	case controlledProjSync:
+		s.pushUndo(start, s.text[start:oldEnd], proj.text[start:newEnd], oldSel, proj.sel, s.affinity, proj.aff, editMergeNone)
+	default:
+		// Initial text has no user-visible predecessor.
+	}
+	s.text, s.sel, s.affinity = proj.text, proj.sel, proj.aff
+	if textMutated || proj.sel != oldSel {
+		s.bumpPasteEditRev()
+	}
+	s.notifyDepsExcluding(textMutated, selMutated, s.syncHistoryFlip(), textSub, selSub)
+	return textMutated, selMutated
 }
 
 func (s *TextFieldState) pushUndo(start int, oldSeg, newSeg string, oldSel, newSel TextSelection, oldAff, newAff text.Affinity, merge editMergeKind) {
@@ -769,7 +875,11 @@ func (s *TextFieldState) pushUndo(start int, oldSeg, newSeg string, oldSel, newS
 	}
 	s.undo = append(s.undo, entry)
 	s.undoBytes += cost
-	s.lastMerge = merge
+	if merge == editMergeNone {
+		s.breakUndoCoalescing()
+	} else {
+		s.lastMerge = merge
+	}
 	s.evictUndoBudget()
 }
 
@@ -836,6 +946,12 @@ func (s *TextFieldState) evictUndoBudget() {
 }
 
 func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
+	s.notifyDepsExcluding(textChanged, selChanged, histFlipped, nil, nil)
+}
+
+// The host has already rendered its projection. Other readers still need
+// invalidation, including those observing changes to undo availability.
+func (s *TextFieldState) notifyDepsExcluding(textChanged, selChanged, histFlipped bool, textSub, selSub *nodeSubscriber) {
 	if textChanged {
 		s.textDep.src.version++
 	}
@@ -861,8 +977,8 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 		return
 	}
 	// Fast zero-allocation path when only inline nodeSubscribers are attached.
-	tFast := tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnly()
-	sFast := sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnly()
+	tFast := tLen == 0 || s.textDep.src.subs.notifyNodeSubsOnlyExcluding(textSub)
+	sFast := sLen == 0 || s.selDep.src.subs.notifyNodeSubsOnlyExcluding(selSub)
 	if hLen == 0 && tFast && sFast {
 		return
 	}
@@ -874,10 +990,10 @@ func (s *TextFieldState) notifyDeps(textChanged, selChanged, histFlipped bool) {
 		}
 	}()
 	if !tFast {
-		s.textDep.src.subs.notify(&pass, true)
+		s.textDep.src.subs.notifyExcluding(&pass, true, textSub)
 	}
 	if !sFast {
-		s.selDep.src.subs.notify(&pass, true)
+		s.selDep.src.subs.notifyExcluding(&pass, true, selSub)
 	}
 	if hLen > 0 {
 		s.historyDep.src.subs.notify(&pass, true)

@@ -32,8 +32,15 @@ type externalDecodePlan struct {
 	width             int
 	height            int
 	ignoreOrientation bool
-	allowSwapped      bool
-	patchOps          []PatchOp
+	// allowSwapped accepts decoded dimensions with width and height exchanged.
+	// requireSwapped additionally rejects the unswapped size: every EXIF
+	// orientation the browser must apply is a 90-degree rotation (5..8).
+	allowSwapped   bool
+	requireSwapped bool
+	// preserveOrientation tells the Worker that dropping imageOrientation
+	// would upload an unrotated bitmap, so an unsupported option must fall back.
+	preserveOrientation bool
+	patchOps            []PatchOp
 }
 
 func prepareExternalDecode(data []byte, opts ExternalDecodeOptions) (externalDecodePlan, error) {
@@ -51,7 +58,7 @@ func prepareExternalDecode(data []byte, opts ExternalDecodeOptions) (externalDec
 		return externalDecodePlan{}, image.ErrFormat
 	}
 	parsedFormat, width, height, err := imagepolicy.ParseHeaderDimensions(data)
-	if errors.Is(err, imagepolicy.ErrUnsupportedContainer) {
+	if errors.Is(err, imagepolicy.ErrMalformedContainer) || errors.Is(err, imagepolicy.ErrUnsupportedContainer) {
 		return externalDecodePlan{}, fmt.Errorf("%w: %w", ErrFallbackCPU, err)
 	}
 	if err != nil {
@@ -70,24 +77,35 @@ func prepareExternalDecode(data []byte, opts ExternalDecodeOptions) (externalDec
 	if err != nil {
 		return externalDecodePlan{}, err
 	}
-	allowSwapped := format == imagepolicy.FormatJPEG && !opts.IgnoreOrientation && jpegSwapsDimensions(data, patchPlan)
+	honorJPEGOrientation := format == imagepolicy.FormatJPEG && !opts.IgnoreOrientation
+	anySwap, allSwap := false, false
+	if honorJPEGOrientation {
+		anySwap, allSwap = jpegOrientationSwaps(data, patchPlan)
+	}
+	preserveOrientation := honorJPEGOrientation && len(patchPlan.Ops) > 0
 	neutralize := format != imagepolicy.FormatJPEG || opts.IgnoreOrientation
 	if !neutralize {
 		patchPlan.Ops = nil
 		patchPlan.OutputLen = patchPlan.InputLen
 	}
 	return externalDecodePlan{
-		format:            format,
-		mime:              externalImageMIME(format),
-		width:             width,
-		height:            height,
-		ignoreOrientation: opts.IgnoreOrientation,
-		allowSwapped:      allowSwapped,
-		patchOps:          externalPatchOps(patchPlan),
+		format:              format,
+		mime:                externalImageMIME(format),
+		width:               width,
+		height:              height,
+		ignoreOrientation:   opts.IgnoreOrientation,
+		allowSwapped:        anySwap,
+		requireSwapped:      allSwap,
+		preserveOrientation: preserveOrientation,
+		patchOps:            externalPatchOps(patchPlan),
 	}, nil
 }
 
-func jpegSwapsDimensions(data []byte, plan imagepolicy.PatchPlan) bool {
+// jpegOrientationSwaps reports whether any, and whether every, EXIF
+// orientation the plan would neutralize is a 90-degree rotation (values 5..8)
+// that exchanges width and height. Neither is true for an empty plan.
+func jpegOrientationSwaps(data []byte, plan imagepolicy.PatchPlan) (anySwap, allSwap bool) {
+	total, swapped := 0, 0
 	for _, op := range plan.Ops {
 		if op.End-op.Start != 2 || len(op.Replacement) != 2 || op.End > uint64(len(data)) {
 			continue
@@ -96,11 +114,12 @@ func jpegSwapsDimensions(data []byte, plan imagepolicy.PatchPlan) bool {
 		if op.Replacement[0] == 1 {
 			value = uint16(data[op.Start+1])<<8 | uint16(data[op.Start])
 		}
+		total++
 		if value >= 5 && value <= 8 {
-			return true
+			swapped++
 		}
 	}
-	return false
+	return swapped > 0, total > 0 && swapped == total
 }
 
 func externalImageMIME(format imagepolicy.Format) string {
@@ -129,12 +148,19 @@ func externalPatchOps(plan imagepolicy.PatchPlan) []PatchOp {
 	return ops
 }
 
+// validateDecodedDimensions checks the decoded bitmap size against the header.
+// allowSwapped already covers requireSwapped, which only removes the unswapped
+// size from the accepted set.
 func (p externalDecodePlan) validateDecodedDimensions(width, height int) error {
-	if width == p.width && height == p.height {
+	same := width == p.width && height == p.height
+	swapped := width == p.height && height == p.width
+	if (same && !p.requireSwapped) || (swapped && p.allowSwapped) {
 		return nil
 	}
-	if p.allowSwapped && width == p.height && height == p.width {
-		return nil
+	err := fmt.Errorf("%w: decoded dimensions %dx%d do not match header dimensions %dx%d", image.ErrFormat, width, height, p.width, p.height)
+	if same && p.requireSwapped {
+		// The browser ignored a rotating EXIF orientation instead of applying it.
+		return fmt.Errorf("%w: browser did not apply EXIF orientation: %w", ErrFallbackCPU, err)
 	}
-	return fmt.Errorf("%w: decoded dimensions %dx%d do not match header dimensions %dx%d", image.ErrFormat, width, height, p.width, p.height)
+	return err
 }

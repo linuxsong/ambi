@@ -708,7 +708,7 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/scene" ||
 				imp == modPrefix+"/internal/swrender" ||
-				imp == modPrefix+"/internal/imagepolicy"
+				(isImageSmoke && imp == modPrefix+"/internal/imagepolicy")
 		}, rule)
 	}
 	if inWebPlat {
@@ -748,10 +748,10 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	if !inBrowser && !isSmoke && !isAmbiWeb && !isWebPlatSmoke {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser")
+		}, "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke may import gpu/browser")
 		c.forbidTestImports(p, func(imp string) bool {
 			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
+		}, "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
 	}
 	if !inWebPlat && !isAmbiWeb && !isWebPlatSmoke && !isWebGlyphSmoke {
 		c.forbidImports(p, func(imp string) bool {
@@ -1028,6 +1028,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	isTextRoot := ip == modPrefix+"/internal/text"
 	inText := matchesTree(ip, modPrefix+"/internal/text")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isImageSmoke := ip == modPrefix+"/internal/cmd/web-image-smoke"
 	isWebGlyphSmoke := ip == modPrefix+"/internal/cmd/web-glyph-smoke"
 
 	if ip == sha256Pkg {
@@ -1059,6 +1060,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
 		matchesTree(ip, modPrefix+"/internal/platform/web") ||
 		isSmoke ||
+		isImageSmoke ||
 		isWebGlyphSmoke ||
 		ip == modPrefix+"/internal/cmd/web-platform-smoke") {
 		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js browser/web packages must not depend on crypto/sha256 or crypto/fips140")

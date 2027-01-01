@@ -12,6 +12,7 @@ import (
 	"image/gif"
 	"image/jpeg"
 	"image/png"
+	"math"
 )
 
 type lsbWriter struct {
@@ -51,15 +52,26 @@ func exifTIFF(orientation uint16) []byte {
 	return b
 }
 
-func twoColorJPEG(orientation uint16) ([]byte, error) {
+// Quadrant colors of the asymmetric JPEG fixture. Four distinct colors in a
+// 2x2 layout make each of the eight D4 orientations produce a different
+// arrangement, including the pairs {1,4}, {2,3}, {5,6} and {7,8} that a
+// two-color fixture cannot tell apart.
+var (
+	quadRed    = color.RGBA{R: 255, A: 255}
+	quadGreen  = color.RGBA{G: 255, A: 255}
+	quadBlue   = color.RGBA{B: 255, A: 255}
+	quadYellow = color.RGBA{R: 255, G: 255, A: 255}
+)
+
+// fourColorJPEG returns an 8x4 JPEG whose top-left, top-right, bottom-left and
+// bottom-right 4x2 quadrants are red, green, blue and yellow, with an EXIF
+// orientation tag.
+func fourColorJPEG(orientation uint16) ([]byte, error) {
+	quadrants := [2][2]color.RGBA{{quadRed, quadGreen}, {quadBlue, quadYellow}}
 	img := image.NewRGBA(image.Rect(0, 0, 8, 4))
 	for y := range 4 {
 		for x := range 8 {
-			if x < 4 {
-				img.SetRGBA(x, y, color.RGBA{R: 255, A: 255})
-			} else {
-				img.SetRGBA(x, y, color.RGBA{B: 255, A: 255})
-			}
+			img.SetRGBA(x, y, quadrants[y/2][x/4])
 		}
 	}
 	var encoded bytes.Buffer
@@ -229,26 +241,111 @@ func be16(b *bytes.Buffer, v uint16) {
 	b.Write(raw[:])
 }
 
-func xyzTag(x, y, z float64) []byte {
+// s15Fixed16 encodes v as an ICC s15Fixed16Number, which is signed.
+func s15Fixed16(v float64) uint32 {
+	return uint32(int32(math.Round(v * 65536)))
+}
+
+func xyzTag(v [3]float64) []byte {
 	b := new(bytes.Buffer)
 	b.WriteString("XYZ \x00\x00\x00\x00")
-	for _, v := range []float64{x, y, z} {
-		be32(b, uint32(v*65536+0.5))
+	for _, c := range v {
+		be32(b, s15Fixed16(c))
 	}
 	return b.Bytes()
 }
 
-func iccTextTag(kind, text string) []byte {
+// chadTag encodes a 3x3 chromatic adaptation matrix as sf32 (row-major).
+func chadTag(m [3][3]float64) []byte {
 	b := new(bytes.Buffer)
-	b.WriteString(kind)
-	be32(b, 0)
-	if kind == "desc" {
-		be32(b, uint32(len(text)+1))
+	b.WriteString("sf32\x00\x00\x00\x00")
+	for _, row := range m {
+		for _, v := range row {
+			be32(b, s15Fixed16(v))
+		}
 	}
-	b.WriteString(text)
-	b.WriteByte(0)
-	if kind == "desc" {
-		b.Write(make([]byte, 67))
+	return b.Bytes()
+}
+
+var (
+	// Media white points (CIE XYZ, Y=1) for D65 and the ICC PCS illuminant D50.
+	whiteD65 = [3]float64{0.95045593, 1, 1.08905775}
+	whiteD50 = [3]float64{0.96420288, 1, 0.82490540}
+
+	// Display P3 colorants relative to D65; columns are the red, green and
+	// blue primaries.
+	displayP3D65 = [3][3]float64{
+		{0.4865709, 0.2656677, 0.1982173},
+		{0.2289746, 0.6917385, 0.0792869},
+		{0.0000000, 0.0451134, 1.0439444},
+	}
+
+	bradford = [3][3]float64{
+		{0.8951, 0.2664, -0.1614},
+		{-0.7502, 1.7135, 0.0367},
+		{0.0389, -0.0685, 1.0296},
+	}
+	bradfordInverse = [3][3]float64{
+		{0.9869929, -0.1470543, 0.1599627},
+		{0.4323053, 0.5183603, 0.0492912},
+		{-0.0085287, 0.0400428, 0.9684867},
+	}
+)
+
+func mat3Mul(a, b [3][3]float64) (out [3][3]float64) {
+	for i := range 3 {
+		for j := range 3 {
+			for k := range 3 {
+				out[i][j] += a[i][k] * b[k][j]
+			}
+		}
+	}
+	return out
+}
+
+func mat3Vec(m [3][3]float64, v [3]float64) (out [3]float64) {
+	for i := range 3 {
+		for k := range 3 {
+			out[i] += m[i][k] * v[k]
+		}
+	}
+	return out
+}
+
+// bradfordD65ToD50 returns the Bradford chromatic adaptation matrix that maps
+// XYZ relative to D65 to XYZ relative to the ICC PCS illuminant D50.
+func bradfordD65ToD50() [3][3]float64 {
+	src, dst := mat3Vec(bradford, whiteD65), mat3Vec(bradford, whiteD50)
+	var scale [3][3]float64
+	for i := range 3 {
+		scale[i][i] = dst[i] / src[i]
+	}
+	return mat3Mul(bradfordInverse, mat3Mul(scale, bradford))
+}
+
+// displayP3ColorantsD50 returns the red, green and blue colorants adapted to D50.
+func displayP3ColorantsD50() (colorants [3][3]float64) {
+	adapt := bradfordD65ToD50()
+	for channel := range 3 {
+		column := [3]float64{displayP3D65[0][channel], displayP3D65[1][channel], displayP3D65[2][channel]}
+		colorants[channel] = mat3Vec(adapt, column)
+	}
+	return colorants
+}
+
+// iccTextTag encodes text as a multiLocalizedUnicodeType ('mluc') tag with a
+// single en-US record, as ICC v4 requires for description and copyright.
+func iccTextTag(text string) []byte {
+	b := new(bytes.Buffer)
+	b.WriteString("mluc")
+	be32(b, 0)
+	be32(b, 1)
+	be32(b, 12)
+	b.WriteString("enUS")
+	be32(b, uint32(2*len(text)))
+	be32(b, 28)
+	for _, r := range text {
+		be16(b, uint16(r))
 	}
 	return b.Bytes()
 }
@@ -256,25 +353,30 @@ func iccTextTag(kind, text string) []byte {
 func iccTRCTag() []byte {
 	b := new(bytes.Buffer)
 	b.WriteString("para\x00\x00\x00\x00")
+	// Function type 3 carries exactly five parameters g, a, b, c and d
+	// (32 bytes in total): Y = (aX+b)^g for X >= d, else Y = cX.
 	b.Write([]byte{0, 3, 0, 0})
-	values := []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045, 0, 0}
+	values := []float64{2.4, 1 / 1.055, 0.055 / 1.055, 1 / 12.92, 0.04045}
 	for _, v := range values {
-		be32(b, uint32(v*65536+0.5))
+		be32(b, s15Fixed16(v))
 	}
 	return b.Bytes()
 }
 
 func displayP3ICC() []byte {
+	colorants := displayP3ColorantsD50()
 	tags := []struct {
 		name string
 		data []byte
 	}{
-		{"desc", iccTextTag("desc", "Display P3")},
-		{"cprt", iccTextTag("text", "Generated for Ambi smoke")},
-		{"wtpt", xyzTag(0.950455927, 1, 1.089057751)},
-		{"rXYZ", xyzTag(0.486570949, 0.228974564, 0)},
-		{"gXYZ", xyzTag(0.265667693, 0.691738522, 0.045113382)},
-		{"bXYZ", xyzTag(0.198217285, 0.079286914, 1.043944369)},
+		{"desc", iccTextTag("Display P3")},
+		{"cprt", iccTextTag("Generated for Ambi smoke")},
+		// v4 media white is the real (D65) white; chad maps it to the PCS D50.
+		{"wtpt", xyzTag(whiteD65)},
+		{"chad", chadTag(bradfordD65ToD50())},
+		{"rXYZ", xyzTag(colorants[0])},
+		{"gXYZ", xyzTag(colorants[1])},
+		{"bXYZ", xyzTag(colorants[2])},
 		{"rTRC", iccTRCTag()},
 		{"gTRC", iccTRCTag()},
 		{"bTRC", iccTRCTag()},
@@ -295,7 +397,7 @@ func displayP3ICC() []byte {
 	out := new(bytes.Buffer)
 	be32(out, uint32(offset))
 	out.WriteString("ambi")
-	be32(out, 0x02400000)
+	be32(out, 0x04000000)
 	out.WriteString("mntrRGB XYZ ")
 	for _, v := range []uint16{2027, 1, 1, 0, 0, 0} {
 		be16(out, v)

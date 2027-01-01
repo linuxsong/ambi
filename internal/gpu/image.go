@@ -289,9 +289,7 @@ func (c *Context) evictImage(e *imageEntry) {
 // the queue retains it until the work completes.
 func (c *Context) ReleaseImages(keys []uint64) {
 	for _, key := range keys {
-		for e := c.cache.entries[key]; e != nil; e = c.cache.entries[key] {
-			c.evictImage(e)
-		}
+		c.evictWholeKey(key)
 		c.releaseTiledKey(key)
 	}
 }

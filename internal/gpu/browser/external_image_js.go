@@ -35,6 +35,7 @@ func (d *Device) DecodeExternalBitmap(ctx context.Context, data []byte, opts Ext
 	ops := externalPatchOpsJS(plan.patchOps)
 	jsOpts := js.Global().Get("Object").New()
 	jsOpts.Set("ignoreOrientation", opts.IgnoreOrientation)
+	jsOpts.Set("preserveOrientation", plan.preserveOrientation)
 	dataPtr := uintptr(unsafe.Pointer(unsafe.SliceData(data)))
 	d.decodeCalls.Add(1)
 	d.exec.Call("decodeExternalBitmap", reqID, dataPtr, len(data), ops, plan.mime, jsOpts)
@@ -47,7 +48,7 @@ func (d *Device) DecodeExternalBitmap(ctx context.Context, data []byte, opts Ext
 	}
 	select {
 	case res := <-ch:
-		return d.finishExternalDecode(plan, res)
+		return d.finishExternalDecode(reqID, plan, res)
 	case <-doneCh:
 		d.removeAsync(reqID)
 		d.callSafe("cancelDecodeBitmap", reqID)
@@ -94,9 +95,12 @@ func externalPatchOpsJS(ops []PatchOp) js.Value {
 	return array
 }
 
-func (d *Device) finishExternalDecode(plan externalDecodePlan, res asyncResult) (webgpu.ExternalBitmapInfo, error) {
+func (d *Device) finishExternalDecode(reqID uint64, plan externalDecodePlan, res asyncResult) (webgpu.ExternalBitmapInfo, error) {
 	if !res.ok {
 		if res.err != nil {
+			// A Go-side fault (recordFault) resolved the request before JS did:
+			// cancel it so a late-arriving bitmap is closed instead of leaked.
+			d.callSafe("cancelDecodeBitmap", reqID)
 			return webgpu.ExternalBitmapInfo{}, res.err
 		}
 		return webgpu.ExternalBitmapInfo{}, parseExternalDecodeError(res.payload)
@@ -115,6 +119,12 @@ func (d *Device) finishExternalDecode(plan externalDecodePlan, res asyncResult) 
 	if err := plan.validateDecodedDimensions(int(info.Width), int(info.Height)); err != nil {
 		d.ReleaseExternalBitmap(info.Bitmap)
 		return webgpu.ExternalBitmapInfo{}, err
+	}
+	// The result may have sat in the channel while Close or recordFault ran;
+	// never hand out a handle the executor already closed.
+	if !d.openAndOK() {
+		d.ReleaseExternalBitmap(info.Bitmap)
+		return webgpu.ExternalBitmapInfo{}, d.closedOrFaultErr()
 	}
 	return info, nil
 }
@@ -153,6 +163,9 @@ func (d *Device) UploadExternalBitmap(src webgpu.ExternalBitmapCopy, dst webgpu.
 	if d.enc.hasPending() {
 		if err := d.flush(); err != nil {
 			return err
+		}
+		if !d.openAndOK() {
+			return d.closedOrFaultErr()
 		}
 	}
 	message := d.exec.Call(

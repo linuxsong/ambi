@@ -8,6 +8,7 @@ request accounting, WebGL2 call instrumentation, and Display P3 canvas readout.
 from __future__ import annotations
 
 import argparse
+import base64
 import functools
 import http.server
 import json
@@ -24,6 +25,16 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+ALLOW_SOFTWARE_GPU = os.environ.get("AMBI_WEB_ALLOW_SOFTWARE_GPU") == "1"
+
+# Browser family -> engines, so --browsers and AMBI_WEB_BROWSERS (shared with
+# smoke_platform.py) select the same subset as the other web smokes.
+BROWSER_ENGINES = {
+    "chromium": ["chromium-webgpu", "chromium-metal-webgl2", "chromium-swiftshader-webgl2"],
+    "firefox": ["firefox-nightly-webgl2"],
+    "webkit": ["webkit-webgl2"],
+}
+SOURCE_RGB = (128, 64, 32)
 GPU_JS = REPO_ROOT / "internal/gpu/browser/js/gpu_executor.mjs"
 WEBGL2_JS = REPO_ROOT / "internal/gpu/browser/js/webgl2_executor.mjs"
 SHADERS_JS = REPO_ROOT / "internal/gpu/browser/js/webgl2_shaders_gen.mjs"
@@ -197,28 +208,40 @@ def firefox_env(root: Path) -> dict[str, str]:
     return env
 
 
+def launch_chromium(p, args: list[str]):
+    """Launch Chromium, preferring the full channel as smoke_platform.py does."""
+    kwargs = {"headless": True, "args": args}
+    try:
+        return p.chromium.launch(channel="chromium", **kwargs)
+    except Exception as exc:
+        print(f"channel=chromium unavailable ({exc}); falling back to default chromium", flush=True)
+        return p.chromium.launch(**kwargs)
+
+
 def launch(p, engine: str, tmp: Path):
     angle = "metal" if sys.platform == "darwin" else ("d3d11" if sys.platform == "win32" else "vulkan")
+    # Hosts without a hardware adapter opt into SwiftShader, mirroring
+    # smoke_platform.py; the macOS Metal path never needs it.
+    software = ALLOW_SOFTWARE_GPU and sys.platform != "darwin"
+    hardware = ["--use-gl=angle", f"--use-angle={angle}"]
+    swiftshader = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+    common = ["--disable-gpu-shader-disk-cache"]
     if engine == "chromium-webgpu":
-        return p.chromium.launch(headless=True, channel="chromium", args=[
-            "--enable-unsafe-webgpu", "--use-gl=angle", f"--use-angle={angle}",
-            "--disable-gpu-shader-disk-cache",
-        ])
+        return launch_chromium(p, ["--enable-unsafe-webgpu", *(swiftshader if software else hardware), *common])
     if engine == "chromium-metal-webgl2":
-        return p.chromium.launch(headless=True, channel="chromium", args=[
-            "--use-gl=angle", f"--use-angle={angle}", "--disable-gpu-shader-disk-cache",
-        ])
+        return launch_chromium(p, [*(swiftshader if software else hardware), *common])
     if engine == "chromium-swiftshader-webgl2":
-        return p.chromium.launch(headless=True, channel="chromium", args=[
-            "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader",
-            "--disable-gpu-shader-disk-cache",
-        ])
+        return launch_chromium(p, [*swiftshader, *common])
     if engine == "firefox-nightly-webgl2":
-        return p.firefox.launch(headless=True, env=firefox_env(tmp), firefox_user_prefs={
+        prefs = {
             "webgl.force-enabled": True,
             "webgl.enable-webgl2": True,
             "gfx.offscreencanvas.enabled": True,
-        })
+            # Let Firefox parse ICC v4 profiles so the positive control can
+            # observe a tagged-image conversion.
+            "gfx.color_management.enablev4": True,
+        }
+        return p.firefox.launch(headless=True, env=firefox_env(tmp), firefox_user_prefs=prefs)
     if engine == "webkit-webgl2":
         return p.webkit.launch(headless=True)
     raise ValueError(engine)
@@ -237,10 +260,99 @@ def run_page(browser, url: str) -> dict:
           unpack:globalThis.__ambiUnpack, exitCode:globalThis.__ambiExitCode
         })""")
         result["canvasPng"] = page.locator("#c").screenshot(type="png")
+        result["iccControl"] = run_icc_control(page, result["logs"])
     finally:
         page.close()
     result["pageErrors"] = errors
     return result
+
+
+ICC_CONTROL_JS = """async (b64) => {
+  const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+  const blob = new Blob([bytes], {type: "image/png"});
+  const read = async (mode) => {
+    const bitmap = await createImageBitmap(blob, {colorSpaceConversion: mode, premultiplyAlpha: "premultiply"});
+    const canvas = new OffscreenCanvas(2, 2);
+    const ctx = canvas.getContext("2d", {colorSpace: "srgb"});
+    ctx.drawImage(bitmap, 0, 0);
+    const d = ctx.getImageData(0, 0, 1, 1).data;
+    bitmap.close();
+    return [d[0], d[1], d[2], d[3]];
+  };
+  return {none: await read("none"), converted: await read("default")};
+}"""
+
+
+def run_icc_control(page, logs: list[str]) -> dict:
+    """Decode the generated Display P3 PNG with and without color conversion.
+
+    Returns the two sRGB readbacks. The smoke decodes with "none", so this
+    positive control proves the fixture's iCCP chunk really is parsed and
+    would shift the pixels if a converting decode were used.
+    """
+    prefix = "SMOKE_FIXTURE display_p3_png_base64="
+    lines = [line for line in logs if line.startswith(prefix)]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one Display P3 fixture log line, got {len(lines)}")
+    base64.b64decode(lines[0][len(prefix):], validate=True)
+    return page.evaluate(ICC_CONTROL_JS, lines[0][len(prefix):])
+
+
+def srgb_to_linear(v: float) -> float:
+    return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+
+
+def linear_to_srgb(v: float) -> float:
+    return v * 12.92 if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055
+
+
+def convert_rgb(rgb: tuple[int, int, int], matrix: tuple[tuple[float, float, float], ...]) -> tuple[int, ...]:
+    linear = [srgb_to_linear(c / 255) for c in rgb]
+    out = []
+    for row in matrix:
+        value = sum(weight * channel for weight, channel in zip(row, linear))
+        out.append(round(max(0.0, min(1.0, linear_to_srgb(value))) * 255))
+    return tuple(out)
+
+
+# Same matrices as the Go smoke's CPU reference and the fs_image shader.
+P3_TO_SRGB = (
+    (1.22494018, -0.22494018, 0.0),
+    (-0.04205695, 1.04205695, 0.0),
+    (-0.01963755, -0.07863605, 1.09827360),
+)
+SRGB_TO_P3 = (
+    (0.8224622, 0.1775380, 0.0),
+    (0.0331941, 0.9668058, 0.0),
+    (0.0170827, 0.0723974, 0.9105199),
+)
+READOUT_TOLERANCE = 3
+
+
+def expected_readout(engine: str) -> dict:
+    """Expected canvas pixels for the left (sRGB image) and right (P3 image) halves.
+
+    The canvas is configured as Display P3. Chromium and WebKit color-manage
+    the screenshot into sRGB, so the sRGB image reads back unchanged and the P3
+    image reads back as its sRGB equivalent. Firefox screenshots the raw canvas
+    values: the sRGB image appears converted to P3 and the P3 image unchanged.
+    """
+    if engine.startswith("firefox"):
+        return {"srgb_to_p3": convert_rgb(SOURCE_RGB, SRGB_TO_P3), "p3_passthrough": SOURCE_RGB}
+    return {"srgb_to_p3": SOURCE_RGB, "p3_passthrough": convert_rgb(SOURCE_RGB, P3_TO_SRGB)}
+
+
+def assert_icc_control(engine: str, control: dict) -> None:
+    none, converted = control["none"], control["converted"]
+    if any(abs(a - b) > READOUT_TOLERANCE for a, b in zip(none[:3], SOURCE_RGB)) or none[3] != 255:
+        raise AssertionError(f"[{engine}] colorSpaceConversion=none changed the pixels: {none}")
+    shift = max(abs(a - b) for a, b in zip(converted[:3], SOURCE_RGB))
+    if shift <= READOUT_TOLERANCE * 2:
+        raise AssertionError(
+            f"[{engine}] iCCP positive control: colorSpaceConversion=default left {converted} "
+            f"(source {SOURCE_RGB}); the Display P3 profile was not parsed"
+        )
+    print(f"ICC_CONTROL {engine} none={none} converted={converted}", flush=True)
 
 
 def decode_png_rgba(raw: bytes) -> tuple[int, int, bytes]:
@@ -303,11 +415,13 @@ def canvas_readout(engine: str, png_bytes: bytes) -> dict:
     if (width, height) != (64, 32):
         raise AssertionError(f"[{engine}] canvas dimensions={width}x{height}")
     points = {}
+    expected = expected_readout(engine)
     for name, x, y in (("srgb_to_p3", 16, 16), ("p3_passthrough", 48, 16)):
         off = (y * width + x) * 4
         pixel = tuple(rgba[off:off + 4])
-        if pixel[3] != 255 or max(pixel[:3]) == 0:
-            raise AssertionError(f"[{engine}] {name} canvas pixel={pixel}")
+        want = expected[name]
+        if pixel[3] != 255 or any(abs(a - b) > READOUT_TOLERANCE for a, b in zip(pixel[:3], want)):
+            raise AssertionError(f"[{engine}] {name} canvas pixel={pixel}, want {want} +/-{READOUT_TOLERANCE}")
         points[name] = pixel
     print(f"COLOR_SURFACE_READOUT {engine} {json.dumps(points)}", flush=True)
     return points
@@ -321,6 +435,7 @@ def check_result(engine: str, result: dict) -> None:
     if missing:
         raise AssertionError(f"[{engine}] missing markers={missing} logs={result['logs']}")
     canvas_readout(engine, result["canvasPng"])
+    assert_icc_control(engine, result["iccControl"])
     if engine.endswith("webgl2"):
         events = result["unpack"]
         tex = [event for event in events if event["kind"] == "tex"]
@@ -338,9 +453,21 @@ def check_result(engine: str, result: dict) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--engines", default="chromium-webgpu,chromium-metal-webgl2,chromium-swiftshader-webgl2,firefox-nightly-webgl2,webkit-webgl2")
+    parser.add_argument(
+        "--browsers",
+        default=os.environ.get("AMBI_WEB_BROWSERS", "chromium,firefox,webkit"),
+        help="Comma-separated browser families (chromium,firefox,webkit); default honors AMBI_WEB_BROWSERS",
+    )
+    parser.add_argument("--engines", default="", help="Explicit engine list; overrides --browsers")
     args = parser.parse_args()
-    engines = [name.strip() for name in args.engines.split(",") if name.strip()]
+    if args.engines:
+        engines = [name.strip() for name in args.engines.split(",") if name.strip()]
+    else:
+        families = [name.strip().lower() for name in args.browsers.split(",") if name.strip()]
+        unknown = [name for name in families if name not in BROWSER_ENGINES]
+        if unknown or not families:
+            raise SystemExit(f"invalid --browsers={args.browsers!r}; valid values: chromium,firefox,webkit")
+        engines = [engine for family in families for engine in BROWSER_ENGINES[family]]
     with tempfile.TemporaryDirectory(prefix="ambi-webimage-smoke-") as tmp_string:
         tmp = Path(tmp_string)
         wasm = tmp / "smoke.wasm"

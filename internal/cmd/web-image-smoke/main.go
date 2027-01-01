@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -114,9 +115,37 @@ func assertBlueRedPair(img *image.RGBA, vertical, reverse bool) error {
 	return nil
 }
 
+// jpegQuadrants lists the expected top-left, top-right, bottom-left and
+// bottom-right colors of the quadrant JPEG fixture (source layout: red, green /
+// blue, yellow) after each EXIF orientation 1..8 is applied. All eight
+// arrangements differ, so mirrored/rotated pairs such as {1,4}, {2,3}, {5,6}
+// and {7,8} cannot be confused.
+var jpegQuadrants = [9][4]color.RGBA{
+	1: {quadRed, quadGreen, quadBlue, quadYellow},
+	2: {quadGreen, quadRed, quadYellow, quadBlue},
+	3: {quadYellow, quadBlue, quadGreen, quadRed},
+	4: {quadBlue, quadYellow, quadRed, quadGreen},
+	5: {quadRed, quadBlue, quadGreen, quadYellow},
+	6: {quadBlue, quadRed, quadYellow, quadGreen},
+	7: {quadYellow, quadGreen, quadBlue, quadRed},
+	8: {quadGreen, quadYellow, quadRed, quadBlue},
+}
+
+func assertQuadrants(img *image.RGBA, want [4]color.RGBA) error {
+	w, h := img.Bounds().Dx(), img.Bounds().Dy()
+	points := [4]image.Point{{w / 4, h / 4}, {3 * w / 4, h / 4}, {w / 4, 3 * h / 4}, {3 * w / 4, 3 * h / 4}}
+	names := [4]string{"top-left", "top-right", "bottom-left", "bottom-right"}
+	for i, pt := range points {
+		if got := img.RGBAAt(pt.X, pt.Y); !nearRGBA(got, want[i], 48) {
+			return fmt.Errorf("%s quadrant at %v = %+v, want %+v", names[i], pt, got, want[i])
+		}
+	}
+	return nil
+}
+
 func (r *smokeRunner) testJPEGs() error {
 	for orientation := uint16(1); orientation <= 8; orientation++ {
-		data, err := twoColorJPEG(orientation)
+		data, err := fourColorJPEG(orientation)
 		if err != nil {
 			return err
 		}
@@ -125,16 +154,18 @@ func (r *smokeRunner) testJPEGs() error {
 			if err != nil {
 				return fmt.Errorf("JPEG orientation=%d ignore=%v: %w", orientation, ignore, err)
 			}
-			rotated := !ignore && orientation >= 5
+			applied := uint16(1)
+			if !ignore {
+				applied = orientation
+			}
 			wantW, wantH := uint32(8), uint32(4)
-			if rotated {
+			if applied >= 5 {
 				wantW, wantH = wantH, wantW
 			}
 			if bitmap.Width != wantW || bitmap.Height != wantH {
 				return fmt.Errorf("JPEG orientation=%d ignore=%v dimensions=%dx%d, want %dx%d", orientation, ignore, bitmap.Width, bitmap.Height, wantW, wantH)
 			}
-			reverse := !ignore && (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8)
-			if err := assertBlueRedPair(img, rotated, reverse); err != nil {
+			if err := assertQuadrants(img, jpegQuadrants[applied]); err != nil {
 				return fmt.Errorf("JPEG orientation=%d ignore=%v: %w", orientation, ignore, err)
 			}
 		}
@@ -439,13 +470,17 @@ func (r *smokeRunner) testColorSpace() error {
 	if err != nil {
 		return err
 	}
+	// The host harness decodes this fixture with colorSpaceConversion
+	// "default" as a positive control: the iCCP profile must really shift
+	// (128,64,32), otherwise the "none" path above would pass vacuously.
+	fmt.Printf("SMOKE_FIXTURE display_p3_png_base64=%s\n", base64.StdEncoding.EncodeToString(p3Data))
 	img, _, err := r.renderEncoded(p3Data, browser.ExternalDecodeOptions{}, scene.ColorSpaceDisplayP3)
 	if err != nil {
 		return err
 	}
 	got := img.RGBAAt(8, 8)
 	if !nearRGBA(got, want, 3) {
-		return fmt.Errorf("Display P3 iCCP readback=%+v, want %+v (+/-3)", got, want)
+		return fmt.Errorf("display P3 iCCP readback=%+v, want %+v (+/-3)", got, want)
 	}
 
 	srgbData, err := solidColorPNG(source)
@@ -487,12 +522,51 @@ func (r *smokeRunner) testColorSpace() error {
 }
 
 func malformedEXIFJPEG() ([]byte, error) {
-	data, err := twoColorJPEG(6)
+	data, err := fourColorJPEG(6)
 	if err != nil {
 		return nil, err
 	}
 	copy(data[12:16], "BAD!")
 	return data, nil
+}
+
+// testInFlightCancel cancels a decode that is already inside the Worker. Go on
+// js/wasm is single-threaded and only hands control to the JS event loop once
+// every goroutine is blocked, so the goroutine started below always runs its
+// cancel before the decode result can be delivered: the select inside
+// DecodeExternalBitmap observes ctx.Done first, every time.
+func (r *smokeRunner) testInFlightCancel() error {
+	data, err := directUploadPNG()
+	if err != nil {
+		return err
+	}
+	callsBefore := r.dev.DecodeCallCount()
+	ctx, cancel := context.WithCancel(r.ctx)
+	defer cancel()
+	go cancel()
+	info, err := r.dev.DecodeExternalBitmap(ctx, data, browser.ExternalDecodeOptions{})
+	if !errors.Is(err, context.Canceled) {
+		if err == nil {
+			r.dev.ReleaseExternalBitmap(info.Bitmap)
+		}
+		return fmt.Errorf("in-flight cancel error=%w, want context.Canceled", err)
+	}
+	if got := r.dev.DecodeCallCount(); got != callsBefore+1 {
+		return fmt.Errorf("in-flight cancel decode calls=%d, want %d (the request must reach the Worker)", got, callsBefore+1)
+	}
+	// Let the canceled decode settle in the Worker; it must close its bitmap
+	// instead of publishing it.
+	time.Sleep(50 * time.Millisecond)
+	if live := r.dev.LiveExternalBitmaps(); live != 0 {
+		return fmt.Errorf("live external bitmaps after in-flight cancel=%d, want 0", live)
+	}
+	// The device must stay healthy for the next request.
+	healthy, err := r.dev.DecodeExternalBitmap(r.ctx, data, browser.ExternalDecodeOptions{})
+	if err != nil {
+		return fmt.Errorf("decode after in-flight cancel: %w", err)
+	}
+	r.dev.ReleaseExternalBitmap(healthy.Bitmap)
+	return nil
 }
 
 func (r *smokeRunner) testAdmissionAndLifetime() error {
@@ -505,7 +579,7 @@ func (r *smokeRunner) testAdmissionAndLifetime() error {
 		return err
 	}
 	if _, err := r.dev.DecodeExternalBitmap(r.ctx, malformed, browser.ExternalDecodeOptions{}); !errors.Is(err, browser.ErrFallbackCPU) {
-		return fmt.Errorf("malformed EXIF error=%v, want ErrFallbackCPU", err)
+		return fmt.Errorf("malformed EXIF error=%w, want ErrFallbackCPU", err)
 	}
 	cancelled, cancel := context.WithCancel(r.ctx)
 	cancel()
@@ -515,23 +589,8 @@ func (r *smokeRunner) testAdmissionAndLifetime() error {
 	if got := r.dev.DecodeCallCount(); got != before {
 		return fmt.Errorf("rejected decode calls=%d, want %d", got, before)
 	}
-	lateData, err := directUploadPNG()
-	if err != nil {
+	if err := r.testInFlightCancel(); err != nil {
 		return err
-	}
-	lateCtx, lateCancel := context.WithCancel(r.ctx)
-	timer := time.AfterFunc(time.Millisecond, lateCancel)
-	late, lateErr := r.dev.DecodeExternalBitmap(lateCtx, lateData, browser.ExternalDecodeOptions{})
-	timer.Stop()
-	lateCancel()
-	if lateErr == nil {
-		r.dev.ReleaseExternalBitmap(late.Bitmap)
-	} else if !errors.Is(lateErr, context.Canceled) {
-		return fmt.Errorf("in-flight cancel error=%v", lateErr)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if live := r.dev.LiveExternalBitmaps(); live != 0 {
-		return fmt.Errorf("live external bitmaps after rejection/cancel=%d, want 0", live)
 	}
 	fmt.Printf("SMOKE_STEP group_8_admission decode_calls=0 live_bitmaps=0 PASS\n")
 	return nil

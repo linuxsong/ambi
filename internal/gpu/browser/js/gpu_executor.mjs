@@ -55,6 +55,8 @@ const FORMAT_RGBA8UNORM = 2;
 const FORMAT_BGRA8UNORM = 3;
 const FORMAT_RGBA32FLOAT = 4;
 const FORMAT_RGBA16FLOAT = 5;
+const TEXTURE_USAGE_COPY_DST = 0x02;
+const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
 const TEXTURE_FORMAT = {
   [FORMAT_R8UNORM]: "r8unorm",
@@ -267,6 +269,25 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       throw new Error("gpu executor is closed or not open");
     }
     return device;
+  }
+
+  // validateExternalCopy returns a non-empty message when an external bitmap
+  // copy would be rejected by WebGPU validation.
+  function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+    if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;
+    if (!premultiply) return "external bitmap upload requires premultiplied alpha";
+    // Read the native texture so canvas-owned and created textures are judged
+    // by exactly what WebGPU validation will see.
+    const native = tex.obj;
+    const needUsage = TEXTURE_USAGE_COPY_DST | TEXTURE_USAGE_RENDER_ATTACHMENT;
+    if ((native.usage & needUsage) !== needUsage) return "external bitmap destination lacks CopyDestination|RenderAttachment usage";
+    if (native.format !== TEXTURE_FORMAT[FORMAT_RGBA8UNORM]) return "external bitmap destination must be rgba8unorm";
+    if (depth !== 1) return `external bitmap copy depth must be 1, got ${depth}`;
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (![srcX, srcY, dstX, dstY, dstZ, w, h].every(isCount)) return "external bitmap copy coordinates must be non-negative integers";
+    if (srcX + w > bm.width || srcY + h > bm.height) return "external bitmap source rectangle out of bounds";
+    if (dstX + w > native.width || dstY + h > native.height || dstZ + depth > native.depthOrArrayLayers) return "external bitmap destination rectangle out of bounds";
+    return "";
   }
 
   function requireEntry(handle, expectedKind) {
@@ -1622,7 +1643,11 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       try {
         const dev = requireDevice();
         const tex = requireEntry(texH, "texture");
-        if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;
+        // Validate every copy precondition locally: an invalid
+        // copyExternalImageToTexture call would instead raise an asynchronous
+        // uncaptured GPU error and poison the shared device.
+        const invalid = validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth);
+        if (invalid !== "") return invalid;
         dev.queue.copyExternalImageToTexture(
           { source: bm, origin: [srcX, srcY], flipY: Boolean(flipY) },
           {
@@ -1631,7 +1656,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
             // createImageBitmap's non-converting decode produces an sRGB-tagged
             // bitmap. Preserve its texels here; fs_image owns source-P3 mapping.
             colorSpace: "srgb",
-            premultipliedAlpha: Boolean(premultiply),
+            premultipliedAlpha: true,
           },
           [w, h, depth],
         );
@@ -1759,7 +1784,7 @@ export function createGPUExecutor(opts = {}) {
     return parts;
   }
 
-  async function createDecodedBitmap(blob) {
+  async function createDecodedBitmap(blob, preserveOrientation) {
     const options = {
       imageOrientation: "from-image",
       premultiplyAlpha: "premultiply",
@@ -1769,31 +1794,42 @@ export function createGPUExecutor(opts = {}) {
       return await self.createImageBitmap(blob, options);
     } catch (err) {
       if (!err || err.name !== "TypeError") throw err;
+      // Dropping imageOrientation would upload an unrotated bitmap for an
+      // image that needs rotation; let the caller decode on the CPU instead.
+      if (preserveOrientation) throw new OrientationUnsupportedError();
       const retryOptions = { ...options };
       delete retryOptions.imageOrientation;
       return await self.createImageBitmap(blob, retryOptions);
     }
   }
 
-  async function runDecode(reqID, entry, blob) {
+  class OrientationUnsupportedError extends Error {
+    constructor() {
+      super("browser does not support imageOrientation: from-image");
+      this.name = "OrientationUnsupportedError";
+    }
+  }
+
+  async function runDecode(reqID, entry, blob, preserveOrientation) {
     let bm = null;
     try {
       try {
-        bm = await createDecodedBitmap(blob);
+        bm = await createDecodedBitmap(blob, preserveOrientation);
       } catch (firstErr) {
-        if (!isFacadeLive(entry.gen) || entry.canceled) throw firstErr;
+        if (!isFacadeLive(entry.gen) || entry.canceled || firstErr instanceof OrientationUnsupportedError) throw firstErr;
         // Firefox can reject a multi-part Blob backed by Wasm memory even when
         // its bytes are valid. Retry from native-owned Blob storage; this copy
         // never round-trips encoded pixels through the Go heap.
         const nativeBytes = await blob.arrayBuffer();
         if (!isFacadeLive(entry.gen) || entry.canceled) throw firstErr;
         const nativeBlob = new Blob([nativeBytes], { type: blob.type });
-        bm = await createDecodedBitmap(nativeBlob);
+        bm = await createDecodedBitmap(nativeBlob, preserveOrientation);
       }
       decodeResult(reqID, entry, true, null, bm);
     } catch (err) {
       if (bm) safeCall(() => bm.close());
-      decodeResult(reqID, entry, false, { fallback: false, message: errMessage(err) }, null);
+      const fallback = err instanceof OrientationUnsupportedError;
+      decodeResult(reqID, entry, false, { fallback, message: errMessage(err) }, null);
     }
   }
 
@@ -1841,7 +1877,7 @@ export function createGPUExecutor(opts = {}) {
         },
         onDeviceEvent(kind, msg) {
           if (!isFacadeLive(gen)) return;
-          if (kind === 2) closeExternalBitmaps();
+          if (kind === 1 || kind === 2) closeExternalBitmaps();
           safeCall(() => cb.onDeviceEvent(kind, msg));
           if (kind === 2 && phase === "opening") {
             closeFacade();
@@ -1901,7 +1937,7 @@ export function createGPUExecutor(opts = {}) {
           },
           onDeviceEvent(kind, msg) {
             if (!isFacadeLive(gen)) return;
-            if (kind === 2) closeExternalBitmaps();
+            if (kind === 1 || kind === 2) closeExternalBitmaps();
             safeCall(() => cb.onDeviceEvent(kind, msg));
             if (kind === 2 && phase === "opening") {
               closeFacade();
@@ -2006,8 +2042,7 @@ export function createGPUExecutor(opts = {}) {
         safeCall(() => callbacks.onAsyncResult(reqID, false, { fallback: false, message: errMessage(err) }));
         return;
       }
-      void options;
-      runDecode(reqID, entry, blob);
+      runDecode(reqID, entry, blob, Boolean(options && options.preserveOrientation));
     },
 
     cancelDecodeBitmap(reqID) {

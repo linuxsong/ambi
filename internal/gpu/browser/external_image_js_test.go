@@ -46,7 +46,7 @@ func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
 	    const pending = stats.pending.get(reqID);
 	    if (pending) pending.canceled = true;
 	  };
-	  exec.flush = () => { stats.flushCalls++; return ""; };
+	  exec.flush = () => { stats.flushCalls++; if (exec.onFlush) exec.onFlush(); return ""; };
 	  exec.uploadExternalBitmap = (...args) => { stats.uploadCalls.push(args); return stats.uploadError; };
 	  exec.releaseExternalBitmap = (bitmap) => {
 	    stats.releaseCalls.push(bitmap);
@@ -212,5 +212,119 @@ func TestUploadExternalBitmapJSFlushAndFaultIsolation(t *testing.T) {
 	}
 	if stats.Get("flushCalls").Int() != 1 || d.Fault() != nil {
 		t.Fatalf("second upload flushed or faulted: flush=%d fault=%v", stats.Get("flushCalls").Int(), d.Fault())
+	}
+}
+
+func startExternalDecode(t *testing.T, d *Device, exec js.Value, data []byte, opts ExternalDecodeOptions, want int) chan error {
+	t.Helper()
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.DecodeExternalBitmap(context.Background(), data, opts)
+		errCh <- err
+	}()
+	waitExternalDecodeStart(t, exec, want)
+	return errCh
+}
+
+func TestDecodeExternalBitmapJSGoFaultCancelsPendingDecode(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	errCh := startExternalDecode(t, d, exec, browserPNG(t, 5, 3), ExternalDecodeOptions{}, 1)
+	fault := errors.New("injected go-side fault")
+	d.recordFault(webgpu.StageDevice, false, fault)
+	if err := <-errCh; !errors.Is(err, fault) {
+		t.Fatalf("decode err = %v, want injected fault", err)
+	}
+	stats := exec.Get("stats")
+	if stats.Get("cancelCalls").Int() != 1 {
+		t.Fatalf("cancelCalls = %d, want 1: a Go fault must cancel the pending JS decode", stats.Get("cancelCalls").Int())
+	}
+	exec.Call("resolve", 1, 5, 3)
+	if stats.Get("lateCloses").Int() != 1 || stats.Get("live").Int() != 0 {
+		t.Fatalf("late bitmap closes=%d live=%d, want 1 and 0", stats.Get("lateCloses").Int(), stats.Get("live").Int())
+	}
+}
+
+func TestFinishExternalDecodeBufferedResultAfterStop(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		stop func(*Device)
+		want error
+	}{
+		{name: "fault", stop: func(d *Device) { d.recordFault(webgpu.StageDevice, false, errors.New("injected")) }},
+		{name: "close", stop: (*Device).Close, want: ErrDeviceClosed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d, exec := newExternalImageMockDevice(t)
+			plan, err := prepareExternalDecode(browserPNG(t, 5, 3), ExternalDecodeOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reqID, ch, err := d.registerAsyncIfOpen()
+			if err != nil {
+				t.Fatal(err)
+			}
+			exec.Call("decodeExternalBitmap", reqID, 0, 0, js.Global().Get("Array").New(0), plan.mime, js.Global().Get("Object").New())
+			exec.Call("resolve", reqID, 5, 3)
+			var res asyncResult
+			select {
+			case res = <-ch:
+			case <-time.After(2 * time.Second):
+				t.Fatal("decode result was not buffered")
+			}
+			test.stop(d)
+			info, err := d.finishExternalDecode(reqID, plan, res)
+			if err == nil || info.Bitmap != 0 {
+				t.Fatalf("finish after stop = (%+v, %v), want error and no handle", info, err)
+			}
+			if test.want != nil && !errors.Is(err, test.want) {
+				t.Fatalf("err = %v, want %v", err, test.want)
+			}
+			if live := exec.Get("stats").Get("live").Int(); live != 0 {
+				t.Fatalf("live bitmaps = %d, want 0", live)
+			}
+		})
+	}
+}
+
+func TestDecodeExternalBitmapJSOrientationContract(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	rotated := browserJPEGWithEXIF(t, 6)
+	errCh := startExternalDecode(t, d, exec, rotated, ExternalDecodeOptions{}, 1)
+	preserve := exec.Get("stats").Get("pending").Call("get", 1).Get("options").Get("preserveOrientation").Bool()
+	if !preserve {
+		t.Fatal("rotating JPEG must set preserveOrientation")
+	}
+	exec.Call("resolve", 1, 4, 2) // Unrotated size for a 90-degree EXIF orientation.
+	if err := <-errCh; !errors.Is(err, ErrFallbackCPU) || !errors.Is(err, image.ErrFormat) {
+		t.Fatalf("unrotated bitmap err = %v, want fallback wrapping ErrFormat", err)
+	}
+	if exec.Get("stats").Get("live").Int() != 0 {
+		t.Fatal("rejected unrotated bitmap leaked")
+	}
+
+	errCh = startExternalDecode(t, d, exec, rotated, ExternalDecodeOptions{IgnoreOrientation: true}, 2)
+	if exec.Get("stats").Get("pending").Call("get", 2).Get("options").Get("preserveOrientation").Bool() {
+		t.Fatal("IgnoreOrientation must not set preserveOrientation")
+	}
+	exec.Call("resolve", 2, 4, 2)
+	if err := <-errCh; err != nil {
+		t.Fatalf("neutralized decode: %v", err)
+	}
+}
+
+func TestUploadExternalBitmapJSFaultDuringFlushSkipsUpload(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding | webgpu.TextureUsageRenderAttachment,
+		Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	js.Global().Call("eval", `(e) => { e.onFlush = () => e.callbacks.onDeviceEvent(1, "fault during flush"); }`).Invoke(exec)
+	src := webgpu.ExternalBitmapCopy{Bitmap: 9, Premultiply: true}
+	err := d.UploadExternalBitmap(src, tex, webgpu.Origin3D{}, webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1})
+	if err == nil || d.Fault() == nil {
+		t.Fatalf("upload err=%v fault=%v, want fault surfaced", err, d.Fault())
+	}
+	if got := exec.Get("stats").Get("uploadCalls").Length(); got != 0 {
+		t.Fatalf("upload reached JS after the device faulted: %d calls", got)
 	}
 }

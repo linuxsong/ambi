@@ -65,19 +65,11 @@ func (c *Context) PreuploadExternalImage(key, version uint64, info webgpu.Extern
 func (c *Context) preuploadExternalWhole(key, version uint64, info webgpu.ExternalBitmapInfo, colorSpace webgpu.SurfaceColorSpace, uploader webgpu.ExternalBitmapUploader) error {
 	ic := &c.cache
 	extent := webgpu.Extent3D{Width: info.Width, Height: info.Height, DepthOrArrayLayers: 1}
-	var e *imageEntry
-	for candidate := ic.entries[key]; candidate != nil; candidate = candidate.next {
-		if candidate.version == version && candidate.externalUploadable && candidate.extent == extent {
-			e = candidate
-			break
-		}
-		if e == nil {
-			e = candidate
-		}
-	}
-	if e != nil && (e.extent != extent || !e.externalUploadable) {
-		c.evictImage(e)
-		e = nil
+	// Preuploads run between frames, before prepare advances the frame counter,
+	// so no lastUsed == frame guard applies: every entry of key is superseded.
+	e := c.exactExternalWhole(key, version, extent)
+	if e == nil {
+		e = c.reusableExternalWhole(key, extent)
 	}
 	if e == nil {
 		var err error
@@ -86,7 +78,7 @@ func (c *Context) preuploadExternalWhole(key, version uint64, info webgpu.Extern
 			return err
 		}
 	}
-	c.evictUnusedTiledKey(key)
+	c.releaseTiledKey(key)
 	src := webgpu.ExternalBitmapCopy{Bitmap: info.Bitmap, ColorSpace: colorSpace, Premultiply: true}
 	if err := uploader.UploadExternalBitmap(src, e.texture, webgpu.Origin3D{}, extent); err != nil {
 		c.evictImage(e)
@@ -97,6 +89,60 @@ func (c *Context) preuploadExternalWhole(key, version uint64, info webgpu.Extern
 	c.stats.ImageUploads++
 	c.stats.ImageBytes += e.bytes
 	return nil
+}
+
+// exactExternalWhole returns the whole entry holding version when it can take
+// an external copy as is. An exact-version entry that cannot (CPU texture or
+// a different extent) is evicted so recreation never leaves a duplicate
+// (key, version) behind.
+func (c *Context) exactExternalWhole(key, version uint64, extent webgpu.Extent3D) *imageEntry {
+	for e := c.cache.entries[key]; e != nil; e = e.next {
+		if e.version != version {
+			continue
+		}
+		if e.externalUploadable && e.extent == extent {
+			return e
+		}
+		c.evictImage(e)
+		return nil
+	}
+	return nil
+}
+
+// reusableExternalWhole returns an entry of another version whose texture can
+// be overwritten in place.
+func (c *Context) reusableExternalWhole(key uint64, extent webgpu.Extent3D) *imageEntry {
+	for e := c.cache.entries[key]; e != nil; e = e.next {
+		if e.externalUploadable && e.extent == extent {
+			return e
+		}
+	}
+	return nil
+}
+
+// evictWholeKey releases every whole-image entry of key.
+func (c *Context) evictWholeKey(key uint64) {
+	for e := c.cache.entries[key]; e != nil; e = c.cache.entries[key] {
+		c.evictImage(e)
+	}
+}
+
+// takeSupersededTiled returns one tiled set of key other than skip to donate
+// its tiles and evicts every other one.
+func (c *Context) takeSupersededTiled(key uint64, skip *tiledImage) *tiledImage {
+	var donor *tiledImage
+	for t := c.cache.tiled[key]; t != nil; {
+		next := t.next
+		switch {
+		case t == skip:
+		case donor == nil:
+			donor = t
+		default:
+			c.evictTiled(t)
+		}
+		t = next
+	}
+	return donor
 }
 
 type externalTilePlan struct {
@@ -145,7 +191,8 @@ func (c *Context) preuploadExternalTiled(key, version uint64, info webgpu.Extern
 		cols: cols, rows: rows, tiles: make(map[int]*imageEntry, len(plans)),
 	}
 	c.linkTiled(active)
-	reusable := c.findReusableTiled(key, active)
+	c.evictWholeKey(key)
+	reusable := c.takeSupersededTiled(key, active)
 	ok := false
 	defer func() {
 		if !ok {
@@ -155,7 +202,6 @@ func (c *Context) preuploadExternalTiled(key, version uint64, info webgpu.Extern
 			}
 		}
 	}()
-	c.evictUnusedSingleKey(key)
 	for _, plan := range plans {
 		extent := webgpu.Extent3D{Width: uint32(plan.x1 - plan.x0), Height: uint32(plan.y1 - plan.y0), DepthOrArrayLayers: 1}
 		e := c.takeExternalTile(reusable, active, plan.index, extent)
@@ -190,7 +236,7 @@ func (c *Context) takeExternalTile(reusable, active *tiledImage, index int, exte
 		return nil
 	}
 	e := reusable.tiles[index]
-	if e == nil || e.extent != extent || !e.externalUploadable || e.lastUsed == c.cache.frame {
+	if e == nil || e.extent != extent || !e.externalUploadable {
 		return nil
 	}
 	c.detachTileEntry(e)

@@ -181,6 +181,11 @@ func TestExternalDecodeDimensionVerification(t *testing.T) {
 	if err := rotatedPlan.validateDecodedDimensions(2, 4); err != nil {
 		t.Fatalf("rotated JPEG swapped dimensions: %v", err)
 	}
+	// A browser that ignored the rotation must not be accepted silently.
+	err = rotatedPlan.validateDecodedDimensions(4, 2)
+	if !errors.Is(err, ErrFallbackCPU) || !errors.Is(err, image.ErrFormat) {
+		t.Fatalf("rotated JPEG unswapped dimensions err = %v, want CPU fallback wrapping ErrFormat", err)
+	}
 	mirroredPlan, err := prepareExternalDecode(browserJPEGWithEXIF(t, 2), ExternalDecodeOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -334,4 +339,65 @@ func putUint24(dst []byte, value int) {
 	dst[0] = byte(value)
 	dst[1] = byte(value >> 8)
 	dst[2] = byte(value >> 16)
+}
+
+func TestPrepareExternalDecodeMalformedHeaderFallsBack(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"webp_truncated_header": []byte("RIFF\x00\x00\x00\x00WEBPVP8 "),
+		"webp_small_riff_size":  []byte("RIFF\x04\x00\x00\x00WEBPVP8 \x10\x00\x00\x00"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := prepareExternalDecode(data, ExternalDecodeOptions{})
+			if !errors.Is(err, ErrFallbackCPU) {
+				t.Fatalf("err = %v, want ErrFallbackCPU", err)
+			}
+		})
+	}
+}
+
+func TestPrepareExternalDecodeOrientationFlags(t *testing.T) {
+	for _, test := range []struct {
+		orientation                        uint16
+		opts                               ExternalDecodeOptions
+		preserve, allowSwapped, requireSwp bool
+	}{
+		{orientation: 1},
+		{orientation: 2, preserve: true},
+		{orientation: 4, preserve: true},
+		{orientation: 5, preserve: true, allowSwapped: true, requireSwp: true},
+		{orientation: 6, preserve: true, allowSwapped: true, requireSwp: true},
+		{orientation: 8, preserve: true, allowSwapped: true, requireSwp: true},
+		{orientation: 6, opts: ExternalDecodeOptions{IgnoreOrientation: true}},
+	} {
+		plan, err := prepareExternalDecode(browserJPEGWithEXIF(t, test.orientation), test.opts)
+		if err != nil {
+			t.Fatalf("orientation %d: %v", test.orientation, err)
+		}
+		if plan.preserveOrientation != test.preserve || plan.allowSwapped != test.allowSwapped || plan.requireSwapped != test.requireSwp {
+			t.Errorf("orientation %d ignore=%v: preserve=%v allow=%v require=%v, want %v/%v/%v", test.orientation, test.opts.IgnoreOrientation,
+				plan.preserveOrientation, plan.allowSwapped, plan.requireSwapped, test.preserve, test.allowSwapped, test.requireSwp)
+		}
+	}
+	for _, data := range [][]byte{browserPNGWithEXIF(t), browserJPEG(t, 6, 3)} {
+		plan, err := prepareExternalDecode(data, ExternalDecodeOptions{})
+		if err != nil || plan.preserveOrientation || plan.requireSwapped {
+			t.Fatalf("plain plan = (%+v, %v)", plan, err)
+		}
+	}
+}
+
+func TestExternalDecodeDimensionsMixedOrientations(t *testing.T) {
+	// Two EXIF segments disagree (6 = rotate, 2 = mirror): either size is plausible.
+	plan := externalDecodePlan{width: 4, height: 2, allowSwapped: true}
+	if err := plan.validateDecodedDimensions(4, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := plan.validateDecodedDimensions(2, 4); err != nil {
+		t.Fatal(err)
+	}
+	// Square images are unambiguous whichever way the rotation is judged.
+	square := externalDecodePlan{width: 3, height: 3, allowSwapped: true, requireSwapped: true}
+	if err := square.validateDecodedDimensions(3, 3); err != nil {
+		t.Fatal(err)
+	}
 }

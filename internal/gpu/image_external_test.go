@@ -4,6 +4,7 @@ import (
 	"errors"
 	"image"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgputest"
@@ -22,6 +23,18 @@ type externalUploadDevice struct {
 	uploads  []externalUploadCall
 	released []webgpu.ExternalBitmap
 	failAt   int
+	// failTextureAt fails the n-th (one-based) CreateTexture call with a zero
+	// handle; zero disables the injection.
+	failTextureAt int
+	textures      int
+}
+
+func (d *externalUploadDevice) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
+	d.textures++
+	if d.failTextureAt > 0 && d.textures == d.failTextureAt {
+		return 0
+	}
+	return d.Device.CreateTexture(desc)
 }
 
 func (d *externalUploadDevice) UploadExternalBitmap(src webgpu.ExternalBitmapCopy, dst webgpu.Texture, dstOrigin webgpu.Origin3D, size webgpu.Extent3D) error {
@@ -233,4 +246,193 @@ func TestPreuploadExternalImageTiledFallbackAndCleanup(t *testing.T) {
 			t.Fatalf("error=%v cached=%v stats=%+v", err, c.HasCachedImage(1, 1), c.Stats())
 		}
 	})
+}
+
+func TestPreuploadExternalImageTileZeroCreateFailureDoesNotLeakEmptySet(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	c.cache.maxTexDim = 4
+	d.failTextureAt = 1
+	err := c.PreuploadExternalImage(5, 1, webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 5, Height: 5}, scene.ColorSpaceSRGB)
+	if err == nil {
+		t.Fatal("tile 0 creation failure succeeded")
+	}
+	if c.cache.tiled[5] != nil {
+		t.Fatalf("empty tiled set stayed linked: %+v", c.cache.tiled[5])
+	}
+	done := make(chan struct{})
+	go func() {
+		c.ReleaseImages([]uint64{5})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ReleaseImages did not terminate")
+	}
+	if c.HasCachedImage(5, 1) {
+		t.Fatal("failed image is cached")
+	}
+}
+
+func TestPreuploadExternalImageWholeToTiledSameVersionWithoutFrameAdvance(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	c.cache.maxTexDim = 16
+	if err := c.PreuploadExternalImage(3, 1, webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 8, Height: 8}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PreuploadExternalImage(3, 1, webgpu.ExternalBitmapInfo{Bitmap: 2, Width: 30, Height: 30}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if c.cache.entries[3] != nil {
+		t.Fatalf("stale whole image shadows the tiled set: %+v", c.cache.entries[3])
+	}
+	if ti := c.findTiledVersion(3, 1); ti == nil || len(ti.tiles) != 9 || c.cache.tiled[3].next != nil {
+		t.Fatalf("tiled sets = %+v", c.cache.tiled[3])
+	}
+	// And back: tiled -> whole must drop the tiled set.
+	if err := c.PreuploadExternalImage(3, 1, webgpu.ExternalBitmapInfo{Bitmap: 3, Width: 8, Height: 8}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if c.cache.tiled[3] != nil || c.cache.entries[3] == nil || c.cache.entries[3].next != nil {
+		t.Fatalf("tiled->whole left stale state: tiled=%+v whole=%+v", c.cache.tiled[3], c.cache.entries[3])
+	}
+	if len(d.released) != 3 {
+		t.Fatalf("released = %v", d.released)
+	}
+}
+
+func TestPreuploadExternalImageTiledVersionReuseWithoutFrameAdvance(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	c.cache.maxTexDim = 16
+	info := webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 30, Height: 30}
+	if err := c.PreuploadExternalImage(4, 1, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	v1 := c.findTiledVersion(4, 1)
+	tiles := map[int]webgpu.Texture{}
+	for i, e := range v1.tiles {
+		tiles[i] = e.texture
+	}
+	created := d.textures
+	info.Bitmap = 2
+	if err := c.PreuploadExternalImage(4, 2, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if d.textures != created {
+		t.Fatalf("tiled v2 created %d new textures instead of reusing v1 tiles", d.textures-created)
+	}
+	v2 := c.findTiledVersion(4, 2)
+	if v2 == nil || len(v2.tiles) != 9 || c.findTiledVersion(4, 1) != nil || c.cache.tiled[4].next != nil {
+		t.Fatalf("tiled sets after v2 = %+v", c.cache.tiled[4])
+	}
+	for i, e := range v2.tiles {
+		if e.texture != tiles[i] || e.version != 2 {
+			t.Errorf("tile %d texture %d version %d, want reused %d version 2", i, e.texture, e.version, tiles[i])
+		}
+	}
+}
+
+func TestPreuploadExternalImageWholeDoesNotLeaveDuplicateVersion(t *testing.T) {
+	c, _ := externalRecordingContext(t)
+	if err := c.PreuploadExternalImage(6, 1, webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 4, Height: 4}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	// A CPU entry of version 2 is linked behind the external v1 entry.
+	cpu, err := c.makeImage(6, webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, -1, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpu.version = 2
+	if err := c.PreuploadExternalImage(6, 2, webgpu.ExternalBitmapInfo{Bitmap: 2, Width: 4, Height: 4}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for e := c.cache.entries[6]; e != nil; e = e.next {
+		if e.version == 2 {
+			count++
+			if !e.externalUploadable {
+				t.Error("version 2 entry is not external uploadable")
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("version 2 entries = %d, want 1", count)
+	}
+}
+
+func TestPreuploadExternalImageWholeExactReuseAndCreateFailure(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	info := webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 4, Height: 4}
+	if err := c.PreuploadExternalImage(8, 1, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	first := c.cache.entries[8]
+	created := d.textures
+	info.Bitmap = 2
+	if err := c.PreuploadExternalImage(8, 1, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if c.cache.entries[8] != first || c.cache.entries[8].next != nil || d.textures != created {
+		t.Fatalf("same (key, version) and extent was not overwritten in place: entry=%p first=%p textures=%d->%d", c.cache.entries[8], first, created, d.textures)
+	}
+	d.failTextureAt = d.textures + 1
+	if err := c.PreuploadExternalImage(9, 1, webgpu.ExternalBitmapInfo{Bitmap: 3, Width: 4, Height: 4}, scene.ColorSpaceSRGB); err == nil {
+		t.Fatal("whole texture creation failure succeeded")
+	}
+	if c.HasCachedImage(9, 1) {
+		t.Fatal("failed whole image is cached")
+	}
+}
+
+func TestPreuploadExternalImageTiledEvictsSupersededSets(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	c.cache.maxTexDim = 16
+	info := webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 30, Height: 30}
+	if err := c.PreuploadExternalImage(10, 1, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	// A second, stray tiled set of the same key with one tile.
+	stray := &tiledImage{key: 10, version: 7, srcW: 30, srcH: 30, step: 14, cols: 3, rows: 3, tiles: map[int]*imageEntry{}}
+	c.linkTiled(stray)
+	extent := webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}
+	tile, err := c.makeImage(10, extent, 0, stray, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray.tiles[0] = tile
+	strayBytes := c.cache.bytes
+
+	// Different geometry: some tiles keep their extent (reused), the rest are
+	// recreated; every older set disappears without advancing the frame.
+	info.Bitmap, info.Width, info.Height = 2, 20, 20
+	if err := c.PreuploadExternalImage(10, 2, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	head := c.cache.tiled[10]
+	if head == nil || head.next != nil || head.version != 2 || len(head.tiles) != 4 {
+		t.Fatalf("tiled sets after v2 = %+v", head)
+	}
+	if c.cache.bytes >= strayBytes {
+		t.Fatalf("superseded tiles were not released: bytes %d -> %d", strayBytes, c.cache.bytes)
+	}
+	if len(d.Violations) != 0 {
+		t.Fatalf("violations: %v", d.Violations)
+	}
+}
+
+func TestPreuploadExternalImageTiledFailureDiscardsDonorToo(t *testing.T) {
+	c, d := externalRecordingContext(t)
+	c.cache.maxTexDim = 16
+	info := webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 30, Height: 30}
+	if err := c.PreuploadExternalImage(12, 1, info, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	d.failAt = len(d.uploads) + 2
+	info.Bitmap = 2
+	if err := c.PreuploadExternalImage(12, 2, info, scene.ColorSpaceSRGB); err == nil {
+		t.Fatal("injected tile upload failure succeeded")
+	}
+	if c.cache.tiled[12] != nil || c.Stats().ImagesCached != 0 {
+		t.Fatalf("failed preupload left tiled state: %+v stats=%+v", c.cache.tiled[12], c.Stats())
+	}
 }

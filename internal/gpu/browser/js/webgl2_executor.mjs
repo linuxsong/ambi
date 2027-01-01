@@ -461,7 +461,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       unpackRowLength: 0,
       unpackSkipPixels: 0,
       unpackSkipRows: 0,
-      unpackFlipY: false,
       packAlign: 4,
       hasUnflushedCommands: false,
     };
@@ -789,17 +788,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       glState.unpackSkipRows = rows;
     } catch (err) {
       glState.unpackSkipRows = -1;
-      throw err;
-    }
-  }
-
-  function setUnpackFlipY(flipY) {
-    if (glState.unpackFlipY === flipY) return;
-    try {
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY);
-      glState.unpackFlipY = flipY;
-    } catch (err) {
-      glState.unpackFlipY = undefined;
       throw err;
     }
   }
@@ -1173,7 +1161,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     return firstError;
   }
 
-  function uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth) {
+  function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {
     if (tex.format !== FORMAT_RGBA8UNORM) throw new Error("webgl2: external bitmap upload requires rgba8unorm");
     validateTextureRect(dstX, dstY, dstZ, w, h, depth, tex.width, tex.height);
     if (w === 0 || h === 0) return "";
@@ -1187,7 +1175,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       setActiveTexture(unit);
       bindTexture2D(unit, tex.glTex);
       setUnpackAlignment(1);
-      setUnpackFlipY(Boolean(flipY));
       if (fullImage) {
         gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);
       } else {
@@ -1202,7 +1189,6 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       safeCall(() => setUnpackRowLength(0));
       safeCall(() => setUnpackSkipPixels(0));
       safeCall(() => setUnpackSkipRows(0));
-      safeCall(() => setUnpackFlipY(false));
       safeCall(() => bindTexture2D(unit, null));
     }
     return uploadError;
@@ -3192,6 +3178,12 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     },
 
     uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+      // Per the WebGL spec, UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL
+      // are ignored for ImageBitmap sources, so the requested semantics cannot
+      // be honored. Reject them locally instead of uploading different pixels.
+      if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;
+      if (Boolean(flipY)) return "webgl2: external bitmap upload cannot flip Y for ImageBitmap sources";
+      if (!premultiply) return "webgl2: external bitmap upload requires premultiplied alpha";
       const gen = generation;
       let errMsg = "";
       try {
@@ -3199,7 +3191,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const tex = requireEntry(texH, "texture").host;
         drainGLErrors();
         if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
-        errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth);
+        errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth);
+        if (errMsg === "" && !ensureGLAliveOrMarkLost()) errMsg = "WebGL2 context lost";
       } catch (err) {
         ensureGLAliveOrMarkLost();
         errMsg = errMessage(err);

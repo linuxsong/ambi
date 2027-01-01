@@ -39,8 +39,13 @@ run_playwright() {
   python3 scripts/web/smoke_platform.py --browsers "$browsers"
   echo "[web-ci] running Playwright smoke_webglyph.py --browsers=${browsers}..."
   python3 scripts/web/smoke_webglyph.py --browsers "$browsers"
-  echo "[web-ci] running five-engine Playwright smoke_webimage.py..."
-  python3 scripts/web/smoke_webimage.py
+  run_webimage
+}
+
+run_webimage() {
+  local browsers="${AMBI_WEB_BROWSERS:-chromium,firefox,webkit}"
+  echo "[web-ci] running Playwright smoke_webimage.py --browsers=${browsers}..."
+  python3 scripts/web/smoke_webimage.py --browsers "$browsers"
 }
 
 case "$mode" in
@@ -54,7 +59,7 @@ case "$mode" in
     run_playwright
     ;;
   webimage)
-    python3 scripts/web/smoke_webimage.py
+    run_webimage
     ;;
   all)
     run_node

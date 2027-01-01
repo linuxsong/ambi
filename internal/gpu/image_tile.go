@@ -137,10 +137,14 @@ func (c *Context) detachTileEntry(e *imageEntry) {
 	}
 }
 
+// evictTiled releases every tile of t and always unlinks t from the per-key
+// list, so a set that never received a tile (for example, when creating its
+// first tile failed) cannot stay linked as an empty zombie.
 func (c *Context) evictTiled(t *tiledImage) {
 	for _, e := range t.tiles {
 		c.evictImage(e)
 	}
+	c.unlinkTiled(t)
 }
 
 func (c *Context) evictUnusedTiledKey(key uint64) {

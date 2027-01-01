@@ -53,6 +53,27 @@ func (f *axisFrame) content() line[float64] {
 	return line[float64]{start: f[frameContentStart], end: f[frameContentEnd]}
 }
 
+// flowArea returns the content box as the area lines, items and tracks flow
+// in. A scrollbar wider than the box gives it a negative size. If the caller
+// clamped innerSize to zero, the area is empty at the edge the flow starts
+// from, which is the end edge if fromEnd is set.
+func (f *axisFrame) flowArea(innerSize float64, fromEnd bool) line[float64] {
+	area := f.content()
+	if area.end >= area.start || innerSize < 0 {
+		return area
+	}
+	if fromEnd {
+		return line[float64]{start: area.end, end: area.end}
+	}
+	return line[float64]{start: area.start, end: area.start}
+}
+
+// tolerance is the edgeTolerance of a box of the given size at position, after
+// ops boxes, lines or tracks.
+func (f *axisFrame) tolerance(ops int, position, size float64) float64 {
+	return edgeTolerance(ops, max(math.Abs(f[frameBorderEnd]), math.Abs(position), math.Abs(size)))
+}
+
 // isInside reports whether x is more than tol inside the content box. Insets
 // are not negative, so x is then that far from every edge of the frame.
 func (f *axisFrame) isInside(x, tol float64) bool {
@@ -119,11 +140,23 @@ func scrollbarInset(gutter Point[float64], direction Direction) Rect[float64] {
 	return addScrollbars(Rect[float64]{}, gutter, direction)
 }
 
+// maxEdgeTolerance keeps the tolerance far below any real gap, however large
+// the coordinates are.
+const maxEdgeTolerance = 1e-5
+
 // edgeTolerance bounds the rounding error of a coordinate accumulated over ops
-// boxes, lines or tracks whose largest operand has the given magnitude. It is
-// many orders of magnitude below any authored distance.
+// boxes, lines or tracks whose largest operand has the given magnitude. Edges
+// that coincide by construction are anchored to one value instead; this only
+// absorbs arithmetic coincidences such as ten boxes of 10%. It is not finite
+// if magnitude is not, which disables snapping.
 func edgeTolerance(ops int, magnitude float64) float64 {
-	return float64(ops+4) * 4e-15 * magnitude
+	tol := float64(ops+4) * 5e-16 * magnitude
+	// tol-tol is no test for infinity here: fused with the product above, it
+	// would be the rounding error of tol.
+	if tol > maxEdgeTolerance && tol <= math.MaxFloat64 {
+		return maxEdgeTolerance
+	}
+	return tol
 }
 
 // snapEdge returns the target nearest to x within tol, or x if there is none.
@@ -147,7 +180,7 @@ func snapEdge(x, tol float64, targets ...float64) float64 {
 // snapEdge2 is the inlinable two-target specialization of snapEdge for hot
 // solver edge settling.
 func snapEdge2(x, tol, a, b float64) float64 {
-	if tol-tol != 0 {
+	if !(tol >= -math.MaxFloat64 && tol <= math.MaxFloat64) {
 		return x
 	}
 	if x == a {
@@ -166,6 +199,16 @@ func snapEdge2(x, tol, a, b float64) float64 {
 	return nearest
 }
 
+// boxAnchor tells which edges of a box are known lines. The other edge, if
+// any, is derived from the size.
+type boxAnchor uint8
+
+const (
+	anchorStart boxAnchor = iota
+	anchorEnd
+	anchorBoth
+)
+
 // edgeSettler gives the edges of one box along one axis their canonical
 // values: those of the lines of the area it is aligned in and of its
 // container's frame.
@@ -173,11 +216,16 @@ type edgeSettler struct {
 	area, margin line[float64]
 	frame        *axisFrame
 	tol          float64
+	// Between clearFrom and clearTo no canonical line is within tol.
+	clearFrom, clearTo float64
 }
 
-func newEdgeSettler(area, margin line[float64], frame *axisFrame, ops int, position, size float64) edgeSettler {
-	magnitude := max(math.Abs(frame[frameBorderEnd]), math.Abs(position), math.Abs(size))
-	return edgeSettler{area: area, margin: margin, frame: frame, tol: edgeTolerance(ops, magnitude)}
+func newEdgeSettler(area, margin line[float64], frame *axisFrame, tol float64) edgeSettler {
+	return edgeSettler{
+		area: area, margin: margin, frame: frame, tol: tol,
+		clearFrom: max(area.start, area.start+margin.start, frame[frameContentStart]) + tol,
+		clearTo:   min(area.end, area.end-margin.end, frame[frameContentEnd]) - tol,
+	}
 }
 
 // settle moves from derived to canonical lines, so a margin line that meets
@@ -193,16 +241,33 @@ func (s *edgeSettler) settle(x float64) float64 {
 	return snapEdge(x, s.tol, s.frame[:]...)
 }
 
-// fromStart returns the edges of a box of the given size placed at start.
-func (s *edgeSettler) fromStart(start, size float64) line[float64] {
-	start = s.settle(start)
-	return line[float64]{start: start, end: s.settle(start + size)}
+func (s *edgeSettler) settleLine(l line[float64]) line[float64] {
+	return line[float64]{start: s.settle(l.start), end: s.settle(l.end)}
 }
 
-// fromEnd returns the edges of a box of the given size ending at end.
-func (s *edgeSettler) fromEnd(end, size float64) line[float64] {
-	end = s.settle(end)
-	return line[float64]{start: s.settle(end - size), end: end}
+// place returns the canonical edges of a box of the given size. start and end
+// are its edges so far; a names those that come from a line and not from the
+// size. Most boxes touch no line: that check is inlined, which takes the whole
+// inlining budget.
+func (s *edgeSettler) place(a boxAnchor, start, end, size float64) line[float64] {
+	if start > s.clearFrom && end < s.clearTo {
+		return line[float64]{start: start, end: end}
+	}
+	return s.placeAtLine(a, start, end, size)
+}
+
+// placeAtLine derives the edge that comes from the size again, now from the
+// canonical value of the other one.
+func (s *edgeSettler) placeAtLine(a boxAnchor, start, end, size float64) line[float64] {
+	if a == anchorEnd {
+		end = s.settle(end)
+		return line[float64]{start: s.settle(end - size), end: end}
+	}
+	start = s.settle(start)
+	if a == anchorStart {
+		end = start + size
+	}
+	return line[float64]{start: start, end: s.settle(end)}
 }
 
 // snapPhys rounds a cumulative physical coordinate to a pixel, halves up. The

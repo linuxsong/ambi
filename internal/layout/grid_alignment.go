@@ -2,14 +2,15 @@
 
 package layout
 
-import "math"
-
-// alignTracks positions the tracks of one axis from origin, the start of the
-// content box. Every track starts at the canonical end of the one before it,
-// and lines that meet an edge of the container's frame take its value.
+// alignTracks positions the tracks of one axis in the content box. Every track
+// starts at the canonical end of the one before it, and lines that meet an
+// edge of the container's frame take its value.
+//
+// inset is the container's size outside the content box, and fill the result
+// of trackSizingAlgorithm.
 func alignTracks(
-	gridContainerContentBoxSize float64,
-	origin float64,
+	contentSize, inset float64,
+	fill optF64,
 	frame *axisFrame,
 	tracks []gridTrack,
 	trackAlignmentStyle AlignContent,
@@ -23,9 +24,11 @@ func alignTracks(
 			numTracks++
 		}
 	}
-	freeSpace := gridContainerContentBoxSize - usedSize
-	magnitude := max(math.Abs(frame[frameBorderEnd]), math.Abs(usedSize))
-	tol := edgeTolerance(len(tracks), magnitude)
+	freeSpace := contentSize - usedSize
+	if float64(fill) == contentSize || usedSize+inset == frame[frameBorderEnd] {
+		freeSpace = 0 // What is left is the rounding error of the sum.
+	}
+	tol := frame.tolerance(len(tracks), 0, usedSize)
 
 	const gap = 0
 	const layoutIsReversed = false
@@ -33,38 +36,51 @@ func alignTracks(
 	if axisIsReversed {
 		trackAlignment = trackAlignment.reversed()
 	}
+	firstOffset := computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, true)
 
-	var emptyGridOffset float64
+	// The tracks are visited in physical order from the start of the area.
+	area := frame.flowArea(contentSize, axisIsReversed)
+	position := area.start
 	if numTracks == 0 {
-		emptyGridOffset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, true)
+		position = frame.settle(position+firstOffset, tol)
 	}
-
-	totalOffset := origin + emptyGridOffset
+	// The lines from tail on coincide with the end of the last track.
+	tail := 0
 	seenNonCollapsed := false
-	positionTrack := func(i int, tr *gridTrack) {
-		isGutter := i%2 == 0
-		isNonCollapsedTrack := !isGutter && !tr.isCollapsed
-		isFirst := isNonCollapsedTrack && !seenNonCollapsed
-		var offset float64
-		if isNonCollapsedTrack {
-			offset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, isFirst)
-		}
-		tr.offset = frame.settle(totalOffset+offset, tol)
-		totalOffset = frame.settle(tr.offset+tr.baseSize, tol)
-		if isNonCollapsedTrack {
+	for i := range tracks {
+		tr := physicalTrack(tracks, i, axisIsReversed)
+		if i%2 == 1 && !tr.isCollapsed {
+			offset := firstOffset
+			if seenNonCollapsed {
+				offset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, false)
+			}
 			seenNonCollapsed = true
+			if offset != 0 {
+				position = frame.settle(position+offset, tol)
+				tail = i
+			}
+		}
+		tr.offset = position
+		if tr.baseSize != 0 {
+			position = frame.settle(position+tr.baseSize, tol)
+			tail = i + 1
 		}
 	}
 
-	if axisIsReversed {
-		for i := 0; i < len(tracks); i++ {
-			positionTrack(i, &tracks[len(tracks)-1-i])
-		}
-	} else {
-		for i := range tracks {
-			positionTrack(i, &tracks[i])
-		}
+	if !reachesFarEdge(freeSpace, firstOffset, trackAlignment) {
+		return
 	}
+	for i := tail; i < len(tracks); i++ {
+		physicalTrack(tracks, i, axisIsReversed).offset = area.end
+	}
+}
+
+// physicalTrack returns the track at physical index i, from left or top.
+func physicalTrack(tracks []gridTrack, i int, axisIsReversed bool) *gridTrack {
+	if axisIsReversed {
+		i = len(tracks) - 1 - i
+	}
+	return &tracks[i]
 }
 
 type gridItemLayout struct {
@@ -203,7 +219,7 @@ func (t *Tree) alignAndPositionItem(
 		margin.Left, margin.Right,
 		direction,
 	)
-	yWithoutRelOffset, yMargin := alignItemWithinArea(
+	y, yMargin := alignItemWithinArea(
 		verticalEdges(gridArea),
 		vertAlign,
 		finalSize.Height,
@@ -211,9 +227,9 @@ func (t *Tree) alignAndPositionItem(
 		DirectionLTR,
 	)
 
-	settler := newEdgeSettler(horizontalEdges(gridArea), xMargin, &c.frame.x, 0, x, finalSize.Width)
-	xSpan := shiftLine(settler.fromStart(x, finalSize.Width), relativeOffset(position, insetH, direction))
-	it.endX = xSpan.end
+	settler := newEdgeSettler(horizontalEdges(gridArea), xMargin, &c.frame.x, c.frame.x.tolerance(0, x.start, finalSize.Width))
+	x = shiftLine(settler.settleLine(x), relativeOffset(position, insetH, direction))
+	it.end = Point[float64]{X: x.end, Y: y.end}
 
 	var scrollbarSize Size[float64]
 	if overflow.Y == OverflowScroll {
@@ -231,7 +247,7 @@ func (t *Tree) alignAndPositionItem(
 	}
 
 	box.order = order
-	box.location = Point[float64]{X: xSpan.start, Y: yWithoutRelOffset}
+	box.location = Point[float64]{X: x.start, Y: y.start}
 	box.scrollbarSize = scrollbarSize
 	box.margin = resolvedMargin
 	return box, result.baseline
@@ -242,13 +258,13 @@ func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerCo
 	style := &t.nodes[it.node].style
 	area := line[float64]{start: rows[int(it.rowIndexes.start)+1].offset, end: rows[it.rowIndexes.end].offset}
 	height := area.end - area.start
-	settler := newEdgeSettler(area, verticalEdges(box.margin), &c.frame.y, 0, box.location.Y, box.size.Height)
-	y := shiftLine(settler.fromStart(box.location.Y, box.size.Height), relativeOffset(style.Position, line[optF64]{
+	settler := newEdgeSettler(area, verticalEdges(box.margin), &c.frame.y, c.frame.y.tolerance(0, box.location.Y, box.size.Height))
+	y := shiftLine(settler.settleLine(line[float64]{start: box.location.Y, end: it.end.Y}), relativeOffset(style.Position, line[optF64]{
 		start: style.Inset.Top.resolveToOption(height, t.effScale()),
 		end:   style.Inset.Bottom.resolveToOption(height, t.effScale()),
 	}, DirectionLTR))
 	box.location.Y = y.start
-	t.setUnroundedLayout(it.node, box, Point[float64]{X: it.endX, Y: y.end})
+	t.setUnroundedLayout(it.node, box, Point[float64]{X: it.end.X, Y: y.end})
 	t.setPhysBorder(it.node, it.physBorder)
 	loc := Point[float64]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
 	if c.direction.isRTL() {
@@ -258,13 +274,15 @@ func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerCo
 		it.overflow, c.isScrollContainer, t.nodes[it.node].style.Direction != c.direction)
 }
 
+// alignItemWithinArea returns the edges of an item's border box and its used
+// margins. An edge that is aligned to the area is derived from that side only.
 func alignItemWithinArea(
 	gridArea line[float64],
 	alignmentStyle AlignItems,
 	resolvedSize float64,
 	marginStart, marginEnd optF64,
 	direction Direction,
-) (float64, line[float64]) {
+) (span, margin line[float64]) {
 	nonAutoMargin := line[float64]{
 		start: marginStart.unwrapOr(0),
 		end:   marginEnd.unwrapOr(0),
@@ -284,35 +302,51 @@ func alignItemWithinArea(
 	if autoMarginCount > 0 {
 		autoMarginSize = freeSpace / float64(autoMarginCount)
 	}
-	resolvedMargin := line[float64]{
+	margin = line[float64]{
 		start: marginStart.unwrapOr(autoMarginSize),
 		end:   marginEnd.unwrapOr(autoMarginSize),
 	}
 
-	overflows := resolvedSize+nonAutoSum > gridAreaSize
-	keyword := resolveSelfAlignmentSafety(alignmentStyle, overflows)
-
-	var alignmentOffset float64
-	switch keyword {
-	case AlignItemsStart, AlignItemsFlexStart, AlignItemsBaseline, AlignItemsStretch:
-		if direction.isRTL() {
-			alignmentOffset = gridAreaSize - resolvedSize - resolvedMargin.end
-		} else {
-			alignmentOffset = resolvedMargin.start
-		}
-	case AlignItemsEnd, AlignItemsFlexEnd:
-		if direction.isRTL() {
-			alignmentOffset = resolvedMargin.start
-		} else {
-			alignmentOffset = gridAreaSize - resolvedSize - resolvedMargin.end
-		}
-	case AlignItemsCenter:
-		alignmentOffset = (gridAreaSize - resolvedSize + resolvedMargin.start - resolvedMargin.end) / 2
-	default:
-		panic("unreachable alignment keyword in alignItemWithinArea")
+	// This is the order in which gridConstraints derives a stretched size.
+	if gridAreaSize-nonAutoMargin.start-nonAutoMargin.end == resolvedSize {
+		return line[float64]{start: gridArea.start + nonAutoMargin.start, end: gridArea.end - nonAutoMargin.end}, margin
 	}
 
-	return gridArea.start + alignmentOffset, resolvedMargin
+	overflows := resolvedSize+nonAutoSum > gridAreaSize
+	edge := physicalItemEdge(resolveSelfAlignmentSafety(alignmentStyle, overflows), direction)
+	if freeSpace > 0 && autoMarginCount > 0 {
+		switch {
+		case marginEnd.isSome():
+			edge = axisStaticEdgeEnd
+		case marginStart.isSome():
+			edge = axisStaticEdgeStart
+		default:
+			edge = axisStaticEdgeCenter
+		}
+	}
+	if edge == axisStaticEdgeCenter {
+		start := gridArea.start + (gridAreaSize-resolvedSize+margin.start-margin.end)/2
+		return line[float64]{start: start, end: start + resolvedSize}, margin
+	}
+	return alignInLine(gridArea, resolvedSize, margin, edge), margin
+}
+
+// physicalItemEdge returns the edge of its area that a grid item is aligned to.
+func physicalItemEdge(keyword AlignItems, direction Direction) axisStaticEdge {
+	atStart := true
+	switch keyword {
+	case AlignItemsStart, AlignItemsFlexStart, AlignItemsBaseline, AlignItemsStretch:
+	case AlignItemsEnd, AlignItemsFlexEnd:
+		atStart = false
+	case AlignItemsCenter:
+		return axisStaticEdgeCenter
+	default:
+		panic("unreachable alignment keyword in physicalItemEdge")
+	}
+	if atStart == direction.isRTL() {
+		return axisStaticEdgeEnd
+	}
+	return axisStaticEdgeStart
 }
 
 func relativeOffset(position Position, inset line[optF64], direction Direction) float64 {

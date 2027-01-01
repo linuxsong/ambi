@@ -76,6 +76,8 @@ type flexItem struct {
 	// position from relative positioning, alignment and justification.
 	offsetMain  float64
 	offsetCross float64
+	// crossAnchor tells which cross edges lie on the line's, less the margin.
+	crossAnchor boxAnchor
 }
 
 // boxSizingAdjustment is the size that the item's size styles exclude.
@@ -110,6 +112,12 @@ type flexLine struct {
 	items       []flexItem
 	crossSize   float64
 	offsetCross float64
+	// fillsMain: the flexible lengths were resolved so that the items, margins
+	// and gaps add up to the container's inner main size.
+	fillsMain bool
+	// reachesFar: the margin box of the item placed last ends at the edge of
+	// the content box opposite to the one the first starts from.
+	reachesFar bool
 }
 
 // algoConstants holds values that are reused during the flexbox algorithm.
@@ -151,6 +159,8 @@ type algoConstants struct {
 
 	containerSize      Size[float64]
 	innerContainerSize Size[float64]
+	// linesReachFar is flexLine.reachesFar for the lines in the cross axis.
+	linesReachFar bool
 	// frame holds the edges of the container of size containerSize. It is set
 	// once that size is final, before any item is positioned.
 	frame boxFrame
@@ -317,7 +327,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	calculateCrossSize(flexLines, knownDimensions, &constants)
 
 	// 9. Handle 'align-content: stretch'.
-	handleAlignContentStretch(flexLines, knownDimensions, &constants)
+	linesFillCross := handleAlignContentStretch(flexLines, knownDimensions, &constants)
 
 	// 10. Collapse visibility:collapse items. (Not implemented upstream.)
 
@@ -341,7 +351,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	}
 
 	// 16. Align all flex lines per align-content.
-	alignFlexLinesPerAlignContent(flexLines, &constants, totalLineCrossSize)
+	alignFlexLinesPerAlignContent(flexLines, &constants, totalLineCrossSize, linesFillCross)
 
 	// The startmost item in a column is visited first. In a row the
 	// selected item's vertical position is independent of its siblings'
@@ -1292,6 +1302,7 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 	}
 
 	if exactlySized {
+		line.fillsMain = true
 		return
 	}
 
@@ -1322,9 +1333,10 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 		if first {
 			initialFreeSpace = freeSpace
 		}
+		isPartial := false
 		if factorSum < 1 {
 			if partial := initialFreeSpace * factorSum; math.Abs(partial) < math.Abs(freeSpace) {
-				freeSpace = partial
+				freeSpace, isPartial = partial, true
 			}
 		}
 
@@ -1393,6 +1405,11 @@ func (t *Tree) resolveFlexibleLengths(line *flexLine, constants *algoConstants, 
 			default:
 				child.frozen = true
 			}
+		}
+		if totalViolation == 0 {
+			// Every item took its share of the whole free space.
+			line.fillsMain = !isPartial && (growing || scaledSum > 0 || freeSpace == 0)
+			break
 		}
 
 		// f. Return to the start of this loop.
@@ -1595,12 +1612,13 @@ func calculateCrossSize(flexLines []flexLine, nodeSize Size[optF64], constants *
 }
 
 // handleAlignContentStretch grows the lines of a container with a definite
-// cross size and align-content: stretch so that they fill the container.
+// cross size and align-content: stretch so that they fill the container, and
+// reports whether it did.
 //
 // 9.4. Cross Size Determination: https://www.w3.org/TR/css-flexbox-1/#algo-line-stretch
-func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF64], constants *algoConstants) {
+func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF64], constants *algoConstants) bool {
 	if constants.alignContent != AlignContentStretch {
-		return
+		return false
 	}
 	dir := constants.dir
 	crossAxisPaddingBorder := crossAxisSum(constants.contentBoxInset, dir)
@@ -1615,13 +1633,15 @@ func handleAlignContentStretch(flexLines []flexLine, nodeSize Size[optF64], cons
 		linesTotalCross += flexLines[i].crossSize
 	}
 
-	if linesTotalCross < containerMinInnerCross {
-		remaining := containerMinInnerCross - linesTotalCross
-		addition := remaining / float64(len(flexLines))
-		for i := range flexLines {
-			flexLines[i].crossSize += addition
-		}
+	if linesTotalCross >= containerMinInnerCross {
+		return false
 	}
+	remaining := containerMinInnerCross - linesTotalCross
+	addition := remaining / float64(len(flexLines))
+	for i := range flexLines {
+		flexLines[i].crossSize += addition
+	}
+	return true
 }
 
 // determineUsedCrossSize determines the used cross size of each item: a
@@ -1639,6 +1659,8 @@ func (t *Tree) determineUsedCrossSize(flexLines []flexLine, constants *algoConst
 
 		for i := range line.items {
 			child := &line.items[i]
+			crossMargin := crossAxisSum(child.margin, dir)
+			fillsLine := false
 			if child.isStretched(dir) {
 				childStyle := &t.nodes[child.node].style
 				// This usage of max size is an exception to the rule that it
@@ -1646,14 +1668,20 @@ func (t *Tree) determineUsedCrossSize(flexLines []flexLine, constants *algoConst
 				// agree on this.
 				boxSizingAdjustment := child.boxSizingAdjustment(childStyle)
 				maxSizeIgnoringAspectRatio := sizeMaybeAdd(resolveSize(childStyle.MaxSize, constants.nodeInnerSize, effScale), optSize(boxSizingAdjustment))
-				target := maybeClampF(lineCrossSize-crossAxisSum(child.margin, dir),
-					child.minSize.cross(dir), maxSizeIgnoringAspectRatio.cross(dir))
-				pbCross := crossAxisSum(rectAdd(child.padding, child.border), dir)
-				child.targetSize.setCross(dir, f64Max(target, pbCross))
+				stretched := lineCrossSize - crossMargin
+				target := maybeClampF(stretched, child.minSize.cross(dir), maxSizeIgnoringAspectRatio.cross(dir))
+				target = f64Max(target, crossAxisSum(rectAdd(child.padding, child.border), dir))
+				child.targetSize.setCross(dir, target)
+				fillsLine = target == stretched
 			} else {
 				child.targetSize.setCross(dir, child.hypotheticalInnerSize.cross(dir))
 			}
-			child.outerTargetSize.setCross(dir, child.targetSize.cross(dir)+crossAxisSum(child.margin, dir))
+			outerCross := child.targetSize.cross(dir) + crossMargin
+			if fillsLine {
+				// (line-margin)+margin may differ from line in the last bit.
+				outerCross = lineCrossSize
+			}
+			child.outerTargetSize.setCross(dir, outerCross)
 		}
 	}
 }
@@ -1673,38 +1701,10 @@ func distributeRemainingFreeSpace(flexLines []flexLine, constants *algoConstants
 			usedSpace += line.items[i].outerTargetSize.main(dir)
 		}
 		freeSpace := constants.innerContainerSize.main(dir) - usedSpace
-		numAutoMargins := 0
-
-		for i := range line.items {
-			child := &line.items[i]
-			if child.marginIsAuto.mainStart(dir) {
-				numAutoMargins++
-			}
-			if child.marginIsAuto.mainEnd(dir) {
-				numAutoMargins++
-			}
+		if line.fillsMain {
+			freeSpace = 0 // What is left is the rounding error of the sum.
 		}
-
-		if freeSpace > 0 && numAutoMargins > 0 {
-			margin := freeSpace / float64(numAutoMargins)
-			for i := range line.items {
-				child := &line.items[i]
-				if child.marginIsAuto.mainStart(dir) {
-					if constants.isRow {
-						child.margin.Left = margin
-					} else {
-						child.margin.Top = margin
-					}
-				}
-				if child.marginIsAuto.mainEnd(dir) {
-					if constants.isRow {
-						child.margin.Right = margin
-					} else {
-						child.margin.Bottom = margin
-					}
-				}
-			}
-			// The auto margins absorbed all of the free space.
+		if freeSpace > 0 && distributeMainAxisAutoMargins(line.items, freeSpace, dir) {
 			freeSpace = 0
 		}
 
@@ -1718,9 +1718,53 @@ func distributeRemainingFreeSpace(flexLines []flexLine, constants *algoConstants
 			if layoutReverse {
 				index = numItems - 1 - i
 			}
-			line.items[index].offsetMain = computeAlignmentOffset(freeSpace, numItems, gap, justifyContentMode, layoutReverse, i == 0)
+			offset := computeAlignmentOffset(freeSpace, numItems, gap, justifyContentMode, layoutReverse, i == 0)
+			line.items[index].offsetMain = offset
+			if i == 0 {
+				line.reachesFar = reachesFarEdge(freeSpace, offset, justifyContentMode)
+			}
 		}
 	}
+}
+
+// distributeMainAxisAutoMargins shares freeSpace among the main-axis auto
+// margins of items, and reports whether there are any to absorb it.
+func distributeMainAxisAutoMargins(items []flexItem, freeSpace float64, dir FlexDirection) bool {
+	numAutoMargins := 0
+	for i := range items {
+		child := &items[i]
+		if child.marginIsAuto.mainStart(dir) {
+			numAutoMargins++
+		}
+		if child.marginIsAuto.mainEnd(dir) {
+			numAutoMargins++
+		}
+	}
+	if numAutoMargins == 0 {
+		return false
+	}
+	margin := freeSpace / float64(numAutoMargins)
+	for i := range items {
+		child := &items[i]
+		start, end := &child.margin.Left, &child.margin.Right
+		if dir.isColumn() {
+			start, end = &child.margin.Top, &child.margin.Bottom
+		}
+		if child.marginIsAuto.mainStart(dir) {
+			*start = margin
+		}
+		if child.marginIsAuto.mainEnd(dir) {
+			*end = margin
+		}
+	}
+	return true
+}
+
+// reachesFarEdge reports whether content aligned per mode ends at the far edge
+// of its container, given the offset of its first subject. mode is the result
+// of applyAlignmentFallback.
+func reachesFarEdge(freeSpace, firstOffset float64, mode AlignContent) bool {
+	return freeSpace == 0 || firstOffset == freeSpace || mode == AlignContentSpaceBetween
 }
 
 // resolveCrossAxisAutoMargins resolves cross-axis auto margins: an item with
@@ -1772,8 +1816,22 @@ func resolveCrossAxisAutoMargins(flexLines []flexLine, constants *algoConstants)
 				// 14. Align all flex items along the cross axis.
 				child.offsetCross = alignFlexItemsAlongCrossAxis(child, freeSpace, maxBaseline, maxBaselineToBottomDistance, constants)
 			}
+			child.crossAnchor = flexCrossAnchor(child, freeSpace, dir)
 		}
 	}
+}
+
+// flexCrossAnchor returns which cross edges of an item lie on its line's, less
+// the margin. A baseline offset can be nonzero even without free space.
+func flexCrossAnchor(child *flexItem, freeSpace float64, dir FlexDirection) boxAnchor {
+	onlyStartIsAuto := child.marginIsAuto.crossStart(dir) && !child.marginIsAuto.crossEnd(dir)
+	switch {
+	case freeSpace == 0 && child.offsetCross == 0:
+		return anchorBoth
+	case onlyStartIsAuto || child.offsetCross == freeSpace:
+		return anchorEnd
+	}
+	return anchorStart
 }
 
 // alignFlexItemsAlongCrossAxis aligns an item along the cross axis per
@@ -1867,11 +1925,18 @@ func determineContainerCrossSize(flexLines []flexLine, nodeSize Size[optF64], co
 // alignFlexLinesPerAlignContent aligns the flex lines per align-content.
 //
 // 9.6. Cross-Axis Alignment: https://www.w3.org/TR/css-flexbox-1/#algo-line-align
-func alignFlexLinesPerAlignContent(flexLines []flexLine, constants *algoConstants, totalCrossSize float64) {
+//
+// linesFillCross reports whether the lines were stretched over the container.
+// They also fill one that has just their total size.
+func alignFlexLinesPerAlignContent(flexLines []flexLine, constants *algoConstants, totalCrossSize float64, linesFillCross bool) {
 	numLines := len(flexLines)
 	gap := constants.gap.cross(constants.dir)
 	totalCrossAxisGap := sumAxisGaps(gap, numLines)
 	freeSpace := constants.innerContainerSize.cross(constants.dir) - totalCrossSize - totalCrossAxisGap
+	inset := crossAxisSum(constants.contentBoxInset, constants.dir)
+	if linesFillCross || totalCrossSize+totalCrossAxisGap+inset == constants.containerSize.cross(constants.dir) {
+		freeSpace = 0
+	}
 	alignContentMode := applyAlignmentFallback(freeSpace, numLines, constants.alignContent)
 
 	for i := range flexLines {
@@ -1879,7 +1944,11 @@ func alignFlexLinesPerAlignContent(flexLines []flexLine, constants *algoConstant
 		if constants.isWrapReverse {
 			index = numLines - 1 - i
 		}
-		flexLines[index].offsetCross = computeAlignmentOffset(freeSpace, numLines, gap, alignContentMode, constants.isWrapReverse, i == 0)
+		offset := computeAlignmentOffset(freeSpace, numLines, gap, alignContentMode, constants.isWrapReverse, i == 0)
+		flexLines[index].offsetCross = offset
+		if i == 0 {
+			constants.linesReachFar = reachesFarEdge(freeSpace, offset, alignContentMode)
+		}
 	}
 }
 
@@ -1914,9 +1983,10 @@ func flexBaselineItem(lines []flexLine, c *algoConstants) *flexItem {
 // calculateFlexItem computes an item's baseline before relative offsets.
 // Only a final layout also stores its geometry and accumulates overflow.
 //
-// cursorMain is the main-axis position reached so far in lineItems items, and
-// lineArea the line's cross-axis extent.
-func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float64, lineItems int, lineArea line[float64], totalOverflowRect *Rect[float64], constants *algoConstants) {
+// cursorMain is the main-axis position reached so far in lineItems items,
+// isFar is set for the item that ends at the far edge of the content box, and
+// lineArea is the line's cross-axis extent.
+func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float64, lineItems int, isFar bool, lineArea line[float64], totalOverflowRect *Rect[float64], constants *algoConstants) {
 	containerSize := constants.containerSize
 	dir := constants.dir
 	layoutDirection := constants.layoutDirection
@@ -1949,20 +2019,40 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float
 	}
 	isRTLRow := dir.isRow() && layoutDirection.isRTL()
 	mainFrame := constants.frame.main(dir)
-	mainSettler := newEdgeSettler(mainFrame.content(), line[float64]{}, mainFrame, lineItems, *cursorMain, size.main(dir))
+	mainArea := mainFrame.flowArea(constants.innerContainerSize.main(dir), isRTLRow)
+	mainSettler := newEdgeSettler(mainArea, line[float64]{}, mainFrame, mainFrame.tolerance(lineItems, *cursorMain, size.main(dir)))
 	var main line[float64]
 	if isRTLRow {
-		main = mainSettler.fromEnd(*cursorMain-item.offsetMain-item.margin.mainEnd(dir), size.Width)
+		end := *cursorMain - item.offsetMain - item.margin.mainEnd(dir)
+		anchor, start := anchorEnd, end-size.Width
+		if isFar {
+			anchor, start = anchorBoth, mainArea.start+item.margin.mainStart(dir)
+		}
+		main = mainSettler.place(anchor, start, end, size.Width)
 		*cursorMain = main.start - item.margin.mainStart(dir)
 		main = shiftLine(main, -item.relativeInset.main(dir))
 	} else {
-		main = mainSettler.fromStart(*cursorMain+item.offsetMain+item.margin.mainStart(dir), size.main(dir))
+		start := *cursorMain + item.offsetMain + item.margin.mainStart(dir)
+		anchor, end := anchorStart, start+size.main(dir)
+		if isFar {
+			anchor, end = anchorBoth, mainArea.end-item.margin.mainEnd(dir)
+		}
+		main = mainSettler.place(anchor, start, end, size.main(dir))
 		*cursorMain = main.end + item.margin.mainEnd(dir)
 		main = shiftLine(main, item.relativeInset.main(dir))
 	}
 	crossMargin := line[float64]{start: item.margin.crossStart(dir), end: item.margin.crossEnd(dir)}
-	crossSettler := newEdgeSettler(lineArea, crossMargin, constants.frame.cross(dir), 0, lineArea.start, size.cross(dir))
-	cross := shiftLine(crossSettler.fromStart(flowStartCross, size.cross(dir)), item.relativeInset.cross(dir))
+	crossFrame := constants.frame.cross(dir)
+	crossSettler := newEdgeSettler(lineArea, crossMargin, crossFrame, crossFrame.tolerance(0, lineArea.start, size.cross(dir)))
+	crossStart, crossEnd := flowStartCross, flowStartCross+size.cross(dir)
+	if item.crossAnchor != anchorStart {
+		crossEnd = lineArea.end - crossMargin.end
+	}
+	if item.crossAnchor == anchorEnd {
+		crossStart = crossEnd - size.cross(dir)
+	}
+	cross := crossSettler.place(item.crossAnchor, crossStart, crossEnd, size.cross(dir))
+	cross = shiftLine(cross, item.relativeInset.cross(dir))
 
 	location := Point[float64]{X: main.start, Y: cross.start}
 	end := Point[float64]{X: main.end, Y: cross.end}
@@ -2002,16 +2092,29 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float
 }
 
 // flexLineArea advances cursorCross over the next of lineCount lines and
-// returns the line's cross-axis extent.
-func flexLineArea(l *flexLine, cursorCross *float64, lineCount int, constants *algoConstants) line[float64] {
+// returns the line's cross-axis extent. isFar is set for the line that ends at
+// the far edge of the content box.
+func flexLineArea(l *flexLine, cursorCross *float64, lineCount int, isFar bool, constants *algoConstants) line[float64] {
 	frame := constants.frame.cross(constants.dir)
-	settler := newEdgeSettler(frame.content(), line[float64]{}, frame, lineCount, *cursorCross, l.crossSize)
-	if constants.isColumn && constants.layoutDirection.isRTL() {
-		area := settler.fromEnd(*cursorCross-l.offsetCross, l.crossSize)
+	isRTLColumn := constants.isColumn && constants.layoutDirection.isRTL()
+	content := frame.flowArea(constants.innerContainerSize.cross(constants.dir), isRTLColumn)
+	settler := newEdgeSettler(content, line[float64]{}, frame, frame.tolerance(lineCount, *cursorCross, l.crossSize))
+	if isRTLColumn {
+		end := *cursorCross - l.offsetCross
+		anchor, start := anchorEnd, end-l.crossSize
+		if isFar {
+			anchor, start = anchorBoth, content.start
+		}
+		area := settler.place(anchor, start, end, l.crossSize)
 		*cursorCross = area.start
 		return area
 	}
-	area := settler.fromStart(*cursorCross+l.offsetCross, l.crossSize)
+	start := *cursorCross + l.offsetCross
+	anchor, end := anchorStart, start+l.crossSize
+	if isFar {
+		anchor, end = anchorBoth, content.end
+	}
+	area := settler.place(anchor, start, end, l.crossSize)
 	*cursorCross = area.end
 	return area
 }
@@ -2031,7 +2134,8 @@ func (t *Tree) calculateLayoutLine(l *flexLine, lineArea line[float64], overflow
 		if dir.isReverse() {
 			index = n - 1 - i
 		}
-		t.calculateFlexItem(runModePerformLayout, &l.items[index], &cursorMain, n, lineArea, overflowRect, constants)
+		isFar := l.reachesFar && i == n-1
+		t.calculateFlexItem(runModePerformLayout, &l.items[index], &cursorMain, n, isFar, lineArea, overflowRect, constants)
 	}
 }
 
@@ -2052,11 +2156,11 @@ func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, f
 		if constants.isWrapReverse {
 			index = n - 1 - i
 		}
-		lineArea := flexLineArea(&flexLines[index], &cursorCross, n, constants)
+		lineArea := flexLineArea(&flexLines[index], &cursorCross, n, constants.linesReachFar && i == n-1, constants)
 		if mode == runModeBaseline {
 			if first != nil {
 				main := constants.frame.main(constants.dir)[frameContentStart]
-				t.calculateFlexItem(mode, first, &main, 1, lineArea, &overflowRect, constants)
+				t.calculateFlexItem(mode, first, &main, 1, false, lineArea, &overflowRect, constants)
 			}
 			return Rect[float64]{}
 		}

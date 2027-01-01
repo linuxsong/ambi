@@ -198,7 +198,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
-	t.trackSizingAlgorithm(
+	columnFill := t.trackSizingAlgorithm(
 		abstractAxisInline,
 		c.innerMinSize.Width,
 		c.innerMaxSize.Width,
@@ -234,7 +234,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		items[i].hasGridAreaSizeCache = false
 	}
 
-	t.trackSizingAlgorithm(
+	rowFill := t.trackSizingAlgorithm(
 		abstractAxisBlock,
 		c.innerMinSize.Height,
 		c.innerMaxSize.Height,
@@ -306,7 +306,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisInline)
 		}
-		t.trackSizingAlgorithm(
+		columnFill = t.trackSizingAlgorithm(
 			abstractAxisInline,
 			c.innerMinSize.Width,
 			c.innerMaxSize.Width,
@@ -357,7 +357,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		for i := range items {
 			items[i].clearTrackContributions(abstractAxisBlock)
 		}
-		t.trackSizingAlgorithm(
+		rowFill = t.trackSizingAlgorithm(
 			abstractAxisBlock,
 			c.innerMinSize.Height,
 			c.innerMaxSize.Height,
@@ -391,14 +391,10 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 
 	// 8. Track Alignment.
 	c.frame = newBoxFrame(containerBorderBox, c.border, scrollbarInset(c.scrollbarGutter, c.direction), c.padding)
-	originX := c.frame.x[frameContentStart]
-	if inlineWithoutScrollbar := f64Max(containerBorderBox.Width-c.paddingBorderSize.Width, 0); c.direction.isRTL() && c.scrollbarGutter.X > inlineWithoutScrollbar {
-		// A gutter wider than the container only takes the space there is.
-		originX = c.border.Left + inlineWithoutScrollbar + c.padding.Left
-	}
 	alignTracks(
 		containerContentBox.Width,
-		originX,
+		horizontalAxisSum(c.contentBoxInset),
+		columnFill,
 		&c.frame.x,
 		columns,
 		c.justifyContent,
@@ -406,7 +402,8 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	)
 	alignTracks(
 		containerContentBox.Height,
-		c.frame.y[frameContentStart],
+		verticalAxisSum(c.contentBoxInset),
+		rowFill,
 		&c.frame.y,
 		rows,
 		c.alignContent,
@@ -464,6 +461,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			box := &pending[i]
 			it := &items[box.order]
 			box.location.Y += it.baselineShim
+			it.end.Y += it.baselineShim
 			box.margin.Top += it.baselineShim
 			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
 		}

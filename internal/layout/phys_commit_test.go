@@ -345,40 +345,74 @@ func TestPhysCommitAncestorEndOnly(t *testing.T) {
 }
 
 func TestPhysCommitFlexLinesWithMarginsAndRelativeInsets(t *testing.T) {
+	const perRow = 4
+	// inset is the relative offset of the two middle items of each row.
+	build := func(direction Direction, inset Dimension) (*Tree, NodeID, []NodeID) {
+		tree := NewTree()
+		plain := DefaultStyle()
+		plain.FlexGrow, plain.FlexShrink, plain.FlexBasis = 1, 0, Percent(22)
+		indented := plain
+		indented.Margin.Top = Length(3.3) // No item edge marks the line start here.
+		shifted := plain
+		shifted.Inset.Left = inset
+		var items []NodeID
+		for range 3 {
+			items = append(items, tree.NewLeaf(indented, nil), tree.NewLeaf(shifted, nil),
+				tree.NewLeaf(shifted, nil), tree.NewLeaf(plain, nil))
+		}
+		s := DefaultStyle()
+		s.Direction, s.FlexWrap = direction, FlexWrapWrap
+		s.Size = lengthSize(101.25, 87.3)
+		root := tree.NewNode(s, items...)
+		mustCompute(t, tree, root, definiteAvailable(200, 200), Options{RoundingScale: 1.75})
+		return tree, root, items
+	}
 	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
 		t.Run(fmt.Sprint(direction), func(t *testing.T) {
-			tree := NewTree()
-			base := DefaultStyle()
-			base.FlexGrow, base.FlexShrink, base.FlexBasis = 1, 0, Percent(30)
-			indented := base
-			indented.Margin.Top = Length(3.3) // No item edge marks the line start here.
-			shifted := base
-			shifted.Inset.Left = Length(0.7)
-			var items []NodeID
-			for range 3 {
-				items = append(items, tree.NewLeaf(indented, nil), tree.NewLeaf(shifted, nil), tree.NewLeaf(shifted, nil))
+			tree, root, items := build(direction, Length(0.7))
+			control, controlRoot, controlItems := build(direction, Auto())
+			at := func(tree *Tree, id NodeID) line[float64] {
+				return line[float64]{start: tree.nodes[id].unrounded.location.X, end: tree.physEnd(id).X}
 			}
-			s := DefaultStyle()
-			s.Direction, s.FlexWrap = direction, FlexWrapWrap
-			s.Size = lengthSize(101.25, 87.3)
-			root := tree.NewNode(s, items...)
-			mustCompute(t, tree, root, definiteAvailable(200, 200), Options{RoundingScale: 1.75})
+			for row := range 3 {
+				// The neighbor stays where the shifted item would have ended.
+				shifted, plain := items[row*perRow+2], items[row*perRow+3]
+				got, place := at(tree, plain), at(control, controlItems[row*perRow+2])
+				if want := at(control, controlItems[row*perRow+3]); got != want {
+					t.Fatalf("row %d: a sibling's inset moved its neighbor to %v, want %v", row, got, want)
+				}
+				if direction.isRTL() && got.end != place.start || !direction.isRTL() && got.start != place.end {
+					t.Fatalf("row %d: neighbor %v does not meet the place of the shifted item %v", row, got, place)
+				}
+				if got := at(tree, shifted); got == place || math.Abs(got.start-place.start-0.7*1.75) > 1e-6 {
+					t.Fatalf("row %d: shifted item at %v, its place is %v", row, got, place)
+				}
+			}
 			check := func() {
+				origin := tree.nodes[root].roundOrigin
+				commitAt(control, controlRoot, origin.X, origin.Y)
 				for row := range 3 {
-					a, b := mustPhysRect(t, tree, items[row*3+1]), mustPhysRect(t, tree, items[row*3+2])
+					rects := make([]PhysRect, perRow)
+					for i := range rects {
+						rects[i] = mustPhysRect(t, tree, items[row*perRow+i])
+					}
+					first, a, b, plain := rects[0], rects[1], rects[2], rects[3]
 					if direction.isRTL() {
 						a, b = b, a
 					}
 					if a.X1 != b.X0 {
 						t.Fatalf("row %d: items with equal insets do not meet: %+v %+v", row, a, b)
 					}
-					if first := mustPhysRect(t, tree, items[row*3]); first.Y1 != a.Y1 {
-						t.Fatalf("row %d: item with a start margin ends at %d, its line at %d", row, first.Y1, a.Y1)
+					if want := mustPhysRect(t, control, controlItems[row*perRow+3]); plain != want {
+						t.Fatalf("row %d: a sibling's inset moved its neighbor to %+v, want %+v", row, plain, want)
+					}
+					if first.Y1 != a.Y1 || plain.Y0 != a.Y0 || plain.Y1 != a.Y1 {
+						t.Fatalf("row %d: items do not share their line: %+v", row, rects)
 					}
 					if row == 0 {
 						continue
 					}
-					if above := mustPhysRect(t, tree, items[row*3-3]); above.Y1 != a.Y0 {
+					if above := mustPhysRect(t, tree, items[(row-1)*perRow]); above.Y1 != a.Y0 {
 						t.Fatalf("row %d starts at %d, the row above ends at %d", row, a.Y0, above.Y1)
 					}
 				}
@@ -522,51 +556,126 @@ func TestPhysCommitKeepsRealGaps(t *testing.T) {
 }
 
 func TestSnapEdge(t *testing.T) {
+	negZero, inf, nan := math.Copysign(0, -1), math.Inf(1), math.NaN()
 	tol := edgeTolerance(0, 100)
+	bits := math.Float64bits
 	for _, tc := range []struct {
 		name    string
 		x, tol  float64
 		targets []float64
 		want    float64
 	}{
-		{"nearest", 100, tol, []float64{100 + 0x1p-44, 100 - 0x1p-46}, 100 - 0x1p-46},
-		{"exact", 100, tol, []float64{100 + 0x1p-46, 100}, 100},
-		{"out of range", 100, tol, []float64{100 + 1e-9}, 100},
+		{"nearest first", 100, tol, []float64{100 - 0x1p-46, 100 + 0x1p-44}, 100 - 0x1p-46},
+		{"nearest last", 100, tol, []float64{100 + 0x1p-44, 100 - 0x1p-46}, 100 - 0x1p-46},
+		{"a tie takes the last", 100, tol, []float64{100 - 0x1p-46, 100 + 0x1p-46}, 100 + 0x1p-46},
+		{"exact first", 100, tol, []float64{100, 100 + 0x1p-46}, 100},
+		{"exact last", 100, tol, []float64{100 + 0x1p-46, 100}, 100},
+		{"out of range", 100, tol, []float64{100 + 1e-9, 100 - 1e-9}, 100},
 		{"no targets", 100, tol, nil, 100},
-		{"NaN target", 100, tol, []float64{math.NaN()}, 100},
-		{"infinite tolerance", 100, math.Inf(1), []float64{0}, 100},
-		{"infinite x", math.Inf(1), tol, []float64{0, 100}, math.Inf(1)},
+		{"NaN target", 100, tol, []float64{nan, 100 + 0x1p-46}, 100 + 0x1p-46},
+		{"infinite x", inf, tol, []float64{0, 100}, inf},
+		{"NaN x", nan, tol, []float64{0, 1}, nan},
+		{"zero takes the target's sign", 0, tol, []float64{negZero, 1}, negZero},
+		{"negative zero takes the target's sign", negZero, tol, []float64{0, 1}, 0},
+		{"the first zero wins", 0, tol, []float64{negZero, 0}, negZero},
+		{"zero tolerance", negZero, 0, []float64{0, 1}, 0},
+		{"negative zero tolerance", 1, negZero, []float64{1 + 0x1p-52, 2}, 1},
+		{"negative tolerance", 100, -1, []float64{100 + 0x1p-46, 100.5}, 100},
+		{"negative tolerance, exact", negZero, -1, []float64{1, 0}, 0},
+		{"infinite tolerance", 100, inf, []float64{0, 101}, 100},
+		{"infinite tolerance, exact", negZero, inf, []float64{0, 0}, negZero},
+		{"negative infinite tolerance, exact", negZero, -inf, []float64{0, 0}, negZero},
+		{"NaN tolerance, exact", negZero, nan, []float64{0, 0}, negZero},
 	} {
-		if got := snapEdge(tc.x, tc.tol, tc.targets...); got != tc.want {
+		if got := snapEdge(tc.x, tc.tol, tc.targets...); bits(got) != bits(tc.want) {
 			t.Errorf("%s: snapEdge = %v, want %v", tc.name, got, tc.want)
 		}
-	}
-	if got := snapEdge(math.NaN(), tol, 0); got == got {
-		t.Errorf("snapEdge(NaN) = %v", got)
-	}
-	for _, tc := range []struct {
-		name         string
-		x, tol, a, b float64
-		want         float64
-	}{
-		{"exact_a", 100, tol, 100, 100 + 0x1p-46, 100},
-		{"exact_b", 100, tol, 100 + 0x1p-46, 100, 100},
-		{"near_a", 100, tol, 100 - 0x1p-46, 100 + 0x1p-44, 100 - 0x1p-46},
-		{"near_b", 100, tol, 100 + 0x1p-44, 100 - 0x1p-46, 100 - 0x1p-46},
-		{"tie_prefers_b", 100, tol, 100 - 0x1p-46, 100 + 0x1p-46, 100 + 0x1p-46},
-		{"out_of_range", 100, tol, 100 + 1e-9, 100 - 1e-9, 100},
-		{"nan_a_valid_b", 100, tol, math.NaN(), 100 + 0x1p-46, 100 + 0x1p-46},
-		{"inf_tol", 100, math.Inf(1), 0, 100, 100},
-		{"nan_tol", 100, math.NaN(), 0, 100, 100},
-	} {
-		got2 := snapEdge2(tc.x, tc.tol, tc.a, tc.b)
-		wantRef := snapEdge(tc.x, tc.tol, tc.a, tc.b)
-		if math.Float64bits(got2) != math.Float64bits(tc.want) || math.Float64bits(got2) != math.Float64bits(wantRef) {
-			t.Errorf("%s: snapEdge2=%v want=%v ref=%v", tc.name, got2, tc.want, wantRef)
+		if len(tc.targets) != 2 {
+			continue
+		}
+		if got := snapEdge2(tc.x, tc.tol, tc.targets[0], tc.targets[1]); bits(got) != bits(tc.want) {
+			t.Errorf("%s: snapEdge2 = %v, want %v", tc.name, got, tc.want)
 		}
 	}
-	if got := snapEdge2(math.NaN(), tol, 0, 1); !math.IsNaN(got) {
-		t.Errorf("snapEdge2(NaN) = %v", got)
+
+	values := []float64{0, negZero, 0x1p-1074, -0x1p-1074, 1, 1 + 0x1p-52, 1 - 0x1p-53, -1, 1.5, 1e-5, math.MaxFloat64, inf, -inf, nan}
+	tolerances := []float64{0, negZero, 0x1p-1074, 0x1p-52, 1e-5, 0.5, math.MaxFloat64, -0x1p-1074, -0x1p-52, -1, -math.MaxFloat64, inf, -inf, nan}
+	for _, x := range values {
+		for _, tol := range tolerances {
+			for _, a := range values {
+				for _, b := range values {
+					checkSnapEdge(t, x, tol, a, b)
+				}
+			}
+		}
+	}
+}
+
+// checkSnapEdge checks that both variants agree and follow the definition.
+func checkSnapEdge(t *testing.T, x, tol, a, b float64) {
+	t.Helper()
+	bits := math.Float64bits
+	got := snapEdge(x, tol, a, b)
+	if got2 := snapEdge2(x, tol, a, b); bits(got2) != bits(got) {
+		t.Errorf("snapEdge2(%v, %v, %v, %v) = %v, snapEdge = %v", x, tol, a, b, got2, got)
+	}
+	want := x
+	switch {
+	case !isFinite64(tol):
+	case x == a:
+		want = a
+	case x == b:
+		want = b
+	case math.Abs(x-a) <= tol && !(math.Abs(x-b) <= math.Abs(x-a)):
+		want = a
+	case math.Abs(x-b) <= tol:
+		want = b
+	}
+	if bits(got) != bits(want) {
+		t.Errorf("snapEdge(%v, %v, %v, %v) = %v, want %v", x, tol, a, b, got, want)
+	}
+}
+
+func TestEdgeTolerance(t *testing.T) {
+	// The cap takes over where (ops+4)*magnitude passes 2e10. Most of these
+	// products are inexact.
+	for _, tc := range []struct {
+		ops       int
+		magnitude float64
+		capped    bool
+	}{
+		{0, 0, false},
+		{10, 101, false},
+		{0, 4.9e9, false},
+		{0, 5.1e9, true},
+		{96, 1.9e8, false},
+		{96, 2.1e8, true},
+		{100000, 0x1p30, true},
+		{28, 0x1p47, true},
+		{0, math.MaxFloat64, true},
+	} {
+		want := float64(tc.ops+4) * 5e-16 * tc.magnitude
+		if (want > 1e-5) != tc.capped {
+			t.Fatalf("ops %d, magnitude %v: %v is on the wrong side of the cap", tc.ops, tc.magnitude, want)
+		}
+		if tc.capped {
+			want = 1e-5
+		}
+		if got := edgeTolerance(tc.ops, tc.magnitude); got != want {
+			t.Errorf("edgeTolerance(%d, %v) = %v, want %v", tc.ops, tc.magnitude, got, want)
+		}
+	}
+	for _, magnitude := range []float64{math.Inf(1), math.NaN()} {
+		tol := edgeTolerance(0, magnitude)
+		if isFinite64(tol) {
+			t.Errorf("edgeTolerance(0, %v) = %v, want no finite tolerance", magnitude, tol)
+		}
+		if got := snapEdge(100, tol, 100+0x1p-46); got != 100 {
+			t.Errorf("magnitude %v: snapEdge moved to %v", magnitude, got)
+		}
+		if got := snapEdge2(100, tol, 100+0x1p-46, 101); got != 100 {
+			t.Errorf("magnitude %v: snapEdge2 moved to %v", magnitude, got)
+		}
 	}
 }
 

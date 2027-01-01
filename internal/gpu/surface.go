@@ -142,7 +142,8 @@ func (s *Surface) chooseFormat() error {
 	return nil
 }
 
-// Format returns the surface texture format (BGRA8Unorm or RGBA8Unorm).
+// Format returns the surface texture format (BGRA8Unorm, RGBA8Unorm, or
+// RGBA16Float).
 func (s *Surface) Format() webgpu.TextureFormat { return s.format }
 
 // ColorSpace returns the active or pending surface presentation color space.
@@ -159,6 +160,8 @@ func isValidSurfaceColorPair(format webgpu.TextureFormat, cs webgpu.SurfaceColor
 	switch format {
 	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm:
 		return cs == webgpu.SurfaceColorSpaceSRGB || cs == webgpu.SurfaceColorSpaceDisplayP3
+	case webgpu.TextureFormatRGBA16Float:
+		return cs == webgpu.SurfaceColorSpaceExtendedLinearSRGB
 	default:
 		return false
 	}

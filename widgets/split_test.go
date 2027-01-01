@@ -1700,6 +1700,93 @@ func splitR8DoubleClick(t *testing.T, h *dev.Headless, id string) {
 	splitR8Settle(t, h)
 }
 
+func TestSplitViewR8ConsecutiveDragSessions(t *testing.T) {
+	t.Parallel()
+
+	leftSize, rightSize := core.NewState(float32(100)), core.NewState(float32(100))
+	var leftEnds, rightEnds []float32
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.SplitView(
+			widgets.Pane(core.Text("L")).ID("seq-l").Size(leftSize.Get(cx)).MinSize(40).
+				OnResize(func(_ *core.Cx, value float32) { leftSize.Set(value) }).
+				OnResizeEnd(func(_ *core.Cx, value float32) { leftEnds = append(leftEnds, value) }),
+			widgets.Pane(core.Text("R")).ID("seq-r").Size(rightSize.Get(cx)).MinSize(40).
+				OnResize(func(_ *core.Cx, value float32) { rightSize.Set(value) }).
+				OnResizeEnd(func(_ *core.Cx, value float32) { rightEnds = append(rightEnds, value) }),
+		).Style(core.NewStyle().Width(206).Height(80).Build()).Element()
+	}), dev.WithSize(250, 120), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	splitR8Settle(t, h)
+
+	wantLeft := []float32{120, 85, 90}
+	wantRight := []float32{80, 115, 110}
+	for i, delta := range []float32{20, -35, 5} {
+		divider, _ := h.Find("seq-l-divider")
+		point := divider.Bounds().Center()
+		h.SendPointer(splitDragEvent(core.PointerDown, point))
+		h.SendPointer(splitDragEvent(core.PointerMove, core.Point{X: point.X + delta, Y: point.Y}))
+		h.SendPointer(splitDragEvent(core.PointerUp, core.Point{X: point.X + delta, Y: point.Y}))
+		splitR8Settle(t, h)
+		if leftSize.Peek() != wantLeft[i] || rightSize.Peek() != wantRight[i] ||
+			!slices.Equal(leftEnds, wantLeft[:i+1]) || !slices.Equal(rightEnds, wantRight[:i+1]) {
+			t.Fatalf("drag %d sizes=%v/%v ends=%v/%v", i+1, leftSize.Peek(), rightSize.Peek(), leftEnds, rightEnds)
+		}
+	}
+	divider, _ := h.Find("seq-l-divider")
+	strayMove := splitDragEvent(core.PointerMove, core.Point{X: divider.Bounds().Center().X + 30, Y: divider.Bounds().Center().Y})
+	strayMove.Buttons = core.PointerButtonsNone
+	h.SendPointer(strayMove)
+	splitR8Settle(t, h)
+	if leftSize.Peek() != 90 || rightSize.Peek() != 110 || len(leftEnds) != 3 || len(rightEnds) != 3 {
+		t.Fatalf("post-drag move leaked state: sizes=%v/%v ends=%v/%v", leftSize.Peek(), rightSize.Peek(), leftEnds, rightEnds)
+	}
+}
+
+func TestSplitViewR8ZeroBudgetResetAndReopen(t *testing.T) {
+	t.Parallel()
+
+	for _, test := range []struct {
+		name           string
+		neighborClosed bool
+		reset          bool
+	}{
+		{name: "reset", neighborClosed: true, reset: true},
+		{name: "reopen"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			leftClosed, rightClosed := core.NewState(true), core.NewState(test.neighborClosed)
+			var collapses []bool
+			var resizes, ends []float32
+			h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+				return widgets.SplitView(
+					widgets.Pane(core.Text("L")).ID("zb-l").Size(100).MinSize(60).Collapsible().
+						Collapsed(leftClosed.Get(cx)).
+						OnCollapse(func(_ *core.Cx, closed bool) { collapses = append(collapses, closed); leftClosed.Set(closed) }).
+						OnResize(func(_ *core.Cx, value float32) { resizes = append(resizes, value) }).
+						OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+					widgets.Pane(core.Text("R")).ID("zb-r").Size(100).MinSize(40).Collapsible().
+						Collapsed(rightClosed.Get(cx)).
+						OnCollapse(func(_ *core.Cx, closed bool) { collapses = append(collapses, closed); rightClosed.Set(closed) }),
+				).Style(core.NewStyle().Width(6).Height(80).Build()).Element()
+			}), dev.WithSize(100, 120), dev.WithVerifyIncremental(true))
+			defer h.Close()
+			splitR8Settle(t, h)
+			if test.reset {
+				splitR8DoubleClick(t, h, "zb-l-divider")
+			} else if !h.PerformAction("zb-l-divider", "increment", "") {
+				t.Fatal("zero-budget reopen action was not handled")
+			}
+			splitR8Settle(t, h)
+			if !leftClosed.Peek() || rightClosed.Peek() != test.neighborClosed ||
+				len(collapses) != 0 || len(resizes) != 0 || len(ends) != 0 {
+				t.Fatalf("zero-budget mutation: closed=%v/%v collapses=%v resizes=%v ends=%v",
+					leftClosed.Peek(), rightClosed.Peek(), collapses, resizes, ends)
+			}
+		})
+	}
+}
+
 func TestSplitViewR8ResetProjectionMatrix(t *testing.T) {
 	t.Parallel()
 

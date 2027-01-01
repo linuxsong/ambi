@@ -1866,7 +1866,11 @@ func TestTabsR8EmptyKeyMiddleClickAndReveal(t *testing.T) {
 	t.Parallel()
 
 	var closed []string
-	h := dev.NewHeadless(core.Func(func(*core.Cx) core.Element {
+	mounted := core.NewState(true)
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		if !mounted.Get(cx) {
+			return core.Div()
+		}
 		tb := widgets.Tabs("").Style(core.NewStyle().Width(180).Build()).
 			OnClose(func(_ *core.Cx, key string) { closed = append(closed, key) })
 		for i := range 8 {
@@ -1897,8 +1901,46 @@ func TestTabsR8EmptyKeyMiddleClickAndReveal(t *testing.T) {
 	if len(closed) != 0 {
 		t.Fatalf("empty key PointerUp without Down closed %v", closed)
 	}
-	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt})
-	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, Button: core.PointerButtonMiddle, Position: pt})
+	middleEvent := func(phase core.PointerPhase, pointerID core.PointerID) core.PointerEvent {
+		return core.PointerEvent{
+			Phase: phase, Type: core.PointerPen, PointerID: pointerID,
+			Button: core.PointerButtonMiddle, Position: pt,
+		}
+	}
+	down := middleEvent(core.PointerDown, 7)
+	down.Buttons = core.PointerButtonsMiddle
+	h.SendPointer(down)
+	h.SendPointer(middleEvent(core.PointerUp, 8))
+	tabsR8Settle(t, h)
+	if len(closed) != 0 {
+		t.Fatalf("different pointer closed empty-key tab: %v", closed)
+	}
+	cancel := middleEvent(core.PointerCancel, 7)
+	cancel.Button = core.PointerButtonNone
+	h.SendPointer(cancel)
+	h.SendPointer(middleEvent(core.PointerUp, 7))
+	tabsR8Settle(t, h)
+	if len(closed) != 0 {
+		t.Fatalf("PointerCancel did not clear empty-key press: %v", closed)
+	}
+	h.SendPointer(down)
+	mounted.Set(false)
+	tabsR8Settle(t, h)
+	if _, ok := h.Find("empty-reveal-selected"); ok {
+		t.Fatal("empty-key tab remained mounted")
+	}
+	mounted.Set(true)
+	tabsR8Settle(t, h)
+	if _, ok := h.Find("empty-reveal-selected"); !ok {
+		t.Fatal("empty-key tab did not remount")
+	}
+	h.SendPointer(middleEvent(core.PointerUp, 7))
+	tabsR8Settle(t, h)
+	if len(closed) != 0 {
+		t.Fatalf("unmount did not clear empty-key press: %v", closed)
+	}
+	h.SendPointer(down)
+	h.SendPointer(middleEvent(core.PointerUp, 7))
 	tabsR8Settle(t, h)
 	if !slices.Equal(closed, []string{""}) {
 		t.Fatalf("valid empty-key middle click closed %v, want one empty key", closed)

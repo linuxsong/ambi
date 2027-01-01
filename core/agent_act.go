@@ -584,6 +584,11 @@ func (w *Window) mapSemanticActionStatus(
 			Code:    corebridge.AgentErrDisabled,
 			Message: "element " + req.Target + " is blocked by overlay",
 		}}
+	case semActionBlockedByComposition:
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "element " + req.Target + " is blocked by active IME composition",
+		}}
 	case semActionNotSupported:
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrBadRequest,

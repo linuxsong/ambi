@@ -1,10 +1,12 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
@@ -1454,5 +1456,303 @@ func TestSemanticDisabledActionMatrixAndOnSetValueReceipt(t *testing.T) {
 	// EditableText InputFilter rejection stays mapped to semActionFilterReject.
 	if st := runSemAction(hc.win, filteredRef.NodeID(), semActSetValue, "!"); st != semActionFilterReject {
 		t.Fatalf("EditableText InputFilter reject status = %v, want semActionFilterReject", st)
+	}
+}
+
+var valueActionOps = []semActionMask{semActSetValue, semActIncrement, semActDecrement}
+
+// valueActionFixture is a stepper-shaped tree: a container whose value actions
+// wrap the field being edited, next to a field that carries the actions itself.
+type valueActionFixture struct {
+	hc          *headlessCore
+	state       *TextFieldState
+	direct      *TextFieldState
+	popup       *TextFieldState
+	popupOpen   *State[bool]
+	popupSpec   OverlaySpec
+	config      *State[string]
+	actions     []string
+	dismissed   int
+	onDismissed func()
+}
+
+func newValueActionFixture(t *testing.T, popup OverlaySpec) *valueActionFixture {
+	t.Helper()
+	fx := &valueActionFixture{
+		state: NewTextFieldState("10"), direct: NewTextFieldState("20"), popup: NewTextFieldState("30"),
+		popupOpen: NewState(false), popupSpec: popup,
+		config: NewState(""),
+	}
+	record := func(name string) func(*Cx) {
+		return func(*Cx) { fx.actions = append(fx.actions, name) }
+	}
+	withActions := func(name string) *SemanticsBuilder {
+		return NewSemantics().Role(RoleSlider).
+			OnSetValue(func(*Cx, string) bool { record(name + ".set")(nil); return true }).
+			OnIncrement(record(name + ".inc")).
+			OnDecrement(record(name + ".dec"))
+	}
+	stepper := func(config string) *SemanticsBuilder {
+		builder := withActions("stepper")
+		switch config {
+		case "disabled":
+			return builder.Disabled(true)
+		case "busy":
+			return builder.Busy(true)
+		case "read-only":
+			return builder.ReadOnly(true)
+		case "no-callbacks":
+			return builder.OnSetValue(nil).OnIncrement(nil).OnDecrement(nil)
+		}
+		return builder
+	}
+	fx.popupSpec.Content = func(*Cx) Element {
+		return EditableText(EditableTextSpec{State: fx.popup}).ID("popup").Style(imeFieldStyle())
+	}
+	fx.popupSpec.Position = &Point{X: 10, Y: 120}
+	if popup.DismissOnOutsideClick {
+		fx.popupSpec.OnDismiss = func(*Cx) {
+			fx.dismissed++
+			fx.popupOpen.Set(false)
+			if fx.onDismissed != nil {
+				fx.onDismissed()
+			}
+		}
+	}
+	fx.hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+		children := []Element{EditableText(EditableTextSpec{State: fx.state}).ID("field").Style(imeFieldStyle())}
+		if fx.popupOpen.Get(cx) {
+			children = append(children, Overlay(fx.popupSpec))
+		}
+		return Column(
+			WithSemantics(stepper(fx.config.Get(cx)).Build(), Div(children...).ID("stepper")),
+			WithSemantics(withActions("direct").Build(),
+				EditableText(EditableTextSpec{State: fx.direct}).ID("direct").Style(imeFieldStyle())),
+		)
+	}), 260, 240)
+	return fx
+}
+
+func (fx *valueActionFixture) compose(t *testing.T, id string) {
+	t.Helper()
+	focusEditableByID(t, fx.hc, id)
+	fx.hc.win.sendPreedit("ni", 2)
+	fx.hc.SettleSync()
+	if !fx.hc.win.ime.comp.active {
+		t.Fatalf("composition did not start in %s", id)
+	}
+}
+
+func (fx *valueActionFixture) run(t *testing.T, id string, op semActionMask, want semanticActionStatus) {
+	t.Helper()
+	if got := runSemAction(fx.hc.win, mustLayerNode(t, fx.hc, id).id, op, "99"); got != want {
+		t.Fatalf("%s op %d = %v, want %v", id, op, got, want)
+	}
+}
+
+func TestSemanticValueActionsBlockedByComposition(t *testing.T) {
+	for _, tc := range []struct{ focus, target, other string }{
+		{"field", "stepper", "direct"},
+		{"direct", "direct", "stepper"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			fx := newValueActionFixture(t, OverlaySpec{})
+			state := fx.state
+			if tc.focus == "direct" {
+				state = fx.direct
+			}
+			focusEditableByID(t, fx.hc, tc.focus)
+			fx.hc.win.sendText("5")
+			fx.compose(t, tc.focus)
+			w := fx.hc.win
+			docText, sel, rev := state.PeekText(), state.PeekSelection(), state.textRev
+			comp, session := w.ime.comp.rev, w.ime.session.id
+			for _, op := range valueActionOps {
+				fx.run(t, tc.target, op, semActionBlockedByComposition)
+			}
+			fx.hc.SettleSync()
+			if len(fx.actions) != 0 || state.PeekText() != docText || state.PeekSelection() != sel || state.textRev != rev || !state.PeekCanUndo() {
+				t.Fatalf("blocked actions changed the field: actions=%v text=%q sel=%+v", fx.actions, state.PeekText(), state.PeekSelection())
+			}
+			if !w.ime.comp.active || w.ime.comp.text != "ni" || w.ime.comp.rev != comp || w.ime.session.id != session {
+				t.Fatalf("blocked actions changed the composition: %+v session=%d->%d", w.ime.comp, session, w.ime.session.id)
+			}
+			for _, op := range valueActionOps {
+				fx.run(t, tc.other, op, semActionOK)
+			}
+			w.sendPreedit("", 0)
+			for _, op := range valueActionOps {
+				fx.run(t, tc.target, op, semActionOK)
+			}
+			want := []string{tc.other + ".set", tc.other + ".inc", tc.other + ".dec", tc.target + ".set", tc.target + ".inc", tc.target + ".dec"}
+			if !slices.Equal(fx.actions, want) {
+				t.Fatalf("actions = %v, want %v", fx.actions, want)
+			}
+			assertSettledOracle(t, fx.hc, "after composition")
+		})
+	}
+}
+
+func TestSemanticValueActionsIgnoreOverlayComposition(t *testing.T) {
+	fx := newValueActionFixture(t, OverlaySpec{})
+	fx.popupOpen.Set(true)
+	fx.hc.Settle()
+	fx.compose(t, "popup")
+	for _, op := range valueActionOps {
+		fx.run(t, "stepper", op, semActionOK)
+		if !fx.hc.win.ime.comp.active {
+			t.Fatal("the action ended the popup composition")
+		}
+	}
+	fx.run(t, "popup", semActSetValue, semActionBlockedByComposition)
+	if fx.popup.PeekText() != "30" || len(fx.actions) != len(valueActionOps) {
+		t.Fatalf("popup text=%q actions=%v", fx.popup.PeekText(), fx.actions)
+	}
+}
+
+func TestSemanticValueActionCompositionPriority(t *testing.T) {
+	fx := newValueActionFixture(t, OverlaySpec{DismissOnOutsideClick: true, ConsumeOutsideClick: true})
+	fx.compose(t, "field")
+	for _, tc := range []struct {
+		config string
+		want   semanticActionStatus
+	}{
+		{"disabled", semActionDisabled},
+		{"busy", semActionDisabled},
+		{"read-only", semActionNotSupported},
+		{"no-callbacks", semActionNotSupported},
+		{"", semActionBlockedByComposition},
+	} {
+		fx.config.Set(tc.config)
+		fx.hc.SettleSync()
+		for _, op := range valueActionOps {
+			fx.run(t, "stepper", op, tc.want)
+		}
+	}
+
+	fx.popupOpen.Set(true)
+	fx.hc.SettleSync()
+	if !fx.hc.win.ime.comp.active {
+		t.Fatal("opening the popup ended the composition")
+	}
+	for _, op := range valueActionOps {
+		fx.run(t, "stepper", op, semActionBlockedByComposition)
+	}
+	if fx.dismissed != 0 || !fx.popupOpen.Get(nil) {
+		t.Fatalf("a blocked action dismissed the popup %d times", fx.dismissed)
+	}
+	fx.hc.win.sendPreedit("", 0)
+	fx.run(t, "stepper", semActIncrement, semActionBlockedByOverlay)
+	if fx.dismissed != 1 || len(fx.actions) != 0 {
+		t.Fatalf("idle action: dismissed=%d actions=%v", fx.dismissed, fx.actions)
+	}
+
+	modal := newValueActionFixture(t, OverlaySpec{Modal: true})
+	modal.compose(t, "field")
+	tree := modal.hc.win.pipeline.tree
+	modal.popupOpen.Set(true)
+	modal.config.Set("disabled")
+	modal.hc.SettleSync()
+	modal.run(t, "stepper", semActSetValue, semActionBlockedByOverlay)
+	field, stepper := mustLayerNode(t, modal.hc, "field"), mustLayerNode(t, modal.hc, "stepper")
+	if !nodeBlockedByOverlay(tree, field) || !nodeBlockedByOverlay(tree, stepper) {
+		t.Fatal("the modal popup must block the fields below it")
+	}
+}
+
+func TestSemanticValueActionRechecksCompositionAfterDismiss(t *testing.T) {
+	for _, op := range valueActionOps {
+		fx := newValueActionFixture(t, OverlaySpec{DismissOnOutsideClick: true})
+		focusEditableByID(t, fx.hc, "field")
+		fx.popupOpen.Set(true)
+		fx.hc.SettleSync()
+		w := fx.hc.win
+		fx.onDismissed = func() {
+			w.dispatchPreeditEvent(platform.PreeditEvent{Session: w.ime.session.id, Text: "ni", SelStart: 2, SelEnd: 2, HasSelection: true})
+		}
+		fx.run(t, "stepper", op, semActionBlockedByComposition)
+		if fx.dismissed != 1 || !w.ime.comp.active || len(fx.actions) != 0 || fx.state.PeekText() != "10" {
+			t.Fatalf("op %d: dismissed=%d composing=%v actions=%v text=%q", op, fx.dismissed, w.ime.comp.active, fx.actions, fx.state.PeekText())
+		}
+	}
+}
+
+func TestSemanticCompositionPredicate(t *testing.T) {
+	fx := newValueActionFixture(t, OverlaySpec{})
+	fx.popupOpen.Set(true)
+	fx.hc.Settle()
+	w, tree := fx.hc.win, fx.hc.win.pipeline.tree
+	nodes := map[string]*RenderNode{}
+	for _, id := range []string{"field", "stepper", "direct", "popup"} {
+		nodes[id] = mustLayerNode(t, fx.hc, id)
+	}
+	if w.isSemanticActionBlockedByComposition(tree, nodes["field"], semActSetValue) {
+		t.Fatal("blocked without a composition")
+	}
+	fx.compose(t, "field")
+	for _, tc := range []struct {
+		name   string
+		tree   *treeStore
+		target *RenderNode
+		op     semActionMask
+		want   bool
+	}{
+		{"unrelated op", tree, nodes["field"], semActFocus, false},
+		{"nil tree", nil, nodes["field"], semActSetValue, false},
+		{"nil target", tree, nil, semActSetValue, false},
+		{"composing node", tree, nodes["field"], semActSetValue, true},
+		{"container", tree, nodes["stepper"], semActIncrement, true},
+		{"unrelated node", tree, nodes["direct"], semActDecrement, false},
+	} {
+		if got := w.isSemanticActionBlockedByComposition(tc.tree, tc.target, tc.op); got != tc.want {
+			t.Errorf("%s = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	savedID := w.ime.comp.nodeID
+	w.ime.comp.nodeID = NodeID(999999)
+	if w.isSemanticActionBlockedByComposition(tree, nodes["stepper"], semActSetValue) {
+		t.Error("a stale composition node blocked the action")
+	}
+	w.ime.comp.nodeID = savedID
+	w.sendPreedit("", 0)
+	fx.compose(t, "popup")
+	if w.isSemanticActionBlockedByComposition(tree, nodes["stepper"], semActSetValue) {
+		t.Error("a composition in another layer blocked the action")
+	}
+	if !w.isSemanticActionBlockedByComposition(tree, nodes["popup"], semActSetValue) {
+		t.Error("the composing popup field was not blocked")
+	}
+}
+
+func TestPointerStepSettlesCompositionByPolicy(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(fmt.Sprintf("commit=%v", commit), func(t *testing.T) {
+			state := NewTextFieldState("1")
+			var seen []string
+			step := func(*Cx) { seen = append(seen, state.PeekText()) }
+			hc := newIMEHeadless(t, WithSemantics(NewSemantics().Role(RoleSlider).OnIncrement(step).Build(),
+				Column(
+					EditableText(EditableTextSpec{State: state}).ID("field").Style(imeFieldStyle()),
+					Div().ID("plus").OnClick(step).Style(NewStyle().Width(20).Height(20).Build()),
+				).ID("stepper")), 260, 120)
+			hc.SetCommitCompositionOnBlur(commit)
+			focusEditableByID(t, hc, "field")
+			state.SetSelection(CollapsedSelection(1))
+			hc.win.sendPreedit("2", 1)
+			hc.SettleSync()
+			if got := runSemAction(hc.win, mustLayerNode(t, hc, "stepper").id, semActIncrement, ""); got != semActionBlockedByComposition || len(seen) != 0 {
+				t.Fatalf("semantic step while composing = %v, callbacks=%v", got, seen)
+			}
+			bounds := mustLayerNode(t, hc, "plus").bounds
+			sendMouseClick(hc.win, Point{X: bounds.X + bounds.Width/2, Y: bounds.Y + bounds.Height/2})
+			hc.SettleSync()
+			want := "1"
+			if commit {
+				want = "12"
+			}
+			if !slices.Equal(seen, []string{want}) || state.PeekText() != want || hc.win.ime.comp.active {
+				t.Fatalf("pointer step saw %v, text=%q composing=%v, want %q", seen, state.PeekText(), hc.win.ime.comp.active, want)
+			}
+		})
 	}
 }

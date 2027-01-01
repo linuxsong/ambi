@@ -2078,6 +2078,20 @@ func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 			wantFail: true,
 			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
 		},
+		{
+			name:     "js_web_glyph_smoke_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-glyph-smoke", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_glyph_smoke_rejects_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-glyph-smoke", Deps: []string{"crypto/fips140"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
 	}
 
 	for _, tc := range cases {

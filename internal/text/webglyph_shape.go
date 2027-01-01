@@ -396,9 +396,9 @@ func (w *webPlan) callProvider(misses []int32, gen uint64) (ready bool) {
 	return ready
 }
 
-// resolveRuns resolves the planned runs, and the metrics of every style when
-// there is no font to take them from. Runs the provider refuses go back to
-// their face. It returns false when the text cannot be shaped now: see
+// resolveRuns resolves the planned runs and, when the base style has no font,
+// the metrics of every style without one. Runs the provider refuses go back
+// to their face. It returns false when the text cannot be shaped now: see
 // resolveLocked, or a run has neither a glyph nor a face.
 func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 	for _, r := range runs {
@@ -406,16 +406,16 @@ func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 			return false // before any provider call
 		}
 	}
-	var struts []int32
+	var struts []int32 // request of the space of every style; 0: it has a font
 	if sh.primary == nil {
+		struts = make([]int32, len(w.styles))
 		for i := range w.styles {
-			struts = append(struts, w.add(uint32(i), []rune{' '}, false, false))
+			if w.styles[i].primary == nil {
+				struts[i] = w.add(uint32(i), []rune{' '}, false, false)
+			}
 		}
 	}
-	if len(w.reqs) == 0 {
-		return true
-	}
-	if !w.resolveLocked() {
+	if len(w.reqs) > 0 && !w.resolveLocked() {
 		return false
 	}
 	for i := range runs {
@@ -429,24 +429,33 @@ func (w *webPlan) resolveRuns(sh *shaped, runs []run) bool {
 		r.web = 0
 	}
 	if sh.primary == nil {
-		for i, n := range struts {
-			w.styles[i].primary = w.metricsFace(n)
-		}
-		// A space may have no metrics: take those of the glyphs of the style,
-		// monochrome ones first, and for the base style those of any other.
-		for _, mode := range []webglyph.ColorMode{webglyph.ColorModeMono, webglyph.ColorModeColor} {
-			for _, r := range runs {
-				if st := &w.styles[r.style]; st.primary == nil && r.web != 0 && w.reqs[r.web-1].ColorMode == mode {
-					st.primary = w.metricsFace(r.web)
-				}
-			}
-		}
-		sh.primary = w.styles[sh.base].primary
-		for i := 0; i < len(w.styles) && sh.primary == nil; i++ {
-			sh.primary = w.styles[i].primary
-		}
+		w.setPrimaries(sh, runs, struts)
 	}
 	return sh.primary != nil
+}
+
+// setPrimaries gives the styles without a font the metrics of their space,
+// requested as struts, and the base style of sh those of any other style when
+// it has none. Styles with a font keep it.
+func (w *webPlan) setPrimaries(sh *shaped, runs []run, struts []int32) {
+	for i, n := range struts {
+		if n != 0 {
+			w.styles[i].primary = w.metricsFace(n)
+		}
+	}
+	// A space may have no metrics: take those of the glyphs of the style,
+	// monochrome ones first.
+	for _, mode := range []webglyph.ColorMode{webglyph.ColorModeMono, webglyph.ColorModeColor} {
+		for _, r := range runs {
+			if st := &w.styles[r.style]; st.primary == nil && r.web != 0 && w.reqs[r.web-1].ColorMode == mode {
+				st.primary = w.metricsFace(r.web)
+			}
+		}
+	}
+	sh.primary = w.styles[sh.base].primary
+	for i := 0; i < len(w.styles) && sh.primary == nil; i++ {
+		sh.primary = w.styles[i].primary
+	}
 }
 
 func (w *webPlan) drawn(n int32) bool {

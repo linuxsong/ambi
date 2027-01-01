@@ -1020,6 +1020,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	isTextRoot := ip == modPrefix+"/internal/text"
 	inText := matchesTree(ip, modPrefix+"/internal/text")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isWebGlyphSmoke := ip == modPrefix+"/internal/cmd/web-glyph-smoke"
 
 	if ip == sha256Pkg {
 		c.onlyAllowed(p, isStdlibNoCrypto, "internal/sha256 uses non-crypto standard library only")
@@ -1050,6 +1051,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
 		matchesTree(ip, modPrefix+"/internal/platform/web") ||
 		isSmoke ||
+		isWebGlyphSmoke ||
 		ip == modPrefix+"/internal/cmd/web-platform-smoke") {
 		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js browser/web packages must not depend on crypto/sha256 or crypto/fips140")
 	}

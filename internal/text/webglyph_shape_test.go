@@ -12,6 +12,8 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"golang.org/x/image/font/gofont/goregular"
+
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/webglyph"
 )
@@ -128,6 +130,18 @@ func newFontlessFS(tb testing.TB) *FontSystem {
 	fs.sfntFaceCount = 0
 	clear(fs.chains)
 	return fs
+}
+
+// tallSpaceProvider is a webRecorder whose space is much taller than its
+// other glyphs and than a font of the same size.
+type tallSpaceProvider struct{ webRecorder }
+
+func (p *tallSpaceProvider) Rasterize(req webglyph.Request) webglyph.Result {
+	res := p.webRecorder.Rasterize(req)
+	if req.Text == " " {
+		res.Ascent, res.Descent = req.Style.SizePx*1.75, req.Style.SizePx*0.375
+	}
+	return res
 }
 
 // within fails the test when f does not return: a retry loop that never ends.
@@ -1015,6 +1029,80 @@ func TestWebShapeFlatSpace(t *testing.T) {
 	}
 }
 
+// Without a default font, runs with a registered font keep its glyphs and
+// metrics, whatever the metrics of the provider's space, which is not
+// requested for them.
+func TestWebShapeFlatSpaceRegisteredFont(t *testing.T) {
+	const family = "App"
+	font := cloneSFNTWithOverrides(t, goregular.TTF, fontOverride{name16: family, weight: 400})
+	newFS := func() *FontSystem {
+		fs := newFontlessFS(t)
+		if _, err := fs.RegisterFont(font); err != nil {
+			t.Fatal(err)
+		}
+		return fs
+	}
+	pure := newFS().Layout("ABC", Style{Size: 32, Family: family}, LayoutOptions{})
+	if len(pure.Lines) != 1 || len(pure.Lines[0].Glyphs) != 3 {
+		t.Fatalf("lines %+v of the registered font alone", pure.Lines)
+	}
+	want := &pure.Lines[0]
+
+	type recorder interface {
+		webglyph.Provider
+		take() []webglyph.Request
+	}
+	for _, tc := range []struct {
+		name   string
+		p      recorder
+		web    float32 // size of a second run "中" without a font; 0: none
+		height float32
+	}{
+		{"flat space", &flatSpaceProvider{}, 0, want.Height},
+		{"tall space", &tallSpaceProvider{}, 0, want.Height},
+		{"flat space, small web run", &flatSpaceProvider{}, 16, want.Height},
+		{"tall space, small web run", &tallSpaceProvider{}, 16, want.Height},
+		{"flat space, large web run", &flatSpaceProvider{}, 64, 64 * (0.875 + 0.25)},
+		{"tall space, large web run", &tallSpaceProvider{}, 64, 64 * (1.75 + 0.375)},
+	} {
+		fs := newFS()
+		fs.SetWebGlyphProvider(tc.p)
+		s, runs := "ABC", []Run{{End: 3, Family: family, Size: 32}}
+		if tc.web != 0 {
+			s, runs = "ABC中", append(runs, Run{End: 6, Size: tc.web})
+		}
+		got := fs.LayoutRuns(s, runs, Style{Size: 16}, LayoutOptions{})
+		if len(got.Lines) != 1 || len(got.Lines[0].Glyphs) != utf8.RuneCountInString(s) {
+			t.Errorf("%s: lines %+v", tc.name, got.Lines)
+			continue
+		}
+		l := &got.Lines[0]
+		if l.Height != tc.height || l.End != len(s) {
+			t.Errorf("%s: height %v, end %d; want %v, %d", tc.name, l.Height, l.End, tc.height, len(s))
+		}
+		if g := l.Glyphs[:3]; !slices.Equal(g, want.Glyphs) || isWebFace(fs, g[0].Face) {
+			t.Errorf("%s: glyphs %+v, want %+v of the registered font", tc.name, g, want.Glyphs)
+		}
+		if tc.web != 0 {
+			if g := l.Glyphs[3]; !isWebFace(fs, g.Face) || g.X != want.Width || g.Advance != tc.web || g.Size != tc.web {
+				t.Errorf("%s: glyph %+v, want one of the provider at %v", tc.name, g, want.Width)
+			}
+		}
+		spaces := 0
+		for _, r := range tc.p.take() {
+			if r.Style.SizePx == 32 {
+				t.Errorf("%s: request %q for the run with a font", tc.name, r.Text)
+			}
+			if r.Text == " " {
+				spaces++
+			}
+		}
+		if spaces == 0 {
+			t.Errorf("%s: no space requested for the base style", tc.name)
+		}
+	}
+}
+
 // Without a font, clearing the provider makes layout return before shaping,
 // as if there never was one.
 func TestWebShapeClearedProvider(t *testing.T) {
@@ -1052,6 +1140,21 @@ func TestWebShapeClearedProvider(t *testing.T) {
 	}
 	if got, want := layout(cleared), layout(never); got != want || got > 1 {
 		t.Errorf("layout after clearing the provider: %v allocs, want the %v of never having one", got, want)
+	}
+	// Blocks calls shape without the check of shapeCached.
+	for _, s := range []string{"中文", ""} {
+		cleared.mu.Lock()
+		got := testing.AllocsPerRun(100, func() { cleared.shape(s, nil, st.normalize()) })
+		cleared.mu.Unlock()
+		if got != 0 {
+			t.Errorf("shape(%q) without a provider: %v allocs, want 0", s, got)
+		}
+		blocks := func(fs *FontSystem) float64 {
+			return testing.AllocsPerRun(100, func() { fs.NewBlocks(s, nil, st, opt) })
+		}
+		if got, want := blocks(cleared), blocks(never); got != want {
+			t.Errorf("blocks of %q after clearing the provider: %v allocs, want the %v of never having one", s, got, want)
+		}
 	}
 }
 

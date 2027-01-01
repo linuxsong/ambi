@@ -2152,11 +2152,19 @@ func TestD3D11SurfaceR3WriteTextureFenceAndBufferCount(t *testing.T) {
 // can therefore check the lock and record its position in the transition.
 type colorSurfaceRig struct {
 	*fakeSurfaceRig
-	dev   *Device
-	h     webgpu.Surface
-	s     *surfaceRes
-	calls []string
-	fail  []string
+	dev    *Device
+	h      webgpu.Surface
+	s      *surfaceRes
+	calls  []string
+	fail   []string
+	failHR map[string]uint32
+}
+
+func (r *colorSurfaceRig) failureHR(op string) uint32 {
+	if hr := r.failHR[op]; hr != 0 {
+		return hr
+	}
+	return hrDXGIInvalid
 }
 
 func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
@@ -2184,15 +2192,17 @@ func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
 	formats := map[uint32]string{dxgiFormatB8G8R8A8Unorm: "BGRA", dxgiFormatR16G16B16A16Float: "16F"}
 	spaces := map[uint32]string{dxgiColorSpaceRGBFullG22NoneP709: "G22", dxgiColorSpaceRGBFullG10NoneP709: "G10"}
 	r.onCreate = func(_, _, _ uintptr, desc *dxgiSwapChainDesc1, out *uintptr) uint32 {
-		if record("create " + formats[desc.Format]) {
-			return hrDXGIInvalid
+		op := "create " + formats[desc.Format]
+		if record(op) {
+			return r.failureHR(op)
 		}
 		*out = r.allocSC1()
 		return 0
 	}
 	r.onResize = func(_ uintptr, _, _, _, format, _ uint32) uint32 {
-		if record("resize " + formats[format]) {
-			return hrDXGIInvalid
+		op := "resize " + formats[format]
+		if record(op) {
+			return r.failureHR(op)
 		}
 		return 0
 	}
@@ -2203,6 +2213,9 @@ func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
 			t.Errorf("QI(sc1=%#x, iid=%v)", sc1, iid)
 		}
 		if record("QI") {
+			if hr := r.failHR["QI"]; hr != 0 {
+				return hr
+			}
 			return 0x80004002 // E_NOINTERFACE
 		}
 		*out = sc3
@@ -2210,8 +2223,9 @@ func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
 		return 0
 	}
 	hooks.checkColorSpaceSupport = func(sc uintptr, cs uint32, out *uint32) uint32 {
-		if record("check "+spaces[cs]) || sc != sc3 {
-			return hrDXGIInvalid
+		op := "check " + spaces[cs]
+		if record(op) || sc != sc3 {
+			return r.failureHR(op)
 		}
 		*out = 2 // OVERLAY_PRESENT alone does not permit presentation.
 		if !slices.Contains(r.fail, "PRESENT") {
@@ -2220,8 +2234,9 @@ func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
 		return 0
 	}
 	hooks.setColorSpace1 = func(sc uintptr, cs uint32) uint32 {
-		if record("set "+spaces[cs]) || sc != sc3 {
-			return hrDXGIInvalid
+		op := "set " + spaces[cs]
+		if record(op) || sc != sc3 {
+			return r.failureHR(op)
 		}
 		return 0
 	}
@@ -2438,6 +2453,64 @@ func TestD3D11SurfaceColorRestoreScRGB(t *testing.T) {
 	}
 	if got := strings.Join(r.calls, ","); got != "resize BGRA,check G22,set G22,resize 16F,check G10,set G10" {
 		t.Fatalf("DXGI calls = %s", got)
+	}
+}
+
+func TestD3D11SurfaceColorDeviceLostPriority(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		fail          string
+		faultOp       string
+		live          bool
+		usageRebuild  bool
+		wantResizeNum int
+	}{
+		{name: "first_create", fail: "create 16F", faultOp: "CreateSwapChainForHwnd"},
+		{name: "first_set_color", fail: "set G10", faultOp: "SetColorSpace1"},
+		{name: "live_resize", fail: "resize 16F", faultOp: "ResizeBuffers", live: true, wantResizeNum: 1},
+		{name: "live_set_color", fail: "set G10", faultOp: "SetColorSpace1", live: true, wantResizeNum: 1},
+		{name: "usage_rebuild_set_color", fail: "set G10", faultOp: "SetColorSpace1", live: true, usageRebuild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newColorSurfaceRig(t)
+			if tc.live {
+				r.configure(t, defaultSurfaceCfg(64, 64), nil)
+				r.calls = nil
+			}
+			cfg := scRGBConfig()
+			if tc.usageRebuild {
+				cfg.Usage = webgpu.TextureUsageRenderAttachment
+			}
+			r.fail = []string{tc.fail}
+			r.failHR = map[string]uint32{tc.fail: dxgiErrorDeviceRemoved}
+			err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+			fault := r.dev.Fault()
+			if fault == nil || !r.dev.DeviceLost() {
+				t.Fatalf("device loss not recorded: err=%v fault=%v lost=%v", err, fault, r.dev.DeviceLost())
+			}
+			if !errors.Is(err, fault) || errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+				t.Fatalf("device loss returned the wrong error: err=%v fault=%v", err, fault)
+			}
+			if stage, ok := webgpu.StageOf(fault); !ok || stage != webgpu.StageDeviceLost {
+				t.Fatalf("Fault stage = (%v, %v), want StageDeviceLost", stage, ok)
+			}
+			if !strings.Contains(fault.Error(), tc.faultOp) {
+				t.Fatalf("Fault = %v, want operation %q", fault, tc.faultOp)
+			}
+			if r.s.scRGBUnsupported {
+				t.Fatal("device loss incorrectly disabled scRGB")
+			}
+			if r.resizeCalls != tc.wantResizeNum || slices.Contains(r.calls, "resize BGRA") {
+				t.Fatalf("rollback ResizeBuffers on lost device: calls=%v resize=%d", r.calls, r.resizeCalls)
+			}
+			if slices.Contains(r.calls, "create BGRA") {
+				t.Fatalf("rollback CreateSwapChainForHwnd on lost device: %v", r.calls)
+			}
+			if r.s.dxgiInFlight || r.s.retiringBundles != 0 {
+				t.Fatalf("device-loss cleanup incomplete: %+v", r.s)
+			}
+			r.assertZeroLeaks(t)
+		})
 	}
 }
 

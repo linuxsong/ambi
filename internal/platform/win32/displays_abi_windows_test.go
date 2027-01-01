@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/platform"
 )
 
 // Check the exact buffers and vtable indices consumed by Win32 display
@@ -83,4 +85,30 @@ func TestWin32DisplayABIOracle(t *testing.T) {
 		"activeColorMode":     displayConfigActiveColorModeOffset,
 	}, snap.Structs["DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2"].Offsets)
 	check(map[string]uintptr{"SDRWhiteLevel": displayConfigValueOffset}, snap.Structs["DISPLAYCONFIG_SDR_WHITE_LEVEL"].Offsets)
+}
+
+func TestWin32RealDisplaysSmoke(t *testing.T) {
+	raw := queryWin32Displays()
+	meta := queryWin32DisplayMeta(raw)
+	displays := win32LogicalDisplays(raw, meta)
+	if len(displays) < 1 {
+		t.Fatal("win32LogicalDisplays returned no real displays")
+	}
+	for _, display := range displays {
+		if display.ID == "" {
+			t.Fatal("real display has an empty ID")
+		}
+		if !(display.Scale > 0) {
+			t.Errorf("display %s Scale = %g, want > 0", display.ID, display.Scale)
+		}
+		if !(display.HDRHeadroom >= 1) {
+			t.Errorf("display %s HDRHeadroom = %g, want >= 1", display.ID, display.HDRHeadroom)
+		}
+		if !(display.SDRWhiteNits >= 0) {
+			t.Errorf("display %s SDRWhiteNits = %g, want >= 0", display.ID, display.SDRWhiteNits)
+		}
+		if display.ColorGamut > platform.ColorGamutRec2020 {
+			t.Errorf("display %s ColorGamut = %d, want <= Rec2020", display.ID, display.ColorGamut)
+		}
+	}
 }

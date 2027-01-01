@@ -43,7 +43,7 @@ func openTestDevice(t *testing.T, hooks *testRuntimeHooks) (*Device, *OpenReport
 
 func createQuadPipelineForFormat(t *testing.T, dev *Device, format webgpu.TextureFormat) webgpu.RenderPipeline {
 	t.Helper()
-	pipelineGo, err := os.ReadFile("../../pipeline.go")
+	pipelineGo, err := os.ReadFile("../pipeline.go")
 	if err != nil {
 		t.Fatal(err)
 	}

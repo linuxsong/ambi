@@ -199,7 +199,8 @@ func (d *Device) callQISwapChain2(sc1 uintptr, out *uintptr) uint32 {
 // setSwapchainColorUnlocked runs after creating or resizing the buffers. The
 // caller owns the returned interface even when checking or setting the color
 // space fails, so rollback can reuse it and retirement releases it exactly once.
-func (d *Device) setSwapchainColorUnlocked(sc1, sc3 uintptr, cs webgpu.SurfaceColorSpace) (uintptr, error) {
+// The failing operation and HRESULT let callers prioritize device loss over rollback.
+func (d *Device) setSwapchainColorUnlocked(sc1, sc3 uintptr, cs webgpu.SurfaceColorSpace) (uintptr, string, uint32, error) {
 	if sc3 == 0 {
 		qi := comQueryInterface
 		if d.hooks != nil && d.hooks.qiSwapChain3 != nil {
@@ -209,10 +210,10 @@ func (d *Device) setSwapchainColorUnlocked(sc1, sc3 uintptr, cs webgpu.SurfaceCo
 		hr := qi(sc1, &iidIDXGISwapChain3, out)
 		if int32(hr) < 0 || *out == 0 {
 			// Older DXGI versions present 8-bit buffers in sRGB by default.
-			if cs == webgpu.SurfaceColorSpaceSRGB {
-				return 0, nil
+			if cs == webgpu.SurfaceColorSpaceSRGB && !isDeviceLostHRESULT(hr) {
+				return 0, "", 0, nil
 			}
-			return 0, hrErr("QI(IDXGISwapChain3)", hr)
+			return 0, "QI(IDXGISwapChain3)", hr, hrErr("QI(IDXGISwapChain3)", hr)
 		}
 		sc3 = *out
 	}
@@ -229,15 +230,17 @@ func (d *Device) setSwapchainColorUnlocked(sc1, sc3 uintptr, cs webgpu.SurfaceCo
 	}
 	flags := new(uint32)
 	if hr := check(sc3, target, flags); int32(hr) < 0 {
-		return sc3, hrErr("IDXGISwapChain3.CheckColorSpaceSupport", hr)
+		const op = "IDXGISwapChain3.CheckColorSpaceSupport"
+		return sc3, op, hr, hrErr(op, hr)
 	}
 	if *flags&dxgiSwapChainColorSpaceSupportFlagPresent == 0 {
-		return sc3, fmt.Errorf("d3d11native: cannot present color space %v", cs)
+		return sc3, "", 0, fmt.Errorf("d3d11native: cannot present color space %v", cs)
 	}
 	if hr := set(sc3, target); int32(hr) < 0 {
-		return sc3, hrErr("IDXGISwapChain3.SetColorSpace1", hr)
+		const op = "IDXGISwapChain3.SetColorSpace1"
+		return sc3, op, hr, hrErr(op, hr)
 	}
-	return sc3, nil
+	return sc3, "", 0, nil
 }
 
 func (d *Device) callSetMaxFrameLatency(sc2 uintptr, maxLatency uint32) uint32 {
@@ -676,7 +679,9 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 		scRGB := cfg.Format == webgpu.TextureFormatRGBA16Float
 		err := d.createSwapchainLocked(s, cfg, dxgiFmt, scRGB)
 		if scRGB && err != nil && !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
-			s.scRGBUnsupported = true
+			if !d.DeviceLost() && d.Fault() == nil {
+				s.scRGBUnsupported = true
+			}
 		}
 		return err
 	}
@@ -702,14 +707,23 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 	if err == nil || !switching {
 		return err
 	}
+	if d.DeviceLost() {
+		return d.Fault()
+	}
 	if !d.canConfigureLocked(s, nil, oldGen+1) {
 		return webgpu.ErrSurfaceConfigRecoveryFailed
 	}
-	if cfg.Format == webgpu.TextureFormatRGBA16Float {
-		s.scRGBUnsupported = true
-	}
 	if restoreErr := d.createSwapchainLocked(s, old, b.dxgiFormat, true); restoreErr != nil {
+		if d.DeviceLost() {
+			return d.Fault()
+		}
+		if cfg.Format == webgpu.TextureFormatRGBA16Float && d.Fault() == nil {
+			s.scRGBUnsupported = true
+		}
 		return fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, err, restoreErr)
+	}
+	if cfg.Format == webgpu.TextureFormatRGBA16Float && !d.DeviceLost() && d.Fault() == nil {
+		s.scRGBUnsupported = true
 	}
 	return err
 }
@@ -752,18 +766,27 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	d.mu.Unlock()
 
 	hr := d.callResizeBuffers(sc1, dxgiSwapChainBufferCount, cfg.Width, cfg.Height, dxgiFmt, dxgiSwapChainFlagWaitableObject)
+	failOp, failHR := "", uint32(0)
 	var err error
 	if int32(hr) < 0 {
-		err = hrErr("IDXGISwapChain.ResizeBuffers", hr)
+		failOp, failHR = "IDXGISwapChain.ResizeBuffers", hr
+		err = hrErr(failOp, failHR)
 	} else if switching {
-		sc3, err = d.setSwapchainColorUnlocked(sc1, sc3, cfg.ColorSpace)
+		sc3, failOp, failHR, err = d.setSwapchainColorUnlocked(sc1, sc3, cfg.ColorSpace)
 	}
-	if switching && err != nil {
-		sc3, err = d.restoreSwapchainUnlocked(b, sc3, err)
+	if switching && err != nil && !isDeviceLostHRESULT(failHR) {
+		sc3, failOp, failHR, err = d.restoreSwapchainUnlocked(b, sc3, err)
 	}
 
 	d.mu.Lock()
 	b.swapChain3 = sc3
+	if isDeviceLostHRESULT(failHR) {
+		d.recordHRFault(failOp, failHR)
+		if s.bundle == b {
+			d.detachForRetireLocked(s)
+		}
+		return d.Fault()
+	}
 	if s.bundle != b {
 		// UnconfigureSurface or ReleaseSurface ran from a synchronous callback.
 		return webgpu.ErrSurfaceConfigRecoveryFailed
@@ -778,8 +801,6 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 				b.retiring = false
 				return err
 			}
-		case isDeviceLostHRESULT(hr):
-			d.recordHRFault("IDXGISwapChain.ResizeBuffers", hr)
 		default:
 			s.lost = true
 		}
@@ -804,18 +825,21 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 
 // The resize borrow keeps the old bundle alive and its configuration immutable
 // through both calls. Restore the buffer format before restoring the color space.
-func (d *Device) restoreSwapchainUnlocked(b *swapchainBundle, sc3 uintptr, cause error) (uintptr, error) {
+func (d *Device) restoreSwapchainUnlocked(b *swapchainBundle, sc3 uintptr, cause error) (uintptr, string, uint32, error) {
 	hr := d.callResizeBuffers(b.swapChain1, dxgiSwapChainBufferCount, b.width, b.height, b.dxgiFormat, dxgiSwapChainFlagWaitableObject)
 	var err error
+	var failOp string
+	var failHR uint32
 	if int32(hr) < 0 {
-		err = hrErr("IDXGISwapChain.ResizeBuffers", hr)
+		failOp, failHR = "IDXGISwapChain.ResizeBuffers", hr
+		err = hrErr(failOp, failHR)
 	} else {
-		sc3, err = d.setSwapchainColorUnlocked(b.swapChain1, sc3, b.colorSpace)
+		sc3, failOp, failHR, err = d.setSwapchainColorUnlocked(b.swapChain1, sc3, b.colorSpace)
 	}
 	if err != nil {
-		return sc3, fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, cause, err)
+		return sc3, failOp, failHR, fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, cause, err)
 	}
-	return sc3, fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, cause)
+	return sc3, "", 0, fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, cause)
 }
 
 func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, dxgiFmt uint32, recoverable bool) error {
@@ -833,7 +857,7 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 	if op != "" {
 		err = hrErr(op, hr)
 	} else {
-		b.swapChain3, err = d.setSwapchainColorUnlocked(b.swapChain1, 0, cfg.ColorSpace)
+		b.swapChain3, op, hr, err = d.setSwapchainColorUnlocked(b.swapChain1, 0, cfg.ColorSpace)
 	}
 
 	d.mu.Lock()
@@ -846,12 +870,13 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 		return nil
 	}
 	switch {
+	case isDeviceLostHRESULT(hr):
+		d.recordHRFault(op, hr)
+		err = d.Fault()
 	case err == nil:
 		err = webgpu.ErrSurfaceConfigRecoveryFailed
 	case recoverable:
 		err = fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, err)
-	case isDeviceLostHRESULT(hr):
-		d.recordHRFault(op, hr)
 	case !s.released:
 		s.lost = true
 	}

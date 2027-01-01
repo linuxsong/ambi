@@ -436,3 +436,41 @@ func TestPreuploadExternalImageTiledFailureDiscardsDonorToo(t *testing.T) {
 		t.Fatalf("failed preupload left tiled state: %+v stats=%+v", c.cache.tiled[12], c.Stats())
 	}
 }
+
+func TestPreuploadExternalImageWholeEvictsSupersededEntries(t *testing.T) {
+	small := webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}
+	tests := []struct {
+		name     string
+		external bool // whether the pre-existing entries can be reused in place
+		info     webgpu.ExternalBitmapInfo
+	}{
+		{name: "reused_entry_evicts_the_other", external: true, info: webgpu.ExternalBitmapInfo{Bitmap: 1, Width: 4, Height: 4}},
+		{name: "new_entry_evicts_incompatible_old_ones", external: false, info: webgpu.ExternalBitmapInfo{Bitmap: 2, Width: 4, Height: 4}},
+		{name: "new_entry_evicts_other_extent", external: true, info: webgpu.ExternalBitmapInfo{Bitmap: 3, Width: 8, Height: 8}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			c, d := externalRecordingContext(t)
+			for version := uint64(1); version <= 2; version++ {
+				e, err := c.makeImage(5, small, -1, nil, test.external)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e.version = version
+			}
+			if err := c.PreuploadExternalImage(5, 9, test.info, scene.ColorSpaceSRGB); err != nil {
+				t.Fatal(err)
+			}
+			head := c.cache.entries[5]
+			if head == nil || head.next != nil || head.version != 9 || !head.externalUploadable {
+				t.Fatalf("whole entries after preupload = %+v, want exactly one external version 9", head)
+			}
+			if got := c.Stats().ImagesCached; got != 1 {
+				t.Fatalf("ImagesCached = %d, want 1", got)
+			}
+			if len(d.Violations) != 0 {
+				t.Fatalf("violations: %v", d.Violations)
+			}
+		})
+	}
+}

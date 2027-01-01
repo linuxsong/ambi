@@ -78,6 +78,7 @@ func (c *Context) preuploadExternalWhole(key, version uint64, info webgpu.Extern
 			return err
 		}
 	}
+	c.evictOtherWholeEntries(key, e)
 	c.releaseTiledKey(key)
 	src := webgpu.ExternalBitmapCopy{Bitmap: info.Bitmap, ColorSpace: colorSpace, Premultiply: true}
 	if err := uploader.UploadExternalBitmap(src, e.texture, webgpu.Origin3D{}, extent); err != nil {
@@ -124,6 +125,18 @@ func (c *Context) reusableExternalWhole(key uint64, extent webgpu.Extent3D) *ima
 func (c *Context) evictWholeKey(key uint64) {
 	for e := c.cache.entries[key]; e != nil; e = c.cache.entries[key] {
 		c.evictImage(e)
+	}
+}
+
+// evictOtherWholeEntries releases every whole-image entry of key except keep,
+// which holds the version being preuploaded.
+func (c *Context) evictOtherWholeEntries(key uint64, keep *imageEntry) {
+	for e := c.cache.entries[key]; e != nil; {
+		next := e.next
+		if e != keep {
+			c.evictImage(e)
+		}
+		e = next
 	}
 }
 

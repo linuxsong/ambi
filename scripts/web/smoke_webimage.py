@@ -260,7 +260,9 @@ def run_page(browser, url: str) -> dict:
           unpack:globalThis.__ambiUnpack, exitCode:globalThis.__ambiExitCode
         })""")
         result["canvasPng"] = page.locator("#c").screenshot(type="png")
-        result["iccControl"] = run_icc_control(page, result["logs"])
+        # Only a clean run reaches the Display P3 step; otherwise check_result
+        # must report the real SMOKE_FAIL instead of a missing fixture line.
+        result["iccControl"] = run_icc_control(page, result["logs"]) if result["exitCode"] == 0 else None
     finally:
         page.close()
     result["pageErrors"] = errors
@@ -435,6 +437,8 @@ def check_result(engine: str, result: dict) -> None:
     if missing:
         raise AssertionError(f"[{engine}] missing markers={missing} logs={result['logs']}")
     canvas_readout(engine, result["canvasPng"])
+    if result["iccControl"] is None:
+        raise AssertionError(f"[{engine}] ICC positive control did not run")
     assert_icc_control(engine, result["iccControl"])
     if engine.endswith("webgl2"):
         events = result["unpack"]

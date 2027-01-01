@@ -98,10 +98,10 @@ func TestFourColorJPEGQuadrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b := img.Bounds(); b.Dx() != 8 || b.Dy() != 4 {
-		t.Fatalf("bounds = %v, want 8x4", b)
+	if b := img.Bounds(); b.Dx() != 64 || b.Dy() != 32 {
+		t.Fatalf("bounds = %v, want 64x32", b)
 	}
-	points := [4][2]int{{2, 1}, {6, 1}, {2, 3}, {6, 3}}
+	points := [4][2]int{{16, 8}, {48, 8}, {16, 24}, {48, 24}}
 	want := [4]struct{ r, g, b uint32 }{{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 0}}
 	for i, pt := range points {
 		r, g, b, _ := img.At(pt[0], pt[1]).RGBA()

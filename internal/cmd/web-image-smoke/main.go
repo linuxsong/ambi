@@ -158,7 +158,7 @@ func (r *smokeRunner) testJPEGs() error {
 			if !ignore {
 				applied = orientation
 			}
-			wantW, wantH := uint32(8), uint32(4)
+			wantW, wantH := uint32(64), uint32(32)
 			if applied >= 5 {
 				wantW, wantH = wantH, wantW
 			}

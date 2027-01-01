@@ -63,15 +63,17 @@ var (
 	quadYellow = color.RGBA{R: 255, G: 255, A: 255}
 )
 
-// fourColorJPEG returns an 8x4 JPEG whose top-left, top-right, bottom-left and
-// bottom-right 4x2 quadrants are red, green, blue and yellow, with an EXIF
-// orientation tag.
+// fourColorJPEG returns a 64x32 JPEG whose top-left, top-right, bottom-left and
+// bottom-right 32x16 quadrants are red, green, blue and yellow, with an EXIF
+// orientation tag. Every quadrant is a whole number of 16x16 MCUs, so 4:2:0
+// chroma subsampling cannot bleed colors across quadrant borders; the 2:1
+// aspect ratio keeps orientations 5..8 distinguishable by size (32x64).
 func fourColorJPEG(orientation uint16) ([]byte, error) {
 	quadrants := [2][2]color.RGBA{{quadRed, quadGreen}, {quadBlue, quadYellow}}
-	img := image.NewRGBA(image.Rect(0, 0, 8, 4))
-	for y := range 4 {
-		for x := range 8 {
-			img.SetRGBA(x, y, quadrants[y/2][x/4])
+	img := image.NewRGBA(image.Rect(0, 0, 64, 32))
+	for y := range 32 {
+		for x := range 64 {
+			img.SetRGBA(x, y, quadrants[y/16][x/32])
 		}
 	}
 	var encoded bytes.Buffer

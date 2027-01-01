@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Real Dedicated Worker OffscreenCanvas 2D glyph smoke across browsers."""
+"""Real Dedicated Worker OffscreenCanvas 2D glyph smoke across browsers.
+
+The layout scenario runs internal/cmd/web-glyph-smoke (Go FontSystem.Layout and
+Blocks) as js/wasm in the Worker with its real glyph provider, with and without
+the bundled Go fonts.
+"""
 
 from __future__ import annotations
 
@@ -7,6 +12,7 @@ import argparse
 import http.server
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -504,9 +510,83 @@ main().catch((error) => {
 });
 """
 
+LAYOUT_PACKAGE = "./internal/cmd/web-glyph-smoke"
+LAYOUT_BUILDS = {"gofont": "", "nogofont": "ambi_web_no_gofont"}
+
+LAYOUT_HTML = """<!doctype html>
+<html><head><meta charset="utf-8"><link rel="icon" href="data:,">
+<title>ADR-084 Stage 3A-2b Web Glyph Layout Smoke</title></head>
+<body><script type="module">
+globalThis.__webGlyphExitCode = -1;
+globalThis.__webGlyphReport = null;
+const finish = (code, report) => {
+  globalThis.__webGlyphReport = report;
+  globalThis.__webGlyphExitCode = code;
+};
+const worker = new Worker("/layout-worker.mjs", { type: "module" });
+worker.onmessage = (event) => {
+  if (event.data?.type !== "webGlyphLayout") return;
+  worker.terminate();
+  finish(event.data.fatal ? 1 : 0, event.data);
+};
+worker.onerror = (event) => finish(1, { fatal: event.message || String(event) });
+worker.postMessage({ wasm: `/layout-${new URLSearchParams(location.search).get("build")}.wasm` });
+</script></body></html>
+"""
+
+LAYOUT_WORKER_MJS = r"""import { createWorkerRuntime } from "/worker.mjs";
+
+// wasm_exec.js writes the standard output of Go with console.log.
+const RESULT_PREFIX = "WEBGLYPH_LAYOUT_RESULT ";
+let result = null;
+const log = console.log.bind(console);
+console.log = (...args) => {
+  for (const line of String(args[0]).split("\n")) {
+    if (line.startsWith(RESULT_PREFIX)) result = line.slice(RESULT_PREFIX.length);
+  }
+  log(...args);
+};
+
+async function run(wasm) {
+  (0, eval)(await (await fetch("/wasm_exec.js")).text());
+  const runtime = createWorkerRuntime({ globalObj: self });
+  const go = new globalThis.Go();
+  const { instance } = await WebAssembly.instantiate(await (await fetch(wasm)).arrayBuffer(), go.importObject);
+  await runtime.runInstance({ canvas: new OffscreenCanvas(1, 1), state: {}, goInst: go, wasmInst: instance });
+  if (result === null) throw new Error("web-glyph-smoke printed no result");
+  return JSON.parse(result);
+}
+
+self.onmessage = (event) => {
+  run(event.data.wasm).then(
+    (report) => postMessage({ type: "webGlyphLayout", ...report }),
+    (error) => postMessage({ type: "webGlyphLayout", fatal: String(error?.stack || error) }),
+  );
+};
+"""
+
+
+def build_layout_wasm(temp: Path) -> dict[str, bytes]:
+    environment = {**os.environ, "GOOS": "js", "GOARCH": "wasm"}
+    modules = {}
+    for name, tags in LAYOUT_BUILDS.items():
+        output = temp / f"{name}.wasm"
+        subprocess.check_call(
+            ["go", "build", "-tags", tags, "-o", str(output), LAYOUT_PACKAGE],
+            cwd=REPO_ROOT,
+            env=environment,
+        )
+        modules[name] = output.read_bytes()
+    return modules
+
+
+def read_wasm_exec() -> bytes:
+    goroot = subprocess.check_output(["go", "env", "GOROOT"], text=True, cwd=REPO_ROOT).strip()
+    return (Path(goroot) / "lib" / "wasm" / "wasm_exec.js").read_bytes()
+
 
 class SmokeServer:
-    def __init__(self) -> None:
+    def __init__(self, layout_modules: dict[str, bytes]) -> None:
         worker_source = WORKER_SOURCE.read_text()
         pack_marker = "function packGlyphPixels(image, ink, colorMode) {"
         if worker_source.count(pack_marker) != 1:
@@ -518,7 +598,12 @@ class SmokeServer:
             "/worker.mjs": ("text/javascript; charset=utf-8", worker_source.encode()),
             "/glyph-worker.mjs": ("text/javascript; charset=utf-8", GLYPH_WORKER_MJS.encode()),
             "/smoke.mjs": ("text/javascript; charset=utf-8", SMOKE_MJS.encode()),
+            "/layout.html": ("text/html; charset=utf-8", LAYOUT_HTML.encode()),
+            "/layout-worker.mjs": ("text/javascript; charset=utf-8", LAYOUT_WORKER_MJS.encode()),
+            "/wasm_exec.js": ("text/javascript; charset=utf-8", read_wasm_exec()),
         }
+        for name, module in layout_modules.items():
+            routes[f"/layout-{name}.wasm"] = ("application/wasm", module)
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
@@ -595,9 +680,31 @@ def run_browser(playwright: object, name: str, url: str, temp: Path) -> None:
             f"translucent_samples={report['translucentSamples']} canvases=1 closed=true",
             flush=True,
         )
+        for build in LAYOUT_BUILDS:
+            run_layout(page, name, build, url)
+        assert not errors, f"page errors: {errors}"
+        assert not console_errors, f"console errors: {console_errors}"
         context.close()
     finally:
         browser.close()
+
+
+def run_layout(page: object, name: str, build: str, url: str) -> None:
+    page.goto(f"{url}layout.html?build={build}", wait_until="load")
+    page.wait_for_function("globalThis.__webGlyphExitCode >= 0", timeout=120_000)
+    report = page.evaluate("globalThis.__webGlyphReport")
+    if report.get("fatal"):
+        raise AssertionError(f"layout smoke {build} failed: {report['fatal']}")
+    for item in report["diagnostics"]:
+        print(
+            f"WEBGLYPH_WIDTH browser={name} build={build} case={item['name']} clusters={item['clusters']} "
+            f"sum={item['sum']:.3f} whole={item['whole']:.3f} delta={item['whole'] - item['sum']:+.3f}",
+            flush=True,
+        )
+    if report["failures"]:
+        raise AssertionError(f"layout smoke {build}: " + "; ".join(report["failures"]))
+    assert report["calls"] > 0, f"layout smoke {build} made no provider requests"
+    print(f"WEBGLYPH_LAYOUT_OK browser={name} build={build} cases={len(report['diagnostics'])} requests={report['calls']}", flush=True)
 
 
 def main() -> int:
@@ -610,7 +717,9 @@ def main() -> int:
         parser.error("--browsers must contain unique values from chromium,firefox,webkit")
 
     failures = 0
-    server = SmokeServer()
+    with tempfile.TemporaryDirectory(prefix="ambi-webglyph-build-") as build_string:
+        modules = build_layout_wasm(Path(build_string))
+    server = SmokeServer(modules)
     try:
         with tempfile.TemporaryDirectory(prefix="ambi-webglyph-smoke-") as temp_string:
             temp = Path(temp_string)

@@ -681,6 +681,7 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	inWebPlat := matchesTree(ip, modPrefix+"/internal/platform/web")
 	isAmbiWeb := ip == modPrefix+"/internal/cmd/ambi-web"
 	isWebPlatSmoke := ip == modPrefix+"/internal/cmd/web-platform-smoke"
+	isWebGlyphSmoke := ip == modPrefix+"/internal/cmd/web-glyph-smoke"
 
 	if inBrowser {
 		c.onlyAllowed(p, func(imp string) bool {
@@ -727,6 +728,15 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 				imp == gpuPkg+"/browser"
 		}, "web-platform-smoke uses stdlib (without syscall/js), platform, platform/web, webgpu and gpu/browser only")
 	}
+	if isWebGlyphSmoke {
+		c.onlyAllowedAll(p, func(imp string) bool {
+			return (isStdlib(imp) && imp != "syscall/js") ||
+				imp == modPrefix+"/internal/platform/web" ||
+				imp == modPrefix+"/internal/text" ||
+				imp == modPrefix+"/internal/webglyph" ||
+				imp == modPrefix+"/internal/scene"
+		}, "web-glyph-smoke uses stdlib (without syscall/js), platform/web, text, webglyph and scene only")
+	}
 	if !inBrowser && !isSmoke && !isAmbiWeb && !isWebPlatSmoke {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, gpuPkg+"/browser")
@@ -735,13 +745,13 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 			return matchesTree(imp, gpuPkg+"/browser")
 		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
 	}
-	if !inWebPlat && !isAmbiWeb && !isWebPlatSmoke {
+	if !inWebPlat && !isAmbiWeb && !isWebPlatSmoke && !isWebGlyphSmoke {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, modPrefix+"/internal/platform/web")
-		}, "only internal/platform/web, ambi-web and web-platform-smoke may import internal/platform/web")
+		}, "only internal/platform/web, ambi-web, web-platform-smoke and web-glyph-smoke may import internal/platform/web")
 		c.forbidTestImports(p, func(imp string) bool {
 			return matchesTree(imp, modPrefix+"/internal/platform/web")
-		}, "only internal/platform/web, ambi-web and web-platform-smoke tests may import internal/platform/web")
+		}, "only internal/platform/web, ambi-web, web-platform-smoke and web-glyph-smoke tests may import internal/platform/web")
 	}
 	if !(c.spec.target.goos == "js" && (inBrowser || inWebPlat)) {
 		c.forbidImports(p, func(imp string) bool {
@@ -1010,6 +1020,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	isTextRoot := ip == modPrefix+"/internal/text"
 	inText := matchesTree(ip, modPrefix+"/internal/text")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isWebGlyphSmoke := ip == modPrefix+"/internal/cmd/web-glyph-smoke"
 
 	if ip == sha256Pkg {
 		c.onlyAllowed(p, isStdlibNoCrypto, "internal/sha256 uses non-crypto standard library only")
@@ -1040,6 +1051,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
 		matchesTree(ip, modPrefix+"/internal/platform/web") ||
 		isSmoke ||
+		isWebGlyphSmoke ||
 		ip == modPrefix+"/internal/cmd/web-platform-smoke") {
 		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js browser/web packages must not depend on crypto/sha256 or crypto/fips140")
 	}

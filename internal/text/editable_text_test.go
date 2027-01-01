@@ -123,7 +123,7 @@ func TestItemizeControlRunIsolation(t *testing.T) {
 	// True UAX#29 grapheme boundaries for "A\t\u0301B": A | \t | \u0301 | B.
 	graph := []bool{true, true, true, true}
 	ch := fs.chainForSize(WeightRegular, "", false, "", 16)
-	rawRuns := fs.itemize(rawRunes, rawRunes, graph, make([]uint32, len(rawRunes)), []*chain{ch}, []float64{16}, nil)
+	rawRuns := fs.itemize(rawRunes, rawRunes, graph, make([]uint32, len(rawRunes)), []*chain{ch}, []float64{16}, nil, nil)
 	if len(rawRuns) != 3 || rawRuns[0].ctxEnd != 1 || rawRuns[1].ctxStart != 1 || rawRuns[1].ctxEnd != 2 || rawRuns[2].ctxStart != 2 {
 		t.Fatalf("control run failed to isolate context: %+v", rawRuns)
 	}

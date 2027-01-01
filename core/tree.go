@@ -1880,6 +1880,31 @@ func (t *treeStore) pruneDeadRefs() {
 	t.commitRefs(next)
 }
 
+func (t *treeStore) hostsLiveTextFieldState(s *TextFieldState) (NodeID, *RenderNode, bool) {
+	if t == nil || s == nil {
+		return 0, nil, false
+	}
+	entry, ok := t.textFieldHosts[s]
+	if !ok {
+		return 0, nil, false
+	}
+	n := t.arena.resolve(entry.nodeID)
+	if n == nil || n.flags&flagDead != 0 || nodeTextFieldState(n) != s {
+		return 0, nil, false
+	}
+	// An aborted reconcile can detach a host before it is marked dead.
+	if t.win != nil && t.win.pipeline != nil && t.win.pipeline.pendingBindingsSync {
+		attached := false
+		t.walkLiveEditables(func(_ *editableCold, _ *treeStore, live *RenderNode) {
+			attached = attached || live == n
+		})
+		if !attached {
+			return 0, nil, false
+		}
+	}
+	return entry.nodeID, n, true
+}
+
 func (t *treeStore) textFieldStateOwnerConflict(s *TextFieldState) bool {
 	if s == nil || s.ownerApp == nil || s.ownerApp == t.app {
 		// Still check whether another live window/tree in the same App already hosts s.
@@ -1894,7 +1919,7 @@ func (t *treeStore) textFieldStateOwnerConflict(s *TextFieldState) bool {
 			if other == t || other == t.verifySourceTree {
 				continue
 			}
-			if _, ok := other.textFieldHosts[s]; ok {
+			if _, _, ok := other.hostsLiveTextFieldState(s); ok {
 				return true
 			}
 		}

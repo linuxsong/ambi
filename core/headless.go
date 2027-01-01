@@ -310,7 +310,7 @@ func (w *Window) commitDeactivate() {
 	var envBatch windowActiveEnvBatch
 	defer envBatch.end(false)
 	envBatch.begin(w, false)
-	if w.textSel.active && w.pipeline != nil {
+	if (w.textSel.active || (w.focus.focusVisible && w.focus.nodeID.Valid())) && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 		w.wakeIfNeedsNextFrame()
 	}
@@ -348,7 +348,7 @@ func (w *Window) applyActivateTransition() {
 	var envBatch windowActiveEnvBatch
 	defer envBatch.end(false)
 	envBatch.begin(w, true)
-	if w.textSel.active && w.pipeline != nil {
+	if (w.textSel.active || (w.focus.focusVisible && w.focus.nodeID.Valid())) && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 	}
 	if w.hasEditableNodes() {
@@ -1538,7 +1538,8 @@ func (hc *headlessCore) fieldTextForNode(id NodeID) (text string, caret, anchor 
 	if ec.redacted || n.flags&flagRedacted != 0 || editableIsSecure(n) || ec.state == nil {
 		return "", 0, 0, false
 	}
-	return ec.state.text, ec.state.sel.Focus, ec.state.sel.Anchor, true
+	doc := ec.frameDocView()
+	return doc.text, doc.sel.Focus, doc.sel.Anchor, true
 }
 
 func (hc *headlessCore) FieldText(id string) (text string, caret, anchor int, ok bool) {
@@ -1980,7 +1981,7 @@ func (hc *headlessCore) VerifyIncremental() error {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
+	return p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
 }
 
 func (hc *headlessCore) SemanticTree() any {

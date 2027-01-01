@@ -478,3 +478,32 @@ func TestVirtualScrollStructSizes(t *testing.T) {
 		t.Fatalf("sizeof(VirtualScrollElement) = %d, want <= 240", got)
 	}
 }
+
+func TestControlledTextSizeAndAllocs(t *testing.T) {
+	assertComparable[ControlledText]()
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		if size, ptr := unsafe.Sizeof(ControlledText{}), typePtrData(reflect.TypeFor[ControlledText]()); size != 32 || ptr != 16 {
+			t.Fatalf("ControlledText size/ptrdata = %d/%d, want 32/16", size, ptr)
+		}
+	}
+	s := NewTextFieldState("same")
+	w := &Window{}
+	ec := &editableCold{state: s}
+	for _, mode := range []ControlledTextMode{ControlledTextNone, ControlledTextStrict, ControlledTextExternal} {
+		ec.spec.Controlled = ControlledText{Mode: mode, Text: s.text}
+		ec.controlledTracked = mode != ControlledTextNone
+		if ec.controlledTracked {
+			ec.controlledState = s
+		}
+		ec.lastControlled = ec.spec.Controlled
+		if got := testing.AllocsPerRun(100, func() {
+			ec.refreshControlledProjection(nil, nil)
+			ec.withStrictEditMutation(w, 1, s, func() bool { return false })
+			if ec.frameDocView().text != "same" {
+				panic("unexpected projection")
+			}
+		}); got != 0 {
+			t.Fatalf("mode %d allocated %v times on the unchanged path", mode, got)
+		}
+	}
+}

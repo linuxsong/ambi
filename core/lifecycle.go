@@ -392,7 +392,7 @@ func (p *framePipeline) runIdleOracleCheck() {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true)
+	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
 	if p.lastVerifyErr == nil {
 		p.lastVerifyErr = p.verifyCommittedAlias()
 	}
@@ -602,6 +602,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 
 	normalReturn := false
 	hiddenDismissEnqueued := false
+	hadPendingBindingsSync := p.pendingBindingsSync
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -632,6 +633,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		}
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
+		presentSt.phase1Started = true
 		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.markLBReconciled(st.lbReconciled)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
@@ -666,7 +668,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
 		if p.lastVerifyErr == nil {
 			p.lastVerifyErr = p.verifyCommittedAlias()
 		}
@@ -685,7 +687,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
-		p.commitEditableFrames()
+		p.commitEditableFrames(skipPaint)
 		p.commitIMEFrameState(skipPaint)
 	}
 	if !p.verifyOnly && p.win != nil {

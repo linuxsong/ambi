@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 )
 
@@ -230,9 +231,11 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 	if w.isIMEComposingNode(focusedID) {
 		return true
 	}
+	fn := r.resolveLiveKeyTarget(focusedID)
+	w.maybeRevealFocusVisibleOnKey(ev, fn)
 	var chainBuf [nodeChainStackCap]NodeID
 	var chain []NodeID
-	if fn := r.resolveLiveKeyTarget(focusedID); fn != nil {
+	if fn != nil {
 		chain = r.fillNodeChain(chainBuf[:0], fn)
 		if r.invokeNodeKeyDown(t, fn, ev) {
 			return true
@@ -280,6 +283,48 @@ func (w *Window) dispatchKeyEvent(ev KeyEvent) bool {
 		}
 	}
 	return w.dispatchKeyL5Defaults(t, focusedID, focusSeqBefore, ev)
+}
+
+func focusRevealNavigationKey(key KeyName) bool {
+	switch key {
+	case KeyLeft, KeyRight, KeyUp, KeyDown, KeyHome, KeyEnd, KeyPageUp, KeyPageDown, KeySpace:
+		return true
+	default:
+		return false
+	}
+}
+
+func shouldRevealFocusVisibleOnKey(ev KeyEvent, fn *RenderNode) bool {
+	if ev.Key == "" || !validKey(ev.Key) || ev.Key == KeyEscape {
+		return false
+	}
+	if fn == nil || fn.kind == kindEditableText {
+		return false
+	}
+	if ev.Modifiers&(ModifierControl|ModifierAlt|ModifierCommand) != 0 {
+		return focusRevealNavigationKey(ev.Key)
+	}
+	if hasTextInputHandler(fn) && (ev.Key == KeySpace || isSinglePrintableKey(ev.Key)) &&
+		textInputModifiersAllowed(ev.Modifiers, runtime.GOOS) {
+		return false
+	}
+	return true
+}
+
+func (w *Window) maybeRevealFocusVisibleOnKey(ev KeyEvent, fn *RenderNode) {
+	if !shouldRevealFocusVisibleOnKey(ev, fn) {
+		return
+	}
+	pending := &w.focus.pending
+	if pending.kind != focusIntentNone && pending.kind != focusIntentBlur && !pending.visible {
+		pending.visible = true
+	}
+	if w.focus.focusVisible {
+		return
+	}
+	w.focus.focusVisible = true
+	markFocusVisualDirty(w.pipeline.tree, fn)
+	w.wakeIfNeedsNextFrame()
 }
 
 func activationKeyMatchesNode(n *RenderNode, key KeyName) bool {

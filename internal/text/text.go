@@ -621,7 +621,8 @@ func (fs *FontSystem) Close() {
 }
 
 // Metrics returns the vertical metrics of the style's primary face (its
-// optical-size instance for the logical size).
+// optical-size instance for the logical size), or those of the web glyph
+// provider when no font is registered.
 func (fs *FontSystem) Metrics(st Style) Metrics {
 	st = st.normalize()
 	fs.mu.Lock()
@@ -629,11 +630,14 @@ func (fs *FontSystem) Metrics(st Style) Metrics {
 	if fs.closed {
 		return Metrics{}
 	}
-	primary := fs.chainFor(effectiveWeight(st.Weight, st.BoldText), effectiveFamily(st), st.Italic, st.Lang).primary
-	if fs.closed || primary == nil {
+	ch := fs.chainFor(effectiveWeight(st.Weight, st.BoldText), effectiveFamily(st), st.Italic, st.Lang)
+	if fs.closed {
 		return Metrics{}
 	}
-	face := fs.instance(primary, float64(st.Size)/float64(st.Scale))
+	if ch.primary == nil {
+		return fs.webMetricsLocked(ch, st)
+	}
+	face := fs.instance(ch.primary, float64(st.Size)/float64(st.Scale))
 	if fs.closed || face == nil {
 		return Metrics{}
 	}
@@ -798,7 +802,10 @@ func (fs *FontSystem) Layout(s string, st Style, opt LayoutOptions) *Paragraph {
 }
 
 // A lazy file read can reenter registration while shaping the text or
-// the ellipsis. Only cache layouts from one registration generation.
+// the ellipsis. Only cache layouts from one registration generation. Text
+// or an ellipsis that cannot be shaped now (see webPlan.resolveLocked) gives
+// an empty paragraph, neither cached nor retried here: a web glyph provider
+// may change the generation on every call.
 func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
 	for {
 		if fs.closed {
@@ -810,7 +817,7 @@ func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
 			return &Paragraph{}
 		}
 		p := fs.layoutShaped(sh, key.st, key.opt)
-		if fs.closed {
+		if fs.closed || len(p.Lines) == 0 {
 			return &Paragraph{}
 		}
 		if gen == fs.gen.Load() {

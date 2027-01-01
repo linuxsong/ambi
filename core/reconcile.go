@@ -7,12 +7,14 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"unicode/utf8"
 )
 
 var (
-	errDuplicateGlobalKey     = errors.New("core: duplicate GlobalKey within the same frame")
-	errDuplicateRef           = errors.New("core: duplicate Ref within active UI trees")
-	errDuplicateOverflowState = errors.New("core: duplicate OverflowState within active UI trees")
+	errInvalidControlledTextMode = errors.New("core: invalid controlled text mode")
+	errDuplicateGlobalKey        = errors.New("core: duplicate GlobalKey within the same frame")
+	errDuplicateRef              = errors.New("core: duplicate Ref within active UI trees")
+	errDuplicateOverflowState    = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
 type phase1State struct {
@@ -2194,6 +2196,12 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 	if t.textFieldStateOwnerConflict(elem.spec.State) {
 		panic(errDupTextFieldState)
 	}
+	if elem.spec.Controlled.Mode > ControlledTextExternal {
+		panic(errInvalidControlledTextMode)
+	}
+	if elem.spec.Controlled.Mode != ControlledTextNone && !utf8.ValidString(elem.spec.Controlled.Text) {
+		panic(errInvalidUTF8Text)
+	}
 	node, migrated := t.matchCandidate(st, &rc, kindEditableText, nil, nil)
 	if node == nil {
 		st.checkTextStateAvailable(elem.spec.State, 0)
@@ -2228,6 +2236,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 		if stateSwapped {
 			st.removeSeenTextStateIfMatch(ec.state, node.id)
 			ec.state = elem.spec.State
+			ec.proj = editableFrameProjection{}
 			// Symmetrically reset committedScrollX, preferredX, and vertical scroll offset on both main and Oracle trees.
 			ec.committedScrollX = 0
 			ec.frameScrollX = 0
@@ -2277,6 +2286,7 @@ func (t *treeStore) reconcileEditableText(st *phase1State, elem *EditableTextEle
 			t.markDirty(node, dirtyPaint|dirtySemantics)
 		}
 	}
+	c.editable.refreshControlledProjection(t, node)
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node

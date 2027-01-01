@@ -2892,7 +2892,7 @@ func applySemNodeTextAndProps(sn *semNode, n *RenderNode, spec *semanticsSpec, r
 	applySemNodeRelations(sn, n, spec, rel)
 	if ec := editableColdOf(n); ec != nil && !nodeIsSemRedacted(n) {
 		if (spec == nil || spec.setMask&semSetValue == 0) && ec.state != nil {
-			sn.value = ec.state.text
+			sn.value = ec.frameDocView().text
 		}
 		if spec == nil || spec.setMask&semSetPlaceholder == 0 {
 			sn.placeholder = ec.spec.Placeholder

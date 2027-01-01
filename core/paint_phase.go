@@ -100,6 +100,7 @@ type framePipeline struct {
 	lastScale                 float32
 	lastPhysW                 int
 	lastPhysH                 int
+	lastPaintedFocusRing      paintedFocusRingTarget
 	frameGen                  uint64
 	presentedGen              uint64
 	hasEverPresented          bool
@@ -248,6 +249,9 @@ func (p *framePipeline) runSyncFrame(rootEl Element, width, height, scale float3
 	}
 	if w := p.liveOpenWindow(); w != nil {
 		w.syncIMEAfterCommit()
+		if w.ime.sync.syncDirty {
+			w.wakeIfNeedsNextFrame()
+		}
 	}
 	completed = true
 	if w := p.liveOpenWindow(); w != nil {
@@ -321,6 +325,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
 	vpChanged := width != p.lastWidth || height != p.lastHeight || scale != p.lastScale || p.physWidth != p.lastPhysW || p.physHeight != p.lastPhysH
+	hadPendingBindingsSync := p.pendingBindingsSync
 	presentSt := presentRestartState{
 		vpChanged:     vpChanged,
 		vpChangedEver: vpChanged,
@@ -354,6 +359,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if batched {
 			onErr = p.enqueueBoundaryError
 		}
+		presentSt.phase1Started = true
 		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.markLBReconciled(st.lbReconciled)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
@@ -389,7 +395,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false)
+		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
 		if p.lastVerifyErr == nil {
 			p.lastVerifyErr = p.verifyCommittedAlias()
 		}
@@ -408,7 +414,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		}
 		p.lastFrameNow = p.now
 		p.hasCommittedFrame = true
-		p.commitEditableFrames()
+		p.commitEditableFrames(false)
 		p.commitIMEFrameState(false)
 	}
 	if !p.verifyOnly && p.win != nil {
@@ -1210,7 +1216,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		for _, ch := range n.children {
 			p.paintNodeWithPrivacyTx(sc, ch, nodeTheme, parentOpacity, viewport, scale, tx, exemptPrivacy)
 		}
-		p.paintTransparentHostFocusRing(sc, n, nodeTheme, parentOpacity, viewport, exemptPrivacy)
+		p.paintTransparentHostFocusRing(sc, n, nodeTheme, parentOpacity, viewport, tx, exemptPrivacy)
 		return
 	}
 	effOpacity := parentOpacity * n.opacity
@@ -1223,7 +1229,7 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 	}
 	if n.kind == kindTextLink {
 		p.recordTextLinkOccluders(n)
-		p.paintTextLinkFocusRings(sc, n, nodeTheme)
+		p.paintTextLinkFocusRings(sc, n, nodeTheme, tx)
 		return
 	}
 	es, er, effActive := nodeVisualEffect(n)
@@ -1328,7 +1334,12 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.paintNodeChildrenTx(sc, n, nodeTheme, effOpacity, childViewport, scale, tx, exemptPrivacy)
 	}
 	if privateRich {
-		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent)
+		p.emitPrivateRichRedactForNode(sc, n, nodeTheme, richPaintExtent, tx)
+	}
+	if !skipChildren && isPaintedFocusRingTarget(tx, n, true) {
+		baseRect := paddingBoxRect(n.bounds, borderW)
+		baseRadii := insetBorderFocusRingRadii(n.bounds, borderW, radii)
+		paintInsetFocusRing(sc, baseRect, baseRadii, nodeTheme, isPrivate)
 	}
 	if !skipChildren && n.flags&flagScrollable != 0 {
 		p.paintNodeScrollbars(sc, n, rs, nodeTheme, scale, isPrivate)
@@ -1337,7 +1348,10 @@ func (p *framePipeline) paintNodeWithPrivacyTx(sc *scene.Scene, n *RenderNode, t
 		p.popPresentedClip()
 		sc.PopClip()
 	}
-	if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
+	if isPaintedFocusRingTarget(tx, n, false) {
+		paintInsetFocusRing(sc, n.bounds, radii, nodeTheme, isPrivate)
+	}
+	if focusRingVisibleFor(p.tree, p.focusNodeID(), p.committedRingVisible(tx), n, nodeTheme) {
 		ringBounds := toSceneRect(expandRect(n.bounds, focusRingWidth))
 		ringRadii := expandRadii(radii, focusRingWidth)
 		sc.AddQuad(scene.Quad{
@@ -1432,7 +1446,7 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	txMark := p.markCanvasPaintTx()
 	panicVal := p.paintBoundaryChildrenSafeTx(sc, n, th, parentOpacity, viewport, scale, tx, exemptPrivacy)
 	if panicVal == nil {
-		p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
+		p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, tx, exemptPrivacy)
 		sc.ReleaseMark(m)
 		return
 	}
@@ -1452,7 +1466,49 @@ func (p *framePipeline) paintErrorBoundaryTx(
 	if fbErr := p.runFallbackInPaintTx(sc, n, err, th, parentOpacity, viewport, scale, origBounds, origClip, tx); fbErr != nil {
 		panic(fbErr)
 	}
-	p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, exemptPrivacy)
+	p.paintTransparentHostFocusRing(sc, n, th, parentOpacity, viewport, tx, exemptPrivacy)
+}
+
+func isPaintedFocusRingTarget(tx *presentRestartState, n *RenderNode, isRoot bool) bool {
+	return tx != nil && tx.resolvedFocusRing.target == (paintedFocusRingTarget{nodeID: n.id, isRoot: isRoot})
+}
+
+func insetBorderFocusRingRadii(bounds Rect, borderW, radii [4]float32) [4]float32 {
+	norm := scene.NormalizeRadii(toSceneRect(bounds), radii)
+	return [4]float32{
+		max(0, norm[0]-max(borderW[3], borderW[0])),
+		max(0, norm[1]-max(borderW[1], borderW[0])),
+		max(0, norm[2]-max(borderW[1], borderW[2])),
+		max(0, norm[3]-max(borderW[3], borderW[2])),
+	}
+}
+
+func paintInsetFocusRing(sc *scene.Scene, baseRect Rect, baseRadii [4]float32, nodeTheme *Theme, isPrivate bool) {
+	d := min(baseRect.Width, baseRect.Height)
+	inset := min(float32(1), d/4)
+	bw := min(focusRingWidth, d/2-inset)
+	if nodeTheme == nil || baseRect.Empty() || d <= 0 || bw <= 0 {
+		return
+	}
+	focusColor := nodeTheme.Focus.Resolve(nodeTheme)
+	if focusColor.A <= 0 {
+		return
+	}
+	ringRect := insetRect(baseRect, inset)
+	norm := scene.NormalizeRadii(toSceneRect(baseRect), baseRadii)
+	var ringRadii [4]float32
+	for i := range ringRadii {
+		ringRadii[i] = max(0, norm[i]-inset)
+	}
+	sc.AddQuad(scene.Quad{
+		Bounds:      toSceneRect(ringRect),
+		BorderColor: toSceneColor(focusColor),
+		BorderWidth: bw,
+		Radii:       ringRadii,
+	})
+	if isPrivate {
+		sc.AddPrivateRoundedMask(toSceneRect(ringRect), ringRadii)
+	}
 }
 
 func (p *framePipeline) paintTransparentHostFocusRing(
@@ -1461,9 +1517,10 @@ func (p *framePipeline) paintTransparentHostFocusRing(
 	nodeTheme *Theme,
 	parentOpacity float32,
 	viewport Rect,
+	tx *presentRestartState,
 	exemptPrivacy bool,
 ) {
-	if parentOpacity <= 0 || !focusRingActiveFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
+	if parentOpacity <= 0 || !focusRingActiveFor(p.tree, p.focusNodeID(), p.committedRingVisible(tx), n, nodeTheme) {
 		return
 	}
 	u := nodeVisualUnionBounds(n)
@@ -1583,6 +1640,12 @@ func (p *framePipeline) runFallbackInPaintTx(
 ) error {
 	wasCollapsed := n.flags&flagCollapsed != 0
 	hadFocusWithin := n.flags&(flagHasFocus|flagHasFocusWithin) != 0
+	focusRingRestart := false
+	if tx != nil && tx.resolvedFocusRing.target.nodeID.Valid() {
+		targetID := tx.resolvedFocusRing.target.nodeID
+		target := p.tree.arena.resolve(targetID)
+		focusRingRestart = targetID == n.id || isDescendantOrSelf(target, n)
+	}
 	committed := false
 	defer func() {
 		if committed {
@@ -1611,10 +1674,10 @@ func (p *framePipeline) runFallbackInPaintTx(
 	hadOverlay := subtreeContainsOverlay(n)
 	hadDeferredHost := hadOverlay || subtreeContainsDeferredReconcileHost(n)
 	hadHandles := subtreeHasAnyHandle(n.children)
-	// Overlays, VirtualScroll rows, PinnedRows and queued scroll commands resolve
-	// handles before Paint, so a handle change under them needs another pass.
+	// Overlays, VirtualScroll rows, PinnedRows, queued scroll commands and
+	// ActiveDescendant focus rings resolve handles before Paint, so a handle change needs another pass.
 	hasHandleConsumers := tx != nil && (p.tree.overlayHostCount > 0 || p.tree.virtualScrollCount > 0 ||
-		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed())
+		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed() || tx.resolvedFocusRing.watchesHandles)
 	if hadDeferredHost || (hasHandleConsumers && hadHandles) {
 		p.overlayUnmountedInPaint = true
 	}
@@ -1636,7 +1699,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		}
 	}
 	vp := visualParent(n)
-	topologyRestart := hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow ||
+	topologyRestart := focusRingRestart || hadDeferredHost || p.overlayUnmountedInPaint || subtreeContainsDeferredReconcileHost(n) || inVirtualRow ||
 		(hasHandleConsumers && subtreeHasAnyHandle(n.children))
 	activeSelRestart := tx != nil && tx.resolvedTextSel != nil && tx.resolvedTextSel.active
 	modalOrOvRootRestart := ov != nil && (vp == nil || ov.overlayCold().spec.modal)

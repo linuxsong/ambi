@@ -125,6 +125,10 @@ func (s *subList) removeSpilled(sub subscriber) {
 }
 
 func (s *subList) notifyNodeSubsOnly() bool {
+	return s.notifyNodeSubsOnlyExcluding(nil)
+}
+
+func (s *subList) notifyNodeSubsOnlyExcluding(skip *nodeSubscriber) bool {
 	if len(s.more) > 0 {
 		return false
 	}
@@ -136,7 +140,7 @@ func (s *subList) notifyNodeSubsOnly() bool {
 	snap := s.inline
 	n := s.n
 	for i := range n {
-		if ns, ok := snap[i].(*nodeSubscriber); ok {
+		if ns, ok := snap[i].(*nodeSubscriber); ok && ns != skip {
 			ns.onInvalidate(nil, true)
 		}
 	}
@@ -144,6 +148,10 @@ func (s *subList) notifyNodeSubsOnly() bool {
 }
 
 func (s *subList) notify(pass *notifyPass, dirty bool) {
+	s.notifyExcluding(pass, dirty, nil)
+}
+
+func (s *subList) notifyExcluding(pass *notifyPass, dirty bool, skip *nodeSubscriber) {
 	total := s.len()
 	if total == 0 {
 		return
@@ -152,7 +160,7 @@ func (s *subList) notify(pass *notifyPass, dirty bool) {
 		snap := s.inline
 		n := s.n
 		for i := range n {
-			if snap[i] != nil {
+			if snap[i] != nil && snap[i] != skip {
 				snap[i].onInvalidate(pass, dirty)
 			}
 		}
@@ -168,7 +176,7 @@ func (s *subList) notify(pass *notifyPass, dirty bool) {
 	copied := copy(snap, s.inline[:s.n])
 	copy(snap[copied:], s.more)
 	for _, sub := range snap {
-		if sub != nil {
+		if sub != nil && sub != skip {
 			sub.onInvalidate(pass, dirty)
 		}
 	}

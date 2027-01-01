@@ -76,6 +76,8 @@ type shaped struct {
 	styles []styleInfo
 	// runPads is nil unless at least one Run sets PadStart or PadEnd > 0.
 	runPads []runPad
+	// webFaces counts the faces only this result holds, for approxBytes.
+	webFaces int
 }
 
 type runPad struct {
@@ -99,6 +101,7 @@ type run struct {
 	script           language.Script
 	style            uint32 // index of the style Run (len(runs) for the base style)
 	level            int8   // bidi embedding level; odd runs are shaped right to left
+	web              int32  // request of the single grapheme a web glyph draws (see webPlan); 0: none
 }
 
 func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
@@ -106,7 +109,7 @@ func (fs *FontSystem) shapeCached(s string, st Style) *shaped {
 }
 
 func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style) *shaped {
-	if fs.closed || (fs.sfntFaceCount == 0 && !fs.system) {
+	if fs.closed || (fs.sfntFaceCount == 0 && !fs.system && !fs.hasWebGlyphProviderLocked()) {
 		return nil
 	}
 	k := shapeKey{s, st.Size, st.Scale, st.Weight, st.Mono, st.Italic, st.BoldText, st.FallbackRightToLeft, st.Lang, st.Family, enc}
@@ -143,11 +146,14 @@ func (sh *shaped) approxBytes() int {
 		cap(sh.levels) +
 		cap(sh.paras)*int(unsafe.Sizeof(bidiPara{})) +
 		cap(sh.styles)*int(unsafe.Sizeof(styleInfo{})) +
-		cap(sh.runPads)*int(unsafe.Sizeof(runPad{}))
+		cap(sh.runPads)*int(unsafe.Sizeof(runPad{})) +
+		sh.webFaces*int(unsafe.Sizeof(faceRec{}))
 }
 
 // shape itemizes s into runs by style, face coverage and script, shapes
 // each run with HarfBuzz and records geometry and break opportunities.
+// Graphemes a web glyph provider draws are resolved between itemizing and
+// shaping, when fs.mu may be released (see webPlan.resolveLocked).
 func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 	if fs.closed {
 		return nil
@@ -161,7 +167,7 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 		return nil
 	}
 	primary := fs.instance(ch.primary, baseLogical)
-	if fs.closed || primary == nil {
+	if fs.closed || primary == nil && !fs.hasWebGlyphProviderLocked() {
 		return nil
 	}
 	sh := &shaped{src: s, primary: primary, size: float64(normSize(st.Size)), base: uint32(len(styles))}
@@ -260,11 +266,21 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 	}
 
 	var pen int64
-	items := fs.itemize(sh.runes, text, graph, styleOf, chains, logical, sh.levels)
-	if fs.closed {
+	web := fs.webPlanLocked(chains, sh.styles, st.Scale)
+	if web == nil && primary == nil {
+		return nil
+	}
+	items := fs.itemize(sh.runes, text, graph, styleOf, chains, logical, sh.levels, web)
+	if fs.closed || web != nil && !web.resolveRuns(sh, items) {
 		return nil
 	}
 	for _, r := range items {
+		if r.web != 0 {
+			sg := web.glyph(r, pen, sh.runes[r.start] == '\t')
+			sh.glyphs = append(sh.glyphs, sg)
+			pen += int64(sg.adv)
+			continue
+		}
 		rec := r.face
 		if fs.closed || rec == nil {
 			return nil
@@ -335,6 +351,9 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 			rec.face.SetPpem(0, 0)
 		}
 		pen += toPx(sum)
+	}
+	if web != nil {
+		sh.webFaces = len(web.faces)
 	}
 
 	sh.gstart = make([]int32, n+1)
@@ -588,8 +607,13 @@ func IsLineBreak(r rune) bool {
 // control-only runs (coalescing consecutive ones with matching style, face,
 // and bidi level) and likewise terminate preceding shaping context so they
 // never merge with neighboring marks or break run bounds.
-func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, chains []*chain, logical []float64, levels []int8) []run {
+//
+// With a web plan, every grapheme the provider draws is a run of its own.
+func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, chains []*chain, logical []float64, levels []int8, web *webPlan) []run {
 	var runs []run
+	if web != nil {
+		web.raw, web.graph = raw, slices.Clone(graph)
+	}
 	ctx, first := 0, 0 // start of the text after the last break, and its first run
 	prevCtrl := false
 	for a := 0; a < len(text); {
@@ -612,6 +636,10 @@ func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, 
 			level = levels[a]
 		}
 		face := fs.instance(fs.faceFor(chains[style], text[a:b]), logical[style])
+		var wr int32
+		if web != nil {
+			wr = web.route(face, text[a:b], a, style, level)
+		}
 		if fs.closed {
 			return nil
 		}
@@ -621,13 +649,13 @@ func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, 
 					runs[i].ctxEnd = a
 				}
 			}
-			if k := len(runs) - 1; prevCtrl && k >= 0 && runs[k].face == face && runs[k].style == style && runs[k].level == level {
+			if k := len(runs) - 1; prevCtrl && k >= 0 && runs[k].face == face && runs[k].style == style && runs[k].level == level && runs[k].web|wr == 0 {
 				runs[k].end = b
 				runs[k].ctxEnd = b
 			} else {
 				runs = append(runs, run{
 					start: a, end: b, ctxStart: a, ctxEnd: b,
-					face: face, script: language.Latin, style: style, level: level,
+					face: face, script: language.Latin, style: style, level: level, web: wr,
 				})
 			}
 			ctx, first = b, len(runs)
@@ -637,14 +665,14 @@ func (fs *FontSystem) itemize(raw, text []rune, graph []bool, styleOf []uint32, 
 		}
 		prevCtrl = false
 		sc := graphemeScript(text[a:b])
-		if k := len(runs) - 1; k >= first && runs[k].face == face && runs[k].style == style && runs[k].level == level &&
+		if k := len(runs) - 1; k >= first && runs[k].face == face && runs[k].style == style && runs[k].level == level && runs[k].web|wr == 0 &&
 			(!strong(sc) || !strong(runs[k].script) || runs[k].script == sc) {
 			runs[k].end = b
 			if !strong(runs[k].script) {
 				runs[k].script = sc
 			}
 		} else {
-			runs = append(runs, run{start: a, end: b, ctxStart: ctx, face: face, script: sc, style: style, level: level})
+			runs = append(runs, run{start: a, end: b, ctxStart: ctx, face: face, script: sc, style: style, level: level, web: wr})
 		}
 		a = b
 	}

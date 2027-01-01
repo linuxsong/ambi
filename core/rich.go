@@ -1165,8 +1165,8 @@ func linkNodeForSpan(n *RenderNode, sp TextSpan) *RenderNode {
 	return n.children[ord]
 }
 
-func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, nodeTheme *Theme) {
-	if !focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) || n.cold == nil || n.cold.textLink == nil {
+func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, tx *presentRestartState) {
+	if !focusRingVisibleFor(p.tree, p.focusNodeID(), p.committedRingVisible(tx), n, nodeTheme) || n.cold == nil || n.cold.textLink == nil {
 		return
 	}
 	focusCol := toSceneColor(nodeTheme.Focus.Resolve(nodeTheme))
@@ -1179,9 +1179,9 @@ func (p *framePipeline) paintTextLinkFocusRings(sc *scene.Scene, n *RenderNode, 
 	}
 }
 
-func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, richPaintExtent Rect) {
+func (p *framePipeline) emitPrivateRichRedactForNode(sc *scene.Scene, n *RenderNode, nodeTheme *Theme, richPaintExtent Rect, tx *presentRestartState) {
 	redactLogical := n.bounds.Union(richPaintExtent)
-	focusVis := p.focusVisible()
+	focusVis := p.committedRingVisible(tx)
 	focusID := p.focusNodeID()
 	for _, ch := range n.children {
 		if ch == nil || ch.kind != kindTextLink || ch.flags&(flagDead|flagHidden) != 0 {
@@ -1237,7 +1237,7 @@ func (p *framePipeline) paintRichTextNodeWithSelection(
 	paintReadOnlyTextSelectionHighlight(sc, n, scale, nodeTheme, tx)
 
 	// Pass 2: paint glyphs (with per-size greeking) and decorations line by line.
-	focusVis := p.focusVisible()
+	focusVis := p.committedRingVisible(tx)
 	xfScale := sc.Transform().Scale
 	var privateFonts *text.FontSystem
 	if sc.PrivateDepth() > 0 {

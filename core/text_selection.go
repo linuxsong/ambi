@@ -712,19 +712,14 @@ func resolveEmptyFrameTextSelection(in frameTextSelectionInput) *resolvedFrameTe
 	}
 }
 
-func (p *framePipeline) predictWillFocusEditable(root *RenderNode, st *presentRestartState) bool {
+func (p *framePipeline) predictWillFocusEditable(root *RenderNode) bool {
 	if p == nil || p.tree == nil || root == nil {
 		return false
 	}
-	var nextFocus NodeID
 	if p.verifyOnly {
 		if !p.tree.verifyTextSel.active {
 			return false
 		}
-		var stackBuf [maxActiveOverlays]overlayFocusEntry
-		workStack := append(stackBuf[:0], p.tree.verifyFocusInput.overlayStack...)
-		plan := computeFocusSettlementPlan(p.tree, root, &p.tree.verifyFocusInput, workStack, p.frameRefID, nil)
-		nextFocus = plan.nextFocus
 	} else {
 		if p.win == nil || p.win.closed {
 			return false
@@ -733,13 +728,33 @@ func (p *framePipeline) predictWillFocusEditable(root *RenderNode, st *presentRe
 		if !p.win.textSel.active && !hasLiveDrag {
 			return false
 		}
-		nextFocus = p.predictSettledFocus(root, st)
 	}
+	nextFocus, _ := p.predictSettledFocusState(root)
 	if !nextFocus.Valid() {
 		return false
 	}
 	n := p.tree.arena.resolve(nextFocus)
 	return n != nil && n.flags&flagDead == 0 && n.kind == kindEditableText
+}
+
+func (p *framePipeline) predictSettledFocusState(root *RenderNode) (NodeID, bool) {
+	if p == nil || p.tree == nil || root == nil {
+		return 0, false
+	}
+	var stackBuf [maxActiveOverlays]overlayFocusEntry
+	if p.verifyOnly {
+		in := &p.tree.verifyFocusInput
+		workStack := append(stackBuf[:0], in.overlayStack...)
+		plan := computeFocusSettlementPlan(p.tree, root, in, workStack, p.frameRefID, nil)
+		return plan.nextFocus, plan.nextVisible
+	}
+	if p.win == nil || p.win.closed {
+		return 0, false
+	}
+	in := p.win.focusSettlementInput(p.win.focus.pending)
+	workStack := append(stackBuf[:0], in.overlayStack...)
+	plan := computeFocusSettlementPlan(p.tree, root, &in, workStack, p.frameRefID, nil)
+	return plan.nextFocus, plan.nextVisible
 }
 
 func (p *framePipeline) currentStage1TextSelectionInput() (in frameTextSelectionInput, committedFocus NodeID, winActive bool) {

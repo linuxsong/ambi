@@ -2103,11 +2103,8 @@ func (p *framePipeline) hasLaterPendingEditableReveal(b *scrollCmdBatch, afterId
 	return false
 }
 
-func (p *framePipeline) predictSettledFocus(root *RenderNode, st *presentRestartState) NodeID {
-	w := p.win
-	var stackBuf [maxActiveOverlays]overlayFocusEntry
-	workStack := append(stackBuf[:0], w.focus.overlayStack...)
-	_, curFocus, _, _, _ := w.computeFocusSettlement(p.tree, root, w.focus.pending, workStack, p.frameRefID, true)
+func (p *framePipeline) predictSettledFocus(root *RenderNode) NodeID {
+	curFocus, _ := p.predictSettledFocusState(root)
 	return curFocus
 }
 
@@ -2181,7 +2178,7 @@ func (p *framePipeline) processEditableCaretReveals(root *RenderNode, st *presen
 			if !computedFocus {
 				computedFocus = true
 				if !p.win.closed {
-					settledFocusID = p.predictSettledFocus(root, st)
+					settledFocusID = p.predictSettledFocus(root)
 				}
 			}
 			if settledFocusID != n.id {

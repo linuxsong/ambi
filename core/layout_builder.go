@@ -617,7 +617,7 @@ func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, t
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
-	if n != scope.root && n.isLayerBoundaryHost() {
+	if n.isLayerBoundaryHost() {
 		return
 	}
 	if isNestedFailedFallbackBoundary(n, scope) {

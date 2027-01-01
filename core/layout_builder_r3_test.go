@@ -539,6 +539,46 @@ func TestLBVirtualRowReusedAfterScopeLimitMatchesOracle(t *testing.T) {
 	}
 }
 
+func TestLBRootVirtualScrollIdleFrameKeepsRowBlockedState(t *testing.T) {
+	root := VirtualScroll(VirtualScrollSpec{
+		Axis:       ScrollAxisVertical,
+		ItemCount:  1,
+		ItemExtent: 40,
+		BuildItem: func(*VirtualScrollContext, int) Element {
+			return Column(Div(buildWave17ScopeRoot(nil, nil, nil)))
+		},
+	}).Style(NewStyle().Width(420).Height(40).Build())
+	hc := newLBHeadless(t, root, 420, 40, true)
+	pipe := hc.win.pipeline
+	rootNode := pipe.tree.rootNode()
+	if rootNode.kind != kindVirtualScroll {
+		t.Fatalf("root kind = %v, want VirtualScroll as the tree root", rootNode.kind)
+	}
+	assertBlocked := func(stage string) {
+		t.Helper()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("%s: VerifyIncremental: %v", stage, err)
+		}
+		blocked := 0
+		walkLiveSubtreeExcluding([]*RenderNode{rootNode}, 0, func(n *RenderNode) {
+			if lb := n.layoutBuilderCold(); lb != nil && lb.lastFrameBlocked != lbDiagNone {
+				blocked++
+			}
+		})
+		if blocked == 0 {
+			t.Fatalf("%s: no row LayoutBuilder kept its blocked state", stage)
+		}
+		if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+			t.Fatalf("%s: errors = %v, want exactly one iteration-limit error", stage, hc.Errors())
+		}
+	}
+	assertBlocked("limit frame")
+	for range 2 {
+		hc.Frame()
+		assertBlocked("idle frame")
+	}
+}
+
 func TestLBNodeDiagnosticVerifyOnlyTracksLastCode(t *testing.T) {
 	app := NewApp()
 	t.Cleanup(app.closeApp)

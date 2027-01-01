@@ -99,16 +99,16 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		measureKnown := sizeNone
 		if inputs.runMode == runModeComputeSize {
 			if known.Width.isSome() {
-				measureKnown.Width = some(f64Max(0, newAxisFrame(
+				measureKnown.Width = some(f64Max(newAxisFrame(
 					float64(known.Width),
 					horizontalEdges(border), horizontalEdges(gutter), horizontalEdges(padding),
-				).contentSpan()))
+				).contentSpan(), 0))
 			}
 			if known.Height.isSome() {
-				measureKnown.Height = some(f64Max(0, newAxisFrame(
+				measureKnown.Height = some(f64Max(newAxisFrame(
 					float64(known.Height),
 					verticalEdges(border), verticalEdges(gutter), verticalEdges(padding),
-				).contentSpan()))
+				).contentSpan(), 0))
 			}
 		}
 		measuredSize = t.measureLeaf(id, n, measureKnown, measureAvailable)

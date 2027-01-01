@@ -322,7 +322,9 @@ func TestPhysCommitAxisOverflowBranches(t *testing.T) {
 				size = 100
 			}
 			frame := newFrame(size, tc.phase)
-			start, end, minOffset, maxOffset := commitAxisOverflow(&frame, tc.start, tc.end, tc.rtl)
+			span := physicalAxisSpan(roundPhysCoord(frame.snapped[framePaddingStart], 1), roundPhysCoord(frame.snapped[frameScrollportEnd], 1))
+			start, end := commitAxisOverflow(&frame, span, tc.start, tc.end, tc.rtl)
+			minOffset, maxOffset := min(start, 0), physicalScrollMax(end, int64(span))
 			if start != tc.wantStart || end != tc.wantEnd || minOffset != tc.wantMin || maxOffset != tc.wantMax {
 				t.Fatalf("commit = (%d,%d,%d,%d), want (%d,%d,%d,%d)", start, end, minOffset, maxOffset, tc.wantStart, tc.wantEnd, tc.wantMin, tc.wantMax)
 			}
@@ -570,18 +572,18 @@ func TestPhysCommitAxisOverflowNonFiniteAndSaturation(t *testing.T) {
 	}
 	for _, rtl := range []bool{false, true} {
 		f := newFrame()
-		if start, end, scrollMin, scrollMax := commitAxisOverflow(&f, math.NaN(), math.NaN(), rtl); start != 0 || end != 0 || scrollMin != 0 || scrollMax != 0 {
-			t.Errorf("rtl=%v NaN overflow = %d %d %d %d, want zero", rtl, start, end, scrollMin, scrollMax)
+		if start, end := commitAxisOverflow(&f, 100, math.NaN(), math.NaN(), rtl); start != 0 || end != 0 {
+			t.Errorf("rtl=%v NaN overflow = %d %d, want zero", rtl, start, end)
 		}
 		// +Inf saturates instead of wrapping, and the range agrees with the
 		// one PhysicalGeometry derives from the committed content end.
-		_, end, _, scrollMax := commitAxisOverflow(&f, 0, math.Inf(1), rtl)
-		if end != math.MaxInt32 || scrollMax != physicalScrollMax(end, 100) {
-			t.Errorf("rtl=%v +Inf overflow end=%d max=%d, want %d and %d", rtl, end, scrollMax, math.MaxInt32, physicalScrollMax(end, 100))
+		_, end := commitAxisOverflow(&f, 100, 0, math.Inf(1), rtl)
+		if end != math.MaxInt32 || physicalScrollMax(end, 100) != math.MaxInt32-100 {
+			t.Errorf("rtl=%v +Inf overflow end=%d max=%d", rtl, end, physicalScrollMax(end, 100))
 		}
-		start, _, scrollMin, _ := commitAxisOverflow(&f, math.Inf(-1), 100, rtl)
-		if start != -math.MaxInt32 || scrollMin != -math.MaxInt32 {
-			t.Errorf("rtl=%v -Inf overflow start=%d min=%d, want %d", rtl, start, scrollMin, -math.MaxInt32)
+		start, _ := commitAxisOverflow(&f, 100, math.Inf(-1), 100, rtl)
+		if start != -math.MaxInt32 {
+			t.Errorf("rtl=%v -Inf overflow start=%d, want %d", rtl, start, -math.MaxInt32)
 		}
 	}
 	// The scroll range of a saturated content end matches physicalScrollMax at
@@ -590,9 +592,47 @@ func TestPhysCommitAxisOverflowNonFiniteAndSaturation(t *testing.T) {
 	for i, value := range f.local {
 		f.snapped[i] = snapPhys(value)
 	}
-	_, end, _, scrollMax := commitAxisOverflow(&f, 0, float64(math.MaxInt32)+10, false)
-	if want := physicalScrollMax(end, math.MaxInt32); scrollMax != want {
-		t.Errorf("saturated range = %d, want %d (end %d)", scrollMax, want, end)
+	_, end := commitAxisOverflow(&f, math.MaxInt32, 0, float64(math.MaxInt32)+10, false)
+	if got := physicalScrollMax(end, math.MaxInt32); got != 0 {
+		t.Errorf("saturated range = %d, want 0 (end %d)", got, end)
+	}
+	// Saturated BorderBox stays SSOT-consistent between commitPhysicalNode and
+	// PhysicalGeometry across both int32 bounds and LTR<->RTL flips.
+	for _, originX := range []float32{2147483520, -2147483648} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			tree := NewTree()
+			childStyle := DefaultStyle()
+			childStyle.FlexGrow, childStyle.FlexBasis = 1, Length(0)
+			rootStyle := DefaultStyle()
+			rootStyle.Direction = dir
+			rootStyle.Size = lengthSize(200, 100)
+			rootStyle.Border = edges(Length(10))
+			rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+			mustCompute(t, tree, root, definiteAvailable(200, 100), Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: originX}})
+			assertZeroPhysicalScroll(t, tree, root)
+			g := mustPhysicalGeometry(t, tree, root)
+			if g.ContentBox.X0 < g.ScrollportBox.X0 || g.ContentBox.X1 > g.ScrollportBox.X1 ||
+				g.ScrollportBox.X0 < g.PaddingBox.X0 || g.ScrollportBox.X1 > g.PaddingBox.X1 {
+				t.Fatalf("origin=%v dir=%v nested boxes violated: %+v", originX, dir, g)
+			}
+		}
+	}
+	flipTree := NewTree()
+	flipStyle := DefaultStyle()
+	flipStyle.Size = lengthSize(300, 300)
+	flipStyle.Border = edges(Length(100))
+	flipRoot := flipTree.NewLeaf(flipStyle, nil)
+	flipOpts := Options{RoundingScale: 1, RoundingOrigin: Point[float32]{X: 2147483520}}
+	mustCompute(t, flipTree, flipRoot, definiteAvailable(300, 300), flipOpts)
+	before := mustPhysicalGeometry(t, flipTree, flipRoot)
+	gen := flipTree.Generation()
+	flipStyle.Direction = DirectionRTL
+	flipTree.SetStyle(flipRoot, flipStyle)
+	mustCompute(t, flipTree, flipRoot, definiteAvailable(300, 300), flipOpts)
+	if !flipTree.ChangedSince(flipRoot, gen) || mustPhysicalGeometry(t, flipTree, flipRoot).PaddingBox == before.PaddingBox {
+		t.Fatalf("saturated LTR->RTL flip missed change: changed=%v before=%+v after=%+v",
+			flipTree.ChangedSince(flipRoot, gen), before, mustPhysicalGeometry(t, flipTree, flipRoot))
 	}
 }
 
@@ -602,9 +642,9 @@ func TestPhysCommitAxisOverflowNegativeStartTolerance(t *testing.T) {
 	for i, value := range f.local {
 		f.snapped[i] = snapPhys(value)
 	}
-	start, _, scrollMin, _ := commitAxisOverflow(&f, -1e-7, 1e12, false)
-	if start != -1 || scrollMin != -1 {
-		t.Fatalf("start=%d min=%d, want -1: the start tolerance must not follow the end magnitude", start, scrollMin)
+	start, _ := commitAxisOverflow(&f, 100, -1e-7, 1e12, false)
+	if start != -1 {
+		t.Fatalf("start=%d, want -1: the start tolerance must not follow the end magnitude", start)
 	}
 }
 
@@ -613,13 +653,13 @@ func TestPhysCommitAxisOverflowNegativeEndIsNotFloored(t *testing.T) {
 	for i, value := range f.local {
 		f.snapped[i] = snapPhys(value)
 	}
-	if _, end, _, _ := commitAxisOverflow(&f, -50, -20, false); end != -20 {
+	if _, end := commitAxisOverflow(&f, 100, -50, -20, false); end != -20 {
 		t.Fatalf("content end before the origin = %d, want -20", end)
 	}
 	// A non-negative overflow end whose pixel lands behind a canonical origin
 	// pixel is floored at zero, not committed as negative content.
 	f.snapped[framePaddingStart] = 3
-	if _, end, _, _ := commitAxisOverflow(&f, 0, 1e-3, false); end != 0 {
+	if _, end := commitAxisOverflow(&f, 97, 0, 1e-3, false); end != 0 {
 		t.Fatalf("non-negative overflow end committed as %d, want 0", end)
 	}
 }
@@ -640,6 +680,18 @@ func TestPhysChildFrameSubULPInsetsStayNested(t *testing.T) {
 	}
 	if c.snapped[frameContentStart] < c.snapped[frameScrollportStart] || c.snapped[frameContentEnd] > c.snapped[frameScrollportEnd] {
 		t.Errorf("content %v..%v escapes scrollport %v..%v", c.snapped[frameContentStart], c.snapped[frameContentEnd], c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd])
+	}
+	// Two-level tiny-inset chain can reverse a child's snapped border edges;
+	// commitPhysicalNode must still clamp BorderBox monotonically.
+	outer := parent.childFrame(line[float64]{start: 0, end: tiny}, line[float64]{start: 1, end: 1}, tiny, line[float64]{}, line[float64]{}, line[float64]{start: tiny, end: tiny})
+	innerAxis := outer.childFrame(line[float64]{start: outer.local[frameContentStart], end: outer.local[frameContentEnd]},
+		line[float64]{start: outer.snapped[frameContentStart], end: outer.snapped[frameContentEnd]}, 0, line[float64]{}, line[float64]{}, line[float64]{})
+	innerFrame := physicalFrame{x: innerAxis, y: innerAxis}
+	for _, rtl := range []bool{false, true} {
+		g := commitPhysicalNode(&nodeLayout64{}, &innerFrame, Rect[int32]{}, rtl)
+		if g.borderBox.X0 > g.borderBox.X1 || g.borderBox.Y0 > g.borderBox.Y1 {
+			t.Errorf("rtl=%v reversed borderBox: %+v", rtl, g.borderBox)
+		}
 	}
 }
 
@@ -960,9 +1012,8 @@ func TestPhysCommitAxisOverflowPositiveStartIsNotNegative(t *testing.T) {
 	// A positive overflow start whose pixel lands behind a canonical origin
 	// pixel is floored at zero, like the end.
 	f.snapped[framePaddingStart] = 3
-	start, _, scrollMin, _ := commitAxisOverflow(&f, 1e-3, 50, false)
-	if start != 0 || scrollMin != 0 {
-		t.Fatalf("start=%d min=%d, want 0 and 0", start, scrollMin)
+	if start, _ := commitAxisOverflow(&f, 97, 1e-3, 50, false); start != 0 {
+		t.Fatalf("start=%d, want 0", start)
 	}
 }
 
@@ -1028,37 +1079,68 @@ func TestPhysGeometryFloat32MidpointLeafOverflow(t *testing.T) {
 }
 
 func TestPhysGeometrySignedZeroLeafZeroSpan(t *testing.T) {
-	negZero32 := float32(math.Copysign(0, -1))
-	negZero64Bits := math.Float64bits(math.Copysign(0, -1))
+	negZero64 := math.Copysign(0, -1)
+	negZero32 := float32(negZero64)
+	negZero64Bits := math.Float64bits(negZero64)
 	for _, scale := range []float32{0, 1} {
-		t.Run(fmt.Sprintf("scale=%v", scale), func(t *testing.T) {
-			tree := NewTree()
-			style := DefaultStyle()
-			style.Size = lengthSize(0, 0)
-			style.Padding = edges(Length(negZero32))
-			style.Overflow = Point[Overflow]{X: OverflowVisible, Y: OverflowVisible}
-			root := tree.NewLeaf(style, MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
-				return Size[float32]{Width: negZero32, Height: negZero32}
-			}))
-			mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: scale})
+		for _, ovMode := range []Overflow{OverflowVisible, OverflowHidden, OverflowScroll} {
+			for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+				t.Run(fmt.Sprintf("scale=%v/ov=%v/dir=%v", scale, ovMode, dir), func(t *testing.T) {
+					tree := NewTree()
+					style := DefaultStyle()
+					style.Direction = dir
+					style.Size = lengthSize(0, 0)
+					style.Padding = edges(Length(negZero32))
+					style.Overflow = Point[Overflow]{X: ovMode, Y: ovMode}
+					root := tree.NewLeaf(style, MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+						return Size[float32]{Width: negZero32, Height: negZero32}
+					}))
+					mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: scale})
 
-			ov := tree.nodes[root].unrounded.scrollableOverflowRect
-			if got := math.Float64bits(ov.Right); got != negZero64Bits {
-				t.Fatalf("unrounded overflow.Right bits = 0x%016x, want 0x%016x", got, negZero64Bits)
+					ov := tree.nodes[root].unrounded.scrollableOverflowRect
+					if got := math.Float64bits(ov.Right); got != negZero64Bits {
+						t.Fatalf("unrounded overflow.Right bits = 0x%016x, want 0x%016x", got, negZero64Bits)
+					}
+					if got := math.Float64bits(ov.Bottom); got != negZero64Bits {
+						t.Fatalf("unrounded overflow.Bottom bits = 0x%016x, want 0x%016x", got, negZero64Bits)
+					}
+					layout := tree.Layout(root)
+					sw, sh := layout.ScrollWidth(), layout.ScrollHeight()
+					if sw != 0 || sh != 0 || math.Signbit(float64(sw)) || math.Signbit(float64(sh)) {
+						t.Fatalf("logical scroll = %v x %v (bits 0x%08x x 0x%08x), want exact +0.0",
+							sw, sh, math.Float32bits(sw), math.Float32bits(sh))
+					}
+					if scale > 0 {
+						assertZeroPhysicalScroll(t, tree, root)
+					}
+				})
 			}
-			if got := math.Float64bits(ov.Bottom); got != negZero64Bits {
-				t.Fatalf("unrounded overflow.Bottom bits = 0x%016x, want 0x%016x", got, negZero64Bits)
-			}
-			layout := tree.Layout(root)
-			sw, sh := layout.ScrollWidth(), layout.ScrollHeight()
-			if sw != 0 || sh != 0 || math.Signbit(float64(sw)) || math.Signbit(float64(sh)) {
-				t.Fatalf("logical scroll = %v x %v (bits 0x%08x x 0x%08x), want exact +0.0",
-					sw, sh, math.Float32bits(sw), math.Float32bits(sh))
-			}
-			if scale > 0 {
-				assertZeroPhysicalScroll(t, tree, root)
-			}
-		})
+		}
+	}
+	// runModeComputeSize with known = -0.0 must canonicalize measureKnown to +0.0.
+	var gotKnownW, gotKnownH float32
+	tree := NewTree()
+	id := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(known Size[float32], _ Size[AvailableSpace]) Size[float32] {
+		if !math.IsNaN(float64(known.Width)) {
+			gotKnownW = known.Width
+		}
+		if !math.IsNaN(float64(known.Height)) {
+			gotKnownH = known.Height
+		}
+		return Size[float32]{}
+	}))
+	tree.computeLeafLayout(id, &tree.nodes[id], layoutInput{
+		runMode: runModeComputeSize, sizingMode: sizingModeInherentSize, axis: requestedAxisVertical,
+		knownDimensions: Size[optF64]{Width: some(negZero64), Height: none},
+		availableSpace:  Size[availableSpace64]{Width: definite64(0), Height: maxContent64()},
+	})
+	tree.computeLeafLayout(id, &tree.nodes[id], layoutInput{
+		runMode: runModeComputeSize, sizingMode: sizingModeInherentSize, axis: requestedAxisHorizontal,
+		knownDimensions: Size[optF64]{Width: none, Height: some(negZero64)},
+		availableSpace:  Size[availableSpace64]{Width: maxContent64(), Height: definite64(0)},
+	})
+	if gotKnownW != 0 || math.Signbit(float64(gotKnownW)) || gotKnownH != 0 || math.Signbit(float64(gotKnownH)) {
+		t.Fatalf("computeLeafLayout measureKnown = (%v, %v), want (+0.0, +0.0)", gotKnownW, gotKnownH)
 	}
 }
 

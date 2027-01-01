@@ -162,6 +162,7 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 // ancestors' layouts did not change since the last pass are skipped.
 func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
 	t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
+	t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
 	scale64 := float64(scale)
 	frame := physicalFrame{
 		x: rootAxisFrame(float64(origin.X) * scale64),
@@ -203,7 +204,8 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 		oldOrigin := n.roundOrigin
 		oldRTL := n.roundRTL
 		oldGeom := t.physGeoms[id]
-		newGeom := commitPhysicalNode(u, &selfFrame, rtl)
+		border := t.physBorders[id]
+		newGeom := commitPhysicalNode(u, &selfFrame, border, rtl)
 		t.physGeoms[id] = newGeom
 		n.roundOrigin = origin
 		n.roundRTL = rtl
@@ -212,9 +214,10 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 		oldCollapsed := n.collapsed
 		roundInto(&n.final, u, parent, &selfFrame, &newGeom, scale64)
 		n.collapsed = n.unroundedCollapsed
-		// A direction flip moves the scrollbar side of PhysicalGeometry even if
-		// every stored box is unchanged.
-		rtlMoved := oldRTL != rtl && (newGeom.scrollbar.Width != 0 || oldGeom.scrollbar.Width != 0)
+		// A direction flip moves the scrollbar side or a collapsed padding box
+		// in PhysicalGeometry even if every stored box is unchanged.
+		paddingReversed := int64(newGeom.borderBox.X1)-int64(newGeom.borderBox.X0) < int64(border.Left)+int64(border.Right)
+		rtlMoved := oldRTL != rtl && (newGeom.scrollbar.Width != 0 || oldGeom.scrollbar.Width != 0 || paddingReversed)
 		scaleChanged := !f32BitEq(oldScale, scale)
 		changed = oldScale <= 0 || scaleChanged || !nodeLayoutBitEq(&n.final, &old) || newGeom != oldGeom || rtlMoved || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
 		if unroundedChanged || oldRTL != rtl || !point64BitEq(oldOrigin, origin) || scaleChanged {
@@ -239,25 +242,15 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 	return changed
 }
 
-func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, rtl bool) physNodeGeom {
-	left, right, _, _ := commitAxisOverflow(&frame.x, u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right, rtl)
-	top, bottom, _, _ := commitAxisOverflow(&frame.y, u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom, false)
+func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32], rtl bool) physNodeGeom {
 	geom := physNodeGeom{
-		borderBox: PhysRect{
+		borderBox: clampPhysicalBox(PhysRect{
 			X0: roundPhysCoord(frame.x.snapped[frameBorderStart], 1),
 			Y0: roundPhysCoord(frame.y.snapped[frameBorderStart], 1),
 			X1: roundPhysCoord(frame.x.snapped[frameBorderEnd], 1),
 			Y1: roundPhysCoord(frame.y.snapped[frameBorderEnd], 1),
-		},
-		content: PhysRect{
-			X0: roundPhysCoord(frame.x.snapped[frameContentStart], 1),
-			Y0: roundPhysCoord(frame.y.snapped[frameContentStart], 1),
-			X1: roundPhysCoord(frame.x.snapped[frameContentEnd], 1),
-			Y1: roundPhysCoord(frame.y.snapped[frameContentEnd], 1),
-		},
-		overflow: Rect[int32]{Left: left, Right: right, Top: top, Bottom: bottom},
+		}, rtl),
 	}
-	geom.content = clampPhysicalBox(geom.content, rtl)
 	if rtl {
 		geom.scrollbar.Width = subPhysicalCoord(
 			roundPhysCoord(frame.x.snapped[frameScrollportStart], 1),
@@ -273,6 +266,20 @@ func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, rtl bool) physNod
 		roundPhysCoord(frame.y.snapped[framePaddingEnd], 1),
 		roundPhysCoord(frame.y.snapped[frameScrollportEnd], 1),
 	)
+	padding := insetPhysicalBox(geom.borderBox, border)
+	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, rtl)
+	clampedScrollport := clampPhysicalBox(scrollport, rtl)
+	scrollportW := physicalAxisSpan(scrollport.X0, scrollport.X1)
+	scrollportH := physicalAxisSpan(scrollport.Y0, scrollport.Y1)
+	left, right := commitAxisOverflow(&frame.x, scrollportW, u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right, rtl)
+	top, bottom := commitAxisOverflow(&frame.y, scrollportH, u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom, false)
+	geom.overflow = Rect[int32]{Left: left, Right: right, Top: top, Bottom: bottom}
+	geom.content = clampPhysicalBox(PhysRect{
+		X0: min(max(roundPhysCoord(frame.x.snapped[frameContentStart], 1), clampedScrollport.X0), clampedScrollport.X1),
+		Y0: min(max(roundPhysCoord(frame.y.snapped[frameContentStart], 1), clampedScrollport.Y0), clampedScrollport.Y1),
+		X1: min(max(roundPhysCoord(frame.x.snapped[frameContentEnd], 1), clampedScrollport.X0), clampedScrollport.X1),
+		Y1: min(max(roundPhysCoord(frame.y.snapped[frameContentEnd], 1), clampedScrollport.Y0), clampedScrollport.Y1),
+	}, rtl)
 	return geom
 }
 

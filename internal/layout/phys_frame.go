@@ -120,7 +120,7 @@ func addScrollContainerEndPadding(overflow *Rect[float64], frame *boxFrame, rtl 
 }
 
 func addCanonicalEndPadding(end, contentExtent, scrollportExtent, padding float64) float64 {
-	if end == contentExtent {
+	if end == contentExtent && !(scrollportExtent == 0 && math.Signbit(end+padding)) {
 		return scrollportExtent
 	}
 	return end + padding
@@ -388,10 +388,10 @@ func finiteOverflowEdge(v float64) float64 {
 
 // commitAxisOverflow commits one overflow axis in the integer physical domain.
 // ovStart and ovEnd are relative to the direction-aware scroll origin.
-func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd, physScrollMin, physScrollMax int32) {
+func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd int32) {
 	ovStart, ovEnd = finiteOverflowEdge(ovStart), finiteOverflowEdge(ovEnd)
 	if ovStart == 0 && ovEnd == 0 {
-		return 0, 0, 0, 0
+		return 0, 0
 	}
 	originIndex, farIndex := framePaddingStart, frameScrollportEnd
 	if rtl {
@@ -408,8 +408,6 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 	} else {
 		snappedFar = max(snappedFar, snappedOrigin)
 	}
-	qScrollOrig := roundPhysCoord(snappedOrigin, 1)
-	qScrollportSpan := physicalAxisSpan(qScrollOrig, roundPhysCoord(snappedFar, 1), rtl)
 	scrollportSpan := f.local[farIndex] - origin
 	if rtl {
 		scrollportSpan = -scrollportSpan
@@ -433,7 +431,6 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 		ceilOver := roundPhysCoord(math.Ceil(max(physOver-tol, 0)), 1)
 		over := max(int32(1), max(ceilOver, snappedOver))
 		qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(over))
-		physScrollMax = physicalScrollMax(qContentEnd, int64(qScrollportSpan))
 	case math.Abs(rawPos) <= tol && scrollportSpan >= 0:
 		qContentEnd = qScrollportSpan
 	default:
@@ -448,18 +445,14 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 		snappedNeg := signedPhysicalDelta(snappedOrigin, f.snap(localStart), rtl)
 		ceilNeg := roundPhysCoord(math.Ceil(max(-ovStart-tolStart, 0)), 1)
 		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
-		physScrollMin = qStart
 	case ovStart > tolStart:
 		qStart = max(int32(0), signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl))
 	}
-	return qStart, qContentEnd, physScrollMin, physScrollMax
+	return qStart, qContentEnd
 }
 
-func physicalAxisSpan(origin, end int32, rtl bool) int32 {
-	span := int64(end) - int64(origin)
-	if rtl {
-		span = -span
-	}
+func physicalAxisSpan(start, end int32) int32 {
+	span := int64(end) - int64(start)
 	if span <= 0 {
 		return 0
 	}

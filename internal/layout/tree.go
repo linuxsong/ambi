@@ -1438,7 +1438,7 @@ func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
 		BorderBox:     geom.borderBox,
 		PaddingBox:    clampPhysicalBox(padding, rtl),
 		ScrollportBox: clampPhysicalBox(scrollport, rtl),
-		ContentBox:    clampPhysicalBox(geom.content, rtl),
+		ContentBox:    geom.content,
 		Border:        border,
 		Scrollbar:     geom.scrollbar,
 		ContentSize:   Size[int32]{Width: geom.overflow.Right, Height: geom.overflow.Bottom},

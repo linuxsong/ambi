@@ -119,8 +119,8 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 			reverseInline := n.style.Direction != parent.style.Direction
 			zeroFrame := boxFrame{}
 			if !rect64BitEq(
-				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, got.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
-				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, e.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
+				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, got.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
+				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, e.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
 			) {
 				return false
 			}

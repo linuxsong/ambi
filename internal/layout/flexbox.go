@@ -2082,7 +2082,7 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float
 	t.setPhysBorder(item.node, item.physBorder)
 
 	*totalOverflowRect = rectUnion(*totalOverflowRect, computeScrollableOverflowContribution(
-		line[float64]{start: location.X, end: end.X}, line[float64]{start: location.Y, end: end.Y},
+		line[float64]{start: location.X, end: end.X}, line[float64]{start: location.Y, end: end.Y}, size,
 		output.scrollableOverflowRect, item.overflow, constants.isScrollContainer, layoutDirection,
 		t.nodes[item.node].style.Direction != layoutDirection, &constants.frame))
 }

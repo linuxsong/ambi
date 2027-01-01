@@ -267,7 +267,7 @@ func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerCo
 	t.setUnroundedLayout(it.node, box, Point[float64]{X: it.end.X, Y: y.end})
 	t.setPhysBorder(it.node, it.physBorder)
 	return computeScrollableOverflowContribution(
-		line[float64]{start: box.location.X, end: it.end.X}, line[float64]{start: box.location.Y, end: y.end},
+		line[float64]{start: box.location.X, end: it.end.X}, line[float64]{start: box.location.Y, end: y.end}, box.size,
 		box.scrollableOverflowRect, it.overflow, c.isScrollContainer, c.direction,
 		t.nodes[it.node].style.Direction != c.direction, &c.frame)
 }

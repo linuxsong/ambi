@@ -336,7 +336,12 @@ func (f *physicalAxisFrame) snap(x float64) float64 {
 
 // childFrame returns the frame of a child with the given stored and snapped
 // border-box edges. Borders are whole pixels here, and a zero gutter or
-// padding keeps the pixel of the edge around it.
+// padding keeps the pixel of the edge around it. A non-zero inset that is
+// below the float64 resolution of the coordinates must not move an inner edge
+// across the edge around it, so each inner edge is clamped to its outer one.
+// The scrollport is the exception on its far side: a scrollbar wider than the
+// box reverses it on purpose, so only its near edges are bounded by the
+// padding box.
 func (f *physicalAxisFrame) childFrame(edges, snapped line[float64], size float64, border, gutter, padding line[float64]) physicalAxisFrame {
 	c := physicalAxisFrame{
 		origin: f.origin + edges.start,
@@ -348,24 +353,39 @@ func (f *physicalAxisFrame) childFrame(edges, snapped line[float64], size float6
 	c.snapped[framePaddingEnd] = snapped.end - border.end
 	c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd] = c.snapped[framePaddingStart], c.snapped[framePaddingEnd]
 	if gutter.start != 0 {
-		c.snapped[frameScrollportStart] = snapPhys(c.origin + c.local[frameScrollportStart])
+		c.snapped[frameScrollportStart] = max(snapPhys(c.origin+c.local[frameScrollportStart]), c.snapped[framePaddingStart])
 	}
 	if gutter.end != 0 {
-		c.snapped[frameScrollportEnd] = snapPhys(c.end - border.end - gutter.end)
+		c.snapped[frameScrollportEnd] = min(snapPhys(c.end-border.end-gutter.end), c.snapped[framePaddingEnd])
 	}
 	c.snapped[frameContentStart], c.snapped[frameContentEnd] = c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd]
 	if padding.start != 0 {
-		c.snapped[frameContentStart] = snapPhys(c.origin + c.local[frameContentStart])
+		c.snapped[frameContentStart] = max(snapPhys(c.origin+c.local[frameContentStart]), c.snapped[frameScrollportStart])
 	}
 	if padding.end != 0 {
-		c.snapped[frameContentEnd] = snapPhys(c.end - border.end - gutter.end - padding.end)
+		c.snapped[frameContentEnd] = min(snapPhys(c.end-border.end-gutter.end-padding.end), c.snapped[frameScrollportEnd])
 	}
 	return c
+}
+
+// finiteOverflowEdge maps NaN to zero and an infinity to the largest finite
+// magnitude, so the tolerance and the snapping below stay finite.
+func finiteOverflowEdge(v float64) float64 {
+	switch {
+	case math.IsNaN(v):
+		return 0
+	case v > math.MaxFloat64:
+		return math.MaxFloat64
+	case v < -math.MaxFloat64:
+		return -math.MaxFloat64
+	}
+	return v
 }
 
 // commitAxisOverflow commits one overflow axis in the integer physical domain.
 // ovStart and ovEnd are relative to the direction-aware scroll origin.
 func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd, physScrollMin, physScrollMax int32) {
+	ovStart, ovEnd = finiteOverflowEdge(ovStart), finiteOverflowEdge(ovEnd)
 	if ovStart == 0 && ovEnd == 0 {
 		return 0, 0, 0, 0
 	}
@@ -374,15 +394,26 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 		originIndex, farIndex = framePaddingEnd, frameScrollportStart
 	}
 	origin := f.local[originIndex]
-	qScrollOrig := roundPhysCoord(f.snapped[originIndex], 1)
-	qScrollportEnd := roundPhysCoord(f.snapped[farIndex], 1)
-	qScrollportSpan := physicalAxisSpan(qScrollOrig, qScrollportEnd, rtl)
+	snappedOrigin := f.snapped[originIndex]
+	// A scrollbar wider than the box reverses the far edge past the origin;
+	// the scrollport is then empty, and measuring against the reversed edge
+	// would inflate the range by the width of the scrollbar.
+	snappedFar := f.snapped[farIndex]
+	if rtl {
+		snappedFar = min(snappedFar, snappedOrigin)
+	} else {
+		snappedFar = max(snappedFar, snappedOrigin)
+	}
+	qScrollOrig := roundPhysCoord(snappedOrigin, 1)
+	qScrollportSpan := physicalAxisSpan(qScrollOrig, roundPhysCoord(snappedFar, 1), rtl)
 	scrollportSpan := f.local[farIndex] - origin
 	if rtl {
 		scrollportSpan = -scrollportSpan
 	}
 	effScrollportSpan := max(scrollportSpan, 0)
-	tol := edgeTolerance(0, max(math.Abs(f.local[frameBorderEnd]), math.Abs(ovEnd)))
+	magnitude := math.Abs(f.local[frameBorderEnd])
+	tol := edgeTolerance(0, max(magnitude, math.Abs(ovEnd)))
+	tolStart := edgeTolerance(0, max(magnitude, math.Abs(ovStart)))
 
 	rawPos := ovEnd - effScrollportSpan
 	localEnd := origin + ovEnd
@@ -393,25 +424,29 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 	}
 	switch {
 	case rawPos > tol:
-		snappedOver := signedPhysicalDelta(f.snap(localEnd), f.snapped[farIndex], rtl)
+		snappedOver := signedPhysicalDelta(f.snap(localEnd), snappedFar, rtl)
 		physOver := ovEnd - float64(qScrollportSpan)
 		ceilOver := roundPhysCoord(math.Ceil(max(physOver-tol, 0)), 1)
-		physScrollMax = max(int32(1), max(ceilOver, snappedOver))
-		qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(physScrollMax))
+		over := max(int32(1), max(ceilOver, snappedOver))
+		qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(over))
+		physScrollMax = physicalScrollMax(qContentEnd, int64(qScrollportSpan))
 	case math.Abs(rawPos) <= tol && scrollportSpan >= 0:
 		qContentEnd = qScrollportSpan
 	default:
-		qContentEnd = min(qScrollportSpan, signedPhysicalDelta(f.snap(localEnd), f.snapped[originIndex], rtl))
+		qContentEnd = min(qScrollportSpan, signedPhysicalDelta(f.snap(localEnd), snappedOrigin, rtl))
+		if ovEnd >= 0 {
+			qContentEnd = max(qContentEnd, 0)
+		}
 	}
 
 	switch {
-	case ovStart < -tol:
-		snappedNeg := signedPhysicalDelta(f.snapped[originIndex], f.snap(localStart), rtl)
-		ceilNeg := roundPhysCoord(math.Ceil(max(-ovStart-tol, 0)), 1)
+	case ovStart < -tolStart:
+		snappedNeg := signedPhysicalDelta(snappedOrigin, f.snap(localStart), rtl)
+		ceilNeg := roundPhysCoord(math.Ceil(max(-ovStart-tolStart, 0)), 1)
 		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
 		physScrollMin = qStart
-	case ovStart > tol:
-		qStart = signedPhysicalDelta(f.snap(localStart), f.snapped[originIndex], rtl)
+	case ovStart > tolStart:
+		qStart = signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl)
 	}
 	return qStart, qContentEnd, physScrollMin, physScrollMax
 }

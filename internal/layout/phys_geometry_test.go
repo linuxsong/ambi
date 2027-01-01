@@ -268,8 +268,16 @@ func TestPhysGeometryWideScrollbarClampsBoxes(t *testing.T) {
 				}
 				if !nonempty {
 					assertZeroPhysicalScroll(t, tree, root)
-				} else if geom.ScrollMax.X != geom.ContentSize.Width || geom.ScrollMax.Y != geom.ContentSize.Height {
-					t.Fatalf("nonempty wide-scrollbar range %+v, content %+v", geom.ScrollMax, geom.ContentSize)
+				} else {
+					// The reversed scrollport is empty, so the scrollbar adds
+					// nothing to the range: it is exactly the child's extent.
+					want := Size[int32]{Width: 20, Height: 20}
+					if geom.ContentSize != want || geom.ScrollMax != (Point[int32]{X: 20, Y: 20}) {
+						t.Fatalf("nonempty wide-scrollbar content %+v, range %+v, want %+v", geom.ContentSize, geom.ScrollMax, want)
+					}
+					if layout := tree.Layout(root); layout.ScrollWidth() != 20 || layout.ScrollHeight() != 20 {
+						t.Fatalf("nonempty wide-scrollbar logical scroll = %v x %v, want 20 x 20", layout.ScrollWidth(), layout.ScrollHeight())
+					}
 				}
 			})
 		}
@@ -547,5 +555,271 @@ func TestPhysGeometryScrollMaxInt64Difference(t *testing.T) {
 	}
 	if clampPhysicalInt64(math.MaxInt64) != math.MaxInt32 || clampPhysicalInt64(math.MinInt64) != math.MinInt32 {
 		t.Fatal("physical int64 clamp does not preserve both int32 bounds")
+	}
+}
+
+func TestPhysCommitAxisOverflowNonFiniteAndSaturation(t *testing.T) {
+	newFrame := func() physicalAxisFrame {
+		f := physicalAxisFrame{local: newAxisFrame(100, line[float64]{}, line[float64]{}, line[float64]{})}
+		for i, value := range f.local {
+			f.snapped[i] = snapPhys(value)
+		}
+		return f
+	}
+	for _, rtl := range []bool{false, true} {
+		f := newFrame()
+		if start, end, scrollMin, scrollMax := commitAxisOverflow(&f, math.NaN(), math.NaN(), rtl); start != 0 || end != 0 || scrollMin != 0 || scrollMax != 0 {
+			t.Errorf("rtl=%v NaN overflow = %d %d %d %d, want zero", rtl, start, end, scrollMin, scrollMax)
+		}
+		// +Inf saturates instead of wrapping, and the range agrees with the
+		// one PhysicalGeometry derives from the committed content end.
+		_, end, _, scrollMax := commitAxisOverflow(&f, 0, math.Inf(1), rtl)
+		if end != math.MaxInt32 || scrollMax != physicalScrollMax(end, 100) {
+			t.Errorf("rtl=%v +Inf overflow end=%d max=%d, want %d and %d", rtl, end, scrollMax, math.MaxInt32, physicalScrollMax(end, 100))
+		}
+		start, _, scrollMin, _ := commitAxisOverflow(&f, math.Inf(-1), 100, rtl)
+		if start != -math.MaxInt32 || scrollMin != -math.MaxInt32 {
+			t.Errorf("rtl=%v -Inf overflow start=%d min=%d, want %d", rtl, start, scrollMin, -math.MaxInt32)
+		}
+	}
+	// The scroll range of a saturated content end matches physicalScrollMax at
+	// a scrollport that leaves no room for the extra pixel.
+	f := physicalAxisFrame{local: newAxisFrame(math.MaxInt32, line[float64]{}, line[float64]{}, line[float64]{})}
+	for i, value := range f.local {
+		f.snapped[i] = snapPhys(value)
+	}
+	_, end, _, scrollMax := commitAxisOverflow(&f, 0, float64(math.MaxInt32)+10, false)
+	if want := physicalScrollMax(end, math.MaxInt32); scrollMax != want {
+		t.Errorf("saturated range = %d, want %d (end %d)", scrollMax, want, end)
+	}
+}
+
+func TestPhysCommitAxisOverflowNegativeStartTolerance(t *testing.T) {
+	// A large end must not widen the tolerance of a small start.
+	f := physicalAxisFrame{local: newAxisFrame(100, line[float64]{}, line[float64]{}, line[float64]{})}
+	for i, value := range f.local {
+		f.snapped[i] = snapPhys(value)
+	}
+	start, _, scrollMin, _ := commitAxisOverflow(&f, -1e-7, 1e12, false)
+	if start != -1 || scrollMin != -1 {
+		t.Fatalf("start=%d min=%d, want -1: the start tolerance must not follow the end magnitude", start, scrollMin)
+	}
+}
+
+func TestPhysCommitAxisOverflowNegativeEndIsNotFloored(t *testing.T) {
+	f := physicalAxisFrame{local: newAxisFrame(100, line[float64]{}, line[float64]{}, line[float64]{})}
+	for i, value := range f.local {
+		f.snapped[i] = snapPhys(value)
+	}
+	if _, end, _, _ := commitAxisOverflow(&f, -50, -20, false); end != -20 {
+		t.Fatalf("content end before the origin = %d, want -20", end)
+	}
+	// A non-negative overflow end whose pixel lands behind a canonical origin
+	// pixel is floored at zero, not committed as negative content.
+	f.snapped[framePaddingStart] = 3
+	if _, end, _, _ := commitAxisOverflow(&f, 0, 1e-3, false); end != 0 {
+		t.Fatalf("non-negative overflow end committed as %d, want 0", end)
+	}
+}
+
+func TestPhysChildFrameSubULPInsetsStayNested(t *testing.T) {
+	parent := physicalAxisFrame{origin: 0.49999999999, local: newAxisFrame(1000, line[float64]{}, line[float64]{}, line[float64]{})}
+	for i, value := range parent.local {
+		parent.snapped[i] = snapPhys(parent.origin + value)
+	}
+	tiny := math.SmallestNonzeroFloat64
+	// The canonical snapped edges are one pixel off the ones the tiny insets
+	// would round to, which is how an inner edge could cross an outer one.
+	edges := line[float64]{start: 0, end: 100}
+	snapped := line[float64]{start: 1, end: 99}
+	c := parent.childFrame(edges, snapped, 100, line[float64]{}, line[float64]{start: tiny, end: tiny}, line[float64]{start: tiny, end: tiny})
+	if c.snapped[frameScrollportStart] < c.snapped[framePaddingStart] || c.snapped[frameScrollportEnd] > c.snapped[framePaddingEnd] {
+		t.Errorf("scrollport %v..%v escapes padding %v..%v", c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd], c.snapped[framePaddingStart], c.snapped[framePaddingEnd])
+	}
+	if c.snapped[frameContentStart] < c.snapped[frameScrollportStart] || c.snapped[frameContentEnd] > c.snapped[frameScrollportEnd] {
+		t.Errorf("content %v..%v escapes scrollport %v..%v", c.snapped[frameContentStart], c.snapped[frameContentEnd], c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd])
+	}
+}
+
+func newDirectionFlipScroller(direction Direction) (*Tree, NodeID) {
+	tree := NewTree()
+	style := DefaultStyle()
+	style.Direction = direction
+	style.Size = lengthSize(100, 50)
+	style.Border = edges(Length(2))
+	style.Padding = edges(Length(3))
+	style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	style.ScrollbarWidth = 15
+	root := tree.NewLeaf(style, nil)
+	return tree, root
+}
+
+func TestPhysGeometryDirectionOnlyFlipCommits(t *testing.T) {
+	opts := Options{RoundingScale: 1.5, RoundingOrigin: Point[float32]{X: 0.3}}
+	for _, from := range []Direction{DirectionLTR, DirectionRTL} {
+		to := DirectionRTL
+		if from == DirectionRTL {
+			to = DirectionLTR
+		}
+		t.Run(fmt.Sprintf("from=%v", from), func(t *testing.T) {
+			tree, root := newDirectionFlipScroller(from)
+			mustCompute(t, tree, root, definiteAvailable(100, 50), opts)
+			gen := tree.Generation()
+			before := mustPhysicalGeometry(t, tree, root)
+
+			style := tree.nodes[root].style
+			style.Direction = to
+			tree.SetStyle(root, style)
+			// A style change alone commits nothing.
+			if got := mustPhysicalGeometry(t, tree, root); got != before {
+				t.Fatalf("SetStyle without Compute changed PhysicalGeometry:\nbefore=%+v\nafter=%+v", before, got)
+			}
+			mustCompute(t, tree, root, definiteAvailable(100, 50), opts)
+
+			coldTree, coldRoot := newDirectionFlipScroller(to)
+			mustCompute(t, coldTree, coldRoot, definiteAvailable(100, 50), opts)
+			got, want := mustPhysicalGeometry(t, tree, root), mustPhysicalGeometry(t, coldTree, coldRoot)
+			if got != want {
+				t.Fatalf("flipped geometry differs from a cold start:\nflipped=%+v\ncold=%+v", got, want)
+			}
+			if got == before {
+				t.Fatalf("direction flip left PhysicalGeometry untouched: %+v", got)
+			}
+			if !tree.ChangedSince(root, gen) {
+				t.Fatal("ChangedSince = false after a direction-only flip")
+			}
+			if got, want := tree.Layout(root), coldTree.Layout(coldRoot); got != want {
+				t.Fatalf("flipped Layout differs from a cold start:\nflipped=%+v\ncold=%+v", got, want)
+			}
+		})
+	}
+}
+
+func TestPhysGeometryDirectionFlipPropagatesToChildren(t *testing.T) {
+	opts := Options{RoundingScale: 1.5}
+	build := func(direction Direction) (*Tree, NodeID, NodeID) {
+		tree := NewTree()
+		childStyle := DefaultStyle()
+		childStyle.Size = lengthSize(30, 10)
+		childStyle.FlexShrink = 0
+		child := tree.NewLeaf(childStyle, nil)
+		style := DefaultStyle()
+		style.Direction = direction
+		style.Size = lengthSize(100, 50)
+		style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+		style.ScrollbarWidth = 15
+		root := tree.NewNode(style, child)
+		return tree, root, child
+	}
+	tree, root, child := build(DirectionLTR)
+	mustCompute(t, tree, root, definiteAvailable(100, 50), opts)
+	style := tree.nodes[root].style
+	style.Direction = DirectionRTL
+	tree.SetStyle(root, style)
+	mustCompute(t, tree, root, definiteAvailable(100, 50), opts)
+	cold, coldRoot, coldChild := build(DirectionRTL)
+	mustCompute(t, cold, coldRoot, definiteAvailable(100, 50), opts)
+	if got, want := mustPhysicalGeometry(t, tree, child), mustPhysicalGeometry(t, cold, coldChild); got != want {
+		t.Fatalf("child geometry after parent flip:\nflipped=%+v\ncold=%+v", got, want)
+	}
+	if got, want := mustPhysicalGeometry(t, tree, root), mustPhysicalGeometry(t, cold, coldRoot); got != want {
+		t.Fatalf("root geometry after flip:\nflipped=%+v\ncold=%+v", got, want)
+	}
+}
+
+func TestPhysGeometryHiddenAbsoluteRootIsEmpty(t *testing.T) {
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		t.Run(fmt.Sprintf("dir=%v", direction), func(t *testing.T) {
+			tree := NewTree()
+			style := DefaultStyle()
+			style.Display = DisplayNone
+			style.Position = PositionAbsolute
+			style.Direction = direction
+			style.Size = lengthSize(40, 20)
+			style.Border = edges(Length(2))
+			style.Padding = edges(Length(3))
+			style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			style.ScrollbarWidth = 15
+			root := tree.NewNode(style)
+			mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: 2})
+			if got := tree.Layout(root); got != (Layout{}) {
+				t.Fatalf("hidden absolute root Layout = %+v, want zero", got)
+			}
+			if got, ok := tree.PhysicalBorder(root); !ok || got != (Rect[int32]{}) {
+				t.Fatalf("hidden absolute root PhysicalBorder = (%+v, %v), want zero", got, ok)
+			}
+			if got := mustPhysicalGeometry(t, tree, root); got != (PhysicalGeometry{Scale: 2}) {
+				t.Fatalf("hidden absolute root PhysicalGeometry = %+v, want zero boxes", got)
+			}
+			if n := tree.nodes[root]; n.unrounded != (nodeLayout64{}) || tree.physEnd(root) != (Point[float64]{}) {
+				t.Fatalf("hidden absolute root stored %+v end %+v", n.unrounded, tree.physEnd(root))
+			}
+		})
+	}
+}
+
+func TestPhysGeometryOOFDisplayNoneStoresNothing(t *testing.T) {
+	tree := NewTree()
+	hiddenStyle := DefaultStyle()
+	hiddenStyle.Display = DisplayNone
+	hiddenStyle.Position = PositionAbsolute
+	hiddenStyle.Size = lengthSize(10, 10)
+	hiddenStyle.Border = edges(Length(1))
+	hidden := tree.NewLeaf(hiddenStyle, nil)
+	rootStyle := DefaultStyle()
+	rootStyle.Size = lengthSize(50, 50)
+	root := tree.NewNode(rootStyle, hidden)
+	mustCompute(t, tree, root, definiteAvailable(50, 50), Options{RoundingScale: 1})
+	candidate := oofCandidate{node: hidden}
+	area := newOOFPositioningArea(Size[float64]{Width: 50, Height: 50}, &boxFrame{})
+	l, end := tree.layoutOOFBox(candidate, area, DirectionLTR, Point[Overflow]{}, nil)
+	if l != (nodeLayout64{}) || end != (Point[float64]{}) || tree.nodes[hidden].unrounded != (nodeLayout64{}) || tree.physEnd(hidden) != (Point[float64]{}) {
+		t.Fatalf("hidden OOF box layout %+v end %+v stored %+v", l, end, tree.nodes[hidden].unrounded)
+	}
+}
+
+// An exact-fit row of many equal grow items must not gain a phantom pixel of
+// scroll range from a nested visible container whose span is a few ULP short
+// of its own size.
+func TestPhysGeometryExactFitNestedVisibleContainerNoScroll(t *testing.T) {
+	const items = 111
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		t.Run(fmt.Sprintf("dir=%v", direction), func(t *testing.T) {
+			tree := NewTree()
+			itemStyle := DefaultStyle()
+			itemStyle.FlexGrow, itemStyle.FlexBasis = 1, Length(0)
+			var kids []NodeID
+			for i := range items {
+				if i != items-1 {
+					kids = append(kids, tree.NewLeaf(itemStyle, nil))
+					continue
+				}
+				inner := DefaultStyle()
+				inner.FlexGrow = 1
+				kids = append(kids, tree.NewNode(itemStyle, tree.NewLeaf(inner, nil)))
+			}
+			rowStyle := DefaultStyle()
+			rowStyle.Direction = direction
+			rowStyle.Size = lengthSize(100, 40)
+			rowStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			row := tree.NewNode(rowStyle, kids...)
+			mustCompute(t, tree, row, definiteAvailable(100, 40), Options{RoundingScale: 1})
+			assertZeroPhysicalScroll(t, tree, row)
+		})
+	}
+}
+
+func TestPhysScrollableOverflowContributionUsesNodeSize(t *testing.T) {
+	// The span is one ULP short of the node's size; the node's own overflow
+	// reaches exactly its size and must not extend the canonical end.
+	size := Size[float64]{Width: 100, Height: 40}
+	spanX := line[float64]{start: 0, end: math.Nextafter(100, 0)}
+	spanY := line[float64]{end: 40}
+	frame := newBoxFrame(Size[float64]{Width: 100, Height: 40}, Rect[float64]{}, Rect[float64]{}, Rect[float64]{})
+	for _, reverse := range []bool{false, true} {
+		got := computeScrollableOverflowContribution(spanX, spanY, size, Rect[float64]{Right: 100, Bottom: 40}, Point[Overflow]{}, true, DirectionLTR, reverse, &frame)
+		if got.Right != spanX.end {
+			t.Errorf("reverse=%v contribution right = %v, want canonical end %v", reverse, got.Right, spanX.end)
+		}
 	}
 }

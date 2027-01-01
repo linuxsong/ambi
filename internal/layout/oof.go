@@ -442,7 +442,7 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, area oofPositioningAr
 	for _, candidate := range candidates {
 		l, end := t.layoutOOFBox(candidate, area, direction, containerOverflow, gridInfo)
 		overflowRect = rectUnion(overflowRect, computeScrollableOverflowContribution(
-			line[float64]{start: l.location.X, end: end.X}, line[float64]{start: l.location.Y, end: end.Y},
+			line[float64]{start: l.location.X, end: end.X}, line[float64]{start: l.location.Y, end: end.Y}, l.size,
 			l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer, direction,
 			t.nodes[candidate.node].style.Direction != direction, &area.frame))
 	}
@@ -614,10 +614,12 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 			Bottom: verticalMargin.end,
 		},
 	}
-	t.setUnroundedLayout(candidate.node, &l, Point[float64]{X: x.end, Y: y.end})
+	end := Point[float64]{X: x.end, Y: y.end}
 	if childStyle.Display == DisplayNone {
-		physBorder = Rect[int32]{}
+		// A hidden box has no geometry at all.
+		l, end, physBorder = layoutWithOrder64(0), Point[float64]{}, Rect[int32]{}
 	}
+	t.setUnroundedLayout(candidate.node, &l, end)
 	t.setPhysBorder(candidate.node, physBorder)
-	return l, Point[float64]{X: x.end, Y: y.end}
+	return l, end
 }

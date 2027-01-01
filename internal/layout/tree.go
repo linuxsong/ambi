@@ -368,11 +368,13 @@ type node struct {
 	changed uint64
 	// Incremental rounding: layoutChanged marks a changed unrounded layout,
 	// subtreeChanged a changed descendant, unroundedCollapsed / collapsed hold
-	// toolbar overflow hiding before and after rounding, and roundOrigin is
-	// the parent's cumulative physical position used when final was last
-	// computed.
+	// toolbar overflow hiding before and after rounding, roundRTL is the
+	// direction the physical geometry was last committed with (so readers never
+	// see a live, uncommitted Style.Direction), and roundOrigin is the parent's
+	// cumulative physical position used when final was last computed.
 	layoutChanged, subtreeChanged bool
 	unroundedCollapsed, collapsed bool
+	roundRTL                      bool
 	roundOrigin                   Point[float64]
 }
 
@@ -591,9 +593,15 @@ func (t *Tree) setStyle(id NodeID, style Style, clearToolbar bool) {
 		return
 	}
 	t.clearNodeErr(id, true, clearToolbar, false)
+	directionChanged := style.Direction != n.style.Direction
 	n.style = style
 	n.parentSizeDeps = computeParentSizeDeps(&style)
 	t.clearCache(id)
+	if directionChanged {
+		// Direction mirrors the physical boxes even when the unrounded layout
+		// stays bit for bit the same, so the next rounding pass must commit it.
+		t.markLayoutChanged(id)
+	}
 	if n.hasParent {
 		t.markPending(n.parent)
 	} else {
@@ -1416,13 +1424,15 @@ func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
 	n := &t.nodes[id]
 	geom := &t.physGeoms[id]
 	border := t.physBorders[id]
+	// The committed direction, not the live style: a SetStyle before the next
+	// Compute must not change what was committed.
+	rtl := n.roundRTL
 	padding := insetPhysicalBox(geom.borderBox, border)
-	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, n.style.Direction.isRTL())
+	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, rtl)
 	scrollportSpan := Size[int64]{
 		Width:  max(int64(scrollport.X1)-int64(scrollport.X0), 0),
 		Height: max(int64(scrollport.Y1)-int64(scrollport.Y0), 0),
 	}
-	rtl := n.style.Direction.isRTL()
 	return PhysicalGeometry{
 		Scale:         n.roundScale,
 		BorderBox:     geom.borderBox,

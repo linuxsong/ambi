@@ -287,6 +287,7 @@ func (t *Tree) cloneSubtreeForCheck(s *Tree, orig NodeID) NodeID {
 	cn.subtreeChanged = false
 	cn.unroundedCollapsed = false
 	cn.collapsed = false
+	cn.roundRTL = false
 	cn.roundOrigin = Point[float64]{}
 	cn.roundScale = 0
 

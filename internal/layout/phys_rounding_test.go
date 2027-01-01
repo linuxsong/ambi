@@ -1254,7 +1254,7 @@ func TestPhysRootsDisplayNoneAbsoluteAndToolbarOverflow(t *testing.T) {
 }
 
 func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
-	t.Run("absolute_root_display_none_to_flex", func(t *testing.T) {
+	t.Run("absolute_root_display_none_reveal", func(t *testing.T) {
 		tree := NewTree()
 		s := DefaultStyle()
 		s.Position = PositionAbsolute
@@ -1270,8 +1270,11 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if got, ok := tree.PhysicalBorder(root); !ok || got != (Rect[int32]{}) {
 			t.Fatalf("DisplayNone abs root PhysicalBorder=(%+v, %v), want zero", got, ok)
 		}
-		beforeFinal := tree.nodes[root].final
-		beforeRect, _ := tree.PhysicalRect(root)
+		// A hidden absolute root has no box, so revealing it changes more than
+		// the physical border.
+		if got := tree.Layout(root); got != (Layout{}) {
+			t.Fatalf("DisplayNone abs root Layout = %+v, want zero", got)
+		}
 
 		s.Display = DisplayFlex
 		tree.SetStyle(root, s)
@@ -1280,12 +1283,6 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		want := Rect[int32]{Left: 1, Right: 1, Top: 1, Bottom: 1}
 		if got, ok := tree.PhysicalBorder(root); !ok || got != want {
 			t.Fatalf("DisplayFlex abs root PhysicalBorder=(%+v, %v), want %+v", got, ok, want)
-		}
-		if !nodeLayoutBitEq(&tree.nodes[root].final, &beforeFinal) {
-			t.Fatalf("expected identical rounded Layout on abs root border-only reveal (test precondition)")
-		}
-		if afterRect, _ := tree.PhysicalRect(root); afterRect != beforeRect {
-			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)
 		}
 		if !tree.ChangedSince(root, gen1) {
 			t.Fatal("ChangedSince(root, gen1) = false after PhysicalBorder changed 0 -> 1")

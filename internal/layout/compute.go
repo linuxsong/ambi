@@ -25,7 +25,9 @@ func (t *Tree) computeRootLayout(root NodeID, available Size[availableSpace64]) 
 	direction := style.Direction
 	icbSize := availSizeIntoOptions(available)
 
-	if style.Position == PositionAbsolute && icbSize.Width.isSome() && icbSize.Height.isSome() {
+	// A hidden root has no box: it always takes the in-flow path, which stores
+	// its zero layout.
+	if style.Display != DisplayNone && style.Position == PositionAbsolute && icbSize.Width.isSome() && icbSize.Height.isSome() {
 		areaSize := Size[float64]{Width: float64(icbSize.Width), Height: float64(icbSize.Height)}
 		// The static position of the root places its margin box at the ICB origin.
 		var start, end float64
@@ -176,7 +178,8 @@ func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
 func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32, scale64 float64, all, forcePhys bool) bool {
 	n := &t.nodes[id]
 	origin := Point[float64]{X: parent.x.origin, Y: parent.y.origin}
-	self := all || n.layoutChanged || !f32BitEq(n.roundScale, scale) || !point64BitEq(n.roundOrigin, origin)
+	rtl := n.style.Direction.isRTL()
+	self := all || n.layoutChanged || n.roundRTL != rtl || !f32BitEq(n.roundScale, scale) || !point64BitEq(n.roundOrigin, origin)
 	if !self && !forcePhys && !n.subtreeChanged {
 		return false
 	}
@@ -198,17 +201,22 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 	if self || forcePhys {
 		oldScale := n.roundScale
 		oldOrigin := n.roundOrigin
+		oldRTL := n.roundRTL
 		oldGeom := t.physGeoms[id]
-		newGeom := commitPhysicalNode(u, &selfFrame, n.style.Direction.isRTL())
+		newGeom := commitPhysicalNode(u, &selfFrame, rtl)
 		t.physGeoms[id] = newGeom
 		n.roundOrigin = origin
+		n.roundRTL = rtl
 		n.roundScale = scale
 		old := n.final
 		oldCollapsed := n.collapsed
 		roundInto(&n.final, u, parent, &selfFrame, &newGeom, scale64)
 		n.collapsed = n.unroundedCollapsed
-		changed = oldScale <= 0 || !nodeLayoutBitEq(&n.final, &old) || newGeom != oldGeom || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
-		if unroundedChanged || !point64BitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
+		// A direction flip moves the scrollbar side of PhysicalGeometry even if
+		// every stored box is unchanged.
+		rtlMoved := oldRTL != rtl && (newGeom.scrollbar.Width != 0 || oldGeom.scrollbar.Width != 0)
+		changed = oldScale <= 0 || !nodeLayoutBitEq(&n.final, &old) || newGeom != oldGeom || rtlMoved || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		if unroundedChanged || oldRTL != rtl || !point64BitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
 			childForcePhys = true
 		}
 	}
@@ -329,13 +337,14 @@ func roundInto(l *nodeLayout, u *nodeLayout64, parent, self *physicalFrame, geom
 //
 // spanX and spanY are the node's canonical border-box spans in the parent's
 // frame. They are converted to the parent's scroll origin (mirrored for RTL).
+// size is the node's own border-box size: it can differ from the span by a few
+// ULP, and the node's overflow rect is measured against it, not the span.
 // The node's own scrollable overflow
 // propagates only where its overflow is visible; a scroll container
 // contributes only its border box. Boxes wholly before the scroll origin add
 // no forward extent to a scroll container. (Taffy also
 // handles CSS containment, which is not supported here.)
-func computeScrollableOverflowContribution(spanX, spanY line[float64], scrollableOverflowRect Rect[float64], overflow Point[Overflow], parentIsScrollContainer bool, direction Direction, reverseInline bool, frame *boxFrame) Rect[float64] {
-	size := Size[float64]{Width: spanX.end - spanX.start, Height: spanY.end - spanY.start}
+func computeScrollableOverflowContribution(spanX, spanY line[float64], size Size[float64], scrollableOverflowRect Rect[float64], overflow Point[Overflow], parentIsScrollContainer bool, direction Direction, reverseInline bool, frame *boxFrame) Rect[float64] {
 	originX := frame.x[framePaddingStart]
 	locationX, endX := spanX.start-originX, spanX.end-originX
 	if direction.isRTL() {

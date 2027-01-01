@@ -268,6 +268,10 @@ function makeMockGL2(opts = {}) {
   };
   let nextID = 1;
   let unpackRowLength = 0;
+  let unpackSkipPixels = 0;
+  let unpackSkipRows = 0;
+  let unpackFlipY = false;
+  let externalError = 0;
   let lost = Boolean(opts.initiallyLost);
   let loseOnBufferSubData = Boolean(opts.loseOnBufferSubData);
   let loseOnTexSubImage = Boolean(opts.loseOnTexSubImage);
@@ -361,6 +365,9 @@ function makeMockGL2(opts = {}) {
     VERSION: 0x1f02,
     UNPACK_ALIGNMENT: 0x0cf5,
     UNPACK_ROW_LENGTH: 0x0cf2,
+    UNPACK_SKIP_PIXELS: 0x0cf4,
+    UNPACK_SKIP_ROWS: 0x0cf3,
+    UNPACK_FLIP_Y_WEBGL: 0x9240,
     PACK_ALIGNMENT: 0x0d05,
 
     isContextLost: () => lost,
@@ -469,13 +476,56 @@ function makeMockGL2(opts = {}) {
         maybeThrowOnce("pixelStoreUnpackRowLength");
         unpackRowLength = v;
       }
+      if (p === gl.UNPACK_SKIP_PIXELS) {
+        maybeThrowOnce("pixelStoreUnpackSkipPixels");
+        unpackSkipPixels = v;
+      }
+      if (p === gl.UNPACK_SKIP_ROWS) {
+        maybeThrowOnce("pixelStoreUnpackSkipRows");
+        unpackSkipRows = v;
+      }
+      if (p === gl.UNPACK_FLIP_Y_WEBGL) {
+        maybeThrowOnce("pixelStoreUnpackFlipY");
+        unpackFlipY = v;
+      }
       if (p === gl.PACK_ALIGNMENT) maybeThrowOnce("pixelStorePack");
       stats.pixelStoreCalls.push([p, v]);
     },
-    texSubImage2D(t, lvl, ox, oy, w, h, fmt, type, src) {
+    texSubImage2D(...args) {
       stats.texSubImageCalls += 1;
       const tx = currentTex();
-      const entry = { unit: curActiveUnit, id: tx ? tx.id : null, buffer: src.buffer, unpackRowLength, byteOffset: src.byteOffset, byteLen: src.byteLength, arrayType: src.constructor.name, type };
+      if (args.length === 7) {
+        maybeThrowOnce("texSubImageExternal");
+        const [t, lvl, ox, oy, fmt, type, src] = args;
+        stats.texSubImageLog.push({
+          unit: curActiveUnit, id: tx ? tx.id : null, external: true, argc: 7,
+          t, lvl, ox, oy, fmt, type, src, unpackRowLength, unpackSkipPixels, unpackSkipRows, unpackFlipY,
+        });
+        if (externalError !== 0) {
+          errQueue.push(externalError);
+          externalError = 0;
+        }
+        return;
+      }
+      const [t, lvl, ox, oy, w, h, fmt, type, src] = args;
+      const entry = { unit: curActiveUnit, id: tx ? tx.id : null, unpackRowLength, type };
+      if (src instanceof Uint8Array || src instanceof Float32Array || src instanceof Uint16Array) {
+        Object.assign(entry, {
+          buffer: src.buffer, byteOffset: src.byteOffset, byteLen: src.byteLength, arrayType: src.constructor.name,
+        });
+      } else {
+        maybeThrowOnce("texSubImageExternal");
+        Object.assign(entry, {
+          external: true, argc: 9, t, lvl, ox, oy, w, h, fmt, src,
+          unpackSkipPixels, unpackSkipRows, unpackFlipY,
+        });
+        stats.texSubImageLog.push(entry);
+        if (externalError !== 0) {
+          errQueue.push(externalError);
+          externalError = 0;
+        }
+        return;
+      }
       stats.texSubImageLog.push(entry);
       const u8 = src instanceof Uint8Array ? src : new Uint8Array(src.buffer, src.byteOffset, src.byteLength);
       const isRGBA16Float = tx.fmt === gl.RGBA16F && type === gl.HALF_FLOAT;
@@ -786,6 +836,8 @@ function makeMockGL2(opts = {}) {
     setProgramFail(prog, v) { programFail.set(prog, Boolean(v)); },
     throwOnce(name, msg = `${name} boom`, count = 1) { throwOnceMap.set(name, { msg, remaining: count }); },
     getActiveUnit: () => curActiveUnit,
+    getUnpackState: () => ({ unpackRowLength, unpackSkipPixels, unpackSkipRows, unpackFlipY }),
+    setExternalError(code) { externalError = code; },
     findTexture: (id) => Array.from(live.textures).find((tx) => tx.id === id),
     liveCounts: () => ({
       buffers: live.buffers.size,
@@ -3986,6 +4038,250 @@ async function testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
   noExtensionExec.dispose();
 }
 
+async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
+  const globalDescriptors = new Map();
+  for (const name of ["self", "createImageBitmap", "navigator"]) {
+    globalDescriptors.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+  }
+  const restoreGlobals = () => {
+    for (const [name, descriptor] of globalDescriptors) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  };
+  const mem = { buffer: new ArrayBuffer(4096) };
+  const bytes = new Uint8Array(mem.buffer);
+  bytes.set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], 0);
+  bytes.set([9, 8], 32);
+  const blobInputs = [];
+  const closedBitmaps = [];
+  const makeBitmap = (width = 4, height = 4) => ({
+    width,
+    height,
+    close() { closedBitmaps.push(this); },
+  });
+  let bitmapFactory = async (blob, options) => {
+    blobInputs.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, options });
+    return makeBitmap();
+  };
+
+  try {
+    globalThis.self = globalThis;
+    globalThis.createImageBitmap = (blob, options) => bitmapFactory(blob, options);
+    const copyCalls = [];
+    const submitCalls = [];
+    let copyFailure = null;
+    let reportDeviceLost;
+    const deviceLost = new Promise((resolve) => { reportDeviceLost = resolve; });
+    const nativeTexture = { destroy() {} };
+    const fakeDevice = {
+      lost: deviceLost,
+      limits: { maxTextureDimension2D: 8192 },
+      queue: {
+        copyExternalImageToTexture(...args) {
+          if (copyFailure) throw copyFailure;
+          copyCalls.push(args);
+        },
+        onSubmittedWorkDone: async () => {},
+        submit(commands) { submitCalls.push(commands); },
+      },
+      createTexture: () => nativeTexture,
+      addEventListener() {},
+      removeEventListener() {},
+      destroy() {},
+    };
+    const fakeGPU = {
+      requestAdapter: async () => ({
+        info: { device: "external-bitmap-mock" },
+        requestDevice: async () => fakeDevice,
+      }),
+      getPreferredCanvasFormat: () => "bgra8unorm",
+    };
+    Object.defineProperty(globalThis, "navigator", { value: { gpu: fakeGPU }, configurable: true });
+
+    const gpuFacade = gpuExecMod.createGPUExecutor({
+      getWasmMemory: () => mem,
+      supportsDisplayP3: false,
+      forceWebGL2: false,
+    });
+    const gpuCB = makeFakeCB();
+    gpuFacade.open(1, gpuCB.cb);
+    await flushMicrotasks(12);
+    assert.equal(gpuCB.events.async[0].ok, true);
+
+    const decode = async (facade, callback, reqID, ops = []) => {
+      facade.decodeExternalBitmap(reqID, 0, 10, ops, "image/png", { ignoreOrientation: false });
+      await flushMicrotasks(12);
+      return callback.events.async.find((event) => event.id === reqID);
+    };
+
+    const zeroOp = await decode(gpuFacade, gpuCB, 100);
+    assert.equal(zeroOp.ok, true);
+    assert.deepEqual([...blobInputs.at(-1).bytes], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert.equal(blobInputs.at(-1).type, "image/png");
+    assert.equal(blobInputs.at(-1).options.imageOrientation, "from-image");
+    assert.equal(blobInputs.at(-1).options.premultiplyAlpha, "premultiply");
+    assert.equal(blobInputs.at(-1).options.colorSpaceConversion, "none");
+    assert.equal(gpuFacade.liveExternalBitmaps(), 1);
+
+    const multiOp = await decode(gpuFacade, gpuCB, 101, [
+      { start: 2, end: 4, replacementPtr: 32, replacementLen: 2 },
+      { start: 6, end: 7, replacementPtr: 0, replacementLen: 0 },
+    ]);
+    assert.equal(multiOp.ok, true);
+    assert.deepEqual([...blobInputs.at(-1).bytes], [0, 1, 9, 8, 4, 5, 7, 8, 9]);
+
+    let retryAttempts = 0;
+    bitmapFactory = async (blob, options) => {
+      retryAttempts += 1;
+      blobInputs.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, options });
+      if (retryAttempts === 1) throw new TypeError("from-image unsupported");
+      return makeBitmap();
+    };
+    const retried = await decode(gpuFacade, gpuCB, 102);
+    assert.equal(retried.ok, true);
+    assert.equal(retryAttempts, 2);
+    assert.equal(blobInputs.at(-2).options.imageOrientation, "from-image");
+    assert.equal("imageOrientation" in blobInputs.at(-1).options, false);
+
+    let nativeRetryAttempts = 0;
+    bitmapFactory = async (blob, options) => {
+      nativeRetryAttempts += 1;
+      blobInputs.push({ bytes: new Uint8Array(await blob.arrayBuffer()), type: blob.type, options });
+      if (nativeRetryAttempts === 1) throw new Error("multi-part Wasm Blob is unusable");
+      return makeBitmap();
+    };
+    const nativeRetried = await decode(gpuFacade, gpuCB, 105);
+    assert.equal(nativeRetried.ok, true);
+    assert.equal(nativeRetryAttempts, 2);
+    assert.deepEqual([...blobInputs.at(-2).bytes], [...blobInputs.at(-1).bytes]);
+
+    bitmapFactory = async () => makeBitmap();
+    const firstBitmap = zeroOp.payload.bitmap;
+    const cmd = makeCmdWriter(mem);
+    cmd.reset(128);
+    cmd.u8(2); cmd.u64(10); cmd.u32(2); cmd.u64(0x16); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external");
+    assert.equal(gpuFacade.flush(128, cmd.len - 128, 0, 0), "");
+    assert.equal(gpuFacade.uploadExternalBitmap(firstBitmap, 10, 0, 0, 0, 0, 0, 1, 1, 0, 2, 3, 1), "");
+    assert.equal(copyCalls.length, 1);
+    assert.deepEqual(copyCalls[0][0].origin, [0, 0]);
+    assert.equal(copyCalls[0][0].flipY, false);
+    assert.deepEqual(copyCalls[0][1].origin, [1, 1, 0]);
+    assert.equal(copyCalls[0][1].texture, nativeTexture);
+    assert.equal(copyCalls[0][1].colorSpace, "srgb");
+    assert.equal(copyCalls[0][1].premultipliedAlpha, false);
+    assert.deepEqual(copyCalls[0][2], [2, 3, 1]);
+    copyFailure = new Error("non-fatal copy failure");
+    assert.match(gpuFacade.uploadExternalBitmap(firstBitmap, 10, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1), /non-fatal copy failure/);
+    copyFailure = null;
+    assert.equal(gpuCB.events.device.length, 0);
+    cmd.reset(128);
+    cmd.u8(12); cmd.u64(10);
+    assert.equal(gpuFacade.flush(128, cmd.len - 128, 0, 0), "");
+    assert.ok(submitCalls.length > 0, "external WebGPU upload must arm the root write barrier");
+
+    const retainedBeforeRelease = gpuFacade.liveExternalBitmaps();
+    gpuFacade.releaseExternalBitmap(firstBitmap);
+    gpuFacade.releaseExternalBitmap(firstBitmap);
+    gpuFacade.releaseExternalBitmap(0);
+    assert.equal(gpuFacade.liveExternalBitmaps(), retainedBeforeRelease - 1);
+
+    let resolveCanceled;
+    const canceledBitmap = makeBitmap();
+    bitmapFactory = () => new Promise((resolve) => { resolveCanceled = resolve; });
+    gpuFacade.decodeExternalBitmap(103, 0, 10, [], "image/png", {});
+    gpuFacade.cancelDecodeBitmap(103);
+    resolveCanceled(canceledBitmap);
+    await flushMicrotasks(12);
+    assert.equal(gpuCB.events.async.some((event) => event.id === 103), false);
+    assert.equal(closedBitmaps.filter((bitmap) => bitmap === canceledBitmap).length, 1);
+
+    reportDeviceLost({ message: "runtime device lost" });
+    await flushMicrotasks(12);
+    assert.equal(gpuFacade.liveExternalBitmaps(), 0);
+    assert.ok(gpuCB.events.device.some((event) => event.kind === 2));
+
+    let resolveAfterClose;
+    const lateBitmap = makeBitmap();
+    bitmapFactory = () => new Promise((resolve) => { resolveAfterClose = resolve; });
+    gpuFacade.decodeExternalBitmap(104, 0, 10, [], "image/png", {});
+    gpuFacade.dispose();
+    resolveAfterClose(lateBitmap);
+    await flushMicrotasks(12);
+    assert.equal(closedBitmaps.filter((bitmap) => bitmap === lateBitmap).length, 1);
+    assert.equal(gpuFacade.liveExternalBitmaps(), 0);
+
+    const glMock = makeMockGL2();
+    const glFacade = gpuExecMod.createGPUExecutor({
+      canvases: new Map([[1, glMock.canvas]]),
+      getWasmMemory: () => mem,
+      forceWebGL2: true,
+      loadWebGL2Executor: async () => gl2ExecMod,
+      loadWebGL2Shaders: async () => shadersMod,
+    });
+    const glCB = makeFakeCB();
+    glFacade.open(1, glCB.cb);
+    await flushMicrotasks(12);
+    assert.equal(glCB.events.async[0].ok, true);
+
+    const previousFactory = bitmapFactory;
+    delete globalThis.createImageBitmap;
+    const unavailable = await decode(glFacade, glCB, 200);
+    assert.equal(unavailable.ok, false);
+    assert.equal(unavailable.payload.fallback, true);
+    globalThis.createImageBitmap = (blob, options) => bitmapFactory(blob, options);
+    bitmapFactory = previousFactory;
+
+    bitmapFactory = async () => makeBitmap();
+    const glDecoded = await decode(glFacade, glCB, 201);
+    assert.equal(glDecoded.ok, true);
+    const glBitmap = glDecoded.payload.bitmap;
+    cmd.reset(128);
+    cmd.u8(2); cmd.u64(20); cmd.u32(2); cmd.u64(0x16); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl");
+    assert.equal(glFacade.flush(128, cmd.len - 128, 0, 0), "");
+    assert.equal(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1), "");
+    const fullUpload = glMock.stats.texSubImageLog.at(-1);
+    assert.equal(fullUpload.external, true);
+    assert.equal(fullUpload.argc, 7);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+
+    assert.equal(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 1, 0, 1, 1, 1, 0, 2, 2, 1), "");
+    const subUpload = glMock.stats.texSubImageLog.at(-1);
+    assert.equal(subUpload.external, true);
+    assert.equal(subUpload.argc, 9);
+    assert.equal(subUpload.w, 2);
+    assert.equal(subUpload.h, 2);
+    assert.equal(subUpload.unpackRowLength, 4);
+    assert.equal(subUpload.unpackSkipPixels, 1);
+    assert.equal(subUpload.unpackSkipRows, 1);
+    assert.equal(subUpload.unpackFlipY, true);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+
+    glMock.setExternalError(glMock.gl.INVALID_OPERATION);
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1), /external upload error/);
+    assert.equal(glCB.events.device.length, 0, "non-fatal external GL errors must not poison the device");
+    glMock.throwOnce("texSubImageExternal", "external upload threw");
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 0, 0, 1, 0, 0, 0, 2, 2, 1), /external upload threw/);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+    assert.equal(glCB.events.device.length, 0);
+
+    glMock.throwOnce("pixelStoreUnpackSkipPixels", "skip pixels failed");
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 0, 0, 1, 0, 0, 0, 2, 2, 1), /skip pixels failed/);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+    glMock.throwOnce("pixelStoreUnpackSkipRows", "skip rows failed");
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 0, 0, 1, 0, 0, 0, 2, 2, 1), /skip rows failed/);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+
+    glMock.setExternalError(glMock.gl.CONTEXT_LOST_WEBGL);
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1), /context lost/);
+    assert.ok(glCB.events.device.some((event) => event.kind === 2));
+    glFacade.dispose();
+    assert.equal(glFacade.liveExternalBitmaps(), 0);
+  } finally {
+    restoreGlobals();
+  }
+}
+
 async function main() {
   await testAssertHitNegativeSelfCheck();
 
@@ -4013,6 +4309,7 @@ async function main() {
   await testExtraByBindingSlowPaths(gl2ExecMod, shadersMod);
   await testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod);
   await testRGBA16FloatExecutors(gpuExecMod, gl2ExecMod, shadersMod);
+  await testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod);
 
   const { result } = await postIns("Profiler.takePreciseCoverage");
   await postIns("Profiler.stopPreciseCoverage");
@@ -4030,6 +4327,25 @@ async function main() {
     facade_runtime_async_passthrough_wgpu: assertHit(gpuCov, gpuSrc, "facade:wgpu_runtime_async", "if (phase !== \"opening\") {\n              safeCall(() => cb.onAsyncResult(rID, ok, payload));", "export function createGPUExecutor(opts = {}) {", "safeCall(() => cb.onAsyncResult(rID, ok, payload));"),
     facade_runtime_async_passthrough_gl2: assertHit(gpuCov, gpuSrc, "facade:gl2_runtime_async", "if (phase !== \"opening\") {\n            safeCall(() => cb.onAsyncResult(rID, ok, payload));", "async function openWebGL2(gen, reqID, cb, primaryErr, reportGL2Err) {", "safeCall(() => cb.onAsyncResult(rID, ok, payload));"),
     facade_force_query: assertHit(gpuCov, gpuSrc, "facade:force_query", 'return new URLSearchParams(search).get("backend") === "webgl2";', "function queryForcesWebGL2() {"),
+    external_blob_zero_ops: assertHit(gpuCov, gpuSrc, "external:blob_zero_ops", "if (ops.length === 0) return [source];", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
+    external_blob_unmodified_span: assertHit(gpuCov, gpuSrc, "external:blob_unmodified_span", "if (start > cursor) parts.push(source.subarray(cursor, start));", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
+    external_blob_replacement: assertHit(gpuCov, gpuSrc, "external:blob_replacement", "parts.push(bytes.subarray(op.replacementPtr, op.replacementPtr + replacementLen));", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
+    external_from_image_retry: assertHit(gpuCov, gpuSrc, "external:from_image_retry", "delete retryOptions.imageOrientation;", "async function createDecodedBitmap(blob) {"),
+    external_native_blob_retry: assertHit(gpuCov, gpuSrc, "external:native_blob_retry", "const nativeBytes = await blob.arrayBuffer();", "async function runDecode(reqID, entry, blob) {"),
+    external_cancel_closes_bitmap: assertHit(gpuCov, gpuSrc, "external:cancel_closes_bitmap", "if (bm) safeCall(() => bm.close());\n      return;", "function decodeResult(reqID, entry, ok, payload, bm) {"),
+    external_success_publishes_id: assertHit(gpuCov, gpuSrc, "external:success_publishes_id", "externalBitmaps.set(bitmapID, bm);", "function decodeResult(reqID, entry, ok, payload, bm) {"),
+    external_close_drains_bitmaps: assertHit(gpuCov, gpuSrc, "external:close_drains_bitmaps", "for (const bm of externalBitmaps.values()) safeCall(() => bm.close());", "function closeExternalBitmaps() {"),
+    external_release_deletes_first: assertHit(gpuCov, gpuSrc, "external:release_deletes_first", "externalBitmaps.delete(bitmapID);\n      safeCall(() => bm.close());", "releaseExternalBitmap(bitmapID) {"),
+    external_gpu_copy: assertHit(gpuCov, gpuSrc, "external:gpu_copy", "dev.queue.copyExternalImageToTexture(", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gpu_write_barrier: assertHit(gpuCov, gpuSrc, "external:gpu_write_barrier", "markRootWritten(texH);", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gpu_nonfatal_error: assertHit(gpuCov, gpuSrc, "external:gpu_nonfatal_error", "return errMessage(err);", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_full_7arg: assertHit(gl2Cov, gl2Src, "external:gl_full_7arg", "gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_subrect_9arg: assertHit(gl2Cov, gl2Src, "external:gl_subrect_9arg", "gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bm);", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_unpack_finally: assertHit(gl2Cov, gl2Src, "external:gl_unpack_finally", "safeCall(() => setUnpackSkipPixels(0));\n      safeCall(() => setUnpackSkipRows(0));", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_nonfatal_error: assertHit(gl2Cov, gl2Src, "external:gl_nonfatal_error", 'if (firstError === "") firstError = `WebGL2 external upload error 0x${err.toString(16)}`;', "function takeExternalUploadError() {"),
+    external_gl_context_lost: assertHit(gl2Cov, gl2Src, "external:gl_context_lost", 'markContextLost("WebGL2 context lost");\n        return "WebGL2 context lost";', "function takeExternalUploadError() {"),
+    external_skip_pixels_sentinel: assertHit(gl2Cov, gl2Src, "external:skip_pixels_sentinel", "glState.unpackSkipPixels = -1;", "function setUnpackSkipPixels(pixels) {"),
+    external_skip_rows_sentinel: assertHit(gl2Cov, gl2Src, "external:skip_rows_sentinel", "glState.unpackSkipRows = -1;", "function setUnpackSkipRows(rows) {"),
     facade_auto_fallback_primary_err: assertHit(gpuCov, gpuSrc, "facade:dual_fail_primary", "const payload = reportGL2Err\n        ? { stage: \"adapter\", noAdapter: true, message: errMessage(err) }\n        : primaryErr;\n      safeCall(() => cb.onAsyncResult(reqID, false, payload));", "async function openWebGL2(gen, reqID, cb, primaryErr, reportGL2Err) {", "safeCall(() => cb.onAsyncResult(reqID, false, payload));"),
     facade_gl2_sync_throw: assertHit(gpuCov, gpuSrc, "facade:gl2_sync_throw", "const payload = reportGL2Err\n        ? { stage: \"device\", noAdapter: false, message: errMessage(err) }\n        : primaryErr;", "async function openWebGL2(gen, reqID, cb, primaryErr, reportGL2Err) {"),
     facade_wgpu_sync_throw: assertHit(gpuCov, gpuSrc, "facade:wgpu_sync_throw", 'safeCall(() => cb.onAsyncResult(reqID, false, { stage: "device", noAdapter: false, message: errMessage(err) }));', "export function createGPUExecutor(opts = {}) {"),

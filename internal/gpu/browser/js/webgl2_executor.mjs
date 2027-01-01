@@ -459,6 +459,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       enabledAttribMask: 0,
       unpackAlign: 4,
       unpackRowLength: 0,
+      unpackSkipPixels: 0,
+      unpackSkipRows: 0,
+      unpackFlipY: false,
       packAlign: 4,
       hasUnflushedCommands: false,
     };
@@ -764,6 +767,39 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       glState.unpackRowLength = rowLength;
     } catch (err) {
       glState.unpackRowLength = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackSkipPixels(pixels) {
+    if (glState.unpackSkipPixels === pixels) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, pixels);
+      glState.unpackSkipPixels = pixels;
+    } catch (err) {
+      glState.unpackSkipPixels = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackSkipRows(rows) {
+    if (glState.unpackSkipRows === rows) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, rows);
+      glState.unpackSkipRows = rows;
+    } catch (err) {
+      glState.unpackSkipRows = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackFlipY(flipY) {
+    if (glState.unpackFlipY === flipY) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY);
+      glState.unpackFlipY = flipY;
+    } catch (err) {
+      glState.unpackFlipY = undefined;
       throw err;
     }
   }
@@ -1120,6 +1156,56 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       const filter = err === gl.OUT_OF_MEMORY ? "out-of-memory" : "validation";
       routeGLError(filter, `WebGL2 error 0x${err.toString(16)}`);
     }
+  }
+
+  function takeExternalUploadError() {
+    if (!gl || lostState === "lost") return "WebGL2 context lost";
+    let firstError = "";
+    for (let i = 0; i < MAX_GL_ERROR_DRAIN; i += 1) {
+      const err = gl.getError();
+      if (err === gl.NO_ERROR) break;
+      if (err === gl.CONTEXT_LOST_WEBGL) {
+        markContextLost("WebGL2 context lost");
+        return "WebGL2 context lost";
+      }
+      if (firstError === "") firstError = `WebGL2 external upload error 0x${err.toString(16)}`;
+    }
+    return firstError;
+  }
+
+  function uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth) {
+    if (tex.format !== FORMAT_RGBA8UNORM) throw new Error("webgl2: external bitmap upload requires rgba8unorm");
+    validateTextureRect(dstX, dstY, dstZ, w, h, depth, tex.width, tex.height);
+    if (w === 0 || h === 0) return "";
+    if (srcX < 0 || srcY < 0 || srcX + w > bm.width || srcY + h > bm.height) {
+      throw new RangeError("external bitmap source rectangle out of bounds");
+    }
+    const fullImage = srcX === 0 && srcY === 0 && w === bm.width && h === bm.height;
+    const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
+    let uploadError = "";
+    try {
+      setActiveTexture(unit);
+      bindTexture2D(unit, tex.glTex);
+      setUnpackAlignment(1);
+      setUnpackFlipY(Boolean(flipY));
+      if (fullImage) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+      } else {
+        setUnpackRowLength(bm.width);
+        setUnpackSkipPixels(srcX);
+        setUnpackSkipRows(srcY);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+      }
+      uploadError = takeExternalUploadError();
+      if (uploadError === "") glState.hasUnflushedCommands = true;
+    } finally {
+      safeCall(() => setUnpackRowLength(0));
+      safeCall(() => setUnpackSkipPixels(0));
+      safeCall(() => setUnpackSkipRows(0));
+      safeCall(() => setUnpackFlipY(false));
+      safeCall(() => bindTexture2D(unit, null));
+    }
+    return uploadError;
   }
 
   function destroyHost(host) {
@@ -3103,6 +3189,24 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         flushPendingEvents(gen);
         settle(scope.firstError === "", scope.firstError);
       });
+    },
+
+    uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+      const gen = generation;
+      let errMsg = "";
+      try {
+        requireGL();
+        const tex = requireEntry(texH, "texture").host;
+        drainGLErrors();
+        if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
+        errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, flipY, dstX, dstY, dstZ, w, h, depth);
+      } catch (err) {
+        ensureGLAliveOrMarkLost();
+        errMsg = errMessage(err);
+      } finally {
+        flushPendingEvents(gen);
+      }
+      return errMsg;
     },
 
     dispose() {

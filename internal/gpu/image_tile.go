@@ -634,7 +634,7 @@ func (c *Context) resolveTile(active, reusable *tiledImage, cachedOnly bool, img
 	}
 	if e == nil {
 		var err error
-		e, err = c.makeImage(img.Key, extent, int32(p.tileIndex), active)
+		e, err = c.makeImage(img.Key, extent, int32(p.tileIndex), active, false)
 		if err != nil {
 			return nil, err
 		}

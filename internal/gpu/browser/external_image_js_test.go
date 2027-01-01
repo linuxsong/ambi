@@ -1,0 +1,216 @@
+//go:build js && wasm
+
+package browser
+
+import (
+	"context"
+	"errors"
+	"image"
+	"syscall/js"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+)
+
+func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
+	t.Helper()
+	exec := js.Global().Call("eval", `(() => {
+	  const stats = {
+	    decodeCalls: 0, cancelCalls: 0, flushCalls: 0, uploadCalls: [],
+	    releaseCalls: [], lateCloses: 0, live: 0, disposed: 0,
+	    uploadError: "", pending: new Map(), released: new Set(), nextID: 1,
+	  };
+	  const exec = { stats, callbacks: null };
+	  exec.decodeExternalBitmap = (reqID, dataPtr, dataLen, ops, mime, options) => {
+	    stats.decodeCalls++;
+	    stats.pending.set(reqID, { canceled: false, dataPtr, dataLen, ops, mime, options });
+	  };
+	  exec.resolve = (reqID, width, height) => {
+	    const pending = stats.pending.get(reqID);
+	    if (!pending) return;
+	    stats.pending.delete(reqID);
+	    if (pending.canceled || stats.disposed) { stats.lateCloses++; return; }
+	    const bitmap = stats.nextID++;
+	    stats.live++;
+	    exec.callbacks.onAsyncResult(reqID, true, { bitmap, width, height });
+	  };
+	  exec.fail = (reqID, fallback) => {
+	    const pending = stats.pending.get(reqID);
+	    if (!pending) return;
+	    stats.pending.delete(reqID);
+	    exec.callbacks.onAsyncResult(reqID, false, { fallback, message: "decode failed" });
+	  };
+	  exec.cancelDecodeBitmap = (reqID) => {
+	    stats.cancelCalls++;
+	    const pending = stats.pending.get(reqID);
+	    if (pending) pending.canceled = true;
+	  };
+	  exec.flush = () => { stats.flushCalls++; return ""; };
+	  exec.uploadExternalBitmap = (...args) => { stats.uploadCalls.push(args); return stats.uploadError; };
+	  exec.releaseExternalBitmap = (bitmap) => {
+	    stats.releaseCalls.push(bitmap);
+	    if (!stats.released.has(bitmap)) { stats.released.add(bitmap); stats.live = Math.max(0, stats.live - 1); }
+	  };
+	  exec.dispose = () => {
+	    stats.disposed = true;
+	    for (const pending of stats.pending.values()) pending.canceled = true;
+	    stats.live = 0;
+	  };
+	  return exec;
+	})()`)
+	d := &Device{
+		exec: exec, enc: newCmdEncoder(), wakeup: make(chan struct{}, 1),
+		pendingMaps:  make(map[uint64]func([]byte, error)),
+		pendingAsync: make(map[uint64]chan asyncResult), nextReqID: 1,
+	}
+	d.installCallbacks()
+	exec.Set("callbacks", d.callbackObject())
+	t.Cleanup(d.Close)
+	return d, exec
+}
+
+func waitExternalDecodeStart(t *testing.T, exec js.Value, want int) {
+	t.Helper()
+	for range 20 {
+		if exec.Get("stats").Get("decodeCalls").Int() >= want {
+			return
+		}
+		waitMicrotasks(2 * time.Millisecond)
+	}
+	t.Fatal("DecodeExternalBitmap did not reach JS")
+}
+
+func TestDecodeExternalBitmapJSSuccessAndAdmission(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	if d.LiveJSFuncs() != 4 {
+		t.Fatalf("LiveJSFuncs = %d, want 4", d.LiveJSFuncs())
+	}
+	if _, err := d.DecodeExternalBitmap(context.Background(), nil, ExternalDecodeOptions{}); !errors.Is(err, image.ErrFormat) {
+		t.Fatalf("empty input err = %v", err)
+	}
+	if got := exec.Get("stats").Get("decodeCalls").Int(); got != 0 {
+		t.Fatalf("rejected input decodeCalls = %d, want 0", got)
+	}
+	type result struct {
+		info webgpu.ExternalBitmapInfo
+		err  error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		info, err := d.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		resultCh <- result{info: info, err: err}
+	}()
+	waitExternalDecodeStart(t, exec, 1)
+	exec.Call("resolve", 1, 5, 3)
+	res := <-resultCh
+	if res.err != nil || res.info.Bitmap != 1 || res.info.Width != 5 || res.info.Height != 3 {
+		t.Fatalf("decode result = (%+v, %v)", res.info, res.err)
+	}
+	d.ReleaseExternalBitmap(res.info.Bitmap)
+	d.ReleaseExternalBitmap(res.info.Bitmap)
+	d.ReleaseExternalBitmap(0)
+	stats := exec.Get("stats")
+	if stats.Get("releaseCalls").Length() != 2 || stats.Get("live").Int() != 0 {
+		t.Fatalf("release calls=%d live=%d, want 2 and 0", stats.Get("releaseCalls").Length(), stats.Get("live").Int())
+	}
+	d.Close()
+	if d.LiveJSFuncs() != 0 {
+		t.Fatalf("LiveJSFuncs after Close = %d, want 0", d.LiveJSFuncs())
+	}
+}
+
+func TestDecodeExternalBitmapJSDimensionMismatchAndFallback(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	type result struct {
+		info webgpu.ExternalBitmapInfo
+		err  error
+	}
+	resultCh := make(chan result, 1)
+	go func() {
+		info, err := d.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		resultCh <- result{info: info, err: err}
+	}()
+	waitExternalDecodeStart(t, exec, 1)
+	exec.Call("resolve", 1, 3, 5)
+	res := <-resultCh
+	if !errors.Is(res.err, image.ErrFormat) || res.info.Bitmap != 0 {
+		t.Fatalf("dimension mismatch result = (%+v, %v)", res.info, res.err)
+	}
+	stats := exec.Get("stats")
+	if stats.Get("live").Int() != 0 || stats.Get("releaseCalls").Length() != 1 {
+		t.Fatalf("mismatch leaked bitmap: live=%d releases=%d", stats.Get("live").Int(), stats.Get("releaseCalls").Length())
+	}
+
+	go func() {
+		_, err := d.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		resultCh <- result{err: err}
+	}()
+	waitExternalDecodeStart(t, exec, 2)
+	exec.Call("fail", 2, true)
+	if res := <-resultCh; !errors.Is(res.err, ErrFallbackCPU) {
+		t.Fatalf("executor fallback err = %v", res.err)
+	}
+}
+
+func TestDecodeExternalBitmapJSCancelAndCloseDrain(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := d.DecodeExternalBitmap(ctx, browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		errCh <- err
+	}()
+	waitExternalDecodeStart(t, exec, 1)
+	cancel()
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel err = %v", err)
+	}
+	stats := exec.Get("stats")
+	if stats.Get("cancelCalls").Int() != 1 {
+		t.Fatalf("cancelCalls = %d, want 1", stats.Get("cancelCalls").Int())
+	}
+	exec.Call("resolve", 1, 5, 3)
+	if stats.Get("lateCloses").Int() != 1 || stats.Get("live").Int() != 0 {
+		t.Fatalf("late cancel closes=%d live=%d", stats.Get("lateCloses").Int(), stats.Get("live").Int())
+	}
+
+	go func() {
+		_, err := d.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		errCh <- err
+	}()
+	waitExternalDecodeStart(t, exec, 2)
+	d.Close()
+	if err := <-errCh; !errors.Is(err, ErrDeviceClosed) {
+		t.Fatalf("close err = %v", err)
+	}
+	exec.Call("resolve", 2, 5, 3)
+	if d.LiveJSFuncs() != 0 || stats.Get("live").Int() != 0 {
+		t.Fatalf("close liveJS=%d liveBitmaps=%d", d.LiveJSFuncs(), stats.Get("live").Int())
+	}
+}
+
+func TestUploadExternalBitmapJSFlushAndFaultIsolation(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding | webgpu.TextureUsageRenderAttachment,
+		Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	stats := exec.Get("stats")
+	stats.Set("uploadError", "local upload failure")
+	src := webgpu.ExternalBitmapCopy{Bitmap: 9, Origin: webgpu.Origin3D{X: 1, Y: 2}, ColorSpace: webgpu.SurfaceColorSpaceDisplayP3, Premultiply: true}
+	err := d.UploadExternalBitmap(src, tex, webgpu.Origin3D{}, webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1})
+	if err == nil || err.Error() != "local upload failure" || d.Fault() != nil {
+		t.Fatalf("upload err=%v fault=%v", err, d.Fault())
+	}
+	if stats.Get("flushCalls").Int() != 1 || stats.Get("uploadCalls").Length() != 1 {
+		t.Fatalf("flush=%d uploads=%d", stats.Get("flushCalls").Int(), stats.Get("uploadCalls").Length())
+	}
+	stats.Set("uploadError", "")
+	if err := d.UploadExternalBitmap(src, tex, webgpu.Origin3D{}, webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if stats.Get("flushCalls").Int() != 1 || d.Fault() != nil {
+		t.Fatalf("second upload flushed or faulted: flush=%d fault=%v", stats.Get("flushCalls").Int(), d.Fault())
+	}
+}

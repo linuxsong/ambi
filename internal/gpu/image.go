@@ -23,19 +23,20 @@ const (
 // one tile belonging to a tiledImage (owner != nil). Every entry sits directly
 // in imageCache.lru so individual tiles are evicted independently.
 type imageEntry struct {
-	key          uint64
-	version      uint64
-	tileIndex    int32       // -1 for whole-image entries; cy*cols+cx for tiles
-	owner        *tiledImage // non-nil only for tile entries
-	extent       webgpu.Extent3D
-	texture      webgpu.Texture
-	view         webgpu.TextureView
-	bytes        uint64
-	lastUsed     uint64           // imageCache.frame of the last scene that drew it
-	group        webgpu.BindGroup // shared @group(1) linear bind group
-	nearestGroup webgpu.BindGroup // shared @group(1) nearest bind group
-	elem         *list.Element
-	next         *imageEntry // another version of the same key, when drawn together
+	key                uint64
+	version            uint64
+	tileIndex          int32       // -1 for whole-image entries; cy*cols+cx for tiles
+	owner              *tiledImage // non-nil only for tile entries
+	extent             webgpu.Extent3D
+	texture            webgpu.Texture
+	view               webgpu.TextureView
+	bytes              uint64
+	lastUsed           uint64           // imageCache.frame of the last scene that drew it
+	group              webgpu.BindGroup // shared @group(1) linear bind group
+	nearestGroup       webgpu.BindGroup // shared @group(1) nearest bind group
+	elem               *list.Element
+	next               *imageEntry // another version of the same key, when drawn together
+	externalUploadable bool
 }
 
 type imageRef struct {
@@ -157,7 +158,7 @@ func (c *Context) uploadWholeImage(img *scene.Image, v validatedSourceImage, reu
 	}
 	if e == nil {
 		var err error
-		e, err = c.makeImage(img.Key, extent, -1, nil)
+		e, err = c.makeImage(img.Key, extent, -1, nil, false)
 		if err != nil {
 			return nil, err
 		}
@@ -188,14 +189,18 @@ func (c *Context) writeImageRegion(tex webgpu.Texture, src *image.RGBA, texX0, t
 	c.draw.WriteTexture(dst, src.Pix[int64(pixStart):int64(pixStart)+span], layout, extent)
 }
 
-func (c *Context) makeImage(key uint64, extent webgpu.Extent3D, tileIndex int32, owner *tiledImage) (*imageEntry, error) {
+func (c *Context) makeImage(key uint64, extent webgpu.Extent3D, tileIndex int32, owner *tiledImage, externalUploadable bool) (*imageEntry, error) {
 	ic := &c.cache
 	if _, err := c.sampler(); err != nil {
 		return nil, err
 	}
+	usage := webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding
+	if externalUploadable {
+		usage |= webgpu.TextureUsageRenderAttachment
+	}
 	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
 		Label:  "image",
-		Usage:  webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding,
+		Usage:  usage,
 		Size:   extent,
 		Format: webgpu.TextureFormatRGBA8Unorm,
 	})
@@ -208,13 +213,14 @@ func (c *Context) makeImage(key uint64, extent webgpu.Extent3D, tileIndex int32,
 		return nil, c.faultOr("gpu: image view creation failed")
 	}
 	e := &imageEntry{
-		key:       key,
-		tileIndex: tileIndex,
-		owner:     owner,
-		extent:    extent,
-		texture:   tex,
-		view:      view,
-		bytes:     uint64(extent.Width) * uint64(extent.Height) * 4,
+		key:                key,
+		tileIndex:          tileIndex,
+		owner:              owner,
+		extent:             extent,
+		texture:            tex,
+		view:               view,
+		bytes:              uint64(extent.Width) * uint64(extent.Height) * 4,
+		externalUploadable: externalUploadable,
 	}
 	if owner == nil {
 		e.next = ic.entries[key]

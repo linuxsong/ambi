@@ -677,7 +677,9 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	ip := p.ImportPath
 	inBrowser := matchesTree(ip, gpuPkg+"/browser")
-	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isLegacySmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isImageSmoke := ip == modPrefix+"/internal/cmd/web-image-smoke"
+	isSmoke := isLegacySmoke || isImageSmoke
 	inWebPlat := matchesTree(ip, modPrefix+"/internal/platform/web")
 	isAmbiWeb := ip == modPrefix+"/internal/cmd/ambi-web"
 	isWebPlatSmoke := ip == modPrefix+"/internal/cmd/web-platform-smoke"
@@ -688,20 +690,26 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 			return isStdlib(imp) ||
 				imp == gpuPkg+"/webgpu" ||
 				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/imagepolicy" ||
 				matchesTree(imp, gpuPkg+"/browser")
-		}, "browser backend uses stdlib, webgpu, platform and browser packages only")
+		}, "browser backend uses stdlib, webgpu, platform, imagepolicy and browser packages only")
 	}
 	if isSmoke {
+		rule := "web-image-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform, scene, swrender and imagepolicy only"
+		if isLegacySmoke {
+			rule = "web-gpu-smoke uses stdlib (without syscall/js), internal/sha256, gpu, webgpu, gpu/browser, platform, scene and swrender only"
+		}
 		c.onlyAllowed(p, func(imp string) bool {
 			return (isStdlib(imp) && imp != "syscall/js") ||
-				imp == modPrefix+"/internal/sha256" ||
+				(isLegacySmoke && imp == modPrefix+"/internal/sha256") ||
 				imp == gpuPkg ||
 				imp == gpuPkg+"/webgpu" ||
 				imp == gpuPkg+"/browser" ||
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/scene" ||
-				imp == modPrefix+"/internal/swrender"
-		}, "web-gpu-smoke uses stdlib (without syscall/js), internal/sha256, gpu, webgpu, gpu/browser, platform, scene and swrender only")
+				imp == modPrefix+"/internal/swrender" ||
+				imp == modPrefix+"/internal/imagepolicy"
+		}, rule)
 	}
 	if inWebPlat {
 		c.onlyAllowedAll(p, func(imp string) bool {

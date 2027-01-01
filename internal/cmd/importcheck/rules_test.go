@@ -1320,11 +1320,19 @@ func TestRulesMatrixTable(t *testing.T) {
 			},
 		},
 		{
+			name: "browser_js_allows_imagepolicy",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: gpuPkg + "/browser",
+				Imports:    []string{modPrefix + "/internal/imagepolicy"},
+			},
+		},
+		{
 			name:     "browser_rejects_gpu_root",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{gpuPkg}},
 			wantFail: true,
-			wantSub:  "browser backend uses stdlib, webgpu, platform and browser packages only",
+			wantSub:  "browser backend uses stdlib, webgpu, platform, imagepolicy and browser packages only",
 		},
 		{
 			name:     "browser_non_js_rejects_syscall_js_import",
@@ -1346,6 +1354,18 @@ func TestRulesMatrixTable(t *testing.T) {
 			pkg: pkgInfo{
 				ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke",
 				Imports:    []string{"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser", modPrefix + "/internal/platform", modPrefix + "/internal/scene", modPrefix + "/internal/swrender"},
+			},
+		},
+		{
+			name: "web_image_smoke_allows_imagepolicy_without_syscall_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/web-image-smoke",
+				Imports: []string{
+					"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser",
+					modPrefix + "/internal/platform", modPrefix + "/internal/scene",
+					modPrefix + "/internal/swrender", modPrefix + "/internal/imagepolicy",
+				},
 			},
 		},
 		{

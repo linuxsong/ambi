@@ -73,6 +73,7 @@ type Device struct {
 	submittedSeq uint64
 	completedSeq atomic.Uint64
 	flushCount   atomic.Uint64
+	decodeCalls  atomic.Uint64
 	liveFuncCnt  atomic.Int32
 	wakeup       chan struct{}
 

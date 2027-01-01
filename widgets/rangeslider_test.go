@@ -5,10 +5,58 @@ import (
 	"math"
 	"testing"
 
+	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
 	"github.com/linuxsong/ambi/widgets"
 )
+
+func TestRangeSliderSetValueReceipt(t *testing.T) {
+	t.Parallel()
+	low := core.NewState(float32(20))
+	high := core.NewState(float32(80))
+	changes, ends := 0, 0
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.RangeSlider(low.Get(cx), high.Get(cx), 0, 100).
+			ID("range-receipt").
+			OnChange(func(_ *core.Cx, start, end float32) {
+				changes++
+				low.Set(start)
+				high.Set(end)
+			}).
+			OnChangeEnd(func(_ *core.Cx, _, _ float32) { ends++ }).
+			Element()
+	}))
+	defer h.Close()
+
+	if !h.PerformAction("range-receipt-start", "set_value", "30") || low.Peek() != 30 || high.Peek() != 80 || changes != 1 || ends != 1 {
+		t.Fatalf("valid set_value range=[%v,%v] changes=%d ends=%d", low.Peek(), high.Peek(), changes, ends)
+	}
+	for _, raw := range []string{"not-a-number", "NaN", "Inf"} {
+		if h.PerformAction("range-receipt-start", "set_value", raw) {
+			t.Fatalf("set_value(%q) succeeded", raw)
+		}
+	}
+	if low.Peek() != 30 || high.Peek() != 80 || changes != 1 || ends != 1 {
+		t.Fatalf("invalid set_value range=[%v,%v] changes=%d ends=%d", low.Peek(), high.Peek(), changes, ends)
+	}
+
+	h.App().SetAgentCapability(core.Mutate)
+	client := h.Agent()
+	defer client.Close()
+	if _, err := client.Hello(agent.HelloParams{Client: "range-receipt", Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate}}); err != nil {
+		t.Fatalf("Agent Hello: %v", err)
+	}
+	observed, err := client.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Agent Observe: %v", err)
+	}
+	_, err = client.Act(agent.ActParams{Rev: observed.Rev, Target: "range-receipt-start", Op: agent.OpSetValue, Value: []byte(`"not-a-number"`)})
+	assertWidgetAgentBadRequest(t, err)
+	if low.Peek() != 30 || high.Peek() != 80 || changes != 1 || ends != 1 {
+		t.Fatalf("Agent invalid set_value range=[%v,%v] changes=%d ends=%d", low.Peek(), high.Peek(), changes, ends)
+	}
+}
 
 func TestRangeSliderOverlapPickupMinGapKeyboardAndSemantics(t *testing.T) {
 	t.Parallel()

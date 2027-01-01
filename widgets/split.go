@@ -1699,10 +1699,16 @@ func (c *splitComp) wireDividerSemantics(sem *core.SemanticsBuilder, primaryKey,
 	sem.OnDecrement(func(ecx *core.Cx) {
 		c.adjustDiscreteTarget(ecx, primaryKey, neighborKey, func(cur, _, _ float32) float32 { return cur - splitKeyStep }, false)
 	})
-	sem.OnSetValue(func(ecx *core.Cx, raw string) {
-		if target, ok := parseSemanticFloat32(raw); ok {
-			c.adjustDiscreteTarget(ecx, primaryKey, neighborKey, func(_, _, _ float32) float32 { return target }, true)
+	sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
+		target, ok := parseSemanticFloat32(raw)
+		if !ok {
+			return false
 		}
+		res := c.adjustDiscreteTarget(ecx, primaryKey, neighborKey, func(_, _, _ float32) float32 { return target }, true)
+		if res == splitRejected {
+			return false
+		}
+		return res == splitChanged || res == splitUnchanged
 	})
 }
 

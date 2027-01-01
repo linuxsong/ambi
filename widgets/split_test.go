@@ -2062,7 +2062,7 @@ func TestSplitViewR8DragRecoveryAndCallbackContracts(t *testing.T) {
 		h.Press(core.KeyTab)
 		h.Press(core.KeyRight)
 		if h.PerformAction("r8s3-l-divider", "set_value", "90") {
-			splitR8Settle(t, h)
+			t.Fatal("infeasible set_value succeeded")
 		}
 		if len(resizes) != 0 || len(ends) != 0 {
 			t.Fatalf("infeasible adjustment resizes=%v ends=%v, want none", resizes, ends)
@@ -2207,6 +2207,20 @@ func TestSplitViewR8MemoryAndAgentClosure(t *testing.T) {
 		splitR8Settle(t, h)
 		if size.Peek() != 140 || !slices.Equal(events, []string{"resize", "end"}) {
 			t.Fatalf("Agent set_value size=%v events=%v", size.Peek(), events)
+		}
+		for _, raw := range []string{"not-a-number", "NaN", "Inf"} {
+			if h.PerformAction("r8agent-l-divider", "set_value", raw) {
+				t.Fatalf("set_value(%q) succeeded", raw)
+			}
+		}
+		observed, err = client.Observe(agent.ObserveParams{})
+		if err != nil {
+			t.Fatalf("Agent Observe after valid set_value: %v", err)
+		}
+		_, err = client.Act(agent.ActParams{Rev: observed.Rev, Target: "r8agent-l-divider", Op: agent.OpSetValue, Value: []byte(`"not-a-number"`)})
+		assertWidgetAgentBadRequest(t, err)
+		if size.Peek() != 140 || !slices.Equal(events, []string{"resize", "end"}) {
+			t.Fatalf("invalid set_value size=%v events=%v", size.Peek(), events)
 		}
 	})
 }

@@ -1,13 +1,68 @@
 package widgets_test
 
 import (
+	"errors"
 	"math"
 	"testing"
 
+	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
 	"github.com/linuxsong/ambi/widgets"
 )
+
+func assertWidgetAgentBadRequest(t *testing.T, err error) {
+	t.Helper()
+	agentErr, ok := errors.AsType[*agent.Error](err)
+	if !ok || agentErr == nil || agentErr.Code != agent.ErrBadRequest {
+		t.Fatalf("Agent Act error = %v, want bad_request", err)
+	}
+}
+
+func TestSliderSetValueReceipt(t *testing.T) {
+	t.Parallel()
+	value := core.NewState(float32(20))
+	changes, ends := 0, 0
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Slider(value.Get(cx), 0, 100).
+			ID("slider-receipt").
+			OnChange(func(_ *core.Cx, next float32) {
+				changes++
+				value.Set(next)
+			}).
+			OnChangeEnd(func(_ *core.Cx, _ float32) { ends++ }).
+			Element()
+	}))
+	defer h.Close()
+
+	if !h.PerformAction("slider-receipt", "set_value", "42") || value.Peek() != 42 || changes != 1 || ends != 1 {
+		t.Fatalf("valid set_value value=%v changes=%d ends=%d", value.Peek(), changes, ends)
+	}
+	for _, raw := range []string{"not-a-number", "NaN", "Inf"} {
+		if h.PerformAction("slider-receipt", "set_value", raw) {
+			t.Fatalf("set_value(%q) succeeded", raw)
+		}
+	}
+	if value.Peek() != 42 || changes != 1 || ends != 1 {
+		t.Fatalf("invalid set_value value=%v changes=%d ends=%d", value.Peek(), changes, ends)
+	}
+
+	h.App().SetAgentCapability(core.Mutate)
+	client := h.Agent()
+	defer client.Close()
+	if _, err := client.Hello(agent.HelloParams{Client: "slider-receipt", Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate}}); err != nil {
+		t.Fatalf("Agent Hello: %v", err)
+	}
+	observed, err := client.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Agent Observe: %v", err)
+	}
+	_, err = client.Act(agent.ActParams{Rev: observed.Rev, Target: "slider-receipt", Op: agent.OpSetValue, Value: []byte(`"not-a-number"`)})
+	assertWidgetAgentBadRequest(t, err)
+	if value.Peek() != 42 || changes != 1 || ends != 1 {
+		t.Fatalf("Agent invalid set_value value=%v changes=%d ends=%d", value.Peek(), changes, ends)
+	}
+}
 
 func TestSliderControlledBindPointerDragAndLost(t *testing.T) {
 	t.Parallel()

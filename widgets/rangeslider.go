@@ -680,10 +680,14 @@ func (c *rangeSliderComp) buildThumb(
 		sem.OnDecrement(func(ecx *core.Cx) {
 			c.commitThumbStep(ecx, idx, -1, false)
 		})
-		sem.OnSetValue(func(ecx *core.Cx, raw string) {
-			if v, ok := parseSemanticFloat32(raw); ok {
-				c.commitThumbDiscrete(ecx, idx, v)
+		sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
+			v, ok := parseSemanticFloat32(raw)
+			p := c.props.Peek()
+			if !ok || p.disabled || p.readOnly {
+				return false
 			}
+			c.commitThumbDiscrete(ecx, idx, v)
+			return true
 		})
 	}
 	return core.WithSemantics(sem.Build(), core.IgnorePointer(thumb))

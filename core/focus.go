@@ -15,8 +15,9 @@ type paintedFocusRingTarget struct {
 }
 
 type frameFocusRing struct {
-	target  paintedFocusRingTarget
-	handoff bool
+	target         paintedFocusRingTarget
+	handoff        bool
+	watchesHandles bool
 }
 
 const (
@@ -1930,17 +1931,22 @@ func (p *framePipeline) resolveFrameFocusRing(root *RenderNode) frameFocusRing {
 	}
 	target := p.frameRefNode(spec.activeDescendant)
 	if target == nil || target.flags&(flagDead|flagHidden) != 0 || target.bounds.Empty() {
-		return frameFocusRing{handoff: handoff}
+		return frameFocusRing{handoff: handoff, watchesHandles: true}
 	}
 	if target.flags&flagDisabled != 0 || !isStrictSameLayerDescendant(target, host) {
-		return rootFrameFocusRing(host, handoff)
+		return frameFocusRing{
+			target:         paintedFocusRingTarget{nodeID: host.id, isRoot: true},
+			handoff:        handoff,
+			watchesHandles: true,
+		}
 	}
 	if !activeDescendantChainVisible(target, host) || nodeFocusRingMode(target) == FocusRingNone {
-		return frameFocusRing{handoff: handoff}
+		return frameFocusRing{handoff: handoff, watchesHandles: true}
 	}
 	return frameFocusRing{
-		target:  paintedFocusRingTarget{nodeID: target.id},
-		handoff: handoff,
+		target:         paintedFocusRingTarget{nodeID: target.id},
+		handoff:        handoff,
+		watchesHandles: true,
 	}
 }
 

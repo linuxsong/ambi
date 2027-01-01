@@ -1666,10 +1666,10 @@ func (p *framePipeline) runFallbackInPaintTx(
 	hadOverlay := subtreeContainsOverlay(n)
 	hadDeferredHost := hadOverlay || subtreeContainsDeferredReconcileHost(n)
 	hadHandles := subtreeHasAnyHandle(n.children)
-	// Overlays, VirtualScroll rows, PinnedRows and queued scroll commands resolve
-	// handles before Paint, so a handle change under them needs another pass.
+	// Overlays, VirtualScroll rows, PinnedRows, queued scroll commands and
+	// ActiveDescendant focus rings resolve handles before Paint, so a handle change needs another pass.
 	hasHandleConsumers := tx != nil && (p.tree.overlayHostCount > 0 || p.tree.virtualScrollCount > 0 ||
-		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed())
+		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed() || tx.resolvedFocusRing.watchesHandles)
 	if hadDeferredHost || (hasHandleConsumers && hadHandles) {
 		p.overlayUnmountedInPaint = true
 	}

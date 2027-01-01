@@ -780,3 +780,65 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 	requireOnlyInsetFocusRing(t, p, rowNode, false)
 	assertNoVerifyErr(t, hc)
 }
+
+func TestFocusRingActiveDescendantErrorBoundaryFallbackHandleRestart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		initialRow func(*Ref, *State[bool]) Element
+	}{
+		{
+			name: "unbound ref binds fallback row",
+			initialRow: func(_ *Ref, trip *State[bool]) Element {
+				return Canvas(func(p *Painter) {
+					if trip.Get(p) {
+						panic("active descendant fallback handle restart")
+					}
+				}).ID("initial-row").Style(NewStyle().Width(100).Height(30).Build())
+			},
+		},
+		{
+			name: "focus ring none rebinds fallback row",
+			initialRow: func(rowRef *Ref, trip *State[bool]) Element {
+				return Canvas(func(p *Painter) {
+					if trip.Get(p) {
+						panic("active descendant fallback handle restart")
+					}
+				}).ID("initial-row").Ref(rowRef).Style(NewStyle().Width(100).Height(30).FocusRing(FocusRingNone).Build())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hostRef, rowRef := NewRef(), NewRef()
+			trip := NewState(false)
+			root := WithSemantics(
+				NewSemantics().Role(RoleListBox).ActiveDescendant(rowRef).Build(),
+				Div().Ref(hostRef).Focusable(true).Style(
+					NewStyle().Width(150).Height(80).FocusRing(FocusRingActiveDescendant).Build(),
+				).Child(ErrorBoundary(
+					func(*Cx) Element { return tc.initialRow(rowRef, trip) },
+					func(error, func()) Element {
+						return Div().ID("fallback-row").Ref(rowRef).Style(NewStyle().Width(100).Height(30).Build())
+					},
+				)),
+			)
+			hc := activeDescendantTestHeadless(t, root)
+			p := hc.win.pipeline
+			sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+			expectFocusNode(t, hc, hostRef, "initial active descendant host focus")
+			requireNoPaintedFocusRing(t, p)
+			originalID := findNodeByID(p.tree.rootNode(), "initial-row").id
+			paints := p.counters.Paints
+			trip.Set(true)
+			hc.Frame()
+			if p.counters.Paints != paints+1 {
+				t.Fatalf("fallback focus ring paints %d -> %d, want one same-frame restart", paints, p.counters.Paints)
+			}
+			fallback := findNodeByID(p.tree.rootNode(), "fallback-row")
+			if fallback == nil || fallback.id == originalID || rowRef.NodeID() != fallback.id {
+				t.Fatal("ErrorBoundary fallback did not mount and bind the active descendant row")
+			}
+			requireOnlyInsetFocusRing(t, p, fallback, false)
+			assertNoVerifyErr(t, hc)
+		})
+	}
+}

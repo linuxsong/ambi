@@ -490,6 +490,11 @@ func (e *SegmentedControlElement) Element() core.Element {
 		hasLabel:      e.hasLabel,
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
+		// Work on a per-build copy: the effective state derived from the Field
+		// environment must never leak into the frozen props captured by closures.
+		p := p
+		fc := ReadFieldContext(cx)
+		p.readOnly = fieldReadOnly(cx, p.readOnly)
 		th := cx.Theme()
 		m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 		allowEmpty := p.multi
@@ -538,6 +543,7 @@ func (e *SegmentedControlElement) Element() core.Element {
 		if p.hasLabel {
 			sem.Label(p.label)
 		}
+		fc.ApplyTo(sem, p.hasLabel)
 		orientation := core.RovingHorizontal
 		if !p.multi {
 			orientation = core.RovingBoth
@@ -548,7 +554,9 @@ func (e *SegmentedControlElement) Element() core.Element {
 			HomeEnd:        core.RovingHomeEndEnabled,
 			ActivateOnMove: !p.multi,
 		}
-		return core.RovingGroup(rovingOpts, core.WithSemantics(sem.Build(), d))
+		// Segment icons accept arbitrary elements; the root owns the Field
+		// association and clears it once for the whole subtree.
+		return ClearFieldContext(core.RovingGroup(rovingOpts, core.WithSemantics(sem.Build(), d)))
 	})
 	return applyShellIdentity(el, p.common.ident)
 }

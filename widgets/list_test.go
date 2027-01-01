@@ -1,6 +1,7 @@
 package widgets_test
 
 import (
+	"image"
 	"math"
 	"slices"
 	"strconv"
@@ -70,6 +71,55 @@ func listPrimary(t *testing.T) core.Modifiers {
 		t.Fatal(err)
 	}
 	return key.Modifiers
+}
+
+func listFocusPixel(img *image.RGBA, x, y int) bool {
+	if !image.Pt(x, y).In(img.Bounds()) {
+		return false
+	}
+	off := img.PixOffset(x, y)
+	r, g, b, a := img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3]
+	return a == 255 && r >= 250 && g <= 2 && b >= 165 && b <= 175
+}
+
+func listRequireRowFocusRing(t *testing.T, h *dev.Headless, rowIndex int) {
+	t.Helper()
+	row := listNode(t, h).Child(rowIndex)
+	if row.Selected() {
+		t.Fatalf("row %d unexpectedly has selection highlight", rowIndex)
+	}
+	if listNode(t, h).ActiveDescendantID() != row.ID() {
+		t.Fatalf("active descendant=%q want row %q", listNode(t, h).ActiveDescendantID(), row.ID())
+	}
+	info, err := dev.Inspect(h, "list-row-"+strconv.Itoa(rowIndex))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Style.Background.A != 0 {
+		t.Fatalf("row %d background=%+v, want no selection highlight", rowIndex, info.Style.Background)
+	}
+	img, err := h.Screenshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounds := image.Rect(int(info.Bounds.X), int(info.Bounds.Y), int(info.Bounds.X+info.Bounds.Width), int(info.Bounds.Y+info.Bounds.Height))
+	midY := int(info.Bounds.Y + info.Bounds.Height/2)
+	foundLeft := false
+	for y := midY - 2; y <= midY+2; y++ {
+		for x := bounds.Min.X; x < min(bounds.Min.X+5, bounds.Max.X); x++ {
+			foundLeft = foundLeft || listFocusPixel(img, x, y)
+		}
+	}
+	if !foundLeft {
+		t.Fatalf("row %d has no visible left focus ring; bounds=%v", rowIndex, bounds)
+	}
+	for y := 0; y < img.Bounds().Dy(); y++ {
+		for x := 0; x < img.Bounds().Dx(); x++ {
+			if listFocusPixel(img, x, y) && !image.Pt(x, y).In(bounds) {
+				t.Fatalf("focus ring painted outside active row %d at (%d,%d); bounds=%v", rowIndex, x, y, bounds)
+			}
+		}
+	}
 }
 
 type listMutatingSource struct {
@@ -379,6 +429,52 @@ func TestListTypeahead(t *testing.T) {
 	check("青")
 	h.Press("z")
 	check("青")
+}
+
+func TestListActiveDescendantFocusRing(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		build func() *widgets.ListElement[string]
+		run   func(*testing.T, *dev.Headless)
+	}{
+		{
+			name: "selection none",
+			build: func() *widgets.ListElement[string] {
+				return widgets.List([]string{"a", "b", "c"}, listKey, listRow).Typeahead(listKey)
+			},
+			run: func(t *testing.T, h *dev.Headless) {
+				t.Helper()
+				listRequireRowFocusRing(t, h, 0)
+				h.Press(core.KeyDown)
+			},
+		},
+		{
+			name: "canceled selection",
+			build: func() *widgets.ListElement[string] {
+				return widgets.List([]string{"a", "b", "c"}, listKey, listRow).
+					SelectionMode(widgets.SelectionModeMultiple).DefaultSelection(widgets.SelectionOf("a"))
+			},
+			run: func(t *testing.T, h *dev.Headless) {
+				t.Helper()
+				h.Press(core.KeySpace, listPrimary(t))
+				listRequireRowFocusRing(t, h, 0)
+				h.Press(core.KeyDown)
+				h.Press(core.KeySpace, listPrimary(t))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			th := *core.LightTheme()
+			th.Focus = core.RGB(0xff00aa)
+			el := tc.build().ID("list").RowHeight(24).Element()
+			h := listHost(t, core.WithTheme(&th, el), 96)
+			focusList(t, h)
+			tc.run(t, h)
+			listRequireRowFocusRing(t, h, 1)
+		})
+	}
 }
 
 func TestListSemanticActions(t *testing.T) {
@@ -719,8 +815,64 @@ func TestListFocusAndPinnedChild(t *testing.T) {
 		t.Fatal("list intercepted child input")
 	}
 	h.Press(core.KeyEnd)
-	if changes != 1 || h.FocusedNode() != id || child.NodeID() != id || listNode(t, h).ActiveDescendantID() == "" {
+	if changes != 0 || h.FocusedNode() != id || child.NodeID() != id || listNode(t, h).ActiveDescendantID() == "" {
 		t.Fatal("focused child not pinned or unconsumed End failed to scroll")
+	}
+}
+
+func TestListUnfocusedRootDoesNotNavigate(t *testing.T) {
+	t.Parallel()
+	changes, bubbled := 0, 0
+	el := core.OnKeyDown(func(_ *core.Cx, _ core.KeyEvent) bool {
+		bubbled++
+		return true
+	}, widgets.List([]string{"a", "b", "c"}, listKey, listRow).ID("list").
+		SelectionMode(widgets.SelectionModeMultiple).DefaultSelection(widgets.SelectionOf("a")).Typeahead(listKey).
+		OnSelectionChange(func(*core.Cx, widgets.Selection) { changes++ }).Element())
+	h := listHost(t, el, 120)
+	if h.FocusedNode() != 0 {
+		t.Fatal("test requires an unfocused root")
+	}
+	before := listNode(t, h).ActiveDescendantID()
+	for _, key := range []core.KeyName{core.KeyDown, core.KeyEnd, "b"} {
+		h.Press(key)
+		if h.FocusedNode() != 0 || changes != 0 || listNode(t, h).ActiveDescendantID() != before ||
+			!listNode(t, h).Child(0).Selected() || listNode(t, h).Child(1).Selected() {
+			t.Fatalf("unfocused %q changed list state: focus=%d changes=%d active=%q", key, h.FocusedNode(), changes, listNode(t, h).ActiveDescendantID())
+		}
+	}
+	if bubbled != 3 {
+		t.Fatalf("unfocused keys consumed by list: bubbled=%d want 3", bubbled)
+	}
+}
+
+func TestListFocusedChildDoesNotNavigate(t *testing.T) {
+	t.Parallel()
+	changes, bubbled := 0, 0
+	el := core.OnKeyDown(func(_ *core.Cx, _ core.KeyEvent) bool {
+		bubbled++
+		return true
+	}, widgets.List([]string{"a", "b", "c"}, listKey, func(_ *core.Cx, i int, s string) core.Element {
+		if i == 0 {
+			return core.Div(core.Text(s)).ID("focused-list-child").Focusable(true)
+		}
+		return core.Text(s)
+	}).ID("list").SelectionMode(widgets.SelectionModeSingle).Typeahead(listKey).
+		OnSelectionChange(func(*core.Cx, widgets.Selection) { changes++ }).Element())
+	h := listHost(t, el, 120)
+	child, err := dev.Inspect(h, "focused-list-child")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Focus(child.NodeID)
+	h.Settle()
+	before := listNode(t, h).ActiveDescendantID()
+	h.Press(core.KeyDown)
+	if h.FocusedNode() != child.NodeID || changes != 0 || listNode(t, h).ActiveDescendantID() != before {
+		t.Fatalf("child KeyDown hijacked: focus=%d changes=%d active=%q want %q", h.FocusedNode(), changes, listNode(t, h).ActiveDescendantID(), before)
+	}
+	if bubbled != 1 {
+		t.Fatalf("child KeyDown consumed by list: bubbled=%d want 1", bubbled)
 	}
 }
 

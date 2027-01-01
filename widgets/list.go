@@ -7,7 +7,7 @@ import (
 	"github.com/linuxsong/ambi/core"
 )
 
-var listRootStyle = core.NewStyle().SizeFull().Build()
+var listRootStyle = core.NewStyle().SizeFull().FocusRing(core.FocusRingActiveDescendant).Build()
 
 var primaryMod = func() core.Modifiers {
 	stroke, _ := core.ParseKeystroke("mod-a")
@@ -758,10 +758,11 @@ func (f *listFrame[T]) keyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	if !f.navigable() {
 		return false
 	}
+	// Core retargets ev.Target at each bubble step. Check committed focus too.
+	if cx.FocusedNode() != ev.Target {
+		return false
+	}
 	if ev.Key == "a" && ev.Modifiers == primaryMod && f.mode == SelectionModeMultiple {
-		if cx.FocusedNode() != ev.Target {
-			return false
-		}
 		if !ev.Repeat {
 			a := f.interaction()
 			f.commit(cx, a, a.view.selectAll(), -1)
@@ -775,10 +776,6 @@ func (f *listFrame[T]) keyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	}
 	if f.navigate(cx, a, active, ev) {
 		return true
-	}
-	// Core retargets ev.Target at each bubble step. Check committed focus too.
-	if cx.FocusedNode() != ev.Target {
-		return false
 	}
 	if ev.Key == core.KeyEnter && f.activate != nil {
 		if !ev.Repeat {

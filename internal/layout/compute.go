@@ -266,19 +266,20 @@ func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32
 		roundPhysCoord(frame.y.snapped[framePaddingEnd], 1),
 		roundPhysCoord(frame.y.snapped[frameScrollportEnd], 1),
 	)
-	padding := insetPhysicalBox(geom.borderBox, border)
+	geom.scrollbar.Width = max(geom.scrollbar.Width, 0)
+	geom.scrollbar.Height = max(geom.scrollbar.Height, 0)
+	padding := clampPhysicalBox(insetPhysicalBox(geom.borderBox, border), rtl)
 	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, rtl)
-	clampedScrollport := clampPhysicalBox(scrollport, rtl)
 	scrollportW := physicalAxisSpan(scrollport.X0, scrollport.X1)
 	scrollportH := physicalAxisSpan(scrollport.Y0, scrollport.Y1)
 	left, right := commitAxisOverflow(&frame.x, scrollportW, u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right, rtl)
 	top, bottom := commitAxisOverflow(&frame.y, scrollportH, u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom, false)
 	geom.overflow = Rect[int32]{Left: left, Right: right, Top: top, Bottom: bottom}
 	geom.content = clampPhysicalBox(PhysRect{
-		X0: min(max(roundPhysCoord(frame.x.snapped[frameContentStart], 1), clampedScrollport.X0), clampedScrollport.X1),
-		Y0: min(max(roundPhysCoord(frame.y.snapped[frameContentStart], 1), clampedScrollport.Y0), clampedScrollport.Y1),
-		X1: min(max(roundPhysCoord(frame.x.snapped[frameContentEnd], 1), clampedScrollport.X0), clampedScrollport.X1),
-		Y1: min(max(roundPhysCoord(frame.y.snapped[frameContentEnd], 1), clampedScrollport.Y0), clampedScrollport.Y1),
+		X0: min(max(roundPhysCoord(frame.x.snapped[frameContentStart], 1), scrollport.X0), scrollport.X1),
+		Y0: min(max(roundPhysCoord(frame.y.snapped[frameContentStart], 1), scrollport.Y0), scrollport.Y1),
+		X1: min(max(roundPhysCoord(frame.x.snapped[frameContentEnd], 1), scrollport.X0), scrollport.X1),
+		Y1: min(max(roundPhysCoord(frame.y.snapped[frameContentEnd], 1), scrollport.Y0), scrollport.Y1),
 	}, rtl)
 	return geom
 }

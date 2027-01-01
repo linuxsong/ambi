@@ -1427,17 +1427,17 @@ func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
 	// The committed direction, not the live style: a SetStyle before the next
 	// Compute must not change what was committed.
 	rtl := n.roundRTL
-	padding := insetPhysicalBox(geom.borderBox, border)
+	padding := clampPhysicalBox(insetPhysicalBox(geom.borderBox, border), rtl)
 	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, rtl)
 	scrollportSpan := Size[int64]{
-		Width:  max(int64(scrollport.X1)-int64(scrollport.X0), 0),
-		Height: max(int64(scrollport.Y1)-int64(scrollport.Y0), 0),
+		Width:  int64(physicalAxisSpan(scrollport.X0, scrollport.X1)),
+		Height: int64(physicalAxisSpan(scrollport.Y0, scrollport.Y1)),
 	}
 	return PhysicalGeometry{
 		Scale:         n.roundScale,
 		BorderBox:     geom.borderBox,
-		PaddingBox:    clampPhysicalBox(padding, rtl),
-		ScrollportBox: clampPhysicalBox(scrollport, rtl),
+		PaddingBox:    padding,
+		ScrollportBox: scrollport,
 		ContentBox:    geom.content,
 		Border:        border,
 		Scrollbar:     geom.scrollbar,
@@ -1453,19 +1453,19 @@ func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
 
 func insetPhysicalBox(box PhysRect, inset Rect[int32]) PhysRect {
 	return PhysRect{
-		X0: addPhysicalCoord(box.X0, inset.Left),
-		Y0: addPhysicalCoord(box.Y0, inset.Top),
-		X1: subPhysicalCoord(box.X1, inset.Right),
-		Y1: subPhysicalCoord(box.Y1, inset.Bottom),
+		X0: min(max(addPhysicalCoord(box.X0, inset.Left), box.X0), box.X1),
+		Y0: min(max(addPhysicalCoord(box.Y0, inset.Top), box.Y0), box.Y1),
+		X1: min(max(subPhysicalCoord(box.X1, inset.Right), box.X0), box.X1),
+		Y1: min(max(subPhysicalCoord(box.Y1, inset.Bottom), box.Y0), box.Y1),
 	}
 }
 
 func insetPhysicalScrollport(box PhysRect, scrollbar Size[int32], rtl bool) PhysRect {
-	box.Y1 = subPhysicalCoord(box.Y1, scrollbar.Height)
+	box.Y1 = min(max(subPhysicalCoord(box.Y1, scrollbar.Height), box.Y0), box.Y1)
 	if rtl {
-		box.X0 = addPhysicalCoord(box.X0, scrollbar.Width)
+		box.X0 = min(max(addPhysicalCoord(box.X0, scrollbar.Width), box.X0), box.X1)
 	} else {
-		box.X1 = subPhysicalCoord(box.X1, scrollbar.Width)
+		box.X1 = min(max(subPhysicalCoord(box.X1, scrollbar.Width), box.X0), box.X1)
 	}
 	return box
 }

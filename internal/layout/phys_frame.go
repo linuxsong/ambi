@@ -435,7 +435,7 @@ func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ov
 		qContentEnd = qScrollportSpan
 	default:
 		qContentEnd = min(qScrollportSpan, signedPhysicalDelta(f.snap(localEnd), snappedOrigin, rtl))
-		if ovEnd >= 0 {
+		if ovEnd >= -tol {
 			qContentEnd = max(qContentEnd, 0)
 		}
 	}
@@ -447,6 +447,9 @@ func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ov
 		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
 	case ovStart > tolStart:
 		qStart = max(int32(0), signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl))
+	}
+	if ovStart <= ovEnd {
+		qStart = min(qStart, qContentEnd)
 	}
 	return qStart, qContentEnd
 }

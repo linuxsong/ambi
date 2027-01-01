@@ -1547,3 +1547,236 @@ func TestPhysGeometryLeafAgreementMatrix(t *testing.T) {
 		}
 	})
 }
+
+func assertPhysicalBoxNesting2D(t *testing.T, g PhysicalGeometry) {
+	t.Helper()
+	boxes := []struct {
+		name string
+		box  PhysRect
+	}{
+		{"border", g.BorderBox},
+		{"padding", g.PaddingBox},
+		{"scrollport", g.ScrollportBox},
+		{"content", g.ContentBox},
+	}
+	for _, b := range boxes {
+		if b.box.X0 > b.box.X1 || b.box.Y0 > b.box.Y1 {
+			t.Fatalf("%s box is non-monotone: %+v (geom=%+v)", b.name, b.box, g)
+		}
+	}
+	for i := 0; i+1 < len(boxes); i++ {
+		outer, inner := boxes[i], boxes[i+1]
+		if inner.box.X0 < outer.box.X0 || inner.box.X1 > outer.box.X1 ||
+			inner.box.Y0 < outer.box.Y0 || inner.box.Y1 > outer.box.Y1 {
+			t.Fatalf("%s box %+v escapes %s box %+v (geom=%+v)", inner.name, inner.box, outer.name, outer.box, g)
+		}
+	}
+}
+
+func TestPhysGeometrySaturatedBoxNesting2D(t *testing.T) {
+	origins := []float32{2147483520, 2147483904, -2147483904}
+	for _, origin := range origins {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			t.Run(fmt.Sprintf("origin=%v/dir=%v", origin, dir), func(t *testing.T) {
+				tree := NewTree()
+				childStyle := DefaultStyle()
+				childStyle.FlexGrow, childStyle.FlexBasis = 1, Length(0)
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = dir
+				rootStyle.Size = lengthSize(200, 200)
+				rootStyle.Border = edges(Length(150))
+				rootStyle.Padding = edges(Length(10))
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = 15
+				root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+				mustCompute(t, tree, root, definiteAvailable(200, 200), Options{
+					RoundingScale:  1,
+					RoundingOrigin: Point[float32]{X: origin, Y: origin},
+				})
+				assertPhysicalBoxNesting2D(t, mustPhysicalGeometry(t, tree, root))
+			})
+		}
+	}
+}
+
+func TestPhysGeometryNegativeScrollbarClamped(t *testing.T) {
+	padding := PhysRect{X0: 10, Y0: 20, X1: 90, Y1: 80}
+	for _, rtl := range []bool{false, true} {
+		got := insetPhysicalScrollport(padding, Size[int32]{Width: -5, Height: -5}, rtl)
+		if got != padding {
+			t.Fatalf("rtl=%v negative scrollbar inset = %+v, want %+v", rtl, got, padding)
+		}
+	}
+
+	// Synthetic non-monotone snapped scrollport edges on commitPhysicalNode must
+	// clamp scrollbar dimensions to >= 0 and preserve nesting.
+	for _, rtl := range []bool{false, true} {
+		var frame physicalFrame
+		frame.x.snapped = [frameEdgeCount]float64{
+			frameBorderStart:     10,
+			frameBorderEnd:       90,
+			framePaddingStart:    15,
+			framePaddingEnd:      85,
+			frameScrollportStart: 15,
+			frameScrollportEnd:   85,
+			frameContentStart:    20,
+			frameContentEnd:      80,
+		}
+		if rtl {
+			frame.x.snapped[frameScrollportStart] = 10 // < paddingStart (15) -> raw width = -5
+		} else {
+			frame.x.snapped[frameScrollportEnd] = 90 // > paddingEnd (85) -> raw width = -5
+		}
+		frame.y.snapped = [frameEdgeCount]float64{
+			frameBorderStart:     20,
+			frameBorderEnd:       80,
+			framePaddingStart:    25,
+			framePaddingEnd:      75,
+			frameScrollportStart: 25,
+			frameScrollportEnd:   80, // > paddingEnd (75) -> raw height = -5
+			frameContentStart:    30,
+			frameContentEnd:      70,
+		}
+		geom := commitPhysicalNode(&nodeLayout64{}, &frame, Rect[int32]{Left: 5, Right: 5, Top: 5, Bottom: 5}, rtl)
+		if geom.scrollbar.Width < 0 || geom.scrollbar.Height < 0 {
+			t.Fatalf("rtl=%v negative committed scrollbar: %+v", rtl, geom.scrollbar)
+		}
+		if geom.scrollbar != (Size[int32]{}) {
+			t.Fatalf("rtl=%v expected zero clamped scrollbar, got %+v", rtl, geom.scrollbar)
+		}
+	}
+}
+
+func TestPhysGeometrySaturatedFlexEndOverflowOrdering(t *testing.T) {
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			t.Run(fmt.Sprintf("axis=%s/dir=%v", axis, dir), func(t *testing.T) {
+				tree := NewTree()
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = dir
+				rootStyle.Overflow = Point[Overflow]{X: OverflowVisible, Y: OverflowVisible}
+				rootStyle.JustifyContent = JustifyContentFlexEnd
+				childStyle := DefaultStyle()
+				childStyle.FlexShrink = 0
+				var avail Size[AvailableSpace]
+				var origin Point[float32]
+				if axis == "x" {
+					rootStyle.Size = lengthSize(200, 100)
+					childStyle.Size = lengthSize(30, 20)
+					avail = definiteAvailable(200, 100)
+					origin = Point[float32]{X: 2147483520}
+				} else {
+					rootStyle.FlexDirection = FlexDirectionColumn
+					rootStyle.Size = lengthSize(100, 200)
+					childStyle.Size = lengthSize(20, 30)
+					avail = definiteAvailable(100, 200)
+					origin = Point[float32]{Y: 2147483520}
+				}
+				root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+				mustCompute(t, tree, root, avail, Options{RoundingScale: 1, RoundingOrigin: origin})
+				geom := mustPhysicalGeometry(t, tree, root)
+				if geom.OverflowStart.X > geom.ContentSize.Width || geom.OverflowStart.Y > geom.ContentSize.Height {
+					t.Fatalf("OverflowStart %+v exceeds ContentSize %+v (geom=%+v)", geom.OverflowStart, geom.ContentSize, geom)
+				}
+				if geom.ScrollMin != (Point[int32]{}) || geom.ScrollMax != (Point[int32]{}) {
+					t.Fatalf("expected zero scroll range, got min=%+v max=%+v (geom=%+v)", geom.ScrollMin, geom.ScrollMax, geom)
+				}
+				assertPhysicalBoxNesting2D(t, geom)
+			})
+		}
+	}
+}
+
+func TestPhysCommitAxisOverflowOrderingAndZeroTolNoise(t *testing.T) {
+	makeFrame := func(origin, size float64) physicalAxisFrame {
+		f := physicalAxisFrame{origin: origin, local: newAxisFrame(size, line[float64]{}, line[float64]{}, line[float64]{})}
+		for i, value := range f.local {
+			f.snapped[i] = snapPhys(origin + value)
+		}
+		return f
+	}
+
+	// Positive saturation ([170, 127]), negative saturation, and (-Inf, -Inf)
+	// must maintain qStart <= qContentEnd.
+	for _, rtl := range []bool{false, true} {
+		posFrame := makeFrame(2147483520, 200)
+		posSpan := physicalAxisSpan(
+			roundPhysCoord(posFrame.snapped[framePaddingStart], 1),
+			roundPhysCoord(posFrame.snapped[frameScrollportEnd], 1),
+		)
+		if qStart, qEnd := commitAxisOverflow(&posFrame, posSpan, 170, 200, rtl); qStart > qEnd || qStart != posSpan || qEnd != posSpan {
+			t.Fatalf("rtl=%v pos_sat: (%d, %d), want (%d, %d)", rtl, qStart, qEnd, posSpan, posSpan)
+		}
+
+		f := makeFrame(0, 100)
+		for _, tc := range []struct {
+			name       string
+			start, end float64
+		}{
+			{"neg_sat", -2147483649, -2147483648},
+			{"neg_inf", math.Inf(-1), math.Inf(-1)},
+		} {
+			qStart, qEnd := commitAxisOverflow(&f, 100, tc.start, tc.end, rtl)
+			if qStart > qEnd {
+				t.Fatalf("rtl=%v %s: qStart=%d > qContentEnd=%d", rtl, tc.name, qStart, qEnd)
+			}
+		}
+	}
+
+	// Zero-tolerance negative noise on a 0.5-px boundary must not snap
+	// qContentEnd to -1 and pull qStart into a phantom ScrollMin = -1.
+	for _, rtl := range []bool{false, true} {
+		f := makeFrame(0.5, 100)
+		qStart, qEnd := commitAxisOverflow(&f, 100, -1e-16, -1e-16, rtl)
+		if qStart != 0 || qEnd != 0 {
+			t.Fatalf("rtl=%v zero-tol negative noise = (%d, %d), want (0, 0)", rtl, qStart, qEnd)
+		}
+		// Genuine negative overflow remains unaffected.
+		qStart, qEnd = commitAxisOverflow(&f, 100, -50, -20, rtl)
+		if qStart != -50 || qEnd != -20 {
+			t.Fatalf("rtl=%v genuine negative overflow = (%d, %d), want (-50, -20)", rtl, qStart, qEnd)
+		}
+	}
+}
+
+func TestPhysGeometryFullRangeSpanParity(t *testing.T) {
+	for _, rtl := range []bool{false, true} {
+		var frame physicalFrame
+		axis := physicalAxisFrame{
+			origin: float64(math.MinInt32),
+			local:  newAxisFrame(float64(math.MaxInt32)-float64(math.MinInt32), line[float64]{}, line[float64]{}, line[float64]{}),
+		}
+		for i, value := range axis.local {
+			axis.snapped[i] = snapPhys(axis.origin + value)
+		}
+		frame.x = axis
+		frame.y = axis
+		u := nodeLayout64{
+			scrollableOverflowRect: Rect[float64]{
+				Right:  float64(math.MaxInt32) + 100,
+				Bottom: float64(math.MaxInt32) + 100,
+			},
+		}
+		committed := commitPhysicalNode(&u, &frame, Rect[int32]{}, rtl)
+
+		tree := NewTree()
+		id := tree.NewLeaf(DefaultStyle(), nil)
+		tree.nodes[id].roundScale = 1
+		tree.nodes[id].roundRTL = rtl
+		tree.physGeoms = ensureSliceLen(tree.physGeoms, len(tree.nodes))
+		tree.physBorders = ensureSliceLen(tree.physBorders, len(tree.nodes))
+		tree.physGeoms[id] = committed
+		geom := mustPhysicalGeometry(t, tree, id)
+
+		wantSpan := physicalAxisSpan(geom.ScrollportBox.X0, geom.ScrollportBox.X1)
+		if wantSpan != math.MaxInt32 || physicalAxisSpan(geom.ScrollportBox.Y0, geom.ScrollportBox.Y1) != math.MaxInt32 {
+			t.Fatalf("rtl=%v full-range physicalAxisSpan = (%d, %d), want MaxInt32", rtl, wantSpan, physicalAxisSpan(geom.ScrollportBox.Y0, geom.ScrollportBox.Y1))
+		}
+		if geom.ContentSize != (Size[int32]{Width: math.MaxInt32, Height: math.MaxInt32}) {
+			t.Fatalf("rtl=%v ContentSize = %+v, want MaxInt32", rtl, geom.ContentSize)
+		}
+		if geom.ScrollMax != (Point[int32]{}) || geom.ScrollMin != (Point[int32]{}) {
+			t.Fatalf("rtl=%v expected zero scroll range at full span parity, got min=%+v max=%+v", rtl, geom.ScrollMin, geom.ScrollMax)
+		}
+	}
+}

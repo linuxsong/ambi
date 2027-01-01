@@ -298,7 +298,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err == nil || c.fault() == nil {
 		c.trimImages()
 		c.trimMasks()
-		c.trimLayers()
+		c.trimLayers(format)
 	}
 	if err != nil {
 		return err

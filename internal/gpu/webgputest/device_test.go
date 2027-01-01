@@ -639,7 +639,7 @@ func TestStrictResourceCreationAndTextureLayouts(t *testing.T) {
 	texF32 := d.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageCopyDestination, Size: webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA32Float})
 	texDstOnly := d.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageCopyDestination, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm})
 	texRT := d.CreateTexture(webgpu.TextureDescriptor{Usage: webgpu.TextureUsageRenderAttachment, Size: webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm})
-	if bppOf(webgpu.TextureFormatRGBA32Float) != 16 || bppOf(webgpu.TextureFormatR8Unorm) != 1 || bppOf(webgpu.TextureFormatBGRA8Unorm) != 4 {
+	if bppOf(webgpu.TextureFormatRGBA32Float) != 16 || bppOf(webgpu.TextureFormatRGBA16Float) != 8 || bppOf(webgpu.TextureFormatR8Unorm) != 1 || bppOf(webgpu.TextureFormatBGRA8Unorm) != 4 {
 		t.Fatal("unexpected bppOf results")
 	}
 

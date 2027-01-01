@@ -240,7 +240,7 @@ type Stats struct {
 	Layers            uint64 // compositing layers composited
 	LayerPasses       uint64 // render passes drawing layer pages
 	LayerTextures     int    // pooled layer page textures
-	LayerTextureBytes uint64 // texture bytes of the pooled layer pages (width*height*4)
+	LayerTextureBytes uint64 // format-aware texture bytes of the pooled layer pages
 }
 
 // NewContext takes ownership of device, closing it if initialization fails.
@@ -420,7 +420,7 @@ func (c *Context) Stats() Stats {
 	s.MasksCached, s.MaskPages = c.maskCache.lru.Len(), len(c.maskCache.pages)
 	s.LayerTextures = len(c.layerPool)
 	for _, t := range c.layerPool {
-		s.LayerTextureBytes += uint64(t.width) * uint64(t.height) * 4
+		s.LayerTextureBytes += t.bytes()
 	}
 	return s
 }

@@ -3,6 +3,7 @@
 package gpu
 
 import (
+	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -13,6 +14,106 @@ import (
 
 	"github.com/linuxsong/ambi/internal/scene"
 )
+
+func renderRGBA16FloatTestScene(t *testing.T, c *Context, sc *scene.Scene) []byte {
+	t.Helper()
+	width, height := sc.Width, sc.Height
+	if err := c.prepare(sc, nil, width, height, webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB); err != nil {
+		t.Fatalf("prepare RGBA16Float: %v", err)
+	}
+	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
+		Label:  "RGBA16Float test target",
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:   webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA16Float,
+	})
+	if tex == 0 {
+		t.Fatalf("create RGBA16Float target: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseTexture(tex)
+	view := c.draw.CreateTextureView(tex)
+	if view == 0 {
+		t.Fatalf("create RGBA16Float target view: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseTextureView(view)
+	stride := readbackStrideFor(width, 8)
+	bufferSize := uint64(stride * height)
+	buffer := c.draw.CreateBuffer(webgpu.BufferDescriptor{Label: "RGBA16Float test readback", Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination, Size: bufferSize})
+	if buffer == 0 {
+		t.Fatalf("create RGBA16Float readback buffer: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseBuffer(buffer)
+	encoder := c.draw.CreateCommandEncoder()
+	if encoder == 0 {
+		t.Fatalf("create RGBA16Float encoder: %v", c.DeviceError())
+	}
+	defer c.draw.ReleaseCommandEncoder(encoder)
+	if err := c.encode(encoder, view, webgpu.TextureFormatRGBA16Float, width, height, sc); err != nil {
+		t.Fatalf("encode RGBA16Float: %v", err)
+	}
+	c.draw.CopyTextureToBuffer(encoder,
+		webgpu.TextureCopy{Texture: tex},
+		webgpu.BufferCopy{Layout: webgpu.TextureDataLayout{BytesPerRow: uint32(stride), RowsPerImage: uint32(height)}, Buffer: buffer},
+		webgpu.Extent3D{Width: uint32(width), Height: uint32(height), DepthOrArrayLayers: 1})
+	if err := c.submit(encoder); err != nil {
+		t.Fatalf("submit RGBA16Float: %v", err)
+	}
+	var result []byte
+	var mapErr error
+	c.draw.MapRead(buffer, 0, bufferSize, func(data []byte, err error) {
+		if err != nil {
+			mapErr = err
+			return
+		}
+		result = slices.Clone(data)
+	})
+	if mapErr != nil {
+		t.Fatalf("map RGBA16Float readback: %v", mapErr)
+	}
+	if result == nil {
+		t.Fatal("RGBA16Float synchronous readback unavailable")
+	}
+	return result
+}
+
+func TestRGBA16FloatOffscreenHDRReadback(t *testing.T) {
+	c := newTestContext(t)
+	var sc scene.Scene
+	sc.Reset(2, 1, scene.Color{R: -0.5, G: 2, B: 0.25, A: 1})
+	data := renderRGBA16FloatTestScene(t, c, &sc)
+	want := []uint16{0xb800, 0x4000, 0x3400, 0x3c00}
+	for channel, expected := range want {
+		if got := binary.LittleEndian.Uint16(data[channel*2:]); got != expected {
+			t.Errorf("channel %d raw half=%#04x, want %#04x", channel, got, expected)
+		}
+	}
+}
+
+func TestRGBA16FloatNestedLayerComposition(t *testing.T) {
+	c := newTestContext(t)
+	var sc scene.Scene
+	sc.Reset(8, 8, scene.Color{})
+	bounds := scene.Rect{W: 8, H: 8}
+	sc.PushLayer(scene.Layer{Bounds: bounds, Opacity: 0.5, Scale: 1})
+	sc.PushLayer(scene.Layer{Bounds: bounds, Opacity: 1, Scale: 1})
+	sc.AddQuad(scene.Quad{Bounds: bounds, Fill: white})
+	sc.PopLayer()
+	sc.PopLayer()
+	data := renderRGBA16FloatTestScene(t, c, &sc)
+	for channel := range 4 {
+		if got := binary.LittleEndian.Uint16(data[channel*2:]); got != 0x3800 {
+			t.Errorf("channel %d raw half=%#04x, want 0x3800", channel, got)
+		}
+	}
+	if got := c.Stats().LayerPasses; got != 2 {
+		t.Fatalf("LayerPasses=%d, want 2", got)
+	}
+	for _, page := range c.pages {
+		if page.tex.format != webgpu.TextureFormatRGBA16Float {
+			t.Fatalf("layer page format=%d", page.tex.format)
+		}
+	}
+}
 
 // maxDiff returns the largest channel difference between a and b and where
 // it is.

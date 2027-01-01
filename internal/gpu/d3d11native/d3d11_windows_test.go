@@ -41,6 +41,64 @@ func openTestDevice(t *testing.T, hooks *testRuntimeHooks) (*Device, *OpenReport
 	return dev, rep
 }
 
+func createQuadPipelineForFormat(t *testing.T, dev *Device, format webgpu.TextureFormat) webgpu.RenderPipeline {
+	t.Helper()
+	pipelineGo, err := os.ReadFile("../../pipeline.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "const shaderSource = `"
+	start := bytes.Index(pipelineGo, []byte(marker))
+	if start < 0 {
+		t.Fatal("pipeline shader source marker not found")
+	}
+	start += len(marker)
+	end := bytes.IndexByte(pipelineGo[start:], '`')
+	if end < 0 {
+		t.Fatal("pipeline shader source terminator not found")
+	}
+	shader := dev.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: string(pipelineGo[start : start+end])})
+	if shader == 0 {
+		t.Fatalf("CreateShaderModule failed: %v", dev.Fault())
+	}
+	t.Cleanup(func() { dev.ReleaseShaderModule(shader) })
+	bgl := dev.CreateBindGroupLayout(webgpu.BindGroupLayoutDescriptor{
+		EntryCount: 2,
+		Entries: [4]webgpu.BindGroupLayoutEntry{
+			{Binding: 0, Visibility: webgpu.ShaderStageVertex, Buffer: webgpu.BufferBindingUniform},
+			{Binding: 1, Visibility: webgpu.ShaderStageFragment, TextureSample: webgpu.TextureSampleUnfilterableFloat},
+		},
+	})
+	if bgl == 0 {
+		t.Fatalf("CreateBindGroupLayout failed: %v", dev.Fault())
+	}
+	t.Cleanup(func() { dev.ReleaseBindGroupLayout(bgl) })
+	layout := dev.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{
+		BindGroupLayoutCount: 1, BindGroupLayouts: [2]webgpu.BindGroupLayout{bgl},
+	})
+	if layout == 0 {
+		t.Fatalf("CreatePipelineLayout failed: %v", dev.Fault())
+	}
+	t.Cleanup(func() { dev.ReleasePipelineLayout(layout) })
+	expect, ok := lookupPipelineExpectation("vs_quad", "fs_quad")
+	if !ok {
+		t.Fatal("quad pipeline expectation not found")
+	}
+	attrs := make([]webgpu.VertexAttribute, expect.attrCount)
+	for i := range attrs {
+		attrs[i] = webgpu.VertexAttribute{Offset: uint64(i * 16), ShaderLocation: uint32(i)}
+	}
+	pipeline := dev.CreateRenderPipeline(webgpu.RenderPipelineDescriptor{
+		Layout: layout, Module: shader, VertexEntry: "vs_quad", FragmentEntry: "fs_quad",
+		ArrayStride: expect.stride, Attributes: attrs, Format: format,
+		SourceFactor: webgpu.BlendFactorSourceAlpha, WriteMask: webgpu.ColorWriteAll,
+	})
+	if pipeline != 0 {
+		t.Cleanup(func() { dev.ReleaseRenderPipeline(pipeline) })
+	}
+	return pipeline
+}
+
 func TestOpenFallbackFactory1AndMissingBlendableRejected(t *testing.T) {
 	// Factory6 unavailable -> cleanly falls back to Factory1 EnumAdapters1.
 	dev, rep := openTestDevice(t, &testRuntimeHooks{
@@ -73,6 +131,80 @@ func TestOpenFallbackFactory1AndMissingBlendableRejected(t *testing.T) {
 	}
 	if badRep == nil || len(badRep.FormatProbes) == 0 || badRep.FormatProbes[0].OK {
 		t.Fatalf("expected failed BGRA8 format probe in report, got %+v", badRep)
+	}
+}
+
+func TestOpenAllowsMissingRGBA16Float(t *testing.T) {
+	dev, rep := openTestDevice(t, &testRuntimeHooks{
+		checkFormatSupport: func(d3dDev uintptr, format uint32, support *uint32) uint32 {
+			hr := devCheckFormatSupport(d3dDev, format, support)
+			if format == dxgiFormatR16G16B16A16Float {
+				*support = 0
+			}
+			return hr
+		},
+	})
+	if dev.supportsRGBA16Float || formatProbeSupported(rep.FormatProbes, dxgiFormatR16G16B16A16Float) {
+		t.Fatal("missing RGBA16Float was reported as supported")
+	}
+	format, bpp, ok := dxgiFormatFor(webgpu.TextureFormatRGBA16Float)
+	if !ok || format != 10 || bpp != 8 {
+		t.Fatalf("dxgiFormatFor=(%d,%d,%v), want (10,8,true)", format, bpp, ok)
+	}
+	texture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA16Float,
+	})
+	if texture != 0 || dev.Fault() != nil {
+		t.Fatalf("unsupported RGBA16Float CreateTexture=(%d,%v), want non-destructive rejection", texture, dev.Fault())
+	}
+	byteTexture := dev.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	if byteTexture == 0 || dev.Fault() != nil {
+		t.Fatalf("8-bit texture after RGBA16Float rejection=(%d,%v)", byteTexture, dev.Fault())
+	}
+	dev.ReleaseTexture(byteTexture)
+}
+
+func TestOpenFailsWhenOptionalRGBA16FloatProbeLosesDevice(t *testing.T) {
+	dev, _, err := openWithOptionsHooks(OpenOptions{SuppressDiagnosticPrint: true}, &testRuntimeHooks{
+		checkFormatSupport: func(d3dDev uintptr, format uint32, support *uint32) uint32 {
+			if format == dxgiFormatR16G16B16A16Float {
+				return dxgiErrorDeviceRemoved
+			}
+			return devCheckFormatSupport(d3dDev, format, support)
+		},
+	})
+	if dev != nil {
+		dev.Close()
+		t.Fatal("optional RGBA16Float device removal returned a device")
+	}
+	if err == nil || !strings.Contains(err.Error(), "CheckFormatSupport(RGBA16_FLOAT)") {
+		t.Fatalf("optional RGBA16Float device removal error = %v", err)
+	}
+}
+
+func TestOpenAllowsRGBA16FloatProbeEFailAndRejectsPipeline(t *testing.T) {
+	dev, rep := openTestDevice(t, &testRuntimeHooks{
+		checkFormatSupport: func(d3dDev uintptr, format uint32, support *uint32) uint32 {
+			if format == dxgiFormatR16G16B16A16Float {
+				return 0x80004005
+			}
+			return devCheckFormatSupport(d3dDev, format, support)
+		},
+	})
+	if dev.supportsRGBA16Float || formatProbeSupported(rep.FormatProbes, dxgiFormatR16G16B16A16Float) {
+		t.Fatal("E_FAIL RGBA16Float probe was reported as supported")
+	}
+	if pipeline := createQuadPipelineForFormat(t, dev, webgpu.TextureFormatRGBA16Float); pipeline != 0 || dev.Fault() != nil {
+		t.Fatalf("unsupported RGBA16Float pipeline=(%d,%v), want non-destructive rejection", pipeline, dev.Fault())
+	}
+	if pipeline := createQuadPipelineForFormat(t, dev, webgpu.TextureFormatRGBA8Unorm); pipeline == 0 || dev.Fault() != nil {
+		t.Fatalf("8-bit pipeline after RGBA16Float rejection=(%d,%v)", pipeline, dev.Fault())
 	}
 }
 

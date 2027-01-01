@@ -89,8 +89,11 @@ type webBitmapVal struct {
 
 type webGlyphNegEntry struct {
 	status          webglyph.Status
+	ascent          float32
+	descent         float32
 	advance         float32
 	clusterPrefixes []float32
+	color           bool
 }
 
 type webGlyphDesc struct {
@@ -101,6 +104,8 @@ type webGlyphDesc struct {
 	offsetY         int
 	bearingX        float32
 	bearingY        float32
+	ascent          float32
+	descent         float32
 	advance         float32
 	color           bool
 }
@@ -115,6 +120,8 @@ func newWebGlyphDesc(req webglyph.Request, res webglyph.Result) *webGlyphDesc {
 		offsetY:         int(math.Floor(-float64(res.BearingY))),
 		bearingX:        res.BearingX,
 		bearingY:        res.BearingY,
+		ascent:          res.Ascent,
+		descent:         res.Descent,
 		advance:         res.Advance,
 		color:           res.Color,
 	}
@@ -135,6 +142,8 @@ func (d *webGlyphDesc) publicResult() webglyph.Result {
 		Height:          d.height,
 		BearingX:        d.bearingX,
 		BearingY:        d.bearingY,
+		Ascent:          d.ascent,
+		Descent:         d.descent,
 		Advance:         d.advance,
 		ClusterPrefixes: slices.Clone(d.clusterPrefixes),
 		Color:           d.color,
@@ -148,6 +157,8 @@ func sameWebGlyphDesc(desc *webGlyphDesc, res webglyph.Result) bool {
 		res.Height == desc.height &&
 		res.BearingX == desc.bearingX &&
 		res.BearingY == desc.bearingY &&
+		res.Ascent == desc.ascent &&
+		res.Descent == desc.descent &&
 		res.Advance == desc.advance &&
 		slices.Equal(res.ClusterPrefixes, desc.clusterPrefixes)
 }
@@ -415,8 +426,11 @@ func (s *webGlyphStore) recordNegative(pGen uint64, key string, ent webGlyphNegE
 	}
 	s.negCache[key] = webGlyphNegEntry{
 		status:          ent.status,
+		ascent:          ent.ascent,
+		descent:         ent.descent,
 		advance:         ent.advance,
 		clusterPrefixes: slices.Clone(ent.clusterPrefixes),
+		color:           ent.color,
 	}
 	s.negBytes += charge
 }
@@ -539,8 +553,11 @@ func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webg
 	if ent, ok := s.negCache[key]; ok {
 		res := webglyph.Result{
 			Status:          ent.status,
+			Ascent:          ent.ascent,
+			Descent:         ent.descent,
 			Advance:         ent.advance,
 			ClusterPrefixes: slices.Clone(ent.clusterPrefixes),
+			Color:           ent.color,
 		}
 		s.mu.Unlock()
 		return WebGlyphEntry{}, res
@@ -556,14 +573,20 @@ func (fs *FontSystem) ResolveWebGlyph(req webglyph.Request) (WebGlyphEntry, webg
 	if status != webglyph.StatusReady {
 		neg := webGlyphNegEntry{status: status}
 		if status == webglyph.StatusNoInk {
+			neg.ascent = res.Ascent
+			neg.descent = res.Descent
 			neg.advance = res.Advance
 			neg.clusterPrefixes = slices.Clone(res.ClusterPrefixes)
+			neg.color = res.Color
 		}
 		s.recordNegative(pGen, key, neg)
 		return WebGlyphEntry{}, webglyph.Result{
 			Status:          neg.status,
+			Ascent:          neg.ascent,
+			Descent:         neg.descent,
 			Advance:         neg.advance,
 			ClusterPrefixes: slices.Clone(neg.clusterPrefixes),
+			Color:           neg.color,
 		}
 	}
 
@@ -714,10 +737,13 @@ func classifyWebResponse(req webglyph.Request, res webglyph.Result) webglyph.Sta
 }
 
 func validNoInkResult(req webglyph.Request, res webglyph.Result) bool {
-	if res.Width != 0 || res.Height != 0 || len(res.Pixels) != 0 {
+	if res.Width != 0 || res.Height != 0 || len(res.Pixels) != 0 || res.Color != (req.ColorMode == webglyph.ColorModeColor) {
 		return false
 	}
 	if !isSafeWebCoord(res.BearingX) || !isSafeWebCoord(res.BearingY) || !isSafeWebCoord(res.Advance) || res.Advance < 0 {
+		return false
+	}
+	if !isSafeWebCoord(res.Ascent) || !isSafeWebCoord(res.Descent) || res.Ascent < 0 || res.Descent < 0 {
 		return false
 	}
 	if len(res.ClusterPrefixes) != len(req.ClusterStarts)+1 || !isFinite64(float64(res.ClusterPrefixes[0])) || res.ClusterPrefixes[0] != 0 {
@@ -802,6 +828,7 @@ func encodeWebGlyphKey(req webglyph.Request) string {
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(sizePx))
 	buf = binary.LittleEndian.AppendUint16(buf, req.Style.Weight)
 	buf = append(buf, flags)
+	buf = append(buf, byte(req.ColorMode))
 	buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(dpr))
 	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(req.Style.Lang)))
 	buf = append(buf, req.Style.Lang...)

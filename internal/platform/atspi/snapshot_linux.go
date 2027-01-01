@@ -820,7 +820,7 @@ func (bc *buildContext) applyRelationKind(
 }
 
 func isFocusableNode(n *platform.AXNode) bool {
-	if n == nil || n.Disabled || n.ID == "" {
+	if n == nil || n.ID == "" {
 		return false
 	}
 	return slices.Contains(n.Actions, "focus")

@@ -85,15 +85,15 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 		got := t.computeChildLayout(id, e.input.unpack()).size
 		switch e.input.axis {
 		case requestedAxisHorizontal:
-			if !f32BitEq(got.Width, e.content.Width) {
+			if !f64BitEq(got.Width, e.content.Width) {
 				return false
 			}
 		case requestedAxisVertical:
-			if !f32BitEq(got.Height, e.content.Height) {
+			if !f64BitEq(got.Height, e.content.Height) {
 				return false
 			}
 		default:
-			if !sizeBitEq(got, e.content) {
+			if !size64BitEq(got, e.content) {
 				return false
 			}
 		}
@@ -103,10 +103,10 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 	}
 	if e := &old.finalLayoutEntry; e.ok {
 		got := t.computeChildLayout(id, e.input.unpack())
-		if !sizeBitEq(got.size, e.size) || !optBitEq(got.firstBaseline, e.firstBaseline) {
+		if !size64BitEq(got.size, e.size) || !optBitEq(got.firstBaseline, e.firstBaseline) {
 			return false
 		}
-		if !rectBitEq(got.scrollableOverflowRect, e.scrollableOverflowRect) {
+		if !rect64BitEq(got.scrollableOverflowRect, e.scrollableOverflowRect) {
 			// The parent folds the rect into its own overflow using the
 			// final size it clamped and stored in unrounded.size (which may
 			// differ from layoutOutput.size when clamping after aspect-ratio),
@@ -117,14 +117,14 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 			parent := &t.nodes[n.parent]
 			parentIsScroll := parent.style.Overflow.X.isScrollContainer() || parent.style.Overflow.Y.isScrollContainer()
 			reverseInline := n.style.Direction != parent.style.Direction
-			if !rectBitEq(
-				computeScrollableOverflowContribution(Point[float32]{}, l.size, got.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
-				computeScrollableOverflowContribution(Point[float32]{}, l.size, e.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
+			if !rect64BitEq(
+				computeScrollableOverflowContribution(Point[float64]{}, l.size, got.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
+				computeScrollableOverflowContribution(Point[float64]{}, l.size, e.scrollableOverflowRect, overflow, parentIsScroll, reverseInline),
 			) {
 				return false
 			}
 			l.scrollableOverflowRect = got.scrollableOverflowRect
-			t.setUnroundedLayout(id, l)
+			t.setUnroundedLayout(id, &l)
 		}
 	}
 	return true

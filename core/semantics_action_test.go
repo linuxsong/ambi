@@ -37,7 +37,7 @@ func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
 					Role(RoleSlider).
 					Expanded(false).
 					OnActivate(func(*Cx) { log = append(log, "dis-act") }).
-					OnSetValue(func(*Cx, string) { log = append(log, "dis-set") }).
+					OnSetValue(func(*Cx, string) bool { log = append(log, "dis-set"); return true }).
 					OnIncrement(func(*Cx) { log = append(log, "dis-inc") }).
 					OnDecrement(func(*Cx) { log = append(log, "dis-dec") }).
 					OnExpand(func(*Cx, bool) { log = append(log, "dis-exp") }).
@@ -53,7 +53,7 @@ func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
 					ReadOnly(true).
 					Expanded(expVal).
 					OnActivate(func(*Cx) { log = append(log, "ro-btn-act") }).
-					OnSetValue(func(*Cx, string) { log = append(log, "ro-btn-set") }).
+					OnSetValue(func(*Cx, string) bool { log = append(log, "ro-btn-set"); return true }).
 					OnIncrement(func(*Cx) { log = append(log, "ro-btn-inc") }).
 					OnDecrement(func(*Cx) { log = append(log, "ro-btn-dec") }).
 					OnExpand(func(*Cx, bool) { log = append(log, "ro-btn-exp") }).
@@ -69,7 +69,7 @@ func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
 					Busy(true).
 					Expanded(false).
 					OnActivate(func(*Cx) { log = append(log, "busy-act") }).
-					OnSetValue(func(*Cx, string) { log = append(log, "busy-set") }).
+					OnSetValue(func(*Cx, string) bool { log = append(log, "busy-set"); return true }).
 					OnIncrement(func(*Cx) { log = append(log, "busy-inc") }).
 					OnDecrement(func(*Cx) { log = append(log, "busy-dec") }).
 					OnExpand(func(*Cx, bool) { log = append(log, "busy-exp") }).
@@ -95,7 +95,7 @@ func TestSemanticActionEligibilityD4469AndPlatformDowngrade(t *testing.T) {
 				),
 				WithSemantics(NewSemantics().
 					Role(RoleSlider).
-					OnSetValue(func(_ *Cx, v string) { log = append(log, "set:"+v) }).
+					OnSetValue(func(_ *Cx, v string) bool { log = append(log, "set:"+v); return true }).
 					OnIncrement(func(*Cx) { log = append(log, "inc") }).
 					OnDecrement(func(*Cx) { log = append(log, "dec") }).
 					Build(),
@@ -1343,5 +1343,116 @@ func TestNodeActivationBlockedSemanticAndOverlayParity(t *testing.T) {
 	hc.win.invokeSemanticActivate(tree, blkNode)
 	if onActCalls != 0 || onClickCalls != 0 {
 		t.Fatalf("invokeSemanticActivate defense-in-depth leaked callbacks: onAct=%d onClick=%d", onActCalls, onClickCalls)
+	}
+}
+
+func TestSemanticDisabledActionMatrixAndOnSetValueReceipt(t *testing.T) {
+	t.Parallel()
+
+	var log []string
+	var hc *headlessCore
+	revokeOnSet := false
+	setAccept := true
+	semDisRef, semDisNFRef, receiptRef, filteredRef := NewRef(), NewRef(), NewRef(), NewRef()
+
+	hc = newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:  320,
+		Height: 240,
+		Root: Column(
+			WithSemantics(
+				NewSemantics().
+					Role(RoleSlider).
+					Disabled(true).
+					Expanded(false).
+					Selected(false).
+					OnActivate(func(*Cx) { log = append(log, "act") }).
+					OnSetValue(func(*Cx, string) bool { log = append(log, "set"); return true }).
+					OnIncrement(func(*Cx) { log = append(log, "inc") }).
+					OnDecrement(func(*Cx) { log = append(log, "dec") }).
+					OnExpand(func(*Cx, bool) { log = append(log, "exp") }).
+					OnSelect(func(*Cx, bool) { log = append(log, "sel") }).
+					Build(),
+				OnContextMenu(func(*Cx, ContextMenuEvent) bool { log = append(log, "cm"); return true },
+					Div().ID("sem-dis").Ref(semDisRef).Focusable(true).Style(NewStyle().Width(60).Height(20).Build()),
+				),
+			),
+			WithSemantics(
+				NewSemantics().
+					Role(RoleButton).
+					Disabled(true).
+					OnActivate(func(*Cx) { log = append(log, "nf-act") }).
+					Build(),
+				Div().ID("sem-dis-nf").Ref(semDisNFRef).Style(NewStyle().Width(60).Height(20).Build()),
+			),
+			WithSemantics(
+				NewSemantics().
+					Role(RoleTextField).
+					OnSetValue(func(_ *Cx, v string) bool {
+						log = append(log, "val:"+v)
+						if revokeOnSet {
+							hc.win.hide()
+							return false
+						}
+						return setAccept
+					}).
+					Build(),
+				Div().ID("receipt").Ref(receiptRef).Style(NewStyle().Width(60).Height(20).Build()),
+			),
+			EditableText(EditableTextSpec{
+				State: NewTextFieldState("abc"),
+				InputFilter: func(ch TextEditChange) (string, TextSelection, bool) {
+					if ch.Inserted == "!" {
+						return "", TextSelection{}, false
+					}
+					return ch.NewText, ch.NewSelection, true
+				},
+			}).ID("filtered").Ref(filteredRef),
+		),
+	})
+	defer hc.Close()
+
+	// All non-focus actions on semantic-disabled node must return semActionDisabled
+	// (including idempotent expand/collapse/select/deselect).
+	blockedOps := []semActionMask{
+		semActActivate, semActToggle, semActSetValue, semActIncrement, semActDecrement,
+		semActExpand, semActCollapse, semActContextMenu, semActSelect, semActDeselect,
+	}
+	for _, op := range blockedOps {
+		if st := runSemAction(hc.win, semDisRef.NodeID(), op, "10"); st != semActionDisabled {
+			t.Fatalf("sem-dis op %#x status = %v, want semActionDisabled", op, st)
+		}
+	}
+	if len(log) != 0 {
+		t.Fatalf("sem-dis leaked callbacks: %v", log)
+	}
+	// Focus is allowed on focusable sem-disabled node and rejected on non-focusable one.
+	if st := runSemAction(hc.win, semDisRef.NodeID(), semActFocus, ""); st != semActionOK {
+		t.Fatalf("sem-dis focus status = %v, want semActionOK", st)
+	}
+	if st := runSemAction(hc.win, semDisNFRef.NodeID(), semActFocus, ""); st != semActionNotSupported {
+		t.Fatalf("sem-dis-nf focus status = %v, want semActionNotSupported", st)
+	}
+
+	// OnSetValue -> bool branches: true => OK, false => InvalidValue, false+revoked => Revoked.
+	setAccept = true
+	if st := runSemAction(hc.win, receiptRef.NodeID(), semActSetValue, "ok"); st != semActionOK {
+		t.Fatalf("OnSetValue(true) status = %v, want semActionOK", st)
+	}
+	setAccept = false
+	if st := runSemAction(hc.win, receiptRef.NodeID(), semActSetValue, "bad"); st != semActionInvalidValue {
+		t.Fatalf("OnSetValue(false) status = %v, want semActionInvalidValue", st)
+	}
+	if hc.win.performSemanticAction("receipt", "set_value", "bad") {
+		t.Fatal("performSemanticAction must return false when OnSetValue returns false")
+	}
+	revokeOnSet = true
+	if st := runSemAction(hc.win, receiptRef.NodeID(), semActSetValue, "revoke"); st != semActionRevoked {
+		t.Fatalf("OnSetValue(false+revoked) status = %v, want semActionRevoked", st)
+	}
+	hc.win.show()
+
+	// EditableText InputFilter rejection stays mapped to semActionFilterReject.
+	if st := runSemAction(hc.win, filteredRef.NodeID(), semActSetValue, "!"); st != semActionFilterReject {
+		t.Fatalf("EditableText InputFilter reject status = %v, want semActionFilterReject", st)
 	}
 }

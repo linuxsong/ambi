@@ -3,6 +3,7 @@ package web
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -1417,5 +1418,176 @@ func TestAXRelationsDirectGuardBranches(t *testing.T) {
 	// resolveWebRelationList with empty semanticIDs hits len(domIDs) == 0.
 	if _, ok := st.resolveWebRelationList(&axEntry{id: 1}, nil, "", 1); ok {
 		t.Fatal("empty semanticIDs must return false")
+	}
+}
+
+func TestAXSemanticDisabledFocusAndProxyMatrix(t *testing.T) {
+	// Direct semantically disabled button with "focus" is focusable and accepts AXActionFocus,
+	// while rejecting non-focus actions.
+	semBtn := &platform.AXNode{ID: "sem-btn", Role: "button", Disabled: true, Actions: []string{"focus"}, Checked: -1}
+	physBtn := &platform.AXNode{ID: "phys-btn", Role: "button", Disabled: true, Checked: -1}
+	root := &platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{semBtn, physBtn}}
+	st := newActiveAXState()
+	patch, ok, _ := st.sync(root)
+	if !ok {
+		t.Fatal("sync failed")
+	}
+	su, _ := upsertBySemID(st, patch, "sem-btn")
+	if !su.focusable {
+		t.Fatalf("sem-btn must remain focusable: %+v", su)
+	}
+	pu, _ := upsertBySemID(st, patch, "phys-btn")
+	if pu.focusable {
+		t.Fatalf("phys-btn must not be focusable: %+v", pu)
+	}
+	semEntry := st.bySemanticID["sem-btn"]
+	if id, act, ok := st.resolveAction(semEntry.id, semEntry.actionEpoch, AXActionFocus); !ok || id != "sem-btn" || act != "focus" {
+		t.Fatalf("sem-btn AXActionFocus = (%q, %q, %v), want (sem-btn, focus, true)", id, act, ok)
+	}
+	if _, _, ok := st.resolveAction(semEntry.id, semEntry.actionEpoch, AXActionClick); ok {
+		t.Fatal("sem-btn AXActionClick must be rejected")
+	}
+	physEntry := st.bySemanticID["phys-btn"]
+	if _, _, ok := st.resolveAction(physEntry.id, physEntry.actionEpoch, AXActionFocus); ok {
+		t.Fatal("phys-btn AXActionFocus must be rejected")
+	}
+
+	// L1 P2.3: focusProxyID contrast between semantically disabled and physically disabled proxies.
+	makeTable := func(tableDisabled, proxyDisabled bool, proxyActions []string) (*webAXState, *axEntry, axPatchUpsert) {
+		row := &platform.AXNode{
+			ID: "r0", Role: "row", Index: new(0), Checked: -1,
+			Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "A", Checked: -1, Actions: []string{"press"}}},
+		}
+		dl := &platform.AXNode{
+			ID: "dl", Role: "list", Disabled: proxyDisabled, Actions: proxyActions, Checked: -1,
+			Children: []*platform.AXNode{row},
+		}
+		tbl := &platform.AXNode{
+			ID: "tbl", Role: "table", Label: "T", Disabled: tableDisabled, Checked: -1,
+			Children: []*platform.AXNode{dl},
+		}
+		s := newActiveAXState()
+		p, ok, _ := s.sync(tbl)
+		if !ok {
+			t.Fatal("sync table failed")
+		}
+		tu, _ := upsertBySemID(s, p, "tbl")
+		return s, s.bySemanticID["tbl"], tu
+	}
+	sSem, eSem, uSem := makeTable(false, true, []string{"focus"})
+	if !uSem.focusable {
+		t.Fatalf("table with semantically disabled focusable proxy must be focusable: %+v", uSem)
+	}
+	if id, act, ok := sSem.resolveAction(eSem.id, eSem.actionEpoch, AXActionFocus); !ok || id != "dl" || act != "focus" {
+		t.Fatalf("proxy sem-dis AXActionFocus = (%q, %q, %v), want (dl, focus, true)", id, act, ok)
+	}
+	sPhys, ePhys, uPhys := makeTable(false, true, nil)
+	if uPhys.focusable {
+		t.Fatalf("table with physically disabled proxy must not be focusable: %+v", uPhys)
+	}
+	if _, _, ok := sPhys.resolveAction(ePhys.id, ePhys.actionEpoch, AXActionFocus); ok {
+		t.Fatal("proxy phys-dis AXActionFocus must be rejected")
+	}
+	sTblDis, eTblDis, uTblDis := makeTable(true, true, []string{"focus"})
+	if !uTblDis.focusable {
+		t.Fatalf("disabled table with semantically disabled focusable proxy must be focusable: %+v", uTblDis)
+	}
+	if id, act, ok := sTblDis.resolveAction(eTblDis.id, eTblDis.actionEpoch, AXActionFocus); !ok || id != "dl" || act != "focus" {
+		t.Fatalf("disabled table proxy AXActionFocus = (%q, %q, %v), want (dl, focus, true)", id, act, ok)
+	}
+	sProxyEnabled, eProxyEnabled, uProxyEnabled := makeTable(true, false, []string{"focus"})
+	if !uProxyEnabled.focusable {
+		t.Fatalf("disabled table with enabled focusable proxy must be focusable: %+v", uProxyEnabled)
+	}
+	if id, act, ok := sProxyEnabled.resolveAction(eProxyEnabled.id, eProxyEnabled.actionEpoch, AXActionFocus); !ok || id != "dl" || act != "focus" {
+		t.Fatalf("enabled proxy AXActionFocus = (%q, %q, %v), want (dl, focus, true)", id, act, ok)
+	}
+	sBothPhys, eBothPhys, uBothPhys := makeTable(true, true, nil)
+	if uBothPhys.focusable {
+		t.Fatalf("physically disabled table and proxy must not be focusable: %+v", uBothPhys)
+	}
+	if _, _, ok := sBothPhys.resolveAction(eBothPhys.id, eBothPhys.actionEpoch, AXActionFocus); ok {
+		t.Fatal("physically disabled table and proxy AXActionFocus must be rejected")
+	}
+}
+
+func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
+	tests := []struct {
+		name         string
+		node         platform.AXNode
+		wantEligible bool
+	}{
+		{
+			name: "semantic_disabled_focusable",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Actions: []string{"focus"},
+			},
+			wantEligible: true,
+		},
+		{
+			name:         "semantic_disabled_without_focus",
+			node:         platform.AXNode{Role: "textfield", Disabled: true},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_explicit_read_only",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, ReadOnly: true, Actions: []string{"focus"},
+			},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_busy",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Busy: true, Actions: []string{"focus"},
+			},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_secure",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Secure: true, Actions: []string{"focus"},
+			},
+		},
+		{
+			name:         "enabled_derived_read_only",
+			node:         platform.AXNode{Role: "textfield", Actions: []string{"focus"}},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_button",
+			node: platform.AXNode{Role: "button", Disabled: true, Actions: []string{"focus"}},
+		},
+		{
+			name: "semantic_disabled_select_only_combobox",
+			node: platform.AXNode{Role: "combobox", Disabled: true, Actions: []string{"focus"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.node
+			n.ID = "field"
+			st := newActiveAXState()
+			patch, ok, overflow := st.sync(&n)
+			if !ok || overflow {
+				t.Fatalf("sync failed: ok=%t overflow=%t", ok, overflow)
+			}
+			u, found := upsertBySemID(st, patch, "field")
+			if !found {
+				t.Fatal("field upsert missing")
+			}
+			entry := st.bySemanticID["field"]
+			if entry.textBridgeEligible != tc.wantEligible {
+				t.Fatalf("textBridgeEligible = %t, want %t", entry.textBridgeEligible, tc.wantEligible)
+			}
+			if entry.canSetValue || u.focusable != slices.Contains(tc.node.Actions, "focus") ||
+				(u.attrs["aria-disabled"] == "true") != tc.node.Disabled {
+				t.Fatalf("node lost disabled/focus state: canSetValue=%t %+v", entry.canSetValue, u)
+			}
+			if tc.wantEligible && u.attrs["aria-readonly"] != "true" {
+				t.Fatalf("eligible field without set_value must mirror aria-readonly: %+v", u)
+			}
+		})
 	}
 }

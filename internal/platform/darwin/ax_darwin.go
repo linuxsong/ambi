@@ -995,7 +995,7 @@ func axRecordLive(r axRecord) bool {
 	return true
 }
 
-func sameAXActionTarget(fp axActionTarget, n *platform.AXNode) bool {
+func sameAXActionTarget(fp axActionTarget, n *platform.AXNode, action string) bool {
 	snap := platform.AXNode{
 		ID:                      fp.id,
 		Role:                    fp.role,
@@ -1008,6 +1008,9 @@ func sameAXActionTarget(fp axActionTarget, n *platform.AXNode) bool {
 		Multiline:               fp.multiline,
 		HighlightableSuggestion: fp.highlightable,
 		Actions:                 fp.actions,
+	}
+	if action == "focus" {
+		return axplan.SameFocusTarget(&snap, n)
 	}
 	return axplan.SameActionTarget(&snap, n)
 }
@@ -1083,14 +1086,14 @@ func (w *window) axLiveNode(fp axActionTarget, action string) (*platform.AXNode,
 		return nil, false
 	}
 	info := w.ax.nodes[fp.key]
-	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node) || !axActionAllowed(action, info.node) {
+	if info == nil || info.el != fp.el || fp.elemID == 0 || info.elemID != fp.elemID || !sameAXActionTarget(fp, info.node, action) || !axActionAllowed(action, info.node) {
 		return nil, false
 	}
 	if !w.ax.updateNeeded {
 		return info.node, true
 	}
 	staged := findAXNodeByID(w.ax.root, fp.id)
-	if !sameAXActionTarget(fp, staged) || !axActionAllowed(action, staged) {
+	if !sameAXActionTarget(fp, staged, action) || !axActionAllowed(action, staged) {
 		return nil, false
 	}
 	return staged, true
@@ -1315,7 +1318,7 @@ func axSetFocused(self objc.ID, _ objc.SEL, focused bool) {
 		return
 	}
 	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
-	if focused && r.focus && !r.disabled {
+	if focused && r.focus {
 		axEnqueue(r, "focus")
 	}
 }

@@ -3,13 +3,13 @@
 package layout
 
 func alignTracks(
-	gridContainerContentBoxSize float32,
-	padding, border line[float32],
+	gridContainerContentBoxSize float64,
+	padding, border line[float64],
 	tracks []gridTrack,
 	trackAlignmentStyle AlignContent,
 	axisIsReversed bool,
 ) {
-	var usedSize float32
+	var usedSize float64
 	numTracks := 0
 	for i := range tracks {
 		usedSize += tracks[i].baseSize
@@ -27,7 +27,7 @@ func alignTracks(
 		trackAlignment = trackAlignment.reversed()
 	}
 
-	var emptyGridOffset float32
+	var emptyGridOffset float64
 	if numTracks == 0 {
 		emptyGridOffset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, true)
 	}
@@ -38,7 +38,7 @@ func alignTracks(
 		isGutter := i%2 == 0
 		isNonCollapsedTrack := !isGutter && !tr.isCollapsed
 		isFirst := isNonCollapsedTrack && !seenNonCollapsed
-		var offset float32
+		var offset float64
 		if isNonCollapsedTrack {
 			offset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, isFirst)
 		}
@@ -61,34 +61,34 @@ func alignTracks(
 }
 
 type gridItemLayout struct {
-	box                  nodeLayout
+	box                  nodeLayout64
 	physBorder           Rect[int32]
-	margin               Rect[optF32]
+	margin               Rect[optF64]
 	horizontal, vertical AlignItems
-	baseline             float32
+	baseline             float64
 }
 
 // gridConstraints resolves the same area for track contributions, baseline
 // queries and final placement. Only the latter two need the box details.
-func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *gridItemLayout) (known, minSize, maxSize, available Size[optF32]) {
+func (it *gridItem) gridConstraints(area Size[optF64], effScale float64, roundScale float32, details *gridItemLayout) (known, minSize, maxSize, available Size[optF64]) {
 	aspectRatio := it.aspectRatio
-	padding := resolveRectOrZero(it.padding, area.Width)
-	border, physBorder := resolveBorder(it.border, area.Width, scale)
+	padding := resolveRectOrZero(it.padding, area.Width, effScale)
+	border, physBorder := resolveBorder(it.border, area.Width, roundScale)
 	paddingBorderSize := sumAxes(rectAdd(padding, border))
-	var boxSizingAdjustment Size[float32]
+	var boxSizingAdjustment Size[float64]
 	if it.boxSizing == ContentBox {
 		boxSizingAdjustment = paddingBorderSize
 	}
 
-	inherentSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.size, area), aspectRatio), optSize(boxSizingAdjustment))
-	minimum := resolveSize(it.minSize, area)
+	inherentSize := sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.size, area, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
+	minimum := resolveSize(it.minSize, area, effScale)
 	// Preserve the intrinsic minimum transfer for non-baseline items.
 	// Baseline contributions must use the same minima as the placed box.
 	if details == nil && !it.participatesInBaselineAlignment() {
-		minimum = maybeApplyAspectRatio(minimum, aspectRatio)
+		minimum = maybeApplyAspectRatio(minimum, aspectRatio, effScale)
 	}
 	minSize = sizeMaybeMax(sizeOr(sizeMaybeAdd(minimum, optSize(boxSizingAdjustment)), optSize(paddingBorderSize)), optSize(paddingBorderSize))
-	maxSize = sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.maxSize, area), aspectRatio), optSize(boxSizingAdjustment))
+	maxSize = sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(it.maxSize, area, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment))
 
 	horizAlign := it.justifySelf
 	if horizAlign.keyword() == AlignItemsNormal {
@@ -108,14 +108,14 @@ func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *g
 	}
 
 	// Both horizontal and vertical margins resolve against the width of the grid area.
-	margin := Rect[optF32]{
-		Left:   it.margin.Left.maybeResolve(area.Width),
-		Right:  it.margin.Right.maybeResolve(area.Width),
-		Top:    it.margin.Top.maybeResolve(area.Width),
-		Bottom: it.margin.Bottom.maybeResolve(area.Width),
+	margin := Rect[optF64]{
+		Left:   it.margin.Left.maybeResolve(area.Width, effScale),
+		Right:  it.margin.Right.maybeResolve(area.Width, effScale),
+		Top:    it.margin.Top.maybeResolve(area.Width, effScale),
+		Bottom: it.margin.Bottom.maybeResolve(area.Width, effScale),
 	}
 
-	available = Size[optF32]{
+	available = Size[optF64]{
 		Width:  area.Width.maybeSub(margin.Left).maybeSub(margin.Right).maybeMax(some(0)),
 		Height: area.Height.maybeSub(margin.Top).maybeSub(margin.Bottom).maybeMax(some(0)),
 	}
@@ -125,14 +125,14 @@ func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *g
 		w = available.Width
 	}
 
-	ar := maybeApplyAspectRatio(Size[optF32]{Width: w, Height: inherentSize.Height}, aspectRatio)
+	ar := maybeApplyAspectRatio(Size[optF64]{Width: w, Height: inherentSize.Height}, aspectRatio, effScale)
 	w, h := ar.Width, ar.Height
 
 	if h.isNone() && margin.Top.isSome() && margin.Bottom.isSome() && vertAlign.keyword() == AlignItemsStretch {
 		h = available.Height
 	}
 
-	known = sizeMaybeClamp(maybeApplyAspectRatio(Size[optF32]{Width: w, Height: h}, aspectRatio), minSize, maxSize)
+	known = sizeMaybeClamp(maybeApplyAspectRatio(Size[optF64]{Width: w, Height: h}, aspectRatio, effScale), minSize, maxSize)
 	if details != nil {
 		details.box.padding, details.box.border = padding, border
 		details.physBorder = physBorder
@@ -142,9 +142,9 @@ func (it *gridItem) gridConstraints(area Size[optF32], scale float32, details *g
 	return
 }
 
-func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF32], result *gridItemLayout) {
-	clamped, minSize, maxSize, available := it.gridConstraints(area, t.activeRoundingScale, result)
-	avail := Size[AvailableSpace]{
+func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF64], result *gridItemLayout) {
+	clamped, minSize, maxSize, available := it.gridConstraints(area, t.effScale(), t.activeRoundingScale, result)
+	avail := Size[availableSpace64]{
 		Width:  optIntoAvailableMinContent(available.Width),
 		Height: optIntoAvailableMinContent(available.Height),
 	}
@@ -160,22 +160,23 @@ func (t *Tree) alignAndPositionItem(
 	mode runMode,
 	it *gridItem,
 	order uint32,
-	gridArea Rect[float32],
+	gridArea Rect[float64],
 	direction Direction,
-) (nodeLayout, float32) {
-	containingBlockSize := Size[float32]{
+) (nodeLayout64, float64) {
+	effScale := t.effScale()
+	containingBlockSize := Size[float64]{
 		Width:  gridArea.Right - gridArea.Left,
 		Height: gridArea.Bottom - gridArea.Top,
 	}
 	style := &t.nodes[it.node].style
 	overflow := style.Overflow
-	scrollbarWidth := style.ScrollbarWidth
+	scrollbarWidth := float64(style.ScrollbarWidth) * effScale
 	itemDirection := style.Direction
 	position := style.Position
 
-	insetH := line[optF32]{
-		start: style.Inset.Left.resolveToOption(containingBlockSize.Width),
-		end:   style.Inset.Right.resolveToOption(containingBlockSize.Width),
+	insetH := line[optF64]{
+		start: style.Inset.Left.resolveToOption(containingBlockSize.Width, effScale),
+		end:   style.Inset.Right.resolveToOption(containingBlockSize.Width, effScale),
 	}
 	var result gridItemLayout
 	t.layoutGridItem(mode, it, optSize(containingBlockSize), &result)
@@ -188,14 +189,14 @@ func (t *Tree) alignAndPositionItem(
 	finalSize := box.size
 
 	x, xMargin := alignItemWithinArea(
-		line[float32]{start: gridArea.Left, end: gridArea.Right},
+		line[float64]{start: gridArea.Left, end: gridArea.Right},
 		horizAlign,
 		finalSize.Width,
 		margin.Left, margin.Right,
 		direction,
 	)
 	yWithoutRelOffset, yMargin := alignItemWithinArea(
-		line[float32]{start: gridArea.Top, end: gridArea.Bottom},
+		line[float64]{start: gridArea.Top, end: gridArea.Bottom},
 		vertAlign,
 		finalSize.Height,
 		margin.Top, margin.Bottom,
@@ -204,7 +205,7 @@ func (t *Tree) alignAndPositionItem(
 
 	x += relativeOffset(position, insetH, direction)
 
-	var scrollbarSize Size[float32]
+	var scrollbarSize Size[float64]
 	if overflow.Y == OverflowScroll {
 		scrollbarSize.Width = scrollbarWidth
 	}
@@ -212,7 +213,7 @@ func (t *Tree) alignAndPositionItem(
 		scrollbarSize.Height = scrollbarWidth
 	}
 
-	resolvedMargin := Rect[float32]{
+	resolvedMargin := Rect[float64]{
 		Left:   xMargin.start,
 		Right:  xMargin.end,
 		Top:    yMargin.start,
@@ -220,23 +221,23 @@ func (t *Tree) alignAndPositionItem(
 	}
 
 	box.order = order
-	box.location = Point[float32]{X: x, Y: yWithoutRelOffset}
+	box.location = Point[float64]{X: x, Y: yWithoutRelOffset}
 	box.scrollbarSize = scrollbarSize
 	box.margin = resolvedMargin
 	return box, result.baseline
 }
 
-func (t *Tree) placeGridItem(it *gridItem, box nodeLayout, c *gridContainerConstants, containerWidth float32, rows []gridTrack) Rect[float32] {
+func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerConstants, containerWidth float64, rows []gridTrack) Rect[float64] {
 	// Relative positioning must not affect the group's shared baseline.
 	style := &t.nodes[it.node].style
 	height := rows[it.rowIndexes.end].offset - rows[int(it.rowIndexes.start)+1].offset
-	box.location.Y += relativeOffset(style.Position, line[optF32]{
-		start: style.Inset.Top.resolveToOption(height),
-		end:   style.Inset.Bottom.resolveToOption(height),
+	box.location.Y += relativeOffset(style.Position, line[optF64]{
+		start: style.Inset.Top.resolveToOption(height, t.effScale()),
+		end:   style.Inset.Bottom.resolveToOption(height, t.effScale()),
 	}, DirectionLTR)
 	t.setUnroundedLayout(it.node, box)
 	t.setPhysBorder(it.node, it.physBorder)
-	loc := Point[float32]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
+	loc := Point[float64]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
 	if c.direction.isRTL() {
 		loc.X = containerWidth - (box.location.X + box.size.Width) - c.border.Right
 	}
@@ -245,19 +246,19 @@ func (t *Tree) placeGridItem(it *gridItem, box nodeLayout, c *gridContainerConst
 }
 
 func alignItemWithinArea(
-	gridArea line[float32],
+	gridArea line[float64],
 	alignmentStyle AlignItems,
-	resolvedSize float32,
-	marginStart, marginEnd optF32,
+	resolvedSize float64,
+	marginStart, marginEnd optF64,
 	direction Direction,
-) (float32, line[float32]) {
-	nonAutoMargin := line[float32]{
+) (float64, line[float64]) {
+	nonAutoMargin := line[float64]{
 		start: marginStart.unwrapOr(0),
 		end:   marginEnd.unwrapOr(0),
 	}
-	gridAreaSize := f32Max(gridArea.end-gridArea.start, 0)
+	gridAreaSize := f64Max(gridArea.end-gridArea.start, 0)
 	nonAutoSum := nonAutoMargin.start + nonAutoMargin.end
-	freeSpace := f32Max(gridAreaSize-resolvedSize-nonAutoSum, 0)
+	freeSpace := f64Max(gridAreaSize-resolvedSize-nonAutoSum, 0)
 
 	autoMarginCount := 0
 	if marginStart.isNone() {
@@ -266,11 +267,11 @@ func alignItemWithinArea(
 	if marginEnd.isNone() {
 		autoMarginCount++
 	}
-	var autoMarginSize float32
+	var autoMarginSize float64
 	if autoMarginCount > 0 {
-		autoMarginSize = freeSpace / float32(autoMarginCount)
+		autoMarginSize = freeSpace / float64(autoMarginCount)
 	}
-	resolvedMargin := line[float32]{
+	resolvedMargin := line[float64]{
 		start: marginStart.unwrapOr(autoMarginSize),
 		end:   marginEnd.unwrapOr(autoMarginSize),
 	}
@@ -278,7 +279,7 @@ func alignItemWithinArea(
 	overflows := resolvedSize+nonAutoSum > gridAreaSize
 	keyword := resolveSelfAlignmentSafety(alignmentStyle, overflows)
 
-	var alignmentOffset float32
+	var alignmentOffset float64
 	switch keyword {
 	case AlignItemsStart, AlignItemsFlexStart, AlignItemsBaseline, AlignItemsStretch:
 		if direction.isRTL() {
@@ -301,7 +302,7 @@ func alignItemWithinArea(
 	return gridArea.start + alignmentOffset, resolvedMargin
 }
 
-func relativeOffset(position Position, inset line[optF32], direction Direction) float32 {
+func relativeOffset(position Position, inset line[optF64], direction Direction) float64 {
 	if position != PositionRelative {
 		return 0
 	}

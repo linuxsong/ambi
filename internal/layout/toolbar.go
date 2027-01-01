@@ -1,6 +1,6 @@
 package layout
 
-const toolbarFitEpsilon float32 = 1e-3
+const toolbarFitEpsilon float64 = 1e-3
 
 type toolbarBudgetKind uint8
 
@@ -16,7 +16,7 @@ const (
 func (t *Tree) partitionToolbarItems(
 	node NodeID,
 	constants *algoConstants,
-	availableSpace Size[AvailableSpace],
+	availableSpace Size[availableSpace64],
 	items []flexItem,
 	mode runMode,
 ) ([]flexItem, []NodeID) {
@@ -27,6 +27,7 @@ func (t *Tree) partitionToolbarItems(
 	dir := constants.dir
 	gap := constants.gap.main(dir)
 	alwaysShowOverflow := t.nodes[node].style.ToolbarAlwaysShowOverflow
+	eps := toolbarFitEpsilon * t.effScale()
 
 	var collCount, overflowCount int
 	hasNegSpan := gap < 0
@@ -69,7 +70,7 @@ func (t *Tree) partitionToolbarItems(
 	case toolbarBudgetDefinite:
 		showMoreAll := hasOverflow && alwaysShowOverflow
 		resolveToolbarKeep(items, nil, -1, showMoreAll, keep)
-		if collCount > 0 && measureToolbarKeptMain(items, keep, dir, gap) > limit+toolbarFitEpsilon {
+		if collCount > 0 && measureToolbarKeptMain(items, keep, dir, gap) > limit+eps {
 			order := t.getToolbarOrder(collCount)
 			defer t.putToolbarOrder(order)
 			oi := 0
@@ -87,7 +88,7 @@ func (t *Tree) partitionToolbarItems(
 				for lo <= hi {
 					mid := lo + (hi-lo)/2
 					resolveToolbarKeep(items, order, mid, hasOverflow, keep)
-					if measureToolbarKeptMain(items, keep, dir, gap) <= limit+toolbarFitEpsilon {
+					if measureToolbarKeptMain(items, keep, dir, gap) <= limit+eps {
 						best = mid
 						lo = mid + 1
 					} else {
@@ -97,7 +98,7 @@ func (t *Tree) partitionToolbarItems(
 			} else {
 				for k := collCount - 1; k >= 0; k-- {
 					resolveToolbarKeep(items, order, k, hasOverflow, keep)
-					if measureToolbarKeptMain(items, keep, dir, gap) <= limit+toolbarFitEpsilon {
+					if measureToolbarKeptMain(items, keep, dir, gap) <= limit+eps {
 						best = k
 						break
 					}
@@ -131,41 +132,41 @@ func (t *Tree) partitionToolbarItems(
 	return items[:kept], collapsedNodes
 }
 
-func resolveToolbarBudget(constants *algoConstants, availableSpace Size[AvailableSpace]) (toolbarBudgetKind, float32) {
+func resolveToolbarBudget(constants *algoConstants, availableSpace Size[availableSpace64]) (toolbarBudgetKind, float64) {
 	dir := constants.dir
 	if inner := constants.nodeInnerSize.main(dir); inner.isSome() {
-		return toolbarBudgetDefinite, f32Max(float32(inner), 0)
+		return toolbarBudgetDefinite, f64Max(float64(inner), 0)
 	}
 
 	minInner, maxInner := constants.innerMainLimits()
 	avail := availableSpace.main(dir)
 	switch avail.Kind {
 	case AvailableMinContent:
-		if minInner.isSome() && float32(minInner) > 0 {
-			return toolbarBudgetDefinite, float32(minInner)
+		if minInner.isSome() && float64(minInner) > 0 {
+			return toolbarBudgetDefinite, float64(minInner)
 		}
 		return toolbarBudgetMin, 0
 	case AvailableMaxContent:
-		if !maxInner.isSome() || !isFinite(float32(maxInner)) {
+		if !maxInner.isSome() || !isFinite64(float64(maxInner)) {
 			return toolbarBudgetMax, 0
 		}
-		limit := float32(maxInner)
+		limit := float64(maxInner)
 		if minInner.isSome() {
-			limit = f32Max(limit, float32(minInner))
+			limit = f64Max(limit, float64(minInner))
 		}
-		return toolbarBudgetDefinite, f32Max(limit, 0)
+		return toolbarBudgetDefinite, f64Max(limit, 0)
 	default: // AvailableDefinite
-		limit := f32Max(avail.Value, 0)
-		if !isFinite(limit) {
+		limit := f64Max(avail.Value, 0)
+		if !isFinite64(limit) {
 			return toolbarBudgetMax, 0
 		}
 		if maxInner.isSome() {
-			limit = f32Min(limit, float32(maxInner))
+			limit = f64Min(limit, float64(maxInner))
 		}
 		if minInner.isSome() {
-			limit = f32Max(limit, float32(minInner))
+			limit = f64Max(limit, float64(minInner))
 		}
-		return toolbarBudgetDefinite, f32Max(limit, 0)
+		return toolbarBudgetDefinite, f64Max(limit, 0)
 	}
 }
 
@@ -228,8 +229,8 @@ func resolveToolbarKeep(items []flexItem, order []int, keepCount int, showOverfl
 	}
 }
 
-func measureToolbarKeptMain(items []flexItem, keep []bool, dir FlexDirection, gap float32) float32 {
-	var total float32
+func measureToolbarKeptMain(items []flexItem, keep []bool, dir FlexDirection, gap float64) float64 {
+	var total float64
 	keptCount := 0
 	for i := range items {
 		if !keep[i] {
@@ -241,12 +242,12 @@ func measureToolbarKeptMain(items []flexItem, keep []bool, dir FlexDirection, ga
 	return total + sumAxisGaps(gap, keptCount)
 }
 
-func measureToolbarLinesMain(lines []flexLine, dir FlexDirection, gap float32) float32 {
+func measureToolbarLinesMain(lines []flexLine, dir FlexDirection, gap float64) float64 {
 	if len(lines) == 0 {
 		return 0
 	}
 	items := lines[0].items
-	var total float32
+	var total float64
 	for i := range items {
 		total += items[i].hypotheticalOuterSize.main(dir)
 	}

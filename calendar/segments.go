@@ -543,6 +543,9 @@ func (e *segmentEngine) setPart(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	}
 	state.draft.set(part, number)
 	next := e.evaluate(cx, cfg, state, false)
+	if next.invalid {
+		return false
+	}
 	e.save(next)
 	return true
 }

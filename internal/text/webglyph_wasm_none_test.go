@@ -44,6 +44,7 @@ func TestWebGlyphNoGoFontSafe(t *testing.T) {
 		Style:         webglyph.Style{SizePx: 16},
 		Text:          "😀",
 		ClusterStarts: []uint32{0},
+		ColorMode:     webglyph.ColorModeColor,
 	})
 	if cRes.Status != webglyph.StatusReady || cEntry.Face == 0 || cEntry.Face == mEntry.Face || !cEntry.Color {
 		t.Fatalf("color resolve = (%+v, %+v)", cEntry, cRes)

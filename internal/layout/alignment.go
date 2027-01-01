@@ -203,9 +203,9 @@ func (a AlignContent) reversed() AlignContent {
 // baseline alignment, given the baseline it reported, its border-box height
 // and its vertical overflow. Scroll containers clamp their baseline to their
 // border box and synthesize one from the bottom edge if they have none.
-func childFirstBaseline(firstBaseline optF32, height float32, overflowY Overflow) optF32 {
+func childFirstBaseline(firstBaseline optF64, height float64, overflowY Overflow) optF64 {
 	if overflowY.isScrollContainer() {
-		return some(f32Max(f32Min(firstBaseline.unwrapOr(height), height), 0))
+		return some(f64Max(f64Min(firstBaseline.unwrapOr(height), height), 0))
 	}
 	return firstBaseline
 }
@@ -223,7 +223,7 @@ func resolveSelfAlignmentSafety(alignment AlignItems, overflows bool) AlignItems
 // distribution value and returns the bare keyword to use. Normal must have
 // been resolved by the caller (it is otherwise treated as stretch).
 // See https://github.com/w3c/csswg-drafts/issues/10154.
-func applyAlignmentFallback(freeSpace float32, numItems int, alignmentMode AlignContent) AlignContent {
+func applyAlignmentFallback(freeSpace float64, numItems int, alignmentMode AlignContent) AlignContent {
 	keyword := alignmentMode.keyword()
 	if keyword == AlignContentNormal {
 		keyword = AlignContentStretch
@@ -250,7 +250,7 @@ func applyAlignmentFallback(freeSpace float32, numItems int, alignmentMode Align
 
 // computeAlignmentOffset is the generic alignment function used for both
 // align-content and justify-content.
-func computeAlignmentOffset(freeSpace float32, numItems int, gap float32, alignmentMode AlignContent, layoutIsFlexReversed bool, isFirst bool) float32 {
+func computeAlignmentOffset(freeSpace float64, numItems int, gap float64, alignmentMode AlignContent, layoutIsFlexReversed bool, isFirst bool) float64 {
 	if isFirst {
 		switch alignmentMode {
 		case AlignContentStart:
@@ -273,25 +273,25 @@ func computeAlignmentOffset(freeSpace float32, numItems int, gap float32, alignm
 			return 0
 		case AlignContentSpaceAround:
 			if freeSpace >= 0 {
-				return (freeSpace / float32(numItems)) / 2
+				return (freeSpace / float64(numItems)) / 2
 			}
 			return freeSpace / 2
 		case AlignContentSpaceEvenly:
 			if freeSpace >= 0 {
-				return freeSpace / float32(numItems+1)
+				return freeSpace / float64(numItems+1)
 			}
 			return freeSpace / 2
 		}
 		return 0
 	}
-	freeSpace = f32Max(freeSpace, 0)
+	freeSpace = f64Max(freeSpace, 0)
 	switch alignmentMode {
 	case AlignContentSpaceBetween:
-		return gap + freeSpace/float32(numItems-1)
+		return gap + freeSpace/float64(numItems-1)
 	case AlignContentSpaceAround:
-		return gap + freeSpace/float32(numItems)
+		return gap + freeSpace/float64(numItems)
 	case AlignContentSpaceEvenly:
-		return gap + freeSpace/float32(numItems+1)
+		return gap + freeSpace/float64(numItems+1)
 	}
 	return gap
 }

@@ -30,12 +30,12 @@ func TestGridStyleValidation(t *testing.T) {
 	s.GridTemplateColumns = NewGridTemplateTracks(
 		GridTemplateSingle(TrackLength(80)),
 		GridTemplateRepeat(RepeatAutoFill(), TrackMinMax(MinTrackLengthFunc(120), MaxTrackFlexFunc(1))),
-		GridTemplateRepeat(RepeatCount(2), TrackFitContentPercent(0.4)),
+		GridTemplateRepeat(RepeatCount(2), TrackFitContentPercent(40)),
 	)
 	s.GridTemplateRows = NewGridTemplateTracks(
 		GridTemplateSingle(TrackMinContent()),
 		GridTemplateSingle(TrackMaxContent()),
-		GridTemplateSingle(TrackPercent(0.25)),
+		GridTemplateSingle(TrackPercent(25)),
 	)
 	s.GridAutoColumns = NewGridAutoTracks(TrackAuto(), TrackFlex(1))
 	s.GridAutoRows = NewGridAutoTracks(TrackFitContentLength(100))
@@ -242,8 +242,8 @@ func TestGridSteadyStateAllocs(t *testing.T) {
 	allocs100 := measure(100)
 	allocs500 := measure(500)
 	t.Logf("steady-state grid allocs/op: 100 rows = %.1f, 500 rows = %.1f", allocs100, allocs500)
-	if allocs500 > allocs100+2 {
-		t.Fatalf("steady-state grid allocs grew with row count: 100 rows=%.1f, 500 rows=%.1f", allocs100, allocs500)
+	if allocs100 != 0 || allocs500 != 0 {
+		t.Fatalf("steady-state grid Compute allocated: 100 rows=%.1f, 500 rows=%.1f, want 0", allocs100, allocs500)
 	}
 }
 
@@ -267,7 +267,7 @@ func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
 			sizingMode:      sizingModeInherentSize,
 			knownDimensions: sizeNone,
 			parentSize:      sizeNone,
-			availableSpace:  maxContentSize,
+			availableSpace:  maxContentSize64,
 		}
 		perfIn := base
 		perfIn.runMode = runModePerformLayout
@@ -302,7 +302,7 @@ func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
 		tree := NewTree()
 		rootStyle := DefaultStyle()
 		rootStyle.Display = DisplayGrid
-		rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(0.5)))
+		rootStyle.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(50)))
 		rootStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackAuto()))
 
 		child := tree.NewLeaf(DefaultStyle(), MeasureFunc(func(known Size[float32], avail Size[AvailableSpace]) Size[float32] {
@@ -317,7 +317,7 @@ func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
 			sizingMode:      sizingModeInherentSize,
 			knownDimensions: sizeNone,
 			parentSize:      sizeNone,
-			availableSpace:  maxContentSize,
+			availableSpace:  maxContentSize64,
 		}
 		perfIn := base
 		perfIn.runMode = runModePerformLayout

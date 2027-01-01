@@ -22,6 +22,7 @@ const (
 	mtlPixelFormatR8Unorm     uint64 = 10
 	mtlPixelFormatRGBA8Unorm  uint64 = 70
 	mtlPixelFormatBGRA8Unorm  uint64 = 80
+	mtlPixelFormatRGBA16Float uint64 = 115
 	mtlPixelFormatRGBA32Float uint64 = 125
 
 	mtlTextureUsageShaderRead   uint64 = 1
@@ -996,6 +997,8 @@ func toMetalPixelFormat(f webgpu.TextureFormat) (mtlFmt, bpp uint64, ok bool) {
 		return mtlPixelFormatRGBA8Unorm, 4, true
 	case webgpu.TextureFormatBGRA8Unorm:
 		return mtlPixelFormatBGRA8Unorm, 4, true
+	case webgpu.TextureFormatRGBA16Float:
+		return mtlPixelFormatRGBA16Float, 8, true
 	case webgpu.TextureFormatRGBA32Float:
 		return mtlPixelFormatRGBA32Float, 16, true
 	default:

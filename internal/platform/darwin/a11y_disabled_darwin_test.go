@@ -243,3 +243,84 @@ func TestGUIAccessibilityDisabledAndCompat(t *testing.T) {
 		})
 	}
 }
+
+func TestAccessibilitySemanticDisabledFocusDarwin(t *testing.T) {
+	if err := loadRuntime(); err != nil {
+		t.Fatalf("loadRuntime: %v", err)
+	}
+
+	semNode := &platform.AXNode{ID: "sem", Role: "button", Disabled: true, Actions: []string{"focus"}, Checked: -1}
+	fp := axActionTarget{
+		id:       semNode.ID,
+		role:     semNode.Role,
+		disabled: true,
+		actions:  []string{"focus"},
+	}
+	if !sameAXActionTarget(fp, semNode, "focus") {
+		t.Fatal("sameAXActionTarget(focus) must accept unchanged semantically disabled focus target")
+	}
+	if sameAXActionTarget(fp, semNode, "press") {
+		t.Fatal("sameAXActionTarget(press) must reject Disabled target")
+	}
+	lostFocus := *semNode
+	lostFocus.Actions = nil
+	if sameAXActionTarget(fp, &lostFocus, "focus") {
+		t.Fatal("sameAXActionTarget(focus) must reject target that lost focus action")
+	}
+	flipped := *semNode
+	flipped.Disabled = false
+	if sameAXActionTarget(fp, &flipped, "focus") {
+		t.Fatal("sameAXActionTarget(focus) must reject Disabled flip")
+	}
+
+	onAnyMain(t, func() {
+		a := &app{}
+		w := &window{app: a, h: &recorder{}, ready: true}
+		fakeEl := objc.ID(0x10000cafe)
+		w.ax.active = true
+		w.ax.nodes = map[axKey]*axInfo{
+			{id: "sem"}: {el: fakeEl, elemID: 42, node: semNode},
+		}
+		target := axActionTarget{
+			key:      axKey{id: "sem"},
+			el:       fakeEl,
+			elemID:   42,
+			id:       "sem",
+			role:     "button",
+			disabled: true,
+			actions:  []string{"focus"},
+		}
+		if _, ok := w.axLiveNode(target, "focus"); !ok {
+			mainFail("axLiveNode(focus) rejected semantically disabled focusable target")
+		}
+		if _, ok := w.axLiveNode(target, "press"); ok {
+			mainFail("axLiveNode(press) accepted Disabled target")
+		}
+
+		axRegistry.Lock()
+		axRegistry.m[fakeEl] = axRecord{win: w, disabled: true, focus: true, target: target}
+		axRegistry.Unlock()
+		defer func() {
+			axRegistry.Lock()
+			delete(axRegistry.m, fakeEl)
+			axRegistry.Unlock()
+		}()
+		queueLen := func() int {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			return len(a.queue)
+		}
+		prevPosted := queueLen()
+		axSetFocused(fakeEl, 0, true)
+		if got := queueLen(); got != prevPosted+1 {
+			mainFatalf("axSetFocused(disabled+focus) posted %d callbacks, want %d", got, prevPosted+1)
+		}
+		axRegistry.Lock()
+		axRegistry.m[fakeEl] = axRecord{win: w, disabled: true, focus: false, target: target}
+		axRegistry.Unlock()
+		axSetFocused(fakeEl, 0, true)
+		if got := queueLen(); got != prevPosted+1 {
+			mainFatalf("axSetFocused(disabled+no-focus) unexpectedly posted callback: got %d want %d", got, prevPosted+1)
+		}
+	})
+}

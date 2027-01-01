@@ -57,6 +57,7 @@ const FORMAT_R8UNORM = 1;
 const FORMAT_RGBA8UNORM = 2;
 const FORMAT_BGRA8UNORM = 3;
 const FORMAT_RGBA32FLOAT = 4;
+const FORMAT_RGBA16FLOAT = 5;
 
 const ALPHA_MODE_OPAQUE = 1;
 const COLOR_SPACE_SRGB = 0;
@@ -74,6 +75,7 @@ const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_VERTEX = 0x0020;
 const BUFFER_USAGE_UNIFORM = 0x0040;
 const BUFFER_USAGE_STORAGE = 0x0080;
+const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
 const ADAPTER_TYPE_OTHER = 0;
 
@@ -112,6 +114,8 @@ function formatBytesPerPixel(format) {
       return 4;
     case FORMAT_RGBA32FLOAT:
       return 16;
+    case FORMAT_RGBA16FLOAT:
+      return 8;
     default:
       throw new Error(`unsupported texture format code: ${format}`);
   }
@@ -126,6 +130,8 @@ function glTextureFormatSpec(gl, format) {
       return { internalFormat: gl.RGBA8, format: gl.RGBA, type: gl.UNSIGNED_BYTE, bpp: 4 };
     case FORMAT_RGBA32FLOAT:
       return { internalFormat: gl.RGBA32F, format: gl.RGBA, type: gl.FLOAT, bpp: 16 };
+    case FORMAT_RGBA16FLOAT:
+      return { internalFormat: gl.RGBA16F, format: gl.RGBA, type: gl.HALF_FLOAT, bpp: 8 };
     default:
       throw new Error(`unsupported texture format code: ${format}`);
   }
@@ -272,6 +278,54 @@ function validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStr
   }
 }
 
+function f32ToF16(bits) {
+  const sign = (bits >>> 16) & 0x8000;
+  const exponent = (bits >>> 23) & 0xff;
+  const mantissa = bits & 0x7fffff;
+  if (exponent === 0xff) {
+    if (mantissa === 0) return sign | 0x7c00;
+    const payload = mantissa >>> 13;
+    return sign | 0x7c00 | (payload === 0 ? 1 : payload);
+  }
+
+  const unbiasedExponent = exponent === 0 ? -126 : exponent - 127;
+  if (unbiasedExponent > 15) return sign | 0x7c00;
+  if (unbiasedExponent < -26) return sign;
+  const significand = exponent === 0 ? mantissa : mantissa | 0x800000;
+  if (unbiasedExponent < -14) {
+    const shift = -1 - unbiasedExponent;
+    let half = significand >> shift;
+    const remainder = significand - (half << shift);
+    const halfway = 1 << (shift - 1);
+    if (remainder > halfway || (remainder === halfway && (half & 1) !== 0)) half += 1;
+    return sign | half;
+  }
+
+  let halfExponent = unbiasedExponent + 15;
+  let halfMantissa = mantissa >>> 13;
+  const remainder = mantissa & 0x1fff;
+  if (remainder > 0x1000 || (remainder === 0x1000 && (halfMantissa & 1) !== 0)) {
+    halfMantissa += 1;
+    if (halfMantissa === 0x400) {
+      halfMantissa = 0;
+      halfExponent += 1;
+    }
+  }
+  if (halfExponent >= 31) return sign | 0x7c00;
+  return sign | (halfExponent << 10) | halfMantissa;
+}
+
+function copyRGBA16FloatPixels(source, sourceOffset, destination, destinationOffset, pixelCount) {
+  const output = new DataView(destination.buffer, destination.byteOffset, destination.byteLength);
+  const sourceBits = new Uint32Array(source.buffer, source.byteOffset, source.length);
+  for (let i = 0; i < pixelCount; i += 1) {
+    for (let channel = 0; channel < 4; channel += 1) {
+      const half = f32ToF16(sourceBits[sourceOffset + i * 4 + channel]);
+      output.setUint16(destinationOffset + i * 8 + channel * 2, half, true);
+    }
+  }
+}
+
 class CmdReader {
   constructor(dv, u8, start, end) {
     this.dv = dv;
@@ -355,6 +409,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   let restoreCleanup = null;
   let maxTexDim = 4096;
   let uboAlign = 256;
+  let hasColorBufferFloat16 = false;
 
   let jsSubmittedSeq = 0;
   let completedSeq = 0;
@@ -1198,6 +1253,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     if (tex.format === FORMAT_RGBA32FLOAT) {
       throw new Error("webgl2: rgba32float textures cannot be attached to framebuffers");
     }
+    if (tex.format === FORMAT_RGBA16FLOAT && !hasColorBufferFloat16) {
+      throw new Error("webgl2: rgba16float framebuffer requires a color-buffer-float extension");
+    }
     if (tex.fbo) return tex.fbo;
     const fbo = gl.createFramebuffer();
     try {
@@ -1283,6 +1341,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     openReqID = 0;
     const cleanup = restoreCleanup;
     restoreCleanup = null;
+    hasColorBufferFloat16 = false;
     if (cleanup) safeCall(cleanup);
 
     const ctx = gl;
@@ -1630,6 +1689,22 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         }
         uploadView = new Float32Array(scratch, 0, tightTotal / 4);
       }
+    } else if (tex.format === FORMAT_RGBA16FLOAT) {
+      const absOff = data.byteOffset + lOff;
+      if ((h === 1 || effBpr === tightRow) && (absOff & 1) === 0) {
+        uploadView = new Uint16Array(data.buffer, absOff, tightTotal / 2);
+      } else if (effBpr % spec.bpp === 0 && effBpr / spec.bpp <= 0x7fffffff && (absOff & 1) === 0) {
+        rowLength = effBpr / spec.bpp;
+        uploadView = new Uint16Array(data.buffer, absOff, needBytes / 2);
+      } else {
+        const scratch = ensureUploadScratch(tightTotal);
+        const dstBytes = new Uint8Array(scratch, 0, tightTotal);
+        for (let row = 0; row < h; row += 1) {
+          const s = lOff + row * effBpr;
+          dstBytes.set(data.subarray(s, s + tightRow), row * tightRow);
+        }
+        uploadView = new Uint16Array(scratch, 0, tightTotal / 2);
+      }
     } else if (h === 1 || effBpr === tightRow) {
       uploadView = data.subarray(lOff, lOff + tightTotal);
     } else if (effBpr % spec.bpp === 0 && effBpr / spec.bpp <= 0x7fffffff) {
@@ -1783,6 +1858,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       throw new Error(`webgl2: unknown pipeline program key ${key}`);
     }
     validatePipelineMetadata(meta, layoutEntry, format, srcFactor, arrayStride, attributes);
+    if (format === FORMAT_RGBA16FLOAT && !hasColorBufferFloat16) {
+      throw new Error("webgl2: rgba16float pipeline requires a color-buffer-float extension");
+    }
     const glSrcFactor = glBlendFactor(gl, srcFactor);
 
     let programHost = programCache.get(key);
@@ -1851,6 +1929,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         const label = r.str();
         if (depth !== 1 || width === 0 || height === 0 || width > maxTexDim || height > maxTexDim) {
           throw new RangeError(`invalid texture extent ${width}x${height}x${depth}`);
+        }
+        if (format === FORMAT_RGBA16FLOAT && (usage & TEXTURE_USAGE_RENDER_ATTACHMENT) !== 0 && !hasColorBufferFloat16) {
+          throw new Error("webgl2: rgba16float texture requires EXT_color_buffer_float or EXT_color_buffer_half_float");
         }
         const spec = glTextureFormatSpec(gl, format);
         const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
@@ -2091,12 +2172,18 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
 
     const readFB = srcTarget.kind === "offscreen" ? ensureTextureFBO(srcTarget.tex) : null;
     const srcY = srcTarget.kind === "default" ? srcTarget.height - (op.sy + op.h) : op.sy;
-    const scratchBytes = op.w * op.h * 4;
+    const isRGBA16Float = srcTarget.format === FORMAT_RGBA16FLOAT;
+    const scratchBytes = op.w * op.h * (isRGBA16Float ? 16 : 4);
     const scratch = ensureReadbackScratch(scratchBytes).subarray(0, scratchBytes);
     try {
       setReadFramebuffer(readFB);
       setPackAlignment(1);
-      gl.readPixels(op.sx, srcY, op.w, op.h, gl.RGBA, gl.UNSIGNED_BYTE, scratch);
+      if (isRGBA16Float) {
+        const floatPixels = new Float32Array(scratch.buffer, scratch.byteOffset, op.w * op.h * 4);
+        gl.readPixels(op.sx, srcY, op.w, op.h, gl.RGBA, gl.FLOAT, floatPixels);
+      } else {
+        gl.readPixels(op.sx, srcY, op.w, op.h, gl.RGBA, gl.UNSIGNED_BYTE, scratch);
+      }
     } finally {
       safeCall(() => setReadFramebuffer(null));
     }
@@ -2109,7 +2196,10 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       const srcRow = isDefault ? (op.h - 1 - row) : row;
       const srcOff = srcRow * op.w * 4;
       const dstOff = op.lOff + row * op.effBpr;
-      if (srcTarget.format === FORMAT_RGBA8UNORM) {
+      if (isRGBA16Float) {
+        const floatPixels = new Float32Array(scratch.buffer, scratch.byteOffset, op.w * op.h * 4);
+        copyRGBA16FloatPixels(floatPixels, srcOff, dst.cpuData, dstOff, op.w);
+      } else if (srcTarget.format === FORMAT_RGBA8UNORM) {
         dst.cpuData.set(scratch.subarray(srcOff, srcOff + op.w * 4), dstOff);
       } else if (srcTarget.format === FORMAT_BGRA8UNORM) {
         copyPixelsBGRA8Swap(scratch, srcOff, dst.cpuData, dstOff, op.w);
@@ -2677,6 +2767,11 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     } catch {
       parallelCompileExt = null;
     }
+    try {
+      hasColorBufferFloat16 = Boolean(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float"));
+    } catch {
+      hasColorBufferFloat16 = false;
+    }
     drainGLErrors();
     if (!ensureGLAliveOrMarkLost()) {
       flushPendingEvents(gen);
@@ -2710,6 +2805,7 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         software,
         preferredFormat: "rgba8unorm",
         backend: "webgl2",
+        rgba16FloatSupported: hasColorBufferFloat16,
       });
     });
   }

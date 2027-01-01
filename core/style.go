@@ -1120,9 +1120,9 @@ func finiteOr(v, fallback float32) float32 {
 }
 
 func sanitizePercent(p float32) length {
-	return percent(normFiniteZero(p) / 100)
+	return percent(normFiniteZero(p))
 }
 
 func sanitizeNonNegPercent(p float32) length {
-	return percent(sanitizeNonNegative(p) / 100)
+	return percent(sanitizeNonNegative(p))
 }

@@ -33,7 +33,7 @@ func TestSemanticsBuilderCOWEnumsAndNilSafety(t *testing.T) {
 		Checked(TriStateTrue).HasPopup(PopupMenu).Orientation(OrientationHorizontal).
 		SortDirection(SortAscending).Live(LivePolite).Selected(true).
 		Expanded(true).ClearExpanded().ActiveDescendant(nil).LiveAtomic(true).
-		Invalid(true).Required(true).ReadOnly(true).Secure(true).Busy(true).
+		Invalid(true).Required(true).ReadOnly(true).Secure(true).Busy(true).Disabled(true).
 		Modal(true).Multiselectable(true).Hidden(true).ExcludeDescendants(true).
 		PresentationalDescendants(true).
 		HeadingLevel(2).Level(1).Index(0).Count(1).RowIndex(0).ColumnIndex(0).
@@ -673,5 +673,99 @@ func TestSemanticsBuilderRelationsAndSlowPaths(t *testing.T) {
 	}
 	if err := hc.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental failed: %v", err)
+	}
+}
+
+func TestSemanticsDisabledCOWOverrideNoInheritAndIncremental(t *testing.T) {
+	t.Parallel()
+
+	// COW isolation and outer Disabled(false) override over inner Disabled(true).
+	b := NewSemantics().Role(RoleButton).Disabled(true)
+	s1 := b.Build()
+	s2 := b.Disabled(false).Build()
+	if !s1.spec.disabled || s2.spec.disabled {
+		t.Fatalf("COW violated on Disabled: s1=%v s2=%v", s1.spec.disabled, s2.spec.disabled)
+	}
+	merged := mergeSemanticsSpecs(s2.spec, s1.spec)
+	if merged.disabled {
+		t.Fatal("outer Disabled(false) must override inner Disabled(true)")
+	}
+
+	semDisabled := NewState(true)
+	physDisabled := NewState(false)
+	childRef := NewRef()
+	selfRef := NewRef()
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                260,
+		Height:               180,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			outerSem := NewSemantics().Role(RoleButton).Disabled(semDisabled.Get(cx))
+			return WithSemantics(outerSem.Build(),
+				Div().ID("self").Ref(selfRef).Disabled(physDisabled.Get(cx)).Focusable(true).
+					Style(NewStyle().Width(120).Height(60).Build()).Children(
+					WithSemantics(NewSemantics().Role(RoleButton).OnActivate(func(*Cx) {}).Build(),
+						Div().ID("child").Ref(childRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+					),
+				),
+			)
+		}),
+	})
+	defer hc.Close()
+
+	tree := hc.win.pipeline.tree
+	selfNode := tree.arena.resolve(selfRef.NodeID())
+	childNode := tree.arena.resolve(childRef.NodeID())
+	if selfNode.flags&(flagDisabled|flagOwnDisabled) != 0 {
+		t.Fatalf("semantic Disabled must not set physical flags: %#x", selfNode.flags)
+	}
+	if childNode.flags&flagDisabled != 0 || nodeSemDisabled(childNode) {
+		t.Fatalf("semantic Disabled must not inherit to child: flags=%#x semDis=%v", childNode.flags, nodeSemDisabled(childNode))
+	}
+	if !canReceiveFocus(tree, selfNode) {
+		t.Fatal("semantic Disabled node must remain focusable")
+	}
+	st := tree.sem.tree
+	selfSN, _ := st.Find("self")
+	childSN, _ := st.Find("child")
+	if !selfSN.Disabled() || !selfSN.HasAction("focus") || semNodePhysDisabled(selfSN) {
+		t.Fatalf("self sem state wrong: dis=%v focus=%v phys=%v", selfSN.Disabled(), selfSN.HasAction("focus"), semNodePhysDisabled(selfSN))
+	}
+	if childSN.Disabled() || !childSN.HasAction("activate") {
+		t.Fatalf("child sem state wrong: dis=%v activate=%v", childSN.Disabled(), childSN.HasAction("activate"))
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("frame 1 VerifyIncremental: %v", err)
+	}
+
+	// Physical Disabled overrides semantic Disabled(false) and clears focus.
+	semDisabled.Set(false)
+	physDisabled.Set(true)
+	hc.Frame()
+	selfSN, _ = hc.win.pipeline.tree.sem.tree.Find("self")
+	if !selfSN.Disabled() || selfSN.HasAction("focus") || !semNodePhysDisabled(selfSN) {
+		t.Fatalf("physical disabled state wrong: dis=%v focus=%v phys=%v", selfSN.Disabled(), selfSN.HasAction("focus"), semNodePhysDisabled(selfSN))
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("frame 2 VerifyIncremental: %v", err)
+	}
+
+	// Toggle back to semantic-only Disabled(true) and then enabled.
+	physDisabled.Set(false)
+	semDisabled.Set(true)
+	hc.Frame()
+	selfSN, _ = hc.win.pipeline.tree.sem.tree.Find("self")
+	if !selfSN.Disabled() || !selfSN.HasAction("focus") || semNodePhysDisabled(selfSN) {
+		t.Fatalf("restored sem-disabled state wrong: dis=%v focus=%v phys=%v", selfSN.Disabled(), selfSN.HasAction("focus"), semNodePhysDisabled(selfSN))
+	}
+	semDisabled.Set(false)
+	hc.Frame()
+	selfSN, _ = hc.win.pipeline.tree.sem.tree.Find("self")
+	if selfSN.Disabled() || !selfSN.HasAction("focus") || semNodePhysDisabled(selfSN) {
+		t.Fatalf("enabled state wrong: dis=%v focus=%v phys=%v", selfSN.Disabled(), selfSN.HasAction("focus"), semNodePhysDisabled(selfSN))
+	}
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("frame 4 VerifyIncremental: %v", err)
 	}
 }

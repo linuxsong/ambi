@@ -26,6 +26,8 @@ func validMonoResult() Result {
 		Height:          5,
 		BearingX:        1,
 		BearingY:        4,
+		Ascent:          12,
+		Descent:         4,
 		Advance:         12,
 		ClusterPrefixes: []float32{0, 6, 12},
 		Color:           false,
@@ -47,6 +49,9 @@ func TestValidateResult(t *testing.T) {
 		{name: "valid_mono", want: true},
 		{
 			name: "valid_color_rgba",
+			req: func(q *Request) {
+				q.ColorMode = ColorModeColor
+			},
 			res: func(r *Result) {
 				r.Color = true
 				r.Pixels = make([]byte, 4*5*4)
@@ -136,6 +141,10 @@ func TestValidateResult(t *testing.T) {
 			req:  func(q *Request) { q.Style.DPR = -1 },
 		},
 		{
+			name: "reject_unknown_color_mode",
+			req:  func(q *Request) { q.ColorMode = ColorMode(2) },
+		},
+		{
 			name: "reject_nan_dpr",
 			req:  func(q *Request) { q.Style.DPR = nan },
 		},
@@ -185,10 +194,53 @@ func TestValidateResult(t *testing.T) {
 		},
 		{
 			name: "reject_color_pixel_length_mismatch",
+			req:  func(q *Request) { q.ColorMode = ColorModeColor },
 			res: func(r *Result) {
 				r.Color = true
 				r.Pixels = make([]byte, 4*5)
 			},
+		},
+		{
+			name: "reject_mono_color_channel_mismatch",
+			res: func(r *Result) {
+				r.Color = true
+				r.Pixels = make([]byte, 4*5*4)
+			},
+		},
+		{
+			name: "reject_color_mono_channel_mismatch",
+			req:  func(q *Request) { q.ColorMode = ColorModeColor },
+		},
+		{
+			name: "reject_nan_ascent",
+			res:  func(r *Result) { r.Ascent = nan },
+		},
+		{
+			name: "reject_inf_descent",
+			res:  func(r *Result) { r.Descent = negInf },
+		},
+		{
+			name: "reject_negative_ascent",
+			res:  func(r *Result) { r.Ascent = -1 },
+		},
+		{
+			name: "reject_negative_descent",
+			res:  func(r *Result) { r.Descent = -1 },
+		},
+		{
+			name: "reject_zero_font_metrics",
+			res: func(r *Result) {
+				r.Ascent = 0
+				r.Descent = 0
+			},
+		},
+		{
+			name: "reject_ascent_over_max_coord",
+			res:  func(r *Result) { r.Ascent = MaxCoordPx + 1 },
+		},
+		{
+			name: "reject_descent_over_max_coord",
+			res:  func(r *Result) { r.Descent = MaxCoordPx + 1 },
 		},
 		{
 			name: "reject_nan_bearing_x",

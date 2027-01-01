@@ -95,6 +95,7 @@ var layoutConstants = []constantSpec{
 	{"formatRGBA8Unorm", "WGPUTextureFormat_RGBA8Unorm"},
 	{"formatBGRA8Unorm", "WGPUTextureFormat_BGRA8Unorm"},
 	{"formatRGBA32Float", "WGPUTextureFormat_RGBA32Float"},
+	{"formatRGBA16Float", "WGPUTextureFormat_RGBA16Float"},
 	{"textureUsageCopySrc", "WGPUTextureUsage_CopySrc"},
 	{"textureUsageCopyDst", "WGPUTextureUsage_CopyDst"},
 	{"textureUsageTextureBinding", "WGPUTextureUsage_TextureBinding"},

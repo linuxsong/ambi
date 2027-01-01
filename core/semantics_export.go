@@ -291,6 +291,9 @@ func semanticActionAllowed(t *treeStore, n *RenderNode, op semActionMask) bool {
 	if n == nil || op == 0 || n.flags&(flagDead|flagHidden|flagDisabled) != 0 || nodeBlockedByOverlay(t, n) {
 		return false
 	}
+	if nodeSemDisabled(n) && op&(semActFocus|semActFocusEligible) == 0 {
+		return false
+	}
 	if op&(semActFocus|semActFocusEligible) != 0 && n.flags&flagFocusExcluded != 0 {
 		return false
 	}
@@ -442,6 +445,7 @@ const (
 	semAgentMetaHasOnExpand      uint8 = 1 << 1
 	semAgentMetaActivateCapShift       = 2
 	semAgentMetaActivateCapMask  uint8 = 0x3 << semAgentMetaActivateCapShift
+	semAgentMetaPhysDisabled     uint8 = 1 << 4
 )
 
 func packSemAgentMeta(n *RenderNode, spec *semanticsSpec, anc semAncCtx) uint8 {
@@ -451,6 +455,9 @@ func packSemAgentMeta(n *RenderNode, spec *semanticsSpec, anc semAncCtx) uint8 {
 	}
 	if spec != nil && spec.onExpand != nil {
 		meta |= semAgentMetaHasOnExpand
+	}
+	if n.flags&flagDisabled != 0 {
+		meta |= semAgentMetaPhysDisabled
 	}
 	meta |= (nodeActivateCap(n) & 0x3) << semAgentMetaActivateCapShift
 	return meta
@@ -711,7 +718,8 @@ func (s SemNode) Level() int {
 	return s.n.rare.level
 }
 
-// Disabled reports whether s is disabled.
+// Disabled reports the combined physical OR semantic disabled state of s.
+// Focusability is signaled solely by HasAction("focus").
 func (s SemNode) Disabled() bool { return s.n != nil && s.n.flags&semFlagDisabled != 0 }
 
 // ReadOnly reports whether s is read-only.
@@ -1584,6 +1592,11 @@ func nodeSemSpec(n *RenderNode) *semanticsSpec {
 func nodeSemHidden(n *RenderNode) bool {
 	sp := nodeSemSpec(n)
 	return sp != nil && sp.hidden
+}
+
+func nodeSemDisabled(n *RenderNode) bool {
+	sp := nodeSemSpec(n)
+	return sp != nil && sp.disabled
 }
 
 func nodeSemExcludeDescendants(n *RenderNode) bool {
@@ -2725,7 +2738,7 @@ func buildSemNode(t *treeStore, n *RenderNode, semID string, expRole SemanticRol
 }
 
 func applySemNodeBaseFlags(sn *semNode, n *RenderNode, spec *semanticsSpec) {
-	if n.flags&flagDisabled != 0 {
+	if n.flags&flagDisabled != 0 || (spec != nil && spec.disabled) {
 		sn.flags |= semFlagDisabled
 	}
 	if n.flags&flagHasFocus != 0 {
@@ -2797,7 +2810,7 @@ func appendValidNamedActionMetas(dst []*actionMeta, handlers []ActionHandler) []
 }
 
 func applySemNodeNamedActions(sn *semNode, n *RenderNode, anc semAncCtx) {
-	if anc.blockedByOverlay || n.flags&flagDisabled != 0 || n.cold == nil || n.cold.interact == nil {
+	if anc.blockedByOverlay || n.flags&flagDisabled != 0 || nodeSemDisabled(n) || n.cold == nil || n.cold.interact == nil {
 		return
 	}
 	ic := n.cold.interact

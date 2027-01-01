@@ -321,7 +321,12 @@ func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 		q.settle(slot.seq, false)
 		return
 	}
-	node := a.liveActionNode(slot.req)
+	var node *platform.AXNode
+	if slot.req.kind == writeGrabFocus {
+		node = a.liveFocusNode(slot.req)
+	} else {
+		node = a.liveActionNode(slot.req)
+	}
 	if node == nil {
 		q.settle(slot.seq, false)
 		return
@@ -382,7 +387,7 @@ func (a *WindowAdapter) executeWriteSlot(q *epochWriteQueue, slot *writeSlot) {
 	}
 }
 
-func (a *WindowAdapter) liveNodeByIdentity(rawID string, nodeID, incarnation uint64, fp actionFingerprint) *platform.AXNode {
+func (a *WindowAdapter) liveNodeByIdentity(rawID string, nodeID, incarnation uint64, fp actionFingerprint, focus bool) *platform.AXNode {
 	if rawID == "" {
 		return nil
 	}
@@ -391,18 +396,26 @@ func (a *WindowAdapter) liveNodeByIdentity(rawID string, nodeID, incarnation uin
 		return nil
 	}
 	node := findUniqueAXNodeByID(a.root, rawID)
-	if !fp.matches(node) {
+	matched := fp.matches(node)
+	if focus {
+		matched = fp.matchesFocus(node)
+	}
+	if !matched {
 		return nil
 	}
 	return node
 }
 
 func (a *WindowAdapter) liveActionNode(req writeRequest) *platform.AXNode {
-	return a.liveNodeByIdentity(req.actionNodeID, req.nodeID, req.incarnation, req.fp)
+	return a.liveNodeByIdentity(req.actionNodeID, req.nodeID, req.incarnation, req.fp, false)
+}
+
+func (a *WindowAdapter) liveFocusNode(req writeRequest) *platform.AXNode {
+	return a.liveNodeByIdentity(req.actionNodeID, req.nodeID, req.incarnation, req.fp, true)
 }
 
 func (a *WindowAdapter) liveTargetNode(req writeRequest) *platform.AXNode {
-	return a.liveNodeByIdentity(req.targetActionID, req.targetNodeID, req.targetIncarnation, req.targetFP)
+	return a.liveNodeByIdentity(req.targetActionID, req.targetNodeID, req.targetIncarnation, req.targetFP, false)
 }
 
 func isContainerEligibleForSelection(container *platform.AXNode, tp *axplan.TablePlan, requireMulti bool) bool {

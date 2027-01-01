@@ -201,11 +201,18 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 	})
 
 	t.Run("captured preserve target", func(t *testing.T) {
-		backgroundRef, targetRef := NewRef(), NewRef()
+		backgroundRef, outsideRef, targetRef := NewRef(), NewRef(), NewRef()
 		position := Point{X: 160, Y: 30}
-		hc := newCorePre2BHeadless(t, nil, Column(
+		var hc *headlessCore
+		hc = newCorePre2BHeadless(t, nil, Column(
 			Div().Ref(backgroundRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
-			Overlay(OverlaySpec{Position: &position, PreserveFocus: true, Content: func(*Cx) Element {
+			Div().Ref(outsideRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
+			Overlay(OverlaySpec{Position: &position, PreserveFocus: true, DismissOnOutsideClick: true, OnDismiss: func(*Cx) {
+				idx := hc.win.input.findSessionIdx(MousePointerID, PointerMouse)
+				if idx >= 0 {
+					hc.win.input.clearSessionCapture(&hc.win.input.pointers[idx], captureClearExplicitRelease)
+				}
+			}, Content: func(*Cx) Element {
 				return Div().Ref(targetRef).Focusable(true).Style(NewStyle().Width(70).Height(30).Build())
 			}}),
 		))
@@ -218,10 +225,17 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 			t.Fatal("missing pointer session")
 		}
 		hc.win.input.pointers[idx].capture = pointerCapture{kind: captureExplicit, targetID: targetRef.NodeID(), owningBtn: PointerButtonPrimary, gen: 1}
-		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
-		if hc.win.focus.nodeID != backgroundRef.NodeID() {
-			t.Fatal("captured preserve Down changed focus")
+		seq := hc.win.focus.pendingSeq
+		outsideAt := corePre2BCenter(hc.win.pipeline.tree.arena.resolve(outsideRef.NodeID()))
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: outsideAt})
+		if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+			t.Fatalf("captured preserve Down pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
 		}
+		hc.Frame()
+		if hc.win.focus.nodeID != backgroundRef.NodeID() {
+			t.Fatalf("captured preserve Down focus = %d, want background %d", hc.win.focus.nodeID, backgroundRef.NodeID())
+		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: outsideAt})
 	})
 
 	t.Run("dynamic enable evicts and disable does not auto focus", func(t *testing.T) {
@@ -355,6 +369,7 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 	}
 	seq = hc.win.focus.pendingSeq
 	scope.flags &^= flagFocusExcluded
+	enclosingOverlay(scope).overlayCold().spec.preserveFocus = false
 	if !canReceiveFocus(hc.win.pipeline.tree, scope) || !sess.pendingReadOnlyLink.preserveFocus {
 		t.Fatal("link promotion did not retain frozen preserve policy with a focusable scope")
 	}
@@ -387,22 +402,65 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 }
 
 func TestOverlayPreserveFocusRovingActivationPolicy(t *testing.T) {
-	targetRef := NewRef()
-	clicks := 0
-	hc := newCorePre2BHeadless(t, nil, RovingGroup(RovingOptions{ActivateOnMove: true},
-		Div().Ref(targetRef).Focusable(true).OnClick(func(*Cx) { clicks++ }).Style(NewStyle().Width(60).Height(30).Build()),
-	))
-	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: targetRef.NodeID()})
-	hc.Frame()
-	target := hc.win.pipeline.tree.arena.resolve(targetRef.NodeID())
-	group := rovingDirectOwner(target)
-	if group == nil {
-		t.Fatal("missing roving owner")
-	}
-	hc.win.runPendingRovingActivate(group.id, target.id, hc.win.focus.pendingSeq, hc.win.focus.pendingRovingActivate.gen)
-	if clicks != 1 {
-		t.Fatalf("roving activation clicks = %d, want 1", clicks)
-	}
+	t.Run("ordinary target", func(t *testing.T) {
+		targetRef := NewRef()
+		clicks := 0
+		hc := newCorePre2BHeadless(t, nil, RovingGroup(RovingOptions{ActivateOnMove: true},
+			Div().Ref(targetRef).Focusable(true).OnClick(func(*Cx) { clicks++ }).Style(NewStyle().Width(60).Height(30).Build()),
+		))
+		hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: targetRef.NodeID()})
+		hc.Frame()
+		target := hc.win.pipeline.tree.arena.resolve(targetRef.NodeID())
+		group := rovingDirectOwner(target)
+		if group == nil {
+			t.Fatal("missing roving owner")
+		}
+		hc.win.runPendingRovingActivate(group.id, target.id, hc.win.focus.pendingSeq, hc.win.focus.pendingRovingActivate.gen)
+		if clicks != 1 {
+			t.Fatalf("roving activation clicks = %d, want 1", clicks)
+		}
+	})
+
+	t.Run("preserve focus excluded target", func(t *testing.T) {
+		targetRef := NewRef()
+		clicks := 0
+		hc := newCorePre2BHeadless(t, nil, Overlay(OverlaySpec{PreserveFocus: true, Content: func(*Cx) Element {
+			return RovingGroup(RovingOptions{ActivateOnMove: true},
+				Div().Ref(targetRef).Focusable(true).OnClick(func(*Cx) { clicks++ }).Style(NewStyle().Width(60).Height(30).Build()),
+			)
+		}}))
+		target := hc.win.pipeline.tree.arena.resolve(targetRef.NodeID())
+		if target == nil {
+			t.Fatalf("missing PreserveFocus target for ref %d", targetRef.NodeID())
+		}
+		var group *RenderNode
+		for cur := target; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+			if cur.cold != nil && cur.cold.roving != nil {
+				group = cur
+				break
+			}
+		}
+		if group == nil {
+			t.Fatalf("missing roving owner for target %d flags=%#x parent=%v", target.id, target.flags, target.parentPtr)
+		}
+		if !nodeEligibleForActivation(hc.win.pipeline.tree, target, activationFocusAny) ||
+			nodeEligibleForActivation(hc.win.pipeline.tree, target, activationFocusRequired) {
+			t.Fatal("PreserveFocus target activation policy mismatch")
+		}
+		hc.win.focus.nodeID = target.id
+		hc.win.runPendingRovingActivate(group.id, target.id, hc.win.focus.pendingSeq, hc.win.focus.pendingRovingActivate.gen)
+		if clicks != 0 {
+			t.Fatalf("PreserveFocus roving activation clicks = %d, want 0", clicks)
+		}
+		hc.win.input.activateNodeCore(hc.win.pipeline.tree, target, activationFocusRequired)
+		if clicks != 0 {
+			t.Fatalf("activationFocusRequired clicks = %d, want 0", clicks)
+		}
+		hc.win.input.activateNodeCore(hc.win.pipeline.tree, target, activationFocusAny)
+		if clicks != 1 {
+			t.Fatalf("activationFocusAny control clicks = %d, want 1", clicks)
+		}
+	})
 }
 
 func TestOverlayPreserveFocusIMECompositionSettles(t *testing.T) {

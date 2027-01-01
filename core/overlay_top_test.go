@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"testing"
@@ -28,6 +29,34 @@ func newCorePre2BHeadless(t *testing.T, app *App, root Element) *headlessCore {
 func corePre2BClick(hc *headlessCore, at Point) {
 	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
 	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: at})
+}
+
+func corePre2BRunActionPaths(t *testing.T, hc *headlessCore, action *Action) {
+	t.Helper()
+	hc.win.sendKey(KeyEvent{Key: "x"})
+	res := hc.win.agentWindow().Invoke(corebridge.AgentInvokeRequest{Action: action.Name(), GrantedCap: corebridge.AgentCapInteract})
+	if res.Err != nil || !res.Executed {
+		t.Fatalf("unfocused Agent Invoke = %+v, want executed without error", res)
+	}
+	if err := (&Cx{app: hc.app, win: hc.win}).Dispatch(action); err != nil {
+		t.Fatalf("unfocused Cx.Dispatch: %v", err)
+	}
+}
+
+func corePre2BDisplayTop(kind string) Element {
+	spec := OverlaySpec{Layer: OverlayLayerTop}
+	switch kind {
+	case "preserve":
+		spec.PreserveFocus = true
+	case "pass through":
+		spec.PassThrough = true
+	}
+	if kind != "empty" {
+		spec.Content = func(*Cx) Element {
+			return Div().Style(NewStyle().Width(50).Height(30).Build())
+		}
+	}
+	return Overlay(spec)
 }
 
 func TestOverlayTopValidationSnapshotAndPriorityKey(t *testing.T) {
@@ -220,6 +249,523 @@ func TestOverlayTopUnfocusedModalActionOrigin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOverlayTopUnfocusedModalCoexistence(t *testing.T) {
+	for _, kind := range []string{"preserve", "pass through", "empty"} {
+		t.Run(kind, func(t *testing.T) {
+			app := NewApp()
+			action := NewAction("corepre2b.coexist.modal", Interact)
+			app.RegisterActions(action)
+			if err := app.BindKeys(Key("x", action)); err != nil {
+				t.Fatalf("BindKeys: %v", err)
+			}
+			modalKeys, modalActions, appActions := 0, 0, 0
+			app.On(action.Handle(func(*Cx) error { appActions++; return nil }))
+			hc := newCorePre2BHeadless(t, app, Column(
+				Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+					return Div().Action(action).
+						On(action.Handle(func(*Cx) error { modalActions++; return nil })).
+						OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+							if ev.Key != "k" {
+								return false
+							}
+							modalKeys++
+							return true
+						}).
+						Style(NewStyle().Width(60).Height(40).Build())
+				}}),
+				corePre2BDisplayTop(kind),
+			))
+			if hc.win.focus.nodeID != 0 {
+				t.Fatalf("initial focus = %d, want zero", hc.win.focus.nodeID)
+			}
+			hc.win.sendKey(KeyEvent{Key: "k"})
+			corePre2BRunActionPaths(t, hc, action)
+			if modalKeys != 1 || modalActions != 3 || appActions != 0 {
+				t.Fatalf("modal coexistence keys=%d actions=%d app=%d, want 1/3/0", modalKeys, modalActions, appActions)
+			}
+		})
+	}
+
+	t.Run("modal action binding falls back to parent", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.coexist.parent", Interact)
+		app.RegisterActions(action)
+		if err := app.BindKeys(Key("x", action)); err != nil {
+			t.Fatalf("BindKeys: %v", err)
+		}
+		parentActions, appActions := 0, 0
+		app.On(action.Handle(func(*Cx) error { appActions++; return nil }))
+		hc := newCorePre2BHeadless(t, app, Div(
+			Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+				return Div().Action(action).Style(NewStyle().Width(60).Height(40).Build())
+			}}),
+			corePre2BDisplayTop("preserve"),
+		).On(action.Handle(func(*Cx) error { parentActions++; return nil })))
+		corePre2BRunActionPaths(t, hc, action)
+		if parentActions != 3 || appActions != 0 {
+			t.Fatalf("modal parent fallback parent=%d app=%d, want 3/0", parentActions, appActions)
+		}
+	})
+}
+
+func TestOverlayTopUnfocusedLIFOAndRevocation(t *testing.T) {
+	for _, mode := range []string{"top2", "top1", "modal"} {
+		t.Run(mode, func(t *testing.T) {
+			app := NewApp()
+			action := NewAction("corepre2b.lifo", Interact)
+			app.RegisterActions(action)
+			if err := app.BindKeys(Key("x", action)); err != nil {
+				t.Fatalf("BindKeys: %v", err)
+			}
+			var keys, actions []string
+			keyHandler := func(name string) KeyHandler {
+				return func(_ *Cx, ev KeyEvent) bool {
+					if ev.Key != "k" {
+						return false
+					}
+					keys = append(keys, name)
+					return true
+				}
+			}
+			actionHandler := func(name string) ActionHandler {
+				return action.Handle(func(*Cx) error { actions = append(actions, name); return nil })
+			}
+			top1 := Div().Style(NewStyle().Width(50).Height(30).Build())
+			top2 := Div().Style(NewStyle().Width(50).Height(30).Build())
+			if mode != "modal" {
+				top1 = top1.OnKeyDown(keyHandler("top1")).On(actionHandler("top1"))
+			}
+			if mode == "top2" {
+				top2 = top2.OnKeyDown(keyHandler("top2")).On(actionHandler("top2"))
+			}
+			hc := newCorePre2BHeadless(t, app, Column(
+				Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+					return Div().Action(action).OnKeyDown(keyHandler("modal")).On(actionHandler("modal")).
+						Style(NewStyle().Width(60).Height(40).Build())
+				}}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element { return top1 }}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element { return top2 }}),
+			))
+			hc.win.sendKey(KeyEvent{Key: "k"})
+			corePre2BRunActionPaths(t, hc, action)
+			if !slices.Equal(keys, []string{mode}) || !slices.Equal(actions, []string{mode, mode, mode}) {
+				t.Fatalf("LIFO keys=%v actions=%v, want %q and three %q actions", keys, actions, mode, mode)
+			}
+		})
+	}
+
+	t.Run("revoked top stops lower scopes", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.lifo.revoked", Interact)
+		app.RegisterActions(action)
+		rebuild := NewState(false)
+		var trace []string
+		var hc *headlessCore
+		hc = newCorePre2BHeadless(t, app, Func(func(cx *Cx) Element {
+			_ = rebuild.Get(cx)
+			return Column(
+				Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+					return Div().OnKeyDown(func(*Cx, KeyEvent) bool { trace = append(trace, "modal"); return true })
+				}}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+					return Div().OnKeyDown(func(*Cx, KeyEvent) bool { trace = append(trace, "top1"); return true })
+				}}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+					return Div().OnKeyDown(func(*Cx, KeyEvent) bool {
+						trace = append(trace, "top2")
+						rebuild.Set(true)
+						hc.Frame()
+						return false
+					})
+				}}),
+			)
+		}))
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		if !slices.Equal(trace, []string{"top2"}) {
+			t.Fatalf("revoked L3 trace = %v, want [top2]", trace)
+		}
+		var revokedL3 bool
+		var directErr error
+		hc.win.withAgentDispatchScope(func(uint64) {
+			rebuild.Set(false)
+			hc.Frame()
+			revokedL3 = hc.win.dispatchKeyL3BubbleUnfocused(hc.win.pipeline.tree, KeyEvent{Key: "k"})
+			directErr = hc.win.dispatchDirectUnfocused(action)
+		})
+		if revokedL3 || !errors.Is(directErr, context.Canceled) {
+			t.Fatalf("pre-revoked unfocused dispatch handled=%v err=%v, want false/context.Canceled", revokedL3, directErr)
+		}
+	})
+
+	t.Run("higher top disables lower top during L3", func(t *testing.T) {
+		top1Ref := NewRef()
+		var trace []string
+		var hc *headlessCore
+		hc = newCorePre2BHeadless(t, nil, Column(
+			Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+				return Div().OnKeyDown(func(*Cx, KeyEvent) bool { trace = append(trace, "modal"); return true })
+			}}),
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return Div().Ref(top1Ref).OnKeyDown(func(*Cx, KeyEvent) bool { trace = append(trace, "top1"); return true })
+			}}),
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return Div().OnKeyDown(func(*Cx, KeyEvent) bool {
+					trace = append(trace, "top2")
+					top1 := enclosingOverlay(hc.win.pipeline.tree.arena.resolve(top1Ref.NodeID()))
+					top1.flags |= flagDisabled
+					return false
+				})
+			}}),
+		))
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		if !slices.Equal(trace, []string{"top2", "modal"}) {
+			t.Fatalf("dynamic noninteractive Top trace = %v, want [top2 modal]", trace)
+		}
+	})
+}
+
+func TestOverlayTopFocusedScopeBoundary(t *testing.T) {
+	app := NewApp()
+	action := NewAction("corepre2b.focused.top", Interact)
+	app.RegisterActions(action)
+	if err := app.BindKeys(Key("x", action)); err != nil {
+		t.Fatalf("BindKeys: %v", err)
+	}
+	var trace []string
+	top2Ref := NewRef()
+	scoped := func(name string) *DivElement {
+		return Div().Action(action).
+			OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+				if ev.Key == "k" {
+					trace = append(trace, name+" key")
+					return true
+				}
+				return false
+			}).
+			On(action.Handle(func(*Cx) error { trace = append(trace, name+" action"); return nil }))
+	}
+	top1, modal := scoped("top1"), scoped("modal")
+	hc := newCorePre2BHeadless(t, app, Column(
+		Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element { return modal }}),
+		Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element { return top1 }}),
+		Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+			return Div().Ref(top2Ref).Focusable(true).Style(NewStyle().Width(50).Height(30).Build())
+		}}),
+	))
+	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: top2Ref.NodeID()})
+	hc.Frame()
+	if hc.win.focus.nodeID != top2Ref.NodeID() {
+		t.Fatalf("focused Top2 = %d, want %d", hc.win.focus.nodeID, top2Ref.NodeID())
+	}
+	tree := hc.win.pipeline.tree
+	if hc.win.dispatchKeyL3Bubble(tree, top2Ref.NodeID(), hc.win.focus.pendingSeq, nil, KeyEvent{Key: "k"}) {
+		t.Fatal("focused empty chain unexpectedly handled L3")
+	}
+	var invalidChainHandled, revokedChainHandled bool
+	hc.win.withAgentDispatchScope(func(uint64) {
+		invalidChainHandled = hc.win.dispatchKeyL3BubbleChain(tree, []NodeID{NodeID(999999)}, nil, 0, KeyEvent{Key: "k"})
+		hc.win.input.commitGen++
+		revokedChainHandled = hc.win.dispatchKeyL3BubbleChain(tree, []NodeID{NodeID(999999)}, nil, 0, KeyEvent{Key: "k"})
+	})
+	if invalidChainHandled || revokedChainHandled {
+		t.Fatalf("invalid/revoked chain handled = %v/%v, want false/false", invalidChainHandled, revokedChainHandled)
+	}
+	hc.win.sendKey(KeyEvent{Key: "k"})
+	hc.win.sendKey(KeyEvent{Key: "x"})
+	res := hc.win.agentWindow().Invoke(corebridge.AgentInvokeRequest{Action: action.Name(), GrantedCap: corebridge.AgentCapInteract})
+	if res.Err == nil || res.Executed {
+		t.Fatalf("focused Top2 Agent Invoke = %+v, want unhandled", res)
+	}
+	if len(trace) != 0 {
+		t.Fatalf("focused Top2 escaped its scope: %v", trace)
+	}
+}
+
+func TestOverlayTopUnfocusedSemanticDisabledAccumulation(t *testing.T) {
+	for _, fallback := range []string{"top1", "modal"} {
+		t.Run("skip disabled top2 to "+fallback, func(t *testing.T) {
+			app := NewApp()
+			action := NewAction("corepre2b.sem.fallback", Interact)
+			app.RegisterActions(action)
+			top2Actions, fallbackActions := 0, 0
+			top1 := Div().Style(NewStyle().Width(50).Height(30).Build())
+			modal := Div().Style(NewStyle().Width(60).Height(40).Build())
+			if fallback == "top1" {
+				top1 = top1.On(action.Handle(func(*Cx) error { fallbackActions++; return nil }))
+			} else {
+				modal = modal.On(action.Handle(func(*Cx) error { fallbackActions++; return nil }))
+			}
+			hc := newCorePre2BHeadless(t, app, Column(
+				Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element { return modal }}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element { return top1 }}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+					return WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+						Div().On(action.Handle(func(*Cx) error { top2Actions++; return nil })))
+				}}),
+			))
+			res := hc.win.agentWindow().Invoke(corebridge.AgentInvokeRequest{Action: action.Name(), GrantedCap: corebridge.AgentCapInteract})
+			if res.Err != nil || !res.Executed || top2Actions != 0 || fallbackActions != 1 {
+				t.Fatalf("semantic fallback res=%+v top2=%d fallback=%d", res, top2Actions, fallbackActions)
+			}
+		})
+	}
+
+	t.Run("disabled top preserves semantic error and nil modal origin", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.sem.error", Interact)
+		app.RegisterActions(action)
+		top2Actions := 0
+		modalRef := NewRef()
+		hc := newCorePre2BHeadless(t, app, Column(
+			Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+				return Div().Ref(modalRef).Action(action).Style(NewStyle().Width(60).Height(40).Build())
+			}}),
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+					Div().On(action.Handle(func(*Cx) error { top2Actions++; return nil })))
+			}}),
+		))
+		tree := hc.win.pipeline.tree
+		modal := activeModalNode(tree)
+		handled, err := hc.win.dispatchIndirectInScopeMode(0, action, modal, true)
+		if handled || !errors.Is(err, errSemDisabledAction) || top2Actions != 0 {
+			t.Fatalf("semantic accumulation handled=%v err=%v top2=%d", handled, err, top2Actions)
+		}
+		res := hc.win.agentWindow().Invoke(corebridge.AgentInvokeRequest{Action: action.Name(), GrantedCap: corebridge.AgentCapInteract})
+		if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+			t.Fatalf("semantic accumulation Agent Invoke = %+v, want disabled", res)
+		}
+		modalContent := tree.arena.resolve(modalRef.NodeID())
+		modal.flags |= flagDisabled
+		modalContent.flags |= flagDisabled
+		handled, blocked, err := hc.win.dispatchModalOverlayScopeMode(tree, nil, action, modal, true)
+		if handled || !blocked || err != nil {
+			t.Fatalf("nil modal origin handled=%v blocked=%v err=%v, want false/true/nil", handled, blocked, err)
+		}
+		handled, blocked, err = hc.win.dispatchModalOverlayScopeMode(tree, &RenderNode{}, action, modal, true)
+		modal.flags &^= flagDisabled
+		modalContent.flags &^= flagDisabled
+		if handled || blocked || err != nil {
+			t.Fatalf("outside nil modal origin handled=%v blocked=%v err=%v, want false/false/nil", handled, blocked, err)
+		}
+	})
+
+	t.Run("no modal action binding stays modal blocked", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.sem.modal.blocked", Interact)
+		app.RegisterActions(action)
+		hc := newCorePre2BHeadless(t, app, Column(
+			Overlay(OverlaySpec{Modal: true, Content: func(*Cx) Element {
+				return Div().Style(NewStyle().Width(60).Height(40).Build())
+			}}),
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+					Div().On(action.Handle(func(*Cx) error { return nil })))
+			}}),
+		))
+		handled, err := hc.win.dispatchIndirectInScopeMode(0, action, activeModalNode(hc.win.pipeline.tree), true)
+		if handled || !errors.Is(err, errModalBlockedAction) {
+			t.Fatalf("modal-blocked accumulation handled=%v err=%v", handled, err)
+		}
+	})
+}
+
+func TestOverlayTopUnfocusedWithoutModal(t *testing.T) {
+	t.Run("interactive top wins", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.no.modal.top", Interact)
+		app.RegisterActions(action)
+		if err := app.BindKeys(Key("x", action)); err != nil {
+			t.Fatalf("BindKeys: %v", err)
+		}
+		topKeys, topActions, rootActions := 0, 0, 0
+		hc := newCorePre2BHeadless(t, app, Div(
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return Div().OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+					if ev.Key != "k" {
+						return false
+					}
+					topKeys++
+					return true
+				}).
+					On(action.Handle(func(*Cx) error { topActions++; return nil }))
+			}}),
+		).On(action.Handle(func(*Cx) error { rootActions++; return nil })))
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		corePre2BRunActionPaths(t, hc, action)
+		if topKeys != 1 || topActions != 3 || rootActions != 0 {
+			t.Fatalf("interactive top keys=%d actions=%d root=%d, want 1/3/0", topKeys, topActions, rootActions)
+		}
+		tree := hc.win.pipeline.tree
+		var topBuf [maxActiveOverlays]NodeID
+		tops := collectInteractiveTopOverlaysLIFO(tree, &topBuf)
+		if len(tops) != 1 {
+			t.Fatalf("interactive top count = %d, want 1", len(tops))
+		}
+		content := firstVisibleOverlayContentNode(tree.arena.resolve(tops[0]))
+		content.flags |= flagDisabled
+		var hostSkippedHandled bool
+		hc.win.withAgentDispatchScope(func(uint64) {
+			hostSkippedHandled = hc.win.dispatchKeyL3BubbleUnfocused(tree, KeyEvent{Key: "k"})
+		})
+		content.flags &^= flagDisabled
+		if hostSkippedHandled {
+			t.Fatal("overlay host origin unexpectedly handled L3")
+		}
+	})
+
+	for _, kind := range []string{"preserve", "pass through", "empty"} {
+		t.Run("display top falls back to document "+kind, func(t *testing.T) {
+			app := NewApp()
+			action := NewAction("corepre2b.no.modal.document", Interact)
+			app.RegisterActions(action)
+			if err := app.BindKeys(Key("x", action)); err != nil {
+				t.Fatalf("BindKeys: %v", err)
+			}
+			rootKeys, rootActions, appActions := 0, 0, 0
+			app.On(action.Handle(func(*Cx) error { appActions++; return nil }))
+			hc := newCorePre2BHeadless(t, app, Div(
+				corePre2BDisplayTop(kind),
+			).OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+				if ev.Key != "k" {
+					return false
+				}
+				rootKeys++
+				return true
+			}).
+				On(action.Handle(func(*Cx) error { rootActions++; return nil })))
+			hc.win.sendKey(KeyEvent{Key: "k"})
+			corePre2BRunActionPaths(t, hc, action)
+			if rootKeys != 1 || rootActions != 3 || appActions != 0 {
+				t.Fatalf("document fallback keys=%d root=%d app=%d, want 1/3/0", rootKeys, rootActions, appActions)
+			}
+		})
+	}
+
+	t.Run("document chain falls back to app", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.no.modal.app", Interact)
+		app.RegisterActions(action)
+		if err := app.BindKeys(Key("x", action)); err != nil {
+			t.Fatalf("BindKeys: %v", err)
+		}
+		appActions := 0
+		app.On(action.Handle(func(*Cx) error { appActions++; return nil }))
+		hc := newCorePre2BHeadless(t, app, Div(corePre2BDisplayTop("preserve")))
+		corePre2BRunActionPaths(t, hc, action)
+		if appActions != 3 {
+			t.Fatalf("app fallback actions = %d, want 3", appActions)
+		}
+	})
+
+	t.Run("semantic disabled top without fallback", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.no.modal.sem", Interact)
+		app.RegisterActions(action)
+		hc := newCorePre2BHeadless(t, app, Div(
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return WithSemantics(NewSemantics().Role(RoleButton).Disabled(true).Build(),
+					Div().On(action.Handle(func(*Cx) error { return nil })))
+			}}),
+		))
+		handled, err := hc.win.dispatchIndirectInScopeMode(0, action, nil, true)
+		if handled || !errors.Is(err, errSemDisabledAction) {
+			t.Fatalf("nil-modal semantic accumulation handled=%v err=%v", handled, err)
+		}
+	})
+
+	t.Run("origin and direct guards", func(t *testing.T) {
+		if unfocusedDocRootOrigin(nil) != nil {
+			t.Fatal("nil document tree returned an origin")
+		}
+		var topBuf [maxActiveOverlays]NodeID
+		if tops := collectInteractiveTopOverlaysLIFO(nil, &topBuf); len(tops) != 0 {
+			t.Fatalf("nil tree Top count = %d, want 0", len(tops))
+		}
+		app := NewApp()
+		action := NewAction("corepre2b.no.modal.guards", Interact)
+		app.RegisterActions(action)
+		hc := newCorePre2BHeadless(t, app, Div())
+		if err := hc.win.dispatchDirectUnfocused(nil); !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("invalid direct unfocused error = %v, want ErrInvalidInput", err)
+		}
+		if handled, err := hc.win.dispatchIndirectInScopeMode(0, nil, nil, true); handled || !errors.Is(err, ErrInvalidInput) {
+			t.Fatalf("invalid indirect unfocused = %v/%v, want false/ErrInvalidInput", handled, err)
+		}
+		if err := (&Window{}).dispatchDirectUnfocused(action); err == nil {
+			t.Fatal("unready direct unfocused dispatch unexpectedly succeeded")
+		}
+		if handled, err := (&Window{}).dispatchIndirectInScopeMode(0, action, nil, true); handled || err == nil {
+			t.Fatalf("unready indirect unfocused = %v/%v, want false/error", handled, err)
+		}
+		if err := hc.win.dispatchDirectUnfocused(action); err == nil {
+			t.Fatal("unhandled direct unfocused dispatch unexpectedly succeeded")
+		}
+		root := hc.win.pipeline.tree.rootNode()
+		root.flags |= flagHidden
+		if unfocusedDocRootOrigin(hc.win.pipeline.tree) != nil {
+			t.Fatal("hidden document root returned an origin")
+		}
+		var nilOriginHandled, revokedHandled, revokedFromHandled bool
+		var revokedErr, revokedFromErr error
+		hc.win.withAgentDispatchScope(func(uint64) {
+			nilOriginHandled = hc.win.dispatchKeyL3BubbleUnfocused(hc.win.pipeline.tree, KeyEvent{Key: "k"})
+		})
+		root.flags &^= flagHidden
+		hc.win.withAgentDispatchScope(func(uint64) {
+			hc.win.input.commitGen++
+			revokedHandled, revokedErr = hc.win.dispatchIndirectInScopeMode(0, action, nil, true)
+			revokedFromHandled, revokedFromErr = hc.win.dispatchIndirectInScopeMode(root.id, action, nil, true)
+		})
+		if nilOriginHandled || revokedHandled || revokedErr != nil || revokedFromHandled || revokedFromErr != nil {
+			t.Fatalf("origin/revoked guards handled=%v/%v/%v err=%v/%v, want all false and nil errors", nilOriginHandled, revokedHandled, revokedFromHandled, revokedErr, revokedFromErr)
+		}
+	})
+
+	t.Run("focused document bypasses unfocused top", func(t *testing.T) {
+		app := NewApp()
+		action := NewAction("corepre2b.no.modal.focused", Interact)
+		app.RegisterActions(action)
+		if err := app.BindKeys(Key("x", action)); err != nil {
+			t.Fatalf("BindKeys: %v", err)
+		}
+		docRef := NewRef()
+		topKeys, topActions, docKeys, docActions := 0, 0, 0, 0
+		hc := newCorePre2BHeadless(t, app, Div(
+			Div().Ref(docRef).Focusable(true).
+				OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+					if ev.Key != "k" {
+						return false
+					}
+					docKeys++
+					return true
+				}).
+				On(action.Handle(func(*Cx) error { docActions++; return nil })),
+			Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return Div().OnKeyDown(func(_ *Cx, ev KeyEvent) bool {
+					if ev.Key != "k" {
+						return false
+					}
+					topKeys++
+					return true
+				}).
+					On(action.Handle(func(*Cx) error { topActions++; return nil }))
+			}}),
+		))
+		hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: docRef.NodeID()})
+		hc.Frame()
+		hc.win.sendKey(KeyEvent{Key: "k"})
+		hc.win.sendKey(KeyEvent{Key: "x"})
+		res := hc.win.agentWindow().Invoke(corebridge.AgentInvokeRequest{Action: action.Name(), GrantedCap: corebridge.AgentCapInteract})
+		if res.Err != nil || !res.Executed {
+			t.Fatalf("focused document Agent Invoke = %+v", res)
+		}
+		if topKeys != 0 || topActions != 0 || docKeys != 1 || docActions != 2 {
+			t.Fatalf("focused document top=%d/%d doc=%d/%d, want 0/0 and 1/2", topKeys, topActions, docKeys, docActions)
+		}
+	})
 }
 
 func TestOverlayTopOutsideClickDoesNotAbsorbModalDismiss(t *testing.T) {

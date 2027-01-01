@@ -283,8 +283,9 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(secondaryPress{}); got != 56 {
 		t.Fatalf("sizeof(secondaryPress) = %d, want 56", got)
 	}
-	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 48 {
-		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 48", got)
+	// triggerRovingHost adds one NodeID without changing any hot structure.
+	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 56 {
+		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 56", got)
 	}
 	// FocusDelegate adds exactly one *Ref slot to each cold interaction struct.
 	if got := unsafe.Sizeof(divInteract{}); got != 168 {

@@ -19,13 +19,16 @@ func fdRequireZeroAllocs(t *testing.T, name string, fn func()) {
 
 func TestFocusDelegateResolveAndPointerZeroAllocs(t *testing.T) {
 	hostRef, midRef, leafRef, deadRef, disabledRef, disabledHost := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	enabledChild := NewRef()
 	neverBound := NewRef()
 	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 		Root: Column(
 			fdBox(hostRef, 60, 30).FocusDelegate(midRef).Child(
 				fdBox(midRef, 50, 20).FocusDelegate(leafRef).Child(fdBox(leafRef, 20, 10).Focusable(true))),
 			fdBox(deadRef, 20, 10).FocusDelegate(neverBound),
-			fdBox(disabledHost, 60, 30).FocusDelegate(disabledRef).Child(fdBox(disabledRef, 20, 10).Disabled(true)),
+			fdBox(disabledHost, 60, 30).FocusDelegate(enabledChild).Children(
+				fdBox(disabledRef, 20, 10).Disabled(true),
+				fdBox(enabledChild, 20, 10).Focusable(true)),
 		),
 	})
 	tree := hc.liveTree()
@@ -34,6 +37,9 @@ func TestFocusDelegateResolveAndPointerZeroAllocs(t *testing.T) {
 	router := hc.win.input
 	chain := []NodeID{tree.rootNode().id, hostRef.NodeID()}
 	disabledPt := tree.arena.resolve(disabledRef.NodeID()).bounds.Center()
+	if got := router.findDisabledHitDelegate(disabledPt); got != enabledChild.NodeID() {
+		t.Fatalf("findDisabledHitDelegate = %d, want enabled child %d", got, enabledChild.NodeID())
+	}
 
 	fdRequireZeroAllocs(t, "multi-hop resolve", func() { _ = resolveFocusTarget(tree, host, nil) })
 	fdRequireZeroAllocs(t, "failed resolve", func() { _ = resolveFocusTarget(tree, dead, nil) })

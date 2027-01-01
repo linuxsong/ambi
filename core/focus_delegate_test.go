@@ -104,6 +104,7 @@ func TestFocusDelegateTraceRules(t *testing.T) {
 
 	hostRef, midRef, leafRef, siblingRef := NewRef(), NewRef(), NewRef(), NewRef()
 	selfHostRef, unboundHostRef, ancRef, sibHostRef := NewRef(), NewRef(), NewRef(), NewRef()
+	ancChildRef := NewRef()
 	focusableHostRef, focusableHostInnerRef := NewRef(), NewRef()
 	disabledTargetHost, disabledTarget := NewRef(), NewRef()
 	hiddenTargetHost, hiddenTarget := NewRef(), NewRef()
@@ -143,7 +144,7 @@ func TestFocusDelegateTraceRules(t *testing.T) {
 				// sibling target is not a descendant
 				Row(fdBox(sibHostRef, 30, 30).FocusDelegate(siblingRef), fdBox(siblingRef, 30, 30).Focusable(true)),
 				// ancestor target
-				fdBox(ancRef, 60, 30).Child(fdBox(nil, 20, 10).FocusDelegate(ancRef)),
+				fdBox(ancRef, 60, 30).Focusable(true).Child(fdBox(ancChildRef, 20, 10).FocusDelegate(ancRef)),
 				// target disabled / hidden / excluded
 				fdBox(disabledTargetHost, 60, 30).FocusDelegate(disabledTarget).Child(fdBox(disabledTarget, 20, 10).Focusable(true).Disabled(true)),
 				fdBox(hiddenTargetHost, 60, 30).FocusDelegate(hiddenTarget).Child(
@@ -194,6 +195,7 @@ func TestFocusDelegateTraceRules(t *testing.T) {
 	check("unbound", unboundHostRef, true, nil, unboundHostRef)
 	check("self ref", selfHostRef, true, nil, selfHostRef)
 	check("sibling", sibHostRef, true, nil, sibHostRef)
+	check("ancestor", ancChildRef, true, nil, ancChildRef)
 	check("target disabled", disabledTargetHost, true, nil, disabledTarget)
 	check("target hidden", hiddenTargetHost, true, nil, hiddenTarget)
 	check("target excluded", excludedTargetHost, true, nil, excludedTarget)
@@ -302,6 +304,7 @@ func TestFocusDelegateHotStructSizes(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64-bit struct size assertions only")
 	}
+	// overlayFocusEntry grows to 56 for triggerRovingHost; hot structures stay unchanged.
 	for _, tc := range []struct {
 		name      string
 		got, want uintptr
@@ -313,7 +316,7 @@ func TestFocusDelegateHotStructSizes(t *testing.T) {
 		{"interactCold", unsafe.Sizeof(interactCold{}), 272},
 		{"Cx", unsafe.Sizeof(Cx{}), 144},
 		{"nodeCold", unsafe.Sizeof(nodeCold{}), 416},
-		{"overlayFocusEntry", unsafe.Sizeof(overlayFocusEntry{}), 48},
+		{"overlayFocusEntry", unsafe.Sizeof(overlayFocusEntry{}), 56},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("sizeof(%s) = %d, want %d", tc.name, tc.got, tc.want)
@@ -326,6 +329,7 @@ func TestFocusDelegateHotStructSizes(t *testing.T) {
 // (H -> group -> T); nested=false puts H inside the group (group -> H -> T).
 type fdOverlayFixture struct {
 	open, showH, showT, disableT, hideH, delegate, swapTrigger, modal, dropTrigger *State[bool]
+	rebindTrigger                                                                  *State[bool]
 	hRef, tRef, t2Ref, altRef, itemRef                                             *Ref
 	hc                                                                             *headlessCore
 }
@@ -335,8 +339,10 @@ func newFDOverlayFixture(t *testing.T, nested bool) *fdOverlayFixture {
 	f := &fdOverlayFixture{
 		open: NewState(false), showH: NewState(true), showT: NewState(true), disableT: NewState(false),
 		hideH: NewState(false), delegate: NewState(true), swapTrigger: NewState(false), modal: NewState(false), dropTrigger: NewState(false),
-		hRef: NewRef(), tRef: NewRef(), t2Ref: NewRef(), altRef: NewRef(), itemRef: NewRef(),
+		rebindTrigger: NewState(false),
+		hRef:          NewRef(), tRef: NewRef(), t2Ref: NewRef(), altRef: NewRef(), itemRef: NewRef(),
 	}
+	deadAltTarget := NewRef()
 	f.hc = newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
 			var tEl Element
@@ -344,7 +350,10 @@ func newFDOverlayFixture(t *testing.T, nested bool) *fdOverlayFixture {
 				tEl = fdBox(f.tRef, 60, 24).Focusable(true).Disabled(f.disableT.Get(cx))
 			}
 			t2 := fdBox(f.t2Ref, 60, 24).Focusable(true)
-			h := fdBox(f.hRef, 140, 60).Style(NewStyle().Width(140).Height(60).Hidden(f.hideH.Get(cx)).Build())
+			h := fdBox(nil, 140, 60).Style(NewStyle().Width(140).Height(60).Hidden(f.hideH.Get(cx)).Build())
+			if !f.rebindTrigger.Get(cx) {
+				h = h.Ref(f.hRef)
+			}
 			if f.delegate.Get(cx) {
 				h = h.FocusDelegate(f.tRef)
 			}
@@ -381,7 +390,14 @@ func newFDOverlayFixture(t *testing.T, nested bool) *fdOverlayFixture {
 					},
 				})
 			}
-			return Column(body, fdBox(f.altRef, 30, 20).Focusable(true), ov)
+			alt := fdBox(f.altRef, 30, 20).Focusable(true)
+			if f.rebindTrigger.Get(cx) {
+				alt = Column(
+					fdBox(f.hRef, 30, 20).FocusDelegate(deadAltTarget),
+					fdBox(f.altRef, 30, 20).Focusable(true),
+				)
+			}
+			return Column(body, alt, ov)
 		}),
 	})
 	t.Cleanup(func() { assertNoVerifyErr(t, f.hc) })
@@ -455,20 +471,28 @@ func TestFocusDelegateOverlayDelegatedTargetDisabled(t *testing.T) {
 
 func TestFocusDelegateOverlayHiddenHostStillCapturesGroup(t *testing.T) {
 	t.Parallel()
-	// Flat layout: hiding H leaves the roving group itself visible.
-	f := newFDOverlayFixture(t, false)
-	f.focusAndOpen(t)
-	group := f.groupID()
-	f.hideH.Set(true)
-	f.hc.Settle()
-	if got := f.triggerGroup(t); got != group {
-		t.Fatalf("hidden host must keep group: got %d want %d", got, group)
-	}
-	f.open.Set(false)
-	f.hc.Settle()
-	assertNoVerifyErr(t, f.hc)
-	if got := f.hc.win.focus.nodeID; got != f.tRef.NodeID() && got != f.t2Ref.NodeID() {
-		t.Fatalf("focus = %d, want a stop of the captured group", got)
+	for _, sameFrameOpen := range []bool{false, true} {
+		t.Run(map[bool]string{false: "later_frame", true: "same_frame_open"}[sameFrameOpen], func(t *testing.T) {
+			t.Parallel()
+			// Flat layout: hiding H leaves the roving group itself visible.
+			f := newFDOverlayFixture(t, false)
+			if sameFrameOpen {
+				f.hc.win.requestFocusRef(f.hRef)
+				f.hc.Settle()
+				fdExpectFocus(t, f.hc, f.tRef, "precondition")
+				f.hideH.Set(true)
+				f.open.Set(true)
+			} else {
+				f.focusAndOpen(t)
+				f.hideH.Set(true)
+			}
+			group := f.groupID()
+			f.hc.Settle()
+			if got := f.triggerGroup(t); got != group {
+				t.Fatalf("hidden host must keep group: got %d want %d", got, group)
+			}
+			f.closeAndExpect(t, f.t2Ref, "hidden host falls back to group stop")
+		})
 	}
 }
 
@@ -516,6 +540,47 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 			t.Fatalf("dangling later-frame group = %d, want %d", got, group)
 		}
 		f.closeAndExpect(t, f.t2Ref, "dangling later fallback")
+	})
+	t.Run("stable_frame_rebind_outside_group_clears_group", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, true)
+		f.focusAndOpen(t)
+		h1ID := f.hRef.NodeID()
+		f.showT.Set(false)
+		f.rebindTrigger.Set(true)
+		f.hc.Settle()
+		if f.hRef.NodeID() == h1ID {
+			t.Fatal("trigger Ref must rebind from H1 to H2")
+		}
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("rebound dangling group = %d, want 0", got)
+		}
+		if got := f.hc.win.focus.overlayStack[0].triggerRovingHost; got != 0 {
+			t.Fatalf("rebound dangling host = %d, want 0", got)
+		}
+		f.closeAndExpect(t, f.altRef, "rebound trigger uses outside-group fallback")
+	})
+	t.Run("same_frame_open_rebind_outside_group_clears_group", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, false)
+		f.hc.win.requestFocusRef(f.hRef)
+		f.hc.Settle()
+		fdExpectFocus(t, f.hc, f.tRef, "precondition")
+		h1ID := f.hRef.NodeID()
+		f.showH.Set(false)
+		f.rebindTrigger.Set(true)
+		f.open.Set(true)
+		f.hc.Settle()
+		if f.hRef.NodeID() == h1ID {
+			t.Fatal("trigger Ref must rebind from H1 to H2")
+		}
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("same-frame rebound group = %d, want 0", got)
+		}
+		if got := f.hc.win.focus.overlayStack[0].triggerRovingHost; got != 0 {
+			t.Fatalf("same-frame rebound host = %d, want 0", got)
+		}
+		f.closeAndExpect(t, f.altRef, "same-frame rebound trigger uses outside-group fallback")
 	})
 	t.Run("control_delegate_removed_clears_group", func(t *testing.T) {
 		t.Parallel()
@@ -667,12 +732,14 @@ func fdPointerClick(hc *headlessCore, n *RenderNode, typ PointerType, mods Modif
 }
 
 type fdPointerFixture struct {
-	hc                                                                *headlessCore
-	hRef, innerRef, blankRef, plainRef, focusBtnRef, disabledRef      *Ref
-	otherRef, outerRef, deadHostRef, deadBlankRef, passRef, passBlank *Ref
-	focusableHostRef, focusableHostDisabled, nestedOuter, nestedMid   *Ref
-	nestedDisabled, plainDisabledParent, plainDisabled, ovDisabled    *Ref
-	openOverlay                                                       *State[bool]
+	hc                                                                  *headlessCore
+	hRef, innerRef, blankRef, plainRef, focusBtnRef, disabledRef        *Ref
+	otherRef, outerRef, deadHostRef, deadBlankRef, passRef, passBlank   *Ref
+	passInnerRef, focusableHostRef, focusableHostDisabled               *Ref
+	focusableLiveHostRef, focusableLiveTargetRef, focusableLiveDisabled *Ref
+	nestedOuter, nestedMid, nestedTargetRef, nestedDisabled             *Ref
+	plainDisabledParent, plainDisabled, ovDisabled                      *Ref
+	openOverlay                                                         *State[bool]
 }
 
 func newFDPointerFixture(t *testing.T) *fdPointerFixture {
@@ -680,8 +747,10 @@ func newFDPointerFixture(t *testing.T) *fdPointerFixture {
 	f := &fdPointerFixture{openOverlay: NewState(false)}
 	for _, r := range []**Ref{
 		&f.hRef, &f.innerRef, &f.blankRef, &f.plainRef, &f.focusBtnRef, &f.disabledRef, &f.otherRef, &f.outerRef,
-		&f.deadHostRef, &f.deadBlankRef, &f.passRef, &f.passBlank, &f.focusableHostRef, &f.focusableHostDisabled,
-		&f.nestedOuter, &f.nestedMid, &f.nestedDisabled, &f.plainDisabledParent, &f.plainDisabled, &f.ovDisabled,
+		&f.deadHostRef, &f.deadBlankRef, &f.passRef, &f.passBlank, &f.passInnerRef,
+		&f.focusableHostRef, &f.focusableHostDisabled, &f.focusableLiveHostRef, &f.focusableLiveTargetRef, &f.focusableLiveDisabled,
+		&f.nestedOuter, &f.nestedMid, &f.nestedTargetRef, &f.nestedDisabled,
+		&f.plainDisabledParent, &f.plainDisabled, &f.ovDisabled,
 	} {
 		*r = NewRef()
 	}
@@ -711,14 +780,19 @@ func newFDPointerFixture(t *testing.T) *fdPointerFixture {
 				fdBox(f.outerRef, 100, 40).Focusable(true).Child(
 					fdBox(f.deadHostRef, 80, 30).FocusDelegate(deadTarget).Child(fdBox(f.deadBlankRef, 20, 10))),
 				// OnPointer returning true stops default focus handling.
-				fdBox(f.passRef, 80, 30).FocusDelegate(f.innerRef).OnPointer(func(*Cx, PointerEvent) bool { return true }).Child(
-					fdBox(f.passBlank, 20, 10)),
-				// Disabled child inside a focusable host that also carries a live delegate.
+				fdBox(f.passRef, 80, 30).FocusDelegate(f.passInnerRef).OnPointer(func(*Cx, PointerEvent) bool { return true }).Children(
+					fdBox(f.passBlank, 20, 10), fdBox(f.passInnerRef, 20, 10).Focusable(true)),
+				// A focusable host with a dead delegate must not self-focus a disabled hit.
 				fdBox(f.focusableHostRef, 80, 30).Focusable(true).FocusDelegate(f.innerRef).Child(
 					fdBox(f.focusableHostDisabled, 20, 10).Disabled(true)),
+				// A live descendant delegate likewise cannot bypass the focusable host guard.
+				fdBox(f.focusableLiveHostRef, 80, 30).Focusable(true).FocusDelegate(f.focusableLiveTargetRef).Children(
+					fdBox(f.focusableLiveTargetRef, 20, 10).Focusable(true),
+					fdBox(f.focusableLiveDisabled, 20, 10).Disabled(true)),
 				// Delegating outer -> focusable middle -> disabled child keeps Blur.
-				fdBox(f.nestedOuter, 80, 30).FocusDelegate(f.innerRef).Child(
-					fdBox(f.nestedMid, 60, 20).Focusable(true).Child(fdBox(f.nestedDisabled, 20, 10).Disabled(true))),
+				fdBox(f.nestedOuter, 80, 30).FocusDelegate(f.nestedTargetRef).Children(
+					fdBox(f.nestedMid, 60, 20).Focusable(true).Child(fdBox(f.nestedDisabled, 20, 10).Disabled(true)),
+					fdBox(f.nestedTargetRef, 20, 10).Focusable(true)),
 				// Disabled child under a plain container: Blur.
 				fdBox(f.plainDisabledParent, 80, 30).Child(fdBox(f.plainDisabled, 20, 10).Disabled(true)),
 				ov,
@@ -784,6 +858,7 @@ func TestFocusDelegatePointerPress(t *testing.T) {
 		for name, r := range map[string]*Ref{
 			"plain parent":              f.plainDisabled,
 			"focusable host dead guard": f.focusableHostDisabled,
+			"focusable host live guard": f.focusableLiveDisabled,
 			"focusable middle ancestor": f.nestedDisabled,
 		} {
 			fdPointerClick(hc, f.node(f.otherRef), PointerMouse, ModifierNone)
@@ -837,38 +912,49 @@ func TestFocusDelegatePointerPress(t *testing.T) {
 
 func TestFocusDelegateSelectionScopePress(t *testing.T) {
 	t.Parallel()
-	hRef, innerRef, textRef, blankRef, outsideRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	scopeRef, hRef, innerRef, textRef, blankRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
 	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 		Width: 400, Height: 300,
-		Root: Column(
-			fdBox(hRef, 300, 150).FocusDelegate(innerRef).Children(
-				SelectionScope(Column(
+		Root: SelectionScope(
+			fdBox(scopeRef, 300, 150).Child(
+				fdBox(hRef, 280, 140).FocusDelegate(innerRef).Children(
 					Text("selectable sample").Ref(textRef),
 					fdBox(blankRef, 200, 40),
+					fdBox(innerRef, 60, 20).Focusable(true),
 				)),
-				fdBox(outsideRef, 100, 20),
-				fdBox(innerRef, 60, 20).Focusable(true),
-			),
 		),
 	})
 	node := func(r *Ref) *RenderNode { return hc.liveTree().arena.resolve(r.NodeID()) }
-	fdPointerClick(hc, node(textRef), PointerMouse, ModifierNone)
-	if hc.win.focus.nodeID == innerRef.NodeID() {
-		t.Fatal("text press inside SelectionScope must stay a selection gesture")
+	textBounds := node(textRef).bounds
+	start := Point{X: textBounds.X + 2, Y: textBounds.Y + textBounds.Height/2}
+	end := Point{X: textBounds.X + 50, Y: start.Y}
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+		Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: start,
+	})
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+		Buttons: PointerButtonsPrimary, Position: end,
+	})
+	hc.win.sendPointer(PointerEvent{
+		Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true,
+		Button: PointerButtonPrimary, Position: end,
+	})
+	hc.Settle()
+	if !hc.win.textSel.active {
+		t.Fatal("text drag must create an active read-only selection")
 	}
+	fdExpectFocus(t, hc, scopeRef, "selection drag focuses the scope")
 	fdPointerClick(hc, node(blankRef), PointerMouse, ModifierShift)
-	if hc.win.focus.nodeID == innerRef.NodeID() {
-		t.Fatal("Shift+primary selection extension must not delegate focus")
+	fdExpectFocus(t, hc, scopeRef, "Shift+primary keeps scope focus")
+	if !hc.win.textSel.active {
+		t.Fatal("Shift+primary must preserve the active read-only selection")
 	}
-	// A plain press on blank space inside the scope still lands on the scope
-	// itself (it is focus-eligible), so the delegate only serves blank space
-	// outside the scope subtree.
 	fdPointerClick(hc, node(blankRef), PointerMouse, ModifierNone)
-	if got := hc.win.focus.nodeID; !got.Valid() || got == innerRef.NodeID() {
-		t.Fatalf("plain blank press inside scope: focus = %d, want the scope host", got)
+	fdExpectFocus(t, hc, innerRef, "plain blank press delegates through the scope host")
+	if hc.win.textSel.active {
+		t.Fatal("plain blank press must clear the read-only selection")
 	}
-	fdPointerClick(hc, node(outsideRef), PointerMouse, ModifierNone)
-	fdExpectFocus(t, hc, innerRef, "blank press outside the scope")
 	assertNoVerifyErr(t, hc)
 }
 
@@ -1034,8 +1120,10 @@ func TestFocusDelegateSameIDReuseBecomesDelegate(t *testing.T) {
 	hc.Frame()
 	hc.Settle()
 	fdExpectFocus(t, hc, bRef, "Focus(X) after X became a delegate host settles on B")
+	if got := xRef.NodeID(); got != x {
+		t.Fatalf("X NodeID changed across delegate reuse: got %d, want %d", got, x)
+	}
 
-	hc.win.requestFocusNode(x)
 	for _, open := range []bool{false, true} {
 		for _, intent := range []pendingFocusIntent{
 			{kind: focusIntentNode, nodeID: x},
@@ -1094,6 +1182,42 @@ func TestFocusDelegateWillLeaveFocusedNode(t *testing.T) {
 		t.Fatal("no focus and no intent must not leave")
 	}
 	w.focus.nodeID = aRef.NodeID()
+	t.Run("controlled_strict_delegate_focus_back_preserves_composition", func(t *testing.T) {
+		t.Parallel()
+		stateA := NewTextFieldState("a")
+		stateB := NewTextFieldState("b")
+		hostRef, aRef, bRef := NewRef(), NewRef(), NewRef()
+		var changes []string
+		hc := newIMEHeadless(t, Column(
+			fdBox(hostRef, 220, 40).FocusDelegate(aRef).Child(
+				EditableText(EditableTextSpec{
+					State:      stateA,
+					Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+					OnChange:   func(_ *Cx, value string) { changes = append(changes, value) },
+				}).Ref(aRef).ID("delegate-strict-a").Style(imeFieldStyle())),
+			EditableText(EditableTextSpec{State: stateB}).Ref(bRef).Style(imeFieldStyle()),
+		), 320, 120)
+		idA := focusEditableByID(t, hc, "delegate-strict-a")
+		hc.win.sendPreedit("x", 1)
+		if !hc.win.ime.comp.active {
+			t.Fatal("missing active strict composition")
+		}
+		hc.Focus(uint64(bRef.NodeID()))
+		if !hc.win.deferFocusForStrictComposition(hc.win.pipeline.tree.rootNode(), false, 0) {
+			t.Fatal("strict focus transition did not enter the deferred window")
+		}
+		hc.Run(func(any) { hostRef.Focus(hc.win.pipeline.tree.baseCx()) })
+		if hc.FocusedNode() != uint64(idA) || hc.win.focus.deferred.active {
+			t.Fatalf("delegate focus-back = %d, deferred=%v; want A/%v", hc.FocusedNode(), hc.win.focus.deferred.active, false)
+		}
+		if !hc.win.ime.comp.active || hc.win.ime.comp.text != "x" {
+			t.Fatalf("delegate focus-back committed or lost composition: %+v", hc.win.ime.comp)
+		}
+		if len(changes) != 0 || stateA.PeekText() != "a" {
+			t.Fatalf("delegate focus-back committed strict text: changes=%v text=%q", changes, stateA.PeekText())
+		}
+		assertFrameOracle(t, hc, "delegate strict focus-back")
+	})
 }
 
 func fdCountSem(n SemNode) int {
@@ -1156,8 +1280,11 @@ func TestFocusDelegateSemanticsAndAgentFocus(t *testing.T) {
 	}
 
 	// Agent focus succeeds through the delegate and lands on the inner node.
-	if st := runSemAction(hc.win, hostRef.NodeID(), semActFocus, ""); st != semActionOK {
-		t.Fatalf("agent focus status = %v, want OK", st)
+	res := hc.win.actForAgent(corebridge.AgentActRequest{
+		Rev: hc.win.agentWaitState().SemRev, Target: "host", Op: "focus", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if res.Err != nil || !res.Executed {
+		t.Fatalf("public agent focus result = %+v, want executed success", res)
 	}
 	hc.Settle()
 	fdExpectFocus(t, hc, innerRef, "agent focus")
@@ -1167,8 +1294,11 @@ func TestFocusDelegateSemanticsAndAgentFocus(t *testing.T) {
 	hc.Settle()
 	innerDisabled.Set(true)
 	hc.Settle()
-	if st := runSemAction(hc.win, hostRef.NodeID(), semActFocus, ""); st != semActionDisabled {
-		t.Fatalf("agent focus on disabled target = %v, want Disabled", st)
+	res = hc.win.actForAgent(corebridge.AgentActRequest{
+		Rev: hc.win.agentWaitState().SemRev, Target: "host", Op: "focus", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+		t.Fatalf("public agent focus on disabled target = %+v, want Disabled", res)
 	}
 	if hc.win.focus.nodeID != 0 {
 		t.Fatal("failed agent focus must not move focus")
@@ -1295,6 +1425,20 @@ func TestFocusDelegateTriggerOwnerNilTrigger(t *testing.T) {
 	tree := f.hc.liveTree()
 	if owner, dangling := resolveTriggerRovingOwner(tree, nil, nil); owner != nil || dangling {
 		t.Fatalf("nil trigger = (%v,%v), want (nil,false)", owner, dangling)
+	}
+	group := f.groupID()
+	missingRef := NewRef()
+	snap := &preFrameFocusSnapshot{
+		hasSnapshot: true, prevFocusedID: f.t2Ref.NodeID(), prevFocusedRef: missingRef, focusedRestoreGroup: group,
+	}
+	if gotGroup, gotHost := resolveTriggerRovingGroupID(tree, missingRef, 0, nil, snap, nil); gotGroup != group || gotHost != snap.prevFocusedID {
+		t.Fatalf("unmounted Ref snapshot match = (%d,%d), want (%d,%d)", gotGroup, gotHost, group, snap.prevFocusedID)
+	}
+	missingNode := NodeID(nodeSlotMask)
+	snap.prevFocusedID = missingNode
+	snap.prevFocusedRef = nil
+	if gotGroup, gotHost := resolveTriggerRovingGroupID(tree, nil, missingNode, nil, snap, nil); gotGroup != group || gotHost != missingNode {
+		t.Fatalf("unmounted node snapshot match = (%d,%d), want (%d,%d)", gotGroup, gotHost, group, missingNode)
 	}
 }
 

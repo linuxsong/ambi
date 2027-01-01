@@ -159,10 +159,12 @@ func (d *DivElement) ExcludeFocus(v bool) *DivElement {
 
 // FocusDelegate forwards focus requests for this container to target when the
 // container itself cannot receive focus. target must be bound to a strict
-// descendant in the same overlay layer; otherwise the request fails and the
-// current focus is kept. Delegation applies to programmatic focus, overlay
-// focus restoration, agent focus, and primary pointer presses on non-focusable
-// content. It does not add a Tab stop. Passing nil clears the delegate.
+// descendant in the same overlay layer. Programmatic focus, overlay focus
+// restoration, and agent focus keep the current focus when delegation fails.
+// A failed delegate on a primary pointer press continues searching outward and
+// falls back to default blur semantics. Delegation applies to primary pointer
+// presses on non-focusable content and does not add a Tab stop. Passing nil
+// clears the delegate.
 func (d *DivElement) FocusDelegate(target *Ref) *DivElement {
 	if d == nil {
 		return nil

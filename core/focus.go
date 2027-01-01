@@ -63,6 +63,7 @@ type overlayFocusEntry struct {
 	triggerRef         *Ref
 	triggerNode        NodeID
 	triggerRovingGroup NodeID
+	triggerRovingHost  NodeID
 }
 
 type prevRovingScope struct {
@@ -1067,27 +1068,31 @@ func resolveFocusIntentPlan(
 // matchesFocusDelegateHost reports whether the trigger identifies a captured
 // ancestor whose focusDelegate chain led to the pre-frame focused node.
 func (s *preFrameFocusSnapshot) matchesFocusDelegateHost(t *treeStore, triggerRef *Ref, triggerNode NodeID) bool {
+	return s.focusDelegateHostID(t, triggerRef, triggerNode) != 0
+}
+
+func (s *preFrameFocusSnapshot) focusDelegateHostID(t *treeStore, triggerRef *Ref, triggerNode NodeID) NodeID {
 	if len(s.prevFocusedDelegates) == 0 {
-		return false
+		return 0
 	}
 	if triggerRef != nil {
 		for _, d := range s.prevFocusedDelegates {
 			if d.ref != nil && triggerRef == d.ref {
-				return true
+				return d.id
 			}
 		}
-		return false
+		return 0
 	}
 	tid, ok := normalizeTriggerNodeID(t, triggerNode)
 	if !ok {
-		return false
+		return 0
 	}
 	for _, d := range s.prevFocusedDelegates {
 		if tid == d.id {
-			return true
+			return d.id
 		}
 	}
-	return false
+	return 0
 }
 
 func resolveTriggerRovingGroupID(
@@ -1097,33 +1102,45 @@ func resolveTriggerRovingGroupID(
 	ovNode *RenderNode,
 	snap *preFrameFocusSnapshot,
 	resolveRef func(*Ref) NodeID,
-) NodeID {
-	if trig := resolveOverlayTriggerOriginNode(t, triggerRef, triggerNode, ovNode, resolveRef); trig != nil {
+) (NodeID, NodeID) {
+	trig := resolveOverlayTriggerOriginNode(t, triggerRef, triggerNode, ovNode, resolveRef)
+	if trig != nil {
 		owner, dangling := resolveTriggerRovingOwner(t, trig, resolveRef)
 		if owner != nil {
-			return owner.id
+			return owner.id, trig.id
 		}
 		if !dangling {
-			return 0
+			return 0, 0
 		}
 	}
 	if snap != nil && snap.hasSnapshot && snap.focusedRestoreGroup.Valid() {
-		var matched bool
-		if triggerRef != nil {
-			matched = triggerRef == snap.prevFocusedRef
-		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
-			matched = tid == snap.prevFocusedID
+		var matchedHost NodeID
+		if trig != nil {
+			for _, d := range snap.prevFocusedDelegates {
+				if trig.id == d.id {
+					matchedHost = d.id
+					break
+				}
+			}
+		} else {
+			if triggerRef != nil {
+				if triggerRef == snap.prevFocusedRef {
+					matchedHost = snap.prevFocusedID
+				}
+			} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok && tid == snap.prevFocusedID {
+				matchedHost = snap.prevFocusedID
+			}
+			if !matchedHost.Valid() {
+				matchedHost = snap.focusDelegateHostID(t, triggerRef, triggerNode)
+			}
 		}
-		if !matched {
-			matched = snap.matchesFocusDelegateHost(t, triggerRef, triggerNode)
-		}
-		if matched {
+		if matchedHost.Valid() {
 			if g := t.arena.resolve(snap.focusedRestoreGroup); isActiveRovingGroup(g) {
-				return g.id
+				return g.id, matchedHost
 			}
 		}
 	}
-	return 0
+	return 0, 0
 }
 
 func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRef func(*Ref) NodeID) (NodeID, bool) {
@@ -1391,13 +1408,15 @@ func syncAndPruneOverlayStackPlan(tree *treeStore, snap *preFrameFocusSnapshot, 
 		e.triggerRef = ov.spec.triggerRef
 		e.triggerNode = ov.spec.triggerNode
 		if specChanged {
-			e.triggerRovingGroup = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, nil, resolveRef)
+			e.triggerRovingGroup, e.triggerRovingHost = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, nil, resolveRef)
 		} else if trig := resolveOverlayTriggerOriginNode(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef); trig != nil {
 			owner, dangling := resolveTriggerRovingOwner(tree, trig, resolveRef)
 			if owner != nil {
 				e.triggerRovingGroup = owner.id
-			} else if !dangling {
+				e.triggerRovingHost = trig.id
+			} else if !dangling || !e.triggerRovingHost.Valid() || trig.id != e.triggerRovingHost {
 				e.triggerRovingGroup = 0
+				e.triggerRovingHost = 0
 			}
 		}
 		stack[kept] = e
@@ -1515,6 +1534,7 @@ func enterNewOverlaysOnCommitPlan(
 			prune.inheritedVisible,
 			resolveRef,
 		)
+		triggerRovingGroup, triggerRovingHost := resolveTriggerRovingGroupID(tree, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, snap, resolveRef)
 		stack = append(stack, overlayFocusEntry{
 			overlayID:          ovID,
 			returnFocus:        retFocus,
@@ -1523,7 +1543,8 @@ func enterNewOverlaysOnCommitPlan(
 			isModal:            ov.isIndependentModal(),
 			triggerRef:         ov.spec.triggerRef,
 			triggerNode:        ov.spec.triggerNode,
-			triggerRovingGroup: resolveTriggerRovingGroupID(tree, ov.spec.triggerRef, ov.spec.triggerNode, ovNode, snap, resolveRef),
+			triggerRovingGroup: triggerRovingGroup,
+			triggerRovingHost:  triggerRovingHost,
 		})
 		newIDs[newCount] = ovID
 		newCount++

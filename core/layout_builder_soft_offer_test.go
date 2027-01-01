@@ -26,8 +26,7 @@ func TestLayoutBuilderSoftOfferBreakpointContentProbe(t *testing.T) {
 	}
 	for _, width := range []float32{500, 300, 500} {
 		before := builds
-		hc.Run(func(any) { contentWidth.Set(width) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { contentWidth.Set(width) })
 		if delta := builds - before; delta > 2 {
 			t.Fatalf("content %v rebuilt %d times, want <= 2", width, delta)
 		}

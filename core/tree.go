@@ -1744,13 +1744,17 @@ func (t *treeStore) findEnvDep(parent *envScope, keyID uint32) *sourceCore {
 			return s.dep
 		}
 	}
+	// A reference tree holds its own stand-ins for the App-level dependencies here.
+	if dep := t.defaultEnvDeps[keyID]; dep != nil {
+		return dep
+	}
 	switch keyID {
 	case controlSizeEnvKey.id:
 		return t.app.ensureControlSizeDep()
 	case componentStylesEnvKey.id:
 		return t.app.ensureComponentStylesDep()
 	default:
-		return t.defaultEnvDeps[keyID]
+		return nil
 	}
 }
 

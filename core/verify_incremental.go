@@ -26,38 +26,10 @@ const oraclePreservedFlags = flagHasHover | flagHasFocusWithin | flagHasFocus | 
 // oracleRetainedLBReconcileFlags carries own flags that LayoutBuilder descendants
 // keep when their builder is not re-run. Effective flags are excluded because the
 // reference tree always re-derives them in a forced Phase 2 pass.
-const oracleRetainedLBReconcileFlags = flagOwnPrivate | flagOwnHidden | flagOwnDisabled | flagInErrorFallback | flagFocusable |
+const oracleRetainedLBReconcileFlags = flagOwnPrivate | flagOwnHidden | flagOwnDisabled | flagFocusable |
 	flagIgnorePointer | flagRovingActive | flagRovingExcluded |
 	flagInteractionScope | flagInheritInteraction | flagBlockActivation | flagOwnFocusExcluded |
 	flagSelectableText | flagSelectionScope | flagSelectionExcluded
-
-// oracleRetainedLBReconcileDirty marks every LayoutBuilder descendant of the
-// reference tree as pending reconcile. The reference tree must not inherit the
-// main tree's incremental decisions (dirty bits, buildSub states), so a replayed
-// Path 2 re-runs the whole retained subtree and independently proves that the
-// main tree's partial update produced the same result.
-const oracleRetainedLBReconcileDirty = dirtyReconcile | subDirtyReconcile
-
-// settleOracleRetainedLBReconcileDirty drops the synthetic pending-reconcile bits
-// that clonePreFrameTree seeded on LayoutBuilder descendants the replay never
-// visited (for example everything below a builder that neither rebuilt nor ran
-// Path 2), so the final dirty comparison only sees bits a reconcile really left.
-func settleOracleRetainedLBReconcileDirty(refTree *treeStore) {
-	var walk func(n *RenderNode, insideLB bool)
-	walk = func(n *RenderNode, insideLB bool) {
-		if n == nil {
-			return
-		}
-		if insideLB {
-			n.dirty &^= oracleRetainedLBReconcileDirty
-		}
-		childInsideLB := insideLB || n.kind == kindLayoutBuilder
-		for _, ch := range n.children {
-			walk(ch, childInsideLB)
-		}
-	}
-	walk(refTree.rootNode(), false)
-}
 
 type oracleMismatchError struct {
 	msg string
@@ -1095,7 +1067,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst *RenderNode
 	}
 	var cloneNode func(src, parent *RenderNode, insideLB bool) *RenderNode
-	envMap := make(map[*envScope]*envScope)
+	var retained *retainedLBCloner
+	if mainTree.layoutBuilderCount > 0 {
+		retained = newRetainedLBCloner(mainTree, refTree)
+	}
 	cloneNode = func(src, parent *RenderNode, insideLB bool) *RenderNode {
 		if src == nil || src.flags&flagDead != 0 {
 			return nil
@@ -1128,7 +1103,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.declaredStyle = src.declaredStyle
 		if insideLB {
 			dst.flags = src.flags & (flagMounted | oraclePreservedFlags | oracleRetainedLBReconcileFlags)
-			dst.dirty = oracleRetainedLBReconcileDirty
+			dst.dirty = src.dirty & (dirtyReconcile | subDirtyReconcile)
 		} else {
 			dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
 		}
@@ -1137,7 +1112,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		if needsPreFrameCold(src) || (insideLB && src.cold != nil) {
 			clonePreFrameCold(refTree, src, dst)
 			if insideLB && src.cold != nil {
-				cloneRetainedLBDescendantCold(refTree, src.cold, dst.ensureCold(), envMap)
+				cloneRetainedLBDescendantCold(src.cold, dst.ensureCold())
+				retained.cloneProviders(src.cold, dst.cold)
+				retained.addSubscriber(src, dst)
 			}
 			if src.cold != nil && src.cold.globalKey.Valid() {
 				gkPairs = append(gkPairs, gkPair{
@@ -1192,6 +1169,9 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 	if refRoot == nil {
 		freezeOracleSelectionAndFocusBaselines(mainTree, refTree, idMap)
 		return refTree
+	}
+	if retained != nil {
+		retained.subscribe()
 	}
 	if refTree.layoutBuilderCount > 0 {
 		refTree.ids.dirty = true
@@ -1389,26 +1369,92 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 	}
 }
 
-// cloneOracleEnvScope returns the isolated copy of src memoized in envMap, cloning
-// ancestors first. Scopes owned by non-retained ancestors become detached snapshots
-// until childCxForNode re-links them to the reference tree.
-func cloneOracleEnvScope(refTree *treeStore, src *envScope, envMap map[*envScope]*envScope) *envScope {
+// retainedLBCloner carries the provider side of retained LayoutBuilder content into
+// the reference tree. A builder that runs no Path this frame keeps descendants built
+// in an earlier frame, so a provider changing above them must leave the same pending
+// reconcile work in both trees. The reference tree derives that work itself, which
+// takes the previous provider values and the subscriptions to them.
+type retainedLBCloner struct {
+	refTree *treeStore
+	envs    map[*envScope]*envScope
+	deps    map[*sourceCore]*sourceCore
+	subs    []retainedLBSub
+}
+
+type retainedLBSub struct {
+	src, dst *nodeSubscriber
+}
+
+func newRetainedLBCloner(mainTree, refTree *treeStore) *retainedLBCloner {
+	c := &retainedLBCloner{
+		refTree: refTree,
+		envs:    make(map[*envScope]*envScope),
+		deps:    map[*sourceCore]*sourceCore{mainTree.themeDep: refTree.themeDep},
+	}
+	for keyID, dep := range mainTree.defaultEnvDeps {
+		c.cloneDefaultDep(keyID, dep)
+	}
+	c.cloneDefaultDep(controlSizeEnvKey.id, refTree.app.ensureControlSizeDep())
+	c.cloneDefaultDep(componentStylesEnvKey.id, refTree.app.ensureComponentStylesDep())
+	return c
+}
+
+func (c *retainedLBCloner) cloneDefaultDep(keyID uint32, dep *sourceCore) {
+	refDep := &sourceCore{ownerApp: c.refTree.app}
+	c.refTree.defaultEnvDeps[keyID] = refDep
+	c.deps[dep] = refDep
+}
+
+func (c *retainedLBCloner) cloneProviders(sc, dc *nodeCold) {
+	if sc.theme != nil && sc.theme.dep != nil {
+		c.deps[sc.theme.dep] = dc.theme.dep
+	}
+	dc.envScopes = slices.Clone(sc.envScopes)
+	for i := range dc.envScopes {
+		dc.envScopes[i].scope = c.cloneEnvScope(sc.envScopes[i].scope)
+	}
+}
+
+// cloneEnvScope returns the isolated copy of src, cloning ancestors first.
+func (c *retainedLBCloner) cloneEnvScope(src *envScope) *envScope {
 	if src == nil {
 		return nil
 	}
-	if cloned, ok := envMap[src]; ok {
+	if cloned, ok := c.envs[src]; ok {
 		return cloned
 	}
 	cloned := &envScope{
-		parent: cloneOracleEnvScope(refTree, src.parent, envMap),
+		parent: c.cloneEnvScope(src.parent),
 		keyID:  src.keyID,
 		val:    src.val,
 	}
 	if src.dep != nil {
-		cloned.dep = &sourceCore{ownerApp: refTree.app}
+		cloned.dep = &sourceCore{ownerApp: c.refTree.app}
+		c.deps[src.dep] = cloned.dep
 	}
-	envMap[src] = cloned
+	c.envs[src] = cloned
 	return cloned
+}
+
+// addSubscriber queues a retained node for subscribe. Nested builders are left out:
+// their runs replay from the tape.
+func (c *retainedLBCloner) addSubscriber(src, dst *RenderNode) {
+	if src.cold.buildSub != nil && src.kind != kindLayoutBuilder {
+		c.subs = append(c.subs, retainedLBSub{src: src.cold.buildSub, dst: dst.cold.buildSub})
+	}
+}
+
+// subscribe connects retained nodes to the reference tree's own copies of the
+// provider dependencies they read. Shared sources stay untouched: their changes
+// happen before the frame and arrive through the cloned dirty bits.
+func (c *retainedLBCloner) subscribe() {
+	for _, sub := range c.subs {
+		for _, rec := range sub.src.deps {
+			if dep, ok := rec.dep.(*sourceCore); ok && c.deps[dep] != nil {
+				c.deps[dep].depSubscribe(sub.dst)
+			}
+		}
+	}
 }
 
 // cloneRetainedTextCold copies text semantics without layout caches or mutable
@@ -1441,7 +1487,7 @@ func cloneRetainedTextCold(src *textCold) *textCold {
 	return dst
 }
 
-func cloneRetainedLBDescendantCold(refTree *treeStore, sc, dc *nodeCold, envMap map[*envScope]*envScope) {
+func cloneRetainedLBDescendantCold(sc, dc *nodeCold) {
 	dc.explicitID = sc.explicitID
 	dc.scopeIDs = slices.Clone(sc.scopeIDs)
 	dc.styleChain = styleChain{s0: sc.styleChain.s0, s1: sc.styleChain.s1}
@@ -1454,15 +1500,15 @@ func cloneRetainedLBDescendantCold(refTree *treeStore, sc, dc *nodeCold, envMap 
 		dc.paintBindings = &cp
 	}
 	dc.buildFn = sc.buildFn
-	dc.envScopes = slices.Clone(sc.envScopes)
-	for i := range dc.envScopes {
-		dc.envScopes[i].scope = cloneOracleEnvScope(refTree, sc.envScopes[i].scope, envMap)
-	}
 	if sc.text != nil {
 		dc.text = cloneRetainedTextCold(sc.text)
 	}
 	if sc.interact != nil {
 		cp := *sc.interact
+		if cp.extDnd != nil {
+			extDnd := *cp.extDnd
+			cp.extDnd = &extDnd
+		}
 		dc.interact = &cp
 	}
 	if sc.semantics != nil {
@@ -1875,6 +1921,28 @@ func seedVerifyScrollbarState(refPipe *framePipeline, scrollbarNow time.Time) {
 	walk(refPipe.tree.rootNode())
 }
 
+// checkRetainedLBReconcileOwner enforces who owns reconcile work left at frame end:
+// pending bits below a LayoutBuilder require subReconcileDirty on the nearest one,
+// or nothing would ever run Path 2 for them. Overlay and VirtualScroll hosts schedule
+// their own content, so the search restarts there.
+func checkRetainedLBReconcileOwner(n, lbNode *RenderNode) error {
+	if pending := n.dirty & (dirtyReconcile | subDirtyReconcile); pending != 0 && lbNode != nil && !lbNode.layoutBuilderCold().subReconcileDirty {
+		return mismatchf("%s keeps reconcile bits %#x that its LayoutBuilder does not own", canonicalPathOfNode(n), uint64(pending))
+	}
+	switch {
+	case n.isLayoutBuilder():
+		lbNode = n
+	case n.isLayerBoundaryHost():
+		lbNode = nil
+	}
+	for _, ch := range n.children {
+		if err := checkRetainedLBReconcileOwner(ch, lbNode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *framePipeline) verifyFrameAgainstOracle(
 	rootEl Element,
 	width, height, scale float32,
@@ -1912,6 +1980,11 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 ) (err error) {
 	if p == nil || p.tree == nil || refTree == nil {
 		return nil
+	}
+	if p.tree.layoutBuilderCount > 0 {
+		if err := checkRetainedLBReconcileOwner(p.tree.rootNode(), nil); err != nil {
+			return err
+		}
 	}
 	app := p.tree.app
 	scale = normalizeScale(scale)
@@ -2015,9 +2088,6 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 		refPipe.handleIndex.openFrame()
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
-		if refTree.layoutBuilderCount > 0 {
-			settleOracleRetainedLBReconcileDirty(refTree)
-		}
 		if refTree.ids.dirty {
 			refTree.rebuildIDIndex()
 		}

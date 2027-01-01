@@ -49,8 +49,7 @@ func TestLayoutBuilderR1P1RetainedColdEditableAndLinkOracle(t *testing.T) {
 	edNode.cold.editable.preferredX = editablePreferredX{x: 42.5, valid: true}
 
 	// Frame 2: dirty unrelated sibling so LB is retained untouched and cloneRetainedLBDescendantCold runs under Oracle.
-	hc.Run(func(any) { sibW.Set(65) })
-	hc.Frame()
+	runLBFrames(t, hc, func(any) { sibW.Set(65) })
 	if errs := hc.Errors(); len(errs) != 0 {
 		t.Fatalf("unexpected errors on retained LB cold clone frame: %v", errs)
 	}
@@ -136,8 +135,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 		).Style(NewStyle().Width(240).Height(160).Build())
 
 		hc := newLBHeadless(t, root, 240, 160, true)
-		hc.Run(func(any) { handoff.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { handoff.Set(true) })
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("overlay single-frame handoff failed: %v", errs)
 		}
@@ -196,8 +194,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 		).Style(NewStyle().Width(240).Height(160).Build())
 
 		hc := newLBHeadless(t, root, 240, 160, true)
-		hc.Run(func(any) { handoff.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { handoff.Set(true) })
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("clean overlay single-frame handoff to main failed: %v", errs)
 		}
@@ -264,8 +261,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 				}
 
 				hc := newLBHeadless(t, root, 200, 60, true)
-				hc.Run(func(any) { handoff.Set(true) })
-				hc.Frame()
+				runLBFrames(t, hc, func(any) { handoff.Set(true) })
 				if errs := hc.Errors(); len(errs) != 0 {
 					t.Fatalf("nested LB handoff (%s) failed: %v", name, errs)
 				}
@@ -391,14 +387,13 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 								t.Fatalf("expected neg-inner-lb frozen with lbDiagCycle, got %v", innerNode)
 							}
 							// Trigger sibling duplicate while neg-inner-lb is frozen AND has dirtyPostLayout (skipped during Phase 1, stays frozen in Phase 3b).
-							hc.Run(func(any) {
+							runLBFrames(t, hc, func(any) {
 								hc.win.pipeline.tree.markDirty(innerNode, dirtyPostLayout)
 								takeDup.Set(true)
 							})
 						} else {
-							hc.Run(func(any) { takeDup.Set(true) })
+							runLBFrames(t, hc, func(any) { takeDup.Set(true) })
 						}
-						hc.Frame()
 						if !errors.Is(caughtErr, wantErr) {
 							t.Fatalf("%s: caughtErr = %v, want %v", label, caughtErr, wantErr)
 						}
@@ -442,8 +437,7 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 		})
 
 		hc := newLBHeadless(t, root, 160, 80, true)
-		hc.Run(func(any) { triggerDup.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { triggerDup.Set(true) })
 		if !errors.Is(outerErr, errDuplicateRef) {
 			t.Fatalf("fallback hidden innerLB conflict err = %v, want errDuplicateRef", outerErr)
 		}
@@ -659,8 +653,7 @@ func TestLayoutBuilderR1P1EarlyAbortPreservesBlockedState(t *testing.T) {
 			return layout.Size[float32]{}, false
 		}
 
-		hc.Run(func(any) { boomMeasure.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { boomMeasure.Set(true) })
 		if sibErr == nil {
 			t.Fatal("expected sibling ErrorBoundary to catch main-sibling-measure-boom")
 		}
@@ -765,8 +758,7 @@ func TestLayoutBuilderR1P1StrictDirtyPostLayoutCollapsedHiddenOracle(t *testing.
 		origC := lbNode.layoutBuilderCold().lastConstraints
 
 		// Frame 2: narrow OverflowRow so LB collapses.
-		hc.Run(func(any) { rowW.Set(110) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { rowW.Set(110) })
 		if lbNode.flags&flagCollapsed == 0 {
 			t.Fatal("expected p1-7-lb collapsed on narrow OverflowRow")
 		}
@@ -775,15 +767,13 @@ func TestLayoutBuilderR1P1StrictDirtyPostLayoutCollapsedHiddenOracle(t *testing.
 		}
 
 		// Frame 3: while collapsed, toggle Hidden(true).
-		hc.Run(func(any) { hideLB.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hideLB.Set(true) })
 		if lbNode.dirty&dirtyPostLayout != 0 {
 			t.Fatalf("dirtyPostLayout leaked after Hidden(true) while collapsed: %#x", lbNode.dirty)
 		}
 
 		// Frame 4: while STILL collapsed, toggle Hidden(false) -> records lb.needsBuild=true, clears dirtyPostLayout, strict Oracle clean!
-		hc.Run(func(any) { hideLB.Set(false) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hideLB.Set(false) })
 		if lbNode.dirty&dirtyPostLayout != 0 {
 			t.Fatalf("dirtyPostLayout leaked after Hidden(false) while collapsed: %#x", lbNode.dirty)
 		}
@@ -795,8 +785,7 @@ func TestLayoutBuilderR1P1StrictDirtyPostLayoutCollapsedHiddenOracle(t *testing.
 		}
 
 		// Frame 5: widen OverflowRow back to exact original width (220) -> identical constraints must still rebuild cleanly!
-		hc.Run(func(any) { rowW.Set(220) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { rowW.Set(220) })
 		if lbNode.flags&flagCollapsed != 0 {
 			t.Fatal("expected p1-7-lb uncollapsed after widening")
 		}
@@ -839,8 +828,7 @@ func TestLayoutBuilderR1P1OracleTapeAndHostScopedKey(t *testing.T) {
 		})
 
 		hc := newLBHeadless(t, root, 160, 40, true)
-		hc.Run(func(any) { raw.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { raw.Set(1) })
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("Computed-driven retained LB handoff failed under Oracle: %v", errs)
 		}
@@ -885,11 +873,9 @@ func TestLayoutBuilderR1P1OracleTapeAndHostScopedKey(t *testing.T) {
 
 		hc := newLBHeadless(t, root, 200, 120, true)
 		// Frame 2: brand-new Overlay host mounts LB with same GlobalKey (exercises hostPath != "" branch).
-		hc.Run(func(any) { showInOverlay.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { showInOverlay.Set(true) })
 		// Frame 3: pre-existing Overlay host LB has sub-reconcile dirty (exercises verifyRefToMain / preFrameMainToRef hit).
-		hc.Run(func(any) { ovSubState.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { ovSubState.Set(1) })
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("live Main->Overlay same-GK LB transitions failed Oracle: %v", errs)
 		}

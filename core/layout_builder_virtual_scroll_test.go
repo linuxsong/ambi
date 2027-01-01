@@ -36,8 +36,7 @@ func TestVirtualRowLayoutBuilderBuildsAndRebuilds(t *testing.T) {
 	if err != nil || info.Bounds.Width != 80 {
 		t.Fatalf("initial row child bounds = %+v, err=%v", info.Bounds, err)
 	}
-	hc.Run(func(any) { rowW.Set(120) })
-	hc.Frame()
+	runLBFrames(t, hc, func(any) { rowW.Set(120) })
 	if builds != 4 {
 		t.Fatalf("row LB builds after width change = %d, want 4", builds)
 	}
@@ -93,8 +92,7 @@ func TestVirtualRowLBPendingPrecheckAndHiddenState(t *testing.T) {
 	if builds != 2 {
 		t.Fatalf("changed parity builds = %d, want 2", builds)
 	}
-	hc.Run(func(any) { hidden.Set(true) })
-	hc.Frame()
+	runLBFrames(t, hc, func(any) { hidden.Set(true) })
 	lbNode = findNodeByID(tree.rootNode(), "row-lb")
 	if builds != 2 {
 		t.Fatalf("hidden row LB ran Path 1: builds=%d", builds)
@@ -102,8 +100,7 @@ func TestVirtualRowLBPendingPrecheckAndHiddenState(t *testing.T) {
 	if !lbNode.layoutBuilderCold().needsBuild || lbNode.dirty&dirtyPostLayout != 0 {
 		t.Fatalf("hidden row LB cold state = needsBuild=%v dirty=%#x flags=%#x childHidden=%v", lbNode.layoutBuilderCold().needsBuild, lbNode.dirty, lbNode.flags, lbNode.layoutBuilderCold().childStyleCtx.hidden)
 	}
-	hc.Run(func(any) { hidden.Set(false) })
-	hc.Frame()
+	runLBFrames(t, hc, func(any) { hidden.Set(false) })
 	if builds != 3 {
 		t.Fatalf("visible row LB builds = %d, want 3", builds)
 	}

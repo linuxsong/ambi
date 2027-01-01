@@ -83,8 +83,12 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 		return false
 	}
 	hasContainers := p.tree.virtualScrollCount > 0
-	if !hasContainers && p.tree.layoutBuilderCount == 0 {
-		p.clearStalePostLayoutDirtyWhenEmpty(layerID)
+	if !hasContainers {
+		if p.tree.layoutBuilderCount == 0 {
+			p.clearStalePostLayoutDirtyWhenEmpty(layerID)
+		} else {
+			clearPostLayoutSubDirty(scopeRoot, layerID != 0)
+		}
 	}
 	hasCmds := st != nil && st.scrollBatch.hasUnconsumed()
 	idx := &p.handleIndex

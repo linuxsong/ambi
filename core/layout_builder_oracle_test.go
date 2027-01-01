@@ -71,14 +71,12 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatal("first-frame hidden LB must keep hasBuilt=false")
 		}
 
-		hc.Run(func(any) { hidden.Set(false) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hidden.Set(false) })
 		if buildCount != 1 || lastSeen.MinWidth != 180 || lastSeen.MinHeight != 60 {
 			t.Fatalf("unhidden LB buildCount=%d constraints=%+v, want 1 / 180x60", buildCount, lastSeen)
 		}
 
-		hc.Run(func(any) { hidden.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hidden.Set(true) })
 		if buildCount != 1 {
 			t.Fatalf("re-hidden LB unexpectedly rebuilt: buildCount=%d", buildCount)
 		}
@@ -119,11 +117,10 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatal("childGK must be registered before hidden nil-unmount")
 		}
 
-		hc.Run(func(any) {
+		runLBFrames(t, hc, func(any) {
 			hidden.Set(true)
 			useNil.Set(true)
 		})
-		hc.Frame()
 
 		if childRef.NodeID().Valid() {
 			t.Fatal("childRef must be detached after soft-paused buildFn->nil unmount")
@@ -179,20 +176,17 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatalf("initial lbBuilds=%d compBuilds=%d last=%q", lbBuilds, compBuilds, lastObserved)
 		}
 
-		hc.Run(func(any) { hidden.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hidden.Set(true) })
 		if lbBuilds != 1 {
 			t.Fatalf("hiding LB should not rebuild LB: lbBuilds=%d", lbBuilds)
 		}
 
-		hc.Run(func(any) { innerState.Set(2) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { innerState.Set(2) })
 		if lbBuilds != 1 || compBuilds != 2 || lastObserved != "v1:2" {
 			t.Fatalf("hidden Path 2 innerState failed: lbBuilds=%d compBuilds=%d last=%q", lbBuilds, compBuilds, lastObserved)
 		}
 
-		hc.Run(func(any) { envState.Set("v2") })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { envState.Set("v2") })
 		if lbBuilds != 1 || compBuilds != 3 || lastObserved != "v2:2" {
 			t.Fatalf("hidden Path 2 WithEnvironment failed: lbBuilds=%d compBuilds=%d last=%q", lbBuilds, compBuilds, lastObserved)
 		}
@@ -241,7 +235,7 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 		).Style(NewStyle().Width(200).Height(100).Build())
 
 		hc := newLBHeadless(t, root, 200, 100, true)
-		hc.Run(func(any) { failPaint.Set(true) })
+		runLBFrames(t, hc, func(any) { failPaint.Set(true) })
 		ebNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "paused-fb-eb")
 		if ebNode == nil || !ebNode.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("expected fallbackLayoutPaused=true at 0x0")
@@ -250,20 +244,15 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatalf("paused fallback LB must not run Path 1: fbLBBuilds=%d", fbLBBuilds)
 		}
 
-		hc.Frame()
-		if fbLBBuilds != 0 {
-			t.Fatalf("paused fallback LB rebuilt unexpectedly: fbLBBuilds=%d", fbLBBuilds)
-		}
-
-		// Also verify Path 2 inside a paused fallback whose LB already mounted deep children:
-		// mount at 80x40, pause boundary, then mutate innerVal -> Path 2 updates Comp without Path 1!
-		failPaint2 := NewState(false)
+		// Also verify Path 2 inside a hidden fallback whose LB already mounted deep children:
+		// mount at 80x40, hide the boundary, then mutate innerVal -> Path 2 updates Comp without Path 1!
+		failPaint2, hide2 := NewState(false), NewState(false)
 		innerVal2 := NewState(1)
 		fbLB2Builds := 0
 		fbComp2Builds := 0
 		var fbComp2Last string
-		root2 := Column(
-			Div(
+		root2 := Func(func(cx *Cx) Element {
+			return Column(Div(
 				ErrorBoundary(func(cx *Cx) Element {
 					shouldFail := failPaint2.Get(cx)
 					return Canvas(func(*Painter) {
@@ -291,20 +280,22 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 						).Style(NewStyle().Width(60).Height(30).Build())
 					}).ID("paused-fb-p2-lb").Style(NewStyle().Width(80).Height(40).Build())
 				}).ID("paused-fb-p2-eb"),
-			).Style(NewStyle().Width(80).Height(40).Build()),
-		).Style(NewStyle().Width(200).Height(100).Build())
+			).Style(NewStyle().Width(80).Height(40).Hidden(hide2.Get(cx)).Build())).
+				Style(NewStyle().Width(200).Height(100).Build())
+		})
 		hc2 := newLBHeadless(t, root2, 200, 100, true)
-		hc2.Run(func(any) { failPaint2.Set(true) })
+		runLBFrames(t, hc2, func(any) { failPaint2.Set(true) })
 		if fbLB2Builds != 1 || fbComp2Builds != 1 || fbComp2Last != "fb:1" {
 			t.Fatalf("initial fb2 builds=%d comp=%d last=%q", fbLB2Builds, fbComp2Builds, fbComp2Last)
 		}
-		// Hide container so resetFallbackPausedInScope keeps it paused while innerVal2 updates via Path 2.
-		ebNode2 := findNodeByID(hc2.win.pipeline.tree.rootNode(), "paused-fb-p2-eb")
-		ebNode2.boundaryCold().fallbackLayoutPaused = true
-		ebNode2.parentPtr.flags |= flagStyleHidden
-		hc2.Run(func(any) { innerVal2.Set(2) })
+		runLBFrames(t, hc2, func(any) { hide2.Set(true) })
+		runLBFrames(t, hc2, func(any) { innerVal2.Set(2) })
 		if fbLB2Builds != 1 || fbComp2Builds != 2 || fbComp2Last != "fb:2" {
-			t.Fatalf("paused fallback Path 2 failed: lb=%d comp=%d last=%q", fbLB2Builds, fbComp2Builds, fbComp2Last)
+			t.Fatalf("hidden fallback Path 2 failed: lb=%d comp=%d last=%q", fbLB2Builds, fbComp2Builds, fbComp2Last)
+		}
+		runLBFrames(t, hc2, func(any) { hide2.Set(false) })
+		if ebNode2 := findNodeByID(hc2.win.pipeline.tree.rootNode(), "paused-fb-p2-eb"); !ebNode2.boundaryCold().failed || fbComp2Last != "fb:2" {
+			t.Fatalf("shown fallback lost its state: failed=%v last=%q", ebNode2.boundaryCold().failed, fbComp2Last)
 		}
 	})
 
@@ -371,8 +362,7 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatalf("collapsed resize should not invoke buildFn: direct=%d nested=%d", directBuilds, nestedBuilds)
 		}
 
-		hc.Run(func(any) { innerCount.Set(7) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { innerCount.Set(7) })
 		if nestedBuilds != 1 || nestedCompSeen != 7 {
 			t.Fatalf("collapsed nested LB should update inner Func via Path 2 only: nestedBuilds=%d seen=%d", nestedBuilds, nestedCompSeen)
 		}
@@ -450,8 +440,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		}
 
 		// Main LB mutation sets mainPostLayoutChanged -> forces Overlay slow path cleanly.
-		hc.Run(func(any) { mainLBState.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { mainLBState.Set(1) })
 		if errs := hc.Errors(); len(errs) != 0 {
 			t.Fatalf("unexpected errors after main LB + overlay update: %v", errs)
 		}
@@ -528,8 +517,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 			t.Fatalf("missing ov1-holder: %v", err)
 		}
 
-		hc.Run(func(any) { mode.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { mode.Set(1) })
 		if _, err := hc.Inspect("ov2-holder"); err != nil {
 			t.Fatalf("ov2-holder should claim evicted handles cleanly: %v", err)
 		}
@@ -538,8 +526,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 			t.Fatalf("sharedRef bound to %v, want ov2-holder %v", sharedRef.NodeID(), ov2Node.id)
 		}
 
-		hc.Run(func(any) { mode.Set(2) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { mode.Set(2) })
 		if caughtOvErr == nil {
 			t.Fatal("expected ErrorBoundary to catch ov1-reconcile-boom after rollbackOverlayBuild")
 		}
@@ -619,11 +606,10 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 
 		hc := newLBHeadless(t, root, 240, 240, true)
 		// Frame 2: shrink to 0x0 and fail in Paint; fallback migrates gk (which had stale 100x100 layoutID).
-		hc.Run(func(any) {
+		runLBFrames(t, hc, func(any) {
 			boxSize.Set(0)
 			failPaint.Set(true)
 		})
-		hc.Frame()
 		ebNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "stale-eb")
 		if !ebNode.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("expected fallbackLayoutPaused=true after 100x100 -> 0x0 failure")
@@ -633,16 +619,14 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		}
 
 		// Frame 3: keep 0x0 and trigger a main layout pass -> must NOT falsely unpause!
-		hc.Run(func(any) { sibTick.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { sibTick.Set(1) })
 		if !ebNode.boundaryCold().fallbackLayoutPaused || fbLBBuilds != 0 {
 			t.Fatalf("stale 100x100 falsely cleared fallbackLayoutPaused: paused=%v builds=%d",
 				ebNode.boundaryCold().fallbackLayoutPaused, fbLBBuilds)
 		}
 
 		// Frame 4: enlarge back to 120x120 -> resetFallbackPausedInScope clears pause and LB builds!
-		hc.Run(func(any) { boxSize.Set(120) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { boxSize.Set(120) })
 		if ebNode.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("expected fallbackLayoutPaused=false after enlarging to 120x120")
 		}
@@ -697,16 +681,14 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		})
 
 		hc := newLBHeadless(t, root, 240, 200, true)
-		hc.Run(func(any) { failOuter.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { failOuter.Set(true) })
 		outerEB := findNodeByID(hc.win.pipeline.tree.rootNode(), "outer-paused-eb")
 		if !outerEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("outer EB must be paused at 0x0")
 		}
 
 		// Enlarge outer to 120x120 -> outer unpauses & inner fails at 0x0 and becomes paused.
-		hc.Run(func(any) { outerSize.Set(120) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { outerSize.Set(120) })
 		innerEB := findNodeByID(hc.win.pipeline.tree.rootNode(), "inner-paused-eb")
 		if outerEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("outer EB should be unpaused at 120x120")
@@ -762,8 +744,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		})
 
 		hcCol := newLBHeadless(t, colRoot, 300, 80, true)
-		hcCol.Run(func(any) { failCol.Set(true) })
-		hcCol.Frame()
+		runLBFrames(t, hcCol, func(any) { failCol.Set(true) })
 		colEB := findNodeByID(hcCol.win.pipeline.tree.rootNode(), "col-eb")
 		// Shrink OverflowRow so col-eb is collapsed, mark paused, run layout -> IsCollapsed keeps paused!
 		colEB.boundaryCold().fallbackLayoutPaused = true
@@ -772,24 +753,21 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 			t.Fatal("collapsed fallback must keep fallbackLayoutPaused=true")
 		}
 		// Retry resets fallbackLayoutPaused=false.
-		hcCol.Run(func(any) {
+		runLBFrames(t, hcCol, func(any) {
 			failCol.Set(false)
 			retryFn()
 		})
-		hcCol.Frame()
 		if colEB.boundaryCold().failed || colEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("retry() must clear failed and fallbackLayoutPaused")
 		}
 		// Re-fail and reset via ResetKey.
 		hcCol.Resize(300, 80, 1)
-		hcCol.Run(func(any) { failCol.Set(true) })
-		hcCol.Frame()
+		runLBFrames(t, hcCol, func(any) { failCol.Set(true) })
 		colEB.boundaryCold().fallbackLayoutPaused = true
-		hcCol.Run(func(any) {
+		runLBFrames(t, hcCol, func(any) {
 			failCol.Set(false)
 			colReset.Set(1)
 		})
-		hcCol.Frame()
 		if colEB.boundaryCold().failed || colEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("ResetKey change must clear failed and fallbackLayoutPaused")
 		}
@@ -823,8 +801,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		).Style(NewStyle().Width(240).Height(160).Build())
 
 		hcOv := newLBHeadless(t, ovRoot, 240, 160, true)
-		hcOv.Run(func(any) { failOv.Set(true) })
-		hcOv.Frame()
+		runLBFrames(t, hcOv, func(any) { failOv.Set(true) })
 		if _, err := hcOv.Inspect("fb-ov-panel"); err != nil {
 			t.Fatalf("Overlay mounted by Fallback LB must survive errOverlayTopologyRestart: %v", err)
 		}
@@ -1025,22 +1002,19 @@ func TestLayoutBuilderDiscreteInputCursorAndMigration(t *testing.T) {
 		}
 
 		// Environment change routes through invalidateSubtreeSubscriber -> dirtyPostLayout.
-		hc.Run(func(any) { envState.Set("beta") })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { envState.Set("beta") })
 		if builds != 2 || sawEnv != "beta" {
 			t.Fatalf("WithEnvironment failed to rebuild LB: builds=%d env=%q", builds, sawEnv)
 		}
 
 		// Theme override routes through invalidateSubtreeSubscriber -> dirtyPostLayout.
-		hc.Run(func(any) { darkMode.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { darkMode.Set(true) })
 		if builds != 3 || !sawDark {
 			t.Fatalf("WithTheme failed to rebuild LB: builds=%d dark=%v", builds, sawDark)
 		}
 
 		// Keyed Div cross-parent migration carries LB into right-host under new WithEnvironment.
-		hc.Run(func(any) { migrateToRight.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { migrateToRight.Set(true) })
 		if sawEnv != "right-env" {
 			t.Fatalf("migrated keyed Div LB env = %q, want right-env", sawEnv)
 		}
@@ -1159,8 +1133,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 
 		// Mutate an unrelated sibling width so runLayoutPhaseTx genuinely enters Phase 3b.
 		layoutsBefore := hc.win.pipeline.counters.Layouts
-		hc.Run(func(any) { sibWidth.Set(45) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { sibWidth.Set(45) })
 		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
 			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
 		}
@@ -1172,8 +1145,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		}
 
 		// Lift depth 9 up to depth 1 -> unfreezes and builds!
-		hc.Run(func(any) { liftDepth9.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { liftDepth9.Set(true) })
 		if d9Builds != 1 {
 			t.Fatalf("lifted d9 builds = %d, want 1", d9Builds)
 		}
@@ -1228,8 +1200,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		}
 
 		// State update unfreezes cleanly.
-		hc.Run(func(any) { pingStep.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { pingStep.Set(1) })
 		if lbBCalls != 3 {
 			t.Fatalf("unfrozen cycle-b calls = %d, want 3", lbBCalls)
 		}
@@ -1276,8 +1247,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 
 		// Mutate an unrelated sibling width so runLayoutPhaseTx genuinely enters Phase 3b.
 		layoutsBefore := hc.win.pipeline.counters.Layouts
-		hc.Run(func(any) { sibWidth.Set(55) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { sibWidth.Set(55) })
 		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
 			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
 		}
@@ -1289,8 +1259,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		}
 
 		// Constraint change (via parent c4Width update) unfreezes C4 cleanly!
-		hc.Run(func(any) { c4Width.Set(70) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { c4Width.Set(70) })
 		if c4Built != 1 {
 			t.Fatalf("unfrozen wave17-c4 built %d times, want 1", c4Built)
 		}
@@ -1368,8 +1337,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 			return Div().ID("chain-outer-fb").Style(NewStyle().Width(40).Height(20).Build())
 		})
 		hcRetry := newLBHeadless(t, retryRoot, 200, 100, true)
-		hcRetry.Run(func(any) { retryTrigger.Set(true) })
-		hcRetry.Frame()
+		runLBFrames(t, hcRetry, func(any) { retryTrigger.Set(true) })
 		if caughtOuter == nil {
 			t.Fatal("outer ErrorBoundary must catch chained LB recoveredRetry failure")
 		}
@@ -1433,8 +1401,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		).Style(NewStyle().Width(300).Height(40).Build())
 
 		hc := newLBHeadless(t, root, 300, 40, true)
-		hc.Run(func(any) { innerState.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { innerState.Set(1) })
 		if len(innerSeen) != 2 || innerSeen[1] != 1 {
 			t.Fatalf("unexpected innerSeen=%v, want [0 1]", innerSeen)
 		}
@@ -1459,8 +1426,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 			return Div().ID("dep-fb").Style(NewStyle().Width(40).Height(20).Build())
 		})
 		hcDep := newLBHeadless(t, depRoot, 200, 100, true)
-		hcDep.Run(func(any) { boomTrig.Set(1) })
-		hcDep.Frame()
+		runLBFrames(t, hcDep, func(any) { boomTrig.Set(1) })
 		if caughtDepPull == nil {
 			t.Fatal("expected Computed depPull panic inside LB to be caught by ErrorBoundary")
 		}
@@ -1509,10 +1475,8 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 			t.Fatalf("consecutive limit frame should be deduplicated: count=%d", cnt)
 		}
 		// Recover for 1 frame (clean epoch gap), then hit again -> must re-report!
-		hc.Run(func(any) { trigger17.Set(false) })
-		hc.Frame()
-		hc.Run(func(any) { trigger17.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { trigger17.Set(false) })
+		runLBFrames(t, hc, func(any) { trigger17.Set(true) })
 		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); cnt != 2 {
 			t.Fatalf("expected re-report after recovery gap: count=%d, want 2", cnt)
 		}
@@ -1563,8 +1527,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 							return Div().Style(NewStyle().Width(20).Height(20).Build())
 						})
 						hcRef = newLBHeadless(t, rootRe, 120, 80, false)
-						hcRef.Run(func(any) { trigger.Set(true) })
-						hcRef.Frame()
+						runLBFrames(t, hcRef, func(any) { trigger.Set(true) })
 						return
 					}
 					_ = newLBHeadless(t, root, 120, 80, false)
@@ -1691,11 +1654,10 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		healthyNode := findNodeByID(tree.rootNode(), "healthy-sib")
 		extHostID := nodeDeferredHostID(healthyNode)
 
-		hc.Run(func(any) {
+		runLBFrames(t, hc, func(any) {
 			boomStyle.Set(true)
 			innerBoom.Set(true)
 		})
-		hc.Frame()
 
 		if outerStyleErr == nil {
 			t.Fatal("expected outer ErrorBoundary to catch dynamic StyleFunc panic")
@@ -1792,8 +1754,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			}
 			sibOldID := sibOld.id
 
-			hc.Run(func(any) { step.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { step.Set(1) })
 
 			if innerErr == nil {
 				t.Fatal("expected inner ErrorBoundary to catch inner-style-boom-a")
@@ -1883,8 +1844,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			tree := hc.win.pipeline.tree
 
 			// Mode 1: LB1's innerBN recovers in wave, freeing kDead for same-wave sibling LB2 while exporting kFB/refFB/scFB.
-			hc.Run(func(any) { mode.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { mode.Set(1) })
 			if lb2Err != nil {
 				t.Fatalf("LB2 should cleanly reuse kDead in same wave, got err=%v", lb2Err)
 			}
@@ -1974,8 +1934,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				func() {
 					hcCase := newLBHeadless(t, caseRoot, 160, 40, true)
 					recovered = assertPanics(t, "healthy LB2 wins before failed fallback content", func() {
-						hcCase.Run(func(any) { caseMode.Set(tc.modeVal) })
-						hcCase.Frame()
+						runLBFrames(t, hcCase, func(any) { caseMode.Set(tc.modeVal) })
 					})
 				}()
 				if caseErr != nil {
@@ -2050,8 +2009,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			})
 
 			hc := newLBHeadless(t, root, 240, 160, true)
-			hc.Run(func(any) { step.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { step.Set(1) })
 
 			if outerOvErr != nil {
 				t.Fatalf("unexpected outer overlay error (double-error): %v", outerOvErr)
@@ -2120,8 +2078,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			})
 
 			hc := newLBHeadless(t, root, 140, 60, true)
-			hc.Run(func(any) { trigger.Set(true) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { trigger.Set(true) })
 
 			if outerErr == nil {
 				t.Fatal("expected outer ErrorBoundary to catch outer-sibling-style-boom")
@@ -2192,8 +2149,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			}).Style(NewStyle().Width(100).Height(40).Build())
 
 			hc := newLBHeadless(t, root, 120, 60, true)
-			hc.Run(func(any) { step.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { step.Set(1) })
 			if midRecoveries != 1 || topInnerRecoveries != 0 {
 				t.Fatalf("expected midBN recovered exactly once without double recovery: mid=%d top=%d", midRecoveries, topInnerRecoveries)
 			}
@@ -2201,8 +2157,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				t.Fatalf("missing d2-mid-fb: %v", err)
 			}
 
-			hc.Run(func(any) { step.Set(2) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { step.Set(2) })
 			if topInnerRecoveries != 1 {
 				t.Fatalf("expected post-commit fallback StyleFunc panic caught by top inner boundary: top=%d", topInnerRecoveries)
 			}
@@ -2238,8 +2193,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			var caught any
 			func() {
 				defer func() { caught = recover() }()
-				hc.Run(func(any) { trigger.Set(true) })
-				hc.Frame()
+				runLBFrames(t, hc, func(any) { trigger.Set(true) })
 			}()
 			if _, ok := caught.(lifecyclePhaseError); !ok {
 				t.Fatalf("expected uncatchable lifecyclePhaseError panic, got %T (%v)", caught, caught)
@@ -2296,8 +2250,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			})
 
 			hc := newLBHeadless(t, root, 120, 60, true)
-			hc.Run(func(any) { innerStep.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { innerStep.Set(1) })
 			if outerErr != nil || innerFBCalls != 1 {
 				t.Fatalf("Path 2 inner recovery failed: outerErr=%v innerFBCalls=%d", outerErr, innerFBCalls)
 			}
@@ -2307,10 +2260,8 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			}
 
 			innerFBCalls = 0
-			hc.Run(func(any) { innerStep.Set(0) })
-			hc.Frame()
-			hc.Run(func(any) { innerStep.Set(2) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { innerStep.Set(0) })
+			runLBFrames(t, hc, func(any) { innerStep.Set(2) })
 			if outerErr == nil {
 				t.Fatal("expected Path 2 outer style panic caught by outer ErrorBoundary")
 			}
@@ -2463,8 +2414,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				return Div().ID("i-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
 			})
 			hc := newLBHeadless(t, root, 100, 60, true)
-			hc.Run(func(any) { step.Set(1) })
-			hc.Frame()
+			runLBFrames(t, hc, func(any) { step.Set(1) })
 			if outerErr == nil {
 				t.Fatal("expected Path 2 post-commit escalation to outer ErrorBoundary")
 			}

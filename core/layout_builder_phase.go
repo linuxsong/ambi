@@ -23,6 +23,8 @@ type lbScopeSpec struct {
 	ovCtx      overlayRunCtx
 	limitEpoch *uint64
 	failure    **virtualRowStep2Failure
+	// noLayout mirrors lbComputeOutcome.noLayout for the current round.
+	noLayout bool
 }
 
 type lbWaveResult struct {
@@ -40,6 +42,9 @@ type lbComputeOutcome struct {
 	compErr         error
 	fbLID           layout.NodeID
 	computedVisible bool
+	// noLayout marks a scope with no usable layout this frame: hidden Overlay content
+	// or a layout error. Its builders cannot run Path 1 but settle like hidden ones.
+	noLayout bool
 }
 
 type lbLoopResult struct {
@@ -106,10 +111,13 @@ func layoutBuilderRowNodeHasWork(t *treeStore, n *RenderNode, effectiveAllow boo
 	if len(n.children) > 0 && lb.subReconcileDirty {
 		return true
 	}
+	if n.dirty&dirtyPostLayout != 0 {
+		return true // a hidden builder still has to absorb its trigger
+	}
 	if !effectiveAllow {
 		return false
 	}
-	if n.dirty&dirtyPostLayout != 0 || lb.needsBuild || lb.pendingParentMigrated || !lb.hasBuilt {
+	if lb.needsBuild || lb.pendingParentMigrated || !lb.hasBuilt {
 		return true
 	}
 	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state != computedClean {
@@ -159,7 +167,7 @@ func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState
 	switch scope.kind {
 	case lbScopeOverlay:
 		for _, ch := range overlayContentChildren(scope.root) {
-			p.collectLBWaveNode(ch, 0, true, scope, s, tx)
+			p.collectLBWaveNode(ch, 0, !scope.noLayout, scope, s, tx)
 		}
 	case lbScopeFallback:
 		baseDepth := countAncestorLayoutBuildersInLayer(scope.root.parentPtr)
@@ -167,7 +175,7 @@ func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState
 			p.collectLBWaveNode(ch, baseDepth, true, scope, s, tx)
 		}
 	default:
-		p.collectLBWaveNode(scope.root, 0, true, scope, s, tx)
+		p.collectLBWaveNode(scope.root, 0, !scope.noLayout, scope, s, tx)
 	}
 }
 
@@ -382,9 +390,10 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 		if out.computedVisible {
 			res.anyComputed = true
 		}
-		if out.compErr != nil || !out.computedVisible {
+		if !out.noLayout && (out.compErr != nil || !out.computedVisible) {
 			return res
 		}
+		scope.noLayout = out.noLayout
 		if scope.kind != lbScopeFallback && p.tree.layoutBuilderCount > 0 {
 			p.resetFallbackPausedInScope()
 		}

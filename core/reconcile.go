@@ -599,6 +599,17 @@ func (t *treeStore) markExistingChildrenActive(st *phase1State, n *RenderNode, p
 	}
 }
 
+// pendingReconcile returns the reconcile work to apply at n. The main tree trusts
+// its own incremental bits. An Oracle reference tree must prove them instead, so
+// it replays every node it reaches, no matter how often a frame revisits it.
+func (t *treeStore) pendingReconcile(n *RenderNode) dirtyFlags {
+	const mask = dirtyReconcile | subDirtyReconcile
+	if t.arena.isVerifyArena {
+		return mask
+	}
+	return n.dirty & mask
+}
+
 func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parentCx *Cx, nodePath string, prevText Color, prevTheme *Theme) {
 	if n == nil {
 		return
@@ -616,7 +627,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 	}
 	if n.kind == kindComponent || n.kind == kindFunc {
 		subNeeds := n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
-		if n.dirty&dirtyReconcile != 0 || subNeeds {
+		if t.pendingReconcile(n)&dirtyReconcile != 0 || subNeeds {
 			if n.kind == kindComponent {
 				t.rebuildComponentBody(st, n, childCx, false, nodePath, childPrevText, childPrevTheme)
 			} else {
@@ -625,7 +636,7 @@ func (t *treeStore) reconcileExistingNode(st *phase1State, n *RenderNode, parent
 			return
 		}
 	}
-	if n.dirty&subDirtyReconcile != 0 {
+	if t.pendingReconcile(n)&subDirtyReconcile != 0 {
 		t.reconcileExistingSubtree(st, n, childCx, nodePath, childPrevText, childPrevTheme)
 		n.dirty &^= dirtyReconcile | subDirtyReconcile
 		return
@@ -637,11 +648,11 @@ func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b 
 	if !b.failed {
 		t.callInBoundary(st, n, childCx, nodePath, func() {
 			subNeeds := n.cold.buildSub != nil && n.cold.buildSub.needsRun(t.app)
-			if n.dirty&dirtyReconcile != 0 || subNeeds {
+			if t.pendingReconcile(n)&dirtyReconcile != 0 || subNeeds {
 				t.rebuildBoundaryBodyInner(st, n, childCx, false, nodePath, prevText, prevTheme)
 				return
 			}
-			if n.dirty&subDirtyReconcile != 0 {
+			if t.pendingReconcile(n)&subDirtyReconcile != 0 {
 				t.reconcileExistingSubtree(st, n, childCx, nodePath, prevText, prevTheme)
 				n.dirty &^= dirtyReconcile | subDirtyReconcile
 				return
@@ -651,12 +662,12 @@ func (t *treeStore) reconcileExistingBoundary(st *phase1State, n *RenderNode, b 
 		return
 	}
 	subNeeds := t.boundarySubNeedsRun(st, n, b)
-	if n.dirty&dirtyReconcile != 0 || subNeeds {
+	if t.pendingReconcile(n)&dirtyReconcile != 0 || subNeeds {
 		t.reconcileBoundaryFallback(st, n, childCx, b.err, false, nodePath, prevText, prevTheme)
 		return
 	}
 	t.callInBoundary(st, n, childCx, nodePath, func() {
-		if n.dirty&subDirtyReconcile != 0 {
+		if t.pendingReconcile(n)&subDirtyReconcile != 0 {
 			t.reconcileExistingSubtree(st, n, childCx, nodePath, prevText, prevTheme)
 			n.dirty &^= dirtyReconcile | subDirtyReconcile
 			return
@@ -681,7 +692,7 @@ func (t *treeStore) reconcileExistingSubtree(st *phase1State, n *RenderNode, chi
 		if st.oracle != nil {
 			chPath = nextChildNodeCanonicalPath(parentPath, sibCounts, ch, ci)
 		}
-		if ch.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
+		if t.pendingReconcile(ch) != 0 {
 			t.reconcileExistingNode(st, ch, childCx, chPath, prevText, prevTheme)
 			continue
 		}
@@ -2456,7 +2467,7 @@ func (t *treeStore) reconcileFunc(st *phase1State, elem *funcElement, rc reconci
 }
 
 func (t *treeStore) needsBodyRebuild(n *RenderNode, created, migrated, parentMigrated bool) bool {
-	if created || migrated || parentMigrated || n.dirty&dirtyReconcile != 0 {
+	if created || migrated || parentMigrated || t.pendingReconcile(n)&dirtyReconcile != 0 {
 		return true
 	}
 	return n.cold.buildSub.needsRun(t.app)

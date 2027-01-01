@@ -1,6 +1,9 @@
 package core
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -8,7 +11,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/text"
 )
 
 func r9Box(id string, w float32) Element {
@@ -383,11 +389,6 @@ func TestLayoutBuilderR9OracleCatchesPath2Divergence(t *testing.T) {
 	})
 }
 
-func TestSettleOracleRetainedLBReconcileDirtyEmptyTree(t *testing.T) {
-	hc := newLBHeadless(t, Div(), 10, 10, false)
-	settleOracleRetainedLBReconcileDirty(newVerifyTreeStore(hc.app))
-}
-
 type r9ColdClass uint8
 
 const (
@@ -415,70 +416,282 @@ var r9NodeColdClasses = map[string]r9ColdClass{
 	"layoutBuilder": r9ClonedInPreFrame,
 
 	"explicitID": r9ClonedInRetainedLB, "scopeIDs": r9ClonedInRetainedLB, "buildFn": r9ClonedInRetainedLB,
-	"envScopes": r9ClonedInRetainedLB, "text": r9ClonedInRetainedLB, "interact": r9ClonedInRetainedLB,
-	"semantics": r9ClonedInRetainedLB, "observer": r9ClonedInRetainedLB,
+	"text": r9ClonedInRetainedLB, "interact": r9ClonedInRetainedLB,
+	"semantics": r9ClonedInRetainedLB, "observer": r9ClonedInRetainedLB, "envScopes": r9ClonedInRetainedLB,
 }
 
-// r9FillNonZero makes every field of the addressable struct v non-zero without
-// following pointers (pointees stay zero-valued so cyclic types terminate).
-func r9FillNonZero(t *testing.T, v reflect.Value) {
-	t.Helper()
+// r9SharedTypes are identity handles and immutable values that both trees must share.
+var r9SharedTypes = map[reflect.Type]bool{
+	reflect.TypeFor[*Ref]():              true,
+	reflect.TypeFor[*Theme]():            true,
+	reflect.TypeFor[*styleSpec]():        true,
+	reflect.TypeFor[*semanticsSpec]():    true,
+	reflect.TypeFor[*spanExtra]():        true,
+	reflect.TypeFor[*actionMeta]():       true,
+	reflect.TypeFor[*ScrollController](): true,
+	reflect.TypeFor[*TextFieldState]():   true,
+	reflect.TypeFor[*OverflowState]():    true,
+	reflect.TypeFor[*time.Location]():    true,
+}
+
+// r9RebuiltTypes and r9RebuiltFields are per-tree objects, caches, and main-tree-only
+// bookkeeping that the clone must not copy. Every other nested field of a retained
+// LayoutBuilder descendant has to arrive as an equal, unaliased value.
+var r9RebuiltTypes = map[reflect.Type]bool{
+	reflect.TypeFor[*nodeSubscriber]():   true,
+	reflect.TypeFor[*treeStore]():        true,
+	reflect.TypeFor[*sourceCore]():       true,
+	reflect.TypeFor[*effectNode]():       true,
+	reflect.TypeFor[*Cx]():               true,
+	reflect.TypeFor[*textLeaf]():         true,
+	reflect.TypeFor[*editableLeaf]():     true,
+	reflect.TypeFor[*text.Paragraph]():   true,
+	reflect.TypeFor[*text.Blocks]():      true,
+	reflect.TypeFor[[]scopedLifecycle](): true,
+	reflect.TypeFor[Painter]():           true,
+}
+
+var r9RebuiltFields = map[string]bool{
+	// Layout, style, and paint caches the reference tree recomputes every frame.
+	"text.lastWidthMode": true, "text.layoutW": true, "text.lastScale": true, "text.lastMaxWidth": true,
+	"text.lastWrap": true, "text.lastBreakWords": true, "text.lastRTL": true, "text.lastEnv": true,
+	"text.rich.runsScratch": true, "textLink.hits": true,
+	"editable.color": true, "editable.selectionColor": true, "editable.caretColor": true, "editable.placeholderColor": true,
+	"editable.breakMap": true, "editable.layoutTextRev": true, "editable.layoutKey": true,
+	"editable.placeholderKey": true, "editable.placeholderText": true, "editable.frameScrollX": true,
+	"editable.resolved": true, "editable.resolvedSig": true,
+	"editable.preedit.doc": true, "editable.preedit.preeditRev": true, "editable.preedit.layoutKey": true,
+	"editable.preedit.breakMap": true, "editable.preedit.frameScrollX": true,
+	"canvas.textStyle": true, "canvas.hasTextStyle": true,
+	"scroll.contentLayoutID": true, "scroll.cachedContentInk": true, "scroll.cachedContentHit": true, "scroll.cachedContentBelow": true,
+	"scroll.childrenGeomEpoch": true, "scroll.cachedGeomEpoch": true, "scroll.cachedContentValid": true,
+	"overflow.frameCollapsed": true,
+	"overlay.pendingInhMask":  true, "overlay.inheritedCtx": true, "overlay.hasInheritedCtx": true,
+	"overlay.lastMatchSig": true, "overlay.layoutErr": true,
+
+	// Main-tree lifecycle, delivery, and diagnostic bookkeeping.
+	"comp.origin": true, "comp.ownerNodeID": true, "comp.effects": true,
+	"comp.unmounted": true, "comp.discarded": true, "comp.dead": true,
+	"boundary.retryFn": true, "editable.committedState": true, "semantics.diagSig": true,
+	"overlay.nestedHiddenTickets": true, "overlay.dismissedEpoch": true, "overlay.dismissState": true,
+	"overlay.lastDeliveredPlaced": true, "overlay.hasDeliveredPlaced": true, "overlay.lastDiagSig": true, "overlay.hasDiagSig": true,
+	"scroll.inDirtyPrev": true, "scroll.lastDeliveredScroll": true, "scroll.hasDeliveredScroll": true,
+	"virtual.diagSig": true, "virtual.freeRowSubs": true, "pinnedRow.inDirtyPrev": true,
+	"observer.docOrder": true, "observer.invalidVisMask": true, "observer.sizeRegGen": true,
+	"observer.hasCommittedSize": true, "observer.lastCommittedSize": true, "observer.visRegGen": true,
+	"observer.committedVis": true, "observer.notifiedVis": true, "observer.lastVisReport": true,
+	"observer.lastCommittedComp": true, "observer.lastBounds": true, "observer.lastBoundsValid": true,
+}
+
+// r9SharedFields keep the main tree's bits: reconcile replaces these slices instead
+// of editing them, and Overlay specs name nodes by main-tree ID in both trees.
+var r9SharedFields = map[string]bool{
+	"interact.actionHandlers": true, "interact.wrapPointers": true, "interact.wrapContextMenus": true,
+	"interact.wrapKeyDowns": true, "interact.wrapWheels": true, "interact.wrapActionHandlers": true,
+	"semantics.spec.labelledBy.more": true, "semantics.spec.describedBy.more": true, "semantics.spec.options": true,
+	"overlay.spec.anchorNode": true, "overlay.spec.triggerNode": true,
+}
+
+// r9Shared also covers unique.Handle, whose pointer is its value.
+func r9Shared(typ reflect.Type, path string) bool {
+	return r9SharedTypes[typ] || r9SharedFields[path] || typ.PkgPath() == "unique"
+}
+
+func r9Rebuilt(typ reflect.Type, path string) bool {
+	return r9RebuiltTypes[typ] || r9RebuiltFields[path]
+}
+
+// r9ColdFiller makes every field of a cold payload non-zero. It follows a pointer
+// only when the clone has to copy the pointee, so cyclic types terminate.
+type r9ColdFiller struct {
+	t      *testing.T
+	nodeID NodeID
+	next   int64
+	depth  int
+	open   map[reflect.Type]bool // pointee types being filled, so a self-referencing one ends in nil
+}
+
+func (f *r9ColdFiller) fillStruct(v reflect.Value, path string) {
+	f.t.Helper()
 	for i := range v.NumField() {
-		f := v.Field(i)
-		f = reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
-		r9FillValue(t, f, v.Type().Field(i).Name)
+		field := v.Field(i)
+		field = reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+		f.fill(field, strings.TrimPrefix(path+"."+v.Type().Field(i).Name, "."))
 	}
 }
 
-func r9FillValue(t *testing.T, f reflect.Value, name string) {
-	t.Helper()
-	switch f.Kind() {
-	case reflect.Pointer:
-		f.Set(reflect.New(f.Type().Elem()))
-	case reflect.String:
-		f.SetString("x")
-	case reflect.Bool:
-		f.SetBool(true)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		f.SetInt(1)
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		f.SetUint(1)
-	case reflect.Float32, reflect.Float64:
-		f.SetFloat(1)
-	case reflect.Struct:
-		r9FillNonZero(t, f)
-	case reflect.Slice:
-		s := reflect.MakeSlice(f.Type(), 1, 1)
-		r9FillValue(t, s.Index(0), name)
-		f.Set(s)
-	case reflect.Map:
-		m := reflect.MakeMap(f.Type())
-		k, e := reflect.New(f.Type().Key()).Elem(), reflect.New(f.Type().Elem()).Elem()
-		r9FillValue(t, k, name)
-		r9FillValue(t, e, name)
-		m.SetMapIndex(k, e)
-		f.Set(m)
-	case reflect.Func:
-		f.Set(reflect.MakeFunc(f.Type(), func([]reflect.Value) []reflect.Value {
-			out := make([]reflect.Value, f.Type().NumOut())
-			for i := range out {
-				out[i] = reflect.Zero(f.Type().Out(i))
-			}
-			return out
-		}))
-	case reflect.Interface:
-		if f.Type() != reflect.TypeFor[reflect.Type]() {
-			t.Fatalf("nodeCold field %s: unsupported interface type %s; extend r9FillValue", name, f.Type())
-		}
-		f.Set(reflect.ValueOf(reflect.TypeFor[int]()))
-	default:
-		t.Fatalf("nodeCold field %s: unsupported kind %s; extend r9FillValue", name, f.Kind())
+func (f *r9ColdFiller) fill(v reflect.Value, path string) {
+	f.t.Helper()
+	if f.depth++; f.depth > 20 {
+		f.t.Fatalf("nodeCold field %s: nested too deep; classify its owner in r9SharedTypes or r9RebuiltFields", path)
 	}
+	defer func() { f.depth-- }()
+	f.next = f.next%100 + 1
+	if v.Type() == reflect.TypeFor[NodeID]() {
+		v.SetUint(uint64(f.nodeID))
+		return
+	}
+	switch v.Kind() {
+	case reflect.Pointer:
+		if f.open[v.Type()] {
+			return
+		}
+		v.Set(reflect.New(v.Type().Elem()))
+		if !r9Shared(v.Type(), path) && !r9Rebuilt(v.Type(), path) {
+			f.open[v.Type()] = true
+			f.fill(v.Elem(), path)
+			delete(f.open, v.Type())
+		}
+	case reflect.String:
+		v.SetString(fmt.Sprintf("s%d", f.next))
+	case reflect.Bool:
+		v.SetBool(true)
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		v.SetInt(f.next)
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		v.SetUint(uint64(f.next))
+	case reflect.Float32, reflect.Float64:
+		v.SetFloat(float64(f.next))
+	case reflect.Struct:
+		if !r9RebuiltTypes[v.Type()] {
+			f.fillStruct(v, path)
+		}
+	case reflect.Array:
+		for i := range v.Len() {
+			f.fill(v.Index(i), path+"[]")
+		}
+	case reflect.Slice:
+		v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+		if !r9Rebuilt(v.Type(), path) {
+			f.fill(v.Index(0), path+"[]")
+		}
+	case reflect.Map:
+		key, elem := reflect.New(v.Type().Key()).Elem(), reflect.New(v.Type().Elem()).Elem()
+		f.fill(key, path+"[key]")
+		f.fill(elem, path+"[]")
+		v.Set(reflect.MakeMap(v.Type()))
+		v.SetMapIndex(key, elem)
+	case reflect.Func:
+		v.Set(reflect.MakeFunc(v.Type(), func([]reflect.Value) []reflect.Value { panic("coverage stub called") }))
+	case reflect.Interface:
+		for _, impl := range []any{reflect.TypeFor[int](), errors.New("x"), 1, Div(), NewState(Color{}), NewState(float32(0)), (*Action)(nil), &r9Comp{}} {
+			if val := reflect.ValueOf(impl); val.Type().AssignableTo(v.Type()) {
+				v.Set(val)
+				return
+			}
+		}
+		f.t.Fatalf("nodeCold field %s: unsupported interface type %s; extend r9ColdFiller", path, v.Type())
+	default:
+		f.t.Fatalf("nodeCold field %s: unsupported kind %s; extend r9ColdFiller", path, v.Kind())
+	}
+}
+
+// r9CloneDiff reports every nested field whose clone breaks the contract above.
+type r9CloneDiff struct {
+	idMap map[NodeID]NodeID
+	used  map[string]bool
+	diffs []string
+}
+
+func (d *r9CloneDiff) addf(path, format string, args ...any) {
+	d.diffs = append(d.diffs, path+": "+fmt.Sprintf(format, args...))
+}
+
+func (d *r9CloneDiff) compare(path string, src, dst reflect.Value) {
+	if r9Rebuilt(src.Type(), path) {
+		d.used[path] = true
+		if !src.IsZero() && r9SameValue(src, dst) {
+			d.addf(path, "classified as rebuilt but copied")
+		}
+		return
+	}
+	if r9Shared(src.Type(), path) {
+		d.used[path] = true
+		if src.IsZero() || !r9SameValue(src, dst) {
+			d.addf(path, "not shared with the main tree")
+		}
+		return
+	}
+	switch src.Kind() {
+	case reflect.Pointer:
+		if src.IsNil() && dst.IsNil() {
+			return
+		}
+		if src.IsNil() || dst.IsNil() {
+			d.addf(path, "not cloned (src nil=%v dst nil=%v)", src.IsNil(), dst.IsNil())
+			return
+		}
+		if src.Pointer() == dst.Pointer() && src.Type().Elem().Size() > 0 {
+			d.addf(path, "aliases the main tree")
+			return
+		}
+		d.compare(path, src.Elem(), dst.Elem())
+	case reflect.Struct:
+		for i := range src.NumField() {
+			d.compare(strings.TrimPrefix(path+"."+src.Type().Field(i).Name, "."), src.Field(i), dst.Field(i))
+		}
+	case reflect.Array:
+		for i := range src.Len() {
+			d.compare(path+"[]", src.Index(i), dst.Index(i))
+		}
+	case reflect.Slice:
+		if src.Len() == 0 || src.Len() != dst.Len() {
+			d.addf(path, "slice len src=%d dst=%d", src.Len(), dst.Len())
+			return
+		}
+		if src.Pointer() == dst.Pointer() {
+			d.addf(path, "aliases the main tree")
+			return
+		}
+		for i := range src.Len() {
+			d.compare(path+"[]", src.Index(i), dst.Index(i))
+		}
+	case reflect.Map:
+		if src.Len() == 0 || src.Len() != dst.Len() {
+			d.addf(path, "map len src=%d dst=%d", src.Len(), dst.Len())
+			return
+		}
+		if src.Pointer() == dst.Pointer() {
+			d.addf(path, "aliases the main tree")
+			return
+		}
+		for iter := src.MapRange(); iter.Next(); {
+			if elem := dst.MapIndex(iter.Key()); elem.IsValid() {
+				d.compare(path+"[]", iter.Value(), elem)
+			} else {
+				d.addf(path, "lost a key")
+			}
+		}
+	default:
+		if src.Type() == reflect.TypeFor[NodeID]() {
+			if want := d.idMap[NodeID(src.Uint())]; !want.Valid() || NodeID(dst.Uint()) != want {
+				d.addf(path, "node ID %d, want %d", dst.Uint(), want)
+			}
+			return
+		}
+		if src.IsZero() {
+			d.addf(path, "source is zero, the check proves nothing")
+		}
+		if !r9SameValue(src, dst) {
+			d.addf(path, "value not copied")
+		}
+	}
+}
+
+// r9SameValue reports whether both values hold the same bits, which for reference
+// kinds means the same referent.
+func r9SameValue(a, b reflect.Value) bool {
+	if a.CanAddr() && b.CanAddr() {
+		size := a.Type().Size()
+		return bytes.Equal(unsafe.Slice((*byte)(unsafe.Pointer(a.UnsafeAddr())), size), unsafe.Slice((*byte)(unsafe.Pointer(b.UnsafeAddr())), size))
+	}
+	return a.Equal(b)
 }
 
 // TestOracleRetainedLBNodeColdCoverage is the exhaustive guard behind the
-// retained-LayoutBuilder Oracle clone: every nodeCold field must be classified,
-// and the classification must match what the clone code really does.
+// retained-LayoutBuilder Oracle clone. It fills every cold field, runs the real
+// clonePreFrameTree, and requires each nested field of a retained descendant to be
+// deep-copied with an equal value unless it is classified as shared or rebuilt.
 func TestOracleRetainedLBNodeColdCoverage(t *testing.T) {
 	typ := reflect.TypeFor[nodeCold]()
 	var missing, dead []string
@@ -497,40 +710,41 @@ func TestOracleRetainedLBNodeColdCoverage(t *testing.T) {
 		t.Fatalf("nodeCold classification out of sync: unclassified=%v dead=%v (classify new fields in clonePreFrameCold / cloneRetainedLBDescendantCold and r9NodeColdClasses)", missing, dead)
 	}
 
-	hc := newLBHeadless(t, Div(), 10, 10, false)
-	refTree := newVerifyTreeStore(hc.app)
-	srcNode := refTree.arena.alloc()
-	srcNode.cold = &nodeCold{}
-	r9FillNonZero(t, reflect.ValueOf(srcNode.cold).Elem())
-	sc := srcNode.cold
+	builds := 0
+	root := Column(
+		r9LB(&builds, func(*Cx) Element { return Div().ID("in") }),
+		Div().ID("out"),
+	).Style(NewStyle().Width(240).Height(160).Build())
+	tree := newLBHeadless(t, root, 240, 160, false).win.pipeline.tree
+	inside, outside := findNodeByID(tree.rootNode(), "in"), findNodeByID(tree.rootNode(), "out")
+	filler := r9ColdFiller{t: t, nodeID: outside.id, open: make(map[reflect.Type]bool)}
+	for _, n := range []*RenderNode{inside, outside} {
+		n.cold = &nodeCold{}
+		filler.fillStruct(reflect.ValueOf(n.cold).Elem(), "")
+		n.cold.pinnedRow.prevProjection.ancCount = uint8(len(n.cold.pinnedRow.prevProjection.ancInline))
+	}
+	ref := clonePreFrameTree(tree)
+	clonedCold := func(n *RenderNode) reflect.Value {
+		return reflect.ValueOf(ref.arena.resolve(ref.verifyMainToRef[n.id]).cold).Elem()
+	}
 
-	preDst := refTree.arena.alloc()
-	clonePreFrameCold(refTree, srcNode, preDst)
-	cloneEachMap(sc.eachMap, preDst.cold, map[NodeID]NodeID{})
-
-	fullDst := refTree.arena.alloc()
-	clonePreFrameCold(refTree, srcNode, fullDst)
-	cloneEachMap(sc.eachMap, fullDst.cold, map[NodeID]NodeID{})
-	cloneRetainedLBDescendantCold(refTree, sc, fullDst.cold, map[*envScope]*envScope{})
-
-	preVal, fullVal := reflect.ValueOf(preDst.cold).Elem(), reflect.ValueOf(fullDst.cold).Elem()
-	for name, class := range r9NodeColdClasses {
-		pre, full := preVal.FieldByName(name), fullVal.FieldByName(name)
-		switch class {
-		case r9ClonedInPreFrame:
-			if pre.IsZero() {
-				t.Errorf("nodeCold.%s is classified clonedInPreFrame but clonePreFrameCold leaves it zero", name)
-			}
-		case r9ClonedInRetainedLB:
-			if !pre.IsZero() {
-				t.Errorf("nodeCold.%s is classified clonedInRetainedLB but clonePreFrameCold already copies it", name)
-			}
-			if full.IsZero() {
-				t.Errorf("nodeCold.%s is classified clonedInRetainedLB but cloneRetainedLBDescendantCold leaves it zero", name)
+	diff := r9CloneDiff{idMap: ref.verifyMainToRef, used: make(map[string]bool)}
+	diff.compare("", reflect.ValueOf(inside.cold).Elem(), clonedCold(inside))
+	for _, d := range diff.diffs {
+		t.Errorf("retained descendant nodeCold.%s", d)
+	}
+	for _, table := range []map[string]bool{r9RebuiltFields, r9SharedFields} {
+		for path := range table {
+			if !diff.used[path] {
+				t.Errorf("field table entry %q names no cold field", path)
 			}
 		}
-		if full.IsZero() {
-			t.Errorf("nodeCold.%s is never cloned into a retained LayoutBuilder descendant", name)
+	}
+
+	outVal := clonedCold(outside)
+	for name, class := range r9NodeColdClasses {
+		if isZero := outVal.FieldByName(name).IsZero(); isZero != (class == r9ClonedInRetainedLB) {
+			t.Errorf("nodeCold.%s outside a builder: zero = %v contradicts its class", name, isZero)
 		}
 	}
 }
@@ -566,7 +780,7 @@ var r9NodeFlagClasses = map[string]struct {
 	"flagHasFocus":           {flagHasFocus, r9FlagPreserved},
 	"flagHasActive":          {flagHasActive, r9FlagPreserved},
 	"flagRedacted":           {flagRedacted, r9FlagDerived},
-	"flagInErrorFallback":    {flagInErrorFallback, r9FlagRetainedOwn},
+	"flagInErrorFallback":    {flagInErrorFallback, r9FlagDerived},
 	"flagFocusable":          {flagFocusable, r9FlagRetainedOwn},
 	"flagScrollable":         {flagScrollable, r9FlagDerived},
 	"flagStyleHidden":        {flagStyleHidden, r9FlagDerived},
@@ -659,43 +873,66 @@ func TestOracleRetainedLBFlagCoverage(t *testing.T) {
 }
 
 // TestLayoutBuilderR9RetainedFlagsAreClonedWithDirtyBits checks that the
-// reference clone of a retained LayoutBuilder descendant carries the own flags
-// and pending-reconcile bits, and that non-LayoutBuilder nodes keep the
-// pre-existing (clean, own-flag-free) clone.
+// reference clone of a retained LayoutBuilder descendant carries the own flags and
+// exactly the reconcile bits that were pending before the frame, and that nodes
+// outside a LayoutBuilder keep the pre-existing (clean, own-flag-free) clone.
 func TestLayoutBuilderR9RetainedFlagsAreClonedWithDirtyBits(t *testing.T) {
 	builds := 0
-	outside := NewState(float32(20))
+	val := NewState(float32(20))
 	root := Column(
 		r9LB(&builds, func(*Cx) Element {
-			return Column(Div().ID("in-hidden").Style(NewStyle().Width(10).Height(10).Hidden(true).Build()))
+			return Column(
+				Div().ID("in-hidden").Style(NewStyle().Width(10).Height(10).Hidden(true).Build()),
+				r9Func("in-func", func(cx *Cx) float32 { return val.Get(cx) }),
+			)
 		}),
-		Div().ID("out").Style(NewStyle().Width(10).Height(10).Hidden(true).Build()),
-		r9Func("o", func(cx *Cx) float32 { return outside.Get(cx) }),
+		Div().ID("out-hidden").Style(NewStyle().Width(10).Height(10).Hidden(true).Build()),
+		r9Func("out-func", func(cx *Cx) float32 { return val.Get(cx) }),
 	).Style(NewStyle().Width(240).Height(160).Build())
 	hc := newLBHeadless(t, root, 240, 160, true)
 	tree := hc.win.pipeline.tree
+	tok := pushActiveUIApp(hc.app)
+	val.Set(40)
+	popActiveUIApp(tok)
+	if !hc.win.drainAppWork() {
+		t.Fatal("drainAppWork reported no work")
+	}
 	ref := clonePreFrameTree(tree)
 
-	check := func(id string, wantInside bool) {
-		src := findNodeByID(tree.rootNode(), id)
-		if src == nil {
+	const pendingBits = dirtyReconcile | subDirtyReconcile
+	find := func(id string) *RenderNode {
+		n := findNodeByID(tree.rootNode(), id)
+		if n == nil {
 			t.Fatalf("missing %s", id)
 		}
-		dst := ref.arena.resolve(ref.verifyMainToRef[src.id])
+		return n
+	}
+	inFunc, outFunc := find("in-func").parentPtr, find("out-func").parentPtr
+	cases := []struct {
+		name      string
+		src       *RenderNode
+		ownHidden bool
+		pending   dirtyFlags
+	}{
+		{"clean retained node", find("in-hidden"), true, 0},
+		{"pending retained Func", inFunc, false, dirtyReconcile},
+		{"ancestor of pending retained Func", inFunc.parentPtr, false, subDirtyReconcile},
+		{"node outside a builder", find("out-hidden"), false, 0},
+		{"pending Func outside a builder", outFunc, false, 0},
+	}
+	if inFunc.dirty&pendingBits != dirtyReconcile || outFunc.dirty&pendingBits != dirtyReconcile {
+		t.Fatalf("State.Set left in=%#x out=%#x, want both pending", uint64(inFunc.dirty), uint64(outFunc.dirty))
+	}
+	for _, tc := range cases {
+		dst := ref.arena.resolve(ref.verifyMainToRef[tc.src.id])
 		if dst == nil {
-			t.Fatalf("missing ref node for %s", id)
+			t.Fatalf("%s: missing ref node", tc.name)
 		}
-		if got := dst.flags&flagOwnHidden != 0; got != wantInside {
-			t.Fatalf("%s: ref flagOwnHidden = %v, want %v", id, got, wantInside)
+		if got := dst.flags&flagOwnHidden != 0; got != tc.ownHidden {
+			t.Errorf("%s: ref flagOwnHidden = %v, want %v", tc.name, got, tc.ownHidden)
 		}
-		wantDirty := dirtyFlags(0)
-		if wantInside {
-			wantDirty = dirtyReconcile | subDirtyReconcile
-		}
-		if got := dst.dirty & (dirtyReconcile | subDirtyReconcile); got != wantDirty {
-			t.Fatalf("%s: ref reconcile dirty bits = %#x, want %#x", id, uint64(got), uint64(wantDirty))
+		if got := dst.dirty & pendingBits; got != tc.pending {
+			t.Errorf("%s: ref reconcile bits = %#x, want %#x", tc.name, uint64(got), uint64(tc.pending))
 		}
 	}
-	check("in-hidden", true)
-	check("out", false)
 }

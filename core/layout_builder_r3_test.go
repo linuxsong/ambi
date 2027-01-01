@@ -130,8 +130,7 @@ func TestLBPostCommitRecoveryPath1AndPath2(t *testing.T) {
 				if calls != 1 {
 					t.Fatalf("initial calls = %d, want 1", calls)
 				}
-				hc.Run(func(any) { mode.Set(1) })
-				hc.Frame()
+				runLBFrames(t, hc, func(any) { mode.Set(1) })
 			}
 			if outerErr == nil {
 				t.Fatal("post-commit style failure did not reach outer boundary")

@@ -24,6 +24,20 @@ func newLBHeadless(t *testing.T, root Element, w, h float32, verify bool) *headl
 	return hc
 }
 
+// runLBFrames applies fn in one frame, then runs one more without new input. Both
+// Oracle verdicts are checked because the second frame overwrites the first.
+func runLBFrames(t *testing.T, hc *headlessCore, fn func(app any)) {
+	t.Helper()
+	hc.Run(fn)
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("changing frame oracle mismatch: %v", err)
+	}
+	hc.Frame()
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("following frame oracle mismatch: %v", err)
+	}
+}
+
 type lbStatefulCounter struct {
 	state *State[int]
 	id    string
@@ -444,10 +458,9 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		hc := newLBHeadless(t, root, 400, 120, true)
 		tree := hc.win.pipeline.tree
 		idBefore := findNodeByID(tree.rootNode(), "gk-wrap").id
-		hc.Run(func(any) {
+		runLBFrames(t, hc, func(any) {
 			observedLocal.Set(99)
 		})
-		hc.Frame()
 		hc.Resize(200, 120, 1)
 		idAfter := findNodeByID(tree.rootNode(), "gk-wrap").id
 		if idAfter != idBefore {
@@ -513,14 +526,11 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 
 		hc := newLBHeadless(t, root, 300, 300, true)
 		id0 := findNodeByID(hc.win.pipeline.tree.rootNode(), "gk-node").id
-		hc.Run(func(any) { hostMode.Set(1) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hostMode.Set(1) })
 		id1 := findNodeByID(hc.win.pipeline.tree.rootNode(), "gk-node").id
-		hc.Run(func(any) { hostMode.Set(2) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hostMode.Set(2) })
 		id2 := findNodeByID(hc.win.pipeline.tree.rootNode(), "gk-node").id
-		hc.Run(func(any) { hostMode.Set(3) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { hostMode.Set(3) })
 		if id0 == id1 || id1 == id2 {
 			t.Fatalf("cross-host GK unexpectedly migrated NodeID: id0=%v id1=%v id2=%v", id0, id1, id2)
 		}
@@ -701,8 +711,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		if _, err := hc.Inspect("inner-gk"); err != nil {
 			t.Fatalf("expected inner-gk mounted initially: %v", err)
 		}
-		hc.Run(func(any) { addDup.Set(true) })
-		hc.Frame()
+		runLBFrames(t, hc, func(any) { addDup.Set(true) })
 		if !errors.Is(caughtErr, errDuplicateGlobalKey) {
 			t.Fatalf("retained InnerLB duplicate GK err = %v, want errDuplicateGlobalKey", caughtErr)
 		}
@@ -731,8 +740,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 			return Div().GlobalKey(gk1).ID("b1-fb").Style(NewStyle().Width(30).Height(20).Build())
 		})
 		hc1 := newLBHeadless(t, root1, 100, 80, true)
-		hc1.Run(func(any) { fail1.Set(true) })
-		hc1.Frame()
+		runLBFrames(t, hc1, func(any) { fail1.Set(true) })
 		if err1 == nil {
 			t.Fatal("site1 should catch panic")
 		}
@@ -760,8 +768,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 			return Div().ID("b2-fb").Style(NewStyle().Width(20).Height(20).Build())
 		})
 		hc2 := newLBHeadless(t, root2, 100, 80, true)
-		hc2.Run(func(any) { trigger2.Set(1) })
-		hc2.Frame()
+		runLBFrames(t, hc2, func(any) { trigger2.Set(1) })
 		if err2 == nil {
 			t.Fatal("site2 boundarySubNeedsRun should catch Computed depPull panic")
 		}
@@ -793,8 +800,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 			return Div().ID("b3-outer-fb").Style(NewStyle().Width(20).Height(20).Build())
 		})
 		hc3 := newLBHeadless(t, root3, 100, 80, true)
-		hc3.Run(func(any) { fail3.Set(true) })
-		hc3.Frame()
+		runLBFrames(t, hc3, func(any) { fail3.Set(true) })
 		if outerErr3 == nil {
 			t.Fatal("site3 outer ErrorBoundary should catch inner fallback failure")
 		}
@@ -969,10 +975,9 @@ func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
 		t.Fatalf("ScrollController still bound after LB unmount: %v", tree.scrollControllers[ctrl])
 	}
 	unmountedSettled := true
-	hc.Run(func(any) {
+	runLBFrames(t, hc, func(any) {
 		ctrl.ScrollToY(tree.baseCx(), 10, ScrollOptions{OnSettled: func(_ *Cx, ok bool) { unmountedSettled = ok }})
 	})
-	hc.Frame()
 	if unmountedSettled {
 		t.Fatal("ScrollToY on unmounted LB EditableText must settle false")
 	}

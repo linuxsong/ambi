@@ -1044,7 +1044,7 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 		}
 	}
 	clearSubDirtyStyleUpward(lbNode)
-	return item.allowPath1 || lbNode.dirty&subDirtyPostLayout != 0, false, false, nil
+	return item.allowPath1 || slices.ContainsFunc(lbNode.children, rowSubtreeHasLB), false, false, nil
 }
 
 func (p *framePipeline) setLBReconcileAnimation(id NodeID, moving bool, delayWakeAt time.Time) {
@@ -1103,7 +1103,7 @@ func (p *framePipeline) unmountNilLBChildren(item lbWaveItem, scope lbScopeSpec,
 		lb.lastConstraints = item.constraints
 		lb.hasBuilt = true
 	}
-	lb.needsBuild = false
+	lb.needsBuild = !item.allowPath1 // a hidden builder stays pending until it is shown
 	lb.subReconcileDirty = false
 	lb.pendingParentMigrated = false
 	lb.lastDiagCode = lbDiagNone
@@ -1251,7 +1251,6 @@ func (p *framePipeline) runMainLayoutWithBuildersTx(root *RenderNode, width, hei
 		p.handleIndex.sealed.clear()
 		p.handleIndex.mainSealed = false
 	}
-	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	p.layoutScale = scale
 	scope := lbScopeSpec{
 		kind:       lbScopeMain,
@@ -1260,6 +1259,7 @@ func (p *framePipeline) runMainLayoutWithBuildersTx(root *RenderNode, width, hei
 		limitEpoch: &p.lb.mainLBLimitEpoch,
 	}
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
+		p.tree.nodeErrors = p.tree.nodeErrors[:0]
 		root = p.tree.rootNode()
 		if root == nil {
 			return lbComputeOutcome{}
@@ -1272,7 +1272,7 @@ func (p *framePipeline) runMainLayoutWithBuildersTx(root *RenderNode, width, hei
 		if compErr != nil {
 			p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
 		}
-		return lbComputeOutcome{compErr: compErr, computedVisible: true}
+		return lbComputeOutcome{compErr: compErr, computedVisible: true, noLayout: compErr != nil}
 	})
 	root = p.tree.rootNode()
 	if root == nil {
@@ -1498,7 +1498,7 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 		visRoot := firstLayoutVisualChildNode(ovNode)
 		lastVisRoot = visRoot
 		if visRoot == nil {
-			return lbComputeOutcome{fbLID: invalidLayoutID}
+			return lbComputeOutcome{fbLID: invalidLayoutID, noLayout: true}
 		}
 		matchMinW, rawStyle := p.computeOverlayMatchMinWidth(ov, visRoot, safeBox.x.layoutAvail, trigger)
 		lastRawStyle = rawStyle
@@ -1512,6 +1512,7 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 			fbLID:           rootLID,
 			compErr:         compErr,
 			computedVisible: rootLID != invalidLayoutID,
+			noLayout:        rootLID == invalidLayoutID || compErr != nil,
 		}
 	})
 	if res.needMainRestart {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"syscall/js"
 	"unsafe"
@@ -108,13 +109,24 @@ func (d *Device) finishExternalDecode(reqID uint64, plan externalDecodePlan, res
 	if res.payload.Type() != js.TypeObject || res.payload.IsNull() {
 		return webgpu.ExternalBitmapInfo{}, errors.New("gpu/browser: malformed external bitmap result")
 	}
-	info := webgpu.ExternalBitmapInfo{
-		Bitmap: webgpu.ExternalBitmap(uint64(res.payload.Get("bitmap").Float())),
-		Width:  uint32(res.payload.Get("width").Int()),
-		Height: uint32(res.payload.Get("height").Int()),
+	bitmapVal, ok := jsSafeUintProp(res.payload, "bitmap", maxJSSafeInt)
+	if !ok {
+		return webgpu.ExternalBitmapInfo{}, errors.New("gpu/browser: malformed external bitmap result")
 	}
-	if info.Bitmap == 0 {
+	bitmap := webgpu.ExternalBitmap(bitmapVal)
+	if bitmap == 0 {
 		return webgpu.ExternalBitmapInfo{}, errors.New("gpu/browser: decoder returned a zero bitmap handle")
+	}
+	w, wOK := jsSafeUintProp(res.payload, "width", math.MaxUint32)
+	h, hOK := jsSafeUintProp(res.payload, "height", math.MaxUint32)
+	if !wOK || !hOK {
+		d.ReleaseExternalBitmap(bitmap)
+		return webgpu.ExternalBitmapInfo{}, errors.New("gpu/browser: malformed external bitmap dimensions")
+	}
+	info := webgpu.ExternalBitmapInfo{
+		Bitmap: bitmap,
+		Width:  uint32(w),
+		Height: uint32(h),
 	}
 	if err := plan.validateDecodedDimensions(int(info.Width), int(info.Height)); err != nil {
 		d.ReleaseExternalBitmap(info.Bitmap)
@@ -143,12 +155,23 @@ func parseExternalDecodeError(payload js.Value) error {
 	return errors.New(payload.String())
 }
 
+func jsSafeUintProp(v js.Value, key string, limit uint64) (uint64, bool) {
+	n := jsNumberProp(v, key)
+	if !(n >= 0 && n <= float64(limit)) || math.Trunc(n) != n {
+		return 0, false
+	}
+	return uint64(n), true
+}
+
 func (d *Device) releaseDecodedResult(payload js.Value) {
 	if payload.Type() != js.TypeObject || payload.IsNull() {
 		return
 	}
-	bitmap := webgpu.ExternalBitmap(uint64(payload.Get("bitmap").Float()))
-	d.ReleaseExternalBitmap(bitmap)
+	bitmapVal, ok := jsSafeUintProp(payload, "bitmap", maxJSSafeInt)
+	if !ok || bitmapVal == 0 {
+		return
+	}
+	d.ReleaseExternalBitmap(webgpu.ExternalBitmap(bitmapVal))
 }
 
 // UploadExternalBitmap flushes resource creation commands and performs a
@@ -176,6 +199,9 @@ func (d *Device) UploadExternalBitmap(src webgpu.ExternalBitmapCopy, dst webgpu.
 		float64(dstOrigin.X), float64(dstOrigin.Y), float64(dstOrigin.Z),
 		float64(size.Width), float64(size.Height), float64(size.DepthOrArrayLayers),
 	).String()
+	if !d.openAndOK() {
+		return d.closedOrFaultErr()
+	}
 	if message != "" {
 		return errors.New(message)
 	}

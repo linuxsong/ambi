@@ -15,7 +15,7 @@ var ErrExternalImageNeedsFallback = errors.New("gpu: external image needs CPU fa
 // HasCachedImage reports whether key and version have a complete cached whole
 // image or tiled image. It does not change LRU recency or frame usage.
 func (c *Context) HasCachedImage(key, version uint64) bool {
-	if c == nil {
+	if c == nil || c.closed {
 		return false
 	}
 	for e := c.cache.entries[key]; e != nil; e = e.next {
@@ -34,12 +34,18 @@ func (c *Context) HasCachedImage(key, version uint64) bool {
 // PreuploadExternalImage consumes info.Bitmap, uploads it directly into the
 // image cache, and releases the backend bitmap before returning.
 func (c *Context) PreuploadExternalImage(key, version uint64, info webgpu.ExternalBitmapInfo, cs scene.ColorSpace) error {
+	if c == nil {
+		return ErrClosed
+	}
 	uploader, ok := c.draw.(webgpu.ExternalBitmapUploader)
+	if ok && info.Bitmap != 0 {
+		defer uploader.ReleaseExternalBitmap(info.Bitmap)
+	}
+	if c.closed {
+		return ErrClosed
+	}
 	if !ok {
 		return fmt.Errorf("%w: backend has no external bitmap uploader", ErrExternalImageNeedsFallback)
-	}
-	if info.Bitmap != 0 {
-		defer uploader.ReleaseExternalBitmap(info.Bitmap)
 	}
 	w, h := int(info.Width), int(info.Height)
 	if info.Bitmap == 0 || w <= 0 || h <= 0 {

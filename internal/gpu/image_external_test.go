@@ -85,6 +85,42 @@ func TestPreuploadExternalImageRequiresUploader(t *testing.T) {
 	}
 }
 
+func TestPreuploadExternalImageNilAndClosedContext(t *testing.T) {
+	var nilCtx *Context
+	if err := nilCtx.PreuploadExternalImage(1, 1, webgpu.ExternalBitmapInfo{Bitmap: 5, Width: 4, Height: 4}, scene.ColorSpaceSRGB); !errors.Is(err, ErrClosed) {
+		t.Fatalf("nil Context PreuploadExternalImage err = %v, want ErrClosed", err)
+	}
+	if nilCtx.HasCachedImage(1, 1) {
+		t.Fatal("nil Context HasCachedImage = true, want false")
+	}
+
+	c, d := externalRecordingContext(t)
+	if err := c.PreuploadExternalImage(1, 1, webgpu.ExternalBitmapInfo{Bitmap: 10, Width: 4, Height: 4}, scene.ColorSpaceSRGB); err != nil {
+		t.Fatal(err)
+	}
+	if !c.HasCachedImage(1, 1) {
+		t.Fatal("expected cached image before Close")
+	}
+	c.Close()
+	if c.HasCachedImage(1, 1) {
+		t.Fatal("closed Context HasCachedImage = true, want false")
+	}
+	releasedBefore := len(d.released)
+	err := c.PreuploadExternalImage(1, 2, webgpu.ExternalBitmapInfo{Bitmap: 42, Width: 4, Height: 4}, scene.ColorSpaceSRGB)
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed Context PreuploadExternalImage err = %v, want ErrClosed", err)
+	}
+	if got := len(d.released) - releasedBefore; got != 1 || d.released[len(d.released)-1] != 42 {
+		t.Fatalf("closed Context released = %v (delta %d), want bitmap 42 released once", d.released, got)
+	}
+
+	plainCtx, _ := recordingContext(t)
+	plainCtx.Close()
+	if err := plainCtx.PreuploadExternalImage(1, 2, webgpu.ExternalBitmapInfo{Bitmap: 43, Width: 4, Height: 4}, scene.ColorSpaceSRGB); !errors.Is(err, ErrClosed) {
+		t.Fatalf("closed non-uploader Context err = %v, want ErrClosed", err)
+	}
+}
+
 func TestPreuploadExternalImageWholeReuseAndReplacement(t *testing.T) {
 	c, d := externalRecordingContext(t)
 	info := webgpu.ExternalBitmapInfo{Bitmap: 11, Width: 8, Height: 6}

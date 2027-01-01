@@ -4331,11 +4331,35 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(subUpload.unpackFlipY, false, "UNPACK_FLIP_Y_WEBGL is ignored for ImageBitmap and must stay untouched");
     assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
 
+    cmd.reset(128);
+    cmd.u8(2); cmd.u64(21); cmd.u32(2); cmd.u64(0x06); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl-no-render-attachment");
+    cmd.u8(2); cmd.u64(22); cmd.u32(2); cmd.u64(0x14); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl-no-copy-dst");
+    cmd.u8(2); cmd.u64(23); cmd.u32(3); cmd.u64(0x16); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl-bgra");
+    assert.equal(glFacade.flush(128, cmd.len - 128, 0, 0), "");
+
     const glUploadsBeforeInvalid = glMock.stats.texSubImageLog.length;
-    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 1, 0, 1, 0, 0, 0, 4, 4, 1), /cannot flip Y/);
-    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1), /requires premultiplied alpha/);
-    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 7, 1, 0, 0, 0, 4, 4, 1), /unsupported texture color space code: 7/);
-    assert.equal(glMock.stats.texSubImageLog.length, glUploadsBeforeInvalid, "rejected GL uploads must not call texSubImage2D");
+    const glInvalid = [
+      [[glBitmap, 20, 0, 0, 1, 0, 1, 0, 0, 0, 4, 4, 1], /cannot flip Y/],
+      [[glBitmap, 20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1], /requires premultiplied alpha/],
+      [[glBitmap, 20, 0, 0, 0, 7, 1, 0, 0, 0, 4, 4, 1], /unsupported texture color space code: 7/],
+      [[glBitmap, 21, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], /lacks CopyDestination\|RenderAttachment usage/],
+      [[glBitmap, 21, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1], /lacks CopyDestination\|RenderAttachment usage/],
+      [[glBitmap, 22, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], /lacks CopyDestination\|RenderAttachment usage/],
+      [[glBitmap, 23, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], /requires rgba8unorm/],
+      [[glBitmap, 20, -1, 0, 0, 0, 1, 0, 0, 0, 2, 2, 1], /non-negative integers/],
+      [[glBitmap, 20, 0, 0, 0, 0, 1, -1, 0, 0, 2, 2, 1], /non-negative integers/],
+      [[glBitmap, 20, 0.5, 0, 0, 0, 1, 0, 0, 0, 2, 2, 1], /non-negative integers/],
+      [[glBitmap, 20, 0, Number.NaN, 0, 0, 1, 0, 0, 0, 2, 2, 1], /non-negative integers/],
+      [[glBitmap, 20, 0, 0, 0, 0, 1, 3, 0, 0, 2, 1, 1], /texture region out of bounds/],
+      [[glBitmap, 20, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1], /texture region out of bounds/],
+      [[glBitmap, 20, 3, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1], /source rectangle out of bounds/],
+      [[glBitmap, 20, 5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1], /source rectangle out of bounds/],
+    ];
+    for (const [args, pattern] of glInvalid) {
+      assert.match(glFacade.uploadExternalBitmap(...args), pattern);
+    }
+    assert.equal(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1), "", "valid zero-size copy succeeds as a no-op");
+    assert.equal(glMock.stats.texSubImageLog.length, glUploadsBeforeInvalid, "rejected and zero-size GL uploads must not call texSubImage2D");
     assert.equal(glCB.events.device.length, 0, "rejected GL uploads are non-fatal");
     assert.equal(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 1, 1, 0, 0, 0, 4, 4, 1), "", "Display P3 code is accepted");
 
@@ -4494,6 +4518,11 @@ async function main() {
     external_gl_reject_unpremultiplied: assertHit(gl2Cov, gl2Src, "external:gl_reject_unpremultiplied", "return \"webgl2: external bitmap upload requires premultiplied alpha\";", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_reject_color_space: assertHit(gl2Cov, gl2Src, "external:gl_reject_color_space", "if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_lost_after_upload: assertHit(gl2Cov, gl2Src, "external:gl_lost_after_upload", "errMsg = \"WebGL2 context lost\";", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_usage: assertHit(gl2Cov, gl2Src, "external:gl_reject_usage", "throw new Error(\"webgl2: external bitmap destination lacks CopyDestination|RenderAttachment usage\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_format: assertHit(gl2Cov, gl2Src, "external:gl_reject_format", "throw new Error(\"webgl2: external bitmap upload requires rgba8unorm\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_integers: assertHit(gl2Cov, gl2Src, "external:gl_reject_integers", "throw new RangeError(\"external bitmap copy coordinates must be non-negative integers\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_source_rect: assertHit(gl2Cov, gl2Src, "external:gl_reject_source_rect", "throw new RangeError(\"external bitmap source rectangle out of bounds\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_zero_extent_noop: assertHit(gl2Cov, gl2Src, "external:gl_zero_extent_noop", "if (w === 0 || h === 0) return \"\";", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_full_7arg: assertHit(gl2Cov, gl2Src, "external:gl_full_7arg", "gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_subrect_9arg: assertHit(gl2Cov, gl2Src, "external:gl_subrect_9arg", "gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bm);", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_unpack_finally: assertHit(gl2Cov, gl2Src, "external:gl_unpack_finally", "safeCall(() => setUnpackSkipPixels(0));\n      safeCall(() => setUnpackSkipRows(0));", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),

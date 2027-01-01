@@ -47,7 +47,7 @@ func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
 	    if (pending) pending.canceled = true;
 	  };
 	  exec.flush = () => { stats.flushCalls++; if (exec.onFlush) exec.onFlush(); return ""; };
-	  exec.uploadExternalBitmap = (...args) => { stats.uploadCalls.push(args); return stats.uploadError; };
+	  exec.uploadExternalBitmap = (...args) => { stats.uploadCalls.push(args); if (exec.onUpload) return exec.onUpload(...args); return stats.uploadError; };
 	  exec.releaseExternalBitmap = (bitmap) => {
 	    stats.releaseCalls.push(bitmap);
 	    if (!stats.released.has(bitmap)) { stats.released.add(bitmap); stats.live = Math.max(0, stats.live - 1); }
@@ -326,5 +326,79 @@ func TestUploadExternalBitmapJSFaultDuringFlushSkipsUpload(t *testing.T) {
 	}
 	if got := exec.Get("stats").Get("uploadCalls").Length(); got != 0 {
 		t.Fatalf("upload reached JS after the device faulted: %d calls", got)
+	}
+}
+
+func TestUploadExternalBitmapJSSyncDeviceEventFault(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding | webgpu.TextureUsageRenderAttachment,
+		Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	js.Global().Call("eval", `(e) => { e.onUpload = () => { e.callbacks.onDeviceEvent(1, "uncaptured fault during upload"); return ""; }; }`).Invoke(exec)
+	src := webgpu.ExternalBitmapCopy{Bitmap: 9, Premultiply: true}
+	err := d.UploadExternalBitmap(src, tex, webgpu.Origin3D{}, webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1})
+	if err == nil || d.Fault() == nil || !errors.Is(err, d.Fault()) {
+		t.Fatalf("upload err=%v fault=%v, want non-nil fault matching d.Fault()", err, d.Fault())
+	}
+	if stage, ok := webgpu.StageOf(err); !ok || stage != webgpu.StageDevice {
+		t.Fatalf("upload err=%v stage=(%v, %v), want StageDevice", err, stage, ok)
+	}
+}
+
+func TestUploadExternalBitmapJSSyncContextLostPreservesStage(t *testing.T) {
+	d, exec := newExternalImageMockDevice(t)
+	tex := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage: webgpu.TextureUsageCopyDestination | webgpu.TextureUsageTextureBinding | webgpu.TextureUsageRenderAttachment,
+		Size:  webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1}, Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	js.Global().Call("eval", `(e) => { e.onUpload = () => { e.callbacks.onDeviceEvent(2, "WebGL2 context lost"); return "WebGL2 context lost"; }; }`).Invoke(exec)
+	src := webgpu.ExternalBitmapCopy{Bitmap: 9, Premultiply: true}
+	err := d.UploadExternalBitmap(src, tex, webgpu.Origin3D{}, webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1})
+	if err == nil || d.Fault() == nil || !errors.Is(err, d.Fault()) {
+		t.Fatalf("upload err=%v fault=%v, want fault matching d.Fault()", err, d.Fault())
+	}
+	if stage, ok := webgpu.StageOf(err); !ok || stage != webgpu.StageDeviceLost {
+		t.Fatalf("upload err=%v stage=(%v, %v), want StageDeviceLost", err, stage, ok)
+	}
+}
+
+func TestFinishExternalDecodeMalformedPayloadNoPanic(t *testing.T) {
+	plan, err := prepareExternalDecode(browserPNG(t, 5, 3), ExternalDecodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		expr    string
+		wantRel int
+	}{
+		{name: "non_numeric_bitmap", expr: `({ bitmap: "bad", width: 5, height: 3 })`, wantRel: 0},
+		{name: "negative_bitmap", expr: `({ bitmap: -1, width: 5, height: 3 })`, wantRel: 0},
+		{name: "nan_bitmap", expr: `({ bitmap: NaN, width: 5, height: 3 })`, wantRel: 0},
+		{name: "non_numeric_width", expr: `({ bitmap: 7, width: "5", height: 3 })`, wantRel: 1},
+		{name: "negative_width", expr: `({ bitmap: 7, width: -5, height: 3 })`, wantRel: 1},
+		{name: "non_numeric_height", expr: `({ bitmap: 7, width: 5, height: null })`, wantRel: 1},
+		{name: "inf_height", expr: `({ bitmap: 7, width: 5, height: Infinity })`, wantRel: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d, exec := newExternalImageMockDevice(t)
+			payload := js.Global().Call("eval", tc.expr)
+			info, err := d.finishExternalDecode(1, plan, asyncResult{ok: true, payload: payload})
+			if err == nil || info.Bitmap != 0 {
+				t.Fatalf("finishExternalDecode(%s) = (%+v, %v), want error", tc.name, info, err)
+			}
+			if got := exec.Get("stats").Get("releaseCalls").Length(); got != tc.wantRel {
+				t.Fatalf("releaseCalls = %d, want %d", got, tc.wantRel)
+			}
+		})
+	}
+	d, exec := newExternalImageMockDevice(t)
+	d.releaseDecodedResult(js.Global().Call("eval", `({ bitmap: "bad" })`))
+	d.releaseDecodedResult(js.Global().Call("eval", `({ bitmap: -3 })`))
+	d.releaseDecodedResult(js.Global().Call("eval", `({ bitmap: NaN })`))
+	if got := exec.Get("stats").Get("releaseCalls").Length(); got != 0 {
+		t.Fatalf("releaseDecodedResult on malformed payloads called release %d times, want 0", got)
 	}
 }

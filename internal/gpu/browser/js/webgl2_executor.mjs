@@ -75,6 +75,7 @@ const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_VERTEX = 0x0020;
 const BUFFER_USAGE_UNIFORM = 0x0040;
 const BUFFER_USAGE_STORAGE = 0x0080;
+const TEXTURE_USAGE_COPY_DST = 0x02;
 const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
 const ADAPTER_TYPE_OTHER = 0;
@@ -1162,12 +1163,20 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
   }
 
   function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {
+    const needUsage = TEXTURE_USAGE_COPY_DST | TEXTURE_USAGE_RENDER_ATTACHMENT;
+    if ((tex.usage & needUsage) !== needUsage) {
+      throw new Error("webgl2: external bitmap destination lacks CopyDestination|RenderAttachment usage");
+    }
     if (tex.format !== FORMAT_RGBA8UNORM) throw new Error("webgl2: external bitmap upload requires rgba8unorm");
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (![srcX, srcY, dstX, dstY, dstZ, w, h].every(isCount)) {
+      throw new RangeError("external bitmap copy coordinates must be non-negative integers");
+    }
     validateTextureRect(dstX, dstY, dstZ, w, h, depth, tex.width, tex.height);
-    if (w === 0 || h === 0) return "";
-    if (srcX < 0 || srcY < 0 || srcX + w > bm.width || srcY + h > bm.height) {
+    if (srcX + w > bm.width || srcY + h > bm.height) {
       throw new RangeError("external bitmap source rectangle out of bounds");
     }
+    if (w === 0 || h === 0) return "";
     const fullImage = srcX === 0 && srcY === 0 && w === bm.width && h === bm.height;
     const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
     let uploadError = "";

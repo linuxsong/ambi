@@ -647,6 +647,10 @@ func run() error {
 		gpuCtx.Close()
 		return err
 	}
+	if live := dev.LiveExternalBitmaps(); live != 0 {
+		gpuCtx.Close()
+		return fmt.Errorf("LiveExternalBitmaps before close=%d", live)
+	}
 	gpuCtx.Close()
 	if live := dev.LiveExternalBitmaps(); live != 0 {
 		return fmt.Errorf("LiveExternalBitmaps after close=%d", live)

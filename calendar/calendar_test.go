@@ -1,0 +1,977 @@
+package calendar_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/linuxsong/ambi/calendar"
+	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/dev"
+)
+
+func calendarTestDate(year int, month time.Month, day int) calendar.Date {
+	return calendar.DateOf(year, month, day)
+}
+
+func calendarTestHost(t *testing.T, root core.Element, extraOptions ...dev.HeadlessOption) *dev.Headless {
+	t.Helper()
+	options := append([]dev.HeadlessOption{
+		dev.WithSize(420, 460),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	}, extraOptions...)
+	headless := dev.NewHeadless(root, options...)
+	t.Cleanup(headless.Close)
+	t.Cleanup(func() {
+		if err := headless.VerifyIncremental(); err != nil {
+			t.Errorf("incremental verification: %v", err)
+		}
+		if errors := headless.Errors(); len(errors) != 0 {
+			t.Errorf("headless errors: %v", errors)
+		}
+	})
+	headless.Settle()
+	return headless
+}
+
+func calendarTestNode(t *testing.T, headless *dev.Headless, identifier string) core.SemNode {
+	t.Helper()
+	node, ok := headless.Find(identifier)
+	if !ok {
+		t.Fatalf("semantic node %q not found in:\n%s", identifier, headless.SemanticTree().String())
+	}
+	return node
+}
+
+func calendarTestFocus(t *testing.T, headless *dev.Headless, identifier string) core.SemNode {
+	t.Helper()
+	node := calendarTestNode(t, headless, identifier)
+	headless.Focus(node.NodeID())
+	headless.Settle()
+	if headless.FocusedNode() != node.NodeID() {
+		t.Fatalf("focus %q: got node %d, want %d", identifier, headless.FocusedNode(), node.NodeID())
+	}
+	return node
+}
+
+func calendarTestActiveOption(t *testing.T, headless *dev.Headless) core.SemNode {
+	t.Helper()
+	const identifier = "calendar/years"
+	list := calendarTestNode(t, headless, identifier)
+	activeIdentifier := list.ActiveDescendantID()
+	for child := range list.Children() {
+		if child.ID() == activeIdentifier || child.Selected() && strings.Contains(activeIdentifier, child.Label()) {
+			return child
+		}
+	}
+	t.Fatalf("active descendant %q is not a mounted child of %s", activeIdentifier, identifier)
+	return core.SemNode{}
+}
+
+func TestCalendarGridMathRTLAndYears(t *testing.T) {
+	value := core.NewState(calendarTestDate(2025, time.January, 15))
+	minimum := core.NewState(calendar.Date{})
+	maximum := core.NewState(calendar.Date{})
+	var changes []calendar.Date
+	var visibleMonths []calendar.Date
+	headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+		return calendar.Calendar(value.Get(cx)).ID("calendar").Min(minimum.Get(cx)).Max(maximum.Get(cx)).
+			OnChange(func(_ *core.Cx, next calendar.Date) {
+				changes = append(changes, next)
+				value.Set(next)
+			}).OnVisibleMonthChange(func(_ *core.Cx, month calendar.Date) {
+			visibleMonths = append(visibleMonths, month)
+		}).Element()
+	}))
+	grid := calendarTestNode(t, headless, "calendar/grid")
+	if rows, ok := grid.RowCount(); !ok || rows != 7 {
+		t.Fatalf("grid rows = %d, %v; want 7", rows, ok)
+	}
+	if columns, ok := grid.ColumnCount(); !ok || columns != 7 {
+		t.Fatalf("grid columns = %d, %v; want 7", columns, ok)
+	}
+	if grid.ChildCount() != 7 || grid.Child(1).ChildCount() != 7 {
+		t.Fatalf("grid shape = %d rows, first date row has %d cells", grid.ChildCount(), grid.Child(1).ChildCount())
+	}
+	calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+	headless.Press(core.KeyRight)
+	focused := calendarTestNode(t, headless, "calendar/grid/2025-01-16")
+	if headless.FocusedNode() != focused.NodeID() || len(changes) != 0 {
+		t.Fatalf("Right moved focus=%d changes=%v; want %d and no selection", headless.FocusedNode(), changes, focused.NodeID())
+	}
+	headless.Press(core.KeyEnter)
+	if len(changes) != 1 || changes[0] != calendarTestDate(2025, time.January, 16) {
+		t.Fatalf("Enter changes = %v", changes)
+	}
+	if err := headless.ClickPath("calendar/month"); err != nil {
+		t.Fatalf("open years: %v", err)
+	}
+	years := calendarTestNode(t, headless, "calendar/years")
+	if years.Role() != core.RoleListBox || years.Label() != "Years" || headless.FocusedNode() != years.NodeID() {
+		t.Fatalf("years role=%q label=%q focused=%d node=%d", years.Role(), years.Label(), headless.FocusedNode(), years.NodeID())
+	}
+	if years.ChildCount() >= 201 {
+		t.Fatalf("year list mounted all rows: %d", years.ChildCount())
+	}
+	headless.Press(core.KeyEnd)
+	years = calendarTestNode(t, headless, "calendar/years")
+	if headless.FocusedNode() != years.NodeID() || years.ActiveDescendantID() == "" {
+		t.Fatalf("End focus=%d list=%d active descendant=%q", headless.FocusedNode(), years.NodeID(), years.ActiveDescendantID())
+	}
+	headless.Press(core.KeyEscape)
+	month := calendarTestNode(t, headless, "calendar/month")
+	if headless.FocusedNode() != month.NodeID() {
+		t.Fatalf("Escape focus=%d, want month %d", headless.FocusedNode(), month.NodeID())
+	}
+	if err := headless.ClickPath("calendar/month"); err != nil {
+		t.Fatalf("reopen years: %v", err)
+	}
+	headless.Press(core.KeyDown, core.ModifierControl)
+	headless.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+	headless.SendKey(core.KeyEvent{Key: "a"})
+	headless.Settle()
+	calendarTestNode(t, headless, "calendar/years")
+	headless.Press(core.KeyHome)
+	if active := calendarTestActiveOption(t, headless); active.Label() != "1900" {
+		t.Fatalf("Home year = %q, want 1900", active.Label())
+	}
+	headless.Press(core.KeyEnd)
+	headless.Press(core.KeyPageUp)
+	if active := calendarTestActiveOption(t, headless); active.Label() != "2094" {
+		t.Fatalf("PageUp year = %q, want 2094", active.Label())
+	}
+	headless.Press(core.KeyUp)
+	if active := calendarTestActiveOption(t, headless); active.Label() != "2093" {
+		t.Fatalf("Up year = %q, want 2093", active.Label())
+	}
+	if err := headless.ClickPath("calendar/month"); err != nil {
+		t.Fatalf("close years from title: %v", err)
+	}
+	calendarTestNode(t, headless, "calendar/grid/2025-01-16")
+	if err := headless.ClickPath("calendar/month"); err != nil {
+		t.Fatalf("reopen years after title toggle: %v", err)
+	}
+	headless.Press(core.KeyPageDown)
+	years = calendarTestNode(t, headless, "calendar/years")
+	if headless.FocusedNode() != years.NodeID() || calendarTestActiveOption(t, headless).Label() != "2031" {
+		t.Fatalf("PageDown did not move the virtual year cursor")
+	}
+	maximum.Set(calendarTestDate(2026, time.December, 31))
+	headless.Settle()
+	years = calendarTestNode(t, headless, "calendar/years")
+	active := calendarTestActiveOption(t, headless)
+	if headless.FocusedNode() != years.NodeID() || active.Label() != "2026" || active.HasAction("focus") {
+		t.Fatalf("runtime year clamp focus=%d active=%q rowFocus=%v", headless.FocusedNode(), active.Label(), active.HasAction("focus"))
+	}
+	headless.Press(core.KeyEnter)
+	focused = calendarTestNode(t, headless, "calendar/grid/2026-01-16")
+	if headless.FocusedNode() != focused.NodeID() || value.Peek() != calendarTestDate(2025, time.January, 16) || len(changes) != 1 {
+		t.Fatalf("year selection focus=%d value=%v changes=%v", headless.FocusedNode(), value.Peek(), changes)
+	}
+	if len(visibleMonths) != 1 || visibleMonths[0] != calendarTestDate(2026, time.January, 1) {
+		t.Fatalf("year selection visible-month callbacks = %v", visibleMonths)
+	}
+	if err := headless.ClickPath("calendar/month"); err != nil {
+		t.Fatalf("open years for pointer selection: %v", err)
+	}
+	active = calendarTestActiveOption(t, headless)
+	listBounds := calendarTestNode(t, headless, "calendar/years").Bounds()
+	inspection, err := dev.InspectPath(headless, "calendar/years")
+	if err != nil || inspection.Scroll == nil || inspection.Scroll.Offset.Y <= 0 || inspection.Scroll.ContentSize.Height <= inspection.Scroll.Viewport.Height {
+		t.Fatalf("active year did not scroll into the virtual viewport: scroll=%+v err=%v", inspection.Scroll, err)
+	}
+	headless.ClickAt(core.Point{X: listBounds.X + listBounds.Width/2, Y: listBounds.Y + listBounds.Height - 15})
+	if _, ok := headless.Find("calendar/grid/2026-01-16"); !ok {
+		t.Fatalf("year pointer selection failed: active=%q bounds=%+v focused=%d errors=%v", active.Label(), active.Bounds(), headless.FocusedNode(), headless.Errors())
+	}
+	calendarTestNode(t, headless, "calendar/grid/2026-01-16")
+	if len(visibleMonths) != 1 {
+		t.Fatalf("same-month year activation emitted callbacks: %v", visibleMonths)
+	}
+	t.Run("RTL mirrors horizontal navigation", func(t *testing.T) {
+		rightToLeft := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").Element(), dev.WithDirection(core.LayoutDirectionRightToLeft))
+		calendarTestFocus(t, rightToLeft, "calendar/grid/2025-01-15")
+		rightToLeft.Press(core.KeyLeft)
+		if rightToLeft.FocusedNode() != calendarTestNode(t, rightToLeft, "calendar/grid/2025-01-16").NodeID() {
+			t.Fatal("RTL Left did not move to the next date")
+		}
+		rightToLeft.Press(core.KeyRight)
+		if rightToLeft.FocusedNode() != calendarTestNode(t, rightToLeft, "calendar/grid/2025-01-15").NodeID() {
+			t.Fatal("RTL Right did not move to the previous date")
+		}
+	})
+	t.Run("leap-day year selection truncates before clamp", func(t *testing.T) {
+		var months []calendar.Date
+		leap := calendarTestHost(t, calendar.Calendar(calendarTestDate(2024, time.February, 29)).ID("calendar").
+			OnVisibleMonthChange(func(_ *core.Cx, month calendar.Date) { months = append(months, month) }).Element())
+		if err := leap.ClickPath("calendar/month"); err != nil {
+			t.Fatalf("open leap years: %v", err)
+		}
+		leap.Press(core.KeyDown)
+		leap.Press(core.KeyEnter)
+		if leap.FocusedNode() != calendarTestNode(t, leap, "calendar/grid/2025-02-28").NodeID() || len(months) != 1 || months[0] != calendarTestDate(2025, time.February, 1) {
+			t.Fatalf("leap year selection focus=%d months=%v", leap.FocusedNode(), months)
+		}
+	})
+	t.Run("without explicit identity", func(t *testing.T) {
+		anonymous := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).Element())
+		var monthButton core.SemNode
+		for node := range anonymous.SemanticTree().Root().Descendants() {
+			if node.Role() == core.RoleGrid {
+				if rows, ok := node.RowCount(); !ok || rows != 7 {
+					t.Fatal("anonymous grid lost semantics")
+				}
+			}
+			if node.Role() == core.RoleButton && node.Label() == "January 2025" {
+				monthButton = node
+			}
+		}
+		if !monthButton.Valid() {
+			t.Fatal("anonymous month button not found")
+		}
+		anonymous.ClickAt(monthButton.Bounds().Center())
+		foundYears := false
+		for node := range anonymous.SemanticTree().Root().Descendants() {
+			if node.Role() == core.RoleListBox && node.Label() == "Years" {
+				foundYears = true
+			}
+		}
+		if !foundYears {
+			t.Fatal("anonymous year list not found")
+		}
+	})
+}
+
+func calendarTestAssertActions(t *testing.T, node core.SemNode, focus bool) {
+	t.Helper()
+	if node.HasAction("focus") != focus {
+		t.Fatalf("%s focus action = %v, want %v; actions=%v", node.ID(), node.HasAction("focus"), focus, node.ActionCount())
+	}
+	for _, action := range []string{"activate", "select", "set_value"} {
+		if node.HasAction(action) {
+			t.Fatalf("%s unexpectedly has %s action", node.ID(), action)
+		}
+	}
+}
+
+func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
+	t.Run("clamped entry and failed scan remain focusable", func(t *testing.T) {
+		minimum := calendarTestDate(2025, time.January, 10)
+		value := core.NewState(calendarTestDate(2025, time.January, 1))
+		headless := calendarTestHost(t, calendar.Calendar(value.Peek()).ID("calendar").Min(minimum).
+			Max(calendarTestDate(2025, time.February, 20)).
+			Unavailable(func(day calendar.Date) bool { return day == minimum }).Element())
+		entry := calendarTestNode(t, headless, "calendar/grid/2025-01-10")
+		if !entry.Disabled() || !entry.HasAction("focus") || entry.HasAction("activate") {
+			t.Fatalf("failed-scan boundary semantics: disabled=%v actions=%d", entry.Disabled(), entry.ActionCount())
+		}
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-10")
+	})
+	t.Run("same-year inverted bounds disable every date and navigation", func(t *testing.T) {
+		headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.June, 15)).ID("calendar").
+			Min(calendarTestDate(2025, time.December, 31)).
+			Max(calendarTestDate(2025, time.January, 1)).Element())
+		grid := calendarTestNode(t, headless, "calendar/grid")
+		if grid.Description() != "No selectable dates" || !grid.HasAction("focus") {
+			t.Fatalf("inverted grid description=%q focus=%v", grid.Description(), grid.HasAction("focus"))
+		}
+		for row := 1; row < grid.ChildCount(); row++ {
+			for column := 0; column < grid.Child(row).ChildCount(); column++ {
+				cell := grid.Child(row).Child(column)
+				if cell.Label() != "" {
+					calendarTestAssertActions(t, cell, false)
+					if !cell.Disabled() {
+						t.Fatalf("inverted cell %s is not disabled", cell.ID())
+					}
+				}
+			}
+		}
+		for _, identifier := range []string{"calendar/previous", "calendar/month", "calendar/next"} {
+			button := calendarTestNode(t, headless, identifier)
+			if !button.Disabled() || !button.HasAction("focus") || button.HasAction("activate") {
+				t.Fatalf("inverted button %s disabled=%v actions=%d", identifier, button.Disabled(), button.ActionCount())
+			}
+		}
+	})
+}
+
+func TestCalendarNavigationClamp(t *testing.T) {
+	t.Run("month arithmetic clamps after end-of-month truncation", func(t *testing.T) {
+		value := calendarTestDate(2025, time.January, 31)
+		var months []calendar.Date
+		var changes int
+		headless := calendarTestHost(t, calendar.Calendar(value).ID("calendar").
+			Min(calendarTestDate(2025, time.January, 10)).
+			Max(calendarTestDate(2025, time.March, 15)).
+			OnChange(func(*core.Cx, calendar.Date) { changes++ }).
+			OnVisibleMonthChange(func(_ *core.Cx, month calendar.Date) { months = append(months, month) }).Element())
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-31")
+		headless.Press(core.KeyPageDown)
+		focused := calendarTestNode(t, headless, "calendar/grid/2025-02-28")
+		if headless.FocusedNode() != focused.NodeID() || len(months) != 1 || months[0] != calendarTestDate(2025, time.February, 1) || changes != 0 {
+			t.Fatalf("PageDown focus=%d months=%v changes=%d", headless.FocusedNode(), months, changes)
+		}
+		headless.Press(core.KeyPageDown)
+		focused = calendarTestNode(t, headless, "calendar/grid/2025-03-15")
+		if headless.FocusedNode() != focused.NodeID() || len(months) != 2 || changes != 0 {
+			t.Fatalf("clamped PageDown focus=%d months=%v changes=%d", headless.FocusedNode(), months, changes)
+		}
+	})
+	t.Run("leap year shift and week navigation", func(t *testing.T) {
+		value := calendarTestDate(2024, time.February, 29)
+		headless := calendarTestHost(t, calendar.Calendar(value).ID("calendar").FirstWeekday(time.Monday).Element())
+		calendarTestFocus(t, headless, "calendar/grid/2024-02-29")
+		headless.Press(core.KeyRight, core.ModifierControl)
+		headless.SendKey(core.KeyEvent{Key: "a"})
+		headless.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		headless.Settle()
+		if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2024-02-29").NodeID() {
+			t.Fatal("modified, unknown, or repeated discrete key moved the grid")
+		}
+		headless.Press(core.KeyPageDown, core.ModifierShift)
+		focused := calendarTestNode(t, headless, "calendar/grid/2025-02-28")
+		if headless.FocusedNode() != focused.NodeID() {
+			t.Fatalf("Shift+PageDown did not truncate leap day")
+		}
+		headless.Press(core.KeyHome)
+		focused = calendarTestNode(t, headless, "calendar/grid/2025-02-24")
+		if headless.FocusedNode() != focused.NodeID() {
+			t.Fatalf("Home did not use Monday week start")
+		}
+		headless.Press(core.KeyEnd)
+		focused = calendarTestNode(t, headless, "calendar/grid/2025-03-02")
+		if headless.FocusedNode() != focused.NodeID() {
+			t.Fatalf("End did not use Monday week end")
+		}
+		headless.Press(core.KeyUp)
+		if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-02-23").NodeID() {
+			t.Fatal("Up did not move back one week")
+		}
+		headless.Press(core.KeyDown)
+		if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-03-02").NodeID() {
+			t.Fatal("Down did not move forward one week")
+		}
+		headless.Press(core.KeyPageUp, core.ModifierShift)
+		if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2024-03-02").NodeID() {
+			t.Fatal("Shift+PageUp did not move back one year")
+		}
+		headless.Press(core.KeyPageUp)
+		if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2024-02-02").NodeID() {
+			t.Fatal("PageUp did not move back one month")
+		}
+	})
+	for _, test := range []struct {
+		name  string
+		value calendar.Date
+		key   core.KeyName
+		id    string
+	}{
+		{"first date", calendarTestDate(1, time.January, 1), core.KeyLeft, "calendar/grid/0001-01-01"},
+		{"last date", calendarTestDate(9999, time.December, 31), core.KeyRight, "calendar/grid/9999-12-31"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			contentCalls := 0
+			tick := core.NewState(0)
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				_ = tick.Get(cx)
+				contentCalls = 0
+				return calendar.Calendar(test.value).ID("calendar").
+					DayContent(func(_ *core.Cx, day calendar.Date, _ calendar.DayState) core.Element {
+						if day.IsZero() {
+							t.Fatal("DayContent called for blank endpoint cell")
+						}
+						contentCalls++
+						return core.Text("day")
+					}).Element()
+			}))
+			grid := calendarTestNode(t, headless, "calendar/grid")
+			tick.Set(1)
+			headless.Frame()
+			if grid.ChildCount() != 7 || contentCalls == 0 || contentCalls > 42 {
+				t.Fatalf("endpoint grid rows=%d DayContent calls=%d", grid.ChildCount(), contentCalls)
+			}
+			calendarTestFocus(t, headless, test.id)
+			headless.Press(test.key)
+			if headless.FocusedNode() != calendarTestNode(t, headless, test.id).NodeID() {
+				t.Fatalf("endpoint navigation wrapped or moved focus")
+			}
+		})
+	}
+}
+
+func TestCalendarSelectionAndReadOnly(t *testing.T) {
+	value := core.NewState(calendarTestDate(2025, time.January, 15))
+	var changes []calendar.Date
+	headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+		return calendar.Calendar(value.Get(cx)).ID("calendar").OnChange(func(_ *core.Cx, next calendar.Date) {
+			changes = append(changes, next)
+			value.Set(next)
+		}).Element()
+	}))
+	calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+	headless.Press(core.KeyRight)
+	if len(changes) != 0 {
+		t.Fatal("navigation implicitly selected a date")
+	}
+	headless.Press(core.KeyEnter)
+	headless.Press(core.KeySpace)
+	if len(changes) != 1 || changes[0] != calendarTestDate(2025, time.January, 16) {
+		t.Fatalf("Enter/Space changes = %v, want one January 16 change", changes)
+	}
+	if err := headless.ClickPath("calendar/grid/2025-01-17"); err != nil {
+		t.Fatalf("click date: %v", err)
+	}
+	if !headless.PerformAction("calendar/grid/2025-01-18", "activate", "") {
+		t.Fatal("semantic activate rejected an available date")
+	}
+	headless.Settle()
+	if len(changes) != 3 || changes[1].Day() != 17 || changes[2].Day() != 18 {
+		t.Fatalf("click/AX changes = %v", changes)
+	}
+	if !headless.PerformAction("calendar/grid/2025-01-19", "select", "") ||
+		!headless.PerformAction("calendar/grid/2025-01-20", "set_value", "2025-01-20") {
+		t.Fatal("semantic select or set_value rejected an available date")
+	}
+	headless.Settle()
+	if len(changes) != 5 || changes[3].Day() != 19 || changes[4].Day() != 20 {
+		t.Fatalf("semantic select/set_value changes = %v", changes)
+	}
+	if headless.PerformAction("calendar/grid/2025-01-20", "set_value", "not-a-date") ||
+		headless.PerformAction("calendar/grid/2025-01-20", "set_value", "2025-01-21") || len(changes) != 5 {
+		t.Fatal("semantic set_value accepted invalid or mismatched input")
+	}
+	t.Run("read only", func(t *testing.T) {
+		readOnlyChanges := 0
+		readOnly := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			ReadOnly(true).OnChange(func(*core.Cx, calendar.Date) { readOnlyChanges++ }).Element())
+		cell := calendarTestFocus(t, readOnly, "calendar/grid/2025-01-15")
+		calendarTestAssertActions(t, cell, true)
+		readOnly.Press(core.KeyRight)
+		if readOnly.FocusedNode() != calendarTestNode(t, readOnly, "calendar/grid/2025-01-16").NodeID() {
+			t.Fatal("ReadOnly prevented date browsing")
+		}
+		readOnly.Press(core.KeyEnter)
+		_ = readOnly.ClickPath("calendar/grid/2025-01-17")
+		if readOnlyChanges != 0 {
+			t.Fatalf("ReadOnly changes = %d", readOnlyChanges)
+		}
+	})
+	t.Run("disabled", func(t *testing.T) {
+		disabledChanges := 0
+		disabled := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			Disabled(true).OnChange(func(*core.Cx, calendar.Date) { disabledChanges++ }).Element())
+		cell := calendarTestNode(t, disabled, "calendar/grid/2025-01-15")
+		calendarTestAssertActions(t, cell, false)
+		if disabled.PerformAction("calendar/grid/2025-01-15", "focus", "") || disabledChanges != 0 {
+			t.Fatal("Disabled calendar accepted focus or selection")
+		}
+	})
+}
+
+func TestCalendarBoundaryAnnouncementRepeat(t *testing.T) {
+	var bubbled int
+	headless := calendarTestHost(t, core.OnKeyDown(func(*core.Cx, core.KeyEvent) bool {
+		bubbled++
+		return false
+	}, calendar.Calendar(calendarTestDate(2025, time.January, 10)).ID("calendar").
+		Min(calendarTestDate(2025, time.January, 10)).
+		Max(calendarTestDate(2025, time.January, 20)).Element()))
+	calendarTestFocus(t, headless, "calendar/grid/2025-01-10")
+	send := func(key core.KeyName, repeat bool) {
+		headless.SendKey(core.KeyEvent{Key: key, Repeat: repeat})
+		headless.Settle()
+	}
+	send(core.KeyLeft, false)
+	announcements := headless.Announcements()
+	if len(announcements) != 1 || announcements[0].Text != "Already at the earliest selectable date" || announcements[0].Politeness != core.LivePolite {
+		t.Fatalf("first boundary announcements = %+v", announcements)
+	}
+	send(core.KeyLeft, true)
+	send(core.KeyLeft, true)
+	if len(headless.Announcements()) != 1 {
+		t.Fatal("same held keystroke repeated the boundary announcement")
+	}
+	send(core.KeyLeft, false)
+	if len(headless.Announcements()) != 2 {
+		t.Fatal("new non-repeat keystroke did not re-announce")
+	}
+	send(core.KeyRight, true)
+	send(core.KeyLeft, true)
+	send(core.KeyLeft, true)
+	if len(headless.Announcements()) != 3 {
+		t.Fatalf("first held collision after movement announcements = %+v", headless.Announcements())
+	}
+	send(core.KeyLeft, true)
+	if len(headless.Announcements()) != 3 || bubbled != 0 {
+		t.Fatalf("repeat dedup or key consumption failed: announcements=%d bubbled=%d", len(headless.Announcements()), bubbled)
+	}
+	calendarTestFocus(t, headless, "calendar/grid/2025-01-20")
+	send(core.KeyRight, false)
+	announcements = headless.Announcements()
+	if len(announcements) != 4 || announcements[3].Text != "Already at the latest selectable date" {
+		t.Fatalf("latest boundary announcements = %+v", announcements)
+	}
+}
+
+func TestCalendarRuntimeConstraintFocus(t *testing.T) {
+	t.Run("grid clamp and unavailable replacement", func(t *testing.T) {
+		minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+		maximum := calendarTestDate(2025, time.February, 28)
+		value := calendarTestDate(2025, time.January, 15)
+		unavailableMode := core.NewState(0)
+		monthChanges := 0
+		changes := 0
+		unavailableCalls := 0
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(value).ID("calendar").Min(minimum.Get(cx)).Max(maximum).
+				Unavailable(func(day calendar.Date) bool {
+					unavailableCalls++
+					if unavailableMode.Get(cx) == 0 {
+						return day.Day() == 21
+					}
+					return day.Day() == 22
+				}).
+				OnChange(func(*core.Cx, calendar.Date) { changes++ }).
+				OnVisibleMonthChange(func(*core.Cx, calendar.Date) { monthChanges++ }).Element()
+		}))
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+		minimum.Set(calendarTestDate(2025, time.January, 20))
+		headless.Settle()
+		focused := calendarTestNode(t, headless, "calendar/grid/2025-01-20")
+		if headless.FocusedNode() != focused.NodeID() || monthChanges != 0 || changes != 0 {
+			t.Fatalf("runtime clamp focus=%d months=%d changes=%d", headless.FocusedNode(), monthChanges, changes)
+		}
+		before := headless.FocusedNode()
+		unavailableCalls = 0
+		unavailableMode.Set(1)
+		headless.Settle()
+		if headless.FocusedNode() != before || unavailableCalls == 0 || unavailableCalls > 42 || monthChanges != 0 || changes != 0 {
+			t.Fatalf("Unavailable replacement focus=%d calls=%d months=%d changes=%d", headless.FocusedNode(), unavailableCalls, monthChanges, changes)
+		}
+		if !calendarTestNode(t, headless, "calendar/grid/2025-01-22").Disabled() ||
+			calendarTestNode(t, headless, "calendar/grid/2025-01-21").Disabled() {
+			t.Fatal("visible cells did not use the replacement Unavailable predicate")
+		}
+	})
+	t.Run("header focus is not forcibly moved", func(t *testing.T) {
+		minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+		monthChanges := 0
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+				Min(minimum.Get(cx)).Max(calendarTestDate(2025, time.March, 31)).
+				OnVisibleMonthChange(func(*core.Cx, calendar.Date) { monthChanges++ }).Element()
+		}))
+		next := calendarTestFocus(t, headless, "calendar/next")
+		minimum.Set(calendarTestDate(2025, time.January, 20))
+		headless.Settle()
+		if headless.FocusedNode() != next.NodeID() || monthChanges != 0 {
+			t.Fatalf("header runtime constraint focus=%d months=%d", headless.FocusedNode(), monthChanges)
+		}
+	})
+	t.Run("enter and leave inverted bounds", func(t *testing.T) {
+		minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+		maximum := core.NewState(calendarTestDate(2025, time.February, 28))
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+				Min(minimum.Get(cx)).Max(maximum.Get(cx)).Element()
+		}))
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+		minimum.Set(calendarTestDate(2025, time.March, 1))
+		headless.Settle()
+		grid := calendarTestNode(t, headless, "calendar/grid")
+		if headless.FocusedNode() != grid.NodeID() || grid.Description() != "No selectable dates" || len(headless.Announcements()) != 0 {
+			t.Fatalf("inverted transition focus=%d description=%q announcements=%v", headless.FocusedNode(), grid.Description(), headless.Announcements())
+		}
+		minimum.Set(calendarTestDate(2025, time.January, 20))
+		headless.Settle()
+		focused := calendarTestNode(t, headless, "calendar/grid/2025-01-20")
+		if headless.FocusedNode() != focused.NodeID() || len(headless.Announcements()) != 0 {
+			t.Fatalf("inverted exit focus=%d announcements=%v", headless.FocusedNode(), headless.Announcements())
+		}
+		if err := headless.ClickPath("calendar/month"); err != nil {
+			t.Fatalf("open years before inverted bounds: %v", err)
+		}
+		minimum.Set(calendarTestDate(2025, time.March, 1))
+		headless.Settle()
+		grid = calendarTestNode(t, headless, "calendar/grid")
+		if headless.FocusedNode() != grid.NodeID() || grid.Description() != "No selectable dates" {
+			t.Fatalf("year-to-inverted transition focus=%d description=%q", headless.FocusedNode(), grid.Description())
+		}
+	})
+}
+
+func TestCalendarMonthButtonsAtBounds(t *testing.T) {
+	t.Run("activation into boundary preserves button focus", func(t *testing.T) {
+		var months []calendar.Date
+		headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.February, 15)).ID("calendar").
+			Min(calendarTestDate(2025, time.January, 1)).Max(calendarTestDate(2025, time.March, 31)).
+			OnVisibleMonthChange(func(_ *core.Cx, month calendar.Date) { months = append(months, month) }).Element())
+		calendarTestFocus(t, headless, "calendar/previous")
+		if err := headless.ClickPath("calendar/previous"); err != nil {
+			t.Fatalf("previous month: %v", err)
+		}
+		previous := calendarTestNode(t, headless, "calendar/previous")
+		if !previous.Disabled() || !previous.HasAction("focus") || previous.HasAction("activate") || headless.FocusedNode() != previous.NodeID() {
+			t.Fatalf("boundary previous disabled=%v actions=%d focus=%d node=%d", previous.Disabled(), previous.ActionCount(), headless.FocusedNode(), previous.NodeID())
+		}
+		if len(months) != 1 || months[0] != calendarTestDate(2025, time.January, 1) {
+			t.Fatalf("previous month callbacks = %v", months)
+		}
+	})
+	t.Run("runtime boundary keeps header focus", func(t *testing.T) {
+		maximum := core.NewState(calendarTestDate(2025, time.March, 31))
+		monthChanges := 0
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(calendarTestDate(2025, time.February, 15)).ID("calendar").
+				Min(calendarTestDate(2025, time.January, 1)).Max(maximum.Get(cx)).
+				OnVisibleMonthChange(func(*core.Cx, calendar.Date) { monthChanges++ }).Element()
+		}))
+		calendarTestFocus(t, headless, "calendar/next")
+		maximum.Set(calendarTestDate(2025, time.February, 20))
+		headless.Settle()
+		next := calendarTestNode(t, headless, "calendar/next")
+		if !next.Disabled() || !next.HasAction("focus") || next.HasAction("activate") || headless.FocusedNode() != next.NodeID() || monthChanges != 0 {
+			t.Fatalf("runtime next disabled=%v actions=%d focus=%d months=%d", next.Disabled(), next.ActionCount(), headless.FocusedNode(), monthChanges)
+		}
+	})
+}
+
+func TestCalendarUnavailableFocusable(t *testing.T) {
+	changes := 0
+	headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+		Unavailable(func(day calendar.Date) bool { return day.Day() == 16 }).
+		OnChange(func(*core.Cx, calendar.Date) { changes++ }).Element())
+	cell := calendarTestFocus(t, headless, "calendar/grid/2025-01-16")
+	if !cell.Disabled() {
+		t.Fatal("Unavailable cell is not semantically disabled")
+	}
+	calendarTestAssertActions(t, cell, true)
+	headless.Press(core.KeyEnter)
+	_ = headless.ClickPath("calendar/grid/2025-01-16")
+	if changes != 0 {
+		t.Fatalf("Unavailable selection changes = %d", changes)
+	}
+}
+
+func TestCalendarOutOfRangeNotFocusable(t *testing.T) {
+	changes := 0
+	outsideCalls := 0
+	outside := calendarTestDate(2025, time.January, 5)
+	headless := calendarTestHost(t, calendar.Calendar(outside).ID("calendar").
+		Min(calendarTestDate(2025, time.January, 10)).Max(calendarTestDate(2025, time.January, 25)).
+		Unavailable(func(day calendar.Date) bool {
+			if day == outside {
+				outsideCalls++
+			}
+			return false
+		}).OnChange(func(*core.Cx, calendar.Date) { changes++ }).Element())
+	cell := calendarTestNode(t, headless, "calendar/grid/2025-01-05")
+	if !cell.Disabled() || !cell.Selected() || cell.Description() != "Outside allowed range" || outsideCalls != 0 {
+		t.Fatalf("out-of-range cell disabled=%v selected=%v description=%q Unavailable calls=%d", cell.Disabled(), cell.Selected(), cell.Description(), outsideCalls)
+	}
+	calendarTestAssertActions(t, cell, false)
+	for _, action := range []string{"focus", "activate", "select", "set_value"} {
+		if headless.PerformAction(cell.ID(), action, "2025-01-05") {
+			t.Fatalf("out-of-range %s action succeeded", action)
+		}
+	}
+	_ = headless.ClickPath(cell.ID())
+	if changes != 0 {
+		t.Fatalf("out-of-range changes = %d", changes)
+	}
+}
+
+func TestCalendarGridDescriptionAndPrivacy(t *testing.T) {
+	minimum := calendarTestDate(2025, time.January, 10)
+	maximum := calendarTestDate(2025, time.February, 20)
+	for _, test := range []struct {
+		name     string
+		minimum  calendar.Date
+		maximum  calendar.Date
+		expected string
+	}{
+		{"unbounded", calendar.Date{}, calendar.Date{}, ""},
+		{"minimum", minimum, calendar.Date{}, "Selectable dates: from Friday, January 10, 2025"},
+		{"maximum", calendar.Date{}, maximum, "Selectable dates: until Thursday, February 20, 2025"},
+		{"both", minimum, maximum, "Selectable dates: Friday, January 10, 2025 to Thursday, February 20, 2025"},
+		{"inverted", maximum, minimum, "No selectable dates"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+				Min(test.minimum).Max(test.maximum).Element())
+			if got := calendarTestNode(t, headless, "calendar/grid").Description(); got != test.expected {
+				t.Fatalf("grid description = %q, want %q", got, test.expected)
+			}
+		})
+	}
+	t.Run("custom literal replacement", func(t *testing.T) {
+		strings := calendar.NewStrings(calendar.Strings{CalendarSelectableRange: "Allowed dates", CalendarOutOfRange: "Blocked"})
+		headless := calendarTestHost(t, calendar.WithStrings(strings, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			Min(minimum).Max(maximum).Element()))
+		if got := calendarTestNode(t, headless, "calendar/grid").Description(); got != "Allowed dates" {
+			t.Fatalf("custom grid description = %q", got)
+		}
+		if got := calendarTestNode(t, headless, "calendar/grid/2025-01-05").Description(); got != "Blocked" {
+			t.Fatalf("custom out-of-range description = %q", got)
+		}
+	})
+	t.Run("private positional identifiers and redaction", func(t *testing.T) {
+		headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("private").
+			Min(minimum).Max(maximum).Private().Element())
+		ordinary := calendarTestNode(t, headless, "private/grid/cell-17")
+		if ordinary.Value() != "2025-01-15" || !strings.Contains(ordinary.Label(), "January 15, 2025") || !ordinary.Selected() {
+			t.Fatalf("ordinary private AX value=%q label=%q selected=%v", ordinary.Value(), ordinary.Label(), ordinary.Selected())
+		}
+		grid := calendarTestNode(t, headless, "private/grid")
+		for node := range grid.Descendants() {
+			if strings.Contains(node.ID(), "2025-") {
+				t.Fatalf("Private identifier leaks a date: %q", node.ID())
+			}
+		}
+		redactedTree := headless.SemanticTree().Redacted()
+		redacted, ok := redactedTree.Find("private/grid/cell-17")
+		if !ok || redacted.Label() != "" || redacted.Value() != "" || redacted.ValueText() != "" || redacted.Description() != "" {
+			t.Fatalf("redacted cell label=%q value=%q valueText=%q description=%q", redacted.Label(), redacted.Value(), redacted.ValueText(), redacted.Description())
+		}
+		if redacted.Selected() != ordinary.Selected() || strings.Contains(redacted.ID(), "2025-") {
+			t.Fatalf("redacted selection/ID projection selected=%v id=%q", redacted.Selected(), redacted.ID())
+		}
+		redactedGrid, _ := redactedTree.Find("private/grid")
+		if redactedGrid.Description() != "" {
+			t.Fatalf("redacted range description = %q", redactedGrid.Description())
+		}
+		if err := headless.ClickPath("private/month"); err != nil {
+			t.Fatalf("open private years: %v", err)
+		}
+		privateYears := calendarTestNode(t, headless, "private/years")
+		if !privateYears.Private() {
+			t.Fatal("Private year list lost privacy propagation")
+		}
+		redactedYears, ok := headless.SemanticTree().Redacted().Find("private/years")
+		if !ok || redactedYears.Label() != "" {
+			t.Fatalf("redacted private years label = %q", redactedYears.Label())
+		}
+		nonPrivate := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").Element())
+		calendarTestNode(t, nonPrivate, "calendar/grid/2025-01-15")
+		privateEndpoint := calendarTestHost(t, calendar.Calendar(calendarTestDate(1, time.January, 1)).ID("private-end").Private().Element())
+		blank := calendarTestNode(t, privateEndpoint, "private-end/grid/cell-0")
+		if blank.Value() != "" || blank.HasAction("focus") {
+			t.Fatalf("private endpoint blank cell value=%q focus=%v", blank.Value(), blank.HasAction("focus"))
+		}
+	})
+}
+
+func TestCalendarControlledValueAndFocus(t *testing.T) {
+	t.Run("same value ABA and external replacement", func(t *testing.T) {
+		value := core.NewState(calendarTestDate(2025, time.January, 15))
+		tick := core.NewState(0)
+		monthChanges := 0
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			_ = tick.Get(cx)
+			return calendar.Calendar(value.Get(cx)).ID("calendar").
+				Min(calendarTestDate(2025, time.January, 1)).Max(calendarTestDate(2026, time.December, 31)).
+				OnVisibleMonthChange(func(*core.Cx, calendar.Date) { monthChanges++ }).Element()
+		}))
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+		headless.Press(core.KeyPageDown)
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-02-15").NodeID() {
+			t.Fatalf("initial user month navigation months=%d", monthChanges)
+		}
+		tick.Set(1)
+		headless.Settle()
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-02-15").NodeID() {
+			t.Fatal("same-value render reset the user visible month")
+		}
+		value.Set(calendarTestDate(2025, time.April, 20))
+		headless.Settle()
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-04-20").NodeID() {
+			t.Fatalf("external value focus=%d months=%d", headless.FocusedNode(), monthChanges)
+		}
+		value.Set(calendarTestDate(2025, time.January, 15))
+		headless.Settle()
+		value.Set(calendarTestDate(2025, time.April, 20))
+		headless.Settle()
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-04-20").NodeID() {
+			t.Fatal("ABA external value sequence did not coordinate focus")
+		}
+		if err := headless.ClickPath("calendar/month"); err != nil {
+			t.Fatalf("open years before external value: %v", err)
+		}
+		value.Set(calendarTestDate(2025, time.May, 25))
+		headless.Settle()
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-05-25").NodeID() {
+			t.Fatal("external value did not exit year mode and focus the replacement day")
+		}
+		value.Set(calendarTestDate(2024, time.December, 15))
+		headless.Settle()
+		if monthChanges != 1 || headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-01-01").NodeID() || value.Peek() != calendarTestDate(2024, time.December, 15) {
+			t.Fatalf("out-of-range external value focus=%d value=%v", headless.FocusedNode(), value.Peek())
+		}
+	})
+	t.Run("Today and Locale do not steal focus or month", func(t *testing.T) {
+		currentTime := time.Date(2025, time.February, 10, 23, 59, 0, 0, time.UTC)
+		localeTag := core.NewState("en-US")
+		monthChanges := 0
+		value := calendarTestDate(2025, time.January, 15)
+		headless := calendarTestHost(t, calendar.WithClock(func() time.Time { return currentTime }, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(value).ID("calendar").Locale(core.Locale{RegionalFormat: localeTag.Get(cx), Languages: []string{localeTag.Get(cx)}}).
+				OnVisibleMonthChange(func(*core.Cx, calendar.Date) { monthChanges++ }).Element()
+		})))
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+		headless.Press(core.KeyPageDown)
+		focused := calendarTestNode(t, headless, "calendar/grid/2025-02-15")
+		if headless.FocusedNode() != focused.NodeID() || monthChanges != 1 {
+			t.Fatal("failed to establish non-Today visible month")
+		}
+		localeTag.Set("de-DE")
+		headless.Settle()
+		focused = calendarTestNode(t, headless, "calendar/grid/2025-02-15")
+		if headless.FocusedNode() != focused.NodeID() || monthChanges != 1 {
+			focusedIdentifier := ""
+			for node := range calendarTestNode(t, headless, "calendar").Descendants() {
+				if node.NodeID() == headless.FocusedNode() {
+					focusedIdentifier = node.ID()
+				}
+			}
+			t.Fatalf("Locale changed focus or visible month: focus=%d (%s) want=%d months=%d month=%q", headless.FocusedNode(), focusedIdentifier, focused.NodeID(), monthChanges, calendarTestNode(t, headless, "calendar/month").Label())
+		}
+		currentTime = currentTime.Add(2 * time.Minute)
+		headless.Advance(2 * time.Minute)
+		headless.Settle()
+		if headless.FocusedNode() != focused.NodeID() || monthChanges != 1 ||
+			calendarTestNode(t, headless, "calendar/grid/2025-02-11").Description() == "" {
+			t.Fatalf("midnight coordination focus=%d months=%d", headless.FocusedNode(), monthChanges)
+		}
+	})
+}
+
+func TestCalendarDayContentVisualOnly(t *testing.T) {
+	custom := core.NewState(true)
+	decorationRef := core.NewRef()
+	states := make(map[string]calendar.DayState)
+	currentTime := time.Date(2025, time.January, 15, 12, 0, 0, 0, time.UTC)
+	headless := calendarTestHost(t, calendar.WithClock(func() time.Time { return currentTime }, core.Func(func(cx *core.Cx) core.Element {
+		element := calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			Min(calendarTestDate(2024, time.December, 1)).Max(calendarTestDate(2025, time.February, 28)).
+			Unavailable(func(day calendar.Date) bool { return day == calendarTestDate(2025, time.January, 16) })
+		if custom.Get(cx) {
+			element.DayContent(func(_ *core.Cx, day calendar.Date, state calendar.DayState) core.Element {
+				states[day.String()] = state
+				decoration := core.Div(core.Text("decor-text")).Focusable(true)
+				if day == calendarTestDate(2025, time.January, 15) {
+					decoration.Ref(decorationRef)
+				}
+				return decoration
+			})
+		}
+		return element.Element()
+	})))
+	selected := states["2025-01-15"]
+	unavailable := states["2025-01-16"]
+	outside := states["2024-12-31"]
+	if !selected.Selected || !selected.Focused || !selected.Today || selected.Disabled || selected.Unavailable {
+		t.Fatalf("selected DayState = %+v", selected)
+	}
+	if !unavailable.Unavailable || unavailable.Disabled || !outside.OutsideMonth || outside.Disabled {
+		t.Fatalf("derived DayStates unavailable=%+v outside=%+v", unavailable, outside)
+	}
+	cell := calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+	if decorationRef.NodeID() == 0 {
+		t.Fatal("DayContent decoration did not mount")
+	}
+	for _, focusTarget := range headless.FocusOrder() {
+		if focusTarget == decorationRef.NodeID() {
+			t.Fatal("ExcludeFocus allowed DayContent descendant into focus traversal")
+		}
+	}
+	if headless.FocusedNode() != cell.NodeID() {
+		t.Fatal("DayContent focus probe moved grid focus")
+	}
+	headless.Press(core.KeyRight)
+	if headless.FocusedNode() != calendarTestNode(t, headless, "calendar/grid/2025-01-16").NodeID() {
+		t.Fatal("DayContent intercepted grid keyboard navigation")
+	}
+	cell = calendarTestNode(t, headless, "calendar/grid/2025-01-16")
+	if !strings.Contains(cell.Label(), "January 16, 2025") || cell.Value() != "2025-01-16" || !cell.Disabled() {
+		t.Fatalf("DayContent changed cell semantics: label=%q value=%q disabled=%v", cell.Label(), cell.Value(), cell.Disabled())
+	}
+	custom.Set(false)
+	headless.Settle()
+	if strings.Contains(headless.SemanticTree().String(), "decor-text") {
+		t.Fatal("nil DayContent did not restore default visual content")
+	}
+}
+
+func TestCalendarStyleIdentityAndPrivacy(t *testing.T) {
+	t.Run("nil receivers", func(t *testing.T) {
+		var element *calendar.CalendarElement
+		if element.OnChange(nil) != nil || element.OnVisibleMonthChange(nil) != nil ||
+			element.Min(calendar.Date{}) != nil || element.Max(calendar.Date{}) != nil ||
+			element.Unavailable(nil) != nil || element.Locale(core.Locale{}) != nil ||
+			element.FirstWeekday(time.Monday) != nil || element.DayContent(nil) != nil ||
+			element.Label("label") != nil || element.ReadOnly(true) != nil || element.Disabled(true) != nil ||
+			element.Style(core.Style{}) != nil || element.Paint(core.PaintBindings{}) != nil ||
+			element.Ref(nil) != nil || element.Private() != nil || element.ID("id") != nil ||
+			element.ScopeID("scope") != nil || element.Key("key") != nil ||
+			element.GlobalKey(core.GlobalKey{}) != nil || element.Element() != nil {
+			t.Fatal("a Calendar nil receiver method returned a non-nil value")
+		}
+	})
+	t.Run("control sizes and text scale", func(t *testing.T) {
+		heights := make(map[core.ControlSize]float32)
+		for _, size := range []core.ControlSize{core.ControlSizeCompact, core.ControlSizeRegular, core.ControlSizeLarge} {
+			headless := calendarTestHost(t, core.WithControlSize(size, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").Element()))
+			info, err := dev.InspectPath(headless, "calendar/grid/2025-01-15")
+			if err != nil {
+				t.Fatalf("inspect size %v: %v", size, err)
+			}
+			heights[size] = info.Bounds.Height
+			if size == core.ControlSizeRegular {
+				headless.App().SetTextScaleRange(2, 2)
+				headless.Settle()
+				scaled, err := dev.InspectPath(headless, "calendar/grid/2025-01-15")
+				if err != nil || scaled.Bounds.Height <= info.Bounds.Height {
+					t.Fatalf("TextScale height before=%v after=%v err=%v", info.Bounds.Height, scaled.Bounds.Height, err)
+				}
+			}
+		}
+		if !(heights[core.ControlSizeCompact] < heights[core.ControlSizeRegular] && heights[core.ControlSizeRegular] < heights[core.ControlSizeLarge]) {
+			t.Fatalf("control size heights = %v", heights)
+		}
+	})
+	t.Run("style paint ref key and scope", func(t *testing.T) {
+		ref := core.NewRef()
+		opacity := core.NewState(float32(0.5))
+		headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("styled").ScopeID("scope").
+			Label("Custom calendar").Key("calendar-key").GlobalKey(core.NewGlobalKey()).Ref(ref).
+			Style(core.NewStyle().Background(core.ColorAccent).Build()).
+			Paint(core.PaintBindings{Opacity: opacity}).Element())
+		root := calendarTestNode(t, headless, "scope/styled")
+		if root.NodeID() != ref.NodeID() || root.Label() != "Custom calendar" {
+			t.Fatalf("root ref=%d node=%d", ref.NodeID(), root.NodeID())
+		}
+		info, err := dev.InspectPath(headless, "scope/styled")
+		if err != nil || info.Style.Opacity != 0.5 || info.Style.Background != core.ColorAccent.Resolve(headless.App().Theme()) {
+			t.Fatalf("identity inspection = %+v err=%v", info, err)
+		}
+	})
+	t.Run("locale deep copy and weekday fallback", func(t *testing.T) {
+		wednesday := time.Wednesday
+		languages := []string{"en-US"}
+		locale := core.Locale{RegionalFormat: "en-US", Languages: languages, FirstWeekday: &wednesday}
+		element := calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").Locale(locale).FirstWeekday(time.Weekday(99))
+		languages[0] = "ar"
+		wednesday = time.Friday
+		headless := calendarTestHost(t, element.Element())
+		grid := calendarTestNode(t, headless, "calendar/grid")
+		if grid.Child(0).Child(0).Label() != "Wednesday" {
+			t.Fatalf("Locale deep copy/weekday fallback header = %q", grid.Child(0).Child(0).Label())
+		}
+		override := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").FirstWeekday(time.Tuesday).Element())
+		grid = calendarTestNode(t, override, "calendar/grid")
+		if grid.Child(0).Child(0).Label() != "Tuesday" {
+			t.Fatalf("FirstWeekday override header = %q", grid.Child(0).Child(0).Label())
+		}
+	})
+}

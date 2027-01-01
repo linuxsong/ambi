@@ -161,6 +161,9 @@ func (d *DivElement) ExcludeFocus(v bool) *DivElement {
 // container itself cannot receive focus. target must be bound to a strict
 // descendant in the same overlay layer. Programmatic focus, overlay focus
 // restoration, and agent focus keep the current focus when delegation fails.
+// When a delegate target is missing or unmounted, the framework does not retain
+// its historical roving-group ownership. Components unmounting a delegate target
+// should update FocusDelegate to a target that remains mounted in the same frame.
 // A failed delegate on a primary pointer press continues searching outward and
 // falls back to default blur semantics. Delegation applies to primary pointer
 // presses on non-focusable content and does not add a Tab stop. Passing nil

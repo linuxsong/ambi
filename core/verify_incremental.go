@@ -734,7 +734,6 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 				e.overlayID = mapOptionalNodeID(e.overlayID, idMap)
 				e.returnFocus = mapOptionalNodeID(e.returnFocus, idMap)
 				e.triggerRovingGroup = mapOptionalNodeID(e.triggerRovingGroup, idMap)
-				e.triggerRovingHost = mapOptionalNodeID(e.triggerRovingHost, idMap)
 				stack[i] = e
 			}
 		}

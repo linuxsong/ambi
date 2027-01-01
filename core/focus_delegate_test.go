@@ -304,7 +304,7 @@ func TestFocusDelegateHotStructSizes(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64-bit struct size assertions only")
 	}
-	// overlayFocusEntry grows to 56 for triggerRovingHost; hot structures stay unchanged.
+	// overlayFocusEntry stores only the live/snapshot roving group, not a host.
 	for _, tc := range []struct {
 		name      string
 		got, want uintptr
@@ -316,7 +316,7 @@ func TestFocusDelegateHotStructSizes(t *testing.T) {
 		{"interactCold", unsafe.Sizeof(interactCold{}), 272},
 		{"Cx", unsafe.Sizeof(Cx{}), 144},
 		{"nodeCold", unsafe.Sizeof(nodeCold{}), 416},
-		{"overlayFocusEntry", unsafe.Sizeof(overlayFocusEntry{}), 56},
+		{"overlayFocusEntry", unsafe.Sizeof(overlayFocusEntry{}), 48},
 	} {
 		if tc.got != tc.want {
 			t.Errorf("sizeof(%s) = %d, want %d", tc.name, tc.got, tc.want)
@@ -391,13 +391,11 @@ func newFDOverlayFixture(t *testing.T, nested bool) *fdOverlayFixture {
 				})
 			}
 			alt := fdBox(f.altRef, 30, 20).Focusable(true)
+			var reboundHost Element
 			if f.rebindTrigger.Get(cx) {
-				alt = Column(
-					fdBox(f.hRef, 30, 20).FocusDelegate(deadAltTarget),
-					fdBox(f.altRef, 30, 20).Focusable(true),
-				)
+				reboundHost = fdBox(f.hRef, 30, 20).FocusDelegate(deadAltTarget)
 			}
-			return Column(body, alt, ov)
+			return Column(body, alt, reboundHost, ov)
 		}),
 	})
 	t.Cleanup(func() { assertNoVerifyErr(t, f.hc) })
@@ -520,26 +518,24 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 		f := newFDOverlayFixture(t, true)
 		f.hc.win.requestFocusRef(f.hRef)
 		f.hc.Settle()
-		group := f.groupID()
 		f.showT.Set(false)
 		f.open.Set(true)
 		f.hc.Settle()
-		if got := f.triggerGroup(t); got != group {
-			t.Fatalf("dangling same-frame group = %d, want %d", got, group)
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("dangling same-frame group = %d, want 0", got)
 		}
-		f.closeAndExpect(t, f.t2Ref, "dangling fallback")
+		f.closeAndExpect(t, f.altRef, "dangling fallback")
 	})
-	t.Run("later_frame_preserves_group", func(t *testing.T) {
+	t.Run("later_frame_clears_group", func(t *testing.T) {
 		t.Parallel()
 		f := newFDOverlayFixture(t, true)
 		f.focusAndOpen(t)
-		group := f.groupID()
 		f.showT.Set(false)
 		f.hc.Settle()
-		if got := f.triggerGroup(t); got != group {
-			t.Fatalf("dangling later-frame group = %d, want %d", got, group)
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("dangling later-frame group = %d, want 0", got)
 		}
-		f.closeAndExpect(t, f.t2Ref, "dangling later fallback")
+		f.closeAndExpect(t, f.altRef, "dangling later fallback")
 	})
 	t.Run("stable_frame_rebind_outside_group_clears_group", func(t *testing.T) {
 		t.Parallel()
@@ -554,9 +550,6 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 		}
 		if got := f.triggerGroup(t); got != 0 {
 			t.Fatalf("rebound dangling group = %d, want 0", got)
-		}
-		if got := f.hc.win.focus.overlayStack[0].triggerRovingHost; got != 0 {
-			t.Fatalf("rebound dangling host = %d, want 0", got)
 		}
 		f.closeAndExpect(t, f.altRef, "rebound trigger uses outside-group fallback")
 	})
@@ -576,9 +569,6 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 		}
 		if got := f.triggerGroup(t); got != 0 {
 			t.Fatalf("same-frame rebound group = %d, want 0", got)
-		}
-		if got := f.hc.win.focus.overlayStack[0].triggerRovingHost; got != 0 {
-			t.Fatalf("same-frame rebound host = %d, want 0", got)
 		}
 		f.closeAndExpect(t, f.altRef, "same-frame rebound trigger uses outside-group fallback")
 	})
@@ -615,6 +605,47 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 			t.Fatalf("specChanged dangling group = %d, want 0", got)
 		}
 	})
+	t.Run("spec_change_to_missing_clears_group", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, true)
+		f.focusAndOpen(t)
+		f.dropTrigger.Set(true)
+		f.hc.Settle()
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("missing replacement trigger group = %d, want 0", got)
+		}
+		f.closeAndExpect(t, f.tRef, "missing replacement trigger uses return focus")
+	})
+	t.Run("flat_target_unmount_keeps_live_host_group", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, false)
+		f.focusAndOpen(t)
+		group := f.groupID()
+		f.showT.Set(false)
+		f.hc.Settle()
+		if got := f.triggerGroup(t); got != group {
+			t.Fatalf("live host group after target unmount = %d, want %d", got, group)
+		}
+		f.closeAndExpect(t, f.t2Ref, "live host falls back to group neighbor")
+	})
+	t.Run("nested_target_unmount_with_outside_return_focus", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, true)
+		f.hc.win.requestFocusRef(f.altRef)
+		f.hc.Settle()
+		f.open.Set(true)
+		f.hc.Settle()
+		fdExpectFocus(t, f.hc, f.itemRef, "FocusOnOpen")
+		if got := f.triggerGroup(t); got != f.groupID() {
+			t.Fatalf("initial group = %d, want %d", got, f.groupID())
+		}
+		f.showT.Set(false)
+		f.hc.Settle()
+		if got := f.triggerGroup(t); got != 0 {
+			t.Fatalf("group after target unmount = %d, want 0", got)
+		}
+		f.closeAndExpect(t, f.altRef, "target unmount uses return focus")
+	})
 	t.Run("close_same_frame_delegate_removed_uses_return_focus", func(t *testing.T) {
 		t.Parallel()
 		f := newFDOverlayFixture(t, true)
@@ -635,12 +666,181 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 		f.hc.Settle()
 		fdExpectFocus(t, f.hc, f.itemRef, "FocusOnOpen")
 		h1ID := f.hRef.NodeID()
+		altID := f.altRef.NodeID()
 		f.rebindTrigger.Set(true)
 		f.closeAndExpect(t, f.altRef, "same-frame outside-group rebind uses return focus")
 		if f.hRef.NodeID() == h1ID {
 			t.Fatal("trigger Ref must rebind from H1 to H2")
 		}
+		if f.altRef.NodeID() != altID {
+			t.Fatalf("return-focus Ref changed ID across rebind: %d -> %d", altID, f.altRef.NodeID())
+		}
 	})
+}
+
+func TestFocusDelegateOverlayMovedOutHostWithDanglingDelegate(t *testing.T) {
+	t.Parallel()
+	open := NewState(false)
+	inGroup := NewState(true)
+	showTarget := NewState(true)
+	gk := NewGlobalKey()
+	hRef, tRef, t2Ref, t3Ref, altRef, itemRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			h := fdBox(hRef, 80, 40).GlobalKey(gk).FocusDelegate(tRef)
+			var target Element = fdBox(nil, 40, 20).Key("t")
+			if showTarget.Get(cx) {
+				target = fdBox(tRef, 40, 20).Focusable(true).Key("t")
+			}
+			t2 := fdBox(t2Ref, 40, 20).Focusable(true).Key("t2")
+			t3 := fdBox(t3Ref, 40, 20).Focusable(true).Key("t3")
+			var groupChildren []Element
+			if inGroup.Get(cx) {
+				groupChildren = append(groupChildren, h)
+			}
+			groupChildren = append(groupChildren, target, t2, t3)
+			group := RovingGroup(RovingOptions{}, Column(groupChildren...))
+			var detached Element
+			if !inGroup.Get(cx) {
+				detached = h
+			}
+			alt := fdBox(altRef, 40, 20).Focusable(true)
+			var ov Element
+			if open.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					Position: &Point{X: 220, Y: 80}, TriggerRef: hRef,
+					FocusOnOpen: true, RestoreFocus: true,
+					Content: func(*Cx) Element { return fdBox(itemRef, 40, 20).Focusable(true) },
+				})
+			}
+			return Column(group, detached, alt, ov)
+		}),
+	})
+	hc.win.requestFocusRef(altRef)
+	hc.Settle()
+	open.Set(true)
+	hc.Settle()
+	fdExpectFocus(t, hc, itemRef, "overlay focus")
+	oldID := hRef.NodeID()
+	oldGroupID := rovingTabOwner(hc.liveTree().arena.resolve(t2Ref.NodeID())).id
+	oldGroupNode := hc.liveTree().arena.resolve(oldGroupID)
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != oldGroupID {
+		t.Fatalf("initial trigger group = %d, want %d", got, oldGroupID)
+	}
+	inGroup.Set(false)
+	showTarget.Set(false)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	if hRef.NodeID() != oldID {
+		t.Fatalf("host ID changed across GlobalKey move: %d -> %d", oldID, hRef.NodeID())
+	}
+	if hc.liveTree().arena.resolve(oldGroupID) != oldGroupNode || !isActiveRovingGroup(hc.liveTree().arena.resolve(oldGroupID)) {
+		t.Fatal("old group must stay active")
+	}
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != 0 {
+		t.Fatalf("moved-out dangling host kept stale group %d, want 0", got)
+	}
+	open.Set(false)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	fdExpectFocus(t, hc, altRef, "close after moving trigger out and removing target")
+}
+
+func TestFocusDelegateOverlayRebindDelegateToMissingOnClose(t *testing.T) {
+	t.Parallel()
+	open := NewState(false)
+	missingDelegate := NewState(false)
+	hRef, tRef, t2Ref, altRef, itemRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	neverBound := NewRef()
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			h := fdBox(hRef, 80, 60).FocusDelegate(tRef)
+			if missingDelegate.Get(cx) {
+				h = h.FocusDelegate(neverBound)
+			}
+			body := h.Child(RovingGroup(RovingOptions{}, Column(
+				fdBox(tRef, 40, 20).Focusable(true),
+				fdBox(t2Ref, 40, 20).Focusable(true),
+			)))
+			alt := fdBox(altRef, 40, 20).Focusable(true)
+			var ov Element
+			if open.Get(cx) {
+				ov = Overlay(OverlaySpec{
+					Position: &Point{X: 220, Y: 80}, TriggerRef: hRef,
+					FocusOnOpen: true, RestoreFocus: true,
+					Content: func(*Cx) Element { return fdBox(itemRef, 40, 20).Focusable(true) },
+				})
+			}
+			return Column(body, alt, ov)
+		}),
+	})
+	hc.win.requestFocusRef(altRef)
+	hc.Settle()
+	open.Set(true)
+	hc.Settle()
+	fdExpectFocus(t, hc, itemRef, "overlay focus")
+	group := rovingTabOwner(hc.liveTree().arena.resolve(t2Ref.NodeID())).id
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != group {
+		t.Fatalf("initial trigger group = %d, want %d", got, group)
+	}
+	missingDelegate.Set(true)
+	open.Set(false)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	fdExpectFocus(t, hc, altRef, "close after delegate rebind to missing target")
+}
+
+func TestFocusDelegateOverlaySelfTriggerRebind(t *testing.T) {
+	t.Parallel()
+	open := NewState(false)
+	moveTriggerIntoOverlay := NewState(false)
+	hRef, tRef, t2Ref, altRef, itemRef := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			h := fdBox(nil, 80, 40).FocusDelegate(tRef)
+			if !moveTriggerIntoOverlay.Get(cx) {
+				h = h.Ref(hRef)
+			}
+			body := RovingGroup(RovingOptions{}, Column(
+				h,
+				fdBox(tRef, 40, 20).Focusable(true),
+				fdBox(t2Ref, 40, 20).Focusable(true),
+			))
+			alt := fdBox(altRef, 40, 20).Focusable(true)
+			var ov Element
+			if open.Get(cx) {
+				item := fdBox(itemRef, 40, 20).Focusable(true)
+				if moveTriggerIntoOverlay.Get(cx) {
+					item = item.Ref(hRef)
+				}
+				ov = Overlay(OverlaySpec{
+					Position: &Point{X: 220, Y: 80}, TriggerRef: hRef,
+					FocusOnOpen: true, RestoreFocus: true,
+					Content: func(*Cx) Element { return item },
+				})
+			}
+			return Column(body, alt, ov)
+		}),
+	})
+	hc.win.requestFocusRef(altRef)
+	hc.Settle()
+	open.Set(true)
+	hc.Settle()
+	fdExpectFocus(t, hc, itemRef, "overlay focus")
+	group := rovingTabOwner(hc.liveTree().arena.resolve(t2Ref.NodeID())).id
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != group {
+		t.Fatalf("initial trigger group = %d, want %d", got, group)
+	}
+	moveTriggerIntoOverlay.Set(true)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != 0 {
+		t.Fatalf("self-descendant trigger kept stale group %d, want 0", got)
+	}
+	open.Set(false)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	fdExpectFocus(t, hc, altRef, "close after self-trigger rebind")
 }
 
 func TestFocusDelegateModalRestoreChain(t *testing.T) {
@@ -1408,6 +1608,18 @@ func TestFocusDelegateSnapshotLifecycle(t *testing.T) {
 	if len(snap.prevFocusedDelegates) != 1 || snap.prevFocusedDelegates[0].ref != f.hRef || snap.prevFocusedDelegates[0].id != f.hRef.NodeID() {
 		t.Fatalf("captured delegate hosts = %+v", snap.prevFocusedDelegates)
 	}
+	prevFocus := f.hc.win.focus.nodeID
+	f.hc.win.focus.nodeID = 0
+	fillPreFrameFocusSnapshot(f.hc.win, tree, &snap)
+	if snap.hasSnapshot || snap.prevFocusedID != 0 || snap.prevFocusedRef != nil || snap.focusedRestoreGroup != 0 || len(snap.prevFocusedDelegates) != 0 {
+		t.Fatalf("no-focus early return left stale snapshot: %+v", snap)
+	}
+	if tail := snap.prevFocusedDelegates[:1]; tail[0].ref != nil || tail[0].id != 0 {
+		t.Fatalf("no-focus early return must clear the retained tail: %+v", tail[0])
+	}
+	f.hc.win.focus.nodeID = prevFocus
+	fillPreFrameFocusSnapshot(f.hc.win, tree, &snap)
+
 	// A second fill must drop stale entries (including the backing array tail).
 	f.hc.win.requestFocusRef(f.t2Ref)
 	f.hc.Settle()
@@ -1431,16 +1643,16 @@ func TestFocusDelegateSnapshotLifecycle(t *testing.T) {
 		t.Fatal("oversized buffer must be released")
 	}
 
-	// matchesFocusDelegateHost guards.
+	// focusDelegateHostID guards.
 	s := &preFrameFocusSnapshot{}
-	if s.matchesFocusDelegateHost(tree, f.hRef, 0) {
+	if s.focusDelegateHostID(tree, f.hRef, 0) != 0 {
 		t.Fatal("empty snapshot must not match")
 	}
 	s.prevFocusedDelegates = []prevFocusDelegateHost{{id: f.hRef.NodeID(), ref: f.hRef}, {id: 99}}
-	if !s.matchesFocusDelegateHost(tree, f.hRef, 0) || s.matchesFocusDelegateHost(tree, f.altRef, 0) {
+	if s.focusDelegateHostID(tree, f.hRef, 0) != f.hRef.NodeID() || s.focusDelegateHostID(tree, f.altRef, 0) != 0 {
 		t.Fatal("Ref trigger matching mismatch")
 	}
-	if !s.matchesFocusDelegateHost(tree, nil, f.hRef.NodeID()) || s.matchesFocusDelegateHost(tree, nil, f.altRef.NodeID()) || s.matchesFocusDelegateHost(tree, nil, 0) {
+	if s.focusDelegateHostID(tree, nil, f.hRef.NodeID()) != f.hRef.NodeID() || s.focusDelegateHostID(tree, nil, f.altRef.NodeID()) != 0 || s.focusDelegateHostID(tree, nil, 0) != 0 {
 		t.Fatal("node trigger matching mismatch")
 	}
 }
@@ -1449,22 +1661,47 @@ func TestFocusDelegateTriggerOwnerNilTrigger(t *testing.T) {
 	t.Parallel()
 	f := newFDOverlayFixture(t, true)
 	tree := f.hc.liveTree()
-	if owner, dangling := resolveTriggerRovingOwner(tree, nil, nil); owner != nil || dangling {
-		t.Fatalf("nil trigger = (%v,%v), want (nil,false)", owner, dangling)
+	if owner := resolveTriggerRovingOwner(tree, nil, nil); owner != nil {
+		t.Fatalf("nil trigger owner = %v, want nil", owner)
 	}
 	group := f.groupID()
 	missingRef := NewRef()
 	snap := &preFrameFocusSnapshot{
 		hasSnapshot: true, prevFocusedID: f.t2Ref.NodeID(), prevFocusedRef: missingRef, focusedRestoreGroup: group,
 	}
-	if gotGroup, gotHost := resolveTriggerRovingGroupID(tree, missingRef, 0, nil, snap, nil); gotGroup != group || gotHost != snap.prevFocusedID {
-		t.Fatalf("unmounted Ref snapshot match = (%d,%d), want (%d,%d)", gotGroup, gotHost, group, snap.prevFocusedID)
+	if gotGroup := captureOverlayTriggerRovingGroup(tree, missingRef, 0, nil, snap, nil); gotGroup != group {
+		t.Fatalf("unmounted Ref snapshot match = %d, want %d", gotGroup, group)
 	}
 	missingNode := NodeID(nodeSlotMask)
 	snap.prevFocusedID = missingNode
 	snap.prevFocusedRef = nil
-	if gotGroup, gotHost := resolveTriggerRovingGroupID(tree, nil, missingNode, nil, snap, nil); gotGroup != group || gotHost != missingNode {
-		t.Fatalf("unmounted node snapshot match = (%d,%d), want (%d,%d)", gotGroup, gotHost, group, missingNode)
+	if gotGroup := captureOverlayTriggerRovingGroup(tree, nil, missingNode, nil, snap, nil); gotGroup != group {
+		t.Fatalf("unmounted node snapshot match = %d, want %d", gotGroup, group)
+	}
+}
+
+func TestFocusDelegateTriggerResolveStatus(t *testing.T) {
+	t.Parallel()
+	f := newFDOverlayFixture(t, true)
+	f.focusAndOpen(t)
+	tree := f.hc.liveTree()
+	ovNode := tree.arena.resolve(f.hc.win.focus.overlayStack[0].overlayID)
+	for _, tc := range []struct {
+		name string
+		ref  *Ref
+		want triggerResolveStatus
+	}{
+		{name: "resolved", ref: f.hRef, want: triggerResolved},
+		{name: "missing", ref: NewRef(), want: triggerMissing},
+		{name: "rejected", ref: f.itemRef, want: triggerRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			trig, status := resolveOverlayTriggerOriginNodeStatus(tree, tc.ref, 0, ovNode, nil)
+			if status != tc.want || (status == triggerResolved) != (trig != nil) {
+				t.Fatalf("resolve status = (%v, %v), want %v", trig, status, tc.want)
+			}
+		})
 	}
 }
 

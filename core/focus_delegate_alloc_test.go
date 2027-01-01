@@ -44,7 +44,7 @@ func TestFocusDelegateResolveAndPointerZeroAllocs(t *testing.T) {
 	fdRequireZeroAllocs(t, "multi-hop resolve", func() { _ = resolveFocusTarget(tree, host, nil) })
 	fdRequireZeroAllocs(t, "failed resolve", func() { _ = resolveFocusTarget(tree, dead, nil) })
 	fdRequireZeroAllocs(t, "unblocked resolve", func() { _ = resolveFocusTargetUnblockedByModal(tree, host, nil) })
-	fdRequireZeroAllocs(t, "trigger owner", func() { _, _ = resolveTriggerRovingOwner(tree, host, nil) })
+	fdRequireZeroAllocs(t, "trigger owner", func() { _ = resolveTriggerRovingOwner(tree, host, nil) })
 	fdRequireZeroAllocs(t, "findFocusableTarget", func() { _ = router.findFocusableTarget(chain) })
 	fdRequireZeroAllocs(t, "findDisabledHitDelegate", func() { _ = router.findDisabledHitDelegate(disabledPt) })
 }

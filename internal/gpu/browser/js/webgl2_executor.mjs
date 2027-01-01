@@ -75,6 +75,7 @@ const BUFFER_USAGE_MAP_READ = 0x0001;
 const BUFFER_USAGE_VERTEX = 0x0020;
 const BUFFER_USAGE_UNIFORM = 0x0040;
 const BUFFER_USAGE_STORAGE = 0x0080;
+const TEXTURE_USAGE_COPY_DST = 0x02;
 const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
 const ADAPTER_TYPE_OTHER = 0;
@@ -459,6 +460,8 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       enabledAttribMask: 0,
       unpackAlign: 4,
       unpackRowLength: 0,
+      unpackSkipPixels: 0,
+      unpackSkipRows: 0,
       packAlign: 4,
       hasUnflushedCommands: false,
     };
@@ -764,6 +767,28 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       glState.unpackRowLength = rowLength;
     } catch (err) {
       glState.unpackRowLength = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackSkipPixels(pixels) {
+    if (glState.unpackSkipPixels === pixels) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_SKIP_PIXELS, pixels);
+      glState.unpackSkipPixels = pixels;
+    } catch (err) {
+      glState.unpackSkipPixels = -1;
+      throw err;
+    }
+  }
+
+  function setUnpackSkipRows(rows) {
+    if (glState.unpackSkipRows === rows) return;
+    try {
+      gl.pixelStorei(gl.UNPACK_SKIP_ROWS, rows);
+      glState.unpackSkipRows = rows;
+    } catch (err) {
+      glState.unpackSkipRows = -1;
       throw err;
     }
   }
@@ -1120,6 +1145,65 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       const filter = err === gl.OUT_OF_MEMORY ? "out-of-memory" : "validation";
       routeGLError(filter, `WebGL2 error 0x${err.toString(16)}`);
     }
+  }
+
+  function takeExternalUploadError() {
+    if (!gl || lostState === "lost") return "WebGL2 context lost";
+    let firstError = "";
+    for (let i = 0; i < MAX_GL_ERROR_DRAIN; i += 1) {
+      const err = gl.getError();
+      if (err === gl.NO_ERROR) break;
+      if (err === gl.CONTEXT_LOST_WEBGL) {
+        markContextLost("WebGL2 context lost");
+        return "WebGL2 context lost";
+      }
+      if (firstError === "") firstError = `WebGL2 external upload error 0x${err.toString(16)}`;
+    }
+    return firstError;
+  }
+
+  function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {
+    const needUsage = TEXTURE_USAGE_COPY_DST | TEXTURE_USAGE_RENDER_ATTACHMENT;
+    if ((tex.usage & needUsage) !== needUsage) {
+      throw new Error("webgl2: external bitmap destination lacks CopyDestination|RenderAttachment usage");
+    }
+    if (tex.format !== FORMAT_RGBA8UNORM) throw new Error("webgl2: external bitmap upload requires rgba8unorm");
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (![srcX, srcY, dstX, dstY, dstZ, w, h].every(isCount)) {
+      throw new RangeError("external bitmap copy coordinates must be non-negative integers");
+    }
+    validateTextureRect(dstX, dstY, dstZ, w, h, depth, tex.width, tex.height);
+    if (srcX + w > bm.width || srcY + h > bm.height) {
+      throw new RangeError("external bitmap source rectangle out of bounds");
+    }
+    if (w === 0 || h === 0) return "";
+    const fullImage = srcX === 0 && srcY === 0 && w === bm.width && h === bm.height;
+    const unit = glState.activeTexUnit >= 0 ? glState.activeTexUnit : 0;
+    let uploadError = "";
+    try {
+      setActiveTexture(unit);
+      bindTexture2D(unit, tex.glTex);
+      setUnpackAlignment(1);
+      if (fullImage) {
+        setUnpackRowLength(0);
+        setUnpackSkipPixels(0);
+        setUnpackSkipRows(0);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+      } else {
+        setUnpackRowLength(bm.width);
+        setUnpackSkipPixels(srcX);
+        setUnpackSkipRows(srcY);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bm);
+      }
+      uploadError = takeExternalUploadError();
+      if (uploadError === "") glState.hasUnflushedCommands = true;
+    } finally {
+      safeCall(() => setUnpackRowLength(0));
+      safeCall(() => setUnpackSkipPixels(0));
+      safeCall(() => setUnpackSkipRows(0));
+      safeCall(() => bindTexture2D(unit, null));
+    }
+    return uploadError;
   }
 
   function destroyHost(host) {
@@ -3103,6 +3187,35 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
         flushPendingEvents(gen);
         settle(scope.firstError === "", scope.firstError);
       });
+    },
+
+    uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+      const gen = generation;
+      let errMsg = "";
+      try {
+        // Per the WebGL spec, UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL
+        // are ignored for ImageBitmap sources, so the requested semantics cannot
+        // be honored. Reject them locally instead of uploading different pixels.
+        if (!COLOR_SPACE[colorSpace]) {
+          errMsg = `unsupported texture color space code: ${colorSpace}`;
+        } else if (Boolean(flipY)) {
+          errMsg = "webgl2: external bitmap upload cannot flip Y for ImageBitmap sources";
+        } else if (!premultiply) {
+          errMsg = "webgl2: external bitmap upload requires premultiplied alpha";
+        } else {
+          requireGL();
+          const tex = requireEntry(texH, "texture").host;
+          drainGLErrors();
+          if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
+          errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth);
+        }
+      } catch (err) {
+        errMsg = errMessage(err);
+      } finally {
+        if (!ensureGLAliveOrMarkLost()) errMsg = "WebGL2 context lost";
+        flushPendingEvents(gen);
+      }
+      return errMsg;
     },
 
     dispose() {

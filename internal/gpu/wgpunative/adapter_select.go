@@ -370,6 +370,8 @@ func formatTextureFormat(f webgpu.TextureFormat) string {
 		return "RGBA8Unorm"
 	case webgpu.TextureFormatR8Unorm:
 		return "R8Unorm"
+	case webgpu.TextureFormatRGBA16Float:
+		return "RGBA16Float"
 	default:
 		return "undefined"
 	}

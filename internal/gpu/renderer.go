@@ -252,6 +252,9 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if c.closed {
 		return ErrClosed
 	}
+	if err := validateTargetColorSpace(format, workingSpace); err != nil {
+		return err
+	}
 	c.batch.active = false
 	writesBefore := c.stats.GlyphUploads + c.stats.ImageUploads + c.stats.MaskUploads
 	defer func() {
@@ -298,7 +301,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err == nil || c.fault() == nil {
 		c.trimImages()
 		c.trimMasks()
-		c.trimLayers()
+		c.trimLayers(format)
 	}
 	if err != nil {
 		return err
@@ -376,6 +379,17 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	}
 	c.mainClear = colorForWorkingSpace(sc.Clear, workingSpace)
 	return nil
+}
+
+func validateTargetColorSpace(format webgpu.TextureFormat, workingSpace webgpu.SurfaceColorSpace) error {
+	if format == webgpu.TextureFormatRGBA16Float && workingSpace == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		return nil
+	}
+	if (format == webgpu.TextureFormatRGBA8Unorm || format == webgpu.TextureFormatBGRA8Unorm) &&
+		(workingSpace == webgpu.SurfaceColorSpaceSRGB || workingSpace == webgpu.SurfaceColorSpaceDisplayP3) {
+		return nil
+	}
+	return fmt.Errorf("gpu: invalid render target format/working space pair: format %d with working space %d", format, workingSpace)
 }
 
 // minShadowSigma keeps unblurred shadows well defined: a Gaussian this narrow

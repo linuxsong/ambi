@@ -143,7 +143,7 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 				return false
 			}
 			l.scrollableOverflowRect = got.scrollableOverflowRect
-			t.setUnroundedLayout(id, &l)
+			t.setUnroundedLayout(id, &l, t.physEnd(id))
 		}
 	}
 	return true

@@ -18,7 +18,7 @@ type operation struct {
 
 func (m *mapper) action(req actionRequest) (operation, bool) {
 	e := m.byID[req.target]
-	if e == nil || e.source.ID == "" || e.node.disabled {
+	if e == nil || e.source.ID == "" || (e.node.disabled && req.action != actionFocus) {
 		return operation{}, false
 	}
 	n := e.source
@@ -32,7 +32,11 @@ func (m *mapper) action(req actionRequest) (operation, bool) {
 		}
 		if s.root != m.byID[rootID].source {
 			n = actionNode(s.root, n.ID)
-			if !sameActionTarget(n, e.source) {
+			matcher := sameActionTarget
+			if req.action == actionFocus {
+				matcher = sameFocusTarget
+			}
+			if !matcher(n, e.source) {
 				return operation{}, false
 			}
 		}
@@ -113,19 +117,42 @@ func (m *mapper) action(req actionRequest) (operation, bool) {
 
 // A later selection or value is allowed. A change to the kind of control
 // or the actions it exposes cannot redirect an outstanding request.
+func sameActionIdentity(a, b *platform.AXNode) bool {
+	return a != nil && b != nil && a.Disabled == b.Disabled &&
+		a.ID == b.ID &&
+		a.Role == b.Role &&
+		a.ReadOnly == b.ReadOnly &&
+		a.Busy == b.Busy &&
+		a.Secure == b.Secure &&
+		a.Editable == b.Editable &&
+		a.Modal == b.Modal &&
+		a.Multiline == b.Multiline &&
+		a.HighlightableSuggestion == b.HighlightableSuggestion &&
+		slices.Equal(a.Actions, b.Actions)
+}
+
 func sameActionTarget(a, b *platform.AXNode) bool {
-	return a != nil && b != nil && !a.Disabled && !b.Disabled && a.ID == b.ID &&
-		a.Role == b.Role && a.Editable == b.Editable && a.Secure == b.Secure && a.Multiline == b.Multiline &&
-		a.HighlightableSuggestion == b.HighlightableSuggestion && slices.Equal(a.Actions, b.Actions)
+	return sameActionIdentity(a, b) && !a.Disabled
+}
+
+func sameFocusTarget(a, b *platform.AXNode) bool {
+	return sameActionIdentity(a, b) && hasAction(a, "focus")
+}
+
+func sameTargetForAction(action string, a, b *platform.AXNode) bool {
+	if action == "focus" {
+		return sameFocusTarget(a, b)
+	}
+	return sameActionTarget(a, b)
 }
 
 func (m *mapper) liveAction(op operation, root *platform.AXNode, handler platform.Handler) bool {
 	e := m.byID[op.target]
-	if e == nil || !sameActionTarget(op.source, e.source) {
+	if e == nil || !sameTargetForAction(op.name, op.source, e.source) {
 		return false
 	}
 	// A new UI tree can be staged before its native update runs.
-	if root != m.byID[rootID].source && !sameActionTarget(op.source, actionNode(root, op.id)) {
+	if root != m.byID[rootID].source && !sameTargetForAction(op.name, op.source, actionNode(root, op.id)) {
 		return false
 	}
 	textValue := op.name == "set_value" && (isTextInput(op.source.Role) || m.textFields[op.target] != nil)

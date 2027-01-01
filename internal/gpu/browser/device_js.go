@@ -58,9 +58,10 @@ type asyncResult struct {
 // DeviceEpochProvider, CallbackPumper, and SyncMapReadSupport interfaces on top
 // of a single-use Worker JS WebGPU executor.
 type Device struct {
-	exec    js.Value
-	adapter webgpu.AdapterInfo
-	epoch   uint64
+	exec                js.Value
+	adapter             webgpu.AdapterInfo
+	epoch               uint64
+	supportsRGBA16Float bool
 
 	enc        cmdEncoder
 	syncArgBuf [64]byte
@@ -145,6 +146,7 @@ func Open(ctx context.Context) (*Device, error) {
 			return nil, parseOpenError(res.payload)
 		}
 		d.adapter = parseAdapterInfo(res.payload)
+		d.supportsRGBA16Float = parseRGBA16FloatSupport(res.payload)
 		opened = true
 		return d, nil
 	case <-doneCh:
@@ -259,6 +261,16 @@ func parseAdapterInfo(payload js.Value) webgpu.AdapterInfo {
 		info.MaxTextureDimension2D = 8192
 	}
 	return info
+}
+
+func parseRGBA16FloatSupport(payload js.Value) bool {
+	if payload.Type() == js.TypeObject && !payload.IsNull() {
+		supported := payload.Get("rgba16FloatSupported")
+		if supported.Type() == js.TypeBoolean {
+			return supported.Bool()
+		}
+	}
+	return true
 }
 
 func jsStringProp(v js.Value, key string) string {
@@ -854,6 +866,9 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 	if !d.openAndOK() {
 		return 0
 	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
+		return 0
+	}
 	h := d.enc.allocHandle()
 	d.enc.encodeCreateTexture(h, desc)
 	return webgpu.Texture(h)
@@ -924,6 +939,9 @@ func (d *Device) CreateBindGroup(desc webgpu.BindGroupDescriptor) webgpu.BindGro
 
 func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webgpu.RenderPipeline {
 	if !d.openAndOK() {
+		return 0
+	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
 		return 0
 	}
 	h := d.enc.allocHandle()

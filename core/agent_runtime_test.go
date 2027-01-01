@@ -148,7 +148,7 @@ func TestObserveNodeActionsQ9ResolveActionAuthority(t *testing.T) {
 				LabelledBy(pubLabelRef, anonLabelRef).
 				DescribedBy(privDescRef).
 				OnActivate(func(*Cx) {}).
-				OnSetValue(func(*Cx, string) {}).
+				OnSetValue(func(*Cx, string) bool { return true }).
 				OnIncrement(func(*Cx) {}).
 				OnDecrement(func(*Cx) {}).
 				OnExpand(func(*Cx, bool) {}).
@@ -341,7 +341,7 @@ func TestAgentActAllTenOpsAndErrorPriority(t *testing.T) {
 				WithSemantics(NewSemantics().Secure(true).ReadOnly(true).Build(),
 					EditableText(EditableTextSpec{State: NewTextFieldState("secret")}).ID("sec-ro"),
 				),
-				WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).Busy(true).OnSetValue(func(*Cx, string) {}).Build(),
+				WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).Busy(true).OnSetValue(func(*Cx, string) bool { return true }).Build(),
 					Div().ID("sec-busy"),
 				),
 				WithSemantics(NewSemantics().Role(RoleButton).Busy(true).OnActivate(func(*Cx) {}).Build(),
@@ -2678,7 +2678,7 @@ func TestAgentBusyWindowExactTargetAuthAndUnknownOp(t *testing.T) {
 			WithSemantics(NewSemantics().Secure(true).Build(),
 				EditableText(EditableTextSpec{State: secState}).ID("sec-ed"),
 			),
-			WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).OnSetValue(func(*Cx, string) {}).Build(),
+			WithSemantics(NewSemantics().Role(RoleTextField).Secure(true).OnSetValue(func(*Cx, string) bool { return true }).Build(),
 				Div().ID("dis-sec").Disabled(true),
 			),
 		),
@@ -4187,4 +4187,125 @@ func (w *panicCursorRealWindow) SetCursor(c platform.Cursor) {
 		panic("setcursor-boom")
 	}
 	w.fakeRealWindow.SetCursor(c)
+}
+
+func TestAgentSemanticDisabledFocusDesyncAndInvokeMatrix(t *testing.T) {
+	t.Parallel()
+
+	// Truth table for agentActDisabled across (physDisabled, semDisabled, op).
+	if agentActDisabled(agentOpFocus, false, false) || agentActDisabled(agentOpFocus, false, true) ||
+		!agentActDisabled(agentOpFocus, true, false) || !agentActDisabled(agentOpFocus, true, true) {
+		t.Fatal("agentActDisabled focus truth table mismatch")
+	}
+	for _, op := range []agentActOp{agentOpActivate, agentOpSetValue, agentOpScrollTo, 0} {
+		if agentActDisabled(op, false, false) || !agentActDisabled(op, false, true) ||
+			!agentActDisabled(op, true, false) || !agentActDisabled(op, true, true) {
+			t.Fatalf("agentActDisabled op %d truth table mismatch", op)
+		}
+	}
+
+	app := NewApp()
+	defer app.closeApp()
+	focusNamedAct := NewAction("focus", Read)
+	namedHits := 0
+	app.On(focusNamedAct.Handle(func(*Cx) error { namedHits++; return nil }))
+
+	btnGen := NewState(1)
+	setAccept := false
+	setCalls := 0
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  320,
+		Height: 240,
+		Root: Func(func(cx *Cx) Element {
+			gen := btnGen.Get(cx)
+			return Column(
+				Div().ID("bg-skip").Style(NewStyle().Width(280).Height(20).Build()).OnClick(func(*Cx) {
+					btnGen.Set(gen + 1)
+				}),
+				WithSemantics(
+					NewSemantics().Role(RoleButton).Disabled(true).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("sem-dis-foc").Key("gen").Focusable(true).Action(focusNamedAct).
+						On(focusNamedAct.Handle(func(*Cx) error { namedHits++; return nil })).
+						Style(NewStyle().Width(80).Height(24).Build()),
+				),
+				WithSemantics(
+					NewSemantics().Role(RoleButton).Disabled(true).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("sem-dis-nofoc").Style(NewStyle().Width(80).Height(24).Build()),
+				),
+				WithSemantics(
+					NewSemantics().Role(RoleButton).Disabled(false).OnActivate(func(*Cx) {}).Build(),
+					Div().ID("phys-dis").Disabled(true).Focusable(true).Style(NewStyle().Width(80).Height(24).Build()),
+				),
+				WithSemantics(
+					NewSemantics().Role(RoleTextField).OnSetValue(func(*Cx, string) bool { setCalls++; return setAccept }).Build(),
+					Div().ID("val-node").Style(NewStyle().Width(80).Height(24).Build()),
+				),
+			)
+		}),
+	})
+	defer hc.Close()
+	aw := hc.win.agentWindow()
+
+	// Normal (synced) state checks.
+	rev := aw.WaitState().SemRev
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "sem-dis-foc", Op: "focus", GrantedCap: corebridge.AgentCapInteract}); res.Err != nil || !res.Executed {
+		t.Fatalf("synced sem-dis-foc focus = %+v, want OK", res)
+	}
+	rev = aw.WaitState().SemRev
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "sem-dis-nofoc", Op: "focus", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || res.Executed {
+		t.Fatalf("synced sem-dis-nofoc focus = %+v, want bad_request/Executed=false", res)
+	}
+	for _, op := range []string{"activate", "scroll_to", "bogus"} {
+		res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "sem-dis-foc", Op: op, GrantedCap: corebridge.AgentCapMutate})
+		if res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+			t.Fatalf("synced sem-dis-foc op %q = %+v, want disabled/Executed=false", op, res)
+		}
+	}
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "phys-dis", Op: "focus", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+		t.Fatalf("synced phys-dis focus = %+v, want disabled/Executed=false", res)
+	}
+	// Explicit Target Invoke rejects semantically disabled node even when named action is "focus".
+	if res := aw.Invoke(corebridge.AgentInvokeRequest{Action: "focus", Target: "sem-dis-foc", GrantedCap: corebridge.AgentCapInteract}); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Executed {
+		t.Fatalf("explicit Invoke(focus) on sem-dis-foc = %+v, want disabled/Executed=false", res)
+	}
+	if namedHits != 0 {
+		t.Fatalf("explicit Invoke leaked handler call: %d", namedHits)
+	}
+	// OnSetValue returning false maps to AgentErrBadRequest with Executed=false.
+	rev = aw.WaitState().SemRev
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "val-node", Op: "set_value", ValueString: "bad", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate}); res.Err == nil || res.Err.Code != corebridge.AgentErrBadRequest || res.Executed || setCalls != 1 {
+		t.Fatalf("OnSetValue(false) = (exec=%v err=%+v calls=%d), want bad_request/Executed=false/calls=1", res.Executed, res.Err, setCalls)
+	}
+	setAccept = true
+	rev = aw.WaitState().SemRev
+	if res := aw.Act(corebridge.AgentActRequest{Rev: rev, Target: "val-node", Op: "set_value", ValueString: "ok", ValueIsString: true, GrantedCap: corebridge.AgentCapMutate}); res.Err != nil || !res.Executed || setCalls != 2 {
+		t.Fatalf("OnSetValue(true) = (exec=%v err=%+v calls=%d), want OK/calls=2", res.Executed, res.Err, setCalls)
+	}
+
+	// Desynced state checks (ids.dirty=true forces semTreeDesyncedFromArena=true).
+	tree := hc.win.pipeline.tree
+	tree.ids.dirty = true
+	if got := hc.win.busyActRequiredCap(rev, "sem-dis-foc", "focus"); got != corebridge.AgentCapInteract {
+		t.Fatalf("busyActRequiredCap(sem-dis-foc, focus) = %d, want AgentCapInteract", got)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "sem-dis-foc", Op: "focus"}, agentOpFocus, true, corebridge.AgentCapInteract); res != nil {
+		t.Fatalf("desynced sem-dis-foc focus preflight = %+v, want nil", res)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "phys-dis", Op: "focus"}, agentOpFocus, true, corebridge.AgentCapInteract); res == nil || res.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("desynced phys-dis focus preflight = %+v, want disabled", res)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "sem-dis-foc", Op: "activate"}, agentOpActivate, true, corebridge.AgentCapMutate); res == nil || res.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("desynced sem-dis-foc activate preflight = %+v, want disabled", res)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "sem-dis-foc", Op: "scroll_to"}, agentOpScrollTo, true, corebridge.AgentCapInteract); res == nil || res.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("desynced sem-dis-foc scroll_to preflight = %+v, want disabled", res)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "sem-dis-foc", Op: "bogus"}, 0, false, corebridge.AgentCapInteract); res == nil || res.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("desynced sem-dis-foc bogus preflight = %+v, want disabled", res)
+	}
+	if res := hc.win.preflightAgentActSemOnly(tree, corebridge.AgentActRequest{Target: "sem-dis-nofoc", Op: "focus"}, agentOpFocus, true, corebridge.AgentCapInteract); res == nil || res.Code != corebridge.AgentErrBadRequest {
+		t.Fatalf("desynced sem-dis-nofoc focus preflight = %+v, want bad_request", res)
+	}
+	tree.ids.dirty = false
 }

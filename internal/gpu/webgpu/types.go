@@ -64,6 +64,7 @@ const (
 	TextureFormatRGBA8Unorm
 	TextureFormatBGRA8Unorm
 	TextureFormatRGBA32Float
+	TextureFormatRGBA16Float
 )
 
 type SurfaceStatus uint32

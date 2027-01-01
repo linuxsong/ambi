@@ -3420,7 +3420,7 @@ function createAriaBridge(deps) {
   function getFocusableTarget() {
     if (!ariaActive || appliedFocusNodeID <= 0) return null;
     const rec = ariaNodes.get(appliedFocusNodeID);
-    if (!rec || !rec.el || !rec.focusable || rec.disabled || rec.el.inert) return null;
+    if (!rec || !rec.el || !rec.focusable || rec.el.inert) return null;
     if (rec.el.isConnected === false) return null;
     if (!isAllowedByModal(appliedFocusNodeID)) return null;
     return rec.el;

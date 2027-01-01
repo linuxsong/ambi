@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -762,8 +763,9 @@ func TestReadBoundedLineAndHelperLimits(t *testing.T) {
 }
 
 type pipeListener struct {
-	ch     chan net.Conn
-	closed chan struct{}
+	ch        chan net.Conn
+	closed    chan struct{}
+	closeOnce sync.Once
 }
 
 func newPipeListener() (*pipeListener, func() error) {
@@ -784,15 +786,34 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 }
 
 func (l *pipeListener) Close() error {
-	select {
-	case <-l.closed:
-	default:
-		close(l.closed)
-	}
+	l.closeOnce.Do(func() { close(l.closed) })
 	return nil
 }
 
 func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func TestPipeListenerConcurrentClose(t *testing.T) {
+	listener, closeListener := newPipeListener()
+	const goroutines = 16
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines * 2)
+	for range goroutines {
+		go func() {
+			defer wg.Done()
+			if err := closeListener(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if _, err := listener.Accept(); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("Accept() error = %v, want net.ErrClosed", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
 
 type flushRecorder struct {
 	hdr  http.Header

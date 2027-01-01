@@ -246,6 +246,9 @@ func checkSemanticActionEligibility(t *treeStore, target *RenderNode, op semActi
 	if target.flags&(flagHidden|flagDisabled) != 0 {
 		return semActionDisabled
 	}
+	if nodeSemDisabled(target) && op&(semActFocus|semActFocusEligible) == 0 {
+		return semActionDisabled
+	}
 	if !semanticActionAllowed(t, target, op) {
 		if target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.busy {
 			if op&semBusyBlockedActions != 0 {
@@ -325,7 +328,14 @@ func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode,
 	case semActSetValue:
 		if spec != nil && spec.onSetValue != nil {
 			fn := spec.onSetValue
-			w.input.withNodeEventCx(t, target, func(cx *Cx) { fn(cx, value) })
+			var accepted bool
+			w.input.withNodeEventCx(t, target, func(cx *Cx) { accepted = fn(cx, value) })
+			if !accepted {
+				if w.input.dispatchRevoked() {
+					return semActionRevoked, nil
+				}
+				return semActionInvalidValue, nil
+			}
 			return semActionOK, nil
 		}
 		if !nodeEditableWritable(target) {

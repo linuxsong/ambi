@@ -171,7 +171,7 @@ func TestHeadlessActionsAndPerformAction(t *testing.T) {
 				core.NewSemantics().
 					Role(core.RoleSlider).
 					Label("Slider").
-					OnSetValue(func(_ *core.Cx, v string) { setValGot = v }).
+					OnSetValue(func(_ *core.Cx, v string) bool { setValGot = v; return true }).
 					OnIncrement(func(*core.Cx) { incCount++ }).
 					OnDecrement(func(*core.Cx) { decCount++ }).
 					Build(),

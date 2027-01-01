@@ -2334,9 +2334,10 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 		p.Post(func() {
 			tf1 := &platform.AXNode{ID: "tf1", Role: "textfield", Value: "v1", Focused: true, Actions: []string{"set_value"}}
 			tf2 := &platform.AXNode{ID: "tf2", Role: "textfield", Value: "v2", Actions: []string{"set_value"}}
+			semDis := &platform.AXNode{ID: "sem-dis", Role: "textfield", Disabled: true, Actions: []string{"focus"}}
 			ro := &platform.AXNode{ID: "ro", Role: "textfield", ReadOnly: true, Value: "ro"}
-			dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true, Children: []*platform.AXNode{tf2}}
-			root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{tf1, ro, dlg}}
+			dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true, Children: []*platform.AXNode{tf2, semDis, ro}}
+			root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{tf1, dlg}}
 			w.SetAccessibility(root)
 
 			// 7-gate resolveTextBridgeNodeID checks.
@@ -2344,10 +2345,6 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			ww.text.mode = textModeIME
 			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
 				t.Fatalf("modal-blocked tf1 should resolve to 0, got %d", got)
-			}
-			ww.text.fieldID = "ro"
-			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
-				t.Fatalf("readOnly field should resolve to 0, got %d", got)
 			}
 			ww.text.fieldID = "missing"
 			if got := ww.resolveTextBridgeNodeID(textModeIME); got != 0 {
@@ -2357,6 +2354,18 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			if got := ww.resolveTextBridgeNodeID(textModeSecure); got != 0 {
 				t.Fatalf("secure mode should resolve to 0, got %d", got)
 			}
+			// Writability is owned by the Core session, so a live IME session links any
+			// non-secure text field and mirrors its aria-disabled/aria-readonly state.
+			for _, id := range []string{"sem-dis", "ro"} {
+				ww.text.fieldID = id
+				if got := ww.resolveTextBridgeNodeID(textModeOff); got != 0 {
+					t.Fatalf("%s without a text session should resolve to 0, got %d", id, got)
+				}
+				if got := ww.resolveTextBridgeNodeID(textModeIME); got == 0 || got != ww.ax.bySemanticID[id].id {
+					t.Fatalf("%s with an IME session resolved to %d, want %d", id, got, ww.ax.bySemanticID[id].id)
+				}
+			}
+			ww.text.fieldID = "tf2"
 			if idBefore = ww.resolveTextBridgeNodeID(textModeIME); idBefore == 0 {
 				t.Fatal("modal-allowed tf2 should resolve to nonzero nodeID")
 			}

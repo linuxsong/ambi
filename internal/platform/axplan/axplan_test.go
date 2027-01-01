@@ -640,3 +640,49 @@ func TestRectMath(t *testing.T) {
 		t.Fatalf("nested EnterScroller resurrected invisible subtree: (%+v, %v)", nestedClip, nestedVis)
 	}
 }
+
+func TestSameFocusTargetMatrix(t *testing.T) {
+	base := func() *platform.AXNode {
+		return &platform.AXNode{
+			ID: "b1", Role: "button", Disabled: true, Actions: []string{"focus"}, Checked: -1,
+		}
+	}
+	if !axplan.SameFocusTarget(base(), base()) {
+		t.Fatal("semantically disabled focus target must match itself")
+	}
+	if axplan.SameActionTarget(base(), base()) {
+		t.Fatal("SameActionTarget must still reject Disabled nodes")
+	}
+	physDis := &platform.AXNode{ID: "b1", Role: "button", Disabled: true, Checked: -1}
+	if axplan.SameFocusTarget(physDis, physDis) {
+		t.Fatal("physically disabled node without focus action must be rejected")
+	}
+	drifts := []struct {
+		name   string
+		mutate func(*platform.AXNode)
+	}{
+		{"disabled_flip", func(n *platform.AXNode) { n.Disabled = false }},
+		{"id", func(n *platform.AXNode) { n.ID = "b2" }},
+		{"role", func(n *platform.AXNode) { n.Role = "textfield" }},
+		{"readOnly", func(n *platform.AXNode) { n.ReadOnly = true }},
+		{"busy", func(n *platform.AXNode) { n.Busy = true }},
+		{"secure", func(n *platform.AXNode) { n.Secure = true }},
+		{"editable", func(n *platform.AXNode) { n.Editable = true }},
+		{"modal", func(n *platform.AXNode) { n.Modal = true }},
+		{"multiline", func(n *platform.AXNode) { n.Multiline = true }},
+		{"highlightable", func(n *platform.AXNode) { n.HighlightableSuggestion = true }},
+		{"lost_focus_action", func(n *platform.AXNode) { n.Actions = nil }},
+		{"extra_action", func(n *platform.AXNode) { n.Actions = []string{"focus", "press"} }},
+	}
+	for _, tc := range drifts {
+		a := base()
+		b := base()
+		tc.mutate(b)
+		if axplan.SameFocusTarget(a, b) {
+			t.Errorf("drift %s unexpectedly matched SameFocusTarget", tc.name)
+		}
+	}
+	if axplan.SameFocusTarget(nil, base()) || axplan.SameFocusTarget(base(), nil) {
+		t.Fatal("nil nodes must be rejected")
+	}
+}

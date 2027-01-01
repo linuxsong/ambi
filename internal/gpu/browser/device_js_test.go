@@ -330,6 +330,20 @@ func installNodeExecutorHarness(t *testing.T) {
         canvases,
         getWasmMemory: memGetter,
       });
+      if (opts.rgba16FloatSupported !== undefined) {
+        const origOpen = lastExec.open;
+        lastExec.open = function(reqID, cb) {
+          return origOpen(reqID, {
+            ...cb,
+            onAsyncResult(id, ok, payload) {
+              if (ok && payload && typeof payload === 'object') {
+                payload.rgba16FloatSupported = Boolean(opts.rgba16FloatSupported);
+              }
+              return cb.onAsyncResult(id, ok, payload);
+            },
+          });
+        };
+      }
       const origCancelOpen = lastExec.cancelOpen;
       lastExec.cancelOpen = function() {
         stats.cancelOpenCalls++;
@@ -505,6 +519,62 @@ func TestOpenCloseErrorsAndEpoch(t *testing.T) {
 			envLostOpen.Get("stats").Get("cancelOpenCalls").Int(),
 			envLostOpen.Get("stats").Get("disposeCalls").Int())
 	}
+}
+
+func TestRGBA16FloatRejectionKeepsDeviceHealthy(t *testing.T) {
+	legacyPayload := js.Global().Get("Object").New()
+	if !parseRGBA16FloatSupport(js.Null()) || !parseRGBA16FloatSupport(legacyPayload) {
+		t.Fatal("legacy open payload must default to RGBA16Float support")
+	}
+	legacyPayload.Set("rgba16FloatSupported", true)
+	if !parseRGBA16FloatSupport(legacyPayload) {
+		t.Fatal("explicit RGBA16Float support was not preserved")
+	}
+	env := newMockEnv(t, map[string]any{"rgba16FloatSupported": false})
+	d := openMockDevice(t)
+	defer d.Close()
+	if d.supportsRGBA16Float {
+		t.Fatal("RGBA16Float was reported as supported")
+	}
+	shader := d.CreateShaderModule(webgpu.ShaderModuleDescriptor{Code: ""})
+	layout := d.CreatePipelineLayout(webgpu.PipelineLayoutDescriptor{})
+	if shader == 0 || layout == 0 || d.Fault() != nil {
+		t.Fatalf("pipeline prerequisites=(%d,%d,%v)", shader, layout, d.Fault())
+	}
+	defer d.ReleaseShaderModule(shader)
+	defer d.ReleasePipelineLayout(layout)
+	pipelineDesc := webgpu.RenderPipelineDescriptor{
+		Layout: layout, Module: shader, VertexEntry: "vs", FragmentEntry: "fs",
+		Format: webgpu.TextureFormatRGBA16Float, WriteMask: webgpu.ColorWriteAll,
+	}
+	texture16 := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA16Float,
+	})
+	pipeline16 := d.CreateRenderPipeline(pipelineDesc)
+	if texture16 != 0 || pipeline16 != 0 || d.Fault() != nil {
+		t.Fatalf("RGBA16Float rejection=(%d,%d,%v), want non-destructive rejection", texture16, pipeline16, d.Fault())
+	}
+	texture8 := d.CreateTexture(webgpu.TextureDescriptor{
+		Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+		Size:   webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		Format: webgpu.TextureFormatRGBA8Unorm,
+	})
+	pipelineDesc.Format = webgpu.TextureFormatRGBA8Unorm
+	pipeline8 := d.CreateRenderPipeline(pipelineDesc)
+	if texture8 == 0 || pipeline8 == 0 || d.Fault() != nil {
+		t.Fatalf("8-bit creation after rejection=(%d,%d,%v)", texture8, pipeline8, d.Fault())
+	}
+	d.Submit(0)
+	if err := d.flush(); err != nil || d.Fault() != nil {
+		t.Fatalf("Submit/Flush after rejection failed: flush=%v fault=%v", err, d.Fault())
+	}
+	if got := env.Get("stats").Get("liveTextures").Length(); got != 1 {
+		t.Fatalf("live textures = %d, want only the 8-bit texture", got)
+	}
+	d.ReleaseRenderPipeline(pipeline8)
+	d.ReleaseTexture(texture8)
 }
 
 func TestSurfaceSyncCallIsolationAndRebuild(t *testing.T) {

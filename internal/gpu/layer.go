@@ -381,7 +381,36 @@ func (c *Context) pageScissor(t *drawTarget, r scene.Rect) clipBox {
 	return scissorBox(ax, ay, bx-ax, by-ay)
 }
 
-func (t *layerTexture) bytes() uint64 { return uint64(t.width * t.height * 4) }
+func (t *layerTexture) bytes() uint64 {
+	return uint64(t.width) * uint64(t.height) * textureFormatBPP(t.format)
+}
+
+func textureFormatBPP(format webgpu.TextureFormat) uint64 {
+	switch format {
+	case webgpu.TextureFormatR8Unorm:
+		return 1
+	case webgpu.TextureFormatRGBA16Float:
+		return 8
+	case webgpu.TextureFormatRGBA32Float:
+		return 16
+	default:
+		return 4
+	}
+}
+
+func layerPoolBudgetFor(format webgpu.TextureFormat) uint64 {
+	if format == webgpu.TextureFormatRGBA16Float {
+		return 2 * layerPoolBudget
+	}
+	return layerPoolBudget
+}
+
+func layerLargeBytesFor(format webgpu.TextureFormat) uint64 {
+	if format == webgpu.TextureFormatRGBA16Float {
+		return 2 * layerLargeBytes
+	}
+	return layerLargeBytes
+}
 
 // layerTexture returns an unused pooled page texture of format at least
 // width×height, creating one of exactly that size when none fits.
@@ -400,7 +429,7 @@ func (c *Context) layerTexture(format webgpu.TextureFormat, width, height int) (
 		if best.lastUsed+1 != frame {
 			best.smallFrames = 0
 		}
-		if best.bytes() > layerLargeBytes && 4*width*height < best.width*best.height {
+		if best.bytes() > layerLargeBytesFor(best.format) && 4*width*height < best.width*best.height {
 			best.smallFrames++
 			if best.smallFrames > layerSmallFrames {
 				// A later, larger page this frame may still need it.
@@ -434,7 +463,7 @@ func (c *Context) layerTexture(format webgpu.TextureFormat, width, height int) (
 
 // trimLayers releases page textures not drawn into for layerMaxIdleFrames
 // prepared scenes.
-func (c *Context) trimLayers() {
+func (c *Context) trimLayers(format webgpu.TextureFormat) {
 	frame := c.cache.frame
 	c.layerPool = slices.DeleteFunc(c.layerPool, func(t *layerTexture) bool {
 		if frame-t.lastUsed <= layerMaxIdleFrames {
@@ -444,13 +473,13 @@ func (c *Context) trimLayers() {
 		return true
 	})
 	if len(c.pages) == 0 {
-		c.trimLayerBudget()
+		c.trimLayerBudget(layerPoolBudgetFor(format))
 	}
 }
 
 // trimLayerBudget runs after page assignment so a working set larger than
 // the budget can be reused in full without allocating again every frame.
-func (c *Context) trimLayerBudget() {
+func (c *Context) trimLayerBudget(budget uint64) {
 	var total uint64
 	idle := false
 	for _, t := range c.layerPool {
@@ -460,11 +489,11 @@ func (c *Context) trimLayerBudget() {
 	if !idle {
 		return
 	}
-	if total > layerPoolBudget {
+	if total > budget {
 		slices.SortFunc(c.layerPool, func(a, b *layerTexture) int { return cmp.Compare(a.lastUsed, b.lastUsed) })
 	}
 	c.layerPool = slices.DeleteFunc(c.layerPool, func(t *layerTexture) bool {
-		if t.lastUsed == c.cache.frame || (total <= layerPoolBudget && t.smallFrames <= layerSmallFrames) {
+		if t.lastUsed == c.cache.frame || (total <= budget && t.smallFrames <= layerSmallFrames) {
 			return false
 		}
 		total -= t.bytes()
@@ -556,7 +585,7 @@ func (c *Context) prepareLayers(format webgpu.TextureFormat) error {
 		}
 		pg.tex = t
 	}
-	c.trimLayerBudget()
+	c.trimLayerBudget(layerPoolBudgetFor(format))
 	if err := s.layerViews.ensure(c, uint64(len(c.pages))*layerSlotSize); err != nil {
 		return err
 	}

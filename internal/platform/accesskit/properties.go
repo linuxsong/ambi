@@ -215,6 +215,8 @@ func describe(id uint64, source *platform.AXNode, b rect, collection collectionC
 		n.role == roleTimeInput || n.role == roleColorWell || source.Role == "daterangefield") && !hasAction(source, "set_value"))
 	if !source.Disabled {
 		n.actions = nodeActions(source)
+	} else if hasAction(source, "focus") {
+		n.actions = []action{actionFocus}
 	}
 	return n
 }

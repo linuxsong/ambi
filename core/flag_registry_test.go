@@ -341,10 +341,19 @@ func TestFlagAndEnumRegistries(t *testing.T) {
 		}
 	})
 
-	t.Run("semanticsSpec setMask relation bits 41..42", func(t *testing.T) {
+	t.Run("semanticsSpec setMask relation bits 41..42 and disabled bit 46", func(t *testing.T) {
 		t.Parallel()
 		if semSetLabelledBy != 1<<41 || semSetDescribedBy != 1<<42 {
 			t.Fatalf("setMask drift: labelledBy=%#x describedBy=%#x", semSetLabelledBy, semSetDescribedBy)
+		}
+		if semSetDisabled != 1<<46 {
+			t.Fatalf("semSetDisabled = %#x, want %#x", semSetDisabled, uint64(1<<46))
+		}
+		if semAgentMetaPhysDisabled != 1<<4 {
+			t.Fatalf("semAgentMetaPhysDisabled = %#x, want %#x", semAgentMetaPhysDisabled, uint8(1<<4))
+		}
+		if semAgentMetaPhysDisabled&(semAgentMetaBlockedByOverlay|semAgentMetaHasOnExpand|semAgentMetaActivateCapMask) != 0 {
+			t.Fatalf("semAgentMetaPhysDisabled overlaps existing meta bits: %#x", semAgentMetaPhysDisabled)
 		}
 	})
 

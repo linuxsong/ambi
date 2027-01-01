@@ -207,7 +207,7 @@ func buildStage2B2MatrixTree() *platform.AXNode {
 			{ID: "rng-ok", Role: "slider", Label: "Slider", Value: "50", Min: &minV, Max: &maxV, Actions: []string{"set_value"}, X: 10, Y: 260, W: 120, H: 24, Checked: -1},
 			{ID: "rng-dis", Role: "slider", Label: "DisSlider", Disabled: true, Value: "50", Min: &minV, Max: &maxV, Actions: []string{"set_value"}, X: 140, Y: 260, W: 120, H: 24, Checked: -1},
 			{ID: "rng-pb", Role: "progressbar", Label: "PB", Value: "50", Min: &minV, Max: &maxV, X: 270, Y: 260, W: 120, H: 24, Checked: -1},
-			{ID: "foc-dis", Role: "button", Label: "FocDis", Disabled: true, Actions: []string{"focus"}, X: 10, Y: 290, W: 80, H: 24, Checked: -1},
+			{ID: "foc-dis", Role: "button", Label: "FocDis", Disabled: true, X: 10, Y: 290, W: 80, H: 24, Checked: -1},
 			{ID: "foc-noact", Role: "button", Label: "FocNoAct", X: 100, Y: 290, W: 80, H: 24, Checked: -1},
 			{
 				ID: "tbl", Role: "table", Label: "Tbl", RowCount: &rc, ColumnCount: &cc, X: 10, Y: 320, W: 240, H: 90, Checked: -1,

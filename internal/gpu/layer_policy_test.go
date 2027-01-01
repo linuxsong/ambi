@@ -1003,7 +1003,7 @@ func TestLayerPoolBudgetBoundaries(t *testing.T) {
 	c.cache.frame++
 	large := take(4096, 4096)
 	c.cache.frame++
-	c.trimLayerBudget()
+	c.trimLayerBudget(layerPoolBudget)
 	if c.Stats().LayerTextureBytes != layerPoolBudget {
 		t.Fatal("evicted at the budget")
 	}
@@ -1012,7 +1012,7 @@ func TestLayerPoolBudgetBoundaries(t *testing.T) {
 		t.Fatal("lost the large texture")
 	}
 	tiny := take(1, 1)
-	c.trimLayerBudget()
+	c.trimLayerBudget(layerPoolBudget)
 	if c.Stats().LayerTextureBytes != layerPoolBudget+4 {
 		t.Fatal("evicted a current-frame texture")
 	}
@@ -1020,7 +1020,7 @@ func TestLayerPoolBudgetBoundaries(t *testing.T) {
 	if take(1, 1) != tiny {
 		t.Fatal("best fit did not reuse the small texture")
 	}
-	c.trimLayerBudget()
+	c.trimLayerBudget(layerPoolBudget)
 	if c.Stats().LayerTextureBytes != 4 {
 		t.Fatal("idle texture survived pressure")
 	}

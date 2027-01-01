@@ -862,6 +862,16 @@ PY
                 -skip "^(TestSurfaceXlibLavapipeValidationAndPixels|TestSurfaceWaylandLavapipeValidationAndPixels)\$" \
                 ./internal/gpu/vulkannative/...
             }
+            vk_step_linear() {
+              unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET
+              run_vk_step /tmp/vk-native-linear.log \
+                "^--- PASS: TestRGBA16FloatLinear" \
+                -- \
+                env AMBI_GPU_TEST_BACKEND=native \
+                go test -p 1 -count=1 -v -timeout 600s \
+                -run "^TestRGBA16Float(OffscreenHDRReadback|NestedLayerComposition|Linear.*)\$" \
+                ./internal/gpu
+            }
             vk_step_x11() {
               unset WAYLAND_DISPLAY WAYLAND_SOCKET
               run_vk_step /tmp/vk-native-x11.log \
@@ -919,9 +929,10 @@ PY
                 -run "^TestSurfaceWaylandLavapipeValidationAndPixels\$" \
                 ./internal/gpu/vulkannative/
             }
-            export -f run_vk_step vk_step_offscreen vk_step_x11 vk_step_wayland
+            export -f run_vk_step vk_step_offscreen vk_step_linear vk_step_x11 vk_step_wayland
             vk_rc=0
             bash -euo pipefail -c vk_step_offscreen || vk_rc=1
+            bash -euo pipefail -c vk_step_linear || vk_rc=1
             bash -euo pipefail -c vk_step_x11 || vk_rc=1
             bash -euo pipefail -c vk_step_wayland || vk_rc=1
             (( vk_rc == 0 )) || exit 1

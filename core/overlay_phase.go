@@ -372,6 +372,7 @@ type presentRestartState struct {
 	attemptScopeCache      map[NodeID][]*RenderNode
 	willFocusEditable      bool
 	resolvedTextSel        *resolvedFrameTextSelection
+	resolvedFocusRing      frameFocusRing
 }
 
 func (st *presentRestartState) capturePrevOverlaysOnce(overlays []NodeID) {
@@ -646,6 +647,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		clear(st.attemptScopeCache)
 		st.publishStage = publishStageNone
 		st.emptyRootStaged = false
+		st.resolvedFocusRing = frameFocusRing{}
 		if len(st.truncatedVSIDs) > 0 {
 			clear(st.truncatedVSIDs)
 		}
@@ -754,7 +756,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
-		st.willFocusEditable = p.predictWillFocusEditable(root, st)
+		st.willFocusEditable = p.predictWillFocusEditable(root)
 		st.resolvedTextSel = p.resolveFrameTextSelectionForStage1(root, st)
 		if !p.verifyOnly && !st.skipPaint && st.resolvedTextSel.paintSig != p.lastPaintedSelSig {
 			p.render.visualStale = true
@@ -762,6 +764,10 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		if st.skipPaint {
 			p.render.visualStale = true
 			return p.tree.rootNode()
+		}
+		st.resolvedFocusRing = p.resolveFrameFocusRing(root)
+		if !p.verifyOnly && st.resolvedFocusRing.target != p.lastPaintedFocusRing {
+			p.render.visualStale = true
 		}
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false

@@ -310,7 +310,7 @@ func (w *Window) commitDeactivate() {
 	var envBatch windowActiveEnvBatch
 	defer envBatch.end(false)
 	envBatch.begin(w, false)
-	if w.textSel.active && w.pipeline != nil {
+	if (w.textSel.active || (w.focus.focusVisible && w.focus.nodeID.Valid())) && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 		w.wakeIfNeedsNextFrame()
 	}
@@ -348,7 +348,7 @@ func (w *Window) applyActivateTransition() {
 	var envBatch windowActiveEnvBatch
 	defer envBatch.end(false)
 	envBatch.begin(w, true)
-	if w.textSel.active && w.pipeline != nil {
+	if (w.textSel.active || (w.focus.focusVisible && w.focus.nodeID.Valid())) && w.pipeline != nil {
 		w.pipeline.render.visualStale = true
 	}
 	if w.hasEditableNodes() {

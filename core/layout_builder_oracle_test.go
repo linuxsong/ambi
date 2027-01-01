@@ -2672,19 +2672,23 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 			t.Fatalf("count=32 should retain wave slice (non-nil, cap<=64): nil=%v cap=%d", sc32.wave == nil, cap(sc32.wave))
 		}
 
-		hc64 := newLBHeadless(t, makeWaveAndOwnershipRoot(64), 200, 2000, false)
-		sc64 := &hc64.win.pipeline.lb
-		if sc64.waveSet == nil {
-			t.Fatal("len=64 should retain the wave set")
+		s64 := lbPipelineState{wave: make([]lbWaveItem, lbWaveScratchRetainCap)}
+		first := &s64.wave[0]
+		first.depth = 1
+		s64.resetWave()
+		if len(s64.wave) != 0 || cap(s64.wave) != lbWaveScratchRetainCap || &s64.wave[:1][0] != first || *first != (lbWaveItem{}) {
+			t.Fatalf("cap=64 should retain and clear the wave backing array: len=%d cap=%d first=%+v", len(s64.wave), cap(s64.wave), *first)
+		}
+		s65 := lbPipelineState{wave: make([]lbWaveItem, lbWaveScratchRetainCap+1)}
+		s65.resetWave()
+		if s65.wave != nil {
+			t.Fatalf("cap=65 must drop wave slice to nil: cap=%d", cap(s65.wave))
 		}
 
 		hc65 := newLBHeadless(t, makeWaveAndOwnershipRoot(65), 200, 2000, false)
 		sc65 := &hc65.win.pipeline.lb
 		if sc65.wave != nil {
-			t.Fatalf("cap=65 must drop wave slice to nil: cap=%d", cap(sc65.wave))
-		}
-		if sc65.waveSet != nil {
-			t.Fatal("cap=65 slow path must drop the wave set to nil")
+			t.Fatalf("count=65 must drop wave slice to nil: cap=%d", cap(sc65.wave))
 		}
 	})
 }

@@ -173,10 +173,6 @@ func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState
 
 func (p *framePipeline) queueLBWaveItem(s *lbPipelineState, item lbWaveItem) {
 	s.wave = append(s.wave, item)
-	if s.waveSet == nil {
-		s.waveSet = make(map[NodeID]struct{})
-	}
-	s.waveSet[item.node.id] = struct{}{}
 }
 
 func (p *framePipeline) collectLBWaveNode(n *RenderNode, depth int, allowPath1 bool, scope lbScopeSpec, s *lbPipelineState, tx *presentRestartState) {
@@ -300,8 +296,6 @@ func (p *framePipeline) tryQueueLBPath2(n *RenderNode, lb *layoutBuilderCold, ne
 func (p *framePipeline) settleLayoutBuildersInScope(scope lbScopeSpec, tx *presentRestartState) lbWaveResult {
 	s := &p.lb
 	s.resetWave()
-	s.wavePendingActive = true
-	defer func() { s.wavePendingActive = false }()
 	defer s.resetWave()
 	p.collectScopeLBWave(scope, s, tx)
 	if len(s.wave) == 0 {

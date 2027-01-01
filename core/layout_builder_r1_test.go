@@ -521,9 +521,9 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 			})
 		}
 	})
-	t.Run("paint_fallback_with_hidden_main_lb_cold_waveSet", func(t *testing.T) {
+	t.Run("paint_fallback_with_hidden_main_lb_cold_wave", func(t *testing.T) {
 		// Main tree has a hidden LayoutBuilder (layoutBuilderCount == 1) that never queues a wave,
-		// The wave set stays empty when a sibling ErrorBoundary fails in Paint and
+		// The wave stays empty when a sibling ErrorBoundary fails in Paint and
 		// enters computeFallbackLayoutWithBuilders.
 		root := Column(
 			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {

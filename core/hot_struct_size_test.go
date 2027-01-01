@@ -120,8 +120,8 @@ func TestSemNodeSizeAndPtrData(t *testing.T) {
 func TestLBPipelineStateSize(t *testing.T) {
 	t.Parallel()
 	if unsafe.Sizeof(uintptr(0)) == 8 {
-		if got := unsafe.Sizeof(lbPipelineState{}); got != 88 {
-			t.Fatalf("sizeof(lbPipelineState) = %d, want 88", got)
+		if got := unsafe.Sizeof(lbPipelineState{}); got != 80 {
+			t.Fatalf("sizeof(lbPipelineState) = %d, want 80", got)
 		}
 	}
 }

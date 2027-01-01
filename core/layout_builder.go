@@ -301,24 +301,11 @@ type lbWaveItem struct {
 
 type lbPipelineState struct {
 	wave                   []lbWaveItem
-	waveSet                map[NodeID]struct{}
 	styleSkip              map[NodeID]struct{}
 	syncedPausedBoundaries []*RenderNode
 	frameEpoch             uint64
 	mainLBLimitEpoch       uint64
 	pausedSyncDepth        int32
-	wavePendingActive      bool
-}
-
-func resetOrDropMap[K comparable, V any](m *map[K]V) {
-	if *m == nil {
-		return
-	}
-	if len(*m) > lbWaveScratchRetainCap {
-		*m = nil
-		return
-	}
-	clear(*m)
 }
 
 func (s *lbPipelineState) resetWave() {
@@ -328,7 +315,6 @@ func (s *lbPipelineState) resetWave() {
 		clear(s.wave)
 		s.wave = s.wave[:0]
 	}
-	resetOrDropMap(&s.waveSet)
 }
 
 func walkLiveSubtreeExcluding(roots []*RenderNode, excludeID NodeID, visit func(*RenderNode)) {
@@ -599,19 +585,25 @@ func (p *framePipeline) reportLBDiagnostic(err error) {
 }
 
 func (p *framePipeline) reportLBNodeDiagnostic(lb *layoutBuilderCold, code lbDiagKind, err error) {
-	if p.verifyOnly || lb == nil || lb.lastDiagCode == code {
+	if lb == nil || lb.lastDiagCode == code {
 		return
 	}
 	lb.lastDiagCode = code
+	if p.verifyOnly {
+		return
+	}
 	p.reportLBDiagnostic(err)
 }
 
 func (p *framePipeline) reportLBScopeLimitDiagnostic(scope lbScopeSpec) {
-	if p.verifyOnly || scope.limitEpoch == nil {
+	if scope.limitEpoch == nil {
 		return
 	}
 	prev := *scope.limitEpoch
 	*scope.limitEpoch = p.lb.frameEpoch
+	if p.verifyOnly {
+		return
+	}
 	if prev == 0 || prev+1 < p.lb.frameEpoch {
 		p.reportLBDiagnostic(errLayoutBuilderIterationLimit)
 	}

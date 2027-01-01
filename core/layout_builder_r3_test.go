@@ -428,6 +428,78 @@ func buildOverlayScopeLimitRoot(epoch *State[int]) Element {
 	).Style(NewStyle().Width(400).Height(40).Build())
 }
 
+func TestLBVirtualRowScopeLimitEpochMatchesOracle(t *testing.T) {
+	epoch := NewState(0)
+	var refTree *treeStore
+	root := VirtualScroll(VirtualScrollSpec{
+		Axis:       ScrollAxisVertical,
+		ItemCount:  1,
+		ItemExtent: 40,
+		BuildItem: func(*VirtualScrollContext, int) Element {
+			return Column(
+				buildOverlayScopeLimitRoot(epoch),
+				LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					_ = epoch.Get(cx)
+					if IsVerifyReadOnly(cx) {
+						refTree = cx.tree
+					}
+					return Div()
+				}).Style(NewStyle().Width(10).Height(0).Build()),
+			)
+		},
+	}).Style(NewStyle().Width(420).Height(40).Build())
+	hc := newLBHeadless(t, root, 420, 40, true)
+	pipe := hc.win.pipeline
+	if pipe.lastVerifyErr != nil || len(hc.Errors()) != 0 {
+		t.Fatalf("warm-up: verify=%v errors=%v", pipe.lastVerifyErr, hc.Errors())
+	}
+	vc := findFirstKind(pipe.tree.rootNode(), kindVirtualScroll).virtualCold()
+	if len(vc.mountedRows) != 1 || vc.mountedRows[0].lbLimitEpoch != 0 {
+		t.Fatalf("warm-up rows = %+v, want one row below the scope limit", vc.mountedRows)
+	}
+	rowID := vc.mountedRows[0].nodeID
+
+	refTree = nil
+	epoch.Set(1)
+	hc.Frame()
+	if pipe.lastVerifyErr != nil {
+		t.Fatalf("scope-limit frame diverged from oracle: %v", pipe.lastVerifyErr)
+	}
+	if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+		t.Fatalf("errors = %v, want exactly one iteration-limit error", hc.Errors())
+	}
+	if refTree == nil {
+		t.Fatal("oracle did not replay the row builder")
+	}
+	refRows := findFirstKind(refTree.rootNode(), kindVirtualScroll).virtualCold().mountedRows
+	if len(vc.mountedRows) != 1 || len(refRows) != 1 || vc.mountedRows[0].nodeID != rowID {
+		t.Fatalf("rows: main=%+v ref=%+v, want the reused row %v", vc.mountedRows, refRows, rowID)
+	}
+	if got, ref := vc.mountedRows[0].lbLimitEpoch, refRows[0].lbLimitEpoch; got == 0 || got != ref {
+		t.Fatalf("mountedRows[0].lbLimitEpoch main=%d ref=%d, want equal and > 0", got, ref)
+	}
+}
+
+func TestLBNodeDiagnosticVerifyOnlyTracksLastCode(t *testing.T) {
+	app := NewApp()
+	t.Cleanup(app.closeApp)
+	reports := 0
+	app.OnError(func(error) { reports++ })
+	pipe := newFramePipeline(newTreeStore(app), nil)
+	lb := &layoutBuilderCold{}
+	pipe.verifyOnly = true
+	pipe.reportLBNodeDiagnostic(lb, lbDiagCycle, errLayoutBuilderCycle)
+	if lb.lastDiagCode != lbDiagCycle || reports != 0 {
+		t.Fatalf("verify-only: lastDiagCode=%v reports=%d, want cycle and no report", lb.lastDiagCode, reports)
+	}
+	pipe.verifyOnly = false
+	pipe.reportLBNodeDiagnostic(lb, lbDiagMaxDepth, errLayoutBuilderMaxDepthExceeded)
+	pipe.reportLBNodeDiagnostic(lb, lbDiagMaxDepth, errLayoutBuilderMaxDepthExceeded)
+	if lb.lastDiagCode != lbDiagMaxDepth || reports != 1 {
+		t.Fatalf("main: lastDiagCode=%v reports=%d, want max depth and one report", lb.lastDiagCode, reports)
+	}
+}
+
 func TestLBUnsettledVirtualRowAndOverlayConvergeNextFrame(t *testing.T) {
 	t.Run("virtual row", func(t *testing.T) {
 		root := VirtualScroll(VirtualScrollSpec{

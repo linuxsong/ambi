@@ -24,6 +24,22 @@ func newLBAllocHeadless(tb testing.TB, root Element, width, height float32) *hea
 	return hc
 }
 
+func TestLBWaveReuseZeroAlloc(t *testing.T) {
+	const waveItems = 8
+	var pipe framePipeline
+	state := &lbPipelineState{wave: make([]lbWaveItem, 0, waveItems)}
+	node := &RenderNode{id: 1}
+	allocs := testing.AllocsPerRun(100, func() {
+		state.resetWave()
+		for range waveItems {
+			pipe.queueLBWaveItem(state, lbWaveItem{node: node, action: lbActionPath1})
+		}
+	})
+	if allocs != 0 || len(state.wave) != waveItems {
+		t.Fatalf("wave reuse: allocs/op=%v len=%d, want 0 and %d", allocs, len(state.wave), waveItems)
+	}
+}
+
 func TestLayoutBuilderPureLayoutZeroAlloc(t *testing.T) {
 	t.Run("main and nil-tx", func(t *testing.T) {
 		for _, nilTx := range []bool{false, true} {

@@ -42,6 +42,8 @@ func (ec *editableCold) withStrictEditMutation(w *Window, nodeID NodeID, state *
 			baseHistoryClearRev:  state.historyClearRev,
 		}
 	}
+	barrier := ec.strictBase.active && ec.strictBase.state == state &&
+		ec.strictBase.postCoalesceBreakRev != state.coalesceBreakRev
 	// A rejected edit or a panicking filter must not install a baseline.
 	if !commit() {
 		return
@@ -51,7 +53,9 @@ func (ec *editableCold) withStrictEditMutation(w *Window, nodeID NodeID, state *
 	}
 	b := &ec.strictBase
 	b.postEditSel, b.postEditAff = state.sel, state.affinity
-	b.postCoalesceBreakRev = state.coalesceBreakRev
+	if !barrier {
+		b.postCoalesceBreakRev = state.coalesceBreakRev
+	}
 	b.active = true
 }
 
@@ -143,10 +147,12 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 		return p
 	}
 	p.text = c.Text
+	rejected := p.kind == controlledProjStrictRevert ||
+		(p.kind == controlledProjStrictClear && c.Text == b.baseText)
 	switch {
 	case p.kind == controlledProjInit:
 		p.sel, p.aff = CollapsedSelection(len(c.Text)), text.AffinityStrong
-	case p.kind == controlledProjStrictRevert && s.sel == b.postEditSel && s.affinity == b.postEditAff:
+	case rejected && s.sel == b.postEditSel && s.affinity == b.postEditAff:
 		p.sel, p.aff = b.baseSel, b.baseAff
 	default:
 		p.sel, p.aff = clampAndSnapSelection(c.Text, s.sel), s.affinity

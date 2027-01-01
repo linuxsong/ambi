@@ -187,6 +187,124 @@ func checkStrictCallback(t *testing.T, action string) {
 	}
 }
 
+func TestControlledStrictSameFrameEditsPreserveMergeBarrier(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		barrier bool
+		ime     bool
+	}{
+		{name: "text_barrier", barrier: true},
+		{name: "text_no_barrier"},
+		{name: "ime_no_barrier", ime: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewTextFieldState("")
+			s.commitChange("a", CollapsedSelection(1), editMergeInsert)
+			changes := 0
+			hc := newIMEHeadless(t, EditableText(EditableTextSpec{
+				State:      s,
+				Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
+				OnChange: func(*Cx, string) {
+					changes++
+					if tc.barrier && changes == 1 {
+						s.SetSelection(s.sel)
+					}
+				},
+			}).ID("merge-barrier").Style(imeFieldStyle()), 160, 60)
+			id := focusEditableByID(t, hc, "merge-barrier")
+			ec := hc.liveTree().arena.resolve(id).editableCold()
+			if tc.ime {
+				hc.win.commitIMECompositionDirect(hc.liveTree(), id, s, "x", nil, false, hc.win.currentNow())
+				hc.win.commitIMECompositionDirect(hc.liveTree(), id, s, "y", nil, false, hc.win.currentNow())
+			} else {
+				hc.SendText("x")
+				func() {
+					prevKind := hc.win.input.enterInputDispatchWithKind(inputKindText, 0, PointerMouse, 0, PointerButtonNone)
+					completed := false
+					defer func() {
+						hc.win.finishInputDispatch(completed)
+						hc.win.input.popInputKind(prevKind)
+					}()
+					hc.win.applyEditableInsert(hc.liveTree(), id, "y", editMergeInsert)
+					completed = true
+				}()
+			}
+			if s.text != "axy" || changes != 2 || !ec.strictBase.active {
+				t.Fatalf("same-frame edits: text=%q changes=%d baseline=%+v", s.text, changes, ec.strictBase)
+			}
+			barrier := ec.strictBase.postCoalesceBreakRev != s.coalesceBreakRev
+			if barrier != tc.barrier {
+				t.Fatalf("merge barrier retained=%v, want %v (post=%d current=%d)",
+					barrier, tc.barrier, ec.strictBase.postCoalesceBreakRev, s.coalesceBreakRev)
+			}
+			hc.Frame()
+			if s.text != "a" {
+				t.Fatalf("strict rejection text=%q, want a", s.text)
+			}
+			wantMerge := editMergeInsert
+			wantUndo := ""
+			if tc.barrier {
+				wantMerge = editMergeNone
+				wantUndo = "a"
+			}
+			if s.lastMerge != wantMerge {
+				t.Fatalf("post-rejection merge=%v, want %v", s.lastMerge, wantMerge)
+			}
+			s.commitChange("az", CollapsedSelection(2), editMergeInsert)
+			if !s.Undo() || s.text != wantUndo {
+				t.Fatalf("undo after rejection returned %q, want %q", s.text, wantUndo)
+			}
+		})
+	}
+}
+
+func TestControlledStrictClearRejectedSelection(t *testing.T) {
+	for _, action := range []string{"reject", "move", "rewrite"} {
+		t.Run(action, func(t *testing.T) {
+			s := NewTextFieldState("a")
+			s.SetSelection(CollapsedSelection(0))
+			control := NewState(ControlledText{Mode: ControlledTextStrict, Text: "a"})
+			changes := 0
+			hc := newLayerCore(t, Func(func(cx *Cx) Element {
+				return EditableText(EditableTextSpec{
+					State:      s,
+					Controlled: control.Get(cx),
+					OnChange: func(*Cx, string) {
+						changes++
+						s.ClearHistory()
+						switch action {
+						case "move":
+							s.SetSelection(CollapsedSelection(len(s.text)))
+						case "rewrite":
+							control.Set(ControlledText{Mode: ControlledTextStrict, Text: "fixed"})
+							s.SetText("fixed")
+						}
+					},
+				}).ID("clear-selection")
+			}))
+			focusEditableByID(t, hc, "clear-selection")
+			hc.SendText("x")
+			if changes != 1 {
+				t.Fatalf("OnChange calls=%d, want one", changes)
+			}
+			hc.Frame()
+			wantText := "a"
+			wantSel := CollapsedSelection(0)
+			if action != "reject" {
+				wantSel = CollapsedSelection(1)
+			}
+			if action == "rewrite" {
+				wantText = "fixed"
+			}
+			if s.text != wantText || s.sel != wantSel || s.PeekCanUndo() || s.PeekCanRedo() {
+				t.Fatalf("clear projection: text=%q sel=%v undo=%v redo=%v, want %q/%v/empty",
+					s.text, s.sel, s.PeekCanUndo(), s.PeekCanRedo(), wantText, wantSel)
+			}
+			assertFrameOracle(t, hc, "StrictClear "+action)
+		})
+	}
+}
+
 func TestControlledUnwind(t *testing.T) {
 	for _, kind := range []string{"new", "swap", "overlay", "epoch"} {
 		t.Run(kind, func(t *testing.T) { checkControlledUnwind(t, kind) })

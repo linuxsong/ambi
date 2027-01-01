@@ -85,6 +85,7 @@ type activeEditSession struct {
 
 type deferredFocusSettlement struct {
 	active             bool
+	gen                uint64
 	hadExplicitScroll  bool
 	suppressedFocusSeq uint64
 }
@@ -1489,9 +1490,18 @@ func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScr
 		return false
 	}
 	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
-	w.pipeline.lifecycle.markPendingStrictBlur()
+	gen := f.deferred.gen
+	if !f.deferred.active {
+		gen++
+		w.pipeline.enqueuePostEvent(func() {
+			if !w.closed && w.focus.deferred.active && w.focus.deferred.gen == gen {
+				w.finishComposition(compEndByPolicy)
+			}
+		})
+	}
 	f.deferred = deferredFocusSettlement{
 		active:             true,
+		gen:                gen,
 		hadExplicitScroll:  hadExplicitScroll,
 		suppressedFocusSeq: suppressedFocusSeq,
 	}
@@ -1509,8 +1519,7 @@ func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, s
 	if w.deferFocusForStrictComposition(root, hadExplicitScroll, suppressedFocusSeq) {
 		return
 	}
-	f.deferred = deferredFocusSettlement{}
-	w.pipeline.lifecycle.clearPendingStrictBlur()
+	f.deferred = deferredFocusSettlement{gen: f.deferred.gen}
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending

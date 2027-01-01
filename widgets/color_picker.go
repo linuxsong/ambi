@@ -42,6 +42,8 @@ const (
 	colorPickerTextCount
 )
 
+var colorPickerTextIDs = [colorPickerTextCount]string{"hex", "r", "g", "b", "a"}
+
 // ColorSwatch declares one selectable color and its accessible label.
 type ColorSwatch struct {
 	Color core.Color
@@ -239,8 +241,10 @@ type colorObservation struct {
 type colorGesture struct {
 	kind          colorPickerKind
 	startExternal core.Color
+	startRGB      core.ResolvedColor
 	startH        float32
 	startS        float32
+	downCommitSeq uint64
 	theme         core.Theme
 	alpha         bool
 	onChange      func(*core.Cx, core.Color)
@@ -277,6 +281,8 @@ type colorPickerComp struct {
 	props      core.ReadSource[colorPickerProps]
 	rev        *core.State[uint64]
 	observed   *colorObservation
+	commitSeq  uint64
+	commitRev  uint64
 	retainedH  float32
 	retainedS  float32
 	origin     core.Color
@@ -300,7 +306,6 @@ type colorProjection struct {
 	origin    core.Color
 	originSet bool
 	epochs    [colorPickerTextCount]uint64
-	dirty     [colorPickerTextCount]bool
 	invalid   [colorPickerTextCount]bool
 	discards  [colorPickerTextCount]uint64
 	canonical [colorPickerTextCount]string
@@ -317,15 +322,47 @@ func newColorPickerComp(ic *core.InitContext, props core.ReadSource[colorPickerP
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
-		readOnly := fieldReadOnly(cx, p.readOnly)
-		projection := c.computeProjection(&p, cx.Theme(), readOnly)
-		if c.drag.active && (p.disabled || readOnly || p.alpha != c.gesture.alpha || *cx.Theme() != c.gesture.theme) {
+		p.readOnly = fieldReadOnly(cx, p.readOnly)
+		if invalidated := c.dragInvalidated(cx, &p); c.drag.active && invalidated {
 			c.cancelDrag(cx)
 		}
-		c.commitProjection(projection)
 		return nil
 	})
 	return c
+}
+
+// colorCommitProps carries one Build's projection to the post-commit phase.
+type colorCommitProps struct {
+	projection colorProjection
+	rev        uint64
+	seq        uint64
+}
+
+// colorPickerCommitter is a zero-visual child that persists the projection of
+// its picker only after the frame that built it has committed. Each new commit
+// sequence mounts a fresh instance: mount Effects run only for committed frames,
+// whereas an update Effect queued by a failed frame would still run later.
+type colorPickerCommitter struct{}
+
+func (colorPickerCommitter) Build(*core.Cx) core.Element { return nil }
+
+func (c *colorPickerComp) newCommitter(ic *core.InitContext, props core.ReadSource[colorCommitProps]) colorPickerCommitter {
+	core.Effect(ic, func(cx *core.Cx) func() {
+		p := props.Get(cx)
+		c.commitSeq, c.commitRev = p.seq, p.rev
+		c.commitProjection(p.projection)
+		return nil
+	})
+	return colorPickerCommitter{}
+}
+
+func (c *colorPickerComp) buildCommitter(projection colorProjection, rev uint64) core.Element {
+	seq := c.commitSeq
+	if c.observed == nil || *c.observed != projection.obs || c.commitRev != rev {
+		seq++
+	}
+	return core.MountWith(colorCommitProps{projection: projection, rev: rev, seq: seq}, c.newCommitter).
+		Key(strconv.FormatUint(seq, 10))
 }
 
 func (c *colorPickerComp) OnUnmount() {
@@ -333,12 +370,20 @@ func (c *colorPickerComp) OnUnmount() {
 	c.drag.finish()
 	c.gesture = colorGesture{}
 	c.publication = colorPublication{}
+	c.textures = colorTextures{}
 }
 
 func (c *colorPickerComp) peekProps(cx *core.Cx) colorPickerProps {
 	p := c.props.Peek()
 	p.readOnly = fieldReadOnly(cx, p.readOnly)
 	return p
+}
+
+// dragInvalidated reports whether the gesture snapshot no longer matches the
+// current configuration. It always reads Theme so Effects stay subscribed.
+func (c *colorPickerComp) dragInvalidated(cx *core.Cx, p *colorPickerProps) bool {
+	theme := cx.Theme()
+	return p.disabled || p.readOnly || p.alpha != c.gesture.alpha || *theme != c.gesture.theme
 }
 
 func (c *colorPickerComp) editingBlocked(p *colorPickerProps) bool {
@@ -386,24 +431,10 @@ func (c *colorPickerComp) computeProjection(p *colorPickerProps, theme *core.The
 	if !p.alpha {
 		rgb.A = 1
 	}
-	h, s, v := rgb.HSV()
-	retainedH, retainedS := c.retainedH, c.retainedS
-	displayH := retainedH
-	var displayS float32
-	switch {
-	case v == 0:
-		displayS = retainedS
-	case s == 0:
-		displayS = 0
-	default:
-		displayH = h
-		displayS = s
-		if !(h == 0 && retainedH == 360) {
-			retainedH = h
-		} else {
-			displayH = 360
-		}
-		retainedS = s
+	displayH, displayS, v := colorView(rgb, c.retainedH, c.retainedS)
+	retainedS := c.retainedS
+	if displayS > 0 {
+		retainedS = displayS
 	}
 	projection := colorProjection{
 		obs: colorObservation{
@@ -412,7 +443,7 @@ func (c *colorPickerComp) computeProjection(p *colorPickerProps, theme *core.The
 		},
 		v:        v,
 		displayH: displayH, displayS: displayS,
-		retainedH: retainedH, retainedS: retainedS,
+		retainedH: displayH, retainedS: retainedS,
 		origin: c.origin, originSet: c.originInit,
 	}
 	if !projection.originSet {
@@ -421,7 +452,6 @@ func (c *colorPickerComp) computeProjection(p *colorPickerProps, theme *core.The
 	}
 	for i := range c.texts {
 		projection.epochs[i] = c.texts[i].syncEpoch
-		projection.dirty[i] = c.texts[i].dirty
 		projection.invalid[i] = c.texts[i].invalid
 		projection.discards[i] = c.texts[i].discardGen
 		projection.canonical[i] = canonicalColorText(colorPickerTextKind(i), rgb, p.alpha)
@@ -431,7 +461,6 @@ func (c *colorPickerComp) computeProjection(p *colorPickerProps, theme *core.The
 	if resetText {
 		for i := range c.texts {
 			projection.epochs[i]++
-			projection.dirty[i] = false
 			projection.invalid[i] = false
 			if old != nil && ((!old.disabled && p.disabled) || (!old.readOnly && readOnly)) {
 				projection.discards[i]++
@@ -449,10 +478,15 @@ func (c *colorPickerComp) commitProjection(projection colorProjection) {
 	c.origin = projection.origin
 	c.originInit = projection.originSet
 	for i := range c.texts {
+		if c.texts[i].syncEpoch != projection.epochs[i] {
+			c.texts[i].dirty = false
+		}
 		c.texts[i].syncEpoch = projection.epochs[i]
-		c.texts[i].dirty = projection.dirty[i]
 		c.texts[i].invalid = projection.invalid[i]
 		c.texts[i].discardGen = projection.discards[i]
+	}
+	if !obs.alpha {
+		c.textures.alphaBuf = nil
 	}
 }
 
@@ -568,16 +602,17 @@ func (c *colorPickerComp) commitText(cx *core.Cx, kind colorPickerTextKind, raw 
 func (c *colorPickerComp) handleTextInput(cx *core.Cx, kind colorPickerTextKind, generation uint64, text string) {
 	p := c.peekProps(cx)
 	field := &c.texts[kind]
-	if field.discardGen != generation || p.disabled || p.readOnly || c.drag.active {
-		return
-	}
-	if field.ref.NodeID() != cx.FocusedNode() {
+	if field.discardGen != generation || c.editingBlocked(&p) || field.ref.NodeID() != cx.FocusedNode() {
 		c.resetText(kind, true)
 		c.bumpRev()
 		return
 	}
+	wasInvalid := field.invalid
 	field.dirty = true
 	field.invalid = false
+	if wasInvalid {
+		c.bumpRev()
+	}
 	_ = text
 }
 
@@ -593,6 +628,9 @@ func (c *colorPickerComp) handleTextEnd(cx *core.Cx, kind colorPickerTextKind, g
 }
 
 func (c *colorPickerComp) handleTextKey(cx *core.Cx, ev core.KeyEvent, kind colorPickerTextKind) bool {
+	if c.drag.active {
+		return false
+	}
 	if ev.Modifiers != core.ModifierNone {
 		return false
 	}
@@ -675,16 +713,23 @@ func colorView(rgb core.ResolvedColor, retainedH, retainedS float32) (h, s, v fl
 	h, s, v = rgb.HSV()
 	if v == 0 {
 		h, s = retainedH, retainedS
-	} else if s == 0 {
+	} else if s == 0 || (h == 0 && retainedH == 360) {
 		h = retainedH
 	}
 	return h, s, v
 }
 
-func (c *colorPickerComp) dragCandidate(cx *core.Cx, p *colorPickerProps, kind colorPickerKind, ev core.PointerEvent) (core.ResolvedColor, float32, float32, bool) {
-	rgb := c.currentRGB(cx, p)
+// dragBaseRGB returns the Down seed until a later frame commits, because props
+// cannot reflect text settled during Down before then.
+func (c *colorPickerComp) dragBaseRGB(cx *core.Cx, p *colorPickerProps) core.ResolvedColor {
+	if c.commitSeq == c.gesture.downCommitSeq {
+		return c.gesture.startRGB
+	}
+	return c.currentRGB(cx, p)
+}
+
+func (c *colorPickerComp) dragCandidate(cx *core.Cx, rgb core.ResolvedColor, kind colorPickerKind, ev core.PointerEvent) (core.ResolvedColor, float32, float32, bool) {
 	_, s, v := colorView(rgb, c.retainedH, c.retainedS)
-	var h float32
 	retainedH, retainedS := c.retainedH, c.retainedS
 	candidate := rgb
 	switch kind {
@@ -698,6 +743,9 @@ func (c *colorPickerComp) dragCandidate(cx *core.Cx, p *colorPickerProps, kind c
 		if v == 0 {
 			retainedS = s
 		}
+		if v == 0 || s == 0 {
+			retainedH = c.gesture.startH
+		}
 		candidate = core.HSVA(c.gesture.startH, s, v, rgb.A).Resolve(cx.Theme())
 	case colorPickerHue:
 		span := ev.TargetSize.Width - colorPickerThumbSize
@@ -708,9 +756,8 @@ func (c *colorPickerComp) dragCandidate(cx *core.Cx, p *colorPickerProps, kind c
 		if cx.LayoutDirection() == core.LayoutDirectionRightToLeft {
 			x = 1 - x
 		}
-		h = x * 360
-		retainedH = h
-		candidate = core.HSVA(h, s, v, rgb.A).Resolve(cx.Theme())
+		retainedH = x * 360
+		candidate = core.HSVA(retainedH, s, v, rgb.A).Resolve(cx.Theme())
 	case colorPickerAlpha:
 		span := ev.TargetSize.Width - colorPickerThumbSize
 		if span <= 0 {
@@ -771,12 +818,9 @@ func (c *colorPickerComp) settleTextsForDown(cx *core.Cx, p *colorPickerProps) (
 
 func (c *colorPickerComp) handlePointer(cx *core.Cx, ev core.PointerEvent, kind colorPickerKind) bool {
 	p := c.peekProps(cx)
-	if c.drag.active && (p.disabled || p.readOnly) {
-		if c.drag.matchesPointer(ev) {
-			c.cancelDrag(cx)
-			return true
-		}
-		return false
+	if c.drag.matchesPointer(ev) && (ev.Phase == core.PointerCancel || c.dragInvalidated(cx, &p)) {
+		c.cancelDrag(cx)
+		return true
 	}
 	switch ev.Phase {
 	case core.PointerDown:
@@ -785,19 +829,6 @@ func (c *colorPickerComp) handlePointer(cx *core.Cx, ev core.PointerEvent, kind 
 		return c.handleMove(cx, ev, kind)
 	case core.PointerUp:
 		return c.handleUp(cx, ev, kind)
-	case core.PointerCancel:
-		if !c.drag.matchesPointer(ev) {
-			return false
-		}
-		handle := c.drag.handle
-		if handle.Valid() {
-			cx.ReleasePointer(handle)
-		} else {
-			c.drag.finish()
-			c.clearGesture()
-			c.bumpRev()
-		}
-		return true
 	default:
 		return false
 	}
@@ -835,13 +866,14 @@ func (c *colorPickerComp) handleDown(cx *core.Cx, ev core.PointerEvent, kind col
 		return true
 	}
 	c.gesture = colorGesture{
-		kind: kind, startExternal: startExternal,
-		startH: startH, startS: startS, theme: *cx.Theme(), alpha: latest.alpha,
+		kind: kind, startExternal: startExternal, startRGB: startRGB,
+		startH: startH, startS: startS, downCommitSeq: c.commitSeq, theme: *cx.Theme(), alpha: latest.alpha,
 		onChange: latest.onChange, onChangeEnd: latest.onChangeEnd,
 	}
 	c.publication = colorPublication{lastRequest: startRGB}
+	c.bumpRev()
 	cx.Focus(ev.Target)
-	candidate, retainedH, retainedS, ok := c.dragCandidate(cx, &latest, kind, ev)
+	candidate, retainedH, retainedS, ok := c.dragCandidate(cx, c.dragBaseRGB(cx, &latest), kind, ev)
 	if ok {
 		c.publishDrag(cx, candidate, retainedH, retainedS)
 	}
@@ -868,7 +900,7 @@ func (c *colorPickerComp) handleMove(cx *core.Cx, ev core.PointerEvent, kind col
 		return false
 	}
 	p := c.peekProps(cx)
-	candidate, retainedH, retainedS, ok := c.dragCandidate(cx, &p, kind, ev)
+	candidate, retainedH, retainedS, ok := c.dragCandidate(cx, c.dragBaseRGB(cx, &p), kind, ev)
 	if ok {
 		c.publishDrag(cx, candidate, retainedH, retainedS)
 	}
@@ -887,7 +919,7 @@ func (c *colorPickerComp) handleUp(cx *core.Cx, ev core.PointerEvent, kind color
 	p := c.peekProps(cx)
 	gesture := c.gesture
 	previous := c.publication.lastRequest
-	final, retainedH, retainedS, ok := c.dragCandidate(cx, &p, kind, ev)
+	final, retainedH, retainedS, ok := c.dragCandidate(cx, c.dragBaseRGB(cx, &p), kind, ev)
 	if !ok {
 		final = previous
 	}
@@ -944,6 +976,11 @@ func (c *colorPickerComp) handleActiveKey(cx *core.Cx, ev core.KeyEvent) bool {
 	if !c.drag.active {
 		return false
 	}
+	p := c.peekProps(cx)
+	if c.dragInvalidated(cx, &p) {
+		c.cancelDrag(cx)
+		return false
+	}
 	if ev.Key == core.KeyEscape && ev.Modifiers == core.ModifierNone {
 		return c.handleEscape(cx)
 	}
@@ -958,6 +995,9 @@ func (c *colorPickerComp) commitControlColor(cx *core.Cx, p *colorPickerProps, c
 }
 
 func (c *colorPickerComp) handleControlKey(cx *core.Cx, ev core.KeyEvent, kind colorPickerKind) bool {
+	if c.drag.active {
+		return false
+	}
 	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return false
@@ -1211,7 +1251,7 @@ func (c *colorPickerComp) paintSV(p *core.Painter, h, s, v float32, current core
 	y := colorPickerThumbSize/2 + (1-v)*max(0, bounds.Height-colorPickerThumbSize)
 	p.FillCircle(x, y, colorPickerThumbSize/2-2, current.WithAlpha(1).Color())
 	p.StrokeCircle(x, y, colorPickerThumbSize/2-1, core.Stroke{Width: 2}, core.RGB(0xffffff))
-	p.StrokeCircle(x, y, colorPickerThumbSize/2, core.Stroke{Width: 1}, core.RGB(0x333333))
+	p.StrokeCircle(x, y, colorPickerThumbSize/2-0.5, core.Stroke{Width: 1}, core.RGB(0x333333))
 }
 
 func (c *colorPickerComp) paintHue(p *core.Painter, h float32) {
@@ -1223,7 +1263,7 @@ func (c *colorPickerComp) paintHue(p *core.Painter, h float32) {
 		x = bounds.Width - x
 	}
 	p.FillRect(x-1, 0, 2, bounds.Height, core.RGB(0xffffff))
-	p.StrokeRect(x-colorPickerThumbSize/2, 0, colorPickerThumbSize, bounds.Height, core.Stroke{Width: 1}, core.RGB(0x333333))
+	p.StrokeRect(x-colorPickerThumbSize/2, 0.5, colorPickerThumbSize, bounds.Height-1, core.Stroke{Width: 1}, core.RGB(0x333333))
 }
 
 func (c *colorPickerComp) paintAlpha(p *core.Painter, rgb core.ResolvedColor) {
@@ -1273,7 +1313,7 @@ func (c *colorPickerComp) paintAlpha(p *core.Painter, rgb core.ResolvedColor) {
 		x = bounds.Width - x
 	}
 	p.FillRect(x-1, 0, 2, bounds.Height, core.RGB(0xffffff))
-	p.StrokeRect(x-colorPickerThumbSize/2, 0, colorPickerThumbSize, bounds.Height, core.Stroke{Width: 1}, core.RGB(0x333333))
+	p.StrokeRect(x-colorPickerThumbSize/2, 0.5, colorPickerThumbSize, bounds.Height-1, core.Stroke{Width: 1}, core.RGB(0x333333))
 }
 
 func (c *colorPickerComp) buildControl(p *colorPickerProps, projection *colorProjection, kind colorPickerKind, strs *stringSetData) core.Element {
@@ -1288,7 +1328,7 @@ func (c *colorPickerComp) buildControl(p *colorPickerProps, projection *colorPro
 		}
 		canvas = core.Canvas(func(pt *core.Painter) {
 			c.paintSV(pt, h, projection.displayS, projection.v, projection.obs.resolved)
-		}).Style(colorPickerAreaStyle)
+		})
 		valueText := fmt.Sprintf("%d%%, %d%%, %s", int(math.Round(float64(projection.displayS*100))), int(math.Round(float64(projection.v*100))), projection.obs.resolved.HexString())
 		if strs.colorSaturationBrightness != nil {
 			valueText = strs.colorSaturationBrightness(int(math.Round(float64(projection.displayS*100))), int(math.Round(float64(projection.v*100))), projection.obs.resolved.HexString())
@@ -1298,7 +1338,7 @@ func (c *colorPickerComp) buildControl(p *colorPickerProps, projection *colorPro
 		h := projection.displayH
 		canvas = core.Canvas(func(pt *core.Painter) {
 			c.paintHue(pt, h)
-		}).Style(colorPickerTrackStyle)
+		})
 		sem = core.NewSemantics().Role(core.RoleSlider).Label(strs.colorHue).
 			Range(0, 360).Value(formatFloat32(projection.displayH)).
 			ValueText(strs.degrees(int(math.Round(float64(projection.displayH)))))
@@ -1306,7 +1346,7 @@ func (c *colorPickerComp) buildControl(p *colorPickerProps, projection *colorPro
 		rgb := projection.obs.resolved
 		canvas = core.Canvas(func(pt *core.Painter) {
 			c.paintAlpha(pt, rgb)
-		}).Style(colorPickerTrackStyle)
+		})
 		sem = core.NewSemantics().Role(core.RoleSlider).Label(strs.colorAlpha).
 			Range(0, 100).Value(formatFloat32(rgb.A * 100)).
 			ValueText(fmt.Sprintf("%d%%", int(math.Round(float64(rgb.A*100)))))
@@ -1370,7 +1410,7 @@ func (c *colorPickerComp) buildText(p *colorPickerProps, projection *colorProjec
 	})
 	editable.Ref(field.ref)
 	if p.common.ident.id != "" {
-		editable.ID([]string{"hex", "r", "g", "b", "a"}[kind])
+		editable.ID(colorPickerTextIDs[kind])
 	}
 	if kind == colorPickerTextHex {
 		editable.Style(colorPickerHexStyle)
@@ -1408,7 +1448,10 @@ func (c *colorPickerComp) buildSwatches(p *colorPickerProps, projection *colorPr
 		activate := func(cx *core.Cx) { c.commitSwatch(cx, candidate) }
 		button := core.Div().Style(colorPickerSwatchStyle).
 			Style(core.NewStyle().Background(candidate).Build()).
-			Focusable(!p.disabled).Disabled(p.disabled).OnClick(activate)
+			Focusable(!p.disabled).Disabled(p.disabled)
+		if !p.readOnly {
+			button.OnClick(activate)
+		}
 		if p.common.ident.id != "" {
 			button.ID(fmt.Sprintf("swatch-%d", i))
 		}
@@ -1438,7 +1481,10 @@ func (c *colorPickerComp) buildPreview(p *colorPickerProps, projection *colorPro
 	activate := func(cx *core.Cx) { c.commitSwatch(cx, origin) }
 	originButton := core.Div().Style(colorPickerPreviewItemStyle).
 		Style(core.NewStyle().Background(origin).Build()).
-		Focusable(!p.disabled).Disabled(p.disabled).OnClick(activate)
+		Focusable(!p.disabled).Disabled(p.disabled)
+	if !p.readOnly {
+		originButton.OnClick(activate)
+	}
 	current := core.Div().Style(colorPickerPreviewItemStyle).Style(core.NewStyle().Background(projection.obs.resolved.Color()).Build())
 	if p.common.ident.id != "" {
 		originButton.ID("origin")
@@ -1465,7 +1511,7 @@ func (c *colorPickerComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
 	fc := ReadFieldContext(cx)
 	p.readOnly = fieldReadOnly(cx, p.readOnly)
-	c.rev.Get(cx)
+	rev := c.rev.Get(cx)
 	projection := c.computeProjection(&p, cx.Theme(), p.readOnly)
 	strs := readStrings(cx)
 	children := []core.Element{
@@ -1492,6 +1538,7 @@ func (c *colorPickerComp) Build(cx *core.Cx) core.Element {
 	if p.showPreview {
 		children = append(children, c.buildPreview(&p, &projection, strs))
 	}
+	children = append(children, c.buildCommitter(projection, rev))
 	var content core.Element = core.Column(children...)
 	content = ClearFieldContext(core.OnKeyDown(c.handleActiveKey, content))
 	if p.common.ident.id != "" {

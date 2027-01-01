@@ -1,6 +1,10 @@
 package widgets
 
-import "github.com/linuxsong/ambi/core"
+import (
+	"runtime"
+
+	"github.com/linuxsong/ambi/core"
+)
 
 // TabOverflowMode controls how Tabs handles tabs that exceed the available
 // main-axis space.
@@ -493,6 +497,13 @@ type tabsRevealKey struct {
 	contentMain    float32
 }
 
+type tabMiddleDown struct {
+	active      bool
+	refKey      string
+	pointerID   core.PointerID
+	pointerType core.PointerType
+}
+
 type tabsComp struct {
 	props          core.ReadSource[tabsProps]
 	scrollCtrl     *core.ScrollController
@@ -505,7 +516,7 @@ type tabsComp struct {
 	triggerRef     *core.Ref
 	tabRefs        map[string]*core.Ref
 	tabSizes       map[string]core.Size
-	middleDownKey  string
+	middleDown     tabMiddleDown
 	lastReveal     tabsRevealKey
 	lastWrapSize   core.Size
 	hasWrapSize    bool
@@ -532,12 +543,12 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		viewport := c.scrollViewport.Get(cx)
 		content := c.scrollContent.Get(cx)
 		c.pruneTabRefs(p.tabs)
-		if c.middleDownKey != "" {
-			idx := tabIndexByRefKey(p.tabs, c.middleDownKey)
+		if c.middleDown.active {
+			idx := tabIndexByRefKey(p.tabs, c.middleDown.refKey)
 			validMiddle := idx >= 0 && !p.disabled && !p.disableMiddleClickClose &&
 				p.onClose != nil && !p.tabs[idx].disabled && p.tabs[idx].closable
 			if !validMiddle {
-				c.middleDownKey = ""
+				c.middleDown = tabMiddleDown{}
 			}
 		}
 		if p.overflow != TabOverflowScrollMenu {
@@ -548,7 +559,7 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		if st := c.menuState.Get(cx); st.open && (st.mode != p.overflow || !c.tabsOverflowReady(cx, &p)) {
 			c.setMenuOpen(false, 0)
 		}
-		if p.overflow == TabOverflowMenu || p.selected == "" {
+		if p.overflow == TabOverflowMenu {
 			c.lastReveal = tabsRevealKey{}
 			return nil
 		}
@@ -583,6 +594,10 @@ func newTabsComp(ic *core.InitContext, props core.ReadSource[tabsProps]) *tabsCo
 		return nil
 	})
 	return c
+}
+
+func (c *tabsComp) OnUnmount() {
+	c.middleDown = tabMiddleDown{}
 }
 
 func (c *tabsComp) isMenuOpen(rc core.ReadContext, p *tabsProps) bool {
@@ -783,13 +798,18 @@ func (c *tabsComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 	if ev.Modifiers == core.ModifierAlt {
 		return c.tryKeyReorder(cx, ev, &p, idx)
 	}
-	if ev.Modifiers != core.ModifierNone || ev.Key != core.KeyDelete {
+	if !isTabCloseKeyForOS(ev, runtime.GOOS) {
 		return false
 	}
 	if ev.Repeat {
 		return idx >= 0 && p.onClose != nil && !p.tabs[idx].disabled && p.tabs[idx].closable
 	}
 	return c.closeTabByIndex(cx, &p, idx)
+}
+
+func isTabCloseKeyForOS(ev core.KeyEvent, goos string) bool {
+	return ev.Modifiers == core.ModifierNone &&
+		(ev.Key == core.KeyDelete || (goos == "darwin" && ev.Key == core.KeyBackspace))
 }
 
 func (c *tabsComp) tryKeyReorder(cx *core.Cx, ev core.KeyEvent, p *tabsProps, idx int) bool {
@@ -995,7 +1015,7 @@ func (c *tabsComp) buildTabElement(
 
 	tabChildren := []core.Element{bodyWrap}
 	if closable {
-		tabChildren = append(tabChildren, c.buildCloseButton(cx, th, p, tab, tabDisabled))
+		tabChildren = append(tabChildren, c.buildCloseButton(cx, th, p, tab, tabDisabled, isSelected))
 	}
 	if indicatorEl != nil && ind.width == TabIndicatorFullWidth {
 		tabChildren = append(tabChildren, indicatorEl)
@@ -1042,19 +1062,26 @@ func (c *tabsComp) buildTabElement(
 }
 
 func (c *tabsComp) handleTabMiddleClick(cx *core.Cx, ev core.PointerEvent, refKey string) bool {
-	if (ev.Phase == core.PointerCancel || ev.Phase == core.PointerLeave) && c.middleDownKey == refKey {
-		c.middleDownKey = ""
+	matches := c.middleDown.active && c.middleDown.refKey == refKey &&
+		c.middleDown.pointerID == ev.PointerID && c.middleDown.pointerType == ev.Type
+	if (ev.Phase == core.PointerCancel || ev.Phase == core.PointerLeave) && matches {
+		c.middleDown = tabMiddleDown{}
 		return ev.Phase == core.PointerCancel
 	}
 	if ev.Button != core.PointerButtonMiddle {
 		return false
 	}
 	if ev.Phase == core.PointerDown {
-		c.middleDownKey = refKey
+		c.middleDown = tabMiddleDown{
+			active:      true,
+			refKey:      refKey,
+			pointerID:   ev.PointerID,
+			pointerType: ev.Type,
+		}
 		return true
 	}
-	if ev.Phase == core.PointerUp && c.middleDownKey == refKey {
-		c.middleDownKey = ""
+	if ev.Phase == core.PointerUp && matches {
+		c.middleDown = tabMiddleDown{}
 		p := c.props.Peek()
 		c.closeTabByIndex(cx, &p, tabIndexByRefKey(p.tabs, refKey))
 		return true
@@ -1068,6 +1095,7 @@ func (c *tabsComp) buildCloseButton(
 	p *tabsProps,
 	tab *tabProps,
 	tabDisabled bool,
+	isSelected bool,
 ) core.Element {
 	closeSB := core.NewStyle().
 		Width(18).Height(18).Shrink(0).
@@ -1081,6 +1109,9 @@ func (c *tabsComp) buildCloseButton(
 		closeSB.Cursor(core.CursorPointer)
 	}
 	var closeFlags core.PartStyleFlags
+	if isSelected {
+		closeFlags |= core.PartSelected
+	}
 	if tabDisabled {
 		closeFlags |= core.PartSkipHoverActive | core.PartSkipDisabled
 	}
@@ -1091,6 +1122,9 @@ func (c *tabsComp) buildCloseButton(
 		Focusable(false).
 		ExcludeFocus(true).
 		Style(closeSB.Build(), closePart)
+	if tab.id != "" {
+		btn.ID("close")
+	}
 	if !tabDisabled {
 		btn.OnClick(func(ecx *core.Cx) {
 			curP := c.props.Peek()
@@ -1100,7 +1134,11 @@ func (c *tabsComp) buildCloseButton(
 	sem := core.NewSemantics().
 		Role(core.RoleButton).
 		Label(readStrings(cx).closeTab(tab.title))
-	return core.WithSemantics(sem.Build(), btn)
+	out := core.WithSemantics(sem.Build(), btn)
+	if tab.id != "" {
+		out = core.WithScopeID(tab.id, out)
+	}
+	return out
 }
 
 func (c *tabsComp) buildOverflowButton(cx *core.Cx, m controlMetrics, p *tabsProps) core.Element {
@@ -1152,30 +1190,18 @@ type tabsOverflowMenuProps struct {
 }
 
 type tabsOverflowMenuComp struct {
-	props      core.ReadSource[tabsOverflowMenuProps]
-	scrollCtrl *core.ScrollController
-	itemRefs   map[string]*core.Ref
-	scrolled   bool
+	props       core.ReadSource[tabsOverflowMenuProps]
+	scrollCtrl  *core.ScrollController
+	selectedRef *core.Ref
+	scrolled    bool
 }
 
 func newTabsOverflowMenuComp(_ *core.InitContext, props core.ReadSource[tabsOverflowMenuProps]) *tabsOverflowMenuComp {
 	return &tabsOverflowMenuComp{
-		props:      props,
-		scrollCtrl: core.NewScrollController(),
-		itemRefs:   make(map[string]*core.Ref),
+		props:       props,
+		scrollCtrl:  core.NewScrollController(),
+		selectedRef: core.NewRef(),
 	}
-}
-
-func (m *tabsOverflowMenuComp) itemRefFor(cx *core.Cx, refKey string) *core.Ref {
-	if ref := m.itemRefs[refKey]; ref != nil {
-		return ref
-	}
-	if core.IsVerifyReadOnly(cx) {
-		return nil
-	}
-	ref := core.NewRef()
-	m.itemRefs[refKey] = ref
-	return ref
 }
 
 func (m *tabsOverflowMenuComp) OnMount(cx *core.Cx) {
@@ -1186,11 +1212,7 @@ func (m *tabsOverflowMenuComp) OnMount(cx *core.Cx) {
 	if p.mode != TabOverflowScrollMenu || p.selIdx < 0 || p.selIdx >= len(p.tabs) {
 		return
 	}
-	selRef := m.itemRefs[p.tabs[p.selIdx].refKey]
-	if selRef == nil {
-		return
-	}
-	if id := selRef.NodeID(); id.Valid() {
+	if id := m.selectedRef.NodeID(); id.Valid() {
 		m.scrollCtrl.ScrollToNode(cx, id, core.ScrollOptions{})
 		m.scrolled = true
 	}
@@ -1206,7 +1228,7 @@ func (m *tabsOverflowMenuComp) Build(cx *core.Cx) core.Element {
 			continue
 		}
 		tab := &p.tabs[idx]
-		items = append(items, m.buildMenuItem(cx, cm, p.mode, tab, idx == p.selIdx, p.onPick))
+		items = append(items, m.buildMenuItem(cm, p.mode, tab, idx == p.selIdx, p.onPick))
 	}
 	cardSB := core.NewStyle().
 		Column().MinWidth(160).Padding(4).Gap(2).
@@ -1229,7 +1251,6 @@ func (m *tabsOverflowMenuComp) Build(cx *core.Cx) core.Element {
 }
 
 func (m *tabsOverflowMenuComp) buildMenuItem(
-	cx *core.Cx,
 	cm controlMetrics,
 	mode TabOverflowMode,
 	tab *tabProps,
@@ -1259,10 +1280,12 @@ func (m *tabsOverflowMenuComp) buildMenuItem(
 	body = append(body, core.Text(tab.title).Style(btnTextTruncateStyle))
 	refKey := tab.refKey
 	item := core.Div(body...).
-		Ref(m.itemRefFor(cx, refKey)).
 		Disabled(tab.disabled).
 		Focusable(!tab.disabled).
 		Style(sb.Build())
+	if mode == TabOverflowScrollMenu && isSelected {
+		item.Ref(m.selectedRef)
+	}
 	if !tab.disabled && onPick != nil {
 		item.OnClick(func(ecx *core.Cx) { onPick(ecx, refKey) })
 	}

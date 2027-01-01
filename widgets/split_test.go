@@ -3,8 +3,10 @@ package widgets_test
 import (
 	"math"
 	"slices"
+	"strconv"
 	"testing"
 
+	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
 	"github.com/linuxsong/ambi/widgets"
@@ -579,7 +581,8 @@ func TestSplitViewDragDoubleClickCollapseAndSemantics(t *testing.T) {
 				return core.Column(
 					widgets.SplitView(
 						widgets.Pane(core.Text("L")).ID("ol").Size(120).MinSize(60).MaxSize(240).
-							Collapsible().Collapsed(closed.Get(cx)),
+							Collapsible().Collapsed(closed.Get(cx)).
+							OnCollapse(func(_ *core.Cx, value bool) { closed.Set(value) }),
 						widgets.Pane(core.Text("R")).ID("or").Flex(1).MinSize(80),
 					).Style(core.NewStyle().Width(306).Height(80).Build()).Element(),
 					widgets.SplitView(
@@ -1671,6 +1674,539 @@ func TestSplitViewR5ReopenDragInvalidation(t *testing.T) {
 		if len(leftResizes) != 0 || len(leftEnds) != 1 || !leftClosed.Peek() || leftSize.Peek() != 120 {
 			t.Fatalf("primary drift wrote values: resizes=%v ends=%v closed=%v size=%v",
 				leftResizes, leftEnds, leftClosed.Peek(), leftSize.Peek())
+		}
+	})
+}
+
+func splitR8Settle(t *testing.T, h *dev.Headless) {
+	t.Helper()
+	h.Settle()
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func splitR8DoubleClick(t *testing.T, h *dev.Headless, id string) {
+	t.Helper()
+	divider, ok := h.Find(id)
+	if !ok {
+		t.Fatalf("divider %q not found", id)
+	}
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerDown, Type: core.PointerMouse, Primary: true,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+		Clicks: 2, Position: divider.Bounds().Center(),
+	})
+	splitR8Settle(t, h)
+}
+
+func TestSplitViewR8ResetProjectionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a_fixed_fixed_capacity_projection", func(t *testing.T) {
+		t.Parallel()
+		leftSize, rightSize := core.NewState(float32(240)), core.NewState(float32(180))
+		leftClosed, rightClosed := core.NewState(true), core.NewState(true)
+		var leftEvents, rightEvents, ends []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8a-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+					Collapsed(leftClosed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, closed bool) { leftClosed.Set(closed) }).
+					OnResize(func(_ *core.Cx, value float32) {
+						leftEvents = append(leftEvents, value)
+						leftSize.Set(value)
+					}).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8a-r").Size(rightSize.Get(cx)).MinSize(40).Collapsible().
+					Collapsed(rightClosed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, closed bool) { rightClosed.Set(closed) }).
+					OnResize(func(_ *core.Cx, value float32) {
+						rightEvents = append(rightEvents, value)
+						rightSize.Set(value)
+					}),
+			).Style(core.NewStyle().Width(406).Height(80).Build()).Element()
+		}), dev.WithSize(450, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8a-l-divider")
+		if leftClosed.Peek() || rightClosed.Peek() || leftSize.Peek() != 240 || rightSize.Peek() != 160 {
+			t.Fatalf("reset = closed %v/%v sizes %v/%v, want false/false 240/160", leftClosed.Peek(), rightClosed.Peek(), leftSize.Peek(), rightSize.Peek())
+		}
+		if len(leftEvents) != 0 || !slices.Equal(rightEvents, []float32{160}) || !slices.Equal(ends, []float32{240}) {
+			t.Fatalf("reset callbacks left=%v right=%v ends=%v", leftEvents, rightEvents, ends)
+		}
+	})
+
+	t.Run("b_fixed_fixed_infeasible_rejected", func(t *testing.T) {
+		t.Parallel()
+		leftClosed, rightClosed := core.NewState(true), core.NewState(true)
+		var collapses []bool
+		var ends []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8b-l").Size(100).MinSize(60).Collapsible().
+					Collapsed(leftClosed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, closed bool) {
+						collapses = append(collapses, closed)
+						leftClosed.Set(closed)
+					}).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8b-r").Size(100).MinSize(50).Collapsible().
+					Collapsed(rightClosed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, closed bool) { rightClosed.Set(closed) }),
+			).Style(core.NewStyle().Width(106).Height(80).Build()).Element()
+		}), dev.WithSize(140, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8b-l-divider")
+		if !leftClosed.Peek() || !rightClosed.Peek() || len(collapses) != 0 || len(ends) != 0 {
+			t.Fatalf("infeasible reset committed: closed=%v/%v collapses=%v ends=%v", leftClosed.Peek(), rightClosed.Peek(), collapses, ends)
+		}
+	})
+
+	t.Run("c1_fixed_flex_infeasible_rejected", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(true)
+		var events []string
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8c1-l").Size(100).MinSize(60).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) {
+						events = append(events, "collapse")
+						closed.Set(value)
+					}).
+					OnResizeEnd(func(_ *core.Cx, value float32) { events = append(events, "end") }),
+				widgets.Pane(core.Text("R")).ID("r8c1-r").Flex(1).MinSize(380),
+			).Style(core.NewStyle().Width(406).Height(80).Build()).Element()
+		}), dev.WithSize(450, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8c1-l-divider")
+		if !closed.Peek() || len(events) != 0 {
+			t.Fatalf("infeasible Fixed+Flex reset committed: closed=%v events=%v", closed.Peek(), events)
+		}
+	})
+
+	t.Run("c2_single_flex_reset_preserves_weight", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(true)
+		weight := core.NewState(float32(7))
+		var resizes, ends []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8c2-l").Size(120).MinSize(60).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) { closed.Set(value) }).
+					OnResize(func(_ *core.Cx, value float32) { resizes = append(resizes, value) }).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8c2-r").Flex(weight.Get(cx)).MinSize(40).
+					OnResize(func(_ *core.Cx, value float32) { weight.Set(value) }),
+			).Style(core.NewStyle().Width(406).Height(80).Build()).Element()
+		}), dev.WithSize(450, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8c2-l-divider")
+		if closed.Peek() || weight.Peek() != 7 || len(resizes) != 0 || len(ends) != 0 {
+			t.Fatalf("single-Flex reset polluted callbacks: closed=%v weight=%v resizes=%v ends=%v", closed.Peek(), weight.Peek(), resizes, ends)
+		}
+	})
+
+	t.Run("c3_range_and_positive_flex_weight", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(true)
+		leftSize := core.NewState(float32(120))
+		weight := core.NewState(float32(1))
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8c3-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) { closed.Set(value) }).
+					OnResize(func(_ *core.Cx, value float32) { leftSize.Set(value) }),
+				widgets.Pane(core.Text("R")).ID("r8c3-r").Flex(weight.Get(cx)).MinSize(100).
+					OnResize(func(_ *core.Cx, value float32) { weight.Set(value) }),
+			).Style(core.NewStyle().Width(400).Height(80).Build()).Element()
+		}), dev.WithSize(440, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		divider, _ := h.Find("r8c3-l-divider")
+		if lo, hi, ok := divider.Range(); !ok || lo != 0 || math.Abs(hi-294) > 1 {
+			t.Fatalf("collapsed Range=(%v,%v,%v), want (0,294,true)", lo, hi, ok)
+		}
+		splitR8DoubleClick(t, h, "r8c3-l-divider")
+		if closed.Peek() || leftSize.Peek() != 120 || weight.Peek() != 1 {
+			t.Fatalf("reset closed=%v size=%v weight=%v, want false/120/1", closed.Peek(), leftSize.Peek(), weight.Peek())
+		}
+		closed.Set(true)
+		splitR8Settle(t, h)
+		if !h.PerformAction("r8c3-l-divider", "set_value", "10000") {
+			t.Fatal("collapsed set_value failed")
+		}
+		splitR8Settle(t, h)
+		if closed.Peek() || leftSize.Peek() != 294 || weight.Peek() != 1 {
+			t.Fatalf("Range/operation mismatch: closed=%v size=%v weight=%v, want false/294/1", closed.Peek(), leftSize.Peek(), weight.Peek())
+		}
+	})
+
+	t.Run("d_finite_neighbor_max_does_not_reject", func(t *testing.T) {
+		t.Parallel()
+		leftSize := core.NewState(float32(100))
+		var ends []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8d-l").Size(leftSize.Get(cx)).MinSize(50).MaxSize(120).
+					OnResize(func(_ *core.Cx, value float32) { leftSize.Set(value) }).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8d-r").Size(100).MinSize(50).MaxSize(100),
+				widgets.Pane(core.Text("F")).ID("r8d-f").Flex(1),
+			).Style(core.NewStyle().Width(506).Height(80).Build()).Element()
+		}), dev.WithSize(550, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		divider, _ := h.Find("r8d-l-divider")
+		if lo, hi, ok := divider.Range(); !ok || lo != 100 || hi != 120 {
+			t.Fatalf("finite-Max Range=(%v,%v,%v), want (100,120,true)", lo, hi, ok)
+		}
+		h.Focus(divider.NodeID())
+		h.Press(core.KeyRight)
+		splitR8Settle(t, h)
+		if leftSize.Peek() != 110 || !slices.Equal(ends, []float32{110}) {
+			t.Fatalf("finite-Max adjustment size=%v ends=%v, want 110/[110]", leftSize.Peek(), ends)
+		}
+	})
+
+	t.Run("e_f_flex_flex_reset_restores_initial_weights", func(t *testing.T) {
+		t.Parallel()
+		for _, initial := range [][2]float32{{1, 3}, {2, 1}} {
+			t.Run(strconv.FormatFloat(float64(initial[0]), 'g', -1, 32)+"_"+strconv.FormatFloat(float64(initial[1]), 'g', -1, 32), func(t *testing.T) {
+				t.Parallel()
+				leftWeight, rightWeight := core.NewState(initial[0]), core.NewState(initial[1])
+				var ends []float32
+				h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+					return widgets.SplitView(
+						widgets.Pane(core.Text("L")).ID("r8ef-l").Flex(leftWeight.Get(cx)).
+							OnResize(func(_ *core.Cx, value float32) { leftWeight.Set(value) }),
+						widgets.Pane(core.Text("R")).ID("r8ef-r").Flex(rightWeight.Get(cx)).
+							OnResize(func(_ *core.Cx, value float32) { rightWeight.Set(value) }).
+							OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+					).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+				}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+				defer h.Close()
+				splitR8Settle(t, h)
+				h.Press(core.KeyTab)
+				h.Press(core.KeyEnd)
+				splitR8Settle(t, h)
+				ends = nil
+				splitR8DoubleClick(t, h, "r8ef-l-divider")
+				if leftWeight.Peek() != initial[0] || rightWeight.Peek() != initial[1] || len(ends) != 1 {
+					t.Fatalf("Flex reset weights=%v/%v ends=%v, want %v/%v and one End", leftWeight.Peek(), rightWeight.Peek(), ends, initial[0], initial[1])
+				}
+			})
+		}
+	})
+
+	t.Run("g_multi_flex_reset_uses_initial_neighbor_weight", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(true)
+		neighborWeight, otherWeight := core.NewState(float32(1)), core.NewState(float32(1))
+		var neighborEvents []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8g-l").Size(120).MinSize(60).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) { closed.Set(value) }),
+				widgets.Pane(core.Text("N")).ID("r8g-n").Flex(neighborWeight.Get(cx)).MinSize(40).
+					OnResize(func(_ *core.Cx, value float32) {
+						neighborEvents = append(neighborEvents, value)
+						neighborWeight.Set(value)
+					}),
+				widgets.Pane(core.Text("O")).ID("r8g-o").Flex(otherWeight.Get(cx)),
+			).Style(core.NewStyle().Width(412).Height(80).Build()).Element()
+		}), dev.WithSize(450, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		neighborWeight.Set(5)
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8g-l-divider")
+		if closed.Peek() || neighborWeight.Peek() != 1 || !slices.Equal(neighborEvents, []float32{1}) {
+			t.Fatalf("multi-Flex reset closed=%v weight=%v events=%v, want false/1/[1]", closed.Peek(), neighborWeight.Peek(), neighborEvents)
+		}
+	})
+}
+
+func TestSplitViewR8DragRecoveryAndCallbackContracts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("d21_only_primary_changed_emits_pair_end", func(t *testing.T) {
+		t.Parallel()
+		leftSize := core.NewState(float32(100))
+		var leftResizes, rightResizes, leftEnds, rightEnds []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8d21-l").Size(leftSize.Get(cx)).
+					OnResize(func(_ *core.Cx, value float32) {
+						leftResizes = append(leftResizes, value)
+						leftSize.Set(value)
+					}).
+					OnResizeEnd(func(_ *core.Cx, value float32) { leftEnds = append(leftEnds, value) }),
+				widgets.Pane(core.Text("R")).ID("r8d21-r").Size(100).
+					OnResize(func(_ *core.Cx, value float32) { rightResizes = append(rightResizes, value) }).
+					OnResizeEnd(func(_ *core.Cx, value float32) { rightEnds = append(rightEnds, value) }),
+			).Style(core.NewStyle().Width(206).Height(80).Build()).Element()
+		}), dev.WithSize(250, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		leftSize.Set(120)
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8d21-l-divider")
+		if !slices.Equal(leftResizes, []float32{100}) || len(rightResizes) != 0 ||
+			!slices.Equal(leftEnds, []float32{100}) || !slices.Equal(rightEnds, []float32{100}) {
+			t.Fatalf("primary-only reset resize=%v/%v ends=%v/%v", leftResizes, rightResizes, leftEnds, rightEnds)
+		}
+	})
+
+	t.Run("r4_reopen_drag_large_then_back_restores_neighbor", func(t *testing.T) {
+		t.Parallel()
+		leftClosed := core.NewState(true)
+		leftSize, middleSize := core.NewState(float32(100)), core.NewState(float32(100))
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8r4-l").Key("r8r4-l").Size(leftSize.Get(cx)).MinSize(60).Collapsible().
+					Collapsed(leftClosed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) { leftClosed.Set(value) }).
+					OnResize(func(_ *core.Cx, value float32) { leftSize.Set(value) }),
+				widgets.Pane(core.Text("M")).ID("r8r4-m").Key("r8r4-m").Size(middleSize.Get(cx)).MinSize(40).
+					OnResize(func(_ *core.Cx, value float32) { middleSize.Set(value) }),
+				widgets.Pane(core.Text("R")).ID("r8r4-r").Key("r8r4-r").Flex(1).MinSize(0),
+			).Style(core.NewStyle().Width(406).Height(80).Build()).Element()
+		}), dev.WithSize(450, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		divider, _ := h.Find("r8r4-l-divider")
+		point := divider.Bounds().Center()
+		h.SendPointer(splitDragEvent(core.PointerDown, point))
+		h.SendPointer(splitDragEvent(core.PointerMove, core.Point{X: point.X + 320, Y: point.Y}))
+		splitR8Settle(t, h)
+		if leftSize.Peek() != 320 || middleSize.Peek() != 74 {
+			t.Fatalf("large reopen sizes=%v/%v, want 320/74", leftSize.Peek(), middleSize.Peek())
+		}
+		h.SendPointer(splitDragEvent(core.PointerMove, core.Point{X: point.X + 80, Y: point.Y}))
+		h.SendPointer(splitDragEvent(core.PointerUp, core.Point{X: point.X + 80, Y: point.Y}))
+		splitR8Settle(t, h)
+		if leftClosed.Peek() || leftSize.Peek() != 80 || middleSize.Peek() != 100 {
+			t.Fatalf("drag back closed=%v sizes=%v/%v, want false/80/100", leftClosed.Peek(), leftSize.Peek(), middleSize.Peek())
+		}
+	})
+
+	t.Run("d22_expanded_native_noop_has_no_end", func(t *testing.T) {
+		t.Parallel()
+		var ends []float32
+		h := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8noop-l").Size(120).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8noop-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element(),
+			dev.WithSize(350, 120), dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		splitR8Settle(t, h)
+		splitR8DoubleClick(t, h, "r8noop-l-divider")
+		if len(ends) != 0 {
+			t.Fatalf("native no-op double-click Ends=%v, want none", ends)
+		}
+	})
+
+	t.Run("d23_collapsed_home_and_shrink_have_no_end", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(true)
+		var ends []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8d23-l").Size(100).MinSize(0).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) { closed.Set(value) }).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8d23-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+		}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		h.Press(core.KeyTab)
+		h.Press(core.KeyHome)
+		h.Press(core.KeyLeft)
+		if !h.PerformAction("r8d23-l-divider", "decrement", "") {
+			t.Fatal("collapsed decrement failed")
+		}
+		splitR8Settle(t, h)
+		if !closed.Peek() || len(ends) != 0 {
+			t.Fatalf("collapsed shrink closed=%v ends=%v, want true/none", closed.Peek(), ends)
+		}
+	})
+
+	t.Run("p1_s3_infeasible_expanded_adjustment_rejected", func(t *testing.T) {
+		t.Parallel()
+		var resizes, ends []float32
+		h := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8s3-l").Size(80).MinSize(80).
+					OnResize(func(_ *core.Cx, value float32) { resizes = append(resizes, value) }).
+					OnResizeEnd(func(_ *core.Cx, value float32) { ends = append(ends, value) }),
+				widgets.Pane(core.Text("R")).ID("r8s3-r").Size(80).MinSize(80),
+			).Style(core.NewStyle().Width(100).Height(80).Build()).Element(),
+			dev.WithSize(140, 120), dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		splitR8Settle(t, h)
+		h.Press(core.KeyTab)
+		h.Press(core.KeyRight)
+		if h.PerformAction("r8s3-l-divider", "set_value", "90") {
+			splitR8Settle(t, h)
+		}
+		if len(resizes) != 0 || len(ends) != 0 {
+			t.Fatalf("infeasible adjustment resizes=%v ends=%v, want none", resizes, ends)
+		}
+	})
+
+	t.Run("min_zero_negative_target_zero_hold_positive_reopen", func(t *testing.T) {
+		t.Parallel()
+		closed := core.NewState(false)
+		size := core.NewState(float32(100))
+		var collapses []bool
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8zero-l").Size(size.Get(cx)).MinSize(0).Collapsible().
+					Collapsed(closed.Get(cx)).
+					OnCollapse(func(_ *core.Cx, value bool) {
+						collapses = append(collapses, value)
+						closed.Set(value)
+					}).
+					OnResize(func(_ *core.Cx, value float32) { size.Set(value) }),
+				widgets.Pane(core.Text("R")).ID("r8zero-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+		}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		if !h.PerformAction("r8zero-l-divider", "set_value", "-1") {
+			t.Fatal("negative set_value failed")
+		}
+		splitR8Settle(t, h)
+		if !closed.Peek() || size.Peek() != 100 {
+			t.Fatalf("negative target closed=%v size=%v, want true/100", closed.Peek(), size.Peek())
+		}
+		if !h.PerformAction("r8zero-l-divider", "set_value", "0") {
+			t.Fatal("zero set_value failed")
+		}
+		splitR8Settle(t, h)
+		if !closed.Peek() || !slices.Equal(collapses, []bool{true}) {
+			t.Fatalf("zero target closed=%v collapses=%v, want true/[true]", closed.Peek(), collapses)
+		}
+		if !h.PerformAction("r8zero-l-divider", "set_value", "1") {
+			t.Fatal("positive set_value failed")
+		}
+		splitR8Settle(t, h)
+		if closed.Peek() || size.Peek() != 1 || !slices.Equal(collapses, []bool{true, false}) {
+			t.Fatalf("positive target closed=%v size=%v collapses=%v", closed.Peek(), size.Peek(), collapses)
+		}
+	})
+}
+
+func TestSplitViewR8MemoryAndAgentClosure(t *testing.T) {
+	t.Parallel()
+
+	t.Run("p1_s2_last_positive_weight_delayed_zero", func(t *testing.T) {
+		t.Parallel()
+		accept := core.NewState(false)
+		rightWeight := core.NewState(float32(0))
+		var rightEvents []float32
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8s2-l").Key("r8s2-l").Flex(1),
+				widgets.Pane(core.Text("R")).ID("r8s2-r").Key("r8s2-r").Flex(rightWeight.Get(cx)).
+					OnResize(func(_ *core.Cx, value float32) {
+						rightEvents = append(rightEvents, value)
+						if accept.Peek() {
+							rightWeight.Set(value)
+						}
+					}),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+		}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		h.Press(core.KeyTab)
+		h.Press(core.KeyHome)
+		splitR8Settle(t, h)
+		left, _ := h.Find("r8s2-l")
+		if rightWeight.Peek() != 0 || len(rightEvents) != 1 || left.Bounds().Width <= 0 {
+			t.Fatalf("rejected controlled reopen prematurely cleared weight: right=%v events=%v leftWidth=%v", rightWeight.Peek(), rightEvents, left.Bounds().Width)
+		}
+		accept.Set(true)
+		h.Press(core.KeyHome)
+		splitR8Settle(t, h)
+		left, _ = h.Find("r8s2-l")
+		if rightWeight.Peek() <= 0 || math.Abs(float64(left.Bounds().Width)) > 1 {
+			t.Fatalf("accepted controlled positive weight did not release delayed zero: right=%v leftWidth=%v events=%v", rightWeight.Peek(), left.Bounds().Width, rightEvents)
+		}
+	})
+
+	t.Run("p1_s5_uncontrolled_collapsed_initial_locked", func(t *testing.T) {
+		t.Parallel()
+		declaredClosed := core.NewState(true)
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8s5-l").Key("r8s5-l").Size(100).Collapsible().
+					Collapsed(declaredClosed.Get(cx)),
+				widgets.Pane(core.Text("R")).ID("r8s5-r").Key("r8s5-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+		}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		splitR8Settle(t, h)
+		left, _ := h.Find("r8s5-l")
+		if left.Bounds().Width != 0 {
+			t.Fatalf("initial collapsed width=%v, want 0", left.Bounds().Width)
+		}
+		declaredClosed.Set(false)
+		splitR8Settle(t, h)
+		left, _ = h.Find("r8s5-l")
+		if left.Bounds().Width != 0 {
+			t.Fatalf("uncontrolled collapsed initial drifted after rebuild: width=%v", left.Bounds().Width)
+		}
+	})
+
+	t.Run("agent_set_value_incremental_oracle", func(t *testing.T) {
+		t.Parallel()
+		size := core.NewState(float32(120))
+		var events []string
+		h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("r8agent-l").Size(size.Get(cx)).MinSize(60).
+					OnResize(func(_ *core.Cx, value float32) {
+						events = append(events, "resize")
+						size.Set(value)
+					}).
+					OnResizeEnd(func(_ *core.Cx, value float32) { events = append(events, "end") }),
+				widgets.Pane(core.Text("R")).ID("r8agent-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element()
+		}), dev.WithSize(350, 120), dev.WithVerifyIncremental(true))
+		defer h.Close()
+		h.App().SetAgentCapability(core.Mutate)
+		client := h.Agent()
+		defer client.Close()
+		if _, err := client.Hello(agent.HelloParams{Client: "split-r8", Capabilities: []string{agent.CapRead, agent.CapInteract, agent.CapMutate}}); err != nil {
+			t.Fatalf("Agent Hello: %v", err)
+		}
+		observed, err := client.Observe(agent.ObserveParams{})
+		if err != nil {
+			t.Fatalf("Agent Observe: %v", err)
+		}
+		result, err := client.Act(agent.ActParams{Rev: observed.Rev, Target: "r8agent-l-divider", Op: agent.OpSetValue, Value: []byte(`"140"`)})
+		if err != nil || !result.OK {
+			t.Fatalf("Agent Act=(%+v,%v)", result, err)
+		}
+		splitR8Settle(t, h)
+		if size.Peek() != 140 || !slices.Equal(events, []string{"resize", "end"}) {
+			t.Fatalf("Agent set_value size=%v events=%v", size.Peek(), events)
 		}
 	})
 }

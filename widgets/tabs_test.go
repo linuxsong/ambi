@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/linuxsong/ambi/agent"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
 	"github.com/linuxsong/ambi/widgets"
@@ -1689,4 +1690,350 @@ func (p *panelCounterComp) Build(cx *core.Cx) core.Element {
 	return widgets.Button(label).ID("panel-inc").OnClick(func(*core.Cx) {
 		p.count.Set(p.count.Peek() + 1)
 	}).Element()
+}
+
+func TestTabsR8CloseSemanticIDsAndAgentAct(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		tabID    string
+		scope    string
+		nested   bool
+		overflow widgets.TabOverflowMode
+		wantTab  string
+		want     string
+	}{
+		{name: "no_scope", tabID: "tab-a", wantTab: "tab-a", want: "tab-a/close"},
+		{name: "tabs_scope", tabID: "tab-a", scope: "tabs", wantTab: "tabs/tab-a", want: "tabs/tab-a/close"},
+		{name: "nested_scope", tabID: "tab-a", scope: "inner", nested: true, wantTab: "outer/inner/tab-a", want: "outer/inner/tab-a/close"},
+		{name: "escaped_id", tabID: "tab/a%b", wantTab: "tab%2Fa%25b", want: "tab%2Fa%25b/close"},
+		{name: "overflow_row", tabID: "tab-a", scope: "tabs", overflow: widgets.TabOverflowMenu, wantTab: "tabs/tab-a", want: "tabs/tab-a/close"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var closed []string
+			el := core.Func(func(*core.Cx) core.Element {
+				tb := widgets.Tabs("a").ScopeID(tc.scope).Overflow(tc.overflow).
+					Style(core.NewStyle().Width(180).Build()).
+					OnClose(func(_ *core.Cx, key string) { closed = append(closed, key) })
+				tb.Add(widgets.Tab("a", "Alpha").ID(tc.tabID))
+				if tc.overflow == widgets.TabOverflowMenu {
+					for _, key := range []string{"b", "c", "d"} {
+						tb.Add(widgets.Tab(key, "LongTab-"+key).ID("overflow-" + key))
+					}
+				}
+				return tb.Element()
+			})
+			if tc.nested {
+				el = core.WithScopeID("outer", el)
+			}
+			h := dev.NewHeadless(el, dev.WithSize(240, 120), dev.WithVerifyIncremental(true))
+			defer h.Close()
+			tabsR8Settle(t, h)
+			tab, ok := h.Find(tc.wantTab)
+			if !ok || tab.Role() != core.RoleTab {
+				t.Fatalf("tab %q not found: %+v, %v", tc.wantTab, tab, ok)
+			}
+			closeNode, ok := h.Find(tc.want)
+			if !ok || closeNode.Role() != core.RoleButton {
+				t.Fatalf("close %q not found: %+v, %v", tc.want, closeNode, ok)
+			}
+			h.App().SetAgentCapability(core.Mutate)
+			client := h.Agent()
+			defer client.Close()
+			if _, err := client.Hello(agent.HelloParams{Client: "tabs-r8", Capabilities: []string{agent.CapMutate}}); err != nil {
+				t.Fatalf("Hello: %v", err)
+			}
+			obs, err := client.Observe(agent.ObserveParams{})
+			if err != nil {
+				t.Fatalf("Observe: %v", err)
+			}
+			res, err := client.Act(agent.ActParams{Rev: obs.Rev, Target: tc.want, Op: agent.OpActivate})
+			if err != nil || !res.OK || !slices.Equal(closed, []string{"a"}) {
+				t.Fatalf("Act(%q) = (%+v, %v), closed=%v", tc.want, res, err, closed)
+			}
+			tabsR8Settle(t, h)
+		})
+	}
+
+	t.Run("anonymous_tabs_stay_anonymous", func(t *testing.T) {
+		t.Parallel()
+		h := dev.NewHeadless(
+			widgets.Tabs("").OnClose(func(*core.Cx, string) {}).Add(
+				widgets.Tab("", "Empty"),
+				widgets.Tab("named-key", "Named").ID("named-id"),
+			).Element(),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		tabsR8Settle(t, h)
+		var anonymousTab, anonymousClose int
+		tabsR8WalkSem(h.SemanticTree().Root(), func(n core.SemNode) {
+			if n.Label() == "Empty" && n.Role() == core.RoleTab {
+				anonymousTab++
+				if n.ID() != "" {
+					t.Fatalf("anonymous tab inherited key ID %q", n.ID())
+				}
+			}
+			if n.Label() == "Close Empty" && n.Role() == core.RoleButton {
+				anonymousClose++
+				if n.ID() != "" {
+					t.Fatalf("anonymous close inherited key ID %q", n.ID())
+				}
+			}
+		})
+		if anonymousTab != 1 || anonymousClose != 1 {
+			t.Fatalf("anonymous tab/close count = %d/%d", anonymousTab, anonymousClose)
+		}
+		if _, ok := h.Find("named-id/close"); !ok {
+			t.Fatal("explicit sibling close ID missing")
+		}
+	})
+}
+
+func TestTabsR8CloseIDSurvivesRekeyReorderAndDelete(t *testing.T) {
+	t.Parallel()
+
+	order := core.NewState("a,b")
+	tabAID := core.NewState("a-1")
+	var closed []string
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		tb := widgets.Tabs("a").OnClose(func(_ *core.Cx, key string) {
+			closed = append(closed, key)
+			keys := strings.Split(order.Peek(), ",")
+			if idx := slices.Index(keys, key); idx >= 0 {
+				order.Set(strings.Join(slices.Delete(keys, idx, idx+1), ","))
+			}
+		})
+		for key := range strings.SplitSeq(order.Get(cx), ",") {
+			id := "b"
+			if key == "a" {
+				id = tabAID.Get(cx)
+			}
+			tb.Add(widgets.Tab(key, strings.ToUpper(key)).ID(id))
+		}
+		return tb.Element()
+	}), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	tabsR8Settle(t, h)
+	before, _ := h.Find("a-1")
+	tabAID.Set("a-2")
+	tabsR8Settle(t, h)
+	after, ok := h.Find("a-2")
+	if !ok || before.NodeID() != after.NodeID() {
+		t.Fatalf("same key changed ID remounted tab: before=%v after=%v", before.NodeID(), after.NodeID())
+	}
+	if _, ok := h.Find("a-1/close"); ok {
+		t.Fatal("stale close ID survived tab ID change")
+	}
+	if _, ok := h.Find("a-2/close"); !ok {
+		t.Fatal("updated close ID missing")
+	}
+	order.Set("b,a")
+	tabsR8Settle(t, h)
+	reordered, _ := h.Find("a-2")
+	if reordered.NodeID() != after.NodeID() {
+		t.Fatal("reorder remounted stable tab key")
+	}
+	h.App().SetAgentCapability(core.Mutate)
+	client := h.Agent()
+	defer client.Close()
+	if _, err := client.Hello(agent.HelloParams{Client: "tabs-r8", Capabilities: []string{agent.CapMutate}}); err != nil {
+		t.Fatalf("Hello: %v", err)
+	}
+	obs, err := client.Observe(agent.ObserveParams{})
+	if err != nil {
+		t.Fatalf("Observe: %v", err)
+	}
+	res, err := client.Act(agent.ActParams{Rev: obs.Rev, Target: "a-2/close", Op: agent.OpActivate})
+	if err != nil || !res.OK {
+		t.Fatalf("Act close = (%+v, %v)", res, err)
+	}
+	tabsR8Settle(t, h)
+	if !slices.Equal(closed, []string{"a"}) || order.Peek() != "b" {
+		t.Fatalf("close/delete = %v, order=%q", closed, order.Peek())
+	}
+	if _, ok := h.Find("a-2/close"); ok {
+		t.Fatal("deleted tab close ID remains")
+	}
+	if _, ok := h.Find("b/close"); !ok {
+		t.Fatal("surviving tab close ID missing")
+	}
+}
+
+func TestTabsR8EmptyKeyMiddleClickAndReveal(t *testing.T) {
+	t.Parallel()
+
+	var closed []string
+	h := dev.NewHeadless(core.Func(func(*core.Cx) core.Element {
+		tb := widgets.Tabs("").Style(core.NewStyle().Width(180).Build()).
+			OnClose(func(_ *core.Cx, key string) { closed = append(closed, key) })
+		for i := range 8 {
+			key := fmt.Sprintf("t%d", i)
+			tb.Add(widgets.Tab(key, "LongTab-"+key).ID("empty-reveal-" + key))
+		}
+		tb.Add(widgets.Tab("", "Empty").ID("empty-reveal-selected"))
+		return tb.Element()
+	}), dev.WithSize(220, 100), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	tabsR8Settle(t, h)
+	if !tabsR8HitNode(h, "empty-reveal-selected", 180, 16) {
+		t.Fatal("selected empty-key tab was not revealed")
+	}
+	tab, _ := h.Find("empty-reveal-selected")
+	pt := core.Point{X: tab.Bounds().X + 8, Y: tab.Bounds().Y + 8}
+	if !tab.Bounds().Contains(pt) {
+		t.Fatalf("invalid empty tab bounds %+v", tab.Bounds())
+	}
+	for x := float32(2); x < 180; x += 2 {
+		if id, ok := h.HitTest(core.Point{X: x, Y: 16}); ok && id == tab.NodeID() {
+			pt = core.Point{X: x, Y: 16}
+			break
+		}
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, Button: core.PointerButtonMiddle, Position: pt})
+	tabsR8Settle(t, h)
+	if len(closed) != 0 {
+		t.Fatalf("empty key PointerUp without Down closed %v", closed)
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, Button: core.PointerButtonMiddle, Buttons: core.PointerButtonsMiddle, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, Button: core.PointerButtonMiddle, Position: pt})
+	tabsR8Settle(t, h)
+	if !slices.Equal(closed, []string{""}) {
+		t.Fatalf("valid empty-key middle click closed %v, want one empty key", closed)
+	}
+}
+
+func TestTabsR8CloseSelectedStyle(t *testing.T) {
+	t.Parallel()
+
+	h := dev.NewHeadless(
+		widgets.Tabs("a").OnClose(func(*core.Cx, string) {}).
+			TabCloseStyle(core.PartStyle{Selected: core.NewStyle().Background(core.ColorDanger).Build()}).
+			Add(widgets.Tab("a", "A").ID("style-a"), widgets.Tab("b", "B").ID("style-b")).Element(),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+	tabsR8Settle(t, h)
+	selected, err := dev.InspectPath(h, "style-a/close")
+	if err != nil {
+		t.Fatalf("Inspect selected close: %v", err)
+	}
+	unselected, err := dev.InspectPath(h, "style-b/close")
+	if err != nil {
+		t.Fatalf("Inspect unselected close: %v", err)
+	}
+	var danger core.ResolvedColor
+	h.Run(func(app *core.App) { danger = core.ColorDanger.Resolve(app.Theme()) })
+	if selected.Style.Background != danger || unselected.Style.Background == danger {
+		t.Fatalf("close selected style: selected=%+v unselected=%+v danger=%+v", selected.Style.Background, unselected.Style.Background, danger)
+	}
+}
+
+func TestTabsR8ScrollMenuSelectedRefTracksDynamicItems(t *testing.T) {
+	t.Parallel()
+
+	selected := core.NewState("t18")
+	reversed := core.NewState(false)
+	h := dev.NewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		tb := widgets.Tabs(selected.Get(cx)).Overflow(widgets.TabOverflowScrollMenu).
+			Style(core.NewStyle().Width(180).Build())
+		for i := range 20 {
+			idx := i
+			if reversed.Get(cx) {
+				idx = 19 - i
+			}
+			key := fmt.Sprintf("t%d", idx)
+			tb.Add(widgets.Tab(key, "DynamicItem-"+key).ID("dynamic-" + key))
+		}
+		return tb.Element()
+	}), dev.WithSize(220, 420), dev.WithVerifyIncremental(true))
+	defer h.Close()
+	tabsR8Settle(t, h)
+	openMenu := func() core.SemNode {
+		t.Helper()
+		trigger := tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool {
+			return n.Role() == core.RoleButton && n.Label() == "All tabs"
+		})
+		if !trigger.Valid() {
+			t.Fatal("All tabs trigger not found")
+		}
+		h.ClickAt(trigger.Bounds().Center())
+		tabsR8Settle(t, h)
+		return tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool { return n.Role() == core.RoleMenu })
+	}
+	assertSelectedVisible := func(label string) {
+		t.Helper()
+		menu := openMenu()
+		target := tabsR8FindSem(h.SemanticTree().Root(), func(n core.SemNode) bool {
+			return n.Role() == core.RoleMenuItemCheckbox && n.Label() == label
+		})
+		if !menu.Valid() || !target.Valid() || !tabsR8SemNodeVisible(h, menu, target) {
+			t.Fatalf("selected dynamic item %q not visible: menu=%v target=%v", label, menu.Valid(), target.Valid())
+		}
+		h.Press(core.KeyEscape)
+		tabsR8Settle(t, h)
+	}
+	assertSelectedVisible("DynamicItem-t18")
+	selected.Set("t1")
+	reversed.Set(true)
+	tabsR8Settle(t, h)
+	assertSelectedVisible("DynamicItem-t1")
+}
+
+func tabsR8Settle(t *testing.T, h *dev.Headless) {
+	t.Helper()
+	h.Settle()
+	if err := h.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental: %v", err)
+	}
+}
+
+func tabsR8WalkSem(n core.SemNode, visit func(core.SemNode)) {
+	visit(n)
+	for i := range n.ChildCount() {
+		tabsR8WalkSem(n.Child(i), visit)
+	}
+}
+
+func tabsR8FindSem(root core.SemNode, match func(core.SemNode) bool) core.SemNode {
+	if match(root) {
+		return root
+	}
+	for i := range root.ChildCount() {
+		if found := tabsR8FindSem(root.Child(i), match); found.Valid() {
+			return found
+		}
+	}
+	return core.SemNode{}
+}
+
+func tabsR8HitNode(h *dev.Headless, id string, width, y float32) bool {
+	n, ok := h.Find(id)
+	if !ok {
+		return false
+	}
+	for x := float32(2); x < width; x += 2 {
+		if hit, ok := h.HitTest(core.Point{X: x, Y: y}); ok && hit == n.NodeID() {
+			return true
+		}
+	}
+	return false
+}
+
+func tabsR8SemNodeVisible(h *dev.Headless, viewport, target core.SemNode) bool {
+	ids := make(map[core.NodeID]struct{})
+	tabsR8WalkSem(target, func(n core.SemNode) { ids[n.NodeID()] = struct{}{} })
+	bounds := viewport.Bounds()
+	for y := bounds.Y + 2; y < bounds.Y+bounds.Height-2; y += 2 {
+		id, ok := h.HitTest(core.Point{X: bounds.X + bounds.Width/2, Y: y})
+		if !ok {
+			continue
+		}
+		if _, ok := ids[id]; ok {
+			return true
+		}
+	}
+	return false
 }

@@ -3,6 +3,7 @@ package core
 import (
 	"errors"
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -1347,13 +1348,23 @@ func clampAndSnapSelection(s string, sel TextSelection) TextSelection {
 	return snapSelectionToGraphemes(s, sel)
 }
 
+const secureMaskBullet = "\u2022"
+
+// lineBreakEntry maps one replaced span of a single-line document to its
+// displayed replacement.
 type lineBreakEntry struct {
 	origOff int
 	projOff int
 	origLen int
+	projLen int
 }
 
-func projectSingleLine(s string) (proj string, breakMap []lineBreakEntry) {
+// projectSingleLine returns the displayed form of s. An obscured document shows
+// one bullet per grapheme cluster; a plain one only replaces line breaks.
+func projectSingleLine(s string, obscured bool) (proj string, breakMap []lineBreakEntry) {
+	if obscured {
+		return projectObscured(s)
+	}
 	first := -1
 	for i, r := range s {
 		if text.IsLineBreak(r) {
@@ -1382,6 +1393,7 @@ func projectSingleLine(s string) (proj string, breakMap []lineBreakEntry) {
 			origOff: i,
 			projOff: b.Len(),
 			origLen: origLen,
+			projLen: 1,
 		})
 		b.WriteByte(singleLineBreakSentinel)
 		i += origLen
@@ -1389,30 +1401,55 @@ func projectSingleLine(s string) (proj string, breakMap []lineBreakEntry) {
 	return b.String(), breakMap
 }
 
-func origToProjOffset(orig int, breakMap []lineBreakEntry) int {
-	delta := 0
-	for _, e := range breakMap {
-		if orig < e.origOff {
-			break
-		}
-		if orig < e.origOff+e.origLen {
-			return e.projOff
-		}
-		delta += e.origLen - 1
+func projectObscured(s string) (proj string, breakMap []lineBreakEntry) {
+	if s == "" {
+		return "", nil
 	}
-	return orig - delta
+	clusters := 0
+	text.ForEachGrapheme(s, func(_, _ int) bool {
+		clusters++
+		return true
+	})
+	breakMap = make([]lineBreakEntry, 0, clusters)
+	text.ForEachGrapheme(s, func(start, end int) bool {
+		breakMap = append(breakMap, lineBreakEntry{
+			origOff: start,
+			projOff: len(breakMap) * len(secureMaskBullet),
+			origLen: end - start,
+			projLen: len(secureMaskBullet),
+		})
+		return true
+	})
+	return strings.Repeat(secureMaskBullet, clusters), breakMap
 }
 
-func projToOrigOffset(proj int, breakMap []lineBreakEntry) int {
-	delta := 0
-	for _, e := range breakMap {
-		if proj < e.projOff {
-			break
-		}
-		if proj == e.projOff {
-			return e.origOff
-		}
-		delta += e.origLen - 1
+// origToProjOffset requires an offset inside the document; an offset within a
+// replaced span maps to the start of its replacement.
+func origToProjOffset(orig int, breakMap []lineBreakEntry) int {
+	idx := sort.Search(len(breakMap), func(i int) bool {
+		return breakMap[i].origOff+breakMap[i].origLen > orig
+	})
+	if idx < len(breakMap) && orig >= breakMap[idx].origOff {
+		return breakMap[idx].projOff
 	}
-	return proj + delta
+	if idx == 0 {
+		return orig
+	}
+	prev := breakMap[idx-1]
+	return prev.projOff + prev.projLen + (orig - (prev.origOff + prev.origLen))
+}
+
+// projToOrigOffset is the inverse of origToProjOffset for displayed offsets.
+func projToOrigOffset(proj int, breakMap []lineBreakEntry) int {
+	idx := sort.Search(len(breakMap), func(i int) bool {
+		return breakMap[i].projOff+breakMap[i].projLen > proj
+	})
+	if idx < len(breakMap) && proj >= breakMap[idx].projOff {
+		return breakMap[idx].origOff
+	}
+	if idx == 0 {
+		return proj
+	}
+	prev := breakMap[idx-1]
+	return prev.origOff + prev.origLen + (proj - (prev.projOff + prev.projLen))
 }

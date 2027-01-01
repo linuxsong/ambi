@@ -191,6 +191,9 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 }
 
 func (ec *editableCold) refreshControlledProjection(t *treeStore, n *RenderNode) {
+	// A retried frame may skip reconcile after an unwind restored the protected
+	// state, so the candidate state is settled here on every frame.
+	ec.setObscured(t, n, ec.candidateObscured())
 	prevText := ec.frameDocView().text
 	ec.proj = ec.computeControlledProjection()
 	// An idle Oracle replay must see the same empty projection as a committed frame.
@@ -272,6 +275,7 @@ func (p *framePipeline) clearEditableProjectionsOnUnwind() {
 }
 
 func (ec *editableCold) discardControlledProjection(t *treeStore, n *RenderNode) {
+	ec.setObscured(t, n, ec.protectedObscured())
 	if ec.proj.kind == controlledProjNone {
 		return
 	}
@@ -302,6 +306,11 @@ func (p *framePipeline) commitEditableProjection(ec *editableCold, entry textFie
 				edit.editedSinceFocus = base.prevEditedSinceFocus
 			}
 		}
+	}
+	publishedSecureChanged := ec.publishedSecure != ec.declaredSecure
+	ec.publishedSecure = ec.declaredSecure
+	if w != nil && publishedSecureChanged {
+		w.invalidateIMEForNodeConfigChange(p.tree, entry.nodeID)
 	}
 	staleNodeComp := w != nil && w.ime.comp.active && w.ime.comp.nodeID == entry.nodeID && w.ime.comp.statePtr != state
 	if w != nil && (staleNodeComp || proj.breaksIME() || textMutated || selMutated) {

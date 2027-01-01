@@ -20,8 +20,7 @@ func TestIMEForeignEditEndsComposition(t *testing.T) {
 		apply func(hc *headlessCore, value string)
 		want  string
 	}{
-		"set_value": {func(hc *headlessCore, value string) { hc.PerformAction("ed", "set_value", value) }, "new"},
-		"text":      {func(hc *headlessCore, value string) { hc.win.sendText(value) }, "basenew"},
+		"text": {func(hc *headlessCore, value string) { hc.win.sendText(value) }, "basenew"},
 		"paste": {func(hc *headlessCore, value string) {
 			hc.win.deliverPaste(platform.PasteData{Text: value, HasText: true})
 		}, "basenew"},
@@ -75,6 +74,37 @@ func TestIMEForeignEditEndsComposition(t *testing.T) {
 				assertSettledOracle(t, hc, "after foreign edit")
 			})
 		}
+	}
+}
+
+// A semantic set_value never replaces text that is still being composed.
+func TestIMESetValueKeepsComposition(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued=%v", queued), func(t *testing.T) {
+			st := NewTextFieldState("base")
+			hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+			hc.win.setIMECaptureHook(&spyIMECommitSink{})
+			focusEditableByID(t, hc, "ed")
+			hc.win.sendPreedit("ni", 2)
+			hc.Frame()
+			session, ext := hc.win.ime.session.id, hc.win.ime.externalInvalidation
+			if queued {
+				hc.win.pipeline.enqueuePostEvent(func() {})
+			}
+			hc.PerformAction("ed", "set_value", "new")
+			hc.SettleSync()
+			if st.PeekText() != "base" || !hc.win.ime.comp.active || hc.win.ime.session.id != session || hc.win.ime.externalInvalidation != ext {
+				t.Fatalf("blocked set_value: text=%q comp=%v session=%d->%d ext=%d->%d", st.PeekText(), hc.win.ime.comp.active,
+					session, hc.win.ime.session.id, ext, hc.win.ime.externalInvalidation)
+			}
+			hc.win.sendIMECommit(platform.IMECommitEvent{Session: session, FromComposition: true, Text: "你"})
+			hc.PerformAction("ed", "set_value", "new")
+			hc.SettleSync()
+			if st.PeekText() != "new" || hc.win.ime.comp.active {
+				t.Fatalf("set_value after the commit: text=%q comp=%v", st.PeekText(), hc.win.ime.comp.active)
+			}
+			assertSettledOracle(t, hc, "after set_value")
+		})
 	}
 }
 

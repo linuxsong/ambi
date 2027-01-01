@@ -4309,3 +4309,50 @@ func TestAgentSemanticDisabledFocusDesyncAndInvokeMatrix(t *testing.T) {
 	}
 	tree.ids.dirty = false
 }
+
+func TestAgentSetValueBlockedByComposition(t *testing.T) {
+	direct, nested := NewTextFieldState("10"), NewTextFieldState("20")
+	sets := 0
+	hc := newIMEHeadless(t, Column(
+		EditableText(EditableTextSpec{State: direct}).ID("direct").Style(imeFieldStyle()),
+		WithSemantics(NewSemantics().Role(RoleSlider).OnSetValue(func(*Cx, string) bool { sets++; return true }).Build(),
+			Div(EditableText(EditableTextSpec{State: nested}).ID("nested").Style(imeFieldStyle())).ID("stepper")),
+	), 260, 120)
+	aw := hc.win.agentWindow()
+	setValue := func(target string) corebridge.AgentExecResult {
+		return aw.Act(corebridge.AgentActRequest{
+			Rev: aw.WaitState().SemRev, Target: target, Op: "set_value", ValueString: "99", ValueIsString: true,
+			GrantedCap: corebridge.AgentCapMutate,
+		})
+	}
+	for _, tc := range []struct{ focus, target string }{{"direct", "direct"}, {"nested", "stepper"}} {
+		focusEditableByID(t, hc, tc.focus)
+		hc.win.sendPreedit("ni", 2)
+		hc.SettleSync()
+		res := setValue(tc.target)
+		if res.Executed || res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled ||
+			res.Err.Message != "element "+tc.target+" is blocked by active IME composition" {
+			t.Fatalf("%s while composing = %+v (%+v)", tc.target, res, res.Err)
+		}
+		if !hc.win.ime.comp.active || direct.PeekText() != "10" || nested.PeekText() != "20" || sets != 0 {
+			t.Fatalf("%s changed state: composing=%v direct=%q nested=%q sets=%d", tc.target,
+				hc.win.ime.comp.active, direct.PeekText(), nested.PeekText(), sets)
+		}
+		hc.win.sendPreedit("", 0)
+		hc.SettleSync()
+	}
+	for _, target := range []string{"direct", "stepper"} {
+		if res := setValue(target); res.Err != nil || !res.Executed {
+			t.Fatalf("idle %s = %+v (%+v)", target, res, res.Err)
+		}
+		hc.SettleSync()
+	}
+	if direct.PeekText() != "99" || sets != 1 {
+		t.Fatalf("idle set_value: direct=%q sets=%d", direct.PeekText(), sets)
+	}
+
+	mapped := hc.win.mapSemanticActionStatus(corebridge.AgentActRequest{Target: "direct"}, semActionBlockedByComposition, nil, 0, 0)
+	if mapped.Executed || mapped.Err == nil || mapped.Err.Code != corebridge.AgentErrDisabled {
+		t.Fatalf("mapped status = %+v (%+v)", mapped, mapped.Err)
+	}
+}

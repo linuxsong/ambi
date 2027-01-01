@@ -484,3 +484,19 @@ func TestControlledTextSizeAndAllocs(t *testing.T) {
 		}
 	}
 }
+
+func TestEditableTextHotStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(EditableTextSpec{}); got != 160 {
+		t.Fatalf("sizeof(EditableTextSpec) = %d, want 160", got)
+	}
+	if got := unsafe.Sizeof(editableLayoutKey{}); got != 48 {
+		t.Fatalf("sizeof(editableLayoutKey) = %d, want 48", got)
+	}
+	if got := unsafe.Sizeof(editableClickLayoutIdentity{}); got != 88 {
+		t.Fatalf("sizeof(editableClickLayoutIdentity) = %d, want 88", got)
+	}
+}

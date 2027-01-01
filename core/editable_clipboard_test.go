@@ -608,11 +608,12 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 	// mismatched-state and missing/non-editable target branches are genuinely hit.
 	textBefore := st.PeekText()
 	errsBefore := len(hc.Errors())
+	secureGen := hc.win.pipeline.tree.arena.resolve(edID).editableCold().secureGen
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
-	if hc.win.isCutCommitStillValid(NodeID(999999), st, preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
+	if hc.win.isCutCommitStillValid(NodeID(999999), st, preparedFilteredEdit{}, hc.win.focus.pendingSeq, secureGen) {
 		t.Fatal("isCutCommitStillValid must reject non-focused/non-existent targetID")
 	}
-	if hc.win.isCutCommitStillValid(edID, NewTextFieldState("other"), preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
+	if hc.win.isCutCommitStillValid(edID, NewTextFieldState("other"), preparedFilteredEdit{}, hc.win.focus.pendingSeq, secureGen) {
 		t.Fatal("isCutCommitStillValid must reject mismatched TextFieldState")
 	}
 	otherState := NewTextFieldState("mismatch")
@@ -633,14 +634,14 @@ func TestEditableTextCopyAndCutTransactions(t *testing.T) {
 	hc.Focus(uint64(otherID))
 	hc.Settle()
 	hc.win.input.enterInputDispatch(0, PointerMouse, 0, PointerButtonNone)
-	if hc.win.isCutCommitStillValid(otherID, st, preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
+	if hc.win.isCutCommitStillValid(otherID, st, preparedFilteredEdit{}, hc.win.focus.pendingSeq, secureGen) {
 		t.Fatal("isCutCommitStillValid must reject focused non-editable node")
 	}
 	// P2-3: Construct focused-matching missing-node state so targetID == w.focus.nodeID
 	// passes the first guard and resolveLiveEditable(missingID) == nil hits missing-node.
 	savedFocus := hc.win.focus.nodeID
 	hc.win.focus.nodeID = NodeID(999999)
-	if hc.win.isCutCommitStillValid(NodeID(999999), st, preparedFilteredEdit{}, hc.win.focus.pendingSeq) {
+	if hc.win.isCutCommitStillValid(NodeID(999999), st, preparedFilteredEdit{}, hc.win.focus.pendingSeq, secureGen) {
 		hc.win.focus.nodeID = savedFocus
 		t.Fatal("isCutCommitStillValid must reject focused missing node")
 	}

@@ -1648,6 +1648,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
         // uncaptured GPU error and poison the shared device.
         const invalid = validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth);
         if (invalid !== "") return invalid;
+        if (w === 0 || h === 0) return "";
         dev.queue.copyExternalImageToTexture(
           { source: bm, origin: [srcX, srcY], flipY: Boolean(flipY) },
           {
@@ -1770,7 +1771,10 @@ export function createGPUExecutor(opts = {}) {
         throw new RangeError("invalid external image patch operation");
       }
       if (start > cursor) parts.push(source.subarray(cursor, start));
-      const replacementLen = Number(op.replacementLen || 0);
+      const replacementLen = op.replacementLen === undefined ? 0 : Number(op.replacementLen);
+      if (!Number.isSafeInteger(replacementLen) || replacementLen < 0) {
+        throw new RangeError("invalid external image replacement length");
+      }
       if (replacementLen > 0) {
         if (replacementLen !== end - start) throw new RangeError("external image replacement length mismatch");
         if (!Number.isSafeInteger(op.replacementPtr) || op.replacementPtr < 0 || op.replacementPtr + replacementLen > bytes.length) {
@@ -2069,6 +2073,10 @@ export function createGPUExecutor(opts = {}) {
       if (!bm) return;
       externalBitmaps.delete(bitmapID);
       safeCall(() => bm.close());
+    },
+
+    closeExternalBitmaps() {
+      closeExternalBitmaps();
     },
 
     liveExternalBitmaps() {

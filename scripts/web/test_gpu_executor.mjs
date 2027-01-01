@@ -526,6 +526,7 @@ function makeMockGL2(opts = {}) {
           errQueue.push(externalError);
           externalError = 0;
         }
+        if (loseOnExternalUpload) { lost = true; loseOnExternalUpload = false; }
         return;
       }
       stats.texSubImageLog.push(entry);
@@ -4149,6 +4150,12 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(multiOp.ok, true);
     assert.deepEqual([...blobInputs.at(-1).bytes], [0, 1, 9, 8, 4, 5, 7, 8, 9]);
 
+    const badRepl = await decode(gpuFacade, gpuCB, 109, [
+      { start: 2, end: 4, replacementPtr: 32, replacementLen: -1 },
+    ]);
+    assert.equal(badRepl.ok, false);
+    assert.match(badRepl.payload.message, /replacement length/);
+
     let retryAttempts = 0;
     bitmapFactory = async (blob, options) => {
       retryAttempts += 1;
@@ -4222,13 +4229,16 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
       [[firstBitmap, 10, 0.5, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1], /non-negative integers/],
       [[firstBitmap, 10, 0, 0, 0, 0, 1, -1, 0, 0, 1, 1, 1], /non-negative integers/],
       [[firstBitmap, 10, 3, 0, 0, 0, 1, 0, 0, 0, 2, 1, 1], /source rectangle out of bounds/],
+      [[firstBitmap, 10, 5, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1], /source rectangle out of bounds/],
       [[firstBitmap, 10, 0, 0, 0, 0, 1, 3, 0, 0, 2, 1, 1], /destination rectangle out of bounds/],
+      [[firstBitmap, 10, 0, 0, 0, 0, 1, 5, 0, 0, 0, 0, 1], /destination rectangle out of bounds/],
       [[firstBitmap, 10, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1], /destination rectangle out of bounds/],
     ];
     for (const [args, pattern] of wgpuInvalid) {
       assert.match(gpuFacade.uploadExternalBitmap(...args), pattern);
     }
-    assert.equal(copyCalls.length, callsBeforeInvalid, "invalid copies must not reach copyExternalImageToTexture");
+    assert.equal(gpuFacade.uploadExternalBitmap(firstBitmap, 10, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1), "", "valid zero-size WebGPU copy succeeds as a no-op");
+    assert.equal(copyCalls.length, callsBeforeInvalid, "invalid and zero-size copies must not reach copyExternalImageToTexture");
     assert.equal(gpuCB.events.device.length, 0);
     copyFailure = new Error("non-fatal copy failure");
     assert.match(gpuFacade.uploadExternalBitmap(firstBitmap, 10, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1), /non-fatal copy failure/);
@@ -4255,8 +4265,23 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(gpuCB.events.async.some((event) => event.id === 103), false);
     assert.equal(closedBitmaps.filter((bitmap) => bitmap === canceledBitmap).length, 1);
 
+    // Direct closeExternalBitmaps() clears published bitmaps and cancels pending decodes.
+    let resolveDirectClose;
+    const directCloseBitmap = makeBitmap();
+    bitmapFactory = () => new Promise((resolve) => { resolveDirectClose = resolve; });
+    gpuFacade.decodeExternalBitmap(110, 0, 10, [], "image/png", {});
+    assert.ok(gpuFacade.liveExternalBitmaps() > 0);
+    gpuFacade.closeExternalBitmaps();
+    assert.equal(gpuFacade.liveExternalBitmaps(), 0);
+    resolveDirectClose(directCloseBitmap);
+    await flushMicrotasks(12);
+    assert.equal(closedBitmaps.filter((bitmap) => bitmap === directCloseBitmap).length, 1);
+    assert.equal(gpuCB.events.async.some((event) => event.id === 110), false);
+
     // An uncaptured GPU error faults the Go device: in-flight and published
     // bitmaps must be closed just like for a lost device.
+    bitmapFactory = async () => makeBitmap();
+    assert.equal((await decode(gpuFacade, gpuCB, 111)).ok, true);
     let resolveInFlight;
     const inFlightBitmap = makeBitmap();
     bitmapFactory = () => new Promise((resolve) => { resolveInFlight = resolve; });
@@ -4270,6 +4295,10 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(closedBitmaps.filter((bitmap) => bitmap === inFlightBitmap).length, 1);
     assert.equal(gpuCB.events.async.some((event) => event.id === 108), false);
 
+    // Fresh kind === 2 device loss closes a live bitmap BEFORE dispose().
+    bitmapFactory = async () => makeBitmap();
+    assert.equal((await decode(gpuFacade, gpuCB, 112)).ok, true);
+    assert.equal(gpuFacade.liveExternalBitmaps(), 1);
     reportDeviceLost({ message: "runtime device lost" });
     await flushMicrotasks(12);
     assert.equal(gpuFacade.liveExternalBitmaps(), 0);
@@ -4378,10 +4407,21 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 0, 0, 1, 0, 0, 0, 2, 2, 1), /skip rows failed/);
     assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
 
+    // If a prior finally failed and left dirty unpack state, the next fullImage
+    // 7-arg upload repairs UNPACK_{ROW_LENGTH,SKIP_PIXELS,SKIP_ROWS} to 0.
+    glMock.gl.pixelStorei(glMock.gl.UNPACK_SKIP_PIXELS, 2);
+    glMock.throwOnce("pixelStoreUnpackSkipPixels", "dirty skip pixels", 2);
+    assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 1, 1, 0, 0, 1, 0, 0, 0, 2, 2, 1), /dirty skip pixels/);
+    assert.equal(glMock.getUnpackState().unpackSkipPixels, 2);
+    assert.equal(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1), "");
+    assert.equal(glMock.stats.texSubImageLog.at(-1).argc, 7);
+    assert.equal(glMock.stats.texSubImageLog.at(-1).unpackSkipPixels, 0);
+    assert.deepEqual(glMock.getUnpackState(), { unpackRowLength: 0, unpackSkipPixels: 0, unpackSkipRows: 0, unpackFlipY: false });
+
     glMock.setExternalError(glMock.gl.CONTEXT_LOST_WEBGL);
     assert.match(glFacade.uploadExternalBitmap(glBitmap, 20, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1), /context lost/);
-    glFacade.dispose();
     assert.equal(glFacade.liveExternalBitmaps(), 0);
+    glFacade.dispose();
 
     // An unscoped GL error is an uncaptured device error (kind 1): every
     // bitmap, including in-flight decodes, must be closed.
@@ -4417,28 +4457,45 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     errFacade.dispose();
     bitmapFactory = async () => makeBitmap();
 
-    // The context can be lost during a texSubImage2D call that raised no GL
-    // error; the upload must not report success.
-    const lostMock = makeMockGL2();
-    const lostFacade = gpuExecMod.createGPUExecutor({
-      canvases: new Map([[1, lostMock.canvas]]),
-      getWasmMemory: () => mem,
-      forceWebGL2: true,
-      loadWebGL2Executor: async () => gl2ExecMod,
-      loadWebGL2Shaders: async () => shadersMod,
-    });
-    const lostCB = makeFakeCB();
-    lostFacade.open(1, lostCB.cb);
-    await flushMicrotasks(12);
-    const lostDecoded = await decode(lostFacade, lostCB, 300);
-    assert.equal(lostDecoded.ok, true);
-    cmd.reset(128);
-    cmd.u8(2); cmd.u64(30); cmd.u32(2); cmd.u64(0x16); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl-lost");
-    assert.equal(lostFacade.flush(128, cmd.len - 128, 0, 0), "");
-    lostMock.loseOnNextExternalUpload();
-    assert.match(lostFacade.uploadExternalBitmap(lostDecoded.payload.bitmap, 30, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1), /WebGL2 context lost/);
-    assert.ok(lostCB.events.device.some((event) => event.kind === 2), "context lost after a clean upload must be reported");
-    lostFacade.dispose();
+    // The context can be lost during a texSubImage2D call (both 7-arg full and
+    // 9-arg subrectangle, with or without a local GL error) or already be lost
+    // before pre-validation; every exit must normalize to "WebGL2 context lost",
+    // emit kind === 2, and close live bitmaps BEFORE dispose().
+    for (const scenario of [
+      { name: "7arg_clean_loss", args: (bm) => [bm, 30, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], err: 0, preLost: false },
+      { name: "7arg_error_plus_loss", args: (bm) => [bm, 30, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], err: 0x0502, preLost: false },
+      { name: "9arg_error_plus_loss", args: (bm) => [bm, 30, 1, 1, 0, 0, 1, 1, 1, 0, 2, 2, 1], err: 0x0502, preLost: false },
+      { name: "prelost_invalid_flipy", args: (bm) => [bm, 30, 0, 0, 1, 0, 1, 0, 0, 0, 4, 4, 1], err: 0, preLost: true },
+      { name: "prelost_invalid_cs", args: (bm) => [bm, 30, 0, 0, 0, 9, 1, 0, 0, 0, 4, 4, 1], err: 0, preLost: true },
+    ]) {
+      const lostMock = makeMockGL2();
+      const lostFacade = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, lostMock.canvas]]),
+        getWasmMemory: () => mem,
+        forceWebGL2: true,
+        loadWebGL2Executor: async () => gl2ExecMod,
+        loadWebGL2Shaders: async () => shadersMod,
+      });
+      const lostCB = makeFakeCB();
+      lostFacade.open(1, lostCB.cb);
+      await flushMicrotasks(12);
+      const lostDecoded = await decode(lostFacade, lostCB, 300);
+      assert.equal(lostDecoded.ok, true, scenario.name);
+      assert.equal(lostFacade.liveExternalBitmaps(), 1, scenario.name);
+      cmd.reset(128);
+      cmd.u8(2); cmd.u64(30); cmd.u32(2); cmd.u64(0x16); cmd.u32(4); cmd.u32(4); cmd.u32(1); cmd.str("external-gl-lost");
+      assert.equal(lostFacade.flush(128, cmd.len - 128, 0, 0), "");
+      if (scenario.preLost) {
+        lostMock.setLost(true);
+      } else {
+        if (scenario.err) lostMock.setExternalError(scenario.err);
+        lostMock.loseOnNextExternalUpload();
+      }
+      assert.match(lostFacade.uploadExternalBitmap(...scenario.args(lostDecoded.payload.bitmap)), /WebGL2 context lost/, scenario.name);
+      assert.ok(lostCB.events.device.some((event) => event.kind === 2), `${scenario.name}: context lost must emit kind 2`);
+      assert.equal(lostFacade.liveExternalBitmaps(), 0, `${scenario.name}: live bitmaps must close before dispose()`);
+      lostFacade.dispose();
+    }
   } finally {
     restoreGlobals();
   }
@@ -4492,6 +4549,9 @@ async function main() {
     external_blob_zero_ops: assertHit(gpuCov, gpuSrc, "external:blob_zero_ops", "if (ops.length === 0) return [source];", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
     external_blob_unmodified_span: assertHit(gpuCov, gpuSrc, "external:blob_unmodified_span", "if (start > cursor) parts.push(source.subarray(cursor, start));", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
     external_blob_replacement: assertHit(gpuCov, gpuSrc, "external:blob_replacement", "parts.push(bytes.subarray(op.replacementPtr, op.replacementPtr + replacementLen));", "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
+    external_blob_bad_replacement_len: assertHit(gpuCov, gpuSrc, "external:blob_bad_replacement_len", 'throw new RangeError("invalid external image replacement length");', "function decodeParts(bytes, dataPtr, dataLen, ops) {"),
+    external_close_external_bitmaps_method: assertHit(gpuCov, gpuSrc, "external:close_external_bitmaps_method", "closeExternalBitmaps() {\n      closeExternalBitmaps();", "export function createGPUExecutor(opts = {}) {", "closeExternalBitmaps();"),
+    external_gpu_zero_extent_noop: assertHit(gpuCov, gpuSrc, "external:gpu_zero_extent_noop", 'if (w === 0 || h === 0) return "";', "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_from_image_retry: assertHit(gpuCov, gpuSrc, "external:from_image_retry", "delete retryOptions.imageOrientation;", "async function createDecodedBitmap(blob, preserveOrientation) {"),
     external_native_blob_retry: assertHit(gpuCov, gpuSrc, "external:native_blob_retry", "const nativeBytes = await blob.arrayBuffer();", "async function runDecode(reqID, entry, blob, preserveOrientation) {"),
     external_cancel_closes_bitmap: assertHit(gpuCov, gpuSrc, "external:cancel_closes_bitmap", "if (bm) safeCall(() => bm.close());\n      return;", "function decodeResult(reqID, entry, ok, payload, bm) {"),
@@ -4514,10 +4574,11 @@ async function main() {
     external_copy_bad_integers: assertHit(gpuCov, gpuSrc, "external:copy_bad_integers", "return \"external bitmap copy coordinates must be non-negative integers\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_copy_bad_source_rect: assertHit(gpuCov, gpuSrc, "external:copy_bad_source_rect", "return \"external bitmap source rectangle out of bounds\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_copy_bad_destination_rect: assertHit(gpuCov, gpuSrc, "external:copy_bad_destination_rect", "return \"external bitmap destination rectangle out of bounds\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
-    external_gl_reject_flip_y: assertHit(gl2Cov, gl2Src, "external:gl_reject_flip_y", "return \"webgl2: external bitmap upload cannot flip Y for ImageBitmap sources\";", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
-    external_gl_reject_unpremultiplied: assertHit(gl2Cov, gl2Src, "external:gl_reject_unpremultiplied", "return \"webgl2: external bitmap upload requires premultiplied alpha\";", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
-    external_gl_reject_color_space: assertHit(gl2Cov, gl2Src, "external:gl_reject_color_space", "if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
-    external_gl_lost_after_upload: assertHit(gl2Cov, gl2Src, "external:gl_lost_after_upload", "errMsg = \"WebGL2 context lost\";", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_flip_y: assertHit(gl2Cov, gl2Src, "external:gl_reject_flip_y", 'errMsg = "webgl2: external bitmap upload cannot flip Y for ImageBitmap sources";', "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_unpremultiplied: assertHit(gl2Cov, gl2Src, "external:gl_reject_unpremultiplied", 'errMsg = "webgl2: external bitmap upload requires premultiplied alpha";', "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_reject_color_space: assertHit(gl2Cov, gl2Src, "external:gl_reject_color_space", "errMsg = `unsupported texture color space code: ${colorSpace}`;", "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_lost_after_upload: assertHit(gl2Cov, gl2Src, "external:gl_lost_after_upload", 'errMsg = "WebGL2 context lost";', "uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_gl_full_unpack_reset: assertHit(gl2Cov, gl2Src, "external:gl_full_unpack_reset", "setUnpackRowLength(0);\n        setUnpackSkipPixels(0);\n        setUnpackSkipRows(0);", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_reject_usage: assertHit(gl2Cov, gl2Src, "external:gl_reject_usage", "throw new Error(\"webgl2: external bitmap destination lacks CopyDestination|RenderAttachment usage\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_reject_format: assertHit(gl2Cov, gl2Src, "external:gl_reject_format", "throw new Error(\"webgl2: external bitmap upload requires rgba8unorm\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),
     external_gl_reject_integers: assertHit(gl2Cov, gl2Src, "external:gl_reject_integers", "throw new RangeError(\"external bitmap copy coordinates must be non-negative integers\");", "function uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth) {"),

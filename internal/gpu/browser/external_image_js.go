@@ -35,7 +35,6 @@ func (d *Device) DecodeExternalBitmap(ctx context.Context, data []byte, opts Ext
 	}
 	ops := externalPatchOpsJS(plan.patchOps)
 	jsOpts := js.Global().Get("Object").New()
-	jsOpts.Set("ignoreOrientation", opts.IgnoreOrientation)
 	jsOpts.Set("preserveOrientation", plan.preserveOrientation)
 	dataPtr := uintptr(unsafe.Pointer(unsafe.SliceData(data)))
 	d.decodeCalls.Add(1)
@@ -97,13 +96,32 @@ func externalPatchOpsJS(ops []PatchOp) js.Value {
 }
 
 func (d *Device) finishExternalDecode(reqID uint64, plan externalDecodePlan, res asyncResult) (webgpu.ExternalBitmapInfo, error) {
+	if d == nil {
+		return webgpu.ExternalBitmapInfo{}, ErrDeviceClosed
+	}
+	if !res.ok && res.err != nil {
+		// A Go-side fault (recordFault) or Close resolved the request before JS
+		// did: cancel it so a late-arriving bitmap is closed instead of leaked.
+		d.callSafe("cancelDecodeBitmap", reqID)
+		return webgpu.ExternalBitmapInfo{}, res.err
+	}
+	info, err := parseExternalDecodeResult(plan, res)
+	// The result may have sat in the channel while Close or recordFault ran;
+	// device health takes priority over stale decode or format errors, and we
+	// must never hand out a handle the executor already closed.
+	if !d.openAndOK() {
+		d.ReleaseExternalBitmap(info.Bitmap)
+		return webgpu.ExternalBitmapInfo{}, d.closedOrFaultErr()
+	}
+	if err != nil {
+		d.ReleaseExternalBitmap(info.Bitmap)
+		return webgpu.ExternalBitmapInfo{}, err
+	}
+	return info, nil
+}
+
+func parseExternalDecodeResult(plan externalDecodePlan, res asyncResult) (webgpu.ExternalBitmapInfo, error) {
 	if !res.ok {
-		if res.err != nil {
-			// A Go-side fault (recordFault) resolved the request before JS did:
-			// cancel it so a late-arriving bitmap is closed instead of leaked.
-			d.callSafe("cancelDecodeBitmap", reqID)
-			return webgpu.ExternalBitmapInfo{}, res.err
-		}
 		return webgpu.ExternalBitmapInfo{}, parseExternalDecodeError(res.payload)
 	}
 	if res.payload.Type() != js.TypeObject || res.payload.IsNull() {
@@ -120,8 +138,7 @@ func (d *Device) finishExternalDecode(reqID uint64, plan externalDecodePlan, res
 	w, wOK := jsSafeUintProp(res.payload, "width", math.MaxUint32)
 	h, hOK := jsSafeUintProp(res.payload, "height", math.MaxUint32)
 	if !wOK || !hOK {
-		d.ReleaseExternalBitmap(bitmap)
-		return webgpu.ExternalBitmapInfo{}, errors.New("gpu/browser: malformed external bitmap dimensions")
+		return webgpu.ExternalBitmapInfo{Bitmap: bitmap}, errors.New("gpu/browser: malformed external bitmap dimensions")
 	}
 	info := webgpu.ExternalBitmapInfo{
 		Bitmap: bitmap,
@@ -129,14 +146,7 @@ func (d *Device) finishExternalDecode(reqID uint64, plan externalDecodePlan, res
 		Height: uint32(h),
 	}
 	if err := plan.validateDecodedDimensions(int(info.Width), int(info.Height)); err != nil {
-		d.ReleaseExternalBitmap(info.Bitmap)
-		return webgpu.ExternalBitmapInfo{}, err
-	}
-	// The result may have sat in the channel while Close or recordFault ran;
-	// never hand out a handle the executor already closed.
-	if !d.openAndOK() {
-		d.ReleaseExternalBitmap(info.Bitmap)
-		return webgpu.ExternalBitmapInfo{}, d.closedOrFaultErr()
+		return info, err
 	}
 	return info, nil
 }
@@ -156,7 +166,11 @@ func parseExternalDecodeError(payload js.Value) error {
 }
 
 func jsSafeUintProp(v js.Value, key string, limit uint64) (uint64, bool) {
-	n := jsNumberProp(v, key)
+	p := v.Get(key)
+	if p.Type() != js.TypeNumber {
+		return 0, false
+	}
+	n := p.Float()
 	if !(n >= 0 && n <= float64(limit)) || math.Trunc(n) != n {
 		return 0, false
 	}

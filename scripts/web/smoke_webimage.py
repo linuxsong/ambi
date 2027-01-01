@@ -34,6 +34,7 @@ BROWSER_ENGINES = {
     "firefox": ["firefox-nightly-webgl2"],
     "webkit": ["webkit-webgl2"],
 }
+ALL_ENGINES = {engine for group in BROWSER_ENGINES.values() for engine in group}
 SOURCE_RGB = (128, 64, 32)
 GPU_JS = REPO_ROOT / "internal/gpu/browser/js/gpu_executor.mjs"
 WEBGL2_JS = REPO_ROOT / "internal/gpu/browser/js/webgl2_executor.mjs"
@@ -51,6 +52,7 @@ globalThis.__ambiErrors = [];
 globalThis.__ambiUnpack = [];
 globalThis.__ambiDone = false;
 globalThis.__ambiExitCode = -1;
+globalThis.__ambiPostCloseLiveBitmaps = -1;
 const offscreen = document.getElementById("c").transferControlToOffscreen();
 const worker = new Worker(`/worker.mjs?backend=${backend}`, {type:"module"});
 worker.onmessage = (ev) => {
@@ -60,6 +62,7 @@ worker.onmessage = (ev) => {
   else if (m.type === "unpack") globalThis.__ambiUnpack.push(m.entry);
   else if (m.type === "done") {
     globalThis.__ambiExitCode = m.code;
+    globalThis.__ambiPostCloseLiveBitmaps = m.postCloseLiveBitmaps;
     globalThis.__ambiDone = true;
   }
 };
@@ -110,18 +113,23 @@ async function start(canvas) {
   (0, eval)(await response.text());
   const canvases = new Map([[1, canvas]]);
   let wasmMemory = null;
-  globalThis.__ambiCreateGPUExecutor = () => createGPUExecutor({
-    canvases,
-    getWasmMemory: () => wasmMemory,
-    forceWebGL2: backend === "webgl2",
-    preserveDrawingBuffer: true,
-  });
+  let activeExec = null;
+  globalThis.__ambiCreateGPUExecutor = () => {
+    activeExec = createGPUExecutor({
+      canvases,
+      getWasmMemory: () => wasmMemory,
+      forceWebGL2: backend === "webgl2",
+      preserveDrawingBuffer: true,
+    });
+    return activeExec;
+  };
   const go = new globalThis.Go();
   let done = false;
   const finish = (code) => {
     if (done) return;
     done = true;
-    postMessage({type:"done", code});
+    const postCloseLiveBitmaps = activeExec ? activeExec.liveExternalBitmaps() : -1;
+    postMessage({type:"done", code, postCloseLiveBitmaps});
   };
   const originalExit = go.exit.bind(go);
   go.exit = (code) => { finish(code); originalExit(code); };
@@ -134,7 +142,7 @@ onmessage = (ev) => {
   if (!ev.data || !ev.data.canvas) return;
   start(ev.data.canvas).catch((err) => {
     postMessage({type:"err", text:String(err && err.stack || err)});
-    postMessage({type:"done", code:1});
+    postMessage({type:"done", code:1, postCloseLiveBitmaps:-1});
   });
 };
 """
@@ -172,15 +180,17 @@ def build_wasm(path: Path) -> None:
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
-    def __init__(self, *args, routes, counts=None, **kwargs):
+    def __init__(self, *args, routes, counts=None, counts_lock=None, **kwargs):
         self.routes = routes
         self.counts = counts
+        self.counts_lock = counts_lock
         super().__init__(*args, **kwargs)
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if self.counts is not None:
-            self.counts[path] = self.counts.get(path, 0) + 1
+            with self.counts_lock:
+                self.counts[path] = self.counts.get(path, 0) + 1
         entry = self.routes.get(path)
         if entry is None:
             self.send_response(404)
@@ -260,7 +270,8 @@ def run_page(browser, url: str, engine: str) -> dict:
         page.wait_for_function("() => globalThis.__ambiDone === true", timeout=180000)
         result = page.evaluate("""() => ({
           logs:globalThis.__ambiLogs, errors:globalThis.__ambiErrors,
-          unpack:globalThis.__ambiUnpack, exitCode:globalThis.__ambiExitCode
+          unpack:globalThis.__ambiUnpack, exitCode:globalThis.__ambiExitCode,
+          postCloseLiveBitmaps:globalThis.__ambiPostCloseLiveBitmaps
         })""")
         result["canvasPng"] = page.locator("#c").screenshot(type="png")
         # Only a clean run reaches the Display P3 step; otherwise check_result
@@ -471,6 +482,8 @@ def check_result(engine: str, result: dict) -> None:
     missing = [marker for marker in REQUIRED_MARKERS if marker not in joined]
     if missing:
         raise AssertionError(f"[{engine}] missing markers={missing} logs={result['logs']}")
+    if result.get("postCloseLiveBitmaps") != 0:
+        raise AssertionError(f"[{engine}] postCloseLiveBitmaps={result.get('postCloseLiveBitmaps')}, want 0")
     canvas_readout(engine, result["canvasPng"])
     if result["iccControl"] is None:
         raise AssertionError(f"[{engine}] ICC positive control did not run")
@@ -490,6 +503,19 @@ def check_result(engine: str, result: dict) -> None:
     print(f"[{engine}] PASS groups=8 live_bitmaps=0 live_js_funcs=0", flush=True)
 
 
+def run_engines(engines: list[str], baseline_url: str, plain_url: str, tmp: Path) -> None:
+    with sync_playwright() as p:
+        for engine in engines:
+            browser = launch(p, engine, tmp / engine)
+            try:
+                base = baseline_url if engine == "chromium-webgpu" else plain_url
+                backend = "webgpu" if engine == "chromium-webgpu" else "webgl2"
+                result = run_page(browser, f"{base}?backend={backend}", engine)
+                check_result(engine, result)
+            finally:
+                browser.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -497,10 +523,15 @@ def main() -> int:
         default=os.environ.get("AMBI_WEB_BROWSERS", "chromium,firefox,webkit"),
         help="Comma-separated browser families (chromium,firefox,webkit); default honors AMBI_WEB_BROWSERS",
     )
-    parser.add_argument("--engines", default="", help="Explicit engine list; overrides --browsers")
+    parser.add_argument("--engines", default=None, help="Explicit engine list; overrides --browsers")
     args = parser.parse_args()
-    if args.engines:
+    if args.engines is not None:
         engines = [name.strip() for name in args.engines.split(",") if name.strip()]
+        unknown = [name for name in engines if name not in ALL_ENGINES]
+        if unknown or not engines:
+            raise SystemExit(
+                f"invalid --engines={args.engines!r}; valid values: {','.join(sorted(ALL_ENGINES))}"
+            )
     else:
         families = [name.strip().lower() for name in args.browsers.split(",") if name.strip()]
         unknown = [name for name in families if name not in BROWSER_ENGINES]
@@ -522,7 +553,10 @@ def main() -> int:
             "/smoke.wasm": ("application/wasm", wasm.read_bytes()),
         }
         webgpu_counts = {}
-        baseline_handler = functools.partial(Handler, routes=routes, counts=webgpu_counts)
+        webgpu_counts_lock = threading.Lock()
+        baseline_handler = functools.partial(
+            Handler, routes=routes, counts=webgpu_counts, counts_lock=webgpu_counts_lock
+        )
         plain_handler = functools.partial(Handler, routes=routes)
         with (
             socketserver.ThreadingTCPServer(("127.0.0.1", 0), baseline_handler) as baseline_server,
@@ -534,16 +568,7 @@ def main() -> int:
             for thread in threads:
                 thread.start()
             try:
-                with sync_playwright() as p:
-                    for engine in engines:
-                        browser = launch(p, engine, tmp / engine)
-                        try:
-                            base = baseline_url if engine == "chromium-webgpu" else plain_url
-                            backend = "webgpu" if engine == "chromium-webgpu" else "webgl2"
-                            result = run_page(browser, f"{base}?backend={backend}", engine)
-                            check_result(engine, result)
-                        finally:
-                            browser.close()
+                run_engines(engines, baseline_url, plain_url, tmp)
             finally:
                 baseline_server.shutdown()
                 plain_server.shutdown()

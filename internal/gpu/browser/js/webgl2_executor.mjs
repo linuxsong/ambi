@@ -1185,6 +1185,9 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
       bindTexture2D(unit, tex.glTex);
       setUnpackAlignment(1);
       if (fullImage) {
+        setUnpackRowLength(0);
+        setUnpackSkipPixels(0);
+        setUnpackSkipRows(0);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, dstX, dstY, gl.RGBA, gl.UNSIGNED_BYTE, bm);
       } else {
         setUnpackRowLength(bm.width);
@@ -3187,25 +3190,29 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     },
 
     uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
-      // Per the WebGL spec, UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL
-      // are ignored for ImageBitmap sources, so the requested semantics cannot
-      // be honored. Reject them locally instead of uploading different pixels.
-      if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;
-      if (Boolean(flipY)) return "webgl2: external bitmap upload cannot flip Y for ImageBitmap sources";
-      if (!premultiply) return "webgl2: external bitmap upload requires premultiplied alpha";
       const gen = generation;
       let errMsg = "";
       try {
-        requireGL();
-        const tex = requireEntry(texH, "texture").host;
-        drainGLErrors();
-        if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
-        errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth);
-        if (errMsg === "" && !ensureGLAliveOrMarkLost()) errMsg = "WebGL2 context lost";
+        // Per the WebGL spec, UNPACK_FLIP_Y_WEBGL and UNPACK_PREMULTIPLY_ALPHA_WEBGL
+        // are ignored for ImageBitmap sources, so the requested semantics cannot
+        // be honored. Reject them locally instead of uploading different pixels.
+        if (!COLOR_SPACE[colorSpace]) {
+          errMsg = `unsupported texture color space code: ${colorSpace}`;
+        } else if (Boolean(flipY)) {
+          errMsg = "webgl2: external bitmap upload cannot flip Y for ImageBitmap sources";
+        } else if (!premultiply) {
+          errMsg = "webgl2: external bitmap upload requires premultiplied alpha";
+        } else {
+          requireGL();
+          const tex = requireEntry(texH, "texture").host;
+          drainGLErrors();
+          if (!ensureGLAliveOrMarkLost()) throw new Error("WebGL2 context lost");
+          errMsg = uploadExternalBitmapHost(tex, bm, srcX, srcY, dstX, dstY, dstZ, w, h, depth);
+        }
       } catch (err) {
-        ensureGLAliveOrMarkLost();
         errMsg = errMessage(err);
       } finally {
+        if (!ensureGLAliveOrMarkLost()) errMsg = "WebGL2 context lost";
         flushPendingEvents(gen);
       }
       return errMsg;

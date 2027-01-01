@@ -27,11 +27,10 @@ type PatchOp struct {
 }
 
 type externalDecodePlan struct {
-	format            imagepolicy.Format
-	mime              string
-	width             int
-	height            int
-	ignoreOrientation bool
+	format imagepolicy.Format
+	mime   string
+	width  int
+	height int
 	// allowSwapped accepts decoded dimensions with width and height exchanged.
 	// requireSwapped additionally rejects the unswapped size: every EXIF
 	// orientation the browser must apply is a 90-degree rotation (5..8).
@@ -93,7 +92,6 @@ func prepareExternalDecode(data []byte, opts ExternalDecodeOptions) (externalDec
 		mime:                externalImageMIME(format),
 		width:               width,
 		height:              height,
-		ignoreOrientation:   opts.IgnoreOrientation,
 		allowSwapped:        anySwap,
 		requireSwapped:      allSwap,
 		preserveOrientation: preserveOrientation,

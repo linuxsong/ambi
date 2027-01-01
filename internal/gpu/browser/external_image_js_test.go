@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"strings"
 	"syscall/js"
 	"testing"
 	"time"
@@ -17,9 +18,9 @@ func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
 	t.Helper()
 	exec := js.Global().Call("eval", `(() => {
 	  const stats = {
-	    decodeCalls: 0, cancelCalls: 0, flushCalls: 0, uploadCalls: [],
-	    releaseCalls: [], lateCloses: 0, live: 0, disposed: 0,
-	    uploadError: "", pending: new Map(), released: new Set(), nextID: 1,
+	    decodeCalls: 0, cancelCalls: 0, closeExternalBitmapsCalls: 0, flushCalls: 0,
+	    uploadCalls: [], releaseCalls: [], cancelSnapshots: [], lateCloses: 0, live: 0, disposed: 0,
+	    uploadError: "", pending: new Map(), bitmaps: new Map(), released: new Set(), nextID: 1,
 	  };
 	  const exec = { stats, callbacks: null };
 	  exec.decodeExternalBitmap = (reqID, dataPtr, dataLen, ops, mime, options) => {
@@ -32,7 +33,8 @@ func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
 	    stats.pending.delete(reqID);
 	    if (pending.canceled || stats.disposed) { stats.lateCloses++; return; }
 	    const bitmap = stats.nextID++;
-	    stats.live++;
+	    stats.bitmaps.set(bitmap, { width, height });
+	    stats.live = stats.bitmaps.size;
 	    exec.callbacks.onAsyncResult(reqID, true, { bitmap, width, height });
 	  };
 	  exec.fail = (reqID, fallback) => {
@@ -44,17 +46,34 @@ func newExternalImageMockDevice(t *testing.T) (*Device, js.Value) {
 	  exec.cancelDecodeBitmap = (reqID) => {
 	    stats.cancelCalls++;
 	    const pending = stats.pending.get(reqID);
+	    stats.cancelSnapshots.push({
+	      reqID,
+	      closeCalls: stats.closeExternalBitmapsCalls,
+	      live: stats.live,
+	      pendingCanceled: Boolean(pending && pending.canceled),
+	    });
 	    if (pending) pending.canceled = true;
+	  };
+	  exec.closeExternalBitmaps = () => {
+	    stats.closeExternalBitmapsCalls++;
+	    for (const pending of stats.pending.values()) pending.canceled = true;
+	    stats.bitmaps.clear();
+	    stats.live = 0;
 	  };
 	  exec.flush = () => { stats.flushCalls++; if (exec.onFlush) exec.onFlush(); return ""; };
 	  exec.uploadExternalBitmap = (...args) => { stats.uploadCalls.push(args); if (exec.onUpload) return exec.onUpload(...args); return stats.uploadError; };
 	  exec.releaseExternalBitmap = (bitmap) => {
 	    stats.releaseCalls.push(bitmap);
-	    if (!stats.released.has(bitmap)) { stats.released.add(bitmap); stats.live = Math.max(0, stats.live - 1); }
+	    if (!stats.released.has(bitmap)) {
+	      stats.released.add(bitmap);
+	      stats.bitmaps.delete(bitmap);
+	      stats.live = stats.bitmaps.size;
+	    }
 	  };
 	  exec.dispose = () => {
 	    stats.disposed = true;
 	    for (const pending of stats.pending.values()) pending.canceled = true;
+	    stats.bitmaps.clear();
 	    stats.live = 0;
 	  };
 	  return exec;
@@ -228,30 +247,149 @@ func startExternalDecode(t *testing.T, d *Device, exec js.Value, data []byte, op
 
 func TestDecodeExternalBitmapJSGoFaultCancelsPendingDecode(t *testing.T) {
 	d, exec := newExternalImageMockDevice(t)
-	errCh := startExternalDecode(t, d, exec, browserPNG(t, 5, 3), ExternalDecodeOptions{}, 1)
+	// First publish a live bitmap so recordFault must clear both published
+	// bitmaps and pending decodes synchronously before waking waiters.
+	publishedCh := make(chan webgpu.ExternalBitmapInfo, 1)
+	go func() {
+		info, err := d.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{})
+		if err != nil {
+			t.Errorf("initial decode failed: %v", err)
+		}
+		publishedCh <- info
+	}()
+	waitExternalDecodeStart(t, exec, 1)
+	exec.Call("resolve", 1, 5, 3)
+	published := <-publishedCh
+	stats := exec.Get("stats")
+	if published.Bitmap == 0 || stats.Get("live").Int() != 1 {
+		t.Fatalf("published=%+v live=%d, want non-zero bitmap and live=1", published, stats.Get("live").Int())
+	}
+
+	errCh := startExternalDecode(t, d, exec, browserPNG(t, 5, 3), ExternalDecodeOptions{}, 2)
 	fault := errors.New("injected go-side fault")
 	d.recordFault(webgpu.StageDevice, false, fault)
-	if err := <-errCh; !errors.Is(err, fault) {
+	err := <-errCh
+	if !errors.Is(err, fault) {
 		t.Fatalf("decode err = %v, want injected fault", err)
 	}
-	stats := exec.Get("stats")
-	if stats.Get("cancelCalls").Int() != 1 {
-		t.Fatalf("cancelCalls = %d, want 1: a Go fault must cancel the pending JS decode", stats.Get("cancelCalls").Int())
+	if stage, ok := webgpu.StageOf(err); !ok || stage != webgpu.StageDevice {
+		t.Fatalf("decode err stage = (%v, %v), want StageDevice", stage, ok)
 	}
-	exec.Call("resolve", 1, 5, 3)
+	if stats.Get("closeExternalBitmapsCalls").Int() != 1 {
+		t.Fatalf("closeExternalBitmapsCalls = %d, want 1", stats.Get("closeExternalBitmapsCalls").Int())
+	}
+	if stats.Get("cancelCalls").Int() != 1 || stats.Get("cancelSnapshots").Length() != 1 {
+		t.Fatalf("cancelCalls = %d snapshots = %d, want 1", stats.Get("cancelCalls").Int(), stats.Get("cancelSnapshots").Length())
+	}
+	snap := stats.Get("cancelSnapshots").Index(0)
+	if snap.Get("closeCalls").Int() != 1 || snap.Get("live").Int() != 0 || !snap.Get("pendingCanceled").Bool() {
+		t.Fatalf("waiter woke before closeExternalBitmaps cleared state: closeCalls=%d live=%d pendingCanceled=%v",
+			snap.Get("closeCalls").Int(), snap.Get("live").Int(), snap.Get("pendingCanceled").Bool())
+	}
+	exec.Call("resolve", 2, 5, 3)
 	if stats.Get("lateCloses").Int() != 1 || stats.Get("live").Int() != 0 {
 		t.Fatalf("late bitmap closes=%d live=%d, want 1 and 0", stats.Get("lateCloses").Int(), stats.Get("live").Int())
 	}
+
+	// Simulate an orphan JS callback resolving after recordFault cleared
+	// pendingAsync (bypassing closeExternalBitmaps cancellation):
+	// handleJSAsyncResult must reclaim the bitmap via releaseDecodedResult.
+	js.Global().Call("eval", `(e) => {
+	  e.stats.bitmaps.set(99, { width: 5, height: 3 });
+	  e.stats.live = e.stats.bitmaps.size;
+	  e.callbacks.onAsyncResult(2, true, { bitmap: 99, width: 5, height: 3 });
+	}`).Invoke(exec)
+	if stats.Get("live").Int() != 0 {
+		t.Fatalf("orphan callback leaked bitmap: live=%d, want 0", stats.Get("live").Int())
+	}
+	relLen := stats.Get("releaseCalls").Length()
+	if relLen != 1 || stats.Get("releaseCalls").Index(0).Int() != 99 {
+		t.Fatalf("orphan callback releaseCalls len=%d, want [99]", relLen)
+	}
+
+	// Older test mocks without closeExternalBitmaps must be skipped cleanly.
+	d.callSafe("nonExistentMethod")
+}
+
+func TestExternalDecodeNilDeviceSafe(t *testing.T) {
+	var nilDev *Device
+	plan, err := prepareExternalDecode(browserPNG(t, 5, 3), ExternalDecodeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := nilDev.DecodeExternalBitmap(context.Background(), browserPNG(t, 5, 3), ExternalDecodeOptions{}); !errors.Is(err, ErrDeviceClosed) || info.Bitmap != 0 {
+		t.Fatalf("nil DecodeExternalBitmap = (%+v, %v), want ErrDeviceClosed", info, err)
+	}
+	if info, err := nilDev.finishExternalDecode(1, plan, asyncResult{ok: true}); !errors.Is(err, ErrDeviceClosed) || info.Bitmap != 0 {
+		t.Fatalf("nil finishExternalDecode = (%+v, %v), want ErrDeviceClosed", info, err)
+	}
+	nilDev.callSafe("closeExternalBitmaps")
 }
 
 func TestFinishExternalDecodeBufferedResultAfterStop(t *testing.T) {
+	injectedFault := errors.New("injected")
+	lostFault := errors.New("device lost during decode")
 	for _, test := range []struct {
-		name string
-		stop func(*Device)
-		want error
+		name         string
+		makeRes      func(d *Device, exec js.Value, reqID uint64, plan externalDecodePlan) asyncResult
+		stop         func(*Device)
+		wantErr      error
+		wantStage    webgpu.Stage
+		wantNotErr   error
+		wantNotSub   string
+		wantReleases int
 	}{
-		{name: "fault", stop: func(d *Device) { d.recordFault(webgpu.StageDevice, false, errors.New("injected")) }},
-		{name: "close", stop: (*Device).Close, want: ErrDeviceClosed},
+		{
+			name: "valid_after_fault",
+			makeRes: func(d *Device, exec js.Value, reqID uint64, plan externalDecodePlan) asyncResult {
+				exec.Call("decodeExternalBitmap", reqID, 0, 0, js.Global().Get("Array").New(0), plan.mime, js.Global().Get("Object").New())
+				exec.Call("resolve", reqID, 5, 3)
+				return asyncResult{}
+			},
+			stop:      func(d *Device) { d.recordFault(webgpu.StageDevice, false, injectedFault) },
+			wantErr:   injectedFault,
+			wantStage: webgpu.StageDevice,
+		},
+		{
+			name: "valid_after_close",
+			makeRes: func(d *Device, exec js.Value, reqID uint64, plan externalDecodePlan) asyncResult {
+				exec.Call("decodeExternalBitmap", reqID, 0, 0, js.Global().Get("Array").New(0), plan.mime, js.Global().Get("Object").New())
+				exec.Call("resolve", reqID, 5, 3)
+				return asyncResult{}
+			},
+			stop:    (*Device).Close,
+			wantErr: ErrDeviceClosed,
+		},
+		{
+			name: "fallback_after_close",
+			makeRes: func(_ *Device, _ js.Value, _ uint64, _ externalDecodePlan) asyncResult {
+				return asyncResult{ok: false, payload: js.Global().Call("eval", `({ fallback: true, message: "unsupported" })`)}
+			},
+			stop:       (*Device).Close,
+			wantErr:    ErrDeviceClosed,
+			wantNotErr: ErrFallbackCPU,
+		},
+		{
+			name: "fallback_after_device_lost",
+			makeRes: func(_ *Device, _ js.Value, _ uint64, _ externalDecodePlan) asyncResult {
+				return asyncResult{ok: false, payload: js.Global().Call("eval", `({ fallback: true, message: "unsupported" })`)}
+			},
+			stop:       func(d *Device) { d.recordFault(webgpu.StageDeviceLost, true, lostFault) },
+			wantErr:    lostFault,
+			wantStage:  webgpu.StageDeviceLost,
+			wantNotErr: ErrFallbackCPU,
+		},
+		{
+			name: "malformed_after_device_lost",
+			makeRes: func(_ *Device, _ js.Value, _ uint64, _ externalDecodePlan) asyncResult {
+				return asyncResult{ok: true, payload: js.Global().Call("eval", `({ bitmap: 7, width: "bad", height: 3 })`)}
+			},
+			stop:         func(d *Device) { d.recordFault(webgpu.StageDeviceLost, true, lostFault) },
+			wantErr:      lostFault,
+			wantStage:    webgpu.StageDeviceLost,
+			wantNotSub:   "malformed",
+			wantReleases: 1,
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			d, exec := newExternalImageMockDevice(t)
@@ -263,24 +401,41 @@ func TestFinishExternalDecodeBufferedResultAfterStop(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			exec.Call("decodeExternalBitmap", reqID, 0, 0, js.Global().Get("Array").New(0), plan.mime, js.Global().Get("Object").New())
-			exec.Call("resolve", reqID, 5, 3)
-			var res asyncResult
-			select {
-			case res = <-ch:
-			case <-time.After(2 * time.Second):
-				t.Fatal("decode result was not buffered")
+			res := test.makeRes(d, exec, reqID, plan)
+			if res.payload.IsUndefined() {
+				select {
+				case res = <-ch:
+				case <-time.After(2 * time.Second):
+					t.Fatal("decode result was not buffered")
+				}
 			}
 			test.stop(d)
 			info, err := d.finishExternalDecode(reqID, plan, res)
 			if err == nil || info.Bitmap != 0 {
 				t.Fatalf("finish after stop = (%+v, %v), want error and no handle", info, err)
 			}
-			if test.want != nil && !errors.Is(err, test.want) {
-				t.Fatalf("err = %v, want %v", err, test.want)
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("err = %v, want %v", err, test.wantErr)
+			}
+			if test.wantStage != 0 {
+				if stage, ok := webgpu.StageOf(err); !ok || stage != test.wantStage {
+					t.Fatalf("stage = (%v, %v), want %v", stage, ok, test.wantStage)
+				}
+			}
+			if test.wantNotErr != nil && errors.Is(err, test.wantNotErr) {
+				t.Fatalf("err = %v must not match %v", err, test.wantNotErr)
+			}
+			if test.wantNotSub != "" && strings.Contains(err.Error(), test.wantNotSub) {
+				t.Fatalf("err = %q must not contain %q", err.Error(), test.wantNotSub)
 			}
 			if live := exec.Get("stats").Get("live").Int(); live != 0 {
 				t.Fatalf("live bitmaps = %d, want 0", live)
+			}
+			if test.wantReleases > 0 {
+				rels := exec.Get("stats").Get("releaseCalls")
+				if rels.Length() != test.wantReleases || rels.Index(0).Int() != 7 {
+					t.Fatalf("releaseCalls len=%d, want %d releasing bitmap 7", rels.Length(), test.wantReleases)
+				}
 			}
 		})
 	}
@@ -369,17 +524,22 @@ func TestFinishExternalDecodeMalformedPayloadNoPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := []struct {
-		name    string
-		expr    string
-		wantRel int
+		name       string
+		expr       string
+		wantRel    int
+		wantSubstr string
 	}{
-		{name: "non_numeric_bitmap", expr: `({ bitmap: "bad", width: 5, height: 3 })`, wantRel: 0},
-		{name: "negative_bitmap", expr: `({ bitmap: -1, width: 5, height: 3 })`, wantRel: 0},
-		{name: "nan_bitmap", expr: `({ bitmap: NaN, width: 5, height: 3 })`, wantRel: 0},
-		{name: "non_numeric_width", expr: `({ bitmap: 7, width: "5", height: 3 })`, wantRel: 1},
-		{name: "negative_width", expr: `({ bitmap: 7, width: -5, height: 3 })`, wantRel: 1},
-		{name: "non_numeric_height", expr: `({ bitmap: 7, width: 5, height: null })`, wantRel: 1},
-		{name: "inf_height", expr: `({ bitmap: 7, width: 5, height: Infinity })`, wantRel: 1},
+		{name: "null_payload", expr: `null`, wantRel: 0, wantSubstr: "malformed external bitmap"},
+		{name: "missing_bitmap", expr: `({ width: 5, height: 3 })`, wantRel: 0, wantSubstr: "malformed external bitmap"},
+		{name: "zero_bitmap", expr: `({ bitmap: 0, width: 5, height: 3 })`, wantRel: 0, wantSubstr: "zero bitmap handle"},
+		{name: "non_numeric_bitmap", expr: `({ bitmap: "bad", width: 5, height: 3 })`, wantRel: 0, wantSubstr: "malformed external bitmap"},
+		{name: "negative_bitmap", expr: `({ bitmap: -1, width: 5, height: 3 })`, wantRel: 0, wantSubstr: "malformed external bitmap"},
+		{name: "nan_bitmap", expr: `({ bitmap: NaN, width: 5, height: 3 })`, wantRel: 0, wantSubstr: "malformed external bitmap"},
+		{name: "missing_width", expr: `({ bitmap: 7, height: 3 })`, wantRel: 1, wantSubstr: "malformed external bitmap"},
+		{name: "non_numeric_width", expr: `({ bitmap: 7, width: "5", height: 3 })`, wantRel: 1, wantSubstr: "malformed external bitmap"},
+		{name: "negative_width", expr: `({ bitmap: 7, width: -5, height: 3 })`, wantRel: 1, wantSubstr: "malformed external bitmap"},
+		{name: "non_numeric_height", expr: `({ bitmap: 7, width: 5, height: null })`, wantRel: 1, wantSubstr: "malformed external bitmap"},
+		{name: "inf_height", expr: `({ bitmap: 7, width: 5, height: Infinity })`, wantRel: 1, wantSubstr: "malformed external bitmap"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,6 +548,12 @@ func TestFinishExternalDecodeMalformedPayloadNoPanic(t *testing.T) {
 			info, err := d.finishExternalDecode(1, plan, asyncResult{ok: true, payload: payload})
 			if err == nil || info.Bitmap != 0 {
 				t.Fatalf("finishExternalDecode(%s) = (%+v, %v), want error", tc.name, info, err)
+			}
+			if errors.Is(err, image.ErrFormat) {
+				t.Fatalf("finishExternalDecode(%s) err = %v must not match image.ErrFormat", tc.name, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("finishExternalDecode(%s) err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
 			}
 			if got := exec.Get("stats").Get("releaseCalls").Length(); got != tc.wantRel {
 				t.Fatalf("releaseCalls = %d, want %d", got, tc.wantRel)

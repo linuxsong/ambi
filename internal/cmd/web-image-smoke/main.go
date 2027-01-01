@@ -20,6 +20,7 @@ import (
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/browser"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
+	"github.com/linuxsong/ambi/internal/imagepolicy"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/swrender"
@@ -211,8 +212,8 @@ func (r *smokeRunner) testWebP() error {
 	if got := img.RGBAAt(8, 4); got.R < 250 || got.G > 2 || got.B > 2 || got.A != 255 {
 		return fmt.Errorf("static WebP pixel=%+v, want opaque red", got)
 	}
-	if _, err := r.dev.DecodeExternalBitmap(r.ctx, staticWebP(1, true), browser.ExternalDecodeOptions{}); err == nil {
-		return errors.New("animated WebP was admitted")
+	if _, err := r.dev.DecodeExternalBitmap(r.ctx, staticWebP(1, true), browser.ExternalDecodeOptions{}); !errors.Is(err, image.ErrFormat) || errors.Is(err, browser.ErrFallbackCPU) {
+		return fmt.Errorf("animated WebP err=%w, want image.ErrFormat without CPU fallback", err)
 	}
 	fmt.Println("SMOKE_STEP group_3_webp exif_neutralized=1 animated_rejected=1 PASS")
 	return nil
@@ -571,8 +572,8 @@ func (r *smokeRunner) testInFlightCancel() error {
 
 func (r *smokeRunner) testAdmissionAndLifetime() error {
 	before := r.dev.DecodeCallCount()
-	if _, err := r.dev.DecodeExternalBitmap(r.ctx, oversizedPNGHeader(), browser.ExternalDecodeOptions{}); err == nil {
-		return errors.New("oversized PNG was admitted")
+	if _, err := r.dev.DecodeExternalBitmap(r.ctx, oversizedPNGHeader(), browser.ExternalDecodeOptions{}); !errors.Is(err, imagepolicy.ErrImageTooLarge) || errors.Is(err, browser.ErrFallbackCPU) {
+		return fmt.Errorf("oversized PNG err=%w, want ErrImageTooLarge without CPU fallback", err)
 	}
 	malformed, err := malformedEXIFJPEG()
 	if err != nil {
@@ -583,8 +584,8 @@ func (r *smokeRunner) testAdmissionAndLifetime() error {
 	}
 	cancelled, cancel := context.WithCancel(r.ctx)
 	cancel()
-	if _, err := r.dev.DecodeExternalBitmap(cancelled, staticWebP(1, false), browser.ExternalDecodeOptions{}); err == nil {
-		return errors.New("cancelled decode succeeded")
+	if _, err := r.dev.DecodeExternalBitmap(cancelled, staticWebP(1, false), browser.ExternalDecodeOptions{}); !errors.Is(err, context.Canceled) || errors.Is(err, browser.ErrFallbackCPU) {
+		return fmt.Errorf("cancelled decode err=%w, want context.Canceled without CPU fallback", err)
 	}
 	if got := r.dev.DecodeCallCount(); got != before {
 		return fmt.Errorf("rejected decode calls=%d, want %d", got, before)
@@ -652,9 +653,6 @@ func run() error {
 		return fmt.Errorf("LiveExternalBitmaps before close=%d", live)
 	}
 	gpuCtx.Close()
-	if live := dev.LiveExternalBitmaps(); live != 0 {
-		return fmt.Errorf("LiveExternalBitmaps after close=%d", live)
-	}
 	if live := dev.LiveJSFuncs(); live != 0 {
 		return fmt.Errorf("LiveJSFuncs after close=%d", live)
 	}

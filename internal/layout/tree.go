@@ -163,8 +163,9 @@ func (l Layout) ScrollWidth() float32 {
 	return f32Max(0, l.ContentSize.Width+f32Min(l.Scrollbar.Width, l.Size.Width)-l.Size.Width+l.Border.Left+l.Border.Right)
 }
 
-// ObservedConstraints holds the feed-forward constraints available to an
-// observed node's content box from the most recent PerformLayout pass.
+// ObservedConstraints holds the logical-pixel content-box bounds from the most
+// recent PerformLayout pass. Tight bounds are independent of the observed
+// subtree; loose maxima are soft offers which automatic minimum sizes may exceed.
 // Active is false when the node has not been laid out, is hidden/collapsed, or
 // had its subtree cache cleared.
 type ObservedConstraints struct {

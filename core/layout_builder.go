@@ -21,9 +21,14 @@ var (
 	errLayoutBuilderIterationLimit   = errors.New("core: LayoutBuilder exceeded iteration limit")
 )
 
-// BoxConstraints describes the four-quadrant width and height bounds offered to
-// a LayoutBuilder content box (Tight, Bounded Loose, Mixed, or Unbounded).
-// MaxWidth and MaxHeight use +Inf when unbounded.
+// BoxConstraints describes the width and height bounds offered to a
+// LayoutBuilder content box, in logical pixels.
+//
+// An axis is tight when Min == Max. Tight is strict: the content box has exactly
+// that size whatever subtree the builder returns. Otherwise Max is a soft offer:
+// the space available while content does not trigger an automatic minimum size.
+// Content may exceed it under CSS min-size:auto rules. Max never depends on the
+// builder's own subtree. MaxWidth and MaxHeight are +Inf when no such offer exists.
 type BoxConstraints struct {
 	MinWidth  float32
 	MaxWidth  float32

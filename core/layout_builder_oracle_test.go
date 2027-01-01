@@ -1060,13 +1060,13 @@ func buildWave17ScopeRoot(c4Built *int, c4State *State[int], c4Width *State[floa
 	return Row(
 		makeWaveChain(1, 7, 20),
 		LayoutBuilder(func(_ *Cx, constraints BoxConstraints) Element {
-			if constraints.MinWidth >= 390 {
+			if constraints.MaxWidth >= 390 {
 				return Div().Style(NewStyle().Width(10).Height(20).Build())
 			}
 			return Row(
 				makeWaveChain(2, 7, 20),
 				LayoutBuilder(func(_ *Cx, innerC BoxConstraints) Element {
-					if innerC.MinWidth >= 370 {
+					if innerC.MaxWidth >= 370 {
 						return Div().Style(NewStyle().Width(10).Height(20).Build())
 					}
 					return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
@@ -1085,7 +1085,7 @@ func buildWave17ScopeRoot(c4Built *int, c4State *State[int], c4Width *State[floa
 						}).ID("wave17-c4").Style(NewStyle().Width(w).Height(20).Build())
 					}).Style(NewStyle().Width(80).Height(20).Build())
 				}).Style(NewStyle().Flex1().Height(20).Build()),
-			).Style(NewStyle().Width(constraints.MinWidth).Height(20).Build())
+			).Style(NewStyle().Width(constraints.MaxWidth).Height(20).Build())
 		}).Style(NewStyle().Flex1().Height(20).Build()),
 	).Style(NewStyle().Width(400).Height(40).Build())
 }
@@ -1193,7 +1193,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 				settled := pingStep.Get(cx) > 0
 				if !IsVerifyReadOnly(cx) {
 					lbBCalls++
-					observedWidths = append(observedWidths, constraints.MinWidth)
+					observedWidths = append(observedWidths, constraints.MaxWidth)
 				}
 				if settled {
 					return Div().ID("cycle-b-done").Style(NewStyle().Width(50).Height(30).Build())
@@ -1428,7 +1428,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 				return Div().ID("inner-seq-leaf").Style(NewStyle().Width(w).Height(20).Build())
 			}).ID("inner-seq-lb").Style(NewStyle().Height(20).Shrink(0).Build()),
 			LayoutBuilder(func(_ *Cx, constraints BoxConstraints) Element {
-				return Div().ID("outer-seq-sib").Style(NewStyle().Width(constraints.MinWidth).Height(20).Build())
+				return Div().ID("outer-seq-sib").Style(NewStyle().Width(constraints.MaxWidth).Height(20).Build())
 			}).Style(NewStyle().Flex1().Height(20).Build()),
 		).Style(NewStyle().Width(300).Height(40).Build())
 

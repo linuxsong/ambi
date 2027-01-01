@@ -356,6 +356,12 @@ type feedForwardAxis struct {
 	tight           bool
 	basisKnown      bool
 	unboundedScroll bool
+	fills           bool
+}
+
+func (a feedForwardAxis) withFills(fills bool) feedForwardAxis {
+	a.fills = fills && !a.tight && isFinite64(a.max)
+	return a
 }
 
 // feedForwardCtx carries the two-axis feed-forward provenance for the node
@@ -563,7 +569,7 @@ func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
 	return looseFFAxis(lo, hi, in.parent.basisKnown, in.parent.unboundedScroll)
 }
 
-func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwardCtx, effScale float64) feedForwardCtx {
+func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwardCtx, pbSum Size[float64], effScale float64) feedForwardCtx {
 	if !incoming.valid {
 		return feedForwardCtx{}
 	}
@@ -572,10 +578,6 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 
 	unknownPBX := hasPercentEdgesX(style) && !incoming.x.basisKnown
 	unknownPBY := hasPercentEdgesY(style) && !incoming.x.basisKnown
-
-	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width, effScale)
-	border := resolveRectOrZero(style.Border, inputs.parentSize.Width, effScale)
-	pbSum := sumAxes(rectAdd(padding, border))
 
 	rawUnkPrefX := inherent && axisDimUnknown(style.Size.Width, incoming.x.basisKnown, unknownPBX, style.BoxSizing)
 	rawUnkPrefY := inherent && axisDimUnknown(style.Size.Height, incoming.y.basisKnown, unknownPBY, style.BoxSizing)
@@ -670,7 +672,7 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 		inherentMode:         inherent,
 		containerClampsKnown: containerClampsKnownX,
 		ratioHeightCap:       none,
-	})
+	}).withFills(incoming.x.fills)
 
 	ratioHeightCap := none
 	if inherent && aspectRatio.isSome() {
@@ -697,7 +699,7 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 		inherentMode:         inherent,
 		containerClampsKnown: containerClampsKnownY,
 		ratioHeightCap:       ratioHeightCap,
-	})
+	}).withFills(incoming.y.fills)
 
 	return newFeedForwardCtx(outX, outY)
 }
@@ -723,19 +725,16 @@ func toInnerSingleAxis(self feedForwardAxis, overflow Overflow, inset float64, u
 	if !math.IsInf(self.max, 1) {
 		hi = f64Max(self.max-inset, 0)
 	}
-	return looseFFAxis(lo, hi, false, self.unboundedScroll)
+	return looseFFAxis(lo, hi, false, self.unboundedScroll).withFills(self.fills)
 }
 
-func toInnerFeedForward(style *Style, inputs layoutInput, selfFF feedForwardCtx, effScale float64) feedForwardCtx {
+func toInnerFeedForward(style *Style, selfFF feedForwardCtx, inset Size[float64], effScale float64) feedForwardCtx {
 	if !selfFF.valid {
 		return feedForwardCtx{}
 	}
 	unknownPBX := hasPercentEdgesX(style) && !selfFF.x.basisKnown
 	unknownPBY := hasPercentEdgesY(style) && !selfFF.x.basisKnown
 
-	padding := resolveRectOrZero(style.Padding, inputs.parentSize.Width, effScale)
-	border := resolveRectOrZero(style.Border, inputs.parentSize.Width, effScale)
-	inset := sumAxes(rectAdd(padding, border))
 	if style.Overflow.Y == OverflowScroll {
 		inset.Width += float64(style.ScrollbarWidth) * effScale
 	}
@@ -762,15 +761,19 @@ func axisToObservedBounds(a feedForwardAxis) (minV, maxV float64) {
 }
 
 func (t *Tree) recordObservedConstraints(id NodeID, n *node, inputs layoutInput) {
-	selfFF := refineSelfFeedForward(&n.style, inputs, t.curFeedForward, t.effScale())
-	innerFF := toInnerFeedForward(&n.style, inputs, selfFF, t.effScale())
+	effScale := t.effScale()
+	padding := resolveRectOrZero(n.style.Padding, inputs.parentSize.Width, effScale)
+	border, _ := resolveBorder(n.style.Border, inputs.parentSize.Width, t.activeRoundingScale)
+	pbSum := sumAxes(rectAdd(padding, border))
+	selfFF := refineSelfFeedForward(&n.style, inputs, t.curFeedForward, pbSum, effScale)
+	innerFF := toInnerFeedForward(&n.style, selfFF, pbSum, effScale)
 	minW, maxW := axisToObservedBounds(innerFF.x)
 	minH, maxH := axisToObservedBounds(innerFF.y)
 	t.observedConstraints[id] = ObservedConstraints{
-		MinWidth:  minW,
-		MaxWidth:  maxW,
-		MinHeight: minH,
-		MaxHeight: maxH,
+		MinWidth:  minW / effScale,
+		MaxWidth:  maxW / effScale,
+		MinHeight: minH / effScale,
+		MaxHeight: maxH / effScale,
 		Active:    true,
 	}
 }

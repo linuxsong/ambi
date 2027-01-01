@@ -115,9 +115,9 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	c := computeGridContainerConstants(style, inputs, t.activeRoundingScale, effScale)
 
 	var gridFF gridFeedForwardCtx
-	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && t.curFeedForward.valid {
-		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward, t.effScale())
-		gridFF.innerFF = toInnerFeedForward(style, inputs, selfFF, t.effScale())
+	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && t.hasObservedInSubtree(node) && t.curFeedForward.valid {
+		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward, c.paddingBorderSize, t.effScale())
+		gridFF.innerFF = toInnerFeedForward(style, selfFF, c.paddingBorderSize, t.effScale())
 		gridFF.justifyContent = c.justifyContent
 		gridFF.alignContent = c.alignContent
 		gridFF.valid = gridFF.innerFF.valid
@@ -223,7 +223,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		items,
 		trackEstimateMaxDefinite,
 		false,
-		gridFF.valid && gridFF.innerFF.x.tight,
 	)
 
 	var initialColumnSum float64
@@ -260,7 +259,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 		items,
 		trackEstimateBaseSize,
 		needsBaselineContributions,
-		gridFF.valid && gridFF.innerFF.y.tight,
 	)
 
 	var initialRowSum float64
@@ -333,7 +331,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			items,
 			trackEstimateBaseSize,
 			false,
-			gridFF.valid && gridFF.innerFF.x.tight,
 		)
 		// Account for the new distributed gutter as well as the column
 		// widths before asking for intrinsic baseline contributions again.
@@ -385,7 +382,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			items,
 			trackEstimateBaseSize,
 			needsBaselineContributions,
-			gridFF.valid && gridFF.innerFF.y.tight,
 		)
 	}
 
@@ -438,6 +434,8 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	if gridFF.valid && inputs.runMode == runModePerformLayout {
 		gridFF.columns = columns
 		gridFF.rows = rows
+		gridFF.softColumns = newGridSoftAxis(columns, gridFF.innerFF.x, gridFF.justifyContent, colAutoReps > 0, effScale)
+		gridFF.softRows = newGridSoftAxis(rows, gridFF.innerFF.y, gridFF.alignContent, rowAutoReps > 0, effScale)
 		gridFFPtr = &gridFF
 	}
 	baselineItem := gridBaselineItem(items)

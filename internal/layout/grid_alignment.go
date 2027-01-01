@@ -149,7 +149,7 @@ func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF64], res
 		Height: optIntoAvailableMinContent(available.Height),
 	}
 	var prevFF feedForwardCtx
-	hasFF := mode == runModePerformLayout && gridFF != nil && gridFF.valid && len(t.observedConstraints) > 0
+	hasFF := mode == runModePerformLayout && gridFF != nil && gridFF.valid && len(t.observedConstraints) > 0 && t.hasObservedInSubtree(it.node)
 	if hasFF {
 		prevFF = t.curFeedForward
 		t.curFeedForward = t.buildGridItemFeedForward(it, area, result, clamped, minSize, maxSize, gridFF)
@@ -326,6 +326,8 @@ type gridFeedForwardCtx struct {
 	innerFF        feedForwardCtx
 	columns        []gridTrack
 	rows           []gridTrack
+	softColumns    gridSoftAxis
+	softRows       gridSoftAxis
 	justifyContent AlignContent
 	alignContent   AlignContent
 	valid          bool
@@ -340,66 +342,199 @@ func isDistributedTrackAlignment(a AlignContent) bool {
 	}
 }
 
-func gridTrackIsFixed(tr *gridTrack, axisDefinite bool) bool {
-	return gridTrackIsPureFixed(tr, axisDefinite) || tr.expandedFrFixed || tr.stretchedSingleAuto
+type gridSoftAxis struct {
+	space, level, frSize, share, rest        float64
+	basis                                    optF64
+	static, weak, placementVaries, stretches bool
 }
 
-func resolveGridItemAreaAxisFF(tracks []gridTrack, span line[uint16], areaSize optF64, align AlignContent, containerAxisFF feedForwardAxis, effScale float64) (fixed bool, areaMax float64) {
-	axisDefinite := containerAxisFF.tight
+func gridTracksStatic(tracks []gridTrack) bool {
+	for i := range tracks {
+		track := &tracks[i]
+		if !track.isCollapsed && (!track.minTrackSizingFunction.isLengthOrPercent() ||
+			!track.maxTrackSizingFunction.isLengthOrPercent() && !track.isFlexible()) {
+			return false
+		}
+	}
+	return true
+}
+
+func gridTracksUniform(tracks []gridTrack) bool {
+	var first *gridTrack
+	for i := range tracks {
+		track := &tracks[i]
+		if track.kind == gridTrackKindGutter || track.isCollapsed {
+			continue
+		}
+		if first == nil {
+			first = track
+		} else if track.minTrackSizingFunction != first.minTrackSizingFunction ||
+			track.maxTrackSizingFunction != first.maxTrackSizingFunction {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *gridSoftAxis) floor(track *gridTrack, effScale float64) float64 {
+	return track.minTrackSizingFunction.definiteValue(s.basis, effScale).unwrapOr(0)
+}
+
+func (s *gridSoftAxis) room(track *gridTrack, effScale float64) float64 {
+	limit := track.maxTrackSizingFunction.definiteValue(s.basis, effScale)
+	return f64Max(limit.unwrapOr(0)-s.floor(track, effScale), 0)
+}
+
+func (s *gridSoftAxis) trackStatic(track *gridTrack, axisTight bool, effScale float64) bool {
+	return track.isCollapsed || (axisTight || !track.usesPercentage()) &&
+		track.minTrackSizingFunction.isLengthOrPercent() &&
+		track.maxTrackSizingFunction.isLengthOrPercent() && s.room(track, effScale) == 0
+}
+
+func (s *gridSoftAxis) trackSize(track *gridTrack, effScale float64) (size float64, contentSized bool) {
+	floor := s.floor(track, effScale)
+	switch {
+	case track.isFlexible():
+		return f64Max(floor, s.frSize*track.flexFactor()), false
+	case track.maxTrackSizingFunction.isLengthOrPercent():
+		return floor + f64Min(s.level, s.room(track, effScale)), false
+	case s.stretches && track.maxTrackSizingFunction.isAuto():
+		return floor + s.share, false
+	}
+	return floor, true
+}
+
+func (s *gridSoftAxis) solveFr(tracks []gridTrack, effScale float64) float64 {
+	size := posInf64
+	for range len(tracks) + 1 {
+		var used, factors float64
+		for i := range tracks {
+			track := &tracks[i]
+			if track.isFlexible() && track.flexFactor()*size >= s.floor(track, effScale) {
+				factors += track.flexFactor()
+				continue
+			}
+			trackSize, _ := s.trackSize(track, effScale)
+			used += trackSize
+		}
+		next := f64Max((s.space-used)/f64Max(factors, 1), 0)
+		if next == size {
+			break
+		}
+		size = next
+	}
+	return size
+}
+
+func newGridSoftAxis(tracks []gridTrack, axisFF feedForwardAxis, align AlignContent, autoRepeat bool, effScale float64) gridSoftAxis {
+	soft := gridSoftAxis{space: axisFF.max, basis: none}
+	if axisFF.tight {
+		soft.basis = some(axisFF.min)
+		soft.static = gridTracksStatic(tracks)
+		if soft.static {
+			return soft
+		}
+	} else if autoRepeat {
+		soft.weak = true
+		soft.placementVaries = !gridTracksUniform(tracks)
+		return soft
+	}
+	var floorSum float64
+	autoCount, hasFr := 0, false
+	for i := range tracks {
+		track := &tracks[i]
+		if !axisFF.tight && track.usesPercentage() {
+			soft.weak = true
+			return soft
+		}
+		floorSum += soft.floor(track, effScale)
+		hasFr = hasFr || track.isFlexible()
+		if track.maxTrackSizingFunction.isAuto() {
+			autoCount++
+		}
+	}
+	if !isFinite64(soft.space) {
+		return soft
+	}
+	soft.rest = f64Max(soft.space-floorSum, 0)
+	free := soft.rest
+	for range tracks {
+		growing, step := 0, posInf64
+		for i := range tracks {
+			if room := soft.room(&tracks[i], effScale) - soft.level; room > 0 {
+				growing++
+				step = f64Min(step, room)
+			}
+		}
+		if growing == 0 || free <= 0 {
+			break
+		}
+		step = f64Min(step, free/float64(growing))
+		soft.level += step
+		free -= step * float64(growing)
+	}
+	if hasFr {
+		soft.frSize = soft.solveFr(tracks, effScale)
+	} else if autoCount > 0 && align == AlignContentStretch && (axisFF.tight || axisFF.fills) {
+		soft.share, soft.stretches = f64Max(free, 0)/float64(autoCount), true
+	}
+	return soft
+}
+
+func resolveGridItemAreaAxisFF(tracks []gridTrack, span line[uint16], areaSize optF64, align AlignContent, containerAxisFF feedForwardAxis, soft *gridSoftAxis, effScale float64) (fixed bool, areaMax float64, fills bool) {
 	lo := int(span.start) + 1
 	hi := int(span.end)
 	if hi <= lo {
-		return true, 0
+		return true, 0, false
 	}
-	allSpanFixed := true
-	for k := lo; k < hi; k++ {
-		if !gridTrackIsFixed(&tracks[k], axisDefinite) {
-			allSpanFixed = false
-			break
+	distributed := hi-lo > 1 && isDistributedTrackAlignment(align)
+	fixed = soft.static
+	if !fixed && !distributed && !soft.placementVaries {
+		fixed = true
+		for k := lo; k < hi && fixed; k++ {
+			fixed = soft.trackStatic(&tracks[k], containerAxisFF.tight, effScale)
 		}
 	}
-	if allSpanFixed && hi-lo > 1 && isDistributedTrackAlignment(align) {
-		if !axisDefinite {
-			allSpanFixed = false
-		} else {
-			for k := range tracks {
-				if !gridTrackIsFixed(&tracks[k], axisDefinite) {
-					allSpanFixed = false
-					break
-				}
+	if fixed {
+		return true, areaSize.unwrapOr(0), false
+	}
+	if distributed || soft.weak {
+		return false, soft.space, false
+	}
+	if !isFinite64(soft.space) {
+		for k := lo; k < hi; k++ {
+			track := &tracks[k]
+			if track.isCollapsed {
+				continue
 			}
+			if track.usesPercentage() && !containerAxisFF.basisKnown {
+				return false, posInf64, false
+			}
+			if track.kind == gridTrackKindGutter {
+				areaMax += track.baseSize
+				continue
+			}
+			limit := track.maxTrackSizingFunction.definiteLimit(soft.basis, effScale)
+			if limit.isNone() {
+				return false, posInf64, false
+			}
+			areaMax += float64(limit)
 		}
+		return false, areaMax, false
 	}
-	if allSpanFixed {
-		return true, areaSize.unwrapOr(0)
-	}
-	if hi-lo > 1 && isDistributedTrackAlignment(align) {
-		return false, posInf64
-	}
-	basis := none
-	if containerAxisFF.tight {
-		basis = some(containerAxisFF.min)
-	}
-	var maxSum float64
+	var extra float64
+	contentSized := false
 	for k := lo; k < hi; k++ {
-		tr := &tracks[k]
-		if tr.isCollapsed {
-			continue
+		size, fromContent := soft.trackSize(&tracks[k], effScale)
+		areaMax += size
+		if fromContent {
+			contentSized = true
+			limit := tracks[k].maxTrackSizingFunction.fitContentLimit(soft.basis, effScale)
+			extra += f64Min(soft.rest, f64Max(limit.unwrapOr(posInf64)-size, 0))
 		}
-		if tr.usesPercentage() && !containerAxisFF.basisKnown {
-			return false, posInf64
-		}
-		if tr.kind == gridTrackKindGutter {
-			maxSum += tr.baseSize
-			continue
-		}
-		lim := tr.maxTrackSizingFunction.definiteLimit(basis, effScale)
-		if lim.isNone() {
-			return false, posInf64
-		}
-		maxSum += float64(lim)
 	}
-	return false, maxSum
+	areaMax += f64Min(extra, soft.rest)
+	return false, areaMax, (containerAxisFF.tight || containerAxisFF.fills) && !contentSized
 }
 
 type gridItemAxisFFInput struct {
@@ -411,7 +546,9 @@ type gridItemAxisFFInput struct {
 	maxVal          optF64
 	pb              float64
 	marginSum       float64
-	hasDefiniteMarg bool
+	areaFills       bool
+	stretched       bool
+	softPref        optF64
 	knownFromSelf   bool
 	knownFromStr    bool
 	knownFromAR     bool
@@ -442,10 +579,15 @@ func resolveGridItemSingleAxisFF(in gridItemAxisFFInput) feedForwardAxis {
 	if clean && in.maxVal.isSome() {
 		hi = f64Min(hi, float64(in.maxVal))
 	}
-	if clean && !in.unkMargin && in.hasDefiniteMarg && isFinite64(in.areaMax) {
+	fills := false
+	if clean && !in.unkMargin && isFinite64(in.areaMax) {
 		hi = f64Min(hi, f64Max(in.areaMax-in.marginSum, 0))
+		fills = in.areaFills && in.stretched
+		if in.softPref.isSome() {
+			hi, fills = f64Min(hi, float64(in.softPref)), in.areaFills
+		}
 	}
-	return looseFFAxis(lo, hi, in.areaFixed, in.unboundedScroll)
+	return looseFFAxis(lo, hi, in.areaFixed, in.unboundedScroll).withFills(fills)
 }
 
 func (t *Tree) buildGridItemFeedForward(
@@ -456,8 +598,8 @@ func (t *Tree) buildGridItemFeedForward(
 	gridFF *gridFeedForwardCtx,
 ) feedForwardCtx {
 	style := &t.nodes[it.node].style
-	areaFixedX, areaMaxX := resolveGridItemAreaAxisFF(gridFF.columns, it.columnIndexes, area.Width, gridFF.justifyContent, gridFF.innerFF.x, t.effScale())
-	areaFixedY, areaMaxY := resolveGridItemAreaAxisFF(gridFF.rows, it.rowIndexes, area.Height, gridFF.alignContent, gridFF.innerFF.y, t.effScale())
+	areaFixedX, areaMaxX, areaFillsX := resolveGridItemAreaAxisFF(gridFF.columns, it.columnIndexes, area.Width, gridFF.justifyContent, gridFF.innerFF.x, &gridFF.softColumns, t.effScale())
+	areaFixedY, areaMaxY, areaFillsY := resolveGridItemAreaAxisFF(gridFF.rows, it.rowIndexes, area.Height, gridFF.alignContent, gridFF.innerFF.y, &gridFF.softRows, t.effScale())
 
 	unkPBX := hasPercentEdgesX(style) && !areaFixedX
 	unkPBY := hasPercentEdgesY(style) && !areaFixedX
@@ -520,6 +662,13 @@ func (t *Tree) buildGridItemFeedForward(
 	knownXFromAR := it.aspectRatio.isSome() && style.Size.Width.IsAuto() && !stretchedX && (knownYFromSelf || knownYFromStr)
 	knownYFromAR := it.aspectRatio.isSome() && style.Size.Height.IsAuto() && !stretchedY && (knownXFromSelf || knownXFromStr)
 	pb := sumAxes(rectAdd(result.box.padding, result.box.border))
+	softPrefX, softPrefY := none, none
+	if unkPrefX && style.Size.Width.Kind == DimPercent && style.BoxSizing != ContentBox && isFinite64(areaMaxX) {
+		softPrefX = some(areaMaxX * float64(style.Size.Width.Value) / 100)
+	}
+	if unkPrefY && style.Size.Height.Kind == DimPercent && style.BoxSizing != ContentBox && isFinite64(areaMaxY) {
+		softPrefY = some(areaMaxY * float64(style.Size.Height.Value) / 100)
+	}
 
 	outX := resolveGridItemSingleAxisFF(gridItemAxisFFInput{
 		areaFixed:       areaFixedX,
@@ -530,7 +679,9 @@ func (t *Tree) buildGridItemFeedForward(
 		maxVal:          maxSize.Width,
 		pb:              pb.Width,
 		marginSum:       result.margin.Left.unwrapOr(0) + result.margin.Right.unwrapOr(0),
-		hasDefiniteMarg: hasDefMargX,
+		areaFills:       areaFillsX,
+		stretched:       stretchedX,
+		softPref:        softPrefX,
 		knownFromSelf:   knownXFromSelf,
 		knownFromStr:    knownXFromStr,
 		knownFromAR:     knownXFromAR,
@@ -549,7 +700,9 @@ func (t *Tree) buildGridItemFeedForward(
 		maxVal:          maxSize.Height,
 		pb:              pb.Height,
 		marginSum:       result.margin.Top.unwrapOr(0) + result.margin.Bottom.unwrapOr(0),
-		hasDefiniteMarg: hasDefMargY,
+		areaFills:       areaFillsY,
+		stretched:       stretchedY,
+		softPref:        softPrefY,
 		knownFromSelf:   knownYFromSelf,
 		knownFromStr:    knownYFromStr,
 		knownFromAR:     knownYFromAR,

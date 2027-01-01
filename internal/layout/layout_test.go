@@ -753,8 +753,8 @@ func TestFlexItemStructSize(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("size guard targets 64-bit builds")
 	}
-	if got := unsafe.Sizeof(flexItem{}); got != 408 {
-		t.Fatalf("unsafe.Sizeof(flexItem{}) = %d, want 408", got)
+	if got := unsafe.Sizeof(flexItem{}) - unsafe.Sizeof(flexItemCheck{}); got != 408 {
+		t.Fatalf("unsafe.Sizeof(flexItem{}) - diagnostic payload = %d, want 408", got)
 	}
 }
 

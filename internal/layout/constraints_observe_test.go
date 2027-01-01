@@ -97,9 +97,13 @@ func mkStyle(mut func(*Style)) Style {
 	return s
 }
 
-func mustComputeObs(t *testing.T, tr *Tree, root NodeID, avail Size[AvailableSpace]) {
+func mustComputeObs(t *testing.T, tr *Tree, root NodeID, avail Size[AvailableSpace], options ...Options) {
 	t.Helper()
-	if err := tr.Compute(root, avail, Options{}); err != nil {
+	opts := Options{}
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	if err := tr.Compute(root, avail, opts); err != nil {
 		t.Fatalf("Compute failed: %v", err)
 	}
 }
@@ -233,7 +237,7 @@ func TestObservedConstraintsFourQuadrantsAndSolvers(t *testing.T) {
 		tr.SetChildren(row, single)
 		tr.ObserveConstraints(single, true)
 		mustComputeObs(t, tr, row, Size[AvailableSpace]{Width: Definite(400), Height: Definite(120)})
-		assertObs(t, "single Grow(1).BasisAuto()", tr.ObservedConstraints(single), 400, 400, 120, 120, true)
+		assertObs(t, "single Grow(1).BasisAuto()", tr.ObservedConstraints(single), 0, 400, 120, 120, true)
 
 		a := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Length(0) }))
 		b := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Length(0) }))
@@ -241,15 +245,15 @@ func TestObservedConstraintsFourQuadrantsAndSolvers(t *testing.T) {
 		tr.ObserveConstraints(a, true)
 		tr.ObserveConstraints(b, true)
 		mustComputeObs(t, tr, row, Size[AvailableSpace]{Width: Definite(400), Height: Definite(120)})
-		assertObs(t, "dual Flex1 a", tr.ObservedConstraints(a), 200, 200, 120, 120, true)
-		assertObs(t, "dual Flex1 b", tr.ObservedConstraints(b), 200, 200, 120, 120, true)
+		assertObs(t, "dual Flex1 a", tr.ObservedConstraints(a), 0, 200, 120, 120, true)
+		assertObs(t, "dual Flex1 b", tr.ObservedConstraints(b), 0, 200, 120, 120, true)
 
 		sideFixed := tr.NewNode(mkStyle(func(s *Style) { s.Size = Size[Dimension]{Width: Length(100), Height: Auto()}; s.FlexShrink = 0 }))
 		mainAuto := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Auto() }))
 		tr.SetChildren(row, sideFixed, mainAuto)
 		tr.ObserveConstraints(mainAuto, true)
 		mustComputeObs(t, tr, row, Size[AvailableSpace]{Width: Definite(400), Height: Definite(120)})
-		assertObs(t, "sidebar(shrink=0)+main(grow=1,auto)", tr.ObservedConstraints(mainAuto), 300, 300, 120, 120, true)
+		assertObs(t, "sidebar(shrink=0)+main(grow=1,auto)", tr.ObservedConstraints(mainAuto), 0, 300, 120, 120, true)
 
 		sideShrink := tr.NewNode(mkStyle(func(s *Style) { s.Size = Size[Dimension]{Width: Length(100), Height: Auto()}; s.FlexShrink = 1 }))
 		tr.SetChildren(row, sideShrink, mainAuto)
@@ -258,14 +262,14 @@ func TestObservedConstraintsFourQuadrantsAndSolvers(t *testing.T) {
 		if !obs.Active || obs.MinWidth == obs.MaxWidth {
 			t.Fatalf("expected Loose width when sibling can shrink: %+v", obs)
 		}
-		assertObs(t, "sidebar(shrink=1)+main cross stays tight", obs, 0, inf, 120, 120, true)
+		assertObs(t, "sidebar(shrink=1)+main cross stays tight", obs, 0, 300, 120, 120, true)
 
 		g1 := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Auto() }))
 		g2 := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Auto() }))
 		tr.SetChildren(row, g1, g2)
 		tr.ObserveConstraints(g1, true)
 		mustComputeObs(t, tr, row, Size[AvailableSpace]{Width: Definite(400), Height: Definite(120)})
-		assertObs(t, "dual Grow(1).BasisAuto()", tr.ObservedConstraints(g1), 0, inf, 120, 120, true)
+		assertObs(t, "dual Grow(1).BasisAuto()", tr.ObservedConstraints(g1), 0, 200, 120, 120, true)
 	})
 
 	t.Run("FlexToolbarOverflowCollapse", func(t *testing.T) {
@@ -306,7 +310,7 @@ func TestObservedConstraintsFourQuadrantsAndSolvers(t *testing.T) {
 		tr.SetChildren(g, child)
 		tr.ObserveConstraints(child, true)
 		mustComputeObs(t, tr, g, Size[AvailableSpace]{Width: Definite(360), Height: Definite(180)})
-		assertObs(t, "grid single auto track tight", tr.ObservedConstraints(child), 360, 360, 180, 180, true)
+		assertObs(t, "grid single auto track tight", tr.ObservedConstraints(child), 0, 360, 0, 180, true)
 
 		gMaxC := tr.NewNode(mkStyle(func(s *Style) {
 			s.Display = DisplayGrid
@@ -343,7 +347,7 @@ func TestObservedConstraintsFourQuadrantsAndSolvers(t *testing.T) {
 		tr.ObserveConstraints(cFr, true)
 		tr.ObserveConstraints(cFixedInAuto, true)
 		mustComputeObs(t, tr, gFr, Size[AvailableSpace]{Width: Definite(360), Height: Definite(180)})
-		assertObs(t, "grid 1fr column", tr.ObservedConstraints(cFr), 260, 260, 180, 180, true)
+		assertObs(t, "grid 1fr column", tr.ObservedConstraints(cFr), 0, 260, 0, 180, true)
 		assertObs(t, "grid explicit child size", tr.ObservedConstraints(cFixedInAuto), 80, 80, 50, 50, true)
 
 		gDist := tr.NewNode(mkStyle(func(s *Style) {
@@ -424,14 +428,14 @@ func TestObservedConstraintsCacheEquivalenceAndRevalidateCutoff(t *testing.T) {
 	if err := tr.Compute(root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(200)}, Options{}); err != nil {
 		t.Fatalf("Compute 1: %v", err)
 	}
-	assertObs(t, "initial 400x200", tr.ObservedConstraints(box), 400, 400, 200, 200, true)
+	assertObs(t, "initial 400x200", tr.ObservedConstraints(box), 0, 400, 200, 200, true)
 
 	tr.SetLeaf(leaf, fixedLeaf{w: 60, h: 30})
 	tr.MarkDirty(leaf)
 	if err := tr.Compute(root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(200)}, Options{}); err != nil {
 		t.Fatalf("Compute 2 (revalidate cutoff): %v", err)
 	}
-	assertObs(t, "after revalidate cutoff", tr.ObservedConstraints(box), 400, 400, 200, 200, true)
+	assertObs(t, "after revalidate cutoff", tr.ObservedConstraints(box), 0, 400, 200, 200, true)
 
 	tr.SetStyle(root, mkStyle(func(s *Style) {
 		s.Size = Size[Dimension]{Width: Length(520), Height: Length(260)}
@@ -439,7 +443,7 @@ func TestObservedConstraintsCacheEquivalenceAndRevalidateCutoff(t *testing.T) {
 	if err := tr.Compute(root, Size[AvailableSpace]{Width: Definite(520), Height: Definite(260)}, Options{}); err != nil {
 		t.Fatalf("Compute 3 (resize): %v", err)
 	}
-	assertObs(t, "after resize 520x260", tr.ObservedConstraints(box), 520, 520, 260, 260, true)
+	assertObs(t, "after resize 520x260", tr.ObservedConstraints(box), 0, 520, 260, 260, true)
 
 	other := tr.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid; s.FlexGrow = 1; s.FlexShrink = 1; s.FlexBasis = Length(0) }))
 	tr.SetChildren(root, box, other)
@@ -450,8 +454,8 @@ func TestObservedConstraintsCacheEquivalenceAndRevalidateCutoff(t *testing.T) {
 	if err := tr.Compute(root, Size[AvailableSpace]{Width: Definite(520), Height: Definite(260)}, Options{}); err != nil {
 		t.Fatalf("Compute 5 (late observe): %v", err)
 	}
-	assertObs(t, "late observe other", tr.ObservedConstraints(other), 260, 260, 260, 260, true)
-	assertObs(t, "box after split", tr.ObservedConstraints(box), 260, 260, 260, 260, true)
+	assertObs(t, "late observe other", tr.ObservedConstraints(other), 0, 260, 260, 260, true)
+	assertObs(t, "box after split", tr.ObservedConstraints(box), 0, 260, 260, 260, true)
 }
 
 type randTreeSpec struct {
@@ -781,6 +785,7 @@ func TestObservedConstraintsRandomMixedTreeFixedPoint(t *testing.T) {
 			fixedLeaf{w: 0, h: 0},
 			fixedLeaf{w: probeW(0.5), h: probeH(0.5)},
 			fixedLeaf{w: probeW(1.0), h: probeH(1.0)},
+			fixedLeaf{w: probeW(1.5) + 40, h: probeH(1.5) + 40},
 			wrappingLeaf{minW: probeW(0.35), maxW: probeW(1.0) + 300, baseH: probeH(0.1)},
 			wrappingLeaf{minW: probeW(1.0), maxW: probeW(1.0) + 500, baseH: probeH(0.1)},
 		}
@@ -923,7 +928,7 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 		tree.ObserveConstraints(observedBox, true)
 
 		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(160)})
-		assertObs(t, "initial box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+		assertObs(t, "initial box", tree.ObservedConstraints(observedBox), 0, 280, 160, 160, true)
 		beforeSiblingMeasures := siblingMeasures
 
 		tree.SetLeaf(innerLeaf, fixedLeaf{w: 90, h: 35})
@@ -932,13 +937,13 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 		if !layoutCheckEnabled && siblingMeasures != beforeSiblingMeasures {
 			t.Fatalf("expected zero sibling relayout on revalidate cutoff: before=%d after=%d", beforeSiblingMeasures, siblingMeasures)
 		}
-		assertObs(t, "post-cutoff box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+		assertObs(t, "post-cutoff box", tree.ObservedConstraints(observedBox), 0, 280, 160, 160, true)
 
 		delete(tree.observedFeedForward, observedBox)
 		tree.SetLeaf(innerLeaf, fixedLeaf{w: 70, h: 25})
 		tree.MarkDirty(innerLeaf)
 		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(160)})
-		assertObs(t, "post-invalid-savedCtx box", tree.ObservedConstraints(observedBox), 280, 280, 160, 160, true)
+		assertObs(t, "post-invalid-savedCtx box", tree.ObservedConstraints(observedBox), 0, 280, 160, 160, true)
 	})
 
 	t.Run("feed-forward context switch clears all measure cache slots and matches fresh tree", func(t *testing.T) {
@@ -962,14 +967,14 @@ func TestLayoutObserveConstraintsCoreAndCacheEquivalence(t *testing.T) {
 		tree.ObserveConstraints(innerObs, true)
 
 		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(180)})
-		assertObs(t, "context 400", tree.ObservedConstraints(innerObs), 400, 400, 180, 180, true)
+		assertObs(t, "context 400", tree.ObservedConstraints(innerObs), 0, 400, 0, 180, true)
 
 		tree.nodes[mid].cache.validEntries = (1 << 9) - 1
 		tree.SetStyle(root, mkStyle(func(st *Style) {
 			st.Size = Size[Dimension]{Width: Length(260), Height: Length(140)}
 		}))
 		mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(180)})
-		assertObs(t, "context 260", tree.ObservedConstraints(innerObs), 260, 260, 140, 140, true)
+		assertObs(t, "context 260", tree.ObservedConstraints(innerObs), 0, 260, 0, 140, true)
 		if tree.nodes[mid].cache.validEntries != 0 {
 			t.Fatalf("expected context switch to clear all 9 measure cache slots, got validEntries=%b", tree.nodes[mid].cache.validEntries)
 		}
@@ -1224,6 +1229,7 @@ func TestLayoutFeedForwardLocalFixedPointProperty(t *testing.T) {
 		probes := []Leaf{
 			fixedLeaf{w: 0, h: 0},
 			fixedLeaf{w: float32(obs.MinWidth * 0.5), h: float32(obs.MinHeight * 0.5)},
+			fixedLeaf{w: float32(obs.MinWidth*1.5) + 40, h: float32(obs.MinHeight*1.5) + 40},
 			wrappingLeaf{minW: float32(obs.MinWidth * 0.3), maxW: float32(obs.MinWidth + 320), baseH: wrapBaseH},
 		}
 		for probeIdx, probe := range probes {
@@ -1956,6 +1962,7 @@ func TestObservedConstraintsZeroToOneChildRandomFixedPoint(t *testing.T) {
 			fixedLeaf{w: 0, h: 0},
 			fixedLeaf{w: probeW(0.5), h: probeH(0.5)},
 			fixedLeaf{w: probeW(1.0), h: probeH(1.0)},
+			fixedLeaf{w: probeW(1.5) + 40, h: probeH(1.5) + 40},
 			wrappingLeaf{minW: probeW(0.35), maxW: probeW(1.0) + 300, baseH: probeH(0.1)},
 		}
 		tree.SetChildren(obsID, obsChildID)

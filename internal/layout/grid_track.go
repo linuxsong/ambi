@@ -24,8 +24,6 @@ type gridTrack struct {
 	growthLimitPlannedIncrease float64
 	infinitelyGrowable         bool
 	fitContentLimitValue       float64
-	expandedFrFixed            bool
-	stretchedSingleAuto        bool
 }
 
 func newGridTrack(minFn MinTrackSizingFunction, maxFn MaxTrackSizingFunction) gridTrack {

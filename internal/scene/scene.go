@@ -9,7 +9,9 @@ import (
 	"slices"
 )
 
-// Color is a straight-alpha sRGB color with components in [0, 1].
+// Color is a straight-alpha sRGB or Extended sRGB color. Extended sRGB
+// components may be negative or greater than one when the render target is
+// ExtendedLinearSRGB; legacy 8-bit targets retain their [0, 1] contract.
 type Color struct{ R, G, B, A float32 }
 
 // Rect is an axis-aligned rectangle in physical pixels.
@@ -354,6 +356,8 @@ type GradMask struct {
 	// Opacity is straight alpha in [0, 1].
 	Opacity float32
 	// C0 and C1 are premultiplied RGBA endpoints (R, G, B multiplied by A).
+	// ExtendedLinearSRGB targets accept Extended sRGB endpoints without
+	// clamping RGB to alpha, preserving negative and HDR premultiplied color.
 	C0, C1 Color
 }
 

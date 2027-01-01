@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366",
-  "expected_spirv_sha256": "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a",
-  "expected_dxbc_sha256": "b4e348f227c75e040d0139731b6dfb363f8cc70d1301089f16d14606aacde3c6",
+  "expected_wgsl_sha256": "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba",
+  "expected_spirv_sha256": "f3b09224ce1583fe7ca7c48ee2f89451a12e236174409a73647098a378655499",
+  "expected_dxbc_sha256": "d105a310e5edef342d4233b1c58666fbf16ec9ac1ddc034f0164fa3879a5d31c",
   "compiler_dll_path": "C:\\WINDOWS\\SYSTEM32\\d3dcompiler_47.dll",
   "compiler_dll_version": "10.0.26100.9457",
   "compiler_dll_sha256": "f3448e24e83671da4db96f98356928a0a54b0294470308fdc8a8919cb8108a7a",
@@ -25,8 +25,8 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.dxbc",
-      "bytes": 19532,
-      "sha256": "4d4ae7d2328c57c142997937440617ab88c80d5a83b14a1fa30d3b61bc552da7",
+      "bytes": 19360,
+      "sha256": "3848f188860d8bcef2a1822d5deb949c8958a7de90d1def00b014fe4b4c5d41c",
       "registers": [
         "t0",
         "t1"
@@ -38,8 +38,8 @@
       "stage": "fragment",
       "entry": "fs_grad_mask",
       "file": "fragment_fs_grad_mask.dxbc",
-      "bytes": 19788,
-      "sha256": "466048dc00273596d18dc0e479a9bda414a338543bdcee7021bdbf5bdcaf67b3",
+      "bytes": 19616,
+      "sha256": "d7ebd34105847da0e9bf62eeb26fb3aa91f9de3e191d5d3b532ad3c04e73dc44",
       "registers": [
         "t0",
         "t1"
@@ -51,8 +51,8 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.dxbc",
-      "bytes": 25724,
-      "sha256": "1efa98a57b1154a06b4262938a4182abcf5b30a432c696345e57efd6911dfc5a",
+      "bytes": 26536,
+      "sha256": "74d54f2b7edd0e5c0c955a541235b3760b98621f51d8344ce4936eb2a739501f",
       "registers": [
         "s1",
         "t0",
@@ -65,8 +65,8 @@
       "stage": "fragment",
       "entry": "fs_layer",
       "file": "fragment_fs_layer.dxbc",
-      "bytes": 20980,
-      "sha256": "d84974e2956b837a177cafc6bd80e958ad52c74964a9a9aadc9ba26994e1f5e1",
+      "bytes": 20808,
+      "sha256": "cc8f7d577d6d9d5fc45adf2b51fb88444bd6c1737217da251d39fb4001545ae7",
       "registers": [
         "s1",
         "t0",
@@ -79,8 +79,8 @@
       "stage": "fragment",
       "entry": "fs_quad",
       "file": "fragment_fs_quad.dxbc",
-      "bytes": 24224,
-      "sha256": "0e6a1ac275fe1e701ed83f4a1ad55b02d8b0c2e85c813f4b7c1df67e77a81bdf",
+      "bytes": 23952,
+      "sha256": "28d430a7efc087fbec524c4080adbd7edc19f9a119988d419966bdf6614246bc",
       "registers": [
         "t1"
       ],
@@ -91,8 +91,8 @@
       "stage": "fragment",
       "entry": "fs_shadow",
       "file": "fragment_fs_shadow.dxbc",
-      "bytes": 21548,
-      "sha256": "693d6d7c507bada8e3072d69e09228082a9303ae3fb6247c91ac73075874c638",
+      "bytes": 21376,
+      "sha256": "121f2cd45ee73846ac5e5e1fe0062a4ab59b139a73b19ee8652303b7d662d8d1",
       "registers": [
         "t1"
       ],

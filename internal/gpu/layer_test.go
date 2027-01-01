@@ -15,10 +15,10 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func renderRGBA16FloatTestScene(t *testing.T, c *Context, sc *scene.Scene) []byte {
+func renderRGBA16FloatTestScene(t *testing.T, c *Context, sc *scene.Scene, raster scene.GlyphRasterizer) []byte {
 	t.Helper()
 	width, height := sc.Width, sc.Height
-	if err := c.prepare(sc, nil, width, height, webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB); err != nil {
+	if err := c.prepare(sc, raster, width, height, webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB); err != nil {
 		t.Fatalf("prepare RGBA16Float: %v", err)
 	}
 	tex := c.draw.CreateTexture(webgpu.TextureDescriptor{
@@ -80,8 +80,8 @@ func TestRGBA16FloatOffscreenHDRReadback(t *testing.T) {
 	c := newTestContext(t)
 	var sc scene.Scene
 	sc.Reset(2, 1, scene.Color{R: -0.5, G: 2, B: 0.25, A: 1})
-	data := renderRGBA16FloatTestScene(t, c, &sc)
-	want := []uint16{0xb800, 0x4000, 0x3400, 0x3c00}
+	data := renderRGBA16FloatTestScene(t, c, &sc, nil)
+	want := []uint16{0xb2d9, 0x44f4, 0x2a83, 0x3c00}
 	for channel, expected := range want {
 		if got := binary.LittleEndian.Uint16(data[channel*2:]); got != expected {
 			t.Errorf("channel %d raw half=%#04x, want %#04x", channel, got, expected)
@@ -99,7 +99,7 @@ func TestRGBA16FloatNestedLayerComposition(t *testing.T) {
 	sc.AddQuad(scene.Quad{Bounds: bounds, Fill: white})
 	sc.PopLayer()
 	sc.PopLayer()
-	data := renderRGBA16FloatTestScene(t, c, &sc)
+	data := renderRGBA16FloatTestScene(t, c, &sc, nil)
 	for channel := range 4 {
 		if got := binary.LittleEndian.Uint16(data[channel*2:]); got != 0x3800 {
 			t.Errorf("channel %d raw half=%#04x, want 0x3800", channel, got)

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "7c57442ac95de8c402c5f3e8e1815ce4e1dee0f5abb8e577c3d83df21a02d366",
-  "expected_spirv_sha256": "bf838f8dfb4969d06a9d46dcf1ef0e685fe12932903bd896ea9886bffe24d73a",
+  "expected_wgsl_sha256": "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba",
+  "expected_spirv_sha256": "f3b09224ce1583fe7ca7c48ee2f89451a12e236174409a73647098a378655499",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "spirv_cross_args": [
@@ -24,7 +24,7 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.hlsl",
-      "sha256": "3241ff1d515dda9c4786e2b8b34f31363147c969d053c901bd76383d7a38fa63",
+      "sha256": "7ba661a4a58f7503c16c22f17a33f636a9f2f7509b5323e7349f46d87f478aa4",
       "registers": [
         "t0",
         "t1"
@@ -34,7 +34,7 @@
       "stage": "fragment",
       "entry": "fs_grad_mask",
       "file": "fragment_fs_grad_mask.hlsl",
-      "sha256": "b9b11a0d87dae7591ed3741b865f40f9f4bf1fe5e00b89d4dec19564dc51ea60",
+      "sha256": "5c4145b8ce978134a3e42dd2ba91989f0356604a1481b6f48351c396450316b6",
       "registers": [
         "t0",
         "t1"
@@ -44,7 +44,7 @@
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "d9f01d1fc124248a3d61078e0b6c77c0da1aa3054c1233c8490171d2145c8bcc",
+      "sha256": "9dc067824b01384da7f0a712c774baff4ff7151964885c4212044e05592ef160",
       "registers": [
         "s1",
         "t0",
@@ -55,7 +55,7 @@
       "stage": "fragment",
       "entry": "fs_layer",
       "file": "fragment_fs_layer.hlsl",
-      "sha256": "e8f0ea4c4ebdce122ecae73549ace7f64e84df79554c7d038fd9a668e3a9b4fe",
+      "sha256": "4ba0d77b4002046862d51a9285c6d13ece8072f566e2a176b0e8acb9e1b4feae",
       "registers": [
         "s1",
         "t0",
@@ -66,7 +66,7 @@
       "stage": "fragment",
       "entry": "fs_quad",
       "file": "fragment_fs_quad.hlsl",
-      "sha256": "a2759df2bb955cba7fc6824249f89b9c123f48c7d51e31d33ab698684a15a895",
+      "sha256": "af22e3209a46e8b72d9e1f8d668fd657983e752e632ace7bf4a4c916e83d6533",
       "registers": [
         "t1"
       ]
@@ -75,7 +75,7 @@
       "stage": "fragment",
       "entry": "fs_shadow",
       "file": "fragment_fs_shadow.hlsl",
-      "sha256": "cdb70a30b73e0b8dca0d461d9d35544127c19c7d9fdbabefd0b4ca4b436c900b",
+      "sha256": "fcbd1d5d9e590e065f8cb560f299fe1d14fc580faa42465dff96ae45ea7b25ac",
       "registers": [
         "t1"
       ]

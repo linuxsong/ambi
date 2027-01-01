@@ -31,6 +31,34 @@ const oracleRetainedLBReconcileFlags = flagOwnPrivate | flagOwnHidden | flagOwnD
 	flagInteractionScope | flagInheritInteraction | flagBlockActivation | flagOwnFocusExcluded |
 	flagSelectableText | flagSelectionScope | flagSelectionExcluded
 
+// oracleRetainedLBReconcileDirty marks every LayoutBuilder descendant of the
+// reference tree as pending reconcile. The reference tree must not inherit the
+// main tree's incremental decisions (dirty bits, buildSub states), so a replayed
+// Path 2 re-runs the whole retained subtree and independently proves that the
+// main tree's partial update produced the same result.
+const oracleRetainedLBReconcileDirty = dirtyReconcile | subDirtyReconcile
+
+// settleOracleRetainedLBReconcileDirty drops the synthetic pending-reconcile bits
+// that clonePreFrameTree seeded on LayoutBuilder descendants the replay never
+// visited (for example everything below a builder that neither rebuilt nor ran
+// Path 2), so the final dirty comparison only sees bits a reconcile really left.
+func settleOracleRetainedLBReconcileDirty(refTree *treeStore) {
+	var walk func(n *RenderNode, insideLB bool)
+	walk = func(n *RenderNode, insideLB bool) {
+		if n == nil {
+			return
+		}
+		if insideLB {
+			n.dirty &^= oracleRetainedLBReconcileDirty
+		}
+		childInsideLB := insideLB || n.kind == kindLayoutBuilder
+		for _, ch := range n.children {
+			walk(ch, childInsideLB)
+		}
+	}
+	walk(refTree.rootNode(), false)
+}
+
 type oracleMismatchError struct {
 	msg string
 }
@@ -1100,6 +1128,7 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.declaredStyle = src.declaredStyle
 		if insideLB {
 			dst.flags = src.flags & (flagMounted | oraclePreservedFlags | oracleRetainedLBReconcileFlags)
+			dst.dirty = oracleRetainedLBReconcileDirty
 		} else {
 			dst.flags = src.flags & (flagMounted | oraclePreservedFlags)
 		}
@@ -1979,6 +2008,9 @@ func (p *framePipeline) verifyFrameAgainstOracleFull(
 		refPipe.handleIndex.openFrame()
 		refRoot := refPipe.runPresentStagesWithRestart(&presentSt)
 		normalReturn = true
+		if refTree.layoutBuilderCount > 0 {
+			settleOracleRetainedLBReconcileDirty(refTree)
+		}
 		if refTree.ids.dirty {
 			refTree.rebuildIDIndex()
 		}

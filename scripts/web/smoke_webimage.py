@@ -240,6 +240,9 @@ def launch(p, engine: str, tmp: Path):
             # Let Firefox parse ICC v4 profiles so the positive control can
             # observe a tagged-image conversion.
             "gfx.color_management.enablev4": True,
+            # The default mode (2) leaves tagged PNGs unconverted even with
+            # v4 enabled; mode 1 manages every image so the control can see it.
+            "gfx.color_management.mode": 1,
         }
         return p.firefox.launch(headless=True, env=firefox_env(tmp), firefox_user_prefs=prefs)
     if engine == "webkit-webgl2":
@@ -247,7 +250,7 @@ def launch(p, engine: str, tmp: Path):
     raise ValueError(engine)
 
 
-def run_page(browser, url: str) -> dict:
+def run_page(browser, url: str, engine: str) -> dict:
     page = browser.new_page(viewport={"width": 100, "height": 80}, device_scale_factor=1)
     errors = []
     page.on("pageerror", lambda err: errors.append(str(err)))
@@ -262,18 +265,32 @@ def run_page(browser, url: str) -> dict:
         result["canvasPng"] = page.locator("#c").screenshot(type="png")
         # Only a clean run reaches the Display P3 step; otherwise check_result
         # must report the real SMOKE_FAIL instead of a missing fixture line.
-        result["iccControl"] = run_icc_control(page, result["logs"]) if result["exitCode"] == 0 else None
+        result["iccControl"] = run_icc_control(page, result["logs"], engine) if result["exitCode"] == 0 else None
     finally:
         page.close()
     result["pageErrors"] = errors
     return result
 
 
-ICC_CONTROL_JS = """async (b64) => {
+# Positive control for the fixture's iCCP chunk.
+#
+# "converted" always goes through a 2D canvas: a default-conversion decode plus
+# drawImage must shift (128,64,32) to the Display P3 -> sRGB value in every
+# engine, which proves the browser really parsed our v4 profile.
+#
+# "none" measures the path ambi uses. On WebGL2 engines the unconverted bitmap
+# is uploaded with texSubImage2D and read back through an FBO. That path must
+# not be replaced by 2D drawImage: WebKit 26.4 keeps the Display P3 CGColorSpace
+# tag on the bitmap, so 2D drawImage color-manages it into the sRGB canvas
+# (giving 138,59,21) while WebGL2 uploads the raw bytes (128,64,32), which is
+# what fs_image expects. The WebGPU engine keeps the 2D measurement so it never
+# touches WebGL2.
+ICC_CONTROL_JS = """async ({b64, webgl}) => {
   const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
   const blob = new Blob([bytes], {type: "image/png"});
-  const read = async (mode) => {
-    const bitmap = await createImageBitmap(blob, {colorSpaceConversion: mode, premultiplyAlpha: "premultiply"});
+  const decode = (mode) => createImageBitmap(blob, {colorSpaceConversion: mode, premultiplyAlpha: "premultiply"});
+  const readCanvas2D = async (mode) => {
+    const bitmap = await decode(mode);
     const canvas = new OffscreenCanvas(2, 2);
     const ctx = canvas.getContext("2d", {colorSpace: "srgb"});
     ctx.drawImage(bitmap, 0, 0);
@@ -281,23 +298,41 @@ ICC_CONTROL_JS = """async (b64) => {
     bitmap.close();
     return [d[0], d[1], d[2], d[3]];
   };
-  return {none: await read("none"), converted: await read("default")};
+  const readWebGL2 = async () => {
+    const bitmap = await decode("none");
+    const canvas = new OffscreenCanvas(2, 2);
+    const gl = canvas.getContext("webgl2");
+    if (!gl) throw new Error("WebGL2 unavailable for the ICC control");
+    const tex = gl.createTexture();
+    const fbo = gl.createFramebuffer();
+    try {
+      gl.bindTexture(gl.TEXTURE_2D, tex);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, bitmap.width, bitmap.height);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+      const out = new Uint8Array(4);
+      gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, out);
+      return [out[0], out[1], out[2], out[3]];
+    } finally {
+      gl.deleteFramebuffer(fbo);
+      gl.deleteTexture(tex);
+      bitmap.close();
+    }
+  };
+  return {none: webgl ? await readWebGL2() : await readCanvas2D("none"), converted: await readCanvas2D("default")};
 }"""
 
 
-def run_icc_control(page, logs: list[str]) -> dict:
-    """Decode the generated Display P3 PNG with and without color conversion.
-
-    Returns the two sRGB readbacks. The smoke decodes with "none", so this
-    positive control proves the fixture's iCCP chunk really is parsed and
-    would shift the pixels if a converting decode were used.
-    """
+def run_icc_control(page, logs: list[str], engine: str) -> dict:
+    """Measure the fixture with and without color conversion (see ICC_CONTROL_JS)."""
     prefix = "SMOKE_FIXTURE display_p3_png_base64="
     lines = [line for line in logs if line.startswith(prefix)]
     if len(lines) != 1:
         raise AssertionError(f"expected one Display P3 fixture log line, got {len(lines)}")
-    base64.b64decode(lines[0][len(prefix):], validate=True)
-    return page.evaluate(ICC_CONTROL_JS, lines[0][len(prefix):])
+    payload = lines[0][len(prefix):]
+    base64.b64decode(payload, validate=True)
+    return page.evaluate(ICC_CONTROL_JS, {"b64": payload, "webgl": engine.endswith("webgl2")})
 
 
 def srgb_to_linear(v: float) -> float:
@@ -505,7 +540,7 @@ def main() -> int:
                         try:
                             base = baseline_url if engine == "chromium-webgpu" else plain_url
                             backend = "webgpu" if engine == "chromium-webgpu" else "webgl2"
-                            result = run_page(browser, f"{base}?backend={backend}")
+                            result = run_page(browser, f"{base}?backend={backend}", engine)
                             check_result(engine, result)
                         finally:
                             browser.close()

@@ -43,7 +43,8 @@ func (t *Tree) computeRootLayout(root NodeID, available Size[availableSpace64]) 
 			},
 		}
 		// The initial containing block is not a scroll container.
-		t.layoutOOFBox(candidate, areaSize, Point[float64]{}, direction, Point[Overflow]{}, nil)
+		area := oofPositioningArea{size: areaSize, end: Point[float64]{X: areaSize.Width, Y: areaSize.Height}}
+		t.layoutOOFBox(candidate, area, direction, Point[Overflow]{}, nil)
 		return
 	}
 	t.computeInFlowRootLayout(root, available)
@@ -120,7 +121,7 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[availableSpac
 		border:                 border,
 		margin:                 margin,
 	}
-	t.setUnroundedLayout(root, &rootLayout)
+	t.setUnroundedLayout(root, &rootLayout, Point[float64]{X: location.X + output.size.Width, Y: location.Y + output.size.Height})
 	if style.Display == DisplayNone {
 		physBorder = Rect[int32]{}
 	}
@@ -134,7 +135,7 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 		n.evictedGen = t.nodes[n.parent].cacheGen
 	}
 	hiddenLayout := layoutWithOrder64(0)
-	t.setUnroundedLayout(id, &hiddenLayout)
+	t.setUnroundedLayout(id, &hiddenLayout, Point[float64]{})
 	t.setPhysBorder(id, Rect[int32]{})
 	for _, child := range t.childIDs(id) {
 		t.computeChildLayout(child, hiddenLayoutInput)
@@ -147,26 +148,28 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 //
 // Because n.unrounded is already solved in continuous physical float64 pixels
 // when scale > 0, edges are snapped directly via cumulative physical
-// coordinates without re-multiplying by scale. Subtrees whose unrounded layout
-// and cumulative origin did not change since the last pass are skipped.
+// coordinates without re-multiplying by scale. Both edges of each box go
+// through the parent's physicalFrame, so edges stored with the same value get
+// the same pixel. Subtrees whose unrounded layout, cumulative origin and
+// ancestors' layouts did not change since the last pass are skipped.
 func (t *Tree) roundLayout(root NodeID, scale float32, origin Point[float32]) {
 	t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
 	scale64 := float64(scale)
-	originPhys := Point[float64]{
-		X: float64(origin.X) * scale64,
-		Y: float64(origin.Y) * scale64,
+	frame := physicalFrame{
+		x: rootAxisFrame(float64(origin.X) * scale64),
+		y: rootAxisFrame(float64(origin.Y) * scale64),
 	}
-	t.roundLayoutInner(root, originPhys.X, originPhys.Y, scale, scale64, t.roundAll, false)
+	t.roundLayoutInner(root, &frame, scale, scale64, t.roundAll, false)
 	t.roundAll = false
 }
 
 // roundLayoutInner reports whether a rounded layout in id's subtree changed,
 // and marks the nodes whose subtree's did (see ChangedSince). It writes
-// integer physical border-box edges into t.physRects directly from float64
-// cumulative physical coordinates.
-func (t *Tree) roundLayoutInner(id NodeID, cumulativeX64, cumulativeY64 float64, scale float32, scale64 float64, all, forcePhys bool) bool {
+// integer physical border-box edges into t.physRects. forcePhys is set below a
+// changed ancestor: its frame may have moved even if id's origin did not.
+func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32, scale64 float64, all, forcePhys bool) bool {
 	n := &t.nodes[id]
-	origin := Point[float64]{X: cumulativeX64, Y: cumulativeY64}
+	origin := Point[float64]{X: parent.x.origin, Y: parent.y.origin}
 	self := all || n.layoutChanged || !f32BitEq(n.roundScale, scale) || !point64BitEq(n.roundOrigin, origin)
 	if !self && !forcePhys && !n.subtreeChanged {
 		return false
@@ -175,24 +178,30 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX64, cumulativeY64 float64,
 	n.layoutChanged, n.subtreeChanged = false, false
 	changed := false
 	childForcePhys := forcePhys
-	nodeX64 := cumulativeX64 + n.unrounded.location.X
-	nodeY64 := cumulativeY64 + n.unrounded.location.Y
+	u := &n.unrounded
+	end := t.physEnd(id)
+	snapped := Rect[float64]{
+		Left:   parent.x.snap(u.location.X),
+		Right:  parent.x.snap(end.X),
+		Top:    parent.y.snap(u.location.Y),
+		Bottom: parent.y.snap(end.Y),
+	}
 	if self || forcePhys {
 		oldScale := n.roundScale
 		oldOrigin := n.roundOrigin
 		oldPhys := t.physRects[id]
 		newPhys := PhysRect{
-			X0: roundPhysCoord(nodeX64, 1),
-			Y0: roundPhysCoord(nodeY64, 1),
-			X1: roundPhysCoord(nodeX64+n.unrounded.size.Width, 1),
-			Y1: roundPhysCoord(nodeY64+n.unrounded.size.Height, 1),
+			X0: roundPhysCoord(snapped.Left, 1),
+			Y0: roundPhysCoord(snapped.Top, 1),
+			X1: roundPhysCoord(snapped.Right, 1),
+			Y1: roundPhysCoord(snapped.Bottom, 1),
 		}
 		t.physRects[id] = newPhys
 		n.roundOrigin = origin
 		n.roundScale = scale
 		old := n.final
 		oldCollapsed := n.collapsed
-		roundInto(&n.final, &n.unrounded, cumulativeX64, cumulativeY64, scale64)
+		roundInto(&n.final, u, parent, &snapped, scale64)
 		n.collapsed = n.unroundedCollapsed
 		changed = oldScale <= 0 || !nodeLayoutBitEq(&n.final, &old) || newPhys != oldPhys || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
 		if unroundedChanged || !point64BitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
@@ -204,9 +213,18 @@ func (t *Tree) roundLayoutInner(id NodeID, cumulativeX64, cumulativeY64 float64,
 	// containing block's hoisted child list. Every absolute box's
 	// containing block is its parent in this port, so visiting all children
 	// is equivalent.
-	for _, child := range t.childIDs(id) {
-		if t.roundLayoutInner(child, nodeX64, nodeY64, scale, scale64, all, childForcePhys) {
-			changed = true
+	if children := t.childIDs(id); len(children) > 0 {
+		gutter := scrollbarInset(Point[float64]{X: u.scrollbarSize.Width, Y: u.scrollbarSize.Height}, n.style.Direction)
+		frame := physicalFrame{
+			x: parent.x.childFrame(line[float64]{start: u.location.X, end: end.X}, horizontalEdges(snapped), u.size.Width,
+				horizontalEdges(u.border), horizontalEdges(gutter), horizontalEdges(u.padding)),
+			y: parent.y.childFrame(line[float64]{start: u.location.Y, end: end.Y}, verticalEdges(snapped), u.size.Height,
+				verticalEdges(u.border), verticalEdges(gutter), verticalEdges(u.padding)),
+		}
+		for _, child := range children {
+			if t.roundLayoutInner(child, &frame, scale, scale64, all, childForcePhys) {
+				changed = true
+			}
 		}
 	}
 	if changed {
@@ -237,28 +255,29 @@ func logicalEdgeDiff(startPhys, endPhys, scale float64, scale32 float32) float32
 }
 
 // roundInto projects a physical-domain unrounded layout u into the logical
-// float32 rounded layout l given the parent's cumulative physical position.
-func roundInto(l *nodeLayout, u *nodeLayout64, parentX, parentY, scale float64) {
+// float32 rounded layout l, given the parent's frame and u's snapped
+// border-box edges. Padding, scrollbars and overflow are still snapped from
+// u's own cumulative position, independently of the shared edges.
+func roundInto(l *nodeLayout, u *nodeLayout64, parent *physicalFrame, snapped *Rect[float64], scale float64) {
 	scale32 := float32(scale)
-	r := func(vPhys float64) float64 { return math.Floor(vPhys + 0.5) }
+	r := snapPhys
 
-	cumX := parentX + u.location.X
-	cumY := parentY + u.location.Y
-	rParentX, rParentY := r(parentX), r(parentY)
+	cumX := parent.x.origin + u.location.X
+	cumY := parent.y.origin + u.location.Y
 	rCumX, rCumY := r(cumX), r(cumY)
 	rRight, rBottom := r(cumX+u.size.Width), r(cumY+u.size.Height)
 
 	l.order = u.order
-	l.location.X = logicalEdgeDiff(rParentX, rCumX, scale, scale32)
-	l.location.Y = logicalEdgeDiff(rParentY, rCumY, scale, scale32)
-	l.size.Width = logicalEdgeDiff(rCumX, rRight, scale, scale32)
-	l.size.Height = logicalEdgeDiff(rCumY, rBottom, scale, scale32)
+	l.location.X = logicalEdgeDiff(parent.x.snapped[frameBorderStart], snapped.Left, scale, scale32)
+	l.location.Y = logicalEdgeDiff(parent.y.snapped[frameBorderStart], snapped.Top, scale, scale32)
+	l.size.Width = logicalEdgeDiff(snapped.Left, snapped.Right, scale, scale32)
+	l.size.Height = logicalEdgeDiff(snapped.Top, snapped.Bottom, scale, scale32)
 	l.scrollbarSize.Width = logicalEdgeDiff(0, r(u.scrollbarSize.Width), scale, scale32)
 	l.scrollbarSize.Height = logicalEdgeDiff(0, r(u.scrollbarSize.Height), scale, scale32)
-	l.border.Left = logicalEdgeDiff(rCumX, r(cumX+u.border.Left), scale, scale32)
-	l.border.Right = logicalEdgeDiff(r(cumX+u.size.Width-u.border.Right), rRight, scale, scale32)
-	l.border.Top = logicalEdgeDiff(rCumY, r(cumY+u.border.Top), scale, scale32)
-	l.border.Bottom = logicalEdgeDiff(r(cumY+u.size.Height-u.border.Bottom), rBottom, scale, scale32)
+	l.border.Left = logicalEdgeDiff(snapped.Left, snapped.Left+u.border.Left, scale, scale32)
+	l.border.Right = logicalEdgeDiff(snapped.Right-u.border.Right, snapped.Right, scale, scale32)
+	l.border.Top = logicalEdgeDiff(snapped.Top, snapped.Top+u.border.Top, scale, scale32)
+	l.border.Bottom = logicalEdgeDiff(snapped.Bottom-u.border.Bottom, snapped.Bottom, scale, scale32)
 	l.padding.Left = logicalEdgeDiff(rCumX, r(cumX+u.padding.Left), scale, scale32)
 	l.padding.Right = logicalEdgeDiff(r(cumX+u.size.Width-u.padding.Right), rRight, scale, scale32)
 	l.padding.Top = logicalEdgeDiff(rCumY, r(cumY+u.padding.Top), scale, scale32)

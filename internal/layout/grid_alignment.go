@@ -2,9 +2,15 @@
 
 package layout
 
+import "math"
+
+// alignTracks positions the tracks of one axis from origin, the start of the
+// content box. Every track starts at the canonical end of the one before it,
+// and lines that meet an edge of the container's frame take its value.
 func alignTracks(
 	gridContainerContentBoxSize float64,
-	padding, border line[float64],
+	origin float64,
+	frame *axisFrame,
 	tracks []gridTrack,
 	trackAlignmentStyle AlignContent,
 	axisIsReversed bool,
@@ -18,7 +24,8 @@ func alignTracks(
 		}
 	}
 	freeSpace := gridContainerContentBoxSize - usedSize
-	origin := padding.start + border.start
+	magnitude := max(math.Abs(frame[frameBorderEnd]), math.Abs(usedSize))
+	tol := edgeTolerance(len(tracks), magnitude)
 
 	const gap = 0
 	const layoutIsReversed = false
@@ -42,8 +49,8 @@ func alignTracks(
 		if isNonCollapsedTrack {
 			offset = computeAlignmentOffset(freeSpace, numTracks, gap, trackAlignment, layoutIsReversed, isFirst)
 		}
-		tr.offset = totalOffset + offset
-		totalOffset = totalOffset + offset + tr.baseSize
+		tr.offset = frame.settle(totalOffset+offset, tol)
+		totalOffset = frame.settle(tr.offset+tr.baseSize, tol)
 		if isNonCollapsedTrack {
 			seenNonCollapsed = true
 		}
@@ -161,8 +168,9 @@ func (t *Tree) alignAndPositionItem(
 	it *gridItem,
 	order uint32,
 	gridArea Rect[float64],
-	direction Direction,
+	c *gridContainerConstants,
 ) (nodeLayout64, float64) {
+	direction := c.direction
 	effScale := t.effScale()
 	containingBlockSize := Size[float64]{
 		Width:  gridArea.Right - gridArea.Left,
@@ -189,21 +197,23 @@ func (t *Tree) alignAndPositionItem(
 	finalSize := box.size
 
 	x, xMargin := alignItemWithinArea(
-		line[float64]{start: gridArea.Left, end: gridArea.Right},
+		horizontalEdges(gridArea),
 		horizAlign,
 		finalSize.Width,
 		margin.Left, margin.Right,
 		direction,
 	)
 	yWithoutRelOffset, yMargin := alignItemWithinArea(
-		line[float64]{start: gridArea.Top, end: gridArea.Bottom},
+		verticalEdges(gridArea),
 		vertAlign,
 		finalSize.Height,
 		margin.Top, margin.Bottom,
 		DirectionLTR,
 	)
 
-	x += relativeOffset(position, insetH, direction)
+	settler := newEdgeSettler(horizontalEdges(gridArea), xMargin, &c.frame.x, 0, x, finalSize.Width)
+	xSpan := shiftLine(settler.fromStart(x, finalSize.Width), relativeOffset(position, insetH, direction))
+	it.endX = xSpan.end
 
 	var scrollbarSize Size[float64]
 	if overflow.Y == OverflowScroll {
@@ -221,7 +231,7 @@ func (t *Tree) alignAndPositionItem(
 	}
 
 	box.order = order
-	box.location = Point[float64]{X: x, Y: yWithoutRelOffset}
+	box.location = Point[float64]{X: xSpan.start, Y: yWithoutRelOffset}
 	box.scrollbarSize = scrollbarSize
 	box.margin = resolvedMargin
 	return box, result.baseline
@@ -230,12 +240,15 @@ func (t *Tree) alignAndPositionItem(
 func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerConstants, containerWidth float64, rows []gridTrack) Rect[float64] {
 	// Relative positioning must not affect the group's shared baseline.
 	style := &t.nodes[it.node].style
-	height := rows[it.rowIndexes.end].offset - rows[int(it.rowIndexes.start)+1].offset
-	box.location.Y += relativeOffset(style.Position, line[optF64]{
+	area := line[float64]{start: rows[int(it.rowIndexes.start)+1].offset, end: rows[it.rowIndexes.end].offset}
+	height := area.end - area.start
+	settler := newEdgeSettler(area, verticalEdges(box.margin), &c.frame.y, 0, box.location.Y, box.size.Height)
+	y := shiftLine(settler.fromStart(box.location.Y, box.size.Height), relativeOffset(style.Position, line[optF64]{
 		start: style.Inset.Top.resolveToOption(height, t.effScale()),
 		end:   style.Inset.Bottom.resolveToOption(height, t.effScale()),
-	}, DirectionLTR)
-	t.setUnroundedLayout(it.node, box)
+	}, DirectionLTR))
+	box.location.Y = y.start
+	t.setUnroundedLayout(it.node, box, Point[float64]{X: it.endX, Y: y.end})
 	t.setPhysBorder(it.node, it.physBorder)
 	loc := Point[float64]{X: box.location.X - c.border.Left, Y: box.location.Y - c.border.Top}
 	if c.direction.isRTL() {

@@ -81,10 +81,20 @@ type oofCandidate struct {
 
 // oofPositioningArea is the area against which the insets of out-of-flow
 // boxes resolve: the container's border box minus borders and scrollbar
-// gutters, offset from the border box origin.
+// gutters, offset from the border box origin. end holds its end edges as the
+// container's own frame has them, since offset + size may round differently.
 type oofPositioningArea struct {
-	size   Size[float64]
-	offset Point[float64]
+	size        Size[float64]
+	offset, end Point[float64]
+}
+
+func newOOFPositioningArea(size Size[float64], frame *boxFrame) oofPositioningArea {
+	x, y := frame.x.scrollport(), frame.y.scrollport()
+	return oofPositioningArea{
+		size:   size,
+		offset: Point[float64]{X: x.start, Y: y.start},
+		end:    Point[float64]{X: x.end, Y: y.end},
+	}
 }
 
 // alignInLine positions a box of size within container, aligned to edge.
@@ -351,6 +361,23 @@ func (a *oofAxis) position(size float64, margin line[float64]) float64 {
 	return marginBoxStart + margin.start
 }
 
+// span returns the canonical edges of the box's border box relative to the
+// containing block's border box. area and static are the inset-resolution and
+// static-position areas in the same coordinates.
+func (a *oofAxis) span(size float64, margin, area, static line[float64]) line[float64] {
+	start := a.position(size, margin) + area.start
+	tol := edgeTolerance(0, max(math.Abs(area.start), math.Abs(area.end), math.Abs(start), math.Abs(size)))
+	settle := func(x float64) float64 {
+		// An auto inset is NaN and matches nothing.
+		x = snapEdge(x, tol,
+			area.start+float64(a.inset.start)+margin.start, area.end-float64(a.inset.end)-margin.end,
+			static.start+margin.start, static.end-margin.end)
+		return snapEdge(x, tol, area.start, area.end, static.start, static.end)
+	}
+	start = settle(start)
+	return line[float64]{start: start, end: settle(start + size)}
+}
+
 // computeOOFLayout runs the out-of-flow positioning pass for a container
 // after its layout algorithm produced out: it lays out the candidates and
 // merges their scrollable overflow into out.
@@ -374,25 +401,24 @@ func (t *Tree) computeOOFLayout(id NodeID, out *layoutOutput) {
 		return
 	}
 	style := &t.nodes[id].style
-	area := out.oofPositioningArea
-	overflowRect := t.performOOFLayout(candidates, area.size, area.offset, style.Direction, style.Overflow, gridInfo)
+	overflowRect := t.performOOFLayout(candidates, out.oofPositioningArea, style.Direction, style.Overflow, gridInfo)
 	t.putCandidates(candidates)
 	out.scrollableOverflowRect = rectUnion(out.scrollableOverflowRect, overflowRect)
 }
 
 // performOOFLayout lays out the given out-of-flow candidates against an
 // inset-resolution area and returns their scrollable overflow contribution.
-func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float64], areaOffset Point[float64], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float64] {
+func (t *Tree) performOOFLayout(candidates []oofCandidate, area oofPositioningArea, direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) Rect[float64] {
 	var overflowRect Rect[float64]
 	isScrollContainer := containerOverflow.X.isScrollContainer() || containerOverflow.Y.isScrollContainer()
 	for _, candidate := range candidates {
-		l := t.layoutOOFBox(candidate, areaSize, areaOffset, direction, containerOverflow, gridInfo)
+		l := t.layoutOOFBox(candidate, area, direction, containerOverflow, gridInfo)
 
 		// Location is measured from the scroll origin (the inline-start
 		// edge: right side in RTL).
-		relative := Point[float64]{X: l.location.X - areaOffset.X, Y: l.location.Y - areaOffset.Y}
+		relative := Point[float64]{X: l.location.X - area.offset.X, Y: l.location.Y - area.offset.Y}
 		if direction.isRTL() {
-			relative.X = areaSize.Width - (l.location.X - areaOffset.X) - l.size.Width
+			relative.X = area.size.Width - (l.location.X - area.offset.X) - l.size.Width
 		}
 		overflowRect = rectUnion(overflowRect, computeScrollableOverflowContribution(
 			relative, l.size, l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer,
@@ -404,28 +430,29 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, areaSize Size[float64
 // layoutOOFBox sizes and positions a single out-of-flow box against its
 // containing block, stores its layout and returns it.
 //
-// areaSize/areaOffset describe the inset-resolution area of the containing
-// block (border box minus borders and scrollbar gutters), relative to the
-// containing block's border box.
-func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], areaOffset Point[float64], direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout64 {
+// area is the inset-resolution area of the containing block (border box minus
+// borders and scrollbar gutters), relative to the containing block's border
+// box.
+func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout64 {
 	childStyle := &t.nodes[candidate.node].style
 	effScale := t.effScale()
 	if gridInfo != nil {
 		areaRect := Rect[float64]{
-			Left:   areaOffset.X,
-			Right:  areaOffset.X + areaSize.Width,
-			Top:    areaOffset.Y,
-			Bottom: areaOffset.Y + areaSize.Height,
+			Left:   area.offset.X,
+			Right:  area.end.X,
+			Top:    area.offset.Y,
+			Bottom: area.end.Y,
 		}
 		gridArea := gridInfo.resolveAbsoluteGridArea(childStyle.GridRow, childStyle.GridColumn, direction, areaRect)
-		areaOffset = Point[float64]{X: gridArea.Left, Y: gridArea.Top}
-		areaSize = Size[float64]{
+		area.offset = Point[float64]{X: gridArea.Left, Y: gridArea.Top}
+		area.end = Point[float64]{X: gridArea.Right, Y: gridArea.Bottom}
+		area.size = Size[float64]{
 			Width:  f64Max(0, gridArea.Right-gridArea.Left),
 			Height: f64Max(0, gridArea.Bottom-gridArea.Top),
 		}
 	}
-	areaWidth, areaHeight := areaSize.Width, areaSize.Height
-	areaOpt := optSize(areaSize)
+	areaWidth, areaHeight := area.size.Width, area.size.Height
+	areaOpt := optSize(area.size)
 
 	aspectRatio := childStyle.aspectRatioOpt()
 	margin := Rect[optF64]{
@@ -469,8 +496,8 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], area
 	// Static positions are relative to the containing block's border box:
 	// make them relative to the inset-resolution area.
 	sp := candidate.staticPosition
-	sp.X.area = line[float64]{start: sp.X.area.start - areaOffset.X, end: sp.X.area.end - areaOffset.X}
-	sp.Y.area = line[float64]{start: sp.Y.area.start - areaOffset.Y, end: sp.Y.area.end - areaOffset.Y}
+	sp.X.area = shiftLine(sp.X.area, -area.offset.X)
+	sp.Y.area = shiftLine(sp.Y.area, -area.offset.Y)
 
 	horizontal := oofAxis{
 		cbSize:         areaWidth,
@@ -544,10 +571,10 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], area
 	verticalMargin := vertical.resolveMargins(finalSize.Height)
 
 	// Align the margin box within the IMCB.
-	location := Point[float64]{
-		X: horizontal.position(finalSize.Width, horizontalMargin) + areaOffset.X,
-		Y: vertical.position(finalSize.Height, verticalMargin) + areaOffset.Y,
-	}
+	x := horizontal.span(finalSize.Width, horizontalMargin, line[float64]{start: area.offset.X, end: area.end.X},
+		candidate.staticPosition.X.area)
+	y := vertical.span(finalSize.Height, verticalMargin, line[float64]{start: area.offset.Y, end: area.end.Y},
+		candidate.staticPosition.Y.area)
 
 	// Scrollbars take up space in the axis opposite to the scrolling axis.
 	var scrollbarSize Size[float64]
@@ -563,7 +590,7 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], area
 		size:                   finalSize,
 		scrollableOverflowRect: layoutOutput.scrollableOverflowRect,
 		scrollbarSize:          scrollbarSize,
-		location:               location,
+		location:               Point[float64]{X: x.start, Y: y.start},
 		padding:                padding,
 		border:                 border,
 		margin: Rect[float64]{
@@ -573,7 +600,7 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, areaSize Size[float64], area
 			Bottom: verticalMargin.end,
 		},
 	}
-	t.setUnroundedLayout(candidate.node, &l)
+	t.setUnroundedLayout(candidate.node, &l, Point[float64]{X: x.end, Y: y.end})
 	if childStyle.Display == DisplayNone {
 		physBorder = Rect[int32]{}
 	}

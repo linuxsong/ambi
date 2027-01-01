@@ -51,10 +51,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	if style.Overflow.X == OverflowScroll {
 		scrollbarGutter.Y = float64(style.ScrollbarWidth) * effScale
 	}
-	// TODO (upstream): make the side configurable based on `direction`.
-	contentBoxInset := paddingBorder
-	contentBoxInset.Right += scrollbarGutter.X
-	contentBoxInset.Bottom += scrollbarGutter.Y
+	contentBoxInset := addScrollbars(paddingBorder, scrollbarGutter, style.Direction)
 
 	bothKnown := nodeSize.Width.isSome() && nodeSize.Height.isSome()
 	if inputs.runMode == runModeComputeSize && bothKnown {

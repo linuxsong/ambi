@@ -125,6 +125,7 @@ type algoConstants struct {
 	minSize Size[optF64]
 	maxSize Size[optF64]
 	border  Rect[float64]
+	padding Rect[float64]
 	// contentBoxInset is padding + border + scrollbar gutter.
 	contentBoxInset   Rect[float64]
 	scrollbarGutter   Point[float64]
@@ -150,6 +151,9 @@ type algoConstants struct {
 
 	containerSize      Size[float64]
 	innerContainerSize Size[float64]
+	// frame holds the edges of the container of size containerSize. It is set
+	// once that size is final, before any item is positioned.
+	frame boxFrame
 }
 
 // computeFlexboxLayout computes the layout of a flex container.
@@ -270,9 +274,8 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	// If the container size is undefined, determine the container's main
 	// size and then re-resolve gaps based on the newly determined size.
 	if innerMainSize := constants.nodeInnerSize.main(dir); innerMainSize.isSome() {
-		outerMainSize := float64(innerMainSize) + mainAxisSum(constants.contentBoxInset, dir)
 		constants.innerContainerSize.setMain(dir, float64(innerMainSize))
-		constants.containerSize.setMain(dir, outerMainSize)
+		constants.containerSize.setMain(dir, float64(constants.nodeOuterSize.main(dir)))
 	} else {
 		// Sets constants.containerSize and constants.innerContainerSize.
 		t.determineContainerMainSize(availableSpace, flexLines, &constants)
@@ -365,13 +368,12 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 	}
 	absolutePositionInset.Bottom += constants.scrollbarGutter.Y
 	absolutePositionArea := sizeSub(constants.containerSize, sumAxes(absolutePositionInset))
-	absolutePositionOffset := Point[float64]{X: absolutePositionInset.Left, Y: absolutePositionInset.Top}
 
 	// Hidden layout for display:none children.
 	for order, child := range t.childIDs(node) {
 		if t.nodes[child].style.Display == DisplayNone {
 			hiddenLayout := layoutWithOrder64(uint32(order))
-			t.setUnroundedLayout(child, &hiddenLayout)
+			t.setUnroundedLayout(child, &hiddenLayout, Point[float64]{})
 			t.setPhysBorder(child, Rect[int32]{})
 			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize)
 		}
@@ -382,7 +384,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput) layoutOutput 
 
 	output := outputFromSizes(constants.containerSize, inflowOverflowRect, firstVerticalBaseline)
 	output.oofCandidates = candidates
-	output.oofPositioningArea = oofPositioningArea{size: absolutePositionArea, offset: absolutePositionOffset}
+	output.oofPositioningArea = newOOFPositioningArea(absolutePositionArea, &constants.frame)
 	output.hasOOFPositioningArea = true
 	return output
 }
@@ -475,13 +477,7 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF64], know
 		scrollbarGutter.Y = float64(style.ScrollbarWidth) * effScale
 	}
 	isScrollContainer := style.Overflow.X.isScrollContainer() || style.Overflow.Y.isScrollContainer()
-	contentBoxInset := rectAdd(padding, border)
-	contentBoxInset.Bottom += scrollbarGutter.Y
-	if layoutDirection.isRTL() {
-		contentBoxInset.Left += scrollbarGutter.X
-	} else {
-		contentBoxInset.Right += scrollbarGutter.X
-	}
+	contentBoxInset := addScrollbars(rectAdd(padding, border), scrollbarGutter, layoutDirection)
 
 	nodeOuterSize := knownDimensions
 	nodeInnerSize := sizeMaybeSub(nodeOuterSize, optSize(sumAxes(contentBoxInset)))
@@ -503,6 +499,7 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF64], know
 		minSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MinSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
 		maxSize:                           sizeMaybeAdd(maybeApplyAspectRatio(resolveSize(style.MaxSize, parentSize, effScale), aspectRatio, effScale), optSize(boxSizingAdjustment)),
 		border:                            border,
+		padding:                           padding,
 		gap:                               gap,
 		contentBoxInset:                   contentBoxInset,
 		scrollbarGutter:                   scrollbarGutter,
@@ -1916,7 +1913,10 @@ func flexBaselineItem(lines []flexLine, c *algoConstants) *flexItem {
 
 // calculateFlexItem computes an item's baseline before relative offsets.
 // Only a final layout also stores its geometry and accumulates overflow.
-func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, totalOffsetMain *float64, totalOffsetCross, lineOffsetCross float64, totalOverflowRect *Rect[float64], constants *algoConstants) {
+//
+// cursorMain is the main-axis position reached so far in lineItems items, and
+// lineArea the line's cross-axis extent.
+func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float64, lineItems int, lineArea line[float64], totalOverflowRect *Rect[float64], constants *algoConstants) {
 	containerSize := constants.containerSize
 	dir := constants.dir
 	layoutDirection := constants.layoutDirection
@@ -1935,39 +1935,40 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, totalOffsetMain *
 	})
 	size := output.size
 
-	isRTLRow := dir.isRow() && layoutDirection.isRTL()
-	isRTLColumn := dir.isColumn() && layoutDirection.isRTL()
-	mainRelativeInset := item.relativeInset.main(dir)
-	crossRelativeInset := item.relativeInset.cross(dir)
-	effectiveLineOffsetCross := lineOffsetCross
-	if isRTLColumn {
-		effectiveLineOffsetCross = 0
-	}
-
-	var offsetMain float64
-	if isRTLRow {
-		offsetMain = *totalOffsetMain - item.offsetMain - item.margin.mainEnd(dir) - mainRelativeInset - size.Width
-	} else {
-		offsetMain = *totalOffsetMain + item.offsetMain + item.margin.mainStart(dir) + mainRelativeInset
-	}
-
-	offsetCross := totalOffsetCross + item.offsetCross + effectiveLineOffsetCross + item.margin.crossStart(dir) + crossRelativeInset
-
+	flowStartCross := lineArea.start + item.offsetCross + item.margin.crossStart(dir)
 	innerBaseline := childFirstBaseline(output.firstBaseline, size.Height, item.overflow.Y).unwrapOr(size.Height)
 	if dir.isRow() {
-		baselineOffsetCross := totalOffsetCross + item.offsetCross + effectiveLineOffsetCross + item.margin.crossStart(dir)
-		item.baseline = baselineOffsetCross + innerBaseline
+		item.baseline = flowStartCross + innerBaseline
 	} else {
-		baselineOffsetMain := *totalOffsetMain + item.offsetMain + item.margin.mainStart(dir)
+		baselineOffsetMain := *cursorMain + item.offsetMain + item.margin.mainStart(dir)
 		item.baseline = baselineOffsetMain + innerBaseline
 	}
 
 	if mode == runModeBaseline {
 		return
 	}
-	location := Point[float64]{X: offsetMain, Y: offsetCross}
+	isRTLRow := dir.isRow() && layoutDirection.isRTL()
+	mainFrame := constants.frame.main(dir)
+	mainSettler := newEdgeSettler(mainFrame.content(), line[float64]{}, mainFrame, lineItems, *cursorMain, size.main(dir))
+	var main line[float64]
+	if isRTLRow {
+		main = mainSettler.fromEnd(*cursorMain-item.offsetMain-item.margin.mainEnd(dir), size.Width)
+		*cursorMain = main.start - item.margin.mainStart(dir)
+		main = shiftLine(main, -item.relativeInset.main(dir))
+	} else {
+		main = mainSettler.fromStart(*cursorMain+item.offsetMain+item.margin.mainStart(dir), size.main(dir))
+		*cursorMain = main.end + item.margin.mainEnd(dir)
+		main = shiftLine(main, item.relativeInset.main(dir))
+	}
+	crossMargin := line[float64]{start: item.margin.crossStart(dir), end: item.margin.crossEnd(dir)}
+	crossSettler := newEdgeSettler(lineArea, crossMargin, constants.frame.cross(dir), 0, lineArea.start, size.cross(dir))
+	cross := shiftLine(crossSettler.fromStart(flowStartCross, size.cross(dir)), item.relativeInset.cross(dir))
+
+	location := Point[float64]{X: main.start, Y: cross.start}
+	end := Point[float64]{X: main.end, Y: cross.end}
 	if !dir.isRow() {
-		location = Point[float64]{X: offsetCross, Y: offsetMain}
+		location = Point[float64]{X: cross.start, Y: main.start}
+		end = Point[float64]{X: cross.end, Y: main.end}
 	}
 	var scrollbarSize Size[float64]
 	if item.overflow.Y == OverflowScroll {
@@ -1987,14 +1988,8 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, totalOffsetMain *
 		border:                 item.border,
 		margin:                 item.margin,
 	}
-	t.setUnroundedLayout(item.node, &itemLayout)
+	t.setUnroundedLayout(item.node, &itemLayout, end)
 	t.setPhysBorder(item.node, item.physBorder)
-
-	if isRTLRow {
-		*totalOffsetMain -= item.offsetMain + mainAxisSum(item.margin, dir) + size.main(dir)
-	} else {
-		*totalOffsetMain += item.offsetMain + mainAxisSum(item.margin, dir) + size.main(dir)
-	}
 
 	border := constants.border
 	contributionLocation := Point[float64]{X: location.X - border.Left, Y: location.Y - border.Top}
@@ -2006,42 +2001,48 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, totalOffsetMain *
 		t.nodes[item.node].style.Direction != layoutDirection))
 }
 
+// flexLineArea advances cursorCross over the next of lineCount lines and
+// returns the line's cross-axis extent.
+func flexLineArea(l *flexLine, cursorCross *float64, lineCount int, constants *algoConstants) line[float64] {
+	frame := constants.frame.cross(constants.dir)
+	settler := newEdgeSettler(frame.content(), line[float64]{}, frame, lineCount, *cursorCross, l.crossSize)
+	if constants.isColumn && constants.layoutDirection.isRTL() {
+		area := settler.fromEnd(*cursorCross-l.offsetCross, l.crossSize)
+		*cursorCross = area.start
+		return area
+	}
+	area := settler.fromStart(*cursorCross+l.offsetCross, l.crossSize)
+	*cursorCross = area.end
+	return area
+}
+
 // calculateLayoutLine performs the final layout of the items of a line.
-func (t *Tree) calculateLayoutLine(line *flexLine, totalOffsetCross *float64, overflowRect *Rect[float64], constants *algoConstants) {
-	containerSize := constants.containerSize
-	paddingBorder := constants.contentBoxInset
+func (t *Tree) calculateLayoutLine(l *flexLine, lineArea line[float64], overflowRect *Rect[float64], constants *algoConstants) {
 	dir := constants.dir
-	layoutDirection := constants.layoutDirection
-	totalOffsetMain := paddingBorder.mainStart(dir)
-	if layoutDirection.isRTL() && dir.isRow() {
-		totalOffsetMain = containerSize.Width - paddingBorder.mainEnd(dir)
-	}
-	lineOffsetCross := line.offsetCross
-
-	isRTLColumn := layoutDirection.isRTL() && dir.isColumn()
-	if isRTLColumn {
-		*totalOffsetCross -= lineOffsetCross + line.crossSize
+	content := constants.frame.main(dir).content()
+	cursorMain := content.start
+	if constants.layoutDirection.isRTL() && dir.isRow() {
+		cursorMain = content.end
 	}
 
-	n := len(line.items)
-	for i := range line.items {
+	n := len(l.items)
+	for i := range l.items {
 		index := i
 		if dir.isReverse() {
 			index = n - 1 - i
 		}
-		t.calculateFlexItem(runModePerformLayout, &line.items[index], &totalOffsetMain, *totalOffsetCross, lineOffsetCross, overflowRect, constants)
-	}
-
-	if !isRTLColumn {
-		*totalOffsetCross += lineOffsetCross + line.crossSize
+		t.calculateFlexItem(runModePerformLayout, &l.items[index], &cursorMain, n, lineArea, overflowRect, constants)
 	}
 }
 
 // finalLayoutPass positions the baseline source or commits all in-flow items.
 func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, first *flexItem, mode runMode) Rect[float64] {
-	totalOffsetCross := constants.contentBoxInset.crossStart(constants.dir)
+	constants.frame = newBoxFrame(constants.containerSize, constants.border,
+		scrollbarInset(constants.scrollbarGutter, constants.layoutDirection), constants.padding)
+	content := constants.frame.cross(constants.dir).content()
+	cursorCross := content.start
 	if constants.isColumn && constants.layoutDirection.isRTL() {
-		totalOffsetCross = constants.containerSize.Width - constants.contentBoxInset.crossEnd(constants.dir)
+		cursorCross = content.end
 	}
 
 	var overflowRect Rect[float64]
@@ -2051,14 +2052,15 @@ func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, f
 		if constants.isWrapReverse {
 			index = n - 1 - i
 		}
+		lineArea := flexLineArea(&flexLines[index], &cursorCross, n, constants)
 		if mode == runModeBaseline {
 			if first != nil {
-				main := constants.contentBoxInset.mainStart(constants.dir)
-				t.calculateFlexItem(mode, first, &main, totalOffsetCross, flexLines[index].offsetCross, &overflowRect, constants)
+				main := constants.frame.main(constants.dir)[frameContentStart]
+				t.calculateFlexItem(mode, first, &main, 1, lineArea, &overflowRect, constants)
 			}
 			return Rect[float64]{}
 		}
-		t.calculateLayoutLine(&flexLines[index], &totalOffsetCross, &overflowRect, constants)
+		t.calculateLayoutLine(&flexLines[index], lineArea, &overflowRect, constants)
 	}
 
 	// A scroll container's own end padding is part of its scrollable
@@ -2080,8 +2082,6 @@ func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, f
 // positioning pass.
 func (t *Tree) collectOOFCandidates(node NodeID, constants *algoConstants, candidates []oofCandidate) []oofCandidate {
 	dir := constants.dir
-	containerSize := constants.containerSize
-	contentBoxInset := constants.contentBoxInset
 
 	mainAxisIsHorizontal := constants.isRow
 	crossAxisIsHorizontal := !constants.isRow
@@ -2091,8 +2091,8 @@ func (t *Tree) collectOOFCandidates(node NodeID, constants *algoConstants, candi
 	crossAxisFlexStartReversed := constants.isWrapReverse != crossIsRTL
 
 	// The static-position area in each axis is the container's content box.
-	mainArea := line[float64]{start: contentBoxInset.mainStart(dir), end: containerSize.main(dir) - contentBoxInset.mainEnd(dir)}
-	crossArea := line[float64]{start: contentBoxInset.crossStart(dir), end: containerSize.cross(dir) - contentBoxInset.crossEnd(dir)}
+	mainArea := constants.frame.main(dir).content()
+	crossArea := constants.frame.cross(dir).content()
 
 	// Main-axis static position (justify-content).
 	//

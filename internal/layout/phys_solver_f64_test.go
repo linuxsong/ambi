@@ -488,8 +488,8 @@ func TestFloat64SolverZeroAllocsSteadyState(t *testing.T) {
 
 	// Scale = 0 must not allocate physical tables and steady-state Compute = 0 allocs.
 	mustCompute(t, tree, root, definiteAvailable(200, 50), Options{RoundingScale: 0})
-	if cap(tree.physRects) != 0 || cap(tree.physBorders) != 0 {
-		t.Fatalf("scale=0 allocated phys slices: rects=%d borders=%d", cap(tree.physRects), cap(tree.physBorders))
+	if cap(tree.physRects) != 0 || cap(tree.physBorders) != 0 || cap(tree.physEnds) != 0 {
+		t.Fatalf("scale=0 allocated phys slices: rects=%d borders=%d ends=%d", cap(tree.physRects), cap(tree.physBorders), cap(tree.physEnds))
 	}
 	if allocs := testing.AllocsPerRun(50, func() {
 		if err := tree.Compute(root, definiteAvailable(200, 50), Options{RoundingScale: 0}); err != nil {

@@ -138,6 +138,20 @@ func TestLayoutCheckDetectsFinalLayoutAndDescendantMismatches(t *testing.T) {
 	}
 }
 
+func TestLayoutCheckDetectsPhysEndMismatch(t *testing.T) {
+	tree := NewTree()
+	child := tree.NewLeaf(DefaultStyle(), fixedMeasure(20, 15))
+	box := tree.NewNode(DefaultStyle(), child)
+	root := tree.NewNode(DefaultStyle(), box)
+	available, opts := definiteAvailable(200, 200), Options{RoundingScale: 1.75}
+	mustCompute(t, tree, root, available, opts)
+	tree.clearCache(root)
+	tree.physEnds[child].X = math.Nextafter(tree.physEnds[child].X, 0)
+	expectLayoutCheckPanicContaining(t, "physEnd", "physend differs", func() {
+		_ = tree.Compute(root, available, opts)
+	})
+}
+
 func TestLayoutCheckLeafMeasurePurity(t *testing.T) {
 	t.Run("impure value", func(t *testing.T) {
 		var w float32 = 10
@@ -879,7 +893,7 @@ func TestLayoutCheckBaselineQuery(t *testing.T) {
 	tree.beginQuery()
 	defer tree.endQuery()
 	expectLayoutCheckPanicContaining(t, "write even if identical", "geometry write", func() {
-		tree.setUnroundedLayout(box, &tree.nodes[box].unrounded)
+		tree.setUnroundedLayout(box, &tree.nodes[box].unrounded, tree.physEnd(box))
 	})
 }
 

@@ -44,6 +44,16 @@ func compareFreshLayout(t *testing.T, tree *Tree, root NodeID, available Size[Av
 			}
 			t.Fatalf("node %d incremental layout differs\n got: %+v\nwant: %+v", id, got, want)
 		}
+		gotRect, gotOK := tree.PhysicalRect(id)
+		wantRect, wantOK := fresh.PhysicalRect(other)
+		if gotRect != wantRect || gotOK != wantOK {
+			t.Fatalf("node %d incremental PhysicalRect = %+v, %v, want %+v, %v", id, gotRect, gotOK, wantRect, wantOK)
+		}
+		gotBorder, gotOK := tree.PhysicalBorder(id)
+		wantBorder, wantOK := fresh.PhysicalBorder(other)
+		if gotBorder != wantBorder || gotOK != wantOK {
+			t.Fatalf("node %d incremental PhysicalBorder = %+v, %v, want %+v, %v", id, gotBorder, gotOK, wantBorder, wantOK)
+		}
 	}
 }
 

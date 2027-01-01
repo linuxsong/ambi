@@ -445,24 +445,6 @@ func macScreenDisplayID(s objc.ID) string {
 	return macScreenUUID(cgID)
 }
 
-func resolveMacDisplayColorCapabilities(canP3 bool, potentialHeadroom, currentHeadroom float64) (gamut platform.ColorGamut, hdr bool, headroom float32) {
-	potentialHeadroom = sanitizeMacDisplayHeadroom(potentialHeadroom)
-	currentHeadroom = sanitizeMacDisplayHeadroom(currentHeadroom)
-	gamut = platform.ColorGamutSRGB
-	if canP3 {
-		gamut = platform.ColorGamutDisplayP3
-	}
-	hdr = potentialHeadroom > 1 || currentHeadroom > 1
-	return gamut, hdr, float32(currentHeadroom)
-}
-
-func sanitizeMacDisplayHeadroom(value float64) float64 {
-	if math.IsNaN(value) || math.IsInf(value, 0) || value < 1 || value > math.MaxFloat32 {
-		return 1
-	}
-	return value
-}
-
 func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bool) platform.DisplayInfo {
 	bounds := appKitRectToTopLeft(msgRect(s, sel("frame")), primaryH)
 	work := appKitRectToTopLeft(msgRect(s, sel("visibleFrame")), primaryH)

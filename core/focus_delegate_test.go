@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -454,6 +455,27 @@ func TestFocusDelegateOverlayRestoreTrigger(t *testing.T) {
 			if !f.hc.win.focus.focusVisible {
 				t.Fatal("restored focus must reuse visible state")
 			}
+
+			// Invisible focus before opening must restore as invisible even though
+			// the overlay item itself was focused visibly.
+			f.hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentRef, ref: f.hRef})
+			f.hc.Settle()
+			fdExpectFocus(t, f.hc, f.tRef, "invisible delegated focus before open")
+			if f.hc.win.focus.focusVisible {
+				t.Fatal("precondition: focus before open must be invisible")
+			}
+			f.hc.win.focus.lastInputKeyboard = true
+			f.open.Set(true)
+			f.hc.Settle()
+			fdExpectFocus(t, f.hc, f.itemRef, "FocusOnOpen after invisible focus")
+			if !f.hc.win.focus.focusVisible || f.hc.win.focus.overlayStack[0].returnVisible {
+				t.Fatalf("open overlay visibility = %v, returnVisible = %v; want true, false",
+					f.hc.win.focus.focusVisible, f.hc.win.focus.overlayStack[0].returnVisible)
+			}
+			f.closeAndExpect(t, f.tRef, "restore invisible delegated target")
+			if f.hc.win.focus.focusVisible {
+				t.Fatal("restored focus must reuse returnVisible=false")
+			}
 		})
 	}
 }
@@ -509,6 +531,98 @@ func TestFocusDelegateOverlayHostAndTargetUnmountedSameFrame(t *testing.T) {
 		t.Fatalf("snapshot-captured group = %d, want %d", got, group)
 	}
 	f.closeAndExpect(t, f.t2Ref, "group fallback after host unmount")
+}
+
+func TestFocusDelegateOverlayPanicRetryDeadTriggerKeepsGroup(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"delegate_host_ref", "focused_ref"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			open, showH, shouldPanic := NewState(false), NewState(true), NewState(false)
+			hRef, tRef, t2Ref, itemRef := NewRef(), NewRef(), NewRef(), NewRef()
+			trigger := hRef
+			if name == "focused_ref" {
+				trigger = tRef
+			}
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Root: Func(func(cx *Cx) Element {
+					var h, ov Element
+					if showH.Get(cx) {
+						h = fdBox(hRef, 140, 60).FocusDelegate(tRef).Child(fdBox(tRef, 60, 24).Focusable(true))
+					}
+					if open.Get(cx) {
+						ov = Overlay(OverlaySpec{
+							Position: &Point{X: 220, Y: 100}, TriggerRef: trigger,
+							FocusOnOpen: true, RestoreFocus: true,
+							Content: func(*Cx) Element { return fdBox(itemRef, 40, 20).Focusable(true) },
+						})
+					}
+					return Column(
+						RovingGroup(RovingOptions{}, Column(h, fdBox(t2Ref, 60, 24).Focusable(true))),
+						fdBox(nil, 20, 20).Paint(PaintBindings{Background: NewComputed(func(rc ReadContext) Color {
+							if shouldPanic.Get(rc) {
+								panic("focus delegate retry")
+							}
+							return RGB(0x222222)
+						})}),
+						ov,
+					)
+				}),
+			})
+			hc.win.requestFocusRef(hRef)
+			hc.Settle()
+			fdExpectFocus(t, hc, tRef, "precondition")
+			hostID, targetID := hRef.NodeID(), tRef.NodeID()
+			group := rovingTabOwner(fdLiveNode(hc, t2Ref)).id
+
+			showH.Set(false)
+			shouldPanic.Set(true)
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Fatal("paint panic must abort the frame")
+					}
+				}()
+				hc.Frame()
+			}()
+			tree := hc.liveTree()
+			snap := &hc.win.focus.snap
+			if !snap.hasSnapshot || snap.prevFocusedID != targetID || snap.prevFocusedRef != tRef ||
+				len(snap.prevFocusedDelegates) != 1 || snap.prevFocusedDelegates[0] != (prevFocusDelegateHost{id: hostID, ref: hRef}) {
+				t.Fatalf("panic frame must retain the snapshot: %+v", snap)
+			}
+			if tree.arena.resolve(hostID) != nil || tree.arena.resolve(targetID) != nil {
+				t.Fatal("host and target must be dead before the retry clones the tree")
+			}
+
+			refTree := clonePreFrameTree(tree)
+			refSnap := &refTree.verifyFocusInput.snap
+			if refSnap.prevFocusedID != 0 || refSnap.prevFocusedRef != tRef ||
+				len(refSnap.prevFocusedDelegates) != 1 || refSnap.prevFocusedDelegates[0] != (prevFocusDelegateHost{ref: hRef}) {
+				t.Fatalf("cloned snapshot must map dead IDs to 0 and keep Refs: %+v", refSnap)
+			}
+			if got := captureOverlayTriggerRovingGroup(tree, trigger, 0, nil, snap, nil); got != group {
+				t.Fatalf("main captured group = %d, want %d", got, group)
+			}
+			wantRef := refTree.verifyMainToRef[group]
+			if got := captureOverlayTriggerRovingGroup(refTree, trigger, 0, nil, refSnap, nil); !wantRef.Valid() || got != wantRef {
+				t.Fatalf("reference captured group = %d, want %d", got, wantRef)
+			}
+
+			shouldPanic.Set(false)
+			open.Set(true)
+			hc.Settle()
+			assertNoVerifyErr(t, hc)
+			fdExpectFocus(t, hc, itemRef, "FocusOnOpen on retry")
+			if stack := hc.win.focus.overlayStack; len(stack) != 1 || stack[0].triggerRovingGroup != group {
+				t.Fatalf("retry overlay stack = %+v, want group %d", stack, group)
+			}
+			open.Set(false)
+			hc.Settle()
+			assertNoVerifyErr(t, hc)
+			fdExpectFocus(t, hc, t2Ref, "group fallback after retry")
+		})
+	}
 }
 
 func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
@@ -1564,8 +1678,8 @@ func TestFocusDelegateOracleDetectsDelegateMismatch(t *testing.T) {
 	host := hc.liveTree().arena.resolve(hostRef.NodeID())
 	host.cold.interact.focusDelegate = otherRef
 	err := hc.VerifyIncremental()
-	if err == nil {
-		t.Fatal("divergent focusDelegate pointers must fail the oracle")
+	if err == nil || !strings.Contains(err.Error(), "interact focusDelegate mismatch") {
+		t.Fatalf("divergent focusDelegate pointers: err = %v, want focusDelegate mismatch", err)
 	}
 	host.cold.interact.focusDelegate = innerRef
 	assertNoVerifyErr(t, hc)
@@ -1643,16 +1757,16 @@ func TestFocusDelegateSnapshotLifecycle(t *testing.T) {
 		t.Fatal("oversized buffer must be released")
 	}
 
-	// focusDelegateHostID guards.
+	// hasFocusDelegateHost guards, including a dead host whose ID was mapped to 0.
 	s := &preFrameFocusSnapshot{}
-	if s.focusDelegateHostID(tree, f.hRef, 0) != 0 {
+	if s.hasFocusDelegateHost(tree, f.hRef, 0) || s.hasFocusDelegateHost(tree, nil, f.hRef.NodeID()) {
 		t.Fatal("empty snapshot must not match")
 	}
-	s.prevFocusedDelegates = []prevFocusDelegateHost{{id: f.hRef.NodeID(), ref: f.hRef}, {id: 99}}
-	if s.focusDelegateHostID(tree, f.hRef, 0) != f.hRef.NodeID() || s.focusDelegateHostID(tree, f.altRef, 0) != 0 {
+	s.prevFocusedDelegates = []prevFocusDelegateHost{{id: f.hRef.NodeID(), ref: f.hRef}, {id: 99}, {ref: f.tRef}}
+	if !s.hasFocusDelegateHost(tree, f.hRef, 0) || !s.hasFocusDelegateHost(tree, f.tRef, 0) || s.hasFocusDelegateHost(tree, f.altRef, 0) {
 		t.Fatal("Ref trigger matching mismatch")
 	}
-	if s.focusDelegateHostID(tree, nil, f.hRef.NodeID()) != f.hRef.NodeID() || s.focusDelegateHostID(tree, nil, f.altRef.NodeID()) != 0 || s.focusDelegateHostID(tree, nil, 0) != 0 {
+	if !s.hasFocusDelegateHost(tree, nil, f.hRef.NodeID()) || s.hasFocusDelegateHost(tree, nil, f.altRef.NodeID()) || s.hasFocusDelegateHost(tree, nil, 0) {
 		t.Fatal("node trigger matching mismatch")
 	}
 }
@@ -1689,22 +1803,87 @@ func TestFocusDelegateTriggerResolveStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		ref  *Ref
+		node NodeID
 		want triggerResolveStatus
 	}{
 		{name: "resolved", ref: f.hRef, want: triggerResolved},
 		{name: "missing", ref: NewRef(), want: triggerMissing},
 		{name: "rejected", ref: f.itemRef, want: triggerRejected},
+		{name: "rejected_overlay_host_self", node: ovNode.id, want: triggerRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			trig, status := resolveOverlayTriggerOriginNodeStatus(tree, tc.ref, 0, ovNode, nil)
+			trig, status := resolveOverlayTriggerOriginNodeStatus(tree, tc.ref, tc.node, ovNode, nil)
 			if status != tc.want || (status == triggerResolved) != (trig != nil) {
 				t.Fatalf("resolve status = (%v, %v), want %v", trig, status, tc.want)
+			}
+			if status == triggerRejected {
+				snap := &preFrameFocusSnapshot{
+					hasSnapshot: true, prevFocusedID: tc.node, prevFocusedRef: tc.ref, focusedRestoreGroup: f.groupID(),
+					prevFocusedDelegates: []prevFocusDelegateHost{{id: tc.node, ref: tc.ref}},
+				}
+				if got := captureOverlayTriggerRovingGroup(tree, tc.ref, tc.node, ovNode, snap, nil); got != 0 {
+					t.Fatalf("rejected trigger fell back to snapshot group %d", got)
+				}
 			}
 		})
 	}
 }
 
+func TestFocusDelegateOverlayRejectedTriggerIgnoresPreOpenSnapshot(t *testing.T) {
+	t.Parallel()
+	open := NewState(false)
+	selfTrigger := NewState(NodeID(0))
+	hRef, tRef, t2Ref, itemRef := NewRef(), NewRef(), NewRef(), NewRef()
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			h := fdBox(nil, 80, 40).FocusDelegate(tRef).Child(fdBox(tRef, 40, 20).Focusable(true))
+			var ov Element
+			if open.Get(cx) {
+				spec := OverlaySpec{
+					Position: &Point{X: 220, Y: 80}, TriggerRef: hRef, FocusOnOpen: true, RestoreFocus: true,
+					Content: func(*Cx) Element {
+						return fdBox(hRef, 60, 40).Child(fdBox(itemRef, 40, 20).Focusable(true))
+					},
+				}
+				if id := selfTrigger.Get(cx); id.Valid() {
+					spec.TriggerRef, spec.TriggerNode = nil, id
+				}
+				ov = Overlay(spec)
+			} else {
+				h = h.Ref(hRef)
+			}
+			return Column(RovingGroup(RovingOptions{}, Column(h, fdBox(t2Ref, 40, 20).Focusable(true))), ov)
+		}),
+	})
+	hc.win.requestFocusRef(hRef)
+	hc.Settle()
+	fdExpectFocus(t, hc, tRef, "precondition")
+	var before preFrameFocusSnapshot
+	fillPreFrameFocusSnapshot(hc.win, hc.liveTree(), &before)
+	if !before.focusedRestoreGroup.Valid() || !before.hasFocusDelegateHost(hc.liveTree(), hRef, 0) {
+		t.Fatalf("pre-open snapshot must match the trigger: %+v", before)
+	}
+
+	open.Set(true)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	fdExpectFocus(t, hc, itemRef, "FocusOnOpen")
+	if got := hc.win.focus.overlayStack[0].triggerRovingGroup; got != 0 {
+		t.Fatalf("trigger inside its own overlay inherited snapshot group %d", got)
+	}
+	selfTrigger.Set(hc.win.focus.overlayStack[0].overlayID)
+	hc.win.focus.overlayStack[0].triggerRovingGroup = before.focusedRestoreGroup
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	if e := hc.win.focus.overlayStack[0]; e.triggerNode != e.overlayID || e.triggerRovingGroup != 0 {
+		t.Fatalf("self-host trigger entry = %+v, want group 0", e)
+	}
+	open.Set(false)
+	hc.Settle()
+	assertNoVerifyErr(t, hc)
+	fdExpectFocus(t, hc, tRef, "close uses returnFocus")
+}
 func TestFocusDelegateReturnFocusNormalization(t *testing.T) {
 	t.Parallel()
 

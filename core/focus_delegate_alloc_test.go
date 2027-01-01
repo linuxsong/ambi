@@ -129,3 +129,77 @@ func TestFocusDelegateWillLeaveAndSnapshotZeroAllocs(t *testing.T) {
 		})
 	}
 }
+
+func TestFocusDelegatePopulatedSnapshotZeroAllocs(t *testing.T) {
+	// RovingExclude keeps the restore group and delegate hosts populated without
+	// entering the per-group items scan, which allocates regardless of delegates.
+	hostRef, targetRef := NewRef(), NewRef()
+	excluded := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: RovingGroup(RovingOptions{}, Column(
+			fdBox(hostRef, 60, 30).FocusDelegate(targetRef).Child(RovingExclude(fdBox(targetRef, 20, 10).Focusable(true))),
+			fdBox(nil, 20, 10).Focusable(true),
+		)),
+	})
+	excluded.win.requestFocusRef(hostRef)
+	excluded.Settle()
+	fdExpectFocus(t, excluded, targetRef, "excluded precondition")
+	var excludedSnap preFrameFocusSnapshot
+	fdRequireZeroAllocs(t, "fill populated snapshot", func() {
+		fillPreFrameFocusSnapshot(excluded.win, excluded.liveTree(), &excludedSnap)
+	})
+	if len(excludedSnap.prevFocusedDelegates) == 0 || !excludedSnap.focusedRestoreGroup.Valid() {
+		t.Fatalf("excluded fixture must populate delegate hosts and group: %+v", excludedSnap)
+	}
+
+	f := newFDOverlayFixture(t, false)
+	f.hc.win.requestFocusRef(f.hRef)
+	f.hc.Settle()
+	fdExpectFocus(t, f.hc, f.tRef, "precondition")
+	w, tree, group := f.hc.win, f.hc.liveTree(), f.groupID()
+	var snap preFrameFocusSnapshot
+	fillPreFrameFocusSnapshot(w, tree, &snap)
+	if len(snap.prevFocusedDelegates) == 0 {
+		t.Fatal("fixture must populate prevFocusedDelegates")
+	}
+	focused := tree.arena.resolve(w.focus.nodeID)
+	fdRequireZeroAllocs(t, "collect delegate hosts", func() {
+		snap.prevFocusedDelegates = appendFocusDelegateHosts(tree, focused, snap.prevFocusedDelegates[:0])
+	})
+	if len(snap.prevFocusedDelegates) == 0 {
+		t.Fatal("recollection must keep prevFocusedDelegates populated")
+	}
+
+	f.open.Set(true)
+	f.hc.Settle()
+	for _, mounted := range []bool{true, false} {
+		if !mounted {
+			f.showH.Set(false)
+			f.hc.Settle()
+		}
+		entry := w.focus.overlayStack[0]
+		ovNode := tree.arena.resolve(entry.overlayID)
+		restore := f.tRef.NodeID()
+		if !mounted {
+			restore = f.t2Ref.NodeID()
+		}
+		for _, tc := range []struct {
+			name string
+			want NodeID
+			fn   func() NodeID
+		}{
+			{"capture delegate", group, func() NodeID { return captureOverlayTriggerRovingGroup(tree, f.hRef, 0, ovNode, &snap, nil) }},
+			{"capture focused", group, func() NodeID { return captureOverlayTriggerRovingGroup(tree, f.tRef, 0, ovNode, &snap, nil) }},
+			{"refresh", group, func() NodeID { return refreshOverlayTriggerRovingGroup(tree, entry, ovNode, false, nil) }},
+			{"restore candidate", restore, func() NodeID {
+				id, _ := resolveOverlayRestoreCandidate(tree, entry, nil)
+				return id
+			}},
+		} {
+			var got NodeID
+			fdRequireZeroAllocs(t, fmt.Sprintf("%s mounted=%v", tc.name, mounted), func() { got = tc.fn() })
+			if got != tc.want {
+				t.Fatalf("%s mounted=%v = %d, want %d", tc.name, mounted, got, tc.want)
+			}
+		}
+	}
+}

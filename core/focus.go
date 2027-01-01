@@ -1073,28 +1073,27 @@ func resolveFocusIntentPlan(
 	}
 }
 
-func (s *preFrameFocusSnapshot) focusDelegateHostID(t *treeStore, triggerRef *Ref, triggerNode NodeID) NodeID {
-	if len(s.prevFocusedDelegates) == 0 {
-		return 0
-	}
+// hasFocusDelegateHost reports a match rather than the host ID: the Oracle maps
+// a host that died before the snapshot was cloned to ID 0 while its Ref still matches.
+func (s *preFrameFocusSnapshot) hasFocusDelegateHost(t *treeStore, triggerRef *Ref, triggerNode NodeID) bool {
 	if triggerRef != nil {
 		for _, d := range s.prevFocusedDelegates {
 			if d.ref != nil && triggerRef == d.ref {
-				return d.id
+				return true
 			}
 		}
-		return 0
+		return false
 	}
 	tid, ok := normalizeTriggerNodeID(t, triggerNode)
 	if !ok {
-		return 0
+		return false
 	}
 	for _, d := range s.prevFocusedDelegates {
-		if tid == d.id {
-			return d.id
+		if d.id.Valid() && tid == d.id {
+			return true
 		}
 	}
-	return 0
+	return false
 }
 
 func captureOverlayTriggerRovingGroup(
@@ -1118,18 +1117,16 @@ func captureOverlayTriggerRovingGroup(
 	case triggerMissing:
 	}
 	if snap != nil && snap.hasSnapshot && snap.focusedRestoreGroup.Valid() {
-		var matchedHost NodeID
+		matched := false
 		if triggerRef != nil {
-			if triggerRef == snap.prevFocusedRef {
-				matchedHost = snap.prevFocusedID
-			}
-		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok && tid == snap.prevFocusedID {
-			matchedHost = snap.prevFocusedID
+			matched = triggerRef == snap.prevFocusedRef
+		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok && snap.prevFocusedID.Valid() && tid == snap.prevFocusedID {
+			matched = true
 		}
-		if !matchedHost.Valid() {
-			matchedHost = snap.focusDelegateHostID(t, triggerRef, triggerNode)
+		if !matched {
+			matched = snap.hasFocusDelegateHost(t, triggerRef, triggerNode)
 		}
-		if matchedHost.Valid() {
+		if matched {
 			if g := t.arena.resolve(snap.focusedRestoreGroup); isActiveRovingGroup(g) {
 				return g.id
 			}

@@ -239,16 +239,6 @@ func resolveTriggerTargetNode(
 	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, false, resolveRef)
 }
 
-func resolveOverlayTriggerOriginNode(
-	t *treeStore,
-	triggerRef *Ref,
-	triggerNode NodeID,
-	excludeOverlay *RenderNode,
-	resolveRef func(*Ref) NodeID,
-) *RenderNode {
-	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, true, resolveRef)
-}
-
 func resolveOverlayTriggerOriginNodeStatus(
 	t *treeStore,
 	triggerRef *Ref,

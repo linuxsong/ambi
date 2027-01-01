@@ -292,6 +292,63 @@ func TestSliderFieldInheritedReadOnlyAllInputChannels(t *testing.T) {
 	fieldAssertOracle(t, h)
 }
 
+func TestSliderFieldInheritedReadOnlyBeforeSettle(t *testing.T) {
+	t.Parallel()
+
+	ro := core.NewState(false)
+	val := core.NewState(float32(50))
+	ref := core.NewRef()
+	var changes, ends int
+	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Field("Volume", widgets.Slider(val.Get(cx), 0, 100).Step(1).Ref(ref).ID("sl-before-settle").
+			OnChange(func(_ *core.Cx, v float32) { changes++; val.Set(v) }).
+			OnChangeEnd(func(*core.Cx, float32) { ends++ }).Element()).
+			ReadOnly(ro.Get(cx)).Element()
+	}))
+	defer h.Close()
+
+	h.Focus(ref.NodeID())
+	h.Settle()
+	ro.Set(true)
+	h.Press(core.KeyRight)
+	for _, act := range [][2]string{{"increment", ""}, {"decrement", ""}, {"set_value", "10"}} {
+		if h.PerformAction("sl-before-settle", act[0], act[1]) {
+			t.Fatalf("same-frame read-only slider accepted semantic %s", act[0])
+		}
+	}
+	n := fieldAX(t, h, "sl-before-settle")
+	pt := core.Point{X: n.Bounds.X + n.Bounds.Width/2, Y: n.Bounds.Y + n.Bounds.Height/2}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Primary: true, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	if changes != 0 || ends != 0 || val.Peek() != 50 {
+		t.Fatalf("same-frame read-only slider changed: changes=%d ends=%d value=%v", changes, ends, val.Peek())
+	}
+	h.Settle()
+	fieldAssertOracle(t, h)
+
+	ro.Set(false)
+	h.Settle()
+	n = fieldAX(t, h, "sl-before-settle")
+	pt = core.Point{X: n.Bounds.X + n.Bounds.Width/2, Y: n.Bounds.Y + n.Bounds.Height/2}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Primary: true, Position: pt})
+	h.Settle()
+	changesBefore, endsBefore := changes, ends
+	ro.Set(true)
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	if changes != changesBefore || ends != endsBefore+1 {
+		t.Fatalf("same-frame read-only drag cancel: changes %d -> %d, ends %d -> %d", changesBefore, changes, endsBefore, ends)
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: core.Point{X: n.Bounds.X + n.Bounds.Width - 4, Y: pt.Y}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: n.Bounds.X + n.Bounds.Width - 4, Y: pt.Y}})
+	h.Settle()
+	if changes != changesBefore || ends != endsBefore+1 {
+		t.Fatalf("cancelled slider drag leaked: changes %d -> %d, ends %d -> %d", changesBefore, changes, endsBefore, ends)
+	}
+	fieldAssertOracle(t, h)
+}
+
 // --- RadioGroup ---------------------------------------------------------------
 
 func TestRadioGroupFieldIntegration(t *testing.T) {
@@ -457,6 +514,64 @@ func TestRangeSliderFieldInheritedReadOnlyMidDrag(t *testing.T) {
 	h.Settle()
 	if changes != changesBefore {
 		t.Fatalf("pointer events after RO changed the range: %d -> %d", changesBefore, changes)
+	}
+	fieldAssertOracle(t, h)
+}
+
+func TestRangeSliderFieldInheritedReadOnlyBeforeSettle(t *testing.T) {
+	t.Parallel()
+
+	ro := core.NewState(false)
+	lo, hi := core.NewState(float32(20)), core.NewState(float32(80))
+	var changes, ends int
+	h := fieldNewHeadless(core.Func(func(cx *core.Cx) core.Element {
+		return widgets.Field("Range", widgets.RangeSlider(lo.Get(cx), hi.Get(cx), 0, 100).Step(1).ID("rs-before-settle").
+			OnChange(func(_ *core.Cx, s, e float32) { changes++; lo.Set(s); hi.Set(e) }).
+			OnChangeEnd(func(*core.Cx, float32, float32) { ends++ }).Element()).
+			ReadOnly(ro.Get(cx)).Element()
+	}))
+	defer h.Close()
+
+	h.Press(core.KeyTab)
+	h.Settle()
+	ro.Set(true)
+	h.Press(core.KeyRight)
+	for _, id := range []string{"rs-before-settle-start", "rs-before-settle-end"} {
+		for _, act := range [][2]string{{"increment", ""}, {"decrement", ""}, {"set_value", "40"}} {
+			if h.PerformAction(id, act[0], act[1]) {
+				t.Fatalf("same-frame read-only %s accepted %s", id, act[0])
+			}
+		}
+	}
+	n := fieldAX(t, h, "rs-before-settle")
+	pt := core.Point{X: n.Bounds.X + n.Bounds.Width/2, Y: n.Bounds.Y + n.Bounds.Height/2}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Primary: true, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	if changes != 0 || ends != 0 || lo.Peek() != 20 || hi.Peek() != 80 {
+		t.Fatalf("same-frame read-only range changed: changes=%d ends=%d range=[%v,%v]", changes, ends, lo.Peek(), hi.Peek())
+	}
+	h.Settle()
+	fieldAssertOracle(t, h)
+
+	ro.Set(false)
+	h.Settle()
+	n = fieldAX(t, h, "rs-before-settle")
+	pt = core.Point{X: n.Bounds.X + n.Bounds.Width*0.1, Y: n.Bounds.Y + n.Bounds.Height/2}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Primary: true, Position: pt})
+	h.Settle()
+	changesBefore, endsBefore := changes, ends
+	ro.Set(true)
+	h.SendPointer(core.PointerEvent{Phase: core.PointerCancel, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: pt})
+	if changes != changesBefore || ends != endsBefore+1 {
+		t.Fatalf("same-frame read-only range drag cancel: changes %d -> %d, ends %d -> %d", changesBefore, changes, endsBefore, ends)
+	}
+	h.SendPointer(core.PointerEvent{Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID, Position: core.Point{X: n.Bounds.X + n.Bounds.Width*0.9, Y: pt.Y}})
+	h.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: core.Point{X: n.Bounds.X + n.Bounds.Width*0.9, Y: pt.Y}})
+	h.Settle()
+	if changes != changesBefore || ends != endsBefore+1 {
+		t.Fatalf("cancelled range drag leaked: changes %d -> %d, ends %d -> %d", changesBefore, changes, endsBefore, ends)
 	}
 	fieldAssertOracle(t, h)
 }

@@ -71,6 +71,12 @@ func makeWebRequest(text string, size float32) webglyph.Request {
 	}
 }
 
+func makeColorWebRequest(text string, size float32) webglyph.Request {
+	req := makeWebRequest(text, size)
+	req.ColorMode = webglyph.ColorModeColor
+	return req
+}
+
 func makeMonoResult(w, h int, fill byte, bx, by, adv float32, clusters int) webglyph.Result {
 	pix := bytes.Repeat([]byte{fill}, w*h)
 	prefixes := make([]float32, clusters+1)
@@ -84,6 +90,8 @@ func makeMonoResult(w, h int, fill byte, bx, by, adv float32, clusters int) webg
 		Height:          h,
 		BearingX:        bx,
 		BearingY:        by,
+		Ascent:          by,
+		Descent:         4,
 		Advance:         adv,
 		ClusterPrefixes: prefixes,
 		Color:           false,
@@ -107,6 +115,8 @@ func makeColorResult(w, h int, fill [4]byte, bx, by, adv float32, clusters int) 
 		Height:          h,
 		BearingX:        bx,
 		BearingY:        by,
+		Ascent:          by,
+		Descent:         4,
 		Advance:         adv,
 		ClusterPrefixes: prefixes,
 		Color:           true,
@@ -154,6 +164,7 @@ func TestWebGlyphDualChannelsAndIsolation(t *testing.T) {
 		Style:         monoReq.Style,
 		Text:          "😀",
 		ClusterStarts: []uint32{0},
+		ColorMode:     webglyph.ColorModeColor,
 	}
 
 	genAfterSet := fs.Generation()
@@ -260,6 +271,34 @@ func TestWebGlyphDualChannelsAndIsolation(t *testing.T) {
 	}
 }
 
+func TestWebGlyphColorModeKeyIsolation(t *testing.T) {
+	fs, err := NewFontSystem(Options{})
+	if err != nil {
+		t.Fatalf("NewFontSystem: %v", err)
+	}
+	defer fs.Close()
+
+	prov := &fakeWebGlyphProvider{fn: func(req webglyph.Request) webglyph.Result {
+		if req.ColorMode == webglyph.ColorModeColor {
+			return makeColorResult(2, 3, [4]byte{1, 2, 3, 255}, 0, 2, 5, len(req.ClusterStarts))
+		}
+		return makeMonoResult(2, 3, 0x44, 0, 2, 5, len(req.ClusterStarts))
+	}}
+	fs.SetWebGlyphProvider(prov)
+
+	monoEntry, monoRes := fs.ResolveWebGlyph(makeWebRequest("same", 16))
+	colorEntry, colorRes := fs.ResolveWebGlyph(makeColorWebRequest("same", 16))
+	if monoRes.Status != webglyph.StatusReady || colorRes.Status != webglyph.StatusReady {
+		t.Fatalf("mode resolve failed: mono=%+v color=%+v", monoRes, colorRes)
+	}
+	if monoEntry.Face == colorEntry.Face || monoEntry.Color || !colorEntry.Color {
+		t.Fatalf("ColorMode requests shared an epoch: mono=%+v color=%+v", monoEntry, colorEntry)
+	}
+	if prov.calls.Load() != 2 {
+		t.Fatalf("provider calls = %d, want 2 for isolated mode keys", prov.calls.Load())
+	}
+}
+
 func TestWebGlyphSizeContract(t *testing.T) {
 	fs, err := NewFontSystem(Options{})
 	if err != nil {
@@ -322,6 +361,7 @@ func TestWebGlyphSizeContract(t *testing.T) {
 		Style:         webglyph.Style{SizePx: 16},
 		Text:          "😀",
 		ClusterStarts: []uint32{0},
+		ColorMode:     webglyph.ColorModeColor,
 	})
 	if cRes.Status != webglyph.StatusReady {
 		t.Fatalf("color resolve failed: %+v", cRes)
@@ -449,11 +489,11 @@ func TestWebGlyphEpochRolloverAndInkCache(t *testing.T) {
 		},
 	}
 	fs.SetWebGlyphProvider(colorProv)
-	c1, _ := fs.ResolveWebGlyph(makeWebRequest("c1", 12))
+	c1, _ := fs.ResolveWebGlyph(makeColorWebRequest("c1", 12))
 	fs.webGlyph.mu.Lock()
 	fs.webGlyph.active[1].nextGID = webGlyphMaxGID + 1
 	fs.webGlyph.mu.Unlock()
-	c2, c2Res := fs.ResolveWebGlyph(makeWebRequest("c2", 12))
+	c2, c2Res := fs.ResolveWebGlyph(makeColorWebRequest("c2", 12))
 	if c2Res.Status != webglyph.StatusReady || c2.Face <= c1.Face || c2.Glyph != 1 || !c2.Color {
 		t.Fatalf("color rollover mismatch: c1=%+v c2=%+v res=%+v", c1, c2, c2Res)
 	}
@@ -547,8 +587,8 @@ func TestWebGlyphBitmapLRUEvictionAndProviderSwitch(t *testing.T) {
 
 	// Color bitmap LRU eviction and re-rasterization.
 	setWebGlyphBudgetForTest(fs, budget, 8)
-	c1Entry, _ := fs.ResolveWebGlyph(makeWebRequest("c1", 16))
-	_, _ = fs.ResolveWebGlyph(makeWebRequest("c2", 16))
+	c1Entry, _ := fs.ResolveWebGlyph(makeColorWebRequest("c1", 16))
+	_, _ = fs.ResolveWebGlyph(makeColorWebRequest("c2", 16))
 	cg1, ok := fs.ColorGlyph(c1Entry.Face, c1Entry.Glyph, 16)
 	if !ok || !bytes.Equal(cg1.Image.Pix[:4], []byte{1, 2, 3, 255}) {
 		t.Fatalf("evicted color glyph rerasterize failed: ok=%v", ok)
@@ -588,7 +628,17 @@ func TestWebGlyphPendingAndNegativeCache(t *testing.T) {
 				// Empty prefixes must be rejected for StatusNoInk.
 				return webglyph.Result{Status: webglyph.StatusNoInk, Advance: 4}
 			case "sp":
-				return webglyph.Result{Status: webglyph.StatusNoInk, Advance: 5.5, ClusterPrefixes: []float32{0, 2.5, 5.5}}
+				return webglyph.Result{Status: webglyph.StatusNoInk, Ascent: 12, Descent: 4, Advance: 5.5, ClusterPrefixes: []float32{0, 2.5, 5.5}}
+			case "blank":
+				return webglyph.Result{Status: webglyph.StatusNoInk, Advance: 4, ClusterPrefixes: append(make([]float32, len(req.ClusterStarts)), 4)}
+			case "badnoink_ascent":
+				return webglyph.Result{Status: webglyph.StatusNoInk, Ascent: -1, Advance: 4, ClusterPrefixes: []float32{0, 4}}
+			case "badnoink_descent":
+				return webglyph.Result{Status: webglyph.StatusNoInk, Descent: float32(math.NaN()), Advance: 4, ClusterPrefixes: []float32{0, 4}}
+			case "badnoink_ascent_inf":
+				return webglyph.Result{Status: webglyph.StatusNoInk, Ascent: float32(math.Inf(1)), Advance: 4, ClusterPrefixes: []float32{0, 4}}
+			case "badnoink_descent_negative":
+				return webglyph.Result{Status: webglyph.StatusNoInk, Descent: -1, Advance: 4, ClusterPrefixes: []float32{0, 4}}
 			case "badnoink_pix":
 				return webglyph.Result{Status: webglyph.StatusNoInk, Pixels: []byte{1}, Advance: 4, ClusterPrefixes: make([]float32, len(req.ClusterStarts)+1)}
 			case "badnoink_pref":
@@ -642,13 +692,13 @@ func TestWebGlyphPendingAndNegativeCache(t *testing.T) {
 	// Valid StatusNoInk preserves Advance and ClusterPrefixes across negative cache hits.
 	spReq := makeWebRequest("sp", 16)
 	spEntry, spRes := fs.ResolveWebGlyph(spReq)
-	if spEntry.Face != 0 || spRes.Status != webglyph.StatusNoInk || spRes.Advance != 5.5 || len(spRes.ClusterPrefixes) != 3 || spRes.ClusterPrefixes[1] != 2.5 || spRes.ClusterPrefixes[2] != 5.5 {
+	if spEntry.Face != 0 || spRes.Status != webglyph.StatusNoInk || spRes.Ascent != 12 || spRes.Descent != 4 || spRes.Advance != 5.5 || len(spRes.ClusterPrefixes) != 3 || spRes.ClusterPrefixes[1] != 2.5 || spRes.ClusterPrefixes[2] != 5.5 {
 		t.Fatalf("StatusNoInk initial = (%+v, %+v)", spEntry, spRes)
 	}
 	spRes.ClusterPrefixes[1] = 999
 	calls := prov.calls.Load()
 	_, spCached := fs.ResolveWebGlyph(spReq)
-	if prov.calls.Load() != calls || spCached.Status != webglyph.StatusNoInk || spCached.Advance != 5.5 || spCached.ClusterPrefixes[1] != 2.5 || spCached.ClusterPrefixes[2] != 5.5 {
+	if prov.calls.Load() != calls || spCached.Status != webglyph.StatusNoInk || spCached.Ascent != 12 || spCached.Descent != 4 || spCached.Advance != 5.5 || spCached.ClusterPrefixes[1] != 2.5 || spCached.ClusterPrefixes[2] != 5.5 {
 		t.Fatalf("StatusNoInk cached replay mismatch: %+v (calls %d->%d)", spCached, calls, prov.calls.Load())
 	}
 
@@ -661,6 +711,11 @@ func TestWebGlyphPendingAndNegativeCache(t *testing.T) {
 		{"badnoink_pref", webglyph.StatusRejected},
 		{"badnoink_mono", webglyph.StatusRejected},
 		{"badnoink_coord", webglyph.StatusRejected},
+		{"badnoink_ascent", webglyph.StatusRejected},
+		{"badnoink_descent", webglyph.StatusRejected},
+		{"badnoink_ascent_inf", webglyph.StatusRejected},
+		{"badnoink_descent_negative", webglyph.StatusRejected},
+		{"blank", webglyph.StatusNoInk},
 		{"large", webglyph.StatusTooLarge},
 		{"rej", webglyph.StatusRejected},
 		{"badready", webglyph.StatusRejected},
@@ -706,6 +761,48 @@ func TestWebGlyphPendingAndNegativeCache(t *testing.T) {
 	})
 	if e, r := fs.ResolveWebGlyph(makeWebRequest("rej", 16)); r.Status != webglyph.StatusReady || e.Face == 0 {
 		t.Fatalf("provider switch did not clear negative cache: (%+v, %+v)", e, r)
+	}
+}
+
+func TestWebGlyphNoInkColorChannelAndCache(t *testing.T) {
+	tests := []struct {
+		name          string
+		mode          webglyph.ColorMode
+		providerColor bool
+		wantStatus    webglyph.Status
+		wantColor     bool
+	}{
+		{name: "mono_rejects_color", mode: webglyph.ColorModeMono, providerColor: true, wantStatus: webglyph.StatusRejected},
+		{name: "color_rejects_mono", mode: webglyph.ColorModeColor, providerColor: false, wantStatus: webglyph.StatusRejected},
+		{name: "color_replays_color", mode: webglyph.ColorModeColor, providerColor: true, wantStatus: webglyph.StatusNoInk, wantColor: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fs, err := NewFontSystem(Options{})
+			if err != nil {
+				t.Fatalf("NewFontSystem: %v", err)
+			}
+			defer fs.Close()
+			prov := &fakeWebGlyphProvider{fn: func(req webglyph.Request) webglyph.Result {
+				return webglyph.Result{
+					Status:          webglyph.StatusNoInk,
+					Advance:         4,
+					ClusterPrefixes: []float32{0, 4},
+					Color:           tc.providerColor,
+				}
+			}}
+			fs.SetWebGlyphProvider(prov)
+			req := makeWebRequest("A", 16)
+			req.ColorMode = tc.mode
+			_, first := fs.ResolveWebGlyph(req)
+			if first.Status != tc.wantStatus || first.Color != tc.wantColor {
+				t.Fatalf("first ResolveWebGlyph() = %+v", first)
+			}
+			_, cached := fs.ResolveWebGlyph(req)
+			if cached.Status != tc.wantStatus || cached.Color != tc.wantColor || prov.calls.Load() != 1 {
+				t.Fatalf("cached ResolveWebGlyph() = %+v, calls=%d", cached, prov.calls.Load())
+			}
+		})
 	}
 }
 
@@ -1013,7 +1110,7 @@ func TestWebGlyphConcurrentCommitAndPublish(t *testing.T) {
 		},
 	}
 	fs.SetWebGlyphProvider(colorProv)
-	cEntry, cRes := fs.ResolveWebGlyph(makeWebRequest("crace", 16))
+	cEntry, cRes := fs.ResolveWebGlyph(makeColorWebRequest("crace", 16))
 	if cRes.Status != webglyph.StatusReady {
 		t.Fatalf("color resolve failed: %+v", cRes)
 	}
@@ -1068,6 +1165,14 @@ func TestWebGlyphRerasterizeRejectionAndClose(t *testing.T) {
 				r := makeMonoResult(2, 2, 0x55, 0, 2, 4, len(req.ClusterStarts))
 				r.ClusterPrefixes = []float32{0, 1, 4}
 				return r // ClusterPrefixes drift
+			case 8:
+				r := makeMonoResult(2, 2, 0x55, 0, 2, 4, len(req.ClusterStarts))
+				r.Ascent++
+				return r // Ascent drift
+			case 9:
+				r := makeMonoResult(2, 2, 0x55, 0, 2, 4, len(req.ClusterStarts))
+				r.Descent++
+				return r // Descent drift
 			default:
 				return makeMonoResult(2, 2, 0x55, 0, 2, 4, len(req.ClusterStarts))
 			}
@@ -1080,7 +1185,7 @@ func TestWebGlyphRerasterizeRejectionAndClose(t *testing.T) {
 	if res.Status != webglyph.StatusReady {
 		t.Fatalf("initial resolve failed: %+v", res)
 	}
-	for _, m := range []int32{1, 2, 3, 4, 5, 6, 7} {
+	for _, m := range []int32{1, 2, 3, 4, 5, 6, 7, 8, 9} {
 		mode.Store(m)
 		if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: entry.Face, Glyph: entry.Glyph, Size: 16}); ok {
 			t.Fatalf("mode=%d rerasterize unexpectedly accepted mismatched payload", m)
@@ -1088,7 +1193,7 @@ func TestWebGlyphRerasterizeRejectionAndClose(t *testing.T) {
 	}
 
 	mode.Store(2)
-	cEntry, cRes := fs.ResolveWebGlyph(makeWebRequest("c", 16))
+	cEntry, cRes := fs.ResolveWebGlyph(makeColorWebRequest("c", 16))
 	if cRes.Status != webglyph.StatusReady || !cEntry.Color {
 		t.Fatalf("initial color resolve failed: (%+v, %+v)", cEntry, cRes)
 	}
@@ -1294,7 +1399,11 @@ func TestWebGlyphConcurrentAccess(t *testing.T) {
 				if i%2 == 0 {
 					txt += "x"
 				}
-				entry, res := fs.ResolveWebGlyph(makeWebRequest(txt, 14))
+				req := makeWebRequest(txt, 14)
+				if len(txt)%2 == 0 {
+					req.ColorMode = webglyph.ColorModeColor
+				}
+				entry, res := fs.ResolveWebGlyph(req)
 				if res.Status != webglyph.StatusReady {
 					continue
 				}

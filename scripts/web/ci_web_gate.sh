@@ -20,6 +20,8 @@ run_playwright() {
   local browsers="${AMBI_WEB_BROWSERS:-chromium,firefox,webkit}"
   echo "[web-ci] running Playwright smoke_platform.py --browsers=${browsers}..."
   python3 scripts/web/smoke_platform.py --browsers "$browsers"
+  echo "[web-ci] running Playwright smoke_webglyph.py --browsers=${browsers}..."
+  python3 scripts/web/smoke_webglyph.py --browsers "$browsers"
 }
 
 case "$mode" in

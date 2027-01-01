@@ -615,6 +615,32 @@ func TestFocusDelegateOverlayDanglingDelegate(t *testing.T) {
 			t.Fatalf("specChanged dangling group = %d, want 0", got)
 		}
 	})
+	t.Run("close_same_frame_delegate_removed_uses_return_focus", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, true)
+		f.hc.win.requestFocusRef(f.altRef)
+		f.hc.Settle()
+		f.open.Set(true)
+		f.hc.Settle()
+		fdExpectFocus(t, f.hc, f.itemRef, "FocusOnOpen")
+		f.delegate.Set(false)
+		f.closeAndExpect(t, f.altRef, "same-frame delegate removal uses return focus")
+	})
+	t.Run("close_same_frame_rebind_outside_group_uses_return_focus", func(t *testing.T) {
+		t.Parallel()
+		f := newFDOverlayFixture(t, true)
+		f.hc.win.requestFocusRef(f.altRef)
+		f.hc.Settle()
+		f.open.Set(true)
+		f.hc.Settle()
+		fdExpectFocus(t, f.hc, f.itemRef, "FocusOnOpen")
+		h1ID := f.hRef.NodeID()
+		f.rebindTrigger.Set(true)
+		f.closeAndExpect(t, f.altRef, "same-frame outside-group rebind uses return focus")
+		if f.hRef.NodeID() == h1ID {
+			t.Fatal("trigger Ref must rebind from H1 to H2")
+		}
+	})
 }
 
 func TestFocusDelegateModalRestoreChain(t *testing.T) {

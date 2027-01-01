@@ -1143,12 +1143,28 @@ func resolveTriggerRovingGroupID(
 	return 0, 0
 }
 
+func refreshOverlayTriggerRovingGroup(t *treeStore, e overlayFocusEntry, ovNode *RenderNode, resolveRef func(*Ref) NodeID) (groupID, hostID NodeID) {
+	trig := resolveOverlayTriggerOriginNode(t, e.triggerRef, e.triggerNode, ovNode, resolveRef)
+	if trig == nil {
+		return e.triggerRovingGroup, e.triggerRovingHost
+	}
+	owner, dangling := resolveTriggerRovingOwner(t, trig, resolveRef)
+	if owner != nil {
+		return owner.id, trig.id
+	}
+	if dangling && e.triggerRovingHost.Valid() && trig.id == e.triggerRovingHost {
+		return e.triggerRovingGroup, e.triggerRovingHost
+	}
+	return 0, 0
+}
+
 func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRef func(*Ref) NodeID) (NodeID, bool) {
 	if t == nil {
 		return 0, false
 	}
 	if e.triggerRef != nil || e.triggerNode != 0 {
-		trig := resolveTriggerTargetNode(t, e.triggerRef, e.triggerNode, t.arena.resolve(e.overlayID), resolveRef)
+		ovNode := t.arena.resolve(e.overlayID)
+		trig := resolveTriggerTargetNode(t, e.triggerRef, e.triggerNode, ovNode, resolveRef)
 		tr := traceFocusDelegate(t, trig, resolveRef, true)
 		if tr.focusable != nil {
 			return tr.focusable.id, e.returnVisible
@@ -1160,6 +1176,7 @@ func resolveOverlayRestoreCandidate(t *treeStore, e overlayFocusEntry, resolveRe
 				}
 			}
 		}
+		e.triggerRovingGroup, _ = refreshOverlayTriggerRovingGroup(t, e, ovNode, resolveRef)
 		if e.triggerRovingGroup.Valid() {
 			if g := t.arena.resolve(e.triggerRovingGroup); isActiveRovingGroup(g) {
 				if stop := rovingStopWithLookup(t, g, resolveRef); canReceiveFocus(t, stop) {
@@ -1409,15 +1426,8 @@ func syncAndPruneOverlayStackPlan(tree *treeStore, snap *preFrameFocusSnapshot, 
 		e.triggerNode = ov.spec.triggerNode
 		if specChanged {
 			e.triggerRovingGroup, e.triggerRovingHost = resolveTriggerRovingGroupID(tree, e.triggerRef, e.triggerNode, ovNode, nil, resolveRef)
-		} else if trig := resolveOverlayTriggerOriginNode(tree, e.triggerRef, e.triggerNode, ovNode, resolveRef); trig != nil {
-			owner, dangling := resolveTriggerRovingOwner(tree, trig, resolveRef)
-			if owner != nil {
-				e.triggerRovingGroup = owner.id
-				e.triggerRovingHost = trig.id
-			} else if !dangling || !e.triggerRovingHost.Valid() || trig.id != e.triggerRovingHost {
-				e.triggerRovingGroup = 0
-				e.triggerRovingHost = 0
-			}
+		} else {
+			e.triggerRovingGroup, e.triggerRovingHost = refreshOverlayTriggerRovingGroup(tree, e, ovNode, resolveRef)
 		}
 		stack[kept] = e
 		kept++

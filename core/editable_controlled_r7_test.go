@@ -474,6 +474,79 @@ func TestControlledStrictRepeatedUndoRedoInOneFramePreservesHistory(t *testing.T
 	assertFrameOracle(t, hc, "repeated undo redo")
 }
 
+func TestControlledStrictNetZeroHistoryInOneFramePreservesHistory(t *testing.T) {
+	for _, public := range []bool{false, true} {
+		name := "keyboard"
+		if public {
+			name = "public"
+		}
+		t.Run(name, func(t *testing.T) {
+			state := NewTextFieldState("a")
+			state.SetSelection(CollapsedSelection(0))
+			state.commitChange("ab", CollapsedSelection(2), editMergeNone)
+			state.commitChange("a", CollapsedSelection(1), editMergeNone)
+			controlled := NewState(ControlledText{Mode: ControlledTextStrict, Text: "a"})
+			accept := true
+			hc := newLayerCore(t, Func(func(cx *Cx) Element {
+				return EditableText(EditableTextSpec{
+					State: state, Controlled: controlled.Get(cx),
+					OnChange: func(_ *Cx, value string) {
+						if accept {
+							controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: value})
+						}
+					},
+				}).ID("net-zero-history")
+			}))
+			focusEditableByID(t, hc, "net-zero-history")
+			ec := mustLayerNode(t, hc, "net-zero-history").editableCold()
+			b := &ec.strictBase
+			for _, tc := range []struct {
+				name        string
+				startSel    int
+				redos       []bool
+				reject      bool
+				wantSel     int
+				undo, redoN int
+			}{
+				{name: "two_undos", startSel: 1, redos: []bool{false, false}, wantSel: 0, undo: 0, redoN: 2},
+				{name: "two_redos", startSel: 0, redos: []bool{true, true}, wantSel: 1, undo: 2, redoN: 0},
+				{name: "undo_then_redo", startSel: 0, redos: []bool{false, true}, wantSel: 1, undo: 2, redoN: 0},
+				{name: "rejected_undo", startSel: 0, redos: []bool{false}, reject: true, wantSel: 0, undo: 2, redoN: 0},
+			} {
+				accept = !tc.reject
+				state.SetSelection(CollapsedSelection(tc.startSel))
+				hc.Frame()
+				prevKind := hc.win.input.enterInputDispatchWithKind(inputKindText, 0, PointerMouse, 0, PointerButtonNone)
+				for step, redo := range tc.redos {
+					switch {
+					case public && redo:
+						state.Redo()
+					case public:
+						state.Undo()
+					default:
+						hc.win.applyEditableUndoRedo(hc.liveTree(), mustLayerNode(t, hc, "net-zero-history"), ec, redo)
+					}
+					if !b.active || b.baseText != "a" || !b.historyOnly || (step == 0 && state.text != "ab") {
+						t.Errorf("%s step %d left the frame baseline: text=%q strict=%+v", tc.name, step, state.text, b)
+					}
+				}
+				hc.win.finishInputDispatch(true)
+				hc.win.input.popInputKind(prevKind)
+				hc.Frame()
+				if state.text != "a" || state.sel != CollapsedSelection(tc.wantSel) ||
+					len(state.undo) != tc.undo || len(state.redo) != tc.redoN {
+					t.Fatalf("%s: text=%q selection=%+v undo=%d redo=%d, want a/%d/%d/%d", tc.name,
+						state.text, state.sel, len(state.undo), len(state.redo), tc.wantSel, tc.undo, tc.redoN)
+				}
+				assertFrameOracle(t, hc, tc.name)
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestControlledStrictPublicHistoryInsideActiveBaseline(t *testing.T) {
 	for _, mixed := range []bool{false, true} {
 		name := "pure_undo"

@@ -151,14 +151,14 @@ func (ec *editableCold) computeControlledProjection() editableFrameProjection {
 		switch {
 		case s.historyClearRev != b.baseHistoryClearRev:
 			p.kind = controlledProjStrictClear
-		case c.Text == b.baseText:
-			p.kind = controlledProjStrictRevert
 		case b.historyOnly && s.textRev == b.historyPostRev && c.Text == s.text:
 			// Parent accepted the pure Undo/Redo result verbatim: preserve its undo/redo stacks.
 			if p.epochChanged {
 				p.kind = controlledProjEpochReset
 			}
 			return p
+		case c.Text == b.baseText:
+			p.kind = controlledProjStrictRevert
 		default:
 			// Even an identical live value may have unpublished intermediate undo steps.
 			p.kind = controlledProjStrictRewrite

@@ -499,6 +499,11 @@ type fakeVulkanState struct {
 	failEndCB                int32
 	failWaitIdle             int32
 	imgFormatResult          int32
+	formatFeaturesHook       func(format uint32) uint32
+	observedImageFormatInfos []vkPhysicalDeviceImageFormatInfo2
+	createRenderPassHook     func(format, finalLayout uint32) int32
+	createdRenderPasses      map[renderPassKey]uint64
+	destroyedRenderPasses    []uint64
 	drmModifiers             []vkDrmFormatModifierPropertiesEXT
 	observedFormat2PNext     []uintptr
 	observedFormat2ModPtrs   []uintptr
@@ -954,9 +959,12 @@ func (f *fakeVulkanState) enumerateDeviceExtensionProperties(phys, _, countAddr,
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) getPhysicalDeviceFormatProperties(_ uintptr, _ uint32, propsAddr uintptr) {
+func (f *fakeVulkanState) getPhysicalDeviceFormatProperties(_ uintptr, format uint32, propsAddr uintptr) {
 	p := (*vkFormatProperties)(addrToUnsafePtr(propsAddr))
 	p.optimalTilingFeatures = 1
+	if f.formatFeaturesHook != nil {
+		p.optimalTilingFeatures = f.formatFeaturesHook(format)
+	}
 }
 
 func (f *fakeVulkanState) getPhysicalDeviceFormatProperties2(_ uintptr, _ uint32, props2Addr uintptr) {
@@ -977,7 +985,9 @@ func (f *fakeVulkanState) getPhysicalDeviceFormatProperties2(_ uintptr, _ uint32
 	mod.drmFormatModifierCount = uint32(n)
 }
 
-func (f *fakeVulkanState) getPhysicalDeviceImageFormatProperties2(_, _, _ uintptr) int32 {
+func (f *fakeVulkanState) getPhysicalDeviceImageFormatProperties2(_, infoAddr, _ uintptr) int32 {
+	info := (*vkPhysicalDeviceImageFormatInfo2)(addrToUnsafePtr(infoAddr))
+	f.observedImageFormatInfos = append(f.observedImageFormatInfos, *info)
 	return f.imgFormatResult
 }
 
@@ -1177,12 +1187,26 @@ func (f *fakeVulkanState) freeDescriptorSets(_ uintptr, _ uint64, _ uint32, _ ui
 
 func (f *fakeVulkanState) updateDescriptorSets(_ uintptr, _ uint32, _ uintptr, _ uint32, _ uintptr) {}
 
-func (f *fakeVulkanState) createRenderPass(_, _, outAddr uintptr) int32 {
-	*(*uint64)(addrToUnsafePtr(outAddr)) = f.nextObjHandle()
+func (f *fakeVulkanState) createRenderPass(_, infoAddr, outAddr uintptr) int32 {
+	info := (*vkRenderPassCreateInfo)(addrToUnsafePtr(infoAddr))
+	attachment := (*vkAttachmentDescription)(addrToUnsafePtr(info.pAttachments))
+	key := renderPassKey{format: attachment.format, finalLayout: attachment.finalLayout}
+	if f.createRenderPassHook != nil {
+		if result := f.createRenderPassHook(key.format, key.finalLayout); result != vkSuccess {
+			return result
+		}
+	}
+	handle := f.nextObjHandle()
+	*(*uint64)(addrToUnsafePtr(outAddr)) = handle
+	if f.createdRenderPasses == nil {
+		f.createdRenderPasses = make(map[renderPassKey]uint64)
+	}
+	f.createdRenderPasses[key] = handle
 	return vkSuccess
 }
 
-func (f *fakeVulkanState) destroyRenderPass(_ uintptr, _ uint64) {
+func (f *fakeVulkanState) destroyRenderPass(_ uintptr, pass uint64) {
+	f.destroyedRenderPasses = append(f.destroyedRenderPasses, pass)
 	f.appendEvent("destroyRenderPass")
 }
 
@@ -2188,4 +2212,72 @@ func TestProbeRuntimeValidationLayer(t *testing.T) {
 		t.Fatalf("negative validation probe error missing VUID-vkCmdPipelineBarrier: %v", negErr)
 	}
 	t.Logf("negative validation self-test captured expected error: %v", negErr)
+}
+
+func TestRGBA16FloatCapabilityAndFormat(t *testing.T) {
+	const required = vkFormatFeatureSampledImageBit |
+		vkFormatFeatureSampledImageFilterLinearBit |
+		vkFormatFeatureColorAttachmentBit |
+		vkFormatFeatureColorAttachmentBlendBit |
+		vkFormatFeatureTransferSrcBit |
+		vkFormatFeatureTransferDstBit
+	tests := []struct {
+		name           string
+		features       uint32
+		imageSupported bool
+		want           bool
+	}{
+		{"missing", 0, true, false},
+		{"sampled_only", vkFormatFeatureSampledImageBit, true, false},
+		{"without_transfer", required &^ (vkFormatFeatureTransferSrcBit | vkFormatFeatureTransferDstBit), true, false},
+		{"image_unsupported", required, false, false},
+		{"complete", required, true, true},
+	}
+	for _, feature := range []struct {
+		name string
+		bit  uint32
+	}{
+		{"sampled", vkFormatFeatureSampledImageBit},
+		{"sampled_filter_linear", vkFormatFeatureSampledImageFilterLinearBit},
+		{"color_attachment", vkFormatFeatureColorAttachmentBit},
+		{"color_attachment_blend", vkFormatFeatureColorAttachmentBlendBit},
+		{"transfer_src", vkFormatFeatureTransferSrcBit},
+		{"transfer_dst", vkFormatFeatureTransferDstBit},
+	} {
+		tests = append(tests, struct {
+			name           string
+			features       uint32
+			imageSupported bool
+			want           bool
+		}{"without_" + feature.name, required &^ feature.bit, true, false})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := probeSnapshot{channelBFormats: []formatProbeResult{{
+				format: vkFormatR16G16B16A16Sfloat, optimalFeatures: tc.features, imageSupported: tc.imageSupported,
+			}}}
+			if got := snapshot.rgba16FloatSupported(); got != tc.want {
+				t.Fatalf("rgba16FloatSupported=%v, want %v", got, tc.want)
+			}
+		})
+	}
+	fake := newDefaultFakeVulkan()
+	scratch, err := newVKABIScratch(defaultScratchCap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := probeSingleFormat(fake, 0x33, vkFormatR16G16B16A16Sfloat, false, scratch); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.observedImageFormatInfos) != 1 {
+		t.Fatalf("image format probes = %d, want 1", len(fake.observedImageFormatInfos))
+	}
+	wantUsage := uint32(vkImageUsageSampledBit | vkImageUsageColorAttachmentBit | vkImageUsageTransferSrcBit | vkImageUsageTransferDstBit)
+	if got := fake.observedImageFormatInfos[0].usage; got != wantUsage {
+		t.Fatalf("RGBA16Float image usage = %#x, want %#x", got, wantUsage)
+	}
+	format, bpp, ok := toVKTextureFormat(webgpu.TextureFormatRGBA16Float)
+	if !ok || format != vkFormatR16G16B16A16Sfloat || bpp != 8 {
+		t.Fatalf("toVKTextureFormat=(%d,%d,%v)", format, bpp, ok)
+	}
 }

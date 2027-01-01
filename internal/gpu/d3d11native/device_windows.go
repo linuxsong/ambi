@@ -108,10 +108,11 @@ type testRuntimeHooks struct {
 // goroutine, and CreateSwapChainForHwnd Flip+Waitable window surfaces.
 type Device struct {
 	// Immutable device metadata and capability bits.
-	epoch        uint64
-	adapterInfo  webgpu.AdapterInfo
-	report       *OpenReport
-	cbOffsetting bool
+	epoch               uint64
+	adapterInfo         webgpu.AdapterInfo
+	report              *OpenReport
+	cbOffsetting        bool
+	supportsRGBA16Float bool
 
 	// Lifecycle & health atomics (lock order: mu -> waiter.waitMu -> faultMu).
 	closeState    atomic.Uint32
@@ -570,26 +571,27 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 	rep.ConstantBufferPartial = optsData.ConstantBufferPartialUpdate != 0
 
 	dev := &Device{
-		epoch:             nextDeviceEpoch.Add(1),
-		adapterInfo:       info,
-		report:            rep,
-		cbOffsetting:      optsData.ConstantBufferOffsetting != 0,
-		d3dDev:            d3dDev,
-		d3dDev4:           dev4,
-		d3dCtx:            d3dCtx,
-		d3dCtx4:           ctx4,
-		dxgiFactory2:      dxgiFactory2,
-		fence:             fence,
-		removedCookie:     removedCookie,
-		removedRegistered: removedRegistered,
-		rasterizerState:   rast,
-		depthStencilState: dss,
-		linearSampler:     linSamp,
-		nearestSampler:    nearSamp,
-		blendStates:       make(map[blendKey]uintptr, 4),
-		inFlight:          inFlightRing{cap: maxInFlight},
-		handles:           make(map[uint64]any, 64),
-		hooks:             hooks,
+		epoch:               nextDeviceEpoch.Add(1),
+		adapterInfo:         info,
+		report:              rep,
+		cbOffsetting:        optsData.ConstantBufferOffsetting != 0,
+		supportsRGBA16Float: formatProbeSupported(probes, dxgiFormatR16G16B16A16Float),
+		d3dDev:              d3dDev,
+		d3dDev4:             dev4,
+		d3dCtx:              d3dCtx,
+		d3dCtx4:             ctx4,
+		dxgiFactory2:        dxgiFactory2,
+		fence:               fence,
+		removedCookie:       removedCookie,
+		removedRegistered:   removedRegistered,
+		rasterizerState:     rast,
+		depthStencilState:   dss,
+		linearSampler:       linSamp,
+		nearestSampler:      nearSamp,
+		blendStates:         make(map[blendKey]uintptr, 4),
+		inFlight:            inFlightRing{cap: maxInFlight},
+		handles:             make(map[uint64]any, 64),
+		hooks:               hooks,
 	}
 	dev.waiter.fenceEvent = fenceEvent
 	dev.waiter.submitEvent = submitEvent
@@ -608,14 +610,16 @@ func probeRequiredFormats(d3dDev uintptr, hooks *testRuntimeHooks) ([]FormatSupp
 	r8Target := d3d11FmtSupTexture2D | d3d11FmtSupRenderTarget | d3d11FmtSupBlendable | d3d11FmtSupShaderLoad
 	maskTarget := d3d11FmtSupTexture2D | d3d11FmtSupShaderLoad
 	specs := []struct {
-		format uint32
-		req    uint32
-		name   string
+		format   uint32
+		req      uint32
+		name     string
+		optional bool
 	}{
-		{dxgiFormatB8G8R8A8Unorm, blendTarget, "BGRA8_UNORM"},
-		{dxgiFormatR8G8B8A8Unorm, blendTarget, "RGBA8_UNORM"},
-		{dxgiFormatR8Unorm, r8Target, "R8_UNORM"},
-		{dxgiFormatR32G32B32A32Float, maskTarget, "RGBA32_FLOAT"},
+		{dxgiFormatB8G8R8A8Unorm, blendTarget, "BGRA8_UNORM", false},
+		{dxgiFormatR8G8B8A8Unorm, blendTarget, "RGBA8_UNORM", false},
+		{dxgiFormatR8Unorm, r8Target, "R8_UNORM", false},
+		{dxgiFormatR32G32B32A32Float, maskTarget, "RGBA32_FLOAT", false},
+		{dxgiFormatR16G16B16A16Float, blendTarget, "RGBA16_FLOAT", true},
 	}
 	out := make([]FormatSupportDiagnostic, 0, len(specs))
 	for _, sp := range specs {
@@ -630,11 +634,23 @@ func probeRequiredFormats(d3dDev uintptr, hooks *testRuntimeHooks) ([]FormatSupp
 		out = append(out, FormatSupportDiagnostic{
 			Format: sp.format, Support: sup, HRESULT: hr, Required: sp.req, OK: ok,
 		})
-		if !ok {
+		if sp.optional && isDeviceLostHRESULT(hr) {
+			return out, hrErr("CheckFormatSupport("+sp.name+")", hr)
+		}
+		if !ok && !sp.optional {
 			return out, fmt.Errorf("d3d11native: format %s missing required support (hr=%#x sup=%#x req=%#x)", sp.name, hr, sup, sp.req)
 		}
 	}
 	return out, nil
+}
+
+func formatProbeSupported(probes []FormatSupportDiagnostic, format uint32) bool {
+	for _, probe := range probes {
+		if probe.Format == format {
+			return probe.OK
+		}
+	}
+	return false
 }
 
 func queryDeviceAdapterInfo(d3dDev uintptr) (webgpu.AdapterInfo, uint32, int32, error) {

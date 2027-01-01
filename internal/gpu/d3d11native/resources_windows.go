@@ -48,6 +48,7 @@ const (
 	d3d11RTVDimTexture2D  uint32 = 4
 
 	dxgiFormatR32G32B32A32Float uint32 = 2
+	dxgiFormatR16G16B16A16Float uint32 = 10
 	dxgiFormatR8G8B8A8Unorm     uint32 = 28
 	dxgiFormatR8Unorm           uint32 = 61
 	dxgiFormatB8G8R8A8Unorm     uint32 = 87
@@ -278,6 +279,8 @@ func dxgiFormatFor(f webgpu.TextureFormat) (uint32, uint32, bool) {
 		return dxgiFormatR8G8B8A8Unorm, 4, true
 	case webgpu.TextureFormatBGRA8Unorm:
 		return dxgiFormatB8G8R8A8Unorm, 4, true
+	case webgpu.TextureFormatRGBA16Float:
+		return dxgiFormatR16G16B16A16Float, 8, true
 	case webgpu.TextureFormatRGBA32Float:
 		return dxgiFormatR32G32B32A32Float, 16, true
 	default:
@@ -428,6 +431,9 @@ func (d *Device) CreateTexture(desc webgpu.TextureDescriptor) webgpu.Texture {
 	dxgiFmt, _, ok := dxgiFormatFor(desc.Format)
 	if !ok {
 		d.recordFault(fmt.Errorf("d3d11native: unsupported texture format %d", desc.Format))
+		return 0
+	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
 		return 0
 	}
 	if desc.Size.Width == 0 || desc.Size.Height == 0 || desc.Size.DepthOrArrayLayers != 1 {
@@ -767,6 +773,9 @@ func (d *Device) CreateRenderPipeline(desc webgpu.RenderPipelineDescriptor) webg
 		d.recordFault(fmt.Errorf("d3d11native: unsupported pipeline %s/%s", desc.VertexEntry, desc.FragmentEntry))
 		return 0
 	}
+	if desc.Format == webgpu.TextureFormatRGBA16Float && !d.supportsRGBA16Float {
+		return 0
+	}
 	if err := validatePipelineDesc(desc, expect, pl); err != nil {
 		d.recordFault(err)
 		return 0
@@ -779,7 +788,7 @@ func validatePipelineDesc(desc webgpu.RenderPipelineDescriptor, expect pipelineE
 		if desc.Format != webgpu.TextureFormatR8Unorm {
 			return fmt.Errorf("d3d11native: atlasCopy requires R8Unorm format, got %d", desc.Format)
 		}
-	} else if desc.Format != webgpu.TextureFormatRGBA8Unorm && desc.Format != webgpu.TextureFormatBGRA8Unorm {
+	} else if desc.Format != webgpu.TextureFormatRGBA8Unorm && desc.Format != webgpu.TextureFormatBGRA8Unorm && desc.Format != webgpu.TextureFormatRGBA16Float {
 		return fmt.Errorf("d3d11native: pipeline %s/%s unsupported target format %d", desc.VertexEntry, desc.FragmentEntry, desc.Format)
 	}
 	if desc.ArrayStride != expect.stride || len(desc.Attributes) != expect.attrCount {

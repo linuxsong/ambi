@@ -123,7 +123,11 @@ func (c *Context) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer, for
 // readbackStride rounds a 4-byte-per-pixel row width up to WebGPU's 256-byte
 // buffer-copy alignment requirement.
 func readbackStride(width int) int {
-	return (width*4 + 255) &^ 255
+	return readbackStrideFor(width, 4)
+}
+
+func readbackStrideFor(width, bpp int) int {
+	return (width*bpp + 255) &^ 255
 }
 
 // copyReadbackRGBA copies tightly packed rows out of a borrowed mapped staging

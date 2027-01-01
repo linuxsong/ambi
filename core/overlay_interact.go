@@ -17,7 +17,25 @@ func nodeBlockedByModalOverlay(t *treeStore, n *RenderNode) bool {
 		return false
 	}
 	encOv := enc.overlayCold()
-	return encOv == nil || !encOv.isAttachedChild() || encOv.ownerModalID != topModal.id
+	return encOv == nil || !overlayInModalInteractionScope(encOv, topModal.id)
+}
+
+func enclosingActiveTopOverlay(n *RenderNode) *RenderNode {
+	enc := enclosingOverlay(n)
+	if enc == nil {
+		return nil
+	}
+	ov := enc.overlayCold()
+	if ov == nil || ov.state != overlayActive || ov.spec.layer != OverlayLayerTop {
+		return nil
+	}
+	return enc
+}
+
+func overlayInModalInteractionScope(ov *overlayCold, modalID NodeID) bool {
+	return ov != nil &&
+		(isAttachedToModal(ov, modalID) ||
+			ov.state == overlayActive && ov.spec.layer == OverlayLayerTop)
 }
 
 func isOverlayHostCandidate(t *treeStore, ovNode *RenderNode) bool {
@@ -108,22 +126,12 @@ func releaseReservedOverlay(n *RenderNode) {
 
 // overlayHigherPriority defines the single strict weak ordering shared across
 // LIFO dismiss dispatch, Escape target selection, and overlay focus stack order:
-// modalRank descending, attached children above their owning modal, openSeq
-// descending, then declaration index descending.
+// layer descending, modalRank descending, attached children above their owning
+// modal, openSeq descending, then declaration index descending.
 func overlayHigherPriority(a, b *RenderNode, idxA, idxB int) bool {
 	ovA, ovB := a.overlayCold(), b.overlayCold()
-	keyA := overlayPriorityKey{declIdx: idxA}
-	keyB := overlayPriorityKey{declIdx: idxB}
-	if ovA != nil {
-		keyA.modalRank = ovA.modalRank
-		keyA.attached = ovA.isAttachedChild()
-		keyA.openSeq = ovA.openSeq
-	}
-	if ovB != nil {
-		keyB.modalRank = ovB.modalRank
-		keyB.attached = ovB.isAttachedChild()
-		keyB.openSeq = ovB.openSeq
-	}
+	keyA := makeOverlayPriorityKey(ovA, idxA)
+	keyB := makeOverlayPriorityKey(ovB, idxB)
 	return overlayPriorityKeyHigher(keyA, keyB)
 }
 
@@ -452,13 +460,23 @@ func (r *inputRouter) planOutsideClickDismiss(t *treeStore, ev PointerEvent, cap
 		capOvs = walkOverlayAncestors(t, t.arena.resolve(capTargetID), &capOvBuf)
 	}
 	topModal := activeModalNode(t)
-	outsideModal := topModal != nil && !slices.Contains(hitOvs, topModal.id) && !slices.Contains(capOvs, topModal.id)
+	var skipModalID NodeID
+	if enclosingActiveTopOverlay(hit) != nil ||
+		capTargetID.Valid() && enclosingActiveTopOverlay(t.arena.resolve(capTargetID)) != nil {
+		if topModal != nil {
+			skipModalID = topModal.id
+		}
+	}
+	outsideModal := skipModalID == 0 && topModal != nil && !slices.Contains(hitOvs, topModal.id) && !slices.Contains(capOvs, topModal.id)
 	var lifoBuf [maxActiveOverlays]NodeID
 	lifo := collectActiveOverlaysLIFO(t, &lifoBuf)
 	anyConsume := false
 	absorbedByModalChild := false
 	checkTrigger := ev.Button == PointerButtonPrimary && hit != nil
 	for _, ovID := range lifo {
+		if ovID == skipModalID {
+			continue
+		}
 		ovNode := t.arena.resolve(ovID)
 		if !overlayMatchesOutsideClickDismiss(t, ovNode) {
 			continue
@@ -552,11 +570,20 @@ func (r *inputRouter) dismissOverlaysForActivation(t *treeStore, target *RenderN
 	}
 	var targetOvBuf [maxActiveOverlays]NodeID
 	targetOvs := walkOverlayAncestors(t, target, &targetOvBuf)
+	var skipModalID NodeID
+	if enclosingActiveTopOverlay(target) != nil {
+		if topModal := activeModalNode(t); topModal != nil {
+			skipModalID = topModal.id
+		}
+	}
 	var lifoBuf [maxActiveOverlays]NodeID
 	lifo := collectActiveOverlaysLIFO(t, &lifoBuf)
 	var plan [maxActiveOverlays]NodeID
 	planLen := 0
 	for _, ovID := range lifo {
+		if ovID == skipModalID {
+			continue
+		}
 		ovNode := t.arena.resolve(ovID)
 		if !overlayMatchesOutsideClickDismiss(t, ovNode) {
 			continue

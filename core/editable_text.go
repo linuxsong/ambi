@@ -1668,7 +1668,7 @@ func buildInspectEditableText(n *RenderNode, ec *editableCold, fallbackEnv textL
 		FontSize: fontSize,
 	}
 	if !redacted && ec.state != nil {
-		out.Content = ec.state.text
+		out.Content = ec.frameDocView().text
 	}
 	if ec.effectiveMultiLine() && ec.blocks != nil {
 		out.Lines = ec.blocks.LineCount()

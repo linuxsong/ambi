@@ -192,6 +192,7 @@ func TestControlledOracleMismatch(t *testing.T) {
 	newNode := func() *RenderNode {
 		ec := &editableCold{
 			state:             s,
+			spec:              EditableTextSpec{Controlled: ControlledText{Mode: ControlledTextExternal, Text: "a"}},
 			controlledTracked: true,
 			controlledState:   s,
 			lastControlled:    ControlledText{Mode: ControlledTextExternal, Text: "a"},
@@ -207,6 +208,7 @@ func TestControlledOracleMismatch(t *testing.T) {
 	}{
 		{"controlledTracked", func(ec *editableCold) { ec.controlledTracked = false }},
 		{"controlledState", func(ec *editableCold) { ec.controlledState = nil }},
+		{"specControlled", func(ec *editableCold) { ec.spec.Controlled.Text = "b" }},
 		{"lastControlled", func(ec *editableCold) { ec.lastControlled.Text = "b" }},
 		{"proj", func(ec *editableCold) { ec.proj.kind = controlledProjSync }},
 		{"strictBase", func(ec *editableCold) { ec.strictBase.active = true }},

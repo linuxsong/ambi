@@ -164,6 +164,83 @@ func TestControlledIMEQueriesUseFrameProjection(t *testing.T) {
 	}
 }
 
+func TestControlledIMEProjectionPreservesExistingQueryCache(t *testing.T) {
+	state := NewTextFieldState("abc")
+	state.SetSelection(CollapsedSelection(len(state.text)))
+	control := NewState(ControlledText{Mode: ControlledTextExternal, Text: state.text})
+	var hc *headlessCore
+	var w *Window
+	var ec *editableCold
+	checking, captured := false, false
+	var cacheDuring imeQueryCache
+	var projectedDoc string
+	var projectedSelection TextSelection
+	var projectionDuring controlledProjectionKind
+	var duringRect, duringAnchor corebridge.IMERectDTO
+	var duringState corebridge.IMEStateDTO
+	var rectOK, anchorOK, stateOK bool
+	hc = newIMEHeadless(t, Func(func(cx *Cx) Element {
+		return Column(
+			EditableText(EditableTextSpec{
+				State:      state,
+				Controlled: control.Get(cx),
+			}).ID("ed").Style(imeFieldStyle()),
+			Canvas(func(*Painter) {
+				if !checking || captured {
+					return
+				}
+				captured = true
+				doc := ec.frameDocView()
+				projectionDuring = ec.proj.kind
+				projectedDoc = doc.text
+				projectedSelection = doc.sel
+				duringRect, rectOK = hc.QueryTextRect(0, len(doc.text))
+				duringAnchor, anchorOK = hc.IMEAnchorRect()
+				duringState, stateOK = hc.IMEState()
+				cacheDuring = w.ime.queryCache
+			}).Style(NewStyle().Width(10).Height(10).Build()),
+		)
+	}), 260, 100)
+	w = hc.win
+	id := focusEditableByID(t, hc, "ed")
+	ec = w.pipeline.tree.arena.resolve(id).editableCold()
+	w.sendPreedit("ni", 2)
+	if _, ok := hc.QueryTextRect(0, len("abcni")); !ok || !w.ime.queryCache.valid {
+		t.Fatalf("seed query did not populate cache: ok=%v valid=%v", ok, w.ime.queryCache.valid)
+	}
+	cacheBefore := w.ime.queryCache
+
+	checking = true
+	control.Set(ControlledText{Mode: ControlledTextExternal, Text: "controlled"})
+	hc.Frame()
+	checking = false
+	if !captured || !rectOK || !anchorOK || !stateOK {
+		t.Fatalf("projected queries failed: captured=%v rect=%v anchor=%v state=%v", captured, rectOK, anchorOK, stateOK)
+	}
+	if projectionDuring == controlledProjNone || projectedDoc != "controlled" || projectedSelection != CollapsedSelection(3) {
+		t.Fatalf("projection=%v document=%q selection=%+v", projectionDuring, projectedDoc, projectedSelection)
+	}
+	if duringState.Active || duringState.DocumentText != projectedDoc || duringState.Preedit != "" ||
+		duringState.SelectionStart != 3 || duringState.SelectionEnd != 3 || duringState.MarkStart != -1 || duringState.MarkEnd != -1 {
+		t.Fatalf("projected IME state=%+v", duringState)
+	}
+	sameBreakMap := len(cacheBefore.breakMap) == len(cacheDuring.breakMap)
+	if sameBreakMap && len(cacheBefore.breakMap) > 0 {
+		sameBreakMap = &cacheBefore.breakMap[0] == &cacheDuring.breakMap[0]
+	}
+	if !cacheDuring.valid || cacheDuring.key != cacheBefore.key || cacheDuring.doc != cacheBefore.doc ||
+		cacheDuring.para != cacheBefore.para || cacheDuring.blocks != cacheBefore.blocks || !sameBreakMap {
+		t.Fatalf("projection replaced query cache:\nbefore=%+v\nduring=%+v", cacheBefore, cacheDuring)
+	}
+	afterRect, afterRectOK := hc.QueryTextRect(0, len(projectedDoc))
+	afterAnchor, afterAnchorOK := hc.IMEAnchorRect()
+	if !afterRectOK || !afterAnchorOK || afterRect != duringRect || afterAnchor != duringAnchor {
+		t.Fatalf("projected geometry was not reused: during=(%+v %+v) after=(%+v %+v), ok=%v/%v/%v/%v",
+			duringRect, duringAnchor, afterRect, afterAnchor, rectOK, anchorOK, afterRectOK, afterAnchorOK)
+	}
+	assertFrameOracle(t, hc, "projection preserves existing query cache")
+}
+
 func TestControlledIMEProjectionUnwindDoesNotPopulateQueryCache(t *testing.T) {
 	state := NewTextFieldState("abc")
 	control := NewState(ControlledText{Mode: ControlledTextExternal, Text: "abc"})

@@ -413,6 +413,9 @@ func (w *Window) hasPendingFocusLeaving(id NodeID) bool {
 	if w == nil || !id.Valid() {
 		return true
 	}
+	if w.focus.deferred.active && id == w.focus.nodeID {
+		return true
+	}
 	p := w.focus.pending
 	switch p.kind {
 	case focusIntentNone:

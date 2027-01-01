@@ -83,6 +83,12 @@ type activeEditSession struct {
 	pasteEpoch       uint64
 }
 
+type deferredFocusSettlement struct {
+	active             bool
+	hadExplicitScroll  bool
+	suppressedFocusSeq uint64
+}
+
 type pendingRovingActivateState struct {
 	gen         uint64 // monotonic invalidation epoch bumped on setPendingFocus/hide/setActive(false)
 	active      bool
@@ -114,6 +120,7 @@ type focusState struct {
 	overlayStack          []overlayFocusEntry
 	snap                  preFrameFocusSnapshot
 	activeEdit            activeEditSession
+	deferred              deferredFocusSettlement
 	nextPasteEpoch        uint64
 }
 
@@ -830,7 +837,7 @@ func (w *Window) hasPendingFocusSettlement() bool {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return false
 	}
-	if w.focus.pending.kind != focusIntentNone {
+	if w.focus.pending.kind != focusIntentNone || w.focus.deferred.active {
 		return true
 	}
 	if w.focus.nodeID == 0 {
@@ -1463,12 +1470,52 @@ func (w *Window) computeFocusSettlement(
 	return plan.nextStack, plan.nextFocus, plan.nextVisible, plan.intentFocus, plan.intentHandled
 }
 
+func (w *Window) deferFocusForStrictComposition(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) bool {
+	f, tree := &w.focus, w.pipeline.tree
+	comp, edit := &w.ime.comp, &f.activeEdit
+	if !comp.active || comp.nodeID != f.nodeID || edit.nodeID != f.nodeID || comp.statePtr != edit.state {
+		return false
+	}
+	node := tree.arena.resolve(f.nodeID)
+	if !canAcceptIMEForCommit(node, edit.state) ||
+		node.cold.editable.spec.Controlled.Mode != ControlledTextStrict ||
+		!w.commitsCompositionOnBlur() {
+		return false
+	}
+	var stackBuf [maxActiveOverlays]overlayFocusEntry
+	workStack := append(stackBuf[:0], f.overlayStack...)
+	_, nextFocus, _, _, _ := w.computeFocusSettlement(tree, root, f.pending, workStack, nil, true)
+	if nextFocus == f.nodeID {
+		return false
+	}
+	edit.onEditEnd = node.cold.editable.spec.OnEditEnd
+	if !f.deferred.active {
+		w.pipeline.enqueuePostEvent(func() {
+			if w.focus.deferred.active {
+				w.finishComposition(compEndByPolicy)
+			}
+		})
+	}
+	f.deferred = deferredFocusSettlement{
+		active:             true,
+		hadExplicitScroll:  hadExplicitScroll,
+		suppressedFocusSeq: suppressedFocusSeq,
+	}
+	return true
+}
+
 func (w *Window) settleFocusOnCommit(root *RenderNode, hadExplicitScroll bool, suppressedFocusSeq uint64) {
 	if w == nil || w.closed || w.pipeline == nil || w.pipeline.tree == nil {
 		return
 	}
 	tree := w.pipeline.tree
 	f := &w.focus
+	hadExplicitScroll = hadExplicitScroll || f.deferred.hadExplicitScroll
+	suppressedFocusSeq = max(suppressedFocusSeq, f.deferred.suppressedFocusSeq)
+	if w.deferFocusForStrictComposition(root, hadExplicitScroll, suppressedFocusSeq) {
+		return
+	}
+	f.deferred = deferredFocusSettlement{}
 	startFocus := f.nodeID
 	startVisible := f.focusVisible
 	intent := f.pending

@@ -306,11 +306,11 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 	if snap.OracleStatus != "msvc_verified" && !(allowPending && snap.OracleStatus == "pending_msvc_ci") {
 		t.Fatalf("oracle_status = %q, want msvc_verified", snap.OracleStatus)
 	}
-	if got := len(activeCOMSlotTable); got != 60 {
-		t.Fatalf("activeCOMSlotTable has %d slots, Stage 3B whitelist requires exact 60", got)
+	if got := len(activeCOMSlotTable); got != 62 {
+		t.Fatalf("activeCOMSlotTable has %d slots, want 62", got)
 	}
-	if got := len(activeCOMIIDTable); got != 11 {
-		t.Fatalf("activeCOMIIDTable has %d IIDs, Stage 3A whitelist requires exact 11", got)
+	if got := len(activeCOMIIDTable); got != 12 {
+		t.Fatalf("activeCOMIIDTable has %d IIDs, want 12", got)
 	}
 	for name, slot := range activeCOMSlotTable {
 		want, ok := snap.Slots[name]
@@ -354,6 +354,10 @@ func TestWindowsActiveCOMSlotsMatchOracle(t *testing.T) {
 		}
 	}
 	wantConstants := map[string]uint64{
+		"D3D11_FORMAT_SUPPORT_DISPLAY":                       uint64(d3d11FmtSupDisplay),
+		"DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709":            uint64(dxgiColorSpaceRGBFullG22NoneP709),
+		"DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709":            uint64(dxgiColorSpaceRGBFullG10NoneP709),
+		"DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT":   uint64(dxgiSwapChainColorSpaceSupportFlagPresent),
 		"D3D11_CREATE_DEVICE_BGRA_SUPPORT":                   uint64(d3d11CreateDeviceBGRA),
 		"D3D11_FEATURE_D3D11_OPTIONS":                        uint64(d3d11FeatureOptions),
 		"D3D11_SDK_VERSION":                                  uint64(d3d11SDKVersion),

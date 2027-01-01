@@ -3,6 +3,7 @@ package main
 import (
 	goparser "go/parser"
 	gotoken "go/token"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -93,6 +94,27 @@ func TestABIOracleSnapshot(t *testing.T) {
 	noSDK.SDKVersion = ""
 	if err := validateABIOracleSnapshot(&noSDK, false); err == nil || !strings.Contains(err.Error(), "sdk_version") {
 		t.Fatalf("expected sdk_version error, got %v", err)
+	}
+}
+
+func TestDisplayColorABIRequiresCompleteProbeSet(t *testing.T) {
+	// Exercise the additive checks independently of MSVC snapshot provenance.
+	if err := validateDisplayColorABI(&abiOracleSnapshot{}); err == nil {
+		t.Fatal("accepted an empty display color snapshot")
+	}
+	snap := abiOracleSnapshot{
+		Slots: displayColorSlots, IIDs: displayColorIIDs,
+		Structs: displayColorStructs, Constants: maps.Clone(displayColorConstants),
+	}
+	if err := validateDisplayColorABI(&snap); err != nil {
+		t.Fatal(err)
+	}
+	delete(snap.Constants, "DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR")
+	if err := validateDisplayColorABI(&snap); err == nil {
+		t.Fatal("accepted a missing zero-valued mode")
+	}
+	if err := validateDisplayColorABI(&abiOracleSnapshot{Structs: displayColorStructs}); err == nil {
+		t.Fatal("accepted a partial display color snapshot")
 	}
 }
 

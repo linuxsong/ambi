@@ -19,6 +19,9 @@ var (
 	shcore           = windows.NewLazySystemDLL("shcore.dll")
 	uiautomationcore = windows.NewLazySystemDLL("uiautomationcore.dll")
 
+	// Optional HDR metadata only. Keep this out of mustFind so SDR enumeration never loads DXGI.
+	procCreateDXGIFactory1 = windows.NewLazySystemDLL("dxgi.dll").NewProc("CreateDXGIFactory1")
+
 	procAdjustWindowRectExForDpi    = user32.NewProc("AdjustWindowRectExForDpi")
 	procChangeWindowMessageFilterEx = user32.NewProc("ChangeWindowMessageFilterEx")
 	procClientToScreen              = user32.NewProc("ClientToScreen")

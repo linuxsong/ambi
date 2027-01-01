@@ -1,5 +1,5 @@
 /*
- * MSVC C11 ABI oracle for DXGI, D3D10Blob, D3D11..D3D11.4, and D3DCompiler.
+ * MSVC C11 ABI oracle for CCD, DXGI, D3D10Blob, D3D11..D3D11.4, and D3DCompiler.
  * Do NOT define INITGUID before <windows.h>; link dxguid.lib uuid.lib on x64.
  * Cross-compile with /std:c11 /c for amd64_arm64 to run all static assertions.
  */
@@ -39,6 +39,11 @@ _Static_assert(SLOT(IDXGISwapChain, GetLastPresentCount) == 17, "IDXGISwapChain.
 _Static_assert(SLOT(IDXGISwapChain1, Present1) == 22, "IDXGISwapChain1.Present1");
 _Static_assert(SLOT(IDXGISwapChain2, SetMaximumFrameLatency) == 31, "IDXGISwapChain2.SetMaximumFrameLatency");
 _Static_assert(SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject) == 33, "IDXGISwapChain2.GetFrameLatencyWaitableObject");
+
+_Static_assert(SLOT(IDXGIAdapter1, EnumOutputs) == 7, "IDXGIAdapter1.EnumOutputs");
+_Static_assert(SLOT(IDXGIOutput6, GetDesc1) == 27, "IDXGIOutput6.GetDesc1");
+_Static_assert(SLOT(IDXGISwapChain3, CheckColorSpaceSupport) == 37, "IDXGISwapChain3.CheckColorSpaceSupport");
+_Static_assert(SLOT(IDXGISwapChain3, SetColorSpace1) == 38, "IDXGISwapChain3.SetColorSpace1");
 
 _Static_assert(SLOT(ID3D10Blob, GetBufferPointer) == 3, "ID3D10Blob.GetBufferPointer");
 _Static_assert(SLOT(ID3D10Blob, GetBufferSize) == 4, "ID3D10Blob.GetBufferSize");
@@ -92,7 +97,7 @@ _Static_assert(SLOT(ID3D11DeviceContext4, Wait) == 148, "ID3D11DeviceContext4.Wa
 _Static_assert(SLOT(ID3D11Fence, GetCompletedValue) == 8, "ID3D11Fence.GetCompletedValue");
 _Static_assert(SLOT(ID3D11Fence, SetEventOnCompletion) == 9, "ID3D11Fence.SetEventOnCompletion");
 
-/* Compile-time struct layout assertions for all non-padding fields (23 structs). */
+/* Compile-time struct layout assertions for all used fields. */
 #define CHECK_FIELD(S, F, Off) _Static_assert(offsetof(S, F) == (Off), #S "." #F)
 
 _Static_assert(sizeof(LUID) == 8, "LUID size");
@@ -286,7 +291,42 @@ CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncRefreshCount, 8);
 CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncQPCTime, 16);
 CHECK_FIELD(DXGI_FRAME_STATISTICS, SyncGPUTime, 24);
 
+_Static_assert(sizeof(DXGI_OUTPUT_DESC1) == 152, "DXGI_OUTPUT_DESC1 size");
+CHECK_FIELD(DXGI_OUTPUT_DESC1, Monitor, 88);
+CHECK_FIELD(DXGI_OUTPUT_DESC1, BitsPerColor, 96);
+CHECK_FIELD(DXGI_OUTPUT_DESC1, ColorSpace, 100);
+CHECK_FIELD(DXGI_OUTPUT_DESC1, MinLuminance, 136);
+CHECK_FIELD(DXGI_OUTPUT_DESC1, MaxLuminance, 140);
+CHECK_FIELD(DXGI_OUTPUT_DESC1, MaxFullFrameLuminance, 144);
+
+_Static_assert(sizeof(DISPLAYCONFIG_DEVICE_INFO_HEADER) == 20, "DISPLAYCONFIG_DEVICE_INFO_HEADER size");
+CHECK_FIELD(DISPLAYCONFIG_DEVICE_INFO_HEADER, type, 0);
+CHECK_FIELD(DISPLAYCONFIG_DEVICE_INFO_HEADER, size, 4);
+CHECK_FIELD(DISPLAYCONFIG_DEVICE_INFO_HEADER, adapterId, 8);
+CHECK_FIELD(DISPLAYCONFIG_DEVICE_INFO_HEADER, id, 16);
+
+_Static_assert(sizeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2) == 36, "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 size");
+CHECK_FIELD(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, header, 0);
+CHECK_FIELD(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, value, 20);
+CHECK_FIELD(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, colorEncoding, 24);
+CHECK_FIELD(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, bitsPerColorChannel, 28);
+CHECK_FIELD(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, activeColorMode, 32);
+
+_Static_assert(sizeof(DISPLAYCONFIG_SDR_WHITE_LEVEL) == 24, "DISPLAYCONFIG_SDR_WHITE_LEVEL size");
+CHECK_FIELD(DISPLAYCONFIG_SDR_WHITE_LEVEL, header, 0);
+CHECK_FIELD(DISPLAYCONFIG_SDR_WHITE_LEVEL, SDRWhiteLevel, 20);
+
 /* Critical SDK constants. */
+_Static_assert(D3D11_FORMAT_SUPPORT_DISPLAY == 0x80000, "D3D11_FORMAT_SUPPORT_DISPLAY");
+_Static_assert(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 == 0, "DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709");
+_Static_assert(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 == 1, "DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709");
+_Static_assert(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 == 12, "DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020");
+_Static_assert(DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT == 1, "DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT");
+_Static_assert(DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 == 15, "DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2");
+_Static_assert(DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR == 0, "DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR");
+_Static_assert(DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG == 1, "DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG");
+_Static_assert(DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR == 2, "DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR");
+_Static_assert(DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL == 11, "DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL");
 _Static_assert(D3D11_CREATE_DEVICE_BGRA_SUPPORT == 0x20, "D3D11_CREATE_DEVICE_BGRA_SUPPORT");
 _Static_assert(D3D11_FEATURE_D3D11_OPTIONS == 5, "D3D11_FEATURE_D3D11_OPTIONS");
 _Static_assert(D3D11_SDK_VERSION == 7, "D3D11_SDK_VERSION");
@@ -306,6 +346,7 @@ _Static_assert((uint32_t)DXGI_ERROR_FRAME_STATISTICS_DISJOINT == 0x887A000Bu, "D
 	_Static_assert(_Generic(&Fn, ExpectedFnType: 1, default: 0), #Fn " export signature mismatch")
 
 CHECK_EXPORT_SIG(D3D11CreateDevice, HRESULT (WINAPI *)(IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL*, UINT, UINT, ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**));
+CHECK_EXPORT_SIG(CreateDXGIFactory1, HRESULT (WINAPI *)(REFIID, void**));
 CHECK_EXPORT_SIG(CreateDXGIFactory2, HRESULT (WINAPI *)(UINT, REFIID, void**));
 CHECK_EXPORT_SIG(D3DCompile, HRESULT (WINAPI *)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**));
 CHECK_EXPORT_SIG(D3DStripShader, HRESULT (WINAPI *)(LPCVOID, SIZE_T, UINT, ID3DBlob**));
@@ -329,6 +370,11 @@ CHECK_VTBL_SIG(IDXGISwapChain, GetLastPresentCount, HRESULT (STDMETHODCALLTYPE *
 CHECK_VTBL_SIG(IDXGISwapChain1, Present1, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*));
 CHECK_VTBL_SIG(IDXGISwapChain2, SetMaximumFrameLatency, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain2*, UINT));
 CHECK_VTBL_SIG(IDXGISwapChain2, GetFrameLatencyWaitableObject, HANDLE (STDMETHODCALLTYPE *)(IDXGISwapChain2*));
+
+CHECK_VTBL_SIG(IDXGIAdapter1, EnumOutputs, HRESULT (STDMETHODCALLTYPE *)(IDXGIAdapter1*, UINT, IDXGIOutput**));
+CHECK_VTBL_SIG(IDXGIOutput6, GetDesc1, HRESULT (STDMETHODCALLTYPE *)(IDXGIOutput6*, DXGI_OUTPUT_DESC1*));
+CHECK_VTBL_SIG(IDXGISwapChain3, CheckColorSpaceSupport, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE, UINT*));
+CHECK_VTBL_SIG(IDXGISwapChain3, SetColorSpace1, HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain3*, DXGI_COLOR_SPACE_TYPE));
 
 CHECK_VTBL_SIG(ID3D10Blob, GetBufferPointer, LPVOID (STDMETHODCALLTYPE *)(ID3D10Blob*));
 CHECK_VTBL_SIG(ID3D10Blob, GetBufferSize, SIZE_T (STDMETHODCALLTYPE *)(ID3D10Blob*));
@@ -417,6 +463,10 @@ int main(void) {
 	printf("    \"IDXGISwapChain1.Present1\": %zu,\n", SLOT(IDXGISwapChain1, Present1));
 	printf("    \"IDXGISwapChain2.SetMaximumFrameLatency\": %zu,\n", SLOT(IDXGISwapChain2, SetMaximumFrameLatency));
 	printf("    \"IDXGISwapChain2.GetFrameLatencyWaitableObject\": %zu,\n", SLOT(IDXGISwapChain2, GetFrameLatencyWaitableObject));
+	printf("    \"IDXGIAdapter1.EnumOutputs\": %zu,\n", SLOT(IDXGIAdapter1, EnumOutputs));
+	printf("    \"IDXGIOutput6.GetDesc1\": %zu,\n", SLOT(IDXGIOutput6, GetDesc1));
+	printf("    \"IDXGISwapChain3.CheckColorSpaceSupport\": %zu,\n", SLOT(IDXGISwapChain3, CheckColorSpaceSupport));
+	printf("    \"IDXGISwapChain3.SetColorSpace1\": %zu,\n", SLOT(IDXGISwapChain3, SetColorSpace1));
 	printf("    \"ID3D10Blob.GetBufferPointer\": %zu,\n", SLOT(ID3D10Blob, GetBufferPointer));
 	printf("    \"ID3D10Blob.GetBufferSize\": %zu,\n", SLOT(ID3D10Blob, GetBufferSize));
 	printf("    \"ID3D11Device.CreateBuffer\": %zu,\n", SLOT(ID3D11Device, CreateBuffer));
@@ -581,6 +631,23 @@ int main(void) {
 		offsetof(DXGI_PRESENT_PARAMETERS, pDirtyRects),
 		offsetof(DXGI_PRESENT_PARAMETERS, pScrollRect),
 		offsetof(DXGI_PRESENT_PARAMETERS, pScrollOffset));
+	printf("    \"DXGI_OUTPUT_DESC1\": {\"size\": %zu, \"offsets\": {\"Monitor\": %zu, \"BitsPerColor\": %zu, \"ColorSpace\": %zu, \"MinLuminance\": %zu, \"MaxLuminance\": %zu, \"MaxFullFrameLuminance\": %zu}},\n",
+		sizeof(DXGI_OUTPUT_DESC1),
+		offsetof(DXGI_OUTPUT_DESC1, Monitor),
+		offsetof(DXGI_OUTPUT_DESC1, BitsPerColor),
+		offsetof(DXGI_OUTPUT_DESC1, ColorSpace),
+		offsetof(DXGI_OUTPUT_DESC1, MinLuminance),
+		offsetof(DXGI_OUTPUT_DESC1, MaxLuminance),
+		offsetof(DXGI_OUTPUT_DESC1, MaxFullFrameLuminance));
+	printf("    \"DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2\": {\"size\": %zu, \"offsets\": {\"value\": %zu, \"colorEncoding\": %zu, \"bitsPerColorChannel\": %zu, \"activeColorMode\": %zu}},\n",
+		sizeof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2),
+		offsetof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, value),
+		offsetof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, colorEncoding),
+		offsetof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, bitsPerColorChannel),
+		offsetof(DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2, activeColorMode));
+	printf("    \"DISPLAYCONFIG_SDR_WHITE_LEVEL\": {\"size\": %zu, \"offsets\": {\"SDRWhiteLevel\": %zu}},\n",
+		sizeof(DISPLAYCONFIG_SDR_WHITE_LEVEL),
+		offsetof(DISPLAYCONFIG_SDR_WHITE_LEVEL, SDRWhiteLevel));
 	printf("    \"DXGI_FRAME_STATISTICS\": {\"size\": %zu, \"offsets\": {\"PresentCount\": %zu, \"PresentRefreshCount\": %zu, \"SyncRefreshCount\": %zu, \"SyncQPCTime\": %zu, \"SyncGPUTime\": %zu}}\n",
 		sizeof(DXGI_FRAME_STATISTICS),
 		offsetof(DXGI_FRAME_STATISTICS, PresentCount),
@@ -592,6 +659,10 @@ int main(void) {
 
 	printf("  \"iids\": {\n");
 	print_guid("IUnknown", &IID_IUnknown, 1);
+	print_guid("IDXGIFactory1", &IID_IDXGIFactory1, 1);
+	print_guid("IDXGIOutput", &IID_IDXGIOutput, 1);
+	print_guid("IDXGIOutput6", &IID_IDXGIOutput6, 1);
+	print_guid("IDXGISwapChain3", &IID_IDXGISwapChain3, 1);
 	print_guid("IDXGIFactory2", &IID_IDXGIFactory2, 1);
 	print_guid("IDXGIFactory4", &IID_IDXGIFactory4, 1);
 	print_guid("IDXGIFactory6", &IID_IDXGIFactory6, 1);
@@ -607,6 +678,16 @@ int main(void) {
 	printf("  },\n");
 
 	printf("  \"constants\": {\n");
+	printf("    \"D3D11_FORMAT_SUPPORT_DISPLAY\": %u,\n", (unsigned)D3D11_FORMAT_SUPPORT_DISPLAY);
+	printf("    \"DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709\": %u,\n", (unsigned)DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+	printf("    \"DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709\": %u,\n", (unsigned)DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
+	printf("    \"DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020\": %u,\n", (unsigned)DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+	printf("    \"DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT\": %u,\n", (unsigned)DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT);
+	printf("    \"DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2\": %u,\n", (unsigned)DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2);
+	printf("    \"DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR\": %u,\n", (unsigned)DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR);
+	printf("    \"DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG\": %u,\n", (unsigned)DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG);
+	printf("    \"DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR\": %u,\n", (unsigned)DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR);
+	printf("    \"DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL\": %u,\n", (unsigned)DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL);
 	printf("    \"D3D11_CREATE_DEVICE_BGRA_SUPPORT\": %u,\n", (unsigned)D3D11_CREATE_DEVICE_BGRA_SUPPORT);
 	printf("    \"D3D11_FEATURE_D3D11_OPTIONS\": %u,\n", (unsigned)D3D11_FEATURE_D3D11_OPTIONS);
 	printf("    \"D3D11_SDK_VERSION\": %u,\n", (unsigned)D3D11_SDK_VERSION);

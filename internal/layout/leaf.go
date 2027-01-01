@@ -53,6 +53,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	if style.Overflow.X == OverflowScroll {
 		scrollbarGutter.Y = float64(style.ScrollbarWidth) * effScale
 	}
+	gutter := scrollbarInset(scrollbarGutter, style.Direction)
 	contentBoxInset := addScrollbars(paddingBorder, scrollbarGutter, style.Direction)
 
 	bothKnown := nodeSize.Width.isSome() && nodeSize.Height.isSome()
@@ -67,22 +68,25 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	// With both dimensions fixed, measurement only contributes overflow.
 	// Still apply the full layout's clamps and ratio height to the summary.
 	var measuredSize Size[float64]
-	var measureAvailable Size[availableSpace64]
 	if inputs.runMode != runModeBaseline || !bothKnown {
-		// Compute available space.
-		leafAvailable := func(known, nodeSize, minSize, maxSize optF64, available availableSpace64, inset float64) availableSpace64 {
+		// Compute available space through the same axisFrame subtraction tree
+		// used by final box geometry so exact-fit leaves agree with frame spans.
+		leafAvailable := func(known, nodeSize, minSize, maxSize optF64, available availableSpace64, borderAxis, gutterAxis, paddingAxis line[float64]) availableSpace64 {
 			if known.isSome() {
 				available = definite64(float64(known))
 			}
 			available = available.maybeSet(nodeSize)
 			if available.Kind == AvailableDefinite {
-				available.Value = maybeClampF(available.Value, minSize, maxSize) - inset
+				available.Value = newAxisFrame(
+					maybeClampF(available.Value, minSize, maxSize),
+					borderAxis, gutterAxis, paddingAxis,
+				).contentSpan()
 			}
 			return available
 		}
-		measureAvailable = Size[availableSpace64]{
-			Width:  leafAvailable(known.Width, nodeSize.Width, nodeMinSize.Width, nodeMaxSize.Width, availableSpace.Width, horizontalAxisSum(contentBoxInset)),
-			Height: leafAvailable(known.Height, nodeSize.Height, nodeMinSize.Height, nodeMaxSize.Height, availableSpace.Height, verticalAxisSum(contentBoxInset)),
+		measureAvailable := Size[availableSpace64]{
+			Width:  leafAvailable(known.Width, nodeSize.Width, nodeMinSize.Width, nodeMaxSize.Width, availableSpace.Width, horizontalEdges(border), horizontalEdges(gutter), horizontalEdges(padding)),
+			Height: leafAvailable(known.Height, nodeSize.Height, nodeMinSize.Height, nodeMaxSize.Height, availableSpace.Height, verticalEdges(border), verticalEdges(gutter), verticalEdges(padding)),
 		}
 
 		// Measure node.
@@ -94,16 +98,23 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		// for leaves without padding, border or scrollbar gutters.
 		measureKnown := sizeNone
 		if inputs.runMode == runModeComputeSize {
-			measureKnown = Size[optF64]{
-				Width:  known.Width.maybeSub(some(horizontalAxisSum(contentBoxInset))).maybeMax(some(0)),
-				Height: known.Height.maybeSub(some(verticalAxisSum(contentBoxInset))).maybeMax(some(0)),
+			if known.Width.isSome() {
+				measureKnown.Width = some(f64Max(0, newAxisFrame(
+					float64(known.Width),
+					horizontalEdges(border), horizontalEdges(gutter), horizontalEdges(padding),
+				).contentSpan()))
+			}
+			if known.Height.isSome() {
+				measureKnown.Height = some(f64Max(0, newAxisFrame(
+					float64(known.Height),
+					verticalEdges(border), verticalEdges(gutter), verticalEdges(padding),
+				).contentSpan()))
 			}
 		}
 		measuredSize = t.measureLeaf(id, n, measureKnown, measureAvailable)
 	}
-	clampedSize := sizeMaybeClampF(
-		sizeUnwrapOr(sizeOr(known, nodeSize), sizeAdd(measuredSize, sumAxes(contentBoxInset))),
-		nodeMinSize, nodeMaxSize)
+	rawAutoSize := sizeAdd(measuredSize, sumAxes(contentBoxInset))
+	clampedSize := sizeMaybeClampF(sizeUnwrapOr(sizeOr(known, nodeSize), rawAutoSize), nodeMinSize, nodeMaxSize)
 	ratioHeight := 0.0
 	if aspectRatio.isSome() {
 		if h := clampedSize.Width / float64(aspectRatio); h >= 0 && isAspectRatioFinite(h, effScale) {
@@ -115,11 +126,15 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		Height: f64Max(f64Max(clampedSize.Height, ratioHeight), pbSum.Height),
 	}
 
+	if inputs.runMode == runModeComputeSize {
+		return outputFromOuterSize(size)
+	}
 	if inputs.runMode == runModeBaseline {
 		if n.leaf == nil {
 			return outputFromOuterSize(size)
 		}
-		return outputFromSizes(size, Rect[float64]{}, leafFirstBaseline(n, size, contentBoxInset, effScale))
+		frame := newBoxFrame(size, border, gutter, padding)
+		return outputFromSizes(size, Rect[float64]{}, leafFirstBaseline(n, &frame, contentBoxInset.Top, effScale))
 	}
 
 	// A scroll container's own end padding is part of its scrollable
@@ -134,25 +149,27 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		Bottom: padding.Top + measuredSize.Height,
 	}
 	hasLeaf := n.leaf != nil
-	if isScrollContainer || hasLeaf {
-		frame := newBoxFrame(size, border, scrollbarInset(scrollbarGutter, style.Direction), padding)
-		rtl := style.Direction.isRTL()
-		contentX := frame.x[frameContentEnd] - frame.x[framePaddingStart]
-		if rtl {
-			contentX = frame.x[framePaddingEnd] - frame.x[frameContentStart]
-		}
-		contentW := frame.x[frameContentEnd] - frame.x[frameContentStart]
-		contentY := frame.y[frameContentEnd] - frame.y[framePaddingStart]
-		contentH := frame.y[frameContentEnd] - frame.y[frameContentStart]
-		overflow.Right = leafOverflowEnd(startPadding, measuredSize.Width, contentW, contentX, effScale, measureAvailable.Width, hasLeaf)
-		overflow.Bottom = leafOverflowEnd(padding.Top, measuredSize.Height, contentH, contentY, effScale, measureAvailable.Height, hasLeaf)
-		if isScrollContainer {
-			addScrollContainerEndPadding(&overflow, &frame, rtl, endPadding, padding.Bottom)
-		}
+	if !isScrollContainer && !hasLeaf {
+		return outputFromSizes(size, overflow, none)
+	}
+
+	frame := newBoxFrame(size, border, gutter, padding)
+	rtl := style.Direction.isRTL()
+	contentX := frame.x[frameContentEnd] - frame.x[framePaddingStart]
+	if rtl {
+		contentX = frame.x[framePaddingEnd] - frame.x[frameContentStart]
+	}
+	contentY := frame.y[frameContentEnd] - frame.y[framePaddingStart]
+	exactAutoFitX := isExactAutoFit(known.Width, nodeSize.Width, nodeMaxSize.Width, size.Width, rawAutoSize.Width)
+	exactAutoFitY := isExactAutoFit(known.Height, nodeSize.Height, nodeMaxSize.Height, size.Height, rawAutoSize.Height)
+	overflow.Right = leafOverflowEnd(startPadding, measuredSize.Width, frame.x.contentSpan(), contentX, effScale, hasLeaf, exactAutoFitX)
+	overflow.Bottom = leafOverflowEnd(padding.Top, measuredSize.Height, frame.y.contentSpan(), contentY, effScale, hasLeaf, exactAutoFitY)
+	if isScrollContainer {
+		addScrollContainerEndPadding(&overflow, &frame, rtl, endPadding, padding.Bottom)
 	}
 
 	firstBaseline := none
-	if inputs.runMode == runModePerformLayout && n.leaf != nil {
+	if inputs.runMode == runModePerformLayout && hasLeaf {
 		// A summary never proves overflow or final geometry valid. Only the
 		// scalar for this exact leaf question is reusable within the Compute.
 		if t.baselines != nil && !t.checkActive() {
@@ -160,9 +177,15 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 				return outputFromSizes(size, overflow, e.first)
 			}
 		}
-		firstBaseline = leafFirstBaseline(n, size, contentBoxInset, effScale)
+		firstBaseline = leafFirstBaseline(n, &frame, contentBoxInset.Top, effScale)
 	}
 	return outputFromSizes(size, overflow, firstBaseline)
+}
+
+func isExactAutoFit(known, nodeSize, maxSize optF64, size, rawAutoSize float64) bool {
+	return known.isNone() && nodeSize.isNone() &&
+		size == rawAutoSize &&
+		(maxSize.isNone() || rawAutoSize < float64(maxSize))
 }
 
 // leafOverflowEnd returns the end of a leaf's measured content along one axis,
@@ -173,39 +196,29 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 // rounding error; a size that differs in float32 terms is real overflow and
 // is kept. Only measured leaves take part: a node without a Leaf reports its
 // measured size unchanged.
-func leafOverflowEnd(startPadding, measured, contentSpan, contentExtent, effScale float64, avail availableSpace64, hasLeaf bool) float64 {
+func leafOverflowEnd(startPadding, measured, contentSpan, contentExtent, effScale float64, hasLeaf, exactAutoFit bool) float64 {
 	if !hasLeaf || contentSpan < 0 || !isFinite64(measured) || !isFinite64(contentSpan) {
 		return startPadding + measured
 	}
-	if measured == contentSpan {
+	if measured == contentSpan && !math.Signbit(measured) {
 		return contentExtent
 	}
 	if measured <= 0 {
 		return startPadding + measured
 	}
-	measuredLogical := float32(measured / effScale)
-	if measuredLogical == float32(contentSpan/effScale) {
+	if exactAutoFit || float32(measured/effScale) == float32(contentSpan/effScale) {
 		return contentExtent
-	}
-	// The available space is the content allowance computed along another
-	// route; it may differ from contentSpan by float64 rounding only.
-	if avail.isDefinite() && measuredLogical == float32(avail.Value/effScale) {
-		tol := edgeTolerance(0, max(math.Abs(contentSpan), math.Abs(avail.Value)))
-		if math.Abs(avail.Value-contentSpan) <= tol {
-			return contentExtent
-		}
 	}
 	return startPadding + measured
 }
 
-func leafFirstBaseline(n *node, size Size[float64], inset Rect[float64], effScale float64) optF64 {
-	sum := sumAxes(inset)
+func leafFirstBaseline(n *node, frame *boxFrame, topInset, effScale float64) optF64 {
 	contentSize := Size[float32]{
-		Width:  float32(f64Max(0, size.Width-sum.Width) / effScale),
-		Height: float32(f64Max(0, size.Height-sum.Height) / effScale),
+		Width:  float32(f64Max(0, frame.x.contentSpan()) / effScale),
+		Height: float32(f64Max(0, frame.y.contentSpan()) / effScale),
 	}
 	if bs := n.leaf.Baselines(contentSize); bs.HasFirst && isFinite(bs.First) {
-		return some(inset.Top + float64(bs.First)*effScale)
+		return some(topInset + float64(bs.First)*effScale)
 	}
 	return none
 }

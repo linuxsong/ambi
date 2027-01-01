@@ -53,6 +53,10 @@ func (f *axisFrame) content() line[float64] {
 	return line[float64]{start: f[frameContentStart], end: f[frameContentEnd]}
 }
 
+func (f axisFrame) contentSpan() float64 {
+	return f[frameContentEnd] - f[frameContentStart]
+}
+
 // flowArea returns the content box as the area lines, items and tracks flow
 // in. A scrollbar wider than the box gives it a negative size. If the caller
 // clamped innerSize to zero, the area is empty at the edge the flow starts

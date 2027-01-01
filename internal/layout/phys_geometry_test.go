@@ -25,8 +25,10 @@ func assertZeroPhysicalScroll(t *testing.T, tree *Tree, id NodeID) {
 		t.Fatalf("node %d scroll range = %+v..%+v, want zero; geometry=%+v unrounded=%+v", id, geom.ScrollMin, geom.ScrollMax, geom, tree.nodes[id].unrounded)
 	}
 	layout := tree.Layout(id)
-	if layout.ScrollWidth() != 0 || layout.ScrollHeight() != 0 {
-		t.Fatalf("node %d logical scroll = %v x %v, want zero; layout=%+v", id, layout.ScrollWidth(), layout.ScrollHeight(), layout)
+	sw, sh := layout.ScrollWidth(), layout.ScrollHeight()
+	if sw != 0 || sh != 0 || math.Signbit(float64(sw)) || math.Signbit(float64(sh)) {
+		t.Fatalf("node %d logical scroll = %v x %v (bits 0x%08x x 0x%08x), want exact +0.0; layout=%+v",
+			id, sw, sh, math.Float32bits(sw), math.Float32bits(sh), layout)
 	}
 }
 
@@ -899,40 +901,31 @@ func TestPhysGeometryExactFitVisibleMeasuredChildNoParentScroll(t *testing.T) {
 
 func TestLeafOverflowEnd(t *testing.T) {
 	const start, extent = 3.0, 1000.0
-	// a < mid < b are adjacent float32 values and their float64 midpoint; the
-	// tie rounds to b, whose mantissa is even.
-	a := float64(math.Float32frombits(math.Float32bits(1) + 1))
-	b := float64(math.Float32frombits(math.Float32bits(1) + 2))
-	mid := (a + b) / 2
-	below := math.Nextafter(mid, 0)
-	if float64(float32(mid)) != b || float64(float32(below)) != a {
-		t.Fatalf("fixture: float32(mid)=%v float32(below)=%v, want %v and %v", float32(mid), float32(below), b, a)
-	}
-	maxContent := availableSpace64{Kind: AvailableMaxContent}
+	negZero := math.Copysign(0, -1)
 	tests := []struct {
-		name                  string
-		measured, span, scale float64
-		avail                 availableSpace64
-		hasLeaf               bool
-		want                  float64
+		name                         string
+		start, measured, span, scale float64
+		hasLeaf, exactAutoFit        bool
+		want                         float64
 	}{
-		{"no leaf", 89.5, 89.5, 1, definite64(89.5), false, start + 89.5},
-		{"negative span", 5, -1, 1, definite64(5), true, start + 5},
-		{"infinite measured", math.Inf(1), 10, 1, definite64(10), true, start + math.Inf(1)},
-		{"infinite span", 10, math.Inf(1), 1, definite64(10), true, start + 10},
-		{"equal", 89.5, 89.5, 1, definite64(89.5), true, extent},
-		{"non-positive measured", 0, 5, 1, definite64(5), true, start},
-		{"float32 match", 89.5, 89.499998331, 1, definite64(89.499998331), true, extent},
-		{"float32 match scaled", 89.5 * 1.25, 89.499998331 * 1.25, 1.25, maxContent, true, extent},
-		{"avail midpoint tie", b, below, 1, definite64(mid), true, extent},
-		{"avail midpoint tie off by more than tolerance", b, a, 1, definite64(mid), true, start + b},
-		{"avail midpoint tie without definite space", b, below, 1, maxContent, true, start + b},
-		{"real overflow", float64(math.Nextafter32(89.5, 100)), 89.499998331, 1, definite64(89.499998331), true, start + float64(math.Nextafter32(89.5, 100))},
+		{"no leaf", start, 89.5, 89.5, 1, false, false, start + 89.5},
+		{"negative span", start, 5, -1, 1, true, false, start + 5},
+		{"infinite measured", start, math.Inf(1), 10, 1, true, false, start + math.Inf(1)},
+		{"infinite span", start, 10, math.Inf(1), 1, true, false, start + 10},
+		{"equal positive", start, 89.5, 89.5, 1, true, false, extent},
+		{"zero span canonicalizes +0.0", negZero, 0, 0, 1, true, false, extent},
+		{"zero span preserves -0.0 signbit", negZero, negZero, 0, 1, true, false, negZero},
+		{"non-positive measured", start, 0, 5, 1, true, false, start},
+		{"exact auto fit", start, 1e-8, 0, 1, true, true, extent},
+		{"float32 match", start, 89.5, 89.499998331, 1, true, false, extent},
+		{"float32 match scaled", start, 89.5 * 1.25, 89.499998331 * 1.25, 1.25, true, false, extent},
+		{"real overflow", start, float64(math.Nextafter32(89.5, 100)), 89.499998331, 1, true, false, start + float64(math.Nextafter32(89.5, 100))},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := leafOverflowEnd(start, tt.measured, tt.span, extent, tt.scale, tt.avail, tt.hasLeaf); got != tt.want {
-				t.Fatalf("leafOverflowEnd = %v, want %v", got, tt.want)
+			got := leafOverflowEnd(tt.start, tt.measured, tt.span, extent, tt.scale, tt.hasLeaf, tt.exactAutoFit)
+			if !f64BitEq(got, tt.want) {
+				t.Fatalf("leafOverflowEnd = %v (0x%016x), want %v (0x%016x)", got, math.Float64bits(got), tt.want, math.Float64bits(tt.want))
 			}
 		})
 	}
@@ -971,4 +964,504 @@ func TestPhysCommitAxisOverflowPositiveStartIsNotNegative(t *testing.T) {
 	if start != 0 || scrollMin != 0 {
 		t.Fatalf("start=%d min=%d, want 0 and 0", start, scrollMin)
 	}
+}
+
+func midpointPaddedStyle(width, pLeft, pRight float32, dir Direction) Style {
+	style := DefaultStyle()
+	style.Direction = dir
+	style.Size = lengthSize(width, width)
+	style.Padding = Rect[Dimension]{
+		Left: Percent(pLeft), Right: Percent(pRight),
+		Top: Percent(pLeft), Bottom: Percent(pRight),
+	}
+	style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+	return style
+}
+
+func TestPhysGeometryFloat32MidpointLeafOverflow(t *testing.T) {
+	exact := echoAvailable(func(v float32) float32 { return v })
+	plusULP := echoAvailable(func(v float32) float32 { return math.Nextafter32(v, float32(math.Inf(1))) })
+	cases := []struct {
+		name          string
+		width         float32
+		pLeft, pRight float32
+		scales        []float32
+	}{
+		{
+			name:   "r2_p1_forward_midpoint",
+			width:  1607,
+			pLeft:  33.3,
+			pRight: 65.69969,
+			scales: []float32{1, 1.25, 1.5},
+		},
+		{
+			name:   "reverse_midpoint",
+			width:  1603,
+			pLeft:  33.3,
+			pRight: 65.69873809814453,
+			scales: []float32{1},
+		},
+	}
+	for _, tc := range cases {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, scale := range tc.scales {
+				t.Run(fmt.Sprintf("%s/dir=%v/scale=%v", tc.name, dir, scale), func(t *testing.T) {
+					avail := definiteAvailable(tc.width, tc.width)
+					opts := Options{RoundingScale: scale}
+
+					tree := NewTree()
+					root := tree.NewLeaf(midpointPaddedStyle(tc.width, tc.pLeft, tc.pRight, dir), exact)
+					mustCompute(t, tree, root, avail, opts)
+					assertZeroPhysicalScroll(t, tree, root)
+
+					overTree := NewTree()
+					overRoot := overTree.NewLeaf(midpointPaddedStyle(tc.width, tc.pLeft, tc.pRight, dir), plusULP)
+					mustCompute(t, overTree, overRoot, avail, opts)
+					geom := mustPhysicalGeometry(t, overTree, overRoot)
+					if geom.ScrollMax.X < 1 || geom.ScrollMax.Y < 1 {
+						t.Fatalf("genuine +1 ULP_f32 overflow was swallowed: ScrollMax=%+v geom=%+v", geom.ScrollMax, geom)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPhysGeometrySignedZeroLeafZeroSpan(t *testing.T) {
+	negZero32 := float32(math.Copysign(0, -1))
+	negZero64Bits := math.Float64bits(math.Copysign(0, -1))
+	for _, scale := range []float32{0, 1} {
+		t.Run(fmt.Sprintf("scale=%v", scale), func(t *testing.T) {
+			tree := NewTree()
+			style := DefaultStyle()
+			style.Size = lengthSize(0, 0)
+			style.Padding = edges(Length(negZero32))
+			style.Overflow = Point[Overflow]{X: OverflowVisible, Y: OverflowVisible}
+			root := tree.NewLeaf(style, MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+				return Size[float32]{Width: negZero32, Height: negZero32}
+			}))
+			mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: scale})
+
+			ov := tree.nodes[root].unrounded.scrollableOverflowRect
+			if got := math.Float64bits(ov.Right); got != negZero64Bits {
+				t.Fatalf("unrounded overflow.Right bits = 0x%016x, want 0x%016x", got, negZero64Bits)
+			}
+			if got := math.Float64bits(ov.Bottom); got != negZero64Bits {
+				t.Fatalf("unrounded overflow.Bottom bits = 0x%016x, want 0x%016x", got, negZero64Bits)
+			}
+			layout := tree.Layout(root)
+			sw, sh := layout.ScrollWidth(), layout.ScrollHeight()
+			if sw != 0 || sh != 0 || math.Signbit(float64(sw)) || math.Signbit(float64(sh)) {
+				t.Fatalf("logical scroll = %v x %v (bits 0x%08x x 0x%08x), want exact +0.0",
+					sw, sh, math.Float32bits(sw), math.Float32bits(sh))
+			}
+			if scale > 0 {
+				assertZeroPhysicalScroll(t, tree, root)
+			}
+		})
+	}
+}
+
+type baselineWidthProbeLeaf struct {
+	measureAvailW  []float32
+	baselineWidth  []float32
+	baselineHeight []float32
+}
+
+func (l *baselineWidthProbeLeaf) Measure(_ Size[float32], available Size[AvailableSpace]) Size[float32] {
+	if available.Width.Kind == AvailableDefinite {
+		l.measureAvailW = append(l.measureAvailW, available.Width.Value)
+		return Size[float32]{Width: available.Width.Value, Height: 20}
+	}
+	return Size[float32]{Width: 10, Height: 20}
+}
+
+func (l *baselineWidthProbeLeaf) Baselines(content Size[float32]) LeafBaselines {
+	l.baselineWidth = append(l.baselineWidth, content.Width)
+	l.baselineHeight = append(l.baselineHeight, content.Height)
+	return LeafBaselines{First: content.Height * 0.75, HasFirst: true}
+}
+
+func TestPhysGeometryLeafBaselinesWidthAgreement(t *testing.T) {
+	for _, viaBaselineMode := range []bool{false, true} {
+		t.Run(fmt.Sprintf("runModeBaseline=%v", viaBaselineMode), func(t *testing.T) {
+			tree := NewTree()
+			probe := &baselineWidthProbeLeaf{}
+			leafStyle := DefaultStyle()
+			leafStyle.Size = lengthSize(1607, 40)
+			leafStyle.Padding.Left = Percent(33.3)
+			leafStyle.Padding.Right = Percent(65.69969)
+			leaf := tree.NewLeaf(leafStyle, probe)
+
+			var root NodeID
+			if viaBaselineMode {
+				// Wrap an auto-height AlignItemsBaseline row inside an outer
+				// column so the row probes its children in runModeBaseline
+				// (covering both leaf != nil and leaf == nil branches).
+				spacerStyle := DefaultStyle()
+				spacerStyle.Size = lengthSize(10, 20)
+				spacer := tree.NewLeaf(spacerStyle, nil)
+				rowStyle := DefaultStyle()
+				rowStyle.Size.Width = Length(1607)
+				rowStyle.AlignItems = AlignItemsBaseline
+				row := tree.NewNode(rowStyle, spacer, leaf)
+				colStyle := DefaultStyle()
+				colStyle.FlexDirection = FlexDirectionColumn
+				colStyle.AlignItems = AlignItemsFlexStart
+				colStyle.Size = lengthSize(1607, 100)
+				root = tree.NewNode(colStyle, row)
+			} else {
+				parentStyle := DefaultStyle()
+				parentStyle.Size = lengthSize(1607, 100)
+				root = tree.NewNode(parentStyle, leaf)
+			}
+			mustCompute(t, tree, root, definiteAvailable(1607, 100), Options{RoundingScale: 1})
+
+			if len(probe.measureAvailW) == 0 || len(probe.baselineWidth) == 0 {
+				t.Fatalf("expected Measure and Baselines calls, got measure=%d baseline=%d", len(probe.measureAvailW), len(probe.baselineWidth))
+			}
+			wantBits := math.Float32bits(probe.measureAvailW[len(probe.measureAvailW)-1])
+			for i, bw := range probe.baselineWidth {
+				if gotBits := math.Float32bits(bw); gotBits != wantBits {
+					t.Fatalf("Baselines[%d] contentSize.Width = %g (0x%08x), want Measure available.Width %g (0x%08x)",
+						i, bw, gotBits, probe.measureAvailW[len(probe.measureAvailW)-1], wantBits)
+				}
+			}
+		})
+	}
+}
+
+func TestPhysGeometryAutoMaxContentExactFitAndMaxSize(t *testing.T) {
+	const parentDim = float32(1 << 28) // exact in float32 and float64
+	const tinyMeasured = float32(1e-8) // sub-0.5 ULP of 0.5*parentDim, rounds away in float64 addition
+
+	t.Run("exact_auto_fit_large_padding_cancellation", func(t *testing.T) {
+		tree := NewTree()
+		childStyle := DefaultStyle()
+		childStyle.FlexShrink = 0
+		childStyle.Padding = Rect[Dimension]{
+			Left: Percent(25), Right: Percent(25),
+			Top: Percent(25), Bottom: Percent(25),
+		}
+		childStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+		child := tree.NewLeaf(childStyle, fixedMeasure(tinyMeasured, tinyMeasured))
+
+		rootStyle := DefaultStyle()
+		rootStyle.Size = lengthSize(parentDim, parentDim)
+		rootStyle.AlignItems = AlignItemsFlexStart
+		root := tree.NewNode(rootStyle, child)
+		mustCompute(t, tree, root, definiteAvailable(parentDim, parentDim), Options{RoundingScale: 1})
+
+		assertZeroPhysicalScroll(t, tree, child)
+		frame := newBoxFrame(
+			tree.nodes[child].unrounded.size,
+			Rect[float64]{}, Rect[float64]{},
+			tree.nodes[child].unrounded.padding,
+		)
+		wantRight := frame.x[frameScrollportEnd] - frame.x[framePaddingStart]
+		wantBottom := frame.y[frameScrollportEnd] - frame.y[framePaddingStart]
+		ov := tree.nodes[child].unrounded.scrollableOverflowRect
+		if ov.Right != wantRight || ov.Bottom != wantBottom {
+			t.Fatalf("unrounded overflow = (%v, %v), want canonical scrollport extent (%v, %v)",
+				ov.Right, ov.Bottom, wantRight, wantBottom)
+		}
+	})
+
+	t.Run("max_size_truncation_preserves_real_overflow", func(t *testing.T) {
+		tree := NewTree()
+		childStyle := DefaultStyle()
+		childStyle.FlexShrink = 0
+		childStyle.Padding = Rect[Dimension]{
+			Left: Percent(25), Right: Percent(25),
+			Top: Percent(25), Bottom: Percent(25),
+		}
+		// 50% of parentDim is 1<<27; cap outer size to 1<<27 + 4 while measured is 12.
+		childStyle.MaxSize = lengthSize(float32(1<<27)+4, float32(1<<27)+4)
+		childStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+		child := tree.NewLeaf(childStyle, fixedMeasure(12, 12))
+
+		rootStyle := DefaultStyle()
+		rootStyle.Size = lengthSize(parentDim, parentDim)
+		rootStyle.AlignItems = AlignItemsFlexStart
+		root := tree.NewNode(rootStyle, child)
+		mustCompute(t, tree, root, definiteAvailable(parentDim, parentDim), Options{RoundingScale: 1})
+
+		geom := mustPhysicalGeometry(t, tree, child)
+		if geom.ScrollMax.X < 1 || geom.ScrollMax.Y < 1 {
+			t.Fatalf("MaxSize-truncated overflow was lost: ScrollMax=%+v geom=%+v", geom.ScrollMax, geom)
+		}
+	})
+}
+
+type matrixSizingLeaf struct {
+	sizing  LeafSizing
+	measure func(Size[float32], Size[AvailableSpace]) Size[float32]
+}
+
+func (l *matrixSizingLeaf) Sizing() LeafSizing { return l.sizing }
+func (l *matrixSizingLeaf) Measure(known Size[float32], available Size[AvailableSpace]) Size[float32] {
+	return l.measure(known, available)
+}
+func (*matrixSizingLeaf) Baselines(Size[float32]) LeafBaselines { return LeafBaselines{} }
+
+func TestPhysGeometryLeafAgreementMatrix(t *testing.T) {
+	exact := func(v float32) float32 { return v }
+	plusULP := func(v float32) float32 { return math.Nextafter32(v, float32(math.Inf(1))) }
+
+	t.Run("content_box_border_gutter_padding_aspect_minmax", func(t *testing.T) {
+		type variant struct {
+			name   string
+			style  func(Direction) Style
+			avail  Size[AvailableSpace]
+			checkY bool
+		}
+		variants := []variant{
+			{
+				name: "content_box_with_border_gutter_padding",
+				style: func(dir Direction) Style {
+					s := DefaultStyle()
+					s.Direction = dir
+					s.BoxSizing = ContentBox
+					s.Size = lengthSize(16.07, 16.07)
+					s.Border = edges(Length(1))
+					s.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(65.69969),
+						Top: Percent(33.3), Bottom: Percent(65.69969),
+					}
+					s.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					s.ScrollbarWidth = 15
+					return s
+				},
+				avail:  definiteAvailable(1607, 1607),
+				checkY: true,
+			},
+			{
+				name: "border_gutter_padding_border_box",
+				style: func(dir Direction) Style {
+					s := DefaultStyle()
+					s.Direction = dir
+					s.Size = lengthSize(1607, 1607)
+					s.Border = edges(Length(1))
+					s.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(64.5),
+						Top: Percent(33.3), Bottom: Percent(64.5),
+					}
+					s.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					s.ScrollbarWidth = 15
+					return s
+				},
+				avail:  definiteAvailable(1607, 1607),
+				checkY: true,
+			},
+			{
+				name: "aspect_ratio",
+				style: func(dir Direction) Style {
+					s := DefaultStyle()
+					s.Direction = dir
+					s.Size = Size[Dimension]{Width: Length(1607), Height: Auto()}
+					s.AspectRatio = 1
+					s.Border = edges(Length(1))
+					s.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(64.5),
+						Top: Percent(33.3), Bottom: Percent(64.5),
+					}
+					s.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					s.ScrollbarWidth = 15
+					return s
+				},
+				avail:  definiteAvailable(1607, 1607),
+				checkY: true,
+			},
+			{
+				name: "min_size_clamp",
+				style: func(dir Direction) Style {
+					s := DefaultStyle()
+					s.Direction = dir
+					s.Size = lengthSize(100, 100)
+					s.MinSize = lengthSize(1607, 1607)
+					s.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(65.69969),
+						Top: Percent(33.3), Bottom: Percent(65.69969),
+					}
+					s.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					return s
+				},
+				avail:  definiteAvailable(1607, 1607),
+				checkY: true,
+			},
+			{
+				name: "max_size_clamp",
+				style: func(dir Direction) Style {
+					s := DefaultStyle()
+					s.Direction = dir
+					s.Size = lengthSize(2000, 2000)
+					s.MaxSize = lengthSize(1607, 1607)
+					s.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(65.69969),
+						Top: Percent(33.3), Bottom: Percent(65.69969),
+					}
+					s.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					return s
+				},
+				avail:  definiteAvailable(1607, 1607),
+				checkY: true,
+			},
+		}
+		for _, v := range variants {
+			for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+				for _, scale := range []float32{1, 1.25} {
+					t.Run(fmt.Sprintf("%s/dir=%v/scale=%v", v.name, dir, scale), func(t *testing.T) {
+						opts := Options{RoundingScale: scale}
+
+						tree := NewTree()
+						root := tree.NewLeaf(v.style(dir), echoAvailable(exact))
+						mustCompute(t, tree, root, v.avail, opts)
+						assertZeroPhysicalScroll(t, tree, root)
+
+						overTree := NewTree()
+						overRoot := overTree.NewLeaf(v.style(dir), echoAvailable(plusULP))
+						mustCompute(t, overTree, overRoot, v.avail, opts)
+						geom := mustPhysicalGeometry(t, overTree, overRoot)
+						if geom.ScrollMax.X < 1 || (v.checkY && geom.ScrollMax.Y < 1) {
+							t.Fatalf("+1 ULP_f32 overflow was lost: ScrollMax=%+v geom=%+v", geom.ScrollMax, geom)
+						}
+					})
+				}
+			}
+		}
+	})
+
+	t.Run("sizing_leaf_height_for_width_and_constant", func(t *testing.T) {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			// Compute the exact logical content span for the midpoint box so
+			// LeafSizingConstant can target exact-fit and +1 ULP_f32.
+			style := midpointPaddedStyle(1607, 33.3, 65.69969, dir)
+			padding := resolveRectOrZero(style.Padding, some(1607), 1)
+			exactSpan := float32(newAxisFrame(1607, line[float64]{}, line[float64]{}, horizontalEdges(padding)).contentSpan())
+
+			for _, sizing := range []LeafSizing{LeafSizingHeightForWidth, LeafSizingConstant} {
+				t.Run(fmt.Sprintf("sizing=%v/dir=%v", sizing, dir), func(t *testing.T) {
+					makeLeaf := func(bump func(float32) float32) Leaf {
+						return &matrixSizingLeaf{
+							sizing: sizing,
+							measure: func(_ Size[float32], available Size[AvailableSpace]) Size[float32] {
+								w := exactSpan
+								if sizing == LeafSizingHeightForWidth && available.Width.Kind == AvailableDefinite {
+									w = available.Width.Value
+								}
+								return Size[float32]{Width: bump(w), Height: bump(exactSpan)}
+							},
+						}
+					}
+					tree := NewTree()
+					root := tree.NewLeaf(style, makeLeaf(exact))
+					mustCompute(t, tree, root, definiteAvailable(1607, 1607), Options{RoundingScale: 1})
+					assertZeroPhysicalScroll(t, tree, root)
+
+					overTree := NewTree()
+					overRoot := overTree.NewLeaf(style, makeLeaf(plusULP))
+					mustCompute(t, overTree, overRoot, definiteAvailable(1607, 1607), Options{RoundingScale: 1})
+					geom := mustPhysicalGeometry(t, overTree, overRoot)
+					if geom.ScrollMax.X < 1 || geom.ScrollMax.Y < 1 {
+						t.Fatalf("sizing=%v +1 ULP_f32 overflow was lost: ScrollMax=%+v", sizing, geom.ScrollMax)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("compute_size_measure_known_matches_perform_layout_available", func(t *testing.T) {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, scale := range []float32{1, 1.25} {
+				t.Run(fmt.Sprintf("dir=%v/scale=%v", dir, scale), func(t *testing.T) {
+					style := DefaultStyle()
+					style.Direction = dir
+					style.Border = edges(Length(1))
+					style.Padding = Rect[Dimension]{
+						Left: Percent(33.3), Right: Percent(64.5),
+						Top: Percent(33.3), Bottom: Percent(64.5),
+					}
+					style.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					style.ScrollbarWidth = 15
+
+					var gotKnownW, gotKnownH float32
+					var gotAvailW, gotAvailH float32
+					var sawKnownW, sawKnownH, sawAvail bool
+
+					leaf := MeasureFunc(func(known Size[float32], available Size[AvailableSpace]) Size[float32] {
+						if !math.IsNaN(float64(known.Width)) {
+							gotKnownW = known.Width
+							sawKnownW = true
+						}
+						if !math.IsNaN(float64(known.Height)) {
+							gotKnownH = known.Height
+							sawKnownH = true
+						}
+						if math.IsNaN(float64(known.Width)) && math.IsNaN(float64(known.Height)) &&
+							available.Width.Kind == AvailableDefinite && available.Height.Kind == AvailableDefinite {
+							gotAvailW = available.Width.Value
+							gotAvailH = available.Height.Value
+							sawAvail = true
+						}
+						return Size[float32]{Width: 10, Height: 10}
+					})
+
+					tree := NewTree()
+					id := tree.NewLeaf(style, leaf)
+					tree.activeRoundingScale = scale
+					effScale := tree.effScale()
+					dim := 1607 * effScale
+					parent := Size[optF64]{Width: some(dim), Height: some(dim)}
+
+					// ComputeSize with known Width only (Height is None -> must remain NaN!).
+					tree.computeLeafLayout(id, &tree.nodes[id], layoutInput{
+						runMode:         runModeComputeSize,
+						sizingMode:      sizingModeInherentSize,
+						axis:            requestedAxisVertical,
+						knownDimensions: Size[optF64]{Width: some(dim), Height: none},
+						parentSize:      parent,
+						availableSpace:  Size[availableSpace64]{Width: definite64(dim), Height: maxContent64()},
+					})
+					if !sawKnownW || sawKnownH {
+						t.Fatalf("known-width ComputeSize sawKnownW=%v sawKnownH=%v, want true/false", sawKnownW, sawKnownH)
+					}
+
+					// ComputeSize with known Height only (Width is None -> must remain NaN!).
+					sawKnownW = false
+					tree.computeLeafLayout(id, &tree.nodes[id], layoutInput{
+						runMode:         runModeComputeSize,
+						sizingMode:      sizingModeInherentSize,
+						axis:            requestedAxisHorizontal,
+						knownDimensions: Size[optF64]{Width: none, Height: some(dim)},
+						parentSize:      parent,
+						availableSpace:  Size[availableSpace64]{Width: maxContent64(), Height: definite64(dim)},
+					})
+					if sawKnownW || !sawKnownH {
+						t.Fatalf("known-height ComputeSize sawKnownW=%v sawKnownH=%v, want false/true", sawKnownW, sawKnownH)
+					}
+
+					// PerformLayout with definite available space on both axes.
+					tree.computeLeafLayout(id, &tree.nodes[id], layoutInput{
+						runMode:         runModePerformLayout,
+						sizingMode:      sizingModeInherentSize,
+						axis:            requestedAxisBoth,
+						knownDimensions: Size[optF64]{Width: some(dim), Height: some(dim)},
+						parentSize:      parent,
+						availableSpace:  Size[availableSpace64]{Width: definite64(dim), Height: definite64(dim)},
+					})
+					if !sawAvail {
+						t.Fatal("PerformLayout did not record definite available space")
+					}
+					if math.Float32bits(gotKnownW) != math.Float32bits(gotAvailW) {
+						t.Fatalf("ComputeSize known.Width = %g (0x%08x), want PerformLayout available.Width = %g (0x%08x)",
+							gotKnownW, math.Float32bits(gotKnownW), gotAvailW, math.Float32bits(gotAvailW))
+					}
+					if math.Float32bits(gotKnownH) != math.Float32bits(gotAvailH) {
+						t.Fatalf("ComputeSize known.Height = %g (0x%08x), want PerformLayout available.Height = %g (0x%08x)",
+							gotKnownH, math.Float32bits(gotKnownH), gotAvailH, math.Float32bits(gotAvailH))
+					}
+				})
+			}
+		}
+	})
 }

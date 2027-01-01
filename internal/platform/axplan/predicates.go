@@ -17,10 +17,8 @@ func HasAction(n *platform.AXNode, action string) bool {
 	return n != nil && action != "" && slices.Contains(n.Actions, action)
 }
 
-// SameActionTarget reports whether a and b still identify the same enabled
-// control target across asynchronous accessibility action dispatch (TOCTOU guard).
-func SameActionTarget(a, b *platform.AXNode) bool {
-	return a != nil && b != nil && !a.Disabled && !b.Disabled &&
+func sameActionIdentity(a, b *platform.AXNode) bool {
+	return a != nil && b != nil && a.Disabled == b.Disabled &&
 		a.ID == b.ID &&
 		a.Role == b.Role &&
 		a.ReadOnly == b.ReadOnly &&
@@ -31,6 +29,19 @@ func SameActionTarget(a, b *platform.AXNode) bool {
 		a.Multiline == b.Multiline &&
 		a.HighlightableSuggestion == b.HighlightableSuggestion &&
 		slices.Equal(a.Actions, b.Actions)
+}
+
+// SameActionTarget reports whether a and b still identify the same enabled
+// control target across asynchronous accessibility action dispatch (TOCTOU guard).
+func SameActionTarget(a, b *platform.AXNode) bool {
+	return sameActionIdentity(a, b) && !a.Disabled
+}
+
+// SameFocusTarget reports whether a and b still identify the same focusable
+// target across asynchronous accessibility focus dispatch (TOCTOU guard).
+// Semantically disabled nodes remain eligible when they still advertise "focus".
+func SameFocusTarget(a, b *platform.AXNode) bool {
+	return sameActionIdentity(a, b) && HasAction(a, "focus")
 }
 
 // IsInteractiveList reports whether a non-table list exposes interactive listbox

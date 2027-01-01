@@ -2090,3 +2090,57 @@ func TestMapperRelationExtraGuards(t *testing.T) {
 		t.Fatalf("nil host entry counted as resolved: %d", m.rel.lastResolved)
 	}
 }
+
+func TestMapperSemanticDisabledFocusAndTOCTOU(t *testing.T) {
+	semBtn := &platform.AXNode{ID: "sem", Role: "button", Label: "Sem", Disabled: true, Actions: []string{"focus", "press"}, Checked: -1}
+	physBtn := &platform.AXNode{ID: "phys", Role: "button", Label: "Phys", Disabled: true, Checked: -1}
+	root := windowTree(semBtn, physBtn)
+	var m mapper
+	up := m.update(root, nil)
+
+	semNode := nodeWithID(t, up, m.id("sem"))
+	if !semNode.disabled || !slices.Equal(semNode.actions, []action{actionFocus}) {
+		t.Fatalf("sem node = (disabled=%v actions=%v), want (true, [focus])", semNode.disabled, semNode.actions)
+	}
+	physNode := nodeWithID(t, up, m.id("phys"))
+	if !physNode.disabled || len(physNode.actions) != 0 {
+		t.Fatalf("phys node = (disabled=%v actions=%v), want (true, [])", physNode.disabled, physNode.actions)
+	}
+
+	snap := &actionSnapshot{root: root, last: semNode.id}
+	op, ok := m.action(actionRequest{target: semNode.id, action: actionFocus, snapshot: snap})
+	if !ok || op.name != "focus" {
+		t.Fatalf("sem focus action = (%+v, %v), want (focus, true)", op, ok)
+	}
+	if _, ok := m.action(actionRequest{target: semNode.id, action: actionClick, snapshot: snap}); ok {
+		t.Fatal("sem click action must be rejected")
+	}
+	if _, ok := m.action(actionRequest{target: physNode.id, action: actionFocus, snapshot: snap}); ok {
+		t.Fatal("phys focus action must be rejected")
+	}
+	if !m.liveAction(op, root, nil) {
+		t.Fatal("liveAction must accept unchanged semantically disabled focus target")
+	}
+
+	// Drift in any of the 9 fields or loss of focus action must reject.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*platform.AXNode)
+	}{
+		{"readOnly", func(n *platform.AXNode) { n.ReadOnly = true }},
+		{"busy", func(n *platform.AXNode) { n.Busy = true }},
+		{"modal", func(n *platform.AXNode) { n.Modal = true }},
+		{"lost_focus", func(n *platform.AXNode) { n.Actions = []string{"press"} }},
+	} {
+		drifted := *semBtn
+		drifted.Actions = slices.Clone(semBtn.Actions)
+		tc.mutate(&drifted)
+		driftedRoot := windowTree(&drifted, physBtn)
+		if m.liveAction(op, driftedRoot, nil) {
+			t.Errorf("liveAction unexpectedly accepted %s drift", tc.name)
+		}
+		if _, ok := m.action(actionRequest{target: semNode.id, action: actionFocus, snapshot: &actionSnapshot{root: driftedRoot, last: semNode.id}}); ok {
+			t.Errorf("action unexpectedly accepted %s drift", tc.name)
+		}
+	}
+}

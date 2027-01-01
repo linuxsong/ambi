@@ -809,3 +809,59 @@ func isGoroutineParkedInSubmit(stacks []byte) bool {
 	}
 	return false
 }
+
+func TestATSPISemanticDisabledFocusAndTOCTOU(t *testing.T) {
+	semBtn := &platform.AXNode{ID: "sem-f", Role: "button", Label: "Sem", Disabled: true, Actions: []string{"focus"}, Checked: -1}
+	physBtn := &platform.AXNode{ID: "phys-f", Role: "button", Label: "Phys", Disabled: true, Checked: -1}
+	if !isFocusableNode(semBtn) {
+		t.Fatal("semantically disabled focus node must be focusable")
+	}
+	if isFocusableNode(physBtn) {
+		t.Fatal("physically disabled node without focus action must not be focusable")
+	}
+
+	fp := captureFingerprint(semBtn)
+	if fp.matches(semBtn) {
+		t.Fatal("matches must reject Disabled node for non-focus actions")
+	}
+	if !fp.matchesFocus(semBtn) {
+		t.Fatal("matchesFocus must accept unchanged semantically disabled focus node")
+	}
+	lostFocus := *semBtn
+	lostFocus.Actions = nil
+	if fp.matchesFocus(&lostFocus) {
+		t.Fatal("matchesFocus must reject node that lost focus action")
+	}
+	flipped := *semBtn
+	flipped.Disabled = false
+	if fp.matchesFocus(&flipped) {
+		t.Fatal("matchesFocus must reject Disabled flip")
+	}
+
+	rec := &focusRecorder{}
+	mgr := newBusManager(busManagerConfig{onExternal: func() {}})
+	q := newEpochWriteQueue(1, 9)
+	a := &WindowAdapter{
+		mgr: mgr, winID: 1, winEpoch: 9, pubEpoch: 1, active: true, scale: 1,
+		handler: rec,
+		root:    &platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{semBtn}},
+	}
+	mgr.pubMu.Lock()
+	mgr.pubState = PubActive
+	mgr.allowedEpochs[9] = &epochBinding{winID: 1, winEpoch: 9, order: 1, queue: q}
+	mgr.pubMu.Unlock()
+	a.publishCurrentTree()
+	entry := a.byKey[nodeKey{hasRawID: true, rawID: "sem-f"}]
+	seq, slot, ok := q.reserve()
+	if !ok {
+		t.Fatal("reserve failed")
+	}
+	q.submit(seq, writeRequest{
+		kind: writeGrabFocus, pubEpoch: a.pubEpoch, winEpoch: a.winEpoch,
+		nodeID: entry.id, incarnation: entry.incarnation, actionNodeID: "sem-f", fp: fp,
+	})
+	a.drainWriteQueue(q)
+	if slot.result.status != outcomeTrue || !reflect.DeepEqual(rec.snapshot(), []string{"sem-f:focus"}) {
+		t.Fatalf("writeGrabFocus on sem-dis = (status=%v actions=%v), want (true, [sem-f:focus])", slot.result.status, rec.snapshot())
+	}
+}

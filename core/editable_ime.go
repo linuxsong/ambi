@@ -316,13 +316,26 @@ func (d *deferredIMECommitSel) matchesTarget(target *RenderNode) bool {
 	return ec != nil && d.nodeID == target.id && d.state == ec.state
 }
 
-// editableIsSecure is the single source of truth for whether an editable node
-// carries secure/password semantics (D4669 Q7).
-func editableIsSecure(n *RenderNode) bool {
-	if n == nil || n.cold == nil || n.cold.semantics == nil {
+// editableDeclaredSecure reports whether the current frame declaration marks n
+// as secure via either EditableTextSpec.Secure or Semantics.Secure(true).
+func editableDeclaredSecure(n *RenderNode) bool {
+	if n == nil || n.cold == nil {
 		return false
 	}
-	return n.cold.semantics.spec.secure
+	if n.cold.editable != nil && n.cold.editable.spec.Secure {
+		return true
+	}
+	return n.cold.semantics != nil && n.cold.semantics.spec.secure
+}
+
+// editableIsSecure reports the fail-closed protection identity of n (D4669 Q7).
+// Strengthening takes effect immediately upon reconcile; weakening remains
+// protected until the replacement frame commits.
+func editableIsSecure(n *RenderNode) bool {
+	if editableDeclaredSecure(n) {
+		return true
+	}
+	return n != nil && n.cold != nil && n.cold.editable != nil && n.cold.editable.publishedSecure
 }
 
 func editablePrivacyBlocked(n *RenderNode) bool {
@@ -2365,7 +2378,7 @@ func (w *Window) populateIMEQueryCache(
 	}
 	st := ec.buildTextStyle(scale, rtl, env)
 	if !multi {
-		proj, bm := projectSingleLine(queryDoc)
+		proj, bm := projectSingleLine(queryDoc, ec.obscured)
 		opt := text.LayoutOptions{
 			MaxWidth:            0,
 			Wrap:                false,

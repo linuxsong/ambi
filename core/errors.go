@@ -25,6 +25,8 @@ var (
 	ErrDataTooLarge = platform.ErrDataTooLarge
 	// ErrPermissionDenied is returned when the host denies access to a resource.
 	ErrPermissionDenied = errors.New("core: permission denied")
+
+	errSecureMultiLine = errors.New("core: EditableText cannot combine Secure with MultiLine")
 )
 
 const (

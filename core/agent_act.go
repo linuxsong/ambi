@@ -116,11 +116,18 @@ func nodeActivateCap(target *RenderNode) uint8 {
 	return interactActivateCap(target.cold.interact)
 }
 
-func actNodeCap(target *RenderNode, op agentActOp) uint8 {
+// actNodeCap also consults the published node: a weakened secure declaration
+// stays protected until the frame that carries it is published.
+func actNodeCap(tree *treeStore, targetKey string, target *RenderNode, op agentActOp) uint8 {
 	switch op {
 	case agentOpSetValue:
-		if target != nil && target.cold != nil && target.cold.semantics != nil && target.cold.semantics.spec.secure {
+		if editableIsSecure(target) {
 			return corebridge.AgentCapSensitive
+		}
+		if tree != nil && tree.sem.tree != nil && target != nil {
+			if sn, ok := tree.sem.tree.Find(targetKey); ok && sn.NodeID() == target.id && sn.Secure() {
+				return corebridge.AgentCapSensitive
+			}
 		}
 		return corebridge.AgentCapMutate
 	case agentOpActivate, agentOpToggle:
@@ -353,7 +360,7 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 			Message: "element " + req.Target + " is disabled or blocked",
 		}
 	}
-	needCap := actNodeCap(target, op)
+	needCap := actNodeCap(tree, req.Target, target, op)
 	if needCap > effCap {
 		return nil, &corebridge.AgentError{
 			Code:    corebridge.AgentErrDenied,

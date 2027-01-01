@@ -1184,13 +1184,20 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				}
 			}
 			dc.editable = &editableCold{
-				state:             sc.editable.state,
-				spec:              EditableTextSpec{LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder, Controlled: sc.editable.spec.Controlled},
+				state: sc.editable.state,
+				spec: EditableTextSpec{
+					LineLimits: sc.editable.spec.LineLimits, Placeholder: sc.editable.spec.Placeholder, Controlled: sc.editable.spec.Controlled,
+					Secure: sc.editable.spec.Secure, RevealText: sc.editable.spec.RevealText,
+				},
 				controlledTracked: sc.editable.controlledTracked,
 				controlledState:   sc.editable.controlledState,
 				lastControlled:    sc.editable.lastControlled,
 				proj:              sc.editable.proj,
 				strictBase:        sc.editable.strictBase,
+				declaredSecure:    sc.editable.declaredSecure,
+				publishedSecure:   sc.editable.publishedSecure,
+				obscured:          sc.editable.obscured,
+				secureGen:         sc.editable.secureGen,
 				fontSize:          sc.editable.fontSize,
 				lineHeight:        sc.editable.lineHeight,
 				weight:            sc.editable.weight,
@@ -4654,6 +4661,10 @@ func compareNodeEditable(path string, mn, rn *RenderNode) error {
 	if me.spec.Controlled != re.spec.Controlled || me.controlledTracked != re.controlledTracked || me.controlledState != re.controlledState ||
 		me.lastControlled != re.lastControlled || me.proj != re.proj || !strictFrameBaselineEqual(&me.strictBase, &re.strictBase) {
 		return mismatchf("%s controlled editable mismatch", path)
+	}
+	if me.spec.Secure != re.spec.Secure || me.spec.RevealText != re.spec.RevealText || me.declaredSecure != re.declaredSecure ||
+		me.publishedSecure != re.publishedSecure || me.obscured != re.obscured || me.secureGen != re.secureGen {
+		return mismatchf("%s secure editable mismatch", path)
 	}
 	if me.state != re.state ||
 		me.spec.LineLimits != re.spec.LineLimits ||

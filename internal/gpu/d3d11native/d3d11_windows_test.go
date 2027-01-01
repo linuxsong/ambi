@@ -134,6 +134,33 @@ func TestOpenFallbackFactory1AndMissingBlendableRejected(t *testing.T) {
 	}
 }
 
+func TestRGBA16FloatDisplayProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		support         uint32
+		render, display bool
+	}{
+		{"display_only", d3d11FmtSupDisplay, false, false},
+		{"offscreen", ^d3d11FmtSupDisplay, true, false},
+		{"both", ^uint32(0), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev, _ := openTestDevice(t, &testRuntimeHooks{
+				checkFormatSupport: func(dev uintptr, format uint32, support *uint32) uint32 {
+					if format == dxgiFormatR16G16B16A16Float {
+						*support = tc.support
+						return 0
+					}
+					return devCheckFormatSupport(dev, format, support)
+				},
+			})
+			if dev.supportsRGBA16Float != tc.render || dev.supportsRGBA16FloatDisplay != tc.display {
+				t.Fatalf("render=%v display=%v", dev.supportsRGBA16Float, dev.supportsRGBA16FloatDisplay)
+			}
+		})
+	}
+}
+
 func TestOpenAllowsMissingRGBA16Float(t *testing.T) {
 	dev, rep := openTestDevice(t, &testRuntimeHooks{
 		checkFormatSupport: func(d3dDev uintptr, format uint32, support *uint32) uint32 {
@@ -144,7 +171,7 @@ func TestOpenAllowsMissingRGBA16Float(t *testing.T) {
 			return hr
 		},
 	})
-	if dev.supportsRGBA16Float || formatProbeSupported(rep.FormatProbes, dxgiFormatR16G16B16A16Float) {
+	if dev.supportsRGBA16Float || formatProbe(rep.FormatProbes, dxgiFormatR16G16B16A16Float).OK {
 		t.Fatal("missing RGBA16Float was reported as supported")
 	}
 	format, bpp, ok := dxgiFormatFor(webgpu.TextureFormatRGBA16Float)
@@ -197,7 +224,7 @@ func TestOpenAllowsRGBA16FloatProbeEFailAndRejectsPipeline(t *testing.T) {
 			return devCheckFormatSupport(d3dDev, format, support)
 		},
 	})
-	if dev.supportsRGBA16Float || formatProbeSupported(rep.FormatProbes, dxgiFormatR16G16B16A16Float) {
+	if dev.supportsRGBA16Float || formatProbe(rep.FormatProbes, dxgiFormatR16G16B16A16Float).OK {
 		t.Fatal("E_FAIL RGBA16Float probe was reported as supported")
 	}
 	if pipeline := createQuadPipelineForFormat(t, dev, webgpu.TextureFormatRGBA16Float); pipeline != 0 || dev.Fault() != nil {

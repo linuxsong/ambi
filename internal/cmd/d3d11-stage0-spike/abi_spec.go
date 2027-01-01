@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 )
 
@@ -311,6 +312,87 @@ var expectedConstants = map[string]uint64{
 	"DXGI_ERROR_FRAME_STATISTICS_DISJOINT":               0x887A000B,
 }
 
+// These are SDK expectations for ADR-137, separate from the Stage 0 spike's
+// own COM calls and struct table. Only the MSVC oracle emits measured values.
+var displayColorSlots = map[string]int{
+	"IDXGIAdapter1.EnumOutputs":              7,
+	"IDXGIOutput6.GetDesc1":                  27,
+	"IDXGISwapChain3.CheckColorSpaceSupport": 37,
+	"IDXGISwapChain3.SetColorSpace1":         38,
+}
+
+var displayColorIIDs = map[string]string{
+	"IDXGIFactory1":   "770aae78-f26f-4dba-a829-253c83d1b387",
+	"IDXGIOutput":     "ae02eedb-c735-4690-8d52-5a8dc20213aa",
+	"IDXGIOutput6":    "068346e8-aaec-4b84-add7-137f513f77a1",
+	"IDXGISwapChain3": "94d99bdb-f1f8-4ab0-b236-7da0170edab1",
+}
+
+var displayColorStructs = map[string]structSnapshot{
+	"DXGI_OUTPUT_DESC1": {Size: 152, Offsets: map[string]int{
+		"Monitor": 88, "BitsPerColor": 96, "ColorSpace": 100,
+		"MinLuminance": 136, "MaxLuminance": 140, "MaxFullFrameLuminance": 144,
+	}},
+	"DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2": {Size: 36, Offsets: map[string]int{
+		"value": 20, "colorEncoding": 24, "bitsPerColorChannel": 28, "activeColorMode": 32,
+	}},
+	"DISPLAYCONFIG_SDR_WHITE_LEVEL": {Size: 24, Offsets: map[string]int{"SDRWhiteLevel": 20}},
+}
+
+var displayColorConstants = map[string]uint64{
+	"D3D11_FORMAT_SUPPORT_DISPLAY":                        0x80000,
+	"DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709":             0,
+	"DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709":             1,
+	"DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020":          12,
+	"DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT":    1,
+	"DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2": 15,
+	"DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR":               0,
+	"DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG":               1,
+	"DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR":               2,
+	"DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL":       11,
+}
+
+func hasOracleEntry[T any](snapshot, spec map[string]T) bool {
+	for name := range spec {
+		if _, ok := snapshot[name]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func validateDisplayColorABI(snap *abiOracleSnapshot) error {
+	// The pre-4C snapshot still covers the whole Stage 0 spike. Accept it
+	// only as a unit. The Windows consumers always require all active keys.
+	hasCOM := hasOracleEntry(snap.Slots, displayColorSlots) || hasOracleEntry(snap.IIDs, displayColorIIDs)
+	hasLayout := hasOracleEntry(snap.Structs, displayColorStructs) || hasOracleEntry(snap.Constants, displayColorConstants)
+	if !hasCOM && !hasLayout {
+		return nil
+	}
+	for name, want := range displayColorSlots {
+		if got, ok := snap.Slots[name]; !ok || got != want {
+			return fmt.Errorf("oracle slot %s missing or incorrect, want %d", name, want)
+		}
+	}
+	for name, want := range displayColorIIDs {
+		if got := snap.IIDs[name]; got != want {
+			return fmt.Errorf("oracle IID %s = %q, want %q", name, got, want)
+		}
+	}
+	for name, want := range displayColorStructs {
+		got := snap.Structs[name]
+		if got.Size != want.Size || !maps.Equal(got.Offsets, want.Offsets) {
+			return fmt.Errorf("oracle struct %s = %v, want %v", name, got, want)
+		}
+	}
+	for name, want := range displayColorConstants {
+		if got, ok := snap.Constants[name]; !ok || got != want {
+			return fmt.Errorf("oracle constant %s missing or incorrect, want %#x", name, want)
+		}
+	}
+	return nil
+}
+
 func loadEmbeddedABIOracleSnapshot() (*abiOracleSnapshot, error) {
 	raw, err := fs.ReadFile(embeddedABIOracleFS, abiOracleSnapshotPath)
 	if err != nil {
@@ -396,7 +478,7 @@ func validateABIOracleSnapshot(snap *abiOracleSnapshot, allowPending bool) error
 			return fmt.Errorf("oracle constant %s = %#x, want %#x", name, got, want)
 		}
 	}
-	return nil
+	return validateDisplayColorABI(snap)
 }
 
 func validateRequiredSlotHits(report *SpikeReport, requireDComp bool) error {

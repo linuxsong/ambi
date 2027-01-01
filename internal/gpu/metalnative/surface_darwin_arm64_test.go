@@ -1350,7 +1350,7 @@ func TestSurfaceEDRMappingFallbacks(t *testing.T) {
 			t.Errorf("toMetalSurfaceFormat(%v) = (%d, %d, %v), want (%d, %d, %v)", tc.format, mtlFmt, bpp, ok, tc.wantMtl, tc.wantBPP, tc.wantValid)
 		}
 	}
-	if isValidMetalSurfaceColorPair(webgpu.TextureFormatRGBA32Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+	if webgpu.IsValidSurfaceColorPair(webgpu.TextureFormatRGBA32Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
 		t.Fatal("RGBA32Float was accepted as a surface format")
 	}
 }

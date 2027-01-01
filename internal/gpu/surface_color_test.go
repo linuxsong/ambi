@@ -190,25 +190,22 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	}
 }
 
-func TestIsValidSurfaceColorPair(t *testing.T) {
-	for _, tc := range []struct {
-		format webgpu.TextureFormat
-		cs     webgpu.SurfaceColorSpace
-		want   bool
-	}{
-		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB, true},
-		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, true},
-		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB, true},
-		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, true},
-		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB, true},
-		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB, false},
-		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3, false},
-		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
-		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
-		{webgpu.TextureFormatRGBA32Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB, false},
-	} {
-		if got := isValidSurfaceColorPair(tc.format, tc.cs); got != tc.want {
-			t.Errorf("isValidSurfaceColorPair(%v, %v) = %v, want %v", tc.format, tc.cs, got, tc.want)
+func TestSurfaceConfigureColorScRGBRoundTrip(t *testing.T) {
+	c, d := recordingContext(t)
+	d.Strict = true
+	d.SurfaceFormats = []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA16Float}
+	d.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}
+	s := recordingSurface(t, c, 64, 48)
+	for _, i := range []int{1, 0} {
+		format, cs := d.SurfaceFormats[i], d.SurfaceColorSpaces[i]
+		if err := s.ConfigureColor(format, cs); err != nil {
+			t.Fatal(err)
+		}
+		if s.Format() != format || s.ColorSpace() != cs {
+			t.Fatalf("got %v/%v, want %v/%v", s.Format(), s.ColorSpace(), format, cs)
+		}
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatalf("render %v/%v: %v", format, cs, err)
 		}
 	}
 }

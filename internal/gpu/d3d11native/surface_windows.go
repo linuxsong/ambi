@@ -627,7 +627,6 @@ var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
 
 // ConfigureSurface retains the legacy sRGB entry point.
 func (d *Device) ConfigureSurface(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
-	cfg.ColorSpace = webgpu.SurfaceColorSpaceSRGB
 	_ = d.ConfigureSurfaceColor(h, cfg)
 }
 
@@ -679,9 +678,7 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 		scRGB := cfg.Format == webgpu.TextureFormatRGBA16Float
 		err := d.createSwapchainLocked(s, cfg, dxgiFmt, scRGB)
 		if scRGB && err != nil && !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
-			if !d.DeviceLost() && d.Fault() == nil {
-				s.scRGBUnsupported = true
-			}
+			d.latchScRGBUnsupportedLocked(s, cfg.Format)
 		}
 		return err
 	}
@@ -701,7 +698,7 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 	d.dropBundleRefLocked(s, b)
 	if !d.canConfigureLocked(s, nil, oldGen+1) {
 		s.outdated = true
-		return webgpu.ErrSurfaceConfigRecoveryFailed
+		return d.abortedConfigureErrLocked(s, b)
 	}
 	err = d.createSwapchainLocked(s, cfg, dxgiFmt, switching)
 	if err == nil || !switching {
@@ -711,21 +708,36 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 		return d.Fault()
 	}
 	if !d.canConfigureLocked(s, nil, oldGen+1) {
-		return webgpu.ErrSurfaceConfigRecoveryFailed
+		return d.abortedConfigureErrLocked(s, b)
 	}
 	if restoreErr := d.createSwapchainLocked(s, old, b.dxgiFormat, true); restoreErr != nil {
 		if d.DeviceLost() {
 			return d.Fault()
 		}
-		if cfg.Format == webgpu.TextureFormatRGBA16Float && d.Fault() == nil {
-			s.scRGBUnsupported = true
-		}
+		d.latchScRGBUnsupportedLocked(s, cfg.Format)
 		return fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, err, restoreErr)
 	}
-	if cfg.Format == webgpu.TextureFormatRGBA16Float && !d.DeviceLost() && d.Fault() == nil {
+	d.latchScRGBUnsupportedLocked(s, cfg.Format)
+	return err
+}
+
+func (d *Device) latchScRGBUnsupportedLocked(s *surfaceRes, format webgpu.TextureFormat) {
+	if format == webgpu.TextureFormatRGBA16Float && !d.DeviceLost() && d.Fault() == nil {
 		s.scRGBUnsupported = true
 	}
-	return err
+}
+
+func (d *Device) abortedConfigureErrLocked(s *surfaceRes, b *swapchainBundle) error {
+	if d.DeviceLost() || d.Fault() != nil {
+		return d.Fault()
+	}
+	if !d.canOperateLocked("ConfigureSurface") {
+		return errors.New("d3d11native: ConfigureSurface on closed device")
+	}
+	if b != nil && s.bundle == b && !s.released && !s.lost {
+		b.retiring = false
+	}
+	return webgpu.ErrSurfaceConfigRecoveryFailed
 }
 
 func (d *Device) canConfigureLocked(s *surfaceRes, b *swapchainBundle, gen uint64) bool {
@@ -745,7 +757,7 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 		d.dropBundleRefLocked(s, b)
 	}()
 	if !d.canConfigureLocked(s, b, myGen) {
-		return webgpu.ErrSurfaceConfigRejected
+		return d.abortedConfigureErrLocked(s, b)
 	}
 	// Strictly: unbind RTV/SRV -> release all b-owned backbuffers/views outside
 	// d.mu -> relock flush & recheck invariants -> unlock ResizeBuffers.
@@ -760,7 +772,7 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 		ctxFlush(d.d3dCtx)
 	}
 	if !d.canConfigureLocked(s, b, myGen) {
-		return webgpu.ErrSurfaceConfigRejected
+		return d.abortedConfigureErrLocked(s, b)
 	}
 	sc1, sc3 := b.swapChain1, b.swapChain3
 	d.mu.Unlock()
@@ -787,6 +799,12 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 		}
 		return d.Fault()
 	}
+	if d.DeviceLost() {
+		if s.bundle == b {
+			d.detachForRetireLocked(s)
+		}
+		return d.Fault()
+	}
 	if s.bundle != b {
 		// UnconfigureSurface or ReleaseSurface ran from a synchronous callback.
 		return webgpu.ErrSurfaceConfigRecoveryFailed
@@ -794,9 +812,7 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	if err != nil {
 		switch {
 		case switching:
-			if cfg.Format == webgpu.TextureFormatRGBA16Float {
-				s.scRGBUnsupported = true
-			}
+			d.latchScRGBUnsupportedLocked(s, cfg.Format)
 			if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
 				b.retiring = false
 				return err
@@ -872,6 +888,8 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 	switch {
 	case isDeviceLostHRESULT(hr):
 		d.recordHRFault(op, hr)
+		err = d.Fault()
+	case d.DeviceLost():
 		err = d.Fault()
 	case err == nil:
 		err = webgpu.ErrSurfaceConfigRecoveryFailed

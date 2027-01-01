@@ -224,6 +224,64 @@ func TestWin32DisplayConfigQueries(t *testing.T) {
 			t.Errorf("%s: friendly name = %q", tc.name, m.friendlyName)
 		}
 	}
+	for _, tc := range []struct {
+		name   string
+		modes  []uint32
+		whites []uint32
+		nits   float32
+	}{
+		{"HDR then SDR", []uint32{2, 0}, []uint32{2500, 0}, 200},
+		{"SDR then HDR", []uint32{0, 2}, []uint32{0, 2500}, 200},
+		{"same gamut white", []uint32{2, 2, 2, 2}, []uint32{0, 0, 2500, 0}, 200},
+	} {
+		t.Run("cloned "+tc.name, func(t *testing.T) {
+			meta := map[string]win32DisplayMeta{"A": {}}
+			for i, mode := range tc.modes {
+				mergeDisplayConfigPath(meta, path, func(buf []byte) bool {
+					switch binary.LittleEndian.Uint32(buf) {
+					case 1:
+						return copy(buf[20:], "A") > 0
+					case 2:
+						return true
+					case 15:
+						binary.LittleEndian.PutUint32(buf[32:], mode)
+						return true
+					case 11:
+						binary.LittleEndian.PutUint32(buf[20:], tc.whites[i])
+						return true
+					}
+					return false
+				})
+			}
+			got := meta["A"]
+			if !got.hdr || got.colorGamut != platform.ColorGamutRec2020 || got.sdrWhiteNits != tc.nits {
+				t.Fatalf("cloned targets = %+v, want HDR Rec2020 white=%g", got, tc.nits)
+			}
+		})
+	}
+}
+
+func TestWin32MergeDXGIOutputColor(t *testing.T) {
+	g2084 := dxgiOutputColorInfo{colorSpace: dxgiColorSpaceRGBFullG2084NoneP2020, maxLuminance: 800}
+	for _, tc := range []struct {
+		name             string
+		prev, next, want dxgiOutputColorInfo
+		hasPrev          bool
+	}{
+		{name: "initial", next: g2084, want: g2084},
+		{name: "keep G2084", prev: g2084, hasPrev: true, next: dxgiOutputColorInfo{1, 2000}, want: g2084},
+		{name: "prefer G2084", prev: dxgiOutputColorInfo{1, 2000}, hasPrev: true, next: g2084, want: g2084},
+		{name: "higher luminance", prev: g2084, hasPrev: true, next: dxgiOutputColorInfo{12, 1000}, want: dxgiOutputColorInfo{12, 1000}},
+		{name: "keep higher luminance", prev: g2084, hasPrev: true, next: dxgiOutputColorInfo{12, 400}, want: g2084},
+		{name: "replace invalid luminance", prev: dxgiOutputColorInfo{12, float32(math.Inf(1))}, hasPrev: true, next: g2084, want: g2084},
+		{name: "reject invalid luminance", prev: g2084, hasPrev: true, next: dxgiOutputColorInfo{12, float32(math.NaN())}, want: g2084},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeDXGIOutputColor(tc.prev, tc.hasPrev, tc.next); got != tc.want {
+				t.Fatalf("mergeDXGIOutputColor(%+v, %v, %+v) = %+v, want %+v", tc.prev, tc.hasPrev, tc.next, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestWin32LazyHDRProjection(t *testing.T) {

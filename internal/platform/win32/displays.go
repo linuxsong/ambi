@@ -61,7 +61,7 @@ func mergeDisplayConfigPath(meta map[string]win32DisplayMeta, path displayConfig
 		nits = resolveWin32SDRWhiteNits(binary.LittleEndian.Uint32(white[displayConfigValueOffset:]))
 	}
 	// Multiple cloned targets can share one GDI source. Keep the widest active mode.
-	if gamut > entry.colorGamut {
+	if gamut > entry.colorGamut || (gamut == entry.colorGamut && entry.sdrWhiteNits == 0 && nits > 0) {
 		entry.hdr, entry.colorGamut, entry.sdrWhiteNits = hdr, gamut, nits
 	}
 	meta[gdi] = entry
@@ -116,6 +116,24 @@ func resolveWin32SDRWhiteNits(raw uint32) float32 {
 type dxgiOutputColorInfo struct {
 	colorSpace   uint32
 	maxLuminance float32
+}
+
+func mergeDXGIOutputColor(prev dxgiOutputColorInfo, hasPrev bool, next dxgiOutputColorInfo) dxgiOutputColorInfo {
+	if !hasPrev {
+		return next
+	}
+	prevG2084 := prev.colorSpace == dxgiColorSpaceRGBFullG2084NoneP2020
+	nextG2084 := next.colorSpace == dxgiColorSpaceRGBFullG2084NoneP2020
+	if prevG2084 != nextG2084 {
+		if nextG2084 {
+			return next
+		}
+		return prev
+	}
+	if isFinitePos32(next.maxLuminance) && (!isFinitePos32(prev.maxLuminance) || next.maxLuminance > prev.maxLuminance) {
+		return next
+	}
+	return prev
 }
 
 func resolveWin32HDRHeadroom(ccdHDR bool, output dxgiOutputColorInfo, sdrWhiteNits float32) float32 {

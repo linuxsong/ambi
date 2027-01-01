@@ -352,23 +352,7 @@ var displayColorConstants = map[string]uint64{
 	"DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL":       11,
 }
 
-func hasOracleEntry[T any](snapshot, spec map[string]T) bool {
-	for name := range spec {
-		if _, ok := snapshot[name]; ok {
-			return true
-		}
-	}
-	return false
-}
-
 func validateDisplayColorABI(snap *abiOracleSnapshot) error {
-	// The pre-4C snapshot still covers the whole Stage 0 spike. Accept it
-	// only as a unit. The Windows consumers always require all active keys.
-	hasCOM := hasOracleEntry(snap.Slots, displayColorSlots) || hasOracleEntry(snap.IIDs, displayColorIIDs)
-	hasLayout := hasOracleEntry(snap.Structs, displayColorStructs) || hasOracleEntry(snap.Constants, displayColorConstants)
-	if !hasCOM && !hasLayout {
-		return nil
-	}
 	for name, want := range displayColorSlots {
 		if got, ok := snap.Slots[name]; !ok || got != want {
 			return fmt.Errorf("oracle slot %s missing or incorrect, want %d", name, want)

@@ -2291,6 +2291,27 @@ func (r *colorSurfaceRig) checkCapabilities(t *testing.T, scRGB bool) {
 	}
 }
 
+func TestD3D11SurfaceConfigureSurfaceColorParity(t *testing.T) {
+	r := newColorSurfaceRig(t)
+	hdr := scRGBConfig()
+	r.dev.ConfigureSurface(r.h, hdr)
+	b := r.s.bundle
+	if r.dev.Fault() != nil || b == nil || b.format != hdr.Format || b.colorSpace != hdr.ColorSpace {
+		t.Fatalf("ConfigureSurface scRGB: fault=%v bundle=%+v", r.dev.Fault(), b)
+	}
+	unsupported := defaultSurfaceCfg(64, 64)
+	unsupported.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+	r.dev.ConfigureSurface(r.h, unsupported)
+	if r.s.bundle != b || b.format != hdr.Format || b.colorSpace != hdr.ColorSpace {
+		t.Fatalf("DisplayP3 changed the live surface: %+v", b)
+	}
+	sdr := defaultSurfaceCfg(64, 64)
+	r.dev.ConfigureSurface(r.h, sdr)
+	if r.dev.Fault() != nil || r.s.bundle != b || b.format != sdr.Format || b.colorSpace != webgpu.SurfaceColorSpaceSRGB {
+		t.Fatalf("zero-value color space: fault=%v bundle=%+v", r.dev.Fault(), b)
+	}
+}
+
 func TestD3D11SurfaceColorPrecheck(t *testing.T) {
 	r := newColorSurfaceRig(t)
 	r.checkCapabilities(t, true)
@@ -2456,6 +2477,80 @@ func TestD3D11SurfaceColorRestoreScRGB(t *testing.T) {
 	}
 }
 
+func TestD3D11SurfaceColorResizeAbortReturnsRecoveryOrDeviceLost(t *testing.T) {
+	t.Run("unconfigure", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		if _, st := r.dev.CurrentTexture(r.h); st != webgpu.SurfaceStatusOptimal {
+			t.Fatal(st)
+		}
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			if kind == "tex" {
+				r.onReleaseCOM = nil
+				r.dev.UnconfigureSurface(r.h)
+			}
+		}
+		cfg := defaultSurfaceCfg(96, 64)
+		err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+		if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || r.dev.Fault() != nil || r.s.bundle != nil {
+			t.Fatalf("unconfigure abort: err=%v fault=%v surface=%+v", err, r.dev.Fault(), r.s)
+		}
+	})
+	t.Run("device_lost", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		if _, st := r.dev.CurrentTexture(r.h); st != webgpu.SurfaceStatusOptimal {
+			t.Fatal(st)
+		}
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			if kind == "tex" {
+				r.onReleaseCOM = nil
+				r.dev.LoseDevice()
+			}
+		}
+		cfg := defaultSurfaceCfg(96, 64)
+		err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+		if r.dev.Fault() == nil || !errors.Is(err, r.dev.Fault()) {
+			t.Fatalf("device-lost abort: err=%v fault=%v", err, r.dev.Fault())
+		}
+	})
+	t.Run("reentrant_configure", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		if _, st := r.dev.CurrentTexture(r.h); st != webgpu.SurfaceStatusOptimal {
+			t.Fatal(st)
+		}
+		b := r.s.bundle
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			if kind == "tex" {
+				r.onReleaseCOM = nil
+				_ = r.dev.ConfigureSurfaceColor(r.h, defaultSurfaceCfg(80, 64))
+			}
+		}
+		cfg := defaultSurfaceCfg(96, 64)
+		err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+		if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || r.dev.Fault() != nil || r.s.bundle != b || b.retiring {
+			t.Fatalf("reentrant abort: err=%v fault=%v bundle=%+v surface=%+v", err, r.dev.Fault(), b, r.s)
+		}
+	})
+	t.Run("usage_rebuild_device_lost", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			if kind == "sc1" {
+				r.onReleaseCOM = nil
+				r.dev.LoseDevice()
+			}
+		}
+		cfg := defaultSurfaceCfg(64, 64)
+		cfg.Usage = webgpu.TextureUsageRenderAttachment
+		err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+		if r.dev.Fault() == nil || !errors.Is(err, r.dev.Fault()) || !r.s.outdated {
+			t.Fatalf("usage-rebuild abort: err=%v fault=%v surface=%+v", err, r.dev.Fault(), r.s)
+		}
+	})
+}
+
 func TestD3D11SurfaceColorDeviceLostPriority(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -2512,6 +2607,77 @@ func TestD3D11SurfaceColorDeviceLostPriority(t *testing.T) {
 			r.assertZeroLeaks(t)
 		})
 	}
+
+	assertLost := func(t *testing.T, r *colorSurfaceRig, err error) {
+		t.Helper()
+		fault := r.dev.Fault()
+		if fault == nil || !errors.Is(err, fault) || !r.dev.DeviceLost() {
+			t.Fatalf("device loss returned the wrong error: err=%v fault=%v", err, fault)
+		}
+		if stage, ok := webgpu.StageOf(fault); !ok || stage != webgpu.StageDeviceLost {
+			t.Fatalf("Fault stage = (%v, %v), want StageDeviceLost", stage, ok)
+		}
+		if r.s.scRGBUnsupported || r.s.dxgiInFlight || r.s.retiringBundles != 0 {
+			t.Fatalf("device-loss cleanup: %+v", r.s)
+		}
+		r.assertZeroLeaks(t)
+	}
+	t.Run("async_check_color_space", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		check := r.dev.hooks.checkColorSpaceSupport
+		r.dev.hooks.checkColorSpaceSupport = func(sc uintptr, cs uint32, flags *uint32) uint32 {
+			_ = check(sc, cs, flags)
+			r.dev.LoseDevice()
+			*flags = 0
+			return 0
+		}
+		err := r.dev.ConfigureSurfaceColor(r.h, scRGBConfig())
+		assertLost(t, r, err)
+	})
+	t.Run("async_set_color_space", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		set := r.dev.hooks.setColorSpace1
+		r.dev.hooks.setColorSpace1 = func(sc uintptr, cs uint32) uint32 {
+			if cs == dxgiColorSpaceRGBFullG10NoneP709 {
+				r.dev.LoseDevice()
+				return 0x80004005 // E_FAIL
+			}
+			return set(sc, cs)
+		}
+		err := r.dev.ConfigureSurfaceColor(r.h, scRGBConfig())
+		assertLost(t, r, err)
+	})
+	for _, tc := range []struct {
+		name string
+		cfg  webgpu.SurfaceConfiguration
+	}{{"sRGB", defaultSurfaceCfg(64, 64)}, {"scRGB", scRGBConfig()}} {
+		t.Run("qi_device_removed_"+tc.name, func(t *testing.T) {
+			r := newColorSurfaceRig(t)
+			r.fail = []string{"QI"}
+			r.failHR = map[string]uint32{"QI": dxgiErrorDeviceRemoved}
+			err := r.dev.ConfigureSurfaceColor(r.h, tc.cfg)
+			assertLost(t, r, err)
+		})
+	}
+	t.Run("live_rollback_device_removed", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		r.fail = []string{"set G10", "resize BGRA"}
+		r.failHR = map[string]uint32{"resize BGRA": dxgiErrorDeviceRemoved}
+		err := r.dev.ConfigureSurfaceColor(r.h, scRGBConfig())
+		assertLost(t, r, err)
+	})
+	t.Run("usage_rebuild_rollback_device_removed", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		r.fail = []string{"set G10", "create BGRA"}
+		r.failHR = map[string]uint32{"create BGRA": dxgiErrorDeviceRemoved}
+		cfg := scRGBConfig()
+		cfg.Usage = webgpu.TextureUsageRenderAttachment
+		err := r.dev.ConfigureSurfaceColor(r.h, cfg)
+		assertLost(t, r, err)
+	})
 }
 
 func TestD3D11SurfaceColorRebuildRollback(t *testing.T) {

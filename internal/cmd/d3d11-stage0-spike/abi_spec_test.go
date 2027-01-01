@@ -99,6 +99,9 @@ func TestABIOracleSnapshot(t *testing.T) {
 
 func TestDisplayColorABIRequiresCompleteProbeSet(t *testing.T) {
 	// Exercise the additive checks independently of MSVC snapshot provenance.
+	if err := validateDisplayColorABI(&abiOracleSnapshot{}); err == nil {
+		t.Fatal("accepted an empty display color snapshot")
+	}
 	snap := abiOracleSnapshot{
 		Slots: displayColorSlots, IIDs: displayColorIIDs,
 		Structs: displayColorStructs, Constants: maps.Clone(displayColorConstants),

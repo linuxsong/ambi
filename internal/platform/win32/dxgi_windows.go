@@ -82,5 +82,6 @@ func queryDXGIOutputColor(output comObject, outputs map[uintptr]dxgiOutputColorI
 	if failed(output6.call(dxgiOutput6GetDesc1, uintptr(unsafe.Pointer(desc)))) || desc.monitor == 0 {
 		return
 	}
-	outputs[desc.monitor] = dxgiOutputColorInfo{desc.colorSpace, desc.maxLuminance}
+	prev, ok := outputs[desc.monitor]
+	outputs[desc.monitor] = mergeDXGIOutputColor(prev, ok, dxgiOutputColorInfo{desc.colorSpace, desc.maxLuminance})
 }

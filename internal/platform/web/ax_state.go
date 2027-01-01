@@ -828,21 +828,22 @@ func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
 	role, roleDesc, listElevated, tableElevated := resolveWebARIARole(n, nc.ctx, nc.isDataList, nc.isWrapper, nc.tableElevated)
 	readOnly := axplan.IsDerivedReadOnly(n)
 	spec := axRenderSpec{
-		role:               role,
-		tag:                "div",
-		scroller:           n.Scroller && role != "none",
-		proxyActiveDescID:  nc.proxyActiveDescID,
-		winX:               nc.winX,
-		winY:               nc.winY,
-		w:                  nc.w,
-		h:                  nc.h,
-		isModal:            n.Modal && role != "none",
-		isFocused:          (n.Focused || nc.proxyFocused) && role != "none",
-		disabled:           n.Disabled,
-		canSetValue:        role != "none" && axplan.CanAXSetValue(n),
-		textBridgeEligible: role != "none" && axplan.IsTextFieldLike(n) && !n.Secure && !n.Disabled && !readOnly,
-		focusProxyID:       nc.focusProxyID,
-		attrs:              make(map[string]string),
+		role:              role,
+		tag:               "div",
+		scroller:          n.Scroller && role != "none",
+		proxyActiveDescID: nc.proxyActiveDescID,
+		winX:              nc.winX,
+		winY:              nc.winY,
+		w:                 nc.w,
+		h:                 nc.h,
+		isModal:           n.Modal && role != "none",
+		isFocused:         (n.Focused || nc.proxyFocused) && role != "none",
+		disabled:          n.Disabled,
+		canSetValue:       role != "none" && axplan.CanAXSetValue(n),
+		textBridgeEligible: role != "none" && axplan.IsTextFieldLike(n) && !n.Secure &&
+			((!n.Disabled && !readOnly) || (n.Disabled && axplan.HasAction(n, "focus") && !n.ReadOnly && !n.Busy)),
+		focusProxyID: nc.focusProxyID,
+		attrs:        make(map[string]string),
 	}
 	spec.actionFP = makeActionFP(n, role, tableElevated, listElevated, readOnly, nc.focusProxyID, nc.hasChildren)
 

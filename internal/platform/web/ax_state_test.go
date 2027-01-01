@@ -1509,3 +1509,70 @@ func TestAXSemanticDisabledFocusAndProxyMatrix(t *testing.T) {
 		t.Fatal("physically disabled table and proxy AXActionFocus must be rejected")
 	}
 }
+
+func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
+	tests := []struct {
+		name         string
+		node         platform.AXNode
+		wantEligible bool
+	}{
+		{
+			name: "semantic_disabled_focusable",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Actions: []string{"focus"},
+			},
+			wantEligible: true,
+		},
+		{
+			name: "semantic_disabled_without_focus",
+			node: platform.AXNode{Role: "textfield", Disabled: true},
+		},
+		{
+			name: "semantic_disabled_explicit_read_only",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, ReadOnly: true, Actions: []string{"focus"},
+			},
+		},
+		{
+			name: "semantic_disabled_busy",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Busy: true, Actions: []string{"focus"},
+			},
+		},
+		{
+			name: "semantic_disabled_secure",
+			node: platform.AXNode{
+				Role: "textfield", Disabled: true, Secure: true, Actions: []string{"focus"},
+			},
+		},
+		{
+			name: "enabled_derived_read_only",
+			node: platform.AXNode{Role: "textfield", Actions: []string{"focus"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			n := tc.node
+			n.ID = "field"
+			st := newActiveAXState()
+			patch, ok, overflow := st.sync(&n)
+			if !ok || overflow {
+				t.Fatalf("sync failed: ok=%t overflow=%t", ok, overflow)
+			}
+			u, found := upsertBySemID(st, patch, "field")
+			if !found {
+				t.Fatal("field upsert missing")
+			}
+			entry := st.bySemanticID["field"]
+			if entry.textBridgeEligible != tc.wantEligible {
+				t.Fatalf("textBridgeEligible = %t, want %t", entry.textBridgeEligible, tc.wantEligible)
+			}
+			if tc.wantEligible {
+				if u.attrs["aria-disabled"] != "true" || !u.focusable || entry.canSetValue {
+					t.Fatalf("semantic-disabled focusable field lost state: %+v", u)
+				}
+			}
+		})
+	}
+}

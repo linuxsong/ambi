@@ -2334,8 +2334,9 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 		p.Post(func() {
 			tf1 := &platform.AXNode{ID: "tf1", Role: "textfield", Value: "v1", Focused: true, Actions: []string{"set_value"}}
 			tf2 := &platform.AXNode{ID: "tf2", Role: "textfield", Value: "v2", Actions: []string{"set_value"}}
+			semDis := &platform.AXNode{ID: "sem-dis", Role: "textfield", Disabled: true, Actions: []string{"focus"}}
 			ro := &platform.AXNode{ID: "ro", Role: "textfield", ReadOnly: true, Value: "ro"}
-			dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true, Children: []*platform.AXNode{tf2}}
+			dlg := &platform.AXNode{ID: "dlg", Role: "dialog", Modal: true, Children: []*platform.AXNode{tf2, semDis}}
 			root := &platform.AXNode{ID: "root", Role: "window", Children: []*platform.AXNode{tf1, ro, dlg}}
 			w.SetAccessibility(root)
 
@@ -2357,6 +2358,11 @@ func TestWindowTextBridgeAXLinkLightweightPatchAndTerminalClear(t *testing.T) {
 			if got := ww.resolveTextBridgeNodeID(textModeSecure); got != 0 {
 				t.Fatalf("secure mode should resolve to 0, got %d", got)
 			}
+			ww.text.fieldID = "sem-dis"
+			if got := ww.resolveTextBridgeNodeID(textModeIME); got == 0 {
+				t.Fatal("semantic-disabled focusable field should resolve to nonzero nodeID")
+			}
+			ww.text.fieldID = "tf2"
 			if idBefore = ww.resolveTextBridgeNodeID(textModeIME); idBefore == 0 {
 				t.Fatal("modal-allowed tf2 should resolve to nonzero nodeID")
 			}

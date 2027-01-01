@@ -303,6 +303,12 @@ func (e *CheckboxElement) Element() core.Element {
 		boxStyle:  e.boxStyle,
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
+		// Work on a per-build copy: the effective state derived from the Field
+		// environment must never leak into the frozen props captured by closures.
+		p := p
+		fc := ReadFieldContext(cx)
+		p.readOnly = fieldReadOnly(cx, p.readOnly)
+		p.invalid = p.invalid || fc.Invalid
 		th := cx.Theme()
 		m := resolveControlMetrics(th, cx.ControlSize(), cx.TextScale())
 
@@ -358,6 +364,7 @@ func (e *CheckboxElement) Element() core.Element {
 		} else if p.text != "" {
 			sem.Label(p.text)
 		}
+		fc.ApplyTo(sem, p.hasLabel || p.text != "")
 		return core.WithSemantics(sem.Build(), d)
 	})
 	return applyShellIdentity(el, p.common.ident)

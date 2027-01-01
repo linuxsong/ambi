@@ -2425,13 +2425,13 @@ func TestOverlayFocusPlanOracleFrozenInputsAndLiveIsolation(t *testing.T) {
 		}
 		return true
 	}
-	if !mainTree.verifyHasFocusInput || !refTree.verifyHasFocusInput {
-		t.Fatal("window focus input was not frozen on both trees")
+	if mainTree.verifyHasFocusInput || !refTree.verifyHasFocusInput {
+		t.Fatal("window focus input was not frozen exclusively on the reference tree")
 	}
 	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err != nil {
 		t.Fatalf("equal frozen plans mismatch: %v", err)
 	}
-	refTree.verifyFocusInput.startVisible = !mainTree.verifyMainFocusInput.startVisible
+	refTree.verifyFocusInput.startVisible = !refTree.verifyMainFocusInput.startVisible
 	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err == nil {
 		t.Fatal("tampered frozen reference input did not produce mismatch")
 	}
@@ -2441,12 +2441,34 @@ func TestOverlayFocusPlanOracleFrozenInputsAndLiveIsolation(t *testing.T) {
 
 	mainTree.verifyHasFocusInput = true
 	refTree.verifyHasFocusInput = false
-	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err == nil {
-		t.Fatal("focus input presence mismatch was accepted")
-	}
-	mainTree.verifyHasFocusInput = false
 	if err := compareFocusSettlementPlans(mainTree, refTree, refTree.verifyMainToRef); err != nil {
-		t.Fatalf("missing focus baselines should skip comparison: %v", err)
+		t.Fatalf("missing reference focus baseline should skip comparison: %v", err)
+	}
+}
+
+func TestOverlayFocusPlanOracleCloneEmptyRovingScopesIsolation(t *testing.T) {
+	for _, sourceFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "destination first", true: "source first"}[sourceFirst], func(t *testing.T) {
+			source := preFrameFocusSnapshot{rovingScopes: make([]prevRovingScope, 0, 1)}
+			cloned := clonePreFrameFocusSnapshot(source)
+			appendSource := func() {
+				source.rovingScopes = append(source.rovingScopes, prevRovingScope{groupID: 1})
+			}
+			appendCloned := func() {
+				cloned.rovingScopes = append(cloned.rovingScopes, prevRovingScope{groupID: 2})
+			}
+			if sourceFirst {
+				appendSource()
+				appendCloned()
+			} else {
+				appendCloned()
+				appendSource()
+			}
+			if len(source.rovingScopes) != 1 || source.rovingScopes[0].groupID != 1 ||
+				len(cloned.rovingScopes) != 1 || cloned.rovingScopes[0].groupID != 2 {
+				t.Fatalf("empty roving scopes share backing storage: source=%+v cloned=%+v", source.rovingScopes, cloned.rovingScopes)
+			}
+		})
 	}
 }
 
@@ -2485,9 +2507,11 @@ func TestOverlayFocusPlanOraclePlacedOrderValidation(t *testing.T) {
 	}{
 		{name: "missing", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder = main.overlayPlacedOrder[:1] }},
 		{name: "duplicate", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder[1] = main.overlayPlacedOrder[0] }},
+		{name: "duplicate visual", mutate: func(main, _ *treeStore) { main.overlays[1] = main.overlays[0] }},
 		{name: "parent after child", mutate: func(main, _ *treeStore) { slices.Reverse(main.overlayPlacedOrder) }},
 		{name: "main ref order mismatch", mutate: func(_, ref *treeStore) { slices.Reverse(ref.overlayPlacedOrder) }},
-		{name: "missing visual member", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder[0] = NodeID(^uint64(0)) }},
+		{name: "placed member missing from visual", mutate: func(main, _ *treeStore) { main.overlayPlacedOrder[0] = NodeID(^uint64(0)) }},
+		{name: "visual member missing from placed", mutate: func(main, _ *treeStore) { main.overlays[0] = NodeID(^uint64(0) - 1) }},
 		{name: "dead placed member", mutate: func(main, _ *treeStore) { main.arena = nodeArena{} }},
 		{name: "main ref length mismatch", mutate: func(_, ref *treeStore) {
 			ref.overlays = ref.overlays[:1]
@@ -2533,9 +2557,10 @@ func TestOverlayFocusPlanOraclePlacedOrderValidation(t *testing.T) {
 			t.Fatalf("full placed-order error = %v", err)
 		}
 		main.overlayPlacedOrder = nil
-		main.verifyHasFocusInput = true
+		ref.verifyHasFocusInput = true
+		ref.verifyFocusInput.startVisible = true
 		err = compareTreesAndScenesFull(newFramePipeline(main, nil), newFramePipeline(ref, nil), nil, false, nil, nil, nil, nil, false)
-		if err == nil || !strings.Contains(err.Error(), "focus plan input presence") {
+		if err == nil || !strings.Contains(err.Error(), "focus plan nextVisible") {
 			t.Fatalf("full focus-plan error = %v", err)
 		}
 	})

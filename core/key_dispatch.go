@@ -68,6 +68,14 @@ func unfocusedRootOrigin(t *treeStore) *RenderNode {
 		return nil
 	}
 	if topModal := activeModalNode(t); topModal != nil {
+		for _, ovID := range slices.Backward(t.overlays) {
+			ovNode := t.arena.resolve(ovID)
+			if ov := ovNode.overlayCold(); ov != nil && ov.spec.layer == OverlayLayerTop && isOverlayInteractive(t, ovNode) {
+				if origin := unfocusedOverlayOrigin(t, ovNode); origin != nil {
+					return origin
+				}
+			}
+		}
 		return unfocusedOverlayOrigin(t, topModal)
 	}
 	cur := t.rootNode()

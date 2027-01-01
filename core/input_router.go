@@ -1601,9 +1601,11 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	seqBefore := r.win.focus.pendingSeq
 	initialInPreserve := false
 	if t := r.tree(); t != nil && len(t.overlays) > 0 {
-		target := hitTestTree(t, ev.Position)
+		var target *RenderNode
 		if capActive {
 			target = t.arena.resolve(capTargetID)
+		} else {
+			target = hitTestTree(t, ev.Position)
 		}
 		initialInPreserve = nodeInPreserveFocus(target)
 	}

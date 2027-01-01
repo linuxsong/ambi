@@ -182,6 +182,85 @@ func TestOverlayTopModalInteractionOrderingAndFocus(t *testing.T) {
 	}
 }
 
+func TestOverlayTopUnfocusedModalActionOrigin(t *testing.T) {
+	for _, allHandlers := range []bool{true, false} {
+		t.Run(map[bool]string{true: "all handlers", false: "top handler only"}[allHandlers], func(t *testing.T) {
+			app := NewApp()
+			action := NewAction("corepre2b.unfocused.top", Interact)
+			app.RegisterActions(action)
+			if err := app.BindKeys(Key("x", action)); err != nil {
+				t.Fatalf("BindKeys: %v", err)
+			}
+			topHits, modalHits, appHits := 0, 0, 0
+			if allHandlers {
+				app.On(action.Handle(func(*Cx) error { appHits++; return nil }))
+			}
+			hc := newCorePre2BHeadless(t, app, Column(
+				Overlay(OverlaySpec{Modal: true, FocusOnOpen: false, Content: func(*Cx) Element {
+					content := Div().Action(action).Style(NewStyle().Width(40).Height(30).Build())
+					if allHandlers {
+						content = content.On(action.Handle(func(*Cx) error { modalHits++; return nil }))
+					}
+					return content
+				}}),
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, FocusOnOpen: false, Content: func(*Cx) Element {
+					return Div().Action(action).On(action.Handle(func(*Cx) error { topHits++; return nil })).
+						Style(NewStyle().Width(40).Height(30).Build())
+				}}),
+			))
+			if hc.win.focus.nodeID != 0 {
+				t.Fatalf("initial focus = %d, want zero", hc.win.focus.nodeID)
+			}
+			hc.win.sendKey(KeyEvent{Key: "x"})
+			if topHits != 1 || modalHits != 0 || appHits != 0 {
+				t.Fatalf("action hits top=%d modal=%d app=%d, want 1/0/0", topHits, modalHits, appHits)
+			}
+			if len(hc.Errors()) != 0 || len(app.errLedger.entries) != 0 {
+				t.Fatalf("unfocused top action reported errors: headless=%v app=%v", hc.Errors(), app.errLedger.entries)
+			}
+		})
+	}
+}
+
+func TestOverlayTopOutsideClickDoesNotAbsorbModalDismiss(t *testing.T) {
+	showModal, showTop := NewState(true), NewState(true)
+	modalRef, topRef := NewRef(), NewRef()
+	modalPosition, topPosition := Point{X: 30, Y: 30}, Point{X: 220, Y: 30}
+	modalDismiss, topDismiss := 0, 0
+	hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+		return Column(
+			When(showModal.Get(cx), Overlay(OverlaySpec{
+				Position: &modalPosition, Modal: true, DismissOnOutsideClick: true, ConsumeOutsideClick: true,
+				OnDismiss: func(*Cx) { modalDismiss++; showModal.Set(false) },
+				Content: func(*Cx) Element {
+					return Div().Ref(modalRef).Style(NewStyle().Width(100).Height(50).Build())
+				},
+			})),
+			When(showTop.Get(cx), Overlay(OverlaySpec{
+				Position: &topPosition, Layer: OverlayLayerTop, DismissOnOutsideClick: true, ConsumeOutsideClick: true,
+				OnDismiss: func(*Cx) { topDismiss++; showTop.Set(false) },
+				Content: func(*Cx) Element {
+					return Div().Ref(topRef).Style(NewStyle().Width(100).Height(50).Build())
+				},
+			})),
+		)
+	}))
+	tree := hc.win.pipeline.tree
+	modalHost := enclosingOverlay(tree.arena.resolve(modalRef.NodeID()))
+	topHost := enclosingOverlay(tree.arena.resolve(topRef.NodeID()))
+	outside := Point{X: 380, Y: 280}
+	ev := PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: outside}
+	plan := hc.win.input.planOutsideClickDismiss(tree, ev, 0, hc.win.input.nextActionEpoch())
+	if !plan.consumedOutside || !slices.Equal(plan.targets[:plan.count], []NodeID{topHost.id, modalHost.id}) {
+		t.Fatalf("outside dismiss plan = targets %v consumed=%v, want [%d %d] consumed", plan.targets[:plan.count], plan.consumedOutside, topHost.id, modalHost.id)
+	}
+	corePre2BClick(hc, outside)
+	hc.Frame()
+	if topDismiss != 1 || modalDismiss != 1 || len(tree.overlays) != 0 {
+		t.Fatalf("outside dismiss top=%d modal=%d overlays=%v, want 1/1/empty", topDismiss, modalDismiss, tree.overlays)
+	}
+}
+
 func corePre2BCenter(n *RenderNode) Point {
 	return Point{X: n.bounds.X + n.bounds.Width/2, Y: n.bounds.Y + n.bounds.Height/2}
 }
@@ -268,11 +347,11 @@ func TestOverlayTopExistingTopDoesNotBlockModalFocusOnOpen(t *testing.T) {
 	for _, sameFrame := range []bool{false, true} {
 		t.Run(map[bool]string{false: "existing top", true: "same frame"}[sameFrame], func(t *testing.T) {
 			showModal := NewState(sameFrame)
-			modalRef := NewRef()
+			topRef, modalRef := NewRef(), NewRef()
 			root := Func(func(cx *Cx) Element {
 				return Column(
-					Overlay(OverlaySpec{Content: func(*Cx) Element {
-						return Div().Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+					Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+						return Div().Ref(topRef).Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
 					}}),
 					When(showModal.Get(cx), Overlay(OverlaySpec{Modal: true, FocusOnOpen: true, Content: func(*Cx) Element {
 						return Div().Ref(modalRef).Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
@@ -287,8 +366,37 @@ func TestOverlayTopExistingTopDoesNotBlockModalFocusOnOpen(t *testing.T) {
 			if got := hc.win.focus.nodeID; got != modalRef.NodeID() {
 				t.Fatalf("modal FocusOnOpen = %d, want %d", got, modalRef.NodeID())
 			}
+			tree := hc.win.pipeline.tree
+			topHost := enclosingOverlay(tree.arena.resolve(topRef.NodeID()))
+			modalHost := enclosingOverlay(tree.arena.resolve(modalRef.NodeID()))
+			if !slices.Equal(tree.overlays, []NodeID{modalHost.id, topHost.id}) {
+				t.Fatalf("visual order = %v, want modal before top [%d %d]", tree.overlays, modalHost.id, topHost.id)
+			}
 		})
 	}
+
+	t.Run("focused existing top", func(t *testing.T) {
+		showModal := NewState(false)
+		topRef, modalRef := NewRef(), NewRef()
+		hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Column(
+				Overlay(OverlaySpec{Layer: OverlayLayerTop, FocusOnOpen: true, Content: func(*Cx) Element {
+					return Div().Ref(topRef).Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+				}}),
+				When(showModal.Get(cx), Overlay(OverlaySpec{Modal: true, FocusOnOpen: true, Content: func(*Cx) Element {
+					return Div().Ref(modalRef).Focusable(true).Style(NewStyle().Width(30).Height(20).Build())
+				}})),
+			)
+		}))
+		if got := hc.win.focus.nodeID; got != topRef.NodeID() {
+			t.Fatalf("initial top focus = %d, want %d", got, topRef.NodeID())
+		}
+		showModal.Set(true)
+		hc.Frame()
+		if got := hc.win.focus.nodeID; got != modalRef.NodeID() {
+			t.Fatalf("modal FocusOnOpen with focused existing top = %d, want %d", got, modalRef.NodeID())
+		}
+	})
 }
 
 func TestOverlayTopFocusCandidateSkipsNilOverlayEntry(t *testing.T) {
@@ -308,6 +416,58 @@ func TestOverlayTopFocusCandidateSkipsNilOverlayEntry(t *testing.T) {
 	_, nextFocus, _ := enterNewOverlaysOnCommitPlan(tree, false, &hc.win.focus.snap, stack, &prune, false, false, sentinelFocus, false, 0, false, nil)
 	if nextFocus != sentinelFocus {
 		t.Fatalf("skipped top/nil candidates changed focus to %d", nextFocus)
+	}
+}
+
+func TestOverlayTopFaultModalEscapeClosePreemptsTop(t *testing.T) {
+	for _, useClick := range []bool{false, true} {
+		t.Run(map[bool]string{false: "escape", true: "close click"}[useClick], func(t *testing.T) {
+			topRef := NewRef()
+			modalPosition, topPosition := Point{X: 30, Y: 30}, Point{X: 260, Y: 210}
+			faultDismiss, topDismiss := 0, 0
+			hc := newCorePre2BHeadless(t, nil, Column(
+				Overlay(OverlaySpec{
+					Position: &modalPosition, Modal: true,
+					OnDismiss: func(*Cx) { faultDismiss++ },
+					Content: func(*Cx) Element {
+						return ErrorBoundary(
+							func(*Cx) Element { panic("core pre 2b fault") },
+							func(error, func()) Element { return Div().Style(NewStyle().Width(100).Height(40).Build()) },
+						)
+					},
+				}),
+				Overlay(OverlaySpec{
+					Position: &topPosition, Layer: OverlayLayerTop, FocusOnOpen: true, DismissOnEscape: true,
+					OnDismiss: func(*Cx) { topDismiss++ },
+					Content: func(*Cx) Element {
+						return Div().Ref(topRef).Focusable(true).Style(NewStyle().Width(80).Height(40).Build())
+					},
+				}),
+			))
+			tree := hc.win.pipeline.tree
+			modalHost := activeModalNode(tree)
+			if modalHost == nil || !modalHost.overlayCold().faultActive {
+				t.Fatal("expected active fault modal")
+			}
+			if got := hc.win.focus.nodeID; got != topRef.NodeID() {
+				t.Fatalf("initial focus = %d, want top %d", got, topRef.NodeID())
+			}
+			_, closeBtn := activeFaultEscapeCloseNode(tree)
+			if closeBtn == nil || closeBtn.bounds.Empty() {
+				t.Fatal("fault close button was not drawn")
+			}
+			if hit := hitTestTree(tree, corePre2BCenter(closeBtn)); hit == nil || !isSameLayerDescendantOrSelf(hit, closeBtn) {
+				t.Fatal("fault close button is not hit-testable above the top overlay")
+			}
+			if useClick {
+				corePre2BClick(hc, corePre2BCenter(closeBtn))
+			} else {
+				hc.win.sendKey(KeyEvent{Key: KeyEscape})
+			}
+			if faultDismiss != 1 || topDismiss != 0 {
+				t.Fatalf("fault escape dismissals fault=%d top=%d, want 1/0", faultDismiss, topDismiss)
+			}
+		})
 	}
 }
 
@@ -380,6 +540,51 @@ func TestOverlayPlacedOrderFastPathAliasAndFailureRecovery(t *testing.T) {
 	}
 }
 
+func TestOverlayPlacedOrderArbitratesTopDefaultHandleConflicts(t *testing.T) {
+	for _, topFirst := range []bool{false, true} {
+		t.Run(map[bool]string{false: "default placed first", true: "top placed first"}[topFirst], func(t *testing.T) {
+			sharedRef := NewRef()
+			sharedKey := NewGlobalKey()
+			defaultOverlay := Overlay(OverlaySpec{Content: func(*Cx) Element {
+				return layerGuard("default-fallback", Div().ID("default-owner").Ref(sharedRef).GlobalKey(sharedKey).
+					Style(NewStyle().Width(40).Height(30).Build()))
+			}})
+			topOverlay := Overlay(OverlaySpec{Layer: OverlayLayerTop, Content: func(*Cx) Element {
+				return layerGuard("top-fallback", Div().ID("top-owner").Ref(sharedRef).GlobalKey(sharedKey).
+					Style(NewStyle().Width(40).Height(30).Build()))
+			}})
+			root := Column(defaultOverlay, topOverlay)
+			winner, loser := "default", "top"
+			if topFirst {
+				root = Column(topOverlay, defaultOverlay)
+				winner, loser = loser, winner
+			}
+			hc := newCorePre2BHeadless(t, nil, root)
+			tree := hc.win.pipeline.tree
+			winnerID, err := tree.lookupByID(winner + "-owner")
+			if err != nil {
+				t.Fatalf("winner %q is not mounted: %v", winner, err)
+			}
+			if _, err := tree.lookupByID(loser + "-owner"); err == nil {
+				t.Fatalf("loser %q retained a conflicting owner", loser)
+			}
+			if _, err := tree.lookupByID(loser + "-fallback"); err != nil {
+				t.Fatalf("loser %q did not mount its fallback: %v", loser, err)
+			}
+			scopedKey := scopedGlobalKey{hostID: nodeDeferredHostID(tree.arena.resolve(winnerID)), key: sharedKey}
+			if sharedRef.NodeID() != winnerID || tree.refs[sharedRef] != winnerID || len(tree.globalKeys) != 1 || tree.globalKeys[scopedKey] != winnerID {
+				t.Fatalf("handle winners ref=%d committedRef=%d globalKeys=%v, want %d at %+v", sharedRef.NodeID(), tree.refs[sharedRef], tree.globalKeys, winnerID, scopedKey)
+			}
+			if err := validateOverlayPlacedOrder(tree); err != nil {
+				t.Fatalf("placed order invariant: %v", err)
+			}
+			if err := hc.win.pipeline.verifyCommittedAlias(); err != nil {
+				t.Fatalf("committed handle alias: %v", err)
+			}
+		})
+	}
+}
+
 func TestOverlayPlacedOrderEmptyRootAndIndependentRemoval(t *testing.T) {
 	mounted := NewState(true)
 	hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
@@ -432,6 +637,7 @@ func TestOverlayPlacedOrderPrePONRFailureIncludesNewLayer(t *testing.T) {
 		)
 	}))
 	pipe := hc.win.pipeline
+	oldLayer := pipe.tree.overlayPlacedOrder[0]
 	showSecond.Set(true)
 	pipe.beforePublishStepHook = func(step int) {
 		if step == 2 {
@@ -440,12 +646,25 @@ func TestOverlayPlacedOrderPrePONRFailureIncludesNewLayer(t *testing.T) {
 	}
 	layerPanickingFrame(t, hc, func() { hc.Frame() })
 	pipe.beforePublishStepHook = nil
-	if len(pipe.tree.overlayPlacedOrder) != 2 || !slices.Equal(pipe.handleIndex.layers, pipe.tree.overlayPlacedOrder) {
-		t.Fatalf("pre-PONR unwind placed=%v layers=%v", pipe.tree.overlayPlacedOrder, pipe.handleIndex.layers)
+	newLayer := NodeID(0)
+	for _, id := range pipe.tree.overlayPlacedOrder {
+		if id != oldLayer {
+			newLayer = id
+		}
+	}
+	wantLayers := []NodeID{oldLayer, newLayer}
+	if newLayer == 0 || !slices.Equal(pipe.tree.overlayPlacedOrder, wantLayers) || !slices.Equal(pipe.handleIndex.layers, wantLayers) {
+		t.Fatalf("pre-PONR unwind placed=%v layers=%v, want %v", pipe.tree.overlayPlacedOrder, pipe.handleIndex.layers, wantLayers)
+	}
+	if err := validateOverlayPlacedOrder(pipe.tree); err != nil {
+		t.Fatalf("pre-PONR placed order invariant: %v", err)
 	}
 	hc.Frame()
-	if len(pipe.tree.overlays) != 2 || !slices.Equal(pipe.handleIndex.layers, pipe.tree.overlayPlacedOrder) {
-		t.Fatalf("recovery visual=%v placed=%v layers=%v", pipe.tree.overlays, pipe.tree.overlayPlacedOrder, pipe.handleIndex.layers)
+	if len(pipe.tree.overlays) != 2 || !slices.Equal(pipe.tree.overlayPlacedOrder, wantLayers) || !slices.Equal(pipe.handleIndex.layers, wantLayers) {
+		t.Fatalf("recovery visual=%v placed=%v layers=%v, want %v", pipe.tree.overlays, pipe.tree.overlayPlacedOrder, pipe.handleIndex.layers, wantLayers)
+	}
+	if err := validateOverlayPlacedOrder(pipe.tree); err != nil {
+		t.Fatalf("recovery placed order invariant: %v", err)
 	}
 }
 

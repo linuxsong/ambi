@@ -79,6 +79,46 @@ func TestOverlayPreserveFocusSourcesAndActivationPolicy(t *testing.T) {
 	}
 }
 
+func TestOverlayPreserveFocusNestedModalEndToEnd(t *testing.T) {
+	app := NewApp()
+	action := NewAction("corepre2b.preserve.modal.activate", Interact)
+	app.RegisterActions(action)
+	actionHits := 0
+	app.On(action.Handle(func(*Cx) error {
+		actionHits++
+		return nil
+	}))
+	preserveRef, modalRef := NewRef(), NewRef()
+	position := Point{X: 140, Y: 30}
+	hc := newCorePre2BHeadless(t, app, Overlay(OverlaySpec{
+		Position: &position, PreserveFocus: true,
+		Content: func(*Cx) Element {
+			return Div(
+				Div().Ref(preserveRef).Focusable(true).Style(NewStyle().Width(40).Height(20).Build()),
+				Overlay(OverlaySpec{Modal: true, FocusOnOpen: true, Content: func(*Cx) Element {
+					return Div().Ref(modalRef).Focusable(true).Action(action).Style(NewStyle().Width(80).Height(30).Build())
+				}}),
+			).ExcludeFocus(true).Style(NewStyle().Width(120).Height(60).Build())
+		},
+	}))
+	tree := hc.win.pipeline.tree
+	preserveNode := tree.arena.resolve(preserveRef.NodeID())
+	modalNode := tree.arena.resolve(modalRef.NodeID())
+	if preserveNode.flags&flagFocusExcluded == 0 {
+		t.Fatal("outer PreserveFocus and ExcludeFocus did not exclude ordinary content")
+	}
+	if modalNode.flags&flagFocusExcluded != 0 {
+		t.Fatal("nested Modal inherited outer focus exclusion")
+	}
+	if got := hc.win.focus.nodeID; got != modalRef.NodeID() {
+		t.Fatalf("nested Modal FocusOnOpen = %d, want %d", got, modalRef.NodeID())
+	}
+	modalRef.Activate(&Cx{app: app, win: hc.win})
+	if actionHits != 1 || hc.win.focus.nodeID != modalRef.NodeID() {
+		t.Fatalf("nested Modal Ref.Activate hits=%d focus=%d", actionHits, hc.win.focus.nodeID)
+	}
+}
+
 func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -99,36 +139,40 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 			hc = newCorePre2BHeadless(t, nil, Column(
 				Div().Ref(backgroundRef).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
 				Overlay(OverlaySpec{Position: &position, PreserveFocus: tc.initial, Content: func(*Cx) Element {
-					return Div().Ref(targetRef).Focusable(true).OnPointer(func(_ *Cx, ev PointerEvent) bool {
-						if ev.Phase == PointerDown {
-							host := enclosingOverlay(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))
-							host.overlayCold().spec.preserveFocus = tc.final
-							if tc.deadFinal {
-								hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()).flags |= flagDead
+					return Div(
+						Div().Ref(targetRef).Focusable(true).OnPointer(func(_ *Cx, ev PointerEvent) bool {
+							if ev.Phase == PointerDown {
+								host := enclosingOverlay(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))
+								host.overlayCold().spec.preserveFocus = tc.final
+								if tc.deadFinal {
+									hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()).flags |= flagDead
+								}
 							}
-						}
-						return false
-					}).Style(NewStyle().Width(70).Height(30).Build())
+							return false
+						}).Style(NewStyle().Width(70).Height(30).Build()),
+					).Style(NewStyle().Width(70).Height(30).Build())
 				}}),
 			))
 			hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 			hc.Frame()
 			seq := hc.win.focus.pendingSeq
-			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: corePre2BCenter(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))})
-			if tc.deadFinal {
-				return
-			}
+			at := corePre2BCenter(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))
+			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
 			if tc.wantPreserved {
-				if hc.win.focus.pendingSeq != seq {
-					t.Fatalf("preserve Down changed pendingSeq %d -> %d", seq, hc.win.focus.pendingSeq)
+				if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+					t.Fatalf("preserve Down pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
 				}
+				if got := hitTestTree(hc.win.pipeline.tree, at); got == nil || enclosingOverlay(got) == nil {
+					t.Fatalf("preserve Down hit = %v, want surviving overlay content", got)
+				}
+				hc.Frame()
 				if hc.win.focus.nodeID != backgroundRef.NodeID() {
-					t.Fatalf("focus after preserve Down = %d, want %d", hc.win.focus.nodeID, backgroundRef.NodeID())
+					t.Fatalf("focus after preserve frame = %d, want %d", hc.win.focus.nodeID, backgroundRef.NodeID())
 				}
 			} else if hc.win.focus.pending.nodeID != targetRef.NodeID() {
 				t.Fatalf("ordinary Down pending focus = %d, want %d", hc.win.focus.pending.nodeID, targetRef.NodeID())
 			}
-			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: corePre2BCenter(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))})
+			hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: at})
 		})
 	}
 
@@ -143,10 +187,17 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 		))
 		hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 		hc.Frame()
-		corePre2BClick(hc, Point{X: 180, Y: 40})
+		seq := hc.win.focus.pendingSeq
+		at := Point{X: 180, Y: 40}
+		hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
+		if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+			t.Fatalf("disabled preserve Down pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
+		}
+		hc.Frame()
 		if hc.win.focus.nodeID != backgroundRef.NodeID() {
 			t.Fatalf("disabled preserve target cleared focus to %d", hc.win.focus.nodeID)
 		}
+		hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: at})
 	})
 
 	t.Run("captured preserve target", func(t *testing.T) {
@@ -218,11 +269,25 @@ func TestOverlayPreserveFocusExternalEditableDoesNotStart(t *testing.T) {
 	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 	hc.Frame()
 	editNode := hc.win.pipeline.tree.arena.resolve(editRef.NodeID())
-	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: corePre2BCenter(editNode)})
+	at := corePre2BCenter(editNode)
+	seq := hc.win.focus.pendingSeq
+	lastClick := hc.win.input.editable.lastClick
+	selection := state.PeekSelection()
+	hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
+	if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+		t.Fatalf("preserve editable Down pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
+	}
+	if hc.win.input.editable.drag.active || hc.win.input.editable.lastClick != lastClick || state.PeekSelection() != selection {
+		t.Fatalf("preserve editable mutated input: drag=%v lastClick=%+v selection=%+v", hc.win.input.editable.drag.active, hc.win.input.editable.lastClick, state.PeekSelection())
+	}
 	if hc.win.focus.nodeID != backgroundRef.NodeID() || hc.win.focus.activeEdit.nodeID != 0 {
 		t.Fatalf("preserve editable Down focus=%d activeEdit=%d", hc.win.focus.nodeID, hc.win.focus.activeEdit.nodeID)
 	}
-	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: corePre2BCenter(editNode)})
+	hc.Frame()
+	if hc.win.focus.nodeID != backgroundRef.NodeID() {
+		t.Fatalf("preserve editable frame focus=%d, want %d", hc.win.focus.nodeID, backgroundRef.NodeID())
+	}
+	hc.win.sendPointer(PointerEvent{Phase: PointerUp, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Position: at})
 }
 
 func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
@@ -241,28 +306,38 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 	hc.Frame()
 	plain := roLookupNode(t, hc, "preserve-plain-text")
-	roSendMouseDown(hc, corePre2BCenter(plain), ModifierNone, 1)
+	plainAt := corePre2BCenter(plain)
+	seq := hc.win.focus.pendingSeq
+	roSendMouseDown(hc, plainAt, ModifierNone, 1)
 	sess := roFindMouseSession(hc)
 	if sess == nil || !sess.capture.isReadOnlySelection() || !hc.win.textSel.drag.active {
 		t.Fatal("preserve read-only Down did not install selection capture")
 	}
+	if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+		t.Fatalf("preserve read-only Down pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
+	}
+	hc.Frame()
 	if hc.win.focus.nodeID != backgroundRef.NodeID() {
 		t.Fatalf("read-only capture moved focus to %d", hc.win.focus.nodeID)
 	}
-	roSendMouseUp(hc, corePre2BCenter(plain))
-	hc.Frame()
+	roSendMouseUp(hc, plainAt)
 
 	scope := roLookupNode(t, hc, "preserve-selection-scope")
 	hc.win.textSel.drag = readOnlySelectionDrag{}
 	fakeSession := &pointerSession{id: 900, typ: PointerMouse, primary: true}
 	emptyScope := &RenderNode{id: scope.id, kind: kindDiv}
-	seq := hc.win.focus.pendingSeq
+	seq = hc.win.focus.pendingSeq
 	hc.win.input.beginReadOnlySelectionCapture(fakeSession, 0, PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: 900, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 1000, Y: 1000}}, readOnlyDownProbe{scopeID: scope.id, scopeNode: emptyScope}, seq, true)
+	if hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+		t.Fatalf("rejected preserve selection pendingSeq=%d (want %d) pending=%+v", hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
+	}
+	hc.Frame()
 	if hc.win.focus.nodeID != backgroundRef.NodeID() {
 		t.Fatal("rejected preserve selection gesture redirected focus")
 	}
 	enclosingOverlay(scope).overlayCold().spec.preserveFocus = false
 	scope.flags &^= flagFocusExcluded
+	seq = hc.win.focus.pendingSeq
 	hc.win.input.beginReadOnlySelectionCapture(fakeSession, 0, PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: 900, Primary: true, Button: PointerButtonPrimary, Position: Point{X: 1000, Y: 1000}}, readOnlyDownProbe{scopeID: scope.id, scopeNode: emptyScope}, seq, false)
 	if hc.win.focus.pending.nodeID != scope.id {
 		t.Fatal("ordinary rejected selection gesture did not retain existing focus redirect")
@@ -278,9 +353,18 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 	if sess == nil || !sess.pendingReadOnlyLink.active || !sess.pendingReadOnlyLink.preserveFocus {
 		t.Fatal("link Down did not freeze preserve policy")
 	}
+	seq = hc.win.focus.pendingSeq
+	scope.flags &^= flagFocusExcluded
+	if !canReceiveFocus(hc.win.pipeline.tree, scope) || !sess.pendingReadOnlyLink.preserveFocus {
+		t.Fatal("link promotion did not retain frozen preserve policy with a focusable scope")
+	}
 	roSendMouseMove(hc, Point{X: at.X + 16, Y: at.Y}, PointerButtonsPrimary)
-	if !hc.win.textSel.drag.active || hc.win.focus.nodeID != backgroundRef.NodeID() {
-		t.Fatalf("link promotion drag=%v focus=%d", hc.win.textSel.drag.active, hc.win.focus.nodeID)
+	if !hc.win.textSel.drag.active || hc.win.focus.pendingSeq != seq || hc.win.focus.pending.kind != focusIntentNone {
+		t.Fatalf("link promotion drag=%v pendingSeq=%d (want %d) pending=%+v", hc.win.textSel.drag.active, hc.win.focus.pendingSeq, seq, hc.win.focus.pending)
+	}
+	hc.Frame()
+	if hc.win.focus.nodeID != backgroundRef.NodeID() {
+		t.Fatalf("link promotion moved focus to %d", hc.win.focus.nodeID)
 	}
 	roSendMouseUp(hc, Point{X: at.X + 16, Y: at.Y})
 	if sess.pendingReadOnlyLink.active || sess.pendingReadOnlyLink.preserveFocus {

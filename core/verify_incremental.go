@@ -702,12 +702,9 @@ func clonePreFrameFocusSnapshot(src preFrameFocusSnapshot) preFrameFocusSnapshot
 	dst := src
 	dst.tabOrder = slices.Clone(src.tabOrder)
 	dst.prevFocusOverlays = slices.Clone(src.prevFocusOverlays)
-	if len(src.rovingScopes) > 0 {
-		dst.rovingScopes = make([]prevRovingScope, len(src.rovingScopes))
-		for i, scope := range src.rovingScopes {
-			dst.rovingScopes[i] = scope
-			dst.rovingScopes[i].items = slices.Clone(scope.items)
-		}
+	dst.rovingScopes = slices.Clone(src.rovingScopes)
+	for i, scope := range src.rovingScopes {
+		dst.rovingScopes[i].items = slices.Clone(scope.items)
 	}
 	return dst
 }
@@ -783,8 +780,6 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 			overlayStack:      w.focus.overlayStack,
 			snap:              *srcSnap,
 		})
-		mainTree.verifyMainFocusInput = mainInput
-		mainTree.verifyHasFocusInput = true
 		refTree.verifyMainFocusInput = mainInput
 		refTree.verifyFocusInput = mapFocusSettlementInput(mainInput, idMap)
 		refTree.verifyHasFocusInput = true
@@ -2755,9 +2750,18 @@ func validateOverlayPlacedOrder(t *treeStore) error {
 		}
 		indices[id] = i
 	}
+	visual := make(map[NodeID]struct{}, len(t.overlays))
 	for _, id := range t.overlays {
-		if _, ok := indices[id]; !ok {
-			return mismatchf("overlayPlacedOrder is missing visual overlay %d", id)
+		if _, exists := visual[id]; exists {
+			return mismatchf("overlays contains duplicate node %d", id)
+		}
+		visual[id] = struct{}{}
+	}
+	for i, id := range t.overlays {
+		_, visualInPlaced := indices[id]
+		_, placedInVisual := visual[t.overlayPlacedOrder[i]]
+		if !visualInPlaced || !placedInVisual {
+			return mismatchf("overlayPlacedOrder and overlays differ at index %d", i)
 		}
 	}
 	for i, id := range t.overlayPlacedOrder {
@@ -2868,13 +2872,10 @@ func compareFocusSettlementPlanValues(mainTree, refTree *treeStore, mainToRef ma
 }
 
 func compareFocusSettlementPlans(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
-	if mainTree.verifyHasFocusInput != refTree.verifyHasFocusInput {
-		return mismatchf("focus plan input presence mismatch: main=%v ref=%v", mainTree.verifyHasFocusInput, refTree.verifyHasFocusInput)
-	}
-	if !mainTree.verifyHasFocusInput {
+	if !refTree.verifyHasFocusInput {
 		return nil
 	}
-	mainInput := mainTree.verifyMainFocusInput
+	mainInput := refTree.verifyMainFocusInput
 	refInput := refTree.verifyFocusInput
 	mainStack := slices.Clone(mainInput.overlayStack)
 	refStack := slices.Clone(refInput.overlayStack)

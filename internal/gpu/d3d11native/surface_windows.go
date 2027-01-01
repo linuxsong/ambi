@@ -625,14 +625,14 @@ func (d *Device) supportsScRGBLocked(s *surfaceRes) bool {
 
 var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
 
-// ConfigureSurface retains the legacy sRGB entry point.
+// ConfigureSurface forwards cfg to ConfigureSurfaceColor, discarding any error.
 func (d *Device) ConfigureSurface(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
 	_ = d.ConfigureSurfaceColor(h, cfg)
 }
 
 // ConfigureSurfaceColor validates the pair before detaching any live buffers.
 // A rejected transition preserves the old configuration unless recovery fails.
-func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) (retErr error) {
 	if d == nil {
 		return errors.New("d3d11native: nil device")
 	}
@@ -647,6 +647,11 @@ func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfi
 	d.surfaceOpsWG.Add(1)
 	defer d.surfaceOpsWG.Done()
 	defer d.mu.Unlock()
+	defer func() {
+		if retErr != nil && d.DeviceLost() {
+			retErr = d.Fault()
+		}
+	}()
 
 	s, ok := d.lookupSurfaceLocked(h)
 	if !ok || s.released {
@@ -786,7 +791,7 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	} else if switching {
 		sc3, failOp, failHR, err = d.setSwapchainColorUnlocked(sc1, sc3, cfg.ColorSpace)
 	}
-	if switching && err != nil && !isDeviceLostHRESULT(failHR) {
+	if switching && err != nil && !isDeviceLostHRESULT(failHR) && !d.DeviceLost() {
 		sc3, failOp, failHR, err = d.restoreSwapchainUnlocked(b, sc3, err)
 	}
 
@@ -902,6 +907,9 @@ func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfigur
 	d.releaseBundlePayload(b.takeReleasePayload())
 	d.mu.Lock()
 	s.dxgiInFlight = false
+	if err != nil && d.DeviceLost() {
+		err = d.Fault()
+	}
 	return err
 }
 

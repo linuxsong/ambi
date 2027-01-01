@@ -2247,8 +2247,14 @@ func newColorSurfaceRig(t *testing.T) *colorSurfaceRig {
 			return
 		}
 		record("release sc3")
+		r.mu.Lock()
 		r.releaseOrder = append(r.releaseOrder, fakeReleaseEvent{kind: "sc3", ptr: ptr})
+		cb := r.onReleaseCOM
+		r.mu.Unlock()
 		refs--
+		if cb != nil {
+			cb("sc3", ptr)
+		}
 	}
 	t.Cleanup(func() {
 		d.ReleaseSurface(h)
@@ -2646,6 +2652,47 @@ func TestD3D11SurfaceColorDeviceLostPriority(t *testing.T) {
 			return set(sc, cs)
 		}
 		err := r.dev.ConfigureSurfaceColor(r.h, scRGBConfig())
+		if slices.Contains(r.calls, "resize BGRA") {
+			t.Fatalf("rollback ResizeBuffers on lost device: calls=%v", r.calls)
+		}
+		assertLost(t, r, err)
+	})
+	t.Run("release_failed_create_sc3", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.fail = []string{"set G10"}
+		fired := false
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			if kind == "sc3" {
+				fired = true
+				r.dev.LoseDevice()
+			}
+		}
+		err := r.dev.ConfigureSurfaceColor(r.h, scRGBConfig())
+		if !fired {
+			t.Fatal("expected sc3 release callback to fire")
+		}
+		assertLost(t, r, err)
+	})
+	t.Run("release_resize_abort_bundle", func(t *testing.T) {
+		r := newColorSurfaceRig(t)
+		r.configure(t, defaultSurfaceCfg(64, 64), nil)
+		if _, st := r.dev.CurrentTexture(r.h); st != webgpu.SurfaceStatusOptimal {
+			t.Fatal(st)
+		}
+		lostOnRelease := false
+		r.onReleaseCOM = func(kind string, _ uintptr) {
+			switch kind {
+			case "tex":
+				r.dev.UnconfigureSurface(r.h)
+			case "sc1":
+				lostOnRelease = true
+				r.dev.LoseDevice()
+			}
+		}
+		err := r.dev.ConfigureSurfaceColor(r.h, defaultSurfaceCfg(96, 64))
+		if !lostOnRelease {
+			t.Fatal("expected sc1 release callback to fire")
+		}
 		assertLost(t, r, err)
 	})
 	for _, tc := range []struct {

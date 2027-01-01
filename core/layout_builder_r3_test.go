@@ -480,6 +480,65 @@ func TestLBVirtualRowScopeLimitEpochMatchesOracle(t *testing.T) {
 	}
 }
 
+func TestLBVirtualRowReusedAfterScopeLimitMatchesOracle(t *testing.T) {
+	generation := NewState("gen-0")
+	siblingWidth := NewState(float32(20))
+	rowBuilds, leafBuilds := 0, 0
+	root := Column(VirtualScroll(VirtualScrollSpec{
+		Axis:       ScrollAxisVertical,
+		ItemCount:  2,
+		ItemExtent: 40,
+		BuildItem: func(vc *VirtualScrollContext, index int) Element {
+			if index == 1 {
+				return Div().Style(NewStyle().Width(siblingWidth.Get(vc)).Height(10).Build())
+			}
+			if !IsVerifyReadOnly(vc.Cx()) {
+				rowBuilds++
+			}
+			return Column(Div(buildWave17ScopeRoot(&leafBuilds, nil, nil)).Key(generation.Get(vc)))
+		},
+	}).Style(NewStyle().Width(420).Height(80).Build()))
+	hc := newLBHeadless(t, root, 420, 80, true)
+	pipe := hc.win.pipeline
+	vc := findFirstKind(pipe.tree.rootNode(), kindVirtualScroll).virtualCold()
+	assertFrame := func(stage string, wantRowBuilds, wantReports int, wantLimitEpoch uint64) {
+		t.Helper()
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("%s: frame diverged from oracle: %v", stage, pipe.lastVerifyErr)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("%s: VerifyIncremental: %v", stage, err)
+		}
+		if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != wantReports || len(hc.Errors()) != wantReports {
+			t.Fatalf("%s: errors = %v, want %d iteration-limit errors", stage, hc.Errors(), wantReports)
+		}
+		if rowBuilds != wantRowBuilds || len(vc.mountedRows) != 2 {
+			t.Fatalf("%s: row builds = %d rows = %d, want %d and 2", stage, rowBuilds, len(vc.mountedRows), wantRowBuilds)
+		}
+		if got := vc.mountedRows[0].lbLimitEpoch; got == 0 || got != wantLimitEpoch {
+			t.Fatalf("%s: lbLimitEpoch = %d, want %d", stage, got, wantLimitEpoch)
+		}
+	}
+
+	limitEpoch := pipe.lb.frameEpoch
+	rowID := vc.mountedRows[0].nodeID
+	assertFrame("limit frame", 1, 1, limitEpoch)
+
+	hc.Run(func(any) { siblingWidth.Set(45) })
+	if pipe.lb.frameEpoch != limitEpoch+1 || vc.mountedRows[0].nodeID != rowID {
+		t.Fatalf("reuse frame: epoch=%d row=%v, want epoch %d and row %v", pipe.lb.frameEpoch, vc.mountedRows[0].nodeID, limitEpoch+1, rowID)
+	}
+	assertFrame("reuse frame", 1, 1, limitEpoch)
+
+	for idx, next := range []string{"gen-1", "gen-2"} {
+		hc.Run(func(any) { generation.Set(next) })
+		if want := limitEpoch + uint64(idx) + 2; pipe.lb.frameEpoch != want {
+			t.Fatalf("rebuild %d: frameEpoch = %d, want consecutive frame %d", idx+1, pipe.lb.frameEpoch, want)
+		}
+		assertFrame("rebuild frame", idx+2, idx+2, pipe.lb.frameEpoch)
+	}
+}
+
 func TestLBNodeDiagnosticVerifyOnlyTracksLastCode(t *testing.T) {
 	app := NewApp()
 	t.Cleanup(app.closeApp)

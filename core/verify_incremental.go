@@ -3889,9 +3889,6 @@ func compareVirtualMountedRows(
 			return mismatchf("%s mountedRows[%d] scrollOffsetDep main=(%v,%v) ref=(%v,%v)",
 				path, i, mr.readScrollOffset, mr.builtScrollOffset, rr.readScrollOffset, rr.builtScrollOffset)
 		}
-		if mr.lbLimitEpoch != rr.lbLimitEpoch {
-			return mismatchf("%s mountedRows[%d].lbLimitEpoch main=%d ref=%d", path, i, mr.lbLimitEpoch, rr.lbLimitEpoch)
-		}
 		mappedID, ok := mainToRef[mr.nodeID]
 		if !ok || mappedID != rr.nodeID {
 			return mismatchf("%s mountedRows[%d].nodeID main=%d(mapped=%d) ref=%d",

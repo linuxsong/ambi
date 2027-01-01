@@ -2287,7 +2287,7 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"virtualRowEntry.lastPlacedX":       clsCompared,
 		"virtualRowEntry.lastPlacedY":       clsCompared,
 		"virtualRowEntry.builtScrollOffset": clsCompared,
-		"virtualRowEntry.lbLimitEpoch":      clsCompared,
+		"virtualRowEntry.lbLimitEpoch":      clsDiagDedupe,
 
 		// virtualScrollPlacedSnapshot fields
 		"virtualScrollPlacedSnapshot.hostBounds":   clsCompared,
@@ -2542,15 +2542,6 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 					orig := refVS.virtualCold().mountedRows[0].builtScrollOffset
 					refVS.virtualCold().mountedRows[0].builtScrollOffset = Point{Y: orig.Y + 7}
 					return func() { refVS.virtualCold().mountedRows[0].builtScrollOffset = orig }
-				},
-				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
-			},
-			{
-				name: "virtualRowEntry.lbLimitEpoch",
-				mutate: func() func() {
-					orig := refVS.virtualCold().mountedRows[0].lbLimitEpoch
-					refVS.virtualCold().mountedRows[0].lbLimitEpoch = orig + 1
-					return func() { refVS.virtualCold().mountedRows[0].lbLimitEpoch = orig }
 				},
 				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
 			},

@@ -283,6 +283,9 @@ func clearPostLayoutSubDirty(n *RenderNode, isOverlayRoot bool) bool {
 			anyDirty = true
 		}
 	}
+	if lb := n.layoutBuilderCold(); lb != nil && lb.subReconcileDirty {
+		anyDirty = true // Path 2 still has to run
+	}
 	if !isOverlayRoot && !anyDirty {
 		n.dirty &^= subDirtyPostLayout
 	}

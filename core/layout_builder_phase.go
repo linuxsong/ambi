@@ -23,8 +23,10 @@ type lbScopeSpec struct {
 	ovCtx      overlayRunCtx
 	limitEpoch *uint64
 	failure    **virtualRowStep2Failure
-	// noLayout mirrors lbComputeOutcome.noLayout for the current round.
-	noLayout bool
+	// noLayout mirrors lbComputeOutcome.noLayout for the current round. layoutFailed
+	// tells a layout error apart from hidden content.
+	noLayout     bool
+	layoutFailed bool
 }
 
 type lbWaveResult struct {
@@ -42,8 +44,9 @@ type lbComputeOutcome struct {
 	compErr         error
 	fbLID           layout.NodeID
 	computedVisible bool
-	// noLayout marks a scope with no usable layout this frame: hidden Overlay content
-	// or a layout error. Its builders cannot run Path 1 but settle like hidden ones.
+	// noLayout marks a scope with no usable layout this round. Without compErr its
+	// builders settle like hidden ones. With compErr, visible builders can still
+	// rebuild from their last constraints, because they may have caused the error.
 	noLayout bool
 }
 
@@ -78,8 +81,8 @@ func rowSubtreeHasPendingLBWork(t *treeStore, rowNode *RenderNode) bool {
 	if t == nil || t.layoutBuilderCount == 0 {
 		return false
 	}
-	var walk func(n *RenderNode, allowPath1 bool) bool
-	walk = func(n *RenderNode, allowPath1 bool) bool {
+	var walk func(n *RenderNode, depth int, allowPath1 bool) bool
+	walk = func(n *RenderNode, depth int, allowPath1 bool) bool {
 		if isNilDeadOrLayerBoundaryHost(n) {
 			return false
 		}
@@ -87,20 +90,23 @@ func rowSubtreeHasPendingLBWork(t *treeStore, rowNode *RenderNode) bool {
 		if effectiveAllow && n.layoutID != invalidLayoutID && t.layout.Collapsed(n.layoutID) {
 			effectiveAllow = false
 		}
-		if n.isLayoutBuilder() && layoutBuilderRowNodeHasWork(t, n, effectiveAllow) {
-			return true
+		if n.isLayoutBuilder() {
+			depth++
+			if layoutBuilderRowNodeHasWork(t, n, depth, effectiveAllow) {
+				return true
+			}
 		}
 		for _, ch := range n.children {
-			if walk(ch, effectiveAllow) {
+			if walk(ch, depth, effectiveAllow) {
 				return true
 			}
 		}
 		return false
 	}
-	return walk(rowNode, true)
+	return walk(rowNode, 0, true)
 }
 
-func layoutBuilderRowNodeHasWork(t *treeStore, n *RenderNode, effectiveAllow bool) bool {
+func layoutBuilderRowNodeHasWork(t *treeStore, n *RenderNode, depth int, effectiveAllow bool) bool {
 	lb := n.layoutBuilderCold()
 	if lb == nil {
 		return false
@@ -117,17 +123,27 @@ func layoutBuilderRowNodeHasWork(t *treeStore, n *RenderNode, effectiveAllow boo
 	if !effectiveAllow {
 		return false
 	}
-	if lb.needsBuild || lb.pendingParentMigrated || !lb.hasBuilt {
+	if lb.needsBuild || lb.pendingParentMigrated {
 		return true
 	}
 	if n.cold != nil && n.cold.buildSub != nil && n.cold.buildSub.state != computedClean {
+		return true
+	}
+	// Like lbNeedsPath1, a frozen builder waits for the input that blocked it to change.
+	settledConstraints := lb.lastConstraints
+	if lb.lastFrameBlocked != lbDiagNone {
+		if lb.lastFrameBlocked == lbDiagMaxDepth && depth <= maxLayoutBuilderNestingDepth {
+			return true
+		}
+		settledConstraints = lb.blockedConstraints
+	} else if !lb.hasBuilt {
 		return true
 	}
 	if n.layoutID == invalidLayoutID {
 		return false
 	}
 	obs := t.layout.ObservedConstraints(n.layoutID)
-	return obs.Active && boxConstraintsFromObserved(obs) != lb.lastConstraints
+	return obs.Active && boxConstraintsFromObserved(obs) != settledConstraints
 }
 
 func rowSubtreeEvaluateLBChecks(t *treeStore, rowNode *RenderNode) {
@@ -167,7 +183,7 @@ func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState
 	switch scope.kind {
 	case lbScopeOverlay:
 		for _, ch := range overlayContentChildren(scope.root) {
-			p.collectLBWaveNode(ch, 0, !scope.noLayout, scope, s, tx)
+			p.collectLBWaveNode(ch, 0, !scope.noLayout || scope.layoutFailed, scope, s, tx)
 		}
 	case lbScopeFallback:
 		baseDepth := countAncestorLayoutBuildersInLayer(scope.root.parentPtr)
@@ -175,7 +191,7 @@ func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState
 			p.collectLBWaveNode(ch, baseDepth, true, scope, s, tx)
 		}
 	default:
-		p.collectLBWaveNode(scope.root, 0, !scope.noLayout, scope, s, tx)
+		p.collectLBWaveNode(scope.root, 0, !scope.noLayout || scope.layoutFailed, scope, s, tx)
 	}
 }
 
@@ -210,21 +226,24 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, nextDepth int, effectiveAl
 	if lb == nil {
 		return false
 	}
-	var obs layout.ObservedConstraints
-	if effectiveAllow && n.layoutID != invalidLayoutID {
-		obs = p.tree.layout.ObservedConstraints(n.layoutID)
+	var nextC BoxConstraints
+	hasConstraints := false
+	switch {
+	case !effectiveAllow:
+	case scope.layoutFailed:
+		nextC, hasConstraints = lb.lastConstraints, lb.hasBuilt
+	case n.layoutID != invalidLayoutID:
+		if obs := p.tree.layout.ObservedConstraints(n.layoutID); obs.Active {
+			nextC, hasConstraints = boxConstraintsFromObserved(obs), true
+		}
 	}
 	if lb.buildFn == nil && len(n.children) > 0 {
-		var nextC BoxConstraints
-		if obs.Active {
-			nextC = boxConstraintsFromObserved(obs)
-		}
 		p.queueLBWaveItem(s, lbWaveItem{
 			node:        n,
 			constraints: nextC,
 			depth:       nextDepth,
 			action:      lbActionNilUnmount,
-			allowPath1:  obs.Active,
+			allowPath1:  hasConstraints,
 		})
 		return true
 	}
@@ -233,9 +252,14 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, nextDepth int, effectiveAl
 		n.dirty &^= dirtyPostLayout
 		return p.tryQueueLBPath2(n, lb, nextDepth, false, s)
 	}
-	if obs.Active {
-		nextC := boxConstraintsFromObserved(obs)
-		if p.lbNeedsPath1(n, lb, nextC, nextDepth, scope, tx) {
+	if hasConstraints {
+		var needsPath1 bool
+		if scope.layoutFailed {
+			needsPath1 = p.lbHasNewTrigger(n, lb)
+		} else {
+			needsPath1 = p.lbNeedsPath1(n, lb, nextC, nextDepth, scope, tx)
+		}
+		if needsPath1 {
 			if p.blockLBPath1IfLimited(n, lb, nextC, nextDepth, scope, tx) {
 				return p.tryQueueLBPath2(n, lb, nextDepth, effectiveAllow, s)
 			}
@@ -249,8 +273,18 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, nextDepth int, effectiveAl
 			return true
 		}
 		n.dirty &^= dirtyPostLayout
+	} else if scope.layoutFailed {
+		n.dirty &^= dirtyPostLayout // never built, so !hasBuilt keeps the build pending
 	}
 	return p.tryQueueLBPath2(n, lb, nextDepth, effectiveAllow, s)
+}
+
+// lbHasNewTrigger reports a trigger that arrived since the last build. Unlike
+// lbNeedsPath1 it ignores needsBuild, which also records that an earlier frame had no
+// constraints. That keeps a rebuild under a layout error to one attempt per trigger.
+func (p *framePipeline) lbHasNewTrigger(n *RenderNode, lb *layoutBuilderCold) bool {
+	subNeeds := p.lbSubNeedsRun(n)
+	return subNeeds || n.dirty&dirtyPostLayout != 0 || lb.pendingParentMigrated
 }
 
 func clearBlockedLBStaleTriggers(n *RenderNode, lb *layoutBuilderCold) {
@@ -265,12 +299,14 @@ func clearBlockedLBStaleTriggers(n *RenderNode, lb *layoutBuilderCold) {
 func (p *framePipeline) blockLBPath1IfLimited(n *RenderNode, lb *layoutBuilderCold, nextC BoxConstraints, nextDepth int, scope lbScopeSpec, tx *presentRestartState) bool {
 	if nextDepth > maxLayoutBuilderNestingDepth {
 		tx.setLBBlocked(n.id, scope.scopeID, lbBlockedRecord{code: lbDiagMaxDepth, constraints: nextC})
+		p.setLBReconcileAnimation(n.id, false, time.Time{})
 		p.reportLBNodeDiagnostic(lb, lbDiagMaxDepth, errLayoutBuilderMaxDepthExceeded)
 		clearBlockedLBStaleTriggers(n, lb)
 		return true
 	}
 	if tx.lbNodeRoundCount(n.id) >= maxLayoutBuilderNodeRounds {
 		tx.setLBBlocked(n.id, scope.scopeID, lbBlockedRecord{code: lbDiagCycle, constraints: nextC})
+		p.setLBReconcileAnimation(n.id, false, time.Time{})
 		p.reportLBNodeDiagnostic(lb, lbDiagCycle, errLayoutBuilderCycle)
 		clearBlockedLBStaleTriggers(n, lb)
 		return true
@@ -394,7 +430,8 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 			return res
 		}
 		scope.noLayout = out.noLayout
-		if scope.kind != lbScopeFallback && p.tree.layoutBuilderCount > 0 {
+		scope.layoutFailed = out.noLayout && out.compErr != nil
+		if scope.kind != lbScopeFallback {
 			p.resetFallbackPausedInScope()
 		}
 		if p.tree.layoutBuilderCount == 0 {

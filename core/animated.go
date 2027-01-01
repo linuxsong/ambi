@@ -250,7 +250,7 @@ func (a *Animated[T]) Value(at FrameClock) T {
 				cx.readTarget.readScope = true
 			}
 			if cx.themeDep != nil {
-				cx.recordRead(cx.themeDep)
+				cx.recordProviderRead(cx.themeDep)
 			}
 		}
 	}

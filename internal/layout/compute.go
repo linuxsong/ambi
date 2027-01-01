@@ -385,10 +385,11 @@ func (a feedForwardAxis) withFills(fills bool) feedForwardAxis {
 
 // feedForwardCtx carries the two-axis feed-forward provenance for the node
 // currently being laid out. valid is always true when constructed by
-// newFeedForwardCtx.
+// newFeedForwardCtx. gridItem reports that the parent clamps the final size of
+// the node with minimums that were not transferred through its aspect ratio.
 type feedForwardCtx struct {
-	x, y  feedForwardAxis
-	valid bool
+	x, y            feedForwardAxis
+	valid, gridItem bool
 }
 
 func newFeedForwardCtx(x, y feedForwardAxis) feedForwardCtx {
@@ -520,6 +521,7 @@ type selfAxisFFInput struct {
 	aspectPolluted       bool
 	inherentMode         bool
 	containerClampsKnown bool
+	minNotEnforced       bool
 	ratioHeightCap       optF64
 }
 
@@ -552,7 +554,7 @@ func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
 	}
 
 	// minMaxLocked: max <= max(safeMin, definitePB) forces Tight even when preferred is unknown.
-	if in.inherentMode && !in.unknownPB && !in.unknownMin && !in.unknownMax && in.safeMax.isSome() && in.leafMax.isSome() {
+	if in.inherentMode && !in.minNotEnforced && !in.unknownPB && !in.unknownMin && !in.unknownMax && in.safeMax.isSome() && in.leafMax.isSome() {
 		locked := f64Max(in.safeMin.unwrapOr(0), in.definitePB)
 		if float64(in.safeMax) <= locked && float64(in.leafMax) <= locked && !polluted(locked) {
 			return tightFFAxis(locked, in.parent.basisKnown)
@@ -573,7 +575,7 @@ func refineSingleSelfAxis(in selfAxisFFInput) feedForwardAxis {
 	if !in.unknownPB {
 		lo = f64Max(lo, in.definitePB)
 	}
-	if !in.unknownMin && in.leafMin.isSome() {
+	if !in.unknownMin && !in.minNotEnforced && in.leafMin.isSome() {
 		lo = f64Max(lo, float64(in.leafMin))
 	}
 	hi := in.parent.max
@@ -690,6 +692,7 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 		aspectPolluted:       aspectPollutedX,
 		inherentMode:         inherent,
 		containerClampsKnown: containerClampsKnownX,
+		minNotEnforced:       incoming.gridItem && style.MinSize.Width.IsAuto() && safeMin.Width.isSome(),
 		ratioHeightCap:       none,
 	}).withFills(incoming.x.fills)
 
@@ -717,6 +720,7 @@ func refineSelfFeedForward(style *Style, inputs layoutInput, incoming feedForwar
 		aspectPolluted:       aspectPollutedY,
 		inherentMode:         inherent,
 		containerClampsKnown: containerClampsKnownY,
+		minNotEnforced:       incoming.gridItem && style.MinSize.Height.IsAuto() && safeMin.Height.isSome(),
 		ratioHeightCap:       ratioHeightCap,
 	}).withFills(incoming.y.fills)
 

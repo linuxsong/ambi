@@ -11,6 +11,7 @@ import (
 	"image"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -605,6 +606,42 @@ func TestPublicAPIContracts(t *testing.T) {
 		globalKey:   (*core.LayoutBuilderElement).GlobalKey,
 		private:     (*core.LayoutBuilderElement).Private,
 		disabled:    (*core.LayoutBuilderElement).Disabled,
+	}
+	if m14d2.builder(nil) == nil {
+		t.Fatal("core.LayoutBuilder(nil) must return non-nil *LayoutBuilderElement")
+	}
+	wantConstraintsFields := []string{"MinWidth", "MaxWidth", "MinHeight", "MaxHeight"}
+	constraintsType := reflect.TypeFor[core.BoxConstraints]()
+	if constraintsType.NumField() != len(wantConstraintsFields) {
+		t.Fatalf("BoxConstraints field count = %d, want %d", constraintsType.NumField(), len(wantConstraintsFields))
+	}
+	for i, want := range wantConstraintsFields {
+		if field := constraintsType.Field(i); field.Name != want || field.Type.Kind() != reflect.Float32 {
+			t.Fatalf("BoxConstraints field %d = %s %s, want %s float32", i, field.Name, field.Type, want)
+		}
+	}
+	wantConstraintsMethods := []string{
+		"HasBoundedWidth", "HasBoundedHeight", "HasTightWidth", "HasTightHeight",
+		"IsTight", "Constrain", "Smallest", "Biggest",
+	}
+	for _, lock := range []struct {
+		typ  reflect.Type
+		want []string
+	}{
+		{constraintsType, wantConstraintsMethods},
+		{reflect.PointerTo(constraintsType), wantConstraintsMethods},
+		{reflect.TypeFor[*core.LayoutBuilderElement](), []string{
+			"Style", "Paint", "Ref", "ID", "ScopeID", "Key", "GlobalKey", "Private", "Disabled",
+		}},
+	} {
+		if lock.typ.NumMethod() != len(lock.want) {
+			t.Fatalf("%s method count = %d, want %d", lock.typ, lock.typ.NumMethod(), len(lock.want))
+		}
+		for method := range lock.typ.Methods() {
+			if !slices.Contains(lock.want, method.Name) {
+				t.Fatalf("unexpected exported method on %s: %q", lock.typ, method.Name)
+			}
+		}
 	}
 	var _ core.Element = m14d2.builder(nil)
 	if m14d2.hasBoundedW == nil || m14d2.hasBoundedH == nil || m14d2.hasTightW == nil ||

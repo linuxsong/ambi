@@ -339,7 +339,7 @@ func r10ScopeLimitRoot(epoch *State[int], wrap func(on bool, deep Element) Eleme
 // pending on "deep", which is the state these cases exist for.
 func r10RequireScopeLimitDeferral(t *testing.T, hc *headlessCore) {
 	t.Helper()
-	if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 {
+	if got := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); got != 1 {
 		t.Fatalf("iteration-limit errors = %d, want 1 (errs=%v)", got, hc.Errors())
 	}
 	if !findNodeByID(hc.win.pipeline.tree.rootNode(), "deep").layoutBuilderCold().subReconcileDirty {

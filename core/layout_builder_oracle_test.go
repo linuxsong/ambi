@@ -11,9 +11,14 @@ import (
 	"github.com/linuxsong/ambi/internal/layout"
 )
 
-func countMatchingErrors(errs []error, target error) int {
+// countMatchingErrors counts target in errs and fails on any Oracle mismatch among them.
+func countMatchingErrors(t *testing.T, errs []error, target error) int {
+	t.Helper()
 	total := 0
 	for _, err := range errs {
+		if _, mismatch := errors.AsType[oracleMismatchError](err); mismatch {
+			t.Fatalf("oracle mismatch among the reported errors: %v", err)
+		}
 		if errors.Is(err, target) {
 			total++
 		}
@@ -350,7 +355,7 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatalf("wide initial builds direct=%d nested=%d seen=%d", directBuilds, nestedBuilds, nestedCompSeen)
 		}
 
-		hc.Resize(130, 80, 1)
+		mustOracleResize(t, hc, 130, 80)
 		tree := hc.win.pipeline.tree
 		directNode := findNodeByID(tree.rootNode(), "ovf-direct-lb")
 		nestedNode := findNodeByID(tree.rootNode(), "ovf-nested-lb")
@@ -367,7 +372,7 @@ func TestLayoutBuilderHiddenCollapsedAndPausedPath2Oracle(t *testing.T) {
 			t.Fatalf("collapsed nested LB should update inner Func via Path 2 only: nestedBuilds=%d seen=%d", nestedBuilds, nestedCompSeen)
 		}
 
-		hc.Resize(360, 80, 1)
+		mustOracleResize(t, hc, 360, 80)
 		if directNode.flags&flagCollapsed != 0 || nestedNode.flags&flagCollapsed != 0 {
 			t.Fatal("expected both LBs uncollapsed after expanding back to 360")
 		}
@@ -412,7 +417,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		ovNode := findFirstKind(pipe.tree.rootNode(), kindOverlay)
 		ovNode.overlayCold().ovDirty |= ovDirtyLayout
 		pipe.tree.markOverlaySubDirty(ovNode)
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if gotDelta := pipe.counters.Layouts - layoutsBefore; gotDelta != 1 {
 			t.Fatalf("Overlay LB layout delta = %d, want 1", gotDelta)
 		}
@@ -431,7 +436,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 			PositionX: ovInfo.Bounds.X + 10,
 			PositionY: ovInfo.Bounds.Y + 10,
 		})
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if pipe.counters.Layouts != layoutsBeforeHover {
 			t.Fatalf("Overlay hover unexpectedly ran layout: %d -> %d", layoutsBeforeHover, pipe.counters.Layouts)
 		}
@@ -698,7 +703,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		}
 		// Manually re-pause outer and trigger a frame at 120x120 -> resetFallbackPausedInScope unpauses outer & prunes inner!
 		outerEB.boundaryCold().fallbackLayoutPaused = true
-		hc.Resize(250, 200, 1)
+		mustOracleResize(t, hc, 250, 200)
 		if outerEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("outer EB should unpause on positive area")
 		}
@@ -748,7 +753,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		colEB := findNodeByID(hcCol.win.pipeline.tree.rootNode(), "col-eb")
 		// Shrink OverflowRow so col-eb is collapsed, mark paused, run layout -> IsCollapsed keeps paused!
 		colEB.boundaryCold().fallbackLayoutPaused = true
-		hcCol.Resize(140, 80, 1)
+		mustOracleResize(t, hcCol, 140, 80)
 		if !colEB.boundaryCold().fallbackLayoutPaused {
 			t.Fatal("collapsed fallback must keep fallbackLayoutPaused=true")
 		}
@@ -761,7 +766,7 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 			t.Fatal("retry() must clear failed and fallbackLayoutPaused")
 		}
 		// Re-fail and reset via ResetKey.
-		hcCol.Resize(300, 80, 1)
+		mustOracleResize(t, hcCol, 300, 80)
 		runLBFrames(t, hcCol, func(any) { failCol.Set(true) })
 		colEB.boundaryCold().fallbackLayoutPaused = true
 		runLBFrames(t, hcCol, func(any) {
@@ -889,7 +894,7 @@ func TestLayoutBuilderDiscreteInputCursorAndMigration(t *testing.T) {
 		if !hc.win.hasLogicalWorkForDiscreteFlush() {
 			t.Fatal("main real parity change must return true from hasLogicalWorkForDiscreteFlush")
 		}
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		mainBoxInfo, err := hc.Inspect("main-cur-box")
 		if err != nil {
 			t.Fatalf("inspect main-cur-box: %v", err)
@@ -901,7 +906,7 @@ func TestLayoutBuilderDiscreteInputCursorAndMigration(t *testing.T) {
 			PositionX: mainBoxInfo.Bounds.X + 10,
 			PositionY: mainBoxInfo.Bounds.Y + 10,
 		})
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if hc.win.cursor.committed != CursorPointer {
 			t.Fatalf("main LB cursor = %v, want CursorPointer", hc.win.cursor.committed)
 		}
@@ -920,7 +925,7 @@ func TestLayoutBuilderDiscreteInputCursorAndMigration(t *testing.T) {
 		if !hc.win.hasLogicalWorkForDiscreteFlush() {
 			t.Fatal("overlay real parity change must return true from hasLogicalWorkForDiscreteFlush")
 		}
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		ovBoxInfo, err := hc.Inspect("ov-cur-box")
 		if err != nil {
 			t.Fatalf("inspect ov-cur-box: %v", err)
@@ -932,7 +937,7 @@ func TestLayoutBuilderDiscreteInputCursorAndMigration(t *testing.T) {
 			PositionX: ovBoxInfo.Bounds.X + 10,
 			PositionY: ovBoxInfo.Bounds.Y + 10,
 		})
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if hc.win.cursor.committed != CursorText {
 			t.Fatalf("overlay LB cursor = %v, want CursorText", hc.win.cursor.committed)
 		}
@@ -1120,7 +1125,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if d9Builds != 0 {
 			t.Fatalf("depth 9 must be blocked: d9Builds=%d", d9Builds)
 		}
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderMaxDepthExceeded); cnt != 1 {
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderMaxDepthExceeded); cnt != 1 {
 			t.Fatalf("max-depth error count = %d, want 1 (errs=%v)", cnt, hc.Errors())
 		}
 		d9Node := findNodeByID(hc.win.pipeline.tree.rootNode(), "d9-lb")
@@ -1137,7 +1142,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
 			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
 		}
-		if d9Builds != 0 || countMatchingErrors(hc.Errors(), errLayoutBuilderMaxDepthExceeded) != 1 {
+		if d9Builds != 0 || countMatchingErrors(t, hc.Errors(), errLayoutBuilderMaxDepthExceeded) != 1 {
 			t.Fatalf("frozen depth 9 should not rebuild or re-report: builds=%d errs=%v", d9Builds, hc.Errors())
 		}
 		if hc.win.hasLogicalWorkForDiscreteFlush() {
@@ -1181,7 +1186,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if len(observedWidths) != 2 || observedWidths[0] != 300 || observedWidths[1] != 270 {
 			t.Fatalf("unexpected cycle-b observed widths: %v", observedWidths)
 		}
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderCycle); cnt < 1 {
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderCycle); cnt < 1 {
 			t.Fatalf("cycle error count = %d, want >= 1 (errs=%v)", cnt, hc.Errors())
 		}
 		lbBNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "cycle-b")
@@ -1193,9 +1198,9 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		}
 
 		// Next frame unchanged -> stays frozen (inheritedFreeze), 0 new builds, 0 duplicate errors.
-		errsBefore := countMatchingErrors(hc.Errors(), errLayoutBuilderCycle)
-		hc.Frame()
-		if lbBCalls != 2 || countMatchingErrors(hc.Errors(), errLayoutBuilderCycle) != errsBefore {
+		errsBefore := countMatchingErrors(t, hc.Errors(), errLayoutBuilderCycle)
+		mustOracleFrame(t, hc)
+		if lbBCalls != 2 || countMatchingErrors(t, hc.Errors(), errLayoutBuilderCycle) != errsBefore {
 			t.Fatalf("frozen cycle-b rebuilt or re-reported: calls=%d errs=%v", lbBCalls, hc.Errors())
 		}
 
@@ -1228,7 +1233,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if c4Built != 0 {
 			t.Fatalf("wave-17 pre-check must NOT invoke C4 buildFn (0 mutation): got %d", c4Built)
 		}
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
 			t.Fatalf("iteration limit error count = %d, want 1 (errs=%v)", cnt, hc.Errors())
 		}
 		c4Node := findNodeByID(hc.win.pipeline.tree.rootNode(), "wave17-c4")
@@ -1251,7 +1256,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		if hc.win.pipeline.counters.Layouts <= layoutsBefore {
 			t.Fatalf("expected Phase 3b layout pass on sibling width change: layouts=%d", hc.win.pipeline.counters.Layouts)
 		}
-		if c4Built != 0 || countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit) != 1 {
+		if c4Built != 0 || countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit) != 1 {
 			t.Fatalf("frozen wave17-c4 should stay frozen: built=%d errs=%v", c4Built, hc.Errors())
 		}
 		if hc.win.hasLogicalWorkForDiscreteFlush() {
@@ -1462,7 +1467,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		}
 		root := Column(children...).Style(NewStyle().Width(440).Height(120).Build())
 		hc := newLBHeadless(t, root, 440, 120, false)
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
 			t.Fatalf("18th overlay initial limit error count = %d, want 1", cnt)
 		}
 		// Consecutive frame hitting limit again must stay silent (frameEpoch == prev + 1).
@@ -1470,14 +1475,14 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		lastOv := pipe.tree.arena.resolve(pipe.tree.overlays[len(pipe.tree.overlays)-1])
 		lastOv.overlayCold().ovDirty |= ovDirtyContent
 		pipe.tree.markOverlaySubDirty(lastOv)
-		hc.Frame()
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
+		mustOracleFrame(t, hc)
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); cnt != 1 {
 			t.Fatalf("consecutive limit frame should be deduplicated: count=%d", cnt)
 		}
 		// Recover for 1 frame (clean epoch gap), then hit again -> must re-report!
 		runLBFrames(t, hc, func(any) { trigger17.Set(false) })
 		runLBFrames(t, hc, func(any) { trigger17.Set(true) })
-		if cnt := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); cnt != 2 {
+		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); cnt != 2 {
 			t.Fatalf("expected re-report after recovery gap: count=%d, want 2", cnt)
 		}
 	})
@@ -2552,12 +2557,12 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		if !hc.Animating() {
 			t.Fatal("LB calling cx.stillMoving() must report Animating() == true")
 		}
-		hc.Advance(16 * time.Millisecond)
+		mustOracleAdvance(t, hc, 16*time.Millisecond)
 		if len(sawTimes) < 2 || sawTimes[len(sawTimes)-1] != 16 {
 			t.Fatalf("FrameClock continuation failed for subPostLayout: sawTimes=%v", sawTimes)
 		}
 		moving = false
-		hc.Advance(16 * time.Millisecond)
+		mustOracleAdvance(t, hc, 16*time.Millisecond)
 		if hc.Animating() {
 			t.Fatal("Animating() must turn false after LB stops calling stillMoving()")
 		}
@@ -2566,19 +2571,19 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		hc.win.Run(func(cx *Cx) {
 			sc.ScrollToY(cx, 80, ScrollOptions{})
 		})
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if got := sc.Offset().Y; got != 80 {
 			t.Fatalf("scroll offset = %v, want 80", got)
 		}
 		ephemeralID := focusRef.NodeID()
 		hc.Focus(uint64(ephemeralID))
-		hc.Frame()
+		mustOracleFrame(t, hc)
 		if hc.FocusedNode() != uint64(ephemeralID) {
 			t.Fatalf("focused node = %v, want %v", hc.FocusedNode(), ephemeralID)
 		}
 
 		// Pure resize unmounts ephemeral-focus while keeping ScrollView offset=80 and safely handling PreChangeSnapshot!
-		hc.Resize(200, 140, 1)
+		mustOracleResize(t, hc, 200, 140)
 		if got := sc.Offset().Y; got != 80 {
 			t.Fatalf("scroll offset lost across LB resize: got %v, want 80", got)
 		}

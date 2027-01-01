@@ -209,6 +209,13 @@ func sameDepSet(a, b []depRecord) bool {
 	return true
 }
 
+// ownsSubscriptions reports whether s subscribes to the sources it recorded. In a
+// reference tree only VirtualScroll rows record shared State and Computed sources, which
+// must stay untouched. Everything else there records just the tree's own providers.
+func (s *nodeSubscriber) ownsSubscriptions() bool {
+	return s.tree == nil || !s.tree.arena.isVerifyArena || s.kind != subVirtualRow
+}
+
 func (s *nodeSubscriber) commitRecord() {
 	if !s.recording {
 		return
@@ -227,7 +234,7 @@ func (s *nodeSubscriber) commitRecord() {
 		s.finishCommitDeps(s.deps)
 		return
 	}
-	if s.tree == nil || !s.tree.arena.isVerifyArena {
+	if s.ownsSubscriptions() {
 		for _, oldRec := range old {
 			if !containsDep(next, oldRec.dep) {
 				oldRec.dep.depUnsubscribe(s)
@@ -313,7 +320,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 			}
 		}
 		if !updated {
-			if s.tree == nil || !s.tree.arena.isVerifyArena {
+			if s.ownsSubscriptions() {
 				newRec.dep.depSubscribe(s)
 			}
 			s.deps = append(s.deps, newRec)
@@ -348,7 +355,7 @@ func (s *nodeSubscriber) abortRecord() {
 }
 
 func (s *nodeSubscriber) clearDeps() {
-	if s.tree == nil || !s.tree.arena.isVerifyArena {
+	if s.ownsSubscriptions() {
 		for _, rec := range s.deps {
 			rec.dep.depUnsubscribe(s)
 		}

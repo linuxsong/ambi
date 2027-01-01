@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
@@ -21,7 +22,26 @@ func newLBHeadless(t *testing.T, root Element, w, h float32, verify bool) *headl
 		VerifyIncrementalSet: true,
 	})
 	t.Cleanup(hc.Close)
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("first frame oracle mismatch: %v", err)
+	}
 	return hc
+}
+
+func mustOracleResize(t *testing.T, hc *headlessCore, w, h float32) {
+	t.Helper()
+	hc.Resize(w, h, 1)
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("resize frame oracle mismatch: %v", err)
+	}
+}
+
+func mustOracleAdvance(t *testing.T, hc *headlessCore, step time.Duration) {
+	t.Helper()
+	hc.Advance(step)
+	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+		t.Fatalf("advance frame oracle mismatch: %v", err)
+	}
 }
 
 // runLBFrames applies fn in one frame, then runs one more without new input. Both
@@ -461,7 +481,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		runLBFrames(t, hc, func(any) {
 			observedLocal.Set(99)
 		})
-		hc.Resize(200, 120, 1)
+		mustOracleResize(t, hc, 200, 120)
 		idAfter := findNodeByID(tree.rootNode(), "gk-wrap").id
 		if idAfter != idBefore {
 			t.Fatalf("same-LB GK migration changed NodeID: %v -> %v", idBefore, idAfter)
@@ -680,7 +700,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 
 		// Resize unmounts first-holder end-to-end and commits the sealed index.
-		hc.Resize(220, 100, 1)
+		mustOracleResize(t, hc, 220, 100)
 		if _, exists := tree.globalKeys[sgk]; exists {
 			t.Fatalf("expected globalKeys[%+v] deleted after LB unmount", sgk)
 		}
@@ -842,7 +862,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 
 		// Pure resize (0 Phase 1 renders!) unmounts all three handles.
 		rendersBefore := hc.win.pipeline.counters.Renders
-		hc.Resize(200, 200, 1)
+		mustOracleResize(t, hc, 200, 200)
 		if hc.win.pipeline.counters.Renders != rendersBefore {
 			t.Fatalf("pure resize unexpectedly ran Phase 1 Renders: %d -> %d", rendersBefore, hc.win.pipeline.counters.Renders)
 		}
@@ -857,7 +877,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 
 		// Pure resize back remounts all three handles cleanly.
-		hc.Resize(360, 200, 1)
+		mustOracleResize(t, hc, 360, 200)
 		if !ref.NodeID().Valid() {
 			t.Fatal("Ref must reattach on pure-resize remount")
 		}
@@ -944,7 +964,7 @@ func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
 
 	// Pure resize narrows LB width -> Phase 3b re-layout must resync editable scroll metrics.
 	rendersBefore := hc.win.pipeline.counters.Renders
-	hc.Resize(180, 200, 1)
+	mustOracleResize(t, hc, 180, 200)
 	if hc.win.pipeline.counters.Renders != rendersBefore {
 		t.Fatalf("pure resize unexpectedly ran Phase 1: %d -> %d", rendersBefore, hc.win.pipeline.counters.Renders)
 	}
@@ -970,7 +990,7 @@ func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
 	}
 
 	// Pure resize unmounts EditableText and unbinds ScrollController cleanly.
-	hc.Resize(120, 200, 1)
+	mustOracleResize(t, hc, 120, 200)
 	if tree.scrollControllers[ctrl].Valid() {
 		t.Fatalf("ScrollController still bound after LB unmount: %v", tree.scrollControllers[ctrl])
 	}
@@ -983,7 +1003,7 @@ func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
 	}
 
 	// Pure resize remounts EditableText and rebinds ScrollController cleanly.
-	hc.Resize(360, 200, 1)
+	mustOracleResize(t, hc, 360, 200)
 	edID, err = tree.lookupByID("lb-ed")
 	if err != nil || tree.scrollControllers[ctrl] != edID {
 		t.Fatalf("ScrollController did not rebind on remount: err=%v bound=%v edID=%v", err, tree.scrollControllers[ctrl], edID)

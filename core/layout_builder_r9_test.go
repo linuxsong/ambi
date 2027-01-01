@@ -393,7 +393,8 @@ type r9ColdClass uint8
 
 const (
 	// clonedInPreFrame: copied by clonePreFrameCold (or its post-walk ID remap)
-	// for every reference node.
+	// for every reference node. Env scopes come from retainedLBCloner instead, so
+	// only trees that contain a LayoutBuilder carry them over.
 	r9ClonedInPreFrame r9ColdClass = iota + 1
 	// clonedInRetainedLB: copied only for LayoutBuilder descendants. Outside a
 	// retained builder the reference tree re-derives the field in its own Phase 1
@@ -413,11 +414,11 @@ var r9NodeColdClasses = map[string]r9ColdClass{
 	"theme": r9ClonedInPreFrame, "eachMap": r9ClonedInPreFrame, "boundary": r9ClonedInPreFrame,
 	"overlay": r9ClonedInPreFrame, "roving": r9ClonedInPreFrame, "scroll": r9ClonedInPreFrame,
 	"virtual": r9ClonedInPreFrame, "overflow": r9ClonedInPreFrame, "pinnedRow": r9ClonedInPreFrame,
-	"layoutBuilder": r9ClonedInPreFrame,
+	"layoutBuilder": r9ClonedInPreFrame, "envScopes": r9ClonedInPreFrame,
 
 	"explicitID": r9ClonedInRetainedLB, "scopeIDs": r9ClonedInRetainedLB, "buildFn": r9ClonedInRetainedLB,
 	"text": r9ClonedInRetainedLB, "interact": r9ClonedInRetainedLB,
-	"semantics": r9ClonedInRetainedLB, "observer": r9ClonedInRetainedLB, "envScopes": r9ClonedInRetainedLB,
+	"semantics": r9ClonedInRetainedLB, "observer": r9ClonedInRetainedLB,
 }
 
 // r9SharedTypes are identity handles and immutable values that both trees must share.

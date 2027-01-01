@@ -361,7 +361,14 @@ func (w *Window) ScaleSource() ReadSource[float32] {
 }
 
 func (cx *Cx) verifyShadowWindowEnv() *windowEnvValues {
-	if cx.readTarget == nil || !cx.readTarget.verifyShadow || cx.tree == nil || cx.tree.verifySourceTree == nil {
+	if cx.readTarget == nil || !cx.readTarget.verifyShadow {
+		return nil
+	}
+	return cx.verifySourceWindowEnv()
+}
+
+func (cx *Cx) verifySourceWindowEnv() *windowEnvValues {
+	if cx.tree == nil || cx.tree.verifySourceTree == nil {
 		return nil
 	}
 	win := cx.tree.verifySourceTree.win
@@ -545,10 +552,10 @@ func (cx *Cx) readWindowEdgeInset(
 	}
 	// 3. Oracle read-only snapshot.
 	if cx.tree != nil && cx.tree.arena.isVerifyArena {
+		if envKeyID != 0 && cx.verifySourceWindowEnv() != nil {
+			cx.recordDefaultEnvDep(envKeyID)
+		}
 		if env := cx.verifyShadowWindowEnv(); env != nil {
-			if envKeyID != 0 {
-				cx.recordDefaultEnvDep(envKeyID)
-			}
 			cx.recordRead(&pickState(env).src)
 		}
 		return pickVerify(cx.tree.verifyInsets)

@@ -640,3 +640,217 @@ func TestSoftOfferExhausted(t *testing.T) {
 		assertObs(t, "exhausted soft offer", got, 500, float32(math.Inf(1)), float32(got.MinHeight), float32(got.MaxHeight), true)
 	}
 }
+
+func TestFlexTightSiblingObserverIndependence(t *testing.T) {
+	tests := []struct {
+		name       string
+		wrap       FlexWrap
+		current    func(*Style)
+		sibling    func(*Style)
+		minW, maxW float32
+	}{
+		{name: "explicit minimum beside varying basis", minW: 0, maxW: 200,
+			current: func(style *Style) {
+				style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(0)
+				style.MinSize.Width = Length(0)
+			},
+			sibling: func(style *Style) { style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Auto() },
+		},
+		{name: "growing explicit size on a wrapping line", wrap: FlexWrapWrap, minW: 0, maxW: 400,
+			current: func(style *Style) { style.Size.Width, style.FlexGrow = Length(100), 1 },
+			sibling: func(style *Style) { style.FlexGrow = 1 },
+		},
+		{name: "growing explicit minimum on a wrapping line", wrap: FlexWrapWrap, minW: 0, maxW: 400,
+			current: func(style *Style) {
+				style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(100)
+				style.MinSize.Width = Length(0)
+			},
+			sibling: func(style *Style) { style.FlexGrow = 1 },
+		},
+		{name: "fixed explicit minimum on a wrapping line", wrap: FlexWrapWrap, minW: 100, maxW: 100,
+			current: func(style *Style) {
+				style.FlexShrink, style.FlexBasis = 1, Length(100)
+				style.MinSize.Width = Length(0)
+			},
+			sibling: func(style *Style) { style.FlexGrow = 1 },
+		},
+		{name: "explicit minimum beside static observer", minW: 200, maxW: 200,
+			current: func(style *Style) {
+				style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(0)
+				style.MinSize.Width = Length(0)
+			},
+			sibling: func(style *Style) {
+				style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(0)
+				style.MinSize.Width = Length(0)
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewNode(mkStyle(func(style *Style) {
+				style.Size = Size[Dimension]{Width: Length(400), Height: Length(100)}
+				style.FlexWrap = test.wrap
+			}))
+			current, _ := softOfferObservedGrid(tree, test.current)
+			sibling, siblingLeaf := softOfferObservedGrid(tree, test.sibling)
+			tree.SetChildren(root, current, sibling)
+			tree.ObserveConstraints(current, true)
+			tree.ObserveConstraints(sibling, true)
+			var first ObservedConstraints
+			for probe, content := range []float32{0, 150, 350} {
+				tree.SetLeaf(siblingLeaf, fixedLeaf{w: content, h: 20})
+				tree.MarkDirty(siblingLeaf)
+				mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(100)})
+				got, width := tree.ObservedConstraints(current), tree.Layout(current).Size.Width
+				if probe == 0 {
+					first = got
+				}
+				if got.MinWidth != first.MinWidth || got.MaxWidth != first.MaxWidth {
+					t.Fatalf("sibling content %v changed constraints: first=%+v got=%+v width=%v", content, first, got, width)
+				}
+				if got.MinWidth == got.MaxWidth && float32(got.MinWidth) != width {
+					t.Fatalf("sibling content %v: tight width %v, layout width %v", content, got.MinWidth, width)
+				}
+				assertObs(t, test.name, got, test.minW, test.maxW, float32(got.MinHeight), float32(got.MaxHeight), true)
+			}
+		})
+	}
+}
+
+func TestGridAutoTracksStretchAfterFractionalTrack(t *testing.T) {
+	tree := NewTree()
+	root := tree.NewNode(mkStyle(func(style *Style) {
+		style.Display = DisplayGrid
+		style.Size = Size[Dimension]{Width: Length(400), Height: Length(100)}
+		style.GridTemplateColumns = NewGridTemplateTracks(
+			GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(0), MaxTrackFlexFunc(0.5))),
+			GridTemplateSingle(TrackAuto()),
+			GridTemplateSingle(TrackAuto()),
+		)
+	}))
+	fraction, _ := softOfferObservedGrid(tree, nil)
+	first, _ := softOfferObservedGrid(tree, nil)
+	second := tree.NewNode(DefaultStyle())
+	left, _ := softOfferObservedGrid(tree, func(style *Style) {
+		style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(0)
+	})
+	right, _ := softOfferObservedGrid(tree, func(style *Style) {
+		style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, Length(0)
+	})
+	tree.SetChildren(second, left, right)
+	tree.SetChildren(root, fraction, first, second)
+	for _, observed := range []NodeID{fraction, first, left, right} {
+		tree.ObserveConstraints(observed, true)
+	}
+	mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(100)})
+	for _, want := range []struct {
+		name     string
+		observed NodeID
+		width    float32
+	}{
+		{name: "fractional track", observed: fraction, width: 200},
+		{name: "stretched automatic track", observed: first, width: 100},
+		{name: "left item in a stretched automatic track", observed: left, width: 50},
+		{name: "right item in a stretched automatic track", observed: right, width: 50},
+	} {
+		got := tree.ObservedConstraints(want.observed)
+		assertObs(t, want.name, got, 0, want.width, float32(got.MinHeight), float32(got.MaxHeight), true)
+		if width := tree.Layout(want.observed).Size.Width; width != want.width {
+			t.Fatalf("%s: empty content width = %v, want the offered %v", want.name, width, want.width)
+		}
+	}
+}
+
+func TestFlexCrossPercentOfferNeedsKnownContainer(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		column    bool
+		alignSelf AlignSelf
+		offer     float32
+	}{
+		{name: "unresolved height", alignSelf: AlignSelfStart, offer: 400},
+		{name: "unresolved width", column: true, alignSelf: AlignSelfStart, offer: 400},
+		{name: "resolved height", alignSelf: AlignSelfStretch, offer: 200},
+		{name: "resolved width", column: true, alignSelf: AlignSelfStretch, offer: 200},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewNode(mkStyle(func(style *Style) {
+				style.Display = DisplayGrid
+				style.Size = Size[Dimension]{Width: Length(400), Height: Length(400)}
+			}))
+			container := tree.NewNode(mkStyle(func(style *Style) {
+				style.AlignSelf, style.JustifySelf = test.alignSelf, test.alignSelf
+				if test.column {
+					style.FlexDirection = FlexDirectionColumn
+				}
+			}))
+			observed, leaf := softOfferObservedGrid(tree, func(style *Style) {
+				if test.column {
+					style.Size.Width = Percent(50)
+				} else {
+					style.Size.Height = Percent(50)
+				}
+			})
+			tree.SetChildren(container, observed)
+			tree.SetChildren(root, container)
+			tree.ObserveConstraints(observed, true)
+			for _, content := range []float32{0, test.offer / 2, test.offer} {
+				tree.SetLeaf(leaf, fixedLeaf{w: content, h: content})
+				tree.MarkDirty(leaf)
+				mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(400)})
+				got, size := tree.ObservedConstraints(observed), tree.Layout(observed).Size
+				offer, cross := float32(got.MaxHeight), size.Height
+				if test.column {
+					offer, cross = float32(got.MaxWidth), size.Width
+				}
+				if offer != test.offer || cross > offer {
+					t.Fatalf("content %v: offer = %v, want %v; layout cross size = %v", content, offer, test.offer, cross)
+				}
+			}
+		})
+	}
+}
+
+func TestFlexTightOnWeakLineIgnoresOwnContent(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		basis Dimension
+	}{
+		{name: "definite basis", basis: Length(0)},
+		{name: "varying basis", basis: Auto()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewNode(mkStyle(func(style *Style) {
+				style.Display = DisplayGrid
+				style.Size = Size[Dimension]{Width: Length(400), Height: Length(400)}
+				style.JustifyContent = AlignContentStart
+				style.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(400)))
+			}))
+			column := tree.NewNode(mkStyle(func(style *Style) { style.FlexDirection = FlexDirectionColumn }))
+			observed, leaf := softOfferObservedGrid(tree, func(style *Style) {
+				style.FlexGrow, style.FlexShrink, style.FlexBasis = 1, 1, test.basis
+				style.MinSize.Height = Length(0)
+			})
+			sibling := tree.NewNode(mkStyle(func(style *Style) {
+				style.FlexShrink = 0
+				style.Size.Height = Length(50)
+				style.Margin.Top = Percent(10)
+			}))
+			tree.SetChildren(column, observed, sibling)
+			tree.SetChildren(root, column)
+			tree.ObserveConstraints(observed, true)
+			for _, want := range []struct{ content, height float32 }{{0, 350}, {100, 340}, {300, 320}} {
+				tree.SetLeaf(leaf, fixedLeaf{w: want.content, h: 20})
+				tree.MarkDirty(leaf)
+				mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(400), Height: Definite(400)})
+				if height := tree.Layout(observed).Size.Height; height != want.height {
+					t.Fatalf("content %v: height = %v, want %v", want.content, height, want.height)
+				}
+				assertObs(t, test.name, tree.ObservedConstraints(observed), 0, 400, 0, 400, true)
+			}
+		})
+	}
+}

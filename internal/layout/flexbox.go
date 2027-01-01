@@ -2622,15 +2622,15 @@ func (t *Tree) flexItemMainTight(constants *algoConstants, line *flexLine, item 
 		return false
 	}
 	if item.ffFlags&ffBasisVaries != 0 {
-		return item.ffFlags&ffHasAutoMin == 0 && item.aspectRatio.isNone() &&
+		return !constants.softLineWeak && item.ffFlags&ffHasAutoMin == 0 && item.aspectRatio.isNone() &&
 			item.flexGrow >= 1 && item.flexShrink >= 1 && flexOtherSiblingsInflexible(line, item)
 	}
-	if item.ffFlags&ffHasAutoMin == 0 {
-		return true
+	var capMain float64
+	if item.ffFlags&ffHasAutoMin != 0 {
+		capMain = t.flexAutoMinCap(item, dir)
 	}
-	capMain := t.flexAutoMinCap(item, dir)
 	if constants.softLineWeak {
-		return constants.isWrap && item.flexBasis >= capMain &&
+		return constants.isWrap && item.flexGrow == 0 && item.flexBasis >= capMain &&
 			item.hypotheticalOuterSize.main(dir) <= float64(constants.nodeInnerSize.main(dir))
 	}
 	if capMain > item.contentFlexFraction {
@@ -2798,9 +2798,9 @@ func buildFlexItemCrossFF(
 		offer := f64Max(crossFF.max-crossAxisSum(item.margin, dir), 0)
 		if stretched {
 			fills = crossFF.fills && !constants.isWrap
-		} else if pref := style.Size.cross(dir); unkPref && pref.Kind == DimPercent && style.BoxSizing != ContentBox {
+		} else if pref := style.Size.cross(dir); unkPref && pref.Kind == DimPercent && style.BoxSizing != ContentBox && crossFF.fills {
 			offer = crossFF.max * float64(pref.Value) / 100
-			fills = crossFF.fills
+			fills = true
 		}
 		hi = f64Min(hi, offer)
 	}

@@ -37,6 +37,7 @@ func (p *framePipeline) runLayoutPhaseTx(root *RenderNode, width, height, scale 
 			if compErr != nil {
 				p.tree.nodeErrors = append(p.tree.nodeErrors, compErr)
 			}
+			p.resetFallbackPausedInScope()
 			if p.needsLayoutPreFrameSnapshots() {
 				p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
 				p.win.ensurePreFrameFocusSnapshot(p.tree)
@@ -290,6 +291,18 @@ func (p *framePipeline) syncLayoutTree(n *RenderNode) layout.NodeID {
 func (p *framePipeline) syncLayoutTreeWithMatchMin(n *RenderNode, matchMinWidth float32) layout.NodeID {
 	p.lb.syncedPausedBoundaries = p.lb.syncedPausedBoundaries[:0]
 	p.lb.pausedSyncDepth = 0
+	// Overlay layout starts at the visual root n, so the sync below cannot visit a
+	// paused boundary above it.
+	var paused *RenderNode
+	for host := n.parentPtr; host != nil && host.isTransparentHost(); host = host.parentPtr {
+		if isPausedFallbackBoundary(host) {
+			paused = host
+		}
+	}
+	if paused != nil {
+		p.lb.syncedPausedBoundaries = append(p.lb.syncedPausedBoundaries, paused)
+		p.lb.pausedSyncDepth = 1
+	}
 	return p.syncLayoutTreeWithToolbar(n, matchMinWidth, layout.ToolbarItemFixed, 0)
 }
 
@@ -303,6 +316,8 @@ func (p *framePipeline) syncLayoutTreeWithToolbar(
 }
 
 func (p *framePipeline) syncLayoutTreeWithTightBox(n *RenderNode, width, height float32) layout.NodeID {
+	p.lb.syncedPausedBoundaries = p.lb.syncedPausedBoundaries[:0]
+	p.lb.pausedSyncDepth = 0
 	return p.syncLayoutTreeInternal(n, -1, layout.ToolbarItemFixed, 0, true, width, height)
 }
 
@@ -827,8 +842,8 @@ func (p *framePipeline) syncTransparentHostLayout(
 	tightW float32,
 	tightH float32,
 ) layout.NodeID {
-	if isFailedErrorBoundary(n) {
-		if p.lb.pausedSyncDepth == 0 && isPausedFallbackBoundary(n) {
+	if isPausedFallbackBoundary(n) {
+		if p.lb.pausedSyncDepth == 0 {
 			p.lb.syncedPausedBoundaries = append(p.lb.syncedPausedBoundaries, n)
 		}
 		p.lb.pausedSyncDepth++
@@ -843,8 +858,8 @@ func (p *framePipeline) syncTransparentHostLayout(
 }
 
 func (p *framePipeline) appendSyncedTransparentChildren(n *RenderNode, tbKind layout.ToolbarItemKind, tbPrio int32) {
-	if isFailedErrorBoundary(n) {
-		if p.lb.pausedSyncDepth == 0 && isPausedFallbackBoundary(n) {
+	if isPausedFallbackBoundary(n) {
+		if p.lb.pausedSyncDepth == 0 {
 			p.lb.syncedPausedBoundaries = append(p.lb.syncedPausedBoundaries, n)
 		}
 		p.lb.pausedSyncDepth++

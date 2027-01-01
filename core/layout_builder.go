@@ -637,9 +637,7 @@ func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, t
 					lb.lastFrameBlocked = lbDiagNone
 					lb.blockedConstraints = BoxConstraints{}
 				}
-				if !p.verifyOnly {
-					lb.lastDiagCode = lbDiagNone
-				}
+				lb.lastDiagCode = lbDiagNone
 			}
 		}
 	}
@@ -1361,7 +1359,9 @@ func (p *framePipeline) computeFallbackLayoutWithBuilders(
 	if fatalErr != nil {
 		return invalidLayoutID, res.didReset, fatalErr
 	}
-	return res.fbLID, res.didReset, nil
+	// Builders that stop at the scope limit leave fbLID out of date. The caller restarts
+	// the frame for it exactly as it does after a reset.
+	return res.fbLID, res.didReset || res.hasUnsettledLayoutMutation, nil
 }
 
 func (p *framePipeline) recoverFallbackLayoutPanic(bn *RenderNode, pep *phaseErrorPanic, tx *presentRestartState) error {

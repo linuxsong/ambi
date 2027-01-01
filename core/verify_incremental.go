@@ -1109,12 +1109,16 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		}
 		dst.setEffectiveLayoutDir(src.effectiveLayoutDir())
 		idMap[src.id] = dst.id
-		if needsPreFrameCold(src) || (insideLB && src.cold != nil) {
+		if needsPreFrameCold(src) || (retained != nil && src.cold != nil && (insideLB || len(src.cold.envScopes) > 0)) {
 			clonePreFrameCold(refTree, src, dst)
 			if insideLB && src.cold != nil {
 				cloneRetainedLBDescendantCold(src.cold, dst.ensureCold())
+			}
+			if retained != nil && src.cold != nil {
 				retained.cloneProviders(src.cold, dst.cold)
-				retained.addSubscriber(src, dst)
+				if insideLB || src.kind == kindLayoutBuilder {
+					retained.addSubscriber(src, dst)
+				}
 			}
 			if src.cold != nil && src.cold.globalKey.Valid() {
 				gkPairs = append(gkPairs, gkPair{
@@ -1373,7 +1377,8 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 // the reference tree. A builder that runs no Path this frame keeps descendants built
 // in an earlier frame, so a provider changing above them must leave the same pending
 // reconcile work in both trees. The reference tree derives that work itself, which
-// takes the previous provider values and the subscriptions to them.
+// takes the previous provider values and the subscriptions to them. Providers outside
+// any builder count too, because retained content reads them as well.
 type retainedLBCloner struct {
 	refTree *treeStore
 	envs    map[*envScope]*envScope
@@ -1400,6 +1405,9 @@ func newRetainedLBCloner(mainTree, refTree *treeStore) *retainedLBCloner {
 }
 
 func (c *retainedLBCloner) cloneDefaultDep(keyID uint32, dep *sourceCore) {
+	if dep == nil {
+		return
+	}
 	refDep := &sourceCore{ownerApp: c.refTree.app}
 	c.refTree.defaultEnvDeps[keyID] = refDep
 	c.deps[dep] = refDep
@@ -1436,11 +1444,19 @@ func (c *retainedLBCloner) cloneEnvScope(src *envScope) *envScope {
 	return cloned
 }
 
-// addSubscriber queues a retained node for subscribe. Nested builders are left out:
-// their runs replay from the tape.
+// addSubscriber queues a builder or retained node for subscribe. A builder also brings
+// the trigger or Path 2 that an earlier frame left waiting. Its runs replay from the
+// tape, but a frame can stop before it reaches the builder, and then the work waits on.
 func (c *retainedLBCloner) addSubscriber(src, dst *RenderNode) {
-	if src.cold.buildSub != nil && src.kind != kindLayoutBuilder {
+	if src.cold.buildSub != nil {
 		c.subs = append(c.subs, retainedLBSub{src: src.cold.buildSub, dst: dst.cold.buildSub})
+	}
+	if src.kind == kindLayoutBuilder {
+		waiting := src.dirty & dirtyPostLayout
+		if dst.cold.layoutBuilder.subReconcileDirty {
+			waiting |= subDirtyPostLayout
+		}
+		c.refTree.markDirty(dst, waiting)
 	}
 }
 
@@ -1451,7 +1467,9 @@ func (c *retainedLBCloner) subscribe() {
 	for _, sub := range c.subs {
 		for _, rec := range sub.src.deps {
 			if dep, ok := rec.dep.(*sourceCore); ok && c.deps[dep] != nil {
-				c.deps[dep].depSubscribe(sub.dst)
+				refDep := c.deps[dep]
+				refDep.depSubscribe(sub.dst)
+				sub.dst.deps = append(sub.dst.deps, depRecord{dep: refDep, version: refDep.version})
 			}
 		}
 	}
@@ -2872,6 +2890,7 @@ func compareNodeLayoutBuilder(path string, mn, rn *RenderNode) error {
 		!boxConstraintsBitEqual(ml.lastConstraints, rl.lastConstraints) ||
 		ml.pendingParentMigrated != rl.pendingParentMigrated ||
 		ml.lastFrameBlocked != rl.lastFrameBlocked ||
+		ml.lastDiagCode != rl.lastDiagCode ||
 		!boxConstraintsBitEqual(ml.blockedConstraints, rl.blockedConstraints) {
 		return mismatchf("%s layoutBuilderCold mismatch", path)
 	}

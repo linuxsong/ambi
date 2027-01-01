@@ -1988,3 +1988,116 @@ func TestObservedConstraintsZeroToOneChildRandomFixedPoint(t *testing.T) {
 		t.Fatalf("insufficient 0->1 tight coverage: tightX=%d tightY=%d", tightXCount, tightYCount)
 	}
 }
+
+func TestObservedConstraintsSiblingFeedForwardAfterObserverRemoval(t *testing.T) {
+	avail := Size[AvailableSpace]{Width: Definite(400), Height: Definite(100)}
+	flex1 := func(basis Dimension, maxWidth Dimension) Style {
+		return mkStyle(func(s *Style) {
+			s.Display = DisplayGrid
+			s.FlexGrow, s.FlexShrink, s.FlexBasis = 1, 1, basis
+			s.MaxSize.Width = maxWidth
+		})
+	}
+	for _, test := range []struct {
+		name   string
+		remove func(tree *Tree, wrapper, spacer, other NodeID)
+	}{
+		{name: "stop observing", remove: func(tree *Tree, _, _, other NodeID) { tree.ObserveConstraints(other, false) }},
+		{name: "detach", remove: func(tree *Tree, wrapper, spacer, _ NodeID) { tree.SetChildren(wrapper, spacer) }},
+		{name: "remove", remove: func(tree *Tree, _, _, other NodeID) { tree.Remove(other) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewNode(mkStyle(func(s *Style) {
+				s.Size = Size[Dimension]{Width: Length(400), Height: Length(100)}
+			}))
+			current := tree.NewNode(flex1(Length(0), Length(100)))
+			wrapper := tree.NewNode(mkStyle(func(s *Style) { s.FlexGrow, s.FlexShrink = 1, 1 }))
+			spacer := tree.NewNode(mkStyle(func(s *Style) { s.Size = Size[Dimension]{Width: Length(10), Height: Length(10)} }))
+			other := tree.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid }))
+			tree.SetChildren(wrapper, spacer, other)
+			tree.SetChildren(root, current, wrapper)
+			tree.ObserveConstraints(current, true)
+			tree.ObserveConstraints(other, true)
+			mustComputeObs(t, tree, root, avail)
+			tree.MarkDirty(root)
+			mustComputeObs(t, tree, root, avail)
+			assertObs(t, "flexible observers are mutually blind", tree.ObservedConstraints(current), 0, 100, 100, 100, true)
+
+			test.remove(tree, wrapper, spacer, other)
+			mustComputeObs(t, tree, root, avail)
+			got := tree.ObservedConstraints(current)
+			tree.InvalidateAll()
+			mustComputeObs(t, tree, root, avail)
+			if fresh := tree.ObservedConstraints(current); got != fresh {
+				t.Fatalf("stale constraints after removal: got %+v, fresh %+v", got, fresh)
+			}
+			assertObs(t, "only observer left", got, 100, 100, 100, 100, true)
+			if width := tree.Layout(current).Size.Width; width != 100 {
+				t.Fatalf("tight width 100, layout width %v", width)
+			}
+		})
+	}
+}
+
+func TestObservedConstraintsGridAspectRatioTransferredMinimum(t *testing.T) {
+	avail := Size[AvailableSpace]{Width: Definite(400), Height: Definite(300)}
+	inf := float32(math.Inf(1))
+	for _, test := range []struct {
+		name                   string
+		columns, rows          TrackSizingFunction
+		height                 float32
+		mutate                 func(*Style)
+		minW, maxW, minH, maxH float32
+	}{
+		{name: "transferred height above maximum", columns: TrackAuto(), rows: TrackLength(300), height: 300, minW: 100, maxW: 100, minH: 0, maxH: inf,
+			mutate: func(s *Style) { s.MinSize.Width, s.MaxSize.Height = Length(100), Length(60) }},
+		{name: "transferred width above maximum", columns: TrackLength(300), rows: TrackAuto(), height: 300, minW: 0, maxW: inf, minH: 0, maxH: inf,
+			mutate: func(s *Style) { s.MinSize.Height, s.MaxSize.Width = Length(100), Length(60) }},
+		{name: "transferred width above stretched width", columns: TrackLength(30), rows: TrackAuto(), height: 300, minW: 0, maxW: inf, minH: 0, maxH: inf,
+			mutate: func(s *Style) { s.MinSize.Height, s.JustifySelf = Length(100), AlignSelfStretch }},
+		{name: "transferred height equals maximum above stretched height", columns: TrackLength(300), rows: TrackMinMax(MinTrackLengthFunc(0), MaxTrackAutoFunc()), height: 50,
+			minW: 100, maxW: inf, minH: 0, maxH: inf,
+			mutate: func(s *Style) {
+				s.MinSize.Width, s.MaxSize.Height, s.AlignSelf = Length(100), Length(100), AlignSelfStretch
+			}},
+		{name: "transferred height equals maximum", columns: TrackLength(300), rows: TrackLength(300), height: 300, minW: 100, maxW: 100, minH: 0, maxH: 100,
+			mutate: func(s *Style) { s.MinSize.Width, s.MaxSize.Height = Length(100), Length(100) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tree := NewTree()
+			grid := tree.NewNode(mkStyle(func(s *Style) {
+				s.Display = DisplayGrid
+				s.Size = Size[Dimension]{Width: Length(400), Height: Length(test.height)}
+				s.JustifyContent, s.AlignContent = AlignContentStart, AlignContentStart
+				s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(test.columns))
+				s.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(test.rows))
+			}))
+			observed := tree.NewNode(mkStyle(func(s *Style) {
+				s.Display = DisplayGrid
+				s.AspectRatio = 1
+				s.AlignSelf, s.JustifySelf = AlignSelfStart, AlignSelfStart
+				test.mutate(s)
+			}))
+			tree.SetChildren(grid, observed)
+			tree.ObserveConstraints(observed, true)
+			obs, _ := assertZeroToOneFixedPoint(t, test.name, tree, grid, observed, avail, []Leaf{
+				fixedLeaf{w: 0, h: 0}, fixedLeaf{w: 30, h: 15}, fixedLeaf{w: 500, h: 250},
+			})
+			assertObs(t, test.name, obs, test.minW, test.maxW, test.minH, test.maxH, true)
+		})
+	}
+
+	tree := NewTree()
+	root := tree.NewNode(mkStyle(func(s *Style) {
+		s.Display = DisplayGrid
+		s.AspectRatio = 1
+		s.MinSize.Width, s.MaxSize.Height = Length(100), Length(60)
+	}))
+	tree.ObserveConstraints(root, true)
+	mustComputeObs(t, tree, root, avail)
+	if size := tree.Layout(root).Size; size != (Size[float32]{Width: 100, Height: 100}) {
+		t.Fatalf("root size = %v, want 100x100", size)
+	}
+	assertObs(t, "root enforces its transferred minimum", tree.ObservedConstraints(root), 100, 400, 100, inf, true)
+}

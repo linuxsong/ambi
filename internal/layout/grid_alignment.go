@@ -522,8 +522,6 @@ func newGridSoftAxis(tracks []gridTrack, axisFF feedForwardAxis, align AlignCont
 	}
 	if hasFr {
 		soft.frSize = soft.solveFr(tracks, effScale)
-	} else if autoCount > 0 && align == AlignContentStretch && (axisFF.tight || axisFF.fills) {
-		soft.share, soft.stretches = f64Max(free, 0)/float64(autoCount), true
 	}
 	var used float64
 	for i := range tracks {
@@ -531,6 +529,11 @@ func newGridSoftAxis(tracks []gridTrack, axisFF feedForwardAxis, align AlignCont
 		used += size
 	}
 	soft.rest = f64Max(soft.space-used, 0)
+	if autoCount > 0 && align == AlignContentStretch && (axisFF.tight || axisFF.fills) &&
+		(!hasFr || soft.rest > soft.space*1e-9) {
+		soft.share, soft.stretches = soft.rest/float64(autoCount), true
+		soft.rest = 0
+	}
 	return soft
 }
 
@@ -765,5 +768,7 @@ func (t *Tree) buildGridItemFeedForward(
 		unkMax:          unkMaxY,
 		polluted:        pollutedY,
 	})
-	return newFeedForwardCtx(outX, outY)
+	itemFF := newFeedForwardCtx(outX, outY)
+	itemFF.gridItem = true
+	return itemFF
 }

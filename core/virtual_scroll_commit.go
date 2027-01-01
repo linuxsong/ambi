@@ -664,6 +664,9 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 			if compErr != nil {
 				panic(compErr)
 			}
+			// An in-row boundary may have replaced the row's visual root.
+			visRoot = firstVisualRowNode(rowNode)
+			visVisible = visRoot != nil && visRoot.flags&flagStyleHidden == 0
 		} else {
 			rowLID = p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
 			if rowLID != invalidLayoutID {
@@ -678,6 +681,7 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 				if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
 					panic(err)
 				}
+				p.resetFallbackPausedInScope()
 			}
 		}
 		p.placeNode(rowNode, item.rowX, item.rowY, ctx.scale, false)
@@ -711,9 +715,12 @@ func (p *framePipeline) runVirtualRowLayoutWithBuilders(
 		failure:    &failure,
 	}
 	res := p.runLayoutBuilderScopeLoop(scope, st, func() lbComputeOutcome {
+		// A boundary that recovered in the last wave leaves an unstyled fallback. A panic
+		// here reaches the recovery loop in styleLayoutPlaceRowWithRecoveryStep2.
+		p.resolveStyleNode(rowNode, ctx.styleCtx, 0, false)
 		rowLID := p.syncLayoutTreeWithTightBox(rowNode, item.rowW, item.rowH)
 		if rowLID == invalidLayoutID {
-			return lbComputeOutcome{fbLID: invalidLayoutID}
+			return lbComputeOutcome{fbLID: invalidLayoutID, noLayout: true}
 		}
 		avail := layout.Size[layout.AvailableSpace]{
 			Width:  layout.Definite(item.rowW),
@@ -724,7 +731,7 @@ func (p *framePipeline) runVirtualRowLayoutWithBuilders(
 			RoundingOrigin: layout.Point[float32]{X: item.rowX, Y: item.rowY},
 		}
 		if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
-			return lbComputeOutcome{fbLID: rowLID, compErr: err}
+			return lbComputeOutcome{fbLID: rowLID, compErr: err, noLayout: true}
 		}
 		return lbComputeOutcome{fbLID: rowLID, computedVisible: true}
 	})

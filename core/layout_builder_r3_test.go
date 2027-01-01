@@ -464,7 +464,7 @@ func TestLBVirtualRowScopeLimitEpochMatchesOracle(t *testing.T) {
 	if pipe.lastVerifyErr != nil {
 		t.Fatalf("scope-limit frame diverged from oracle: %v", pipe.lastVerifyErr)
 	}
-	if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+	if got := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
 		t.Fatalf("errors = %v, want exactly one iteration-limit error", hc.Errors())
 	}
 	if refTree == nil {
@@ -508,7 +508,7 @@ func TestLBVirtualRowReusedAfterScopeLimitMatchesOracle(t *testing.T) {
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("%s: VerifyIncremental: %v", stage, err)
 		}
-		if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != wantReports || len(hc.Errors()) != wantReports {
+		if got := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); got != wantReports || len(hc.Errors()) != wantReports {
 			t.Fatalf("%s: errors = %v, want %d iteration-limit errors", stage, hc.Errors(), wantReports)
 		}
 		if rowBuilds != wantRowBuilds || len(vc.mountedRows) != 2 {
@@ -567,7 +567,7 @@ func TestLBRootVirtualScrollIdleFrameKeepsRowBlockedState(t *testing.T) {
 		if blocked == 0 {
 			t.Fatalf("%s: no row LayoutBuilder kept its blocked state", stage)
 		}
-		if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+		if got := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
 			t.Fatalf("%s: errors = %v, want exactly one iteration-limit error", stage, hc.Errors())
 		}
 	}
@@ -659,7 +659,7 @@ func TestLBUnsettledVirtualRowAndOverlayConvergeNextFrame(t *testing.T) {
 			pipe := hc.win.pipeline
 			root := pipe.tree.rootNode()
 			ov := findFirstKind(root, kindOverlay).overlayCold()
-			if got := countMatchingErrors(hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
+			if got := countMatchingErrors(t, hc.Errors(), errLayoutBuilderIterationLimit); got != 1 || len(hc.Errors()) != 1 {
 				t.Fatalf("errors = %v, want exactly one iteration-limit error", hc.Errors())
 			}
 			if tail := findNodeByID(root, "r4-cap-tail"); tail == nil || len(tail.children) != 0 {

@@ -1494,7 +1494,7 @@ func (cx *Cx) Theme() *Theme {
 		cx.readTarget.readScope = true
 	}
 	if cx.themeDep != nil {
-		cx.recordRead(cx.themeDep)
+		cx.recordProviderRead(cx.themeDep)
 	}
 	if cx.theme != nil {
 		return cx.theme
@@ -1515,7 +1515,7 @@ func (cx *Cx) LayoutDirection() LayoutDirection {
 		cx.readTarget.readScope = true
 	}
 	if cx.layoutDirDep != nil {
-		cx.recordRead(cx.layoutDirDep)
+		cx.recordProviderRead(cx.layoutDirDep)
 	}
 	if cx.layoutDir != LayoutDirectionAutomatic {
 		return cx.layoutDir
@@ -1554,6 +1554,34 @@ func (cx *Cx) recordRead(dep depNode) {
 	cx.readTarget.record(dep)
 }
 
+// inReferenceTree reports whether cx runs in the Oracle's reference tree.
+func (cx *Cx) inReferenceTree() bool {
+	return cx.tree != nil && cx.tree.arena.isVerifyArena
+}
+
+// recordProviderRead is recordRead for a source that belongs to the running tree, such
+// as a theme or environment scope. A reference tree records it although its run is
+// read-only, because subscribing changes nothing outside that tree.
+func (cx *Cx) recordProviderRead(dep *sourceCore) {
+	if cx.inReferenceTree() && !cx.isExpired() && cx.readTarget != nil {
+		cx.readTarget.record(dep)
+		return
+	}
+	cx.recordRead(dep)
+}
+
+// recordAppEnvRead records the App-level source behind an environment key. A reference
+// tree records its own stand-in, so the shared source gains no subscriber.
+func (cx *Cx) recordAppEnvRead(keyID uint32, dep *sourceCore) {
+	if !cx.inReferenceTree() || cx.readTarget == nil || cx.readTarget.verifyShadow {
+		cx.recordRead(dep)
+		return
+	}
+	if standIn := cx.defaultEnvDeps[keyID]; standIn != nil {
+		cx.recordProviderRead(standIn)
+	}
+}
+
 func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {
 	if cx == nil || cx.isExpired() {
 		return false
@@ -1570,7 +1598,7 @@ func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
 	if cx == nil || cx.isExpired() || keyID == 0 || cx.defaultEnvDeps == nil || cx.readTarget == nil {
 		return
 	}
-	if cx.app.isVerifyReadOnly() && !cx.readTarget.verifyShadow {
+	if cx.app.isVerifyReadOnly() && !cx.inReferenceTree() {
 		return
 	}
 	dep := cx.defaultEnvDeps[keyID]
@@ -1578,7 +1606,7 @@ func (cx *Cx) recordDefaultEnvDep(keyID uint32) {
 		dep = &sourceCore{ownerApp: cx.app}
 		cx.defaultEnvDeps[keyID] = dep
 	}
-	cx.recordRead(dep)
+	cx.recordProviderRead(dep)
 }
 
 func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
@@ -1592,7 +1620,7 @@ func (cx *Cx) lookupEnvScope(keyID uint32, op string) (any, bool) {
 	for s := cx.env; s != nil; s = s.parent {
 		if s.keyID == keyID {
 			if s.dep != nil {
-				cx.recordRead(s.dep)
+				cx.recordProviderRead(s.dep)
 			}
 			return s.val, true
 		}
@@ -1612,7 +1640,7 @@ func (cx *Cx) ControlSize() ControlSize {
 		}
 	}
 	if cx.app != nil {
-		cx.recordRead(cx.app.ensureControlSizeDep())
+		cx.recordAppEnvRead(controlSizeEnvKey.id, cx.app.ensureControlSizeDep())
 		return effectiveAppControlSize(cx.app.controlSize)
 	}
 	return ControlSizeRegular
@@ -1636,7 +1664,7 @@ func (cx *Cx) ComponentStyles() *ComponentStyles {
 			continue
 		}
 		if s.dep != nil {
-			cx.recordRead(s.dep)
+			cx.recordProviderRead(s.dep)
 		}
 		if sv, ok := s.val.(componentStylesScopeVal); ok {
 			buf.push(normalizeComponentStyles(sv.styles))
@@ -1647,7 +1675,7 @@ func (cx *Cx) ComponentStyles() *ComponentStyles {
 		}
 	}
 	if !replaced && cx.app != nil {
-		cx.recordRead(cx.app.ensureComponentStylesDep())
+		cx.recordAppEnvRead(componentStylesEnvKey.id, cx.app.ensureComponentStylesDep())
 		buf.push(normalizeComponentStyles(cx.app.componentStyles))
 	}
 	layers := buf.slice()

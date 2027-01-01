@@ -30,7 +30,7 @@ func TestLayoutBuilderSoftOfferBreakpointContentProbe(t *testing.T) {
 		if delta := builds - before; delta > 2 {
 			t.Fatalf("content %v rebuilt %d times, want <= 2", width, delta)
 		}
-		if countMatchingErrors(hc.Errors(), errLayoutBuilderCycle) != 0 {
+		if countMatchingErrors(t, hc.Errors(), errLayoutBuilderCycle) != 0 {
 			t.Fatalf("content %v triggered a constraint cycle: %v", width, hc.Errors())
 		}
 	}

@@ -873,19 +873,12 @@ func (t *Tree) ObserveConstraints(id NodeID, enable bool) {
 		}
 		t.observedConstraints[id] = ObservedConstraints{}
 		t.adjustObservedAncestors(id, 1)
-		for cur := id; ; cur = t.nodes[cur].parent {
-			delete(t.observedFeedForward, cur)
-			if !t.nodes[cur].hasParent {
-				break
-			}
-		}
 		return
 	}
 	if _, ok := t.observedConstraints[id]; !ok {
 		return
 	}
 	delete(t.observedConstraints, id)
-	delete(t.observedFeedForward, id)
 	t.adjustObservedAncestors(id, -1)
 }
 
@@ -913,10 +906,10 @@ func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
 		next := t.observedSubtree[cur] + delta
 		if next <= 0 {
 			delete(t.observedSubtree, cur)
-			delete(t.observedFeedForward, cur)
 		} else {
 			t.observedSubtree[cur] = next
 		}
+		delete(t.observedFeedForward, cur)
 		if !t.nodes[cur].hasParent {
 			break
 		}

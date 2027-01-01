@@ -823,3 +823,152 @@ func TestPhysScrollableOverflowContributionUsesNodeSize(t *testing.T) {
 		}
 	}
 }
+
+// exactFitMeasuredStyle is a fixed-size scroll container whose content
+// allowance (100.1 - 3.2 - 7.4) is not exactly representable, so the float32
+// available space handed to a measure function rounds above its float64 value.
+func exactFitMeasuredStyle(direction Direction, overflow Point[Overflow]) Style {
+	style := DefaultStyle()
+	style.Direction = direction
+	style.Size = lengthSize(100.1, 100.1)
+	style.Padding = Rect[Dimension]{Left: Length(3.2), Right: Length(7.4), Top: Length(3.2), Bottom: Length(7.4)}
+	style.Overflow = overflow
+	return style
+}
+
+// echoAvailable measures a leaf as exactly the space it is offered.
+func echoAvailable(bump func(float32) float32) MeasureFunc {
+	return func(_ Size[float32], available Size[AvailableSpace]) Size[float32] {
+		return Size[float32]{Width: bump(available.Width.Value), Height: bump(available.Height.Value)}
+	}
+}
+
+func TestPhysGeometryExactFitMeasuredLeafNoPhantomScroll(t *testing.T) {
+	overflows := map[string]Point[Overflow]{
+		"x":    {X: OverflowScroll},
+		"y":    {Y: OverflowScroll},
+		"both": {X: OverflowScroll, Y: OverflowScroll},
+	}
+	for name, overflow := range overflows {
+		for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, scale := range []float32{1, 1.25, 1.5} {
+				t.Run(fmt.Sprintf("%s/dir=%v/scale=%v", name, direction, scale), func(t *testing.T) {
+					tree := NewTree()
+					root := tree.NewLeaf(exactFitMeasuredStyle(direction, overflow), echoAvailable(func(v float32) float32 { return v }))
+					mustCompute(t, tree, root, definiteAvailable(200, 200), Options{RoundingScale: scale})
+					assertZeroPhysicalScroll(t, tree, root)
+				})
+			}
+		}
+	}
+}
+
+func TestPhysGeometryGenuineMeasuredLeafOverflowIsKept(t *testing.T) {
+	bump := echoAvailable(func(v float32) float32 { return math.Nextafter32(v, float32(math.Inf(1))) })
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		t.Run(fmt.Sprintf("dir=%v", direction), func(t *testing.T) {
+			tree := NewTree()
+			root := tree.NewLeaf(exactFitMeasuredStyle(direction, Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}), bump)
+			mustCompute(t, tree, root, definiteAvailable(200, 200), Options{RoundingScale: 1})
+			geom := mustPhysicalGeometry(t, tree, root)
+			if geom.ScrollMax.X < 1 || geom.ScrollMax.Y < 1 {
+				t.Fatalf("one float32 ulp of real overflow was snapped away: ScrollMax=%+v", geom.ScrollMax)
+			}
+		})
+	}
+}
+
+// An exact-fit visible measured child must not bubble its float32 rounding
+// error into a scrolling parent.
+func TestPhysGeometryExactFitVisibleMeasuredChildNoParentScroll(t *testing.T) {
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		for _, scale := range []float32{1, 1.25} {
+			t.Run(fmt.Sprintf("dir=%v/scale=%v", direction, scale), func(t *testing.T) {
+				tree := NewTree()
+				childStyle := DefaultStyle()
+				childStyle.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
+				child := tree.NewLeaf(childStyle, echoAvailable(func(v float32) float32 { return v }))
+				parentStyle := exactFitMeasuredStyle(direction, Point[Overflow]{X: OverflowScroll, Y: OverflowScroll})
+				parent := tree.NewNode(parentStyle, child)
+				mustCompute(t, tree, parent, definiteAvailable(200, 200), Options{RoundingScale: scale})
+				assertZeroPhysicalScroll(t, tree, parent)
+			})
+		}
+	}
+}
+
+func TestLeafOverflowEnd(t *testing.T) {
+	const start, extent = 3.0, 1000.0
+	// a < mid < b are adjacent float32 values and their float64 midpoint; the
+	// tie rounds to b, whose mantissa is even.
+	a := float64(math.Float32frombits(math.Float32bits(1) + 1))
+	b := float64(math.Float32frombits(math.Float32bits(1) + 2))
+	mid := (a + b) / 2
+	below := math.Nextafter(mid, 0)
+	if float64(float32(mid)) != b || float64(float32(below)) != a {
+		t.Fatalf("fixture: float32(mid)=%v float32(below)=%v, want %v and %v", float32(mid), float32(below), b, a)
+	}
+	maxContent := availableSpace64{Kind: AvailableMaxContent}
+	tests := []struct {
+		name                  string
+		measured, span, scale float64
+		avail                 availableSpace64
+		hasLeaf               bool
+		want                  float64
+	}{
+		{"no leaf", 89.5, 89.5, 1, definite64(89.5), false, start + 89.5},
+		{"negative span", 5, -1, 1, definite64(5), true, start + 5},
+		{"infinite measured", math.Inf(1), 10, 1, definite64(10), true, start + math.Inf(1)},
+		{"infinite span", 10, math.Inf(1), 1, definite64(10), true, start + 10},
+		{"equal", 89.5, 89.5, 1, definite64(89.5), true, extent},
+		{"non-positive measured", 0, 5, 1, definite64(5), true, start},
+		{"float32 match", 89.5, 89.499998331, 1, definite64(89.499998331), true, extent},
+		{"float32 match scaled", 89.5 * 1.25, 89.499998331 * 1.25, 1.25, maxContent, true, extent},
+		{"avail midpoint tie", b, below, 1, definite64(mid), true, extent},
+		{"avail midpoint tie off by more than tolerance", b, a, 1, definite64(mid), true, start + b},
+		{"avail midpoint tie without definite space", b, below, 1, maxContent, true, start + b},
+		{"real overflow", float64(math.Nextafter32(89.5, 100)), 89.499998331, 1, definite64(89.499998331), true, start + float64(math.Nextafter32(89.5, 100))},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := leafOverflowEnd(start, tt.measured, tt.span, extent, tt.scale, tt.avail, tt.hasLeaf); got != tt.want {
+				t.Fatalf("leafOverflowEnd = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPhysGeometryChangedSinceScaleOnlyChange(t *testing.T) {
+	tree := NewTree()
+	style := DefaultStyle()
+	style.Size = lengthSize(0, 0)
+	root := tree.NewNode(style)
+	mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+	generation := tree.Generation()
+	mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 2})
+	if !tree.ChangedSince(root, generation) {
+		t.Fatal("ChangedSince missed a scale-only change")
+	}
+	if got := mustPhysicalGeometry(t, tree, root).Scale; got != 2 {
+		t.Fatalf("PhysicalGeometry.Scale = %v, want 2", got)
+	}
+	generation = tree.Generation()
+	mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 2})
+	if tree.ChangedSince(root, generation) {
+		t.Fatal("ChangedSince reported a change at an unchanged scale")
+	}
+}
+
+func TestPhysCommitAxisOverflowPositiveStartIsNotNegative(t *testing.T) {
+	f := physicalAxisFrame{local: newAxisFrame(100, line[float64]{}, line[float64]{}, line[float64]{})}
+	for i, value := range f.local {
+		f.snapped[i] = snapPhys(value)
+	}
+	// A positive overflow start whose pixel lands behind a canonical origin
+	// pixel is floored at zero, like the end.
+	f.snapped[framePaddingStart] = 3
+	start, _, scrollMin, _ := commitAxisOverflow(&f, 1e-3, 50, false)
+	if start != 0 || scrollMin != 0 {
+		t.Fatalf("start=%d min=%d, want 0 and 0", start, scrollMin)
+	}
+}

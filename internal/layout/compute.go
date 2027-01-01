@@ -215,8 +215,9 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 		// A direction flip moves the scrollbar side of PhysicalGeometry even if
 		// every stored box is unchanged.
 		rtlMoved := oldRTL != rtl && (newGeom.scrollbar.Width != 0 || oldGeom.scrollbar.Width != 0)
-		changed = oldScale <= 0 || !nodeLayoutBitEq(&n.final, &old) || newGeom != oldGeom || rtlMoved || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
-		if unroundedChanged || oldRTL != rtl || !point64BitEq(oldOrigin, origin) || !f32BitEq(oldScale, scale) {
+		scaleChanged := !f32BitEq(oldScale, scale)
+		changed = oldScale <= 0 || scaleChanged || !nodeLayoutBitEq(&n.final, &old) || newGeom != oldGeom || rtlMoved || n.collapsed != oldCollapsed || (unroundedChanged && n.leaf != nil)
+		if unroundedChanged || oldRTL != rtl || !point64BitEq(oldOrigin, origin) || scaleChanged {
 			childForcePhys = true
 		}
 	}

@@ -446,7 +446,7 @@ func commitAxisOverflow(f *physicalAxisFrame, ovStart, ovEnd float64, rtl bool) 
 		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
 		physScrollMin = qStart
 	case ovStart > tolStart:
-		qStart = signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl)
+		qStart = max(int32(0), signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl))
 	}
 	return qStart, qContentEnd, physScrollMin, physScrollMax
 }

@@ -2,6 +2,8 @@
 
 package layout
 
+import "math"
+
 // computeLeafLayout computes the size of a leaf node (a node with no
 // children) from its styles and its measure function.
 //
@@ -65,6 +67,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 	// With both dimensions fixed, measurement only contributes overflow.
 	// Still apply the full layout's clamps and ratio height to the summary.
 	var measuredSize Size[float64]
+	var measureAvailable Size[availableSpace64]
 	if inputs.runMode != runModeBaseline || !bothKnown {
 		// Compute available space.
 		leafAvailable := func(known, nodeSize, minSize, maxSize optF64, available availableSpace64, inset float64) availableSpace64 {
@@ -77,7 +80,7 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 			}
 			return available
 		}
-		measureAvailable := Size[availableSpace64]{
+		measureAvailable = Size[availableSpace64]{
 			Width:  leafAvailable(known.Width, nodeSize.Width, nodeMinSize.Width, nodeMaxSize.Width, availableSpace.Width, horizontalAxisSum(contentBoxInset)),
 			Height: leafAvailable(known.Height, nodeSize.Height, nodeMinSize.Height, nodeMaxSize.Height, availableSpace.Height, verticalAxisSum(contentBoxInset)),
 		}
@@ -130,9 +133,22 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		Right:  startPadding + measuredSize.Width,
 		Bottom: padding.Top + measuredSize.Height,
 	}
-	if isScrollContainer {
+	hasLeaf := n.leaf != nil
+	if isScrollContainer || hasLeaf {
 		frame := newBoxFrame(size, border, scrollbarInset(scrollbarGutter, style.Direction), padding)
-		addScrollContainerEndPadding(&overflow, &frame, style.Direction.isRTL(), endPadding, padding.Bottom)
+		rtl := style.Direction.isRTL()
+		contentX := frame.x[frameContentEnd] - frame.x[framePaddingStart]
+		if rtl {
+			contentX = frame.x[framePaddingEnd] - frame.x[frameContentStart]
+		}
+		contentW := frame.x[frameContentEnd] - frame.x[frameContentStart]
+		contentY := frame.y[frameContentEnd] - frame.y[framePaddingStart]
+		contentH := frame.y[frameContentEnd] - frame.y[frameContentStart]
+		overflow.Right = leafOverflowEnd(startPadding, measuredSize.Width, contentW, contentX, effScale, measureAvailable.Width, hasLeaf)
+		overflow.Bottom = leafOverflowEnd(padding.Top, measuredSize.Height, contentH, contentY, effScale, measureAvailable.Height, hasLeaf)
+		if isScrollContainer {
+			addScrollContainerEndPadding(&overflow, &frame, rtl, endPadding, padding.Bottom)
+		}
 	}
 
 	firstBaseline := none
@@ -147,6 +163,39 @@ func (t *Tree) computeLeafLayout(id NodeID, n *node, inputs layoutInput) layoutO
 		firstBaseline = leafFirstBaseline(n, size, contentBoxInset, effScale)
 	}
 	return outputFromSizes(size, overflow, firstBaseline)
+}
+
+// leafOverflowEnd returns the end of a leaf's measured content along one axis,
+// relative to its padding-box start. A measure function receives its available
+// space as float32, so a leaf that exactly fills the space it was offered can
+// report a size a float32 ulp above the float64 content allowance. Such a
+// leaf ends at the canonical content end instead of overflowing by that
+// rounding error; a size that differs in float32 terms is real overflow and
+// is kept. Only measured leaves take part: a node without a Leaf reports its
+// measured size unchanged.
+func leafOverflowEnd(startPadding, measured, contentSpan, contentExtent, effScale float64, avail availableSpace64, hasLeaf bool) float64 {
+	if !hasLeaf || contentSpan < 0 || !isFinite64(measured) || !isFinite64(contentSpan) {
+		return startPadding + measured
+	}
+	if measured == contentSpan {
+		return contentExtent
+	}
+	if measured <= 0 {
+		return startPadding + measured
+	}
+	measuredLogical := float32(measured / effScale)
+	if measuredLogical == float32(contentSpan/effScale) {
+		return contentExtent
+	}
+	// The available space is the content allowance computed along another
+	// route; it may differ from contentSpan by float64 rounding only.
+	if avail.isDefinite() && measuredLogical == float32(avail.Value/effScale) {
+		tol := edgeTolerance(0, max(math.Abs(contentSpan), math.Abs(avail.Value)))
+		if math.Abs(avail.Value-contentSpan) <= tol {
+			return contentExtent
+		}
+	}
+	return startPadding + measured
 }
 
 func leafFirstBaseline(n *node, size Size[float64], inset Rect[float64], effScale float64) optF64 {

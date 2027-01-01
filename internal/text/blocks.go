@@ -44,6 +44,10 @@ type Blocks struct {
 	width  float32
 	height float64
 	lines  int
+	// unshaped is set while some paragraph could not be shaped and has an
+	// empty line in place of its text (see keepLocked). The next update,
+	// option or style change lays out everything again.
+	unshaped bool
 
 	// reshaped and rebroken count the paragraphs shaped and broken into
 	// lines, for tests.
@@ -103,6 +107,7 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 		return
 	}
 	b.s, b.runs, b.gen = s, runs, b.fs.gen.Load()
+	b.unshaped = false
 	// Old paragraphs left beyond the new ones would keep their texts alive.
 	clear(b.paras)
 	b.paras = b.paras[:0]
@@ -112,7 +117,7 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 		blk := block{start: start}
 		blk.run, blk.nRuns = clipRuns(runs, ri, start, end)
 		ri = blk.run
-		if !b.shapeLocked(&blk, s[start:end]) {
+		if !b.shapeOrKeepLocked(&blk, s[start:end]) {
 			b.resetEmptyLocked()
 			return
 		}
@@ -268,6 +273,43 @@ func (b *Blocks) shapeLocked(blk *block, src string) bool {
 	return b.breakLocked(blk)
 }
 
+// shapeOrKeepLocked is shapeLocked, except that a paragraph that cannot be
+// shaped now keeps its text (see keepLocked). It returns false only when the
+// font system is closed.
+func (b *Blocks) shapeOrKeepLocked(blk *block, src string) bool {
+	// Once a web glyph provider has changed the generation, the other
+	// paragraphs would be laid out for nothing, calling it again for each.
+	stale := b.unshaped && b.gen != b.fs.gen.Load()
+	if !stale && b.shapeLocked(blk, src) {
+		return true
+	}
+	if b.fs.closed {
+		return false
+	}
+	b.keepLocked(blk, src)
+	return true
+}
+
+// keepLocked gives blk, which cannot be shaped, one line without glyphs that
+// still covers the bytes of its text src, so that Text and the offsets of
+// carets and lines stay valid until it can be.
+func (b *Blocks) keepLocked(blk *block, src string) {
+	b.unshaped = true
+	end := len(src)
+	if r, size := utf8.DecodeLastRuneInString(src); IsLineBreak(r) {
+		end -= size
+		if r == '\n' && end > 0 && src[end-1] == '\r' {
+			end--
+		}
+	}
+	h, rtl := b.opt.LineHeight, b.st.FallbackRightToLeft
+	blk.sh, blk.sharedP, blk.height = nil, false, float64(h)
+	blk.p = &Paragraph{
+		Lines:  []Line{{End: end, src: src, Height: h, RightToLeft: rtl}},
+		Height: h, LineHeight: h, EmptyRightToLeft: rtl,
+	}
+}
+
 // breakLocked breaks the shaped paragraph blk into lines.
 func (b *Blocks) breakLocked(blk *block) bool {
 	if b.fs.closed || blk.sh == nil {
@@ -361,8 +403,10 @@ func (b *Blocks) aggregate(k int) {
 		b.resetEmptyLocked()
 		return
 	}
-	// A file callback may have registered fonts between paragraphs.
-	if b.gen != b.fs.gen.Load() {
+	// A file callback may have registered fonts between paragraphs. Do not
+	// start over when a paragraph could not be shaped: a web glyph provider
+	// may change the generation on every call.
+	if !b.unshaped && b.gen != b.fs.gen.Load() {
 		b.rebuildLocked(b.s, b.runs)
 		return
 	}

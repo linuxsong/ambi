@@ -1,0 +1,814 @@
+package text
+
+import (
+	"fmt"
+	"math"
+	"runtime"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/webglyph"
+)
+
+// webRecorder is a provider that draws every request with fixed proportions
+// and records it. Requests whose text is in status get that status instead;
+// hook runs before every request with no lock held.
+type webRecorder struct {
+	mu     sync.Mutex
+	reqs   []webglyph.Request
+	status map[string]webglyph.Status
+	hook   func(webglyph.Request)
+}
+
+func (p *webRecorder) Rasterize(req webglyph.Request) webglyph.Result {
+	p.mu.Lock()
+	p.reqs = append(p.reqs, req)
+	st, special := p.status[req.Text]
+	hook := p.hook
+	p.mu.Unlock()
+	if hook != nil {
+		hook(req)
+	}
+	em := req.Style.SizePx
+	adv := em
+	switch {
+	case req.Text == " ":
+		adv = em / 4
+		if !special {
+			st, special = webglyph.StatusNoInk, true
+		}
+	case req.ColorMode == webglyph.ColorModeColor:
+		adv = em * 1.25
+	}
+	if special && st != webglyph.StatusReady {
+		return webglyph.Result{Status: st, Advance: adv, Ascent: em * 0.875, Descent: em * 0.25,
+			ClusterPrefixes: []float32{0, adv}, Color: req.ColorMode == webglyph.ColorModeColor}
+	}
+	w, h := max(int(em), 1), max(int(em), 1)
+	var res webglyph.Result
+	if req.ColorMode == webglyph.ColorModeColor {
+		res = makeColorResult(w, h, [4]byte{9, 8, 7, 255}, 0, em*0.875, adv, len(req.ClusterStarts))
+	} else {
+		res = makeMonoResult(w, h, 0x80, 0, em*0.875, adv, len(req.ClusterStarts))
+	}
+	res.Ascent, res.Descent = em*0.875, em*0.25
+	return res
+}
+
+// setStatus makes later requests for text return st.
+func (p *webRecorder) setStatus(text string, st webglyph.Status) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.status == nil {
+		p.status = map[string]webglyph.Status{}
+	}
+	p.status[text] = st
+}
+
+// take returns the requests since the last call.
+func (p *webRecorder) take() []webglyph.Request {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	reqs := p.reqs
+	p.reqs = nil
+	return reqs
+}
+
+// takeTexts is take returning the texts, each of which must be one cluster.
+func (p *webRecorder) takeTexts(t *testing.T) []string {
+	t.Helper()
+	var texts []string
+	for _, r := range p.take() {
+		if !slices.Equal(r.ClusterStarts, []uint32{0}) {
+			t.Errorf("request %q has clusters %v, want one", r.Text, r.ClusterStarts)
+		}
+		texts = append(texts, r.Text)
+	}
+	return texts
+}
+
+func newWebFS(tb testing.TB) (*FontSystem, *webRecorder) {
+	tb.Helper()
+	fs, p := newGoFS(tb), &webRecorder{}
+	tb.Cleanup(fs.Close)
+	fs.SetWebGlyphProvider(p)
+	return fs, p
+}
+
+// newFontlessFS returns a font system without any font, as a js build with
+// the ambi_web_no_gofont tag has it.
+func newFontlessFS(tb testing.TB) *FontSystem {
+	tb.Helper()
+	fs := newGoFS(tb)
+	tb.Cleanup(fs.Close)
+	fs.goSans, fs.goSansI, fs.goMono, fs.goMonoI = nil, nil, nil, nil
+	fs.sfntFaceCount = 0
+	clear(fs.chains)
+	return fs
+}
+
+// within fails the test when f does not return: a retry loop that never ends.
+func within(t *testing.T, what string, f func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { defer close(done); f() }()
+	select {
+	case <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("%s does not return", what)
+	}
+}
+
+func isWebFace(fs *FontSystem, id uint32) bool {
+	return id != 0 && fs.webGlyph != nil && slices.ContainsFunc(fs.webGlyph.active[:], func(ep *webGlyphEpoch) bool {
+		return ep != nil && ep.faceID == id
+	})
+}
+
+func TestShapeStructSizes(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit sizes")
+	}
+	if got := unsafe.Sizeof(sglyph{}); got != 56 {
+		t.Errorf("sizeof(sglyph) = %d, want 56", got)
+	}
+}
+
+func TestWebShapeClassify(t *testing.T) {
+	for _, tc := range []struct {
+		g    string
+		want webClass
+	}{
+		{"中", webMono}, {"の", webMono}, {"カ", webMono}, {"한", webMono}, {"ㄅ", webMono},
+		{"か\u3099", webMono}, {"葛\U000E0100", webMono}, {"《", webMono}, {"。", webMono}, {"Ａ", webMono},
+		{"😀", webColor}, {"👍🏽", webColor}, {"👨‍👩‍👧‍👦", webColor}, {"🇨🇳", webColor}, {"❤️‍🔥", webColor},
+		{"©", webMono}, {"©\uFE0E", webMono}, {"©\uFE0F", webColor}, {"™\uFE0F", webColor}, {"☺\uFE0F", webColor},
+		{"😀\uFE0E", webMono}, {"⌚", webColor}, {"⌚\uFE0E", webMono}, {"☺", webMono},
+		{"1\uFE0F\u20E3", webColor}, {"#\u20E3", webColor}, {"1", webNeutral}, {"…", webNeutral}, {" ", webNeutral},
+		{"a", webNone}, {"é", webNone}, {"Ж", webNone}, {"ب", webNone}, {"क्षि", webNone}, {"ไ", webNone},
+		{"،", webNone}, {"ـ", webNone}, {"।", webNone},
+		{"中\u0651", webMono}, {"ا\u3099", webNone}, {"\u2060\u3099", webMono},
+	} {
+		if got := classifyWeb([]rune(tc.g)); got != tc.want {
+			t.Errorf("classifyWeb(%+q) = %d, want %d", tc.g, got, tc.want)
+		}
+	}
+}
+
+// Every grapheme of CJK text and emoji is one request with one cluster, and
+// one glyph at the sum of the advances before it.
+func TestWebShapeVectors(t *testing.T) {
+	st := Style{Size: 16, Lang: "zh-CN"}
+	for _, tc := range []struct {
+		s     string
+		want  []string // distinct requests in order
+		color bool
+	}{
+		{"你好世界", []string{"你", "好", "世", "界"}, false},
+		{"好好好", []string{"好"}, false},
+		{"《中文》", []string{"《", "中", "文", "》"}, false},
+		{"かな", []string{"か", "な"}, false},
+		{"한국어", []string{"한", "국", "어"}, false},
+		{"ㄅㄆ", []string{"ㄅ", "ㄆ"}, false},
+		{"葛\U000E0100", []string{"葛\U000E0100"}, false},
+		{"😀👍🏽👨‍👩‍👧‍👦🇨🇳", []string{"😀", "👍🏽", "👨‍👩‍👧‍👦", "🇨🇳"}, true},
+		{"1️⃣2️⃣3️⃣", []string{"1️⃣", "2️⃣", "3️⃣"}, true},
+		{"©️™️☺️", []string{"©️", "™️", "☺️"}, true},
+		{"☺︎", []string{"☺︎"}, false},
+	} {
+		fs, p := newWebFS(t)
+		para := fs.Layout(tc.s, st, LayoutOptions{})
+		reqs := p.take()
+		var got []string
+		for _, r := range reqs {
+			got = append(got, r.Text)
+			if !slices.Equal(r.ClusterStarts, []uint32{0}) || (r.ColorMode == webglyph.ColorModeColor) != tc.color || r.RightToLeft {
+				t.Errorf("%q: request %+v", tc.s, r)
+			}
+		}
+		if tc.s == "☺︎" && len(reqs) == 0 {
+			continue // the Go font has it
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%q: requests %q, want %q", tc.s, got, tc.want)
+		}
+		if len(para.Lines) != 1 {
+			t.Fatalf("%q: %d lines", tc.s, len(para.Lines))
+		}
+		l, x := &para.Lines[0], float32(0)
+		for _, g := range l.Glyphs {
+			if !isWebFace(fs, g.Face) || fs.IsColorFace(g.Face) != tc.color || g.ID == 0 || g.X != x {
+				t.Errorf("%q: glyph %+v at %v", tc.s, g, x)
+			}
+			x += g.Advance
+		}
+		if l.Width != x || x == 0 {
+			t.Errorf("%q: width %v, want %v", tc.s, l.Width, x)
+		}
+	}
+}
+
+// Text the fonts cover stays with them, except for emoji with U+FE0F, and
+// scripts that join or reorder never reach the provider.
+func TestWebShapeRouting(t *testing.T) {
+	st := Style{Size: 16}
+	for _, tc := range []struct {
+		s    string
+		want []string
+	}{
+		{"Hello, world… 123 ©™", nil},
+		{"Привет Ελλάδα", nil},
+		{"السلام عليكم، ١٢٣", nil},
+		{"हिन्दी क्षत्रिय।", nil},
+		{"ภาษาไทย", nil},
+		{"שלום", nil},
+		{"\u2A0B\u2A0C", nil}, // neutral, not covered, no CJK nearby
+		{"中\u2A0B", []string{"中", "\u2A0B"}},
+		{"\u2A0B中", []string{"\u2A0B", "中"}},
+		{"か\u3099\u2A0B", []string{"か\u3099", "\u2A0B"}},
+		{"中ا\u2A0B", []string{"中"}},
+		{"中\n\u2A0B", []string{"中"}},
+		{"a中b", []string{"中"}},
+		{"中, 1文", []string{"中", "文"}},
+		{"© ©️", []string{"©️"}},
+		{"™️™", []string{"™️"}},
+	} {
+		fs, p := newWebFS(t)
+		para := fs.Layout(tc.s, st, LayoutOptions{})
+		if got := p.takeTexts(t); !slices.Equal(got, tc.want) {
+			t.Errorf("%q: requests %q, want %q", tc.s, got, tc.want)
+		}
+		if len(para.Lines) == 0 {
+			t.Errorf("%q: no lines", tc.s)
+		}
+	}
+}
+
+func TestWebShapeRequestStyle(t *testing.T) {
+	fs, p := newWebFS(t)
+	st := Style{Size: 20, Scale: 2, Weight: WeightBold, Italic: true, Lang: "ja", Family: "Noto Sans\nsans-serif"}
+	fs.LayoutRuns("中中", []Run{{End: 3, Size: 30, Weight: WeightRegular, Lang: "zh-TW"}, {End: 6}}, st, LayoutOptions{})
+	reqs := p.take()
+	if len(reqs) != 2 {
+		t.Fatalf("%d requests, want one for each style", len(reqs))
+	}
+	a, b := reqs[0].Style, reqs[1].Style
+	if a.SizePx != 30 || a.Weight != 400 || !a.Italic || a.DPR != 2 || !strings.HasPrefix(a.Lang, "zh") {
+		t.Errorf("run style %+v", a)
+	}
+	if b.SizePx != 20 || b.Weight != 700 || !b.Italic || b.DPR != 2 || b.Lang != "ja" || !slices.Equal(b.FontStack, []string{"noto sans", "sans-serif"}) {
+		t.Errorf("base style %+v", b)
+	}
+}
+
+// Wrapping, word breaking and the ellipsis cut at grapheme boundaries at any
+// width without asking the provider again.
+func TestWebShapeWidths(t *testing.T) {
+	st := Style{Size: 16}
+	for _, s := range []string{"《中文》", "世界……", "哈！！！！！！", "1️⃣2️⃣3️⃣", "你好，世界！", "👨‍👩‍👧‍👦👍🏽a中"} {
+		fs, p := newWebFS(t)
+		full := fs.Layout(s, st, LayoutOptions{})
+		p.takeTexts(t)
+		starts := map[int]bool{len(s): true}
+		for _, g := range full.Lines[0].Glyphs {
+			starts[g.Cluster] = true
+		}
+		for w := float32(1); w <= full.Width+2; w += 3.25 {
+			broken := fs.Layout(s, st, LayoutOptions{MaxWidth: w, Wrap: true, BreakWords: true})
+			end := 0
+			for i := range broken.Lines {
+				l := &broken.Lines[i]
+				if l.Start != end || !starts[l.End] {
+					t.Errorf("%q at %v: line [%d, %d) after %d", s, w, l.Start, l.End, end)
+				}
+				if !Fits(l, w) && len(l.Glyphs) > 1 {
+					t.Errorf("%q at %v: line %q with %d glyphs does not fit", s, w, s[l.Start:l.End], len(l.Glyphs))
+				}
+				end = l.End
+			}
+			if end != len(s) {
+				t.Errorf("%q at %v: lines end at %d", s, w, end)
+			}
+			whole := fs.Layout(s, st, LayoutOptions{MaxWidth: w, Wrap: true})
+			if len(whole.Lines) > len(broken.Lines) {
+				t.Errorf("%q at %v: %d lines without BreakWords, %d with it", s, w, len(whole.Lines), len(broken.Lines))
+			}
+			cut := fs.Layout(s, st, LayoutOptions{MaxWidth: w, Ellipsis: true})
+			if l := &cut.Lines[0]; !Fits(l, w) || !starts[l.End] || cut.Truncated != (full.Width > w) {
+				t.Errorf("%q at %v: ellipsis line [%d, %d) width %v, truncated %v", s, w, l.Start, l.End, l.Width, cut.Truncated)
+			}
+		}
+		if n := len(p.take()); n != 0 {
+			t.Errorf("%q: %d requests while changing the width", s, n)
+		}
+	}
+}
+
+// Typing asks only for graphemes not seen before.
+func TestWebShapeTyping(t *testing.T) {
+	fs, p := newWebFS(t)
+	s, seen := "", map[string]bool{}
+	b := fs.NewBlocks("", nil, Style{Size: 16}, LayoutOptions{MaxWidth: 60})
+	for _, r := range "今天天气很好，今天很好！" {
+		n := len(s)
+		s += string(r)
+		b.Update(s, nil, n, n, len(s))
+		var want []string
+		if !seen[string(r)] {
+			want = []string{string(r)}
+		}
+		seen[string(r)] = true
+		if got := p.takeTexts(t); !slices.Equal(got, want) {
+			t.Errorf("typing %q: requests %q, want %q", string(r), got, want)
+		}
+	}
+	for w := float32(20); w < 300; w += 7 {
+		b.SetOptions(LayoutOptions{MaxWidth: w, BreakWords: true})
+	}
+	if n := len(p.take()); n != 0 {
+		t.Errorf("%d requests while resizing", n)
+	}
+}
+
+func TestWebShapeCaretRoundTrip(t *testing.T) {
+	fs, _ := newWebFS(t)
+	for _, s := range []string{"《中文》", "👨‍👩‍👧‍👦a😀", "1️⃣中", "א😀（中）ב", "עברית😀"} {
+		p := fs.Layout(s, Style{Size: 16}, LayoutOptions{})
+		l := &p.Lines[0]
+		for _, g := range l.Glyphs {
+			// Two offsets share the edge between opposite directions.
+			edge, x := g.X, g.X+g.Advance/4
+			if g.rtl {
+				edge, x = g.X+g.Advance, g.X+g.Advance*3/4
+			}
+			if i, a := l.IndexAtX(x); l.CaretXAffinity(i, a) != edge {
+				t.Errorf("%q: glyph %d starts at %v, but the caret nearest to %v is %d, %v at %v",
+					s, g.Cluster, edge, x, i, a, l.CaretXAffinity(i, a))
+			}
+			for c := g.Cluster + 1; c < len(s) && !utf8.RuneStart(s[c]); c++ {
+				if l.CaretX(c) != l.CaretX(g.Cluster) {
+					t.Errorf("%q: caret inside the cluster at %d", s, c)
+				}
+			}
+		}
+	}
+}
+
+// Graphemes in right-to-left text are asked for with their direction (for
+// mirrored brackets) and placed from the right.
+func TestWebShapeRightToLeft(t *testing.T) {
+	fs, p := newWebFS(t)
+	s := "א😀（中）ב"
+	para := fs.Layout(s, Style{Size: 16}, LayoutOptions{})
+	dirs := map[string]bool{}
+	for _, r := range p.take() {
+		dirs[r.Text] = r.RightToLeft
+	}
+	if want := map[string]bool{"😀": true, "（": true, "中": false, "）": true}; fmt.Sprint(dirs) != fmt.Sprint(want) {
+		t.Errorf("directions %v, want %v", dirs, want)
+	}
+	l := &para.Lines[0]
+	if !l.RightToLeft {
+		t.Error("the line is not right to left")
+	}
+	x := map[int]float32{}
+	for _, g := range l.Glyphs {
+		x[g.Cluster] = g.X
+	}
+	order := []int{0, strings.Index(s, "😀"), strings.Index(s, "（"), strings.Index(s, "中"), strings.Index(s, "）"), strings.Index(s, "ב")}
+	for i := 1; i < len(order); i++ {
+		if x[order[i]] >= x[order[i-1]] {
+			t.Errorf("glyph at byte %d is not left of the one at %d", order[i], order[i-1])
+		}
+	}
+}
+
+func TestWebShapePads(t *testing.T) {
+	fs, _ := newWebFS(t)
+	s, st := "中文字", Style{Size: 16}
+	plain := fs.LayoutRuns(s, []Run{{End: 3}, {End: 6}, {End: 9}}, st, LayoutOptions{})
+	padded := fs.LayoutRuns(s, []Run{{End: 3}, {End: 6, PadStart: 5, PadEnd: 7}, {End: 9}}, st, LayoutOptions{})
+	for i, want := range []float32{0, 5, 12} {
+		if d := padded.Lines[0].Glyphs[i].X - plain.Lines[0].Glyphs[i].X; d != want {
+			t.Errorf("glyph %d moved by %v, want %v", i, d, want)
+		}
+	}
+	if d := padded.Lines[0].Width - plain.Lines[0].Width; d != 12 {
+		t.Errorf("width grew by %v, want 12", d)
+	}
+}
+
+func TestWebShapeLineBox(t *testing.T) {
+	fs, _ := newWebFS(t)
+	l := &fs.Layout("中a", Style{Size: 64}, LayoutOptions{}).Lines[0]
+	if l.Ascent < 56 || l.Descent < 16 {
+		t.Errorf("ascent %v and descent %v, want at least the 56 and 16 of the provider", l.Ascent, l.Descent)
+	}
+	if l.InkLeft > -0.5 || l.InkRight < 64 {
+		t.Errorf("ink [%v, %v)", l.InkLeft, l.InkRight)
+	}
+}
+
+// The bitmap of a glyph stays inside the ink of its line at every subpixel
+// phase the renderer may choose.
+func TestWebShapeInkCoversBitmap(t *testing.T) {
+	fs, _ := newWebFS(t)
+	p := fs.Layout("a中😀", Style{Size: 15.3}, LayoutOptions{})
+	l := &p.Lines[0]
+	for _, g := range l.Glyphs[1:] {
+		x0, _, x1, _, ok := fs.GlyphInkBounds(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+		if !ok {
+			t.Fatalf("no ink bounds for %+v", g)
+		}
+		for origin := float32(0); origin < 1; origin += 0.0625 {
+			snapped := float32(math.Floor(float64(origin + g.X)))
+			left, right := snapped+float32(x0), snapped+float32(x1)
+			if left < origin+l.InkLeft-1 || right > origin+l.InkRight+1 {
+				t.Errorf("glyph at %v: bitmap [%v, %v) outside ink [%v, %v)", origin, left, right, origin+l.InkLeft, origin+l.InkRight)
+			}
+		}
+	}
+}
+
+func TestWebShapeNoInk(t *testing.T) {
+	fs, p := newWebFS(t)
+	p.setStatus("中", webglyph.StatusNoInk)
+	g := fs.Layout("中文", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs
+	if len(g) != 2 || g[0].Face != 0 || g[0].ID != 0 || g[0].Advance != 16 || g[1].X != 16 || g[1].Face == 0 {
+		t.Errorf("glyphs %+v", g)
+	}
+}
+
+func TestWebShapeFailureFallsBack(t *testing.T) {
+	for _, st := range []webglyph.Status{webglyph.StatusTooLarge, webglyph.StatusRejected} {
+		fs, p := newWebFS(t)
+		p.setStatus("中", st)
+		p.setStatus("©️", st)
+		g := fs.Layout("中文©️", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs
+		regular := fs.goSans[0].id
+		if len(g) < 3 || g[0].Face != regular || g[0].ID != 0 || !isWebFace(fs, g[1].Face) || g[2].Face != regular || g[2].ID == 0 {
+			t.Errorf("status %v: glyphs %+v", st, g)
+		}
+
+		// Without a font there is nothing to fall back to.
+		bare := newFontlessFS(t)
+		bare.SetWebGlyphProvider(p)
+		if got := bare.Layout("中文", Style{Size: 16}, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("status %v without fonts: lines %+v", st, got.Lines)
+		}
+	}
+}
+
+// A pending glyph leaves nothing in the caches, so the next call finds it
+// ready.
+func TestWebShapePending(t *testing.T) {
+	fs, p := newWebFS(t)
+	p.setStatus("文", webglyph.StatusPending)
+	st := Style{Size: 16}
+	within(t, "Layout", func() {
+		if got := fs.Layout("中文文", st, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("pending: lines %+v", got.Lines)
+		}
+	})
+	if got := p.takeTexts(t); !slices.Equal(got, []string{"中", "文"}) {
+		t.Errorf("requests %q", got)
+	}
+	if fs.shapes.len() != 0 || fs.layouts.len() != 0 || len(fs.webGlyph.negCache) != 0 || len(fs.webGlyph.selection) != 1 {
+		t.Errorf("caches: %d shapes, %d layouts, %d negative, %d resolved", fs.shapes.len(), fs.layouts.len(), len(fs.webGlyph.negCache), len(fs.webGlyph.selection))
+	}
+	p.setStatus("文", webglyph.StatusReady)
+	if got := fs.Layout("中文", st, LayoutOptions{}); len(got.Lines) != 1 || len(got.Lines[0].Glyphs) != 2 {
+		t.Errorf("ready: lines %+v", got.Lines)
+	}
+	if got := p.takeTexts(t); !slices.Equal(got, []string{"文"}) {
+		t.Errorf("requests %q, want only the pending one", got)
+	}
+}
+
+// A provider that replaces itself on every call gives every call up once
+// instead of retrying forever.
+func TestWebShapeReentrantProvider(t *testing.T) {
+	st, opt := Style{Size: 16}, LayoutOptions{MaxWidth: 20, Ellipsis: true}
+	calls := 0
+	swap := func(fs *FontSystem) *webRecorder {
+		calls = 0
+		p := &webRecorder{}
+		var hook func(webglyph.Request)
+		hook = func(webglyph.Request) {
+			calls++
+			fs.SetWebGlyphProvider(&webRecorder{hook: hook})
+		}
+		p.hook = hook
+		fs.SetWebGlyphProvider(p)
+		return p
+	}
+	t.Run("Layout", func(t *testing.T) {
+		fs := newGoFS(t)
+		defer fs.Close()
+		p := swap(fs)
+		within(t, "Layout", func() {
+			if got := fs.Layout("中文字", st, opt); len(got.Lines) != 0 {
+				t.Errorf("lines %+v", got.Lines)
+			}
+		})
+		if got := p.takeTexts(t); !slices.Equal(got, []string{"中"}) || calls != 1 {
+			t.Errorf("requests %q of %d, want to stop after the change", got, calls)
+		}
+	})
+	t.Run("Ellipsis", func(t *testing.T) {
+		fs, ellipses := newFontlessFS(t), 0
+		p := &webRecorder{}
+		p.hook = func(r webglyph.Request) {
+			if r.Text == ellipsisText {
+				ellipses++
+				fs.SetWebGlyphProvider(&webRecorder{hook: p.hook})
+			}
+		}
+		fs.SetWebGlyphProvider(p)
+		within(t, "Layout", func() {
+			if got := fs.Layout("中文字", st, opt); len(got.Lines) != 0 {
+				t.Errorf("lines %+v", got.Lines)
+			}
+		})
+		// A retry would only end with the quota of epochs.
+		if fs.layouts.len() != 0 || ellipses != 1 {
+			t.Errorf("%d layouts cached, %d requests for the ellipsis", fs.layouts.len(), ellipses)
+		}
+	})
+	t.Run("Blocks", func(t *testing.T) {
+		fs := newGoFS(t)
+		defer fs.Close()
+		swap(fs)
+		s := "中文\n字\nabc"
+		within(t, "NewBlocks", func() {
+			b := fs.NewBlocks(s, nil, st, LayoutOptions{MaxWidth: 20})
+			if b.Text() != s || b.Paragraphs() != 3 || calls != 1 {
+				t.Errorf("text %q in %d paragraphs after %d requests", b.Text(), b.Paragraphs(), calls)
+			}
+			b.Update(s+"天", nil, len(s), len(s), len(s)+3)
+			if b.Text() != s+"天" {
+				t.Errorf("text %q after an update", b.Text())
+			}
+		})
+	})
+	t.Run("Metrics", func(t *testing.T) {
+		fs := newFontlessFS(t)
+		swap(fs)
+		within(t, "Metrics", func() {
+			if m := fs.Metrics(st); m != (Metrics{}) {
+				t.Errorf("metrics %+v", m)
+			}
+		})
+	})
+	t.Run("Close", func(t *testing.T) {
+		for _, blocks := range []bool{false, true} {
+			fs, p := newWebFS(t)
+			p.hook = func(webglyph.Request) { fs.Close() }
+			within(t, "shaping", func() {
+				if !blocks {
+					if got := fs.Layout("中", st, opt); len(got.Lines) != 0 {
+						t.Errorf("lines %+v", got.Lines)
+					}
+				} else if b := fs.NewBlocks("a\n中", nil, st, opt); b.Paragraphs() != 1 || b.Text() != "" {
+					t.Errorf("text %q in %d paragraphs", b.Text(), b.Paragraphs())
+				}
+			})
+		}
+	})
+}
+
+// The provider may use the font system: no lock is held during its calls.
+func TestWebShapeProviderCallsBack(t *testing.T) {
+	fs, p := newWebFS(t)
+	p.hook = func(r webglyph.Request) {
+		if r.Text == "中" {
+			fs.Layout("other 文", Style{Size: 16}, LayoutOptions{})
+			fs.Metrics(Style{Size: 16})
+		}
+	}
+	within(t, "Layout", func() {
+		if got := fs.Layout("א中文 x", Style{Size: 16}, LayoutOptions{}); len(got.Lines) != 1 || got.Lines[0].End != len("א中文 x") {
+			t.Errorf("lines %+v", got.Lines)
+		}
+	})
+}
+
+// Text that cannot be shaped stays in Blocks, with carets and lines at its
+// offsets, and is laid out by the next change once it can be.
+func TestWebShapeBlocksKeepText(t *testing.T) {
+	st, opt := Style{Size: 16}, LayoutOptions{MaxWidth: 100}
+	const s = "ab\n中文\r\ncd"
+	change := map[string]func(b *Blocks){
+		"Update":     func(b *Blocks) { b.Update(s, nil, 0, 0, 0) },
+		"SetOptions": func(b *Blocks) { b.SetOptions(opt) },
+		"SetStyle":   func(b *Blocks) { b.SetStyle(st) },
+		"Reset":      func(b *Blocks) { b.Reset(s, nil, st, opt) },
+	}
+	for name, apply := range change {
+		for _, status := range []webglyph.Status{webglyph.StatusPending, webglyph.StatusReady} {
+			fs, p := newWebFS(t)
+			p.setStatus("文", webglyph.StatusPending)
+			b := fs.NewBlocks(s, nil, st, opt)
+			checkKeptBlocks(t, b, s)
+			checkKeptBlocks(t, b.Clone(), s)
+			if span, _, _, ok := b.ExtractEditSpan(4, 4); !ok || !strings.Contains(span.Text(), "中文") || !span.unshaped {
+				t.Errorf("%s: the edit span lost the text", name)
+			}
+
+			p.setStatus("文", status)
+			within(t, name, func() { apply(b) })
+			if status == webglyph.StatusPending {
+				checkKeptBlocks(t, b, s)
+				continue
+			}
+			want := fs.NewBlocks(s, nil, st, opt)
+			if b.unshaped || b.Text() != s || b.Width() != want.Width() || b.Height() != want.Height() || b.LineCount() != want.LineCount() {
+				t.Errorf("%s: retried blocks differ from new ones", name)
+			}
+			if p1, _, _ := b.Paragraph(1); len(p1.Lines[0].Glyphs) != 2 {
+				t.Errorf("%s: glyphs %+v", name, p1.Lines[0].Glyphs)
+			}
+		}
+	}
+
+	// An edit that brings in a pending glyph keeps the edited text.
+	fs, p := newWebFS(t)
+	p.setStatus("文", webglyph.StatusPending)
+	b := fs.NewBlocks("ab\n中\ncd", nil, st, opt)
+	if b.unshaped {
+		t.Fatal("unshaped before the edit")
+	}
+	b.Update("ab\n中文\ncd", nil, 6, 6, 9)
+	checkKeptBlocks(t, b, "ab\n中文\ncd")
+}
+
+func checkKeptBlocks(t *testing.T, b *Blocks, s string) {
+	t.Helper()
+	if b.Text() != s || b.Paragraphs() != 3 || !b.unshaped {
+		t.Fatalf("text %q in %d paragraphs, unshaped %v", b.Text(), b.Paragraphs(), b.unshaped)
+	}
+	p, start, _ := b.Paragraph(1)
+	if l := &p.Lines[0]; len(p.Lines) != 1 || l.Start != 0 || l.End != len("中文") || len(l.Glyphs) != 0 || start != 3 {
+		t.Errorf("kept line %+v of the paragraph at %d", l, start)
+	}
+	if p0, _, _ := b.Paragraph(0); len(p0.Lines[0].Glyphs) != 2 {
+		t.Errorf("the paragraph before has glyphs %+v", p0.Lines[0].Glyphs)
+	}
+	for i := 0; i <= len(s); i++ {
+		b.Caret(i, AffinityStrong, nil)
+		b.CaretLine(i, AffinityAfter)
+		b.LineBounds(i, AffinityStrong)
+		b.Vertical(i, AffinityStrong, 1, nil)
+	}
+	for y := float32(-5); y < b.Height()+5; y += 3 {
+		if i, _ := b.IndexAt(4, y, nil); i < 0 || i > len(s) {
+			t.Errorf("index %d at %v", i, y)
+		}
+	}
+	for range b.Lines(0, len(s)) {
+	}
+}
+
+func TestWebShapeFontless(t *testing.T) {
+	fs, p := newFontlessFS(t), &webRecorder{}
+	st := Style{Size: 16}
+	if m := fs.Metrics(st); m != (Metrics{}) {
+		t.Errorf("metrics without a provider: %+v", m)
+	}
+	if got := fs.Layout("中", st, LayoutOptions{}); len(got.Lines) != 0 {
+		t.Errorf("lines without a provider: %+v", got.Lines)
+	}
+	fs.SetWebGlyphProvider(p)
+	m := fs.Metrics(st)
+	if m.Ascent != 14 || m.Descent != 4 || m.LineHeight < 18 {
+		t.Errorf("metrics %+v", m)
+	}
+	p.take()
+	for _, s := range []string{"中文", "你好，世界 123！", "😀👍🏽", "中\n文\t字", ""} {
+		got := fs.Layout(s, st, LayoutOptions{})
+		if len(got.Lines) == 0 || got.LineHeight <= 0 {
+			t.Errorf("%q: %+v", s, got)
+			continue
+		}
+		if last := got.Lines[len(got.Lines)-1]; last.End != len(s) {
+			t.Errorf("%q: ends at %d", s, last.End)
+		}
+		b := fs.NewBlocks(s, nil, st, LayoutOptions{MaxWidth: 40})
+		if b.Text() != s || b.unshaped || b.Height() <= 0 {
+			t.Errorf("%q: blocks with text %q, unshaped %v, height %v", s, b.Text(), b.unshaped, b.Height())
+		}
+	}
+	tab := fs.Layout("\t中", st, LayoutOptions{}).Lines[0].Glyphs
+	if tab[0].Advance != 4*tabWidth {
+		t.Errorf("tab advance %v, want %v", tab[0].Advance, 4*tabWidth)
+	}
+	cut := fs.Layout("中文字符", st, LayoutOptions{MaxWidth: 40, Ellipsis: true})
+	if len(cut.Lines) != 1 || !cut.Truncated || !Fits(&cut.Lines[0], 40) || cut.Lines[0].End != 3 {
+		t.Errorf("ellipsis: %+v", cut.Lines)
+	}
+	p.takeTexts(t)
+	for _, s := range []string{"hello", "中a", "سلام"} {
+		if got := fs.Layout(s, st, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("%q: lines %+v without a font for it", s, got.Lines)
+		}
+		if b := fs.NewBlocks(s, nil, st, LayoutOptions{}); b.Text() != s {
+			t.Errorf("%q: blocks with text %q", s, b.Text())
+		}
+	}
+	if got := p.takeTexts(t); len(got) != 0 {
+		t.Errorf("requests %q for text that cannot be shaped", got)
+	}
+
+	fs.SetWebGlyphProvider(nil)
+	if got := fs.Layout("中", st, LayoutOptions{}); len(got.Lines) != 0 || fs.Metrics(st) != (Metrics{}) {
+		t.Errorf("lines %+v after clearing the provider", got.Lines)
+	}
+
+	// Line boxes need the metrics of the space.
+	for _, status := range []webglyph.Status{webglyph.StatusPending, webglyph.StatusRejected} {
+		fs, p := newFontlessFS(t), &webRecorder{}
+		p.setStatus(" ", status)
+		fs.SetWebGlyphProvider(p)
+		if m := fs.Metrics(st); m != (Metrics{}) {
+			t.Errorf("status %v: metrics %+v", status, m)
+		}
+		if got := fs.Layout("中", st, LayoutOptions{}); len(got.Lines) != 0 {
+			t.Errorf("status %v: lines %+v", status, got.Lines)
+		}
+	}
+}
+
+// Glyphs of a replaced provider are drawn again by it after their bitmaps
+// were evicted.
+func TestWebShapeRerasterizesOldGlyphs(t *testing.T) {
+	fs, old := newWebFS(t)
+	g := fs.Layout("中", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs[0]
+	next := &webRecorder{}
+	fs.SetWebGlyphProvider(next)
+	setWebGlyphBudgetForTest(fs, 0, 0)
+	old.take()
+	mask, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
+	if !ok || mask.Bounds().Dx() != 16 {
+		t.Fatalf("rasterizing the old glyph: %v", ok)
+	}
+	if a, b := old.takeTexts(t), next.takeTexts(t); !slices.Equal(a, []string{"中"}) || len(b) != 0 {
+		t.Errorf("requests to the old provider %q and the new one %q", a, b)
+	}
+	if n := fs.Layout("中", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs[0]; n.Face == g.Face {
+		t.Error("the new provider reuses the old face")
+	}
+}
+
+func TestWebShapeConcurrent(t *testing.T) {
+	fs, _ := newWebFS(t)
+	var wg sync.WaitGroup
+	for k := range 4 {
+		wg.Go(func() {
+			for i := range 40 {
+				s := fmt.Sprintf("中%c文😀", rune(0x4E00+(i+k)%16))
+				p := fs.Layout(s, Style{Size: 16}, LayoutOptions{MaxWidth: float32(20 + i), Wrap: true, BreakWords: true})
+				if len(p.Lines) == 0 {
+					t.Errorf("no lines for %q", s)
+				}
+				fs.NewBlocks(s+"\n"+s, nil, Style{Size: 16}, LayoutOptions{MaxWidth: 50})
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// Without a provider, shaping reads no web glyph state and allocates what it
+// did before there was one.
+func TestWebShapeDisabledAllocs(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("testing.AllocsPerRun not representative under js/wasm")
+	}
+	never := newGoFS(t)
+	defer never.Close()
+	cleared, _ := newWebFS(t)
+	cleared.SetWebGlyphProvider(nil)
+	st := Style{Size: 16}.normalize()
+	for _, tc := range []struct {
+		s    string
+		want float64 // measured before web glyphs were shaped
+	}{{"ab", 15}, {"Hello, 中文 ©️.", 25}} {
+		for name, fs := range map[string]*FontSystem{"never set": never, "cleared": cleared} {
+			fs.mu.Lock()
+			fs.shape(tc.s, nil, st)
+			got := testing.AllocsPerRun(50, func() { fs.shape(tc.s, nil, st) })
+			fs.mu.Unlock()
+			if got > tc.want {
+				t.Errorf("%q, provider %s: %v allocs, want at most %v", tc.s, name, got, tc.want)
+			}
+		}
+	}
+	if got := never.Layout("中", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs; len(got) != 1 || got[0].Face != never.goSans[0].id {
+		t.Errorf("glyphs %+v", got)
+	}
+}

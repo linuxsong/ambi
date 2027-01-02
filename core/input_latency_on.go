@@ -431,7 +431,7 @@ func (w *Window) metricFinishPreflushInput(tok preflushSuspendToken, ready bool)
 	for s.input.suspendedLen > 0 && !s.input.suspended[s.input.suspendedLen-1].used {
 		s.input.suspendedLen--
 	}
-	if ready && !w.closed {
+	if ready && !w.metricsClosing() {
 		restored := entry.sample
 		restored.mark = s.input.invalidations
 		s.input.cur = restored

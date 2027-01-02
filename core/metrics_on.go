@@ -216,6 +216,7 @@ type metricsState struct {
 	windowID              string
 	hasPresentationBinder bool
 	realWindowManaged     bool
+	flushPending          bool
 	managedSignal         time.Time
 
 	staged      [maxStagedFeedbackQueue]stagedFrameMetric
@@ -241,6 +242,7 @@ type metricsState struct {
 func (s *metricsState) bindRecorder(rec *metricsRecorder, windowID string) {
 	s.recorder = rec
 	s.windowID = windowID
+	s.flushPending = false
 }
 
 func (w *Window) enableMetrics() *metricsRecorder {
@@ -678,7 +680,7 @@ func (w *Window) emitOrStageActiveFrame(m *frameMetrics) {
 			awaitingFeedback = false
 		}
 	}
-	if w.closed {
+	if w.metricsClosing() {
 		if awaitingFeedback {
 			m.NoFeedback = true
 		}
@@ -914,7 +916,7 @@ func (w *Window) cancelFeedbackExpireTimer() {
 }
 
 func (w *Window) scheduleFeedbackExpireTimer() {
-	if w == nil || w.closed {
+	if w == nil || w.metricsClosing() {
 		w.cancelFeedbackExpireTimer()
 		return
 	}
@@ -949,7 +951,7 @@ func (w *Window) metricPresentationFeedback(fb platform.PresentationFeedback) {
 	if s.recorder != nil && s.recorder.profile != nil {
 		s.recorder.profile.noteRefresh(fb.RefreshInterval)
 	}
-	if s.recorder == nil || fb.FrameID == 0 || w.closed {
+	if s.recorder == nil || fb.FrameID == 0 || w.metricsClosing() {
 		return
 	}
 	if e := s.findStagedByFeedbackID(fb.FrameID); e != nil {
@@ -971,7 +973,7 @@ func (w *Window) metricExpireFeedback() {
 		return
 	}
 	s := &w.metrics
-	if s.recorder == nil || w.closed {
+	if s.recorder == nil || w.metricsClosing() {
 		w.cancelFeedbackExpireTimer()
 		return
 	}
@@ -1040,13 +1042,18 @@ func (w *Window) flushProfileRecorder() {
 	}
 }
 
+func (w *Window) metricsClosing() bool {
+	return w.closed || w.metrics.flushPending
+}
+
 func (w *Window) canFinalizeClosedMetrics() bool {
 	s := &w.metrics
-	return w.closed && s.cur.active == nil && s.input.activeDepth == 0
+	return w.metricsClosing() && s.cur.active == nil && s.input.activeDepth == 0
 }
 
 func (w *Window) finalizeClosedMetrics() {
 	s := &w.metrics
+	s.flushPending = false
 	s.clearEarlyFeedback()
 	w.cancelFeedbackExpireTimer()
 	if s.recorder != nil {
@@ -1086,8 +1093,9 @@ func (w *Window) metricFlushPending() {
 	if s.recorder == nil {
 		return
 	}
+	s.flushPending = true
 	w.flushStagedForCloseOrDetach()
-	if s.cur.active == nil && s.input.activeDepth == 0 {
+	if w.canFinalizeClosedMetrics() {
 		w.finalizeClosedMetrics()
 	}
 }
@@ -1108,6 +1116,7 @@ func (w *Window) metricDetachProfile(p *profileSession) {
 	if s.cur.active == nil {
 		w.metricFinishCommittedInput()
 	}
+	s.flushPending = false
 	s.clearEarlyFeedback()
 	s.recorder = nil
 }

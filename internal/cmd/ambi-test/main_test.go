@@ -5210,8 +5210,13 @@ esac
 			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
 		}
 
-		// Verify full-repo defaults, full-module forms, and Go wildcard patterns fail
-		// explicitly before building when e2e/ is absent even alongside valid packages.
+		// Verify full-repo defaults, cleaned meta-packages, full-module forms, and Go
+		// local/absolute wildcard patterns fail explicitly before building when e2e/ is
+		// absent even alongside valid packages.
+		realWtDir, err := filepath.EvalSymlinks(wtDir)
+		if err != nil {
+			st.Fatal(err)
+		}
 		for _, targetArgs := range [][]string{
 			nil,
 			{"./..."},
@@ -5225,9 +5230,34 @@ esac
 			{".", "./e2..."},
 			{"./internal/nativedeps", "example.com/fixture/e2..."},
 			{"./internal/nativedeps", "github.com/linuxsong/ambi/e2..."},
+			{"./internal/nativedeps", "all/"},
+			{"./internal/nativedeps", "all/."},
+			{"./internal/nativedeps", "all//"},
+			{"./internal/nativedeps", "all/../all"},
+			{"./internal/nativedeps", `.\e2e...`},
+			{"./internal/nativedeps", `.\e2...`},
+			{"./internal/nativedeps", wtDir + "/e2e..."},
+			{"./internal/nativedeps", realWtDir + "/e2e..."},
+			{"./internal/nativedeps", "./../" + filepath.Base(wtDir) + "/e2e..."},
 		} {
 			if rc, out := run("scripts/windows/vm-test.sh", targetArgs, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
 				st.Fatalf("vm-test %v without e2e dir rc=%d, want 1\n%s", targetArgs, rc, out)
+			}
+		}
+
+		// Verify non-e2e local/absolute patterns do not false-positive as e2e.
+		if rc, out := run("scripts/windows/vm-test.sh", []string{".", "./.../e2e"}, vmPassEnv); rc != 0 || strings.Contains(out, "missing required e2e suite") {
+			st.Fatalf("vm-test . ./.../e2e without e2e dir rc=%d, want 0 without e2e guard\n%s", rc, out)
+		}
+		for _, nonE2EArgs := range [][]string{
+			{"./all"},
+			{"./all/"},
+			{"./.../e2e"},
+			{"/e2e"},
+			{"/nonexistent/other/e2e..."},
+		} {
+			if _, out := run("scripts/windows/vm-test.sh", nonE2EArgs, vmEnv); strings.Contains(out, "missing required e2e suite") {
+				st.Fatalf("vm-test non-e2e pattern %v falsely triggered e2e guard:\n%s", nonE2EArgs, out)
 			}
 		}
 

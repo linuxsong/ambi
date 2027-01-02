@@ -463,10 +463,9 @@ func TestProfileCloseLifecycle(t *testing.T) {
 		defer hc.Close()
 		w := hc.win
 		w.metricSetHasPresentationBinder(true)
-		rec := w.enableMetrics()
 
-		// Stage one awaiting-feedback frame and seed committedInput while w.closed is still false
-		// (matching app teardown cleanup of unclosed windows and direct metricFlushPending calls).
+		// 1. Idle window with w.closed == false: direct metricFlushPending finalizes immediately.
+		rec := w.enableMetrics()
 		subID := nextPresentationSubmitID()
 		w.metricManagedFrameBegin(time.Now().Add(-4*time.Millisecond), 0)
 		_ = w.metricFrameBegin(false)
@@ -480,33 +479,126 @@ func TestProfileCloseLifecycle(t *testing.T) {
 			t.Fatal("expected w.closed == false before direct metricFlushPending")
 		}
 		w.metricFlushPending()
-		if w.metrics.recorder != nil || w.metrics.stagedCount != 0 || w.metrics.committedInput.Events != 0 {
-			t.Fatalf("metricFlushPending with w.closed==false did not finalize: rec=%v staged=%d ev=%d",
-				w.metrics.recorder != nil, w.metrics.stagedCount, w.metrics.committedInput.Events)
+		if w.metrics.recorder != nil || w.metrics.flushPending || w.metrics.stagedCount != 0 || w.metrics.committedInput.Events != 0 {
+			t.Fatalf("metricFlushPending with w.closed==false did not finalize: rec=%v flushPending=%v staged=%d ev=%d",
+				w.metrics.recorder != nil, w.metrics.flushPending, w.metrics.stagedCount, w.metrics.committedInput.Events)
 		}
 		frames := rec.Drain()
 		if len(frames) != 2 || !frames[0].NoFeedback || frames[1].Input.Events != 1 || frames[1].Input.HasDiscrete {
 			t.Fatalf("direct metricFlushPending frames = %+v, want [NoFeedback staged frame, count-only Events=1]", frames)
 		}
 
-		// While an input dispatch is still active (even when w.closed == false),
-		// metricFlushPending must defer finalize so the active input is not lost.
+		// 2. Active input dispatch with w.closed == false throughout: phase 1 sets flushPending
+		// and defers finalize; phase 2 in metricInputEnd finalizes without setting w.closed.
 		rec2 := w.enableMetrics()
 		sIn := w.metricPointerInputBegin(platform.PointerEvent{Phase: platform.PointerDown, Time: time.Now().Add(-3 * time.Millisecond)})
 		w.metricInvalidated()
 		w.metricFlushPending()
-		if w.metrics.recorder == nil {
-			t.Fatal("metricFlushPending finalized recorder while input dispatch was still active")
+		if w.closed || w.metrics.recorder == nil || !w.metrics.flushPending {
+			t.Fatalf("phase 1 under active input mismatch: closed=%v rec=%v flushPending=%v",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending)
 		}
-		w.closed = true
+		// Preflush finish while flushPending == true (w.closed == false) must count-only absorb
+		// rather than restoring s.input.cur.
+		sPref := w.metricPointerInputBegin(platform.PointerEvent{Phase: platform.PointerDown, Time: time.Now().Add(-2 * time.Millisecond)})
+		tokPref := w.metricSuspendPendingInputForPreflush()
+		w.metricFinishPreflushInput(tokPref, true)
+		if w.metrics.input.cur.active {
+			t.Fatal("metricFinishPreflushInput restored active input while flushPending == true")
+		}
+		w.metricInputEnd(sPref, true)
+		if w.metrics.recorder == nil || !w.metrics.flushPending {
+			t.Fatal("inner metricInputEnd finalized prematurely while outer input remained active")
+		}
 		w.metricInputEnd(sIn, true)
-		if w.metrics.recorder != nil {
-			t.Fatal("outer metricInputEnd did not finalize after deferred metricFlushPending")
+		if w.closed || w.metrics.recorder != nil || w.metrics.flushPending {
+			t.Fatalf("outer metricInputEnd with w.closed==false did not finalize: closed=%v rec=%v flushPending=%v",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending)
 		}
 		frames2 := rec2.Drain()
-		if len(frames2) != 1 || frames2[0].Input.Events != 1 {
-			t.Fatalf("deferred finalize frames = %+v, want 1 count-only row with Events=1", frames2)
+		if len(frames2) != 1 || frames2[0].Input.Events != 2 || frames2[0].Input.HasDiscrete {
+			t.Fatalf("deferred input finalize frames = %+v, want 1 count-only row with Events=2", frames2)
 		}
+
+		// 3. Active awaiting-feedback frame with w.closed == false throughout: phase 1 sets
+		// flushPending; subsequent feedback/expire/timer paths short-circuit; frame end emits
+		// NoFeedback directly without staging and finalizes.
+		rec3 := w.enableMetrics()
+		subID3 := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(time.Now().Add(-5*time.Millisecond), 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(subID3, time.Now().Add(-2*time.Millisecond))
+		w.metricFlushPending()
+		if w.closed || w.metrics.recorder == nil || !w.metrics.flushPending {
+			t.Fatalf("phase 1 under active frame mismatch: closed=%v rec=%v flushPending=%v",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending)
+		}
+		w.metricPresentationFeedback(platform.PresentationFeedback{
+			FrameID:     subID3,
+			PresentedAt: time.Now(),
+		})
+		w.metricExpireFeedback()
+		w.scheduleFeedbackExpireTimer()
+		if w.metrics.earlyCount != 0 || w.timers.hasInternalTimer(internalTimerMetricsFeedback, metricsFeedbackTimerKey) {
+			t.Fatalf("closing window accepted feedback or armed timer: early=%d timer=%v",
+				w.metrics.earlyCount, w.timers.hasInternalTimer(internalTimerMetricsFeedback, metricsFeedbackTimerKey))
+		}
+		w.metricManagedFrameEnd()
+		if w.closed || w.metrics.recorder != nil || w.metrics.flushPending || w.metrics.stagedCount != 0 {
+			t.Fatalf("active frame end with w.closed==false did not finalize cleanly: closed=%v rec=%v flushPending=%v staged=%d",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending, w.metrics.stagedCount)
+		}
+		frames3 := rec3.Drain()
+		if len(frames3) != 1 || !frames3[0].NoFeedback {
+			t.Fatalf("active frame flushPending frames = %+v, want 1 NoFeedback frame", frames3)
+		}
+
+		// 4. Nested active frames with w.closed == false throughout: inner DiscreteFlush end
+		// emits without finalizing; outer frame end finalizes cleanly.
+		rec4 := w.enableMetrics()
+		subID4 := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(time.Now().Add(-5*time.Millisecond), 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(subID4, time.Now().Add(-2*time.Millisecond))
+		sNested := w.metricFrameBegin(true)
+		w.metricFlushPending()
+		w.metricFrameEndRestore(true, sNested)
+		if w.closed || w.metrics.recorder == nil || !w.metrics.flushPending {
+			t.Fatalf("nested inner frame end finalized prematurely: closed=%v rec=%v flushPending=%v",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending)
+		}
+		w.metricManagedFrameEnd()
+		if w.closed || w.metrics.recorder != nil || w.metrics.flushPending || w.metrics.stagedCount != 0 {
+			t.Fatalf("nested outer frame end did not finalize: closed=%v rec=%v flushPending=%v staged=%d",
+				w.closed, w.metrics.recorder != nil, w.metrics.flushPending, w.metrics.stagedCount)
+		}
+		frames4 := rec4.Drain()
+		if len(frames4) != 2 || !frames4[0].DiscreteFlush || !frames4[1].NoFeedback {
+			t.Fatalf("nested flushPending frames = %+v, want [DiscreteFlush, NoFeedback]", frames4)
+		}
+
+		// 5. Rebinding a new recorder clears any stale flushPending and restores normal staging.
+		w.metrics.flushPending = true
+		rec5 := w.enableMetrics()
+		if w.metrics.flushPending {
+			t.Fatal("bindRecorder did not clear stale flushPending")
+		}
+		subID5 := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(time.Now().Add(-3*time.Millisecond), 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(subID5, time.Now().Add(-1*time.Millisecond))
+		w.metricManagedFrameEnd()
+		if w.metrics.stagedCount != 1 || w.metrics.recorder == nil {
+			t.Fatalf("rebound recorder failed to stage normally: staged=%d rec=%v", w.metrics.stagedCount, w.metrics.recorder != nil)
+		}
+		w.metricFlushPending()
+		_ = rec5.Drain()
 	})
 }
 

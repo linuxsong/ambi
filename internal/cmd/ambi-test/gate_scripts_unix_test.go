@@ -1501,6 +1501,144 @@ esac
 			wantRC:      1,
 			forbidGoRun: true,
 		},
+		{
+			name:           "pkgs_cleaned_all_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_dot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/.",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_double_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all//",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_dotdot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/../all",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_backslash_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           `./internal/nativedeps .\e2e...`,
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_backslash_e2_wildcard_missing_e2e_dir_fails",
+			pkgs:           `./internal/nativedeps .\e2...`,
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_repo_abs_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps <REPO_ABS>/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_parent_traversal_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./../<REPO_BASE>/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_local_dot_all_not_treated_as_e2e",
+			pkgs:           "./all",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_local_dot_all_slash_not_treated_as_e2e",
+			pkgs:           "./all/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_nested_local_wildcard_e2e_not_treated_as_root_e2e",
+			pkgs:           "./.../e2e",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_root_abs_e2e_not_treated_as_repo_e2e",
+			pkgs:           "/e2e",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_outside_abs_e2e_wildcard_not_treated_as_repo_e2e",
+			pkgs:           "/nonexistent/other/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
 	}
 
 	for _, tc := range pkgsCases {
@@ -1526,6 +1664,8 @@ esac
 			if pkgs == "" {
 				pkgs = "./e2e"
 			}
+			pkgs = strings.ReplaceAll(pkgs, "<REPO_ABS>", repoDir)
+			pkgs = strings.ReplaceAll(pkgs, "<REPO_BASE>", filepath.Base(repoDir))
 			goLog := filepath.Join(t.TempDir(), "go.log")
 			cmdArgs := append([]string{scriptPath}, tc.args...)
 			cmd := exec.CommandContext(t.Context(), "bash", cmdArgs...)
@@ -1542,6 +1682,9 @@ esac
 			out, err := cmd.CombinedOutput()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.wantRC {
 				t.Fatalf("x11-test.sh %v: err=%v want rc=%d\n%s", tc.args, err, tc.wantRC, out)
+			}
+			if tc.wantRC == 0 && strings.Contains(string(out), "missing required e2e suite") {
+				t.Fatalf("non-e2e pattern unexpectedly triggered e2e guard:\n%s", out)
 			}
 			raw, _ := os.ReadFile(goLog)
 			calls := string(raw)

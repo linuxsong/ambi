@@ -568,26 +568,31 @@ merge_go_tags() {
 }
 
 # pkg_pattern_matches_e2e reports whether a Go package pattern matches the e2e
-# package under Go's search.MatchPattern wildcard semantics.
+# package under Go's search.CleanPatterns + search.MatchPattern semantics.
 pkg_pattern_matches_e2e() {
-	AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 awk 'BEGIN {
-		pat = ENVIRON["AMBI_PKG_PAT"]
-		mod = ENVIRON["AMBI_PKG_MOD"]
-		if (pat == "all") exit 0
-		n = split(pat, raw, "/")
+	AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 AMBI_PKG_PWD=$(pwd) AMBI_PKG_RPWD=$(pwd -P) awk '
+	function clean_path(p, is_abs,    n, raw, i, seg, depth, parts, out) {
+		n = split(p, raw, "/")
 		depth = 0
 		for (i = 1; i <= n; i++) {
 			seg = raw[i]
 			if (seg == "" || seg == ".") continue
-			if (seg == ".." && depth > 0 && parts[depth] != "..") {
-				depth--
+			if (seg == "..") {
+				if (depth > 0 && parts[depth] != "..") {
+					depth--
+				} else if (!is_abs) {
+					parts[++depth] = ".."
+				}
 				continue
 			}
 			parts[++depth] = seg
 		}
-		if (depth == 0) exit 1
-		norm = parts[1]
-		for (i = 2; i <= depth; i++) norm = norm "/" parts[i]
+		if (depth == 0) return is_abs ? "/" : "."
+		out = parts[1]
+		for (i = 2; i <= depth; i++) out = out "/" parts[i]
+		return is_abs ? "/" out : out
+	}
+	function pattern_to_re(norm,    trailing, re, len, i, c) {
 		trailing = 0
 		if (length(norm) >= 4 && substr(norm, length(norm) - 3) == "/...") {
 			trailing = 1
@@ -607,7 +612,37 @@ pkg_pattern_matches_e2e() {
 			i++
 		}
 		if (trailing) re = re "(/.*)?"
-		re = "^" re "$"
+		return "^" re "$"
+	}
+	BEGIN {
+		pat = ENVIRON["AMBI_PKG_PAT"]
+		mod = ENVIRON["AMBI_PKG_MOD"]
+		if (pat == "") exit 1
+		is_abs = (substr(pat, 1, 1) == "/")
+		if (!is_abs) {
+			gsub(/\\/, "/", pat)
+			if (substr(pat, 1, 1) == "/") is_abs = 1
+		}
+		is_local = (!is_abs && (pat == "." || pat == ".." || substr(pat, 1, 2) == "./" || substr(pat, 1, 3) == "../"))
+		clean = clean_path(pat, is_abs)
+		if (!is_abs && !is_local && clean == "all") exit 0
+		if (is_abs || is_local) {
+			roots[1] = clean_path(ENVIRON["AMBI_PKG_PWD"], 1)
+			roots[2] = clean_path(ENVIRON["AMBI_PKG_RPWD"], 1)
+			for (r = 1; r <= 2; r++) {
+				root = roots[r]
+				if (root == "" || root == "/") continue
+				if (is_local) {
+					abs_pat = (clean == ".") ? root : clean_path(root "/" clean, 1)
+				} else {
+					abs_pat = clean
+				}
+				re = pattern_to_re(abs_pat)
+				if ((root "/e2e") ~ re) exit 0
+			}
+			exit 1
+		}
+		re = pattern_to_re(clean)
 		if ("e2e" ~ re) exit 0
 		if (mod != "" && (mod "/e2e") ~ re) exit 0
 		if ("github.com/linuxsong/ambi/e2e" ~ re) exit 0
@@ -632,8 +667,9 @@ build_job() {
 	fi
 	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
-	local has_e2e=0
-	if grep -q "^$module/e2e	" <<<"$list"; then
+	local has_e2e=0 list_pkgs
+	list_pkgs=$(cut -f1 <<<"$list")
+	if grep -Fqx -- "$module/e2e" <<<"$list_pkgs"; then
 		has_e2e=1
 	fi
 	if ((has_e2e)); then

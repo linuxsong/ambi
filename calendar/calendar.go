@@ -317,10 +317,16 @@ type calendarView struct {
 }
 
 type calendarHostKey struct {
-	mode         calendarMode
-	inverted     bool
-	focusedDay   Date
-	firstWeekday time.Weekday
+	mode       calendarMode
+	inverted   bool
+	focusedDay Date
+	weekRow    int
+}
+
+func calendarDayWeekRow(day Date, firstWeekday time.Weekday) int {
+	month := calendarMonthStart(day)
+	offset := (int(month.Weekday()) - int(firstWeekday) + 7) % 7
+	return (day.Day() - 1 + offset) / 7
 }
 
 func (view calendarView) inverted() bool {
@@ -335,9 +341,9 @@ func (view calendarView) hostKey() calendarHostKey {
 		return calendarHostKey{mode: calendarModeGrid, inverted: true}
 	}
 	return calendarHostKey{
-		mode:         calendarModeGrid,
-		focusedDay:   view.focusedDay,
-		firstWeekday: view.firstWeekday,
+		mode:       calendarModeGrid,
+		focusedDay: view.focusedDay,
+		weekRow:    calendarDayWeekRow(view.focusedDay, view.firstWeekday),
 	}
 }
 
@@ -629,6 +635,17 @@ func (component *calendarComp) today(cx *core.Cx) Date {
 	return component.staticToday
 }
 
+func (component *calendarComp) fallbackToday(cx *core.Cx) Date {
+	environment := core.ReadEnvironment(cx, clockEnvKey)
+	if environment.hasNow && environment.now != nil {
+		return DateFromTime(sampleClockNow(environment.now))
+	}
+	if !environment.today.IsZero() {
+		return environment.today
+	}
+	return component.staticToday
+}
+
 func (component *calendarComp) transition(cx *core.Cx, next calendarView, force bool) {
 	previous := component.view.Peek()
 	focused := nodeMatchesRef(cx.FocusedNode(), component.hostRef)
@@ -646,7 +663,7 @@ func (component *calendarComp) synchronize(cx *core.Cx) func() {
 	previous := component.view.Peek()
 	var today Date
 	if props.value != component.adoptedValue && props.value.IsZero() {
-		today = component.today(cx)
+		today = component.fallbackToday(cx)
 	}
 	firstWeekday := resolveFirstWeekday(cx, props)
 	next, changed := calendarAdoptedView(props, component.adoptedValue, previous, today, firstWeekday)
@@ -655,16 +672,6 @@ func (component *calendarComp) synchronize(cx *core.Cx) func() {
 		component.transition(cx, next, false)
 	}
 	return nil
-}
-
-func (component *calendarComp) hasPendingAdoption(cx *core.Cx, current calendarView) bool {
-	props := component.props.Peek()
-	if props.value != component.adoptedValue ||
-		props.minimum != current.minimum ||
-		props.maximum != current.maximum {
-		return true
-	}
-	return resolveFirstWeekday(cx, props) != current.firstWeekday
 }
 
 func (component *calendarComp) reportVisibleMonth(cx *core.Cx, previous, next Date) {
@@ -683,17 +690,20 @@ func (component *calendarComp) focusCell(cx *core.Cx, day Date) {
 	component.boundaryKey = core.Keystroke{}
 	next := previous
 	next.focusedDay = day
-	crossMonth := calendarMonthStart(previous.focusedDay) != calendarMonthStart(day)
-	pending := component.hasPendingAdoption(cx, previous)
-	if next != previous {
-		component.transition(cx, next, crossMonth || pending)
-		if !pending {
-			component.reportVisibleMonth(cx, previous.focusedDay, day)
-		}
+	if next == previous {
 		return
 	}
-	if pending {
-		component.hostRef.Focus(cx)
+	props := component.props.Peek()
+	var today Date
+	if props.value != component.adoptedValue && props.value.IsZero() {
+		today = component.fallbackToday(cx)
+	}
+	effective, _ := calendarAdoptedView(props, component.adoptedValue, next, today, resolveFirstWeekday(cx, props))
+	crossMonth := calendarMonthStart(previous.focusedDay) != calendarMonthStart(day)
+	force := crossMonth || effective.hostKey() != next.hostKey()
+	component.transition(cx, next, force)
+	if props.value == component.adoptedValue && !effective.inverted() {
+		component.reportVisibleMonth(cx, previous.focusedDay, effective.focusedDay)
 	}
 }
 
@@ -1249,6 +1259,8 @@ func (component *calendarComp) yearKeyDown(cx *core.Cx, event core.KeyEvent) boo
 		next := previous
 		next.yearCursor = target
 		component.transition(cx, next, false)
+	} else {
+		component.yearScroll.ScrollToIndex(cx, target-bounds.Min, core.ScrollOptions{})
 	}
 	return true
 }

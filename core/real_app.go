@@ -582,6 +582,9 @@ func (h *realAppHost) fallbackToInline() {
 		}
 		return
 	}
+	if h.exec.impl != oldExec {
+		return
+	}
 	// Stage 1: detach host and open windows from oldExec before running any
 	// platform or user callbacks so reentrant closes/opens target inline mode.
 	h.deviceEpoch++
@@ -591,7 +594,7 @@ func (h *realAppHost) fallbackToInline() {
 	var firstPanic any
 	defer func() {
 		firstPanic = mergePanic(firstPanic, recover())
-		firstPanic = mergePanic(firstPanic, callRecover(h.wakeVisibleOpenWindows))
+		firstPanic = mergePanic(firstPanic, h.wakeVisibleOpenWindows())
 		if firstPanic != nil {
 			panic(firstPanic)
 		}
@@ -622,18 +625,20 @@ func (h *realAppHost) resetOpenWindowsForInlineFallback() any {
 	return firstPanic
 }
 
-func (h *realAppHost) wakeVisibleOpenWindows() {
+func (h *realAppHost) wakeVisibleOpenWindows() any {
 	if h == nil || h.app == nil {
-		return
+		return nil
 	}
-	for _, w := range h.app.windows {
+	var firstPanic any
+	for _, w := range slices.Clone(h.app.windows) {
 		if !isOpenRealWindow(w) {
 			continue
 		}
 		if w.host.platVisible && !w.host.isOccluded() {
-			w.host.onNeedsFrame()
+			firstPanic = mergePanic(firstPanic, callRecover(w.host.onNeedsFrame))
 		}
 	}
+	return firstPanic
 }
 
 func (wh *realWindowHost) clearOffThreadSurfaceOwner() {
@@ -1640,10 +1645,10 @@ func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWi
 }
 
 func (h *realAppHost) recordReceiptWake(wh *realWindowHost, surfaceGen, deviceEpoch uint64, inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
-	if h.fatalBarrier || !wh.platVisible || wh.isOccluded() {
+	if !wh.platVisible || wh.isOccluded() {
 		return wakes
 	}
-	if inSyncWait || wh.pendingErrorBarrier > 0 {
+	if h.fatalBarrier || inSyncWait || wh.pendingErrorBarrier > 0 {
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
 			kind:        effectWindowWake,
 			wh:          wh,

@@ -603,6 +603,11 @@ func (exec *threadedRenderExecutor) endExecWait(h *realAppHost) {
 		if loopDone {
 			exec.closeSignalOnce()
 		}
+	} else if exec.isShutdownStopped() {
+		if exec.done != nil {
+			<-exec.done
+		}
+		exec.closeSignalOnce()
 	}
 	if h != nil {
 		h.endSyncWait()
@@ -1009,7 +1014,11 @@ func (exec *threadedRenderExecutor) drainTerminalPhaseA(h *realAppHost) any {
 func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason string) any {
 	firstPanic := exec.drainTerminalPhaseA(h)
 	firstPanic = mergePanic(firstPanic, exec.cancelAllPendingShots(shotReleaseUnpin, cancelReason))
-	exec.closeSignalOnce()
+	if exec.uiWaitDepth == 0 {
+		exec.closeSignalOnce()
+	} else {
+		exec.signalWake()
+	}
 	return firstPanic
 }
 

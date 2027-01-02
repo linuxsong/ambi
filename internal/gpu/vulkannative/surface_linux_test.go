@@ -449,6 +449,7 @@ func TestOptionalRGBA16FloatRenderPassInitialization(t *testing.T) {
 	}{
 		{"wayland_present_failure_format_not_supported", vkErrorFormatNotSupported},
 		{"wayland_present_failure_out_of_device_memory", vkErrorOutOfDeviceMemory},
+		{"wayland_present_failure_out_of_host_memory", vkErrorOutOfHostMemory},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := newWaylandHDRFake()
@@ -488,6 +489,48 @@ func TestOptionalRGBA16FloatRenderPassInitialization(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("device_lost_propagates_and_destroys_all_templates", func(t *testing.T) {
+		lostCases := []struct {
+			name         string
+			failedLayout uint32
+			wantCreated  int
+		}{
+			{"offscreen_first_layout_device_lost", vkImageLayoutColorAttachmentOptimal, 8},
+			{"offscreen_second_layout_device_lost", vkImageLayoutShaderReadOnlyOptimal, 9},
+			{"wayland_present_layout_device_lost", vkImageLayoutPresentSrcKHR, 10},
+		}
+		for _, tc := range lostCases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newWaylandHDRFake()
+				fake.createRenderPassHook = func(format, finalLayout uint32) int32 {
+					if format == vkFormatR16G16B16A16Sfloat && finalLayout == tc.failedLayout {
+						return vkErrorDeviceLost
+					}
+					return vkSuccess
+				}
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err == nil || dev != nil {
+					if dev != nil {
+						dev.Close()
+					}
+					t.Fatalf("%s: expected open failure on VK_ERROR_DEVICE_LOST, got dev=%v err=%v", tc.name, dev, err)
+				}
+				if len(fake.createdRenderPasses) != tc.wantCreated {
+					t.Fatalf("%s: created render passes=%d, want %d", tc.name, len(fake.createdRenderPasses), tc.wantCreated)
+				}
+				if len(fake.destroyedRenderPasses) != len(fake.createdRenderPasses) {
+					t.Fatalf("%s: destroyed render passes=%d, want %d (leak or duplicate destroy)",
+						tc.name, len(fake.destroyedRenderPasses), len(fake.createdRenderPasses))
+				}
+				for key, handle := range fake.createdRenderPasses {
+					if got := countDestroys(fake, handle); got != 1 {
+						t.Fatalf("%s: render pass %+v handle=%d destroys=%d, want 1", tc.name, key, handle, got)
+					}
+				}
+			})
+		}
+	})
 
 	t.Run("present_template_capability_gates", func(t *testing.T) {
 		gateCases := []struct {

@@ -2209,7 +2209,7 @@ func TestSurfaceWaylandColorManagementCoexistenceAndP3(t *testing.T) {
 			for ch, expected := range want {
 				bits := binary.LittleEndian.Uint16(readData[off+ch*2:])
 				got := float64(decodeFloat16ForTest(bits))
-				if math.Abs(got-expected) > 0.001 {
+				if !(math.Abs(got-expected) <= 0.001) {
 					t.Fatalf("HDR16F readback offset=%d ch=%d got=%g (FP16 %#04x), want %g",
 						off, ch, got, bits, expected)
 				}

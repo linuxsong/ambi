@@ -286,7 +286,7 @@ func (d *Device) initDeviceObjectsLocked() error {
 	layouts := [2]uint32{vkImageLayoutColorAttachmentOptimal, vkImageLayoutShaderReadOnlyOptimal}
 	for _, format := range formats {
 		for _, finalLayout := range layouts {
-			rp, rpErr := d.vkCreateRenderPassTemplateLocked(format, finalLayout)
+			rp, _, rpErr := d.vkCreateRenderPassTemplateLocked(format, finalLayout)
 			if rpErr != nil {
 				return rpErr
 			}
@@ -296,7 +296,7 @@ func (d *Device) initDeviceObjectsLocked() error {
 	if d.wsiCaps.hasSwapchain {
 		presentFormats := [2]uint32{vkFormatR8G8B8A8Unorm, vkFormatB8G8R8A8Unorm}
 		for _, format := range presentFormats {
-			rp, rpErr := d.vkCreateRenderPassTemplateLocked(format, vkImageLayoutPresentSrcKHR)
+			rp, _, rpErr := d.vkCreateRenderPassTemplateLocked(format, vkImageLayoutPresentSrcKHR)
 			if rpErr != nil {
 				return rpErr
 			}
@@ -304,19 +304,24 @@ func (d *Device) initDeviceObjectsLocked() error {
 		}
 	}
 	if d.supportsRGBA16Float {
-		d.initOptionalRGBA16FloatRenderPassesLocked(layouts)
+		if err := d.initOptionalRGBA16FloatRenderPassesLocked(layouts); err != nil {
+			return err
+		}
 	}
 	if d.supportsRGBA16Float && d.wsiCaps.supportsWaylandHDRSwapchain() {
-		if rp, rpErr := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, vkImageLayoutPresentSrcKHR); rpErr == nil {
+		rp, res, rpErr := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, vkImageLayoutPresentSrcKHR)
+		if rpErr == nil {
 			d.renderPasses[renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: vkImageLayoutPresentSrcKHR}] = rp
+		} else if res == vkErrorDeviceLost {
+			return rpErr
 		}
 	}
 	return nil
 }
 
-func (d *Device) initOptionalRGBA16FloatRenderPassesLocked(layouts [2]uint32) {
+func (d *Device) initOptionalRGBA16FloatRenderPassesLocked(layouts [2]uint32) error {
 	for _, finalLayout := range layouts {
-		rp, err := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, finalLayout)
+		rp, res, err := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, finalLayout)
 		if err == nil {
 			d.renderPasses[renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: finalLayout}] = rp
 			continue
@@ -333,8 +338,12 @@ func (d *Device) initOptionalRGBA16FloatRenderPassesLocked(layouts [2]uint32) {
 			}
 		}
 		d.supportsRGBA16Float = false
-		return
+		if res == vkErrorDeviceLost {
+			return err
+		}
+		return nil
 	}
+	return nil
 }
 
 func (d *Device) destroyInitObjectsLocked() {
@@ -953,11 +962,11 @@ func (d *Device) vkBeginOneTimeCBLocked(cb uintptr) int32 {
 	return d.devFn.beginCommandBuffer(cb, infoAddr)
 }
 
-func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (uint64, error) {
+func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (uint64, int32, error) {
 	defer d.scratch.reset()
 	attach, attachAddr, err := allocStruct[vkAttachmentDescription](d.scratch)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	*attach = vkAttachmentDescription{
 		format:         format,
@@ -971,7 +980,7 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 	}
 	ref, refAddr, err := allocStruct[vkAttachmentReference](d.scratch)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	*ref = vkAttachmentReference{
 		attachment: 0,
@@ -979,7 +988,7 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 	}
 	subpass, subpassAddr, err := allocStruct[vkSubpassDescription](d.scratch)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	*subpass = vkSubpassDescription{
 		pipelineBindPoint:    vkPipelineBindPointGraphics,
@@ -988,7 +997,7 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 	}
 	deps, depsAddr, err := allocSlice[vkSubpassDependency](d.scratch, 2)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	deps[0] = vkSubpassDependency{
 		srcSubpass:    vkSubpassExternal,
@@ -1010,7 +1019,7 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 	// so pipelines created from ShaderReadOnlyOptimal templates stay render-pass compatible (VUID-02684).
 	rpInfo, rpInfoAddr, err := allocStruct[vkRenderPassCreateInfo](d.scratch)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	*rpInfo = vkRenderPassCreateInfo{
 		sType:           vkStructureTypeRenderPassCreateInfo,
@@ -1023,10 +1032,10 @@ func (d *Device) vkCreateRenderPassTemplateLocked(format, finalLayout uint32) (u
 	}
 	out, outAddr, err := allocStruct[uint64](d.scratch)
 	if err != nil {
-		return 0, err
+		return 0, vkSuccess, err
 	}
 	if res := d.devFn.createRenderPass(d.device, rpInfoAddr, outAddr); res != vkSuccess {
-		return 0, fmt.Errorf("vulkannative: vkCreateRenderPass(fmt=%d, layout=%d): VkResult %d", format, finalLayout, res)
+		return 0, res, fmt.Errorf("vulkannative: vkCreateRenderPass(fmt=%d, layout=%d): VkResult %d", format, finalLayout, res)
 	}
-	return *out, nil
+	return *out, vkSuccess, nil
 }

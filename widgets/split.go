@@ -482,13 +482,7 @@ func newSplitComp(ic *core.InitContext, props core.ReadSource[splitViewProps]) *
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
 		c.syncInitialPaneMemory(p.panes)
-		if c.drag.session.active {
-			if p.disabled || !c.dragPairStillValid(&p) {
-				c.finishDrag(cx)
-			} else if primaryIdx, _, ok := findPanePair(&p, c.drag.origin.primaryKey, c.drag.origin.neighborKey); ok {
-				c.syncPrimaryCommittedCollapsed(&p.panes[primaryIdx])
-			}
-		}
+		c.abortDragIfInvalid(cx, &p)
 		return nil
 	})
 	return c
@@ -1123,6 +1117,17 @@ func (c *splitComp) applyAdjustment(
 	return next, nextCollapse, result
 }
 
+func (c *splitComp) abortDragIfInvalid(cx *core.Cx, p *splitViewProps) {
+	if !c.drag.session.active {
+		return
+	}
+	if p.disabled || !c.dragPairStillValid(p) {
+		c.finishDrag(cx)
+	} else if primaryIdx, _, ok := findPanePair(p, c.drag.origin.primaryKey, c.drag.origin.neighborKey); ok {
+		c.syncPrimaryCommittedCollapsed(&p.panes[primaryIdx])
+	}
+}
+
 func (c *splitComp) finishDrag(cx *core.Cx) {
 	if !c.drag.session.active {
 		return
@@ -1436,6 +1441,9 @@ func (c *splitComp) adjustDiscreteTarget(
 		snap, snap.startVal, mode, collapse,
 		target(startPx[0], lo, hi), allowSnapCollapse, true,
 	)
+	if result == splitChanged {
+		c.abortDragIfInvalid(cx, &p)
+	}
 	return result
 }
 
@@ -1449,6 +1457,9 @@ func (c *splitComp) reopenCollapsedPrimary(cx *core.Cx, p *splitViewProps, prima
 	snap := c.pairSnapshot(p, primaryIdx, neighborIdx, startPx, 0)
 	next, result := solveReopen(snap, snap.startVal[0])
 	c.commitSolvedPair(cx, p, primaryIdx, neighborIdx, snap, next, result, false)
+	if result != splitRejected {
+		c.abortDragIfInvalid(cx, p)
+	}
 }
 
 func (c *splitComp) handleDividerKeyDown(
@@ -1487,6 +1498,7 @@ func (c *splitComp) handleDividerKeyDown(
 		}
 		if c.setCollapse(cx, primary, true) {
 			c.bump()
+			c.abortDragIfInvalid(cx, &p)
 		}
 		return true
 	}
@@ -1798,9 +1810,7 @@ func (c *splitComp) Build(cx *core.Cx) core.Element {
 		c.bump()
 		if c.drag.session.active {
 			curProps := c.props.Peek()
-			if curProps.disabled || !c.dragPairStillValid(&curProps) {
-				c.finishDrag(obsCx)
-			}
+			c.abortDragIfInvalid(obsCx, &curProps)
 		}
 	})
 	root := core.Div(inner)

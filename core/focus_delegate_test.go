@@ -1884,6 +1884,7 @@ func TestFocusDelegateOverlayRejectedTriggerIgnoresPreOpenSnapshot(t *testing.T)
 	assertNoVerifyErr(t, hc)
 	fdExpectFocus(t, hc, tRef, "close uses returnFocus")
 }
+
 func TestFocusDelegateReturnFocusNormalization(t *testing.T) {
 	t.Parallel()
 
@@ -2007,4 +2008,209 @@ func TestFocusDelegateWrapperOnlyInteractReset(t *testing.T) {
 		t.Fatal("wrapper-only interact must drop the delegate")
 	}
 	assertNoVerifyErr(t, hc)
+}
+
+func TestFocusDelegatePreserveFocusOverlay(t *testing.T) {
+	t.Parallel()
+
+	bgRef, ovScopeRef, hostRef, innerRef := NewRef(), NewRef(), NewRef(), NewRef()
+	modalHostRef, modalInnerRef := NewRef(), NewRef()
+	showModal := NewState(false)
+	clicks := 0
+	pos := Point{X: 120, Y: 20}
+	hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+		Root: Func(func(cx *Cx) Element {
+			modalOpen := showModal.Get(cx)
+			return Column(
+				fdBox(bgRef, 80, 30).Focusable(true),
+				Overlay(OverlaySpec{
+					Position:      &pos,
+					PreserveFocus: true,
+					Content: func(*Cx) Element {
+						var modal Element
+						if modalOpen {
+							modal = Overlay(OverlaySpec{
+								Modal:       true,
+								FocusOnOpen: true,
+								Content: func(*Cx) Element {
+									return fdBox(modalHostRef, 80, 30).FocusDelegate(modalInnerRef).
+										Child(fdBox(modalInnerRef, 30, 20).Focusable(true))
+								},
+							})
+						}
+						return Column(
+							WithSemantics(NewSemantics().Role(RoleGroup).Label("preserve-host").Invalid(true).Build(),
+								fdBox(hostRef, 90, 40).ID("preserve-host").FocusDelegate(innerRef).
+									OnClick(func(*Cx) { clicks++ }).
+									Child(fdBox(innerRef, 30, 20).Focusable(true))),
+							modal,
+						).Ref(ovScopeRef)
+					},
+				}),
+			)
+		}),
+	})
+	cx := hc.win.pipeline.tree.baseCx()
+	hc.win.requestFocusRef(bgRef)
+	hc.Settle()
+	fdExpectFocus(t, hc, bgRef, "precondition background focus")
+
+	// Programmatic Ref.Focus, pointer press, agent focus, and FocusFirstInvalid
+	// inside a PreserveFocus overlay must all refuse to move focus into the host.
+	hostRef.Focus(cx)
+	hc.Settle()
+	fdExpectFocus(t, hc, bgRef, "Ref.Focus in PreserveFocus overlay")
+
+	fdPointerClick(hc, fdLiveNode(hc, hostRef), PointerMouse, ModifierNone)
+	hc.Settle()
+	fdExpectFocus(t, hc, bgRef, "pointer click in PreserveFocus overlay")
+	if clicks != 1 {
+		t.Fatalf("PreserveFocus delegate host clicks = %d, want 1", clicks)
+	}
+
+	res := hc.win.actForAgent(corebridge.AgentActRequest{
+		Rev: hc.win.agentWaitState().SemRev, Target: "preserve-host", Op: "focus", GrantedCap: corebridge.AgentCapInteract,
+	})
+	if res.Executed || res.Err == nil {
+		t.Fatalf("agent focus in PreserveFocus overlay = %+v, want error", res)
+	}
+	fdExpectFocus(t, hc, bgRef, "agent focus in PreserveFocus overlay")
+
+	if ovScopeRef.FocusFirstInvalid(cx) {
+		t.Fatal("FocusFirstInvalid inside PreserveFocus overlay must return false")
+	}
+	fdExpectFocus(t, hc, bgRef, "FocusFirstInvalid in PreserveFocus overlay")
+	assertNoVerifyErr(t, hc)
+
+	// A nested Modal breaks PreserveFocus exclusion inheritance, restoring normal
+	// FocusDelegate resolution inside the modal.
+	showModal.Set(true)
+	hc.Settle()
+	fdExpectFocus(t, hc, modalInnerRef, "nested modal FocusOnOpen")
+	hc.win.requestBlur()
+	hc.Settle()
+	modalHostRef.Focus(cx)
+	hc.Settle()
+	fdExpectFocus(t, hc, modalInnerRef, "nested modal delegate focus")
+	assertNoVerifyErr(t, hc)
+}
+
+func TestFocusDelegateOverlayLayerTopTrigger(t *testing.T) {
+	t.Parallel()
+
+	t.Run("restores delegated target and roving fallback", func(t *testing.T) {
+		t.Parallel()
+		hRef, tRef, t2Ref, topItemRef := NewRef(), NewRef(), NewRef(), NewRef()
+		openTop := NewState(false)
+		disableTarget := NewState(false)
+		topPos := Point{X: 180, Y: 20}
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				var topOv Element
+				if openTop.Get(cx) {
+					topOv = Overlay(OverlaySpec{
+						Position:     &topPos,
+						Layer:        OverlayLayerTop,
+						TriggerRef:   hRef,
+						FocusOnOpen:  true,
+						RestoreFocus: true,
+						Content: func(*Cx) Element {
+							return fdBox(topItemRef, 60, 24).Focusable(true)
+						},
+					})
+				}
+				return Column(
+					RovingGroup(RovingOptions{Orientation: RovingBoth}, Column(
+						fdBox(hRef, 80, 30).FocusDelegate(tRef).
+							Child(fdBox(tRef, 30, 20).Focusable(true).Disabled(disableTarget.Get(cx))),
+						fdBox(t2Ref, 30, 20).Focusable(true),
+					)),
+					topOv,
+				)
+			}),
+		})
+		hc.win.requestFocusRef(hRef)
+		hc.Settle()
+		fdExpectFocus(t, hc, tRef, "initial delegated focus")
+
+		openTop.Set(true)
+		hc.Settle()
+		fdExpectFocus(t, hc, topItemRef, "OverlayLayerTop FocusOnOpen")
+		openTop.Set(false)
+		hc.Settle()
+		fdExpectFocus(t, hc, tRef, "OverlayLayerTop restore through delegate trigger")
+
+		openTop.Set(true)
+		hc.Settle()
+		fdExpectFocus(t, hc, topItemRef, "OverlayLayerTop reopen")
+		disableTarget.Set(true)
+		openTop.Set(false)
+		hc.Settle()
+		fdExpectFocus(t, hc, t2Ref, "OverlayLayerTop restore roving fallback when delegated target disabled")
+		assertNoVerifyErr(t, hc)
+	})
+
+	t.Run("respects active modal boundary on close", func(t *testing.T) {
+		t.Parallel()
+		bgHostRef, bgTargetRef := NewRef(), NewRef()
+		modalHostRef, modalTargetRef, topItemRef := NewRef(), NewRef(), NewRef()
+		openTop := NewState(false)
+		triggerBg := NewState(false)
+		modalPos := Point{X: 20, Y: 40}
+		topPos := Point{X: 200, Y: 40}
+		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			Root: Func(func(cx *Cx) Element {
+				trig := modalHostRef
+				if triggerBg.Get(cx) {
+					trig = bgHostRef
+				}
+				var topOv Element
+				if openTop.Get(cx) {
+					topOv = Overlay(OverlaySpec{
+						Position:     &topPos,
+						Layer:        OverlayLayerTop,
+						TriggerRef:   trig,
+						FocusOnOpen:  true,
+						RestoreFocus: true,
+						Content: func(*Cx) Element {
+							return fdBox(topItemRef, 60, 24).Focusable(true)
+						},
+					})
+				}
+				return Column(
+					fdBox(bgHostRef, 80, 30).FocusDelegate(bgTargetRef).
+						Child(fdBox(bgTargetRef, 30, 20).Focusable(true)),
+					Overlay(OverlaySpec{
+						Position:    &modalPos,
+						Modal:       true,
+						FocusOnOpen: true,
+						Content: func(*Cx) Element {
+							return fdBox(modalHostRef, 80, 30).FocusDelegate(modalTargetRef).
+								Child(fdBox(modalTargetRef, 30, 20).Focusable(true))
+						},
+					}),
+					topOv,
+				)
+			}),
+		})
+		fdExpectFocus(t, hc, modalTargetRef, "modal FocusOnOpen")
+
+		// Modal-internal FocusDelegate host triggers OverlayLayerTop: closing restores modal target.
+		openTop.Set(true)
+		hc.Settle()
+		fdExpectFocus(t, hc, topItemRef, "OverlayLayerTop above modal")
+		openTop.Set(false)
+		hc.Settle()
+		fdExpectFocus(t, hc, modalTargetRef, "close restores modal delegate target")
+
+		// Background FocusDelegate host blocked by active modal must not steal focus on close.
+		triggerBg.Set(true)
+		openTop.Set(true)
+		hc.Settle()
+		fdExpectFocus(t, hc, topItemRef, "OverlayLayerTop with background delegate trigger")
+		openTop.Set(false)
+		hc.Settle()
+		fdExpectFocus(t, hc, modalTargetRef, "close stays inside active modal instead of blocked background delegate")
+		assertNoVerifyErr(t, hc)
+	})
 }

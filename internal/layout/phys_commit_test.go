@@ -482,8 +482,71 @@ func TestPhysCommitBorderAtTie(t *testing.T) {
 // TestPhysCommitKnownOuterSize checks that a container reports the outer size
 // it was given: (W-i)+i is not always W in float64.
 func TestPhysCommitKnownOuterSize(t *testing.T) {
-	rng := rand.New(rand.NewPCG(7, 11))
 	drifting := 0
+	verify := func(tree *Tree, container, leaf NodeID) bool {
+		t.Helper()
+		n := &tree.nodes[container]
+		outer, padding := n.unrounded.size.Width, n.unrounded.padding
+		inset := padding.Left + padding.Right
+		drifted := (outer-inset)+inset != outer
+		if drifted {
+			drifting++
+		}
+		if got := n.cache.finalLayoutEntry.size.Width; !f64BitEq(got, outer) {
+			t.Fatalf("container solved as %v, placed as %v", got, outer)
+		}
+		frame := newAxisFrame(outer, line[float64]{}, line[float64]{}, horizontalEdges(padding))
+		want := frame.content()
+		if start, end := tree.nodes[leaf].unrounded.location.X, tree.physEnd(leaf).X; start != want.start || end != want.end {
+			t.Fatalf("child spans %v..%v, content box %+v", start, end, want)
+		}
+		return drifted
+	}
+
+	// Deterministic cross-architecture cases where outer is not formed as
+	// fl(inset + delta). Without FMA (e.g. js/wasm, non-FMA amd64), flooring a
+	// zero flex-basis to inset makes outer = fl(inset + delta), for which
+	// (outer-inset)+inset == outer is an IEEE-754 identity; resolving outer via
+	// FlexBasis > inset decouples it from inset and guarantees both +1 and -1
+	// ULP drift on every IEEE-754 target regardless of FMA.
+	for _, tc := range []struct {
+		name      string
+		rootWidth float32
+		scale     float32
+		basis     Dimension
+		padLeft   Dimension
+		padRight  Dimension
+	}{
+		{"percent padding +1ulp", 120, 1, Percent(21), Percent(1), Percent(2)},
+		{"percent padding -1ulp", 120, 1, Percent(21), Percent(1), Percent(6)},
+		{"scaled percent padding -1ulp", 101, 1.3, Percent(21), Percent(1), Percent(2)},
+		{"scaled percent padding +1ulp", 101, 1.3, Percent(21), Percent(1), Percent(6)},
+		{"scaled length padding -1ulp", 101, 1.3, Percent(21), Length(0.1), Length(0.2)},
+		{"scaled length padding +1ulp", 101, 1.3, Percent(21), Length(0.1), Length(0.3)},
+	} {
+		tree := NewTree()
+		leafStyle := DefaultStyle()
+		leafStyle.FlexGrow = 1
+		leaf := tree.NewLeaf(leafStyle, nil)
+		otherStyle := DefaultStyle()
+		otherStyle.FlexGrow = 1
+		otherStyle.FlexBasis = Length(0)
+		other := tree.NewLeaf(otherStyle, nil)
+		containerStyle := DefaultStyle()
+		containerStyle.FlexShrink = 0
+		containerStyle.FlexBasis = tc.basis
+		containerStyle.Padding.Left, containerStyle.Padding.Right = tc.padLeft, tc.padRight
+		container := tree.NewNode(containerStyle, leaf)
+		rootStyle := DefaultStyle()
+		rootStyle.Size = lengthSize(tc.rootWidth, 20)
+		root := tree.NewNode(rootStyle, container, other)
+		mustCompute(t, tree, root, definiteAvailable(300, 300), Options{RoundingScale: tc.scale})
+		if !verify(tree, container, leaf) {
+			t.Fatalf("%s: sample did not drift under IEEE-754 float64", tc.name)
+		}
+	}
+
+	rng := rand.New(rand.NewPCG(7, 11))
 	for range 500 {
 		tree := NewTree()
 		grow := DefaultStyle()
@@ -498,19 +561,7 @@ func TestPhysCommitKnownOuterSize(t *testing.T) {
 		rootStyle.Size = lengthSize(80+rng.Float32()*100, 20)
 		root := tree.NewNode(rootStyle, container, other)
 		mustCompute(t, tree, root, definiteAvailable(300, 300), Options{RoundingScale: 1.3})
-		n := &tree.nodes[container]
-		outer, padding := n.unrounded.size.Width, n.unrounded.padding
-		if inset := padding.Left + padding.Right; (outer-inset)+inset != outer {
-			drifting++
-		}
-		if got := n.cache.finalLayoutEntry.size.Width; !f64BitEq(got, outer) {
-			t.Fatalf("container solved as %v, placed as %v", got, outer)
-		}
-		frame := newAxisFrame(outer, line[float64]{}, line[float64]{}, horizontalEdges(padding))
-		want := frame.content()
-		if start, end := tree.nodes[leaf].unrounded.location.X, tree.physEnd(leaf).X; start != want.start || end != want.end {
-			t.Fatalf("child spans %v..%v, content box %+v", start, end, want)
-		}
+		verify(tree, container, leaf)
 	}
 	if drifting == 0 {
 		t.Fatal("no sample drifts; the test proves nothing")

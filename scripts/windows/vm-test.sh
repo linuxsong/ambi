@@ -625,7 +625,7 @@ pkg_pattern_matches_e2e() {
 		}
 		is_local = (!is_abs && (pat == "." || pat == ".." || substr(pat, 1, 2) == "./" || substr(pat, 1, 3) == "../"))
 		clean = clean_path(pat, is_abs)
-		if (!is_abs && !is_local && clean == "all") exit 0
+		if (!is_abs && !is_local && (clean == "all" || clean == "work")) exit 0
 		if (is_abs || is_local) {
 			roots[1] = clean_path(ENVIRON["AMBI_PKG_PWD"], 1)
 			roots[2] = clean_path(ENVIRON["AMBI_PKG_RPWD"], 1)

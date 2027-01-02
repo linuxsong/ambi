@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"os/exec"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/testexcl"
 )
 
@@ -155,10 +157,13 @@ func runHiddenPanicSmoke(viaPost bool) int {
 func runVisiblePresentedSmoke() int {
 	var onClosedCnt atomic.Int32
 	var presentedAfterResize uint64
+	var presentedAfterReactivate uint64
 	var firstPresented uint64
 	var firstPhysW, firstPhysH int
 	var resizedPhysW, resizedPhysH int
 	var resizedSize Size
+	var shotW, shotH int
+	var shotNonZero bool
 	var smokeErr error
 	wantResize := Size{Width: 360, Height: 240}
 	runDoneCh := make(chan struct{})
@@ -176,16 +181,18 @@ func runVisiblePresentedSmoke() int {
 				onClosedCnt.Add(1)
 			},
 		}, Func(func(cx *Cx) Element {
-			return Div(Text(label.Get(cx))).Style(NewStyle().Width(280).Height(180).Build())
+			return Div(Text(label.Get(cx))).Style(NewStyle().Width(280).Height(180).Background(RGB(0x224466)).Build())
 		}))
 		if err != nil {
 			return err
 		}
 
 		go func() {
-			deadline := time.Now().Add(6 * time.Second)
-			stage := 0
+			deadline := time.Now().Add(8 * time.Second)
+			step := 0
 			var postResizeBase uint64
+			var postHideBase uint64
+			shotPending := false
 		pollLoop:
 			for time.Now().Before(deadline) {
 				doneCh := make(chan bool, 1)
@@ -194,13 +201,13 @@ func runVisiblePresentedSmoke() int {
 						doneCh <- true
 						return
 					}
-					switch stage {
+					switch step {
 					case 0:
 						if w.host.presentedFrames > 0 {
 							firstPresented = w.host.presentedFrames
 							firstPhysW, firstPhysH = w.host.physWidth, w.host.physHeight
 							w.SetSize(wantResize)
-							stage = 1
+							step = 1
 						}
 						doneCh <- false
 					case 1:
@@ -209,7 +216,7 @@ func runVisiblePresentedSmoke() int {
 						if curSize == wantResize && physChanged {
 							postResizeBase = w.host.presentedFrames
 							label.Set("Resized")
-							stage = 2
+							step = 2
 						}
 						doneCh <- false
 					case 2:
@@ -217,10 +224,38 @@ func runVisiblePresentedSmoke() int {
 							presentedAfterResize = w.host.presentedFrames
 							resizedSize = w.Size()
 							resizedPhysW, resizedPhysH = w.host.physWidth, w.host.physHeight
-							w.Close()
-							doneCh <- true
-							return
+							// Exercise Hide -> dirty mutation while hidden -> Activate recovery.
+							postHideBase = w.host.presentedFrames
+							w.Hide()
+							label.Set("Reactivated")
+							w.Activate()
+							step = 3
 						}
+						doneCh <- false
+					case 3:
+						if w.host.presentedFrames > postHideBase && w.host.presentDirty == 0 {
+							presentedAfterReactivate = w.host.presentedFrames
+							if !shotPending {
+								shotPending = true
+								w.screenshotForAgent(false, func(img *image.RGBA, aerr *corebridge.AgentError) {
+									if aerr != nil {
+										smokeErr = fmt.Errorf("real-window screenshot failed: %s", aerr.Message)
+									} else if img != nil {
+										shotW, shotH = img.Bounds().Dx(), img.Bounds().Dy()
+										for _, b := range img.Pix {
+											if b != 0 {
+												shotNonZero = true
+												break
+											}
+										}
+									}
+									w.Close()
+								})
+							}
+							step = 4
+						}
+						doneCh <- false
+					case 4:
 						doneCh <- false
 					}
 				})
@@ -247,8 +282,8 @@ func runVisiblePresentedSmoke() int {
 				time.Sleep(16 * time.Millisecond)
 			}
 			app.Post(func() {
-				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation/resize (first=%d postResizeBase=%d afterResize=%d size=%+v phys=%dx%d->%dx%d dirty=%d)",
-					firstPresented, postResizeBase, presentedAfterResize, w.Size(), firstPhysW, firstPhysH, w.host.physWidth, w.host.physHeight, w.host.presentDirty)
+				smokeErr = fmt.Errorf("timed out waiting for visible GPU presentation/resize/screenshot (step=%d first=%d afterResize=%d afterReactivate=%d size=%+v phys=%dx%d->%dx%d dirty=%d)",
+					step, firstPresented, presentedAfterResize, presentedAfterReactivate, w.Size(), firstPhysW, firstPhysH, w.host.physWidth, w.host.physHeight, w.host.presentDirty)
 				w.Close()
 			})
 		}()
@@ -264,13 +299,13 @@ func runVisiblePresentedSmoke() int {
 		return 21
 	}
 	physChanged := resizedPhysW != firstPhysW || resizedPhysH != firstPhysH
-	if firstPresented == 0 || presentedAfterResize <= firstPresented || resizedSize != wantResize || !physChanged || onClosedCnt.Load() != 1 {
-		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d size=%+v phys=%dx%d->%dx%d onClosed=%d\n",
-			firstPresented, presentedAfterResize, resizedSize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, onClosedCnt.Load())
+	if firstPresented == 0 || presentedAfterResize <= firstPresented || presentedAfterReactivate <= presentedAfterResize || resizedSize != wantResize || !physChanged || shotW <= 0 || shotH <= 0 || !shotNonZero || onClosedCnt.Load() != 1 {
+		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d afterReactivate=%d size=%+v phys=%dx%d->%dx%d shot=%dx%d(nonZero=%v) onClosed=%d\n",
+			firstPresented, presentedAfterResize, presentedAfterReactivate, resizedSize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH, shotNonZero, onClosedCnt.Load())
 		return 22
 	}
-	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d phys=%dx%d->%dx%d\n",
-		firstPresented, presentedAfterResize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH)
+	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d->%d phys=%dx%d->%dx%d shot=%dx%d\n",
+		firstPresented, presentedAfterResize, presentedAfterReactivate, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH)
 	return 0
 }
 

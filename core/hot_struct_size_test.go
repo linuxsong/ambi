@@ -4,6 +4,9 @@ import (
 	"reflect"
 	"testing"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/paint"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func typeContainsPointer(t reflect.Type) bool {
@@ -526,5 +529,57 @@ func TestEditableTextHotStructSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(editableClickLayoutIdentity{}); got != 88 {
 		t.Fatalf("sizeof(editableClickLayoutIdentity) = %d, want 88", got)
+	}
+}
+
+// T30: Lock +0 B invariant across existing hot structs and lock baseline sizes for textCold and resolvedSpanVisual.
+func TestWavyUnderlineHotStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	type sizeLock struct {
+		name     string
+		typ      reflect.Type
+		size     uintptr
+		checkPtr bool
+		ptrData  uintptr
+	}
+	locks := []sizeLock{
+		{name: "UnderlineStyle", typ: reflect.TypeFor[UnderlineStyle](), size: 1, checkPtr: true, ptrData: 0},
+		{name: "textSpanFlags", typ: reflect.TypeFor[textSpanFlags](), size: 1, checkPtr: true, ptrData: 0},
+		{name: "textCold", typ: reflect.TypeFor[textCold](), size: 128, checkPtr: true, ptrData: 128},
+		{name: "resolvedSpanVisual", typ: reflect.TypeFor[resolvedSpanVisual](), size: 52, checkPtr: true, ptrData: 0},
+		{name: "RenderNode", typ: reflect.TypeFor[RenderNode](), size: 168, checkPtr: true, ptrData: 32},
+		{name: "resolvedStyle", typ: reflect.TypeFor[resolvedStyle](), size: 312, checkPtr: true, ptrData: 312},
+		{name: "Style", typ: reflect.TypeFor[Style](), size: 8},
+		{name: "StyleBuilder", typ: reflect.TypeFor[StyleBuilder](), size: 24},
+		{name: "styleChain", typ: reflect.TypeFor[styleChain](), size: 24},
+		{name: "PartStyle", typ: reflect.TypeFor[PartStyle](), size: 32},
+		{name: "paintRareStyle", typ: reflect.TypeFor[paintRareStyle](), size: 56},
+		{name: "TextSpan", typ: reflect.TypeFor[TextSpan](), size: 56, checkPtr: true, ptrData: 24},
+		{name: "TextElement", typ: reflect.TypeFor[TextElement](), size: 144, checkPtr: true, ptrData: 120},
+		{name: "EditableTextSpec", typ: reflect.TypeFor[EditableTextSpec](), size: 160},
+		{name: "editableLayoutKey", typ: reflect.TypeFor[editableLayoutKey](), size: 48},
+		{name: "scrollCold", typ: reflect.TypeFor[scrollCold](), size: 512},
+		{name: "scene.Scene", typ: reflect.TypeFor[scene.Scene](), size: 576},
+		{name: "scene.Mark", typ: reflect.TypeFor[scene.Mark](), size: 192},
+		{name: "scene.Cmd", typ: reflect.TypeFor[scene.Cmd](), size: 24},
+		{name: "scene.Pos", typ: reflect.TypeFor[scene.Pos](), size: 80},
+		{name: "scene.Layer", typ: reflect.TypeFor[scene.Layer](), size: 44},
+		{name: "scene.Image", typ: reflect.TypeFor[scene.Image](), size: 104},
+		{name: "scene.GradMask", typ: reflect.TypeFor[scene.GradMask](), size: 72},
+		{name: "scene.GlyphKey", typ: reflect.TypeFor[scene.GlyphKey](), size: 16},
+		{name: "paint.Path", typ: reflect.TypeFor[paint.Path](), size: 48},
+	}
+	for _, tc := range locks {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d (+0 B)", tc.name, got, tc.size)
+		}
+		if tc.checkPtr {
+			if got := typePtrData(tc.typ); got != tc.ptrData {
+				t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+			}
+		}
 	}
 }

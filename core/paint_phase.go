@@ -2060,11 +2060,15 @@ func (p *framePipeline) paintTextNodeWithSelection(sc *scene.Scene, n *RenderNod
 			sc.AddGlyphs(buf)
 		}
 		effFontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
-		if tc.underline != UnderlineNone && lineW > 0 {
+		var ulRect Rect
+		if tc.underline == UnderlineWavy && lineW > 0 {
+			ulRect = p.paintWavyUnderline(sc, originX, originX, originX+lineW, baseY, tc.fontSize, tc.lastEnv.effectiveTextScale, scale, col)
+		} else if tc.underline != UnderlineNone && lineW > 0 {
 			paintTextUnderline(sc, originX, baseY, lineW, effFontSize, tc.underline, col)
 		}
 		if isPrivate {
 			textInk = accumulatePrivateLineInk(p.fonts, line, originX, contentY, baseY, lineW, invScale, effFontSize, tc.underline, textInk)
+			textInk = textInk.Union(ulRect)
 		}
 	}
 	if isPrivate && !textInk.Empty() {

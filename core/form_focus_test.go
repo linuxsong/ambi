@@ -1037,6 +1037,83 @@ func TestFormFocusFocusDelegate(t *testing.T) {
 							ffFocusable(targetB, "target-b"))),
 					ffFocusable(otherStop, "other-stop")))))
 		ffExpectHit(t, hcOut, cxOut, scopeOut, targetB, "outer roving group must not steal delegated target")
+
+		// Invalid delegated target inside an invalid roving host must not be
+		// hijacked by a valid (non-invalid) roving stop such as helpBtn.
+		scopeA, hostA, r1, helpBtn := NewRef(), NewRef(), NewRef(), NewRef()
+		hcA, cxA := ffSetup(t, ffColumn(scopeA, "s",
+			RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: helpBtn},
+				WithSemantics(ffInvalidSem(RoleRadioGroup, "radios"),
+					ffInvalidDelegateHost(hostA, r1, "radios",
+						ffRadio(r1, "r1"),
+						ffFocusable(helpBtn, "help"))))))
+		ffExpectHit(t, hcA, cxA, scopeA, r1, "invalid delegated target rejects valid stop in invalid roving host")
+
+		// Invalid delegated target inside a valid inner toolbar roving group must
+		// keep itself instead of jumping to a valid toolbar stop.
+		scopeB, hostB, cb, tbBtn := NewRef(), NewRef(), NewRef(), NewRef()
+		hcB, cxB := ffSetup(t, ffColumn(scopeB, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "compound"),
+				ffInvalidDelegateHost(hostB, cb, "compound",
+					RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: tbBtn},
+						ffColumn(NewRef(), "toolbar",
+							WithSemantics(ffInvalidSem(RoleCheckbox, "cb"), ffFocusable(cb, "cb")),
+							ffFocusable(tbBtn, "tb")))))))
+		ffExpectHit(t, hcB, cxB, scopeB, cb, "invalid delegated target rejects stop in valid inner roving toolbar")
+	})
+
+	t.Run("delegate into nested overlay or unfocusable roving group counts as miss without falling back", func(t *testing.T) {
+		t.Parallel()
+		// Delegate pointing into a nested overlay misses without falling back to A.
+		ovScope, ovHolder, ovHost, ovPlainA, ovTarget, ovSibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		showOvSib := NewState(true)
+		ovPos := Point{X: 10, Y: 10}
+		hcOv, cxOv := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(ovHolder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(ovHost, ovTarget, "host",
+						ffFocusable(ovPlainA, "plain-a"),
+						Overlay(OverlaySpec{Position: &ovPos, Content: func(*Cx) Element {
+							return ffFocusable(ovTarget, "ov-target")
+						}}))),
+			}
+			if showOvSib.Get(c) {
+				kids = append(kids, ffInvalidLeaf(ovSibC, "sib-c"))
+			}
+			return ffColumn(ovScope, "s", kids...)
+		}))
+		focusRefAndSettle(hcOv, ovHolder)
+		ffExpectHit(t, hcOv, cxOv, ovScope, ovSibC, "delegate into nested overlay skips plain A to sibling C")
+		focusRefAndSettle(hcOv, ovHolder)
+		showOvSib.Set(false)
+		hcOv.Settle()
+		ffExpectMiss(t, hcOv, cxOv, ovScope, "delegate into nested overlay with no sibling returns false")
+
+		// Delegate pointing directly at an unfocusable RovingGroup container itself
+		// misses without falling back to earlier plain child A.
+		rgScope, rgHolder, rgHost, rgPlainA, rgGroup, rgItem, rgSibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		showRgSib := NewState(true)
+		hcRg, cxRg := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(rgHolder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(rgHost, rgGroup, "host",
+						ffFocusable(rgPlainA, "plain-a"),
+						RovingGroup(RovingOptions{Orientation: RovingBoth},
+							ffColumn(rgGroup, "roving-group", ffFocusable(rgItem, "rg-item"))))),
+			}
+			if showRgSib.Get(c) {
+				kids = append(kids, ffInvalidLeaf(rgSibC, "sib-c"))
+			}
+			return ffColumn(rgScope, "s", kids...)
+		}))
+		focusRefAndSettle(hcRg, rgHolder)
+		ffExpectHit(t, hcRg, cxRg, rgScope, rgSibC, "delegate to unfocusable roving group skips plain A to sibling C")
+		focusRefAndSettle(hcRg, rgHolder)
+		showRgSib.Set(false)
+		hcRg.Settle()
+		ffExpectMiss(t, hcRg, cxRg, rgScope, "delegate to unfocusable roving group with no sibling returns false")
 	})
 }
 

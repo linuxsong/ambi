@@ -1073,25 +1073,53 @@ func resolveFocusIntentPlan(
 	}
 }
 
-// hasFocusDelegateHost reports a match rather than the host ID: the Oracle maps
-// a host that died before the snapshot was cloned to ID 0 while its Ref still matches.
-func (s *preFrameFocusSnapshot) hasFocusDelegateHost(t *treeStore, triggerRef *Ref, triggerNode NodeID) bool {
-	if triggerRef != nil {
-		for _, d := range s.prevFocusedDelegates {
-			if d.ref != nil && triggerRef == d.ref {
-				return true
-			}
-		}
+func triggerRefMatchesSnapshot(snap *preFrameFocusSnapshot, triggerRef *Ref) bool {
+	if snap == nil || triggerRef == nil {
 		return false
 	}
-	tid, ok := normalizeTriggerNodeID(t, triggerNode)
-	if !ok {
-		return false
+	if triggerRef == snap.prevFocusedRef {
+		return true
 	}
-	for _, d := range s.prevFocusedDelegates {
-		if d.id.Valid() && tid == d.id {
+	for _, d := range snap.prevFocusedDelegates {
+		if d.ref != nil && triggerRef == d.ref {
 			return true
 		}
+	}
+	return false
+}
+
+func snapshotMatchesNodeID(snap *preFrameFocusSnapshot, id NodeID) bool {
+	if snap == nil || !id.Valid() {
+		return false
+	}
+	if snap.prevFocusedID.Valid() && snap.prevFocusedID == id {
+		return true
+	}
+	for _, d := range snap.prevFocusedDelegates {
+		if d.id.Valid() && d.id == id {
+			return true
+		}
+	}
+	return false
+}
+
+// triggerNodeMatchesSnapshot reports whether a numeric triggerNode matches the
+// pre-frame focused node or one of its delegate hosts. When a verification
+// arena clones a tree whose trigger node was already dead before the clone,
+// normalizeTriggerNodeID cannot map it and falls back to the frozen main-tree
+// snapshot so main and Oracle capture identical roving groups.
+func triggerNodeMatchesSnapshot(t *treeStore, snap *preFrameFocusSnapshot, triggerNode NodeID) bool {
+	if snap == nil || !triggerNode.Valid() {
+		return false
+	}
+	if t == nil || !t.arena.isVerifyArena {
+		return snapshotMatchesNodeID(snap, triggerNode)
+	}
+	if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok {
+		return snapshotMatchesNodeID(snap, tid)
+	}
+	if t.verifyHasFocusInput && snap == &t.verifyFocusInput.snap {
+		return snapshotMatchesNodeID(&t.verifyMainFocusInput.snap, triggerNode)
 	}
 	return false
 }
@@ -1117,14 +1145,11 @@ func captureOverlayTriggerRovingGroup(
 	case triggerMissing:
 	}
 	if snap != nil && snap.hasSnapshot && snap.focusedRestoreGroup.Valid() {
-		matched := false
+		var matched bool
 		if triggerRef != nil {
-			matched = triggerRef == snap.prevFocusedRef
-		} else if tid, ok := normalizeTriggerNodeID(t, triggerNode); ok && snap.prevFocusedID.Valid() && tid == snap.prevFocusedID {
-			matched = true
-		}
-		if !matched {
-			matched = snap.hasFocusDelegateHost(t, triggerRef, triggerNode)
+			matched = triggerRefMatchesSnapshot(snap, triggerRef)
+		} else {
+			matched = triggerNodeMatchesSnapshot(t, snap, triggerNode)
 		}
 		if matched {
 			if g := t.arena.resolve(snap.focusedRestoreGroup); isActiveRovingGroup(g) {

@@ -31,9 +31,10 @@ package core
 //     search continues with its following siblings.
 //
 // Targets that live in a roving group resolve to the group's current stop, but
-// only inside the invalid root's own boundary: an invalid target is replaced
-// only by the stop of its nearest roving group when that group and stop are
-// invalid as well, and a descendant candidate (delegated target or plain
+// only inside the invalid root's own boundary: an invalid target (the root
+// itself or an invalid delegated target) is replaced only by the stop of its
+// nearest roving group when that group and stop are invalid as well, and a
+// non-invalid descendant candidate (non-invalid delegated target or plain
 // fallback) is replaced only by the stop of a nearest group inside the invalid
 // root. A stop that would leave the scope, enter a nested overlay or enter a
 // nested [RoleForm] is rejected and the original target is kept.
@@ -208,8 +209,9 @@ func scanFormFocusRoot(t *treeStore, scope, cur *RenderNode, fallback *formFocus
 
 // normalizeFormFocusTarget replaces cand by the current roving stop of its
 // nearest roving group when that keeps the result inside the invalid root's
-// boundary. The root itself is an invalid candidate: only an invalid group with an
-// invalid stop may replace it. A descendant candidate (delegated target or plain
+// boundary. An invalid target (the root itself or an invalid delegated target)
+// may be replaced only by the invalid stop of an invalid nearest roving group.
+// A non-invalid descendant candidate (non-invalid delegated target or plain
 // fallback) may be replaced only by the stop of a group located inside root. In
 // every other case, and whenever the stop leaves the scope, a nested overlay or
 // a nested RoleForm, cand is kept.
@@ -218,7 +220,7 @@ func normalizeFormFocusTarget(t *treeStore, scope, root, cand *RenderNode) *Rend
 	if g == nil {
 		return cand
 	}
-	invalidCand := cand == root
+	invalidCand := nodeSemanticInvalid(cand)
 	if invalidCand && !nodeSemanticInvalid(g) {
 		return cand
 	}

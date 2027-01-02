@@ -2879,12 +2879,12 @@ func compareFocusSettlementPlans(mainTree, refTree *treeStore, mainToRef map[Nod
 	if !refTree.verifyHasFocusInput {
 		return nil
 	}
-	mainInput := refTree.verifyMainFocusInput
-	refInput := refTree.verifyFocusInput
+	mainInput := &refTree.verifyMainFocusInput
+	refInput := &refTree.verifyFocusInput
 	mainStack := slices.Clone(mainInput.overlayStack)
 	refStack := slices.Clone(refInput.overlayStack)
-	mainPlan := computeFocusSettlementPlan(mainTree, mainTree.rootNode(), &mainInput, mainStack, nil, nil)
-	refPlan := computeFocusSettlementPlan(refTree, refTree.rootNode(), &refInput, refStack, nil, nil)
+	mainPlan := computeFocusSettlementPlan(mainTree, mainTree.rootNode(), mainInput, mainStack, nil, nil)
+	refPlan := computeFocusSettlementPlan(refTree, refTree.rootNode(), refInput, refStack, nil, nil)
 	return compareFocusSettlementPlanValues(mainTree, refTree, mainToRef, mainPlan, refPlan)
 }
 

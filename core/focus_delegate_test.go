@@ -535,14 +535,27 @@ func TestFocusDelegateOverlayHostAndTargetUnmountedSameFrame(t *testing.T) {
 
 func TestFocusDelegateOverlayPanicRetryDeadTriggerKeepsGroup(t *testing.T) {
 	t.Parallel()
-	for _, name := range []string{"delegate_host_ref", "focused_ref"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		useNode bool
+		focused bool
+	}{
+		{name: "delegate_host_ref"},
+		{name: "focused_ref", focused: true},
+		{name: "delegate_host_node", useNode: true},
+		{name: "focused_node", useNode: true, focused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			open, showH, shouldPanic := NewState(false), NewState(true), NewState(false)
 			hRef, tRef, t2Ref, itemRef := NewRef(), NewRef(), NewRef(), NewRef()
-			trigger := hRef
-			if name == "focused_ref" {
-				trigger = tRef
+			var triggerRef *Ref
+			var triggerNode NodeID
+			if !tc.useNode {
+				triggerRef = hRef
+				if tc.focused {
+					triggerRef = tRef
+				}
 			}
 			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
 				Root: Func(func(cx *Cx) Element {
@@ -552,7 +565,7 @@ func TestFocusDelegateOverlayPanicRetryDeadTriggerKeepsGroup(t *testing.T) {
 					}
 					if open.Get(cx) {
 						ov = Overlay(OverlaySpec{
-							Position: &Point{X: 220, Y: 100}, TriggerRef: trigger,
+							Position: &Point{X: 220, Y: 100}, TriggerRef: triggerRef, TriggerNode: triggerNode,
 							FocusOnOpen: true, RestoreFocus: true,
 							Content: func(*Cx) Element { return fdBox(itemRef, 40, 20).Focusable(true) },
 						})
@@ -573,6 +586,12 @@ func TestFocusDelegateOverlayPanicRetryDeadTriggerKeepsGroup(t *testing.T) {
 			hc.Settle()
 			fdExpectFocus(t, hc, tRef, "precondition")
 			hostID, targetID := hRef.NodeID(), tRef.NodeID()
+			if tc.useNode {
+				triggerNode = hostID
+				if tc.focused {
+					triggerNode = targetID
+				}
+			}
 			group := rovingTabOwner(fdLiveNode(hc, t2Ref)).id
 
 			showH.Set(false)
@@ -601,12 +620,22 @@ func TestFocusDelegateOverlayPanicRetryDeadTriggerKeepsGroup(t *testing.T) {
 				len(refSnap.prevFocusedDelegates) != 1 || refSnap.prevFocusedDelegates[0] != (prevFocusDelegateHost{ref: hRef}) {
 				t.Fatalf("cloned snapshot must map dead IDs to 0 and keep Refs: %+v", refSnap)
 			}
-			if got := captureOverlayTriggerRovingGroup(tree, trigger, 0, nil, snap, nil); got != group {
+			if got := captureOverlayTriggerRovingGroup(tree, triggerRef, triggerNode, nil, snap, nil); got != group {
 				t.Fatalf("main captured group = %d, want %d", got, group)
 			}
 			wantRef := refTree.verifyMainToRef[group]
-			if got := captureOverlayTriggerRovingGroup(refTree, trigger, 0, nil, refSnap, nil); !wantRef.Valid() || got != wantRef {
+			if got := captureOverlayTriggerRovingGroup(refTree, triggerRef, triggerNode, nil, refSnap, nil); !wantRef.Valid() || got != wantRef {
 				t.Fatalf("reference captured group = %d, want %d", got, wantRef)
+			}
+			if tc.useNode {
+				// Detached snapshot copy or unknown dead ID must not fall back to a match.
+				snapCopy := *refSnap
+				if triggerNodeMatchesSnapshot(refTree, &snapCopy, triggerNode) {
+					t.Fatal("detached snapshot copy must not consult refTree.verifyMainFocusInput")
+				}
+				if triggerNodeMatchesSnapshot(refTree, refSnap, NodeID(nodeSlotMask)) {
+					t.Fatal("unrelated dead triggerNode must not match frozen main snapshot")
+				}
 			}
 
 			shouldPanic.Set(false)
@@ -1757,17 +1786,34 @@ func TestFocusDelegateSnapshotLifecycle(t *testing.T) {
 		t.Fatal("oversized buffer must be released")
 	}
 
-	// hasFocusDelegateHost guards, including a dead host whose ID was mapped to 0.
+	// Snapshot trigger-matching guards across main and verification arenas.
 	s := &preFrameFocusSnapshot{}
-	if s.hasFocusDelegateHost(tree, f.hRef, 0) || s.hasFocusDelegateHost(tree, nil, f.hRef.NodeID()) {
-		t.Fatal("empty snapshot must not match")
+	if triggerRefMatchesSnapshot(nil, f.hRef) || triggerRefMatchesSnapshot(s, nil) ||
+		triggerRefMatchesSnapshot(s, f.hRef) || triggerNodeMatchesSnapshot(tree, nil, f.hRef.NodeID()) ||
+		triggerNodeMatchesSnapshot(tree, s, f.hRef.NodeID()) || snapshotMatchesNodeID(nil, f.hRef.NodeID()) ||
+		snapshotMatchesNodeID(s, 0) {
+		t.Fatal("empty/nil snapshot must not match")
 	}
-	s.prevFocusedDelegates = []prevFocusDelegateHost{{id: f.hRef.NodeID(), ref: f.hRef}, {id: 99}, {ref: f.tRef}}
-	if !s.hasFocusDelegateHost(tree, f.hRef, 0) || !s.hasFocusDelegateHost(tree, f.tRef, 0) || s.hasFocusDelegateHost(tree, f.altRef, 0) {
+	s.prevFocusedID = f.tRef.NodeID()
+	s.prevFocusedRef = f.tRef
+	s.prevFocusedDelegates = []prevFocusDelegateHost{{id: f.hRef.NodeID(), ref: f.hRef}, {id: 99}, {ref: f.t2Ref}}
+	if !triggerRefMatchesSnapshot(s, f.hRef) || !triggerRefMatchesSnapshot(s, f.tRef) || !triggerRefMatchesSnapshot(s, f.t2Ref) ||
+		triggerRefMatchesSnapshot(s, f.altRef) {
 		t.Fatal("Ref trigger matching mismatch")
 	}
-	if !s.hasFocusDelegateHost(tree, nil, f.hRef.NodeID()) || s.hasFocusDelegateHost(tree, nil, f.altRef.NodeID()) || s.hasFocusDelegateHost(tree, nil, 0) {
+	if !triggerNodeMatchesSnapshot(tree, s, f.hRef.NodeID()) || !triggerNodeMatchesSnapshot(tree, s, f.tRef.NodeID()) ||
+		triggerNodeMatchesSnapshot(tree, s, f.altRef.NodeID()) || triggerNodeMatchesSnapshot(tree, s, 0) {
 		t.Fatal("node trigger matching mismatch")
+	}
+	// Verification arena with live mapped nodes resolves via normalizeTriggerNodeID.
+	f.hc.win.requestFocusRef(f.hRef)
+	f.hc.Settle()
+	refTree := clonePreFrameTree(tree)
+	refSnap := &refTree.verifyFocusInput.snap
+	if !triggerNodeMatchesSnapshot(refTree, refSnap, f.hRef.NodeID()) ||
+		!triggerNodeMatchesSnapshot(refTree, refSnap, f.tRef.NodeID()) ||
+		triggerNodeMatchesSnapshot(refTree, refSnap, f.altRef.NodeID()) {
+		t.Fatal("verify-arena live mapped trigger matching mismatch")
 	}
 }
 
@@ -1861,7 +1907,7 @@ func TestFocusDelegateOverlayRejectedTriggerIgnoresPreOpenSnapshot(t *testing.T)
 	fdExpectFocus(t, hc, tRef, "precondition")
 	var before preFrameFocusSnapshot
 	fillPreFrameFocusSnapshot(hc.win, hc.liveTree(), &before)
-	if !before.focusedRestoreGroup.Valid() || !before.hasFocusDelegateHost(hc.liveTree(), hRef, 0) {
+	if !before.focusedRestoreGroup.Valid() || !triggerRefMatchesSnapshot(&before, hRef) {
 		t.Fatalf("pre-open snapshot must match the trigger: %+v", before)
 	}
 

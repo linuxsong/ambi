@@ -1393,17 +1393,19 @@ func TestWindowsVMToastSilencingHardening(t *testing.T) {
 		t.Fatal("scripts/windows/vm-setup.cmd must use CRLF line endings")
 	}
 	for _, want := range []string{
-		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotification /t REG_DWORD /d 1 /f`,
-		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotificationOnLockScreen /t REG_DWORD /d 1 /f`,
-		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoCloudApplicationNotification /t REG_DWORD /d 1 /f`,
+		`set setup_rc=0`,
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotification /t REG_DWORD /d 1 /f || set setup_rc=1`,
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotificationOnLockScreen /t REG_DWORD /d 1 /f || set setup_rc=1`,
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoCloudApplicationNotification /t REG_DWORD /d 1 /f || set setup_rc=1`,
 		`reg load "HKU\AmbiDefault" "C:\Users\Default\NTUSER.DAT"`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\PushNotifications" /v ToastEnabled /t REG_DWORD /d 0 /f`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_TOASTS_ENABLED /t REG_DWORD /d 0 /f`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.ActionCenter.SmartOptOut" /v Enabled /t REG_DWORD /d 0 /f`,
-		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /v SubscribedContent-338389Enabled /t REG_DWORD /d 0 /f`,
-		`reg unload "HKU\AmbiDefault"`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\PushNotifications" /v ToastEnabled /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_TOASTS_ENABLED /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.ActionCenter.SmartOptOut" /v Enabled /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /v SubscribedContent-338389Enabled /t REG_DWORD /d 0 /f || set setup_rc=1`,
+		`reg unload "HKU\AmbiDefault" || set setup_rc=1`,
+		`exit /b %setup_rc%`,
 	} {
 		if !strings.Contains(setup, want) {
 			t.Fatalf("vm-setup.cmd missing %q", want)

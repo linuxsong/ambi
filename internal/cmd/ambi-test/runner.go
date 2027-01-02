@@ -1383,11 +1383,26 @@ type guiTarget struct {
 	remotePlan    linuxGUIPlan
 }
 
-// supportsMacGUIScopeSplit reports whether a darwin GUI command is the
-// repository's mac-gui-check.sh driver, which supports splitting into
+func isRepoDefaultMacGUICmd(cmdFields []string) bool {
+	return len(cmdFields) == 1 && filepath.ToSlash(filepath.Clean(strings.TrimSpace(cmdFields[0]))) == "scripts/mac-gui-check.sh"
+}
+
+func workDirMacGUISupportsScope(workDir string) bool {
+	if workDir == "" {
+		return true
+	}
+	data, err := os.ReadFile(filepath.Join(workDir, "scripts", "mac-gui-check.sh"))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	return bytes.Contains(data, []byte("AMBI_MAC_GUI_SCOPE"))
+}
+
+// supportsMacGUIScopeSplit reports whether cmdFields is the repository's
+// scripts/mac-gui-check.sh driver and workDir's copy supports splitting into
 // offscreen hidden and quiet-desktop visible scopes via AMBI_MAC_GUI_SCOPE.
-func supportsMacGUIScopeSplit(cmdFields []string) bool {
-	return len(cmdFields) > 0 && filepath.Base(cmdFields[0]) == "mac-gui-check.sh"
+func supportsMacGUIScopeSplit(workDir string, cmdFields []string) bool {
+	return isRepoDefaultMacGUICmd(cmdFields) && workDirMacGUISupportsScope(workDir)
 }
 
 func (r *Runner) runGUIDarwinScope(ctx *stepContext, scope string, out io.Writer) int {
@@ -1400,7 +1415,12 @@ func (r *Runner) runGUIDarwinScope(ctx *stepContext, scope string, out io.Writer
 	cmdFields := r.Config.Fields("AMBI_TEST_GUI_DARWIN")
 	if len(cmdFields) == 0 {
 		fmt.Fprintf(out, "%s: AMBI_TEST_GUI_DARWIN is empty; run the macOS %s real-window checks manually\n", stepName, scope)
+		ctx.notes = append(ctx.notes, "darwin skipped: AMBI_TEST_GUI_DARWIN is empty")
 		return 2
+	}
+	if isRepoDefaultMacGUICmd(cmdFields) && !workDirMacGUISupportsScope(ctx.workDir) {
+		fmt.Fprintf(out, "%s: scripts/mac-gui-check.sh in %s does not support AMBI_MAC_GUI_SCOPE\n", stepName, ctx.workDir)
+		return 1
 	}
 	releaseLock, ok := r.acquireGUISharedLock(ctx.ctx, ctx.cleanups, out)
 	if !ok {
@@ -1534,7 +1554,7 @@ func (r *Runner) resolveGUITargetPlan(workDir string, hasBase bool, changed []st
 			manualOSes = append(manualOSes, osName)
 			continue
 		}
-		if osName == "darwin" && supportsMacGUIScopeSplit(cmdFields) {
+		if osName == "darwin" && supportsMacGUIScopeSplit(workDir, cmdFields) {
 			candidates = append(candidates,
 				guiTarget{
 					osName:    "darwin-hidden",
@@ -1746,7 +1766,11 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 			}
 		}
 		runWave(firstWave)
-		runWave(quietWave)
+		if ctx.ctx == nil || ctx.ctx.Err() == nil {
+			runWave(quietWave)
+		} else if len(quietWave) > 0 {
+			overall = 1
+		}
 
 		var arm64Outcome *guiOutcome
 		for i := range outcomes {
@@ -1774,6 +1798,9 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 		copyBuf := make([]byte, streamCopyBufSize)
 		for i := range outcomes {
 			o := &outcomes[i]
+			if o.osName == "" {
+				continue
+			}
 			fmt.Fprintf(out, "=== gui (%s)\n", o.osName)
 			_, _ = out.Write(o.log.Bytes())
 			if o.logPath != "" {

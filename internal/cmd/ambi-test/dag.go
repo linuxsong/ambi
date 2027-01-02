@@ -446,6 +446,9 @@ func (r *Runner) buildDAGGraph(steps []string, env stepRunEnv, maxLocal int) (*d
 		if res == ResExclusive {
 			lastExcl = i
 		}
+		if isAnyGUIStep(name) {
+			prevGUI = i
+		}
 	}
 
 	applyDAGRules(steps, stepRes, stepEntries, stepGateOrSingle, stepEnds, g.guiStates, addEdge)

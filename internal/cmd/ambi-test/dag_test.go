@@ -2516,8 +2516,10 @@ func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
 			t.Fatalf("empty AMBI_TEST_GUI_DARWIN must not execute %v", argv)
 			return 1
 		}
-		if rc := rEmpty.RunTier("stage"); rc != 2 || !strings.Contains(outEmpty.String(), "AMBI_TEST_GUI_DARWIN is empty") {
-			t.Fatalf("empty darwin cmd rc=%d, want 2\n%s", rc, outEmpty.String())
+		if rc := rEmpty.RunTier("stage"); rc != 2 ||
+			!strings.Contains(outEmpty.String(), "AMBI_TEST_GUI_DARWIN is empty") ||
+			!strings.Contains(outEmpty.String(), "(darwin skipped: AMBI_TEST_GUI_DARWIN is empty)") {
+			t.Fatalf("empty darwin cmd rc=%d, want 2 with summary note\n%s", rc, outEmpty.String())
 		}
 
 		// 3. Active LOCK_EX with LOCK_WAIT=0 fails (1) without executing command.
@@ -2607,6 +2609,149 @@ func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
 		}
 		if !slices.Equal(events, []string{"step-hidden", "gui-unsplit"}) {
 			t.Fatalf("events = %v, want [step-hidden gui-unsplit]", events)
+		}
+	})
+
+	t.Run("legacy_workdir_and_non_repo_mac_gui_cmds_fail_closed_or_stay_unsplit", func(t *testing.T) {
+		t.Parallel()
+		// 1. Legacy workDir whose scripts/mac-gui-check.sh lacks AMBI_MAC_GUI_SCOPE:
+		// multi-host gui falls back to single unsplit darwin (ResLocalWindow), while
+		// explicit gui-darwin-hidden fails closed (rc=1) without invoking ExecStep.
+		rLegacy, outLegacy, legacyRepo, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=gui",
+			"AMBI_TEST_MAX_PARALLEL=3",
+			"AMBI_TEST_GUI_DARWIN=./scripts/mac-gui-check.sh",
+			"AMBI_TEST_GUI_LINUX=",
+			"AMBI_TEST_GUI_WINDOWS=",
+		)
+		legacyScript := filepath.Join(legacyRepo, "scripts", "mac-gui-check.sh")
+		if err := os.MkdirAll(filepath.Dir(legacyScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacyScript, []byte("#!/usr/bin/env bash\necho legacy\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if supportsMacGUIScopeSplit(legacyRepo, []string{"scripts/mac-gui-check.sh"}) ||
+			supportsMacGUIScopeSplit(legacyRepo, []string{"./scripts/mac-gui-check.sh"}) {
+			t.Fatal("legacy mac-gui-check.sh without AMBI_MAC_GUI_SCOPE must not split")
+		}
+		var legacyCalls int
+		rLegacy.ExecStep = func(_ string, extraEnv []string, w io.Writer, _ []string) int {
+			legacyCalls++
+			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") || slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible") {
+				t.Errorf("legacy script unexpectedly received scope env: %v", extraEnv)
+			}
+			fmt.Fprintln(w, "legacy darwin ran")
+			return 0
+		}
+		if rc := rLegacy.RunTier("stage"); rc != 2 || legacyCalls != 1 || !strings.Contains(outLegacy.String(), "=== gui (darwin)") || strings.Contains(outLegacy.String(), "darwin-hidden") {
+			t.Fatalf("legacy gui rc=%d calls=%d\n%s", rc, legacyCalls, outLegacy.String())
+		}
+
+		// Explicit gui-darwin-hidden against the same legacy workDir fails closed.
+		rLegacyScoped, outLegacyScoped, _, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=gui-darwin-hidden",
+			"AMBI_TEST_MAX_PARALLEL=2",
+			"AMBI_TEST_GUI_DARWIN=scripts/mac-gui-check.sh",
+		)
+		rLegacyScoped.RepoDir = legacyRepo
+		rLegacyScoped.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			t.Fatalf("legacy workDir must fail closed before executing %v", argv)
+			return 0
+		}
+		if rc := rLegacyScoped.RunTier("stage"); rc != 1 || !strings.Contains(outLegacyScoped.String(), "does not support AMBI_MAC_GUI_SCOPE") {
+			t.Fatalf("legacy gui-darwin-hidden rc=%d, want 1\n%s", rc, outLegacyScoped.String())
+		}
+
+		// 2. Modern workDir supports scripts/mac-gui-check.sh and ./scripts/mac-gui-check.sh,
+		// but never splits external paths (/tmp/custom/mac-gui-check.sh), extra args, or unreadable script dir.
+		modernDir := t.TempDir()
+		modernScript := filepath.Join(modernDir, "scripts", "mac-gui-check.sh")
+		if err := os.MkdirAll(filepath.Dir(modernScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(modernScript, []byte("#!/usr/bin/env bash\n# AMBI_MAC_GUI_SCOPE\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if !supportsMacGUIScopeSplit(modernDir, []string{"scripts/mac-gui-check.sh"}) ||
+			!supportsMacGUIScopeSplit(modernDir, []string{"./scripts/mac-gui-check.sh"}) ||
+			!supportsMacGUIScopeSplit("", []string{"scripts/mac-gui-check.sh"}) {
+			t.Fatal("expected repo-default mac-gui-check.sh to support scope split")
+		}
+		for _, cmd := range [][]string{
+			{"/tmp/custom/mac-gui-check.sh"},
+			{"scripts/mac-gui-check.sh", "--custom"},
+			{"scripts/mac-gui-check.sh", "extra"},
+		} {
+			if supportsMacGUIScopeSplit(modernDir, cmd) {
+				t.Fatalf("supportsMacGUIScopeSplit unexpectedly accepted %v", cmd)
+			}
+		}
+		dirAsScript := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(dirAsScript, "scripts", "mac-gui-check.sh"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if workDirMacGUISupportsScope(dirAsScript) {
+			t.Fatal("unreadable mac-gui-check.sh directory must return false")
+		}
+
+		for _, customCmd := range []string{"/tmp/custom/mac-gui-check.sh", "scripts/mac-gui-check.sh --custom"} {
+			rCustom, outCustom, _, _ := newDAGTestRunner(
+				t,
+				"AMBI_TEST_STEPS=gui",
+				"AMBI_TEST_MAX_PARALLEL=2",
+				"AMBI_TEST_GUI_DARWIN="+customCmd,
+				"AMBI_TEST_GUI_LINUX=",
+				"AMBI_TEST_GUI_WINDOWS=",
+			)
+			rCustom.RepoDir = modernDir
+			var calls int
+			rCustom.ExecStep = func(_ string, extraEnv []string, _ io.Writer, _ []string) int {
+				calls++
+				if len(extraEnv) > 0 {
+					t.Errorf("unsplit custom cmd %q unexpectedly got env %v", customCmd, extraEnv)
+				}
+				return 0
+			}
+			if rc := rCustom.RunTier("stage"); rc != 2 || calls != 1 || !strings.Contains(outCustom.String(), "=== gui (darwin)") {
+				t.Fatalf("custom cmd %q rc=%d calls=%d\n%s", customCmd, rc, calls, outCustom.String())
+			}
+		}
+	})
+
+	t.Run("serial_canceled_first_wave_skips_quiet_wave", func(t *testing.T) {
+		t.Parallel()
+		r, _, _, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+			"AMBI_TEST_GUI_LINUX=",
+			"AMBI_TEST_GUI_WINDOWS=",
+		)
+		waveCtx, cancelWave := context.WithCancel(context.Background())
+		var visibleCalled atomic.Bool
+		r.ExecStep = func(_ string, extraEnv []string, _ io.Writer, _ []string) int {
+			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") {
+				cancelWave()
+				return 1
+			}
+			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible") {
+				visibleCalled.Store(true)
+			}
+			return 0
+		}
+		var buf bytes.Buffer
+		sc := &stepContext{
+			ctx:      waveCtx,
+			tier:     TierStage,
+			workDir:  r.RepoDir,
+			logDir:   t.TempDir(),
+			cleanups: &cleanupStack{},
+		}
+		rc := r.runGUITargets(sc, "gui", []string{"darwin"}, false, GUIPlan{}, &buf)
+		if rc != 1 || visibleCalled.Load() || strings.Contains(buf.String(), "=== gui ()") {
+			t.Fatalf("canceled wave1 rc=%d visibleCalled=%v out=%q", rc, visibleCalled.Load(), buf.String())
 		}
 	})
 }

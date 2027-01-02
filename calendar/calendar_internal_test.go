@@ -264,9 +264,36 @@ func TestCalendarPrivateAcceptHook(t *testing.T) {
 		canSelectGridDay(validView, calendarProps{value: jan15, minimum: DateOf(2025, time.February, 10)}, jan15, jan1, feb1) {
 		t.Fatal("invalid mode, disabled, inverted, pending value, stale month, or out-of-range props must be rejected by canSelectGridDay")
 	}
+	yearView := calendarView{focusedDay: jan15, mode: calendarModeYears, yearCursor: 2025, firstWeekday: time.Sunday}
+	if !canInteractYearList(yearView, validProps, jan15) ||
+		canInteractYearList(validView, validProps, jan15) ||
+		canInteractYearList(yearView, calendarProps{value: jan15, disabled: true}, jan15) ||
+		canInteractYearList(yearView, calendarProps{value: feb1}, jan15) {
+		t.Fatal("canInteractYearList guard mismatch")
+	}
+	staleYearComp := &calendarComp{
+		props:        core.NewCustomState(calendarProps{value: feb1}, func(calendarProps, calendarProps) bool { return false }),
+		view:         core.NewState(yearView),
+		adoptedValue: jan15,
+	}
+	if staleYearComp.yearKeyDown(nil, core.KeyEvent{Key: core.KeyEscape}) ||
+		staleYearComp.yearKeyDown(nil, core.KeyEvent{Key: core.KeyDown}) {
+		t.Fatal("yearKeyDown must ignore events while controlled value adoption is pending")
+	}
+	staleYearComp.selectYear(nil, 2026)
+	staleYearComp.adoptedValue = feb1
+	staleYearComp.view.Set(validView)
+	if staleYearComp.yearKeyDown(nil, core.KeyEvent{Key: core.KeyDown}) {
+		t.Fatal("yearKeyDown must ignore events outside year mode")
+	}
+	staleYearComp.selectYear(nil, 2026)
+	if got := staleYearComp.view.Peek().focusedDay; got != jan15 {
+		t.Fatalf("stale selectYear mutated focusedDay to %v", got)
+	}
 }
 
-func TestM25B2A1StructAndAllocBudget(t *testing.T) {
+// Budget oracle for single-month Calendar struct layout and zero-allocation helpers (M2.5b-2a1).
+func TestCalendarStructAndAllocBudget(t *testing.T) {
 	if size := unsafe.Sizeof(Date{}); size != 4 {
 		t.Fatalf("Date size = %d, want 4", size)
 	}

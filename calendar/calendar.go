@@ -294,19 +294,6 @@ func (element *CalendarElement) Element() core.Element {
 				yearScroll:    core.NewScrollController(),
 				staticToday:   initialToday,
 			}
-			if props.value.IsZero() && environment.now != nil {
-				sampleNow := environment.now
-				core.Effect(initContext, func(effectContext *core.Cx) func() {
-					liveToday := DateFromTime(sampleClockNow(sampleNow))
-					latestProps := component.props.Peek()
-					if liveToday != initialToday && latestProps.value.IsZero() {
-						next := component.view.Peek()
-						next.focusedDay = calendarEntryDay(latestProps, liveToday)
-						component.transition(effectContext, next, false)
-					}
-					return nil
-				})
-			}
 			core.Effect(initContext, component.synchronize)
 			return component
 		})
@@ -1236,13 +1223,21 @@ func (component *calendarComp) buildYearList(cx *core.Cx, props calendarProps, v
 	return result
 }
 
+func canInteractYearList(view calendarView, props calendarProps, adoptedValue Date) bool {
+	return view.mode == calendarModeYears && !props.disabled && props.value == adoptedValue
+}
+
 func (component *calendarComp) yearKeyDown(cx *core.Cx, event core.KeyEvent) bool {
 	if event.Modifiers != core.ModifierNone {
 		return false
 	}
+	previous := component.view.Peek()
+	props := component.props.Peek()
+	if !canInteractYearList(previous, props, component.adoptedValue) {
+		return false
+	}
 	if event.Key == core.KeyEscape {
 		if !event.Repeat {
-			previous := component.view.Peek()
 			next := previous
 			next.mode = calendarModeGrid
 			next.yearCursor = 0
@@ -1251,7 +1246,6 @@ func (component *calendarComp) yearKeyDown(cx *core.Cx, event core.KeyEvent) boo
 		}
 		return true
 	}
-	previous := component.view.Peek()
 	bounds := previous.yearBounds()
 	if bounds.Len() == 0 {
 		return true
@@ -1292,7 +1286,7 @@ func (component *calendarComp) yearKeyDown(cx *core.Cx, event core.KeyEvent) boo
 func (component *calendarComp) selectYear(cx *core.Cx, year int) {
 	props := component.props.Peek()
 	previous := component.view.Peek()
-	if props.disabled || previous.inverted() {
+	if !canInteractYearList(previous, props, component.adoptedValue) || previous.inverted() {
 		return
 	}
 	bounds := previous.yearBounds()
